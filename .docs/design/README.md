@@ -1,6 +1,6 @@
 # 详细设计
 
-这里是《城市首席规划师》开发时照着做的设计：游戏规则、数据、建筑目录、界面和两端的实现大纲。需求条目在 `..docs/design/requirements.md`，架构在 `.docs/architecture.md`。
+这里是《城市首席规划师》开发时照着做的设计：游戏规则、数据、建筑目录、界面和两端的实现大纲。需求条目在 `.docs/design/requirements.md`，架构在 `.docs/architecture.md`。
 
 ## 文档
 
@@ -19,7 +19,7 @@
 | `ui-mock/` | 效果图的生成代码，改图改这里再重出 | 见目录里的 README |
 | `canvas/` | 开工设计画布的源文件：页面清单、字段、状态、数据 | 见目录里的 README |
 
-文档之间对不上时以 `game-design.md` 为准，再回来改其他文档。数值（价格、门槛、半径、费率、红线、系数）统一放在 `..docs/design/open-questions.md` 的 Q-006。
+文档之间对不上时以 `game-design.md` 为准，再回来改其他文档。数值（价格、门槛、半径、费率、红线、系数）统一放在 `.docs/design/open-questions.md` 的 Q-006。
 
 ## 页面索引
 
