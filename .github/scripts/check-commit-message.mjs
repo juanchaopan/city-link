@@ -36,7 +36,6 @@ const STEP_LINE = new RegExp(`^Step: (${VALID_STEPS.join('|')})$`);
 const ISSUE_BRANCH = /^(feature|fix|refactor|maintenance)\/(\d+)-.+$/;
 const RELEASE_BRANCH = /^release\/(.+)$/;
 const DEPS_BRANCH = /^(renovate|dependabot)\//;
-const SCRATCH_BRANCH = /^scratch\//;
 const EXAMPLE = 'feat(client): 支持八方向道路 (#12)';
 
 function parseArgs(argv) {
@@ -92,9 +91,6 @@ function classifyBranch(branch) {
   if (DEPS_BRANCH.test(name)) {
     return { kind: 'deps' };
   }
-  if (SCRATCH_BRANCH.test(name)) {
-    return { kind: 'scratch' };
-  }
   if (name === 'main' || name === 'master') {
     return { kind: 'main' };
   }
@@ -108,8 +104,8 @@ function checkHeader(header, branchInfo, label) {
   }
 
   if (branchInfo.kind === 'issue') {
-    const typePattern = new RegExp(`^${branchInfo.expectedType}(\\([^()\\s][^()]*\\))?!?: \\S`);
-    if (!typePattern.test(header)) {
+    const match = header.match(GENERIC_HEADER);
+    if (!match || match[1] !== branchInfo.expectedType) {
       return `${label}必须使用类型 "${branchInfo.expectedType}"（对应 ${branchInfo.issueType}/ 分支），例如：${branchInfo.expectedType}(scope): 简述 (#${branchInfo.issueNumber})`;
     }
     const issueRef = `(#${branchInfo.issueNumber})`;
@@ -187,7 +183,8 @@ function getCommitFiles(hash) {
 }
 
 function checkCommit(message, { allowFixups, branchInfo, getFiles }) {
-  const lines = message.split(/\r?\n/).filter((line) => !line.startsWith('#'));
+  const withoutScissors = message.split(/^# -+ >8 -+\r?$/m)[0];
+  const lines = withoutScissors.split(/\r?\n/).filter((line) => !line.startsWith('#'));
   while (lines.length > 0 && lines[0].trim() === '') lines.shift();
   while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
   const header = (lines[0] ?? '').trim();

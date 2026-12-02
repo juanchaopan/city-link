@@ -46,7 +46,7 @@
 
 - **提交前**：运行与改动相关的静态检查和单元测试（单个组件可跑 `pnpm --filter <包名> test`）；改到画面时运行 `task test-visual`；`commit-msg` 钩子自动校验提交信息、`Step:` 标记与步骤文件范围。
 - **PR 前**：本地运行 `task check` 与 `task test-unit`；涉及客户端或画面改动时运行 `task test-visual`（本机内存受限跑不动 Docker 时可由 CI 的 `test-visual` 兜底，并在 PR 描述写明原因）。容器带 `--rm` 跑完即销毁，如为检查单独启动了 Docker Desktop，跑完后用 `docker desktop stop` 关闭。
-- **PR CI（必需检查）**：按科目拆分为独立 job：`format`、`lint`、`arch`、`typecheck`、`duplication`、`build`、`test-unit`、`test-visual`（仅在客户端、共用库、依赖、构建或视觉脚本变更时执行，其余情况在 job 内跳过并报成功）、`commit-lint`、`risk-gate`。
+- **PR CI（必需检查）**：按科目拆分为独立 job：`format`、`lint`、`arch`、`typecheck`、`duplication`、`build`、`test-unit`、`test-visual`（仅在 `apps/client/`、`apps/server/`、`libs/`、依赖/构建配置或视觉脚本变更时执行，其余情况在 job 内跳过并报成功）、`commit-lint`、`risk-gate`。
 
 ### PR 前本地 AI 审查
 

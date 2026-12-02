@@ -35,27 +35,21 @@ jobs:
     steps:
       - name: 校验并规范化版本标签
         id: tag
+        shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           CLEAN="${INPUT_VERSION#v}"
-          if ! printf '%s' "$CLEAN" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'; then
-            echo "::error::无效的版本号：$INPUT_VERSION（应为语义化版本号，如 0.1.0 或 v0.1.0）"
+          SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ "$CLEAN" == *$'\n'* || "$CLEAN" == *$'\r'* ]] || ! [[ "$CLEAN" =~ $SEMVER_RE ]]; then
+            echo "::error::无效的版本号（应为语义化版本号，如 0.1.0 或 v0.1.0）"
             exit 1
           fi
           echo "tag=v$CLEAN" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ steps.tag.outputs.tag }}
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '26.13.1'
-          cache: pnpm
-      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
-        with:
-          version: '3.54.0'
-      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup
       - run: task build
       - name: 写入微信代码上传密钥
         env:

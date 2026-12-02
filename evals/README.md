@@ -34,6 +34,6 @@ node evals/run-review-evals.mjs <id> ...   # 只跑指定案例
 
 ## 什么时候跑
 
-改了 REVIEW.md 或 CLAUDE.md、换了模型、或者觉得审查质量变了的时候跑一次。分数没有上升，就撤回那次修改。
+改了 REVIEW.md 或 AGENTS.md、换了模型、或者觉得审查质量变了的时候跑一次。分数没有上升，就撤回那次修改。
 
 每跑一个案例就是一次 Claude 调用，会消耗额度。
