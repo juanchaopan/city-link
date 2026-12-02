@@ -9,7 +9,7 @@ paths:
 
 ## 依赖
 
-由 `pnpm arch` 强制：
+由 `task arch` 强制：
 
 - `libs/protocol` 和 `libs/terrain` 不依赖其他库，`libs/sim` 只依赖 `libs/protocol`。
 - 共用库不依赖 apps、Pixi 和云开发 SDK。

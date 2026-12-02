@@ -1,9 +1,8 @@
 name: ci
 
-# 必需的自动检查：格式、lint、架构检查、类型检查、测试、构建、截图回归，以及整个仓库的重复代码检查。
-# 分支规则按 job 名 "ci" 把汇总 job 设为合并前必须通过：它在所有其他 job 结束后运行，任何一个失败它就失败。
-# 这里的命令和 CLAUDE.md「自检命令」保持一致，本地能过的，CI 上也应该能过。
-# duplication 和 client-visual 不装 pnpm，所以要关掉 setup-node 按 packageManager 字段自动开启的缓存。
+# 必需的自动检查与测试，按科目拆分为独立 job，供分支规则集逐项设为必需检查。
+# 所有命令统一通过 Taskfile.yml 调用，本地与 CI 保持一致。
+# duplication 与 test-visual 不装 pnpm，需关闭 setup-node 的 package-manager-cache。
 
 on:
   pull_request:
@@ -19,57 +18,155 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  format:
+    name: format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.13.1'
+          cache: pnpm
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: '3.54.0'
+      - run: pnpm install --frozen-lockfile
+      - run: task format-check
+
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.13.1'
+          cache: pnpm
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: '3.54.0'
+      - run: pnpm install --frozen-lockfile
+      - run: task lint
+
+  arch:
+    name: arch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.13.1'
+          cache: pnpm
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: '3.54.0'
+      - run: pnpm install --frozen-lockfile
+      - run: task arch
+
+  typecheck:
+    name: typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.13.1'
+          cache: pnpm
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: '3.54.0'
+      - run: pnpm install --frozen-lockfile
+      - run: task typecheck
+
   duplication:
     name: duplication
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: lts/*
+          node-version: '26.13.1'
           package-manager-cache: false
-      - run: npx --yes jscpd@5 .
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: '3.54.0'
+      - run: task duplication
 
-  checks:
-    name: checks
+  build:
+    name: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: lts/*
+          node-version: '26.13.1'
           cache: pnpm
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: '3.54.0'
       - run: pnpm install --frozen-lockfile
-      - run: pnpm format:check
-      - run: pnpm lint
-      - run: pnpm arch
-      - run: pnpm typecheck
-      - run: pnpm test
-      - run: pnpm build
+      - run: task build
 
-  client-visual:
-    name: client-visual
+  test-unit:
+    name: test-unit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: lts/*
+          node-version: '26.13.1'
+          cache: pnpm
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: '3.54.0'
+      - run: pnpm install --frozen-lockfile
+      - run: task test-unit
+
+  test-visual:
+    name: test-visual
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: 判断是否需要运行视觉快照回归
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "非 pull_request 事件（$EVENT_NAME），执行视觉快照回归。"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git -c core.quotepath=false diff --name-only "$BASE...$HEAD" | grep -Eq '^(apps/client/|libs/|scripts/visual\.mjs$|package\.json$|pnpm-lock\.yaml$|pnpm-workspace\.yaml$|Taskfile\.yml$)'; then
+            echo "检测到客户端、共用库、依赖或视觉脚本变更，执行视觉快照回归。"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "未涉及客户端、共用库、依赖或视觉脚本变更，跳过视觉快照回归。"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.changes.outputs.run == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.13.1'
           package-manager-cache: false
-      - run: node scripts/visual.mjs
-      - if: failure()
-        uses: actions/upload-artifact@v7
+      - if: steps.changes.outputs.run == 'true'
+        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: '3.54.0'
+      - if: steps.changes.outputs.run == 'true'
+        run: task test-visual
+      - if: failure() && steps.changes.outputs.run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf31d22962f4752f3646cd9 # v7.0.2
         with:
           name: visual-diff
           path: apps/client/test-results/
-
-  ci:
-    name: ci
-    if: always()
-    needs: [duplication, checks, client-visual]
-    runs-on: ubuntu-latest
-    steps:
-      - if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
-        run: exit 1
-      - run: echo "全部检查通过"

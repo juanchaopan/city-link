@@ -1,34 +1,62 @@
 name: deploy
 
-# 推送版本标签 v* 后，部署 game 云函数并把小游戏上传为体验版。
-# 提审和发布由维护者在微信后台手动操作。回滚：重新运行上一标签的这个工作流，小游戏在微信后台回退版本。
-# 说明见 docs/adr/0007-deployment-and-environments.md。
+# 由 /deploy production 手动触发，检出指定版本标签，构建并部署 game 云函数、上传微信体验版。
+# 提审和正式发布由维护者在微信公众平台后台手动操作。
+# 回滚：重新运行此工作流并指定上一稳定版本标签，小游戏在微信后台回退线上版本。
+# 说明见 .docs/decisions/0007-deployment-and-environments.md。
 
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
+    inputs:
+      target:
+        description: 部署目标
+        type: choice
+        options:
+          - production
+        default: production
+        required: true
+      version:
+        description: 要部署的版本号（如 0.1.0 或 v0.1.0）
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: deploy
+  group: deploy-${{ inputs.target }}
   cancel-in-progress: false
 
 jobs:
   wechat:
+    name: deploy-${{ inputs.target }}
     runs-on: ubuntu-latest
-    environment: production
+    environment: ${{ inputs.target }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - name: 校验并规范化版本标签
+        id: tag
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          CLEAN="${INPUT_VERSION#v}"
+          if ! printf '%s' "$CLEAN" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$'; then
+            echo "::error::无效的版本号：$INPUT_VERSION（应为语义化版本号，如 0.1.0 或 v0.1.0）"
+            exit 1
+          fi
+          echo "tag=v$CLEAN" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: lts/*
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.13.1'
           cache: pnpm
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: '3.54.0'
       - run: pnpm install --frozen-lockfile
-      - run: pnpm build
+      - run: task build
       - name: 写入微信代码上传密钥
         env:
           MINIPROGRAM_PRIVATE_KEY: ${{ secrets.MINIPROGRAM_PRIVATE_KEY }}
@@ -37,5 +65,5 @@ jobs:
           printf '%s' "$MINIPROGRAM_PRIVATE_KEY" > "$RUNNER_TEMP/private.key"
       - run: node scripts/release.mjs
         env:
-          RELEASE_VERSION: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ steps.tag.outputs.tag }}
           MINIPROGRAM_PRIVATE_KEY_PATH: ${{ runner.temp }}/private.key

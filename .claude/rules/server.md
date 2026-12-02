@@ -5,7 +5,7 @@ paths:
 
 # 云函数规范：server
 
-来源：ADR-0002、ADR-0005、ADR-0006 和 typescript-eslint 推荐规则。格式由 Prettier 负责，类型和常见问题由 TypeScript 严格模式和 ESLint 检查，分层由 dependency-cruiser（根目录 `.dependency-cruiser.cjs`，`pnpm arch`）检查；这里写需要判断的部分。
+来源：ADR-0002、ADR-0005、ADR-0006 和 typescript-eslint 推荐规则。格式由 Prettier 负责，类型和常见问题由 TypeScript 严格模式和 ESLint 检查，分层由 dependency-cruiser（根目录 `.dependency-cruiser.cjs`，`task arch`）检查；这里写需要判断的部分。
 
 ## 分层
 
@@ -26,9 +26,9 @@ apps/server/src/
 └── memory.ts             内存后端入口
 ```
 
-模块有 `identity`、`world`、`terrain`、`city`、`trade`、`ops`，各自拥有的集合见 `docs/architecture/overview.md`。
+模块有 `identity`、`world`、`terrain`、`city`、`trade`、`ops`，各自拥有的集合见 `.docs/architecture.md`。
 
-由 `pnpm arch` 强制：
+由 `task arch` 强制：
 
 - handler 只调用模块公开接口和 `libs/protocol`，不访问 repository 和 adapters。
 - service 不依赖 handler 和 adapters，通过 repository 接口访问数据。

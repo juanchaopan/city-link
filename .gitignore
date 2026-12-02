@@ -19,6 +19,7 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+secrets.local.env
 *.local
 *.key
 

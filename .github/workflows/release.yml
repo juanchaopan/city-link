@@ -1,0 +1,75 @@
+name: release
+
+# release/* 分支 PR 合并到 main 后，按 VERSION 与 CHANGELOG.md 自动打 v<version> 标签并创建 GitHub Release。
+# 部署到微信环境独立由 /deploy production 手动触发 deploy.yml 完成。
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: release
+    if: github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'release/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.13.1'
+          package-manager-cache: false
+      - name: 创建版本标签与 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          BRANCH_VERSION="${HEAD_REF#release/}"
+          if [ -z "$VERSION" ] || [ "$VERSION" != "$BRANCH_VERSION" ]; then
+            echo "::error::VERSION 文件中的版本号（$VERSION）与分支名后缀（$BRANCH_VERSION）不一致。"
+            exit 1
+          fi
+
+          TAG="v$VERSION"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，跳过创建。"
+            exit 0
+          fi
+
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          VERSION="$VERSION" NOTES_FILE="$NOTES_FILE" node -e '
+            const fs = require("node:fs");
+            const version = process.env.VERSION;
+            const outPath = process.env.NOTES_FILE;
+            const text = fs.existsSync("CHANGELOG.md") ? fs.readFileSync("CHANGELOG.md", "utf8") : "";
+            const lines = text.split(/\r?\n/);
+            const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const startRe = new RegExp(`^## \\[?${escaped}(\\]|$|\\s)`);
+            let collecting = false;
+            const out = [];
+            for (const line of lines) {
+              if (!collecting && startRe.test(line)) {
+                collecting = true;
+                continue;
+              }
+              if (collecting) {
+                if (/^## /.test(line)) break;
+                out.push(line);
+              }
+            }
+            fs.writeFileSync(outPath, out.join("\n").trim() + "\n", "utf8");
+          '
+
+          if [ -s "$NOTES_FILE" ] && grep -q '[^[:space:]]' "$NOTES_FILE"; then
+            gh release create "$TAG" --target "$MERGE_SHA" --title "$TAG" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" --target "$MERGE_SHA" --title "$TAG" --generate-notes
+          fi

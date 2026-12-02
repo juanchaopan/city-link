@@ -1,0 +1,67 @@
+version: '3'
+
+tasks:
+  dev:
+    desc: 启动客户端网页版开发服务器（内存后端）
+    cmds:
+      - pnpm dev
+
+  format:
+    desc: 使用 Prettier 格式化全部文件
+    cmds:
+      - pnpm format
+
+  format-check:
+    desc: 检查代码与文档格式是否符合 Prettier 规范
+    cmds:
+      - pnpm format:check
+
+  lint:
+    desc: 运行 ESLint 静态代码检查
+    cmds:
+      - pnpm lint
+
+  arch:
+    desc: 运行 dependency-cruiser 分层架构检查
+    cmds:
+      - pnpm arch
+
+  typecheck:
+    desc: 运行 TypeScript 严格类型检查
+    cmds:
+      - pnpm typecheck
+
+  duplication:
+    desc: 运行 jscpd 重复代码检查
+    cmds:
+      - npx --yes jscpd@5 .
+
+  build:
+    desc: 构建网页版、微信小游戏版与云函数
+    cmds:
+      - pnpm build
+
+  check:
+    desc: 依次运行全部静态检查与构建
+    cmds:
+      - task: format-check
+      - task: lint
+      - task: arch
+      - task: typecheck
+      - task: duplication
+      - task: build
+
+  test-unit:
+    desc: 运行全部组件的 Vitest 单元测试
+    cmds:
+      - pnpm test
+
+  test-visual:
+    desc: 在 Playwright 容器中运行视觉快照回归测试
+    cmds:
+      - pnpm visual
+
+  test-visual-update:
+    desc: 在 Playwright 容器中更新视觉快照基准图
+    cmds:
+      - pnpm visual:update
