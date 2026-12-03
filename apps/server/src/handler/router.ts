@@ -6,6 +6,7 @@ import {
   MIN_PROTOCOL_VERSION,
   requestEnvelopeSchema,
 } from '@city-link/protocol';
+import type { IdentityService } from '../modules/identity';
 import type { OpsService } from '../modules/ops';
 
 export interface Caller {
@@ -15,20 +16,10 @@ export interface Caller {
 
 export interface Services {
   ops: OpsService;
+  identity: IdentityService;
 }
 
 export type GameHandler = (event: unknown, caller: Caller) => Promise<GameResponse>;
-
-type ActionHandlers = {
-  [A in GameRequest['action']]: (
-    request: Extract<GameRequest, { action: A }>,
-    services: Services,
-  ) => unknown;
-};
-
-const actions: ActionHandlers = {
-  ping: (_request, { ops }) => ops.ping(),
-};
 
 function failure(code: ErrorCode, { requestId }: Caller): GameResponse {
   return { ok: false, code, requestId };
@@ -45,6 +36,28 @@ function logError(action: string, { requestId }: Caller, error: unknown): void {
   );
 }
 
+async function dispatch(
+  request: GameRequest,
+  caller: Caller,
+  services: Services,
+): Promise<GameResponse> {
+  switch (request.action) {
+    case 'ping':
+      return { ok: true, data: services.ops.ping(), requestId: caller.requestId };
+    case 'enter': {
+      if (caller.openid.trim().length === 0) {
+        return failure('UNAUTHORIZED', caller);
+      }
+      const data = await services.identity.enter(caller.openid);
+      return { ok: true, data, requestId: caller.requestId };
+    }
+    default: {
+      const exhaustive: never = request;
+      throw new Error(`未处理的请求动作：${String(exhaustive)}`);
+    }
+  }
+}
+
 /** 校验请求、路由到模块，并把未知错误收敛成只带 requestId 的失败响应。 */
 export function createRouter(services: Services): GameHandler {
   return async (event, caller) => {
@@ -58,8 +71,7 @@ export function createRouter(services: Services): GameHandler {
     if (!request.success) return failure('BAD_REQUEST', caller);
 
     try {
-      const data = await actions[request.data.action](request.data, services);
-      return { ok: true, data, requestId: caller.requestId };
+      return await dispatch(request.data, caller, services);
     } catch (error) {
       logError(request.data.action, caller, error);
       return failure('INTERNAL', caller);

@@ -2,12 +2,17 @@ import { LayoutContainer } from '@pixi/layout/components';
 import type { ConnectionState } from '../game/connection';
 import { createWebPlatform } from '../platform/web';
 import { createStage } from '../render/stage';
+import { createBootInfo } from '../ui/boot-info';
 import { createStatusPill } from '../ui/status-pill';
 import { createText } from '../ui/text';
 import { tokens } from '../ui/tokens';
 
 // 效果页：用固定内容展示视觉规范和界面组件，供人工查看和截图回归。
 const CONNECTION_STATES: ConnectionState[] = ['connecting', 'online', 'offline', 'outdated'];
+const SAMPLE_BOOT_INFO = {
+  playerId: '550e8400-e29b-41d4-a716-446655440000',
+  serverTime: Date.UTC(2026, 10, 1, 4, 0, 0),
+};
 const SWATCH_SIZE = 40;
 
 const { color, fontSize, space, radius } = tokens;
@@ -57,6 +62,12 @@ function statusSection(): LayoutContainer {
   return view;
 }
 
+function bootInfoSection(maxWidth: number): LayoutContainer {
+  const view = section('启动信息');
+  view.addChild(createBootInfo(SAMPLE_BOOT_INFO, maxWidth).view);
+  return view;
+}
+
 const canvas = document.querySelector<HTMLCanvasElement>('#game');
 if (!canvas) throw new Error('页面里没有 #game 画布');
 
@@ -64,10 +75,11 @@ const platform = createWebPlatform(canvas, () => Promise.reject(new Error('效�
 const app = await createStage(platform, color.background);
 const { width, height } = platform.viewport();
 
+const maxSectionWidth = Math.max(0, width - space.l * 2);
 const page = new LayoutContainer({
   layout: { width, height, padding: space.l, flexDirection: 'column', gap: space.xl },
 });
-page.addChild(colorSection(), typeSection(), statusSection());
+page.addChild(colorSection(), typeSection(), statusSection(), bootInfoSection(maxSectionWidth));
 app.stage.addChild(page);
 
 app.ticker.addOnce(() => {

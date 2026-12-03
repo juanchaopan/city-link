@@ -1,4 +1,6 @@
 import {
+  type EnterResult,
+  enterResultSchema,
   type ErrorCode,
   gameResponseSchema,
   type GameRequest,
@@ -22,6 +24,7 @@ export class GameRequestError extends Error {
 
 export interface GameClient {
   ping(): Promise<PingResult>;
+  enter(): Promise<EnterResult>;
 }
 
 async function send<T>(
@@ -39,6 +42,10 @@ export function createGameClient(call: CallGame): GameClient {
     ping: () =>
       send(call, { action: 'ping', protocolVersion: PROTOCOL_VERSION }, (data) =>
         pingResultSchema.parse(data),
+      ),
+    enter: () =>
+      send(call, { action: 'enter', protocolVersion: PROTOCOL_VERSION }, (data) =>
+        enterResultSchema.parse(data),
       ),
   };
 }
