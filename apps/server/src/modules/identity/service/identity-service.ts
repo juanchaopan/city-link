@@ -44,7 +44,7 @@ async function touchLastOnlineIfDayChanged(
   player: PlayerDoc,
   nowMs: number,
 ): Promise<void> {
-  if (beijingCalendarDay(player.last_online_at) !== beijingCalendarDay(nowMs)) {
+  if (beijingCalendarDay(nowMs) > beijingCalendarDay(player.last_online_at)) {
     await repository.updateLastOnlineAt(player.id, nowMs);
   }
 }

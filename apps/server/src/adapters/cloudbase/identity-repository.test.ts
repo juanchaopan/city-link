@@ -7,13 +7,13 @@ interface FakeCollectionState {
 
 interface MockState {
   collections: Map<string, FakeCollectionState>;
-  transactionError: Error | null;
+  transactionRejection: (() => Promise<never>) | null;
   updateCalls: { collection: string; id: string; data: Record<string, unknown> }[];
 }
 
 const mockState: MockState = vi.hoisted(() => ({
   collections: new Map<string, FakeCollectionState>(),
-  transactionError: null,
+  transactionRejection: null,
   updateCalls: [],
 }));
 
@@ -54,8 +54,8 @@ vi.mock('wx-server-sdk', () => ({
         }),
       }),
       runTransaction: async (run: (tx: unknown) => Promise<unknown>) => {
-        if (mockState.transactionError !== null) {
-          throw mockState.transactionError;
+        if (mockState.transactionRejection !== null) {
+          await mockState.transactionRejection();
         }
         const staged: { collection: string; id: string; doc: Record<string, unknown> }[] = [];
         const tx = {
@@ -100,7 +100,7 @@ const samplePlayer: NewPlayerRecord = {
 describe('云开发 identity 仓储', () => {
   beforeEach(() => {
     mockState.collections.clear();
-    mockState.transactionError = null;
+    mockState.transactionRejection = null;
     mockState.updateCalls.length = 0;
   });
 
@@ -130,29 +130,53 @@ describe('云开发 identity 仓储', () => {
     const duplicate = await repo.createPlayerWithOpenid('hash-dup', samplePlayer);
     expect(duplicate).toEqual({ created: false, reason: 'openid_exists' });
 
-    mockState.transactionError = new Error('E11000 duplicate key error collection');
-    await expect(repo.createPlayerWithOpenid('hash-e11000', samplePlayer)).resolves.toEqual({
-      created: false,
-      reason: 'openid_exists',
-    });
+    const conflictErrors: { hash: string; error: unknown }[] = [
+      {
+        hash: 'hash-e11000',
+        error: new Error('E11000 duplicate key error collection'),
+      },
+      {
+        hash: 'hash-tx-code',
+        error: { code: 'DATABASE_TRANSACTION_CONFLICT', message: 'database transaction conflict' },
+      },
+      {
+        hash: 'hash-sdk-tx',
+        error: { errCode: -501001, errMsg: 'database transaction conflict' },
+      },
+      {
+        hash: 'hash-already-exist',
+        error: Object.assign(new Error('document already exist'), { errCode: -502001 }),
+      },
+    ];
 
-    mockState.transactionError = Object.assign(new Error('事务写冲突'), {
-      errCode: -502003,
-      errMsg: 'TransactionConflict',
-    });
-    await expect(repo.createPlayerWithOpenid('hash-conflict', samplePlayer)).resolves.toEqual({
-      created: false,
-      reason: 'openid_exists',
-    });
+    for (const { hash, error } of conflictErrors) {
+      mockState.transactionRejection = vi.fn<() => Promise<never>>().mockRejectedValue(error);
+      await expect(repo.createPlayerWithOpenid(hash, samplePlayer)).resolves.toEqual({
+        created: false,
+        reason: 'openid_exists',
+      });
+    }
   });
 
-  it('其他数据库错误原样抛出', async () => {
+  it('通用数据库错误、权限拒绝及含 11000 的普通错误原样抛出', async () => {
     const repo = createCloudbaseIdentityRepository();
-    mockState.transactionError = new Error('数据库连接超时');
+    const nonConflictErrors: { hash: string; error: Error }[] = [
+      { hash: 'hash-timeout', error: new Error('数据库连接超时') },
+      {
+        hash: 'hash-502001',
+        error: Object.assign(new Error('database request fail'), { errCode: -502001 }),
+      },
+      {
+        hash: 'hash-502003',
+        error: Object.assign(new Error('database permission denied'), { errCode: -502003 }),
+      },
+      { hash: 'hash-11000-ms', error: new Error('timeout after 11000ms') },
+    ];
 
-    await expect(repo.createPlayerWithOpenid('hash-err', samplePlayer)).rejects.toThrow(
-      '数据库连接超时',
-    );
+    for (const { hash, error } of nonConflictErrors) {
+      mockState.transactionRejection = vi.fn<() => Promise<never>>().mockRejectedValue(error);
+      await expect(repo.createPlayerWithOpenid(hash, samplePlayer)).rejects.toBe(error);
+    }
   });
 
   it('updateLastOnlineAt 更新 player 集合对应文档的活跃时间', async () => {

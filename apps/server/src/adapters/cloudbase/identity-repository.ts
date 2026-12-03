@@ -9,27 +9,22 @@ import { cloud } from './cloud';
 const PLAYER_COLLECTION = 'player';
 const PLAYER_OPENID_COLLECTION = 'player_openid';
 
-const DUPLICATE_CONFLICT_CODES = new Set<number | string>([
-  11000,
+const DUPLICATE_CONFLICT_CODES = new Set<string>([
   '11000',
-  -502001,
-  '-502001',
-  -502003,
-  '-502003',
+  'E11000',
   'DOCUMENT_ID_EXIST',
   'DuplicateKey',
-  'TransactionConflict',
+  'DATABASE_TRANSACTION_CONFLICT',
 ]);
 
 const DUPLICATE_CONFLICT_PATTERNS = [
   'e11000',
-  '11000',
   'document_id_exist',
-  'duplicatekey',
-  '-502001',
-  '-502003',
-  'transactionconflict',
   'duplicate',
+  'database_transaction_conflict',
+  'transaction conflict',
+  'transaction is conflict',
+  'already exist',
 ];
 
 interface CloudbaseQueryResult<T> {
@@ -83,11 +78,6 @@ function toPlayerDoc(record: StoredPlayerRecord): PlayerDoc {
 }
 
 function extractErrorText(error: unknown): string {
-  if (error instanceof Error) {
-    const withErrMsg = error as Error & { errMsg?: unknown };
-    const extra = typeof withErrMsg.errMsg === 'string' ? ` ${withErrMsg.errMsg}` : '';
-    return `${error.message}${extra}`;
-  }
   if (typeof error === 'object' && error !== null) {
     const record = error as Record<string, unknown>;
     const parts = [record.message, record.errMsg].filter(
@@ -105,7 +95,7 @@ function hasConflictCode(error: unknown): boolean {
     const value = record[key];
     if (
       (typeof value === 'string' || typeof value === 'number') &&
-      DUPLICATE_CONFLICT_CODES.has(value)
+      DUPLICATE_CONFLICT_CODES.has(String(value))
     ) {
       return true;
     }

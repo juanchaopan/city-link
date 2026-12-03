@@ -80,6 +80,29 @@ describe('身份服务', () => {
     expect(stored?.last_online_at).toBe(currentTime);
   });
 
+  it('跨零点乱序请求早于已有活跃自然日时不倒退覆写 last_online_at', async () => {
+    const repository = createMemoryIdentityRepository();
+    const updateSpy = vi.spyOn(repository, 'updateLastOnlineAt');
+    const laterTime = Date.parse('2026-11-02T00:00:01+08:00');
+    const earlierTime = Date.parse('2026-11-01T23:59:59+08:00');
+    let currentTime = laterTime;
+    const service = createIdentityService({
+      repository,
+      hashOpenid: memoryHashOpenid,
+      now: () => currentTime,
+    });
+
+    const first = await service.enter('wx-openid-skew');
+    currentTime = earlierTime;
+    const second = await service.enter('wx-openid-skew');
+
+    expect(second).toEqual({ playerId: first.playerId, serverTime: earlierTime });
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    const stored = await repository.findPlayerByOpenidHash(memoryHashOpenid('wx-openid-skew'));
+    expect(stored?.last_online_at).toBe(laterTime);
+  });
+
   it('不同 openid 会建立彼此独立的玩家档案', async () => {
     const repository = createMemoryIdentityRepository();
     const service = createIdentityService({

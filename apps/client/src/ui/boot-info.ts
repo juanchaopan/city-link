@@ -15,11 +15,25 @@ export interface BootInfo {
   show(data: BootInfoData | null): void;
 }
 
-/** 启动页在线信息块：展示服务端返回的玩家编号与北京时间。 */
-export function createBootInfo(initial: BootInfoData | null): BootInfo {
+/** 启动页在线信息块：展示服务端返回的玩家编号与北京时间，在窄屏下自动换行。 */
+export function createBootInfo(initial: BootInfoData | null, maxWidth: number): BootInfo {
   const view = new LayoutContainer();
-  const playerLabel = createText('', { fill: color.textPrimary, fontSize: fontSize.caption });
-  const timeLabel = createText('', { fill: color.textSecondary, fontSize: fontSize.caption });
+  const contentWidth = Math.max(0, maxWidth - space.m * 2);
+  const textWrap = {
+    wordWrap: true,
+    breakWords: true,
+    wordWrapWidth: contentWidth,
+  };
+  const playerLabel = createText('', {
+    fill: color.textPrimary,
+    fontSize: fontSize.caption,
+    ...textWrap,
+  });
+  const timeLabel = createText('', {
+    fill: color.textSecondary,
+    fontSize: fontSize.caption,
+    ...textWrap,
+  });
   view.addChild(playerLabel, timeLabel);
 
   const show = (data: BootInfoData | null) => {
@@ -35,6 +49,7 @@ export function createBootInfo(initial: BootInfoData | null): BootInfo {
       display: 'flex',
       flexDirection: 'column',
       alignItems: 'flex-start',
+      maxWidth,
       gap: space.xs,
       paddingLeft: space.m,
       paddingRight: space.m,

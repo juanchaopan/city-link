@@ -22,6 +22,8 @@ export function createBootScreen(size: BootScreenSize, boot: Store<BootState>): 
       height: size.height,
       paddingTop: size.insetTop,
       paddingBottom: size.insetBottom,
+      paddingLeft: tokens.space.l,
+      paddingRight: tokens.space.l,
       flexDirection: 'column',
       justifyContent: 'center',
       alignItems: 'center',
@@ -35,7 +37,8 @@ export function createBootScreen(size: BootScreenSize, boot: Store<BootState>): 
   });
   const initial = boot.get();
   const status = createStatusPill(initial.status);
-  const info = createBootInfo(initial.status === 'online' ? initial : null);
+  const infoMaxWidth = Math.max(0, size.width - tokens.space.l * 2);
+  const info = createBootInfo(initial.status === 'online' ? initial : null, infoMaxWidth);
 
   root.addChild(title, status.view, info.view);
   boot.subscribe((state) => {
