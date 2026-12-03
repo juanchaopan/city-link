@@ -1,7 +1,8 @@
 import { LayoutContainer } from '@pixi/layout/components';
 import type { Container } from 'pixi.js';
-import type { ConnectionState } from '../game/connection';
+import type { BootState } from '../game/connection';
 import type { Store } from '../game/store';
+import { createBootInfo } from './boot-info';
 import { createStatusPill } from './status-pill';
 import { createText } from './text';
 import { tokens } from './tokens';
@@ -13,11 +14,8 @@ export interface BootScreenSize {
   insetBottom: number;
 }
 
-/** 启动画面：游戏名和服务端连接状态。 */
-export function createBootScreen(
-  size: BootScreenSize,
-  connection: Store<ConnectionState>,
-): Container {
+/** 启动画面：游戏名、服务端连接状态与在线身份信息。 */
+export function createBootScreen(size: BootScreenSize, boot: Store<BootState>): Container {
   const root = new LayoutContainer({
     layout: {
       width: size.width,
@@ -35,11 +33,14 @@ export function createBootScreen(
     fontSize: tokens.fontSize.display,
     fontWeight: 'bold',
   });
-  const status = createStatusPill(connection.get());
+  const initial = boot.get();
+  const status = createStatusPill(initial.status);
+  const info = createBootInfo(initial.status === 'online' ? initial : null);
 
-  root.addChild(title, status.view);
-  connection.subscribe((state) => {
-    status.show(state);
+  root.addChild(title, status.view, info.view);
+  boot.subscribe((state) => {
+    status.show(state.status);
+    info.show(state.status === 'online' ? state : null);
   });
   return root;
 }
