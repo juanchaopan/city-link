@@ -1,0 +1,93 @@
+{
+  "generatedAt": "2026-12-03T05:05:10.670Z",
+  "nodeVersion": "v26.13.1",
+  "cpu": {
+    "model": "AMD Ryzen 9 7940HS w/ Radeon 780M Graphics     ",
+    "logicalCores": 16
+  },
+  "params": {
+    "N": 256,
+    "heightLevels": 5,
+    "slopeRun": 1,
+    "riverWidth": 5,
+    "maxBridgeSpan": 8,
+    "maxBridgeInterval": 32,
+    "minEdgeBuildableSpan": 24,
+    "buildableFloor": 0.6
+  },
+  "singleThread": {
+    "slots": 64,
+    "avgAttempts": 1.02,
+    "ms": {
+      "avg": 81.36,
+      "p50": 74.7,
+      "p95": 124.51,
+      "max": 161.01
+    },
+    "stagesAvgMs": {
+      "boundary": 0.55,
+      "coast": 0.07,
+      "riverRoute": 4.39,
+      "riverCarve": 0.2,
+      "lakes": 6.12,
+      "heightAndPropagate": 28.9,
+      "forestAndMineral": 8.92,
+      "edgeAndScore": 1.37,
+      "verify": 30.53,
+      "pack": 0.24
+    },
+    "memoryPeakMB": {
+      "rss": 110.1,
+      "heapUsed": 19.5
+    },
+    "fileSizeKB": {
+      "rawKB": 136.66,
+      "gzipAvgKB": 6.57,
+      "gzipMaxKB": 8.21,
+      "brotliAvgKB": 8.34,
+      "brotliMaxKB": 10.18
+    }
+  },
+  "contention": {
+    "quiet": {
+      "slots": 32,
+      "avgAttempts": 1,
+      "ms": {
+        "avg": 71.63,
+        "p50": 69.96,
+        "p95": 100.64,
+        "max": 106.45
+      },
+      "memoryPeakMB": {
+        "rss": 110.1,
+        "heapUsed": 21.4
+      }
+    },
+    "contended": {
+      "burners": 32,
+      "wallMs": 7843.7,
+      "slots": 32,
+      "avgAttempts": 1,
+      "ms": {
+        "avg": 244.92,
+        "p50": 239.73,
+        "p95": 301.6,
+        "max": 316.08
+      },
+      "memoryPeakMB": {
+        "rss": 351,
+        "heapUsed": 11.5
+      }
+    },
+    "amplification": {
+      "p50": 3.43,
+      "p95": 3,
+      "max": 2.97
+    },
+    "cloudbaseEstimateMs": {
+      "singleSlotP95At4x": 498,
+      "singleSlotP95At8x": 996,
+      "chunk4SlotsAt8x": 2604
+    }
+  }
+}
