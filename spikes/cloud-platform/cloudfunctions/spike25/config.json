@@ -1,0 +1,13 @@
+{
+  "timeout": 60,
+  "permissions": {
+    "openapi": []
+  },
+  "triggers": [
+    {
+      "name": "minuteTick",
+      "type": "timer",
+      "config": "0 * * * * * *"
+    }
+  ]
+}

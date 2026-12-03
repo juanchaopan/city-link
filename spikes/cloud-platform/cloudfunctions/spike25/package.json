@@ -1,0 +1,10 @@
+{
+  "name": "spike25",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Issue #25 云开发与微信平台限制实测探针，用完删除",
+  "main": "index.js",
+  "dependencies": {
+    "wx-server-sdk": "4.0.2"
+  }
+}

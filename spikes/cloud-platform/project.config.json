@@ -1,0 +1,12 @@
+{
+  "appid": "wx6d2720f10f885207",
+  "compileType": "game",
+  "projectname": "city-link-spike25",
+  "cloudfunctionRoot": "cloudfunctions/",
+  "setting": {
+    "es6": true,
+    "enhance": true,
+    "minified": false,
+    "urlCheck": false
+  }
+}
