@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // 发布到微信：部署 game 云函数，再把小游戏上传为体验版。提审和发布由维护者在微信后台操作。
-// 由 .github/workflows/deploy.yml 在推送 v* 标签后运行，运行前要先 pnpm build。
+// 由 /deploy production 手动触发 .github/workflows/deploy.yml 运行，运行前要先 task build。
+// 说明见 .docs/decisions/0007-deployment-and-environments.md。
 // 环境变量：RELEASE_VERSION 版本号；MINIPROGRAM_PRIVATE_KEY_PATH 微信代码上传密钥的路径。
 import { readFileSync } from 'node:fs';
 import ci from 'miniprogram-ci';

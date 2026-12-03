@@ -1,5 +1,5 @@
 // 架构规则：共用库的依赖方向、客户端五层、服务端模块化单体。
-// 说明见 docs/architecture/overview.md 和 .claude/rules/。由 scripts/arch-check.mjs 运行（pnpm arch），违反任何一条，自检和 CI 都会失败。
+// 说明见 .docs/architecture.md 和 .claude/rules/。由 scripts/arch-check.mjs 运行（task arch），违反任何一条，自检和 CI 都会失败。
 const client = '^apps/client/src';
 const server = '^apps/server/src';
 const pixi = 'node_modules/(pixi[.]js|@pixi|yoga-layout)/';

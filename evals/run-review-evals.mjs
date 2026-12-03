@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 给 AI 审查员打分：把过去真实出过 bug 的改动（以及确认没问题的改动）重新交给审查员，
-// 统计它抓到了多少 bug、在干净的改动上误报了多少。改了 REVIEW.md、CLAUDE.md 或换了模型后跑一次，
+// 统计它抓到了多少 bug、在干净的改动上误报了多少。改了 REVIEW.md、AGENTS.md 或换了模型后跑一次，
 // 分数没有上升就撤回那次修改。每次的结果追加到 evals/results.jsonl。
 //
 // 用法：node evals/run-review-evals.mjs [案例 id ...]
@@ -49,14 +49,14 @@ function readRepoFile(name) {
 
 function buildPrompt(diff) {
   return [
-    '你是这个项目的代码审查员。下面是项目规范（CLAUDE.md）、审查标准（REVIEW.md）和一段待审查的 diff。',
+    '你是这个项目的代码审查员。下面是项目规范（AGENTS.md）、审查标准（REVIEW.md）和一段待审查的 diff。',
     '找出这段 diff 引入的真实问题，按 REVIEW.md 的要求判断严重程度。',
     '只输出一个 JSON 数组，不要输出任何其他文字。每个元素的格式：',
     '{"file": "相对仓库根目录的路径", "line": 改动后文件中的行号, "severity": "Important" | "Nit" | "Pre-existing", "summary": "一句话说明"}',
     '没有问题就输出 []。',
     '',
-    '=== CLAUDE.md ===',
-    readRepoFile('CLAUDE.md'),
+    '=== AGENTS.md ===',
+    readRepoFile('AGENTS.md'),
     '',
     '=== REVIEW.md ===',
     readRepoFile('REVIEW.md'),

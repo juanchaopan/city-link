@@ -5,7 +5,7 @@ paths:
 
 # PixiJS 小游戏规范：client
 
-来源：ADR-0003、ADR-0004、ADR-0008 和探针的真机结果。格式由 Prettier 负责，类型和常见问题由 TypeScript 严格模式和 ESLint 检查，分层由 dependency-cruiser（根目录 `.dependency-cruiser.cjs`，`pnpm arch`）检查；这里写需要判断的部分。
+来源：ADR-0003、ADR-0004、ADR-0008 和探针的真机结果。格式由 Prettier 负责，类型和常见问题由 TypeScript 严格模式和 ESLint 检查，分层由 dependency-cruiser（根目录 `.dependency-cruiser.cjs`，`task arch`）检查；这里写需要判断的部分。
 
 ## 分层
 
@@ -29,7 +29,7 @@ apps/client/
 └── config/wechat.json AppID 和云环境
 ```
 
-由 `pnpm arch` 和 `pnpm lint` 强制：
+由 `task arch` 和 `task lint` 强制：
 
 - 依赖方向：`ui` → `render` → `game` → `net` → `platform`。`render` 也可以直接用 `platform`，`ui` 不能直接用 `net` 和 `platform`。
 - `game` 不依赖 Pixi，这样模拟可以脱离画面运行和测试。它只用 `libs/terrain` 的类型。
@@ -72,5 +72,5 @@ apps/client/
 ## 测试
 
 - `game`、`net` 用 Vitest 测，不依赖 Pixi；用假的 `CallGame` 代替服务端。
-- 画面用效果页截图回归：`pnpm visual`。外观是有意改的时候运行 `pnpm visual:update`，把新基准图和代码一起提交，并在 PR 里写明变化。两个命令都要 Docker 正在运行。
+- 画面用效果页截图回归：`task test-visual`。外观是有意改的时候运行 `task test-visual-update`，把新基准图和代码一起提交，并在 PR 里写明变化。两个命令都要 Docker 正在运行。
 - 网页截图不代表微信真机。改了 `platform/wx`、`vite/` 或升级 Pixi 时，要用 `pnpm --filter @city-link/client build:wx` 构建，再用开发者工具打开 `apps/client/dist/wx` 验证。
