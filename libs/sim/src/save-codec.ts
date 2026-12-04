@@ -154,6 +154,7 @@ export function createInitialCitySave(options: InitialCitySaveOptions = {}): Cit
 }
 
 function encodeLocalStateSection(local: CitySaveLocalState): Uint8Array {
+  assertBoundedCount(local.seenNewTags.length, MAX_SEEN_NEW_TAGS, 'seenNewTags');
   const writer = new ByteWriter(64 + local.seenNewTags.length * 16);
   writer.writeSafeInt64(local.localNetSinceAck);
   writer.writeU16(local.tutorialStep);
@@ -284,9 +285,15 @@ export function encodeCitySave(save: CitySaveData): EncodedCitySave {
   const payload = buildSavePayload(save);
   const checksum = crc32(payload);
   const raw = new Uint8Array(SAVE_HEADER_BYTES + payload.byteLength);
+  if (raw.byteLength > MAX_SAVE_RAW_BYTES) {
+    throw new Error(`Encoded save raw size exceeds limit: ${String(raw.byteLength)}`);
+  }
   writeSaveHeader(raw, save.header, payload.byteLength, checksum);
   raw.set(payload, SAVE_HEADER_BYTES);
   const bytes = compressGzipDeterministic(raw);
+  if (bytes.byteLength > MAX_SAVE_COMPRESSED_BYTES) {
+    throw new Error(`Encoded save compressed size exceeds limit: ${String(bytes.byteLength)}`);
+  }
   return { bytes, saveHash: computeSaveHash(bytes) };
 }
 

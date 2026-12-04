@@ -54,7 +54,8 @@ export function ceilDiv(numerator: number, denominator: number): number {
 
 /**
  * 纯安全整数二分累加计算 floor(a * b / d) 与余数，要求 0 <= a < d 且 0 <= b < d。
- * 保证中间值不超过 2 * d，永不发生安全整数溢出。
+ * 使用无溢出差值比较（不计算 remainder + x 或 x * 2 的越界中间值），
+ * 保证任意 1 <= d <= Number.MAX_SAFE_INTEGER 均严格不丢精度。
  */
 function smallMulDivMod(a: number, b: number, d: number): { quotient: number; remainder: number } {
   let quotient = 0;
@@ -64,22 +65,22 @@ function smallMulDivMod(a: number, b: number, d: number): { quotient: number; re
 
   while (y > 0) {
     if (y % 2 === 1) {
-      const nextRem = remainder + x;
-      if (nextRem >= d) {
+      const gap = d - remainder;
+      if (x >= gap) {
         quotient += 1;
-        remainder = nextRem - d;
+        remainder = x - gap;
       } else {
-        remainder = nextRem;
+        remainder += x;
       }
     }
     y = intDiv(y, 2);
     if (y > 0) {
-      const doubled = x * 2;
-      if (doubled >= d) {
+      const gap = d - x;
+      if (x >= gap) {
         quotient += y;
-        x = doubled - d;
+        x = x - gap;
       } else {
-        x = doubled;
+        x += x;
       }
     }
   }

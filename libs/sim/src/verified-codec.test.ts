@@ -139,9 +139,48 @@ describe('verified-codec (CTVF v1)', () => {
     expect(() => decodeVerifiedState(gzipSync(badCrc, { mtime: 0 }))).toThrow(/CRC32/i);
   });
 
-  it('拒绝超限解压炸弹', () => {
+  it('拒绝超限解压炸弹与伪造 ISIZE 炸弹', () => {
     const bombRaw = new Uint8Array(8 * 1024 * 1024 + 32);
     const bombGz = gzipSync(bombRaw, { mtime: 0 });
     expect(() => decodeVerifiedState(bombGz)).toThrow(/Uncompressed size out of bounds/i);
+
+    const forgedGz = gzipSync(new Uint8Array(12 * 1024 * 1024), { mtime: 0 }).slice();
+    new DataView(forgedGz.buffer).setUint32(forgedGz.byteLength - 4, 128, true);
+    expect(() => decodeVerifiedState(forgedGz)).toThrow(/exceeds bound/i);
+  });
+
+  it('编码侧对称校验上限，绝不写出解码侧无法读回的 CTVF', () => {
+    const badRoad = makeSampleVerifiedState();
+    badRoad.roads = [
+      {
+        id: 1,
+        grade: 'two_lane',
+        elevated: false,
+        tiles: Array.from({ length: 4_097 }, (_, i) => i),
+        length: 4_097,
+      },
+    ];
+    expect(() => encodeVerifiedState(badRoad)).toThrow(/segment\.tiles count out of range/i);
+
+    const badPorts = makeSampleVerifiedState();
+    badPorts.ports = Array.from({ length: 257 }, (_, i) => ({
+      pairId: `p_${String(i)}`,
+      kind: 'highway' as const,
+      side: 'a' as const,
+    }));
+    expect(() => encodeVerifiedState(badPorts)).toThrow(/ports count out of range/i);
+
+    const badSaleCaps = makeSampleVerifiedState();
+    badSaleCaps.saleCaps = { latestRegionGameDate: 1, ratesMilli: {} };
+    for (let i = 0; i < 1_025; i++) {
+      badSaleCaps.saleCaps.ratesMilli[`k_${String(i)}`] = 1_000;
+    }
+    expect(() => encodeVerifiedState(badSaleCaps)).toThrow(/saleCaps count out of range/i);
+
+    const badBuilding = makeSampleVerifiedState();
+    const b0 = badBuilding.buildings[0];
+    if (!b0) throw new Error('expected sample building');
+    badBuilding.buildings = [{ ...b0, width: 17 }];
+    expect(() => encodeVerifiedState(badBuilding)).toThrow(/footprint exceeds bounds/i);
   });
 });

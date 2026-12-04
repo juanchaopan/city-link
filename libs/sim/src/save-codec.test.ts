@@ -151,5 +151,20 @@ describe('save-codec (CTSV v1)', () => {
     const bombRaw = new Uint8Array(8 * 1024 * 1024 + 64);
     const bombGz = gzipSync(bombRaw, { mtime: 0 });
     expect(() => decodeCitySave(bombGz)).toThrow(/Uncompressed size out of bounds/i);
+
+    // 伪造 ISIZE 为合法小值但实际解压超限
+    const forgedGz = gzipSync(new Uint8Array(10 * 1024 * 1024), { mtime: 0 }).slice();
+    new DataView(forgedGz.buffer).setUint32(forgedGz.byteLength - 4, 128, true);
+    expect(() => decodeCitySave(forgedGz)).toThrow(/exceeds bound/i);
+  });
+
+  it('编码侧对称校验上限，超限时立即抛错', () => {
+    const badTags = makeSampleSave();
+    badTags.localState.seenNewTags = Array.from({ length: 513 }, (_, i) => `tag_${String(i)}`);
+    expect(() => encodeCitySave(badTags)).toThrow(/seenNewTags count out of range/i);
+
+    const badRail = makeSampleSave();
+    badRail.rails = [{ id: 1, tiles: Array.from({ length: 4_097 }, (_, i) => i), length: 4_097 }];
+    expect(() => encodeCitySave(badRail)).toThrow(/segment\.tiles count out of range/i);
   });
 });

@@ -46,6 +46,8 @@ export {
   applyZonePatches,
   computeHourlyMaintenanceFloor,
   computeVerifiedTotals,
+  estimateChangesBuildCostFloor,
+  getEffectiveSegmentLength,
   getFacilityBuildCost,
   getFacilityConstructionSec,
   getFacilityDailyMaintenance,
@@ -53,10 +55,17 @@ export {
   getZoneTileBuildCost,
   hasActiveAgriTechPark,
   hasActiveRewardBuilding,
+  isKnownFacility,
   isObjectOperational,
+  MAX_INCOMING_ZONE_PATCH_TILES,
 } from './sync-costs';
 export type { AppliedZoneChanges, BudgetByService, PolicyTier } from './sync-costs';
-export { calculateOfflineClaim, verifyBaselineRebuild, verifySyncBatch } from './sync-verify';
+export {
+  buildBaselineChangesFromSave,
+  calculateOfflineClaim,
+  verifyBaselineRebuild,
+  verifySyncBatch,
+} from './sync-verify';
 export type {
   CalculateOfflineClaimInput,
   CalculateOfflineClaimResult,

@@ -24,6 +24,7 @@ import { assertBoundedCount, ByteReader, ByteWriter } from './binary-io';
 
 const MAP_GRID_SIZE = 256;
 const MAP_TILE_COUNT = MAP_GRID_SIZE * MAP_GRID_SIZE;
+const MAX_BUILDING_FOOTPRINT_DIM = 16;
 const MAX_ZONE_PATCHES = MAP_TILE_COUNT;
 const MAX_BUILDINGS = 65_536;
 const MAX_ROADS = 65_536;
@@ -116,11 +117,88 @@ export function decodeBorderPortKind(code: number): BorderPortKind {
   return codeToEnum(BORDER_PORT_KINDS, code, 'BorderPortKind');
 }
 
+function assertZonePatchBounds(start: number, runCount: number): void {
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(runCount) ||
+    start < 0 ||
+    runCount < 1 ||
+    start + runCount > MAP_TILE_COUNT
+  ) {
+    throw new Error(
+      `ZonePatch out of 256x256 bounds: start=${String(start)}, count=${String(runCount)}`,
+    );
+  }
+}
+
+function assertFootprintInBounds(
+  id: number,
+  label: string,
+  dims: { anchorX: number; anchorY: number; width: number; depth: number; maxDim: number },
+): void {
+  const { anchorX, anchorY, width, depth, maxDim } = dims;
+  if (
+    width < 1 ||
+    depth < 1 ||
+    width > maxDim ||
+    depth > maxDim ||
+    anchorX < 0 ||
+    anchorY < 0 ||
+    anchorX + width > MAP_GRID_SIZE ||
+    anchorY + depth > MAP_GRID_SIZE
+  ) {
+    throw new Error(`${label} #${String(id)} footprint exceeds bounds`);
+  }
+}
+
+function assertBuildingInvariants(
+  b: Pick<SyncBuilding, 'id' | 'anchorX' | 'anchorY' | 'width' | 'depth' | 'stars'>,
+): void {
+  assertFootprintInBounds(b.id, 'Building', {
+    anchorX: b.anchorX,
+    anchorY: b.anchorY,
+    width: b.width,
+    depth: b.depth,
+    maxDim: MAX_BUILDING_FOOTPRINT_DIM,
+  });
+  if (b.stars < 1 || b.stars > 4) {
+    throw new Error(`Building #${String(b.id)} invalid stars: ${String(b.stars)}`);
+  }
+}
+
+function assertFacilityInvariants(
+  obj: Pick<
+    SyncFacilityObject,
+    'id' | 'anchorX' | 'anchorY' | 'width' | 'depth' | 'startedAt' | 'finishAt'
+  >,
+): void {
+  assertFootprintInBounds(obj.id, 'Facility', {
+    anchorX: obj.anchorX,
+    anchorY: obj.anchorY,
+    width: obj.width,
+    depth: obj.depth,
+    maxDim: MAP_GRID_SIZE,
+  });
+  if (obj.finishAt < obj.startedAt) {
+    throw new Error(`Facility #${String(obj.id)} finishAt precedes startedAt`);
+  }
+}
+
+function assertConstructionInvariants(
+  c: Pick<SyncConstruction, 'id' | 'startedAt' | 'finishAt'>,
+): void {
+  if (c.finishAt < c.startedAt) {
+    throw new Error(`Construction #${String(c.id)} finishAt precedes startedAt`);
+  }
+}
+
 /** 编码 RLE 分区段数组。 */
 export function encodeZonePatchesSection(patches: readonly ZonePatch[]): Uint8Array {
+  assertBoundedCount(patches.length, MAX_ZONE_PATCHES, 'zonePatches');
   const writer = new ByteWriter(4 + patches.length * 6);
   writer.writeU32(patches.length);
   for (const patch of patches) {
+    assertZonePatchBounds(patch.start, patch.count);
     writer.writeU16(patch.start);
     writer.writeU32(patch.count);
     writer.writeU8(encodeZoneType(patch.zone));
@@ -139,11 +217,7 @@ export function decodeZonePatchesSection(bytes: Uint8Array): ZonePatch[] {
     const runCount = reader.readU32();
     const zone = decodeZoneType(reader.readU8());
     const densityCap = decodeDensityTier(reader.readU8());
-    if (runCount < 1 || start + runCount > MAP_TILE_COUNT) {
-      throw new Error(
-        `ZonePatch out of 256x256 bounds: start=${String(start)}, count=${String(runCount)}`,
-      );
-    }
+    assertZonePatchBounds(start, runCount);
     result.push({ start, count: runCount, zone, densityCap });
   }
   return result;
@@ -164,6 +238,7 @@ function readTuple4U32(reader: ByteReader): [number, number, number, number] {
 }
 
 function writeBuilding(writer: ByteWriter, b: SyncBuilding): void {
+  assertBuildingInvariants(b);
   writer.writeU32(b.id);
   writer.writeU8(enumToCode(BUILDING_TYPES, b.type, 'BuildingType'));
   writer.writeU8(b.anchorX);
@@ -201,17 +276,7 @@ function readBuilding(reader: ByteReader): SyncBuilding {
   const jobsByStars = readTuple4U32(reader);
   const status = codeToEnum(OBJECT_STATUSES, reader.readU8(), 'ObjectStatus');
   const statusSince = reader.readSafeInt64();
-  if (
-    width < 1 ||
-    depth < 1 ||
-    anchorX + width > MAP_GRID_SIZE ||
-    anchorY + depth > MAP_GRID_SIZE
-  ) {
-    throw new Error(`Building #${String(id)} footprint exceeds 256x256 bounds`);
-  }
-  if (stars < 1 || stars > 4) {
-    throw new Error(`Building #${String(id)} invalid stars: ${String(stars)}`);
-  }
+  assertBuildingInvariants({ id, anchorX, anchorY, width, depth, stars });
   return {
     id,
     type,
@@ -235,6 +300,7 @@ function readBuilding(reader: ByteReader): SyncBuilding {
 
 /** 编码建筑列表段。 */
 export function encodeBuildingsSection(buildings: readonly SyncBuilding[]): Uint8Array {
+  assertBoundedCount(buildings.length, MAX_BUILDINGS, 'buildings');
   const writer = new ByteWriter(4 + buildings.length * 72);
   writer.writeU32(buildings.length);
   for (const building of buildings) {
@@ -255,8 +321,15 @@ export function decodeBuildingsSection(bytes: Uint8Array): SyncBuilding[] {
 }
 
 function writeTilesArray(writer: ByteWriter, tiles: readonly number[]): void {
-  writer.writeU16(tiles.length);
+  const count = assertBoundedCount(tiles.length, MAX_TILES_PER_SEGMENT, 'segment.tiles');
+  if (count < 1) {
+    throw new Error('Segment tiles cannot be empty');
+  }
+  writer.writeU16(count);
   for (const tile of tiles) {
+    if (!Number.isSafeInteger(tile) || tile < 0 || tile >= MAP_TILE_COUNT) {
+      throw new Error(`Segment tile index out of range: ${String(tile)}`);
+    }
     writer.writeU16(tile);
   }
 }
@@ -275,6 +348,7 @@ function readTilesArray(reader: ByteReader): number[] {
 
 /** 编码道路段列表。 */
 export function encodeRoadsSection(roads: readonly SyncRoadSegment[]): Uint8Array {
+  assertBoundedCount(roads.length, MAX_ROADS, 'roads');
   const writer = new ByteWriter(4 + roads.length * 24);
   writer.writeU32(roads.length);
   for (const road of roads) {
@@ -305,6 +379,7 @@ export function decodeRoadsSection(bytes: Uint8Array): SyncRoadSegment[] {
 
 /** 编码铁路段列表。 */
 export function encodeRailsSection(rails: readonly SyncRailSegment[]): Uint8Array {
+  assertBoundedCount(rails.length, MAX_RAILS, 'rails');
   const writer = new ByteWriter(4 + rails.length * 20);
   writer.writeU32(rails.length);
   for (const rail of rails) {
@@ -331,9 +406,11 @@ export function decodeRailsSection(bytes: Uint8Array): SyncRailSegment[] {
 
 /** 编码设施对象列表。 */
 export function encodeFacilitiesSection(objects: readonly SyncFacilityObject[]): Uint8Array {
+  assertBoundedCount(objects.length, MAX_FACILITIES, 'objects');
   const writer = new ByteWriter(4 + objects.length * 40);
   writer.writeU32(objects.length);
   for (const obj of objects) {
+    assertFacilityInvariants(obj);
     writer.writeU32(obj.id);
     writer.writeU8(enumToCode(FACILITY_KINDS, obj.kind, 'FacilityKind'));
     writer.writeString(obj.subtype);
@@ -366,17 +443,7 @@ export function decodeFacilitiesSection(bytes: Uint8Array): SyncFacilityObject[]
     const status = codeToEnum(OBJECT_STATUSES, reader.readU8(), 'ObjectStatus');
     const startedAt = reader.readSafeInt64();
     const finishAt = reader.readSafeInt64();
-    if (
-      width < 1 ||
-      depth < 1 ||
-      anchorX + width > MAP_GRID_SIZE ||
-      anchorY + depth > MAP_GRID_SIZE
-    ) {
-      throw new Error(`Facility #${String(id)} footprint exceeds 256x256 bounds`);
-    }
-    if (finishAt < startedAt) {
-      throw new Error(`Facility #${String(id)} finishAt precedes startedAt`);
-    }
+    assertFacilityInvariants({ id, anchorX, anchorY, width, depth, startedAt, finishAt });
     result.push({
       id,
       kind,
@@ -396,9 +463,11 @@ export function decodeFacilitiesSection(bytes: Uint8Array): SyncFacilityObject[]
 
 /** 编码在建/拆除中工程记录列表。 */
 export function encodeConstructionsSection(constructions: readonly SyncConstruction[]): Uint8Array {
+  assertBoundedCount(constructions.length, MAX_CONSTRUCTIONS, 'constructions');
   const writer = new ByteWriter(4 + constructions.length * 48);
   writer.writeU32(constructions.length);
   for (const c of constructions) {
+    assertConstructionInvariants(c);
     writer.writeU32(c.id);
     writer.writeU32(c.objectId);
     writer.writeU8(enumToCode(CONSTRUCTION_KINDS, c.kind, 'ConstructionKind'));
@@ -433,9 +502,7 @@ export function decodeConstructionsSection(bytes: Uint8Array): SyncConstruction[
     const undoUntil = reader.readSafeInt64();
     const hasBorderPortRef = reader.readBool();
     const borderPortRef = hasBorderPortRef ? reader.readString() : undefined;
-    if (finishAt < startedAt) {
-      throw new Error(`Construction #${String(id)} finishAt precedes startedAt`);
-    }
+    assertConstructionInvariants({ id, startedAt, finishAt });
     const item: SyncConstruction = {
       id,
       objectId,

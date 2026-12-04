@@ -18,18 +18,22 @@ import type {
   SyncRoadSegment,
   TaxByClass,
 } from '@city-link/protocol';
+import { encodeDensityTier, encodeZoneType } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE, CURRENCY_SUBUNIT_PER_YUAN } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { integerSqrt } from './config/validate-helpers';
 import { clampInt, decayByHalfLife, floorDiv, mulDivCeil, mulDivFloor } from './fixed-math';
+import type { CitySaveData } from './save-codec';
 import {
   applyZonePatches,
-  computeHourlyMaintenanceFloor,
   computeVerifiedTotals,
+  findRewardBuilding,
+  getEffectiveSegmentLength,
   getFacilityBuildCost,
   getFacilityConstructionSec,
   getRoadCostConfig,
   hasActiveAgriTechPark,
+  isKnownFacility,
 } from './sync-costs';
 import type { BudgetByService, PolicyTier } from './sync-costs';
 import { createEmptyVerifiedState, VERIFIED_DATA_VERSION } from './verified-codec';
@@ -43,6 +47,14 @@ import type {
 export { decayByHalfLife } from './fixed-math';
 export type { BudgetByService, PolicyTier } from './sync-costs';
 
+const MAP_GRID_SIZE = 256;
+const MAP_TILE_COUNT = MAP_GRID_SIZE * MAP_GRID_SIZE;
+const MAX_BUILDINGS_PER_CITY = 16_384;
+const MAX_BUILDING_FOOTPRINT_DIM = 16;
+const MAX_FACILITIES_PER_CITY = 16_384;
+const MAX_ROADS_PER_CITY = 65_536;
+const MAX_RAILS_PER_CITY = 65_536;
+const MAX_CONSTRUCTIONS_PER_CITY = 16_384;
 const MAX_SALE_RATE_MILLI = 1_000;
 const MS_PER_SEC = 1_000;
 
@@ -74,11 +86,19 @@ export type SyncClipReason =
   | 'STARTED_AT_CLAMPED'
   | 'FINISH_AT_CLAMPED'
   | 'PREMATURE_COMPLETION'
+  | 'BUILDING_FOOTPRINT_INVALID'
+  | 'BUILDING_COUNT_CAPPED'
+  | 'BUILDING_OVERLAP'
+  | 'BUILDING_OUTSIDE_ZONE'
   | 'BUILDING_STAR_CAPPED'
   | 'BUILDING_RESIDENTS_CAPPED'
   | 'BUILDING_JOBS_CAPPED'
   | 'BUILDING_JOB_STAR_CAPPED'
+  | 'FACILITY_REJECTED'
+  | 'CONSTRUCTION_REJECTED'
+  | 'CONSTRUCTION_PAID_CLAMPED'
   | 'UNKNOWN_CANCELLED_CONSTRUCTION'
+  | 'ZONE_PATCH_LIMIT_EXCEEDED'
   | 'TAX_CAPPED_RESIDENTIAL'
   | 'TAX_CAPPED_COMMERCIAL'
   | 'TAX_CAPPED_INDUSTRIAL'
@@ -109,6 +129,8 @@ export interface VerifySyncBatchInput {
   newlyAppliedCredits: readonly PendingCredit[];
   /** 服务端已执行广告记录的工程加速秒数映射（constructionId -> speedupSec）。 */
   adSpeedupsByConstructionId?: Readonly<Record<number, number>>;
+  /** 服务端在 border_pair.cancelled_construction 中确认取消的工程 ID 集合（仅此集合享受服务端取消全额退款）。 */
+  serverCancelledConstructionIds?: ReadonlySet<number>;
   config?: BalanceConfig;
 }
 
@@ -169,6 +191,10 @@ export interface VerifyBaselineRebuildInput {
   serverNow: number;
   existingPorts?: readonly VerifiedPort[];
   existingSaleCaps?: VerifiedSaleCaps;
+  /** 服务端已执行广告记录的工程加速秒数映射（constructionId -> speedupSec）。 */
+  adSpeedups?: Readonly<Record<number, number>>;
+  /** 当服务端已亲自校验云存档 sha256 === save_hash 并解码时为 true，保留存档内已核实 active 状态。 */
+  trustActiveObjectsFromVerifiedSave?: boolean;
   config?: BalanceConfig;
 }
 
@@ -348,127 +374,266 @@ function computeMaxBuildingJobs(
   return Math.max(1, mulDivCeil(area, base.agricultureJobsBps, BPS_SCALE));
 }
 
+function computeRoadSegmentDeltaCost(
+  road: SyncRoadSegment,
+  prev: SyncRoadSegment | undefined,
+  nextLen: number,
+  config: BalanceConfig,
+): number {
+  const nextUnit = getRoadCostConfig(road.grade, road.elevated, config).buildCost;
+  if (!prev) {
+    return nextLen * nextUnit;
+  }
+  const prevLen = getEffectiveSegmentLength(prev);
+  const prevUnit = getRoadCostConfig(prev.grade, prev.elevated, config).buildCost;
+  const commonLen = Math.min(prevLen, nextLen);
+  const addedLen = Math.max(0, nextLen - prevLen);
+  const upgradeDelta = Math.max(0, nextUnit - prevUnit);
+  return commonLen * upgradeDelta + addedLen * nextUnit;
+}
+
+function addCostById(map: Map<number, number>, id: number, amount: number): void {
+  if (amount > 0) {
+    map.set(id, (map.get(id) ?? 0) + amount);
+  }
+}
+
+interface InfraApplyResult {
+  roads: SyncRoadSegment[];
+  rails: SyncRailSegment[];
+  roadsMap: Map<number, SyncRoadSegment>;
+  railsMap: Map<number, SyncRailSegment>;
+  infraBuildCostFloor: number;
+  infraBuildCostById: Map<number, number>;
+}
+
 function applyRoadAndRailChanges(
   prevRoads: readonly SyncRoadSegment[],
   prevRails: readonly SyncRailSegment[],
   changes: SyncChanges,
   config: BalanceConfig,
-): { roads: SyncRoadSegment[]; rails: SyncRailSegment[]; infraBuildCostFloor: number } {
+): InfraApplyResult {
   const roadsMap = indexById(prevRoads);
   for (const id of changes.roadsRemove) {
     roadsMap.delete(id);
   }
+  const infraBuildCostById = new Map<number, number>();
   let infraBuildCostFloor = 0;
   for (const road of changes.roadsUpsert) {
     const prev = roadsMap.get(road.id);
-    const addedLength = prev ? Math.max(0, road.length - prev.length) : road.length;
-    if (addedLength > 0) {
-      infraBuildCostFloor +=
-        addedLength * getRoadCostConfig(road.grade, road.elevated, config).buildCost;
-    }
-    roadsMap.set(road.id, road);
+    if (!prev && roadsMap.size >= MAX_ROADS_PER_CITY) continue;
+    const nextLen = getEffectiveSegmentLength(road);
+    const cost = computeRoadSegmentDeltaCost(road, prev, nextLen, config);
+    infraBuildCostFloor += cost;
+    addCostById(infraBuildCostById, road.id, cost);
+    roadsMap.set(road.id, { ...road, length: nextLen });
   }
 
   const railsMap = indexById(prevRails);
   for (const id of changes.railsRemove) {
     railsMap.delete(id);
   }
+  const railUnitCost = config.money.transportInfra.railTrack.buildCost;
   for (const rail of changes.railsUpsert) {
     const prev = railsMap.get(rail.id);
-    const addedLength = prev ? Math.max(0, rail.length - prev.length) : rail.length;
-    if (addedLength > 0) {
-      infraBuildCostFloor += addedLength * config.money.transportInfra.railTrack.buildCost;
-    }
-    railsMap.set(rail.id, rail);
+    if (!prev && railsMap.size >= MAX_RAILS_PER_CITY) continue;
+    const nextLen = getEffectiveSegmentLength(rail);
+    const prevLen = prev ? getEffectiveSegmentLength(prev) : 0;
+    const cost = Math.max(0, nextLen - prevLen) * railUnitCost;
+    infraBuildCostFloor += cost;
+    addCostById(infraBuildCostById, rail.id, cost);
+    railsMap.set(rail.id, { ...rail, length: nextLen });
   }
 
   return {
     roads: sortedValuesById(roadsMap),
     rails: sortedValuesById(railsMap),
+    roadsMap,
+    railsMap,
     infraBuildCostFloor,
+    infraBuildCostById,
   };
 }
 
-function computeCancelRefund(prev: SyncConstruction, serverNow: number): number {
-  if (serverNow <= prev.undoUntil || prev.borderPortRef !== undefined) {
+function computeCancelRefund(
+  prev: SyncConstruction,
+  serverNow: number,
+  serverCancelledIds?: ReadonlySet<number>,
+): number {
+  if (serverCancelledIds?.has(prev.id) || prev.kind === 'demolish') {
+    return prev.paid;
+  }
+  if (serverNow >= prev.finishAt) {
+    return 0;
+  }
+  if (serverNow <= prev.undoUntil) {
     return prev.paid;
   }
   const totalMs = prev.finishAt - prev.startedAt;
   if (totalMs <= 0) {
     return 0;
   }
-  const remainingMs = Math.max(0, prev.finishAt - serverNow);
+  const remainingMs = prev.finishAt - serverNow;
   return mulDivFloor(prev.paid, Math.min(remainingMs, totalMs), totalMs);
 }
 
 function applyConstructionsCancel(
   constructionsMap: Map<number, SyncConstruction>,
-  changes: SyncChanges,
+  cancelledIdSet: ReadonlySet<number>,
   serverNow: number,
+  serverCancelledIds: ReadonlySet<number> | undefined,
   clips: ClipCollector,
 ): number {
-  const allCancelledIds = new Set<number>([
-    ...changes.constructionsCancel.cancelledIds,
-    ...changes.constructionsCancel.clientCancelledBorderConstructionIds,
-  ]);
   let validCancelRefund = 0;
-  for (const cancelId of allCancelledIds) {
+  for (const cancelId of cancelledIdSet) {
     const prev = constructionsMap.get(cancelId);
     if (!prev) {
       clips.add('UNKNOWN_CANCELLED_CONSTRUCTION');
       continue;
     }
-    validCancelRefund += computeCancelRefund(prev, serverNow);
+    validCancelRefund += computeCancelRefund(prev, serverNow, serverCancelledIds);
     constructionsMap.delete(cancelId);
   }
   return validCancelRefund;
 }
 
-function collectObjectSpeedupSec(
-  constructions: readonly SyncConstruction[],
+function collectDedupedObjectSpeedupSec(
+  constructionsMap: Map<number, SyncConstruction>,
+  upserts: readonly SyncConstruction[],
+  cancelledIdSet: ReadonlySet<number>,
   adSpeedups: Readonly<Record<number, number>>,
 ): Map<number, number> {
+  const targetByConstructionId = new Map<number, number>();
+  for (const c of constructionsMap.values()) {
+    targetByConstructionId.set(c.id, c.objectId);
+  }
+  for (const raw of upserts) {
+    if (!cancelledIdSet.has(raw.id) && !targetByConstructionId.has(raw.id)) {
+      targetByConstructionId.set(raw.id, raw.objectId);
+    }
+  }
   const byObjectId = new Map<number, number>();
-  for (const c of constructions) {
-    const sec = adSpeedups[c.id] ?? 0;
+  for (const [constructionId, objectId] of targetByConstructionId.entries()) {
+    const sec = adSpeedups[constructionId] ?? 0;
     if (sec > 0) {
-      byObjectId.set(c.objectId, (byObjectId.get(c.objectId) ?? 0) + sec);
+      byObjectId.set(objectId, (byObjectId.get(objectId) ?? 0) + sec);
     }
   }
   return byObjectId;
 }
 
+function hasDuplicateRewardBuilding(
+  objectsMap: Map<number, SyncFacilityObject>,
+  raw: SyncFacilityObject,
+): boolean {
+  for (const other of objectsMap.values()) {
+    if (other.id !== raw.id && other.kind === 'reward_building' && other.subtype === raw.subtype) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isFacilityFootprintValid(raw: SyncFacilityObject): boolean {
+  return (
+    raw.width >= 1 &&
+    raw.depth >= 1 &&
+    raw.anchorX >= 0 &&
+    raw.anchorY >= 0 &&
+    raw.anchorX + raw.width <= MAP_GRID_SIZE &&
+    raw.anchorY + raw.depth <= MAP_GRID_SIZE
+  );
+}
+
+function isRewardBuildingAllowed(
+  raw: SyncFacilityObject,
+  objectsMap: Map<number, SyncFacilityObject>,
+  levelIdx: number,
+  config: BalanceConfig,
+): boolean {
+  const reward = findRewardBuilding(raw.subtype, config);
+  if (!reward || levelIdx + 1 < reward.unlockLevel) {
+    return false;
+  }
+  return !hasDuplicateRewardBuilding(objectsMap, raw);
+}
+
+function isFacilityAllowed(
+  raw: SyncFacilityObject,
+  objectsMap: Map<number, SyncFacilityObject>,
+  levelIdx: number,
+  config: BalanceConfig,
+): boolean {
+  if (!isKnownFacility(raw, config) || !isFacilityFootprintValid(raw)) {
+    return false;
+  }
+  if (!objectsMap.has(raw.id) && objectsMap.size >= MAX_FACILITIES_PER_CITY) {
+    return false;
+  }
+  if (raw.kind === 'reward_building') {
+    return isRewardBuildingAllowed(raw, objectsMap, levelIdx, config);
+  }
+  return true;
+}
+
+interface FacilityApplyParams {
+  prevObjects: readonly SyncFacilityObject[];
+  changes: SyncChanges;
+  levelIdx: number;
+  windowStart: number;
+  serverNow: number;
+  objectSpeedupSec: Map<number, number>;
+  trustActiveObjectsFromVerifiedSave: boolean;
+  config: BalanceConfig;
+}
+
 function applyFacilityChanges(
-  params: {
-    prevObjects: readonly SyncFacilityObject[];
-    changes: SyncChanges;
-    windowStart: number;
-    serverNow: number;
-    objectSpeedupSec: Map<number, number>;
-    config: BalanceConfig;
-  },
+  params: FacilityApplyParams,
   clips: ClipCollector,
-): { objects: SyncFacilityObject[]; facilityBuildCostFloor: number } {
+): {
+  objects: SyncFacilityObject[];
+  objectsMap: Map<number, SyncFacilityObject>;
+  facilityBuildCostFloor: number;
+  facilityBuildCostById: Map<number, number>;
+} {
   const objectsMap = indexById(params.prevObjects);
   for (const id of params.changes.objectsRemove) {
     objectsMap.delete(id);
   }
   let facilityBuildCostFloor = 0;
+  const facilityBuildCostById = new Map<number, number>();
 
   for (const raw of params.changes.objectsUpsert) {
+    if (!isFacilityAllowed(raw, objectsMap, params.levelIdx, params.config)) {
+      clips.add('FACILITY_REJECTED');
+      continue;
+    }
     const prev = objectsMap.get(raw.id);
-    const { verified, buildCost } = verifySingleFacility(raw, prev, params, clips);
-    facilityBuildCostFloor += buildCost;
-    objectsMap.set(verified.id, verified);
+    const outcome = verifySingleFacility(raw, prev, params, clips);
+    if (!outcome) {
+      clips.add('FACILITY_REJECTED');
+      continue;
+    }
+    facilityBuildCostFloor += outcome.buildCost;
+    addCostById(facilityBuildCostById, outcome.verified.id, outcome.buildCost);
+    objectsMap.set(outcome.verified.id, outcome.verified);
   }
 
-  return { objects: sortedValuesById(objectsMap), facilityBuildCostFloor };
+  return {
+    objects: sortedValuesById(objectsMap),
+    objectsMap,
+    facilityBuildCostFloor,
+    facilityBuildCostById,
+  };
 }
 
 function resolveFacilityCompletion(
   params: {
     raw: SyncFacilityObject;
-    prev: SyncFacilityObject | undefined;
+    prevStatus: SyncFacilityObject['status'] | undefined;
+    canKeepPrevActive: boolean;
+    isUpgrade: boolean;
+    trustActive: boolean;
     startedAt: number;
     minFinishAt: number;
     serverNow: number;
@@ -480,13 +645,15 @@ function resolveFacilityCompletion(
     finishAt = params.minFinishAt;
     clips.add('FINISH_AT_CLAMPED');
   }
-  if (params.raw.status !== 'active' || params.prev?.status === 'active') {
+  if (params.raw.status !== 'active' || params.canKeepPrevActive || params.trustActive) {
     return { status: params.raw.status, finishAt };
   }
   if (params.minFinishAt > params.serverNow) {
-    // 未到服务端认定完工时刻却上报在用，按在建记入已核数据，已完工对象不回退。
+    // 未到服务端认定完工时刻却上报在用，按在建/升级中记入已核数据；未变形未升级的已完工对象不回退。
     clips.add('PREMATURE_COMPLETION');
-    return { status: params.prev?.status === 'upgrading' ? 'upgrading' : 'constructing', finishAt };
+    const pendingStatus =
+      params.isUpgrade || params.prevStatus === 'upgrading' ? 'upgrading' : 'constructing';
+    return { status: pendingStatus, finishAt };
   }
   return {
     status: 'active',
@@ -495,30 +662,66 @@ function resolveFacilityCompletion(
   };
 }
 
+type FacilityMutationKind = 'new' | 'morphed' | 'upgrade' | 'unchanged' | 'rejected';
+
+function classifyFacilityMutation(
+  raw: SyncFacilityObject,
+  prev: SyncFacilityObject | undefined,
+): FacilityMutationKind {
+  if (!prev) return 'new';
+  const prevArea = prev.width * prev.depth;
+  const nextArea = raw.width * raw.depth;
+  if (prev.kind !== raw.kind || prev.subtype !== raw.subtype || nextArea > prevArea) {
+    return 'morphed';
+  }
+  if (nextArea < prevArea || raw.level < prev.level) {
+    return 'rejected';
+  }
+  return raw.level > prev.level ? 'upgrade' : 'unchanged';
+}
+
 function verifySingleFacility(
   raw: SyncFacilityObject,
   prev: SyncFacilityObject | undefined,
-  params: {
-    windowStart: number;
-    serverNow: number;
-    objectSpeedupSec: Map<number, number>;
-    config: BalanceConfig;
-  },
+  params: Pick<
+    FacilityApplyParams,
+    | 'windowStart'
+    | 'serverNow'
+    | 'objectSpeedupSec'
+    | 'trustActiveObjectsFromVerifiedSave'
+    | 'config'
+  >,
   clips: ClipCollector,
-): { verified: SyncFacilityObject; buildCost: number } {
-  const buildCost = computeFacilityDeltaCost(raw, prev, params.config);
+): { verified: SyncFacilityObject; buildCost: number } | null {
+  const mutation = classifyFacilityMutation(raw, prev);
+  if (mutation === 'rejected') {
+    return null;
+  }
+  const isMorphed = mutation === 'morphed';
+  const isUpgrade = mutation === 'upgrade';
+  const buildCost = computeFacilityDeltaCost(raw, prev, isMorphed, params.config);
+  const inheritedStart = mutation === 'unchanged' ? prev?.startedAt : undefined;
   const startedAt = resolveVerifiedStartedAt(
     raw.startedAt,
-    prev?.startedAt,
+    inheritedStart,
     params.windowStart,
     params.serverNow,
     clips,
   );
   const speedupMs = (params.objectSpeedupSec.get(raw.id) ?? 0) * MS_PER_SEC;
   const durationMs = getFacilityConstructionSec(raw, params.config) * MS_PER_SEC;
-  const minFinishAt = computeMinFinishAt(startedAt, prev, durationMs, speedupMs);
+  const minFinishAt = computeMinFinishAt(startedAt, durationMs, speedupMs);
   const { status, finishAt } = resolveFacilityCompletion(
-    { raw, prev, startedAt, minFinishAt, serverNow: params.serverNow },
+    {
+      raw,
+      prevStatus: prev?.status,
+      canKeepPrevActive: mutation === 'unchanged' && prev?.status === 'active',
+      isUpgrade,
+      trustActive: params.trustActiveObjectsFromVerifiedSave,
+      startedAt,
+      minFinishAt,
+      serverNow: params.serverNow,
+    },
     clips,
   );
   return { verified: { ...raw, startedAt, finishAt, status }, buildCost };
@@ -527,10 +730,11 @@ function verifySingleFacility(
 function computeFacilityDeltaCost(
   raw: SyncFacilityObject,
   prev: SyncFacilityObject | undefined,
+  isMorphed: boolean,
   config: BalanceConfig,
 ): number {
   const newCost = getFacilityBuildCost(raw, config);
-  if (!prev) return newCost;
+  if (!prev || isMorphed) return newCost;
   if (raw.level > prev.level) {
     const oldCost = getFacilityBuildCost(prev, config);
     return Math.max(0, newCost - oldCost);
@@ -555,52 +759,102 @@ function resolveVerifiedStartedAt(
   return clamped;
 }
 
-function computeMinFinishAt(
-  startedAt: number,
-  prev: { finishAt: number; status?: SyncFacilityObject['status'] } | undefined,
-  durationMs: number,
-  speedupMs: number,
-): number {
-  if (prev !== undefined && prev.status !== 'active') {
-    return Math.max(startedAt, prev.finishAt - speedupMs);
-  }
+function computeMinFinishAt(startedAt: number, durationMs: number, speedupMs: number): number {
   return startedAt + Math.max(0, durationMs - speedupMs);
 }
 
+interface ConstructionsUpsertContext {
+  constructionsMap: Map<number, SyncConstruction>;
+  objectsMap: Map<number, SyncFacilityObject>;
+  roadsMap: Map<number, SyncRoadSegment>;
+  railsMap: Map<number, SyncRailSegment>;
+  cancelledIdSet: ReadonlySet<number>;
+  remainingCostByObjectId: Map<number, number>;
+  windowStart: number;
+  serverNow: number;
+  adSpeedups: Readonly<Record<number, number>>;
+  config: BalanceConfig;
+}
+
+function clampConstructionFinishAt(
+  item: Pick<SyncConstruction, 'id' | 'objectId' | 'kind'>,
+  startedAt: number,
+  reportedFinishAt: number,
+  ctx: ConstructionsUpsertContext,
+  clips: ClipCollector,
+): number {
+  const obj = ctx.objectsMap.get(item.objectId);
+  const durationMs =
+    item.kind === 'demolish' || !obj ? 0 : getFacilityConstructionSec(obj, ctx.config) * MS_PER_SEC;
+  const speedupMs = (ctx.adSpeedups[item.id] ?? 0) * MS_PER_SEC;
+  const minFinishAt = computeMinFinishAt(startedAt, durationMs, speedupMs);
+  if (reportedFinishAt < minFinishAt) {
+    clips.add('FINISH_AT_CLAMPED');
+    return minFinishAt;
+  }
+  return reportedFinishAt;
+}
+
+function updateExistingConstruction(
+  prev: SyncConstruction,
+  raw: SyncConstruction,
+  ctx: ConstructionsUpsertContext,
+  clips: ClipCollector,
+): void {
+  const finishAt = clampConstructionFinishAt(prev, prev.startedAt, raw.finishAt, ctx, clips);
+  ctx.constructionsMap.set(prev.id, { ...prev, finishAt });
+}
+
+function hasConstructionTarget(objectId: number, ctx: ConstructionsUpsertContext): boolean {
+  return ctx.objectsMap.has(objectId) || ctx.roadsMap.has(objectId) || ctx.railsMap.has(objectId);
+}
+
+function insertNewConstruction(
+  raw: SyncConstruction,
+  ctx: ConstructionsUpsertContext,
+  clips: ClipCollector,
+): void {
+  if (
+    !hasConstructionTarget(raw.objectId, ctx) ||
+    ctx.constructionsMap.size >= MAX_CONSTRUCTIONS_PER_CITY
+  ) {
+    clips.add('CONSTRUCTION_REJECTED');
+    return;
+  }
+  const startedAt = resolveVerifiedStartedAt(
+    raw.startedAt,
+    undefined,
+    ctx.windowStart,
+    ctx.serverNow,
+    clips,
+  );
+  const undoUntil = startedAt + ctx.config.time.operation.undoWindowSec * MS_PER_SEC;
+  const availableCost = ctx.remainingCostByObjectId.get(raw.objectId) ?? 0;
+  const paid = Math.min(raw.paid, availableCost);
+  if (paid !== raw.paid) {
+    clips.add('CONSTRUCTION_PAID_CLAMPED');
+  }
+  ctx.remainingCostByObjectId.set(raw.objectId, availableCost - paid);
+  const finishAt = clampConstructionFinishAt(raw, startedAt, raw.finishAt, ctx, clips);
+  ctx.constructionsMap.set(raw.id, { ...raw, paid, startedAt, finishAt, undoUntil });
+}
+
 function applyConstructionsUpsert(
-  constructionsMap: Map<number, SyncConstruction>,
-  objectsMap: Map<number, SyncFacilityObject>,
   upserts: readonly SyncConstruction[],
-  params: {
-    windowStart: number;
-    serverNow: number;
-    adSpeedups: Readonly<Record<number, number>>;
-    config: BalanceConfig;
-  },
+  ctx: ConstructionsUpsertContext,
   clips: ClipCollector,
 ): void {
   for (const raw of upserts) {
-    const prev = constructionsMap.get(raw.id);
-    const startedAt = resolveVerifiedStartedAt(
-      raw.startedAt,
-      prev?.startedAt,
-      params.windowStart,
-      params.serverNow,
-      clips,
-    );
-    const speedupMs = (params.adSpeedups[raw.id] ?? 0) * MS_PER_SEC;
-    const obj = objectsMap.get(raw.objectId);
-    const durationMs =
-      raw.kind === 'demolish' || !obj
-        ? 0
-        : getFacilityConstructionSec(obj, params.config) * MS_PER_SEC;
-    const minFinishAt = computeMinFinishAt(startedAt, prev, durationMs, speedupMs);
-    let finishAt = raw.finishAt;
-    if (finishAt < minFinishAt) {
-      finishAt = minFinishAt;
-      clips.add('FINISH_AT_CLAMPED');
+    if (ctx.cancelledIdSet.has(raw.id)) {
+      clips.add('CONSTRUCTION_REJECTED');
+      continue;
     }
-    constructionsMap.set(raw.id, { ...raw, startedAt, finishAt });
+    const prev = ctx.constructionsMap.get(raw.id);
+    if (prev) {
+      updateExistingConstruction(prev, raw, ctx, clips);
+    } else {
+      insertNewConstruction(raw, ctx, clips);
+    }
   }
 }
 
@@ -628,6 +882,40 @@ function computeJobClassDailyTax(
   return daily;
 }
 
+function computeAgrDailyNormalTax(
+  agriculturalTiles: number,
+  levelIdx: number,
+  hasAgriTechPark: boolean,
+  saleCaps: VerifiedSaleCaps,
+  config: BalanceConfig,
+): number {
+  const agrStarCaps = hasAgriTechPark
+    ? config.experience.agrStarCapsWithTechPark
+    : config.experience.agrStarCaps;
+  const agrMaxStar = agrStarCaps[levelIdx] ?? 1;
+  const agrOutputBase =
+    agriculturalTiles * config.growth.lowDensityBasePerTile.agricultureOutputPerDay;
+  const agrOutput = hasAgriTechPark
+    ? mulDivCeil(
+        agrOutputBase,
+        config.growth.lowDensityBasePerTile.agricultureTechParkOutputMultiplierBps,
+        BPS_SCALE,
+      )
+    : agrOutputBase;
+  let agrRateMilli = 0;
+  for (let star = 1; star <= agrMaxStar; star++) {
+    const rate = getSaleCapMilli(saleCaps, `agricultural:${String(star)}`);
+    if (rate > agrRateMilli) {
+      agrRateMilli = rate;
+    }
+  }
+  return mulDivCeil(
+    agrOutput * agrMaxStar * config.money.agrBaseTaxPerUnitStarPerDay,
+    agrRateMilli,
+    MAX_SALE_RATE_MILLI,
+  );
+}
+
 function computeMaxTaxByClass(params: {
   totals: VerifiedTotals;
   saleCaps: VerifiedSaleCaps;
@@ -643,11 +931,6 @@ function computeMaxTaxByClass(params: {
   const { totals, saleCaps, taxByClass, levelIdx, hasAgriTechPark, onlineHoursMilli, config } =
     params;
   const resMaxStar = config.experience.resComStarCaps[levelIdx] ?? 1;
-  const agrStarCaps = hasAgriTechPark
-    ? config.experience.agrStarCapsWithTechPark
-    : config.experience.agrStarCaps;
-  const agrMaxStar = agrStarCaps[levelIdx] ?? 1;
-
   const resDailyNormal =
     totals.totalPopulation * resMaxStar * config.money.resBaseTaxPerPersonStarPerDay;
   const comDailyNormal = computeJobClassDailyTax(
@@ -662,20 +945,12 @@ function computeMaxTaxByClass(params: {
     'industrial',
     saleCaps,
   );
-  const agrOutputBase =
-    totals.agriculturalTiles * config.growth.lowDensityBasePerTile.agricultureOutputPerDay;
-  const agrOutput = hasAgriTechPark
-    ? mulDivCeil(
-        agrOutputBase,
-        config.growth.lowDensityBasePerTile.agricultureTechParkOutputMultiplierBps,
-        BPS_SCALE,
-      )
-    : agrOutputBase;
-  const agrRateMilli = getSaleCapMilli(saleCaps, `agricultural:${String(agrMaxStar)}`);
-  const agrDailyNormal = mulDivCeil(
-    agrOutput * agrMaxStar * config.money.agrBaseTaxPerUnitStarPerDay,
-    agrRateMilli,
-    MAX_SALE_RATE_MILLI,
+  const agrDailyNormal = computeAgrDailyNormalTax(
+    totals.agriculturalTiles,
+    levelIdx,
+    hasAgriTechPark,
+    saleCaps,
+    config,
   );
 
   const dayHoursMilli = config.time.calendar.gameHoursPerDay * 1_000;
@@ -842,17 +1117,101 @@ function updateTaxEma(params: {
   };
 }
 
+function isBuildingFootprintValid(raw: SyncBuilding): boolean {
+  return (
+    raw.width >= 1 &&
+    raw.width <= MAX_BUILDING_FOOTPRINT_DIM &&
+    raw.depth >= 1 &&
+    raw.depth <= MAX_BUILDING_FOOTPRINT_DIM &&
+    raw.anchorX >= 0 &&
+    raw.anchorY >= 0 &&
+    raw.anchorX + raw.width <= MAP_GRID_SIZE &&
+    raw.anchorY + raw.depth <= MAP_GRID_SIZE
+  );
+}
+
+function isBuildingWithinMatchingZone(
+  raw: SyncBuilding,
+  zoneGrid: Uint8Array,
+  densityGrid: Uint8Array,
+): boolean {
+  const expectedZone = encodeZoneType(raw.type);
+  const reqDensity = encodeDensityTier(raw.density);
+  for (let dy = 0; dy < raw.depth; dy++) {
+    const rowStart = (raw.anchorY + dy) * MAP_GRID_SIZE + raw.anchorX;
+    for (let dx = 0; dx < raw.width; dx++) {
+      const idx = rowStart + dx;
+      if ((zoneGrid[idx] ?? 0) !== expectedZone || reqDensity > (densityGrid[idx] ?? 0)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function hasBuildingOverlap(raw: SyncBuilding, occupied: Uint32Array): boolean {
+  for (let dy = 0; dy < raw.depth; dy++) {
+    const rowStart = (raw.anchorY + dy) * MAP_GRID_SIZE + raw.anchorX;
+    for (let dx = 0; dx < raw.width; dx++) {
+      const occupant = occupied[rowStart + dx] ?? 0;
+      if (occupant !== 0 && occupant !== raw.id) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function fillBuildingFootprint(b: SyncBuilding, occupied: Uint32Array, value: number): void {
+  for (let dy = 0; dy < b.depth; dy++) {
+    const rowStart = (b.anchorY + dy) * MAP_GRID_SIZE + b.anchorX;
+    for (let dx = 0; dx < b.width; dx++) {
+      const idx = rowStart + dx;
+      if (value !== 0 || occupied[idx] === b.id) {
+        occupied[idx] = value;
+      }
+    }
+  }
+}
+
 function applyBuildingChanges(
   prevBuildings: readonly SyncBuilding[],
   changes: SyncChanges,
-  params: { levelIdx: number; hasAgriTechPark: boolean; config: BalanceConfig },
+  params: {
+    levelIdx: number;
+    hasAgriTechPark: boolean;
+    zoneGrid: Uint8Array;
+    densityGrid: Uint8Array;
+    config: BalanceConfig;
+  },
   clips: ClipCollector,
 ): SyncBuilding[] {
   const buildingsMap = indexById(prevBuildings);
   for (const id of changes.buildingsRemove) {
     buildingsMap.delete(id);
   }
+  const occupied = new Uint32Array(MAP_TILE_COUNT);
+  for (const existing of buildingsMap.values()) {
+    fillBuildingFootprint(existing, occupied, existing.id);
+  }
   for (const raw of changes.buildingsUpsert) {
+    if (!isBuildingFootprintValid(raw)) {
+      clips.add('BUILDING_FOOTPRINT_INVALID');
+      continue;
+    }
+    const prev = buildingsMap.get(raw.id);
+    if (!prev && buildingsMap.size >= MAX_BUILDINGS_PER_CITY) {
+      clips.add('BUILDING_COUNT_CAPPED');
+      continue;
+    }
+    if (!isBuildingWithinMatchingZone(raw, params.zoneGrid, params.densityGrid)) {
+      clips.add('BUILDING_OUTSIDE_ZONE');
+      continue;
+    }
+    if (hasBuildingOverlap(raw, occupied)) {
+      clips.add('BUILDING_OVERLAP');
+      continue;
+    }
     const clean = sanitizeBuilding(
       raw,
       params.levelIdx,
@@ -860,6 +1219,10 @@ function applyBuildingChanges(
       params.config,
       clips,
     );
+    if (prev) {
+      fillBuildingFootprint(prev, occupied, 0);
+    }
+    fillBuildingFootprint(clean, occupied, clean.id);
     buildingsMap.set(clean.id, clean);
   }
   return sortedValuesById(buildingsMap);
@@ -873,6 +1236,8 @@ interface EntityChangesParams {
   windowStart: number;
   serverNow: number;
   adSpeedups: Readonly<Record<number, number>>;
+  serverCancelledConstructionIds?: ReadonlySet<number>;
+  trustActiveObjectsFromVerifiedSave: boolean;
   nextSyncSeq: number;
   config: BalanceConfig;
 }
@@ -915,49 +1280,78 @@ function buildNextVerifiedSnapshot(params: {
   };
 }
 
-function applyFacilitiesAndConstructions(
-  params: EntityChangesParams,
-  clips: ClipCollector,
-): {
+function mergeCostMaps(
+  first: Map<number, number>,
+  second: Map<number, number>,
+): Map<number, number> {
+  const merged = new Map<number, number>(first);
+  for (const [id, cost] of second.entries()) {
+    merged.set(id, (merged.get(id) ?? 0) + cost);
+  }
+  return merged;
+}
+
+interface FacilitiesAndConstructionsResult {
   objects: SyncFacilityObject[];
   constructions: SyncConstruction[];
   facilityBuildCostFloor: number;
   validCancelRefund: number;
-} {
+}
+
+function applyFacilitiesAndConstructions(
+  params: EntityChangesParams,
+  infra: InfraApplyResult,
+  clips: ClipCollector,
+): FacilitiesAndConstructionsResult {
   const { baseState, changes, config } = params;
   const constructionsMap = indexById(baseState.constructions);
+  const cancelledIdSet = new Set<number>([
+    ...changes.constructionsCancel.cancelledIds,
+    ...changes.constructionsCancel.clientCancelledBorderConstructionIds,
+  ]);
   const validCancelRefund = applyConstructionsCancel(
     constructionsMap,
-    changes,
+    cancelledIdSet,
     params.serverNow,
+    params.serverCancelledConstructionIds,
     clips,
   );
-  const objectSpeedupSec = collectObjectSpeedupSec(
-    [...constructionsMap.values(), ...changes.constructionsUpsert],
+  const objectSpeedupSec = collectDedupedObjectSpeedupSec(
+    constructionsMap,
+    changes.constructionsUpsert,
+    cancelledIdSet,
     params.adSpeedups,
   );
-  const { objects, facilityBuildCostFloor } = applyFacilityChanges(
+  const facRes = applyFacilityChanges(
     {
       prevObjects: baseState.objects,
       changes,
+      levelIdx: params.levelIdx,
       windowStart: params.windowStart,
       serverNow: params.serverNow,
       objectSpeedupSec,
+      trustActiveObjectsFromVerifiedSave: params.trustActiveObjectsFromVerifiedSave,
       config,
     },
     clips,
   );
-  applyConstructionsUpsert(
+  const upsertCtx: ConstructionsUpsertContext = {
     constructionsMap,
-    indexById(objects),
-    changes.constructionsUpsert,
-    params,
-    clips,
-  );
+    objectsMap: facRes.objectsMap,
+    roadsMap: infra.roadsMap,
+    railsMap: infra.railsMap,
+    cancelledIdSet,
+    remainingCostByObjectId: mergeCostMaps(facRes.facilityBuildCostById, infra.infraBuildCostById),
+    windowStart: params.windowStart,
+    serverNow: params.serverNow,
+    adSpeedups: params.adSpeedups,
+    config,
+  };
+  applyConstructionsUpsert(changes.constructionsUpsert, upsertCtx, clips);
   return {
-    objects,
+    objects: facRes.objects,
     constructions: sortedValuesById(constructionsMap),
-    facilityBuildCostFloor,
+    facilityBuildCostFloor: facRes.facilityBuildCostFloor,
     validCancelRefund,
   };
 }
@@ -968,13 +1362,22 @@ function applyAllEntityChanges(
 ): EntityChangesResult {
   const { baseState, changes, config } = params;
   const zoneResult = applyZonePatches(baseState.zonePatches, changes.zonePatches, config);
+  if (zoneResult.truncated) {
+    clips.add('ZONE_PATCH_LIMIT_EXCEEDED');
+  }
   const infra = applyRoadAndRailChanges(baseState.roads, baseState.rails, changes, config);
-  const fac = applyFacilitiesAndConstructions(params, clips);
+  const fac = applyFacilitiesAndConstructions(params, infra, clips);
   const hasAgriTechPark = hasActiveAgriTechPark(fac.objects);
   const buildings = applyBuildingChanges(
     baseState.buildings,
     changes,
-    { levelIdx: params.levelIdx, hasAgriTechPark, config },
+    {
+      levelIdx: params.levelIdx,
+      hasAgriTechPark,
+      zoneGrid: zoneResult.zoneGrid,
+      densityGrid: zoneResult.densityGrid,
+      config,
+    },
     clips,
   );
   const totals = computeVerifiedTotals(
@@ -1040,38 +1443,28 @@ function computeOnlineWindow(
 
 function evaluateMoneyAndExpense(
   params: {
+    prevHourlyMaintenanceFloor: number;
     nextState: VerifiedCityState;
-    cityMeta: CityMetaForVerify;
     request: CitySyncRequest;
     newlyAppliedCredits: readonly PendingCredit[];
     buildCostFloor: number;
     validCancelRefund: number;
     cappedTotalTax: number;
     onlineHoursMilli: number;
-    config: BalanceConfig;
   },
   clips: ClipCollector,
 ): { minExpense: number; expectedMaxMoneyDelta: number; adjustDelta: number } {
-  const hourlyMaint = computeHourlyMaintenanceFloor(
-    {
-      roads: params.nextState.roads,
-      rails: params.nextState.rails,
-      objects: params.nextState.objects,
-      zoneTileCounts: params.nextState.totals.zoneTileCounts,
-      budgetByService: params.cityMeta.budgetByService,
-    },
-    params.config,
+  const hourlyMaint = Math.min(
+    params.prevHourlyMaintenanceFloor,
+    params.nextState.totals.hourlyMaintenanceFloor,
   );
   const onlineMaintFloor = mulDivFloor(hourlyMaint, params.onlineHoursMilli, 1_000);
-  const minExpense = Math.max(
-    0,
-    onlineMaintFloor + params.buildCostFloor - params.validCancelRefund,
-  );
-  if (params.request.expenseReported < minExpense) {
+  const netMinExpense = onlineMaintFloor + params.buildCostFloor - params.validCancelRefund;
+  if (params.request.expenseReported < Math.max(0, netMinExpense)) {
     clips.add('EXPENSE_UNDERREPORTED');
   }
   const expectedMaxMoneyDelta =
-    params.cappedTotalTax + sumCreditsAmount(params.newlyAppliedCredits) - minExpense;
+    params.cappedTotalTax + sumCreditsAmount(params.newlyAppliedCredits) - netMinExpense;
   const adjustDelta =
     params.request.moneyDelta > expectedMaxMoneyDelta
       ? expectedMaxMoneyDelta - params.request.moneyDelta
@@ -1079,7 +1472,38 @@ function evaluateMoneyAndExpense(
   if (adjustDelta < 0) {
     clips.add('MONEY_DELTA_CAPPED');
   }
-  return { minExpense, expectedMaxMoneyDelta, adjustDelta };
+  return { minExpense: netMinExpense, expectedMaxMoneyDelta, adjustDelta };
+}
+
+function computeWindowMaxTaxByClass(
+  input: VerifySyncBatchInput,
+  entityRes: EntityChangesResult,
+  ctx: { levelIdx: number; onlineHoursMilli: number; config: BalanceConfig },
+): TaxByClass {
+  const prevMaxTax = computeMaxTaxByClass({
+    totals: input.verifiedState.totals,
+    saleCaps: input.verifiedState.saleCaps,
+    taxByClass: input.cityMeta.taxByClass,
+    levelIdx: ctx.levelIdx,
+    hasAgriTechPark: hasActiveAgriTechPark(input.verifiedState.objects),
+    onlineHoursMilli: ctx.onlineHoursMilli,
+    config: ctx.config,
+  });
+  const nextMaxTax = computeMaxTaxByClass({
+    totals: entityRes.nextVerifiedState.totals,
+    saleCaps: entityRes.nextVerifiedState.saleCaps,
+    taxByClass: input.cityMeta.taxByClass,
+    levelIdx: ctx.levelIdx,
+    hasAgriTechPark: entityRes.hasAgriTechPark,
+    onlineHoursMilli: ctx.onlineHoursMilli,
+    config: ctx.config,
+  });
+  return {
+    residential: Math.max(prevMaxTax.residential, nextMaxTax.residential),
+    commercial: Math.max(prevMaxTax.commercial, nextMaxTax.commercial),
+    industrial: Math.max(prevMaxTax.industrial, nextMaxTax.industrial),
+    agricultural: Math.max(prevMaxTax.agricultural, nextMaxTax.agricultural),
+  };
 }
 
 function evaluateTaxAndMoney(
@@ -1096,28 +1520,18 @@ function evaluateTaxAndMoney(
   expectedMaxMoneyDelta: number;
   adjustDelta: number;
 } {
-  const { cityMeta, request } = input;
-  const maxTaxByClass = computeMaxTaxByClass({
-    totals: entityRes.nextVerifiedState.totals,
-    saleCaps: entityRes.nextVerifiedState.saleCaps,
-    taxByClass: cityMeta.taxByClass,
-    levelIdx: ctx.levelIdx,
-    hasAgriTechPark: entityRes.hasAgriTechPark,
-    onlineHoursMilli: ctx.onlineHoursMilli,
-    config: ctx.config,
-  });
-  const taxRes = capReportedTax(request.taxReportedByClass, maxTaxByClass, clips);
+  const maxTaxByClass = computeWindowMaxTaxByClass(input, entityRes, ctx);
+  const taxRes = capReportedTax(input.request.taxReportedByClass, maxTaxByClass, clips);
   const moneyRes = evaluateMoneyAndExpense(
     {
+      prevHourlyMaintenanceFloor: input.verifiedState.totals.hourlyMaintenanceFloor,
       nextState: entityRes.nextVerifiedState,
-      cityMeta,
-      request,
+      request: input.request,
       newlyAppliedCredits: input.newlyAppliedCredits,
       buildCostFloor: entityRes.buildCostFloor,
       validCancelRefund: entityRes.validCancelRefund,
       cappedTotalTax: taxRes.cappedTotal,
       onlineHoursMilli: ctx.onlineHoursMilli,
-      config: ctx.config,
     },
     clips,
   );
@@ -1138,12 +1552,10 @@ function evaluateBatchFinancials(
   clips: ClipCollector,
 ): VerifySyncBatchResult {
   const { cityMeta, request, serverNow } = input;
-  const { isOfflineGap, onlineHoursMilli } = computeOnlineWindow(
-    cityMeta.lastSyncAt,
-    serverNow,
-    cityMeta.isBot,
-    config,
-  );
+  const isIntermediatePart = request.partIndex < request.partCount;
+  const { isOfflineGap, onlineHoursMilli } = isIntermediatePart
+    ? { isOfflineGap: false, onlineHoursMilli: 0 }
+    : computeOnlineWindow(cityMeta.lastSyncAt, serverNow, cityMeta.isBot, config);
   const fin = evaluateTaxAndMoney(input, entityRes, { levelIdx, onlineHoursMilli, config }, clips);
   const xpRes = verifyXpDelta(
     {
@@ -1200,6 +1612,8 @@ export function verifySyncBatch(input: VerifySyncBatchInput): VerifySyncBatchRes
       windowStart: Math.min(input.cityMeta.lastSyncAt, input.serverNow),
       serverNow: input.serverNow,
       adSpeedups: input.adSpeedupsByConstructionId ?? {},
+      serverCancelledConstructionIds: input.serverCancelledConstructionIds,
+      trustActiveObjectsFromVerifiedSave: false,
       nextSyncSeq: input.verifiedState.syncSeq + 1,
       config,
     },
@@ -1289,6 +1703,33 @@ function computeOfflineTaxByClass(
   };
 }
 
+/** 从已解码的完整云存档构造全量重建基线用的 `SyncChanges`（供服务端直接从验过哈希的云存档重建）。 */
+export function buildBaselineChangesFromSave(save: CitySaveData): SyncChanges {
+  return {
+    zonePatches: save.zonePatches.map((patch) => ({ ...patch })),
+    buildingsUpsert: save.buildings.map((b) => ({
+      ...b,
+      residentsByEdu: [...b.residentsByEdu],
+      jobsByStars: [...b.jobsByStars],
+    })),
+    buildingsRemove: [],
+    roadsUpsert: save.roads.map((r) => ({ ...r, tiles: [...r.tiles] })),
+    roadsRemove: [],
+    railsUpsert: save.rails.map((r) => ({ ...r, tiles: [...r.tiles] })),
+    railsRemove: [],
+    objectsUpsert: save.objects.map((o) => ({ ...o })),
+    objectsRemove: [],
+    constructionsUpsert: save.constructions.map((c) => ({ ...c })),
+    constructionsCancel: {
+      cancelledIds: [],
+      clientCancelledBorderConstructionIds: [],
+    },
+    clearedForestTiles: save.localState.clearedForestTiles,
+    opLogCount: 0,
+    opLogDigest: '',
+  };
+}
+
 /**
  * 重建基线全量校验：严格核对 saveHash === expectedSaveHash，
  * 以 saveMoney + 后续未计入 credits 建立资金基线并全量重算 VerifiedCityState 与 totals。
@@ -1325,7 +1766,8 @@ export function verifyBaselineRebuild(
       budgetByService: input.cityMeta.budgetByService,
       windowStart: 0,
       serverNow: input.serverNow,
-      adSpeedups: {},
+      adSpeedups: input.adSpeedups ?? {},
+      trustActiveObjectsFromVerifiedSave: input.trustActiveObjectsFromVerifiedSave ?? false,
       nextSyncSeq: input.nextSyncSeq,
       config,
     },
@@ -1333,9 +1775,13 @@ export function verifyBaselineRebuild(
   );
 
   let unappliedCreditsTotal = 0;
+  let nextCreditsApplied = input.rebuild.creditsApplied;
   for (const credit of input.unappliedCredits) {
     if (credit.seq > input.rebuild.creditsApplied) {
       unappliedCreditsTotal += credit.amount;
+      if (credit.seq > nextCreditsApplied) {
+        nextCreditsApplied = credit.seq;
+      }
     }
   }
 
@@ -1345,7 +1791,7 @@ export function verifyBaselineRebuild(
     baselineMoney: input.saveMoney,
     unappliedCreditsTotal,
     expectedMoneyAfterCredits: input.saveMoney + unappliedCreditsTotal,
-    creditsApplied: input.rebuild.creditsApplied,
+    creditsApplied: nextCreditsApplied,
     audit: clips.toAudit(0, 0, 0),
   };
 }

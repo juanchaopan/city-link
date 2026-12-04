@@ -20,12 +20,24 @@ export const MAX_CREDIT_LIST_LIMIT = 100;
 
 const MAP_GRID_SIZE = 256;
 const MAP_TILE_COUNT = MAP_GRID_SIZE * MAP_GRID_SIZE;
+const MAX_BUILDING_FOOTPRINT_DIM = 16;
+const MAX_TILES_PER_SEGMENT = 4_096;
+const MAX_ZONE_PATCHES_PER_BATCH = 2_048;
+const MAX_BUILDINGS_PER_BATCH = 2_000;
+const MAX_ROADS_PER_BATCH = 2_000;
+const MAX_RAILS_PER_BATCH = 2_000;
+const MAX_OBJECTS_PER_BATCH = 1_000;
+const MAX_CONSTRUCTIONS_PER_BATCH = 500;
+const MAX_IMMEDIATE_OPS_PER_BATCH = 16;
+const MAX_UNMET_DEMAND_KEYS = 64;
+const MAX_THROUGH_ROUTE_CONGESTION = 64;
 const MAX_UINT32 = 0xffffffff;
 const MAX_UINT16 = 0xffff;
 const MAX_SHORT_TEXT_LENGTH = 64;
 const MAX_SAVE_FILE_LENGTH = 256;
 const MIN_CONGESTION_MILLI = 1000;
 const MAX_CONGESTION_MILLI = 100_000;
+const UNMET_DEMAND_KEY_PATTERN = /^[a-z0-9_:-]{1,64}$/i;
 
 const coordSchema = z
   .number()
@@ -38,10 +50,12 @@ const tileIndexSchema = z
   .min(0)
   .max(MAP_TILE_COUNT - 1);
 const footprintDimSchema = z.number().int().min(1).max(MAP_GRID_SIZE);
+const buildingDimSchema = z.number().int().min(1).max(MAX_BUILDING_FOOTPRINT_DIM);
 const objectIdSchema = z.number().int().min(1).max(MAX_UINT32);
 const nonNegIntSchema = z.number().int().nonnegative();
 const timestampMsSchema = nonNegIntSchema;
 const shortTextSchema = z.string().min(1).max(MAX_SHORT_TEXT_LENGTH);
+const unmetDemandKeySchema = z.string().regex(UNMET_DEMAND_KEY_PATTERN);
 
 export const zoneTypeSchema = z.enum([
   'none',
@@ -158,8 +172,8 @@ export const syncBuildingSchema = z
     type: buildingTypeSchema,
     anchorX: coordSchema,
     anchorY: coordSchema,
-    width: footprintDimSchema,
-    depth: footprintDimSchema,
+    width: buildingDimSchema,
+    depth: buildingDimSchema,
     doorRoadId: z.number().int().min(0).max(MAX_UINT32),
     category: shortTextSchema,
     variant: z.number().int().min(0).max(MAX_UINT16),
@@ -182,7 +196,7 @@ export const syncRoadSegmentSchema = z.object({
   id: objectIdSchema,
   grade: roadGradeSchema,
   elevated: z.boolean(),
-  tiles: z.array(tileIndexSchema).min(1),
+  tiles: z.array(tileIndexSchema).min(1).max(MAX_TILES_PER_SEGMENT),
   length: z.number().int().positive(),
 });
 export type SyncRoadSegment = z.infer<typeof syncRoadSegmentSchema>;
@@ -190,7 +204,7 @@ export type SyncRoadSegment = z.infer<typeof syncRoadSegmentSchema>;
 /** 同步上报的铁路段（rail_segment）。 */
 export const syncRailSegmentSchema = z.object({
   id: objectIdSchema,
-  tiles: z.array(tileIndexSchema).min(1),
+  tiles: z.array(tileIndexSchema).min(1).max(MAX_TILES_PER_SEGMENT),
   length: z.number().int().positive(),
 });
 export type SyncRailSegment = z.infer<typeof syncRailSegmentSchema>;
@@ -242,23 +256,23 @@ export type SyncConstruction = z.infer<typeof syncConstructionSchema>;
 
 /** 同步上报的工程取消清单（区分普通取消与已冲减的边界取消工程）。 */
 export const syncConstructionsCancelSchema = z.object({
-  cancelledIds: z.array(objectIdSchema),
-  clientCancelledBorderConstructionIds: z.array(objectIdSchema),
+  cancelledIds: z.array(objectIdSchema).max(MAX_CONSTRUCTIONS_PER_BATCH),
+  clientCancelledBorderConstructionIds: z.array(objectIdSchema).max(MAX_CONSTRUCTIONS_PER_BATCH),
 });
 export type SyncConstructionsCancel = z.infer<typeof syncConstructionsCancelSchema>;
 
 /** 单次同步批次携带的城内增量变更负载。 */
 export const syncChangesSchema = z.object({
-  zonePatches: z.array(zonePatchSchema),
-  buildingsUpsert: z.array(syncBuildingSchema),
-  buildingsRemove: z.array(objectIdSchema),
-  roadsUpsert: z.array(syncRoadSegmentSchema),
-  roadsRemove: z.array(objectIdSchema),
-  railsUpsert: z.array(syncRailSegmentSchema),
-  railsRemove: z.array(objectIdSchema),
-  objectsUpsert: z.array(syncFacilityObjectSchema),
-  objectsRemove: z.array(objectIdSchema),
-  constructionsUpsert: z.array(syncConstructionSchema),
+  zonePatches: z.array(zonePatchSchema).max(MAX_ZONE_PATCHES_PER_BATCH),
+  buildingsUpsert: z.array(syncBuildingSchema).max(MAX_BUILDINGS_PER_BATCH),
+  buildingsRemove: z.array(objectIdSchema).max(MAX_BUILDINGS_PER_BATCH),
+  roadsUpsert: z.array(syncRoadSegmentSchema).max(MAX_ROADS_PER_BATCH),
+  roadsRemove: z.array(objectIdSchema).max(MAX_ROADS_PER_BATCH),
+  railsUpsert: z.array(syncRailSegmentSchema).max(MAX_RAILS_PER_BATCH),
+  railsRemove: z.array(objectIdSchema).max(MAX_RAILS_PER_BATCH),
+  objectsUpsert: z.array(syncFacilityObjectSchema).max(MAX_OBJECTS_PER_BATCH),
+  objectsRemove: z.array(objectIdSchema).max(MAX_OBJECTS_PER_BATCH),
+  constructionsUpsert: z.array(syncConstructionSchema).max(MAX_CONSTRUCTIONS_PER_BATCH),
   constructionsCancel: syncConstructionsCancelSchema,
   clearedForestTiles: z.number().int().min(0).max(MAP_TILE_COUNT),
   opLogCount: nonNegIntSchema,
@@ -278,8 +292,14 @@ export type ThroughRouteCongestionItem = z.infer<typeof throughRouteCongestionIt
 
 /** 城市摘要上报中采信客户端并由服务端夹紧的两项原始指标。 */
 export const syncSummaryReportSchema = z.object({
-  unmetDemand: z.record(shortTextSchema, nonNegIntSchema),
-  throughRouteCongestion: z.array(throughRouteCongestionItemSchema),
+  unmetDemand: z
+    .record(unmetDemandKeySchema, nonNegIntSchema)
+    .refine((rec) => Object.keys(rec).length <= MAX_UNMET_DEMAND_KEYS, {
+      error: '未满足需求类别数不能超过上限',
+    }),
+  throughRouteCongestion: z
+    .array(throughRouteCongestionItemSchema)
+    .max(MAX_THROUGH_ROUTE_CONGESTION),
 });
 export type SyncSummaryReport = z.infer<typeof syncSummaryReportSchema>;
 
@@ -397,7 +417,7 @@ export const citySyncRequestSchema = requestEnvelopeSchema
     summaryReport: syncSummaryReportSchema,
     saveHeader: saveHeaderSchema.optional(),
     baselineRebuild: baselineRebuildSchema.optional(),
-    immediateOps: z.array(immediateOpSchema).optional(),
+    immediateOps: z.array(immediateOpSchema).max(MAX_IMMEDIATE_OPS_PER_BATCH).optional(),
   })
   .refine((req) => req.partIndex <= req.partCount, {
     error: '分批序号 partIndex 不能大于总批数 partCount',

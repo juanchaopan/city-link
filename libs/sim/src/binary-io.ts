@@ -4,13 +4,14 @@
  * 不依赖 Node Buffer 或 DOM TextEncoder/TextDecoder，保证微信小游戏与云函数完全兼容。
  */
 
-import { gunzipSync, gzipSync } from 'fflate';
+import { Gunzip, gzipSync } from 'fflate';
 
 const INITIAL_WRITER_CAPACITY = 256;
 const UINT32_MODULO = 0x1_0000_0000;
 const GZIP_MAGIC_0 = 0x1f;
 const GZIP_MAGIC_1 = 0x8b;
 const GZIP_MIN_BYTES = 18;
+const GUNZIP_INPUT_CHUNK_BYTES = 1_024;
 const MAX_STRING_BYTES = 65_535;
 const SECTION_HEADER_BYTES = 5;
 
@@ -321,7 +322,34 @@ export function compressGzipDeterministic(raw: Uint8Array): Uint8Array {
   return gzipSync(raw, { mtime: 0 });
 }
 
-/** 安全解压 gzip 字节流，校验头部魔数、压缩上限、尾部声明尺寸与实际解压尺寸，防范解压炸弹。 */
+function streamGunzipBounded(gzBytes: Uint8Array, limit: number, declaredSize: number): Uint8Array {
+  const out = new Uint8Array(limit);
+  let totalOut = 0;
+  const gunzip = new Gunzip((chunk) => {
+    if (totalOut + chunk.byteLength > limit) {
+      throw new Error(
+        `Decompressed size exceeds bound: >${String(limit)} (declared ${String(declaredSize)})`,
+      );
+    }
+    out.set(chunk, totalOut);
+    totalOut += chunk.byteLength;
+  });
+  gunzip.onmember = () => {
+    throw new Error('Multi-member gzip stream is not supported');
+  };
+  for (let offset = 0; offset < gzBytes.byteLength; offset += GUNZIP_INPUT_CHUNK_BYTES) {
+    const end = Math.min(gzBytes.byteLength, offset + GUNZIP_INPUT_CHUNK_BYTES);
+    gunzip.push(gzBytes.subarray(offset, end), end >= gzBytes.byteLength);
+  }
+  if (totalOut !== declaredSize) {
+    throw new Error(
+      `Decompressed size mismatch: got ${String(totalOut)}, declared ${String(declaredSize)}`,
+    );
+  }
+  return out;
+}
+
+/** 安全解压 gzip 字节流，校验头部魔数、压缩上限、尾部声明尺寸并流式限流解压，防范解压炸弹与伪造 ISIZE。 */
 export function decompressGzipBounded(
   gzBytes: Uint8Array,
   minRawBytes: number,
@@ -339,14 +367,7 @@ export function decompressGzipBounded(
   if (declaredSize < minRawBytes || declaredSize > maxRawBytes) {
     throw new Error(`Uncompressed size out of bounds: ${String(declaredSize)}`);
   }
-  const outBuf = new Uint8Array(declaredSize + 1);
-  const raw = gunzipSync(gzBytes, { out: outBuf });
-  if (raw.byteLength !== declaredSize) {
-    throw new Error(
-      `Decompressed size mismatch: got ${String(raw.byteLength)}, declared ${String(declaredSize)}`,
-    );
-  }
-  return raw;
+  return streamGunzipBounded(gzBytes, Math.min(maxRawBytes, declaredSize), declaredSize);
 }
 
 /** 校验并断言一个非负整数计数在安全范围内（防畸形长度导致 OOM）。 */

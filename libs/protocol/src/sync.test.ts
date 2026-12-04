@@ -517,4 +517,214 @@ describe('同步与入账协议 v4（sync.ts）', () => {
       }).success,
     ).toBe(false);
   });
+
+  it('严格拒绝超出数量/尺寸/键格式上限的同步负载（防 DoS 与写放大）', () => {
+    const validBuilding = {
+      id: 1,
+      type: 'residential' as const,
+      anchorX: 0,
+      anchorY: 0,
+      width: 16,
+      depth: 16,
+      doorRoadId: 1,
+      category: 'apartment',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low' as const,
+      stars: 1,
+      residentsByEdu: [1, 0, 0, 0] as [number, number, number, number],
+      jobsByStars: [0, 0, 0, 0] as [number, number, number, number],
+      status: 'active' as const,
+      statusSince: 1_700_000_000_000,
+    };
+    expect(syncBuildingSchema.safeParse(validBuilding).success).toBe(true);
+    expect(syncBuildingSchema.safeParse({ ...validBuilding, width: 17 }).success).toBe(false);
+    expect(syncBuildingSchema.safeParse({ ...validBuilding, depth: 17 }).success).toBe(false);
+
+    const overflowTiles = Array.from({ length: 4_097 }, (_, idx) => idx);
+    expect(
+      syncRoadSegmentSchema.safeParse({
+        id: 1,
+        grade: 'two_lane',
+        elevated: false,
+        tiles: overflowTiles,
+        length: 4_097,
+      }).success,
+    ).toBe(false);
+    expect(
+      syncRailSegmentSchema.safeParse({ id: 1, tiles: overflowTiles, length: 4_097 }).success,
+    ).toBe(false);
+
+    const oneZonePatch = {
+      start: 0,
+      count: 1,
+      zone: 'residential' as const,
+      densityCap: 'low' as const,
+    };
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({ zonePatches: Array.from({ length: 2_049 }, () => oneZonePatch) }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({
+          buildingsUpsert: Array.from({ length: 2_001 }, (_, i) => ({
+            ...validBuilding,
+            id: i + 1,
+          })),
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({ buildingsRemove: Array.from({ length: 2_001 }, (_, i) => i + 1) }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({
+          roadsUpsert: Array.from({ length: 2_001 }, (_, i) => ({
+            id: i + 1,
+            grade: 'two_lane' as const,
+            elevated: false,
+            tiles: [1],
+            length: 1,
+          })),
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({ roadsRemove: Array.from({ length: 2_001 }, (_, i) => i + 1) }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({
+          railsUpsert: Array.from({ length: 2_001 }, (_, i) => ({
+            id: i + 1,
+            tiles: [1],
+            length: 1,
+          })),
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({ railsRemove: Array.from({ length: 2_001 }, (_, i) => i + 1) }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({
+          objectsUpsert: Array.from({ length: 1_001 }, (_, i) => ({
+            id: i + 1,
+            kind: 'park' as const,
+            subtype: 'park',
+            level: 1,
+            anchorX: 0,
+            anchorY: 0,
+            width: 1,
+            depth: 1,
+            status: 'active' as const,
+            startedAt: 1_700_000_000_000,
+            finishAt: 1_700_000_000_000,
+          })),
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({ objectsRemove: Array.from({ length: 1_001 }, (_, i) => i + 1) }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({
+          constructionsUpsert: Array.from({ length: 501 }, (_, i) => ({
+            id: i + 1,
+            objectId: i + 1,
+            kind: 'build' as const,
+            fromLevel: 0,
+            toLevel: 1,
+            paid: 100,
+            startedAt: 1_700_000_000_000,
+            finishAt: 1_700_000_010_000,
+            undoUntil: 1_700_000_010_000,
+          })),
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({
+          constructionsCancel: {
+            cancelledIds: Array.from({ length: 501 }, (_, i) => i + 1),
+            clientCancelledBorderConstructionIds: [],
+          },
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({
+          constructionsCancel: {
+            cancelledIds: [],
+            clientCancelledBorderConstructionIds: Array.from({ length: 501 }, (_, i) => i + 1),
+          },
+        }),
+      ).success,
+    ).toBe(false);
+
+    expect(
+      citySyncRequestSchema.safeParse(
+        buildCitySyncRequest({
+          immediateOps: Array.from({ length: 17 }, (_, i) => ({
+            opId: `op_${String(i)}`,
+            type: 'build_border' as const,
+            pairId: 'c_1_1_1_c_1_1_2',
+            kind: 'highway' as const,
+            cell: 10,
+          })),
+        }),
+      ).success,
+    ).toBe(false);
+
+    expect(
+      syncSummaryReportSchema.safeParse({
+        unmetDemand: { 'bad.key': 10 },
+        throughRouteCongestion: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      syncSummaryReportSchema.safeParse({
+        unmetDemand: { $set: 10 },
+        throughRouteCongestion: [],
+      }).success,
+    ).toBe(false);
+    const tooManyDemandKeys: Record<string, number> = {};
+    for (let i = 0; i < 65; i++) {
+      tooManyDemandKeys[`item_${String(i)}`] = i;
+    }
+    expect(
+      syncSummaryReportSchema.safeParse({
+        unmetDemand: tooManyDemandKeys,
+        throughRouteCongestion: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      syncSummaryReportSchema.safeParse({
+        unmetDemand: {},
+        throughRouteCongestion: Array.from({ length: 65 }, (_, i) => ({
+          fromPairId: `p_${String(i)}`,
+          fromKind: 'highway' as const,
+          toPairId: `q_${String(i)}`,
+          toKind: 'highway' as const,
+          factorMilli: 1_000,
+        })),
+      }).success,
+    ).toBe(false);
+  });
 });

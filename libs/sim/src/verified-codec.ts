@@ -220,6 +220,7 @@ function decodeTotalsSection(bytes: Uint8Array): VerifiedTotals {
 }
 
 function encodePortsSection(ports: readonly VerifiedPort[]): Uint8Array {
+  assertBoundedCount(ports.length, MAX_PORTS, 'ports');
   const writer = new ByteWriter(4 + ports.length * 24);
   writer.writeU16(ports.length);
   for (const port of ports) {
@@ -248,6 +249,7 @@ function decodePortsSection(bytes: Uint8Array): VerifiedPort[] {
 
 function encodeSaleCapsSection(saleCaps: VerifiedSaleCaps): Uint8Array {
   const keys = Object.keys(saleCaps.ratesMilli).sort();
+  assertBoundedCount(keys.length, MAX_SALE_CAP_ENTRIES, 'saleCaps');
   const writer = new ByteWriter(8 + keys.length * 20);
   writer.writeU32(saleCaps.latestRegionGameDate);
   writer.writeU16(keys.length);
@@ -307,6 +309,9 @@ export function encodeVerifiedState(state: VerifiedCityState): Uint8Array {
   const payload = buildVerifiedPayload(state);
   const checksum = crc32(payload);
   const raw = new Uint8Array(VERIFIED_HEADER_BYTES + payload.byteLength);
+  if (raw.byteLength > MAX_VERIFIED_RAW_BYTES) {
+    throw new Error(`Encoded verified state raw size exceeds limit: ${String(raw.byteLength)}`);
+  }
   const view = new DataView(raw.buffer);
   writeMagic4(raw, VERIFIED_MAGIC);
   view.setUint16(4, state.verifiedVersion, true);
@@ -315,7 +320,13 @@ export function encodeVerifiedState(state: VerifiedCityState): Uint8Array {
   view.setUint32(12, payload.byteLength >>> 0, true);
   view.setUint32(16, checksum >>> 0, true);
   raw.set(payload, VERIFIED_HEADER_BYTES);
-  return compressGzipDeterministic(raw);
+  const compressed = compressGzipDeterministic(raw);
+  if (compressed.byteLength > MAX_VERIFIED_COMPRESSED_BYTES) {
+    throw new Error(
+      `Encoded verified state compressed size exceeds limit: ${String(compressed.byteLength)}`,
+    );
+  }
+  return compressed;
 }
 
 /** 解压并严格校验 CTVF v1 已核数据文件（检查魔数、版本、长度、CRC32 与解压上限）。 */
