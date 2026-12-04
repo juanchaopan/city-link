@@ -7,12 +7,42 @@ export interface Viewport {
   resolution: number;
 }
 
+/** 顶部与底部安全区及微信右上角胶囊区域（逻辑像素）。 */
 export interface SafeInsets {
   top: number;
   bottom: number;
+  capsuleRight: number;
+  capsuleTop: number;
+  capsuleBottom: number;
 }
 
 export type CallGame = (request: GameRequest) => Promise<unknown>;
+
+/** 轻量键值存储接口：仅存隐私版本与本地存档摘要，严禁存大块地形二进制。 */
+export interface KeyValueStorage {
+  get(key: string): string | null;
+  set(key: string, value: string): void;
+  remove(key: string): void;
+}
+
+/** 按云存储文件标识与缓存键下载压缩地形二进制。 */
+export type TerrainDownloader = (fileId: string, cacheKey: string) => Promise<Uint8Array>;
+
+/** 前后台切换监听。 */
+export interface LifecycleListener {
+  onShow: () => void;
+  onHide: () => void;
+}
+
+/** 平台文本输入请求（网页用浮层输入框，微信用原生软键盘）。 */
+export interface TextInputRequest {
+  value: string;
+  maxLength: number;
+  placeholder?: string;
+  onInput?: (text: string) => void;
+  onConfirm: (text: string) => void;
+  onCancel?: () => void;
+}
 
 /** 微信和网页各实现一份，上层只依赖这个接口。 */
 export interface Platform {
@@ -20,5 +50,12 @@ export interface Platform {
   viewport(): Viewport;
   safeInsets(): SafeInsets;
   callGame: CallGame;
+  storage: KeyValueStorage;
+  downloadTerrain: TerrainDownloader;
+  onLifecycle(listener: LifecycleListener): () => void;
+  requestTextInput(request: TextInputRequest): void;
+  onNeedPrivacyAuthorization(handler: (resolve: (agreed: boolean) => void) => void): () => void;
+  now(): number;
+  monotonicNow(): number;
   connectInput(renderer: Renderer): void;
 }

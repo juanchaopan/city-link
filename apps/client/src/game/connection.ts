@@ -1,4 +1,4 @@
-import { type GameClient, GameRequestError } from '../net/game-client';
+import { type GameClient, GameClientError } from '../net/game-client';
 import type { Store } from './store';
 
 export type ConnectionState = 'connecting' | 'online' | 'offline' | 'outdated';
@@ -36,7 +36,7 @@ export async function enterGame(
     store.set({ status: 'online', playerId, serverTime });
   } catch (error) {
     console.warn('进入游戏失败', error);
-    const outdated = error instanceof GameRequestError && error.code === 'CLIENT_OUTDATED';
+    const outdated = error instanceof GameClientError && error.code === 'CLIENT_OUTDATED';
     store.set({ status: outdated ? 'outdated' : 'offline' });
   }
 }

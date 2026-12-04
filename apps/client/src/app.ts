@@ -14,7 +14,13 @@ export async function startApp(platform: Platform): Promise<void> {
   const { top, bottom } = platform.safeInsets();
 
   app.stage.addChild(createBootScreen({ width, height, insetTop: top, insetBottom: bottom }, boot));
-  await enterGame(createGameClient(platform.callGame), boot);
+  await enterGame(
+    createGameClient({
+      callGame: platform.callGame,
+      downloadTerrain: platform.downloadTerrain,
+    }),
+    boot,
+  );
   await new Promise<void>((resolve) => {
     app.ticker.addOnce(() => {
       resolve();

@@ -1,8 +1,23 @@
 import type { EnterResult } from '@city-link/protocol';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { GameRequestError } from '../net/game-client';
+import { GameClientError } from '../net/game-client';
 import { type BootState, enterGame, formatBeijingTime } from './connection';
 import { createStore } from './store';
+
+function makeEnterResult(overrides: Partial<EnterResult> = {}): EnterResult {
+  return {
+    playerId: 'player-1',
+    serverTime: 1_793_505_600_000,
+    configVersion: 1,
+    requiredPrivacyVersion: 1,
+    privacyVersion: 1,
+    avatarId: 1,
+    nickname: null,
+    newPlayerPaused: false,
+    state: 'new',
+    ...overrides,
+  };
+}
 
 const stateAfter = async (enter: () => Promise<EnterResult>) => {
   const store = createStore<BootState>({ status: 'offline' });
@@ -18,9 +33,7 @@ describe('启动连接', () => {
   });
 
   it('enter 成功时进入在线状态并记录玩家编号与服务端时间', async () => {
-    const { current, transitions } = await stateAfter(() =>
-      Promise.resolve({ playerId: 'player-1', serverTime: 1_793_505_600_000 }),
-    );
+    const { current, transitions } = await stateAfter(() => Promise.resolve(makeEnterResult()));
 
     expect(transitions[0]).toEqual({ status: 'connecting' });
     expect(current).toEqual({
@@ -31,7 +44,7 @@ describe('启动连接', () => {
   });
 
   it('网络失败时离线，并记录原因', async () => {
-    const reason = new Error('超时');
+    const reason = new GameClientError({ kind: 'timeout', message: '请求超时' });
 
     const { current } = await stateAfter(() => Promise.reject(reason));
 
@@ -40,7 +53,12 @@ describe('启动连接', () => {
   });
 
   it('身份未授权时离线，并记录原因', async () => {
-    const unauthorized = new GameRequestError('UNAUTHORIZED', 'u1');
+    const unauthorized = new GameClientError({
+      kind: 'server',
+      code: 'UNAUTHORIZED',
+      requestId: 'u1',
+      message: 'UNAUTHORIZED (u1)',
+    });
 
     const { current } = await stateAfter(() => Promise.reject(unauthorized));
 
@@ -49,7 +67,12 @@ describe('启动连接', () => {
   });
 
   it('协议过旧时要求更新', async () => {
-    const outdated = new GameRequestError('CLIENT_OUTDATED', 'a');
+    const outdated = new GameClientError({
+      kind: 'server',
+      code: 'CLIENT_OUTDATED',
+      requestId: 'a',
+      message: 'CLIENT_OUTDATED (a)',
+    });
 
     const { current } = await stateAfter(() => Promise.reject(outdated));
 
