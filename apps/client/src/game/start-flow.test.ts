@@ -1050,7 +1050,7 @@ describe('异常恢复、隐私授权与并发边界', () => {
             endedCity: {
               cityId: 'p1_1',
               name: '规划师1234的城市',
-              endReason: 'manual',
+              endReason: 'player_ended',
               endedAt: BASE_TIME - 5_000,
             },
           }),

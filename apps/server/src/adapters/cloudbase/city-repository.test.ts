@@ -95,6 +95,14 @@ vi.mock('wx-server-sdk', () => ({
             return Promise.resolve({ stats: { updated: 1 } });
           },
         }),
+        add: ({ data }: { data: Record<string, unknown> }) => {
+          const id = String(data._id);
+          if (getTable(name).has(id)) {
+            return Promise.reject(new Error('DOCUMENT_ID_EXIST'));
+          }
+          getTable(name).set(id, { ...data });
+          return Promise.resolve({ _id: id });
+        },
       }),
       runTransaction: async <T>(run: (tx: unknown) => Promise<T>): Promise<T> => {
         if (mockDb.txConflictsRemaining > 0) {
@@ -489,6 +497,37 @@ describe('云开发 city 仓储', () => {
       clipped_tax: 200,
       clipped_xp: 10,
       last_reasons: ['MONEY_DELTA_CAPPED'],
+    });
+
+    // 并发首写同一游戏日 sync_audit：两个请求先 update 均未命中，随后同时 add 撞主键，落败方回退 inc 累加而不覆盖
+    await Promise.all([
+      repo.recordSyncAudit({
+        cityId: 'p1_1',
+        gameDate: 2,
+        clipped: true,
+        clippedMoney: 300,
+        clippedTax: 100,
+        clippedXp: 5,
+        reasons: ['MONEY_DELTA_CAPPED'],
+        nowMs: 1_700_000_300_000,
+      }),
+      repo.recordSyncAudit({
+        cityId: 'p1_1',
+        gameDate: 2,
+        clipped: true,
+        clippedMoney: 400,
+        clippedTax: 150,
+        clippedXp: 8,
+        reasons: ['TAX_DELTA_CAPPED'],
+        nowMs: 1_700_000_300_100,
+      }),
+    ]);
+    expect(getTable('sync_audit').get('p1_1_2')).toMatchObject({
+      checks: 2,
+      clips: 2,
+      clipped_money: 700,
+      clipped_tax: 250,
+      clipped_xp: 13,
     });
   });
 

@@ -1545,9 +1545,9 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
       (job) => job.kind === 'city_end' && job.payload.cityId === b.cityId,
     );
     expect(endJob).toBeDefined();
-    expect(endJob?.payload.endReason).toBe('port_expired');
+    expect(endJob?.payload.endReason).toBe('border_timeout');
     expect(server.database.cities.get(b.cityId)?.last_batch_result?.cityEndReason).toBe(
-      'port_expired',
+      'border_timeout',
     );
   });
 

@@ -1,12 +1,13 @@
 import { splitGraphemes } from '@city-link/protocol';
 import type { ButtonContainer } from '@pixi/ui';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { CityScreenState } from '../../game/start-flow';
+import type { CityEndedScreenState, CityScreenState } from '../../game/start-flow';
 import { collectTexts, findByLabel, installMockCanvasAdapter } from '../test-helpers';
 import { resolveCityDockItems } from './city-dock';
 import {
   computeCityHudPlateLayout,
   computeMaintenanceBannerLayout,
+  createCityEndedScreen,
   createCityScreen,
   resolveCityStatusIndicator,
   resolveConnectionStatus,
@@ -318,5 +319,31 @@ describe('N3 断网与维护条、顶部待同步标记、底部置灰与平滑�
     expect(findByLabel(screen.view, 'city-status-pending')).not.toBeNull();
 
     screen.destroy();
+  });
+
+  it('K1 结束页按统一结束原因键名展示对应文案', () => {
+    const cases: readonly [string, string][] = [
+      ['border_timeout', '邻居的线头 7 天没接上'],
+      ['bankrupt', '资金在红线以下过了 12 小时'],
+      ['inactive', '30 天没有打开游戏'],
+      ['player_ended', '你结束了这座城市'],
+    ];
+
+    for (const [endReason, expectedText] of cases) {
+      const state: CityEndedScreenState = {
+        screen: 'city_ended',
+        endedCity: {
+          cityId: 'city-1',
+          name: '青川市',
+          endReason,
+          endedAt: 1_700_000_000_000,
+        },
+        loadingNewCity: false,
+        errorText: null,
+      };
+      const screen = createCityEndedScreen(metrics, state, { onStartNewCity: vi.fn() });
+      expect(collectTexts(screen.view)).toContain(expectedText);
+      screen.destroy();
+    }
   });
 });

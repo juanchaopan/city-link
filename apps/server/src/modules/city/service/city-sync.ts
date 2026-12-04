@@ -685,7 +685,7 @@ function detectCityEndReason(
     return 'bankrupt';
   }
   if (portExpired) {
-    return 'port_expired';
+    return 'border_timeout';
   }
   return null;
 }

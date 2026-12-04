@@ -329,10 +329,7 @@ export async function recordSyncAuditInCloudbase(
     if (!isDocumentNotFoundError(error)) throw error;
   }
   try {
-    await db
-      .collection('sync_audit')
-      .doc(id)
-      .set({ data: buildInitialAuditDoc(delta) });
+    await db.collection('sync_audit').add({ data: { _id: id, ...buildInitialAuditDoc(delta) } });
   } catch (error) {
     if (!isDuplicateKeyOrConflictError(error)) throw error;
     await db.collection('sync_audit').doc(id).update({ data: updateData });

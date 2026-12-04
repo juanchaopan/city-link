@@ -669,7 +669,7 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
     mailForB.read_at = nowMs + 1_000;
 
     nowMs += 60_000;
-    expect(await server.beginCityEnd(b.cityId, 'port_expired')).toBe(true);
+    expect(await server.beginCityEnd(b.cityId, 'border_timeout')).toBe(true);
     expect(server.database.cities.get(b.cityId)?.status).toBe('ending');
     expect(server.database.cities.get(b.cityId)?.sync_seq).toBe(1);
     expect(server.database.citySummaries.get(b.cityId)?.ended).toBe(true);
