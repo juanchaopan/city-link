@@ -248,6 +248,7 @@ function runCloudUpload(rt: SaveManagerRuntime, data: CitySaveData): Promise<Sav
         saveFile: fileId || cloudPath,
         saveHash: localWritten.saveHash,
         saveMoney: data.header.money,
+        creditsApplied: data.header.creditsApplied,
         schemaVersion: data.header.schemaVersion,
         configVersion: data.header.configVersion,
       };

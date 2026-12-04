@@ -1301,4 +1301,243 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
     );
     expect(untouchedState.objects.map((o) => o.id)).toEqual([501]);
   });
+
+  it('存档异步上传期间收到新入账 seq=2：saveHeader 携带真实 creditsApplied 且换设备重建基线成功含 seq=2', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
+    const a = await setupCity(server, 'openid-save-credit-race', '入账竞态城');
+
+    // 1. 客户端在 creditsApplied=1 时拍下完整存档并异步上传到云存储
+    const snapshot = createInitialCitySave({
+      saveSeq: 2,
+      money: BALANCE_CONFIG_V1.money.startingMoney,
+      creditsApplied: 1,
+      simTime: 0,
+    });
+    const encoded = encodeCitySave(snapshot);
+    const cloudSaveFile = `cloud://env-prod/saves/${a.cityId}/full.ctsv.gz`;
+    server.database.verifiedFiles.set(cloudSaveFile, encoded.bytes);
+
+    // 2. 上传期间服务端发放第 2 笔入账（seq=2, +100_000）
+    nowMs += 60_000;
+    await server.app.trade.grantCredit({
+      cityId: a.cityId,
+      source: 'ad_money',
+      sourceId: 'ad-race-2',
+      amount: 100_000,
+      gameDate: 1,
+      nowMs,
+    });
+
+    // 3. 客户端已计入 seq=2 后上报 city.sync（creditsApplied=2），附带该快照的 saveHeader（creditsApplied=1）
+    const syncRes = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'batch-race-sync',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          creditsApplied: 2,
+          saveHeader: {
+            saveSeq: 2,
+            saveFile: cloudSaveFile,
+            saveHash: encoded.saveHash,
+            saveMoney: BALANCE_CONFIG_V1.money.startingMoney,
+            creditsApplied: 1,
+            schemaVersion: 1,
+            configVersion: CONFIG_VERSION,
+          },
+        },
+      ),
+      'openid-save-credit-race',
+    );
+    expect(syncRes.ok).toBe(true);
+    const cityAfterSync = mustGet(server.database.cities.get(a.cityId), 'cityAfterSync');
+    expect(cityAfterSync.save_credits_applied).toBe(1);
+    expect(cityAfterSync.money).toBe(BALANCE_CONFIG_V1.money.startingMoney + 100_000);
+
+    // 4. 即使历史旧数据里 city.save_credits_applied 偏大为 2，换设备按云存档触发重建基线也必须以受 SHA-256 保护的存档头 creditsApplied=1 恢复，不抛 BAD_REQUEST 也不丢钱
+    cityAfterSync.save_credits_applied = 2;
+    nowMs += 60_000;
+    const rbRes = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'batch-race-rebuild',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          creditsApplied: 1,
+          baselineRebuild: {
+            saveHash: encoded.saveHash,
+            fullChanges: makeEmptyChanges(),
+            creditsApplied: 1,
+          },
+        },
+      ),
+      'openid-save-credit-race',
+    );
+    expect(rbRes.ok).toBe(true);
+    const cityAfterRb = mustGet(server.database.cities.get(a.cityId), 'cityAfterRb');
+    expect(cityAfterRb.credits_applied).toBe(2);
+    expect(cityAfterRb.money).toBe(BALANCE_CONFIG_V1.money.startingMoney + 100_000);
+  });
+
+  it('connect_border 冻结到 connect_finish 后，无路网改动的常规同步自动转 connected 并释放 running_port', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
+    const a = await setupCity(server, 'openid-port-fin-a', '西城');
+    const b = await setupCity(server, 'openid-port-fin-b', '东城');
+    const pairId = makeOrderedPairId(a.slotId, b.slotId);
+    const buildCell = getWestBuildableCell(server, b.slotId);
+
+    nowMs += (BALANCE_CONFIG_V1.time.newCityProtectionDays + 1) * 86_400_000;
+    mustGet(server.database.cities.get(a.cityId), 'cityA').last_sync_at = nowMs - 60_000;
+    mustGet(server.database.cities.get(b.cityId), 'cityB').last_sync_at = nowMs - 60_000;
+
+    // A 对 B 修高速线头，B 收到 running_port
+    const buildRes = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'batch-fin-a-build',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          immediateOps: [
+            {
+              opId: 'op-fin-a-build',
+              type: 'build_border',
+              pairId,
+              kind: 'highway',
+              cell: buildCell,
+              constructionId: 1001,
+            },
+          ],
+        },
+      ),
+      'openid-port-fin-a',
+    );
+    expect(buildRes.ok).toBe(true);
+    expect(server.database.cities.get(b.cityId)?.running_port).not.toBeNull();
+
+    // B 发起 connect_border 进入 frozen（postCommitDone 正常为 true）
+    const connectRes = await server.call(
+      makeSyncRequest(
+        {
+          cityId: b.cityId,
+          sessionId: b.sessionId,
+          batchId: 'batch-fin-b-connect',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          immediateOps: [
+            {
+              opId: 'op-fin-b-connect',
+              type: 'connect_border',
+              pairId,
+              kind: 'highway',
+              constructionId: 1002,
+            },
+          ],
+        },
+      ),
+      'openid-port-fin-b',
+    );
+    expect(connectRes.ok).toBe(true);
+    const cityB = mustGet(server.database.cities.get(b.cityId), 'cityB');
+    expect(cityB.last_batch_result?.postCommitDone).toBe(true);
+    expect(cityB.running_port).not.toBeNull();
+
+    // 工期结束后发一次完全无路网改动的常规同步 -> 自动转 connected 且释放 running_port
+    nowMs += getConnectBorderDurationMs('highway') + 1_000;
+    const regularSync = await server.call(
+      makeSyncRequest({
+        cityId: b.cityId,
+        sessionId: b.sessionId,
+        batchId: 'batch-fin-b-regular',
+        syncSeq: 1,
+        clientSentAt: nowMs,
+      }),
+      'openid-port-fin-b',
+    );
+    expect(regularSync.ok).toBe(true);
+    expect(server.database.borderPairs.get(pairId)?.ports.highway?.side_b.state).toBe('connected');
+    expect(server.database.cities.get(b.cityId)?.running_port).toBeNull();
+  });
+
+  it('邻居 build_border 使本城获得 running_port（不在本城 verifiedState.ports），超 7 天 + 1 小时宽限后常规同步触发 city_end', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
+    const a = await setupCity(server, 'openid-port-exp-a', '发线城');
+    const b = await setupCity(server, 'openid-port-exp-b', '过期城');
+    const pairId = makeOrderedPairId(a.slotId, b.slotId);
+    const buildCell = getWestBuildableCell(server, b.slotId);
+
+    nowMs += (BALANCE_CONFIG_V1.time.newCityProtectionDays + 1) * 86_400_000;
+    mustGet(server.database.cities.get(a.cityId), 'cityA').last_sync_at = nowMs - 60_000;
+    mustGet(server.database.cities.get(b.cityId), 'cityB').last_sync_at = nowMs - 60_000;
+
+    // A 对 B 修高速线头；B 从未主动上报过该接口，因此不在 B 的 verifiedState.ports 中，但 B.running_port 非空
+    const buildRes = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'batch-exp-a-build',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          immediateOps: [
+            {
+              opId: 'op-exp-a-build',
+              type: 'build_border',
+              pairId,
+              kind: 'highway',
+              cell: buildCell,
+              constructionId: 1101,
+            },
+          ],
+        },
+      ),
+      'openid-port-exp-a',
+    );
+    expect(buildRes.ok).toBe(true);
+    expect(server.database.cities.get(b.cityId)?.running_port).not.toBeNull();
+
+    // 推进超过 7 天截止 + 1 小时宽限，B 发一次无路网改动的常规同步
+    nowMs +=
+      BALANCE_CONFIG_V1.time.borderStubDeadlineDays * 86_400_000 +
+      BALANCE_CONFIG_V1.time.borderStubGraceSec * 1_000 +
+      1_000;
+    const expSync = await server.call(
+      makeSyncRequest({
+        cityId: b.cityId,
+        sessionId: b.sessionId,
+        batchId: 'batch-exp-b-regular',
+        syncSeq: 0,
+        clientSentAt: nowMs,
+      }),
+      'openid-port-exp-b',
+    );
+    expect(expSync.ok).toBe(true);
+
+    const endJob = Array.from(server.database.jobs.values()).find(
+      (job) => job.kind === 'city_end' && job.payload.cityId === b.cityId,
+    );
+    expect(endJob).toBeDefined();
+    expect(endJob?.payload.endReason).toBe('port_expired');
+    expect(server.database.cities.get(b.cityId)?.last_batch_result?.cityEndReason).toBe(
+      'port_expired',
+    );
+  });
 });

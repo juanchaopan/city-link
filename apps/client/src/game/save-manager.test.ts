@@ -308,4 +308,26 @@ describe('SaveManager 本地双份写与云端上传调度', () => {
     expect(manager.getPendingSaveHeader()).toBeNull();
     expect(manager.isDirty()).toBe(false);
   });
+
+  it('上传云存档生成的 SaveHeader 携带快照时刻的真实 creditsApplied', async () => {
+    const bin = createMemoryBinaryStorage();
+    const kv = createMemoryKvStorage();
+    const cloud = createMemoryCloudStorage();
+    const manager = createSaveManager({
+      cityId: 'p1_credits',
+      binaryStorage: bin,
+      kvStorage: kv,
+      cloudStorage: cloud,
+    });
+
+    const snapshot = createInitialCitySave({
+      saveSeq: 7,
+      money: 3_500_000,
+      creditsApplied: 1,
+    });
+    const header = await manager.uploadSave(snapshot);
+
+    expect(header.creditsApplied).toBe(1);
+    expect(manager.getPendingSaveHeader()?.creditsApplied).toBe(1);
+  });
 });

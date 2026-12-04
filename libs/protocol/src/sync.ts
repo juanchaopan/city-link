@@ -310,6 +310,7 @@ export const saveHeaderSchema = z.object({
   saveFile: z.string().min(1).max(MAX_SAVE_FILE_LENGTH),
   saveHash: sha256HexSchema,
   saveMoney: z.number().int(),
+  creditsApplied: nonNegIntSchema.optional(),
   schemaVersion: z.number().int().positive(),
   configVersion: z.number().int().positive(),
 });

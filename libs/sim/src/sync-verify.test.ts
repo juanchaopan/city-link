@@ -406,6 +406,16 @@ describe('verifySyncBatch', () => {
   it('取消服务端未见过的工程不得冲减支出，合法撤销在建工程允许全额冲减', () => {
     const serverNow = BASE_TIME + 5_000;
     const state = createEmptyVerifiedState();
+    state.objects = [
+      makeFacility({
+        id: 71,
+        kind: 'public_service',
+        subtype: 'policeStation',
+        status: 'constructing',
+        startedAt: BASE_TIME,
+        finishAt: BASE_TIME + 30_000,
+      }),
+    ];
     state.constructions = [
       {
         id: 701,
@@ -809,6 +819,16 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
   it('C8：合法纯退款时保留完整净退款额度，不误截断或没收退款', () => {
     const serverNow = BASE_TIME + 5_000;
     const state = createEmptyVerifiedState();
+    state.objects = [
+      makeFacility({
+        id: 71,
+        kind: 'public_service',
+        subtype: 'policeStation',
+        status: 'constructing',
+        startedAt: BASE_TIME,
+        finishAt: BASE_TIME + 60_000,
+      }),
+    ];
     state.constructions = [
       {
         id: 701,
@@ -887,6 +907,32 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
   it('防伪造 constructionsUpsert：禁止同批取消重插、服务端强制 undoUntil、夹紧 paid、仅服务端边界取消享全额退款、完工后退款归零', () => {
     const serverNow = BASE_TIME + 5_000;
     const state = createEmptyVerifiedState();
+    state.objects = [
+      makeFacility({
+        id: 81,
+        kind: 'public_service',
+        subtype: 'policeStation',
+        status: 'constructing',
+        startedAt: BASE_TIME,
+        finishAt: BASE_TIME + 60_000,
+      }),
+      makeFacility({
+        id: 82,
+        kind: 'public_service',
+        subtype: 'policeStation',
+        status: 'active',
+        startedAt: BASE_TIME - 120_000,
+        finishAt: BASE_TIME - 10_000,
+      }),
+      makeFacility({
+        id: 83,
+        kind: 'transport_facility',
+        subtype: 'ramp',
+        status: 'constructing',
+        startedAt: BASE_TIME - 120_000,
+        finishAt: BASE_TIME - 10_000,
+      }),
+    ];
     state.constructions = [
       {
         id: 801,
@@ -1862,5 +1908,300 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
       newlyAppliedCredits: [],
     });
     expect(resRemovePending.nextVerifiedState.constructions.map((c) => c.id)).toEqual([711]);
+  });
+
+  it('取消 build 设施/道路工单不传 Remove 时强制移除对象，后续同 ID 上报按新造重计费重算工期，且 upgrade 取消恢复 active', () => {
+    const startNow = BASE_TIME + 10_000;
+    const hospitalCost = BALANCE_CONFIG_V1.money.publicServices.hospital.buildCost;
+    const roadCost = 4 * BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.buildCost;
+    const waterDelta =
+      BALANCE_CONFIG_V1.money.utilities.waterPlant[1].buildCost -
+      BALANCE_CONFIG_V1.money.utilities.waterPlant[0].buildCost;
+
+    const state = createEmptyVerifiedState();
+    state.objects = [
+      makeFacility({
+        id: 501,
+        kind: 'public_service',
+        subtype: 'hospital',
+        status: 'constructing',
+        startedAt: BASE_TIME,
+        finishAt: BASE_TIME + 180_000,
+      }),
+      {
+        id: 503,
+        kind: 'utility_plant',
+        subtype: 'waterPlant',
+        level: 1,
+        anchorX: 40,
+        anchorY: 40,
+        width: 2,
+        depth: 2,
+        status: 'upgrading',
+        startedAt: BASE_TIME,
+        finishAt: BASE_TIME + 120_000,
+      },
+    ];
+    state.roads = [{ id: 502, grade: 'two_lane', elevated: false, tiles: [1, 2, 3, 4], length: 4 }];
+    state.constructions = [
+      {
+        id: 1501,
+        objectId: 501,
+        kind: 'build',
+        fromLevel: 0,
+        toLevel: 1,
+        paid: hospitalCost,
+        startedAt: BASE_TIME,
+        finishAt: BASE_TIME + 180_000,
+        undoUntil: BASE_TIME + 10_000,
+      },
+      {
+        id: 1502,
+        objectId: 502,
+        kind: 'build',
+        fromLevel: 0,
+        toLevel: 1,
+        paid: roadCost,
+        startedAt: BASE_TIME,
+        finishAt: BASE_TIME + 60_000,
+        undoUntil: BASE_TIME + 10_000,
+      },
+      {
+        id: 1503,
+        objectId: 503,
+        kind: 'upgrade',
+        fromLevel: 1,
+        toLevel: 2,
+        paid: waterDelta,
+        startedAt: BASE_TIME,
+        finishAt: BASE_TIME + 120_000,
+        undoUntil: BASE_TIME + 10_000,
+      },
+    ];
+
+    // 撤销窗口内取消 3 个工单，但故意不传 objectsRemove / roadsRemove
+    const resCancel = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta(),
+      request: makeSyncRequest({
+        moneyDelta: hospitalCost + roadCost + waterDelta,
+        expenseReported: 0,
+        changes: {
+          ...emptyChanges(),
+          constructionsCancel: {
+            cancelledIds: [1501, 1502, 1503],
+            clientCancelledBorderConstructionIds: [],
+          },
+        },
+      }),
+      serverNow: startNow,
+      newlyAppliedCredits: [],
+    });
+
+    // 设施 501 和道路 502 已被强制移除；升级设施 503 恢复为 active + 1 级
+    expect(resCancel.nextVerifiedState.objects.find((o) => o.id === 501)).toBeUndefined();
+    expect(resCancel.nextVerifiedState.roads.find((r) => r.id === 502)).toBeUndefined();
+    expect(resCancel.nextVerifiedState.objects.find((o) => o.id === 503)).toMatchObject({
+      status: 'active',
+      level: 1,
+    });
+    expect(resCancel.minExpense).toBe(-(hospitalCost + roadCost + waterDelta));
+    expect(resCancel.adjustDelta).toBe(0);
+
+    // 后续同 ID 重新上报 501（声称 active）与 502：必须按全新对象全额计费并重算工期
+    const nextNow = startNow + 10_000;
+    const resReinsert = verifySyncBatch({
+      verifiedState: resCancel.nextVerifiedState,
+      cityMeta: makeCityMeta({ lastSyncAt: startNow }),
+      request: makeSyncRequest({
+        syncSeq: 1,
+        moneyDelta: 0,
+        expenseReported: 0,
+        changes: {
+          ...emptyChanges(),
+          objectsUpsert: [
+            makeFacility({
+              id: 501,
+              kind: 'public_service',
+              subtype: 'hospital',
+              status: 'active',
+              startedAt: BASE_TIME,
+              finishAt: nextNow,
+            }),
+          ],
+          roadsUpsert: [
+            { id: 502, grade: 'two_lane', elevated: false, tiles: [1, 2, 3, 4], length: 4 },
+          ],
+        },
+      }),
+      serverNow: nextNow,
+      newlyAppliedCredits: [],
+    });
+
+    expect(resReinsert.nextVerifiedState.objects.find((o) => o.id === 501)?.status).toBe(
+      'constructing',
+    );
+    expect(resReinsert.audit.reasons).toContain('PREMATURE_COMPLETION');
+    expect(resReinsert.minExpense).toBeGreaterThanOrEqual(hospitalCost + roadCost);
+    expect(resReinsert.adjustDelta).toBeLessThanOrEqual(-(hospitalCost + roadCost));
+  });
+
+  it('已完工 active 设施取消旧 build 工单退款为 0 且不删除已完工设施', () => {
+    const serverNow = BASE_TIME + 5_000;
+    const state = createEmptyVerifiedState();
+    state.objects = [
+      makeFacility({
+        id: 601,
+        kind: 'public_service',
+        subtype: 'hospital',
+        status: 'active',
+        startedAt: BASE_TIME,
+        finishAt: BASE_TIME + 180_000,
+      }),
+    ];
+    state.constructions = [
+      {
+        id: 1601,
+        objectId: 601,
+        kind: 'build',
+        fromLevel: 0,
+        toLevel: 1,
+        paid: BALANCE_CONFIG_V1.money.publicServices.hospital.buildCost,
+        startedAt: BASE_TIME,
+        finishAt: BASE_TIME + 180_000,
+        undoUntil: BASE_TIME + 10_000,
+      },
+    ];
+
+    const res = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta(),
+      request: makeSyncRequest({
+        moneyDelta: BALANCE_CONFIG_V1.money.publicServices.hospital.buildCost,
+        expenseReported: 0,
+        changes: {
+          ...emptyChanges(),
+          constructionsCancel: {
+            cancelledIds: [1601],
+            clientCancelledBorderConstructionIds: [],
+          },
+        },
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+
+    expect(res.minExpense).toBe(0);
+    expect(res.adjustDelta).toBe(-BALANCE_CONFIG_V1.money.publicServices.hospital.buildCost);
+    expect(res.nextVerifiedState.objects.find((o) => o.id === 601)?.status).toBe('active');
+    expect(res.nextVerifiedState.constructions).toHaveLength(0);
+  });
+
+  it('demolish 工单不窃取同批新建设施预算，且取消 demolish 工单退款恒为 0', () => {
+    const serverNow = BASE_TIME + 5_000;
+    const policeCost = BALANCE_CONFIG_V1.money.publicServices.policeStation.buildCost;
+
+    // 1. 同批新建警局 701，先插 demolish 工单企图窃取预算，再插合法 build 工单
+    const resInsert = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta(),
+      request: makeSyncRequest({
+        moneyDelta: -policeCost,
+        expenseReported: policeCost,
+        changes: {
+          ...emptyChanges(),
+          objectsUpsert: [
+            makeFacility({
+              id: 701,
+              kind: 'public_service',
+              subtype: 'policeStation',
+              status: 'constructing',
+              startedAt: serverNow,
+              finishAt: serverNow + 60_000,
+            }),
+          ],
+          constructionsUpsert: [
+            {
+              id: 1701,
+              objectId: 701,
+              kind: 'demolish',
+              fromLevel: 1,
+              toLevel: 0,
+              paid: policeCost,
+              startedAt: serverNow,
+              finishAt: serverNow + 30_000,
+              undoUntil: serverNow + 10_000,
+            },
+            {
+              id: 1702,
+              objectId: 701,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: policeCost,
+              startedAt: serverNow,
+              finishAt: serverNow + 60_000,
+              undoUntil: serverNow + 10_000,
+            },
+          ],
+        },
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+
+    const demoOrder = resInsert.nextVerifiedState.constructions.find((c) => c.id === 1701);
+    const buildOrder = resInsert.nextVerifiedState.constructions.find((c) => c.id === 1702);
+    expect(demoOrder?.paid).toBe(0);
+    expect(buildOrder?.paid).toBe(policeCost);
+    expect(resInsert.audit.reasons).toContain('CONSTRUCTION_PAID_CLAMPED');
+
+    // 2. 即使手工构造带非零 paid 的旧 demolish 工单，取消时退款也恒为 0 且不删对象
+    const stateWithPaidDemo = createEmptyVerifiedState();
+    stateWithPaidDemo.objects = [
+      makeFacility({
+        id: 701,
+        kind: 'public_service',
+        subtype: 'policeStation',
+        status: 'demolishing',
+        startedAt: BASE_TIME,
+        finishAt: BASE_TIME + 60_000,
+      }),
+    ];
+    stateWithPaidDemo.constructions = [
+      {
+        id: 1701,
+        objectId: 701,
+        kind: 'demolish',
+        fromLevel: 1,
+        toLevel: 0,
+        paid: policeCost,
+        startedAt: BASE_TIME,
+        finishAt: BASE_TIME + 60_000,
+        undoUntil: BASE_TIME + 10_000,
+      },
+    ];
+    const resCancelDemo = verifySyncBatch({
+      verifiedState: stateWithPaidDemo,
+      cityMeta: makeCityMeta(),
+      request: makeSyncRequest({
+        moneyDelta: policeCost,
+        expenseReported: 0,
+        changes: {
+          ...emptyChanges(),
+          constructionsCancel: {
+            cancelledIds: [1701],
+            clientCancelledBorderConstructionIds: [],
+          },
+        },
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+      serverCancelledConstructionIds: new Set([1701]),
+    });
+
+    expect(resCancelDemo.minExpense).toBe(0);
+    expect(resCancelDemo.adjustDelta).toBe(-policeCost);
+    expect(resCancelDemo.nextVerifiedState.objects.find((o) => o.id === 701)).toBeDefined();
   });
 });

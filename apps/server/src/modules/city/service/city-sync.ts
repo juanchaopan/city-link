@@ -239,7 +239,11 @@ async function tryBuildTrustedSaveBaseline(
   storage: VerifiedDataStorage,
   city: CityDoc,
   fallbackChanges: SyncChanges,
-): Promise<{ fullChanges: SyncChanges; trustActiveObjectsFromVerifiedSave: boolean } | null> {
+): Promise<{
+  fullChanges: SyncChanges;
+  trustedCreditsApplied: number;
+  trustActiveObjectsFromVerifiedSave: boolean;
+} | null> {
   if (!city.save_file || !city.save_hash) return null;
   const bytes = await readSaveBytes(storage, city.save_file);
   if (!bytes) {
@@ -255,6 +259,7 @@ async function tryBuildTrustedSaveBaseline(
     const decoded = decodeCitySave(bytes);
     return {
       fullChanges: buildBaselineChangesFromSave(decoded),
+      trustedCreditsApplied: decoded.header.creditsApplied,
       trustActiveObjectsFromVerifiedSave: true,
     };
   } catch {
@@ -281,12 +286,36 @@ function resolveRebuildCreditsApplied(
   city: CityDoc,
   inbox: CityInboxDoc | null,
   reportedCreditsApplied: number,
+  trustedCreditsApplied?: number,
 ): number {
+  if (trustedCreditsApplied !== undefined) {
+    if (reportedCreditsApplied < trustedCreditsApplied) {
+      throw new AppError('BAD_REQUEST', '重建基线的入账进度不能低于存档已登记值');
+    }
+    return inbox ? Math.min(trustedCreditsApplied, inbox.credit_seq) : trustedCreditsApplied;
+  }
   const minCreditsApplied = city.save_credits_applied ?? 0;
   if (reportedCreditsApplied < minCreditsApplied) {
     throw new AppError('BAD_REQUEST', '重建基线的入账进度不能低于存档已登记值');
   }
   return inbox ? Math.min(reportedCreditsApplied, inbox.credit_seq) : reportedCreditsApplied;
+}
+
+function assertBaselineRebuildPreconditions(
+  city: CityDoc,
+  request: CitySyncRequest,
+): { rebuild: NonNullable<CitySyncRequest['baselineRebuild']>; expectedSaveHash: string } {
+  const rebuild = request.baselineRebuild;
+  if (!rebuild || !city.save_hash) {
+    throw new AppError('BAD_REQUEST', '服务端尚未登记完整存档哈希，无法重建基线');
+  }
+  if (rebuild.saveHash !== city.save_hash) {
+    throw new AppError(
+      'BAD_REQUEST',
+      `存档哈希不匹配：上报 ${rebuild.saveHash}，服务端登记 ${city.save_hash}`,
+    );
+  }
+  return { rebuild, expectedSaveHash: city.save_hash };
 }
 
 async function computeBaselineRebuildBatch(params: {
@@ -298,22 +327,18 @@ async function computeBaselineRebuildBatch(params: {
   serverNow: number;
 }): Promise<ComputedSyncBatch> {
   const { deps, city, inbox, request, prevVerified, serverNow } = params;
-  const rebuild = request.baselineRebuild;
-  if (!rebuild || !city.save_hash) {
-    throw new AppError('BAD_REQUEST', '服务端尚未登记完整存档哈希，无法重建基线');
-  }
-  if (rebuild.saveHash !== city.save_hash) {
-    throw new AppError(
-      'BAD_REQUEST',
-      `存档哈希不匹配：上报 ${rebuild.saveHash}，服务端登记 ${city.save_hash}`,
-    );
-  }
-  const clampedCreditsApplied = resolveRebuildCreditsApplied(city, inbox, rebuild.creditsApplied);
-  const [unappliedCredits, adSpeedups, trustedBaseline] = await Promise.all([
-    listCreditsAfterSeq(deps.trade, city.id, clampedCreditsApplied),
-    deps.trade.getConstructionAdSpeedups(city.id),
+  const { rebuild, expectedSaveHash } = assertBaselineRebuildPreconditions(city, request);
+  const [trustedBaseline, adSpeedups] = await Promise.all([
     tryBuildTrustedSaveBaseline(deps.verifiedStorage, city, rebuild.fullChanges),
+    deps.trade.getConstructionAdSpeedups(city.id),
   ]);
+  const clampedCreditsApplied = resolveRebuildCreditsApplied(
+    city,
+    inbox,
+    rebuild.creditsApplied,
+    trustedBaseline?.trustedCreditsApplied,
+  );
+  const unappliedCredits = await listCreditsAfterSeq(deps.trade, city.id, clampedCreditsApplied);
 
   const rebuildRes = verifyBaselineRebuild({
     rebuild: {
@@ -321,7 +346,7 @@ async function computeBaselineRebuildBatch(params: {
       fullChanges: trustedBaseline ? trustedBaseline.fullChanges : rebuild.fullChanges,
       creditsApplied: clampedCreditsApplied,
     },
-    expectedSaveHash: city.save_hash,
+    expectedSaveHash,
     saveMoney: city.save_money ?? 0,
     cityMeta: { level: city.level, budgetByService: city.budget_by_service },
     unappliedCredits,
@@ -553,7 +578,7 @@ function classifyPortSideForRecheck(
 
 function inspectPortRecheckOutcome(
   pairMap: ReadonlyMap<string, BorderPairDoc>,
-  ports: VerifiedCityState['ports'],
+  ports: readonly PlannedPortCompletion[],
   serverNow: number,
 ): { portExpired: boolean; completions: PlannedPortCompletion[] } {
   const graceMs = BALANCE_CONFIG_V1.time.borderStubGraceSec * 1_000;
@@ -572,26 +597,49 @@ function inspectPortRecheckOutcome(
   return { portExpired, completions };
 }
 
+function collectPortsToRecheck(params: {
+  city: CityDoc;
+  request: CitySyncRequest;
+  nextVerifiedState: VerifiedCityState;
+  hadPendingPostCommit: boolean;
+}): PlannedPortCompletion[] {
+  const dedup = new Map<string, PlannedPortCompletion>();
+  const addPort = (port: PlannedPortCompletion): void => {
+    dedup.set(`${port.pairId}:${port.kind}:${port.side}`, port);
+  };
+  if (params.hadPendingPostCommit || hasNetworkGraphChanges(params.request.changes)) {
+    for (const port of params.nextVerifiedState.ports) {
+      addPort(port);
+    }
+  }
+  if (params.city.running_port !== null) {
+    addPort(params.city.running_port);
+  }
+  return [...dedup.values()];
+}
+
 async function recheckVerifiedPortsIfNeeded(params: {
   repository: CityRepository;
+  city: CityDoc;
   request: CitySyncRequest;
   nextVerifiedState: VerifiedCityState;
   hadPendingPostCommit: boolean;
   serverNow: number;
 }): Promise<{ portExpired: boolean; completions: PlannedPortCompletion[] }> {
-  const { repository, request, nextVerifiedState, hadPendingPostCommit, serverNow } = params;
-  const shouldRecheck = hadPendingPostCommit || hasNetworkGraphChanges(request.changes);
-  if (!shouldRecheck || nextVerifiedState.ports.length === 0) {
+  const portsToRecheck = collectPortsToRecheck(params);
+  if (portsToRecheck.length === 0) {
     return { portExpired: false, completions: [] };
   }
 
-  const uniquePairIds = Array.from(new Set(nextVerifiedState.ports.map((p) => p.pairId)));
-  const pairDocs = await Promise.all(uniquePairIds.map((id) => repository.findBorderPairById(id)));
+  const uniquePairIds = Array.from(new Set(portsToRecheck.map((p) => p.pairId)));
+  const pairDocs = await Promise.all(
+    uniquePairIds.map((id) => params.repository.findBorderPairById(id)),
+  );
   const pairMap = new Map<string, BorderPairDoc>();
   for (const pair of pairDocs) {
     if (pair) pairMap.set(pair.id, pair);
   }
-  return inspectPortRecheckOutcome(pairMap, nextVerifiedState.ports, serverNow);
+  return inspectPortRecheckOutcome(pairMap, portsToRecheck, params.serverNow);
 }
 
 function detectCityEndReason(
@@ -737,6 +785,7 @@ async function buildSyncPlan(params: BuildSyncPlanParams): Promise<SyncPlan> {
   ]);
   const portRecheck = await recheckVerifiedPortsIfNeeded({
     repository: deps.repository,
+    city,
     request,
     nextVerifiedState: batch.nextVerifiedState,
     hadPendingPostCommit: params.hadPendingPostCommit,
@@ -824,6 +873,10 @@ function buildStampPatch(params: {
   const { city, request, plan, nextSyncSeq, nextVerifiedFileId, lastBatchResult, serverNow } =
     params;
   const isFinalPart = request.partIndex === request.partCount;
+  const saveCreditsApplied =
+    request.saveHeader?.creditsApplied !== undefined
+      ? Math.min(request.saveHeader.creditsApplied, plan.batch.nextCreditsApplied)
+      : plan.batch.nextCreditsApplied;
   const savePatch = request.saveHeader
     ? {
         save_file: request.saveHeader.saveFile,
@@ -831,7 +884,7 @@ function buildStampPatch(params: {
         saved_at: serverNow,
         save_hash: request.saveHeader.saveHash,
         save_money: Math.min(request.saveHeader.saveMoney, plan.batch.nextMoney),
-        save_credits_applied: plan.batch.nextCreditsApplied,
+        save_credits_applied: saveCreditsApplied,
         schema_version: request.saveHeader.schemaVersion,
       }
     : {};

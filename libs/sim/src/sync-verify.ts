@@ -414,14 +414,15 @@ interface InfraApplyResult {
 }
 
 function applyRoadAndRailChanges(
-  prevRoads: readonly SyncRoadSegment[],
-  prevRails: readonly SyncRailSegment[],
+  roadsMap: Map<number, SyncRoadSegment>,
+  railsMap: Map<number, SyncRailSegment>,
+  constructionsMap: Map<number, SyncConstruction>,
   changes: SyncChanges,
   config: BalanceConfig,
 ): InfraApplyResult {
-  const roadsMap = indexById(prevRoads);
   for (const id of changes.roadsRemove) {
     roadsMap.delete(id);
+    deleteConstructionsForObject(constructionsMap, id);
   }
   const infraBuildCostById = new Map<number, number>();
   let infraBuildCostFloor = 0;
@@ -435,9 +436,9 @@ function applyRoadAndRailChanges(
     roadsMap.set(road.id, { ...road, length: nextLen });
   }
 
-  const railsMap = indexById(prevRails);
   for (const id of changes.railsRemove) {
     railsMap.delete(id);
+    deleteConstructionsForObject(constructionsMap, id);
   }
   const railUnitCost = config.money.transportInfra.railTrack.buildCost;
   for (const rail of changes.railsUpsert) {
@@ -466,7 +467,10 @@ function computeCancelRefund(
   serverNow: number,
   serverCancelledIds?: ReadonlySet<number>,
 ): number {
-  if (serverCancelledIds?.has(prev.id) || prev.kind === 'demolish') {
+  if (prev.kind === 'demolish') {
+    return 0;
+  }
+  if (serverCancelledIds?.has(prev.id)) {
     return prev.paid;
   }
   if (serverNow >= prev.finishAt) {
@@ -483,22 +487,74 @@ function computeCancelRefund(
   return mulDivFloor(prev.paid, Math.min(remainingMs, totalMs), totalMs);
 }
 
-function applyConstructionsCancel(
-  constructionsMap: Map<number, SyncConstruction>,
-  cancelledIdSet: ReadonlySet<number>,
-  serverNow: number,
-  serverCancelledIds: ReadonlySet<number> | undefined,
-  clips: ClipCollector,
+interface ConstructionsCancelContext {
+  constructionsMap: Map<number, SyncConstruction>;
+  objectsMap: Map<number, SyncFacilityObject>;
+  roadsMap: Map<number, SyncRoadSegment>;
+  railsMap: Map<number, SyncRailSegment>;
+  cancelledIdSet: ReadonlySet<number>;
+  serverNow: number;
+  serverCancelledIds: ReadonlySet<number> | undefined;
+}
+
+function cancelUpgradeConstruction(
+  prev: SyncConstruction,
+  ctx: ConstructionsCancelContext,
+  refund: number,
 ): number {
+  const obj = ctx.objectsMap.get(prev.objectId);
+  if (obj?.status !== 'upgrading' || obj.level >= prev.toLevel) {
+    return 0;
+  }
+  const restoredLevel = prev.fromLevel > 0 ? Math.min(obj.level, prev.fromLevel) : obj.level;
+  ctx.objectsMap.set(prev.objectId, { ...obj, status: 'active', level: restoredLevel });
+  return refund;
+}
+
+function cancelBuildConstruction(
+  prev: SyncConstruction,
+  ctx: ConstructionsCancelContext,
+  refund: number,
+): number {
+  const isServerCancelled = ctx.serverCancelledIds?.has(prev.id) ?? false;
+  const obj = ctx.objectsMap.get(prev.objectId);
+  if (obj) {
+    if (isObjectOperational(obj.status) && !isServerCancelled) {
+      return 0;
+    }
+    ctx.objectsMap.delete(prev.objectId);
+    return refund;
+  }
+  if (ctx.roadsMap.delete(prev.objectId) || ctx.railsMap.delete(prev.objectId)) {
+    return refund;
+  }
+  return 0;
+}
+
+function applySingleConstructionCancel(
+  prev: SyncConstruction,
+  ctx: ConstructionsCancelContext,
+): number {
+  if (prev.kind === 'demolish') {
+    return 0;
+  }
+  const refund = computeCancelRefund(prev, ctx.serverNow, ctx.serverCancelledIds);
+  if (prev.kind === 'upgrade') {
+    return cancelUpgradeConstruction(prev, ctx, refund);
+  }
+  return cancelBuildConstruction(prev, ctx, refund);
+}
+
+function applyConstructionsCancel(ctx: ConstructionsCancelContext, clips: ClipCollector): number {
   let validCancelRefund = 0;
-  for (const cancelId of cancelledIdSet) {
-    const prev = constructionsMap.get(cancelId);
+  for (const cancelId of ctx.cancelledIdSet) {
+    const prev = ctx.constructionsMap.get(cancelId);
     if (!prev) {
       clips.add('UNKNOWN_CANCELLED_CONSTRUCTION');
       continue;
     }
-    validCancelRefund += computeCancelRefund(prev, serverNow, serverCancelledIds);
-    constructionsMap.delete(cancelId);
+    validCancelRefund += applySingleConstructionCancel(prev, ctx);
+    ctx.constructionsMap.delete(cancelId);
   }
   return validCancelRefund;
 }
@@ -585,7 +641,7 @@ function isFacilityAllowed(
 }
 
 interface FacilityApplyParams {
-  prevObjects: readonly SyncFacilityObject[];
+  objectsMap: Map<number, SyncFacilityObject>;
   constructionsMap: Map<number, SyncConstruction>;
   changes: SyncChanges;
   levelIdx: number;
@@ -616,7 +672,7 @@ function applyFacilityChanges(
   facilityBuildCostFloor: number;
   facilityBuildCostById: Map<number, number>;
 } {
-  const objectsMap = indexById(params.prevObjects);
+  const { objectsMap } = params;
   for (const id of params.changes.objectsRemove) {
     objectsMap.delete(id);
     deleteConstructionsForObject(params.constructionsMap, id);
@@ -940,6 +996,26 @@ function hasConstructionTarget(objectId: number, ctx: ConstructionsUpsertContext
   return ctx.objectsMap.has(objectId) || ctx.roadsMap.has(objectId) || ctx.railsMap.has(objectId);
 }
 
+function allocateConstructionPaid(
+  raw: SyncConstruction,
+  remainingCostByObjectId: Map<number, number>,
+  clips: ClipCollector,
+): number {
+  if (raw.kind === 'demolish') {
+    if (raw.paid !== 0) {
+      clips.add('CONSTRUCTION_PAID_CLAMPED');
+    }
+    return 0;
+  }
+  const availableCost = remainingCostByObjectId.get(raw.objectId) ?? 0;
+  const paid = Math.min(raw.paid, availableCost);
+  if (paid !== raw.paid) {
+    clips.add('CONSTRUCTION_PAID_CLAMPED');
+  }
+  remainingCostByObjectId.set(raw.objectId, availableCost - paid);
+  return paid;
+}
+
 function insertNewConstruction(
   raw: SyncConstruction,
   ctx: ConstructionsUpsertContext,
@@ -960,12 +1036,7 @@ function insertNewConstruction(
     clips,
   );
   const undoUntil = startedAt + ctx.config.time.operation.undoWindowSec * MS_PER_SEC;
-  const availableCost = ctx.remainingCostByObjectId.get(raw.objectId) ?? 0;
-  const paid = Math.min(raw.paid, availableCost);
-  if (paid !== raw.paid) {
-    clips.add('CONSTRUCTION_PAID_CLAMPED');
-  }
-  ctx.remainingCostByObjectId.set(raw.objectId, availableCost - paid);
+  const paid = allocateConstructionPaid(raw, ctx.remainingCostByObjectId, clips);
   const finishAt = clampConstructionFinishAt(raw, startedAt, raw.finishAt, ctx, clips);
   ctx.constructionsMap.set(raw.id, { ...raw, paid, startedAt, finishAt, undoUntil });
 }
@@ -1426,27 +1497,20 @@ interface FacilitiesAndConstructionsResult {
   objects: SyncFacilityObject[];
   constructions: SyncConstruction[];
   facilityBuildCostFloor: number;
-  validCancelRefund: number;
 }
 
 function applyFacilitiesAndConstructions(
   params: EntityChangesParams,
-  infra: InfraApplyResult,
+  state: {
+    objectsMap: Map<number, SyncFacilityObject>;
+    constructionsMap: Map<number, SyncConstruction>;
+    cancelledIdSet: ReadonlySet<number>;
+    infra: InfraApplyResult;
+  },
   clips: ClipCollector,
 ): FacilitiesAndConstructionsResult {
-  const { baseState, changes, config } = params;
-  const constructionsMap = indexById(baseState.constructions);
-  const cancelledIdSet = new Set<number>([
-    ...changes.constructionsCancel.cancelledIds,
-    ...changes.constructionsCancel.clientCancelledBorderConstructionIds,
-  ]);
-  const validCancelRefund = applyConstructionsCancel(
-    constructionsMap,
-    cancelledIdSet,
-    params.serverNow,
-    params.serverCancelledConstructionIds,
-    clips,
-  );
+  const { changes, config } = params;
+  const { objectsMap, constructionsMap, cancelledIdSet, infra } = state;
   const objectSpeedupSec = collectDedupedObjectSpeedupSec(
     constructionsMap,
     changes.constructionsUpsert,
@@ -1455,7 +1519,7 @@ function applyFacilitiesAndConstructions(
   );
   const facRes = applyFacilityChanges(
     {
-      prevObjects: baseState.objects,
+      objectsMap,
       constructionsMap,
       changes,
       levelIdx: params.levelIdx,
@@ -1484,8 +1548,41 @@ function applyFacilitiesAndConstructions(
     objects: facRes.objects,
     constructions: sortedValuesById(constructionsMap),
     facilityBuildCostFloor: facRes.facilityBuildCostFloor,
-    validCancelRefund,
   };
+}
+
+function applyInfraFacilitiesAndConstructions(
+  params: EntityChangesParams,
+  clips: ClipCollector,
+): { infra: InfraApplyResult; fac: FacilitiesAndConstructionsResult; validCancelRefund: number } {
+  const { baseState, changes, config } = params;
+  const objectsMap = indexById(baseState.objects);
+  const roadsMap = indexById(baseState.roads);
+  const railsMap = indexById(baseState.rails);
+  const constructionsMap = indexById(baseState.constructions);
+  const cancelledIdSet = new Set<number>([
+    ...changes.constructionsCancel.cancelledIds,
+    ...changes.constructionsCancel.clientCancelledBorderConstructionIds,
+  ]);
+  const validCancelRefund = applyConstructionsCancel(
+    {
+      constructionsMap,
+      objectsMap,
+      roadsMap,
+      railsMap,
+      cancelledIdSet,
+      serverNow: params.serverNow,
+      serverCancelledIds: params.serverCancelledConstructionIds,
+    },
+    clips,
+  );
+  const infra = applyRoadAndRailChanges(roadsMap, railsMap, constructionsMap, changes, config);
+  const fac = applyFacilitiesAndConstructions(
+    params,
+    { objectsMap, constructionsMap, cancelledIdSet, infra },
+    clips,
+  );
+  return { infra, fac, validCancelRefund };
 }
 
 function applyAllEntityChanges(
@@ -1497,8 +1594,7 @@ function applyAllEntityChanges(
   if (zoneResult.truncated) {
     clips.add('ZONE_PATCH_LIMIT_EXCEEDED');
   }
-  const infra = applyRoadAndRailChanges(baseState.roads, baseState.rails, changes, config);
-  const fac = applyFacilitiesAndConstructions(params, infra, clips);
+  const { infra, fac, validCancelRefund } = applyInfraFacilitiesAndConstructions(params, clips);
   const hasAgriTechPark = hasActiveAgriTechPark(fac.objects);
   const buildings = applyBuildingChanges(
     baseState.buildings,
@@ -1543,7 +1639,7 @@ function applyAllEntityChanges(
       totals,
     }),
     buildCostFloor,
-    validCancelRefund: fac.validCancelRefund,
+    validCancelRefund,
     hasAgriTechPark,
   };
 }
