@@ -187,7 +187,7 @@ building 的字段：
   9. 按本地区的 settle_offset（不会变，函数实例里缓存）和国家日历推出最近一次结算的游戏日，比 sale_caps 用到的最新一份晚，就按 _id 读那份 region_result（读不到就往前找一天），刷新 sale_caps，并在响应里带回这座城市的那一份；手机比 delivered 里最新的那份晚才收下。
   10. city_summary 只在三种情况下写：国家日历进入新的游戏日后的第一次同步；码头、设施、穿城路线、接口状态这些影响别人的字段变了；城市结束。第 1 步看到标记没做完时，不论是不是这三种情况都写，因为上一次要写的可能没写进去。要写时在这一步算出内容，先不写：population、docks、reward_attraction、facilities、through_routes 的路线由服务端从已核数据算；unmet_demand 取手机上报的数，夹在 0 到按已核数据算的本城最大需求之间。
   11. 上传新的已核数据文件，文件名带新的 sync_seq。
-  12. 盖章：以“status 是在用、sync_seq 还是读到的值”为条件更新 city，写新的 sync_seq、last_sync_at、last_batch_id、verified_file；本城自己的字段（credits_applied、adjust_pending、滑动平均、破产判定这类）随这次一起写。同时整份写 last_batch_result：新 sync_seq、调整量；这次要建的离线记录，记 offline_claim 的 _id 和建这条记录要的全部字段（from_time、to_time、cap_hours、tax_rate_by_class、tax_by_class、maintenance、tolls_shown）；要不要启动“城市结束”任务，要就记它的 kind_key；这次请求里当场确认的操作清单，每一项记种类（修到边界、接线头、拆边界段、撤销线头）、接口（border_pair 编号和 kind）、方案（含工程编号）或目标状态、当场的结果（接受，或者被拒和原因），盖章以后因为占不到接口或重跑检查通不过而取消的，再改成被取消和原因（第 13 步）；和一个标记，写明盖章以后的写入做完没有。清单以外的接口状态、过路费和城市摘要不记。标记写成没做完，这次盖章以后没有要写的东西时直接写成做完。条件不满足时删掉刚传的文件，重读 city：status 已经不是在用，说明城市结束了，返回“城市已结束”，不重来；还是在用，说明同时有另一次同步，3 秒内重来一次，再不行就返回“请重试”。这两种情况下除了第 1 步的补做，数据库里什么都没写，上一次的 last_batch_result 原样留着。
+  12. 盖章：以“status 是在用、sync_seq 还是读到的值、session_id 还是请求的 session_id”为条件更新 city，写新的 sync_seq、last_sync_at、last_batch_id、verified_file；本城自己的字段（credits_applied、adjust_pending、滑动平均、破产判定这类）随这次一起写。同时整份写 last_batch_result：新 sync_seq、调整量；这次要建的离线记录，记 offline_claim 的 _id 和建这条记录要的全部字段（from_time、to_time、cap_hours、tax_rate_by_class、tax_by_class、maintenance、tolls_shown）；要不要启动“城市结束”任务，要就记它的 kind_key；这次请求里当场确认的操作清单，每一项记种类（修到边界、接线头、拆边界段、撤销线头）、接口（border_pair 编号和 kind）、方案（含工程编号）或目标状态、当场的结果（接受，或者被拒和原因），盖章以后因为占不到接口或重跑检查通不过而取消的，再改成被取消和原因（第 13 步）；和一个标记，写明盖章以后的写入做完没有。清单以外的接口状态、过路费和城市摘要不记。标记写成没做完，这次盖章以后没有要写的东西时直接写成做完。条件不满足时删掉刚传的文件，重读 city：status 已经不是在用，说明城市结束了，返回“城市已结束”，不重来；session_id 已不是请求的 session_id，说明另一台设备接管了会话，返回“会话过期”，不重来；仍是同一会话说明同时有另一次同步，3 秒内重来一次，再不行就返回“请重试”。换设备接管（`session.resume`）只改 `session_id` 与 `session_at`，不递增 `sync_seq`；若旧设备在接管前已先盖章、第 13 步未写完，新设备下一次进入或同步先按 `last_batch_result` 幂等补做，随后新设备盖新章推进 `sync_seq`，旧设备残余事务读到新 `sync_seq` 立即停手。条件失败时除了第 1 步的补做，数据库里什么都没写，上一次的 last_batch_result 原样留着。
   13. 盖章成功以后依次写。每个事务都先读 city：sync_seq 已经不是这次盖章写下的值，说明后来的同步盖了新章，就停手，这一项和后面的都不再写；没写的由盖新章的那次同步在它的第 1 步按 last_batch_result 补做，它读到的标记是没做完。status 已经不是在用，说明“城市结束”任务开始了（它在把 status 改成结束中的同一次更新里把 sync_seq 加一，第 8 节），也停手，城市结束以后不再补做。border_pair 只由当前盖章的那次同步或它的补做写，旧同步不会用旧数据覆盖新的。
       - offline_claim 和离线收益的 credit，在同一个事务里，照 last_batch_result 记下的字段写（第 10 节）；
       - 过路费的 credit：一个事务里 credit 不存在才写入，写入了才把 city_inbox.toll_pending 减掉这一笔、把 toll_credited_at 改成这次的时刻；credit 已经有了就什么都不扣（第 9 节第 7 步）；
@@ -330,7 +330,7 @@ building 的字段：
 | 请求 | batch_id、第几批和共几批、session_id、sync_seq、操作日志、变了的楼、分区、道路和设施、城市摘要的原始量、每条穿城路线的拥堵系数、资金和经验的变化、计入到哪条 credit、刚上传的存档头（save_seq、哈希、资金）；当场确认的操作附在后面 |
 | 响应 | 服务端时间、新的 sync_seq、调整量、city_inbox、新的 credit、这次建的离线记录、新的地区结算结果、广告的结果、每种用途今天还剩几次、游戏日期、当场确认操作的结果；或错误码 |
 
-错误码和手机的处理：会话过期（整屏“在另一台设备上打开了”）、城市已结束（显示结束画面，丢掉本地操作，允许上传最后一张参观快照，不重试）、同步冲突（请重试）、配置版本太旧（提示更新）、协议不兼容（整屏只有“重启”）、截断（静默计入调整量）、修线头被拒（界面用图标说明原因）。
+错误码和手机的处理：会话过期（`SESSION_EXPIRED`，整屏“在另一台设备上打开了”）、城市已结束（`CITY_ENDED`，显示结束画面，丢掉本地操作，允许上传最后一张参观快照，不重试）、同步冲突（`SYNC_CONFLICT`，请重试）、维护中（`MAINTENANCE`，失败响应可附预计结束时间 `HH:MM`，客户端展示 N3 顶部维护条并保留离线队列按指数退避重试）、限流（`RATE_LIMITED`，实例内存滑窗限流默认 60 次/分钟，退避重试）、配置版本太旧（`CONFIG_OUTDATED`，提示更新）、协议不兼容（`CLIENT_OUTDATED`，整屏只有“重启”）、截断（静默计入调整量）、修线头被拒（界面用图标说明原因）。
 
 ## 11. 运营配置和机器人
 
@@ -355,7 +355,7 @@ building 的字段：
 
 | 表 | 主要字段 | 说明 |
 |---|---|---|
-| mail | id、player_id、city_id、category、kind、payload、created_at、read_at、resolved_at、expires_at | 只放跨玩家和服务端产生的信。category：通知、待处理；kind 和 payload：线头（border_pair 编号、kind、侧）、邻居接好了、邻居拆了、邻居结束了、新邻居入住、旧线头开始算请求、保护期明天结束、好友申请（player）、升级奖励（level）、公告（文本）。按 player_id 查；写信时给收信玩家当前城市的 city_inbox.mail_version 加一，没有城市的玩家进入游戏时直接读；线头这一类的 _id 是 border_pair 编号 + 侧 + kind，同一个接口同一侧同一种线头始终是同一封：期限开始时生成，接好就自动解决，期限反复开始又清掉时原地更新；待处理和未领取的不过期，其余已读、已解决的 30 天后删。本城的完工、资金为负、破产保护只存在手机上 |
+| mail | id、player_id、city_id、category、kind、payload、created_at、read_at、resolved_at、expires_at | 只放跨玩家和服务端产生的信。category：通知、待处理；kind 和 payload：线头（border_pair 编号、kind、侧）、邻居接好了、邻居拆了、邻居结束了、新邻居入住、旧线头开始算请求、保护期明天结束、好友申请（player）、升级奖励（level）、公告（文本）。按 player_id 查；写信时给收信玩家当前城市的 city_inbox.mail_version 加一，没有城市的玩家进入游戏时直接读；线头这一类的 _id 是 border_pair 编号 + 侧 + kind，同一个接口同一侧同一种线头始终是同一封：期限开始时生成，接好就自动解决，期限反复开始又清掉时原地更新；城市结束清理该城接口时将旧城线头信标为已解决并清空归属（或删除），位置换新主人且同一接口再次开始期限时原地覆写 `player_id`、`city_id`、`payload`、`created_at` 并清空 `read_at`、`resolved_at`、`expires_at`；待处理和未领取的不过期，其余已读、已解决的 30 天后删。本城的完工、资金为负、破产保护只存在手机上 |
 | wx_notify_quota | player_id、template、remaining、updated_at | 订阅消息多为一次性授权，记剩余次数；在玩家点按钮的时刻请求（引导结束、领升级奖励、第一次造码头或货运站、收下离线收益），攒几次。每小时的通知任务按 border_pair.next_due_at 查出 7 天内要处理的接口、按 city.bankrupt_deadline 查快到期的破产保护，读各侧的 deadline 和 notified 决定发不发，每玩家每天只发最早的一件；额度只剩一次时留给线头期限的第 6 天；发送失败按额度用完处理 |
 
 ## 14. 更新节拍
@@ -445,4 +445,4 @@ building 的字段：
 | sync_audit | `city_id_game_date` | |
 | ops_switch | `key` | |
 
-Last changed: #27 (2026-12-04)
+Last changed: #29 (2026-12-04)
