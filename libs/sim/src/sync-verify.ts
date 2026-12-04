@@ -34,6 +34,7 @@ import {
   getRoadCostConfig,
   hasActiveAgriTechPark,
   isKnownFacility,
+  isObjectOperational,
 } from './sync-costs';
 import type { BudgetByService, PolicyTier } from './sync-costs';
 import { createEmptyVerifiedState, VERIFIED_DATA_VERSION } from './verified-codec';
@@ -51,6 +52,7 @@ const MAP_GRID_SIZE = 256;
 const MAP_TILE_COUNT = MAP_GRID_SIZE * MAP_GRID_SIZE;
 const MAX_BUILDINGS_PER_CITY = 16_384;
 const MAX_BUILDING_FOOTPRINT_DIM = 16;
+const MAX_FACILITY_FOOTPRINT_DIM = 64;
 const MAX_FACILITIES_PER_CITY = 16_384;
 const MAX_ROADS_PER_CITY = 65_536;
 const MAX_RAILS_PER_CITY = 65_536;
@@ -144,8 +146,12 @@ export interface VerifySyncBatchResult {
   cappedTotalTax: number;
   minExpense: number;
   expectedMaxMoneyDelta: number;
+  /** 本批新核销的服务端入账总额（整数分，单独累加到服务端城市资金，不计入本地 moneyDelta 上限）。 */
+  newlyAppliedCreditsTotal: number;
   /** 负向资金纠偏量（<= 0；若未超上限则为 0），保证 request.moneyDelta + adjustDelta <= expectedMaxMoneyDelta。 */
   adjustDelta: number;
+  /** 核对后的城市资金（= cityMeta.money + newlyAppliedCreditsTotal + request.moneyDelta + adjustDelta）。 */
+  nextMoney: number;
   minXpDelta: number;
   maxXpDelta: number;
   verifiedXpDelta: number;
@@ -537,7 +543,9 @@ function hasDuplicateRewardBuilding(
 function isFacilityFootprintValid(raw: SyncFacilityObject): boolean {
   return (
     raw.width >= 1 &&
+    raw.width <= MAX_FACILITY_FOOTPRINT_DIM &&
     raw.depth >= 1 &&
+    raw.depth <= MAX_FACILITY_FOOTPRINT_DIM &&
     raw.anchorX >= 0 &&
     raw.anchorY >= 0 &&
     raw.anchorX + raw.width <= MAP_GRID_SIZE &&
@@ -578,6 +586,7 @@ function isFacilityAllowed(
 
 interface FacilityApplyParams {
   prevObjects: readonly SyncFacilityObject[];
+  constructionsMap: ReadonlyMap<number, SyncConstruction>;
   changes: SyncChanges;
   levelIdx: number;
   windowStart: number;
@@ -627,39 +636,78 @@ function applyFacilityChanges(
   };
 }
 
+function resolvePrematureUpgrade(
+  rawStatus: SyncFacilityObject['status'],
+  prevLevel: number,
+  finishAt: number,
+  clips: ClipCollector,
+): { status: SyncFacilityObject['status']; level: number; finishAt: number } {
+  if (rawStatus === 'active') {
+    clips.add('PREMATURE_COMPLETION');
+    return { status: 'upgrading', level: prevLevel, finishAt };
+  }
+  return { status: rawStatus, level: prevLevel, finishAt };
+}
+
+function resolvePrematureFacility(
+  params: {
+    raw: SyncFacilityObject;
+    prev: SyncFacilityObject | undefined;
+    mutation: Exclude<FacilityMutationKind, 'rejected'>;
+    prevOperational: boolean;
+    finishAt: number;
+  },
+  clips: ClipCollector,
+): { status: SyncFacilityObject['status']; level: number; finishAt: number } {
+  if (params.mutation === 'upgrade' && params.prev !== undefined && params.prevOperational) {
+    return resolvePrematureUpgrade(params.raw.status, params.prev.level, params.finishAt, clips);
+  }
+  if (isObjectOperational(params.raw.status)) {
+    // 未到服务端认定完工时刻却上报任何生效状态（active / upgrading / demolishing），一律强制降回在建态。
+    clips.add('PREMATURE_COMPLETION');
+    return { status: 'constructing', level: params.raw.level, finishAt: params.finishAt };
+  }
+  return { status: params.raw.status, level: params.raw.level, finishAt: params.finishAt };
+}
+
 function resolveFacilityCompletion(
   params: {
     raw: SyncFacilityObject;
-    prevStatus: SyncFacilityObject['status'] | undefined;
-    canKeepPrevActive: boolean;
-    isUpgrade: boolean;
+    prev: SyncFacilityObject | undefined;
+    mutation: Exclude<FacilityMutationKind, 'rejected'>;
     trustActive: boolean;
     startedAt: number;
     minFinishAt: number;
     serverNow: number;
   },
   clips: ClipCollector,
-): { status: SyncFacilityObject['status']; finishAt: number } {
+): { status: SyncFacilityObject['status']; level: number; finishAt: number } {
   let finishAt = params.raw.finishAt;
   if (finishAt < params.minFinishAt) {
     finishAt = params.minFinishAt;
     clips.add('FINISH_AT_CLAMPED');
   }
-  if (params.raw.status !== 'active' || params.canKeepPrevActive || params.trustActive) {
-    return { status: params.raw.status, finishAt };
+  const prevOperational = params.prev !== undefined && isObjectOperational(params.prev.status);
+  if (params.trustActive || (params.mutation === 'unchanged' && prevOperational)) {
+    return { status: params.raw.status, level: params.raw.level, finishAt };
   }
   if (params.minFinishAt > params.serverNow) {
-    // 未到服务端认定完工时刻却上报在用，按在建/升级中记入已核数据；未变形未升级的已完工对象不回退。
-    clips.add('PREMATURE_COMPLETION');
-    const pendingStatus =
-      params.isUpgrade || params.prevStatus === 'upgrading' ? 'upgrading' : 'constructing';
-    return { status: pendingStatus, finishAt };
+    return resolvePrematureFacility(
+      {
+        raw: params.raw,
+        prev: params.prev,
+        mutation: params.mutation,
+        prevOperational,
+        finishAt,
+      },
+      clips,
+    );
   }
-  return {
-    status: 'active',
-    finishAt:
-      finishAt > params.serverNow ? Math.max(params.startedAt, params.minFinishAt) : finishAt,
-  };
+  const settledFinishAt =
+    params.raw.status === 'active' && finishAt > params.serverNow
+      ? Math.max(params.startedAt, params.minFinishAt)
+      : finishAt;
+  return { status: params.raw.status, level: params.raw.level, finishAt: settledFinishAt };
 }
 
 type FacilityMutationKind = 'new' | 'morphed' | 'upgrade' | 'unchanged' | 'rejected';
@@ -680,11 +728,41 @@ function classifyFacilityMutation(
   return raw.level > prev.level ? 'upgrade' : 'unchanged';
 }
 
+function isMatchingUpgradeConstruction(
+  item: SyncConstruction,
+  raw: SyncFacilityObject,
+  prevLevel: number,
+): boolean {
+  return (
+    item.objectId === raw.id &&
+    item.kind === 'upgrade' &&
+    item.fromLevel === prevLevel &&
+    item.toLevel === raw.level
+  );
+}
+
+function findPendingUpgradeConstruction(
+  constructionsMap: ReadonlyMap<number, SyncConstruction>,
+  raw: SyncFacilityObject,
+  prev: SyncFacilityObject | undefined,
+): SyncConstruction | undefined {
+  if (prev?.status !== 'upgrading' || raw.level <= prev.level) return undefined;
+  let matched: SyncConstruction | undefined;
+  for (const item of constructionsMap.values()) {
+    if (!isMatchingUpgradeConstruction(item, raw, prev.level)) continue;
+    if (!matched || item.startedAt >= matched.startedAt) {
+      matched = item;
+    }
+  }
+  return matched;
+}
+
 function verifySingleFacility(
   raw: SyncFacilityObject,
   prev: SyncFacilityObject | undefined,
   params: Pick<
     FacilityApplyParams,
+    | 'constructionsMap'
     | 'windowStart'
     | 'serverNow'
     | 'objectSpeedupSec'
@@ -698,9 +776,13 @@ function verifySingleFacility(
     return null;
   }
   const isMorphed = mutation === 'morphed';
-  const isUpgrade = mutation === 'upgrade';
-  const buildCost = computeFacilityDeltaCost(raw, prev, isMorphed, params.config);
-  const inheritedStart = mutation === 'unchanged' ? prev?.startedAt : undefined;
+  const activeUpgrade =
+    mutation === 'upgrade'
+      ? findPendingUpgradeConstruction(params.constructionsMap, raw, prev)
+      : undefined;
+  const rawDeltaCost = computeFacilityDeltaCost(raw, prev, isMorphed, params.config);
+  const buildCost = activeUpgrade ? Math.max(0, rawDeltaCost - activeUpgrade.paid) : rawDeltaCost;
+  const inheritedStart = mutation === 'unchanged' ? prev?.startedAt : activeUpgrade?.startedAt;
   const startedAt = resolveVerifiedStartedAt(
     raw.startedAt,
     inheritedStart,
@@ -711,12 +793,11 @@ function verifySingleFacility(
   const speedupMs = (params.objectSpeedupSec.get(raw.id) ?? 0) * MS_PER_SEC;
   const durationMs = getFacilityConstructionSec(raw, params.config) * MS_PER_SEC;
   const minFinishAt = computeMinFinishAt(startedAt, durationMs, speedupMs);
-  const { status, finishAt } = resolveFacilityCompletion(
+  const { status, level, finishAt } = resolveFacilityCompletion(
     {
       raw,
-      prevStatus: prev?.status,
-      canKeepPrevActive: mutation === 'unchanged' && prev?.status === 'active',
-      isUpgrade,
+      prev,
+      mutation,
       trustActive: params.trustActiveObjectsFromVerifiedSave,
       startedAt,
       minFinishAt,
@@ -724,7 +805,7 @@ function verifySingleFacility(
     },
     clips,
   );
-  return { verified: { ...raw, startedAt, finishAt, status }, buildCost };
+  return { verified: { ...raw, level, startedAt, finishAt, status }, buildCost };
 }
 
 function computeFacilityDeltaCost(
@@ -1325,6 +1406,7 @@ function applyFacilitiesAndConstructions(
   const facRes = applyFacilityChanges(
     {
       prevObjects: baseState.objects,
+      constructionsMap,
       changes,
       levelIdx: params.levelIdx,
       windowStart: params.windowStart,
@@ -1453,7 +1535,12 @@ function evaluateMoneyAndExpense(
     onlineHoursMilli: number;
   },
   clips: ClipCollector,
-): { minExpense: number; expectedMaxMoneyDelta: number; adjustDelta: number } {
+): {
+  minExpense: number;
+  expectedMaxMoneyDelta: number;
+  newlyAppliedCreditsTotal: number;
+  adjustDelta: number;
+} {
   const hourlyMaint = Math.min(
     params.prevHourlyMaintenanceFloor,
     params.nextState.totals.hourlyMaintenanceFloor,
@@ -1463,8 +1550,8 @@ function evaluateMoneyAndExpense(
   if (params.request.expenseReported < Math.max(0, netMinExpense)) {
     clips.add('EXPENSE_UNDERREPORTED');
   }
-  const expectedMaxMoneyDelta =
-    params.cappedTotalTax + sumCreditsAmount(params.newlyAppliedCredits) - netMinExpense;
+  const newlyAppliedCreditsTotal = sumCreditsAmount(params.newlyAppliedCredits);
+  const expectedMaxMoneyDelta = params.cappedTotalTax - netMinExpense;
   const adjustDelta =
     params.request.moneyDelta > expectedMaxMoneyDelta
       ? expectedMaxMoneyDelta - params.request.moneyDelta
@@ -1472,7 +1559,12 @@ function evaluateMoneyAndExpense(
   if (adjustDelta < 0) {
     clips.add('MONEY_DELTA_CAPPED');
   }
-  return { minExpense: netMinExpense, expectedMaxMoneyDelta, adjustDelta };
+  return {
+    minExpense: netMinExpense,
+    expectedMaxMoneyDelta,
+    newlyAppliedCreditsTotal,
+    adjustDelta,
+  };
 }
 
 function computeWindowMaxTaxByClass(
@@ -1518,6 +1610,7 @@ function evaluateTaxAndMoney(
   clippedTax: number;
   minExpense: number;
   expectedMaxMoneyDelta: number;
+  newlyAppliedCreditsTotal: number;
   adjustDelta: number;
 } {
   const maxTaxByClass = computeWindowMaxTaxByClass(input, entityRes, ctx);
@@ -1587,7 +1680,9 @@ function evaluateBatchFinancials(
     cappedTotalTax: fin.cappedTotalTax,
     minExpense: fin.minExpense,
     expectedMaxMoneyDelta: fin.expectedMaxMoneyDelta,
+    newlyAppliedCreditsTotal: fin.newlyAppliedCreditsTotal,
     adjustDelta: fin.adjustDelta,
+    nextMoney: cityMeta.money + fin.newlyAppliedCreditsTotal + request.moneyDelta + fin.adjustDelta,
     minXpDelta: xpRes.minXpDelta,
     maxXpDelta: xpRes.maxXpDelta,
     verifiedXpDelta: xpRes.verifiedXpDelta,

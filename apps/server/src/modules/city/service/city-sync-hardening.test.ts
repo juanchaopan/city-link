@@ -421,7 +421,7 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
           partIndex: 1,
           partCount: 2,
           creditsApplied: 999_999,
-          moneyDelta: BALANCE_CONFIG_V1.money.startingMoney,
+          moneyDelta: 0,
         },
       ),
       'openid-sec-sync',
@@ -431,6 +431,9 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
       initialLastSyncAt,
     );
     expect(mustGet(server.database.cities.get(a.cityId), 'city').credits_applied).toBe(1);
+    expect(mustGet(server.database.cities.get(a.cityId), 'city').money).toBe(
+      BALANCE_CONFIG_V1.money.startingMoney,
+    );
 
     // 3. 尾批（partIndex=2, partCount=2）：推进 last_sync_at，并上报真实存档 + 夸大 saveMoney -> 夹紧到已核资金
     const saveData = createInitialCitySave({
@@ -1046,5 +1049,124 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
       },
     });
     expect(conflict).toEqual({ status: 'running_port_conflict' });
+  });
+
+  it('无云档降级拆批重建基线：仅第 1 批带 baselineRebuild，第 2 批增量 changes 叠加不覆盖前批数据', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
+    const a = await setupCity(server, 'openid-split-rb', '多批重建城');
+    const saveHash = 'c'.repeat(64);
+    const cityDoc = mustGet(server.database.cities.get(a.cityId), 'city');
+    cityDoc.save_hash = saveHash;
+    cityDoc.save_money = BALANCE_CONFIG_V1.money.startingMoney;
+    cityDoc.save_credits_applied = 1;
+    cityDoc.sync_seq = 3;
+
+    // 第 1 批（part 1/2）：携带 baselineRebuild，写入分区和第 1 栋住宅
+    nowMs += 60_000;
+    const part1 = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'rb-multi:p1',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          partIndex: 1,
+          partCount: 2,
+          baselineRebuild: {
+            saveHash,
+            creditsApplied: 1,
+            fullChanges: makeEmptyChanges({
+              zonePatches: [
+                { start: 10 * 256 + 10, count: 4, zone: 'residential', densityCap: 'low' },
+                { start: 11 * 256 + 10, count: 4, zone: 'residential', densityCap: 'low' },
+              ],
+              buildingsUpsert: [
+                {
+                  id: 1,
+                  type: 'residential',
+                  anchorX: 10,
+                  anchorY: 10,
+                  width: 2,
+                  depth: 2,
+                  doorRoadId: 1,
+                  category: 'res_house',
+                  variant: 0,
+                  styleSeed: 1,
+                  growthCount: 1,
+                  density: 'low',
+                  stars: 1,
+                  residentsByEdu: [8, 0, 0, 0],
+                  jobsByStars: [0, 0, 0, 0],
+                  status: 'active',
+                  statusSince: nowMs,
+                },
+              ],
+            }),
+          },
+        },
+      ),
+      'openid-split-rb',
+    );
+    expect(part1.ok).toBe(true);
+    if (!part1.ok) return;
+    const seqAfterPart1 = citySyncResultSchema.parse(part1.data).syncSeq;
+
+    // 第 2 批（part 2/2）：不带 baselineRebuild，作为普通 changes 追加第 2 栋住宅
+    const part2 = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'rb-multi:p2',
+          syncSeq: seqAfterPart1,
+          clientSentAt: nowMs,
+        },
+        {
+          partIndex: 2,
+          partCount: 2,
+          changes: makeEmptyChanges({
+            buildingsUpsert: [
+              {
+                id: 2,
+                type: 'residential',
+                anchorX: 12,
+                anchorY: 10,
+                width: 2,
+                depth: 2,
+                doorRoadId: 1,
+                category: 'res_house',
+                variant: 1,
+                styleSeed: 2,
+                growthCount: 1,
+                density: 'low',
+                stars: 1,
+                residentsByEdu: [8, 0, 0, 0],
+                jobsByStars: [0, 0, 0, 0],
+                status: 'active',
+                statusSince: nowMs,
+              },
+            ],
+          }),
+        },
+      ),
+      'openid-split-rb',
+    );
+    expect(part2.ok).toBe(true);
+    if (!part2.ok) return;
+    expect(citySyncResultSchema.parse(part2.data).adjustDelta).toBe(0);
+
+    const cityFinal = mustGet(server.database.cities.get(a.cityId), 'cityFinal');
+    expect(cityFinal.money).toBe(BALANCE_CONFIG_V1.money.startingMoney);
+    const vfBytes = mustGet(
+      server.database.verifiedFiles.get(mustGet(cityFinal.verified_file ?? undefined, 'vf')),
+      'vfBytes',
+    );
+    const state = decodeVerifiedState(vfBytes);
+    expect(state.buildings.map((b) => b.id)).toEqual([1, 2]);
+    expect(state.totals.totalPopulation).toBe(16);
   });
 });

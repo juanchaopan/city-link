@@ -889,8 +889,9 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
     if (!clippedRes.ok) return;
     const clipData = citySyncResultSchema.parse(clippedRes.data);
     expect(clipData.adjustDelta).toBeLessThan(0);
-    // 资金守恒：opening credit = 3_500_000，无建筑税上限为 0，moneyDelta + adjustDelta === 3_500_000
-    expect(99_999_999 + clipData.adjustDelta).toBe(BALANCE_CONFIG_V1.money.startingMoney);
+    // 资金守恒：opening credit (3_500_000) 单独累加到 city.money；本地无建筑税上限为 0，moneyDelta + adjustDelta === 0
+    expect(99_999_999 + clipData.adjustDelta).toBe(0);
+    expect(server.database.cities.get(a.cityId)?.money).toBe(BALANCE_CONFIG_V1.money.startingMoney);
     expect(clipData.cityInbox.adjustFlag).toBe(true);
 
     const audit = server.database.syncAudits.get(`${a.cityId}_0`);

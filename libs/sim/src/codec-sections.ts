@@ -25,6 +25,7 @@ import { assertBoundedCount, ByteReader, ByteWriter } from './binary-io';
 const MAP_GRID_SIZE = 256;
 const MAP_TILE_COUNT = MAP_GRID_SIZE * MAP_GRID_SIZE;
 const MAX_BUILDING_FOOTPRINT_DIM = 16;
+const MAX_FACILITY_FOOTPRINT_DIM = 64;
 const MAX_ZONE_PATCHES = MAP_TILE_COUNT;
 const MAX_BUILDINGS = 65_536;
 const MAX_ROADS = 65_536;
@@ -177,7 +178,7 @@ function assertFacilityInvariants(
     anchorY: obj.anchorY,
     width: obj.width,
     depth: obj.depth,
-    maxDim: MAP_GRID_SIZE,
+    maxDim: MAX_FACILITY_FOOTPRINT_DIM,
   });
   if (obj.finishAt < obj.startedAt) {
     throw new Error(`Facility #${String(obj.id)} finishAt precedes startedAt`);
@@ -407,7 +408,7 @@ export function decodeRailsSection(bytes: Uint8Array): SyncRailSegment[] {
 /** 编码设施对象列表。 */
 export function encodeFacilitiesSection(objects: readonly SyncFacilityObject[]): Uint8Array {
   assertBoundedCount(objects.length, MAX_FACILITIES, 'objects');
-  const writer = new ByteWriter(4 + objects.length * 40);
+  const writer = new ByteWriter(4 + objects.length * 42);
   writer.writeU32(objects.length);
   for (const obj of objects) {
     assertFacilityInvariants(obj);
@@ -417,8 +418,8 @@ export function encodeFacilitiesSection(objects: readonly SyncFacilityObject[]):
     writer.writeU8(obj.level);
     writer.writeU8(obj.anchorX);
     writer.writeU8(obj.anchorY);
-    writer.writeU8(obj.width);
-    writer.writeU8(obj.depth);
+    writer.writeU16(obj.width);
+    writer.writeU16(obj.depth);
     writer.writeU8(enumToCode(OBJECT_STATUSES, obj.status, 'ObjectStatus'));
     writer.writeSafeInt64(obj.startedAt);
     writer.writeSafeInt64(obj.finishAt);
@@ -438,8 +439,8 @@ export function decodeFacilitiesSection(bytes: Uint8Array): SyncFacilityObject[]
     const level = reader.readU8();
     const anchorX = reader.readU8();
     const anchorY = reader.readU8();
-    const width = reader.readU8();
-    const depth = reader.readU8();
+    const width = reader.readU16();
+    const depth = reader.readU16();
     const status = codeToEnum(OBJECT_STATUSES, reader.readU8(), 'ObjectStatus');
     const startedAt = reader.readSafeInt64();
     const finishAt = reader.readSafeInt64();

@@ -182,5 +182,22 @@ describe('verified-codec (CTVF v1)', () => {
     if (!b0) throw new Error('expected sample building');
     badBuilding.buildings = [{ ...b0, width: 17 }];
     expect(() => encodeVerifiedState(badBuilding)).toThrow(/footprint exceeds bounds/i);
+
+    const maxFacilityState = makeSampleVerifiedState();
+    const o0 = maxFacilityState.objects[0];
+    if (!o0) throw new Error('expected sample facility');
+    maxFacilityState.objects = [{ ...o0, anchorX: 0, anchorY: 0, width: 64, depth: 64 }];
+    expect(decodeVerifiedState(encodeVerifiedState(maxFacilityState)).objects[0]).toMatchObject({
+      width: 64,
+      depth: 64,
+    });
+
+    const badFacility = makeSampleVerifiedState();
+    badFacility.objects = [{ ...o0, anchorX: 0, anchorY: 0, width: 65, depth: 1 }];
+    expect(() => encodeVerifiedState(badFacility)).toThrow(/footprint exceeds bounds/i);
+
+    const truncatedFacility = makeSampleVerifiedState();
+    truncatedFacility.objects = [{ ...o0, anchorX: 0, anchorY: 0, width: 256, depth: 256 }];
+    expect(() => encodeVerifiedState(truncatedFacility)).toThrow(/footprint exceeds bounds/i);
   });
 });

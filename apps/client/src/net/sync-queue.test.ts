@@ -448,12 +448,13 @@ describe('SyncQueue 离线同步队列', () => {
     expect(totalCancelled).toBe(650);
     expect(totalBorderCancelled).toBe(120);
 
-    // 超大 baselineRebuild.fullChanges 同样按 256 KB 拆分且不丢数据。
+    // 超大 baselineRebuild.fullChanges 仅第 1 批带 baselineRebuild，后续分批作为普通增量 changes 叠加不覆盖前批。
     const rebuildParts = splitSyncBatch({
       cityId: 'p1_1',
       draft: makeDraft({
         moneyDelta: 0,
         expenseReported: 0,
+        taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
         xpDelta: 0,
         changes: createEmptySyncChanges(),
         baselineRebuild: {
@@ -461,6 +462,7 @@ describe('SyncQueue 离线同步队列', () => {
           creditsApplied: 2,
           fullChanges: {
             ...createEmptySyncChanges(),
+            zonePatches: [{ start: 0, count: 64, zone: 'residential', densityCap: 'low' }],
             buildingsUpsert: buildings,
           },
         },
@@ -469,8 +471,21 @@ describe('SyncQueue 离线同步队列', () => {
       sentAt: 1_700_000_000_000,
     });
     expect(rebuildParts.length).toBeGreaterThan(1);
+    expect(rebuildParts[0]?.baselineRebuild).toBeDefined();
+    expect(rebuildParts[0]?.baselineRebuild?.fullChanges.zonePatches).toHaveLength(1);
     let totalRebuildBuildings = 0;
-    for (const part of rebuildParts) {
+    rebuildParts.forEach((part, idx) => {
+      expect(part.partIndex).toBe(idx + 1);
+      expect(part.partCount).toBe(rebuildParts.length);
+      expect(part.moneyDelta).toBe(0);
+      expect(part.expenseReported).toBe(0);
+      expect(part.xpDelta).toBe(0);
+      expect(part.taxReportedByClass).toEqual({
+        residential: 0,
+        commercial: 0,
+        industrial: 0,
+        agricultural: 0,
+      });
       expect(
         utf8ByteLength(
           JSON.stringify({
@@ -483,8 +498,15 @@ describe('SyncQueue 离线同步队列', () => {
           }),
         ),
       ).toBeLessThanOrEqual(MAX_SYNC_REQUEST_BYTES);
-      totalRebuildBuildings += part.baselineRebuild?.fullChanges.buildingsUpsert.length ?? 0;
-    }
+      if (idx === 0) {
+        expect(part.baselineRebuild).toBeDefined();
+        expect(part.changes.buildingsUpsert).toHaveLength(0);
+        totalRebuildBuildings += part.baselineRebuild?.fullChanges.buildingsUpsert.length ?? 0;
+      } else {
+        expect(part.baselineRebuild).toBeUndefined();
+        totalRebuildBuildings += part.changes.buildingsUpsert.length;
+      }
+    });
     expect(totalRebuildBuildings).toBe(1_500);
   });
 

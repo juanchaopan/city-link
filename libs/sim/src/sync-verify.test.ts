@@ -1273,6 +1273,7 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
     expect(res.nextVerifiedState.objects.find((o) => o.id === 302)).toBeDefined();
     expect(res.nextVerifiedState.objects.find((o) => o.id === 303)).toBeUndefined();
     expect(res.nextVerifiedState.objects.find((o) => o.id === 100)?.status).toBe('upgrading');
+    expect(res.nextVerifiedState.objects.find((o) => o.id === 100)?.level).toBe(1);
     expect(res.nextVerifiedState.objects.find((o) => o.id === 101)?.status).toBe('constructing');
 
     const waterDelta =
@@ -1377,5 +1378,245 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
       newlyAppliedCredits: [],
     });
     expect(res.audit.reasons).toContain('ZONE_PATCH_LIMIT_EXCEEDED');
+  });
+
+  it('入账资金契约：newlyAppliedCredits 单独累加到 nextMoney、不放宽本地 moneyDelta 上限，仍照旧计入经验上限', () => {
+    const serverNow = BASE_TIME + 2 * MINUTE_MS;
+    const credits: PendingCredit[] = [
+      {
+        id: 'opening:p1_1',
+        seq: 1,
+        source: 'opening',
+        sourceId: 'p1_1',
+        amount: 3_500_000,
+        gameDate: 0,
+        createdAt: BASE_TIME,
+      },
+      {
+        id: 'toll:p1_1_2',
+        seq: 2,
+        source: 'toll',
+        sourceId: 'p1_1_2',
+        amount: 100_000,
+        gameDate: 1,
+        createdAt: BASE_TIME + 10_000,
+      },
+    ];
+
+    // 正常客户端：moneyDelta 只报本地税费净变化（0），服务端独立把 3_600_000 入账累加进 nextMoney
+    const resNormal = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ money: 0, creditsApplied: 0 }),
+      request: makeSyncRequest({ moneyDelta: 0, creditsApplied: 2, xpDelta: 3 }),
+      serverNow,
+      newlyAppliedCredits: credits,
+    });
+    expect(resNormal.expectedMaxMoneyDelta).toBe(0);
+    expect(resNormal.newlyAppliedCreditsTotal).toBe(3_600_000);
+    expect(resNormal.adjustDelta).toBe(0);
+    expect(resNormal.nextMoney).toBe(3_600_000);
+    expect(resNormal.maxXpDelta).toBe(3);
+    expect(resNormal.verifiedXpDelta).toBe(3);
+
+    // 作弊客户端企图把入账额度混进 moneyDelta 双拿资金 -> 必须被截断到 0，nextMoney 仍严格等于 3_600_000
+    const resCheat = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ money: 0, creditsApplied: 0 }),
+      request: makeSyncRequest({ moneyDelta: 3_600_000, creditsApplied: 2 }),
+      serverNow,
+      newlyAppliedCredits: credits,
+    });
+    expect(resCheat.expectedMaxMoneyDelta).toBe(0);
+    expect(resCheat.adjustDelta).toBe(-3_600_000);
+    expect(resCheat.nextMoney).toBe(3_600_000);
+    expect(resCheat.audit.reasons).toContain('MONEY_DELTA_CAPPED');
+  });
+
+  it('拦截新建设施报 upgrading/demolishing 绕过工期白嫖奖励建筑效果，且既有设施升级完工前保持旧等级', () => {
+    const serverNow = BASE_TIME + 30_000;
+    const state = createEmptyVerifiedState();
+    state.roads = [{ id: 10, grade: 'two_lane', elevated: false, tiles: [1, 2, 3, 4], length: 4 }];
+    state.objects = [
+      {
+        id: 200,
+        kind: 'utility_plant',
+        subtype: 'waterPlant',
+        level: 1,
+        anchorX: 10,
+        anchorY: 10,
+        width: 2,
+        depth: 2,
+        status: 'active',
+        startedAt: BASE_TIME - 600_000,
+        finishAt: BASE_TIME - 500_000,
+      },
+    ];
+    const baseMaintWithoutDiscount = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({}),
+      serverNow,
+      newlyAppliedCredits: [],
+    }).nextVerifiedState.totals.hourlyMaintenanceFloor;
+
+    const waterDelta =
+      BALANCE_CONFIG_V1.money.utilities.waterPlant[1].buildCost -
+      BALANCE_CONFIG_V1.money.utilities.waterPlant[0].buildCost;
+    const waterL2DurMs = BALANCE_CONFIG_V1.time.constructionSec.utilityTier2 * 1_000;
+
+    // 1. 新建 civic_service_center 报 upgrading、新建 agri_tech_park 报 demolishing 试图白嫖折扣与农科加成
+    // 2. 既有 waterPlant 1→2 正常报 upgrading，在完工前 level 保持 1
+    // 3. 超 64 格尺寸的设施直接拒绝
+    const res1 = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        changes: {
+          ...emptyChanges(),
+          zonePatches: makeRectZonePatches({
+            x: 50,
+            y: 50,
+            width: 2,
+            depth: 2,
+            zone: 'agricultural',
+          }),
+          objectsUpsert: [
+            makeFacility({
+              id: 301,
+              kind: 'reward_building',
+              subtype: 'civic_service_center',
+              status: 'upgrading',
+              startedAt: serverNow,
+              finishAt: serverNow,
+            }),
+            makeFacility({
+              id: 302,
+              kind: 'reward_building',
+              subtype: 'agri_tech_park',
+              status: 'demolishing',
+              startedAt: serverNow,
+              finishAt: serverNow,
+            }),
+            {
+              id: 200,
+              kind: 'utility_plant',
+              subtype: 'waterPlant',
+              level: 2,
+              anchorX: 10,
+              anchorY: 10,
+              width: 2,
+              depth: 2,
+              status: 'upgrading',
+              startedAt: serverNow,
+              finishAt: serverNow + waterL2DurMs,
+            },
+            makeFacility({
+              id: 303,
+              kind: 'park',
+              subtype: 'park',
+              anchorX: 0,
+              anchorY: 0,
+              width: 65,
+              depth: 2,
+              status: 'active',
+            }),
+          ],
+          constructionsUpsert: [
+            {
+              id: 700,
+              objectId: 200,
+              kind: 'upgrade',
+              fromLevel: 1,
+              toLevel: 2,
+              paid: waterDelta,
+              startedAt: serverNow,
+              finishAt: serverNow + waterL2DurMs,
+              undoUntil: serverNow + 10_000,
+            },
+          ],
+          buildingsUpsert: [
+            {
+              id: 401,
+              type: 'agricultural',
+              anchorX: 50,
+              anchorY: 50,
+              width: 2,
+              depth: 2,
+              doorRoadId: 10,
+              category: 'farm',
+              variant: 0,
+              styleSeed: 1,
+              growthCount: 1,
+              density: 'low',
+              stars: 3, // 无生效 agri_tech_park 时 10 级农业上限应为 2★，不可白嫖 3★
+              residentsByEdu: [0, 0, 0, 0],
+              jobsByStars: [0, 0, 2, 0],
+              status: 'active',
+              statusSince: serverNow,
+            },
+          ],
+        },
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+
+    expect(res1.audit.reasons).toContain('PREMATURE_COMPLETION');
+    expect(res1.audit.reasons).toContain('FACILITY_REJECTED');
+    expect(res1.nextVerifiedState.objects.find((o) => o.id === 301)?.status).toBe('constructing');
+    expect(res1.nextVerifiedState.objects.find((o) => o.id === 302)?.status).toBe('constructing');
+    expect(res1.nextVerifiedState.objects.find((o) => o.id === 303)).toBeUndefined();
+    // 市政服务中心未生效，常规维护费未享受折扣
+    expect(res1.nextVerifiedState.totals.hourlyMaintenanceFloor).toBe(baseMaintWithoutDiscount);
+    // 农业科技园未生效，农业建筑星级被截断至 2★
+    expect(res1.nextVerifiedState.buildings.find((b) => b.id === 401)?.stars).toBe(2);
+    // 既有水厂升级中仍保留旧等级 1
+    expect(res1.nextVerifiedState.objects.find((o) => o.id === 200)).toMatchObject({
+      status: 'upgrading',
+      level: 1,
+    });
+
+    // 工期结束后再次同步报 active + level 2：正式生效且不重复收升级差价（minExpense 仅含本窗口维护费）
+    const afterUpgradeNow = serverNow + waterL2DurMs;
+    const expectedWindowMaint = Math.floor(
+      (baseMaintWithoutDiscount *
+        Math.floor(waterL2DurMs / BALANCE_CONFIG_V1.time.calendar.secPerGameHour)) /
+        1_000,
+    );
+    const res2 = verifySyncBatch({
+      verifiedState: res1.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 10, lastSyncAt: serverNow }),
+      request: makeSyncRequest({
+        syncSeq: 1,
+        moneyDelta: -expectedWindowMaint,
+        expenseReported: expectedWindowMaint,
+        changes: {
+          ...emptyChanges(),
+          objectsUpsert: [
+            {
+              id: 200,
+              kind: 'utility_plant',
+              subtype: 'waterPlant',
+              level: 2,
+              anchorX: 10,
+              anchorY: 10,
+              width: 2,
+              depth: 2,
+              status: 'active',
+              startedAt: serverNow,
+              finishAt: afterUpgradeNow,
+            },
+          ],
+        },
+      }),
+      serverNow: afterUpgradeNow,
+      newlyAppliedCredits: [],
+    });
+    expect(res2.nextVerifiedState.objects.find((o) => o.id === 200)).toMatchObject({
+      status: 'active',
+      level: 2,
+    });
+    expect(res2.minExpense).toBe(expectedWindowMaint);
+    expect(res2.adjustDelta).toBe(0);
   });
 });

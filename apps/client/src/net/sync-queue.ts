@@ -383,7 +383,7 @@ function splitBaselineRebuildParts(params: {
   sentAt: number;
   maxBytes: number;
   rebuild: BaselineRebuild;
-}): { preParts: QueuedSyncBatch[]; tailRebuild: BaselineRebuild } {
+}): { headPart: QueuedSyncBatch; overflowChanges: SyncChanges[] } {
   const { cityId, draft, sentAt, maxBytes, rebuild } = params;
   const emptyRebuild: BaselineRebuild = {
     saveHash: rebuild.saveHash,
@@ -392,27 +392,42 @@ function splitBaselineRebuildParts(params: {
   };
   const baseBytes = estimateWorstIntermediateBytes(cityId, draft, sentAt, emptyRebuild);
   const fullChunks = splitChangesPayload(rebuild.fullChanges, baseBytes, maxBytes);
-  const preParts: QueuedSyncBatch[] = [];
-  for (let i = 0; i < fullChunks.length - 1; i += 1) {
-    const chunk = fullChunks[i];
-    if (!chunk) continue;
-    preParts.push(
-      buildIntermediateBatch(draft, createEmptySyncChanges(), sentAt, {
-        saveHash: rebuild.saveHash,
-        creditsApplied: rebuild.creditsApplied,
-        fullChanges: chunk,
+  const firstFull = fullChunks[0] ?? createEmptySyncChanges();
+  const headPart = buildIntermediateBatch(draft, createEmptySyncChanges(), sentAt, {
+    saveHash: rebuild.saveHash,
+    creditsApplied: rebuild.creditsApplied,
+    fullChanges: attachTailChangeScalars(firstFull, rebuild.fullChanges),
+  });
+  return { headPart, overflowChanges: fullChunks.slice(1) };
+}
+
+function appendTailChangePart(params: {
+  parts: QueuedSyncBatch[];
+  cityId: string;
+  draft: SyncBatchDraft;
+  lastChunk: SyncChanges;
+  baseBatchId: string;
+  sentAt: number;
+  maxBytes: number;
+  includeChangesScalars: boolean;
+}): void {
+  const { parts, cityId, draft, lastChunk, baseBatchId, sentAt, maxBytes, includeChangesScalars } =
+    params;
+  const mergedTail = buildTailBatch(draft, lastChunk, 'p'.repeat(MAX_BATCH_ID_LENGTH), sentAt, {
+    baselineRebuild: undefined,
+    includeChangesScalars,
+  });
+  if (hasChunkItems(lastChunk) && estimateBatchRequestBytes(cityId, mergedTail) > maxBytes) {
+    parts.push(buildIntermediateBatch(draft, lastChunk, sentAt));
+    parts.push(
+      buildTailBatch(draft, createEmptySyncChanges(), baseBatchId, sentAt, {
+        baselineRebuild: undefined,
+        includeChangesScalars,
       }),
     );
+    return;
   }
-  const lastFull = fullChunks[fullChunks.length - 1] ?? createEmptySyncChanges();
-  return {
-    preParts,
-    tailRebuild: {
-      saveHash: rebuild.saveHash,
-      creditsApplied: rebuild.creditsApplied,
-      fullChanges: attachTailChangeScalars(lastFull, rebuild.fullChanges),
-    },
-  };
+  parts.push(mergedTail);
 }
 
 function applyPartCostAllocation(
@@ -480,7 +495,7 @@ export function splitSyncBatch(params: {
   }
 
   const parts: QueuedSyncBatch[] = [];
-  let tailRebuild: BaselineRebuild | undefined = draft.baselineRebuild;
+  let overflowChanges: SyncChanges[] = [];
   if (draft.baselineRebuild) {
     const rebuildSplit = splitBaselineRebuildParts({
       cityId,
@@ -489,32 +504,31 @@ export function splitSyncBatch(params: {
       maxBytes,
       rebuild: draft.baselineRebuild,
     });
-    parts.push(...rebuildSplit.preParts);
-    tailRebuild = rebuildSplit.tailRebuild;
+    parts.push(rebuildSplit.headPart);
+    overflowChanges = rebuildSplit.overflowChanges;
   }
 
+  const hasDraftChanges = hasChunkItems(draft.changes);
   const changeBaseBytes = estimateWorstIntermediateBytes(cityId, draft, sentAt);
-  const chunks = splitChangesPayload(draft.changes, changeBaseBytes, maxBytes);
-  for (let i = 0; i < chunks.length - 1; i += 1) {
-    const chunk = chunks[i];
+  const draftChunks = hasDraftChanges
+    ? splitChangesPayload(draft.changes, changeBaseBytes, maxBytes)
+    : [];
+  const allChangeChunks = [...overflowChanges, ...draftChunks];
+  for (let i = 0; i < allChangeChunks.length - 1; i += 1) {
+    const chunk = allChangeChunks[i];
     if (chunk) parts.push(buildIntermediateBatch(draft, chunk, sentAt));
   }
-
-  const lastChunk = chunks[chunks.length - 1] ?? createEmptySyncChanges();
-  const mergedTail = buildTailBatch(draft, lastChunk, 'p'.repeat(MAX_BATCH_ID_LENGTH), sentAt, {
-    baselineRebuild: tailRebuild,
+  const lastChunk = allChangeChunks[allChangeChunks.length - 1] ?? createEmptySyncChanges();
+  appendTailChangePart({
+    parts,
+    cityId,
+    draft,
+    lastChunk,
+    baseBatchId,
+    sentAt,
+    maxBytes,
+    includeChangesScalars: hasDraftChanges || !draft.baselineRebuild,
   });
-
-  if (hasChunkItems(lastChunk) && estimateBatchRequestBytes(cityId, mergedTail) > maxBytes) {
-    parts.push(buildIntermediateBatch(draft, lastChunk, sentAt));
-    parts.push(
-      buildTailBatch(draft, createEmptySyncChanges(), baseBatchId, sentAt, {
-        baselineRebuild: tailRebuild,
-      }),
-    );
-  } else {
-    parts.push(mergedTail);
-  }
 
   const allocated = applyPartCostAllocation(parts, draft, estimateChangesBuildCost);
   const total = allocated.length;

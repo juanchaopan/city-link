@@ -21,6 +21,7 @@ export const MAX_CREDIT_LIST_LIMIT = 100;
 const MAP_GRID_SIZE = 256;
 const MAP_TILE_COUNT = MAP_GRID_SIZE * MAP_GRID_SIZE;
 const MAX_BUILDING_FOOTPRINT_DIM = 16;
+const MAX_FACILITY_FOOTPRINT_DIM = 64;
 const MAX_TILES_PER_SEGMENT = 4_096;
 const MAX_ZONE_PATCHES_PER_BATCH = 2_048;
 const MAX_BUILDINGS_PER_BATCH = 2_000;
@@ -49,7 +50,7 @@ const tileIndexSchema = z
   .int()
   .min(0)
   .max(MAP_TILE_COUNT - 1);
-const footprintDimSchema = z.number().int().min(1).max(MAP_GRID_SIZE);
+const facilityDimSchema = z.number().int().min(1).max(MAX_FACILITY_FOOTPRINT_DIM);
 const buildingDimSchema = z.number().int().min(1).max(MAX_BUILDING_FOOTPRINT_DIM);
 const objectIdSchema = z.number().int().min(1).max(MAX_UINT32);
 const nonNegIntSchema = z.number().int().nonnegative();
@@ -218,8 +219,8 @@ export const syncFacilityObjectSchema = z
     level: z.number().int().min(1).max(10),
     anchorX: coordSchema,
     anchorY: coordSchema,
-    width: footprintDimSchema,
-    depth: footprintDimSchema,
+    width: facilityDimSchema,
+    depth: facilityDimSchema,
     status: objectStatusSchema,
     startedAt: timestampMsSchema,
     finishAt: timestampMsSchema,

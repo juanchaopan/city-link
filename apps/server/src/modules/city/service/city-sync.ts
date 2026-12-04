@@ -369,7 +369,7 @@ async function computeBatchVerification(params: {
   return {
     nextVerifiedState: verifyRes.nextVerifiedState,
     adjustDelta: verifyRes.adjustDelta,
-    nextMoney: city.money + request.moneyDelta + verifyRes.adjustDelta,
+    nextMoney: verifyRes.nextMoney,
     nextXp: city.xp + verifyRes.verifiedXpDelta,
     nextXpTotal: city.xp_total + verifyRes.verifiedXpDelta,
     nextCreditsApplied,

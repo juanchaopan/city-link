@@ -11,6 +11,10 @@ await startApp(
     canvas,
     (request) => server.call(request),
     (fileId) => server.readTerrainFile(fileId),
+    {
+      uploadCloudFile: (cloudPath, bytes) => server.uploadCloudFile(cloudPath, bytes),
+      downloadCloudFile: (fileIdOrPath) => server.downloadCloudFile(fileIdOrPath),
+    },
   ),
 );
 document.documentElement.dataset.ready = 'true';

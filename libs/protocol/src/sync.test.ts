@@ -214,6 +214,27 @@ describe('同步与入账协议 v4（sync.ts）', () => {
     expect(
       syncFacilityObjectSchema.safeParse({ ...facility, anchorY: 253, depth: 4 }).success,
     ).toBe(false);
+    expect(
+      syncFacilityObjectSchema.safeParse({
+        ...facility,
+        anchorX: 0,
+        anchorY: 0,
+        width: 64,
+        depth: 64,
+      }).success,
+    ).toBe(true);
+    expect(
+      syncFacilityObjectSchema.safeParse({ ...facility, anchorX: 0, anchorY: 0, width: 65 })
+        .success,
+    ).toBe(false);
+    expect(
+      syncFacilityObjectSchema.safeParse({ ...facility, anchorX: 0, anchorY: 0, depth: 65 })
+        .success,
+    ).toBe(false);
+    expect(
+      syncFacilityObjectSchema.safeParse({ ...facility, anchorX: 0, anchorY: 0, width: 256 })
+        .success,
+    ).toBe(false);
 
     const construction = {
       id: 301,

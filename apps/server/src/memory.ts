@@ -49,6 +49,8 @@ export interface SeedLegacyStubInput {
 export interface MemoryServer {
   call: (request: unknown, openid?: string) => Promise<GameResponse>;
   readTerrainFile: (fileId: string) => Promise<Uint8Array | null>;
+  uploadCloudFile: (cloudPath: string, bytes: Uint8Array) => Promise<string>;
+  downloadCloudFile: (fileIdOrPath: string) => Promise<Uint8Array | null>;
   runTick: (options?: TickOptions) => Promise<TickResult>;
   seedLegacyBorderStub: (input: SeedLegacyStubInput) => void;
   setOpsSwitch: (key: string, value: unknown) => void;
@@ -253,6 +255,8 @@ export function createMemoryServer(options: MemoryServerOptions = {}): MemorySer
     ? wrapWorldRepositoryForLazyHydration(db, baseWorldRepo)
     : baseWorldRepo;
 
+  const verifiedStorage = createMemoryVerifiedStorage(db);
+
   const app = createGameApp({
     now,
     generateId: createMemoryIdGenerator('mem'),
@@ -260,7 +264,7 @@ export function createMemoryServer(options: MemoryServerOptions = {}): MemorySer
     moderator,
     identityRepository: createMemoryIdentityRepository(db),
     terrainStorage,
-    verifiedStorage: createMemoryVerifiedStorage(db),
+    verifiedStorage,
     worldRepository,
     cityRepository: createMemoryCityRepository(db),
     tradeRepository: createMemoryTradeRepository(db),
@@ -277,6 +281,8 @@ export function createMemoryServer(options: MemoryServerOptions = {}): MemorySer
       return app.handle(request, { openid, requestId: `local-${String(requestCount)}` });
     },
     readTerrainFile: (fileId) => terrainStorage.getTerrainFile(fileId),
+    uploadCloudFile: (cloudPath, bytes) => verifiedStorage.write(cloudPath, bytes),
+    downloadCloudFile: (fileIdOrPath) => verifiedStorage.read(fileIdOrPath),
     runTick: (tickOptions) => app.runTick(tickOptions),
     seedLegacyBorderStub(input) {
       insertLegacyStub(db, input);

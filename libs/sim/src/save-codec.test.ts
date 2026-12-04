@@ -166,5 +166,18 @@ describe('save-codec (CTSV v1)', () => {
     const badRail = makeSampleSave();
     badRail.rails = [{ id: 1, tiles: Array.from({ length: 4_097 }, (_, i) => i), length: 4_097 }];
     expect(() => encodeCitySave(badRail)).toThrow(/segment\.tiles count out of range/i);
+
+    const maxFacilitySave = makeSampleSave();
+    const f0 = maxFacilitySave.objects[0];
+    if (!f0) throw new Error('expected sample facility');
+    maxFacilitySave.objects = [{ ...f0, anchorX: 0, anchorY: 0, width: 64, depth: 64 }];
+    expect(decodeCitySave(encodeCitySave(maxFacilitySave).bytes).objects[0]).toMatchObject({
+      width: 64,
+      depth: 64,
+    });
+
+    const badFacilitySave = makeSampleSave();
+    badFacilitySave.objects = [{ ...f0, anchorX: 0, anchorY: 0, width: 65, depth: 2 }];
+    expect(() => encodeCitySave(badFacilitySave)).toThrow(/footprint exceeds bounds/i);
   });
 });

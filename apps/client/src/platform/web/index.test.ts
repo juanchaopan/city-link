@@ -1,3 +1,11 @@
+import {
+  cityCreateResultSchema,
+  PROTOCOL_VERSION,
+  REQUIRED_PRIVACY_VERSION,
+  slotPreviewResultSchema,
+} from '@city-link/protocol';
+import { createMemoryServer } from '@city-link/server/memory';
+import { CONFIG_VERSION, createInitialCitySave, encodeCitySave } from '@city-link/sim';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createWebPlatform } from './index';
 
@@ -164,14 +172,11 @@ describe('网页平台适配', () => {
     platform.removeLocalBytes('save_b');
     expect(platform.readLocalBytes('save_b')).toBeNull();
 
-    // 云存储内存 Map 上传与下载（按 fileId 与原始路径均可读）。
+    // 云存储内存 Map 上传返回标准相对路径（与服务端 saveHeader 路径校验一致）并支持按路径下载。
     const cloudPayload = new Uint8Array([10, 20, 30, 40, 50]);
     const fileId = await platform.uploadCloudFile('saves/p1_1/full.ctsv.gz', cloudPayload);
-    expect(fileId).toBe('memory://saves/p1_1/full.ctsv.gz');
+    expect(fileId).toBe('saves/p1_1/full.ctsv.gz');
     expect(Array.from(await platform.downloadCloudFile(fileId))).toEqual([10, 20, 30, 40, 50]);
-    expect(Array.from(await platform.downloadCloudFile('saves/p1_1/full.ctsv.gz'))).toEqual([
-      10, 20, 30, 40, 50,
-    ]);
     await expect(platform.downloadCloudFile('saves/missing.gz')).rejects.toThrow('不存在');
 
     // 默认 applyAppUpdate 调用 window.location.reload。
@@ -327,5 +332,110 @@ describe('网页平台适配', () => {
     expect(customOnline).toHaveBeenCalledTimes(1);
     unsubCustom();
     expect(injectedCb).toBeNull();
+  });
+
+  it('网页版默认上传存档生成的 saveFile 直接通过服务端 city.sync 的 saveHeader 路径校验', async () => {
+    const root = globalThis as unknown as Record<string, unknown>;
+    root.window = {
+      innerWidth: 375,
+      innerHeight: 667,
+      devicePixelRatio: 2,
+      localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    };
+    root.document = {
+      body: makeFakeElement('body'),
+      createElement: makeFakeElement,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
+    const platform = createWebPlatform({ style: {} } as unknown as HTMLCanvasElement, (req) =>
+      server.call(req, 'openid-web-save'),
+    );
+
+    await server.call({ action: 'enter', protocolVersion: PROTOCOL_VERSION }, 'openid-web-save');
+    await server.call(
+      {
+        action: 'privacy.agree',
+        protocolVersion: PROTOCOL_VERSION,
+        version: REQUIRED_PRIVACY_VERSION,
+      },
+      'openid-web-save',
+    );
+    const preview = await server.call(
+      { action: 'slot.preview', protocolVersion: PROTOCOL_VERSION },
+      'openid-web-save',
+    );
+    expect(preview.ok).toBe(true);
+    if (!preview.ok) return;
+    const slotId = slotPreviewResultSchema.parse(preview.data).current.slotId;
+    const createdRes = await server.call(
+      { action: 'city.create', protocolVersion: PROTOCOL_VERSION, slotId, name: '网页存档城' },
+      'openid-web-save',
+    );
+    expect(createdRes.ok).toBe(true);
+    if (!createdRes.ok) return;
+    const created = cityCreateResultSchema.parse(createdRes.data);
+    const cityId = created.city.cityId;
+
+    const save = createInitialCitySave({
+      saveSeq: 1,
+      money: 3_500_000,
+      creditsApplied: 1,
+      configVersion: CONFIG_VERSION,
+    });
+    const encoded = encodeCitySave(save);
+    const saveFile = await platform.uploadCloudFile(`saves/${cityId}/full.ctsv.gz`, encoded.bytes);
+    expect(saveFile).toBe(`saves/${cityId}/full.ctsv.gz`);
+
+    const syncRes = await server.call(
+      {
+        action: 'city.sync',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId,
+        batchId: 'web-save-header-1',
+        partIndex: 1,
+        partCount: 1,
+        sessionId: created.sessionId,
+        syncSeq: 0,
+        configVersion: CONFIG_VERSION,
+        clientSentAt: nowMs + 60_000,
+        moneyDelta: 0,
+        taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+        expenseReported: 0,
+        xpDelta: 0,
+        creditsApplied: 1,
+        changes: {
+          zonePatches: [],
+          buildingsUpsert: [],
+          buildingsRemove: [],
+          roadsUpsert: [],
+          roadsRemove: [],
+          railsUpsert: [],
+          railsRemove: [],
+          objectsUpsert: [],
+          objectsRemove: [],
+          constructionsUpsert: [],
+          constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
+          clearedForestTiles: 0,
+          opLogCount: 0,
+          opLogDigest: '',
+        },
+        summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
+        saveHeader: {
+          saveSeq: 1,
+          saveFile,
+          saveHash: encoded.saveHash,
+          saveMoney: 3_500_000,
+          schemaVersion: save.header.schemaVersion,
+          configVersion: CONFIG_VERSION,
+        },
+      },
+      'openid-web-save',
+    );
+    expect(syncRes.ok).toBe(true);
+    expect(server.database.cities.get(cityId)?.save_file).toBe(`saves/${cityId}/full.ctsv.gz`);
   });
 });

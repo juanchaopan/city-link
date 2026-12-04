@@ -143,21 +143,18 @@ function createWebCloudFiles(options?: WebPlatformOptions): {
       const copy = bytes.slice();
       const fileId = options?.uploadCloudFile
         ? await options.uploadCloudFile(cloudPath, copy)
-        : `memory://${cloudPath}`;
+        : cloudPath;
       memoryFiles.set(cloudPath, copy);
       memoryFiles.set(fileId, copy);
       return fileId;
     },
     async downloadCloudFile(fileIdOrPath) {
-      const stripped = fileIdOrPath.startsWith('memory://')
-        ? fileIdOrPath.slice('memory://'.length)
-        : fileIdOrPath;
-      const local = memoryFiles.get(fileIdOrPath) ?? memoryFiles.get(stripped);
-      if (local) return local.slice();
       if (options?.downloadCloudFile) {
         const remote = await options.downloadCloudFile(fileIdOrPath);
         if (remote) return remote.slice();
       }
+      const local = memoryFiles.get(fileIdOrPath);
+      if (local) return local.slice();
       throw new Error(`云存储文件不存在：${fileIdOrPath}`);
     },
   };

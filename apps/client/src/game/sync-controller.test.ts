@@ -4,6 +4,7 @@ import type {
   SyncBuilding,
   SyncRoadSegment,
 } from '@city-link/protocol';
+import { createMemoryServer } from '@city-link/server/memory';
 import {
   BALANCE_CONFIG_V1,
   createEmptyVerifiedState,
@@ -13,8 +14,9 @@ import {
   verifySyncBatch,
 } from '@city-link/sim';
 import { describe, expect, it, vi } from 'vitest';
-import { GameClientError, type SyncCityInput } from '../net/game-client';
+import { createGameClient, GameClientError, type SyncCityInput } from '../net/game-client';
 import type { SaveBinaryStorage, SaveCloudStorage, SaveKvStorage } from './save-manager';
+import { createStartFlow } from './start-flow';
 import { createSyncController } from './sync-controller';
 
 function createTestKv(): SaveKvStorage {
@@ -636,5 +638,166 @@ describe('SyncController 城市同步主控器', () => {
       money: 3_540_000,
     });
     controller.dispose();
+  });
+
+  it('runBaselineRebuild 重置前清空滞留旧离线队列，且超大存档发单批空 fullChanges 交由服务端读云档解码', async () => {
+    const cloud = createTestCloud();
+    const save = createInitialCitySave({
+      saveSeq: 3,
+      money: 2_600_000,
+      creditsApplied: 1,
+    });
+    // 构造超过 256 KB 的满城存档（1500 栋建筑）。
+    save.buildings = Array.from({ length: 1_500 }, (_, i) => ({
+      id: i + 1,
+      type: 'residential' as const,
+      anchorX: (i * 2) % 250,
+      anchorY: Math.floor((i * 2) / 250) * 2,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'res_apartment_standard_block',
+      variant: i % 4,
+      styleSeed: i + 1,
+      growthCount: 1,
+      density: 'low' as const,
+      stars: 1,
+      residentsByEdu: [10, 0, 0, 0] as [number, number, number, number],
+      jobsByStars: [0, 0, 0, 0] as [number, number, number, number],
+      status: 'active' as const,
+      statusSince: 1_700_000_000_000,
+    }));
+    const encoded = encodeCitySave(save);
+    cloud.files.set('saves/p1_full/full.ctsv.gz', encoded.bytes);
+
+    const sentBatches: SyncCityInput[] = [];
+    const syncCity = vi.fn((input: SyncCityInput) => {
+      sentBatches.push(input);
+      return Promise.resolve(makeSyncResult({ syncSeq: 8 }));
+    });
+
+    const controller = createSyncController({
+      cityId: 'p1_full',
+      sessionId: 'sess-full',
+      syncSeq: 7,
+      saveSeq: 3,
+      saveFile: 'saves/p1_full/full.ctsv.gz',
+      saveMoney: 2_600_000,
+      money: 1_900_000,
+      creditsApplied: 1,
+      client: {
+        syncCity,
+        listCredits: vi.fn(() =>
+          Promise.resolve({ serverTime: 1_700_000_200_000, credits: [], latestSeq: 1 }),
+        ),
+      },
+      kvStorage: createTestKv(),
+      binaryStorage: createTestBinary(),
+      cloudStorage: cloud,
+    });
+
+    // 先堆积两笔过时的离线批次。
+    controller.enqueueLocalChanges({
+      batchId: 'stale-old-1',
+      moneyDelta: -50_000,
+      expenseReported: 50_000,
+    });
+    controller.enqueueLocalChanges({
+      batchId: 'stale-old-2',
+      moneyDelta: -30_000,
+      expenseReported: 30_000,
+    });
+    expect(controller.getStatus().pendingBatchCount).toBe(2);
+
+    const ok = await controller.rebuildBaseline();
+    expect(ok).toBe(true);
+    // 旧批次已被彻底清空，仅发送 1 批重建基线请求，且超大存档发空 fullChanges 交由服务端读云档解码。
+    expect(sentBatches).toHaveLength(1);
+    expect(sentBatches[0]?.batchId).not.toContain('stale-old');
+    expect(sentBatches[0]?.partIndex).toBe(1);
+    expect(sentBatches[0]?.partCount).toBe(1);
+    expect(sentBatches[0]?.baselineRebuild?.saveHash).toBe(encoded.saveHash);
+    expect(sentBatches[0]?.baselineRebuild?.fullChanges.buildingsUpsert).toHaveLength(0);
+    expect(controller.getStatus().money).toBe(2_600_000);
+    expect(controller.getStatus().pendingBatchCount).toBe(0);
+    controller.dispose();
+  });
+
+  it('端到端（StartFlow + SyncController + MemoryServer）：新开城 350 万首次同步后重登资金精准一致且云存档上传重建闭环', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
+    const createFlow = () =>
+      createStartFlow({
+        client: createGameClient({
+          callGame: (req) => server.call(req, 'openid-e2e-money'),
+          downloadTerrain: async (fileId) => {
+            const bytes = await server.readTerrainFile(fileId);
+            if (!bytes) throw new Error(`missing terrain ${fileId}`);
+            return bytes;
+          },
+          evictTerrainCache: () => undefined,
+        }),
+        storage: createTestKv(),
+        binaryStorage: createTestBinary(),
+        cloudStorage: {
+          uploadCloudFile: (cloudPath, bytes) => server.uploadCloudFile(cloudPath, bytes),
+          downloadCloudFile: async (fileIdOrPath) => {
+            const bytes = await server.downloadCloudFile(fileIdOrPath);
+            if (!bytes) throw new Error(`missing cloud file ${fileIdOrPath}`);
+            return bytes;
+          },
+        },
+        now: () => nowMs,
+        scheduleTimeout: () => 1,
+        cancelTimeout: () => undefined,
+      });
+
+    const flow1 = createFlow();
+    await flow1.start();
+    expect(flow1.store.get().screen).toBe('privacy');
+    await flow1.agree();
+    expect(flow1.store.get().screen).toBe('preview');
+    flow1.confirmSlot();
+    flow1.setInputText('端到端市');
+    await flow1.submitName();
+
+    const cityState1 = flow1.store.get();
+    if (cityState1.screen !== 'city') throw new Error('expected city screen');
+    const cityId = cityState1.city.cityId;
+    expect(cityState1.money).toBe(BALANCE_CONFIG_V1.money.startingMoney);
+
+    // 首次 city.sync（moneyDelta: 0, creditsApplied: 1）
+    nowMs += 60_000;
+    const sync1 = flow1.getSyncController();
+    if (!sync1) throw new Error('expected sync controller');
+    await sync1.syncNow();
+
+    expect(server.database.cities.get(cityId)).toMatchObject({
+      money: BALANCE_CONFIG_V1.money.startingMoney,
+      credits_applied: 1,
+      sync_seq: 1,
+    });
+
+    // 上传云存档并随同步上报 saveHeader，校验标准相对路径 saves/<cityId>/full.ctsv.gz 通过服务端校验。
+    nowMs += 60_000;
+    sync1.saveManager.markDirty();
+    await sync1.onHide();
+    expect(server.database.cities.get(cityId)).toMatchObject({
+      save_file: `saves/${cityId}/full.ctsv.gz`,
+      save_money: BALANCE_CONFIG_V1.money.startingMoney,
+    });
+    flow1.dispose();
+
+    // 模拟重登（全新客户端实例发起 enter）：资金精准等于 3_500_000，pendingCredits 为空。
+    nowMs += 60_000;
+    const flow2 = createFlow();
+    await flow2.start();
+    const cityState2 = flow2.store.get();
+    if (cityState2.screen !== 'city') throw new Error('expected city screen on relogin');
+    expect(cityState2.city.money).toBe(BALANCE_CONFIG_V1.money.startingMoney);
+    expect(cityState2.city.pendingCredits).toEqual([]);
+    expect(cityState2.city.creditsApplied).toBe(1);
+    expect(cityState2.money).toBe(BALANCE_CONFIG_V1.money.startingMoney);
+    flow2.dispose();
   });
 });

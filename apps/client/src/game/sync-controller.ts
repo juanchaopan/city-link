@@ -21,6 +21,7 @@ import {
   createEmptySyncChanges,
   createSyncQueue,
   type QueuedSyncBatch,
+  splitSyncBatch,
   type SyncBatchDraft,
   type SyncQueue,
 } from '../net/sync-queue';
@@ -478,15 +479,48 @@ function sumCreditsAfterBaseline(
   return { sum, maxSeq };
 }
 
+function selectBaselineFullChanges(
+  rt: SyncControllerRuntime,
+  save: CitySaveData,
+  saveHash: string,
+  sentAt: number,
+): SyncChanges {
+  const fullChanges = buildFullChangesFromSave(save);
+  const parts = splitSyncBatch({
+    cityId: rt.options.cityId,
+    draft: {
+      configVersion: rt.configVersion,
+      clientSentAt: sentAt,
+      moneyDelta: 0,
+      taxReportedByClass: ZERO_TAX,
+      expenseReported: 0,
+      xpDelta: 0,
+      creditsApplied: save.header.creditsApplied,
+      changes: createEmptySyncChanges(),
+      summaryReport: EMPTY_SUMMARY,
+      baselineRebuild: {
+        saveHash,
+        fullChanges,
+        creditsApplied: save.header.creditsApplied,
+      },
+    },
+    baseBatchId: 'baseline_probe',
+    sentAt,
+  });
+  return parts.length === 1 ? fullChanges : createEmptySyncChanges();
+}
+
 function enqueueBaselineRebuildBatch(
   rt: SyncControllerRuntime,
   save: CitySaveData,
   saveHash: string,
 ): void {
+  const sentAt = rt.now();
   const saveCreditsApplied = save.header.creditsApplied;
+  const fullChanges = selectBaselineFullChanges(rt, save, saveHash, sentAt);
   rt.queue.enqueue({
     configVersion: rt.configVersion,
-    clientSentAt: rt.now(),
+    clientSentAt: sentAt,
     moneyDelta: 0,
     taxReportedByClass: ZERO_TAX,
     expenseReported: 0,
@@ -496,7 +530,7 @@ function enqueueBaselineRebuildBatch(
     summaryReport: EMPTY_SUMMARY,
     baselineRebuild: {
       saveHash,
-      fullChanges: buildFullChangesFromSave(save),
+      fullChanges,
       creditsApplied: saveCreditsApplied,
     },
   });
@@ -546,6 +580,7 @@ async function runBaselineRebuild(
     rt.creditsApplied = maxSeq;
     rt.saveManager.saveLocal(downloaded.data);
     rt.options.onBaselineLoaded?.(downloaded.data);
+    rt.queue.clear();
     enqueueBaselineRebuildBatch(rt, downloaded.data, downloaded.saveHash);
     publishSnapshot(rt);
     await rt.queue.flush();
