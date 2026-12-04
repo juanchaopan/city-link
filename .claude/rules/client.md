@@ -32,7 +32,7 @@ apps/client/
 由 `task arch` 和 `task lint` 强制：
 
 - 依赖方向：`ui` → `render` → `game` → `net` → `platform`。`render` 也可以直接用 `platform`，`ui` 不能直接用 `net` 和 `platform`。
-- `game` 不依赖 Pixi，这样模拟可以脱离画面运行和测试。它只用 `libs/terrain` 的类型。
+- `game` 不依赖 Pixi，这样模拟可以脱离画面运行和测试。`game` 和 `render` 运行时只能引用 `@city-link/terrain/codec` 读取地形，其他 `libs/terrain` 文件只能做类型引用，严禁把地形生成器打进客户端包。
 - `platform` 只依赖 `libs/protocol`；`web` 和 `wx` 互不依赖，只共用 `types.ts`。
 - `wx`、`document`、`window` 这些全局对象只能出现在 `platform/`、`main.*.ts` 和 `gallery/`。
 - 内存后端 `@city-link/server/memory` 只能由 `main.web.ts` 和 `gallery/` 引用，不能进微信包。

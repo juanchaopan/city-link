@@ -45,6 +45,25 @@ module.exports = {
       to: { path: '^libs/(protocol|sim)/' },
     },
     {
+      name: 'terrain-codec-no-generator',
+      comment:
+        'libs/terrain/src/codec.ts 是客户端可引用的轻量编解码入口，不能运行时依赖 libs/terrain 的其他源码文件，防止把地形生成器间接拉进客户端。',
+      severity: 'error',
+      from: { path: '^libs/terrain/src/codec[.]ts$' },
+      to: {
+        path: '^libs/terrain/src/',
+        pathNot: '^libs/terrain/src/codec[.]ts$',
+        dependencyTypesNot: ['type-only'],
+      },
+    },
+    {
+      name: 'terrain-codec-no-index',
+      comment: 'libs/terrain/src/codec.ts 不能反向依赖 libs/terrain/src/index.ts。',
+      severity: 'error',
+      from: { path: '^libs/terrain/src/codec[.]ts$' },
+      to: { path: '^libs/terrain/src/index[.]ts$' },
+    },
+    {
       name: 'sim-depends-on-protocol-only',
       comment: 'libs/sim 只能依赖 libs/protocol。',
       severity: 'error',
@@ -80,11 +99,29 @@ module.exports = {
       to: { path: [`${client}/(platform|render|ui|gallery)/`, pixi] },
     },
     {
-      name: 'client-game-terrain-types-only',
-      comment: 'game 只用 libs/terrain 的类型，地形由服务端生成。',
+      name: 'client-terrain-codec-only',
+      comment:
+        '客户端运行时只能引用 @city-link/terrain/codec，严禁引用 libs/terrain 其他文件以免把地形生成器打进客户端主包。',
       severity: 'error',
-      from: { path: `${client}/game/` },
-      to: { path: '^libs/terrain/', dependencyTypesNot: ['type-only'] },
+      from: { path: `${client}/` },
+      to: {
+        path: '^libs/terrain/',
+        pathNot: '^libs/terrain/src/codec[.]ts$',
+        dependencyTypesNot: ['type-only'],
+      },
+    },
+    {
+      name: 'client-terrain-codec-layers',
+      comment: '客户端只有 game 和 render 能运行时引用 @city-link/terrain/codec。',
+      severity: 'error',
+      from: {
+        path: `${client}/`,
+        pathNot: [`${client}/game/`, `${client}/render/`],
+      },
+      to: {
+        path: '^libs/terrain/src/codec[.]ts$',
+        dependencyTypesNot: ['type-only'],
+      },
     },
     {
       name: 'client-render-below-ui',

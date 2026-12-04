@@ -1,6 +1,13 @@
 {
   "timeout": 60,
   "permissions": {
-    "openapi": []
-  }
+    "openapi": ["security.msgSecCheck"]
+  },
+  "triggers": [
+    {
+      "name": "tick",
+      "type": "timer",
+      "config": "0 * * * * * *"
+    }
+  ]
 }

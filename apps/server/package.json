@@ -13,6 +13,8 @@
   },
   "dependencies": {
     "@city-link/protocol": "workspace:*",
+    "@city-link/sim": "workspace:*",
+    "@city-link/terrain": "workspace:*",
     "wx-server-sdk": "^4.0.2"
   },
   "devDependencies": {
