@@ -1,0 +1,183 @@
+import type { TerrainData } from '@city-link/terrain/codec';
+import { describe, expect, it } from 'vitest';
+import type { CityScreenState, PreviewScreenState } from '../game/start-flow';
+import { canUpdateCityHudInPlace, canUpdatePreviewInPlace } from './root-view';
+
+function makeDummyTerrain(seed: number): TerrainData {
+  return {
+    header: {
+      formatVersion: 1,
+      mapSize: 16,
+      heightLevels: 5,
+      slopeRun: 1,
+      riverWidth: 5,
+      climate: 'temperate',
+      seed,
+      salt: 0,
+      terrainScore: 80,
+      mineralArea: 10,
+      flags: { coastal: true, gateway: false, confluence: false, inland: false },
+      terrainVersion: 1,
+    },
+    heights: new Uint8Array(17 * 17),
+    surface: new Uint8Array(16 * 16),
+    navigableBits: new Uint8Array(32),
+    edgeBuildableBits: new Uint8Array(8),
+  };
+}
+
+function makePreviewState(terrain: TerrainData | null): PreviewScreenState {
+  return {
+    screen: 'preview',
+    current: {
+      offerId: 'o1',
+      slotId: 'c_1_1_1',
+      regionId: 'c_1_1',
+      regionName: '青川地区',
+      countryId: 'c_1',
+      countryName: '华夏联邦',
+      slotX: 0,
+      slotY: 0,
+      climate: 'temperate',
+      flags: { coastal: true, gateway: false, confluence: false, inland: false },
+      hasMountain: false,
+      hasForest: true,
+      hasNavigableRiver: true,
+      terrainScore: 80,
+      terrainFileId: 'f1',
+      terrainCacheKey: 'k1',
+      terrainVersion: 1,
+      heldUntil: 1_700_001_800_000,
+      legacyStubs: [],
+    },
+    recentOffers: [
+      {
+        offerId: 'o1',
+        slotId: 'c_1_1_1',
+        regionName: '青川地区',
+        slotX: 0,
+        slotY: 0,
+        climate: 'temperate',
+        flags: { coastal: true, gateway: false, confluence: false, inland: false },
+        heldUntil: 1_700_001_800_000,
+      },
+      {
+        offerId: 'o2',
+        slotId: 'c_1_1_2',
+        regionName: '青川地区',
+        slotX: 1,
+        slotY: 0,
+        climate: 'temperate',
+        flags: { coastal: false, gateway: true, confluence: false, inland: false },
+        heldUntil: 1_700_001_200_000,
+      },
+    ],
+    regionMini: {
+      regionId: 'c_1_1',
+      regionName: '青川地区',
+      countryName: '华夏联邦',
+      climate: 'temperate',
+      currentX: 0,
+      currentY: 0,
+      cells: Array.from({ length: 16 }, (_, idx) => ({
+        slotId: `c_1_1_${String(idx + 1)}`,
+        x: idx % 4,
+        y: Math.floor(idx / 4),
+        status: idx === 0 ? 'current' : 'empty',
+        coastal: false,
+        gateway: false,
+        hasRiver: false,
+        riverEdges: [],
+      })),
+    },
+    previousSlotTaken: false,
+    previousCityName: null,
+    terrainStatus: terrain ? 'ready' : 'loading',
+    terrain,
+    terrainError: null,
+    selectError: null,
+    selectingSlotId: null,
+    canReturnToEnded: false,
+    holdRemainingSec: 1_800,
+    serverTimeOffsetMs: 0,
+  };
+}
+
+function makeCityState(terrain: TerrainData | null): CityScreenState {
+  return {
+    screen: 'city',
+    city: {
+      cityId: 'city-1',
+      slotId: 'c_1_1_1',
+      regionId: 'c_1_1',
+      regionName: '青川地区',
+      countryId: 'c_1',
+      countryName: '华夏联邦',
+      climate: 'temperate',
+      name: '青川市',
+      nameStatus: 'approved',
+      level: 1,
+      xp: 0,
+      money: 0,
+      creditsApplied: 0,
+      pendingCredits: [],
+      protectedUntil: 1_700_259_200_000,
+      createdAt: 1_700_000_000_000,
+      clockOrigin: 1_700_000_000_000,
+      syncSeq: 0,
+      terrainFileId: 'f1',
+      terrainCacheKey: 'k1',
+      terrainVersion: 1,
+      slotX: 0,
+      slotY: 0,
+    },
+    sessionId: 'sess-1',
+    terrainStatus: terrain ? 'ready' : 'loading',
+    terrain,
+    terrainError: null,
+    money: 3_500_000,
+    usedDefaultName: false,
+    offline: false,
+    serverTimeOffsetMs: 0,
+    protectionDaysLeft: 3,
+  };
+}
+
+describe('root-view 纹理复用判定', () => {
+  it('preview 仅倒计时、selectingSlotId 或 selectError 变化时允许原地复用地形纹理', () => {
+    const terrainA = makeDummyTerrain(1);
+    const terrainB = makeDummyTerrain(2);
+    const prev = makePreviewState(terrainA);
+
+    expect(canUpdatePreviewInPlace(prev, { ...prev, holdRemainingSec: 1_799 })).toBe(true);
+    expect(canUpdatePreviewInPlace(prev, { ...prev, selectingSlotId: 'c_1_1_2' })).toBe(true);
+    expect(canUpdatePreviewInPlace(prev, { ...prev, selectError: '切换位置失败，请重试' })).toBe(
+      true,
+    );
+
+    // 地形引用或当前位置变化必须重建并销毁旧纹理。
+    expect(canUpdatePreviewInPlace(prev, { ...prev, terrain: terrainB })).toBe(false);
+    expect(
+      canUpdatePreviewInPlace(prev, { ...prev, current: { ...prev.current, slotId: 'c_1_1_2' } }),
+    ).toBe(false);
+  });
+
+  it('city 仅 HUD 字段变化且 terrain 引用未变时复用地形视图与拖拽偏移', () => {
+    const terrainA = makeDummyTerrain(1);
+    const terrainB = makeDummyTerrain(2);
+    const prev = makeCityState(terrainA);
+
+    expect(
+      canUpdateCityHudInPlace(prev, {
+        ...prev,
+        serverTimeOffsetMs: 5_000,
+        offline: true,
+        money: 3_600_000,
+        protectionDaysLeft: 2,
+      }),
+    ).toBe(true);
+
+    expect(canUpdateCityHudInPlace(prev, { ...prev, terrain: terrainB })).toBe(false);
+    expect(canUpdateCityHudInPlace(makeCityState(null), prev)).toBe(false);
+  });
+});

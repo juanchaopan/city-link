@@ -7,6 +7,9 @@ export type PlayerNameStatus = 'default' | 'pending' | 'approved';
 /** 玩家账号状态。 */
 export type PlayerStatus = 'active' | 'restricted' | 'deleting';
 
+/** 文本内容安全检查结果。 */
+export type ModerationOutcome = 'pass' | 'reject' | 'unavailable';
+
 /** player 集合的领域文档。 */
 export interface PlayerDoc {
   id: string;
@@ -14,6 +17,8 @@ export interface PlayerDoc {
   nickname: string;
   avatar_id: number;
   name_status: PlayerNameStatus;
+  privacy_version: number;
+  privacy_agreed_at: number | null;
   created_at: number;
   last_online_at: number;
   status: PlayerStatus;
@@ -33,9 +38,16 @@ export type CreatePlayerResult =
 /** 将微信 openid 转为可落库的加盐哈希。 */
 export type OpenidHasher = (openid: string) => string;
 
+/** 文本内容安全审核端口（微信侧由 msgSecCheck 实现，内存侧由词表实现）。 */
+export interface ContentModerator {
+  checkText(openid: string, text: string): Promise<ModerationOutcome>;
+}
+
 /** identity 模块的数据访问接口。 */
 export interface IdentityRepository {
   findPlayerByOpenidHash(openidHash: string): Promise<PlayerDoc | null>;
-  createPlayerWithOpenid(openidHash: string, player: NewPlayerRecord): Promise<CreatePlayerResult>;
+  findPlayerById(playerId: string): Promise<PlayerDoc | null>;
+  createPlayerWithOpenid(openidHash: string, player: PlayerDoc): Promise<CreatePlayerResult>;
   updateLastOnlineAt(playerId: string, lastOnlineAt: number): Promise<void>;
+  updatePrivacyAgreement(playerId: string, version: number, agreedAt: number): Promise<void>;
 }

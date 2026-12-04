@@ -1,0 +1,181 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { JobDoc } from '../../modules/ops/repository/ops-repository';
+
+const opsState = vi.hoisted(() => ({
+  jobs: new Map<string, Record<string, unknown>>(),
+  switches: new Map<string, Record<string, unknown>>(),
+}));
+
+function matchesFieldCond(actual: unknown, expected: unknown): boolean {
+  if (typeof expected === 'object' && expected !== null && '$lte' in expected) {
+    const bound = (expected as { $lte: number }).$lte;
+    return typeof actual === 'number' && actual <= bound;
+  }
+  return actual === expected;
+}
+
+function matchJobCondition(doc: Record<string, unknown>, cond: Record<string, unknown>): boolean {
+  for (const [k, v] of Object.entries(cond)) {
+    if (k === '$or' && Array.isArray(v)) {
+      if (!v.some((sub) => matchJobCondition(doc, sub as Record<string, unknown>))) return false;
+      continue;
+    }
+    if (!matchesFieldCond(doc[k], v)) return false;
+  }
+  return true;
+}
+
+function getStore(name: string): Map<string, Record<string, unknown>> {
+  return name === 'ops_switch' ? opsState.switches : opsState.jobs;
+}
+
+vi.mock('wx-server-sdk', () => ({
+  default: {
+    DYNAMIC_CURRENT_ENV: 'current',
+    init: vi.fn(),
+    database: () => ({
+      command: {
+        lte: (v: unknown) => ({ $lte: v }),
+        or: (list: readonly Record<string, unknown>[]) => ({ $or: list }),
+      },
+      collection: (name: string) => ({
+        add: ({ data }: { data: Record<string, unknown> }) => {
+          const id = String(data._id);
+          if (getStore(name).has(id)) return Promise.reject(new Error('DOCUMENT_ID_EXIST'));
+          getStore(name).set(id, { ...data });
+          return Promise.resolve({ _id: id });
+        },
+        doc: (id: string) => ({
+          get: () => {
+            const doc = getStore(name).get(id);
+            if (!doc) return Promise.reject(new Error('document does not exist'));
+            return Promise.resolve({ data: { ...doc } });
+          },
+          set: ({ data }: { data: Record<string, unknown> }) => {
+            getStore(name).set(id, { _id: id, ...data });
+            return Promise.resolve({ stats: { updated: 1 } });
+          },
+        }),
+        where: (cond: Record<string, unknown>) => {
+          const query = {
+            orderBy: () => query,
+            limit: () => query,
+            get: () => {
+              const items = Array.from(getStore(name).values())
+                .filter((d) => matchJobCondition(d, cond))
+                .sort((a, b) => Number(a.updated_at) - Number(b.updated_at));
+              return Promise.resolve({ data: items.map((d) => ({ ...d })) });
+            },
+            update: ({ data }: { data: Record<string, unknown> }) => {
+              let updated = 0;
+              for (const doc of getStore(name).values()) {
+                if (matchJobCondition(doc, cond)) {
+                  Object.assign(doc, data);
+                  updated += 1;
+                }
+              }
+              return Promise.resolve({ stats: { updated } });
+            },
+          };
+          return query;
+        },
+      }),
+      runTransaction: async <T>(run: (tx: unknown) => Promise<T>): Promise<T> =>
+        run({
+          collection: (name: string) => ({
+            doc: (id: string) => ({
+              get: () => {
+                const doc = getStore(name).get(id);
+                if (!doc) return Promise.reject(new Error('document does not exist'));
+                return Promise.resolve({ data: { ...doc } });
+              },
+              update: ({ data }: { data: Record<string, unknown> }) => {
+                const doc = getStore(name).get(id);
+                if (doc) Object.assign(doc, data);
+                return Promise.resolve({ stats: { updated: doc ? 1 : 0 } });
+              },
+            }),
+          }),
+        }),
+    }),
+  },
+}));
+
+import {
+  createCloudbaseJobQueueRepository,
+  createCloudbaseOpsSwitchRepository,
+} from './ops-repository';
+
+function sampleJob(id: string): JobDoc {
+  return {
+    id,
+    kind: 'city_move_in',
+    key: id.replace('city_move_in_', ''),
+    step: 0,
+    state: 'pending',
+    payload: {},
+    lease_until: 0,
+    owner: null,
+    retries: 0,
+    updated_at: 1_000,
+  };
+}
+
+describe('云开发 ops 仓储', () => {
+  beforeEach(() => {
+    opsState.jobs.clear();
+    opsState.switches.clear();
+  });
+
+  it('幂等入队、支持失败退避 lease_until、跳过 excludeIds 并完成/重排任务', async () => {
+    const repo = createCloudbaseJobQueueRepository();
+    const first = await repo.enqueueJob(sampleJob('city_move_in_c1'));
+    const dup = await repo.enqueueJob({ ...sampleJob('city_move_in_c1'), retries: 99 });
+    expect(dup.retries).toBe(first.retries);
+
+    // 抢占任务并标记失败退避至 61_000
+    const claimed = await repo.acquireNextJob('city_move_in', 'w1', 31_000, 1_000);
+    expect(claimed?.id).toBe('city_move_in_c1');
+
+    await repo.failJob('city_move_in_c1', 'w1', {
+      retries: 1,
+      state: 'pending',
+      leaseUntil: 61_000,
+      updatedAt: 1_000,
+    });
+
+    // 退避期内不可被抢占
+    expect(await repo.acquireNextJob('city_move_in', 'w2', 40_000, 10_000)).toBeNull();
+
+    // excludeIds 指定跳过该任务
+    expect(
+      await repo.acquireNextJob('city_move_in', 'w2', 91_000, 61_000, new Set(['city_move_in_c1'])),
+    ).toBeNull();
+
+    // 跨过退避期后可重新抢占、重排并最终完成
+    const retried = await repo.acquireNextJob('city_move_in', 'w2', 91_000, 61_000);
+    expect(retried?.retries).toBe(1);
+
+    await repo.rescheduleJob('city_move_in_c1', 'w2', {
+      step: 1,
+      payload: { left: 1 },
+      updatedAt: 62_000,
+    });
+    const finalClaim = await repo.acquireNextJob('city_move_in', 'w3', 92_000, 62_000);
+    expect(finalClaim?.step).toBe(1);
+
+    await repo.completeJob('city_move_in_c1', 'w3', 63_000);
+    expect(opsState.jobs.get('city_move_in_c1')?.state).toBe('done');
+  });
+
+  it('ops_switch 读写开关文档', async () => {
+    const repo = createCloudbaseOpsSwitchRepository();
+    expect(await repo.getSwitch('new_player_paused')).toBeNull();
+    await repo.setSwitch('new_player_paused', true, 5_000);
+    expect(await repo.getSwitch('new_player_paused')).toEqual({
+      key: 'new_player_paused',
+      value: true,
+      updated_at: 5_000,
+    });
+  });
+});

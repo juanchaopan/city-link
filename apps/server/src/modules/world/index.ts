@@ -1,0 +1,35 @@
+export type {
+  BorderPortSideView,
+  BorderPortView,
+  CountryDoc,
+  GatewayDoc,
+  NewCountryBundle,
+  RegionDoc,
+  RegionState,
+  RiverNetworkDoc,
+  SlotDoc,
+  SlotHoldReason,
+  SlotOfferDoc,
+  SlotTerrainUpdate,
+  WorldBorderPairView,
+  WorldRepository,
+} from './repository/world-repository';
+export { buildCountryBundle } from './service/world-country';
+export type {
+  NeighborCityInfo,
+  NeighborCityLookup,
+  ValidOfferEntry,
+} from './service/world-preview';
+export {
+  createWorldService,
+  type EnsureCountryResult,
+  type OnCityCreatedInput,
+  type OnCityCreatedResult,
+  type OpenRegionBatchResult,
+  type PreviewSlotInput,
+  type SelectSlotInput,
+  type SlotContext,
+  type WorldPlayerContext,
+  type WorldService,
+  type WorldServiceDependencies,
+} from './service/world-service';

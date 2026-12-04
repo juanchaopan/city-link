@@ -1,71 +1,25 @@
-import { randomUUID } from 'node:crypto';
 import type {
   IdentityRepository,
   NewPlayerRecord,
   PlayerDoc,
 } from '../../modules/identity/repository/identity-repository';
-import { cloud } from './cloud';
+import { getDatabase, isDuplicateKeyOrConflictError } from './db';
 
 const PLAYER_COLLECTION = 'player';
 const PLAYER_OPENID_COLLECTION = 'player_openid';
-
-const DUPLICATE_CONFLICT_CODES = new Set<string>([
-  '11000',
-  'E11000',
-  'DOCUMENT_ID_EXIST',
-  'DuplicateKey',
-  'DATABASE_TRANSACTION_CONFLICT',
-]);
-
-const DUPLICATE_CONFLICT_PATTERNS = [
-  'e11000',
-  'document_id_exist',
-  'duplicate',
-  'database_transaction_conflict',
-  'transaction conflict',
-  'transaction is conflict',
-  'already exist',
-];
-
-interface CloudbaseQueryResult<T> {
-  data: T[];
-}
-
-interface CloudbaseQuery {
-  limit(max: number): CloudbaseQuery;
-  get<T>(): Promise<CloudbaseQueryResult<T>>;
-}
-
-interface CloudbaseDocument {
-  update(options: { data: Record<string, unknown> }): Promise<unknown>;
-}
-
-interface CloudbaseCollection {
-  where(condition: Record<string, unknown>): CloudbaseQuery;
-  doc(id: string): CloudbaseDocument;
-  add(options: { data: Record<string, unknown> }): Promise<unknown>;
-}
-
-interface CloudbaseTransaction {
-  collection(name: string): Pick<CloudbaseCollection, 'add'>;
-}
-
-interface CloudbaseDatabase {
-  collection(name: string): CloudbaseCollection;
-  runTransaction<T>(run: (transaction: CloudbaseTransaction) => Promise<T>): Promise<T>;
-}
 
 interface PlayerOpenidRecord {
   _id: string;
   player_id: string;
 }
 
-interface StoredPlayerRecord extends NewPlayerRecord {
+interface StoredPlayerRecord extends Omit<
+  NewPlayerRecord,
+  'privacy_version' | 'privacy_agreed_at'
+> {
   _id: string;
-}
-
-function getDatabase(): CloudbaseDatabase {
-  return cloud.database() as unknown as CloudbaseDatabase;
+  privacy_version?: number;
+  privacy_agreed_at?: number | null;
 }
 
 function toPlayerDoc(record: StoredPlayerRecord): PlayerDoc {
@@ -73,99 +27,78 @@ function toPlayerDoc(record: StoredPlayerRecord): PlayerDoc {
   return {
     id: _id,
     ...fields,
+    privacy_version: fields.privacy_version ?? 0,
+    privacy_agreed_at: fields.privacy_agreed_at ?? null,
     levels_rewarded: [...fields.levels_rewarded],
   };
 }
 
-function extractErrorText(error: unknown): string {
-  if (typeof error === 'object' && error !== null) {
-    const record = error as Record<string, unknown>;
-    const parts = [record.message, record.errMsg].filter(
-      (value): value is string => typeof value === 'string',
-    );
-    return parts.join(' ');
-  }
-  return typeof error === 'string' ? error : '';
+async function findPlayerByHash(openidHash: string): Promise<PlayerDoc | null> {
+  const db = getDatabase();
+  const mappingResult = await db
+    .collection(PLAYER_OPENID_COLLECTION)
+    .where({ _id: openidHash })
+    .limit(1)
+    .get<PlayerOpenidRecord>();
+  const mapping = mappingResult.data[0];
+  if (!mapping) return null;
+
+  const playerResult = await db
+    .collection(PLAYER_COLLECTION)
+    .where({ _id: mapping.player_id })
+    .limit(1)
+    .get<StoredPlayerRecord>();
+  const playerRecord = playerResult.data[0];
+  return playerRecord ? toPlayerDoc(playerRecord) : null;
 }
 
-function hasConflictCode(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false;
-  const record = error as Record<string, unknown>;
-  for (const key of ['errCode', 'code']) {
-    const value = record[key];
-    if (
-      (typeof value === 'string' || typeof value === 'number') &&
-      DUPLICATE_CONFLICT_CODES.has(String(value))
-    ) {
-      return true;
+async function createPlayerTx(
+  openidHash: string,
+  player: PlayerDoc,
+): Promise<{ created: true; player: PlayerDoc } | { created: false; reason: 'openid_exists' }> {
+  const { id: playerId, ...fields } = player;
+  try {
+    await getDatabase().runTransaction(async (transaction) => {
+      await transaction.collection(PLAYER_OPENID_COLLECTION).add({
+        data: { _id: openidHash, player_id: playerId },
+      });
+      await transaction.collection(PLAYER_COLLECTION).add({
+        data: { _id: playerId, ...fields },
+      });
+    });
+  } catch (error) {
+    if (isDuplicateKeyOrConflictError(error)) {
+      return { created: false, reason: 'openid_exists' };
     }
+    throw error;
   }
-  return false;
-}
-
-function isDuplicateKeyOrConflictError(error: unknown): boolean {
-  if (hasConflictCode(error)) return true;
-  const normalized = extractErrorText(error).toLowerCase();
-  return DUPLICATE_CONFLICT_PATTERNS.some((pattern) => normalized.includes(pattern));
+  return { created: true, player: { ...player, levels_rewarded: [...player.levels_rewarded] } };
 }
 
 /** 微信云数据库版 identity 仓储：使用事务写入 player_openid 与 player 集合。 */
 export function createCloudbaseIdentityRepository(): IdentityRepository {
   return {
-    async findPlayerByOpenidHash(openidHash) {
-      const db = getDatabase();
-      const mappingResult = await db
-        .collection(PLAYER_OPENID_COLLECTION)
-        .where({ _id: openidHash })
-        .limit(1)
-        .get<PlayerOpenidRecord>();
-      const mapping = mappingResult.data[0];
-      if (!mapping) return null;
-
-      const playerResult = await db
+    findPlayerByOpenidHash: findPlayerByHash,
+    async findPlayerById(playerId) {
+      const result = await getDatabase()
         .collection(PLAYER_COLLECTION)
-        .where({ _id: mapping.player_id })
+        .where({ _id: playerId })
         .limit(1)
         .get<StoredPlayerRecord>();
-      const playerRecord = playerResult.data[0];
-      return playerRecord ? toPlayerDoc(playerRecord) : null;
+      return result.data[0] ? toPlayerDoc(result.data[0]) : null;
     },
-
-    async createPlayerWithOpenid(openidHash, player) {
-      const db = getDatabase();
-      const playerId = randomUUID();
-
-      try {
-        await db.runTransaction(async (transaction) => {
-          await transaction.collection(PLAYER_OPENID_COLLECTION).add({
-            data: { _id: openidHash, player_id: playerId },
-          });
-          await transaction.collection(PLAYER_COLLECTION).add({
-            data: { _id: playerId, ...player },
-          });
-        });
-      } catch (error) {
-        if (isDuplicateKeyOrConflictError(error)) {
-          return { created: false, reason: 'openid_exists' };
-        }
-        throw error;
-      }
-
-      return {
-        created: true,
-        player: {
-          id: playerId,
-          ...player,
-          levels_rewarded: [...player.levels_rewarded],
-        },
-      };
-    },
-
+    createPlayerWithOpenid: createPlayerTx,
     async updateLastOnlineAt(playerId, lastOnlineAt) {
       await getDatabase()
         .collection(PLAYER_COLLECTION)
         .doc(playerId)
         .update({ data: { last_online_at: lastOnlineAt } });
+    },
+    async updatePrivacyAgreement(playerId, version, agreedAt) {
+      await getDatabase()
+        .collection(PLAYER_COLLECTION)
+        .doc(playerId)
+        .update({ data: { privacy_version: version, privacy_agreed_at: agreedAt } });
     },
   };
 }

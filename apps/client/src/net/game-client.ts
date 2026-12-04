@@ -1,51 +1,210 @@
 import {
+  type CityCreateResult,
+  cityCreateResultSchema,
   type EnterResult,
   enterResultSchema,
   type ErrorCode,
-  gameResponseSchema,
   type GameRequest,
+  gameResponseSchema,
   type PingResult,
   pingResultSchema,
+  type PrivacyAgreeResult,
+  privacyAgreeResultSchema,
   PROTOCOL_VERSION,
+  RETRYABLE_ERRORS,
+  type SessionResumeResult,
+  sessionResumeResultSchema,
+  type SlotPreviewResult,
+  slotPreviewResultSchema,
+  type SlotSelectResult,
+  slotSelectResultSchema,
 } from '@city-link/protocol';
-import type { CallGame } from '../platform/types';
+import type { CallGame, TerrainCacheEvictor, TerrainDownloader } from '../platform/types';
 
-export class GameRequestError extends Error {
-  readonly code: ErrorCode;
-  readonly requestId: string;
+/** 全部网络请求与地形下载的默认超时时间（10 秒）。 */
+export const REQUEST_TIMEOUT_MS = 10_000;
 
-  constructor(code: ErrorCode, requestId: string) {
-    super(`${code} (${requestId})`);
-    this.name = 'GameRequestError';
-    this.code = code;
-    this.requestId = requestId;
+export type GameClientErrorKind = 'network' | 'timeout' | 'protocol' | 'server';
+
+export interface GameClientErrorParams {
+  kind: GameClientErrorKind;
+  message: string;
+  code?: ErrorCode;
+  requestId?: string;
+  retryable?: boolean;
+  cause?: unknown;
+}
+
+/** 统一结构化客户端网络/协议/服务端错误，供状态机区分重试与业务分支。 */
+export class GameClientError extends Error {
+  readonly kind: GameClientErrorKind;
+  readonly code?: ErrorCode;
+  readonly requestId?: string;
+  readonly retryable: boolean;
+
+  constructor(params: GameClientErrorParams) {
+    super(params.message, params.cause === undefined ? undefined : { cause: params.cause });
+    this.name = 'GameClientError';
+    this.kind = params.kind;
+    this.code = params.code;
+    this.requestId = params.requestId;
+    this.retryable = params.retryable ?? resolveDefaultRetryable(params.kind, params.code);
   }
+}
+
+export interface ResumeSessionParams {
+  cityId: string;
+  sessionId?: string;
+  forceTakeover: boolean;
 }
 
 export interface GameClient {
   ping(): Promise<PingResult>;
-  enter(): Promise<EnterResult>;
+  enter(configVersion?: number): Promise<EnterResult>;
+  agreePrivacy(version: number): Promise<PrivacyAgreeResult>;
+  previewSlot(): Promise<SlotPreviewResult>;
+  selectSlot(slotId: string): Promise<SlotSelectResult>;
+  createCity(slotId: string, name: string): Promise<CityCreateResult>;
+  resumeSession(params: ResumeSessionParams): Promise<SessionResumeResult>;
+  downloadTerrain(fileId: string, cacheKey: string): Promise<Uint8Array>;
+  evictTerrainCache(cacheKey: string): void;
 }
 
-async function send<T>(
-  call: CallGame,
+export interface GameClientOptions {
+  callGame: CallGame;
+  downloadTerrain?: TerrainDownloader;
+  evictTerrainCache?: TerrainCacheEvictor;
+  timeoutMs?: number;
+}
+
+interface ParseSchema<T> {
+  safeParse(data: unknown): { success: true; data: T } | { success: false };
+}
+
+function resolveDefaultRetryable(kind: GameClientErrorKind, code?: ErrorCode): boolean {
+  if (kind === 'network' || kind === 'timeout') return true;
+  if (kind === 'server' && code !== undefined) {
+    return RETRYABLE_ERRORS.includes(code);
+  }
+  return false;
+}
+
+function formatServerMessage(code: ErrorCode, requestId: string): string {
+  return `${code} (${requestId})`;
+}
+
+async function withTimeout<T>(task: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new GameClientError({ kind: 'timeout', message: '请求超时' }));
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([task, timeoutPromise]);
+  } catch (error) {
+    if (error instanceof GameClientError) throw error;
+    const message = error instanceof Error ? error.message : '网络请求失败';
+    throw new GameClientError({ kind: 'network', message, cause: error });
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function sendRequest<T>(
+  callGame: CallGame,
   request: GameRequest,
-  parseResult: (data: unknown) => T,
+  schema: ParseSchema<T>,
+  timeoutMs: number,
 ): Promise<T> {
-  const response = gameResponseSchema.parse(await call(request));
-  if (!response.ok) throw new GameRequestError(response.code, response.requestId);
-  return parseResult(response.data);
+  const raw = await withTimeout(callGame(request), timeoutMs);
+  const envelope = gameResponseSchema.safeParse(raw);
+  if (!envelope.success) {
+    throw new GameClientError({ kind: 'protocol', message: '服务端响应包结构不合法' });
+  }
+  if (!envelope.data.ok) {
+    const { code, requestId } = envelope.data;
+    throw new GameClientError({
+      kind: 'server',
+      code,
+      requestId,
+      message: formatServerMessage(code, requestId),
+    });
+  }
+
+  const parsed = schema.safeParse(envelope.data.data);
+  if (!parsed.success) {
+    throw new GameClientError({
+      kind: 'protocol',
+      requestId: envelope.data.requestId,
+      message: `响应数据校验失败：${request.action}`,
+    });
+  }
+  return parsed.data;
 }
 
-export function createGameClient(call: CallGame): GameClient {
+function buildEnterRequest(configVersion?: number): GameRequest {
+  if (configVersion === undefined) {
+    return { action: 'enter', protocolVersion: PROTOCOL_VERSION };
+  }
+  return { action: 'enter', protocolVersion: PROTOCOL_VERSION, configVersion };
+}
+
+function buildResumeRequest({
+  cityId,
+  sessionId,
+  forceTakeover,
+}: ResumeSessionParams): GameRequest {
+  if (sessionId === undefined) {
+    return { action: 'session.resume', protocolVersion: PROTOCOL_VERSION, cityId, forceTakeover };
+  }
   return {
-    ping: () =>
-      send(call, { action: 'ping', protocolVersion: PROTOCOL_VERSION }, (data) =>
-        pingResultSchema.parse(data),
+    action: 'session.resume',
+    protocolVersion: PROTOCOL_VERSION,
+    cityId,
+    sessionId,
+    forceTakeover,
+  };
+}
+
+export function createGameClient(options: GameClientOptions): GameClient {
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const { callGame, downloadTerrain, evictTerrainCache } = options;
+  const call = <T>(request: GameRequest, schema: ParseSchema<T>): Promise<T> =>
+    sendRequest(callGame, request, schema, timeoutMs);
+
+  return {
+    ping: () => call({ action: 'ping', protocolVersion: PROTOCOL_VERSION }, pingResultSchema),
+    enter: (configVersion) => call(buildEnterRequest(configVersion), enterResultSchema),
+    agreePrivacy: (version) =>
+      call(
+        { action: 'privacy.agree', protocolVersion: PROTOCOL_VERSION, version },
+        privacyAgreeResultSchema,
       ),
-    enter: () =>
-      send(call, { action: 'enter', protocolVersion: PROTOCOL_VERSION }, (data) =>
-        enterResultSchema.parse(data),
+    previewSlot: () =>
+      call({ action: 'slot.preview', protocolVersion: PROTOCOL_VERSION }, slotPreviewResultSchema),
+    selectSlot: (slotId) =>
+      call(
+        { action: 'slot.select', protocolVersion: PROTOCOL_VERSION, slotId },
+        slotSelectResultSchema,
       ),
+    createCity: (slotId, name) =>
+      call(
+        { action: 'city.create', protocolVersion: PROTOCOL_VERSION, slotId, name },
+        cityCreateResultSchema,
+      ),
+    resumeSession: (params) => call(buildResumeRequest(params), sessionResumeResultSchema),
+    downloadTerrain: (fileId, cacheKey) => {
+      if (!downloadTerrain) {
+        return Promise.reject(
+          new GameClientError({ kind: 'network', message: '客户端未配置地形下载通道' }),
+        );
+      }
+      return withTimeout(downloadTerrain(fileId, cacheKey), timeoutMs);
+    },
+    evictTerrainCache: (cacheKey) => {
+      evictTerrainCache?.(cacheKey);
+    },
   };
 }

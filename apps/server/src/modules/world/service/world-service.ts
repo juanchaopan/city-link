@@ -1,0 +1,472 @@
+import {
+  REQUIRED_PRIVACY_VERSION,
+  type SlotPreviewResult,
+  type SlotSelectResult,
+} from '@city-link/protocol';
+import { BALANCE_CONFIG_V1 } from '@city-link/sim';
+import { createCountry, DIRS, DX, DY } from '@city-link/terrain';
+import { AppError, type IdGenerator } from '../../shared';
+import type { TerrainService } from '../../terrain';
+import type {
+  CountryDoc,
+  RegionDoc,
+  SlotDoc,
+  WorldRepository,
+} from '../repository/world-repository';
+import { buildCountryBundle } from './world-country';
+import {
+  allocateNewOffer,
+  buildSlotPreviewResponse,
+  enforceHoldLimit,
+  evaluatePlayerOffers,
+  invalidateStaleOffers,
+  type NeighborCityLookup,
+  type ValidOfferEntry,
+} from './world-preview';
+
+export interface WorldPlayerContext {
+  id: string;
+  status: 'active' | 'restricted' | 'deleting';
+  privacy_version: number;
+  city_id: string | null;
+}
+
+export interface PreviewSlotInput {
+  player: WorldPlayerContext;
+  newPlayerPaused: boolean;
+  previousCityName: string | null;
+}
+
+export interface SelectSlotInput extends PreviewSlotInput {
+  slotId: string;
+}
+
+export interface SlotContext {
+  slot: SlotDoc;
+  region: RegionDoc;
+  country: CountryDoc;
+}
+
+export interface OpenRegionBatchResult {
+  completed: boolean;
+  generatedCount: number;
+  remainingCount: number;
+}
+
+export interface EnsureCountryResult {
+  country: CountryDoc;
+  firstRegionId: string;
+  needsOpenRegion: boolean;
+}
+
+export interface OnCityCreatedInput {
+  regionId: string;
+  slotId: string;
+  playerId: string;
+}
+
+export interface OnCityCreatedResult {
+  pregenerateRegionId: string | null;
+  prepareCountrySeq: number | null;
+}
+
+export interface WorldServiceDependencies {
+  repository: WorldRepository;
+  terrain: TerrainService;
+  generateId: IdGenerator;
+  now: () => number;
+  lookupNeighbors?: NeighborCityLookup;
+}
+
+export interface WorldService {
+  ensureInitialCountry(): Promise<EnsureCountryResult>;
+  prepareCountry(countrySeq: number): Promise<EnsureCountryResult>;
+  previewSlot(input: PreviewSlotInput): Promise<SlotPreviewResult>;
+  selectSlot(input: SelectSlotInput): Promise<SlotSelectResult>;
+  assertClaimableSlotOffer(playerId: string, slotId: string): Promise<string>;
+  invalidateSlotOffer(offerId: string): Promise<void>;
+  allocateReplacementSlot(playerId: string): Promise<ValidOfferEntry | null>;
+  runOpenRegionBatch(regionId: string, batchSize: number): Promise<OpenRegionBatchResult>;
+  onCityCreated(input: OnCityCreatedInput): Promise<OnCityCreatedResult>;
+  getSlotContext(slotId: string): Promise<SlotContext | null>;
+  getAdjacentSlots(slotId: string): Promise<SlotDoc[]>;
+}
+
+interface PreviewSelection {
+  current: ValidOfferEntry;
+  validOffers: ValidOfferEntry[];
+  previousSlotTaken: boolean;
+}
+
+const emptyNeighborLookup: NeighborCityLookup = () => Promise.resolve(new Map());
+
+function assertCanPreview(player: WorldPlayerContext, newPlayerPaused: boolean): void {
+  if (player.status !== 'active') {
+    throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
+  }
+  if (player.privacy_version !== REQUIRED_PRIVACY_VERSION) {
+    throw new AppError('BAD_REQUEST', '请先同意隐私保护指引');
+  }
+  if (player.city_id !== null) {
+    throw new AppError('SYNC_CONFLICT', '当前已有在用城市');
+  }
+  if (newPlayerPaused) {
+    throw new AppError('NEW_PLAYER_PAUSED', '新玩家暂缓进入');
+  }
+}
+
+async function ensureCountry(
+  repository: WorldRepository,
+  countrySeq: number,
+  nowMs: number,
+): Promise<EnsureCountryResult> {
+  const countryId = `c_${String(countrySeq)}`;
+  const firstRegionId = `${countryId}_1`;
+  const existing = await repository.findCountryById(countryId);
+  if (existing) {
+    const firstRegion = await repository.findRegionById(firstRegionId);
+    return {
+      country: existing,
+      firstRegionId,
+      needsOpenRegion: firstRegion?.state === 'generating',
+    };
+  }
+
+  const bundle = buildCountryBundle(countrySeq, nowMs);
+  const { created, country } = await repository.createCountryBundleIdempotent(bundle);
+  if (created) {
+    return { country, firstRegionId, needsOpenRegion: true };
+  }
+  const firstRegion = await repository.findRegionById(firstRegionId);
+  return {
+    country,
+    firstRegionId,
+    needsOpenRegion: firstRegion === null || firstRegion.state === 'generating',
+  };
+}
+
+async function allocateAndTrimOffers(
+  repository: WorldRepository,
+  generateId: IdGenerator,
+  input: {
+    playerId: string;
+    validOffers: readonly ValidOfferEntry[];
+    nowMs: number;
+    replacedTaken: boolean;
+  },
+): Promise<{ current: ValidOfferEntry; validOffers: ValidOfferEntry[] }> {
+  const excludeIds = new Set(input.validOffers.map((e) => e.slot.id));
+  const allocated = await allocateNewOffer({
+    repository,
+    generateId,
+    nowMs: input.nowMs,
+    playerId: input.playerId,
+    excludeSlotIds: excludeIds,
+    replacedTaken: input.replacedTaken,
+  });
+  const combined = await enforceHoldLimit(repository, input.playerId, [
+    allocated,
+    ...input.validOffers,
+  ]);
+  return { current: allocated, validOffers: combined };
+}
+
+async function resolvePreviewSelection(
+  repository: WorldRepository,
+  generateId: IdGenerator,
+  playerId: string,
+  nowMs: number,
+): Promise<PreviewSelection> {
+  const evaluation = await evaluatePlayerOffers(repository, playerId, nowMs);
+  await invalidateStaleOffers(repository, evaluation.staleOffers);
+
+  const existingLatest = evaluation.validOffers[0];
+  if (existingLatest && !evaluation.latestOfferWasStale) {
+    const wasReplaced = existingLatest.offer.replaced_taken;
+    if (wasReplaced) {
+      await repository.updateSlotOffer(existingLatest.offer.id, { replaced_taken: false });
+    }
+    const trimmed = await enforceHoldLimit(repository, playerId, evaluation.validOffers);
+    return {
+      current: existingLatest,
+      validOffers: trimmed,
+      previousSlotTaken: wasReplaced,
+    };
+  }
+
+  const allocated = await allocateAndTrimOffers(repository, generateId, {
+    playerId,
+    validOffers: evaluation.validOffers,
+    nowMs,
+    replacedTaken: false,
+  });
+  return {
+    ...allocated,
+    previousSlotTaken: evaluation.latestOfferWasStale,
+  };
+}
+
+async function resolveSelectTarget(
+  repository: WorldRepository,
+  generateId: IdGenerator,
+  input: { playerId: string; slotId: string; nowMs: number },
+): Promise<PreviewSelection> {
+  const { playerId, slotId, nowMs } = input;
+  const evaluation = await evaluatePlayerOffers(repository, playerId, nowMs);
+  await invalidateStaleOffers(repository, evaluation.staleOffers);
+
+  const matchedValid = evaluation.validOffers.find((entry) => entry.slot.id === slotId);
+  if (matchedValid) {
+    await repository.updateSlotOffer(matchedValid.offer.id, {
+      offered_at: nowMs,
+      replaced_taken: false,
+    });
+    const refreshed: ValidOfferEntry = {
+      offer: { ...matchedValid.offer, offered_at: nowMs, replaced_taken: false },
+      slot: matchedValid.slot,
+    };
+    const reordered = [
+      refreshed,
+      ...evaluation.validOffers.filter((entry) => entry.slot.id !== slotId),
+    ];
+    return { current: refreshed, validOffers: reordered, previousSlotTaken: false };
+  }
+
+  const wasPreviouslyOffered = evaluation.staleOffers.some((offer) => offer.slot_id === slotId);
+  if (!wasPreviouslyOffered) {
+    throw new AppError('NOT_FOUND', '目标留位不存在');
+  }
+
+  const allocated = await allocateAndTrimOffers(repository, generateId, {
+    playerId,
+    validOffers: evaluation.validOffers,
+    nowMs,
+    replacedTaken: false,
+  });
+  return { ...allocated, previousSlotTaken: true };
+}
+
+async function runPreviewAction(
+  deps: {
+    repository: WorldRepository;
+    lookupNeighbors: NeighborCityLookup;
+    now: () => number;
+  },
+  input: PreviewSlotInput,
+  select: (nowMs: number) => Promise<PreviewSelection>,
+): Promise<SlotPreviewResult> {
+  assertCanPreview(input.player, input.newPlayerPaused);
+  const nowMs = deps.now();
+  const selection = await select(nowMs);
+  return buildSlotPreviewResponse({
+    repository: deps.repository,
+    lookupNeighbors: deps.lookupNeighbors,
+    current: selection.current,
+    validOffers: selection.validOffers,
+    previousSlotTaken: selection.previousSlotTaken,
+    previousCityName: input.previousCityName,
+    nowMs,
+  });
+}
+
+async function generateBatchForRegion(
+  repository: WorldRepository,
+  terrain: TerrainService,
+  regionId: string,
+  batchSize: number,
+  nowMs: number,
+): Promise<OpenRegionBatchResult> {
+  const region = await repository.findRegionById(regionId);
+  if (region?.state !== 'generating') {
+    return { completed: true, generatedCount: 0, remainingCount: 0 };
+  }
+  const country = await repository.findCountryById(region.country_id);
+  if (!country) {
+    throw new Error(`地区 ${regionId} 对应的国家 ${region.country_id} 不存在`);
+  }
+
+  const slots = (await repository.listSlotsByRegion(regionId)).sort((a, b) => a.seq - b.seq);
+  const pending = slots.filter((slot) => !slot.terrain_ready);
+  const batch = pending.slice(0, Math.max(1, batchSize));
+
+  if (batch.length > 0) {
+    const layout = createCountry(country.seed);
+    for (const slot of batch) {
+      const countrySlot = layout.slots[slot.layout_slot_id];
+      if (!countrySlot) {
+        throw new Error(`位置 ${slot.id} 缺少对应骨架索引 ${String(slot.layout_slot_id)}`);
+      }
+      const stored = await terrain.generateAndStoreSlotTerrain({
+        countrySeq: country.seq,
+        slotId: slot.id,
+        countryLayout: layout,
+        countrySlot,
+      });
+      await repository.saveSlotTerrainSummary(slot.id, {
+        terrain_file_id: stored.terrainFileId,
+        terrain_version: stored.terrainVersion,
+        terrain_score: stored.terrainScore,
+        mineral_area: stored.mineralArea,
+        edge_buildable: stored.edgeBuildable,
+        has_mountain: stored.hasMountain,
+        has_forest: stored.hasForest,
+        has_navigable_river: stored.hasNavigableRiver,
+      });
+    }
+  }
+
+  const remainingCount = pending.length - batch.length;
+  if (remainingCount <= 0) {
+    await repository.markRegionOpen(regionId, nowMs);
+    return { completed: true, generatedCount: batch.length, remainingCount: 0 };
+  }
+  return { completed: false, generatedCount: batch.length, remainingCount };
+}
+
+async function findNextPregenerateTarget(
+  repository: WorldRepository,
+  currentRegion: RegionDoc,
+): Promise<OnCityCreatedResult> {
+  const regions = (await repository.listRegionsByCountry(currentRegion.country_id)).sort(
+    (a, b) => a.seq - b.seq,
+  );
+  const lastRegion = regions[regions.length - 1];
+  if (!lastRegion) {
+    return { pregenerateRegionId: null, prepareCountrySeq: null };
+  }
+
+  if (currentRegion.seq >= lastRegion.seq) {
+    return { pregenerateRegionId: null, prepareCountrySeq: currentRegion.country_seq + 1 };
+  }
+
+  const nextRegion = regions.find((region) => region.seq === currentRegion.seq + 1);
+  if (nextRegion?.state === 'generating') {
+    return { pregenerateRegionId: nextRegion.id, prepareCountrySeq: null };
+  }
+  return { pregenerateRegionId: null, prepareCountrySeq: null };
+}
+
+async function runAllocateReplacement(
+  repository: WorldRepository,
+  generateId: IdGenerator,
+  playerId: string,
+  nowMs: number,
+): Promise<ValidOfferEntry | null> {
+  const evaluation = await evaluatePlayerOffers(repository, playerId, nowMs);
+  await invalidateStaleOffers(repository, evaluation.staleOffers);
+  try {
+    const allocated = await allocateAndTrimOffers(repository, generateId, {
+      playerId,
+      validOffers: evaluation.validOffers,
+      nowMs,
+      replacedTaken: true,
+    });
+    return allocated.current;
+  } catch (error) {
+    if (error instanceof AppError && error.code === 'WORLD_PREPARING') {
+      return null;
+    }
+    throw error;
+  }
+}
+
+async function assertOfferClaimable(
+  repository: WorldRepository,
+  playerId: string,
+  slotId: string,
+): Promise<string> {
+  const offers = await repository.listPlayerSlotOffers(playerId);
+  const matched = offers
+    .filter((offer) => offer.slot_id === slotId && !offer.chosen && !offer.invalidated)
+    .sort((a, b) => b.offered_at - a.offered_at)[0];
+  if (!matched) {
+    throw new AppError('NOT_FOUND', '目标位置未分配给当前玩家或留位已失效');
+  }
+  return matched.id;
+}
+
+async function handleCityCreated(
+  repository: WorldRepository,
+  input: OnCityCreatedInput,
+): Promise<OnCityCreatedResult> {
+  const [updatedRegion, offers] = await Promise.all([
+    repository.incrementRegionCityCount(input.regionId),
+    repository.listPlayerSlotOffers(input.playerId),
+  ]);
+  const toMarkChosen = offers.filter((offer) => offer.slot_id === input.slotId && !offer.chosen);
+  await Promise.all(
+    toMarkChosen.map((offer) => repository.updateSlotOffer(offer.id, { chosen: true })),
+  );
+  if (!updatedRegion) return { pregenerateRegionId: null, prepareCountrySeq: null };
+
+  const remainingFree = await repository.countRegionFreeSlots(input.regionId);
+  if (remainingFree > BALANCE_CONFIG_V1.map.terrain.regionPregenerateRemainingSlots) {
+    return { pregenerateRegionId: null, prepareCountrySeq: null };
+  }
+  return findNextPregenerateTarget(repository, updatedRegion);
+}
+
+async function loadSlotContext(
+  repository: WorldRepository,
+  slotId: string,
+): Promise<SlotContext | null> {
+  const slot = await repository.findSlotById(slotId);
+  if (!slot) return null;
+  const [region, country] = await Promise.all([
+    repository.findRegionById(slot.region_id),
+    repository.findCountryById(slot.country_id),
+  ]);
+  if (!region || !country) return null;
+  return { slot, region, country };
+}
+
+/** 世界模块服务：国家与地区冷启动、位置分配与留位、边界旧线头预览、分段开地区与预生成。 */
+export function createWorldService({
+  repository,
+  terrain,
+  generateId,
+  now,
+  lookupNeighbors = emptyNeighborLookup,
+}: WorldServiceDependencies): WorldService {
+  const previewDeps = { repository, lookupNeighbors, now };
+
+  return {
+    ensureInitialCountry: () => ensureCountry(repository, 1, now()),
+    prepareCountry: (countrySeq) => ensureCountry(repository, countrySeq, now()),
+
+    previewSlot: (input) =>
+      runPreviewAction(previewDeps, input, (nowMs) =>
+        resolvePreviewSelection(repository, generateId, input.player.id, nowMs),
+      ),
+
+    selectSlot: (input) =>
+      runPreviewAction(previewDeps, input, (nowMs) =>
+        resolveSelectTarget(repository, generateId, {
+          playerId: input.player.id,
+          slotId: input.slotId,
+          nowMs,
+        }),
+      ),
+
+    assertClaimableSlotOffer: (playerId, slotId) =>
+      assertOfferClaimable(repository, playerId, slotId),
+
+    invalidateSlotOffer: (offerId) => repository.updateSlotOffer(offerId, { invalidated: true }),
+
+    allocateReplacementSlot: (playerId) =>
+      runAllocateReplacement(repository, generateId, playerId, now()),
+
+    runOpenRegionBatch: (regionId, batchSize) =>
+      generateBatchForRegion(repository, terrain, regionId, batchSize, now()),
+
+    onCityCreated: (input) => handleCityCreated(repository, input),
+    getSlotContext: (slotId) => loadSlotContext(repository, slotId),
+
+    async getAdjacentSlots(slotId) {
+      const slot = await repository.findSlotById(slotId);
+      if (!slot) return [];
+      const coords = DIRS.map((dir) => ({ gx: slot.gx + DX[dir], gy: slot.gy + DY[dir] }));
+      return repository.findSlotsByCountryCoords(slot.country_id, coords);
+    },
+  };
+}

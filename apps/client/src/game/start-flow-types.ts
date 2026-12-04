@@ -1,0 +1,285 @@
+import {
+  type ActiveCityBootstrap,
+  activeCityBootstrapSchema,
+  type CityNameValidationResult,
+  type EndedCitySummary,
+  MAX_CITY_NAME_LENGTH,
+  type RecentOfferSummary,
+  type RegionMiniMap,
+  type SlotPreviewItem,
+  validateCityName,
+} from '@city-link/protocol';
+import type { TerrainData } from '@city-link/terrain/codec';
+import type { GameClientError } from '../net/game-client';
+
+export const DAY_MS = 86_400_000;
+export const PRIVACY_VERSION_STORAGE_KEY = 'city-link:privacy-version';
+export const LOCAL_CITY_STORAGE_KEY = 'city-link:local-city';
+
+/** 游戏状态机所需的轻量键值存储契约（与平台层结构兼容，避免 game 反向依赖 platform）。 */
+export interface StartFlowStorage {
+  get(key: string): string | null;
+  set(key: string, value: string): void;
+  remove(key: string): void;
+}
+
+/** 微信隐私授权事件句柄（与平台层结构兼容，避免 game 反向依赖 platform）。 */
+export interface PrivacyAuthorizationHandle {
+  notifyExposed?(): void;
+  resolve(agreed: boolean): void;
+}
+
+export type PrivacyAuthorizationInput = ((agreed: boolean) => void) | PrivacyAuthorizationHandle;
+
+export interface LocalCityCache {
+  readonly playerId: string;
+  readonly city: ActiveCityBootstrap;
+  readonly money: number;
+  readonly savedAt: number;
+}
+
+export type LoadingReason =
+  | 'connecting'
+  | 'restoring'
+  | 'offline_no_save'
+  | 'world_preparing'
+  | 'privacy_declined'
+  | 'client_outdated'
+  | 'config_outdated'
+  | 'new_player_paused'
+  | 'account_restricted'
+  | 'error';
+
+export type PrivacyDocumentKind = 'privacy' | 'terms';
+export type TerrainLoadStatus = 'loading' | 'ready' | 'error';
+
+export interface LoadingScreenState {
+  readonly screen: 'loading';
+  readonly progress: number;
+  readonly reason: LoadingReason;
+  readonly message: string;
+  readonly actionLabel: string | null;
+  readonly canRetry: boolean;
+  readonly canReopenPrivacy: boolean;
+}
+
+export interface PrivacyScreenState {
+  readonly screen: 'privacy';
+  readonly requiredVersion: number;
+  readonly submitting: boolean;
+  readonly errorText: string | null;
+  readonly activeDocument: PrivacyDocumentKind | null;
+}
+
+export interface PreviewScreenState {
+  readonly screen: 'preview';
+  readonly current: SlotPreviewItem;
+  readonly recentOffers: readonly RecentOfferSummary[];
+  readonly regionMini: RegionMiniMap;
+  readonly previousSlotTaken: boolean;
+  readonly previousCityName: string | null;
+  readonly terrainStatus: TerrainLoadStatus;
+  readonly terrain: TerrainData | null;
+  readonly terrainError: string | null;
+  readonly selectError: string | null;
+  readonly selectingSlotId: string | null;
+  readonly canReturnToEnded: boolean;
+  readonly holdRemainingSec: number;
+  readonly serverTimeOffsetMs: number;
+}
+
+export interface NamingScreenState {
+  readonly screen: 'naming';
+  readonly slotId: string;
+  readonly regionName: string;
+  readonly countryName: string;
+  readonly inputText: string;
+  readonly graphemeCount: number;
+  readonly maxLength: number;
+  readonly validation: CityNameValidationResult;
+  readonly canSubmit: boolean;
+  readonly submitting: boolean;
+  readonly errorText: string | null;
+}
+
+export interface CityScreenState {
+  readonly screen: 'city';
+  readonly city: ActiveCityBootstrap;
+  readonly sessionId: string | null;
+  readonly terrainStatus: TerrainLoadStatus;
+  readonly terrain: TerrainData | null;
+  readonly terrainError: string | null;
+  readonly money: number;
+  readonly usedDefaultName: boolean;
+  readonly offline: boolean;
+  readonly serverTimeOffsetMs: number;
+  readonly protectionDaysLeft: number;
+}
+
+export interface SessionConflictScreenState {
+  readonly screen: 'session_conflict';
+  readonly cityId: string;
+  readonly cityName: string;
+  readonly takingOver: boolean;
+  readonly errorText: string | null;
+}
+
+export interface CityEndedScreenState {
+  readonly screen: 'city_ended';
+  readonly endedCity: EndedCitySummary;
+  readonly loadingNewCity: boolean;
+  readonly errorText: string | null;
+}
+
+export type StartFlowState =
+  | LoadingScreenState
+  | PrivacyScreenState
+  | PreviewScreenState
+  | NamingScreenState
+  | CityScreenState
+  | SessionConflictScreenState
+  | CityEndedScreenState;
+
+/** 计算新手保护期剩余天数（向上取整，最低为 0；新建城为 3）。 */
+export function computeProtectionDaysLeft(protectedUntil: number, serverNow: number): number {
+  return Math.max(0, Math.ceil((protectedUntil - serverNow) / DAY_MS));
+}
+
+/** 计算城市当前可用资金（整数分）：底账资金加上尚未核销的入账记录（新建城含开局资金 3,500,000 分）。 */
+export function computeCityMoney(
+  city: Pick<ActiveCityBootstrap, 'money' | 'pendingCredits'>,
+): number {
+  let total = city.money;
+  for (const credit of city.pendingCredits) {
+    total += credit.amount;
+  }
+  return total;
+}
+
+/** 计算开局留位剩余秒数（向上取整，最低为 0）。 */
+export function computeHoldRemainingSec(heldUntil: number, serverNow: number): number {
+  return Math.max(0, Math.ceil((heldUntil - serverNow) / 1_000));
+}
+
+/** 构造加载页状态。 */
+export function makeLoadingState(
+  reason: LoadingReason,
+  progress: number,
+  message: string,
+  actionLabel: string | null = null,
+): LoadingScreenState {
+  return {
+    screen: 'loading',
+    progress,
+    reason,
+    message,
+    actionLabel,
+    canRetry:
+      reason === 'offline_no_save' ||
+      reason === 'world_preparing' ||
+      reason === 'new_player_paused' ||
+      reason === 'error',
+    canReopenPrivacy: reason === 'privacy_declined',
+  };
+}
+
+/** 构造 A2 取名页状态，实时应用共享字素校验规则。 */
+export function buildNamingState(params: {
+  slotId: string;
+  regionName: string;
+  countryName: string;
+  inputText: string;
+  submitting?: boolean;
+  errorText?: string | null;
+}): NamingScreenState {
+  const validation = validateCityName(params.inputText);
+  const submitting = params.submitting ?? false;
+  let errorText = params.errorText ?? null;
+  if (errorText === null && !validation.ok) {
+    if (validation.reason === 'too_long') {
+      errorText = `最多 ${String(MAX_CITY_NAME_LENGTH)} 个字`;
+    } else if (validation.reason === 'control_char') {
+      errorText = '名称包含不支持的字符';
+    }
+  }
+  return {
+    screen: 'naming',
+    slotId: params.slotId,
+    regionName: params.regionName,
+    countryName: params.countryName,
+    inputText: params.inputText,
+    graphemeCount: validation.length,
+    maxLength: MAX_CITY_NAME_LENGTH,
+    validation,
+    canSubmit: validation.ok && !submitting,
+    submitting,
+    errorText,
+  };
+}
+
+export function readStoredPrivacyVersion(storage: StartFlowStorage): number {
+  const raw = storage.get(PRIVACY_VERSION_STORAGE_KEY);
+  if (!raw) return 0;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
+export function writeStoredPrivacyVersion(storage: StartFlowStorage, version: number): void {
+  storage.set(PRIVACY_VERSION_STORAGE_KEY, String(version));
+}
+
+export function readLocalCityCache(storage: StartFlowStorage): LocalCityCache | null {
+  const raw = storage.get(LOCAL_CITY_STORAGE_KEY);
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null) return null;
+    const record = parsed as Record<string, unknown>;
+    const cityParsed = activeCityBootstrapSchema.safeParse(record.city);
+    if (
+      !cityParsed.success ||
+      typeof record.playerId !== 'string' ||
+      typeof record.money !== 'number' ||
+      typeof record.savedAt !== 'number'
+    ) {
+      return null;
+    }
+    return {
+      playerId: record.playerId,
+      city: cityParsed.data,
+      money: record.money,
+      savedAt: record.savedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeLocalCityCache(storage: StartFlowStorage, cache: LocalCityCache): void {
+  storage.set(LOCAL_CITY_STORAGE_KEY, JSON.stringify(cache));
+}
+
+export function clearLocalCityCache(storage: StartFlowStorage): void {
+  storage.remove(LOCAL_CITY_STORAGE_KEY);
+}
+
+/** 将请求错误映射为 L1 加载页展示态。 */
+export function mapErrorToLoadingState(error: GameClientError): LoadingScreenState {
+  if (error.kind === 'network' || error.kind === 'timeout') {
+    return makeLoadingState('offline_no_save', 0, '连不上服务器，需要联网才能生成城市', '重试');
+  }
+  switch (error.code) {
+    case 'WORLD_PREPARING':
+      return makeLoadingState('world_preparing', 0, '新地区正在规划中，请稍后重试', '重试');
+    case 'CLIENT_OUTDATED':
+      return makeLoadingState('client_outdated', 0, '版本过旧，请重启更新后再进入');
+    case 'CONFIG_OUTDATED':
+      return makeLoadingState('config_outdated', 0, '游戏配置已更新，请重启后再进入');
+    case 'NEW_PLAYER_PAUSED':
+      return makeLoadingState('new_player_paused', 0, '新玩家暂缓进入，请稍后再试', '重试');
+    case 'ACCOUNT_RESTRICTED':
+      return makeLoadingState('account_restricted', 0, '当前账号状态受限，无法进入游戏');
+    default:
+      return makeLoadingState('error', 0, '连接服务器失败，请稍后重试', '重试');
+  }
+}

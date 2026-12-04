@@ -1,86 +1,197 @@
-import { LayoutContainer } from '@pixi/layout/components';
-import type { ConnectionState } from '../game/connection';
+import { createMemoryServer } from '@city-link/server/memory';
+import type { TerrainData } from '@city-link/terrain/codec';
+import { Container, Graphics } from 'pixi.js';
+import { createStore } from '../game/store';
 import { createWebPlatform } from '../platform/web';
 import { createStage } from '../render/stage';
-import { createBootInfo } from '../ui/boot-info';
-import { createStatusPill } from '../ui/status-pill';
+import { createRegionMiniMap, createTerrainSprite } from '../render/terrain-preview';
+import { decodeTerrainBytes, FULL_TERRAIN_RASTER_SIZE } from '../render/terrain-raster';
+import {
+  createActionButton,
+  createFeaturePill,
+  createNavyBackdrop,
+  createProgressBar,
+} from '../ui/components';
+import { createRootView } from '../ui/root-view';
+import type { StartFlowUiActions, UiLayoutMetrics } from '../ui/screens/types';
 import { createText } from '../ui/text';
 import { tokens } from '../ui/tokens';
+import {
+  buildGalleryState,
+  buildSampleRegionMini,
+  GALLERY_FIXED_TIME,
+  type GalleryScreenId,
+} from './fixtures';
 
-// 效果页：用固定内容展示视觉规范和界面组件，供人工查看和截图回归。
-const CONNECTION_STATES: ConnectionState[] = ['connecting', 'online', 'offline', 'outdated'];
-const SAMPLE_BOOT_INFO = {
-  playerId: '550e8400-e29b-41d4-a716-446655440000',
-  serverTime: Date.UTC(2026, 10, 1, 4, 0, 0),
+const VALID_SCREENS = new Set<GalleryScreenId>([
+  'L1',
+  'L1-offline',
+  'L2',
+  'L2-declined',
+  'A1',
+  'A1b',
+  'A2',
+  'A2-error',
+  'N1',
+  'city',
+]);
+
+const SWATCH_COLORS: readonly number[] = [
+  tokens.color.navy,
+  tokens.color.navySurface,
+  tokens.color.skyTop,
+  tokens.color.gold,
+  tokens.color.parchment,
+  tokens.color.brown,
+  tokens.color.green,
+  tokens.color.cyan,
+  tokens.color.danger,
+  tokens.color.amberBg,
+];
+
+const NOOP_ACTIONS: StartFlowUiActions = {
+  onRetry: () => undefined,
+  onReopenPrivacy: () => undefined,
+  onAgreePrivacy: () => undefined,
+  onDeclinePrivacy: () => undefined,
+  onOpenDocument: () => undefined,
+  onCloseDocument: () => undefined,
+  onSelectOffer: () => undefined,
+  onConfirmSlot: () => undefined,
+  onRetryTerrain: () => undefined,
+  onReturnToEndedCity: () => undefined,
+  onRequestNameInput: () => undefined,
+  onRollRandomName: () => undefined,
+  onBackToPreview: () => undefined,
+  onSubmitName: () => undefined,
+  onTakeoverHere: () => undefined,
+  onStartNewCity: () => undefined,
 };
-const SWATCH_SIZE = 40;
 
-const { color, fontSize, space, radius } = tokens;
-
-function section(title: string): LayoutContainer {
-  const view = new LayoutContainer({
-    layout: { flexDirection: 'column', alignItems: 'flex-start', gap: space.s },
-  });
-  view.addChild(createText(title, { fill: color.textSecondary, fontSize: fontSize.caption }));
-  return view;
+function parseScreenParam(): GalleryScreenId | null {
+  const param = new URLSearchParams(window.location.search).get('screen');
+  if (!param) return null;
+  return VALID_SCREENS.has(param as GalleryScreenId) ? (param as GalleryScreenId) : null;
 }
 
-function swatch(value: number): LayoutContainer {
-  return new LayoutContainer({
-    layout: {
-      width: SWATCH_SIZE,
-      height: SWATCH_SIZE,
-      borderRadius: radius.s,
-      borderWidth: 1,
-      borderColor: color.textSecondary,
-      backgroundColor: value,
-    },
-  });
+async function loadShowcaseTerrain(): Promise<TerrainData> {
+  const server = createMemoryServer({ now: () => GALLERY_FIXED_TIME });
+  const bytes = await server.readTerrainFile('memory://terrain/c1/v1/c_1_1_1.bin.gz');
+  if (!bytes) throw new Error('效果页无法加载示例地形');
+  return decodeTerrainBytes(bytes);
 }
 
-function colorSection(): LayoutContainer {
-  const view = section('颜色');
-  const row = new LayoutContainer({
-    layout: { flexDirection: 'row', flexWrap: 'wrap', gap: space.s },
-  });
-  for (const value of Object.values(color)) row.addChild(swatch(value));
-  view.addChild(row);
-  return view;
+function addSectionTitle(parent: Container, text: string, y: number): void {
+  const label = createText(
+    text,
+    { fill: tokens.color.goldLight, fontSize: tokens.fontSize.caption, fontWeight: 'bold' },
+    false,
+  );
+  label.position.set(16, y);
+  parent.addChild(label);
 }
 
-function typeSection(): LayoutContainer {
-  const view = section('字号');
-  for (const [name, size] of Object.entries(fontSize)) {
-    view.addChild(createText(`${name} 城市规划`, { fill: color.textPrimary, fontSize: size }));
+function addButtonAndPillShowcase(page: Container, width: number): void {
+  addSectionTitle(page, '标准按钮与胶囊', 172);
+  const btnW = Math.floor((width - 44) / 2);
+  const buttons = [
+    createActionButton({ label: '就这里', variant: 'green', width: btnW, height: 44 }),
+    createActionButton({ label: '再看一次', variant: 'cyan', width: btnW, height: 44 }),
+    createActionButton({
+      label: '换一个（暂未开放）',
+      variant: 'gray',
+      width: btnW,
+      disabled: true,
+    }),
+    createActionButton({ label: '开始建设', variant: 'green', width: btnW, loading: true }),
+  ];
+  buttons.forEach((btn, idx) => {
+    btn.position.set(16 + (idx % 2) * (btnW + 12), 198 + Math.floor(idx / 2) * 54);
+    page.addChild(btn);
+  });
+
+  let pillX = 16;
+  for (const text of ['内陆', '温和', '有山 · 有森林', '能通航的河']) {
+    const pill = createFeaturePill(text);
+    pill.position.set(pillX, 314);
+    page.addChild(pill);
+    pillX += Math.ceil(pill.width) + 6;
   }
-  return view;
+
+  const bar = createProgressBar(width - 32, 16, 0.68);
+  bar.position.set(16, 358);
+  page.addChild(bar);
 }
 
-function statusSection(): LayoutContainer {
-  const view = section('连接状态');
-  for (const state of CONNECTION_STATES) view.addChild(createStatusPill(state).view);
-  return view;
-}
+function buildOverviewPage(metrics: UiLayoutMetrics, terrain: TerrainData): Container {
+  const page = new Container();
+  page.addChild(createNavyBackdrop(metrics.width, metrics.height));
 
-function bootInfoSection(maxWidth: number): LayoutContainer {
-  const view = section('启动信息');
-  view.addChild(createBootInfo(SAMPLE_BOOT_INFO, maxWidth).view);
-  return view;
+  const heading = createText(
+    '城市首席规划师 · 视觉与组件总览',
+    { fill: tokens.color.goldBright, fontSize: tokens.fontSize.title, fontWeight: 'bold' },
+    false,
+  );
+  heading.position.set(16, 18);
+  page.addChild(heading);
+
+  addSectionTitle(page, '核心色板', 54);
+  SWATCH_COLORS.forEach((value, idx) => {
+    const col = idx % 5;
+    const row = Math.floor(idx / 5);
+    page.addChild(
+      new Graphics()
+        .roundRect(16 + col * 72, 78 + row * 40, 62, 30, 8)
+        .fill(value)
+        .stroke({ color: tokens.color.gold, width: 1.5 }),
+    );
+  });
+
+  addButtonAndPillShowcase(page, metrics.width);
+
+  addSectionTitle(page, '256×256 等距地形与 4×4 地区缩略图', 392);
+  const terrainHandle = createTerrainSprite(terrain, FULL_TERRAIN_RASTER_SIZE);
+  const scale = Math.min((metrics.width - 150) / FULL_TERRAIN_RASTER_SIZE.width, 0.56);
+  terrainHandle.view.scale.set(scale);
+  terrainHandle.view.position.set(14, 424);
+  page.addChild(terrainHandle.view);
+
+  const mini = createRegionMiniMap(buildSampleRegionMini(1, 1));
+  mini.position.set(metrics.width - 128, 434);
+  page.addChild(mini);
+
+  const hint = createText(
+    '单屏预览：?screen=L1 | L1-offline | L2 | L2-declined | A1 | A1b | A2 | A2-error | N1 | city',
+    {
+      fill: tokens.color.textSecondary,
+      fontSize: tokens.fontSize.xs,
+      wordWrap: true,
+      wordWrapWidth: metrics.width - 32,
+    },
+    false,
+  );
+  hint.position.set(16, 620);
+  page.addChild(hint);
+  return page;
 }
 
 const canvas = document.querySelector<HTMLCanvasElement>('#game');
 if (!canvas) throw new Error('页面里没有 #game 画布');
 
 const platform = createWebPlatform(canvas, () => Promise.reject(new Error('效果页不访问服务端')));
-const app = await createStage(platform, color.background);
+const app = await createStage(platform, tokens.color.navy);
 const { width, height } = platform.viewport();
+const metrics: UiLayoutMetrics = { width, height, ...platform.safeInsets() };
+const terrain = await loadShowcaseTerrain();
+const screenParam = parseScreenParam();
 
-const maxSectionWidth = Math.max(0, width - space.l * 2);
-const page = new LayoutContainer({
-  layout: { width, height, padding: space.l, flexDirection: 'column', gap: space.xl },
-});
-page.addChild(colorSection(), typeSection(), statusSection(), bootInfoSection(maxSectionWidth));
-app.stage.addChild(page);
+if (screenParam) {
+  const store = createStore(buildGalleryState(screenParam, terrain));
+  const root = createRootView(metrics, store, NOOP_ACTIONS);
+  app.stage.addChild(root.view);
+} else {
+  app.stage.addChild(buildOverviewPage(metrics, terrain));
+}
 
 app.ticker.addOnce(() => {
   document.documentElement.dataset.ready = 'true';
