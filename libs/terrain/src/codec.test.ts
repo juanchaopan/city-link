@@ -17,7 +17,9 @@ import {
   MIN_BUILDABLE_RATIO_BPS,
   MIN_SHARED_EDGE_BUILDABLE_SPAN,
   NAVIGABLE_RIVER_WIDTH,
+  REGION_GRID_SIZE,
   SLOPE_RUN_TILES,
+  SLOTS_PER_REGION,
   TERRAIN_FORMAT_VERSION,
   TERRAIN_HEADER_BYTES,
   TERRAIN_VERSION,
@@ -110,6 +112,8 @@ describe('地形常量与编解码辅助', () => {
     expect(MAP_SIZE).toBe(256);
     expect(HEIGHT_LEVELS).toBe(5);
     expect(CHUNK_SIZE).toBe(16);
+    expect(REGION_GRID_SIZE).toBe(4);
+    expect(SLOTS_PER_REGION).toBe(16);
     expect(SLOPE_RUN_TILES).toBe(1);
     expect(NAVIGABLE_RIVER_WIDTH).toBe(5);
     expect(MAX_BRIDGE_SPAN).toBe(8);

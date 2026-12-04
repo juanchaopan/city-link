@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   buildFallbackCityName,
   countGraphemes,
+  MAX_CITY_NAME_CODE_UNITS,
   MAX_CITY_NAME_LENGTH,
+  MAX_GRAPHEME_CODE_POINTS,
   pickDefaultAvatarId,
   RANDOM_CITY_NAMES,
   splitGraphemes,
@@ -110,6 +112,71 @@ describe('城市名校验', () => {
       ok: false,
       reason: 'control_char',
       length: 4,
+    });
+  });
+
+  it('放行合法 ZWJ 家庭表情，拒绝 Zalgo 组合符洪水、超长 ZWJ 链与超长码元输入', () => {
+    expect(MAX_CITY_NAME_CODE_UNITS).toBe(96);
+    expect(MAX_GRAPHEME_CODE_POINTS).toBe(16);
+
+    expect(validateCityName('👨‍👩‍👧‍👦')).toEqual({
+      ok: true,
+      normalized: '👨‍👩‍👧‍👦',
+      length: 1,
+    });
+
+    // 刚好达到单字素簇 16 码点上限时仍可通过，超过 16 码点即按 too_long 拒绝
+    const exactClusterLimit = `a${'\u0301'.repeat(MAX_GRAPHEME_CODE_POINTS - 1)}`;
+    expect(validateCityName(exactClusterLimit)).toEqual({
+      ok: true,
+      normalized: exactClusterLimit,
+      length: 1,
+    });
+
+    const zalgoShort = `a${'\u0301'.repeat(MAX_GRAPHEME_CODE_POINTS)}`;
+    expect(zalgoShort.length).toBeLessThanOrEqual(MAX_CITY_NAME_CODE_UNITS);
+    expect(validateCityName(zalgoShort)).toEqual({
+      ok: false,
+      reason: 'too_long',
+      length: MAX_CITY_NAME_LENGTH + 1,
+    });
+    expect(splitGraphemes(zalgoShort).length).toBeGreaterThan(1);
+
+    const zalgoFlood = `a${'\u0301'.repeat(2000)}`;
+    expect(validateCityName(zalgoFlood)).toEqual({
+      ok: false,
+      reason: 'too_long',
+      length: MAX_CITY_NAME_LENGTH + 1,
+    });
+
+    // 短 ZWJ 链（UTF-16 长度 <= 96，但单簇 17 码点 > 16）与超长 ZWJ 链均被拒绝
+    const zwjShortOver = `😀${'\u200d😀'.repeat(8)}`;
+    expect(zwjShortOver.length).toBeLessThanOrEqual(MAX_CITY_NAME_CODE_UNITS);
+    expect(validateCityName(zwjShortOver)).toEqual({
+      ok: false,
+      reason: 'too_long',
+      length: MAX_CITY_NAME_LENGTH + 1,
+    });
+
+    const zwjFlood = `😀${'\u200d😀'.repeat(800)}`;
+    expect(validateCityName(zwjFlood)).toEqual({
+      ok: false,
+      reason: 'too_long',
+      length: MAX_CITY_NAME_LENGTH + 1,
+    });
+
+    // 超过 12 个字素时提前终止扫描（返回 13 而非完整长度）
+    expect(validateCityName('一'.repeat(20))).toEqual({
+      ok: false,
+      reason: 'too_long',
+      length: MAX_CITY_NAME_LENGTH + 1,
+    });
+
+    // 超过总 UTF-16 码元上限直接拒绝
+    expect(validateCityName('一'.repeat(MAX_CITY_NAME_CODE_UNITS + 1))).toEqual({
+      ok: false,
+      reason: 'too_long',
+      length: MAX_CITY_NAME_LENGTH + 1,
     });
   });
 });

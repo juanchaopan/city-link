@@ -6,6 +6,8 @@ import {
   errorCodeSchema,
   gameRequestSchema,
   gameResponseSchema,
+  MAX_CITY_NAME_CODE_UNITS,
+  MAX_GRAPHEME_CODE_POINTS,
   MIN_PROTOCOL_VERSION,
   pingResultSchema,
   privacyAgreeResultSchema,
@@ -254,10 +256,60 @@ describe('游戏协议 v3', () => {
         forceTakeover: false,
       },
       { action: 'session.resume', protocolVersion: PROTOCOL_VERSION, cityId: 'p_1_1' },
+      {
+        action: 'slot.select',
+        protocolVersion: PROTOCOL_VERSION,
+        slotId: 's'.repeat(129),
+      },
+      {
+        action: 'city.create',
+        protocolVersion: PROTOCOL_VERSION,
+        slotId: 's'.repeat(129),
+        name: '青川',
+      },
+      {
+        action: 'city.create',
+        protocolVersion: PROTOCOL_VERSION,
+        slotId: 'c_1_1_1',
+        name: 'a'.repeat(129),
+      },
+      {
+        action: 'session.resume',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId: 'c'.repeat(129),
+        forceTakeover: false,
+      },
+      {
+        action: 'session.resume',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId: 'p_1_1',
+        sessionId: 'x'.repeat(129),
+        forceTakeover: false,
+      },
     ];
 
     for (const request of invalidRequests) {
       expect(gameRequestSchema.safeParse(request).success).toBe(false);
+    }
+
+    const boundaryRequests = [
+      { action: 'slot.select', protocolVersion: PROTOCOL_VERSION, slotId: 's'.repeat(128) },
+      {
+        action: 'city.create',
+        protocolVersion: PROTOCOL_VERSION,
+        slotId: 's'.repeat(128),
+        name: 'a'.repeat(128),
+      },
+      {
+        action: 'session.resume',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId: 'c'.repeat(128),
+        sessionId: 'x'.repeat(128),
+        forceTakeover: false,
+      },
+    ];
+    for (const request of boundaryRequests) {
+      expect(gameRequestSchema.safeParse(request).success).toBe(true);
     }
   });
 
@@ -363,6 +415,8 @@ describe('游戏协议 v3', () => {
     expect(gameResponseSchema.safeParse({ ok: false, requestId: 'c' }).success).toBe(false);
 
     expect(validateCityName('青川市').ok).toBe(true);
+    expect(MAX_CITY_NAME_CODE_UNITS).toBe(96);
+    expect(MAX_GRAPHEME_CODE_POINTS).toBe(16);
     expect(SYSTEM_AVATARS).toHaveLength(12);
     expect(RANDOM_CITY_NAMES).toHaveLength(32);
   });

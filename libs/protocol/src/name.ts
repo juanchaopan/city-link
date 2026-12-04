@@ -1,6 +1,12 @@
 /** 城市名最大字素数。 */
 export const MAX_CITY_NAME_LENGTH = 12;
 
+/** 城市名裁剪后允许的最大 UTF-16 码元数，防止超长输入造成 O(N) 内存放大。 */
+export const MAX_CITY_NAME_CODE_UNITS = 96;
+
+/** 单个字素簇允许的最大 Unicode 码点数，防止 Zalgo 与超长 ZWJ 链折叠绕过长度限制。 */
+export const MAX_GRAPHEME_CODE_POINTS = 16;
+
 /** 降级默认名中保留的昵称前缀最大字素数（加上“的城市”共 12 字）。 */
 const FALLBACK_NICKNAME_MAX_GRAPHEMES = 9;
 
@@ -150,44 +156,84 @@ function hasAsciiControl(text: string): boolean {
   return false;
 }
 
-function consumeExtends(chars: readonly string[], start: number): number {
+interface ClusterScanResult {
+  readonly end: number;
+  readonly exceededLimit: boolean;
+}
+
+function consumeExtends(chars: readonly string[], start: number, limit: number): number {
   let cursor = start;
-  while (cursor < chars.length && isExtend(codePointAtIndex(chars, cursor))) {
+  while (cursor < limit && isExtend(codePointAtIndex(chars, cursor))) {
     cursor += 1;
   }
   return cursor;
 }
 
-function consumeCluster(chars: readonly string[], start: number): number {
-  const first = codePointAtIndex(chars, start);
-  let cursor = start + 1;
+function hasTrailingExtend(chars: readonly string[], cursor: number, limit: number): boolean {
+  return cursor === limit && isExtend(codePointAtIndex(chars, cursor));
+}
 
-  if (first === CR_CODE_POINT && codePointAtIndex(chars, cursor) === LF_CODE_POINT) {
-    return cursor + 1;
+function consumeRegionalIndicator(
+  chars: readonly string[],
+  start: number,
+  limit: number,
+): ClusterScanResult {
+  let cursor = start;
+  if (cursor < limit && isRegionalIndicator(codePointAtIndex(chars, cursor))) {
+    cursor += 1;
   }
+  cursor = consumeExtends(chars, cursor, limit);
+  return { end: cursor, exceededLimit: hasTrailingExtend(chars, cursor, limit) };
+}
 
-  if (isRegionalIndicator(first)) {
-    if (isRegionalIndicator(codePointAtIndex(chars, cursor))) {
-      cursor += 1;
-    }
-    return consumeExtends(chars, cursor);
-  }
-
-  cursor = consumeExtends(chars, cursor);
-  if (!isPictographic(first)) return cursor;
-
+function consumePictographicTail(
+  chars: readonly string[],
+  start: number,
+  limit: number,
+): ClusterScanResult {
+  let cursor = start;
   while (
     codePointAtIndex(chars, cursor) === ZWJ_CODE_POINT &&
     isPictographic(codePointAtIndex(chars, cursor + 1))
   ) {
-    cursor = consumeExtends(chars, cursor + 2);
+    if (cursor + 2 > limit) {
+      return { end: cursor, exceededLimit: true };
+    }
+    cursor = consumeExtends(chars, cursor + 2, limit);
+    if (hasTrailingExtend(chars, cursor, limit)) {
+      return { end: cursor, exceededLimit: true };
+    }
   }
-  return cursor;
+  return { end: cursor, exceededLimit: false };
+}
+
+function consumeCluster(chars: readonly string[], start: number): ClusterScanResult {
+  const limit = Math.min(chars.length, start + MAX_GRAPHEME_CODE_POINTS);
+  const first = codePointAtIndex(chars, start);
+  let cursor = start + 1;
+
+  if (first === CR_CODE_POINT && codePointAtIndex(chars, cursor) === LF_CODE_POINT) {
+    return { end: cursor + 1, exceededLimit: false };
+  }
+
+  if (isRegionalIndicator(first)) {
+    return consumeRegionalIndicator(chars, cursor, limit);
+  }
+
+  cursor = consumeExtends(chars, cursor, limit);
+  if (hasTrailingExtend(chars, cursor, limit)) {
+    return { end: cursor, exceededLimit: true };
+  }
+  if (!isPictographic(first)) {
+    return { end: cursor, exceededLimit: false };
+  }
+  return consumePictographicTail(chars, cursor, limit);
 }
 
 /**
  * 纯 TS 字素聚类切分，不依赖 Intl.Segmenter，两端与旧版微信基础库结果一致。
- * 正确处理代理对、变体选择符、组合附加符号、肤色修饰符、ZWJ 表情、国旗对与键帽序列。
+ * 正确处理代理对、变体选择符、组合附加符号、肤色修饰符、ZWJ 表情、国旗对与键帽序列，
+ * 并将单字素簇长度限制在 MAX_GRAPHEME_CODE_POINTS 个码点以内。
  */
 export function splitGraphemes(text: string): string[] {
   if (text.length === 0) return [];
@@ -196,7 +242,7 @@ export function splitGraphemes(text: string): string[] {
   let index = 0;
 
   while (index < chars.length) {
-    const end = consumeCluster(chars, index);
+    const { end } = consumeCluster(chars, index);
     clusters.push(chars.slice(index, end).join(''));
     index = end;
   }
@@ -208,18 +254,40 @@ export function countGraphemes(text: string): number {
   return splitGraphemes(text).length;
 }
 
-/** 校验城市名：裁剪首尾空白，拒绝空名、ASCII 控制字符与超过 12 个字素的名称。 */
+function scanCityNameGraphemes(text: string): { length: number; tooLong: boolean } {
+  const chars = Array.from(text);
+  let index = 0;
+  let count = 0;
+
+  while (index < chars.length) {
+    const { end, exceededLimit } = consumeCluster(chars, index);
+    if (exceededLimit) {
+      return { length: Math.max(count + 1, MAX_CITY_NAME_LENGTH + 1), tooLong: true };
+    }
+    count += 1;
+    if (count > MAX_CITY_NAME_LENGTH) {
+      return { length: count, tooLong: true };
+    }
+    index = end;
+  }
+  return { length: count, tooLong: false };
+}
+
+/** 校验城市名：裁剪首尾空白，拒绝空名、超长码元、超长单字素簇、ASCII 控制字符与超过 12 个字素的名称。 */
 export function validateCityName(raw: string): CityNameValidationResult {
   const normalized = raw.trim();
   if (normalized.length === 0) {
     return { ok: false, reason: 'empty', length: 0 };
   }
+  if (normalized.length > MAX_CITY_NAME_CODE_UNITS) {
+    return { ok: false, reason: 'too_long', length: MAX_CITY_NAME_LENGTH + 1 };
+  }
 
-  const length = countGraphemes(normalized);
+  const { length, tooLong } = scanCityNameGraphemes(normalized);
   if (hasAsciiControl(normalized)) {
     return { ok: false, reason: 'control_char', length };
   }
-  if (length > MAX_CITY_NAME_LENGTH) {
+  if (tooLong) {
     return { ok: false, reason: 'too_long', length };
   }
   return { ok: true, normalized, length };

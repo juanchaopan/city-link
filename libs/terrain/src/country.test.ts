@@ -164,6 +164,46 @@ describe('地区 1..16 分配顺序与命名/排序键', () => {
     expect(seen.size).toBe(REGION_SIZE * REGION_SIZE);
   });
 
+  it('全部 6 种国家形状的前缀地区严格四连通且第 2..4 地区起点均为对着已开地区的口岸格', () => {
+    for (let shapeIndex = 0; shapeIndex < 6; shapeIndex++) {
+      const country = createCountry(202600 + shapeIndex * 131, { shapeIndex });
+      const openedIds: number[] = [0];
+
+      const reg0Order = computeCountryRegionSlotOrder(country, 0, []);
+      expect(reg0Order[0]).toEqual({ seq: 1, x: 0, y: 0 });
+
+      for (let k = 1; k < country.regions.length; k++) {
+        const reg = country.regions[k];
+        expect(reg).toBeDefined();
+        if (!reg) continue;
+
+        const adjacentToPrev = openedIds.some((prevId) => {
+          const prev = country.regions[prevId];
+          if (!prev) return false;
+          return Math.abs(reg.rx - prev.rx) + Math.abs(reg.ry - prev.ry) === 1;
+        });
+        expect(adjacentToPrev).toBe(true);
+
+        const order = computeCountryRegionSlotOrder(country, k, openedIds);
+        const first = order[0];
+        expect(first?.seq).toBe(1);
+        if (!first) continue;
+
+        const startSlot = reg.slots.find((s) => s.slotX === first.x && s.slotY === first.y);
+        expect(startSlot?.gateway).toBe(true);
+        const openedSet = new Set(openedIds);
+        const facesOpened = DIRS.some((d) => {
+          const edge = startSlot?.edges[d];
+          if (!edge?.isGateway || edge.neighborId < 0) return false;
+          const neighbor = country.slots[edge.neighborId];
+          return neighbor !== undefined && openedSet.has(neighbor.regionId);
+        });
+        expect(facesOpened).toBe(true);
+        openedIds.push(k);
+      }
+    }
+  });
+
   it('后续地区从对着上一地区口岸的口岸格开始分配', () => {
     const country = createCountry(998877, { shapeIndex: 0 });
     const reg0Order = computeCountryRegionSlotOrder(country, 0, []);

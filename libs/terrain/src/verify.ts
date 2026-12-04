@@ -383,7 +383,7 @@ function createVerifyContext(data: VerifiableSlotTerrain, params: VerifyParams):
     water: new Uint8Array(nn),
     visited: new Uint8Array(nn),
     compId: new Int32Array(nn),
-    queue: new Int32Array(nn * 4),
+    queue: new Int32Array(nn * 8),
     flatRunX: new Uint16Array(nn),
     touchMask: new Uint8Array(nn),
   };
@@ -1469,6 +1469,17 @@ function buildGlobalNavGrid(
   startCell: number;
   navTotal: number;
 } {
+  if (slotList.length === 0) {
+    return {
+      minGx: 0,
+      minGy: 0,
+      gw: 0,
+      gh: 0,
+      globalNav: new Uint8Array(0),
+      startCell: -1,
+      navTotal: 0,
+    };
+  }
   let minGx = 999;
   let maxGx = -999;
   let minGy = 999;
@@ -1578,6 +1589,19 @@ export function verifyCountry(
   for (const [slotId, data] of generatedMap.entries()) {
     const meta = country.slots[slotId];
     if (meta) slotList.push({ meta, data });
+  }
+  if (slotList.length === 0) {
+    return {
+      ok: true,
+      totalSlots: 0,
+      slotsReached: 0,
+      unreachedSlotIds: [],
+      seamPairsChecked: 0,
+      heightSeamViolations: 0,
+      waterSeamViolations: 0,
+      navSeamViolations: 0,
+      edgeBuildableMismatch: 0,
+    };
   }
 
   const counters = countAllSeamPairs(slotList, generatedMap, mapSize);

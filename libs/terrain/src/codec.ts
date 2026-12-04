@@ -18,6 +18,12 @@ export const HEIGHT_LEVELS = 5;
 /** 地图分块绘制时的块边长，单位是格。 */
 export const CHUNK_SIZE = 16;
 
+/** 单个地区的网格边长（4×4 = 16 个位置）。 */
+export const REGION_GRID_SIZE = 4;
+
+/** 单个地区包含的位置总数。 */
+export const SLOTS_PER_REGION = REGION_GRID_SIZE * REGION_GRID_SIZE;
+
 /** 一层坡所占的格数。 */
 export const SLOPE_RUN_TILES = 1;
 

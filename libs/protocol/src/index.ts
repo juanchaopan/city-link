@@ -6,7 +6,9 @@ z.config({ jitless: true });
 export {
   buildFallbackCityName,
   countGraphemes,
+  MAX_CITY_NAME_CODE_UNITS,
   MAX_CITY_NAME_LENGTH,
+  MAX_GRAPHEME_CODE_POINTS,
   pickDefaultAvatarId,
   RANDOM_CITY_NAMES,
   splitGraphemes,
@@ -270,10 +272,15 @@ export const slotPreviewResultSchema = z.object({
 });
 export type SlotPreviewResult = z.infer<typeof slotPreviewResultSchema>;
 
+/** 请求体中标识与城市名等字符串字段的统一最大长度上限。 */
+const MAX_REQUEST_STRING_LENGTH = 128;
+
+const requestIdSchema = z.string().min(1).max(MAX_REQUEST_STRING_LENGTH);
+
 /** 免费切回最近看过的有效留位，响应复用 slot.preview 结构。 */
 export const slotSelectRequestSchema = requestEnvelopeSchema.extend({
   action: z.literal('slot.select'),
-  slotId: z.string().min(1),
+  slotId: requestIdSchema,
 });
 export type SlotSelectRequest = z.infer<typeof slotSelectRequestSchema>;
 export const slotSelectResultSchema = slotPreviewResultSchema;
@@ -282,8 +289,8 @@ export type SlotSelectResult = SlotPreviewResult;
 /** 提交城市名并开新城。 */
 export const cityCreateRequestSchema = requestEnvelopeSchema.extend({
   action: z.literal('city.create'),
-  slotId: z.string().min(1),
-  name: z.string(),
+  slotId: requestIdSchema,
+  name: z.string().max(MAX_REQUEST_STRING_LENGTH),
 });
 export type CityCreateRequest = z.infer<typeof cityCreateRequestSchema>;
 export const cityCreateResultSchema = z.object({
@@ -298,8 +305,8 @@ export type CityCreateResult = z.infer<typeof cityCreateResultSchema>;
 /** 切后台返回重校会话，或在另一台设备接管当前城市会话。 */
 export const sessionResumeRequestSchema = requestEnvelopeSchema.extend({
   action: z.literal('session.resume'),
-  cityId: z.string().min(1),
-  sessionId: z.string().min(1).optional(),
+  cityId: requestIdSchema,
+  sessionId: requestIdSchema.optional(),
   forceTakeover: z.boolean(),
 });
 export type SessionResumeRequest = z.infer<typeof sessionResumeRequestSchema>;

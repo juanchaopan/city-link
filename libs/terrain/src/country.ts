@@ -1,4 +1,4 @@
-import { EDGE_DIRECTIONS, MAP_SIZE } from './codec';
+import { EDGE_DIRECTIONS, MAP_SIZE, REGION_GRID_SIZE, SLOTS_PER_REGION } from './codec';
 import type { Climate, EdgeDirection } from './codec';
 import { createRng, hash1D, hash2D, u8 } from './fixed';
 import type { Rng } from './fixed';
@@ -22,10 +22,9 @@ export const LEFT: Record<EdgeDirection, EdgeDirection> = { N: 'W', W: 'S', S: '
 export const RIGHT: Record<EdgeDirection, EdgeDirection> = { N: 'E', E: 'S', S: 'W', W: 'N' };
 
 /** 每个地区的边长（4×4 = 16 个位置）。 */
-export const REGION_SIZE = 4;
+export const REGION_SIZE = REGION_GRID_SIZE;
 
-/** 每个地区包含的位置总数。 */
-export const SLOTS_PER_REGION = REGION_SIZE * REGION_SIZE;
+export { SLOTS_PER_REGION };
 
 /** 位置边界类型。 */
 export type SlotEdgeType = 'coast' | 'mountain' | 'shared' | 'region_border' | 'gateway';
@@ -152,8 +151,8 @@ const COUNTRY_SHAPES: readonly (readonly (readonly [number, number])[])[] = [
   ],
   [
     [1, 0],
-    [0, 1],
     [1, 1],
+    [0, 1],
     [0, 2],
   ],
   [
@@ -164,8 +163,8 @@ const COUNTRY_SHAPES: readonly (readonly (readonly [number, number])[])[] = [
   ],
   [
     [1, 0],
-    [0, 1],
     [1, 1],
+    [0, 1],
     [1, 2],
   ],
   [

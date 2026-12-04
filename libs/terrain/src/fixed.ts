@@ -212,7 +212,7 @@ export function fbm2D(
     if (shift > 1) shift--;
   }
   if (norm === 0) return 0;
-  return ((sum * 8) / (norm >> 13)) | 0;
+  return Math.min(65535, Math.floor((sum * ONE) / norm));
 }
 
 type HeightBuffer = Int16Array | Uint8Array;
