@@ -84,6 +84,14 @@ function deliverMailInMemory(db: MemoryDatabase, mail: MailDoc, neighborCityId: 
   return true;
 }
 
+function markHistoryEndSeenInMemory(db: MemoryDatabase, playerId: string, seenAt: number): void {
+  for (const city of db.cities.values()) {
+    if (city.player_id === playerId && city.status === 'history' && city.end_seen_at === null) {
+      city.end_seen_at = seenAt;
+    }
+  }
+}
+
 /** 内存版 city 仓储：提供 7 文档原子建城事务与幂等入住任务写入。 */
 export function createMemoryCityRepository(
   db: MemoryDatabase = createMemoryDatabase(),
@@ -126,6 +134,11 @@ export function createMemoryCityRepository(
       if (city) {
         city.session_at = sessionAt;
       }
+      return Promise.resolve();
+    },
+
+    markHistoryCitiesEndSeen(playerId, seenAt) {
+      markHistoryEndSeenInMemory(db, playerId, seenAt);
       return Promise.resolve();
     },
 

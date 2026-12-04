@@ -51,6 +51,20 @@ function isSlotStillHeldByPlayer(slot: SlotDoc, playerId: string, nowMs: number)
   return slot.free && slot.held_by === playerId && (slot.held_until ?? 0) > nowMs;
 }
 
+function deduplicateActiveOffers(allOffers: readonly SlotOfferDoc[]): SlotOfferDoc[] {
+  const sorted = allOffers
+    .filter((offer) => !offer.chosen && !offer.invalidated)
+    .sort((a, b) => b.offered_at - a.offered_at);
+  const seenSlots = new Set<string>();
+  const deduped: SlotOfferDoc[] = [];
+  for (const offer of sorted) {
+    if (seenSlots.has(offer.slot_id)) continue;
+    seenSlots.add(offer.slot_id);
+    deduped.push(offer);
+  }
+  return deduped;
+}
+
 /** 评估玩家已有留位记录：筛出仍有效留位与已过期/被他人占走的记录。 */
 export async function evaluatePlayerOffers(
   repository: WorldRepository,
@@ -58,21 +72,19 @@ export async function evaluatePlayerOffers(
   nowMs: number,
 ): Promise<OfferEvaluation> {
   const allOffers = await repository.listPlayerSlotOffers(playerId);
-  const activeCandidates = allOffers
-    .filter((offer) => !offer.chosen && !offer.invalidated)
-    .sort((a, b) => b.offered_at - a.offered_at);
+  const candidates = deduplicateActiveOffers(allOffers);
+  const slots = await Promise.all(
+    candidates.map((offer) => repository.findSlotById(offer.slot_id)),
+  );
 
   const validOffers: ValidOfferEntry[] = [];
   const staleOffers: SlotOfferDoc[] = [];
-  const seenSlots = new Set<string>();
   let latestOfferWasStale = false;
 
-  for (let i = 0; i < activeCandidates.length; i += 1) {
-    const offer = activeCandidates[i];
-    if (!offer || seenSlots.has(offer.slot_id)) continue;
-    seenSlots.add(offer.slot_id);
-
-    const slot = await repository.findSlotById(offer.slot_id);
+  for (let i = 0; i < candidates.length; i += 1) {
+    const offer = candidates[i];
+    const slot = slots[i] ?? null;
+    if (!offer) continue;
     const valid =
       offer.expires_at > nowMs && slot !== null && isSlotStillHeldByPlayer(slot, playerId, nowMs);
     if (valid) {
@@ -91,9 +103,9 @@ export async function invalidateStaleOffers(
   repository: WorldRepository,
   staleOffers: readonly SlotOfferDoc[],
 ): Promise<void> {
-  for (const offer of staleOffers) {
-    await repository.updateSlotOffer(offer.id, { invalidated: true });
-  }
+  await Promise.all(
+    staleOffers.map((offer) => repository.updateSlotOffer(offer.id, { invalidated: true })),
+  );
 }
 
 /** 若玩家有效留位超过上限（3 个），释放最早一条留位。 */
@@ -318,17 +330,22 @@ async function buildRecentOfferSummaries(
   regionCache: Map<string, RegionDoc>,
 ): Promise<RecentOfferSummary[]> {
   const maxRecent = BALANCE_CONFIG_V1.map.worldRules.maxRecentPreviewSlots;
-  const summaries: RecentOfferSummary[] = [];
-
-  for (const entry of validOffers.slice(0, maxRecent)) {
-    let region = regionCache.get(entry.slot.region_id);
-    if (!region) {
-      const loaded = await repository.findRegionById(entry.slot.region_id);
-      if (loaded) {
-        regionCache.set(loaded.id, loaded);
-        region = loaded;
-      }
+  const targetOffers = validOffers.slice(0, maxRecent);
+  const missingRegionIds = Array.from(
+    new Set(targetOffers.map((e) => e.slot.region_id).filter((id) => !regionCache.has(id))),
+  );
+  if (missingRegionIds.length > 0) {
+    const loadedRegions = await Promise.all(
+      missingRegionIds.map((id) => repository.findRegionById(id)),
+    );
+    for (const region of loadedRegions) {
+      if (region) regionCache.set(region.id, region);
     }
+  }
+
+  const summaries: RecentOfferSummary[] = [];
+  for (const entry of targetOffers) {
+    const region = regionCache.get(entry.slot.region_id);
     if (!region) continue;
     summaries.push({
       offerId: entry.offer.id,
@@ -354,8 +371,10 @@ export async function buildSlotPreviewResponse(
   ctx: PreviewResponseContext,
 ): Promise<SlotPreviewResult> {
   const { current, repository, nowMs } = ctx;
-  const region = await repository.findRegionById(current.slot.region_id);
-  const country = await repository.findCountryById(current.slot.country_id);
+  const [region, country] = await Promise.all([
+    repository.findRegionById(current.slot.region_id),
+    repository.findCountryById(current.slot.country_id),
+  ]);
   if (!region || !country || !current.slot.terrain_file_id) {
     throw new AppError('WORLD_PREPARING', '位置地形尚未就绪，请稍后重试');
   }

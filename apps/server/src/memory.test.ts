@@ -7,18 +7,18 @@ import {
 } from '@city-link/protocol';
 import { decodeTerrain, MAP_SIZE } from '@city-link/terrain/codec';
 import { describe, expect, it } from 'vitest';
-import { createMemoryBackend, createMemoryServer } from './memory';
+import { createMemoryServer } from './memory';
 
 describe('内存后端', () => {
   it('每个请求有不同的编号，连续两次 enter 返回同一玩家编号', async () => {
-    const call = createMemoryBackend();
-    const ping1 = await call({ action: 'ping', protocolVersion: PROTOCOL_VERSION });
-    const ping2 = await call({ action: 'ping', protocolVersion: PROTOCOL_VERSION });
+    const server = createMemoryServer();
+    const ping1 = await server.call({ action: 'ping', protocolVersion: PROTOCOL_VERSION });
+    const ping2 = await server.call({ action: 'ping', protocolVersion: PROTOCOL_VERSION });
     expect(ping1.ok).toBe(true);
     expect(ping1.requestId).not.toBe(ping2.requestId);
 
-    const first = await call({ action: 'enter', protocolVersion: PROTOCOL_VERSION });
-    const second = await call({ action: 'enter', protocolVersion: PROTOCOL_VERSION });
+    const first = await server.call({ action: 'enter', protocolVersion: PROTOCOL_VERSION });
+    const second = await server.call({ action: 'enter', protocolVersion: PROTOCOL_VERSION });
     expect(first.ok).toBe(true);
     expect(second.ok).toBe(true);
     if (!first.ok || !second.ok) return;
@@ -47,6 +47,8 @@ describe('内存后端', () => {
     if (!previewRes.ok) return;
     const preview = slotPreviewResultSchema.parse(previewRes.data);
     expect(preview.regionMini.cells).toHaveLength(16);
+    expect(preview.current.hasNavigableRiver).toBe(true);
+    expect(preview.current.terrainScore).toBeGreaterThan(0);
 
     const gzBytes = await server.readTerrainFile(preview.current.terrainFileId);
     expect(gzBytes).not.toBeNull();

@@ -67,6 +67,7 @@ export interface OnCityCreatedInput {
 
 export interface OnCityCreatedResult {
   pregenerateRegionId: string | null;
+  prepareCountrySeq: number | null;
 }
 
 export interface WorldServiceDependencies {
@@ -79,14 +80,22 @@ export interface WorldServiceDependencies {
 
 export interface WorldService {
   ensureInitialCountry(): Promise<EnsureCountryResult>;
-  ensureCountryBySeq(countrySeq: number): Promise<EnsureCountryResult>;
+  prepareCountry(countrySeq: number): Promise<EnsureCountryResult>;
   previewSlot(input: PreviewSlotInput): Promise<SlotPreviewResult>;
   selectSlot(input: SelectSlotInput): Promise<SlotSelectResult>;
+  assertClaimableSlotOffer(playerId: string, slotId: string): Promise<string>;
+  invalidateSlotOffer(offerId: string): Promise<void>;
   allocateReplacementSlot(playerId: string): Promise<ValidOfferEntry | null>;
   runOpenRegionBatch(regionId: string, batchSize: number): Promise<OpenRegionBatchResult>;
   onCityCreated(input: OnCityCreatedInput): Promise<OnCityCreatedResult>;
   getSlotContext(slotId: string): Promise<SlotContext | null>;
   getAdjacentSlots(slotId: string): Promise<SlotDoc[]>;
+}
+
+interface PreviewSelection {
+  current: ValidOfferEntry;
+  validOffers: ValidOfferEntry[];
+  previousSlotTaken: boolean;
 }
 
 const emptyNeighborLookup: NeighborCityLookup = () => Promise.resolve(new Map());
@@ -124,7 +133,10 @@ async function ensureCountry(
   }
 
   const bundle = buildCountryBundle(countrySeq, nowMs);
-  const { country } = await repository.createCountryBundleIdempotent(bundle);
+  const { created, country } = await repository.createCountryBundleIdempotent(bundle);
+  if (created) {
+    return { country, firstRegionId, needsOpenRegion: true };
+  }
   const firstRegion = await repository.findRegionById(firstRegionId);
   return {
     country,
@@ -133,16 +145,38 @@ async function ensureCountry(
   };
 }
 
+async function allocateAndTrimOffers(
+  repository: WorldRepository,
+  generateId: IdGenerator,
+  input: {
+    playerId: string;
+    validOffers: readonly ValidOfferEntry[];
+    nowMs: number;
+    replacedTaken: boolean;
+  },
+): Promise<{ current: ValidOfferEntry; validOffers: ValidOfferEntry[] }> {
+  const excludeIds = new Set(input.validOffers.map((e) => e.slot.id));
+  const allocated = await allocateNewOffer({
+    repository,
+    generateId,
+    nowMs: input.nowMs,
+    playerId: input.playerId,
+    excludeSlotIds: excludeIds,
+    replacedTaken: input.replacedTaken,
+  });
+  const combined = await enforceHoldLimit(repository, input.playerId, [
+    allocated,
+    ...input.validOffers,
+  ]);
+  return { current: allocated, validOffers: combined };
+}
+
 async function resolvePreviewSelection(
   repository: WorldRepository,
   generateId: IdGenerator,
   playerId: string,
   nowMs: number,
-): Promise<{
-  current: ValidOfferEntry;
-  validOffers: ValidOfferEntry[];
-  previousSlotTaken: boolean;
-}> {
+): Promise<PreviewSelection> {
   const evaluation = await evaluatePlayerOffers(repository, playerId, nowMs);
   await invalidateStaleOffers(repository, evaluation.staleOffers);
 
@@ -160,22 +194,14 @@ async function resolvePreviewSelection(
     };
   }
 
-  const excludeIds = new Set(evaluation.validOffers.map((e) => e.slot.id));
-  const allocated = await allocateNewOffer({
-    repository,
-    generateId,
-    nowMs,
+  const allocated = await allocateAndTrimOffers(repository, generateId, {
     playerId,
-    excludeSlotIds: excludeIds,
+    validOffers: evaluation.validOffers,
+    nowMs,
     replacedTaken: false,
   });
-  const combined = await enforceHoldLimit(repository, playerId, [
-    allocated,
-    ...evaluation.validOffers,
-  ]);
   return {
-    current: allocated,
-    validOffers: combined,
+    ...allocated,
     previousSlotTaken: evaluation.latestOfferWasStale,
   };
 }
@@ -184,11 +210,7 @@ async function resolveSelectTarget(
   repository: WorldRepository,
   generateId: IdGenerator,
   input: { playerId: string; slotId: string; nowMs: number },
-): Promise<{
-  current: ValidOfferEntry;
-  validOffers: ValidOfferEntry[];
-  previousSlotTaken: boolean;
-}> {
+): Promise<PreviewSelection> {
   const { playerId, slotId, nowMs } = input;
   const evaluation = await evaluatePlayerOffers(repository, playerId, nowMs);
   await invalidateStaleOffers(repository, evaluation.staleOffers);
@@ -215,20 +237,36 @@ async function resolveSelectTarget(
     throw new AppError('NOT_FOUND', '目标留位不存在');
   }
 
-  const excludeIds = new Set(evaluation.validOffers.map((e) => e.slot.id));
-  const allocated = await allocateNewOffer({
-    repository,
-    generateId,
-    nowMs,
+  const allocated = await allocateAndTrimOffers(repository, generateId, {
     playerId,
-    excludeSlotIds: excludeIds,
+    validOffers: evaluation.validOffers,
+    nowMs,
     replacedTaken: false,
   });
-  const combined = await enforceHoldLimit(repository, playerId, [
-    allocated,
-    ...evaluation.validOffers,
-  ]);
-  return { current: allocated, validOffers: combined, previousSlotTaken: true };
+  return { ...allocated, previousSlotTaken: true };
+}
+
+async function runPreviewAction(
+  deps: {
+    repository: WorldRepository;
+    lookupNeighbors: NeighborCityLookup;
+    now: () => number;
+  },
+  input: PreviewSlotInput,
+  select: (nowMs: number) => Promise<PreviewSelection>,
+): Promise<SlotPreviewResult> {
+  assertCanPreview(input.player, input.newPlayerPaused);
+  const nowMs = deps.now();
+  const selection = await select(nowMs);
+  return buildSlotPreviewResponse({
+    repository: deps.repository,
+    lookupNeighbors: deps.lookupNeighbors,
+    current: selection.current,
+    validOffers: selection.validOffers,
+    previousSlotTaken: selection.previousSlotTaken,
+    previousCityName: input.previousCityName,
+    nowMs,
+  });
 }
 
 async function generateBatchForRegion(
@@ -285,18 +323,27 @@ async function generateBatchForRegion(
   return { completed: false, generatedCount: batch.length, remainingCount };
 }
 
-async function findNextPregenerateRegion(
+async function findNextPregenerateTarget(
   repository: WorldRepository,
-  countryId: string,
-  countrySeq: number,
-  nowMs: number,
-): Promise<string | null> {
-  const regions = (await repository.listRegionsByCountry(countryId)).sort((a, b) => a.seq - b.seq);
-  const pendingRegion = regions.find((region) => region.state === 'generating');
-  if (pendingRegion) return pendingRegion.id;
+  currentRegion: RegionDoc,
+): Promise<OnCityCreatedResult> {
+  const regions = (await repository.listRegionsByCountry(currentRegion.country_id)).sort(
+    (a, b) => a.seq - b.seq,
+  );
+  const lastRegion = regions[regions.length - 1];
+  if (!lastRegion) {
+    return { pregenerateRegionId: null, prepareCountrySeq: null };
+  }
 
-  const nextCountry = await ensureCountry(repository, countrySeq + 1, nowMs);
-  return nextCountry.needsOpenRegion ? nextCountry.firstRegionId : null;
+  if (currentRegion.seq >= lastRegion.seq) {
+    return { pregenerateRegionId: null, prepareCountrySeq: currentRegion.country_seq + 1 };
+  }
+
+  const nextRegion = regions.find((region) => region.seq === currentRegion.seq + 1);
+  if (nextRegion?.state === 'generating') {
+    return { pregenerateRegionId: nextRegion.id, prepareCountrySeq: null };
+  }
+  return { pregenerateRegionId: null, prepareCountrySeq: null };
 }
 
 async function runAllocateReplacement(
@@ -307,18 +354,14 @@ async function runAllocateReplacement(
 ): Promise<ValidOfferEntry | null> {
   const evaluation = await evaluatePlayerOffers(repository, playerId, nowMs);
   await invalidateStaleOffers(repository, evaluation.staleOffers);
-  const excludeIds = new Set(evaluation.validOffers.map((e) => e.slot.id));
   try {
-    const allocated = await allocateNewOffer({
-      repository,
-      generateId,
-      nowMs,
+    const allocated = await allocateAndTrimOffers(repository, generateId, {
       playerId,
-      excludeSlotIds: excludeIds,
+      validOffers: evaluation.validOffers,
+      nowMs,
       replacedTaken: true,
     });
-    await enforceHoldLimit(repository, playerId, [allocated, ...evaluation.validOffers]);
-    return allocated;
+    return allocated.current;
   } catch (error) {
     if (error instanceof AppError && error.code === 'WORLD_PREPARING') {
       return null;
@@ -327,31 +370,40 @@ async function runAllocateReplacement(
   }
 }
 
+async function assertOfferClaimable(
+  repository: WorldRepository,
+  playerId: string,
+  slotId: string,
+): Promise<string> {
+  const offers = await repository.listPlayerSlotOffers(playerId);
+  const matched = offers
+    .filter((offer) => offer.slot_id === slotId && !offer.chosen && !offer.invalidated)
+    .sort((a, b) => b.offered_at - a.offered_at)[0];
+  if (!matched) {
+    throw new AppError('NOT_FOUND', '目标位置未分配给当前玩家或留位已失效');
+  }
+  return matched.id;
+}
+
 async function handleCityCreated(
   repository: WorldRepository,
   input: OnCityCreatedInput,
-  nowMs: number,
 ): Promise<OnCityCreatedResult> {
-  const updatedRegion = await repository.incrementRegionCityCount(input.regionId);
-  const offers = await repository.listPlayerSlotOffers(input.playerId);
-  for (const offer of offers) {
-    if (offer.slot_id === input.slotId && !offer.chosen) {
-      await repository.updateSlotOffer(offer.id, { chosen: true });
-    }
-  }
-  if (!updatedRegion) return { pregenerateRegionId: null };
+  const [updatedRegion, offers] = await Promise.all([
+    repository.incrementRegionCityCount(input.regionId),
+    repository.listPlayerSlotOffers(input.playerId),
+  ]);
+  const toMarkChosen = offers.filter((offer) => offer.slot_id === input.slotId && !offer.chosen);
+  await Promise.all(
+    toMarkChosen.map((offer) => repository.updateSlotOffer(offer.id, { chosen: true })),
+  );
+  if (!updatedRegion) return { pregenerateRegionId: null, prepareCountrySeq: null };
 
   const remainingFree = await repository.countRegionFreeSlots(input.regionId);
   if (remainingFree > BALANCE_CONFIG_V1.map.terrain.regionPregenerateRemainingSlots) {
-    return { pregenerateRegionId: null };
+    return { pregenerateRegionId: null, prepareCountrySeq: null };
   }
-  const pregenerateRegionId = await findNextPregenerateRegion(
-    repository,
-    updatedRegion.country_id,
-    updatedRegion.country_seq,
-    nowMs,
-  );
-  return { pregenerateRegionId };
+  return findNextPregenerateTarget(repository, updatedRegion);
 }
 
 async function loadSlotContext(
@@ -376,43 +428,30 @@ export function createWorldService({
   now,
   lookupNeighbors = emptyNeighborLookup,
 }: WorldServiceDependencies): WorldService {
+  const previewDeps = { repository, lookupNeighbors, now };
+
   return {
     ensureInitialCountry: () => ensureCountry(repository, 1, now()),
-    ensureCountryBySeq: (countrySeq) => ensureCountry(repository, countrySeq, now()),
+    prepareCountry: (countrySeq) => ensureCountry(repository, countrySeq, now()),
 
-    async previewSlot({ player, newPlayerPaused, previousCityName }) {
-      assertCanPreview(player, newPlayerPaused);
-      const nowMs = now();
-      const selection = await resolvePreviewSelection(repository, generateId, player.id, nowMs);
-      return buildSlotPreviewResponse({
-        repository,
-        lookupNeighbors,
-        current: selection.current,
-        validOffers: selection.validOffers,
-        previousSlotTaken: selection.previousSlotTaken,
-        previousCityName,
-        nowMs,
-      });
-    },
+    previewSlot: (input) =>
+      runPreviewAction(previewDeps, input, (nowMs) =>
+        resolvePreviewSelection(repository, generateId, input.player.id, nowMs),
+      ),
 
-    async selectSlot({ player, slotId, newPlayerPaused, previousCityName }) {
-      assertCanPreview(player, newPlayerPaused);
-      const nowMs = now();
-      const selection = await resolveSelectTarget(repository, generateId, {
-        playerId: player.id,
-        slotId,
-        nowMs,
-      });
-      return buildSlotPreviewResponse({
-        repository,
-        lookupNeighbors,
-        current: selection.current,
-        validOffers: selection.validOffers,
-        previousSlotTaken: selection.previousSlotTaken,
-        previousCityName,
-        nowMs,
-      });
-    },
+    selectSlot: (input) =>
+      runPreviewAction(previewDeps, input, (nowMs) =>
+        resolveSelectTarget(repository, generateId, {
+          playerId: input.player.id,
+          slotId: input.slotId,
+          nowMs,
+        }),
+      ),
+
+    assertClaimableSlotOffer: (playerId, slotId) =>
+      assertOfferClaimable(repository, playerId, slotId),
+
+    invalidateSlotOffer: (offerId) => repository.updateSlotOffer(offerId, { invalidated: true }),
 
     allocateReplacementSlot: (playerId) =>
       runAllocateReplacement(repository, generateId, playerId, now()),
@@ -420,7 +459,7 @@ export function createWorldService({
     runOpenRegionBatch: (regionId, batchSize) =>
       generateBatchForRegion(repository, terrain, regionId, batchSize, now()),
 
-    onCityCreated: (input) => handleCityCreated(repository, input, now()),
+    onCityCreated: (input) => handleCityCreated(repository, input),
     getSlotContext: (slotId) => loadSlotContext(repository, slotId),
 
     async getAdjacentSlots(slotId) {

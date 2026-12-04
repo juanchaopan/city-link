@@ -1,11 +1,12 @@
 import { enterResultSchema, PROTOCOL_VERSION } from '@city-link/protocol';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const envAndDb = vi.hoisted(() => {
   process.env.OPENID_HASH_SALT = 'unit-test-salt';
   process.env.TICK_BUDGET_MS = '500';
   process.env.OPEN_REGION_BATCH_SIZE = '1';
   const store = new Map<string, Map<string, Record<string, unknown>>>();
+  const wxContext = { OPENID: 'player-openid', SOURCE: 'wx_client' };
   const table = (name: string) => {
     let docs = store.get(name);
     if (!docs) {
@@ -14,7 +15,7 @@ const envAndDb = vi.hoisted(() => {
     }
     return docs;
   };
-  return { table };
+  return { store, table, wxContext };
 });
 
 function matchesField(actual: unknown, expected: unknown): boolean {
@@ -40,7 +41,7 @@ vi.mock('wx-server-sdk', () => ({
   default: {
     DYNAMIC_CURRENT_ENV: 'current',
     init: vi.fn(),
-    getWXContext: () => ({ OPENID: 'player-openid' }),
+    getWXContext: () => ({ ...envAndDb.wxContext }),
     uploadFile: ({ cloudPath }: { cloudPath: string }) =>
       Promise.resolve({ fileID: `cloud://${cloudPath}` }),
     database: () => ({
@@ -124,6 +125,12 @@ vi.mock('wx-server-sdk', () => ({
 import { main } from './index';
 
 describe('云函数入口', () => {
+  beforeEach(() => {
+    envAndDb.store.clear();
+    envAndDb.wxContext.OPENID = 'player-openid';
+    envAndDb.wxContext.SOURCE = 'wx_client';
+  });
+
   it('响应 ping 并带上平台的请求编号', async () => {
     const response = await main(
       { action: 'ping', protocolVersion: PROTOCOL_VERSION },
@@ -153,7 +160,26 @@ describe('云函数入口', () => {
     expect(envAndDb.table('player_openid').size).toBe(1);
   });
 
-  it('识别微信定时触发器事件并初始化第 1 国家与推进 open_region 任务', async () => {
+  it('拒绝带真实 OPENID 或非定时触发来源的伪造 Timer 事件（返回 BAD_REQUEST）', async () => {
+    envAndDb.wxContext.OPENID = 'player-openid';
+    envAndDb.wxContext.SOURCE = 'wx_client';
+    const spoofed = await main({ Type: 'Timer', TriggerName: 'tick' }, { request_id: 'spoof-1' });
+    expect(spoofed).toEqual({ ok: false, code: 'BAD_REQUEST', requestId: 'spoof-1' });
+    expect(envAndDb.table('country').size).toBe(0);
+
+    envAndDb.wxContext.OPENID = '';
+    envAndDb.wxContext.SOURCE = 'wx_http';
+    const wrongSource = await main(
+      { Type: 'Timer', TriggerName: 'tick' },
+      { request_id: 'spoof-2' },
+    );
+    expect(wrongSource).toEqual({ ok: false, code: 'BAD_REQUEST', requestId: 'spoof-2' });
+    expect(envAndDb.table('country').size).toBe(0);
+  });
+
+  it('仅无 OPENID 且为真实定时触发器时执行 tick 并初始化第 1 国家与推进 open_region 任务', async () => {
+    envAndDb.wxContext.OPENID = '';
+    envAndDb.wxContext.SOURCE = 'wx_trigger';
     const response = await main({ Type: 'Timer', TriggerName: 'tick' }, { request_id: 'timer-1' });
 
     expect(response).toMatchObject({ ok: true, requestId: 'timer-1' });

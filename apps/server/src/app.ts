@@ -87,13 +87,9 @@ export function createGameApp(deps: AppDependencies): GameApp {
     ops.runTick(options, {
       ensureInitialCountry: () => world.ensureInitialCountry(),
       runCityMoveIn: (cityId) => city.runCityMoveIn(cityId),
+      runPrepareCountry: (countrySeq) => world.prepareCountry(countrySeq),
       runOpenRegionBatch: (regionId, batchSize) => world.runOpenRegionBatch(regionId, batchSize),
     });
 
   return { handle, runTick, ops, identity, terrain, world, city };
-}
-
-/** 兼容入口：仅返回 RPC 路由函数。 */
-export function createGameHandler(deps: AppDependencies): GameHandler {
-  return createGameApp(deps).handle;
 }

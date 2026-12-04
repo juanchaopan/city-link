@@ -6,18 +6,23 @@ import type {
 } from '../../modules/ops/repository/ops-repository';
 import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
 
-function acquireJobInMemory(
-  db: MemoryDatabase,
-  kind: JobKind,
-  owner: string,
-  leaseUntil: number,
-  nowMs: number,
-): JobDoc | null {
+interface AcquireMemoryJobInput {
+  kind: JobKind;
+  owner: string;
+  leaseUntil: number;
+  nowMs: number;
+  excludeIds?: ReadonlySet<string>;
+}
+
+function acquireJobInMemory(db: MemoryDatabase, input: AcquireMemoryJobInput): JobDoc | null {
+  const { kind, owner, leaseUntil, nowMs, excludeIds } = input;
   const runnable = Array.from(db.jobs.values())
     .filter(
       (job) =>
         job.kind === kind &&
-        (job.state === 'pending' || (job.state === 'running' && job.lease_until <= nowMs)),
+        !excludeIds?.has(job.id) &&
+        (job.state === 'pending' || job.state === 'running') &&
+        job.lease_until <= nowMs,
     )
     .sort((a, b) => a.updated_at - b.updated_at);
 
@@ -43,8 +48,8 @@ export function createMemoryJobQueueRepository(
       return Promise.resolve(cloneRecord(stored));
     },
 
-    acquireNextJob: (kind, owner, leaseUntil, nowMs) =>
-      Promise.resolve(acquireJobInMemory(db, kind, owner, leaseUntil, nowMs)),
+    acquireNextJob: (kind, owner, leaseUntil, nowMs, excludeIds) =>
+      Promise.resolve(acquireJobInMemory(db, { kind, owner, leaseUntil, nowMs, excludeIds })),
 
     completeJob(jobId, owner, nowMs) {
       const job = db.jobs.get(jobId);
@@ -74,7 +79,7 @@ export function createMemoryJobQueueRepository(
       if (job?.owner === owner) {
         job.retries = update.retries;
         job.state = update.state;
-        job.lease_until = 0;
+        job.lease_until = update.leaseUntil;
         job.owner = null;
         job.updated_at = update.updatedAt;
       }

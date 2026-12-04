@@ -10,7 +10,7 @@ import { createOpsService, type TickHandlers } from './ops-service';
 
 describe('运营服务', () => {
   it('ping 返回服务器时间，并按 CONFIG_VERSION - 1 校验配置版本', () => {
-    const ops = createOpsService(() => 1234);
+    const ops = createOpsService({ now: () => 1234 });
     expect(ops.ping()).toEqual({ serverTime: 1234 });
     expect(ops.getConfigVersion()).toBe(CONFIG_VERSION);
 
@@ -70,6 +70,8 @@ describe('运营服务', () => {
         nowMs += 500;
         return Promise.resolve();
       },
+      runPrepareCountry: (seq) =>
+        Promise.resolve({ firstRegionId: `c_${String(seq)}_1`, needsOpenRegion: true }),
       runOpenRegionBatch: (regionId, batchSize) => {
         order.push(`open:${regionId}:${String(batchSize)}`);
         remaining -= 1;
@@ -92,5 +94,88 @@ describe('运营服务', () => {
     const secondTick = await ops.runTick({ budgetMs: 1_800, openRegionBatchSize: 1 }, handlers);
     expect(secondTick.openedRegions).toBe(1);
     expect(db.jobs.get('open_region_c_1_1')?.state).toBe('done');
+  });
+
+  it('失败任务在单次 tick 内只计 1 次失败并进入指数退避，跨过退避期后才允许重试', async () => {
+    const db = createMemoryDatabase();
+    const jobRepo = createMemoryJobQueueRepository(db);
+    let nowMs = 1_000_000;
+    const ops = createOpsService({
+      now: () => nowMs,
+      jobRepository: jobRepo,
+      generateId: createMemoryIdGenerator('worker'),
+    });
+
+    await ops.enqueueJob('city_move_in', 'city_fail', { cityId: 'city_fail' });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    let attempts = 0;
+    const handlers: TickHandlers = {
+      ensureInitialCountry: () =>
+        Promise.resolve({ firstRegionId: 'c_1_1', needsOpenRegion: false }),
+      runCityMoveIn: () => {
+        attempts += 1;
+        return Promise.reject(new Error('transient db failure'));
+      },
+      runPrepareCountry: () => Promise.resolve({ firstRegionId: 'c_2_1', needsOpenRegion: false }),
+      runOpenRegionBatch: () =>
+        Promise.resolve({ completed: true, generatedCount: 0, remainingCount: 0 }),
+    };
+
+    // 预算充足，但单次 tick 绝不重复抢同一个失败任务，不会瞬间耗尽 5 次重试
+    await ops.runTick({ budgetMs: 10_000, openRegionBatchSize: 1 }, handlers);
+    expect(attempts).toBe(1);
+    const jobAfterFirst = db.jobs.get('city_move_in_city_fail');
+    expect(jobAfterFirst?.retries).toBe(1);
+    expect(jobAfterFirst?.state).toBe('pending');
+    expect(jobAfterFirst?.lease_until).toBe(nowMs + 60_000);
+
+    // 退避期内再次 tick 不会重试
+    nowMs += 30_000;
+    await ops.runTick({ budgetMs: 10_000, openRegionBatchSize: 1 }, handlers);
+    expect(attempts).toBe(1);
+
+    // 跨过退避期后允许第 2 次重试
+    nowMs += 30_000;
+    await ops.runTick({ budgetMs: 10_000, openRegionBatchSize: 1 }, handlers);
+    expect(attempts).toBe(2);
+    expect(db.jobs.get('city_move_in_city_fail')?.retries).toBe(2);
+    expect(db.jobs.get('city_move_in_city_fail')?.lease_until).toBe(nowMs + 120_000);
+
+    warnSpy.mockRestore();
+  });
+
+  it('tick 执行 prepare_country 任务并自动入队新国家第 1 地区的 open_region', async () => {
+    const db = createMemoryDatabase();
+    const jobRepo = createMemoryJobQueueRepository(db);
+    let nowMs = 2_000_000;
+    const ops = createOpsService({
+      now: () => nowMs,
+      jobRepository: jobRepo,
+      generateId: createMemoryIdGenerator('worker'),
+    });
+
+    await ops.enqueueJob('prepare_country', 'c_2', { countrySeq: 2 });
+    const preparedSeqs: number[] = [];
+    const handlers: TickHandlers = {
+      ensureInitialCountry: () =>
+        Promise.resolve({ firstRegionId: 'c_1_1', needsOpenRegion: false }),
+      runCityMoveIn: () => Promise.resolve(),
+      runPrepareCountry: (seq) => {
+        preparedSeqs.push(seq);
+        nowMs += 100;
+        return Promise.resolve({ firstRegionId: `c_${String(seq)}_1`, needsOpenRegion: true });
+      },
+      runOpenRegionBatch: () => {
+        nowMs += 200;
+        return Promise.resolve({ completed: false, generatedCount: 1, remainingCount: 15 });
+      },
+    };
+
+    const tick = await ops.runTick({ budgetMs: 1_000, openRegionBatchSize: 1 }, handlers);
+    expect(preparedSeqs).toEqual([2]);
+    expect(db.jobs.get('prepare_country_c_2')?.state).toBe('done');
+    expect(db.jobs.has('open_region_c_2_1')).toBe(true);
+    expect(tick.generatedSlots).toBe(1);
   });
 });

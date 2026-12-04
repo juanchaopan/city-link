@@ -1,3 +1,4 @@
+import { SLOTS_PER_REGION } from '@city-link/terrain/codec';
 import type {
   CountryDoc,
   NewCountryBundle,
@@ -20,7 +21,8 @@ import {
   type StoredDoc,
 } from './db';
 
-const SLOTS_PER_REGION = 16;
+const BUNDLE_WRITE_BATCH_SIZE = 16;
+const MAX_TX_CONFLICT_RETRIES = 3;
 
 async function findById<T extends { id: string }>(
   collection: string,
@@ -56,27 +58,39 @@ async function addIgnoringDuplicate(
   }
 }
 
+async function addBatchIgnoringDuplicate(
+  db: CloudbaseDatabase,
+  collection: string,
+  docs: readonly { id: string }[],
+): Promise<void> {
+  for (let i = 0; i < docs.length; i += BUNDLE_WRITE_BATCH_SIZE) {
+    const chunk = docs.slice(i, i + BUNDLE_WRITE_BATCH_SIZE);
+    await Promise.all(chunk.map((doc) => addIgnoringDuplicate(db, collection, toStoredDoc(doc))));
+  }
+}
+
 async function createBundleInCloudbase(
   db: CloudbaseDatabase,
   bundle: NewCountryBundle,
 ): Promise<{ created: boolean; country: CountryDoc }> {
-  const created = await addIgnoringDuplicate(db, 'country', toStoredDoc(bundle.country));
-  if (!created) {
-    const existing = await getDocOrNull<StoredDoc<CountryDoc>>(
-      db.collection('country').doc(bundle.country.id),
-    );
-    return { created: false, country: existing ? fromStoredDoc(existing) : bundle.country };
+  const existing = await getDocOrNull<StoredDoc<CountryDoc>>(
+    db.collection('country').doc(bundle.country.id),
+  );
+  if (existing) {
+    return { created: false, country: fromStoredDoc(existing) };
   }
 
   await addIgnoringDuplicate(db, 'river_network', toStoredDoc(bundle.riverNetwork));
-  for (const region of bundle.regions) {
-    await addIgnoringDuplicate(db, 'region', toStoredDoc(region));
-  }
-  for (const slot of bundle.slots) {
-    await addIgnoringDuplicate(db, 'slot', toStoredDoc(slot));
-  }
-  for (const gw of bundle.gateways) {
-    await addIgnoringDuplicate(db, 'gateway', toStoredDoc(gw));
+  await addBatchIgnoringDuplicate(db, 'region', bundle.regions);
+  await addBatchIgnoringDuplicate(db, 'slot', bundle.slots);
+  await addBatchIgnoringDuplicate(db, 'gateway', bundle.gateways);
+
+  const created = await addIgnoringDuplicate(db, 'country', toStoredDoc(bundle.country));
+  if (!created) {
+    const raced = await getDocOrNull<StoredDoc<CountryDoc>>(
+      db.collection('country').doc(bundle.country.id),
+    );
+    return { created: false, country: raced ? fromStoredDoc(raced) : bundle.country };
   }
   return { created: true, country: bundle.country };
 }
@@ -114,7 +128,7 @@ async function tryHoldSlotInCloudbase(
   }
 }
 
-async function incrementRegionInCloudbase(
+async function runIncrementRegionTx(
   db: CloudbaseDatabase,
   regionId: string,
 ): Promise<RegionDoc | null> {
@@ -133,21 +147,37 @@ async function incrementRegionInCloudbase(
   });
 }
 
+async function incrementRegionInCloudbase(
+  db: CloudbaseDatabase,
+  regionId: string,
+): Promise<RegionDoc | null> {
+  for (let attempt = 0; attempt < MAX_TX_CONFLICT_RETRIES; attempt += 1) {
+    try {
+      return await runIncrementRegionTx(db, regionId);
+    } catch (error) {
+      if (!isDuplicateKeyOrConflictError(error) || attempt + 1 >= MAX_TX_CONFLICT_RETRIES) {
+        throw error;
+      }
+    }
+  }
+  return null;
+}
+
 async function openRegionInCloudbase(
   db: CloudbaseDatabase,
   regionId: string,
   openedAt: number,
 ): Promise<void> {
   await db
+    .collection('slot')
+    .where({ region_id: regionId, city_id: null })
+    .update({ data: { free: true } });
+  await db
     .collection('region')
     .doc(regionId)
     .update({
       data: { state: 'open', opened_at: openedAt },
     });
-  await db
-    .collection('slot')
-    .where({ region_id: regionId, city_id: null })
-    .update({ data: { free: true } });
 }
 
 async function querySlotsByCoords(
@@ -186,15 +216,6 @@ async function queryFreeSlotsOrdered(
   return res.data.map(fromStoredDoc);
 }
 
-async function findLatestCountryInCloudbase(): Promise<CountryDoc | null> {
-  const res = await getDatabase()
-    .collection('country')
-    .orderBy('seq', 'desc')
-    .limit(1)
-    .get<StoredDoc<CountryDoc>>();
-  return res.data[0] ? fromStoredDoc(res.data[0]) : null;
-}
-
 async function releaseSlotHoldInCloudbase(slotId: string, playerId: string): Promise<void> {
   await getDatabase()
     .collection('slot')
@@ -216,7 +237,6 @@ async function saveSlotSummaryInCloudbase(
 export function createCloudbaseWorldRepository(): WorldRepository {
   return {
     findCountryById: (id) => findById<CountryDoc>('country', id),
-    findLatestCountry: findLatestCountryInCloudbase,
     createCountryBundleIdempotent: (bundle) => createBundleInCloudbase(getDatabase(), bundle),
     findRegionById: (id) => findById<RegionDoc>('region', id),
     listRegionsByCountry: async (countryId) =>
@@ -250,10 +270,14 @@ export function createCloudbaseWorldRepository(): WorldRepository {
       await getDatabase().collection('slot_offer').doc(offerId).update({ data: patch });
     },
     async findBorderPairsByIds(ids) {
-      const loaded = await Promise.all(
-        ids.map((id) => findById<WorldBorderPairView>('border_pair', id)),
-      );
-      return loaded.filter((doc): doc is WorldBorderPairView => doc !== null);
+      if (ids.length === 0) return [];
+      const db = getDatabase();
+      const res = await db
+        .collection('border_pair')
+        .where({ _id: db.command.in(ids) })
+        .limit(CLOUDBASE_MAX_LIMIT)
+        .get<StoredDoc<WorldBorderPairView>>();
+      return res.data.map(fromStoredDoc);
     },
   };
 }

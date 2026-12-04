@@ -21,7 +21,14 @@ const DUPLICATE_CONFLICT_PATTERNS = [
   'already exist',
 ];
 
-const NOT_FOUND_PATTERNS = ['does not exist', 'not exist', 'not found', 'document.get:fail'];
+const NOT_FOUND_CODES = new Set<string>(['DOCUMENT_NOT_FOUND', 'DATABASE_DOCUMENT_NOT_EXIST']);
+
+const NOT_FOUND_PATTERNS = [
+  'does not exist',
+  'not exist',
+  'document_not_found',
+  'database_document_not_exist',
+];
 
 export interface CloudbaseQueryResult<T> {
   data: T[];
@@ -95,15 +102,12 @@ function extractErrorText(error: unknown): string {
   return typeof error === 'string' ? error : '';
 }
 
-function hasConflictCode(error: unknown): boolean {
+function hasErrorCode(error: unknown, codes: ReadonlySet<string>): boolean {
   if (typeof error !== 'object' || error === null) return false;
   const record = error as Record<string, unknown>;
   for (const key of ['errCode', 'code']) {
     const value = record[key];
-    if (
-      (typeof value === 'string' || typeof value === 'number') &&
-      DUPLICATE_CONFLICT_CODES.has(String(value))
-    ) {
+    if ((typeof value === 'string' || typeof value === 'number') && codes.has(String(value))) {
       return true;
     }
   }
@@ -112,13 +116,14 @@ function hasConflictCode(error: unknown): boolean {
 
 /** 判断云数据库异常是否为主键重复或事务写冲突。 */
 export function isDuplicateKeyOrConflictError(error: unknown): boolean {
-  if (hasConflictCode(error)) return true;
+  if (hasErrorCode(error, DUPLICATE_CONFLICT_CODES)) return true;
   const normalized = extractErrorText(error).toLowerCase();
   return DUPLICATE_CONFLICT_PATTERNS.some((pattern) => normalized.includes(pattern));
 }
 
 /** 判断 doc(id).get() 异常是否为文档不存在（wx-server-sdk 在单文档缺失时会抛错）。 */
 export function isDocumentNotFoundError(error: unknown): boolean {
+  if (hasErrorCode(error, NOT_FOUND_CODES)) return true;
   const normalized = extractErrorText(error).toLowerCase();
   return NOT_FOUND_PATTERNS.some((pattern) => normalized.includes(pattern));
 }

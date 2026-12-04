@@ -100,15 +100,17 @@ async function handleSlotAction(
     services.ops.isNewPlayerPaused(),
   ]);
   const previousCityName = await services.city.findLatestHistoryCityName(player.id);
-  if (request.action === 'slot.select') {
-    return services.world.selectSlot({
-      player,
-      slotId: request.slotId,
-      newPlayerPaused,
-      previousCityName,
-    });
-  }
-  return services.world.previewSlot({ player, newPlayerPaused, previousCityName });
+  const result =
+    request.action === 'slot.select'
+      ? await services.world.selectSlot({
+          player,
+          slotId: request.slotId,
+          newPlayerPaused,
+          previousCityName,
+        })
+      : await services.world.previewSlot({ player, newPlayerPaused, previousCityName });
+  await services.city.markEndedCitiesSeen(player.id);
+  return result;
 }
 
 async function dispatch(

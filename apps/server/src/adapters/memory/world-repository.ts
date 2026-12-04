@@ -1,3 +1,4 @@
+import { SLOTS_PER_REGION } from '@city-link/terrain/codec';
 import type {
   NewCountryBundle,
   RegionDoc,
@@ -9,8 +10,6 @@ import type {
   WorldRepository,
 } from '../../modules/world/repository/world-repository';
 import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
-
-const SLOTS_PER_REGION = 16;
 
 function insertBundle(
   db: MemoryDatabase,
@@ -169,10 +168,6 @@ export function createMemoryWorldRepository(
 ): WorldRepository {
   return {
     findCountryById: (id) => Promise.resolve(cloneMapDoc(db.countries, id)),
-    findLatestCountry() {
-      const latest = Array.from(db.countries.values()).sort((a, b) => b.seq - a.seq)[0];
-      return Promise.resolve(latest ? cloneRecord(latest) : null);
-    },
     createCountryBundleIdempotent: (bundle) => Promise.resolve(insertBundle(db, bundle)),
     findRegionById: (id) => Promise.resolve(cloneMapDoc(db.regions, id)),
     listRegionsByCountry: (countryId) => Promise.resolve(listRegionsInMemory(db, countryId)),

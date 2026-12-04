@@ -16,6 +16,7 @@ export interface CityDoc {
   status: CityStatus;
   ended_at: number | null;
   end_reason: string | null;
+  end_seen_at: number | null;
   session_id: string;
   session_at: number;
   config_version: number;
@@ -50,7 +51,6 @@ export interface CityInboxDoc {
   id: string;
   city_id: string;
   credit_seq: number;
-  border_version: number;
   ports_version: number;
   mail_version: number;
   adjust_flag: boolean;
@@ -133,6 +133,7 @@ export interface CityRepository {
   listCitiesByPlayer(playerId: string): Promise<CityDoc[]>;
   updateCitySession(cityId: string, sessionId: string, sessionAt: number): Promise<void>;
   updateCitySessionAt(cityId: string, sessionAt: number): Promise<void>;
+  markHistoryCitiesEndSeen(playerId: string, seenAt: number): Promise<void>;
   listPendingCredits(cityId: string, afterSeq: number): Promise<CreditDoc[]>;
   backfillBorderPairCity(pairId: string, slotId: string, cityId: string): Promise<boolean>;
   deliverMoveInMailIdempotent(mail: MailDoc, neighborCityId: string): Promise<boolean>;

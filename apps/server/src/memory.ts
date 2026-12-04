@@ -30,8 +30,6 @@ import { buildCountryBundle, type NewCountryBundle, type WorldRepository } from 
 const LOCAL_OPENID = 'local-player';
 const INITIAL_REGION_ID = 'c_1_1';
 
-export type MemoryBackend = (request: unknown) => Promise<GameResponse>;
-
 export interface MemoryServerOptions {
   now?: () => number;
   pregenerateInitialRegion?: boolean;
@@ -90,6 +88,11 @@ function getOrGenerateRegionOneTerrain(slotId: string): CachedSlotTerrain | null
   if (!cSlot) return null;
 
   const generated = generateSlot(layout, cSlot);
+  if (!generated.report.ok) {
+    throw new Error(
+      `位置 ${slot.id} 地形验收未通过: ${generated.report.failures.join(', ') || 'unknown'}`,
+    );
+  }
   const terrainVersion = generated.terrain.header.terrainVersion;
   const path = buildTerrainFilePath(bundle.country.seq, terrainVersion, slot.id);
   const entry: CachedSlotTerrain = {
@@ -166,6 +169,14 @@ function wrapWorldRepositoryForLazyHydration(
     findSlotById(slotId) {
       hydrateSlotTerrainIntoDb(db, slotId);
       return inner.findSlotById(slotId);
+    },
+    async findFreeSlotsOrdered(limit, afterOrderKey) {
+      const slots = await inner.findFreeSlotsOrdered(limit, afterOrderKey);
+      return slots.map((slot) => {
+        hydrateSlotTerrainIntoDb(db, slot.id);
+        const hydrated = db.slots.get(slot.id);
+        return hydrated ? cloneRecord(hydrated) : slot;
+      });
     },
     tryHoldSlot(input) {
       hydrateSlotTerrainIntoDb(db, input.slotId);
@@ -270,10 +281,4 @@ export function createMemoryServer(options: MemoryServerOptions = {}): MemorySer
     },
     database: db,
   };
-}
-
-/** 在浏览器进程里运行的内存后端兼容入口，供本地开发与网页版使用。 */
-export function createMemoryBackend(): MemoryBackend {
-  const server = createMemoryServer();
-  return (request) => server.call(request);
 }

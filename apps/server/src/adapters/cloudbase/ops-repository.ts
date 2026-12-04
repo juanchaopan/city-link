@@ -6,38 +6,40 @@ import type {
   OpsSwitchRepository,
 } from '../../modules/ops/repository/ops-repository';
 import {
+  fromStoredDoc,
   getDatabase,
   getDocOrNull,
   isDuplicateKeyOrConflictError,
+  toStoredDoc,
   type CloudbaseDatabase,
+  type StoredDoc,
 } from './db';
 
-type StoredJob = Omit<JobDoc, 'id'> & { _id: string };
 interface StoredSwitch {
   _id: string;
   value: unknown;
   updated_at: number;
 }
 
-function fromStoredJob(doc: StoredJob): JobDoc {
-  const { _id, ...rest } = doc;
-  return { id: _id, ...rest };
+interface ClaimJobParams {
+  jobId: string;
+  owner: string;
+  leaseUntil: number;
+  nowMs: number;
 }
 
 async function claimJobInTransaction(
   db: CloudbaseDatabase,
-  jobId: string,
-  owner: string,
-  leaseUntil: number,
-  nowMs: number,
+  params: ClaimJobParams,
 ): Promise<JobDoc | null> {
+  const { jobId, owner, leaseUntil, nowMs } = params;
   try {
     return await db.runTransaction(async (tx) => {
-      const current = await getDocOrNull<StoredJob>(tx.collection('job_queue').doc(jobId));
+      const current = await getDocOrNull<StoredDoc<JobDoc>>(tx.collection('job_queue').doc(jobId));
       if (!current) return null;
       const available =
-        current.state === 'pending' ||
-        (current.state === 'running' && current.lease_until <= nowMs);
+        (current.state === 'pending' || current.state === 'running') &&
+        current.lease_until <= nowMs;
       if (!available) return null;
 
       await tx
@@ -47,7 +49,7 @@ async function claimJobInTransaction(
           data: { state: 'running', owner, lease_until: leaseUntil, updated_at: nowMs },
         });
       return {
-        ...fromStoredJob(current),
+        ...fromStoredDoc(current),
         state: 'running',
         owner,
         lease_until: leaseUntil,
@@ -62,14 +64,13 @@ async function claimJobInTransaction(
 
 async function enqueueJobInCloudbase(job: JobDoc): Promise<JobDoc> {
   const db = getDatabase();
-  const { id, ...rest } = job;
   try {
-    await db.collection('job_queue').add({ data: { _id: id, ...rest } });
+    await db.collection('job_queue').add({ data: toStoredDoc(job) });
     return job;
   } catch (error) {
     if (!isDuplicateKeyOrConflictError(error)) throw error;
-    const existing = await getDocOrNull<StoredJob>(db.collection('job_queue').doc(id));
-    return existing ? fromStoredJob(existing) : job;
+    const existing = await getDocOrNull<StoredDoc<JobDoc>>(db.collection('job_queue').doc(job.id));
+    return existing ? fromStoredDoc(existing) : job;
   }
 }
 
@@ -78,11 +79,12 @@ async function acquireJobInCloudbase(
   owner: string,
   leaseUntil: number,
   nowMs: number,
+  excludeIds?: ReadonlySet<string>,
 ): Promise<JobDoc | null> {
   const db = getDatabase();
   const _ = db.command;
   const condition = _.or([
-    { kind, state: 'pending' },
+    { kind, state: 'pending', lease_until: _.lte(nowMs) },
     { kind, state: 'running', lease_until: _.lte(nowMs) },
   ]) as Record<string, unknown>;
   const res = await db
@@ -90,10 +92,16 @@ async function acquireJobInCloudbase(
     .where(condition)
     .orderBy('updated_at', 'asc')
     .limit(10)
-    .get<StoredJob>();
+    .get<StoredDoc<JobDoc>>();
 
   for (const candidate of res.data) {
-    const claimed = await claimJobInTransaction(db, candidate._id, owner, leaseUntil, nowMs);
+    if (excludeIds?.has(candidate._id)) continue;
+    const claimed = await claimJobInTransaction(db, {
+      jobId: candidate._id,
+      owner,
+      leaseUntil,
+      nowMs,
+    });
     if (claimed) return claimed;
   }
   return null;
@@ -133,7 +141,7 @@ export function createCloudbaseJobQueueRepository(): JobQueueRepository {
           data: {
             retries: update.retries,
             state: update.state,
-            lease_until: 0,
+            lease_until: update.leaseUntil,
             owner: null,
             updated_at: update.updatedAt,
           },

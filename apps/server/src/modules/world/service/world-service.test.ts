@@ -50,6 +50,34 @@ function seedHeldOffer(
   });
 }
 
+async function prepareAndPreviewSlot(server: MemoryServer, openid: string): Promise<string> {
+  await preparePlayer(server, openid);
+  const res = await server.call(
+    { action: 'slot.preview', protocolVersion: PROTOCOL_VERSION },
+    openid,
+  );
+  expect(res.ok).toBe(true);
+  if (!res.ok) throw new Error('slot.preview failed');
+  return slotPreviewResultSchema.parse(res.data).current.slotId;
+}
+
+function openRemainingRegionsWithFiveFreeInLast(server: MemoryServer): void {
+  for (const regId of ['c_1_3', 'c_1_4']) {
+    const reg = server.database.regions.get(regId);
+    if (reg) reg.state = 'open';
+  }
+  for (let seq = 1; seq <= 16; seq += 1) {
+    const slot = server.database.slots.get(`c_1_4_${String(seq)}`);
+    if (!slot) continue;
+    slot.terrain_ready = true;
+    slot.terrain_file_id = `memory://terrain/c1/v1/${slot.id}.bin.gz`;
+    slot.free = seq > 11;
+    slot.city_id = seq <= 11 ? `bot_${String(seq)}` : null;
+  }
+  const reg4 = server.database.regions.get('c_1_4');
+  if (reg4) reg4.city_count = 11;
+}
+
 describe('世界服务：位置分配、留位、旧线头预览与分段开地区', () => {
   it('按国家 → 地区 → 位置 1..16 顺序分配空位，并跳过他人有效留位', async () => {
     const server = createMemoryServer({ now: () => 1_700_000_000_000 });
@@ -298,18 +326,19 @@ describe('世界服务：位置分配、留位、旧线头预览与分段开地�
     expect(afterOpen.ok).toBe(true);
   }, 15_000);
 
-  it('地区剩余 <= 4 个空位时预生成下一地区，国家最后 1 地区剩 <= 4 个空位时预生成下一国家', async () => {
-    const server = createMemoryServer({ now: () => 1_700_000_000_000 });
+  it('地区剩余 <= 4 个空位时预生成下一地区，末地区剩 <= 4 空位时入队 prepare_country，已开放下区不连锁预生成', async () => {
+    const nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
 
     // 占满 c_1_1 的前 11 个位置（剩 5 个空位，尚未触发预生成）
     for (let i = 1; i <= 11; i += 1) {
       const openid = `p-r1-${String(i)}`;
-      await preparePlayer(server, openid);
+      const slotId = await prepareAndPreviewSlot(server, openid);
       const created = await server.call(
         {
           action: 'city.create',
           protocolVersion: PROTOCOL_VERSION,
-          slotId: `c_1_1_${String(i)}`,
+          slotId,
           name: `城一${String(i)}`,
         },
         openid,
@@ -319,12 +348,12 @@ describe('世界服务：位置分配、留位、旧线头预览与分段开地�
     expect(server.database.jobs.has('open_region_c_1_2')).toBe(false);
 
     // 第 12 座城落成（剩 4 个空位 <= 4），应入队 open_region_c_1_2
-    await preparePlayer(server, 'p-r1-12');
+    const slot12 = await prepareAndPreviewSlot(server, 'p-r1-12');
     const twelfth = await server.call(
       {
         action: 'city.create',
         protocolVersion: PROTOCOL_VERSION,
-        slotId: 'c_1_1_12',
+        slotId: slot12,
         name: '城一12',
       },
       'p-r1-12',
@@ -332,23 +361,41 @@ describe('世界服务：位置分配、留位、旧线头预览与分段开地�
     expect(twelfth.ok).toBe(true);
     expect(server.database.jobs.has('open_region_c_1_2')).toBe(true);
 
-    // 模拟本国其余 3 个地区（c_1_2, c_1_3, c_1_4）均已开放，且 c_1_4 仅剩 5 个空位
-    for (const regId of ['c_1_2', 'c_1_3', 'c_1_4']) {
-      const reg = server.database.regions.get(regId);
-      if (reg) reg.state = 'open';
+    // 模拟 c_1_2 已开放后，在 c_1_1 建第 13/14/15 座城不会提前触发 c_1_3、c_1_4 或 c_2
+    const reg2 = server.database.regions.get('c_1_2');
+    if (reg2) reg2.state = 'open';
+    for (let i = 13; i <= 15; i += 1) {
+      const openid = `p-r1-${String(i)}`;
+      const slotId = await prepareAndPreviewSlot(server, openid);
+      const created = await server.call(
+        {
+          action: 'city.create',
+          protocolVersion: PROTOCOL_VERSION,
+          slotId,
+          name: `城一${String(i)}`,
+        },
+        openid,
+      );
+      expect(created.ok).toBe(true);
     }
-    for (let seq = 1; seq <= 16; seq += 1) {
-      const slot = server.database.slots.get(`c_1_4_${String(seq)}`);
-      if (!slot) continue;
-      slot.terrain_ready = true;
-      slot.terrain_file_id = `memory://terrain/c1/v1/${slot.id}.bin.gz`;
-      slot.free = seq > 11;
-      slot.city_id = seq <= 11 ? `bot_${String(seq)}` : null;
-    }
-    const reg4 = server.database.regions.get('c_1_4');
-    if (reg4) reg4.city_count = 11;
+    expect(server.database.jobs.has('open_region_c_1_3')).toBe(false);
+    expect(server.database.jobs.has('open_region_c_1_4')).toBe(false);
+    expect(server.database.jobs.has('prepare_country_c_2')).toBe(false);
+    expect(server.database.countries.has('c_2')).toBe(false);
+
+    // 模拟本国其余地区已开放，且末地区 c_1_4 仅剩 5 个空位
+    openRemainingRegionsWithFiveFreeInLast(server);
 
     await preparePlayer(server, 'p-r4-12');
+    const enter4 = await server.call(
+      { action: 'enter', protocolVersion: PROTOCOL_VERSION },
+      'p-r4-12',
+    );
+    expect(enter4.ok).toBe(true);
+    if (!enter4.ok) return;
+    const p4Id = (enter4.data as { playerId: string }).playerId;
+    seedHeldOffer(server, p4Id, 'c_1_4_12', nowMs, nowMs + 60_000);
+
     const countryTrigger = await server.call(
       {
         action: 'city.create',
@@ -360,8 +407,71 @@ describe('世界服务：位置分配、留位、旧线头预览与分段开地�
     );
     expect(countryTrigger.ok).toBe(true);
 
-    // 应幂等创建第 2 国家 c_2 并入队其第 1 地区 open_region_c_2_1
+    // 建城请求不阻塞同步创建 c_2，而是入队幂等后台任务 prepare_country_c_2
+    expect(server.database.countries.has('c_2')).toBe(false);
+    expect(server.database.jobs.has('prepare_country_c_2')).toBe(true);
+
+    // 定时 tick 执行 prepare_country_c_2 后才创建 c_2 并入队 open_region_c_2_1
+    await server.runTick({ budgetMs: 2_000, openRegionBatchSize: 1 });
     expect(server.database.countries.has('c_2')).toBe(true);
     expect(server.database.jobs.has('open_region_c_2_1')).toBe(true);
+  });
+
+  it('slot.preview 正确拦截未同意隐私、受限账号、新玩家暂缓与已有在用城市', async () => {
+    const server = createMemoryServer({ now: () => 1_700_000_000_000 });
+
+    // 未同意隐私 -> BAD_REQUEST
+    const enter1 = await server.call(
+      { action: 'enter', protocolVersion: PROTOCOL_VERSION },
+      'openid-guard-1',
+    );
+    expect(enter1.ok).toBe(true);
+    expect(
+      await server.call(
+        { action: 'slot.preview', protocolVersion: PROTOCOL_VERSION },
+        'openid-guard-1',
+      ),
+    ).toMatchObject({ ok: false, code: 'BAD_REQUEST' });
+
+    // 同意隐私但开启 new_player_paused -> NEW_PLAYER_PAUSED
+    await preparePlayer(server, 'openid-guard-1');
+    server.setOpsSwitch('new_player_paused', true);
+    expect(
+      await server.call(
+        { action: 'slot.preview', protocolVersion: PROTOCOL_VERSION },
+        'openid-guard-1',
+      ),
+    ).toMatchObject({ ok: false, code: 'NEW_PLAYER_PAUSED' });
+    server.setOpsSwitch('new_player_paused', false);
+
+    // 已有在用城 -> SYNC_CONFLICT
+    const slotId = await prepareAndPreviewSlot(server, 'openid-guard-1');
+    const created = await server.call(
+      { action: 'city.create', protocolVersion: PROTOCOL_VERSION, slotId, name: '守卫城' },
+      'openid-guard-1',
+    );
+    expect(created.ok).toBe(true);
+    expect(
+      await server.call(
+        { action: 'slot.preview', protocolVersion: PROTOCOL_VERSION },
+        'openid-guard-1',
+      ),
+    ).toMatchObject({ ok: false, code: 'SYNC_CONFLICT' });
+
+    // 账号受限 -> ACCOUNT_RESTRICTED
+    await preparePlayer(server, 'openid-restricted-1');
+    const rEnter = await server.call(
+      { action: 'enter', protocolVersion: PROTOCOL_VERSION },
+      'openid-restricted-1',
+    );
+    if (!rEnter.ok) return;
+    const rPlayer = server.database.players.get((rEnter.data as { playerId: string }).playerId);
+    if (rPlayer) rPlayer.status = 'restricted';
+    expect(
+      await server.call(
+        { action: 'slot.preview', protocolVersion: PROTOCOL_VERSION },
+        'openid-restricted-1',
+      ),
+    ).toMatchObject({ ok: false, code: 'ACCOUNT_RESTRICTED' });
   });
 });

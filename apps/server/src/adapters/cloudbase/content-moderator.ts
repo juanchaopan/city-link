@@ -35,6 +35,12 @@ function interpretModerationResponse(response: MsgSecCheckResponse): ModerationO
   return 'unavailable';
 }
 
+function isRiskyModerationError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const record = error as Record<string, unknown>;
+  return record.errCode === RISKY_ERR_CODE || record.errcode === RISKY_ERR_CODE;
+}
+
 /** 微信云开发文本内容安全检查适配器（security.msgSecCheck v2, scene=2）。 */
 export function createCloudbaseContentModerator(): ContentModerator {
   return {
@@ -51,8 +57,8 @@ export function createCloudbaseContentModerator(): ContentModerator {
           content: text,
         });
         return interpretModerationResponse(response);
-      } catch {
-        return 'unavailable';
+      } catch (error) {
+        return isRiskyModerationError(error) ? 'reject' : 'unavailable';
       }
     },
   };

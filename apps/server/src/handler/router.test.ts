@@ -56,9 +56,11 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
 
   const world: WorldService = {
     ensureInitialCountry: vi.fn(),
-    ensureCountryBySeq: vi.fn(),
+    prepareCountry: vi.fn(),
     previewSlot: vi.fn(),
     selectSlot: vi.fn(),
+    assertClaimableSlotOffer: vi.fn(),
+    invalidateSlotOffer: vi.fn(),
     allocateReplacementSlot: vi.fn(),
     runOpenRegionBatch: vi.fn(),
     onCityCreated: vi.fn(),
@@ -70,6 +72,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     createCity: vi.fn(),
     enterCityBootstrap: () => Promise.resolve({ kind: 'none' }),
     resumeSession: vi.fn(),
+    markEndedCitiesSeen: vi.fn(() => Promise.resolve()),
     runCityMoveIn: vi.fn(),
     getNeighborCitySummaries: () => Promise.resolve(new Map()),
     findLatestHistoryCityName: () => Promise.resolve(null),

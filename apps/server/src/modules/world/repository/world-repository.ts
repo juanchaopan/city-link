@@ -150,7 +150,6 @@ export interface NewCountryBundle {
 /** world 模块数据访问接口。 */
 export interface WorldRepository {
   findCountryById(countryId: string): Promise<CountryDoc | null>;
-  findLatestCountry(): Promise<CountryDoc | null>;
   createCountryBundleIdempotent(
     bundle: NewCountryBundle,
   ): Promise<{ created: boolean; country: CountryDoc }>;

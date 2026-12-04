@@ -12,6 +12,7 @@ const SWITCH_CACHE_TTL_MS = 60_000;
 const DEFAULT_TICK_BUDGET_MS = 1_800;
 const DEFAULT_OPEN_REGION_BATCH_SIZE = 1;
 const DEFAULT_JOB_LEASE_MS = 30_000;
+const JOB_RETRY_BACKOFF_BASE_MS = 60_000;
 const MAX_JOB_RETRIES = 5;
 const NEW_PLAYER_PAUSED_KEY = 'new_player_paused';
 
@@ -29,6 +30,7 @@ export interface InitialCountryOutcome {
 export interface TickHandlers {
   ensureInitialCountry(): Promise<InitialCountryOutcome>;
   runCityMoveIn(cityId: string): Promise<void>;
+  runPrepareCountry(countrySeq: number): Promise<InitialCountryOutcome>;
   runOpenRegionBatch(regionId: string, batchSize: number): Promise<OpenRegionBatchOutcome>;
 }
 
@@ -70,8 +72,16 @@ interface TickContext {
   jobRepo: JobQueueRepository;
   now: () => number;
   handlers: TickHandlers;
+  enqueueJob: OpsService['enqueueJob'];
   owner: string;
   batchSize: number;
+  attemptedIds: Set<string>;
+}
+
+interface TickCounters {
+  executedMoveIns: number;
+  generatedSlots: number;
+  openedRegions: number;
 }
 
 function makeJobId(kind: JobKind, key: string): string {
@@ -98,17 +108,24 @@ function logJobFailure(
   );
 }
 
-async function handleJobError(
-  jobRepo: JobQueueRepository,
-  job: JobDoc,
-  owner: string,
-  now: () => number,
-  error: unknown,
-): Promise<void> {
+async function handleJobError(ctx: TickContext, job: JobDoc, error: unknown): Promise<void> {
   const retries = job.retries + 1;
   const state = retries >= MAX_JOB_RETRIES ? 'failed' : 'pending';
+  const nowMs = ctx.now();
+  const leaseUntil =
+    state === 'pending' ? nowMs + JOB_RETRY_BACKOFF_BASE_MS * 2 ** (retries - 1) : 0;
   logJobFailure(job, retries, state, error);
-  await jobRepo.failJob(job.id, owner, { retries, state, updatedAt: now() });
+  await ctx.jobRepo.failJob(job.id, ctx.owner, { retries, state, leaseUntil, updatedAt: nowMs });
+}
+
+function parseCountrySeq(job: JobDoc): number {
+  const fromPayload = job.payload.countrySeq;
+  if (typeof fromPayload === 'number' && Number.isInteger(fromPayload) && fromPayload > 0) {
+    return fromPayload;
+  }
+  const parsed = Number.parseInt(job.key.replace(/^c_/, ''), 10);
+  if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  throw new Error(`无效的 prepare_country 任务序号: ${job.key}`);
 }
 
 async function runSingleMoveInJob(ctx: TickContext, job: JobDoc): Promise<boolean> {
@@ -117,8 +134,22 @@ async function runSingleMoveInJob(ctx: TickContext, job: JobDoc): Promise<boolea
     await ctx.jobRepo.completeJob(job.id, ctx.owner, ctx.now());
     return true;
   } catch (error) {
-    await handleJobError(ctx.jobRepo, job, ctx.owner, ctx.now, error);
+    await handleJobError(ctx, job, error);
     return false;
+  }
+}
+
+async function runSinglePrepareCountryJob(ctx: TickContext, job: JobDoc): Promise<void> {
+  try {
+    const outcome = await ctx.handlers.runPrepareCountry(parseCountrySeq(job));
+    if (outcome.needsOpenRegion) {
+      await ctx.enqueueJob('open_region', outcome.firstRegionId, {
+        regionId: outcome.firstRegionId,
+      });
+    }
+    await ctx.jobRepo.completeJob(job.id, ctx.owner, ctx.now());
+  } catch (error) {
+    await handleJobError(ctx, job, error);
   }
 }
 
@@ -139,9 +170,55 @@ async function runSingleOpenRegionJob(
     });
     return { generatedSlots: outcome.generatedCount, openedRegions: 0 };
   } catch (error) {
-    await handleJobError(ctx.jobRepo, job, ctx.owner, ctx.now, error);
+    await handleJobError(ctx, job, error);
     return { generatedSlots: 0, openedRegions: 0 };
   }
+}
+
+async function runNextTickJob(ctx: TickContext, counters: TickCounters): Promise<boolean> {
+  const currentMs = ctx.now();
+  const leaseUntil = currentMs + DEFAULT_JOB_LEASE_MS;
+
+  const moveInJob = await ctx.jobRepo.acquireNextJob(
+    'city_move_in',
+    ctx.owner,
+    leaseUntil,
+    currentMs,
+    ctx.attemptedIds,
+  );
+  if (moveInJob) {
+    ctx.attemptedIds.add(moveInJob.id);
+    if (await runSingleMoveInJob(ctx, moveInJob)) counters.executedMoveIns += 1;
+    return true;
+  }
+
+  const countryJob = await ctx.jobRepo.acquireNextJob(
+    'prepare_country',
+    ctx.owner,
+    leaseUntil,
+    currentMs,
+    ctx.attemptedIds,
+  );
+  if (countryJob) {
+    ctx.attemptedIds.add(countryJob.id);
+    await runSinglePrepareCountryJob(ctx, countryJob);
+    return true;
+  }
+
+  const openJob = await ctx.jobRepo.acquireNextJob(
+    'open_region',
+    ctx.owner,
+    leaseUntil,
+    currentMs,
+    ctx.attemptedIds,
+  );
+  if (!openJob) return false;
+
+  ctx.attemptedIds.add(openJob.id);
+  const delta = await runSingleOpenRegionJob(ctx, openJob);
+  counters.generatedSlots += delta.generatedSlots;
+  counters.openedRegions += delta.openedRegions;
+  return true;
 }
 
 async function executeTickLoop(
@@ -149,38 +226,12 @@ async function executeTickLoop(
   startMs: number,
   budgetMs: number,
 ): Promise<TickResult> {
-  let executedMoveIns = 0;
-  let generatedSlots = 0;
-  let openedRegions = 0;
-
+  const counters: TickCounters = { executedMoveIns: 0, generatedSlots: 0, openedRegions: 0 };
   while (ctx.now() - startMs < budgetMs) {
-    const currentMs = ctx.now();
-    const leaseUntil = currentMs + DEFAULT_JOB_LEASE_MS;
-    const moveInJob = await ctx.jobRepo.acquireNextJob(
-      'city_move_in',
-      ctx.owner,
-      leaseUntil,
-      currentMs,
-    );
-    if (moveInJob) {
-      if (await runSingleMoveInJob(ctx, moveInJob)) executedMoveIns += 1;
-      continue;
-    }
-
-    const openJob = await ctx.jobRepo.acquireNextJob(
-      'open_region',
-      ctx.owner,
-      leaseUntil,
-      currentMs,
-    );
-    if (!openJob) break;
-
-    const delta = await runSingleOpenRegionJob(ctx, openJob);
-    generatedSlots += delta.generatedSlots;
-    openedRegions += delta.openedRegions;
+    const progressed = await runNextTickJob(ctx, counters);
+    if (!progressed) break;
   }
-
-  return { executedMoveIns, generatedSlots, openedRegions, elapsedMs: ctx.now() - startMs };
+  return { ...counters, elapsedMs: ctx.now() - startMs };
 }
 
 async function readCachedSwitch(
@@ -248,8 +299,10 @@ async function runTickWithDeps(
       jobRepo: deps.jobRepository,
       now: deps.now,
       handlers,
+      enqueueJob: deps.enqueueJob,
       owner: deps.generateId(),
       batchSize,
+      attemptedIds: new Set<string>(),
     },
     startMs,
     budgetMs,
@@ -257,9 +310,7 @@ async function runTickWithDeps(
 }
 
 /** 运营模块服务：时间探测、配置版本校验、带 60 秒实例缓存的开关与定时任务接力。 */
-export function createOpsService(depsOrNow: OpsServiceDependencies | (() => number)): OpsService {
-  const deps: OpsServiceDependencies =
-    typeof depsOrNow === 'function' ? { now: depsOrNow } : depsOrNow;
+export function createOpsService(deps: OpsServiceDependencies): OpsService {
   const { now, jobRepository, switchRepository } = deps;
   const generateId: IdGenerator = deps.generateId ?? (() => `tick-${String(now())}`);
   const switchCache = new Map<string, SwitchCacheEntry>();

@@ -1,5 +1,5 @@
 /** job_queue 支持的分段任务种类。 */
-export type JobKind = 'open_region' | 'city_move_in';
+export type JobKind = 'open_region' | 'city_move_in' | 'prepare_country';
 
 /** job_queue 任务状态。 */
 export type JobState = 'pending' | 'running' | 'done' | 'failed';
@@ -33,6 +33,7 @@ export interface JobQueueRepository {
     owner: string,
     leaseUntil: number,
     nowMs: number,
+    excludeIds?: ReadonlySet<string>,
   ): Promise<JobDoc | null>;
   completeJob(jobId: string, owner: string, nowMs: number): Promise<void>;
   rescheduleJob(
@@ -43,7 +44,12 @@ export interface JobQueueRepository {
   failJob(
     jobId: string,
     owner: string,
-    update: { retries: number; state: 'pending' | 'failed'; updatedAt: number },
+    update: {
+      retries: number;
+      state: 'pending' | 'failed';
+      leaseUntil: number;
+      updatedAt: number;
+    },
   ): Promise<void>;
 }
 

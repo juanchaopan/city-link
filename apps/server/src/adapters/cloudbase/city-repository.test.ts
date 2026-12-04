@@ -3,10 +3,14 @@ import type { CreateCityTxInput, MailDoc } from '../../modules/city/repository/c
 
 interface MockDbState {
   tables: Map<string, Map<string, Record<string, unknown>>>;
+  txConflictsRemaining: number;
+  whereInCalls: number;
 }
 
 const mockDb: MockDbState = vi.hoisted(() => ({
   tables: new Map(),
+  txConflictsRemaining: 0,
+  whereInCalls: 0,
 }));
 
 function getTable(name: string): Map<string, Record<string, unknown>> {
@@ -29,6 +33,17 @@ function applyUpdate(doc: Record<string, unknown>, data: Record<string, unknown>
   }
 }
 
+function matchWhere(doc: Record<string, unknown>, cond: Record<string, unknown>): boolean {
+  for (const [k, v] of Object.entries(cond)) {
+    if (typeof v === 'object' && v !== null && '$in' in v) {
+      if (!(v as { $in: unknown[] }).$in.includes(doc[k])) return false;
+      continue;
+    }
+    if (doc[k] !== v) return false;
+  }
+  return true;
+}
+
 vi.mock('wx-server-sdk', () => ({
   default: {
     DYNAMIC_CURRENT_ENV: 'current',
@@ -36,9 +51,34 @@ vi.mock('wx-server-sdk', () => ({
     database: () => ({
       command: {
         gt: (v: unknown) => ({ $gt: v }),
+        in: (v: readonly unknown[]) => ({ $in: v }),
         inc: (delta: number) => ({ $inc: delta }),
       },
       collection: (name: string) => ({
+        where: (cond: Record<string, unknown>) => {
+          const query = {
+            orderBy: () => query,
+            limit: () => query,
+            get: () => {
+              if (cond._id && typeof cond._id === 'object' && '$in' in cond._id) {
+                mockDb.whereInCalls += 1;
+              }
+              const data = Array.from(getTable(name).values()).filter((d) => matchWhere(d, cond));
+              return Promise.resolve({ data: data.map((d) => ({ ...d })) });
+            },
+            update: ({ data }: { data: Record<string, unknown> }) => {
+              let updated = 0;
+              for (const doc of getTable(name).values()) {
+                if (matchWhere(doc, cond)) {
+                  applyUpdate(doc, data);
+                  updated += 1;
+                }
+              }
+              return Promise.resolve({ stats: { updated } });
+            },
+          };
+          return query;
+        },
         doc: (id: string) => ({
           get: () => {
             const doc = getTable(name).get(id);
@@ -56,8 +96,12 @@ vi.mock('wx-server-sdk', () => ({
           },
         }),
       }),
-      runTransaction: async <T>(run: (tx: unknown) => Promise<T>): Promise<T> =>
-        run({
+      runTransaction: async <T>(run: (tx: unknown) => Promise<T>): Promise<T> => {
+        if (mockDb.txConflictsRemaining > 0) {
+          mockDb.txConflictsRemaining -= 1;
+          throw new Error('DATABASE_TRANSACTION_CONFLICT');
+        }
+        return run({
           collection: (name: string) => ({
             doc: (id: string) => ({
               get: () => {
@@ -80,7 +124,8 @@ vi.mock('wx-server-sdk', () => ({
               return Promise.resolve({ _id: id });
             },
           }),
-        }),
+        });
+      },
     }),
   },
 }));
@@ -106,6 +151,7 @@ function sampleTxInput(playerId: string, slotId: string): CreateCityTxInput {
       status: 'active',
       ended_at: null,
       end_reason: null,
+      end_seen_at: null,
       session_id: 'sess-1',
       session_at: 1_700_000_000_000,
       config_version: 1,
@@ -136,7 +182,6 @@ function sampleTxInput(playerId: string, slotId: string): CreateCityTxInput {
       id: cityId,
       city_id: cityId,
       credit_seq: 1,
-      border_version: 0,
       ports_version: 0,
       mail_version: 0,
       adjust_flag: false,
@@ -158,9 +203,26 @@ function sampleTxInput(playerId: string, slotId: string): CreateCityTxInput {
   };
 }
 
+function sampleMail(): MailDoc {
+  return {
+    id: 'move_in_p2_1_p1_1',
+    player_id: 'p1',
+    city_id: 'p1_1',
+    category: 'notice',
+    kind: 'neighbor_moved_in',
+    payload: { cityId: 'p2_1' },
+    created_at: 1_700_000_000_000,
+    read_at: null,
+    resolved_at: null,
+    expires_at: null,
+  };
+}
+
 describe('云开发 city 仓储', () => {
   beforeEach(() => {
     mockDb.tables.clear();
+    mockDb.txConflictsRemaining = 0;
+    mockDb.whereInCalls = 0;
   });
 
   it('在单个 doc() 事务中写入全部 7 份文档，并拒绝重复建城与抢位', async () => {
@@ -176,13 +238,11 @@ describe('云开发 city 仓储', () => {
       held_for: 'start',
     });
 
-    // p2 不能抢占 p1 有效留位
     expect(await repo.createCityTransaction(sampleTxInput('p2', 'c_1_1_1'))).toEqual({
       ok: false,
       reason: 'SLOT_TAKEN',
     });
 
-    // p1 成功提交 7 文档事务
     expect(await repo.createCityTransaction(sampleTxInput('p1', 'c_1_1_1'))).toEqual({ ok: true });
     expect(getTable('slot').get('c_1_1_1')).toMatchObject({ free: false, city_id: 'p1_1' });
     expect(getTable('player').get('p1')).toMatchObject({ city_id: 'p1_1', city_count: 1 });
@@ -192,33 +252,67 @@ describe('云开发 city 仓储', () => {
     expect(getTable('credit_counter').has('p1_1')).toBe(true);
     expect(getTable('credit').has('opening:p1_1')).toBe(true);
 
-    // 同一玩家并发再次建城返回 PLAYER_ALREADY_HAS_CITY
     expect(await repo.createCityTransaction(sampleTxInput('p1', 'c_1_1_1'))).toEqual({
       ok: false,
       reason: 'PLAYER_ALREADY_HAS_CITY',
     });
   });
 
-  it('deliverMoveInMailIdempotent 仅首次写入站内信并递增 mail_version', async () => {
+  it('createCityTransaction 写冲突重试；耗尽重试且位置仍空闲时抛 SYNC_CONFLICT 而非误报 SLOT_TAKEN', async () => {
+    const repo = createCloudbaseCityRepository();
+    getTable('player').set('p1', { _id: 'p1', city_id: null, city_count: 0, nickname: '' });
+    getTable('slot').set('c_1_1_1', {
+      _id: 'c_1_1_1',
+      free: true,
+      city_id: null,
+      held_by: 'p1',
+      held_until: 1_700_001_800_000,
+      held_for: 'start',
+    });
+
+    // 连续 3 次写冲突且 slot 仍属于 p1 -> 抛 SYNC_CONFLICT，不误判 SLOT_TAKEN
+    mockDb.txConflictsRemaining = 3;
+    await expect(repo.createCityTransaction(sampleTxInput('p1', 'c_1_1_1'))).rejects.toMatchObject({
+      code: 'SYNC_CONFLICT',
+    });
+
+    // 临时冲突 1 次后重试成功
+    mockDb.txConflictsRemaining = 1;
+    expect(await repo.createCityTransaction(sampleTxInput('p1', 'c_1_1_1'))).toEqual({ ok: true });
+  });
+
+  it('deliverMoveInMailIdempotent 区分重复键与 city_inbox 写冲突：冲突未落库时重试并在耗尽后抛错', async () => {
     const repo = createCloudbaseCityRepository();
     getTable('city_inbox').set('p1_1', { _id: 'p1_1', mail_version: 0 });
-    const mail: MailDoc = {
-      id: 'move_in_p2_1_p1_1',
-      player_id: 'p1',
-      city_id: 'p1_1',
-      category: 'notice',
-      kind: 'neighbor_moved_in',
-      payload: { cityId: 'p2_1' },
-      created_at: 1_700_000_000_000,
-      read_at: null,
-      resolved_at: null,
-      expires_at: null,
-    };
+    const mail = sampleMail();
 
+    // 连续 3 次事务冲突且 mail 实际未写入 -> 必须抛出而非静默返回 false
+    mockDb.txConflictsRemaining = 3;
+    await expect(repo.deliverMoveInMailIdempotent(mail, 'p1_1')).rejects.toThrow(
+      'DATABASE_TRANSACTION_CONFLICT',
+    );
+    expect(getTable('mail').has(mail.id)).toBe(false);
+
+    // 瞬时冲突 1 次后重试成功，mail_version + 1
+    mockDb.txConflictsRemaining = 1;
     expect(await repo.deliverMoveInMailIdempotent(mail, 'p1_1')).toBe(true);
     expect(getTable('city_inbox').get('p1_1')?.mail_version).toBe(1);
 
+    // 邮件已存在时幂等返回 false
     expect(await repo.deliverMoveInMailIdempotent(mail, 'p1_1')).toBe(false);
     expect(getTable('city_inbox').get('p1_1')?.mail_version).toBe(1);
+  });
+
+  it('findCitiesByIds 使用单次 _.in 批量查询且空数组直接返回', async () => {
+    const repo = createCloudbaseCityRepository();
+    expect(await repo.findCitiesByIds([])).toEqual([]);
+    expect(mockDb.whereInCalls).toBe(0);
+
+    const tx = sampleTxInput('p1', 'c_1_1_1');
+    getTable('city').set('p1_1', { _id: 'p1_1', ...tx.city });
+    const found = await repo.findCitiesByIds(['p1_1', 'missing']);
+    expect(found).toHaveLength(1);
+    expect(found[0]?.id).toBe('p1_1');
+    expect(mockDb.whereInCalls).toBe(1);
   });
 });

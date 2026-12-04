@@ -52,6 +52,11 @@ export function createTerrainService(storage: TerrainStorage): TerrainService {
   return {
     async generateAndStoreSlotTerrain({ countrySeq, slotId, countryLayout, countrySlot }) {
       const generated = generateSlot(countryLayout, countrySlot);
+      if (!generated.report.ok) {
+        throw new Error(
+          `位置 ${slotId} 地形验收未通过: ${generated.report.failures.join(', ') || 'unknown'}`,
+        );
+      }
       const terrainVersion = generated.terrain.header.terrainVersion;
       const path = buildTerrainFilePath(countrySeq, terrainVersion, slotId);
       const terrainFileId = await storage.putTerrainFile(path, generated.encoded);
