@@ -18,7 +18,7 @@ function approxMeasurePx(text: string): number {
   return width;
 }
 
-describe('1 级空城顶栏 HUD 布局与长名截断（COR-16）', () => {
+describe('1 级空城顶栏 HUD 布局与长名截断', () => {
   it('topY 位于微信胶囊下方时不再扣除 capsuleRight，保证 375px 竖屏有充足名牌宽度', () => {
     const wxMetrics: UiLayoutMetrics = {
       width: 375,

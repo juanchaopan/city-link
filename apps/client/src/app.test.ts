@@ -49,7 +49,7 @@ function makeFakePlatform(): {
   };
 }
 
-describe('app.ts 平台事件绑定（COR-18）', () => {
+describe('app.ts 平台事件绑定', () => {
   it('切离 naming 页或进入 naming.submitting 时自动调用 platform.dismissTextInput', () => {
     const store = createStore<StartFlowState>(makeLoadingState('connecting', 0, '连接中'));
     const controller = {

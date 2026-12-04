@@ -937,8 +937,8 @@ describe('在用城市、切后台重校、N1 会话冲突与 K1 历史城开新
   });
 });
 
-describe('审查问题回归测试（COR-12 / COR-17 / COR-18）', () => {
-  it('COR-12：地形解码失败时自动清理坏缓存，重试后重新拉取成功', async () => {
+describe('异常恢复、隐私授权与并发边界', () => {
+  it('地形解码失败时自动清理坏缓存，重试后重新拉取成功', async () => {
     const corrupted = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff]);
     const downloadTerrain = vi
       .fn()
@@ -964,7 +964,7 @@ describe('审查问题回归测试（COR-12 / COR-17 / COR-18）', () => {
     });
   });
 
-  it('COR-18：在 city 页触发隐私授权时主动切入 L2、仅在展示后曝光，同意后回调并回到城市', async () => {
+  it('在 city 页触发隐私授权时主动切入 L2、仅在展示后曝光，同意后回调并回到城市', async () => {
     const agreePrivacy = vi.fn((version: number) =>
       Promise.resolve({ privacyVersion: version, agreedAt: BASE_TIME, serverTime: BASE_TIME }),
     );
@@ -1007,7 +1007,7 @@ describe('审查问题回归测试（COR-12 / COR-17 / COR-18）', () => {
     });
   });
 
-  it('COR-17：开新城时服务端返回 previousCityName=null（降级默认名）时 A2 不预填旧默认名', async () => {
+  it('开新城时服务端返回 previousCityName=null（降级默认名）时 A2 不预填旧默认名', async () => {
     const client = createMockClient({
       enter: vi.fn(() =>
         Promise.resolve(
@@ -1038,7 +1038,7 @@ describe('审查问题回归测试（COR-12 / COR-17 / COR-18）', () => {
     });
   });
 
-  it('COR-17：A1 地形加载中进入 A2 再返回 A1 时复用已完成缓存或重拉地形，不卡死在加载态', async () => {
+  it('A1 地形加载中进入 A2 再返回 A1 时复用已完成缓存或重拉地形，不卡死在加载态', async () => {
     let resolveFirst: (bytes: Uint8Array) => void = () => undefined;
     let rejectSecond: (err: Error) => void = () => undefined;
     const downloadTerrain = vi
@@ -1101,7 +1101,7 @@ describe('审查问题回归测试（COR-12 / COR-17 / COR-18）', () => {
     expect(downloadTerrain).toHaveBeenCalledTimes(3);
   });
 
-  it('COR-17：selectOffer 失败仅写入 selectError 不污染 terrainError，且过期回包被丢弃', async () => {
+  it('selectOffer 失败仅写入 selectError 不污染 terrainError，且过期回包被丢弃', async () => {
     let resolveLateSelect: (res: SlotPreviewResult) => void = () => undefined;
     const selectSlot = vi
       .fn()
@@ -1149,7 +1149,7 @@ describe('审查问题回归测试（COR-12 / COR-17 / COR-18）', () => {
     expect(flow.store.get()).toMatchObject({ screen: 'privacy' });
   });
 
-  it('COR-17：verifySession 单飞保护且旧会话迟到回包/SESSION_EXPIRED 绝不踢掉新会话', async () => {
+  it('verifySession 单飞保护且旧会话迟到回包/SESSION_EXPIRED 绝不踢掉新会话', async () => {
     let rejectOldVerify: (err: Error) => void = () => undefined;
     const resumeSession = vi.fn(
       () =>

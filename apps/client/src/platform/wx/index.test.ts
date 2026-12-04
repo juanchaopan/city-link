@@ -142,7 +142,7 @@ function installMockWx(): MockWxEnv {
   };
 }
 
-describe('微信平台适配（COR-12 / COR-13 / COR-18）', () => {
+describe('微信平台适配', () => {
   afterEach(() => {
     const root = globalThis as unknown as Record<string, unknown>;
     delete root.wx;
@@ -150,7 +150,7 @@ describe('微信平台适配（COR-12 / COR-13 / COR-18）', () => {
     vi.clearAllMocks();
   });
 
-  it('COR-12：downloadFile 非 200 状态码立即拒绝且绝不落盘', async () => {
+  it('downloadFile 非 200 状态码立即拒绝且绝不落盘', async () => {
     const env = installMockWx();
     env.downloadFile.mockResolvedValue({ tempFilePath: '/tmp/err.html', statusCode: 404 });
     env.fs.files.set('/tmp/err.html', toArrayBuffer([0x3c, 0x68, 0x74, 0x6d, 0x6c]));
@@ -161,7 +161,7 @@ describe('微信平台适配（COR-12 / COR-13 / COR-18）', () => {
     expect(env.fs.renameSync).not.toHaveBeenCalled();
   });
 
-  it('COR-12：非 gzip 魔数拒绝落盘；合法 gzip 原子写入 tmp 再 rename，并支持 evictTerrainCache', async () => {
+  it('非 gzip 魔数拒绝落盘；合法 gzip 原子写入 tmp 再 rename，并支持 evictTerrainCache', async () => {
     const env = installMockWx();
     env.fs.files.set('/tmp/plain.bin', toArrayBuffer([0x00, 0x01, 0x02]));
     env.downloadFile.mockResolvedValueOnce({ tempFilePath: '/tmp/plain.bin', statusCode: 200 });
@@ -192,7 +192,7 @@ describe('微信平台适配（COR-12 / COR-13 / COR-18）', () => {
     }).not.toThrow();
   });
 
-  it('COR-13：wx.showKeyboard 使用 MAX_CITY_NAME_CODE_UNITS 上限，并在 fail 或 dismissTextInput 时清理三套监听', () => {
+  it('wx.showKeyboard 使用 MAX_CITY_NAME_CODE_UNITS 上限，并在 fail 或 dismissTextInput 时清理三套监听', () => {
     const env = installMockWx();
     const platform = createWxPlatform();
 
@@ -230,7 +230,7 @@ describe('微信平台适配（COR-12 / COR-13 / COR-18）', () => {
     expect(env.hideKeyboard).toHaveBeenCalledTimes(1);
   });
 
-  it('COR-18：onNeedPrivacyAuthorization 不预先上报曝光，仅在调用 notifyExposed 后才上报', () => {
+  it('onNeedPrivacyAuthorization 不预先上报曝光，仅在调用 notifyExposed 后才上报', () => {
     const env = installMockWx();
     const platform = createWxPlatform();
     const captured: PrivacyAuthorizationRequest[] = [];

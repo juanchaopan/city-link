@@ -49,7 +49,7 @@ function makeFakeElement(tagName: string): FakeElement {
   return el;
 }
 
-describe('网页平台适配（COR-12 / COR-18）', () => {
+describe('网页平台适配', () => {
   afterEach(() => {
     const root = globalThis as unknown as Record<string, unknown>;
     delete root.window;

@@ -27,7 +27,7 @@ describe('定点数噪声 fbm2D', () => {
       for (const seed of seeds) {
         maxSeen = Math.max(maxSeen, sampleFbmMaxForSeed(seed, octaves));
       }
-      // 确认采样覆盖到高值区间（旧版 norm >> 13 在 octaves >= 4 时此处会溢出 65535）
+      // 确认采样覆盖到高值区间，验证归一化后在峰值附近不溢出 65535
       expect(maxSeen).toBeGreaterThan(50_000);
     }
   });

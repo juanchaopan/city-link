@@ -143,7 +143,7 @@ function makeCityState(terrain: TerrainData | null): CityScreenState {
   };
 }
 
-describe('root-view 纹理复用判定（SIM-5）', () => {
+describe('root-view 纹理复用判定', () => {
   it('preview 仅倒计时、selectingSlotId 或 selectError 变化时允许原地复用地形纹理', () => {
     const terrainA = makeDummyTerrain(1);
     const terrainB = makeDummyTerrain(2);
