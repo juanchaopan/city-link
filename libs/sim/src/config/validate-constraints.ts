@@ -1,8 +1,11 @@
-import { BPS_SCALE } from './balance-v1';
+import { BPS_SCALE, CURRENCY_SUBUNIT_PER_YUAN } from './balance-v1';
 import type {
   BalanceConfig,
+  CostAndMaintenance,
+  DensityTierValues,
   LotDimensionRange,
   RewardBuildingConfig,
+  RewardModifierType,
   SatisfactionTierValues,
   TieredPolicyBps,
   Tuple3,
@@ -14,6 +17,10 @@ const PLAYABLE_CLIMATES = ['cold', 'temperate', 'hot'] as const;
 const LOW_MAINT_REWARD_IDS = ['city_hall', 'library', 'vocational_college'] as const;
 const MAX_FULL_CITY_BUILDINGS = 10_000;
 const ZONED_LAND_RATIO_BPS = 4_500;
+const SERVICE_COVERAGE_RATIO_BPS = 9_000;
+const REF_MAINT_TOLERANCE_BPS = 500;
+
+type ReferenceSatTier = 'neutral' | 'good';
 
 interface ReferenceLevelProfile {
   readonly level: number;
@@ -21,6 +28,7 @@ interface ReferenceLevelProfile {
   readonly avgStarBps: number;
   readonly waterwayStarBps: number;
   readonly employmentRateBps: number;
+  readonly satTier: ReferenceSatTier;
   readonly twoLane: number;
   readonly fourLane: number;
   readonly hwGround: number;
@@ -37,7 +45,8 @@ interface ReferenceLevelProfile {
   readonly parks: number;
   readonly wasteTiles: number;
   readonly waterTiers: Tuple3<number>;
-  readonly powerTiers: Tuple3<number>;
+  readonly coalTiers: Tuple3<number>;
+  readonly windTiers: Tuple3<number>;
   readonly gasTiers: Tuple3<number>;
   readonly police: number;
   readonly fire: number;
@@ -53,15 +62,17 @@ interface ReferenceLevelProfile {
   readonly highZoneTiles: number;
 }
 
-/** 1–10 级参照玩家设施规模快照（用于配置驱动的收支与约束核算）。 */
-const REFERENCE_PROFILES: readonly ReferenceLevelProfile[] = [
-  {
-    level: 1,
-    population: 140,
-    avgStarBps: 10_000,
-    waterwayStarBps: 10_000,
-    employmentRateBps: 8_500,
-    twoLane: 60,
+type ProfileInit = Pick<
+  ReferenceLevelProfile,
+  'level' | 'population' | 'avgStarBps' | 'waterwayStarBps' | 'employmentRateBps' | 'satTier'
+> &
+  Partial<ReferenceLevelProfile>;
+
+const ZERO_TIERS: Tuple3<number> = [0, 0, 0];
+
+function makeProfile(init: ProfileInit): ReferenceLevelProfile {
+  return {
+    twoLane: 0,
     fourLane: 0,
     hwGround: 0,
     hwElevated: 0,
@@ -76,9 +87,10 @@ const REFERENCE_PROFILES: readonly ReferenceLevelProfile[] = [
     metroLines: 0,
     parks: 0,
     wasteTiles: 0,
-    waterTiers: [1, 0, 0],
-    powerTiers: [1, 0, 0],
-    gasTiers: [0, 0, 0],
+    waterTiers: ZERO_TIERS,
+    coalTiers: ZERO_TIERS,
+    windTiers: ZERO_TIERS,
+    gasTiers: ZERO_TIERS,
     police: 0,
     fire: 0,
     hospital: 0,
@@ -88,383 +100,319 @@ const REFERENCE_PROFILES: readonly ReferenceLevelProfile[] = [
     domesticAirports: 0,
     internationalAirports: 0,
     internationalPorts: 0,
-    lowZoneTiles: 100,
+    lowZoneTiles: 0,
     medZoneTiles: 0,
     highZoneTiles: 0,
-  },
-  {
+    ...init,
+  };
+}
+
+/** 1–10 级参照玩家设施规模快照（严格按解锁表，用于配置驱动的收支与约束核算）。 */
+const REFERENCE_PROFILES: readonly ReferenceLevelProfile[] = [
+  makeProfile({
+    level: 1,
+    population: 140,
+    avgStarBps: 10_000,
+    waterwayStarBps: 10_000,
+    employmentRateBps: 8_500,
+    satTier: 'neutral',
+    twoLane: 60,
+    waterTiers: [1, 0, 0],
+    coalTiers: [1, 0, 0],
+    lowZoneTiles: 110,
+  }),
+  makeProfile({
     level: 2,
     population: 520,
     avgStarBps: 10_000,
     waterwayStarBps: 10_000,
     employmentRateBps: 8_800,
-    twoLane: 130,
-    fourLane: 25,
-    hwGround: 0,
-    hwElevated: 0,
-    ramps: 0,
-    interchanges: 0,
-    railTrack: 0,
-    railFreight: 0,
-    railPassenger: 0,
-    busStops: 0,
-    busLines: 0,
-    metroStations: 0,
-    metroLines: 0,
-    parks: 15,
-    wasteTiles: 6,
-    waterTiers: [1, 0, 0],
-    powerTiers: [1, 0, 0],
-    gasTiers: [0, 0, 0],
-    police: 1,
-    fire: 1,
-    hospital: 0,
+    satTier: 'neutral',
+    twoLane: 140,
+    fourLane: 40,
+    waterTiers: [2, 0, 0],
+    coalTiers: [2, 0, 0],
     elementary: 1,
-    middle: 0,
-    riverPorts: 0,
-    domesticAirports: 0,
-    internationalAirports: 0,
-    internationalPorts: 0,
-    lowZoneTiles: 200,
-    medZoneTiles: 0,
-    highZoneTiles: 0,
-  },
-  {
+    police: 1,
+    wasteTiles: 12,
+    lowZoneTiles: 280,
+  }),
+  makeProfile({
     level: 3,
     population: 1_500,
     avgStarBps: 15_000,
     waterwayStarBps: 12_500,
     employmentRateBps: 9_000,
-    twoLane: 260,
-    fourLane: 100,
-    hwGround: 0,
-    hwElevated: 0,
-    ramps: 0,
-    interchanges: 0,
-    railTrack: 50,
-    railFreight: 1,
-    railPassenger: 1,
-    busStops: 0,
-    busLines: 0,
-    metroStations: 0,
-    metroLines: 0,
-    parks: 60,
-    wasteTiles: 15,
-    waterTiers: [0, 1, 0],
-    powerTiers: [0, 1, 0],
-    gasTiers: [0, 0, 0],
-    police: 2,
-    fire: 2,
-    hospital: 1,
+    satTier: 'good',
+    twoLane: 320,
+    fourLane: 160,
+    waterTiers: [4, 0, 0],
+    coalTiers: [4, 0, 0],
     elementary: 2,
     middle: 1,
+    police: 2,
+    fire: 2,
+    wasteTiles: 30,
     riverPorts: 1,
-    domesticAirports: 0,
-    internationalAirports: 0,
-    internationalPorts: 0,
+    railTrack: 80,
+    railFreight: 1,
     lowZoneTiles: 400,
-    medZoneTiles: 150,
-    highZoneTiles: 0,
-  },
-  {
+    medZoneTiles: 260,
+  }),
+  makeProfile({
     level: 4,
     population: 3_600,
     avgStarBps: 18_000,
     waterwayStarBps: 14_500,
     employmentRateBps: 9_000,
-    twoLane: 450,
-    fourLane: 220,
-    hwGround: 0,
-    hwElevated: 0,
-    ramps: 0,
-    interchanges: 0,
-    railTrack: 100,
-    railFreight: 1,
-    railPassenger: 1,
-    busStops: 20,
-    busLines: 140,
-    metroStations: 0,
-    metroLines: 0,
-    parks: 180,
-    wasteTiles: 36,
-    waterTiers: [0, 2, 0],
-    powerTiers: [0, 2, 0],
-    gasTiers: [0, 1, 0],
+    satTier: 'good',
+    twoLane: 520,
+    fourLane: 360,
+    parks: 120,
+    waterTiers: [6, 0, 0],
+    coalTiers: [6, 0, 0],
+    gasTiers: [2, 0, 0],
+    elementary: 4,
+    middle: 2,
     police: 4,
     fire: 4,
     hospital: 2,
-    elementary: 4,
-    middle: 2,
+    wasteTiles: 60,
     riverPorts: 1,
-    domesticAirports: 0,
-    internationalAirports: 0,
-    internationalPorts: 0,
-    lowZoneTiles: 550,
-    medZoneTiles: 450,
-    highZoneTiles: 0,
-  },
-  {
+    railTrack: 140,
+    railFreight: 1,
+    railPassenger: 1,
+    busStops: 18,
+    busLines: 180,
+    lowZoneTiles: 500,
+    medZoneTiles: 700,
+  }),
+  makeProfile({
     level: 5,
     population: 7_800,
     avgStarBps: 23_000,
     waterwayStarBps: 17_500,
     employmentRateBps: 9_000,
-    twoLane: 650,
-    fourLane: 380,
-    hwGround: 0,
-    hwElevated: 0,
-    ramps: 0,
-    interchanges: 0,
-    railTrack: 150,
+    satTier: 'good',
+    twoLane: 800,
+    fourLane: 600,
+    parks: 250,
+    waterTiers: [0, 3, 0],
+    coalTiers: [0, 2, 0],
+    windTiers: [0, 2, 0],
+    gasTiers: [0, 2, 0],
+    elementary: 5,
+    middle: 3,
+    police: 5,
+    fire: 5,
+    hospital: 3,
+    wasteTiles: 110,
+    riverPorts: 2,
+    railTrack: 200,
     railFreight: 2,
     railPassenger: 1,
-    busStops: 36,
-    busLines: 260,
-    metroStations: 0,
-    metroLines: 0,
-    parks: 350,
-    wasteTiles: 78,
-    waterTiers: [0, 3, 0],
-    powerTiers: [0, 3, 0],
-    gasTiers: [0, 2, 0],
-    police: 6,
-    fire: 6,
-    hospital: 3,
-    elementary: 6,
-    middle: 4,
-    riverPorts: 1,
-    domesticAirports: 0,
-    internationalAirports: 0,
-    internationalPorts: 0,
-    lowZoneTiles: 650,
-    medZoneTiles: 850,
-    highZoneTiles: 200,
-  },
-  {
+    busStops: 30,
+    busLines: 300,
+    lowZoneTiles: 600,
+    medZoneTiles: 1_500,
+  }),
+  makeProfile({
     level: 6,
     population: 16_000,
     avgStarBps: 26_000,
     waterwayStarBps: 19_000,
     employmentRateBps: 9_000,
-    twoLane: 900,
-    fourLane: 600,
-    hwGround: 0,
-    hwElevated: 0,
-    ramps: 0,
-    interchanges: 0,
-    railTrack: 200,
+    satTier: 'good',
+    twoLane: 1_200,
+    fourLane: 1_000,
+    parks: 450,
+    waterTiers: [0, 0, 2],
+    windTiers: [0, 0, 2],
+    gasTiers: [0, 0, 2],
+    elementary: 9,
+    middle: 6,
+    police: 9,
+    fire: 9,
+    hospital: 5,
+    wasteTiles: 200,
+    riverPorts: 2,
+    railTrack: 280,
     railFreight: 2,
     railPassenger: 2,
-    busStops: 60,
-    busLines: 440,
-    metroStations: 8,
-    metroLines: 180,
-    parks: 600,
-    wasteTiles: 160,
-    waterTiers: [0, 0, 2],
-    powerTiers: [0, 0, 2],
-    gasTiers: [0, 0, 1],
-    police: 10,
-    fire: 10,
-    hospital: 5,
-    elementary: 10,
-    middle: 6,
-    riverPorts: 1,
-    domesticAirports: 0,
-    internationalAirports: 0,
-    internationalPorts: 0,
-    lowZoneTiles: 750,
-    medZoneTiles: 1_300,
+    busStops: 54,
+    busLines: 540,
+    metroStations: 4,
+    metroLines: 120,
+    lowZoneTiles: 600,
+    medZoneTiles: 1_800,
     highZoneTiles: 600,
-  },
-  {
+  }),
+  makeProfile({
     level: 7,
     population: 30_000,
     avgStarBps: 28_500,
     waterwayStarBps: 20_000,
     employmentRateBps: 9_000,
-    twoLane: 1_200,
-    fourLane: 900,
-    hwGround: 140,
-    hwElevated: 30,
-    ramps: 10,
+    satTier: 'good',
+    twoLane: 1_800,
+    fourLane: 1_500,
+    hwGround: 260,
+    hwElevated: 120,
     interchanges: 2,
-    railTrack: 280,
-    railFreight: 3,
-    railPassenger: 2,
-    busStops: 95,
-    busLines: 720,
-    metroStations: 16,
-    metroLines: 380,
-    parks: 1_000,
-    wasteTiles: 300,
-    waterTiers: [0, 0, 4],
-    powerTiers: [0, 0, 4],
-    gasTiers: [0, 0, 3],
+    ramps: 16,
+    parks: 700,
+    waterTiers: [0, 0, 5],
+    windTiers: [0, 0, 5],
+    gasTiers: [0, 0, 4],
+    elementary: 15,
+    middle: 11,
     police: 15,
     fire: 15,
-    hospital: 10,
-    elementary: 15,
-    middle: 10,
+    hospital: 9,
+    wasteTiles: 350,
     riverPorts: 2,
-    domesticAirports: 1,
-    internationalAirports: 0,
-    internationalPorts: 0,
-    lowZoneTiles: 800,
-    medZoneTiles: 1_900,
-    highZoneTiles: 1_400,
-  },
-  {
+    railTrack: 360,
+    railFreight: 3,
+    railPassenger: 2,
+    busStops: 84,
+    busLines: 840,
+    metroStations: 10,
+    metroLines: 300,
+    lowZoneTiles: 600,
+    medZoneTiles: 2_200,
+    highZoneTiles: 1_600,
+  }),
+  makeProfile({
     level: 8,
     population: 52_000,
     avgStarBps: 31_500,
     waterwayStarBps: 21_000,
     employmentRateBps: 9_000,
-    twoLane: 1_600,
-    fourLane: 1_350,
-    hwGround: 220,
-    hwElevated: 70,
-    ramps: 16,
-    interchanges: 3,
-    railTrack: 380,
-    railFreight: 5,
-    railPassenger: 4,
-    busStops: 150,
-    busLines: 1_100,
-    metroStations: 30,
-    metroLines: 750,
-    parks: 1_500,
-    wasteTiles: 520,
-    waterTiers: [0, 0, 6],
-    powerTiers: [0, 0, 6],
-    gasTiers: [0, 0, 5],
-    police: 25,
-    fire: 25,
-    hospital: 17,
-    elementary: 25,
-    middle: 17,
-    riverPorts: 2,
+    satTier: 'good',
+    twoLane: 2_600,
+    fourLane: 2_200,
+    hwGround: 420,
+    hwElevated: 240,
+    interchanges: 4,
+    ramps: 28,
+    parks: 1_000,
+    waterTiers: [0, 0, 8],
+    windTiers: [0, 0, 8],
+    gasTiers: [0, 0, 6],
+    elementary: 24,
+    middle: 18,
+    police: 24,
+    fire: 24,
+    hospital: 15,
+    wasteTiles: 550,
+    riverPorts: 3,
+    railTrack: 460,
+    railFreight: 3,
+    railPassenger: 3,
+    busStops: 126,
+    busLines: 1_260,
+    metroStations: 18,
+    metroLines: 540,
     domesticAirports: 1,
-    internationalAirports: 0,
-    internationalPorts: 0,
-    lowZoneTiles: 800,
+    lowZoneTiles: 600,
     medZoneTiles: 2_600,
-    highZoneTiles: 2_600,
-  },
-  {
+    highZoneTiles: 3_200,
+  }),
+  makeProfile({
     level: 9,
     population: 80_000,
     avgStarBps: 35_500,
     waterwayStarBps: 22_000,
     employmentRateBps: 9_000,
-    twoLane: 2_000,
-    fourLane: 1_850,
-    hwGround: 320,
-    hwElevated: 120,
-    ramps: 24,
-    interchanges: 4,
-    railTrack: 500,
-    railFreight: 6,
-    railPassenger: 5,
-    busStops: 210,
-    busLines: 1_650,
-    metroStations: 48,
-    metroLines: 1_250,
-    parks: 2_200,
-    wasteTiles: 800,
-    waterTiers: [0, 0, 9],
-    powerTiers: [0, 0, 9],
-    gasTiers: [0, 0, 7],
+    satTier: 'good',
+    twoLane: 3_600,
+    fourLane: 3_000,
+    hwGround: 650,
+    hwElevated: 400,
+    interchanges: 6,
+    ramps: 44,
+    parks: 1_400,
+    waterTiers: [0, 0, 12],
+    windTiers: [0, 0, 12],
+    gasTiers: [0, 0, 9],
+    elementary: 36,
+    middle: 28,
     police: 36,
     fire: 36,
-    hospital: 25,
-    elementary: 36,
-    middle: 25,
-    riverPorts: 2,
-    domesticAirports: 0,
+    hospital: 24,
+    wasteTiles: 850,
+    riverPorts: 3,
+    railTrack: 560,
+    railFreight: 4,
+    railPassenger: 3,
+    busStops: 180,
+    busLines: 1_800,
+    metroStations: 30,
+    metroLines: 900,
     internationalAirports: 1,
-    internationalPorts: 0,
-    lowZoneTiles: 800,
-    medZoneTiles: 3_200,
-    highZoneTiles: 4_200,
-  },
-  {
+    lowZoneTiles: 600,
+    medZoneTiles: 3_000,
+    highZoneTiles: 5_200,
+  }),
+  makeProfile({
     level: 10,
     population: 115_000,
     avgStarBps: 38_000,
     waterwayStarBps: 22_500,
     employmentRateBps: 9_000,
-    twoLane: 2_700,
-    fourLane: 2_500,
-    hwGround: 480,
-    hwElevated: 200,
-    ramps: 36,
-    interchanges: 7,
-    railTrack: 680,
-    railFreight: 8,
-    railPassenger: 7,
-    busStops: 300,
-    busLines: 2_300,
-    metroStations: 72,
-    metroLines: 2_000,
-    parks: 3_000,
-    wasteTiles: 1_150,
-    waterTiers: [0, 0, 15],
-    powerTiers: [0, 0, 15],
-    gasTiers: [0, 0, 12],
-    police: 54,
-    fire: 54,
-    hospital: 40,
-    elementary: 54,
-    middle: 40,
-    riverPorts: 2,
-    domesticAirports: 0,
+    satTier: 'good',
+    twoLane: 5_000,
+    fourLane: 4_200,
+    hwGround: 900,
+    hwElevated: 600,
+    interchanges: 8,
+    ramps: 60,
+    parks: 2_000,
+    waterTiers: [0, 0, 18],
+    windTiers: [0, 0, 18],
+    gasTiers: [0, 0, 14],
+    elementary: 52,
+    middle: 42,
+    police: 52,
+    fire: 52,
+    hospital: 36,
+    wasteTiles: 1_300,
+    riverPorts: 3,
+    railTrack: 700,
+    railFreight: 5,
+    railPassenger: 4,
+    busStops: 260,
+    busLines: 2_600,
+    metroStations: 48,
+    metroLines: 1_440,
     internationalAirports: 1,
     internationalPorts: 1,
-    lowZoneTiles: 800,
-    medZoneTiles: 3_600,
-    highZoneTiles: 6_200,
-  },
+    lowZoneTiles: 600,
+    medZoneTiles: 3_500,
+    highZoneTiles: 8_000,
+  }),
 ];
 
-/** 3,000 人纯本市 1★、无外部通道与码头的孤岛城快照。 */
-const ISLAND_CITY_PROFILE: ReferenceLevelProfile = {
+/** 4 级 3,000 人纯本市 1★、全一级厂、无外部通道与码头的极端孤岛城快照。 */
+const ISLAND_CITY_PROFILE: ReferenceLevelProfile = makeProfile({
   level: 4,
   population: 3_000,
   avgStarBps: 10_000,
   waterwayStarBps: 10_000,
   employmentRateBps: 9_000,
-  twoLane: 500,
+  satTier: 'neutral',
+  twoLane: 450,
   fourLane: 200,
-  hwGround: 0,
-  hwElevated: 0,
-  ramps: 0,
-  interchanges: 0,
-  railTrack: 0,
-  railFreight: 0,
-  railPassenger: 0,
-  busStops: 0,
-  busLines: 0,
-  metroStations: 0,
-  metroLines: 0,
-  parks: 100,
-  wasteTiles: 30,
-  waterTiers: [0, 1, 0],
-  powerTiers: [0, 1, 0],
-  gasTiers: [0, 1, 0],
-  police: 3,
-  fire: 3,
-  hospital: 2,
+  waterTiers: [5, 0, 0],
+  coalTiers: [5, 0, 0],
+  gasTiers: [2, 0, 0],
   elementary: 3,
   middle: 2,
-  riverPorts: 0,
-  domesticAirports: 0,
-  internationalAirports: 0,
-  internationalPorts: 0,
-  lowZoneTiles: 750,
-  medZoneTiles: 0,
-  highZoneTiles: 0,
-};
+  police: 3,
+  fire: 3,
+  hospital: 1,
+  wasteTiles: 50,
+});
 
 function checkStrictlyIncreasing(
   values: readonly number[],
@@ -481,6 +429,21 @@ function checkStrictlyIncreasing(
   }
 }
 
+function checkNonDecreasing(
+  values: readonly number[],
+  path: string,
+  label: string,
+  collector: ValidationCollector,
+): void {
+  for (let i = 1; i < values.length; i += 1) {
+    const prev = values[i - 1];
+    const curr = values[i];
+    if (prev !== undefined && curr !== undefined && curr < prev) {
+      collector.add(`${path}[${String(i)}]`, 'CONSTRAINT', `${label}必须随等级单调非递减`);
+    }
+  }
+}
+
 function checkTieredStrictNormal(
   policy: TieredPolicyBps,
   path: string,
@@ -491,6 +454,16 @@ function checkTieredStrictNormal(
   }
   if (!(policy.low < policy.normal && policy.normal < policy.high)) {
     collector.add(path, 'CONSTRAINT', '三档倍率必须满足 low < normal < high');
+  }
+}
+
+function checkDensityCostMonotonic(
+  tiers: DensityTierValues,
+  path: string,
+  collector: ValidationCollector,
+): void {
+  if (!(tiers.low <= tiers.medium && tiers.medium <= tiers.high)) {
+    collector.add(path, 'CONSTRAINT', '分区建造价必须满足 low <= medium <= high');
   }
 }
 
@@ -566,15 +539,18 @@ function checkFreightTolls(config: BalanceConfig, collector: ValidationCollector
 function checkFreightConstraints(config: BalanceConfig, collector: ValidationCollector): void {
   checkFreightTolls(config, collector);
   const { freight } = config.money;
-  const validPortOrder =
-    freight.portDiscountBps > 0 &&
-    freight.portDiscountBps < freight.airportDiscountBps &&
-    freight.airportDiscountBps < BPS_SCALE;
-  if (!validPortOrder) {
+  if (freight.airportDiscountBps <= 0 || freight.airportDiscountBps >= BPS_SCALE) {
+    collector.add(
+      'money.freight.airportDiscountBps',
+      'CONSTRAINT',
+      '机场出口折扣必须满足 0 < 机场折扣 < 10000',
+    );
+  }
+  if (freight.portDiscountBps <= 0 || freight.portDiscountBps >= freight.airportDiscountBps) {
     collector.add(
       'money.freight.portDiscountBps',
       'CONSTRAINT',
-      '出口折扣必须满足 0 < 港口折扣 < 机场折扣 < 10000',
+      '港口出口折扣必须满足 0 < 港口折扣 < 机场折扣',
     );
   }
   if (
@@ -586,6 +562,81 @@ function checkFreightConstraints(config: BalanceConfig, collector: ValidationCol
       'CONSTRAINT',
       '水运折扣必须大于 2 座公路城过路费且不超过 5000 bps',
     );
+  }
+}
+
+function checkUpgradeCostMonotonicity(config: BalanceConfig, collector: ValidationCollector): void {
+  const { zoning, transportInfra, hubs, utilities } = config.money;
+  checkDensityCostMonotonic(
+    zoning.residentialBuildCost,
+    'money.zoning.residentialBuildCost',
+    collector,
+  );
+  checkDensityCostMonotonic(
+    zoning.commercialBuildCost,
+    'money.zoning.commercialBuildCost',
+    collector,
+  );
+  checkDensityCostMonotonic(
+    zoning.industrialBuildCost,
+    'money.zoning.industrialBuildCost',
+    collector,
+  );
+  if (transportInfra.twoLaneRoad.buildCost > transportInfra.fourLaneRoad.buildCost) {
+    collector.add(
+      'money.transportInfra.fourLaneRoad.buildCost',
+      'CONSTRAINT',
+      '四车道建造价不得低于两车道建造价',
+    );
+  }
+  if (hubs.domesticAirport.buildCost > hubs.internationalAirport.buildCost) {
+    collector.add(
+      'money.hubs.internationalAirport.buildCost',
+      'CONSTRAINT',
+      '国际机场建造价不得低于国内机场建造价',
+    );
+  }
+  const utilityEntries: readonly (readonly [string, Tuple3<CostAndMaintenance>])[] = [
+    ['waterPlant', utilities.waterPlant],
+    ['groundwaterPlant', utilities.groundwaterPlant],
+    ['thermalPowerPlant', utilities.thermalPowerPlant],
+    ['windPowerPlant', utilities.windPowerPlant],
+    ['solarPowerPlant', utilities.solarPowerPlant],
+    ['gasPlant', utilities.gasPlant],
+  ];
+  for (const [key, tiers] of utilityEntries) {
+    if (!(tiers[0].buildCost <= tiers[1].buildCost && tiers[1].buildCost <= tiers[2].buildCost)) {
+      collector.add(`money.utilities.${key}`, 'CONSTRAINT', '公用事业 1–3 级建造价必须单调非递减');
+    }
+  }
+}
+
+function checkStarCapsMonotonic(config: BalanceConfig, collector: ValidationCollector): void {
+  const { experience } = config;
+  checkNonDecreasing(
+    experience.resComStarCaps,
+    'experience.resComStarCaps',
+    '住宅/商业星级上限',
+    collector,
+  );
+  checkNonDecreasing(experience.indStarCaps, 'experience.indStarCaps', '工业星级上限', collector);
+  checkNonDecreasing(experience.agrStarCaps, 'experience.agrStarCaps', '农业星级上限', collector);
+  checkNonDecreasing(
+    experience.agrStarCapsWithTechPark,
+    'experience.agrStarCapsWithTechPark',
+    '含科技园农业星级上限',
+    collector,
+  );
+  for (let i = 0; i < 10; i += 1) {
+    const baseCap = experience.agrStarCaps[i] ?? 0;
+    const techCap = experience.agrStarCapsWithTechPark[i] ?? 0;
+    if (techCap < baseCap) {
+      collector.add(
+        `experience.agrStarCapsWithTechPark[${String(i)}]`,
+        'CONSTRAINT',
+        '含科技园农业星级上限不得低于基础农业星级上限',
+      );
+    }
   }
 }
 
@@ -627,10 +678,11 @@ function checkProgressionTables(config: BalanceConfig, collector: ValidationColl
     '经验门槛',
     collector,
   );
+  checkStarCapsMonotonic(config, collector);
 }
 
 function checkPolicyAndProgression(config: BalanceConfig, collector: ValidationCollector): void {
-  const { money } = config;
+  const { money, growth } = config;
   checkTieredStrictNormal(money.taxRateMultipliersBps, 'money.taxRateMultipliersBps', collector);
   checkTieredStrictNormal(
     money.budgetMaintMultipliersBps,
@@ -649,6 +701,17 @@ function checkPolicyAndProgression(config: BalanceConfig, collector: ValidationC
   if (transportInfra.metroStation.buildCost <= 0 || transportInfra.metroLine.buildCost <= 0) {
     collector.add('money.transportInfra', 'CONSTRAINT', '地铁站与地铁线建造价必须严格大于 0');
   }
+  const agrTileTax =
+    growth.lowDensityBasePerTile.agricultureOutputPerDay * money.agrBaseTaxPerUnitStarPerDay;
+  const indTileTax = growth.lowDensityBasePerTile.industrialJobs * money.indBaseTaxPerJobStarPerDay;
+  if (agrTileTax >= indTileTax) {
+    collector.add(
+      'money.agrBaseTaxPerUnitStarPerDay',
+      'CONSTRAINT',
+      '1★ 农田每格日税必须严格低于低密度 1★ 工业每格日税',
+    );
+  }
+  checkUpgradeCostMonotonicity(config, collector);
   checkProgressionTables(config, collector);
 }
 
@@ -676,6 +739,32 @@ function checkMatrixRowsSumToBps(
   }
 }
 
+function checkEducationConstraints(config: BalanceConfig, collector: ValidationCollector): void {
+  const { growth } = config;
+  if (growth.educationCapBps.middleWithLibrary <= growth.educationCapBps.middle) {
+    collector.add(
+      'growth.educationCapBps.middleWithLibrary',
+      'CONSTRAINT',
+      '图书馆中学升学上限必须高于基础中学上限',
+    );
+  }
+  if (growth.educationAdvanceRateBps.middleWithLibrary <= growth.educationAdvanceRateBps.middle) {
+    collector.add(
+      'growth.educationAdvanceRateBps.middleWithLibrary',
+      'CONSTRAINT',
+      '图书馆中学升学率必须高于基础中学升学率',
+    );
+  }
+  const shift = growth.talentCenterShiftBps;
+  if (shift.toMiddle + shift.toUniversity !== shift.totalShift) {
+    collector.add(
+      'growth.talentCenterShiftBps',
+      'CONSTRAINT',
+      '人才中心学历上移必须满足 toMiddle + toUniversity === totalShift',
+    );
+  }
+}
+
 function checkGrowthAndSatisfaction(config: BalanceConfig, collector: ValidationCollector): void {
   const { growth, experience } = config;
   checkMatrixRowsSumToBps(
@@ -688,7 +777,14 @@ function checkGrowthAndSatisfaction(config: BalanceConfig, collector: Validation
     'growth.newResidentEducationBps',
     collector,
   );
-  const { thresholds, minScore, maxScore } = growth.satisfaction;
+  const { baseScore, thresholds, minScore, maxScore } = growth.satisfaction;
+  if (baseScore < minScore || baseScore > maxScore) {
+    collector.add(
+      'growth.satisfaction.baseScore',
+      'CONSTRAINT',
+      '满意度基础分必须位于 [minScore, maxScore] 范围内',
+    );
+  }
   checkStrictlyIncreasing(
     thresholds,
     'growth.satisfaction.thresholds',
@@ -702,24 +798,31 @@ function checkGrowthAndSatisfaction(config: BalanceConfig, collector: Validation
       '满意度门槛必须严格位于最低分与最高分之间',
     );
   }
+  checkStrictlyIncreasing(
+    growth.environment.envIncomeStarThresholds,
+    'growth.environment.envIncomeStarThresholds',
+    '环境收入星级门槛',
+    collector,
+  );
   checkSatisfactionMonotonic(
     experience.satisfactionXpMultipliersBps,
     'experience.satisfactionXpMultipliersBps',
     collector,
   );
   checkSatisfactionMonotonic(growth.moveInRateBySatBps, 'growth.moveInRateBySatBps', collector);
-  if (growth.educationCapBps.middleWithLibrary <= growth.educationCapBps.middle) {
-    collector.add(
-      'growth.educationCapBps.middleWithLibrary',
-      'CONSTRAINT',
-      '图书馆中学升学上限必须高于基础中学上限',
-    );
+  checkEducationConstraints(config, collector);
+}
+
+function checkTrafficConstraints(config: BalanceConfig, collector: ValidationCollector): void {
+  const { congestion } = config.traffic;
+  if (congestion.minBps > congestion.maxBps) {
+    collector.add('traffic.congestion.maxBps', 'CONSTRAINT', '拥堵系数上限不得低于下限');
   }
-  if (growth.educationAdvanceRateBps.middleWithLibrary <= growth.educationAdvanceRateBps.middle) {
+  if (congestion.clientTransitMinBps > congestion.clientTransitMaxBps) {
     collector.add(
-      'growth.educationAdvanceRateBps.middleWithLibrary',
+      'traffic.congestion.clientTransitMaxBps',
       'CONSTRAINT',
-      '图书馆中学升学率必须高于基础中学升学率',
+      '客户端穿城拥堵系数上限不得低于下限',
     );
   }
 }
@@ -745,6 +848,13 @@ function typicalLotAreaNinths(lot: LotDimensionRange): number {
 
 function checkTerrainConstraints(config: BalanceConfig, collector: ValidationCollector): void {
   const { terrain } = config.map;
+  if (terrain.navigableRiverWidth > terrain.navigableRiverBendMaxWidth) {
+    collector.add(
+      'map.terrain.navigableRiverBendMaxWidth',
+      'CONSTRAINT',
+      '通航河弯道最宽处不得小于基础通航河宽',
+    );
+  }
   if (terrain.maxBridgeSpan < terrain.navigableRiverBendMaxWidth + 2) {
     collector.add(
       'map.terrain.maxBridgeSpan',
@@ -807,7 +917,7 @@ function checkFullCityBuildingCap(config: BalanceConfig, collector: ValidationCo
     const avgNinths = intDiv(sumNinths, tierLots.length);
     if (avgNinths <= 0 || intDiv(zonedTiles * 9, avgNinths) > MAX_FULL_CITY_BUILDINGS) {
       collector.add(
-        `growth.lotSizes.${tierName}`,
+        'growth.lotSizes',
         'CONSTRAINT',
         `按 45% 分区估算 ${tierName} 密度满城楼栋数超过 ${String(MAX_FULL_CITY_BUILDINGS)} 栋上限`,
       );
@@ -866,6 +976,110 @@ function checkRewardClimateDistribution(
   }
 }
 
+interface RewardModifierExpectation {
+  readonly buildingId: string;
+  readonly modifierType: RewardModifierType;
+  readonly target: string;
+  readonly expectedValue: number;
+  readonly label: string;
+}
+
+function buildRewardModifierExpectations(
+  config: BalanceConfig,
+): readonly RewardModifierExpectation[] {
+  const { growth } = config;
+  return [
+    {
+      buildingId: 'agri_tech_park',
+      modifierType: 'multiply',
+      target: 'agri_output',
+      expectedValue: growth.lowDensityBasePerTile.agricultureTechParkOutputMultiplierBps,
+      label: '农业科技园产量倍率',
+    },
+    {
+      buildingId: 'library',
+      modifierType: 'add',
+      target: 'middle_edu_cap_bps',
+      expectedValue: growth.educationCapBps.middleWithLibrary - growth.educationCapBps.middle,
+      label: '图书馆中学升学上限增量',
+    },
+    {
+      buildingId: 'library',
+      modifierType: 'add',
+      target: 'middle_edu_rate_bps',
+      expectedValue:
+        growth.educationAdvanceRateBps.middleWithLibrary - growth.educationAdvanceRateBps.middle,
+      label: '图书馆中学升学率增量',
+    },
+    {
+      buildingId: 'talent_center',
+      modifierType: 'add',
+      target: 'new_resident_high_edu_bps',
+      expectedValue: growth.talentCenterShiftBps.totalShift,
+      label: '人才中心高学历转移比例',
+    },
+    {
+      buildingId: 'convention_center',
+      modifierType: 'multiply',
+      target: 'office_edu_requirement',
+      expectedValue: BPS_SCALE - growth.conventionCenterOfficeEduRelaxBps,
+      label: '会展中心办公学历倍率',
+    },
+    {
+      buildingId: 'tech_park',
+      modifierType: 'multiply',
+      target: 'hightech_growth_weight',
+      expectedValue: growth.categoryScoreMultipliersBps.techParkForHighTech,
+      label: '科技园高科技权重倍率',
+    },
+    {
+      buildingId: 'museum',
+      modifierType: 'add',
+      target: 'env_income_threshold_relax',
+      expectedValue: growth.environment.museumEnvThresholdRelax,
+      label: '博物馆环境收入门槛放宽值',
+    },
+  ];
+}
+
+function checkCivicServiceModifier(
+  buildings: readonly RewardBuildingConfig[],
+  collector: ValidationCollector,
+): void {
+  const civicIdx = buildings.findIndex((b) => b.id === 'civic_service_center');
+  const civicMod = buildings[civicIdx]?.modifiers.find(
+    (m) => m.modifierType === 'multiply' && m.target === 'city_regular_maintenance',
+  );
+  if (civicIdx < 0 || !civicMod || civicMod.value <= 0 || civicMod.value > BPS_SCALE) {
+    collector.add(
+      civicIdx >= 0 ? `map.rewardBuildings[${String(civicIdx)}]` : 'map.rewardBuildings',
+      'CONSTRAINT',
+      '市政服务中心 city_regular_maintenance 倍率必须存在且位于 (0, 10000] bps',
+    );
+  }
+}
+
+function checkRewardModifierConsistency(
+  config: BalanceConfig,
+  collector: ValidationCollector,
+): void {
+  const buildings = config.map.rewardBuildings;
+  checkCivicServiceModifier(buildings, collector);
+  for (const exp of buildRewardModifierExpectations(config)) {
+    const idx = buildings.findIndex((b) => b.id === exp.buildingId);
+    const matched = buildings[idx]?.modifiers.find(
+      (m) => m.modifierType === exp.modifierType && m.target === exp.target,
+    );
+    if (idx < 0 || matched?.value !== exp.expectedValue) {
+      collector.add(
+        idx >= 0 ? `map.rewardBuildings[${String(idx)}]` : 'map.rewardBuildings',
+        'CONSTRAINT',
+        `${exp.label}与 growth 分组对应配置值不一致`,
+      );
+    }
+  }
+}
+
 function checkRewardBuildingIntegrity(config: BalanceConfig, collector: ValidationCollector): void {
   const buildings = config.map.rewardBuildings;
   if (buildings.length !== 30) {
@@ -892,8 +1106,9 @@ function checkRewardBuildingIntegrity(config: BalanceConfig, collector: Validati
   }
   checkRewardClimateDistribution(buildings, collector);
   for (const targetId of LOW_MAINT_REWARD_IDS) {
-    const target = buildings.find((b) => b.id === targetId);
-    if (!target) {
+    const idx = buildings.findIndex((b) => b.id === targetId);
+    const target = buildings[idx];
+    if (idx < 0 || !target) {
       collector.add('map.rewardBuildings', 'CONSTRAINT', `缺少必需奖励建筑 "${targetId}"`);
       continue;
     }
@@ -902,117 +1117,96 @@ function checkRewardBuildingIntegrity(config: BalanceConfig, collector: Validati
     );
     if (peers.some((peer) => target.dailyMaintenance >= peer.dailyMaintenance)) {
       collector.add(
-        `map.rewardBuildings.${targetId}`,
+        `map.rewardBuildings[${String(idx)}].dailyMaintenance`,
         'CONSTRAINT',
         `奖励建筑 "${targetId}" 日维护费必须低于同级其他直接增收建筑`,
       );
     }
   }
+  checkRewardModifierConsistency(config, collector);
+}
+
+function sumTieredCost(
+  counts: Tuple3<number>,
+  items: Tuple3<CostAndMaintenance>,
+  field: 'buildCost' | 'dailyMaintenance',
+): number {
+  return counts[0] * items[0][field] + counts[1] * items[1][field] + counts[2] * items[2][field];
+}
+
+function sumReferenceFacilityCost(
+  config: BalanceConfig,
+  p: ReferenceLevelProfile,
+  field: 'buildCost' | 'dailyMaintenance',
+): number {
+  const { transportInfra: ti, zoning, utilities: u, publicServices: ps, hubs } = config.money;
+  const svcField = field === 'buildCost' ? 'buildCost' : 'fixedDailyMaintenance';
+  return (
+    p.twoLane * ti.twoLaneRoad[field] +
+    p.fourLane * ti.fourLaneRoad[field] +
+    p.hwGround * ti.highwayGround[field] +
+    p.hwElevated * ti.highwayElevated[field] +
+    p.ramps * ti.ramp[field] +
+    p.interchanges * ti.interchange[field] +
+    p.railTrack * ti.railTrack[field] +
+    p.railFreight * ti.railFreightStation[field] +
+    p.railPassenger * ti.railPassengerStation[field] +
+    p.busStops * ti.busStop[field] +
+    p.busLines * ti.busLine[field] +
+    p.metroStations * ti.metroStation[field] +
+    p.metroLines * ti.metroLine[field] +
+    p.parks * zoning.park[field] +
+    p.wasteTiles * zoning.wasteLand[field] +
+    sumTieredCost(p.waterTiers, u.waterPlant, field) +
+    sumTieredCost(p.coalTiers, u.thermalPowerPlant, field) +
+    sumTieredCost(p.windTiers, u.windPowerPlant, field) +
+    sumTieredCost(p.gasTiers, u.gasPlant, field) +
+    p.police * ps.policeStation[svcField] +
+    p.fire * ps.fireStation[svcField] +
+    p.hospital * ps.hospital[svcField] +
+    p.elementary * ps.elementarySchool[svcField] +
+    p.middle * ps.middleSchool[svcField] +
+    p.riverPorts * hubs.riverPort[field] +
+    p.domesticAirports * hubs.domesticAirport[field] +
+    p.internationalAirports * hubs.internationalAirport[field] +
+    p.internationalPorts * hubs.internationalPort[field]
+  );
 }
 
 function computeRegularDailyMaint(config: BalanceConfig, p: ReferenceLevelProfile): number {
-  const { transportInfra: ti, zoning, utilities: u, publicServices: ps, hubs } = config.money;
-  const infraMaint =
-    p.twoLane * ti.twoLaneRoad.dailyMaintenance +
-    p.fourLane * ti.fourLaneRoad.dailyMaintenance +
-    p.hwGround * ti.highwayGround.dailyMaintenance +
-    p.hwElevated * ti.highwayElevated.dailyMaintenance +
-    p.ramps * ti.ramp.dailyMaintenance +
-    p.interchanges * ti.interchange.dailyMaintenance +
-    p.railTrack * ti.railTrack.dailyMaintenance +
-    p.railFreight * ti.railFreightStation.dailyMaintenance +
-    p.railPassenger * ti.railPassengerStation.dailyMaintenance +
-    p.busStops * ti.busStop.dailyMaintenance +
-    p.busLines * ti.busLine.dailyMaintenance +
-    p.metroStations * ti.metroStation.dailyMaintenance +
-    p.metroLines * ti.metroLine.dailyMaintenance +
-    p.parks * zoning.park.dailyMaintenance +
-    p.wasteTiles * zoning.wasteLand.dailyMaintenance;
-  const utilMaint =
-    p.waterTiers[0] * u.waterPlant[0].dailyMaintenance +
-    p.waterTiers[1] * u.waterPlant[1].dailyMaintenance +
-    p.waterTiers[2] * u.waterPlant[2].dailyMaintenance +
-    p.powerTiers[0] * u.thermalPowerPlant[0].dailyMaintenance +
-    p.powerTiers[1] * u.thermalPowerPlant[1].dailyMaintenance +
-    p.powerTiers[2] * u.thermalPowerPlant[2].dailyMaintenance +
-    p.gasTiers[0] * u.gasPlant[0].dailyMaintenance +
-    p.gasTiers[1] * u.gasPlant[1].dailyMaintenance +
-    p.gasTiers[2] * u.gasPlant[2].dailyMaintenance;
-  const serviceFixed =
-    p.police * ps.policeStation.fixedDailyMaintenance +
-    p.fire * ps.fireStation.fixedDailyMaintenance +
-    p.hospital * ps.hospital.fixedDailyMaintenance +
-    p.elementary * ps.elementarySchool.fixedDailyMaintenance +
-    p.middle * ps.middleSchool.fixedDailyMaintenance;
-  const perPopBps =
-    (p.police > 0 ? ps.policeStation.perPopDailyMaintenanceBps : 0) +
-    (p.fire > 0 ? ps.fireStation.perPopDailyMaintenanceBps : 0) +
-    (p.hospital > 0 ? ps.hospital.perPopDailyMaintenanceBps : 0) +
-    (p.elementary > 0 ? ps.elementarySchool.perPopDailyMaintenanceBps : 0) +
-    (p.middle > 0 ? ps.middleSchool.perPopDailyMaintenanceBps : 0);
-  const servicePerPop = intDiv(p.population * perPopBps, BPS_SCALE);
-  const hubMaint =
-    p.riverPorts * hubs.riverPort.dailyMaintenance +
-    p.domesticAirports * hubs.domesticAirport.dailyMaintenance +
-    p.internationalAirports * hubs.internationalAirport.dailyMaintenance +
-    p.internationalPorts * hubs.internationalPort.dailyMaintenance;
-  return infraMaint + utilMaint + serviceFixed + servicePerPop + hubMaint;
+  const { publicServices: ps } = config.money;
+  const coveredPop = intDiv(p.population * SERVICE_COVERAGE_RATIO_BPS, BPS_SCALE);
+  const perPopCents =
+    (p.police > 0 ? ps.policeStation.perCoveredPopDailyMaintenance : 0) +
+    (p.fire > 0 ? ps.fireStation.perCoveredPopDailyMaintenance : 0) +
+    (p.hospital > 0 ? ps.hospital.perCoveredPopDailyMaintenance : 0) +
+    (p.elementary > 0 ? ps.elementarySchool.perCoveredPopDailyMaintenance : 0) +
+    (p.middle > 0 ? ps.middleSchool.perCoveredPopDailyMaintenance : 0);
+  return sumReferenceFacilityCost(config, p, 'dailyMaintenance') + coveredPop * perPopCents;
 }
 
 function computeFacilityCapex(config: BalanceConfig, p: ReferenceLevelProfile): number {
-  const { transportInfra: ti, zoning, utilities: u, publicServices: ps, hubs } = config.money;
+  const { zoning } = config.money;
   const avgLowZone = intDiv(
     zoning.residentialBuildCost.low * 2 +
-      zoning.commercialBuildCost.low +
+      zoning.commercialBuildCost.low * 2 +
       zoning.industrialBuildCost.low,
-    4,
+    5,
   );
   const avgMedZone = intDiv(
     zoning.residentialBuildCost.medium * 2 +
-      zoning.commercialBuildCost.medium +
+      zoning.commercialBuildCost.medium * 2 +
       zoning.industrialBuildCost.medium,
-    4,
+    5,
   );
   const avgHighZone = intDiv(
     zoning.residentialBuildCost.high * 2 +
-      zoning.commercialBuildCost.high +
+      zoning.commercialBuildCost.high * 2 +
       zoning.industrialBuildCost.high,
-    4,
+    5,
   );
   return (
-    p.twoLane * ti.twoLaneRoad.buildCost +
-    p.fourLane * ti.fourLaneRoad.buildCost +
-    p.hwGround * ti.highwayGround.buildCost +
-    p.hwElevated * ti.highwayElevated.buildCost +
-    p.ramps * ti.ramp.buildCost +
-    p.interchanges * ti.interchange.buildCost +
-    p.railTrack * ti.railTrack.buildCost +
-    p.railFreight * ti.railFreightStation.buildCost +
-    p.railPassenger * ti.railPassengerStation.buildCost +
-    p.busStops * ti.busStop.buildCost +
-    p.busLines * ti.busLine.buildCost +
-    p.metroStations * ti.metroStation.buildCost +
-    p.metroLines * ti.metroLine.buildCost +
-    p.parks * zoning.park.buildCost +
-    p.wasteTiles * zoning.wasteLand.buildCost +
-    p.waterTiers[0] * u.waterPlant[0].buildCost +
-    p.waterTiers[1] * u.waterPlant[1].buildCost +
-    p.waterTiers[2] * u.waterPlant[2].buildCost +
-    p.powerTiers[0] * u.thermalPowerPlant[0].buildCost +
-    p.powerTiers[1] * u.thermalPowerPlant[1].buildCost +
-    p.powerTiers[2] * u.thermalPowerPlant[2].buildCost +
-    p.gasTiers[0] * u.gasPlant[0].buildCost +
-    p.gasTiers[1] * u.gasPlant[1].buildCost +
-    p.gasTiers[2] * u.gasPlant[2].buildCost +
-    p.police * ps.policeStation.buildCost +
-    p.fire * ps.fireStation.buildCost +
-    p.hospital * ps.hospital.buildCost +
-    p.elementary * ps.elementarySchool.buildCost +
-    p.middle * ps.middleSchool.buildCost +
-    p.riverPorts * hubs.riverPort.buildCost +
-    p.domesticAirports * hubs.domesticAirport.buildCost +
-    p.internationalAirports * hubs.internationalAirport.buildCost +
-    p.internationalPorts * hubs.internationalPort.buildCost +
+    sumReferenceFacilityCost(config, p, 'buildCost') +
     p.lowZoneTiles * avgLowZone +
     p.medZoneTiles * avgMedZone +
     p.highZoneTiles * avgHighZone
@@ -1026,9 +1220,11 @@ function computeReferenceDailyTax(
 ): number {
   const { money } = config;
   const employed = intDiv(p.population * p.employmentRateBps, BPS_SCALE);
-  const personStars = intDiv(employed * starBps, BPS_SCALE);
   const avgJobTax = intDiv(money.comBaseTaxPerJobStarPerDay + money.indBaseTaxPerJobStarPerDay, 2);
-  const baseTax = personStars * (money.resBaseTaxPerPersonStarPerDay + avgJobTax);
+  const unitTax = money.resBaseTaxPerPersonStarPerDay + avgJobTax;
+  const starScaled = employed * starBps;
+  const baseTax =
+    intDiv(starScaled, BPS_SCALE) * unitTax + intDiv((starScaled % BPS_SCALE) * unitTax, BPS_SCALE);
   return intDiv(baseTax * money.taxRateMultipliersBps.normal, BPS_SCALE);
 }
 
@@ -1070,37 +1266,34 @@ function maxClimateRewardMaintUpTo(config: BalanceConfig, maxLevel: number): num
 
 function computeLevelRewardCapex(config: BalanceConfig, level: number): number {
   const tiers = config.money.rewardPriceTiers;
-  const climateCost = (climate: (typeof PLAYABLE_CLIMATES)[number]): number => {
-    const unlocked = config.map.rewardBuildings
-      .filter((b) => b.unlockLevel === level && (b.climate === 'all' || b.climate === climate))
-      .map((b) => tiers[b.priceTier])
-      .sort((a, b) => a - b);
-    if (level === 2) {
-      return unlocked[0] ?? 0;
+  let maxCost = 0;
+  for (const climate of PLAYABLE_CLIMATES) {
+    let sum = 0;
+    for (const b of config.map.rewardBuildings) {
+      if (b.unlockLevel === level && (b.climate === 'all' || b.climate === climate)) {
+        sum += tiers[b.priceTier];
+      }
     }
-    let sum = unlocked.reduce((acc, price) => acc + price, 0);
-    if (level === 3) {
-      const deferredLv2 = config.map.rewardBuildings
-        .filter((b) => b.unlockLevel === 2 && (b.climate === 'all' || b.climate === climate))
-        .map((b) => tiers[b.priceTier])
-        .sort((a, b) => a - b)
-        .slice(1);
-      sum += deferredLv2.reduce((acc, price) => acc + price, 0);
+    if (sum > maxCost) {
+      maxCost = sum;
     }
-    return sum;
-  };
-  return Math.max(...PLAYABLE_CLIMATES.map(climateCost));
+  }
+  return maxCost;
 }
 
-function computeHourlyXp(config: BalanceConfig, population: number, dailyTax: number): number {
+function computeHourlyXp(
+  config: BalanceConfig,
+  population: number,
+  dailyTaxCents: number,
+  satTier: ReferenceSatTier,
+): number {
   const hoursPerDay = Math.max(1, config.time.calendar.gameHoursPerDay);
-  const popXp = intDiv(
-    integerSqrt(population) * config.experience.satisfactionXpMultipliersBps.neutral,
-    BPS_SCALE,
-  );
+  const satMult = config.experience.satisfactionXpMultipliersBps[satTier];
+  const popXp = intDiv(integerSqrt(population) * satMult, BPS_SCALE);
+  const hourlyTaxCents = intDiv(dailyTaxCents, hoursPerDay);
   const incomeXp = intDiv(
-    intDiv(dailyTax, hoursPerDay) * config.experience.incomeXpRateBps,
-    BPS_SCALE,
+    hourlyTaxCents * config.experience.incomeXpRatePerYuanBps,
+    BPS_SCALE * CURRENCY_SUBUNIT_PER_YUAN,
   );
   return popXp + incomeXp;
 }
@@ -1110,8 +1303,10 @@ function checkLevel1OpeningPace(
   lv1Tax: number,
   collector: ValidationCollector,
 ): void {
-  const lv1Pop = REFERENCE_PROFILES[0]?.population ?? 140;
-  const xpPerGh = computeHourlyXp(config, lv1Pop, lv1Tax);
+  const lv1 = REFERENCE_PROFILES[0];
+  const lv1Pop = lv1?.population ?? 140;
+  const lv1Sat = lv1?.satTier ?? 'neutral';
+  const xpPerGh = computeHourlyXp(config, lv1Pop, lv1Tax, lv1Sat);
   const ghIn10Min = intDiv(600, Math.max(1, config.time.calendar.secPerGameHour));
   const lv2Threshold = config.experience.levelThresholds[1];
   if (xpPerGh * ghIn10Min < lv2Threshold) {
@@ -1135,8 +1330,10 @@ function checkSingleRewardMaintCaps(
   dailyTaxes: readonly number[],
   collector: ValidationCollector,
 ): void {
-  for (const building of config.map.rewardBuildings) {
-    if (building.unlockLevel < 2 || building.unlockLevel > 10) {
+  const buildings = config.map.rewardBuildings;
+  for (let i = 0; i < buildings.length; i += 1) {
+    const building = buildings[i];
+    if (!building || building.unlockLevel < 2 || building.unlockLevel > 10) {
       continue;
     }
     const currTax = dailyTaxes[building.unlockLevel - 1] ?? 0;
@@ -1144,7 +1341,7 @@ function checkSingleRewardMaintCaps(
     const addedTax = currTax - prevTax;
     if (building.dailyMaintenance > addedTax) {
       collector.add(
-        `map.rewardBuildings.${building.id}.dailyMaintenance`,
+        `map.rewardBuildings[${String(i)}].dailyMaintenance`,
         'CONSTRAINT',
         `奖励建筑 "${building.id}" 日维护费 ${String(building.dailyMaintenance)} 超过第 ${String(building.unlockLevel)} 级新增日税 ${String(addedTax)}`,
       );
@@ -1167,15 +1364,20 @@ function evaluateReferenceLevel(
   const ratioBps = dailyTax > 0 ? intDiv(totalMaint * BPS_SCALE, dailyTax) : BPS_SCALE + 1;
   if (ratioBps < minBps || ratioBps > maxBps) {
     collector.add(
-      `money.referenceDailyMaintenance[${String(index)}]`,
+      `money.maintenanceRatio[${String(index)}]`,
       'CONSTRAINT',
       `第 ${String(profile.level)} 级维护费占日税比 ${String(ratioBps)} bps 超出 [${String(minBps)}, ${String(maxBps)}]`,
     );
   }
-  const baseWaterwayTax = computeReferenceDailyTax(config, profile, profile.waterwayStarBps);
-  const waterwayFactor = BPS_SCALE - intDiv(config.money.freight.waterwayDiscountBps, 4);
-  const waterwayTax =
-    profile.level <= 2 ? dailyTax : intDiv(baseWaterwayTax * waterwayFactor, BPS_SCALE);
+  const refMaint = config.money.referenceDailyMaintenance[index] ?? 0;
+  if (Math.abs(refMaint - totalMaint) * BPS_SCALE > totalMaint * REF_MAINT_TOLERANCE_BPS) {
+    collector.add(
+      `money.referenceDailyMaintenance[${String(index)}]`,
+      'CONSTRAINT',
+      `第 ${String(profile.level)} 级参考日维护费 ${String(refMaint)} 与实算总维护费 ${String(totalMaint)} 偏差超过 5%`,
+    );
+  }
+  const waterwayTax = computeReferenceDailyTax(config, profile, profile.waterwayStarBps);
   if (waterwayTax - totalMaint <= 0) {
     collector.add(
       'money.freight.waterwayDiscountBps',
@@ -1231,7 +1433,7 @@ function checkSecondCityCashflow(
     const deltaCapex =
       Math.max(0, curCapex - prevCapex) + computeLevelRewardCapex(config, profile.level);
     prevCapex = curCapex;
-    const xpPerGh = Math.max(1, computeHourlyXp(config, profile.population, tax));
+    const xpPerGh = Math.max(1, computeHourlyXp(config, profile.population, tax, profile.satTier));
     const nextThreshold = config.experience.levelThresholds[i + 1];
     const curThreshold = config.experience.levelThresholds[i] ?? 0;
     const ghSpent =
@@ -1292,6 +1494,7 @@ export function validateBalanceConstraints(config: BalanceConfig): ValidationRes
   checkFreightConstraints(config, collector);
   checkPolicyAndProgression(config, collector);
   checkGrowthAndSatisfaction(config, collector);
+  checkTrafficConstraints(config, collector);
   checkMapAndLots(config, collector);
   checkRewardBuildingIntegrity(config, collector);
   checkEconomyHardConstraints(config, collector);

@@ -2,6 +2,7 @@ import { REWARD_BUILDINGS_V1 } from './reward-buildings';
 import type {
   BalanceConfig,
   CostAndMaintenance,
+  DensityLotSizesConfig,
   EnvironmentSourceConfig,
   Footprint,
   LotDimensionRange,
@@ -10,9 +11,13 @@ import type {
   Tuple3,
   UtilityTierCapacityConfig,
 } from './types';
+import { deepFreeze } from './validate-helpers';
 
 /** 万分比整数基准（10_000 表示 100% / 1.0）。 */
 export const BPS_SCALE = 10_000;
+
+/** 货币子单位换算基准（100 分 = ¥1）。 */
+export const CURRENCY_SUBUNIT_PER_YUAN = 100;
 
 /** 当前默认数值配置版本号。 */
 export const CONFIG_VERSION = 1;
@@ -32,9 +37,9 @@ function lot(minW: number, maxW: number, minD: number, maxD: number): LotDimensi
 function svcCost(
   buildCost: number,
   fixedDailyMaintenance: number,
-  perPopDailyMaintenanceBps: number,
+  perCoveredPopDailyMaintenance: number,
 ): PublicServiceCostConfig {
-  return { buildCost, fixedDailyMaintenance, perPopDailyMaintenanceBps };
+  return { buildCost, fixedDailyMaintenance, perCoveredPopDailyMaintenance };
 }
 
 function svcCov(radius: number, width: number, depth: number): PublicServiceCoverageConfig {
@@ -49,91 +54,89 @@ function utilTier(capacity: number, width: number, depth: number): UtilityTierCa
   return { capacity, footprint: fp(width, depth) };
 }
 
-const STANDARD_UTILITY_CAPACITY: Tuple3<UtilityTierCapacityConfig> = [
-  utilTier(300, 2, 2),
-  utilTier(1_200, 3, 3),
-  utilTier(4_800, 4, 4),
-];
+function makeStandardUtilityCapacity(): Tuple3<UtilityTierCapacityConfig> {
+  return [utilTier(300, 2, 2), utilTier(1_200, 3, 3), utilTier(4_800, 4, 4)];
+}
 
-const RENEWABLE_POWER_COSTS: Tuple3<CostAndMaintenance> = [
-  cm(8_000, 780),
-  cm(42_000, 2_400),
-  cm(150_000, 9_600),
-];
+function makeRenewablePowerCosts(): Tuple3<CostAndMaintenance> {
+  return [cm(800_000, 78_000), cm(4_200_000, 240_000), cm(15_000_000, 960_000)];
+}
 
-const COMMERCIAL_LOT_SIZES = {
-  low: lot(1, 2, 2, 3),
-  medium: lot(2, 3, 2, 3),
-  high: lot(3, 4, 3, 3),
-} as const;
+function makeCommercialLotSizes(): DensityLotSizesConfig {
+  return {
+    low: lot(1, 2, 2, 3),
+    medium: lot(2, 3, 2, 3),
+    high: lot(3, 4, 3, 3),
+  };
+}
 
-/** Q-006 v1 完整不可变数值配置表（客户端与服务端共用）。 */
-export const BALANCE_CONFIG_V1: BalanceConfig = {
+/** Q-006 v1 完整不可变数值配置表（客户端与服务端共用，全部资金单位为整数分）。 */
+export const BALANCE_CONFIG_V1: BalanceConfig = deepFreeze({
   version: CONFIG_VERSION,
 
   money: {
-    startingMoney: 35_000,
-    clearForestPerTile: 15,
-    renameCityFee: 5_000,
+    startingMoney: 3_500_000,
+    clearForestPerTile: 1_500,
+    renameCityFee: 500_000,
     taxRateMultipliersBps: { low: 7_500, normal: 10_000, high: 12_500 },
-    resBaseTaxPerPersonStarPerDay: 12,
-    comBaseTaxPerJobStarPerDay: 12,
-    indBaseTaxPerJobStarPerDay: 12,
-    agrBaseTaxPerUnitStarPerDay: 6,
+    resBaseTaxPerPersonStarPerDay: 1_200,
+    comBaseTaxPerJobStarPerDay: 1_200,
+    indBaseTaxPerJobStarPerDay: 1_200,
+    agrBaseTaxPerUnitStarPerDay: 72,
     mineralFloorBuyoutBps: 10_000,
     budgetMaintMultipliersBps: { low: 7_000, normal: 10_000, high: 13_000 },
     budgetSatisfactionMultipliersBps: { low: 7_000, normal: 10_000, high: 12_500 },
     highTaxDowngradeDays: 3,
     terrainCostMultipliersBps: { flat: 10_000, slope: 15_000, bridge: 25_000 },
     transportInfra: {
-      twoLaneRoad: cm(40, 5),
-      fourLaneRoad: cm(100, 12),
-      highwayGround: cm(350, 48),
-      highwayElevated: cm(850, 96),
-      ramp: cm(600, 60),
-      interchange: cm(45_000, 3_600),
-      railTrack: cm(220, 20),
-      railFreightStation: cm(15_000, 1_440),
-      railPassengerStation: cm(22_000, 1_920),
-      busStop: cm(0, 120),
-      busLine: cm(0, 10),
-      metroStation: cm(30_000, 4_800),
-      metroLine: cm(450, 60),
+      twoLaneRoad: cm(4_000, 500),
+      fourLaneRoad: cm(10_000, 1_200),
+      highwayGround: cm(35_000, 4_800),
+      highwayElevated: cm(85_000, 9_600),
+      ramp: cm(60_000, 6_000),
+      interchange: cm(4_500_000, 360_000),
+      railTrack: cm(22_000, 2_000),
+      railFreightStation: cm(1_500_000, 144_000),
+      railPassengerStation: cm(2_200_000, 192_000),
+      busStop: cm(0, 12_000),
+      busLine: cm(0, 1_000),
+      metroStation: cm(3_000_000, 480_000),
+      metroLine: cm(45_000, 6_000),
     },
     zoning: {
-      residentialBuildCost: { low: 25, medium: 70, high: 180 },
-      commercialBuildCost: { low: 30, medium: 85, high: 220 },
-      industrialBuildCost: { low: 25, medium: 75, high: 200 },
-      agricultureBuildCost: 15,
-      park: cm(20, 2),
-      wasteLand: cm(60, 12),
+      residentialBuildCost: { low: 2_500, medium: 7_000, high: 18_000 },
+      commercialBuildCost: { low: 3_000, medium: 8_500, high: 22_000 },
+      industrialBuildCost: { low: 2_500, medium: 7_500, high: 20_000 },
+      agricultureBuildCost: 1_500,
+      park: cm(2_000, 200),
+      wasteLand: cm(6_000, 1_200),
     },
     utilities: {
-      waterPlant: [cm(2_500, 540), cm(18_000, 1_560), cm(75_000, 6_600)],
-      groundwaterPlant: [cm(4_500, 780), cm(30_000, 2_280), cm(120_000, 9_000)],
-      thermalPowerPlant: [cm(3_000, 600), cm(20_000, 1_800), cm(80_000, 7_200)],
-      windPowerPlant: RENEWABLE_POWER_COSTS,
-      solarPowerPlant: RENEWABLE_POWER_COSTS,
-      gasPlant: [cm(12_000, 1_320), cm(45_000, 3_000), cm(140_000, 10_800)],
+      waterPlant: [cm(250_000, 54_000), cm(1_800_000, 156_000), cm(7_500_000, 660_000)],
+      groundwaterPlant: [cm(450_000, 78_000), cm(3_000_000, 228_000), cm(12_000_000, 900_000)],
+      thermalPowerPlant: [cm(300_000, 60_000), cm(2_000_000, 180_000), cm(8_000_000, 720_000)],
+      windPowerPlant: makeRenewablePowerCosts(),
+      solarPowerPlant: makeRenewablePowerCosts(),
+      gasPlant: [cm(1_200_000, 132_000), cm(4_500_000, 300_000), cm(14_000_000, 1_080_000)],
     },
     publicServices: {
-      policeStation: svcCost(6_000, 480, 8_500),
-      fireStation: svcCost(8_000, 600, 8_500),
-      hospital: svcCost(22_000, 1_440, 15_500),
-      elementarySchool: svcCost(5_000, 480, 7_500),
-      middleSchool: svcCost(14_000, 960, 10_000),
+      policeStation: svcCost(600_000, 48_000, 85),
+      fireStation: svcCost(800_000, 60_000, 85),
+      hospital: svcCost(2_200_000, 144_000, 155),
+      elementarySchool: svcCost(500_000, 48_000, 75),
+      middleSchool: svcCost(1_400_000, 96_000, 100),
     },
     hubs: {
-      riverPort: cm(12_000, 960),
-      domesticAirport: cm(180_000, 24_000),
-      internationalAirport: cm(480_000, 60_000),
-      internationalPort: cm(550_000, 72_000),
+      riverPort: cm(1_200_000, 96_000),
+      domesticAirport: cm(18_000_000, 2_400_000),
+      internationalAirport: cm(48_000_000, 6_000_000),
+      internationalPort: cm(55_000_000, 7_200_000),
     },
     rewardPriceTiers: {
-      small: 12_000,
-      medium: 45_000,
-      large: 160_000,
-      xlarge: 450_000,
+      small: 800_000,
+      medium: 4_500_000,
+      large: 16_000_000,
+      xlarge: 45_000_000,
     },
     freight: {
       waterwayDiscountBps: 3_500,
@@ -142,12 +145,12 @@ export const BALANCE_CONFIG_V1: BalanceConfig = {
       tollRateBps: { road: 800, rail: 600, waterway: 500, exportGateway: 600 },
       dailyTollCapOfTaxBps: 1_000,
       unitCargoValue: {
-        agriculture: [10, 18, 30, 0],
-        mineral: [12, 22, 0, 0],
-        buildingMaterial: [15, 26, 0, 0],
-        industrialGood: [0, 28, 48, 0],
-        consumerGood: [16, 30, 52, 85],
-        highTech: [0, 0, 70, 120],
+        agriculture: [1_000, 1_800, 3_000, 0],
+        mineral: [1_200, 2_200, 0, 0],
+        buildingMaterial: [1_500, 2_600, 0, 0],
+        industrialGood: [0, 2_800, 4_800, 0],
+        consumerGood: [1_600, 3_000, 5_200, 8_500],
+        highTech: [0, 0, 7_000, 12_000],
       },
     },
     taxEmaHalfLifeGameHours: 72,
@@ -162,22 +165,25 @@ export const BALANCE_CONFIG_V1: BalanceConfig = {
       doubleLevelUpReward: 2,
     },
     levelUpRewards: [
-      0, 15_000, 35_000, 80_000, 180_000, 400_000, 800_000, 1_500_000, 2_800_000, 5_000_000,
+      0, 1_500_000, 3_500_000, 8_000_000, 18_000_000, 40_000_000, 80_000_000, 150_000_000,
+      280_000_000, 500_000_000,
     ],
     videoMoneyFloors: [
-      12_000, 25_000, 60_000, 140_000, 320_000, 650_000, 1_200_000, 2_000_000, 3_000_000, 4_000_000,
+      1_200_000, 2_500_000, 6_000_000, 14_000_000, 32_000_000, 65_000_000, 120_000_000, 200_000_000,
+      300_000_000, 400_000_000,
     ],
     referenceDailyMaintenance: [
-      1_500, 6_000, 24_000, 63_000, 115_000, 260_000, 520_000, 890_000, 1_460_000, 1_920_000,
+      144_000, 600_000, 2_420_000, 6_300_000, 11_400_000, 25_700_000, 52_400_000, 89_200_000,
+      146_000_000, 192_000_000,
     ],
     bankruptcyRedlines: [
-      -4_500, -18_000, -72_000, -189_000, -345_000, -780_000, -1_560_000, -2_670_000, -4_380_000,
-      -5_760_000,
+      -432_000, -1_800_000, -7_260_000, -18_900_000, -34_200_000, -77_100_000, -157_200_000,
+      -267_600_000, -438_000_000, -576_000_000,
     ],
   },
 
   experience: {
-    incomeXpRateBps: 30,
+    incomeXpRatePerYuanBps: 30,
     satisfactionXpMultipliersBps: {
       veryPoor: 0,
       poor: 5_000,
@@ -199,8 +205,8 @@ export const BALANCE_CONFIG_V1: BalanceConfig = {
     brushDepth: { residential: 3, commercial: 3, industrial: 4, agriculture: 8 },
     lotSizes: {
       residential: { low: lot(1, 2, 2, 3), medium: lot(2, 3, 2, 3), high: lot(2, 4, 3, 3) },
-      mall: COMMERCIAL_LOT_SIZES,
-      office: COMMERCIAL_LOT_SIZES,
+      mall: makeCommercialLotSizes(),
+      office: makeCommercialLotSizes(),
       industrial: { low: lot(2, 3, 2, 3), medium: lot(2, 4, 3, 4), high: lot(3, 6, 4, 4) },
       agriculture: lot(4, 8, 4, 8),
     },
@@ -367,9 +373,9 @@ export const BALANCE_CONFIG_V1: BalanceConfig = {
       middleSchool: svcCov(34, 3, 3),
     },
     utilities: {
-      waterPlant: STANDARD_UTILITY_CAPACITY,
-      groundwaterPlant: STANDARD_UTILITY_CAPACITY,
-      thermalPowerPlant: STANDARD_UTILITY_CAPACITY,
+      waterPlant: makeStandardUtilityCapacity(),
+      groundwaterPlant: makeStandardUtilityCapacity(),
+      thermalPowerPlant: makeStandardUtilityCapacity(),
       windPowerPlant: [utilTier(300, 2, 2), utilTier(1_200, 3, 3), utilTier(4_800, 3, 3)],
       solarPowerPlant: [utilTier(300, 3, 3), utilTier(1_200, 4, 4), utilTier(4_800, 5, 5)],
       gasPlant: [utilTier(400, 2, 2), utilTier(1_600, 3, 3), utilTier(6_400, 4, 4)],
@@ -416,7 +422,7 @@ export const BALANCE_CONFIG_V1: BalanceConfig = {
     },
     officeHighTechDemandPerJobBps: 3_000,
     buildingMaterialSpendWindowDays: 3,
-    buildingMaterialSpendUnitPrice: 150,
+    buildingMaterialSpendUnitPrice: 15_000,
     factoryMaterialConsumptionPerJobBps: {
       mineral: 4_500,
       industrialGood: 4_000,
@@ -584,4 +590,4 @@ export const BALANCE_CONFIG_V1: BalanceConfig = {
       regionResult: 3,
     },
   },
-};
+});

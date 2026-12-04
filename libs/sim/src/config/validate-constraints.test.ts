@@ -23,7 +23,7 @@ function scaleMaintenance(cfg: DeepMutable<BalanceConfig>, factor: number): void
   }
   for (const svc of Object.values(ps)) {
     svc.fixedDailyMaintenance = Math.round(svc.fixedDailyMaintenance * factor);
-    svc.perPopDailyMaintenanceBps = Math.round(svc.perPopDailyMaintenanceBps * factor);
+    svc.perCoveredPopDailyMaintenance = Math.round(svc.perCoveredPopDailyMaintenance * factor);
   }
   for (const hub of Object.values(hubs)) {
     hub.dailyMaintenance = Math.round(hub.dailyMaintenance * factor);
@@ -94,6 +94,13 @@ describe('validateBalanceConstraints 硬约束校验', () => {
       'money.freight.portDiscountBps',
     ],
     [
+      '机场出口折扣达到 10000 bps',
+      (cfg) => {
+        cfg.money.freight.airportDiscountBps = 10_000;
+      },
+      'money.freight.airportDiscountBps',
+    ],
+    [
       '水运折扣低于 2 座公路城过路费',
       (cfg) => {
         cfg.money.freight.waterwayDiscountBps = 1_500;
@@ -150,9 +157,58 @@ describe('validateBalanceConstraints 硬约束校验', () => {
       'money.transportInfra',
     ],
     [
+      '农业单格税不低于低密工业单格税',
+      (cfg) => {
+        cfg.money.agrBaseTaxPerUnitStarPerDay = 300;
+      },
+      'money.agrBaseTaxPerUnitStarPerDay',
+    ],
+    [
+      '住宅分区中密度造价低于低密度',
+      (cfg) => {
+        cfg.money.zoning.residentialBuildCost.medium = 2_000;
+      },
+      'money.zoning.residentialBuildCost',
+    ],
+    [
+      '商业分区高密度造价低于中密度',
+      (cfg) => {
+        cfg.money.zoning.commercialBuildCost.high = 5_000;
+      },
+      'money.zoning.commercialBuildCost',
+    ],
+    [
+      '工业分区低密度造价高于中密度',
+      (cfg) => {
+        cfg.money.zoning.industrialBuildCost.low = 10_000;
+      },
+      'money.zoning.industrialBuildCost',
+    ],
+    [
+      '四车道造价低于两车道',
+      (cfg) => {
+        cfg.money.transportInfra.fourLaneRoad.buildCost = 3_000;
+      },
+      'money.transportInfra.fourLaneRoad.buildCost',
+    ],
+    [
+      '国际机场造价低于国内机场',
+      (cfg) => {
+        cfg.money.hubs.internationalAirport.buildCost = 10_000_000;
+      },
+      'money.hubs.internationalAirport.buildCost',
+    ],
+    [
+      '水厂 2 级造价低于 1 级',
+      (cfg) => {
+        cfg.money.utilities.waterPlant[1].buildCost = 200_000;
+      },
+      'money.utilities.waterPlant',
+    ],
+    [
       '破产红线与参考日维护费公式不匹配',
       (cfg) => {
-        cfg.money.bankruptcyRedlines[3] = -100_000;
+        cfg.money.bankruptcyRedlines[3] = -10_000_000;
       },
       'money.bankruptcyRedlines[3]',
     ],
@@ -164,9 +220,17 @@ describe('validateBalanceConstraints 硬约束校验', () => {
       'money.referenceDailyMaintenance[4]',
     ],
     [
+      '参考日维护费与实算总维护费偏差超过 5%',
+      (cfg) => {
+        cfg.money.referenceDailyMaintenance[2] = 2_800_000;
+        cfg.money.bankruptcyRedlines[2] = -2_800_000 * cfg.money.bankruptcyRedlineDays;
+      },
+      'money.referenceDailyMaintenance[2]',
+    ],
+    [
       '1 级升级奖励非 0',
       (cfg) => {
-        cfg.money.levelUpRewards[0] = 1_000;
+        cfg.money.levelUpRewards[0] = 100_000;
       },
       'money.levelUpRewards[0]',
     ],
@@ -176,6 +240,27 @@ describe('validateBalanceConstraints 硬约束校验', () => {
         cfg.money.videoMoneyFloors[5] = cfg.money.videoMoneyFloors[4];
       },
       'money.videoMoneyFloors[5]',
+    ],
+    [
+      '1 级经验门槛非 0',
+      (cfg) => {
+        cfg.experience.levelThresholds[0] = 10;
+      },
+      'experience.levelThresholds[0]',
+    ],
+    [
+      '住宅商业星级上限随等级倒退',
+      (cfg) => {
+        cfg.experience.resComStarCaps[4] = 1;
+      },
+      'experience.resComStarCaps[4]',
+    ],
+    [
+      '含科技园农业星级上限低于基础上限',
+      (cfg) => {
+        cfg.experience.agrStarCapsWithTechPark[4] = 1;
+      },
+      'experience.agrStarCapsWithTechPark[4]',
     ],
     [
       '岗位星级分配行之和不为 10000',
@@ -192,11 +277,32 @@ describe('validateBalanceConstraints 硬约束校验', () => {
       'growth.newResidentEducationBps[5]',
     ],
     [
+      '满意度基础分超出 [minScore, maxScore]',
+      (cfg) => {
+        cfg.growth.satisfaction.baseScore = 1_200;
+      },
+      'growth.satisfaction.baseScore',
+    ],
+    [
       '满意度五档门槛未严格递增',
       (cfg) => {
         cfg.growth.satisfaction.thresholds[2] = cfg.growth.satisfaction.thresholds[1];
       },
       'growth.satisfaction.thresholds[2]',
+    ],
+    [
+      '满意度门槛未严格位于 minScore 与 maxScore 之间',
+      (cfg) => {
+        cfg.growth.satisfaction.thresholds[0] = 0;
+      },
+      'growth.satisfaction.thresholds',
+    ],
+    [
+      '环境收入星级门槛未严格递增',
+      (cfg) => {
+        cfg.growth.environment.envIncomeStarThresholds[2] = 0;
+      },
+      'growth.environment.envIncomeStarThresholds[2]',
     ],
     [
       '很差满意度经验系数非 0',
@@ -228,6 +334,34 @@ describe('validateBalanceConstraints 硬约束校验', () => {
       'growth.educationAdvanceRateBps.middleWithLibrary',
     ],
     [
+      '人才中心学历转移分量之和不等于 totalShift',
+      (cfg) => {
+        cfg.growth.talentCenterShiftBps.toMiddle = 400;
+      },
+      'growth.talentCenterShiftBps',
+    ],
+    [
+      '拥堵系数上限低于下限',
+      (cfg) => {
+        cfg.traffic.congestion.maxBps = 5_000;
+      },
+      'traffic.congestion.maxBps',
+    ],
+    [
+      '客户端穿城拥堵系数上限低于下限',
+      (cfg) => {
+        cfg.traffic.congestion.clientTransitMaxBps = 5_000;
+      },
+      'traffic.congestion.clientTransitMaxBps',
+    ],
+    [
+      '通航河宽大于弯道最宽处',
+      (cfg) => {
+        cfg.map.terrain.navigableRiverWidth = 7;
+      },
+      'map.terrain.navigableRiverBendMaxWidth',
+    ],
+    [
       '桥最大跨度小于通航河最宽处 + 2',
       (cfg) => {
         cfg.map.terrain.maxBridgeSpan = 7;
@@ -256,6 +390,13 @@ describe('validateBalanceConstraints 硬约束校验', () => {
       'map.terrain.maxBridgeableGap',
     ],
     [
+      '地块宽度 min 大于 max',
+      (cfg) => {
+        cfg.growth.lotSizes.residential.low.width.min = 3;
+      },
+      'growth.lotSizes.residential.low',
+    ],
+    [
       '地块深度超过刷子深度',
       (cfg) => {
         cfg.growth.lotSizes.residential.high.depth.max = 4;
@@ -271,7 +412,7 @@ describe('validateBalanceConstraints 硬约束校验', () => {
         cfg.growth.lotSizes.office.low = { ...oneByOne };
         cfg.growth.lotSizes.industrial.low = { ...oneByOne };
       },
-      'growth.lotSizes.low',
+      'growth.lotSizes',
     ],
     [
       '删除一座奖励建筑破坏 30 座与单气候 26 座约束',
@@ -293,12 +434,92 @@ describe('validateBalanceConstraints 硬约束校验', () => {
     [
       '市政厅日维护费高于同级建筑',
       (cfg) => {
-        const hall = cfg.map.rewardBuildings.find((b) => b.id === 'city_hall');
+        const hall = cfg.map.rewardBuildings[0];
         if (hall) {
-          hall.dailyMaintenance = 480;
+          hall.dailyMaintenance = 48_000;
         }
       },
-      'map.rewardBuildings.city_hall',
+      'map.rewardBuildings[0].dailyMaintenance',
+    ],
+    [
+      '市政服务中心维护倍率超过 10000 bps',
+      (cfg) => {
+        const civic = cfg.map.rewardBuildings[26];
+        if (civic?.modifiers[0]) {
+          civic.modifiers[0].value = 12_000;
+        }
+      },
+      'map.rewardBuildings[26]',
+    ],
+    [
+      '农业科技园产量倍率与 growth 配置不一致',
+      (cfg) => {
+        const park = cfg.map.rewardBuildings[10];
+        if (park?.modifiers[1]) {
+          park.modifiers[1].value = 14_000;
+        }
+      },
+      'map.rewardBuildings[10]',
+    ],
+    [
+      '图书馆中学上限增量与 growth 配置不一致',
+      (cfg) => {
+        const lib = cfg.map.rewardBuildings[2];
+        if (lib?.modifiers[0]) {
+          lib.modifiers[0].value = 600;
+        }
+      },
+      'map.rewardBuildings[2]',
+    ],
+    [
+      '图书馆中学升学率增量与 growth 配置不一致',
+      (cfg) => {
+        const lib = cfg.map.rewardBuildings[2];
+        if (lib?.modifiers[1]) {
+          lib.modifiers[1].value = 40;
+        }
+      },
+      'map.rewardBuildings[2]',
+    ],
+    [
+      '人才中心学历上移与 growth 配置不一致',
+      (cfg) => {
+        const tc = cfg.map.rewardBuildings[16];
+        if (tc?.modifiers[0]) {
+          tc.modifiers[0].value = 600;
+        }
+      },
+      'map.rewardBuildings[16]',
+    ],
+    [
+      '会展中心办公学历倍率与 growth 配置不一致',
+      (cfg) => {
+        const cc = cfg.map.rewardBuildings[20];
+        if (cc?.modifiers[0]) {
+          cc.modifiers[0].value = 7_500;
+        }
+      },
+      'map.rewardBuildings[20]',
+    ],
+    [
+      '科技园高科技权重倍率与 growth 配置不一致',
+      (cfg) => {
+        const tp = cfg.map.rewardBuildings[19];
+        if (tp?.modifiers[0]) {
+          tp.modifiers[0].value = 25_000;
+        }
+      },
+      'map.rewardBuildings[19]',
+    ],
+    [
+      '博物馆环境收入放宽与 growth 配置不一致',
+      (cfg) => {
+        const museum = cfg.map.rewardBuildings[21];
+        if (museum?.modifiers[0]) {
+          museum.modifiers[0].value = -20;
+        }
+      },
+      'map.rewardBuildings[21]',
     ],
     [
       '2 级经验门槛过高导致首开 10 分钟无法升级',
@@ -317,19 +538,19 @@ describe('validateBalanceConstraints 硬约束校验', () => {
     [
       '单座奖励建筑日维护费超过解锁该级新增日税',
       (cfg) => {
-        const hall = cfg.map.rewardBuildings.find((b) => b.id === 'city_hall');
+        const hall = cfg.map.rewardBuildings[0];
         if (hall) {
-          hall.dailyMaintenance = 10_000;
+          hall.dailyMaintenance = 1_000_000;
         }
       },
-      'map.rewardBuildings.city_hall.dailyMaintenance',
+      'map.rewardBuildings[0].dailyMaintenance',
     ],
     [
       '10 级奖励建筑维护暴增导致全造齐 26 座亏损',
       (cfg) => {
-        const tower = cfg.map.rewardBuildings.find((b) => b.id === 'sightseeing_tower');
+        const tower = cfg.map.rewardBuildings[25];
         if (tower) {
-          tower.dailyMaintenance = 9_000_000;
+          tower.dailyMaintenance = 900_000_000;
         }
       },
       'map.rewardBuildings',
@@ -351,13 +572,14 @@ describe('validateBalanceConstraints 硬约束校验', () => {
     );
   });
 
-  it('维护费翻倍同时触发维护占比超限、仅水运亏损、孤岛城亏损与第二座城现金为负', () => {
+  it('维护费翻倍同时触发维护占比超限、参考日维护偏差、仅水运亏损、孤岛城亏损与第二座城现金为负', () => {
     const cfg = cloneConfig();
     scaleMaintenance(cfg, 2);
     const result = validateBalanceConstraints(cfg);
     expect(result.ok).toBe(false);
     const paths = result.issues.map((issue) => issue.path);
     expect(result.issues.every((issue) => issue.code === 'CONSTRAINT')).toBe(true);
+    expect(paths).toContain('money.maintenanceRatio[0]');
     expect(paths).toContain('money.referenceDailyMaintenance[0]');
     expect(paths).toContain('money.freight.waterwayDiscountBps');
     expect(paths).toContain('money');
@@ -370,10 +592,10 @@ describe('validateBalanceConstraints 硬约束校验', () => {
     const result = validateBalanceConstraints(cfg);
     expect(result.ok).toBe(false);
     expect(result.issues).toContainEqual(
-      expect.objectContaining({ path: 'money.referenceDailyMaintenance[0]', code: 'CONSTRAINT' }),
+      expect.objectContaining({ path: 'money.maintenanceRatio[0]', code: 'CONSTRAINT' }),
     );
     expect(result.issues).toContainEqual(
-      expect.objectContaining({ path: 'money.referenceDailyMaintenance[4]', code: 'CONSTRAINT' }),
+      expect.objectContaining({ path: 'money.maintenanceRatio[4]', code: 'CONSTRAINT' }),
     );
   });
 });

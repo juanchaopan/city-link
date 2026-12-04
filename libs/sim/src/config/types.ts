@@ -1,8 +1,8 @@
 /**
  * 数值配置核心类型与校验结果类型。
  *
- * 所有比例、倍率、费率与折扣统一使用万分比整数（bps，10_000 表示 100%），
- * 禁止浮点数，保证客户端预测与服务端结算完全一致。
+ * 所有资金字段统一使用整数分（100 分 = ¥1），所有比例、倍率、费率与折扣
+ * 统一使用万分比整数（bps，10_000 表示 100%），禁止浮点数，保证客户端预测与服务端结算完全一致。
  */
 
 /** 万分比整数（10_000 表示 100% / 1.0）。 */
@@ -51,7 +51,7 @@ export interface LotDimensionRange {
   readonly depth: IntRange;
 }
 
-/** 通用建造成本与日维护费（单位：元、元/游戏日）。 */
+/** 通用建造成本与日维护费（单位：分、分/游戏日）。 */
 export interface CostAndMaintenance {
   readonly buildCost: number;
   readonly dailyMaintenance: number;
@@ -80,12 +80,12 @@ export interface SatisfactionTierValues {
   readonly veryGood: number;
 }
 
-/** 公共服务建造成本与两段式维护费。 */
+/** 公共服务建造成本与两段式维护费（单位：分、分/游戏日、分/人·游戏日）。 */
 export interface PublicServiceCostConfig {
   readonly buildCost: number;
   readonly fixedDailyMaintenance: number;
-  /** 按覆盖人口计的日维护费（bps 元/人·游戏日）。 */
-  readonly perPopDailyMaintenanceBps: Bps;
+  /** 按覆盖人口计的日维护费（整数分/人·游戏日）。 */
+  readonly perCoveredPopDailyMaintenance: number;
 }
 
 /** 奖励建筑价格档位。 */
@@ -129,7 +129,7 @@ export interface RewardBuildingConfig {
   readonly terrainCondition: RewardTerrainCondition;
   readonly modifiers: readonly RewardModifier[];
   readonly sideEffects: readonly RewardSideEffect[];
-  /** 服务端结算货运与外地客人时是否读取该建筑。 */
+  /** 服务端地区结算或同步防作弊校验是否读取该建筑。 */
   readonly usedByServer: boolean;
 }
 
@@ -194,7 +194,7 @@ export interface HubsCostConfig {
   readonly internationalPort: CostAndMaintenance;
 }
 
-/** 奖励建筑四档建造价（单位：元）。 */
+/** 奖励建筑四档建造价（单位：分）。 */
 export interface RewardPriceTiersConfig {
   readonly small: number;
   readonly medium: number;
@@ -210,7 +210,7 @@ export interface FreightTollRateBpsConfig {
   readonly exportGateway: Bps;
 }
 
-/** 各类实体货物 1★–4★ 单位货值（元/单位，不存在的星级为 0）。 */
+/** 各类实体货物 1★–4★ 单位货值（分/单位，不存在的星级为 0）。 */
 export interface UnitCargoValueConfig {
   readonly agriculture: Tuple4<number>;
   readonly mineral: Tuple4<number>;
@@ -274,7 +274,8 @@ export interface MoneyBalanceConfig {
 
 /** 2. 经验与等级分组配置。 */
 export interface ExperienceBalanceConfig {
-  readonly incomeXpRateBps: Bps;
+  /** 每元符合条件进账换算经验的万分比（分值计算须同时除以 BPS_SCALE * CURRENCY_SUBUNIT_PER_YUAN）。 */
+  readonly incomeXpRatePerYuanBps: Bps;
   readonly satisfactionXpMultipliersBps: SatisfactionTierValues;
   readonly levelThresholds: Tuple10<number>;
   readonly resComStarCaps: Tuple10<number>;

@@ -9,10 +9,12 @@ import type {
 import {
   asRecord,
   checkBoolean,
+  checkBoundedArray,
   checkCostAndMaint,
   checkDensityLotSizes,
   checkDensityValues,
   checkEnumValue,
+  checkFixedArray,
   checkFootprint,
   checkIntFields,
   checkIntMatrix,
@@ -25,6 +27,8 @@ import {
   checkStringArray,
   checkSubRecord,
   checkTieredPolicy,
+  checkUniformIntRecord,
+  getOwn,
   joinPath,
   MAX_MONEY,
   ValidationCollector,
@@ -146,6 +150,8 @@ const INTERSECTION_KEYS = [
   'interchange',
 ] as const;
 
+const EDUCATION_RATE_KEYS = ['elementary', 'middle', 'middleWithLibrary', 'university'] as const;
+
 const REWARD_CLIMATES: readonly RewardClimate[] = ['all', 'cold', 'temperate', 'hot'];
 const REWARD_PRICE_TIERS: readonly RewardPriceTier[] = ['small', 'medium', 'large', 'xlarge'];
 const REWARD_TERRAIN_CONDITIONS: readonly RewardTerrainCondition[] = [
@@ -170,14 +176,21 @@ const REWARD_SIDE_EFFECTS: readonly RewardSideEffect[] = [
   'odor',
 ];
 
+const REWARD_MODIFIER_VALUE_BOUNDS: Readonly<Record<RewardModifierType, IntBounds>> = {
+  unlock: [1, 1],
+  multiply: [1, 100_000],
+  zero_radius: [1, 128],
+  add: [-100_000, 1_000_000],
+};
+
 const MONEY_SCALAR_SPECS: readonly IntFieldSpec[] = [
   ['startingMoney', 0, MAX_MONEY],
   ['clearForestPerTile', 0, MAX_MONEY],
   ['renameCityFee', 0, MAX_MONEY],
-  ['resBaseTaxPerPersonStarPerDay', 1, 10_000],
-  ['comBaseTaxPerJobStarPerDay', 1, 10_000],
-  ['indBaseTaxPerJobStarPerDay', 1, 10_000],
-  ['agrBaseTaxPerUnitStarPerDay', 1, 10_000],
+  ['resBaseTaxPerPersonStarPerDay', 1, 1_000_000],
+  ['comBaseTaxPerJobStarPerDay', 1, 1_000_000],
+  ['indBaseTaxPerJobStarPerDay', 1, 1_000_000],
+  ['agrBaseTaxPerUnitStarPerDay', 1, 1_000_000],
   ['mineralFloorBuyoutBps', 0, 20_000],
   ['highTaxDowngradeDays', 1, 365],
   ['taxEmaHalfLifeGameHours', 1, 10_000],
@@ -310,25 +323,6 @@ const TIME_SCALAR_SPECS: readonly IntFieldSpec[] = [
   ['tollPayoutMergeIntervalSec', 1, 10_000_000],
 ];
 
-function checkTuple3Objects(
-  value: unknown,
-  path: string,
-  checkItem: (item: unknown, itemPath: string, collector: ValidationCollector) => void,
-  collector: ValidationCollector,
-): void {
-  if (!Array.isArray(value)) {
-    collector.add(path, 'TYPE', '必须为长度为 3 的数组');
-    return;
-  }
-  if (value.length !== 3) {
-    collector.add(path, 'LENGTH', `数组长度必须为 3，当前为 ${String(value.length)}`);
-    return;
-  }
-  for (let i = 0; i < 3; i += 1) {
-    checkItem(value[i], `${path}[${String(i)}]`, collector);
-  }
-}
-
 function checkPublicServiceCost(
   value: unknown,
   path: string,
@@ -343,143 +337,106 @@ function checkPublicServiceCost(
     [
       ['buildCost', 0, MAX_MONEY],
       ['fixedDailyMaintenance', 0, MAX_MONEY],
-      ['perPopDailyMaintenanceBps', 0, 1_000_000],
+      ['perCoveredPopDailyMaintenance', 0, 1_000_000],
     ],
     path,
     collector,
   );
 }
 
-function checkFreightMoney(
-  parent: Record<string, unknown>,
-  basePath: string,
-  collector: ValidationCollector,
-): void {
-  const freight = checkSubRecord(parent, 'freight', basePath, collector);
+function checkFreightMoney(money: Record<string, unknown>, collector: ValidationCollector): void {
+  const freight = checkSubRecord(money, 'freight', 'money', collector);
   if (!freight) {
     return;
   }
-  const path = joinPath(basePath, 'freight');
-  checkIntFields(
+  checkUniformIntRecord(
     freight,
-    [
-      ['waterwayDiscountBps', 0, 10_000],
-      ['airportDiscountBps', 0, 10_000],
-      ['portDiscountBps', 0, 10_000],
-      ['dailyTollCapOfTaxBps', 0, 10_000],
-    ],
-    path,
+    ['waterwayDiscountBps', 'airportDiscountBps', 'portDiscountBps', 'dailyTollCapOfTaxBps'],
+    BPS_BOUNDS,
+    'money.freight',
     collector,
   );
-  const toll = checkSubRecord(freight, 'tollRateBps', path, collector);
-  if (toll) {
-    checkIntFields(
-      toll,
-      [
-        ['road', 0, 10_000],
-        ['rail', 0, 10_000],
-        ['waterway', 0, 10_000],
-        ['exportGateway', 0, 10_000],
-      ],
-      joinPath(path, 'tollRateBps'),
-      collector,
-    );
-  }
-  const cargo = checkSubRecord(freight, 'unitCargoValue', path, collector);
-  if (cargo) {
-    checkKeyedObjects(
-      cargo,
-      CARGO_KEYS,
-      joinPath(path, 'unitCargoValue'),
-      (item, itemPath, col) => {
-        checkIntTuple(item, 4, [0, 100_000], itemPath, col);
-      },
-      collector,
-    );
-  }
+  checkUniformIntRecord(
+    getOwn(freight, 'tollRateBps'),
+    ['road', 'rail', 'waterway', 'exportGateway'],
+    BPS_BOUNDS,
+    'money.freight.tollRateBps',
+    collector,
+  );
+  checkKeyedObjects(
+    getOwn(freight, 'unitCargoValue'),
+    CARGO_KEYS,
+    'money.freight.unitCargoValue',
+    (item, itemPath, col) => {
+      checkIntTuple(item, 4, [0, 10_000_000], itemPath, col);
+    },
+    collector,
+  );
 }
 
-function checkMoneyZoning(
-  money: Record<string, unknown>,
-  basePath: string,
-  collector: ValidationCollector,
-): void {
-  const zoning = checkSubRecord(money, 'zoning', basePath, collector);
+function checkMoneyZoning(money: Record<string, unknown>, collector: ValidationCollector): void {
+  const zoning = checkSubRecord(money, 'zoning', 'money', collector);
   if (!zoning) {
     return;
   }
-  const zp = joinPath(basePath, 'zoning');
   checkDensityValues(
-    zoning.residentialBuildCost,
-    joinPath(zp, 'residentialBuildCost'),
+    getOwn(zoning, 'residentialBuildCost'),
+    'money.zoning.residentialBuildCost',
     MONEY_BOUNDS,
     collector,
   );
   checkDensityValues(
-    zoning.commercialBuildCost,
-    joinPath(zp, 'commercialBuildCost'),
+    getOwn(zoning, 'commercialBuildCost'),
+    'money.zoning.commercialBuildCost',
     MONEY_BOUNDS,
     collector,
   );
   checkDensityValues(
-    zoning.industrialBuildCost,
-    joinPath(zp, 'industrialBuildCost'),
+    getOwn(zoning, 'industrialBuildCost'),
+    'money.zoning.industrialBuildCost',
     MONEY_BOUNDS,
     collector,
   );
   checkIntRange(
-    zoning.agricultureBuildCost,
+    getOwn(zoning, 'agricultureBuildCost'),
     0,
     MAX_MONEY,
-    joinPath(zp, 'agricultureBuildCost'),
+    'money.zoning.agricultureBuildCost',
     collector,
   );
-  checkCostAndMaint(zoning.park, joinPath(zp, 'park'), collector);
-  checkCostAndMaint(zoning.wasteLand, joinPath(zp, 'wasteLand'), collector);
+  checkCostAndMaint(getOwn(zoning, 'park'), 'money.zoning.park', collector);
+  checkCostAndMaint(getOwn(zoning, 'wasteLand'), 'money.zoning.wasteLand', collector);
 }
 
 function checkMoneyInfraAndFacilities(
   money: Record<string, unknown>,
-  basePath: string,
   collector: ValidationCollector,
 ): void {
-  const infra = checkSubRecord(money, 'transportInfra', basePath, collector);
-  if (infra) {
-    checkKeyedObjects(
-      infra,
-      TRANSPORT_INFRA_KEYS,
-      joinPath(basePath, 'transportInfra'),
-      checkCostAndMaint,
-      collector,
-    );
-  }
-  checkMoneyZoning(money, basePath, collector);
-  const utilities = checkSubRecord(money, 'utilities', basePath, collector);
-  if (utilities) {
-    checkKeyedObjects(
-      utilities,
-      UTILITY_KEYS,
-      joinPath(basePath, 'utilities'),
-      (item, itemPath, col) => {
-        checkTuple3Objects(item, itemPath, checkCostAndMaint, col);
-      },
-      collector,
-    );
-  }
-  const services = checkSubRecord(money, 'publicServices', basePath, collector);
-  if (services) {
-    checkKeyedObjects(
-      services,
-      PUBLIC_SERVICE_KEYS,
-      joinPath(basePath, 'publicServices'),
-      checkPublicServiceCost,
-      collector,
-    );
-  }
-  const hubs = checkSubRecord(money, 'hubs', basePath, collector);
-  if (hubs) {
-    checkKeyedObjects(hubs, HUB_KEYS, joinPath(basePath, 'hubs'), checkCostAndMaint, collector);
-  }
+  checkKeyedObjects(
+    getOwn(money, 'transportInfra'),
+    TRANSPORT_INFRA_KEYS,
+    'money.transportInfra',
+    checkCostAndMaint,
+    collector,
+  );
+  checkMoneyZoning(money, collector);
+  checkKeyedObjects(
+    getOwn(money, 'utilities'),
+    UTILITY_KEYS,
+    'money.utilities',
+    (item, itemPath, col) => {
+      checkFixedArray(item, 3, itemPath, checkCostAndMaint, col);
+    },
+    collector,
+  );
+  checkKeyedObjects(
+    getOwn(money, 'publicServices'),
+    PUBLIC_SERVICE_KEYS,
+    'money.publicServices',
+    checkPublicServiceCost,
+    collector,
+  );
+  checkKeyedObjects(getOwn(money, 'hubs'), HUB_KEYS, 'money.hubs', checkCostAndMaint, collector);
 }
 
 function checkMoneyPoliciesAndLimits(
@@ -487,50 +444,37 @@ function checkMoneyPoliciesAndLimits(
   collector: ValidationCollector,
 ): void {
   checkTieredPolicy(
-    money.taxRateMultipliersBps,
+    getOwn(money, 'taxRateMultipliersBps'),
     'money.taxRateMultipliersBps',
     POSITIVE_BPS_BOUNDS,
     collector,
   );
   checkTieredPolicy(
-    money.budgetMaintMultipliersBps,
+    getOwn(money, 'budgetMaintMultipliersBps'),
     'money.budgetMaintMultipliersBps',
     POSITIVE_BPS_BOUNDS,
     collector,
   );
   checkTieredPolicy(
-    money.budgetSatisfactionMultipliersBps,
+    getOwn(money, 'budgetSatisfactionMultipliersBps'),
     'money.budgetSatisfactionMultipliersBps',
     POSITIVE_BPS_BOUNDS,
     collector,
   );
-  const terrainMult = checkSubRecord(money, 'terrainCostMultipliersBps', 'money', collector);
-  if (terrainMult) {
-    checkIntFields(
-      terrainMult,
-      [
-        ['flat', 1, 100_000],
-        ['slope', 1, 100_000],
-        ['bridge', 1, 100_000],
-      ],
-      'money.terrainCostMultipliersBps',
-      collector,
-    );
-  }
-  const rewardTiers = checkSubRecord(money, 'rewardPriceTiers', 'money', collector);
-  if (rewardTiers) {
-    checkIntFields(
-      rewardTiers,
-      [
-        ['small', 0, MAX_MONEY],
-        ['medium', 0, MAX_MONEY],
-        ['large', 0, MAX_MONEY],
-        ['xlarge', 0, MAX_MONEY],
-      ],
-      'money.rewardPriceTiers',
-      collector,
-    );
-  }
+  checkUniformIntRecord(
+    getOwn(money, 'terrainCostMultipliersBps'),
+    ['flat', 'slope', 'bridge'],
+    POSITIVE_BPS_BOUNDS,
+    'money.terrainCostMultipliersBps',
+    collector,
+  );
+  checkUniformIntRecord(
+    getOwn(money, 'rewardPriceTiers'),
+    ['small', 'medium', 'large', 'xlarge'],
+    MONEY_BOUNDS,
+    'money.rewardPriceTiers',
+    collector,
+  );
 }
 
 function validateMoneyGroup(root: Record<string, unknown>, collector: ValidationCollector): void {
@@ -540,35 +484,45 @@ function validateMoneyGroup(root: Record<string, unknown>, collector: Validation
   }
   checkIntFields(money, MONEY_SCALAR_SPECS, 'money', collector);
   checkMoneyPoliciesAndLimits(money, collector);
-  checkMoneyInfraAndFacilities(money, 'money', collector);
-  checkFreightMoney(money, 'money', collector);
-  const grants = checkSubRecord(money, 'freeGrantDailyLimits', 'money', collector);
-  if (grants) {
-    checkIntFields(
-      grants,
-      [
-        ['videoMoney', 0, 1_000],
-        ['speedUpConstruction', 0, 1_000],
-        ['rerollSlot', 0, 1_000],
-        ['doubleOffline', 0, 1_000],
-        ['extendOffline', 0, 1_000],
-        ['doubleLevelUpReward', 0, 1_000],
-      ],
-      'money.freeGrantDailyLimits',
-      collector,
-    );
-  }
-  checkIntTuple(money.levelUpRewards, 10, MONEY_BOUNDS, 'money.levelUpRewards', collector);
-  checkIntTuple(money.videoMoneyFloors, 10, MONEY_BOUNDS, 'money.videoMoneyFloors', collector);
+  checkMoneyInfraAndFacilities(money, collector);
+  checkFreightMoney(money, collector);
+  checkUniformIntRecord(
+    getOwn(money, 'freeGrantDailyLimits'),
+    [
+      'videoMoney',
+      'speedUpConstruction',
+      'rerollSlot',
+      'doubleOffline',
+      'extendOffline',
+      'doubleLevelUpReward',
+    ],
+    [0, 1_000],
+    'money.freeGrantDailyLimits',
+    collector,
+  );
   checkIntTuple(
-    money.referenceDailyMaintenance,
+    getOwn(money, 'levelUpRewards'),
+    10,
+    MONEY_BOUNDS,
+    'money.levelUpRewards',
+    collector,
+  );
+  checkIntTuple(
+    getOwn(money, 'videoMoneyFloors'),
+    10,
+    MONEY_BOUNDS,
+    'money.videoMoneyFloors',
+    collector,
+  );
+  checkIntTuple(
+    getOwn(money, 'referenceDailyMaintenance'),
     10,
     [1, MAX_MONEY],
     'money.referenceDailyMaintenance',
     collector,
   );
   checkIntTuple(
-    money.bankruptcyRedlines,
+    getOwn(money, 'bankruptcyRedlines'),
     10,
     [-MAX_MONEY, 0],
     'money.bankruptcyRedlines',
@@ -584,19 +538,37 @@ function validateExperienceGroup(
   if (!exp) {
     return;
   }
-  checkIntRange(exp.incomeXpRateBps, 0, 10_000, 'experience.incomeXpRateBps', collector);
+  checkIntRange(
+    getOwn(exp, 'incomeXpRatePerYuanBps'),
+    0,
+    10_000,
+    'experience.incomeXpRatePerYuanBps',
+    collector,
+  );
   checkSatisfactionTiers(
-    exp.satisfactionXpMultipliersBps,
+    getOwn(exp, 'satisfactionXpMultipliersBps'),
     'experience.satisfactionXpMultipliersBps',
     WIDE_BPS_BOUNDS,
     collector,
   );
-  checkIntTuple(exp.levelThresholds, 10, MONEY_BOUNDS, 'experience.levelThresholds', collector);
-  checkIntTuple(exp.resComStarCaps, 10, STAR_BOUNDS, 'experience.resComStarCaps', collector);
-  checkIntTuple(exp.indStarCaps, 10, STAR_BOUNDS, 'experience.indStarCaps', collector);
-  checkIntTuple(exp.agrStarCaps, 10, STAR_BOUNDS, 'experience.agrStarCaps', collector);
   checkIntTuple(
-    exp.agrStarCapsWithTechPark,
+    getOwn(exp, 'levelThresholds'),
+    10,
+    MONEY_BOUNDS,
+    'experience.levelThresholds',
+    collector,
+  );
+  checkIntTuple(
+    getOwn(exp, 'resComStarCaps'),
+    10,
+    STAR_BOUNDS,
+    'experience.resComStarCaps',
+    collector,
+  );
+  checkIntTuple(getOwn(exp, 'indStarCaps'), 10, STAR_BOUNDS, 'experience.indStarCaps', collector);
+  checkIntTuple(getOwn(exp, 'agrStarCaps'), 10, STAR_BOUNDS, 'experience.agrStarCaps', collector);
+  checkIntTuple(
+    getOwn(exp, 'agrStarCapsWithTechPark'),
     10,
     STAR_BOUNDS,
     'experience.agrStarCapsWithTechPark',
@@ -608,21 +580,19 @@ function checkGrowthZoningAndLots(
   growth: Record<string, unknown>,
   collector: ValidationCollector,
 ): void {
-  checkDensityValues(growth.densityMultipliers, 'growth.densityMultipliers', [1, 100], collector);
-  const brush = checkSubRecord(growth, 'brushDepth', 'growth', collector);
-  if (brush) {
-    checkIntFields(
-      brush,
-      [
-        ['residential', 1, 32],
-        ['commercial', 1, 32],
-        ['industrial', 1, 32],
-        ['agriculture', 1, 32],
-      ],
-      'growth.brushDepth',
-      collector,
-    );
-  }
+  checkDensityValues(
+    getOwn(growth, 'densityMultipliers'),
+    'growth.densityMultipliers',
+    [1, 100],
+    collector,
+  );
+  checkUniformIntRecord(
+    getOwn(growth, 'brushDepth'),
+    ['residential', 'commercial', 'industrial', 'agriculture'],
+    [1, 32],
+    'growth.brushDepth',
+    collector,
+  );
   const lotSizes = checkSubRecord(growth, 'lotSizes', 'growth', collector);
   if (lotSizes) {
     checkKeyedObjects(
@@ -632,7 +602,11 @@ function checkGrowthZoningAndLots(
       checkDensityLotSizes,
       collector,
     );
-    checkLotDimensionRange(lotSizes.agriculture, 'growth.lotSizes.agriculture', collector);
+    checkLotDimensionRange(
+      getOwn(lotSizes, 'agriculture'),
+      'growth.lotSizes.agriculture',
+      collector,
+    );
   }
   const lowBase = checkSubRecord(growth, 'lowDensityBasePerTile', 'growth', collector);
   if (lowBase) {
@@ -654,67 +628,53 @@ function checkGrowthZoningAndLots(
   }
 }
 
-const EDUCATION_RATE_SPECS: readonly IntFieldSpec[] = [
-  ['elementary', 0, 10_000],
-  ['middle', 0, 10_000],
-  ['middleWithLibrary', 0, 10_000],
-  ['university', 0, 10_000],
-];
-
 function checkGrowthEducationAndScoring(
   growth: Record<string, unknown>,
   collector: ValidationCollector,
 ): void {
-  const siteWeights = checkSubRecord(growth, 'siteScoreWeightsBps', 'growth', collector);
-  if (siteWeights) {
-    checkIntFields(
-      siteWeights,
-      [
-        ['sameKindAdjacency', 0, 10_000],
-        ['environment', 0, 10_000],
-      ],
-      'growth.siteScoreWeightsBps',
-      collector,
-    );
-  }
-  const catMult = checkSubRecord(growth, 'categoryScoreMultipliersBps', 'growth', collector);
-  if (catMult) {
-    checkIntFields(
-      catMult,
-      [
-        ['base', 1, 100_000],
-        ['terrainMatch', 1, 100_000],
-        ['climateMatch', 1, 100_000],
-        ['surroundingSameKind', 1, 100_000],
-        ['relatedAgriculture', 1, 100_000],
-        ['techParkForHighTech', 1, 100_000],
-        ['metroDowntownForFintech', 1, 100_000],
-      ],
-      'growth.categoryScoreMultipliersBps',
-      collector,
-    );
-  }
-  const adv = checkSubRecord(growth, 'educationAdvanceRateBps', 'growth', collector);
-  if (adv) {
-    checkIntFields(adv, EDUCATION_RATE_SPECS, 'growth.educationAdvanceRateBps', collector);
-  }
-  const cap = checkSubRecord(growth, 'educationCapBps', 'growth', collector);
-  if (cap) {
-    checkIntFields(cap, EDUCATION_RATE_SPECS, 'growth.educationCapBps', collector);
-  }
-  const shift = checkSubRecord(growth, 'talentCenterShiftBps', 'growth', collector);
-  if (shift) {
-    checkIntFields(
-      shift,
-      [
-        ['totalShift', 0, 10_000],
-        ['toMiddle', 0, 10_000],
-        ['toUniversity', 0, 10_000],
-      ],
-      'growth.talentCenterShiftBps',
-      collector,
-    );
-  }
+  checkUniformIntRecord(
+    getOwn(growth, 'siteScoreWeightsBps'),
+    ['sameKindAdjacency', 'environment'],
+    BPS_BOUNDS,
+    'growth.siteScoreWeightsBps',
+    collector,
+  );
+  checkUniformIntRecord(
+    getOwn(growth, 'categoryScoreMultipliersBps'),
+    [
+      'base',
+      'terrainMatch',
+      'climateMatch',
+      'surroundingSameKind',
+      'relatedAgriculture',
+      'techParkForHighTech',
+      'metroDowntownForFintech',
+    ],
+    POSITIVE_BPS_BOUNDS,
+    'growth.categoryScoreMultipliersBps',
+    collector,
+  );
+  checkUniformIntRecord(
+    getOwn(growth, 'educationAdvanceRateBps'),
+    EDUCATION_RATE_KEYS,
+    BPS_BOUNDS,
+    'growth.educationAdvanceRateBps',
+    collector,
+  );
+  checkUniformIntRecord(
+    getOwn(growth, 'educationCapBps'),
+    EDUCATION_RATE_KEYS,
+    BPS_BOUNDS,
+    'growth.educationCapBps',
+    collector,
+  );
+  checkUniformIntRecord(
+    getOwn(growth, 'talentCenterShiftBps'),
+    ['totalShift', 'toMiddle', 'toUniversity'],
+    BPS_BOUNDS,
+    'growth.talentCenterShiftBps',
+    collector,
+  );
 }
 
 function checkGrowthSatisfaction(
@@ -739,12 +699,18 @@ function checkGrowthSatisfaction(
     'growth.satisfaction',
     collector,
   );
-  checkIntTuple(sat.thresholds, 4, [0, 10_000], 'growth.satisfaction.thresholds', collector);
+  checkIntTuple(
+    getOwn(sat, 'thresholds'),
+    4,
+    [0, 10_000],
+    'growth.satisfaction.thresholds',
+    collector,
+  );
   const factors = checkSubRecord(sat, 'factors', 'growth.satisfaction', collector);
   if (factors) {
     checkIntFields(factors, SATISFACTION_FACTOR_SPECS, 'growth.satisfaction.factors', collector);
     checkTieredPolicy(
-      factors.residentialTaxDelta,
+      getOwn(factors, 'residentialTaxDelta'),
       'growth.satisfaction.factors.residentialTaxDelta',
       [-1_000, 1_000],
       collector,
@@ -771,35 +737,32 @@ function checkGrowthSatisfactionAndEnv(
     collector,
   );
   checkIntTuple(
-    env.envIncomeStarThresholds,
+    getOwn(env, 'envIncomeStarThresholds'),
     4,
     [-10_000, 10_000],
     'growth.environment.envIncomeStarThresholds',
     collector,
   );
-  const sources = checkSubRecord(env, 'sources', 'growth.environment', collector);
-  if (sources) {
-    checkKeyedObjects(
-      sources,
-      ENV_SOURCE_KEYS,
-      'growth.environment.sources',
-      (item, itemPath, col) => {
-        const rec = asRecord(item, itemPath, col);
-        if (rec) {
-          checkIntFields(
-            rec,
-            [
-              ['radius', 0, 128],
-              ['centerScore', -1_000, 1_000],
-            ],
-            itemPath,
-            col,
-          );
-        }
-      },
-      collector,
-    );
-  }
+  checkKeyedObjects(
+    getOwn(env, 'sources'),
+    ENV_SOURCE_KEYS,
+    'growth.environment.sources',
+    (item, itemPath, col) => {
+      const rec = asRecord(item, itemPath, col);
+      if (rec) {
+        checkIntFields(
+          rec,
+          [
+            ['radius', 0, 128],
+            ['centerScore', -1_000, 1_000],
+          ],
+          itemPath,
+          col,
+        );
+      }
+    },
+    collector,
+  );
 }
 
 function validateGrowthGroup(root: Record<string, unknown>, collector: ValidationCollector): void {
@@ -810,47 +773,47 @@ function validateGrowthGroup(root: Record<string, unknown>, collector: Validatio
   checkGrowthZoningAndLots(growth, collector);
   checkIntFields(growth, GROWTH_SCALAR_SPECS, 'growth', collector);
   checkTieredPolicy(
-    growth.taxDemandMultipliersBps,
+    getOwn(growth, 'taxDemandMultipliersBps'),
     'growth.taxDemandMultipliersBps',
     WIDE_BPS_BOUNDS,
     collector,
   );
   checkIntTuple(
-    growth.residentialBaseDemandByLevel,
+    getOwn(growth, 'residentialBaseDemandByLevel'),
     10,
     [0, 1_000_000],
     'growth.residentialBaseDemandByLevel',
     collector,
   );
   checkIntTuple(
-    growth.demandBarSmoothConstantByLevel,
+    getOwn(growth, 'demandBarSmoothConstantByLevel'),
     10,
     [1, 1_000_000],
     'growth.demandBarSmoothConstantByLevel',
     collector,
   );
   checkIntTuple(
-    growth.maxNewBuildingsPerCategoryPerHourByLevel,
+    getOwn(growth, 'maxNewBuildingsPerCategoryPerHourByLevel'),
     10,
     [1, 10_000],
     'growth.maxNewBuildingsPerCategoryPerHourByLevel',
     collector,
   );
   checkIntMatrix(
-    growth.jobStarDistributionBps,
+    getOwn(growth, 'jobStarDistributionBps'),
     [4, 4],
     BPS_BOUNDS,
     'growth.jobStarDistributionBps',
     collector,
   );
   checkSatisfactionTiers(
-    growth.moveInRateBySatBps,
+    getOwn(growth, 'moveInRateBySatBps'),
     'growth.moveInRateBySatBps',
     BPS_BOUNDS,
     collector,
   );
   checkIntMatrix(
-    growth.newResidentEducationBps,
+    getOwn(growth, 'newResidentEducationBps'),
     [10, 4],
     BPS_BOUNDS,
     'growth.newResidentEducationBps',
@@ -860,19 +823,22 @@ function validateGrowthGroup(root: Record<string, unknown>, collector: Validatio
   checkGrowthSatisfactionAndEnv(growth, collector);
 }
 
+function isRewardModifierType(value: unknown): value is RewardModifierType {
+  return typeof value === 'string' && (REWARD_MODIFIER_TYPES as readonly string[]).includes(value);
+}
+
 function checkRewardModifier(value: unknown, path: string, collector: ValidationCollector): void {
   const rec = asRecord(value, path, collector);
   if (!rec) {
     return;
   }
-  checkEnumValue(
-    rec.modifierType,
-    REWARD_MODIFIER_TYPES,
-    joinPath(path, 'modifierType'),
-    collector,
-  );
-  checkNonEmptyString(rec.target, joinPath(path, 'target'), collector);
-  checkIntRange(rec.value, -100_000, 1_000_000, joinPath(path, 'value'), collector);
+  const modType = getOwn(rec, 'modifierType');
+  checkEnumValue(modType, REWARD_MODIFIER_TYPES, joinPath(path, 'modifierType'), collector);
+  checkNonEmptyString(getOwn(rec, 'target'), joinPath(path, 'target'), collector);
+  const [minVal, maxVal] = isRewardModifierType(modType)
+    ? REWARD_MODIFIER_VALUE_BOUNDS[modType]
+    : REWARD_MODIFIER_VALUE_BOUNDS.add;
+  checkIntRange(getOwn(rec, 'value'), minVal, maxVal, joinPath(path, 'value'), collector);
 }
 
 function checkRewardBuilding(value: unknown, path: string, collector: ValidationCollector): void {
@@ -880,38 +846,47 @@ function checkRewardBuilding(value: unknown, path: string, collector: Validation
   if (!rec) {
     return;
   }
-  checkNonEmptyString(rec.id, joinPath(path, 'id'), collector);
-  checkNonEmptyString(rec.name, joinPath(path, 'name'), collector);
-  checkIntRange(rec.unlockLevel, 1, 10, joinPath(path, 'unlockLevel'), collector);
-  checkEnumValue(rec.climate, REWARD_CLIMATES, joinPath(path, 'climate'), collector);
-  checkEnumValue(rec.priceTier, REWARD_PRICE_TIERS, joinPath(path, 'priceTier'), collector);
-  checkIntRange(rec.dailyMaintenance, 0, MAX_MONEY, joinPath(path, 'dailyMaintenance'), collector);
-  checkFootprint(rec.footprint, joinPath(path, 'footprint'), collector);
+  checkNonEmptyString(getOwn(rec, 'id'), joinPath(path, 'id'), collector);
+  checkNonEmptyString(getOwn(rec, 'name'), joinPath(path, 'name'), collector);
+  checkIntRange(getOwn(rec, 'unlockLevel'), 1, 10, joinPath(path, 'unlockLevel'), collector);
+  checkEnumValue(getOwn(rec, 'climate'), REWARD_CLIMATES, joinPath(path, 'climate'), collector);
   checkEnumValue(
-    rec.terrainCondition,
+    getOwn(rec, 'priceTier'),
+    REWARD_PRICE_TIERS,
+    joinPath(path, 'priceTier'),
+    collector,
+  );
+  checkIntRange(
+    getOwn(rec, 'dailyMaintenance'),
+    0,
+    MAX_MONEY,
+    joinPath(path, 'dailyMaintenance'),
+    collector,
+  );
+  checkFootprint(getOwn(rec, 'footprint'), joinPath(path, 'footprint'), collector);
+  checkEnumValue(
+    getOwn(rec, 'terrainCondition'),
     REWARD_TERRAIN_CONDITIONS,
     joinPath(path, 'terrainCondition'),
     collector,
   );
-  checkBoolean(rec.usedByServer, joinPath(path, 'usedByServer'), collector);
-  const modifiersPath = joinPath(path, 'modifiers');
-  if (!Array.isArray(rec.modifiers)) {
-    collector.add(modifiersPath, 'TYPE', '必须为修正数组');
-  } else if (rec.modifiers.length === 0) {
-    collector.add(modifiersPath, 'LENGTH', '奖励建筑至少包含 1 条修正');
-  } else {
-    for (let i = 0; i < rec.modifiers.length; i += 1) {
-      checkRewardModifier(rec.modifiers[i], `${modifiersPath}[${String(i)}]`, collector);
-    }
-  }
-  const sidePath = joinPath(path, 'sideEffects');
-  if (!Array.isArray(rec.sideEffects)) {
-    collector.add(sidePath, 'TYPE', '必须为副作用数组');
-    return;
-  }
-  for (let i = 0; i < rec.sideEffects.length; i += 1) {
-    checkEnumValue(rec.sideEffects[i], REWARD_SIDE_EFFECTS, `${sidePath}[${String(i)}]`, collector);
-  }
+  checkBoolean(getOwn(rec, 'usedByServer'), joinPath(path, 'usedByServer'), collector);
+  checkBoundedArray(
+    getOwn(rec, 'modifiers'),
+    [1, 16],
+    joinPath(path, 'modifiers'),
+    checkRewardModifier,
+    collector,
+  );
+  checkBoundedArray(
+    getOwn(rec, 'sideEffects'),
+    [0, 16],
+    joinPath(path, 'sideEffects'),
+    (item, itemPath, col) => {
+      checkEnumValue(item, REWARD_SIDE_EFFECTS, itemPath, col);
+    },
+    collector,
+  );
 }
 
 function checkMapTerrainAndFacilities(
@@ -921,57 +896,56 @@ function checkMapTerrainAndFacilities(
   const terrain = checkSubRecord(map, 'terrain', 'map', collector);
   if (terrain) {
     checkIntFields(terrain, TERRAIN_INT_SPECS, 'map.terrain', collector);
-    checkFootprint(terrain.waterfrontFlatLotSize, 'map.terrain.waterfrontFlatLotSize', collector);
     checkFootprint(
-      terrain.riverPortMinWaterfrontFootprint,
+      getOwn(terrain, 'waterfrontFlatLotSize'),
+      'map.terrain.waterfrontFlatLotSize',
+      collector,
+    );
+    checkFootprint(
+      getOwn(terrain, 'riverPortMinWaterfrontFootprint'),
       'map.terrain.riverPortMinWaterfrontFootprint',
       collector,
     );
     checkFootprint(
-      terrain.internationalPortMinWaterfrontFootprint,
+      getOwn(terrain, 'internationalPortMinWaterfrontFootprint'),
       'map.terrain.internationalPortMinWaterfrontFootprint',
       collector,
     );
   }
-  const services = checkSubRecord(map, 'publicServices', 'map', collector);
-  if (services) {
-    checkKeyedObjects(
-      services,
-      PUBLIC_SERVICE_KEYS,
-      'map.publicServices',
-      (item, itemPath, col) => {
-        const rec = asRecord(item, itemPath, col);
-        if (rec) {
-          checkIntRange(rec.radius, 1, 256, joinPath(itemPath, 'radius'), col);
-          checkFootprint(rec.footprint, joinPath(itemPath, 'footprint'), col);
-        }
-      },
-      collector,
-    );
-  }
-  const utilities = checkSubRecord(map, 'utilities', 'map', collector);
-  if (utilities) {
-    checkKeyedObjects(
-      utilities,
-      UTILITY_KEYS,
-      'map.utilities',
-      (item, itemPath, col) => {
-        checkTuple3Objects(
-          item,
-          itemPath,
-          (tier, tierPath, c) => {
-            const rec = asRecord(tier, tierPath, c);
-            if (rec) {
-              checkIntRange(rec.capacity, 1, 1_000_000, joinPath(tierPath, 'capacity'), c);
-              checkFootprint(rec.footprint, joinPath(tierPath, 'footprint'), c);
-            }
-          },
-          col,
-        );
-      },
-      collector,
-    );
-  }
+  checkKeyedObjects(
+    getOwn(map, 'publicServices'),
+    PUBLIC_SERVICE_KEYS,
+    'map.publicServices',
+    (item, itemPath, col) => {
+      const rec = asRecord(item, itemPath, col);
+      if (rec) {
+        checkIntRange(getOwn(rec, 'radius'), 1, 256, joinPath(itemPath, 'radius'), col);
+        checkFootprint(getOwn(rec, 'footprint'), joinPath(itemPath, 'footprint'), col);
+      }
+    },
+    collector,
+  );
+  checkKeyedObjects(
+    getOwn(map, 'utilities'),
+    UTILITY_KEYS,
+    'map.utilities',
+    (item, itemPath, col) => {
+      checkFixedArray(
+        item,
+        3,
+        itemPath,
+        (tier, tierPath, c) => {
+          const rec = asRecord(tier, tierPath, c);
+          if (rec) {
+            checkIntRange(getOwn(rec, 'capacity'), 1, 1_000_000, joinPath(tierPath, 'capacity'), c);
+            checkFootprint(getOwn(rec, 'footprint'), joinPath(tierPath, 'footprint'), c);
+          }
+        },
+        col,
+      );
+    },
+    collector,
+  );
 }
 
 function validateMapGroup(root: Record<string, unknown>, collector: ValidationCollector): void {
@@ -980,17 +954,20 @@ function validateMapGroup(root: Record<string, unknown>, collector: ValidationCo
     return;
   }
   checkMapTerrainAndFacilities(map, collector);
-  checkIntRange(map.wastePopulationPerTile, 1, 100_000, 'map.wastePopulationPerTile', collector);
-  const footprints = checkSubRecord(map, 'transportFootprints', 'map', collector);
-  if (footprints) {
-    checkKeyedObjects(
-      footprints,
-      TRANSPORT_FOOTPRINT_KEYS,
-      'map.transportFootprints',
-      checkFootprint,
-      collector,
-    );
-  }
+  checkIntRange(
+    getOwn(map, 'wastePopulationPerTile'),
+    1,
+    100_000,
+    'map.wastePopulationPerTile',
+    collector,
+  );
+  checkKeyedObjects(
+    getOwn(map, 'transportFootprints'),
+    TRANSPORT_FOOTPRINT_KEYS,
+    'map.transportFootprints',
+    checkFootprint,
+    collector,
+  );
   const rules = checkSubRecord(map, 'worldRules', 'map', collector);
   if (rules) {
     checkIntFields(
@@ -1009,17 +986,13 @@ function validateMapGroup(root: Record<string, unknown>, collector: ValidationCo
       collector,
     );
   }
-  if (!Array.isArray(map.rewardBuildings)) {
-    collector.add('map.rewardBuildings', 'TYPE', '必须为奖励建筑数组');
-    return;
-  }
-  if (map.rewardBuildings.length === 0) {
-    collector.add('map.rewardBuildings', 'LENGTH', '奖励建筑列表不能为空');
-    return;
-  }
-  for (let i = 0; i < map.rewardBuildings.length; i += 1) {
-    checkRewardBuilding(map.rewardBuildings[i], `map.rewardBuildings[${String(i)}]`, collector);
-  }
+  checkBoundedArray(
+    getOwn(map, 'rewardBuildings'),
+    [1, 64],
+    'map.rewardBuildings',
+    checkRewardBuilding,
+    collector,
+  );
 }
 
 function checkDemandVisitors(
@@ -1046,68 +1019,57 @@ function checkDemandVisitors(
     'demand.visitors',
     collector,
   );
-  const spend = checkSubRecord(visitors, 'dailySpendBps', 'demand.visitors', collector);
-  if (spend) {
-    checkIntFields(
-      spend,
-      [
-        ['shortTourist', 0, 100_000],
-        ['longTourist', 0, 100_000],
-        ['shopper', 0, 100_000],
-      ],
-      'demand.visitors.dailySpendBps',
-      collector,
-    );
-  }
+  checkUniformIntRecord(
+    getOwn(visitors, 'dailySpendBps'),
+    ['shortTourist', 'longTourist', 'shopper'],
+    WIDE_BPS_BOUNDS,
+    'demand.visitors.dailySpendBps',
+    collector,
+  );
 }
 
 function checkDemandSupplyAndResident(
   demand: Record<string, unknown>,
   collector: ValidationCollector,
 ): void {
-  const supply = checkSubRecord(demand, 'supplyPerWorkerDayBps', 'demand', collector);
-  if (supply) {
-    checkKeyedObjects(
-      supply,
-      SUPPLY_KEYS,
-      'demand.supplyPerWorkerDayBps',
-      (item, itemPath, col) => {
-        checkIntTuple(item, 4, WIDE_BPS_BOUNDS, itemPath, col);
-      },
-      collector,
-    );
-  }
+  checkKeyedObjects(
+    getOwn(demand, 'supplyPerWorkerDayBps'),
+    SUPPLY_KEYS,
+    'demand.supplyPerWorkerDayBps',
+    (item, itemPath, col) => {
+      checkIntTuple(item, 4, WIDE_BPS_BOUNDS, itemPath, col);
+    },
+    collector,
+  );
   const resDemand = checkSubRecord(demand, 'residentDemandPerDayBps', 'demand', collector);
   if (!resDemand) {
     return;
   }
   checkIntTuple(
-    resDemand.consumerGoodByStar,
+    getOwn(resDemand, 'consumerGoodByStar'),
     4,
     WIDE_BPS_BOUNDS,
     'demand.residentDemandPerDayBps.consumerGoodByStar',
     collector,
   );
   checkIntTuple(
-    resDemand.highTechByStar,
+    getOwn(resDemand, 'highTechByStar'),
     4,
     WIDE_BPS_BOUNDS,
     'demand.residentDemandPerDayBps.highTechByStar',
     collector,
   );
   checkIntTuple(
-    resDemand.mallConsumptionByStar,
+    getOwn(resDemand, 'mallConsumptionByStar'),
     4,
     WIDE_BPS_BOUNDS,
     'demand.residentDemandPerDayBps.mallConsumptionByStar',
     collector,
   );
-  checkIntFields(
+  checkUniformIntRecord(
     resDemand,
-    [
-      ['agricultureAllStars', 0, 100_000],
-      ['buildingMaterialPerResident', 0, 100_000],
-    ],
+    ['agricultureAllStars', 'buildingMaterialPerResident'],
+    WIDE_BPS_BOUNDS,
     'demand.residentDemandPerDayBps',
     collector,
   );
@@ -1124,50 +1086,35 @@ function validateDemandGroup(root: Record<string, unknown>, collector: Validatio
     [
       ['officeHighTechDemandPerJobBps', 0, 100_000],
       ['buildingMaterialSpendWindowDays', 1, 365],
-      ['buildingMaterialSpendUnitPrice', 1, 100_000],
+      ['buildingMaterialSpendUnitPrice', 1, 10_000_000],
       ['officeServiceDemandPerNonOfficeJobBps', 0, 100_000],
       ['saleRateSmoothWindow', 1, 365],
     ],
     'demand',
     collector,
   );
-  const mat = checkSubRecord(demand, 'factoryMaterialConsumptionPerJobBps', 'demand', collector);
-  if (mat) {
-    checkIntFields(
-      mat,
-      [
-        ['mineral', 0, 100_000],
-        ['industrialGood', 0, 100_000],
-        ['agriculture', 0, 100_000],
-      ],
-      'demand.factoryMaterialConsumptionPerJobBps',
-      collector,
-    );
-  }
-  const caps = checkSubRecord(demand, 'foreignMarketCaps', 'demand', collector);
-  if (caps) {
-    checkKeyedObjects(
-      caps,
-      FOREIGN_CAP_KEYS,
-      'demand.foreignMarketCaps',
-      (item, itemPath, col) => {
-        const rec = asRecord(item, itemPath, col);
-        if (rec) {
-          checkIntFields(
-            rec,
-            [
-              ['baseCap', 0, 10_000_000],
-              ['perGatewayCityCap', 0, 10_000_000],
-            ],
-            itemPath,
-            col,
-          );
-        }
-      },
-      collector,
-    );
-  }
-  checkStringArray(demand.foreignDestinationNames, 1, 'demand.foreignDestinationNames', collector);
+  checkUniformIntRecord(
+    getOwn(demand, 'factoryMaterialConsumptionPerJobBps'),
+    ['mineral', 'industrialGood', 'agriculture'],
+    WIDE_BPS_BOUNDS,
+    'demand.factoryMaterialConsumptionPerJobBps',
+    collector,
+  );
+  checkKeyedObjects(
+    getOwn(demand, 'foreignMarketCaps'),
+    FOREIGN_CAP_KEYS,
+    'demand.foreignMarketCaps',
+    (item, itemPath, col) => {
+      checkUniformIntRecord(item, ['baseCap', 'perGatewayCityCap'], [0, 10_000_000], itemPath, col);
+    },
+    collector,
+  );
+  checkStringArray(
+    getOwn(demand, 'foreignDestinationNames'),
+    [1, 64],
+    'demand.foreignDestinationNames',
+    collector,
+  );
   checkDemandVisitors(demand, collector);
 }
 
@@ -1175,53 +1122,47 @@ function checkTrafficRoadsAndIntersections(
   traffic: Record<string, unknown>,
   collector: ValidationCollector,
 ): void {
-  const segments = checkSubRecord(traffic, 'roadSegments', 'traffic', collector);
-  if (segments) {
-    checkKeyedObjects(
-      segments,
-      ROAD_SEGMENT_KEYS,
-      'traffic.roadSegments',
-      (item, itemPath, col) => {
-        const rec = asRecord(item, itemPath, col);
-        if (rec) {
-          checkIntFields(
-            rec,
-            [
-              ['lanes', 1, 16],
-              ['laneDailyCapacityPcu', 1, 100_000],
-              ['baseTravelTimeCentiMinPerTile', 1, 10_000],
-            ],
-            itemPath,
-            col,
-          );
-        }
-      },
-      collector,
-    );
-  }
-  const intersections = checkSubRecord(traffic, 'intersections', 'traffic', collector);
-  if (intersections) {
-    checkKeyedObjects(
-      intersections,
-      INTERSECTION_KEYS,
-      'traffic.intersections',
-      (item, itemPath, col) => {
-        const rec = asRecord(item, itemPath, col);
-        if (rec) {
-          checkIntFields(
-            rec,
-            [
-              ['baseCapacityPcu', 1, 1_000_000],
-              ['baseDelayCentiMin', 0, 10_000],
-            ],
-            itemPath,
-            col,
-          );
-        }
-      },
-      collector,
-    );
-  }
+  checkKeyedObjects(
+    getOwn(traffic, 'roadSegments'),
+    ROAD_SEGMENT_KEYS,
+    'traffic.roadSegments',
+    (item, itemPath, col) => {
+      const rec = asRecord(item, itemPath, col);
+      if (rec) {
+        checkIntFields(
+          rec,
+          [
+            ['lanes', 1, 16],
+            ['laneDailyCapacityPcu', 1, 100_000],
+            ['baseTravelTimeCentiMinPerTile', 1, 10_000],
+          ],
+          itemPath,
+          col,
+        );
+      }
+    },
+    collector,
+  );
+  checkKeyedObjects(
+    getOwn(traffic, 'intersections'),
+    INTERSECTION_KEYS,
+    'traffic.intersections',
+    (item, itemPath, col) => {
+      const rec = asRecord(item, itemPath, col);
+      if (rec) {
+        checkIntFields(
+          rec,
+          [
+            ['baseCapacityPcu', 1, 1_000_000],
+            ['baseDelayCentiMin', 0, 10_000],
+          ],
+          itemPath,
+          col,
+        );
+      }
+    },
+    collector,
+  );
 }
 
 function checkTrafficRoadsAndTransit(
@@ -1250,25 +1191,22 @@ function checkTrafficRoadsAndTransit(
   );
   const vCost = checkSubRecord(transit, 'virtualCost', 'traffic.transit', collector);
   if (vCost) {
-    checkIntFields(
+    checkUniformIntRecord(
       vCost,
-      [
-        ['fuelPerTile', 0, 10_000],
-        ['busFare', 0, 10_000],
-        ['metroFare', 0, 10_000],
-      ],
+      ['fuelPerTile', 'busFare', 'metroFare'],
+      [0, 10_000],
       'traffic.transit.virtualCost',
       collector,
     );
     checkDensityValues(
-      vCost.parkingFeeByDensity,
+      getOwn(vCost, 'parkingFeeByDensity'),
       'traffic.transit.virtualCost.parkingFeeByDensity',
       [0, 10_000],
       collector,
     );
   }
   checkIntTuple(
-    transit.costToTimeByIncomeStarBps,
+    getOwn(transit, 'costToTimeByIncomeStarBps'),
     4,
     WIDE_BPS_BOUNDS,
     'traffic.transit.costToTimeByIncomeStarBps',
@@ -1306,28 +1244,20 @@ function validateTrafficGroup(root: Record<string, unknown>, collector: Validati
       collector,
     );
     checkIntTuple(
-      pcu.shoppingCarTripsPerResidentByStarBps,
+      getOwn(pcu, 'shoppingCarTripsPerResidentByStarBps'),
       4,
       WIDE_BPS_BOUNDS,
       'traffic.pcuConversion.shoppingCarTripsPerResidentByStarBps',
       collector,
     );
   }
-  const congestion = checkSubRecord(traffic, 'congestion', 'traffic', collector);
-  if (congestion) {
-    checkIntFields(
-      congestion,
-      [
-        ['minBps', 1, 500_000],
-        ['maxBps', 1, 500_000],
-        ['loadSquareFactorBps', 1, 500_000],
-        ['clientTransitMinBps', 1, 500_000],
-        ['clientTransitMaxBps', 1, 500_000],
-      ],
-      'traffic.congestion',
-      collector,
-    );
-  }
+  checkUniformIntRecord(
+    getOwn(traffic, 'congestion'),
+    ['minBps', 'maxBps', 'loadSquareFactorBps', 'clientTransitMinBps', 'clientTransitMaxBps'],
+    [1, 500_000],
+    'traffic.congestion',
+    collector,
+  );
   checkTrafficRoadsAndTransit(traffic, collector);
 }
 
@@ -1354,41 +1284,27 @@ function validateTimeGroup(root: Record<string, unknown>, collector: ValidationC
   if (construction) {
     checkIntFields(construction, CONSTRUCTION_SEC_SPECS, 'time.constructionSec', collector);
     checkDensityValues(
-      construction.buildingRebuildByDensity,
+      getOwn(construction, 'buildingRebuildByDensity'),
       'time.constructionSec.buildingRebuildByDensity',
       [1, 864_000],
       collector,
     );
   }
-  const op = checkSubRecord(time, 'operation', 'time', collector);
-  if (op) {
-    checkIntFields(
-      op,
-      [
-        ['undoWindowSec', 0, 86_400],
-        ['completionMailThresholdSec', 0, 86_400],
-        ['videoSpeedUpReductionSec', 0, 86_400],
-      ],
-      'time.operation',
-      collector,
-    );
-  }
+  checkUniformIntRecord(
+    getOwn(time, 'operation'),
+    ['undoWindowSec', 'completionMailThresholdSec', 'videoSpeedUpReductionSec'],
+    [0, 86_400],
+    'time.operation',
+    collector,
+  );
   checkIntFields(time, TIME_SCALAR_SPECS, 'time', collector);
-  const retention = checkSubRecord(time, 'retentionDays', 'time', collector);
-  if (retention) {
-    checkIntFields(
-      retention,
-      [
-        ['inactiveCityEnd', 1, 3_650],
-        ['historyCityCleanup', 1, 3_650],
-        ['mail', 1, 3_650],
-        ['credit', 1, 3_650],
-        ['regionResult', 1, 3_650],
-      ],
-      'time.retentionDays',
-      collector,
-    );
-  }
+  checkUniformIntRecord(
+    getOwn(time, 'retentionDays'),
+    ['inactiveCityEnd', 'historyCityCleanup', 'mail', 'credit', 'regionResult'],
+    [1, 3_650],
+    'time.retentionDays',
+    collector,
+  );
 }
 
 /**
@@ -1401,7 +1317,8 @@ export function validateBalanceConfig(config: unknown): ValidationResult {
   if (!root) {
     return collector.toResult();
   }
-  if (typeof root.version !== 'number' || !Number.isSafeInteger(root.version) || root.version < 1) {
+  const version = getOwn(root, 'version');
+  if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) {
     collector.add('version', 'VERSION', '版本号必须为正整数');
   }
   validateMoneyGroup(root, collector);

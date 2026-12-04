@@ -1,4 +1,9 @@
-export { BALANCE_CONFIG_V1, BPS_SCALE, CONFIG_VERSION } from './balance-v1';
+export {
+  BALANCE_CONFIG_V1,
+  BPS_SCALE,
+  CONFIG_VERSION,
+  CURRENCY_SUBUNIT_PER_YUAN,
+} from './balance-v1';
 export { REWARD_BUILDINGS_V1 } from './reward-buildings';
 export {
   DEFAULT_BALANCE_CONFIG,
