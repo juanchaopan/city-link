@@ -13,6 +13,7 @@ import {
   type PreviewScreenState,
   type StartFlowState,
 } from '../game/start-flow';
+import { summarizeTerrain } from '../render/terrain-raster';
 
 export type GalleryScreenId =
   'L1' | 'L1-offline' | 'L2' | 'L2-declined' | 'A1' | 'A1b' | 'A2' | 'A2-error' | 'N1' | 'city';
@@ -64,7 +65,14 @@ export function buildSampleRegionMini(currentX: number, currentY: number): Regio
   };
 }
 
-function buildSampleSlot(slotId: string, x: number, y: number, holdSec: number): SlotPreviewItem {
+function buildSampleSlot(
+  terrain: TerrainData,
+  slotId: string,
+  x: number,
+  y: number,
+  holdSec: number,
+): SlotPreviewItem {
+  const summary = summarizeTerrain(terrain);
   return {
     offerId: `offer-${slotId}`,
     slotId,
@@ -74,15 +82,15 @@ function buildSampleSlot(slotId: string, x: number, y: number, holdSec: number):
     countryName: '青川联邦',
     slotX: x,
     slotY: y,
-    climate: 'temperate',
-    flags: { coastal: false, gateway: false, confluence: true, inland: true },
-    hasMountain: true,
-    hasForest: true,
-    hasNavigableRiver: true,
-    terrainScore: 860,
+    climate: terrain.header.climate,
+    flags: { ...terrain.header.flags },
+    hasMountain: summary.hasMountain,
+    hasForest: summary.hasForest,
+    hasNavigableRiver: summary.hasNavigableRiver,
+    terrainScore: summary.terrainScore,
     terrainFileId: 'memory://terrain/c1/v1/c_1_1_1.bin.gz',
     terrainCacheKey: 'c_1_1_1:v1',
-    terrainVersion: 1,
+    terrainVersion: terrain.header.terrainVersion,
     heldUntil: GALLERY_FIXED_TIME + holdSec * 1_000,
     legacyStubs: [
       {
@@ -100,8 +108,8 @@ function buildPreviewFixture(terrain: TerrainData, variant: 'A1' | 'A1b'): Previ
   const holdSec = 29 * 60 + 12;
   const current =
     variant === 'A1'
-      ? buildSampleSlot('c_1_1_6', 1, 1, holdSec)
-      : { ...buildSampleSlot('c_1_1_11', 2, 2, 28 * 60), legacyStubs: [] };
+      ? buildSampleSlot(terrain, 'c_1_1_6', 1, 1, holdSec)
+      : { ...buildSampleSlot(terrain, 'c_1_1_11', 2, 2, 28 * 60), legacyStubs: [] };
 
   const baseOffers: RecentOfferSummary[] = [
     {
@@ -165,7 +173,7 @@ function buildCityFixture(terrain: TerrainData): StartFlowState {
     regionName: '临江地区',
     countryId: 'c_1',
     countryName: '青川联邦',
-    climate: 'temperate',
+    climate: terrain.header.climate,
     name: '青川市',
     nameStatus: 'approved',
     level: 1,
@@ -189,7 +197,7 @@ function buildCityFixture(terrain: TerrainData): StartFlowState {
     syncSeq: 0,
     terrainFileId: 'memory://terrain/c1/v1/c_1_1_1.bin.gz',
     terrainCacheKey: 'c_1_1_1:v1',
-    terrainVersion: 1,
+    terrainVersion: terrain.header.terrainVersion,
     slotX: 1,
     slotY: 1,
   };

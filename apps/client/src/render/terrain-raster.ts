@@ -1,5 +1,6 @@
 import {
   type Climate,
+  computeTerrainSummary,
   decodeSurfaceMineral,
   decodeSurfaceWater,
   decodeTerrain,
@@ -14,6 +15,7 @@ import {
   MINERAL_RARE,
   MINERAL_STONE,
   type TerrainData,
+  type TerrainSummary,
   WATER_LAKE,
   WATER_NONE,
   WATER_RIVER,
@@ -103,6 +105,11 @@ const SLAB_SE_COLOR: Rgb = [112, 102, 82];
 /** 经由 render 层转发地形解码，遵守客户端仅 game/render 可运行时引用 codec 的分层规则。 */
 export function decodeTerrainBytes(gzBytes: Uint8Array): TerrainData {
   return decodeTerrain(gzBytes);
+}
+
+/** 经由 render 层转发地形摘要统计，遵守客户端仅 game/render 可运行时引用 codec 的分层规则。 */
+export function summarizeTerrain(terrain: TerrainData): TerrainSummary {
+  return computeTerrainSummary(terrain);
 }
 
 /** 计算给定像素尺寸下的等距菱形投影几何参数。 */

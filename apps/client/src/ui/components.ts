@@ -119,6 +119,17 @@ function drawButtonBody(
   return g;
 }
 
+function drawArcSegment(
+  g: Graphics,
+  cx: number,
+  cy: number,
+  r: number,
+  angles: readonly [start: number, end: number],
+): Graphics {
+  const [start, end] = angles;
+  return g.moveTo(cx + r * Math.cos(start), cy + r * Math.sin(start)).arc(cx, cy, r, start, end);
+}
+
 /** 创建标准圆角立体按钮，统一接入 @pixi/ui 的 ButtonContainer 与 44px 最小点击区。 */
 export function createActionButton(options: ActionButtonOptions): ButtonContainer {
   const height = Math.max(size.minTouch, options.height ?? 48);
@@ -148,9 +159,11 @@ export function createActionButton(options: ActionButtonOptions): ButtonContaine
     const spinnerY = (height - 3) / 2;
     const spinner = new Graphics()
       .circle(spinnerX, spinnerY, 7)
-      .stroke({ color: palette.text, width: 2.5, alpha: 0.3 })
-      .arc(spinnerX, spinnerY, 7, -Math.PI / 2, Math.PI * 0.6)
-      .stroke({ color: palette.text, width: 2.5 });
+      .stroke({ color: palette.text, width: 2.5, alpha: 0.3 });
+    drawArcSegment(spinner, spinnerX, spinnerY, 7, [-Math.PI / 2, Math.PI * 0.6]).stroke({
+      color: palette.text,
+      width: 2.5,
+    });
     visual.addChild(spinner);
   }
 
@@ -254,9 +267,9 @@ export function createParchmentPanel(options: {
     alpha: 0.35,
   });
   frame
-    .roundRect(2, 2, width - 4, headerH, radius.m)
+    .roundRect(2, 2, width - 4, headerH - 2, radius.m)
     .fill(color.navySurface)
-    .rect(2, headerH - 12, width - 4, 12)
+    .rect(2, headerH - radius.m, width - 4, radius.m)
     .fill(color.navy)
     .moveTo(2, headerH)
     .lineTo(width - 2, headerH)
@@ -333,11 +346,11 @@ export function createOfflineBadge(diameter: number): Container {
     .circle(r, r, r)
     .fill(color.gray)
     .stroke({ color: color.textSecondary, width: 1.5 });
-  g.arc(r, r + 3, r * 0.56, Math.PI * 1.2, Math.PI * 1.8).stroke({
+  drawArcSegment(g, r, r + 3, r * 0.56, [Math.PI * 1.2, Math.PI * 1.8]).stroke({
     color: color.textPrimary,
     width: 1.8,
   });
-  g.arc(r, r + 3, r * 0.3, Math.PI * 1.2, Math.PI * 1.8).stroke({
+  drawArcSegment(g, r, r + 3, r * 0.3, [Math.PI * 1.2, Math.PI * 1.8]).stroke({
     color: color.textPrimary,
     width: 1.8,
   });
