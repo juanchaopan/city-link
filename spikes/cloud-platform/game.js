@@ -36,6 +36,33 @@ function log(text) {
   logs.push(line);
   scrollY = Math.max(0, logs.length * 18 - (logAreaHeight() - 16));
   render();
+  try {
+    wx.request({
+      url: 'http://127.0.0.1:18925/log',
+      method: 'POST',
+      header: { 'content-type': 'application/json' },
+      data: { line },
+      timeout: 1500,
+    });
+  } catch (_e) {
+    // 忽略
+  }
+}
+
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} 客户端等待超时 (${ms}ms)`)), ms);
+    promise.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
 }
 
 function errText(err) {
@@ -328,10 +355,28 @@ function toggleBackgroundTest() {
   log('切后台时钟已启动：请把小游戏切到后台(点右上角或回桌面)等 15~20 秒再切回来！');
 }
 
-async function callCloud(data) {
+async function callCloud(data, timeoutMs = 35000) {
   const t0 = Date.now();
-  const res = await wx.cloud.callFunction({ name: FN_NAME, data });
+  const res = await withTimeout(
+    wx.cloud.callFunction({ name: FN_NAME, data }),
+    timeoutMs,
+    `callFunction(${data.action})`,
+  );
   return { result: res.result, rttMs: Date.now() - t0 };
+}
+
+function postProgress() {
+  try {
+    wx.request({
+      url: 'http://127.0.0.1:18925/progress',
+      method: 'POST',
+      header: { 'content-type': 'application/json' },
+      data: report,
+      timeout: 2000,
+    });
+  } catch (_e) {
+    // 忽略
+  }
 }
 
 // 3) 请求包 & 返回包上限探测（客户端 ↔ 云函数双向阶梯）
@@ -387,15 +432,23 @@ async function probeDirectStorage() {
     try {
       fs.writeFileSync(filePath, buf);
       const tUp0 = Date.now();
-      const upRes = await wx.cloud.uploadFile({
-        cloudPath: `spike25/direct/client_${kb}k_${Date.now()}.bin`,
-        filePath,
-      });
+      const upRes = await withTimeout(
+        wx.cloud.uploadFile({
+          cloudPath: `spike25/direct/client_${kb}k_${Date.now()}.bin`,
+          filePath,
+        }),
+        25000,
+        `uploadFile(${kb}KB)`,
+      );
       const uploadMs = Date.now() - tUp0;
       uploadedFileIds.push(upRes.fileID);
 
       const tDl0 = Date.now();
-      const dlRes = await wx.cloud.downloadFile({ fileID: upRes.fileID });
+      const dlRes = await withTimeout(
+        wx.cloud.downloadFile({ fileID: upRes.fileID }),
+        25000,
+        `downloadFile(${kb}KB)`,
+      );
       const downloadMs = Date.now() - tDl0;
 
       results.push({ kb, ok: true, uploadMs, downloadMs, tempFilePath: Boolean(dlRes.tempFilePath) });
@@ -436,6 +489,25 @@ async function probeClientQueryLimit() {
   log(`客户端查询条数: default=${out.defaultReturned ?? out.defaultError}, limit(100)=${out.limit100Returned ?? out.limit100Error}`);
 }
 
+function postReportToLocalReceiver(tag) {
+  report.generatedAt = new Date().toISOString();
+  report.tag = tag || 'full';
+  try {
+    wx.request({
+      url: 'http://127.0.0.1:18925/report',
+      method: 'POST',
+      header: { 'content-type': 'application/json' },
+      data: report,
+      success: () => log(`报告已回传本机 (${report.tag})`),
+      fail: () => {
+        // 本机未开启接收器时静默忽略（真机预览场景）
+      },
+    });
+  } catch (_err) {
+    // 忽略
+  }
+}
+
 // 6) 一键执行全部云端探针
 async function runAllCloudProbes() {
   if (busy) return;
@@ -453,60 +525,117 @@ async function runAllCloudProbes() {
       `云函数环境: Node ${env.result.nodeVersion}, 内存=${env.result.scfMemoryMB || env.result.totalMemMB}MB, TZ=${env.result.envTZ || 'default'}(offset ${env.result.tzOffsetMin}m), 冷=${env.result.cold}, RTT=${env.rttMs}ms`,
     );
 
-    // 256 格同步：预置 + 连续 7 次（若要测纯冷启动同步，可等云函数回收 10 分钟后单独点“2.单测同步”）
+    // 256 格同步：预置 + 连续 7 次
     log('--- 测 256 格完整同步链路 ---');
-    const seed = await callCloud({ action: 'syncSeed', buildingCount: 10000 });
-    report.cloud.syncSeed = seed.result;
-    log(`同步种子就绪: 1万栋楼 raw=${seed.result.rawKB}KB, gzip=${seed.result.gzipKB}KB`);
+    try {
+      const seed = await callCloud({ action: 'syncSeed', buildingCount: 10000 });
+      report.cloud.syncSeed = seed.result;
+      log(`同步种子就绪: 1万栋楼 raw=${seed.result.rawKB}KB, gzip=${seed.result.gzipKB}KB`);
 
-    const syncRuns = [];
-    for (let i = 0; i < 7; i++) {
-      const r = await callCloud({ action: 'syncBench' });
-      syncRuns.push({ round: i + 1, rttMs: r.rttMs, ...r.result });
-      const s = r.result.stagesMs;
-      log(
-        `同步#${i + 1}: 函内=${r.result.totalMs}ms RTT=${r.rttMs}ms (读${s.dbRead}/下${s.download}/核${s.validateAndGzip}/上${s.upload}/更${s.condUpdate}/删${s.deleteOld}) RSS=${r.result.mem.rss}MB`,
-      );
+      const syncRuns = [];
+      for (let i = 0; i < 7; i++) {
+        try {
+          const r = await callCloud({ action: 'syncBench' });
+          syncRuns.push({ round: i + 1, rttMs: r.rttMs, ...r.result });
+          const s = r.result.stagesMs;
+          log(
+            `同步#${i + 1}: 函内=${r.result.totalMs}ms RTT=${r.rttMs}ms (读${s.dbRead}/下${s.download}/核${s.validateAndGzip}/上${s.upload}/更${s.condUpdate}/删${s.deleteOld}) RSS=${r.result.mem.rss}MB`,
+          );
+        } catch (err) {
+          syncRuns.push({ round: i + 1, ok: false, error: errText(err) });
+          log(`同步#${i + 1} 失败: ${errText(err)}`);
+        }
+      }
+      report.cloud.syncBench = syncRuns;
+    } catch (err) {
+      report.cloud.syncBench = { ok: false, error: errText(err) };
+      log(`同步预置失败: ${errText(err)}`);
     }
-    report.cloud.syncBench = syncRuns;
 
-    // 256 格地形生成（4 块一段）
-    log('--- 测 256 格地形生成 (4块) ---');
-    const terr = await callCloud({ action: 'terrainBench', count: 4 });
-    report.cloud.terrainBench = { ...terr.result, rttMs: terr.rttMs };
-    log(
-      `地形4块: P50=${terr.result.p50Ms}ms Max=${terr.result.maxMs}ms 总=${terr.result.wallTotalMs}ms 桌面倍率=${terr.result.multiplierVsDesktop}x RSS=${terr.result.mem.rss}MB`,
-    );
+    // 256 格地形生成（先测 1 块再测 4 块）
+    postProgress();
+    log('--- 测 256 格地形生成 (1块 & 4块) ---');
+    try {
+      const terr1 = await callCloud({ action: 'terrainBench', count: 1 });
+      report.cloud.terrainBench1 = { ...terr1.result, rttMs: terr1.rttMs };
+      log(
+        `地形1块: ${terr1.result.p50Ms}ms 桌面倍率=${terr1.result.multiplierVsDesktop}x RSS=${terr1.result.mem.rss}MB`,
+      );
+    } catch (err) {
+      report.cloud.terrainBench1 = { ok: false, error: errText(err) };
+      log(`地形1块失败: ${errText(err)}`);
+    }
+    try {
+      const terr = await callCloud({ action: 'terrainBench', count: 4 });
+      report.cloud.terrainBench = { ...terr.result, rttMs: terr.rttMs };
+      log(
+        `地形4块: P50=${terr.result.p50Ms}ms Max=${terr.result.maxMs}ms 总=${terr.result.wallTotalMs}ms 桌面倍率=${terr.result.multiplierVsDesktop}x RSS=${terr.result.mem.rss}MB`,
+      );
+    } catch (err) {
+      report.cloud.terrainBench = { ok: false, error: errText(err) };
+      log(`地形4块失败: ${errText(err)}`);
+    }
 
     // 请求包 / 回包上限
+    postProgress();
     await probePayloadLimits();
+    postProgress();
 
-    // 事务最大步数
+    // 事务最大步数（分档单次调用，避免单次超时遮蔽结果）
     log('--- 测数据库事务最大步数 ---');
-    const tx = await callCloud({ action: 'txProbe', steps: [7, 10, 15, 20, 25, 30] });
-    report.cloud.txProbe = tx.result;
-    for (const item of tx.result.results) {
-      log(`事务 ${item.steps}步: ${item.ok ? `OK (${item.elapsedMs}ms)` : `失败 -> ${item.error}`}`);
+    const txAll = [];
+    for (const stepCount of [7, 10, 15, 20, 25, 30]) {
+      try {
+        const tx = await callCloud({ action: 'txProbe', steps: [stepCount] });
+        const item = tx.result.results[0];
+        txAll.push(item);
+        log(`事务 ${item.steps}步: ${item.ok ? `OK (${item.elapsedMs}ms)` : `失败 -> ${item.error}`}`);
+        if (!item.ok) break;
+      } catch (err) {
+        const msg = errText(err);
+        txAll.push({ steps: stepCount, ok: false, error: msg });
+        log(`事务 ${stepCount}步调用失败: ${msg}`);
+        break;
+      }
     }
+    report.cloud.txProbe = { ok: true, results: txAll };
 
-    // 单文档大小上限
+    // 单文档大小上限（分档单次调用）
     log('--- 测单文档写入大小上限 ---');
-    const docSize = await callCloud({ action: 'docSizeProbe', sizesKB: [128, 512, 1024, 2048, 4096, 6144] });
-    report.cloud.docSizeProbe = docSize.result;
-    for (const item of docSize.result.results) {
-      log(`单文档 ${item.kb}KB: ${item.ok ? `OK (${item.elapsedMs}ms)` : `失败 -> ${item.error}`}`);
+    const docAll = [];
+    for (const kb of [128, 512, 1024, 2048, 4096, 6144]) {
+      try {
+        const docSize = await callCloud({ action: 'docSizeProbe', sizesKB: [kb] });
+        const item = docSize.result.results[0];
+        docAll.push(item);
+        log(`单文档 ${item.kb}KB: ${item.ok ? `OK (${item.elapsedMs}ms)` : `失败 -> ${item.error}`}`);
+        if (!item.ok) break;
+      } catch (err) {
+        const msg = errText(err);
+        docAll.push({ kb, ok: false, error: msg });
+        log(`单文档 ${kb}KB调用失败: ${msg}`);
+        break;
+      }
     }
+    report.cloud.docSizeProbe = { ok: true, results: docAll };
 
     // 查询条数上限（云函数 + 客户端）
     log('--- 测查询 limit 上限 ---');
-    const ql = await callCloud({ action: 'queryLimitProbe' });
-    report.cloud.queryLimitProbe = ql.result;
-    const cf = ql.result.cloudFunctionReturned;
-    log(`云函数查询条数: default=${cf.defaultNoLimit}, l20=${cf.limit20}, l100=${cf.limit100}, l1000=${cf.limit1000}`);
+    try {
+      const ql = await callCloud({ action: 'queryLimitProbe' });
+      report.cloud.queryLimitProbe = ql.result;
+      const cf = ql.result.cloudFunctionReturned;
+      log(`云函数查询条数: default=${cf.defaultNoLimit}, l20=${cf.limit20}, l100=${cf.limit100}, l1000=${cf.limit1000}`);
+    } catch (err) {
+      report.cloud.queryLimitProbe = { ok: false, error: errText(err) };
+      log(`云函数查询条数失败: ${errText(err)}`);
+    }
     await probeClientQueryLimit();
 
     // 客户端云存储直传
+    postProgress();
     await probeDirectStorage();
+    postProgress();
 
     // 60s 超时验证（睡 25s）
     log('--- 测 60s 超时配置 (等待 25 秒…) ---');
@@ -522,21 +651,35 @@ async function runAllCloudProbes() {
 
     // 次日资源点折算对照打点
     log('--- 打点次日资源点对照操作 ---');
-    const cp = await callCloud({ action: 'costProbe' });
-    report.cloud.costProbe = cp.result;
-    log(`资源点对照已打点: 读50 / 命中写20 / 未命中条件写20 / 内网下载10次(${cp.result.counts.storageInternalDownloadMB}MB)`);
+    try {
+      const cp = await callCloud({ action: 'costProbe' });
+      report.cloud.costProbe = cp.result;
+      log(`资源点对照已打点: 读50 / 命中写20 / 未命中条件写20 / 内网下载10次(${cp.result.counts.storageInternalDownloadMB}MB)`);
+    } catch (err) {
+      report.cloud.costProbe = { ok: false, error: errText(err) };
+      log(`资源点对照失败: ${errText(err)}`);
+    }
 
     // 顺带拉一次定时触发器记录
-    const ticks = await callCloud({ action: 'readTicks' });
-    report.cloud.timerTicks = ticks.result;
-    log(`定时触发器记录数: ${ticks.result.count}, 间隔(秒): ${JSON.stringify(ticks.result.intervalsSec)}`);
+    try {
+      const ticks = await callCloud({ action: 'readTicks' });
+      report.cloud.timerTicks = ticks.result;
+      log(`定时触发器记录数: ${ticks.result.count}, 间隔(秒): ${JSON.stringify(ticks.result.intervalsSec)}`);
+    } catch (err) {
+      report.cloud.timerTicks = { ok: false, error: errText(err) };
+      log(`查定时触发器失败: ${errText(err)}`);
+    }
 
     log('=== 全量云端探针完成！点「5.复制JSON报告」贴回即可 ===');
     console.log('=== SPIKE25_REPORT_BEGIN ===');
     console.log(JSON.stringify(report, null, 2));
     console.log('=== SPIKE25_REPORT_END ===');
+    await callCloud({ action: 'saveReport', report }).catch(() => {});
+    postReportToLocalReceiver('full');
   } catch (err) {
     log(`运行异常: ${errText(err)}`);
+    report.error = errText(err);
+    postReportToLocalReceiver('error');
   } finally {
     busy = false;
     render();
@@ -662,3 +805,34 @@ setupBackgroundClockListeners();
 collectClientInfo();
 log('就绪：请先点「1.全量云端探针」，或按 SPIKE.md 步骤逐项验证。');
 render();
+
+// 开发者工具自动驱动模式：检测本机控制端 http://127.0.0.1:18925/mode
+setTimeout(() => {
+  try {
+    wx.request({
+      url: 'http://127.0.0.1:18925/mode',
+      method: 'GET',
+      timeout: 2000,
+      success: async (res) => {
+        const mode = res && res.data && res.data.mode;
+        if (mode === 'full') {
+          await runAllCloudProbes();
+        } else if (mode === 'coldSync') {
+          await runSingleSync();
+          postReportToLocalReceiver('coldSync');
+        } else if (mode === 'ticks') {
+          await runReadTicks();
+          postReportToLocalReceiver('ticks');
+        } else if (mode === 'cleanup') {
+          await runCleanup();
+          postReportToLocalReceiver('cleanup');
+        }
+      },
+      fail: () => {
+        // 未启动本机自动驱动端，保持手动按钮模式
+      },
+    });
+  } catch (_err) {
+    // 忽略
+  }
+}, 900);

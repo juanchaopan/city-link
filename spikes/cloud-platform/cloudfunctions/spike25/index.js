@@ -695,6 +695,13 @@ exports.main = async (event = {}) => {
       return actionCostProbe();
     case 'readTicks':
       return actionReadTicks();
+    case 'saveReport': {
+      await ensureCollection(COL_PROBE);
+      await db.collection(COL_PROBE).doc('spike25_latest_report').set({
+        data: { savedAt: Date.now(), report: event.report || null },
+      });
+      return { ok: true };
+    }
     case 'cleanup':
       return actionCleanup(event);
     default:
