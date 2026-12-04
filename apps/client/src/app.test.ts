@@ -1,6 +1,6 @@
 import type { ICanvas } from 'pixi.js';
 import { describe, expect, it, vi } from 'vitest';
-import { bindPlatformEvents } from './app';
+import { bindPlatformEvents, createUiActions } from './app';
 import {
   buildNamingState,
   makeLoadingState,
@@ -164,5 +164,23 @@ describe('app.ts 平台事件绑定', () => {
     unbind();
     triggerAppUpdateReady();
     expect(handleAppUpdateReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('createUiActions 将 N2 稍后/重启回调正确连接到 controller.dismissUpdateOverlay 与 applyAppUpdate', () => {
+    const dismissUpdateOverlay = vi.fn();
+    const applyAppUpdate = vi.fn();
+    const controller = {
+      dismissUpdateOverlay,
+      applyAppUpdate,
+    } as unknown as StartFlowController;
+
+    const { platform } = makeFakePlatform();
+    const actions = createUiActions(controller, platform);
+
+    actions.onDismissUpdate();
+    expect(dismissUpdateOverlay).toHaveBeenCalledTimes(1);
+
+    actions.onRestartUpdate();
+    expect(applyAppUpdate).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,7 +1,21 @@
 import type { TerrainData } from '@city-link/terrain/codec';
-import { describe, expect, it } from 'vitest';
-import type { CityScreenState, PreviewScreenState } from '../game/start-flow';
-import { canUpdateCityHudInPlace, canUpdatePreviewInPlace } from './root-view';
+import type { ButtonContainer } from '@pixi/ui';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  type CityScreenState,
+  makeLoadingState,
+  type PreviewScreenState,
+  type StartFlowState,
+} from '../game/start-flow';
+import { createStore } from '../game/store';
+import {
+  canUpdateCityHudInPlace,
+  canUpdatePreviewInPlace,
+  createRootView,
+  resolveUpdateOverlayMode,
+} from './root-view';
+import type { StartFlowUiActions, UiLayoutMetrics } from './screens/types';
+import { findByLabel, installMockCanvasAdapter, pressButton } from './test-helpers';
 
 function makeDummyTerrain(seed: number): TerrainData {
   return {
@@ -179,5 +193,98 @@ describe('root-view 纹理复用判定', () => {
 
     expect(canUpdateCityHudInPlace(prev, { ...prev, terrain: terrainB })).toBe(false);
     expect(canUpdateCityHudInPlace(makeCityState(null), prev)).toBe(false);
+  });
+});
+
+function makeRootViewActions(overrides?: Partial<StartFlowUiActions>): StartFlowUiActions {
+  return {
+    onRetry: vi.fn(),
+    onReopenPrivacy: vi.fn(),
+    onAgreePrivacy: vi.fn(),
+    onDeclinePrivacy: vi.fn(),
+    onOpenDocument: vi.fn(),
+    onCloseDocument: vi.fn(),
+    onSelectOffer: vi.fn(),
+    onConfirmSlot: vi.fn(),
+    onRetryTerrain: vi.fn(),
+    onReturnToEndedCity: vi.fn(),
+    onRequestNameInput: vi.fn(),
+    onRollRandomName: vi.fn(),
+    onBackToPreview: vi.fn(),
+    onSubmitName: vi.fn(),
+    onTakeoverHere: vi.fn(),
+    onStartNewCity: vi.fn(),
+    onDismissUpdate: vi.fn(),
+    onRestartUpdate: vi.fn(),
+    ...overrides,
+  };
+}
+
+describe('root-view 顶层 N2 版本更新覆盖层挂载与切换', () => {
+  let restoreAdapter: (() => void) | null = null;
+
+  beforeAll(() => {
+    restoreAdapter = installMockCanvasAdapter();
+  });
+
+  afterAll(() => {
+    restoreAdapter?.();
+  });
+
+  const metrics: UiLayoutMetrics = {
+    width: 390,
+    height: 844,
+    top: 44,
+    bottom: 34,
+    capsuleRight: 95,
+    capsuleTop: 48,
+    capsuleBottom: 80,
+  };
+
+  it('在任意主场景之上按 state.updateOverlay 挂载/卸载 N2 覆盖层，并正确转发按钮回调', () => {
+    const onDismissUpdate = vi.fn();
+    const onRestartUpdate = vi.fn();
+    const initialCity = makeCityState(null);
+    expect(resolveUpdateOverlayMode(initialCity)).toBe('none');
+
+    const store = createStore<StartFlowState>(initialCity);
+    const root = createRootView(
+      metrics,
+      store,
+      makeRootViewActions({ onDismissUpdate, onRestartUpdate }),
+    );
+
+    const screenLayer = findByLabel(root.view, 'root-screen-layer');
+    const overlayLayer = findByLabel(root.view, 'root-overlay-layer');
+    expect(screenLayer?.children.length).toBe(1);
+    expect(overlayLayer?.children.length).toBe(0);
+    const initialCityView = screenLayer?.children[0];
+
+    // 主城原地更新叠加 optional 小卡时，主城视图实例保持复用不被销毁。
+    store.set({ ...initialCity, updateOverlay: 'optional', updateReason: 'app_update' });
+    expect(screenLayer?.children[0]).toBe(initialCityView);
+    expect(findByLabel(root.view, 'update-overlay-optional')).not.toBeNull();
+
+    pressButton(findByLabel(root.view, 'update-btn-dismiss') as ButtonContainer | null);
+    expect(onDismissUpdate).toHaveBeenCalledTimes(1);
+
+    // 关闭小卡后覆盖层移除。
+    store.set({ ...initialCity, updateOverlay: 'none' });
+    expect(overlayLayer?.children.length).toBe(0);
+
+    // 即使在 loading 场景下，required 协议不兼容整屏仍挂载在最顶层。
+    store.set(
+      makeLoadingState('client_outdated', 0, '版本过旧', null, {
+        updateOverlay: 'required',
+        updateReason: 'client_outdated',
+      }),
+    );
+    expect(findByLabel(root.view, 'update-overlay-required')).not.toBeNull();
+    expect(findByLabel(root.view, 'update-btn-dismiss')).toBeNull();
+
+    pressButton(findByLabel(root.view, 'update-btn-restart') as ButtonContainer | null);
+    expect(onRestartUpdate).toHaveBeenCalledTimes(1);
+
+    root.destroy();
   });
 });

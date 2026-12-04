@@ -30,6 +30,8 @@ export interface StartFlowUiActions {
   readonly onSubmitName: () => void;
   readonly onTakeoverHere: () => void;
   readonly onStartNewCity: () => void;
+  readonly onDismissUpdate: () => void;
+  readonly onRestartUpdate: () => void;
 }
 
 /** 单个全屏视图句柄，切换页面时必须调用 destroy 释放纹理与监听。 */

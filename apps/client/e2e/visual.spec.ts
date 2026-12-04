@@ -2,7 +2,19 @@ import { expect, test, type Page } from '@playwright/test';
 
 const FIXED_BOOT_TIME = new Date('2026-11-01T12:00:00+08:00');
 
-const GALLERY_SCREENS = ['L1', 'L2', 'A1', 'A1b', 'A2', 'N1', 'city'] as const;
+const GALLERY_SCREENS = [
+  'L1',
+  'L2',
+  'A1',
+  'A1b',
+  'A2',
+  'N1',
+  'city',
+  'n2-optional',
+  'n2-required',
+  'n3-maintenance',
+  'city-sync-pending',
+] as const;
 
 async function open(page: Page, path: string) {
   await page.goto(path);

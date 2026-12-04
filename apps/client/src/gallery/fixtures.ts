@@ -9,6 +9,7 @@ import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import {
   buildNamingState,
+  type CityScreenState,
   makeLoadingState,
   type PreviewScreenState,
   type StartFlowState,
@@ -16,7 +17,20 @@ import {
 import { summarizeTerrain } from '../render/terrain-raster';
 
 export type GalleryScreenId =
-  'L1' | 'L1-offline' | 'L2' | 'L2-declined' | 'A1' | 'A1b' | 'A2' | 'A2-error' | 'N1' | 'city';
+  | 'L1'
+  | 'L1-offline'
+  | 'L2'
+  | 'L2-declined'
+  | 'A1'
+  | 'A1b'
+  | 'A2'
+  | 'A2-error'
+  | 'N1'
+  | 'city'
+  | 'n2-optional'
+  | 'n2-required'
+  | 'n3-maintenance'
+  | 'city-sync-pending';
 
 export const GALLERY_FIXED_TIME = Date.UTC(2026, 10, 1, 4, 0, 0);
 
@@ -166,7 +180,10 @@ function buildPreviewFixture(terrain: TerrainData, variant: 'A1' | 'A1b'): Previ
   };
 }
 
-function buildCityFixture(terrain: TerrainData): StartFlowState {
+function buildCityFixture(
+  terrain: TerrainData,
+  overrides?: Partial<CityScreenState>,
+): CityScreenState {
   const city: ActiveCityBootstrap = {
     cityId: 'city-demo-1',
     slotId: 'c_1_1_1',
@@ -211,10 +228,16 @@ function buildCityFixture(terrain: TerrainData): StartFlowState {
     terrain,
     terrainError: null,
     money: OPENING_MONEY_FEN,
+    displayMoney: OPENING_MONEY_FEN,
     usedDefaultName: false,
     offline: false,
+    connectionStatus: 'online',
+    pendingBatchCount: 0,
+    isSyncing: false,
     serverTimeOffsetMs: 0,
     protectionDaysLeft: BALANCE_CONFIG_V1.time.newCityProtectionDays,
+    updateOverlay: 'none',
+    ...overrides,
   };
 }
 
@@ -255,9 +278,36 @@ const GALLERY_BUILDERS: Record<GalleryScreenId, (terrain: TerrainData) => StartF
     errorText: null,
   }),
   city: (terrain) => buildCityFixture(terrain),
+  'n2-optional': (terrain) =>
+    buildCityFixture(terrain, {
+      updateOverlay: 'optional',
+      updateReason: 'app_update',
+    }),
+  'n2-required': (terrain) =>
+    buildCityFixture(terrain, {
+      updateOverlay: 'required',
+      updateReason: 'client_outdated',
+    }),
+  'n3-maintenance': (terrain) =>
+    buildCityFixture(terrain, {
+      offline: true,
+      connectionStatus: 'maintenance',
+      maintenanceUntil: '03:00',
+      pendingBatchCount: 1,
+      isSyncing: false,
+    }),
+  'city-sync-pending': (terrain) =>
+    buildCityFixture(terrain, {
+      offline: false,
+      connectionStatus: 'online',
+      pendingBatchCount: 2,
+      isSyncing: true,
+      money: 4_820_300,
+      displayMoney: 4_685_000,
+    }),
 };
 
-/** 按 screen 参数生成确定性效果页状态，覆盖全部 6 张效果图与 1 级空城。 */
+/** 按 screen 参数生成确定性效果页状态，覆盖全部效果图、1 级空城与 N2/N3 同步状态。 */
 export function buildGalleryState(screen: GalleryScreenId, terrain: TerrainData): StartFlowState {
   return GALLERY_BUILDERS[screen](terrain);
 }

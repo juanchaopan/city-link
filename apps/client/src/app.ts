@@ -6,7 +6,29 @@ import { createRootView } from './ui/root-view';
 import type { StartFlowUiActions, UiLayoutMetrics } from './ui/screens/types';
 import { tokens } from './ui/tokens';
 
-function createUiActions(controller: StartFlowController, platform: Platform): StartFlowUiActions {
+function requestCityNameInput(
+  controller: StartFlowController,
+  platform: Platform,
+): StartFlowUiActions['onRequestNameInput'] {
+  return (currentText, maxLength) => {
+    const apply = (text: string) => {
+      controller.setInputText(text);
+    };
+    platform.requestTextInput({
+      value: currentText,
+      maxLength,
+      placeholder: '输入城市名（最多12字）',
+      onInput: apply,
+      onConfirm: apply,
+    });
+  };
+}
+
+/** 将状态机控制方法与平台输入能力适配为 ui 层动作回调表。 */
+export function createUiActions(
+  controller: StartFlowController,
+  platform: Platform,
+): StartFlowUiActions {
   const fire = (task: () => Promise<void>) => () => {
     void task();
   };
@@ -36,18 +58,7 @@ function createUiActions(controller: StartFlowController, platform: Platform): S
     onReturnToEndedCity: () => {
       controller.returnToEndedCity();
     },
-    onRequestNameInput: (currentText, maxLength) => {
-      const apply = (text: string) => {
-        controller.setInputText(text);
-      };
-      platform.requestTextInput({
-        value: currentText,
-        maxLength,
-        placeholder: '输入城市名（最多12字）',
-        onInput: apply,
-        onConfirm: apply,
-      });
-    },
+    onRequestNameInput: requestCityNameInput(controller, platform),
     onRollRandomName: () => {
       controller.rollRandomName();
     },
@@ -57,6 +68,12 @@ function createUiActions(controller: StartFlowController, platform: Platform): S
     onSubmitName: fire(() => controller.submitName()),
     onTakeoverHere: fire(() => controller.takeoverHere()),
     onStartNewCity: fire(() => controller.startNewCity()),
+    onDismissUpdate: () => {
+      controller.dismissUpdateOverlay();
+    },
+    onRestartUpdate: () => {
+      controller.applyAppUpdate();
+    },
   };
 }
 

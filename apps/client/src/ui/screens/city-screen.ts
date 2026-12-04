@@ -1,23 +1,31 @@
 import { splitGraphemes } from '@city-link/protocol';
 import { Container, type FederatedPointerEvent, Graphics } from 'pixi.js';
-import type { CityEndedScreenState, CityScreenState } from '../../game/start-flow';
+import {
+  type CityEndedScreenState,
+  type CityScreenState,
+  type ConnectionStatus,
+  formatMaintenanceMessage,
+} from '../../game/start-flow';
 import { createTerrainSprite, type TerrainSpriteHandle } from '../../render/terrain-preview';
 import { FULL_TERRAIN_RASTER_SIZE } from '../../render/terrain-raster';
 import {
   createActionButton,
   createFeaturePill,
+  createMaintenanceWrenchIcon,
   createNavyBackdrop,
   createOfflineBadge,
   createParchmentPanel,
+  createSyncPendingBadge,
   createTerrainOverlayCard,
   formatMoneyYuan,
   resolveTopBarY,
 } from '../components';
 import { createText } from '../text';
 import { tokens } from '../tokens';
+import { createCityBottomDock } from './city-dock';
 import type { ScreenView, StartFlowUiActions, UiLayoutMetrics } from './types';
 
-const { color, fontSize, radius, space } = tokens;
+const { color, fontSize, radius, size, space } = tokens;
 
 const PAN_LIMIT_X = 160;
 const PAN_LIMIT_Y = 120;
@@ -28,6 +36,12 @@ const HUD_PLATE_PAD_RIGHT = 8;
 const HUD_SPROUT_GAP = 8;
 const HUD_OFFLINE_DIAMETER = 20;
 const HUD_OFFLINE_GAP = 6;
+const MAINTENANCE_BAR_HEIGHT = 34;
+const MAINTENANCE_ICON_SIZE = 18;
+const MAINTENANCE_RIGHT_RESERVE = 60;
+const MAINTENANCE_MIN_WIDTH = 180;
+
+export type CityStatusIndicator = 'none' | 'offline' | 'pending_sync';
 
 export interface CityHudPlateLayout {
   readonly topY: number;
@@ -37,6 +51,13 @@ export interface CityHudPlateLayout {
   readonly plateW: number;
   readonly plateH: number;
   readonly nameMaxWidth: number;
+}
+
+export interface MaintenanceBannerLayout {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
 }
 
 export interface CityScreenView extends ScreenView {
@@ -188,10 +209,33 @@ export function truncateTextToWidth(
   return `${graphemes.slice(0, low).join('')}${ellipsis}`;
 }
 
-/** 计算顶栏城市名牌尺寸与城市名可用最大宽度，优先保障保护期嫩芽标与断网图标完整展示。 */
+/** 归一化当前联网状态：优先采用同步控制器上报的 connectionStatus，兼容旧 offline 布尔位。 */
+export function resolveConnectionStatus(state: CityScreenState): ConnectionStatus {
+  if (state.connectionStatus) return state.connectionStatus;
+  return state.offline ? 'offline' : 'online';
+}
+
+/** 判定城市名右侧状态位：断网/维护显示断线图标，在线有待同步批次或上传中显示待同步标记。 */
+export function resolveCityStatusIndicator(state: CityScreenState): CityStatusIndicator {
+  const conn = resolveConnectionStatus(state);
+  if (conn === 'offline' || conn === 'maintenance') {
+    return 'offline';
+  }
+  if ((state.pendingBatchCount ?? 0) > 0 || Boolean(state.isSyncing)) {
+    return 'pending_sync';
+  }
+  return 'none';
+}
+
+/** 顶部资金优先展示平滑过渡中的 displayMoney，缺失时回退至逻辑资金 money。 */
+export function resolveDisplayMoney(state: CityScreenState): number {
+  return state.displayMoney ?? state.money;
+}
+
+/** 计算顶栏城市名牌尺寸与城市名可用最大宽度，优先保障保护期嫩芽标与状态图标完整展示。 */
 export function computeCityHudPlateLayout(
   metrics: UiLayoutMetrics,
-  reserved: { sproutWidth: number; hasOffline: boolean },
+  reserved: { sproutWidth: number; hasOffline: boolean; statusWidth?: number },
 ): CityHudPlateLayout {
   const topY = Math.max(resolveTopBarY(metrics), metrics.top + 4);
   const leftX = space.s + 2;
@@ -205,9 +249,10 @@ export function computeCityHudPlateLayout(
   if (reserved.sproutWidth > 0) {
     rightBudget += HUD_SPROUT_GAP + Math.ceil(reserved.sproutWidth);
   }
-  if (reserved.hasOffline) {
+  const effectiveStatusW = reserved.statusWidth ?? (reserved.hasOffline ? HUD_OFFLINE_DIAMETER : 0);
+  if (effectiveStatusW > 0) {
     const gap = reserved.sproutWidth > 0 ? HUD_OFFLINE_GAP : HUD_SPROUT_GAP;
-    rightBudget += gap + HUD_OFFLINE_DIAMETER;
+    rightBudget += gap + Math.ceil(effectiveStatusW);
   }
 
   const nameMaxWidth = Math.max(40, plateW - HUD_PLATE_PAD_LEFT - rightBudget);
@@ -222,14 +267,73 @@ export function computeCityHudPlateLayout(
   };
 }
 
-function createCityHud(metrics: UiLayoutMetrics, state: CityScreenState): Container {
-  const hud = new Container();
-  const sprout = state.protectionDaysLeft > 0 ? createSproutTag(state.protectionDaysLeft) : null;
-  const layout = computeCityHudPlateLayout(metrics, {
-    sproutWidth: sprout ? sprout.width : 0,
-    hasOffline: state.offline,
-  });
+/** 计算 N3 顶部维护条排布：位于第二行信息下方，右侧预留空间避让信封/我的城市竖列。 */
+export function computeMaintenanceBannerLayout(
+  metrics: UiLayoutMetrics,
+  row2Y: number,
+): MaintenanceBannerLayout {
+  const x = space.s + 2;
+  const y = row2Y + size.pillHeight + space.s;
+  const width = Math.max(MAINTENANCE_MIN_WIDTH, metrics.width - x - MAINTENANCE_RIGHT_RESERVE);
+  return { x, y, width, height: MAINTENANCE_BAR_HEIGHT };
+}
 
+function createStatusBadgeForHud(state: CityScreenState): Container | null {
+  const indicator = resolveCityStatusIndicator(state);
+  if (indicator === 'offline') {
+    const badge = createOfflineBadge(HUD_OFFLINE_DIAMETER);
+    badge.label = 'city-status-offline';
+    return badge;
+  }
+  if (indicator === 'pending_sync') {
+    const badge = createSyncPendingBadge(state.pendingBatchCount ?? 0, HUD_OFFLINE_DIAMETER);
+    badge.label = 'city-status-pending';
+    return badge;
+  }
+  return null;
+}
+
+function createMaintenanceBanner(
+  bannerLayout: MaintenanceBannerLayout,
+  maintenanceUntil?: string,
+): Container {
+  const banner = new Container();
+  banner.label = 'city-maintenance-banner';
+  banner.position.set(bannerLayout.x, bannerLayout.y);
+
+  banner.addChild(
+    new Graphics()
+      .roundRect(0, 0, bannerLayout.width, bannerLayout.height, radius.m)
+      .fill({ color: color.maintenanceBg, alpha: 0.92 })
+      .stroke({ color: color.maintenanceBorder, width: 1.5 }),
+  );
+
+  const icon = createMaintenanceWrenchIcon(MAINTENANCE_ICON_SIZE);
+  const label = createText(
+    formatMaintenanceMessage(maintenanceUntil),
+    { fill: color.textPrimary, fontSize: fontSize.body, fontWeight: 'bold' },
+    false,
+  );
+  const contentW = MAINTENANCE_ICON_SIZE + space.s + Math.ceil(label.width);
+  const startX = Math.max(space.m, Math.round((bannerLayout.width - contentW) / 2));
+
+  icon.position.set(startX, Math.round((bannerLayout.height - MAINTENANCE_ICON_SIZE) / 2));
+  banner.addChild(icon);
+
+  label.position.set(
+    startX + MAINTENANCE_ICON_SIZE + space.s,
+    Math.round((bannerLayout.height - label.height) / 2),
+  );
+  banner.addChild(label);
+  return banner;
+}
+
+function populateCityNamePlate(
+  hud: Container,
+  layout: CityHudPlateLayout,
+  state: CityScreenState,
+  extras: { sprout: Container | null; statusBadge: Container | null; statusWidth: number },
+): void {
   const badge = createLevelBadge(state.city.level);
   badge.position.set(layout.leftX, layout.topY);
   hud.addChild(badge);
@@ -255,26 +359,41 @@ function createCityHud(metrics: UiLayoutMetrics, state: CityScreenState): Contai
   hud.addChild(nameText);
   cursorX += Math.ceil(nameText.width) + HUD_SPROUT_GAP;
 
-  if (sprout) {
-    sprout.position.set(cursorX, layout.plateY + Math.round((layout.plateH - 22) / 2));
-    hud.addChild(sprout);
-    cursorX += Math.ceil(sprout.width) + HUD_OFFLINE_GAP;
+  if (extras.sprout) {
+    extras.sprout.position.set(cursorX, layout.plateY + Math.round((layout.plateH - 22) / 2));
+    hud.addChild(extras.sprout);
+    cursorX += Math.ceil(extras.sprout.width) + HUD_OFFLINE_GAP;
   }
 
-  if (state.offline) {
-    const off = createOfflineBadge(HUD_OFFLINE_DIAMETER);
-    off.position.set(
-      Math.min(cursorX, layout.plateX + layout.plateW - HUD_OFFLINE_DIAMETER - 6),
-      layout.plateY + 10,
+  if (extras.statusBadge) {
+    const maxBadgeX = layout.plateX + layout.plateW - extras.statusWidth - HUD_OFFLINE_GAP;
+    extras.statusBadge.position.set(
+      Math.min(cursorX, maxBadgeX),
+      layout.plateY + Math.round((layout.plateH - HUD_OFFLINE_DIAMETER) / 2),
     );
-    hud.addChild(off);
+    hud.addChild(extras.statusBadge);
   }
+}
+
+function createCityHud(metrics: UiLayoutMetrics, state: CityScreenState): Container {
+  const hud = new Container();
+  const sprout = state.protectionDaysLeft > 0 ? createSproutTag(state.protectionDaysLeft) : null;
+  const statusBadge = createStatusBadgeForHud(state);
+  const statusWidth = statusBadge ? Math.ceil(statusBadge.width) : 0;
+  const layout = computeCityHudPlateLayout(metrics, {
+    sproutWidth: sprout ? sprout.width : 0,
+    hasOffline: resolveCityStatusIndicator(state) === 'offline',
+    statusWidth,
+  });
+
+  populateCityNamePlate(hud, layout, state, { sprout, statusBadge, statusWidth });
 
   const row2Y = Math.max(
     layout.topY + 54,
     metrics.capsuleBottom > 0 ? metrics.capsuleBottom + 8 : 0,
   );
-  const moneyPill = createMoneyPill(state.money);
+  const moneyPill = createMoneyPill(resolveDisplayMoney(state));
+  moneyPill.label = 'city-money-pill';
   moneyPill.position.set(layout.leftX + 44, row2Y);
   hud.addChild(moneyPill);
 
@@ -282,6 +401,13 @@ function createCityHud(metrics: UiLayoutMetrics, state: CityScreenState): Contai
   regionPill.position.set(layout.leftX + 44 + moneyPill.width + space.s, row2Y);
   hud.addChild(regionPill);
 
+  const connectionStatus = resolveConnectionStatus(state);
+  if (connectionStatus === 'maintenance') {
+    const bannerLayout = computeMaintenanceBannerLayout(metrics, row2Y);
+    hud.addChild(createMaintenanceBanner(bannerLayout, state.maintenanceUntil));
+  }
+
+  hud.addChild(createCityBottomDock(metrics, connectionStatus));
   return hud;
 }
 
