@@ -1,8 +1,11 @@
 import { CONFIG_VERSION } from '@city-link/sim';
 import {
+  MAX_SYNC_REQUEST_BYTES,
+  MAX_SYNC_RESPONSE_BYTES,
   MIN_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
   REQUIRED_PRIVACY_VERSION,
+  type CitySyncResult,
 } from '@city-link/protocol';
 import { describe, expect, it, vi } from 'vitest';
 import type { CityService } from '../modules/city';
@@ -98,6 +101,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     executeConfirmedAdGrants: vi.fn(() => Promise.resolve({ results: [], aborted: false })),
     getConstructionAdSpeedups: vi.fn(() => Promise.resolve({})),
     getFreeGrantRemaining: vi.fn(() => Promise.resolve({})),
+    findLatestRegionResult: vi.fn(() => Promise.resolve(null)),
   };
 
   return { ops, identity, world, city, trade, ...overrides };
@@ -301,5 +305,98 @@ describe('入口路由与滑窗限流、维护模式', () => {
     });
     expect(ownershipSpy).toHaveBeenCalledWith(samplePlayer, 'p1_1');
     expect(listSpy).toHaveBeenCalledWith('p1_1', 2);
+  });
+
+  it('city.sync 请求超 256 KB 直接拒斥 BAD_REQUEST，回包超 512 KB 自动截断 newCredits 保证不超上限', async () => {
+    const services = createStubServices();
+    const syncSpy = vi.spyOn(services.city, 'syncCity');
+    const handle = createRouter(services);
+
+    // 1. 请求体积超过 MAX_SYNC_REQUEST_BYTES（256 KB） -> 直接返回 BAD_REQUEST 且不进入 syncCity
+    const oversizedPayload = {
+      action: 'city.sync',
+      protocolVersion: PROTOCOL_VERSION,
+      padding: 'x'.repeat(MAX_SYNC_REQUEST_BYTES),
+    };
+    const bigReqRes = await handle(oversizedPayload, caller);
+    expect(bigReqRes).toEqual({ ok: false, code: 'BAD_REQUEST', requestId: 'request-1' });
+    expect(syncSpy).not.toHaveBeenCalled();
+
+    // 2. 回包超过 MAX_SYNC_RESPONSE_BYTES（512 KB） -> 截断 newCredits 使序列化体积 <= 512 KB
+    const hugeSourceId = 's'.repeat(10_000);
+    const hugeCredits = Array.from({ length: 80 }, (_, idx) => ({
+      id: `toll:seq_${String(idx + 1)}`,
+      seq: idx + 1,
+      source: 'toll' as const,
+      sourceId: `${hugeSourceId}_${String(idx + 1)}`,
+      amount: 100,
+      gameDate: 1,
+      createdAt: 42,
+    }));
+    const oversizedResult: CitySyncResult = {
+      serverTime: 42,
+      syncSeq: 1,
+      adjustDelta: 0,
+      adjustPending: 0,
+      cityInbox: {
+        creditSeq: 80,
+        portsVersion: 0,
+        mailVersion: 0,
+        adjustFlag: false,
+        tollPending: 0,
+      },
+      newCredits: hugeCredits,
+      adResults: [],
+      freeGrantRemaining: {},
+      gameDate: 1,
+      immediateOpResults: [],
+      syncIntervalSec: 120,
+    };
+    syncSpy.mockResolvedValueOnce(oversizedResult);
+
+    const validSyncReq = {
+      action: 'city.sync',
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: 'p1_1',
+      batchId: 'batch-cap-resp',
+      partIndex: 1,
+      partCount: 1,
+      sessionId: 'sess-1',
+      syncSeq: 0,
+      configVersion: CONFIG_VERSION,
+      clientSentAt: 42,
+      moneyDelta: 0,
+      taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+      expenseReported: 0,
+      xpDelta: 0,
+      creditsApplied: 0,
+      changes: {
+        zonePatches: [],
+        buildingsUpsert: [],
+        buildingsRemove: [],
+        roadsUpsert: [],
+        roadsRemove: [],
+        railsUpsert: [],
+        railsRemove: [],
+        objectsUpsert: [],
+        objectsRemove: [],
+        constructionsUpsert: [],
+        constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
+        clearedForestTiles: 0,
+        opLogCount: 0,
+        opLogDigest: '',
+      },
+      summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
+    };
+
+    const cappedRes = await handle(validSyncReq, caller);
+    expect(cappedRes.ok).toBe(true);
+    if (!cappedRes.ok) return;
+    const responseBytes = new TextEncoder().encode(JSON.stringify(cappedRes)).byteLength;
+    expect(responseBytes).toBeLessThanOrEqual(MAX_SYNC_RESPONSE_BYTES);
+    const data = cappedRes.data as CitySyncResult;
+    expect(data.newCredits.length).toBeGreaterThan(0);
+    expect(data.newCredits.length).toBeLessThan(hugeCredits.length);
+    expect(data.cityInbox.creditSeq).toBe(80);
   });
 });

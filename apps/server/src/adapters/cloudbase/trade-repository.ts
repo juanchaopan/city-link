@@ -12,6 +12,7 @@ import type {
   GrantCreditTxInput,
   GrantCreditTxResult,
   OfflineClaimDoc,
+  RegionResultDoc,
   TradeRepository,
   TransferTollTxInput,
   TransferTollTxResult,
@@ -49,6 +50,7 @@ async function insertCreditInTx(
     amount: number;
     gameDate: number;
     nowMs: number;
+    inboxExtraData?: Record<string, unknown>;
   },
 ): Promise<{ created: boolean; credit: CreditDoc }> {
   const creditId = `${params.source}:${params.sourceId}`;
@@ -90,7 +92,7 @@ async function insertCreditInTx(
   await tx
     .collection('city_inbox')
     .doc(params.cityId)
-    .update({ data: { credit_seq: seq } });
+    .update({ data: { credit_seq: seq, ...params.inboxExtraData } });
   return { created: true, credit };
 }
 
@@ -159,7 +161,6 @@ async function transferTollInCloudbase(
   db: CloudbaseDatabase,
   input: TransferTollTxInput,
 ): Promise<TransferTollTxResult> {
-  if (input.amount <= 0) return { status: 'skipped' };
   const sourceId = `${input.cityId}_${String(input.tollUpto)}`;
   const creditId = `toll:${sourceId}`;
 
@@ -167,6 +168,9 @@ async function transferTollInCloudbase(
     db.runTransaction(async (tx) => {
       if (!(await verifyCityGuardInTx(tx, input.cityId, input.cityGuard))) {
         return { status: 'stale' } as const;
+      }
+      if (input.amount <= 0) {
+        return { status: 'skipped' } as const;
       }
       const existingCredit = await getDocOrNull<StoredDoc<CreditDoc>>(
         tx.collection('credit').doc(creditId),
@@ -188,21 +192,14 @@ async function transferTollInCloudbase(
         amount: deductAmount,
         gameDate: input.gameDate,
         nowMs: input.nowMs,
+        inboxExtraData: {
+          toll_pending: Math.max(0, inbox.toll_pending - deductAmount),
+          toll_credited_at: input.nowMs,
+        },
       });
-      if (creditRes.created) {
-        await tx
-          .collection('city_inbox')
-          .doc(input.cityId)
-          .update({
-            data: {
-              credit_seq: creditRes.credit.seq,
-              toll_pending: Math.max(0, inbox.toll_pending - deductAmount),
-              toll_credited_at: input.nowMs,
-            },
-          });
-        return { status: 'created', credit: creditRes.credit } as const;
-      }
-      return { status: 'already_credited', credit: creditRes.credit } as const;
+      return creditRes.created
+        ? ({ status: 'created', credit: creditRes.credit } as const)
+        : ({ status: 'already_credited', credit: creditRes.credit } as const);
     }),
   );
 }
@@ -256,6 +253,30 @@ async function executeAdGrantInCloudbase(
   );
 }
 
+async function findLatestRegionResultInCloudbase(
+  db: CloudbaseDatabase,
+  regionId: string,
+  gameDate?: number,
+): Promise<RegionResultDoc | null> {
+  if (gameDate !== undefined) {
+    for (let d = gameDate; d >= Math.max(0, gameDate - 1); d -= 1) {
+      const doc = await getDocOrNull<StoredDoc<RegionResultDoc>>(
+        db.collection('region_result').doc(`${regionId}_${String(d)}`),
+      );
+      if (doc) return fromStoredDoc(doc);
+    }
+    return null;
+  }
+  const res = await db
+    .collection('region_result')
+    .where({ region_id: regionId })
+    .orderBy('game_date', 'desc')
+    .limit(1)
+    .get<StoredDoc<RegionResultDoc>>();
+  const first = res.data[0];
+  return first ? fromStoredDoc(first) : null;
+}
+
 /** 微信云数据库版 trade 仓储：所有入账与过路费划转均使用 doc() 事务保证幂等与连续序号。 */
 export function createCloudbaseTradeRepository(): TradeRepository {
   return {
@@ -263,7 +284,7 @@ export function createCloudbaseTradeRepository(): TradeRepository {
 
     async listCredits(cityId, afterSeq, limit) {
       const db = getDatabase();
-      const [creditsRes, inboxDoc] = await Promise.all([
+      const [creditsRes, inboxDoc, counterDoc] = await Promise.all([
         db
           .collection('credit')
           .where({ city_id: cityId, seq: db.command.gt(afterSeq) })
@@ -271,12 +292,14 @@ export function createCloudbaseTradeRepository(): TradeRepository {
           .limit(limit)
           .get<StoredDoc<CreditDoc>>(),
         getDocOrNull<StoredDoc<CityInboxDoc>>(db.collection('city_inbox').doc(cityId)),
+        getDocOrNull<StoredDoc<CreditCounterDoc>>(db.collection('credit_counter').doc(cityId)),
       ]);
       const credits = creditsRes.data.map(fromStoredDoc);
-      const lastSeq = credits[credits.length - 1]?.seq ?? 0;
+      const lastPageSeq = credits[credits.length - 1]?.seq ?? 0;
+      const counterSeq = Math.max(0, (counterDoc?.next_seq ?? 1) - 1);
       return {
         credits,
-        latestSeq: Math.max(inboxDoc?.credit_seq ?? 0, lastSeq),
+        latestSeq: Math.max(inboxDoc?.credit_seq ?? 0, counterSeq, lastPageSeq),
       };
     },
 
@@ -287,6 +310,7 @@ export function createCloudbaseTradeRepository(): TradeRepository {
       const res = await getDatabase()
         .collection('ad_grant')
         .where({ player_id: playerId, city_id: cityId, state: 'verified' })
+        .orderBy('shown_at', 'asc')
         .limit(CLOUDBASE_MAX_LIMIT)
         .get<StoredDoc<AdGrantDoc>>();
       return res.data.map(fromStoredDoc);
@@ -315,5 +339,8 @@ export function createCloudbaseTradeRepository(): TradeRepository {
       }
       return counts;
     },
+
+    findLatestRegionResult: (regionId, gameDate) =>
+      findLatestRegionResultInCloudbase(getDatabase(), regionId, gameDate),
   };
 }

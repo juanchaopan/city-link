@@ -171,6 +171,7 @@ function sampleTxInput(playerId: string, slotId: string): CreateCityTxInput {
       saved_at: null,
       save_hash: null,
       save_money: null,
+      save_credits_applied: null,
       name: '青川市',
       name_status: 'approved',
       name_changed_at: null,
@@ -460,7 +461,7 @@ describe('云开发 city 仓储', () => {
       ),
     ).toBe('stale');
 
-    // sync_audit 累计
+    // sync_audit 原子累计：clipped=true 累加截断字段，clipped=false 仅增 checks 不累加截断金额
     await repo.recordSyncAudit({
       cityId: 'p1_1',
       gameDate: 1,
@@ -471,10 +472,181 @@ describe('云开发 city 仓储', () => {
       reasons: ['MONEY_DELTA_CAPPED'],
       nowMs: 1_700_000_200_000,
     });
+    await repo.recordSyncAudit({
+      cityId: 'p1_1',
+      gameDate: 1,
+      clipped: false,
+      clippedMoney: 999,
+      clippedTax: 999,
+      clippedXp: 999,
+      reasons: ['SHOULD_IGNORE'],
+      nowMs: 1_700_000_260_000,
+    });
     expect(getTable('sync_audit').get('p1_1_1')).toMatchObject({
-      checks: 1,
+      checks: 2,
       clips: 1,
       clipped_money: 500,
+      clipped_tax: 200,
+      clipped_xp: 10,
+      last_reasons: ['MONEY_DELTA_CAPPED'],
     });
+  });
+
+  it('updateCitySessionIfActive、applyBorderPairMutationTx 拒已结束邻居、upsertCitySummary 冲突重试与 beginCityEnd 保护新主线头信', async () => {
+    const repo = createCloudbaseCityRepository();
+    const tx1 = sampleTxInput('p1', 'c_1_1_1');
+    const tx2 = sampleTxInput('p2', 'c_1_1_2');
+    getTable('player').set('p1', { _id: 'p1', city_id: null, city_count: 0, nickname: '' });
+    getTable('player').set('p2', { _id: 'p2', city_id: null, city_count: 0, nickname: '' });
+    getTable('slot').set('c_1_1_1', { _id: 'c_1_1_1', free: true, city_id: null, held_by: null });
+    getTable('slot').set('c_1_1_2', { _id: 'c_1_1_2', free: true, city_id: null, held_by: null });
+    expect(await repo.createCityTransaction(tx1)).toEqual({ ok: true });
+    expect(await repo.createCityTransaction(tx2)).toEqual({ ok: true });
+
+    // 1. updateCitySessionIfActive 仅更新在用城并返回最新文档
+    const updatedActive = await repo.updateCitySessionIfActive(
+      'p1_1',
+      'sess-new',
+      1_700_000_050_000,
+    );
+    expect(updatedActive).toMatchObject({ id: 'p1_1', session_id: 'sess-new' });
+
+    // 2. upsertCitySummaryConditional 事务冲突一次后重试成功，耗尽重试返回 skipped
+    mockDb.txConflictsRemaining = 1;
+    expect(
+      await repo.upsertCitySummaryConditional(
+        {
+          id: 'p1_1',
+          city_id: 'p1_1',
+          region_id: 'c_1_1',
+          sync_seq: 1,
+          population: 50,
+          tax_per_game_day: 100,
+          online_until: 1_700_028_800_000,
+          ended: false,
+        },
+        0,
+      ),
+    ).toBe('written');
+    mockDb.txConflictsRemaining = 10;
+    expect(
+      await repo.upsertCitySummaryConditional(
+        {
+          id: 'p1_1',
+          city_id: 'p1_1',
+          region_id: 'c_1_1',
+          sync_seq: 2,
+          population: 80,
+          tax_per_game_day: 120,
+          online_until: 1_700_028_800_000,
+          ended: false,
+        },
+        0,
+      ),
+    ).toBe('skipped');
+    mockDb.txConflictsRemaining = 0;
+
+    // 3. 构造含工程字段的 border_pair，以及两封线头信：高速属于 p2_1，铁路已易主 p3_1
+    getTable('border_pair').set('c_1_1_1_c_1_1_2', {
+      _id: 'c_1_1_1_c_1_1_2',
+      slot_a: 'c_1_1_1',
+      slot_b: 'c_1_1_2',
+      city_a: 'p1_1',
+      city_b: 'p2_1',
+      version: 1,
+      ports: {
+        highway: {
+          cell: 100,
+          side_a: { head: 'highway', state: 'none', matched: true },
+          side_b: {
+            head: 'ramp',
+            state: 'frozen',
+            matched: false,
+            deadline: 1_700_100_000_000,
+            connect_construction: 11,
+            connect_finish: 1_700_050_000_000,
+            cancelled_construction: 12,
+          },
+        },
+        rail: {
+          cell: 140,
+          side_a: { head: 'rail', state: 'none', matched: true },
+          side_b: { head: 'freight_station', state: 'connected', matched: true },
+        },
+      },
+    });
+    getTable('mail').set('c_1_1_1_c_1_1_2_b_highway', {
+      _id: 'c_1_1_1_c_1_1_2_b_highway',
+      player_id: 'p2',
+      city_id: 'p2_1',
+      resolved_at: null,
+    });
+    getTable('mail').set('c_1_1_1_c_1_1_2_b_rail', {
+      _id: 'c_1_1_1_c_1_1_2_b_rail',
+      player_id: 'p3',
+      city_id: 'p3_1',
+      resolved_at: null,
+    });
+
+    // 结束 p2_1：清理全部 side_b 工程字段、递增邻居 p1_1 ports_version、仅清 p2_1 的高速信不误清 p3_1 的铁路信
+    expect(await repo.beginCityEndTransaction('p2_1', 'bankrupt', 1_700_000_300_000)).toBe(true);
+    const endedPair = getTable('border_pair').get('c_1_1_1_c_1_1_2') as {
+      city_b: string | null;
+      version: number;
+      ports: { highway: { side_b: Record<string, unknown> } };
+    };
+    expect(endedPair.city_b).toBeNull();
+    expect(endedPair.version).toBe(2);
+    expect(endedPair.ports.highway.side_b).toMatchObject({
+      head: 'none',
+      state: 'none',
+      matched: false,
+      deadline: null,
+      connect_construction: null,
+      connect_finish: null,
+      cancelled_construction: null,
+    });
+    expect(getTable('city_inbox').get('p1_1')?.ports_version).toBe(1);
+    expect(getTable('mail').get('c_1_1_1_c_1_1_2_b_highway')).toMatchObject({
+      city_id: '',
+      resolved_at: 1_700_000_300_000,
+    });
+    expect(getTable('mail').get('c_1_1_1_c_1_1_2_b_rail')).toMatchObject({
+      player_id: 'p3',
+      city_id: 'p3_1',
+      resolved_at: null,
+    });
+
+    // 已结束城调用 updateCitySessionIfActive 返回 null 且不覆盖 session_id
+    expect(
+      await repo.updateCitySessionIfActive('p2_1', 'sess-revive', 1_700_000_400_000),
+    ).toBeNull();
+    expect(getTable('city').get('p2_1')?.session_id).toBe('sess-1');
+
+    // applyBorderPairMutationTx 严禁给已结束邻居复活 running_port
+    const reviveRes = await repo.applyBorderPairMutationTx({
+      actorCityId: 'p1_1',
+      expectedSyncSeq: 0,
+      pairId: 'c_1_1_1_c_1_1_2',
+      expectedVersion: 2,
+      nextPair: {
+        id: 'c_1_1_1_c_1_1_2',
+        slot_a: 'c_1_1_1',
+        slot_b: 'c_1_1_2',
+        city_a: 'p1_1',
+        city_b: 'p2_1',
+        version: 3,
+        ports: {},
+      },
+      notifyCityId: null,
+      lineHeadMail: null,
+      runningPortUpdate: {
+        targetCityId: 'p2_1',
+        expectedRunningPort: null,
+        nextRunningPort: { pairId: 'c_1_1_1_c_1_1_2', kind: 'highway', side: 'b' },
+      },
+    });
+    expect(reviveRes).toEqual({ status: 'running_port_conflict' });
+    expect(getTable('city').get('p2_1')?.running_port).toBeNull();
   });
 });

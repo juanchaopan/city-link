@@ -1,4 +1,5 @@
 import type { VerifiedDataStorage } from '../../modules/city/repository/city-repository';
+import { AppError } from '../../modules/shared';
 import { cloud } from './cloud';
 
 interface CloudVerifiedFileApi {
@@ -7,36 +8,26 @@ interface CloudVerifiedFileApi {
   deleteFile(options: { fileList: string[] }): Promise<unknown>;
 }
 
-/** 微信云存储版已核数据文件存取适配器（路径 verified/<cityId>/<syncSeq>.ctvf.gz，仅云函数读写）。 */
-export function createCloudbaseVerifiedStorage(
-  envPrefix: string | undefined = process.env.CLOUD_STORAGE_PREFIX,
-): VerifiedDataStorage {
+/** 微信云存储版已核数据文件存取适配器（无状态，直接持久化并使用云存储返回的 fileID）。 */
+export function createCloudbaseVerifiedStorage(): VerifiedDataStorage {
   const api = cloud as unknown as CloudVerifiedFileApi;
-  const normalizedPrefix = envPrefix?.trim().replace(/\/+$/, '') ?? '';
-  const pathToFileId = new Map<string, string>();
-
-  function resolveFileId(path: string): string {
-    if (path.startsWith('cloud://')) return path;
-    const cached = pathToFileId.get(path);
-    if (cached) return cached;
-    if (normalizedPrefix.length > 0) {
-      return `${normalizedPrefix}/${path}`;
-    }
-    return path;
-  }
 
   return {
-    async read(path) {
+    async read(fileId) {
+      if (fileId.trim().length === 0) return null;
       try {
-        const result = await api.downloadFile({ fileID: resolveFileId(path) });
-        if (!result.fileContent) return null;
+        const result = await api.downloadFile({ fileID: fileId });
+        if (!result.fileContent) {
+          throw new AppError('INTERNAL', '读取已核数据文件失败');
+        }
         return new Uint8Array(
           result.fileContent.buffer,
           result.fileContent.byteOffset,
           result.fileContent.byteLength,
         ).slice();
-      } catch {
-        return null;
+      } catch (error) {
+        if (error instanceof AppError) throw error;
+        throw new AppError('INTERNAL', '读取已核数据文件失败');
       }
     },
 
@@ -45,14 +36,14 @@ export function createCloudbaseVerifiedStorage(
         cloudPath: path,
         fileContent: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength),
       });
-      if (result.fileID) {
-        pathToFileId.set(path, result.fileID);
+      if (!result.fileID) {
+        throw new AppError('INTERNAL', '上传已核数据文件失败');
       }
+      return result.fileID;
     },
 
-    async remove(path) {
-      const fileId = resolveFileId(path);
-      pathToFileId.delete(path);
+    async remove(fileId) {
+      if (fileId.trim().length === 0) return;
       try {
         await api.deleteFile({ fileList: [fileId] });
       } catch {

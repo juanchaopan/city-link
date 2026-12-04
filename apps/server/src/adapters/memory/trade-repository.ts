@@ -7,6 +7,7 @@ import type {
   ExecuteAdGrantTxResult,
   GrantCreditTxInput,
   GrantCreditTxResult,
+  RegionResultDoc,
   TradeRepository,
   TransferTollTxInput,
   TransferTollTxResult,
@@ -174,6 +175,24 @@ function runExecuteAdGrantInMemory(
   return { status: 'executed', adGrant: cloneRecord(grant) };
 }
 
+function findLatestRegionResultInMemory(
+  db: MemoryDatabase,
+  regionId: string,
+  gameDate?: number,
+): RegionResultDoc | null {
+  if (gameDate !== undefined) {
+    for (let d = gameDate; d >= Math.max(0, gameDate - 1); d -= 1) {
+      const found = db.regionResults.get(`${regionId}_${String(d)}`);
+      if (found) return cloneRecord(found);
+    }
+    return null;
+  }
+  const latest = Array.from(db.regionResults.values())
+    .filter((doc) => doc.region_id === regionId)
+    .sort((a, b) => b.game_date - a.game_date)[0];
+  return latest ? cloneRecord(latest) : null;
+}
+
 /** 内存版 trade 仓储：支持防重连续序号入账、离线收益入账、过路费入账与广告执行事务。 */
 export function createMemoryTradeRepository(
   db: MemoryDatabase = createMemoryDatabase(),
@@ -187,10 +206,11 @@ export function createMemoryTradeRepository(
         .sort((a, b) => a.seq - b.seq);
       const sliced = matched.slice(0, limit).map(cloneRecord);
       const inboxSeq = db.cityInboxes.get(cityId)?.credit_seq ?? 0;
+      const counterSeq = Math.max(0, (db.creditCounters.get(cityId)?.next_seq ?? 1) - 1);
       const highestCreditSeq = matched[matched.length - 1]?.seq ?? 0;
       return Promise.resolve({
         credits: sliced,
-        latestSeq: Math.max(inboxSeq, highestCreditSeq),
+        latestSeq: Math.max(inboxSeq, counterSeq, highestCreditSeq),
       });
     },
 
@@ -226,5 +246,8 @@ export function createMemoryTradeRepository(
       }
       return Promise.resolve(counts);
     },
+
+    findLatestRegionResult: (regionId, gameDate) =>
+      Promise.resolve(findLatestRegionResultInMemory(db, regionId, gameDate)),
   };
 }

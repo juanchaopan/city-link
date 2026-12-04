@@ -1,10 +1,13 @@
 import {
+  type CitySyncResult,
   type EnterResult,
   type ErrorCode,
   gameRequestSchema,
   type GameRequest,
   type GameResponse,
   type MaintenanceStatus,
+  MAX_SYNC_REQUEST_BYTES,
+  MAX_SYNC_RESPONSE_BYTES,
   MIN_PROTOCOL_VERSION,
   requestEnvelopeSchema,
   REQUIRED_PRIVACY_VERSION,
@@ -42,6 +45,50 @@ function failure(code: ErrorCode, { requestId }: Caller, maintenanceUntil?: stri
 
 function success(data: unknown, { requestId }: Caller): GameResponse {
   return { ok: true, data, requestId };
+}
+
+function utf8ByteLength(str: string): number {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function capCitySyncResponseSize(result: CitySyncResult, caller: Caller): CitySyncResult {
+  const measure = (candidate: CitySyncResult): number =>
+    utf8ByteLength(JSON.stringify(success(candidate, caller)));
+  if (measure(result) <= MAX_SYNC_RESPONSE_BYTES) {
+    return result;
+  }
+
+  let lo = 0;
+  let hi = result.newCredits.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate: CitySyncResult = { ...result, newCredits: result.newCredits.slice(0, mid) };
+    if (measure(candidate) <= MAX_SYNC_RESPONSE_BYTES) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  const trimmed: CitySyncResult = { ...result, newCredits: result.newCredits.slice(0, lo) };
+  if (measure(trimmed) > MAX_SYNC_RESPONSE_BYTES) {
+    throw new AppError('INTERNAL', '同步回包体积超过上限');
+  }
+  return trimmed;
 }
 
 function logError(action: string, { requestId }: Caller, error: unknown): void {
@@ -134,10 +181,11 @@ async function handleCityScopedAction(
     GameRequest,
     { action: 'city.create' | 'session.resume' | 'city.sync' | 'credit.list' }
   >,
-  openid: string,
+  caller: Caller,
   services: Services,
   maintenance: MaintenanceStatus,
 ): Promise<unknown> {
+  const openid = caller.openid;
   const player = await services.identity.requireExistingPlayer(openid);
   switch (request.action) {
     case 'city.create':
@@ -156,7 +204,13 @@ async function handleCityScopedAction(
       });
     case 'city.sync': {
       const syncIntervalSec = await services.ops.getSyncIntervalSec();
-      return services.city.syncCity({ player, request, syncIntervalSec, maintenance });
+      const result = await services.city.syncCity({
+        player,
+        request,
+        syncIntervalSec,
+        maintenance,
+      });
+      return capCitySyncResponseSize(result, caller);
     }
     case 'credit.list': {
       await services.city.assertCityOwnership(player, request.cityId);
@@ -167,23 +221,23 @@ async function handleCityScopedAction(
 
 async function routeAuthenticatedAction(
   request: Exclude<GameRequest, { action: 'ping' }>,
-  openid: string,
+  caller: Caller,
   services: Services,
   maintenance: MaintenanceStatus,
 ): Promise<unknown> {
   switch (request.action) {
     case 'enter':
-      return handleEnter(openid, services, maintenance);
+      return handleEnter(caller.openid, services, maintenance);
     case 'privacy.agree':
-      return services.identity.agreePrivacy(openid, request.version);
+      return services.identity.agreePrivacy(caller.openid, request.version);
     case 'slot.preview':
     case 'slot.select':
-      return handleSlotAction(request, openid, services);
+      return handleSlotAction(request, caller.openid, services);
     case 'city.create':
     case 'session.resume':
     case 'city.sync':
     case 'credit.list':
-      return handleCityScopedAction(request, openid, services, maintenance);
+      return handleCityScopedAction(request, caller, services, maintenance);
   }
 }
 
@@ -211,7 +265,24 @@ async function dispatch(
   if (maintenance.active && request.action !== 'enter') {
     return failure('MAINTENANCE', caller, maintenance.until);
   }
-  return success(await routeAuthenticatedAction(request, openid, services, maintenance), caller);
+  return success(await routeAuthenticatedAction(request, caller, services, maintenance), caller);
+}
+
+function isSyncActionEvent(event: unknown): boolean {
+  return (
+    typeof event === 'object' &&
+    event !== null &&
+    (event as Record<string, unknown>).action === 'city.sync'
+  );
+}
+
+function exceedsSyncRequestLimit(event: unknown): boolean {
+  if (!isSyncActionEvent(event)) return false;
+  try {
+    return utf8ByteLength(JSON.stringify(event)) > MAX_SYNC_REQUEST_BYTES;
+  } catch {
+    return true;
+  }
 }
 
 /** 校验请求、滑窗限流、维护拦截并路由到对应模块，映射领域错误并收敛未知异常为 INTERNAL + requestId。 */
@@ -223,6 +294,9 @@ export function createRouter(services: Services): GameHandler {
     if (!envelope.success) return failure('BAD_REQUEST', caller);
     if (envelope.data.protocolVersion < MIN_PROTOCOL_VERSION) {
       return failure('CLIENT_OUTDATED', caller);
+    }
+    if (exceedsSyncRequestLimit(event)) {
+      return failure('BAD_REQUEST', caller);
     }
 
     const request = gameRequestSchema.safeParse(event);

@@ -83,6 +83,7 @@ export interface CityDoc {
   saved_at: number | null;
   save_hash: string | null;
   save_money: number | null;
+  save_credits_applied: number | null;
   name: string;
   name_status: NameStatus;
   name_changed_at: number | null;
@@ -189,22 +190,6 @@ export interface SyncAuditDoc {
   updated_at: number;
 }
 
-/** region_result 集合中的单城结果条目。 */
-export interface RegionResultCityEntry {
-  sale_rates: Record<string, number>;
-  visitors_short: number;
-  visitors_long: number;
-  shoppers: number;
-}
-
-/** region_result 集合文档（_id 为 `${region_id}_${game_date}`）。 */
-export interface RegionResultDoc {
-  id: string;
-  region_id: string;
-  game_date: number;
-  per_city: Record<string, RegionResultCityEntry>;
-}
-
 /** city_snapshot 集合文档（_id 为 `city_id`）。 */
 export interface CitySnapshotDoc {
   id: string;
@@ -233,11 +218,11 @@ export interface MailDoc {
   expires_at: number | null;
 }
 
-/** 已核数据文件云存储接口（路径 `verified/<cityId>/<syncSeq>.ctvf.gz`）。 */
+/** 已核数据文件云存储接口（路径 `verified/<cityId>/<syncSeq>_<attemptId>.ctvf.gz`，返回持久化 fileId）。 */
 export interface VerifiedDataStorage {
-  read(path: string): Promise<Uint8Array | null>;
-  write(path: string, bytes: Uint8Array): Promise<void>;
-  remove(path: string): Promise<void>;
+  read(fileId: string): Promise<Uint8Array | null>;
+  write(path: string, bytes: Uint8Array): Promise<string>;
+  remove(fileId: string): Promise<void>;
 }
 
 /** 7 文档开新城原子事务输入。 */
@@ -283,6 +268,7 @@ export interface StampCitySyncInput {
     saved_at?: number;
     save_hash?: string;
     save_money?: number;
+    save_credits_applied?: number;
     schema_version?: number;
   };
 }
@@ -319,7 +305,7 @@ export interface CancelBorderConstructionTxInput {
   expectedSyncSeq: number;
   pairId: string;
   expectedVersion: number;
-  nextPair: BorderPairDoc;
+  nextPair: BorderPairDoc | null;
   opId: string;
   reasonCode: ImmediateOpReasonCode;
 }
@@ -346,10 +332,13 @@ export interface CityRepository {
   findCityById(cityId: string): Promise<CityDoc | null>;
   findCitiesByIds(cityIds: readonly string[]): Promise<CityDoc[]>;
   listCitiesByPlayer(playerId: string): Promise<CityDoc[]>;
-  updateCitySession(cityId: string, sessionId: string, sessionAt: number): Promise<void>;
+  updateCitySessionIfActive(
+    cityId: string,
+    sessionId: string,
+    sessionAt: number,
+  ): Promise<CityDoc | null>;
   updateCitySessionAt(cityId: string, sessionAt: number): Promise<void>;
   markHistoryCitiesEndSeen(playerId: string, seenAt: number): Promise<void>;
-  listPendingCredits(cityId: string, afterSeq: number): Promise<CreditDoc[]>;
   findCityInbox(cityId: string): Promise<CityInboxDoc | null>;
   findBorderPairById(pairId: string): Promise<BorderPairDoc | null>;
   listBorderPairsByCity(cityId: string): Promise<BorderPairDoc[]>;
@@ -368,7 +357,6 @@ export interface CityRepository {
     summary: CitySummaryDoc,
     expectedSyncSeq: number,
   ): Promise<'written' | 'skipped' | 'stale'>;
-  findLatestRegionResult(regionId: string, gameDate: number): Promise<RegionResultDoc | null>;
   recordSyncAudit(delta: SyncAuditDelta): Promise<void>;
   beginCityEndTransaction(cityId: string, reason: string, nowMs: number): Promise<boolean>;
 }

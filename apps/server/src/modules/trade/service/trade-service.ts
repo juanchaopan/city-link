@@ -16,6 +16,7 @@ import type {
   GrantCreditTxResult,
   OfflineClaimDoc,
   OfflineClaimDraft,
+  RegionResultDoc,
   TradeRepository,
   TransferTollTxInput,
   TransferTollTxResult,
@@ -59,6 +60,7 @@ export interface TradeService {
   ): Promise<ExecuteConfirmedAdGrantsResult>;
   getConstructionAdSpeedups(cityId: string): Promise<Record<number, number>>;
   getFreeGrantRemaining(playerId: string, nowMs?: number): Promise<Record<string, number>>;
+  findLatestRegionResult(regionId: string, gameDate?: number): Promise<RegionResultDoc | null>;
 }
 
 const FREE_GRANT_LIMITS_BY_PURPOSE: Readonly<Record<Exclude<AdGrantPurpose, 'end_city'>, number>> =
@@ -167,6 +169,37 @@ async function runConfirmedAdGrants(
   return { results, aborted: false };
 }
 
+async function collectConstructionAdSpeedups(
+  repository: TradeRepository,
+  cityId: string,
+): Promise<Record<number, number>> {
+  const grants = await repository.listExecutedSpeedupAdGrants(cityId);
+  const speedups: Record<number, number> = {};
+  for (const grant of grants) {
+    const constructionId = Number.parseInt(grant.target_id, 10);
+    const speedupSec = grant.result?.speedupSec ?? 0;
+    if (Number.isInteger(constructionId) && constructionId > 0 && speedupSec > 0) {
+      speedups[constructionId] = (speedups[constructionId] ?? 0) + speedupSec;
+    }
+  }
+  return speedups;
+}
+
+async function computeFreeGrantRemaining(
+  repository: TradeRepository,
+  playerId: string,
+  timestampMs: number,
+): Promise<Record<string, number>> {
+  const dateStr = formatBeijingDate(timestampMs);
+  const usedByPurpose = await repository.countFreeGrantsByDate(playerId, dateStr);
+  const remaining: Record<string, number> = {};
+  for (const [purpose, limit] of Object.entries(FREE_GRANT_LIMITS_BY_PURPOSE)) {
+    const used = usedByPurpose[purpose] ?? 0;
+    remaining[purpose] = Math.max(0, limit - used);
+  }
+  return remaining;
+}
+
 /** 贸易与入账模块服务：原子防重入账、分页拉取、离线收益入账、过路费转入账与广告/直接领取钩子。 */
 export function createTradeService({ repository, now }: TradeServiceDependencies): TradeService {
   return {
@@ -210,28 +243,12 @@ export function createTradeService({ repository, now }: TradeServiceDependencies
       return runConfirmedAdGrants(repository, input, input.nowMs ?? now());
     },
 
-    async getConstructionAdSpeedups(cityId) {
-      const grants = await repository.listExecutedSpeedupAdGrants(cityId);
-      const speedups: Record<number, number> = {};
-      for (const grant of grants) {
-        const constructionId = Number.parseInt(grant.target_id, 10);
-        const speedupSec = grant.result?.speedupSec ?? 0;
-        if (Number.isInteger(constructionId) && constructionId > 0 && speedupSec > 0) {
-          speedups[constructionId] = (speedups[constructionId] ?? 0) + speedupSec;
-        }
-      }
-      return speedups;
-    },
+    getConstructionAdSpeedups: (cityId) => collectConstructionAdSpeedups(repository, cityId),
 
-    async getFreeGrantRemaining(playerId, nowMs) {
-      const dateStr = formatBeijingDate(nowMs ?? now());
-      const usedByPurpose = await repository.countFreeGrantsByDate(playerId, dateStr);
-      const remaining: Record<string, number> = {};
-      for (const [purpose, limit] of Object.entries(FREE_GRANT_LIMITS_BY_PURPOSE)) {
-        const used = usedByPurpose[purpose] ?? 0;
-        remaining[purpose] = Math.max(0, limit - used);
-      }
-      return remaining;
-    },
+    getFreeGrantRemaining: (playerId, nowMs) =>
+      computeFreeGrantRemaining(repository, playerId, nowMs ?? now()),
+
+    findLatestRegionResult: (regionId, gameDate) =>
+      repository.findLatestRegionResult(regionId, gameDate),
   };
 }

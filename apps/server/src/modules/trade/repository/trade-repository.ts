@@ -163,7 +163,23 @@ export interface CreditListPage {
   latestSeq: number;
 }
 
-/** trade 模块数据访问接口：负责入账、离线收益、过路费入账、广告与直接领取记录。 */
+/** region_result 集合中的单城结果条目。 */
+export interface RegionResultCityEntry {
+  sale_rates: Record<string, number>;
+  visitors_short: number;
+  visitors_long: number;
+  shoppers: number;
+}
+
+/** region_result 集合文档（_id 为 `${region_id}_${game_date}`）。 */
+export interface RegionResultDoc {
+  id: string;
+  region_id: string;
+  game_date: number;
+  per_city: Record<string, RegionResultCityEntry>;
+}
+
+/** trade 模块数据访问接口：负责入账、离线收益、过路费入账、地区结算结果、广告与直接领取记录。 */
 export interface TradeRepository {
   grantCreditIdempotent(input: GrantCreditTxInput): Promise<GrantCreditTxResult>;
   listCredits(cityId: string, afterSeq: number, limit: number): Promise<CreditListPage>;
@@ -175,4 +191,5 @@ export interface TradeRepository {
   listExecutedSpeedupAdGrants(cityId: string): Promise<AdGrantDoc[]>;
   executeAdGrantTransaction(input: ExecuteAdGrantTxInput): Promise<ExecuteAdGrantTxResult>;
   countFreeGrantsByDate(playerId: string, date: string): Promise<Record<string, number>>;
+  findLatestRegionResult(regionId: string, gameDate?: number): Promise<RegionResultDoc | null>;
 }

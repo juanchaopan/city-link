@@ -1,9 +1,9 @@
-import type { ActiveCityBootstrap, NameStatus } from '@city-link/protocol';
+import type { ActiveCityBootstrap, NameStatus, PendingCredit } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION, VERIFIED_DATA_VERSION } from '@city-link/sim';
 import type { PlayerDoc } from '../../identity';
 import { DAY_MS, deriveCitySeed } from '../../shared';
 import { buildTerrainCacheKey } from '../../terrain';
-import { toPendingCredit, type CreditCounterDoc, type CreditDoc } from '../../trade';
+import type { CreditCounterDoc, CreditDoc } from '../../trade';
 import type { SlotContext } from '../../world';
 import type {
   CityDoc,
@@ -18,7 +18,7 @@ const INITIAL_SCHEMA_VERSION = 1;
 export function buildActiveCityBootstrap(
   city: CityDoc,
   slotCtx: SlotContext,
-  pendingCredits: readonly CreditDoc[],
+  pendingCredits: readonly PendingCredit[],
 ): ActiveCityBootstrap {
   const terrainFileId = slotCtx.slot.terrain_file_id;
   if (!terrainFileId) {
@@ -39,7 +39,7 @@ export function buildActiveCityBootstrap(
     xp: city.xp,
     money: city.money,
     creditsApplied: city.credits_applied,
-    pendingCredits: pendingCredits.map(toPendingCredit),
+    pendingCredits: [...pendingCredits],
     protectedUntil: city.protected_until,
     createdAt: city.created_at,
     clockOrigin: slotCtx.country.clock_origin,
@@ -103,6 +103,7 @@ export function buildInitialCityDoc(params: BuildCityTxParams, cityId: string): 
     saved_at: null,
     save_hash: null,
     save_money: null,
+    save_credits_applied: null,
     name: finalName,
     name_status: nameStatus,
     name_changed_at: null,

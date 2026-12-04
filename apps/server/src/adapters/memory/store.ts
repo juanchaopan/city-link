@@ -5,7 +5,6 @@ import type {
   CitySnapshotDoc,
   CitySummaryDoc,
   MailDoc,
-  RegionResultDoc,
   SyncAuditDoc,
 } from '../../modules/city/repository/city-repository';
 import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
@@ -16,6 +15,7 @@ import type {
   CreditDoc,
   FreeGrantDoc,
   OfflineClaimDoc,
+  RegionResultDoc,
 } from '../../modules/trade/repository/trade-repository';
 import type {
   CountryDoc,

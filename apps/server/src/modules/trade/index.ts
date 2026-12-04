@@ -15,6 +15,8 @@ export type {
   GrantCreditTxResult,
   OfflineClaimDoc,
   OfflineClaimDraft,
+  RegionResultCityEntry,
+  RegionResultDoc,
   TradeRepository,
   TransferTollTxInput,
   TransferTollTxResult,

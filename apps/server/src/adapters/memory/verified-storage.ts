@@ -6,16 +6,17 @@ export function createMemoryVerifiedStorage(
   db: MemoryDatabase = createMemoryDatabase(),
 ): VerifiedDataStorage {
   return {
-    read(path) {
-      const bytes = db.verifiedFiles.get(path);
+    read(fileId) {
+      if (fileId.trim().length === 0) return Promise.resolve(null);
+      const bytes = db.verifiedFiles.get(fileId);
       return Promise.resolve(bytes ? bytes.slice() : null);
     },
     write(path, bytes) {
       db.verifiedFiles.set(path, bytes.slice());
-      return Promise.resolve();
+      return Promise.resolve(path);
     },
-    remove(path) {
-      db.verifiedFiles.delete(path);
+    remove(fileId) {
+      db.verifiedFiles.delete(fileId);
       return Promise.resolve();
     },
   };

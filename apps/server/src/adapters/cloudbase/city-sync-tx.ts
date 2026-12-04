@@ -16,12 +16,39 @@ import {
   CLOUDBASE_MAX_LIMIT,
   fromStoredDoc,
   getDocOrNull,
+  isDocumentNotFoundError,
   isDuplicateKeyOrConflictError,
   toStoredDoc,
   type CloudbaseDatabase,
   type CloudbaseTransaction,
   type StoredDoc,
 } from './db';
+
+const MAX_TX_RETRIES = 4;
+
+/** 查询某座城市关联的全部 border_pair 文档（合并 city_a 与 city_b 两路查询并去重）。 */
+export async function listBorderPairsByCityInCloudbase(
+  db: CloudbaseDatabase,
+  cityId: string,
+): Promise<BorderPairDoc[]> {
+  const [aRes, bRes] = await Promise.all([
+    db
+      .collection('border_pair')
+      .where({ city_a: cityId })
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredDoc<BorderPairDoc>>(),
+    db
+      .collection('border_pair')
+      .where({ city_b: cityId })
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredDoc<BorderPairDoc>>(),
+  ]);
+  const map = new Map<string, BorderPairDoc>();
+  for (const doc of [...aRes.data, ...bRes.data]) {
+    map.set(doc._id, fromStoredDoc(doc));
+  }
+  return Array.from(map.values());
+}
 
 function sameRunningPort(a: RunningPortRef | null, b: RunningPortRef | null): boolean {
   if (a === null && b === null) return true;
@@ -123,9 +150,8 @@ async function checkRunningPortConflictInTx(
   const target = await getDocOrNull<StoredDoc<CityDoc>>(
     tx.collection('city').doc(update.targetCityId),
   );
-  return (
-    target !== null && !sameRunningPort(target.running_port ?? null, update.expectedRunningPort)
-  );
+  if (target?.status !== 'active') return true;
+  return !sameRunningPort(target.running_port ?? null, update.expectedRunningPort);
 }
 
 /** 云数据库单事务写 border_pair + 对方 ports_version + 线头信 + running_port。 */
@@ -175,11 +201,15 @@ export async function cancelBorderConstructionInCloudbase(
       const existing = await getDocOrNull<StoredDoc<BorderPairDoc>>(
         tx.collection('border_pair').doc(input.pairId),
       );
-      if (existing?.version !== input.expectedVersion) {
-        return { status: 'version_conflict' } as const;
+      if (input.nextPair === null) {
+        if (existing !== null) return { status: 'version_conflict' } as const;
+      } else {
+        if (existing?.version !== input.expectedVersion) {
+          return { status: 'version_conflict' } as const;
+        }
+        const { id: pairId, ...pairBody } = input.nextPair;
+        await tx.collection('border_pair').doc(pairId).set({ data: pairBody });
       }
-      const { id: pairId, ...pairBody } = input.nextPair;
-      await tx.collection('border_pair').doc(pairId).set({ data: pairBody });
       await tx
         .collection('city_inbox')
         .doc(input.actorCityId)
@@ -208,106 +238,178 @@ export async function cancelBorderConstructionInCloudbase(
   }
 }
 
-/** 云数据库条件写入 city_summary（仅当存着的 sync_seq 更旧且未标 ended）。 */
+/** 云数据库条件写入 city_summary（仅当存着的 sync_seq 更旧且未标 ended，冲突时安全重试）。 */
 export async function upsertCitySummaryInCloudbase(
   db: CloudbaseDatabase,
   summary: CitySummaryDoc,
   expectedSyncSeq: number,
 ): Promise<'written' | 'skipped' | 'stale'> {
-  return db.runTransaction(async (tx) => {
-    const city = await getDocOrNull<StoredDoc<CityDoc>>(tx.collection('city').doc(summary.city_id));
-    if (city?.status !== 'active' || city.sync_seq !== expectedSyncSeq) {
-      return 'stale';
+  for (let attempt = 0; attempt < MAX_TX_RETRIES; attempt += 1) {
+    try {
+      return await db.runTransaction(async (tx) => {
+        const city = await getDocOrNull<StoredDoc<CityDoc>>(
+          tx.collection('city').doc(summary.city_id),
+        );
+        if (city?.status !== 'active' || city.sync_seq !== expectedSyncSeq) {
+          return 'stale' as const;
+        }
+        const existing = await getDocOrNull<StoredDoc<CitySummaryDoc>>(
+          tx.collection('city_summary').doc(summary.id),
+        );
+        if (existing && (existing.ended || existing.sync_seq >= summary.sync_seq)) {
+          return 'skipped' as const;
+        }
+        const { id, ...body } = summary;
+        await tx.collection('city_summary').doc(id).set({ data: body });
+        return 'written' as const;
+      });
+    } catch (error) {
+      if (!isDuplicateKeyOrConflictError(error)) throw error;
     }
-    const existing = await getDocOrNull<StoredDoc<CitySummaryDoc>>(
-      tx.collection('city_summary').doc(summary.id),
-    );
-    if (existing && (existing.ended || existing.sync_seq >= summary.sync_seq)) {
-      return 'skipped';
-    }
-    const { id, ...body } = summary;
-    await tx.collection('city_summary').doc(id).set({ data: body });
-    return 'written';
-  });
+  }
+  return 'skipped';
 }
 
-/** 云数据库按游戏日幂等累加 sync_audit。 */
+function buildAuditUpdateData(
+  db: CloudbaseDatabase,
+  delta: SyncAuditDelta,
+): Record<string, unknown> {
+  const data: Record<string, unknown> = {
+    checks: db.command.inc(1),
+    updated_at: delta.nowMs,
+  };
+  if (delta.clipped) {
+    data.clips = db.command.inc(1);
+    data.clipped_money = db.command.inc(delta.clippedMoney);
+    data.clipped_tax = db.command.inc(delta.clippedTax);
+    data.clipped_xp = db.command.inc(delta.clippedXp);
+    data.last_reasons = delta.reasons;
+  }
+  return data;
+}
+
+function buildInitialAuditDoc(delta: SyncAuditDelta): Omit<SyncAuditDoc, 'id'> {
+  return {
+    city_id: delta.cityId,
+    game_date: delta.gameDate,
+    checks: 1,
+    clips: delta.clipped ? 1 : 0,
+    clipped_money: delta.clipped ? delta.clippedMoney : 0,
+    clipped_tax: delta.clipped ? delta.clippedTax : 0,
+    clipped_xp: delta.clipped ? delta.clippedXp : 0,
+    last_reasons: delta.clipped ? delta.reasons : [],
+    updated_at: delta.nowMs,
+  };
+}
+
+/** 云数据库按游戏日原子累加 sync_audit（仅在 clipped=true 时累加截断统计）。 */
 export async function recordSyncAuditInCloudbase(
   db: CloudbaseDatabase,
   delta: SyncAuditDelta,
 ): Promise<void> {
   const id = `${delta.cityId}_${String(delta.gameDate)}`;
-  const existing = await getDocOrNull<StoredDoc<SyncAuditDoc>>(db.collection('sync_audit').doc(id));
-  if (!existing) {
+  const updateData = buildAuditUpdateData(db, delta);
+  try {
+    const res = await db.collection('sync_audit').doc(id).update({ data: updateData });
+    if ((res.stats?.updated ?? 0) > 0) return;
+  } catch (error) {
+    if (!isDocumentNotFoundError(error)) throw error;
+  }
+  try {
     await db
       .collection('sync_audit')
       .doc(id)
-      .set({
-        data: {
-          city_id: delta.cityId,
-          game_date: delta.gameDate,
-          checks: 1,
-          clips: delta.clipped ? 1 : 0,
-          clipped_money: delta.clippedMoney,
-          clipped_tax: delta.clippedTax,
-          clipped_xp: delta.clippedXp,
-          last_reasons: delta.clipped ? delta.reasons : [],
-          updated_at: delta.nowMs,
-        },
-      });
-    return;
+      .set({ data: buildInitialAuditDoc(delta) });
+  } catch (error) {
+    if (!isDuplicateKeyOrConflictError(error)) throw error;
+    await db.collection('sync_audit').doc(id).update({ data: updateData });
   }
-  await db
-    .collection('sync_audit')
-    .doc(id)
-    .update({
-      data: {
-        checks: existing.checks + 1,
-        clips: existing.clips + (delta.clipped ? 1 : 0),
-        clipped_money: existing.clipped_money + delta.clippedMoney,
-        clipped_tax: existing.clipped_tax + delta.clippedTax,
-        clipped_xp: existing.clipped_xp + delta.clippedXp,
-        last_reasons: delta.clipped ? delta.reasons : existing.last_reasons,
-        updated_at: delta.nowMs,
-      },
-    });
 }
 
-async function clearEndedBorderPairInCloudbase(
-  db: CloudbaseDatabase,
-  pair: BorderPairDoc,
-  cityId: string,
-  nowMs: number,
-): Promise<void> {
-  const side: 'a' | 'b' = pair.city_a === cityId ? 'a' : 'b';
-  const nextPair = structuredClone(pair);
-  if (side === 'a') nextPair.city_a = null;
-  else nextPair.city_b = null;
-  nextPair.version = pair.version + 1;
-
+function clearSideDocOnCityEnd(pair: BorderPairDoc, side: 'a' | 'b'): void {
+  if (side === 'a') pair.city_a = null;
+  else pair.city_b = null;
   for (const kind of ['highway', 'rail'] as const) {
-    const port = nextPair.ports[kind];
-    if (port) {
-      const sideDoc = side === 'a' ? port.side_a : port.side_b;
-      sideDoc.head = 'none';
-      sideDoc.state = 'none';
-      sideDoc.matched = false;
-      sideDoc.deadline = null;
-    }
-    const mailId = `${pair.id}_${side}_${kind}`;
-    const existingMail = await getDocOrNull<StoredDoc<MailDoc>>(db.collection('mail').doc(mailId));
-    if (existingMail) {
-      await db
+    const port = pair.ports[kind];
+    if (!port) continue;
+    const sideDoc = side === 'a' ? port.side_a : port.side_b;
+    sideDoc.head = 'none';
+    sideDoc.state = 'none';
+    sideDoc.matched = false;
+    sideDoc.deadline = null;
+    sideDoc.connect_construction = null;
+    sideDoc.connect_finish = null;
+    sideDoc.cancelled_construction = null;
+  }
+}
+
+async function clearEndedLineHeadMailsInTx(params: {
+  tx: CloudbaseTransaction;
+  pairId: string;
+  side: 'a' | 'b';
+  cityId: string;
+  nowMs: number;
+}): Promise<void> {
+  const { tx, pairId, side, cityId, nowMs } = params;
+  for (const kind of ['highway', 'rail'] as const) {
+    const mailId = `${pairId}_${side}_${kind}`;
+    const existingMail = await getDocOrNull<StoredDoc<MailDoc>>(tx.collection('mail').doc(mailId));
+    if (existingMail?.city_id === cityId) {
+      await tx
         .collection('mail')
         .doc(mailId)
         .update({ data: { resolved_at: nowMs, player_id: '', city_id: '' } });
     }
   }
-  const { id, ...body } = nextPair;
-  await db.collection('border_pair').doc(id).set({ data: body });
 }
 
-/** 云数据库原子启动城市结束：置 ending 且 sync_seq+1、标 city_summary.ended、清理关联线头信。 */
+async function clearEndedBorderPairInCloudbase(
+  db: CloudbaseDatabase,
+  pairId: string,
+  cityId: string,
+  nowMs: number,
+): Promise<void> {
+  for (let attempt = 0; attempt < MAX_TX_RETRIES; attempt += 1) {
+    try {
+      await db.runTransaction(async (tx) => {
+        const stored = await getDocOrNull<StoredDoc<BorderPairDoc>>(
+          tx.collection('border_pair').doc(pairId),
+        );
+        if (!stored) return;
+        const freshPair = fromStoredDoc(stored);
+        const side: 'a' | 'b' | null =
+          freshPair.city_a === cityId ? 'a' : freshPair.city_b === cityId ? 'b' : null;
+        if (!side) return;
+        const neighborCityId = side === 'a' ? freshPair.city_b : freshPair.city_a;
+        const nextPair = structuredClone(freshPair);
+        clearSideDocOnCityEnd(nextPair, side);
+        nextPair.version = freshPair.version + 1;
+
+        const { id, ...body } = nextPair;
+        await tx.collection('border_pair').doc(id).set({ data: body });
+        await clearEndedLineHeadMailsInTx({ tx, pairId: freshPair.id, side, cityId, nowMs });
+        if (neighborCityId) {
+          const neighborInbox = await getDocOrNull<Record<string, unknown>>(
+            tx.collection('city_inbox').doc(neighborCityId),
+          );
+          if (neighborInbox) {
+            await tx
+              .collection('city_inbox')
+              .doc(neighborCityId)
+              .update({ data: { ports_version: db.command.inc(1) } });
+          }
+        }
+      });
+      return;
+    } catch (error) {
+      if (!isDuplicateKeyOrConflictError(error) || attempt + 1 >= MAX_TX_RETRIES) {
+        throw error;
+      }
+    }
+  }
+}
+
+/** 云数据库原子启动城市结束：置 ending 且 sync_seq+1、标 city_summary.ended、按事务清理边界与线头信。 */
 export async function beginCityEndInCloudbase(
   db: CloudbaseDatabase,
   cityId: string,
@@ -341,24 +443,9 @@ export async function beginCityEndInCloudbase(
   });
   if (!ended) return false;
 
-  const [pairsA, pairsB] = await Promise.all([
-    db
-      .collection('border_pair')
-      .where({ city_a: cityId })
-      .limit(CLOUDBASE_MAX_LIMIT)
-      .get<StoredDoc<BorderPairDoc>>(),
-    db
-      .collection('border_pair')
-      .where({ city_b: cityId })
-      .limit(CLOUDBASE_MAX_LIMIT)
-      .get<StoredDoc<BorderPairDoc>>(),
-  ]);
-  const allPairs = new Map<string, BorderPairDoc>();
-  for (const doc of [...pairsA.data, ...pairsB.data]) {
-    allPairs.set(doc._id, fromStoredDoc(doc));
-  }
-  for (const pair of allPairs.values()) {
-    await clearEndedBorderPairInCloudbase(db, pair, cityId, nowMs);
+  const pairs = await listBorderPairsByCityInCloudbase(db, cityId);
+  for (const pair of pairs) {
+    await clearEndedBorderPairInCloudbase(db, pair.id, cityId, nowMs);
   }
   return true;
 }

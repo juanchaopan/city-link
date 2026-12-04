@@ -7,9 +7,7 @@ import type {
   CitySnapshotDoc,
   CreateCityTxInput,
   CreateCityTxResult,
-  CreditDoc,
   MailDoc,
-  RegionResultDoc,
 } from '../../modules/city/repository/city-repository';
 import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
 import { AppError } from '../../modules/shared';
@@ -18,6 +16,7 @@ import {
   applyBorderPairMutationInCloudbase,
   beginCityEndInCloudbase,
   cancelBorderConstructionInCloudbase,
+  listBorderPairsByCityInCloudbase,
   markPostCommitDoneInCloudbase,
   recordSyncAuditInCloudbase,
   stampCityInCloudbase,
@@ -63,6 +62,7 @@ const DEFAULT_CITY_FIELDS = {
   saved_at: null,
   save_hash: null,
   save_money: null,
+  save_credits_applied: null,
   tax_by_class: DEFAULT_TAX_RATES,
   budget_by_service: DEFAULT_BUDGETS,
   verified_tax_by_class: ZERO_TAX,
@@ -254,53 +254,28 @@ async function findCitiesByIdsInCloudbase(
   return res.data.map(toCityDoc);
 }
 
-async function listPendingCreditsInCloudbase(
+async function updateCitySessionIfActiveInCloudbase(
   db: CloudbaseDatabase,
   cityId: string,
-  afterSeq: number,
-): Promise<CreditDoc[]> {
-  const res = await db
-    .collection('credit')
-    .where({ city_id: cityId, seq: db.command.gt(afterSeq) })
-    .orderBy('seq', 'asc')
-    .limit(CLOUDBASE_MAX_LIMIT)
-    .get<StoredDoc<CreditDoc>>();
-  return res.data.map(fromStoredDoc);
-}
-
-async function listBorderPairsByCityInCloudbase(
-  db: CloudbaseDatabase,
-  cityId: string,
-): Promise<BorderPairDoc[]> {
-  const [aRes, bRes] = await Promise.all([
-    db
-      .collection('border_pair')
-      .where({ city_a: cityId })
-      .limit(CLOUDBASE_MAX_LIMIT)
-      .get<StoredDoc<BorderPairDoc>>(),
-    db
-      .collection('border_pair')
-      .where({ city_b: cityId })
-      .limit(CLOUDBASE_MAX_LIMIT)
-      .get<StoredDoc<BorderPairDoc>>(),
-  ]);
-  const map = new Map<string, BorderPairDoc>();
-  for (const doc of [...aRes.data, ...bRes.data]) {
-    map.set(doc._id, fromStoredDoc(doc));
-  }
-  return Array.from(map.values());
-}
-
-async function findLatestRegionResultInCloudbase(
-  db: CloudbaseDatabase,
-  regionId: string,
-  gameDate: number,
-): Promise<RegionResultDoc | null> {
-  for (let d = gameDate; d >= Math.max(0, gameDate - 1); d -= 1) {
-    const doc = await getDocOrNull<StoredDoc<RegionResultDoc>>(
-      db.collection('region_result').doc(`${regionId}_${String(d)}`),
-    );
-    if (doc) return fromStoredDoc(doc);
+  sessionId: string,
+  sessionAt: number,
+): Promise<CityDoc | null> {
+  for (let attempt = 0; attempt < MAX_TX_CONFLICT_RETRIES; attempt += 1) {
+    try {
+      return await db.runTransaction(async (tx) => {
+        const stored = await getDocOrNull<StoredDoc<CityDoc>>(tx.collection('city').doc(cityId));
+        if (stored?.status !== 'active') return null;
+        await tx
+          .collection('city')
+          .doc(cityId)
+          .update({ data: { session_id: sessionId, session_at: sessionAt } });
+        return toCityDoc({ ...stored, session_id: sessionId, session_at: sessionAt });
+      });
+    } catch (error) {
+      if (!isDuplicateKeyOrConflictError(error) || attempt + 1 >= MAX_TX_CONFLICT_RETRIES) {
+        throw error;
+      }
+    }
   }
   return null;
 }
@@ -356,13 +331,11 @@ export function createCloudbaseCityRepository(): CityRepository {
     findCityById: (cityId) => findCityDocInCloudbase(getDatabase(), cityId),
     findCitiesByIds: (cityIds) => findCitiesByIdsInCloudbase(getDatabase(), cityIds),
     listCitiesByPlayer: (playerId) => listCitiesByPlayerInCloudbase(getDatabase(), playerId),
-    updateCitySession: (cityId, sessionId, sessionAt) =>
-      updateCityDocFields(cityId, { session_id: sessionId, session_at: sessionAt }),
+    updateCitySessionIfActive: (cityId, sessionId, sessionAt) =>
+      updateCitySessionIfActiveInCloudbase(getDatabase(), cityId, sessionId, sessionAt),
     updateCitySessionAt: (cityId, sessionAt) =>
       updateCityDocFields(cityId, { session_at: sessionAt }),
     markHistoryCitiesEndSeen: markHistoryEndSeenInCloudbase,
-    listPendingCredits: (cityId, afterSeq) =>
-      listPendingCreditsInCloudbase(getDatabase(), cityId, afterSeq),
     findCityInbox: (cityId) => getSingleDocFromCloudbase<CityInboxDoc>('city_inbox', cityId),
     findBorderPairById: (pairId) => getSingleDocFromCloudbase<BorderPairDoc>('border_pair', pairId),
     listBorderPairsByCity: (cityId) => listBorderPairsByCityInCloudbase(getDatabase(), cityId),
@@ -379,8 +352,6 @@ export function createCloudbaseCityRepository(): CityRepository {
       cancelBorderConstructionInCloudbase(getDatabase(), input),
     upsertCitySummaryConditional: (summary, expectedSyncSeq) =>
       upsertCitySummaryInCloudbase(getDatabase(), summary, expectedSyncSeq),
-    findLatestRegionResult: (regionId, gameDate) =>
-      findLatestRegionResultInCloudbase(getDatabase(), regionId, gameDate),
     recordSyncAudit: (delta) => recordSyncAuditInCloudbase(getDatabase(), delta),
     beginCityEndTransaction: (cityId, reason, nowMs) =>
       beginCityEndInCloudbase(getDatabase(), cityId, reason, nowMs),

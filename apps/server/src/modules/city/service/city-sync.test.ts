@@ -31,7 +31,6 @@ import { createMemoryServer, type MemoryServer } from '../../../memory';
 import { makeOrderedPairId } from '../../shared';
 import type { VerifiedDataStorage } from '../repository/city-repository';
 import { makeLineHeadMailId } from './city-border';
-import { buildVerifiedFilePath } from './city-sync';
 
 function emptyChanges(overrides: Partial<SyncChanges> = {}): SyncChanges {
   return {
@@ -302,8 +301,8 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
     const interceptingStorage: VerifiedDataStorage = {
       read: (path) => baseStorage.read(path),
       async write(path, bytes) {
-        await baseStorage.write(path, bytes);
-        uploadedTempPath = path;
+        const fileId = await baseStorage.write(path, bytes);
+        uploadedTempPath = fileId;
         if (!takeoverFired) {
           takeoverFired = true;
           // 在设备 A 刚上传新已核文件、盖章之前，设备 B 强行接管会话（sync_seq 不递增）
@@ -321,6 +320,7 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
             expect(sessionResumeResultSchema.parse(resumeRes.data).city?.syncSeq).toBe(0);
           }
         }
+        return fileId;
       },
       remove: (path) => baseStorage.remove(path),
     };
@@ -347,8 +347,9 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
       }),
     ).rejects.toMatchObject({ code: 'SESSION_EXPIRED' });
 
-    // 临时上传的已核文件已被清理，sync_seq 仍为 0，无副作用
-    expect(uploadedTempPath).toBe(buildVerifiedFilePath(a.cityId, 1));
+    // 临时上传的带唯一尝试 ID 已核文件已被清理，sync_seq 仍为 0，无副作用
+    expect(uploadedTempPath.startsWith(`verified/${a.cityId}/1_`)).toBe(true);
+    expect(uploadedTempPath.endsWith('.ctvf.gz')).toBe(true);
     expect(server.database.verifiedFiles.has(uploadedTempPath)).toBe(false);
     expect(server.database.cities.get(a.cityId)?.sync_seq).toBe(0);
     expect(server.database.cities.get(a.cityId)?.last_batch_id).toBeNull();
@@ -520,7 +521,10 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
         }),
       }),
     ).rejects.toMatchObject({ code: 'SYNC_CONFLICT' });
-    expect(server.database.verifiedFiles.has(buildVerifiedFilePath(a.cityId, 2))).toBe(false);
+    const seq2Files = Array.from(server.database.verifiedFiles.keys()).filter((k) =>
+      k.startsWith(`verified/${a.cityId}/2`),
+    );
+    expect(seq2Files).toHaveLength(0);
     expect(server.database.cities.get(a.cityId)?.sync_seq).toBe(1);
   });
 
