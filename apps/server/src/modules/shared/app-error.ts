@@ -1,0 +1,52 @@
+import type { ErrorCode } from '@city-link/protocol';
+
+/** 北京时间偏移（UTC+8，毫秒）。 */
+export const BEIJING_OFFSET_MS = 8 * 3_600_000;
+
+/** 一天的毫秒数。 */
+export const DAY_MS = 86_400_000;
+
+/** 无 Node 依赖的唯一编号生成器接口。 */
+export type IdGenerator = () => string;
+
+/** 带标准协议错误码的服务端领域错误，由 router 统一映射为失败响应。 */
+export class AppError extends Error {
+  readonly code: ErrorCode;
+
+  constructor(code: ErrorCode, message: string) {
+    super(message);
+    this.name = 'AppError';
+    this.code = code;
+  }
+}
+
+/** 判断未知异常是否为标准领域错误。 */
+export function isAppError(error: unknown): error is AppError {
+  return error instanceof AppError;
+}
+
+/** 计算给定时间戳对应的北京时间自然日编号（显式按 UTC+8 计算，不依赖容器本地时区）。 */
+export function beijingCalendarDay(timestampMs: number): number {
+  return Math.floor((timestampMs + BEIJING_OFFSET_MS) / DAY_MS);
+}
+
+/** 构造相邻两位置的规范化 border_pair / gateway 文档主键（字典序小的在前）。 */
+export function makeOrderedPairId(slotA: string, slotB: string): string {
+  return slotA < slotB ? `${slotA}_${slotB}` : `${slotB}_${slotA}`;
+}
+
+/** 按国家序号（从 1 开始）确定性派生 32 位无符号国家种子。 */
+export function deriveCountrySeed(countrySeq: number): number {
+  const mixed = (Math.imul(countrySeq | 0, 0x9e3779b1) ^ 0x51a7c3d5) >>> 0;
+  return mixed === 0 ? 0x13579bdf : mixed;
+}
+
+/** 按城市编号与国家种子确定性派生 32 位无符号城市种子。 */
+export function deriveCitySeed(cityId: string, countrySeed: number): number {
+  let hash = (countrySeed ^ 0x811c9dc5) >>> 0;
+  for (let i = 0; i < cityId.length; i += 1) {
+    hash ^= cityId.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash === 0 ? 1 : hash;
+}

@@ -2,45 +2,51 @@ import type {
   IdentityRepository,
   PlayerDoc,
 } from '../../modules/identity/repository/identity-repository';
-
-function clonePlayer(player: PlayerDoc): PlayerDoc {
-  return {
-    ...player,
-    levels_rewarded: [...player.levels_rewarded],
-  };
-}
+import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
 
 /** 内存版 identity 仓储，用于浏览器开发后端与单元测试。 */
-export function createMemoryIdentityRepository(): IdentityRepository {
-  const openidToPlayerId = new Map<string, string>();
-  const playersById = new Map<string, PlayerDoc>();
-  let nextId = 0;
-
+export function createMemoryIdentityRepository(
+  db: MemoryDatabase = createMemoryDatabase(),
+): IdentityRepository {
   return {
     findPlayerByOpenidHash(openidHash) {
-      const playerId = openidToPlayerId.get(openidHash);
+      const playerId = db.playerOpenids.get(openidHash);
       if (!playerId) return Promise.resolve(null);
-      const player = playersById.get(playerId);
-      return Promise.resolve(player ? clonePlayer(player) : null);
+      const player = db.players.get(playerId);
+      return Promise.resolve(player ? cloneRecord(player) : null);
     },
 
-    createPlayerWithOpenid(openidHash, player) {
-      if (openidToPlayerId.has(openidHash)) {
+    findPlayerById(playerId) {
+      const player = db.players.get(playerId);
+      return Promise.resolve(player ? cloneRecord(player) : null);
+    },
+
+    createPlayerWithOpenid(openidHash, player: PlayerDoc) {
+      if (db.playerOpenids.has(openidHash)) {
         return Promise.resolve({ created: false, reason: 'openid_exists' });
       }
-      nextId += 1;
-      const stored = clonePlayer({ id: `player-${String(nextId)}`, ...player });
-      openidToPlayerId.set(openidHash, stored.id);
-      playersById.set(stored.id, stored);
-      return Promise.resolve({ created: true, player: clonePlayer(stored) });
+      const stored = cloneRecord(player);
+      db.playerOpenids.set(openidHash, stored.id);
+      db.players.set(stored.id, stored);
+      return Promise.resolve({ created: true, player: cloneRecord(stored) });
     },
 
     updateLastOnlineAt(playerId, lastOnlineAt) {
-      const player = playersById.get(playerId);
+      const player = db.players.get(playerId);
       if (!player) {
         return Promise.reject(new Error('玩家档案不存在'));
       }
       player.last_online_at = lastOnlineAt;
+      return Promise.resolve();
+    },
+
+    updatePrivacyAgreement(playerId, version, agreedAt) {
+      const player = db.players.get(playerId);
+      if (!player) {
+        return Promise.reject(new Error('玩家档案不存在'));
+      }
+      player.privacy_version = version;
+      player.privacy_agreed_at = agreedAt;
       return Promise.resolve();
     },
   };

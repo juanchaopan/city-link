@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { NewPlayerRecord } from '../../modules/identity/repository/identity-repository';
+import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
 
 interface FakeCollectionState {
   docs: Map<string, Record<string, unknown>>;
@@ -83,19 +83,24 @@ vi.mock('wx-server-sdk', () => ({
 
 import { createCloudbaseIdentityRepository } from './identity-repository';
 
-const samplePlayer: NewPlayerRecord = {
-  kind: 'human',
-  nickname: '',
-  avatar_id: 1,
-  name_status: 'default',
-  created_at: 1_700_000_000_000,
-  last_online_at: 1_700_000_000_000,
-  status: 'active',
-  city_id: null,
-  city_count: 0,
-  levels_rewarded: [],
-  guide_connect_done: false,
-};
+function makeSamplePlayer(id: string): PlayerDoc {
+  return {
+    id,
+    kind: 'human',
+    nickname: '',
+    avatar_id: 3,
+    name_status: 'default',
+    privacy_version: 0,
+    privacy_agreed_at: null,
+    created_at: 1_700_000_000_000,
+    last_online_at: 1_700_000_000_000,
+    status: 'active',
+    city_id: null,
+    city_count: 0,
+    levels_rewarded: [],
+    guide_connect_done: false,
+  };
+}
 
 describe('云开发 identity 仓储', () => {
   beforeEach(() => {
@@ -104,37 +109,38 @@ describe('云开发 identity 仓储', () => {
     mockState.updateCalls.length = 0;
   });
 
-  it('在事务里写入 player_openid 与 player，并支持按哈希查回', async () => {
+  it('在事务里写入 player_openid 与 player，并支持按哈希和玩家编号查回', async () => {
     const repo = createCloudbaseIdentityRepository();
 
     expect(await repo.findPlayerByOpenidHash('hash-1')).toBeNull();
 
-    const created = await repo.createPlayerWithOpenid('hash-1', samplePlayer);
+    const sample = makeSamplePlayer('player-1');
+    const created = await repo.createPlayerWithOpenid('hash-1', sample);
     expect(created.created).toBe(true);
     if (!created.created) return;
 
-    expect(created.player.id.length).toBeGreaterThan(0);
+    expect(created.player).toEqual(sample);
     expect(getCollection('player_openid').docs.get('hash-1')).toEqual({
       _id: 'hash-1',
-      player_id: created.player.id,
+      player_id: 'player-1',
     });
 
-    const found = await repo.findPlayerByOpenidHash('hash-1');
-    expect(found).toEqual(created.player);
+    expect(await repo.findPlayerByOpenidHash('hash-1')).toEqual(sample);
+    expect(await repo.findPlayerById('player-1')).toEqual(sample);
   });
 
   it('重复主键或事务冲突错误转为 openid_exists', async () => {
     const repo = createCloudbaseIdentityRepository();
-    await repo.createPlayerWithOpenid('hash-dup', samplePlayer);
+    await repo.createPlayerWithOpenid('hash-dup', makeSamplePlayer('player-dup'));
 
-    const duplicate = await repo.createPlayerWithOpenid('hash-dup', samplePlayer);
+    const duplicate = await repo.createPlayerWithOpenid(
+      'hash-dup',
+      makeSamplePlayer('player-dup-2'),
+    );
     expect(duplicate).toEqual({ created: false, reason: 'openid_exists' });
 
     const conflictErrors: { hash: string; error: unknown }[] = [
-      {
-        hash: 'hash-e11000',
-        error: new Error('E11000 duplicate key error collection'),
-      },
+      { hash: 'hash-e11000', error: new Error('E11000 duplicate key error collection') },
       {
         hash: 'hash-tx-code',
         error: { code: 'DATABASE_TRANSACTION_CONFLICT', message: 'database transaction conflict' },
@@ -151,7 +157,7 @@ describe('云开发 identity 仓储', () => {
 
     for (const { hash, error } of conflictErrors) {
       mockState.transactionRejection = vi.fn<() => Promise<never>>().mockRejectedValue(error);
-      await expect(repo.createPlayerWithOpenid(hash, samplePlayer)).resolves.toEqual({
+      await expect(repo.createPlayerWithOpenid(hash, makeSamplePlayer('p-err'))).resolves.toEqual({
         created: false,
         reason: 'openid_exists',
       });
@@ -175,26 +181,27 @@ describe('云开发 identity 仓储', () => {
 
     for (const { hash, error } of nonConflictErrors) {
       mockState.transactionRejection = vi.fn<() => Promise<never>>().mockRejectedValue(error);
-      await expect(repo.createPlayerWithOpenid(hash, samplePlayer)).rejects.toBe(error);
+      await expect(repo.createPlayerWithOpenid(hash, makeSamplePlayer('p-err'))).rejects.toBe(
+        error,
+      );
     }
   });
 
-  it('updateLastOnlineAt 更新 player 集合对应文档的活跃时间', async () => {
+  it('updateLastOnlineAt 与 updatePrivacyAgreement 更新对应字段', async () => {
     const repo = createCloudbaseIdentityRepository();
-    const created = await repo.createPlayerWithOpenid('hash-touch', samplePlayer);
+    const created = await repo.createPlayerWithOpenid(
+      'hash-touch',
+      makeSamplePlayer('player-touch'),
+    );
     expect(created.created).toBe(true);
     if (!created.created) return;
 
-    await repo.updateLastOnlineAt(created.player.id, 1_700_100_000_000);
+    await repo.updateLastOnlineAt('player-touch', 1_700_100_000_000);
+    await repo.updatePrivacyAgreement('player-touch', 1, 1_700_200_000_000);
 
-    expect(mockState.updateCalls).toEqual([
-      {
-        collection: 'player',
-        id: created.player.id,
-        data: { last_online_at: 1_700_100_000_000 },
-      },
-    ]);
     const updated = await repo.findPlayerByOpenidHash('hash-touch');
     expect(updated?.last_online_at).toBe(1_700_100_000_000);
+    expect(updated?.privacy_version).toBe(1);
+    expect(updated?.privacy_agreed_at).toBe(1_700_200_000_000);
   });
 });

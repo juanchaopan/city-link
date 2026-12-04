@@ -1,6 +1,8 @@
 export type {
+  ContentModerator,
   CreatePlayerResult,
   IdentityRepository,
+  ModerationOutcome,
   NewPlayerRecord,
   OpenidHasher,
   PlayerDoc,
@@ -12,4 +14,5 @@ export {
   createIdentityService,
   type IdentityService,
   type IdentityServiceDependencies,
+  type ResolvedPlayer,
 } from './service/identity-service';

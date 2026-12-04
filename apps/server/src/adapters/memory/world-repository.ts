@@ -1,0 +1,222 @@
+import type {
+  NewCountryBundle,
+  RegionDoc,
+  SlotDoc,
+  SlotHoldReason,
+  SlotOfferDoc,
+  SlotTerrainUpdate,
+  WorldBorderPairView,
+  WorldRepository,
+} from '../../modules/world/repository/world-repository';
+import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
+
+const SLOTS_PER_REGION = 16;
+
+function insertBundle(
+  db: MemoryDatabase,
+  bundle: NewCountryBundle,
+): { created: boolean; country: NewCountryBundle['country'] } {
+  const existing = db.countries.get(bundle.country.id);
+  if (existing) {
+    return { created: false, country: cloneRecord(existing) };
+  }
+  db.countries.set(bundle.country.id, cloneRecord(bundle.country));
+  db.riverNetworks.set(bundle.riverNetwork.id, cloneRecord(bundle.riverNetwork));
+  for (const region of bundle.regions) {
+    db.regions.set(region.id, cloneRecord(region));
+  }
+  for (const slot of bundle.slots) {
+    db.slots.set(slot.id, cloneRecord(slot));
+  }
+  for (const gw of bundle.gateways) {
+    db.gateways.set(gw.id, cloneRecord(gw));
+  }
+  return { created: true, country: cloneRecord(bundle.country) };
+}
+
+function holdSlotInMemory(
+  db: MemoryDatabase,
+  input: {
+    slotId: string;
+    playerId: string;
+    heldUntil: number;
+    heldFor: SlotHoldReason;
+    nowMs: number;
+  },
+): boolean {
+  const slot = db.slots.get(input.slotId);
+  if (!slot?.free) return false;
+  const heldByOther =
+    slot.held_by !== null &&
+    slot.held_by !== input.playerId &&
+    (slot.held_until ?? 0) > input.nowMs;
+  if (heldByOther) return false;
+  slot.held_by = input.playerId;
+  slot.held_until = input.heldUntil;
+  slot.held_for = input.heldFor;
+  return true;
+}
+
+function saveTerrainInMemory(db: MemoryDatabase, slotId: string, summary: SlotTerrainUpdate): void {
+  const slot = db.slots.get(slotId);
+  if (!slot) return;
+  slot.terrain_ready = true;
+  slot.terrain_file_id = summary.terrain_file_id;
+  slot.terrain_version = summary.terrain_version;
+  slot.terrain_score = summary.terrain_score;
+  slot.mineral_area = summary.mineral_area;
+  slot.edge_buildable = cloneRecord(summary.edge_buildable);
+  slot.has_mountain = summary.has_mountain;
+  slot.has_forest = summary.has_forest;
+  slot.has_navigable_river = summary.has_navigable_river;
+}
+
+function openRegionInMemory(db: MemoryDatabase, regionId: string, openedAt: number): void {
+  const region = db.regions.get(regionId);
+  if (!region) return;
+  region.state = 'open';
+  region.opened_at = openedAt;
+  for (const slot of db.slots.values()) {
+    if (slot.region_id === regionId && slot.city_id === null) {
+      slot.free = true;
+    }
+  }
+}
+
+function incrementCityCountInMemory(db: MemoryDatabase, regionId: string): RegionDoc | null {
+  const region = db.regions.get(regionId);
+  if (!region) return null;
+  region.city_count += 1;
+  if (region.city_count >= SLOTS_PER_REGION) {
+    region.state = 'full';
+  }
+  return cloneRecord(region);
+}
+
+function findFreeSlotsInMemory(
+  db: MemoryDatabase,
+  limit: number,
+  afterOrderKey?: number,
+): SlotDoc[] {
+  const matched: SlotDoc[] = [];
+  for (const slot of db.slots.values()) {
+    if (!slot.free) continue;
+    if (afterOrderKey !== undefined && slot.order_key <= afterOrderKey) continue;
+    matched.push(cloneRecord(slot));
+  }
+  matched.sort((a, b) => a.order_key - b.order_key);
+  return matched.slice(0, limit);
+}
+
+function findSlotsByCoordsInMemory(
+  db: MemoryDatabase,
+  countryId: string,
+  coords: readonly { gx: number; gy: number }[],
+): SlotDoc[] {
+  const keys = new Set(coords.map((c) => `${String(c.gx)},${String(c.gy)}`));
+  const matched: SlotDoc[] = [];
+  for (const slot of db.slots.values()) {
+    if (slot.country_id === countryId && keys.has(`${String(slot.gx)},${String(slot.gy)}`)) {
+      matched.push(cloneRecord(slot));
+    }
+  }
+  return matched;
+}
+
+function releaseHoldInMemory(db: MemoryDatabase, slotId: string, playerId: string): void {
+  const slot = db.slots.get(slotId);
+  if (slot?.held_by === playerId) {
+    slot.held_by = null;
+    slot.held_until = null;
+    slot.held_for = null;
+  }
+}
+
+function findBorderPairsInMemory(
+  db: MemoryDatabase,
+  ids: readonly string[],
+): WorldBorderPairView[] {
+  const items: WorldBorderPairView[] = [];
+  for (const id of ids) {
+    const found = db.borderPairs.get(id);
+    if (found) items.push(cloneRecord(found));
+  }
+  return items;
+}
+
+function listRegionsInMemory(db: MemoryDatabase, countryId: string): RegionDoc[] {
+  return Array.from(db.regions.values())
+    .filter((r) => r.country_id === countryId)
+    .sort((a, b) => a.seq - b.seq)
+    .map(cloneRecord);
+}
+
+function listSlotsInMemory(db: MemoryDatabase, regionId: string): SlotDoc[] {
+  return Array.from(db.slots.values())
+    .filter((s) => s.region_id === regionId)
+    .sort((a, b) => a.seq - b.seq)
+    .map(cloneRecord);
+}
+
+function cloneMapDoc<T>(map: ReadonlyMap<string, T>, id: string): T | null {
+  const found = map.get(id);
+  return found !== undefined ? cloneRecord(found) : null;
+}
+
+/** 内存版 world 仓储，运行在浏览器与单测进程内。 */
+export function createMemoryWorldRepository(
+  db: MemoryDatabase = createMemoryDatabase(),
+): WorldRepository {
+  return {
+    findCountryById: (id) => Promise.resolve(cloneMapDoc(db.countries, id)),
+    findLatestCountry() {
+      const latest = Array.from(db.countries.values()).sort((a, b) => b.seq - a.seq)[0];
+      return Promise.resolve(latest ? cloneRecord(latest) : null);
+    },
+    createCountryBundleIdempotent: (bundle) => Promise.resolve(insertBundle(db, bundle)),
+    findRegionById: (id) => Promise.resolve(cloneMapDoc(db.regions, id)),
+    listRegionsByCountry: (countryId) => Promise.resolve(listRegionsInMemory(db, countryId)),
+    findSlotById: (id) => Promise.resolve(cloneMapDoc(db.slots, id)),
+    listSlotsByRegion: (regionId) => Promise.resolve(listSlotsInMemory(db, regionId)),
+    findSlotsByCountryCoords: (countryId, coords) =>
+      Promise.resolve(findSlotsByCoordsInMemory(db, countryId, coords)),
+    findFreeSlotsOrdered: (limit, afterOrderKey) =>
+      Promise.resolve(findFreeSlotsInMemory(db, limit, afterOrderKey)),
+    tryHoldSlot: (input) => Promise.resolve(holdSlotInMemory(db, input)),
+    releaseSlotHold: (slotId, playerId) => {
+      releaseHoldInMemory(db, slotId, playerId);
+      return Promise.resolve();
+    },
+    saveSlotTerrainSummary: (slotId, summary) => {
+      saveTerrainInMemory(db, slotId, summary);
+      return Promise.resolve();
+    },
+    markRegionOpen: (regionId, openedAt) => {
+      openRegionInMemory(db, regionId, openedAt);
+      return Promise.resolve();
+    },
+    incrementRegionCityCount: (regionId) =>
+      Promise.resolve(incrementCityCountInMemory(db, regionId)),
+    countRegionFreeSlots: (regionId) =>
+      Promise.resolve(
+        Array.from(db.slots.values()).filter((s) => s.region_id === regionId && s.free).length,
+      ),
+    createSlotOffer(offer: SlotOfferDoc) {
+      const stored = cloneRecord(offer);
+      db.slotOffers.set(stored.id, stored);
+      return Promise.resolve(cloneRecord(stored));
+    },
+    listPlayerSlotOffers: (playerId) =>
+      Promise.resolve(
+        Array.from(db.slotOffers.values())
+          .filter((o) => o.player_id === playerId)
+          .map(cloneRecord),
+      ),
+    updateSlotOffer(offerId, patch) {
+      const offer = db.slotOffers.get(offerId);
+      if (offer) Object.assign(offer, patch);
+      return Promise.resolve();
+    },
+    findBorderPairsByIds: (ids) => Promise.resolve(findBorderPairsInMemory(db, ids)),
+  };
+}
