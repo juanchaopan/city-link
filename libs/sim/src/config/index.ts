@@ -6,6 +6,9 @@ export {
   isSupportedConfigVersion,
   SUPPORTED_CONFIG_VERSIONS,
 } from './registry';
+export { integerSqrt } from './validate-helpers';
+export { validateBalanceConfig } from './validate-schema';
+export { validateBalanceConstraints } from './validate-constraints';
 export type {
   BalanceConfig,
   Bps,
