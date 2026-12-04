@@ -289,8 +289,9 @@ export function checkBoolean(value: unknown, path: string, collector: Validation
   }
 }
 
-function formatSafePreview(value: string): string {
-  const escaped = JSON.stringify(value);
+/** 转义并截断字符串用于错误回显，防止日志注入与超长输入整串序列化。 */
+export function formatSafePreview(value: string): string {
+  const escaped = JSON.stringify(value.slice(0, MAX_ENUM_PREVIEW_LENGTH));
   return escaped.length > MAX_ENUM_PREVIEW_LENGTH
     ? `${escaped.slice(0, MAX_ENUM_PREVIEW_LENGTH - 3)}...`
     : escaped;

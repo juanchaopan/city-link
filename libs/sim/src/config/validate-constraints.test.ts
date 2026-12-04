@@ -536,16 +536,6 @@ describe('validateBalanceConstraints 硬约束校验', () => {
       'experience.levelThresholds[1]',
     ],
     [
-      '单座奖励建筑日维护费超过解锁该级新增日税',
-      (cfg) => {
-        const hall = cfg.map.rewardBuildings[0];
-        if (hall) {
-          hall.dailyMaintenance = 1_000_000;
-        }
-      },
-      'map.rewardBuildings[0].dailyMaintenance',
-    ],
-    [
       '10 级奖励建筑维护暴增导致全造齐 26 座亏损',
       (cfg) => {
         const tower = cfg.map.rewardBuildings[25];
@@ -597,5 +587,64 @@ describe('validateBalanceConstraints 硬约束校验', () => {
     expect(result.issues).toContainEqual(
       expect.objectContaining({ path: 'money.maintenanceRatio[4]', code: 'CONSTRAINT' }),
     );
+  });
+
+  it('单座奖励建筑日维护费超过解锁该级新增日税触发上限约束', () => {
+    const cfg = cloneConfig();
+    const eco = cfg.map.rewardBuildings[1];
+    expect(eco?.id).toBe('eco_center');
+    if (eco) {
+      eco.dailyMaintenance = 1_000_000;
+    }
+    const result = validateBalanceConstraints(cfg);
+    expect(result.ok).toBe(false);
+    expect(result.issues).toContainEqual(
+      expect.objectContaining({
+        path: 'map.rewardBuildings[1].dailyMaintenance',
+        code: 'CONSTRAINT',
+      }),
+    );
+    const capIssue = result.issues.find(
+      (i) =>
+        i.path === 'map.rewardBuildings[1].dailyMaintenance' &&
+        i.code === 'CONSTRAINT' &&
+        i.message.includes('新增日税'),
+    );
+    expect(capIssue).toBeDefined();
+  });
+
+  it('奖励建筑 ID 含控制字符或超长时，重复 ID 与维护费超限报错均安全转义并截断', () => {
+    const cfg = cloneConfig();
+    const maliciousId = `bad\nid\r\u001b[31m_${'x'.repeat(100)}`;
+    const first = cfg.map.rewardBuildings[1];
+    const second = cfg.map.rewardBuildings[3];
+    if (first && second) {
+      first.id = maliciousId;
+      first.dailyMaintenance = 1_000_000;
+      second.id = maliciousId;
+    }
+    const result = validateBalanceConstraints(cfg);
+    expect(result.ok).toBe(false);
+
+    const dupIssue = result.issues.find(
+      (i) => i.path === 'map.rewardBuildings[3].id' && i.code === 'CONSTRAINT',
+    );
+    const maintIssue = result.issues.find(
+      (i) =>
+        i.path === 'map.rewardBuildings[1].dailyMaintenance' &&
+        i.code === 'CONSTRAINT' &&
+        i.message.includes('新增日税'),
+    );
+    for (const issue of [dupIssue, maintIssue]) {
+      const msg = issue?.message ?? '';
+      expect(issue).toBeDefined();
+      expect(msg).toContain('\\n');
+      expect(msg).toContain('\\r');
+      expect(msg).toContain('\\u001b');
+      expect(msg).toContain('...');
+      expect(msg).not.toContain('\n');
+      expect(msg).not.toContain('\r');
+      expect(msg).not.toContain('\u001b');
+    }
   });
 });

@@ -11,7 +11,7 @@ import type {
   Tuple3,
   ValidationResult,
 } from './types';
-import { intDiv, integerSqrt, ValidationCollector } from './validate-helpers';
+import { formatSafePreview, intDiv, integerSqrt, ValidationCollector } from './validate-helpers';
 
 const PLAYABLE_CLIMATES = ['cold', 'temperate', 'hot'] as const;
 const LOW_MAINT_REWARD_IDS = ['city_hall', 'library', 'vocational_college'] as const;
@@ -1099,7 +1099,7 @@ function checkRewardBuildingIntegrity(config: BalanceConfig, collector: Validati
       collector.add(
         `map.rewardBuildings[${String(i)}].id`,
         'CONSTRAINT',
-        `奖励建筑 ID "${item.id}" 重复`,
+        `奖励建筑 ID ${formatSafePreview(item.id)} 重复`,
       );
     }
     seenIds.add(item.id);
@@ -1343,7 +1343,7 @@ function checkSingleRewardMaintCaps(
       collector.add(
         `map.rewardBuildings[${String(i)}].dailyMaintenance`,
         'CONSTRAINT',
-        `奖励建筑 "${building.id}" 日维护费 ${String(building.dailyMaintenance)} 超过第 ${String(building.unlockLevel)} 级新增日税 ${String(addedTax)}`,
+        `奖励建筑 ${formatSafePreview(building.id)} 日维护费 ${String(building.dailyMaintenance)} 超过第 ${String(building.unlockLevel)} 级新增日税 ${String(addedTax)}`,
       );
     }
   }
