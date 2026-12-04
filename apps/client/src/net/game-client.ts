@@ -1,6 +1,12 @@
 import {
   type CityCreateResult,
   cityCreateResultSchema,
+  type CitySyncRequest,
+  type CitySyncResult,
+  citySyncResultSchema,
+  type CreditListRequest,
+  type CreditListResult,
+  creditListResultSchema,
   type EnterResult,
   enterResultSchema,
   type ErrorCode,
@@ -31,6 +37,7 @@ export interface GameClientErrorParams {
   message: string;
   code?: ErrorCode;
   requestId?: string;
+  maintenanceUntil?: string;
   retryable?: boolean;
   cause?: unknown;
 }
@@ -40,6 +47,7 @@ export class GameClientError extends Error {
   readonly kind: GameClientErrorKind;
   readonly code?: ErrorCode;
   readonly requestId?: string;
+  readonly maintenanceUntil?: string;
   readonly retryable: boolean;
 
   constructor(params: GameClientErrorParams) {
@@ -48,6 +56,7 @@ export class GameClientError extends Error {
     this.kind = params.kind;
     this.code = params.code;
     this.requestId = params.requestId;
+    this.maintenanceUntil = params.maintenanceUntil;
     this.retryable = params.retryable ?? resolveDefaultRetryable(params.kind, params.code);
   }
 }
@@ -58,6 +67,9 @@ export interface ResumeSessionParams {
   forceTakeover: boolean;
 }
 
+export type SyncCityInput = Omit<CitySyncRequest, 'action' | 'protocolVersion'>;
+export type ListCreditsInput = Omit<CreditListRequest, 'action' | 'protocolVersion'>;
+
 export interface GameClient {
   ping(): Promise<PingResult>;
   enter(configVersion?: number): Promise<EnterResult>;
@@ -66,6 +78,8 @@ export interface GameClient {
   selectSlot(slotId: string): Promise<SlotSelectResult>;
   createCity(slotId: string, name: string): Promise<CityCreateResult>;
   resumeSession(params: ResumeSessionParams): Promise<SessionResumeResult>;
+  syncCity(input: SyncCityInput): Promise<CitySyncResult>;
+  listCredits(input: ListCreditsInput): Promise<CreditListResult>;
   downloadTerrain(fileId: string, cacheKey: string): Promise<Uint8Array>;
   evictTerrainCache(cacheKey: string): void;
 }
@@ -124,11 +138,12 @@ async function sendRequest<T>(
     throw new GameClientError({ kind: 'protocol', message: '服务端响应包结构不合法' });
   }
   if (!envelope.data.ok) {
-    const { code, requestId } = envelope.data;
+    const { code, requestId, maintenanceUntil } = envelope.data;
     throw new GameClientError({
       kind: 'server',
       code,
       requestId,
+      maintenanceUntil,
       message: formatServerMessage(code, requestId),
     });
   }
@@ -195,6 +210,16 @@ export function createGameClient(options: GameClientOptions): GameClient {
         cityCreateResultSchema,
       ),
     resumeSession: (params) => call(buildResumeRequest(params), sessionResumeResultSchema),
+    syncCity: (input) =>
+      call(
+        { ...input, action: 'city.sync', protocolVersion: PROTOCOL_VERSION },
+        citySyncResultSchema,
+      ),
+    listCredits: (input) =>
+      call(
+        { ...input, action: 'credit.list', protocolVersion: PROTOCOL_VERSION },
+        creditListResultSchema,
+      ),
     downloadTerrain: (fileId, cacheKey) => {
       if (!downloadTerrain) {
         return Promise.reject(

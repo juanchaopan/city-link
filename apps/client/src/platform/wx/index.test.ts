@@ -28,9 +28,21 @@ interface MockWxFs {
   unlinkSync: ReturnType<typeof vi.fn>;
 }
 
+type MockUploadFn = ReturnType<
+  typeof vi.fn<
+    (param: {
+      cloudPath: string;
+      filePath: string;
+    }) => Promise<{ fileID: string; statusCode: number }>
+  >
+>;
+
 interface MockWxEnv {
   fs: MockWxFs;
+  uploadFile: MockUploadFn;
   downloadFile: ReturnType<typeof vi.fn>;
+  applyUpdate: ReturnType<typeof vi.fn>;
+  triggerUpdateReady: () => void;
   showKeyboard: ReturnType<typeof vi.fn>;
   hideKeyboard: ReturnType<typeof vi.fn>;
   onKeyboardInput: ReturnType<typeof vi.fn>;
@@ -47,7 +59,7 @@ function toArrayBuffer(bytes: readonly number[]): ArrayBuffer {
   return arr.buffer.slice(arr.byteOffset, arr.byteOffset + arr.byteLength);
 }
 
-function installMockWx(): MockWxEnv {
+function installMockWx(options: { withUpdateManager?: boolean } = {}): MockWxEnv {
   const files = new Map<string, ArrayBuffer>();
   const fs: MockWxFs = {
     files,
@@ -74,8 +86,11 @@ function installMockWx(): MockWxEnv {
   };
 
   let privacyListener: ((resolve: (payload: { event: string }) => void) => void) | null = null;
+  let updateReadyListener: (() => void) | null = null;
 
+  const uploadFile: MockUploadFn = vi.fn();
   const downloadFile = vi.fn();
+  const applyUpdate = vi.fn();
   const showKeyboard = vi.fn();
   const hideKeyboard = vi.fn();
   const onKeyboardInput = vi.fn();
@@ -92,6 +107,7 @@ function installMockWx(): MockWxEnv {
     cloud: {
       init: vi.fn(),
       callFunction: vi.fn(),
+      uploadFile,
       downloadFile,
     },
     getFileSystemManager: () => fs,
@@ -103,6 +119,18 @@ function installMockWx(): MockWxEnv {
       width: 87,
       height: 32,
     }),
+    ...(options.withUpdateManager === false
+      ? {}
+      : {
+          getUpdateManager: () => ({
+            onCheckForUpdate: vi.fn(),
+            onUpdateFailed: vi.fn(),
+            onUpdateReady: (cb: () => void) => {
+              updateReadyListener = cb;
+            },
+            applyUpdate,
+          }),
+        }),
     getStorageSync: vi.fn(),
     setStorageSync: vi.fn(),
     removeStorageSync: vi.fn(),
@@ -127,7 +155,12 @@ function installMockWx(): MockWxEnv {
 
   return {
     fs,
+    uploadFile,
     downloadFile,
+    applyUpdate,
+    triggerUpdateReady: () => {
+      updateReadyListener?.();
+    },
     showKeyboard,
     hideKeyboard,
     onKeyboardInput,
@@ -252,5 +285,66 @@ describe('微信平台适配', () => {
 
     captured[0]?.resolve(true);
     expect(wxResolve).toHaveBeenLastCalledWith({ event: 'agree' });
+  });
+
+  it('本地二进制存档落盘在 USER_DATA_PATH/saves 并走 tmp+rename 原子写入与清理', () => {
+    const env = installMockWx();
+    const platform = createWxPlatform();
+
+    const payload = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xaa, 0xbb]);
+    platform.writeLocalBytes('city_save_p1_1_a', payload);
+    expect(env.fs.files.has('/wxuser/saves/city_save_p1_1_a.bin')).toBe(true);
+    expect(Array.from(platform.readLocalBytes('city_save_p1_1_a') ?? [])).toEqual(
+      Array.from(payload),
+    );
+
+    platform.removeLocalBytes('city_save_p1_1_a');
+    expect(platform.readLocalBytes('city_save_p1_1_a')).toBeNull();
+  });
+
+  it('uploadCloudFile / downloadCloudFile 经临时文件直传并在结束时清理临时文件', async () => {
+    const env = installMockWx();
+    const platform = createWxPlatform();
+    const saveBytes = new Uint8Array([1, 2, 3, 4, 5]);
+    let uploadedTmpPath = '';
+    env.uploadFile.mockImplementationOnce(({ filePath }: { filePath: string }) => {
+      uploadedTmpPath = filePath;
+      expect(env.fs.files.has(filePath)).toBe(true);
+      return Promise.resolve({ fileID: 'cloud://env/saves/p1_1/full.ctsv.gz', statusCode: 200 });
+    });
+
+    const fileId = await platform.uploadCloudFile('saves/p1_1/full.ctsv.gz', saveBytes);
+    expect(fileId).toBe('cloud://env/saves/p1_1/full.ctsv.gz');
+    expect(uploadedTmpPath).toContain('/wxuser/saves_tmp/');
+    expect(env.fs.files.has(uploadedTmpPath)).toBe(false);
+
+    env.fs.files.set('/tmp/cloud-save.gz', toArrayBuffer([9, 8, 7]));
+    env.downloadFile.mockResolvedValueOnce({ tempFilePath: '/tmp/cloud-save.gz', statusCode: 200 });
+    const downloaded = await platform.downloadCloudFile(fileId);
+    expect(Array.from(downloaded)).toEqual([9, 8, 7]);
+
+    env.downloadFile.mockResolvedValueOnce({ tempFilePath: '/tmp/404', statusCode: 404 });
+    await expect(platform.downloadCloudFile('cloud://missing')).rejects.toThrow('404');
+  });
+
+  it('UpdateManager 正常转发更新就绪与重启，低版本无此 API 时静默降级不报错', () => {
+    const env = installMockWx({ withUpdateManager: true });
+    const platform = createWxPlatform();
+    const onReady = vi.fn();
+    const unsub = platform.onAppUpdateReady(onReady);
+    env.triggerUpdateReady();
+    expect(onReady).toHaveBeenCalledTimes(1);
+    unsub();
+
+    platform.applyAppUpdate();
+    expect(env.applyUpdate).toHaveBeenCalledTimes(1);
+
+    installMockWx({ withUpdateManager: false });
+    const legacyPlatform = createWxPlatform();
+    const legacyUnsub = legacyPlatform.onAppUpdateReady(vi.fn());
+    expect(() => {
+      legacyUnsub();
+      legacyPlatform.applyAppUpdate();
+    }).not.toThrow();
   });
 });

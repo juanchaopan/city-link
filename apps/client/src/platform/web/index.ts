@@ -1,5 +1,8 @@
 import type {
+  BinaryStorage,
   CallGame,
+  CloudFileDownloader,
+  CloudFileUploader,
   KeyValueStorage,
   LifecycleListener,
   Platform,
@@ -12,6 +15,77 @@ import type {
 /** 网页端按文件标识读取压缩地形字节的适配函数（通常接内存后端）。 */
 export type ReadTerrainFile = (fileId: string) => Promise<Uint8Array | null>;
 
+/** 网页端可选云存储与版本更新适配选项（便于内存后端和单测注入）。 */
+export interface WebPlatformOptions {
+  uploadCloudFile?: (cloudPath: string, bytes: Uint8Array) => Promise<string>;
+  downloadCloudFile?: (fileIdOrPath: string) => Promise<Uint8Array | null>;
+  subscribeAppUpdateReady?: (listener: () => void) => () => void;
+  onApplyAppUpdate?: () => void;
+}
+
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const BASE64_DECODE = buildBase64DecodeTable();
+
+function buildBase64DecodeTable(): Int16Array {
+  const table = new Int16Array(128).fill(-1);
+  for (let i = 0; i < BASE64_ALPHABET.length; i += 1) {
+    table[BASE64_ALPHABET.charCodeAt(i)] = i;
+  }
+  return table;
+}
+
+function encodeBytesBase64(bytes: Uint8Array): string {
+  const chunks: string[] = [];
+  const len = bytes.length;
+  for (let i = 0; i < len; i += 3) {
+    const triple = ((bytes[i] ?? 0) << 16) | ((bytes[i + 1] ?? 0) << 8) | (bytes[i + 2] ?? 0);
+    chunks.push(
+      BASE64_ALPHABET.charAt((triple >> 18) & 0x3f),
+      BASE64_ALPHABET.charAt((triple >> 12) & 0x3f),
+      i + 1 < len ? BASE64_ALPHABET.charAt((triple >> 6) & 0x3f) : '=',
+      i + 2 < len ? BASE64_ALPHABET.charAt(triple & 0x3f) : '=',
+    );
+  }
+  return chunks.join('');
+}
+
+function lookupBase64Code(charCode: number): number {
+  return charCode < 128 ? (BASE64_DECODE[charCode] ?? -1) : -1;
+}
+
+function decodeBase64Quad(text: string, idx: number, out: Uint8Array, outPos: number): number {
+  const c0 = lookupBase64Code(text.charCodeAt(idx));
+  const c1 = lookupBase64Code(text.charCodeAt(idx + 1));
+  const ch2 = text.charCodeAt(idx + 2);
+  const ch3 = text.charCodeAt(idx + 3);
+  const c2 = ch2 === 61 ? 0 : lookupBase64Code(ch2);
+  const c3 = ch3 === 61 ? 0 : lookupBase64Code(ch3);
+  if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) return -1;
+
+  const triple = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+  let pos = outPos;
+  out[pos++] = (triple >> 16) & 0xff;
+  if (ch2 !== 61) out[pos++] = (triple >> 8) & 0xff;
+  if (ch3 !== 61) out[pos++] = triple & 0xff;
+  return pos;
+}
+
+function decodeBytesBase64(text: string): Uint8Array | null {
+  if (text.length === 0) return new Uint8Array(0);
+  if (text.length % 4 !== 0) return null;
+  let padding = 0;
+  if (text.endsWith('==')) padding = 2;
+  else if (text.endsWith('=')) padding = 1;
+
+  const out = new Uint8Array((text.length / 4) * 3 - padding);
+  let outPos = 0;
+  for (let i = 0; i < text.length; i += 4) {
+    outPos = decodeBase64Quad(text, i, out, outPos);
+    if (outPos < 0) return null;
+  }
+  return out;
+}
+
 const WEB_SAFE_INSETS: SafeInsets = {
   top: 0,
   bottom: 0,
@@ -19,6 +93,104 @@ const WEB_SAFE_INSETS: SafeInsets = {
   capsuleTop: 0,
   capsuleBottom: 0,
 };
+
+function createWebBinaryStorage(): BinaryStorage {
+  const fallback = new Map<string, Uint8Array>();
+
+  return {
+    readLocalBytes(key) {
+      try {
+        const raw = window.localStorage.getItem(key);
+        if (raw !== null) {
+          return decodeBytesBase64(raw);
+        }
+      } catch {
+        // localStorage 不可用时回退内存副本。
+      }
+      const cached = fallback.get(key);
+      return cached ? cached.slice() : null;
+    },
+    writeLocalBytes(key, bytes) {
+      const encoded = encodeBytesBase64(bytes);
+      try {
+        window.localStorage.setItem(key, encoded);
+        fallback.delete(key);
+      } catch {
+        fallback.set(key, bytes.slice());
+      }
+    },
+    removeLocalBytes(key) {
+      try {
+        window.localStorage.removeItem(key);
+      } catch {
+        // 忽略清理异常。
+      }
+      fallback.delete(key);
+    },
+  };
+}
+
+function createWebCloudFiles(options?: WebPlatformOptions): {
+  uploadCloudFile: CloudFileUploader;
+  downloadCloudFile: CloudFileDownloader;
+} {
+  const memoryFiles = new Map<string, Uint8Array>();
+
+  return {
+    async uploadCloudFile(cloudPath, bytes) {
+      const copy = bytes.slice();
+      const fileId = options?.uploadCloudFile
+        ? await options.uploadCloudFile(cloudPath, copy)
+        : `memory://${cloudPath}`;
+      memoryFiles.set(cloudPath, copy);
+      memoryFiles.set(fileId, copy);
+      return fileId;
+    },
+    async downloadCloudFile(fileIdOrPath) {
+      const stripped = fileIdOrPath.startsWith('memory://')
+        ? fileIdOrPath.slice('memory://'.length)
+        : fileIdOrPath;
+      const local = memoryFiles.get(fileIdOrPath) ?? memoryFiles.get(stripped);
+      if (local) return local.slice();
+      if (options?.downloadCloudFile) {
+        const remote = await options.downloadCloudFile(fileIdOrPath);
+        if (remote) return remote.slice();
+      }
+      throw new Error(`云存储文件不存在：${fileIdOrPath}`);
+    },
+  };
+}
+
+function createWebAppUpdate(options?: WebPlatformOptions): {
+  onAppUpdateReady: (listener: () => void) => () => void;
+  applyAppUpdate: () => void;
+} {
+  const listeners = new Set<() => void>();
+
+  return {
+    onAppUpdateReady(listener) {
+      if (options?.subscribeAppUpdateReady) {
+        return options.subscribeAppUpdateReady(listener);
+      }
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    applyAppUpdate() {
+      if (options?.onApplyAppUpdate) {
+        options.onApplyAppUpdate();
+        return;
+      }
+      try {
+        const loc = window.location as { reload?: () => void } | undefined;
+        loc?.reload?.();
+      } catch {
+        // 测试或受限环境下忽略重载异常。
+      }
+    },
+  };
+}
 
 function createWebStorage(): KeyValueStorage {
   const fallback = new Map<string, string>();
@@ -198,6 +370,7 @@ export function createWebPlatform(
   canvas: HTMLCanvasElement,
   callGame: CallGame,
   readTerrainFile?: ReadTerrainFile,
+  options?: WebPlatformOptions,
 ): Platform {
   const size = () => ({
     width: window.innerWidth,
@@ -211,6 +384,9 @@ export function createWebPlatform(
 
   const terrainCache = createWebTerrainCache(readTerrainFile);
   const textInput = createWebTextInput();
+  const binaryStorage = createWebBinaryStorage();
+  const cloudFiles = createWebCloudFiles(options);
+  const appUpdate = createWebAppUpdate(options);
 
   return {
     canvas,
@@ -220,6 +396,13 @@ export function createWebPlatform(
     storage: createWebStorage(),
     downloadTerrain: terrainCache.downloadTerrain,
     evictTerrainCache: terrainCache.evictTerrainCache,
+    uploadCloudFile: cloudFiles.uploadCloudFile,
+    downloadCloudFile: cloudFiles.downloadCloudFile,
+    readLocalBytes: binaryStorage.readLocalBytes,
+    writeLocalBytes: binaryStorage.writeLocalBytes,
+    removeLocalBytes: binaryStorage.removeLocalBytes,
+    onAppUpdateReady: appUpdate.onAppUpdateReady,
+    applyAppUpdate: appUpdate.applyAppUpdate,
     onLifecycle: subscribeWebLifecycle,
     requestTextInput: textInput.requestTextInput,
     dismissTextInput: textInput.dismissTextInput,

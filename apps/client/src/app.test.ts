@@ -16,9 +16,11 @@ function makeFakePlatform(): {
   platform: Platform;
   dismissTextInput: ReturnType<typeof vi.fn>;
   triggerPrivacy: (req: PrivacyAuthorizationRequest) => void;
+  triggerAppUpdateReady: () => void;
 } {
   const dismissTextInput = vi.fn();
   let privacyHandler: ((req: PrivacyAuthorizationRequest) => void) | null = null;
+  let updateHandler: (() => void) | null = null;
   const platform: Platform = {
     canvas: {} as ICanvas,
     viewport: () => ({ width: 375, height: 667, resolution: 2 }),
@@ -27,6 +29,18 @@ function makeFakePlatform(): {
     storage: { get: () => null, set: () => undefined, remove: () => undefined },
     downloadTerrain: vi.fn(),
     evictTerrainCache: vi.fn(),
+    uploadCloudFile: vi.fn(),
+    downloadCloudFile: vi.fn(),
+    readLocalBytes: () => null,
+    writeLocalBytes: vi.fn(),
+    removeLocalBytes: vi.fn(),
+    onAppUpdateReady: (listener) => {
+      updateHandler = listener;
+      return () => {
+        updateHandler = null;
+      };
+    },
+    applyAppUpdate: vi.fn(),
     onLifecycle: () => () => undefined,
     requestTextInput: vi.fn(),
     dismissTextInput,
@@ -46,6 +60,9 @@ function makeFakePlatform(): {
     triggerPrivacy: (req) => {
       privacyHandler?.(req);
     },
+    triggerAppUpdateReady: () => {
+      updateHandler?.();
+    },
   };
 }
 
@@ -57,6 +74,7 @@ describe('app.ts 平台事件绑定', () => {
       handleHide: vi.fn(),
       handleShow: vi.fn(() => Promise.resolve()),
       handleNeedPrivacyAuthorization: vi.fn(),
+      handleAppUpdateReady: vi.fn(),
     } as unknown as StartFlowController;
 
     const { platform, dismissTextInput } = makeFakePlatform();
@@ -95,6 +113,7 @@ describe('app.ts 平台事件绑定', () => {
       handleNeedPrivacyAuthorization: vi.fn((input: PrivacyAuthorizationInput) => {
         capturedHandle = typeof input === 'function' ? { resolve: input } : input;
       }),
+      handleAppUpdateReady: vi.fn(),
     } as unknown as StartFlowController;
 
     const { platform, triggerPrivacy } = makeFakePlatform();
@@ -124,5 +143,26 @@ describe('app.ts 平台事件绑定', () => {
     handle?.resolve(true);
     expect(resolve).toHaveBeenCalledWith(true);
     unbind();
+  });
+
+  it('onAppUpdateReady 触发后通知状态机弹出 N2 兼容更新提示，解绑后不再转发', () => {
+    const store = createStore<StartFlowState>(makeLoadingState('connecting', 0, '连接中'));
+    const handleAppUpdateReady = vi.fn();
+    const controller = {
+      store,
+      handleHide: vi.fn(),
+      handleShow: vi.fn(() => Promise.resolve()),
+      handleNeedPrivacyAuthorization: vi.fn(),
+      handleAppUpdateReady,
+    } as unknown as StartFlowController;
+
+    const { platform, triggerAppUpdateReady } = makeFakePlatform();
+    const unbind = bindPlatformEvents(controller, platform);
+    triggerAppUpdateReady();
+    expect(handleAppUpdateReady).toHaveBeenCalledTimes(1);
+
+    unbind();
+    triggerAppUpdateReady();
+    expect(handleAppUpdateReady).toHaveBeenCalledTimes(1);
   });
 });

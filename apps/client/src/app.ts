@@ -97,10 +97,15 @@ export function bindPlatformEvents(
     });
   });
 
+  const unsubUpdate = platform.onAppUpdateReady(() => {
+    controller.handleAppUpdateReady();
+  });
+
   return () => {
     unsubStore();
     unsubLifecycle();
     unsubPrivacy();
+    unsubUpdate();
   };
 }
 
@@ -119,6 +124,11 @@ export async function startApp(platform: Platform): Promise<void> {
   const controller = createStartFlow({
     client,
     storage: platform.storage,
+    binaryStorage: platform,
+    cloudStorage: platform,
+    applyAppUpdate: () => {
+      platform.applyAppUpdate();
+    },
     now: () => platform.now(),
     monotonicNow: () => platform.monotonicNow(),
   });
@@ -130,6 +140,7 @@ export async function startApp(platform: Platform): Promise<void> {
 
   let elapsedMs = 0;
   app.ticker.add((ticker) => {
+    controller.tick(platform.now());
     elapsedMs += ticker.deltaMS;
     if (elapsedMs >= 1_000) {
       elapsedMs %= 1_000;
