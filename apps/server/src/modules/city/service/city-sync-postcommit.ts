@@ -1,0 +1,630 @@
+import type { BorderPortKind, ExecutedAdResult, ImmediateOpReasonCode } from '@city-link/protocol';
+import {
+  createEmptyVerifiedState,
+  decodeVerifiedState,
+  type VerifiedCityState,
+} from '@city-link/sim';
+import type { OpsService } from '../../ops';
+import { AppError } from '../../shared';
+import type { TradeService } from '../../trade';
+import type { SlotDoc, WorldService } from '../../world';
+import type {
+  BorderPairDoc,
+  CityDoc,
+  CityRepository,
+  CitySummaryDoc,
+  LastBatchImmediateOpRecord,
+  LastBatchResult,
+  VerifiedDataStorage,
+} from '../repository/city-repository';
+import {
+  buildBorderPairMutationTx,
+  buildCancelledConstructionPair,
+  buildCompleteFrozenPortTx,
+  createEmptyBorderPairDoc,
+  evaluateImmediateOpCheck,
+  getSideDoc,
+  isImmediateOpAlreadyApplied,
+  parsePairSides,
+} from './city-border';
+
+const MAX_BORDER_TX_RETRIES = 4;
+
+export interface PostCommitDeps {
+  repository: CityRepository;
+  verifiedStorage: VerifiedDataStorage;
+  world: WorldService;
+  ops: OpsService;
+  trade: TradeService;
+  now: () => number;
+}
+
+export interface PlannedTollTransfer {
+  amount: number;
+  tollUpto: number;
+}
+
+export interface PlannedPortCompletion {
+  pairId: string;
+  kind: BorderPortKind;
+  side: 'a' | 'b';
+}
+
+export interface ExecutePostCommitInput {
+  city: CityDoc;
+  stampedSeq: number;
+  lastBatchResult: LastBatchResult;
+  verifiedState: VerifiedCityState;
+  plannedTollTransfer: PlannedTollTransfer | null;
+  hasVerifiedAdGrants: boolean;
+  clearCancelledConstructionIds: readonly number[];
+  plannedPortCompletions?: readonly PlannedPortCompletion[];
+  plannedSummary: CitySummaryDoc | null;
+  ourSlot?: SlotDoc | null;
+  serverNow: number;
+}
+
+export interface ExecutePostCommitOutcome {
+  adResults: ExecutedAdResult[];
+  finalImmediateOps: LastBatchImmediateOpRecord[];
+  abortedByStale: boolean;
+}
+
+/** 已结束城市在读到未完成的 last_batch_result 时直接将标记置为完成，不再补做。 */
+export async function clearPendingFlagOnEndedCity(
+  repository: CityRepository,
+  city: CityDoc,
+): Promise<void> {
+  if (city.last_batch_result && !city.last_batch_result.postCommitDone) {
+    await repository.markLastBatchPostCommitDone(city.id, city.last_batch_result.syncSeq);
+  }
+}
+
+/** 读取已核数据文件：仅在首次同步或未登记文件路径时构造空城基线，sync_seq > 0 缺失文件必须抛 INTERNAL。 */
+export async function loadVerifiedStateOrEmpty(
+  storage: VerifiedDataStorage,
+  city: CityDoc,
+): Promise<VerifiedCityState> {
+  if (!city.verified_file || city.verified_file.trim().length === 0) {
+    return createEmptyVerifiedState(city.config_version);
+  }
+  const bytes = await storage.read(city.verified_file);
+  if (!bytes) {
+    if (city.sync_seq === 0) {
+      return createEmptyVerifiedState(city.config_version);
+    }
+    throw new AppError('INTERNAL', '读取已核数据文件失败');
+  }
+  return decodeVerifiedState(bytes);
+}
+
+async function resolveSlotDoc(
+  deps: PostCommitDeps,
+  slotId: string,
+  prefetched?: SlotDoc | null,
+  cache?: Map<string, SlotDoc | null>,
+): Promise<SlotDoc | null> {
+  if (prefetched !== undefined) return prefetched;
+  if (cache?.has(slotId)) return cache.get(slotId) ?? null;
+  const slot = (await deps.world.getSlotContext(slotId))?.slot ?? null;
+  cache?.set(slotId, slot);
+  return slot;
+}
+
+async function resolveInitialCancelPair(params: {
+  deps: PostCommitDeps;
+  city: CityDoc;
+  op: LastBatchImmediateOpRecord;
+  ourSlot?: SlotDoc | null;
+  neighborSlotCache?: Map<string, SlotDoc | null>;
+}): Promise<BorderPairDoc | null> {
+  const { deps, city, op, ourSlot, neighborSlotCache } = params;
+  if (op.constructionId == null) return null;
+  const parsed = parsePairSides(op.pairId, city.slot_id);
+  if (!parsed) return null;
+  const [resolvedOurSlot, neighborSlot] = await Promise.all([
+    resolveSlotDoc(deps, city.slot_id, ourSlot, neighborSlotCache),
+    resolveSlotDoc(deps, parsed.neighborSlotId, undefined, neighborSlotCache),
+  ]);
+  if (!resolvedOurSlot || !neighborSlot) return null;
+  const initialPair = createEmptyBorderPairDoc(parsed, city, neighborSlot.city_id);
+  return buildCancelledConstructionPair(initialPair, { ...op, side: parsed.ourSide });
+}
+
+async function writeCancelledConstructionWithRetry(params: {
+  deps: PostCommitDeps;
+  city: CityDoc;
+  expectedSyncSeq: number;
+  op: LastBatchImmediateOpRecord;
+  reasonCode: ImmediateOpReasonCode;
+  ourSlot?: SlotDoc | null;
+  neighborSlotCache?: Map<string, SlotDoc | null>;
+}): Promise<'committed' | 'stale' | 'exhausted'> {
+  const { deps, city, expectedSyncSeq, op, reasonCode, ourSlot, neighborSlotCache } = params;
+  for (let attempt = 0; attempt < MAX_BORDER_TX_RETRIES; attempt += 1) {
+    const freshPair = await deps.repository.findBorderPairById(op.pairId);
+    const nextPair = freshPair
+      ? buildCancelledConstructionPair(freshPair, op)
+      : await resolveInitialCancelPair({ deps, city, op, ourSlot, neighborSlotCache });
+    const txRes = await deps.repository.cancelBorderConstructionTx({
+      actorCityId: city.id,
+      expectedSyncSeq,
+      pairId: op.pairId,
+      expectedVersion: freshPair?.version ?? 0,
+      nextPair,
+      opId: op.opId,
+      reasonCode,
+    });
+    if (txRes.status === 'stale') return 'stale';
+    if (txRes.status === 'committed') return 'committed';
+  }
+  return 'exhausted';
+}
+
+interface ImmediateOpAttemptOutcome {
+  done: boolean;
+  completed: boolean;
+  op: LastBatchImmediateOpRecord;
+  stale: boolean;
+}
+
+async function handleImmediateOpCancellation(params: {
+  deps: PostCommitDeps;
+  city: CityDoc;
+  expectedSyncSeq: number;
+  op: LastBatchImmediateOpRecord;
+  reasonCode: ImmediateOpReasonCode;
+  ourSlot?: SlotDoc | null;
+  neighborSlotCache?: Map<string, SlotDoc | null>;
+}): Promise<ImmediateOpAttemptOutcome> {
+  const cancelRes = await writeCancelledConstructionWithRetry(params);
+  if (cancelRes === 'stale') {
+    return {
+      done: true,
+      completed: false,
+      op: { ...params.op, status: 'cancelled', reasonCode: params.reasonCode },
+      stale: true,
+    };
+  }
+  if (cancelRes === 'exhausted') {
+    return { done: true, completed: false, op: params.op, stale: false };
+  }
+  return {
+    done: true,
+    completed: true,
+    op: { ...params.op, status: 'cancelled', reasonCode: params.reasonCode },
+    stale: false,
+  };
+}
+
+function resolveImmediateOpCancelReason(
+  op: LastBatchImmediateOpRecord,
+  evalRes: Awaited<ReturnType<typeof evaluateImmediateOpCheck>>,
+): ImmediateOpReasonCode | null {
+  if (!evalRes.parsed) return 'CELL_UNBUILDABLE';
+  if (evalRes.reasonCode && (op.type === 'build_border' || op.type === 'connect_border')) {
+    return evalRes.reasonCode;
+  }
+  return null;
+}
+
+async function attemptSingleImmediateOp(params: {
+  deps: PostCommitDeps;
+  city: CityDoc;
+  expectedSyncSeq: number;
+  op: LastBatchImmediateOpRecord;
+  verifiedState: VerifiedCityState;
+  ourSlot?: SlotDoc | null;
+  neighborSlotCache: Map<string, SlotDoc | null>;
+  nowMs: number;
+}): Promise<ImmediateOpAttemptOutcome> {
+  const { deps, city, expectedSyncSeq, op, verifiedState, ourSlot, neighborSlotCache, nowMs } =
+    params;
+  const existingPair = await deps.repository.findBorderPairById(op.pairId);
+  if (isImmediateOpAlreadyApplied(op, existingPair)) {
+    return { done: true, completed: true, op, stale: false };
+  }
+  const evalRes = await evaluateImmediateOpCheck({
+    op,
+    city,
+    verifiedState,
+    existingPair,
+    repository: deps.repository,
+    world: deps.world,
+    nowMs,
+    ourSlot,
+    neighborSlotCache,
+  });
+  const cancelReason = resolveImmediateOpCancelReason(op, evalRes);
+  if (cancelReason || !evalRes.parsed) {
+    return handleImmediateOpCancellation({
+      deps,
+      city,
+      expectedSyncSeq,
+      op,
+      reasonCode: cancelReason ?? 'CELL_UNBUILDABLE',
+      ourSlot,
+      neighborSlotCache,
+    });
+  }
+  const freshCity = (await deps.repository.findCityById(city.id)) ?? city;
+  const txInput = buildBorderPairMutationTx({
+    op,
+    parsed: evalRes.parsed,
+    existingPair,
+    city: freshCity,
+    neighborCity: evalRes.neighborCity,
+    expectedSyncSeq,
+    nowMs,
+  });
+  const txRes = await deps.repository.applyBorderPairMutationTx(txInput);
+  if (txRes.status === 'stale') return { done: true, completed: false, op, stale: true };
+  if (txRes.status === 'committed') return { done: true, completed: true, op, stale: false };
+  return { done: false, completed: false, op, stale: false };
+}
+
+async function applySingleImmediateOp(params: {
+  deps: PostCommitDeps;
+  city: CityDoc;
+  expectedSyncSeq: number;
+  op: LastBatchImmediateOpRecord;
+  verifiedState: VerifiedCityState;
+  ourSlot?: SlotDoc | null;
+  neighborSlotCache: Map<string, SlotDoc | null>;
+  nowMs: number;
+}): Promise<{ op: LastBatchImmediateOpRecord; stale: boolean; completed: boolean }> {
+  if (params.op.status !== 'accepted') {
+    return { op: params.op, stale: false, completed: true };
+  }
+  for (let attempt = 0; attempt < MAX_BORDER_TX_RETRIES; attempt += 1) {
+    const res = await attemptSingleImmediateOp(params);
+    if (res.done) return { op: res.op, stale: res.stale, completed: res.completed };
+  }
+  return { op: params.op, stale: false, completed: false };
+}
+
+function stripCancelledIdsFromPair(
+  pair: BorderPairDoc,
+  cityId: string,
+  idSet: ReadonlySet<number>,
+): BorderPairDoc | null {
+  const side: 'a' | 'b' = pair.city_a === cityId ? 'a' : 'b';
+  const nextPair = structuredClone(pair);
+  let changed = false;
+  for (const kind of ['highway', 'rail'] as const) {
+    const port = nextPair.ports[kind];
+    const sideDoc = port ? getSideDoc(port, side) : null;
+    if (sideDoc?.cancelled_construction != null && idSet.has(sideDoc.cancelled_construction)) {
+      sideDoc.cancelled_construction = null;
+      changed = true;
+    }
+  }
+  if (!changed) return null;
+  nextPair.version = pair.version + 1;
+  return nextPair;
+}
+
+async function clearSinglePairCancelledIdsWithRetry(params: {
+  deps: PostCommitDeps;
+  cityId: string;
+  expectedSyncSeq: number;
+  initialPair: BorderPairDoc;
+  idSet: ReadonlySet<number>;
+}): Promise<'done' | 'stale' | 'exhausted'> {
+  const { deps, cityId, expectedSyncSeq, initialPair, idSet } = params;
+  for (let attempt = 0; attempt < MAX_BORDER_TX_RETRIES; attempt += 1) {
+    const current =
+      attempt === 0 ? initialPair : await deps.repository.findBorderPairById(initialPair.id);
+    if (!current) return 'done';
+    const nextPair = stripCancelledIdsFromPair(current, cityId, idSet);
+    if (!nextPair) return 'done';
+    const res = await deps.repository.applyBorderPairMutationTx({
+      actorCityId: cityId,
+      expectedSyncSeq,
+      pairId: current.id,
+      expectedVersion: current.version,
+      nextPair,
+      notifyCityId: null,
+      lineHeadMail: null,
+      runningPortUpdate: null,
+    });
+    if (res.status === 'stale') return 'stale';
+    if (res.status === 'committed') return 'done';
+  }
+  return 'exhausted';
+}
+
+async function clearReportedCancelledConstructions(params: {
+  deps: PostCommitDeps;
+  city: CityDoc;
+  expectedSyncSeq: number;
+  cancelledIds: readonly number[];
+}): Promise<{ stale: boolean; completed: boolean }> {
+  if (params.cancelledIds.length === 0) return { stale: false, completed: true };
+  const idSet = new Set(params.cancelledIds);
+  const pairs = await params.deps.repository.listBorderPairsByCity(params.city.id);
+  let completed = true;
+
+  for (const pair of pairs) {
+    const outcome = await clearSinglePairCancelledIdsWithRetry({
+      deps: params.deps,
+      cityId: params.city.id,
+      expectedSyncSeq: params.expectedSyncSeq,
+      initialPair: pair,
+      idSet,
+    });
+    if (outcome === 'stale') return { stale: true, completed: false };
+    if (outcome === 'exhausted') completed = false;
+  }
+  return { stale: false, completed };
+}
+
+async function applyPortCompletionWithRetry(params: {
+  deps: PostCommitDeps;
+  city: CityDoc;
+  expectedSyncSeq: number;
+  completion: PlannedPortCompletion;
+  nowMs: number;
+}): Promise<'done' | 'stale' | 'exhausted'> {
+  const { deps, city, expectedSyncSeq, completion, nowMs } = params;
+  for (let attempt = 0; attempt < MAX_BORDER_TX_RETRIES; attempt += 1) {
+    const existingPair = await deps.repository.findBorderPairById(completion.pairId);
+    if (!existingPair) return 'done';
+    const freshCity = (await deps.repository.findCityById(city.id)) ?? city;
+    const neighborCityId = completion.side === 'a' ? existingPair.city_b : existingPair.city_a;
+    const txInput = buildCompleteFrozenPortTx({
+      existingPair,
+      kind: completion.kind,
+      side: completion.side,
+      city: freshCity,
+      neighborCityId,
+      expectedSyncSeq,
+      nowMs,
+    });
+    if (!txInput) return 'done';
+    const res = await deps.repository.applyBorderPairMutationTx(txInput);
+    if (res.status === 'stale') return 'stale';
+    if (res.status === 'committed') return 'done';
+  }
+  return 'exhausted';
+}
+
+async function applyPlannedPortCompletions(params: {
+  deps: PostCommitDeps;
+  city: CityDoc;
+  expectedSyncSeq: number;
+  completions: readonly PlannedPortCompletion[];
+  nowMs: number;
+}): Promise<{ stale: boolean; completed: boolean }> {
+  let completed = true;
+  for (const completion of params.completions) {
+    const outcome = await applyPortCompletionWithRetry({
+      deps: params.deps,
+      city: params.city,
+      expectedSyncSeq: params.expectedSyncSeq,
+      completion,
+      nowMs: params.nowMs,
+    });
+    if (outcome === 'stale') return { stale: true, completed: false };
+    if (outcome === 'exhausted') completed = false;
+  }
+  return { stale: false, completed };
+}
+
+async function isCityStillAtStampedSeq(
+  repository: CityRepository,
+  cityId: string,
+  expectedSyncSeq: number,
+): Promise<boolean> {
+  const latest = await repository.findCityById(cityId);
+  return latest !== null && latest.status === 'active' && latest.sync_seq === expectedSyncSeq;
+}
+
+/**
+ * 第 2 步 / enter / session.resume 触发的盖章后中断补做（不改 postCommitDone 标记）。
+ * 返回是否发现存在未完成的盖章后写入（hadPendingPostCommit）。
+ */
+export async function recoverPendingPostCommit(
+  deps: PostCommitDeps,
+  city: CityDoc,
+): Promise<boolean> {
+  const lastResult = city.last_batch_result;
+  if (!lastResult || lastResult.postCommitDone) {
+    return false;
+  }
+  const expectedSyncSeq = lastResult.syncSeq;
+  const nowMs = deps.now();
+
+  if (lastResult.offlineClaimDraft) {
+    const claimRes = await deps.trade.createOfflineClaimWithCredit(
+      lastResult.offlineClaimDraft,
+      nowMs,
+      { expectedSyncSeq },
+    );
+    if (claimRes.status === 'stale') return true;
+  }
+
+  if (lastResult.cityEndReason) {
+    if (!(await isCityStillAtStampedSeq(deps.repository, city.id, expectedSyncSeq))) {
+      return true;
+    }
+    await deps.ops.enqueueCityEndJob(city.id, lastResult.cityEndReason);
+  }
+
+  const acceptedOps = lastResult.immediateOps.filter((op) => op.status === 'accepted');
+  if (acceptedOps.length > 0) {
+    const verifiedState = await loadVerifiedStateOrEmpty(deps.verifiedStorage, city);
+    const neighborSlotCache = new Map<string, SlotDoc | null>();
+    for (const op of acceptedOps) {
+      const outcome = await applySingleImmediateOp({
+        deps,
+        city,
+        expectedSyncSeq,
+        op,
+        verifiedState,
+        neighborSlotCache,
+        nowMs,
+      });
+      if (outcome.stale) return true;
+    }
+  }
+  return true;
+}
+
+async function runPostCommitCreditsAndAds(
+  deps: PostCommitDeps,
+  input: ExecutePostCommitInput,
+): Promise<{ adResults: ExecutedAdResult[]; stale: boolean }> {
+  const { city, stampedSeq, lastBatchResult, serverNow } = input;
+  const cityGuard = { expectedSyncSeq: stampedSeq };
+  const adResults: ExecutedAdResult[] = [];
+
+  if (lastBatchResult.offlineClaimDraft) {
+    const claimRes = await deps.trade.createOfflineClaimWithCredit(
+      lastBatchResult.offlineClaimDraft,
+      serverNow,
+      cityGuard,
+    );
+    if (claimRes.status === 'stale') return { adResults, stale: true };
+  }
+
+  if (input.plannedTollTransfer) {
+    const tollRes = await deps.trade.transferTollToCredit({
+      cityId: city.id,
+      amount: input.plannedTollTransfer.amount,
+      tollUpto: input.plannedTollTransfer.tollUpto,
+      gameDate: lastBatchResult.gameDate,
+      nowMs: serverNow,
+      cityGuard,
+    });
+    if (tollRes.status === 'stale') return { adResults, stale: true };
+  }
+
+  if (input.hasVerifiedAdGrants) {
+    const adOutcome = await deps.trade.executeConfirmedAdGrants({
+      playerId: city.player_id,
+      cityId: city.id,
+      level: city.level,
+      gameDate: lastBatchResult.gameDate,
+      nowMs: serverNow,
+      cityGuard,
+    });
+    adResults.push(...adOutcome.results);
+    if (adOutcome.aborted) return { adResults, stale: true };
+  }
+  return { adResults, stale: false };
+}
+
+async function applyImmediateOpsStage(
+  deps: PostCommitDeps,
+  input: ExecutePostCommitInput,
+  finalImmediateOps: LastBatchImmediateOpRecord[],
+): Promise<{ stale: boolean; completed: boolean }> {
+  const neighborSlotCache = new Map<string, SlotDoc | null>();
+  let completed = true;
+  for (let i = 0; i < finalImmediateOps.length; i += 1) {
+    const op = finalImmediateOps[i];
+    if (op?.status !== 'accepted') continue;
+    const outcome = await applySingleImmediateOp({
+      deps,
+      city: input.city,
+      expectedSyncSeq: input.stampedSeq,
+      op,
+      verifiedState: input.verifiedState,
+      ourSlot: input.ourSlot,
+      neighborSlotCache,
+      nowMs: input.serverNow,
+    });
+    finalImmediateOps[i] = outcome.op;
+    if (outcome.stale) return { stale: true, completed: false };
+    if (!outcome.completed) completed = false;
+  }
+  return { stale: false, completed };
+}
+
+async function applyCityEndAndSummaryStage(
+  deps: PostCommitDeps,
+  input: ExecutePostCommitInput,
+): Promise<boolean> {
+  const { city, stampedSeq, lastBatchResult } = input;
+  if (lastBatchResult.cityEndReason) {
+    if (!(await isCityStillAtStampedSeq(deps.repository, city.id, stampedSeq))) {
+      return true;
+    }
+    await deps.ops.enqueueCityEndJob(city.id, lastBatchResult.cityEndReason);
+  }
+  if (input.plannedSummary) {
+    const sumRes = await deps.repository.upsertCitySummaryConditional(
+      input.plannedSummary,
+      stampedSeq,
+    );
+    if (sumRes === 'stale') return true;
+  }
+  return false;
+}
+
+async function runPostCommitBordersAndSummary(
+  deps: PostCommitDeps,
+  input: ExecutePostCommitInput,
+  finalImmediateOps: LastBatchImmediateOpRecord[],
+): Promise<{ stale: boolean; completed: boolean }> {
+  const opsStage = await applyImmediateOpsStage(deps, input, finalImmediateOps);
+  if (opsStage.stale) return { stale: true, completed: false };
+
+  const clearStage = await clearReportedCancelledConstructions({
+    deps,
+    city: input.city,
+    expectedSyncSeq: input.stampedSeq,
+    cancelledIds: input.clearCancelledConstructionIds,
+  });
+  if (clearStage.stale) return { stale: true, completed: false };
+
+  const completions = input.plannedPortCompletions ?? [];
+  const compStage =
+    completions.length > 0
+      ? await applyPlannedPortCompletions({
+          deps,
+          city: input.city,
+          expectedSyncSeq: input.stampedSeq,
+          completions,
+          nowMs: input.serverNow,
+        })
+      : { stale: false, completed: true };
+  if (compStage.stale) return { stale: true, completed: false };
+
+  const endOrSummaryStale = await applyCityEndAndSummaryStage(deps, input);
+  if (endOrSummaryStale) return { stale: true, completed: false };
+
+  return {
+    stale: false,
+    completed: opsStage.completed && clearStage.completed && compStage.completed,
+  };
+}
+
+/**
+ * 第 13 步：盖章成功后依次执行外部集合写入；每个事务开头严格校验 city 仍在用且 sync_seq 未变。
+ */
+export async function executePostCommitWrites(
+  deps: PostCommitDeps,
+  input: ExecutePostCommitInput,
+): Promise<ExecutePostCommitOutcome> {
+  const finalImmediateOps = input.lastBatchResult.immediateOps.map((op) => ({ ...op }));
+  if (input.lastBatchResult.postCommitDone) {
+    return { adResults: [], finalImmediateOps, abortedByStale: false };
+  }
+
+  const creditStage = await runPostCommitCreditsAndAds(deps, input);
+  if (creditStage.stale) {
+    return { adResults: creditStage.adResults, finalImmediateOps, abortedByStale: true };
+  }
+
+  const borderStage = await runPostCommitBordersAndSummary(deps, input, finalImmediateOps);
+  if (borderStage.stale) {
+    return { adResults: creditStage.adResults, finalImmediateOps, abortedByStale: true };
+  }
+
+  if (borderStage.completed) {
+    await deps.repository.markLastBatchPostCommitDone(input.city.id, input.stampedSeq);
+  }
+  return { adResults: creditStage.adResults, finalImmediateOps, abortedByStale: false };
+}

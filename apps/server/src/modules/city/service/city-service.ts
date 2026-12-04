@@ -4,16 +4,22 @@ import {
   validateCityName,
   type ActiveCityBootstrap,
   type CityCreateResult,
+  type CitySyncRequest,
+  type CitySyncResult,
   type EndedCitySummary,
+  type MaintenanceStatus,
   type NameStatus,
   type SessionResumeResult,
 } from '@city-link/protocol';
 import type { IdentityService, PlayerDoc } from '../../identity';
 import type { OpsService } from '../../ops';
 import { AppError, makeOrderedPairId, type IdGenerator } from '../../shared';
+import { toPendingCredit, type TradeService } from '../../trade';
 import type { NeighborCityInfo, WorldService } from '../../world';
-import type { CityDoc, CityRepository } from '../repository/city-repository';
+import type { CityDoc, CityRepository, VerifiedDataStorage } from '../repository/city-repository';
 import { buildActiveCityBootstrap, buildCreateCityTxInput } from './city-bootstrap';
+import { executeSyncCity } from './city-sync';
+import { clearPendingFlagOnEndedCity, recoverPendingPostCommit } from './city-sync-postcommit';
 
 export interface CreateCityInput {
   player: PlayerDoc;
@@ -29,6 +35,13 @@ export interface ResumeSessionInput {
   forceTakeover: boolean;
 }
 
+export interface SyncCityActionInput {
+  player: PlayerDoc;
+  request: CitySyncRequest;
+  syncIntervalSec?: number;
+  maintenance?: MaintenanceStatus;
+}
+
 export type EnterCityOutcome =
   | { kind: 'none' }
   | { kind: 'active_city'; sessionId: string; city: ActiveCityBootstrap }
@@ -36,17 +49,23 @@ export type EnterCityOutcome =
 
 export interface CityServiceDependencies {
   repository: CityRepository;
+  verifiedStorage: VerifiedDataStorage;
   identity: IdentityService;
   world: WorldService;
   ops: OpsService;
+  trade: TradeService;
   generateId: IdGenerator;
   now: () => number;
+  conflictRetryDelayMs?: number;
 }
 
 export interface CityService {
   createCity(input: CreateCityInput): Promise<CityCreateResult>;
   enterCityBootstrap(player: PlayerDoc): Promise<EnterCityOutcome>;
   resumeSession(input: ResumeSessionInput): Promise<SessionResumeResult>;
+  syncCity(input: SyncCityActionInput): Promise<CitySyncResult>;
+  assertCityOwnership(player: PlayerDoc, cityId: string): Promise<CityDoc>;
+  beginCityEnd(cityId: string, reason: string): Promise<boolean>;
   markEndedCitiesSeen(playerId: string): Promise<void>;
   runCityMoveIn(cityId: string): Promise<void>;
   getNeighborCitySummaries(
@@ -74,30 +93,43 @@ function toEndedCitySummary(city: CityDoc): EndedCitySummary {
 }
 
 async function loadBootstrapForCity(
-  repository: CityRepository,
-  world: WorldService,
+  deps: Pick<CityServiceDependencies, 'world' | 'trade'>,
   city: CityDoc,
 ): Promise<ActiveCityBootstrap> {
-  const [slotCtx, pendingCredits] = await Promise.all([
-    world.getSlotContext(city.slot_id),
-    repository.listPendingCredits(city.id, city.credits_applied),
+  const [slotCtx, creditPage] = await Promise.all([
+    deps.world.getSlotContext(city.slot_id),
+    deps.trade.listCredits(city.id, city.credits_applied),
   ]);
   if (!slotCtx) {
     throw new Error(`城市 ${city.id} 绑定的位置 ${city.slot_id} 不存在`);
   }
-  return buildActiveCityBootstrap(city, slotCtx, pendingCredits);
+  return buildActiveCityBootstrap(city, slotCtx, creditPage.credits);
 }
 
-async function issueSessionAndLoadBootstrap(
+type TakeoverCityOutcome =
+  | { ok: true; nowMs: number; sessionId: string; city: CityDoc }
+  | { ok: false; endedCity: CityDoc | null };
+
+/**
+ * 原子校验 status='active' 并写入新 session_id（彻底阻断旧设备再盖新章），
+ * 若城市仍在用则基于写入后的最新 CityDoc 执行中断补做；若已结束则清理未完标记。
+ */
+async function takeoverAndRecoverActiveCity(
   deps: CityServiceDependencies,
-  city: CityDoc,
-): Promise<{ nowMs: number; sessionId: string; city: ActiveCityBootstrap }> {
+  cityId: string,
+): Promise<TakeoverCityOutcome> {
   const nowMs = deps.now();
   const sessionId = deps.generateId();
-  await deps.repository.updateCitySession(city.id, sessionId, nowMs);
-  const refreshed: CityDoc = { ...city, session_id: sessionId, session_at: nowMs };
-  const bootstrap = await loadBootstrapForCity(deps.repository, deps.world, refreshed);
-  return { nowMs, sessionId, city: bootstrap };
+  const activeCity = await deps.repository.updateCitySessionIfActive(cityId, sessionId, nowMs);
+  if (!activeCity) {
+    const endedCity = await deps.repository.findCityById(cityId);
+    if (endedCity) {
+      await clearPendingFlagOnEndedCity(deps.repository, endedCity);
+    }
+    return { ok: false, endedCity };
+  }
+  await recoverPendingPostCommit(deps, activeCity);
+  return { ok: true, nowMs, sessionId, city: activeCity };
 }
 
 async function ensureMoveInEnqueuedIfFresh(ops: OpsService, city: CityDoc): Promise<void> {
@@ -123,22 +155,22 @@ async function enterExistingPlayerCity(
   if (!player.city_id) {
     throw new AppError('SYNC_CONFLICT', '城市状态已变化，请重试');
   }
-  const existing = await deps.repository.findCityById(player.city_id);
-  if (!existing) {
-    throw new AppError('NOT_FOUND', '城市不存在');
-  }
-  if (existing.status !== 'active') {
+  const taken = await takeoverAndRecoverActiveCity(deps, player.city_id);
+  if (!taken.ok) {
+    if (!taken.endedCity) {
+      throw new AppError('NOT_FOUND', '城市不存在');
+    }
     throw new AppError('CITY_ENDED', '城市已结束');
   }
-  await ensureMoveInEnqueuedIfFresh(deps.ops, existing);
-  const issued = await issueSessionAndLoadBootstrap(deps, existing);
+  await ensureMoveInEnqueuedIfFresh(deps.ops, taken.city);
+  const bootstrap = await loadBootstrapForCity(deps, taken.city);
 
   return {
-    serverTime: issued.nowMs,
-    sessionId: issued.sessionId,
+    serverTime: taken.nowMs,
+    sessionId: taken.sessionId,
     alreadyCreated: true,
-    usedDefaultName: existing.name_status === 'default',
-    city: issued.city,
+    usedDefaultName: taken.city.name_status === 'default',
+    city: bootstrap,
   };
 }
 
@@ -254,7 +286,9 @@ async function executeCreateCity(
     cityId: txInput.city.id,
     nowMs,
   });
-  const bootstrap = buildActiveCityBootstrap(txInput.city, slotCtx, [txInput.openingCredit]);
+  const bootstrap = buildActiveCityBootstrap(txInput.city, slotCtx, [
+    toPendingCredit(txInput.openingCredit),
+  ]);
   return {
     serverTime: nowMs,
     sessionId,
@@ -283,14 +317,14 @@ async function executeEnterCityBootstrap(
   player: PlayerDoc,
 ): Promise<EnterCityOutcome> {
   if (player.city_id) {
-    const city = await deps.repository.findCityById(player.city_id);
-    if (city) {
-      if (city.status !== 'active') {
-        return { kind: 'city_ended', endedCity: toEndedCitySummary(city) };
-      }
-      await ensureMoveInEnqueuedIfFresh(deps.ops, city);
-      const issued = await issueSessionAndLoadBootstrap(deps, city);
-      return { kind: 'active_city', sessionId: issued.sessionId, city: issued.city };
+    const taken = await takeoverAndRecoverActiveCity(deps, player.city_id);
+    if (taken.ok) {
+      await ensureMoveInEnqueuedIfFresh(deps.ops, taken.city);
+      const bootstrap = await loadBootstrapForCity(deps, taken.city);
+      return { kind: 'active_city', sessionId: taken.sessionId, city: bootstrap };
+    }
+    if (taken.endedCity) {
+      return { kind: 'city_ended', endedCity: toEndedCitySummary(taken.endedCity) };
     }
   }
 
@@ -312,20 +346,38 @@ async function executeResumeSession(
     throw new AppError('NOT_FOUND', '城市不存在');
   }
   if (city.status !== 'active') {
+    await clearPendingFlagOnEndedCity(deps.repository, city);
     throw new AppError('CITY_ENDED', '城市已结束');
   }
+
+  const [syncIntervalSec, maintenance] = await Promise.all([
+    deps.ops.getSyncIntervalSec(),
+    deps.ops.getMaintenanceStatus(),
+  ]);
 
   if (!forceTakeover) {
     if (!sessionId || city.session_id !== sessionId) {
       throw new AppError('SESSION_EXPIRED', '在另一台设备上打开了');
     }
+    await recoverPendingPostCommit(deps, city);
     const nowMs = deps.now();
     await deps.repository.updateCitySessionAt(city.id, nowMs);
-    return { serverTime: nowMs, sessionId: city.session_id };
+    return { serverTime: nowMs, sessionId: city.session_id, syncIntervalSec, maintenance };
   }
 
-  const issued = await issueSessionAndLoadBootstrap(deps, city);
-  return { serverTime: issued.nowMs, sessionId: issued.sessionId, city: issued.city };
+  // 换设备接管：先原子校验 status='active' 并写入新 session_id（不递增 sync_seq），再补做与构造引导。
+  const taken = await takeoverAndRecoverActiveCity(deps, city.id);
+  if (!taken.ok) {
+    throw new AppError('CITY_ENDED', '城市已结束');
+  }
+  const bootstrap = await loadBootstrapForCity(deps, taken.city);
+  return {
+    serverTime: taken.nowMs,
+    sessionId: taken.sessionId,
+    city: bootstrap,
+    syncIntervalSec,
+    maintenance,
+  };
 }
 
 async function executeCityMoveIn(deps: CityServiceDependencies, cityId: string): Promise<void> {
@@ -382,46 +434,85 @@ async function executeCityMoveIn(deps: CityServiceDependencies, cityId: string):
   });
 }
 
-/** 城市模块服务：7 文档开新城事务、登录城市启动、双设备会话核验与接管、入住异步任务。 */
+async function loadNeighborCitySummaries(
+  deps: CityServiceDependencies,
+  cityIds: readonly string[],
+): Promise<ReadonlyMap<string, NeighborCityInfo>> {
+  if (cityIds.length === 0) return new Map();
+  const cities = await deps.repository.findCitiesByIds(cityIds);
+  const uniquePlayerIds = Array.from(new Set(cities.map((c) => c.player_id)));
+  const players = await Promise.all(
+    uniquePlayerIds.map((playerId) => deps.identity.findPlayerById(playerId)),
+  );
+  const playerMap = new Map<string, PlayerDoc>();
+  for (const player of players) {
+    if (player) playerMap.set(player.id, player);
+  }
+  const result = new Map<string, NeighborCityInfo>();
+  for (const city of cities) {
+    const player = playerMap.get(city.player_id);
+    result.set(city.id, { name: city.name, avatarId: player?.avatar_id ?? 1 });
+  }
+  return result;
+}
+
+async function resolveLatestHistoryCityName(
+  repository: CityRepository,
+  playerId: string,
+): Promise<string | null> {
+  const cities = await repository.listCitiesByPlayer(playerId);
+  const latest = cities
+    .filter((c) => c.status !== 'active')
+    .sort((a, b) => (b.ended_at ?? b.created_at) - (a.ended_at ?? a.created_at))[0];
+  if (!latest || latest.name_status === 'default') return null;
+  return latest.name;
+}
+
+/** 城市模块服务：开新城、盖章同步与中断补做、双设备会话接管、城市结束与入住任务。 */
 export function createCityService(deps: CityServiceDependencies): CityService {
   return {
     createCity: (input) => executeCreateCity(deps, input),
     enterCityBootstrap: (player) => executeEnterCityBootstrap(deps, player),
     resumeSession: (input) => executeResumeSession(deps, input),
+
+    async syncCity(input) {
+      const [syncIntervalSec, maintenance] = await Promise.all([
+        input.syncIntervalSec !== undefined
+          ? Promise.resolve(input.syncIntervalSec)
+          : deps.ops.getSyncIntervalSec(),
+        input.maintenance !== undefined
+          ? Promise.resolve(input.maintenance)
+          : deps.ops.getMaintenanceStatus(),
+      ]);
+      return executeSyncCity(deps, {
+        player: input.player,
+        request: input.request,
+        syncIntervalSec,
+        maintenance,
+      });
+    },
+
+    async assertCityOwnership(player, cityId) {
+      if (player.status !== 'active') {
+        throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
+      }
+      const city = await deps.repository.findCityById(cityId);
+      if (city?.player_id !== player.id) {
+        throw new AppError('NOT_FOUND', '城市不存在');
+      }
+      if (city.status !== 'active') {
+        throw new AppError('CITY_ENDED', '城市已结束');
+      }
+      return city;
+    },
+
+    beginCityEnd: (cityId, reason) =>
+      deps.repository.beginCityEndTransaction(cityId, reason, deps.now()),
     markEndedCitiesSeen: (playerId) =>
       deps.repository.markHistoryCitiesEndSeen(playerId, deps.now()),
     runCityMoveIn: (cityId) => executeCityMoveIn(deps, cityId),
-
-    async getNeighborCitySummaries(cityIds) {
-      if (cityIds.length === 0) return new Map();
-      const cities = await deps.repository.findCitiesByIds(cityIds);
-      const uniquePlayerIds = Array.from(new Set(cities.map((c) => c.player_id)));
-      const players = await Promise.all(
-        uniquePlayerIds.map((playerId) => deps.identity.findPlayerById(playerId)),
-      );
-      const playerMap = new Map<string, PlayerDoc>();
-      for (const player of players) {
-        if (player) playerMap.set(player.id, player);
-      }
-
-      const result = new Map<string, NeighborCityInfo>();
-      for (const city of cities) {
-        const player = playerMap.get(city.player_id);
-        result.set(city.id, {
-          name: city.name,
-          avatarId: player?.avatar_id ?? 1,
-        });
-      }
-      return result;
-    },
-
-    async findLatestHistoryCityName(playerId) {
-      const cities = await deps.repository.listCitiesByPlayer(playerId);
-      const latest = cities
-        .filter((c) => c.status !== 'active')
-        .sort((a, b) => (b.ended_at ?? b.created_at) - (a.ended_at ?? a.created_at))[0];
-      if (!latest || latest.name_status === 'default') return null;
-      return latest.name;
-    },
+    getNeighborCitySummaries: (cityIds) => loadNeighborCitySummaries(deps, cityIds),
+    findLatestHistoryCityName: (playerId) =>
+      resolveLatestHistoryCityName(deps.repository, playerId),
   };
 }

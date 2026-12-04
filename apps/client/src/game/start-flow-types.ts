@@ -11,6 +11,10 @@ import {
 } from '@city-link/protocol';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { GameClientError } from '../net/game-client';
+import type { ConnectionStatus, UpdatePromptMode, UpdateReason } from './sync-controller';
+
+export type { ConnectionStatus, UpdatePromptMode, UpdateReason };
+export type UpdateOverlayMode = UpdatePromptMode;
 
 export const DAY_MS = 86_400_000;
 export const PRIVACY_VERSION_STORAGE_KEY = 'city-link:privacy-version';
@@ -42,6 +46,7 @@ export type LoadingReason =
   | 'connecting'
   | 'restoring'
   | 'offline_no_save'
+  | 'maintenance'
   | 'world_preparing'
   | 'privacy_declined'
   | 'client_outdated'
@@ -53,7 +58,13 @@ export type LoadingReason =
 export type PrivacyDocumentKind = 'privacy' | 'terms';
 export type TerrainLoadStatus = 'loading' | 'ready' | 'error';
 
-export interface LoadingScreenState {
+/** 全局 N2 版本更新浮层状态（兼容小卡 optional / 协议或配置不兼容整屏 required）。 */
+export interface UpdateOverlayFields {
+  readonly updateOverlay?: UpdateOverlayMode;
+  readonly updateReason?: UpdateReason;
+}
+
+export interface LoadingScreenState extends UpdateOverlayFields {
   readonly screen: 'loading';
   readonly progress: number;
   readonly reason: LoadingReason;
@@ -61,9 +72,10 @@ export interface LoadingScreenState {
   readonly actionLabel: string | null;
   readonly canRetry: boolean;
   readonly canReopenPrivacy: boolean;
+  readonly maintenanceUntil?: string;
 }
 
-export interface PrivacyScreenState {
+export interface PrivacyScreenState extends UpdateOverlayFields {
   readonly screen: 'privacy';
   readonly requiredVersion: number;
   readonly submitting: boolean;
@@ -71,7 +83,7 @@ export interface PrivacyScreenState {
   readonly activeDocument: PrivacyDocumentKind | null;
 }
 
-export interface PreviewScreenState {
+export interface PreviewScreenState extends UpdateOverlayFields {
   readonly screen: 'preview';
   readonly current: SlotPreviewItem;
   readonly recentOffers: readonly RecentOfferSummary[];
@@ -88,7 +100,7 @@ export interface PreviewScreenState {
   readonly serverTimeOffsetMs: number;
 }
 
-export interface NamingScreenState {
+export interface NamingScreenState extends UpdateOverlayFields {
   readonly screen: 'naming';
   readonly slotId: string;
   readonly regionName: string;
@@ -102,7 +114,7 @@ export interface NamingScreenState {
   readonly errorText: string | null;
 }
 
-export interface CityScreenState {
+export interface CityScreenState extends UpdateOverlayFields {
   readonly screen: 'city';
   readonly city: ActiveCityBootstrap;
   readonly sessionId: string | null;
@@ -110,13 +122,19 @@ export interface CityScreenState {
   readonly terrain: TerrainData | null;
   readonly terrainError: string | null;
   readonly money: number;
+  readonly displayMoney?: number;
+  readonly logicalMoney?: number;
   readonly usedDefaultName: boolean;
   readonly offline: boolean;
+  readonly connectionStatus?: ConnectionStatus;
+  readonly maintenanceUntil?: string;
+  readonly pendingBatchCount?: number;
+  readonly isSyncing?: boolean;
   readonly serverTimeOffsetMs: number;
   readonly protectionDaysLeft: number;
 }
 
-export interface SessionConflictScreenState {
+export interface SessionConflictScreenState extends UpdateOverlayFields {
   readonly screen: 'session_conflict';
   readonly cityId: string;
   readonly cityName: string;
@@ -124,7 +142,7 @@ export interface SessionConflictScreenState {
   readonly errorText: string | null;
 }
 
-export interface CityEndedScreenState {
+export interface CityEndedScreenState extends UpdateOverlayFields {
   readonly screen: 'city_ended';
   readonly endedCity: EndedCitySummary;
   readonly loadingNewCity: boolean;
@@ -161,25 +179,40 @@ export function computeHoldRemainingSec(heldUntil: number, serverNow: number): n
   return Math.max(0, Math.ceil((heldUntil - serverNow) / 1_000));
 }
 
+const RETRYABLE_LOADING_REASONS = new Set<LoadingReason>([
+  'offline_no_save',
+  'maintenance',
+  'world_preparing',
+  'new_player_paused',
+  'error',
+]);
+
 /** 构造加载页状态。 */
 export function makeLoadingState(
   reason: LoadingReason,
   progress: number,
   message: string,
   actionLabel: string | null = null,
+  extras?: {
+    maintenanceUntil?: string;
+    updateOverlay?: UpdateOverlayMode;
+    updateReason?: UpdateReason;
+  },
 ): LoadingScreenState {
-  return {
+  const base: LoadingScreenState = {
     screen: 'loading',
     progress,
     reason,
     message,
     actionLabel,
-    canRetry:
-      reason === 'offline_no_save' ||
-      reason === 'world_preparing' ||
-      reason === 'new_player_paused' ||
-      reason === 'error',
+    canRetry: RETRYABLE_LOADING_REASONS.has(reason),
     canReopenPrivacy: reason === 'privacy_declined',
+    updateOverlay: extras?.updateOverlay ?? 'none',
+  };
+  return {
+    ...base,
+    ...(extras?.maintenanceUntil ? { maintenanceUntil: extras.maintenanceUntil } : {}),
+    ...(extras?.updateReason ? { updateReason: extras.updateReason } : {}),
   };
 }
 
@@ -263,18 +296,37 @@ export function clearLocalCityCache(storage: StartFlowStorage): void {
   storage.remove(LOCAL_CITY_STORAGE_KEY);
 }
 
+/** 格式化 N3 服务器维护提示文案。 */
+export function formatMaintenanceMessage(maintenanceUntil?: string): string {
+  return maintenanceUntil ? `维护中，预计 ${maintenanceUntil} 结束` : '服务器维护中，请稍候';
+}
+
 /** 将请求错误映射为 L1 加载页展示态。 */
 export function mapErrorToLoadingState(error: GameClientError): LoadingScreenState {
   if (error.kind === 'network' || error.kind === 'timeout') {
     return makeLoadingState('offline_no_save', 0, '连不上服务器，需要联网才能生成城市', '重试');
   }
   switch (error.code) {
+    case 'MAINTENANCE':
+      return makeLoadingState(
+        'maintenance',
+        0,
+        formatMaintenanceMessage(error.maintenanceUntil),
+        '重试',
+        { maintenanceUntil: error.maintenanceUntil },
+      );
     case 'WORLD_PREPARING':
       return makeLoadingState('world_preparing', 0, '新地区正在规划中，请稍后重试', '重试');
     case 'CLIENT_OUTDATED':
-      return makeLoadingState('client_outdated', 0, '版本过旧，请重启更新后再进入');
+      return makeLoadingState('client_outdated', 0, '版本过旧，请重启更新后再进入', null, {
+        updateOverlay: 'required',
+        updateReason: 'client_outdated',
+      });
     case 'CONFIG_OUTDATED':
-      return makeLoadingState('config_outdated', 0, '游戏配置已更新，请重启后再进入');
+      return makeLoadingState('config_outdated', 0, '游戏配置已更新，请重启后再进入', null, {
+        updateOverlay: 'required',
+        updateReason: 'config_outdated',
+      });
     case 'NEW_PLAYER_PAUSED':
       return makeLoadingState('new_player_paused', 0, '新玩家暂缓进入，请稍后再试', '重试');
     case 'ACCOUNT_RESTRICTED':

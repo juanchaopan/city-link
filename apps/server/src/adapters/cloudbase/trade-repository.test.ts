@@ -1,0 +1,285 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+interface MockCloudState {
+  tables: Map<string, Map<string, Record<string, unknown>>>;
+  files: Map<string, Buffer>;
+  inboxUpdateCount: number;
+  lastOrderBy: { field: string; order: string } | null;
+}
+
+const mockCloud: MockCloudState = vi.hoisted(() => ({
+  tables: new Map(),
+  files: new Map(),
+  inboxUpdateCount: 0,
+  lastOrderBy: null,
+}));
+
+function getTable(name: string): Map<string, Record<string, unknown>> {
+  let table = mockCloud.tables.get(name);
+  if (!table) {
+    table = new Map();
+    mockCloud.tables.set(name, table);
+  }
+  return table;
+}
+
+function matchWhere(doc: Record<string, unknown>, cond: Record<string, unknown>): boolean {
+  for (const [k, v] of Object.entries(cond)) {
+    if (typeof v === 'object' && v !== null && '$gt' in v) {
+      if (typeof doc[k] !== 'number' || doc[k] <= (v as { $gt: number }).$gt) return false;
+      continue;
+    }
+    if (doc[k] !== v) return false;
+  }
+  return true;
+}
+
+vi.mock('wx-server-sdk', () => ({
+  default: {
+    DYNAMIC_CURRENT_ENV: 'current',
+    init: vi.fn(),
+    uploadFile: ({ cloudPath, fileContent }: { cloudPath: string; fileContent: Buffer }) => {
+      const fileID = `cloud://env/${cloudPath}`;
+      mockCloud.files.set(fileID, Buffer.from(fileContent));
+      return Promise.resolve({ fileID });
+    },
+    downloadFile: ({ fileID }: { fileID: string }) => {
+      const content = mockCloud.files.get(fileID);
+      if (!content) return Promise.reject(new Error('FILE_NOT_FOUND'));
+      return Promise.resolve({ fileContent: Buffer.from(content) });
+    },
+    deleteFile: ({ fileList }: { fileList: string[] }) => {
+      for (const fileID of fileList) mockCloud.files.delete(fileID);
+      return Promise.resolve({ fileList });
+    },
+    database: () => ({
+      command: {
+        gt: (v: unknown) => ({ $gt: v }),
+        in: (v: readonly unknown[]) => ({ $in: v }),
+        inc: (delta: number) => ({ $inc: delta }),
+      },
+      collection: (name: string) => ({
+        where: (cond: Record<string, unknown>) => {
+          let orderField = 'seq';
+          let orderDir: 'asc' | 'desc' = 'asc';
+          let limitCount = 1000;
+          const query = {
+            orderBy: (field: string, order: 'asc' | 'desc') => {
+              orderField = field;
+              orderDir = order;
+              mockCloud.lastOrderBy = { field, order };
+              return query;
+            },
+            limit: (max: number) => {
+              limitCount = max;
+              return query;
+            },
+            get: () => {
+              const data = Array.from(getTable(name).values())
+                .filter((d) => matchWhere(d, cond))
+                .sort((a, b) => {
+                  const diff = Number(a[orderField] ?? 0) - Number(b[orderField] ?? 0);
+                  return orderDir === 'desc' ? -diff : diff;
+                })
+                .slice(0, limitCount)
+                .map((d) => ({ ...d }));
+              return Promise.resolve({ data });
+            },
+          };
+          return query;
+        },
+        doc: (id: string) => ({
+          get: () => {
+            const doc = getTable(name).get(id);
+            if (!doc) return Promise.reject(new Error('document does not exist'));
+            return Promise.resolve({ data: { ...doc } });
+          },
+        }),
+      }),
+      runTransaction: async <T>(run: (tx: unknown) => Promise<T>): Promise<T> =>
+        run({
+          collection: (name: string) => ({
+            doc: (id: string) => ({
+              get: () => {
+                const doc = getTable(name).get(id);
+                if (!doc) return Promise.reject(new Error('document does not exist'));
+                return Promise.resolve({ data: { ...doc } });
+              },
+              update: ({ data }: { data: Record<string, unknown> }) => {
+                if (name === 'city_inbox') {
+                  mockCloud.inboxUpdateCount += 1;
+                }
+                const doc = getTable(name).get(id);
+                if (doc) Object.assign(doc, data);
+                return Promise.resolve({ stats: { updated: doc ? 1 : 0 } });
+              },
+            }),
+            add: ({ data }: { data: Record<string, unknown> }) => {
+              const id = String(data._id);
+              if (getTable(name).has(id)) {
+                return Promise.reject(new Error('DOCUMENT_ID_EXIST'));
+              }
+              getTable(name).set(id, { ...data });
+              return Promise.resolve({ _id: id });
+            },
+          }),
+        }),
+    }),
+  },
+}));
+
+import { createCloudbaseTradeRepository } from './trade-repository';
+import { createCloudbaseVerifiedStorage } from './verified-storage';
+
+describe('云开发 trade 仓储与已核数据云存储', () => {
+  beforeEach(() => {
+    mockCloud.tables.clear();
+    mockCloud.files.clear();
+    mockCloud.inboxUpdateCount = 0;
+    mockCloud.lastOrderBy = null;
+  });
+
+  it('云开发入账保证防重且 seq 连续，过路费仅首次入账成功时扣减 toll_pending，受 cityGuard 保护', async () => {
+    const repo = createCloudbaseTradeRepository();
+    getTable('city').set('p1_1', { _id: 'p1_1', status: 'active', sync_seq: 1 });
+    getTable('credit_counter').set('p1_1', { _id: 'p1_1', city_id: 'p1_1', next_seq: 2 });
+    getTable('city_inbox').set('p1_1', {
+      _id: 'p1_1',
+      city_id: 'p1_1',
+      credit_seq: 1,
+      toll_pending: 4_000,
+      toll_upto: 5,
+      toll_credited_at: 0,
+    });
+
+    // 1. 正常防重入账
+    const g1 = await repo.grantCreditIdempotent({
+      cityId: 'p1_1',
+      source: 'ad_money',
+      sourceId: 'ad-1',
+      amount: 1_200_000,
+      gameDate: 1,
+      nowMs: 1_000,
+    });
+    expect(g1).toMatchObject({ status: 'created', credit: { seq: 2 } });
+
+    const g1Dup = await repo.grantCreditIdempotent({
+      cityId: 'p1_1',
+      source: 'ad_money',
+      sourceId: 'ad-1',
+      amount: 1_200_000,
+      gameDate: 1,
+      nowMs: 1_000,
+    });
+    expect(g1Dup).toMatchObject({ status: 'existing', credit: { seq: 2 } });
+    expect(getTable('credit_counter').get('p1_1')?.next_seq).toBe(3);
+
+    // 2. 过路费入账写成了才扣 toll_pending（且单事务仅更新一次 city_inbox），重复执行不扣
+    mockCloud.inboxUpdateCount = 0;
+    const t1 = await repo.transferTollToCredit({
+      cityId: 'p1_1',
+      amount: 4_000,
+      tollUpto: 5,
+      gameDate: 5,
+      nowMs: 2_000,
+      cityGuard: { expectedSyncSeq: 1 },
+    });
+    expect(t1).toMatchObject({ status: 'created', credit: { seq: 3, amount: 4_000 } });
+    expect(mockCloud.inboxUpdateCount).toBe(1);
+    expect(getTable('city_inbox').get('p1_1')?.toll_pending).toBe(0);
+
+    const inbox = getTable('city_inbox').get('p1_1');
+    if (inbox) inbox.toll_pending = 2_500;
+    const t1Dup = await repo.transferTollToCredit({
+      cityId: 'p1_1',
+      amount: 4_000,
+      tollUpto: 5,
+      gameDate: 5,
+      nowMs: 3_000,
+      cityGuard: { expectedSyncSeq: 1 },
+    });
+    expect(t1Dup.status).toBe('already_credited');
+    expect(getTable('city_inbox').get('p1_1')?.toll_pending).toBe(2_500);
+
+    // 3. cityGuard 优先于 amount <= 0 检查：旧 syncSeq 即使 amount=0 也返回 stale（与内存适配器一致）
+    const staleZero = await repo.transferTollToCredit({
+      cityId: 'p1_1',
+      amount: 0,
+      tollUpto: 6,
+      gameDate: 6,
+      nowMs: 4_000,
+      cityGuard: { expectedSyncSeq: 0 },
+    });
+    expect(staleZero.status).toBe('stale');
+
+    // 4. listCredits 升序返回，且分页截断时 latestSeq 取 counter/inbox 最大值不漏拉
+    const pageLimit1 = await repo.listCredits('p1_1', 1, 1);
+    expect(pageLimit1.credits.map((c) => c.seq)).toEqual([2]);
+    expect(pageLimit1.latestSeq).toBe(3);
+
+    // 当 inbox.credit_seq 落后于 credit_counter 时仍取 (next_seq - 1)
+    if (inbox) inbox.credit_seq = 1;
+    const pageFromCounter = await repo.listCredits('p1_1', 1, 1);
+    expect(pageFromCounter.latestSeq).toBe(3);
+
+    // 5. listVerifiedAdGrants 按 shown_at 升序返回
+    getTable('ad_grant').set('ad-late', {
+      _id: 'ad-late',
+      player_id: 'p1',
+      city_id: 'p1_1',
+      purpose: 'video_money',
+      target_id: 'p1_1',
+      state: 'verified',
+      shown_at: 2_000,
+    });
+    getTable('ad_grant').set('ad-early', {
+      _id: 'ad-early',
+      player_id: 'p1',
+      city_id: 'p1_1',
+      purpose: 'video_money',
+      target_id: 'p1_1',
+      state: 'verified',
+      shown_at: 1_000,
+    });
+    const grants = await repo.listVerifiedAdGrants('p1', 'p1_1');
+    expect(grants.map((g) => g.id)).toEqual(['ad-early', 'ad-late']);
+    expect(mockCloud.lastOrderBy).toEqual({ field: 'shown_at', order: 'asc' });
+
+    // 6. findLatestRegionResult 支持指定游戏日回查与不传游戏日查最新
+    getTable('region_result').set('c_1_1_4', {
+      _id: 'c_1_1_4',
+      region_id: 'c_1_1',
+      game_date: 4,
+      per_city: {},
+    });
+    getTable('region_result').set('c_1_1_6', {
+      _id: 'c_1_1_6',
+      region_id: 'c_1_1',
+      game_date: 6,
+      per_city: {},
+    });
+    expect((await repo.findLatestRegionResult('c_1_1', 5))?.game_date).toBe(4);
+    expect((await repo.findLatestRegionResult('c_1_1'))?.game_date).toBe(6);
+  });
+
+  it('无状态云存储 VerifiedDataStorage 持久化 fileID，跨实例可读写，缺失文件抛 INTERNAL 而非静默返回 null', async () => {
+    const writer = createCloudbaseVerifiedStorage();
+    const reader = createCloudbaseVerifiedStorage();
+    const path = 'verified/p1_1/1_attempt1.ctvf.gz';
+    const payload = new Uint8Array([1, 2, 3, 4, 5]);
+
+    const fileId = await writer.write(path, payload);
+    expect(fileId).toBe(`cloud://env/${path}`);
+
+    // 另一冷启动实例直接凭持久化 fileId 即可读取，无进程内 Map 依赖
+    const readBack = await reader.read(fileId);
+    expect(readBack).toEqual(payload);
+
+    // 空路径显式返回 null
+    expect(await reader.read('')).toBeNull();
+
+    // 删除后读取必须抛 AppError('INTERNAL')，严禁静默吞为 null
+    await reader.remove(fileId);
+    await expect(reader.read(fileId)).rejects.toMatchObject({ code: 'INTERNAL' });
+  });
+});

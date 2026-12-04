@@ -1,0 +1,656 @@
+/**
+ * 同步校验专用的配置价格、维护费、工期查表与分区/已核汇总计算。
+ *
+ * 所有计算基于传入的 BalanceConfig，不写死魔法数，纯整数运算，全平台确定性一致。
+ */
+
+import type {
+  DensityTier,
+  ObjectStatus,
+  RoadGrade,
+  SyncBuilding,
+  SyncChanges,
+  SyncFacilityObject,
+  SyncRailSegment,
+  SyncRoadSegment,
+  ZonePatch,
+  ZoneType,
+} from '@city-link/protocol';
+import {
+  decodeDensityTier,
+  decodeZoneType,
+  encodeDensityTier,
+  encodeZoneType,
+} from './codec-sections';
+import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
+import type {
+  BalanceConfig,
+  CostAndMaintenance,
+  PublicServiceCostConfig,
+  RewardBuildingConfig,
+} from './config/types';
+import { clampInt, floorDiv, mulDivFloor } from './fixed-math';
+import type { VerifiedTotals, VerifiedZoneTileCounts } from './verified-codec';
+
+const MAP_TILE_COUNT = 256 * 256;
+const CIVIC_SERVICE_CENTER_ID = 'civic_service_center';
+const AGRI_TECH_PARK_ID = 'agri_tech_park';
+
+/** 单次同步批处理 `zonePatches` 允许覆盖的累计最大格数（防 CPU 放大攻击）。 */
+export const MAX_INCOMING_ZONE_PATCH_TILES = 262_144;
+
+const WASTE_SITE_SUBTYPES = new Set(['waste_site', 'wasteLand', 'waste_land', 'waste']);
+const PARK_SUBTYPES = new Set(['park', 'small_park', 'plaza']);
+const METRO_STATION_SUBTYPES = new Set(['metro_station', 'metroStation', 'metro']);
+
+/** 低/正常/高三档政策。 */
+export type PolicyTier = 'low' | 'normal' | 'high';
+
+/** 四类公共服务预算档位。 */
+export interface BudgetByService {
+  police: PolicyTier;
+  fire: PolicyTier;
+  hospital: PolicyTier;
+  school: PolicyTier;
+}
+
+/** 分区网格合并结果：压缩后的 RLE 段、分区格数、建造费下限与展开网格。 */
+export interface AppliedZoneChanges {
+  zonePatches: ZonePatch[];
+  zoneTileCounts: VerifiedZoneTileCounts;
+  zoningBuildCostFloor: number;
+  zoneGrid: Uint8Array;
+  densityGrid: Uint8Array;
+  truncated: boolean;
+}
+
+const PUBLIC_SERVICE_KEYS: ReadonlyMap<string, keyof BalanceConfig['money']['publicServices']> =
+  new Map([
+    ['policeStation', 'policeStation'],
+    ['police_station', 'policeStation'],
+    ['police', 'policeStation'],
+    ['fireStation', 'fireStation'],
+    ['fire_station', 'fireStation'],
+    ['fire', 'fireStation'],
+    ['hospital', 'hospital'],
+    ['elementarySchool', 'elementarySchool'],
+    ['elementary_school', 'elementarySchool'],
+    ['middleSchool', 'middleSchool'],
+    ['middle_school', 'middleSchool'],
+  ]);
+
+const PUBLIC_SERVICE_BUDGET_GROUP: Readonly<
+  Record<keyof BalanceConfig['money']['publicServices'], keyof BudgetByService>
+> = {
+  policeStation: 'police',
+  fireStation: 'fire',
+  hospital: 'hospital',
+  elementarySchool: 'school',
+  middleSchool: 'school',
+};
+
+const UTILITY_KEYS: ReadonlyMap<string, keyof BalanceConfig['money']['utilities']> = new Map([
+  ['waterPlant', 'waterPlant'],
+  ['water_plant', 'waterPlant'],
+  ['water', 'waterPlant'],
+  ['groundwaterPlant', 'groundwaterPlant'],
+  ['groundwater_plant', 'groundwaterPlant'],
+  ['thermalPowerPlant', 'thermalPowerPlant'],
+  ['thermal_power_plant', 'thermalPowerPlant'],
+  ['power', 'thermalPowerPlant'],
+  ['windPowerPlant', 'windPowerPlant'],
+  ['wind_power_plant', 'windPowerPlant'],
+  ['solarPowerPlant', 'solarPowerPlant'],
+  ['solar_power_plant', 'solarPowerPlant'],
+  ['gasPlant', 'gasPlant'],
+  ['gas_plant', 'gasPlant'],
+  ['gas', 'gasPlant'],
+]);
+
+const HUB_KEYS: ReadonlyMap<string, keyof BalanceConfig['money']['hubs']> = new Map([
+  ['riverPort', 'riverPort'],
+  ['river_port', 'riverPort'],
+  ['domesticAirport', 'domesticAirport'],
+  ['domestic_airport', 'domesticAirport'],
+  ['internationalAirport', 'internationalAirport'],
+  ['international_airport', 'internationalAirport'],
+  ['internationalPort', 'internationalPort'],
+  ['international_port', 'internationalPort'],
+]);
+
+type TransportStationKey =
+  | 'railFreightStation'
+  | 'railPassengerStation'
+  | 'metroStation'
+  | 'interchange'
+  | 'ramp'
+  | 'busStop';
+
+const TRANSPORT_STATION_KEYS: ReadonlyMap<string, TransportStationKey> = new Map([
+  ['railFreightStation', 'railFreightStation'],
+  ['rail_freight_station', 'railFreightStation'],
+  ['railPassengerStation', 'railPassengerStation'],
+  ['rail_passenger_station', 'railPassengerStation'],
+  ['metroStation', 'metroStation'],
+  ['metro_station', 'metroStation'],
+  ['interchange', 'interchange'],
+  ['ramp', 'ramp'],
+  ['busStop', 'busStop'],
+  ['bus_stop', 'busStop'],
+]);
+
+/** 按 ID 查找奖励建筑配置。 */
+export function findRewardBuilding(
+  subtype: string,
+  config: BalanceConfig,
+): RewardBuildingConfig | undefined {
+  return config.map.rewardBuildings.find((item) => item.id === subtype);
+}
+
+/** 计算道路/铁路段的有效计费与维护长度（取 length 与 tiles.length 较大者，防短报逃费）。 */
+export function getEffectiveSegmentLength(seg: {
+  length: number;
+  tiles: readonly number[];
+}): number {
+  return Math.max(seg.length, seg.tiles.length);
+}
+
+const KNOWN_FACILITY_CHECKERS: Readonly<
+  Record<SyncFacilityObject['kind'], (obj: SyncFacilityObject, config: BalanceConfig) => boolean>
+> = {
+  public_service: (obj) => PUBLIC_SERVICE_KEYS.has(obj.subtype),
+  utility_plant: (obj) => UTILITY_KEYS.has(obj.subtype) && obj.level >= 1 && obj.level <= 3,
+  waste_site: (obj) => WASTE_SITE_SUBTYPES.has(obj.subtype),
+  park: (obj) => PARK_SUBTYPES.has(obj.subtype),
+  metro_station: (obj) => METRO_STATION_SUBTYPES.has(obj.subtype),
+  transport_facility: (obj) =>
+    obj.subtype === 'airport' ||
+    HUB_KEYS.has(obj.subtype) ||
+    TRANSPORT_STATION_KEYS.has(obj.subtype),
+  reward_building: (obj, config) => findRewardBuilding(obj.subtype, config) !== undefined,
+};
+
+/** 校验设施的 kind / subtype / level 是否落在配置白名单内。 */
+export function isKnownFacility(obj: SyncFacilityObject, config: BalanceConfig): boolean {
+  if (!Object.hasOwn(KNOWN_FACILITY_CHECKERS, obj.kind)) return false;
+  return KNOWN_FACILITY_CHECKERS[obj.kind](obj, config);
+}
+
+/** 设施是否处于正常计费/生效状态。 */
+export function isObjectOperational(status: ObjectStatus): boolean {
+  return status === 'active' || status === 'upgrading' || status === 'demolishing';
+}
+
+/** 判断设施列表中是否存在指定已生效的奖励建筑。 */
+export function hasActiveRewardBuilding(
+  objects: readonly SyncFacilityObject[],
+  rewardId: string,
+): boolean {
+  return objects.some(
+    (obj) =>
+      obj.kind === 'reward_building' && obj.subtype === rewardId && isObjectOperational(obj.status),
+  );
+}
+
+/** 判断城市是否拥有生效中的农业科技园。 */
+export function hasActiveAgriTechPark(objects: readonly SyncFacilityObject[]): boolean {
+  return hasActiveRewardBuilding(objects, AGRI_TECH_PARK_ID);
+}
+
+/** 查询单格分区与密度上限对应的建造成本（分/格）。 */
+export function getZoneTileBuildCost(
+  zone: ZoneType,
+  density: DensityTier,
+  config: BalanceConfig,
+): number {
+  const z = config.money.zoning;
+  switch (zone) {
+    case 'none':
+      return 0;
+    case 'residential':
+      return z.residentialBuildCost[density];
+    case 'commercial':
+      return z.commercialBuildCost[density];
+    case 'industrial':
+      return z.industrialBuildCost[density];
+    case 'agricultural':
+      return z.agricultureBuildCost;
+    case 'park':
+      return z.park.buildCost;
+    case 'waste':
+      return z.wasteLand.buildCost;
+  }
+}
+
+/** 查询单格道路的造价与日维护费配置。 */
+export function getRoadCostConfig(
+  grade: RoadGrade,
+  elevated: boolean,
+  config: BalanceConfig,
+): CostAndMaintenance {
+  const infra = config.money.transportInfra;
+  if (grade === 'two_lane') return infra.twoLaneRoad;
+  if (grade === 'four_lane') return infra.fourLaneRoad;
+  return elevated ? infra.highwayElevated : infra.highwayGround;
+}
+
+function getUtilityCost(
+  subtype: string,
+  level: number,
+  config: BalanceConfig,
+): CostAndMaintenance | undefined {
+  const key = UTILITY_KEYS.get(subtype);
+  if (!key) return undefined;
+  const idx = clampInt(level - 1, 0, 2);
+  return config.money.utilities[key][idx];
+}
+
+function getPublicServiceCost(
+  subtype: string,
+  config: BalanceConfig,
+): PublicServiceCostConfig | undefined {
+  const key = PUBLIC_SERVICE_KEYS.get(subtype);
+  return key ? config.money.publicServices[key] : undefined;
+}
+
+function getTransportFacilityCost(
+  subtype: string,
+  level: number,
+  config: BalanceConfig,
+): CostAndMaintenance | undefined {
+  if (subtype === 'airport') {
+    return level >= 2 ? config.money.hubs.internationalAirport : config.money.hubs.domesticAirport;
+  }
+  const hubKey = HUB_KEYS.get(subtype);
+  if (hubKey) return config.money.hubs[hubKey];
+  const stationKey = TRANSPORT_STATION_KEYS.get(subtype);
+  if (stationKey) return config.money.transportInfra[stationKey];
+  return undefined;
+}
+
+type FacilityBuildCostLookup = (obj: SyncFacilityObject, config: BalanceConfig) => number;
+type FacilityDailyMaintLookup = (
+  obj: SyncFacilityObject,
+  budget: BudgetByService,
+  config: BalanceConfig,
+) => number;
+
+function getPublicServiceDailyMaint(
+  obj: SyncFacilityObject,
+  budget: BudgetByService,
+  config: BalanceConfig,
+): number {
+  const key = PUBLIC_SERVICE_KEYS.get(obj.subtype);
+  if (!key) return 0;
+  const fixed = config.money.publicServices[key].fixedDailyMaintenance;
+  const group = PUBLIC_SERVICE_BUDGET_GROUP[key];
+  const multBps = config.money.budgetMaintMultipliersBps[budget[group]];
+  return mulDivFloor(fixed, multBps, BPS_SCALE);
+}
+
+const FACILITY_BUILD_COST_LOOKUPS: Readonly<
+  Record<SyncFacilityObject['kind'], FacilityBuildCostLookup>
+> = {
+  public_service: (obj, config) => getPublicServiceCost(obj.subtype, config)?.buildCost ?? 0,
+  utility_plant: (obj, config) => getUtilityCost(obj.subtype, obj.level, config)?.buildCost ?? 0,
+  waste_site: (obj, config) => obj.width * obj.depth * config.money.zoning.wasteLand.buildCost,
+  park: (obj, config) => obj.width * obj.depth * config.money.zoning.park.buildCost,
+  metro_station: (_obj, config) => config.money.transportInfra.metroStation.buildCost,
+  transport_facility: (obj, config) =>
+    getTransportFacilityCost(obj.subtype, obj.level, config)?.buildCost ?? 0,
+  reward_building: (obj, config) => {
+    const reward = findRewardBuilding(obj.subtype, config);
+    return reward ? config.money.rewardPriceTiers[reward.priceTier] : 0;
+  },
+};
+
+const FACILITY_DAILY_MAINT_LOOKUPS: Readonly<
+  Record<SyncFacilityObject['kind'], FacilityDailyMaintLookup>
+> = {
+  public_service: getPublicServiceDailyMaint,
+  utility_plant: (obj, _b, config) =>
+    getUtilityCost(obj.subtype, obj.level, config)?.dailyMaintenance ?? 0,
+  waste_site: (obj, _b, config) =>
+    obj.width * obj.depth * config.money.zoning.wasteLand.dailyMaintenance,
+  park: (obj, _b, config) => obj.width * obj.depth * config.money.zoning.park.dailyMaintenance,
+  metro_station: (_obj, _b, config) => config.money.transportInfra.metroStation.dailyMaintenance,
+  transport_facility: (obj, _b, config) =>
+    getTransportFacilityCost(obj.subtype, obj.level, config)?.dailyMaintenance ?? 0,
+  reward_building: (obj, _b, config) =>
+    findRewardBuilding(obj.subtype, config)?.dailyMaintenance ?? 0,
+};
+
+/** 查询设施的配置建造成本下限（整数分）。 */
+export function getFacilityBuildCost(obj: SyncFacilityObject, config: BalanceConfig): number {
+  return FACILITY_BUILD_COST_LOOKUPS[obj.kind](obj, config);
+}
+
+/** 查询设施在指定预算配置下的每日维护费下限（整数分/游戏日）。 */
+export function getFacilityDailyMaintenance(
+  obj: SyncFacilityObject,
+  budget: BudgetByService,
+  config: BalanceConfig,
+): number {
+  if (!isObjectOperational(obj.status)) return 0;
+  return FACILITY_DAILY_MAINT_LOOKUPS[obj.kind](obj, budget, config);
+}
+
+function getUtilityConstructionSec(level: number, config: BalanceConfig): number {
+  const sec = config.time.constructionSec;
+  if (level <= 1) return sec.utilityTier1;
+  if (level === 2) return sec.utilityTier2;
+  return sec.utilityTier3;
+}
+
+function getRewardConstructionSec(subtype: string, config: BalanceConfig): number {
+  const reward = findRewardBuilding(subtype, config);
+  if (!reward) return 0;
+  const sec = config.time.constructionSec;
+  if (reward.unlockLevel <= 4) return sec.rewardLevel2To4;
+  if (reward.unlockLevel <= 7) return sec.rewardLevel5To7;
+  return sec.rewardLevel8To10;
+}
+
+function getPublicServiceConstructionSec(subtype: string, config: BalanceConfig): number {
+  const key = PUBLIC_SERVICE_KEYS.get(subtype);
+  if (!key) return 0;
+  return config.time.constructionSec[key];
+}
+
+function getTransportConstructionSec(
+  subtype: string,
+  level: number,
+  config: BalanceConfig,
+): number {
+  const sec = config.time.constructionSec;
+  if (subtype === 'airport') {
+    return level >= 2 ? sec.internationalAirport : sec.domesticAirport;
+  }
+  const hubKey = HUB_KEYS.get(subtype);
+  if (hubKey) return sec[hubKey];
+  const stationKey = TRANSPORT_STATION_KEYS.get(subtype);
+  if (stationKey) return sec[stationKey];
+  return 0;
+}
+
+/** 查询设施的标准配置工期（现实秒）。 */
+export function getFacilityConstructionSec(obj: SyncFacilityObject, config: BalanceConfig): number {
+  const sec = config.time.constructionSec;
+  switch (obj.kind) {
+    case 'public_service':
+      return getPublicServiceConstructionSec(obj.subtype, config);
+    case 'utility_plant':
+      return getUtilityConstructionSec(obj.level, config);
+    case 'waste_site':
+      return sec.wasteLand;
+    case 'park':
+      return sec.park;
+    case 'metro_station':
+      return sec.metroStation;
+    case 'transport_facility':
+      return getTransportConstructionSec(obj.subtype, obj.level, config);
+    case 'reward_building':
+      return getRewardConstructionSec(obj.subtype, config);
+  }
+}
+
+function computeZoneTileCostDelta(
+  oldZ: number,
+  oldD: number,
+  newZ: number,
+  newCost: number,
+  config: BalanceConfig,
+): number {
+  if (newZ === 0) return 0;
+  if (oldZ !== newZ) return newCost;
+  const oldCost = getZoneTileBuildCost(decodeZoneType(oldZ), decodeDensityTier(oldD), config);
+  return newCost > oldCost ? newCost - oldCost : 0;
+}
+
+function applyIncomingZonePatchesToGrid(
+  zoneGrid: Uint8Array,
+  densityGrid: Uint8Array,
+  incomingPatches: readonly ZonePatch[],
+  config: BalanceConfig,
+): { zoningBuildCostFloor: number; truncated: boolean } {
+  let zoningBuildCostFloor = 0;
+  let processedTiles = 0;
+  let truncated = false;
+  for (const patch of incomingPatches) {
+    const end = Math.min(MAP_TILE_COUNT, patch.start + patch.count);
+    const span = Math.max(0, end - patch.start);
+    if (processedTiles + span > MAX_INCOMING_ZONE_PATCH_TILES) {
+      truncated = true;
+      break;
+    }
+    processedTiles += span;
+    const newZ = encodeZoneType(patch.zone);
+    const newD = encodeDensityTier(patch.densityCap);
+    const newCost = getZoneTileBuildCost(patch.zone, patch.densityCap, config);
+    for (let i = patch.start; i < end; i++) {
+      const oldZ = zoneGrid[i] ?? 0;
+      const oldD = densityGrid[i] ?? 0;
+      if (oldZ === newZ && oldD === newD) continue;
+      zoningBuildCostFloor += computeZoneTileCostDelta(oldZ, oldD, newZ, newCost, config);
+      zoneGrid[i] = newZ;
+      densityGrid[i] = newD;
+    }
+  }
+  return { zoningBuildCostFloor, truncated };
+}
+
+/** 在旧 RLE 分区段上增量应用新分区段，计算新增与重刷差价的建造费下限并重新 RLE 压缩。 */
+export function applyZonePatches(
+  existingPatches: readonly ZonePatch[],
+  incomingPatches: readonly ZonePatch[],
+  config: BalanceConfig,
+): AppliedZoneChanges {
+  const zoneGrid = new Uint8Array(MAP_TILE_COUNT);
+  const densityGrid = new Uint8Array(MAP_TILE_COUNT);
+
+  for (const patch of existingPatches) {
+    const zCode = encodeZoneType(patch.zone);
+    const dCode = encodeDensityTier(patch.densityCap);
+    const end = Math.min(MAP_TILE_COUNT, patch.start + patch.count);
+    zoneGrid.fill(zCode, patch.start, end);
+    densityGrid.fill(dCode, patch.start, end);
+  }
+
+  const { zoningBuildCostFloor, truncated } = applyIncomingZonePatchesToGrid(
+    zoneGrid,
+    densityGrid,
+    incomingPatches,
+    config,
+  );
+  const compressed = compressZoneGrid(zoneGrid, densityGrid);
+  return {
+    ...compressed,
+    zoningBuildCostFloor,
+    zoneGrid,
+    densityGrid,
+    truncated,
+  };
+}
+
+function compressZoneGrid(
+  zoneGrid: Uint8Array,
+  densityGrid: Uint8Array,
+): { zonePatches: ZonePatch[]; zoneTileCounts: VerifiedZoneTileCounts } {
+  const counts: VerifiedZoneTileCounts = {
+    residential: 0,
+    commercial: 0,
+    industrial: 0,
+    agricultural: 0,
+    waste: 0,
+    park: 0,
+  };
+  const zonePatches: ZonePatch[] = [];
+  let i = 0;
+  while (i < MAP_TILE_COUNT) {
+    const zCode = zoneGrid[i] ?? 0;
+    if (zCode === 0) {
+      i += 1;
+      continue;
+    }
+    const dCode = densityGrid[i] ?? 0;
+    let end = i + 1;
+    while (end < MAP_TILE_COUNT && zoneGrid[end] === zCode && densityGrid[end] === dCode) {
+      end += 1;
+    }
+    const zone = decodeZoneType(zCode);
+    const count = end - i;
+    zonePatches.push({ start: i, count, zone, densityCap: decodeDensityTier(dCode) });
+    if (zone !== 'none') {
+      counts[zone] += count;
+    }
+    i = end;
+  }
+  return { zonePatches, zoneTileCounts: counts };
+}
+
+/** 估算单个 `SyncChanges` 分批的建造费下限（供客户端拆批分摊 expenseReported / moneyDelta）。 */
+export function estimateChangesBuildCostFloor(
+  changes: SyncChanges,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  let total = applyZonePatches([], changes.zonePatches, config).zoningBuildCostFloor;
+  for (const road of changes.roadsUpsert) {
+    total +=
+      getEffectiveSegmentLength(road) *
+      getRoadCostConfig(road.grade, road.elevated, config).buildCost;
+  }
+  for (const rail of changes.railsUpsert) {
+    total += getEffectiveSegmentLength(rail) * config.money.transportInfra.railTrack.buildCost;
+  }
+  for (const obj of changes.objectsUpsert) {
+    if (isKnownFacility(obj, config)) {
+      total += getFacilityBuildCost(obj, config);
+    }
+  }
+  total += changes.clearedForestTiles * config.money.clearForestPerTile;
+  return total;
+}
+
+function addTuple4InPlace(
+  target: [number, number, number, number],
+  source: readonly [number, number, number, number],
+): void {
+  target[0] += source[0];
+  target[1] += source[1];
+  target[2] += source[2];
+  target[3] += source[3];
+}
+
+/** 计算给定预算下的城市每小时维护费下限（含市政服务中心常规维护折扣）。 */
+export function computeHourlyMaintenanceFloor(
+  inputs: {
+    roads: readonly SyncRoadSegment[];
+    rails: readonly SyncRailSegment[];
+    objects: readonly SyncFacilityObject[];
+    zoneTileCounts: VerifiedZoneTileCounts;
+    budgetByService: BudgetByService;
+  },
+  config: BalanceConfig,
+): number {
+  let regularDaily = 0;
+  for (const road of inputs.roads) {
+    regularDaily +=
+      getEffectiveSegmentLength(road) *
+      getRoadCostConfig(road.grade, road.elevated, config).dailyMaintenance;
+  }
+  for (const rail of inputs.rails) {
+    regularDaily +=
+      getEffectiveSegmentLength(rail) * config.money.transportInfra.railTrack.dailyMaintenance;
+  }
+  regularDaily += inputs.zoneTileCounts.park * config.money.zoning.park.dailyMaintenance;
+  regularDaily += inputs.zoneTileCounts.waste * config.money.zoning.wasteLand.dailyMaintenance;
+
+  let rewardDaily = 0;
+  for (const obj of inputs.objects) {
+    const daily = getFacilityDailyMaintenance(obj, inputs.budgetByService, config);
+    if (obj.kind === 'reward_building') {
+      rewardDaily += daily;
+    } else {
+      regularDaily += daily;
+    }
+  }
+
+  const discountMultBps = findCivicMaintDiscountBps(inputs.objects, config);
+  const discountedRegular = mulDivFloor(regularDaily, discountMultBps, BPS_SCALE);
+  return floorDiv(discountedRegular + rewardDaily, config.time.calendar.gameHoursPerDay);
+}
+
+function findCivicMaintDiscountBps(
+  objects: readonly SyncFacilityObject[],
+  config: BalanceConfig,
+): number {
+  if (!hasActiveRewardBuilding(objects, CIVIC_SERVICE_CENTER_ID)) {
+    return BPS_SCALE;
+  }
+  const reward = findRewardBuilding(CIVIC_SERVICE_CENTER_ID, config);
+  const mod = reward?.modifiers.find((m) => m.target === 'city_regular_maintenance');
+  return mod ? mod.value : BPS_SCALE;
+}
+
+const NORMAL_BUDGET: BudgetByService = {
+  police: 'normal',
+  fire: 'normal',
+  hospital: 'normal',
+  school: 'normal',
+};
+
+/** 从已核建筑、设施、路网与分区重算全部派生汇总（totals）。 */
+export function computeVerifiedTotals(
+  inputs: {
+    buildings: readonly SyncBuilding[];
+    roads: readonly SyncRoadSegment[];
+    rails: readonly SyncRailSegment[];
+    objects: readonly SyncFacilityObject[];
+    zoneTileCounts: VerifiedZoneTileCounts;
+    budgetByService?: BudgetByService;
+  },
+  config: BalanceConfig,
+): VerifiedTotals {
+  const residentsByEdu: [number, number, number, number] = [0, 0, 0, 0];
+  const commercialJobsByStars: [number, number, number, number] = [0, 0, 0, 0];
+  const industrialJobsByStars: [number, number, number, number] = [0, 0, 0, 0];
+  const agriculturalJobsByStars: [number, number, number, number] = [0, 0, 0, 0];
+  let agriculturalTiles = 0;
+
+  for (const b of inputs.buildings) {
+    if (b.type === 'residential') {
+      addTuple4InPlace(residentsByEdu, b.residentsByEdu);
+    } else if (b.type === 'commercial') {
+      addTuple4InPlace(commercialJobsByStars, b.jobsByStars);
+    } else if (b.type === 'industrial') {
+      addTuple4InPlace(industrialJobsByStars, b.jobsByStars);
+    } else {
+      addTuple4InPlace(agriculturalJobsByStars, b.jobsByStars);
+      agriculturalTiles += b.width * b.depth;
+    }
+  }
+
+  const totalPopulation =
+    residentsByEdu[0] + residentsByEdu[1] + residentsByEdu[2] + residentsByEdu[3];
+  const hourlyMaintenanceFloor = computeHourlyMaintenanceFloor(
+    {
+      roads: inputs.roads,
+      rails: inputs.rails,
+      objects: inputs.objects,
+      zoneTileCounts: inputs.zoneTileCounts,
+      budgetByService: inputs.budgetByService ?? NORMAL_BUDGET,
+    },
+    config,
+  );
+
+  return {
+    residentsByEdu,
+    totalPopulation,
+    commercialJobsByStars,
+    industrialJobsByStars,
+    agriculturalJobsByStars,
+    agriculturalTiles,
+    zoneTileCounts: inputs.zoneTileCounts,
+    hourlyMaintenanceFloor,
+  };
+}

@@ -1,5 +1,5 @@
-import type { PingResult } from '@city-link/protocol';
-import { CONFIG_VERSION } from '@city-link/sim';
+import type { MaintenanceStatus, PingResult } from '@city-link/protocol';
+import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
 import { AppError, type IdGenerator } from '../../shared';
 import type {
   JobDoc,
@@ -15,6 +15,15 @@ const DEFAULT_JOB_LEASE_MS = 30_000;
 const JOB_RETRY_BACKOFF_BASE_MS = 60_000;
 const MAX_JOB_RETRIES = 5;
 const NEW_PLAYER_PAUSED_KEY = 'new_player_paused';
+const SYNC_INTERVAL_SEC_KEY = 'sync_interval_sec';
+const RATE_LIMIT_PER_MIN_KEY = 'rate_limit_per_min';
+const MAINTENANCE_KEY = 'maintenance';
+const DEFAULT_SYNC_INTERVAL_SEC = BALANCE_CONFIG_V1.time.syncIntervalSec;
+const MIN_SYNC_INTERVAL_SEC = 15;
+const MAX_SYNC_INTERVAL_SEC = 3_600;
+const DEFAULT_RATE_LIMIT_PER_MIN = 60;
+const MIN_RATE_LIMIT_PER_MIN = 10;
+const MAX_RATE_LIMIT_PER_MIN = 6_000;
 
 export interface OpenRegionBatchOutcome {
   completed: boolean;
@@ -58,8 +67,12 @@ export interface OpsService {
   getConfigVersion(): number;
   checkConfigVersion(configVersion?: number): void;
   isNewPlayerPaused(): Promise<boolean>;
+  getSyncIntervalSec(): Promise<number>;
+  getRateLimitPerMin(): Promise<number>;
+  getMaintenanceStatus(): Promise<MaintenanceStatus>;
   invalidateSwitchCache(): void;
   enqueueJob(kind: JobKind, key: string, payload?: Record<string, unknown>): Promise<JobDoc>;
+  enqueueCityEndJob(cityId: string, endReason: string): Promise<JobDoc>;
   runTick(options: TickOptions, handlers: TickHandlers): Promise<TickResult>;
 }
 
@@ -309,6 +322,43 @@ async function runTickWithDeps(
   );
 }
 
+function parseClampedPositiveInt(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  const intVal = Math.trunc(value);
+  if (intVal <= 0) return fallback;
+  return Math.max(min, Math.min(max, intVal));
+}
+
+function parseMaintenanceSwitch(value: unknown): MaintenanceStatus {
+  if (typeof value === 'boolean') {
+    return { active: value };
+  }
+  if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>;
+    const active = Boolean(record.active);
+    const until = typeof record.until === 'string' ? record.until.trim() : '';
+    if (until.length > 0) {
+      return { active, until };
+    }
+    return { active };
+  }
+  return { active: false };
+}
+
+async function readClampedIntSwitch(
+  repo: OpsSwitchRepository | undefined,
+  cache: Map<string, SwitchCacheEntry>,
+  params: { key: string; fallback: number; min: number; max: number; nowMs: number },
+): Promise<number> {
+  const raw = await readCachedSwitch(repo, cache, params.key, params.nowMs);
+  return parseClampedPositiveInt(raw, params.fallback, params.min, params.max);
+}
+
 /** 运营模块服务：时间探测、配置版本校验、带 60 秒实例缓存的开关与定时任务接力。 */
 export function createOpsService(deps: OpsServiceDependencies): OpsService {
   const { now, jobRepository, switchRepository } = deps;
@@ -328,15 +378,33 @@ export function createOpsService(deps: OpsServiceDependencies): OpsService {
         throw new AppError('CONFIG_OUTDATED', '配置版本过旧，请重启更新');
       }
     },
-    async isNewPlayerPaused() {
-      return Boolean(
-        await readCachedSwitch(switchRepository, switchCache, NEW_PLAYER_PAUSED_KEY, now()),
-      );
-    },
-    invalidateSwitchCache() {
+    isNewPlayerPaused: async () =>
+      Boolean(await readCachedSwitch(switchRepository, switchCache, NEW_PLAYER_PAUSED_KEY, now())),
+    getSyncIntervalSec: () =>
+      readClampedIntSwitch(switchRepository, switchCache, {
+        key: SYNC_INTERVAL_SEC_KEY,
+        fallback: DEFAULT_SYNC_INTERVAL_SEC,
+        min: MIN_SYNC_INTERVAL_SEC,
+        max: MAX_SYNC_INTERVAL_SEC,
+        nowMs: now(),
+      }),
+    getRateLimitPerMin: () =>
+      readClampedIntSwitch(switchRepository, switchCache, {
+        key: RATE_LIMIT_PER_MIN_KEY,
+        fallback: DEFAULT_RATE_LIMIT_PER_MIN,
+        min: MIN_RATE_LIMIT_PER_MIN,
+        max: MAX_RATE_LIMIT_PER_MIN,
+        nowMs: now(),
+      }),
+    getMaintenanceStatus: async () =>
+      parseMaintenanceSwitch(
+        await readCachedSwitch(switchRepository, switchCache, MAINTENANCE_KEY, now()),
+      ),
+    invalidateSwitchCache: () => {
       switchCache.clear();
     },
     enqueueJob,
+    enqueueCityEndJob: (cityId, endReason) => enqueueJob('city_end', cityId, { cityId, endReason }),
     runTick: (options, handlers) =>
       runTickWithDeps({ now, jobRepository, generateId, enqueueJob }, options, handlers),
   };

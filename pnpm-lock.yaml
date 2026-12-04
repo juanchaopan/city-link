@@ -137,6 +137,9 @@ importers:
       '@city-link/protocol':
         specifier: workspace:*
         version: link:../protocol
+      fflate:
+        specifier: 0.8.3
+        version: 0.8.3
     devDependencies:
       typescript:
         specifier: 'catalog:'

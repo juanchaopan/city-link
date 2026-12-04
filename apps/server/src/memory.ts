@@ -20,8 +20,10 @@ import {
 } from './adapters/memory/ops-repository';
 import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './adapters/memory/store';
 import { createMemoryTerrainStorage } from './adapters/memory/terrain-storage';
+import { createMemoryTradeRepository } from './adapters/memory/trade-repository';
+import { createMemoryVerifiedStorage } from './adapters/memory/verified-storage';
 import { createMemoryWorldRepository } from './adapters/memory/world-repository';
-import { createGameApp } from './app';
+import { createGameApp, type GameApp } from './app';
 import type { TickOptions, TickResult } from './modules/ops';
 import { makeOrderedPairId } from './modules/shared';
 import { buildTerrainFilePath, type TerrainStorage } from './modules/terrain';
@@ -33,6 +35,7 @@ const INITIAL_REGION_ID = 'c_1_1';
 export interface MemoryServerOptions {
   now?: () => number;
   pregenerateInitialRegion?: boolean;
+  conflictRetryDelayMs?: number;
 }
 
 export interface SeedLegacyStubInput {
@@ -46,10 +49,14 @@ export interface SeedLegacyStubInput {
 export interface MemoryServer {
   call: (request: unknown, openid?: string) => Promise<GameResponse>;
   readTerrainFile: (fileId: string) => Promise<Uint8Array | null>;
+  uploadCloudFile: (cloudPath: string, bytes: Uint8Array) => Promise<string>;
+  downloadCloudFile: (fileIdOrPath: string) => Promise<Uint8Array | null>;
   runTick: (options?: TickOptions) => Promise<TickResult>;
   seedLegacyBorderStub: (input: SeedLegacyStubInput) => void;
   setOpsSwitch: (key: string, value: unknown) => void;
   setModerationMode: (mode: MemoryModeratorMode) => void;
+  beginCityEnd: (cityId: string, reason: string) => Promise<boolean>;
+  readonly app: GameApp;
   readonly database: MemoryDatabase;
 }
 
@@ -212,6 +219,7 @@ function insertLegacyStub(db: MemoryDatabase, input: SeedLegacyStubInput): void 
     slot_b: orderedB,
     city_a: null,
     city_b: null,
+    version: 1,
     ports: {},
   };
   if (neighborIsA) {
@@ -247,6 +255,8 @@ export function createMemoryServer(options: MemoryServerOptions = {}): MemorySer
     ? wrapWorldRepositoryForLazyHydration(db, baseWorldRepo)
     : baseWorldRepo;
 
+  const verifiedStorage = createMemoryVerifiedStorage(db);
+
   const app = createGameApp({
     now,
     generateId: createMemoryIdGenerator('mem'),
@@ -254,10 +264,13 @@ export function createMemoryServer(options: MemoryServerOptions = {}): MemorySer
     moderator,
     identityRepository: createMemoryIdentityRepository(db),
     terrainStorage,
+    verifiedStorage,
     worldRepository,
     cityRepository: createMemoryCityRepository(db),
+    tradeRepository: createMemoryTradeRepository(db),
     jobRepository: createMemoryJobQueueRepository(db),
     switchRepository: createMemoryOpsSwitchRepository(db),
+    conflictRetryDelayMs: options.conflictRetryDelayMs,
   });
 
   let requestCount = 0;
@@ -268,6 +281,8 @@ export function createMemoryServer(options: MemoryServerOptions = {}): MemorySer
       return app.handle(request, { openid, requestId: `local-${String(requestCount)}` });
     },
     readTerrainFile: (fileId) => terrainStorage.getTerrainFile(fileId),
+    uploadCloudFile: (cloudPath, bytes) => verifiedStorage.write(cloudPath, bytes),
+    downloadCloudFile: (fileIdOrPath) => verifiedStorage.read(fileIdOrPath),
     runTick: (tickOptions) => app.runTick(tickOptions),
     seedLegacyBorderStub(input) {
       insertLegacyStub(db, input);
@@ -279,6 +294,8 @@ export function createMemoryServer(options: MemoryServerOptions = {}): MemorySer
     setModerationMode(mode) {
       moderator.setMode(mode);
     },
+    beginCityEnd: (cityId, reason) => app.city.beginCityEnd(cityId, reason),
+    app,
     database: db,
   };
 }

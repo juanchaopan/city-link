@@ -1,3 +1,11 @@
+import {
+  cityCreateResultSchema,
+  PROTOCOL_VERSION,
+  REQUIRED_PRIVACY_VERSION,
+  slotPreviewResultSchema,
+} from '@city-link/protocol';
+import { createMemoryServer } from '@city-link/server/memory';
+import { CONFIG_VERSION, createInitialCitySave, encodeCitySave } from '@city-link/sim';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createWebPlatform } from './index';
 
@@ -113,5 +121,321 @@ describe('网页平台适配', () => {
     platform.dismissTextInput();
     expect(createdOverlays[0]?.removed).toBe(true);
     expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it('支持本地二进制 base64 持久化、localStorage 异常内存兜底与云文件上传下载', async () => {
+    const lsData = new Map<string, string>();
+    let throwQuota = false;
+    const reload = vi.fn();
+    const root = globalThis as unknown as Record<string, unknown>;
+    root.window = {
+      innerWidth: 375,
+      innerHeight: 667,
+      devicePixelRatio: 2,
+      location: { reload },
+      localStorage: {
+        getItem: (k: string) => lsData.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          if (throwQuota) throw new Error('QuotaExceededError');
+          lsData.set(k, v);
+        },
+        removeItem: (k: string) => {
+          lsData.delete(k);
+        },
+      },
+    };
+    root.document = {
+      body: makeFakeElement('body'),
+      createElement: makeFakeElement,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const canvas = { style: {} } as unknown as HTMLCanvasElement;
+    const platform = createWebPlatform(canvas, vi.fn());
+
+    // 二进制读写覆盖 0/1/2/3 字节余数边界与全字节域 0..255。
+    const fullBytes = Uint8Array.from({ length: 257 }, (_, idx) => idx & 0xff);
+    platform.writeLocalBytes('save_a', fullBytes);
+    expect(lsData.has('save_a')).toBe(true);
+    expect(Array.from(platform.readLocalBytes('save_a') ?? [])).toEqual(Array.from(fullBytes));
+
+    // 损坏的 base64 返回 null。
+    lsData.set('bad_b64', '%%%invalid%%%');
+    expect(platform.readLocalBytes('bad_b64')).toBeNull();
+
+    // localStorage 满额抛错时自动回退内存兜底，removeLocalBytes 同步清理。
+    throwQuota = true;
+    const fallbackBytes = new Uint8Array([0x1f, 0x8b, 0x08, 0x99]);
+    platform.writeLocalBytes('save_b', fallbackBytes);
+    expect(Array.from(platform.readLocalBytes('save_b') ?? [])).toEqual([0x1f, 0x8b, 0x08, 0x99]);
+    platform.removeLocalBytes('save_b');
+    expect(platform.readLocalBytes('save_b')).toBeNull();
+
+    // 云存储内存 Map 上传返回标准相对路径（与服务端 saveHeader 路径校验一致）并支持按路径下载。
+    const cloudPayload = new Uint8Array([10, 20, 30, 40, 50]);
+    const fileId = await platform.uploadCloudFile('saves/p1_1/full.ctsv.gz', cloudPayload);
+    expect(fileId).toBe('saves/p1_1/full.ctsv.gz');
+    expect(Array.from(await platform.downloadCloudFile(fileId))).toEqual([10, 20, 30, 40, 50]);
+    await expect(platform.downloadCloudFile('saves/missing.gz')).rejects.toThrow('不存在');
+
+    // 默认 applyAppUpdate 调用 window.location.reload。
+    platform.applyAppUpdate();
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('支持通过 WebPlatformOptions 注入云存储后端与版本更新监听', async () => {
+    const root = globalThis as unknown as Record<string, unknown>;
+    root.window = {
+      innerWidth: 375,
+      innerHeight: 667,
+      devicePixelRatio: 2,
+      localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    };
+    root.document = {
+      body: makeFakeElement('body'),
+      createElement: makeFakeElement,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const remoteBytes = new Uint8Array([7, 8, 9]);
+    let updateListener: (() => void) | null = null;
+    const onApplyAppUpdate = vi.fn();
+    const platform = createWebPlatform(
+      { style: {} } as unknown as HTMLCanvasElement,
+      vi.fn(),
+      undefined,
+      {
+        uploadCloudFile: vi.fn(() => Promise.resolve('cloud://remote/save.gz')),
+        downloadCloudFile: vi.fn(() => Promise.resolve(remoteBytes)),
+        subscribeAppUpdateReady: (cb) => {
+          updateListener = cb;
+          return () => {
+            updateListener = null;
+          };
+        },
+        onApplyAppUpdate,
+      },
+    );
+
+    await expect(
+      platform.uploadCloudFile('saves/c1/full.ctsv.gz', new Uint8Array([1, 2])),
+    ).resolves.toBe('cloud://remote/save.gz');
+    await expect(platform.downloadCloudFile('cloud://other/file.gz')).resolves.toEqual(remoteBytes);
+
+    const onReady = vi.fn();
+    const unsub = platform.onAppUpdateReady(onReady);
+    (updateListener as (() => void) | null)?.();
+    expect(onReady).toHaveBeenCalledTimes(1);
+    unsub();
+    expect(updateListener).toBeNull();
+
+    platform.applyAppUpdate();
+    expect(onApplyAppUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it('localStorage 已有旧数据时满额降级写入内存优先返回新数据，恢复可写后重新落盘', () => {
+    const lsData = new Map<string, string>();
+    let throwQuota = false;
+    const root = globalThis as unknown as Record<string, unknown>;
+    root.window = {
+      innerWidth: 375,
+      innerHeight: 667,
+      devicePixelRatio: 2,
+      localStorage: {
+        getItem: (k: string) => lsData.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          if (throwQuota) throw new Error('QuotaExceededError');
+          lsData.set(k, v);
+        },
+        removeItem: (k: string) => {
+          lsData.delete(k);
+        },
+      },
+    };
+    root.document = {
+      body: makeFakeElement('body'),
+      createElement: makeFakeElement,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const platform = createWebPlatform({ style: {} } as unknown as HTMLCanvasElement, vi.fn());
+    platform.writeLocalBytes('slot_a', new Uint8Array([1, 2, 3]));
+    platform.storage.set('meta_a', 'old-meta');
+
+    // 满额触发内存兜底，读回必须是最新内存数据而非 localStorage 里的旧数据。
+    throwQuota = true;
+    platform.writeLocalBytes('slot_a', new Uint8Array([9, 8, 7, 6]));
+    platform.storage.set('meta_a', 'new-meta');
+    expect(Array.from(platform.readLocalBytes('slot_a') ?? [])).toEqual([9, 8, 7, 6]);
+    expect(platform.storage.get('meta_a')).toBe('new-meta');
+
+    // 空间恢复后重新写入，落盘并清掉内存兜底。
+    throwQuota = false;
+    platform.writeLocalBytes('slot_a', new Uint8Array([5, 5]));
+    expect(Array.from(platform.readLocalBytes('slot_a') ?? [])).toEqual([5, 5]);
+    expect(lsData.get('slot_a')).toBeTruthy();
+  });
+
+  it('onNetworkOnline 订阅 window online 事件并在注销时移除，同时支持选项注入', () => {
+    const onlineListeners = new Set<() => void>();
+    const root = globalThis as unknown as Record<string, unknown>;
+    root.window = {
+      innerWidth: 375,
+      innerHeight: 667,
+      devicePixelRatio: 2,
+      localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      addEventListener: (event: string, fn: () => void) => {
+        if (event === 'online') onlineListeners.add(fn);
+      },
+      removeEventListener: (event: string, fn: () => void) => {
+        if (event === 'online') onlineListeners.delete(fn);
+      },
+    };
+    root.document = {
+      body: makeFakeElement('body'),
+      createElement: makeFakeElement,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const platform = createWebPlatform({ style: {} } as unknown as HTMLCanvasElement, vi.fn());
+    const onOnline = vi.fn();
+    const unsub = platform.onNetworkOnline(onOnline);
+    expect(onlineListeners.size).toBe(1);
+    for (const cb of onlineListeners) cb();
+    expect(onOnline).toHaveBeenCalledTimes(1);
+
+    unsub();
+    expect(onlineListeners.size).toBe(0);
+
+    // 通过 WebPlatformOptions 注入自定义订阅。
+    let injectedCb: (() => void) | null = null;
+    const customPlatform = createWebPlatform(
+      { style: {} } as unknown as HTMLCanvasElement,
+      vi.fn(),
+      undefined,
+      {
+        subscribeNetworkOnline: (cb) => {
+          injectedCb = cb;
+          return () => {
+            injectedCb = null;
+          };
+        },
+      },
+    );
+    const customOnline = vi.fn();
+    const unsubCustom = customPlatform.onNetworkOnline(customOnline);
+    (injectedCb as (() => void) | null)?.();
+    expect(customOnline).toHaveBeenCalledTimes(1);
+    unsubCustom();
+    expect(injectedCb).toBeNull();
+  });
+
+  it('网页版默认上传存档生成的 saveFile 直接通过服务端 city.sync 的 saveHeader 路径校验', async () => {
+    const root = globalThis as unknown as Record<string, unknown>;
+    root.window = {
+      innerWidth: 375,
+      innerHeight: 667,
+      devicePixelRatio: 2,
+      localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    };
+    root.document = {
+      body: makeFakeElement('body'),
+      createElement: makeFakeElement,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
+    const platform = createWebPlatform({ style: {} } as unknown as HTMLCanvasElement, (req) =>
+      server.call(req, 'openid-web-save'),
+    );
+
+    await server.call({ action: 'enter', protocolVersion: PROTOCOL_VERSION }, 'openid-web-save');
+    await server.call(
+      {
+        action: 'privacy.agree',
+        protocolVersion: PROTOCOL_VERSION,
+        version: REQUIRED_PRIVACY_VERSION,
+      },
+      'openid-web-save',
+    );
+    const preview = await server.call(
+      { action: 'slot.preview', protocolVersion: PROTOCOL_VERSION },
+      'openid-web-save',
+    );
+    expect(preview.ok).toBe(true);
+    if (!preview.ok) return;
+    const slotId = slotPreviewResultSchema.parse(preview.data).current.slotId;
+    const createdRes = await server.call(
+      { action: 'city.create', protocolVersion: PROTOCOL_VERSION, slotId, name: '网页存档城' },
+      'openid-web-save',
+    );
+    expect(createdRes.ok).toBe(true);
+    if (!createdRes.ok) return;
+    const created = cityCreateResultSchema.parse(createdRes.data);
+    const cityId = created.city.cityId;
+
+    const save = createInitialCitySave({
+      saveSeq: 1,
+      money: 3_500_000,
+      creditsApplied: 1,
+      configVersion: CONFIG_VERSION,
+    });
+    const encoded = encodeCitySave(save);
+    const saveFile = await platform.uploadCloudFile(`saves/${cityId}/full.ctsv.gz`, encoded.bytes);
+    expect(saveFile).toBe(`saves/${cityId}/full.ctsv.gz`);
+
+    const syncRes = await server.call(
+      {
+        action: 'city.sync',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId,
+        batchId: 'web-save-header-1',
+        partIndex: 1,
+        partCount: 1,
+        sessionId: created.sessionId,
+        syncSeq: 0,
+        configVersion: CONFIG_VERSION,
+        clientSentAt: nowMs + 60_000,
+        moneyDelta: 0,
+        taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+        expenseReported: 0,
+        xpDelta: 0,
+        creditsApplied: 1,
+        changes: {
+          zonePatches: [],
+          buildingsUpsert: [],
+          buildingsRemove: [],
+          roadsUpsert: [],
+          roadsRemove: [],
+          railsUpsert: [],
+          railsRemove: [],
+          objectsUpsert: [],
+          objectsRemove: [],
+          constructionsUpsert: [],
+          constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
+          clearedForestTiles: 0,
+          opLogCount: 0,
+          opLogDigest: '',
+        },
+        summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
+        saveHeader: {
+          saveSeq: 1,
+          saveFile,
+          saveHash: encoded.saveHash,
+          saveMoney: 3_500_000,
+          schemaVersion: save.header.schemaVersion,
+          configVersion: CONFIG_VERSION,
+        },
+      },
+      'openid-web-save',
+    );
+    expect(syncRes.ok).toBe(true);
+    expect(server.database.cities.get(cityId)?.save_file).toBe(`saves/${cityId}/full.ctsv.gz`);
   });
 });

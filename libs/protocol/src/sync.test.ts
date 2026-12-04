@@ -1,0 +1,751 @@
+import { describe, expect, it } from 'vitest';
+import {
+  adGrantPurposeSchema,
+  baselineRebuildSchema,
+  cityInboxSchema,
+  citySyncRequestSchema,
+  citySyncResultSchema,
+  creditListRequestSchema,
+  creditListResultSchema,
+  executedAdResultSchema,
+  gameRequestSchema,
+  immediateOpReasonCodeSchema,
+  immediateOpResultSchema,
+  immediateOpSchema,
+  MAX_CREDIT_LIST_LIMIT,
+  MAX_SYNC_REQUEST_BYTES,
+  MAX_SYNC_RESPONSE_BYTES,
+  offlineClaimSummarySchema,
+  PROTOCOL_VERSION,
+  regionResultSummarySchema,
+  saveHeaderSchema,
+  syncBuildingSchema,
+  syncChangesSchema,
+  syncConstructionSchema,
+  syncFacilityObjectSchema,
+  syncRailSegmentSchema,
+  syncRoadSegmentSchema,
+  syncSummaryReportSchema,
+  zonePatchSchema,
+  type CitySyncRequest,
+  type CitySyncResult,
+  type SyncChanges,
+} from './index';
+
+const VALID_SHA256 = 'a'.repeat(64);
+
+function buildEmptyChanges(overrides: Partial<SyncChanges> = {}): SyncChanges {
+  return {
+    zonePatches: [],
+    buildingsUpsert: [],
+    buildingsRemove: [],
+    roadsUpsert: [],
+    roadsRemove: [],
+    railsUpsert: [],
+    railsRemove: [],
+    objectsUpsert: [],
+    objectsRemove: [],
+    constructionsUpsert: [],
+    constructionsCancel: {
+      cancelledIds: [],
+      clientCancelledBorderConstructionIds: [],
+    },
+    clearedForestTiles: 0,
+    opLogCount: 0,
+    opLogDigest: '',
+    ...overrides,
+  };
+}
+
+function buildCitySyncRequest(overrides: Partial<CitySyncRequest> = {}): CitySyncRequest {
+  return {
+    protocolVersion: PROTOCOL_VERSION,
+    action: 'city.sync',
+    cityId: 'p_1_1',
+    batchId: 'batch_001',
+    partIndex: 1,
+    partCount: 1,
+    sessionId: 'sess_1',
+    syncSeq: 0,
+    configVersion: 1,
+    clientSentAt: 1_700_000_000_000,
+    moneyDelta: -50_000,
+    taxReportedByClass: {
+      residential: 12_000,
+      commercial: 8_000,
+      industrial: 5_000,
+      agricultural: 1_500,
+    },
+    expenseReported: 76_500,
+    xpDelta: 42,
+    creditsApplied: 1,
+    changes: buildEmptyChanges(),
+    summaryReport: {
+      unmetDemand: { consumerGood: 120, agriculture: 30 },
+      throughRouteCongestion: [
+        {
+          fromPairId: 'c_1_1_1_c_1_1_2',
+          fromKind: 'highway',
+          toPairId: 'c_1_1_1_c_1_1_5',
+          toKind: 'highway',
+          factorMilli: 1250,
+        },
+      ],
+    },
+    ...overrides,
+  };
+}
+
+function buildCitySyncResult(overrides: Partial<CitySyncResult> = {}): CitySyncResult {
+  return {
+    serverTime: 1_700_000_001_000,
+    syncSeq: 1,
+    adjustDelta: 0,
+    adjustPending: 0,
+    cityInbox: {
+      creditSeq: 2,
+      portsVersion: 1,
+      mailVersion: 0,
+      adjustFlag: false,
+      tollPending: 450,
+    },
+    newCredits: [
+      {
+        id: 'toll:p_1_1_5',
+        seq: 2,
+        source: 'toll',
+        sourceId: 'p_1_1_5',
+        amount: 3_200,
+        gameDate: 5,
+        createdAt: 1_700_000_000_500,
+      },
+    ],
+    adResults: [],
+    freeGrantRemaining: { video_money: 3, speed_up_construction: 2 },
+    gameDate: 5,
+    immediateOpResults: [],
+    syncIntervalSec: 120,
+    ...overrides,
+  };
+}
+
+describe('同步与入账协议 v4（sync.ts）', () => {
+  it('导出分批请求与回包体积上限常量', () => {
+    expect(MAX_SYNC_REQUEST_BYTES).toBe(256 * 1024);
+    expect(MAX_SYNC_RESPONSE_BYTES).toBe(512 * 1024);
+    expect(MAX_CREDIT_LIST_LIMIT).toBe(100);
+  });
+
+  it('校验分区段、建筑、道路、铁路、设施与工程增量结构及边界条件', () => {
+    expect(
+      zonePatchSchema.parse({ start: 0, count: 65_536, zone: 'residential', densityCap: 'low' }),
+    ).toEqual({ start: 0, count: 65_536, zone: 'residential', densityCap: 'low' });
+    expect(
+      zonePatchSchema.parse({ start: 65_535, count: 1, zone: 'park', densityCap: 'high' }),
+    ).toBeDefined();
+    expect(
+      zonePatchSchema.safeParse({ start: 65_535, count: 2, zone: 'residential', densityCap: 'low' })
+        .success,
+    ).toBe(false);
+    expect(
+      zonePatchSchema.safeParse({ start: 0, count: 0, zone: 'none', densityCap: 'low' }).success,
+    ).toBe(false);
+
+    const building = {
+      id: 101,
+      type: 'residential' as const,
+      anchorX: 10,
+      anchorY: 20,
+      width: 3,
+      depth: 4,
+      doorRoadId: 12,
+      category: 'apartment',
+      variant: 2,
+      styleSeed: 987_654,
+      growthCount: 3,
+      density: 'medium' as const,
+      stars: 2,
+      residentsByEdu: [10, 20, 15, 5] as [number, number, number, number],
+      jobsByStars: [0, 0, 0, 0] as [number, number, number, number],
+      status: 'active' as const,
+      statusSince: 1_700_000_000_000,
+    };
+    expect(syncBuildingSchema.parse(building)).toEqual(building);
+    expect(syncBuildingSchema.safeParse({ ...building, anchorX: 254, width: 3 }).success).toBe(
+      false,
+    );
+    expect(syncBuildingSchema.safeParse({ ...building, stars: 5 }).success).toBe(false);
+    expect(syncBuildingSchema.safeParse({ ...building, residentsByEdu: [1, 2, 3] }).success).toBe(
+      false,
+    );
+
+    const road = {
+      id: 12,
+      grade: 'four_lane' as const,
+      elevated: false,
+      tiles: [100, 101, 102],
+      length: 3,
+    };
+    expect(syncRoadSegmentSchema.parse(road)).toEqual(road);
+    expect(syncRoadSegmentSchema.safeParse({ ...road, tiles: [] }).success).toBe(false);
+    expect(syncRoadSegmentSchema.safeParse({ ...road, tiles: [65_536] }).success).toBe(false);
+
+    const rail = { id: 13, tiles: [200, 201], length: 2 };
+    expect(syncRailSegmentSchema.parse(rail)).toEqual(rail);
+    expect(syncRailSegmentSchema.safeParse({ ...rail, length: 0 }).success).toBe(false);
+
+    const facility = {
+      id: 201,
+      kind: 'public_service' as const,
+      subtype: 'police',
+      level: 1,
+      anchorX: 50,
+      anchorY: 60,
+      width: 4,
+      depth: 4,
+      status: 'constructing' as const,
+      startedAt: 1_700_000_000_000,
+      finishAt: 1_700_000_060_000,
+    };
+    expect(syncFacilityObjectSchema.parse(facility)).toEqual(facility);
+    expect(
+      syncFacilityObjectSchema.safeParse({ ...facility, finishAt: facility.startedAt - 1 }).success,
+    ).toBe(false);
+    expect(
+      syncFacilityObjectSchema.safeParse({ ...facility, anchorY: 253, depth: 4 }).success,
+    ).toBe(false);
+    expect(
+      syncFacilityObjectSchema.safeParse({
+        ...facility,
+        anchorX: 0,
+        anchorY: 0,
+        width: 64,
+        depth: 64,
+      }).success,
+    ).toBe(true);
+    expect(
+      syncFacilityObjectSchema.safeParse({ ...facility, anchorX: 0, anchorY: 0, width: 65 })
+        .success,
+    ).toBe(false);
+    expect(
+      syncFacilityObjectSchema.safeParse({ ...facility, anchorX: 0, anchorY: 0, depth: 65 })
+        .success,
+    ).toBe(false);
+    expect(
+      syncFacilityObjectSchema.safeParse({ ...facility, anchorX: 0, anchorY: 0, width: 256 })
+        .success,
+    ).toBe(false);
+
+    const construction = {
+      id: 301,
+      objectId: 201,
+      kind: 'build' as const,
+      fromLevel: 0,
+      toLevel: 1,
+      paid: 45_000,
+      startedAt: 1_700_000_000_000,
+      finishAt: 1_700_000_060_000,
+      undoUntil: 1_700_000_010_000,
+      borderPortRef: 'c_1_1_1_c_1_1_2:highway',
+    };
+    expect(syncConstructionSchema.parse(construction)).toEqual(construction);
+    expect(
+      syncConstructionSchema.safeParse({ ...construction, finishAt: construction.startedAt - 1 })
+        .success,
+    ).toBe(false);
+
+    const fullChanges = buildEmptyChanges({
+      zonePatches: [{ start: 10, count: 4, zone: 'commercial', densityCap: 'medium' }],
+      buildingsUpsert: [building],
+      buildingsRemove: [99],
+      roadsUpsert: [road],
+      roadsRemove: [11],
+      railsUpsert: [rail],
+      railsRemove: [10],
+      objectsUpsert: [facility],
+      objectsRemove: [200],
+      constructionsUpsert: [construction],
+      constructionsCancel: {
+        cancelledIds: [299],
+        clientCancelledBorderConstructionIds: [298],
+      },
+      clearedForestTiles: 12,
+      opLogCount: 5,
+      opLogDigest: 'deadbeef',
+    });
+    expect(syncChangesSchema.parse(fullChanges)).toEqual(fullChanges);
+    expect(
+      syncChangesSchema.safeParse({ ...fullChanges, clearedForestTiles: 65_537 }).success,
+    ).toBe(false);
+  });
+
+  it('校验摘要上报、存档头、重建基线与当场确认操作及结果', () => {
+    const summary = {
+      unmetDemand: { consumerGood: 0, highTech: 45 },
+      throughRouteCongestion: [
+        {
+          fromPairId: 'a_b',
+          fromKind: 'highway' as const,
+          toPairId: 'a_c',
+          toKind: 'rail' as const,
+          factorMilli: 1000,
+        },
+      ],
+    };
+    expect(syncSummaryReportSchema.parse(summary)).toEqual(summary);
+    expect(
+      syncSummaryReportSchema.safeParse({
+        ...summary,
+        throughRouteCongestion: [{ ...summary.throughRouteCongestion[0], factorMilli: 999 }],
+      }).success,
+    ).toBe(false);
+
+    const header = {
+      saveSeq: 3,
+      saveFile: 'saves/p_1_1/full.ctsv.gz',
+      saveHash: VALID_SHA256,
+      saveMoney: -120_000,
+      schemaVersion: 1,
+      configVersion: 1,
+    };
+    expect(saveHeaderSchema.parse(header)).toEqual(header);
+    expect(saveHeaderSchema.safeParse({ ...header, saveHash: 'A'.repeat(64) }).success).toBe(false);
+    expect(saveHeaderSchema.safeParse({ ...header, saveHash: 'a'.repeat(63) }).success).toBe(false);
+
+    const rebuild = {
+      saveHash: VALID_SHA256,
+      fullChanges: buildEmptyChanges(),
+      creditsApplied: 4,
+    };
+    expect(baselineRebuildSchema.parse(rebuild)).toEqual(rebuild);
+    expect(baselineRebuildSchema.safeParse({ ...rebuild, saveHash: 'bad' }).success).toBe(false);
+
+    const op = {
+      opId: 'op_1',
+      type: 'build_border' as const,
+      pairId: 'c_1_1_1_c_1_1_2',
+      kind: 'highway' as const,
+      cell: 128,
+      constructionId: 501,
+      schemeCost: 120_000,
+      schemeFinishAt: 1_700_000_120_000,
+    };
+    expect(immediateOpSchema.parse(op)).toEqual(op);
+    expect(immediateOpSchema.safeParse({ ...op, cell: 256 }).success).toBe(false);
+
+    const reasons = [
+      'TAKEN_BY_NEIGHBOR',
+      'NEIGHBOR_PROTECTED',
+      'NOT_CONNECTED_MAIN_NET',
+      'CELL_UNBUILDABLE',
+      'TOO_CLOSE',
+      'COOLDOWN',
+      'ALREADY_EXISTS',
+      'OFFLINE_REQUIRED',
+    ] as const;
+    expect(immediateOpReasonCodeSchema.options).toEqual(reasons);
+    for (const reasonCode of reasons) {
+      const result = {
+        opId: 'op_1',
+        type: 'build_border' as const,
+        pairId: 'c_1_1_1_c_1_1_2',
+        kind: 'highway' as const,
+        status: 'rejected' as const,
+        reasonCode,
+      };
+      expect(immediateOpResultSchema.parse(result)).toEqual(result);
+    }
+  });
+
+  it('校验 cityInbox、offlineClaim、regionResult 与 executedAdResult 结构', () => {
+    const inbox = {
+      creditSeq: 10,
+      portsVersion: 3,
+      mailVersion: 7,
+      adjustFlag: true,
+      tollPending: 2500,
+    };
+    expect(cityInboxSchema.parse(inbox)).toEqual(inbox);
+
+    const claim = {
+      id: 'p_1_1_1700000000000',
+      fromTime: 1_700_000_000_000,
+      toTime: 1_700_003_600_000,
+      capHours: 12,
+      extraHours: 0,
+      taxByClass: {
+        residential: 50_000,
+        commercial: 30_000,
+        industrial: 20_000,
+        agricultural: 10_000,
+      },
+      maintenance: 40_000,
+      tollsShown: 5_000,
+      doubled: false,
+      extended: false,
+    };
+    expect(offlineClaimSummarySchema.parse(claim)).toEqual(claim);
+    expect(
+      offlineClaimSummarySchema.safeParse({ ...claim, toTime: claim.fromTime - 1 }).success,
+    ).toBe(false);
+
+    const regionResult = {
+      regionId: 'c_1_1',
+      gameDate: 12,
+      saleRates: { 'consumerGood:2:region': 850, 'highTech:4:foreign': 1000 },
+      visitorsShort: 320,
+      visitorsLong: 80,
+      shoppers: 150,
+    };
+    expect(regionResultSummarySchema.parse(regionResult)).toEqual(regionResult);
+    expect(
+      regionResultSummarySchema.safeParse({ ...regionResult, saleRates: { bad: 1001 } }).success,
+    ).toBe(false);
+
+    for (const purpose of adGrantPurposeSchema.options) {
+      const adResult = {
+        adGrantId: `ad_${purpose}`,
+        purpose,
+        targetId: 'obj_1',
+        speedupSec: purpose === 'speed_up_construction' ? 1800 : undefined,
+        creditSeq: purpose === 'video_money' ? 9 : undefined,
+      };
+      expect(executedAdResultSchema.parse(adResult)).toEqual(adResult);
+    }
+  });
+
+  it('校验 city.sync 请求/响应与 credit.list 请求/响应并接入统一请求联合', () => {
+    const syncReq = buildCitySyncRequest({
+      partIndex: 2,
+      partCount: 3,
+      saveHeader: {
+        saveSeq: 1,
+        saveFile: 'saves/p_1_1/full.ctsv.gz',
+        saveHash: VALID_SHA256,
+        saveMoney: 3_450_000,
+        schemaVersion: 1,
+        configVersion: 1,
+      },
+      baselineRebuild: {
+        saveHash: VALID_SHA256,
+        fullChanges: buildEmptyChanges(),
+        creditsApplied: 1,
+      },
+      immediateOps: [
+        {
+          opId: 'op_connect',
+          type: 'connect_border',
+          pairId: 'c_1_1_1_c_1_1_2',
+          kind: 'rail',
+          constructionId: 88,
+          schemeCost: 60_000,
+          schemeFinishAt: 1_700_000_090_000,
+        },
+      ],
+    });
+    expect(citySyncRequestSchema.parse(syncReq)).toEqual(syncReq);
+    expect(gameRequestSchema.parse(syncReq)).toEqual(syncReq);
+
+    expect(
+      citySyncRequestSchema.safeParse(buildCitySyncRequest({ partIndex: 3, partCount: 2 })).success,
+    ).toBe(false);
+    expect(
+      gameRequestSchema.safeParse(buildCitySyncRequest({ partIndex: 3, partCount: 2 })).success,
+    ).toBe(false);
+    expect(
+      citySyncRequestSchema.safeParse(buildCitySyncRequest({ partIndex: 0, partCount: 1 })).success,
+    ).toBe(false);
+    expect(
+      citySyncRequestSchema.safeParse(buildCitySyncRequest({ expenseReported: -1 })).success,
+    ).toBe(false);
+
+    const syncRes = buildCitySyncResult({
+      adjustDelta: -5_000,
+      adjustPending: 0,
+      offlineClaim: {
+        id: 'p_1_1_1700000000000',
+        fromTime: 1_700_000_000_000,
+        toTime: 1_700_001_200_000,
+        capHours: 12,
+        extraHours: 0,
+        taxByClass: { residential: 100, commercial: 200, industrial: 300, agricultural: 400 },
+        maintenance: 250,
+        tollsShown: 0,
+        doubled: false,
+        extended: false,
+      },
+      regionResult: {
+        regionId: 'c_1_1',
+        gameDate: 5,
+        saleRates: { 'agriculture:1:local': 1000 },
+        visitorsShort: 10,
+        visitorsLong: 2,
+        shoppers: 5,
+      },
+      adResults: [
+        {
+          adGrantId: 'ad_1',
+          purpose: 'speed_up_construction',
+          targetId: '301',
+          speedupSec: 1800,
+        },
+      ],
+      immediateOpResults: [
+        {
+          opId: 'op_connect',
+          type: 'connect_border',
+          pairId: 'c_1_1_1_c_1_1_2',
+          kind: 'rail',
+          status: 'accepted',
+        },
+      ],
+      maintenance: { active: true, until: '04:00' },
+    });
+    expect(citySyncResultSchema.parse(syncRes)).toEqual(syncRes);
+    expect(
+      citySyncResultSchema.safeParse(buildCitySyncResult({ syncIntervalSec: 0 })).success,
+    ).toBe(false);
+
+    const creditReq = {
+      protocolVersion: PROTOCOL_VERSION,
+      action: 'credit.list' as const,
+      cityId: 'p_1_1',
+      afterSeq: 1,
+    };
+    expect(creditListRequestSchema.parse(creditReq)).toEqual(creditReq);
+    expect(gameRequestSchema.parse(creditReq)).toEqual(creditReq);
+    expect(creditListRequestSchema.safeParse({ ...creditReq, afterSeq: -1 }).success).toBe(false);
+
+    const credits = Array.from({ length: MAX_CREDIT_LIST_LIMIT }, (_, idx) => ({
+      id: `toll:p_1_1_${String(idx + 1)}`,
+      seq: idx + 1,
+      source: 'toll' as const,
+      sourceId: `p_1_1_${String(idx + 1)}`,
+      amount: 100,
+      gameDate: 1,
+      createdAt: 1_700_000_000_000 + idx,
+    }));
+    const creditRes = {
+      serverTime: 1_700_000_001_000,
+      credits,
+      latestSeq: MAX_CREDIT_LIST_LIMIT,
+    };
+    expect(creditListResultSchema.parse(creditRes)).toEqual(creditRes);
+    expect(
+      creditListResultSchema.safeParse({
+        ...creditRes,
+        credits: [...credits, { ...credits[0], id: 'toll:overflow', seq: 101 }],
+      }).success,
+    ).toBe(false);
+  });
+
+  it('严格拒绝超出数量/尺寸/键格式上限的同步负载（防 DoS 与写放大）', () => {
+    const validBuilding = {
+      id: 1,
+      type: 'residential' as const,
+      anchorX: 0,
+      anchorY: 0,
+      width: 16,
+      depth: 16,
+      doorRoadId: 1,
+      category: 'apartment',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low' as const,
+      stars: 1,
+      residentsByEdu: [1, 0, 0, 0] as [number, number, number, number],
+      jobsByStars: [0, 0, 0, 0] as [number, number, number, number],
+      status: 'active' as const,
+      statusSince: 1_700_000_000_000,
+    };
+    expect(syncBuildingSchema.safeParse(validBuilding).success).toBe(true);
+    expect(syncBuildingSchema.safeParse({ ...validBuilding, width: 17 }).success).toBe(false);
+    expect(syncBuildingSchema.safeParse({ ...validBuilding, depth: 17 }).success).toBe(false);
+
+    const overflowTiles = Array.from({ length: 4_097 }, (_, idx) => idx);
+    expect(
+      syncRoadSegmentSchema.safeParse({
+        id: 1,
+        grade: 'two_lane',
+        elevated: false,
+        tiles: overflowTiles,
+        length: 4_097,
+      }).success,
+    ).toBe(false);
+    expect(
+      syncRailSegmentSchema.safeParse({ id: 1, tiles: overflowTiles, length: 4_097 }).success,
+    ).toBe(false);
+
+    const oneZonePatch = {
+      start: 0,
+      count: 1,
+      zone: 'residential' as const,
+      densityCap: 'low' as const,
+    };
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({ zonePatches: Array.from({ length: 2_049 }, () => oneZonePatch) }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({
+          buildingsUpsert: Array.from({ length: 2_001 }, (_, i) => ({
+            ...validBuilding,
+            id: i + 1,
+          })),
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({ buildingsRemove: Array.from({ length: 2_001 }, (_, i) => i + 1) }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({
+          roadsUpsert: Array.from({ length: 2_001 }, (_, i) => ({
+            id: i + 1,
+            grade: 'two_lane' as const,
+            elevated: false,
+            tiles: [1],
+            length: 1,
+          })),
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({ roadsRemove: Array.from({ length: 2_001 }, (_, i) => i + 1) }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({
+          railsUpsert: Array.from({ length: 2_001 }, (_, i) => ({
+            id: i + 1,
+            tiles: [1],
+            length: 1,
+          })),
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({ railsRemove: Array.from({ length: 2_001 }, (_, i) => i + 1) }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({
+          objectsUpsert: Array.from({ length: 1_001 }, (_, i) => ({
+            id: i + 1,
+            kind: 'park' as const,
+            subtype: 'park',
+            level: 1,
+            anchorX: 0,
+            anchorY: 0,
+            width: 1,
+            depth: 1,
+            status: 'active' as const,
+            startedAt: 1_700_000_000_000,
+            finishAt: 1_700_000_000_000,
+          })),
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({ objectsRemove: Array.from({ length: 1_001 }, (_, i) => i + 1) }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({
+          constructionsUpsert: Array.from({ length: 501 }, (_, i) => ({
+            id: i + 1,
+            objectId: i + 1,
+            kind: 'build' as const,
+            fromLevel: 0,
+            toLevel: 1,
+            paid: 100,
+            startedAt: 1_700_000_000_000,
+            finishAt: 1_700_000_010_000,
+            undoUntil: 1_700_000_010_000,
+          })),
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({
+          constructionsCancel: {
+            cancelledIds: Array.from({ length: 501 }, (_, i) => i + 1),
+            clientCancelledBorderConstructionIds: [],
+          },
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      syncChangesSchema.safeParse(
+        buildEmptyChanges({
+          constructionsCancel: {
+            cancelledIds: [],
+            clientCancelledBorderConstructionIds: Array.from({ length: 501 }, (_, i) => i + 1),
+          },
+        }),
+      ).success,
+    ).toBe(false);
+
+    expect(
+      citySyncRequestSchema.safeParse(
+        buildCitySyncRequest({
+          immediateOps: Array.from({ length: 17 }, (_, i) => ({
+            opId: `op_${String(i)}`,
+            type: 'build_border' as const,
+            pairId: 'c_1_1_1_c_1_1_2',
+            kind: 'highway' as const,
+            cell: 10,
+          })),
+        }),
+      ).success,
+    ).toBe(false);
+
+    expect(
+      syncSummaryReportSchema.safeParse({
+        unmetDemand: { 'bad.key': 10 },
+        throughRouteCongestion: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      syncSummaryReportSchema.safeParse({
+        unmetDemand: { $set: 10 },
+        throughRouteCongestion: [],
+      }).success,
+    ).toBe(false);
+    const tooManyDemandKeys: Record<string, number> = {};
+    for (let i = 0; i < 65; i++) {
+      tooManyDemandKeys[`item_${String(i)}`] = i;
+    }
+    expect(
+      syncSummaryReportSchema.safeParse({
+        unmetDemand: tooManyDemandKeys,
+        throughRouteCongestion: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      syncSummaryReportSchema.safeParse({
+        unmetDemand: {},
+        throughRouteCongestion: Array.from({ length: 65 }, (_, i) => ({
+          fromPairId: `p_${String(i)}`,
+          fromKind: 'highway' as const,
+          toPairId: `q_${String(i)}`,
+          toKind: 'highway' as const,
+          factorMilli: 1_000,
+        })),
+      }).success,
+    ).toBe(false);
+  });
+});

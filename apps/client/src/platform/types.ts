@@ -31,6 +31,19 @@ export type TerrainDownloader = (fileId: string, cacheKey: string) => Promise<Ui
 /** 按缓存键清除已损坏或失效的本地地形缓存。 */
 export type TerrainCacheEvictor = (cacheKey: string) => void;
 
+/** 上传云存储二进制文件（如完整城市存档），返回云存储 fileID 或路径。 */
+export type CloudFileUploader = (cloudPath: string, bytes: Uint8Array) => Promise<string>;
+
+/** 下载云存储二进制文件（支持 fileID 或云存储路径）。 */
+export type CloudFileDownloader = (fileIdOrPath: string) => Promise<Uint8Array>;
+
+/** 本地二进制存储接口（供 A/B 双份存档写入与回退读取使用）。 */
+export interface BinaryStorage {
+  readLocalBytes: (key: string) => Uint8Array | null;
+  writeLocalBytes: (key: string, bytes: Uint8Array) => void;
+  removeLocalBytes: (key: string) => void;
+}
+
 /** 前后台切换监听。 */
 export interface LifecycleListener {
   onShow: () => void;
@@ -54,7 +67,7 @@ export interface PrivacyAuthorizationRequest {
 }
 
 /** 微信和网页各实现一份，上层只依赖这个接口。 */
-export interface Platform {
+export interface Platform extends BinaryStorage {
   readonly canvas: ICanvas;
   viewport(): Viewport;
   safeInsets(): SafeInsets;
@@ -62,7 +75,12 @@ export interface Platform {
   storage: KeyValueStorage;
   downloadTerrain: TerrainDownloader;
   evictTerrainCache: TerrainCacheEvictor;
+  uploadCloudFile: CloudFileUploader;
+  downloadCloudFile: CloudFileDownloader;
+  onAppUpdateReady(listener: () => void): () => void;
+  applyAppUpdate(): void;
   onLifecycle(listener: LifecycleListener): () => void;
+  onNetworkOnline(listener: () => void): () => void;
   requestTextInput(request: TextInputRequest): void;
   dismissTextInput(): void;
   onNeedPrivacyAuthorization(handler: (request: PrivacyAuthorizationRequest) => void): () => void;

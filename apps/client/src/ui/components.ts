@@ -128,6 +128,7 @@ function drawButtonBody(
   return g;
 }
 
+/** 绘制单段圆弧（内部复用）。 */
 function drawArcSegment(
   g: Graphics,
   cx: number,
@@ -137,6 +138,63 @@ function drawArcSegment(
 ): Graphics {
   const [start, end] = angles;
   return g.moveTo(cx + r * Math.cos(start), cy + r * Math.sin(start)).arc(cx, cy, r, start, end);
+}
+
+interface ArcCenter {
+  readonly x: number;
+  readonly y: number;
+  readonly radius: number;
+}
+
+/** 在圆弧末端沿顺时针切线绘制三角形箭头。 */
+function drawArcArrowhead(
+  g: Graphics,
+  center: ArcCenter,
+  endAngle: number,
+  style: { readonly size: number; readonly color: number },
+): void {
+  const { x: cx, y: cy, radius: r } = center;
+  const px = cx + r * Math.cos(endAngle);
+  const py = cy + r * Math.sin(endAngle);
+  const tx = -Math.sin(endAngle);
+  const ty = Math.cos(endAngle);
+  const rx = Math.cos(endAngle);
+  const ry = Math.sin(endAngle);
+  const tipX = px + tx * style.size * 0.7;
+  const tipY = py + ty * style.size * 0.7;
+  const baseX = px - tx * style.size * 0.55;
+  const baseY = py - ty * style.size * 0.55;
+  const halfW = style.size * 0.65;
+  g.poly([
+    tipX,
+    tipY,
+    baseX + rx * halfW,
+    baseY + ry * halfW,
+    baseX - rx * halfW,
+    baseY - ry * halfW,
+  ]).fill(style.color);
+}
+
+/** 绘制对称双圆弧循环刷新图标，供 N2 版本更新与顶部待同步状态标记共用。 */
+export function drawRefreshArrows(
+  g: Graphics,
+  center: ArcCenter,
+  strokeColor: number,
+  strokeWidth: number,
+): void {
+  const arcPairs: readonly (readonly [number, number])[] = [
+    [-Math.PI * 0.85, -Math.PI * 0.14],
+    [Math.PI * 0.15, Math.PI * 0.86],
+  ];
+  const arrowSize = Math.max(3.5, strokeWidth * 1.45);
+  for (const pair of arcPairs) {
+    drawArcSegment(g, center.x, center.y, center.radius, pair).stroke({
+      color: strokeColor,
+      width: strokeWidth,
+      cap: 'round',
+    });
+    drawArcArrowhead(g, center, pair[1], { size: arrowSize, color: strokeColor });
+  }
 }
 
 /** 创建标准圆角立体按钮，统一接入 @pixi/ui 的 ButtonContainer 与 44px 最小点击区。 */
@@ -384,17 +442,91 @@ export function createOfflineBadge(diameter: number): Container {
     .circle(r, r, r)
     .fill(color.gray)
     .stroke({ color: color.textSecondary, width: 1.5 });
-  drawArcSegment(g, r, r + 3, r * 0.56, [Math.PI * 1.2, Math.PI * 1.8]).stroke({
+  drawArcSegment(g, r, r + 3.5, r * 0.56, [Math.PI * 1.2, Math.PI * 1.8]).stroke({
     color: color.textPrimary,
     width: 1.8,
   });
-  drawArcSegment(g, r, r + 3, r * 0.3, [Math.PI * 1.2, Math.PI * 1.8]).stroke({
+  drawArcSegment(g, r, r + 3.5, r * 0.3, [Math.PI * 1.2, Math.PI * 1.8]).stroke({
     color: color.textPrimary,
     width: 1.8,
   });
-  g.moveTo(r * 0.35, r * 0.35)
-    .lineTo(diameter - r * 0.35, diameter - r * 0.35)
+  g.circle(r, r + 4, Math.max(1.2, r * 0.12)).fill(color.textPrimary);
+  g.moveTo(r * 0.32, r * 0.32)
+    .lineTo(diameter - r * 0.32, diameter - r * 0.32)
     .stroke({ color: color.dangerLight, width: 2.2 });
+  view.addChild(g);
+  return view;
+}
+
+/** 绘制 N2 蓝色圆角方形循环刷新图标。 */
+export function createRefreshIcon(dim: number): Container {
+  const view = new Container();
+  const corner = Math.max(radius.s, Math.round(dim * 0.2));
+  const g = new Graphics()
+    .roundRect(0, 0, dim, dim, corner)
+    .fill(color.refreshBlue)
+    .stroke({ color: color.refreshBlueBorder, width: 2 })
+    .roundRect(3, 3, dim - 6, Math.max(6, Math.round(dim * 0.36)), Math.max(4, corner - 3))
+    .fill({ color: color.refreshBlueLight, alpha: 0.35 });
+  drawRefreshArrows(
+    g,
+    { x: dim / 2, y: dim / 2, radius: dim * 0.25 },
+    color.textPrimary,
+    Math.max(2.5, dim * 0.08),
+  );
+  view.addChild(g);
+  return view;
+}
+
+/** 绘制顶部待同步状态标记（在线且有待传批次或正在同步时显示）。 */
+export function createSyncPendingBadge(pendingCount: number, height: number): Container {
+  const view = new Container();
+  const hasCount = pendingCount > 0;
+  const countText = pendingCount > 9 ? '9+' : String(pendingCount);
+  const label = hasCount
+    ? createText(
+        countText,
+        { fill: color.cyanLight, fontSize: fontSize.xs, fontWeight: 'bold' },
+        false,
+      )
+    : null;
+  const badgeW = label ? Math.max(36, height + Math.ceil(label.width) + 6) : height;
+  const r = height / 2;
+
+  const g = new Graphics()
+    .roundRect(0, 0, badgeW, height, r)
+    .fill({ color: color.cyanDark, alpha: 0.94 })
+    .stroke({ color: color.cyanLight, width: 1.5 });
+  drawRefreshArrows(g, { x: r, y: r, radius: r * 0.48 }, color.cyanLight, 1.7);
+  view.addChild(g);
+
+  if (label) {
+    label.position.set(height, Math.round((height - label.height) / 2));
+    view.addChild(label);
+  }
+  return view;
+}
+
+/** 绘制 N3 顶部维护条矢量扳手与工具图标。 */
+export function createMaintenanceWrenchIcon(dim: number): Container {
+  const view = new Container();
+  const g = new Graphics();
+  const pad = dim * 0.18;
+  const end = dim - pad;
+  // 左上到右下的起子杆 + 红色手柄
+  g.moveTo(pad, pad)
+    .lineTo(dim * 0.62, dim * 0.62)
+    .stroke({ color: color.textSecondary, width: 2.2, cap: 'round' });
+  g.moveTo(dim * 0.58, dim * 0.58)
+    .lineTo(end, end)
+    .stroke({ color: color.dangerLight, width: 3.4, cap: 'round' });
+  // 左下到右上的扳手杆 + 开口头
+  g.moveTo(pad, end)
+    .lineTo(end - 2, pad + 2)
+    .stroke({ color: color.textPrimary, width: 2.6, cap: 'round' });
+  g.circle(end - 1, pad + 1, dim * 0.18)
+    .fill(color.maintenanceBg)
+    .stroke({ color: color.textPrimary, width: 2 });
   view.addChild(g);
   return view;
 }

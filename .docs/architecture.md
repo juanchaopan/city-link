@@ -68,7 +68,7 @@ flowchart LR
 | 小游戏客户端     | `apps/client`   | TypeScript、PixiJS、@pixi/ui、@pixi/layout、Vite | 地图绘制、交互、本地模拟、离线补算、离线队列；构建网页版与微信版 | 本地存档（双份写）和没同步的操作 | 无                                          | `game` 云函数、云存储、微信 API      |
 | 服务端           | `apps/server`   | TypeScript、微信云函数、esbuild                  | 身份、世界、地形、城市、货运和入账、运营                         | 见“数据”                         | `game` 云函数的 action、广告回调、定时 tick | 云数据库、云存储、内容安全、订阅消息 |
 | 协议库           | `libs/protocol` | TypeScript、zod                                  | 接口定义、错误码和协议版本                                       | 无                               | 类型和校验器                                | 无                                   |
-| 规则库           | `libs/sim`      | TypeScript                                       | 手机模拟、服务端校验和地区结算共用的规则                         | 无                               | 函数和配置表                                | `libs/protocol`                      |
+| 规则库           | `libs/sim`      | TypeScript、fflate                               | 手机模拟、服务端校验、存档/已核数据编解码和地区结算共用的规则    | 无                               | 函数、编解码器和配置表                      | `libs/protocol`                      |
 | 地形库           | `libs/terrain`  | TypeScript、fflate                               | 河网骨架、地形生成（服务端）与独立轻量二进制编解码（`@city-link/terrain/codec`，两端共用） | 无 | 函数与编解码器 | 无 |
 | 机器人（计划中） | `tools/bots`    | TypeScript、云开发 Node SDK                      | 内测用：下载存档、无界面模拟、按规则造城、同步、上传             | 无                               | 无                                          | `game` 云函数、`libs/sim`            |
 
@@ -133,6 +133,7 @@ flowchart LR
 
 ### `libs/sim`
 
+- `fflate` — 完整存档与已核数据文件纯 JS 同步 gzip 压缩与解压（仅用 `gzipSync` / `gunzipSync`，无 DOM / `eval` / wasm，兼容微信小游戏、浏览器内存后端与云函数；详见 ADR-0012）（MIT）
 - `vitest` — 单元测试框架（MIT）
 
 ### `libs/terrain`
@@ -452,7 +453,7 @@ sequenceDiagram
 | 共用规则         | 只用整数和定点数，lint 禁用浮点函数、随机数和本地时间；跨引擎金标准测试见“代码结构与分层”                                                                                                                                                                                                                                                                                                                                                                                       |
 | 日志、指标、追踪 | 每个请求生成 requestId 写结构化日志，日志里 openid 只写哈希；sync_audit 每游戏日记核了几次、截断了几次；ops 记地区结算延迟和 job_queue 重试，超过阈值时告警                                                                                                                                                                                                                                                                                                                     |
 | 错误处理         | 错误码定义在 `libs/protocol`：会话过期、城市已结束、同步冲突、配置版本太旧、协议不兼容、截断、修线头被拒；可重试和不可重试分开；未知错误只返回 requestId                                                                                                                                                                                                                                                                                                                        |
-| 限流和幂等       | 每玩家每分钟限制 action 次数；同步带 batch_id，同一批次重发时按 last_batch_result 返回上次的结果，当场确认的操作按记下的清单原样回复；盖章以后的写入没做完时，下一次进入游戏或同步先照 last_batch_result 补建离线记录、启动城市结束任务、重做当场确认的操作，其余接口和城市摘要由下一次同步重判、重写；盖章以后的事务看到 sync_seq 已被更新的同步盖过、或城市已不在用，就停手；入账按“来源:来源编号”防重；广告回调按 transaction_id 防重；直接领取按“玩家_用途_日期_第几次”防重 |
+| 限流和幂等       | 云函数实例内存滑窗限流（按 openid 哈希桶限制每玩家每分钟请求次数，默认 60 次/分钟，支持 `ops_switch` 动态调参并设桶数上限防内存膨胀，零额外数据库读写费用；详见 ADR-0013）；同步带 batch_id，同一批次重发时按 last_batch_result 返回上次的结果，当场确认的操作按记下的清单原样回复；盖章以后的写入没做完时，下一次进入游戏或同步先照 last_batch_result 补建离线记录、启动城市结束任务、重做当场确认的操作，其余接口和城市摘要由下一次同步重判、重写；盖章以后的事务看到 sync_seq 已被更新的同步盖过、或城市已不在用，就停手；入账按“来源:来源编号”防重；广告回调按 transaction_id 防重；直接领取按“玩家_用途_日期_第几次”防重 |
 | API 版本         | 请求带协议版本，服务端兼容当前和上一版；过旧版本提示更新小游戏，协议不兼容时整屏只有“重启”                                                                                                                                                                                                                                                                                                                                                                                      |
 | 功能开关         | `ops_switch`：广告直接领取和每种用途每天的次数、新手引导、各视频触点、暂停新玩家进入、同步间隔（默认 2 分钟）、结算周期（默认 1 个游戏日）、结算总开关、暂停全部接口期限、最低客户端版本；函数实例里缓存 60 秒，改了一分钟内生效                                                                                                                                                                                                                                                |
 
@@ -499,4 +500,4 @@ sequenceDiagram
 - 10 级以后的内容（摩天楼、高铁）：等级表和配置表按版本扩展。
 - Cocos Creator：ADR-0003 真机验证失败时，`libs/*`、`net` 和服务端可以保留，只换掉 `render`、`ui` 和 `platform`。
 
-Last changed: #27 (2026-12-04)
+Last changed: #29 (2026-12-04)

@@ -34,6 +34,10 @@ const VALID_SCREENS = new Set<GalleryScreenId>([
   'A2-error',
   'N1',
   'city',
+  'n2-optional',
+  'n2-required',
+  'n3-maintenance',
+  'city-sync-pending',
 ]);
 
 const SWATCH_COLORS: readonly number[] = [
@@ -66,6 +70,8 @@ const NOOP_ACTIONS: StartFlowUiActions = {
   onSubmitName: () => undefined,
   onTakeoverHere: () => undefined,
   onStartNewCity: () => undefined,
+  onDismissUpdate: () => undefined,
+  onRestartUpdate: () => undefined,
 };
 
 function parseScreenParam(): GalleryScreenId | null {
@@ -161,7 +167,7 @@ function buildOverviewPage(metrics: UiLayoutMetrics, terrain: TerrainData): Cont
   page.addChild(mini);
 
   const hint = createText(
-    '单屏预览：?screen=L1 | L1-offline | L2 | L2-declined | A1 | A1b | A2 | A2-error | N1 | city',
+    '单屏预览：?screen=L1 | L2 | A1 | A1b | A2 | N1 | city | n2-optional | n2-required | n3-maintenance | city-sync-pending',
     {
       fill: tokens.color.textSecondary,
       fontSize: tokens.fontSize.xs,

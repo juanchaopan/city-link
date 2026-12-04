@@ -1,5 +1,10 @@
 import { Container } from 'pixi.js';
-import type { CityScreenState, PreviewScreenState, StartFlowState } from '../game/start-flow';
+import type {
+  CityScreenState,
+  PreviewScreenState,
+  StartFlowState,
+  UpdateOverlayMode,
+} from '../game/start-flow';
 import type { Store } from '../game/store';
 import {
   type CityScreenView,
@@ -12,6 +17,7 @@ import { createNamingScreen } from './screens/naming-screen';
 import { createPreviewScreen, type PreviewScreenView } from './screens/preview-screen';
 import { createPrivacyScreen } from './screens/privacy-screen';
 import type { ScreenView, StartFlowUiActions, UiLayoutMetrics } from './screens/types';
+import { createUpdateOverlay } from './screens/update-overlay';
 
 export interface RootViewHandle {
   readonly view: Container;
@@ -59,6 +65,15 @@ export function canUpdateCityHudInPlace(
   );
 }
 
+/** 归一化当前是否需要顶层挂载 N2 版本更新覆盖层（L2 隐私页期间暂缓兼容更新小卡，强制更新仍立即显示）。 */
+export function resolveUpdateOverlayMode(state: StartFlowState): UpdateOverlayMode {
+  const mode = state.updateOverlay ?? 'none';
+  if (mode === 'optional' && state.screen === 'privacy') {
+    return 'none';
+  }
+  return mode;
+}
+
 function buildScreenView(
   metrics: UiLayoutMetrics,
   state: StartFlowState,
@@ -82,37 +97,75 @@ function buildScreenView(
   }
 }
 
-/** 根视图：订阅 StartFlowState 并按当前画面挂载对应页面，局部变化复用纹理、切屏时销毁旧视图释放显存。 */
+interface OverlayHost {
+  readonly layer: Container;
+  sync(next: StartFlowState): void;
+  destroy(): void;
+}
+
+function createOverlayHost(metrics: UiLayoutMetrics, actions: StartFlowUiActions): OverlayHost {
+  const layer = new Container();
+  layer.label = 'root-overlay-layer';
+  let current: ScreenView | null = null;
+  let lastMode: UpdateOverlayMode = 'none';
+
+  return {
+    layer,
+    sync(next) {
+      const nextMode = resolveUpdateOverlayMode(next);
+      if (nextMode === lastMode) return;
+      if (current) {
+        layer.removeChild(current.view);
+        current.destroy();
+        current = null;
+      }
+      if (nextMode !== 'none') {
+        current = createUpdateOverlay(metrics, nextMode, actions);
+        layer.addChild(current.view);
+      }
+      lastMode = nextMode;
+    },
+    destroy() {
+      if (current) {
+        current.destroy();
+        current = null;
+      }
+    },
+  };
+}
+
+/** 根视图：订阅 StartFlowState 并按当前画面挂载对应页面，顶层叠加 N2 更新覆盖层，局部变化复用纹理、切屏销毁旧视图释放显存。 */
 export function createRootView(
   metrics: UiLayoutMetrics,
   store: Store<StartFlowState>,
   actions: StartFlowUiActions,
 ): RootViewHandle {
   const root = new Container();
+  const screenLayer = new Container();
+  screenLayer.label = 'root-screen-layer';
+  const overlayHost = createOverlayHost(metrics, actions);
+  root.addChild(screenLayer);
+  root.addChild(overlayHost.layer);
+
   let currentScreen: ScreenView | null = null;
   let lastState: StartFlowState | null = null;
 
   const renderState = (next: StartFlowState) => {
     if (currentScreen && canUpdatePreviewInPlace(lastState, next)) {
       (currentScreen as PreviewScreenView).updateState(next);
-      lastState = next;
-      return;
-    }
-    if (currentScreen && canUpdateCityHudInPlace(lastState, next)) {
+    } else if (currentScreen && canUpdateCityHudInPlace(lastState, next)) {
       (currentScreen as CityScreenView).updateHud(next);
-      lastState = next;
-      return;
+    } else {
+      if (currentScreen) {
+        screenLayer.removeChild(currentScreen.view);
+        currentScreen.destroy();
+        currentScreen = null;
+      }
+      currentScreen = buildScreenView(metrics, next, actions);
+      screenLayer.addChild(currentScreen.view);
     }
-
-    if (currentScreen) {
-      root.removeChild(currentScreen.view);
-      currentScreen.destroy();
-      currentScreen = null;
-    }
-
-    currentScreen = buildScreenView(metrics, next, actions);
     lastState = next;
-    root.addChild(currentScreen.view);
+    overlayHost.sync(next);
   };
 
   renderState(store.get());
@@ -122,6 +175,7 @@ export function createRootView(
     view: root,
     destroy() {
       unsubscribe();
+      overlayHost.destroy();
       if (currentScreen) {
         currentScreen.destroy();
         currentScreen = null;

@@ -178,4 +178,43 @@ describe('运营服务', () => {
     expect(db.jobs.has('open_region_c_2_1')).toBe(true);
     expect(tick.generatedSlots).toBe(1);
   });
+
+  it('ops_switch 正确读取并夹紧 sync_interval_sec、rate_limit_per_min 与 maintenance，并支持幂等入队 city_end', async () => {
+    const db = createMemoryDatabase();
+    const switchRepo = createMemoryOpsSwitchRepository(db);
+    const jobRepo = createMemoryJobQueueRepository(db);
+    const nowMs = 5_000;
+    const ops = createOpsService({
+      now: () => nowMs,
+      switchRepository: switchRepo,
+      jobRepository: jobRepo,
+    });
+
+    // 默认值
+    expect(await ops.getSyncIntervalSec()).toBe(120);
+    expect(await ops.getRateLimitPerMin()).toBe(60);
+    expect(await ops.getMaintenanceStatus()).toEqual({ active: false });
+
+    // 超界夹紧与维护对象解析
+    await switchRepo.setSwitch('sync_interval_sec', 5, nowMs);
+    await switchRepo.setSwitch('rate_limit_per_min', 99_999, nowMs);
+    await switchRepo.setSwitch('maintenance', { active: true, until: '05:30' }, nowMs);
+    ops.invalidateSwitchCache();
+    expect(await ops.getSyncIntervalSec()).toBe(15);
+    expect(await ops.getRateLimitPerMin()).toBe(6_000);
+    expect(await ops.getMaintenanceStatus()).toEqual({ active: true, until: '05:30' });
+
+    await switchRepo.setSwitch('sync_interval_sec', 9_999, nowMs);
+    await switchRepo.setSwitch('rate_limit_per_min', 2, nowMs);
+    ops.invalidateSwitchCache();
+    expect(await ops.getSyncIntervalSec()).toBe(3_600);
+    expect(await ops.getRateLimitPerMin()).toBe(10);
+
+    // city_end 按 city_end_${cityId} 幂等入队
+    const j1 = await ops.enqueueCityEndJob('p1_1', 'bankrupt');
+    const j2 = await ops.enqueueCityEndJob('p1_1', 'bankrupt');
+    expect(j1.id).toBe('city_end_p1_1');
+    expect(j2.id).toBe('city_end_p1_1');
+    expect(db.jobs.size).toBe(1);
+  });
 });

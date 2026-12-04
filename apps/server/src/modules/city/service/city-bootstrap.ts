@@ -1,44 +1,31 @@
 import type { ActiveCityBootstrap, NameStatus, PendingCredit } from '@city-link/protocol';
-import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
+import { BALANCE_CONFIG_V1, CONFIG_VERSION, VERIFIED_DATA_VERSION } from '@city-link/sim';
 import type { PlayerDoc } from '../../identity';
 import { DAY_MS, deriveCitySeed } from '../../shared';
 import { buildTerrainCacheKey } from '../../terrain';
+import type { CreditCounterDoc, CreditDoc } from '../../trade';
 import type { SlotContext } from '../../world';
 import type {
   CityDoc,
   CityInboxDoc,
   CitySummaryDoc,
   CreateCityTxInput,
-  CreditCounterDoc,
-  CreditDoc,
 } from '../repository/city-repository';
 
 const INITIAL_SCHEMA_VERSION = 1;
-
-function toPendingCredit(doc: CreditDoc): PendingCredit {
-  return {
-    id: doc.id,
-    seq: doc.seq,
-    source: doc.source,
-    sourceId: doc.source_id,
-    amount: doc.amount,
-    gameDate: doc.game_date,
-    createdAt: doc.created_at,
-  };
-}
 
 /** 组装返回给客户端的在用城市启动数据（不含地形二进制，仅传 fileId 与缓存键）。 */
 export function buildActiveCityBootstrap(
   city: CityDoc,
   slotCtx: SlotContext,
-  pendingCredits: readonly CreditDoc[],
+  pendingCredits: readonly PendingCredit[],
 ): ActiveCityBootstrap {
   const terrainFileId = slotCtx.slot.terrain_file_id;
   if (!terrainFileId) {
     throw new Error(`位置 ${slotCtx.slot.id} 缺少已生成的地形文件标识`);
   }
 
-  return {
+  const bootstrap: ActiveCityBootstrap = {
     cityId: city.id,
     slotId: slotCtx.slot.id,
     regionId: slotCtx.region.id,
@@ -52,7 +39,7 @@ export function buildActiveCityBootstrap(
     xp: city.xp,
     money: city.money,
     creditsApplied: city.credits_applied,
-    pendingCredits: pendingCredits.map(toPendingCredit),
+    pendingCredits: [...pendingCredits],
     protectedUntil: city.protected_until,
     createdAt: city.created_at,
     clockOrigin: slotCtx.country.clock_origin,
@@ -66,7 +53,17 @@ export function buildActiveCityBootstrap(
     terrainVersion: slotCtx.slot.terrain_version,
     slotX: slotCtx.slot.x,
     slotY: slotCtx.slot.y,
+    saveSeq: city.save_seq,
+    adjustPending: city.adjust_pending,
+    needsBaselineRebuild:
+      city.sync_seq > 0 &&
+      city.save_seq < city.sync_seq &&
+      Boolean(city.save_file && city.save_hash),
   };
+  if (city.save_file) bootstrap.saveFile = city.save_file;
+  if (city.save_hash) bootstrap.saveHash = city.save_hash;
+  if (city.save_money !== null) bootstrap.saveMoney = city.save_money;
+  return bootstrap;
 }
 
 export interface BuildCityTxParams {
@@ -78,7 +75,8 @@ export interface BuildCityTxParams {
   nowMs: number;
 }
 
-function buildInitialCityDoc(params: BuildCityTxParams, cityId: string): CityDoc {
+/** 构造新建城市的默认 CityDoc（含全部同步校验字段的初始值）。 */
+export function buildInitialCityDoc(params: BuildCityTxParams, cityId: string): CityDoc {
   const { player, slotCtx, finalName, nameStatus, sessionId, nowMs } = params;
   return {
     id: cityId,
@@ -99,15 +97,42 @@ function buildInitialCityDoc(params: BuildCityTxParams, cityId: string): CityDoc
     schema_version: INITIAL_SCHEMA_VERSION,
     sync_seq: 0,
     last_sync_at: nowMs,
+    last_batch_id: null,
+    last_batch_result: null,
+    verified_file: null,
+    verified_version: VERIFIED_DATA_VERSION,
+    save_file: null,
+    save_seq: 0,
+    saved_at: null,
+    save_hash: null,
+    save_money: null,
+    save_credits_applied: null,
     name: finalName,
     name_status: nameStatus,
     name_changed_at: null,
+    tax_by_class: {
+      residential: 'normal',
+      commercial: 'normal',
+      industrial: 'normal',
+      agricultural: 'normal',
+    },
+    budget_by_service: {
+      police: 'normal',
+      fire: 'normal',
+      hospital: 'normal',
+      school: 'normal',
+    },
     level: 1,
     xp: 0,
     xp_total: 0,
     money: 0,
     credits_applied: 0,
     adjust_pending: 0,
+    verified_tax_by_class: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+    verified_hours_milli: 0,
+    running_port: null,
+    bankrupt_since: null,
+    bankrupt_deadline: null,
   };
 }
 

@@ -10,6 +10,16 @@ import type {
   TerrainDownloader,
   TextInputRequest,
 } from '../types';
+import {
+  createWxBinaryStorage,
+  createWxCloudFiles,
+  createWxUpdateManager,
+  ensureWxDirectory,
+  sanitizeWxFileKey,
+  tryReadWxBinaryFile,
+  tryUnlinkWxFile,
+  writeWxFileAtomically,
+} from './adapter';
 import { screenCanvas, windowInfo } from './env';
 import { connectTouches } from './touches';
 
@@ -67,88 +77,23 @@ function createWxStorage(): KeyValueStorage {
   };
 }
 
-function sanitizeCacheKey(cacheKey: string): string {
-  return cacheKey.replace(/[^a-zA-Z0-9._-]/g, '_');
-}
-
-function ensureTerrainDirectory(fs: WechatMinigame.FileSystemManager, dirPath: string): void {
-  try {
-    fs.accessSync(dirPath);
-  } catch {
-    try {
-      fs.mkdirSync(dirPath, true);
-    } catch {
-      // 并发建目录若已存在则忽略。
-    }
-  }
-}
-
-function tryReadBinaryFile(
-  fs: WechatMinigame.FileSystemManager,
-  filePath: string,
-): Uint8Array | null {
-  try {
-    const raw = fs.readFileSync(filePath);
-    if (raw instanceof ArrayBuffer) {
-      return new Uint8Array(raw);
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 function hasGzipMagic(bytes: Uint8Array): boolean {
   return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
 }
 
-function tryUnlinkFile(fs: WechatMinigame.FileSystemManager, filePath: string): void {
-  try {
-    fs.unlinkSync(filePath);
-  } catch {
-    // 文件不存在或删除失败时忽略。
-  }
-}
-
-function writeTerrainCacheAtomically(
-  fs: WechatMinigame.FileSystemManager,
-  cachePath: string,
-  raw: ArrayBuffer,
-): void {
-  const tmpPath = `${cachePath}.tmp`;
-  try {
-    fs.writeFileSync(tmpPath, raw);
-  } catch {
-    tryUnlinkFile(fs, tmpPath);
-    return;
-  }
-
-  try {
-    fs.renameSync(tmpPath, cachePath);
-  } catch {
-    tryUnlinkFile(fs, tmpPath);
-    try {
-      fs.writeFileSync(cachePath, raw);
-    } catch {
-      // 缓存写入失败不阻断本次解码展示。
-    }
-  }
-}
-
 /** 微信地形下载与本地文件缓存：存入 USER_DATA_PATH/terrain/，避免占用 wx.getStorage 10 MB 配额。 */
-function createWxTerrainCache(): {
+function createWxTerrainCache(fs: WechatMinigame.FileSystemManager): {
   downloadTerrain: TerrainDownloader;
   evictTerrainCache: TerrainCacheEvictor;
 } {
-  const fs = wx.getFileSystemManager();
   const terrainDir = `${wx.env.USER_DATA_PATH}/terrain`;
   const resolveCachePath = (cacheKey: string) =>
-    `${terrainDir}/${sanitizeCacheKey(cacheKey)}.bin.gz`;
+    `${terrainDir}/${sanitizeWxFileKey(cacheKey)}.bin.gz`;
 
   return {
     downloadTerrain: async (fileId, cacheKey) => {
       const cachePath = resolveCachePath(cacheKey);
-      const cached = tryReadBinaryFile(fs, cachePath);
+      const cached = tryReadWxBinaryFile(fs, cachePath);
       if (cached) return cached;
 
       const downloaded = await wx.cloud.downloadFile({ fileID: fileId });
@@ -164,12 +109,12 @@ function createWxTerrainCache(): {
         throw new Error(`微信下载地形文件格式无效：${fileId}`);
       }
 
-      ensureTerrainDirectory(fs, terrainDir);
-      writeTerrainCacheAtomically(fs, cachePath, raw);
+      ensureWxDirectory(fs, terrainDir);
+      writeWxFileAtomically(fs, cachePath, raw);
       return bytes;
     },
     evictTerrainCache(cacheKey) {
-      tryUnlinkFile(fs, resolveCachePath(cacheKey));
+      tryUnlinkWxFile(fs, resolveCachePath(cacheKey));
     },
   };
 }
@@ -186,6 +131,29 @@ function subscribeWxLifecycle(listener: LifecycleListener): () => void {
   return () => {
     wx.offShow(handleShow);
     wx.offHide(handleHide);
+  };
+}
+
+interface MaybeWxNetworkApi {
+  onNetworkStatusChange?: (cb: (res: { isConnected: boolean }) => void) => void;
+  offNetworkStatusChange?: (cb: (res: { isConnected: boolean }) => void) => void;
+}
+
+function subscribeWxNetworkOnline(listener: () => void): () => void {
+  const wxApi = wx as unknown as MaybeWxNetworkApi;
+  if (typeof wxApi.onNetworkStatusChange !== 'function') {
+    return () => undefined;
+  }
+  let active = true;
+  const handleChange = (res: { isConnected: boolean }) => {
+    if (active && res.isConnected) {
+      listener();
+    }
+  };
+  wxApi.onNetworkStatusChange(handleChange);
+  return () => {
+    active = false;
+    wxApi.offNetworkStatusChange?.(handleChange);
   };
 }
 
@@ -305,7 +273,11 @@ function subscribeWxPrivacyAuthorization(
 export function createWxPlatform(): Platform {
   wx.cloud.init({ env: __CLOUD_ENV__ });
   const canvas = screenCanvas as unknown as ICanvas;
-  const terrainCache = createWxTerrainCache();
+  const fs = wx.getFileSystemManager();
+  const terrainCache = createWxTerrainCache(fs);
+  const binaryStorage = createWxBinaryStorage(fs);
+  const cloudFiles = createWxCloudFiles(fs);
+  const updateManager = createWxUpdateManager();
   const textInput = createWxTextInput();
 
   return {
@@ -323,7 +295,15 @@ export function createWxPlatform(): Platform {
     storage: createWxStorage(),
     downloadTerrain: terrainCache.downloadTerrain,
     evictTerrainCache: terrainCache.evictTerrainCache,
+    uploadCloudFile: cloudFiles.uploadCloudFile,
+    downloadCloudFile: cloudFiles.downloadCloudFile,
+    readLocalBytes: binaryStorage.readLocalBytes,
+    writeLocalBytes: binaryStorage.writeLocalBytes,
+    removeLocalBytes: binaryStorage.removeLocalBytes,
+    onAppUpdateReady: updateManager.onAppUpdateReady,
+    applyAppUpdate: updateManager.applyAppUpdate,
     onLifecycle: subscribeWxLifecycle,
+    onNetworkOnline: subscribeWxNetworkOnline,
     requestTextInput: textInput.requestTextInput,
     dismissTextInput: textInput.dismissTextInput,
     onNeedPrivacyAuthorization: subscribeWxPrivacyAuthorization,

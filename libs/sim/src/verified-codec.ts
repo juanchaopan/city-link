@@ -1,0 +1,381 @@
+/**
+ * 服务端已核数据文件二进制编解码器（CTVF v1）。
+ *
+ * 路径格式：verified/<cityId>/<syncSeq>.ctvf.gz（仅云函数读写）。
+ * 布局：20 字节固定头（magic='CTVF'、verifiedVersion、configVersion、syncSeq、payloadByteLength、payloadCrc32）
+ * + 按段头封装的分区、建筑、设施、路网、铁路、工程、汇总、接口与售出率上限段，整体同步 gzip 压缩。
+ */
+
+import type {
+  BorderPortKind,
+  SyncBuilding,
+  SyncConstruction,
+  SyncFacilityObject,
+  SyncRailSegment,
+  SyncRoadSegment,
+  ZonePatch,
+} from '@city-link/protocol';
+import {
+  assertBoundedCount,
+  assertMagic4,
+  ByteReader,
+  ByteWriter,
+  compressGzipDeterministic,
+  decompressGzipBounded,
+  readSections,
+  requireSection,
+  writeMagic4,
+  writeSection,
+} from './binary-io';
+import {
+  decodeBorderPortKind,
+  decodeBuildingsSection,
+  decodeConstructionsSection,
+  decodeFacilitiesSection,
+  decodeRailsSection,
+  decodeRoadsSection,
+  decodeZonePatchesSection,
+  encodeBorderPortKind,
+  encodeBuildingsSection,
+  encodeConstructionsSection,
+  encodeFacilitiesSection,
+  encodeRailsSection,
+  encodeRoadsSection,
+  encodeZonePatchesSection,
+} from './codec-sections';
+import { CONFIG_VERSION } from './config/balance-v1';
+import { crc32 } from './crypto';
+
+/** 当前已核数据文件格式版本号。 */
+export const VERIFIED_DATA_VERSION = 1;
+
+/** CTVF v1 固定头部字节数。 */
+export const VERIFIED_HEADER_BYTES = 20;
+
+const VERIFIED_MAGIC = 'CTVF';
+const MAX_VERIFIED_COMPRESSED_BYTES = 2 * 1024 * 1024;
+const MAX_VERIFIED_RAW_BYTES = 8 * 1024 * 1024;
+const MAX_PORTS = 256;
+const MAX_SALE_CAP_ENTRIES = 1_024;
+const MAX_SALE_RATE_MILLI = 1_000;
+
+const SECTION_ZONES = 1;
+const SECTION_BUILDINGS = 2;
+const SECTION_OBJECTS = 3;
+const SECTION_ROADS = 4;
+const SECTION_RAILS = 5;
+const SECTION_CONSTRUCTIONS = 6;
+const SECTION_TOTALS = 7;
+const SECTION_PORTS = 8;
+const SECTION_SALE_CAPS = 9;
+
+/** 本城在边界接口对中所处的一侧。 */
+export type VerifiedPortSide = 'a' | 'b';
+
+/** 已核数据中记录的本城边界接口引用。 */
+export interface VerifiedPort {
+  pairId: string;
+  kind: BorderPortKind;
+  side: VerifiedPortSide;
+}
+
+/** 售出率上限表（千分比整数 0..1000）及用到的最新地区结算游戏日。 */
+export interface VerifiedSaleCaps {
+  ratesMilli: Record<string, number>;
+  latestRegionGameDate: number;
+}
+
+/** 各分区类型的已核格数汇总。 */
+export interface VerifiedZoneTileCounts {
+  residential: number;
+  commercial: number;
+  industrial: number;
+  agricultural: number;
+  waste: number;
+  park: number;
+}
+
+/** 从已核对象全量派生出的校验汇总。 */
+export interface VerifiedTotals {
+  residentsByEdu: [number, number, number, number];
+  totalPopulation: number;
+  commercialJobsByStars: [number, number, number, number];
+  industrialJobsByStars: [number, number, number, number];
+  agriculturalJobsByStars: [number, number, number, number];
+  agriculturalTiles: number;
+  zoneTileCounts: VerifiedZoneTileCounts;
+  /** 正常预算基线下的每小时维护费下限（整数分/游戏小时）。 */
+  hourlyMaintenanceFloor: number;
+}
+
+/** 服务端核对用的精简城市已核数据状态（对应 data-model.md 第 7 节）。 */
+export interface VerifiedCityState {
+  verifiedVersion: number;
+  configVersion: number;
+  syncSeq: number;
+  zonePatches: ZonePatch[];
+  buildings: SyncBuilding[];
+  objects: SyncFacilityObject[];
+  roads: SyncRoadSegment[];
+  rails: SyncRailSegment[];
+  constructions: SyncConstruction[];
+  totals: VerifiedTotals;
+  ports: VerifiedPort[];
+  saleCaps: VerifiedSaleCaps;
+}
+
+/** 创建零人口零对象的空城已核状态（用于首次同步或重建基线起点）。 */
+export function createEmptyVerifiedState(configVersion = CONFIG_VERSION): VerifiedCityState {
+  return {
+    verifiedVersion: VERIFIED_DATA_VERSION,
+    configVersion,
+    syncSeq: 0,
+    zonePatches: [],
+    buildings: [],
+    objects: [],
+    roads: [],
+    rails: [],
+    constructions: [],
+    totals: {
+      residentsByEdu: [0, 0, 0, 0],
+      totalPopulation: 0,
+      commercialJobsByStars: [0, 0, 0, 0],
+      industrialJobsByStars: [0, 0, 0, 0],
+      agriculturalJobsByStars: [0, 0, 0, 0],
+      agriculturalTiles: 0,
+      zoneTileCounts: {
+        residential: 0,
+        commercial: 0,
+        industrial: 0,
+        agricultural: 0,
+        waste: 0,
+        park: 0,
+      },
+      hourlyMaintenanceFloor: 0,
+    },
+    ports: [],
+    saleCaps: {
+      ratesMilli: {},
+      latestRegionGameDate: 0,
+    },
+  };
+}
+
+function writeTuple4(writer: ByteWriter, tuple: readonly [number, number, number, number]): void {
+  writer.writeU32(tuple[0]);
+  writer.writeU32(tuple[1]);
+  writer.writeU32(tuple[2]);
+  writer.writeU32(tuple[3]);
+}
+
+function readTuple4(reader: ByteReader): [number, number, number, number] {
+  return [reader.readU32(), reader.readU32(), reader.readU32(), reader.readU32()];
+}
+
+function encodeTotalsSection(totals: VerifiedTotals): Uint8Array {
+  const writer = new ByteWriter(128);
+  writeTuple4(writer, totals.residentsByEdu);
+  writer.writeU32(totals.totalPopulation);
+  writeTuple4(writer, totals.commercialJobsByStars);
+  writeTuple4(writer, totals.industrialJobsByStars);
+  writeTuple4(writer, totals.agriculturalJobsByStars);
+  writer.writeU32(totals.agriculturalTiles);
+  writer.writeU32(totals.zoneTileCounts.residential);
+  writer.writeU32(totals.zoneTileCounts.commercial);
+  writer.writeU32(totals.zoneTileCounts.industrial);
+  writer.writeU32(totals.zoneTileCounts.agricultural);
+  writer.writeU32(totals.zoneTileCounts.waste);
+  writer.writeU32(totals.zoneTileCounts.park);
+  writer.writeSafeInt64(totals.hourlyMaintenanceFloor);
+  return writer.toUint8Array();
+}
+
+function decodeTotalsSection(bytes: Uint8Array): VerifiedTotals {
+  const reader = new ByteReader(bytes);
+  const residentsByEdu = readTuple4(reader);
+  const totalPopulation = reader.readU32();
+  const commercialJobsByStars = readTuple4(reader);
+  const industrialJobsByStars = readTuple4(reader);
+  const agriculturalJobsByStars = readTuple4(reader);
+  const agriculturalTiles = reader.readU32();
+  const zoneTileCounts: VerifiedZoneTileCounts = {
+    residential: reader.readU32(),
+    commercial: reader.readU32(),
+    industrial: reader.readU32(),
+    agricultural: reader.readU32(),
+    waste: reader.readU32(),
+    park: reader.readU32(),
+  };
+  const hourlyMaintenanceFloor = reader.readSafeInt64();
+  return {
+    residentsByEdu,
+    totalPopulation,
+    commercialJobsByStars,
+    industrialJobsByStars,
+    agriculturalJobsByStars,
+    agriculturalTiles,
+    zoneTileCounts,
+    hourlyMaintenanceFloor,
+  };
+}
+
+function encodePortsSection(ports: readonly VerifiedPort[]): Uint8Array {
+  assertBoundedCount(ports.length, MAX_PORTS, 'ports');
+  const writer = new ByteWriter(4 + ports.length * 24);
+  writer.writeU16(ports.length);
+  for (const port of ports) {
+    writer.writeString(port.pairId);
+    writer.writeU8(encodeBorderPortKind(port.kind));
+    writer.writeU8(port.side === 'a' ? 0 : 1);
+  }
+  return writer.toUint8Array();
+}
+
+function decodePortsSection(bytes: Uint8Array): VerifiedPort[] {
+  const reader = new ByteReader(bytes);
+  const count = assertBoundedCount(reader.readU16(), MAX_PORTS, 'ports');
+  const result: VerifiedPort[] = [];
+  for (let i = 0; i < count; i++) {
+    const pairId = reader.readString();
+    const kind = decodeBorderPortKind(reader.readU8());
+    const sideCode = reader.readU8();
+    if (sideCode !== 0 && sideCode !== 1) {
+      throw new Error(`Invalid VerifiedPort side code: ${String(sideCode)}`);
+    }
+    result.push({ pairId, kind, side: sideCode === 0 ? 'a' : 'b' });
+  }
+  return result;
+}
+
+function encodeSaleCapsSection(saleCaps: VerifiedSaleCaps): Uint8Array {
+  const keys = Object.keys(saleCaps.ratesMilli).sort();
+  assertBoundedCount(keys.length, MAX_SALE_CAP_ENTRIES, 'saleCaps');
+  const writer = new ByteWriter(8 + keys.length * 20);
+  writer.writeU32(saleCaps.latestRegionGameDate);
+  writer.writeU16(keys.length);
+  for (const key of keys) {
+    const rate = saleCaps.ratesMilli[key] ?? 0;
+    if (!Number.isSafeInteger(rate) || rate < 0 || rate > MAX_SALE_RATE_MILLI) {
+      throw new Error(`Invalid saleCap rate for "${key}": ${String(rate)}`);
+    }
+    writer.writeString(key);
+    writer.writeU16(rate);
+  }
+  return writer.toUint8Array();
+}
+
+function decodeSaleCapsSection(bytes: Uint8Array): VerifiedSaleCaps {
+  const reader = new ByteReader(bytes);
+  const latestRegionGameDate = reader.readU32();
+  const count = assertBoundedCount(reader.readU16(), MAX_SALE_CAP_ENTRIES, 'saleCaps');
+  const ratesMilli: Record<string, number> = {};
+  for (let i = 0; i < count; i++) {
+    const key = reader.readString();
+    const rate = reader.readU16();
+    if (rate > MAX_SALE_RATE_MILLI) {
+      throw new Error(`SaleCap rate out of range for "${key}": ${String(rate)}`);
+    }
+    ratesMilli[key] = rate;
+  }
+  return { ratesMilli, latestRegionGameDate };
+}
+
+function validateVerifiedHeader(verifiedVersion: number, configVersion: number): void {
+  if (verifiedVersion !== VERIFIED_DATA_VERSION) {
+    throw new Error(`Unsupported verifiedVersion: ${String(verifiedVersion)}`);
+  }
+  if (!Number.isSafeInteger(configVersion) || configVersion < 1) {
+    throw new Error(`Invalid verified configVersion: ${String(configVersion)}`);
+  }
+}
+
+function buildVerifiedPayload(state: VerifiedCityState): Uint8Array {
+  const writer = new ByteWriter(512);
+  writeSection(writer, SECTION_ZONES, encodeZonePatchesSection(state.zonePatches));
+  writeSection(writer, SECTION_BUILDINGS, encodeBuildingsSection(state.buildings));
+  writeSection(writer, SECTION_OBJECTS, encodeFacilitiesSection(state.objects));
+  writeSection(writer, SECTION_ROADS, encodeRoadsSection(state.roads));
+  writeSection(writer, SECTION_RAILS, encodeRailsSection(state.rails));
+  writeSection(writer, SECTION_CONSTRUCTIONS, encodeConstructionsSection(state.constructions));
+  writeSection(writer, SECTION_TOTALS, encodeTotalsSection(state.totals));
+  writeSection(writer, SECTION_PORTS, encodePortsSection(state.ports));
+  writeSection(writer, SECTION_SALE_CAPS, encodeSaleCapsSection(state.saleCaps));
+  return writer.toUint8Array();
+}
+
+/** 将服务端已核数据编码并同步 gzip 压缩为确定性 CTVF v1 字节流。 */
+export function encodeVerifiedState(state: VerifiedCityState): Uint8Array {
+  validateVerifiedHeader(state.verifiedVersion, state.configVersion);
+  const payload = buildVerifiedPayload(state);
+  const checksum = crc32(payload);
+  const raw = new Uint8Array(VERIFIED_HEADER_BYTES + payload.byteLength);
+  if (raw.byteLength > MAX_VERIFIED_RAW_BYTES) {
+    throw new Error(`Encoded verified state raw size exceeds limit: ${String(raw.byteLength)}`);
+  }
+  const view = new DataView(raw.buffer);
+  writeMagic4(raw, VERIFIED_MAGIC);
+  view.setUint16(4, state.verifiedVersion, true);
+  view.setUint16(6, state.configVersion, true);
+  view.setUint32(8, state.syncSeq >>> 0, true);
+  view.setUint32(12, payload.byteLength >>> 0, true);
+  view.setUint32(16, checksum >>> 0, true);
+  raw.set(payload, VERIFIED_HEADER_BYTES);
+  const compressed = compressGzipDeterministic(raw);
+  if (compressed.byteLength > MAX_VERIFIED_COMPRESSED_BYTES) {
+    throw new Error(
+      `Encoded verified state compressed size exceeds limit: ${String(compressed.byteLength)}`,
+    );
+  }
+  return compressed;
+}
+
+/** 解压并严格校验 CTVF v1 已核数据文件（检查魔数、版本、长度、CRC32 与解压上限）。 */
+export function decodeVerifiedState(bytes: Uint8Array): VerifiedCityState {
+  const raw = decompressGzipBounded(
+    bytes,
+    VERIFIED_HEADER_BYTES,
+    MAX_VERIFIED_COMPRESSED_BYTES,
+    MAX_VERIFIED_RAW_BYTES,
+  );
+  if (raw.byteLength < VERIFIED_HEADER_BYTES) {
+    throw new Error(`Verified state truncated: ${String(raw.byteLength)} bytes`);
+  }
+  assertMagic4(raw, VERIFIED_MAGIC, 'CTVF verified state');
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const verifiedVersion = view.getUint16(4, true);
+  const configVersion = view.getUint16(6, true);
+  const syncSeq = view.getUint32(8, true);
+  const payloadByteLength = view.getUint32(12, true);
+  const payloadCrc32 = view.getUint32(16, true);
+  validateVerifiedHeader(verifiedVersion, configVersion);
+
+  const expectedTotal = VERIFIED_HEADER_BYTES + payloadByteLength;
+  if (raw.byteLength !== expectedTotal) {
+    throw new Error(
+      `Verified payload length mismatch: got ${String(raw.byteLength - VERIFIED_HEADER_BYTES)}, expected ${String(payloadByteLength)}`,
+    );
+  }
+  const payload = raw.subarray(VERIFIED_HEADER_BYTES);
+  const actualCrc = crc32(payload);
+  if (actualCrc !== payloadCrc32) {
+    throw new Error(
+      `Verified payload CRC32 mismatch: got 0x${actualCrc.toString(16)}, expected 0x${payloadCrc32.toString(16)}`,
+    );
+  }
+
+  const sections = readSections(payload);
+  return {
+    verifiedVersion,
+    configVersion,
+    syncSeq,
+    zonePatches: decodeZonePatchesSection(requireSection(sections, SECTION_ZONES)),
+    buildings: decodeBuildingsSection(requireSection(sections, SECTION_BUILDINGS)),
+    objects: decodeFacilitiesSection(requireSection(sections, SECTION_OBJECTS)),
+    roads: decodeRoadsSection(requireSection(sections, SECTION_ROADS)),
+    rails: decodeRailsSection(requireSection(sections, SECTION_RAILS)),
+    constructions: decodeConstructionsSection(requireSection(sections, SECTION_CONSTRUCTIONS)),
+    totals: decodeTotalsSection(requireSection(sections, SECTION_TOTALS)),
+    ports: decodePortsSection(requireSection(sections, SECTION_PORTS)),
+    saleCaps: decodeSaleCapsSection(requireSection(sections, SECTION_SALE_CAPS)),
+  };
+}

@@ -123,7 +123,7 @@ function makeEnterResult(): EnterResult {
   };
 }
 
-describe('游戏接口客户端（协议 v3）', () => {
+describe('游戏接口客户端（协议 v4）', () => {
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -335,5 +335,111 @@ describe('游戏接口客户端（协议 v3）', () => {
     expect(() => {
       plainClient.evictTerrainCache('k');
     }).not.toThrow();
+  });
+
+  it('支持 city.sync、credit.list（协议 v4）及提取 MAINTENANCE 的 maintenanceUntil', async () => {
+    expect(PROTOCOL_VERSION).toBe(4);
+    const syncResult = {
+      serverTime: 1_700_000_120_000,
+      syncSeq: 1,
+      adjustDelta: 0,
+      adjustPending: 0,
+      cityInbox: {
+        creditSeq: 1,
+        portsVersion: 0,
+        mailVersion: 0,
+        adjustFlag: false,
+        tollPending: 0,
+      },
+      newCredits: [],
+      adResults: [],
+      freeGrantRemaining: {},
+      gameDate: 1,
+      immediateOpResults: [],
+      syncIntervalSec: 120,
+    };
+    const creditResult = {
+      serverTime: 1_700_000_120_000,
+      credits: [
+        {
+          id: 'opening:p1_1',
+          seq: 1,
+          source: 'opening' as const,
+          sourceId: 'p1_1',
+          amount: 3_500_000,
+          gameDate: 0,
+          createdAt: 1_700_000_000_000,
+        },
+      ],
+      latestSeq: 1,
+    };
+
+    const callGame = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, data: syncResult, requestId: 'sync-1' })
+      .mockResolvedValueOnce({ ok: true, data: creditResult, requestId: 'cred-1' })
+      .mockResolvedValueOnce({
+        ok: false,
+        code: 'MAINTENANCE',
+        requestId: 'maint-1',
+        maintenanceUntil: '15:30',
+      });
+
+    const client = createGameClient({ callGame });
+    const syncRes = await client.syncCity({
+      cityId: 'p1_1',
+      batchId: 'b-1',
+      partIndex: 1,
+      partCount: 1,
+      sessionId: 'sess-1',
+      syncSeq: 0,
+      configVersion: 1,
+      clientSentAt: 1_700_000_120_000,
+      moneyDelta: 0,
+      taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+      expenseReported: 0,
+      xpDelta: 0,
+      creditsApplied: 0,
+      changes: {
+        zonePatches: [],
+        buildingsUpsert: [],
+        buildingsRemove: [],
+        roadsUpsert: [],
+        roadsRemove: [],
+        railsUpsert: [],
+        railsRemove: [],
+        objectsUpsert: [],
+        objectsRemove: [],
+        constructionsUpsert: [],
+        constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
+        clearedForestTiles: 0,
+        opLogCount: 0,
+        opLogDigest: '',
+      },
+      summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
+    });
+    expect(syncRes).toEqual(syncResult);
+    expect(callGame).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ action: 'city.sync', protocolVersion: 4, batchId: 'b-1' }),
+    );
+
+    const creditsRes = await client.listCredits({ cityId: 'p1_1', afterSeq: 0 });
+    expect(creditsRes).toEqual(creditResult);
+    expect(callGame).toHaveBeenNthCalledWith(2, {
+      action: 'credit.list',
+      protocolVersion: 4,
+      cityId: 'p1_1',
+      afterSeq: 0,
+    });
+
+    await expect(client.enter()).rejects.toMatchObject({
+      constructor: GameClientError,
+      kind: 'server',
+      code: 'MAINTENANCE',
+      requestId: 'maint-1',
+      maintenanceUntil: '15:30',
+      retryable: true,
+    });
   });
 });

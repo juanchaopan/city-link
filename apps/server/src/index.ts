@@ -9,6 +9,8 @@ import {
   createCloudbaseOpsSwitchRepository,
 } from './adapters/cloudbase/ops-repository';
 import { createCloudbaseTerrainStorage } from './adapters/cloudbase/terrain-storage';
+import { createCloudbaseTradeRepository } from './adapters/cloudbase/trade-repository';
+import { createCloudbaseVerifiedStorage } from './adapters/cloudbase/verified-storage';
 import { createCloudbaseWorldRepository } from './adapters/cloudbase/world-repository';
 import { createGameApp } from './app';
 
@@ -41,8 +43,10 @@ const app = createGameApp({
   moderator: createCloudbaseContentModerator(),
   identityRepository: createCloudbaseIdentityRepository(),
   terrainStorage: createCloudbaseTerrainStorage(),
+  verifiedStorage: createCloudbaseVerifiedStorage(),
   worldRepository: createCloudbaseWorldRepository(),
   cityRepository: createCloudbaseCityRepository(),
+  tradeRepository: createCloudbaseTradeRepository(),
   jobRepository: createCloudbaseJobQueueRepository(),
   switchRepository: createCloudbaseOpsSwitchRepository(),
 });

@@ -1,5 +1,11 @@
+import type { RateLimiter } from './handler/rate-limiter';
 import { createRouter, type GameHandler } from './handler/router';
-import { createCityService, type CityRepository, type CityService } from './modules/city';
+import {
+  createCityService,
+  type CityRepository,
+  type CityService,
+  type VerifiedDataStorage,
+} from './modules/city';
 import {
   createIdentityService,
   type ContentModerator,
@@ -17,6 +23,7 @@ import {
 } from './modules/ops';
 import type { IdGenerator } from './modules/shared';
 import { createTerrainService, type TerrainService, type TerrainStorage } from './modules/terrain';
+import { createTradeService, type TradeRepository, type TradeService } from './modules/trade';
 import { createWorldService, type WorldRepository, type WorldService } from './modules/world';
 
 export interface AppDependencies {
@@ -26,10 +33,14 @@ export interface AppDependencies {
   moderator: ContentModerator;
   identityRepository: IdentityRepository;
   terrainStorage: TerrainStorage;
+  verifiedStorage: VerifiedDataStorage;
   worldRepository: WorldRepository;
   cityRepository: CityRepository;
+  tradeRepository: TradeRepository;
   jobRepository: JobQueueRepository;
   switchRepository: OpsSwitchRepository;
+  rateLimiter?: RateLimiter;
+  conflictRetryDelayMs?: number;
 }
 
 export interface GameApp {
@@ -39,6 +50,7 @@ export interface GameApp {
   identity: IdentityService;
   terrain: TerrainService;
   world: WorldService;
+  trade: TradeService;
   city: CityService;
 }
 
@@ -71,17 +83,32 @@ export function createGameApp(deps: AppDependencies): GameApp {
       cityRef ? cityRef.getNeighborCitySummaries(cityIds) : Promise.resolve(new Map()),
   });
 
+  const trade = createTradeService({
+    repository: deps.tradeRepository,
+    now: deps.now,
+  });
+
   const city = createCityService({
     repository: deps.cityRepository,
+    verifiedStorage: deps.verifiedStorage,
     identity,
     world,
     ops,
+    trade,
     generateId: deps.generateId,
     now: deps.now,
+    conflictRetryDelayMs: deps.conflictRetryDelayMs,
   });
   cityRef = city;
 
-  const handle = createRouter({ ops, identity, world, city });
+  const handle = createRouter({
+    ops,
+    identity,
+    world,
+    city,
+    trade,
+    rateLimiter: deps.rateLimiter,
+  });
 
   const runTick = (options: TickOptions = {}): Promise<TickResult> =>
     ops.runTick(options, {
@@ -91,5 +118,5 @@ export function createGameApp(deps: AppDependencies): GameApp {
       runOpenRegionBatch: (regionId, batchSize) => world.runOpenRegionBatch(regionId, batchSize),
     });
 
-  return { handle, runTick, ops, identity, terrain, world, city };
+  return { handle, runTick, ops, identity, terrain, world, trade, city };
 }

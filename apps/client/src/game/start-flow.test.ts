@@ -19,6 +19,12 @@ import {
 } from '@city-link/terrain/codec';
 import { describe, expect, it, vi } from 'vitest';
 import { type GameClient, GameClientError, type ResumeSessionParams } from '../net/game-client';
+import { buildSyncQueueStorageKey } from '../net/sync-queue';
+import {
+  buildLocalSaveMetaKey,
+  buildLocalSaveSlotKey,
+  type SaveBinaryStorage,
+} from './save-manager';
 import {
   computeCityMoney,
   computeHoldRemainingSec,
@@ -243,6 +249,34 @@ function createMockClient(overrides: Partial<GameClient> = {}): GameClient {
         serverTime: BASE_TIME + 400_000,
         sessionId: forceTakeover ? 'sess-takeover' : 'sess-1',
         ...(forceTakeover ? { city: makeCity({ name: '服务端最新城名' }) } : {}),
+      }),
+    ),
+    syncCity: vi.fn(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME + 120_000,
+        syncSeq: 1,
+        adjustDelta: 0,
+        adjustPending: 0,
+        cityInbox: {
+          creditSeq: 1,
+          portsVersion: 0,
+          mailVersion: 0,
+          adjustFlag: false,
+          tollPending: 0,
+        },
+        newCredits: [],
+        adResults: [],
+        freeGrantRemaining: {},
+        gameDate: 1,
+        immediateOpResults: [],
+        syncIntervalSec: 120,
+      }),
+    ),
+    listCredits: vi.fn(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        credits: [],
+        latestSeq: 0,
       }),
     ),
     downloadTerrain: vi.fn((_fileId: string, cacheKey: string) =>
@@ -1016,7 +1050,7 @@ describe('异常恢复、隐私授权与并发边界', () => {
             endedCity: {
               cityId: 'p1_1',
               name: '规划师1234的城市',
-              endReason: 'manual',
+              endReason: 'player_ended',
               endedAt: BASE_TIME - 5_000,
             },
           }),
@@ -1196,5 +1230,631 @@ describe('异常恢复、隐私授权与并发边界', () => {
     );
     await Promise.all([firstVerify, duplicateVerify]);
     expect(flow.store.get()).toMatchObject({ screen: 'city', sessionId: 'sess-new' });
+  });
+});
+
+describe('N2 版本更新、N3 维护态与同步状态接入', () => {
+  it('enter 与 session.resume 返回 CLIENT_OUTDATED / CONFIG_OUTDATED 触发 N2 不可关闭整屏', async () => {
+    const enterClientOutdated = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.reject(
+            new GameClientError({
+              kind: 'server',
+              code: 'CLIENT_OUTDATED',
+              requestId: 'co-1',
+              message: 'CLIENT_OUTDATED',
+            }),
+          ),
+        ),
+      }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+    });
+    await enterClientOutdated.start();
+    expect(enterClientOutdated.store.get()).toMatchObject({
+      screen: 'loading',
+      reason: 'client_outdated',
+      updateOverlay: 'required',
+      updateReason: 'client_outdated',
+    });
+    // 强制整屏不可通过 dismissUpdateOverlay 关闭。
+    enterClientOutdated.dismissUpdateOverlay();
+    expect(enterClientOutdated.store.get().updateOverlay).toBe('required');
+
+    const resumeConfigOutdated = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({ state: 'active_city', sessionId: 's1', city: makeCity() }),
+          ),
+        ),
+        resumeSession: vi.fn(() =>
+          Promise.reject(
+            new GameClientError({
+              kind: 'server',
+              code: 'CONFIG_OUTDATED',
+              requestId: 'cfg-1',
+              message: 'CONFIG_OUTDATED',
+            }),
+          ),
+        ),
+      }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+    });
+    await resumeConfigOutdated.start();
+    await resumeConfigOutdated.verifySession();
+    expect(resumeConfigOutdated.store.get()).toMatchObject({
+      screen: 'city',
+      updateOverlay: 'required',
+      updateReason: 'config_outdated',
+    });
+  });
+
+  it('onAppUpdateReady 触发 N2 兼容小卡，支持稍后关闭与重启回调', async () => {
+    const applyAppUpdate = vi.fn();
+    const flow = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({ state: 'active_city', sessionId: 's1', city: makeCity() }),
+          ),
+        ),
+      }),
+      storage: createMemoryStorage(),
+      applyAppUpdate,
+      now: () => BASE_TIME,
+    });
+
+    await flow.start();
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city',
+      updateOverlay: 'none',
+      connectionStatus: 'online',
+      pendingBatchCount: 0,
+      isSyncing: false,
+      displayMoney: 3_500_000,
+      logicalMoney: 3_500_000,
+    });
+
+    flow.handleAppUpdateReady();
+    expect(flow.store.get()).toMatchObject({
+      updateOverlay: 'optional',
+      updateReason: 'app_update',
+    });
+
+    flow.dismissUpdateOverlay();
+    expect(flow.store.get().updateOverlay).toBe('none');
+
+    flow.handleAppUpdateReady();
+    flow.applyAppUpdate();
+    expect(applyAppUpdate).toHaveBeenCalledTimes(1);
+    flow.dispose();
+  });
+
+  it('enter / session.resume 返回 MAINTENANCE 进入 N3 维护态并保留 maintenanceUntil', async () => {
+    const storageWithCity = createMemoryStorage({
+      [LOCAL_CITY_STORAGE_KEY]: JSON.stringify({
+        playerId: 'p1',
+        city: makeCity({ name: '维护缓存城' }),
+        money: 3_500_000,
+        savedAt: BASE_TIME,
+      }),
+    });
+    const enterMaintWithCache = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.reject(
+            new GameClientError({
+              kind: 'server',
+              code: 'MAINTENANCE',
+              maintenanceUntil: '14:30',
+              requestId: 'm-1',
+              message: 'MAINTENANCE',
+            }),
+          ),
+        ),
+      }),
+      storage: storageWithCity,
+      now: () => BASE_TIME,
+    });
+    await enterMaintWithCache.start();
+    expect(enterMaintWithCache.store.get()).toMatchObject({
+      screen: 'city',
+      offline: true,
+      connectionStatus: 'maintenance',
+      maintenanceUntil: '14:30',
+    });
+
+    const resumeMaint = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({ state: 'active_city', sessionId: 's1', city: makeCity() }),
+          ),
+        ),
+        resumeSession: vi.fn(() =>
+          Promise.reject(
+            new GameClientError({
+              kind: 'server',
+              code: 'MAINTENANCE',
+              maintenanceUntil: '20:00',
+              requestId: 'm-2',
+              message: 'MAINTENANCE',
+            }),
+          ),
+        ),
+      }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+    });
+    await resumeMaint.start();
+    await resumeMaint.verifySession();
+    expect(resumeMaint.store.get()).toMatchObject({
+      screen: 'city',
+      offline: true,
+      connectionStatus: 'maintenance',
+      maintenanceUntil: '20:00',
+    });
+    resumeMaint.dispose();
+  });
+
+  it('同步收到 adjustDelta 平滑更新 displayMoney，遇到 CITY_ENDED 切 K1 且清空离线队列不重试', async () => {
+    const nowMs = BASE_TIME;
+    const syncCity = vi
+      .fn()
+      .mockResolvedValueOnce({
+        serverTime: BASE_TIME + 120_000,
+        syncSeq: 1,
+        adjustDelta: -120_000,
+        adjustPending: -120_000,
+        cityInbox: {
+          creditSeq: 1,
+          portsVersion: 0,
+          mailVersion: 0,
+          adjustFlag: true,
+          tollPending: 0,
+        },
+        newCredits: [],
+        adResults: [],
+        freeGrantRemaining: {},
+        gameDate: 1,
+        immediateOpResults: [],
+        syncIntervalSec: 120,
+      })
+      .mockRejectedValueOnce(
+        new GameClientError({
+          kind: 'server',
+          code: 'CITY_ENDED',
+          requestId: 'ce-sync',
+          message: 'CITY_ENDED',
+        }),
+      );
+
+    const flow = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({ state: 'active_city', sessionId: 's1', city: makeCity() }),
+          ),
+        ),
+        syncCity,
+      }),
+      storage: createMemoryStorage(),
+      now: () => nowMs,
+    });
+
+    await flow.start();
+    const sync = flow.getSyncController();
+    expect(sync).not.toBeNull();
+    await sync?.syncNow();
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city',
+      logicalMoney: 3_380_000,
+      displayMoney: 3_500_000,
+      money: 3_500_000,
+    });
+
+    flow.tick(nowMs + 600);
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city',
+      displayMoney: 3_440_000,
+      money: 3_440_000,
+    });
+
+    flow.tick(nowMs + 1_200);
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city',
+      displayMoney: 3_380_000,
+      money: 3_380_000,
+    });
+
+    // 同步遇到 CITY_ENDED 直接转入 K1 并销毁同步器、不重试。
+    await sync?.syncNow();
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city_ended',
+      endedCity: { cityId: 'p1_1', name: '临江城' },
+    });
+    expect(flow.getSyncController()).toBeNull();
+  });
+
+  it('新建城首同步推进 creditsApplied 跳过已计入的开局资金，资金保持 3_500_000 而非 7_000_000', async () => {
+    const openingCredit = {
+      id: 'opening:p1_new',
+      seq: 1,
+      source: 'opening' as const,
+      sourceId: 'p1_new',
+      amount: 3_500_000,
+      gameDate: 0,
+      createdAt: BASE_TIME,
+    };
+    const syncCity = vi.fn(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME + 120_000,
+        syncSeq: 1,
+        adjustDelta: 0,
+        adjustPending: 0,
+        cityInbox: {
+          creditSeq: 1,
+          portsVersion: 0,
+          mailVersion: 0,
+          adjustFlag: false,
+          tollPending: 0,
+        },
+        newCredits: [openingCredit],
+        adResults: [],
+        freeGrantRemaining: {},
+        gameDate: 1,
+        immediateOpResults: [],
+        syncIntervalSec: 120,
+      }),
+    );
+
+    const flow = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({
+              state: 'active_city',
+              sessionId: 'sess-new',
+              city: makeCity({
+                cityId: 'p1_new',
+                money: 0,
+                creditsApplied: 0,
+                pendingCredits: [openingCredit],
+              }),
+            }),
+          ),
+        ),
+        syncCity,
+      }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+    });
+
+    await flow.start();
+    const sync = flow.getSyncController();
+    expect(sync?.getStatus().creditsApplied).toBe(1);
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city',
+      money: 3_500_000,
+      logicalMoney: 3_500_000,
+    });
+
+    await sync?.syncNow();
+    expect(syncCity).toHaveBeenCalledWith(expect.objectContaining({ creditsApplied: 1 }));
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city',
+      money: 3_500_000,
+      logicalMoney: 3_500_000,
+    });
+    flow.dispose();
+  });
+
+  it('在线进城自动调用 sync.start() 激活周期同步；离线缓存进城网络恢复自动重连并补发离线队列', async () => {
+    const scheduled: number[] = [];
+    const syncCity = vi.fn(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME + 5_000,
+        syncSeq: 2,
+        adjustDelta: 0,
+        adjustPending: 0,
+        cityInbox: {
+          creditSeq: 1,
+          portsVersion: 0,
+          mailVersion: 0,
+          adjustFlag: false,
+          tollPending: 0,
+        },
+        newCredits: [],
+        adResults: [],
+        freeGrantRemaining: {},
+        gameDate: 1,
+        immediateOpResults: [],
+        syncIntervalSec: 120,
+      }),
+    );
+
+    // 1. 在线进城后自动启动周期同步定时器。
+    const onlineFlow = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({ state: 'active_city', sessionId: 'sess-1', city: makeCity() }),
+          ),
+        ),
+        syncCity,
+      }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+      scheduleTimeout: (_fn, ms) => {
+        scheduled.push(ms);
+        return scheduled.length;
+      },
+      cancelTimeout: vi.fn(),
+    });
+    await onlineFlow.start();
+    expect(scheduled).toContain(120_000);
+    onlineFlow.dispose();
+
+    // 2. 断网从离线缓存进城后，联网恢复调用 enter 重连同城并无弹窗补发离线队列。
+    const cachedCity = makeCity({ cityId: 'p1_offline', name: '离线缓存城', syncSeq: 1 });
+    const offlineStorage = createMemoryStorage({
+      [LOCAL_CITY_STORAGE_KEY]: JSON.stringify({
+        playerId: 'p1',
+        city: cachedCity,
+        money: 3_500_000,
+        savedAt: BASE_TIME,
+      }),
+    });
+    const enter = vi
+      .fn()
+      .mockRejectedValueOnce(new GameClientError({ kind: 'network', message: 'offline' }))
+      .mockResolvedValueOnce(
+        makeEnterResult({
+          state: 'active_city',
+          sessionId: 'sess-reconnected',
+          city: cachedCity,
+        }),
+      );
+    const offlineFlow = createStartFlow({
+      client: createMockClient({ enter, syncCity }),
+      storage: offlineStorage,
+      now: () => BASE_TIME,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    await offlineFlow.start();
+    expect(offlineFlow.store.get()).toMatchObject({
+      screen: 'city',
+      offline: true,
+      sessionId: null,
+    });
+
+    offlineFlow.getSyncController()?.enqueueLocalChanges({
+      moneyDelta: -10_000,
+      expenseReported: 10_000,
+    });
+    expect(offlineFlow.store.get()).toMatchObject({ pendingBatchCount: 1 });
+
+    await offlineFlow.handleNetworkOnline();
+    expect(enter).toHaveBeenCalledTimes(2);
+    expect(syncCity).toHaveBeenCalledTimes(1);
+    expect(syncCity).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 'sess-reconnected', cityId: 'p1_offline' }),
+    );
+    expect(offlineFlow.store.get()).toMatchObject({
+      screen: 'city',
+      offline: false,
+      sessionId: 'sess-reconnected',
+      connectionStatus: 'online',
+      pendingBatchCount: 0,
+    });
+    offlineFlow.dispose();
+  });
+
+  it('loadPreview/全流程错误码正确触发 N2 强制更新与维护/受限/结束态，L2 隐私页期间暂缓 optional 小卡', async () => {
+    // 1. loadPreview 返回 CLIENT_OUTDATED 时 updateOverlay 保持 required 不被抹除。
+    const outdatedPreviewFlow = createStartFlow({
+      client: createMockClient({
+        previewSlot: vi.fn(() =>
+          Promise.reject(
+            new GameClientError({
+              kind: 'server',
+              code: 'CLIENT_OUTDATED',
+              requestId: 'pv-co',
+              message: 'CLIENT_OUTDATED',
+            }),
+          ),
+        ),
+      }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+    });
+    await outdatedPreviewFlow.start();
+    expect(outdatedPreviewFlow.store.get()).toMatchObject({
+      screen: 'loading',
+      reason: 'client_outdated',
+      updateOverlay: 'required',
+      updateReason: 'client_outdated',
+    });
+
+    // 2. 隐私页期间触发 optional 更新暂缓显示，同意离开隐私页后自动出现；MAINTENANCE 给出预计时间。
+    const agreePrivacy = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new GameClientError({
+          kind: 'server',
+          code: 'MAINTENANCE',
+          maintenanceUntil: '05:30',
+          requestId: 'ag-m',
+          message: 'MAINTENANCE',
+        }),
+      )
+      .mockResolvedValueOnce({ privacyVersion: 1, agreedAt: BASE_TIME, serverTime: BASE_TIME });
+    const privacyFlow = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() => Promise.resolve(makeEnterResult({ privacyVersion: 0 }))),
+        agreePrivacy,
+      }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+    });
+    await privacyFlow.start();
+    expect(privacyFlow.store.get()).toMatchObject({ screen: 'privacy' });
+
+    privacyFlow.handleAppUpdateReady();
+    expect(privacyFlow.store.get().updateOverlay).toBe('none');
+
+    await privacyFlow.agree();
+    expect(privacyFlow.store.get()).toMatchObject({
+      screen: 'privacy',
+      errorText: '维护中，预计 05:30 结束',
+      updateOverlay: 'none',
+    });
+
+    await privacyFlow.agree();
+    expect(privacyFlow.store.get()).toMatchObject({
+      screen: 'preview',
+      updateOverlay: 'optional',
+      updateReason: 'app_update',
+    });
+
+    // 3. selectOffer 遇 MAINTENANCE 显示维护提示；createCity 遇 CITY_ENDED 切 K1，遇 CONFIG_OUTDATED 触发 N2。
+    const selectSlot = vi.fn(() =>
+      Promise.reject(
+        new GameClientError({
+          kind: 'server',
+          code: 'MAINTENANCE',
+          maintenanceUntil: '06:00',
+          requestId: 'sel-m',
+          message: 'MAINTENANCE',
+        }),
+      ),
+    );
+    const createCity = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new GameClientError({
+          kind: 'server',
+          code: 'CONFIG_OUTDATED',
+          requestId: 'cc-cfg',
+          message: 'CONFIG_OUTDATED',
+        }),
+      )
+      .mockRejectedValueOnce(
+        new GameClientError({
+          kind: 'server',
+          code: 'CITY_ENDED',
+          requestId: 'cc-end',
+          message: 'CITY_ENDED',
+        }),
+      );
+    const createErrFlow = createStartFlow({
+      client: createMockClient({ selectSlot, createCity }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+    });
+    await createErrFlow.start();
+    await createErrFlow.selectOffer('c_1_1_2');
+    expect(createErrFlow.store.get()).toMatchObject({
+      screen: 'preview',
+      selectError: '维护中，预计 06:00 结束',
+    });
+
+    createErrFlow.confirmSlot();
+    createErrFlow.setInputText('测试城');
+    await createErrFlow.submitName();
+    expect(createErrFlow.store.get()).toMatchObject({
+      screen: 'naming',
+      updateOverlay: 'required',
+      updateReason: 'config_outdated',
+    });
+
+    await createErrFlow.submitName();
+    expect(createErrFlow.store.get()).toMatchObject({ screen: 'city_ended' });
+  });
+
+  it('CITY_ENDED 同步清理离线队列与双槽位存档，ACCOUNT_RESTRICTED 在同步与会话恢复均正确路由', async () => {
+    const cityId = 'p1_cleanup';
+    const queueKey = buildSyncQueueStorageKey(cityId);
+    const metaKey = buildLocalSaveMetaKey(cityId);
+    const slotAKey = buildLocalSaveSlotKey(cityId, 'a');
+    const slotBKey = buildLocalSaveSlotKey(cityId, 'b');
+
+    const storage = createMemoryStorage({
+      [LOCAL_CITY_STORAGE_KEY]: '{"stale":true}',
+      [queueKey]: '[{"batchId":"b1"}]',
+      [metaKey]: '{"activeSlot":"a"}',
+    });
+    const binMap = new Map<string, Uint8Array>([
+      [slotAKey, new Uint8Array([1, 2])],
+      [slotBKey, new Uint8Array([3, 4])],
+    ]);
+    const binaryStorage: SaveBinaryStorage = {
+      readLocalBytes: (k) => binMap.get(k) ?? null,
+      writeLocalBytes: (k, bytes) => {
+        binMap.set(k, bytes);
+      },
+      removeLocalBytes: (k) => {
+        binMap.delete(k);
+      },
+    };
+
+    const endedFlow = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({
+              state: 'city_ended',
+              endedCity: { cityId, name: '归档城', endReason: 'bankrupt', endedAt: BASE_TIME },
+            }),
+          ),
+        ),
+      }),
+      storage,
+      binaryStorage,
+      now: () => BASE_TIME,
+    });
+    await endedFlow.start();
+    expect(storage.get(LOCAL_CITY_STORAGE_KEY)).toBeNull();
+    expect(storage.get(queueKey)).toBeNull();
+    expect(storage.get(metaKey)).toBeNull();
+    expect(binMap.has(slotAKey)).toBe(false);
+    expect(binMap.has(slotBKey)).toBe(false);
+
+    // 城内 sync 收到 ACCOUNT_RESTRICTED 切至受限加载态并释放同步器。
+    const restrictedFlow = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({ state: 'active_city', sessionId: 's1', city: makeCity() }),
+          ),
+        ),
+        syncCity: vi.fn(() =>
+          Promise.reject(
+            new GameClientError({
+              kind: 'server',
+              code: 'ACCOUNT_RESTRICTED',
+              requestId: 'ar-1',
+              message: 'ACCOUNT_RESTRICTED',
+            }),
+          ),
+        ),
+      }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+    await restrictedFlow.start();
+    await restrictedFlow.getSyncController()?.syncNow();
+    expect(restrictedFlow.store.get()).toMatchObject({
+      screen: 'loading',
+      reason: 'account_restricted',
+    });
+    expect(restrictedFlow.getSyncController()).toBeNull();
   });
 });
