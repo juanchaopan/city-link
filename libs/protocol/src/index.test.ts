@@ -6,6 +6,7 @@ import {
   errorCodeSchema,
   gameRequestSchema,
   gameResponseSchema,
+  maintenanceStatusSchema,
   MAX_CITY_NAME_CODE_UNITS,
   MAX_GRAPHEME_CODE_POINTS,
   MIN_PROTOCOL_VERSION,
@@ -144,26 +145,26 @@ function buildSlotPreviewResult(): SlotPreviewResult {
   };
 }
 
-describe('游戏协议 v3', () => {
-  it('协议版本为 3、最低兼容版本为 2、隐私版本为 1', () => {
-    expect(PROTOCOL_VERSION).toBe(3);
-    expect(MIN_PROTOCOL_VERSION).toBe(2);
+describe('游戏协议 v4', () => {
+  it('协议版本为 4、最低兼容版本为 3、隐私版本为 1', () => {
+    expect(PROTOCOL_VERSION).toBe(4);
+    expect(MIN_PROTOCOL_VERSION).toBe(3);
     expect(REQUIRED_PRIVACY_VERSION).toBe(1);
     expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(MIN_PROTOCOL_VERSION);
 
-    const legacyPing = { action: 'ping', protocolVersion: 2 };
-    const legacyEnter = { action: 'enter', protocolVersion: 2 };
-    expect(gameRequestSchema.parse(legacyPing)).toEqual(legacyPing);
-    expect(gameRequestSchema.parse(legacyEnter)).toEqual(legacyEnter);
+    const legacyV3Ping = { action: 'ping', protocolVersion: 3 };
+    const legacyV3Enter = { action: 'enter', protocolVersion: 3 };
+    expect(gameRequestSchema.parse(legacyV3Ping)).toEqual(legacyV3Ping);
+    expect(gameRequestSchema.parse(legacyV3Enter)).toEqual(legacyV3Enter);
 
-    const outdatedEnvelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 1 });
-    expect(outdatedEnvelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
+    const outdatedV2Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 2 });
+    expect(outdatedV2Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
     expect(requestEnvelopeSchema.safeParse({ action: 'ping', protocolVersion: -1 }).success).toBe(
       false,
     );
   });
 
-  it('包含全部 15 个统一错误码并正确划分可重试错误集', () => {
+  it('包含全部 16 个统一错误码并正确划分可重试错误集', () => {
     const allCodes: readonly ErrorCode[] = [
       'BAD_REQUEST',
       'CLIENT_OUTDATED',
@@ -180,6 +181,7 @@ describe('游戏协议 v3', () => {
       'NOT_FOUND',
       'RATE_LIMITED',
       'INTERNAL',
+      'MAINTENANCE',
     ];
     expect(errorCodeSchema.options).toEqual(allCodes);
     for (const code of allCodes) {
@@ -192,18 +194,20 @@ describe('游戏协议 v3', () => {
       'SYNC_CONFLICT',
       'WORLD_PREPARING',
       'RATE_LIMITED',
+      'MAINTENANCE',
     ]);
     for (const code of allCodes) {
       const shouldRetry =
         code === 'INTERNAL' ||
         code === 'SYNC_CONFLICT' ||
         code === 'WORLD_PREPARING' ||
-        code === 'RATE_LIMITED';
+        code === 'RATE_LIMITED' ||
+        code === 'MAINTENANCE';
       expect(RETRYABLE_ERRORS.includes(code)).toBe(shouldRetry);
     }
   });
 
-  it('校验 7 个动作的合法请求', () => {
+  it('校验 9 个动作的合法请求', () => {
     const validRequests = [
       { protocolVersion: PROTOCOL_VERSION, action: 'ping' },
       { protocolVersion: PROTOCOL_VERSION, action: 'enter' },
@@ -224,6 +228,46 @@ describe('游戏协议 v3', () => {
         action: 'session.resume',
         cityId: 'p_1_1',
         forceTakeover: true,
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'city.sync',
+        cityId: 'p_1_1',
+        batchId: 'batch_1',
+        partIndex: 1,
+        partCount: 1,
+        sessionId: 'sess_1',
+        syncSeq: 0,
+        configVersion: 1,
+        clientSentAt: 1_700_000_000_000,
+        moneyDelta: 0,
+        taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+        expenseReported: 0,
+        xpDelta: 0,
+        creditsApplied: 0,
+        changes: {
+          zonePatches: [{ start: 0, count: 1, zone: 'residential', densityCap: 'low' }],
+          buildingsUpsert: [],
+          buildingsRemove: [],
+          roadsUpsert: [],
+          roadsRemove: [],
+          railsUpsert: [],
+          railsRemove: [],
+          objectsUpsert: [],
+          objectsRemove: [],
+          constructionsUpsert: [],
+          constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
+          clearedForestTiles: 1,
+          opLogCount: 1,
+          opLogDigest: 'abc',
+        },
+        summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'credit.list',
+        cityId: 'p_1_1',
+        afterSeq: 0,
       },
     ];
 
@@ -286,6 +330,18 @@ describe('游戏协议 v3', () => {
         sessionId: 'x'.repeat(129),
         forceTakeover: false,
       },
+      {
+        action: 'credit.list',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId: '',
+        afterSeq: 0,
+      },
+      {
+        action: 'credit.list',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId: 'p_1_1',
+        afterSeq: -1,
+      },
     ];
 
     for (const request of invalidRequests) {
@@ -313,7 +369,7 @@ describe('游戏协议 v3', () => {
     }
   });
 
-  it('校验 ping、enter 与 privacy.agree 返回结构并保持 v2 顶层字段兼容', () => {
+  it('校验 ping、enter 与 privacy.agree 返回结构并保持 v3 顶层字段兼容', () => {
     expect(pingResultSchema.parse({ serverTime: 1000 })).toEqual({ serverTime: 1000 });
 
     const activeEnter = {
@@ -333,6 +389,28 @@ describe('游戏协议 v3', () => {
     expect(parsedEnter).toEqual(activeEnter);
     expect(parsedEnter.playerId).toBe('p_1');
     expect(parsedEnter.serverTime).toBe(1_700_000_000_000);
+
+    const activeEnterV4 = {
+      ...activeEnter,
+      syncIntervalSec: 120,
+      maintenance: { active: true, until: '05:30' },
+      city: buildCityBootstrap({
+        saveFile: 'saves/p_1_1/full.ctsv.gz',
+        saveSeq: 3,
+        saveHash: 'b'.repeat(64),
+        saveMoney: 2_800_000,
+        adjustPending: -1_500,
+        needsBaselineRebuild: true,
+      }),
+    };
+    expect(enterResultSchema.parse(activeEnterV4)).toEqual(activeEnterV4);
+    expect(
+      activeCityBootstrapSchema.safeParse(buildCityBootstrap({ saveHash: 'invalid_hash' })).success,
+    ).toBe(false);
+    expect(maintenanceStatusSchema.parse({ active: false })).toEqual({ active: false });
+    expect(maintenanceStatusSchema.safeParse({ active: true, until: 'x'.repeat(33) }).success).toBe(
+      false,
+    );
 
     const endedEnter = {
       playerId: 'p_2',
@@ -401,17 +479,34 @@ describe('游戏协议 v3', () => {
       serverTime: 1_700_000_000_000,
       sessionId: 'sess_3',
       city: buildCityBootstrap(),
+      syncIntervalSec: 120,
+      maintenance: { active: false },
     };
     expect(sessionResumeResultSchema.parse(resumedLight)).toEqual(resumedLight);
     expect(sessionResumeResultSchema.parse(resumedTakeover)).toEqual(resumedTakeover);
   });
 
-  it('区分成功和失败响应并从入口重导出名称工具与常量', () => {
+  it('区分成功和失败响应（含维护预计时间）并从入口重导出名称工具与常量', () => {
     const success = { ok: true, data: { serverTime: 1 }, requestId: 'a' };
     const failure = { ok: false, code: 'SLOT_TAKEN', requestId: 'b' };
+    const maintenanceFailure = {
+      ok: false,
+      code: 'MAINTENANCE',
+      requestId: 'm',
+      maintenanceUntil: '04:30',
+    };
 
     expect(gameResponseSchema.parse(success)).toEqual(success);
     expect(gameResponseSchema.parse(failure)).toEqual(failure);
+    expect(gameResponseSchema.parse(maintenanceFailure)).toEqual(maintenanceFailure);
+    expect(
+      gameResponseSchema.safeParse({
+        ok: false,
+        code: 'MAINTENANCE',
+        requestId: 'm2',
+        maintenanceUntil: 'x'.repeat(33),
+      }).success,
+    ).toBe(false);
     expect(gameResponseSchema.safeParse({ ok: false, requestId: 'c' }).success).toBe(false);
 
     expect(validateCityName('青川市').ok).toBe(true);

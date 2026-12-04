@@ -151,6 +151,9 @@ async function dispatch(
       });
       return success(data, caller);
     }
+    case 'city.sync':
+    case 'credit.list':
+      return failure('BAD_REQUEST', caller);
   }
 }
 

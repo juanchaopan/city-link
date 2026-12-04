@@ -82,19 +82,19 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
 }
 
 describe('入口路由', () => {
-  it('把 ping 和 enter 路由到对应模块并兼容协议 v2 客户端', async () => {
+  it('把 ping 和 enter 路由到对应模块并兼容协议 v3 客户端', async () => {
     const handle = createRouter(createStubServices());
 
     const currentPing = await handle({ action: 'ping', protocolVersion: PROTOCOL_VERSION }, caller);
-    const v2Ping = await handle({ action: 'ping', protocolVersion: MIN_PROTOCOL_VERSION }, caller);
+    const v3Ping = await handle({ action: 'ping', protocolVersion: MIN_PROTOCOL_VERSION }, caller);
     expect(currentPing).toEqual({ ok: true, data: { serverTime: 42 }, requestId: 'request-1' });
-    expect(v2Ping).toEqual({ ok: true, data: { serverTime: 42 }, requestId: 'request-1' });
+    expect(v3Ping).toEqual({ ok: true, data: { serverTime: 42 }, requestId: 'request-1' });
 
-    const v2Enter = await handle(
+    const v3Enter = await handle(
       { action: 'enter', protocolVersion: MIN_PROTOCOL_VERSION },
       caller,
     );
-    expect(v2Enter).toMatchObject({
+    expect(v3Enter).toMatchObject({
       ok: true,
       requestId: 'request-1',
       data: {

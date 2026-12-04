@@ -1,7 +1,32 @@
 import { z } from 'zod';
+import {
+  creditSourceSchema,
+  legacyStubKindSchema,
+  maintenanceStatusSchema,
+  MAX_REQUEST_STRING_LENGTH,
+  pendingCreditSchema,
+  requestEnvelopeSchema,
+  requestIdSchema,
+  sha256HexSchema,
+  type CreditSource,
+  type LegacyStubKind,
+  type MaintenanceStatus,
+  type PendingCredit,
+} from './base';
+import { citySyncRequestSchema, creditListRequestSchema } from './sync';
 
-// 微信禁止动态生成代码，zod 默认用 new Function 加速校验，在小游戏里会直接报错。
-z.config({ jitless: true });
+export {
+  creditSourceSchema,
+  legacyStubKindSchema,
+  maintenanceStatusSchema,
+  pendingCreditSchema,
+  requestEnvelopeSchema,
+  sha256HexSchema,
+  type CreditSource,
+  type LegacyStubKind,
+  type MaintenanceStatus,
+  type PendingCredit,
+};
 
 export {
   buildFallbackCityName,
@@ -20,9 +45,85 @@ export {
   type SystemAvatar,
 } from './name';
 
+export {
+  adGrantPurposeSchema,
+  baselineRebuildSchema,
+  borderPortKindSchema,
+  buildingTypeSchema,
+  cityInboxSchema,
+  citySyncRequestSchema,
+  citySyncResultSchema,
+  constructionKindSchema,
+  creditListRequestSchema,
+  creditListResultSchema,
+  densityTierSchema,
+  executedAdResultSchema,
+  facilityKindSchema,
+  immediateOpReasonCodeSchema,
+  immediateOpResultSchema,
+  immediateOpSchema,
+  immediateOpStatusSchema,
+  immediateOpTypeSchema,
+  MAX_CREDIT_LIST_LIMIT,
+  MAX_SYNC_REQUEST_BYTES,
+  MAX_SYNC_RESPONSE_BYTES,
+  objectStatusSchema,
+  offlineClaimSummarySchema,
+  regionResultSummarySchema,
+  roadGradeSchema,
+  saveHeaderSchema,
+  syncBuildingSchema,
+  syncChangesSchema,
+  syncConstructionSchema,
+  syncConstructionsCancelSchema,
+  syncFacilityObjectSchema,
+  syncRailSegmentSchema,
+  syncRoadSegmentSchema,
+  syncSummaryReportSchema,
+  taxByClassSchema,
+  throughRouteCongestionItemSchema,
+  zonePatchSchema,
+  zoneTypeSchema,
+  type AdGrantPurpose,
+  type BaselineRebuild,
+  type BorderPortKind,
+  type BuildingType,
+  type CityInbox,
+  type CitySyncRequest,
+  type CitySyncResult,
+  type ConstructionKind,
+  type CreditListRequest,
+  type CreditListResult,
+  type DensityTier,
+  type ExecutedAdResult,
+  type FacilityKind,
+  type ImmediateOp,
+  type ImmediateOpReasonCode,
+  type ImmediateOpResult,
+  type ImmediateOpStatus,
+  type ImmediateOpType,
+  type ObjectStatus,
+  type OfflineClaimSummary,
+  type RegionResultSummary,
+  type RoadGrade,
+  type SaveHeader,
+  type SyncBuilding,
+  type SyncChanges,
+  type SyncConstruction,
+  type SyncConstructionsCancel,
+  type SyncFacilityObject,
+  type SyncRailSegment,
+  type SyncRoadSegment,
+  type SyncSummaryReport,
+  type TaxByClass,
+  type ThroughRouteCongestionItem,
+  type ZonePatch,
+  type ZoneType,
+} from './sync';
+
 /** 当前协议版本。服务端兼容当前和上一版，更旧的客户端要提示更新。 */
-export const PROTOCOL_VERSION = 3;
-export const MIN_PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 4;
+export const MIN_PROTOCOL_VERSION = 3;
 
 /** 当前生效的隐私保护指引版本，条款更新时递增。 */
 export const REQUIRED_PRIVACY_VERSION = 1;
@@ -43,6 +144,7 @@ export const errorCodeSchema = z.enum([
   'NOT_FOUND',
   'RATE_LIMITED',
   'INTERNAL',
+  'MAINTENANCE',
 ]);
 export type ErrorCode = z.infer<typeof errorCodeSchema>;
 
@@ -52,6 +154,7 @@ export const RETRYABLE_ERRORS: readonly ErrorCode[] = [
   'SYNC_CONFLICT',
   'WORLD_PREPARING',
   'RATE_LIMITED',
+  'MAINTENANCE',
 ];
 
 export const climateSchema = z.enum(['cold', 'temperate', 'hot']);
@@ -62,34 +165,6 @@ export type EdgeDirection = z.infer<typeof edgeDirectionSchema>;
 
 export const nameStatusSchema = z.enum(['pending', 'approved', 'default']);
 export type NameStatus = z.infer<typeof nameStatusSchema>;
-
-export const legacyStubKindSchema = z.enum(['highway', 'rail']);
-export type LegacyStubKind = z.infer<typeof legacyStubKindSchema>;
-
-export const creditSourceSchema = z.enum([
-  'opening',
-  'toll',
-  'ad_money',
-  'free_grant',
-  'level_reward',
-  'level_reward_double',
-  'offline',
-  'offline_double',
-  'offline_extend',
-]);
-export type CreditSource = z.infer<typeof creditSourceSchema>;
-
-/** 尚未计入本地资金的入账记录，新建城包含 seq=1 的开局资金。 */
-export const pendingCreditSchema = z.object({
-  id: z.string().min(1),
-  seq: z.number().int().positive(),
-  source: creditSourceSchema,
-  sourceId: z.string().min(1),
-  amount: z.number().int(),
-  gameDate: z.number().int().nonnegative(),
-  createdAt: z.number().int().nonnegative(),
-});
-export type PendingCredit = z.infer<typeof pendingCreditSchema>;
 
 /** 在用城市启动数据：客户端按 terrainFileId 下载地形，不经云函数响应下发二进制。 */
 export const activeCityBootstrapSchema = z.object({
@@ -116,6 +191,12 @@ export const activeCityBootstrapSchema = z.object({
   terrainVersion: z.number().int().positive(),
   slotX: z.number().int().min(0).max(3),
   slotY: z.number().int().min(0).max(3),
+  saveFile: z.string().min(1).optional(),
+  saveSeq: z.number().int().nonnegative().optional(),
+  saveHash: sha256HexSchema.optional(),
+  saveMoney: z.number().int().optional(),
+  adjustPending: z.number().int().optional(),
+  needsBaselineRebuild: z.boolean().optional(),
 });
 export type ActiveCityBootstrap = z.infer<typeof activeCityBootstrapSchema>;
 
@@ -212,11 +293,6 @@ export const regionMiniMapSchema = z.object({
 });
 export type RegionMiniMap = z.infer<typeof regionMiniMapSchema>;
 
-/** 每个请求都有的部分。先检查它，过旧的客户端才能收到更新提示，而不是格式错误。 */
-export const requestEnvelopeSchema = z.object({
-  protocolVersion: z.number().int().nonnegative(),
-});
-
 export const pingRequestSchema = requestEnvelopeSchema.extend({ action: z.literal('ping') });
 export type PingRequest = z.infer<typeof pingRequestSchema>;
 export const pingResultSchema = z.object({ serverTime: z.number() });
@@ -241,6 +317,8 @@ export const enterResultSchema = z.object({
   sessionId: z.string().min(1).optional(),
   city: activeCityBootstrapSchema.optional(),
   endedCity: endedCitySummarySchema.optional(),
+  syncIntervalSec: z.number().int().positive().optional(),
+  maintenance: maintenanceStatusSchema.optional(),
 });
 export type EnterResult = z.infer<typeof enterResultSchema>;
 
@@ -271,11 +349,6 @@ export const slotPreviewResultSchema = z.object({
   regionMini: regionMiniMapSchema,
 });
 export type SlotPreviewResult = z.infer<typeof slotPreviewResultSchema>;
-
-/** 请求体中标识与城市名等字符串字段的统一最大长度上限。 */
-const MAX_REQUEST_STRING_LENGTH = 128;
-
-const requestIdSchema = z.string().min(1).max(MAX_REQUEST_STRING_LENGTH);
 
 /** 免费切回最近看过的有效留位，响应复用 slot.preview 结构。 */
 export const slotSelectRequestSchema = requestEnvelopeSchema.extend({
@@ -314,6 +387,8 @@ export const sessionResumeResultSchema = z.object({
   serverTime: z.number(),
   sessionId: z.string().min(1),
   city: activeCityBootstrapSchema.optional(),
+  syncIntervalSec: z.number().int().positive().optional(),
+  maintenance: maintenanceStatusSchema.optional(),
 });
 export type SessionResumeResult = z.infer<typeof sessionResumeResultSchema>;
 
@@ -325,11 +400,18 @@ export const gameRequestSchema = z.discriminatedUnion('action', [
   slotSelectRequestSchema,
   cityCreateRequestSchema,
   sessionResumeRequestSchema,
+  citySyncRequestSchema,
+  creditListRequestSchema,
 ]);
 export type GameRequest = z.infer<typeof gameRequestSchema>;
 
 export const gameResponseSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), data: z.unknown(), requestId: z.string() }),
-  z.object({ ok: z.literal(false), code: errorCodeSchema, requestId: z.string() }),
+  z.object({
+    ok: z.literal(false),
+    code: errorCodeSchema,
+    requestId: z.string(),
+    maintenanceUntil: z.string().max(32).optional(),
+  }),
 ]);
 export type GameResponse = z.infer<typeof gameResponseSchema>;
