@@ -576,7 +576,7 @@ function collectDedupedObjectSpeedupSec(
   }
   const byObjectId = new Map<number, number>();
   for (const [constructionId, objectId] of targetByConstructionId.entries()) {
-    const sec = adSpeedups[constructionId] ?? 0;
+    const sec = Object.hasOwn(adSpeedups, constructionId) ? (adSpeedups[constructionId] ?? 0) : 0;
     if (sec > 0) {
       byObjectId.set(objectId, (byObjectId.get(objectId) ?? 0) + sec);
     }
@@ -973,7 +973,8 @@ function clampConstructionFinishAt(
     item.kind === 'demolish' || !targetObj
       ? 0
       : getFacilityConstructionSec(targetObj, ctx.config) * MS_PER_SEC;
-  const speedupMs = (ctx.adSpeedups[item.id] ?? 0) * MS_PER_SEC;
+  const speedupSec = Object.hasOwn(ctx.adSpeedups, item.id) ? (ctx.adSpeedups[item.id] ?? 0) : 0;
+  const speedupMs = speedupSec * MS_PER_SEC;
   const minFinishAt = computeMinFinishAt(startedAt, durationMs, speedupMs);
   if (reportedFinishAt < minFinishAt) {
     clips.add('FINISH_AT_CLAMPED');
@@ -1061,6 +1062,7 @@ function applyConstructionsUpsert(
 }
 
 function getSaleCapMilli(saleCaps: VerifiedSaleCaps, key: string): number {
+  if (!Object.hasOwn(saleCaps.ratesMilli, key)) return MAX_SALE_RATE_MILLI;
   const val = saleCaps.ratesMilli[key];
   if (val === undefined) return MAX_SALE_RATE_MILLI;
   return clampInt(val, 0, MAX_SALE_RATE_MILLI);

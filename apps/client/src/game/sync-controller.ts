@@ -596,7 +596,8 @@ async function runBaselineRebuild(
 }
 
 function shouldRebuildBaseline(options: SyncControllerOptions): boolean {
-  if (options.needsBaselineRebuild) return true;
+  if (!options.saveFile) return false;
+  if (options.needsBaselineRebuild !== undefined) return options.needsBaselineRebuild;
   return options.saveSeq !== undefined && options.saveSeq < options.syncSeq;
 }
 
@@ -714,7 +715,7 @@ async function runResumeOnlineSession(
   if (isControllerDisposed(rt)) return;
   applyOnlineSessionState(rt, params, reschedule);
 
-  if (params.needsBaselineRebuild) {
+  if (params.needsBaselineRebuild && (params.saveFile ?? rt.options.saveFile)) {
     await runBaselineRebuild(
       rt,
       {

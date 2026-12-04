@@ -64,23 +64,24 @@ export interface AppliedZoneChanges {
   truncated: boolean;
 }
 
-const PUBLIC_SERVICE_KEYS: Readonly<
-  Record<string, keyof BalanceConfig['money']['publicServices']>
-> = {
-  policeStation: 'policeStation',
-  police_station: 'policeStation',
-  police: 'policeStation',
-  fireStation: 'fireStation',
-  fire_station: 'fireStation',
-  fire: 'fireStation',
-  hospital: 'hospital',
-  elementarySchool: 'elementarySchool',
-  elementary_school: 'elementarySchool',
-  middleSchool: 'middleSchool',
-  middle_school: 'middleSchool',
-};
+const PUBLIC_SERVICE_KEYS: ReadonlyMap<string, keyof BalanceConfig['money']['publicServices']> =
+  new Map([
+    ['policeStation', 'policeStation'],
+    ['police_station', 'policeStation'],
+    ['police', 'policeStation'],
+    ['fireStation', 'fireStation'],
+    ['fire_station', 'fireStation'],
+    ['fire', 'fireStation'],
+    ['hospital', 'hospital'],
+    ['elementarySchool', 'elementarySchool'],
+    ['elementary_school', 'elementarySchool'],
+    ['middleSchool', 'middleSchool'],
+    ['middle_school', 'middleSchool'],
+  ]);
 
-const PUBLIC_SERVICE_BUDGET_GROUP: Readonly<Record<string, keyof BudgetByService>> = {
+const PUBLIC_SERVICE_BUDGET_GROUP: Readonly<
+  Record<keyof BalanceConfig['money']['publicServices'], keyof BudgetByService>
+> = {
   policeStation: 'police',
   fireStation: 'fire',
   hospital: 'hospital',
@@ -88,34 +89,34 @@ const PUBLIC_SERVICE_BUDGET_GROUP: Readonly<Record<string, keyof BudgetByService
   middleSchool: 'school',
 };
 
-const UTILITY_KEYS: Readonly<Record<string, keyof BalanceConfig['money']['utilities']>> = {
-  waterPlant: 'waterPlant',
-  water_plant: 'waterPlant',
-  water: 'waterPlant',
-  groundwaterPlant: 'groundwaterPlant',
-  groundwater_plant: 'groundwaterPlant',
-  thermalPowerPlant: 'thermalPowerPlant',
-  thermal_power_plant: 'thermalPowerPlant',
-  power: 'thermalPowerPlant',
-  windPowerPlant: 'windPowerPlant',
-  wind_power_plant: 'windPowerPlant',
-  solarPowerPlant: 'solarPowerPlant',
-  solar_power_plant: 'solarPowerPlant',
-  gasPlant: 'gasPlant',
-  gas_plant: 'gasPlant',
-  gas: 'gasPlant',
-};
+const UTILITY_KEYS: ReadonlyMap<string, keyof BalanceConfig['money']['utilities']> = new Map([
+  ['waterPlant', 'waterPlant'],
+  ['water_plant', 'waterPlant'],
+  ['water', 'waterPlant'],
+  ['groundwaterPlant', 'groundwaterPlant'],
+  ['groundwater_plant', 'groundwaterPlant'],
+  ['thermalPowerPlant', 'thermalPowerPlant'],
+  ['thermal_power_plant', 'thermalPowerPlant'],
+  ['power', 'thermalPowerPlant'],
+  ['windPowerPlant', 'windPowerPlant'],
+  ['wind_power_plant', 'windPowerPlant'],
+  ['solarPowerPlant', 'solarPowerPlant'],
+  ['solar_power_plant', 'solarPowerPlant'],
+  ['gasPlant', 'gasPlant'],
+  ['gas_plant', 'gasPlant'],
+  ['gas', 'gasPlant'],
+]);
 
-const HUB_KEYS: Readonly<Record<string, keyof BalanceConfig['money']['hubs']>> = {
-  riverPort: 'riverPort',
-  river_port: 'riverPort',
-  domesticAirport: 'domesticAirport',
-  domestic_airport: 'domesticAirport',
-  internationalAirport: 'internationalAirport',
-  international_airport: 'internationalAirport',
-  internationalPort: 'internationalPort',
-  international_port: 'internationalPort',
-};
+const HUB_KEYS: ReadonlyMap<string, keyof BalanceConfig['money']['hubs']> = new Map([
+  ['riverPort', 'riverPort'],
+  ['river_port', 'riverPort'],
+  ['domesticAirport', 'domesticAirport'],
+  ['domestic_airport', 'domesticAirport'],
+  ['internationalAirport', 'internationalAirport'],
+  ['international_airport', 'internationalAirport'],
+  ['internationalPort', 'internationalPort'],
+  ['international_port', 'internationalPort'],
+]);
 
 type TransportStationKey =
   | 'railFreightStation'
@@ -125,18 +126,18 @@ type TransportStationKey =
   | 'ramp'
   | 'busStop';
 
-const TRANSPORT_STATION_KEYS: Readonly<Record<string, TransportStationKey>> = {
-  railFreightStation: 'railFreightStation',
-  rail_freight_station: 'railFreightStation',
-  railPassengerStation: 'railPassengerStation',
-  rail_passenger_station: 'railPassengerStation',
-  metroStation: 'metroStation',
-  metro_station: 'metroStation',
-  interchange: 'interchange',
-  ramp: 'ramp',
-  busStop: 'busStop',
-  bus_stop: 'busStop',
-};
+const TRANSPORT_STATION_KEYS: ReadonlyMap<string, TransportStationKey> = new Map([
+  ['railFreightStation', 'railFreightStation'],
+  ['rail_freight_station', 'railFreightStation'],
+  ['railPassengerStation', 'railPassengerStation'],
+  ['rail_passenger_station', 'railPassengerStation'],
+  ['metroStation', 'metroStation'],
+  ['metro_station', 'metroStation'],
+  ['interchange', 'interchange'],
+  ['ramp', 'ramp'],
+  ['busStop', 'busStop'],
+  ['bus_stop', 'busStop'],
+]);
 
 /** 按 ID 查找奖励建筑配置。 */
 export function findRewardBuilding(
@@ -157,21 +158,21 @@ export function getEffectiveSegmentLength(seg: {
 const KNOWN_FACILITY_CHECKERS: Readonly<
   Record<SyncFacilityObject['kind'], (obj: SyncFacilityObject, config: BalanceConfig) => boolean>
 > = {
-  public_service: (obj) => PUBLIC_SERVICE_KEYS[obj.subtype] !== undefined,
-  utility_plant: (obj) =>
-    UTILITY_KEYS[obj.subtype] !== undefined && obj.level >= 1 && obj.level <= 3,
+  public_service: (obj) => PUBLIC_SERVICE_KEYS.has(obj.subtype),
+  utility_plant: (obj) => UTILITY_KEYS.has(obj.subtype) && obj.level >= 1 && obj.level <= 3,
   waste_site: (obj) => WASTE_SITE_SUBTYPES.has(obj.subtype),
   park: (obj) => PARK_SUBTYPES.has(obj.subtype),
   metro_station: (obj) => METRO_STATION_SUBTYPES.has(obj.subtype),
   transport_facility: (obj) =>
     obj.subtype === 'airport' ||
-    HUB_KEYS[obj.subtype] !== undefined ||
-    TRANSPORT_STATION_KEYS[obj.subtype] !== undefined,
+    HUB_KEYS.has(obj.subtype) ||
+    TRANSPORT_STATION_KEYS.has(obj.subtype),
   reward_building: (obj, config) => findRewardBuilding(obj.subtype, config) !== undefined,
 };
 
 /** 校验设施的 kind / subtype / level 是否落在配置白名单内。 */
 export function isKnownFacility(obj: SyncFacilityObject, config: BalanceConfig): boolean {
+  if (!Object.hasOwn(KNOWN_FACILITY_CHECKERS, obj.kind)) return false;
   return KNOWN_FACILITY_CHECKERS[obj.kind](obj, config);
 }
 
@@ -238,7 +239,7 @@ function getUtilityCost(
   level: number,
   config: BalanceConfig,
 ): CostAndMaintenance | undefined {
-  const key = UTILITY_KEYS[subtype];
+  const key = UTILITY_KEYS.get(subtype);
   if (!key) return undefined;
   const idx = clampInt(level - 1, 0, 2);
   return config.money.utilities[key][idx];
@@ -248,7 +249,7 @@ function getPublicServiceCost(
   subtype: string,
   config: BalanceConfig,
 ): PublicServiceCostConfig | undefined {
-  const key = PUBLIC_SERVICE_KEYS[subtype];
+  const key = PUBLIC_SERVICE_KEYS.get(subtype);
   return key ? config.money.publicServices[key] : undefined;
 }
 
@@ -260,9 +261,9 @@ function getTransportFacilityCost(
   if (subtype === 'airport') {
     return level >= 2 ? config.money.hubs.internationalAirport : config.money.hubs.domesticAirport;
   }
-  const hubKey = HUB_KEYS[subtype];
+  const hubKey = HUB_KEYS.get(subtype);
   if (hubKey) return config.money.hubs[hubKey];
-  const stationKey = TRANSPORT_STATION_KEYS[subtype];
+  const stationKey = TRANSPORT_STATION_KEYS.get(subtype);
   if (stationKey) return config.money.transportInfra[stationKey];
   return undefined;
 }
@@ -279,10 +280,10 @@ function getPublicServiceDailyMaint(
   budget: BudgetByService,
   config: BalanceConfig,
 ): number {
-  const key = PUBLIC_SERVICE_KEYS[obj.subtype];
+  const key = PUBLIC_SERVICE_KEYS.get(obj.subtype);
   if (!key) return 0;
   const fixed = config.money.publicServices[key].fixedDailyMaintenance;
-  const group = PUBLIC_SERVICE_BUDGET_GROUP[key] ?? 'police';
+  const group = PUBLIC_SERVICE_BUDGET_GROUP[key];
   const multBps = config.money.budgetMaintMultipliersBps[budget[group]];
   return mulDivFloor(fixed, multBps, BPS_SCALE);
 }
@@ -351,7 +352,7 @@ function getRewardConstructionSec(subtype: string, config: BalanceConfig): numbe
 }
 
 function getPublicServiceConstructionSec(subtype: string, config: BalanceConfig): number {
-  const key = PUBLIC_SERVICE_KEYS[subtype];
+  const key = PUBLIC_SERVICE_KEYS.get(subtype);
   if (!key) return 0;
   return config.time.constructionSec[key];
 }
@@ -365,9 +366,9 @@ function getTransportConstructionSec(
   if (subtype === 'airport') {
     return level >= 2 ? sec.internationalAirport : sec.domesticAirport;
   }
-  const hubKey = HUB_KEYS[subtype];
+  const hubKey = HUB_KEYS.get(subtype);
   if (hubKey) return sec[hubKey];
-  const stationKey = TRANSPORT_STATION_KEYS[subtype];
+  const stationKey = TRANSPORT_STATION_KEYS.get(subtype);
   if (stationKey) return sec[stationKey];
   return 0;
 }

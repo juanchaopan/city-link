@@ -669,6 +669,19 @@ function planTollTransfer(
   return { amount: inbox.toll_pending, tollUpto: inbox.toll_upto };
 }
 
+const FORBIDDEN_SALE_RATE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+
+function mergeRegionSaleRates(
+  target: Record<string, number>,
+  saleRates: Readonly<Record<string, number>>,
+): void {
+  for (const [key, rate] of Object.entries(saleRates)) {
+    if (FORBIDDEN_SALE_RATE_KEYS.has(key) || Object.hasOwn(Object.prototype, key)) continue;
+    const prev = Object.hasOwn(target, key) ? (target[key] ?? 0) : 0;
+    target[key] = Math.max(prev, Math.min(1_000, Math.max(0, rate)));
+  }
+}
+
 async function refreshRegionSaleCaps(
   trade: TradeService,
   city: CityDoc,
@@ -680,14 +693,11 @@ async function refreshRegionSaleCaps(
   }
   const latest = await trade.findLatestRegionResult(city.region_id, gameDate);
   if (!latest) return null;
-  const cityEntry = latest.per_city[city.id];
+  const cityEntry = Object.hasOwn(latest.per_city, city.id) ? latest.per_city[city.id] : undefined;
   if (!cityEntry) return null;
 
   nextVerifiedState.saleCaps.latestRegionGameDate = latest.game_date;
-  for (const [key, rate] of Object.entries(cityEntry.sale_rates)) {
-    const prev = nextVerifiedState.saleCaps.ratesMilli[key] ?? 0;
-    nextVerifiedState.saleCaps.ratesMilli[key] = Math.max(prev, Math.min(1_000, Math.max(0, rate)));
-  }
+  mergeRegionSaleRates(nextVerifiedState.saleCaps.ratesMilli, cityEntry.sale_rates);
   return {
     regionId: latest.region_id,
     gameDate: latest.game_date,
@@ -861,6 +871,15 @@ function buildStampLastBatchResult(
   };
 }
 
+function resolveStampedSaveSeq(
+  reportedSaveSeq: number,
+  prevSyncSeq: number,
+  nextSyncSeq: number,
+): number {
+  if (reportedSaveSeq === prevSyncSeq) return nextSyncSeq;
+  return Math.min(reportedSaveSeq, nextSyncSeq);
+}
+
 function buildStampPatch(params: {
   city: CityDoc;
   request: CitySyncRequest;
@@ -880,7 +899,7 @@ function buildStampPatch(params: {
   const savePatch = request.saveHeader
     ? {
         save_file: request.saveHeader.saveFile,
-        save_seq: request.saveHeader.saveSeq,
+        save_seq: resolveStampedSaveSeq(request.saveHeader.saveSeq, city.sync_seq, nextSyncSeq),
         saved_at: serverNow,
         save_hash: request.saveHeader.saveHash,
         save_money: Math.min(request.saveHeader.saveMoney, plan.batch.nextMoney),

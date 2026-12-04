@@ -47,22 +47,28 @@ type DemandCategory =
   | 'buildingMaterial'
   | 'officeService';
 
-const DEMAND_KEY_ALIASES: Readonly<Record<string, DemandCategory>> = {
-  consumerGood: 'consumerGood',
-  consumer_good: 'consumerGood',
-  agriculture: 'agriculture',
-  highTech: 'highTech',
-  high_tech: 'highTech',
-  mineral: 'mineral',
-  industrialGood: 'industrialGood',
-  industrial_good: 'industrialGood',
-  buildingMaterial: 'buildingMaterial',
-  building_material: 'buildingMaterial',
-  officeService: 'officeService',
-  office_service: 'officeService',
-  businessService: 'officeService',
-  business_service: 'officeService',
-};
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+
+function isForbiddenObjectKey(key: string): boolean {
+  return FORBIDDEN_OBJECT_KEYS.has(key) || Object.hasOwn(Object.prototype, key);
+}
+
+const DEMAND_KEY_ALIASES: ReadonlyMap<string, DemandCategory> = new Map([
+  ['consumerGood', 'consumerGood'],
+  ['consumer_good', 'consumerGood'],
+  ['agriculture', 'agriculture'],
+  ['highTech', 'highTech'],
+  ['high_tech', 'highTech'],
+  ['mineral', 'mineral'],
+  ['industrialGood', 'industrialGood'],
+  ['industrial_good', 'industrialGood'],
+  ['buildingMaterial', 'buildingMaterial'],
+  ['building_material', 'buildingMaterial'],
+  ['officeService', 'officeService'],
+  ['office_service', 'officeService'],
+  ['businessService', 'officeService'],
+  ['business_service', 'officeService'],
+]);
 
 interface DemandContext {
   pop: number;
@@ -72,32 +78,57 @@ interface DemandContext {
   activeObjectCount: number;
 }
 
-const DEMAND_CAPS: Readonly<Record<DemandCategory, (ctx: DemandContext) => number>> = {
-  consumerGood: ({ pop }) =>
-    ceilBps(pop * Math.max(...BALANCE_CONFIG_V1.demand.residentDemandPerDayBps.consumerGoodByStar)),
-  agriculture: ({ pop, indJobs }) =>
-    ceilBps(
-      pop * BALANCE_CONFIG_V1.demand.residentDemandPerDayBps.agricultureAllStars +
-        indJobs * BALANCE_CONFIG_V1.demand.factoryMaterialConsumptionPerJobBps.agriculture,
-    ),
-  highTech: ({ pop, comJobs }) =>
-    ceilBps(
-      pop * Math.max(...BALANCE_CONFIG_V1.demand.residentDemandPerDayBps.highTechByStar) +
-        comJobs * BALANCE_CONFIG_V1.demand.officeHighTechDemandPerJobBps,
-    ),
-  mineral: ({ indJobs }) =>
-    ceilBps(indJobs * BALANCE_CONFIG_V1.demand.factoryMaterialConsumptionPerJobBps.mineral),
-  industrialGood: ({ indJobs }) =>
-    ceilBps(indJobs * BALANCE_CONFIG_V1.demand.factoryMaterialConsumptionPerJobBps.industrialGood),
-  buildingMaterial: ({ pop, activeObjectCount }) =>
-    ceilBps(pop * BALANCE_CONFIG_V1.demand.residentDemandPerDayBps.buildingMaterialPerResident) +
-    activeObjectCount * BUILDING_MATERIAL_PER_OBJECT,
-  officeService: ({ comJobs, indJobs, agrJobs }) =>
-    ceilBps(
-      (comJobs + indJobs + agrJobs) *
-        BALANCE_CONFIG_V1.demand.officeServiceDemandPerNonOfficeJobBps,
-    ),
-};
+const DEMAND_CAPS: ReadonlyMap<DemandCategory, (ctx: DemandContext) => number> = new Map([
+  [
+    'consumerGood',
+    ({ pop }) =>
+      ceilBps(
+        pop * Math.max(...BALANCE_CONFIG_V1.demand.residentDemandPerDayBps.consumerGoodByStar),
+      ),
+  ],
+  [
+    'agriculture',
+    ({ pop, indJobs }) =>
+      ceilBps(
+        pop * BALANCE_CONFIG_V1.demand.residentDemandPerDayBps.agricultureAllStars +
+          indJobs * BALANCE_CONFIG_V1.demand.factoryMaterialConsumptionPerJobBps.agriculture,
+      ),
+  ],
+  [
+    'highTech',
+    ({ pop, comJobs }) =>
+      ceilBps(
+        pop * Math.max(...BALANCE_CONFIG_V1.demand.residentDemandPerDayBps.highTechByStar) +
+          comJobs * BALANCE_CONFIG_V1.demand.officeHighTechDemandPerJobBps,
+      ),
+  ],
+  [
+    'mineral',
+    ({ indJobs }) =>
+      ceilBps(indJobs * BALANCE_CONFIG_V1.demand.factoryMaterialConsumptionPerJobBps.mineral),
+  ],
+  [
+    'industrialGood',
+    ({ indJobs }) =>
+      ceilBps(
+        indJobs * BALANCE_CONFIG_V1.demand.factoryMaterialConsumptionPerJobBps.industrialGood,
+      ),
+  ],
+  [
+    'buildingMaterial',
+    ({ pop, activeObjectCount }) =>
+      ceilBps(pop * BALANCE_CONFIG_V1.demand.residentDemandPerDayBps.buildingMaterialPerResident) +
+      activeObjectCount * BUILDING_MATERIAL_PER_OBJECT,
+  ],
+  [
+    'officeService',
+    ({ comJobs, indJobs, agrJobs }) =>
+      ceilBps(
+        (comJobs + indJobs + agrJobs) *
+          BALANCE_CONFIG_V1.demand.officeServiceDemandPerNonOfficeJobBps,
+      ),
+  ],
+]);
 
 function computeMaxDemandForKey(
   key: string,
@@ -111,9 +142,10 @@ function computeMaxDemandForKey(
     agrJobs: sumTuple4(totals.agriculturalJobsByStars),
     activeObjectCount,
   };
-  const category = DEMAND_KEY_ALIASES[key];
-  if (category) {
-    return DEMAND_CAPS[category](ctx);
+  const category = DEMAND_KEY_ALIASES.get(key);
+  const capFn = category ? DEMAND_CAPS.get(category) : undefined;
+  if (capFn) {
+    return capFn(ctx);
   }
   const totalJobs = ctx.comJobs + ctx.indJobs + ctx.agrJobs;
   return (
@@ -131,12 +163,13 @@ function clampUnmetDemand(
   totals: VerifiedTotals,
   activeObjectCount: number,
 ): Record<string, number> {
-  const clamped: Record<string, number> = {};
+  const clamped = new Map<string, number>();
   for (const [key, rawValue] of Object.entries(reported)) {
+    if (isForbiddenObjectKey(key)) continue;
     const cap = computeMaxDemandForKey(key, totals, activeObjectCount);
-    clamped[key] = Math.max(0, Math.min(Math.trunc(rawValue), cap));
+    clamped.set(key, Math.max(0, Math.min(Math.trunc(rawValue), cap)));
   }
-  return clamped;
+  return Object.fromEntries(clamped);
 }
 
 function filterAndClampThroughRoutes(
@@ -192,13 +225,15 @@ function deriveObjectSummaryMetrics(objects: readonly SyncFacilityObject[]): {
   let docks = 0;
   let rewardAttraction = 0;
   let activeObjectCount = 0;
-  const facilities: Record<string, number> = {};
+  const facilityCounts = new Map<string, number>();
   const countedRewards = new Set<string>();
 
   for (const obj of objects) {
     if (!isObjectOperational(obj.status)) continue;
     activeObjectCount += 1;
-    facilities[obj.subtype] = (facilities[obj.subtype] ?? 0) + 1;
+    if (!isForbiddenObjectKey(obj.subtype)) {
+      facilityCounts.set(obj.subtype, (facilityCounts.get(obj.subtype) ?? 0) + 1);
+    }
     if (obj.kind === 'transport_facility' && DOCK_SUBTYPES.has(obj.subtype)) {
       docks += 1;
     }
@@ -207,7 +242,12 @@ function deriveObjectSummaryMetrics(objects: readonly SyncFacilityObject[]): {
       rewardAttraction += computeRewardAttractionForSubtype(obj.subtype);
     }
   }
-  return { docks, facilities, rewardAttraction, activeObjectCount };
+  return {
+    docks,
+    facilities: Object.fromEntries(facilityCounts),
+    rewardAttraction,
+    activeObjectCount,
+  };
 }
 
 function computeTaxPerGameDay(taxByClass: TaxByClass, hoursMilli: number): number {

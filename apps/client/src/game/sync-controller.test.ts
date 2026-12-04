@@ -797,7 +797,39 @@ describe('SyncController 城市同步主控器', () => {
     expect(cityState2.city.money).toBe(BALANCE_CONFIG_V1.money.startingMoney);
     expect(cityState2.city.pendingCredits).toEqual([]);
     expect(cityState2.city.creditsApplied).toBe(1);
+    expect(cityState2.city.saveSeq).toBe(cityState2.city.syncSeq);
+    expect(cityState2.city.needsBaselineRebuild).toBe(false);
     expect(cityState2.money).toBe(BALANCE_CONFIG_V1.money.startingMoney);
     flow2.dispose();
+  });
+
+  it('syncSeq = 1 且 saveSeq = 0 但无 saveFile 时，start() 不下载云存档且保持 online 状态', async () => {
+    const cloud = createTestCloud();
+    const syncCity = vi.fn(() => Promise.resolve(makeSyncResult({ syncSeq: 2 })));
+    const listCredits = vi.fn();
+
+    const controller = createSyncController({
+      cityId: 'p1_nosave',
+      sessionId: 'sess-nosave',
+      syncSeq: 1,
+      saveSeq: 0,
+      money: 3_500_000,
+      creditsApplied: 1,
+      client: { syncCity, listCredits },
+      kvStorage: createTestKv(),
+      binaryStorage: createTestBinary(),
+      cloudStorage: cloud,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    controller.start();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(cloud.downloadCloudFile).not.toHaveBeenCalled();
+    expect(syncCity).not.toHaveBeenCalled();
+    expect(controller.getStatus().connectionStatus).toBe('online');
+    controller.dispose();
   });
 });

@@ -2204,4 +2204,62 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
     expect(resCancelDemo.adjustDelta).toBe(-policeCost);
     expect(resCancelDemo.nextVerifiedState.objects.find((o) => o.id === 701)).toBeDefined();
   });
+
+  it('objectsUpsert 传入原型链键名 subtype 时全部被白名单拒绝记 clip，不抛异常且不产生 NaN', () => {
+    const serverNow = BASE_TIME + 2 * MINUTE_MS;
+    const protoSubtypes = ['toString', 'constructor', 'valueOf', '__proto__'] as const;
+    const kinds = [
+      'public_service',
+      'utility_plant',
+      'transport_facility',
+      'reward_building',
+    ] as const;
+
+    let nextId = 800;
+    const poisonedObjects: SyncFacilityObject[] = [];
+    for (const kind of kinds) {
+      for (const subtype of protoSubtypes) {
+        nextId += 1;
+        poisonedObjects.push(
+          makeFacility({
+            id: nextId,
+            kind,
+            subtype,
+            level: 1,
+            status: 'active',
+            startedAt: BASE_TIME,
+            finishAt: serverNow,
+          }),
+        );
+      }
+    }
+
+    const req = makeSyncRequest({
+      changes: {
+        ...emptyChanges(),
+        objectsUpsert: poisonedObjects,
+      },
+    });
+
+    expect(() => estimateChangesBuildCostFloor(req.changes)).not.toThrow();
+    expect(estimateChangesBuildCostFloor(req.changes)).toBe(0);
+
+    const res = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: req,
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+
+    expect(res.nextVerifiedState.objects).toHaveLength(0);
+    expect(res.audit.clipped).toBe(true);
+    expect(res.audit.reasons).toContain('FACILITY_REJECTED');
+    expect(Number.isFinite(res.minExpense)).toBe(true);
+    expect(Number.isFinite(res.adjustDelta)).toBe(true);
+    expect(Number.isFinite(res.nextMoney)).toBe(true);
+    expect(Number.isFinite(res.nextVerifiedState.totals.hourlyMaintenanceFloor)).toBe(true);
+    expect(res.minExpense).toBe(0);
+    expect(res.nextVerifiedState.totals.hourlyMaintenanceFloor).toBe(0);
+  });
 });

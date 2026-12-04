@@ -55,7 +55,10 @@ export function buildActiveCityBootstrap(
     slotY: slotCtx.slot.y,
     saveSeq: city.save_seq,
     adjustPending: city.adjust_pending,
-    needsBaselineRebuild: city.sync_seq > 0 && city.save_seq < city.sync_seq,
+    needsBaselineRebuild:
+      city.sync_seq > 0 &&
+      city.save_seq < city.sync_seq &&
+      Boolean(city.save_file && city.save_hash),
   };
   if (city.save_file) bootstrap.saveFile = city.save_file;
   if (city.save_hash) bootstrap.saveHash = city.save_hash;

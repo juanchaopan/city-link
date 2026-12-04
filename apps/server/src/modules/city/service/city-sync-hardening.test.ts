@@ -1540,4 +1540,142 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
       'port_expired',
     );
   });
+
+  it('无云存档推进 sync_seq 不误触发重建基线；紧贴同序号上报存档自动对齐 save_seq；后续未传存档推进则触发重建', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
+    const openid = 'openid-baseline-flag';
+    const a = await setupCity(server, openid, '基线城');
+
+    const enterActive = async () => {
+      const res = await server.call({ action: 'enter', protocolVersion: PROTOCOL_VERSION }, openid);
+      if (!res.ok) throw new Error('enter failed');
+      const parsed = enterResultSchema.parse(res.data);
+      return {
+        city: mustGet(parsed.city, 'enter.city'),
+        sessionId: mustGet(parsed.sessionId, 'enter.sessionId'),
+      };
+    };
+
+    // 1. 无云存档推进 sync_seq = 1 后重进 enter：needsBaselineRebuild 必须为 false 且无 saveFile
+    nowMs += 60_000;
+    const sync1 = await server.call(
+      makeSyncRequest({
+        cityId: a.cityId,
+        sessionId: a.sessionId,
+        batchId: 'batch-bl-1',
+        syncSeq: 0,
+        clientSentAt: nowMs,
+      }),
+      openid,
+    );
+    expect(sync1.ok).toBe(true);
+
+    const enter1 = await enterActive();
+    expect(enter1.city.syncSeq).toBe(1);
+    expect(enter1.city.saveFile).toBeUndefined();
+    expect(enter1.city.needsBaselineRebuild).toBe(false);
+
+    // 2. 携带 saveHeader.saveSeq === city.sync_seq (= 1) 同步推进至 sync_seq = 2：save_seq 对齐为 2，enter 无需重建
+    const saveData = createInitialCitySave({
+      saveSeq: 1,
+      money: BALANCE_CONFIG_V1.money.startingMoney,
+      creditsApplied: 1,
+    });
+    const encodedSave = encodeCitySave(saveData);
+    const saveFile = `saves/${a.cityId}/full.ctsv.gz`;
+    server.database.verifiedFiles.set(saveFile, encodedSave.bytes);
+
+    nowMs += 60_000;
+    const sync2 = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: enter1.sessionId,
+          batchId: 'batch-bl-2',
+          syncSeq: 1,
+          clientSentAt: nowMs,
+        },
+        {
+          saveHeader: {
+            saveSeq: 1,
+            saveFile,
+            saveHash: encodedSave.saveHash,
+            saveMoney: BALANCE_CONFIG_V1.money.startingMoney,
+            schemaVersion: 1,
+            configVersion: CONFIG_VERSION,
+          },
+        },
+      ),
+      openid,
+    );
+    expect(sync2.ok).toBe(true);
+
+    const enter2 = await enterActive();
+    expect(enter2.city.syncSeq).toBe(2);
+    expect(enter2.city.saveSeq).toBe(2);
+    expect(enter2.city.needsBaselineRebuild).toBe(false);
+
+    // 3. 后续不传云存档再次同步推进 sync_seq = 3：此时存在已登记云存档且 saveSeq(2) < syncSeq(3)，enter 触发重建
+    nowMs += 60_000;
+    const sync3 = await server.call(
+      makeSyncRequest({
+        cityId: a.cityId,
+        sessionId: enter2.sessionId,
+        batchId: 'batch-bl-3',
+        syncSeq: 2,
+        clientSentAt: nowMs,
+      }),
+      openid,
+    );
+    expect(sync3.ok).toBe(true);
+
+    const enter3 = await enterActive();
+    expect(enter3.city.syncSeq).toBe(3);
+    expect(enter3.city.saveSeq).toBe(2);
+    expect(enter3.city.needsBaselineRebuild).toBe(true);
+  });
+
+  it('summaryReport.unmetDemand 传入原型链键名时同步不抛 INTERNAL 且摘要结果不含非法原型属性', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
+    const openid = 'openid-proto-summary';
+    const a = await setupCity(server, openid, '摘要安全城');
+
+    nowMs += 60_000;
+    const poisonedDemand: Record<string, number> = {
+      toString: 100,
+      constructor: 50,
+      valueOf: 30,
+      consumerGood: 10,
+    };
+    const res = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'batch-proto-demand',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          summaryReport: {
+            unmetDemand: poisonedDemand,
+            throughRouteCongestion: [],
+          },
+        },
+      ),
+      openid,
+    );
+    expect(res.ok).toBe(true);
+
+    const summary = mustGet(server.database.citySummaries.get(a.cityId), 'citySummary');
+    const unmetDemand = mustGet(summary.unmet_demand, 'unmet_demand');
+    expect(Object.hasOwn(unmetDemand, 'toString')).toBe(false);
+    expect(Object.hasOwn(unmetDemand, 'constructor')).toBe(false);
+    expect(Object.hasOwn(unmetDemand, 'valueOf')).toBe(false);
+    expect(Object.hasOwn(unmetDemand, '__proto__')).toBe(false);
+    expect(Object.hasOwn(unmetDemand, 'prototype')).toBe(false);
+    expect(Object.hasOwn(unmetDemand, 'consumerGood')).toBe(true);
+  });
 });
