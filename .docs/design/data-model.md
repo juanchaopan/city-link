@@ -18,7 +18,7 @@
 | 云存储文件：已核数据 | 服务端核对用的精简数据（见第 7 节） | 每次同步一读一写，按次计费比数据库便宜；只有云函数写 |
 
 - **城市文档只放服务端要读的字段**；只有手机用的状态（引导进度、看过的“新”标签、离线闪烁清单、最近日账、经验记录、月度统计）放在完整存档里。统计只在手机上看。
-- **运维成本最低**：留在个人版套餐里，不开常驻实例。`game` 云函数超时 60 秒；一个每分钟的定时触发器按顺序处理期限、结算和 job_queue，做满约 40 秒就停，没做完的下一分钟接着做。
+- **运维成本最低**：尽量运行在免费/最低套餐的 256 MB / 3 秒超时内，不开常驻实例。`game` 云函数通过环境变量 `TICK_BUDGET_MS`（默认 1800 ms）与 `OPEN_REGION_BATCH_SIZE`（默认 1 块）控制定时任务单次耗时；若升级个人版 60 秒套餐可调高至 40 秒 / 4 块。一个每分钟的定时触发器按顺序处理期限、结算和 job_queue，到预算就停，没做完的下一分钟接着做。
 - **各管各的城**：每座城市的存档只有自己城里的东西；邻居之间只在数据库里记边界接口，谁也不在别人的存档里放对象。
 - **一人一城**：一个玩家同一时刻只有一座在用的城市；结束的城市成为历史城市，只留 city 记录和参观快照（见第 8 节）。
 - **存档只存算不出来、或者重算太慢的东西**。覆盖、需求条、住户收入星级、楼的目标星级、实心星和空心星、接口接没接好，打开游戏时都能重算，不进存档。交通负荷一次完整分配要秒级，进存档。
@@ -49,7 +49,7 @@ erDiagram
 | region | id、country_id、seq、name、grid_x、grid_y、climate、settle_offset、next_settle_at、state、city_count、opened_at | seq 是地区在国家里的分配顺序；climate：寒冷、温和、炎热；settle_offset 让各地区的结算时刻错开，都在半个游戏日内；next_settle_at 是下一次结算的时刻（见第 9 节）；state：生成中、开放、已满，城市结束空出位置时回到开放；city_count 给地区视图用，入住和结束时改 |
 | slot | id、region_id、x、y、seq、order_key、free、coastal、gateway_id、edge、terrain_score、edge_buildable、mineral_area、city_id、held_by、held_until、held_for | seq 是位置在地区里的分配顺序（1 到 16，每个新位置都紧挨更靠前的位置，口岸靠前）；order_key = 国家 × 10⁶ + 地区 × 100 + 位置，free 表示没有城市，按 (free, order_key) 找最前面的空位；coastal、edge 是标志，gateway_id 不为空就是陆路口岸；terrain_score、edge_buildable（四条边上能接线头的地段）、mineral_area 是地形文件的小摘要，选位置和修到边界的检查只读它；held_by、held_until、held_for 是给某个玩家留的位，held_for 写明是开局分配、换位置还是邀请，过期在读的时候判断 |
 | gateway | id、slot_a、slot_b | 一对面对面的陆路口岸位置；相邻地区的共享边上 1 到 2 对。河跨地区的地方不设口岸 |
-| 地形文件 | heights、surface、water、navigable、minerals、forest、edge_buildable | 云存储里每个位置一份，路径带 country、terrain_version 和位置；256×256；navigable 标出能通航的河段，每个位置至少有一段穿城；手机下载后按版本缓存，不在本地生成；服务端核对时读它 |
+| 地形文件 | CTLN v1 头、heights、surface（低 2 位水体，陆地含森林与矿种）、navigable、edge_buildable | 云存储里每个位置一份，经 fflate 同步 gzip 压缩为 `.bin.gz`（均值约 6.5 KB），路径 `terrain/c{countrySeq}/v{terrainVersion}/{slotId}.bin.gz`；256×256；navigable 标出能通航的河段，每个位置至少有一段穿城；手机下载后缓存于 `wx.env.USER_DATA_PATH`，经 `@city-link/terrain/codec` 解码，不经云函数响应体下发；服务端核对时读它 |
 | river_network | country_id、paths、slot_entries | 按国家生成，流过每个位置，包括空白位置；slot_entries 记每个位置的河从哪进、从哪出，水运选路用 |
 
 - 开地区是 job_queue 里的分段任务：每段生成几个位置的地形文件，写 slot 上的摘要，16 个都好了才把 region 设为开放，所以玩家取名之前地形已经就绪。当前地区还剩 4 个空位时就预生成下一个地区；当前国家只剩最后一个地区可开时，预生成下一个国家。
@@ -58,7 +58,7 @@ erDiagram
 
 | 表 | 主要字段 | 说明 |
 |---|---|---|
-| player | id、kind、nickname、avatar_id、name_status、created_at、last_online_at、status、city_id、city_count、levels_rewarded、guide_connect_done | id 自动编号；kind：真人、机器人，统计和费用报表排除机器人；avatar_id 是系统动物头像；nickname 默认城市名，name_status：待审、通过、默认名；last_online_at 按玩家记，日期变了才写，30 天规则和历史城市的 180 天规则看它；status：正常、受限（异常账号不参与贸易）、注销中；city_id 是正在经营的城市，没有时为空；levels_rewarded 记这个玩家领过哪几级的升级奖励，开新城不清；guide_connect_done 记“去接上”的一步引导做过没有，按玩家只做一次 |
+| player | id、kind、nickname、avatar_id、name_status、privacy_version、privacy_agreed_at、created_at、last_online_at、status、city_id、city_count、levels_rewarded、guide_connect_done | id 自动编号；kind：真人、机器人，统计和费用报表排除机器人；avatar_id 是系统动物头像（1..12）；nickname 默认城市名，name_status：待审、通过、默认名；privacy_version 和 privacy_agreed_at 记同意过的隐私指引版本与时间，版本升级后重弹 L2；last_online_at 按玩家记，北京时间日期变了才写，30 天规则和历史城市的 180 天规则看它；status：正常、受限（异常账号不参与贸易）、注销中；city_id 是正在经营的城市，没有时为空；levels_rewarded 记这个玩家领过哪几级的升级奖励，开新城不清；guide_connect_done 记“去接上”的一步引导做过没有，按玩家只做一次 |
 | player_openid | id、player_id | _id 是 openid 加盐的哈希，openid 本身不存、不发给客户端；进入游戏时按它找玩家，没有就在一个事务里建 player 和它，两台设备同时第一次进入时撞 _id 的一方改为重读；注销时删掉，再来就是新玩家 |
 | city | 见下表 | 一座城市一条记录；一个玩家同一时刻只有一座 status 是在用，其余是历史城市 |
 | slot_offer | id、player_id、slot_id、offered_at、expires_at、via_ad_grant_id、chosen | 开局和换位置时给玩家看过的位置。开局分配：按 (free, order_key) 取前 10 条，跳过别人有效的留位，取第一个；换位置：从顺序最前面的约 4 个空位里按 terrain_score 加权抽（开新城不加权）。开局分到的和换出来的都写 slot.held_by 留 30 分钟，只留最近 3 个，算进每人 3 个留位的上限；玩家可以免费切回这几个里还留着的。挑中时对 slot.city_id 做条件更新，已被占就自动免费换成下一个空位 |
@@ -379,43 +379,40 @@ building 的字段：
 
 ## 15. 成本估算
 
-按云开发官方价格页（2026-11 查，1000 资源点 = 1 元）。假设 1000 个日活玩家，每人每天打开 3 次、在线 20 分钟、看 5 次视频，每 2 分钟同步一次，即每天 1 万次同步；活着的城市约 200 个地区，每个地区平均约 2 座收过路费的城市。下面的数都要按 256×256 在探针里重测：
+按云开发官方 2026-12-21 新计费政策（小程序 API 调用单价减半至 `0.10 元/万次`，新增「环境-出流量」`0.80 元/GB`；1,000 资源点 = 1 元）与 #25 真实云环境实测重算。假设 1,000 个日活玩家，每人每天打开 3 次、在线 20 分钟、看 5 次视频，每 2 分钟同步一次（每天 1 万次同步），约 200 个活跃地区：
 
-| 项目 | 主要的量 | 一个月约 |
+| 项目 | 主要的量与 #25 实测依据 | 一个月约 |
 |---|---|---|
-| 同步的数据库读写 | 每次约 3.4 次（读 city 和 city_inbox、条件写 city，摘要和 border_pair 只在第 7 节的情况下读写），0.2 元 / 万次 | 20 元 |
-| 过路费入账 | 每座在线城市每小时最多一笔，事务约 4 次读写；每人每天 3 次打开，每次最多一笔 | 7 元 |
-| 同步的云函数 | 256 MB 每次 1 到 2 秒，0.00011108 元 / GBs；调用费很少 | 8 到 17 元 |
-| 已核数据文件读写 | 下载、上传、删旧，每次 3 次，0.01 元 / 万次 | 1 元 |
-| 地区结算和国家汇总 | 每个地区每游戏日约 5 次读写（推后 next_settle_at、读摘要、读汇总、写结果、国家汇总分摊），再加上每座收过路费的城市 1 次（toll_pending 原子加） | 50 元 |
-| 进入游戏 | 每次约 7 次读写（开关和配置在实例里缓存） | 12 元 |
-| 离线补算 | offline_claim 加一笔 credit 的事务，约 5 次 | 9 元 |
-| 激励视频 | 建记录、回调、执行入账，约 7 次 | 20 元 |
-| 定时任务 | 每分钟一次 | 6 元 |
-| 素材 CDN | 按 ADR-0005 的假设折算 | 10 元 |
-| 存档和快照上传、存储容量 | 每座活着的城市约存档 300 KB、已核数据 150 KB、快照 100 KB | 几元，实测后补 |
-| 已核数据和地形文件的下载流量 | 已核数据每次约 150 KB，约 45 GB / 月 | 要核实是否计费 |
-| 合计 | | 约 145 到 155 元 |
+| 同步的数据库读写 | 每次约 3.4 次（102 万次/月，0.20 元/万次） | 20 元 |
+| 过路费入账 | 每座在线城市每小时最多一笔，事务约 4 次读写 | 7 元 |
+| 同步的云函数（256 MB） | #25 实测均值 1.20 s（冷 1.42 s / 热 1.18 s），0.00011108 元/GBs + 调用费 | 10 到 12 元 |
+| 已核数据文件读写 | 云函数内网读写 **0 CDN 流量**（#25 实测），仅云存储请求 3 次/同步 × 0.01 元/万次 | 1 元 |
+| 地区结算和国家汇总 | 每地区每游戏日约 5 次读写 + 过路费原子加 | 50 元 |
+| 进入游戏 / 离线 / 激励视频 / 定时任务 | 第一版激励视频走客户端上报+按天限次退路，省去 SSV 回调写 | 44 元 |
+| 素材与地形 CDN 流量 | 走边缘缓存 0.21 元/GB（地形 gzip 实测仅 6.5 KB） | 8 到 10 元 |
+| 环境-出流量（2026-12-21 新增） | 0.80 元/GB，仅计小程序 API/云函数响应体（严禁夹带地形/大文件，均 ~3 KB） | 1 到 2 元 |
+| 存储容量 | 活跃城约 600 KB/城（已核数据实测 212 KB gzip） | 2 到 4 元 |
+| 合计（1,000 日活） | | 约 143 到 150 元 |
 
-- 按这张表，100 元约撑 650 日活。REQ-027 的支撑日活以这张表为准，内测一个月实际用量出来后再对照分项重算。
-- 内测：约 60 座机器人城市每 30 分钟同步一次，每天约 2900 次同步，加上结算和定时任务，约 15 到 20 元一个月。个人版套餐每月 19.9 元，含 4 万资源点（约 40 元用量），内测在套餐内。
-- 费用旋钮：同步间隔（每分钟一次时同步两项翻倍，100 元约撑 550 日活）、结算周期。
-- 省写：sync_audit 每游戏日一行、摘要只在三种情况下写、输入没变的地区结算照抄上一份、online_until 按小时取整、last_online_at 每天一次、靠 city_inbox 判断有没有新东西、结算结果按日历推算、游戏日期手机自己算、税率和预算放在 city 里、过路费每小时最多一笔。
+- 按这张表，100 元约撑 **670–700 日活**。REQ-027 的支撑日活以这张表为准，内测一个月实际用量出来后在 #45 对照真实账单重算。
+- 内测：约 60 座机器人城市每 30 分钟同步一次，每天约 2,900 次同步，加上结算和定时任务，约 15 到 20 元一个月。
+- 费用旋钮：同步间隔、结算周期。
+- 省写：sync_audit 每游戏日一行、摘要只在三种情况下写、输入没变的地区结算照抄上一份、online_until 按小时取整、last_online_at 北京时间每天一次、靠 city_inbox 判断有没有新东西、结算结果按日历推算、游戏日期手机自己算、税率和预算放在 city 里、过路费每小时最多一笔。
 - 存储选型见 ADR-0006。
 
 ## 16. 待定
 
 | 问题 | 说明 |
 |---|---|
-| 云函数时长和触发粒度（需核实） | 定时触发能不能每分钟（7 位 cron、北京时间）；`game` 超时能不能设 60 秒、内存多少。最小间隔更长时 next_settle_at 照样工作，只是晚一点 |
-| 平台限制（需核实） | 请求包上限（定分批大小）；一个事务最多几步（开新城一个事务写 7 份文档）；单文档多大、一次查询最多几条；直传文件大小；本地缓存上限约 10 MB |
-| 云存储流量（需核实） | 已核数据文件在云函数和云存储之间的下载、地形文件走 CDN 是否计费；计费的话已核数据只在变化时下载 |
-| 同步链路时长 | 一次同步要读 city、下载文件、核对、上传、条件更新、删旧文件，256×256 下冷启动时多长，要在探针里量 |
-| 存档大小 | 满城压缩后目标 300 到 600 KB，影响上传频率和云费用（Q-008） |
-| 购物客的公式 | 按连通邻居的人口和本城二星商场的份额估算，上限待定 |
-| 激励广告回调（需核实） | 个人主体的云开发能不能给出回调用的域名地址，是否要 HTTPS、备案；冷启动能不能 1 秒内回包（超时按 15、22.5、33.75 秒重试）。做不到就走第 10 节的退路 |
-| 切后台后的时钟（需核实） | 微信切后台后 JS 是否停跑、单调时钟是否继续走；不走的话切回来时用服务端时间偏移重新对一次 |
-| 离线补算的天数 | 补算天数上限放 Q-006，细算的误差和耗时实现时量 |
+| 云函数时长和触发粒度（#25 已核实） | 7 位 cron 每分钟可用（偶发跳 1 分钟），容器时区为 **UTC+0**（须显式按 UTC+8 计算并配幂等键）；免费体验版锁 256 MB / 3 秒超时，个人版（19.9 元/月）解锁 60 秒；通过 `TICK_BUDGET_MS` 与 `OPEN_REGION_BATCH_SIZE` 配置兼容 3 秒 |
+| 平台限制（#25 已核实） | 入参硬上限 5,120 KB、回参硬上限 1,048,576 B（离线分批 ≤256 KB、回包 ≤512 KB）；事务测至 30 步通过（仅 `doc()` 且限 10 秒）；单文档测至 6 MB；查询默认 limit=100、上限 1,000；直传 300 KB–5 MB 正常；`wx.getStorage` 上限 10 MB（地形缓存存 `wx.env.USER_DATA_PATH`） |
+| 云存储流量（#25 已核实） | 云函数内网读写已核数据 **0 CDN 流量**（仅计请求费）；客户端下载地形/素材走 CDN（0.21 元/GB）；新增「环境-出流量」0.80 元/GB 仅计 API/云函数响应体 |
+| 同步链路时长（#25 已核实） | 256×256 1 万栋楼高熵已核数据（gzip 211.71 KB）单次同步 256 MB 冷启动 1.42 s、热启动 P50 1.18 s，满足 1–2 秒目标 |
+| 存档大小 | 满城压缩后目标 300 到 600 KB，待 #24 真机实测 |
+| 购物客的公式 | 数值已入 Q-006（`balance-config.md`），待 #44 机器人复核 |
+| 激励广告回调（#25 已拍板） | 个人主体无备案自定义域名且冷启动 661–937 ms 易超 1 秒，第一版采用第 10 节退路（客户端上报 + 服务端按天限次） |
+| 切后台后的时钟（#25 已核实） | 切后台几秒后 JS 挂起，恢复前台统一按服务端时间偏移重校（真机复测随 #24） |
+| 离线补算的天数 | 上限已入 Q-006（`balance-config.md`），耗时待 #24 实测 |
 | 注销完成的时限（需核实） | 流程见第 8 节；完成时限按平台和合规要求核实 |
 | 云存储权限和日志（需核实） | 手机只能写自己的路径；已核数据和地形文件只允许云函数写；日志里 openid 写哈希 |
 
@@ -423,24 +420,29 @@ building 的字段：
 
 | 表 | _id | 索引 |
 |---|---|---|
-| player | 自动编号 | (status)、(last_online_at) |
+| country | `c_{seq}` | `(seq)` |
+| river_network | `country_id` | |
+| gateway | `slot_a_slot_b`（`a < b`） | `(slot_a)`、`(slot_b)` |
+| player | 自动编号 | `(status)`、`(last_online_at)` |
 | player_openid | openid 加盐的哈希 | |
-| region | country_id_seq | (state, next_settle_at) |
-| slot | region_id_seq | (free, order_key)、(region_id, city_id) |
-| city | 玩家编号_序号 | (player_id)、(bankrupt_deadline)、(slot_id) |
-| city_summary | city_id | (region_id, online_until) |
-| city_snapshot | city_id | (region_id) |
-| border_pair | slot_a_slot_b | (city_a)、(city_b)、(next_due_at) |
-| credit | source:source_id | (city_id, seq)、(created_at) |
-| credit_counter | city_id | |
-| ad_grant | 自动 | (player_id, state)、(state, verified_at)、(transaction_id) |
+| slot_offer | 自动编号 | `(player_id, expires_at)`、`(slot_id)` |
+| region | `country_id_seq` | `(state, next_settle_at)`、`(country_id, seq)` |
+| slot | `region_id_seq` | `(free, order_key)`、`(region_id, city_id)` |
+| city | 玩家编号_序号 | `(player_id)`、`(bankrupt_deadline)`、`(slot_id)` |
+| city_summary | `city_id` | `(region_id, online_until)` |
+| city_snapshot | `city_id` | `(region_id)` |
+| border_pair | `slot_a_slot_b`（预览旧线头按 4 邻点查 `_id`） | `(city_a)`、`(city_b)`、`(next_due_at)` |
+| credit | `source:source_id` | `(city_id, seq)`、`(created_at)` |
+| credit_counter | `city_id` | |
+| ad_grant | 自动 | `(player_id, state)`、`(state, verified_at)`、`(transaction_id)` |
 | free_grant | 玩家_用途_日期_第几次 | |
 | offline_claim | 城市编号_from_time | |
-| region_result | region_id_game_date | |
-| national_demand | country_id_game_date | |
-| city_inbox | city_id | |
-| job_queue | kind_key | (state, lease_until) |
-| mail | 线头信是 border_pair 编号_侧_kind，期限反复开始又清掉时原地更新；其余自动 | (player_id, category, created_at) |
-| sync_audit | city_id_game_date | |
+| region_result | `region_id_game_date` | |
+| national_demand | `country_id_game_date` | |
+| city_inbox | `city_id` | |
+| job_queue | `kind_key` | `(state, lease_until)` |
+| mail | 线头信 `border_pair编号_侧_kind`；入住信 `move_in_城市编号_邻居城市编号`；其余自动 | `(player_id, category, created_at)` |
+| sync_audit | `city_id_game_date` | |
+| ops_switch | `key` | |
 
-Last changed: #54 (2026-12-02)
+Last changed: #27 (2026-12-04)
