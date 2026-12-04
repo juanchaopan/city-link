@@ -5,7 +5,7 @@ import { createWebPlatform } from './platform/web';
 const canvas = document.querySelector<HTMLCanvasElement>('#game');
 if (!canvas) throw new Error('页面里没有 #game 画布');
 
-const server = createMemoryServer();
+const server = createMemoryServer({ now: () => Date.now() });
 await startApp(
   createWebPlatform(
     canvas,
