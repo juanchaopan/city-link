@@ -1,14 +1,22 @@
 import type {
+  BorderPairDoc,
   CityDoc,
   CityInboxDoc,
   CitySnapshotDoc,
   CitySummaryDoc,
-  CreditCounterDoc,
-  CreditDoc,
   MailDoc,
+  RegionResultDoc,
+  SyncAuditDoc,
 } from '../../modules/city/repository/city-repository';
 import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
 import type { JobDoc, OpsSwitchDoc } from '../../modules/ops/repository/ops-repository';
+import type {
+  AdGrantDoc,
+  CreditCounterDoc,
+  CreditDoc,
+  FreeGrantDoc,
+  OfflineClaimDoc,
+} from '../../modules/trade/repository/trade-repository';
 import type {
   CountryDoc,
   GatewayDoc,
@@ -16,7 +24,6 @@ import type {
   RiverNetworkDoc,
   SlotDoc,
   SlotOfferDoc,
-  WorldBorderPairView,
 } from '../../modules/world/repository/world-repository';
 
 /** 进程内全集合存储，用于浏览器开发后端与单元测试模拟多集合原子事务。 */
@@ -34,12 +41,18 @@ export interface MemoryDatabase {
   cityInboxes: Map<string, CityInboxDoc>;
   creditCounters: Map<string, CreditCounterDoc>;
   credits: Map<string, CreditDoc>;
+  offlineClaims: Map<string, OfflineClaimDoc>;
+  adGrants: Map<string, AdGrantDoc>;
+  freeGrants: Map<string, FreeGrantDoc>;
   citySnapshots: Map<string, CitySnapshotDoc>;
-  borderPairs: Map<string, WorldBorderPairView>;
+  borderPairs: Map<string, BorderPairDoc>;
   mails: Map<string, MailDoc>;
+  syncAudits: Map<string, SyncAuditDoc>;
+  regionResults: Map<string, RegionResultDoc>;
   jobs: Map<string, JobDoc>;
   opsSwitches: Map<string, OpsSwitchDoc>;
   terrainFiles: Map<string, Uint8Array>;
+  verifiedFiles: Map<string, Uint8Array>;
 }
 
 /** 创建全新的隔离内存数据库实例。 */
@@ -58,12 +71,18 @@ export function createMemoryDatabase(): MemoryDatabase {
     cityInboxes: new Map(),
     creditCounters: new Map(),
     credits: new Map(),
+    offlineClaims: new Map(),
+    adGrants: new Map(),
+    freeGrants: new Map(),
     citySnapshots: new Map(),
     borderPairs: new Map(),
     mails: new Map(),
+    syncAudits: new Map(),
+    regionResults: new Map(),
     jobs: new Map(),
     opsSwitches: new Map(),
     terrainFiles: new Map(),
+    verifiedFiles: new Map(),
   };
 }
 

@@ -1,15 +1,28 @@
+import { VERIFIED_DATA_VERSION } from '@city-link/sim';
 import type {
+  BorderPairDoc,
   CityDoc,
+  CityInboxDoc,
   CityRepository,
   CitySnapshotDoc,
   CreateCityTxInput,
   CreateCityTxResult,
   CreditDoc,
   MailDoc,
+  RegionResultDoc,
 } from '../../modules/city/repository/city-repository';
 import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
 import { AppError } from '../../modules/shared';
 import type { SlotDoc, WorldBorderPairView } from '../../modules/world/repository/world-repository';
+import {
+  applyBorderPairMutationInCloudbase,
+  beginCityEndInCloudbase,
+  cancelBorderConstructionInCloudbase,
+  markPostCommitDoneInCloudbase,
+  recordSyncAuditInCloudbase,
+  stampCityInCloudbase,
+  upsertCitySummaryInCloudbase,
+} from './city-sync-tx';
 import {
   CLOUDBASE_MAX_LIMIT,
   fromStoredDoc,
@@ -23,9 +36,54 @@ import {
 
 const MAX_TX_CONFLICT_RETRIES = 3;
 
+const DEFAULT_TAX_RATES = {
+  residential: 'normal',
+  commercial: 'normal',
+  industrial: 'normal',
+  agricultural: 'normal',
+} as const;
+
+const DEFAULT_BUDGETS = {
+  police: 'normal',
+  fire: 'normal',
+  hospital: 'normal',
+  school: 'normal',
+} as const;
+
+const ZERO_TAX = { residential: 0, commercial: 0, industrial: 0, agricultural: 0 } as const;
+
+const DEFAULT_CITY_FIELDS = {
+  end_seen_at: null,
+  last_batch_id: null,
+  last_batch_result: null,
+  verified_file: null,
+  verified_version: VERIFIED_DATA_VERSION,
+  save_file: null,
+  save_seq: 0,
+  saved_at: null,
+  save_hash: null,
+  save_money: null,
+  tax_by_class: DEFAULT_TAX_RATES,
+  budget_by_service: DEFAULT_BUDGETS,
+  verified_tax_by_class: ZERO_TAX,
+  verified_hours_milli: 0,
+  running_port: null,
+  bankrupt_since: null,
+  bankrupt_deadline: null,
+};
+
 function toCityDoc(record: StoredDoc<CityDoc>): CityDoc {
   const doc = fromStoredDoc(record);
-  return { ...doc, end_seen_at: doc.end_seen_at ?? null };
+  const definedEntries = Object.fromEntries(
+    Object.entries(doc).filter(([, value]) => value !== undefined),
+  );
+  return {
+    ...DEFAULT_CITY_FIELDS,
+    tax_by_class: { ...DEFAULT_TAX_RATES },
+    budget_by_service: { ...DEFAULT_BUDGETS },
+    verified_tax_by_class: { ...ZERO_TAX },
+    ...definedEntries,
+  } as CityDoc;
 }
 
 function isSlotUnavailable(
@@ -170,9 +228,7 @@ async function deliverMailInCloudbase(
         await tx
           .collection('city_inbox')
           .doc(neighborCityId)
-          .update({
-            data: { mail_version: db.command.inc(1) },
-          });
+          .update({ data: { mail_version: db.command.inc(1) } });
         return true;
       });
     } catch (error) {
@@ -212,62 +268,121 @@ async function listPendingCreditsInCloudbase(
   return res.data.map(fromStoredDoc);
 }
 
-/** 微信云数据库版 city 仓储：7 文档开新城事务与幂等入住任务全部使用 doc() 事务。 */
+async function listBorderPairsByCityInCloudbase(
+  db: CloudbaseDatabase,
+  cityId: string,
+): Promise<BorderPairDoc[]> {
+  const [aRes, bRes] = await Promise.all([
+    db
+      .collection('border_pair')
+      .where({ city_a: cityId })
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredDoc<BorderPairDoc>>(),
+    db
+      .collection('border_pair')
+      .where({ city_b: cityId })
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredDoc<BorderPairDoc>>(),
+  ]);
+  const map = new Map<string, BorderPairDoc>();
+  for (const doc of [...aRes.data, ...bRes.data]) {
+    map.set(doc._id, fromStoredDoc(doc));
+  }
+  return Array.from(map.values());
+}
+
+async function findLatestRegionResultInCloudbase(
+  db: CloudbaseDatabase,
+  regionId: string,
+  gameDate: number,
+): Promise<RegionResultDoc | null> {
+  for (let d = gameDate; d >= Math.max(0, gameDate - 1); d -= 1) {
+    const doc = await getDocOrNull<StoredDoc<RegionResultDoc>>(
+      db.collection('region_result').doc(`${regionId}_${String(d)}`),
+    );
+    if (doc) return fromStoredDoc(doc);
+  }
+  return null;
+}
+
+async function findCityDocInCloudbase(
+  db: CloudbaseDatabase,
+  cityId: string,
+): Promise<CityDoc | null> {
+  const doc = await getDocOrNull<StoredDoc<CityDoc>>(db.collection('city').doc(cityId));
+  return doc ? toCityDoc(doc) : null;
+}
+
+async function listCitiesByPlayerInCloudbase(
+  db: CloudbaseDatabase,
+  playerId: string,
+): Promise<CityDoc[]> {
+  const res = await db
+    .collection('city')
+    .where({ player_id: playerId })
+    .limit(CLOUDBASE_MAX_LIMIT)
+    .get<StoredDoc<CityDoc>>();
+  return res.data.map(toCityDoc);
+}
+
+async function getSingleDocFromCloudbase<T extends { id: string }>(
+  collection: string,
+  id: string,
+): Promise<T | null> {
+  const doc = await getDocOrNull<StoredDoc<T>>(getDatabase().collection(collection).doc(id));
+  return doc ? fromStoredDoc(doc) : null;
+}
+
+async function updateCityDocFields(cityId: string, data: Record<string, unknown>): Promise<void> {
+  await getDatabase().collection('city').doc(cityId).update({ data });
+}
+
+async function markHistoryEndSeenInCloudbase(playerId: string, seenAt: number): Promise<void> {
+  await getDatabase()
+    .collection('city')
+    .where({ player_id: playerId, status: 'history', end_seen_at: null })
+    .update({ data: { end_seen_at: seenAt } });
+}
+
+async function upsertSnapshotInCloudbase(snapshot: CitySnapshotDoc): Promise<void> {
+  const { id, ...rest } = snapshot;
+  await getDatabase().collection('city_snapshot').doc(id).set({ data: rest });
+}
+
+/** 微信云数据库版 city 仓储：开新城、盖章同步、边界接口与城市结束全部使用 doc() 事务。 */
 export function createCloudbaseCityRepository(): CityRepository {
   return {
     createCityTransaction: (input) => runCreateCityTxInCloudbase(getDatabase(), input),
-
-    async findCityById(cityId) {
-      const doc = await getDocOrNull<StoredDoc<CityDoc>>(
-        getDatabase().collection('city').doc(cityId),
-      );
-      return doc ? toCityDoc(doc) : null;
-    },
-
+    findCityById: (cityId) => findCityDocInCloudbase(getDatabase(), cityId),
     findCitiesByIds: (cityIds) => findCitiesByIdsInCloudbase(getDatabase(), cityIds),
-
-    async listCitiesByPlayer(playerId) {
-      const res = await getDatabase()
-        .collection('city')
-        .where({ player_id: playerId })
-        .limit(CLOUDBASE_MAX_LIMIT)
-        .get<StoredDoc<CityDoc>>();
-      return res.data.map(toCityDoc);
-    },
-
-    async updateCitySession(cityId, sessionId, sessionAt) {
-      await getDatabase()
-        .collection('city')
-        .doc(cityId)
-        .update({ data: { session_id: sessionId, session_at: sessionAt } });
-    },
-
-    async updateCitySessionAt(cityId, sessionAt) {
-      await getDatabase()
-        .collection('city')
-        .doc(cityId)
-        .update({ data: { session_at: sessionAt } });
-    },
-
-    async markHistoryCitiesEndSeen(playerId, seenAt) {
-      await getDatabase()
-        .collection('city')
-        .where({ player_id: playerId, status: 'history', end_seen_at: null })
-        .update({ data: { end_seen_at: seenAt } });
-    },
-
+    listCitiesByPlayer: (playerId) => listCitiesByPlayerInCloudbase(getDatabase(), playerId),
+    updateCitySession: (cityId, sessionId, sessionAt) =>
+      updateCityDocFields(cityId, { session_id: sessionId, session_at: sessionAt }),
+    updateCitySessionAt: (cityId, sessionAt) =>
+      updateCityDocFields(cityId, { session_at: sessionAt }),
+    markHistoryCitiesEndSeen: markHistoryEndSeenInCloudbase,
     listPendingCredits: (cityId, afterSeq) =>
       listPendingCreditsInCloudbase(getDatabase(), cityId, afterSeq),
-
+    findCityInbox: (cityId) => getSingleDocFromCloudbase<CityInboxDoc>('city_inbox', cityId),
+    findBorderPairById: (pairId) => getSingleDocFromCloudbase<BorderPairDoc>('border_pair', pairId),
+    listBorderPairsByCity: (cityId) => listBorderPairsByCityInCloudbase(getDatabase(), cityId),
     backfillBorderPairCity: (pairId, slotId, cityId) =>
       backfillBorderInCloudbase(getDatabase(), pairId, slotId, cityId),
-
     deliverMoveInMailIdempotent: (mail, neighborCityId) =>
       deliverMailInCloudbase(getDatabase(), mail, neighborCityId),
-
-    async upsertCitySnapshot(snapshot: CitySnapshotDoc) {
-      const { id, ...rest } = snapshot;
-      await getDatabase().collection('city_snapshot').doc(id).set({ data: rest });
-    },
+    upsertCitySnapshot: upsertSnapshotInCloudbase,
+    stampCitySync: (input) => stampCityInCloudbase(getDatabase(), input),
+    markLastBatchPostCommitDone: (cityId, expectedSyncSeq) =>
+      markPostCommitDoneInCloudbase(getDatabase(), cityId, expectedSyncSeq),
+    applyBorderPairMutationTx: (input) => applyBorderPairMutationInCloudbase(getDatabase(), input),
+    cancelBorderConstructionTx: (input) =>
+      cancelBorderConstructionInCloudbase(getDatabase(), input),
+    upsertCitySummaryConditional: (summary, expectedSyncSeq) =>
+      upsertCitySummaryInCloudbase(getDatabase(), summary, expectedSyncSeq),
+    findLatestRegionResult: (regionId, gameDate) =>
+      findLatestRegionResultInCloudbase(getDatabase(), regionId, gameDate),
+    recordSyncAudit: (delta) => recordSyncAuditInCloudbase(getDatabase(), delta),
+    beginCityEndTransaction: (cityId, reason, nowMs) =>
+      beginCityEndInCloudbase(getDatabase(), cityId, reason, nowMs),
   };
 }

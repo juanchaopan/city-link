@@ -1,5 +1,5 @@
 /** job_queue 支持的分段任务种类。 */
-export type JobKind = 'open_region' | 'city_move_in' | 'prepare_country';
+export type JobKind = 'open_region' | 'city_move_in' | 'prepare_country' | 'city_end';
 
 /** job_queue 任务状态。 */
 export type JobState = 'pending' | 'running' | 'done' | 'failed';

@@ -114,6 +114,10 @@ vi.mock('wx-server-sdk', () => ({
                 if (doc) applyUpdate(doc, data);
                 return Promise.resolve({ stats: { updated: doc ? 1 : 0 } });
               },
+              set: ({ data }: { data: Record<string, unknown> }) => {
+                getTable(name).set(id, { _id: id, ...data });
+                return Promise.resolve({ stats: { updated: 1 } });
+              },
             }),
             add: ({ data }: { data: Record<string, unknown> }) => {
               const id = String(data._id);
@@ -158,15 +162,41 @@ function sampleTxInput(playerId: string, slotId: string): CreateCityTxInput {
       schema_version: 1,
       sync_seq: 0,
       last_sync_at: 1_700_000_000_000,
+      last_batch_id: null,
+      last_batch_result: null,
+      verified_file: null,
+      verified_version: 1,
+      save_file: null,
+      save_seq: 0,
+      saved_at: null,
+      save_hash: null,
+      save_money: null,
       name: '青川市',
       name_status: 'approved',
       name_changed_at: null,
+      tax_by_class: {
+        residential: 'normal',
+        commercial: 'normal',
+        industrial: 'normal',
+        agricultural: 'normal',
+      },
+      budget_by_service: {
+        police: 'normal',
+        fire: 'normal',
+        hospital: 'normal',
+        school: 'normal',
+      },
       level: 1,
       xp: 0,
       xp_total: 0,
       money: 0,
       credits_applied: 0,
       adjust_pending: 0,
+      verified_tax_by_class: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+      verified_hours_milli: 0,
+      running_port: null,
+      bankrupt_since: null,
+      bankrupt_deadline: null,
     },
     citySummary: {
       id: cityId,
@@ -314,5 +344,137 @@ describe('云开发 city 仓储', () => {
     expect(found).toHaveLength(1);
     expect(found[0]?.id).toBe('p1_1');
     expect(mockDb.whereInCalls).toBe(1);
+  });
+
+  it('stampCitySync、applyBorderPairMutationTx、upsertCitySummaryConditional 与 beginCityEndTransaction 严守条件更新', async () => {
+    const repo = createCloudbaseCityRepository();
+    const tx = sampleTxInput('p1', 'c_1_1_1');
+    getTable('player').set('p1', { _id: 'p1', city_id: null, city_count: 0, nickname: '' });
+    getTable('slot').set('c_1_1_1', {
+      _id: 'c_1_1_1',
+      free: true,
+      city_id: null,
+      held_by: 'p1',
+      held_until: 1_700_001_800_000,
+      held_for: 'start',
+    });
+    expect(await repo.createCityTransaction(tx)).toEqual({ ok: true });
+
+    // 错误 session_id 盖章失败
+    const badStamp = await repo.stampCitySync({
+      cityId: 'p1_1',
+      expectedSyncSeq: 0,
+      expectedSessionId: 'wrong-sess',
+      patch: {
+        sync_seq: 1,
+        last_sync_at: 1_700_000_060_000,
+        last_batch_id: 'b1',
+        last_batch_result: {
+          syncSeq: 1,
+          adjustDelta: 0,
+          gameDate: 0,
+          offlineClaimDraft: null,
+          cityEndReason: null,
+          immediateOps: [],
+          postCommitDone: false,
+        },
+        verified_file: 'verified/p1_1/1.ctvf.gz',
+        verified_version: 1,
+        money: 0,
+        xp: 0,
+        xp_total: 0,
+        credits_applied: 1,
+        adjust_pending: 0,
+        verified_tax_by_class: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+        verified_hours_milli: 0,
+      },
+    });
+    expect(badStamp).toBe(false);
+
+    // 正确条件盖章成功
+    const okStamp = await repo.stampCitySync({
+      cityId: 'p1_1',
+      expectedSyncSeq: 0,
+      expectedSessionId: 'sess-1',
+      patch: {
+        sync_seq: 1,
+        last_sync_at: 1_700_000_060_000,
+        last_batch_id: 'b1',
+        last_batch_result: {
+          syncSeq: 1,
+          adjustDelta: 0,
+          gameDate: 0,
+          offlineClaimDraft: null,
+          cityEndReason: null,
+          immediateOps: [],
+          postCommitDone: false,
+        },
+        verified_file: 'verified/p1_1/1.ctvf.gz',
+        verified_version: 1,
+        money: 0,
+        xp: 0,
+        xp_total: 0,
+        credits_applied: 1,
+        adjust_pending: 0,
+        verified_tax_by_class: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+        verified_hours_milli: 0,
+      },
+    });
+    expect(okStamp).toBe(true);
+
+    // 摘要条件写入成功，随后启动城市结束（sync_seq+1 且 summary.ended=true）
+    expect(
+      await repo.upsertCitySummaryConditional(
+        {
+          id: 'p1_1',
+          city_id: 'p1_1',
+          region_id: 'c_1_1',
+          sync_seq: 1,
+          population: 120,
+          tax_per_game_day: 500,
+          online_until: 1_700_028_800_000,
+          ended: false,
+        },
+        1,
+      ),
+    ).toBe('written');
+
+    expect(await repo.beginCityEndTransaction('p1_1', 'bankrupt', 1_700_000_120_000)).toBe(true);
+    expect(getTable('city').get('p1_1')).toMatchObject({ status: 'ending', sync_seq: 2 });
+    expect(getTable('city_summary').get('p1_1')).toMatchObject({ ended: true });
+
+    // 旧 sync_seq 的残余摘要写入被阻断（stale）
+    expect(
+      await repo.upsertCitySummaryConditional(
+        {
+          id: 'p1_1',
+          city_id: 'p1_1',
+          region_id: 'c_1_1',
+          sync_seq: 3,
+          population: 999,
+          tax_per_game_day: 999,
+          online_until: 1_700_028_800_000,
+          ended: false,
+        },
+        1,
+      ),
+    ).toBe('stale');
+
+    // sync_audit 累计
+    await repo.recordSyncAudit({
+      cityId: 'p1_1',
+      gameDate: 1,
+      clipped: true,
+      clippedMoney: 500,
+      clippedTax: 200,
+      clippedXp: 10,
+      reasons: ['MONEY_DELTA_CAPPED'],
+      nowMs: 1_700_000_200_000,
+    });
+    expect(getTable('sync_audit').get('p1_1_1')).toMatchObject({
+      checks: 1,
+      clips: 1,
+      clipped_money: 500,
+    });
   });
 });

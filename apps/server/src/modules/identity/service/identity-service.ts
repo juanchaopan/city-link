@@ -26,6 +26,7 @@ export interface ResolvedPlayer {
 }
 
 export interface IdentityService {
+  hashOpenid(openid: string): string;
   resolveOrCreatePlayer(openid: string): Promise<ResolvedPlayer>;
   requireExistingPlayer(openid: string): Promise<PlayerDoc>;
   findPlayerById(playerId: string): Promise<PlayerDoc | null>;
@@ -104,6 +105,7 @@ export function createIdentityService({
   }
 
   return {
+    hashOpenid,
     resolveOrCreatePlayer,
 
     async requireExistingPlayer(openid) {

@@ -1,7 +1,58 @@
-import type { CreditSource, NameStatus } from '@city-link/protocol';
+import type {
+  BorderPortKind,
+  ImmediateOpReasonCode,
+  ImmediateOpStatus,
+  ImmediateOpType,
+  NameStatus,
+  TaxByClass,
+} from '@city-link/protocol';
+import type { BudgetByService, TaxRateByClass } from '@city-link/sim';
+import type { CreditCounterDoc, CreditDoc, OfflineClaimDraft } from '../../trade';
+
+export type { CreditCounterDoc, CreditDoc };
 
 /** 城市生命周期状态。 */
 export type CityStatus = 'active' | 'ending' | 'history';
+
+/** 边界接口单侧线头类型。 */
+export type BorderPortHead = 'highway' | 'rail' | 'ramp' | 'freight_station' | 'none';
+
+/** 边界接口单侧期限状态。 */
+export type BorderPortSideState =
+  'none' | 'waiting' | 'queued' | 'running' | 'frozen' | 'connected';
+
+/** 城市当前正在走的边界接口期限引用。 */
+export interface RunningPortRef {
+  pairId: string;
+  kind: BorderPortKind;
+  side: 'a' | 'b';
+}
+
+/** 盖章清单里的单条当场确认操作记录。 */
+export interface LastBatchImmediateOpRecord {
+  opId: string;
+  type: ImmediateOpType;
+  pairId: string;
+  kind: BorderPortKind;
+  side: 'a' | 'b';
+  cell?: number;
+  constructionId?: number;
+  schemeCost?: number;
+  schemeFinishAt?: number;
+  status: ImmediateOpStatus;
+  reasonCode?: ImmediateOpReasonCode;
+}
+
+/** 盖章时记在 city 文档里的批次结果与中断补做清单。 */
+export interface LastBatchResult {
+  syncSeq: number;
+  adjustDelta: number;
+  gameDate: number;
+  offlineClaimDraft: OfflineClaimDraft | null;
+  cityEndReason: string | null;
+  immediateOps: LastBatchImmediateOpRecord[];
+  postCommitDone: boolean;
+}
 
 /** city 集合文档（_id 为 `${player_id}_${seq}`）。 */
 export interface CityDoc {
@@ -23,15 +74,31 @@ export interface CityDoc {
   schema_version: number;
   sync_seq: number;
   last_sync_at: number;
+  last_batch_id: string | null;
+  last_batch_result: LastBatchResult | null;
+  verified_file: string | null;
+  verified_version: number;
+  save_file: string | null;
+  save_seq: number;
+  saved_at: number | null;
+  save_hash: string | null;
+  save_money: number | null;
   name: string;
   name_status: NameStatus;
   name_changed_at: number | null;
+  tax_by_class: TaxRateByClass;
+  budget_by_service: BudgetByService;
   level: number;
   xp: number;
   xp_total: number;
   money: number;
   credits_applied: number;
   adjust_pending: number;
+  verified_tax_by_class: TaxByClass;
+  verified_hours_milli: number;
+  running_port: RunningPortRef | null;
+  bankrupt_since: number | null;
+  bankrupt_deadline: number | null;
 }
 
 /** city_summary 集合文档（_id 为 `city_id`）。 */
@@ -44,6 +111,11 @@ export interface CitySummaryDoc {
   tax_per_game_day: number;
   online_until: number;
   ended: boolean;
+  unmet_demand?: Record<string, number>;
+  through_routes?: unknown[];
+  docks?: number;
+  facilities?: Record<string, number>;
+  reward_attraction?: number;
 }
 
 /** city_inbox 集合文档（_id 为 `city_id`）。 */
@@ -59,23 +131,78 @@ export interface CityInboxDoc {
   toll_credited_at: number;
 }
 
-/** credit_counter 集合文档（_id 为 `city_id`）。 */
-export interface CreditCounterDoc {
-  id: string;
-  city_id: string;
-  next_seq: number;
+/** border_pair 单个接口单侧状态。 */
+export interface BorderPortSideDoc {
+  head: BorderPortHead;
+  head_since?: number | null;
+  matched?: boolean;
+  since?: number | null;
+  last_matched_at?: number | null;
+  split_strikes?: number;
+  state?: BorderPortSideState;
+  deadline?: number | null;
+  freeze_until?: number | null;
+  remaining?: number | null;
+  notified?: number;
+  connect_construction?: number | null;
+  connect_finish?: number | null;
+  cancelled_construction?: number | null;
+  cooldown_until?: number | null;
 }
 
-/** credit 集合文档（_id 为 `${source}:${source_id}`）。 */
-export interface CreditDoc {
+/** border_pair 内单种接口（高速或铁路）对象。 */
+export interface BorderPortDoc {
+  cell: number;
+  side_a: BorderPortSideDoc;
+  side_b: BorderPortSideDoc;
+}
+
+/** border_pair 集合文档（_id 为 `${slot_a}_${slot_b}`，`slot_a < slot_b`）。 */
+export interface BorderPairDoc {
+  id: string;
+  slot_a: string;
+  slot_b: string;
+  region_a?: string;
+  region_b?: string;
+  city_a: string | null;
+  city_b: string | null;
+  gateway_id?: string | null;
+  version: number;
+  next_due_at?: number | null;
+  ports: {
+    highway?: BorderPortDoc;
+    rail?: BorderPortDoc;
+  };
+}
+
+/** sync_audit 集合文档（_id 为 `${city_id}_${game_date}`）。 */
+export interface SyncAuditDoc {
   id: string;
   city_id: string;
-  seq: number;
-  source: CreditSource;
-  source_id: string;
-  amount: number;
   game_date: number;
-  created_at: number;
+  checks: number;
+  clips: number;
+  clipped_money: number;
+  clipped_tax: number;
+  clipped_xp: number;
+  last_reasons: string[];
+  updated_at: number;
+}
+
+/** region_result 集合中的单城结果条目。 */
+export interface RegionResultCityEntry {
+  sale_rates: Record<string, number>;
+  visitors_short: number;
+  visitors_long: number;
+  shoppers: number;
+}
+
+/** region_result 集合文档（_id 为 `${region_id}_${game_date}`）。 */
+export interface RegionResultDoc {
+  id: string;
+  region_id: string;
+  game_date: number;
+  per_city: Record<string, RegionResultCityEntry>;
 }
 
 /** city_snapshot 集合文档（_id 为 `city_id`）。 */
@@ -92,7 +219,7 @@ export interface CitySnapshotDoc {
   created_at: number;
 }
 
-/** mail 集合文档（入住信 _id 为 `move_in_${cityId}_${neighborCityId}`）。 */
+/** mail 集合文档（入住信 _id 为 `move_in_${cityId}_${neighborCityId}`，线头信 _id 为 `${pairId}_${side}_${kind}`）。 */
 export interface MailDoc {
   id: string;
   player_id: string;
@@ -104,6 +231,13 @@ export interface MailDoc {
   read_at: number | null;
   resolved_at: number | null;
   expires_at: number | null;
+}
+
+/** 已核数据文件云存储接口（路径 `verified/<cityId>/<syncSeq>.ctvf.gz`）。 */
+export interface VerifiedDataStorage {
+  read(path: string): Promise<Uint8Array | null>;
+  write(path: string, bytes: Uint8Array): Promise<void>;
+  remove(path: string): Promise<void>;
 }
 
 /** 7 文档开新城原子事务输入。 */
@@ -125,6 +259,87 @@ export type CreateCityTxResult =
   | { ok: false; reason: 'PLAYER_ALREADY_HAS_CITY' }
   | { ok: false; reason: 'SLOT_TAKEN' };
 
+/** 盖章条件更新 city 的输入。 */
+export interface StampCitySyncInput {
+  cityId: string;
+  expectedSyncSeq: number;
+  expectedSessionId: string;
+  patch: {
+    sync_seq: number;
+    last_sync_at: number;
+    last_batch_id: string;
+    last_batch_result: LastBatchResult;
+    verified_file: string;
+    verified_version: number;
+    money: number;
+    xp: number;
+    xp_total: number;
+    credits_applied: number;
+    adjust_pending: number;
+    verified_tax_by_class: TaxByClass;
+    verified_hours_milli: number;
+    save_file?: string;
+    save_seq?: number;
+    saved_at?: number;
+    save_hash?: string;
+    save_money?: number;
+    schema_version?: number;
+  };
+}
+
+/** 盖章后在单事务内更新 border_pair、对方 ports_version、线头信与 running_port 的输入。 */
+export interface ApplyBorderPairMutationTxInput {
+  actorCityId: string;
+  expectedSyncSeq: number;
+  pairId: string;
+  expectedVersion: number;
+  nextPair: BorderPairDoc;
+  notifyCityId: string | null;
+  lineHeadMail: {
+    mail: MailDoc;
+    recipientCityId: string;
+  } | null;
+  runningPortUpdate: {
+    targetCityId: string;
+    expectedRunningPort: RunningPortRef | null;
+    nextRunningPort: RunningPortRef | null;
+  } | null;
+}
+
+/** 边界接口原子事务结果。 */
+export type ApplyBorderPairMutationTxResult =
+  | { status: 'committed'; pair: BorderPairDoc }
+  | { status: 'version_conflict' }
+  | { status: 'running_port_conflict' }
+  | { status: 'stale' };
+
+/** 当场边界工程冲突取消事务输入（同事务写 cancelled_construction + 本城 ports_version+1 + 清单项改 cancelled）。 */
+export interface CancelBorderConstructionTxInput {
+  actorCityId: string;
+  expectedSyncSeq: number;
+  pairId: string;
+  expectedVersion: number;
+  nextPair: BorderPairDoc;
+  opId: string;
+  reasonCode: ImmediateOpReasonCode;
+}
+
+/** 当场边界工程冲突取消事务结果。 */
+export type CancelBorderConstructionTxResult =
+  { status: 'committed' } | { status: 'version_conflict' } | { status: 'stale' };
+
+/** 每日同步审计累计增量。 */
+export interface SyncAuditDelta {
+  cityId: string;
+  gameDate: number;
+  clipped: boolean;
+  clippedMoney: number;
+  clippedTax: number;
+  clippedXp: number;
+  reasons: string[];
+  nowMs: number;
+}
+
 /** city 模块数据访问接口。 */
 export interface CityRepository {
   createCityTransaction(input: CreateCityTxInput): Promise<CreateCityTxResult>;
@@ -135,7 +350,25 @@ export interface CityRepository {
   updateCitySessionAt(cityId: string, sessionAt: number): Promise<void>;
   markHistoryCitiesEndSeen(playerId: string, seenAt: number): Promise<void>;
   listPendingCredits(cityId: string, afterSeq: number): Promise<CreditDoc[]>;
+  findCityInbox(cityId: string): Promise<CityInboxDoc | null>;
+  findBorderPairById(pairId: string): Promise<BorderPairDoc | null>;
+  listBorderPairsByCity(cityId: string): Promise<BorderPairDoc[]>;
   backfillBorderPairCity(pairId: string, slotId: string, cityId: string): Promise<boolean>;
   deliverMoveInMailIdempotent(mail: MailDoc, neighborCityId: string): Promise<boolean>;
   upsertCitySnapshot(snapshot: CitySnapshotDoc): Promise<void>;
+  stampCitySync(input: StampCitySyncInput): Promise<boolean>;
+  markLastBatchPostCommitDone(cityId: string, expectedSyncSeq: number): Promise<boolean>;
+  applyBorderPairMutationTx(
+    input: ApplyBorderPairMutationTxInput,
+  ): Promise<ApplyBorderPairMutationTxResult>;
+  cancelBorderConstructionTx(
+    input: CancelBorderConstructionTxInput,
+  ): Promise<CancelBorderConstructionTxResult>;
+  upsertCitySummaryConditional(
+    summary: CitySummaryDoc,
+    expectedSyncSeq: number,
+  ): Promise<'written' | 'skipped' | 'stale'>;
+  findLatestRegionResult(regionId: string, gameDate: number): Promise<RegionResultDoc | null>;
+  recordSyncAudit(delta: SyncAuditDelta): Promise<void>;
+  beginCityEndTransaction(cityId: string, reason: string, nowMs: number): Promise<boolean>;
 }
