@@ -557,4 +557,187 @@ describe('SyncQueue 离线同步队列', () => {
     queue.dispose();
     expect(queue.enqueue(makeDraft({ batchId: 'batch-C' }))).toEqual([]);
   });
+
+  it('旧批次在途期间 clear + enqueue(baselineBatch) + flush：丢弃过期响应与错误并立即发出新队头', async () => {
+    const scenarios = ['stale_success_with_adjust', 'stale_sync_conflict'] as const;
+
+    for (const scenario of scenarios) {
+      let resolveOld!: (res: CitySyncResult) => void;
+      let rejectOld!: (err: unknown) => void;
+      const syncCity = vi
+        .fn<(input: SyncCityInput) => Promise<CitySyncResult>>()
+        .mockImplementationOnce(
+          () =>
+            new Promise<CitySyncResult>((resolve, reject) => {
+              resolveOld = resolve;
+              rejectOld = reject;
+            }),
+        )
+        .mockResolvedValueOnce(makeSyncResult(5));
+
+      const onBatchSuccess = vi.fn();
+      const onFatalError = vi.fn();
+      const onRetryScheduled = vi.fn();
+      const queue = createSyncQueue({
+        cityId: `p1_gen_${scenario}`,
+        client: { syncCity },
+        storage: createMemoryKv(),
+        getContext: () => ({ sessionId: 'sess-1', syncSeq: 2, creditsApplied: 1 }),
+        onBatchSuccess,
+        onFatalError,
+        onRetryScheduled,
+      });
+
+      queue.enqueue(makeDraft({ batchId: 'old-stale' }));
+      const firstFlush = queue.flush();
+
+      // 旧请求仍在途时，重建基线清空队列并入队 baselineBatch 后调用 flush
+      queue.clear();
+      queue.enqueue(
+        makeDraft({
+          batchId: 'baseline-fresh',
+          moneyDelta: 0,
+          expenseReported: 0,
+          xpDelta: 0,
+          baselineRebuild: {
+            saveHash: 'd'.repeat(64),
+            creditsApplied: 1,
+            fullChanges: createEmptySyncChanges(),
+          },
+        }),
+      );
+      const secondFlush = queue.flush();
+
+      if (scenario === 'stale_success_with_adjust') {
+        resolveOld({ ...makeSyncResult(3), adjustDelta: -500_000 });
+      } else {
+        rejectOld(
+          new GameClientError({
+            kind: 'server',
+            code: 'SYNC_CONFLICT',
+            requestId: 'req-stale',
+            message: 'sync conflict',
+          }),
+        );
+      }
+
+      await Promise.all([firstFlush, secondFlush]);
+
+      expect(syncCity).toHaveBeenCalledTimes(2);
+      expect(syncCity).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ batchId: 'baseline-fresh' }),
+      );
+      expect(onFatalError).not.toHaveBeenCalled();
+      expect(onRetryScheduled).not.toHaveBeenCalled();
+      expect(onBatchSuccess).toHaveBeenCalledTimes(1);
+      expect(onBatchSuccess).toHaveBeenCalledWith(
+        expect.objectContaining({ syncSeq: 5, adjustDelta: 0 }),
+        expect.objectContaining({ batchId: 'baseline-fresh' }),
+      );
+      expect(queue.getPendingBatches()).toHaveLength(0);
+    }
+  });
+
+  it('baselineRebuild 拆批保留全量路网/设施/分区在第 1 批，后续分批仅含 0 造价 buildingsUpsert', () => {
+    const buildings = Array.from({ length: 1_500 }, (_, i) => makeBuilding(i + 1));
+    const mixedParts = splitSyncBatch({
+      cityId: 'p1_1',
+      draft: makeDraft({
+        moneyDelta: 0,
+        expenseReported: 0,
+        taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+        xpDelta: 0,
+        changes: createEmptySyncChanges(),
+        baselineRebuild: {
+          saveHash: 'b'.repeat(64),
+          creditsApplied: 1,
+          fullChanges: {
+            ...createEmptySyncChanges(),
+            zonePatches: [{ start: 0, count: 64, zone: 'residential', densityCap: 'low' }],
+            roadsUpsert: [
+              { id: 10, grade: 'four_lane', elevated: false, tiles: [1, 2, 3, 4], length: 4 },
+            ],
+            railsUpsert: [{ id: 20, tiles: [10, 11, 12], length: 3 }],
+            objectsUpsert: [
+              {
+                id: 30,
+                kind: 'public_service',
+                subtype: 'hospital',
+                level: 1,
+                anchorX: 5,
+                anchorY: 5,
+                width: 3,
+                depth: 3,
+                status: 'active',
+                startedAt: 1_700_000_000_000,
+                finishAt: 1_700_000_180_000,
+              },
+            ],
+            buildingsUpsert: buildings,
+          },
+        },
+      }),
+      baseBatchId: 'rb-keep-non-buildings',
+      sentAt: 1_700_000_000_000,
+    });
+
+    expect(mixedParts.length).toBeGreaterThan(1);
+    const headFull = mixedParts[0]?.baselineRebuild?.fullChanges;
+    expect(headFull?.zonePatches).toHaveLength(1);
+    expect(headFull?.roadsUpsert).toHaveLength(1);
+    expect(headFull?.railsUpsert).toHaveLength(1);
+    expect(headFull?.objectsUpsert).toHaveLength(1);
+    for (const overflowPart of mixedParts.slice(1)) {
+      expect(overflowPart.baselineRebuild).toBeUndefined();
+      expect(overflowPart.changes.zonePatches).toHaveLength(0);
+      expect(overflowPart.changes.roadsUpsert).toHaveLength(0);
+      expect(overflowPart.changes.railsUpsert).toHaveLength(0);
+      expect(overflowPart.changes.objectsUpsert).toHaveLength(0);
+      expect(overflowPart.changes.constructionsUpsert).toHaveLength(0);
+      expect(overflowPart.changes.buildingsUpsert.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('baselineRebuild 非建筑实体自身超 256 KB 时直出单批空 fullChanges，绝不拆作普通增量 changes', () => {
+    const hugeRoads = Array.from({ length: 1_800 }, (_, i) => ({
+      id: i + 1,
+      grade: 'highway' as const,
+      elevated: true,
+      tiles: Array.from({ length: 20 }, (__, k) => i * 20 + k),
+      length: 20,
+    }));
+    const fallbackParts = splitSyncBatch({
+      cityId: 'p1_1',
+      draft: makeDraft({
+        moneyDelta: 0,
+        expenseReported: 0,
+        taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+        xpDelta: 0,
+        changes: createEmptySyncChanges(),
+        baselineRebuild: {
+          saveHash: 'c'.repeat(64),
+          creditsApplied: 2,
+          fullChanges: {
+            ...createEmptySyncChanges(),
+            roadsUpsert: hugeRoads,
+            buildingsUpsert: [makeBuilding(1)],
+          },
+        },
+      }),
+      baseBatchId: 'rb-huge-non-buildings',
+      sentAt: 1_700_000_000_000,
+    });
+
+    expect(fallbackParts).toHaveLength(1);
+    expect(fallbackParts[0]?.partIndex).toBe(1);
+    expect(fallbackParts[0]?.partCount).toBe(1);
+    expect(fallbackParts[0]?.baselineRebuild).toEqual({
+      saveHash: 'c'.repeat(64),
+      creditsApplied: 2,
+      fullChanges: createEmptySyncChanges(),
+    });
+    expect(fallbackParts[0]?.changes.roadsUpsert).toHaveLength(0);
+    expect(fallbackParts[0]?.changes.buildingsUpsert).toHaveLength(0);
+  });
 });

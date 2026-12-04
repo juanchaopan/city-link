@@ -1619,4 +1619,248 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
     expect(res2.minExpense).toBe(expectedWindowMaint);
     expect(res2.adjustDelta).toBe(0);
   });
+
+  it('升级工单按 toLevel 夹紧工期，且升级完工/删除/变形后立即清理残留工单防止同 ID 免费瞬间升级', () => {
+    const startNow = BASE_TIME + 30_000;
+    const state = createEmptyVerifiedState();
+    state.objects = [
+      {
+        id: 210,
+        kind: 'utility_plant',
+        subtype: 'waterPlant',
+        level: 1,
+        anchorX: 10,
+        anchorY: 10,
+        width: 2,
+        depth: 2,
+        status: 'active',
+        startedAt: BASE_TIME - 600_000,
+        finishAt: BASE_TIME - 500_000,
+      },
+      {
+        id: 211,
+        kind: 'utility_plant',
+        subtype: 'waterPlant',
+        level: 1,
+        anchorX: 20,
+        anchorY: 20,
+        width: 2,
+        depth: 2,
+        status: 'active',
+        startedAt: BASE_TIME - 600_000,
+        finishAt: BASE_TIME - 500_000,
+      },
+    ];
+
+    const waterL1Cost = BALANCE_CONFIG_V1.money.utilities.waterPlant[0].buildCost;
+    const waterL2Cost = BALANCE_CONFIG_V1.money.utilities.waterPlant[1].buildCost;
+    const waterDelta = waterL2Cost - waterL1Cost;
+    const waterL1DurMs = BALANCE_CONFIG_V1.time.constructionSec.utilityTier1 * 1_000;
+    const waterL2DurMs = BALANCE_CONFIG_V1.time.constructionSec.utilityTier2 * 1_000;
+    expect(waterL2DurMs).toBeGreaterThan(waterL1DurMs);
+
+    // 1. 发起 1→2 升级，但客户端故意按 1 级短工期报 finishAt -> 升级工单必须按 toLevel=2 工期夹紧
+    const resStart = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        moneyDelta: -(waterDelta * 2),
+        expenseReported: waterDelta * 2,
+        changes: {
+          ...emptyChanges(),
+          objectsUpsert: [
+            {
+              id: 210,
+              kind: 'utility_plant',
+              subtype: 'waterPlant',
+              level: 2,
+              anchorX: 10,
+              anchorY: 10,
+              width: 2,
+              depth: 2,
+              status: 'upgrading',
+              startedAt: startNow,
+              finishAt: startNow + waterL1DurMs,
+            },
+            {
+              id: 211,
+              kind: 'utility_plant',
+              subtype: 'waterPlant',
+              level: 2,
+              anchorX: 20,
+              anchorY: 20,
+              width: 2,
+              depth: 2,
+              status: 'upgrading',
+              startedAt: startNow,
+              finishAt: startNow + waterL2DurMs,
+            },
+          ],
+          constructionsUpsert: [
+            {
+              id: 710,
+              objectId: 210,
+              kind: 'upgrade',
+              fromLevel: 1,
+              toLevel: 2,
+              paid: waterDelta,
+              startedAt: startNow,
+              finishAt: startNow + waterL1DurMs, // 企图用旧 1 级短工期
+              undoUntil: startNow + 10_000,
+            },
+            {
+              id: 711,
+              objectId: 211,
+              kind: 'upgrade',
+              fromLevel: 1,
+              toLevel: 2,
+              paid: waterDelta,
+              startedAt: startNow,
+              finishAt: startNow + waterL2DurMs,
+              undoUntil: startNow + 10_000,
+            },
+          ],
+        },
+      }),
+      serverNow: startNow,
+      newlyAppliedCredits: [],
+    });
+
+    const c710 = resStart.nextVerifiedState.constructions.find((c) => c.id === 710);
+    expect(c710?.finishAt).toBe(startNow + waterL2DurMs);
+    expect(resStart.audit.reasons).toContain('FINISH_AT_CLAMPED');
+
+    // 2. 210 升级完工后工单 710 立即消费删除；211 发生变形（改为医院）后工单 711 立即清理
+    const finishNow = startNow + waterL2DurMs;
+    const resFinish = verifySyncBatch({
+      verifiedState: resStart.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 10, lastSyncAt: startNow }),
+      request: makeSyncRequest({
+        syncSeq: 1,
+        changes: {
+          ...emptyChanges(),
+          objectsUpsert: [
+            {
+              id: 210,
+              kind: 'utility_plant',
+              subtype: 'waterPlant',
+              level: 2,
+              anchorX: 10,
+              anchorY: 10,
+              width: 2,
+              depth: 2,
+              status: 'active',
+              startedAt: startNow,
+              finishAt: finishNow,
+            },
+            {
+              id: 211,
+              kind: 'public_service',
+              subtype: 'hospital',
+              level: 1,
+              anchorX: 20,
+              anchorY: 20,
+              width: 3,
+              depth: 3,
+              status: 'constructing',
+              startedAt: finishNow,
+              finishAt: finishNow + 180_000,
+            },
+          ],
+        },
+      }),
+      serverNow: finishNow,
+      newlyAppliedCredits: [],
+    });
+    expect(resFinish.nextVerifiedState.constructions).toEqual([]);
+
+    // 3. 删除 210 后再同 ID 新建 1 级水厂并完工，再发起 1→2 升级不得复用旧工单 0 元 0 秒瞬间完工
+    const rebuildNow = finishNow + waterL1DurMs + 10_000;
+    const resRebuilt = verifySyncBatch({
+      verifiedState: resFinish.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 10, lastSyncAt: finishNow }),
+      request: makeSyncRequest({
+        syncSeq: 2,
+        changes: {
+          ...emptyChanges(),
+          objectsRemove: [210],
+          objectsUpsert: [
+            {
+              id: 210,
+              kind: 'utility_plant',
+              subtype: 'waterPlant',
+              level: 1,
+              anchorX: 10,
+              anchorY: 10,
+              width: 2,
+              depth: 2,
+              status: 'active',
+              startedAt: finishNow,
+              finishAt: finishNow + waterL1DurMs,
+            },
+          ],
+        },
+      }),
+      serverNow: rebuildNow,
+      newlyAppliedCredits: [],
+    });
+    expect(resRebuilt.nextVerifiedState.objects.find((o) => o.id === 210)).toMatchObject({
+      level: 1,
+      status: 'active',
+    });
+
+    const cheatNow = rebuildNow + 1_000;
+    const resCheatUpgrade = verifySyncBatch({
+      verifiedState: resRebuilt.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 10, lastSyncAt: rebuildNow }),
+      request: makeSyncRequest({
+        syncSeq: 3,
+        moneyDelta: 0,
+        expenseReported: 0,
+        changes: {
+          ...emptyChanges(),
+          objectsUpsert: [
+            {
+              id: 210,
+              kind: 'utility_plant',
+              subtype: 'waterPlant',
+              level: 2,
+              anchorX: 10,
+              anchorY: 10,
+              width: 2,
+              depth: 2,
+              status: 'active',
+              startedAt: cheatNow,
+              finishAt: cheatNow,
+            },
+          ],
+        },
+      }),
+      serverNow: cheatNow,
+      newlyAppliedCredits: [],
+    });
+    expect(resCheatUpgrade.nextVerifiedState.objects.find((o) => o.id === 210)).toMatchObject({
+      level: 1,
+      status: 'upgrading',
+    });
+    expect(resCheatUpgrade.minExpense).toBeGreaterThanOrEqual(waterDelta);
+    expect(resCheatUpgrade.adjustDelta).toBeLessThanOrEqual(-waterDelta);
+    expect(resCheatUpgrade.audit.reasons).toContain('PREMATURE_COMPLETION');
+
+    // 4. 在升级进行中通过 objectsRemove 删除设施也必须清空该设施的残留升级工单
+    const resRemovePending = verifySyncBatch({
+      verifiedState: resStart.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 10, lastSyncAt: startNow }),
+      request: makeSyncRequest({
+        syncSeq: 1,
+        changes: {
+          ...emptyChanges(),
+          objectsRemove: [210],
+        },
+      }),
+      serverNow: startNow + 5_000,
+      newlyAppliedCredits: [],
+    });
+    expect(resRemovePending.nextVerifiedState.constructions.map((c) => c.id)).toEqual([711]);
+  });
 });

@@ -586,7 +586,7 @@ function isFacilityAllowed(
 
 interface FacilityApplyParams {
   prevObjects: readonly SyncFacilityObject[];
-  constructionsMap: ReadonlyMap<number, SyncConstruction>;
+  constructionsMap: Map<number, SyncConstruction>;
   changes: SyncChanges;
   levelIdx: number;
   windowStart: number;
@@ -594,6 +594,17 @@ interface FacilityApplyParams {
   objectSpeedupSec: Map<number, number>;
   trustActiveObjectsFromVerifiedSave: boolean;
   config: BalanceConfig;
+}
+
+function deleteConstructionsForObject(
+  constructionsMap: Map<number, SyncConstruction>,
+  objectId: number,
+): void {
+  for (const [id, item] of constructionsMap.entries()) {
+    if (item.objectId === objectId) {
+      constructionsMap.delete(id);
+    }
+  }
 }
 
 function applyFacilityChanges(
@@ -608,6 +619,7 @@ function applyFacilityChanges(
   const objectsMap = indexById(params.prevObjects);
   for (const id of params.changes.objectsRemove) {
     objectsMap.delete(id);
+    deleteConstructionsForObject(params.constructionsMap, id);
   }
   let facilityBuildCostFloor = 0;
   const facilityBuildCostById = new Map<number, number>();
@@ -622,6 +634,11 @@ function applyFacilityChanges(
     if (!outcome) {
       clips.add('FACILITY_REJECTED');
       continue;
+    }
+    if (outcome.mutation === 'morphed') {
+      deleteConstructionsForObject(params.constructionsMap, outcome.verified.id);
+    } else if (outcome.consumedConstructionId !== undefined) {
+      params.constructionsMap.delete(outcome.consumedConstructionId);
     }
     facilityBuildCostFloor += outcome.buildCost;
     addCostById(facilityBuildCostById, outcome.verified.id, outcome.buildCost);
@@ -757,30 +774,34 @@ function findPendingUpgradeConstruction(
   return matched;
 }
 
-function verifySingleFacility(
+interface SingleFacilityVerifyParams {
+  constructionsMap: Map<number, SyncConstruction>;
+  windowStart: number;
+  serverNow: number;
+  objectSpeedupSec: Map<number, number>;
+  trustActiveObjectsFromVerifiedSave: boolean;
+  config: BalanceConfig;
+}
+
+interface VerifiedFacilityOutcome {
+  verified: SyncFacilityObject;
+  buildCost: number;
+  mutation: Exclude<FacilityMutationKind, 'rejected'>;
+  consumedConstructionId: number | undefined;
+}
+
+function resolveFacilityCostAndStart(
   raw: SyncFacilityObject,
   prev: SyncFacilityObject | undefined,
-  params: Pick<
-    FacilityApplyParams,
-    | 'constructionsMap'
-    | 'windowStart'
-    | 'serverNow'
-    | 'objectSpeedupSec'
-    | 'trustActiveObjectsFromVerifiedSave'
-    | 'config'
-  >,
+  mutation: Exclude<FacilityMutationKind, 'rejected'>,
+  params: SingleFacilityVerifyParams,
   clips: ClipCollector,
-): { verified: SyncFacilityObject; buildCost: number } | null {
-  const mutation = classifyFacilityMutation(raw, prev);
-  if (mutation === 'rejected') {
-    return null;
-  }
-  const isMorphed = mutation === 'morphed';
+): { activeUpgrade: SyncConstruction | undefined; buildCost: number; startedAt: number } {
   const activeUpgrade =
     mutation === 'upgrade'
       ? findPendingUpgradeConstruction(params.constructionsMap, raw, prev)
       : undefined;
-  const rawDeltaCost = computeFacilityDeltaCost(raw, prev, isMorphed, params.config);
+  const rawDeltaCost = computeFacilityDeltaCost(raw, prev, mutation === 'morphed', params.config);
   const buildCost = activeUpgrade ? Math.max(0, rawDeltaCost - activeUpgrade.paid) : rawDeltaCost;
   const inheritedStart = mutation === 'unchanged' ? prev?.startedAt : activeUpgrade?.startedAt;
   const startedAt = resolveVerifiedStartedAt(
@@ -788,6 +809,26 @@ function verifySingleFacility(
     inheritedStart,
     params.windowStart,
     params.serverNow,
+    clips,
+  );
+  return { activeUpgrade, buildCost, startedAt };
+}
+
+function verifySingleFacility(
+  raw: SyncFacilityObject,
+  prev: SyncFacilityObject | undefined,
+  params: SingleFacilityVerifyParams,
+  clips: ClipCollector,
+): VerifiedFacilityOutcome | null {
+  const mutation = classifyFacilityMutation(raw, prev);
+  if (mutation === 'rejected') {
+    return null;
+  }
+  const { activeUpgrade, buildCost, startedAt } = resolveFacilityCostAndStart(
+    raw,
+    prev,
+    mutation,
+    params,
     clips,
   );
   const speedupMs = (params.objectSpeedupSec.get(raw.id) ?? 0) * MS_PER_SEC;
@@ -805,7 +846,12 @@ function verifySingleFacility(
     },
     clips,
   );
-  return { verified: { ...raw, level, startedAt, finishAt, status }, buildCost };
+  return {
+    verified: { ...raw, level, startedAt, finishAt, status },
+    buildCost,
+    mutation,
+    consumedConstructionId: activeUpgrade && level === raw.level ? activeUpgrade.id : undefined,
+  };
 }
 
 function computeFacilityDeltaCost(
@@ -858,15 +904,19 @@ interface ConstructionsUpsertContext {
 }
 
 function clampConstructionFinishAt(
-  item: Pick<SyncConstruction, 'id' | 'objectId' | 'kind'>,
+  item: Pick<SyncConstruction, 'id' | 'objectId' | 'kind' | 'toLevel'>,
   startedAt: number,
   reportedFinishAt: number,
   ctx: ConstructionsUpsertContext,
   clips: ClipCollector,
 ): number {
   const obj = ctx.objectsMap.get(item.objectId);
+  const targetObj =
+    obj && item.kind === 'upgrade' && item.toLevel > 0 ? { ...obj, level: item.toLevel } : obj;
   const durationMs =
-    item.kind === 'demolish' || !obj ? 0 : getFacilityConstructionSec(obj, ctx.config) * MS_PER_SEC;
+    item.kind === 'demolish' || !targetObj
+      ? 0
+      : getFacilityConstructionSec(targetObj, ctx.config) * MS_PER_SEC;
   const speedupMs = (ctx.adSpeedups[item.id] ?? 0) * MS_PER_SEC;
   const minFinishAt = computeMinFinishAt(startedAt, durationMs, speedupMs);
   if (reportedFinishAt < minFinishAt) {

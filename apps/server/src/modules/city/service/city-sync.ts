@@ -212,24 +212,42 @@ async function collectServerCancelledConstructionIds(
   return confirmed;
 }
 
-async function tryReadSaveBytes(
+function hasBaselineChangesData(changes: SyncChanges): boolean {
+  return (
+    changes.zonePatches.length > 0 ||
+    changes.buildingsUpsert.length > 0 ||
+    changes.roadsUpsert.length > 0 ||
+    changes.railsUpsert.length > 0 ||
+    changes.objectsUpsert.length > 0 ||
+    changes.constructionsUpsert.length > 0
+  );
+}
+
+async function readSaveBytes(
   storage: VerifiedDataStorage,
   saveFile: string,
 ): Promise<Uint8Array | null> {
   try {
     return await storage.read(saveFile);
-  } catch {
-    return null;
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    throw new AppError('INTERNAL', '云存档暂不可用，请重试');
   }
 }
 
 async function tryBuildTrustedSaveBaseline(
   storage: VerifiedDataStorage,
   city: CityDoc,
+  fallbackChanges: SyncChanges,
 ): Promise<{ fullChanges: SyncChanges; trustActiveObjectsFromVerifiedSave: boolean } | null> {
   if (!city.save_file || !city.save_hash) return null;
-  const bytes = await tryReadSaveBytes(storage, city.save_file);
-  if (!bytes) return null;
+  const bytes = await readSaveBytes(storage, city.save_file);
+  if (!bytes) {
+    if (!hasBaselineChangesData(fallbackChanges)) {
+      throw new AppError('INTERNAL', '云存档暂不可用，请重试');
+    }
+    return null;
+  }
   if (computeSaveHash(bytes) !== city.save_hash) {
     throw new AppError('BAD_REQUEST', '云存档哈希与服务端登记不一致');
   }
@@ -284,11 +302,17 @@ async function computeBaselineRebuildBatch(params: {
   if (!rebuild || !city.save_hash) {
     throw new AppError('BAD_REQUEST', '服务端尚未登记完整存档哈希，无法重建基线');
   }
+  if (rebuild.saveHash !== city.save_hash) {
+    throw new AppError(
+      'BAD_REQUEST',
+      `存档哈希不匹配：上报 ${rebuild.saveHash}，服务端登记 ${city.save_hash}`,
+    );
+  }
   const clampedCreditsApplied = resolveRebuildCreditsApplied(city, inbox, rebuild.creditsApplied);
   const [unappliedCredits, adSpeedups, trustedBaseline] = await Promise.all([
     listCreditsAfterSeq(deps.trade, city.id, clampedCreditsApplied),
     deps.trade.getConstructionAdSpeedups(city.id),
-    tryBuildTrustedSaveBaseline(deps.verifiedStorage, city),
+    tryBuildTrustedSaveBaseline(deps.verifiedStorage, city, rebuild.fullChanges),
   ]);
 
   const rebuildRes = verifyBaselineRebuild({

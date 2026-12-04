@@ -10,7 +10,12 @@ import {
   type CitySyncRequest,
   type SyncChanges,
 } from '@city-link/protocol';
-import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
+import {
+  BALANCE_CONFIG_V1,
+  CONFIG_VERSION,
+  createInitialCitySave,
+  encodeCitySave,
+} from '@city-link/sim';
 import { describe, expect, it } from 'vitest';
 import { createMemoryCityRepository } from '../../../adapters/memory/city-repository';
 import { createMemoryContentModerator } from '../../../adapters/memory/content-moderator';
@@ -855,7 +860,12 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
 
     // 1. 虚报资金增量 + 虚报税收 -> 服务端截断返回负 adjustDelta 并记录 sync_audit
     nowMs += 120_000;
-    const saveHash = 'a'.repeat(64);
+    const encodedSave = encodeCitySave(
+      createInitialCitySave({ saveSeq: 1, money: 3_500_000, creditsApplied: 1, simTime: 0 }),
+    );
+    const saveFile = `saves/${a.cityId}/full.ctsv.gz`;
+    server.database.verifiedFiles.set(saveFile, encodedSave.bytes);
+    const saveHash = encodedSave.saveHash;
     const clippedRes = await server.call(
       makeSyncReq(
         {
@@ -875,7 +885,7 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
           },
           saveHeader: {
             saveSeq: 1,
-            saveFile: `saves/${a.cityId}/full.ctsv.gz`,
+            saveFile,
             saveHash,
             saveMoney: 3_500_000,
             schemaVersion: 1,

@@ -31,7 +31,7 @@ import { createMemoryVerifiedStorage } from '../../../adapters/memory/verified-s
 import { createMemoryWorldRepository } from '../../../adapters/memory/world-repository';
 import { createGameApp } from '../../../app';
 import { createMemoryServer, type MemoryServer } from '../../../memory';
-import { makeOrderedPairId } from '../../shared';
+import { AppError, makeOrderedPairId } from '../../shared';
 import type {
   CityRepository,
   LastBatchImmediateOpRecord,
@@ -1168,5 +1168,137 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
     const state = decodeVerifiedState(vfBytes);
     expect(state.buildings.map((b) => b.id)).toEqual([1, 2]);
     expect(state.totals.totalPopulation).toBe(16);
+  });
+
+  it('云存档读取抛错或缺失且发空 fullChanges 时必须抛 INTERNAL 且绝不清空原已核数据', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
+    const a = await setupCity(server, 'openid-save-err', '云档保护城');
+    const player = mustGet(server.database.players.get(a.playerId), 'player');
+
+    const saveData = createInitialCitySave({
+      saveSeq: 1,
+      money: BALANCE_CONFIG_V1.money.startingMoney,
+      creditsApplied: 1,
+      simTime: 0,
+    });
+    const encodedSave = encodeCitySave(saveData);
+    const cloudSaveFile = `cloud://env-prod/saves/${a.cityId}/full.ctsv.gz`;
+    server.database.verifiedFiles.set(cloudSaveFile, encodedSave.bytes);
+
+    // 先写入一座已有设施与存档头，形成非空已核状态
+    nowMs += 60_000;
+    const initRes = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'batch-seed-big-city',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          changes: makeEmptyChanges({
+            objectsUpsert: [
+              {
+                id: 501,
+                kind: 'public_service',
+                subtype: 'policeStation',
+                level: 1,
+                anchorX: 10,
+                anchorY: 10,
+                width: 2,
+                depth: 2,
+                status: 'constructing',
+                startedAt: nowMs,
+                finishAt: nowMs + 60_000,
+              },
+            ],
+          }),
+          saveHeader: {
+            saveSeq: 1,
+            saveFile: cloudSaveFile,
+            saveHash: encodedSave.saveHash,
+            saveMoney: BALANCE_CONFIG_V1.money.startingMoney,
+            schemaVersion: 1,
+            configVersion: CONFIG_VERSION,
+          },
+        },
+      ),
+      'openid-save-err',
+    );
+    expect(initRes.ok).toBe(true);
+    const seededCity = mustGet(server.database.cities.get(a.cityId), 'seededCity');
+    const seededVfId = mustGet(seededCity.verified_file ?? undefined, 'seededVfId');
+
+    // 1. 云存储读取抛 INTERNAL 异常：不得吞错回退空 fullChanges
+    const baseStorage = createMemoryVerifiedStorage(server.database);
+    const flakyStorage: VerifiedDataStorage = {
+      ...baseStorage,
+      async read(fileId) {
+        if (fileId === cloudSaveFile) {
+          throw new AppError('INTERNAL', '云存储下载超时');
+        }
+        return baseStorage.read(fileId);
+      },
+    };
+    const flakyApp = createAppWithOverrides({
+      server,
+      now: () => nowMs,
+      verifiedStorage: flakyStorage,
+    });
+    nowMs += 30_000;
+    await expect(
+      flakyApp.city.syncCity({
+        player,
+        request: makeSyncRequest(
+          {
+            cityId: a.cityId,
+            sessionId: a.sessionId,
+            batchId: 'batch-rb-read-throw',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            baselineRebuild: {
+              saveHash: encodedSave.saveHash,
+              fullChanges: makeEmptyChanges(),
+              creditsApplied: 1,
+            },
+          },
+        ),
+      }),
+    ).rejects.toMatchObject({ code: 'INTERNAL' });
+
+    // 2. 云存档缺失（storage.read 返回 null）且客户端发空 fullChanges：必须抛 INTERNAL 且保留原已核设施
+    server.database.verifiedFiles.delete(cloudSaveFile);
+    const missingRes = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'batch-rb-missing-save',
+          syncSeq: 0,
+          clientSentAt: nowMs + 10_000,
+        },
+        {
+          baselineRebuild: {
+            saveHash: encodedSave.saveHash,
+            fullChanges: makeEmptyChanges(),
+            creditsApplied: 1,
+          },
+        },
+      ),
+      'openid-save-err',
+    );
+    expect(missingRes).toMatchObject({ ok: false, code: 'INTERNAL' });
+
+    const untouchedCity = mustGet(server.database.cities.get(a.cityId), 'untouchedCity');
+    expect(untouchedCity.sync_seq).toBe(1);
+    expect(untouchedCity.verified_file).toBe(seededVfId);
+    const untouchedState = decodeVerifiedState(
+      mustGet(server.database.verifiedFiles.get(seededVfId), 'untouchedVf'),
+    );
+    expect(untouchedState.objects.map((o) => o.id)).toEqual([501]);
   });
 });
