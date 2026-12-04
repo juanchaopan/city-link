@@ -269,4 +269,54 @@ describe('N3 断网与维护条、顶部待同步标记、底部置灰与平滑�
 
     screen.destroy();
   });
+
+  it('资金平滑期间仅 displayMoney 变化时原地更新金额与胶囊位置，不销毁重建 hudLayer', () => {
+    const initial = makeCityScreenState({
+      money: 3_500_000,
+      displayMoney: 3_500_000,
+      connectionStatus: 'online',
+      pendingBatchCount: 0,
+      isSyncing: false,
+    });
+    const screen = createCityScreen(metrics, initial, { onRetryTerrain: vi.fn() });
+
+    const hudRootBefore = findByLabel(screen.view, 'city-hud-root');
+    const moneyPillBefore = findByLabel(screen.view, 'city-money-pill');
+    const regionPillBefore = findByLabel(screen.view, 'city-region-pill');
+    expect(hudRootBefore).not.toBeNull();
+    expect(moneyPillBefore).not.toBeNull();
+    expect(regionPillBefore).not.toBeNull();
+    const initialRegionX = regionPillBefore?.x ?? 0;
+
+    // 仅资金变化（数字位数拉长，胶囊变宽），HUD 容器与子胶囊实例必须保持同一引用。
+    screen.updateHud(
+      makeCityScreenState({
+        money: 123_456_789_000,
+        displayMoney: 123_456_789_000,
+        connectionStatus: 'online',
+        pendingBatchCount: 0,
+        isSyncing: false,
+      }),
+    );
+    expect(findByLabel(screen.view, 'city-hud-root')).toBe(hudRootBefore);
+    expect(findByLabel(screen.view, 'city-money-pill')).toBe(moneyPillBefore);
+    expect(findByLabel(screen.view, 'city-region-pill')).toBe(regionPillBefore);
+    expect(collectTexts(screen.view)).toContain('¥1,234,567,890');
+    expect(regionPillBefore?.x ?? 0).toBeGreaterThanOrEqual(initialRegionX);
+
+    // 结构字段（pendingBatchCount）变化时才重建 HUD。
+    screen.updateHud(
+      makeCityScreenState({
+        money: 123_456_789_000,
+        displayMoney: 123_456_789_000,
+        connectionStatus: 'online',
+        pendingBatchCount: 1,
+        isSyncing: false,
+      }),
+    );
+    expect(findByLabel(screen.view, 'city-hud-root')).not.toBe(hudRootBefore);
+    expect(findByLabel(screen.view, 'city-status-pending')).not.toBeNull();
+
+    screen.destroy();
+  });
 });

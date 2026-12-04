@@ -1,5 +1,17 @@
-import type { CitySyncResult, PendingCredit } from '@city-link/protocol';
-import { createInitialCitySave, encodeCitySave } from '@city-link/sim';
+import type {
+  CitySyncResult,
+  PendingCredit,
+  SyncBuilding,
+  SyncRoadSegment,
+} from '@city-link/protocol';
+import {
+  BALANCE_CONFIG_V1,
+  createEmptyVerifiedState,
+  createInitialCitySave,
+  encodeCitySave,
+  estimateChangesBuildCostFloor,
+  verifySyncBatch,
+} from '@city-link/sim';
 import { describe, expect, it, vi } from 'vitest';
 import { GameClientError, type SyncCityInput } from '../net/game-client';
 import type { SaveBinaryStorage, SaveCloudStorage, SaveKvStorage } from './save-manager';
@@ -351,6 +363,278 @@ describe('SyncController 城市同步主控器', () => {
     // 强制更新态不可通过 dismissOptionalUpdate 关闭。
     controller.dismissOptionalUpdate();
     expect(controller.getStatus().updatePrompt).toBe('required');
+    controller.dispose();
+  });
+
+  it('超过 256 KB 分批拆包注入真实成本估算器，与服务端 verifySyncBatch 逐批闭环零双扣', async () => {
+    const roads: SyncRoadSegment[] = Array.from({ length: 4 }, (_, i) => ({
+      id: i + 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [i * 10 + 1, i * 10 + 2, i * 10 + 3],
+      length: 3,
+    }));
+    const buildings: SyncBuilding[] = Array.from({ length: 1_500 }, (_, i) => ({
+      id: i + 1,
+      type: 'residential',
+      anchorX: (i * 2) % 250,
+      anchorY: Math.floor((i * 2) / 250) * 2,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'res_apartment_standard_block',
+      variant: i % 4,
+      styleSeed: i + 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [10, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 1_700_000_000_000,
+    }));
+    const totalBuildCost = estimateChangesBuildCostFloor({
+      zonePatches: [],
+      buildingsUpsert: buildings,
+      buildingsRemove: [],
+      roadsUpsert: roads,
+      roadsRemove: [],
+      railsUpsert: [],
+      railsRemove: [],
+      objectsUpsert: [],
+      objectsRemove: [],
+      constructionsUpsert: [],
+      constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
+      clearedForestTiles: 0,
+      opLogCount: 1,
+      opLogDigest: 'd1',
+    });
+
+    const sentInputs: SyncCityInput[] = [];
+    let verifiedState = createEmptyVerifiedState(1);
+    let serverMoney = 3_500_000;
+    let syncSeq = 0;
+
+    const syncCity = vi.fn((input: SyncCityInput) => {
+      sentInputs.push(input);
+      const res = verifySyncBatch({
+        verifiedState,
+        cityMeta: {
+          level: 1,
+          xp: 0,
+          money: serverMoney,
+          creditsApplied: 1,
+          lastSyncAt: 1_700_000_000_000,
+          taxByClass: {
+            residential: 'normal',
+            commercial: 'normal',
+            industrial: 'normal',
+            agricultural: 'normal',
+          },
+          budgetByService: {
+            police: 'normal',
+            fire: 'normal',
+            hospital: 'normal',
+            school: 'normal',
+          },
+          verifiedTaxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+          verifiedHoursMilli: 0,
+          isBot: false,
+        },
+        request: {
+          action: 'city.sync',
+          protocolVersion: 1,
+          ...input,
+        },
+        serverNow: 1_700_000_120_000,
+        newlyAppliedCredits: [],
+      });
+      expect(res.adjustDelta).toBe(0);
+      verifiedState = res.nextVerifiedState;
+      serverMoney += input.moneyDelta + res.adjustDelta;
+      syncSeq += 1;
+      return Promise.resolve(makeSyncResult({ syncSeq, adjustDelta: res.adjustDelta }));
+    });
+
+    const controller = createSyncController({
+      cityId: 'p1_split',
+      sessionId: 'sess-split',
+      syncSeq: 0,
+      money: 3_500_000,
+      creditsApplied: 1,
+      client: { syncCity, listCredits: vi.fn() },
+      kvStorage: createTestKv(),
+    });
+
+    const parts = controller.enqueueLocalChanges({
+      moneyDelta: -totalBuildCost,
+      expenseReported: totalBuildCost,
+      changes: { roadsUpsert: roads, buildingsUpsert: buildings },
+    });
+    expect(parts.length).toBeGreaterThan(1);
+
+    await controller.syncNow();
+    expect(sentInputs.length).toBe(parts.length);
+    expect(serverMoney).toBe(3_500_000 - totalBuildCost);
+    expect(controller.getStatus().money).toBe(3_500_000 - totalBuildCost);
+    controller.dispose();
+  });
+
+  it('runBaselineRebuild 失败不抛未捕获拒绝并路由错误，stop/dispose 后中止在途重建并取消重试定时', async () => {
+    let rejectDownload: (err: Error) => void = () => undefined;
+    const cloud: SaveCloudStorage = {
+      uploadCloudFile: vi.fn(() => Promise.reject(new Error('upload failed'))),
+      downloadCloudFile: vi.fn(
+        () =>
+          new Promise<Uint8Array>((_resolve, reject) => {
+            rejectDownload = reject;
+          }),
+      ),
+    };
+    const cancelled: unknown[] = [];
+    const onFatalError = vi.fn();
+
+    const controller = createSyncController({
+      cityId: 'p1_err',
+      sessionId: 'sess-err',
+      syncSeq: 5,
+      saveSeq: 2,
+      needsBaselineRebuild: true,
+      money: 3_500_000,
+      creditsApplied: 1,
+      client: {
+        syncCity: vi.fn(() =>
+          Promise.reject(new GameClientError({ kind: 'network', message: 'net err' })),
+        ),
+        listCredits: vi.fn(),
+      },
+      kvStorage: createTestKv(),
+      cloudStorage: cloud,
+      scheduleTimeout: (_fn, delay) => ({ delay }),
+      cancelTimeout: (h) => {
+        cancelled.push(h);
+      },
+      onFatalError,
+    });
+
+    const rebuildPromise = controller.rebuildBaseline();
+    rejectDownload(new Error('cloud 503'));
+    await expect(rebuildPromise).resolves.toBe(false);
+    expect(controller.getStatus().connectionStatus).toBe('offline');
+
+    // 不可重试错误经 handleFatalSyncError 路由。
+    (cloud.downloadCloudFile as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new GameClientError({
+        kind: 'server',
+        code: 'CLIENT_OUTDATED',
+        requestId: 'rb-outdated',
+        message: 'CLIENT_OUTDATED',
+      }),
+    );
+    await expect(controller.rebuildBaseline()).resolves.toBe(false);
+    expect(controller.getStatus().updatePrompt).toBe('required');
+    expect(onFatalError).toHaveBeenCalledTimes(1);
+
+    // stop() 与 setUpdateRequired() 停掉挂起的退避重试。
+    const c2 = createSyncController({
+      cityId: 'p1_stop',
+      sessionId: 'sess-stop',
+      syncSeq: 0,
+      money: 3_500_000,
+      creditsApplied: 1,
+      client: {
+        syncCity: vi.fn(() =>
+          Promise.reject(new GameClientError({ kind: 'network', message: 'offline' })),
+        ),
+        listCredits: vi.fn(),
+      },
+      kvStorage: createTestKv(),
+      scheduleTimeout: (_fn, delay) => ({ delay }),
+      cancelTimeout: (h) => {
+        cancelled.push(h);
+      },
+    });
+    c2.enqueueLocalChanges({ moneyDelta: -1_000, expenseReported: 1_000 });
+    await c2.syncNow();
+    const cancelCountBeforeStop = cancelled.length;
+    c2.stop();
+    expect(cancelled.length).toBeGreaterThan(cancelCountBeforeStop);
+
+    // enqueueLocalChanges 不重复发布快照，相同快照跳过 store.set。
+    const listener = vi.fn();
+    c2.store.subscribe(listener);
+    c2.enqueueLocalChanges({ moneyDelta: -500, expenseReported: 500 });
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    c2.setExternalConnectionStatus('maintenance', '04:00');
+    expect(c2.getStatus()).toMatchObject({
+      connectionStatus: 'maintenance',
+      maintenanceUntil: '04:00',
+    });
+    const callsAfterMaint = listener.mock.calls.length;
+    c2.setExternalConnectionStatus('maintenance', '04:00');
+    expect(listener.mock.calls.length).toBe(callsAfterMaint);
+
+    controller.dispose();
+    c2.dispose();
+  });
+
+  it('resumeOnlineSession 更新会话与新入账并立即刷新离线队列', async () => {
+    const syncCity = vi.fn(() => Promise.resolve(makeSyncResult({ syncSeq: 3 })));
+    const controller = createSyncController({
+      cityId: 'p1_resume',
+      sessionId: null,
+      syncSeq: 1,
+      money: 3_500_000,
+      creditsApplied: 1,
+      initialOffline: true,
+      client: { syncCity, listCredits: vi.fn() },
+      kvStorage: createTestKv(),
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    controller.enqueueLocalChanges({ moneyDelta: -10_000, expenseReported: 10_000 });
+    expect(controller.getStatus().pendingBatchCount).toBe(1);
+    expect(syncCity).not.toHaveBeenCalled();
+
+    await controller.resumeOnlineSession({
+      sessionId: 'sess-online',
+      syncSeq: 2,
+      syncIntervalSec: BALANCE_CONFIG_V1.time.syncIntervalSec,
+      pendingCredits: [
+        {
+          id: 'opening:1',
+          seq: 1,
+          source: 'opening',
+          sourceId: '1',
+          amount: 3_500_000,
+          gameDate: 0,
+          createdAt: 1_000,
+        },
+        {
+          id: 'toll:2',
+          seq: 2,
+          source: 'toll',
+          sourceId: '2',
+          amount: 50_000,
+          gameDate: 1,
+          createdAt: 2_000,
+        },
+      ],
+    });
+
+    expect(syncCity).toHaveBeenCalledTimes(1);
+    expect(syncCity).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 'sess-online', syncSeq: 2, creditsApplied: 2 }),
+    );
+    expect(controller.getStatus()).toMatchObject({
+      connectionStatus: 'online',
+      pendingBatchCount: 0,
+      syncSeq: 3,
+      creditsApplied: 2,
+      money: 3_540_000,
+    });
     controller.dispose();
   });
 });

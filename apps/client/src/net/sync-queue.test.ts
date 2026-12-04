@@ -373,4 +373,166 @@ describe('SyncQueue 离线同步队列', () => {
       }
     }
   });
+
+  it('拆批按成本估算器分摊中间批费用避免双扣，并支持拆分 *Remove、constructionsCancel 与超大 baselineRebuild', () => {
+    const buildings = Array.from({ length: 1_500 }, (_, i) => makeBuilding(i + 1));
+    const buildingsRemove = Array.from({ length: 2_300 }, (_, i) => i + 1);
+    const cancelledIds = Array.from({ length: 650 }, (_, i) => i + 1);
+    const borderCancelled = Array.from({ length: 120 }, (_, i) => i + 10_000);
+    const draft = makeDraft({
+      batchId: 'alloc-and-remove',
+      moneyDelta: -40_000,
+      expenseReported: 100_000,
+      taxReportedByClass: { residential: 60_000, commercial: 0, industrial: 0, agricultural: 0 },
+      xpDelta: 42,
+      changes: {
+        ...createEmptySyncChanges(),
+        buildingsUpsert: buildings,
+        buildingsRemove,
+        constructionsCancel: {
+          cancelledIds,
+          clientCancelledBorderConstructionIds: borderCancelled,
+        },
+        roadsUpsert: [
+          { id: 1, grade: 'two_lane', elevated: false, tiles: [1, 2, 3, 4], length: 4 },
+        ],
+      },
+    });
+
+    // 模拟成本估算器：每条 road 计 15_000，每栋楼计 100。
+    const parts = splitSyncBatch({
+      cityId: 'p1_1',
+      draft,
+      baseBatchId: 'alloc-and-remove',
+      sentAt: 1_700_000_000_000,
+      estimateChangesBuildCost: (changes) =>
+        changes.roadsUpsert.length * 15_000 + changes.buildingsUpsert.length * 100,
+    });
+
+    expect(parts.length).toBeGreaterThan(2);
+    let totalMoneyDelta = 0;
+    let totalExpense = 0;
+    let totalRemoved = 0;
+    let totalCancelled = 0;
+    let totalBorderCancelled = 0;
+
+    for (const part of parts) {
+      // 最坏情况 64 字符 sessionId、3 位 partIndex/partCount、10 位 creditsApplied 严格 <= 256 KB。
+      const worstPayload = JSON.stringify({
+        action: 'city.sync',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId: 'p1_1',
+        sessionId: 's'.repeat(64),
+        syncSeq: 999_999_999,
+        ...part,
+        partIndex: 999,
+        partCount: 999,
+        creditsApplied: 9_999_999_999,
+      });
+      expect(utf8ByteLength(worstPayload)).toBeLessThanOrEqual(MAX_SYNC_REQUEST_BYTES);
+      expect(part.changes.buildingsRemove.length).toBeLessThanOrEqual(2_000);
+      expect(part.changes.constructionsCancel.cancelledIds.length).toBeLessThanOrEqual(500);
+      totalMoneyDelta += part.moneyDelta;
+      totalExpense += part.expenseReported;
+      totalRemoved += part.changes.buildingsRemove.length;
+      totalCancelled += part.changes.constructionsCancel.cancelledIds.length;
+      totalBorderCancelled +=
+        part.changes.constructionsCancel.clientCancelledBorderConstructionIds.length;
+    }
+
+    // 资金和支出精确守恒，零双扣、零税收清零。
+    expect(totalMoneyDelta).toBe(-40_000);
+    expect(totalExpense).toBe(100_000);
+    expect(parts[parts.length - 1]?.taxReportedByClass.residential).toBe(60_000);
+    expect(totalRemoved).toBe(2_300);
+    expect(totalCancelled).toBe(650);
+    expect(totalBorderCancelled).toBe(120);
+
+    // 超大 baselineRebuild.fullChanges 同样按 256 KB 拆分且不丢数据。
+    const rebuildParts = splitSyncBatch({
+      cityId: 'p1_1',
+      draft: makeDraft({
+        moneyDelta: 0,
+        expenseReported: 0,
+        xpDelta: 0,
+        changes: createEmptySyncChanges(),
+        baselineRebuild: {
+          saveHash: 'a'.repeat(64),
+          creditsApplied: 2,
+          fullChanges: {
+            ...createEmptySyncChanges(),
+            buildingsUpsert: buildings,
+          },
+        },
+      }),
+      baseBatchId: 'rebuild-huge',
+      sentAt: 1_700_000_000_000,
+    });
+    expect(rebuildParts.length).toBeGreaterThan(1);
+    let totalRebuildBuildings = 0;
+    for (const part of rebuildParts) {
+      expect(
+        utf8ByteLength(
+          JSON.stringify({
+            action: 'city.sync',
+            protocolVersion: PROTOCOL_VERSION,
+            cityId: 'p1_1',
+            sessionId: 's'.repeat(64),
+            syncSeq: 999_999_999,
+            ...part,
+          }),
+        ),
+      ).toBeLessThanOrEqual(MAX_SYNC_REQUEST_BYTES);
+      totalRebuildBuildings += part.baselineRebuild?.fullChanges.buildingsUpsert.length ?? 0;
+    }
+    expect(totalRebuildBuildings).toBe(1_500);
+  });
+
+  it('并发 clear + enqueue(B) 绝不误删新批次，dispose 后拒绝入队，cancelRetry 取消退避定时', async () => {
+    let resolveFirst: (res: CitySyncResult) => void = () => undefined;
+    const syncCity = vi
+      .fn<(input: SyncCityInput) => Promise<CitySyncResult>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<CitySyncResult>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockRejectedValueOnce(new GameClientError({ kind: 'network', message: 'offline' }));
+
+    const cancelled: unknown[] = [];
+    const queue = createSyncQueue({
+      cityId: 'p1_race',
+      client: { syncCity },
+      storage: createMemoryKv(),
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: 0, creditsApplied: 0 }),
+      scheduleTimeout: (_fn, delay) => ({ delay }),
+      cancelTimeout: (handle) => {
+        cancelled.push(handle);
+      },
+    });
+
+    queue.enqueue(makeDraft({ batchId: 'batch-A' }));
+    const flushTask = queue.flush();
+    // 请求 A 在途时执行 clear 并入队新批次 B。
+    queue.clear();
+    queue.enqueue(makeDraft({ batchId: 'batch-B' }));
+
+    resolveFirst(makeSyncResult(1));
+    await flushTask;
+
+    // 批次 B 必须被保留并随后尝试发送（在 mock 第 2 次失败后仍在队列中），而非被 A 的成功回调误删。
+    expect(queue.getPendingBatches().map((b) => b.batchId)).toEqual(['batch-B']);
+    expect(syncCity).toHaveBeenCalledTimes(2);
+    expect(syncCity).toHaveBeenNthCalledWith(2, expect.objectContaining({ batchId: 'batch-B' }));
+
+    // cancelRetry 立即清理待触发退避定时器。
+    const beforeCancel = cancelled.length;
+    queue.cancelRetry();
+    expect(cancelled.length).toBe(beforeCancel + 1);
+
+    // dispose 后 enqueue 返回空且不再入队。
+    queue.dispose();
+    expect(queue.enqueue(makeDraft({ batchId: 'batch-C' }))).toEqual([]);
+  });
 });

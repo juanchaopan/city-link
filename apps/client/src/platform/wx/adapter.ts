@@ -159,8 +159,8 @@ export function createWxCloudFiles(fs: WechatMinigame.FileSystemManager): {
       uploadSeq += 1;
       ensureWxDirectory(fs, uploadTmpDir);
       const tmpPath = `${uploadTmpDir}/up_${String(uploadSeq)}_${sanitizeWxFileKey(cloudPath)}.tmp`;
-      fs.writeFileSync(tmpPath, toExactArrayBuffer(bytes));
       try {
+        fs.writeFileSync(tmpPath, toExactArrayBuffer(bytes));
         const res = await wx.cloud.uploadFile({ cloudPath, filePath: tmpPath });
         if (res.statusCode < 200 || res.statusCode >= 300 || !res.fileID) {
           throw new Error(`微信上传云存档失败（状态码 ${String(res.statusCode)}）：${cloudPath}`);

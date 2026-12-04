@@ -285,6 +285,29 @@ describe('root-view 顶层 N2 版本更新覆盖层挂载与切换', () => {
     pressButton(findByLabel(root.view, 'update-btn-restart') as ButtonContainer | null);
     expect(onRestartUpdate).toHaveBeenCalledTimes(1);
 
+    // L2 隐私页期间暂缓 optional 兼容小卡，离开隐私页后显示；required 强制更新仍立即显示。
+    const privacyOptional: StartFlowState = {
+      screen: 'privacy',
+      requiredVersion: 1,
+      submitting: false,
+      errorText: null,
+      activeDocument: null,
+      updateOverlay: 'optional',
+      updateReason: 'app_update',
+    };
+    expect(resolveUpdateOverlayMode(privacyOptional)).toBe('none');
+    store.set(privacyOptional);
+    expect(findByLabel(root.view, 'update-overlay-optional')).toBeNull();
+
+    const privacyRequired: StartFlowState = {
+      ...privacyOptional,
+      updateOverlay: 'required',
+      updateReason: 'client_outdated',
+    };
+    expect(resolveUpdateOverlayMode(privacyRequired)).toBe('required');
+    store.set(privacyRequired);
+    expect(findByLabel(root.view, 'update-overlay-required')).not.toBeNull();
+
     root.destroy();
   });
 });

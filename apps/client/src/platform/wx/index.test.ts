@@ -52,6 +52,8 @@ interface MockWxEnv {
   onKeyboardComplete: ReturnType<typeof vi.fn>;
   offKeyboardComplete: ReturnType<typeof vi.fn>;
   triggerNeedPrivacy: (resolve: (payload: { event: string }) => void) => void;
+  triggerNetworkChange: (isConnected: boolean) => void;
+  offNetworkStatusChange: ReturnType<typeof vi.fn>;
 }
 
 function toArrayBuffer(bytes: readonly number[]): ArrayBuffer {
@@ -87,6 +89,10 @@ function installMockWx(options: { withUpdateManager?: boolean } = {}): MockWxEnv
 
   let privacyListener: ((resolve: (payload: { event: string }) => void) => void) | null = null;
   let updateReadyListener: (() => void) | null = null;
+  let networkListener: ((res: { isConnected: boolean }) => void) | null = null;
+  const offNetworkStatusChange = vi.fn((cb: (res: { isConnected: boolean }) => void) => {
+    if (networkListener === cb) networkListener = null;
+  });
 
   const uploadFile: MockUploadFn = vi.fn();
   const downloadFile = vi.fn();
@@ -138,6 +144,10 @@ function installMockWx(options: { withUpdateManager?: boolean } = {}): MockWxEnv
     offShow: vi.fn(),
     onHide: vi.fn(),
     offHide: vi.fn(),
+    onNetworkStatusChange: (cb: (res: { isConnected: boolean }) => void) => {
+      networkListener = cb;
+    },
+    offNetworkStatusChange,
     onKeyboardInput,
     offKeyboardInput,
     onKeyboardConfirm,
@@ -172,6 +182,10 @@ function installMockWx(options: { withUpdateManager?: boolean } = {}): MockWxEnv
     triggerNeedPrivacy: (resolve) => {
       privacyListener?.(resolve);
     },
+    triggerNetworkChange: (isConnected) => {
+      networkListener?.({ isConnected });
+    },
+    offNetworkStatusChange,
   };
 }
 
@@ -346,5 +360,34 @@ describe('微信平台适配', () => {
       legacyUnsub();
       legacyPlatform.applyAppUpdate();
     }).not.toThrow();
+  });
+
+  it('onNetworkOnline 仅在联网恢复时触发且支持注销；uploadCloudFile 写临时文件异常也自动清理', async () => {
+    const env = installMockWx();
+    const platform = createWxPlatform();
+
+    const onOnline = vi.fn();
+    const unsub = platform.onNetworkOnline(onOnline);
+    env.triggerNetworkChange(false);
+    expect(onOnline).not.toHaveBeenCalled();
+
+    env.triggerNetworkChange(true);
+    expect(onOnline).toHaveBeenCalledTimes(1);
+
+    unsub();
+    expect(env.offNetworkStatusChange).toHaveBeenCalledTimes(1);
+    env.triggerNetworkChange(true);
+    expect(onOnline).toHaveBeenCalledTimes(1);
+
+    // writeFileSync 写入半截抛错时，finally 仍必须尝试清理临时文件。
+    env.fs.writeFileSync.mockImplementationOnce((filePath: string) => {
+      env.fs.files.set(filePath, toArrayBuffer([1, 2]));
+      throw new Error('ENOSPC');
+    });
+    await expect(
+      platform.uploadCloudFile('saves/p1_1/full.ctsv.gz', new Uint8Array([1, 2, 3])),
+    ).rejects.toThrow('ENOSPC');
+    expect(env.fs.unlinkSync).toHaveBeenCalledTimes(1);
+    expect(env.fs.files.size).toBe(0);
   });
 });

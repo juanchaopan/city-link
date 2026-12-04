@@ -118,11 +118,16 @@ export function bindPlatformEvents(
     controller.handleAppUpdateReady();
   });
 
+  const unsubNetwork = platform.onNetworkOnline(() => {
+    void controller.handleNetworkOnline();
+  });
+
   return () => {
     unsubStore();
     unsubLifecycle();
     unsubPrivacy();
     unsubUpdate();
+    unsubNetwork();
   };
 }
 

@@ -80,6 +80,7 @@ export interface Platform extends BinaryStorage {
   onAppUpdateReady(listener: () => void): () => void;
   applyAppUpdate(): void;
   onLifecycle(listener: LifecycleListener): () => void;
+  onNetworkOnline(listener: () => void): () => void;
   requestTextInput(request: TextInputRequest): void;
   dismissTextInput(): void;
   onNeedPrivacyAuthorization(handler: (request: PrivacyAuthorizationRequest) => void): () => void;

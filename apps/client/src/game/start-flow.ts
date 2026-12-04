@@ -10,7 +10,13 @@ import {
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
 import { decodeTerrain, type TerrainData } from '@city-link/terrain/codec';
 import { type GameClient, GameClientError } from '../net/game-client';
-import type { SaveBinaryStorage, SaveCloudStorage } from './save-manager';
+import { buildSyncQueueStorageKey } from '../net/sync-queue';
+import {
+  buildLocalSaveMetaKey,
+  buildLocalSaveSlotKey,
+  type SaveBinaryStorage,
+  type SaveCloudStorage,
+} from './save-manager';
 import {
   buildNamingState,
   type CityScreenState,
@@ -53,6 +59,8 @@ export interface StartFlowDependencies {
   now?: () => number;
   monotonicNow?: () => number;
   randomIndex?: (length: number) => number;
+  scheduleTimeout?: (fn: () => void, ms: number) => unknown;
+  cancelTimeout?: (handle: unknown) => void;
 }
 
 export interface StartFlowController {
@@ -75,6 +83,7 @@ export interface StartFlowController {
   submitName(): Promise<void>;
   handleHide(): void;
   handleShow(): Promise<void>;
+  handleNetworkOnline(): Promise<void>;
   verifySession(): Promise<void>;
   takeoverHere(): Promise<void>;
   startNewCity(): Promise<void>;
@@ -102,6 +111,8 @@ interface FlowRuntime {
   readonly now: () => number;
   readonly monotonicNow: () => number;
   readonly randomIndex?: (length: number) => number;
+  readonly scheduleTimeout?: (fn: () => void, ms: number) => unknown;
+  readonly cancelTimeout?: (handle: unknown) => void;
   lastEnter: EnterResult | null;
   lastPreview: PreviewScreenState | null;
   lastEndedCity: EndedCitySummary | null;
@@ -114,6 +125,7 @@ interface FlowRuntime {
   selectToken: number;
   verifyToken: number;
   verifyingSession: boolean;
+  reconnectingOffline: boolean;
   randomCursor: number;
   pendingPrivacyResolvers: ((agreed: boolean) => void)[];
   updateOverlay: UpdateOverlayMode;
@@ -127,15 +139,15 @@ function serverNow(rt: FlowRuntime): number {
 }
 
 function attachUpdateOverlay<T extends StartFlowState>(rt: FlowRuntime, state: T): T {
+  const deferOptional =
+    rt.updateOverlay === 'optional' &&
+    (state.screen === 'privacy' || rt.pendingPrivacyResolvers.length > 0);
+  const effectiveOverlay: UpdateOverlayMode = deferOptional ? 'none' : rt.updateOverlay;
   return {
     ...state,
-    updateOverlay: rt.updateOverlay,
-    ...(rt.updateReason ? { updateReason: rt.updateReason } : {}),
+    updateOverlay: effectiveOverlay,
+    ...(effectiveOverlay !== 'none' && rt.updateReason ? { updateReason: rt.updateReason } : {}),
   };
-}
-
-function setFlowState(rt: FlowRuntime, next: StartFlowState): void {
-  rt.store.set(next);
 }
 
 function disposeSyncController(rt: FlowRuntime): void {
@@ -145,28 +157,61 @@ function disposeSyncController(rt: FlowRuntime): void {
   rt.syncController = null;
 }
 
+function refreshOverlayState(rt: FlowRuntime, notifySync?: () => void): void {
+  const before = rt.store.get();
+  notifySync?.();
+  if (rt.store.get() === before) {
+    rt.store.set(before);
+  }
+}
+
 function triggerRequiredUpdate(
   rt: FlowRuntime,
   reason: 'client_outdated' | 'config_outdated',
 ): void {
   rt.updateOverlay = 'required';
   rt.updateReason = reason;
-  rt.syncController?.setUpdateRequired(reason);
-  setFlowState(rt, rt.store.get());
+  refreshOverlayState(rt, () => {
+    rt.syncController?.setUpdateRequired(reason);
+  });
+}
+
+function setLoadingFromError(rt: FlowRuntime, error: GameClientError): void {
+  if (error.code === 'CLIENT_OUTDATED' || error.code === 'CONFIG_OUTDATED') {
+    rt.updateOverlay = 'required';
+    rt.updateReason = error.code === 'CLIENT_OUTDATED' ? 'client_outdated' : 'config_outdated';
+  }
+  rt.store.set(mapErrorToLoadingState(error));
+}
+
+function enterAccountRestrictedState(rt: FlowRuntime): void {
+  invalidateVerifySession(rt);
+  disposeSyncController(rt);
+  rt.store.set(makeLoadingState('account_restricted', 0, '当前账号状态受限，无法进入游戏'));
 }
 
 function invalidateVerifySession(rt: FlowRuntime): void {
   rt.verifyToken += 1;
   rt.verifyingSession = false;
+  rt.reconnectingOffline = false;
+}
+
+function clearEndedCityLocalArtifacts(rt: FlowRuntime, cityId: string): void {
+  clearLocalCityCache(rt.storage);
+  if (!cityId) return;
+  rt.storage.remove(buildSyncQueueStorageKey(cityId));
+  rt.storage.remove(buildLocalSaveMetaKey(cityId));
+  rt.binaryStorage?.removeLocalBytes(buildLocalSaveSlotKey(cityId, 'a'));
+  rt.binaryStorage?.removeLocalBytes(buildLocalSaveSlotKey(cityId, 'b'));
 }
 
 function enterEndedCityState(rt: FlowRuntime, endedCity: EndedCitySummary): void {
   rt.selectToken += 1;
   invalidateVerifySession(rt);
   disposeSyncController(rt);
-  clearLocalCityCache(rt.storage);
+  clearEndedCityLocalArtifacts(rt, endedCity.cityId);
   rt.lastEndedCity = endedCity;
-  setFlowState(rt, {
+  rt.store.set({
     screen: 'city_ended',
     endedCity,
     loadingNewCity: false,
@@ -377,8 +422,16 @@ async function loadPreview(rt: FlowRuntime, options: PreviewLoadOptions = {}): P
     const result = await rt.client.previewSlot();
     await enterPreviewFromResult(rt, result, options);
   } catch (error) {
-    rt.store.set(mapErrorToLoadingState(toGameClientError(error)));
+    setLoadingFromError(rt, toGameClientError(error));
   }
+}
+
+function computeInitialCreditsApplied(city: ActiveCityBootstrap): number {
+  let maxSeq = city.creditsApplied;
+  for (const credit of city.pendingCredits) {
+    if (credit.seq > maxSeq) maxSeq = credit.seq;
+  }
+  return maxSeq;
 }
 
 function applySyncSnapshotToCity(rt: FlowRuntime, cityId: string, snap: SyncStatusSnapshot): void {
@@ -400,7 +453,36 @@ function applySyncSnapshotToCity(rt: FlowRuntime, cityId: string, snap: SyncStat
     pendingBatchCount: snap.pendingBatchCount,
     isSyncing: snap.isSyncing,
   };
-  setFlowState(rt, nextCityState);
+  rt.store.set(nextCityState);
+}
+
+function createCitySyncCallbacks(rt: FlowRuntime, city: ActiveCityBootstrap) {
+  return {
+    onSessionExpired: () => {
+      invalidateVerifySession(rt);
+      disposeSyncController(rt);
+      rt.store.set({
+        screen: 'session_conflict',
+        cityId: city.cityId,
+        cityName: city.name,
+        takingOver: false,
+        errorText: null,
+      });
+    },
+    onCityEnded: () => {
+      enterEndedCityState(rt, {
+        cityId: city.cityId,
+        name: city.name,
+        endReason: 'ended',
+        endedAt: serverNow(rt),
+      });
+    },
+    onFatalError: (error: GameClientError) => {
+      if (error.code === 'ACCOUNT_RESTRICTED') {
+        enterAccountRestrictedState(rt);
+      }
+    },
+  };
 }
 
 function attachCitySyncController(
@@ -420,7 +502,7 @@ function attachCitySyncController(
     sessionId,
     syncSeq: city.syncSeq,
     money,
-    creditsApplied: city.creditsApplied,
+    creditsApplied: computeInitialCreditsApplied(city),
     syncIntervalSec: rt.lastEnter?.syncIntervalSec,
     initialOffline: offline,
     initialMaintenance: maintenance,
@@ -434,25 +516,9 @@ function attachCitySyncController(
     binaryStorage: rt.binaryStorage,
     cloudStorage: rt.cloudStorage,
     now: rt.now,
-    onSessionExpired: () => {
-      invalidateVerifySession(rt);
-      disposeSyncController(rt);
-      setFlowState(rt, {
-        screen: 'session_conflict',
-        cityId: city.cityId,
-        cityName: city.name,
-        takingOver: false,
-        errorText: null,
-      });
-    },
-    onCityEnded: () => {
-      enterEndedCityState(rt, {
-        cityId: city.cityId,
-        name: city.name,
-        endReason: 'ended',
-        endedAt: serverNow(rt),
-      });
-    },
+    scheduleTimeout: rt.scheduleTimeout,
+    cancelTimeout: rt.cancelTimeout,
+    ...createCitySyncCallbacks(rt, city),
   });
 
   rt.syncController = sync;
@@ -460,6 +526,33 @@ function attachCitySyncController(
     applySyncSnapshotToCity(rt, city.cityId, snap);
   });
   return sync.getStatus();
+}
+
+function buildInitialCityScreenState(
+  rt: FlowRuntime,
+  params: { city: ActiveCityBootstrap; sessionId: string | null; usedDefaultName: boolean },
+  syncSnap: SyncStatusSnapshot,
+  cachedReady: TerrainData | null,
+): CityScreenState {
+  return {
+    screen: 'city',
+    city: params.city,
+    sessionId: params.sessionId,
+    terrainStatus: cachedReady ? 'ready' : 'loading',
+    terrain: cachedReady,
+    terrainError: null,
+    money: syncSnap.displayMoney,
+    displayMoney: syncSnap.displayMoney,
+    logicalMoney: syncSnap.money,
+    usedDefaultName: params.usedDefaultName,
+    offline: syncSnap.connectionStatus !== 'online',
+    connectionStatus: syncSnap.connectionStatus,
+    ...(syncSnap.maintenanceUntil ? { maintenanceUntil: syncSnap.maintenanceUntil } : {}),
+    pendingBatchCount: syncSnap.pendingBatchCount,
+    isSyncing: syncSnap.isSyncing,
+    serverTimeOffsetMs: rt.serverTimeOffsetMs,
+    protectionDaysLeft: computeProtectionDaysLeft(params.city.protectedUntil, serverNow(rt)),
+  };
 }
 
 async function enterCityState(
@@ -491,25 +584,13 @@ async function enterCityState(
   const cachedReady =
     rt.cachedTerrain?.cacheKey === city.terrainCacheKey ? rt.cachedTerrain.data : null;
 
-  setFlowState(rt, {
-    screen: 'city',
-    city,
-    sessionId,
-    terrainStatus: cachedReady ? 'ready' : 'loading',
-    terrain: cachedReady,
-    terrainError: null,
-    money: syncSnap.displayMoney,
-    displayMoney: syncSnap.displayMoney,
-    logicalMoney: syncSnap.money,
-    usedDefaultName,
-    offline: syncSnap.connectionStatus !== 'online',
-    connectionStatus: syncSnap.connectionStatus,
-    ...(syncSnap.maintenanceUntil ? { maintenanceUntil: syncSnap.maintenanceUntil } : {}),
-    pendingBatchCount: syncSnap.pendingBatchCount,
-    isSyncing: syncSnap.isSyncing,
-    serverTimeOffsetMs: rt.serverTimeOffsetMs,
-    protectionDaysLeft: computeProtectionDaysLeft(city.protectedUntil, serverNow(rt)),
-  });
+  rt.store.set(
+    buildInitialCityScreenState(rt, { city, sessionId, usedDefaultName }, syncSnap, cachedReady),
+  );
+
+  if (!offline && sessionId !== null) {
+    rt.syncController?.start();
+  }
 
   if (!cachedReady) {
     await loadCityTerrain(rt, city.cityId, city.terrainFileId, city.terrainCacheKey);
@@ -518,7 +599,7 @@ async function enterCityState(
 
 async function routeAfterPrivacy(rt: FlowRuntime, enter: EnterResult): Promise<void> {
   if (enter.state === 'account_restricted') {
-    setFlowState(rt, makeLoadingState('account_restricted', 0, '当前账号状态受限，无法进入游戏'));
+    enterAccountRestrictedState(rt);
     return;
   }
   if (enter.state === 'city_ended' && enter.endedCity) {
@@ -537,10 +618,7 @@ async function routeAfterPrivacy(rt: FlowRuntime, enter: EnterResult): Promise<v
   }
   clearLocalCityCache(rt.storage);
   if (enter.newPlayerPaused) {
-    setFlowState(
-      rt,
-      makeLoadingState('new_player_paused', 0, '新玩家暂缓进入，请稍后再试', '重试'),
-    );
+    rt.store.set(makeLoadingState('new_player_paused', 0, '新玩家暂缓进入，请稍后再试', '重试'));
     return;
   }
   await loadPreview(rt);
@@ -552,9 +630,7 @@ async function handleStartError(
   localCache: ReturnType<typeof readLocalCityCache>,
 ): Promise<void> {
   if (error.code === 'CLIENT_OUTDATED' || error.code === 'CONFIG_OUTDATED') {
-    rt.updateOverlay = 'required';
-    rt.updateReason = error.code === 'CLIENT_OUTDATED' ? 'client_outdated' : 'config_outdated';
-    setFlowState(rt, mapErrorToLoadingState(error));
+    setLoadingFromError(rt, error);
     return;
   }
   if (localCache && error.code === 'MAINTENANCE') {
@@ -580,7 +656,7 @@ async function handleStartError(
     });
     return;
   }
-  setFlowState(rt, mapErrorToLoadingState(error));
+  rt.store.set(mapErrorToLoadingState(error));
 }
 
 async function runStart(rt: FlowRuntime): Promise<void> {
@@ -589,8 +665,7 @@ async function runStart(rt: FlowRuntime): Promise<void> {
   disposeSyncController(rt);
   rt.privacyReturnState = null;
   const localCache = readLocalCityCache(rt.storage);
-  setFlowState(
-    rt,
+  rt.store.set(
     localCache
       ? makeLoadingState('restoring', 25, '正在恢复你的城市')
       : makeLoadingState('connecting', 20, '正在连接服务器...'),
@@ -603,7 +678,7 @@ async function runStart(rt: FlowRuntime): Promise<void> {
 
     const localPrivacy = readStoredPrivacyVersion(rt.storage);
     if (enter.privacyVersion < enter.requiredPrivacyVersion) {
-      setFlowState(rt, {
+      rt.store.set({
         screen: 'privacy',
         requiredVersion: enter.requiredPrivacyVersion,
         submitting: false,
@@ -678,12 +753,33 @@ async function runAgreePrivacy(rt: FlowRuntime): Promise<void> {
     } else {
       await runStart(rt);
     }
-  } catch {
-    const latest = rt.store.get();
-    if (latest.screen === 'privacy') {
-      rt.store.set({ ...latest, submitting: false, errorText: '提交失败，请重试' });
-    }
+  } catch (error) {
+    handleAgreePrivacyError(rt, toGameClientError(error));
   }
+}
+
+function handleAgreePrivacyError(rt: FlowRuntime, error: GameClientError): void {
+  const latest = rt.store.get();
+  if (error.code === 'CLIENT_OUTDATED' || error.code === 'CONFIG_OUTDATED') {
+    if (latest.screen === 'privacy') {
+      rt.store.set({ ...latest, submitting: false, errorText: null });
+    }
+    triggerRequiredUpdate(
+      rt,
+      error.code === 'CLIENT_OUTDATED' ? 'client_outdated' : 'config_outdated',
+    );
+    return;
+  }
+  if (error.code === 'ACCOUNT_RESTRICTED') {
+    enterAccountRestrictedState(rt);
+    return;
+  }
+  if (latest.screen !== 'privacy') return;
+  const errorText =
+    error.code === 'MAINTENANCE'
+      ? formatMaintenanceMessage(error.maintenanceUntil)
+      : '提交失败，请重试';
+  rt.store.set({ ...latest, submitting: false, errorText });
 }
 
 function isBlockingWorldError(error: GameClientError): boolean {
@@ -712,6 +808,38 @@ function isMatchingSelectOffer(
   return latest;
 }
 
+function getOutdatedReason(error: GameClientError): 'client_outdated' | 'config_outdated' | null {
+  if (error.code === 'CLIENT_OUTDATED') return 'client_outdated';
+  if (error.code === 'CONFIG_OUTDATED') return 'config_outdated';
+  return null;
+}
+
+function handleSelectOfferError(
+  rt: FlowRuntime,
+  latest: PreviewScreenState,
+  clientError: GameClientError,
+): void {
+  const outdated = getOutdatedReason(clientError);
+  if (outdated) {
+    const cleared: PreviewScreenState = { ...latest, selectingSlotId: null, selectError: null };
+    rt.lastPreview = cleared;
+    rt.store.set(cleared);
+    triggerRequiredUpdate(rt, outdated);
+    return;
+  }
+  if (isBlockingWorldError(clientError)) {
+    rt.store.set(mapErrorToLoadingState(clientError));
+    return;
+  }
+  const selectError =
+    clientError.code === 'MAINTENANCE'
+      ? formatMaintenanceMessage(clientError.maintenanceUntil)
+      : '切换位置失败，请重试';
+  const next: PreviewScreenState = { ...latest, selectingSlotId: null, selectError };
+  rt.lastPreview = next;
+  rt.store.set(next);
+}
+
 async function runSelectOffer(rt: FlowRuntime, slotId: string): Promise<void> {
   const cur = rt.store.get();
   if (cur.screen !== 'preview' || cur.selectingSlotId !== null || cur.current.slotId === slotId) {
@@ -726,19 +854,7 @@ async function runSelectOffer(rt: FlowRuntime, slotId: string): Promise<void> {
     await enterPreviewFromResult(rt, result, { canReturnToEnded: latest.canReturnToEnded });
   } catch (error) {
     const latest = isMatchingSelectOffer(rt, token, slotId);
-    if (!latest) return;
-    const clientError = toGameClientError(error);
-    if (isBlockingWorldError(clientError)) {
-      rt.store.set(mapErrorToLoadingState(clientError));
-      return;
-    }
-    const next: PreviewScreenState = {
-      ...latest,
-      selectingSlotId: null,
-      selectError: '切换位置失败，请重试',
-    };
-    rt.lastPreview = next;
-    rt.store.set(next);
+    if (latest) handleSelectOfferError(rt, latest, toGameClientError(error));
   }
 }
 
@@ -761,9 +877,35 @@ async function runSubmitName(rt: FlowRuntime): Promise<void> {
   }
 }
 
+function resolveNamingErrorMessage(error: GameClientError): string {
+  if (error.code === 'MAINTENANCE') return formatMaintenanceMessage(error.maintenanceUntil);
+  if (error.code === 'NAME_REJECTED') return '换一个名字';
+  if (error.kind === 'network' || error.kind === 'timeout') return '网络异常，请重试';
+  return '创建失败，请重试';
+}
+
+function enterFallbackEndedCity(rt: FlowRuntime): void {
+  const fallbackEnded = rt.lastEndedCity ?? {
+    cityId: rt.lastCity?.cityId ?? '',
+    name: rt.lastCity?.name ?? '旧城市',
+    endReason: 'ended',
+    endedAt: serverNow(rt),
+  };
+  enterEndedCityState(rt, fallbackEnded);
+}
+
 async function handleCreateCityError(rt: FlowRuntime, error: GameClientError): Promise<void> {
-  if (error.code === 'NAME_REJECTED') {
-    setNamingFailure(rt, '换一个名字');
+  const outdated = getOutdatedReason(error);
+  if (outdated) {
+    const latest = rt.store.get();
+    if (latest.screen === 'naming') {
+      rt.store.set(buildNamingState({ ...latest, submitting: false, errorText: null }));
+    }
+    triggerRequiredUpdate(rt, outdated);
+    return;
+  }
+  if (error.code === 'CITY_ENDED') {
+    enterFallbackEndedCity(rt);
     return;
   }
   if (error.code === 'SLOT_TAKEN') {
@@ -777,9 +919,7 @@ async function handleCreateCityError(rt: FlowRuntime, error: GameClientError): P
     rt.store.set(mapErrorToLoadingState(error));
     return;
   }
-  const msg =
-    error.kind === 'network' || error.kind === 'timeout' ? '网络异常，请重试' : '创建失败，请重试';
-  setNamingFailure(rt, msg);
+  setNamingFailure(rt, resolveNamingErrorMessage(error));
 }
 
 function isMatchingCitySession(
@@ -804,7 +944,7 @@ function applySessionVerifyResult(
   const isMaint = Boolean(res.maintenance?.active);
   const nextConn: ConnectionStatus = isMaint ? 'maintenance' : 'online';
   rt.syncController?.updateSession(res.sessionId, { maintenance: res.maintenance });
-  setFlowState(rt, {
+  rt.store.set({
     ...latest,
     sessionId: res.sessionId,
     offline: isMaint,
@@ -817,7 +957,7 @@ function applySessionVerifyResult(
 
 async function runVerifySession(rt: FlowRuntime): Promise<void> {
   const cur = rt.store.get();
-  if (rt.verifyingSession || cur.screen !== 'city' || cur.offline || cur.sessionId === null) {
+  if (rt.verifyingSession || cur.screen !== 'city' || cur.sessionId === null) {
     return;
   }
   const expectedCityId = cur.city.cityId;
@@ -847,7 +987,8 @@ function applyCityConnectionError(rt: FlowRuntime, cityId: string, error: GameCl
   const latest = rt.store.get();
   if (latest.screen !== 'city' || latest.city.cityId !== cityId) return;
   if (error.code === 'MAINTENANCE') {
-    setFlowState(rt, {
+    rt.syncController?.setExternalConnectionStatus('maintenance', error.maintenanceUntil);
+    rt.store.set({
       ...latest,
       offline: true,
       connectionStatus: 'maintenance',
@@ -856,7 +997,8 @@ function applyCityConnectionError(rt: FlowRuntime, cityId: string, error: GameCl
     return;
   }
   if (error.kind === 'network' || error.kind === 'timeout') {
-    setFlowState(rt, {
+    rt.syncController?.setExternalConnectionStatus('offline');
+    rt.store.set({
       ...latest,
       offline: true,
       connectionStatus: 'offline',
@@ -877,10 +1019,14 @@ function handleSessionVerifyError(
     );
     return;
   }
+  if (error.code === 'ACCOUNT_RESTRICTED') {
+    enterAccountRestrictedState(rt);
+    return;
+  }
   if (error.code === 'SESSION_EXPIRED') {
     invalidateVerifySession(rt);
     disposeSyncController(rt);
-    setFlowState(rt, {
+    rt.store.set({
       screen: 'session_conflict',
       cityId: city.cityId,
       cityName: city.name,
@@ -901,12 +1047,101 @@ function handleSessionVerifyError(
   applyCityConnectionError(rt, city.cityId, error);
 }
 
+function findMatchingCityState(
+  rt: FlowRuntime,
+  token: number,
+  expectedCityId: string,
+): CityScreenState | null {
+  if (rt.verifyToken !== token) return null;
+  const latest = rt.store.get();
+  if (latest.screen !== 'city' || latest.city.cityId !== expectedCityId) return null;
+  return latest;
+}
+
+async function resumeSameCityOnline(
+  rt: FlowRuntime,
+  latest: CityScreenState,
+  enter: EnterResult & { city: ActiveCityBootstrap; sessionId: string },
+): Promise<void> {
+  const isMaint = Boolean(enter.maintenance?.active);
+  rt.lastCity = enter.city;
+  writeLocalCityCache(rt.storage, {
+    playerId: enter.playerId,
+    city: enter.city,
+    money: rt.syncController?.getStatus().money ?? latest.money,
+    savedAt: serverNow(rt),
+  });
+  rt.store.set({
+    ...latest,
+    city: enter.city,
+    sessionId: enter.sessionId,
+    offline: isMaint,
+    connectionStatus: isMaint ? 'maintenance' : 'online',
+    maintenanceUntil: enter.maintenance?.until,
+    serverTimeOffsetMs: rt.serverTimeOffsetMs,
+    protectionDaysLeft: computeProtectionDaysLeft(enter.city.protectedUntil, serverNow(rt)),
+  });
+  await rt.syncController?.resumeOnlineSession({
+    sessionId: enter.sessionId,
+    syncSeq: enter.city.syncSeq,
+    syncIntervalSec: enter.syncIntervalSec,
+    pendingCredits: enter.city.pendingCredits,
+    maintenance: enter.maintenance,
+    needsBaselineRebuild: enter.city.needsBaselineRebuild,
+    saveFile: enter.city.saveFile,
+    saveMoney: enter.city.saveMoney,
+  });
+}
+
+async function applyOfflineReconnectResult(
+  rt: FlowRuntime,
+  latest: CityScreenState,
+  enter: EnterResult,
+): Promise<void> {
+  rt.lastEnter = enter;
+  rt.serverTimeOffsetMs = enter.serverTime - rt.now();
+
+  if (enter.state === 'active_city' && enter.city && enter.sessionId) {
+    if (enter.city.cityId === latest.city.cityId) {
+      await resumeSameCityOnline(rt, latest, {
+        ...enter,
+        city: enter.city,
+        sessionId: enter.sessionId,
+      });
+      return;
+    }
+  }
+  await routeAfterPrivacy(rt, enter);
+}
+
+async function reconnectOfflineCity(rt: FlowRuntime): Promise<void> {
+  if (rt.reconnectingOffline || rt.updateOverlay === 'required') return;
+  const cur = rt.store.get();
+  if (cur.screen !== 'city' || (!cur.offline && cur.sessionId !== null)) return;
+
+  const expectedCityId = cur.city.cityId;
+  const token = ++rt.verifyToken;
+  rt.reconnectingOffline = true;
+  try {
+    const enter = await rt.client.enter(CONFIG_VERSION);
+    const latest = findMatchingCityState(rt, token, expectedCityId);
+    if (latest) await applyOfflineReconnectResult(rt, latest, enter);
+  } catch (error) {
+    const latest = findMatchingCityState(rt, token, expectedCityId);
+    if (latest) handleSessionVerifyError(rt, latest.city, toGameClientError(error));
+  } finally {
+    if (rt.verifyToken === token) {
+      rt.reconnectingOffline = false;
+    }
+  }
+}
+
 async function runTakeoverHere(rt: FlowRuntime): Promise<void> {
   const cur = rt.store.get();
   if (cur.screen !== 'session_conflict' || cur.takingOver) return;
 
   invalidateVerifySession(rt);
-  setFlowState(rt, { ...cur, takingOver: true, errorText: null });
+  rt.store.set({ ...cur, takingOver: true, errorText: null });
   try {
     const res = await rt.client.resumeSession({ cityId: cur.cityId, forceTakeover: true });
     rt.serverTimeOffsetMs = res.serverTime - rt.now();
@@ -939,6 +1174,10 @@ function handleTakeoverError(
     );
     return;
   }
+  if (clientError.code === 'ACCOUNT_RESTRICTED') {
+    enterAccountRestrictedState(rt);
+    return;
+  }
   if (clientError.code === 'CITY_ENDED') {
     enterEndedCityState(rt, {
       cityId: cur.cityId,
@@ -954,7 +1193,7 @@ function handleTakeoverError(
       clientError.code === 'MAINTENANCE'
         ? formatMaintenanceMessage(clientError.maintenanceUntil)
         : '接管失败，请重试';
-    setFlowState(rt, { ...latest, takingOver: false, errorText });
+    rt.store.set({ ...latest, takingOver: false, errorText });
   }
 }
 
@@ -998,12 +1237,32 @@ async function runHandleShow(rt: FlowRuntime): Promise<void> {
   }
   const thresholdMs = BALANCE_CONFIG_V1.time.sessionResumeThresholdSec * 1_000;
   if (cur.screen === 'city') {
-    if (!cur.offline && awayMs >= thresholdMs) {
+    if (cur.sessionId === null) {
+      await reconnectOfflineCity(rt);
+      return;
+    }
+    if (cur.offline || awayMs >= thresholdMs) {
       await runVerifySession(rt);
     }
     if (rt.syncController && rt.syncController.getStatus().pendingBatchCount > 0) {
       await rt.syncController.onShow();
     }
+  }
+}
+
+async function runHandleNetworkOnline(rt: FlowRuntime): Promise<void> {
+  const cur = rt.store.get();
+  if (cur.screen !== 'city') return;
+  if (cur.sessionId === null) {
+    await reconnectOfflineCity(rt);
+    return;
+  }
+  if (rt.syncController && rt.syncController.getStatus().pendingBatchCount > 0) {
+    await rt.syncController.onNetworkOnline();
+  }
+  const after = rt.store.get();
+  if (after.screen === 'city' && after.offline && after.sessionId !== null) {
+    await runVerifySession(rt);
   }
 }
 
@@ -1122,16 +1381,18 @@ function createUpdateAndSyncActions(rt: FlowRuntime) {
       if (rt.updateOverlay === 'required') return;
       rt.updateOverlay = 'optional';
       rt.updateReason = 'app_update';
-      rt.syncController?.notifyAppUpdateReady();
-      rt.store.set(rt.store.get());
+      refreshOverlayState(rt, () => {
+        rt.syncController?.notifyAppUpdateReady();
+      });
     },
 
     dismissUpdateOverlay() {
       if (rt.updateOverlay !== 'optional') return;
       rt.updateOverlay = 'none';
       rt.updateReason = undefined;
-      rt.syncController?.dismissOptionalUpdate();
-      rt.store.set(rt.store.get());
+      refreshOverlayState(rt, () => {
+        rt.syncController?.dismissOptionalUpdate();
+      });
     },
 
     applyAppUpdate() {
@@ -1185,6 +1446,7 @@ function createNamingAndSessionActions(rt: FlowRuntime) {
     },
 
     handleShow: () => runHandleShow(rt),
+    handleNetworkOnline: () => runHandleNetworkOnline(rt),
     verifySession: () => runVerifySession(rt),
     takeoverHere: () => runTakeoverHere(rt),
 
@@ -1218,6 +1480,8 @@ export function createStartFlow(deps: StartFlowDependencies): StartFlowControlle
     now: deps.now ?? (() => Date.now()),
     monotonicNow: deps.monotonicNow ?? (() => performance.now()),
     randomIndex: deps.randomIndex,
+    scheduleTimeout: deps.scheduleTimeout,
+    cancelTimeout: deps.cancelTimeout,
     lastEnter: null,
     lastPreview: null,
     lastEndedCity: null,
@@ -1230,6 +1494,7 @@ export function createStartFlow(deps: StartFlowDependencies): StartFlowControlle
     selectToken: 0,
     verifyToken: 0,
     verifyingSession: false,
+    reconnectingOffline: false,
     randomCursor: 0,
     pendingPrivacyResolvers: [],
     updateOverlay: 'none',

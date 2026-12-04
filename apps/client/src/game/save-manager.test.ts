@@ -214,4 +214,98 @@ describe('SaveManager 本地双份写与云端上传调度', () => {
     expect(kv.get(buildLocalSaveMetaKey('p1_3'))).toBeNull();
     expect(manager.loadLocal()).toBeNull();
   });
+
+  it('回读哈希不一致拒绝切指针，读取校验主槽哈希不匹配自动回退，meta 损坏时选高 saveSeq 槽位', () => {
+    const bin = createMemoryBinaryStorage();
+    const kv = createMemoryKvStorage();
+    const save1 = createInitialCitySave({ saveSeq: 1, money: 3_500_000 });
+    const save2 = createInitialCitySave({ saveSeq: 2, money: 3_600_000 });
+    const save9 = createInitialCitySave({ saveSeq: 9, money: 4_900_000 });
+
+    // 1. 回读返回了另一个可解码但哈希不同的旧存档，必须报错且保留原指针。
+    let returnStaleOnRead = false;
+    const manager = createSaveManager({
+      cityId: 'p1_hash',
+      binaryStorage: {
+        readLocalBytes: (k) => {
+          if (returnStaleOnRead && k === buildLocalSaveSlotKey('p1_hash', 'b')) {
+            return bin.readLocalBytes(buildLocalSaveSlotKey('p1_hash', 'a'));
+          }
+          return bin.readLocalBytes(k);
+        },
+        writeLocalBytes: (k, bytes) => {
+          bin.writeLocalBytes(k, bytes);
+        },
+        removeLocalBytes: (k) => {
+          bin.removeLocalBytes(k);
+        },
+      },
+      kvStorage: kv,
+    });
+
+    manager.saveLocal(save1);
+    returnStaleOnRead = true;
+    expect(() => manager.saveLocal(save2)).toThrow('哈希不匹配');
+    expect(manager.readMeta()?.activeSlot).toBe('a');
+    returnStaleOnRead = false;
+
+    // 2. 正常写入槽 b（saveSeq=9），然后把槽 b 篡改为合法的 save1（哈希与 meta 不符），读取自动回退到槽 a。
+    manager.saveLocal(save9);
+    expect(manager.readMeta()?.activeSlot).toBe('b');
+    const slotABytes = bin.readLocalBytes(buildLocalSaveSlotKey('p1_hash', 'a'));
+    const slotBBytes = bin.readLocalBytes(buildLocalSaveSlotKey('p1_hash', 'b'));
+    expect(slotABytes).not.toBeNull();
+    expect(slotBBytes).not.toBeNull();
+    if (slotABytes) {
+      bin.writeLocalBytes(buildLocalSaveSlotKey('p1_hash', 'b'), slotABytes);
+    }
+    const fallbackRes = manager.loadLocal();
+    expect(fallbackRes).toMatchObject({
+      slot: 'a',
+      recoveredFromBackup: true,
+      data: { header: { saveSeq: 1 } },
+    });
+
+    // 3. 恢复槽 b 为 saveSeq=9，并破坏 meta；loadLocal 同时解码 A/B 选出 saveSeq 更大的槽 b。
+    if (slotBBytes) {
+      bin.writeLocalBytes(buildLocalSaveSlotKey('p1_hash', 'b'), slotBBytes);
+    }
+    kv.set(buildLocalSaveMetaKey('p1_hash'), '{broken-json');
+    const recoveredLatest = manager.loadLocal();
+    expect(recoveredLatest).toMatchObject({
+      slot: 'b',
+      data: { header: { saveSeq: 9, money: 4_900_000 } },
+    });
+  });
+
+  it('clearLocal 后并发在途云上传完成不再回写 pendingSaveHeader', async () => {
+    const bin = createMemoryBinaryStorage();
+    const kv = createMemoryKvStorage();
+    let resolveUpload: (fileId: string) => void = () => undefined;
+    const cloud: SaveCloudStorage = {
+      uploadCloudFile: vi.fn(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveUpload = resolve;
+          }),
+      ),
+      downloadCloudFile: vi.fn(),
+    };
+
+    const manager = createSaveManager({
+      cityId: 'p1_gen',
+      binaryStorage: bin,
+      kvStorage: kv,
+      cloudStorage: cloud,
+    });
+    manager.markDirty();
+    const uploadTask = manager.uploadSave(createInitialCitySave({ saveSeq: 3, money: 3_500_000 }));
+
+    manager.clearLocal();
+    resolveUpload('cloud://saves/p1_gen/full.ctsv.gz');
+    await uploadTask;
+
+    expect(manager.getPendingSaveHeader()).toBeNull();
+    expect(manager.isDirty()).toBe(false);
+  });
 });

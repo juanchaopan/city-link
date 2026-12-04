@@ -134,6 +134,29 @@ function subscribeWxLifecycle(listener: LifecycleListener): () => void {
   };
 }
 
+interface MaybeWxNetworkApi {
+  onNetworkStatusChange?: (cb: (res: { isConnected: boolean }) => void) => void;
+  offNetworkStatusChange?: (cb: (res: { isConnected: boolean }) => void) => void;
+}
+
+function subscribeWxNetworkOnline(listener: () => void): () => void {
+  const wxApi = wx as unknown as MaybeWxNetworkApi;
+  if (typeof wxApi.onNetworkStatusChange !== 'function') {
+    return () => undefined;
+  }
+  let active = true;
+  const handleChange = (res: { isConnected: boolean }) => {
+    if (active && res.isConnected) {
+      listener();
+    }
+  };
+  wxApi.onNetworkStatusChange(handleChange);
+  return () => {
+    active = false;
+    wxApi.offNetworkStatusChange?.(handleChange);
+  };
+}
+
 function safeHideKeyboard(): void {
   try {
     wx.hideKeyboard({
@@ -280,6 +303,7 @@ export function createWxPlatform(): Platform {
     onAppUpdateReady: updateManager.onAppUpdateReady,
     applyAppUpdate: updateManager.applyAppUpdate,
     onLifecycle: subscribeWxLifecycle,
+    onNetworkOnline: subscribeWxNetworkOnline,
     requestTextInput: textInput.requestTextInput,
     dismissTextInput: textInput.dismissTextInput,
     onNeedPrivacyAuthorization: subscribeWxPrivacyAuthorization,

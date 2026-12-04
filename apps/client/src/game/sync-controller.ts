@@ -14,8 +14,9 @@ import {
   type CitySaveData,
   CONFIG_VERSION,
   createInitialCitySave,
+  estimateChangesBuildCostFloor,
 } from '@city-link/sim';
-import type { GameClient, GameClientError } from '../net/game-client';
+import { type GameClient, GameClientError } from '../net/game-client';
 import {
   createEmptySyncChanges,
   createSyncQueue,
@@ -72,6 +73,17 @@ export interface BaselineRebuildParams {
   readonly initialPendingCredits?: readonly PendingCredit[];
 }
 
+export interface ResumeOnlineSessionParams {
+  readonly sessionId: string;
+  readonly syncSeq?: number;
+  readonly syncIntervalSec?: number;
+  readonly pendingCredits?: readonly PendingCredit[];
+  readonly maintenance?: MaintenanceStatus;
+  readonly needsBaselineRebuild?: boolean;
+  readonly saveFile?: string;
+  readonly saveMoney?: number;
+}
+
 export interface SyncControllerOptions {
   readonly cityId: string;
   readonly sessionId: string | null;
@@ -122,6 +134,8 @@ export interface SyncController {
     sessionId: string | null,
     updates?: { syncSeq?: number; maintenance?: MaintenanceStatus },
   ): void;
+  resumeOnlineSession(params: ResumeOnlineSessionParams): Promise<void>;
+  setExternalConnectionStatus(status: ConnectionStatus, maintenanceUntil?: string): void;
   notifyAppUpdateReady(): void;
   dismissOptionalUpdate(): void;
   setUpdateRequired(reason: 'client_outdated' | 'config_outdated'): void;
@@ -150,6 +164,7 @@ interface SyncControllerRuntime {
   updateReason?: UpdateReason;
   lastErrorCode?: ErrorCode;
   periodicTimer: unknown;
+  lifecycleEpoch: number;
   running: boolean;
   disposed: boolean;
   rebuilding: boolean;
@@ -186,8 +201,46 @@ function buildSnapshot(rt: SyncControllerRuntime): SyncStatusSnapshot {
   };
 }
 
+const SNAPSHOT_COMPARE_KEYS: readonly (keyof SyncStatusSnapshot)[] = [
+  'connectionStatus',
+  'maintenanceUntil',
+  'pendingBatchCount',
+  'isSyncing',
+  'updatePrompt',
+  'updateReason',
+  'lastErrorCode',
+  'syncSeq',
+  'creditsApplied',
+  'money',
+  'displayMoney',
+  'syncIntervalSec',
+];
+
+function isSameSnapshot(a: SyncStatusSnapshot, b: SyncStatusSnapshot): boolean {
+  for (const key of SNAPSHOT_COMPARE_KEYS) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
 function publishSnapshot(rt: SyncControllerRuntime): void {
-  rt.store.set(buildSnapshot(rt));
+  const next = buildSnapshot(rt);
+  if (isSameSnapshot(rt.store.get(), next)) return;
+  rt.store.set(next);
+}
+
+function toSyncClientError(error: unknown): GameClientError {
+  if (error instanceof GameClientError) return error;
+  const message = error instanceof Error ? error.message : '同步请求失败';
+  return new GameClientError({ kind: 'network', message, cause: error });
+}
+
+function isRunInvalidated(
+  rt: SyncControllerRuntime,
+  epoch: number,
+  requireRunning: boolean,
+): boolean {
+  return isControllerDisposed(rt) || rt.lifecycleEpoch !== epoch || (requireRunning && !rt.running);
 }
 
 function clearPeriodicTimer(rt: SyncControllerRuntime): void {
@@ -294,6 +347,14 @@ function applyMaintenanceFromResult(rt: SyncControllerRuntime, result: CitySyncR
   rt.maintenanceUntil = undefined;
 }
 
+async function runImmediateOpSaveUpload(rt: SyncControllerRuntime): Promise<void> {
+  try {
+    await rt.saveManager.maybeUploadScheduled(() => resolveSaveData(rt), 'immediate_op');
+  } catch {
+    // 忽略当场操作云存档上传失败，保留脏标记等待后续周期或退后台重试。
+  }
+}
+
 function triggerImmediateOpSaveUpload(
   rt: SyncControllerRuntime,
   result: CitySyncResult,
@@ -302,7 +363,7 @@ function triggerImmediateOpSaveUpload(
   if (!batch.immediateOps?.length) return;
   if (!result.immediateOpResults.some((item) => item.status === 'accepted')) return;
   rt.saveManager.markDirty();
-  void rt.saveManager.maybeUploadScheduled(() => resolveSaveData(rt), 'immediate_op');
+  void runImmediateOpSaveUpload(rt);
 }
 
 function handleSyncSuccess(
@@ -348,7 +409,9 @@ function handleRetryError(rt: SyncControllerRuntime, error: GameClientError): vo
 
 function handleFatalSyncError(rt: SyncControllerRuntime, error: GameClientError): void {
   rt.running = false;
+  rt.lifecycleEpoch += 1;
   clearPeriodicTimer(rt);
+  rt.queue.cancelRetry();
   rt.lastErrorCode = error.code;
 
   if (error.code === 'CLIENT_OUTDATED') {
@@ -450,19 +513,32 @@ function resolveBaselineInputs(
   };
 }
 
+function routeRebuildError(rt: SyncControllerRuntime, rawError: unknown): void {
+  const clientError = toSyncClientError(rawError);
+  if (!clientError.retryable) {
+    handleFatalSyncError(rt, clientError);
+  } else {
+    handleRetryError(rt, clientError);
+  }
+}
+
 async function runBaselineRebuild(
   rt: SyncControllerRuntime,
   params?: BaselineRebuildParams,
+  requireRunning = false,
 ): Promise<boolean> {
   if (isControllerDisposed(rt) || rt.rebuilding) return false;
+  const epoch = rt.lifecycleEpoch;
   rt.rebuilding = true;
   try {
     const inputs = resolveBaselineInputs(rt, params);
     const downloaded = await rt.saveManager.downloadCloudSave(inputs.fileRef);
-    if (isControllerDisposed(rt)) return false;
+    if (isRunInvalidated(rt, epoch, requireRunning)) return false;
 
     const saveCreditsApplied = downloaded.data.header.creditsApplied;
     const unapplied = await fetchAllUnappliedCredits(rt, saveCreditsApplied, inputs.seedCredits);
+    if (isRunInvalidated(rt, epoch, requireRunning)) return false;
+
     const baseMoney = inputs.saveMoney ?? downloaded.data.header.money;
     const { sum, maxSeq } = sumCreditsAfterBaseline(unapplied, saveCreditsApplied);
 
@@ -473,7 +549,12 @@ async function runBaselineRebuild(
     enqueueBaselineRebuildBatch(rt, downloaded.data, downloaded.saveHash);
     publishSnapshot(rt);
     await rt.queue.flush();
-    return true;
+    return !isRunInvalidated(rt, epoch, requireRunning);
+  } catch (rawError) {
+    if (!isRunInvalidated(rt, epoch, requireRunning)) {
+      routeRebuildError(rt, rawError);
+    }
+    return false;
   } finally {
     rt.rebuilding = false;
   }
@@ -543,6 +624,7 @@ function initControllerRuntime(options: SyncControllerOptions): SyncControllerRu
     maintenanceUntil: options.initialMaintenance?.until,
     updatePrompt: 'none',
     periodicTimer: null,
+    lifecycleEpoch: 0,
     running: false,
     disposed: false,
     rebuilding: false,
@@ -569,11 +651,56 @@ function applySessionUpdate(
   }
 }
 
+function applyOnlineSessionState(
+  rt: SyncControllerRuntime,
+  params: ResumeOnlineSessionParams,
+  reschedule: () => void,
+): void {
+  rt.sessionId = params.sessionId;
+  if (params.syncSeq !== undefined) rt.syncSeq = params.syncSeq;
+  if (params.syncIntervalSec !== undefined) rt.syncIntervalSec = params.syncIntervalSec;
+  if (params.pendingCredits?.length) {
+    applyOrderedCredits(rt, params.pendingCredits, true);
+  }
+  rt.connectionStatus = params.maintenance?.active ? 'maintenance' : 'online';
+  rt.maintenanceUntil = params.maintenance?.active ? params.maintenance.until : undefined;
+  if (rt.updatePrompt !== 'required') {
+    rt.running = true;
+    reschedule();
+  }
+  publishSnapshot(rt);
+}
+
+async function runResumeOnlineSession(
+  rt: SyncControllerRuntime,
+  params: ResumeOnlineSessionParams,
+  reschedule: () => void,
+): Promise<void> {
+  if (isControllerDisposed(rt)) return;
+  applyOnlineSessionState(rt, params, reschedule);
+
+  if (params.needsBaselineRebuild) {
+    await runBaselineRebuild(
+      rt,
+      {
+        saveFile: params.saveFile,
+        saveMoney: params.saveMoney,
+        initialPendingCredits: params.pendingCredits,
+      },
+      true,
+    );
+  }
+  if (!isControllerDisposed(rt) && !params.maintenance?.active) {
+    await rt.queue.resetBackoffAndFlush();
+  }
+}
+
 async function runOnHide(
   rt: SyncControllerRuntime,
   syncNow: (input?: LocalSyncInput) => Promise<void>,
 ): Promise<void> {
-  if (rt.disposed) return;
+  if (isControllerDisposed(rt)) return;
+  const epoch = rt.lifecycleEpoch;
   if (rt.saveManager.isDirty()) {
     try {
       await rt.saveManager.maybeUploadScheduled(() => resolveSaveData(rt), 'hide');
@@ -581,6 +708,7 @@ async function runOnHide(
       // 退后台云上传失败时不阻塞本地增量同步。
     }
   }
+  if (isRunInvalidated(rt, epoch, false)) return;
   await syncNow();
 }
 
@@ -594,6 +722,7 @@ function createQueueForRuntime(rt: SyncControllerRuntime, reschedule: () => void
       syncSeq: rt.syncSeq,
       creditsApplied: rt.creditsApplied,
     }),
+    estimateChangesBuildCost: (changes) => estimateChangesBuildCostFloor(changes),
     now: rt.now,
     jitterMs: rt.options.jitterMs,
     scheduleTimeout: rt.scheduleTimeout,
@@ -614,6 +743,7 @@ function createQueueForRuntime(rt: SyncControllerRuntime, reschedule: () => void
 }
 
 function attachQueueAndCycles(rt: SyncControllerRuntime): {
+  reschedule: () => void;
   runPeriodicCycle: () => Promise<void>;
   enqueueLocalChanges: (input: LocalSyncInput) => readonly QueuedSyncBatch[];
   syncNow: (input?: LocalSyncInput) => Promise<void>;
@@ -624,16 +754,16 @@ function attachQueueAndCycles(rt: SyncControllerRuntime): {
   rt.queue = createQueueForRuntime(rt, reschedule);
 
   const enqueueLocalChanges = (input: LocalSyncInput): readonly QueuedSyncBatch[] => {
+    if (isControllerDisposed(rt)) return [];
     if (input.applyLocalMoneyDelta !== false && input.moneyDelta) {
       rt.smoother.applyDelta(input.moneyDelta, rt.now(), { smooth: false });
     }
     rt.saveManager.markDirty();
-    const parts = rt.queue.enqueue(buildDraftFromInput(rt, input));
-    publishSnapshot(rt);
-    return parts;
+    return rt.queue.enqueue(buildDraftFromInput(rt, input));
   };
 
   const syncNow = async (input?: LocalSyncInput): Promise<void> => {
+    if (isControllerDisposed(rt)) return;
     if (input) {
       enqueueLocalChanges(input);
     } else if (rt.queue.getPendingBatches().length === 0) {
@@ -645,7 +775,8 @@ function attachQueueAndCycles(rt: SyncControllerRuntime): {
   };
 
   const runPeriodicCycle = async (): Promise<void> => {
-    if (rt.disposed || !rt.running) return;
+    if (isControllerDisposed(rt) || !rt.running) return;
+    const epoch = rt.lifecycleEpoch;
     if (rt.saveManager.isDirty()) {
       try {
         await rt.saveManager.maybeUploadScheduled(() => resolveSaveData(rt), 'interval');
@@ -653,17 +784,44 @@ function attachQueueAndCycles(rt: SyncControllerRuntime): {
         // 云存档上传失败不影响常规增量同步。
       }
     }
+    if (isRunInvalidated(rt, epoch, true)) return;
     await syncNow();
   };
 
   publishSnapshot(rt);
-  return { runPeriodicCycle, enqueueLocalChanges, syncNow };
+  return { reschedule, runPeriodicCycle, enqueueLocalChanges, syncNow };
+}
+
+function createUpdatePromptActions(rt: SyncControllerRuntime) {
+  return {
+    notifyAppUpdateReady() {
+      if (rt.updatePrompt === 'required') return;
+      rt.updatePrompt = 'optional';
+      rt.updateReason = 'app_update';
+      publishSnapshot(rt);
+    },
+    dismissOptionalUpdate() {
+      if (rt.updatePrompt !== 'optional') return;
+      rt.updatePrompt = 'none';
+      rt.updateReason = undefined;
+      publishSnapshot(rt);
+    },
+    setUpdateRequired(reason: 'client_outdated' | 'config_outdated') {
+      rt.running = false;
+      rt.lifecycleEpoch += 1;
+      clearPeriodicTimer(rt);
+      rt.queue.cancelRetry();
+      rt.updatePrompt = 'required';
+      rt.updateReason = reason;
+      publishSnapshot(rt);
+    },
+  };
 }
 
 /** 创建城市同步主控器（周期/退后台同步、离线队列、入账与资金平滑、重建基线与状态快照）。 */
 export function createSyncController(options: SyncControllerOptions): SyncController {
   const rt = initControllerRuntime(options);
-  const { runPeriodicCycle, enqueueLocalChanges, syncNow } = attachQueueAndCycles(rt);
+  const { reschedule, runPeriodicCycle, enqueueLocalChanges, syncNow } = attachQueueAndCycles(rt);
 
   return {
     store: rt.store,
@@ -673,15 +831,18 @@ export function createSyncController(options: SyncControllerOptions): SyncContro
       if (rt.disposed || rt.running) return;
       rt.running = true;
       scheduleNextPeriodicSync(rt, runPeriodicCycle);
-      if (shouldRebuildBaseline(options)) void runBaselineRebuild(rt);
+      if (shouldRebuildBaseline(options)) void runBaselineRebuild(rt, undefined, true);
     },
     stop() {
       rt.running = false;
+      rt.lifecycleEpoch += 1;
       clearPeriodicTimer(rt);
+      rt.queue.cancelRetry();
     },
     dispose() {
       rt.disposed = true;
       rt.running = false;
+      rt.lifecycleEpoch += 1;
       clearPeriodicTimer(rt);
       rt.queue.dispose();
     },
@@ -700,24 +861,13 @@ export function createSyncController(options: SyncControllerOptions): SyncContro
     updateSession: (sessionId, updates) => {
       applySessionUpdate(rt, sessionId, updates);
     },
-    notifyAppUpdateReady() {
-      if (rt.updatePrompt === 'required') return;
-      rt.updatePrompt = 'optional';
-      rt.updateReason = 'app_update';
+    resumeOnlineSession: (params) => runResumeOnlineSession(rt, params, reschedule),
+    setExternalConnectionStatus(status, maintenanceUntil) {
+      if (rt.disposed) return;
+      rt.connectionStatus = status;
+      rt.maintenanceUntil = status === 'maintenance' ? maintenanceUntil : undefined;
       publishSnapshot(rt);
     },
-    dismissOptionalUpdate() {
-      if (rt.updatePrompt !== 'optional') return;
-      rt.updatePrompt = 'none';
-      rt.updateReason = undefined;
-      publishSnapshot(rt);
-    },
-    setUpdateRequired(reason) {
-      rt.running = false;
-      clearPeriodicTimer(rt);
-      rt.updatePrompt = 'required';
-      rt.updateReason = reason;
-      publishSnapshot(rt);
-    },
+    ...createUpdatePromptActions(rt),
   };
 }

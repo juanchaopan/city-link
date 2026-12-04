@@ -65,9 +65,13 @@ export function canUpdateCityHudInPlace(
   );
 }
 
-/** 归一化当前是否需要顶层挂载 N2 版本更新覆盖层。 */
+/** 归一化当前是否需要顶层挂载 N2 版本更新覆盖层（L2 隐私页期间暂缓兼容更新小卡，强制更新仍立即显示）。 */
 export function resolveUpdateOverlayMode(state: StartFlowState): UpdateOverlayMode {
-  return state.updateOverlay ?? 'none';
+  const mode = state.updateOverlay ?? 'none';
+  if (mode === 'optional' && state.screen === 'privacy') {
+    return 'none';
+  }
+  return mode;
 }
 
 function buildScreenView(

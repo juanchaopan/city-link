@@ -131,16 +131,21 @@ function tryDecodeSlot(
   cityId: string,
   slot: SaveSlotName,
   recoveredFromBackup: boolean,
+  expectedHash?: string,
 ): LocalSaveLoadResult | null {
   const bytes = binaryStorage.readLocalBytes(buildLocalSaveSlotKey(cityId, slot));
   if (!bytes || bytes.byteLength === 0) return null;
   try {
+    const saveHash = computeSaveHash(bytes);
+    if (expectedHash && saveHash !== expectedHash) {
+      return null;
+    }
     const data = decodeCitySave(bytes);
     return {
       slot,
       data,
       bytes,
-      saveHash: computeSaveHash(bytes),
+      saveHash,
       recoveredFromBackup,
     };
   } catch {
@@ -169,6 +174,9 @@ function writeAndVerifyLocalSlot(params: {
     throw new Error(`本地存档回读校验失败：${slotKey}`);
   }
   decodeCitySave(readBack);
+  if (computeSaveHash(readBack) !== encoded.saveHash) {
+    throw new Error(`本地存档回读哈希不匹配：${slotKey}`);
+  }
 
   const meta: LocalSaveMeta = {
     activeSlot: targetSlot,
@@ -186,13 +194,17 @@ function loadLocalWithFallback(
   kvStorage: SaveKvStorage,
 ): LocalSaveLoadResult | null {
   const meta = parseMeta(kvStorage.get(buildLocalSaveMetaKey(cityId)));
-  const primarySlot: SaveSlotName = meta ? meta.activeSlot : 'a';
-  const backupSlot = flipSlot(primarySlot);
+  if (meta) {
+    const primary = tryDecodeSlot(binaryStorage, cityId, meta.activeSlot, false, meta.saveHash);
+    if (primary) return primary;
+    return tryDecodeSlot(binaryStorage, cityId, flipSlot(meta.activeSlot), true);
+  }
 
-  const primary = tryDecodeSlot(binaryStorage, cityId, primarySlot, false);
-  if (primary) return primary;
-
-  return tryDecodeSlot(binaryStorage, cityId, backupSlot, meta !== null);
+  const slotA = tryDecodeSlot(binaryStorage, cityId, 'a', false);
+  const slotB = tryDecodeSlot(binaryStorage, cityId, 'b', false);
+  if (!slotA) return slotB;
+  if (!slotB) return slotA;
+  return slotB.data.header.saveSeq > slotA.data.header.saveSeq ? slotB : slotA;
 }
 
 interface SaveManagerRuntime {
@@ -205,6 +217,7 @@ interface SaveManagerRuntime {
   readonly metaKey: string;
   dirty: boolean;
   dirtyVersion: number;
+  generation: number;
   lastUploadAtMs: number | null;
   pendingSaveHeader: SaveHeader | null;
   inflightUpload: Promise<SaveHeader> | null;
@@ -217,6 +230,7 @@ function runCloudUpload(rt: SaveManagerRuntime, data: CitySaveData): Promise<Sav
   if (rt.inflightUpload) return rt.inflightUpload;
 
   const capturedDirtyVersion = rt.dirtyVersion;
+  const capturedGeneration = rt.generation;
   const localWritten = writeAndVerifyLocalSlot({
     cityId: rt.cityId,
     binaryStorage: rt.binaryStorage,
@@ -237,6 +251,9 @@ function runCloudUpload(rt: SaveManagerRuntime, data: CitySaveData): Promise<Sav
         schemaVersion: data.header.schemaVersion,
         configVersion: data.header.configVersion,
       };
+      if (rt.generation !== capturedGeneration) {
+        return header;
+      }
       rt.pendingSaveHeader = header;
       rt.lastUploadAtMs = rt.now();
       if (rt.dirtyVersion === capturedDirtyVersion) {
@@ -245,7 +262,9 @@ function runCloudUpload(rt: SaveManagerRuntime, data: CitySaveData): Promise<Sav
       return header;
     })
     .finally(() => {
-      rt.inflightUpload = null;
+      if (rt.inflightUpload === task) {
+        rt.inflightUpload = null;
+      }
     });
   rt.inflightUpload = task;
   return task;
@@ -291,6 +310,7 @@ export function createSaveManager(options: SaveManagerOptions): SaveManager {
     metaKey: buildLocalSaveMetaKey(options.cityId),
     dirty: false,
     dirtyVersion: 0,
+    generation: 0,
     lastUploadAtMs: null,
     pendingSaveHeader: null,
     inflightUpload: null,
@@ -308,11 +328,14 @@ export function createSaveManager(options: SaveManagerOptions): SaveManager {
     loadLocal: () => loadLocalWithFallback(rt.cityId, rt.binaryStorage, rt.kvStorage),
     readMeta: () => parseMeta(rt.kvStorage.get(rt.metaKey)),
     clearLocal() {
+      rt.generation += 1;
       rt.binaryStorage.removeLocalBytes(buildLocalSaveSlotKey(rt.cityId, 'a'));
       rt.binaryStorage.removeLocalBytes(buildLocalSaveSlotKey(rt.cityId, 'b'));
       rt.kvStorage.remove(rt.metaKey);
       rt.pendingSaveHeader = null;
       rt.dirty = false;
+      rt.lastUploadAtMs = null;
+      rt.inflightUpload = null;
     },
     markDirty() {
       rt.dirty = true;

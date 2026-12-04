@@ -48,6 +48,16 @@ describe('MoneySmoother 资金静默平滑器', () => {
 
     smoother.setTarget(600_000, 200);
     expect(smoother.isAnimating()).toBe(true);
+    expect(smoother.tick(800)).toBe(525_000);
+
+    // 即使目标金额与当前逻辑资金一致（delta=0），smooth=false 仍立即收敛展示值并停止动画。
+    smoother.setTarget(600_000, 800, { smooth: false });
+    expect(smoother.isAnimating()).toBe(false);
+    expect(smoother.getMoney()).toBe(600_000);
+    expect(smoother.getDisplayMoney()).toBe(600_000);
+
+    smoother.setTarget(650_000, 900);
+    expect(smoother.isAnimating()).toBe(true);
     smoother.setImmediate(700_000);
     expect(smoother.isAnimating()).toBe(false);
     expect(smoother.getMoney()).toBe(700_000);

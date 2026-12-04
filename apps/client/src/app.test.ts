@@ -17,10 +17,12 @@ function makeFakePlatform(): {
   dismissTextInput: ReturnType<typeof vi.fn>;
   triggerPrivacy: (req: PrivacyAuthorizationRequest) => void;
   triggerAppUpdateReady: () => void;
+  triggerNetworkOnline: () => void;
 } {
   const dismissTextInput = vi.fn();
   let privacyHandler: ((req: PrivacyAuthorizationRequest) => void) | null = null;
   let updateHandler: (() => void) | null = null;
+  let networkHandler: (() => void) | null = null;
   const platform: Platform = {
     canvas: {} as ICanvas,
     viewport: () => ({ width: 375, height: 667, resolution: 2 }),
@@ -42,6 +44,12 @@ function makeFakePlatform(): {
     },
     applyAppUpdate: vi.fn(),
     onLifecycle: () => () => undefined,
+    onNetworkOnline: (listener) => {
+      networkHandler = listener;
+      return () => {
+        networkHandler = null;
+      };
+    },
     requestTextInput: vi.fn(),
     dismissTextInput,
     onNeedPrivacyAuthorization: (handler) => {
@@ -62,6 +70,9 @@ function makeFakePlatform(): {
     },
     triggerAppUpdateReady: () => {
       updateHandler?.();
+    },
+    triggerNetworkOnline: () => {
+      networkHandler?.();
     },
   };
 }
@@ -164,6 +175,28 @@ describe('app.ts 平台事件绑定', () => {
     unbind();
     triggerAppUpdateReady();
     expect(handleAppUpdateReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('onNetworkOnline 触发后通知状态机执行网络恢复重连，解绑后不再转发', () => {
+    const store = createStore<StartFlowState>(makeLoadingState('connecting', 0, '连接中'));
+    const handleNetworkOnline = vi.fn(() => Promise.resolve());
+    const controller = {
+      store,
+      handleHide: vi.fn(),
+      handleShow: vi.fn(() => Promise.resolve()),
+      handleNetworkOnline,
+      handleNeedPrivacyAuthorization: vi.fn(),
+      handleAppUpdateReady: vi.fn(),
+    } as unknown as StartFlowController;
+
+    const { platform, triggerNetworkOnline } = makeFakePlatform();
+    const unbind = bindPlatformEvents(controller, platform);
+    triggerNetworkOnline();
+    expect(handleNetworkOnline).toHaveBeenCalledTimes(1);
+
+    unbind();
+    triggerNetworkOnline();
+    expect(handleNetworkOnline).toHaveBeenCalledTimes(1);
   });
 
   it('createUiActions 将 N2 稍后/重启回调正确连接到 controller.dismissUpdateOverlay 与 applyAppUpdate', () => {

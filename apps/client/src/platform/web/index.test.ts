@@ -229,4 +229,103 @@ describe('网页平台适配', () => {
     platform.applyAppUpdate();
     expect(onApplyAppUpdate).toHaveBeenCalledTimes(1);
   });
+
+  it('localStorage 已有旧数据时满额降级写入内存优先返回新数据，恢复可写后重新落盘', () => {
+    const lsData = new Map<string, string>();
+    let throwQuota = false;
+    const root = globalThis as unknown as Record<string, unknown>;
+    root.window = {
+      innerWidth: 375,
+      innerHeight: 667,
+      devicePixelRatio: 2,
+      localStorage: {
+        getItem: (k: string) => lsData.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          if (throwQuota) throw new Error('QuotaExceededError');
+          lsData.set(k, v);
+        },
+        removeItem: (k: string) => {
+          lsData.delete(k);
+        },
+      },
+    };
+    root.document = {
+      body: makeFakeElement('body'),
+      createElement: makeFakeElement,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const platform = createWebPlatform({ style: {} } as unknown as HTMLCanvasElement, vi.fn());
+    platform.writeLocalBytes('slot_a', new Uint8Array([1, 2, 3]));
+    platform.storage.set('meta_a', 'old-meta');
+
+    // 满额触发内存兜底，读回必须是最新内存数据而非 localStorage 里的旧数据。
+    throwQuota = true;
+    platform.writeLocalBytes('slot_a', new Uint8Array([9, 8, 7, 6]));
+    platform.storage.set('meta_a', 'new-meta');
+    expect(Array.from(platform.readLocalBytes('slot_a') ?? [])).toEqual([9, 8, 7, 6]);
+    expect(platform.storage.get('meta_a')).toBe('new-meta');
+
+    // 空间恢复后重新写入，落盘并清掉内存兜底。
+    throwQuota = false;
+    platform.writeLocalBytes('slot_a', new Uint8Array([5, 5]));
+    expect(Array.from(platform.readLocalBytes('slot_a') ?? [])).toEqual([5, 5]);
+    expect(lsData.get('slot_a')).toBeTruthy();
+  });
+
+  it('onNetworkOnline 订阅 window online 事件并在注销时移除，同时支持选项注入', () => {
+    const onlineListeners = new Set<() => void>();
+    const root = globalThis as unknown as Record<string, unknown>;
+    root.window = {
+      innerWidth: 375,
+      innerHeight: 667,
+      devicePixelRatio: 2,
+      localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      addEventListener: (event: string, fn: () => void) => {
+        if (event === 'online') onlineListeners.add(fn);
+      },
+      removeEventListener: (event: string, fn: () => void) => {
+        if (event === 'online') onlineListeners.delete(fn);
+      },
+    };
+    root.document = {
+      body: makeFakeElement('body'),
+      createElement: makeFakeElement,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const platform = createWebPlatform({ style: {} } as unknown as HTMLCanvasElement, vi.fn());
+    const onOnline = vi.fn();
+    const unsub = platform.onNetworkOnline(onOnline);
+    expect(onlineListeners.size).toBe(1);
+    for (const cb of onlineListeners) cb();
+    expect(onOnline).toHaveBeenCalledTimes(1);
+
+    unsub();
+    expect(onlineListeners.size).toBe(0);
+
+    // 通过 WebPlatformOptions 注入自定义订阅。
+    let injectedCb: (() => void) | null = null;
+    const customPlatform = createWebPlatform(
+      { style: {} } as unknown as HTMLCanvasElement,
+      vi.fn(),
+      undefined,
+      {
+        subscribeNetworkOnline: (cb) => {
+          injectedCb = cb;
+          return () => {
+            injectedCb = null;
+          };
+        },
+      },
+    );
+    const customOnline = vi.fn();
+    const unsubCustom = customPlatform.onNetworkOnline(customOnline);
+    (injectedCb as (() => void) | null)?.();
+    expect(customOnline).toHaveBeenCalledTimes(1);
+    unsubCustom();
+    expect(injectedCb).toBeNull();
+  });
 });

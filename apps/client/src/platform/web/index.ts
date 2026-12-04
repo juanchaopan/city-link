@@ -20,6 +20,7 @@ export interface WebPlatformOptions {
   uploadCloudFile?: (cloudPath: string, bytes: Uint8Array) => Promise<string>;
   downloadCloudFile?: (fileIdOrPath: string) => Promise<Uint8Array | null>;
   subscribeAppUpdateReady?: (listener: () => void) => () => void;
+  subscribeNetworkOnline?: (listener: () => void) => () => void;
   onApplyAppUpdate?: () => void;
 }
 
@@ -99,16 +100,17 @@ function createWebBinaryStorage(): BinaryStorage {
 
   return {
     readLocalBytes(key) {
+      const cached = fallback.get(key);
+      if (cached) return cached.slice();
       try {
         const raw = window.localStorage.getItem(key);
         if (raw !== null) {
           return decodeBytesBase64(raw);
         }
       } catch {
-        // localStorage 不可用时回退内存副本。
+        // localStorage 不可用时返回 null。
       }
-      const cached = fallback.get(key);
-      return cached ? cached.slice() : null;
+      return null;
     },
     writeLocalBytes(key, bytes) {
       const encoded = encodeBytesBase64(bytes);
@@ -120,12 +122,12 @@ function createWebBinaryStorage(): BinaryStorage {
       }
     },
     removeLocalBytes(key) {
+      fallback.delete(key);
       try {
         window.localStorage.removeItem(key);
       } catch {
         // 忽略清理异常。
       }
-      fallback.delete(key);
     },
   };
 }
@@ -165,17 +167,12 @@ function createWebAppUpdate(options?: WebPlatformOptions): {
   onAppUpdateReady: (listener: () => void) => () => void;
   applyAppUpdate: () => void;
 } {
-  const listeners = new Set<() => void>();
-
   return {
     onAppUpdateReady(listener) {
       if (options?.subscribeAppUpdateReady) {
         return options.subscribeAppUpdateReady(listener);
       }
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
+      return () => undefined;
     },
     applyAppUpdate() {
       if (options?.onApplyAppUpdate) {
@@ -197,24 +194,29 @@ function createWebStorage(): KeyValueStorage {
 
   return {
     get(key) {
+      if (fallback.has(key)) {
+        return fallback.get(key) ?? null;
+      }
       try {
         return window.localStorage.getItem(key);
       } catch {
-        return fallback.get(key) ?? null;
+        return null;
       }
     },
     set(key, value) {
       try {
         window.localStorage.setItem(key, value);
+        fallback.delete(key);
       } catch {
         fallback.set(key, value);
       }
     },
     remove(key) {
+      fallback.delete(key);
       try {
         window.localStorage.removeItem(key);
       } catch {
-        fallback.delete(key);
+        // 忽略清理异常。
       }
     },
   };
@@ -257,6 +259,26 @@ function subscribeWebLifecycle(listener: LifecycleListener): () => void {
   document.addEventListener('visibilitychange', onVisibilityChange);
   return () => {
     document.removeEventListener('visibilitychange', onVisibilityChange);
+  };
+}
+
+function subscribeWebNetworkOnline(listener: () => void, options?: WebPlatformOptions): () => void {
+  if (options?.subscribeNetworkOnline) {
+    return options.subscribeNetworkOnline(listener);
+  }
+  const win = window as unknown as {
+    addEventListener?: (event: string, fn: () => void) => void;
+    removeEventListener?: (event: string, fn: () => void) => void;
+  };
+  if (typeof win.addEventListener !== 'function') {
+    return () => undefined;
+  }
+  const onOnline = () => {
+    listener();
+  };
+  win.addEventListener('online', onOnline);
+  return () => {
+    win.removeEventListener?.('online', onOnline);
   };
 }
 
@@ -404,6 +426,7 @@ export function createWebPlatform(
     onAppUpdateReady: appUpdate.onAppUpdateReady,
     applyAppUpdate: appUpdate.applyAppUpdate,
     onLifecycle: subscribeWebLifecycle,
+    onNetworkOnline: (listener) => subscribeWebNetworkOnline(listener, options),
     requestTextInput: textInput.requestTextInput,
     dismissTextInput: textInput.dismissTextInput,
     onNeedPrivacyAuthorization: () => () => undefined,

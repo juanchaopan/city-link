@@ -150,37 +150,72 @@ function createSproutTag(daysLeft: number): Container {
   return tag;
 }
 
-function createMoneyPill(moneyFen: number): Container {
+const MONEY_PILL_HEIGHT = 30;
+const MONEY_PILL_MIN_WIDTH = 106;
+
+interface MoneyPillHandle {
+  readonly view: Container;
+  update(moneyFen: number): void;
+}
+
+interface CityHudHandle {
+  readonly view: Container;
+  readonly structureKey: string;
+  updateMoney(moneyFen: number): void;
+}
+
+function drawMoneyPillBg(bg: Graphics, width: number): void {
+  bg.clear()
+    .roundRect(10, 0, width - 10, MONEY_PILL_HEIGHT, 15)
+    .fill({ color: color.navy, alpha: 0.92 })
+    .stroke({ color: color.gold, width: 1.5 });
+}
+
+function createMoneyPill(moneyFen: number): MoneyPillHandle {
   const pill = new Container();
+  let lastFormatted = formatMoneyYuan(moneyFen);
   const text = createText(
-    formatMoneyYuan(moneyFen),
+    lastFormatted,
     { fill: color.textPrimary, fontSize: fontSize.button, fontWeight: 'bold' },
     false,
   );
-  const w = Math.max(106, Math.ceil(text.width) + 46);
-  const h = 30;
+  let currentWidth = Math.max(MONEY_PILL_MIN_WIDTH, Math.ceil(text.width) + 46);
+
+  const bg = new Graphics();
+  drawMoneyPillBg(bg, currentWidth);
+  pill.addChild(bg);
+
   pill.addChild(
     new Graphics()
-      .roundRect(10, 0, w - 10, h, 15)
-      .fill({ color: color.navy, alpha: 0.92 })
-      .stroke({ color: color.gold, width: 1.5 }),
-  );
-  pill.addChild(
-    new Graphics()
-      .circle(15, h / 2, 15)
+      .circle(15, MONEY_PILL_HEIGHT / 2, 15)
       .fill(color.gold)
       .stroke({ color: color.goldDark, width: 2 })
-      .circle(15, h / 2, 10)
+      .circle(15, MONEY_PILL_HEIGHT / 2, 10)
       .stroke({ color: color.goldBright, width: 1.5 }),
   );
   const coinGlyph = createText('¥', { fill: color.brown, fontSize: 13, fontWeight: 'bold' }, false);
   coinGlyph.anchor.set(0.5, 0.5);
-  coinGlyph.position.set(15, h / 2);
+  coinGlyph.position.set(15, MONEY_PILL_HEIGHT / 2);
   pill.addChild(coinGlyph);
 
-  text.position.set(36, Math.round((h - text.height) / 2));
+  text.position.set(36, Math.round((MONEY_PILL_HEIGHT - text.height) / 2));
   pill.addChild(text);
-  return pill;
+
+  return {
+    view: pill,
+    update(nextMoneyFen) {
+      const formatted = formatMoneyYuan(nextMoneyFen);
+      if (formatted === lastFormatted) return;
+      lastFormatted = formatted;
+      text.text = formatted;
+      text.position.set(36, Math.round((MONEY_PILL_HEIGHT - text.height) / 2));
+      const nextWidth = Math.max(MONEY_PILL_MIN_WIDTH, Math.ceil(text.width) + 46);
+      if (nextWidth !== currentWidth) {
+        currentWidth = nextWidth;
+        drawMoneyPillBg(bg, nextWidth);
+      }
+    },
+  };
 }
 
 /** 按实测宽度以字素为单位截断文本并追加省略号，不拆分代理对或组合表情。 */
@@ -375,8 +410,22 @@ function populateCityNamePlate(
   }
 }
 
-function createCityHud(metrics: UiLayoutMetrics, state: CityScreenState): Container {
+function buildCityHudStructureKey(state: CityScreenState): string {
+  return JSON.stringify([
+    state.city.level,
+    state.city.name,
+    state.protectionDaysLeft,
+    resolveConnectionStatus(state),
+    state.maintenanceUntil ?? '',
+    state.pendingBatchCount ?? 0,
+    Boolean(state.isSyncing),
+    state.city.regionName,
+  ]);
+}
+
+function createCityHud(metrics: UiLayoutMetrics, state: CityScreenState): CityHudHandle {
   const hud = new Container();
+  hud.label = 'city-hud-root';
   const sprout = state.protectionDaysLeft > 0 ? createSproutTag(state.protectionDaysLeft) : null;
   const statusBadge = createStatusBadgeForHud(state);
   const statusWidth = statusBadge ? Math.ceil(statusBadge.width) : 0;
@@ -388,17 +437,19 @@ function createCityHud(metrics: UiLayoutMetrics, state: CityScreenState): Contai
 
   populateCityNamePlate(hud, layout, state, { sprout, statusBadge, statusWidth });
 
+  const row2BaseX = layout.leftX + 44;
   const row2Y = Math.max(
     layout.topY + 54,
     metrics.capsuleBottom > 0 ? metrics.capsuleBottom + 8 : 0,
   );
   const moneyPill = createMoneyPill(resolveDisplayMoney(state));
-  moneyPill.label = 'city-money-pill';
-  moneyPill.position.set(layout.leftX + 44, row2Y);
-  hud.addChild(moneyPill);
+  moneyPill.view.label = 'city-money-pill';
+  moneyPill.view.position.set(row2BaseX, row2Y);
+  hud.addChild(moneyPill.view);
 
   const regionPill = createFeaturePill(state.city.regionName);
-  regionPill.position.set(layout.leftX + 44 + moneyPill.width + space.s, row2Y);
+  regionPill.label = 'city-region-pill';
+  regionPill.position.set(row2BaseX + moneyPill.view.width + space.s, row2Y);
   hud.addChild(regionPill);
 
   const connectionStatus = resolveConnectionStatus(state);
@@ -408,7 +459,15 @@ function createCityHud(metrics: UiLayoutMetrics, state: CityScreenState): Contai
   }
 
   hud.addChild(createCityBottomDock(metrics, connectionStatus));
-  return hud;
+
+  return {
+    view: hud,
+    structureKey: buildCityHudStructureKey(state),
+    updateMoney(moneyFen) {
+      moneyPill.update(moneyFen);
+      regionPill.x = row2BaseX + moneyPill.view.width + space.s;
+    },
+  };
 }
 
 /** 创建最小 1 级空城画面：可拖拽平移 256×256 等距地形，顶部避让安全区与胶囊展示城市信息。 */
@@ -449,16 +508,24 @@ export function createCityScreen(
   }
 
   const hudLayer = new Container();
-  hudLayer.addChild(createCityHud(metrics, state));
+  hudLayer.label = 'city-hud-layer';
+  let currentHud = createCityHud(metrics, state);
+  hudLayer.addChild(currentHud.view);
   view.addChild(hudLayer);
 
   return {
     view,
     updateHud(next) {
+      const nextKey = buildCityHudStructureKey(next);
+      if (nextKey === currentHud.structureKey) {
+        currentHud.updateMoney(resolveDisplayMoney(next));
+        return;
+      }
       for (const child of hudLayer.removeChildren()) {
         child.destroy({ children: true });
       }
-      hudLayer.addChild(createCityHud(metrics, next));
+      currentHud = createCityHud(metrics, next);
+      hudLayer.addChild(currentHud.view);
     },
     destroy() {
       detachPan();
