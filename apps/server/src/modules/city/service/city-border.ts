@@ -71,6 +71,23 @@ function emptySide(): BorderPortSideDoc {
   return { head: 'none', state: 'none', matched: false };
 }
 
+/** 构造尚未落库的初始空 border_pair 文档（version = 0）。 */
+export function createEmptyBorderPairDoc(
+  parsed: ParsedPairSides,
+  city: CityDoc,
+  neighborCityId: string | null,
+): BorderPairDoc {
+  return {
+    id: `${parsed.slotA}_${parsed.slotB}`,
+    slot_a: parsed.slotA,
+    slot_b: parsed.slotB,
+    city_a: parsed.ourSide === 'a' ? city.id : neighborCityId,
+    city_b: parsed.ourSide === 'b' ? city.id : neighborCityId,
+    version: 0,
+    ports: {},
+  };
+}
+
 function clonePairWithBase(
   existing: BorderPairDoc | null,
   parsed: ParsedPairSides,
@@ -80,15 +97,7 @@ function clonePairWithBase(
   if (existing) {
     return structuredClone(existing);
   }
-  return {
-    id: `${parsed.slotA}_${parsed.slotB}`,
-    slot_a: parsed.slotA,
-    slot_b: parsed.slotB,
-    city_a: parsed.ourSide === 'a' ? city.id : (neighborCity?.id ?? null),
-    city_b: parsed.ourSide === 'b' ? city.id : (neighborCity?.id ?? null),
-    version: 0,
-    ports: {},
-  };
+  return createEmptyBorderPairDoc(parsed, city, neighborCity?.id ?? null);
 }
 
 function resolveNeighborEdge(

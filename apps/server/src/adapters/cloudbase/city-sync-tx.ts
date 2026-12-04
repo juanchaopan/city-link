@@ -185,6 +185,28 @@ export async function applyBorderPairMutationInCloudbase(
   }
 }
 
+async function writeCancelledPairInTx(
+  tx: CloudbaseTransaction,
+  input: CancelBorderConstructionTxInput,
+): Promise<boolean> {
+  const existing = await getDocOrNull<StoredDoc<BorderPairDoc>>(
+    tx.collection('border_pair').doc(input.pairId),
+  );
+  if (input.nextPair === null) {
+    return existing === null;
+  }
+  if ((existing?.version ?? 0) !== input.expectedVersion) {
+    return false;
+  }
+  if (input.expectedVersion === 0) {
+    await tx.collection('border_pair').add({ data: toStoredDoc(input.nextPair) });
+  } else {
+    const { id: pairId, ...pairBody } = input.nextPair;
+    await tx.collection('border_pair').doc(pairId).set({ data: pairBody });
+  }
+  return true;
+}
+
 /** 云数据库单事务写入 cancelled_construction + 本城 ports_version+1 + 清单项改 cancelled。 */
 export async function cancelBorderConstructionInCloudbase(
   db: CloudbaseDatabase,
@@ -198,17 +220,8 @@ export async function cancelBorderConstructionInCloudbase(
       if (actorCity?.status !== 'active' || actorCity.sync_seq !== input.expectedSyncSeq) {
         return { status: 'stale' } as const;
       }
-      const existing = await getDocOrNull<StoredDoc<BorderPairDoc>>(
-        tx.collection('border_pair').doc(input.pairId),
-      );
-      if (input.nextPair === null) {
-        if (existing !== null) return { status: 'version_conflict' } as const;
-      } else {
-        if (existing?.version !== input.expectedVersion) {
-          return { status: 'version_conflict' } as const;
-        }
-        const { id: pairId, ...pairBody } = input.nextPair;
-        await tx.collection('border_pair').doc(pairId).set({ data: pairBody });
+      if (!(await writeCancelledPairInTx(tx, input))) {
+        return { status: 'version_conflict' } as const;
       }
       await tx
         .collection('city_inbox')

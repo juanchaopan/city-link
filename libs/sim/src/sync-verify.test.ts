@@ -742,7 +742,7 @@ describe('verifyBaselineRebuild', () => {
     }
   });
 
-  it('支持 adSpeedups、trustActiveObjectsFromVerifiedSave 及 buildBaselineChangesFromSave', () => {
+  it('支持 adSpeedups、targetCreditsApplied 及 buildBaselineChangesFromSave，且未完工 active 设施强制降级为 constructing', () => {
     const save = createInitialCitySave({ money: 1_500_000, creditsApplied: 1 });
     save.zonePatches = makeRectZonePatches({
       x: 10,
@@ -775,9 +775,10 @@ describe('verifyBaselineRebuild', () => {
     ];
     const fullChanges = buildBaselineChangesFromSave(save);
     const expectedHash = 'e'.repeat(64);
-    const serverNow = BASE_TIME + 60_000; // 正常未完工，但来自已验存档或有广告加速
+    const serverNow = BASE_TIME + 60_000; // 医院 180 秒工期未满
 
-    const resTrusted = verifyBaselineRebuild({
+    // 无广告加速时，即使云存档里写了 active 也必须降级为 constructing 并记 PREMATURE_COMPLETION
+    const resPremature = verifyBaselineRebuild({
       rebuild: { saveHash: expectedHash, fullChanges, creditsApplied: 1 },
       expectedSaveHash: expectedHash,
       saveMoney: save.header.money,
@@ -788,13 +789,14 @@ describe('verifyBaselineRebuild', () => {
       unappliedCredits: [],
       nextSyncSeq: 5,
       serverNow,
-      trustActiveObjectsFromVerifiedSave: true,
     });
-    expect(resTrusted.ok).toBe(true);
-    if (resTrusted.ok) {
-      expect(resTrusted.verifiedState.objects[0]?.status).toBe('active');
+    expect(resPremature.ok).toBe(true);
+    if (resPremature.ok) {
+      expect(resPremature.verifiedState.objects[0]?.status).toBe('constructing');
+      expect(resPremature.audit.reasons).toContain('PREMATURE_COMPLETION');
     }
 
+    // 存在已核广告加速或真实已满工期时保留 active；同时验证 targetCreditsApplied 仅核销上限内入账
     const resWithAd = verifyBaselineRebuild({
       rebuild: { saveHash: expectedHash, fullChanges, creditsApplied: 1 },
       expectedSaveHash: expectedHash,
@@ -803,7 +805,27 @@ describe('verifyBaselineRebuild', () => {
         level: 1,
         budgetByService: { police: 'normal', fire: 'normal', hospital: 'normal', school: 'normal' },
       },
-      unappliedCredits: [],
+      unappliedCredits: [
+        {
+          id: 'toll:2',
+          seq: 2,
+          source: 'toll',
+          sourceId: 't2',
+          amount: 50_000,
+          gameDate: 1,
+          createdAt: BASE_TIME,
+        },
+        {
+          id: 'toll:3',
+          seq: 3,
+          source: 'toll',
+          sourceId: 't3',
+          amount: 100_000,
+          gameDate: 1,
+          createdAt: BASE_TIME + 10_000,
+        },
+      ],
+      targetCreditsApplied: 2,
       nextSyncSeq: 5,
       serverNow,
       adSpeedups: { 600: 1_800 },
@@ -811,6 +833,9 @@ describe('verifyBaselineRebuild', () => {
     expect(resWithAd.ok).toBe(true);
     if (resWithAd.ok) {
       expect(resWithAd.verifiedState.objects[0]?.status).toBe('active');
+      expect(resWithAd.unappliedCreditsTotal).toBe(50_000);
+      expect(resWithAd.expectedMoneyAfterCredits).toBe(save.header.money + 50_000);
+      expect(resWithAd.creditsApplied).toBe(2);
     }
   });
 });
@@ -2261,5 +2286,225 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
     expect(Number.isFinite(res.nextVerifiedState.totals.hourlyMaintenanceFloor)).toBe(true);
     expect(res.minExpense).toBe(0);
     expect(res.nextVerifiedState.totals.hourlyMaintenanceFloor).toBe(0);
+  });
+
+  it('constructionsUpsert 道路工期夹紧至 startedAt（10 秒撤销窗内全退、过窗为 0），设施 finishAt 夹紧上界且只减不增', () => {
+    const roadCost = 5 * BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.buildCost;
+    const policeCost = BALANCE_CONFIG_V1.money.publicServices.policeStation.buildCost;
+    const policeDurMs = BALANCE_CONFIG_V1.time.constructionSec.policeStation * 1_000;
+    const vacateMs = BALANCE_CONFIG_V1.time.constructionSec.expropriateOrDisconnectVacate * 1_000;
+    const startNow = BASE_TIME + 10_000;
+
+    // 1. 道路上报超大 finishAt -> 夹紧到 startedAt；警局上报超大 finishAt -> 夹紧到 max(30s, 120s) = 120s
+    const resInsert = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta(),
+      request: makeSyncRequest({
+        moneyDelta: -(roadCost * 2 + policeCost * 2),
+        expenseReported: roadCost * 2 + policeCost * 2,
+        changes: {
+          ...emptyChanges(),
+          roadsUpsert: [
+            { id: 910, grade: 'two_lane', elevated: false, tiles: [1, 2, 3, 4, 5], length: 5 },
+            { id: 911, grade: 'two_lane', elevated: false, tiles: [6, 7, 8, 9, 10], length: 5 },
+          ],
+          objectsUpsert: [
+            makeFacility({
+              id: 920,
+              kind: 'public_service',
+              subtype: 'policeStation',
+              status: 'constructing',
+              startedAt: startNow,
+              finishAt: startNow + policeDurMs,
+            }),
+            makeFacility({
+              id: 921,
+              kind: 'public_service',
+              subtype: 'policeStation',
+              status: 'constructing',
+              startedAt: startNow,
+              finishAt: startNow + vacateMs,
+            }),
+          ],
+          constructionsUpsert: [
+            {
+              id: 1910,
+              objectId: 910,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: roadCost,
+              startedAt: startNow,
+              finishAt: startNow + 86_400_000, // 企图伪造超大工期
+              undoUntil: startNow + 10_000,
+            },
+            {
+              id: 1911,
+              objectId: 911,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: roadCost,
+              startedAt: startNow,
+              finishAt: startNow + 86_400_000,
+              undoUntil: startNow + 10_000,
+            },
+            {
+              id: 1920,
+              objectId: 920,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: policeCost,
+              startedAt: startNow,
+              finishAt: startNow + policeDurMs,
+              undoUntil: startNow + 10_000,
+            },
+            {
+              id: 1921,
+              objectId: 921,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: policeCost,
+              startedAt: startNow,
+              finishAt: startNow + 86_400_000, // 超过搬空上限 120s
+              undoUntil: startNow + 10_000,
+            },
+          ],
+        },
+      }),
+      serverNow: startNow,
+      newlyAppliedCredits: [],
+    });
+
+    expect(resInsert.audit.reasons).toContain('FINISH_AT_CLAMPED');
+    expect(resInsert.nextVerifiedState.constructions.find((c) => c.id === 1910)?.finishAt).toBe(
+      startNow,
+    );
+    expect(resInsert.nextVerifiedState.constructions.find((c) => c.id === 1911)?.finishAt).toBe(
+      startNow,
+    );
+    expect(resInsert.nextVerifiedState.constructions.find((c) => c.id === 1920)?.finishAt).toBe(
+      startNow + policeDurMs,
+    );
+    expect(resInsert.nextVerifiedState.constructions.find((c) => c.id === 1921)?.finishAt).toBe(
+      startNow + vacateMs,
+    );
+
+    // 2. 道路 1910 在 10 秒撤销窗内（+5s）取消：允许全额退款（净支出 = 剩余道路 5 秒维护费 - roadCost）
+    const undoNow = startNow + 5_000;
+    const roadUndoMaint = Math.floor(
+      (Math.floor((5 * BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.dailyMaintenance) / 24) *
+        Math.floor(5_000 / BALANCE_CONFIG_V1.time.calendar.secPerGameHour)) /
+        1_000,
+    );
+    const resRoadUndo = verifySyncBatch({
+      verifiedState: resInsert.nextVerifiedState,
+      cityMeta: makeCityMeta({ lastSyncAt: startNow }),
+      request: makeSyncRequest({
+        syncSeq: 1,
+        moneyDelta: roadCost - roadUndoMaint,
+        expenseReported: 0,
+        changes: {
+          ...emptyChanges(),
+          constructionsCancel: {
+            cancelledIds: [1910],
+            clientCancelledBorderConstructionIds: [],
+          },
+        },
+      }),
+      serverNow: undoNow,
+      newlyAppliedCredits: [],
+    });
+    expect(resRoadUndo.minExpense).toBe(roadUndoMaint - roadCost);
+    expect(resRoadUndo.adjustDelta).toBe(0);
+
+    // 3. 道路 1911 超过 10 秒撤销窗（+20s）取消：退款恒为 0；同时在建警局 1920（30s 工期，剩 10s）试图通过 constructionsUpsert 延长 finishAt 至 +120s
+    const extendNow = startNow + 20_000;
+    const resExtendAndLateRoad = verifySyncBatch({
+      verifiedState: resRoadUndo.nextVerifiedState,
+      cityMeta: makeCityMeta({ lastSyncAt: undoNow }),
+      request: makeSyncRequest({
+        syncSeq: 2,
+        moneyDelta: roadCost, // 企图退掉超时道路费
+        expenseReported: 0,
+        changes: {
+          ...emptyChanges(),
+          constructionsUpsert: [
+            {
+              id: 1920,
+              objectId: 920,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: policeCost,
+              startedAt: startNow,
+              finishAt: startNow + vacateMs, // 企图将 30s 延长到 120s 套取更高退款比例
+              undoUntil: startNow + 10_000,
+            },
+          ],
+          constructionsCancel: {
+            cancelledIds: [1911],
+            clientCancelledBorderConstructionIds: [],
+          },
+        },
+      }),
+      serverNow: extendNow,
+      newlyAppliedCredits: [],
+    });
+    // 超时道路退款为 0，虚报的 roadCost 退款被全额负向纠偏
+    expect(resExtendAndLateRoad.minExpense).toBeGreaterThanOrEqual(0);
+    expect(resExtendAndLateRoad.adjustDelta).toBeLessThanOrEqual(-roadCost);
+    // 警局 1920 的 finishAt 严格保持原 startNow + 30s，拒绝延长
+    expect(
+      resExtendAndLateRoad.nextVerifiedState.constructions.find((c) => c.id === 1920)?.finishAt,
+    ).toBe(startNow + policeDurMs);
+    expect(resExtendAndLateRoad.audit.reasons).toContain('FINISH_AT_CLAMPED');
+
+    // 4. 在 +24s（真实剩余 6s / 30s = 20%）取消警局 1920：仅退 20% = 120_000，而非延长后的 80%
+    const cancelFacNow = startNow + 24_000;
+    const expectedRefund = Math.floor((policeCost * 6_000) / policeDurMs);
+    const resCancelFac = verifySyncBatch({
+      verifiedState: resExtendAndLateRoad.nextVerifiedState,
+      cityMeta: makeCityMeta({ lastSyncAt: extendNow }),
+      request: makeSyncRequest({
+        syncSeq: 3,
+        moneyDelta: expectedRefund,
+        expenseReported: 0,
+        changes: {
+          ...emptyChanges(),
+          constructionsCancel: {
+            cancelledIds: [1920],
+            clientCancelledBorderConstructionIds: [],
+          },
+        },
+      }),
+      serverNow: cancelFacNow,
+      newlyAppliedCredits: [],
+    });
+    expect(resCancelFac.minExpense).toBeLessThanOrEqual(-expectedRefund + 100);
+    expect(resCancelFac.expectedMaxMoneyDelta).toBeLessThanOrEqual(expectedRefund);
+    // 若客户端企图按延长后的 80% 申请退款，必然被截断
+    const resCheatCancelFac = verifySyncBatch({
+      verifiedState: resExtendAndLateRoad.nextVerifiedState,
+      cityMeta: makeCityMeta({ lastSyncAt: extendNow }),
+      request: makeSyncRequest({
+        syncSeq: 3,
+        moneyDelta: Math.floor((policeCost * 96_000) / vacateMs),
+        expenseReported: 0,
+        changes: {
+          ...emptyChanges(),
+          constructionsCancel: {
+            cancelledIds: [1920],
+            clientCancelledBorderConstructionIds: [],
+          },
+        },
+      }),
+      serverNow: cancelFacNow,
+      newlyAppliedCredits: [],
+    });
+    expect(resCheatCancelFac.adjustDelta).toBeLessThan(0);
+    expect(resCheatCancelFac.audit.reasons).toContain('MONEY_DELTA_CAPPED');
   });
 });

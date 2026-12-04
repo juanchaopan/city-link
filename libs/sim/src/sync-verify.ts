@@ -193,14 +193,14 @@ export interface VerifyBaselineRebuildInput {
   saveMoney: number;
   cityMeta: Pick<CityMetaForVerify, 'level' | 'budgetByService'>;
   unappliedCredits: readonly PendingCredit[];
+  /** 客户端已计入的入账进度上限（由服务端夹紧到 inbox.credit_seq）；传入时仅核销此上限内的入账并将 creditsApplied 精确对齐到此值。 */
+  targetCreditsApplied?: number;
   nextSyncSeq: number;
   serverNow: number;
   existingPorts?: readonly VerifiedPort[];
   existingSaleCaps?: VerifiedSaleCaps;
   /** 服务端已执行广告记录的工程加速秒数映射（constructionId -> speedupSec）。 */
   adSpeedups?: Readonly<Record<number, number>>;
-  /** 当服务端已亲自校验云存档 sha256 === save_hash 并解码时为 true，保留存档内已核实 active 状态。 */
-  trustActiveObjectsFromVerifiedSave?: boolean;
   config?: BalanceConfig;
 }
 
@@ -473,6 +473,9 @@ function computeCancelRefund(
   if (serverCancelledIds?.has(prev.id)) {
     return prev.paid;
   }
+  if (prev.finishAt <= prev.startedAt) {
+    return serverNow <= prev.undoUntil ? prev.paid : 0;
+  }
   if (serverNow >= prev.finishAt) {
     return 0;
   }
@@ -480,9 +483,6 @@ function computeCancelRefund(
     return prev.paid;
   }
   const totalMs = prev.finishAt - prev.startedAt;
-  if (totalMs <= 0) {
-    return 0;
-  }
   const remainingMs = prev.finishAt - serverNow;
   return mulDivFloor(prev.paid, Math.min(remainingMs, totalMs), totalMs);
 }
@@ -648,7 +648,6 @@ interface FacilityApplyParams {
   windowStart: number;
   serverNow: number;
   objectSpeedupSec: Map<number, number>;
-  trustActiveObjectsFromVerifiedSave: boolean;
   config: BalanceConfig;
 }
 
@@ -748,7 +747,6 @@ function resolveFacilityCompletion(
     raw: SyncFacilityObject;
     prev: SyncFacilityObject | undefined;
     mutation: Exclude<FacilityMutationKind, 'rejected'>;
-    trustActive: boolean;
     startedAt: number;
     minFinishAt: number;
     serverNow: number;
@@ -761,7 +759,7 @@ function resolveFacilityCompletion(
     clips.add('FINISH_AT_CLAMPED');
   }
   const prevOperational = params.prev !== undefined && isObjectOperational(params.prev.status);
-  if (params.trustActive || (params.mutation === 'unchanged' && prevOperational)) {
+  if (params.mutation === 'unchanged' && prevOperational) {
     return { status: params.raw.status, level: params.raw.level, finishAt };
   }
   if (params.minFinishAt > params.serverNow) {
@@ -835,7 +833,6 @@ interface SingleFacilityVerifyParams {
   windowStart: number;
   serverNow: number;
   objectSpeedupSec: Map<number, number>;
-  trustActiveObjectsFromVerifiedSave: boolean;
   config: BalanceConfig;
 }
 
@@ -895,7 +892,6 @@ function verifySingleFacility(
       raw,
       prev,
       mutation,
-      trustActive: params.trustActiveObjectsFromVerifiedSave,
       startedAt,
       minFinishAt,
       serverNow: params.serverNow,
@@ -959,6 +955,18 @@ interface ConstructionsUpsertContext {
   config: BalanceConfig;
 }
 
+function resolveConstructionDurationMs(
+  item: Pick<SyncConstruction, 'objectId' | 'kind' | 'toLevel'>,
+  ctx: ConstructionsUpsertContext,
+): number {
+  if (item.kind === 'demolish') return 0;
+  const obj = ctx.objectsMap.get(item.objectId);
+  if (!obj) return 0;
+  const targetObj =
+    item.kind === 'upgrade' && item.toLevel > 0 ? { ...obj, level: item.toLevel } : obj;
+  return getFacilityConstructionSec(targetObj, ctx.config) * MS_PER_SEC;
+}
+
 function clampConstructionFinishAt(
   item: Pick<SyncConstruction, 'id' | 'objectId' | 'kind' | 'toLevel'>,
   startedAt: number,
@@ -966,21 +974,23 @@ function clampConstructionFinishAt(
   ctx: ConstructionsUpsertContext,
   clips: ClipCollector,
 ): number {
-  const obj = ctx.objectsMap.get(item.objectId);
-  const targetObj =
-    obj && item.kind === 'upgrade' && item.toLevel > 0 ? { ...obj, level: item.toLevel } : obj;
-  const durationMs =
-    item.kind === 'demolish' || !targetObj
-      ? 0
-      : getFacilityConstructionSec(targetObj, ctx.config) * MS_PER_SEC;
+  const durationMs = resolveConstructionDurationMs(item, ctx);
+  if (durationMs === 0) {
+    if (reportedFinishAt !== startedAt) {
+      clips.add('FINISH_AT_CLAMPED');
+    }
+    return startedAt;
+  }
   const speedupSec = Object.hasOwn(ctx.adSpeedups, item.id) ? (ctx.adSpeedups[item.id] ?? 0) : 0;
   const speedupMs = speedupSec * MS_PER_SEC;
   const minFinishAt = computeMinFinishAt(startedAt, durationMs, speedupMs);
-  if (reportedFinishAt < minFinishAt) {
+  const vacateMs = ctx.config.time.constructionSec.expropriateOrDisconnectVacate * MS_PER_SEC;
+  const maxFinishAt = startedAt + Math.max(0, Math.max(durationMs, vacateMs) - speedupMs);
+  const clamped = clampInt(reportedFinishAt, minFinishAt, maxFinishAt);
+  if (clamped !== reportedFinishAt) {
     clips.add('FINISH_AT_CLAMPED');
-    return minFinishAt;
   }
-  return reportedFinishAt;
+  return clamped;
 }
 
 function updateExistingConstruction(
@@ -989,8 +999,12 @@ function updateExistingConstruction(
   ctx: ConstructionsUpsertContext,
   clips: ClipCollector,
 ): void {
-  const finishAt = clampConstructionFinishAt(prev, prev.startedAt, raw.finishAt, ctx, clips);
-  ctx.constructionsMap.set(prev.id, { ...prev, finishAt });
+  const clampedFinishAt = clampConstructionFinishAt(prev, prev.startedAt, raw.finishAt, ctx, clips);
+  const nextFinishAt = Math.min(prev.finishAt, clampedFinishAt);
+  if (nextFinishAt !== clampedFinishAt) {
+    clips.add('FINISH_AT_CLAMPED');
+  }
+  ctx.constructionsMap.set(prev.id, { ...prev, finishAt: nextFinishAt });
 }
 
 function hasConstructionTarget(objectId: number, ctx: ConstructionsUpsertContext): boolean {
@@ -1441,7 +1455,6 @@ interface EntityChangesParams {
   serverNow: number;
   adSpeedups: Readonly<Record<number, number>>;
   serverCancelledConstructionIds?: ReadonlySet<number>;
-  trustActiveObjectsFromVerifiedSave: boolean;
   nextSyncSeq: number;
   config: BalanceConfig;
 }
@@ -1528,7 +1541,6 @@ function applyFacilitiesAndConstructions(
       windowStart: params.windowStart,
       serverNow: params.serverNow,
       objectSpeedupSec,
-      trustActiveObjectsFromVerifiedSave: params.trustActiveObjectsFromVerifiedSave,
       config,
     },
     clips,
@@ -1856,7 +1868,6 @@ export function verifySyncBatch(input: VerifySyncBatchInput): VerifySyncBatchRes
       serverNow: input.serverNow,
       adSpeedups: input.adSpeedupsByConstructionId ?? {},
       serverCancelledConstructionIds: input.serverCancelledConstructionIds,
-      trustActiveObjectsFromVerifiedSave: false,
       nextSyncSeq: input.verifiedState.syncSeq + 1,
       config,
     },
@@ -1973,6 +1984,28 @@ export function buildBaselineChangesFromSave(save: CitySaveData): SyncChanges {
   };
 }
 
+function sumBaselineUnappliedCredits(
+  credits: readonly PendingCredit[],
+  saveCreditsApplied: number,
+  targetCreditsApplied?: number,
+): { total: number; nextCreditsApplied: number } {
+  const maxCreditSeq =
+    targetCreditsApplied !== undefined
+      ? Math.max(saveCreditsApplied, targetCreditsApplied)
+      : undefined;
+  let total = 0;
+  let nextCreditsApplied = maxCreditSeq ?? saveCreditsApplied;
+  for (const credit of credits) {
+    if (credit.seq <= saveCreditsApplied) continue;
+    if (maxCreditSeq !== undefined && credit.seq > maxCreditSeq) continue;
+    total += credit.amount;
+    if (credit.seq > nextCreditsApplied) {
+      nextCreditsApplied = credit.seq;
+    }
+  }
+  return { total, nextCreditsApplied };
+}
+
 /**
  * 重建基线全量校验：严格核对 saveHash === expectedSaveHash，
  * 以 saveMoney + 后续未计入 credits 建立资金基线并全量重算 VerifiedCityState 与 totals。
@@ -2010,23 +2043,16 @@ export function verifyBaselineRebuild(
       windowStart: 0,
       serverNow: input.serverNow,
       adSpeedups: input.adSpeedups ?? {},
-      trustActiveObjectsFromVerifiedSave: input.trustActiveObjectsFromVerifiedSave ?? false,
       nextSyncSeq: input.nextSyncSeq,
       config,
     },
     clips,
   );
-
-  let unappliedCreditsTotal = 0;
-  let nextCreditsApplied = input.rebuild.creditsApplied;
-  for (const credit of input.unappliedCredits) {
-    if (credit.seq > input.rebuild.creditsApplied) {
-      unappliedCreditsTotal += credit.amount;
-      if (credit.seq > nextCreditsApplied) {
-        nextCreditsApplied = credit.seq;
-      }
-    }
-  }
+  const { total: unappliedCreditsTotal, nextCreditsApplied } = sumBaselineUnappliedCredits(
+    input.unappliedCredits,
+    input.rebuild.creditsApplied,
+    input.targetCreditsApplied,
+  );
 
   return {
     ok: true,

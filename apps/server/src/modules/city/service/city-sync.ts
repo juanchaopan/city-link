@@ -242,7 +242,6 @@ async function tryBuildTrustedSaveBaseline(
 ): Promise<{
   fullChanges: SyncChanges;
   trustedCreditsApplied: number;
-  trustActiveObjectsFromVerifiedSave: boolean;
 } | null> {
   if (!city.save_file || !city.save_hash) return null;
   const bytes = await readSaveBytes(storage, city.save_file);
@@ -260,7 +259,6 @@ async function tryBuildTrustedSaveBaseline(
     return {
       fullChanges: buildBaselineChangesFromSave(decoded),
       trustedCreditsApplied: decoded.header.creditsApplied,
-      trustActiveObjectsFromVerifiedSave: true,
     };
   } catch {
     throw new AppError('BAD_REQUEST', '云存档内容损坏，无法重建基线');
@@ -318,6 +316,41 @@ function assertBaselineRebuildPreconditions(
   return { rebuild, expectedSaveHash: city.save_hash };
 }
 
+async function loadBaselineUnappliedCredits(params: {
+  trade: TradeService;
+  city: CityDoc;
+  inbox: CityInboxDoc | null;
+  requestCreditsApplied: number;
+  rebuildCreditsApplied: number;
+  trustedCreditsApplied?: number;
+}): Promise<{
+  saveCreditsApplied: number;
+  targetClientCreditsApplied: number;
+  unappliedCredits: PendingCredit[];
+}> {
+  const {
+    trade,
+    city,
+    inbox,
+    requestCreditsApplied,
+    rebuildCreditsApplied,
+    trustedCreditsApplied,
+  } = params;
+  const saveCreditsApplied = resolveRebuildCreditsApplied(
+    city,
+    inbox,
+    rebuildCreditsApplied,
+    trustedCreditsApplied,
+  );
+  const rawTarget = Math.max(saveCreditsApplied, requestCreditsApplied);
+  const targetClientCreditsApplied = inbox ? Math.min(rawTarget, inbox.credit_seq) : rawTarget;
+  const unappliedCredits =
+    targetClientCreditsApplied > saveCreditsApplied
+      ? await listCreditsAfterSeq(trade, city.id, saveCreditsApplied, targetClientCreditsApplied)
+      : [];
+  return { saveCreditsApplied, targetClientCreditsApplied, unappliedCredits };
+}
+
 async function computeBaselineRebuildBatch(params: {
   deps: SyncCityDeps;
   city: CityDoc;
@@ -332,31 +365,32 @@ async function computeBaselineRebuildBatch(params: {
     tryBuildTrustedSaveBaseline(deps.verifiedStorage, city, rebuild.fullChanges),
     deps.trade.getConstructionAdSpeedups(city.id),
   ]);
-  const clampedCreditsApplied = resolveRebuildCreditsApplied(
-    city,
-    inbox,
-    rebuild.creditsApplied,
-    trustedBaseline?.trustedCreditsApplied,
-  );
-  const unappliedCredits = await listCreditsAfterSeq(deps.trade, city.id, clampedCreditsApplied);
+  const { saveCreditsApplied, targetClientCreditsApplied, unappliedCredits } =
+    await loadBaselineUnappliedCredits({
+      trade: deps.trade,
+      city,
+      inbox,
+      requestCreditsApplied: request.creditsApplied,
+      rebuildCreditsApplied: rebuild.creditsApplied,
+      trustedCreditsApplied: trustedBaseline?.trustedCreditsApplied,
+    });
 
   const rebuildRes = verifyBaselineRebuild({
     rebuild: {
       saveHash: rebuild.saveHash,
       fullChanges: trustedBaseline ? trustedBaseline.fullChanges : rebuild.fullChanges,
-      creditsApplied: clampedCreditsApplied,
+      creditsApplied: saveCreditsApplied,
     },
     expectedSaveHash,
     saveMoney: city.save_money ?? 0,
     cityMeta: { level: city.level, budgetByService: city.budget_by_service },
     unappliedCredits,
+    targetCreditsApplied: targetClientCreditsApplied,
     nextSyncSeq: city.sync_seq + 1,
     serverNow,
     existingPorts: prevVerified.ports,
     existingSaleCaps: prevVerified.saleCaps,
     adSpeedups,
-    trustActiveObjectsFromVerifiedSave:
-      trustedBaseline?.trustActiveObjectsFromVerifiedSave ?? false,
   });
   if (!rebuildRes.ok) {
     throw new AppError('BAD_REQUEST', rebuildRes.reason);

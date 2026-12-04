@@ -495,7 +495,7 @@ function selectBaselineFullChanges(
       taxReportedByClass: ZERO_TAX,
       expenseReported: 0,
       xpDelta: 0,
-      creditsApplied: save.header.creditsApplied,
+      creditsApplied: rt.creditsApplied,
       changes: createEmptySyncChanges(),
       summaryReport: EMPTY_SUMMARY,
       baselineRebuild: {
@@ -525,7 +525,7 @@ function enqueueBaselineRebuildBatch(
     taxReportedByClass: ZERO_TAX,
     expenseReported: 0,
     xpDelta: 0,
-    creditsApplied: saveCreditsApplied,
+    creditsApplied: rt.creditsApplied,
     changes: createEmptySyncChanges(),
     summaryReport: EMPTY_SUMMARY,
     baselineRebuild: {

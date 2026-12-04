@@ -21,9 +21,11 @@ import {
   buildBorderPairMutationTx,
   buildCancelledConstructionPair,
   buildCompleteFrozenPortTx,
+  createEmptyBorderPairDoc,
   evaluateImmediateOpCheck,
   getSideDoc,
   isImmediateOpAlreadyApplied,
+  parsePairSides,
 } from './city-border';
 
 const MAX_BORDER_TX_RETRIES = 4;
@@ -96,17 +98,54 @@ export async function loadVerifiedStateOrEmpty(
   return decodeVerifiedState(bytes);
 }
 
+async function resolveSlotDoc(
+  deps: PostCommitDeps,
+  slotId: string,
+  prefetched?: SlotDoc | null,
+  cache?: Map<string, SlotDoc | null>,
+): Promise<SlotDoc | null> {
+  if (prefetched !== undefined) return prefetched;
+  if (cache?.has(slotId)) return cache.get(slotId) ?? null;
+  const slot = (await deps.world.getSlotContext(slotId))?.slot ?? null;
+  cache?.set(slotId, slot);
+  return slot;
+}
+
+async function resolveInitialCancelPair(params: {
+  deps: PostCommitDeps;
+  city: CityDoc;
+  op: LastBatchImmediateOpRecord;
+  ourSlot?: SlotDoc | null;
+  neighborSlotCache?: Map<string, SlotDoc | null>;
+}): Promise<BorderPairDoc | null> {
+  const { deps, city, op, ourSlot, neighborSlotCache } = params;
+  if (op.constructionId == null) return null;
+  const parsed = parsePairSides(op.pairId, city.slot_id);
+  if (!parsed) return null;
+  const [resolvedOurSlot, neighborSlot] = await Promise.all([
+    resolveSlotDoc(deps, city.slot_id, ourSlot, neighborSlotCache),
+    resolveSlotDoc(deps, parsed.neighborSlotId, undefined, neighborSlotCache),
+  ]);
+  if (!resolvedOurSlot || !neighborSlot) return null;
+  const initialPair = createEmptyBorderPairDoc(parsed, city, neighborSlot.city_id);
+  return buildCancelledConstructionPair(initialPair, { ...op, side: parsed.ourSide });
+}
+
 async function writeCancelledConstructionWithRetry(params: {
   deps: PostCommitDeps;
   city: CityDoc;
   expectedSyncSeq: number;
   op: LastBatchImmediateOpRecord;
   reasonCode: ImmediateOpReasonCode;
+  ourSlot?: SlotDoc | null;
+  neighborSlotCache?: Map<string, SlotDoc | null>;
 }): Promise<'committed' | 'stale' | 'exhausted'> {
-  const { deps, city, expectedSyncSeq, op, reasonCode } = params;
+  const { deps, city, expectedSyncSeq, op, reasonCode, ourSlot, neighborSlotCache } = params;
   for (let attempt = 0; attempt < MAX_BORDER_TX_RETRIES; attempt += 1) {
     const freshPair = await deps.repository.findBorderPairById(op.pairId);
-    const nextPair = freshPair ? buildCancelledConstructionPair(freshPair, op) : null;
+    const nextPair = freshPair
+      ? buildCancelledConstructionPair(freshPair, op)
+      : await resolveInitialCancelPair({ deps, city, op, ourSlot, neighborSlotCache });
     const txRes = await deps.repository.cancelBorderConstructionTx({
       actorCityId: city.id,
       expectedSyncSeq,
@@ -135,6 +174,8 @@ async function handleImmediateOpCancellation(params: {
   expectedSyncSeq: number;
   op: LastBatchImmediateOpRecord;
   reasonCode: ImmediateOpReasonCode;
+  ourSlot?: SlotDoc | null;
+  neighborSlotCache?: Map<string, SlotDoc | null>;
 }): Promise<ImmediateOpAttemptOutcome> {
   const cancelRes = await writeCancelledConstructionWithRetry(params);
   if (cancelRes === 'stale') {
@@ -154,6 +195,17 @@ async function handleImmediateOpCancellation(params: {
     op: { ...params.op, status: 'cancelled', reasonCode: params.reasonCode },
     stale: false,
   };
+}
+
+function resolveImmediateOpCancelReason(
+  op: LastBatchImmediateOpRecord,
+  evalRes: Awaited<ReturnType<typeof evaluateImmediateOpCheck>>,
+): ImmediateOpReasonCode | null {
+  if (!evalRes.parsed) return 'CELL_UNBUILDABLE';
+  if (evalRes.reasonCode && (op.type === 'build_border' || op.type === 'connect_border')) {
+    return evalRes.reasonCode;
+  }
+  return null;
 }
 
 async function attemptSingleImmediateOp(params: {
@@ -183,22 +235,16 @@ async function attemptSingleImmediateOp(params: {
     ourSlot,
     neighborSlotCache,
   });
-  if (!evalRes.parsed) {
+  const cancelReason = resolveImmediateOpCancelReason(op, evalRes);
+  if (cancelReason || !evalRes.parsed) {
     return handleImmediateOpCancellation({
       deps,
       city,
       expectedSyncSeq,
       op,
-      reasonCode: 'CELL_UNBUILDABLE',
-    });
-  }
-  if (evalRes.reasonCode && (op.type === 'build_border' || op.type === 'connect_border')) {
-    return handleImmediateOpCancellation({
-      deps,
-      city,
-      expectedSyncSeq,
-      op,
-      reasonCode: evalRes.reasonCode,
+      reasonCode: cancelReason ?? 'CELL_UNBUILDABLE',
+      ourSlot,
+      neighborSlotCache,
     });
   }
   const freshCity = (await deps.repository.findCityById(city.id)) ?? city;

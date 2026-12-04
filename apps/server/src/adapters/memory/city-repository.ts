@@ -198,7 +198,7 @@ function cancelBorderConstructionInMemory(
   if (input.nextPair === null) {
     if (existing !== undefined) return { status: 'version_conflict' };
   } else {
-    if (existing?.version !== input.expectedVersion) return { status: 'version_conflict' };
+    if ((existing?.version ?? 0) !== input.expectedVersion) return { status: 'version_conflict' };
     db.borderPairs.set(input.pairId, cloneRecord(input.nextPair));
   }
   const actorInbox = db.cityInboxes.get(input.actorCityId);

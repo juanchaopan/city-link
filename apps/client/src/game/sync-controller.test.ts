@@ -265,6 +265,7 @@ describe('SyncController 城市同步主控器', () => {
     expect(controller.getStatus().syncSeq).toBe(6);
 
     const callArg = syncCity.mock.calls[0]?.[0];
+    expect(callArg?.creditsApplied).toBe(3);
     expect(callArg?.baselineRebuild?.saveHash).toBe(encoded.saveHash);
     expect(callArg?.baselineRebuild?.creditsApplied).toBe(2);
     expect(callArg?.baselineRebuild?.fullChanges.zonePatches).toHaveLength(1);
@@ -831,5 +832,130 @@ describe('SyncController 城市同步主控器', () => {
     expect(syncCity).not.toHaveBeenCalled();
     expect(controller.getStatus().connectionStatus).toBe('online');
     controller.dispose();
+  });
+
+  it('端到端（SyncController + MemoryServer）：baselineRebuild 预拉 seq=2 期间并发写入 seq=3 不丢钱且下次同步双端精准对齐 3_650_000', async () => {
+    let nowMs = 1_700_000_000_000;
+    const openid = 'openid-e2e-rb-concurrent-credit';
+    const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
+    const baseClient = createGameClient({
+      callGame: (req) => server.call(req, openid),
+      downloadTerrain: async (fileId) => {
+        const bytes = await server.readTerrainFile(fileId);
+        if (!bytes) throw new Error(`missing terrain ${fileId}`);
+        return bytes;
+      },
+      evictTerrainCache: () => undefined,
+    });
+    const cloudStorage: SaveCloudStorage = {
+      uploadCloudFile: (cloudPath, bytes) => server.uploadCloudFile(cloudPath, bytes),
+      downloadCloudFile: async (fileIdOrPath) => {
+        const bytes = await server.downloadCloudFile(fileIdOrPath);
+        if (!bytes) throw new Error(`missing cloud file ${fileIdOrPath}`);
+        return bytes;
+      },
+    };
+
+    // 1. 开新城并上传 creditsApplied=1, saveMoney=3_500_000 的云存档
+    const flow = createStartFlow({
+      client: baseClient,
+      storage: createTestKv(),
+      binaryStorage: createTestBinary(),
+      cloudStorage,
+      now: () => nowMs,
+      scheduleTimeout: () => 1,
+      cancelTimeout: () => undefined,
+    });
+    await flow.start();
+    await flow.agree();
+    flow.confirmSlot();
+    flow.setInputText('并发对齐城');
+    await flow.submitName();
+
+    const cityState = flow.store.get();
+    if (cityState.screen !== 'city') throw new Error('expected city screen');
+    const cityId = cityState.city.cityId;
+    const sessionId = cityState.sessionId;
+    const firstSync = flow.getSyncController();
+    if (!firstSync) throw new Error('expected sync controller');
+    nowMs += 60_000;
+    firstSync.saveManager.markDirty();
+    await firstSync.onHide();
+    const savedCityDoc = server.database.cities.get(cityId);
+    if (!savedCityDoc?.save_file) throw new Error('expected cloud save file');
+    flow.dispose();
+
+    // 2. 服务端写入 seq=2 (+50_000)；包装 syncCity 在 baselineRebuild 送达前并发写入 seq=3 (+100_000)
+    await server.app.trade.grantCredit({
+      cityId,
+      source: 'toll',
+      sourceId: 'e2e-toll-2',
+      amount: 50_000,
+      gameDate: 1,
+      nowMs,
+    });
+    let concurrentCreditInjected = false;
+    const racingClient = {
+      listCredits: (input: Parameters<typeof baseClient.listCredits>[0]) =>
+        baseClient.listCredits(input),
+      async syncCity(input: SyncCityInput) {
+        if (input.baselineRebuild && !concurrentCreditInjected) {
+          concurrentCreditInjected = true;
+          await server.app.trade.grantCredit({
+            cityId,
+            source: 'toll',
+            sourceId: 'e2e-toll-3',
+            amount: 100_000,
+            gameDate: 1,
+            nowMs: nowMs + 1_000,
+          });
+        }
+        return baseClient.syncCity(input);
+      },
+    };
+
+    // 3. 新设备 SyncController 执行 rebuildBaseline：先读到 seq=2，送达时服务端已有 seq=3
+    nowMs += 60_000;
+    const rebuildCtrl = createSyncController({
+      cityId,
+      sessionId,
+      syncSeq: savedCityDoc.sync_seq,
+      saveSeq: 0,
+      saveFile: savedCityDoc.save_file,
+      saveMoney: BALANCE_CONFIG_V1.money.startingMoney,
+      needsBaselineRebuild: true,
+      money: 0,
+      creditsApplied: 0,
+      client: racingClient,
+      kvStorage: createTestKv(),
+      binaryStorage: createTestBinary(),
+      cloudStorage,
+      now: () => nowMs,
+      scheduleTimeout: () => 1,
+      cancelTimeout: () => undefined,
+    });
+
+    expect(await rebuildCtrl.rebuildBaseline()).toBe(true);
+    // 服务端盖章核销到 seq=2 (3_550_000)，并通过 newCredits 将 seq=3 (+100_000) 下发给客户端
+    expect(server.database.cities.get(cityId)).toMatchObject({
+      money: 3_550_000,
+      credits_applied: 2,
+    });
+    // 客户端已平滑累加 seq=3 至 3_650_000 / creditsApplied=3
+    expect(rebuildCtrl.getStatus()).toMatchObject({
+      money: 3_650_000,
+      creditsApplied: 3,
+    });
+    expect(rebuildCtrl.getStatus().displayMoney).toBe(3_550_000);
+    expect(rebuildCtrl.tick(nowMs + 1_200)).toBe(3_650_000);
+
+    // 4. 下一次常规同步上报 creditsApplied=3，服务端核销 seq=3 并精准对齐 3_650_000
+    nowMs += 60_000;
+    await rebuildCtrl.syncNow();
+    expect(server.database.cities.get(cityId)).toMatchObject({
+      money: 3_650_000,
+      credits_applied: 3,
+    });
+    rebuildCtrl.dispose();
   });
 });

@@ -557,6 +557,7 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
           clientSentAt: nowMs + 20_000,
         },
         {
+          creditsApplied: 2,
           baselineRebuild: {
             saveHash: encodedSave.saveHash,
             fullChanges: makeEmptyChanges(),
@@ -881,6 +882,15 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
       status: 'cancelled',
       reasonCode: 'NEIGHBOR_PROTECTED',
     });
+
+    // freshPair === null 时也必须建档落库 cancelled_construction，确保超过 10 秒撤销窗仍可凭服务端记录全额退款
+    const createdPair = mustGet(server.database.borderPairs.get(pairId), 'createdPair');
+    const aSideDoc =
+      createdPair.city_a === a.cityId
+        ? createdPair.ports.highway?.side_a
+        : createdPair.ports.highway?.side_b;
+    expect(createdPair.version).toBe(1);
+    expect(aSideDoc?.cancelled_construction).toBe(811);
   });
 
   it('city_summary 夹紧 unmet_demand 与 through_routes 并从已核设施派生 docks/facilities/reward_attraction，内存适配器拒已结束邻居且保护新主信', async () => {
@@ -1372,7 +1382,7 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
           clientSentAt: nowMs,
         },
         {
-          creditsApplied: 1,
+          creditsApplied: 2,
           baselineRebuild: {
             saveHash: encoded.saveHash,
             fullChanges: makeEmptyChanges(),
@@ -1677,5 +1687,209 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
     expect(Object.hasOwn(unmetDemand, '__proto__')).toBe(false);
     expect(Object.hasOwn(unmetDemand, 'prototype')).toBe(false);
     expect(Object.hasOwn(unmetDemand, 'consumerGood')).toBe(true);
+  });
+
+  it('baselineRebuild 期间并发写入新入账 seq=3：服务端仅核销至客户端上报的 seq=2，通过 newCredits 下发 seq=3 且下次同步精准闭环', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
+    const openid = 'openid-rb-concurrent-credit';
+    const a = await setupCity(server, openid, '并发入账城');
+
+    const saveData = createInitialCitySave({
+      saveSeq: 1,
+      money: BALANCE_CONFIG_V1.money.startingMoney,
+      creditsApplied: 1,
+      simTime: 0,
+    });
+    const encodedSave = encodeCitySave(saveData);
+    const cloudSaveFile = `cloud://env-prod/saves/${a.cityId}/full.ctsv.gz`;
+    server.database.verifiedFiles.set(cloudSaveFile, encodedSave.bytes);
+
+    nowMs += 60_000;
+    const initRes = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'batch-rb-cc-init',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          saveHeader: {
+            saveSeq: 1,
+            saveFile: cloudSaveFile,
+            saveHash: encodedSave.saveHash,
+            saveMoney: BALANCE_CONFIG_V1.money.startingMoney,
+            creditsApplied: 1,
+            schemaVersion: 1,
+            configVersion: CONFIG_VERSION,
+          },
+        },
+      ),
+      openid,
+    );
+    expect(initRes.ok).toBe(true);
+
+    // 服务端先后写入 seq=2 (+50_000) 与并发 seq=3 (+100_000)；客户端预拉时仅读到 seq=2
+    await server.app.trade.grantCredit({
+      cityId: a.cityId,
+      source: 'toll',
+      sourceId: 'toll-cc-2',
+      amount: 50_000,
+      gameDate: 1,
+      nowMs,
+    });
+    await server.app.trade.grantCredit({
+      cityId: a.cityId,
+      source: 'toll',
+      sourceId: 'toll-cc-3',
+      amount: 100_000,
+      gameDate: 1,
+      nowMs: nowMs + 1_000,
+    });
+
+    nowMs += 60_000;
+    const rbRes = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'batch-rb-cc-rebuild',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          creditsApplied: 2,
+          baselineRebuild: {
+            saveHash: encodedSave.saveHash,
+            fullChanges: makeEmptyChanges(),
+            creditsApplied: 1,
+          },
+        },
+      ),
+      openid,
+    );
+    expect(rbRes.ok).toBe(true);
+    if (!rbRes.ok) return;
+    const rbParsed = citySyncResultSchema.parse(rbRes.data);
+    expect(rbParsed.newCredits.map((c) => [c.seq, c.amount])).toEqual([[3, 100_000]]);
+    expect(mustGet(server.database.cities.get(a.cityId), 'cityAfterRb')).toMatchObject({
+      money: BALANCE_CONFIG_V1.money.startingMoney + 50_000,
+      credits_applied: 2,
+    });
+
+    // 客户端平滑计入 seq=3 后发起下次同步（creditsApplied=3）
+    nowMs += 60_000;
+    const nextRes = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'batch-rb-cc-next',
+          syncSeq: rbParsed.syncSeq,
+          clientSentAt: nowMs,
+        },
+        { creditsApplied: 3 },
+      ),
+      openid,
+    );
+    expect(nextRes.ok).toBe(true);
+    if (!nextRes.ok) return;
+    expect(citySyncResultSchema.parse(nextRes.data).newCredits).toEqual([]);
+    expect(mustGet(server.database.cities.get(a.cityId), 'cityAfterNext')).toMatchObject({
+      money: BALANCE_CONFIG_V1.money.startingMoney + 150_000,
+      credits_applied: 3,
+    });
+  });
+
+  it('防作弊：上传含未到完工时刻 active 设施的云存档执行 baselineRebuild，服务端强制降级为 constructing', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
+    const openid = 'openid-rb-premature-save';
+    const a = await setupCity(server, openid, '防绕过工期城');
+
+    // 客户端本地构造 startedAt = nowMs + 60_000（医院 180 秒未完工）却写成 status: 'active' 的云存档
+    nowMs += 60_000;
+    const cheatSave = createInitialCitySave({
+      saveSeq: 1,
+      money: BALANCE_CONFIG_V1.money.startingMoney,
+      creditsApplied: 1,
+      simTime: 0,
+    });
+    cheatSave.objects.push({
+      id: 401,
+      kind: 'public_service',
+      subtype: 'hospital',
+      level: 1,
+      anchorX: 30,
+      anchorY: 30,
+      width: 3,
+      depth: 3,
+      status: 'active',
+      startedAt: nowMs,
+      finishAt: nowMs + 180_000,
+    });
+    const encodedCheatSave = encodeCitySave(cheatSave);
+    const cloudSaveFile = `cloud://env-prod/saves/${a.cityId}/full.ctsv.gz`;
+    server.database.verifiedFiles.set(cloudSaveFile, encodedCheatSave.bytes);
+
+    const regRes = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'batch-cheat-save-reg',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          saveHeader: {
+            saveSeq: 1,
+            saveFile: cloudSaveFile,
+            saveHash: encodedCheatSave.saveHash,
+            saveMoney: BALANCE_CONFIG_V1.money.startingMoney,
+            creditsApplied: 1,
+            schemaVersion: 1,
+            configVersion: CONFIG_VERSION,
+          },
+        },
+      ),
+      openid,
+    );
+    expect(regRes.ok).toBe(true);
+
+    // 仅过 30 秒（医院工期 180 秒远未完成）即发起 baselineRebuild
+    nowMs += 30_000;
+    const rbRes = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'batch-cheat-save-rb',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          creditsApplied: 1,
+          baselineRebuild: {
+            saveHash: encodedCheatSave.saveHash,
+            fullChanges: makeEmptyChanges(),
+            creditsApplied: 1,
+          },
+        },
+      ),
+      openid,
+    );
+    expect(rbRes.ok).toBe(true);
+
+    const cityAfterRb = mustGet(server.database.cities.get(a.cityId), 'cityAfterRb');
+    const vfBytes = mustGet(
+      server.database.verifiedFiles.get(mustGet(cityAfterRb.verified_file ?? undefined, 'vf')),
+      'vfBytes',
+    );
+    const state = decodeVerifiedState(vfBytes);
+    expect(state.objects).toHaveLength(1);
+    expect(state.objects[0]).toMatchObject({ id: 401, status: 'constructing' });
   });
 });
