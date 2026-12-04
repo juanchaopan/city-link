@@ -319,4 +319,21 @@ describe('游戏接口客户端（协议 v3）', () => {
       retryable: true,
     });
   });
+
+  it('evictTerrainCache 透传到平台层缓存清理并在未配置时安全忽略', () => {
+    const evictTerrainCache = vi.fn();
+    const client = createGameClient({
+      callGame: () => Promise.resolve({ ok: true, data: { serverTime: 1 }, requestId: 'p' }),
+      evictTerrainCache,
+    });
+    client.evictTerrainCache('c1_v1_c_1_1_1');
+    expect(evictTerrainCache).toHaveBeenCalledWith('c1_v1_c_1_1_1');
+
+    const plainClient = createGameClient({
+      callGame: () => Promise.resolve({ ok: true, data: { serverTime: 1 }, requestId: 'p' }),
+    });
+    expect(() => {
+      plainClient.evictTerrainCache('k');
+    }).not.toThrow();
+  });
 });

@@ -19,7 +19,7 @@ import {
   type SlotSelectResult,
   slotSelectResultSchema,
 } from '@city-link/protocol';
-import type { CallGame, TerrainDownloader } from '../platform/types';
+import type { CallGame, TerrainCacheEvictor, TerrainDownloader } from '../platform/types';
 
 /** 全部网络请求与地形下载的默认超时时间（10 秒）。 */
 export const REQUEST_TIMEOUT_MS = 10_000;
@@ -67,11 +67,13 @@ export interface GameClient {
   createCity(slotId: string, name: string): Promise<CityCreateResult>;
   resumeSession(params: ResumeSessionParams): Promise<SessionResumeResult>;
   downloadTerrain(fileId: string, cacheKey: string): Promise<Uint8Array>;
+  evictTerrainCache(cacheKey: string): void;
 }
 
 export interface GameClientOptions {
   callGame: CallGame;
   downloadTerrain?: TerrainDownloader;
+  evictTerrainCache?: TerrainCacheEvictor;
   timeoutMs?: number;
 }
 
@@ -168,7 +170,7 @@ function buildResumeRequest({
 
 export function createGameClient(options: GameClientOptions): GameClient {
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
-  const { callGame, downloadTerrain } = options;
+  const { callGame, downloadTerrain, evictTerrainCache } = options;
   const call = <T>(request: GameRequest, schema: ParseSchema<T>): Promise<T> =>
     sendRequest(callGame, request, schema, timeoutMs);
 
@@ -200,6 +202,9 @@ export function createGameClient(options: GameClientOptions): GameClient {
         );
       }
       return withTimeout(downloadTerrain(fileId, cacheKey), timeoutMs);
+    },
+    evictTerrainCache: (cacheKey) => {
+      evictTerrainCache?.(cacheKey);
     },
   };
 }

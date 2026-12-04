@@ -60,6 +60,50 @@ function createUiActions(controller: StartFlowController, platform: Platform): S
   };
 }
 
+/** 绑定平台前后台生命周期、隐私授权曝光衔接与离页自动收起软键盘。 */
+export function bindPlatformEvents(
+  controller: StartFlowController,
+  platform: Platform,
+): () => void {
+  let prevState = controller.store.get();
+  const unsubStore = controller.store.subscribe((next) => {
+    const wasNamingEditable = prevState.screen === 'naming' && !prevState.submitting;
+    const isNamingEditable = next.screen === 'naming' && !next.submitting;
+    if (wasNamingEditable && !isNamingEditable) {
+      platform.dismissTextInput();
+    }
+    prevState = next;
+  });
+
+  const unsubLifecycle = platform.onLifecycle({
+    onHide: () => {
+      controller.handleHide();
+    },
+    onShow: () => {
+      void controller.handleShow();
+    },
+  });
+
+  const unsubPrivacy = platform.onNeedPrivacyAuthorization((request) => {
+    controller.handleNeedPrivacyAuthorization({
+      notifyExposed: () => {
+        if (controller.store.get().screen === 'privacy') {
+          request.notifyExposed();
+        }
+      },
+      resolve: (agreed) => {
+        request.resolve(agreed);
+      },
+    });
+  });
+
+  return () => {
+    unsubStore();
+    unsubLifecycle();
+    unsubPrivacy();
+  };
+}
+
 /** 组装各层并启动。网页版和微信版共用这里，只是传入的 platform 不同。 */
 export async function startApp(platform: Platform): Promise<void> {
   const app = await createStage(platform, tokens.color.navy);
@@ -70,6 +114,7 @@ export async function startApp(platform: Platform): Promise<void> {
   const client = createGameClient({
     callGame: platform.callGame,
     downloadTerrain: platform.downloadTerrain,
+    evictTerrainCache: platform.evictTerrainCache,
   });
   const controller = createStartFlow({
     client,
@@ -81,17 +126,7 @@ export async function startApp(platform: Platform): Promise<void> {
   const rootView = createRootView(metrics, controller.store, createUiActions(controller, platform));
   app.stage.addChild(rootView.view);
 
-  platform.onLifecycle({
-    onHide: () => {
-      controller.handleHide();
-    },
-    onShow: () => {
-      void controller.handleShow();
-    },
-  });
-  platform.onNeedPrivacyAuthorization((resolve) => {
-    controller.handleNeedPrivacyAuthorization(resolve);
-  });
+  bindPlatformEvents(controller, platform);
 
   let elapsedMs = 0;
   app.ticker.add((ticker) => {

@@ -3,6 +3,7 @@ import {
   type EndedCitySummary,
   type EnterResult,
   RANDOM_CITY_NAMES,
+  REQUIRED_PRIVACY_VERSION,
   type SlotPreviewResult,
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
@@ -17,6 +18,8 @@ import {
   makeLoadingState,
   mapErrorToLoadingState,
   type PreviewScreenState,
+  type PrivacyAuthorizationHandle,
+  type PrivacyAuthorizationInput,
   type PrivacyDocumentKind,
   readLocalCityCache,
   readStoredPrivacyVersion,
@@ -60,13 +63,12 @@ export interface StartFlowController {
   verifySession(): Promise<void>;
   takeoverHere(): Promise<void>;
   startNewCity(): Promise<void>;
-  handleNeedPrivacyAuthorization(resolve: (agreed: boolean) => void): void;
+  handleNeedPrivacyAuthorization(input: PrivacyAuthorizationInput): void;
 }
 
 interface PreviewLoadOptions {
   forcePreviousSlotTaken?: boolean;
   canReturnToEnded?: boolean;
-  fallbackPreviousCityName?: string | null;
 }
 
 interface FlowRuntime {
@@ -80,16 +82,38 @@ interface FlowRuntime {
   lastPreview: PreviewScreenState | null;
   lastEndedCity: EndedCitySummary | null;
   lastCity: ActiveCityBootstrap | null;
+  privacyReturnState: StartFlowState | null;
   cachedTerrain: { cacheKey: string; data: TerrainData } | null;
   serverTimeOffsetMs: number;
   hiddenAtMonoMs: number | null;
   terrainLoadToken: number;
+  selectToken: number;
+  verifyToken: number;
+  verifyingSession: boolean;
   randomCursor: number;
   pendingPrivacyResolvers: ((agreed: boolean) => void)[];
 }
 
 function serverNow(rt: FlowRuntime): number {
   return rt.now() + rt.serverTimeOffsetMs;
+}
+
+function invalidateVerifySession(rt: FlowRuntime): void {
+  rt.verifyToken += 1;
+  rt.verifyingSession = false;
+}
+
+function enterEndedCityState(rt: FlowRuntime, endedCity: EndedCitySummary): void {
+  rt.selectToken += 1;
+  invalidateVerifySession(rt);
+  clearLocalCityCache(rt.storage);
+  rt.lastEndedCity = endedCity;
+  rt.store.set({
+    screen: 'city_ended',
+    endedCity,
+    loadingNewCity: false,
+    errorText: null,
+  });
 }
 
 function flushPrivacyResolvers(rt: FlowRuntime, agreed: boolean): void {
@@ -130,9 +154,14 @@ async function downloadAndDecodeTerrain(
     return rt.cachedTerrain.data;
   }
   const bytes = await rt.client.downloadTerrain(fileId, cacheKey);
-  const decoded = decodeTerrain(bytes);
-  rt.cachedTerrain = { cacheKey, data: decoded };
-  return decoded;
+  try {
+    const decoded = decodeTerrain(bytes);
+    rt.cachedTerrain = { cacheKey, data: decoded };
+    return decoded;
+  } catch (error) {
+    rt.client.evictTerrainCache(cacheKey);
+    throw error;
+  }
 }
 
 async function runTerrainLoad(
@@ -223,6 +252,7 @@ async function enterPreviewFromResult(
   result: SlotPreviewResult,
   options: PreviewLoadOptions = {},
 ): Promise<void> {
+  rt.selectToken += 1;
   rt.serverTimeOffsetMs = result.serverTime - rt.now();
   const cachedReady =
     rt.cachedTerrain?.cacheKey === result.current.terrainCacheKey ? rt.cachedTerrain.data : null;
@@ -233,10 +263,11 @@ async function enterPreviewFromResult(
     recentOffers: result.recentOffers,
     regionMini: result.regionMini,
     previousSlotTaken: Boolean(options.forcePreviousSlotTaken) || result.previousSlotTaken,
-    previousCityName: result.previousCityName ?? options.fallbackPreviousCityName ?? null,
+    previousCityName: result.previousCityName,
     terrainStatus: cachedReady ? 'ready' : 'loading',
     terrain: cachedReady,
     terrainError: null,
+    selectError: null,
     selectingSlotId: null,
     canReturnToEnded: options.canReturnToEnded ?? false,
     holdRemainingSec: computeHoldRemainingSec(result.current.heldUntil, serverNow(rt)),
@@ -251,6 +282,33 @@ async function enterPreviewFromResult(
       result.current.slotId,
       result.current.terrainFileId,
       result.current.terrainCacheKey,
+    );
+  }
+}
+
+function restorePreviewState(rt: FlowRuntime, snapshot: PreviewScreenState): void {
+  const cachedReady =
+    rt.cachedTerrain?.cacheKey === snapshot.current.terrainCacheKey ? rt.cachedTerrain.data : null;
+  const terrain = cachedReady ?? (snapshot.terrainStatus === 'ready' ? snapshot.terrain : null);
+  const terrainStatus = terrain ? 'ready' : 'loading';
+  const restored: PreviewScreenState = {
+    ...snapshot,
+    terrainStatus,
+    terrain,
+    terrainError: null,
+    selectError: null,
+    selectingSlotId: null,
+    holdRemainingSec: computeHoldRemainingSec(snapshot.current.heldUntil, serverNow(rt)),
+    serverTimeOffsetMs: rt.serverTimeOffsetMs,
+  };
+  rt.lastPreview = restored;
+  rt.store.set(restored);
+  if (terrainStatus !== 'ready') {
+    void loadPreviewTerrain(
+      rt,
+      restored.current.slotId,
+      restored.current.terrainFileId,
+      restored.current.terrainCacheKey,
     );
   }
 }
@@ -277,6 +335,7 @@ async function enterCityState(
 ): Promise<void> {
   const { city, sessionId, usedDefaultName, offline } = params;
   const money = params.money ?? computeCityMoney(city);
+  invalidateVerifySession(rt);
   rt.lastCity = city;
 
   if (!offline && rt.lastEnter) {
@@ -316,14 +375,7 @@ async function routeAfterPrivacy(rt: FlowRuntime, enter: EnterResult): Promise<v
     return;
   }
   if (enter.state === 'city_ended' && enter.endedCity) {
-    clearLocalCityCache(rt.storage);
-    rt.lastEndedCity = enter.endedCity;
-    rt.store.set({
-      screen: 'city_ended',
-      endedCity: enter.endedCity,
-      loadingNewCity: false,
-      errorText: null,
-    });
+    enterEndedCityState(rt, enter.endedCity);
     return;
   }
   if (enter.state === 'active_city' && enter.city && enter.sessionId) {
@@ -344,6 +396,9 @@ async function routeAfterPrivacy(rt: FlowRuntime, enter: EnterResult): Promise<v
 }
 
 async function runStart(rt: FlowRuntime): Promise<void> {
+  rt.selectToken += 1;
+  invalidateVerifySession(rt);
+  rt.privacyReturnState = null;
   const localCache = readLocalCityCache(rt.storage);
   rt.store.set(
     localCache
@@ -389,6 +444,37 @@ async function runStart(rt: FlowRuntime): Promise<void> {
   }
 }
 
+async function restoreStateAfterPrivacy(rt: FlowRuntime, target: StartFlowState): Promise<void> {
+  if (target.screen === 'city') {
+    const cachedReady =
+      rt.cachedTerrain?.cacheKey === target.city.terrainCacheKey ? rt.cachedTerrain.data : null;
+    const terrain = cachedReady ?? (target.terrainStatus === 'ready' ? target.terrain : null);
+    const terrainStatus = terrain ? 'ready' : 'loading';
+    rt.store.set({
+      ...target,
+      terrainStatus,
+      terrain,
+      terrainError: null,
+      serverTimeOffsetMs: rt.serverTimeOffsetMs,
+      protectionDaysLeft: computeProtectionDaysLeft(target.city.protectedUntil, serverNow(rt)),
+    });
+    if (terrainStatus !== 'ready') {
+      await loadCityTerrain(
+        rt,
+        target.city.cityId,
+        target.city.terrainFileId,
+        target.city.terrainCacheKey,
+      );
+    }
+    return;
+  }
+  if (target.screen === 'preview') {
+    restorePreviewState(rt, target);
+    return;
+  }
+  rt.store.set(target);
+}
+
 async function runAgreePrivacy(rt: FlowRuntime): Promise<void> {
   const cur = rt.store.get();
   if (cur.screen !== 'privacy' || cur.submitting) return;
@@ -402,6 +488,14 @@ async function runAgreePrivacy(rt: FlowRuntime): Promise<void> {
 
     if (rt.lastEnter) {
       rt.lastEnter = { ...rt.lastEnter, privacyVersion: result.privacyVersion };
+    }
+    if (rt.privacyReturnState) {
+      const returnState = rt.privacyReturnState;
+      rt.privacyReturnState = null;
+      await restoreStateAfterPrivacy(rt, returnState);
+      return;
+    }
+    if (rt.lastEnter) {
       await routeAfterPrivacy(rt, rt.lastEnter);
     } else {
       await runStart(rt);
@@ -429,28 +523,44 @@ function setNamingFailure(rt: FlowRuntime, errorText: string): void {
   }
 }
 
+function isMatchingSelectOffer(
+  rt: FlowRuntime,
+  token: number,
+  slotId: string,
+): PreviewScreenState | null {
+  if (rt.selectToken !== token) return null;
+  const latest = rt.store.get();
+  if (latest.screen !== 'preview' || latest.selectingSlotId !== slotId) return null;
+  return latest;
+}
+
 async function runSelectOffer(rt: FlowRuntime, slotId: string): Promise<void> {
   const cur = rt.store.get();
   if (cur.screen !== 'preview' || cur.selectingSlotId !== null || cur.current.slotId === slotId) {
     return;
   }
-  rt.store.set({ ...cur, selectingSlotId: slotId });
+  const token = ++rt.selectToken;
+  rt.store.set({ ...cur, selectingSlotId: slotId, selectError: null });
   try {
     const result = await rt.client.selectSlot(slotId);
-    await enterPreviewFromResult(rt, result, {
-      canReturnToEnded: cur.canReturnToEnded,
-      fallbackPreviousCityName: cur.previousCityName,
-    });
+    const latest = isMatchingSelectOffer(rt, token, slotId);
+    if (!latest) return;
+    await enterPreviewFromResult(rt, result, { canReturnToEnded: latest.canReturnToEnded });
   } catch (error) {
+    const latest = isMatchingSelectOffer(rt, token, slotId);
+    if (!latest) return;
     const clientError = toGameClientError(error);
     if (isBlockingWorldError(clientError)) {
       rt.store.set(mapErrorToLoadingState(clientError));
       return;
     }
-    const latest = rt.store.get();
-    if (latest.screen === 'preview') {
-      rt.store.set({ ...latest, selectingSlotId: null, terrainError: '切换位置失败，请重试' });
-    }
+    const next: PreviewScreenState = {
+      ...latest,
+      selectingSlotId: null,
+      selectError: '切换位置失败，请重试',
+    };
+    rt.lastPreview = next;
+    rt.store.set(next);
   }
 }
 
@@ -482,7 +592,6 @@ async function handleCreateCityError(rt: FlowRuntime, error: GameClientError): P
     await loadPreview(rt, {
       forcePreviousSlotTaken: true,
       canReturnToEnded: rt.lastPreview?.canReturnToEnded ?? false,
-      fallbackPreviousCityName: rt.lastPreview?.previousCityName ?? null,
     });
     return;
   }
@@ -495,19 +604,38 @@ async function handleCreateCityError(rt: FlowRuntime, error: GameClientError): P
   setNamingFailure(rt, msg);
 }
 
+function isMatchingCitySession(
+  rt: FlowRuntime,
+  token: number,
+  cityId: string,
+  sessionId: string,
+): Extract<StartFlowState, { screen: 'city' }> | null {
+  if (rt.verifyToken !== token) return null;
+  const latest = rt.store.get();
+  if (latest.screen !== 'city') return null;
+  if (latest.city.cityId !== cityId || latest.sessionId !== sessionId) return null;
+  return latest;
+}
+
 async function runVerifySession(rt: FlowRuntime): Promise<void> {
   const cur = rt.store.get();
-  if (cur.screen !== 'city' || cur.offline || cur.sessionId === null) return;
+  if (rt.verifyingSession || cur.screen !== 'city' || cur.offline || cur.sessionId === null) {
+    return;
+  }
+  const expectedCityId = cur.city.cityId;
+  const expectedSessionId = cur.sessionId;
+  const token = ++rt.verifyToken;
+  rt.verifyingSession = true;
 
   try {
     const res = await rt.client.resumeSession({
-      cityId: cur.city.cityId,
-      sessionId: cur.sessionId,
+      cityId: expectedCityId,
+      sessionId: expectedSessionId,
       forceTakeover: false,
     });
+    const latest = isMatchingCitySession(rt, token, expectedCityId, expectedSessionId);
+    if (!latest) return;
     rt.serverTimeOffsetMs = res.serverTime - rt.now();
-    const latest = rt.store.get();
-    if (latest.screen !== 'city' || latest.city.cityId !== cur.city.cityId) return;
     rt.store.set({
       ...latest,
       sessionId: res.sessionId,
@@ -515,7 +643,13 @@ async function runVerifySession(rt: FlowRuntime): Promise<void> {
       protectionDaysLeft: computeProtectionDaysLeft(latest.city.protectedUntil, serverNow(rt)),
     });
   } catch (error) {
-    handleSessionVerifyError(rt, cur.city, toGameClientError(error));
+    const latest = isMatchingCitySession(rt, token, expectedCityId, expectedSessionId);
+    if (!latest) return;
+    handleSessionVerifyError(rt, latest.city, toGameClientError(error));
+  } finally {
+    if (rt.verifyToken === token) {
+      rt.verifyingSession = false;
+    }
   }
 }
 
@@ -525,6 +659,7 @@ function handleSessionVerifyError(
   error: GameClientError,
 ): void {
   if (error.code === 'SESSION_EXPIRED') {
+    invalidateVerifySession(rt);
     rt.store.set({
       screen: 'session_conflict',
       cityId: city.cityId,
@@ -535,15 +670,12 @@ function handleSessionVerifyError(
     return;
   }
   if (error.code === 'CITY_ENDED') {
-    clearLocalCityCache(rt.storage);
-    const endedCity: EndedCitySummary = {
+    enterEndedCityState(rt, {
       cityId: city.cityId,
       name: city.name,
       endReason: 'ended',
       endedAt: serverNow(rt),
-    };
-    rt.lastEndedCity = endedCity;
-    rt.store.set({ screen: 'city_ended', endedCity, loadingNewCity: false, errorText: null });
+    });
     return;
   }
   if (error.kind === 'network' || error.kind === 'timeout') {
@@ -558,6 +690,7 @@ async function runTakeoverHere(rt: FlowRuntime): Promise<void> {
   const cur = rt.store.get();
   if (cur.screen !== 'session_conflict' || cur.takingOver) return;
 
+  invalidateVerifySession(rt);
   rt.store.set({ ...cur, takingOver: true, errorText: null });
   try {
     const res = await rt.client.resumeSession({ cityId: cur.cityId, forceTakeover: true });
@@ -576,15 +709,12 @@ async function runTakeoverHere(rt: FlowRuntime): Promise<void> {
   } catch (error) {
     const clientError = toGameClientError(error);
     if (clientError.code === 'CITY_ENDED') {
-      clearLocalCityCache(rt.storage);
-      const endedCity: EndedCitySummary = {
+      enterEndedCityState(rt, {
         cityId: cur.cityId,
         name: cur.cityName,
         endReason: 'ended',
         endedAt: serverNow(rt),
-      };
-      rt.lastEndedCity = endedCity;
-      rt.store.set({ screen: 'city_ended', endedCity, loadingNewCity: false, errorText: null });
+      });
       return;
     }
     const latest = rt.store.get();
@@ -597,7 +727,14 @@ async function runTakeoverHere(rt: FlowRuntime): Promise<void> {
 async function runRetryTerrain(rt: FlowRuntime): Promise<void> {
   const cur = rt.store.get();
   if (cur.screen === 'preview') {
-    rt.store.set({ ...cur, terrainStatus: 'loading', terrainError: null });
+    const next: PreviewScreenState = {
+      ...cur,
+      terrainStatus: 'loading',
+      terrainError: null,
+      selectError: null,
+    };
+    rt.lastPreview = next;
+    rt.store.set(next);
     await loadPreviewTerrain(
       rt,
       cur.current.slotId,
@@ -664,8 +801,29 @@ function createPrivacyActions(rt: FlowRuntime) {
       if (cur.screen === 'privacy') rt.store.set({ ...cur, activeDocument: null });
     },
 
-    handleNeedPrivacyAuthorization(resolve: (agreed: boolean) => void) {
-      rt.pendingPrivacyResolvers.push(resolve);
+    handleNeedPrivacyAuthorization(input: PrivacyAuthorizationInput) {
+      const entry: PrivacyAuthorizationHandle =
+        typeof input === 'function' ? { resolve: input } : input;
+      rt.pendingPrivacyResolvers.push((agreed) => {
+        entry.resolve(agreed);
+      });
+
+      const cur = rt.store.get();
+      if (cur.screen !== 'privacy') {
+        if (rt.privacyReturnState === null && cur.screen !== 'loading') {
+          rt.privacyReturnState = cur;
+        }
+        rt.selectToken += 1;
+        invalidateVerifySession(rt);
+        rt.store.set({
+          screen: 'privacy',
+          requiredVersion: rt.lastEnter?.requiredPrivacyVersion ?? REQUIRED_PRIVACY_VERSION,
+          submitting: false,
+          errorText: null,
+          activeDocument: null,
+        });
+      }
+      entry.notifyExposed?.();
     },
   };
 }
@@ -676,7 +834,8 @@ function createPreviewActions(rt: FlowRuntime) {
 
     confirmSlot() {
       const cur = rt.store.get();
-      if (cur.screen !== 'preview') return;
+      if (cur.screen !== 'preview' || cur.selectingSlotId !== null) return;
+      rt.selectToken += 1;
       rt.lastPreview = cur;
       rt.store.set(
         buildNamingState({
@@ -699,7 +858,15 @@ function createPreviewActions(rt: FlowRuntime) {
 
     returnToEndedCity() {
       const cur = rt.store.get();
-      if (cur.screen !== 'preview' || !cur.canReturnToEnded || !rt.lastEndedCity) return;
+      if (
+        cur.screen !== 'preview' ||
+        cur.selectingSlotId !== null ||
+        !cur.canReturnToEnded ||
+        !rt.lastEndedCity
+      ) {
+        return;
+      }
+      rt.selectToken += 1;
       rt.store.set({
         screen: 'city_ended',
         endedCity: rt.lastEndedCity,
@@ -728,11 +895,7 @@ function createNamingAndSessionActions(rt: FlowRuntime) {
     backToPreview() {
       const cur = rt.store.get();
       if (cur.screen !== 'naming' || cur.submitting || !rt.lastPreview) return;
-      const restored: PreviewScreenState = {
-        ...rt.lastPreview,
-        holdRemainingSec: computeHoldRemainingSec(rt.lastPreview.current.heldUntil, serverNow(rt)),
-      };
-      rt.store.set(restored);
+      restorePreviewState(rt, rt.lastPreview);
     },
 
     submitName: () => runSubmitName(rt),
@@ -749,10 +912,7 @@ function createNamingAndSessionActions(rt: FlowRuntime) {
       const cur = rt.store.get();
       if (cur.screen !== 'city_ended' || cur.loadingNewCity) return;
       rt.store.set({ ...cur, loadingNewCity: true, errorText: null });
-      await loadPreview(rt, {
-        canReturnToEnded: true,
-        fallbackPreviousCityName: cur.endedCity.name,
-      });
+      await loadPreview(rt, { canReturnToEnded: true });
     },
   };
 }
@@ -770,10 +930,14 @@ export function createStartFlow(deps: StartFlowDependencies): StartFlowControlle
     lastPreview: null,
     lastEndedCity: null,
     lastCity: null,
+    privacyReturnState: null,
     cachedTerrain: null,
     serverTimeOffsetMs: 0,
     hiddenAtMonoMs: null,
     terrainLoadToken: 0,
+    selectToken: 0,
+    verifyToken: 0,
+    verifyingSession: false,
     randomCursor: 0,
     pendingPrivacyResolvers: [],
   };

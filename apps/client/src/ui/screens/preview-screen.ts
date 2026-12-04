@@ -12,6 +12,7 @@ import { FULL_TERRAIN_RASTER_SIZE, THUMB_TERRAIN_RASTER_SIZE } from '../../rende
 import {
   createActionButton,
   createFeaturePill,
+  createTerrainOverlayCard,
   createTopBar,
   formatCountdownMmSs,
 } from '../components';
@@ -34,7 +35,16 @@ const CLIMATE_THUMB_BG: Record<Climate, number> = {
 };
 
 export interface PreviewScreenView extends ScreenView {
-  updateCountdown(holdRemainingSec: number): void;
+  updateState(next: PreviewScreenState): void;
+}
+
+interface OfferCardHandle {
+  readonly view: ButtonContainer;
+  update(selectingSlotId: string | null, serverNowApprox: number): void;
+}
+
+interface PreviewBottomControlsHandle {
+  update(next: PreviewScreenState): void;
 }
 
 function buildFeatureLabels(item: SlotPreviewItem): string[] {
@@ -67,30 +77,49 @@ function buildFeatureLabels(item: SlotPreviewItem): string[] {
   return labels;
 }
 
-function createTakenBanner(maxWidth: number): Container {
-  const view = new Container();
-  const text = createText(
-    '原来的位置被占了，换成了下一个空位',
+function createNoticePill(options: {
+  text: string;
+  maxWidth: number;
+  fill: number;
+  stroke: number;
+  padX: number;
+  pillCorner?: boolean;
+}): Container {
+  const wrap = new Container();
+  const label = createText(
+    options.text,
     {
       fill: color.textPrimary,
       fontSize: fontSize.caption,
       fontWeight: 'bold',
       wordWrap: true,
       breakWords: true,
-      wordWrapWidth: Math.max(120, maxWidth - space.l),
+      wordWrapWidth: Math.max(120, options.maxWidth - space.l),
     },
     false,
   );
-  const w = Math.min(maxWidth, Math.ceil(text.width) + space.l + 4);
-  const h = Math.ceil(text.height) + space.m;
-  const bg = new Graphics()
-    .roundRect(0, 0, w, h, radius.m)
-    .fill({ color: color.amberBg, alpha: 0.94 })
-    .stroke({ color: color.gold, width: 1.5 });
-  view.addChild(bg);
-  text.position.set(space.s + 2, Math.round((h - text.height) / 2));
-  view.addChild(text);
-  return view;
+  const w = Math.min(options.maxWidth, Math.ceil(label.width) + options.padX * 2);
+  const h = Math.ceil(label.height) + space.m;
+  const corner = options.pillCorner ? h / 2 : radius.m;
+  wrap.addChild(
+    new Graphics()
+      .roundRect(0, 0, w, h, corner)
+      .fill({ color: options.fill, alpha: 0.94 })
+      .stroke({ color: options.stroke, width: 1.5 }),
+  );
+  label.position.set(options.padX, Math.round((h - label.height) / 2));
+  wrap.addChild(label);
+  return wrap;
+}
+
+function createTakenBanner(maxWidth: number): Container {
+  return createNoticePill({
+    text: '原来的位置被占了，换成了下一个空位',
+    maxWidth,
+    fill: color.amberBg,
+    stroke: color.gold,
+    padX: space.s + 2,
+  });
 }
 
 function createStylizedThumbGraphic(offer: RecentOfferSummary, w: number, h: number): Graphics {
@@ -144,18 +173,46 @@ function createOfferThumbContent(params: {
   return thumbWrap;
 }
 
+function formatOfferBadgeLabel(
+  isCurrent: boolean,
+  selecting: boolean,
+  remainMinutes: number,
+): string {
+  if (selecting) return '切换中…';
+  if (isCurrent) return '正在看';
+  return `剩 ${String(remainMinutes)} 分`;
+}
+
+function renderOfferCardBadge(badgeLayer: Container, cardWidth: number, label: string): void {
+  for (const child of badgeLayer.removeChildren()) {
+    child.destroy({ children: true });
+  }
+  const badgeText = createText(
+    label,
+    { fill: color.goldLight, fontSize: 11, fontWeight: 'bold' },
+    false,
+  );
+  const badgeW = Math.ceil(badgeText.width) + 12;
+  const badgeX = cardWidth - badgeW - 6;
+  badgeLayer.addChild(
+    new Graphics().roundRect(badgeX, 6, badgeW, 20, 8).fill({ color: color.navy, alpha: 0.92 }),
+  );
+  badgeText.position.set(badgeX + 6, 6 + Math.round((20 - badgeText.height) / 2));
+  badgeLayer.addChild(badgeText);
+}
+
 function createRecentOfferCard(params: {
   offer: RecentOfferSummary;
   isCurrent: boolean;
-  selecting: boolean;
-  remainMinutes: number;
+  selectingSlotId: string | null;
+  serverNowApprox: number;
   width: number;
   height: number;
   currentTerrain: PreviewScreenState['terrain'];
   spriteHandles: TerrainSpriteHandle[];
   onSelect: (slotId: string) => void;
-}): ButtonContainer {
-  const { offer, isCurrent, selecting, remainMinutes, width, height, currentTerrain } = params;
+}): OfferCardHandle {
+  const { offer, isCurrent, width, height, currentTerrain } = params;
   const visual = new Container();
   visual.addChild(
     new Graphics()
@@ -178,30 +235,28 @@ function createRecentOfferCard(params: {
     }),
   );
 
-  const badgeLabel = selecting
-    ? '切换中…'
-    : isCurrent
-      ? '正在看'
-      : `剩 ${String(remainMinutes)} 分`;
-  const badgeText = createText(
-    badgeLabel,
-    { fill: color.goldLight, fontSize: 11, fontWeight: 'bold' },
-    false,
-  );
-  const badgeW = Math.ceil(badgeText.width) + 12;
-  const badgeX = width - badgeW - 6;
-  visual.addChild(
-    new Graphics().roundRect(badgeX, 6, badgeW, 20, 8).fill({ color: color.navy, alpha: 0.92 }),
-  );
-  badgeText.position.set(badgeX + 6, 6 + Math.round((20 - badgeText.height) / 2));
-  visual.addChild(badgeText);
+  const badgeLayer = new Container();
+  visual.addChild(badgeLayer);
 
   const button = new ButtonContainer(visual);
-  button.enabled = !isCurrent && !selecting;
   button.onPress.connect(() => {
     params.onSelect(offer.slotId);
   });
-  return button;
+
+  let lastLabel = '';
+  const update = (selectingSlotId: string | null, serverNowApprox: number) => {
+    const remainSec = Math.max(0, Math.ceil((offer.heldUntil - serverNowApprox) / 1_000));
+    const remainMinutes = Math.max(1, Math.ceil(remainSec / 60));
+    const label = formatOfferBadgeLabel(isCurrent, selectingSlotId === offer.slotId, remainMinutes);
+    if (label !== lastLabel) {
+      lastLabel = label;
+      renderOfferCardBadge(badgeLayer, width, label);
+    }
+    button.enabled = !isCurrent && selectingSlotId === null;
+  };
+
+  update(params.selectingSlotId, params.serverNowApprox);
+  return { view: button, update };
 }
 
 function addTerrainLayer(
@@ -238,25 +293,16 @@ function addTerrainLayer(
     return;
   }
 
-  if (state.terrainStatus === 'error') {
-    const msg = createFeaturePill(state.terrainError ?? '地形加载失败');
-    msg.position.set(Math.round((metrics.width - msg.width) / 2), centerY - 30);
-    view.addChild(msg);
-    const retry = createActionButton({
-      label: '重试加载地形',
-      variant: 'green',
-      width: 150,
-      height: 44,
-      onPress: onRetryTerrain,
-    });
-    retry.position.set(Math.round((metrics.width - 150) / 2), centerY + 12);
-    view.addChild(retry);
-    return;
-  }
-
-  const loadingPill = createFeaturePill('正在加载地形…');
-  loadingPill.position.set(Math.round((metrics.width - loadingPill.width) / 2), centerY - 15);
-  view.addChild(loadingPill);
+  view.addChild(
+    createTerrainOverlayCard({
+      status: state.terrainStatus === 'error' ? 'error' : 'loading',
+      loadingLabel: '正在加载地形…',
+      errorLabel: state.terrainError ?? '地形加载失败',
+      width: metrics.width,
+      centerY,
+      onRetry: onRetryTerrain,
+    }),
+  );
 }
 
 function addRecentOffersStrip(
@@ -265,31 +311,78 @@ function addRecentOffersStrip(
   state: PreviewScreenState,
   bottomY: number,
   params: { spriteHandles: TerrainSpriteHandle[]; onSelectOffer: (slotId: string) => void },
-): void {
+): OfferCardHandle[] {
   const offers = state.recentOffers.slice(0, 3);
-  if (offers.length === 0) return;
+  if (offers.length === 0) return [];
   const gap = space.s;
   const rowW = metrics.width - space.m * 2;
   const cardW = Math.floor((rowW - gap * (offers.length - 1)) / offers.length);
   const cardH = 72;
   const serverNowApprox = state.current.heldUntil - state.holdRemainingSec * 1_000;
 
-  offers.forEach((offer, idx) => {
-    const remainSec = Math.max(0, Math.ceil((offer.heldUntil - serverNowApprox) / 1_000));
+  return offers.map((offer, idx) => {
     const card = createRecentOfferCard({
       offer,
       isCurrent: offer.slotId === state.current.slotId,
-      selecting: state.selectingSlotId === offer.slotId,
-      remainMinutes: Math.max(1, Math.ceil(remainSec / 60)),
+      selectingSlotId: state.selectingSlotId,
+      serverNowApprox,
       width: cardW,
       height: cardH,
       currentTerrain: state.terrain,
       spriteHandles: params.spriteHandles,
       onSelect: params.onSelectOffer,
     });
-    card.position.set(space.m + idx * (cardW + gap), bottomY - cardH);
-    view.addChild(card);
+    card.view.position.set(space.m + idx * (cardW + gap), bottomY - cardH);
+    view.addChild(card.view);
+    return card;
   });
+}
+
+function createSelectErrorPill(message: string, maxWidth: number): Container {
+  return createNoticePill({
+    text: `▲ ${message}`,
+    maxWidth,
+    fill: color.danger,
+    stroke: color.dangerLight,
+    padX: space.m,
+    pillCorner: true,
+  });
+}
+
+function renderSelectErrorLayer(
+  layer: Container,
+  metrics: UiLayoutMetrics,
+  bottomY: number,
+  selectError: string | null,
+): void {
+  for (const child of layer.removeChildren()) {
+    child.destroy({ children: true });
+  }
+  if (!selectError) return;
+  const pill = createSelectErrorPill(selectError, metrics.width - space.l * 2);
+  pill.position.set(Math.round((metrics.width - pill.width) / 2), bottomY - pill.height);
+  layer.addChild(pill);
+}
+
+function renderConfirmButtonSlot(
+  slot: Container,
+  size: { w: number; h: number },
+  disabled: boolean,
+  onConfirmSlot: () => void,
+): void {
+  for (const child of slot.removeChildren()) {
+    child.destroy({ children: true });
+  }
+  slot.addChild(
+    createActionButton({
+      label: '就这里',
+      variant: 'green',
+      width: size.w,
+      height: size.h,
+      disabled,
+      onPress: onConfirmSlot,
+    }),
+  );
 }
 
 function createCountdownBar(
@@ -318,13 +411,12 @@ function createCountdownBar(
   return { view: wrap, label };
 }
 
-function addPreviewBottomControls(
+function createBottomButtonRow(
   view: Container,
   metrics: UiLayoutMetrics,
   state: PreviewScreenState,
-  actions: Pick<StartFlowUiActions, 'onConfirmSlot' | 'onSelectOffer'>,
-  spriteHandles: TerrainSpriteHandle[],
-): Text | null {
+  onConfirmSlot: () => void,
+): { btnY: number; updateConfirm: (disabled: boolean) => void } {
   const btnH = 48;
   const btnY = metrics.height - metrics.bottom - space.m - btnH;
   const btnW = Math.floor((metrics.width - space.l * 2 - space.m) / 2);
@@ -340,28 +432,71 @@ function addPreviewBottomControls(
   rerollBtn.position.set(space.l, btnY);
   view.addChild(rerollBtn);
 
-  const confirmBtn = createActionButton({
-    label: '就这里',
-    variant: 'green',
-    width: btnW,
-    height: btnH,
-    disabled: state.selectingSlotId !== null,
-    onPress: actions.onConfirmSlot,
-  });
-  confirmBtn.position.set(space.l + btnW + space.m, btnY);
-  view.addChild(confirmBtn);
+  const confirmSlot = new Container();
+  confirmSlot.position.set(space.l + btnW + space.m, btnY);
+  let lastDisabled = state.selectingSlotId !== null;
+  renderConfirmButtonSlot(confirmSlot, { w: btnW, h: btnH }, lastDisabled, onConfirmSlot);
+  view.addChild(confirmSlot);
 
-  if (state.recentOffers.length > 1 || state.previousSlotTaken) {
-    addRecentOffersStrip(view, metrics, state, btnY - space.m, {
+  return {
+    btnY,
+    updateConfirm(disabled) {
+      if (disabled === lastDisabled) return;
+      lastDisabled = disabled;
+      renderConfirmButtonSlot(confirmSlot, { w: btnW, h: btnH }, disabled, onConfirmSlot);
+    },
+  };
+}
+
+function addPreviewBottomControls(
+  view: Container,
+  metrics: UiLayoutMetrics,
+  state: PreviewScreenState,
+  actions: Pick<StartFlowUiActions, 'onConfirmSlot' | 'onSelectOffer'>,
+  spriteHandles: TerrainSpriteHandle[],
+): PreviewBottomControlsHandle {
+  const { btnY, updateConfirm } = createBottomButtonRow(
+    view,
+    metrics,
+    state,
+    actions.onConfirmSlot,
+  );
+  const showOffers = state.recentOffers.length > 1 || state.previousSlotTaken;
+  let offerCards: OfferCardHandle[] = [];
+  let countdownLabel: Text | null = null;
+  if (showOffers) {
+    offerCards = addRecentOffersStrip(view, metrics, state, btnY - space.m, {
       spriteHandles,
       onSelectOffer: actions.onSelectOffer,
     });
-    return null;
+  } else {
+    const bar = createCountdownBar(metrics, state.holdRemainingSec, btnY - 42);
+    view.addChild(bar.view);
+    countdownLabel = bar.label;
   }
 
-  const bar = createCountdownBar(metrics, state.holdRemainingSec, btnY - 42);
-  view.addChild(bar.view);
-  return bar.label;
+  const errorBottomY = showOffers ? btnY - space.m - 72 - space.s : btnY - 42 - space.s;
+  const selectErrorLayer = new Container();
+  let lastSelectError = state.selectError;
+  renderSelectErrorLayer(selectErrorLayer, metrics, errorBottomY, lastSelectError);
+  view.addChild(selectErrorLayer);
+
+  return {
+    update(next) {
+      if (countdownLabel) {
+        countdownLabel.text = `这块位置给你留 ${formatCountdownMmSs(next.holdRemainingSec)}`;
+      }
+      const serverNowApprox = next.current.heldUntil - next.holdRemainingSec * 1_000;
+      for (const card of offerCards) {
+        card.update(next.selectingSlotId, serverNowApprox);
+      }
+      updateConfirm(next.selectingSlotId !== null);
+      if (next.selectError !== lastSelectError) {
+        lastSelectError = next.selectError;
+        renderSelectErrorLayer(selectErrorLayer, metrics, errorBottomY, lastSelectError);
+      }
+    },
+  };
 }
 
 /** 创建 A1 / A1b 开局位置预览页（整块 256×256 地形、特征胶囊、4×4 缩略图、旧线头与留位条）。 */
@@ -406,14 +541,12 @@ export function createPreviewScreen(
   mini.position.set(metrics.width - 120, topBar.bottomY + space.s);
   view.addChild(mini);
 
-  const countdownLabel = addPreviewBottomControls(view, metrics, state, actions, spriteHandles);
+  const bottomControls = addPreviewBottomControls(view, metrics, state, actions, spriteHandles);
 
   return {
     view,
-    updateCountdown(holdRemainingSec) {
-      if (countdownLabel) {
-        countdownLabel.text = `这块位置给你留 ${formatCountdownMmSs(holdRemainingSec)}`;
-      }
+    updateState(next) {
+      bottomControls.update(next);
     },
     destroy() {
       for (const handle of spriteHandles) {

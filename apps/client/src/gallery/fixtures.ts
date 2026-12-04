@@ -158,6 +158,7 @@ function buildPreviewFixture(terrain: TerrainData, variant: 'A1' | 'A1b'): Previ
     terrainStatus: 'ready',
     terrain,
     terrainError: null,
+    selectError: null,
     selectingSlotId: null,
     canReturnToEnded: variant === 'A1b',
     holdRemainingSec: variant === 'A1' ? holdSec : 28 * 60,

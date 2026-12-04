@@ -23,6 +23,14 @@ export interface StartFlowStorage {
   remove(key: string): void;
 }
 
+/** 微信隐私授权事件句柄（与平台层结构兼容，避免 game 反向依赖 platform）。 */
+export interface PrivacyAuthorizationHandle {
+  notifyExposed?(): void;
+  resolve(agreed: boolean): void;
+}
+
+export type PrivacyAuthorizationInput = ((agreed: boolean) => void) | PrivacyAuthorizationHandle;
+
 export interface LocalCityCache {
   readonly playerId: string;
   readonly city: ActiveCityBootstrap;
@@ -73,6 +81,7 @@ export interface PreviewScreenState {
   readonly terrainStatus: TerrainLoadStatus;
   readonly terrain: TerrainData | null;
   readonly terrainError: string | null;
+  readonly selectError: string | null;
   readonly selectingSlotId: string | null;
   readonly canReturnToEnded: boolean;
   readonly holdRemainingSec: number;

@@ -248,6 +248,7 @@ function createMockClient(overrides: Partial<GameClient> = {}): GameClient {
     downloadTerrain: vi.fn((_fileId: string, cacheKey: string) =>
       Promise.resolve(cacheKey.includes('c_1_1_2') ? SECOND_TERRAIN_BYTES : SAMPLE_TERRAIN_BYTES),
     ),
+    evictTerrainCache: vi.fn(),
     ...overrides,
   };
 }
@@ -933,5 +934,267 @@ describe('在用城市、切后台重校、N1 会话冲突与 K1 历史城开新
       screen: 'city_ended',
       endedCity: { cityId: 'p1_1', name: '将结束的城' },
     });
+  });
+});
+
+describe('审查问题回归测试（COR-12 / COR-17 / COR-18）', () => {
+  it('COR-12：地形解码失败时自动清理坏缓存，重试后重新拉取成功', async () => {
+    const corrupted = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff]);
+    const downloadTerrain = vi
+      .fn()
+      .mockResolvedValueOnce(corrupted)
+      .mockResolvedValueOnce(SAMPLE_TERRAIN_BYTES);
+    const evictTerrainCache = vi.fn();
+    const client = createMockClient({ downloadTerrain, evictTerrainCache });
+    const flow = createStartFlow({ client, storage: createMemoryStorage(), now: () => BASE_TIME });
+
+    await flow.start();
+    expect(evictTerrainCache).toHaveBeenCalledWith('c1_v1_c_1_1_1');
+    expect(flow.store.get()).toMatchObject({
+      screen: 'preview',
+      terrainStatus: 'error',
+      terrain: null,
+    });
+
+    await flow.retryTerrain();
+    expect(downloadTerrain).toHaveBeenCalledTimes(2);
+    expect(flow.store.get()).toMatchObject({
+      screen: 'preview',
+      terrainStatus: 'ready',
+    });
+  });
+
+  it('COR-18：在 city 页触发隐私授权时主动切入 L2、仅在展示后曝光，同意后回调并回到城市', async () => {
+    const agreePrivacy = vi.fn((version: number) =>
+      Promise.resolve({ privacyVersion: version, agreedAt: BASE_TIME, serverTime: BASE_TIME }),
+    );
+    const client = createMockClient({
+      enter: vi.fn(() =>
+        Promise.resolve(
+          makeEnterResult({
+            state: 'active_city',
+            sessionId: 'sess-city',
+            city: makeCity({ name: '安澜港' }),
+          }),
+        ),
+      ),
+      agreePrivacy,
+    });
+    const flow = createStartFlow({ client, storage: createMemoryStorage(), now: () => BASE_TIME });
+    await flow.start();
+    expect(flow.store.get()).toMatchObject({ screen: 'city', city: { name: '安澜港' } });
+
+    const observedScreenOnExpose: string[] = [];
+    const notifyExposed = vi.fn(() => {
+      observedScreenOnExpose.push(flow.store.get().screen);
+    });
+    const resolve = vi.fn();
+
+    flow.handleNeedPrivacyAuthorization({ notifyExposed, resolve });
+    expect(flow.store.get()).toMatchObject({ screen: 'privacy', requiredVersion: 1 });
+    expect(notifyExposed).toHaveBeenCalledTimes(1);
+    expect(observedScreenOnExpose).toEqual(['privacy']);
+    expect(resolve).not.toHaveBeenCalled();
+
+    await flow.agree();
+    expect(agreePrivacy).toHaveBeenCalledWith(1);
+    expect(resolve).toHaveBeenCalledWith(true);
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city',
+      sessionId: 'sess-city',
+      terrainStatus: 'ready',
+      city: { name: '安澜港' },
+    });
+  });
+
+  it('COR-17：开新城时服务端返回 previousCityName=null（降级默认名）时 A2 不预填旧默认名', async () => {
+    const client = createMockClient({
+      enter: vi.fn(() =>
+        Promise.resolve(
+          makeEnterResult({
+            state: 'city_ended',
+            endedCity: {
+              cityId: 'p1_1',
+              name: '规划师1234的城市',
+              endReason: 'manual',
+              endedAt: BASE_TIME - 5_000,
+            },
+          }),
+        ),
+      ),
+      previewSlot: vi.fn(() => Promise.resolve(makePreviewResult({ previousCityName: null }))),
+    });
+    const flow = createStartFlow({ client, storage: createMemoryStorage(), now: () => BASE_TIME });
+
+    await flow.start();
+    await flow.startNewCity();
+    expect(flow.store.get()).toMatchObject({ screen: 'preview', previousCityName: null });
+
+    flow.confirmSlot();
+    expect(flow.store.get()).toMatchObject({
+      screen: 'naming',
+      inputText: '',
+      canSubmit: false,
+    });
+  });
+
+  it('COR-17：A1 地形加载中进入 A2 再返回 A1 时复用已完成缓存或重拉地形，不卡死在加载态', async () => {
+    let resolveFirst: (bytes: Uint8Array) => void = () => undefined;
+    let rejectSecond: (err: Error) => void = () => undefined;
+    const downloadTerrain = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<Uint8Array>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Uint8Array>((_resolve, reject) => {
+            rejectSecond = reject;
+          }),
+      )
+      .mockResolvedValueOnce(SECOND_TERRAIN_BYTES);
+
+    const flow = createStartFlow({
+      client: createMockClient({ downloadTerrain }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+    });
+
+    const startTask = flow.start();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(flow.store.get()).toMatchObject({ screen: 'preview', terrainStatus: 'loading' });
+
+    flow.confirmSlot();
+    expect(flow.store.get()).toMatchObject({ screen: 'naming' });
+
+    resolveFirst(SAMPLE_TERRAIN_BYTES);
+    await startTask;
+
+    flow.backToPreview();
+    expect(flow.store.get()).toMatchObject({ screen: 'preview', terrainStatus: 'ready' });
+
+    const selectTask = flow.selectOffer('c_1_1_2');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(flow.store.get()).toMatchObject({
+      screen: 'preview',
+      current: { slotId: 'c_1_1_2' },
+      terrainStatus: 'loading',
+    });
+
+    flow.confirmSlot();
+    rejectSecond(new GameClientError({ kind: 'network', message: '中断' }));
+    await selectTask;
+
+    flow.backToPreview();
+    await vi.waitFor(() => {
+      expect(flow.store.get()).toMatchObject({
+        screen: 'preview',
+        current: { slotId: 'c_1_1_2' },
+        terrainStatus: 'ready',
+      });
+    });
+    expect(downloadTerrain).toHaveBeenCalledTimes(3);
+  });
+
+  it('COR-17：selectOffer 失败仅写入 selectError 不污染 terrainError，且过期回包被丢弃', async () => {
+    let resolveLateSelect: (res: SlotPreviewResult) => void = () => undefined;
+    const selectSlot = vi
+      .fn()
+      .mockRejectedValueOnce(new GameClientError({ kind: 'network', message: '网络波动' }))
+      .mockImplementationOnce(
+        () =>
+          new Promise<SlotPreviewResult>((resolve) => {
+            resolveLateSelect = resolve;
+          }),
+      );
+    const client = createMockClient({ selectSlot });
+    const flow = createStartFlow({ client, storage: createMemoryStorage(), now: () => BASE_TIME });
+    await flow.start();
+
+    await flow.selectOffer('c_1_1_2');
+    const afterError = flow.store.get();
+    expect(afterError).toMatchObject({
+      screen: 'preview',
+      selectingSlotId: null,
+      terrainStatus: 'ready',
+      terrainError: null,
+      selectError: '切换位置失败，请重试',
+    });
+    if (afterError.screen === 'preview') {
+      expect(afterError.terrain).not.toBeNull();
+    }
+
+    const inflightSelect = flow.selectOffer('c_1_1_2');
+    expect(flow.store.get()).toMatchObject({
+      screen: 'preview',
+      selectingSlotId: 'c_1_1_2',
+      selectError: null,
+    });
+
+    // 切换中不允许进入 A2，避免提交错误 slotId。
+    flow.confirmSlot();
+    expect(flow.store.get()).toMatchObject({ screen: 'preview', selectingSlotId: 'c_1_1_2' });
+
+    // 在途切换尚未返回时切入隐私授权，旧 selectSlot 迟到回包必须被丢弃。
+    flow.handleNeedPrivacyAuthorization(() => undefined);
+    expect(flow.store.get()).toMatchObject({ screen: 'privacy' });
+
+    resolveLateSelect(makeSelectedPreview('c_1_1_2'));
+    await inflightSelect;
+    expect(flow.store.get()).toMatchObject({ screen: 'privacy' });
+  });
+
+  it('COR-17：verifySession 单飞保护且旧会话迟到回包/SESSION_EXPIRED 绝不踢掉新会话', async () => {
+    let rejectOldVerify: (err: Error) => void = () => undefined;
+    const resumeSession = vi.fn(
+      () =>
+        new Promise<{ serverTime: number; sessionId: string }>((_resolve, reject) => {
+          rejectOldVerify = reject;
+        }),
+    );
+    const enter = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeEnterResult({
+          state: 'active_city',
+          sessionId: 'sess-old',
+          city: makeCity({ cityId: 'p1_1' }),
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeEnterResult({
+          state: 'active_city',
+          sessionId: 'sess-new',
+          city: makeCity({ cityId: 'p1_1' }),
+        }),
+      );
+    const client = createMockClient({ enter, resumeSession });
+    const flow = createStartFlow({ client, storage: createMemoryStorage(), now: () => BASE_TIME });
+
+    await flow.start();
+    const firstVerify = flow.verifySession();
+    const duplicateVerify = flow.verifySession();
+    expect(resumeSession).toHaveBeenCalledTimes(1);
+
+    // 重新进入拿到新会话 sess-new。
+    await flow.start();
+    expect(flow.store.get()).toMatchObject({ screen: 'city', sessionId: 'sess-new' });
+
+    // 旧会话校验迟到返回 SESSION_EXPIRED，绝不能把新会话踢回 N1。
+    rejectOldVerify(
+      new GameClientError({
+        kind: 'server',
+        code: 'SESSION_EXPIRED',
+        requestId: 'stale-1',
+        message: 'SESSION_EXPIRED (stale-1)',
+      }),
+    );
+    await Promise.all([firstVerify, duplicateVerify]);
+    expect(flow.store.get()).toMatchObject({ screen: 'city', sessionId: 'sess-new' });
   });
 });

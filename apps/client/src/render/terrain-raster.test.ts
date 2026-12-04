@@ -168,4 +168,40 @@ describe('terrain-raster 纯函数等距光栅化', () => {
       }
     }
   });
+
+  it('带高程、阳坡/阴坡、矿物与边缘裙边的复合地形光栅化结果确定且逐像素一致', () => {
+    const complex = makeTestTerrain('temperate', ({ size, heights, surface, navBytes }) => {
+      const stride = size + 1;
+      for (let y = 0; y <= size; y += 1) {
+        for (let x = 0; x <= size; x += 1) {
+          heights[y * stride + x] = (x + y) % 5;
+        }
+      }
+      for (let ty = 0; ty < size; ty += 1) {
+        for (let tx = 0; tx < size; tx += 1) {
+          const idx = ty * size + tx;
+          if (tx < 4) {
+            surface[idx] = encodeSurfaceByte(WATER_SEA, false, MINERAL_NONE);
+          } else if (ty === 10) {
+            surface[idx] = encodeSurfaceByte(WATER_RIVER, false, MINERAL_NONE);
+            navBytes[idx] = tx % 2;
+          } else if (tx > 20 && ty > 20) {
+            surface[idx] = encodeSurfaceByte(WATER_NONE, true, MINERAL_NONE);
+          } else if (tx % 5 === 0) {
+            surface[idx] = encodeSurfaceByte(WATER_NONE, false, MINERAL_IRON);
+          }
+        }
+      }
+    });
+
+    const first = rasterizeTerrain(complex, THUMB_TERRAIN_RASTER_SIZE);
+    const second = rasterizeTerrain(complex, THUMB_TERRAIN_RASTER_SIZE);
+    expect(first.pixels).toEqual(second.pixels);
+
+    let opaqueCount = 0;
+    for (let i = 3; i < first.pixels.length; i += 4) {
+      if (first.pixels[i] === 255) opaqueCount += 1;
+    }
+    expect(opaqueCount).toBeGreaterThan(1_000);
+  });
 });

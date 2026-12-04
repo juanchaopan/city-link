@@ -1,7 +1,11 @@
 import { Container } from 'pixi.js';
-import type { PreviewScreenState, StartFlowState } from '../game/start-flow';
+import type { CityScreenState, PreviewScreenState, StartFlowState } from '../game/start-flow';
 import type { Store } from '../game/store';
-import { createCityEndedScreen, createCityScreen } from './screens/city-screen';
+import {
+  type CityScreenView,
+  createCityEndedScreen,
+  createCityScreen,
+} from './screens/city-screen';
 import { createConflictScreen } from './screens/conflict-screen';
 import { createLoadingScreen } from './screens/loading-screen';
 import { createNamingScreen } from './screens/naming-screen';
@@ -14,7 +18,19 @@ export interface RootViewHandle {
   destroy(): void;
 }
 
-function isPreviewCountdownOnlyChange(
+function sameOfferSlotIds(
+  prev: PreviewScreenState['recentOffers'],
+  next: PreviewScreenState['recentOffers'],
+): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (prev[i]?.slotId !== next[i]?.slotId) return false;
+  }
+  return true;
+}
+
+/** 预览页仅倒计时、选中态或切换错误变化时，原地局部更新以复用已生成的地形纹理。 */
+export function canUpdatePreviewInPlace(
   prev: StartFlowState | null,
   next: StartFlowState,
 ): next is PreviewScreenState {
@@ -23,10 +39,23 @@ function isPreviewCountdownOnlyChange(
     prev.current.slotId === next.current.slotId &&
     prev.terrain === next.terrain &&
     prev.terrainStatus === next.terrainStatus &&
+    prev.terrainError === next.terrainError &&
     prev.previousSlotTaken === next.previousSlotTaken &&
-    prev.selectingSlotId === next.selectingSlotId &&
-    prev.recentOffers.length === next.recentOffers.length &&
-    prev.canReturnToEnded === next.canReturnToEnded
+    prev.canReturnToEnded === next.canReturnToEnded &&
+    sameOfferSlotIds(prev.recentOffers, next.recentOffers)
+  );
+}
+
+/** 1 级空城页仅 HUD 信息（资金、时钟偏移、保护期、离线标志等）变化时，复用地形与拖拽偏移。 */
+export function canUpdateCityHudInPlace(
+  prev: StartFlowState | null,
+  next: StartFlowState,
+): next is CityScreenState {
+  if (prev?.screen !== 'city' || next.screen !== 'city') return false;
+  return (
+    prev.terrain === next.terrain &&
+    prev.terrainStatus === next.terrainStatus &&
+    prev.terrainError === next.terrainError
   );
 }
 
@@ -53,7 +82,7 @@ function buildScreenView(
   }
 }
 
-/** 根视图：订阅 StartFlowState 并按当前画面挂载对应页面，切屏时销毁旧视图释放纹理。 */
+/** 根视图：订阅 StartFlowState 并按当前画面挂载对应页面，局部变化复用纹理、切屏时销毁旧视图释放显存。 */
 export function createRootView(
   metrics: UiLayoutMetrics,
   store: Store<StartFlowState>,
@@ -64,8 +93,13 @@ export function createRootView(
   let lastState: StartFlowState | null = null;
 
   const renderState = (next: StartFlowState) => {
-    if (currentScreen && isPreviewCountdownOnlyChange(lastState, next)) {
-      (currentScreen as PreviewScreenView).updateCountdown(next.holdRemainingSec);
+    if (currentScreen && canUpdatePreviewInPlace(lastState, next)) {
+      (currentScreen as PreviewScreenView).updateState(next);
+      lastState = next;
+      return;
+    }
+    if (currentScreen && canUpdateCityHudInPlace(lastState, next)) {
+      (currentScreen as CityScreenView).updateHud(next);
       lastState = next;
       return;
     }

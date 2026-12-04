@@ -1,3 +1,4 @@
+import { splitGraphemes } from '@city-link/protocol';
 import { Container, type FederatedPointerEvent, Graphics } from 'pixi.js';
 import type { CityEndedScreenState, CityScreenState } from '../../game/start-flow';
 import { createTerrainSprite, type TerrainSpriteHandle } from '../../render/terrain-preview';
@@ -8,6 +9,7 @@ import {
   createNavyBackdrop,
   createOfflineBadge,
   createParchmentPanel,
+  createTerrainOverlayCard,
   formatMoneyYuan,
   resolveTopBarY,
 } from '../components';
@@ -19,6 +21,27 @@ const { color, fontSize, radius, space } = tokens;
 
 const PAN_LIMIT_X = 160;
 const PAN_LIMIT_Y = 120;
+const HUD_BADGE_OFFSET_X = 42;
+const HUD_PLATE_HEIGHT = 40;
+const HUD_PLATE_PAD_LEFT = 14;
+const HUD_PLATE_PAD_RIGHT = 8;
+const HUD_SPROUT_GAP = 8;
+const HUD_OFFLINE_DIAMETER = 20;
+const HUD_OFFLINE_GAP = 6;
+
+export interface CityHudPlateLayout {
+  readonly topY: number;
+  readonly leftX: number;
+  readonly plateX: number;
+  readonly plateY: number;
+  readonly plateW: number;
+  readonly plateH: number;
+  readonly nameMaxWidth: number;
+}
+
+export interface CityScreenView extends ScreenView {
+  updateHud(next: CityScreenState): void;
+}
 
 const END_REASON_TEXT: Record<string, string> = {
   border_timeout: '邻居的线头 7 天没接上',
@@ -139,60 +162,124 @@ function createMoneyPill(moneyFen: number): Container {
   return pill;
 }
 
-function createCityHud(metrics: UiLayoutMetrics, state: CityScreenState): Container {
-  const hud = new Container();
+/** 按实测宽度以字素为单位截断文本并追加省略号，不拆分代理对或组合表情。 */
+export function truncateTextToWidth(
+  text: string,
+  maxWidth: number,
+  measure: (candidate: string) => number,
+): string {
+  if (maxWidth <= 0) return '';
+  if (measure(text) <= maxWidth) return text;
+  const ellipsis = '…';
+  if (measure(ellipsis) > maxWidth) return '';
+
+  const graphemes = splitGraphemes(text);
+  let low = 0;
+  let high = graphemes.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const candidate = `${graphemes.slice(0, mid).join('')}${ellipsis}`;
+    if (measure(candidate) <= maxWidth) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return `${graphemes.slice(0, low).join('')}${ellipsis}`;
+}
+
+/** 计算顶栏城市名牌尺寸与城市名可用最大宽度，优先保障保护期嫩芽标与断网图标完整展示。 */
+export function computeCityHudPlateLayout(
+  metrics: UiLayoutMetrics,
+  reserved: { sproutWidth: number; hasOffline: boolean },
+): CityHudPlateLayout {
   const topY = Math.max(resolveTopBarY(metrics), metrics.top + 4);
   const leftX = space.s + 2;
-  const rightReserve = metrics.capsuleRight > 0 ? metrics.capsuleRight + space.s : space.s + 2;
+  const overlapsCapsule = metrics.capsuleRight > 0 && topY < metrics.capsuleBottom;
+  const rightReserve = overlapsCapsule ? metrics.capsuleRight + space.s : space.s + 2;
   const maxRowW = Math.max(180, metrics.width - leftX - rightReserve);
+  const plateX = leftX + HUD_BADGE_OFFSET_X;
+  const plateW = Math.max(124, maxRowW - HUD_BADGE_OFFSET_X);
+
+  let rightBudget = HUD_PLATE_PAD_RIGHT;
+  if (reserved.sproutWidth > 0) {
+    rightBudget += HUD_SPROUT_GAP + Math.ceil(reserved.sproutWidth);
+  }
+  if (reserved.hasOffline) {
+    const gap = reserved.sproutWidth > 0 ? HUD_OFFLINE_GAP : HUD_SPROUT_GAP;
+    rightBudget += gap + HUD_OFFLINE_DIAMETER;
+  }
+
+  const nameMaxWidth = Math.max(40, plateW - HUD_PLATE_PAD_LEFT - rightBudget);
+  return {
+    topY,
+    leftX,
+    plateX,
+    plateY: topY + 4,
+    plateW,
+    plateH: HUD_PLATE_HEIGHT,
+    nameMaxWidth,
+  };
+}
+
+function createCityHud(metrics: UiLayoutMetrics, state: CityScreenState): Container {
+  const hud = new Container();
+  const sprout = state.protectionDaysLeft > 0 ? createSproutTag(state.protectionDaysLeft) : null;
+  const layout = computeCityHudPlateLayout(metrics, {
+    sproutWidth: sprout ? sprout.width : 0,
+    hasOffline: state.offline,
+  });
 
   const badge = createLevelBadge(state.city.level);
-  badge.position.set(leftX, topY);
+  badge.position.set(layout.leftX, layout.topY);
   hud.addChild(badge);
 
-  const plateX = leftX + 42;
-  const plateW = Math.max(124, maxRowW - 42);
-  const plateH = 40;
-  const plateY = topY + 4;
   hud.addChild(
     new Graphics()
-      .roundRect(plateX, plateY, plateW, plateH, radius.m)
+      .roundRect(layout.plateX, layout.plateY, layout.plateW, layout.plateH, radius.m)
       .fill({ color: color.navy, alpha: 0.92 })
       .stroke({ color: color.gold, width: 1.5 }),
   );
 
-  let cursorX = plateX + 14;
+  let cursorX = layout.plateX + HUD_PLATE_PAD_LEFT;
   const nameText = createText(
     state.city.name,
     { fill: color.textPrimary, fontSize: fontSize.title, fontWeight: 'bold' },
     false,
   );
-  nameText.position.set(cursorX, plateY + Math.round((plateH - nameText.height) / 2));
+  nameText.text = truncateTextToWidth(state.city.name, layout.nameMaxWidth, (candidate) => {
+    nameText.text = candidate;
+    return Math.ceil(nameText.width);
+  });
+  nameText.position.set(cursorX, layout.plateY + Math.round((layout.plateH - nameText.height) / 2));
   hud.addChild(nameText);
-  cursorX += Math.ceil(nameText.width) + 8;
+  cursorX += Math.ceil(nameText.width) + HUD_SPROUT_GAP;
 
-  if (state.protectionDaysLeft > 0) {
-    const sprout = createSproutTag(state.protectionDaysLeft);
-    if (cursorX + sprout.width < plateX + plateW - 6) {
-      sprout.position.set(cursorX, plateY + Math.round((plateH - 22) / 2));
-      hud.addChild(sprout);
-      cursorX += Math.ceil(sprout.width) + 6;
-    }
+  if (sprout) {
+    sprout.position.set(cursorX, layout.plateY + Math.round((layout.plateH - 22) / 2));
+    hud.addChild(sprout);
+    cursorX += Math.ceil(sprout.width) + HUD_OFFLINE_GAP;
   }
 
   if (state.offline) {
-    const off = createOfflineBadge(20);
-    off.position.set(Math.min(cursorX, plateX + plateW - 26), plateY + 10);
+    const off = createOfflineBadge(HUD_OFFLINE_DIAMETER);
+    off.position.set(
+      Math.min(cursorX, layout.plateX + layout.plateW - HUD_OFFLINE_DIAMETER - 6),
+      layout.plateY + 10,
+    );
     hud.addChild(off);
   }
 
-  const row2Y = Math.max(topY + 54, metrics.capsuleBottom > 0 ? metrics.capsuleBottom + 8 : 0);
+  const row2Y = Math.max(
+    layout.topY + 54,
+    metrics.capsuleBottom > 0 ? metrics.capsuleBottom + 8 : 0,
+  );
   const moneyPill = createMoneyPill(state.money);
-  moneyPill.position.set(leftX + 44, row2Y);
+  moneyPill.position.set(layout.leftX + 44, row2Y);
   hud.addChild(moneyPill);
 
   const regionPill = createFeaturePill(state.city.regionName);
-  regionPill.position.set(leftX + 44 + moneyPill.width + space.s, row2Y);
+  regionPill.position.set(layout.leftX + 44 + moneyPill.width + space.s, row2Y);
   hud.addChild(regionPill);
 
   return hud;
@@ -203,7 +290,7 @@ export function createCityScreen(
   metrics: UiLayoutMetrics,
   state: CityScreenState,
   actions: Pick<StartFlowUiActions, 'onRetryTerrain'>,
-): ScreenView {
+): CityScreenView {
   const view = new Container();
   const backdrop = new Graphics().rect(0, 0, metrics.width, metrics.height).fill(color.mapBackdrop);
   view.addChild(backdrop);
@@ -222,35 +309,31 @@ export function createCityScreen(
       Math.round((metrics.height - FULL_TERRAIN_RASTER_SIZE.height * scale) / 2) + 20,
     );
     mapLayer.addChild(terrainHandle.view);
-  } else if (state.terrainStatus === 'error') {
-    const errPill = createFeaturePill(state.terrainError ?? '地形加载失败');
-    errPill.position.set(
-      Math.round((metrics.width - errPill.width) / 2),
-      Math.round(metrics.height * 0.45),
-    );
-    view.addChild(errPill);
-    const retryBtn = createActionButton({
-      label: '重试加载地形',
-      variant: 'green',
-      width: 150,
-      height: 44,
-      onPress: actions.onRetryTerrain,
-    });
-    retryBtn.position.set(Math.round((metrics.width - 150) / 2), Math.round(metrics.height * 0.52));
-    view.addChild(retryBtn);
   } else {
-    const loadingPill = createFeaturePill('正在加载城市地形…');
-    loadingPill.position.set(
-      Math.round((metrics.width - loadingPill.width) / 2),
-      Math.round(metrics.height * 0.48),
+    view.addChild(
+      createTerrainOverlayCard({
+        status: state.terrainStatus === 'error' ? 'error' : 'loading',
+        loadingLabel: '正在加载城市地形…',
+        errorLabel: state.terrainError ?? '地形加载失败',
+        width: metrics.width,
+        centerY: Math.round(metrics.height * 0.5),
+        onRetry: actions.onRetryTerrain,
+      }),
     );
-    view.addChild(loadingPill);
   }
 
-  view.addChild(createCityHud(metrics, state));
+  const hudLayer = new Container();
+  hudLayer.addChild(createCityHud(metrics, state));
+  view.addChild(hudLayer);
 
   return {
     view,
+    updateHud(next) {
+      for (const child of hudLayer.removeChildren()) {
+        child.destroy({ children: true });
+      }
+      hudLayer.addChild(createCityHud(metrics, next));
+    },
     destroy() {
       detachPan();
       terrainHandle?.destroy();

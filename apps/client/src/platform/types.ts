@@ -28,6 +28,9 @@ export interface KeyValueStorage {
 /** 按云存储文件标识与缓存键下载压缩地形二进制。 */
 export type TerrainDownloader = (fileId: string, cacheKey: string) => Promise<Uint8Array>;
 
+/** 按缓存键清除已损坏或失效的本地地形缓存。 */
+export type TerrainCacheEvictor = (cacheKey: string) => void;
+
 /** 前后台切换监听。 */
 export interface LifecycleListener {
   onShow: () => void;
@@ -44,6 +47,12 @@ export interface TextInputRequest {
   onCancel?: () => void;
 }
 
+/** 微信隐私授权事件句柄：仅在实际展示 L2 隐私指引页面后触发曝光上报。 */
+export interface PrivacyAuthorizationRequest {
+  notifyExposed(): void;
+  resolve(agreed: boolean): void;
+}
+
 /** 微信和网页各实现一份，上层只依赖这个接口。 */
 export interface Platform {
   readonly canvas: ICanvas;
@@ -52,9 +61,11 @@ export interface Platform {
   callGame: CallGame;
   storage: KeyValueStorage;
   downloadTerrain: TerrainDownloader;
+  evictTerrainCache: TerrainCacheEvictor;
   onLifecycle(listener: LifecycleListener): () => void;
   requestTextInput(request: TextInputRequest): void;
-  onNeedPrivacyAuthorization(handler: (resolve: (agreed: boolean) => void) => void): () => void;
+  dismissTextInput(): void;
+  onNeedPrivacyAuthorization(handler: (request: PrivacyAuthorizationRequest) => void): () => void;
   now(): number;
   monotonicNow(): number;
   connectInput(renderer: Renderer): void;

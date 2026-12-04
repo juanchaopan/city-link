@@ -4,6 +4,7 @@ import type {
   LifecycleListener,
   Platform,
   SafeInsets,
+  TerrainCacheEvictor,
   TerrainDownloader,
   TextInputRequest,
 } from '../types';
@@ -47,21 +48,29 @@ function createWebStorage(): KeyValueStorage {
   };
 }
 
-function createWebTerrainDownloader(readTerrainFile?: ReadTerrainFile): TerrainDownloader {
+function createWebTerrainCache(readTerrainFile?: ReadTerrainFile): {
+  downloadTerrain: TerrainDownloader;
+  evictTerrainCache: TerrainCacheEvictor;
+} {
   const cache = new Map<string, Uint8Array>();
 
-  return async (fileId, cacheKey) => {
-    const cached = cache.get(cacheKey);
-    if (cached) return cached;
-    if (!readTerrainFile) {
-      throw new Error('网页端未配置地形读取接口');
-    }
-    const bytes = await readTerrainFile(fileId);
-    if (!bytes) {
-      throw new Error(`地形文件不存在：${fileId}`);
-    }
-    cache.set(cacheKey, bytes);
-    return bytes;
+  return {
+    downloadTerrain: async (fileId, cacheKey) => {
+      const cached = cache.get(cacheKey);
+      if (cached) return cached;
+      if (!readTerrainFile) {
+        throw new Error('网页端未配置地形读取接口');
+      }
+      const bytes = await readTerrainFile(fileId);
+      if (!bytes) {
+        throw new Error(`地形文件不存在：${fileId}`);
+      }
+      cache.set(cacheKey, bytes);
+      return bytes;
+    },
+    evictTerrainCache(cacheKey) {
+      cache.delete(cacheKey);
+    },
   };
 }
 
@@ -126,18 +135,31 @@ function createOverlayInputElements(request: TextInputRequest): {
   return { overlay, input, confirmBtn, cancelBtn };
 }
 
-function createWebTextInput(): (request: TextInputRequest) => void {
-  let activeCancel: (() => void) | null = null;
+function createWebTextInput(): {
+  requestTextInput: (request: TextInputRequest) => void;
+  dismissTextInput: () => void;
+} {
+  let activeDismiss: (() => void) | null = null;
 
-  return (request) => {
-    activeCancel?.();
+  const dismissTextInput = () => {
+    activeDismiss?.();
+  };
+
+  const requestTextInput = (request: TextInputRequest) => {
+    dismissTextInput();
 
     const { overlay, input, confirmBtn, cancelBtn } = createOverlayInputElements(request);
     let settled = false;
 
     const cleanup = () => {
       overlay.remove();
-      if (activeCancel === cancel) activeCancel = null;
+      if (activeDismiss === dismiss) activeDismiss = null;
+    };
+
+    const dismiss = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
     };
 
     const confirm = () => {
@@ -154,7 +176,7 @@ function createWebTextInput(): (request: TextInputRequest) => void {
       request.onCancel?.();
     };
 
-    activeCancel = cancel;
+    activeDismiss = dismiss;
     input.addEventListener('input', () => {
       request.onInput?.(input.value);
     });
@@ -168,6 +190,8 @@ function createWebTextInput(): (request: TextInputRequest) => void {
     document.body.append(overlay);
     input.focus();
   };
+
+  return { requestTextInput, dismissTextInput };
 }
 
 export function createWebPlatform(
@@ -185,15 +209,20 @@ export function createWebPlatform(
   canvas.style.width = `${String(width)}px`;
   canvas.style.height = `${String(height)}px`;
 
+  const terrainCache = createWebTerrainCache(readTerrainFile);
+  const textInput = createWebTextInput();
+
   return {
     canvas,
     viewport: size,
     safeInsets: () => ({ ...WEB_SAFE_INSETS }),
     callGame,
     storage: createWebStorage(),
-    downloadTerrain: createWebTerrainDownloader(readTerrainFile),
+    downloadTerrain: terrainCache.downloadTerrain,
+    evictTerrainCache: terrainCache.evictTerrainCache,
     onLifecycle: subscribeWebLifecycle,
-    requestTextInput: createWebTextInput(),
+    requestTextInput: textInput.requestTextInput,
+    dismissTextInput: textInput.dismissTextInput,
     onNeedPrivacyAuthorization: () => () => undefined,
     now: () => Date.now(),
     monotonicNow: () => performance.now(),

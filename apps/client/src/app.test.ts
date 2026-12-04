@@ -1,0 +1,128 @@
+import type { ICanvas } from 'pixi.js';
+import { describe, expect, it, vi } from 'vitest';
+import { bindPlatformEvents } from './app';
+import {
+  buildNamingState,
+  makeLoadingState,
+  type PrivacyAuthorizationHandle,
+  type PrivacyAuthorizationInput,
+  type StartFlowController,
+  type StartFlowState,
+} from './game/start-flow';
+import { createStore } from './game/store';
+import type { Platform, PrivacyAuthorizationRequest } from './platform/types';
+
+function makeFakePlatform(): {
+  platform: Platform;
+  dismissTextInput: ReturnType<typeof vi.fn>;
+  triggerPrivacy: (req: PrivacyAuthorizationRequest) => void;
+} {
+  const dismissTextInput = vi.fn();
+  let privacyHandler: ((req: PrivacyAuthorizationRequest) => void) | null = null;
+  const platform: Platform = {
+    canvas: {} as ICanvas,
+    viewport: () => ({ width: 375, height: 667, resolution: 2 }),
+    safeInsets: () => ({ top: 0, bottom: 0, capsuleRight: 0, capsuleTop: 0, capsuleBottom: 0 }),
+    callGame: vi.fn(),
+    storage: { get: () => null, set: () => undefined, remove: () => undefined },
+    downloadTerrain: vi.fn(),
+    evictTerrainCache: vi.fn(),
+    onLifecycle: () => () => undefined,
+    requestTextInput: vi.fn(),
+    dismissTextInput,
+    onNeedPrivacyAuthorization: (handler) => {
+      privacyHandler = handler;
+      return () => {
+        privacyHandler = null;
+      };
+    },
+    now: () => 0,
+    monotonicNow: () => 0,
+    connectInput: () => undefined,
+  };
+  return {
+    platform,
+    dismissTextInput,
+    triggerPrivacy: (req) => {
+      privacyHandler?.(req);
+    },
+  };
+}
+
+describe('app.ts 平台事件绑定（COR-18）', () => {
+  it('切离 naming 页或进入 naming.submitting 时自动调用 platform.dismissTextInput', () => {
+    const store = createStore<StartFlowState>(makeLoadingState('connecting', 0, '连接中'));
+    const controller = {
+      store,
+      handleHide: vi.fn(),
+      handleShow: vi.fn(() => Promise.resolve()),
+      handleNeedPrivacyAuthorization: vi.fn(),
+    } as unknown as StartFlowController;
+
+    const { platform, dismissTextInput } = makeFakePlatform();
+    const unbind = bindPlatformEvents(controller, platform);
+
+    // 进入 naming 页不触发关闭。
+    const namingIdle = buildNamingState({
+      slotId: 's1',
+      regionName: '青川地区',
+      countryName: '华夏联邦',
+      inputText: '青川市',
+    });
+    store.set(namingIdle);
+    expect(dismissTextInput).not.toHaveBeenCalled();
+
+    // 提交中自动收起输入浮层/软键盘。
+    store.set({ ...namingIdle, submitting: true, canSubmit: false });
+    expect(dismissTextInput).toHaveBeenCalledTimes(1);
+
+    // 提交失败回到可编辑态，再切离 naming 页同样自动关闭。
+    store.set(namingIdle);
+    expect(dismissTextInput).toHaveBeenCalledTimes(1);
+    store.set(makeLoadingState('connecting', 50, '返回'));
+    expect(dismissTextInput).toHaveBeenCalledTimes(2);
+
+    unbind();
+  });
+
+  it('仅当当前确实处于 privacy 界面时才触发平台 notifyExposed', () => {
+    const store = createStore<StartFlowState>(makeLoadingState('connecting', 0, '连接中'));
+    let capturedHandle: PrivacyAuthorizationHandle | null = null;
+    const controller = {
+      store,
+      handleHide: vi.fn(),
+      handleShow: vi.fn(() => Promise.resolve()),
+      handleNeedPrivacyAuthorization: vi.fn((input: PrivacyAuthorizationInput) => {
+        capturedHandle = typeof input === 'function' ? { resolve: input } : input;
+      }),
+    } as unknown as StartFlowController;
+
+    const { platform, triggerPrivacy } = makeFakePlatform();
+    const unbind = bindPlatformEvents(controller, platform);
+
+    const notifyExposed = vi.fn();
+    const resolve = vi.fn();
+    triggerPrivacy({ notifyExposed, resolve });
+
+    const handle = capturedHandle as PrivacyAuthorizationHandle | null;
+    expect(handle).not.toBeNull();
+    // 仍处于 loading 页时调用 notifyExposed 不会误报曝光。
+    handle?.notifyExposed?.();
+    expect(notifyExposed).not.toHaveBeenCalled();
+
+    // 切到 privacy 页后再调用才真正上报曝光。
+    store.set({
+      screen: 'privacy',
+      requiredVersion: 1,
+      submitting: false,
+      errorText: null,
+      activeDocument: null,
+    });
+    handle?.notifyExposed?.();
+    expect(notifyExposed).toHaveBeenCalledTimes(1);
+
+    handle?.resolve(true);
+    expect(resolve).toHaveBeenCalledWith(true);
+    unbind();
+  });
+});

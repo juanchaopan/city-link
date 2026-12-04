@@ -80,6 +80,15 @@ export interface ParchmentPanelResult {
   readonly contentPadding: number;
 }
 
+export interface TerrainOverlayCardOptions {
+  readonly status: 'loading' | 'error';
+  readonly loadingLabel: string;
+  readonly errorLabel: string;
+  readonly width: number;
+  readonly centerY: number;
+  readonly onRetry: () => void;
+}
+
 /** 计算顶部导航安全起始 Y，避开状态栏与微信胶囊顶部。 */
 export function resolveTopBarY(metrics: UiLayoutMetrics): number {
   const base = metrics.capsuleTop > 0 ? metrics.capsuleTop : metrics.top;
@@ -336,6 +345,35 @@ export function createProgressBar(width: number, height: number, progress01: num
     view.addChild(fill);
   }
   return view;
+}
+
+/** 创建地形加载中 / 加载失败重试覆盖层，供 A1 预览页与 1 级空城页共用。 */
+export function createTerrainOverlayCard(options: TerrainOverlayCardOptions): Container {
+  const layer = new Container();
+  if (options.status === 'error') {
+    const errPill = createFeaturePill(options.errorLabel);
+    errPill.position.set(Math.round((options.width - errPill.width) / 2), options.centerY - 30);
+    layer.addChild(errPill);
+
+    const retryBtn = createActionButton({
+      label: '重试加载地形',
+      variant: 'green',
+      width: 150,
+      height: 44,
+      onPress: options.onRetry,
+    });
+    retryBtn.position.set(Math.round((options.width - 150) / 2), options.centerY + 12);
+    layer.addChild(retryBtn);
+    return layer;
+  }
+
+  const loadingPill = createFeaturePill(options.loadingLabel);
+  loadingPill.position.set(
+    Math.round((options.width - loadingPill.width) / 2),
+    options.centerY - 15,
+  );
+  layer.addChild(loadingPill);
+  return layer;
 }
 
 /** 绘制矢量断线图标，全平台表现一致。 */
