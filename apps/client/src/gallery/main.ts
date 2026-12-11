@@ -22,6 +22,7 @@ import {
   GALLERY_FIXED_TIME,
   type GalleryScreenId,
 } from './fixtures';
+import { buildS1EmptyStatesShowcase, buildS4AsyncStatesShowcase } from './showcase-views';
 
 const VALID_SCREENS = new Set<GalleryScreenId>([
   'L1',
@@ -34,6 +35,9 @@ const VALID_SCREENS = new Set<GalleryScreenId>([
   'A2-error',
   'N1',
   'city',
+  'G4',
+  'S1',
+  'S4',
   'n2-optional',
   'n2-required',
   'n3-maintenance',
@@ -72,6 +76,7 @@ const NOOP_ACTIONS: StartFlowUiActions = {
   onStartNewCity: () => undefined,
   onDismissUpdate: () => undefined,
   onRestartUpdate: () => undefined,
+  now: () => GALLERY_FIXED_TIME,
 };
 
 function parseScreenParam(): GalleryScreenId | null {
@@ -80,10 +85,12 @@ function parseScreenParam(): GalleryScreenId | null {
   return VALID_SCREENS.has(param as GalleryScreenId) ? (param as GalleryScreenId) : null;
 }
 
-async function loadShowcaseTerrain(): Promise<TerrainData> {
+async function loadShowcaseTerrain(
+  fileId = 'memory://terrain/c1/v1/c_1_1_1.bin.gz',
+): Promise<TerrainData> {
   const server = createMemoryServer({ now: () => GALLERY_FIXED_TIME });
-  const bytes = await server.readTerrainFile('memory://terrain/c1/v1/c_1_1_1.bin.gz');
-  if (!bytes) throw new Error('效果页无法加载示例地形');
+  const bytes = await server.readTerrainFile(fileId);
+  if (!bytes) throw new Error(`效果页无法加载示例地形：${fileId}`);
   return decodeTerrainBytes(bytes);
 }
 
@@ -167,7 +174,7 @@ function buildOverviewPage(metrics: UiLayoutMetrics, terrain: TerrainData): Cont
   page.addChild(mini);
 
   const hint = createText(
-    '单屏预览：?screen=L1 | L2 | A1 | A1b | A2 | N1 | city | n2-optional | n2-required | n3-maintenance | city-sync-pending',
+    '单屏预览：?screen=L1 | L2 | A1 | A1b | A2 | N1 | city | G4 | S1 | S4 | n2-optional | n2-required | n3-maintenance | city-sync-pending',
     {
       fill: tokens.color.textSecondary,
       fontSize: tokens.fontSize.xs,
@@ -188,15 +195,25 @@ const platform = createWebPlatform(canvas, () => Promise.reject(new Error('效�
 const app = await createStage(platform, tokens.color.navy);
 const { width, height } = platform.viewport();
 const metrics: UiLayoutMetrics = { width, height, ...platform.safeInsets() };
-const terrain = await loadShowcaseTerrain();
 const screenParam = parseScreenParam();
 
-if (screenParam) {
-  const store = createStore(buildGalleryState(screenParam, terrain));
-  const root = createRootView(metrics, store, NOOP_ACTIONS);
-  app.stage.addChild(root.view);
+if (screenParam === 'S1') {
+  app.stage.addChild(buildS1EmptyStatesShowcase(metrics));
+} else if (screenParam === 'S4') {
+  app.stage.addChild(buildS4AsyncStatesShowcase(metrics));
 } else {
-  app.stage.addChild(buildOverviewPage(metrics, terrain));
+  const terrain = await loadShowcaseTerrain();
+  if (screenParam) {
+    const neighborTerrain =
+      screenParam === 'G4'
+        ? await loadShowcaseTerrain('memory://terrain/c1/v1/c_1_1_2.bin.gz')
+        : undefined;
+    const store = createStore(buildGalleryState(screenParam, terrain, neighborTerrain));
+    const root = createRootView(metrics, store, NOOP_ACTIONS);
+    app.stage.addChild(root.view);
+  } else {
+    app.stage.addChild(buildOverviewPage(metrics, terrain));
+  }
 }
 
 app.ticker.addOnce(() => {

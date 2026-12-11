@@ -242,10 +242,10 @@ function drawRailSleepers(g: Graphics, worldPts: readonly WorldPoint[]): void {
     const b = worldPts[i + 1];
     if (!a || !b) continue;
     drawDashedSegment(g, a, b, {
-      length: 9,
-      gap: 13,
+      length: 16,
+      gap: 20,
       color: RAIL_SLEEPER_COLOR,
-      width: 5,
+      width: 10,
     });
   }
 }
@@ -260,12 +260,12 @@ function drawNeighborTrunkLines(
     const worldPts = line.points.map((pt) => neighborTileToWorld(edge, pt.x + 0.5, pt.y + 0.5, 0));
     if (line.kind === 'highway') {
       drawPolyline(g, worldPts);
-      g.stroke({ color: HIGHWAY_BASE_COLOR, width: 26, cap: 'round', join: 'round' });
+      g.stroke({ color: HIGHWAY_BASE_COLOR, width: 50, cap: 'round', join: 'round' });
       drawPolyline(g, worldPts);
-      g.stroke({ color: HIGHWAY_CENTER_COLOR, width: 4, cap: 'round', join: 'round' });
+      g.stroke({ color: HIGHWAY_CENTER_COLOR, width: 8, cap: 'round', join: 'round' });
     } else {
       drawPolyline(g, worldPts);
-      g.stroke({ color: RAIL_BASE_COLOR, width: 14, cap: 'butt', join: 'miter' });
+      g.stroke({ color: RAIL_BASE_COLOR, width: 26, cap: 'butt', join: 'miter' });
       drawRailSleepers(g, worldPts);
     }
   }
@@ -314,13 +314,13 @@ function drawNeighborGuides(g: Graphics, edge: EdgeDirection): void {
   const { sharedA, sharedB, midA, midB } = resolveBorderEndpoints(edge);
   g.moveTo(sharedA.x, sharedA.y)
     .lineTo(sharedB.x, sharedB.y)
-    .stroke({ color: BORDER_DIVIDER_COLOR, width: 6, alpha: 0.65 });
+    .stroke({ color: BORDER_DIVIDER_COLOR, width: 10, alpha: 0.72 });
   drawDashedSegment(g, midA, midB, {
-    length: 36,
-    gap: 28,
+    length: 56,
+    gap: 40,
     color: HALF_LIMIT_DASH_COLOR,
-    width: 5,
-    alpha: 0.45,
+    width: 12,
+    alpha: 0.65,
   });
 }
 
