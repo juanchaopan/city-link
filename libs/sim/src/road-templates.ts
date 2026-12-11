@@ -406,6 +406,7 @@ export interface HighwayContinuationMatch {
   readonly elevated: boolean;
   readonly segmentId: number;
   readonly hasBusySegment: boolean;
+  readonly matchedSegmentIds: readonly number[];
 }
 
 function ensureHighwayLayer(
@@ -803,7 +804,12 @@ function findCollinearLayerMatch(
   if (rejectAmbiguousSingleTile && plannedTiles.length <= 1 && matchedSegIds.size > 1) {
     return undefined;
   }
-  return { elevated, segmentId: matchedSegId, hasBusySegment };
+  return {
+    elevated,
+    segmentId: matchedSegId,
+    hasBusySegment,
+    matchedSegmentIds: Array.from(matchedSegIds),
+  };
 }
 
 function resolveHighwayTileContinuationMatch(
@@ -827,6 +833,7 @@ function resolveHighwayTileContinuationMatch(
         elevated: targetElevated,
         segmentId: sameLayer.segmentId,
         hasBusySegment: sameLayer.hasBusySegment,
+        matchedSegmentIds: Array.from(new Set(sameLayer.segments.map((s) => s.segmentId))),
       }
     );
   }
@@ -836,58 +843,92 @@ function resolveHighwayTileContinuationMatch(
     : undefined;
 }
 
-function mergeHighwayContinuationMatch(
-  prev: HighwayContinuationMatch | undefined,
-  next: HighwayContinuationMatch,
-  targetElevated: boolean,
-): HighwayContinuationMatch {
-  if (!prev) return next;
-  if (prev.elevated === next.elevated) {
-    const segmentId = next.hasBusySegment && !prev.hasBusySegment ? next.segmentId : prev.segmentId;
-    return {
-      elevated: prev.elevated,
-      segmentId,
-      hasBusySegment: prev.hasBusySegment || next.hasBusySegment,
-    };
-  }
-  return prev.elevated === targetElevated ? prev : next;
-}
-
-/**
- * 收集高速路径中属于「同高程端点续接/共线重合」或「跨高程严格共线换级」的既有高速格匹配信息。
- */
-export function collectHighwayContinuationMatches(
-  state: CitySimState,
+function buildHighwayContinuationMatches(
   plannedTiles: readonly number[],
   targetElevated: boolean,
-): ReadonlyMap<number, HighwayContinuationMatch> {
-  const result = new Map<number, HighwayContinuationMatch>();
-  if (plannedTiles.length === 0) return result;
-  const hwMap = collectHighwayTileMeta(state);
+  hwMap: Map<number, HighwayTileLayerMeta>,
+): (HighwayContinuationMatch | undefined)[] {
+  const result = new Array<HighwayContinuationMatch | undefined>(plannedTiles.length);
   if (hwMap.size === 0) return result;
   for (let i = 0; i < plannedTiles.length; i++) {
     const t = plannedTiles[i] ?? -1;
     const entry = hwMap.get(t);
     if (!entry) continue;
-    const match = resolveHighwayTileContinuationMatch(plannedTiles, i, targetElevated, entry);
-    if (match) {
-      result.set(t, mergeHighwayContinuationMatch(result.get(t), match, targetElevated));
-    }
+    result[i] = resolveHighwayTileContinuationMatch(plannedTiles, i, targetElevated, entry);
   }
   return result;
+}
+
+/**
+ * 按路径下标收集高速规划中属于「同高程端点续接/共线重合」或「跨高程严格共线换级」的既有高速格匹配信息。
+ */
+export function collectHighwayContinuationMatches(
+  state: CitySimState,
+  plannedTiles: readonly number[],
+  targetElevated: boolean,
+): readonly (HighwayContinuationMatch | undefined)[] {
+  if (plannedTiles.length === 0) return [];
+  const hwMap = collectHighwayTileMeta(state);
+  return buildHighwayContinuationMatches(plannedTiles, targetElevated, hwMap);
+}
+
+function collectAbsorbedCrossGradeSegmentsByTile(
+  plannedTiles: readonly number[],
+  targetElevated: boolean,
+  continuationMatches: readonly (HighwayContinuationMatch | undefined)[],
+): Map<number, Set<number>> {
+  const absorbedByTile = new Map<number, Set<number>>();
+  for (let i = 0; i < plannedTiles.length; i++) {
+    const match = continuationMatches[i];
+    if (!match || match.elevated === targetElevated) continue;
+    const tile = plannedTiles[i] ?? -1;
+    let segIds = absorbedByTile.get(tile);
+    if (!segIds) {
+      segIds = new Set<number>();
+      absorbedByTile.set(tile, segIds);
+    }
+    for (const segId of match.matchedSegmentIds) {
+      segIds.add(segId);
+    }
+  }
+  return absorbedByTile;
+}
+
+function hasUnabsorbedSegmentInLayer(
+  layer: HighwayLayerMeta | undefined,
+  absorbedSegIds: ReadonlySet<number> | undefined,
+): boolean {
+  if (!layer) return false;
+  if (!absorbedSegIds || absorbedSegIds.size === 0) return layer.segments.length > 0;
+  return layer.segments.some((seg) => !absorbedSegIds.has(seg.segmentId));
+}
+
+function hasUnabsorbedHighwayAtTile(
+  entry: HighwayTileLayerMeta | undefined,
+  absorbedSegIds: ReadonlySet<number> | undefined,
+): boolean {
+  if (!entry) return false;
+  return (
+    hasUnabsorbedSegmentInLayer(entry.ground, absorbedSegIds) ||
+    hasUnabsorbedSegmentInLayer(entry.elevated, absorbedSegIds)
+  );
 }
 
 function findDiagonalHighwayCross(
   t: number,
   next: number,
   hwMap: Map<number, HighwayTileLayerMeta>,
+  absorbedByTile: ReadonlyMap<number, ReadonlySet<number>>,
 ): number | undefined {
   const dx = (next & 255) - (t & 255);
   const dy = (next >> 8) - (t >> 8);
   if (Math.abs(dx) !== 1 || Math.abs(dy) !== 1) return undefined;
   const crossA = tileIndexOf((t & 255) + dx, t >> 8, SIM_MAP_SIZE);
   const crossB = tileIndexOf(t & 255, (t >> 8) + dy, SIM_MAP_SIZE);
-  if (hwMap.has(crossA) && hwMap.has(crossB)) {
+  if (
+    hasUnabsorbedHighwayAtTile(hwMap.get(crossA), absorbedByTile.get(crossA)) &&
+    hasUnabsorbedHighwayAtTile(hwMap.get(crossB), absorbedByTile.get(crossB))
+  ) {
     return Math.min(t, next, crossA, crossB);
   }
   return undefined;
@@ -903,51 +944,52 @@ function dedupeNearbyCenters(rawCenters: number[]): number[] {
   return deduped;
 }
 
-function isTileHighwayContinuation(
-  plannedTiles: readonly number[],
-  index: number,
-  targetElevated: boolean,
-  hwMap: Map<number, HighwayTileLayerMeta>,
-): boolean {
-  const entry = hwMap.get(plannedTiles[index] ?? -1);
-  return (
-    entry !== undefined &&
-    resolveHighwayTileContinuationMatch(plannedTiles, index, targetElevated, entry) !== undefined
-  );
-}
-
 function findNonContinuationDiagonalCross(
   plannedTiles: readonly number[],
   index: number,
-  targetElevated: boolean,
+  continuationMatches: readonly (HighwayContinuationMatch | undefined)[],
   hwMap: Map<number, HighwayTileLayerMeta>,
+  absorbedByTile: ReadonlyMap<number, ReadonlySet<number>>,
 ): number | undefined {
   if (index + 1 >= plannedTiles.length) return undefined;
-  if (
-    isTileHighwayContinuation(plannedTiles, index, targetElevated, hwMap) ||
-    isTileHighwayContinuation(plannedTiles, index + 1, targetElevated, hwMap)
-  ) {
+  if (continuationMatches[index] !== undefined || continuationMatches[index + 1] !== undefined) {
     return undefined;
   }
-  return findDiagonalHighwayCross(plannedTiles[index] ?? -1, plannedTiles[index + 1] ?? -1, hwMap);
+  return findDiagonalHighwayCross(
+    plannedTiles[index] ?? -1,
+    plannedTiles[index + 1] ?? -1,
+    hwMap,
+    absorbedByTile,
+  );
 }
 
 function findHighwayCrossingCenters(
   plannedTiles: readonly number[],
   targetElevated: boolean,
   hwMap: Map<number, HighwayTileLayerMeta>,
+  continuationMatches: readonly (HighwayContinuationMatch | undefined)[],
 ): number[] {
+  const absorbedByTile = collectAbsorbedCrossGradeSegmentsByTile(
+    plannedTiles,
+    targetElevated,
+    continuationMatches,
+  );
   const rawCenters: number[] = [];
   for (let i = 0; i < plannedTiles.length; i++) {
     const t = plannedTiles[i] ?? -1;
-    const entry = hwMap.get(t);
     if (
-      entry &&
-      resolveHighwayTileContinuationMatch(plannedTiles, i, targetElevated, entry) === undefined
+      continuationMatches[i] === undefined &&
+      hasUnabsorbedHighwayAtTile(hwMap.get(t), absorbedByTile.get(t))
     ) {
       rawCenters.push(t);
     }
-    const diag = findNonContinuationDiagonalCross(plannedTiles, i, targetElevated, hwMap);
+    const diag = findNonContinuationDiagonalCross(
+      plannedTiles,
+      i,
+      continuationMatches,
+      hwMap,
+      absorbedByTile,
+    );
     if (diag !== undefined) rawCenters.push(diag);
   }
   return dedupeNearbyCenters(rawCenters);
@@ -1012,6 +1054,7 @@ export function detectAutoInterchanges(
     elevated?: boolean;
     template?: InterchangeTemplateKind;
     config?: BalanceConfig;
+    continuationMatches?: readonly (HighwayContinuationMatch | undefined)[];
   } = {},
 ): PlannedInterchangeItem[] {
   if (grade !== 'highway' || plannedTiles.length === 0) return [];
@@ -1021,8 +1064,16 @@ export function detectAutoInterchanges(
   const targetElevated = Boolean(options.elevated);
   const template: InterchangeTemplateKind = options.template ?? 'trumpet';
   const config = options.config ?? BALANCE_CONFIG_V1;
+  const continuationMatches =
+    options.continuationMatches ??
+    buildHighwayContinuationMatches(plannedTiles, targetElevated, hwMap);
   const items: PlannedInterchangeItem[] = [];
-  for (const centerTile of findHighwayCrossingCenters(plannedTiles, targetElevated, hwMap)) {
+  for (const centerTile of findHighwayCrossingCenters(
+    plannedTiles,
+    targetElevated,
+    hwMap,
+    continuationMatches,
+  )) {
     if (hasExistingInterchangeAt(state, centerTile)) continue;
     items.push(buildPlannedInterchangeItem(state, terrain, centerTile, template, config));
   }

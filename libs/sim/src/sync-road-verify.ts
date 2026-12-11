@@ -253,9 +253,10 @@ export class MutableRoadOccupancy {
   };
 }
 
-/** 构造同层道路格键（按普通路 / 高速路分层隔离）。 */
-export function roadLayerTileKey(grade: RoadGrade, tileIndex: number): number {
-  return (grade === 'highway' ? MAP_TILE_COUNT : 0) + tileIndex;
+/** 构造同层道路格键（按普通路 / 地面高速 / 高架高速三层隔离）。 */
+export function roadLayerTileKey(grade: RoadGrade, elevated: boolean, tileIndex: number): number {
+  const layer = grade !== 'highway' ? 0 : elevated ? 2 : 1;
+  return layer * MAP_TILE_COUNT + tileIndex;
 }
 
 /** 记录本批 `roadsRemove` 中原已核路段各格的历史规格，供局部换等级拆分旧段时单次抵扣。 */
@@ -266,7 +267,7 @@ export function recordRemovedRoadTileCredits(
 ): void {
   const incomingCost = computeRoadTileUnitCost(seg.grade, seg.elevated, 'flat', config);
   for (const tile of seg.tiles) {
-    const key = roadLayerTileKey(seg.grade, tile);
+    const key = roadLayerTileKey(seg.grade, seg.elevated, tile);
     const existing = credits.get(key);
     if (!existing || existing.creditBudget !== undefined) {
       credits.set(key, { grade: seg.grade, elevated: seg.elevated });
@@ -288,7 +289,7 @@ export function recordCancelledBuildRoadTileCredits(
   if (priorCreditAmount <= 0 || seg.tiles.length === 0) return;
   const budget = { value: priorCreditAmount };
   for (const tile of seg.tiles) {
-    const key = roadLayerTileKey(seg.grade, tile);
+    const key = roadLayerTileKey(seg.grade, seg.elevated, tile);
     if (!credits.has(key)) {
       credits.set(key, { grade: seg.grade, elevated: seg.elevated, creditBudget: budget });
     }
@@ -321,11 +322,12 @@ export function isRoadUpsertLevelAllowed(
 
 function consumeRemovedTileCredit(
   grade: RoadGrade,
+  elevated: boolean,
   tileIndex: number,
   credits: Map<number, RemovedRoadTileSpec> | undefined,
 ): RemovedRoadTileSpec | undefined {
   if (!credits) return undefined;
-  const key = roadLayerTileKey(grade, tileIndex);
+  const key = roadLayerTileKey(grade, elevated, tileIndex);
   const spec = credits.get(key);
   if (spec) credits.delete(key);
   return spec;
@@ -379,7 +381,7 @@ function computeFlatRoadDeltaCost(params: {
     const existingStaticUnitCost = existingSpec
       ? computeRoadTileUnitCost(existingSpec.grade, existingSpec.elevated, 'flat', config)
       : 0;
-    const credit = consumeRemovedTileCredit(road.grade, tile, removedCredits);
+    const credit = consumeRemovedTileCredit(road.grade, road.elevated, tile, removedCredits);
     const removedRawStaticUnitCost = credit
       ? computeRoadTileUnitCost(credit.grade, credit.elevated, 'flat', config)
       : 0;
@@ -450,7 +452,7 @@ function computeNewTerrainTilePriorCredit(params: {
   const existingStaticUnitCost = existingSpec
     ? computeImmutableOldUnitCost(ct, existingSpec, terrain, config)
     : 0;
-  const credit = consumeRemovedTileCredit(road.grade, ct.tileIndex, removedCredits);
+  const credit = consumeRemovedTileCredit(road.grade, road.elevated, ct.tileIndex, removedCredits);
   const removedRawStaticUnitCost = credit
     ? computeImmutableOldUnitCost(ct, credit, terrain, config)
     : 0;

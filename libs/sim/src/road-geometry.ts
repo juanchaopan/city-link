@@ -419,15 +419,17 @@ function matchesPlanTileCollinearWithDirMask(
   planTiles: readonly number[],
   sharedTile: number,
   segMask: number,
+  isPlanIndexEligible?: (index: number) => boolean,
 ): boolean {
   for (let i = 0; i < planTiles.length; i++) {
     if (planTiles[i] !== sharedTile) continue;
+    if (isPlanIndexEligible && !isPlanIndexEligible(i)) continue;
     if (isPlanTileCollinearWithDirMask(planTiles, i, segMask)) return true;
   }
   return false;
 }
 
-/** 统计既有路段与规划命中格集合之间的去重共享格数、首个共享格与是否包含换级格。 */
+/** 统计既有路段与规划命中格集合之间的去重共享格数（封顶为 2，仅区分 0 / 1 / ≥2）、首个共享格与是否包含换级格。 */
 export function summarizeSegmentTileOverlap(
   segTiles: Iterable<number>,
   isTileMatched: (tile: number) => boolean,
@@ -457,11 +459,14 @@ export function isSegmentCollinearWithPlanAtTile(
   segTiles: ArrayLike<number>,
   planTiles: readonly number[],
   sharedTile: number,
+  isPlanIndexEligible?: (index: number) => boolean,
 ): boolean {
   for (let s = 0; s < segTiles.length; s++) {
     if (segTiles[s] !== sharedTile) continue;
     const segMask = getTileDirMaskAtIndex(segTiles, s);
-    if (matchesPlanTileCollinearWithDirMask(planTiles, sharedTile, segMask)) return true;
+    if (matchesPlanTileCollinearWithDirMask(planTiles, sharedTile, segMask, isPlanIndexEligible)) {
+      return true;
+    }
   }
   return false;
 }

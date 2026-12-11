@@ -333,7 +333,7 @@ interface PlannedTileEvalContext {
   readonly elevated: boolean;
   readonly newMaint: number;
   readonly existingRoads: RoadOccupancyLookup;
-  readonly highwayContinuationMatches: ReadonlyMap<number, HighwayContinuationMatch>;
+  readonly highwayContinuationMatches: readonly (HighwayContinuationMatch | undefined)[];
   readonly terrain: SimTerrainView;
   readonly clearedForestBits: Uint8Array;
   readonly config: BalanceConfig;
@@ -341,6 +341,7 @@ interface PlannedTileEvalContext {
 
 function accumulatePlannedTile(
   tile: ClassifiedRoadTile,
+  index: number,
   ctx: PlannedTileEvalContext,
   acc: EvalAccum,
 ): void {
@@ -348,7 +349,7 @@ function accumulatePlannedTile(
   const sameLayer = resolveSameLayerExisting(
     ctx.grade,
     info,
-    ctx.highwayContinuationMatches.get(tile.tileIndex),
+    ctx.highwayContinuationMatches[index],
   );
   const needsForestClear = hasForestAt(ctx.terrain, ctx.clearedForestBits, tile.tileIndex);
   acc.roadFullCost += tile.unitCost;
@@ -454,7 +455,7 @@ function evaluatePlannedRoadTiles(ctx: {
   grade: RoadGrade;
   elevated: boolean;
   existingRoads: RoadOccupancyLookup;
-  highwayContinuationMatches: ReadonlyMap<number, HighwayContinuationMatch>;
+  highwayContinuationMatches: readonly (HighwayContinuationMatch | undefined)[];
   terrain: SimTerrainView;
   clearedForestBits: Uint8Array;
   config: BalanceConfig;
@@ -472,8 +473,9 @@ function evaluatePlannedRoadTiles(ctx: {
     hasBusyRoad: false,
   };
   const stepCtx = { ...ctx, planLength: ctx.classifiedTiles.length, newMaint };
-  for (const tile of ctx.classifiedTiles) {
-    accumulatePlannedTile(tile, stepCtx, acc);
+  for (let index = 0; index < ctx.classifiedTiles.length; index++) {
+    const tile = ctx.classifiedTiles[index];
+    if (tile) accumulatePlannedTile(tile, index, stepCtx, acc);
   }
   if (
     ctx.grade !== 'highway' &&
@@ -561,7 +563,7 @@ function computeRoadDurationForPlan(
   return baseSec;
 }
 
-const EMPTY_HIGHWAY_MATCH_MAP: ReadonlyMap<number, HighwayContinuationMatch> = new Map();
+const EMPTY_HIGHWAY_MATCHES: readonly (HighwayContinuationMatch | undefined)[] = [];
 
 function collectPlanErrors(ctx: {
   unlocked: boolean;
@@ -602,7 +604,7 @@ export function previewRoadPlan(
   const highwayContinuationMatches =
     input.grade === 'highway'
       ? collectHighwayContinuationMatches(state, pathTiles, elevated)
-      : EMPTY_HIGHWAY_MATCH_MAP;
+      : EMPTY_HIGHWAY_MATCHES;
   const evalRes = evaluatePlannedRoadTiles({
     state,
     classifiedTiles: classified.tiles,
@@ -624,6 +626,7 @@ export function previewRoadPlan(
     elevated,
     ...(input.interchangeTemplate !== undefined ? { template: input.interchangeTemplate } : {}),
     config,
+    continuationMatches: highwayContinuationMatches,
   });
 
   return assembleRoadPlanPreview({

@@ -1939,7 +1939,7 @@ describe('road-planner & road-actions', () => {
       }
     }
 
-    // 同格一次命中同高程、一次命中跨高程时，正逆向遍历均固定优先保留同高程匹配
+    // 同格一次命中跨高程、一次命中同高程时，按路径下标独立匹配且正逆向结果对称
     const mixedState = createCitySimState({ level: 8, money: 50_000_000 });
     const groundId = addRoadSegment(mixedState, {
       grade: 'highway',
@@ -1962,13 +1962,274 @@ describe('road-planner & road-actions', () => {
     expect(groundId).toBeGreaterThan(0);
     const fwdTiles = buildSnappedPolyline(forwardSquare, SIM_MAP_SIZE).tiles;
     const revTiles = buildSnappedPolyline(reverseSquare, SIM_MAP_SIZE).tiles;
-    const fwdMatch = collectHighwayContinuationMatches(mixedState, fwdTiles, true).get(
-      tileIndexOf(10, 10),
-    );
-    const revMatch = collectHighwayContinuationMatches(mixedState, revTiles, true).get(
-      tileIndexOf(10, 10),
-    );
-    expect(fwdMatch).toMatchObject({ elevated: true, segmentId: elevId });
-    expect(revMatch).toMatchObject({ elevated: true, segmentId: elevId });
+    const fwdMatches = collectHighwayContinuationMatches(mixedState, fwdTiles, true);
+    const revMatches = collectHighwayContinuationMatches(mixedState, revTiles, true);
+    expect(fwdMatches[0]).toMatchObject({ elevated: false, segmentId: groundId });
+    expect(fwdMatches[8]).toMatchObject({ elevated: true, segmentId: elevId });
+    expect(revMatches[0]).toMatchObject({ elevated: true, segmentId: elevId });
+    expect(revMatches[8]).toMatchObject({ elevated: false, segmentId: groundId });
+  });
+
+  it('同格双高程混叠高速在正逆向闭合高架提交时分拆与费用完全对称', () => {
+    const terrain = createFlatTerrain();
+    const forwardSquare = [
+      { x: 10, y: 10 },
+      { x: 12, y: 10 },
+      { x: 12, y: 12 },
+      { x: 10, y: 12 },
+      { x: 10, y: 10 },
+    ] as const;
+    const reverseSquare = [
+      { x: 10, y: 10 },
+      { x: 10, y: 12 },
+      { x: 12, y: 12 },
+      { x: 12, y: 10 },
+      { x: 10, y: 10 },
+    ] as const;
+
+    for (const waypoints of [forwardSquare, reverseSquare]) {
+      const symState = createCitySimState({ level: 8, money: 50_000_000 });
+      const gId = addRoadSegment(symState, {
+        grade: 'highway',
+        elevated: false,
+        tiles: [tileIndexOf(8, 10), tileIndexOf(9, 10), tileIndexOf(10, 10)],
+        status: 'active',
+      });
+      const eId = addRoadSegment(symState, {
+        grade: 'highway',
+        elevated: true,
+        tiles: [
+          tileIndexOf(10, 8),
+          tileIndexOf(10, 9),
+          tileIndexOf(10, 10),
+          tileIndexOf(10, 11),
+          tileIndexOf(10, 12),
+        ],
+        status: 'active',
+      });
+      const symPlan = previewRoadPlan(symState, terrain, {
+        grade: 'highway',
+        elevated: true,
+        waypoints,
+      });
+      expect(symPlan.valid).toBe(true);
+      expect(symPlan.roadCost).toBe(50_000 + 6 * 85_000);
+      expect(symPlan.interchanges).toHaveLength(1);
+      expect(symPlan.interchanges[0]?.centerTile).toBe(tileIndexOf(10, 12));
+      const symCommit = commitRoadPlan(symState, terrain, symPlan, 700_000);
+      if (!symCommit.ok) throw new Error('commit failed');
+      expect(symCommit.syncDelta.roadsRemove).toEqual([gId]);
+      expect(getRoadSegment(symState, eId)?.tiles).toHaveLength(5);
+      const upOrders = symCommit.syncDelta.constructionsUpsert.filter((c) => c.kind === 'upgrade');
+      const roadBuildOrders = symCommit.syncDelta.constructionsUpsert.filter(
+        (c) => c.kind === 'build' && getRoadSegment(symState, c.objectId) !== undefined,
+      );
+      expect(upOrders).toHaveLength(1);
+      expect(upOrders[0]?.paid).toBe(50_000);
+      expect(roadBuildOrders).toHaveLength(1);
+      expect(roadBuildOrders[0]?.paid).toBe(6 * 85_000);
+    }
+  });
+
+  it('P 字形同高程高速在同格端点续接与垂直穿过分别按下标计费并生成 1 座立交', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const pWaypoints = [
+      { x: 10, y: 10 },
+      { x: 12, y: 10 },
+      { x: 12, y: 12 },
+      { x: 10, y: 12 },
+      { x: 10, y: 9 },
+    ] as const;
+
+    for (const [elevated, unitCost] of [
+      [true, 85_000],
+      [false, 35_000],
+    ] as const) {
+      const state = createCitySimState({ level: 8, money: 50_000_000 });
+      const { roadId: segAId } = mustCommitRoad(
+        state,
+        terrain,
+        {
+          grade: 'highway',
+          elevated,
+          waypoints: [
+            { x: 8, y: 10 },
+            { x: 10, y: 10 },
+          ],
+        },
+        1_000,
+      );
+      scheduler.tick(state, 300_000);
+
+      const plan = previewRoadPlan(state, terrain, {
+        grade: 'highway',
+        elevated,
+        waypoints: pWaypoints,
+      });
+      expect(plan.valid).toBe(true);
+      expect(plan.tiles).toHaveLength(10);
+      expect(plan.tiles[0]).toMatchObject({ action: 'unchanged', tileCost: 0 });
+      expect(plan.tiles[8]).toMatchObject({ action: 'new', tileCost: unitCost });
+      expect(plan.roadCost).toBe(9 * unitCost);
+      expect(plan.interchanges).toHaveLength(1);
+      expect(plan.interchanges[0]?.centerTile).toBe(tileIndexOf(10, 10));
+
+      const committed = commitRoadPlan(state, terrain, plan, 310_000);
+      expect(committed.ok).toBe(true);
+      if (!committed.ok) return;
+      expect(committed.syncDelta.roadsRemove).toEqual([]);
+      expect(getRoadSegment(state, segAId)?.tiles).toHaveLength(3);
+      expect(committed.createdRoadIds).toHaveLength(1);
+      expect(getRoadSegment(state, committed.createdRoadIds[0] ?? 0)?.tiles).toHaveLength(10);
+    }
+  });
+
+  it('闭合高架单边共线接水平地面高速仅建 1 笔升级工地且无孤立立交', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const cases = [
+      {
+        label: 'forward',
+        upgradeIdx: 0,
+        newIdx: 8,
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 12, y: 10 },
+          { x: 12, y: 12 },
+          { x: 10, y: 12 },
+          { x: 10, y: 10 },
+        ],
+      },
+      {
+        label: 'reverse',
+        upgradeIdx: 8,
+        newIdx: 0,
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 10, y: 12 },
+          { x: 12, y: 12 },
+          { x: 12, y: 10 },
+          { x: 10, y: 10 },
+        ],
+      },
+    ] as const;
+
+    for (const tc of cases) {
+      const state = createCitySimState({ level: 8, money: 50_000_000 });
+      const { roadId: segAId } = mustCommitRoad(
+        state,
+        terrain,
+        {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 8, y: 10 },
+            { x: 10, y: 10 },
+          ],
+        },
+        1_000,
+      );
+      scheduler.tick(state, 300_000);
+
+      const plan = previewRoadPlan(state, terrain, {
+        grade: 'highway',
+        elevated: true,
+        waypoints: tc.waypoints,
+      });
+      expect(plan.valid, tc.label).toBe(true);
+      expect(plan.roadCost, tc.label).toBe(50_000 + 8 * 85_000);
+      expect(plan.interchanges, tc.label).toHaveLength(0);
+      expect(plan.tiles[tc.upgradeIdx]).toMatchObject({ action: 'upgrade', tileCost: 50_000 });
+      expect(plan.tiles[tc.newIdx]).toMatchObject({ action: 'new', tileCost: 85_000 });
+
+      const committed = commitRoadPlan(state, terrain, plan, 310_000);
+      if (!committed.ok) throw new Error(`${tc.label} commit failed`);
+      expect(committed.syncDelta.roadsRemove).toEqual([segAId]);
+      const upOrder = committed.syncDelta.constructionsUpsert.find((c) => c.kind === 'upgrade');
+      const buildOrder = committed.syncDelta.constructionsUpsert.find((c) => c.kind === 'build');
+      expect(committed.syncDelta.constructionsUpsert).toHaveLength(2);
+      expect(upOrder).toMatchObject({ paid: 50_000 });
+      expect(buildOrder).toMatchObject({ paid: 8 * 85_000 });
+      expect(upOrder && getRoadSegment(state, upOrder.objectId)?.tiles).toEqual([
+        tileIndexOf(10, 10),
+      ]);
+      expect(buildOrder && getRoadSegment(state, buildOrder.objectId)?.tiles).toHaveLength(8);
+      const trimmedA = listRoadSegments(state).find(
+        (r) =>
+          getRoadSegment(state, r.id)?.status === 'active' && r.grade === 'highway' && !r.elevated,
+      );
+      expect(trimmedA?.tiles).toEqual([tileIndexOf(8, 10), tileIndexOf(9, 10)]);
+    }
+  });
+
+  it('闭合高架吸收共线水平地面高速后，同格另有未吸收对角地面高速时仍保留立交且不拆对角段', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const forwardSquare = [
+      { x: 10, y: 10 },
+      { x: 12, y: 10 },
+      { x: 12, y: 12 },
+      { x: 10, y: 12 },
+      { x: 10, y: 10 },
+    ] as const;
+    const reverseSquare = [
+      { x: 10, y: 10 },
+      { x: 10, y: 12 },
+      { x: 12, y: 12 },
+      { x: 12, y: 10 },
+      { x: 10, y: 10 },
+    ] as const;
+
+    for (const waypoints of [forwardSquare, reverseSquare]) {
+      const state = createCitySimState({ level: 8, money: 50_000_000 });
+      const { roadId: segAId } = mustCommitRoad(
+        state,
+        terrain,
+        {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 8, y: 10 },
+            { x: 10, y: 10 },
+          ],
+        },
+        1_000,
+      );
+      scheduler.tick(state, 300_000);
+      const { roadId: segDId } = mustCommitRoad(
+        state,
+        terrain,
+        {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 8, y: 8 },
+            { x: 10, y: 10 },
+          ],
+        },
+        310_000,
+      );
+      scheduler.tick(state, 650_000);
+
+      const plan = previewRoadPlan(state, terrain, {
+        grade: 'highway',
+        elevated: true,
+        waypoints,
+      });
+      expect(plan.valid).toBe(true);
+      expect(plan.roadCost).toBe(50_000 + 8 * 85_000);
+      expect(plan.interchanges).toHaveLength(1);
+      expect(plan.interchanges[0]?.centerTile).toBe(tileIndexOf(10, 10));
+
+      const committed = commitRoadPlan(state, terrain, plan, 660_000);
+      if (!committed.ok) throw new Error('commit failed');
+      expect(committed.syncDelta.roadsRemove).toEqual([segAId]);
+      expect(getRoadSegment(state, segDId)?.tiles).toEqual([
+        tileIndexOf(8, 8),
+        tileIndexOf(9, 9),
+        tileIndexOf(10, 10),
+      ]);
+    }
   });
 });

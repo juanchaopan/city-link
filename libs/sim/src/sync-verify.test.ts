@@ -7605,4 +7605,330 @@ describe('道路地形与等级解锁校验（#30）', () => {
       expectedInterchangeCount: 0,
     });
   });
+
+  it('P 字形同高程高速（高架与地面）建与 10s 撤销同步全程零纠偏', () => {
+    const terrain = createFlatTestTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const pWaypoints = [
+      { x: 10, y: 10 },
+      { x: 12, y: 10 },
+      { x: 12, y: 12 },
+      { x: 10, y: 12 },
+      { x: 10, y: 9 },
+    ] as const;
+
+    for (const [label, elevated, unitCost] of [
+      ['p-elevated', true, 85_000],
+      ['p-ground', false, 35_000],
+    ] as const) {
+      const sim = createCitySimState({ level: 8, money: 50_000_000 });
+      const harness = createSimSyncServerHarness({ level: 8, initialMoney: 50_000_000, terrain });
+      let now = BASE_TIME + 1_000;
+
+      const baseCommit = commitRoadPlan(
+        sim,
+        terrain,
+        previewRoadPlan(sim, terrain, {
+          grade: 'highway',
+          elevated,
+          waypoints: [
+            { x: 8, y: 10 },
+            { x: 10, y: 10 },
+          ],
+        }),
+        now,
+      );
+      if (!baseCommit.ok) throw new Error(`${label}-base failed`);
+      const baseSync = harness.push(baseCommit.syncDelta, now);
+      expect(baseSync.adjustDelta, `${label}-base`).toBe(0);
+      expect(baseSync.audit.clipped, `${label}-base`).toBe(false);
+
+      now += 300_000;
+      scheduler.tick(sim, now);
+
+      now += 2_000;
+      const pPlan = previewRoadPlan(sim, terrain, {
+        grade: 'highway',
+        elevated,
+        waypoints: pWaypoints,
+      });
+      expect(pPlan.valid, label).toBe(true);
+      expect(pPlan.roadCost, label).toBe(9 * unitCost);
+      expect(pPlan.interchanges, label).toHaveLength(1);
+      const pCommit = commitRoadPlan(sim, terrain, pPlan, now);
+      if (!pCommit.ok) throw new Error(`${label}-p failed`);
+      const pSync = harness.push(pCommit.syncDelta, now);
+      expect(pSync.adjustDelta, `${label}-commit`).toBe(0);
+      expect(pSync.audit.clipped, `${label}-commit`).toBe(false);
+      expect(harness.getState().serverMoney).toBe(sim.money);
+
+      now += 4_000;
+      const undoRes = undoLastAction(sim, pCommit.undoRecord, now);
+      if (!undoRes.ok) throw new Error(`${label}-undo failed`);
+      const undoSync = harness.push(undoRes.syncDelta, now);
+      expect(undoSync.adjustDelta, `${label}-undo-sync`).toBe(0);
+      expect(undoSync.audit.clipped, `${label}-undo-sync`).toBe(false);
+      expect(harness.getState().serverMoney).toBe(sim.money);
+    }
+  });
+
+  it('闭合高架单边共线接水平地面高速（正逆向）建/10s 撤销/D8 取消全链路零纠偏', () => {
+    const terrain = createFlatTestTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const forwardSquare = [
+      { x: 10, y: 10 },
+      { x: 12, y: 10 },
+      { x: 12, y: 12 },
+      { x: 10, y: 12 },
+      { x: 10, y: 10 },
+    ] as const;
+    const reverseSquare = [
+      { x: 10, y: 10 },
+      { x: 10, y: 12 },
+      { x: 12, y: 12 },
+      { x: 12, y: 10 },
+      { x: 10, y: 10 },
+    ] as const;
+
+    const setupCollinearLoop = (label: string, waypoints: readonly { x: number; y: number }[]) => {
+      const sim = createCitySimState({ level: 8, money: 50_000_000 });
+      const harness = createSimSyncServerHarness({ level: 8, initialMoney: 50_000_000, terrain });
+      let now = BASE_TIME + 1_000;
+
+      const baseCommit = commitRoadPlan(
+        sim,
+        terrain,
+        previewRoadPlan(sim, terrain, {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 8, y: 10 },
+            { x: 10, y: 10 },
+          ],
+        }),
+        now,
+      );
+      if (!baseCommit.ok) throw new Error(`${label}-base failed`);
+      const segAId = baseCommit.createdRoadIds[0];
+      expect(harness.push(baseCommit.syncDelta, now).adjustDelta).toBe(0);
+
+      now += 300_000;
+      scheduler.tick(sim, now);
+
+      now += 2_000;
+      const loopPlan = previewRoadPlan(sim, terrain, {
+        grade: 'highway',
+        elevated: true,
+        waypoints,
+      });
+      expect(loopPlan.valid, label).toBe(true);
+      expect(loopPlan.roadCost, label).toBe(50_000 + 8 * 85_000);
+      expect(loopPlan.interchanges, label).toHaveLength(0);
+
+      const loopCommit = commitRoadPlan(sim, terrain, loopPlan, now);
+      if (!loopCommit.ok) throw new Error(`${label}-loop failed`);
+      expect(loopCommit.syncDelta.roadsRemove).toEqual([segAId]);
+      const upOrder = loopCommit.syncDelta.constructionsUpsert.find((c) => c.kind === 'upgrade');
+      const buildOrder = loopCommit.syncDelta.constructionsUpsert.find((c) => c.kind === 'build');
+      expect(upOrder).toMatchObject({ paid: 50_000 });
+      expect(buildOrder).toMatchObject({ paid: 8 * 85_000 });
+
+      const loopSync = harness.push(loopCommit.syncDelta, now);
+      expect(loopSync.adjustDelta, `${label}-commit`).toBe(0);
+      expect(loopSync.audit.clipped, `${label}-commit`).toBe(false);
+      expect(harness.getState().serverMoney).toBe(sim.money);
+
+      const verifiedTrimmed = harness
+        .getState()
+        .verified.roads.find((r) => r.tiles.includes(tileIndexOf(8, 10)));
+      expect(verifiedTrimmed?.tiles).toEqual([tileIndexOf(8, 10), tileIndexOf(9, 10)]);
+      return { sim, harness, now, loopCommit, orderIds: [upOrder?.id ?? 0, buildOrder?.id ?? 0] };
+    };
+
+    const runUndoCase = (label: string, waypoints: readonly { x: number; y: number }[]) => {
+      const ctx = setupCollinearLoop(`${label}-undo`, waypoints);
+      const undoNow = ctx.now + 4_000;
+      const undoRes = undoLastAction(ctx.sim, ctx.loopCommit.undoRecord, undoNow);
+      if (!undoRes.ok) throw new Error(`${label}-undo failed`);
+      const undoSync = ctx.harness.push(undoRes.syncDelta, undoNow);
+      expect(undoSync.adjustDelta, `${label}-undo-sync`).toBe(0);
+      expect(undoSync.audit.clipped, `${label}-undo-sync`).toBe(false);
+      expect(ctx.harness.getState().serverMoney).toBe(ctx.sim.money);
+    };
+
+    const runD8CancelCase = (label: string, waypoints: readonly { x: number; y: number }[]) => {
+      const ctx = setupCollinearLoop(`${label}-d8`, waypoints);
+      const cancelNow = ctx.now + 15_000;
+      for (const cId of ctx.orderIds) {
+        const cancelRes = cancelConstruction(ctx.sim, cId, cancelNow);
+        if (!cancelRes.ok) throw new Error(`${label}-d8-${String(cId)} failed`);
+        expect(cancelRes.fullRefund).toBe(false);
+        const cancelSync = ctx.harness.push(cancelRes.syncDelta, cancelNow);
+        expect(cancelSync.adjustDelta, `${label}-d8-sync-${String(cId)}`).toBe(0);
+        expect(cancelSync.audit.clipped, `${label}-d8-sync-${String(cId)}`).toBe(false);
+        expect(ctx.harness.getState().serverMoney).toBe(ctx.sim.money);
+      }
+    };
+
+    runUndoCase('closed-collinear-fwd', forwardSquare);
+    runD8CancelCase('closed-collinear-fwd', forwardSquare);
+    runUndoCase('closed-collinear-rev', reverseSquare);
+    runD8CancelCase('closed-collinear-rev', reverseSquare);
+  });
+
+  it('闭合高架吸收共线水平高速后对角地面高速反例与同格双高程混叠正逆向同步零纠偏', () => {
+    const terrain = createFlatTestTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const forwardSquare = [
+      { x: 10, y: 10 },
+      { x: 12, y: 10 },
+      { x: 12, y: 12 },
+      { x: 10, y: 12 },
+      { x: 10, y: 10 },
+    ] as const;
+    const reverseSquare = [
+      { x: 10, y: 10 },
+      { x: 10, y: 12 },
+      { x: 12, y: 12 },
+      { x: 12, y: 10 },
+      { x: 10, y: 10 },
+    ] as const;
+
+    const commitAndSync = (
+      sim: ReturnType<typeof createCitySimState>,
+      harness: ReturnType<typeof createSimSyncServerHarness>,
+      input: Parameters<typeof previewRoadPlan>[2],
+      nowMs: number,
+      tag: string,
+    ) => {
+      const plan = previewRoadPlan(sim, terrain, input);
+      expect(plan.valid, tag).toBe(true);
+      const committed = commitRoadPlan(sim, terrain, plan, nowMs);
+      if (!committed.ok) throw new Error(`${tag} commit failed`);
+      const syncRes = harness.push(committed.syncDelta, nowMs);
+      expect(syncRes.adjustDelta, `${tag}-adjustDelta`).toBe(0);
+      expect(syncRes.audit.clipped, `${tag}-clipped`).toBe(false);
+      expect(harness.getState().serverMoney, `${tag}-money`).toBe(sim.money);
+      return { plan, committed };
+    };
+
+    // 1) 反例：同格同时存在水平地面高速 segA 与对角地面高速 segD，吸收 segA 后仍与 segD 生成立交
+    for (const [label, waypoints] of [
+      ['diag-counter-fwd', forwardSquare],
+      ['diag-counter-rev', reverseSquare],
+    ] as const) {
+      const sim = createCitySimState({ level: 8, money: 50_000_000 });
+      const harness = createSimSyncServerHarness({ level: 8, initialMoney: 50_000_000, terrain });
+      let now = BASE_TIME + 1_000;
+      const { committed: segA } = commitAndSync(
+        sim,
+        harness,
+        {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 8, y: 10 },
+            { x: 10, y: 10 },
+          ],
+        },
+        now,
+        `${label}-segA`,
+      );
+      now += 300_000;
+      scheduler.tick(sim, now);
+
+      now += 2_000;
+      commitAndSync(
+        sim,
+        harness,
+        {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 8, y: 8 },
+            { x: 10, y: 10 },
+          ],
+        },
+        now,
+        `${label}-segD`,
+      );
+      now += 300_000;
+      scheduler.tick(sim, now);
+
+      now += 2_000;
+      const { plan, committed } = commitAndSync(
+        sim,
+        harness,
+        { grade: 'highway', elevated: true, waypoints },
+        now,
+        `${label}-loop`,
+      );
+      expect(plan.interchanges, label).toHaveLength(1);
+      expect(plan.interchanges[0]?.centerTile, label).toBe(tileIndexOf(10, 10));
+      expect(committed.syncDelta.roadsRemove, label).toEqual([segA.createdRoadIds[0] ?? 0]);
+    }
+
+    // 2) 同格双高程混叠（水平地面 segA + 垂直高架 segE）：正逆向建与 10s 撤销均零纠偏
+    for (const [label, waypoints] of [
+      ['dual-elev-fwd', forwardSquare],
+      ['dual-elev-rev', reverseSquare],
+    ] as const) {
+      const sim = createCitySimState({ level: 8, money: 50_000_000 });
+      const harness = createSimSyncServerHarness({ level: 8, initialMoney: 50_000_000, terrain });
+      let now = BASE_TIME + 1_000;
+      commitAndSync(
+        sim,
+        harness,
+        {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 8, y: 10 },
+            { x: 10, y: 10 },
+          ],
+        },
+        now,
+        `${label}-segA`,
+      );
+      now += 300_000;
+      scheduler.tick(sim, now);
+
+      now += 2_000;
+      commitAndSync(
+        sim,
+        harness,
+        {
+          grade: 'highway',
+          elevated: true,
+          waypoints: [
+            { x: 10, y: 8 },
+            { x: 10, y: 14 },
+          ],
+        },
+        now,
+        `${label}-segE`,
+      );
+      now += 3_000_000;
+      scheduler.tick(sim, now);
+
+      now += 2_000;
+      const { plan, committed } = commitAndSync(
+        sim,
+        harness,
+        { grade: 'highway', elevated: true, waypoints },
+        now,
+        `${label}-loop`,
+      );
+      expect(plan.roadCost, label).toBe(50_000 + 6 * 85_000);
+      expect(plan.interchanges, label).toHaveLength(0);
+
+      now += 4_000;
+      const undoRes = undoLastAction(sim, committed.undoRecord, now);
+      if (!undoRes.ok) throw new Error(`${label}-undo failed`);
+      const undoSync = harness.push(undoRes.syncDelta, now);
+      expect(undoSync.adjustDelta, `${label}-undo-sync`).toBe(0);
+      expect(undoSync.audit.clipped, `${label}-undo-sync`).toBe(false);
+      expect(harness.getState().serverMoney).toBe(sim.money);
+    }
+  });
 });
