@@ -1,0 +1,907 @@
+import { splitGraphemes } from '@city-link/protocol';
+import { ButtonContainer } from '@pixi/ui';
+import { Container, Graphics, Rectangle } from 'pixi.js';
+import type { GameClockSnapshot } from '../../game/game-clock';
+import {
+  type CityScreenState,
+  type ConnectionStatus,
+  formatMaintenanceMessage,
+  type SatisfactionTier,
+} from '../../game/start-flow';
+import {
+  createMaintenanceWrenchIcon,
+  createOfflineBadge,
+  createSyncPendingBadge,
+  resolveTopBarY,
+} from '../components';
+import { formatGameTimeHM, formatPopulation, formatTopMoney, SATISFACTION_META } from '../format';
+import { createText } from '../text';
+import { tokens } from '../tokens';
+import { createCityBottomDock } from './city-dock';
+import type { UiLayoutMetrics } from './types';
+
+const { color, fontSize, radius, size, space } = tokens;
+
+const HUD_BADGE_DIAMETER = 48;
+const HUD_BADGE_OFFSET_X = 42;
+const HUD_PLATE_HEIGHT = 44;
+const HUD_PLATE_PAD_LEFT = 14;
+const HUD_PLATE_PAD_RIGHT = 8;
+const HUD_SPROUT_GAP = 6;
+const HUD_OFFLINE_DIAMETER = 20;
+const HUD_OFFLINE_GAP = 6;
+const ROW2_PILL_HEIGHT = 28;
+const ROW2_PILL_GAP = 6;
+const SIDE_BUTTON_SIZE = size.minTouch;
+const SIDE_BUTTON_GAP = 10;
+const MAINTENANCE_BAR_HEIGHT = 34;
+const MAINTENANCE_ICON_SIZE = 18;
+const MAINTENANCE_RIGHT_RESERVE = 60;
+const MAINTENANCE_MIN_WIDTH = 180;
+
+export type CityStatusIndicator = 'none' | 'offline' | 'pending_sync';
+
+export interface CityHudPlateLayout {
+  readonly topY: number;
+  readonly leftX: number;
+  readonly plateX: number;
+  readonly plateY: number;
+  readonly plateW: number;
+  readonly plateH: number;
+  readonly nameMaxWidth: number;
+}
+
+export interface MaintenanceBannerLayout {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface HudAnchorPoint {
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface CityHudCallbacks {
+  readonly onPressLevel?: (anchor: HudAnchorPoint) => void;
+  readonly onPressTime?: (anchor: HudAnchorPoint) => void;
+  readonly onPressMoney?: (anchor: HudAnchorPoint) => void;
+  readonly onPressPopulation?: (anchor: HudAnchorPoint) => void;
+  readonly onPressSatisfaction?: (anchor: HudAnchorPoint) => void;
+  readonly onPressMail?: () => void;
+  readonly onPressMyCities?: () => void;
+  readonly onPressBuild?: () => void;
+  readonly onPressView?: () => void;
+  readonly onPressRegion?: () => void;
+  readonly onPressOverview?: () => void;
+}
+
+export interface CityHudHandle {
+  readonly view: Container;
+  readonly structureKey: string;
+  readonly row2BottomY: number;
+  updateMoney(moneyFen: number): void;
+  updateClock(clock: GameClockSnapshot): void;
+}
+
+/** 按实测宽度以字素为单位截断文本并追加省略号，不拆分代理对或组合表情。 */
+export function truncateTextToWidth(
+  text: string,
+  maxWidth: number,
+  measure: (candidate: string) => number,
+): string {
+  if (maxWidth <= 0) return '';
+  if (measure(text) <= maxWidth) return text;
+  const ellipsis = '…';
+  if (measure(ellipsis) > maxWidth) return '';
+
+  const graphemes = splitGraphemes(text);
+  let low = 0;
+  let high = graphemes.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const candidate = `${graphemes.slice(0, mid).join('')}${ellipsis}`;
+    if (measure(candidate) <= maxWidth) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return `${graphemes.slice(0, low).join('')}${ellipsis}`;
+}
+
+/** 归一化当前联网状态：优先采用同步控制器上报的 connectionStatus，兼容旧 offline 布尔位。 */
+export function resolveConnectionStatus(state: CityScreenState): ConnectionStatus {
+  if (state.connectionStatus) return state.connectionStatus;
+  return state.offline ? 'offline' : 'online';
+}
+
+/** 判定城市名右侧状态位：断网/维护显示断线图标，在线有待同步批次或上传中显示待同步标记。 */
+export function resolveCityStatusIndicator(state: CityScreenState): CityStatusIndicator {
+  const conn = resolveConnectionStatus(state);
+  if (conn === 'offline' || conn === 'maintenance') {
+    return 'offline';
+  }
+  if ((state.pendingBatchCount ?? 0) > 0 || Boolean(state.isSyncing)) {
+    return 'pending_sync';
+  }
+  return 'none';
+}
+
+/** 顶部资金优先展示平滑过渡中的 displayMoney，缺失时回退至逻辑资金 money。 */
+export function resolveDisplayMoney(state: CityScreenState): number {
+  return state.displayMoney ?? state.money;
+}
+
+/** 计算顶栏城市名牌尺寸与城市名可用最大宽度，优先保障保护期嫩芽标与状态图标完整展示。 */
+export function computeCityHudPlateLayout(
+  metrics: UiLayoutMetrics,
+  reserved: { sproutWidth: number; hasOffline: boolean; statusWidth?: number },
+): CityHudPlateLayout {
+  const topY = Math.max(resolveTopBarY(metrics), metrics.top + 4);
+  const leftX = space.s + 2;
+  const overlapsCapsule = metrics.capsuleRight > 0 && topY < metrics.capsuleBottom;
+  const rightReserve = overlapsCapsule ? metrics.capsuleRight + space.s : space.s + 2;
+  const maxRowW = Math.max(180, metrics.width - leftX - rightReserve);
+  const plateX = leftX + HUD_BADGE_OFFSET_X;
+  const plateW = Math.max(124, maxRowW - HUD_BADGE_OFFSET_X);
+
+  let rightBudget = HUD_PLATE_PAD_RIGHT;
+  if (reserved.sproutWidth > 0) {
+    rightBudget += HUD_SPROUT_GAP + Math.ceil(reserved.sproutWidth);
+  }
+  const effectiveStatusW = reserved.statusWidth ?? (reserved.hasOffline ? HUD_OFFLINE_DIAMETER : 0);
+  if (effectiveStatusW > 0) {
+    const gap = reserved.sproutWidth > 0 ? HUD_OFFLINE_GAP : HUD_SPROUT_GAP;
+    rightBudget += gap + Math.ceil(effectiveStatusW);
+  }
+
+  const nameMaxWidth = Math.max(40, plateW - HUD_PLATE_PAD_LEFT - rightBudget);
+  return {
+    topY,
+    leftX,
+    plateX,
+    plateY: topY + 2,
+    plateW,
+    plateH: HUD_PLATE_HEIGHT,
+    nameMaxWidth,
+  };
+}
+
+/** 计算 N3 顶部维护条排布：位于第二行信息下方，右侧预留空间避让信封/我的城市竖列。 */
+export function computeMaintenanceBannerLayout(
+  metrics: UiLayoutMetrics,
+  row2Y: number,
+): MaintenanceBannerLayout {
+  const x = space.s + 2;
+  const y = row2Y + ROW2_PILL_HEIGHT + space.s;
+  const width = Math.max(MAINTENANCE_MIN_WIDTH, metrics.width - x - MAINTENANCE_RIGHT_RESERVE);
+  return { x, y, width, height: MAINTENANCE_BAR_HEIGHT };
+}
+
+function stopDownPropagation(target: Container): void {
+  target.on('pointerdown', (event) => {
+    event.stopPropagation();
+  });
+}
+
+function createLevelBadge(
+  level: number,
+  xp: number,
+  xpForNextLevel: number,
+  onPress?: () => void,
+): ButtonContainer {
+  const r = HUD_BADGE_DIAMETER / 2;
+  const progress = xpForNextLevel <= 0 ? 1 : Math.max(0, Math.min(1, xp / xpForNextLevel));
+  const isFull = progress >= 1;
+
+  const visual = new Container();
+  const g = new Graphics();
+  if (isFull) {
+    g.circle(r, r, r + 3).fill({ color: color.goldBright, alpha: 0.35 });
+  }
+  g.circle(r, r, r).fill(color.navyDark).stroke({ color: color.navyBorder, width: 3 });
+  g.circle(r, r, r - 4).fill(color.navySurface);
+  // 简化城市剪影
+  g.rect(r - 10, r - 2, 5, 11).fill(color.skyHorizon);
+  g.rect(r - 3, r - 8, 6, 17).fill(color.skyTop);
+  g.rect(r + 5, r - 4, 5, 13).fill(color.skyHorizon);
+
+  if (progress > 0) {
+    const startAngle = -Math.PI / 2;
+    const endAngle = startAngle + Math.PI * 2 * progress;
+    g.moveTo(r + (r - 1.5) * Math.cos(startAngle), r + (r - 1.5) * Math.sin(startAngle))
+      .arc(r, r, r - 1.5, startAngle, endAngle)
+      .stroke({
+        color: isFull ? color.goldBright : color.gold,
+        width: isFull ? 3.5 : 3,
+        cap: 'round',
+      });
+  }
+  visual.addChild(g);
+
+  // 底部清晰 LvN 小圆徽标
+  const lvLabel = createText(
+    `Lv${String(level)}`,
+    { fill: color.brown, fontSize: 10, fontWeight: 'bold' },
+    false,
+  );
+  const pillW = Math.max(28, Math.ceil(lvLabel.width) + 8);
+  const pillH = 15;
+  const pillX = Math.round(r - pillW / 2);
+  const pillY = HUD_BADGE_DIAMETER - pillH + 2;
+  visual.addChild(
+    new Graphics()
+      .roundRect(pillX, pillY, pillW, pillH, pillH / 2)
+      .fill(color.gold)
+      .stroke({ color: color.brown, width: 1.2 }),
+  );
+  lvLabel.anchor.set(0.5, 0.5);
+  lvLabel.position.set(r, pillY + pillH / 2);
+  visual.addChild(lvLabel);
+
+  const button = new ButtonContainer(visual);
+  button.label = 'city-level-badge';
+  button.hitArea = new Rectangle(0, 0, HUD_BADGE_DIAMETER, HUD_BADGE_DIAMETER);
+  stopDownPropagation(button);
+  if (onPress) {
+    button.onPress.connect(() => {
+      onPress();
+    });
+  }
+  return button;
+}
+
+function createSproutTag(daysLeft: number): Container {
+  const tag = new Container();
+  tag.label = 'city-sprout-tag';
+  const label = createText(
+    `🌱 剩 ${String(daysLeft)} 天`,
+    { fill: color.sproutText, fontSize: 11, fontWeight: 'bold' },
+    false,
+  );
+  const w = Math.ceil(label.width) + 10;
+  const h = 18;
+  tag.addChild(new Graphics().roundRect(0, 0, w, h, 9).fill({ color: color.sproutBg, alpha: 0.9 }));
+  label.position.set(5, Math.round((h - label.height) / 2));
+  tag.addChild(label);
+  return tag;
+}
+
+interface TimeRowHandle {
+  readonly view: ButtonContainer;
+  update(clock: GameClockSnapshot): void;
+}
+
+function drawDayNightIcon(g: Graphics, isNight: boolean): void {
+  g.clear();
+  if (isNight) {
+    g.circle(6, 6, 5).fill(color.moonBlue);
+    g.circle(8.2, 4.8, 4.2).fill(color.navy);
+  } else {
+    g.circle(6, 6, 4.2).fill(color.sunGold);
+    g.circle(6, 6, 5.5).stroke({ color: color.goldBright, width: 1, alpha: 0.7 });
+  }
+}
+
+function createTimeRowButton(clock: GameClockSnapshot, onPress?: () => void): TimeRowHandle {
+  const visual = new Container();
+  const icon = new Graphics();
+  drawDayNightIcon(icon, clock.isNight);
+  icon.position.set(0, 2);
+  visual.addChild(icon);
+
+  let lastHM = formatGameTimeHM(clock);
+  let lastIsNight = clock.isNight;
+  const text = createText(
+    lastHM,
+    { fill: color.textSecondary, fontSize: fontSize.xs, fontWeight: 'bold' },
+    false,
+  );
+  text.position.set(16, 0);
+  visual.addChild(text);
+
+  const button = new ButtonContainer(visual);
+  button.label = 'city-time-button';
+  button.hitArea = new Rectangle(-4, -10, 74, 32);
+  stopDownPropagation(button);
+  if (onPress) {
+    button.onPress.connect(() => {
+      onPress();
+    });
+  }
+
+  return {
+    view: button,
+    update(nextClock) {
+      const nextHM = formatGameTimeHM(nextClock);
+      if (nextHM !== lastHM) {
+        lastHM = nextHM;
+        text.text = nextHM;
+      }
+      if (nextClock.isNight !== lastIsNight) {
+        lastIsNight = nextClock.isNight;
+        drawDayNightIcon(icon, nextClock.isNight);
+      }
+    },
+  };
+}
+
+interface MoneyPillHandle {
+  readonly view: ButtonContainer;
+  getWidth(): number;
+  update(moneyFen: number): void;
+}
+
+function createCoinMedallion(): Container {
+  const coin = new Container();
+  const coinR = ROW2_PILL_HEIGHT / 2;
+  coin.addChild(
+    new Graphics()
+      .circle(coinR, coinR, coinR)
+      .fill(color.gold)
+      .stroke({ color: color.goldDark, width: 1.8 })
+      .circle(coinR, coinR, coinR - 4)
+      .stroke({ color: color.goldBright, width: 1.2 }),
+  );
+  const coinGlyph = createText('¥', { fill: color.brown, fontSize: 11, fontWeight: 'bold' }, false);
+  coinGlyph.anchor.set(0.5, 0.5);
+  coinGlyph.position.set(coinR, coinR);
+  coin.addChild(coinGlyph);
+  return coin;
+}
+
+function createMoneyPlusBadge(): Container {
+  const plusBtn = new Container();
+  plusBtn.label = 'city-money-plus';
+  plusBtn.addChild(
+    new Graphics().circle(9, 9, 9).fill(color.gold).stroke({ color: color.brown, width: 1.4 }),
+  );
+  const plusGlyph = createText('+', { fill: color.brown, fontSize: 13, fontWeight: 'bold' }, false);
+  plusGlyph.anchor.set(0.5, 0.5);
+  plusGlyph.position.set(9, 8.5);
+  plusBtn.addChild(plusGlyph);
+  return plusBtn;
+}
+
+function createMoneyPill(
+  moneyFen: number,
+  netIncomeNegative: boolean,
+  onPress?: () => void,
+): MoneyPillHandle {
+  const visual = new Container();
+  const bg = new Graphics();
+  visual.addChild(bg, createCoinMedallion());
+
+  let lastText = formatTopMoney(moneyFen);
+  const text = createText(
+    lastText,
+    { fill: color.textPrimary, fontSize: fontSize.caption, fontWeight: 'bold' },
+    false,
+  );
+  visual.addChild(text);
+
+  const negArrow = netIncomeNegative ? new Graphics() : null;
+  if (negArrow) {
+    negArrow.label = 'city-net-negative-indicator';
+    negArrow.poly([0, 0, 8, 0, 4, 6]).fill(color.netNegGray);
+    visual.addChild(negArrow);
+  }
+  const plusBtn = createMoneyPlusBadge();
+  visual.addChild(plusBtn);
+
+  let currentWidth = 0;
+  const button = new ButtonContainer(visual);
+  button.label = 'city-money-pill';
+  stopDownPropagation(button);
+  if (onPress) {
+    button.onPress.connect(() => {
+      onPress();
+    });
+  }
+
+  const relayout = () => {
+    text.position.set(ROW2_PILL_HEIGHT + 4, Math.round((ROW2_PILL_HEIGHT - text.height) / 2));
+    let cursor = ROW2_PILL_HEIGHT + 4 + Math.ceil(text.width) + 4;
+    if (negArrow) {
+      negArrow.position.set(cursor, Math.round((ROW2_PILL_HEIGHT - 6) / 2));
+      cursor += 11;
+    }
+    plusBtn.position.set(cursor, Math.round((ROW2_PILL_HEIGHT - 18) / 2));
+    currentWidth = Math.max(88, cursor + 22);
+    bg.clear()
+      .roundRect(10, 0, currentWidth - 10, ROW2_PILL_HEIGHT, ROW2_PILL_HEIGHT / 2)
+      .fill({ color: color.navy, alpha: 0.92 })
+      .stroke({ color: color.gold, width: 1.5 });
+    button.hitArea = new Rectangle(0, -8, currentWidth, size.minTouch);
+  };
+  relayout();
+
+  return {
+    view: button,
+    getWidth: () => currentWidth,
+    update(nextMoneyFen) {
+      const formatted = formatTopMoney(nextMoneyFen);
+      if (formatted === lastText) return;
+      lastText = formatted;
+      text.text = formatted;
+      relayout();
+    },
+  };
+}
+
+function createPopulationPill(
+  population: number,
+  onPress?: () => void,
+): {
+  readonly view: ButtonContainer;
+  readonly width: number;
+} {
+  const visual = new Container();
+  const r = ROW2_PILL_HEIGHT / 2;
+  const text = createText(
+    formatPopulation(population),
+    { fill: color.textPrimary, fontSize: fontSize.caption, fontWeight: 'bold' },
+    false,
+  );
+  const width = Math.max(54, ROW2_PILL_HEIGHT + Math.ceil(text.width) + 12);
+
+  visual.addChild(
+    new Graphics()
+      .roundRect(10, 0, width - 10, ROW2_PILL_HEIGHT, r)
+      .fill({ color: color.navy, alpha: 0.92 })
+      .stroke({ color: color.gold, width: 1.5 }),
+  );
+  // 紫色双人圆形图标
+  const icon = new Graphics()
+    .circle(r, r, r)
+    .fill(color.gold)
+    .stroke({ color: color.goldDark, width: 1.6 })
+    .circle(r, r, r - 2.5)
+    .fill(color.goldLight);
+  icon.circle(r - 3.5, r - 2.5, 2.6).fill(color.populationBg);
+  icon.roundRect(r - 7, r + 0.5, 7, 5, 2.5).fill(color.populationBg);
+  icon.circle(r + 3.5, r - 2, 2.4).fill(color.populationPurple);
+  icon.roundRect(r + 0.5, r + 1, 6.5, 4.5, 2).fill(color.populationPurple);
+  visual.addChild(icon);
+
+  text.position.set(ROW2_PILL_HEIGHT + 4, Math.round((ROW2_PILL_HEIGHT - text.height) / 2));
+  visual.addChild(text);
+
+  const button = new ButtonContainer(visual);
+  button.label = 'city-population-pill';
+  button.hitArea = new Rectangle(0, -8, width, size.minTouch);
+  stopDownPropagation(button);
+  if (onPress) {
+    button.onPress.connect(() => {
+      onPress();
+    });
+  }
+  return { view: button, width };
+}
+
+function drawSatisfactionFace(g: Graphics, cx: number, cy: number, tier: SatisfactionTier): void {
+  const meta = SATISFACTION_META[tier];
+  const r = ROW2_PILL_HEIGHT / 2;
+  g.circle(cx, cy, r).fill(meta.color).stroke({ color: color.brown, width: 1.6 });
+  g.circle(cx - 4, cy - 2.5, 1.5).fill(color.brown);
+  g.circle(cx + 4, cy - 2.5, 1.5).fill(color.brown);
+
+  if (tier === 'great' || tier === 'good') {
+    const smileR = tier === 'great' ? 5 : 4;
+    g.moveTo(cx - smileR, cy + 2)
+      .arc(cx, cy + 1.5, smileR, 0.2, Math.PI - 0.2)
+      .stroke({ color: color.brown, width: 1.8, cap: 'round' });
+  } else if (tier === 'normal') {
+    g.moveTo(cx - 4, cy + 4)
+      .lineTo(cx + 4, cy + 4)
+      .stroke({ color: color.brown, width: 1.8, cap: 'round' });
+  } else {
+    g.moveTo(cx - 4, cy + 6)
+      .arc(cx, cy + 7, 4.5, Math.PI + 0.25, Math.PI * 2 - 0.25)
+      .stroke({ color: color.brown, width: 1.8, cap: 'round' });
+  }
+}
+
+function createSatisfactionPill(
+  tier: SatisfactionTier,
+  onPress?: () => void,
+): {
+  readonly view: ButtonContainer;
+  readonly width: number;
+} {
+  const meta = SATISFACTION_META[tier];
+  const visual = new Container();
+  const r = ROW2_PILL_HEIGHT / 2;
+  const text = createText(
+    meta.label,
+    { fill: color.textPrimary, fontSize: fontSize.xs, fontWeight: 'bold' },
+    false,
+  );
+  const width = Math.max(58, ROW2_PILL_HEIGHT + Math.ceil(text.width) + 10);
+
+  visual.addChild(
+    new Graphics()
+      .roundRect(10, 0, width - 10, ROW2_PILL_HEIGHT, r)
+      .fill({ color: color.navy, alpha: 0.92 })
+      .stroke({ color: color.gold, width: 1.5 }),
+  );
+  const face = new Graphics();
+  drawSatisfactionFace(face, r, r, tier);
+  visual.addChild(face);
+
+  text.position.set(ROW2_PILL_HEIGHT + 3, Math.round((ROW2_PILL_HEIGHT - text.height) / 2));
+  visual.addChild(text);
+
+  const button = new ButtonContainer(visual);
+  button.label = 'city-satisfaction-pill';
+  button.hitArea = new Rectangle(0, -8, width, size.minTouch);
+  stopDownPropagation(button);
+  if (onPress) {
+    button.onPress.connect(() => {
+      onPress();
+    });
+  }
+  return { view: button, width };
+}
+
+function createSideMailButton(
+  pendingMailCount: number,
+  disconnected: boolean,
+  onPress?: () => void,
+): ButtonContainer {
+  const dim = SIDE_BUTTON_SIZE;
+  const visual = new Container();
+  const fill = disconnected ? color.gray : color.navySurface;
+  const stroke = disconnected ? color.grayBorder : color.gold;
+
+  const g = new Graphics()
+    .roundRect(0, 0, dim, dim, radius.m)
+    .fill(fill)
+    .stroke({ color: stroke, width: 2 });
+  // 信封图形
+  g.roundRect(10, 14, 24, 16, 2.5).fill(disconnected ? color.grayLight : color.parchment);
+  g.moveTo(10, 15)
+    .lineTo(22, 23)
+    .lineTo(34, 15)
+    .stroke({ color: disconnected ? color.grayText : color.navySurface, width: 1.8 });
+  visual.addChild(g);
+
+  if (disconnected) {
+    visual.alpha = 0.85;
+    const offline = createOfflineBadge(18);
+    offline.label = 'city-mail-offline-badge';
+    offline.position.set(dim - 14, -4);
+    visual.addChild(offline);
+  } else if (pendingMailCount > 0) {
+    const countStr = pendingMailCount > 99 ? '99+' : String(pendingMailCount);
+    const badgeText = createText(
+      countStr,
+      { fill: color.textPrimary, fontSize: 10, fontWeight: 'bold' },
+      false,
+    );
+    const badgeW = Math.max(18, Math.ceil(badgeText.width) + 8);
+    const badge = new Container();
+    badge.label = 'city-mail-badge';
+    badge.addChild(
+      new Graphics()
+        .roundRect(0, 0, badgeW, 18, 9)
+        .fill(color.mailBadge)
+        .stroke({ color: color.textPrimary, width: 1.2 }),
+    );
+    badgeText.anchor.set(0.5, 0.5);
+    badgeText.position.set(badgeW / 2, 9);
+    badge.addChild(badgeText);
+    badge.position.set(dim - badgeW + 4, -5);
+    visual.addChild(badge);
+  }
+
+  const button = new ButtonContainer(visual);
+  button.label = 'city-mail-button';
+  button.enabled = !disconnected;
+  button.hitArea = new Rectangle(0, 0, dim, dim);
+  stopDownPropagation(button);
+  if (onPress) {
+    button.onPress.connect(() => {
+      onPress();
+    });
+  }
+  return button;
+}
+
+function createSideMyCitiesButton(onPress?: () => void): ButtonContainer {
+  const dim = SIDE_BUTTON_SIZE;
+  const visual = new Container();
+  const g = new Graphics()
+    .roundRect(0, 0, dim, dim, radius.m)
+    .fill(color.navySurface)
+    .stroke({ color: color.gold, width: 2 });
+  // 书本图标
+  g.roundRect(10, 14, 11, 16, 2).fill(color.parchment);
+  g.roundRect(23, 14, 11, 16, 2).fill(color.parchmentDark);
+  g.moveTo(22, 13).lineTo(22, 31).stroke({ color: color.navyDark, width: 2 });
+  visual.addChild(g);
+
+  const button = new ButtonContainer(visual);
+  button.label = 'city-my-cities-button';
+  button.hitArea = new Rectangle(0, 0, dim, dim);
+  stopDownPropagation(button);
+  if (onPress) {
+    button.onPress.connect(() => {
+      onPress();
+    });
+  }
+  return button;
+}
+
+function createStatusBadgeForHud(state: CityScreenState): Container | null {
+  const indicator = resolveCityStatusIndicator(state);
+  if (indicator === 'offline') {
+    const badge = createOfflineBadge(HUD_OFFLINE_DIAMETER);
+    badge.label = 'city-status-offline';
+    return badge;
+  }
+  if (indicator === 'pending_sync') {
+    const badge = createSyncPendingBadge(state.pendingBatchCount ?? 0, HUD_OFFLINE_DIAMETER);
+    badge.label = 'city-status-pending';
+    return badge;
+  }
+  return null;
+}
+
+function createMaintenanceBanner(
+  bannerLayout: MaintenanceBannerLayout,
+  maintenanceUntil?: string,
+): Container {
+  const banner = new Container();
+  banner.label = 'city-maintenance-banner';
+  banner.position.set(bannerLayout.x, bannerLayout.y);
+
+  banner.addChild(
+    new Graphics()
+      .roundRect(0, 0, bannerLayout.width, bannerLayout.height, radius.m)
+      .fill({ color: color.maintenanceBg, alpha: 0.92 })
+      .stroke({ color: color.maintenanceBorder, width: 1.5 }),
+  );
+
+  const icon = createMaintenanceWrenchIcon(MAINTENANCE_ICON_SIZE);
+  const label = createText(
+    formatMaintenanceMessage(maintenanceUntil),
+    { fill: color.textPrimary, fontSize: fontSize.body, fontWeight: 'bold' },
+    false,
+  );
+  const contentW = MAINTENANCE_ICON_SIZE + space.s + Math.ceil(label.width);
+  const startX = Math.max(space.m, Math.round((bannerLayout.width - contentW) / 2));
+
+  icon.position.set(startX, Math.round((bannerLayout.height - MAINTENANCE_ICON_SIZE) / 2));
+  banner.addChild(icon);
+
+  label.position.set(
+    startX + MAINTENANCE_ICON_SIZE + space.s,
+    Math.round((bannerLayout.height - label.height) / 2),
+  );
+  banner.addChild(label);
+  return banner;
+}
+
+function createTruncatedCityName(name: string, maxWidth: number): ReturnType<typeof createText> {
+  const nameText = createText(
+    name,
+    { fill: color.textPrimary, fontSize: fontSize.body, fontWeight: 'bold' },
+    false,
+  );
+  nameText.label = 'city-name-text';
+  nameText.text = truncateTextToWidth(name, maxWidth, (candidate) => {
+    nameText.text = candidate;
+    return Math.ceil(nameText.width);
+  });
+  return nameText;
+}
+
+function populateTopRow(
+  hud: Container,
+  layout: CityHudPlateLayout,
+  state: CityScreenState,
+  clock: GameClockSnapshot,
+  extras: {
+    sprout: Container | null;
+    statusBadge: Container | null;
+    statusWidth: number;
+    callbacks?: CityHudCallbacks;
+  },
+): TimeRowHandle {
+  hud.addChild(
+    new Graphics()
+      .roundRect(layout.plateX, layout.plateY, layout.plateW, layout.plateH, radius.m)
+      .fill({ color: color.navy, alpha: 0.92 })
+      .stroke({ color: color.gold, width: 1.5 }),
+  );
+
+  let cursorX = layout.plateX + HUD_PLATE_PAD_LEFT;
+  const nameText = createTruncatedCityName(state.city.name, layout.nameMaxWidth);
+  nameText.position.set(cursorX, layout.plateY + 4);
+  hud.addChild(nameText);
+  cursorX += Math.ceil(nameText.width) + HUD_SPROUT_GAP;
+
+  if (extras.sprout) {
+    extras.sprout.position.set(cursorX, layout.plateY + 4);
+    hud.addChild(extras.sprout);
+    cursorX += Math.ceil(extras.sprout.width) + HUD_OFFLINE_GAP;
+  }
+  if (extras.statusBadge) {
+    const maxBadgeX = layout.plateX + layout.plateW - extras.statusWidth - HUD_OFFLINE_GAP;
+    extras.statusBadge.position.set(Math.min(cursorX, maxBadgeX), layout.plateY + 3);
+    hud.addChild(extras.statusBadge);
+  }
+
+  const timeAnchor: HudAnchorPoint = {
+    x: layout.plateX + HUD_PLATE_PAD_LEFT + 34,
+    y: layout.plateY + layout.plateH,
+  };
+  const timeRow = createTimeRowButton(clock, () => {
+    extras.callbacks?.onPressTime?.(timeAnchor);
+  });
+  timeRow.view.position.set(layout.plateX + HUD_PLATE_PAD_LEFT, layout.plateY + 24);
+  hud.addChild(timeRow.view);
+
+  const badge = createLevelBadge(state.city.level, state.city.xp, state.xpForNextLevel, () => {
+    extras.callbacks?.onPressLevel?.({
+      x: layout.leftX + HUD_BADGE_DIAMETER / 2,
+      y: layout.topY + HUD_BADGE_DIAMETER,
+    });
+  });
+  badge.position.set(layout.leftX, layout.topY);
+  hud.addChild(badge);
+  return timeRow;
+}
+
+interface Row2MetricsHandle {
+  readonly row2Y: number;
+  readonly row2BottomY: number;
+  updateMoney(moneyFen: number): void;
+}
+
+function populateRow2Metrics(
+  hud: Container,
+  metrics: UiLayoutMetrics,
+  layout: CityHudPlateLayout,
+  state: CityScreenState,
+  callbacks?: CityHudCallbacks,
+): Row2MetricsHandle {
+  const row2BaseX = layout.leftX + HUD_BADGE_OFFSET_X;
+  const row2Y = Math.max(
+    layout.plateY + layout.plateH + 6,
+    metrics.capsuleBottom > 0 ? metrics.capsuleBottom + 4 : 0,
+  );
+  const row2BottomY = row2Y + ROW2_PILL_HEIGHT;
+
+  const moneyPill = createMoneyPill(resolveDisplayMoney(state), state.netIncomeNegative, () => {
+    callbacks?.onPressMoney?.({ x: row2BaseX + moneyPill.getWidth() / 2, y: row2BottomY });
+  });
+  const popPill = createPopulationPill(state.population, () => {
+    callbacks?.onPressPopulation?.({ x: popPill.view.x + popPill.width / 2, y: row2BottomY });
+  });
+  const satPill = createSatisfactionPill(state.satisfactionTier, () => {
+    callbacks?.onPressSatisfaction?.({ x: satPill.view.x + satPill.width / 2, y: row2BottomY });
+  });
+
+  const relayout = () => {
+    moneyPill.view.position.set(row2BaseX, row2Y);
+    popPill.view.position.set(row2BaseX + moneyPill.getWidth() + ROW2_PILL_GAP, row2Y);
+    satPill.view.position.set(popPill.view.x + popPill.width + ROW2_PILL_GAP, row2Y);
+  };
+  relayout();
+  hud.addChild(moneyPill.view, popPill.view, satPill.view);
+
+  return {
+    row2Y,
+    row2BottomY,
+    updateMoney(moneyFen) {
+      moneyPill.update(moneyFen);
+      relayout();
+    },
+  };
+}
+
+function populateRightSideButtons(
+  hud: Container,
+  metrics: UiLayoutMetrics,
+  topFallbackY: number,
+  state: CityScreenState,
+  callbacks?: CityHudCallbacks,
+): void {
+  const disconnected = resolveConnectionStatus(state) !== 'online';
+  const sideX = metrics.width - space.s - SIDE_BUTTON_SIZE;
+  const sideTopY = Math.max(
+    metrics.capsuleBottom > 0 ? metrics.capsuleBottom + space.s : topFallbackY,
+    topFallbackY,
+  );
+  const mailBtn = createSideMailButton(
+    state.pendingMailCount,
+    disconnected,
+    callbacks?.onPressMail,
+  );
+  mailBtn.position.set(sideX, sideTopY);
+  const myCitiesBtn = createSideMyCitiesButton(callbacks?.onPressMyCities);
+  myCitiesBtn.position.set(sideX, sideTopY + SIDE_BUTTON_SIZE + SIDE_BUTTON_GAP);
+  hud.addChild(mailBtn, myCitiesBtn);
+}
+
+/** 计算影响 HUD 结构的字段键，键不变时仅原地更新资金与游戏时间，不重建容器树。 */
+export function buildCityHudStructureKey(state: CityScreenState): string {
+  return JSON.stringify([
+    state.city.level,
+    state.city.xp,
+    state.xpForNextLevel,
+    state.city.name,
+    state.protectionDaysLeft,
+    resolveConnectionStatus(state),
+    state.maintenanceUntil ?? '',
+    state.pendingBatchCount ?? 0,
+    Boolean(state.isSyncing),
+    state.population,
+    state.satisfactionTier,
+    state.netIncomeNegative,
+    state.pendingMailCount,
+    state.hasNewBuildCards,
+  ]);
+}
+
+/** 创建主界面完整顶栏（第一行、第二行、右侧信封/我的城市、维护条）与底部栏。 */
+export function createCityHud(
+  metrics: UiLayoutMetrics,
+  state: CityScreenState,
+  clock: GameClockSnapshot,
+  callbacks?: CityHudCallbacks,
+): CityHudHandle {
+  const hud = new Container();
+  hud.label = 'city-hud-root';
+  const sprout = state.protectionDaysLeft > 0 ? createSproutTag(state.protectionDaysLeft) : null;
+  const statusBadge = createStatusBadgeForHud(state);
+  const statusWidth = statusBadge ? Math.ceil(statusBadge.width) : 0;
+  const layout = computeCityHudPlateLayout(metrics, {
+    sproutWidth: sprout ? sprout.width : 0,
+    hasOffline: resolveCityStatusIndicator(state) === 'offline',
+    statusWidth,
+  });
+
+  const timeRow = populateTopRow(hud, layout, state, clock, {
+    sprout,
+    statusBadge,
+    statusWidth,
+    callbacks,
+  });
+  const row2 = populateRow2Metrics(hud, metrics, layout, state, callbacks);
+  const connectionStatus = resolveConnectionStatus(state);
+
+  if (connectionStatus === 'maintenance') {
+    const bannerLayout = computeMaintenanceBannerLayout(metrics, row2.row2Y);
+    hud.addChild(createMaintenanceBanner(bannerLayout, state.maintenanceUntil));
+  }
+
+  populateRightSideButtons(hud, metrics, row2.row2Y, state, callbacks);
+  hud.addChild(
+    createCityBottomDock(metrics, connectionStatus, {
+      hasNewBuildCards: state.hasNewBuildCards,
+      callbacks: {
+        onBuild: callbacks?.onPressBuild,
+        onView: callbacks?.onPressView,
+        onRegion: callbacks?.onPressRegion,
+        onOverview: callbacks?.onPressOverview,
+      },
+    }),
+  );
+
+  return {
+    view: hud,
+    structureKey: buildCityHudStructureKey(state),
+    row2BottomY: row2.row2BottomY,
+    updateMoney(moneyFen) {
+      row2.updateMoney(moneyFen);
+    },
+    updateClock(nextClock) {
+      timeRow.update(nextClock);
+    },
+  };
+}

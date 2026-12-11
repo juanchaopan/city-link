@@ -74,6 +74,8 @@ export function createUiActions(
     onRestartUpdate: () => {
       controller.applyAppUpdate();
     },
+    onRequestNeighbors: fire(() => controller.requestNeighbors()),
+    now: () => platform.now(),
   };
 }
 
@@ -159,10 +161,14 @@ export async function startApp(platform: Platform): Promise<void> {
   app.stage.addChild(rootView.view);
 
   bindPlatformEvents(controller, platform);
+  platform.onWheelZoom((event) => {
+    rootView.handleWheelZoom(event);
+  });
 
   let elapsedMs = 0;
   app.ticker.add((ticker) => {
     controller.tick(platform.now());
+    rootView.tickFrame(ticker.deltaMS);
     elapsedMs += ticker.deltaMS;
     if (elapsedMs >= 1_000) {
       elapsedMs %= 1_000;

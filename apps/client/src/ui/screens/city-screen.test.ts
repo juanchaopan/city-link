@@ -1,8 +1,10 @@
 import { splitGraphemes } from '@city-link/protocol';
+import type { TerrainData } from '@city-link/terrain/codec';
 import type { ButtonContainer } from '@pixi/ui';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { NeighborMapEntry } from '../../game/neighbor-loader';
 import type { CityEndedScreenState, CityScreenState } from '../../game/start-flow';
-import { collectTexts, findByLabel, installMockCanvasAdapter } from '../test-helpers';
+import { collectTexts, findByLabel, installMockCanvasAdapter, pressButton } from '../test-helpers';
 import { resolveCityDockItems } from './city-dock';
 import {
   computeCityHudPlateLayout,
@@ -19,7 +21,6 @@ import type { UiLayoutMetrics } from './types';
 function approxMeasurePx(text: string): number {
   let width = 0;
   for (const ch of splitGraphemes(text)) {
-    // 汉字与表情按 16px，ASCII 字母/数字按 9px，省略号按 12px 估算。
     if (ch === '…') {
       width += 12;
     } else if (/^[\u0020-\u007e]$/.test(ch)) {
@@ -31,7 +32,50 @@ function approxMeasurePx(text: string): number {
   return width;
 }
 
-describe('1 级空城顶栏 HUD 布局与长名截断', () => {
+function makeSmallTerrain(seed = 1): TerrainData {
+  return {
+    header: {
+      formatVersion: 1,
+      mapSize: 16,
+      heightLevels: 5,
+      slopeRun: 1,
+      riverWidth: 5,
+      climate: 'temperate',
+      seed,
+      salt: 0,
+      terrainScore: 80,
+      mineralArea: 10,
+      flags: { coastal: false, gateway: false, confluence: false, inland: true },
+      terrainVersion: 1,
+    },
+    heights: new Uint8Array(17 * 17),
+    surface: new Uint8Array(16 * 16),
+    navigableBits: new Uint8Array(32),
+    edgeBuildableBits: new Uint8Array(8),
+  };
+}
+
+function makeNeighborEntry(edge: 'N' | 'E' | 'S' | 'W'): NeighborMapEntry {
+  return {
+    edge,
+    slotId: `slot-${edge}`,
+    slotX: 1,
+    slotY: 0,
+    status: 'occupied',
+    city: {
+      cityId: `city-${edge}`,
+      name: '北岭',
+      level: 8,
+      avatarId: 1,
+      protectedUntil: 0,
+      trunkLines: [],
+    },
+    terrainStatus: 'idle',
+    terrain: null,
+  };
+}
+
+describe('主界面顶栏 HUD 布局与长名截断', () => {
   it('topY 位于微信胶囊下方时不再扣除 capsuleRight，保证 375px 竖屏有充足名牌宽度', () => {
     const wxMetrics: UiLayoutMetrics = {
       width: 375,
@@ -46,10 +90,10 @@ describe('1 级空城顶栏 HUD 布局与长名截断', () => {
     const layout = computeCityHudPlateLayout(wxMetrics, { sproutWidth: 70, hasOffline: false });
     expect(layout.topY).toBeGreaterThanOrEqual(wxMetrics.capsuleBottom);
     expect(layout.plateW).toBe(313);
-    expect(layout.nameMaxWidth).toBe(313 - 14 - 8 - 8 - 70);
+    expect(layout.nameMaxWidth).toBe(313 - 14 - 8 - 6 - 70);
   });
 
-  it('当顶栏与胶囊同行时正确避让 capsuleRight，但仍优先保留保护期嫩芽标与断网图标空间', () => {
+  it('当顶栏与胶囊同行时正确避让 capsuleRight，并保障保护期嫩芽标与断网图标空间', () => {
     const tightMetrics: UiLayoutMetrics = {
       width: 375,
       height: 667,
@@ -63,12 +107,24 @@ describe('1 级空城顶栏 HUD 布局与长名截断', () => {
     const layout = computeCityHudPlateLayout(tightMetrics, { sproutWidth: 70, hasOffline: true });
     expect(layout.topY).toBeLessThan(tightMetrics.capsuleBottom);
     expect(layout.plateW).toBe(375 - 10 - (95 + 8) - 42);
-    // 名牌左内边距 + 城市名最大宽度 + 嫩芽标 + 间距 + 断网图标 + 右内边距 不超过名牌总宽。
-    const usedWidth = 14 + layout.nameMaxWidth + 8 + 70 + 6 + 20 + 8;
+    const usedWidth = 14 + layout.nameMaxWidth + 6 + 70 + 6 + 20 + 8;
     expect(usedWidth).toBeLessThanOrEqual(layout.plateW);
   });
 
-  it('短名青川市完整保留，10–12 字长名与降级默认名在窄宽度下按字素安全截断加省略号', () => {
+  it('360px 基准宽下 12 字城市名完整容纳，窄宽度下按字素安全截断不拆分表情', () => {
+    const base360: UiLayoutMetrics = {
+      width: 360,
+      height: 640,
+      top: 20,
+      bottom: 0,
+      capsuleRight: 95,
+      capsuleTop: 24,
+      capsuleBottom: 56,
+    };
+    const layout = computeCityHudPlateLayout(base360, { sproutWidth: 0, hasOffline: false });
+    // 14px 字体 12 汉字宽 168px，nameMaxWidth 必须容纳
+    expect(layout.nameMaxWidth).toBeGreaterThanOrEqual(168);
+
     expect(truncateTextToWidth('青川市', 200, approxMeasurePx)).toBe('青川市');
     expect(truncateTextToWidth('规划师1234的城市', 200, approxMeasurePx)).toBe('规划师1234的城市');
 
@@ -76,7 +132,6 @@ describe('1 级空城顶栏 HUD 布局与长名截断', () => {
     expect(truncatedDefault.endsWith('…')).toBe(true);
     expect(approxMeasurePx(truncatedDefault)).toBeLessThanOrEqual(96);
 
-    // 含 ZWJ 组合表情与国旗的 12 字素名称截断时绝不拆分表情序列。
     const emojiCity = '海港👨‍👩‍👧‍👦🇨🇳超级大都会城市名';
     const truncatedEmoji = truncateTextToWidth(emojiCity, 80, approxMeasurePx);
     expect(truncatedEmoji.endsWith('…')).toBe(true);
@@ -86,6 +141,7 @@ describe('1 级空城顶栏 HUD 布局与长名截断', () => {
 });
 
 function makeCityScreenState(overrides?: Partial<CityScreenState>): CityScreenState {
+  const origin = 1_700_000_000_000;
   return {
     screen: 'city',
     city: {
@@ -103,15 +159,15 @@ function makeCityScreenState(overrides?: Partial<CityScreenState>): CityScreenSt
       money: 0,
       creditsApplied: 0,
       pendingCredits: [],
-      protectedUntil: 1_700_259_200_000,
-      createdAt: 1_700_000_000_000,
-      clockOrigin: 1_700_000_000_000,
+      protectedUntil: origin + 3 * 86_400_000,
+      createdAt: origin,
+      clockOrigin: origin,
       syncSeq: 0,
       terrainFileId: 'f1',
       terrainCacheKey: 'k1',
       terrainVersion: 1,
-      slotX: 0,
-      slotY: 0,
+      slotX: 1,
+      slotY: 1,
     },
     sessionId: 'sess-1',
     terrainStatus: 'loading',
@@ -133,11 +189,13 @@ function makeCityScreenState(overrides?: Partial<CityScreenState>): CityScreenSt
     hasNewBuildCards: true,
     neighbors: [],
     neighborsStatus: 'idle',
+    // 14:00 (14 * 60 游戏分钟 = 14 * 60_000 ms)
+    clockNowMs: origin + 14 * 60_000,
     ...overrides,
   };
 }
 
-describe('N3 断网与维护条、顶部待同步标记、底部置灰与平滑资金', () => {
+describe('B1/B1a/N3 主界面顶底栏、浮层交互与 2.5D 分块地图整合', () => {
   let restoreAdapter: (() => void) | null = null;
 
   beforeAll(() => {
@@ -183,19 +241,21 @@ describe('N3 断网与维护条、顶部待同步标记、底部置灰与平滑�
     expect(resolveCityStatusIndicator(maint)).toBe('offline');
   });
 
-  it('维护条位于第二行下方且右侧避让信封/我的城市列，断网与维护时仅置灰需联网的地区入口', () => {
+  it('维护条位于第二行下方且避让右侧竖列；底栏按状态控制金色小星与断网置灰', () => {
     const bannerLayout = computeMaintenanceBannerLayout(metrics, 102);
     expect(bannerLayout.y).toBeGreaterThan(102);
     expect(bannerLayout.x + bannerLayout.width).toBeLessThanOrEqual(metrics.width - 60);
 
-    const onlineDock = resolveCityDockItems('online');
+    const onlineDock = resolveCityDockItems('online', { hasNewBuildCards: true });
+    expect(onlineDock.find((i) => i.id === 'build')?.showNewStar).toBe(true);
     expect(onlineDock.every((item) => !item.disabled && !item.showOfflineBadge)).toBe(true);
 
     for (const status of ['offline', 'maintenance'] as const) {
-      const dock = resolveCityDockItems(status);
+      const dock = resolveCityDockItems(status, { hasNewBuildCards: false });
       expect(dock.find((i) => i.id === 'build')).toMatchObject({
         disabled: false,
         showOfflineBadge: false,
+        showNewStar: false,
       });
       expect(dock.find((i) => i.id === 'view')).toMatchObject({
         disabled: false,
@@ -208,7 +268,7 @@ describe('N3 断网与维护条、顶部待同步标记、底部置灰与平滑�
     }
   });
 
-  it('维护态渲染断线图标、预计结束维护条与置灰地区按钮；切回在线待同步态后动态切换并反映 displayMoney', () => {
+  it('展示 B1 顶栏全元素、右侧信封红点/断网置灰、底栏小星与回到全城，支持 N3 维护态与待同步动态切换', () => {
     const screen = createCityScreen(
       metrics,
       makeCityScreenState({
@@ -216,33 +276,36 @@ describe('N3 断网与维护条、顶部待同步标记、底部置灰与平滑�
         connectionStatus: 'maintenance',
         maintenanceUntil: '03:00',
         money: 3_500_000,
+        population: 8_450,
+        satisfactionTier: 'good',
+        netIncomeNegative: true,
+        pendingMailCount: 3,
+        hasNewBuildCards: true,
       }),
       { onRetryTerrain: vi.fn() },
     );
 
+    const texts = collectTexts(screen.view);
+    expect(texts).toContain('Lv1');
+    expect(texts).toContain('14:00');
+    expect(texts).toContain('35,000');
+    expect(texts).not.toContain('¥35,000');
+    expect(texts).toContain('8,450');
+    expect(texts).toContain('好');
+    expect(texts).toContain('维护中，预计 03:00 结束');
+    expect(findByLabel(screen.view, 'city-net-negative-indicator')).not.toBeNull();
     expect(findByLabel(screen.view, 'city-status-offline')).not.toBeNull();
-    expect(findByLabel(screen.view, 'city-status-pending')).toBeNull();
-    expect(findByLabel(screen.view, 'city-maintenance-banner')).not.toBeNull();
-    expect(collectTexts(screen.view)).toContain('维护中，预计 03:00 结束');
-    expect(collectTexts(screen.view)).toContain('¥35,000');
-
-    const regionMaint = findByLabel(screen.view, 'city-dock-region') as ButtonContainer | null;
-    const buildMaint = findByLabel(screen.view, 'city-dock-build') as ButtonContainer | null;
-    expect(regionMaint?.enabled).toBe(false);
-    expect(buildMaint?.enabled).toBe(true);
-    expect(findByLabel(screen.view, 'city-dock-offline-badge')).not.toBeNull();
-
-    // 无预计结束时间时降级为默认维护文案
-    screen.updateHud(
-      makeCityScreenState({
-        offline: true,
-        connectionStatus: 'maintenance',
-        maintenanceUntil: undefined,
-      }),
+    expect(findByLabel(screen.view, 'city-dock-new-star')).not.toBeNull();
+    expect(findByLabel(screen.view, 'city-dock-overview')).not.toBeNull();
+    expect(findByLabel(screen.view, 'city-mail-offline-badge')).not.toBeNull();
+    expect((findByLabel(screen.view, 'city-mail-button') as ButtonContainer | null)?.enabled).toBe(
+      false,
     );
-    expect(collectTexts(screen.view)).toContain('服务器维护中，请稍候');
+    expect((findByLabel(screen.view, 'city-dock-region') as ButtonContainer | null)?.enabled).toBe(
+      false,
+    );
 
-    // 恢复在线但仍有待同步批次：显示待同步小标、隐藏维护条、地区按钮恢复可用并展示 displayMoney
+    // 切回在线且有待同步批次：显示红点、待同步小标、移除维护条并展示 displayMoney
     screen.updateHud(
       makeCityScreenState({
         offline: false,
@@ -251,80 +314,137 @@ describe('N3 断网与维护条、顶部待同步标记、底部置灰与平滑�
         isSyncing: true,
         money: 4_820_300,
         displayMoney: 4_685_000,
+        population: 8_450,
+        satisfactionTier: 'good',
+        pendingMailCount: 3,
       }),
     );
     expect(findByLabel(screen.view, 'city-status-offline')).toBeNull();
     expect(findByLabel(screen.view, 'city-status-pending')).not.toBeNull();
     expect(findByLabel(screen.view, 'city-maintenance-banner')).toBeNull();
-    expect(findByLabel(screen.view, 'city-dock-offline-badge')).toBeNull();
-    expect((findByLabel(screen.view, 'city-dock-region') as ButtonContainer | null)?.enabled).toBe(
+    expect(findByLabel(screen.view, 'city-mail-badge')).not.toBeNull();
+    expect((findByLabel(screen.view, 'city-mail-button') as ButtonContainer | null)?.enabled).toBe(
       true,
     );
-    expect(collectTexts(screen.view)).toContain('¥46,850');
-
-    // 队列清零且空闲后待同步小标自动消失
-    screen.updateHud(
-      makeCityScreenState({
-        offline: false,
-        connectionStatus: 'online',
-        pendingBatchCount: 0,
-        isSyncing: false,
-        money: 4_820_300,
-        displayMoney: 4_820_300,
-      }),
-    );
-    expect(findByLabel(screen.view, 'city-status-pending')).toBeNull();
-    expect(collectTexts(screen.view)).toContain('¥48,203');
+    expect(collectTexts(screen.view)).toContain('46,850');
+    expect(collectTexts(screen.view)).toContain('3');
 
     screen.destroy();
   });
 
-  it('资金平滑期间仅 displayMoney 变化时原地更新金额与胶囊位置，不销毁重建 hudLayer', () => {
+  it('仅资金变化时原地更新金额与第二行位置，不销毁重建 hudLayer', () => {
     const initial = makeCityScreenState({
       money: 3_500_000,
       displayMoney: 3_500_000,
-      connectionStatus: 'online',
-      pendingBatchCount: 0,
-      isSyncing: false,
     });
     const screen = createCityScreen(metrics, initial, { onRetryTerrain: vi.fn() });
 
     const hudRootBefore = findByLabel(screen.view, 'city-hud-root');
     const moneyPillBefore = findByLabel(screen.view, 'city-money-pill');
-    const regionPillBefore = findByLabel(screen.view, 'city-region-pill');
+    const popPillBefore = findByLabel(screen.view, 'city-population-pill');
     expect(hudRootBefore).not.toBeNull();
     expect(moneyPillBefore).not.toBeNull();
-    expect(regionPillBefore).not.toBeNull();
-    const initialRegionX = regionPillBefore?.x ?? 0;
+    expect(popPillBefore).not.toBeNull();
 
-    // 仅资金变化（数字位数拉长，胶囊变宽），HUD 容器与子胶囊实例必须保持同一引用。
+    // 金额位数拉长至 1.2 亿（顶部不带 ¥），HUD 容器与胶囊保持同一实例
     screen.updateHud(
       makeCityScreenState({
-        money: 123_456_789_000,
-        displayMoney: 123_456_789_000,
-        connectionStatus: 'online',
-        pendingBatchCount: 0,
-        isSyncing: false,
+        money: 12_000_000_000,
+        displayMoney: 12_000_000_000,
       }),
     );
     expect(findByLabel(screen.view, 'city-hud-root')).toBe(hudRootBefore);
     expect(findByLabel(screen.view, 'city-money-pill')).toBe(moneyPillBefore);
-    expect(findByLabel(screen.view, 'city-region-pill')).toBe(regionPillBefore);
-    expect(collectTexts(screen.view)).toContain('¥1,234,567,890');
-    expect(regionPillBefore?.x ?? 0).toBeGreaterThanOrEqual(initialRegionX);
+    expect(findByLabel(screen.view, 'city-population-pill')).toBe(popPillBefore);
+    expect(collectTexts(screen.view)).toContain('1.2亿');
 
-    // 结构字段（pendingBatchCount）变化时才重建 HUD。
+    // 结构字段变化时才重建 HUD
     screen.updateHud(
       makeCityScreenState({
-        money: 123_456_789_000,
-        displayMoney: 123_456_789_000,
-        connectionStatus: 'online',
+        money: 12_000_000_000,
+        displayMoney: 12_000_000_000,
         pendingBatchCount: 1,
-        isSyncing: false,
       }),
     );
     expect(findByLabel(screen.view, 'city-hud-root')).not.toBe(hudRootBefore);
     expect(findByLabel(screen.view, 'city-status-pending')).not.toBeNull();
+
+    screen.destroy();
+  });
+
+  it('点击时间冒日期气泡、点顶底栏直切小卡、点信封/我的城市/地区压入整屏含 S1 空状态并可返回', () => {
+    const screen = createCityScreen(metrics, makeCityScreenState(), { onRetryTerrain: vi.fn() });
+
+    // 点击游戏时间冒出日期气泡
+    pressButton(findByLabel(screen.view, 'city-time-button') as ButtonContainer | null);
+    expect(findByLabel(screen.view, 'bubble-overlay')).not.toBeNull();
+    expect(collectTexts(screen.view)).toContain('第 1 年 1 月 1 日');
+
+    // 直接点资金胶囊切换为资金小卡（替换气泡，不叠加）
+    pressButton(findByLabel(screen.view, 'city-money-pill') as ButtonContainer | null);
+    expect(findByLabel(screen.view, 'bubble-overlay')).toBeNull();
+    expect(findByLabel(screen.view, 'mini-card-overlay')).not.toBeNull();
+    expect(collectTexts(screen.view)).toContain('城市资金');
+
+    // 点信封压入站内信整屏（自动收起小卡），展示待处理/通知页签与 S1 空信箱
+    pressButton(findByLabel(screen.view, 'city-mail-button') as ButtonContainer | null);
+    expect(findByLabel(screen.view, 'mini-card-overlay')).toBeNull();
+    expect(findByLabel(screen.view, 'fullscreen-overlay')).not.toBeNull();
+    expect(collectTexts(screen.view)).toContain('待处理');
+    expect(collectTexts(screen.view)).toContain('通知');
+    expect(collectTexts(screen.view)).toContain('信都处理完了');
+
+    // 左上角返回关闭整屏
+    pressButton(findByLabel(screen.view, 'fullscreen-back-button') as ButtonContainer | null);
+    expect(findByLabel(screen.view, 'fullscreen-overlay')).toBeNull();
+
+    // 点我的城市压入整屏展示 S1 无历史城市，点击当前城卡清空整屏回地图
+    pressButton(findByLabel(screen.view, 'city-my-cities-button') as ButtonContainer | null);
+    expect(collectTexts(screen.view)).toContain('还没有结束过的城市');
+    pressButton(findByLabel(screen.view, 'my-cities-current-card') as ButtonContainer | null);
+    expect(findByLabel(screen.view, 'fullscreen-overlay')).toBeNull();
+
+    // 点地区压入地区整屏，展示 S1 无好友空态
+    pressButton(findByLabel(screen.view, 'city-dock-region') as ButtonContainer | null);
+    expect(collectTexts(screen.view)).toContain('+ 邀请好友');
+
+    screen.destroy();
+  });
+
+  it('接入 2.5D 分块地图后，neighbors 增量更新复用同一地图实例且回到全城按钮驱动平滑飞行', () => {
+    const terrain = makeSmallTerrain(7);
+    const onRequestNeighbors = vi.fn();
+    const screen = createCityScreen(
+      metrics,
+      makeCityScreenState({
+        terrainStatus: 'ready',
+        terrain,
+        initialCamera: { worldX: 0, worldY: 2048, zoom: 0.42 },
+      }),
+      { onRetryTerrain: vi.fn(), onRequestNeighbors },
+    );
+
+    const mapViewBefore = findByLabel(screen.view, 'city-map-view');
+    expect(mapViewBefore).not.toBeNull();
+
+    // 增量更新邻居列表：复用同一个 CityMapView 实例并渲染邻居浮标
+    screen.updateHud(
+      makeCityScreenState({
+        terrainStatus: 'ready',
+        terrain,
+        initialCamera: { worldX: 0, worldY: 2048, zoom: 0.42 },
+        neighbors: [makeNeighborEntry('N')],
+        neighborsStatus: 'ready',
+      }),
+    );
+    expect(findByLabel(screen.view, 'city-map-view')).toBe(mapViewBefore);
+    expect(findByLabel(screen.view, 'neighbor-badge-N')).not.toBeNull();
+
+    // 点击「回到全城」并推进 tickFrame 与滚轮缩放，不抛错且正常步进
+    pressButton(findByLabel(screen.view, 'city-dock-overview') as ButtonContainer | null);
+    screen.tickFrame(160);
+    screen.tickFrame(200);
+    screen.handleWheelZoom({ x: 195, y: 422, deltaY: -120 });
 
     screen.destroy();
   });

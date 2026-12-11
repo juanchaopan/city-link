@@ -1,23 +1,24 @@
 import { ButtonContainer } from '@pixi/ui';
-import { Container, Graphics } from 'pixi.js';
+import { Container, Graphics, Rectangle } from 'pixi.js';
 import type { ConnectionStatus } from '../../game/start-flow';
 import { createOfflineBadge } from '../components';
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import type { UiLayoutMetrics } from './types';
 
-const { color, fontSize, radius, space } = tokens;
+const { color, fontSize, radius, size, space } = tokens;
 
 const DOCK_CIRCLE_DIAMETER = 56;
 const DOCK_LABEL_WIDTH = 52;
 const DOCK_LABEL_HEIGHT = 20;
 const DOCK_LABEL_OFFSET_Y = 44;
 const DOCK_TOTAL_HEIGHT = DOCK_LABEL_OFFSET_Y + DOCK_LABEL_HEIGHT;
-const DOCK_ITEM_GAP = 40;
+const DOCK_ITEM_GAP = 36;
 const DOCK_BOTTOM_MARGIN = space.m;
 const DOCK_OFFLINE_DIAMETER = 20;
 const DOCK_OFFLINE_OFFSET_X = DOCK_CIRCLE_DIAMETER - 14;
 const DOCK_OFFLINE_OFFSET_Y = -4;
+const OVERVIEW_BUTTON_SIZE = size.minTouch;
 
 export type CityDockButtonId = 'build' | 'view' | 'region';
 
@@ -27,6 +28,19 @@ export interface CityDockItemState {
   readonly requiresNetwork: boolean;
   readonly disabled: boolean;
   readonly showOfflineBadge: boolean;
+  readonly showNewStar: boolean;
+}
+
+export interface CityDockCallbacks {
+  readonly onBuild?: () => void;
+  readonly onView?: () => void;
+  readonly onRegion?: () => void;
+  readonly onOverview?: () => void;
+}
+
+export interface CityDockOptions {
+  readonly hasNewBuildCards?: boolean;
+  readonly callbacks?: CityDockCallbacks;
 }
 
 interface DockPalette {
@@ -84,9 +98,18 @@ const DISABLED_DOCK_PALETTE: DockPalette = {
   labelText: color.grayLight,
 };
 
-/** 按当前联网状态计算底部入口栏（建造、视图、地区）的可用与断线提示状态。 */
-export function resolveCityDockItems(status: ConnectionStatus): readonly CityDockItemState[] {
+/** 计算主城底部功能栏顶部 Y，供底栏小卡锚定于按钮上方。 */
+export function computeCityDockTopY(metrics: UiLayoutMetrics): number {
+  return metrics.height - metrics.bottom - DOCK_TOTAL_HEIGHT - DOCK_BOTTOM_MARGIN;
+}
+
+/** 按当前联网状态与未查看新卡片状态计算底部入口栏（建造、视图、地区）。 */
+export function resolveCityDockItems(
+  status: ConnectionStatus,
+  options?: { readonly hasNewBuildCards?: boolean },
+): readonly CityDockItemState[] {
   const disconnected = status !== 'online';
+  const showNewStar = Boolean(options?.hasNewBuildCards);
   return [
     {
       id: 'build',
@@ -94,20 +117,28 @@ export function resolveCityDockItems(status: ConnectionStatus): readonly CityDoc
       requiresNetwork: false,
       disabled: false,
       showOfflineBadge: false,
+      showNewStar,
     },
-    { id: 'view', label: '视图', requiresNetwork: false, disabled: false, showOfflineBadge: false },
+    {
+      id: 'view',
+      label: '视图',
+      requiresNetwork: false,
+      disabled: false,
+      showOfflineBadge: false,
+      showNewStar: false,
+    },
     {
       id: 'region',
       label: '地区',
       requiresNetwork: true,
       disabled: disconnected,
       showOfflineBadge: disconnected,
+      showNewStar: false,
     },
   ];
 }
 
 function drawBuildIcon(g: Graphics, cx: number, cy: number, palette: DockPalette): void {
-  // 斜向木柄 + 金属锤头
   g.moveTo(cx - 8, cy + 9)
     .lineTo(cx + 4, cy - 3)
     .stroke({ color: palette.iconAccent, width: 4, cap: 'round' });
@@ -117,7 +148,6 @@ function drawBuildIcon(g: Graphics, cx: number, cy: number, palette: DockPalette
 }
 
 function drawViewIcon(g: Graphics, cx: number, cy: number, palette: DockPalette): void {
-  // 三折地图
   g.poly([cx - 12, cy - 7, cx - 4, cy - 10, cx - 4, cy + 7, cx - 12, cy + 10]).fill(
     palette.iconPrimary,
   );
@@ -130,7 +160,6 @@ function drawViewIcon(g: Graphics, cx: number, cy: number, palette: DockPalette)
 }
 
 function drawRegionIcon(g: Graphics, cx: number, cy: number, palette: DockPalette): void {
-  // 地区轮廓：三座小楼与连线基座
   g.roundRect(cx - 12, cy - 2, 7, 11, 1.5).fill(palette.iconPrimary);
   g.roundRect(cx - 4, cy - 10, 8, 19, 1.5).fill(palette.iconPrimary);
   g.roundRect(cx + 5, cy - 5, 7, 14, 1.5).fill(palette.iconPrimary);
@@ -154,7 +183,27 @@ function drawDockGlyph(g: Graphics, id: CityDockButtonId, palette: DockPalette):
   }
 }
 
-function createDockButton(item: CityDockItemState): ButtonContainer {
+function createGoldenStarBadge(): Container {
+  const star = new Container();
+  star.label = 'city-dock-new-star';
+  const points: number[] = [];
+  const outerR = 9;
+  const innerR = 4.2;
+  for (let i = 0; i < 10; i += 1) {
+    const angle = -Math.PI / 2 + (i * Math.PI) / 5;
+    const r = i % 2 === 0 ? outerR : innerR;
+    points.push(Math.cos(angle) * r, Math.sin(angle) * r);
+  }
+  star.addChild(
+    new Graphics()
+      .poly(points)
+      .fill(color.starGold)
+      .stroke({ color: color.starGoldStroke, width: 1.5, join: 'round' }),
+  );
+  return star;
+}
+
+function createDockButton(item: CityDockItemState, onPress?: () => void): ButtonContainer {
   const palette = item.disabled ? DISABLED_DOCK_PALETTE : DOCK_PALETTES[item.id];
   const r = DOCK_CIRCLE_DIAMETER / 2;
   const visual = new Container();
@@ -191,6 +240,12 @@ function createDockButton(item: CityDockItemState): ButtonContainer {
     visual.alpha = 0.86;
   }
 
+  if (item.showNewStar) {
+    const star = createGoldenStarBadge();
+    star.position.set(DOCK_CIRCLE_DIAMETER - 5, 6);
+    visual.addChild(star);
+  }
+
   if (item.showOfflineBadge) {
     const offlineBadge = createOfflineBadge(DOCK_OFFLINE_DIAMETER);
     offlineBadge.label = 'city-dock-offline-badge';
@@ -201,26 +256,91 @@ function createDockButton(item: CityDockItemState): ButtonContainer {
   const button = new ButtonContainer(visual);
   button.label = `city-dock-${item.id}`;
   button.enabled = !item.disabled;
+  button.hitArea = new Rectangle(0, 0, DOCK_CIRCLE_DIAMETER, DOCK_TOTAL_HEIGHT);
+  button.on('pointerdown', (event) => {
+    event.stopPropagation();
+  });
+  if (onPress) {
+    button.onPress.connect(() => {
+      onPress();
+    });
+  }
   return button;
 }
 
-/** 创建主城底部简洁功能入口栏（建造、视图、地区），断网或维护时置灰联网入口并附右上角断线图标。 */
+/** 创建右下角 44×44 圆形「回到全城」按钮，点击触发镜头飞回全城档与城市中心。 */
+function createOverviewButton(onPress?: () => void): ButtonContainer {
+  const dim = OVERVIEW_BUTTON_SIZE;
+  const r = dim / 2;
+  const visual = new Container();
+  const g = new Graphics();
+  g.circle(r, r + 2, r - 2).fill({ color: color.scrim, alpha: 0.32 });
+  g.circle(r, r, r - 2)
+    .fill(color.overviewBtnFill)
+    .stroke({ color: color.gold, width: 2 });
+  // 靶心/定位圆环图标
+  g.circle(r, r, 11).stroke({ color: color.overviewBtnRing, width: 3 });
+  g.circle(r, r, 6).stroke({ color: color.textPrimary, width: 2 });
+  g.circle(r, r, 2.5).fill(color.overviewBtnRing);
+  g.moveTo(r + 3, r - 3)
+    .lineTo(r + 11, r - 11)
+    .stroke({ color: color.goldLight, width: 2, cap: 'round' });
+  visual.addChild(g);
+
+  const button = new ButtonContainer(visual);
+  button.label = 'city-dock-overview';
+  button.hitArea = new Rectangle(0, 0, dim, dim);
+  button.on('pointerdown', (event) => {
+    event.stopPropagation();
+  });
+  if (onPress) {
+    button.onPress.connect(() => {
+      onPress();
+    });
+  }
+  return button;
+}
+
+function resolveDockCallback(
+  id: CityDockButtonId,
+  callbacks?: CityDockCallbacks,
+): (() => void) | undefined {
+  if (!callbacks) return undefined;
+  switch (id) {
+    case 'build':
+      return callbacks.onBuild;
+    case 'view':
+      return callbacks.onView;
+    case 'region':
+      return callbacks.onRegion;
+  }
+}
+
+/** 创建主城底部功能入口栏（建造、视图、地区）与右下角「回到全城」按钮。 */
 export function createCityBottomDock(
   metrics: UiLayoutMetrics,
   status: ConnectionStatus,
+  options?: CityDockOptions,
 ): Container {
   const dock = new Container();
   dock.label = 'city-bottom-dock';
-  const items = resolveCityDockItems(status);
+  const items = resolveCityDockItems(status, { hasNewBuildCards: options?.hasNewBuildCards });
   const totalW = items.length * DOCK_CIRCLE_DIAMETER + (items.length - 1) * DOCK_ITEM_GAP;
   const startX = Math.round((metrics.width - totalW) / 2);
-  const topY = metrics.height - metrics.bottom - DOCK_TOTAL_HEIGHT - DOCK_BOTTOM_MARGIN;
+  const topY = computeCityDockTopY(metrics);
 
   items.forEach((item, index) => {
-    const button = createDockButton(item);
+    const button = createDockButton(item, resolveDockCallback(item.id, options?.callbacks));
     button.position.set(startX + index * (DOCK_CIRCLE_DIAMETER + DOCK_ITEM_GAP), topY);
     dock.addChild(button);
   });
+
+  const overviewBtn = createOverviewButton(options?.callbacks?.onOverview);
+  overviewBtn.position.set(
+    metrics.width - space.m - OVERVIEW_BUTTON_SIZE,
+    topY - OVERVIEW_BUTTON_SIZE - space.m,
+  );
+  dock.addChild(overviewBtn);
 
   return dock;
 }

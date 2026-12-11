@@ -159,6 +159,12 @@ export interface CityScreenState extends UpdateOverlayFields {
   readonly hasNewBuildCards: boolean;
   readonly neighbors: readonly NeighborMapEntry[];
   readonly neighborsStatus: NeighborsLoadStatus;
+  readonly initialCamera?: {
+    readonly worldX: number;
+    readonly worldY: number;
+    readonly zoom: number;
+  };
+  readonly clockNowMs?: number;
 }
 
 export interface SessionConflictScreenState extends UpdateOverlayFields {

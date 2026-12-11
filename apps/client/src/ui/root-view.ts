@@ -16,11 +16,18 @@ import { createLoadingScreen } from './screens/loading-screen';
 import { createNamingScreen } from './screens/naming-screen';
 import { createPreviewScreen, type PreviewScreenView } from './screens/preview-screen';
 import { createPrivacyScreen } from './screens/privacy-screen';
-import type { ScreenView, StartFlowUiActions, UiLayoutMetrics } from './screens/types';
+import type {
+  ScreenView,
+  StartFlowUiActions,
+  UiLayoutMetrics,
+  WheelZoomInput,
+} from './screens/types';
 import { createUpdateOverlay } from './screens/update-overlay';
 
 export interface RootViewHandle {
   readonly view: Container;
+  tickFrame(deltaMs: number): void;
+  handleWheelZoom(event: WheelZoomInput): void;
   destroy(): void;
 }
 
@@ -52,7 +59,7 @@ export function canUpdatePreviewInPlace(
   );
 }
 
-/** 1 级空城页仅 HUD 信息（资金、时钟偏移、保护期、离线标志等）变化时，复用地形与拖拽偏移。 */
+/** 主城页仅 HUD 或邻居数据变化且 terrain 与初始镜头未变时，原地复用分块地图与相机状态。 */
 export function canUpdateCityHudInPlace(
   prev: StartFlowState | null,
   next: StartFlowState,
@@ -61,7 +68,8 @@ export function canUpdateCityHudInPlace(
   return (
     prev.terrain === next.terrain &&
     prev.terrainStatus === next.terrainStatus &&
-    prev.terrainError === next.terrainError
+    prev.terrainError === next.terrainError &&
+    prev.initialCamera === next.initialCamera
   );
 }
 
@@ -173,6 +181,12 @@ export function createRootView(
 
   return {
     view: root,
+    tickFrame(deltaMs) {
+      currentScreen?.tickFrame?.(deltaMs);
+    },
+    handleWheelZoom(event) {
+      currentScreen?.handleWheelZoom?.(event);
+    },
     destroy() {
       unsubscribe();
       overlayHost.destroy();
