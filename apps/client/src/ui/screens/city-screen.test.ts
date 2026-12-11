@@ -125,6 +125,14 @@ function makeCityScreenState(overrides?: Partial<CityScreenState>): CityScreenSt
     isSyncing: false,
     serverTimeOffsetMs: 0,
     protectionDaysLeft: 3,
+    population: 0,
+    satisfactionTier: 'normal',
+    xpForNextLevel: 110,
+    netIncomeNegative: false,
+    pendingMailCount: 0,
+    hasNewBuildCards: true,
+    neighbors: [],
+    neighborsStatus: 'idle',
     ...overrides,
   };
 }

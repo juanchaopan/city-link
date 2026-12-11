@@ -154,6 +154,14 @@ function makeCityState(terrain: TerrainData | null): CityScreenState {
     offline: false,
     serverTimeOffsetMs: 0,
     protectionDaysLeft: 3,
+    population: 0,
+    satisfactionTier: 'normal',
+    xpForNextLevel: 110,
+    netIncomeNegative: false,
+    pendingMailCount: 0,
+    hasNewBuildCards: true,
+    neighbors: [],
+    neighborsStatus: 'idle',
   };
 }
 

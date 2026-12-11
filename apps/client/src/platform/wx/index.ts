@@ -312,5 +312,6 @@ export function createWxPlatform(): Platform {
     connectInput: (renderer) => {
       connectTouches(renderer.events, canvas);
     },
+    onWheelZoom: () => () => undefined,
   };
 }

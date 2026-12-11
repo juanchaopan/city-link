@@ -10,6 +10,7 @@ import type { TerrainData } from '@city-link/terrain/codec';
 import {
   buildNamingState,
   type CityScreenState,
+  computeXpForNextLevel,
   makeLoadingState,
   type PreviewScreenState,
   type StartFlowState,
@@ -180,11 +181,8 @@ function buildPreviewFixture(terrain: TerrainData, variant: 'A1' | 'A1b'): Previ
   };
 }
 
-function buildCityFixture(
-  terrain: TerrainData,
-  overrides?: Partial<CityScreenState>,
-): CityScreenState {
-  const city: ActiveCityBootstrap = {
+function buildSampleCityBootstrap(terrain: TerrainData): ActiveCityBootstrap {
+  return {
     cityId: 'city-demo-1',
     slotId: 'c_1_1_1',
     regionId: 'c_1_1',
@@ -219,6 +217,13 @@ function buildCityFixture(
     slotX: 1,
     slotY: 1,
   };
+}
+
+function buildCityFixture(
+  terrain: TerrainData,
+  overrides?: Partial<CityScreenState>,
+): CityScreenState {
+  const city = buildSampleCityBootstrap(terrain);
 
   return {
     screen: 'city',
@@ -236,6 +241,14 @@ function buildCityFixture(
     isSyncing: false,
     serverTimeOffsetMs: 0,
     protectionDaysLeft: BALANCE_CONFIG_V1.time.newCityProtectionDays,
+    population: 0,
+    satisfactionTier: 'normal',
+    xpForNextLevel: computeXpForNextLevel(city.level),
+    netIncomeNegative: false,
+    pendingMailCount: 0,
+    hasNewBuildCards: true,
+    neighbors: [],
+    neighborsStatus: 'idle',
     updateOverlay: 'none',
     ...overrides,
   };

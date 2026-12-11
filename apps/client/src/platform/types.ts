@@ -7,6 +7,29 @@ export interface Viewport {
   resolution: number;
 }
 
+/** 屏幕左、右、底三侧边缘防误触区宽度（逻辑像素），供建造画线避让系统手势。 */
+export const EDGE_GUARD_PX = 16;
+
+/** 判断屏幕逻辑坐标是否落入左/右/底边缘防误触区。 */
+export function isInEdgeGuardZone(
+  x: number,
+  y: number,
+  viewport: Pick<Viewport, 'width' | 'height'>,
+): boolean {
+  return (
+    x <= EDGE_GUARD_PX ||
+    x >= viewport.width - EDGE_GUARD_PX ||
+    y >= viewport.height - EDGE_GUARD_PX
+  );
+}
+
+/** 网页端画布滚轮缩放事件（坐标已换算为画布逻辑像素）。 */
+export interface WheelZoomEvent {
+  x: number;
+  y: number;
+  deltaY: number;
+}
+
 /** 顶部与底部安全区及微信右上角胶囊区域（逻辑像素）。 */
 export interface SafeInsets {
   top: number;
@@ -87,4 +110,5 @@ export interface Platform extends BinaryStorage {
   now(): number;
   monotonicNow(): number;
   connectInput(renderer: Renderer): void;
+  onWheelZoom(listener: (event: WheelZoomEvent) => void): () => void;
 }

@@ -10,6 +10,7 @@ import type {
   TerrainCacheEvictor,
   TerrainDownloader,
   TextInputRequest,
+  WheelZoomEvent,
 } from '../types';
 
 /** 网页端按文件标识读取压缩地形字节的适配函数（通常接内存后端）。 */
@@ -385,6 +386,40 @@ function createWebTextInput(): {
   return { requestTextInput, dismissTextInput };
 }
 
+function subscribeWebWheelZoom(
+  canvas: HTMLCanvasElement,
+  listener: (event: WheelZoomEvent) => void,
+): () => void {
+  const target = canvas as unknown as {
+    addEventListener?: (
+      type: string,
+      fn: (event: WheelEvent) => void,
+      options?: AddEventListenerOptions,
+    ) => void;
+    removeEventListener?: (type: string, fn: (event: WheelEvent) => void) => void;
+    getBoundingClientRect?: () => { left: number; top: number };
+  };
+  if (typeof target.addEventListener !== 'function') {
+    return () => undefined;
+  }
+  const onWheel = (event: WheelEvent) => {
+    event.preventDefault();
+    const rect =
+      typeof target.getBoundingClientRect === 'function'
+        ? target.getBoundingClientRect()
+        : { left: 0, top: 0 };
+    listener({
+      x: event.clientX - rect.left,
+      y: event.clientY - rect.top,
+      deltaY: event.deltaY,
+    });
+  };
+  target.addEventListener('wheel', onWheel, { passive: false });
+  return () => {
+    target.removeEventListener?.('wheel', onWheel);
+  };
+}
+
 export function createWebPlatform(
   canvas: HTMLCanvasElement,
   callGame: CallGame,
@@ -430,5 +465,6 @@ export function createWebPlatform(
     now: () => Date.now(),
     monotonicNow: () => performance.now(),
     connectInput: () => undefined,
+    onWheelZoom: (listener) => subscribeWebWheelZoom(canvas, listener),
   };
 }

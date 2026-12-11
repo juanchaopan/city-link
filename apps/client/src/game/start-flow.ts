@@ -11,6 +11,7 @@ import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
 import { decodeTerrain, type TerrainData } from '@city-link/terrain/codec';
 import { type GameClient, GameClientError } from '../net/game-client';
 import { buildSyncQueueStorageKey } from '../net/sync-queue';
+import { loadNeighborsForCity, type NeighborMapEntry } from './neighbor-loader';
 import {
   buildLocalSaveMetaKey,
   buildLocalSaveSlotKey,
@@ -24,6 +25,7 @@ import {
   computeCityMoney,
   computeHoldRemainingSec,
   computeProtectionDaysLeft,
+  computeXpForNextLevel,
   type ConnectionStatus,
   formatMaintenanceMessage,
   makeLoadingState,
@@ -92,6 +94,7 @@ export interface StartFlowController {
   dismissUpdateOverlay(): void;
   applyAppUpdate(): void;
   tick(nowMs: number): void;
+  requestNeighbors(): Promise<void>;
   getSyncController(): SyncController | null;
   dispose(): void;
 }
@@ -122,6 +125,8 @@ interface FlowRuntime {
   serverTimeOffsetMs: number;
   hiddenAtMonoMs: number | null;
   terrainLoadToken: number;
+  neighborLoadToken: number;
+  neighborLoadingCityId: string | null;
   selectToken: number;
   verifyToken: number;
   verifyingSession: boolean;
@@ -186,6 +191,7 @@ function setLoadingFromError(rt: FlowRuntime, error: GameClientError): void {
 
 function enterAccountRestrictedState(rt: FlowRuntime): void {
   invalidateVerifySession(rt);
+  resetNeighborLoading(rt);
   disposeSyncController(rt);
   rt.store.set(makeLoadingState('account_restricted', 0, '当前账号状态受限，无法进入游戏'));
 }
@@ -194,6 +200,11 @@ function invalidateVerifySession(rt: FlowRuntime): void {
   rt.verifyToken += 1;
   rt.verifyingSession = false;
   rt.reconnectingOffline = false;
+}
+
+function resetNeighborLoading(rt: FlowRuntime): void {
+  rt.neighborLoadToken += 1;
+  rt.neighborLoadingCityId = null;
 }
 
 function clearEndedCityLocalArtifacts(rt: FlowRuntime, cityId: string): void {
@@ -208,6 +219,7 @@ function clearEndedCityLocalArtifacts(rt: FlowRuntime, cityId: string): void {
 function enterEndedCityState(rt: FlowRuntime, endedCity: EndedCitySummary): void {
   rt.selectToken += 1;
   invalidateVerifySession(rt);
+  resetNeighborLoading(rt);
   disposeSyncController(rt);
   clearEndedCityLocalArtifacts(rt, endedCity.cityId);
   rt.lastEndedCity = endedCity;
@@ -460,6 +472,7 @@ function createCitySyncCallbacks(rt: FlowRuntime, city: ActiveCityBootstrap) {
   return {
     onSessionExpired: () => {
       invalidateVerifySession(rt);
+      resetNeighborLoading(rt);
       disposeSyncController(rt);
       rt.store.set({
         screen: 'session_conflict',
@@ -552,6 +565,14 @@ function buildInitialCityScreenState(
     isSyncing: syncSnap.isSyncing,
     serverTimeOffsetMs: rt.serverTimeOffsetMs,
     protectionDaysLeft: computeProtectionDaysLeft(params.city.protectedUntil, serverNow(rt)),
+    population: 0,
+    satisfactionTier: 'normal',
+    xpForNextLevel: computeXpForNextLevel(params.city.level),
+    netIncomeNegative: false,
+    pendingMailCount: 0,
+    hasNewBuildCards: true,
+    neighbors: [],
+    neighborsStatus: 'idle',
   };
 }
 
@@ -569,6 +590,7 @@ async function enterCityState(
   const { city, sessionId, usedDefaultName, offline, maintenance } = params;
   const money = params.money ?? computeCityMoney(city);
   invalidateVerifySession(rt);
+  resetNeighborLoading(rt);
   rt.lastCity = city;
 
   if (!offline && rt.lastEnter) {
@@ -662,6 +684,7 @@ async function handleStartError(
 async function runStart(rt: FlowRuntime): Promise<void> {
   rt.selectToken += 1;
   invalidateVerifySession(rt);
+  resetNeighborLoading(rt);
   disposeSyncController(rt);
   rt.privacyReturnState = null;
   const localCache = readLocalCityCache(rt.storage);
@@ -1025,6 +1048,7 @@ function handleSessionVerifyError(
   }
   if (error.code === 'SESSION_EXPIRED') {
     invalidateVerifySession(rt);
+    resetNeighborLoading(rt);
     disposeSyncController(rt);
     rt.store.set({
       screen: 'session_conflict',
@@ -1080,6 +1104,7 @@ async function resumeSameCityOnline(
     maintenanceUntil: enter.maintenance?.until,
     serverTimeOffsetMs: rt.serverTimeOffsetMs,
     protectionDaysLeft: computeProtectionDaysLeft(enter.city.protectedUntil, serverNow(rt)),
+    xpForNextLevel: computeXpForNextLevel(enter.city.level),
   });
   await rt.syncController?.resumeOnlineSession({
     sessionId: enter.sessionId,
@@ -1375,6 +1400,62 @@ function createPreviewActions(rt: FlowRuntime) {
   };
 }
 
+function isActiveNeighborLoad(rt: FlowRuntime, token: number, cityId: string): boolean {
+  if (rt.neighborLoadToken !== token) return false;
+  const latest = rt.store.get();
+  return latest.screen === 'city' && latest.city.cityId === cityId;
+}
+
+function patchCityNeighbors(
+  rt: FlowRuntime,
+  token: number,
+  cityId: string,
+  patch: Pick<CityScreenState, 'neighbors'> & Partial<Pick<CityScreenState, 'neighborsStatus'>>,
+): void {
+  if (!isActiveNeighborLoad(rt, token, cityId)) return;
+  const latest = rt.store.get();
+  if (latest.screen !== 'city') return;
+  rt.store.set({ ...latest, ...patch });
+}
+
+async function runRequestNeighbors(rt: FlowRuntime): Promise<void> {
+  const cur = rt.store.get();
+  if (cur.screen !== 'city') return;
+  if (cur.neighborsStatus === 'loading' || cur.neighborsStatus === 'ready') return;
+  const cityId = cur.city.cityId;
+  if (rt.neighborLoadingCityId === cityId) return;
+
+  if (cur.offline || cur.sessionId === null) {
+    if (cur.neighborsStatus !== 'error') {
+      rt.store.set({ ...cur, neighborsStatus: 'error' });
+    }
+    return;
+  }
+
+  const token = ++rt.neighborLoadToken;
+  rt.neighborLoadingCityId = cityId;
+  rt.store.set({ ...cur, neighborsStatus: 'loading' });
+
+  try {
+    const result = await loadNeighborsForCity({
+      client: rt.client,
+      cityId,
+      isStale: () => !isActiveNeighborLoad(rt, token, cityId),
+      onUpdate: (entries: readonly NeighborMapEntry[]) => {
+        patchCityNeighbors(rt, token, cityId, { neighbors: entries });
+      },
+    });
+    patchCityNeighbors(rt, token, cityId, {
+      neighbors: result.entries,
+      neighborsStatus: result.ok ? 'ready' : 'error',
+    });
+  } finally {
+    if (rt.neighborLoadToken === token) {
+      rt.neighborLoadingCityId = null;
+    }
+  }
+}
+
 function createUpdateAndSyncActions(rt: FlowRuntime) {
   return {
     handleAppUpdateReady() {
@@ -1403,9 +1484,12 @@ function createUpdateAndSyncActions(rt: FlowRuntime) {
       rt.syncController?.tick(nowMs);
     },
 
+    requestNeighbors: () => runRequestNeighbors(rt),
+
     getSyncController: () => rt.syncController,
 
     dispose() {
+      resetNeighborLoading(rt);
       disposeSyncController(rt);
     },
   };
@@ -1491,6 +1575,8 @@ export function createStartFlow(deps: StartFlowDependencies): StartFlowControlle
     serverTimeOffsetMs: 0,
     hiddenAtMonoMs: null,
     terrainLoadToken: 0,
+    neighborLoadToken: 0,
+    neighborLoadingCityId: null,
     selectToken: 0,
     verifyToken: 0,
     verifyingSession: false,

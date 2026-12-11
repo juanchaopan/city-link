@@ -41,19 +41,41 @@ function toPointerEvent(
   } as unknown as PointerEvent;
 }
 
-/** 把微信触摸事件转成 Pixi 事件系统能识别的指针事件。 */
+/** 把微信多点触摸事件转成 Pixi 事件系统能识别的指针事件，保持主指针标识稳定。 */
 export function connectTouches(events: EventSystem, target: ICanvas): void {
   const entry = events as unknown as PointerEntryPoints;
-  const forward =
-    (type: string, handler: PointerHandler) =>
-    (event: WechatMinigame.OnTouchStartListenerResult) => {
-      for (const touch of event.changedTouches) {
-        handler.call(events, toPointerEvent(touch, type, event.touches.length <= 1, target));
-      }
-    };
+  let primaryPointerId: number | null = null;
 
-  wx.onTouchStart(forward('pointerdown', entry._onPointerDown));
-  wx.onTouchMove(forward('pointermove', entry._onPointerMove));
-  wx.onTouchEnd(forward('pointerup', entry._onPointerUp));
-  wx.onTouchCancel(forward('pointerup', entry._onPointerUp));
+  const onTouchStart = (event: WechatMinigame.OnTouchStartListenerResult) => {
+    for (const touch of event.changedTouches) {
+      primaryPointerId ??= touch.identifier;
+      const isPrimary = touch.identifier === primaryPointerId;
+      entry._onPointerDown.call(events, toPointerEvent(touch, 'pointerdown', isPrimary, target));
+    }
+  };
+
+  const onTouchMove = (event: WechatMinigame.OnTouchStartListenerResult) => {
+    for (const touch of event.changedTouches) {
+      const isPrimary = touch.identifier === primaryPointerId;
+      entry._onPointerMove.call(events, toPointerEvent(touch, 'pointermove', isPrimary, target));
+    }
+  };
+
+  const onTouchEndOrCancel = (event: WechatMinigame.OnTouchStartListenerResult) => {
+    for (const touch of event.changedTouches) {
+      const isPrimary = touch.identifier === primaryPointerId;
+      entry._onPointerUp.call(events, toPointerEvent(touch, 'pointerup', isPrimary, target));
+      if (touch.identifier === primaryPointerId) {
+        primaryPointerId = null;
+      }
+    }
+    if (event.touches.length === 0) {
+      primaryPointerId = null;
+    }
+  };
+
+  wx.onTouchStart(onTouchStart);
+  wx.onTouchMove(onTouchMove);
+  wx.onTouchEnd(onTouchEndOrCancel);
+  wx.onTouchCancel(onTouchEndOrCancel);
 }
