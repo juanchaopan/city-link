@@ -252,28 +252,42 @@ export async function cancelBorderConstructionInCloudbase(
   }
 }
 
-/** 云数据库按 sync_seq 单调递增条件写入 city_snapshot（不让旧同步覆盖新快照，冲突时安全重试）。 */
+/** 云数据库按 sync_seq 单调递增条件写入 city_snapshot（传入 expectedSyncSeq 时事务内校验 city 在用且序号未变；冲突重试耗尽抛错）。 */
 export async function upsertCitySnapshotIfNewerInCloudbase(
   db: CloudbaseDatabase,
   snapshot: CitySnapshotDoc,
-): Promise<void> {
+  expectedSyncSeq?: number,
+): Promise<'written' | 'skipped' | 'stale'> {
+  let lastError: unknown;
   for (let attempt = 0; attempt < MAX_TX_RETRIES; attempt += 1) {
     try {
-      await db.runTransaction(async (tx) => {
+      return await db.runTransaction(async (tx) => {
+        if (expectedSyncSeq !== undefined) {
+          const city = await getDocOrNull<StoredDoc<CityDoc>>(
+            tx.collection('city').doc(snapshot.city_id),
+          );
+          if (city?.status !== 'active' || city.sync_seq !== expectedSyncSeq) {
+            return 'stale' as const;
+          }
+        }
         const existing = await getDocOrNull<StoredDoc<CitySnapshotDoc>>(
           tx.collection('city_snapshot').doc(snapshot.id),
         );
         if (existing && existing.sync_seq >= snapshot.sync_seq) {
-          return;
+          return 'skipped' as const;
         }
         const { id, ...body } = snapshot;
         await tx.collection('city_snapshot').doc(id).set({ data: body });
+        return 'written' as const;
       });
-      return;
     } catch (error) {
       if (!isDuplicateKeyOrConflictError(error)) throw error;
+      lastError = error;
     }
   }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error(`写入 city_snapshot ${snapshot.id} 事务冲突重试耗尽`);
 }
 
 /** 云数据库条件写入 city_summary（仅当存着的 sync_seq 更旧且未标 ended，冲突时安全重试）。 */

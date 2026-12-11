@@ -353,8 +353,8 @@ export function createCloudbaseCityRepository(): CityRepository {
       backfillBorderInCloudbase(getDatabase(), pairId, slotId, cityId),
     deliverMoveInMailIdempotent: (mail, neighborCityId) =>
       deliverMailInCloudbase(getDatabase(), mail, neighborCityId),
-    upsertCitySnapshotIfNewer: (snapshot) =>
-      upsertCitySnapshotIfNewerInCloudbase(getDatabase(), snapshot),
+    upsertCitySnapshotIfNewer: (snapshot, expectedSyncSeq) =>
+      upsertCitySnapshotIfNewerInCloudbase(getDatabase(), snapshot, expectedSyncSeq),
     findCitySnapshotsByIds: (cityIds) => findCitySnapshotsByIdsInCloudbase(getDatabase(), cityIds),
     stampCitySync: (input) => stampCityInCloudbase(getDatabase(), input),
     markLastBatchPostCommitDone: (cityId, expectedSyncSeq) =>

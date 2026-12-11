@@ -14,6 +14,9 @@ export const MAX_NEIGHBOR_TRUNK_LINES = 128;
 /** 单条邻居干线折线最多包含的格坐标点数。 */
 export const MAX_NEIGHBOR_TRUNK_POINTS = 256;
 
+/** 单城全部邻居干线折线的总点数上限，防止跨城 DoS 与响应体超限。 */
+export const MAX_NEIGHBOR_TRUNK_TOTAL_POINTS = 1024;
+
 const gridCoordSchema = z.number().int().min(0).max(MAP_GRID_MAX_COORD);
 const slotAxisCoordSchema = z.number().int().min(0).max(3);
 
@@ -32,14 +35,23 @@ export const neighborTrunkLineSchema = z.object({
 export type NeighborTrunkLine = z.infer<typeof neighborTrunkLineSchema>;
 
 /** 相邻位置在用城市的公开摘要，不含资金、存档与玩家身份隐私字段。 */
-export const neighborCitySummarySchema = z.object({
-  cityId: z.string().min(1),
-  name: z.string().min(1),
-  level: z.number().int().positive(),
-  avatarId: z.number().int().min(1).max(12),
-  protectedUntil: z.number().int().nonnegative(),
-  trunkLines: z.array(neighborTrunkLineSchema).max(MAX_NEIGHBOR_TRUNK_LINES),
-});
+export const neighborCitySummarySchema = z
+  .object({
+    cityId: z.string().min(1),
+    name: z.string().min(1),
+    level: z.number().int().positive(),
+    avatarId: z.number().int().min(1).max(12),
+    protectedUntil: z.number().int().nonnegative(),
+    trunkLines: z.array(neighborTrunkLineSchema).max(MAX_NEIGHBOR_TRUNK_LINES),
+  })
+  .refine(
+    (summary) =>
+      summary.trunkLines.reduce((total, line) => total + line.points.length, 0) <=
+      MAX_NEIGHBOR_TRUNK_TOTAL_POINTS,
+    {
+      error: `单城干线总点数不能超过 ${String(MAX_NEIGHBOR_TRUNK_TOTAL_POINTS)}`,
+    },
+  );
 export type NeighborCitySummary = z.infer<typeof neighborCitySummarySchema>;
 
 export const neighborSlotStatusSchema = z.enum(['empty', 'occupied']);

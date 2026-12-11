@@ -752,6 +752,7 @@ interface BuildSyncPlanParams {
   request: CitySyncRequest;
   inbox: CityInboxDoc | null;
   prevVerified: VerifiedCityState;
+  existingSnapshot: CitySnapshotDoc | null;
   ourSlot: SlotDoc | null;
   clockOrigin: number;
   hadPendingPostCommit: boolean;
@@ -808,6 +809,7 @@ function assembleSyncPlan(params: {
       prevVerified,
       nextVerified: batch.nextVerifiedState,
       hadPendingPostCommit: base.hadPendingPostCommit,
+      existingSnapshot: base.existingSnapshot,
     }),
   };
 }
@@ -1252,11 +1254,13 @@ async function executeSingleSyncAttempt(
     assertValidSaveHeader(city.id, input.request.saveHeader.saveFile);
   }
 
-  const [inbox, prevVerified, slotCtx] = await Promise.all([
+  const [inbox, prevVerified, slotCtx, snapshots] = await Promise.all([
     deps.repository.findCityInbox(city.id),
     loadVerifiedStateOrEmpty(deps.verifiedStorage, city),
     deps.world.getSlotContext(city.slot_id),
+    deps.repository.findCitySnapshotsByIds([city.id]),
   ]);
+  const existingSnapshot = snapshots[0] ?? null;
   const clockOrigin = slotCtx?.country.clock_origin ?? city.created_at;
   const ourSlot = slotCtx?.slot ?? null;
   const plan = await buildSyncPlan({
@@ -1266,6 +1270,7 @@ async function executeSingleSyncAttempt(
     request: input.request,
     inbox,
     prevVerified,
+    existingSnapshot,
     ourSlot,
     clockOrigin,
     hadPendingPostCommit,

@@ -69,7 +69,7 @@ export interface CityService {
   resumeSession(input: ResumeSessionInput): Promise<SessionResumeResult>;
   syncCity(input: SyncCityActionInput): Promise<CitySyncResult>;
   getCityNeighbors(
-    playerId: string,
+    player: PlayerDoc,
     request: Pick<CityNeighborsRequest, 'cityId'>,
   ): Promise<CityNeighborsResult>;
   assertCityOwnership(player: PlayerDoc, cityId: string): Promise<CityDoc>;
@@ -497,7 +497,7 @@ export function createCityService(deps: CityServiceDependencies): CityService {
       });
     },
 
-    getCityNeighbors: (playerId, request) => executeGetCityNeighbors(deps, playerId, request),
+    getCityNeighbors: (player, request) => executeGetCityNeighbors(deps, player, request),
 
     async assertCityOwnership(player, cityId) {
       if (player.status !== 'active') {

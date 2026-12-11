@@ -1,6 +1,7 @@
 import {
   MAX_NEIGHBOR_TRUNK_LINES,
   MAX_NEIGHBOR_TRUNK_POINTS,
+  MAX_NEIGHBOR_TRUNK_TOTAL_POINTS,
   type CitySyncRequest,
   type NeighborTrunkLine,
   type NeighborTrunkPoint,
@@ -9,12 +10,48 @@ import type { VerifiedCityState } from '@city-link/sim';
 import type { CityDoc, CitySnapshotDoc } from '../repository/city-repository';
 
 const MAP_GRID_SIZE = 256;
+const MAP_TILE_COUNT = MAP_GRID_SIZE * MAP_GRID_SIZE;
 
-function tileIndexToPoint(tileIndex: number): NeighborTrunkPoint {
+function tileIndexToPoint(tileIndex: number): NeighborTrunkPoint | null {
+  if (!Number.isInteger(tileIndex) || tileIndex < 0 || tileIndex >= MAP_TILE_COUNT) {
+    return null;
+  }
   return {
     x: tileIndex % MAP_GRID_SIZE,
     y: Math.floor(tileIndex / MAP_GRID_SIZE),
   };
+}
+
+function isAdjacentTile(a: NeighborTrunkPoint, b: NeighborTrunkPoint): boolean {
+  return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y)) <= 1;
+}
+
+/** 按切比雪夫距离 <= 1 切分连续段，过滤跨图跳变孤点。 */
+function splitContiguousTileRuns(tiles: readonly number[]): NeighborTrunkPoint[][] {
+  const runs: NeighborTrunkPoint[][] = [];
+  let current: NeighborTrunkPoint[] = [];
+
+  const flush = (): void => {
+    if (current.length >= 2) {
+      runs.push(current);
+    }
+    current = [];
+  };
+
+  for (const tileIndex of tiles) {
+    const pt = tileIndexToPoint(tileIndex);
+    if (!pt) {
+      flush();
+      continue;
+    }
+    const prev = current[current.length - 1];
+    if (prev && !isAdjacentTile(prev, pt)) {
+      flush();
+    }
+    current.push(pt);
+  }
+  flush();
+  return runs;
 }
 
 function isCollinearSameDirection(
@@ -44,46 +81,80 @@ function simplifyPolyline(rawPoints: readonly NeighborTrunkPoint[]): NeighborTru
   return out;
 }
 
-function capPolylinePoints(points: readonly NeighborTrunkPoint[]): NeighborTrunkPoint[] {
-  if (points.length <= MAX_NEIGHBOR_TRUNK_POINTS) {
+/** 将折线点数均匀降采样到不超过 maxPoints（保留起止点）。 */
+export function capPolylinePoints(
+  points: readonly NeighborTrunkPoint[],
+  maxPoints: number,
+): NeighborTrunkPoint[] {
+  if (points.length <= maxPoints) {
     return [...points];
   }
   const result: NeighborTrunkPoint[] = [];
   const lastIdx = points.length - 1;
-  for (let i = 0; i < MAX_NEIGHBOR_TRUNK_POINTS; i += 1) {
-    const srcIdx = Math.round((i * lastIdx) / (MAX_NEIGHBOR_TRUNK_POINTS - 1));
+  for (let i = 0; i < maxPoints; i += 1) {
+    const srcIdx = Math.round((i * lastIdx) / (maxPoints - 1));
     const pt = points[srcIdx];
     if (pt) result.push(pt);
   }
   return result;
 }
 
-function tilesToTrunkLine(
+function appendTrunkLinesForTiles(
   kind: NeighborTrunkLine['kind'],
   tiles: readonly number[],
-): NeighborTrunkLine | null {
-  if (tiles.length < 2) return null;
-  const simplified = simplifyPolyline(tiles.map(tileIndexToPoint));
-  if (simplified.length < 2) return null;
-  return { kind, points: capPolylinePoints(simplified) };
+  lines: NeighborTrunkLine[],
+  remainingPoints: number,
+): number {
+  let budget = remainingPoints;
+  for (const run of splitContiguousTileRuns(tiles)) {
+    if (lines.length >= MAX_NEIGHBOR_TRUNK_LINES || budget < 2) {
+      return budget;
+    }
+    const simplified = simplifyPolyline(run);
+    if (simplified.length < 2) continue;
+    const capped = capPolylinePoints(simplified, Math.min(MAX_NEIGHBOR_TRUNK_POINTS, budget));
+    lines.push({ kind, points: capped });
+    budget -= capped.length;
+  }
+  return budget;
 }
 
-/** 从已核城市状态提取高速公路（grade='highway'）与铁路（rails）干线折线，最多 128 条。 */
+/** 按条数（128）、单条点数（256）与单城总点数（1024）上限裁剪已存快照干线列表。 */
+export function capSnapshotTrunkLines(
+  trunkLines: readonly NeighborTrunkLine[],
+): NeighborTrunkLine[] {
+  const result: NeighborTrunkLine[] = [];
+  let remainingPoints = MAX_NEIGHBOR_TRUNK_TOTAL_POINTS;
+  for (const line of trunkLines) {
+    if (result.length >= MAX_NEIGHBOR_TRUNK_LINES || remainingPoints < 2) break;
+    if (line.points.length < 2) continue;
+    const capped = capPolylinePoints(
+      line.points,
+      Math.min(MAX_NEIGHBOR_TRUNK_POINTS, remainingPoints),
+    );
+    result.push({ kind: line.kind, points: capped });
+    remainingPoints -= capped.length;
+  }
+  return result;
+}
+
+/** 从已核城市状态提取高速与铁路干线折线：拆除非相邻跳变并严守 128 条 / 1024 总点数预算。 */
 export function extractTrunkLinesFromVerified(verified: VerifiedCityState): NeighborTrunkLine[] {
   const lines: NeighborTrunkLine[] = [];
+  let remainingPoints = MAX_NEIGHBOR_TRUNK_TOTAL_POINTS;
+
   const highways = verified.roads
     .filter((road) => road.grade === 'highway')
     .sort((a, b) => a.id - b.id);
   for (const road of highways) {
-    if (lines.length >= MAX_NEIGHBOR_TRUNK_LINES) return lines;
-    const line = tilesToTrunkLine('highway', road.tiles);
-    if (line) lines.push(line);
+    if (lines.length >= MAX_NEIGHBOR_TRUNK_LINES || remainingPoints < 2) return lines;
+    remainingPoints = appendTrunkLinesForTiles('highway', road.tiles, lines, remainingPoints);
   }
+
   const rails = [...verified.rails].sort((a, b) => a.id - b.id);
   for (const rail of rails) {
-    if (lines.length >= MAX_NEIGHBOR_TRUNK_LINES) return lines;
-    const line = tilesToTrunkLine('rail', rail.tiles);
-    if (line) lines.push(line);
+    if (lines.length >= MAX_NEIGHBOR_TRUNK_LINES || remainingPoints < 2) return lines;
+    remainingPoints = appendTrunkLinesForTiles('rail', rail.tiles, lines, remainingPoints);
   }
   return lines;
 }
@@ -130,7 +201,32 @@ export function buildInitialCitySnapshot(city: CityDoc, avatarId: number): CityS
   };
 }
 
-/** 仅在干线发生变化、重建基线或补做未完盖章写入时构造待写入的 city_snapshot。 */
+function hasCityMetaDiff(
+  current: Pick<CityDoc, 'name' | 'level' | 'protected_until'>,
+  previous: Pick<CityDoc, 'name' | 'level' | 'protected_until'>,
+): boolean {
+  return (
+    current.name !== previous.name ||
+    current.level !== previous.level ||
+    current.protected_until !== previous.protected_until
+  );
+}
+
+function isSnapshotMetaChanged(
+  city: CityDoc,
+  avatarId: number,
+  existingSnapshot: CitySnapshotDoc | null | undefined,
+  prevCity?: Pick<CityDoc, 'name' | 'level' | 'protected_until'>,
+): boolean {
+  if (prevCity && hasCityMetaDiff(city, prevCity)) {
+    return true;
+  }
+  if (existingSnapshot === null) return true;
+  if (existingSnapshot === undefined) return false;
+  return hasCityMetaDiff(city, existingSnapshot) || existingSnapshot.avatar_id !== avatarId;
+}
+
+/** 在名称/等级/保护期/头像变化、干线变化、重建基线或补做未完盖章写入时构造待写入的 city_snapshot。 */
 export function buildPlannedCitySnapshot(params: {
   city: CityDoc;
   avatarId: number;
@@ -138,18 +234,31 @@ export function buildPlannedCitySnapshot(params: {
   prevVerified: VerifiedCityState;
   nextVerified: VerifiedCityState;
   hadPendingPostCommit: boolean;
+  existingSnapshot?: CitySnapshotDoc | null;
+  prevCity?: Pick<CityDoc, 'name' | 'level' | 'protected_until'>;
 }): CitySnapshotDoc | null {
-  const { city, avatarId, request, prevVerified, nextVerified, hadPendingPostCommit } = params;
+  const {
+    city,
+    avatarId,
+    request,
+    prevVerified,
+    nextVerified,
+    hadPendingPostCommit,
+    existingSnapshot,
+    prevCity,
+  } = params;
+  const metaChanged = isSnapshotMetaChanged(city, avatarId, existingSnapshot, prevCity);
+  const forceUpdate = hadPendingPostCommit || request.baselineRebuild !== undefined || metaChanged;
   const hasNetworkInput =
     request.changes.roadsUpsert.length > 0 ||
     request.changes.roadsRemove.length > 0 ||
     request.changes.railsUpsert.length > 0 ||
     request.changes.railsRemove.length > 0;
-  if (!hadPendingPostCommit && !request.baselineRebuild && !hasNetworkInput) {
+  if (!forceUpdate && !hasNetworkInput) {
     return null;
   }
   const nextTrunkLines = extractTrunkLinesFromVerified(nextVerified);
-  if (!hadPendingPostCommit && !request.baselineRebuild) {
+  if (!forceUpdate) {
     const prevTrunkLines = extractTrunkLinesFromVerified(prevVerified);
     if (areTrunkLinesEqual(prevTrunkLines, nextTrunkLines)) {
       return null;

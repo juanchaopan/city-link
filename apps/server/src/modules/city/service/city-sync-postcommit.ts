@@ -563,10 +563,11 @@ async function applyCityEndAndSummaryStage(
     if (sumRes === 'stale') return true;
   }
   if (input.plannedSnapshot) {
-    if (!(await isCityStillAtStampedSeq(deps.repository, city.id, stampedSeq))) {
-      return true;
-    }
-    await deps.repository.upsertCitySnapshotIfNewer(input.plannedSnapshot);
+    const snapRes = await deps.repository.upsertCitySnapshotIfNewer(
+      input.plannedSnapshot,
+      stampedSeq,
+    );
+    if (snapRes === 'stale') return true;
   }
   return false;
 }

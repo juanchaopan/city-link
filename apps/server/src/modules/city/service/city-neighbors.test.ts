@@ -5,6 +5,8 @@ import {
   enterResultSchema,
   MAX_NEIGHBOR_TRUNK_LINES,
   MAX_NEIGHBOR_TRUNK_POINTS,
+  MAX_NEIGHBOR_TRUNK_TOTAL_POINTS,
+  neighborCitySummarySchema,
   PROTOCOL_VERSION,
   REQUIRED_PRIVACY_VERSION,
   slotPreviewResultSchema,
@@ -28,7 +30,7 @@ import { createMemoryVerifiedStorage } from '../../../adapters/memory/verified-s
 import { createMemoryWorldRepository } from '../../../adapters/memory/world-repository';
 import { createGameApp } from '../../../app';
 import { createMemoryServer, type MemoryServer } from '../../../memory';
-import { extractTrunkLinesFromVerified } from './city-snapshot';
+import { buildPlannedCitySnapshot, extractTrunkLinesFromVerified } from './city-snapshot';
 
 function emptyChanges(overrides: Partial<SyncChanges> = {}): SyncChanges {
   return {
@@ -455,8 +457,10 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
       switchRepository: createMemoryOpsSwitchRepository(db),
     });
 
+    const centerPlayer = db.players.get(cityCenter.playerId);
+    if (!centerPlayer) throw new Error('missing center player');
     const parsed = cityNeighborsResultSchema.parse(
-      await instrumentedApp.city.getCityNeighbors(cityCenter.playerId, {
+      await instrumentedApp.city.getCityNeighbors(centerPlayer, {
         cityId: cityCenter.cityId,
       }),
     );
@@ -484,11 +488,11 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
 
   it('extractTrunkLinesFromVerified 遵守 128 条干线与 256 点折线上限，并过滤普通路与单格段', () => {
     const state = createEmptyVerifiedState(CONFIG_VERSION);
-    // 1 条单格高速（应跳过）+ 1 条普通两车道（应忽略）+ 1 条 300 格锯齿高速（应降采样至 256 点）
+    // 1 条单格高速（应跳过）+ 1 条普通两车道（应忽略）+ 1 条 300 格连续锯齿高速（应降采样至 256 点）
     const zigzagTiles: number[] = [];
     for (let i = 0; i < 300; i += 1) {
-      const x = i % 200;
-      const y = (i % 2 === 0 ? 10 : 11) + Math.floor(i / 200) * 5;
+      const x = i < 256 ? i : 255 - (i - 256);
+      const y = i < 256 ? 10 + (i % 2) : 12 + ((i - 256) % 2);
       zigzagTiles.push(y * 256 + x);
     }
     state.roads.push(
@@ -496,7 +500,7 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
       { id: 2, grade: 'two_lane', elevated: false, tiles: [10, 11, 12], length: 3 },
       { id: 3, grade: 'highway', elevated: false, tiles: zigzagTiles, length: zigzagTiles.length },
     );
-    // 再塞 140 条铁路，总计应截断至 128 条
+    // 再塞 140 条铁路，总计应截断至 128 条（总点数 256 + 127*2 = 510 <= 1024）
     for (let i = 0; i < 140; i += 1) {
       state.rails.push({
         id: 100 + i,
@@ -510,10 +514,304 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
     expect(lines[0]?.kind).toBe('highway');
     expect(lines[0]?.points).toHaveLength(MAX_NEIGHBOR_TRUNK_POINTS);
     expect(lines[0]?.points[0]).toEqual({ x: 0, y: 10 });
-    expect(lines[0]?.points[MAX_NEIGHBOR_TRUNK_POINTS - 1]).toEqual({
-      x: 299 % 200,
-      y: 11 + Math.floor(299 / 200) * 5,
-    });
+    expect(lines[0]?.points[MAX_NEIGHBOR_TRUNK_POINTS - 1]).toEqual({ x: 212, y: 13 });
     expect(lines[1]?.kind).toBe('rail');
+  });
+
+  it('extractTrunkLinesFromVerified 拆分跨图非相邻跳变点并严守 1024 总点数预算', () => {
+    const state = createEmptyVerifiedState(CONFIG_VERSION);
+    // 1. 恶意跨图折返跳变 [255, 65280, 255, 65280, ...] 全部为非相邻孤点，必须全部丢弃
+    const maliciousJumpTiles = Array.from({ length: 200 }, (_, i) => (i % 2 === 0 ? 255 : 65280));
+    state.roads.push({
+      id: 1,
+      grade: 'highway',
+      elevated: false,
+      tiles: maliciousJumpTiles,
+      length: maliciousJumpTiles.length,
+    });
+    expect(extractTrunkLinesFromVerified(state)).toEqual([]);
+
+    // 2. 混合有效连续段与中间跳变 -> 拆成两段独立连续折线，不跨图连线
+    state.roads.push({
+      id: 2,
+      grade: 'highway',
+      elevated: false,
+      tiles: [5 * 256 + 1, 5 * 256 + 2, 5 * 256 + 3, 200 * 256 + 200, 20 * 256 + 10, 20 * 256 + 11],
+      length: 6,
+    });
+    expect(extractTrunkLinesFromVerified(state)).toEqual([
+      {
+        kind: 'highway',
+        points: [
+          { x: 1, y: 5 },
+          { x: 3, y: 5 },
+        ],
+      },
+      {
+        kind: 'highway',
+        points: [
+          { x: 10, y: 20 },
+          { x: 11, y: 20 },
+        ],
+      },
+    ]);
+
+    // 3. 多条长锯齿干线总点数超 1024 -> 按总预算截断/降采样且绝不超 1024 点
+    const heavyState = createEmptyVerifiedState(CONFIG_VERSION);
+    const makeZigzag = (baseY: number, count: number): number[] =>
+      Array.from({ length: count }, (_, i) => (baseY + (i % 2)) * 256 + i);
+    for (let k = 0; k < 6; k += 1) {
+      const tiles = makeZigzag(k * 4, 240);
+      heavyState.roads.push({
+        id: k + 1,
+        grade: 'highway',
+        elevated: false,
+        tiles,
+        length: tiles.length,
+      });
+    }
+    heavyState.rails.push({
+      id: 99,
+      tiles: makeZigzag(40, 100),
+      length: 100,
+    });
+
+    const capped = extractTrunkLinesFromVerified(heavyState);
+    const totalPoints = capped.reduce((sum, line) => sum + line.points.length, 0);
+    expect(totalPoints).toBe(MAX_NEIGHBOR_TRUNK_TOTAL_POINTS);
+    // 前 4 条各 240 点 = 960 点，第 5 条按剩余预算 64 点降采样并保留首尾点，第 6 条与铁路不再追加
+    expect(capped).toHaveLength(5);
+    expect(capped[4]?.points).toHaveLength(64);
+    expect(capped[4]?.points[0]).toEqual({ x: 0, y: 16 });
+    expect(capped[4]?.points[63]).toEqual({ x: 239, y: 17 });
+    expect(
+      neighborCitySummarySchema.safeParse({
+        cityId: 'p_1_1',
+        name: '预算城',
+        level: 2,
+        avatarId: 1,
+        protectedUntil: 0,
+        trunkLines: capped,
+      }).success,
+    ).toBe(true);
+  });
+
+  it('受限或注销中的账号调用 city.neighbors 返回 ACCOUNT_RESTRICTED', async () => {
+    const server = createMemoryServer({ now: () => 1_700_000_000_000 });
+    const cityA = await createPlayerCity(server, 'openid-restricted', '受限城');
+    const playerA = server.database.players.get(cityA.playerId);
+    if (!playerA) throw new Error('missing playerA');
+
+    playerA.status = 'restricted';
+    await expect(
+      server.call(
+        { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: cityA.cityId },
+        'openid-restricted',
+      ),
+    ).resolves.toMatchObject({ ok: false, code: 'ACCOUNT_RESTRICTED' });
+
+    playerA.status = 'deleting';
+    await expect(
+      server.call(
+        { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: cityA.cityId },
+        'openid-restricted',
+      ),
+    ).resolves.toMatchObject({ ok: false, code: 'ACCOUNT_RESTRICTED' });
+  });
+
+  it('邻城改名/升级/保护期变化时 city.neighbors 立即返回最新元信息，且 city.sync 同步刷新 city_snapshot', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+    const cityA = await createPlayerCity(server, 'openid-meta-a', '观察城');
+    const cityB = await createPlayerCity(server, 'openid-meta-b', '旧名字');
+
+    placeCitiesAtCoords(server, [
+      { cityId: cityA.cityId, x: 0, y: 0 },
+      { cityId: cityB.cityId, x: 1, y: 0 },
+    ]);
+
+    // 先给邻城写入一条干线，建立 sync_seq = 1 的快照
+    nowMs += 60_000;
+    await callOk(
+      server,
+      makeSyncReq(
+        {
+          cityId: cityB.cityId,
+          sessionId: cityB.sessionId,
+          batchId: 'b-init-hw',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          changes: emptyChanges({
+            roadsUpsert: [
+              {
+                id: 1,
+                grade: 'highway',
+                elevated: false,
+                tiles: [10 * 256 + 1, 10 * 256 + 2],
+                length: 2,
+              },
+            ],
+          }),
+        },
+      ),
+      'openid-meta-b',
+      (data) => citySyncResultSchema.parse(data),
+    );
+    expect(server.database.citySnapshots.get(cityB.cityId)).toMatchObject({
+      sync_seq: 1,
+      name: '旧名字',
+      level: 1,
+    });
+
+    // 模拟邻城改名、升级、保护期变化，但快照尚未刷新
+    const cityBDoc = server.database.cities.get(cityB.cityId);
+    if (!cityBDoc) throw new Error('missing cityBDoc');
+    cityBDoc.name = '新港湾';
+    cityBDoc.level = 5;
+    cityBDoc.protected_until = nowMs + 86_400_000;
+
+    // 1. 即使在 cityB 下一次同步前，city.neighbors 已返回 activeCity 最新名称/等级/保护期并保留干线
+    const beforeSyncNeighbors = await callOk(
+      server,
+      { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: cityA.cityId },
+      'openid-meta-a',
+      (data) => cityNeighborsResultSchema.parse(data),
+    );
+    const eastBefore = beforeSyncNeighbors.neighbors.find((n) => n.edge === 'E');
+    expect(eastBefore?.city).toMatchObject({
+      name: '新港湾',
+      level: 5,
+      protectedUntil: cityBDoc.protected_until,
+      trunkLines: [
+        {
+          kind: 'highway',
+          points: [
+            { x: 1, y: 10 },
+            { x: 2, y: 10 },
+          ],
+        },
+      ],
+    });
+
+    // 2. cityB 执行一次无路网变更的普通 city.sync -> 检测到元信息较快照变化，触发 city_snapshot 更新
+    nowMs += 60_000;
+    await callOk(
+      server,
+      makeSyncReq({
+        cityId: cityB.cityId,
+        sessionId: cityB.sessionId,
+        batchId: 'b-meta-refresh',
+        syncSeq: 1,
+        clientSentAt: nowMs,
+      }),
+      'openid-meta-b',
+      (data) => citySyncResultSchema.parse(data),
+    );
+    expect(server.database.citySnapshots.get(cityB.cityId)).toMatchObject({
+      sync_seq: 2,
+      name: '新港湾',
+      level: 5,
+      protected_until: cityBDoc.protected_until,
+    });
+
+    // 3. 元信息已对齐后再同步（无路网变化）不再重复写 city_snapshot
+    nowMs += 60_000;
+    await callOk(
+      server,
+      makeSyncReq({
+        cityId: cityB.cityId,
+        sessionId: cityB.sessionId,
+        batchId: 'b-noop',
+        syncSeq: 2,
+        clientSentAt: nowMs,
+      }),
+      'openid-meta-b',
+      (data) => citySyncResultSchema.parse(data),
+    );
+    expect(server.database.citySnapshots.get(cityB.cityId)?.sync_seq).toBe(2);
+
+    // 4. buildPlannedCitySnapshot 传入 prevCity 变化时同样触发快照更新
+    const emptyState = createEmptyVerifiedState(CONFIG_VERSION);
+    const plannedByPrevCity = buildPlannedCitySnapshot({
+      city: cityBDoc,
+      avatarId: 1,
+      request: makeSyncReq({
+        cityId: cityB.cityId,
+        sessionId: cityB.sessionId,
+        batchId: 'b-prev-diff',
+        syncSeq: 3,
+        clientSentAt: nowMs,
+      }),
+      prevVerified: emptyState,
+      nextVerified: emptyState,
+      hadPendingPostCommit: false,
+      prevCity: { name: '旧名字', level: 1, protected_until: 0 },
+    });
+    expect(plannedByPrevCity).toMatchObject({
+      name: '新港湾',
+      level: 5,
+      protected_until: cityBDoc.protected_until,
+    });
+  });
+
+  it('后置写入 city_snapshot 抛错时绝不将 postCommitDone 错置为 true', async () => {
+    let nowMs = 1_700_000_000_000;
+    const baseServer = createMemoryServer({ now: () => nowMs });
+    const db = baseServer.database;
+    const cityA = await createPlayerCity(baseServer, 'openid-snap-fail', '异常城');
+
+    const cityRepo = createMemoryCityRepository(db);
+    vi.spyOn(cityRepo, 'upsertCitySnapshotIfNewer').mockRejectedValueOnce(
+      new Error('DATABASE_TRANSACTION_CONFLICT'),
+    );
+    const app = createGameApp({
+      now: () => nowMs,
+      generateId: createMemoryIdGenerator('fail'),
+      hashOpenid: memoryHashOpenid,
+      moderator: createMemoryContentModerator(),
+      identityRepository: createMemoryIdentityRepository(db),
+      terrainStorage: createMemoryTerrainStorage(db),
+      verifiedStorage: createMemoryVerifiedStorage(db),
+      worldRepository: createMemoryWorldRepository(db),
+      cityRepository: cityRepo,
+      tradeRepository: createMemoryTradeRepository(db),
+      jobRepository: createMemoryJobQueueRepository(db),
+      switchRepository: createMemoryOpsSwitchRepository(db),
+    });
+
+    const player = db.players.get(cityA.playerId);
+    if (!player) throw new Error('missing player');
+    nowMs += 60_000;
+    await expect(
+      app.city.syncCity({
+        player,
+        request: makeSyncReq(
+          {
+            cityId: cityA.cityId,
+            sessionId: cityA.sessionId,
+            batchId: 'b-fail-snap',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: emptyChanges({
+              roadsUpsert: [
+                {
+                  id: 1,
+                  grade: 'highway',
+                  elevated: false,
+                  tiles: [10 * 256 + 1, 10 * 256 + 2],
+                  length: 2,
+                },
+              ],
+            }),
+          },
+        ),
+      }),
+    ).rejects.toThrow('DATABASE_TRANSACTION_CONFLICT');
+
+    expect(db.cities.get(cityA.cityId)?.last_batch_result?.postCommitDone).toBe(false);
   });
 });

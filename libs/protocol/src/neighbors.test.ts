@@ -5,6 +5,7 @@ import {
   gameRequestSchema,
   MAX_NEIGHBOR_TRUNK_LINES,
   MAX_NEIGHBOR_TRUNK_POINTS,
+  MAX_NEIGHBOR_TRUNK_TOTAL_POINTS,
   neighborCitySummarySchema,
   neighborOverviewSchema,
   neighborTrunkLineSchema,
@@ -61,6 +62,7 @@ describe('邻居概览协议 v5（neighbors.ts）', () => {
   it('导出邻居干线与折线点数上限常量并校验 city.neighbors 请求', () => {
     expect(MAX_NEIGHBOR_TRUNK_LINES).toBe(128);
     expect(MAX_NEIGHBOR_TRUNK_POINTS).toBe(256);
+    expect(MAX_NEIGHBOR_TRUNK_TOTAL_POINTS).toBe(1024);
 
     const validReq = {
       protocolVersion: PROTOCOL_VERSION,
@@ -161,6 +163,31 @@ describe('邻居概览协议 v5（neighbors.ts）', () => {
     );
     expect(
       neighborCitySummarySchema.safeParse(buildNeighborCity({ protectedUntil: -1 })).success,
+    ).toBe(false);
+  });
+
+  it('校验单城全部干线折线总点数不得超过 MAX_NEIGHBOR_TRUNK_TOTAL_POINTS（1024）', () => {
+    const makeLine = (len: number, yBase: number) => ({
+      kind: 'highway' as const,
+      points: Array.from({ length: len }, (_, i) => ({ x: i % 256, y: yBase })),
+    });
+
+    // 4 条 × 256 点 = 1024 点，刚好在预算内
+    const exactlyMax = [makeLine(256, 0), makeLine(256, 1), makeLine(256, 2), makeLine(256, 3)];
+    expect(
+      neighborCitySummarySchema.safeParse(buildNeighborCity({ trunkLines: exactlyMax })).success,
+    ).toBe(true);
+
+    // 3×256 + 255 + 2 = 1025 点，超总点数预算必须拒绝
+    const overByOne = [
+      makeLine(256, 0),
+      makeLine(256, 1),
+      makeLine(256, 2),
+      makeLine(255, 3),
+      makeLine(2, 4),
+    ];
+    expect(
+      neighborCitySummarySchema.safeParse(buildNeighborCity({ trunkLines: overByOne })).success,
     ).toBe(false);
   });
 

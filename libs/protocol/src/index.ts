@@ -38,6 +38,7 @@ export {
   cityNeighborsResultSchema,
   MAX_NEIGHBOR_TRUNK_LINES,
   MAX_NEIGHBOR_TRUNK_POINTS,
+  MAX_NEIGHBOR_TRUNK_TOTAL_POINTS,
   neighborCitySummarySchema,
   neighborOverviewSchema,
   neighborSlotStatusSchema,

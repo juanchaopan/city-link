@@ -345,7 +345,10 @@ export interface CityRepository {
   listBorderPairsByCity(cityId: string): Promise<BorderPairDoc[]>;
   backfillBorderPairCity(pairId: string, slotId: string, cityId: string): Promise<boolean>;
   deliverMoveInMailIdempotent(mail: MailDoc, neighborCityId: string): Promise<boolean>;
-  upsertCitySnapshotIfNewer(snapshot: CitySnapshotDoc): Promise<void>;
+  upsertCitySnapshotIfNewer(
+    snapshot: CitySnapshotDoc,
+    expectedSyncSeq?: number,
+  ): Promise<'written' | 'skipped' | 'stale'>;
   findCitySnapshotsByIds(cityIds: readonly string[]): Promise<readonly CitySnapshotDoc[]>;
   stampCitySync(input: StampCitySyncInput): Promise<boolean>;
   markLastBatchPostCommitDone(cityId: string, expectedSyncSeq: number): Promise<boolean>;

@@ -1,15 +1,15 @@
-import {
-  MAX_NEIGHBOR_TRUNK_LINES,
-  type CityNeighborsRequest,
-  type CityNeighborsResult,
-  type NeighborCitySummary,
-  type NeighborOverview,
+import type {
+  CityNeighborsRequest,
+  CityNeighborsResult,
+  NeighborCitySummary,
+  NeighborOverview,
 } from '@city-link/protocol';
 import type { IdentityService, PlayerDoc } from '../../identity';
 import { AppError } from '../../shared';
 import { buildTerrainCacheKey } from '../../terrain';
 import type { RegionNeighborSlot, WorldService } from '../../world';
 import type { CityDoc, CityRepository, CitySnapshotDoc } from '../repository/city-repository';
+import { capSnapshotTrunkLines } from './city-snapshot';
 
 export interface GetCityNeighborsDeps {
   repository: CityRepository;
@@ -73,24 +73,14 @@ function buildNeighborCitySummary(
   snapshot: CitySnapshotDoc | undefined,
   playerById: ReadonlyMap<string, PlayerDoc>,
 ): NeighborCitySummary {
-  if (snapshot) {
-    return {
-      cityId: activeCity.id,
-      name: snapshot.name,
-      level: snapshot.level,
-      avatarId: snapshot.avatar_id,
-      protectedUntil: snapshot.protected_until,
-      trunkLines: snapshot.trunk_lines.slice(0, MAX_NEIGHBOR_TRUNK_LINES),
-    };
-  }
   const owner = playerById.get(activeCity.player_id);
   return {
     cityId: activeCity.id,
     name: activeCity.name,
     level: activeCity.level,
-    avatarId: owner?.avatar_id ?? 1,
+    avatarId: snapshot?.avatar_id ?? owner?.avatar_id ?? 1,
     protectedUntil: activeCity.protected_until,
-    trunkLines: [],
+    trunkLines: snapshot ? capSnapshotTrunkLines(snapshot.trunk_lines) : [],
   };
 }
 
@@ -129,11 +119,14 @@ function buildNeighborOverview(
 /** 只读查询当前城市同地区 N/E/S/W 四邻的公开概览（单次批量读快照，不暴露隐私字段）。 */
 export async function executeGetCityNeighbors(
   deps: GetCityNeighborsDeps,
-  playerId: string,
+  player: Pick<PlayerDoc, 'id' | 'status'>,
   request: Pick<CityNeighborsRequest, 'cityId'>,
 ): Promise<CityNeighborsResult> {
+  if (player.status !== 'active') {
+    throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
+  }
   const city = await deps.repository.findCityById(request.cityId);
-  if (city?.player_id !== playerId) {
+  if (city?.player_id !== player.id) {
     throw new AppError('NOT_FOUND', '城市不存在');
   }
   if (city.status !== 'active') {

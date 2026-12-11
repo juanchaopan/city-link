@@ -382,12 +382,23 @@ function listBorderPairsByCityInMemory(db: MemoryDatabase, cityId: string) {
     .map(cloneRecord);
 }
 
-function upsertCitySnapshotIfNewerInMemory(db: MemoryDatabase, snapshot: CitySnapshotDoc): void {
+function upsertCitySnapshotIfNewerInMemory(
+  db: MemoryDatabase,
+  snapshot: CitySnapshotDoc,
+  expectedSyncSeq?: number,
+): 'written' | 'skipped' | 'stale' {
+  if (expectedSyncSeq !== undefined) {
+    const city = db.cities.get(snapshot.city_id);
+    if (city?.status !== 'active' || city.sync_seq !== expectedSyncSeq) {
+      return 'stale';
+    }
+  }
   const existing = db.citySnapshots.get(snapshot.id);
   if (existing && existing.sync_seq >= snapshot.sync_seq) {
-    return;
+    return 'skipped';
   }
   db.citySnapshots.set(snapshot.id, cloneRecord(snapshot));
+  return 'written';
 }
 
 function listCitySnapshotsByIdsInMemory(
@@ -428,10 +439,8 @@ export function createMemoryCityRepository(
       Promise.resolve(backfillBorderInMemory(db, pairId, slotId, cityId)),
     deliverMoveInMailIdempotent: (mail, neighborCityId) =>
       Promise.resolve(deliverMailInMemory(db, mail, neighborCityId)),
-    upsertCitySnapshotIfNewer: (snapshot) => {
-      upsertCitySnapshotIfNewerInMemory(db, snapshot);
-      return Promise.resolve();
-    },
+    upsertCitySnapshotIfNewer: (snapshot, expectedSyncSeq) =>
+      Promise.resolve(upsertCitySnapshotIfNewerInMemory(db, snapshot, expectedSyncSeq)),
     findCitySnapshotsByIds: (cityIds) =>
       Promise.resolve(listCitySnapshotsByIdsInMemory(db, cityIds)),
     stampCitySync: (input) => Promise.resolve(stampCityInMemory(db, input)),
