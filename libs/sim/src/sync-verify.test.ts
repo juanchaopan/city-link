@@ -17,6 +17,8 @@ import {
   verifySyncBatch,
 } from './sync-verify';
 import type { CityMetaForVerify } from './sync-verify';
+import { TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
+import type { SimTerrainView } from './terrain-view';
 import { createEmptyVerifiedState } from './verified-codec';
 
 const BASE_TIME = 1_700_000_000_000;
@@ -1408,7 +1410,7 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
           ...emptyChanges(),
           buildingsRemove: [1],
           roadsUpsert: [
-            { id: 10, grade: 'highway', elevated: true, tiles: [1, 2, 3, 4, 5], length: 5 },
+            { id: 10, grade: 'four_lane', elevated: false, tiles: [1, 2, 3, 4, 5], length: 5 },
           ],
         },
       }),
@@ -1418,10 +1420,8 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
 
     // 窗口前半段 16 人 3★(5级上限) 的住宅税上限应保留非零
     expect(res.maxTaxByClass.residential).toBeGreaterThan(0);
-    // 窗口末尾新建高架高速不计入本批在线维护费：minExpense 严格等于建造成本
-    expect(res.minExpense).toBe(
-      5 * BALANCE_CONFIG_V1.money.transportInfra.highwayElevated.buildCost,
-    );
+    // 窗口末尾新建四车道不计入本批在线维护费：minExpense 严格等于建造成本
+    expect(res.minExpense).toBe(5 * BALANCE_CONFIG_V1.money.transportInfra.fourLaneRoad.buildCost);
     // 农业税上限按 max(900, 200) = 900‰ 计算（明显高于仅查 2★ 的 200‰）
     const agrOut = 4 * BALANCE_CONFIG_V1.growth.lowDensityBasePerTile.agricultureOutputPerDay;
     const expectedAgrAt900 = Math.ceil(
@@ -2506,5 +2506,481 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
     });
     expect(resCheatCancelFac.adjustDelta).toBeLessThan(0);
     expect(resCheatCancelFac.audit.reasons).toContain('MONEY_DELTA_CAPPED');
+  });
+});
+
+function createFlatTestTerrain(size = 256): SimTerrainView {
+  return {
+    size,
+    heights: new Uint8Array((size + 1) * (size + 1)),
+    surface: new Uint8Array(size * size),
+  };
+}
+
+function setVertexHeight(terrain: SimTerrainView, vx: number, vy: number, h: number): void {
+  terrain.heights[vy * (terrain.size + 1) + vx] = h;
+}
+
+function setRectPlateauHeight(
+  terrain: SimTerrainView,
+  rect: { x0: number; y0: number; x1: number; y1: number },
+  h: number,
+): void {
+  for (let vy = rect.y0; vy <= rect.y1; vy++) {
+    for (let vx = rect.x0; vx <= rect.x1; vx++) {
+      setVertexHeight(terrain, vx, vy, h);
+    }
+  }
+}
+
+describe('道路地形与等级解锁校验（#30）', () => {
+  it('按平地 1.0×、坡地 1.5×、过河桥 2.5× 计算权威造价下限并对欠报资金触发负向截断', () => {
+    const terrain = createFlatTestTerrain();
+    // 在 x >= 12 处抬高一层（h = 1），使 (11, 10) 成为直坡（西 0 东 1）
+    setRectPlateauHeight(terrain, { x0: 12, y0: 8, x1: 18, y1: 12 }, 1);
+    // 在 y = 20, x = 11..13 放 3 格河流（两岸 (10,20) 和 (14,20) 同高平地 h = 0）
+    for (let x = 11; x <= 13; x++) {
+      terrain.surface[tileIndexOf(x, 20)] = TERRAIN_SURFACE.RIVER;
+    }
+
+    const slopeRoadTiles = [tileIndexOf(10, 10), tileIndexOf(11, 10), tileIndexOf(12, 10)];
+    const bridgeRoadTiles = [
+      tileIndexOf(10, 20),
+      tileIndexOf(11, 20),
+      tileIndexOf(12, 20),
+      tileIndexOf(13, 20),
+      tileIndexOf(14, 20),
+    ];
+    const baseTwoLane = BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.buildCost; // 4_000
+    // 坡路：2 格平地(4_000*2) + 1 格坡地(6_000) = 14_000
+    // 桥路：2 格平地(4_000*2) + 3 格河桥(10_000*3) = 38_000
+    const expectedCost = 14_000 + 38_000;
+    const flatReportedCost = (slopeRoadTiles.length + bridgeRoadTiles.length) * baseTwoLane; // 32_000
+
+    const res = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ level: 1 }),
+      request: makeSyncRequest({
+        moneyDelta: -flatReportedCost,
+        expenseReported: flatReportedCost,
+        changes: {
+          ...emptyChanges(),
+          roadsUpsert: [
+            { id: 1, grade: 'two_lane', elevated: false, tiles: slopeRoadTiles, length: 3 },
+            { id: 2, grade: 'two_lane', elevated: false, tiles: bridgeRoadTiles, length: 5 },
+          ],
+        },
+      }),
+      serverNow: BASE_TIME + 10_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+
+    expect(res.minExpense).toBe(expectedCost);
+    expect(res.adjustDelta).toBe(flatReportedCost - expectedCost);
+    expect(res.audit.reasons).toContain('EXPENSE_UNDERREPORTED');
+    expect(res.audit.reasons).toContain('MONEY_DELTA_CAPPED');
+    expect(res.nextVerifiedState.roads).toHaveLength(2);
+  });
+
+  it('跨地面高速跨线桥按 2.5× 计费，而高架高速过普通路不叠加桥倍率', () => {
+    const terrain = createFlatTestTerrain();
+    const state = createEmptyVerifiedState();
+    // 已有地面高速（y = 10, x = 8..12）与普通路（y = 20, x = 8..12）
+    state.roads = [
+      {
+        id: 1,
+        grade: 'highway',
+        elevated: false,
+        tiles: [
+          tileIndexOf(8, 10),
+          tileIndexOf(9, 10),
+          tileIndexOf(10, 10),
+          tileIndexOf(11, 10),
+          tileIndexOf(12, 10),
+        ],
+        length: 5,
+      },
+      {
+        id: 2,
+        grade: 'two_lane',
+        elevated: false,
+        tiles: [
+          tileIndexOf(8, 20),
+          tileIndexOf(9, 20),
+          tileIndexOf(10, 20),
+          tileIndexOf(11, 20),
+          tileIndexOf(12, 20),
+        ],
+        length: 5,
+      },
+    ];
+
+    const infra = BALANCE_CONFIG_V1.money.transportInfra;
+    // 1. 四车道南北跨过已有地面高速 (10, 10)：2 格平地(10_000*2) + 1 格跨线桥(25_000) = 45_000
+    // 2. 地面高速南北跨过已有普通路 (9, 20)：2 格平地(35_000*2) + 1 格跨线桥(87_500) = 157_500
+    // 3. 高架高速南北跨过已有普通路 (11, 20)：3 格均按 1.0×(85_000*3) = 255_000（不叠 2.5×）
+    const expectedTotal =
+      infra.fourLaneRoad.buildCost * 2 +
+      Math.floor((infra.fourLaneRoad.buildCost * 25_000) / 10_000) +
+      infra.highwayGround.buildCost * 2 +
+      Math.floor((infra.highwayGround.buildCost * 25_000) / 10_000) +
+      infra.highwayElevated.buildCost * 3;
+
+    const res = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta({ level: 7 }),
+      request: makeSyncRequest({
+        moneyDelta: -expectedTotal,
+        expenseReported: expectedTotal,
+        changes: {
+          ...emptyChanges(),
+          roadsUpsert: [
+            {
+              id: 3,
+              grade: 'four_lane',
+              elevated: false,
+              tiles: [tileIndexOf(10, 9), tileIndexOf(10, 10), tileIndexOf(10, 11)],
+              length: 3,
+            },
+            {
+              id: 4,
+              grade: 'highway',
+              elevated: false,
+              tiles: [tileIndexOf(9, 19), tileIndexOf(9, 20), tileIndexOf(9, 21)],
+              length: 3,
+            },
+            {
+              id: 5,
+              grade: 'highway',
+              elevated: true,
+              tiles: [tileIndexOf(11, 19), tileIndexOf(11, 20), tileIndexOf(11, 21)],
+              length: 3,
+            },
+          ],
+        },
+      }),
+      serverNow: BASE_TIME + 5_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+
+    expect(res.minExpense).toBe(expectedTotal);
+    expect(res.adjustDelta).toBe(0);
+    expect(res.audit.clipped).toBe(false);
+  });
+
+  it('两车道升四车道按地形逐格差价加新增格计费，四车道降两车道差价为 0', () => {
+    const terrain = createFlatTestTerrain();
+    setRectPlateauHeight(terrain, { x0: 12, y0: 8, x1: 18, y1: 12 }, 1); // (11,10) 为直坡
+    terrain.surface[tileIndexOf(15, 20)] = TERRAIN_SURFACE.RIVER; // (15,20) 为河桥
+
+    const state = createEmptyVerifiedState();
+    const baseTiles = [tileIndexOf(10, 10), tileIndexOf(11, 10), tileIndexOf(12, 10)];
+    const bridgeTiles = [tileIndexOf(14, 20), tileIndexOf(15, 20), tileIndexOf(16, 20)];
+    state.roads = [
+      { id: 10, grade: 'two_lane', elevated: false, tiles: baseTiles, length: 3 },
+      { id: 11, grade: 'four_lane', elevated: false, tiles: bridgeTiles, length: 3 },
+    ];
+
+    // 路段 10 升级为四车道并延长 1 格平地 (13, 10)：
+    // 2 格旧平地差价 (10_000 - 4_000)*2 = 12_000 + 1 格旧坡地差价 (15_000 - 6_000) = 9_000 + 1 格新平地 10_000 = 31_000
+    // 路段 11 四车道降为两车道：差价 0（不退款）
+    const expectedDelta = 12_000 + 9_000 + 10_000;
+    const res = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta({ level: 2 }),
+      request: makeSyncRequest({
+        moneyDelta: -expectedDelta,
+        expenseReported: expectedDelta,
+        changes: {
+          ...emptyChanges(),
+          roadsUpsert: [
+            {
+              id: 10,
+              grade: 'four_lane',
+              elevated: false,
+              tiles: [...baseTiles, tileIndexOf(13, 10)],
+              length: 4,
+            },
+            {
+              id: 11,
+              grade: 'two_lane',
+              elevated: false,
+              tiles: bridgeTiles,
+              length: 3,
+            },
+          ],
+        },
+      }),
+      serverNow: BASE_TIME + 5_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+
+    expect(res.minExpense).toBe(expectedDelta);
+    expect(res.adjustDelta).toBe(0);
+    expect(res.nextVerifiedState.roads.find((r) => r.id === 10)?.grade).toBe('four_lane');
+    expect(res.nextVerifiedState.roads.find((r) => r.id === 11)?.grade).toBe('two_lane');
+  });
+
+  it('拦截越级道路与越级立交（interchange Lv7），允许任意等级修建匝道（ramp）与已有同级道路续传', () => {
+    const terrain = createFlatTestTerrain();
+    const state = createEmptyVerifiedState();
+    state.roads = [
+      {
+        id: 1,
+        grade: 'four_lane',
+        elevated: false,
+        tiles: [tileIndexOf(5, 5), tileIndexOf(6, 5)],
+        length: 2,
+      },
+    ];
+
+    // Lv1 城市：越级新建四车道/高速被 ROAD_REJECTED；已有四车道同级更新放行；新建 ramp 允许
+    const resLv1 = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta({ level: 1 }),
+      request: makeSyncRequest({
+        moneyDelta: -BALANCE_CONFIG_V1.money.transportInfra.ramp.buildCost,
+        expenseReported: BALANCE_CONFIG_V1.money.transportInfra.ramp.buildCost,
+        changes: {
+          ...emptyChanges(),
+          roadsUpsert: [
+            {
+              id: 1,
+              grade: 'four_lane',
+              elevated: false,
+              tiles: [tileIndexOf(5, 5), tileIndexOf(6, 5)],
+              length: 2,
+            },
+            {
+              id: 2,
+              grade: 'four_lane',
+              elevated: false,
+              tiles: [tileIndexOf(10, 10), tileIndexOf(11, 10)],
+              length: 2,
+            },
+            {
+              id: 3,
+              grade: 'highway',
+              elevated: false,
+              tiles: [tileIndexOf(10, 15), tileIndexOf(11, 15)],
+              length: 2,
+            },
+          ],
+          objectsUpsert: [
+            makeFacility({
+              id: 50,
+              kind: 'transport_facility',
+              subtype: 'ramp',
+              status: 'constructing',
+              startedAt: BASE_TIME + 5_000,
+              finishAt: BASE_TIME + 35_000,
+            }),
+          ],
+        },
+      }),
+      serverNow: BASE_TIME + 5_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+
+    expect(resLv1.audit.reasons).toContain('ROAD_REJECTED');
+    expect(resLv1.nextVerifiedState.roads.map((r) => r.id)).toEqual([1]);
+    expect(resLv1.nextVerifiedState.objects.map((o) => o.id)).toEqual([50]);
+    expect(resLv1.minExpense).toBe(BALANCE_CONFIG_V1.money.transportInfra.ramp.buildCost);
+
+    // Lv6 城市：上报 interchange 与 highway 均被拒绝
+    const resLv6 = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ level: 6 }),
+      request: makeSyncRequest({
+        changes: {
+          ...emptyChanges(),
+          roadsUpsert: [
+            {
+              id: 10,
+              grade: 'highway',
+              elevated: false,
+              tiles: [tileIndexOf(20, 20), tileIndexOf(21, 20)],
+              length: 2,
+            },
+          ],
+          objectsUpsert: [
+            makeFacility({
+              id: 60,
+              kind: 'transport_facility',
+              subtype: 'interchange',
+              width: 4,
+              depth: 4,
+              status: 'constructing',
+              startedAt: BASE_TIME + 5_000,
+              finishAt: BASE_TIME + 1_805_000,
+            }),
+          ],
+        },
+      }),
+      serverNow: BASE_TIME + 5_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+
+    expect(resLv6.audit.reasons).toContain('ROAD_REJECTED');
+    expect(resLv6.audit.reasons).toContain('FACILITY_REJECTED');
+    expect(resLv6.nextVerifiedState.roads).toHaveLength(0);
+    expect(resLv6.nextVerifiedState.objects).toHaveLength(0);
+
+    // Lv7 城市：interchange 合法放行并计入 4_500_000 下限
+    const resLv7 = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ level: 7 }),
+      request: makeSyncRequest({
+        moneyDelta: -BALANCE_CONFIG_V1.money.transportInfra.interchange.buildCost,
+        expenseReported: BALANCE_CONFIG_V1.money.transportInfra.interchange.buildCost,
+        changes: {
+          ...emptyChanges(),
+          objectsUpsert: [
+            makeFacility({
+              id: 61,
+              kind: 'transport_facility',
+              subtype: 'interchange',
+              width: 4,
+              depth: 4,
+              status: 'constructing',
+              startedAt: BASE_TIME + 5_000,
+              finishAt: BASE_TIME + 1_805_000,
+            }),
+          ],
+        },
+      }),
+      serverNow: BASE_TIME + 5_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+
+    expect(resLv7.audit.clipped).toBe(false);
+    expect(resLv7.nextVerifiedState.objects.map((o) => o.id)).toEqual([61]);
+    expect(resLv7.minExpense).toBe(BALANCE_CONFIG_V1.money.transportInfra.interchange.buildCost);
+  });
+
+  it('拒绝踩鞍形格、湖泊、海洋及桥跨超 8 格的非法道路，并在基线重建中同样生效', () => {
+    const terrain = createFlatTestTerrain();
+    // 鞍形格 (10, 10)：nw=1, ne=0, se=1, sw=0
+    setVertexHeight(terrain, 10, 10, 1);
+    setVertexHeight(terrain, 11, 11, 1);
+    // 湖泊格 (20, 20) 与海洋格 (30, 30)
+    terrain.surface[tileIndexOf(20, 20)] = TERRAIN_SURFACE.LAKE;
+    terrain.surface[tileIndexOf(30, 30)] = TERRAIN_SURFACE.SEA;
+    // 9 格连续河道 y = 40, x = 11..19（超 maxBridgeSpan = 8）
+    for (let x = 11; x <= 19; x++) {
+      terrain.surface[tileIndexOf(x, 40)] = TERRAIN_SURFACE.RIVER;
+    }
+
+    const illegalRoads = [
+      {
+        id: 1,
+        grade: 'two_lane' as const,
+        elevated: false,
+        tiles: [tileIndexOf(9, 10), tileIndexOf(10, 10), tileIndexOf(11, 10)],
+        length: 3,
+      },
+      {
+        id: 2,
+        grade: 'two_lane' as const,
+        elevated: false,
+        tiles: [tileIndexOf(19, 20), tileIndexOf(20, 20), tileIndexOf(21, 20)],
+        length: 3,
+      },
+      {
+        id: 3,
+        grade: 'two_lane' as const,
+        elevated: false,
+        tiles: [tileIndexOf(29, 30), tileIndexOf(30, 30), tileIndexOf(31, 30)],
+        length: 3,
+      },
+      {
+        id: 4,
+        grade: 'two_lane' as const,
+        elevated: false,
+        tiles: Array.from({ length: 11 }, (_, idx) => tileIndexOf(10 + idx, 40)),
+        length: 11,
+      },
+    ];
+
+    const res = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ level: 7 }),
+      request: makeSyncRequest({
+        changes: { ...emptyChanges(), roadsUpsert: illegalRoads },
+      }),
+      serverNow: BASE_TIME + 5_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+
+    expect(res.audit.reasons).toContain('ROAD_REJECTED');
+    expect(res.nextVerifiedState.roads).toHaveLength(0);
+    expect(res.minExpense).toBe(0);
+
+    // 基线重建同样执行地形与等级校验
+    const rebuild = verifyBaselineRebuild({
+      rebuild: {
+        saveHash: 'hash-1',
+        fullChanges: { ...emptyChanges(), roadsUpsert: illegalRoads },
+        creditsApplied: 1,
+      },
+      expectedSaveHash: 'hash-1',
+      saveMoney: 100_000,
+      cityMeta: { level: 7, budgetByService: makeCityMeta().budgetByService },
+      unappliedCredits: [],
+      nextSyncSeq: 1,
+      serverNow: BASE_TIME + 5_000,
+      terrain,
+    });
+    expect(rebuild.ok).toBe(true);
+    if (rebuild.ok) {
+      expect(rebuild.verifiedState.roads).toHaveLength(0);
+      expect(rebuild.audit.reasons).toContain('ROAD_REJECTED');
+    }
+  });
+
+  it('清森林费按地形森林总格数夹紧上界并准确计入 minExpense', () => {
+    const terrain = createFlatTestTerrain();
+    for (let x = 0; x < 5; x++) {
+      terrain.surface[tileIndexOf(x, 5)] = TERRAIN_SURFACE.FOREST;
+    }
+    const perTile = BALANCE_CONFIG_V1.money.clearForestPerTile;
+
+    const resNormal = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ level: 1 }),
+      request: makeSyncRequest({
+        moneyDelta: 0,
+        expenseReported: 0,
+        changes: { ...emptyChanges(), clearedForestTiles: 3 },
+      }),
+      serverNow: BASE_TIME + 5_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resNormal.minExpense).toBe(3 * perTile);
+    expect(resNormal.adjustDelta).toBe(-(3 * perTile));
+
+    // 上报超过地形总森林数（5 格）时夹紧至 5 格
+    const resClamped = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ level: 1 }),
+      request: makeSyncRequest({
+        moneyDelta: -(5 * perTile),
+        expenseReported: 5 * perTile,
+        changes: { ...emptyChanges(), clearedForestTiles: 500 },
+      }),
+      serverNow: BASE_TIME + 5_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resClamped.minExpense).toBe(5 * perTile);
+    expect(resClamped.adjustDelta).toBe(0);
   });
 });

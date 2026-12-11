@@ -134,6 +134,7 @@ export {
   getRoadUnlockLevel,
   hasNormalRoadAdjacentToRect,
   isRoadGradeUnlocked,
+  resolveRoadTileTerrainKind,
   snapToEightDirections,
 } from './road-geometry';
 export type {

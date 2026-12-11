@@ -25,11 +25,13 @@ import {
   verifyBaselineRebuild,
   verifySyncBatch,
   type CityMetaForVerify,
+  type SimTerrainView,
   type SyncAuditClip,
   type VerifiedCityState,
 } from '@city-link/sim';
 import type { PlayerDoc } from '../../identity';
 import { AppError, type IdGenerator } from '../../shared';
+import type { TerrainService } from '../../terrain';
 import type { OfflineClaimDraft, TradeService } from '../../trade';
 import type { SlotDoc } from '../../world';
 import type {
@@ -60,6 +62,7 @@ import {
   type PlannedTollTransfer,
   type PostCommitDeps,
 } from './city-sync-postcommit';
+import type { TerrainViewCache } from './terrain-cache';
 
 const DEFAULT_CONFLICT_RETRY_DELAY_MS = 50;
 const MAX_CONFLICT_RETRY_DELAY_MS = 3_000;
@@ -70,6 +73,8 @@ const MS_PER_GAME_DAY =
   1_000;
 
 export interface SyncCityDeps extends PostCommitDeps {
+  terrain?: TerrainService;
+  terrainCache?: TerrainViewCache;
   generateId: IdGenerator;
   conflictRetryDelayMs?: number;
 }
@@ -354,46 +359,76 @@ async function loadBaselineUnappliedCredits(params: {
   return { saveCreditsApplied, targetClientCreditsApplied, unappliedCredits };
 }
 
-async function computeBaselineRebuildBatch(params: {
+function changesNeedTerrain(changes: SyncChanges): boolean {
+  return changes.roadsUpsert.length > 0 || changes.clearedForestTiles > 0;
+}
+
+async function loadTerrainViewIfNeeded(
+  deps: SyncCityDeps,
+  ourSlot: SlotDoc | null,
+  changes: SyncChanges,
+): Promise<SimTerrainView | undefined> {
+  if (!changesNeedTerrain(changes)) {
+    return undefined;
+  }
+  const terrainFileId = ourSlot?.terrain_file_id;
+  const terrainService = deps.terrain;
+  const terrainCache = deps.terrainCache;
+  if (!terrainFileId || !terrainService || !terrainCache) {
+    return undefined;
+  }
+  return terrainCache.getOrLoad(terrainFileId, (fileId) => terrainService.getTerrainFile(fileId));
+}
+
+interface BaselineRebuildBatchParams {
   deps: SyncCityDeps;
   city: CityDoc;
   inbox: CityInboxDoc | null;
+  ourSlot: SlotDoc | null;
   request: CitySyncRequest;
   prevVerified: VerifiedCityState;
   serverNow: number;
-}): Promise<ComputedSyncBatch> {
-  const { deps, city, inbox, request, prevVerified, serverNow } = params;
+}
+
+async function computeBaselineRebuildBatch(
+  params: BaselineRebuildBatchParams,
+): Promise<ComputedSyncBatch> {
+  const { deps, city, inbox, ourSlot, request, prevVerified, serverNow } = params;
   const { rebuild, expectedSaveHash } = assertBaselineRebuildPreconditions(city, request);
   const [trustedBaseline, adSpeedups] = await Promise.all([
     tryBuildTrustedSaveBaseline(deps.verifiedStorage, city, rebuild.fullChanges),
     deps.trade.getConstructionAdSpeedups(city.id),
   ]);
-  const { saveCreditsApplied, targetClientCreditsApplied, unappliedCredits } =
-    await loadBaselineUnappliedCredits({
+  const fullChanges = trustedBaseline ? trustedBaseline.fullChanges : rebuild.fullChanges;
+  const [creditsCtx, terrain] = await Promise.all([
+    loadBaselineUnappliedCredits({
       trade: deps.trade,
       city,
       inbox,
       requestCreditsApplied: request.creditsApplied,
       rebuildCreditsApplied: rebuild.creditsApplied,
       trustedCreditsApplied: trustedBaseline?.trustedCreditsApplied,
-    });
+    }),
+    loadTerrainViewIfNeeded(deps, ourSlot, fullChanges),
+  ]);
 
   const rebuildRes = verifyBaselineRebuild({
     rebuild: {
       saveHash: rebuild.saveHash,
-      fullChanges: trustedBaseline ? trustedBaseline.fullChanges : rebuild.fullChanges,
-      creditsApplied: saveCreditsApplied,
+      fullChanges,
+      creditsApplied: creditsCtx.saveCreditsApplied,
     },
     expectedSaveHash,
     saveMoney: city.save_money ?? 0,
     cityMeta: { level: city.level, budgetByService: city.budget_by_service },
-    unappliedCredits,
-    targetCreditsApplied: targetClientCreditsApplied,
+    unappliedCredits: creditsCtx.unappliedCredits,
+    targetCreditsApplied: creditsCtx.targetClientCreditsApplied,
     nextSyncSeq: city.sync_seq + 1,
     serverNow,
     existingPorts: prevVerified.ports,
     existingSaleCaps: prevVerified.saleCaps,
     adSpeedups,
+    terrain,
   });
   if (!rebuildRes.ok) {
     throw new AppError('BAD_REQUEST', rebuildRes.reason);
@@ -416,31 +451,34 @@ async function computeBatchVerification(params: {
   deps: SyncCityDeps;
   city: CityDoc;
   inbox: CityInboxDoc | null;
+  ourSlot: SlotDoc | null;
   player: PlayerDoc;
   request: CitySyncRequest;
   prevVerified: VerifiedCityState;
   serverNow: number;
 }): Promise<ComputedSyncBatch> {
-  const { deps, city, inbox, player, request, prevVerified, serverNow } = params;
+  const { deps, city, inbox, ourSlot, player, request, prevVerified, serverNow } = params;
   if (request.baselineRebuild) {
-    return computeBaselineRebuildBatch({ deps, city, inbox, request, prevVerified, serverNow });
+    return computeBaselineRebuildBatch(params);
   }
-
   const maxCreditSeq = inbox?.credit_seq ?? 0;
-  const clampedClientCreditsApplied = Math.min(request.creditsApplied, maxCreditSeq);
-  const nextCreditsApplied = Math.max(city.credits_applied, clampedClientCreditsApplied);
-
-  const [newlyAppliedCredits, adSpeedups, serverCancelledConstructionIds] = await Promise.all([
-    nextCreditsApplied > city.credits_applied
-      ? listCreditsAfterSeq(deps.trade, city.id, city.credits_applied, nextCreditsApplied)
-      : Promise.resolve([]),
-    deps.trade.getConstructionAdSpeedups(city.id),
-    collectServerCancelledConstructionIds(
-      deps.repository,
-      city.id,
-      request.changes.constructionsCancel.clientCancelledBorderConstructionIds,
-    ),
-  ]);
+  const nextCreditsApplied = Math.max(
+    city.credits_applied,
+    Math.min(request.creditsApplied, maxCreditSeq),
+  );
+  const [newlyAppliedCredits, adSpeedups, serverCancelledConstructionIds, terrain] =
+    await Promise.all([
+      nextCreditsApplied > city.credits_applied
+        ? listCreditsAfterSeq(deps.trade, city.id, city.credits_applied, nextCreditsApplied)
+        : Promise.resolve([]),
+      deps.trade.getConstructionAdSpeedups(city.id),
+      collectServerCancelledConstructionIds(
+        deps.repository,
+        city.id,
+        request.changes.constructionsCancel.clientCancelledBorderConstructionIds,
+      ),
+      loadTerrainViewIfNeeded(deps, ourSlot, request.changes),
+    ]);
 
   const verifyRes = verifySyncBatch({
     verifiedState: { ...prevVerified, syncSeq: city.sync_seq },
@@ -450,6 +488,7 @@ async function computeBatchVerification(params: {
     newlyAppliedCredits,
     adSpeedupsByConstructionId: adSpeedups,
     serverCancelledConstructionIds,
+    terrain,
   });
 
   return {
@@ -823,6 +862,7 @@ async function buildSyncPlan(params: BuildSyncPlanParams): Promise<SyncPlan> {
     deps,
     city,
     inbox,
+    ourSlot,
     player,
     request,
     prevVerified,

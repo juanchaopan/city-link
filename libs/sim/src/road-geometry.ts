@@ -600,6 +600,18 @@ function applyCrossingOverlay(
   return { terrainKind: baseKind, isOverpass: false, isElevatedOver: false };
 }
 
+/** 结合基础地形类别与既有路网占位，解析指定道路规格的权威单格地形类别。 */
+export function resolveRoadTileTerrainKind(
+  baseKind: 'flat' | 'slope' | 'bridge',
+  grade: RoadGrade,
+  elevated: boolean,
+  existing: TileExistingRoadInfo,
+): RoadTileTerrainKind {
+  const effectiveElevated = grade === 'highway' && elevated;
+  return applyCrossingOverlay(baseKind, baseKind === 'bridge', grade, effectiveElevated, existing)
+    .terrainKind;
+}
+
 interface TileEvalContext {
   readonly tile: number;
   readonly step: StepGeometry;
