@@ -29,6 +29,7 @@ import {
   computeCityMoney,
   computeHoldRemainingSec,
   computeProtectionDaysLeft,
+  computeXpForNextLevel,
   createStartFlow,
   DAY_MS,
   LOCAL_CITY_STORAGE_KEY,
@@ -244,6 +245,7 @@ function createMockClient(overrides: Partial<GameClient> = {}): GameClient {
         city: makeCity({ slotId, name }),
       }),
     ),
+    getCityNeighbors: vi.fn(() => Promise.resolve({ serverTime: BASE_TIME, neighbors: [] })),
     resumeSession: vi.fn(({ forceTakeover }: ResumeSessionParams) =>
       Promise.resolve({
         serverTime: BASE_TIME + 400_000,
@@ -1856,5 +1858,273 @@ describe('N2 版本更新、N3 维护态与同步状态接入', () => {
       reason: 'account_restricted',
     });
     expect(restrictedFlow.getSyncController()).toBeNull();
+  });
+
+  it('主界面只读默认值与 computeXpForNextLevel 按 BALANCE_CONFIG_V1 正确初始化', async () => {
+    expect(computeXpForNextLevel(1)).toBe(BALANCE_CONFIG_V1.experience.levelThresholds[1]);
+    expect(computeXpForNextLevel(9)).toBe(BALANCE_CONFIG_V1.experience.levelThresholds[9]);
+    expect(computeXpForNextLevel(10)).toBe(0);
+    expect(computeXpForNextLevel(0)).toBe(0);
+
+    const flow = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({
+              state: 'active_city',
+              sessionId: 's1',
+              city: makeCity({ level: 1 }),
+            }),
+          ),
+        ),
+      }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+    await flow.start();
+    const state = flow.store.get();
+    expect(state.screen).toBe('city');
+    if (state.screen !== 'city') return;
+    expect(state).toMatchObject({
+      population: 0,
+      satisfactionTier: 'normal',
+      xpForNextLevel: BALANCE_CONFIG_V1.experience.levelThresholds[1],
+      netIncomeNegative: false,
+      pendingMailCount: 0,
+      hasNewBuildCards: true,
+      neighbors: [],
+      neighborsStatus: 'idle',
+    });
+  });
+
+  it('requestNeighbors 支持防重入、就绪幂等、断网降级与联网恢复后重试，并在换城时清理旧邻居状态', async () => {
+    let resolveNeighbors!: (val: {
+      serverTime: number;
+      neighbors: {
+        edge: 'N';
+        slotId: string;
+        slotX: number;
+        slotY: number;
+        terrainFileId: string;
+        terrainCacheKey: string;
+        terrainVersion: number;
+        status: 'empty';
+      }[];
+    }) => void;
+
+    const getCityNeighbors = vi.fn(
+      () =>
+        new Promise<{
+          serverTime: number;
+          neighbors: {
+            edge: 'N';
+            slotId: string;
+            slotX: number;
+            slotY: number;
+            terrainFileId: string;
+            terrainCacheKey: string;
+            terrainVersion: number;
+            status: 'empty';
+          }[];
+        }>((resolve) => {
+          resolveNeighbors = resolve;
+        }),
+    );
+
+    const client = createMockClient({
+      enter: vi.fn(() =>
+        Promise.resolve(
+          makeEnterResult({ state: 'active_city', sessionId: 's1', city: makeCity() }),
+        ),
+      ),
+      getCityNeighbors,
+      downloadTerrain: vi.fn(() => Promise.resolve(SAMPLE_TERRAIN_BYTES)),
+    });
+
+    const flow = createStartFlow({
+      client,
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+    await flow.start();
+
+    // 并发调用两次只发一次请求
+    const p1 = flow.requestNeighbors();
+    const p2 = flow.requestNeighbors();
+    expect(getCityNeighbors).toHaveBeenCalledTimes(1);
+    expect(flow.store.get()).toMatchObject({ screen: 'city', neighborsStatus: 'loading' });
+
+    resolveNeighbors({
+      serverTime: BASE_TIME + 1_000,
+      neighbors: [
+        {
+          edge: 'N',
+          slotId: 'c_1_1_2',
+          slotX: 1,
+          slotY: 0,
+          terrainFileId: 'memory://terrain/c1/v1/c_1_1_2.bin.gz',
+          terrainCacheKey: 'c1_v1_c_1_1_2',
+          terrainVersion: 1,
+          status: 'empty',
+        },
+      ],
+    });
+    await Promise.all([p1, p2]);
+
+    const readyState = flow.store.get();
+    expect(readyState.screen).toBe('city');
+    if (readyState.screen !== 'city') return;
+    expect(readyState.neighborsStatus).toBe('ready');
+    expect(readyState.neighbors).toHaveLength(1);
+    expect(readyState.neighbors[0]?.terrainStatus).toBe('ready');
+    expect(readyState.neighbors[0]?.terrain?.size).toBe(64);
+
+    // 已就绪后再次调用直接返回，不重复发请求
+    await flow.requestNeighbors();
+    expect(getCityNeighbors).toHaveBeenCalledTimes(1);
+
+    // 重新进入另一座城市时自动清空旧邻居状态
+    (client.enter as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
+      makeEnterResult({
+        state: 'active_city',
+        sessionId: 's2',
+        city: makeCity({ cityId: 'p1_2', slotId: 'c_1_1_5' }),
+      }),
+    );
+    await flow.start();
+    const newCityState = flow.store.get();
+    expect(newCityState.screen).toBe('city');
+    if (newCityState.screen !== 'city') return;
+    expect(newCityState.neighbors).toEqual([]);
+    expect(newCityState.neighborsStatus).toBe('idle');
+  });
+
+  it('断网态调用 requestNeighbors 直接降级不发请求，联网恢复后允许重试并成功加载', async () => {
+    const city = makeCity();
+    const storage = createMemoryStorage({
+      [LOCAL_CITY_STORAGE_KEY]: JSON.stringify({
+        playerId: 'player-1',
+        city,
+        money: 3_500_000,
+        savedAt: BASE_TIME,
+      }),
+    });
+
+    const getCityNeighbors = vi.fn(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME + 5_000,
+        neighbors: [
+          {
+            edge: 'E' as const,
+            slotId: 'c_1_1_2',
+            slotX: 1,
+            slotY: 0,
+            terrainFileId: 'memory://terrain/c1/v1/c_1_1_2.bin.gz',
+            terrainCacheKey: 'c1_v1_c_1_1_2',
+            terrainVersion: 1,
+            status: 'empty' as const,
+          },
+        ],
+      }),
+    );
+
+    const enter = vi
+      .fn()
+      .mockRejectedValueOnce(new GameClientError({ kind: 'network', message: '离线' }))
+      .mockResolvedValueOnce(
+        makeEnterResult({ state: 'active_city', sessionId: 's-online', city }),
+      );
+
+    const flow = createStartFlow({
+      client: createMockClient({
+        enter,
+        getCityNeighbors,
+        downloadTerrain: vi.fn(() => Promise.resolve(SAMPLE_TERRAIN_BYTES)),
+      }),
+      storage,
+      now: () => BASE_TIME,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    // 离线进城
+    await flow.start();
+    expect(flow.store.get()).toMatchObject({ screen: 'city', offline: true });
+
+    // 离线期间请求邻居：静默降级为 error，不发请求
+    await flow.requestNeighbors();
+    expect(getCityNeighbors).not.toHaveBeenCalled();
+    expect(flow.store.get()).toMatchObject({ screen: 'city', neighborsStatus: 'error' });
+
+    // 联网恢复后再次调用 requestNeighbors：允许重试并成功进入 ready
+    await flow.handleNetworkOnline();
+    expect(flow.store.get()).toMatchObject({ screen: 'city', offline: false });
+
+    await flow.requestNeighbors();
+    expect(getCityNeighbors).toHaveBeenCalledTimes(1);
+    expect(flow.store.get()).toMatchObject({ screen: 'city', neighborsStatus: 'ready' });
+  });
+
+  it('neighborsStatus=loading 期间被隐私授权中断并同意恢复后，重置为 idle 且允许重新拉取邻居不卡死', async () => {
+    let resolveFirst!: (val: { serverTime: number; neighbors: [] }) => void;
+    const getCityNeighbors = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ serverTime: number; neighbors: [] }>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        serverTime: BASE_TIME + 1_000,
+        neighbors: [],
+      });
+
+    const flow = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({ state: 'active_city', sessionId: 's1', city: makeCity() }),
+          ),
+        ),
+        agreePrivacy: vi.fn(() =>
+          Promise.resolve({ privacyVersion: 1, agreedAt: BASE_TIME, serverTime: BASE_TIME }),
+        ),
+        getCityNeighbors,
+        downloadTerrain: vi.fn(() => Promise.resolve(SAMPLE_TERRAIN_BYTES)),
+      }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    await flow.start();
+    const firstReq = flow.requestNeighbors();
+    expect(flow.store.get()).toMatchObject({ screen: 'city', neighborsStatus: 'loading' });
+
+    // 邻居加载期间突发微信隐私授权中断
+    const resolvePrivacy = vi.fn();
+    flow.handleNeedPrivacyAuthorization({ notifyExposed: vi.fn(), resolve: resolvePrivacy });
+    expect(flow.store.get().screen).toBe('privacy');
+
+    // 同意隐私并恢复主城：neighborsStatus 必须回到 idle，而不是永久卡在 loading
+    await flow.agree();
+    expect(resolvePrivacy).toHaveBeenCalledWith(true);
+    expect(flow.store.get()).toMatchObject({ screen: 'city', neighborsStatus: 'idle' });
+
+    // 即使旧请求此时迟到返回，也被旧 token 丢弃不污染状态
+    resolveFirst({ serverTime: BASE_TIME, neighbors: [] });
+    await firstReq;
+    expect(flow.store.get()).toMatchObject({ screen: 'city', neighborsStatus: 'idle' });
+
+    // 回城后再次触发 requestNeighbors 能正常发起并进入 ready
+    await flow.requestNeighbors();
+    expect(getCityNeighbors).toHaveBeenCalledTimes(2);
+    expect(flow.store.get()).toMatchObject({ screen: 'city', neighborsStatus: 'ready' });
   });
 });

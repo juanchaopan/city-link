@@ -37,6 +37,7 @@ import type {
   CityDoc,
   CityInboxDoc,
   CityRepository,
+  CitySnapshotDoc,
   CitySummaryDoc,
   LastBatchImmediateOpRecord,
   LastBatchResult,
@@ -48,6 +49,7 @@ import {
   getSideDoc,
   toImmediateOpResult,
 } from './city-border';
+import { buildPlannedCitySnapshot } from './city-snapshot';
 import { buildPlannedCitySummary } from './city-summary';
 import {
   clearPendingFlagOnEndedCity,
@@ -103,6 +105,7 @@ interface SyncPlan {
   hasVerifiedAdGrants: boolean;
   regionResult: RegionResultSummary | null;
   plannedSummary: CitySummaryDoc | null;
+  plannedSnapshot: CitySnapshotDoc | null;
 }
 
 /** 构造已核数据文件云存储路径（附唯一尝试 ID 避免同 sync_seq 并发请求相互覆盖或误删）。 */
@@ -749,6 +752,7 @@ interface BuildSyncPlanParams {
   request: CitySyncRequest;
   inbox: CityInboxDoc | null;
   prevVerified: VerifiedCityState;
+  existingSnapshot: CitySnapshotDoc | null;
   ourSlot: SlotDoc | null;
   clockOrigin: number;
   hadPendingPostCommit: boolean;
@@ -797,6 +801,15 @@ function assembleSyncPlan(params: {
       gameDate,
       hadPendingPostCommit: base.hadPendingPostCommit,
       serverNow,
+    }),
+    plannedSnapshot: buildPlannedCitySnapshot({
+      city,
+      avatarId: player.avatar_id,
+      request,
+      prevVerified,
+      nextVerified: batch.nextVerifiedState,
+      hadPendingPostCommit: base.hadPendingPostCommit,
+      existingSnapshot: base.existingSnapshot,
     }),
   };
 }
@@ -892,7 +905,8 @@ function buildStampLastBatchResult(
     plan.plannedPortCompletions.length > 0 ||
     hasCancelledToClear ||
     plan.cityEndReason !== null ||
-    plan.plannedSummary !== null;
+    plan.plannedSummary !== null ||
+    plan.plannedSnapshot !== null;
 
   return {
     syncSeq: nextSyncSeq,
@@ -1154,6 +1168,7 @@ async function runPostStampCommitAndResponse(params: {
     clearCancelledConstructionIds: params.cancelledIds,
     plannedPortCompletions: plan.plannedPortCompletions,
     plannedSummary: plan.plannedSummary,
+    plannedSnapshot: plan.plannedSnapshot,
     ourSlot,
     serverNow: params.serverNow,
   });
@@ -1239,11 +1254,13 @@ async function executeSingleSyncAttempt(
     assertValidSaveHeader(city.id, input.request.saveHeader.saveFile);
   }
 
-  const [inbox, prevVerified, slotCtx] = await Promise.all([
+  const [inbox, prevVerified, slotCtx, snapshots] = await Promise.all([
     deps.repository.findCityInbox(city.id),
     loadVerifiedStateOrEmpty(deps.verifiedStorage, city),
     deps.world.getSlotContext(city.slot_id),
+    deps.repository.findCitySnapshotsByIds([city.id]),
   ]);
+  const existingSnapshot = snapshots[0] ?? null;
   const clockOrigin = slotCtx?.country.clock_origin ?? city.created_at;
   const ourSlot = slotCtx?.slot ?? null;
   const plan = await buildSyncPlan({
@@ -1253,6 +1270,7 @@ async function executeSingleSyncAttempt(
     request: input.request,
     inbox,
     prevVerified,
+    existingSnapshot,
     ourSlot,
     clockOrigin,
     hadPendingPostCommit,

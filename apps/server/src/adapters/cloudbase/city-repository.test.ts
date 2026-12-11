@@ -688,4 +688,122 @@ describe('云开发 city 仓储', () => {
     expect(reviveRes).toEqual({ status: 'running_port_conflict' });
     expect(getTable('city').get('p2_1')?.running_port).toBeNull();
   });
+
+  it('upsertCitySnapshotIfNewer 按 sync_seq 单调写入且 findCitySnapshotsByIds 使用单次 _.in 批量查询', async () => {
+    const repo = createCloudbaseCityRepository();
+    expect(await repo.findCitySnapshotsByIds([])).toEqual([]);
+    expect(mockDb.whereInCalls).toBe(0);
+
+    const snap0 = {
+      id: 'p1_1',
+      city_id: 'p1_1',
+      region_id: 'c_1_1',
+      sync_seq: 0,
+      trunk_lines: [],
+      name: '青川市',
+      level: 1,
+      avatar_id: 2,
+      protected_until: 1_700_259_200_000,
+      created_at: 1_700_000_000_000,
+    };
+    await repo.upsertCitySnapshotIfNewer(snap0);
+    expect(getTable('city_snapshot').get('p1_1')).toMatchObject({ sync_seq: 0, name: '青川市' });
+
+    // 事务冲突 1 次后重试写入更高 sync_seq=2 的干线快照成功
+    mockDb.txConflictsRemaining = 1;
+    const snap2 = {
+      ...snap0,
+      sync_seq: 2,
+      level: 3,
+      trunk_lines: [
+        {
+          kind: 'highway' as const,
+          points: [
+            { x: 10, y: 10 },
+            { x: 100, y: 10 },
+          ],
+        },
+      ],
+    };
+    await repo.upsertCitySnapshotIfNewer(snap2);
+    expect(getTable('city_snapshot').get('p1_1')).toMatchObject({ sync_seq: 2, level: 3 });
+
+    // 旧 sync_seq=1 与同 sync_seq=2 不得覆盖最新快照
+    await repo.upsertCitySnapshotIfNewer({ ...snap0, sync_seq: 1, name: '旧名', level: 1 });
+    await repo.upsertCitySnapshotIfNewer({ ...snap0, sync_seq: 2, name: '同序覆盖', level: 1 });
+    expect(getTable('city_snapshot').get('p1_1')).toMatchObject({
+      sync_seq: 2,
+      name: '青川市',
+      level: 3,
+      trunk_lines: snap2.trunk_lines,
+    });
+
+    // 写入第二个快照并验证单次 _.in 批量查回
+    await repo.upsertCitySnapshotIfNewer({
+      ...snap0,
+      id: 'p2_1',
+      city_id: 'p2_1',
+      name: '明月湾',
+      avatar_id: 5,
+    });
+    const batch = await repo.findCitySnapshotsByIds(['p1_1', 'p2_1', 'p1_1', 'missing']);
+    expect(mockDb.whereInCalls).toBe(1);
+    expect(batch).toHaveLength(2);
+    expect(batch.find((s) => s.city_id === 'p1_1')).toEqual(snap2);
+    expect(batch.find((s) => s.city_id === 'p2_1')?.name).toBe('明月湾');
+  });
+
+  it('upsertCitySnapshotIfNewer 在传入 expectedSyncSeq 时校验 city 状态与序号，且冲突耗尽必须抛错', async () => {
+    const repo = createCloudbaseCityRepository();
+    const tx = sampleTxInput('p1', 'c_1_1_1');
+    getTable('city').set('p1_1', { _id: 'p1_1', ...tx.city, status: 'active', sync_seq: 3 });
+
+    const snap3 = {
+      id: 'p1_1',
+      city_id: 'p1_1',
+      region_id: 'c_1_1',
+      sync_seq: 3,
+      trunk_lines: [
+        {
+          kind: 'rail' as const,
+          points: [
+            { x: 1, y: 1 },
+            { x: 5, y: 1 },
+          ],
+        },
+      ],
+      name: '青川市',
+      level: 2,
+      avatar_id: 2,
+      protected_until: 1_700_259_200_000,
+      created_at: 1_700_000_000_000,
+    };
+
+    // 1. expectedSyncSeq 与 city.sync_seq 不一致 -> 返回 stale 且不写入
+    expect(await repo.upsertCitySnapshotIfNewer(snap3, 2)).toBe('stale');
+    expect(getTable('city_snapshot').has('p1_1')).toBe(false);
+
+    // 2. city 在用且 expectedSyncSeq 一致 -> 写入成功返回 written
+    expect(await repo.upsertCitySnapshotIfNewer(snap3, 3)).toBe('written');
+    expect(getTable('city_snapshot').get('p1_1')).toMatchObject({ sync_seq: 3, level: 2 });
+
+    // 3. 同 sync_seq 再次写入 -> 返回 skipped
+    expect(await repo.upsertCitySnapshotIfNewer({ ...snap3, name: '不应覆盖' }, 3)).toBe('skipped');
+    expect(getTable('city_snapshot').get('p1_1')?.name).toBe('青川市');
+
+    // 4. city 已结束（status='ending'）-> 即使 sync_seq 匹配也返回 stale 且不写入
+    getTable('city').set('p1_1', { _id: 'p1_1', ...tx.city, status: 'ending', sync_seq: 4 });
+    expect(await repo.upsertCitySnapshotIfNewer({ ...snap3, sync_seq: 4, level: 9 }, 4)).toBe(
+      'stale',
+    );
+    expect(getTable('city_snapshot').get('p1_1')).toMatchObject({ sync_seq: 3, level: 2 });
+
+    // 5. 连续事务冲突耗尽 MAX_TX_RETRIES（4 次）-> 必须抛错而不能静默返回
+    getTable('city').set('p1_1', { _id: 'p1_1', ...tx.city, status: 'active', sync_seq: 5 });
+    mockDb.txConflictsRemaining = 4;
+    await expect(
+      repo.upsertCitySnapshotIfNewer({ ...snap3, sync_seq: 5, level: 5 }, 5),
+    ).rejects.toThrow('DATABASE_TRANSACTION_CONFLICT');
+    expect(getTable('city_snapshot').get('p1_1')).toMatchObject({ sync_seq: 3, level: 2 });
+  });
 });

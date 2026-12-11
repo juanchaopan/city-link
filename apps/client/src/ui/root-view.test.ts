@@ -154,6 +154,14 @@ function makeCityState(terrain: TerrainData | null): CityScreenState {
     offline: false,
     serverTimeOffsetMs: 0,
     protectionDaysLeft: 3,
+    population: 0,
+    satisfactionTier: 'normal',
+    xpForNextLevel: 110,
+    netIncomeNegative: false,
+    pendingMailCount: 0,
+    hasNewBuildCards: true,
+    neighbors: [],
+    neighborsStatus: 'idle',
   };
 }
 
@@ -176,7 +184,7 @@ describe('root-view 纹理复用判定', () => {
     ).toBe(false);
   });
 
-  it('city 仅 HUD 字段变化且 terrain 引用未变时复用地形视图与拖拽偏移', () => {
+  it('city 仅 HUD 或 neighbors 变化且 terrain/initialCamera 未变时复用分块地图与相机状态', () => {
     const terrainA = makeDummyTerrain(1);
     const terrainB = makeDummyTerrain(2);
     const prev = makeCityState(terrainA);
@@ -188,11 +196,25 @@ describe('root-view 纹理复用判定', () => {
         offline: true,
         money: 3_600_000,
         protectionDaysLeft: 2,
+        neighborsStatus: 'ready',
       }),
     ).toBe(true);
 
+    expect(
+      canUpdateCityHudInPlace(prev, {
+        ...prev,
+        initialCamera: { worldX: 0, worldY: 2048, zoom: 0.12 },
+      }),
+    ).toBe(false);
     expect(canUpdateCityHudInPlace(prev, { ...prev, terrain: terrainB })).toBe(false);
     expect(canUpdateCityHudInPlace(makeCityState(null), prev)).toBe(false);
+    // 不同 cityId（即使同为 terrain: null）不得原地复用旧城视图与浮层
+    expect(
+      canUpdateCityHudInPlace(makeCityState(null), {
+        ...makeCityState(null),
+        city: { ...prev.city, cityId: 'city-2' },
+      }),
+    ).toBe(false);
   });
 });
 
@@ -308,6 +330,37 @@ describe('root-view 顶层 N2 版本更新覆盖层挂载与切换', () => {
     store.set(privacyRequired);
     expect(findByLabel(root.view, 'update-overlay-required')).not.toBeNull();
 
+    root.tickFrame(16);
+    root.handleWheelZoom({ x: 195, y: 422, deltaY: -60 });
+
+    root.destroy();
+  });
+
+  it('主城视图存在地形时，tickFrame 与 handleWheelZoom 正确驱动地图且仅 neighbors 更新复用视图', () => {
+    const terrain = makeDummyTerrain(9);
+    const cityState = makeCityState(terrain);
+    const store = createStore<StartFlowState>(cityState);
+    const root = createRootView(metrics, store, makeRootViewActions());
+
+    const mapBefore = findByLabel(root.view, 'city-map-view');
+    expect(mapBefore).not.toBeNull();
+
+    store.set({ ...cityState, neighborsStatus: 'ready', money: 4_000_000 });
+    expect(findByLabel(root.view, 'city-map-view')).toBe(mapBefore);
+
+    root.tickFrame(16);
+    root.handleWheelZoom({ x: 195, y: 422, deltaY: -100 });
+
+    // N2 系统强提示期间忽略滚轮缩放（地图缩放容器保持不变）且支持 pointerCancel 转发
+    const mapWorld = findByLabel(root.view, 'city-map-world');
+    expect(mapWorld).not.toBeNull();
+    const scaleBeforeN2 = mapWorld?.scale.x ?? 0;
+
+    store.set({ ...cityState, updateOverlay: 'required', updateReason: 'client_outdated' });
+    root.handleWheelZoom({ x: 195, y: 422, deltaY: -300 });
+    expect(mapWorld?.scale.x).toBe(scaleBeforeN2);
+
+    root.handlePointerCancel(null);
     root.destroy();
   });
 });

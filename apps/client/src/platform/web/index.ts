@@ -10,6 +10,7 @@ import type {
   TerrainCacheEvictor,
   TerrainDownloader,
   TextInputRequest,
+  WheelZoomEvent,
 } from '../types';
 
 /** 网页端按文件标识读取压缩地形字节的适配函数（通常接内存后端）。 */
@@ -93,6 +94,7 @@ const WEB_SAFE_INSETS: SafeInsets = {
   capsuleRight: 0,
   capsuleTop: 0,
   capsuleBottom: 0,
+  safeAreaTop: 0,
 };
 
 function createWebBinaryStorage(): BinaryStorage {
@@ -385,6 +387,97 @@ function createWebTextInput(): {
   return { requestTextInput, dismissTextInput };
 }
 
+function subscribeWebWheelZoom(
+  canvas: HTMLCanvasElement,
+  listener: (event: WheelZoomEvent) => void,
+): () => void {
+  const target = canvas as unknown as {
+    addEventListener?: (
+      type: string,
+      fn: (event: WheelEvent) => void,
+      options?: AddEventListenerOptions,
+    ) => void;
+    removeEventListener?: (type: string, fn: (event: WheelEvent) => void) => void;
+    getBoundingClientRect?: () => { left: number; top: number };
+  };
+  if (typeof target.addEventListener !== 'function') {
+    return () => undefined;
+  }
+  const onWheel = (event: WheelEvent) => {
+    event.preventDefault();
+    const rect =
+      typeof target.getBoundingClientRect === 'function'
+        ? target.getBoundingClientRect()
+        : { left: 0, top: 0 };
+    listener({
+      x: event.clientX - rect.left,
+      y: event.clientY - rect.top,
+      deltaY: event.deltaY,
+    });
+  };
+  target.addEventListener('wheel', onWheel, { passive: false });
+  return () => {
+    target.removeEventListener?.('wheel', onWheel);
+  };
+}
+
+interface EventTargetLike {
+  addEventListener?: (type: string, fn: (event: unknown) => void) => void;
+  removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
+}
+
+function dispatchWebTouchCancel(
+  event: unknown,
+  listener: (pointerId: number | null) => void,
+): void {
+  const touchEvent = event as { changedTouches?: ArrayLike<{ identifier?: number }> } | null;
+  const changed = touchEvent?.changedTouches;
+  if (changed && changed.length > 0) {
+    for (const touch of Array.from(changed)) {
+      listener(typeof touch.identifier === 'number' ? touch.identifier : null);
+    }
+    return;
+  }
+  listener(null);
+}
+
+function subscribeWebPointerCancel(
+  canvas: HTMLCanvasElement,
+  listener: (pointerId: number | null) => void,
+): () => void {
+  const targets: EventTargetLike[] = [
+    window as unknown as EventTargetLike,
+    canvas as unknown as EventTargetLike,
+  ].filter((t) => typeof t.addEventListener === 'function');
+  if (targets.length === 0) {
+    return () => undefined;
+  }
+
+  let lastHandledEvent: unknown = null;
+  const onPointerCancel = (event: unknown) => {
+    if (event && event === lastHandledEvent) return;
+    lastHandledEvent = event;
+    const rawId = (event as { pointerId?: unknown } | null)?.pointerId;
+    listener(typeof rawId === 'number' ? rawId : null);
+  };
+  const onTouchCancel = (event: unknown) => {
+    if (event && event === lastHandledEvent) return;
+    lastHandledEvent = event;
+    dispatchWebTouchCancel(event, listener);
+  };
+
+  for (const target of targets) {
+    target.addEventListener?.('pointercancel', onPointerCancel);
+    target.addEventListener?.('touchcancel', onTouchCancel);
+  }
+  return () => {
+    for (const target of targets) {
+      target.removeEventListener?.('pointercancel', onPointerCancel);
+      target.removeEventListener?.('touchcancel', onTouchCancel);
+    }
+  };
+}
+
 export function createWebPlatform(
   canvas: HTMLCanvasElement,
   callGame: CallGame,
@@ -430,5 +523,7 @@ export function createWebPlatform(
     now: () => Date.now(),
     monotonicNow: () => performance.now(),
     connectInput: () => undefined,
+    onWheelZoom: (listener) => subscribeWebWheelZoom(canvas, listener),
+    onPointerCancel: (listener) => subscribeWebPointerCancel(canvas, listener),
   };
 }

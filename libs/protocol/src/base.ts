@@ -16,6 +16,9 @@ export const requestEnvelopeSchema = z.object({
   protocolVersion: z.number().int().nonnegative(),
 });
 
+export const edgeDirectionSchema = z.enum(['N', 'E', 'S', 'W']);
+export type EdgeDirection = z.infer<typeof edgeDirectionSchema>;
+
 export const legacyStubKindSchema = z.enum(['highway', 'rail']);
 export type LegacyStubKind = z.infer<typeof legacyStubKindSchema>;
 

@@ -9,12 +9,31 @@ import {
   type SlotPreviewItem,
   validateCityName,
 } from '@city-link/protocol';
+import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { GameClientError } from '../net/game-client';
+import type {
+  DownsampledTerrain,
+  NeighborMapEntry,
+  NeighborTerrainStatus,
+} from './neighbor-loader';
 import type { ConnectionStatus, UpdatePromptMode, UpdateReason } from './sync-controller';
 
-export type { ConnectionStatus, UpdatePromptMode, UpdateReason };
+export type {
+  ConnectionStatus,
+  DownsampledTerrain,
+  NeighborMapEntry,
+  NeighborTerrainStatus,
+  UpdatePromptMode,
+  UpdateReason,
+};
 export type UpdateOverlayMode = UpdatePromptMode;
+
+/** 满意度五档（对应界面词：很差 / 较差 / 一般 / 好 / 很好）。 */
+export type SatisfactionTier = 'terrible' | 'poor' | 'normal' | 'good' | 'great';
+
+/** 城市邻居列表加载状态。 */
+export type NeighborsLoadStatus = 'idle' | 'loading' | 'ready' | 'error';
 
 export const DAY_MS = 86_400_000;
 export const PRIVACY_VERSION_STORAGE_KEY = 'city-link:privacy-version';
@@ -132,6 +151,20 @@ export interface CityScreenState extends UpdateOverlayFields {
   readonly isSyncing?: boolean;
   readonly serverTimeOffsetMs: number;
   readonly protectionDaysLeft: number;
+  readonly population: number;
+  readonly satisfactionTier: SatisfactionTier;
+  readonly xpForNextLevel: number;
+  readonly netIncomeNegative: boolean;
+  readonly pendingMailCount: number;
+  readonly hasNewBuildCards: boolean;
+  readonly neighbors: readonly NeighborMapEntry[];
+  readonly neighborsStatus: NeighborsLoadStatus;
+  readonly initialCamera?: {
+    readonly worldX: number;
+    readonly worldY: number;
+    readonly zoom: number;
+  };
+  readonly clockNowMs?: number;
 }
 
 export interface SessionConflictScreenState extends UpdateOverlayFields {
@@ -172,6 +205,15 @@ export function computeCityMoney(
     total += credit.amount;
   }
   return total;
+}
+
+/** 读取下一级所需累计经验门槛；满级（或超出范围）返回 0。 */
+export function computeXpForNextLevel(level: number): number {
+  const thresholds = BALANCE_CONFIG_V1.experience.levelThresholds;
+  if (!Number.isInteger(level) || level < 1 || level >= thresholds.length) {
+    return 0;
+  }
+  return thresholds[level] ?? 0;
 }
 
 /** 计算开局留位剩余秒数（向上取整，最低为 0）。 */

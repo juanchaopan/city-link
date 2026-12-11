@@ -110,6 +110,7 @@ describe('身份服务', () => {
         return backing.findPlayerByOpenidHash(hash);
       },
       findPlayerById: (id) => backing.findPlayerById(id),
+      findPlayersByIds: (ids) => backing.findPlayersByIds(ids),
       createPlayerWithOpenid: (hash, player) => backing.createPlayerWithOpenid(hash, player),
       updateLastOnlineAt: (id, ts) => backing.updateLastOnlineAt(id, ts),
       updatePrivacyAgreement: (id, ver, ts) => backing.updatePrivacyAgreement(id, ver, ts),

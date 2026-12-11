@@ -61,6 +61,8 @@ function makeFakePlatform(): {
     now: () => 0,
     monotonicNow: () => 0,
     connectInput: () => undefined,
+    onWheelZoom: () => () => undefined,
+    onPointerCancel: () => () => undefined,
   };
   return {
     platform,
@@ -199,12 +201,14 @@ describe('app.ts 平台事件绑定', () => {
     expect(handleNetworkOnline).toHaveBeenCalledTimes(1);
   });
 
-  it('createUiActions 将 N2 稍后/重启回调正确连接到 controller.dismissUpdateOverlay 与 applyAppUpdate', () => {
+  it('createUiActions 将 N2 与邻居请求回调正确连接到 controller 对应方法', () => {
     const dismissUpdateOverlay = vi.fn();
     const applyAppUpdate = vi.fn();
+    const requestNeighbors = vi.fn(() => Promise.resolve());
     const controller = {
       dismissUpdateOverlay,
       applyAppUpdate,
+      requestNeighbors,
     } as unknown as StartFlowController;
 
     const { platform } = makeFakePlatform();
@@ -215,5 +219,9 @@ describe('app.ts 平台事件绑定', () => {
 
     actions.onRestartUpdate();
     expect(applyAppUpdate).toHaveBeenCalledTimes(1);
+
+    actions.onRequestNeighbors?.();
+    expect(requestNeighbors).toHaveBeenCalledTimes(1);
+    expect(actions.now?.()).toBe(0);
   });
 });

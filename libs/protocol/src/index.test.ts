@@ -145,20 +145,27 @@ function buildSlotPreviewResult(): SlotPreviewResult {
   };
 }
 
-describe('游戏协议 v4', () => {
-  it('协议版本为 4、最低兼容版本为 3、隐私版本为 1', () => {
-    expect(PROTOCOL_VERSION).toBe(4);
-    expect(MIN_PROTOCOL_VERSION).toBe(3);
+describe('游戏协议 v5', () => {
+  it('协议版本为 5、最低兼容版本为 4、隐私版本为 1', () => {
+    expect(PROTOCOL_VERSION).toBe(5);
+    expect(MIN_PROTOCOL_VERSION).toBe(4);
     expect(REQUIRED_PRIVACY_VERSION).toBe(1);
     expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(MIN_PROTOCOL_VERSION);
 
-    const legacyV3Ping = { action: 'ping', protocolVersion: 3 };
-    const legacyV3Enter = { action: 'enter', protocolVersion: 3 };
-    expect(gameRequestSchema.parse(legacyV3Ping)).toEqual(legacyV3Ping);
-    expect(gameRequestSchema.parse(legacyV3Enter)).toEqual(legacyV3Enter);
+    const legacyV4Ping = { action: 'ping', protocolVersion: 4 };
+    const legacyV4Enter = { action: 'enter', protocolVersion: 4 };
+    const legacyV4CreditList = {
+      action: 'credit.list',
+      protocolVersion: 4,
+      cityId: 'p_1_1',
+      afterSeq: 0,
+    };
+    expect(gameRequestSchema.parse(legacyV4Ping)).toEqual(legacyV4Ping);
+    expect(gameRequestSchema.parse(legacyV4Enter)).toEqual(legacyV4Enter);
+    expect(gameRequestSchema.parse(legacyV4CreditList)).toEqual(legacyV4CreditList);
 
-    const outdatedV2Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 2 });
-    expect(outdatedV2Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
+    const outdatedV3Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 3 });
+    expect(outdatedV3Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
     expect(requestEnvelopeSchema.safeParse({ action: 'ping', protocolVersion: -1 }).success).toBe(
       false,
     );
@@ -207,7 +214,7 @@ describe('游戏协议 v4', () => {
     }
   });
 
-  it('校验 9 个动作的合法请求', () => {
+  it('校验 10 个动作的合法请求', () => {
     const validRequests = [
       { protocolVersion: PROTOCOL_VERSION, action: 'ping' },
       { protocolVersion: PROTOCOL_VERSION, action: 'enter' },
@@ -268,6 +275,11 @@ describe('游戏协议 v4', () => {
         action: 'credit.list',
         cityId: 'p_1_1',
         afterSeq: 0,
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'city.neighbors',
+        cityId: 'p_1_1',
       },
     ];
 
@@ -342,6 +354,16 @@ describe('游戏协议 v4', () => {
         cityId: 'p_1_1',
         afterSeq: -1,
       },
+      {
+        action: 'city.neighbors',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId: '',
+      },
+      {
+        action: 'city.neighbors',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId: 'c'.repeat(129),
+      },
     ];
 
     for (const request of invalidRequests) {
@@ -362,6 +384,11 @@ describe('游戏协议 v4', () => {
         cityId: 'c'.repeat(128),
         sessionId: 'x'.repeat(128),
         forceTakeover: false,
+      },
+      {
+        action: 'city.neighbors',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId: 'c'.repeat(128),
       },
     ];
     for (const request of boundaryRequests) {

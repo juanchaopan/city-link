@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   creditSourceSchema,
+  edgeDirectionSchema,
   legacyStubKindSchema,
   maintenanceStatusSchema,
   MAX_REQUEST_STRING_LENGTH,
@@ -9,24 +10,48 @@ import {
   requestIdSchema,
   sha256HexSchema,
   type CreditSource,
+  type EdgeDirection,
   type LegacyStubKind,
   type MaintenanceStatus,
   type PendingCredit,
 } from './base';
+import { cityNeighborsRequestSchema } from './neighbors';
 import { citySyncRequestSchema, creditListRequestSchema } from './sync';
 
 export {
   creditSourceSchema,
+  edgeDirectionSchema,
   legacyStubKindSchema,
   maintenanceStatusSchema,
   pendingCreditSchema,
   requestEnvelopeSchema,
   sha256HexSchema,
   type CreditSource,
+  type EdgeDirection,
   type LegacyStubKind,
   type MaintenanceStatus,
   type PendingCredit,
 };
+
+export {
+  cityNeighborsRequestSchema,
+  cityNeighborsResultSchema,
+  MAX_NEIGHBOR_TRUNK_LINES,
+  MAX_NEIGHBOR_TRUNK_POINTS,
+  MAX_NEIGHBOR_TRUNK_TOTAL_POINTS,
+  neighborCitySummarySchema,
+  neighborOverviewSchema,
+  neighborSlotStatusSchema,
+  neighborTrunkLineSchema,
+  neighborTrunkPointSchema,
+  type CityNeighborsRequest,
+  type CityNeighborsResult,
+  type NeighborCitySummary,
+  type NeighborOverview,
+  type NeighborSlotStatus,
+  type NeighborTrunkLine,
+  type NeighborTrunkPoint,
+} from './neighbors';
 
 export {
   buildFallbackCityName,
@@ -122,8 +147,8 @@ export {
 } from './sync';
 
 /** 当前协议版本。服务端兼容当前和上一版，更旧的客户端要提示更新。 */
-export const PROTOCOL_VERSION = 4;
-export const MIN_PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 5;
+export const MIN_PROTOCOL_VERSION = 4;
 
 /** 当前生效的隐私保护指引版本，条款更新时递增。 */
 export const REQUIRED_PRIVACY_VERSION = 1;
@@ -159,9 +184,6 @@ export const RETRYABLE_ERRORS: readonly ErrorCode[] = [
 
 export const climateSchema = z.enum(['cold', 'temperate', 'hot']);
 export type Climate = z.infer<typeof climateSchema>;
-
-export const edgeDirectionSchema = z.enum(['N', 'E', 'S', 'W']);
-export type EdgeDirection = z.infer<typeof edgeDirectionSchema>;
 
 export const nameStatusSchema = z.enum(['pending', 'approved', 'default']);
 export type NameStatus = z.infer<typeof nameStatusSchema>;
@@ -402,6 +424,7 @@ export const gameRequestSchema = z.discriminatedUnion('action', [
   sessionResumeRequestSchema,
   citySyncRequestSchema,
   creditListRequestSchema,
+  cityNeighborsRequestSchema,
 ]);
 export type GameRequest = z.infer<typeof gameRequestSchema>;
 

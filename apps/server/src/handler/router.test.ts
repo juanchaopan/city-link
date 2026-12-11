@@ -5,6 +5,7 @@ import {
   MIN_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
   REQUIRED_PRIVACY_VERSION,
+  type CityNeighborsResult,
   type CitySyncResult,
 } from '@city-link/protocol';
 import { describe, expect, it, vi } from 'vitest';
@@ -15,7 +16,7 @@ import { AppError } from '../modules/shared';
 import type { TradeService } from '../modules/trade';
 import type { WorldService } from '../modules/world';
 import { createSlidingWindowRateLimiter } from './rate-limiter';
-import { createRouter, type Services } from './router';
+import { createRouter, MAX_NEIGHBORS_RESPONSE_BYTES, type Services } from './router';
 
 const caller = { openid: 'player-secret-openid', requestId: 'request-1' };
 
@@ -60,6 +61,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     resolveOrCreatePlayer: () => Promise.resolve({ player: samplePlayer, serverTime: 42 }),
     requireExistingPlayer: () => Promise.resolve(samplePlayer),
     findPlayerById: () => Promise.resolve(samplePlayer),
+    findPlayersByIds: () => Promise.resolve([samplePlayer]),
     agreePrivacy: (_openid, version) =>
       Promise.resolve({ privacyVersion: version, agreedAt: 42, serverTime: 42 }),
     checkText: () => Promise.resolve('pass'),
@@ -77,6 +79,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     onCityCreated: vi.fn(),
     getSlotContext: vi.fn(),
     getAdjacentSlots: vi.fn(),
+    getRegionNeighborSlots: vi.fn(() => Promise.resolve([])),
   };
 
   const city: CityService = {
@@ -84,6 +87,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     enterCityBootstrap: () => Promise.resolve({ kind: 'none' }),
     resumeSession: vi.fn(() => Promise.resolve({ serverTime: 42, sessionId: 'sess-1' })),
     syncCity: vi.fn(),
+    getCityNeighbors: vi.fn(() => Promise.resolve({ serverTime: 42, neighbors: [] })),
     assertCityOwnership: vi.fn(),
     beginCityEnd: vi.fn(() => Promise.resolve(true)),
     markEndedCitiesSeen: vi.fn(() => Promise.resolve()),
@@ -108,19 +112,19 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
 }
 
 describe('入口路由与滑窗限流、维护模式', () => {
-  it('把 ping 和 enter 路由到对应模块并兼容协议 v3 客户端，响应附带 syncIntervalSec 与 maintenance', async () => {
+  it('把 ping 和 enter 路由到对应模块并兼容协议 v4 客户端，响应附带 syncIntervalSec 与 maintenance', async () => {
     const handle = createRouter(createStubServices());
 
     const currentPing = await handle({ action: 'ping', protocolVersion: PROTOCOL_VERSION }, caller);
-    const v3Ping = await handle({ action: 'ping', protocolVersion: MIN_PROTOCOL_VERSION }, caller);
+    const v4Ping = await handle({ action: 'ping', protocolVersion: MIN_PROTOCOL_VERSION }, caller);
     expect(currentPing).toEqual({ ok: true, data: { serverTime: 42 }, requestId: 'request-1' });
-    expect(v3Ping).toEqual({ ok: true, data: { serverTime: 42 }, requestId: 'request-1' });
+    expect(v4Ping).toEqual({ ok: true, data: { serverTime: 42 }, requestId: 'request-1' });
 
-    const v3Enter = await handle(
+    const v4Enter = await handle(
       { action: 'enter', protocolVersion: MIN_PROTOCOL_VERSION },
       caller,
     );
-    expect(v3Enter).toMatchObject({
+    expect(v4Enter).toMatchObject({
       ok: true,
       requestId: 'request-1',
       data: {
@@ -277,6 +281,7 @@ describe('入口路由与滑窗限流、维护模式', () => {
         forceTakeover: true,
       },
       { action: 'credit.list', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1', afterSeq: 0 },
+      { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1' },
     ];
     for (const req of blockedActions) {
       await expect(handle(req, caller)).resolves.toEqual({
@@ -305,6 +310,51 @@ describe('入口路由与滑窗限流、维护模式', () => {
     });
     expect(ownershipSpy).toHaveBeenCalledWith(samplePlayer, 'p1_1');
     expect(listSpy).toHaveBeenCalledWith('p1_1', 2);
+  });
+
+  it('city.neighbors 校验登录后路由至 city.getCityNeighbors 并透传领域错误', async () => {
+    const services = createStubServices();
+    const neighborsSpy = vi.spyOn(services.city, 'getCityNeighbors');
+    const handle = createRouter(services);
+
+    const res = await handle(
+      { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1' },
+      caller,
+    );
+    expect(res).toEqual({
+      ok: true,
+      requestId: 'request-1',
+      data: { serverTime: 42, neighbors: [] },
+    });
+    expect(neighborsSpy).toHaveBeenCalledWith(samplePlayer, {
+      action: 'city.neighbors',
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: 'p1_1',
+    });
+
+    neighborsSpy.mockRejectedValueOnce(new AppError('ACCOUNT_RESTRICTED', '账号状态受限'));
+    await expect(
+      handle(
+        { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1' },
+        caller,
+      ),
+    ).resolves.toEqual({ ok: false, code: 'ACCOUNT_RESTRICTED', requestId: 'request-1' });
+
+    neighborsSpy.mockRejectedValueOnce(new AppError('NOT_FOUND', '城市不存在'));
+    await expect(
+      handle(
+        { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: 'other' },
+        caller,
+      ),
+    ).resolves.toEqual({ ok: false, code: 'NOT_FOUND', requestId: 'request-1' });
+
+    neighborsSpy.mockRejectedValueOnce(new AppError('CITY_ENDED', '城市已结束'));
+    await expect(
+      handle(
+        { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: 'ended' },
+        caller,
+      ),
+    ).resolves.toEqual({ ok: false, code: 'CITY_ENDED', requestId: 'request-1' });
   });
 
   it('city.sync 请求超 256 KB 直接拒斥 BAD_REQUEST，回包超 512 KB 自动截断 newCredits 保证不超上限', async () => {
@@ -398,5 +448,93 @@ describe('入口路由与滑窗限流、维护模式', () => {
     expect(data.newCredits.length).toBeGreaterThan(0);
     expect(data.newCredits.length).toBeLessThan(hugeCredits.length);
     expect(data.cityInbox.creditSeq).toBe(80);
+  });
+
+  it('city.neighbors 回包超 256 KB 自动裁剪各邻 trunkLines 尾部，保证严格不超上限', async () => {
+    const services = createStubServices();
+    const neighborsSpy = vi.spyOn(services.city, 'getCityNeighbors');
+    const handle = createRouter(services);
+
+    // 构造 4 邻各 40 条 × 250 点干线（序列化远超 256 KB）
+    const heavyLinePoints = Array.from({ length: 250 }, (_, idx) => ({
+      x: idx % 256,
+      y: 100 + (idx % 2),
+    }));
+    const heavyLines = Array.from({ length: 40 }, () => ({
+      kind: 'highway' as const,
+      points: heavyLinePoints,
+    }));
+    const oversizedNeighbors: CityNeighborsResult = {
+      serverTime: 42,
+      neighbors: (['N', 'E', 'S', 'W'] as const).map((edge, idx) => ({
+        edge,
+        slotId: `c_1_1_${String(idx + 1)}`,
+        slotX: idx,
+        slotY: 0,
+        terrainFileId: `terrain/c1/v1/c_1_1_${String(idx + 1)}.bin.gz`,
+        terrainCacheKey: `c1_v1_c_1_1_${String(idx + 1)}`,
+        terrainVersion: 1,
+        status: 'occupied' as const,
+        city: {
+          cityId: `p_${String(idx + 1)}_1`,
+          name: `邻城${String(idx + 1)}`,
+          level: 3,
+          avatarId: 2,
+          protectedUntil: 0,
+          trunkLines: heavyLines,
+        },
+      })),
+    };
+    const rawBytes = new TextEncoder().encode(
+      JSON.stringify({ ok: true, data: oversizedNeighbors, requestId: caller.requestId }),
+    ).byteLength;
+    expect(rawBytes).toBeGreaterThan(MAX_NEIGHBORS_RESPONSE_BYTES);
+    neighborsSpy.mockResolvedValueOnce(oversizedNeighbors);
+
+    const cappedRes = await handle(
+      { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1' },
+      caller,
+    );
+    expect(cappedRes.ok).toBe(true);
+    if (!cappedRes.ok) return;
+
+    const finalBytes = new TextEncoder().encode(JSON.stringify(cappedRes)).byteLength;
+    expect(finalBytes).toBeLessThanOrEqual(MAX_NEIGHBORS_RESPONSE_BYTES);
+    expect(finalBytes).toBeLessThanOrEqual(MAX_SYNC_RESPONSE_BYTES);
+
+    const data = cappedRes.data as CityNeighborsResult;
+    const totalKeptLines = data.neighbors.reduce(
+      (sum, item) => sum + (item.city?.trunkLines.length ?? 0),
+      0,
+    );
+    expect(totalKeptLines).toBeGreaterThan(0);
+    expect(totalKeptLines).toBeLessThan(160);
+    // 均衡裁剪尾部：4 邻均有保留头部干线
+    for (const item of data.neighbors) {
+      expect(item.city?.trunkLines.length).toBeGreaterThan(0);
+    }
+
+    // 即使清空全部 trunkLines 后响应体仍超 256 KB，也必须拒绝返回 INTERNAL 而不突破上限
+    neighborsSpy.mockResolvedValueOnce({
+      serverTime: 42,
+      neighbors: [
+        {
+          edge: 'N',
+          slotId: 'c_1_1_1',
+          slotX: 0,
+          slotY: 0,
+          terrainFileId: 't'.repeat(MAX_NEIGHBORS_RESPONSE_BYTES),
+          terrainCacheKey: 'c1_v1_c_1_1_1',
+          terrainVersion: 1,
+          status: 'empty',
+        },
+      ],
+    });
+    await expect(
+      handle(
+        { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1' },
+        caller,
+      ),
+    ).resolves.toEqual({ ok: false, code: 'INTERNAL', requestId: 'request-1' });
   });
 });

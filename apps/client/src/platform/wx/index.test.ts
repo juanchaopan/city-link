@@ -16,7 +16,9 @@ vi.mock('./touches', () => ({
   connectTouches: vi.fn(),
 }));
 
+import type { Renderer } from 'pixi.js';
 import { createWxPlatform } from './index';
+import { connectTouches } from './touches';
 
 interface MockWxFs {
   files: Map<string, ArrayBuffer>;
@@ -389,5 +391,29 @@ describe('微信平台适配', () => {
     ).rejects.toThrow('ENOSPC');
     expect(env.fs.unlinkSync).toHaveBeenCalledTimes(1);
     expect(env.fs.files.size).toBe(0);
+  });
+
+  it('safeInsets 透出 safeAreaTop 且 onPointerCancel 与 connectInput 触摸取消桥接一致', () => {
+    installMockWx();
+    const platform = createWxPlatform();
+    expect(platform.safeInsets().safeAreaTop).toBe(47);
+
+    const cancelled: (number | null)[] = [];
+    const unsub = platform.onPointerCancel((id) => {
+      cancelled.push(id);
+    });
+    const fakeRenderer = { events: {} } as unknown as Renderer;
+    platform.connectInput(fakeRenderer);
+
+    const connectMock = vi.mocked(connectTouches);
+    const cancelCb = connectMock.mock.calls.at(-1)?.[2];
+    expect(typeof cancelCb).toBe('function');
+    cancelCb?.(5);
+    cancelCb?.(null);
+    expect(cancelled).toEqual([5, null]);
+
+    unsub();
+    cancelCb?.(9);
+    expect(cancelled).toEqual([5, null]);
   });
 });

@@ -47,6 +47,7 @@ export interface ContentModerator {
 export interface IdentityRepository {
   findPlayerByOpenidHash(openidHash: string): Promise<PlayerDoc | null>;
   findPlayerById(playerId: string): Promise<PlayerDoc | null>;
+  findPlayersByIds(playerIds: readonly string[]): Promise<PlayerDoc[]>;
   createPlayerWithOpenid(openidHash: string, player: PlayerDoc): Promise<CreatePlayerResult>;
   updateLastOnlineAt(playerId: string, lastOnlineAt: number): Promise<void>;
   updatePrivacyAgreement(playerId: string, version: number, agreedAt: number): Promise<void>;

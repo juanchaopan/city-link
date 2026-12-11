@@ -1,4 +1,5 @@
 import {
+  type CityNeighborsResult,
   type CitySyncResult,
   type EnterResult,
   type ErrorCode,
@@ -91,6 +92,78 @@ function capCitySyncResponseSize(result: CitySyncResult, caller: Caller): CitySy
   return trimmed;
 }
 
+/** city.neighbors 单次回包软上限（256 KB，远低于云函数 1 MB 硬上限且不超过 MAX_SYNC_RESPONSE_BYTES）。 */
+export const MAX_NEIGHBORS_RESPONSE_BYTES = Math.min(256 * 1024, MAX_SYNC_RESPONSE_BYTES);
+
+function computeKeptTrunkLineCounts(result: CityNeighborsResult, dropCount: number): number[] {
+  const keepCounts = result.neighbors.map((neighbor) => neighbor.city?.trunkLines.length ?? 0);
+  let remainingToDrop = dropCount;
+  while (remainingToDrop > 0) {
+    let droppedInRound = false;
+    for (let i = 0; i < keepCounts.length && remainingToDrop > 0; i += 1) {
+      const current = keepCounts[i] ?? 0;
+      if (current > 0) {
+        keepCounts[i] = current - 1;
+        remainingToDrop -= 1;
+        droppedInRound = true;
+      }
+    }
+    if (!droppedInRound) break;
+  }
+  return keepCounts;
+}
+
+function buildTrimmedNeighborsResult(
+  result: CityNeighborsResult,
+  dropCount: number,
+): CityNeighborsResult {
+  const keepCounts = computeKeptTrunkLineCounts(result, dropCount);
+  return {
+    ...result,
+    neighbors: result.neighbors.map((neighbor, idx) => {
+      if (!neighbor.city) return neighbor;
+      const keep = keepCounts[idx] ?? 0;
+      if (keep === neighbor.city.trunkLines.length) return neighbor;
+      return {
+        ...neighbor,
+        city: { ...neighbor.city, trunkLines: neighbor.city.trunkLines.slice(0, keep) },
+      };
+    }),
+  };
+}
+
+function capCityNeighborsResponseSize(
+  result: CityNeighborsResult,
+  caller: Caller,
+): CityNeighborsResult {
+  const measure = (candidate: CityNeighborsResult): number =>
+    utf8ByteLength(JSON.stringify(success(candidate, caller)));
+  if (measure(result) <= MAX_NEIGHBORS_RESPONSE_BYTES) {
+    return result;
+  }
+
+  const totalLines = result.neighbors.reduce(
+    (sum, neighbor) => sum + (neighbor.city?.trunkLines.length ?? 0),
+    0,
+  );
+  let lo = totalLines > 0 ? 1 : 0;
+  let hi = totalLines;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (measure(buildTrimmedNeighborsResult(result, mid)) <= MAX_NEIGHBORS_RESPONSE_BYTES) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+
+  const trimmed = buildTrimmedNeighborsResult(result, lo);
+  if (measure(trimmed) > MAX_NEIGHBORS_RESPONSE_BYTES) {
+    throw new AppError('INTERNAL', '邻居概览回包体积超过上限');
+  }
+  return trimmed;
+}
+
 function logError(action: string, { requestId }: Caller, error: unknown): void {
   console.error(
     JSON.stringify({
@@ -179,7 +252,7 @@ async function handleSlotAction(
 async function handleCityScopedAction(
   request: Extract<
     GameRequest,
-    { action: 'city.create' | 'session.resume' | 'city.sync' | 'credit.list' }
+    { action: 'city.create' | 'session.resume' | 'city.sync' | 'credit.list' | 'city.neighbors' }
   >,
   caller: Caller,
   services: Services,
@@ -216,6 +289,10 @@ async function handleCityScopedAction(
       await services.city.assertCityOwnership(player, request.cityId);
       return services.trade.listCredits(request.cityId, request.afterSeq);
     }
+    case 'city.neighbors': {
+      const result = await services.city.getCityNeighbors(player, request);
+      return capCityNeighborsResponseSize(result, caller);
+    }
   }
 }
 
@@ -237,6 +314,7 @@ async function routeAuthenticatedAction(
     case 'session.resume':
     case 'city.sync':
     case 'credit.list':
+    case 'city.neighbors':
       return handleCityScopedAction(request, caller, services, maintenance);
   }
 }

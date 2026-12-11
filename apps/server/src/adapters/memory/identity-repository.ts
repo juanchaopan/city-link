@@ -21,6 +21,17 @@ export function createMemoryIdentityRepository(
       return Promise.resolve(player ? cloneRecord(player) : null);
     },
 
+    findPlayersByIds(playerIds) {
+      if (playerIds.length === 0) return Promise.resolve([]);
+      const uniqueIds = Array.from(new Set(playerIds));
+      return Promise.resolve(
+        uniqueIds
+          .map((id) => db.players.get(id))
+          .filter((player): player is PlayerDoc => player !== undefined)
+          .map(cloneRecord),
+      );
+    },
+
     createPlayerWithOpenid(openidHash, player: PlayerDoc) {
       if (db.playerOpenids.has(openidHash)) {
         return Promise.resolve({ created: false, reason: 'openid_exists' });

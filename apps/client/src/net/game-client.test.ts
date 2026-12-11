@@ -337,8 +337,8 @@ describe('游戏接口客户端（协议 v4）', () => {
     }).not.toThrow();
   });
 
-  it('支持 city.sync、credit.list（协议 v4）及提取 MAINTENANCE 的 maintenanceUntil', async () => {
-    expect(PROTOCOL_VERSION).toBe(4);
+  it('支持 city.sync、credit.list（协议 v5）及提取 MAINTENANCE 的 maintenanceUntil', async () => {
+    expect(PROTOCOL_VERSION).toBe(5);
     const syncResult = {
       serverTime: 1_700_000_120_000,
       syncSeq: 1,
@@ -421,14 +421,18 @@ describe('游戏接口客户端（协议 v4）', () => {
     expect(syncRes).toEqual(syncResult);
     expect(callGame).toHaveBeenNthCalledWith(
       1,
-      expect.objectContaining({ action: 'city.sync', protocolVersion: 4, batchId: 'b-1' }),
+      expect.objectContaining({
+        action: 'city.sync',
+        protocolVersion: PROTOCOL_VERSION,
+        batchId: 'b-1',
+      }),
     );
 
     const creditsRes = await client.listCredits({ cityId: 'p1_1', afterSeq: 0 });
     expect(creditsRes).toEqual(creditResult);
     expect(callGame).toHaveBeenNthCalledWith(2, {
       action: 'credit.list',
-      protocolVersion: 4,
+      protocolVersion: PROTOCOL_VERSION,
       cityId: 'p1_1',
       afterSeq: 0,
     });
@@ -440,6 +444,115 @@ describe('游戏接口客户端（协议 v4）', () => {
       requestId: 'maint-1',
       maintenanceUntil: '15:30',
       retryable: true,
+    });
+  });
+
+  it('支持 city.neighbors 正常查询并拒绝非法邻居响应结构', async () => {
+    const validResult = {
+      serverTime: 1_700_000_200_000,
+      neighbors: [
+        {
+          edge: 'N' as const,
+          slotId: 'c_1_1_2',
+          slotX: 1,
+          slotY: 0,
+          terrainFileId: 'cloud://terrain/c1/v1/c_1_1_2.bin.gz',
+          terrainCacheKey: 'c1_v1_c_1_1_2',
+          terrainVersion: 1,
+          status: 'occupied' as const,
+          city: {
+            cityId: 'p2_1',
+            name: '北岭城',
+            level: 2,
+            avatarId: 4,
+            protectedUntil: 1_700_259_200_000,
+            trunkLines: [
+              {
+                kind: 'highway' as const,
+                points: [
+                  { x: 120, y: 255 },
+                  { x: 120, y: 200 },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          edge: 'E' as const,
+          slotId: 'c_1_1_7',
+          slotX: 2,
+          slotY: 1,
+          terrainFileId: 'cloud://terrain/c1/v1/c_1_1_7.bin.gz',
+          terrainCacheKey: 'c1_v1_c_1_1_7',
+          terrainVersion: 1,
+          status: 'empty' as const,
+        },
+      ],
+    };
+
+    const callGame = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, data: validResult, requestId: 'nb-1' })
+      // occupied 却缺少 city 摘要
+      .mockResolvedValueOnce({
+        ok: true,
+        data: {
+          serverTime: 1_700_000_200_000,
+          neighbors: [
+            {
+              edge: 'N',
+              slotId: 'c_1_1_2',
+              slotX: 1,
+              slotY: 0,
+              terrainFileId: 'cloud://terrain/c1/v1/c_1_1_2.bin.gz',
+              terrainCacheKey: 'c1_v1_c_1_1_2',
+              terrainVersion: 1,
+              status: 'occupied',
+            },
+          ],
+        },
+        requestId: 'nb-bad-1',
+      })
+      // 非法方向 edge
+      .mockResolvedValueOnce({
+        ok: true,
+        data: {
+          serverTime: 1_700_000_200_000,
+          neighbors: [
+            {
+              edge: 'NE',
+              slotId: 'c_1_1_2',
+              slotX: 1,
+              slotY: 0,
+              terrainFileId: 'cloud://terrain/c1/v1/c_1_1_2.bin.gz',
+              terrainCacheKey: 'c1_v1_c_1_1_2',
+              terrainVersion: 1,
+              status: 'empty',
+            },
+          ],
+        },
+        requestId: 'nb-bad-2',
+      });
+
+    const client = createGameClient({ callGame });
+    await expect(client.getCityNeighbors('p1_1')).resolves.toEqual(validResult);
+    expect(callGame).toHaveBeenNthCalledWith(1, {
+      action: 'city.neighbors',
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: 'p1_1',
+    });
+
+    await expect(client.getCityNeighbors('p1_1')).rejects.toMatchObject({
+      constructor: GameClientError,
+      kind: 'protocol',
+      requestId: 'nb-bad-1',
+      retryable: false,
+    });
+    await expect(client.getCityNeighbors('p1_1')).rejects.toMatchObject({
+      constructor: GameClientError,
+      kind: 'protocol',
+      requestId: 'nb-bad-2',
+      retryable: false,
     });
   });
 });

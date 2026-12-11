@@ -1,6 +1,13 @@
 import type { Container } from 'pixi.js';
 import type { PrivacyDocumentKind } from '../../game/start-flow';
 
+/** 滚轮缩放输入结构（与 platform/types 的 WheelZoomEvent 结构兼容，避免 ui 反向依赖 platform）。 */
+export interface WheelZoomInput {
+  readonly x: number;
+  readonly y: number;
+  readonly deltaY: number;
+}
+
 /** 界面排布所需的视口与安全区尺寸（逻辑像素），与 platform/types 解耦。 */
 export interface UiLayoutMetrics {
   readonly width: number;
@@ -10,6 +17,7 @@ export interface UiLayoutMetrics {
   readonly capsuleRight: number;
   readonly capsuleTop: number;
   readonly capsuleBottom: number;
+  readonly safeAreaTop?: number;
 }
 
 /** 由 app.ts 注入到界面的交互回调表，ui 层不直接访问 net 与 platform。 */
@@ -32,10 +40,15 @@ export interface StartFlowUiActions {
   readonly onStartNewCity: () => void;
   readonly onDismissUpdate: () => void;
   readonly onRestartUpdate: () => void;
+  readonly onRequestNeighbors?: () => void;
+  readonly now?: () => number;
 }
 
 /** 单个全屏视图句柄，切换页面时必须调用 destroy 释放纹理与监听。 */
 export interface ScreenView {
   readonly view: Container;
+  tickFrame?(deltaMs: number): void;
+  handleWheelZoom?(event: WheelZoomInput): void;
+  handlePointerCancel?(pointerId: number | null): void;
   destroy(): void;
 }

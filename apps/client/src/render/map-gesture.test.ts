@@ -1,0 +1,224 @@
+import { Container } from 'pixi.js';
+import { describe, expect, it, vi } from 'vitest';
+import { EDGE_GUARD_PX, type WheelZoomEvent } from '../platform/types';
+import { CITY_CENTER_WORLD, MapCamera, ZOOM_TIERS } from './map-camera';
+import { attachMapGestures, createMapGestureState, TAP_SLOP_PX } from './map-gesture';
+
+describe('map-gesture 统一触控与鼠标手势状态机', () => {
+  const viewport = { width: 390, height: 844 };
+
+  it('位移 <= 8px 判定为点选，超过 8px 判定为单指拖动且不触发点选', () => {
+    const camera = new MapCamera(viewport);
+    const onTap = vi.fn();
+    const onPanStart = vi.fn();
+    const onPanEnd = vi.fn();
+    const gesture = createMapGestureState(camera, {
+      viewport: () => viewport,
+      onTap,
+      onPanStart,
+      onPanEnd,
+    });
+
+    // 刚好 8px 位移仍算点选。
+    gesture.pointerDown(1, 200, 300);
+    gesture.pointerMove(1, 200 + TAP_SLOP_PX, 300);
+    gesture.pointerUp(1, 200 + TAP_SLOP_PX, 300);
+    expect(onTap).toHaveBeenCalledTimes(1);
+    expect(onPanStart).not.toHaveBeenCalled();
+    expect(camera.getState().worldX).toBe(CITY_CENTER_WORLD.x);
+
+    // 超过 8px 进入拖动，即便再拖回起点松手也不触发点选。
+    onTap.mockClear();
+    gesture.pointerDown(2, 200, 300);
+    gesture.pointerMove(2, 224, 300);
+    expect(onPanStart).toHaveBeenCalledTimes(1);
+    expect(camera.getState().worldX).toBeLessThan(CITY_CENTER_WORLD.x);
+    gesture.pointerMove(2, 200, 300);
+    gesture.pointerUp(2, 200, 300);
+    expect(onTap).not.toHaveBeenCalled();
+    expect(onPanEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it('正确标记左右与底部 16px 边缘防误触区 inEdgeGuardZone', () => {
+    const camera = new MapCamera(viewport);
+    const taps: boolean[] = [];
+    const pans: boolean[] = [];
+    const gesture = createMapGestureState(camera, {
+      viewport: () => viewport,
+      onTap: (e) => taps.push(e.inEdgeGuardZone),
+      onPanStart: (e) => pans.push(e.inEdgeGuardZone),
+    });
+
+    // 左边缘 <= 16px。
+    gesture.pointerDown(1, EDGE_GUARD_PX, 400);
+    gesture.pointerUp(1, EDGE_GUARD_PX, 400);
+    // 右边缘 >= width - 16px。
+    gesture.pointerDown(2, viewport.width - 4, 400);
+    gesture.pointerUp(2, viewport.width - 4, 400);
+    // 底边缘 >= height - 16px 拖动。
+    gesture.pointerDown(3, 180, viewport.height - 6);
+    gesture.pointerMove(3, 180, viewport.height - 30);
+    gesture.pointerUp(3, 180, viewport.height - 30);
+    // 屏幕中央非边缘区。
+    gesture.pointerDown(4, 180, 400);
+    gesture.pointerUp(4, 180, 400);
+
+    expect(taps).toEqual([true, true, false]);
+    expect(pans).toEqual([true]);
+  });
+
+  it('双指无缝切入围绕中点捏合缩放且退回单指重锚不跳变', () => {
+    const camera = new MapCamera(viewport);
+    camera.setInstant(CITY_CENTER_WORLD.x, CITY_CENTER_WORLD.y, ZOOM_TIERS.district);
+    const onTap = vi.fn();
+    const gesture = createMapGestureState(camera, {
+      viewport: () => viewport,
+      onTap,
+    });
+
+    // 第一指按下拖动少许，第二指落下：落下瞬间镜头不跳变。
+    gesture.pointerDown(1, 145, 422);
+    const beforeSecondDown = camera.getState();
+    gesture.pointerDown(2, 245, 422);
+    expect(camera.getState()).toEqual(beforeSecondDown);
+
+    // 围绕中点 (195, 422) 张开 2 倍（间距 100 -> 200）。
+    const midWorldBefore = camera.screenToWorld(195, 422);
+    gesture.pointerMove(1, 95, 422);
+    gesture.pointerMove(2, 295, 422);
+    const afterPinch = camera.getState();
+    expect(afterPinch.zoom).toBeCloseTo(ZOOM_TIERS.district * 2, 2);
+    const midWorldAfter = camera.screenToWorld(195, 422);
+    expect(midWorldAfter.x).toBeCloseTo(midWorldBefore.x, 1);
+    expect(midWorldAfter.y).toBeCloseTo(midWorldBefore.y, 1);
+
+    // 抬起第二指回退单指：瞬间不跳变，继续移动平滑平移且不误触发点选。
+    const beforeLift = camera.getState();
+    gesture.pointerUp(2, 295, 422);
+    expect(camera.getState().worldX).toBeCloseTo(beforeLift.worldX, 6);
+    expect(camera.getState().worldY).toBeCloseTo(beforeLift.worldY, 6);
+
+    gesture.pointerMove(1, 115, 422);
+    expect(camera.getState().worldX).toBeCloseTo(beforeLift.worldX - 20 / beforeLift.zoom, 3);
+    gesture.pointerUp(1, 115, 422);
+    expect(onTap).not.toHaveBeenCalled();
+  });
+
+  it('浮层打开时点浮层外仅关闭浮层不透传地图点选，拖动超过 8px 照常平移地图', () => {
+    const camera = new MapCamera(viewport);
+    let overlayOpen = true;
+    const onDismissOverlay = vi.fn(() => {
+      overlayOpen = false;
+    });
+    const onTap = vi.fn();
+    const gesture = createMapGestureState(camera, {
+      viewport: () => viewport,
+      isOverlayOpen: () => overlayOpen,
+      onDismissOverlay,
+      onTap,
+    });
+
+    // 浮层打开时拖动 > 8px：照常平移地图，既不关闭浮层也不触发地图点选。
+    const beforeX = camera.getState().worldX;
+    gesture.pointerDown(1, 200, 300);
+    gesture.pointerMove(1, 240, 300);
+    gesture.pointerUp(1, 240, 300);
+    expect(camera.getState().worldX).not.toBe(beforeX);
+    expect(onDismissOverlay).not.toHaveBeenCalled();
+    expect(onTap).not.toHaveBeenCalled();
+
+    // 浮层打开时点击浮层外：仅关闭浮层，不触发地图 onTap。
+    gesture.pointerDown(2, 200, 300);
+    gesture.pointerUp(2, 202, 301);
+    expect(onDismissOverlay).toHaveBeenCalledTimes(1);
+    expect(onTap).not.toHaveBeenCalled();
+
+    // 浮层已关闭后再次点击：正常触发地图 onTap。
+    gesture.pointerDown(3, 200, 300);
+    gesture.pointerUp(3, 201, 300);
+    expect(onTap).toHaveBeenCalledTimes(1);
+  });
+
+  it('鼠标滚轮围绕光标位置缩放，且 attachMapGestures 清理函数正确解绑', () => {
+    const camera = new MapCamera(viewport);
+    const wheelListeners: ((e: WheelZoomEvent) => void)[] = [];
+    const unsubscribe = vi.fn(() => {
+      wheelListeners.length = 0;
+    });
+    const hitTarget = new Container();
+
+    const detach = attachMapGestures(hitTarget, camera, {
+      viewport: () => viewport,
+      subscribeWheelZoom: (listener) => {
+        wheelListeners.push(listener);
+        return unsubscribe;
+      },
+    });
+
+    expect(hitTarget.eventMode).toBe('static');
+    expect(wheelListeners).toHaveLength(1);
+
+    const cursor = { x: 140, y: 280 };
+    const worldBefore = camera.screenToWorld(cursor.x, cursor.y);
+    const zoomBefore = camera.getState().zoom;
+    wheelListeners[0]?.({ x: cursor.x, y: cursor.y, deltaY: -200 });
+
+    expect(camera.getState().zoom).toBeGreaterThan(zoomBefore);
+    const worldAfter = camera.screenToWorld(cursor.x, cursor.y);
+    expect(worldAfter.x).toBeCloseTo(worldBefore.x, 3);
+    expect(worldAfter.y).toBeCloseTo(worldBefore.y, 3);
+
+    detach();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('pointerCancel 与 isInteractionDisabled 中途进入禁用态时中止进行中拖拽并回弹，不误触发点选', () => {
+    const camera = new MapCamera(viewport);
+    let disabled = false;
+    const onTap = vi.fn();
+    const onPanEnd = vi.fn();
+    const onDismissOverlay = vi.fn();
+    const gesture = createMapGestureState(camera, {
+      viewport: () => viewport,
+      isInteractionDisabled: () => disabled,
+      onTap,
+      onPanEnd,
+      onDismissOverlay,
+    });
+
+    // 1. 按下后收到 pointerCancel：清空活跃指针且不触发点选
+    gesture.pointerDown(1, 180, 300);
+    gesture.pointerCancel(1);
+    expect(gesture.getDebugSnapshot().activePointerCount).toBe(0);
+    expect(onTap).not.toHaveBeenCalled();
+
+    // 2. 拖拽进行中进入禁用态（如弹整屏或 N2 强提示）：move/up 立即 reset 并调用 releaseDrag
+    const releaseSpy = vi.spyOn(camera, 'releaseDrag');
+    gesture.pointerDown(2, 180, 300);
+    gesture.pointerMove(2, 220, 300);
+    expect(gesture.getDebugSnapshot().hasDragged).toBe(true);
+
+    disabled = true;
+    gesture.pointerMove(2, 260, 300);
+    expect(gesture.getDebugSnapshot().activePointerCount).toBe(0);
+    expect(gesture.getDebugSnapshot().hasDragged).toBe(false);
+    expect(releaseSpy).toHaveBeenCalled();
+    expect(onPanEnd).toHaveBeenCalledTimes(1);
+
+    // 3. 禁用态下按压未拖动时的 pointerUp 也不触发点选
+    disabled = false;
+    gesture.pointerDown(3, 180, 300);
+    disabled = true;
+    gesture.pointerUp(3, 180, 300);
+    expect(gesture.getDebugSnapshot().activePointerCount).toBe(0);
+    expect(onTap).not.toHaveBeenCalled();
+
+    // 4. cancelAll 在拖拽中正确中止并清理全部指针
+    disabled = false;
+    gesture.pointerDown(4, 150, 300);
+    gesture.pointerDown(5, 250, 300);
+    gesture.cancelAll();
+    expect(gesture.getDebugSnapshot().activePointerCount).toBe(0);
+    expect(gesture.getDebugSnapshot().hasDragged).toBe(false);
+  });
+});

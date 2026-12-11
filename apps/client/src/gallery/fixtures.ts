@@ -1,5 +1,6 @@
 import type {
   ActiveCityBootstrap,
+  NeighborTrunkLine,
   RecentOfferSummary,
   RegionMiniCell,
   RegionMiniMap,
@@ -7,16 +8,19 @@ import type {
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
+import { downsampleTerrain4x, type NeighborMapEntry } from '../game/neighbor-loader';
 import {
   buildNamingState,
   type CityScreenState,
+  computeXpForNextLevel,
   makeLoadingState,
   type PreviewScreenState,
   type StartFlowState,
 } from '../game/start-flow';
+import { tileToWorld } from '../render/map-camera';
 import { summarizeTerrain } from '../render/terrain-raster';
 
-export type GalleryScreenId =
+export type StateGalleryScreenId =
   | 'L1'
   | 'L1-offline'
   | 'L2'
@@ -27,14 +31,20 @@ export type GalleryScreenId =
   | 'A2-error'
   | 'N1'
   | 'city'
+  | 'G4'
   | 'n2-optional'
   | 'n2-required'
   | 'n3-maintenance'
   | 'city-sync-pending';
 
+export type ComponentGalleryScreenId = 'S1' | 'S4';
+
+export type GalleryScreenId = StateGalleryScreenId | ComponentGalleryScreenId;
+
 export const GALLERY_FIXED_TIME = Date.UTC(2026, 10, 1, 4, 0, 0);
 
 const DAY_MS = 86_400_000;
+const GALLERY_CLOCK_14_00_OFFSET_MS = 14 * 60 * 1_000;
 const OPENING_MONEY_FEN = BALANCE_CONFIG_V1.money.startingMoney;
 
 function buildSampleMiniCell(
@@ -180,11 +190,8 @@ function buildPreviewFixture(terrain: TerrainData, variant: 'A1' | 'A1b'): Previ
   };
 }
 
-function buildCityFixture(
-  terrain: TerrainData,
-  overrides?: Partial<CityScreenState>,
-): CityScreenState {
-  const city: ActiveCityBootstrap = {
+function buildSampleCityBootstrap(terrain: TerrainData): ActiveCityBootstrap {
+  return {
     cityId: 'city-demo-1',
     slotId: 'c_1_1_1',
     regionId: 'c_1_1',
@@ -211,14 +218,21 @@ function buildCityFixture(
     ],
     protectedUntil: GALLERY_FIXED_TIME + BALANCE_CONFIG_V1.time.newCityProtectionDays * DAY_MS,
     createdAt: GALLERY_FIXED_TIME,
-    clockOrigin: GALLERY_FIXED_TIME,
+    clockOrigin: GALLERY_FIXED_TIME - GALLERY_CLOCK_14_00_OFFSET_MS,
     syncSeq: 0,
     terrainFileId: 'memory://terrain/c1/v1/c_1_1_1.bin.gz',
     terrainCacheKey: 'c_1_1_1:v1',
     terrainVersion: terrain.header.terrainVersion,
-    slotX: 1,
-    slotY: 1,
+    slotX: 0,
+    slotY: 0,
   };
+}
+
+function buildCityFixture(
+  terrain: TerrainData,
+  overrides?: Partial<CityScreenState>,
+): CityScreenState {
+  const city = buildSampleCityBootstrap(terrain);
 
   return {
     screen: 'city',
@@ -236,12 +250,100 @@ function buildCityFixture(
     isSyncing: false,
     serverTimeOffsetMs: 0,
     protectionDaysLeft: BALANCE_CONFIG_V1.time.newCityProtectionDays,
+    population: 0,
+    satisfactionTier: 'normal',
+    xpForNextLevel: computeXpForNextLevel(city.level),
+    netIncomeNegative: false,
+    pendingMailCount: 0,
+    hasNewBuildCards: true,
+    neighbors: [],
+    neighborsStatus: 'idle',
+    clockNowMs: GALLERY_FIXED_TIME,
     updateOverlay: 'none',
     ...overrides,
   };
 }
 
-const GALLERY_BUILDERS: Record<GalleryScreenId, (terrain: TerrainData) => StartFlowState> = {
+const G4_NEIGHBOR_TRUNK_LINES: readonly NeighborTrunkLine[] = [
+  {
+    kind: 'highway',
+    points: [
+      { x: 0, y: 74 },
+      { x: 184, y: 74 },
+    ],
+  },
+  {
+    kind: 'highway',
+    points: [
+      { x: 64, y: 12 },
+      { x: 64, y: 244 },
+    ],
+  },
+  {
+    kind: 'rail',
+    points: [
+      { x: 112, y: 150 },
+      { x: 174, y: 164 },
+      { x: 132, y: 206 },
+    ],
+  },
+];
+
+function buildNeighborShowcaseFixture(
+  terrain: TerrainData,
+  neighborTerrain?: TerrainData,
+): CityScreenState {
+  const level = 4;
+  const xpForNextLevel = computeXpForNextLevel(level);
+  const city: ActiveCityBootstrap = {
+    ...buildSampleCityBootstrap(terrain),
+    level,
+    xp: xpForNextLevel,
+    protectedUntil: 0,
+  };
+  const eastNeighbor: NeighborMapEntry = {
+    edge: 'E',
+    slotId: 'c_1_1_2',
+    slotX: 1,
+    slotY: 0,
+    status: 'occupied',
+    city: {
+      cityId: 'city-neighbor-beiling',
+      name: '北岭',
+      level: 8,
+      avatarId: 1,
+      protectedUntil: 0,
+      trunkLines: [...G4_NEIGHBOR_TRUNK_LINES],
+    },
+    terrain: downsampleTerrain4x(neighborTerrain ?? terrain),
+    terrainStatus: 'ready',
+  };
+  const cameraCenter = tileToWorld(346, 98, 0);
+
+  return buildCityFixture(terrain, {
+    city,
+    money: 4_820_300,
+    displayMoney: 4_820_300,
+    protectionDaysLeft: 0,
+    population: 8_450,
+    satisfactionTier: 'good',
+    xpForNextLevel,
+    pendingMailCount: 3,
+    hasNewBuildCards: true,
+    neighbors: [eastNeighbor],
+    neighborsStatus: 'ready',
+    initialCamera: {
+      worldX: cameraCenter.x,
+      worldY: cameraCenter.y,
+      zoom: 0.18,
+    },
+  });
+}
+
+const GALLERY_BUILDERS: Record<
+  StateGalleryScreenId,
+  (terrain: TerrainData, neighborTerrain?: TerrainData) => StartFlowState
+> = {
   L1: () => makeLoadingState('restoring', 68, '正在恢复你的城市'),
   'L1-offline': () =>
     makeLoadingState('offline_no_save', 0, '连不上服务器，需要联网才能生成城市', '重试'),
@@ -278,6 +380,7 @@ const GALLERY_BUILDERS: Record<GalleryScreenId, (terrain: TerrainData) => StartF
     errorText: null,
   }),
   city: (terrain) => buildCityFixture(terrain),
+  G4: (terrain, neighborTerrain) => buildNeighborShowcaseFixture(terrain, neighborTerrain),
   'n2-optional': (terrain) =>
     buildCityFixture(terrain, {
       updateOverlay: 'optional',
@@ -307,7 +410,11 @@ const GALLERY_BUILDERS: Record<GalleryScreenId, (terrain: TerrainData) => StartF
     }),
 };
 
-/** 按 screen 参数生成确定性效果页状态，覆盖全部效果图、1 级空城与 N2/N3 同步状态。 */
-export function buildGalleryState(screen: GalleryScreenId, terrain: TerrainData): StartFlowState {
-  return GALLERY_BUILDERS[screen](terrain);
+/** 按 screen 参数生成确定性效果页状态，覆盖全部效果图、1 级空城、G4 邻居画面与 N2/N3 同步状态。 */
+export function buildGalleryState(
+  screen: StateGalleryScreenId,
+  terrain: TerrainData,
+  neighborTerrain?: TerrainData,
+): StartFlowState {
+  return GALLERY_BUILDERS[screen](terrain, neighborTerrain);
 }

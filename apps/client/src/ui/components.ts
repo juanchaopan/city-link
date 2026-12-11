@@ -1,4 +1,3 @@
-import { CURRENCY_SUBUNIT_PER_YUAN } from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics } from 'pixi.js';
 import type { UiLayoutMetrics } from './screens/types';
@@ -89,10 +88,13 @@ export interface TerrainOverlayCardOptions {
   readonly onRetry: () => void;
 }
 
-/** 计算顶部导航安全起始 Y，避开状态栏与微信胶囊顶部。 */
+/** 计算顶部导航安全起始 Y，同时避开状态栏安全区（含灵动岛）与微信胶囊顶部。 */
 export function resolveTopBarY(metrics: UiLayoutMetrics): number {
-  const base = metrics.capsuleTop > 0 ? metrics.capsuleTop : metrics.top;
-  return Math.max(space.s, base + 4);
+  const safeTop = metrics.safeAreaTop ?? 0;
+  if (metrics.capsuleTop > 0) {
+    return Math.max(space.s, metrics.capsuleTop + 4, safeTop + 4);
+  }
+  return Math.max(space.s, metrics.top + 4, safeTop + 4);
 }
 
 /** 绘制深青渐变质感整屏背景。 */
@@ -537,12 +539,4 @@ export function formatCountdownMmSs(totalSeconds: number): string {
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-}
-
-/** 将整数分金额格式化为带千分位的元字符串（例如 3500000 -> ¥35,000）。 */
-export function formatMoneyYuan(fen: number): string {
-  const yuan = Math.trunc(fen / CURRENCY_SUBUNIT_PER_YUAN);
-  const abs = Math.abs(yuan);
-  const formatted = String(abs).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-  return yuan < 0 ? `-¥${formatted}` : `¥${formatted}`;
 }

@@ -100,18 +100,33 @@ const WATER_RIVER_PLAIN = packRgb(86, 162, 208);
 const WATER_LAKE_COLOR = packRgb(60, 144, 196);
 const WATER_SEA_COLOR = packRgb(42, 116, 168);
 const SLOPE_EARTH_SUN = packRgb(176, 164, 132);
-const SLOPE_EARTH_SHADE = packRgb(132, 120, 94);
-const SLAB_SW_COLOR = packRgb(148, 136, 108);
-const SLAB_SE_COLOR = packRgb(112, 102, 82);
+export const SLOPE_EARTH_SHADE = packRgb(132, 120, 94);
+export const SLAB_SW_COLOR = packRgb(148, 136, 108);
+export const SLAB_SE_COLOR = packRgb(112, 102, 82);
+
+/** 单格顶点高度与坡度方向采样结果（供复用对象原地写入，避免热循环分配）。 */
+export interface TileElevationSample {
+  readonly climate: Climate;
+  avgH: number;
+  slopeMode: number;
+}
+
+/** 2:1 等距菱形写入目标上下文。 */
+export interface DiamondPixelTarget {
+  readonly pixels: Uint8Array;
+  readonly strideWidth: number;
+  readonly clipX0: number;
+  readonly clipY0: number;
+  readonly clipX1: number;
+  readonly clipY1: number;
+}
 
 type FillRectFn = (x: number, y: number, w: number, h: number, rgb: number) => void;
 
-interface RasterLoopContext {
+interface RasterLoopContext extends TileElevationSample {
   readonly heights: Uint8Array;
   readonly surface: Uint8Array;
   readonly navigableBits: Uint8Array;
-  readonly grassPalette: readonly number[];
-  readonly forestColor: number;
   readonly metrics: IsoDiamondMetrics;
   readonly mapSize: number;
   readonly lastTile: number;
@@ -121,8 +136,6 @@ interface RasterLoopContext {
   readonly halfStampW: number;
   readonly cliffH: number;
   readonly fillRect: FillRectFn;
-  avgH: number;
-  slopeMode: number;
 }
 
 /** 经由 render 层转发地形解码，遵守客户端仅 game/render 可运行时引用 codec 的分层规则。 */
@@ -202,7 +215,7 @@ function blendRgb(base: number, tint: number, ratio: number): number {
   return (r << 16) | (g << 8) | b;
 }
 
-function adjustBrightness(rgb: number, delta: number): number {
+export function adjustBrightness(rgb: number, delta: number): number {
   const r = clampByte(((rgb >> 16) & 0xff) + delta);
   const g = clampByte(((rgb >> 8) & 0xff) + delta);
   const b = clampByte((rgb & 0xff) + delta);
@@ -213,20 +226,27 @@ function readHeight(heights: Uint8Array, index: number): number {
   return heights[index] ?? 0;
 }
 
-function updateTileSample(ctx: RasterLoopContext, tx: number, ty: number): void {
-  const row0 = ty * ctx.vertexStride + tx;
-  const row1 = row0 + ctx.vertexStride;
-  const h00 = readHeight(ctx.heights, row0);
-  const h10 = readHeight(ctx.heights, row0 + 1);
-  const h01 = readHeight(ctx.heights, row1);
-  const h11 = readHeight(ctx.heights, row1 + 1);
-  ctx.avgH = (h00 + h10 + h01 + h11) / 4;
+/** 采样单个地块的平均高程与坡度光照方向（原地写入 out，热循环零分配）。 */
+export function sampleTileElevation(
+  heights: Uint8Array,
+  vertexStride: number,
+  tx: number,
+  ty: number,
+  out: TileElevationSample,
+): void {
+  const row0 = ty * vertexStride + tx;
+  const row1 = row0 + vertexStride;
+  const h00 = readHeight(heights, row0);
+  const h10 = readHeight(heights, row0 + 1);
+  const h01 = readHeight(heights, row1);
+  const h11 = readHeight(heights, row1 + 1);
+  out.avgH = (h00 + h10 + h01 + h11) / 4;
   if (h00 === h10 && h00 === h01 && h00 === h11) {
-    ctx.slopeMode = 0;
+    out.slopeMode = 0;
     return;
   }
   const slopeShade = h10 - h00 + (h11 - h01) + (h01 - h00 + (h11 - h10));
-  ctx.slopeMode = slopeShade >= 0 ? 1 : -1;
+  out.slopeMode = slopeShade >= 0 ? 1 : -1;
 }
 
 function resolveWaterColor(water: number, navigable: boolean, tx: number, ty: number): number {
@@ -244,23 +264,24 @@ function resolveWaterColor(water: number, navigable: boolean, tx: number, ty: nu
 }
 
 function resolveLandColor(
-  ctx: RasterLoopContext,
+  elevation: TileElevationSample,
   surfaceByte: number,
   tx: number,
   ty: number,
 ): number {
+  const climate = elevation.climate;
   if (isSurfaceForest(surfaceByte)) {
     const canopyDelta = (((tx * 31 + ty * 17) & 3) - 1) * 9;
-    return adjustBrightness(ctx.forestColor, canopyDelta + Math.round(ctx.avgH * 3));
+    return adjustBrightness(CLIMATE_FOREST[climate], canopyDelta + Math.round(elevation.avgH * 3));
   }
 
-  const palette = ctx.grassPalette;
-  const levelIdx = Math.max(0, Math.min(palette.length - 1, Math.round(ctx.avgH)));
+  const palette = CLIMATE_GRASS[climate];
+  const levelIdx = Math.max(0, Math.min(palette.length - 1, Math.round(elevation.avgH)));
   let color = palette[levelIdx] ?? palette[0] ?? FALLBACK_GRASS_COLOR;
   color = adjustBrightness(color, ((tx ^ ty) & 1) === 0 ? 3 : -2);
 
-  if (ctx.slopeMode !== 0) {
-    const earth = ctx.slopeMode > 0 ? SLOPE_EARTH_SUN : SLOPE_EARTH_SHADE;
+  if (elevation.slopeMode !== 0) {
+    const earth = elevation.slopeMode > 0 ? SLOPE_EARTH_SUN : SLOPE_EARTH_SHADE;
     color = blendRgb(color, earth, 0.48);
   }
 
@@ -272,26 +293,93 @@ function resolveLandColor(
   return color;
 }
 
-function createRectFiller(pixels: Uint8Array, width: number, height: number): FillRectFn {
-  return (x, y, w, h, rgb) => {
-    const x0 = x < 0 ? 0 : x;
-    const y0 = y < 0 ? 0 : y;
-    const x1 = x + w > width ? width : x + w;
-    const y1 = y + h > height ? height : y + h;
-    if (x0 >= x1 || y0 >= y1) return;
+/** 按气候、地表编码、通航标记与高程样本计算单格地形 RGB 颜色（零临时对象分配）。 */
+export function resolveTerrainTileColor(
+  elevation: TileElevationSample,
+  surfaceByte: number,
+  navigable: boolean,
+  tx: number,
+  ty: number,
+): number {
+  const water = decodeSurfaceWater(surfaceByte);
+  if (water !== WATER_NONE) {
+    return resolveWaterColor(water, navigable, tx, ty);
+  }
+  return resolveLandColor(elevation, surfaceByte, tx, ty);
+}
 
-    const r = (rgb >> 16) & 0xff;
-    const g = (rgb >> 8) & 0xff;
-    const b = rgb & 0xff;
-    for (let py = y0; py < y1; py += 1) {
-      let idx = (py * width + x0) * 4;
-      for (let px = x0; px < x1; px += 1) {
-        pixels[idx] = r;
-        pixels[idx + 1] = g;
-        pixels[idx + 2] = b;
-        pixels[idx + 3] = 255;
-        idx += 4;
-      }
+/** 向 RGBA 缓冲写入一条裁剪后的水平不透明像素线段。 */
+export function fillPixelSpan(
+  target: DiamondPixelTarget,
+  y: number,
+  x0: number,
+  x1: number,
+  rgb: number,
+): void {
+  if (y < target.clipY0 || y >= target.clipY1) return;
+  const cx0 = x0 < target.clipX0 ? target.clipX0 : x0;
+  const cx1 = x1 > target.clipX1 ? target.clipX1 : x1;
+  if (cx0 >= cx1) return;
+
+  const r = (rgb >> 16) & 0xff;
+  const g = (rgb >> 8) & 0xff;
+  const b = rgb & 0xff;
+  const pixels = target.pixels;
+  let idx = (y * target.strideWidth + cx0) * 4;
+  for (let px = cx0; px < cx1; px += 1) {
+    pixels[idx] = r;
+    pixels[idx + 1] = g;
+    pixels[idx + 2] = b;
+    pixels[idx + 3] = 255;
+    idx += 4;
+  }
+}
+
+/**
+ * 在 RGBA 缓冲中无裂缝光栅化单个 2:1 等距菱形。
+ * tileH 必须为正偶数（如 4 或 16），对应菱形宽 2*tileH。
+ */
+export function fillIsoDiamond(
+  target: DiamondPixelTarget,
+  topX: number,
+  topY: number,
+  tileH: number,
+  rgb: number,
+): void {
+  const halfH = tileH >> 1;
+  for (let ry = 0; ry < tileH; ry += 1) {
+    const halfSpan = (ry < halfH ? ry + 1 : tileH - ry) * 2;
+    fillPixelSpan(target, topY + ry, topX - halfSpan, topX + halfSpan, rgb);
+  }
+}
+
+/** 绘制等距菱形下半边（用于垂直立面与边界底板叠层）。 */
+export function fillIsoLowerHalf(
+  target: DiamondPixelTarget,
+  topX: number,
+  topY: number,
+  tileH: number,
+  rgb: number,
+): void {
+  const halfH = tileH >> 1;
+  for (let ry = halfH; ry < tileH; ry += 1) {
+    const halfSpan = (tileH - ry) * 2;
+    fillPixelSpan(target, topY + ry, topX - halfSpan, topX + halfSpan, rgb);
+  }
+}
+
+function createRectFiller(pixels: Uint8Array, width: number, height: number): FillRectFn {
+  const target: DiamondPixelTarget = {
+    pixels,
+    strideWidth: width,
+    clipX0: 0,
+    clipY0: 0,
+    clipX1: width,
+    clipY1: height,
+  };
+  return (x, y, w, h, rgb) => {
+    for (let py = y; py < y + h; py += 1) {
+      fillPixelSpan(target, py, x, x + w, rgb);
     }
   };
 }
@@ -299,13 +387,15 @@ function createRectFiller(pixels: Uint8Array, width: number, height: number): Fi
 function rasterizeTile(ctx: RasterLoopContext, tx: number, ty: number): void {
   const { metrics, mapSize, stampW, stampH, fillRect } = ctx;
   const surfaceByte = ctx.surface[ty * mapSize + tx] ?? 0;
-  const water = decodeSurfaceWater(surfaceByte);
-  updateTileSample(ctx, tx, ty);
+  sampleTileElevation(ctx.heights, ctx.vertexStride, tx, ty, ctx);
 
-  const rgb =
-    water !== WATER_NONE
-      ? resolveWaterColor(water, isNavigableTile(ctx.navigableBits, mapSize, tx, ty), tx, ty)
-      : resolveLandColor(ctx, surfaceByte, tx, ty);
+  const rgb = resolveTerrainTileColor(
+    ctx,
+    surfaceByte,
+    isNavigableTile(ctx.navigableBits, mapSize, tx, ty),
+    tx,
+    ty,
+  );
 
   const u = (tx + 0.5) / mapSize;
   const v = (ty + 0.5) / mapSize;
@@ -343,8 +433,7 @@ export function rasterizeTerrain(
     heights: terrain.heights,
     surface: terrain.surface,
     navigableBits: terrain.navigableBits,
-    grassPalette: CLIMATE_GRASS[terrain.header.climate],
-    forestColor: CLIMATE_FOREST[terrain.header.climate],
+    climate: terrain.header.climate,
     metrics,
     mapSize,
     lastTile: mapSize - 1,

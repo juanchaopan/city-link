@@ -1,6 +1,8 @@
 import {
   type CityCreateResult,
   cityCreateResultSchema,
+  type CityNeighborsResult,
+  cityNeighborsResultSchema,
   type CitySyncRequest,
   type CitySyncResult,
   citySyncResultSchema,
@@ -77,6 +79,7 @@ export interface GameClient {
   previewSlot(): Promise<SlotPreviewResult>;
   selectSlot(slotId: string): Promise<SlotSelectResult>;
   createCity(slotId: string, name: string): Promise<CityCreateResult>;
+  getCityNeighbors(cityId: string): Promise<CityNeighborsResult>;
   resumeSession(params: ResumeSessionParams): Promise<SessionResumeResult>;
   syncCity(input: SyncCityInput): Promise<CitySyncResult>;
   listCredits(input: ListCreditsInput): Promise<CreditListResult>;
@@ -208,6 +211,11 @@ export function createGameClient(options: GameClientOptions): GameClient {
       call(
         { action: 'city.create', protocolVersion: PROTOCOL_VERSION, slotId, name },
         cityCreateResultSchema,
+      ),
+    getCityNeighbors: (cityId) =>
+      call(
+        { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId },
+        cityNeighborsResultSchema,
       ),
     resumeSession: (params) => call(buildResumeRequest(params), sessionResumeResultSchema),
     syncCity: (input) =>

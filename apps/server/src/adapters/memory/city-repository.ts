@@ -5,6 +5,7 @@ import type {
   CancelBorderConstructionTxResult,
   CityDoc,
   CityRepository,
+  CitySnapshotDoc,
   CitySummaryDoc,
   CreateCityTxInput,
   CreateCityTxResult,
@@ -381,6 +382,37 @@ function listBorderPairsByCityInMemory(db: MemoryDatabase, cityId: string) {
     .map(cloneRecord);
 }
 
+function upsertCitySnapshotIfNewerInMemory(
+  db: MemoryDatabase,
+  snapshot: CitySnapshotDoc,
+  expectedSyncSeq?: number,
+): 'written' | 'skipped' | 'stale' {
+  if (expectedSyncSeq !== undefined) {
+    const city = db.cities.get(snapshot.city_id);
+    if (city?.status !== 'active' || city.sync_seq !== expectedSyncSeq) {
+      return 'stale';
+    }
+  }
+  const existing = db.citySnapshots.get(snapshot.id);
+  if (existing && existing.sync_seq >= snapshot.sync_seq) {
+    return 'skipped';
+  }
+  db.citySnapshots.set(snapshot.id, cloneRecord(snapshot));
+  return 'written';
+}
+
+function listCitySnapshotsByIdsInMemory(
+  db: MemoryDatabase,
+  cityIds: readonly string[],
+): CitySnapshotDoc[] {
+  if (cityIds.length === 0) return [];
+  const uniqueIds = Array.from(new Set(cityIds));
+  return uniqueIds
+    .map((id) => db.citySnapshots.get(id))
+    .filter((s): s is CitySnapshotDoc => s !== undefined)
+    .map(cloneRecord);
+}
+
 /** 内存版 city 仓储：完整支持开新城事务、盖章同步、边界接口原子事务与城市结束。 */
 export function createMemoryCityRepository(
   db: MemoryDatabase = createMemoryDatabase(),
@@ -407,10 +439,10 @@ export function createMemoryCityRepository(
       Promise.resolve(backfillBorderInMemory(db, pairId, slotId, cityId)),
     deliverMoveInMailIdempotent: (mail, neighborCityId) =>
       Promise.resolve(deliverMailInMemory(db, mail, neighborCityId)),
-    upsertCitySnapshot: (snapshot) => {
-      db.citySnapshots.set(snapshot.id, cloneRecord(snapshot));
-      return Promise.resolve();
-    },
+    upsertCitySnapshotIfNewer: (snapshot, expectedSyncSeq) =>
+      Promise.resolve(upsertCitySnapshotIfNewerInMemory(db, snapshot, expectedSyncSeq)),
+    findCitySnapshotsByIds: (cityIds) =>
+      Promise.resolve(listCitySnapshotsByIdsInMemory(db, cityIds)),
     stampCitySync: (input) => Promise.resolve(stampCityInMemory(db, input)),
     markLastBatchPostCommitDone: (cityId, expectedSyncSeq) =>
       Promise.resolve(markPostCommitDoneInMemory(db, cityId, expectedSyncSeq)),

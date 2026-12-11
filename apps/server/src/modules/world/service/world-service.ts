@@ -1,5 +1,6 @@
 import {
   REQUIRED_PRIVACY_VERSION,
+  type EdgeDirection,
   type SlotPreviewResult,
   type SlotSelectResult,
 } from '@city-link/protocol';
@@ -47,6 +48,11 @@ export interface SlotContext {
   country: CountryDoc;
 }
 
+export interface RegionNeighborSlot {
+  edge: EdgeDirection;
+  slot: SlotDoc;
+}
+
 export interface OpenRegionBatchResult {
   completed: boolean;
   generatedCount: number;
@@ -90,6 +96,7 @@ export interface WorldService {
   onCityCreated(input: OnCityCreatedInput): Promise<OnCityCreatedResult>;
   getSlotContext(slotId: string): Promise<SlotContext | null>;
   getAdjacentSlots(slotId: string): Promise<SlotDoc[]>;
+  getRegionNeighborSlots(slotId: string): Promise<RegionNeighborSlot[]>;
 }
 
 interface PreviewSelection {
@@ -420,6 +427,45 @@ async function loadSlotContext(
   return { slot, region, country };
 }
 
+function collectRegionNeighborCoords(
+  slot: SlotDoc,
+): { edge: EdgeDirection; gx: number; gy: number }[] {
+  const candidates: { edge: EdgeDirection; gx: number; gy: number }[] = [];
+  for (const edge of DIRS) {
+    const nx = slot.x + DX[edge];
+    const ny = slot.y + DY[edge];
+    if (nx < 0 || nx > 3 || ny < 0 || ny > 3) continue;
+    candidates.push({ edge, gx: slot.gx + DX[edge], gy: slot.gy + DY[edge] });
+  }
+  return candidates;
+}
+
+async function loadRegionNeighborSlots(
+  repository: WorldRepository,
+  slotId: string,
+): Promise<RegionNeighborSlot[]> {
+  const slot = await repository.findSlotById(slotId);
+  if (!slot) return [];
+  const candidates = collectRegionNeighborCoords(slot);
+  if (candidates.length === 0) return [];
+  const slots = await repository.findSlotsByCountryCoords(
+    slot.country_id,
+    candidates.map(({ gx, gy }) => ({ gx, gy })),
+  );
+  const byCoord = new Map<string, SlotDoc>();
+  for (const neighbor of slots) {
+    if (neighbor.region_id === slot.region_id) {
+      byCoord.set(`${String(neighbor.gx)},${String(neighbor.gy)}`, neighbor);
+    }
+  }
+  const ordered: RegionNeighborSlot[] = [];
+  for (const candidate of candidates) {
+    const found = byCoord.get(`${String(candidate.gx)},${String(candidate.gy)}`);
+    if (found) ordered.push({ edge: candidate.edge, slot: found });
+  }
+  return ordered;
+}
+
 /** 世界模块服务：国家与地区冷启动、位置分配与留位、边界旧线头预览、分段开地区与预生成。 */
 export function createWorldService({
   repository,
@@ -468,5 +514,7 @@ export function createWorldService({
       const coords = DIRS.map((dir) => ({ gx: slot.gx + DX[dir], gy: slot.gy + DY[dir] }));
       return repository.findSlotsByCountryCoords(slot.country_id, coords);
     },
+
+    getRegionNeighborSlots: (slotId) => loadRegionNeighborSlots(repository, slotId),
   };
 }

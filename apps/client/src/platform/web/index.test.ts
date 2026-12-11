@@ -7,6 +7,7 @@ import {
 import { createMemoryServer } from '@city-link/server/memory';
 import { CONFIG_VERSION, createInitialCitySave, encodeCitySave } from '@city-link/sim';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { EDGE_GUARD_PX, isInEdgeGuardZone } from '../types';
 import { createWebPlatform } from './index';
 
 interface FakeElement {
@@ -437,5 +438,168 @@ describe('网页平台适配', () => {
     );
     expect(syncRes.ok).toBe(true);
     expect(server.database.cities.get(cityId)?.save_file).toBe(`saves/${cityId}/full.ctsv.gz`);
+  });
+
+  it('onWheelZoom 以 passive=false 监听画布滚轮事件、阻止默认滚动并换算画布逻辑坐标', () => {
+    const root = globalThis as unknown as Record<string, unknown>;
+    root.window = {
+      innerWidth: 390,
+      innerHeight: 844,
+      devicePixelRatio: 2,
+      localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    };
+    root.document = {
+      body: makeFakeElement('body'),
+      createElement: makeFakeElement,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    let registeredHandler: ((e: WheelEvent) => void) | null = null;
+    let registeredOptions: AddEventListenerOptions | undefined;
+    const removeEventListener = vi.fn((type: string, fn: (e: WheelEvent) => void) => {
+      if (type === 'wheel' && registeredHandler === fn) registeredHandler = null;
+    });
+
+    const canvas = {
+      style: {},
+      getBoundingClientRect: () => ({ left: 20, top: 40 }),
+      addEventListener: (
+        type: string,
+        fn: (e: WheelEvent) => void,
+        options?: AddEventListenerOptions,
+      ) => {
+        if (type === 'wheel') {
+          registeredHandler = fn;
+          registeredOptions = options;
+        }
+      },
+      removeEventListener,
+    } as unknown as HTMLCanvasElement;
+
+    const platform = createWebPlatform(canvas, vi.fn());
+    const received: { x: number; y: number; deltaY: number }[] = [];
+    const unsub = platform.onWheelZoom((ev) => {
+      received.push(ev);
+    });
+
+    expect(registeredOptions).toEqual({ passive: false });
+    expect(registeredHandler).not.toBeNull();
+
+    const preventDefault = vi.fn();
+    (registeredHandler as ((e: WheelEvent) => void) | null)?.({
+      clientX: 170,
+      clientY: 290,
+      deltaY: -120,
+      preventDefault,
+    } as unknown as WheelEvent);
+
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(received).toEqual([{ x: 150, y: 250, deltaY: -120 }]);
+
+    unsub();
+    expect(removeEventListener).toHaveBeenCalledTimes(1);
+    expect(registeredHandler).toBeNull();
+
+    // 画布缺少 addEventListener 时降级返回空注销函数。
+    const minimalPlatform = createWebPlatform(
+      { style: {} } as unknown as HTMLCanvasElement,
+      vi.fn(),
+    );
+    expect(() => {
+      minimalPlatform.onWheelZoom(vi.fn())();
+    }).not.toThrow();
+  });
+
+  it('isInEdgeGuardZone 准确判定左/右/底 16px 边缘防误触区边界', () => {
+    expect(EDGE_GUARD_PX).toBe(16);
+    const vp = { width: 390, height: 844 };
+
+    // 左边缘 <= 16
+    expect(isInEdgeGuardZone(0, 400, vp)).toBe(true);
+    expect(isInEdgeGuardZone(16, 400, vp)).toBe(true);
+    expect(isInEdgeGuardZone(17, 400, vp)).toBe(false);
+
+    // 右边缘 >= width - 16
+    expect(isInEdgeGuardZone(373, 400, vp)).toBe(false);
+    expect(isInEdgeGuardZone(374, 400, vp)).toBe(true);
+    expect(isInEdgeGuardZone(390, 400, vp)).toBe(true);
+
+    // 底边缘 >= height - 16
+    expect(isInEdgeGuardZone(200, 827, vp)).toBe(false);
+    expect(isInEdgeGuardZone(200, 828, vp)).toBe(true);
+    expect(isInEdgeGuardZone(200, 844, vp)).toBe(true);
+
+    // 顶部与中央安全区不在边缘防误触区
+    expect(isInEdgeGuardZone(200, 0, vp)).toBe(false);
+    expect(isInEdgeGuardZone(200, 16, vp)).toBe(false);
+  });
+
+  it('onPointerCancel 监听 pointercancel 与 touchcancel、去重冒泡事件并正确注销', () => {
+    const winHandlers = new Map<string, Set<(ev: unknown) => void>>();
+    const canvasHandlers = new Map<string, Set<(ev: unknown) => void>>();
+    const bindMap = (map: Map<string, Set<(ev: unknown) => void>>) => ({
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        const set = map.get(type) ?? new Set();
+        set.add(fn);
+        map.set(type, set);
+      },
+      removeEventListener: (type: string, fn: (ev: unknown) => void) => {
+        map.get(type)?.delete(fn);
+      },
+    });
+    const emitTo = (map: Map<string, Set<(ev: unknown) => void>>, type: string, ev: unknown) => {
+      for (const fn of map.get(type) ?? []) {
+        fn(ev);
+      }
+    };
+
+    const root = globalThis as unknown as Record<string, unknown>;
+    root.window = {
+      innerWidth: 390,
+      innerHeight: 844,
+      devicePixelRatio: 2,
+      localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      ...bindMap(winHandlers),
+    };
+    root.document = {
+      body: makeFakeElement('body'),
+      createElement: makeFakeElement,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    const canvas = {
+      style: {},
+      ...bindMap(canvasHandlers),
+    } as unknown as HTMLCanvasElement;
+
+    const platform = createWebPlatform(canvas, vi.fn());
+    expect(platform.safeInsets().safeAreaTop).toBe(0);
+
+    const received: (number | null)[] = [];
+    const unsub = platform.onPointerCancel((id) => {
+      received.push(id);
+    });
+
+    // 同一 pointercancel 事件先经 canvas 再冒泡到 window，仅回调一次
+    const pointerEvt = { pointerId: 11 };
+    emitTo(canvasHandlers, 'pointercancel', pointerEvt);
+    emitTo(winHandlers, 'pointercancel', pointerEvt);
+
+    // touchcancel 逐个派发 changedTouches 的 identifier
+    const touchEvt = { changedTouches: [{ identifier: 3 }, { identifier: 4 }] };
+    emitTo(winHandlers, 'touchcancel', touchEvt);
+
+    expect(received).toEqual([11, 3, 4]);
+
+    unsub();
+    expect(
+      [
+        winHandlers.get('pointercancel'),
+        canvasHandlers.get('pointercancel'),
+        winHandlers.get('touchcancel'),
+        canvasHandlers.get('touchcancel'),
+      ].every((set) => (set?.size ?? 0) === 0),
+    ).toBe(true);
   });
 });
