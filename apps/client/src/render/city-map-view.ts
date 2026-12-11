@@ -79,6 +79,7 @@ export interface CityMapView {
     snapshot: ReadonlyRoadRenderSnapshot | null,
     dirtyChunks?: readonly { cx: number; cy: number }[],
   ): void;
+  refreshRoadOverlay(snapshot: ReadonlyRoadRenderSnapshot | null): void;
   setBuildPreview(preview: RoadLayerPreviewInput | null): void;
   screenToTile(screenX: number, screenY: number): TilePoint;
   tileToScreen(tileX: number, tileY: number, elevated?: boolean): ScreenPoint;
@@ -118,6 +119,7 @@ class CityMapViewController implements CityMapView {
   private destroyed = false;
   private wasNearBorder = false;
   private frameDirty = false;
+  private hasAppliedNonEmptySnapshot = false;
 
   constructor(options: CityMapViewOptions) {
     this.options = options;
@@ -260,11 +262,27 @@ class CityMapViewController implements CityMapView {
     this.neighborMap.updateScreenLayout(this.camera);
   }
 
+  refreshRoadOverlay(snapshot: ReadonlyRoadRenderSnapshot | null): void {
+    if (this.destroyed) return;
+    this.roadLayer.refreshOverlay(snapshot);
+  }
+
   setSimSnapshot(
     snapshot: ReadonlyRoadRenderSnapshot | null,
     dirtyChunks?: readonly { cx: number; cy: number }[],
   ): void {
     if (this.destroyed) return;
+    if (dirtyChunks?.length === 0) {
+      this.roadLayer.refreshOverlay(snapshot);
+      return;
+    }
+    this.applyFullSimSnapshot(snapshot, dirtyChunks);
+  }
+
+  private applyFullSimSnapshot(
+    snapshot: ReadonlyRoadRenderSnapshot | null,
+    dirtyChunks?: readonly { cx: number; cy: number }[],
+  ): void {
     this.chunkMap.setOverlay(
       snapshot
         ? {
@@ -279,7 +297,14 @@ class CityMapViewController implements CityMapView {
         this.chunkMap.markChunkDirty(chunk.cx, chunk.cy);
       }
     }
-    if (this.camera.getState().renderMode === 'detailed') {
+    const shouldSyncNow =
+      !this.hasAppliedNonEmptySnapshot || dirtyChunks === undefined || dirtyChunks.length > 0;
+    this.hasAppliedNonEmptySnapshot = snapshot !== null;
+    if (this.camera.getState().renderMode !== 'detailed') return;
+    if (shouldSyncNow) {
+      this.frameDirty = false;
+      this.syncFrame();
+    } else {
       this.frameDirty = true;
     }
   }

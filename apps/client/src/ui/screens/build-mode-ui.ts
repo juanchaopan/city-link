@@ -1,15 +1,21 @@
-import type { ClearForestPreview, InterchangeTemplateKind, RoadPlanPreview } from '@city-link/sim';
+import type {
+  ClearForestPreview,
+  InterchangeTemplateKind,
+  RoadPlanErrorCode,
+  RoadPlanPreview,
+} from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import type { ActiveBuildTool } from '../../game/build-catalog';
 import type { ActiveUndoInfo, ReadonlyBuildStateSnapshot } from '../../game/build-controller';
 import { createOfflineBadge, resolveTopBarY } from '../components';
-import { formatCardMoney, formatCountdown, formatTopMoney, MINUS_SIGN } from '../format';
+import { formatCardMoney, formatCountdown, MINUS_SIGN } from '../format';
 import type { Point2D } from '../overlay';
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import { drawBulldozerGlyph, drawCatalogItemGlyph } from './build-icons';
 import { computeCityDockTopY } from './city-dock';
+import { createMoneyPill, type MoneyPillHandle } from './city-hud';
 import type { UiLayoutMetrics } from './types';
 
 const { color, fontSize, radius, size, space } = tokens;
@@ -63,17 +69,22 @@ export interface UndoCountdownHandle {
   destroy(): void;
 }
 
-const ROAD_ERROR_LABELS: Record<string, string> = {
+const ROAD_ERROR_LABELS: Record<RoadPlanErrorCode, string> = {
+  EMPTY_PATH: '请拖动绘制路线',
+  OUT_OF_BOUNDS: '路线超出城市边界',
+  NON_CONTIGUOUS: '路线不连续',
   LEVEL_LOCKED: '城市等级不足',
   SADDLE_TILE: '鞍形地形不可通行',
-  SLOPE_TURN_FORBIDDEN: '坡地不可转向',
-  BRIDGE_OVER_LAKE_OR_SEA: '湖泊与海洋不可架桥',
-  BRIDGE_SPAN_TOO_LONG: '桥梁跨度超过 8 格',
-  BRIDGE_TURN_FORBIDDEN: '桥面不可转向',
-  BRIDGE_ENDS_NOT_FLAT: '桥头桥尾须同高平地',
+  TURN_ON_SLOPE: '坡地不可转向',
+  WATER_LAKE_OR_SEA: '湖泊与海洋不可架桥',
+  BRIDGE_TOO_LONG: '桥梁跨度超过 8 格',
+  TURN_ON_BRIDGE: '桥面不可转向',
+  BRIDGE_ENDS_INVALID: '桥头桥尾须同高平地',
   INTERSECTION_NOT_FLAT: '路口须位于平地',
-  RAMP_BLOCKED_TERRAIN: '匝道地形受阻',
-  INTERCHANGE_BLOCKED_TERRAIN: '立交须位于平整地面',
+  RAMP_TERRAIN_INVALID: '匝道地形受阻',
+  INTERCHANGE_TERRAIN_INVALID: '立交须位于平整地面',
+  ROAD_BUSY: '该路段正在施工或拆除中',
+  NO_CHANGES: '该处已是同等级道路',
 };
 
 function stopDown(target: Container): void {
@@ -92,7 +103,7 @@ function resolveRoadPrimaryLine(preview: RoadPlanPreview): string {
 
   if (preview.isDowngradeOnly) return `不退款${maintPart}`;
   if (preview.isUpgradeOnly) {
-    return `只写差价 ${formatCardMoney(preview.totalCost)}${maintPart}`;
+    return `升级差价 ${formatCardMoney(preview.totalCost)}${maintPart}`;
   }
   if (validRampCost > 0) {
     return `${formatCardMoney(preview.roadCost)} + 匝道 ${formatCardMoney(validRampCost)}`;
@@ -148,7 +159,7 @@ export function formatPriceBubbleModel(
       expropriatedCount: p.expropriatedBuildingCount,
       expropriatedPopulation: p.expropriatedPopulation,
       shortfallText: !p.canAfford && p.shortfall > 0 ? `差 ${formatCardMoney(p.shortfall)}` : null,
-      errorText: !p.valid && firstErr ? (ROAD_ERROR_LABELS[firstErr] ?? '当前路线不可建造') : null,
+      errorText: !p.valid && firstErr ? ROAD_ERROR_LABELS[firstErr] : null,
       canConfirm: p.canConfirm,
     };
   }
@@ -174,86 +185,34 @@ export function computeBuildMoneyPosition(metrics: UiLayoutMetrics): {
   return { x, y, bottomY: y + ROW2_PILL_HEIGHT };
 }
 
-function buildStandaloneMoneyVisual(moneyFen: number): {
-  readonly visual: Container;
-  readonly width: number;
-} {
-  const visual = new Container();
-  const textColor = moneyFen < 0 ? color.grayLight : color.textPrimary;
-  const text = createText(
-    formatTopMoney(moneyFen),
-    { fill: textColor, fontSize: fontSize.caption, fontWeight: 'bold' },
-    false,
-  );
-  const pillW = Math.max(92, ROW2_PILL_HEIGHT + Math.ceil(text.width) + 28);
-  const r = ROW2_PILL_HEIGHT / 2;
-  const plusX = pillW - 20;
-
-  visual.addChild(
-    new Graphics()
-      .roundRect(10, 0, pillW - 10, ROW2_PILL_HEIGHT, r)
-      .fill({ color: color.navy, alpha: 0.92 })
-      .stroke({ color: color.gold, width: 1.5 })
-      .circle(r, r, r)
-      .fill(color.gold)
-      .stroke({ color: color.goldDark, width: 1.8 })
-      .circle(r, r, r - 4)
-      .stroke({ color: color.goldBright, width: 1.2 })
-      .circle(plusX + 9, r, 9)
-      .fill(color.gold)
-      .stroke({ color: color.brown, width: 1.4 }),
-  );
-  const yuan = createText(
-    '¥',
-    { fill: color.brown, fontSize: fontSize.xs, fontWeight: 'bold' },
-    false,
-  );
-  yuan.anchor.set(0.5, 0.5);
-  yuan.position.set(r, r);
-  text.position.set(ROW2_PILL_HEIGHT + 4, Math.round((ROW2_PILL_HEIGHT - text.height) / 2));
-  const plusGlyph = createText(
-    '+',
-    { fill: color.brown, fontSize: fontSize.caption, fontWeight: 'bold' },
-    false,
-  );
-  plusGlyph.anchor.set(0.5, 0.5);
-  plusGlyph.position.set(plusX + 9, r - 0.5);
-  visual.addChild(yuan, text, plusGlyph);
-  return { visual, width: pillW };
+interface HeaderBuildResult {
+  readonly bottomY: number;
+  readonly moneyPill: MoneyPillHandle;
+  readonly offlineBadge: Container | null;
+  readonly moneyX: number;
 }
 
-/** 创建独立资金格（D1 托盘打开与建造模式共用；断网时在右侧附断线图标）。 */
-export function createStandaloneMoneyPill(params: {
+function mountBuildModeMoneyRow(params: {
+  readonly layer: Container;
   readonly metrics: UiLayoutMetrics;
   readonly moneyFen: number;
   readonly disconnected: boolean;
   readonly onPress?: () => void;
-}): { readonly view: Container; readonly bottomY: number } {
+}): HeaderBuildResult {
   const pos = computeBuildMoneyPosition(params.metrics);
-  const root = new Container();
-  root.label = 'build-top-money-root';
-  root.position.set(pos.x, pos.y);
+  const moneyPill = createMoneyPill(params.moneyFen, false, params.onPress);
+  moneyPill.view.label = 'build-money-pill';
+  moneyPill.view.position.set(pos.x, pos.y);
+  params.layer.addChild(moneyPill.view);
 
-  const { visual, width: pillW } = buildStandaloneMoneyVisual(params.moneyFen);
-  const btn = new ButtonContainer(visual);
-  btn.label = 'build-money-pill';
-  btn.hitArea = new Rectangle(0, -8, pillW, size.minTouch);
-  stopDown(btn);
-  if (params.onPress) {
-    const onPress = params.onPress;
-    btn.onPress.connect(() => {
-      onPress();
-    });
-  }
-  root.addChild(btn);
-
+  let offlineBadge: Container | null = null;
   if (params.disconnected) {
-    const offline = createOfflineBadge(20);
-    offline.label = 'build-money-offline-badge';
-    offline.position.set(pillW + 6, 4);
-    root.addChild(offline);
+    offlineBadge = createOfflineBadge(20);
+    offlineBadge.label = 'build-money-offline-badge';
+    offlineBadge.position.set(pos.x + moneyPill.getWidth() + 6, pos.y + 4);
+    params.layer.addChild(offlineBadge);
   }
-  return { view: root, bottomY: pos.bottomY };
+  return { bottomY: pos.bottomY, moneyPill, offlineBadge, moneyX: pos.x };
 }
 
 function createBuildBackButton(onBack: () => void): ButtonContainer {
@@ -534,6 +493,14 @@ function mountToolOptionStrips(params: {
   return bottomY;
 }
 
+function buildHeaderStructureKey(
+  snapshot: ReadonlyBuildStateSnapshot,
+  disconnected: boolean,
+): string {
+  const hasInterchanges = (snapshot.roadPreview?.interchanges.length ?? 0) > 0;
+  return `${snapshot.activeTool ?? ''}:${snapshot.activeToolName ?? ''}:${String(snapshot.highwayElevated)}:${String(hasInterchanges)}:${snapshot.interchangeTemplate}:${String(disconnected)}`;
+}
+
 function rebuildHeaderLayer(params: {
   readonly layer: Container;
   readonly metrics: UiLayoutMetrics;
@@ -541,7 +508,7 @@ function rebuildHeaderLayer(params: {
   readonly moneyFen: number;
   readonly disconnected: boolean;
   readonly callbacks: BuildModeCallbacks;
-}): number {
+}): HeaderBuildResult {
   const { layer, metrics, snapshot, callbacks } = params;
   for (const child of layer.removeChildren()) child.destroy({ children: true });
   const topY = resolveTopBarY(metrics);
@@ -564,22 +531,23 @@ function rebuildHeaderLayer(params: {
     layer.addChild(toolPill);
   }
 
-  const money = createStandaloneMoneyPill({
+  const moneyRow = mountBuildModeMoneyRow({
+    layer,
     metrics,
     moneyFen: params.moneyFen,
     disconnected: params.disconnected,
     onPress: callbacks.onPressMoney,
   });
-  layer.addChild(money.view);
 
-  return mountToolOptionStrips({
+  const bottomY = mountToolOptionStrips({
     layer,
     metrics,
     snapshot,
     leftX,
-    startY: money.bottomY + space.s,
+    startY: moneyRow.bottomY + space.s,
     callbacks,
   });
+  return { ...moneyRow, bottomY };
 }
 
 function mountPreviewConfirmActions(
@@ -624,19 +592,31 @@ export function createBuildModeUi(
     readonly width: number;
     readonly height: number;
   } | null = null;
+  let headerState: HeaderBuildResult | null = null;
+  let lastHeaderKey = '';
   let headerBottomY = 120;
 
   return {
     view,
     update(params) {
-      headerBottomY = rebuildHeaderLayer({
-        layer: headerLayer,
-        metrics,
-        snapshot: params.snapshot,
-        moneyFen: params.moneyFen,
-        disconnected: params.disconnected,
-        callbacks,
-      });
+      const nextKey = buildHeaderStructureKey(params.snapshot, params.disconnected);
+      if (nextKey !== lastHeaderKey || !headerState) {
+        lastHeaderKey = nextKey;
+        headerState = rebuildHeaderLayer({
+          layer: headerLayer,
+          metrics,
+          snapshot: params.snapshot,
+          moneyFen: params.moneyFen,
+          disconnected: params.disconnected,
+          callbacks,
+        });
+        headerBottomY = headerState.bottomY;
+      } else {
+        headerState.moneyPill.update(params.moneyFen);
+        if (headerState.offlineBadge) {
+          headerState.offlineBadge.x = headerState.moneyX + headerState.moneyPill.getWidth() + 6;
+        }
+      }
       for (const child of previewLayer.removeChildren()) child.destroy({ children: true });
       currentBubble = null;
 
@@ -665,13 +645,17 @@ function drawUndoCountdownPie(g: Graphics, cx: number, cy: number, ratio: number
     .fill(color.navyDark)
     .stroke({ color: color.navyBorder, width: 1.5 });
   const clamped = Math.max(0, Math.min(1, ratio));
-  if (clamped <= 0) return;
-  const start = -Math.PI / 2;
-  const end = start + Math.PI * 2 * clamped;
-  g.moveTo(cx, cy)
-    .arc(cx, cy, UNDO_PIE_RADIUS - 2, start, end)
-    .lineTo(cx, cy)
-    .fill(color.gold);
+  if (clamped > 0) {
+    const start = -Math.PI / 2;
+    const end = start + Math.PI * 2 * clamped;
+    g.moveTo(cx, cy)
+      .arc(cx, cy, UNDO_PIE_RADIUS - 1.5, start, end)
+      .lineTo(cx, cy)
+      .fill(color.gold);
+  }
+  g.circle(cx, cy, UNDO_PIE_RADIUS - 4.5)
+    .fill(color.navyDark)
+    .stroke({ color: color.navyBorder, width: 0.8 });
 }
 
 function buildUndoPillVisual(): {
@@ -692,7 +676,12 @@ function buildUndoPillVisual(): {
   const pieCy = UNDO_PILL_HEIGHT / 2;
   const secText = createText(
     '10',
-    { fill: color.ink, fontSize: fontSize.xs, fontWeight: 'bold' },
+    {
+      fill: color.textPrimary,
+      fontSize: fontSize.caption,
+      fontWeight: 'bold',
+      stroke: { color: color.navyDark, width: 2 },
+    },
     false,
   );
   secText.label = 'build-undo-seconds-text';

@@ -292,6 +292,7 @@ function applyHudUpdate(
   }
   if (resolveUpdateOverlayMode(next) !== 'none') {
     rt.mapView?.cancelPointer(null);
+    rt.buildHost?.cancelActiveHold();
   }
   if (next.neighbors !== prevNeighbors) {
     rt.mapView?.setNeighbors(next.neighbors);
@@ -362,6 +363,7 @@ function createCityScreenHandle(params: {
     },
     handlePointerCancel: (pointerId) => {
       params.rt.mapView?.cancelPointer(pointerId);
+      params.rt.buildHost?.cancelActiveHold();
     },
     destroy: () => {
       params.unsubscribeOverlay();
@@ -428,6 +430,7 @@ type CityScreenActions = Pick<
   | 'onRetryTerrain'
   | 'onRequestNeighbors'
   | 'getBuildSyncSink'
+  | 'getSimSession'
   | 'onSpeedUpRequest'
   | 'simSession'
   | 'buildController'
@@ -450,7 +453,7 @@ function mountCityBuildHostIfTerrainReady(params: {
     metrics,
     initialState: rt.state,
     terrain: rt.state.terrain,
-    simSession: actions.simSession,
+    simSession: actions.simSession ?? actions.getSimSession?.(),
     buildController: actions.buildController,
     syncSink: actions.getBuildSyncSink?.(),
     frozenSim: actions.frozenSim,
@@ -464,18 +467,36 @@ function mountCityBuildHostIfTerrainReady(params: {
         rt.trayFocusActive = mode === 'tray';
         hudLayer.visible = mode === 'idle' || mode === 'tray';
         rt.hud.setTrayFocusMode(rt.trayFocusActive);
-        if (
-          moneyFen !== resolveDisplayMoney(rt.state) ||
-          hasNewBuildCards !== rt.state.hasNewBuildCards
-        ) {
+        const moneyChanged = moneyFen !== undefined && moneyFen !== resolveDisplayMoney(rt.state);
+        if (moneyChanged || hasNewBuildCards !== rt.state.hasNewBuildCards) {
           applyHudUpdate(
             rt,
-            { ...rt.state, money: moneyFen, displayMoney: moneyFen, hasNewBuildCards },
+            {
+              ...rt.state,
+              ...(moneyChanged
+                ? { money: moneyFen, displayMoney: moneyFen, logicalMoney: moneyFen }
+                : {}),
+              hasNewBuildCards,
+            },
             { metrics, hudLayer, hudCallbacks, nowFn: actions.now, fromExternal: false },
           );
         }
       },
     },
+  });
+}
+
+function subscribeCityOverlays(
+  rt: CityScreenRuntime,
+  overlayStack: ReturnType<typeof createOverlayStack>,
+  overlayHost: ReturnType<typeof createCityOverlayHost>,
+): () => void {
+  return overlayStack.subscribe(() => {
+    if (overlayStack.hasFullScreen()) {
+      rt.mapView?.cancelPointer(null);
+      rt.buildHost?.cancelActiveHold();
+    }
+    overlayHost.syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
   });
 }
 
@@ -509,11 +530,7 @@ export function createCityScreen(
   }
   view.addChild(overlayHost.primaryLayer, overlayHost.fullScreenLayer);
 
-  const unsubscribeOverlay = overlayStack.subscribe(() => {
-    if (overlayStack.hasFullScreen()) rt.mapView?.cancelPointer(null);
-    overlayHost.syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
-  });
-
+  const unsubscribeOverlay = subscribeCityOverlays(rt, overlayStack, overlayHost);
   rt.mapView = mountMapOrFallback({
     metrics,
     rt,
@@ -529,7 +546,6 @@ export function createCityScreen(
     },
   });
   rt.buildHost?.bindMapView(rt.mapView);
-
   return createCityScreenHandle({
     view,
     rt,

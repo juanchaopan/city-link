@@ -31,7 +31,6 @@ import {
   createCitySimSession,
   toSimTerrainView,
 } from './city-sim-bridge';
-import { createCityGameStore } from './store';
 
 function makeFlatTerrain(forestTiles: number[] = []): TerrainData {
   const size = SIM_MAP_SIZE;
@@ -62,7 +61,7 @@ function makeFlatTerrain(forestTiles: number[] = []): TerrainData {
   };
 }
 
-describe('city-sim-bridge 城市模拟桥接层与 CityGameStore', () => {
+describe('city-sim-bridge 城市模拟桥接层', () => {
   it('每帧按 4 ms 预算分片推进整点/全天任务，超预算步骤留待下一帧续跑', () => {
     let perfClock = 0;
     const session = createCitySimSession({
@@ -275,38 +274,139 @@ describe('city-sim-bridge 城市模拟桥接层与 CityGameStore', () => {
     expect(collectChunksForTiles([crossTile, forestTile]).length).toBeGreaterThanOrEqual(2);
   });
 
-  it('CityGameStore 聚合模拟与建造只读快照，支持状态订阅与释放', () => {
+  it('换等级完工与设施完工产出增量 syncChanges，静态对象按版本缓存复用', () => {
     const terrain = makeFlatTerrain();
-    let now = 5_000;
-    const gameStore = createCityGameStore({
+    const session = createCitySimSession({
       terrain,
-      money: 3_500_000,
+      money: 5_000_000,
+      level: 4,
+      clockOriginMs: 0,
+    });
+    const state = session.getState();
+
+    const p1 = previewRoadPlan(state, toSimTerrainView(terrain), {
+      grade: 'two_lane',
+      waypoints: [
+        { x: 10, y: 10 },
+        { x: 15, y: 10 },
+      ],
+    });
+    const c1 = commitRoadPlan(state, toSimTerrainView(terrain), p1, 1_000);
+    expect(c1.ok).toBe(true);
+    const stepBuildDone = session.stepFrame(6_000, 10);
+    expect(stepBuildDone.syncChanges?.roadsUpsert?.[0]).toMatchObject({
+      grade: 'two_lane',
+      elevated: false,
+    });
+
+    const p2 = previewRoadPlan(state, toSimTerrainView(terrain), {
+      grade: 'four_lane',
+      waypoints: [
+        { x: 10, y: 10 },
+        { x: 15, y: 10 },
+      ],
+    });
+    expect(commitRoadPlan(state, toSimTerrainView(terrain), p2, 10_000).ok).toBe(true);
+    const snapA = session.getRenderSnapshot(11_000);
+    const snapB = session.getRenderSnapshot(12_000);
+    expect(snapA.intersections).toBe(snapB.intersections);
+    expect(snapA.buildings).toBe(snapB.buildings);
+    const upA = snapA.constructions.find((c) => c.kind === 'upgrade');
+    const upB = snapB.constructions.find((c) => c.kind === 'upgrade');
+    expect(upB?.progress).toBeGreaterThan(upA?.progress ?? 0);
+
+    upsertFacility(state, {
+      id: 700,
+      kind: 'transport_facility',
+      subtype: 'ramp',
       level: 1,
-      nowMs: () => now,
+      anchorX: 30,
+      anchorY: 30,
+      width: 2,
+      depth: 2,
+      status: 'constructing',
+      startedAt: 10_000,
+      finishAt: 40_000,
+    });
+    upsertConstruction(state, {
+      id: 701,
+      objectId: 700,
+      kind: 'build',
+      fromLevel: 0,
+      toLevel: 1,
+      paid: 60_000,
+      startedAt: 10_000,
+      finishAt: 40_000,
+      undoUntil: 20_000,
     });
 
-    const snapshots: number[] = [];
-    const unsub = gameStore.subscribe((snap) => {
-      snapshots.push(snap.money);
+    const stepUpgradeDone = session.stepFrame(45_000, 20);
+    expect(stepUpgradeDone.syncChanges?.roadsUpsert?.some((r) => r.grade === 'four_lane')).toBe(
+      true,
+    );
+    expect(stepUpgradeDone.syncChanges?.objectsUpsert?.[0]).toMatchObject({
+      id: 700,
+      status: 'active',
     });
 
-    expect(gameStore.getSnapshot().hasNewBuildCards).toBe(true);
-    gameStore.buildController.selectTool('two_lane');
-    gameStore.buildController.beginStroke(10, 10);
-    gameStore.buildController.updateStroke(14, 10);
-    gameStore.buildController.endStroke();
-    const res = gameStore.buildController.confirmPreview(now);
-    expect(res.ok).toBe(true);
+    const verBefore = session.getVersion();
+    session.setMoney(state.money);
+    expect(session.getVersion()).toBe(verBefore);
+    session.setMoney(state.money + 500);
+    expect(session.getVersion()).toBe(verBefore + 1);
+  });
 
-    expect(gameStore.getSnapshot().money).toBe(3_500_000 - 5 * 4_000);
-    expect(gameStore.getSnapshot().activeUndoRemainingMs).toBe(10_000);
-    expect(snapshots.length).toBeGreaterThan(0);
+  it('拆除 10 秒生效同步上报 roadsRemove 与失路楼 vacating，满 120 秒搬空上报 buildingsRemove', () => {
+    const terrain = makeFlatTerrain();
+    const session = createCitySimSession({
+      terrain,
+      money: 5_000_000,
+      level: 4,
+      clockOriginMs: 0,
+    });
+    const state = session.getState();
 
-    now += 2_000;
-    gameStore.stepFrame(now);
-    expect(gameStore.getSnapshot().activeUndoRemainingMs).toBe(8_000);
+    const roadId = addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [
+        tileIndexOf(10, 10, SIM_MAP_SIZE),
+        tileIndexOf(11, 10, SIM_MAP_SIZE),
+        tileIndexOf(12, 10, SIM_MAP_SIZE),
+      ],
+    });
+    upsertBuilding(state, {
+      id: 800,
+      type: 'commercial',
+      anchorX: 11,
+      anchorY: 11,
+      width: 2,
+      depth: 2,
+      doorRoadId: 0,
+      category: 'com',
+      variant: 1,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [20, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    rebuildRoadGridAndGraph(state);
 
-    unsub();
-    gameStore.dispose();
+    const demPrev = previewDemolish(state, { roadSegmentIds: [roadId] });
+    expect(commitDemolish(state, demPrev, 50_000).ok).toBe(true);
+
+    const stepDemDone = session.stepFrame(60_100, 30);
+    expect(stepDemDone.syncChanges?.roadsRemove).toContain(roadId);
+    expect(stepDemDone.syncChanges?.buildingsUpsert).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: 800, status: 'vacating' })]),
+    );
+    expect(session.getRenderSnapshot(60_100).buildings[0]?.type).toBe('commercial');
+
+    const stepVacDone = session.stepFrame(180_200, 40);
+    expect(stepVacDone.syncChanges?.buildingsRemove).toContain(800);
   });
 });

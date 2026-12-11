@@ -20,9 +20,11 @@ import {
   CANCEL_HOLD_DURATION_MS,
   createConstructionBubbleContent,
   createDemolishBubbleContent,
+  createFacilityInspectBubbleContent,
   createIntersectionBubbleContent,
   createRoadInspectBubbleContent,
   formatSpeedUpLabel,
+  resolveDemolishBubbleTitle,
 } from './build-bubbles';
 import {
   createBuildModeUi,
@@ -92,9 +94,9 @@ function makeBuilding(id: number, x: number, y: number, residents: number): Sync
   };
 }
 
-function makePointerEvent(x: number, y: number): FederatedPointerEvent {
+function makePointerEvent(x: number, y: number, pointerId = 1): FederatedPointerEvent {
   return {
-    pointerId: 1,
+    pointerId,
     global: { x, y },
     stopPropagation: vi.fn(),
   } as unknown as FederatedPointerEvent;
@@ -202,7 +204,12 @@ describe('建造托盘、建造模式 UI、10 秒撤销与地图气泡', () => {
     expect(findByLabel(tray.view, 'build-card-new-two_lane')).toBeNull();
 
     // 看完 roads 分类全部已解锁项后，roads 类别金点消失
-    for (const id of ['four_lane', 'rail_track', 'rail_freight_station']) {
+    for (const id of [
+      'four_lane',
+      'rail_track',
+      'rail_freight_station',
+      'rail_passenger_station',
+    ]) {
       controller.markToolSeen(id);
     }
     tray.update(controller.getSnapshot(BASE_TIME));
@@ -321,7 +328,7 @@ describe('建造托盘、建造模式 UI、10 秒撤销与地图气泡', () => {
     pressButton(confirmBtn);
     expect(onConfirm).not.toHaveBeenCalled();
 
-    // 换等级往高写「只写差价」、往低写「不退款」
+    // 换等级往高写「升级差价」、往低写「不退款」
     const richSession = createCitySimSession({ terrain, level: 8, money: 5_000_000 });
     const richCtrl = createBuildController({ session: richSession, nowMs: () => BASE_TIME });
     richCtrl.selectTool('two_lane');
@@ -336,7 +343,7 @@ describe('建造托盘、建造模式 UI、10 秒撤销与地图气泡', () => {
     richCtrl.updateStroke(14, 80);
     richCtrl.endStroke();
     const upModel = formatPriceBubbleModel(richCtrl.getSnapshot(BASE_TIME));
-    expect(upModel?.primaryLine).toContain('只写差价');
+    expect(upModel?.primaryLine).toContain('升级差价');
     expect(upModel?.canConfirm).toBe(true);
 
     richCtrl.confirmPreview(BASE_TIME);
@@ -569,5 +576,201 @@ describe('建造托盘、建造模式 UI、10 秒撤销与地图气泡', () => {
     );
     expect(controller.getActiveUndo(BASE_TIME)?.actionKind).toBe('demolish');
     demoBubble.content.destroy({ children: true });
+  });
+
+  it('D8 长按取消忽略他指、移出或平台取消归零，且工地完工时自动关闭并上报定时同步增量', () => {
+    const terrain = makeTestTerrain();
+    let nowMs = BASE_TIME;
+    const syncBatches: unknown[] = [];
+    const markDirty = vi.fn();
+    const screen = createCityScreen(METRICS, makeCityState(terrain, 4, 5_000_000), {
+      onRetryTerrain: () => undefined,
+      getBuildSyncSink: () => ({
+        enqueueLocalChanges: (batch) => {
+          syncBatches.push(batch);
+        },
+        saveManager: { markDirty },
+      }),
+      now: () => nowMs,
+    });
+    const host = screen.buildHost;
+    expect(host).not.toBeNull();
+    if (!host) return;
+
+    host.buildController.selectTool('four_lane');
+    host.buildController.beginStroke(18, 52);
+    host.buildController.updateStroke(24, 52);
+    host.buildController.endStroke();
+    expect(host.buildController.confirmPreview(nowMs).ok).toBe(true);
+    host.buildController.exitBuildMode();
+
+    nowMs += 12_000;
+    expect(host.openInspectBubbleAtTile(tileIndexOf(20, 52, SIM_MAP_SIZE))).toBe(true);
+    const cancelBtn = findByLabel(host.bubbleLayer, 'construction-cancel-hold-button');
+    expect(cancelBtn).not.toBeNull();
+
+    // 手指 1 按下后推进 400ms，手指 2 抬起不影响手指 1；pointerleave 立即归零
+    cancelBtn?.emit('pointerdown', makePointerEvent(200, 100, 1));
+    screen.tickFrame(400);
+    cancelBtn?.emit('pointerup', makePointerEvent(210, 100, 2));
+    screen.tickFrame(200);
+    cancelBtn?.emit('pointerleave', makePointerEvent(200, 100, 1));
+    // 平台级 handlePointerCancel 同样可打断正在长按的按钮
+    cancelBtn?.emit('pointerdown', makePointerEvent(200, 100, 3));
+    screen.tickFrame(500);
+    screen.handlePointerCancel(3);
+    screen.tickFrame(600);
+    expect(findByLabel(host.bubbleLayer, 'construction-bubble-content')).not.toBeNull();
+
+    // 推进到工地完工后：D8 气泡自动关闭，且产出定时完工 roadsUpsert 增量入同步队列
+    const batchesBeforeFinish = syncBatches.length;
+    nowMs = BASE_TIME + 40_000;
+    screen.tickFrame(16);
+    expect(findByLabel(host.bubbleLayer, 'construction-bubble-content')).toBeNull();
+    expect(syncBatches.length).toBeGreaterThan(batchesBeforeFinish);
+    expect(markDirty).toHaveBeenCalled();
+
+    // 推进超过 400ms 完工闪光窗口后，末帧自动清掉闪光高亮
+    nowMs += 500;
+    screen.tickFrame(16);
+    expect(host.simSession.getRenderSnapshot(nowMs).completionFlashes).toHaveLength(0);
+
+    screen.destroy();
+  });
+
+  it('空城外部资金同步刷新预览且不打断 1.2s 资金平滑、顶栏结构键稳定、非住宅楼与已建匝道气泡准确', () => {
+    const terrain = makeTestTerrain();
+    const baseState = makeCityState(terrain, 8, 5_000);
+    const screen = createCityScreen(METRICS, baseState, {
+      onRetryTerrain: () => undefined,
+      now: () => BASE_TIME,
+    });
+    const host = screen.buildHost;
+    expect(host).not.toBeNull();
+    if (!host) return;
+
+    // 空城态进入建造模式画出超额路线：初始资金 5,000 不足以建造
+    host.buildController.selectTool('two_lane');
+    host.buildController.beginStroke(18, 52);
+    host.buildController.updateStroke(22, 52);
+    host.buildController.endStroke();
+    expect(host.buildController.getSnapshot(BASE_TIME).roadPreview?.canConfirm).toBe(false);
+
+    // 拖动改路时顶栏资金胶囊容器原地复用不重建
+    const moneyPillBefore = findByLabel(host.trayAndModeLayer, 'build-money-pill');
+    host.buildController.dragHandle(1, 21, 52);
+    const moneyPillAfter = findByLabel(host.trayAndModeLayer, 'build-money-pill');
+    expect(moneyPillAfter).toBe(moneyPillBefore);
+
+    // 外部同步到账（logicalMoney=500,000，displayMoney 正在 1.2s 平滑中=100,000）：
+    // 空城立即同步 simSession 资金并刷新预览为可确认，同时 HUD 保留 displayMoney 平滑值不被覆写
+    screen.updateHud({
+      ...baseState,
+      money: 100_000,
+      displayMoney: 100_000,
+      logicalMoney: 500_000,
+      serverTimeOffsetMs: 3_000,
+    });
+    expect(host.simSession.getState().money).toBe(500_000);
+    expect(host.buildController.getSnapshot(BASE_TIME).roadPreview?.canConfirm).toBe(true);
+    expect(collectTexts(host.trayAndModeLayer)).toContain('1,000');
+
+    // 非住宅单栋建筑拆除标题按类型区分，已建匝道/立交弹出设施气泡
+    const state = host.simSession.getState();
+    upsertBuilding(state, { ...makeBuilding(601, 30, 30, 0), type: 'commercial' });
+    upsertBuilding(state, { ...makeBuilding(602, 34, 30, 0), type: 'industrial' });
+    upsertBuilding(state, { ...makeBuilding(603, 38, 30, 0), type: 'agricultural' });
+    upsertFacility(state, {
+      id: 610,
+      kind: 'transport_facility',
+      subtype: 'ramp',
+      level: 1,
+      anchorX: 44,
+      anchorY: 30,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    host.simSession.notifyStateMutated();
+    const simSnap = host.simSession.getRenderSnapshot(BASE_TIME);
+    host.buildController.selectTool('demolish');
+    expect(
+      resolveDemolishBubbleTitle(
+        host.buildController.selectDemolishTargets({ buildingIds: [601] }),
+        simSnap,
+      ),
+    ).toBe('商业 + 分区');
+    expect(
+      resolveDemolishBubbleTitle(
+        host.buildController.selectDemolishTargets({ buildingIds: [602] }),
+        simSnap,
+      ),
+    ).toBe('工业 + 分区');
+    expect(
+      resolveDemolishBubbleTitle(
+        host.buildController.selectDemolishTargets({ buildingIds: [603] }),
+        simSnap,
+      ),
+    ).toBe('农业 + 分区');
+
+    host.buildController.exitBuildMode();
+    expect(host.openInspectBubbleAtTile(tileIndexOf(44, 30, SIM_MAP_SIZE))).toBe(true);
+    expect(findByLabel(host.bubbleLayer, 'facility-inspect-bubble-content')).not.toBeNull();
+    expect(collectTexts(host.bubbleLayer)).toContain('高速匝道 · 2 车道');
+
+    const facInspect = host.buildController.inspectTile(
+      tileIndexOf(44, 30, SIM_MAP_SIZE),
+      BASE_TIME,
+    );
+    expect(facInspect?.kind).toBe('facility');
+    if (facInspect?.kind === 'facility') {
+      const facBubble = createFacilityInspectBubbleContent(facInspect);
+      expect(collectTexts(facBubble.content)).toContain('负荷 0%');
+      facBubble.content.destroy({ children: true });
+    }
+
+    // 校验真实错误码映射（如 WATER_LAKE_OR_SEA / TURN_ON_SLOPE）
+    const fakeErrSnap = host.buildController.getSnapshot(BASE_TIME);
+    const errModel = formatPriceBubbleModel({
+      ...fakeErrSnap,
+      roadPreview: {
+        valid: false,
+        canAfford: true,
+        canConfirm: false,
+        grade: 'two_lane',
+        elevated: false,
+        requiredLevel: 1,
+        pathTiles: [tileIndexOf(10, 10, SIM_MAP_SIZE)],
+        tiles: [],
+        bridgeSpans: [],
+        intersections: [],
+        intersectionMergeMap: {},
+        ramps: [],
+        interchanges: [],
+        clearedForestTiles: [],
+        expropriatedBuildingIds: [],
+        expropriatedBuildingCount: 0,
+        expropriatedPopulation: 0,
+        isUpgradeOnly: false,
+        isDowngradeOnly: false,
+        roadCost: 0,
+        forestCost: 0,
+        rampCost: 0,
+        interchangeCost: 0,
+        totalCost: 0,
+        shortfall: 0,
+        dailyMaintenanceDelta: 0,
+        roadDurationSec: 0,
+        forestDurationSec: 0,
+        buildDurationSec: 0,
+        effectiveDurationSec: 0,
+        errorCodes: ['WATER_LAKE_OR_SEA'],
+      },
+    });
+    expect(errModel?.errorText).toBe('湖泊与海洋不可架桥');
+
+    screen.destroy();
   });
 });

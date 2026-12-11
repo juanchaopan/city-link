@@ -1,9 +1,13 @@
 import type {
+  BuildingType,
   ConstructionKind,
   ObjectStatus,
   RoadGrade,
+  SyncBuilding,
+  SyncChanges,
   SyncConstruction,
   SyncFacilityObject,
+  SyncRoadSegment,
 } from '@city-link/protocol';
 import {
   BALANCE_CONFIG_V1,
@@ -11,6 +15,8 @@ import {
   type CitySaveData,
   type CitySimState,
   createCitySimState,
+  decodeObjectStatus,
+  decodeRoadGrade,
   DEFAULT_FRAME_BUDGET_MS,
   exportCitySave,
   getRoadSegment,
@@ -18,9 +24,7 @@ import {
   INTERSECTION_KIND_CODE,
   type IntersectionKind,
   loadCitySaveIntoState,
-  OBJECT_STATUS_CODE,
   rebuildRoadGridAndGraph,
-  ROAD_GRADE_CODE,
   SIM_MAP_SIZE,
   SimScheduler,
   type SimSchedulerEvent,
@@ -102,6 +106,7 @@ export interface ReadonlyFacilityRenderItem {
 /** 面向渲染层的只读建筑轮廓项（用于征收与拆除高亮）。 */
 export interface ReadonlyBuildingRenderItem {
   readonly id: number;
+  readonly type: BuildingType;
   readonly anchorX: number;
   readonly anchorY: number;
   readonly width: number;
@@ -143,6 +148,7 @@ export interface SimFrameStepResult {
   readonly dirtyChunks: readonly DirtyChunkCoord[];
   readonly completedFlashes: readonly CompletionFlashItem[];
   readonly hasActiveFlashes: boolean;
+  readonly syncChanges: Partial<SyncChanges> | null;
 }
 
 /** 构造城市模拟会话的参数。 */
@@ -179,6 +185,7 @@ export interface CitySimSession {
   loadSave(save: CitySaveData, overrides?: CitySimMetaPatch): void;
   exportSave(saveSeq?: number): CitySaveData;
   syncMeta(patch: CitySimMetaPatch): void;
+  setMoney(money: number): void;
   stepFrame(simNowMs: number, perfNowMs?: number): SimFrameStepResult;
   markTilesDirty(tiles: Iterable<number>): readonly DirtyChunkCoord[];
   markAllChunksDirty(): void;
@@ -198,6 +205,14 @@ interface ActiveFlashEntry {
   readonly expiresAtMs: number;
 }
 
+interface CachedStaticRenderLists {
+  readonly version: number;
+  readonly roadsBase: readonly ReadonlyRoadRenderItem[];
+  readonly intersections: readonly ReadonlyIntersectionRenderItem[];
+  readonly facilitiesBase: readonly ReadonlyFacilityRenderItem[];
+  readonly buildings: readonly ReadonlyBuildingRenderItem[];
+}
+
 interface SessionRuntime {
   readonly terrain: SimTerrainView;
   readonly climate: Climate;
@@ -212,6 +227,7 @@ interface SessionRuntime {
   lastSimNowMs: number | null;
   subSecondRemainderMs: number;
   perfNowOverride: number | null;
+  cachedStatic: CachedStaticRenderLists | null;
   cachedSnapshot: ReadonlyRoadRenderSnapshot | null;
   cachedSnapshotVersion: number;
   cachedSnapshotSimNowMs: number;
@@ -268,27 +284,16 @@ export function collectTilesForRect(rect: {
   return tiles;
 }
 
-function decodeGradeFromCode(code: number): RoadGrade {
-  if (code === ROAD_GRADE_CODE.FOUR_LANE) return 'four_lane';
-  if (code === ROAD_GRADE_CODE.HIGHWAY) return 'highway';
-  return 'two_lane';
+type ExpiringObjectKind = 'road' | 'facility' | 'building' | 'rail';
+
+interface ExpiringTargetInfo {
+  readonly kind: ExpiringObjectKind;
+  readonly tiles: number[];
 }
 
-function decodeStatusFromCode(code: number): ObjectStatus {
-  switch (code) {
-    case OBJECT_STATUS_CODE.CONSTRUCTING:
-      return 'constructing';
-    case OBJECT_STATUS_CODE.UPGRADING:
-      return 'upgrading';
-    case OBJECT_STATUS_CODE.REBUILDING:
-      return 'rebuilding';
-    case OBJECT_STATUS_CODE.VACATING:
-      return 'vacating';
-    case OBJECT_STATUS_CODE.DEMOLISHING:
-      return 'demolishing';
-    default:
-      return 'active';
-  }
+interface PreTickExpiringSnapshot {
+  readonly targets: Map<number, ExpiringTargetInfo> | null;
+  readonly vacatingBuildingIds: Set<number> | null;
 }
 
 function buildConstructionProgress(
@@ -324,19 +329,60 @@ function collectObjectTiles(state: CitySimState, objectId: number): number[] {
   return [];
 }
 
-function snapshotExpiringTargetTiles(state: CitySimState, simNowMs: number): Map<number, number[]> {
-  const tileMap = new Map<number, number[]>();
+function inspectExpiringObject(state: CitySimState, objectId: number): ExpiringTargetInfo | null {
+  const road = getRoadSegment(state, objectId);
+  if (road) return { kind: 'road', tiles: [...road.tiles] };
+  const fac = state.facilities.get(objectId);
+  if (fac) return { kind: 'facility', tiles: collectTilesForRect(fac) };
+  const bld = state.buildings.get(objectId);
+  if (bld) return { kind: 'building', tiles: collectTilesForRect(bld) };
+  const rail = state.rails.get(objectId);
+  if (rail) return { kind: 'rail', tiles: [...rail.tiles] };
+  return null;
+}
+
+function collectExpiringDemolishTargets(
+  state: CitySimState,
+  simNowMs: number,
+): { targets: Map<number, ExpiringTargetInfo> | null; hasRoadDemolish: boolean } {
+  let targets: Map<number, ExpiringTargetInfo> | null = null;
+  let hasRoadDemolish = false;
   for (const c of state.constructions.values()) {
-    if (c.kind === 'demolish' && c.undoUntil < simNowMs) {
-      tileMap.set(c.objectId, collectObjectTiles(state, c.objectId));
-    }
+    if (c.kind !== 'demolish' || c.undoUntil >= simNowMs) continue;
+    const info = inspectExpiringObject(state, c.objectId);
+    if (!info) continue;
+    targets ??= new Map<number, ExpiringTargetInfo>();
+    targets.set(c.objectId, info);
+    if (info.kind === 'road') hasRoadDemolish = true;
   }
+  return { targets, hasRoadDemolish };
+}
+
+function snapshotExpiringTargetTiles(
+  state: CitySimState,
+  simNowMs: number,
+  config: BalanceConfig,
+): PreTickExpiringSnapshot {
+  const { targets: initialTargets, hasRoadDemolish } = collectExpiringDemolishTargets(
+    state,
+    simNowMs,
+  );
+  let targets = initialTargets;
+  const vacateMs = config.time.constructionSec.expropriateOrDisconnectVacate * 1_000;
+  let vacatingBuildingIds: Set<number> | null = null;
+
   for (const b of state.buildings.values()) {
-    if (b.status === 'vacating') {
-      tileMap.set(b.id, collectTilesForRect(b));
+    if (b.status !== 'vacating') continue;
+    if (hasRoadDemolish) {
+      vacatingBuildingIds ??= new Set<number>();
+      vacatingBuildingIds.add(b.id);
+    }
+    if (b.statusSince + vacateMs <= simNowMs) {
+      targets ??= new Map<number, ExpiringTargetInfo>();
+      targets.set(b.id, { kind: 'building', tiles: collectTilesForRect(b) });
     }
   }
-  return tileMap;
+  return { targets, vacatingBuildingIds };
 }
 
 function recordDirtyTiles(rt: SessionRuntime, tiles: Iterable<number>): DirtyChunkCoord[] {
@@ -368,24 +414,19 @@ function computeDeltaSimSec(rt: SessionRuntime, simNowMs: number): number {
   return wholeSec;
 }
 
-function buildRoadItems(
-  state: CitySimState,
-  byObjectId: Map<number, ReadonlyConstructionProgress>,
-): ReadonlyRoadRenderItem[] {
+function buildRoadItemsBase(state: CitySimState): ReadonlyRoadRenderItem[] {
   const { roads } = state;
   const items: ReadonlyRoadRenderItem[] = [];
   for (let slot = 0; slot < roads.count; slot += 1) {
     const id = roads.id[slot] ?? 0;
     const tileView = getRoadSegmentTiles(state, slot);
-    const construction = byObjectId.get(id);
     items.push({
       id,
-      grade: decodeGradeFromCode(roads.grade[slot] ?? 0),
+      grade: decodeRoadGrade(roads.grade[slot] ?? 0),
       elevated: (roads.elevated[slot] ?? 0) !== 0,
-      status: decodeStatusFromCode(roads.status[slot] ?? 1),
+      status: decodeObjectStatus(roads.status[slot] ?? 1),
       tiles: Array.from(tileView),
       length: roads.length[slot] ?? tileView.length,
-      ...(construction ? { construction } : {}),
     });
   }
   items.sort((a, b) => a.id - b.id);
@@ -416,13 +457,9 @@ function buildIntersectionItems(state: CitySimState): ReadonlyIntersectionRender
   return items;
 }
 
-function buildFacilityItems(
-  state: CitySimState,
-  byObjectId: Map<number, ReadonlyConstructionProgress>,
-): ReadonlyFacilityRenderItem[] {
+function buildFacilityItemsBase(state: CitySimState): ReadonlyFacilityRenderItem[] {
   const items: ReadonlyFacilityRenderItem[] = [];
   for (const fac of state.facilities.values()) {
-    const construction = byObjectId.get(fac.id);
     items.push({
       id: fac.id,
       kind: fac.kind,
@@ -433,7 +470,6 @@ function buildFacilityItems(
       width: fac.width,
       depth: fac.depth,
       status: fac.status,
-      ...(construction ? { construction } : {}),
     });
   }
   items.sort((a, b) => a.id - b.id);
@@ -445,6 +481,7 @@ function buildBuildingItems(state: CitySimState): ReadonlyBuildingRenderItem[] {
   for (const b of state.buildings.values()) {
     items.push({
       id: b.id,
+      type: b.type,
       anchorX: b.anchorX,
       anchorY: b.anchorY,
       width: b.width,
@@ -454,6 +491,38 @@ function buildBuildingItems(state: CitySimState): ReadonlyBuildingRenderItem[] {
   }
   items.sort((a, b) => a.id - b.id);
   return items;
+}
+
+function getCachedStaticLists(rt: SessionRuntime): CachedStaticRenderLists {
+  if (rt.cachedStatic?.version === rt.version) {
+    return rt.cachedStatic;
+  }
+  const built: CachedStaticRenderLists = {
+    version: rt.version,
+    roadsBase: buildRoadItemsBase(rt.state),
+    intersections: buildIntersectionItems(rt.state),
+    facilitiesBase: buildFacilityItemsBase(rt.state),
+    buildings: buildBuildingItems(rt.state),
+  };
+  rt.cachedStatic = built;
+  return built;
+}
+
+function attachConstructionsToItems<T extends { readonly id: number }>(
+  items: readonly T[],
+  byObjectId: Map<number, ReadonlyConstructionProgress>,
+): readonly (T & { readonly construction?: ReadonlyConstructionProgress })[] {
+  if (byObjectId.size === 0 || items.length === 0) return items;
+  let out: (T & { readonly construction?: ReadonlyConstructionProgress })[] | null = null;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (!item) continue;
+    const construction = byObjectId.get(item.id);
+    if (!construction) continue;
+    out ??= items.slice();
+    out[i] = { ...item, construction };
+  }
+  return out ?? items;
 }
 
 function buildFlashItems(
@@ -494,6 +563,7 @@ function buildRenderSnapshot(rt: SessionRuntime, simNowMs: number): ReadonlyRoad
   }
   constructions.sort((a, b) => a.constructionId - b.constructionId);
 
+  const staticLists = getCachedStaticLists(rt);
   const snapshot: ReadonlyRoadRenderSnapshot = {
     version: rt.version,
     money: rt.state.money,
@@ -501,10 +571,10 @@ function buildRenderSnapshot(rt: SessionRuntime, simNowMs: number): ReadonlyRoad
     xp: rt.state.xp,
     simTime: rt.state.simTime,
     simNowMs,
-    roads: buildRoadItems(rt.state, byObjectId),
-    intersections: buildIntersectionItems(rt.state),
-    facilities: buildFacilityItems(rt.state, byObjectId),
-    buildings: buildBuildingItems(rt.state),
+    roads: attachConstructionsToItems(staticLists.roadsBase, byObjectId),
+    intersections: staticLists.intersections,
+    facilities: attachConstructionsToItems(staticLists.facilitiesBase, byObjectId),
+    buildings: staticLists.buildings,
     constructions,
     clearedForestBits: rt.state.clearedForestBits,
     clearedForestTiles: rt.state.clearedForestTiles,
@@ -537,35 +607,173 @@ function pruneExpiredFlashes(rt: SessionRuntime, simNowMs: number): boolean {
   return removed;
 }
 
+interface TickSyncBuffers {
+  readonly roadsUpsert: SyncRoadSegment[];
+  readonly roadsRemove: number[];
+  readonly railsRemove: number[];
+  readonly objectsUpsert: SyncFacilityObject[];
+  readonly objectsRemove: number[];
+  readonly buildingsUpsert: SyncBuilding[];
+  readonly buildingsRemove: number[];
+}
+
+function createTickSyncBuffers(): TickSyncBuffers {
+  return {
+    roadsUpsert: [],
+    roadsRemove: [],
+    railsRemove: [],
+    objectsUpsert: [],
+    objectsRemove: [],
+    buildingsUpsert: [],
+    buildingsRemove: [],
+  };
+}
+
+const TICK_SYNC_KEYS: readonly (keyof TickSyncBuffers)[] = [
+  'roadsUpsert',
+  'roadsRemove',
+  'railsRemove',
+  'objectsUpsert',
+  'objectsRemove',
+  'buildingsUpsert',
+  'buildingsRemove',
+];
+
+function finalizeTickSyncChanges(buf: TickSyncBuffers): Partial<SyncChanges> | null {
+  const out: Partial<Record<keyof TickSyncBuffers, TickSyncBuffers[keyof TickSyncBuffers]>> = {};
+  let hasAny = false;
+  for (const key of TICK_SYNC_KEYS) {
+    if (buf[key].length > 0) {
+      out[key] = buf[key];
+      hasAny = true;
+    }
+  }
+  return hasAny ? (out as Partial<SyncChanges>) : null;
+}
+
+function collectCompletionSync(state: CitySimState, objectId: number, buf: TickSyncBuffers): void {
+  const road = getRoadSegment(state, objectId);
+  if (road) {
+    buf.roadsUpsert.push({
+      id: road.id,
+      grade: road.grade,
+      elevated: road.elevated,
+      tiles: [...road.tiles],
+      length: road.length,
+    });
+    return;
+  }
+  const fac = state.facilities.get(objectId);
+  if (fac) {
+    buf.objectsUpsert.push({ ...fac });
+    return;
+  }
+  const bld = state.buildings.get(objectId);
+  if (bld) {
+    buf.buildingsUpsert.push({ ...bld });
+  }
+}
+
+function recordDemolitionRemoval(
+  kind: ExpiringObjectKind,
+  objectId: number,
+  buf: TickSyncBuffers,
+): boolean {
+  if (kind === 'road') {
+    buf.roadsRemove.push(objectId);
+    return true;
+  }
+  if (kind === 'facility') buf.objectsRemove.push(objectId);
+  else if (kind === 'building') buf.buildingsRemove.push(objectId);
+  else buf.railsRemove.push(objectId);
+  return false;
+}
+
+function collectNewlyVacatingBuildings(
+  state: CitySimState,
+  preVacating: Set<number> | null,
+  buf: TickSyncBuffers,
+  dirtyTiles: number[],
+): void {
+  for (const b of state.buildings.values()) {
+    if (b.status === 'vacating' && !preVacating?.has(b.id)) {
+      buf.buildingsUpsert.push({ ...b });
+      dirtyTiles.push(...collectTilesForRect(b));
+    }
+  }
+}
+
+function handleCompletedEvent(
+  rt: SessionRuntime,
+  objectId: number,
+  simNowMs: number,
+  out: { dirtyTiles: number[]; newFlashes: CompletionFlashItem[]; buf: TickSyncBuffers },
+): void {
+  const tiles = collectObjectTiles(rt.state, objectId);
+  out.dirtyTiles.push(...tiles);
+  collectCompletionSync(rt.state, objectId, out.buf);
+  if (tiles.length === 0) return;
+  const entry: ActiveFlashEntry = {
+    objectId,
+    tiles,
+    startedAtMs: simNowMs,
+    expiresAtMs: simNowMs + COMPLETION_FLASH_DURATION_MS,
+  };
+  rt.flashes.push(entry);
+  out.newFlashes.push({ ...entry, intensity: 1 });
+}
+
+function processSingleTickEvent(
+  rt: SessionRuntime,
+  ev: SimSchedulerEvent,
+  preTick: PreTickExpiringSnapshot,
+  simNowMs: number,
+  out: { dirtyTiles: number[]; newFlashes: CompletionFlashItem[]; buf: TickSyncBuffers },
+): boolean {
+  if (ev.type === 'construction_completed') {
+    handleCompletedEvent(rt, ev.objectId, simNowMs, out);
+    return false;
+  }
+  if (ev.type === 'demolition_finalized') {
+    const info = preTick.targets?.get(ev.objectId);
+    if (!info) return false;
+    out.dirtyTiles.push(...info.tiles);
+    return recordDemolitionRemoval(info.kind, ev.objectId, out.buf);
+  }
+  if (ev.type === 'vacating_removed') {
+    const info = preTick.targets?.get(ev.objectId);
+    if (info) out.dirtyTiles.push(...info.tiles);
+    out.buf.buildingsRemove.push(ev.objectId);
+  }
+  return false;
+}
+
 function handleTickEvents(
   rt: SessionRuntime,
   events: readonly SimSchedulerEvent[],
-  preTickTiles: Map<number, number[]>,
+  preTick: PreTickExpiringSnapshot,
   simNowMs: number,
-): { dirtyTiles: number[]; newFlashes: CompletionFlashItem[] } {
+): {
+  dirtyTiles: number[];
+  newFlashes: CompletionFlashItem[];
+  syncChanges: Partial<SyncChanges> | null;
+} {
   const dirtyTiles: number[] = [];
   const newFlashes: CompletionFlashItem[] = [];
+  if (events.length === 0) return { dirtyTiles, newFlashes, syncChanges: null };
+
+  const buf = createTickSyncBuffers();
+  let finalizedRoadDemolish = false;
 
   for (const ev of events) {
-    if (ev.type === 'construction_completed') {
-      const tiles = collectObjectTiles(rt.state, ev.objectId);
-      dirtyTiles.push(...tiles);
-      if (tiles.length > 0) {
-        const entry: ActiveFlashEntry = {
-          objectId: ev.objectId,
-          tiles,
-          startedAtMs: simNowMs,
-          expiresAtMs: simNowMs + COMPLETION_FLASH_DURATION_MS,
-        };
-        rt.flashes.push(entry);
-        newFlashes.push({ ...entry, intensity: 1 });
-      }
-    } else if (ev.type === 'demolition_finalized' || ev.type === 'vacating_removed') {
-      const tiles = preTickTiles.get(ev.objectId);
-      if (tiles) dirtyTiles.push(...tiles);
+    if (processSingleTickEvent(rt, ev, preTick, simNowMs, { dirtyTiles, newFlashes, buf })) {
+      finalizedRoadDemolish = true;
     }
   }
-  return { dirtyTiles, newFlashes };
+  if (finalizedRoadDemolish) {
+    collectNewlyVacatingBuildings(rt.state, preTick.vacatingBuildingIds, buf, dirtyTiles);
+  }
+  return { dirtyTiles, newFlashes, syncChanges: finalizeTickSyncChanges(buf) };
 }
 
 function runStepFrame(
@@ -575,7 +783,7 @@ function runStepFrame(
 ): SimFrameStepResult {
   const deltaSimSec = computeDeltaSimSec(rt, simNowMs);
   rt.lastSimNowMs = simNowMs;
-  const preTickTiles = snapshotExpiringTargetTiles(rt.state, simNowMs);
+  const preTick = snapshotExpiringTargetTiles(rt.state, simNowMs, rt.config);
 
   rt.perfNowOverride = perfNowMs ?? null;
   let tick: SimTickResult;
@@ -586,7 +794,12 @@ function runStepFrame(
   }
 
   const pruned = pruneExpiredFlashes(rt, simNowMs);
-  const { dirtyTiles, newFlashes } = handleTickEvents(rt, tick.events, preTickTiles, simNowMs);
+  const { dirtyTiles, newFlashes, syncChanges } = handleTickEvents(
+    rt,
+    tick.events,
+    preTick,
+    simNowMs,
+  );
   const dirtyChunks = dirtyTiles.length > 0 ? recordDirtyTiles(rt, dirtyTiles) : [];
 
   const mutated = tick.events.length > 0 || pruned || deltaSimSec > 0;
@@ -601,6 +814,7 @@ function runStepFrame(
     dirtyChunks,
     completedFlashes: newFlashes,
     hasActiveFlashes: rt.flashes.length > 0,
+    syncChanges,
   };
 }
 
@@ -662,6 +876,7 @@ function createSessionRuntime(
     lastSimNowMs: null,
     subSecondRemainderMs: 0,
     perfNowOverride: null,
+    cachedStatic: null,
     cachedSnapshot: null,
     cachedSnapshotVersion: 0,
     cachedSnapshotSimNowMs: -1,
@@ -687,6 +902,21 @@ function markAllRuntimeChunksDirty(rt: SessionRuntime): void {
   for (let i = 0; i < total; i += 1) rt.pendingDirtyChunkIndices.add(i);
 }
 
+function applyLoadedSave(
+  rt: SessionRuntime,
+  save: CitySaveData,
+  overrides?: CitySimMetaPatch,
+): void {
+  rt.state = loadCitySaveIntoState(save, rt.config);
+  applyMetaPatch(rt.state, overrides);
+  rt.scheduler.initializeFromState(rt.state);
+  rt.flashes.length = 0;
+  rt.subSecondRemainderMs = 0;
+  markAllRuntimeChunksDirty(rt);
+  rt.version += 1;
+  emitSnapshot(rt, rt.lastSimNowMs ?? 0);
+}
+
 /** 创建驱动客户端模拟与渲染快照的城市模拟会话（4 ms 帧预算调度 + CTSV v1/v2 存档）。 */
 export function createCitySimSession(options: CitySimSessionOptions): CitySimSession {
   const config = options.config ?? BALANCE_CONFIG_V1;
@@ -699,15 +929,8 @@ export function createCitySimSession(options: CitySimSessionOptions): CitySimSes
     getConfig: () => rt.config,
     getVersion: () => rt.version,
     getGameClock: (simNowMs) => computeGameClock(simNowMs, rt.clockOriginMs ?? 0),
-    loadSave(save, overrides) {
-      rt.state = loadCitySaveIntoState(save, rt.config);
-      applyMetaPatch(rt.state, overrides);
-      rt.scheduler.initializeFromState(rt.state);
-      rt.flashes.length = 0;
-      rt.subSecondRemainderMs = 0;
-      markAllRuntimeChunksDirty(rt);
-      rt.version += 1;
-      emitSnapshot(rt, rt.lastSimNowMs ?? 0);
+    loadSave: (save, overrides) => {
+      applyLoadedSave(rt, save, overrides);
     },
     exportSave(saveSeq) {
       if (saveSeq !== undefined) rt.state.saveSeq = saveSeq;
@@ -715,6 +938,12 @@ export function createCitySimSession(options: CitySimSessionOptions): CitySimSes
     },
     syncMeta(patch) {
       applyMetaPatch(rt.state, patch);
+      rt.version += 1;
+      emitSnapshot(rt, rt.lastSimNowMs ?? 0);
+    },
+    setMoney(money) {
+      if (rt.state.money === money) return;
+      rt.state.money = money;
       rt.version += 1;
       emitSnapshot(rt, rt.lastSimNowMs ?? 0);
     },

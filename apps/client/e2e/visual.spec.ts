@@ -18,6 +18,7 @@ const GALLERY_SCREENS = [
   'n3-maintenance',
   'city-sync-pending',
   'D1',
+  'D2',
   'D3',
   'D4',
   'D7',
@@ -25,6 +26,8 @@ const GALLERY_SCREENS = [
   'D9',
   'D12',
   'D15',
+  'E3',
+  'E8',
 ] as const;
 
 async function open(page: Page, path: string) {

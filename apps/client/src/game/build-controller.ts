@@ -9,6 +9,7 @@ import {
   type ActionFailure,
   cancelConstruction,
   type CancelConstructionResult,
+  type CitySaveData,
   type CitySimState,
   type ClearForestPreview,
   commitClearForest,
@@ -149,7 +150,10 @@ export interface BuildSyncBatchInput {
 
 export interface BuildSyncSink {
   enqueueLocalChanges(input: BuildSyncBatchInput): unknown;
-  readonly saveManager?: { markDirty(): void };
+  readonly saveManager?: {
+    markDirty(): void;
+    loadLocal?: () => { readonly data: CitySaveData } | null;
+  };
 }
 
 /** 供渲染层与 UI 层只读消费的完整建造交互快照。 */
@@ -185,6 +189,7 @@ export interface BuildControllerOptions {
 
 /** 建造、清森林、拆除、10 秒撤销与地图检查纯逻辑状态机（零 Pixi 依赖）。 */
 export interface BuildController {
+  getMode(): BuildInteractionMode;
   getSnapshot(nowMs?: number): ReadonlyBuildStateSnapshot;
   subscribe(listener: (snapshot: ReadonlyBuildStateSnapshot) => void): () => void;
   openTray(category?: BuildCategoryId): void;
@@ -247,6 +252,11 @@ interface BuildRuntime {
   demolishRect: TileRectInput | null;
   demolishPreview: DemolishPreview | null;
   activeUndo: UndoRecord | null;
+  cachedCatalog: ReturnType<typeof buildCatalogSnapshot> | null;
+  cachedCatalogSimVersion: number;
+  cachedCatalogBuildVersion: number;
+  cachedCatalogNowMs: number;
+  cachedCatalogHasConstructingReward: boolean;
 }
 
 function clampCoord(value: number): number {
@@ -330,14 +340,37 @@ function buildActiveUndoInfo(rt: BuildRuntime, nowMs: number): ActiveUndoInfo | 
   };
 }
 
-function buildStateSnapshot(rt: BuildRuntime, nowMs: number): ReadonlyBuildStateSnapshot {
-  const state = rt.session.getState();
+function getCachedCatalog(
+  rt: BuildRuntime,
+  nowMs: number,
+): ReturnType<typeof buildCatalogSnapshot> {
+  const simVersion = rt.session.getVersion();
+  if (
+    rt.cachedCatalog &&
+    rt.cachedCatalogSimVersion === simVersion &&
+    rt.cachedCatalogBuildVersion === rt.version &&
+    (!rt.cachedCatalogHasConstructingReward || rt.cachedCatalogNowMs === nowMs)
+  ) {
+    return rt.cachedCatalog;
+  }
   const catalog = buildCatalogSnapshot(
-    state,
+    rt.session.getState(),
     rt.session.getClimate(),
     rt.session.getConfig(),
     nowMs,
   );
+  rt.cachedCatalog = catalog;
+  rt.cachedCatalogSimVersion = simVersion;
+  rt.cachedCatalogBuildVersion = rt.version;
+  rt.cachedCatalogNowMs = nowMs;
+  rt.cachedCatalogHasConstructingReward = catalog.itemsByCategory.rewards.some(
+    (item) => item.rewardStatus === 'constructing',
+  );
+  return catalog;
+}
+
+function buildStateSnapshot(rt: BuildRuntime, nowMs: number): ReadonlyBuildStateSnapshot {
+  const catalog = getCachedCatalog(rt, nowMs);
   return {
     version: rt.version,
     mode: rt.mode,
@@ -463,15 +496,29 @@ function updateRoadStroke(rt: BuildRuntime, x: number, y: number): void {
   const anchor = rt.waypoints[0];
   if (!anchor) return;
   const snapped = snapToEightDirections(anchor.x, anchor.y, x, y, SIM_MAP_SIZE);
-  const endPt: GridPoint = { x: snapped.endX, y: snapped.endY };
-  rt.waypoints = endPt.x === anchor.x && endPt.y === anchor.y ? [anchor] : [anchor, endPt];
+  const nextEndX = snapped.endX;
+  const nextEndY = snapped.endY;
+  const isSingle = nextEndX === anchor.x && nextEndY === anchor.y;
+  const curLast = rt.waypoints[rt.waypoints.length - 1];
+  if (
+    curLast?.x === nextEndX &&
+    curLast.y === nextEndY &&
+    rt.waypoints.length === (isSingle ? 1 : 2)
+  ) {
+    return;
+  }
+  rt.waypoints = isSingle ? [anchor] : [anchor, { x: nextEndX, y: nextEndY }];
   recomputeRoadPreview(rt);
   notifyBuildChange(rt);
 }
 
 function updateDemolishStroke(rt: BuildRuntime, x: number, y: number): void {
-  const state = rt.session.getState();
+  const targetIdx = tileIndexOf(x, y, SIM_MAP_SIZE);
   const prevTile = rt.demolishDragTiles[rt.demolishDragTiles.length - 1];
+  if (prevTile === targetIdx && rt.demolishRect?.x1 === x && rt.demolishRect.y1 === y) {
+    return;
+  }
+  const state = rt.session.getState();
   const prevX = prevTile !== undefined ? tileXOf(prevTile, SIM_MAP_SIZE) : x;
   const prevY = prevTile !== undefined ? tileYOf(prevTile, SIM_MAP_SIZE) : y;
   pushLineTiles(rt.demolishDragTiles, prevX, prevY, x, y);
@@ -494,6 +541,7 @@ function updateToolStroke(rt: BuildRuntime, tileX: number, tileY: number): void 
     return;
   }
   if (rt.activeTool === 'clear_forest' && rt.clearForestRect) {
+    if (rt.clearForestRect.x1 === x && rt.clearForestRect.y1 === y) return;
     rt.clearForestRect = { x0: rt.clearForestRect.x0, y0: rt.clearForestRect.y0, x1: x, y1: y };
     recomputeClearForestPreview(rt);
     notifyBuildChange(rt);
@@ -502,6 +550,29 @@ function updateToolStroke(rt: BuildRuntime, tileX: number, tileY: number): void 
   if (rt.activeTool === 'demolish') {
     updateDemolishStroke(rt, x, y);
   }
+}
+
+function resolveHandleTargetPoint(
+  waypoints: readonly GridPoint[],
+  handleIdx: number,
+  x: number,
+  y: number,
+): GridPoint {
+  const lastIdx = waypoints.length - 1;
+  if (waypoints.length === 1) return { x, y };
+  if (handleIdx === 0) {
+    const anchor = waypoints[1];
+    if (!anchor) return { x, y };
+    const snapped = snapToEightDirections(anchor.x, anchor.y, x, y, SIM_MAP_SIZE);
+    return { x: snapped.endX, y: snapped.endY };
+  }
+  if (handleIdx === lastIdx) {
+    const anchor = waypoints[lastIdx - 1];
+    if (!anchor) return { x, y };
+    const snapped = snapToEightDirections(anchor.x, anchor.y, x, y, SIM_MAP_SIZE);
+    return { x: snapped.endX, y: snapped.endY };
+  }
+  return { x, y };
 }
 
 function applyDragHandle(
@@ -516,24 +587,13 @@ function applyDragHandle(
   const lastIdx = rt.waypoints.length - 1;
   if (handleIdx < 0 || handleIdx > lastIdx) return rt.roadPreview;
 
-  const nextWaypoints = rt.waypoints.map((pt) => ({ ...pt }));
-  if (rt.waypoints.length === 1) {
-    nextWaypoints[0] = { x, y };
-  } else if (handleIdx === 0) {
-    const anchor = nextWaypoints[1];
-    if (anchor) {
-      const snapped = snapToEightDirections(anchor.x, anchor.y, x, y, SIM_MAP_SIZE);
-      nextWaypoints[0] = { x: snapped.endX, y: snapped.endY };
-    }
-  } else if (handleIdx === lastIdx) {
-    const anchor = nextWaypoints[lastIdx - 1];
-    if (anchor) {
-      const snapped = snapToEightDirections(anchor.x, anchor.y, x, y, SIM_MAP_SIZE);
-      nextWaypoints[lastIdx] = { x: snapped.endX, y: snapped.endY };
-    }
-  } else {
-    nextWaypoints[handleIdx] = { x, y };
+  const target = resolveHandleTargetPoint(rt.waypoints, handleIdx, x, y);
+  const current = rt.waypoints[handleIdx];
+  if (current?.x === target.x && current.y === target.y) {
+    return rt.roadPreview;
   }
+  const nextWaypoints = rt.waypoints.map((pt) => ({ ...pt }));
+  nextWaypoints[handleIdx] = target;
 
   rt.waypoints = nextWaypoints;
   const preview = recomputeRoadPreview(rt);
@@ -659,8 +719,8 @@ function executeConfirmRoad(rt: BuildRuntime, nowMs: number): CommitActionResult
   }
   rt.activeUndo = result.undoRecord;
   clearDraftState(rt);
-  dispatchSyncDelta(rt, result.syncDelta);
   finalizeMutation(rt, dirtyTiles, nowMs);
+  dispatchSyncDelta(rt, result.syncDelta);
   return result;
 }
 
@@ -682,8 +742,8 @@ function executeConfirmClearForest(rt: BuildRuntime, nowMs: number): CommitActio
   rt.activeUndo = result.undoRecord;
   const dirtyTiles = [...preview.forestTiles];
   clearDraftState(rt);
-  dispatchSyncDelta(rt, result.syncDelta);
   finalizeMutation(rt, dirtyTiles, nowMs);
+  dispatchSyncDelta(rt, result.syncDelta);
   return result;
 }
 
@@ -696,8 +756,8 @@ function executeConfirmDemolish(rt: BuildRuntime, nowMs: number): CommitActionRe
   if (!result.ok) return result;
   rt.activeUndo = result.undoRecord;
   clearDraftState(rt);
-  dispatchSyncDelta(rt, result.syncDelta);
   finalizeMutation(rt, dirtyTiles, nowMs);
+  dispatchSyncDelta(rt, result.syncDelta);
   return result;
 }
 
@@ -715,8 +775,8 @@ function executeUndoLast(rt: BuildRuntime, nowMs: number): UndoResult {
     return result;
   }
   rt.activeUndo = null;
-  dispatchSyncDelta(rt, result.syncDelta);
   finalizeMutation(rt, dirtyTiles, nowMs);
+  dispatchSyncDelta(rt, result.syncDelta);
   return result;
 }
 
@@ -739,8 +799,8 @@ function executeCancelConstruction(
   if (rt.activeUndo?.createdConstructionIds.includes(constructionId)) {
     rt.activeUndo = null;
   }
-  dispatchSyncDelta(rt, result.syncDelta);
   finalizeMutation(rt, dirtyTiles, nowMs);
+  dispatchSyncDelta(rt, result.syncDelta);
   return result;
 }
 
@@ -906,18 +966,13 @@ function executeToggleBuiltIntersection(
   const state = rt.session.getState();
   const result = toggleIntersectionKind(state, tileIndex, nowMs, rt.session.getConfig());
   if (!result.ok) return result;
-  dispatchSyncDelta(rt, result.syncDelta);
   finalizeMutation(rt, [result.tileIndex], nowMs);
+  dispatchSyncDelta(rt, result.syncDelta);
   return result;
 }
 
 function checkCategoryNewTag(rt: BuildRuntime, category?: BuildCategoryId): boolean {
-  const catalog = buildCatalogSnapshot(
-    rt.session.getState(),
-    rt.session.getClimate(),
-    rt.session.getConfig(),
-    rt.nowMs(),
-  );
+  const catalog = getCachedCatalog(rt, rt.nowMs());
   if (!category) return catalog.hasAnyNew;
   return catalog.categories.some((c) => c.id === category && c.hasNew);
 }
@@ -973,6 +1028,10 @@ function createBuildToolActions(rt: BuildRuntime) {
 }
 
 function createBuildStrokeActions(rt: BuildRuntime) {
+  const clearDraftAndNotify = () => {
+    clearDraftState(rt);
+    notifyBuildChange(rt);
+  };
   return {
     beginStroke: (tileX: number, tileY: number) => {
       beginToolStroke(rt, tileX, tileY);
@@ -985,14 +1044,8 @@ function createBuildStrokeActions(rt: BuildRuntime) {
       rt.isDrawingStroke = false;
       notifyBuildChange(rt);
     },
-    cancelActiveStroke() {
-      clearDraftState(rt);
-      notifyBuildChange(rt);
-    },
-    discardPreview() {
-      clearDraftState(rt);
-      notifyBuildChange(rt);
-    },
+    cancelActiveStroke: clearDraftAndNotify,
+    discardPreview: clearDraftAndNotify,
     dragHandle: (handleIdx: number, tileX: number, tileY: number) =>
       applyDragHandle(rt, handleIdx, tileX, tileY),
     appendSegmentFromEndpoint: (endpoint: 'start' | 'end', tileX: number, tileY: number) =>
@@ -1101,9 +1154,15 @@ export function createBuildController(options: BuildControllerOptions): BuildCon
     demolishRect: null,
     demolishPreview: null,
     activeUndo: null,
+    cachedCatalog: null,
+    cachedCatalogSimVersion: 0,
+    cachedCatalogBuildVersion: 0,
+    cachedCatalogNowMs: -1,
+    cachedCatalogHasConstructingReward: false,
   };
 
   return {
+    getMode: () => rt.mode,
     getSnapshot: (nowMs) => buildStateSnapshot(rt, nowMs ?? rt.nowMs()),
     subscribe(listener) {
       rt.listeners.add(listener);

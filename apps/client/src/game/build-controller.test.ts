@@ -488,4 +488,56 @@ describe('build-controller 建造、清森林、拆除、撤销与检查状态�
     expect(reloadedCtrl.hasAnyNewTag()).toBe(false);
     expect(reloadedSession.getRenderSnapshot().clearedForestTiles).toBe(2);
   });
+
+  it('托盘解锁等级严格对齐 10 级解锁表、同格微移去重不重复通知、且先落盘版本再分发同步增量', () => {
+    const terrain = makeTestTerrain();
+    const session = createCitySimSession({ terrain, money: 5_000_000, level: 10 });
+
+    const seenVersionsDuringSync: number[] = [];
+    const ctrl = createBuildController({
+      session,
+      syncController: {
+        enqueueLocalChanges: () => {
+          seenVersionsDuringSync.push(session.getVersion());
+        },
+      },
+      nowMs: () => 1_000,
+    });
+
+    const items = new Map(
+      ctrl.getSnapshot(1_000).catalogItems.map((it) => [it.id, it.unlockLevel]),
+    );
+    expect(items.get('rail_passenger_station')).toBe(3);
+    expect(items.get('zone_agriculture')).toBe(2);
+    expect(items.get('fire_station')).toBe(3);
+    expect(items.get('hospital')).toBe(4);
+    expect(items.get('groundwater_plant')).toBe(1);
+    expect(items.get('wind_power_plant')).toBe(5);
+    expect(items.get('solar_power_plant')).toBe(5);
+    expect(items.get('domestic_airport')).toBe(8);
+    expect(items.get('park')).toBe(4);
+
+    // 同格拖动去重：重复传入相同吸附终点不触发多余回调
+    expect(ctrl.getMode()).toBe('idle');
+    ctrl.selectTool('two_lane');
+    expect(ctrl.getMode()).toBe('build');
+    const listener = vi.fn();
+    const unsub = ctrl.subscribe(listener);
+    ctrl.beginStroke(10, 10);
+    ctrl.updateStroke(14, 10);
+    const countAfterMove = listener.mock.calls.length;
+    ctrl.updateStroke(14, 10);
+    expect(listener.mock.calls.length).toBe(countAfterMove);
+    ctrl.endStroke();
+
+    const countAfterEnd = listener.mock.calls.length;
+    ctrl.dragHandle(1, 14, 10);
+    expect(listener.mock.calls.length).toBe(countAfterEnd);
+
+    // 确认建造时先完成 finalizeMutation（session.version 已递增）再调用 enqueueLocalChanges
+    const verBeforeCommit = session.getVersion();
+    expect(ctrl.confirmPreview(1_000).ok).toBe(true);
+    expect(seenVersionsDuringSync).toEqual([verBeforeCommit + 1]);
+    unsub();
+  });
 });

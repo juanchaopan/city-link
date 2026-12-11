@@ -17,6 +17,15 @@ import {
   TERRAIN_VERSION,
   type TerrainData,
 } from '@city-link/terrain/codec';
+import {
+  addRoadSegment,
+  createCitySimState,
+  decodeCitySave,
+  encodeCitySave,
+  exportCitySave,
+  SIM_MAP_SIZE,
+  tileIndexOf,
+} from '@city-link/sim';
 import { describe, expect, it, vi } from 'vitest';
 import { type GameClient, GameClientError, type ResumeSessionParams } from '../net/game-client';
 import { buildSyncQueueStorageKey } from '../net/sync-queue';
@@ -2126,5 +2135,90 @@ describe('N2 版本更新、N3 维护态与同步状态接入', () => {
     await flow.requestNeighbors();
     expect(getCityNeighbors).toHaveBeenCalledTimes(2);
     expect(flow.store.get()).toMatchObject({ screen: 'city', neighborsStatus: 'ready' });
+  });
+
+  it('进城自动从本地 CTSV v2 存档加载 CitySimSession，退后台上传真实模拟存档而非空白初始城', async () => {
+    const city = makeCity({ cityId: 'city-ctsv-v2', saveSeq: 2, syncSeq: 2 });
+    const seedState = createCitySimState({ money: 3_200_000, level: 2, saveSeq: 2 });
+    addRoadSegment(seedState, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [
+        tileIndexOf(10, 10, SIM_MAP_SIZE),
+        tileIndexOf(11, 10, SIM_MAP_SIZE),
+        tileIndexOf(12, 10, SIM_MAP_SIZE),
+      ],
+    });
+    const encodedSeed = encodeCitySave(exportCitySave(seedState));
+
+    const binaryMap = new Map<string, Uint8Array>([
+      [buildLocalSaveSlotKey(city.cityId, 'a'), encodedSeed.bytes],
+    ]);
+    const storage = createMemoryStorage({
+      [buildLocalSaveMetaKey(city.cityId)]: JSON.stringify({
+        activeSlot: 'a',
+        saveSeq: 2,
+        saveHash: encodedSeed.saveHash,
+        savedAt: BASE_TIME,
+      }),
+    });
+    const binaryStorage: SaveBinaryStorage = {
+      readLocalBytes: (k) => binaryMap.get(k)?.slice() ?? null,
+      writeLocalBytes: (k, bytes) => {
+        binaryMap.set(k, bytes.slice());
+      },
+      removeLocalBytes: (k) => {
+        binaryMap.delete(k);
+      },
+    };
+    const uploadedBytes: Uint8Array[] = [];
+    const flow = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(makeEnterResult({ state: 'active_city', sessionId: 's1', city })),
+        ),
+        downloadTerrain: vi.fn(() => Promise.resolve(SAMPLE_TERRAIN_BYTES)),
+      }),
+      storage,
+      binaryStorage,
+      cloudStorage: {
+        uploadCloudFile: vi.fn((_path: string, bytes: Uint8Array) => {
+          uploadedBytes.push(bytes.slice());
+          return Promise.resolve('cloud://saves/city-ctsv-v2/full.ctsv.gz');
+        }),
+        downloadCloudFile: vi.fn(() => Promise.resolve(encodedSeed.bytes)),
+      },
+      now: () => BASE_TIME,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    await flow.start();
+    const session = flow.getCitySimSession();
+    expect(session).not.toBeNull();
+    expect(session?.getRenderSnapshot(BASE_TIME).roads).toHaveLength(1);
+
+    // 新增第二段道路并标记脏后退后台，云端应上传包含 2 段道路的真实 CTSV v2 存档
+    if (session) {
+      addRoadSegment(session.getState(), {
+        grade: 'four_lane',
+        elevated: false,
+        tiles: [
+          tileIndexOf(20, 20, SIM_MAP_SIZE),
+          tileIndexOf(21, 20, SIM_MAP_SIZE),
+          tileIndexOf(22, 20, SIM_MAP_SIZE),
+        ],
+      });
+      session.notifyStateMutated();
+    }
+    flow.getSyncController()?.saveManager.markDirty();
+    flow.handleHide();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(uploadedBytes).toHaveLength(1);
+    const decodedUploaded = decodeCitySave(uploadedBytes[0] ?? new Uint8Array());
+    expect(decodedUploaded.header.schemaVersion).toBe(2);
+    expect(decodedUploaded.roads).toHaveLength(2);
+    flow.dispose();
   });
 });

@@ -331,7 +331,7 @@ function createTimeRowButton(clock: GameClockSnapshot, onPress?: () => void): Ti
   };
 }
 
-interface MoneyPillHandle {
+export interface MoneyPillHandle {
   readonly view: ButtonContainer;
   getWidth(): number;
   update(moneyFen: number): void;
@@ -376,7 +376,8 @@ function createMoneyPlusBadge(): Container {
   return plusBtn;
 }
 
-function createMoneyPill(
+/** 创建主界面与建造模式共用的顶部资金胶囊（支持原地更新金额而不重建容器）。 */
+export function createMoneyPill(
   moneyFen: number,
   netIncomeNegative: boolean,
   onPress?: () => void,

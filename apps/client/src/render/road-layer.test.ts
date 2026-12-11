@@ -299,4 +299,36 @@ describe('road-layer 2.5D 等距投影反查、分块道路绘制与交互虚影
 
     mapView.destroy();
   });
+
+  it('精细模式下 setSimSnapshot 携带脏块立即同步重建可见块，显式空数组与 refreshRoadOverlay 不标脏分块', () => {
+    const terrain = makeMixedTerrain();
+    const session = createCitySimSession({ terrain, money: 500_000, level: 2 });
+    const state = session.getState();
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 6 }, (_, i) => tileIndexOf(10 + i, 12, SIM_MAP_SIZE)),
+    });
+    rebuildRoadGridAndGraph(state);
+
+    const mapView = createCityMapView({ terrain, viewport: { width: 390, height: 844 } });
+    const focus = tileCenterToWorld(terrain, 12, 12);
+    mapView.setCameraInstant(focus.x, focus.y, ZOOM_TIERS.street);
+
+    // 传入脏分块 (0, 0) 后不调用 update，首帧即已完成可见精细块与道路 Graphics 重建（无蓝洞）
+    const snap = session.getRenderSnapshot(1_000);
+    mapView.setSimSnapshot(snap, [{ cx: 0, cy: 0 }]);
+    const afterDirty = mapView.getRenderStats();
+    expect(afterDirty.renderMode).toBe('detailed');
+    expect(afterDirty.roadLayer.visibleChunkGraphicsCount).toBeGreaterThan(0);
+    expect(afterDirty.roadLayer.dirtyChunkCount).toBe(0);
+
+    // 显式空数组 dirtyChunks: [] 与 refreshRoadOverlay 仅刷新叠层，不标脏任何分块
+    mapView.setSimSnapshot(snap, []);
+    expect(mapView.getRenderStats().roadLayer.dirtyChunkCount).toBe(0);
+    mapView.refreshRoadOverlay(snap);
+    expect(mapView.getRenderStats().roadLayer.dirtyChunkCount).toBe(0);
+
+    mapView.destroy();
+  });
 });

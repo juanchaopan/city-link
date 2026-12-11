@@ -44,6 +44,7 @@ export interface StartFlowUiActions {
   readonly onRestartUpdate: () => void;
   readonly onRequestNeighbors?: () => void;
   readonly getBuildSyncSink?: () => BuildSyncSink | undefined;
+  readonly getSimSession?: () => CitySimSession | undefined;
   readonly onSpeedUpRequest?: (constructionId: number) => void;
   readonly simSession?: CitySimSession;
   readonly buildController?: BuildController;

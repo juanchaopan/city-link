@@ -12,7 +12,6 @@ import type { ChunkCoord } from './chunk-atlas';
 import {
   CHUNK_TILES,
   CHUNKS_PER_AXIS,
-  MAP_SIZE,
   type MapCamera,
   type MapRenderMode,
   type ScreenPoint,
@@ -209,12 +208,24 @@ export class RoadLayer {
     this.view.addChild(this.builtChunkLayer, this.overlayGraphics);
   }
 
-  /** 更新只读模拟快照，标脏涉及分块与动态叠层。 */
+  /** 仅刷新动态叠层（工地进度、完工闪光等），不重建分块索引也不标脏分块。 */
+  refreshOverlay(snapshot: ReadonlyRoadRenderSnapshot | null): void {
+    if (this.destroyed) return;
+    this.snapshot = snapshot;
+    this.overlayDirty = true;
+    this.redrawOverlayIfNeeded();
+  }
+
+  /** 更新只读模拟快照，标脏涉及分块与动态叠层；显式空数组 `[]` 仅刷新动态叠层。 */
   setSnapshot(
     snapshot: ReadonlyRoadRenderSnapshot | null,
     dirtyChunks?: readonly { cx: number; cy: number }[],
   ): void {
     if (this.destroyed) return;
+    if (dirtyChunks?.length === 0) {
+      this.refreshOverlay(snapshot);
+      return;
+    }
     const prevChunkKeys = new Set(this.indexed.byChunk.keys());
     this.snapshot = snapshot;
     this.indexed = indexSnapshotByChunk(snapshot);
@@ -404,32 +415,4 @@ export class RoadLayer {
     this.overlayGraphics.destroy();
     this.view.destroy({ children: true });
   }
-}
-
-export function resolveRoadTileCenterScreen(
-  terrain: TerrainData,
-  camera: MapCamera,
-  tileX: number,
-  tileY: number,
-  elevated = false,
-): ScreenPoint {
-  const lift = elevated ? ELEVATED_VISUAL_OFFSET_Y : 0;
-  const world = tileCenterToWorld(terrain, tileX, tileY, lift);
-  return camera.worldToScreen(world.x, world.y);
-}
-
-/** 根据格索引换算所在格子的屏幕中心坐标。 */
-export function resolveTileIndexScreen(
-  terrain: TerrainData,
-  camera: MapCamera,
-  tileIndex: number,
-  elevated = false,
-): ScreenPoint {
-  return resolveRoadTileCenterScreen(
-    terrain,
-    camera,
-    tileIndex % MAP_SIZE,
-    Math.floor(tileIndex / MAP_SIZE),
-    elevated,
-  );
 }

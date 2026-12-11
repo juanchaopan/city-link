@@ -14,6 +14,7 @@ const EXPECTED_SIGNATURES: Record<
   { readonly requiredLabels: readonly string[]; readonly requiredTextSubstr?: string }
 > = {
   D1: { requiredLabels: ['build-tray-root', 'build-tray-demolish'] },
+  D2: { requiredLabels: ['build-tray-root'], requiredTextSubstr: '城里已有' },
   D3: { requiredLabels: ['build-price-bubble', 'build-preview-confirm'] },
   D4: { requiredLabels: ['build-price-bubble'], requiredTextSubstr: '匝道' },
   D7: {
@@ -27,6 +28,14 @@ const EXPECTED_SIGNATURES: Record<
   },
   D12: { requiredLabels: ['build-option-strip-highway-elev', 'build-option-strip-interchange'] },
   D15: { requiredLabels: ['build-price-bubble'], requiredTextSubstr: '含桥' },
+  E3: {
+    requiredLabels: ['road-inspect-bubble-content', 'road-inspect-flow-button'],
+    requiredTextSubstr: '四车道',
+  },
+  E8: {
+    requiredLabels: ['intersection-bubble-content', 'intersection-toggle-button'],
+    requiredTextSubstr: '环岛',
+  },
 };
 
 const METRICS: UiLayoutMetrics = {

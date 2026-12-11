@@ -1,6 +1,7 @@
+import type { BuildingType } from '@city-link/protocol';
 import type { DemolishPreview } from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
-import { Container, Graphics, Rectangle } from 'pixi.js';
+import { Container, type FederatedPointerEvent, Graphics, Rectangle } from 'pixi.js';
 import type { MapInspectResult } from '../../game/build-controller';
 import type { ReadonlyRoadRenderSnapshot } from '../../game/city-sim-bridge';
 import { createActionButton } from '../components';
@@ -16,6 +17,7 @@ export const CANCEL_HOLD_DURATION_MS = 1_000;
 const SPEEDUP_INSTANT_THRESHOLD_MS = 30 * 60 * 1_000;
 
 export type ConstructionInspectInfo = Extract<MapInspectResult, { kind: 'construction' }>;
+export type FacilityInspectInfo = Extract<MapInspectResult, { kind: 'facility' }>;
 export type RoadInspectInfo = Extract<MapInspectResult, { kind: 'road' }>;
 export type IntersectionInspectInfo = Extract<MapInspectResult, { kind: 'intersection' }>;
 
@@ -24,11 +26,19 @@ export interface ConstructionBubbleCallbacks {
   readonly onConfirmCancel: (constructionId: number) => void;
 }
 
+export interface ConstructionProgressPatch {
+  readonly progress: number;
+  readonly remainingMs: number;
+  readonly estimatedCancelRefund: number;
+}
+
 export interface ConstructionBubbleContentHandle {
   readonly content: Container;
   readonly width: number;
   readonly height: number;
   step(deltaMs: number): void;
+  updateProgress(patch: ConstructionProgressPatch): void;
+  cancelHold(): void;
   getHoldProgress(): number;
   destroy(): void;
 }
@@ -45,17 +55,21 @@ function stopDown(target: Container): void {
   });
 }
 
-function drawGreenProgressBar(width: number, height: number, progress: number): Graphics {
+function redrawGreenProgressBar(
+  g: Graphics,
+  width: number,
+  height: number,
+  progress: number,
+): void {
   const clamped = Math.max(0, Math.min(1, progress));
-  const g = new Graphics()
-    .roundRect(0, 0, width, height, height / 2)
+  g.clear();
+  g.roundRect(0, 0, width, height, height / 2)
     .fill(color.parchmentDark)
     .stroke({ color: color.parchmentBorder, width: 1.4 });
   const fillW = Math.round((width - 4) * clamped);
   if (fillW > 2) {
     g.roundRect(2, 2, fillW, height - 4, (height - 4) / 2).fill(color.green);
   }
-  return g;
 }
 
 function drawHoldCancelButtonVisual(
@@ -91,7 +105,68 @@ export function formatSpeedUpLabel(remainingMs: number): string {
 interface HoldCancelButtonHandle {
   readonly view: Container;
   step(deltaMs: number): void;
+  updateRefund(refundFen: number): void;
+  cancelHold(): void;
   getHoldProgress(): number;
+}
+
+interface HoldButtonState {
+  readonly view: Container;
+  readonly bg: Graphics;
+  readonly label: ReturnType<typeof createText>;
+  readonly width: number;
+  readonly onConfirmed: () => void;
+  holdElapsedMs: number;
+  holding: boolean;
+  activePointerId: number | null;
+  triggered: boolean;
+  lastRefundFen: number;
+}
+
+function resetHoldButtonState(st: HoldButtonState): void {
+  st.holding = false;
+  st.activePointerId = null;
+  if (st.triggered) return;
+  st.holdElapsedMs = 0;
+  drawHoldCancelButtonVisual(st.bg, st.width, size.minTouch, 0);
+}
+
+function bindHoldButtonEvents(st: HoldButtonState): void {
+  const onPointerEnd = (e: FederatedPointerEvent) => {
+    if (!st.holding) return;
+    if (st.activePointerId !== null && e.pointerId !== st.activePointerId) return;
+    resetHoldButtonState(st);
+  };
+  st.view.on('pointerdown', (e: FederatedPointerEvent) => {
+    e.stopPropagation();
+    if (st.triggered || st.holding) return;
+    st.activePointerId = e.pointerId;
+    st.holding = true;
+    st.holdElapsedMs = 0;
+    drawHoldCancelButtonVisual(st.bg, st.width, size.minTouch, 0);
+  });
+  st.view.on('pointerup', onPointerEnd);
+  st.view.on('pointerupoutside', onPointerEnd);
+  st.view.on('pointercancel', onPointerEnd);
+  st.view.on('pointerout', onPointerEnd);
+  st.view.on('pointerleave', onPointerEnd);
+}
+
+function stepHoldButtonState(st: HoldButtonState, deltaMs: number): void {
+  if (!st.holding || st.triggered) return;
+  st.holdElapsedMs = Math.min(CANCEL_HOLD_DURATION_MS, st.holdElapsedMs + Math.max(0, deltaMs));
+  drawHoldCancelButtonVisual(
+    st.bg,
+    st.width,
+    size.minTouch,
+    st.holdElapsedMs / CANCEL_HOLD_DURATION_MS,
+  );
+  if (st.holdElapsedMs >= CANCEL_HOLD_DURATION_MS) {
+    st.holding = false;
+    st.activePointerId = null;
+    st.triggered = true;
+    st.onConfirmed();
+  }
 }
 
 function createHoldCancelButton(params: {
@@ -100,19 +175,15 @@ function createHoldCancelButton(params: {
   readonly initialHoldProgress: number;
   readonly onConfirmed: () => void;
 }): HoldCancelButtonHandle {
-  const { width, refundFen, onConfirmed } = params;
+  const { width, onConfirmed } = params;
   const view = new Container();
   view.label = 'construction-cancel-hold-button';
   const bg = new Graphics();
-
-  let holdElapsedMs =
-    Math.max(0, Math.min(1, params.initialHoldProgress)) * CANCEL_HOLD_DURATION_MS;
-  let holding = false;
-  let triggered = false;
-  drawHoldCancelButtonVisual(bg, width, size.minTouch, holdElapsedMs / CANCEL_HOLD_DURATION_MS);
+  const initialMs = Math.max(0, Math.min(1, params.initialHoldProgress)) * CANCEL_HOLD_DURATION_MS;
+  drawHoldCancelButtonVisual(bg, width, size.minTouch, initialMs / CANCEL_HOLD_DURATION_MS);
 
   const label = createText(
-    `按住 退 ${formatCardMoney(refundFen)}`,
+    `按住 退 ${formatCardMoney(params.refundFen)}`,
     { fill: color.textPrimary, fontSize: fontSize.xs, fontWeight: 'bold' },
     false,
   );
@@ -122,36 +193,34 @@ function createHoldCancelButton(params: {
   view.eventMode = 'static';
   view.hitArea = new Rectangle(0, 0, width, size.minTouch);
 
-  const resetHold = () => {
-    holding = false;
-    if (triggered) return;
-    holdElapsedMs = 0;
-    drawHoldCancelButtonVisual(bg, width, size.minTouch, 0);
+  const st: HoldButtonState = {
+    view,
+    bg,
+    label,
+    width,
+    onConfirmed,
+    holdElapsedMs: initialMs,
+    holding: false,
+    activePointerId: null,
+    triggered: false,
+    lastRefundFen: params.refundFen,
   };
-  view.on('pointerdown', (e) => {
-    e.stopPropagation();
-    if (triggered) return;
-    holding = true;
-    holdElapsedMs = 0;
-    drawHoldCancelButtonVisual(bg, width, size.minTouch, 0);
-  });
-  view.on('pointerup', resetHold);
-  view.on('pointerupoutside', resetHold);
-  view.on('pointercancel', resetHold);
+  bindHoldButtonEvents(st);
 
   return {
     view,
-    step(deltaMs) {
-      if (!holding || triggered) return;
-      holdElapsedMs = Math.min(CANCEL_HOLD_DURATION_MS, holdElapsedMs + Math.max(0, deltaMs));
-      drawHoldCancelButtonVisual(bg, width, size.minTouch, holdElapsedMs / CANCEL_HOLD_DURATION_MS);
-      if (holdElapsedMs >= CANCEL_HOLD_DURATION_MS) {
-        holding = false;
-        triggered = true;
-        onConfirmed();
-      }
+    step: (deltaMs) => {
+      stepHoldButtonState(st, deltaMs);
     },
-    getHoldProgress: () => holdElapsedMs / CANCEL_HOLD_DURATION_MS,
+    updateRefund(refundFen) {
+      if (refundFen === st.lastRefundFen) return;
+      st.lastRefundFen = refundFen;
+      label.text = `按住 退 ${formatCardMoney(refundFen)}`;
+    },
+    cancelHold: () => {
+      resetHoldButtonState(st);
+    },
+    getHoldProgress: () => st.holdElapsedMs / CANCEL_HOLD_DURATION_MS,
   };
 }
 
@@ -159,14 +228,20 @@ function populateConstructionInfo(
   content: Container,
   width: number,
   info: ConstructionInspectInfo,
-): void {
+): {
+  readonly bar: Graphics;
+  readonly barWidth: number;
+  readonly timeText: ReturnType<typeof createText>;
+} {
   const title = createText(
     info.title,
     { fill: color.ink, fontSize: fontSize.title, fontWeight: 'bold' },
     false,
   );
   title.position.set(space.m, space.m);
-  const bar = drawGreenProgressBar(width - space.m * 2, 12, info.progress);
+  const barWidth = width - space.m * 2;
+  const bar = new Graphics();
+  redrawGreenProgressBar(bar, barWidth, 12, info.progress);
   bar.position.set(space.m, 38);
   const remainSec = Math.max(0, Math.ceil(info.remainingMs / 1_000));
   const timeText = createText(
@@ -177,6 +252,120 @@ function populateConstructionInfo(
   timeText.label = 'construction-remaining-text';
   timeText.position.set(space.m, 56);
   content.addChild(title, bar, timeText);
+  return { bar, barWidth, timeText };
+}
+
+function createSpeedUpButton(params: {
+  readonly label: string;
+  readonly width: number;
+  readonly y: number;
+  readonly onPress: () => void;
+}): ButtonContainer {
+  const btn = createActionButton({
+    label: params.label,
+    variant: 'gold',
+    width: params.width,
+    height: size.minTouch,
+    fontSize: fontSize.caption,
+    onPress: params.onPress,
+  });
+  btn.label = 'construction-speedup-button';
+  btn.position.set(space.m, params.y);
+  stopDown(btn);
+  return btn;
+}
+
+interface ConstructionBubbleState {
+  readonly content: Container;
+  readonly bar: Graphics;
+  readonly barWidth: number;
+  readonly timeText: ReturnType<typeof createText>;
+  readonly cancelBtn: HoldCancelButtonHandle;
+  readonly btnW: number;
+  readonly btnY: number;
+  readonly onSpeedUp: () => void;
+  speedBtn: ButtonContainer;
+  lastSpeedLabel: string;
+  lastRemainSec: number;
+  lastProgressBucket: number;
+}
+
+function applyConstructionProgressPatch(
+  st: ConstructionBubbleState,
+  patch: ConstructionProgressPatch,
+): void {
+  const nextBucket = Math.round(patch.progress * 100);
+  if (nextBucket !== st.lastProgressBucket) {
+    st.lastProgressBucket = nextBucket;
+    redrawGreenProgressBar(st.bar, st.barWidth, 12, patch.progress);
+  }
+  const nextSec = Math.max(0, Math.ceil(patch.remainingMs / 1_000));
+  if (nextSec !== st.lastRemainSec) {
+    st.lastRemainSec = nextSec;
+    st.timeText.text = `⏱ ${formatCountdown(nextSec)}`;
+  }
+  const nextSpeedLabel = formatSpeedUpLabel(patch.remainingMs);
+  if (nextSpeedLabel !== st.lastSpeedLabel) {
+    st.lastSpeedLabel = nextSpeedLabel;
+    st.content.removeChild(st.speedBtn);
+    st.speedBtn.destroy({ children: true });
+    st.speedBtn = createSpeedUpButton({
+      label: nextSpeedLabel,
+      width: st.btnW,
+      y: st.btnY,
+      onPress: st.onSpeedUp,
+    });
+    st.content.addChild(st.speedBtn);
+  }
+  st.cancelBtn.updateRefund(patch.estimatedCancelRefund);
+}
+
+function buildConstructionBubbleState(
+  info: ConstructionInspectInfo,
+  callbacks: ConstructionBubbleCallbacks,
+  initialHoldProgress: number,
+): ConstructionBubbleState {
+  const width = 266;
+  const height = 140;
+  const content = new Container();
+  content.label = 'construction-bubble-content';
+  const { bar, barWidth, timeText } = populateConstructionInfo(content, width, info);
+  const btnW = Math.floor((width - space.m * 3) / 2);
+  const btnY = height - size.minTouch - space.m;
+  const onSpeedUp = () => {
+    callbacks.onSpeedUpRequest?.(info.constructionId);
+  };
+  const initialSpeedLabel = formatSpeedUpLabel(info.remainingMs);
+  const speedBtn = createSpeedUpButton({
+    label: initialSpeedLabel,
+    width: btnW,
+    y: btnY,
+    onPress: onSpeedUp,
+  });
+  const cancelBtn = createHoldCancelButton({
+    width: btnW,
+    refundFen: info.estimatedCancelRefund,
+    initialHoldProgress,
+    onConfirmed: () => {
+      callbacks.onConfirmCancel(info.constructionId);
+    },
+  });
+  cancelBtn.view.position.set(space.m * 2 + btnW, btnY);
+  content.addChild(speedBtn, cancelBtn.view);
+  return {
+    content,
+    bar,
+    barWidth,
+    timeText,
+    cancelBtn,
+    btnW,
+    btnY,
+    onSpeedUp,
+    speedBtn,
+    lastSpeedLabel: initialSpeedLabel,
+    lastRemainSec: Math.max(0, Math.ceil(info.remainingMs / 1_000)),
+    lastProgressBucket: Math.round(info.progress * 100),
+  };
 }
 
 /** 创建 D8 工地气泡内容：工程名、进度条、剩余时间、金色加速按钮与按住 1 秒取消按钮。 */
@@ -185,49 +374,23 @@ export function createConstructionBubbleContent(
   callbacks: ConstructionBubbleCallbacks,
   options?: { readonly initialHoldProgress?: number },
 ): ConstructionBubbleContentHandle {
-  const width = 266;
-  const height = 140;
-  const content = new Container();
-  content.label = 'construction-bubble-content';
-  populateConstructionInfo(content, width, info);
-
-  const btnW = Math.floor((width - space.m * 3) / 2);
-  const btnY = height - size.minTouch - space.m;
-  const speedBtn = createActionButton({
-    label: formatSpeedUpLabel(info.remainingMs),
-    variant: 'gold',
-    width: btnW,
-    height: size.minTouch,
-    fontSize: fontSize.caption,
-    onPress: () => {
-      callbacks.onSpeedUpRequest?.(info.constructionId);
-    },
-  });
-  speedBtn.label = 'construction-speedup-button';
-  speedBtn.position.set(space.m, btnY);
-  stopDown(speedBtn);
-
-  const cancelBtn = createHoldCancelButton({
-    width: btnW,
-    refundFen: info.estimatedCancelRefund,
-    initialHoldProgress: options?.initialHoldProgress ?? 0,
-    onConfirmed: () => {
-      callbacks.onConfirmCancel(info.constructionId);
-    },
-  });
-  cancelBtn.view.position.set(space.m * 2 + btnW, btnY);
-  content.addChild(speedBtn, cancelBtn.view);
-
+  const st = buildConstructionBubbleState(info, callbacks, options?.initialHoldProgress ?? 0);
   return {
-    content,
-    width,
-    height,
+    content: st.content,
+    width: 266,
+    height: 140,
     step: (deltaMs) => {
-      cancelBtn.step(deltaMs);
+      st.cancelBtn.step(deltaMs);
     },
-    getHoldProgress: () => cancelBtn.getHoldProgress(),
+    updateProgress: (patch) => {
+      applyConstructionProgressPatch(st, patch);
+    },
+    cancelHold: () => {
+      st.cancelBtn.cancelHold();
+    },
+    getHoldProgress: () => st.cancelBtn.getHoldProgress(),
     destroy() {
-      content.destroy({ children: true });
+      st.content.destroy({ children: true });
     },
   };
 }
@@ -247,6 +410,38 @@ function resolveSingleRoadDemolishTitle(
   return seg ? resolveRoadGradeLabel(seg.grade, seg.elevated) : '路段';
 }
 
+const BUILDING_TYPE_LABELS: Record<BuildingType, string> = {
+  residential: '住宅',
+  commercial: '商业',
+  industrial: '工业',
+  agricultural: '农业',
+};
+
+function resolveSingleBuildingDemolishTitle(
+  buildingId: number | undefined,
+  snapshot: ReadonlyRoadRenderSnapshot | null,
+): string {
+  const bld =
+    buildingId !== undefined ? snapshot?.buildings.find((b) => b.id === buildingId) : null;
+  const prefix = bld ? BUILDING_TYPE_LABELS[bld.type] : '建筑';
+  return `${prefix} + 分区`;
+}
+
+function resolveSingleFacilityLabel(subtype: string | undefined): string {
+  if (subtype === 'ramp') return '高速匝道';
+  if (subtype === 'interchange') return '高速立交';
+  return '交通设施';
+}
+
+function resolveFacilityDemolishTitle(
+  facilityIds: readonly number[],
+  snapshot: ReadonlyRoadRenderSnapshot | null,
+): string {
+  if (facilityIds.length !== 1) return `已选 ${String(facilityIds.length)} 处设施`;
+  const fac = snapshot?.facilities.find((f) => f.id === facilityIds[0]);
+  return resolveSingleFacilityLabel(fac?.subtype);
+}
+
 /** 计算 D9 / D9b 拆除气泡标题。 */
 export function resolveDemolishBubbleTitle(
   preview: DemolishPreview,
@@ -255,11 +450,15 @@ export function resolveDemolishBubbleTitle(
   const rCount = preview.roadSegmentIds.length;
   const bCount = preview.buildingIds.length;
   const fCount = preview.facilityIds.length;
-  const kinds = (rCount > 0 ? 1 : 0) + (bCount > 0 ? 1 : 0) + (fCount > 0 ? 1 : 0);
+  const kinds = Number(rCount > 0) + Number(bCount > 0) + Number(fCount > 0);
   if (kinds !== 1) return `已选 ${String(rCount + bCount + fCount)} 项`;
-  if (bCount > 0) return bCount === 1 ? '住宅 + 分区' : `已选 ${String(bCount)} 栋楼`;
+  if (bCount > 0) {
+    return bCount === 1
+      ? resolveSingleBuildingDemolishTitle(preview.buildingIds[0], snapshot)
+      : `已选 ${String(bCount)} 栋楼`;
+  }
   if (rCount > 0) return resolveSingleRoadDemolishTitle(preview.roadSegmentIds, snapshot);
-  return fCount === 1 ? '交通设施' : `已选 ${String(fCount)} 处设施`;
+  return resolveFacilityDemolishTitle(preview.facilityIds, snapshot);
 }
 
 /** 创建 D9 / D9b 拆除选中气泡内容：标题、受影响失路楼栋数与人口、红色「拆」按钮。 */
@@ -331,30 +530,30 @@ function drawLoadBar(width: number, height: number, loadRatioBps: number): Graph
   return g;
 }
 
-/** 创建 E3 路段检查气泡内容：道路等级、车道数与负荷条。 */
-export function createRoadInspectBubbleContent(
-  info: RoadInspectInfo,
-  onPressFlow?: () => void,
-): BubbleContentResult {
+function buildTransportInspectBubbleContent(params: {
+  readonly label: string;
+  readonly titleText: string;
+  readonly loadRatioBps: number;
+  readonly onPressFlow?: () => void;
+}): BubbleContentResult {
   const width = 204;
   const height = 112;
   const content = new Container();
-  content.label = 'road-inspect-bubble-content';
+  content.label = params.label;
 
-  const gradeName = resolveRoadGradeLabel(info.road.grade, info.road.elevated);
   const title = createText(
-    `${gradeName} · ${String(info.lanes)} 车道`,
+    params.titleText,
     { fill: color.ink, fontSize: fontSize.title, fontWeight: 'bold' },
     false,
   );
   title.position.set(space.m, space.m);
   content.addChild(title);
 
-  const bar = drawLoadBar(width - space.m * 2, 12, info.loadRatioBps);
+  const bar = drawLoadBar(width - space.m * 2, 12, params.loadRatioBps);
   bar.position.set(space.m, 40);
   content.addChild(bar);
 
-  const loadPct = Math.round(Math.max(0, Math.min(100, info.loadRatioBps / 100)));
+  const loadPct = Math.round(Math.max(0, Math.min(100, params.loadRatioBps / 100)));
   const loadLabel = createText(
     `负荷 ${String(loadPct)}%`,
     { fill: color.brownMuted, fontSize: fontSize.xs, fontWeight: 'bold' },
@@ -382,7 +581,8 @@ export function createRoadInspectBubbleContent(
   flowBtn.position.set(width - space.m - dim, height - space.m - dim);
   flowBtn.hitArea = new Rectangle(0, 0, dim, dim);
   stopDown(flowBtn);
-  if (onPressFlow) {
+  if (params.onPressFlow) {
+    const onPressFlow = params.onPressFlow;
     flowBtn.onPress.connect(() => {
       onPressFlow();
     });
@@ -390,6 +590,36 @@ export function createRoadInspectBubbleContent(
   content.addChild(flowBtn);
 
   return { content, width, height };
+}
+
+/** 创建 E3 路段检查气泡内容：道路等级、车道数与负荷条。 */
+export function createRoadInspectBubbleContent(
+  info: RoadInspectInfo,
+  onPressFlow?: () => void,
+): BubbleContentResult {
+  const gradeName = resolveRoadGradeLabel(info.road.grade, info.road.elevated);
+  return buildTransportInspectBubbleContent({
+    label: 'road-inspect-bubble-content',
+    titleText: `${gradeName} · ${String(info.lanes)} 车道`,
+    loadRatioBps: info.loadRatioBps,
+    onPressFlow,
+  });
+}
+
+/** 创建已建匝道/立交设施检查气泡内容（对齐 ui-map.md 第 7 节：车道与负荷条 + 车流按钮）。 */
+export function createFacilityInspectBubbleContent(
+  info: FacilityInspectInfo,
+  onPressFlow?: () => void,
+): BubbleContentResult {
+  const isInterchange = info.facility.subtype === 'interchange';
+  const name = resolveSingleFacilityLabel(info.facility.subtype);
+  const lanes = isInterchange ? 4 : 2;
+  return buildTransportInspectBubbleContent({
+    label: 'facility-inspect-bubble-content',
+    titleText: `${name} · ${String(lanes)} 车道`,
+    loadRatioBps: 0,
+    onPressFlow,
+  });
 }
 
 /** 创建 E8 路口检查气泡内容：当前红绿灯/环岛状态 + 付费切换按钮（资金不足置灰）。 */
