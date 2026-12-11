@@ -396,7 +396,7 @@ function createBubbleFromSpec(
   return createBubbleOverlay({
     ...spec,
     viewport: { width: metrics.width, height: metrics.height },
-    safeTop: Math.max(metrics.top, metrics.capsuleBottom),
+    safeTop: Math.max(metrics.top, metrics.capsuleBottom, metrics.safeAreaTop ?? 0),
     onOutOfView: () => {
       stack.dismissPrimaryOverlay();
     },

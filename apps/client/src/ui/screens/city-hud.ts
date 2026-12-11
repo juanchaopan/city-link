@@ -139,7 +139,7 @@ export function computeCityHudPlateLayout(
   metrics: UiLayoutMetrics,
   reserved: { sproutWidth: number; hasOffline: boolean; statusWidth?: number },
 ): CityHudPlateLayout {
-  const topY = Math.max(resolveTopBarY(metrics), metrics.top + 4);
+  const topY = resolveTopBarY(metrics);
   const leftX = space.s + 2;
   const overlapsCapsule = metrics.capsuleRight > 0 && topY < metrics.capsuleBottom;
   const rightReserve = overlapsCapsule ? metrics.capsuleRight + space.s : space.s + 2;

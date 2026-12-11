@@ -7,6 +7,7 @@ import type { NeighborMapEntry } from '../../game/neighbor-loader';
 import type { CityEndedScreenState, CityScreenState } from '../../game/start-flow';
 import { createOverlayStack } from '../overlay';
 import { collectTexts, findByLabel, installMockCanvasAdapter, pressButton } from '../test-helpers';
+import { tokens } from '../tokens';
 import { resolveCityDockItems } from './city-dock';
 import { createCityOverlayHost } from './city-overlays';
 import {
@@ -79,40 +80,72 @@ function makeNeighborEntry(edge: 'N' | 'E' | 'S' | 'W'): NeighborMapEntry {
 }
 
 describe('主界面顶栏 HUD 布局与长名截断', () => {
-  it('topY 位于微信胶囊下方时不再扣除 capsuleRight，保证 375px 竖屏有充足名牌宽度', () => {
-    const wxMetrics: UiLayoutMetrics = {
+  it('网页端无胶囊时 topY 维持 8px 且名牌不额外扣除胶囊宽度', () => {
+    const webMetrics: UiLayoutMetrics = {
       width: 375,
       height: 812,
-      top: 80,
-      bottom: 34,
-      capsuleRight: 95,
-      capsuleTop: 48,
-      capsuleBottom: 80,
+      top: 0,
+      bottom: 0,
+      capsuleRight: 0,
+      capsuleTop: 0,
+      capsuleBottom: 0,
+      safeAreaTop: 0,
     };
 
-    const layout = computeCityHudPlateLayout(wxMetrics, { sproutWidth: 70, hasOffline: false });
-    expect(layout.topY).toBeGreaterThanOrEqual(wxMetrics.capsuleBottom);
+    const layout = computeCityHudPlateLayout(webMetrics, { sproutWidth: 70, hasOffline: false });
+    expect(layout.topY).toBe(8);
     expect(layout.plateW).toBe(313);
     expect(layout.nameMaxWidth).toBe(313 - 14 - 8 - 6 - 70);
   });
 
-  it('当顶栏与胶囊同行时正确避让 capsuleRight，并保障保护期嫩芽标与断网图标空间', () => {
-    const tightMetrics: UiLayoutMetrics = {
-      width: 375,
-      height: 667,
-      top: 20,
-      bottom: 0,
-      capsuleRight: 95,
-      capsuleTop: 24,
-      capsuleBottom: 56,
-    };
-
-    const layout = computeCityHudPlateLayout(tightMetrics, { sproutWidth: 70, hasOffline: true });
-    expect(layout.topY).toBeLessThan(tightMetrics.capsuleBottom);
-    expect(layout.plateW).toBe(375 - 10 - (95 + 8) - 42);
-    const usedWidth = 14 + layout.nameMaxWidth + 6 + 70 + 6 + 20 + 8;
-    expect(usedWidth).toBeLessThanOrEqual(layout.plateW);
-  });
+  it.each<{
+    readonly device: string;
+    readonly expectedTopY: number;
+    readonly metrics: UiLayoutMetrics;
+  }>([
+    {
+      device: '刘海屏',
+      expectedTopY: 55,
+      metrics: {
+        width: 375,
+        height: 812,
+        top: 83,
+        bottom: 34,
+        capsuleRight: 95,
+        capsuleTop: 51,
+        capsuleBottom: 83,
+        safeAreaTop: 47,
+      },
+    },
+    {
+      device: '灵动岛',
+      expectedTopY: 63,
+      metrics: {
+        width: 393,
+        height: 852,
+        top: 86,
+        bottom: 34,
+        capsuleRight: 95,
+        capsuleTop: 54,
+        capsuleBottom: 86,
+        safeAreaTop: 59,
+      },
+    },
+  ])(
+    '微信$device按真实 safeInsets 将顶栏置于胶囊左侧并同时避让安全区与胶囊',
+    ({ expectedTopY, metrics }) => {
+      const safeAreaTop = metrics.safeAreaTop ?? 0;
+      const layout = computeCityHudPlateLayout(metrics, { sproutWidth: 70, hasOffline: true });
+      expect(layout.topY).toBe(expectedTopY);
+      expect(layout.topY).toBeGreaterThanOrEqual(safeAreaTop + 4);
+      expect(layout.topY).toBeLessThan(metrics.capsuleBottom);
+      expect(layout.plateX + layout.plateW).toBeLessThanOrEqual(
+        metrics.width - metrics.capsuleRight - tokens.space.s,
+      );
+      const usedWidth = 14 + layout.nameMaxWidth + 6 + 70 + 6 + 20 + 8;
+      expect(usedWidth).toBeLessThanOrEqual(layout.plateW);
+    },
+  );
 
   it('360px 基准宽下 12 字城市名完整容纳，窄宽度下按字素安全截断不拆分表情', () => {
     const base360: UiLayoutMetrics = {

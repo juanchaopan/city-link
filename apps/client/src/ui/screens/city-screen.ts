@@ -322,7 +322,7 @@ function createCityScreenHandle(params: {
 }
 
 function clampInitialBubbleAnchor(pos: Point2D, metrics: UiLayoutMetrics): Point2D {
-  const safeTop = Math.max(metrics.top, metrics.capsuleBottom);
+  const safeTop = Math.max(metrics.top, metrics.capsuleBottom, metrics.safeAreaTop ?? 0);
   const minX = INITIAL_BUBBLE_EDGE_PAD;
   const maxX = Math.max(minX, metrics.width - INITIAL_BUBBLE_EDGE_PAD);
   const minY = safeTop + INITIAL_BUBBLE_EDGE_PAD;
