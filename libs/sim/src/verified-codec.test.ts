@@ -1,5 +1,7 @@
 import { gunzipSync, gzipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
+import { ByteWriter, readSections, writeMagic4, writeSection } from './binary-io';
+import { crc32 } from './crypto';
 import {
   createEmptyVerifiedState,
   decodeVerifiedState,
@@ -98,6 +100,8 @@ function makeSampleVerifiedState(): VerifiedCityState {
       },
       latestRegionGameDate: 19,
     },
+    clearedForestRuns: [],
+    paidForestCredit: 0,
   };
 }
 
@@ -199,5 +203,74 @@ describe('verified-codec (CTVF v1)', () => {
     const truncatedFacility = makeSampleVerifiedState();
     truncatedFacility.objects = [{ ...o0, anchorX: 0, anchorY: 0, width: 256, depth: 256 }];
     expect(() => encodeVerifiedState(truncatedFacility)).toThrow(/footprint exceeds bounds/i);
+  });
+
+  it('向后兼容旧版 CTVF（无 10/11 段）并无损往返持久化 clearedForestRuns 与 paidForestCredit，严格校验边界与尾随字节', () => {
+    // 1. 旧版格式（仅 1..9 段，不含段 10/11）：解码缺省 clearedForestRuns=[] 与 paidForestCredit=0
+    const legacyState = makeSampleVerifiedState();
+    const legacyGz = encodeVerifiedState(legacyState);
+    const legacyRaw = gunzipSync(legacyGz);
+    const legacySections = readSections(legacyRaw.subarray(VERIFIED_HEADER_BYTES));
+    expect(legacySections.has(10)).toBe(false);
+    expect(legacySections.has(11)).toBe(false);
+    const decodedLegacy = decodeVerifiedState(legacyGz);
+    expect(decodedLegacy.clearedForestRuns).toEqual([]);
+    expect(decodedLegacy.paidForestCredit).toBe(0);
+
+    // 2. 携带 clearedForestRuns 与 paidForestCredit 的完整往返
+    const withForest = makeSampleVerifiedState();
+    withForest.clearedForestRuns = [
+      { start: 100, count: 5 },
+      { start: 512, count: 12 },
+    ];
+    withForest.paidForestCredit = 7;
+    const forestGz = encodeVerifiedState(withForest);
+    const forestRaw = gunzipSync(forestGz);
+    const forestSections = readSections(forestRaw.subarray(VERIFIED_HEADER_BYTES));
+    expect(forestSections.has(10)).toBe(true);
+    expect(forestSections.has(11)).toBe(true);
+    expect(decodeVerifiedState(forestGz)).toEqual(withForest);
+
+    // 3. 编码侧拒绝负值与超 65536 上限的 paidForestCredit
+    const negCredit = makeSampleVerifiedState();
+    negCredit.paidForestCredit = -1;
+    expect(() => encodeVerifiedState(negCredit)).toThrow(/paidForestCredit count out of range/i);
+
+    const hugeCredit = makeSampleVerifiedState();
+    hugeCredit.paidForestCredit = 65_537;
+    expect(() => encodeVerifiedState(hugeCredit)).toThrow(/paidForestCredit count out of range/i);
+
+    // 4. 解码侧拒绝段 11 尾随多余字节与超上限值
+    const rebuildWithBadSection11 = (section11Payload: Uint8Array): Uint8Array => {
+      const payloadWriter = new ByteWriter(512);
+      for (const [id, bytes] of legacySections.entries()) {
+        writeSection(payloadWriter, id, bytes);
+      }
+      writeSection(payloadWriter, 11, section11Payload);
+      const payload = payloadWriter.toUint8Array();
+      const raw = new Uint8Array(VERIFIED_HEADER_BYTES + payload.byteLength);
+      const view = new DataView(raw.buffer);
+      writeMagic4(raw, 'CTVF');
+      view.setUint16(4, VERIFIED_DATA_VERSION, true);
+      view.setUint16(6, 1, true);
+      view.setUint32(8, 42, true);
+      view.setUint32(12, payload.byteLength, true);
+      view.setUint32(16, crc32(payload), true);
+      raw.set(payload, VERIFIED_HEADER_BYTES);
+      return gzipSync(raw, { mtime: 0 });
+    };
+
+    // 5 字节（4 字节 u32 + 1 字节尾随垃圾）
+    const trailingBytes = new Uint8Array([3, 0, 0, 0, 0xff]);
+    expect(() => decodeVerifiedState(rebuildWithBadSection11(trailingBytes))).toThrow(
+      /Trailing bytes in paidForestCredit/i,
+    );
+
+    // u32 值 70_000 超出 65_536 上限
+    const outOfRangeWriter = new ByteWriter(4);
+    outOfRangeWriter.writeU32(70_000);
+    expect(() =>
+      decodeVerifiedState(rebuildWithBadSection11(outOfRangeWriter.toUint8Array())),
+    ).toThrow(/paidForestCredit count out of range/i);
   });
 });

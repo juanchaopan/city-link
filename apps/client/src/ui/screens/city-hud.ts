@@ -83,6 +83,7 @@ export interface CityHudHandle {
   readonly row2BottomY: number;
   updateMoney(moneyFen: number): void;
   updateClock(clock: GameClockSnapshot): void;
+  setTrayFocusMode(trayOpen: boolean): void;
 }
 
 /** 按实测宽度以字素为单位截断文本并追加省略号，不拆分代理对或组合表情。 */
@@ -330,7 +331,7 @@ function createTimeRowButton(clock: GameClockSnapshot, onPress?: () => void): Ti
   };
 }
 
-interface MoneyPillHandle {
+export interface MoneyPillHandle {
   readonly view: ButtonContainer;
   getWidth(): number;
   update(moneyFen: number): void;
@@ -375,7 +376,8 @@ function createMoneyPlusBadge(): Container {
   return plusBtn;
 }
 
-function createMoneyPill(
+/** 创建主界面与建造模式共用的顶部资金胶囊（支持原地更新金额而不重建容器）。 */
+export function createMoneyPill(
   moneyFen: number,
   netIncomeNegative: boolean,
   onPress?: () => void,
@@ -771,6 +773,7 @@ interface Row2MetricsHandle {
   readonly row2Y: number;
   readonly row2BottomY: number;
   updateMoney(moneyFen: number): void;
+  setSecondaryVisible(visible: boolean): void;
 }
 
 function populateRow2Metrics(
@@ -832,6 +835,10 @@ function populateRow2Metrics(
       moneyPill.update(moneyFen);
       relayout();
     },
+    setSecondaryVisible(visible) {
+      popPill.view.visible = visible;
+      satPill.view.visible = visible;
+    },
   };
 }
 
@@ -879,6 +886,30 @@ export function buildCityHudStructureKey(state: CityScreenState): string {
   ]);
 }
 
+function populateTopChrome(
+  topChrome: Container,
+  metrics: UiLayoutMetrics,
+  state: CityScreenState,
+  clock: GameClockSnapshot,
+  callbacks?: CityHudCallbacks,
+): { readonly layout: CityHudPlateLayout; readonly timeRow: TimeRowHandle } {
+  const sprout = state.protectionDaysLeft > 0 ? createSproutTag(state.protectionDaysLeft) : null;
+  const statusBadge = createStatusBadgeForHud(state);
+  const statusWidth = statusBadge ? Math.ceil(statusBadge.width) : 0;
+  const layout = computeCityHudPlateLayout(metrics, {
+    sproutWidth: sprout ? sprout.width : 0,
+    hasOffline: resolveCityStatusIndicator(state) === 'offline',
+    statusWidth,
+  });
+  const timeRow = populateTopRow(topChrome, layout, state, clock, {
+    sprout,
+    statusBadge,
+    statusWidth,
+    callbacks,
+  });
+  return { layout, timeRow };
+}
+
 /** 创建主界面完整顶栏（第一行、第二行、右侧信封/我的城市、维护条）与底部栏。 */
 export function createCityHud(
   metrics: UiLayoutMetrics,
@@ -888,51 +919,50 @@ export function createCityHud(
 ): CityHudHandle {
   const hud = new Container();
   hud.label = 'city-hud-root';
-  const sprout = state.protectionDaysLeft > 0 ? createSproutTag(state.protectionDaysLeft) : null;
-  const statusBadge = createStatusBadgeForHud(state);
-  const statusWidth = statusBadge ? Math.ceil(statusBadge.width) : 0;
-  const layout = computeCityHudPlateLayout(metrics, {
-    sproutWidth: sprout ? sprout.width : 0,
-    hasOffline: resolveCityStatusIndicator(state) === 'offline',
-    statusWidth,
-  });
+  const topChrome = new Container();
+  topChrome.label = 'city-hud-top-chrome';
+  hud.addChild(topChrome);
 
-  const timeRow = populateTopRow(hud, layout, state, clock, {
-    sprout,
-    statusBadge,
-    statusWidth,
-    callbacks,
-  });
+  const { layout, timeRow } = populateTopChrome(topChrome, metrics, state, clock, callbacks);
   const row2 = populateRow2Metrics(hud, metrics, layout, state, callbacks);
   const connectionStatus = resolveConnectionStatus(state);
-
   if (connectionStatus === 'maintenance') {
-    const bannerLayout = computeMaintenanceBannerLayout(metrics, row2.row2Y);
-    hud.addChild(createMaintenanceBanner(bannerLayout, state.maintenanceUntil));
+    topChrome.addChild(
+      createMaintenanceBanner(
+        computeMaintenanceBannerLayout(metrics, row2.row2Y),
+        state.maintenanceUntil,
+      ),
+    );
   }
+  populateRightSideButtons(topChrome, metrics, row2.row2Y, state, callbacks);
 
-  populateRightSideButtons(hud, metrics, row2.row2Y, state, callbacks);
-  hud.addChild(
-    createCityBottomDock(metrics, connectionStatus, {
-      hasNewBuildCards: state.hasNewBuildCards,
-      callbacks: {
-        onBuild: callbacks?.onPressBuild,
-        onView: callbacks?.onPressView,
-        onRegion: callbacks?.onPressRegion,
-        onOverview: callbacks?.onPressOverview,
-      },
-    }),
-  );
+  const dock = createCityBottomDock(metrics, connectionStatus, {
+    hasNewBuildCards: state.hasNewBuildCards,
+    callbacks: {
+      onBuild: callbacks?.onPressBuild,
+      onView: callbacks?.onPressView,
+      onRegion: callbacks?.onPressRegion,
+      onOverview: callbacks?.onPressOverview,
+    },
+  });
+  hud.addChild(dock);
+  const overviewBtn = dock.children.find((child) => child.label === 'city-dock-overview') ?? null;
 
   return {
     view: hud,
     structureKey: buildCityHudStructureKey(state),
     row2BottomY: row2.row2BottomY,
-    updateMoney(moneyFen) {
+    updateMoney: (moneyFen) => {
       row2.updateMoney(moneyFen);
     },
-    updateClock(nextClock) {
+    updateClock: (nextClock) => {
       timeRow.update(nextClock);
+    },
+    setTrayFocusMode: (trayOpen) => {
+      const visible = !trayOpen;
+      topChrome.visible = visible;
+      row2.setSecondaryVisible(visible);
+      if (overviewBtn) overviewBtn.visible = visible;
     },
   };
 }

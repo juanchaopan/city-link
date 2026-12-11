@@ -38,3 +38,4 @@ export {
   type SyncCityActionInput,
 } from './service/city-service';
 export { buildVerifiedFilePath } from './service/city-sync';
+export { decodeTerrainView, MAX_CACHED_TERRAINS, TerrainViewCache } from './service/terrain-cache';

@@ -13,7 +13,13 @@ import {
   type CitySyncRequest,
   type SyncChanges,
 } from '@city-link/protocol';
-import { CONFIG_VERSION, createEmptyVerifiedState } from '@city-link/sim';
+import {
+  CONFIG_VERSION,
+  createEmptyVerifiedState,
+  isFlatTile,
+  isWaterAt,
+  tileIndexOf,
+} from '@city-link/sim';
 import { describe, expect, it, vi } from 'vitest';
 import { createMemoryCityRepository } from '../../../adapters/memory/city-repository';
 import { createMemoryContentModerator } from '../../../adapters/memory/content-moderator';
@@ -31,6 +37,7 @@ import { createMemoryWorldRepository } from '../../../adapters/memory/world-repo
 import { createGameApp } from '../../../app';
 import { createMemoryServer, type MemoryServer } from '../../../memory';
 import { buildPlannedCitySnapshot, extractTrunkLinesFromVerified } from './city-snapshot';
+import { decodeTerrainView } from './terrain-cache';
 
 function emptyChanges(overrides: Partial<SyncChanges> = {}): SyncChanges {
   return {
@@ -159,6 +166,45 @@ function placeCitiesAtCoords(
     cityDoc.slot_id = slot.id;
     return { slot, cityDoc };
   });
+}
+
+function isFlatLandHorizontalSpan(
+  view: ReturnType<typeof decodeTerrainView>,
+  startX: number,
+  y: number,
+  length: number,
+): boolean {
+  for (let dx = 0; dx < length; dx++) {
+    const idx = tileIndexOf(startX + dx, y, view.size);
+    if (isWaterAt(view, idx) || !isFlatTile(view, startX + dx, y)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function findFlatLandHorizontalRun(
+  server: MemoryServer,
+  slotId: string,
+  length: number,
+): Promise<{ startX: number; y: number; tiles: number[] }> {
+  const slot = server.database.slots.get(slotId);
+  if (!slot?.terrain_file_id) throw new Error(`missing terrain_file_id for ${slotId}`);
+  const bytes = await server.readTerrainFile(slot.terrain_file_id);
+  if (!bytes) throw new Error(`missing terrain bytes for ${slotId}`);
+  const view = decodeTerrainView(bytes);
+  for (let y = 10; y < view.size - 10; y++) {
+    for (let x = 10; x <= view.size - 10 - length; x++) {
+      if (isFlatLandHorizontalSpan(view, x, y, length)) {
+        return {
+          startX: x,
+          y,
+          tiles: Array.from({ length }, (_, dx) => tileIndexOf(x + dx, y, view.size)),
+        };
+      }
+    }
+  }
+  throw new Error(`no flat run of length ${String(length)} in ${slotId}`);
 }
 
 async function callOk<T>(
@@ -339,7 +385,11 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
     expect(sync1.syncSeq).toBe(1);
     expect(server.database.citySnapshots.get(cityB.cityId)?.sync_seq).toBe(0);
 
-    // 2. 建一条高速路（直行共线简化）和一条 L 形铁路 -> 更新 city_snapshot 至 sync_seq = 2
+    // 2. 7 级解锁高速后在合法平地建一条高速路（直行共线简化）和一条 L 形铁路 -> 更新 city_snapshot 至 sync_seq = 2
+    const cityBDoc = server.database.cities.get(cityB.cityId);
+    if (!cityBDoc) throw new Error('missing cityBDoc');
+    cityBDoc.level = 7;
+    const hwRun = await findFlatLandHorizontalRun(server, cityBDoc.slot_id, 3);
     nowMs += 60_000;
     const sync2 = await callOk(
       server,
@@ -358,8 +408,8 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
                 id: 2,
                 grade: 'highway',
                 elevated: false,
-                tiles: [10 * 256 + 5, 10 * 256 + 6, 10 * 256 + 7],
-                length: 3,
+                tiles: hwRun.tiles,
+                length: hwRun.tiles.length,
               },
             ],
             railsUpsert: [
@@ -383,8 +433,8 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
       {
         kind: 'highway',
         points: [
-          { x: 5, y: 10 },
-          { x: 7, y: 10 },
+          { x: hwRun.startX, y: hwRun.y },
+          { x: hwRun.startX + 2, y: hwRun.y },
         ],
       },
       {
@@ -630,7 +680,11 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
       { cityId: cityB.cityId, x: 1, y: 0 },
     ]);
 
-    // 先给邻城写入一条干线，建立 sync_seq = 1 的快照
+    // 先给 7 级邻城在合法平地写入一条干线，建立 sync_seq = 1 的快照
+    const cityBDoc = server.database.cities.get(cityB.cityId);
+    if (!cityBDoc) throw new Error('missing cityBDoc');
+    cityBDoc.level = 7;
+    const hwRun = await findFlatLandHorizontalRun(server, cityBDoc.slot_id, 2);
     nowMs += 60_000;
     await callOk(
       server,
@@ -649,8 +703,8 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
                 id: 1,
                 grade: 'highway',
                 elevated: false,
-                tiles: [10 * 256 + 1, 10 * 256 + 2],
-                length: 2,
+                tiles: hwRun.tiles,
+                length: hwRun.tiles.length,
               },
             ],
           }),
@@ -662,14 +716,12 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
     expect(server.database.citySnapshots.get(cityB.cityId)).toMatchObject({
       sync_seq: 1,
       name: '旧名字',
-      level: 1,
+      level: 7,
     });
 
     // 模拟邻城改名、升级、保护期变化，但快照尚未刷新
-    const cityBDoc = server.database.cities.get(cityB.cityId);
-    if (!cityBDoc) throw new Error('missing cityBDoc');
     cityBDoc.name = '新港湾';
-    cityBDoc.level = 5;
+    cityBDoc.level = 8;
     cityBDoc.protected_until = nowMs + 86_400_000;
 
     // 1. 即使在 cityB 下一次同步前，city.neighbors 已返回 activeCity 最新名称/等级/保护期并保留干线
@@ -682,14 +734,14 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
     const eastBefore = beforeSyncNeighbors.neighbors.find((n) => n.edge === 'E');
     expect(eastBefore?.city).toMatchObject({
       name: '新港湾',
-      level: 5,
+      level: 8,
       protectedUntil: cityBDoc.protected_until,
       trunkLines: [
         {
           kind: 'highway',
           points: [
-            { x: 1, y: 10 },
-            { x: 2, y: 10 },
+            { x: hwRun.startX, y: hwRun.y },
+            { x: hwRun.startX + 1, y: hwRun.y },
           ],
         },
       ],
@@ -712,7 +764,7 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
     expect(server.database.citySnapshots.get(cityB.cityId)).toMatchObject({
       sync_seq: 2,
       name: '新港湾',
-      level: 5,
+      level: 8,
       protected_until: cityBDoc.protected_until,
     });
 
@@ -756,11 +808,11 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
     expect(
       buildPlannedCitySnapshot({
         ...basePlanInput,
-        existingSnapshot: { ...currentSnapshot, name: '旧名字', level: 1, protected_until: 0 },
+        existingSnapshot: { ...currentSnapshot, name: '旧名字', level: 7, protected_until: 0 },
       }),
     ).toMatchObject({
       name: '新港湾',
-      level: 5,
+      level: 8,
       protected_until: cityBDoc.protected_until,
     });
     expect(
@@ -772,7 +824,7 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
     ).toMatchObject({ avatar_id: currentSnapshot.avatar_id + 1 });
     expect(buildPlannedCitySnapshot({ ...basePlanInput, existingSnapshot: null })).toMatchObject({
       name: '新港湾',
-      level: 5,
+      level: 8,
     });
   });
 
@@ -803,6 +855,9 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
 
     const player = db.players.get(cityA.playerId);
     if (!player) throw new Error('missing player');
+    const cityADoc = db.cities.get(cityA.cityId);
+    if (!cityADoc) throw new Error('missing cityA');
+    cityADoc.level = 7;
     nowMs += 60_000;
     await expect(
       app.city.syncCity({

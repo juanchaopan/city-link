@@ -275,4 +275,53 @@ describe('chunk-atlas 16×16 分块视野剔除、2048 预画图集与脏块分�
     flushSpy.mockRestore();
     mapView.destroy();
   });
+
+  function countSlotRgbDiffPixels(a: Uint8Array, b: Uint8Array): number {
+    let diff = 0;
+    for (let y = 0; y < ATLAS_CELL_SIZE; y += 1) {
+      for (let x = 0; x < ATLAS_CELL_SIZE; x += 1) {
+        const off = (y * BAKED_ATLAS_SIZE + x) * 4;
+        if (a[off] !== b[off] || a[off + 1] !== b[off + 1] || a[off + 2] !== b[off + 2]) {
+          diff += 1;
+        }
+      }
+    }
+    return diff;
+  }
+
+  function makeClearedChunk0Bits(): Uint8Array {
+    const bits = new Uint8Array((MAP_SIZE * MAP_SIZE) >> 3);
+    for (let y = 0; y < 16; y += 1) {
+      for (let x = 0; x < 16; x += 1) {
+        const idx = y * MAP_SIZE + x;
+        bits[idx >> 3] = (bits[idx >> 3] ?? 0) | (1 << (idx & 7));
+      }
+    }
+    return bits;
+  }
+
+  it('已清森林位图与已建道路覆写生效，markChunkDirty 在 MAX_BAKE_PER_FRAME=2 预算内更新预画图集', () => {
+    const terrain = makeTerrain256();
+    const atlasBefore = new Uint8Array(BAKED_ATLAS_SIZE * BAKED_ATLAS_SIZE * 4);
+    bakeChunkPixels(terrain, 0, 0, atlasBefore);
+
+    const clearedBits = makeClearedChunk0Bits();
+    const atlasAfter = new Uint8Array(BAKED_ATLAS_SIZE * BAKED_ATLAS_SIZE * 4);
+    bakeChunkPixels(terrain, 0, 0, atlasAfter, {
+      clearedForestBits: clearedBits,
+      getBakedRoadColor: (idx) => (idx === 5 * MAP_SIZE + 5 ? 0x353f48 : -1),
+    });
+
+    expect(countSlotRgbDiffPixels(atlasBefore, atlasAfter)).toBeGreaterThan(500);
+
+    const detailedForest = rasterizeDetailedChunk(terrain, 0, 0);
+    const detailedCleared = rasterizeDetailedChunk(terrain, 0, 0, {
+      clearedForestBits: clearedBits,
+    });
+    let detailedDiff = 0;
+    for (let i = 0; i < detailedForest.length; i += 4) {
+      if (detailedForest[i] !== detailedCleared[i]) detailedDiff += 1;
+    }
+    expect(detailedDiff).toBeGreaterThan(10_000);
+  });
 });

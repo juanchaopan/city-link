@@ -1,6 +1,11 @@
 import type { Container, FederatedPointerEvent } from 'pixi.js';
-import { isInEdgeGuardZone, type Viewport, type WheelZoomEvent } from '../platform/types';
-import { type MapCamera, worldToTile } from './map-camera';
+import {
+  EDGE_GUARD_PX,
+  isInEdgeGuardZone,
+  type Viewport,
+  type WheelZoomEvent,
+} from '../platform/types';
+import { type MapCamera, type TilePoint, worldToTile } from './map-camera';
 
 /** 按下到松手位移不超过该逻辑像素阈值判定为点选，超过则判定为拖动。 */
 export const TAP_SLOP_PX = 8;
@@ -26,14 +31,41 @@ export interface MapPanStartEvent {
   readonly inEdgeGuardZone: boolean;
 }
 
+/** 建造模式单指画路/拖把手/清森林/框选拆除事件负载。 */
+export interface MapStrokeEvent {
+  readonly screenX: number;
+  readonly screenY: number;
+  readonly worldX: number;
+  readonly worldY: number;
+  readonly tileX: number;
+  readonly tileY: number;
+  readonly inEdgeGuardZone: boolean;
+}
+
+/** 画路拖入屏幕边缘 16 px 区域时触发的自动缓慢平移方向事件。 */
+export interface MapEdgeAutoPanEvent {
+  readonly dirX: -1 | 0 | 1;
+  readonly dirY: -1 | 0 | 1;
+  readonly screenX: number;
+  readonly screenY: number;
+}
+
 export interface MapGestureOptions {
   readonly viewport: () => Pick<Viewport, 'width' | 'height'>;
   readonly isOverlayOpen?: () => boolean;
   readonly isInteractionDisabled?: () => boolean;
+  readonly isBuildStrokeMode?: () => boolean;
+  readonly resolveTile?: (worldX: number, worldY: number) => TilePoint;
   readonly onDismissOverlay?: () => void;
   readonly onTap?: (event: MapTapEvent) => void;
   readonly onPanStart?: (event: MapPanStartEvent) => void;
   readonly onPanEnd?: () => void;
+  readonly shouldAcceptStroke?: (event: MapStrokeEvent) => boolean;
+  readonly onStrokeStart?: (event: MapStrokeEvent) => void;
+  readonly onStrokeMove?: (event: MapStrokeEvent) => void;
+  readonly onStrokeEnd?: (event: MapStrokeEvent) => void;
+  readonly onStrokeCancel?: () => void;
+  readonly onEdgeAutoPan?: (event: MapEdgeAutoPanEvent) => void;
   readonly onCameraChange?: () => void;
   readonly wheelZoomSpeed?: number;
 }
@@ -47,6 +79,7 @@ export interface MapGestureDebugSnapshot {
   readonly activePointerCount: number;
   readonly hasDragged: boolean;
   readonly inEdgeGuardZone: boolean;
+  readonly strokeActive: boolean;
 }
 
 export interface MapGestureState {
@@ -73,6 +106,11 @@ interface GestureSession {
   hasDragged: boolean;
   inEdgeGuardZone: boolean;
   startedWithOverlayOpen: boolean;
+  startedInBuildStroke: boolean;
+  strokeActive: boolean;
+  strokeCancelledByMultiTouch: boolean;
+  strokeFallbackToPan: boolean;
+  edgeAutoPanActive: boolean;
   pinchDistance: number | null;
   pinchMidX: number;
   pinchMidY: number;
@@ -109,12 +147,109 @@ function anchorPinch(session: GestureSession): void {
   session.pinchDistance = pair.distance;
 }
 
+function buildPointerMapEvent(
+  rt: GestureRuntime,
+  screenX: number,
+  screenY: number,
+  inEdgeGuardZone: boolean,
+): MapStrokeEvent {
+  const world = rt.camera.screenToWorld(screenX, screenY);
+  const tile = rt.options.resolveTile
+    ? rt.options.resolveTile(world.x, world.y)
+    : worldToTile(world.x, world.y);
+  return {
+    screenX,
+    screenY,
+    worldX: world.x,
+    worldY: world.y,
+    tileX: tile.tx,
+    tileY: tile.ty,
+    inEdgeGuardZone,
+  };
+}
+
+function computeEdgeAutoPanDir(
+  screenX: number,
+  screenY: number,
+  viewport: Pick<Viewport, 'width' | 'height'>,
+): { dirX: -1 | 0 | 1; dirY: -1 | 0 | 1 } {
+  const dirX: -1 | 0 | 1 =
+    screenX <= EDGE_GUARD_PX ? -1 : screenX >= viewport.width - EDGE_GUARD_PX ? 1 : 0;
+  const dirY: -1 | 0 | 1 =
+    screenY <= EDGE_GUARD_PX ? -1 : screenY >= viewport.height - EDGE_GUARD_PX ? 1 : 0;
+  return { dirX, dirY };
+}
+
+function updateEdgeAutoPan(rt: GestureRuntime, screenX: number, screenY: number): void {
+  const { session, options } = rt;
+  const { dirX, dirY } = computeEdgeAutoPanDir(screenX, screenY, options.viewport());
+  const active = dirX !== 0 || dirY !== 0;
+  if (active || session.edgeAutoPanActive) {
+    session.edgeAutoPanActive = active;
+    options.onEdgeAutoPan?.({ dirX, dirY, screenX, screenY });
+  }
+}
+
+function stopEdgeAutoPan(rt: GestureRuntime, screenX: number, screenY: number): void {
+  if (!rt.session.edgeAutoPanActive) return;
+  rt.session.edgeAutoPanActive = false;
+  rt.options.onEdgeAutoPan?.({ dirX: 0, dirY: 0, screenX, screenY });
+}
+
+function resetStrokeFlags(session: GestureSession): void {
+  session.startedInBuildStroke = false;
+  session.strokeActive = false;
+  session.strokeCancelledByMultiTouch = false;
+  session.strokeFallbackToPan = false;
+  session.edgeAutoPanActive = false;
+}
+
+function tryActivateBuildStroke(rt: GestureRuntime, ptr: TrackedPointer): boolean {
+  const { session, options } = rt;
+  if (ptr.maxDisplacement <= TAP_SLOP_PX) return true;
+  const startEvt = buildPointerMapEvent(rt, ptr.startX, ptr.startY, session.inEdgeGuardZone);
+  if (options.shouldAcceptStroke?.(startEvt) === false) {
+    session.strokeFallbackToPan = true;
+    return false;
+  }
+  options.onStrokeStart?.(startEvt);
+  session.strokeActive = true;
+  session.hasDragged = true;
+  return true;
+}
+
+function handleBuildStrokeMove(rt: GestureRuntime, ptr: TrackedPointer): boolean {
+  const { session, options } = rt;
+  if (
+    !session.startedInBuildStroke ||
+    session.strokeCancelledByMultiTouch ||
+    session.strokeFallbackToPan
+  ) {
+    return false;
+  }
+
+  const dist = Math.hypot(ptr.x - ptr.startX, ptr.y - ptr.startY);
+  if (dist > ptr.maxDisplacement) ptr.maxDisplacement = dist;
+
+  if (!session.strokeActive && !tryActivateBuildStroke(rt, ptr)) {
+    return false;
+  }
+  if (!session.strokeActive) return true;
+
+  const inEdge = isInEdgeGuardZone(ptr.x, ptr.y, options.viewport());
+  options.onStrokeMove?.(buildPointerMapEvent(rt, ptr.x, ptr.y, inEdge));
+  updateEdgeAutoPan(rt, ptr.x, ptr.y);
+  return true;
+}
+
 function handleSinglePointerMove(
   rt: GestureRuntime,
   ptr: TrackedPointer,
   prevX: number,
   prevY: number,
 ): void {
+  if (handleBuildStrokeMove(rt, ptr)) return;
+
   const { session, camera, options } = rt;
   const dist = Math.hypot(ptr.x - ptr.startX, ptr.y - ptr.startY);
   if (dist > ptr.maxDisplacement) {
@@ -158,22 +293,32 @@ function handleMultiPointerMove(rt: GestureRuntime): void {
 }
 
 function dispatchTapOrDismiss(rt: GestureRuntime, endX: number, endY: number): void {
-  const { session, camera, options } = rt;
+  const { session, options } = rt;
   if (session.startedWithOverlayOpen || options.isOverlayOpen?.()) {
     options.onDismissOverlay?.();
     return;
   }
-  const world = camera.screenToWorld(endX, endY);
-  const tile = worldToTile(world.x, world.y);
-  options.onTap?.({
-    screenX: endX,
-    screenY: endY,
-    worldX: world.x,
-    worldY: world.y,
-    tileX: tile.tx,
-    tileY: tile.ty,
-    inEdgeGuardZone: session.inEdgeGuardZone,
-  });
+  options.onTap?.(buildPointerMapEvent(rt, endX, endY, session.inEdgeGuardZone));
+}
+
+function finishStrokeSession(
+  rt: GestureRuntime,
+  endX: number,
+  endY: number,
+  cancelled: boolean,
+): void {
+  const { session, options } = rt;
+  stopEdgeAutoPan(rt, endX, endY);
+  session.strokeActive = false;
+  if (cancelled) {
+    options.onStrokeCancel?.();
+  } else {
+    const inEdge = isInEdgeGuardZone(endX, endY, options.viewport());
+    options.onStrokeEnd?.(buildPointerMapEvent(rt, endX, endY, inEdge));
+  }
+  session.hasDragged = false;
+  session.startedWithOverlayOpen = false;
+  resetStrokeFlags(session);
 }
 
 function finishPointerSession(
@@ -185,6 +330,12 @@ function finishPointerSession(
 ): void {
   const { session, camera, options } = rt;
   session.pinchDistance = null;
+
+  if (session.strokeActive) {
+    finishStrokeSession(rt, endX, endY, cancelled);
+    return;
+  }
+
   const endDist = Math.hypot(endX - ptr.startX, endY - ptr.startY);
   const maxDist = Math.max(ptr.maxDisplacement, endDist);
   const isTap = !cancelled && !session.hasDragged && maxDist <= TAP_SLOP_PX;
@@ -199,21 +350,29 @@ function finishPointerSession(
 
   session.hasDragged = false;
   session.startedWithOverlayOpen = false;
+  resetStrokeFlags(session);
 }
 
 function abortActiveSession(rt: GestureRuntime): void {
   const { session, camera, options } = rt;
   const hadSession = session.pointers.size > 0 || session.hasDragged;
   const wasDragged = session.hasDragged;
+  const wasStroke = session.strokeActive;
+  stopEdgeAutoPan(rt, 0, 0);
   session.pointers.clear();
   session.hasDragged = false;
   session.inEdgeGuardZone = false;
   session.startedWithOverlayOpen = false;
   session.pinchDistance = null;
-  if (hadSession) {
+  resetStrokeFlags(session);
+
+  if (wasStroke) {
+    options.onStrokeCancel?.();
+  }
+  if (hadSession && !wasStroke) {
     camera.releaseDrag();
   }
-  if (wasDragged) {
+  if (wasDragged && !wasStroke) {
     options.onPanEnd?.();
     options.onCameraChange?.();
   }
@@ -255,19 +414,38 @@ function handlePointerEnd(
   finishPointerSession(rt, ptr, endX, endY, cancelled);
 }
 
-function handlePointerDown(rt: GestureRuntime, pointerId: number, x: number, y: number): void {
+function initFirstPointerSession(rt: GestureRuntime, x: number, y: number): void {
   const { session, options } = rt;
-  if (options.isInteractionDisabled?.()) return;
-  if (session.pointers.size === 0) {
-    session.hasDragged = false;
-    session.inEdgeGuardZone = isInEdgeGuardZone(x, y, options.viewport());
-    session.startedWithOverlayOpen = options.isOverlayOpen?.() ?? false;
-    session.pinchDistance = null;
+  session.hasDragged = false;
+  session.inEdgeGuardZone = isInEdgeGuardZone(x, y, options.viewport());
+  session.startedWithOverlayOpen = options.isOverlayOpen?.() ?? false;
+  resetStrokeFlags(session);
+  const inBuildMode = options.isBuildStrokeMode?.() ?? false;
+  session.startedInBuildStroke =
+    inBuildMode && !session.inEdgeGuardZone && !session.startedWithOverlayOpen;
+  session.pinchDistance = null;
+}
+
+function transitionToMultiTouch(rt: GestureRuntime, x: number, y: number): void {
+  const { session, options } = rt;
+  if (session.strokeActive) {
+    stopEdgeAutoPan(rt, x, y);
+    session.strokeActive = false;
+    options.onStrokeCancel?.();
   }
-  session.pointers.set(pointerId, { x, y, startX: x, startY: y, maxDisplacement: 0 });
-  if (session.pointers.size >= 2) {
-    session.hasDragged = true;
-    anchorPinch(session);
+  session.strokeCancelledByMultiTouch = true;
+  session.hasDragged = true;
+  anchorPinch(session);
+}
+
+function handlePointerDown(rt: GestureRuntime, pointerId: number, x: number, y: number): void {
+  if (rt.options.isInteractionDisabled?.()) return;
+  if (rt.session.pointers.size === 0) {
+    initFirstPointerSession(rt, x, y);
+  }
+  rt.session.pointers.set(pointerId, { x, y, startX: x, startY: y, maxDisplacement: 0 });
+  if (rt.session.pointers.size >= 2) {
+    transitionToMultiTouch(rt, x, y);
   }
 }
 
@@ -290,20 +468,29 @@ function handlePointerMove(rt: GestureRuntime, pointerId: number, x: number, y: 
   }
 }
 
-/** 创建脱离 Pixi 的纯地图手势状态机（单指平移、双指捏合、8px 点拖区分、边缘防误触与浮层互斥）。 */
-export function createMapGestureState(
-  camera: MapCamera,
-  options: MapGestureOptions,
-): MapGestureState {
-  const session: GestureSession = {
+function createEmptyGestureSession(): GestureSession {
+  return {
     pointers: new Map(),
     hasDragged: false,
     inEdgeGuardZone: false,
     startedWithOverlayOpen: false,
+    startedInBuildStroke: false,
+    strokeActive: false,
+    strokeCancelledByMultiTouch: false,
+    strokeFallbackToPan: false,
+    edgeAutoPanActive: false,
     pinchDistance: null,
     pinchMidX: 0,
     pinchMidY: 0,
   };
+}
+
+/** 创建脱离 Pixi 的纯地图手势状态机（单指平移、双指捏合、建造画线分流、双指作废转平移与浮层互斥）。 */
+export function createMapGestureState(
+  camera: MapCamera,
+  options: MapGestureOptions,
+): MapGestureState {
+  const session = createEmptyGestureSession();
   const rt: GestureRuntime = { session, camera, options };
   const wheelSpeed = options.wheelZoomSpeed ?? DEFAULT_WHEEL_ZOOM_SPEED;
 
@@ -343,6 +530,7 @@ export function createMapGestureState(
       session.inEdgeGuardZone = false;
       session.startedWithOverlayOpen = false;
       session.pinchDistance = null;
+      resetStrokeFlags(session);
     },
 
     getDebugSnapshot() {
@@ -350,6 +538,7 @@ export function createMapGestureState(
         activePointerCount: session.pointers.size,
         hasDragged: session.hasDragged,
         inEdgeGuardZone: session.inEdgeGuardZone,
+        strokeActive: session.strokeActive,
       };
     },
   };

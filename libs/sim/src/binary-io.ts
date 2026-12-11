@@ -323,7 +323,7 @@ export function compressGzipDeterministic(raw: Uint8Array): Uint8Array {
 }
 
 function streamGunzipBounded(gzBytes: Uint8Array, limit: number, declaredSize: number): Uint8Array {
-  const out = new Uint8Array(limit);
+  const chunks: Uint8Array[] = [];
   let totalOut = 0;
   const gunzip = new Gunzip((chunk) => {
     if (totalOut + chunk.byteLength > limit) {
@@ -331,8 +331,10 @@ function streamGunzipBounded(gzBytes: Uint8Array, limit: number, declaredSize: n
         `Decompressed size exceeds bound: >${String(limit)} (declared ${String(declaredSize)})`,
       );
     }
-    out.set(chunk, totalOut);
-    totalOut += chunk.byteLength;
+    if (chunk.byteLength > 0) {
+      chunks.push(chunk.slice());
+      totalOut += chunk.byteLength;
+    }
   });
   gunzip.onmember = () => {
     throw new Error('Multi-member gzip stream is not supported');
@@ -345,6 +347,12 @@ function streamGunzipBounded(gzBytes: Uint8Array, limit: number, declaredSize: n
     throw new Error(
       `Decompressed size mismatch: got ${String(totalOut)}, declared ${String(declaredSize)}`,
     );
+  }
+  const out = new Uint8Array(totalOut);
+  let pos = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, pos);
+    pos += chunk.byteLength;
   }
   return out;
 }

@@ -12,6 +12,7 @@ import {
 } from '@city-link/protocol';
 import type { KeyValueStorage } from '../platform/types';
 import { type GameClient, GameClientError, type SyncCityInput } from './game-client';
+import { coalesceCancelDraftWithQueue } from './sync-queue-coalesce';
 
 /** 同步退避初始等待时间（2 秒）。 */
 export const SYNC_RETRY_BASE_MS = 2_000;
@@ -76,6 +77,8 @@ export interface SyncBatchDraft {
   saveHeader?: SaveHeader;
   baselineRebuild?: BaselineRebuild;
   immediateOps?: ImmediateOp[];
+  /** 本次取消/撤销实际回滚的精确森林格数（仅本地未发队列合并使用，不发往服务端）。 */
+  rolledBackForestTiles?: number;
 }
 
 /** 持久化在离线队列中的单个可幂等重发批次。 */
@@ -111,6 +114,7 @@ export interface SyncQueueOptions {
   readonly getContext: () => SyncDispatchContext;
   readonly maxRequestBytes?: number;
   readonly estimateChangesBuildCost?: (changes: SyncChanges) => number;
+  readonly clearForestPerTile?: number;
   readonly now?: () => number;
   readonly generateBatchId?: () => string;
   readonly jitterMs?: (baseDelayMs: number, attempt: number) => number;
@@ -744,6 +748,7 @@ interface SyncQueueRuntime {
   readonly jitterMs: (baseDelayMs: number, attempt: number) => number;
   readonly generateBatchId: () => string;
   queue: QueuedSyncBatch[];
+  inFlightBatchId: string | null;
   activeFlush: Promise<void> | null;
   retryTimer: unknown;
   retryAttempt: number;
@@ -828,11 +833,14 @@ async function drainSyncQueue(rt: SyncQueueRuntime, onTriggerFlush: () => void):
     const batchGeneration = rt.generation;
 
     try {
+      rt.inFlightBatchId = head.batchId;
       const result = await rt.options.client.syncCity(buildSyncInput(rt.options.cityId, head, ctx));
+      rt.inFlightBatchId = null;
       if (isQueueDisposed(rt)) return;
       if (rt.generation !== batchGeneration) continue;
       completeHeadBatch(rt, head, result);
     } catch (rawError) {
+      rt.inFlightBatchId = null;
       if (isQueueDisposed(rt)) return;
       if (rt.generation !== batchGeneration) continue;
       handleQueueDispatchError(rt, toClientError(rawError), head, onTriggerFlush);
@@ -865,12 +873,47 @@ function createRuntime(options: SyncQueueOptions): SyncQueueRuntime {
         return `b_${String(now())}_${String(seqCounter)}`;
       }),
     queue: loadPersistedQueue(options.storage, storageKey),
+    inFlightBatchId: null,
     activeFlush: null,
     retryTimer: null,
     retryAttempt: 0,
     generation: 0,
     disposed: false,
   };
+}
+
+function enqueueDraftToRuntime(
+  rt: SyncQueueRuntime,
+  draft: SyncBatchDraft,
+): readonly QueuedSyncBatch[] {
+  if (rt.disposed) return [];
+  const { options } = rt;
+  const coalesced = coalesceCancelDraftWithQueue({
+    queue: rt.queue,
+    inFlightBatchId: rt.inFlightBatchId,
+    draft,
+    clearForestPerTile: options.clearForestPerTile,
+    estimateChangesBuildCost: options.estimateChangesBuildCost,
+  });
+  if (coalesced.coalesced) {
+    rt.queue = coalesced.nextQueue;
+    persistQueue(options.storage, rt.storageKey, rt.queue);
+    emitQueueState(rt);
+    if (!coalesced.remainingDraft) return [];
+  }
+  const effectiveDraft = coalesced.remainingDraft ?? draft;
+  const parts = splitSyncBatch({
+    cityId: options.cityId,
+    draft: effectiveDraft,
+    baseBatchId: effectiveDraft.batchId ?? rt.generateBatchId(),
+    sentAt: effectiveDraft.clientSentAt ?? rt.now(),
+    maxRequestBytes: options.maxRequestBytes,
+    estimateChangesBuildCost: options.estimateChangesBuildCost,
+  });
+  rt.queue = [...rt.queue, ...parts];
+  persistQueue(options.storage, rt.storageKey, rt.queue);
+  emitQueueState(rt);
+  return parts;
 }
 
 /** 创建单通道串行离线同步队列（持久化 + >256 KB 分批拆包 + 指数退避重试）。 */
@@ -894,21 +937,7 @@ export function createSyncQueue(options: SyncQueueOptions): SyncQueue {
   };
 
   return {
-    enqueue(draft) {
-      if (rt.disposed) return [];
-      const parts = splitSyncBatch({
-        cityId: options.cityId,
-        draft,
-        baseBatchId: draft.batchId ?? rt.generateBatchId(),
-        sentAt: draft.clientSentAt ?? rt.now(),
-        maxRequestBytes: options.maxRequestBytes,
-        estimateChangesBuildCost: options.estimateChangesBuildCost,
-      });
-      rt.queue = [...rt.queue, ...parts];
-      persistQueue(options.storage, rt.storageKey, rt.queue);
-      emitQueueState(rt);
-      return parts;
-    },
+    enqueue: (draft) => enqueueDraftToRuntime(rt, draft),
     flush,
     resetBackoffAndFlush() {
       clearQueueRetryTimer(rt);

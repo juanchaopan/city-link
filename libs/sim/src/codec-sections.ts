@@ -28,11 +28,30 @@ const MAX_BUILDING_FOOTPRINT_DIM = 16;
 const MAX_FACILITY_FOOTPRINT_DIM = 64;
 const MAX_ZONE_PATCHES = MAP_TILE_COUNT;
 const MAX_BUILDINGS = 65_536;
-const MAX_ROADS = 65_536;
+const MAX_ROADS = 16_384;
+const MAX_TOTAL_ROAD_TILES = 262_144;
 const MAX_RAILS = 65_536;
 const MAX_FACILITIES = 16_384;
 const MAX_CONSTRUCTIONS = 16_384;
+const MAX_INTERSECTIONS = 16_384;
+const MAX_CLEARED_FOREST_RUNS = MAP_TILE_COUNT;
+const MAX_CLEARED_FOREST_RUN_LEN = 65_535;
 const MAX_TILES_PER_SEGMENT = 4_096;
+
+/** 路口通行控制类型。 */
+export type IntersectionKind = 'signal' | 'roundabout';
+
+/** 持久化在 CTSV v2 的单个路口覆写记录。 */
+export interface SavedIntersectionOverride {
+  tileIndex: number;
+  kind: IntersectionKind;
+}
+
+/** 持久化在 CTSV v2 的已清除森林格升序游程编码段（每段长度 1..65535）。 */
+export interface ClearedForestRun {
+  start: number;
+  count: number;
+}
 
 const ZONE_TYPES: readonly ZoneType[] = [
   'none',
@@ -78,6 +97,8 @@ const CONSTRUCTION_KINDS: readonly ConstructionKind[] = ['build', 'upgrade', 'de
 
 const BORDER_PORT_KINDS: readonly BorderPortKind[] = ['highway', 'rail'];
 
+const INTERSECTION_KINDS: readonly IntersectionKind[] = ['signal', 'roundabout'];
+
 function enumToCode<T extends string>(table: readonly T[], value: T, label: string): number {
   const idx = table.indexOf(value);
   if (idx < 0) {
@@ -116,6 +137,36 @@ export function encodeBorderPortKind(kind: BorderPortKind): number {
 
 export function decodeBorderPortKind(code: number): BorderPortKind {
   return codeToEnum(BORDER_PORT_KINDS, code, 'BorderPortKind');
+}
+
+export function encodeRoadGrade(grade: RoadGrade): number {
+  return enumToCode(ROAD_GRADES, grade, 'RoadGrade');
+}
+
+export function decodeRoadGrade(code: number): RoadGrade {
+  return codeToEnum(ROAD_GRADES, code, 'RoadGrade');
+}
+
+export function encodeObjectStatus(status: ObjectStatus): number {
+  return enumToCode(OBJECT_STATUSES, status, 'ObjectStatus');
+}
+
+export function decodeObjectStatus(code: number): ObjectStatus {
+  return codeToEnum(OBJECT_STATUSES, code, 'ObjectStatus');
+}
+
+export function encodeIntersectionKind(kind: IntersectionKind): number {
+  return enumToCode(INTERSECTION_KINDS, kind, 'IntersectionKind');
+}
+
+export function decodeIntersectionKind(code: number): IntersectionKind {
+  return codeToEnum(INTERSECTION_KINDS, code, 'IntersectionKind');
+}
+
+function assertSectionExhausted(reader: ByteReader, label: string): void {
+  if (reader.remaining() !== 0) {
+    throw new Error(`Trailing bytes in ${label} section: ${String(reader.remaining())} unread`);
+  }
 }
 
 function assertZonePatchBounds(start: number, runCount: number): void {
@@ -221,6 +272,7 @@ export function decodeZonePatchesSection(bytes: Uint8Array): ZonePatch[] {
     assertZonePatchBounds(start, runCount);
     result.push({ start, count: runCount, zone, densityCap });
   }
+  assertSectionExhausted(reader, 'zonePatches');
   return result;
 }
 
@@ -318,6 +370,7 @@ export function decodeBuildingsSection(bytes: Uint8Array): SyncBuilding[] {
   for (let i = 0; i < count; i++) {
     result.push(readBuilding(reader));
   }
+  assertSectionExhausted(reader, 'buildings');
   return result;
 }
 
@@ -362,19 +415,36 @@ export function encodeRoadsSection(roads: readonly SyncRoadSegment[]): Uint8Arra
   return writer.toUint8Array();
 }
 
-/** 解码道路段列表。 */
+/** 解码道路段列表，校验 ID 唯一且 >= 1、有效长度 >= 1、总格数上限及无尾随垃圾字节。 */
 export function decodeRoadsSection(bytes: Uint8Array): SyncRoadSegment[] {
   const reader = new ByteReader(bytes);
   const count = assertBoundedCount(reader.readU32(), MAX_ROADS, 'roads');
   const result: SyncRoadSegment[] = [];
+  const seenIds = new Set<number>();
+  let totalTiles = 0;
   for (let i = 0; i < count; i++) {
     const id = reader.readU32();
+    if (id < 1) {
+      throw new Error(`Road segment ID must be >= 1, got ${String(id)}`);
+    }
+    if (seenIds.has(id)) {
+      throw new Error(`Duplicate road segment ID: ${String(id)}`);
+    }
+    seenIds.add(id);
     const grade = codeToEnum(ROAD_GRADES, reader.readU8(), 'RoadGrade');
     const elevated = reader.readBool();
     const length = reader.readU32();
+    if (length < 1) {
+      throw new Error(`Road segment #${String(id)} length must be >= 1`);
+    }
     const tiles = readTilesArray(reader);
+    totalTiles += tiles.length;
+    if (totalTiles > MAX_TOTAL_ROAD_TILES) {
+      throw new Error(`Total road tiles exceeds limit: ${String(totalTiles)}`);
+    }
     result.push({ id, grade, elevated, length, tiles });
   }
+  assertSectionExhausted(reader, 'roads');
   return result;
 }
 
@@ -402,6 +472,7 @@ export function decodeRailsSection(bytes: Uint8Array): SyncRailSegment[] {
     const tiles = readTilesArray(reader);
     result.push({ id, length, tiles });
   }
+  assertSectionExhausted(reader, 'rails');
   return result;
 }
 
@@ -459,6 +530,7 @@ export function decodeFacilitiesSection(bytes: Uint8Array): SyncFacilityObject[]
       finishAt,
     });
   }
+  assertSectionExhausted(reader, 'objects');
   return result;
 }
 
@@ -520,5 +592,93 @@ export function decodeConstructionsSection(bytes: Uint8Array): SyncConstruction[
     }
     result.push(item);
   }
+  assertSectionExhausted(reader, 'constructions');
+  return result;
+}
+
+function assertClearedForestRunBounds(start: number, count: number, prevEnd: number): void {
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(count) ||
+    start < 0 ||
+    count < 1 ||
+    count > MAX_CLEARED_FOREST_RUN_LEN ||
+    start + count > MAP_TILE_COUNT
+  ) {
+    throw new Error(
+      `ClearedForestRun out of 256x256 bounds: start=${String(start)}, count=${String(count)}`,
+    );
+  }
+  if (start < prevEnd) {
+    throw new Error(
+      `ClearedForestRun must be ascending and non-overlapping: start=${String(start)} < prevEnd=${String(prevEnd)}`,
+    );
+  }
+}
+
+/** 编码 CTSV v2 路口类型覆写段（u32 count + 每项 u16 tileIndex, u8 kind）。 */
+export function encodeIntersectionsSection(
+  intersections: readonly SavedIntersectionOverride[],
+): Uint8Array {
+  assertBoundedCount(intersections.length, MAX_INTERSECTIONS, 'intersections');
+  const writer = new ByteWriter(4 + intersections.length * 3);
+  writer.writeU32(intersections.length);
+  for (const item of intersections) {
+    if (
+      !Number.isSafeInteger(item.tileIndex) ||
+      item.tileIndex < 0 ||
+      item.tileIndex >= MAP_TILE_COUNT
+    ) {
+      throw new Error(`Intersection tileIndex out of range: ${String(item.tileIndex)}`);
+    }
+    writer.writeU16(item.tileIndex);
+    writer.writeU8(encodeIntersectionKind(item.kind));
+  }
+  return writer.toUint8Array();
+}
+
+/** 解码 CTSV v2 路口类型覆写段。 */
+export function decodeIntersectionsSection(bytes: Uint8Array): SavedIntersectionOverride[] {
+  const reader = new ByteReader(bytes);
+  const count = assertBoundedCount(reader.readU32(), MAX_INTERSECTIONS, 'intersections');
+  const result: SavedIntersectionOverride[] = [];
+  for (let i = 0; i < count; i++) {
+    const tileIndex = reader.readU16();
+    const kind = decodeIntersectionKind(reader.readU8());
+    result.push({ tileIndex, kind });
+  }
+  assertSectionExhausted(reader, 'intersections');
+  return result;
+}
+
+/** 编码 CTSV v2 已清除森林格升序 RLE 段（u32 count + 每项 u16 start, u16 count）。 */
+export function encodeClearedForestSection(runs: readonly ClearedForestRun[]): Uint8Array {
+  assertBoundedCount(runs.length, MAX_CLEARED_FOREST_RUNS, 'clearedForestRuns');
+  const writer = new ByteWriter(4 + runs.length * 4);
+  writer.writeU32(runs.length);
+  let prevEnd = 0;
+  for (const run of runs) {
+    assertClearedForestRunBounds(run.start, run.count, prevEnd);
+    writer.writeU16(run.start);
+    writer.writeU16(run.count);
+    prevEnd = run.start + run.count;
+  }
+  return writer.toUint8Array();
+}
+
+/** 解码 CTSV v2 已清除森林格升序 RLE 段并校验非重叠升序约束。 */
+export function decodeClearedForestSection(bytes: Uint8Array): ClearedForestRun[] {
+  const reader = new ByteReader(bytes);
+  const count = assertBoundedCount(reader.readU32(), MAX_CLEARED_FOREST_RUNS, 'clearedForestRuns');
+  const result: ClearedForestRun[] = [];
+  let prevEnd = 0;
+  for (let i = 0; i < count; i++) {
+    const start = reader.readU16();
+    const runCount = reader.readU16();
+    assertClearedForestRunBounds(start, runCount, prevEnd);
+    result.push({ start, count: runCount });
+    prevEnd = start + runCount;
+  }
+  assertSectionExhausted(reader, 'clearedForestRuns');
   return result;
 }

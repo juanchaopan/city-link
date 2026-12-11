@@ -30,6 +30,7 @@ import {
 import {
   decodeBorderPortKind,
   decodeBuildingsSection,
+  decodeClearedForestSection,
   decodeConstructionsSection,
   decodeFacilitiesSection,
   decodeRailsSection,
@@ -37,12 +38,14 @@ import {
   decodeZonePatchesSection,
   encodeBorderPortKind,
   encodeBuildingsSection,
+  encodeClearedForestSection,
   encodeConstructionsSection,
   encodeFacilitiesSection,
   encodeRailsSection,
   encodeRoadsSection,
   encodeZonePatchesSection,
 } from './codec-sections';
+import type { ClearedForestRun } from './codec-sections';
 import { CONFIG_VERSION } from './config/balance-v1';
 import { crc32 } from './crypto';
 
@@ -58,6 +61,7 @@ const MAX_VERIFIED_RAW_BYTES = 8 * 1024 * 1024;
 const MAX_PORTS = 256;
 const MAX_SALE_CAP_ENTRIES = 1_024;
 const MAX_SALE_RATE_MILLI = 1_000;
+const MAX_PAID_FOREST_CREDIT = 256 * 256;
 
 const SECTION_ZONES = 1;
 const SECTION_BUILDINGS = 2;
@@ -68,6 +72,8 @@ const SECTION_CONSTRUCTIONS = 6;
 const SECTION_TOTALS = 7;
 const SECTION_PORTS = 8;
 const SECTION_SALE_CAPS = 9;
+const SECTION_CLEARED_FOREST = 10;
+const SECTION_PAID_FOREST_CREDIT = 11;
 
 /** 本城在边界接口对中所处的一侧。 */
 export type VerifiedPortSide = 'a' | 'b';
@@ -122,6 +128,10 @@ export interface VerifiedCityState {
   totals: VerifiedTotals;
   ports: VerifiedPort[];
   saleCaps: VerifiedSaleCaps;
+  /** 已核历史清除的原生森林格升序游程编码（旧 CTVF 缺省为空数组）。 */
+  clearedForestRuns: ClearedForestRun[];
+  /** 独立清森林刷子已付费但尚未定位到具体格的剩余森林格额度（旧 CTVF 缺省为 0）。 */
+  paidForestCredit: number;
 }
 
 /** 创建零人口零对象的空城已核状态（用于首次同步或重建基线起点）。 */
@@ -158,6 +168,8 @@ export function createEmptyVerifiedState(configVersion = CONFIG_VERSION): Verifi
       ratesMilli: {},
       latestRegionGameDate: 0,
     },
+    clearedForestRuns: [],
+    paidForestCredit: 0,
   };
 }
 
@@ -280,6 +292,24 @@ function decodeSaleCapsSection(bytes: Uint8Array): VerifiedSaleCaps {
   return { ratesMilli, latestRegionGameDate };
 }
 
+function encodePaidForestCreditSection(credit: number): Uint8Array {
+  assertBoundedCount(credit, MAX_PAID_FOREST_CREDIT, 'paidForestCredit');
+  const writer = new ByteWriter(4);
+  writer.writeU32(credit);
+  return writer.toUint8Array();
+}
+
+function decodePaidForestCreditSection(bytes: Uint8Array): number {
+  const reader = new ByteReader(bytes);
+  const credit = assertBoundedCount(reader.readU32(), MAX_PAID_FOREST_CREDIT, 'paidForestCredit');
+  if (reader.remaining() !== 0) {
+    throw new Error(
+      `Trailing bytes in paidForestCredit section: ${String(reader.remaining())} unread`,
+    );
+  }
+  return credit;
+}
+
 function validateVerifiedHeader(verifiedVersion: number, configVersion: number): void {
   if (verifiedVersion !== VERIFIED_DATA_VERSION) {
     throw new Error(`Unsupported verifiedVersion: ${String(verifiedVersion)}`);
@@ -290,6 +320,7 @@ function validateVerifiedHeader(verifiedVersion: number, configVersion: number):
 }
 
 function buildVerifiedPayload(state: VerifiedCityState): Uint8Array {
+  assertBoundedCount(state.paidForestCredit, MAX_PAID_FOREST_CREDIT, 'paidForestCredit');
   const writer = new ByteWriter(512);
   writeSection(writer, SECTION_ZONES, encodeZonePatchesSection(state.zonePatches));
   writeSection(writer, SECTION_BUILDINGS, encodeBuildingsSection(state.buildings));
@@ -300,6 +331,20 @@ function buildVerifiedPayload(state: VerifiedCityState): Uint8Array {
   writeSection(writer, SECTION_TOTALS, encodeTotalsSection(state.totals));
   writeSection(writer, SECTION_PORTS, encodePortsSection(state.ports));
   writeSection(writer, SECTION_SALE_CAPS, encodeSaleCapsSection(state.saleCaps));
+  if (state.clearedForestRuns.length > 0) {
+    writeSection(
+      writer,
+      SECTION_CLEARED_FOREST,
+      encodeClearedForestSection(state.clearedForestRuns),
+    );
+  }
+  if (state.paidForestCredit > 0) {
+    writeSection(
+      writer,
+      SECTION_PAID_FOREST_CREDIT,
+      encodePaidForestCreditSection(state.paidForestCredit),
+    );
+  }
   return writer.toUint8Array();
 }
 
@@ -364,6 +409,8 @@ export function decodeVerifiedState(bytes: Uint8Array): VerifiedCityState {
   }
 
   const sections = readSections(payload);
+  const clearedForestBytes = sections.get(SECTION_CLEARED_FOREST);
+  const paidForestCreditBytes = sections.get(SECTION_PAID_FOREST_CREDIT);
   return {
     verifiedVersion,
     configVersion,
@@ -377,5 +424,9 @@ export function decodeVerifiedState(bytes: Uint8Array): VerifiedCityState {
     totals: decodeTotalsSection(requireSection(sections, SECTION_TOTALS)),
     ports: decodePortsSection(requireSection(sections, SECTION_PORTS)),
     saleCaps: decodeSaleCapsSection(requireSection(sections, SECTION_SALE_CAPS)),
+    clearedForestRuns: clearedForestBytes ? decodeClearedForestSection(clearedForestBytes) : [],
+    paidForestCredit: paidForestCreditBytes
+      ? decodePaidForestCreditSection(paidForestCreditBytes)
+      : 0,
   };
 }

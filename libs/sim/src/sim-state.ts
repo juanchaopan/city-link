@@ -1,0 +1,827 @@
+/**
+ * 城市模拟定长类型数组列式状态框架（CitySimState）。
+ *
+ * 对象层为唯一持久化真相；派生网格层与路网图不进存档，在读档或标脏后重建。
+ * 全整数运算、零平台依赖，保证客户端与服务端确定性一致。
+ */
+
+import type {
+  ObjectStatus,
+  RoadGrade,
+  SyncBuilding,
+  SyncConstruction,
+  SyncFacilityObject,
+  SyncRailSegment,
+  SyncRoadSegment,
+  ZonePatch,
+} from '@city-link/protocol';
+import {
+  decodeIntersectionKind,
+  decodeObjectStatus,
+  decodeRoadGrade,
+  encodeIntersectionKind,
+  encodeObjectStatus,
+  encodeRoadGrade,
+} from './codec-sections';
+import type { ClearedForestRun, IntersectionKind } from './codec-sections';
+import { BALANCE_CONFIG_V1, CONFIG_VERSION } from './config/balance-v1';
+
+/** 城市地图边长（单位：格）。 */
+export const SIM_MAP_SIZE = 256;
+
+/** 城市地图总格数（256 × 256）。 */
+export const SIM_TILE_COUNT = SIM_MAP_SIZE * SIM_MAP_SIZE;
+
+/** 已清森林位图字节数（65,536 / 8）。 */
+export const CLEARED_FOREST_BITS_BYTES = SIM_TILE_COUNT >> 3;
+
+/** 道路段列式存储定长上限。 */
+export const MAX_ROAD_SEGMENTS = 16_384;
+
+/** 路口列式存储定长上限。 */
+export const MAX_INTERSECTIONS = 16_384;
+
+/** 道路共享平坦格池定长容量（支持池满时原地紧缩复用）。 */
+export const MAX_ROAD_TILE_POOL = 262_144;
+
+const MAX_UINT32 = 0xffff_ffff;
+const MAX_UINT16 = 0xffff;
+
+/** 道路等级列式整数编码。 */
+export const ROAD_GRADE_CODE = {
+  TWO_LANE: 0,
+  FOUR_LANE: 1,
+  HIGHWAY: 2,
+} as const;
+
+/** 路网图边上匝道/立交连接段的扩展等级编码。 */
+export const ROAD_EDGE_GRADE_RAMP = 3;
+
+/** 对象生命周期状态列式整数编码。 */
+export const OBJECT_STATUS_CODE = {
+  CONSTRUCTING: 0,
+  ACTIVE: 1,
+  UPGRADING: 2,
+  REBUILDING: 3,
+  VACATING: 4,
+  DEMOLISHING: 5,
+} as const;
+
+/** 路口控制类型列式整数编码。 */
+export const INTERSECTION_KIND_CODE = {
+  SIGNAL: 0,
+  ROUNDABOUT: 1,
+} as const;
+
+/** 路网图节点类型整数编码。 */
+export const ROAD_NODE_KIND = {
+  ENDPOINT: 0,
+  INTERSECTION: 1,
+  RAMP_JUNCTION: 2,
+  INTERCHANGE: 3,
+} as const;
+
+/** 路网图节点所属通行层整数编码。 */
+export const ROAD_LAYER_KIND = {
+  GROUND_NORMAL: 0,
+  GROUND_HIGHWAY: 1,
+  ELEVATED_HIGHWAY: 2,
+  FACILITY_BRIDGE: 3,
+} as const;
+
+/** 各类高税连续游戏日数统计。 */
+export interface TaxHighDays {
+  residential: number;
+  commercial: number;
+  industrial: number;
+  agricultural: number;
+}
+
+/** 道路段定长列式存储（含共享格索引池与 ID→槽位映射）。 */
+export interface RoadSegmentColumns {
+  count: number;
+  readonly capacity: number;
+  readonly id: Uint32Array;
+  readonly grade: Uint8Array;
+  readonly elevated: Uint8Array;
+  readonly status: Uint8Array;
+  readonly tileOffset: Uint32Array;
+  readonly tileCount: Uint16Array;
+  readonly length: Uint16Array;
+  readonly tilePool: Uint16Array;
+  tilePoolUsed: number;
+  readonly idToSlot: Map<number, number>;
+}
+
+/** 路口定长列式存储（由路网重建生成，覆写由 `intersectionOverrides` 持久化）。 */
+export interface IntersectionColumns {
+  count: number;
+  readonly capacity: number;
+  readonly id: Uint32Array;
+  readonly tileIndex: Uint16Array;
+  readonly kind: Uint8Array;
+  readonly userOverride: Uint8Array;
+  readonly legCount: Uint8Array;
+  readonly capacityPcu: Uint16Array;
+  readonly idToSlot: Map<number, number>;
+  readonly tileToSlot: Map<number, number>;
+}
+
+/** 从对象层全量重建的列式路网图与 CSR 邻接结构。 */
+export interface RoadGraph {
+  readonly nodeCount: number;
+  readonly nodeTile: Uint16Array;
+  readonly nodeKind: Uint8Array;
+  readonly nodeLayer: Uint8Array;
+  readonly nodeComponent: Int32Array;
+  readonly componentCount: number;
+  readonly edgeCount: number;
+  readonly edgeFrom: Uint32Array;
+  readonly edgeTo: Uint32Array;
+  readonly edgeSegmentId: Uint32Array;
+  readonly edgeLength: Uint16Array;
+  readonly edgeGrade: Uint8Array;
+  readonly edgeLanes: Uint8Array;
+  readonly edgeBaseTravelTime: Uint32Array;
+  readonly edgeCurrentTravelTime: Uint32Array;
+  readonly adjOffset: Uint32Array;
+  readonly adjEdgeIndex: Uint32Array;
+  readonly adjNeighborNode: Uint32Array;
+  readonly segmentComponent: Map<number, number>;
+}
+
+/** 单条道路段的结构化只读视图。 */
+export interface RoadSegmentView {
+  readonly id: number;
+  readonly grade: RoadGrade;
+  readonly elevated: boolean;
+  readonly status: ObjectStatus;
+  readonly tiles: number[];
+  readonly length: number;
+}
+
+/** 单个路口的结构化只读视图。 */
+export interface IntersectionView {
+  readonly id: number;
+  readonly tileIndex: number;
+  readonly kind: IntersectionKind;
+  readonly userOverride: boolean;
+  readonly legCount: number;
+  readonly capacityPcu: number;
+}
+
+/** 新建道路段参数。 */
+export interface AddRoadSegmentInput {
+  readonly id?: number;
+  readonly grade: RoadGrade;
+  readonly elevated: boolean;
+  readonly tiles: readonly number[];
+  readonly length?: number;
+  readonly status?: ObjectStatus;
+}
+
+/** 更新既有道路段的可选字段。 */
+export interface UpdateRoadSegmentPatch {
+  readonly grade?: RoadGrade;
+  readonly elevated?: boolean;
+  readonly tiles?: readonly number[];
+  readonly length?: number;
+  readonly status?: ObjectStatus;
+}
+
+/** 构造空城市模拟状态的可选参数。 */
+export interface CreateCitySimStateOptions {
+  readonly configVersion?: number;
+  readonly saveSeq?: number;
+  readonly simTime?: number;
+  readonly money?: number;
+  readonly level?: number;
+  readonly xp?: number;
+  readonly creditsApplied?: number;
+  readonly flags?: number;
+  readonly nextObjectId?: number;
+}
+
+/** 运行时记录建路工程实际新清除的森林格与纯路造价下限（用于 D8 取消对称恢复位图，不持久化）。 */
+export interface RoadConstructionForestMeta {
+  readonly clearedTiles: readonly number[];
+  readonly roadOnlyCostFloor: number;
+}
+
+/** 城市模拟核心状态（列式对象层 + 派生网格层 + 路网图）。 */
+export interface CitySimState {
+  configVersion: number;
+  saveSeq: number;
+  /** 自建城起累计经过的模拟秒数（每 60 秒 = 1 游戏小时）。 */
+  simTime: number;
+  /** 城市逻辑资金（安全整数分，允许为负）。 */
+  money: number;
+  level: number;
+  xp: number;
+  creditsApplied: number;
+  flags: number;
+  localNetSinceAck: number;
+  tutorialStep: number;
+  firstTaxReported: boolean;
+  readonly seenNewTags: Set<string>;
+  readonly taxHighDays: TaxHighDays;
+  clearedForestTiles: number;
+  nextObjectId: number;
+
+  readonly roads: RoadSegmentColumns;
+  readonly intersections: IntersectionColumns;
+  readonly intersectionOverrides: Map<number, IntersectionKind>;
+  readonly rails: Map<number, SyncRailSegment>;
+  readonly buildings: Map<number, SyncBuilding>;
+  readonly facilities: Map<number, SyncFacilityObject>;
+  readonly constructions: Map<number, SyncConstruction>;
+  /** 独立清森林工程关联的格索引集合（运行时用于撤销/取消恢复位图，不持久化）。 */
+  readonly clearForestConstructionTiles: Map<number, readonly number[]>;
+  /** 建路工程关联的新清森林格与纯路造价下限（运行时用于 D8 取消对称恢复位图，不持久化）。 */
+  readonly roadConstructionForestMeta: Map<number, RoadConstructionForestMeta>;
+  zonePatches: ZonePatch[];
+
+  /** 派生网格层（读档时全量重建，不进存档）。 */
+  readonly groundRoadGrid: Uint32Array;
+  readonly elevatedRoadGrid: Uint32Array;
+  readonly railGrid: Uint32Array;
+  readonly intersectionGrid: Uint32Array;
+  readonly buildingGrid: Uint32Array;
+  readonly facilityGrid: Uint32Array;
+  readonly clearedForestBits: Uint8Array;
+
+  roadGraph: RoadGraph;
+  roadGraphDirty: boolean;
+}
+
+/** 构造空的列式路网图实例。 */
+export function createEmptyRoadGraph(): RoadGraph {
+  return {
+    nodeCount: 0,
+    nodeTile: new Uint16Array(0),
+    nodeKind: new Uint8Array(0),
+    nodeLayer: new Uint8Array(0),
+    nodeComponent: new Int32Array(0),
+    componentCount: 0,
+    edgeCount: 0,
+    edgeFrom: new Uint32Array(0),
+    edgeTo: new Uint32Array(0),
+    edgeSegmentId: new Uint32Array(0),
+    edgeLength: new Uint16Array(0),
+    edgeGrade: new Uint8Array(0),
+    edgeLanes: new Uint8Array(0),
+    edgeBaseTravelTime: new Uint32Array(0),
+    edgeCurrentTravelTime: new Uint32Array(0),
+    adjOffset: new Uint32Array(1),
+    adjEdgeIndex: new Uint32Array(0),
+    adjNeighborNode: new Uint32Array(0),
+    segmentComponent: new Map<number, number>(),
+  };
+}
+
+function createRoadSegmentColumns(): RoadSegmentColumns {
+  return {
+    count: 0,
+    capacity: MAX_ROAD_SEGMENTS,
+    id: new Uint32Array(MAX_ROAD_SEGMENTS),
+    grade: new Uint8Array(MAX_ROAD_SEGMENTS),
+    elevated: new Uint8Array(MAX_ROAD_SEGMENTS),
+    status: new Uint8Array(MAX_ROAD_SEGMENTS),
+    tileOffset: new Uint32Array(MAX_ROAD_SEGMENTS),
+    tileCount: new Uint16Array(MAX_ROAD_SEGMENTS),
+    length: new Uint16Array(MAX_ROAD_SEGMENTS),
+    tilePool: new Uint16Array(MAX_ROAD_TILE_POOL),
+    tilePoolUsed: 0,
+    idToSlot: new Map<number, number>(),
+  };
+}
+
+function createIntersectionColumns(): IntersectionColumns {
+  return {
+    count: 0,
+    capacity: MAX_INTERSECTIONS,
+    id: new Uint32Array(MAX_INTERSECTIONS),
+    tileIndex: new Uint16Array(MAX_INTERSECTIONS),
+    kind: new Uint8Array(MAX_INTERSECTIONS),
+    userOverride: new Uint8Array(MAX_INTERSECTIONS),
+    legCount: new Uint8Array(MAX_INTERSECTIONS),
+    capacityPcu: new Uint16Array(MAX_INTERSECTIONS),
+    idToSlot: new Map<number, number>(),
+    tileToSlot: new Map<number, number>(),
+  };
+}
+
+function resolveInitialHeader(options: CreateCitySimStateOptions): {
+  configVersion: number;
+  saveSeq: number;
+  simTime: number;
+  money: number;
+  level: number;
+  xp: number;
+  creditsApplied: number;
+  flags: number;
+  nextObjectId: number;
+} {
+  return {
+    configVersion: options.configVersion ?? CONFIG_VERSION,
+    saveSeq: options.saveSeq ?? 0,
+    simTime: options.simTime ?? 0,
+    money: options.money ?? BALANCE_CONFIG_V1.money.startingMoney,
+    level: options.level ?? 1,
+    xp: options.xp ?? 0,
+    creditsApplied: options.creditsApplied ?? 0,
+    flags: options.flags ?? 0,
+    nextObjectId: Math.max(1, options.nextObjectId ?? 1),
+  };
+}
+
+/** 创建全新的定长列式城市模拟状态。 */
+export function createCitySimState(options: CreateCitySimStateOptions = {}): CitySimState {
+  const header = resolveInitialHeader(options);
+  return {
+    ...header,
+    localNetSinceAck: 0,
+    tutorialStep: 0,
+    firstTaxReported: false,
+    seenNewTags: new Set<string>(),
+    taxHighDays: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+    clearedForestTiles: 0,
+
+    roads: createRoadSegmentColumns(),
+    intersections: createIntersectionColumns(),
+    intersectionOverrides: new Map<number, IntersectionKind>(),
+    rails: new Map<number, SyncRailSegment>(),
+    buildings: new Map<number, SyncBuilding>(),
+    facilities: new Map<number, SyncFacilityObject>(),
+    constructions: new Map<number, SyncConstruction>(),
+    clearForestConstructionTiles: new Map<number, readonly number[]>(),
+    roadConstructionForestMeta: new Map<number, RoadConstructionForestMeta>(),
+    zonePatches: [],
+
+    groundRoadGrid: new Uint32Array(SIM_TILE_COUNT),
+    elevatedRoadGrid: new Uint32Array(SIM_TILE_COUNT),
+    railGrid: new Uint32Array(SIM_TILE_COUNT),
+    intersectionGrid: new Uint32Array(SIM_TILE_COUNT),
+    buildingGrid: new Uint32Array(SIM_TILE_COUNT),
+    facilityGrid: new Uint32Array(SIM_TILE_COUNT),
+    clearedForestBits: new Uint8Array(CLEARED_FOREST_BITS_BYTES),
+
+    roadGraph: createEmptyRoadGraph(),
+    roadGraphDirty: false,
+  };
+}
+
+/** 分配下一个 32 位单调递增对象编号。 */
+export function allocateObjectId(state: CitySimState): number {
+  const id = state.nextObjectId;
+  if (!Number.isSafeInteger(id) || id < 1 || id > MAX_UINT32) {
+    throw new RangeError(`Object ID allocator exhausted or invalid: ${String(id)}`);
+  }
+  state.nextObjectId = id + 1;
+  return id;
+}
+
+function advanceObjectIdPast(state: CitySimState, id: number): void {
+  if (id >= state.nextObjectId && id < MAX_UINT32) {
+    state.nextObjectId = id + 1;
+  }
+}
+
+function validateTileIndex(tileIndex: number): void {
+  if (!Number.isSafeInteger(tileIndex) || tileIndex < 0 || tileIndex >= SIM_TILE_COUNT) {
+    throw new RangeError(`Tile index out of 256x256 bounds: ${String(tileIndex)}`);
+  }
+}
+
+function validateRoadTiles(tiles: readonly number[]): void {
+  if (tiles.length < 1 || tiles.length > MAX_UINT16) {
+    throw new RangeError(`Road segment tile count out of range: ${String(tiles.length)}`);
+  }
+  for (const tile of tiles) {
+    validateTileIndex(tile);
+  }
+}
+
+function compactRoadTilePool(roads: RoadSegmentColumns): void {
+  const scratch = new Uint16Array(roads.tilePool.length);
+  let cursor = 0;
+  for (let slot = 0; slot < roads.count; slot++) {
+    const off = roads.tileOffset[slot] ?? 0;
+    const cnt = roads.tileCount[slot] ?? 0;
+    scratch.set(roads.tilePool.subarray(off, off + cnt), cursor);
+    roads.tileOffset[slot] = cursor;
+    cursor += cnt;
+  }
+  roads.tilePool.set(scratch.subarray(0, cursor), 0);
+  roads.tilePoolUsed = cursor;
+}
+
+function allocRoadTilesInPool(roads: RoadSegmentColumns, tiles: readonly number[]): number {
+  const needed = tiles.length;
+  if (roads.tilePoolUsed + needed > roads.tilePool.length) {
+    compactRoadTilePool(roads);
+  }
+  if (roads.tilePoolUsed + needed > roads.tilePool.length) {
+    throw new RangeError(
+      `Road tile pool capacity exceeded: used=${String(roads.tilePoolUsed)}, needed=${String(needed)}`,
+    );
+  }
+  const offset = roads.tilePoolUsed;
+  for (let i = 0; i < needed; i++) {
+    roads.tilePool[offset + i] = tiles[i] ?? 0;
+  }
+  roads.tilePoolUsed += needed;
+  return offset;
+}
+
+/** 向列式存储新增一条道路段并标脏路网图，返回该路段对象编号。 */
+export function addRoadSegment(state: CitySimState, input: AddRoadSegmentInput): number {
+  const { roads } = state;
+  if (roads.count >= roads.capacity) {
+    throw new RangeError(`Road segment capacity exceeded: max ${String(roads.capacity)}`);
+  }
+  validateRoadTiles(input.tiles);
+  const id = input.id ?? allocateObjectId(state);
+  if (roads.idToSlot.has(id)) {
+    throw new Error(`Duplicate road segment ID: ${String(id)}`);
+  }
+  advanceObjectIdPast(state, id);
+
+  const slot = roads.count;
+  const offset = allocRoadTilesInPool(roads, input.tiles);
+  roads.id[slot] = id;
+  roads.grade[slot] = encodeRoadGrade(input.grade);
+  roads.elevated[slot] = input.elevated ? 1 : 0;
+  roads.status[slot] = encodeObjectStatus(input.status ?? 'active');
+  roads.tileOffset[slot] = offset;
+  roads.tileCount[slot] = input.tiles.length;
+  roads.length[slot] = Math.min(MAX_UINT16, Math.max(1, input.length ?? input.tiles.length));
+  roads.count = slot + 1;
+  roads.idToSlot.set(id, slot);
+  state.roadGraphDirty = true;
+  return id;
+}
+
+/** 更新既有道路段的等级、高架标志、状态或格序列并标脏路网图。 */
+export function updateRoadSegment(
+  state: CitySimState,
+  id: number,
+  patch: UpdateRoadSegmentPatch,
+): boolean {
+  const { roads } = state;
+  const slot = roads.idToSlot.get(id);
+  if (slot === undefined) return false;
+  if (patch.grade !== undefined) {
+    roads.grade[slot] = encodeRoadGrade(patch.grade);
+  }
+  if (patch.elevated !== undefined) {
+    roads.elevated[slot] = patch.elevated ? 1 : 0;
+  }
+  if (patch.status !== undefined) {
+    roads.status[slot] = encodeObjectStatus(patch.status);
+  }
+  if (patch.tiles !== undefined) {
+    validateRoadTiles(patch.tiles);
+    roads.tileOffset[slot] = allocRoadTilesInPool(roads, patch.tiles);
+    roads.tileCount[slot] = patch.tiles.length;
+    roads.length[slot] = Math.min(MAX_UINT16, Math.max(1, patch.length ?? patch.tiles.length));
+  } else if (patch.length !== undefined) {
+    roads.length[slot] = Math.min(MAX_UINT16, Math.max(1, patch.length));
+  }
+  state.roadGraphDirty = true;
+  return true;
+}
+
+/** 更新既有道路段的生命周期状态并标脏路网图。 */
+export function setRoadSegmentStatus(
+  state: CitySimState,
+  id: number,
+  status: ObjectStatus,
+): boolean {
+  return updateRoadSegment(state, id, { status });
+}
+
+/** 从列式存储 O(1) 交换删除指定道路段并标脏路网图。 */
+export function removeRoadSegment(state: CitySimState, id: number): boolean {
+  const { roads } = state;
+  const slot = roads.idToSlot.get(id);
+  if (slot === undefined) return false;
+
+  const last = roads.count - 1;
+  if (slot !== last) {
+    const movedId = roads.id[last] ?? 0;
+    roads.id[slot] = movedId;
+    roads.grade[slot] = roads.grade[last] ?? 0;
+    roads.elevated[slot] = roads.elevated[last] ?? 0;
+    roads.status[slot] = roads.status[last] ?? 0;
+    roads.tileOffset[slot] = roads.tileOffset[last] ?? 0;
+    roads.tileCount[slot] = roads.tileCount[last] ?? 0;
+    roads.length[slot] = roads.length[last] ?? 0;
+    roads.idToSlot.set(movedId, slot);
+  }
+  roads.count = last;
+  roads.idToSlot.delete(id);
+  state.roadGraphDirty = true;
+  return true;
+}
+
+/** 零拷贝获取指定槽位道路段的格索引视图。 */
+export function getRoadSegmentTiles(state: CitySimState, slot: number): Uint16Array {
+  const { roads } = state;
+  const off = roads.tileOffset[slot] ?? 0;
+  const cnt = roads.tileCount[slot] ?? 0;
+  return roads.tilePool.subarray(off, off + cnt);
+}
+
+/** 读取指定 ID 道路段的结构化视图。 */
+export function getRoadSegment(state: CitySimState, id: number): RoadSegmentView | undefined {
+  const { roads } = state;
+  const slot = roads.idToSlot.get(id);
+  if (slot === undefined) return undefined;
+  const tileView = getRoadSegmentTiles(state, slot);
+  return {
+    id: roads.id[slot] ?? 0,
+    grade: decodeRoadGrade(roads.grade[slot] ?? 0),
+    elevated: (roads.elevated[slot] ?? 0) !== 0,
+    status: decodeObjectStatus(roads.status[slot] ?? 1),
+    tiles: Array.from(tileView),
+    length: roads.length[slot] ?? tileView.length,
+  };
+}
+
+/** 按对象编号升序导出全部道路段（用于确定性存档与同步）。 */
+export function listRoadSegments(state: CitySimState): SyncRoadSegment[] {
+  const { roads } = state;
+  const out: SyncRoadSegment[] = [];
+  for (let slot = 0; slot < roads.count; slot++) {
+    const tileView = getRoadSegmentTiles(state, slot);
+    out.push({
+      id: roads.id[slot] ?? 0,
+      grade: decodeRoadGrade(roads.grade[slot] ?? 0),
+      elevated: (roads.elevated[slot] ?? 0) !== 0,
+      tiles: Array.from(tileView),
+      length: roads.length[slot] ?? tileView.length,
+    });
+  }
+  out.sort((a, b) => a.id - b.id);
+  return out;
+}
+
+function fillFootprintGrid(
+  grid: Uint32Array,
+  rect: { anchorX: number; anchorY: number; width: number; depth: number },
+  value: number,
+): void {
+  const { anchorX, anchorY, width, depth } = rect;
+  for (let dy = 0; dy < depth; dy++) {
+    const row = (anchorY + dy) * SIM_MAP_SIZE;
+    for (let dx = 0; dx < width; dx++) {
+      const idx = row + anchorX + dx;
+      if (idx >= 0 && idx < SIM_TILE_COUNT) {
+        grid[idx] = value;
+      }
+    }
+  }
+}
+
+/** 写入或更新铁路段对象，并同步刷新铁路派生格层。 */
+export function upsertRailSegment(state: CitySimState, rail: SyncRailSegment): void {
+  const prev = state.rails.get(rail.id);
+  if (prev) {
+    for (const tile of prev.tiles) {
+      if (state.railGrid[tile] === rail.id) state.railGrid[tile] = 0;
+    }
+  }
+  state.rails.set(rail.id, { ...rail, tiles: [...rail.tiles] });
+  advanceObjectIdPast(state, rail.id);
+  for (const tile of rail.tiles) {
+    validateTileIndex(tile);
+    state.railGrid[tile] = rail.id;
+  }
+}
+
+/** 移除铁路段并清理其派生格层占位。 */
+export function removeRailSegment(state: CitySimState, id: number): boolean {
+  const prev = state.rails.get(id);
+  if (!prev) return false;
+  for (const tile of prev.tiles) {
+    if (state.railGrid[tile] === id) state.railGrid[tile] = 0;
+  }
+  state.rails.delete(id);
+  return true;
+}
+
+/** 写入或更新建筑对象，并同步维护建筑派生格层。 */
+export function upsertBuilding(state: CitySimState, building: SyncBuilding): void {
+  const prev = state.buildings.get(building.id);
+  if (prev) {
+    fillFootprintGrid(state.buildingGrid, prev, 0);
+  }
+  state.buildings.set(building.id, {
+    ...building,
+    residentsByEdu: [...building.residentsByEdu],
+    jobsByStars: [...building.jobsByStars],
+  });
+  advanceObjectIdPast(state, building.id);
+  fillFootprintGrid(state.buildingGrid, building, building.id);
+}
+
+/** 移除建筑对象并清理其派生格层占位。 */
+export function removeBuilding(state: CitySimState, id: number): boolean {
+  const prev = state.buildings.get(id);
+  if (!prev) return false;
+  fillFootprintGrid(state.buildingGrid, prev, 0);
+  state.buildings.delete(id);
+  return true;
+}
+
+function isRoadBridgingFacility(facility: SyncFacilityObject): boolean {
+  return (
+    facility.kind === 'transport_facility' &&
+    (facility.subtype === 'ramp' || facility.subtype === 'interchange')
+  );
+}
+
+/** 写入或更新设施对象，若涉及匝道/立交则标脏路网图。 */
+export function upsertFacility(state: CitySimState, facility: SyncFacilityObject): void {
+  const prev = state.facilities.get(facility.id);
+  if (prev) {
+    fillFootprintGrid(state.facilityGrid, prev, 0);
+    if (isRoadBridgingFacility(prev)) state.roadGraphDirty = true;
+  }
+  state.facilities.set(facility.id, { ...facility });
+  advanceObjectIdPast(state, facility.id);
+  fillFootprintGrid(state.facilityGrid, facility, facility.id);
+  if (isRoadBridgingFacility(facility)) {
+    state.roadGraphDirty = true;
+  }
+}
+
+/** 移除设施对象并清理其派生格层占位。 */
+export function removeFacility(state: CitySimState, id: number): boolean {
+  const prev = state.facilities.get(id);
+  if (!prev) return false;
+  fillFootprintGrid(state.facilityGrid, prev, 0);
+  state.facilities.delete(id);
+  if (isRoadBridgingFacility(prev)) {
+    state.roadGraphDirty = true;
+  }
+  return true;
+}
+
+/** 写入或更新在建/拆除中工程记录。 */
+export function upsertConstruction(state: CitySimState, construction: SyncConstruction): void {
+  state.constructions.set(construction.id, { ...construction });
+  advanceObjectIdPast(state, construction.id);
+}
+
+/** 移除工程记录。 */
+export function removeConstruction(state: CitySimState, id: number): boolean {
+  state.clearForestConstructionTiles.delete(id);
+  state.roadConstructionForestMeta.delete(id);
+  return state.constructions.delete(id);
+}
+
+/** 按目标对象编号查找当前关联的工程记录。 */
+export function findConstructionByObjectId(
+  state: CitySimState,
+  objectId: number,
+): SyncConstruction | undefined {
+  for (const item of state.constructions.values()) {
+    if (item.objectId === objectId) return item;
+  }
+  return undefined;
+}
+
+/** 查询指定格是否已被标记为已清除森林。 */
+export function isForestCleared(state: CitySimState, tileIndex: number): boolean {
+  if (tileIndex < 0 || tileIndex >= SIM_TILE_COUNT) return false;
+  return ((state.clearedForestBits[tileIndex >> 3] ?? 0) & (1 << (tileIndex & 7))) !== 0;
+}
+
+/** 设置或取消指定格的已清除森林标记，并同步维护计数；位实际变化时返回 true。 */
+export function setForestCleared(state: CitySimState, tileIndex: number, cleared = true): boolean {
+  validateTileIndex(tileIndex);
+  const byteIdx = tileIndex >> 3;
+  const bitMask = 1 << (tileIndex & 7);
+  const prevByte = state.clearedForestBits[byteIdx] ?? 0;
+  const wasCleared = (prevByte & bitMask) !== 0;
+  if (wasCleared === cleared) return false;
+
+  if (cleared) {
+    state.clearedForestBits[byteIdx] = prevByte | bitMask;
+    state.clearedForestTiles += 1;
+  } else {
+    state.clearedForestBits[byteIdx] = prevByte & ~bitMask;
+    state.clearedForestTiles = Math.max(0, state.clearedForestTiles - 1);
+  }
+  return true;
+}
+
+function isBitSet(bits: Uint8Array, tileIndex: number): boolean {
+  return ((bits[tileIndex >> 3] ?? 0) & (1 << (tileIndex & 7))) !== 0;
+}
+
+/** 将 65,536 位已清森林位图压缩为升序非重叠 RLE 段（单段长度严格 ≤ 65535）。 */
+export function exportClearedForestRuns(bits: Uint8Array): ClearedForestRun[] {
+  const runs: ClearedForestRun[] = [];
+  let tile = 0;
+  while (tile < SIM_TILE_COUNT) {
+    if (!isBitSet(bits, tile)) {
+      tile += 1;
+      continue;
+    }
+    const start = tile;
+    let count = 0;
+    while (tile < SIM_TILE_COUNT && count < MAX_UINT16 && isBitSet(bits, tile)) {
+      tile += 1;
+      count += 1;
+    }
+    runs.push({ start, count });
+  }
+  return runs;
+}
+
+/** 清空位图并将升序 RLE 段应用到已清森林位图，返回累计清除格数。 */
+export function applyClearedForestRuns(
+  state: CitySimState,
+  runs: readonly ClearedForestRun[],
+): number {
+  state.clearedForestBits.fill(0);
+  let total = 0;
+  for (const run of runs) {
+    const end = Math.min(SIM_TILE_COUNT, run.start + run.count);
+    for (let tile = run.start; tile < end; tile++) {
+      const byteIdx = tile >> 3;
+      const bitMask = 1 << (tile & 7);
+      const prevByte = state.clearedForestBits[byteIdx] ?? 0;
+      if ((prevByte & bitMask) === 0) {
+        state.clearedForestBits[byteIdx] = prevByte | bitMask;
+        total += 1;
+      }
+    }
+  }
+  state.clearedForestTiles = total;
+  return total;
+}
+
+/** 设置玩家在指定格子的路口类型覆写，同步更新当前路口列并标脏路网图。 */
+export function setIntersectionOverride(
+  state: CitySimState,
+  tileIndex: number,
+  kind: IntersectionKind,
+): void {
+  validateTileIndex(tileIndex);
+  state.intersectionOverrides.set(tileIndex, kind);
+  const slot = state.intersections.tileToSlot.get(tileIndex);
+  if (slot !== undefined) {
+    state.intersections.kind[slot] = encodeIntersectionKind(kind);
+    state.intersections.userOverride[slot] = 1;
+  }
+  state.roadGraphDirty = true;
+}
+
+/** 移除指定格子的路口类型覆写并标脏路网图。 */
+export function clearIntersectionOverride(state: CitySimState, tileIndex: number): boolean {
+  const deleted = state.intersectionOverrides.delete(tileIndex);
+  if (!deleted) return false;
+  const slot = state.intersections.tileToSlot.get(tileIndex);
+  if (slot !== undefined) {
+    state.intersections.userOverride[slot] = 0;
+  }
+  state.roadGraphDirty = true;
+  return true;
+}
+
+/** 读取指定格子的路口类型覆写。 */
+export function getIntersectionOverride(
+  state: CitySimState,
+  tileIndex: number,
+): IntersectionKind | undefined {
+  return state.intersectionOverrides.get(tileIndex);
+}
+
+/** 读取指定格子当前派生路口列中的路口视图。 */
+export function getIntersectionAtTile(
+  state: CitySimState,
+  tileIndex: number,
+): IntersectionView | undefined {
+  const { intersections } = state;
+  const slot = intersections.tileToSlot.get(tileIndex);
+  if (slot === undefined) return undefined;
+  return {
+    id: intersections.id[slot] ?? 0,
+    tileIndex: intersections.tileIndex[slot] ?? 0,
+    kind: decodeIntersectionKind(intersections.kind[slot] ?? 0),
+    userOverride: (intersections.userOverride[slot] ?? 0) !== 0,
+    legCount: intersections.legCount[slot] ?? 0,
+    capacityPcu: intersections.capacityPcu[slot] ?? 0,
+  };
+}
+
+/** 将工具标签标记为已查看（消除建造托盘“新”徽标）。 */
+export function markSeenNewTag(state: CitySimState, tag: string): boolean {
+  if (state.seenNewTags.has(tag)) return false;
+  state.seenNewTags.add(tag);
+  return true;
+}

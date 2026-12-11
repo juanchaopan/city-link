@@ -75,6 +75,8 @@ export function createUiActions(
       controller.applyAppUpdate();
     },
     onRequestNeighbors: fire(() => controller.requestNeighbors()),
+    getBuildSyncSink: () => controller.getSyncController() ?? undefined,
+    getSimSession: () => controller.getCitySimSession() ?? undefined,
     now: () => platform.now(),
   };
 }

@@ -7,10 +7,16 @@ import {
   REQUIRED_PRIVACY_VERSION,
   type SlotPreviewResult,
 } from '@city-link/protocol';
-import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
+import {
+  BALANCE_CONFIG_V1,
+  type CitySaveData,
+  CONFIG_VERSION,
+  createInitialCitySave,
+} from '@city-link/sim';
 import { decodeTerrain, type TerrainData } from '@city-link/terrain/codec';
 import { type GameClient, GameClientError } from '../net/game-client';
 import { buildSyncQueueStorageKey } from '../net/sync-queue';
+import { type CitySimSession, createCitySimSession } from './city-sim-bridge';
 import { loadNeighborsForCity, type NeighborMapEntry } from './neighbor-loader';
 import {
   buildLocalSaveMetaKey,
@@ -96,6 +102,7 @@ export interface StartFlowController {
   tick(nowMs: number): void;
   requestNeighbors(): Promise<void>;
   getSyncController(): SyncController | null;
+  getCitySimSession(): CitySimSession | null;
   dispose(): void;
 }
 
@@ -136,6 +143,8 @@ interface FlowRuntime {
   updateReason?: UpdateReason;
   syncController: SyncController | null;
   unsubSync: (() => void) | null;
+  activeSimSession: { cityId: string; session: CitySimSession } | null;
+  pendingBaselineSave: { cityId: string; save: CitySaveData } | null;
 }
 
 function serverNow(rt: FlowRuntime): number {
@@ -159,6 +168,82 @@ function disposeSyncController(rt: FlowRuntime): void {
   rt.unsubSync = null;
   rt.syncController?.dispose();
   rt.syncController = null;
+  rt.activeSimSession = null;
+  rt.pendingBaselineSave = null;
+}
+
+function resolveInitialSaveForCity(rt: FlowRuntime, cityId: string): CitySaveData | undefined {
+  if (rt.pendingBaselineSave?.cityId === cityId) {
+    const { save } = rt.pendingBaselineSave;
+    rt.pendingBaselineSave = null;
+    return save;
+  }
+  return rt.syncController?.saveManager.loadLocal()?.data;
+}
+
+function ensureCitySimSession(
+  rt: FlowRuntime,
+  city: ActiveCityBootstrap,
+  terrain: TerrainData,
+): CitySimSession {
+  if (rt.activeSimSession?.cityId === city.cityId) {
+    return rt.activeSimSession.session;
+  }
+  const initialSave = resolveInitialSaveForCity(rt, city.cityId);
+  const syncSnap = rt.syncController?.getStatus();
+  const session = createCitySimSession({
+    terrain,
+    climate: city.climate,
+    initialSave,
+    money: syncSnap?.money ?? computeCityMoney(city),
+    level: city.level,
+    xp: city.xp,
+    clockOriginMs: city.clockOrigin,
+  });
+  if (syncSnap) {
+    session.getState().creditsApplied = syncSnap.creditsApplied;
+  }
+  rt.activeSimSession = { cityId: city.cityId, session };
+  return session;
+}
+
+function buildFallbackCitySave(
+  city: ActiveCityBootstrap,
+  fallbackMoney: number,
+  snap?: SyncStatusSnapshot,
+): CitySaveData {
+  return createInitialCitySave({
+    configVersion: CONFIG_VERSION,
+    saveSeq: snap?.syncSeq ?? city.syncSeq,
+    money: snap?.money ?? fallbackMoney,
+    creditsApplied: snap?.creditsApplied ?? computeInitialCreditsApplied(city),
+  });
+}
+
+function resolveCurrentCitySaveData(
+  rt: FlowRuntime,
+  city: ActiveCityBootstrap,
+  fallbackMoney: number,
+): CitySaveData {
+  const snap = rt.syncController?.getStatus();
+  if (rt.activeSimSession?.cityId === city.cityId) {
+    if (snap) rt.activeSimSession.session.getState().creditsApplied = snap.creditsApplied;
+    return rt.activeSimSession.session.exportSave(snap?.syncSeq ?? city.syncSeq);
+  }
+  const local = rt.syncController?.saveManager.loadLocal();
+  return local ? local.data : buildFallbackCitySave(city, fallbackMoney, snap);
+}
+
+function handleBaselineSaveLoaded(rt: FlowRuntime, cityId: string, save: CitySaveData): void {
+  if (rt.activeSimSession?.cityId === cityId) {
+    const snap = rt.syncController?.getStatus();
+    rt.activeSimSession.session.loadSave(
+      save,
+      snap ? { money: snap.money, creditsApplied: snap.creditsApplied } : undefined,
+    );
+    return;
+  }
+  rt.pendingBaselineSave = { cityId, save };
 }
 
 function refreshOverlayState(rt: FlowRuntime, notifySync?: () => void): void {
@@ -345,6 +430,7 @@ async function loadCityTerrain(
     (terrain) => {
       const cur = rt.store.get();
       if (cur.screen !== 'city' || cur.city.cityId !== cityId) return;
+      ensureCitySimSession(rt, cur.city, terrain);
       rt.store.set({ ...cur, terrainStatus: 'ready', terrain, terrainError: null });
     },
     () => {
@@ -526,6 +612,10 @@ function attachCitySyncController(
     kvStorage: rt.storage,
     binaryStorage: rt.binaryStorage,
     cloudStorage: rt.cloudStorage,
+    getSaveData: () => resolveCurrentCitySaveData(rt, city, money),
+    onBaselineLoaded: (save) => {
+      handleBaselineSaveLoaded(rt, city.cityId, save);
+    },
     now: rt.now,
     scheduleTimeout: rt.scheduleTimeout,
     cancelTimeout: rt.cancelTimeout,
@@ -574,6 +664,13 @@ function buildInitialCityScreenState(
   };
 }
 
+function resolveReadyCityTerrain(rt: FlowRuntime, city: ActiveCityBootstrap): TerrainData | null {
+  const cachedReady =
+    rt.cachedTerrain?.cacheKey === city.terrainCacheKey ? rt.cachedTerrain.data : null;
+  if (cachedReady) ensureCitySimSession(rt, city, cachedReady);
+  return cachedReady;
+}
+
 async function enterCityState(
   rt: FlowRuntime,
   params: {
@@ -601,8 +698,7 @@ async function enterCityState(
   }
 
   const syncSnap = attachCitySyncController(rt, { city, sessionId, money, offline, maintenance });
-  const cachedReady =
-    rt.cachedTerrain?.cacheKey === city.terrainCacheKey ? rt.cachedTerrain.data : null;
+  const cachedReady = resolveReadyCityTerrain(rt, city);
 
   rt.store.set(
     buildInitialCityScreenState(rt, { city, sessionId, usedDefaultName }, syncSnap, cachedReady),
@@ -727,6 +823,9 @@ async function restoreCityAfterPrivacy(rt: FlowRuntime, target: CityScreenState)
     rt.cachedTerrain?.cacheKey === target.city.terrainCacheKey ? rt.cachedTerrain.data : null;
   const terrain = cachedReady ?? (target.terrainStatus === 'ready' ? target.terrain : null);
   const terrainStatus = terrain ? 'ready' : 'loading';
+  if (terrain) {
+    ensureCitySimSession(rt, target.city, terrain);
+  }
   rt.store.set({
     ...target,
     neighborsStatus: wasNeighborLoading ? 'idle' : target.neighborsStatus,
@@ -1495,6 +1594,8 @@ function createUpdateAndSyncActions(rt: FlowRuntime) {
 
     getSyncController: () => rt.syncController,
 
+    getCitySimSession: () => rt.activeSimSession?.session ?? null,
+
     dispose() {
       resetNeighborLoading(rt);
       disposeSyncController(rt);
@@ -1527,11 +1628,14 @@ function createNamingAndSessionActions(rt: FlowRuntime) {
 
     handleHide() {
       rt.hiddenAtMonoMs = rt.monotonicNow();
-      if (
-        rt.syncController &&
-        (rt.syncController.saveManager.isDirty() ||
-          rt.syncController.getStatus().pendingBatchCount > 0)
-      ) {
+      if (!rt.syncController) return;
+      const isDirty = rt.syncController.saveManager.isDirty();
+      const activeSim = rt.activeSimSession;
+      if (isDirty && !rt.cloudStorage && activeSim && activeSim.cityId === rt.lastCity?.cityId) {
+        const save = activeSim.session.exportSave(rt.syncController.getStatus().syncSeq);
+        rt.syncController.saveManager.saveLocal(save);
+      }
+      if (isDirty || rt.syncController.getStatus().pendingBatchCount > 0) {
         void rt.syncController.onHide();
       }
     },
@@ -1592,6 +1696,8 @@ export function createStartFlow(deps: StartFlowDependencies): StartFlowControlle
     updateOverlay: 'none',
     syncController: null,
     unsubSync: null,
+    activeSimSession: null,
+    pendingBaselineSave: null,
   };
 
   return {

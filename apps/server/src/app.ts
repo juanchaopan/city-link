@@ -93,6 +93,7 @@ export function createGameApp(deps: AppDependencies): GameApp {
     verifiedStorage: deps.verifiedStorage,
     identity,
     world,
+    terrain,
     ops,
     trade,
     generateId: deps.generateId,

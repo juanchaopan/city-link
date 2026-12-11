@@ -1,0 +1,423 @@
+import type { IntersectionKind } from '@city-link/sim';
+import type { TerrainData } from '@city-link/terrain/codec';
+import { Container, Graphics } from 'pixi.js';
+import type { RoadPreviewHandle } from '../game/build-controller';
+import type {
+  ReadonlyFacilityRenderItem,
+  ReadonlyIntersectionRenderItem,
+  ReadonlyRoadRenderItem,
+  ReadonlyRoadRenderSnapshot,
+} from '../game/city-sim-bridge';
+import type { ChunkCoord } from './chunk-atlas';
+import {
+  CHUNK_TILES,
+  CHUNKS_PER_AXIS,
+  type MapCamera,
+  type MapRenderMode,
+  type ScreenPoint,
+  TOTAL_CHUNKS,
+} from './map-camera';
+import {
+  type AbuttingRoadEndpointLink,
+  buildAbuttingRoadEndpointMap,
+  drawBuiltFacility,
+  drawBuiltIntersection,
+  drawBuiltRoadSegmentInChunk,
+} from './road-draw-built';
+import { redrawRoadOverlay, type RoadLayerPreviewInput } from './road-overlay-draw';
+import { chunkIndexOfTile, ELEVATED_VISUAL_OFFSET_Y, tileCenterToWorld } from './road-projection';
+
+export type { RoadLayerPreviewInput } from './road-overlay-draw';
+export {
+  BAKED_ROAD_COLOR,
+  buildBakedRoadColorLookup,
+  chunkIndexOfTile,
+  ELEVATED_VISUAL_OFFSET_Y,
+  isTerrainRiverTile,
+  makeIsoDiamondQuad,
+  sampleTileHeightInfo,
+  tileCenterToWorld,
+  worldToTileWithElevation,
+} from './road-projection';
+
+const DEFAULT_MARKER_HIT_RADIUS_PX = 22;
+
+/** 端点蓝色把手的屏幕坐标命中项（D3）。 */
+export interface PreviewHandleScreenMarker {
+  readonly handle: RoadPreviewHandle;
+  readonly screenX: number;
+  readonly screenY: number;
+}
+
+/** 预览期新路口图标的屏幕坐标命中项（D3）。 */
+export interface PreviewIntersectionScreenMarker {
+  readonly tileIndex: number;
+  readonly kind: IntersectionKind;
+  readonly valid: boolean;
+  readonly screenX: number;
+  readonly screenY: number;
+}
+
+/** 道路渲染层统计（用于性能回归与单测校验）。 */
+export interface RoadLayerStats {
+  readonly activeChunkGraphicsCount: number;
+  readonly visibleChunkGraphicsCount: number;
+  readonly dirtyChunkCount: number;
+  readonly hasPreview: boolean;
+  readonly flashCount: number;
+}
+
+interface ChunkRoadBucket {
+  readonly tiles: Set<number>;
+  readonly roads: ReadonlyRoadRenderItem[];
+  readonly intersections: ReadonlyIntersectionRenderItem[];
+  readonly facilities: ReadonlyFacilityRenderItem[];
+}
+
+interface IndexedSnapshotBuckets {
+  readonly byChunk: Map<number, ChunkRoadBucket>;
+  readonly groundNormalSet: Set<number>;
+  readonly groundHighwaySet: Set<number>;
+  readonly abuttingLinksByRoadId: ReadonlyMap<number, readonly AbuttingRoadEndpointLink[]>;
+}
+
+function getOrCreateBucket(map: Map<number, ChunkRoadBucket>, chunkIdx: number): ChunkRoadBucket {
+  const existing = map.get(chunkIdx);
+  if (existing) return existing;
+  const created: ChunkRoadBucket = {
+    tiles: new Set<number>(),
+    roads: [],
+    intersections: [],
+    facilities: [],
+  };
+  map.set(chunkIdx, created);
+  return created;
+}
+
+function indexRoadIntoChunks(
+  road: ReadonlyRoadRenderItem,
+  byChunk: Map<number, ChunkRoadBucket>,
+  groundNormalSet: Set<number>,
+  groundHighwaySet: Set<number>,
+): void {
+  const touchedChunks = new Set<number>();
+  for (const tile of road.tiles) {
+    if (!road.elevated) {
+      if (road.grade === 'highway') groundHighwaySet.add(tile);
+      else groundNormalSet.add(tile);
+    }
+    const cIdx = chunkIndexOfTile(tile);
+    touchedChunks.add(cIdx);
+    getOrCreateBucket(byChunk, cIdx).tiles.add(tile);
+  }
+  for (const cIdx of touchedChunks) {
+    getOrCreateBucket(byChunk, cIdx).roads.push(road);
+  }
+}
+
+function indexSnapshotByChunk(snapshot: ReadonlyRoadRenderSnapshot | null): IndexedSnapshotBuckets {
+  const byChunk = new Map<number, ChunkRoadBucket>();
+  const groundNormalSet = new Set<number>();
+  const groundHighwaySet = new Set<number>();
+  if (!snapshot) {
+    return { byChunk, groundNormalSet, groundHighwaySet, abuttingLinksByRoadId: new Map() };
+  }
+
+  for (const road of snapshot.roads) {
+    indexRoadIntoChunks(road, byChunk, groundNormalSet, groundHighwaySet);
+  }
+  const abuttingLinksByRoadId = buildAbuttingRoadEndpointMap(snapshot.roads);
+  for (const inter of snapshot.intersections) {
+    const cIdx = chunkIndexOfTile(inter.tileIndex);
+    getOrCreateBucket(byChunk, cIdx).intersections.push(inter);
+  }
+  for (const fac of snapshot.facilities) {
+    const cx = Math.floor((fac.anchorX + Math.floor(fac.width / 2)) / CHUNK_TILES);
+    const cy = Math.floor((fac.anchorY + Math.floor(fac.depth / 2)) / CHUNK_TILES);
+    if (cx >= 0 && cx < CHUNKS_PER_AXIS && cy >= 0 && cy < CHUNKS_PER_AXIS) {
+      getOrCreateBucket(byChunk, cy * CHUNKS_PER_AXIS + cx).facilities.push(fac);
+    }
+  }
+  return { byChunk, groundNormalSet, groundHighwaySet, abuttingLinksByRoadId };
+}
+
+function drawChunkBucket(
+  g: Graphics,
+  terrain: TerrainData,
+  bucket: ChunkRoadBucket,
+  indexed: Pick<
+    IndexedSnapshotBuckets,
+    'groundNormalSet' | 'groundHighwaySet' | 'abuttingLinksByRoadId'
+  >,
+): void {
+  const { groundNormalSet, groundHighwaySet, abuttingLinksByRoadId } = indexed;
+  g.clear();
+  // 先画地面普通路、再画地面高速、再画路口、最后画高架高速与设施，保持 2.5D 遮挡顺序正确。
+  const orderedRoads = [...bucket.roads].sort((a, b) => {
+    const layerA = a.elevated ? 2 : a.grade === 'highway' ? 1 : 0;
+    const layerB = b.elevated ? 2 : b.grade === 'highway' ? 1 : 0;
+    return layerA - layerB;
+  });
+
+  for (const road of orderedRoads) {
+    if (road.elevated) continue;
+    drawBuiltRoadSegmentInChunk({
+      g,
+      terrain,
+      road,
+      chunkTiles: bucket.tiles,
+      groundNormalSet,
+      groundHighwaySet,
+      abuttingLinks: abuttingLinksByRoadId.get(road.id),
+    });
+  }
+  for (const inter of bucket.intersections) {
+    drawBuiltIntersection(g, terrain, inter);
+  }
+  for (const road of orderedRoads) {
+    if (!road.elevated) continue;
+    drawBuiltRoadSegmentInChunk({
+      g,
+      terrain,
+      road,
+      chunkTiles: bucket.tiles,
+      groundNormalSet,
+      groundHighwaySet,
+      abuttingLinks: abuttingLinksByRoadId.get(road.id),
+    });
+  }
+  for (const fac of bucket.facilities) {
+    drawBuiltFacility(g, terrain, fac);
+  }
+}
+
+/**
+ * 256×256 道路、坡/桥/跨线桥、路口、匝道/立交、工地与建造虚影渲染层。
+ *
+ * 严格按 16×16 分块延迟创建 `Graphics`（零逐格 Sprite），只读 `game` 状态快照，绝不修改 `game` 状态。
+ */
+export class RoadLayer {
+  readonly view = new Container();
+  private readonly terrain: TerrainData;
+  private readonly builtChunkLayer = new Container();
+  private readonly overlayGraphics = new Graphics();
+  private readonly chunkGraphics = new Map<number, Graphics>();
+  private readonly dirtyChunks = new Set<number>();
+  private readonly visibilityMask = new Uint8Array(TOTAL_CHUNKS);
+  private snapshot: ReadonlyRoadRenderSnapshot | null = null;
+  private preview: RoadLayerPreviewInput | null = null;
+  private indexed: IndexedSnapshotBuckets = indexSnapshotByChunk(null);
+  private visibleChunkGraphicsCount = 0;
+  private overlayDirty = false;
+  private destroyed = false;
+
+  constructor(terrain: TerrainData) {
+    this.terrain = terrain;
+    this.view.label = 'city-road-layer';
+    this.builtChunkLayer.label = 'city-road-built-chunks';
+    this.overlayGraphics.label = 'city-road-overlay';
+    this.view.addChild(this.builtChunkLayer, this.overlayGraphics);
+  }
+
+  /** 仅刷新动态叠层（工地进度、完工闪光等），不重建分块索引也不标脏分块。 */
+  refreshOverlay(snapshot: ReadonlyRoadRenderSnapshot | null): void {
+    if (this.destroyed) return;
+    this.snapshot = snapshot;
+    this.overlayDirty = true;
+    this.redrawOverlayIfNeeded();
+  }
+
+  /** 更新只读模拟快照，标脏涉及分块与动态叠层；显式空数组 `[]` 仅刷新动态叠层。 */
+  setSnapshot(
+    snapshot: ReadonlyRoadRenderSnapshot | null,
+    dirtyChunks?: readonly { cx: number; cy: number }[],
+  ): void {
+    if (this.destroyed) return;
+    if (dirtyChunks?.length === 0) {
+      this.refreshOverlay(snapshot);
+      return;
+    }
+    const prevChunkKeys = new Set(this.indexed.byChunk.keys());
+    this.snapshot = snapshot;
+    this.indexed = indexSnapshotByChunk(snapshot);
+
+    if (dirtyChunks && dirtyChunks.length > 0) {
+      for (const c of dirtyChunks) {
+        this.markChunkDirty(c.cx, c.cy);
+      }
+    } else {
+      for (const key of prevChunkKeys) this.dirtyChunks.add(key);
+      for (const key of this.indexed.byChunk.keys()) this.dirtyChunks.add(key);
+    }
+
+    this.overlayDirty = true;
+    this.redrawOverlayIfNeeded();
+  }
+
+  /** 更新建造/拆除交互预览（虚影、把手、新路口图标、匝道/立交、清森林与征收高亮）。 */
+  setPreview(preview: RoadLayerPreviewInput | null): void {
+    if (this.destroyed) return;
+    this.preview = preview;
+    this.overlayDirty = true;
+    this.redrawOverlayIfNeeded();
+  }
+
+  /** 标脏指定 16×16 分块，等待可见时按需重绘。 */
+  markChunkDirty(cx: number, cy: number): void {
+    if (this.destroyed) return;
+    if (cx < 0 || cx >= CHUNKS_PER_AXIS || cy < 0 || cy >= CHUNKS_PER_AXIS) return;
+    this.dirtyChunks.add(cy * CHUNKS_PER_AXIS + cx);
+  }
+
+  /** 根据可见分块与渲染模式更新分块可见性并按需重绘脏块。 */
+  update(visibleChunks: readonly ChunkCoord[], renderMode: MapRenderMode): void {
+    if (this.destroyed) return;
+    this.redrawOverlayIfNeeded();
+
+    if (renderMode === 'baked') {
+      this.builtChunkLayer.visible = false;
+      this.visibleChunkGraphicsCount = 0;
+      return;
+    }
+
+    this.builtChunkLayer.visible = true;
+    this.visibilityMask.fill(0);
+    for (const chunk of visibleChunks) {
+      this.visibilityMask[chunk.index] = 1;
+      if (this.dirtyChunks.has(chunk.index)) {
+        this.rebuildChunkGraphics(chunk.index);
+      }
+    }
+
+    let visibleCount = 0;
+    for (const [idx, g] of this.chunkGraphics) {
+      const isVis = this.visibilityMask[idx] === 1;
+      g.visible = isVis;
+      if (isVis) visibleCount += 1;
+    }
+    this.visibleChunkGraphicsCount = visibleCount;
+  }
+
+  private redrawOverlayIfNeeded(): void {
+    if (!this.overlayDirty) return;
+    this.overlayDirty = false;
+    redrawRoadOverlay(this.overlayGraphics, this.terrain, this.snapshot, this.preview);
+  }
+
+  private rebuildChunkGraphics(chunkIdx: number): void {
+    this.dirtyChunks.delete(chunkIdx);
+    const bucket = this.indexed.byChunk.get(chunkIdx);
+    const existing = this.chunkGraphics.get(chunkIdx);
+
+    if (!bucket) {
+      if (existing) {
+        existing.removeFromParent();
+        existing.destroy();
+        this.chunkGraphics.delete(chunkIdx);
+      }
+      return;
+    }
+
+    const g = existing ?? new Graphics();
+    if (!existing) {
+      this.chunkGraphics.set(chunkIdx, g);
+      this.builtChunkLayer.addChild(g);
+    }
+    drawChunkBucket(g, this.terrain, bucket, this.indexed);
+  }
+
+  /** 计算当前预览虚影蓝色端点把手的屏幕坐标列表（供 UI 叠加与命中测试）。 */
+  getPreviewHandleScreenMarkers(camera: MapCamera): PreviewHandleScreenMarker[] {
+    if (!this.preview?.roadPreview) return [];
+    const lift = this.preview.roadPreview.elevated ? ELEVATED_VISUAL_OFFSET_Y : 0;
+    return this.preview.handles.map((handle) => {
+      const world = tileCenterToWorld(this.terrain, handle.x, handle.y, lift);
+      const screen = camera.worldToScreen(world.x, world.y);
+      return { handle, screenX: screen.x, screenY: screen.y };
+    });
+  }
+
+  /** 命中测试：判断屏幕坐标是否点中某个端点蓝色把手（D3）。 */
+  hitTestPreviewHandle(
+    screenX: number,
+    screenY: number,
+    camera: MapCamera,
+    hitRadiusPx = DEFAULT_MARKER_HIT_RADIUS_PX,
+  ): PreviewHandleScreenMarker | null {
+    const markers = this.getPreviewHandleScreenMarkers(camera);
+    let best: PreviewHandleScreenMarker | null = null;
+    let bestDist = hitRadiusPx;
+    for (const marker of markers) {
+      const dist = Math.hypot(screenX - marker.screenX, screenY - marker.screenY);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        best = marker;
+      }
+    }
+    return best;
+  }
+
+  /** 计算当前预览期新路口推荐图标的屏幕坐标列表（D3 免费红绿灯↔环岛切换）。 */
+  getPreviewIntersectionScreenMarkers(camera: MapCamera): PreviewIntersectionScreenMarker[] {
+    const intersections = this.preview?.roadPreview?.intersections;
+    if (!intersections || intersections.length === 0) return [];
+    return intersections.map((inter) => {
+      const world = tileCenterToWorld(this.terrain, inter.x, inter.y, 0);
+      const screen: ScreenPoint = camera.worldToScreen(world.x, world.y - 10);
+      return {
+        tileIndex: inter.tileIndex,
+        kind: inter.kind,
+        valid: inter.valid,
+        screenX: screen.x,
+        screenY: screen.y,
+      };
+    });
+  }
+
+  /** 命中测试：判断屏幕坐标是否点中某个预览期新路口图标（D3）。 */
+  hitTestPreviewIntersection(
+    screenX: number,
+    screenY: number,
+    camera: MapCamera,
+    hitRadiusPx = DEFAULT_MARKER_HIT_RADIUS_PX,
+  ): PreviewIntersectionScreenMarker | null {
+    const markers = this.getPreviewIntersectionScreenMarkers(camera);
+    let best: PreviewIntersectionScreenMarker | null = null;
+    let bestDist = hitRadiusPx;
+    for (const marker of markers) {
+      const dist = Math.hypot(screenX - marker.screenX, screenY - marker.screenY);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        best = marker;
+      }
+    }
+    return best;
+  }
+
+  getStats(): RoadLayerStats {
+    return {
+      activeChunkGraphicsCount: this.chunkGraphics.size,
+      visibleChunkGraphicsCount: this.visibleChunkGraphicsCount,
+      dirtyChunkCount: this.dirtyChunks.size,
+      hasPreview: Boolean(
+        this.preview?.roadPreview ??
+        this.preview?.clearForestPreview ??
+        this.preview?.demolishPreview,
+      ),
+      flashCount: this.snapshot?.completionFlashes.length ?? 0,
+    };
+  }
+
+  /** 彻底销毁全部动态分块 Graphics 与叠层容器。 */
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    for (const g of this.chunkGraphics.values()) {
+      g.destroy();
+    }
+    this.chunkGraphics.clear();
+    this.dirtyChunks.clear();
+    this.overlayGraphics.destroy();
+    this.view.destroy({ children: true });
+  }
+}

@@ -16,6 +16,7 @@ import {
 import type { IdentityService, PlayerDoc } from '../../identity';
 import type { OpsService } from '../../ops';
 import { AppError, makeOrderedPairId, type IdGenerator } from '../../shared';
+import type { TerrainService } from '../../terrain';
 import { toPendingCredit, type TradeService } from '../../trade';
 import type { NeighborCityInfo, WorldService } from '../../world';
 import type { CityDoc, CityRepository, VerifiedDataStorage } from '../repository/city-repository';
@@ -24,6 +25,7 @@ import { executeGetCityNeighbors } from './city-neighbors';
 import { buildInitialCitySnapshot } from './city-snapshot';
 import { executeSyncCity } from './city-sync';
 import { clearPendingFlagOnEndedCity, recoverPendingPostCommit } from './city-sync-postcommit';
+import { TerrainViewCache } from './terrain-cache';
 
 export interface CreateCityInput {
   player: PlayerDoc;
@@ -56,6 +58,8 @@ export interface CityServiceDependencies {
   verifiedStorage: VerifiedDataStorage;
   identity: IdentityService;
   world: WorldService;
+  terrain: TerrainService;
+  terrainCache?: TerrainViewCache;
   ops: OpsService;
   trade: TradeService;
   generateId: IdGenerator;
@@ -475,6 +479,8 @@ async function resolveLatestHistoryCityName(
 
 /** 城市模块服务：开新城、盖章同步与中断补做、双设备会话接管、城市结束与入住任务。 */
 export function createCityService(deps: CityServiceDependencies): CityService {
+  const terrainCache = deps.terrainCache ?? new TerrainViewCache();
+  const syncDeps = { ...deps, terrainCache };
   return {
     createCity: (input) => executeCreateCity(deps, input),
     enterCityBootstrap: (player) => executeEnterCityBootstrap(deps, player),
@@ -489,7 +495,7 @@ export function createCityService(deps: CityServiceDependencies): CityService {
           ? Promise.resolve(input.maintenance)
           : deps.ops.getMaintenanceStatus(),
       ]);
-      return executeSyncCity(deps, {
+      return executeSyncCity(syncDeps, {
         player: input.player,
         request: input.request,
         syncIntervalSec,
