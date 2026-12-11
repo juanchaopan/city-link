@@ -20,10 +20,9 @@ import {
   createRoadOccupancyFromState,
   EMPTY_TILE_ROAD_INFO,
   getRoadUnlockLevel,
-  getTileDirMaskInPath,
   hasNormalRoadAdjacentToRect,
-  isPlanTileCollinearWithDirMask,
   isRoadGradeUnlocked,
+  isSegmentCollinearWithPlanAtTile,
   resolveRoadTileTerrainKind,
 } from './road-geometry';
 import type {
@@ -375,57 +374,47 @@ function accumulatePlannedTile(
 
 function collectNormalGradeChangeIndex(plannedTiles: readonly PlannedRoadTile[]): {
   planTiles: number[];
-  planIndexByTile: Map<number, number>;
+  planTileSet: Set<number>;
   gradeChangedTiles: Set<number>;
 } {
   const planTiles: number[] = [];
-  const planIndexByTile = new Map<number, number>();
+  const planTileSet = new Set<number>();
   const gradeChangedTiles = new Set<number>();
-  for (let i = 0; i < plannedTiles.length; i++) {
-    const t = plannedTiles[i];
-    if (!t) continue;
+  for (const t of plannedTiles) {
     planTiles.push(t.tileIndex);
-    planIndexByTile.set(t.tileIndex, i);
+    planTileSet.add(t.tileIndex);
     if (t.action === 'upgrade' || t.action === 'downgrade') {
       gradeChangedTiles.add(t.tileIndex);
     }
   }
-  return { planTiles, planIndexByTile, gradeChangedTiles };
+  return { planTiles, planTileSet, gradeChangedTiles };
 }
 
 function isBusyNormalSegmentAffected(
   segTiles: Uint16Array,
   planTiles: readonly number[],
-  planIndexByTile: ReadonlyMap<number, number>,
+  planTileSet: ReadonlySet<number>,
   gradeChangedTiles: ReadonlySet<number>,
 ): boolean {
   let sharedCount = 0;
   let lastSharedTile = -1;
-  let lastSharedPlanIdx = -1;
   let hasChange = false;
   for (const tile of segTiles) {
-    const planIdx = planIndexByTile.get(tile);
-    if (planIdx === undefined) continue;
+    if (!planTileSet.has(tile)) continue;
     sharedCount += 1;
     lastSharedTile = tile;
-    lastSharedPlanIdx = planIdx;
     if (gradeChangedTiles.has(tile)) hasChange = true;
   }
   if (!hasChange || sharedCount === 0) return false;
   if (sharedCount >= 2 || sharedCount === segTiles.length || planTiles.length === 1) return true;
-  return isPlanTileCollinearWithDirMask(
-    planTiles,
-    lastSharedPlanIdx,
-    getTileDirMaskInPath(segTiles, lastSharedTile),
-  );
+  return isSegmentCollinearWithPlanAtTile(segTiles, planTiles, lastSharedTile);
 }
 
 function hasBusyAffectedNormalSegment(
   state: CitySimState,
   plannedTiles: readonly PlannedRoadTile[],
 ): boolean {
-  const { planTiles, planIndexByTile, gradeChangedTiles } =
-    collectNormalGradeChangeIndex(plannedTiles);
+  const { planTiles, planTileSet, gradeChangedTiles } = collectNormalGradeChangeIndex(plannedTiles);
   if (gradeChangedTiles.size === 0) return false;
   const { roads } = state;
   for (let slot = 0; slot < roads.count; slot++) {
@@ -436,7 +425,7 @@ function hasBusyAffectedNormalSegment(
       continue;
     }
     const segTiles = getRoadSegmentTiles(state, slot);
-    if (isBusyNormalSegmentAffected(segTiles, planTiles, planIndexByTile, gradeChangedTiles)) {
+    if (isBusyNormalSegmentAffected(segTiles, planTiles, planTileSet, gradeChangedTiles)) {
       return true;
     }
   }

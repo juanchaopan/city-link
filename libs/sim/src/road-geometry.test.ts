@@ -6,6 +6,7 @@ import {
   computeRoadBaseDurationSec,
   computeRoadTileUnitCost,
   createRoadOccupancyFromState,
+  isSegmentCollinearWithPlanAtTile,
   snapToEightDirections,
 } from './road-geometry';
 import { addRoadSegment, createCitySimState, SIM_MAP_SIZE } from './sim-state';
@@ -364,5 +365,72 @@ describe('road-geometry', () => {
       existingRoads: occ,
     });
     expect(straightStroke.valid).toBe(true);
+  });
+
+  it('isSegmentCollinearWithPlanAtTile 准确判定普通路径、闭合规划路径与闭合既有路段的逐次局部共线关系', () => {
+    const shared = tileIndexOf(10, 10);
+    const segHorizontal = [tileIndexOf(8, 10), tileIndexOf(9, 10), shared];
+
+    // 普通路径：共线续接为 true、正交拐弯为 false、未共享格为 false、单格路径/单格段为 true
+    expect(
+      isSegmentCollinearWithPlanAtTile(
+        segHorizontal,
+        [shared, tileIndexOf(11, 10), tileIndexOf(12, 10)],
+        shared,
+      ),
+    ).toBe(true);
+    expect(
+      isSegmentCollinearWithPlanAtTile(
+        segHorizontal,
+        [shared, tileIndexOf(10, 11), tileIndexOf(10, 12)],
+        shared,
+      ),
+    ).toBe(false);
+    expect(
+      isSegmentCollinearWithPlanAtTile(
+        segHorizontal,
+        [tileIndexOf(11, 10), tileIndexOf(12, 10)],
+        shared,
+      ),
+    ).toBe(false);
+    expect(isSegmentCollinearWithPlanAtTile([shared], [shared, tileIndexOf(10, 11)], shared)).toBe(
+      true,
+    );
+    expect(isSegmentCollinearWithPlanAtTile(segHorizontal, [shared], shared)).toBe(true);
+
+    // 闭合规划路径：正向首格水平、逆向末格水平均命中共线；双臂均非水平时返回 false
+    const forwardSquare = buildSnappedPolyline([
+      { x: 10, y: 10 },
+      { x: 12, y: 10 },
+      { x: 12, y: 12 },
+      { x: 10, y: 12 },
+      { x: 10, y: 10 },
+    ]).tiles;
+    const reverseSquare = buildSnappedPolyline([
+      { x: 10, y: 10 },
+      { x: 10, y: 12 },
+      { x: 12, y: 12 },
+      { x: 12, y: 10 },
+      { x: 10, y: 10 },
+    ]).tiles;
+    const diagSquare = buildSnappedPolyline([
+      { x: 10, y: 10 },
+      { x: 11, y: 11 },
+      { x: 10, y: 12 },
+      { x: 9, y: 11 },
+      { x: 10, y: 10 },
+    ]).tiles;
+    expect(isSegmentCollinearWithPlanAtTile(segHorizontal, forwardSquare, shared)).toBe(true);
+    expect(isSegmentCollinearWithPlanAtTile(segHorizontal, reverseSquare, shared)).toBe(true);
+    expect(isSegmentCollinearWithPlanAtTile(segHorizontal, diagSquare, shared)).toBe(false);
+
+    // 闭合既有路段：首臂水平、尾臂垂直时分别独立判定，不把两臂混并导致 90° 拐角规划误判共线
+    const closedSeg = forwardSquare;
+    const rightAngleTurnPlan = [tileIndexOf(9, 10), shared, tileIndexOf(10, 9)];
+    const straightHorizontalPlan = [tileIndexOf(9, 10), shared, tileIndexOf(11, 10)];
+    const straightVerticalPlan = [tileIndexOf(10, 9), shared, tileIndexOf(10, 11)];
+    expect(isSegmentCollinearWithPlanAtTile(closedSeg, rightAngleTurnPlan, shared)).toBe(false);
+    expect(isSegmentCollinearWithPlanAtTile(closedSeg, straightHorizontalPlan, shared)).toBe(true);
+    expect(isSegmentCollinearWithPlanAtTile(closedSeg, straightVerticalPlan, shared)).toBe(true);
   });
 });

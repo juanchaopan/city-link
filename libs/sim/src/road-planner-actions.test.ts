@@ -1462,4 +1462,138 @@ describe('road-planner & road-actions', () => {
     expect(getRoadSegment(state, ewId)?.tiles).toHaveLength(5);
     expect(getRoadSegment(state, nsId)?.status).toBe('upgrading');
   });
+
+  it('闭合方块折线在正逆向均准确拦截共线忙碌邻段，活跃态提交后均裁剪邻段共享端点无旧等级残骸', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const forwardSquare = [
+      { x: 10, y: 10 },
+      { x: 12, y: 10 },
+      { x: 12, y: 12 },
+      { x: 10, y: 12 },
+      { x: 10, y: 10 },
+    ] as const;
+    const reverseSquare = [
+      { x: 10, y: 10 },
+      { x: 10, y: 12 },
+      { x: 12, y: 12 },
+      { x: 12, y: 10 },
+      { x: 10, y: 10 },
+    ] as const;
+
+    const setupCollinearPair = (grade: 'two_lane' | 'highway') => {
+      const level = grade === 'highway' ? 8 : 4;
+      const money = grade === 'highway' ? 50_000_000 : 1_000_000;
+      const buildMs = grade === 'highway' ? 200_000 : 20_000;
+      const state = createCitySimState({ level, money });
+      const { roadId: segAId } = mustCommitRoad(
+        state,
+        terrain,
+        {
+          grade,
+          elevated: false,
+          waypoints: [
+            { x: 8, y: 10 },
+            { x: 10, y: 10 },
+          ],
+        },
+        1_000,
+      );
+      scheduler.tick(state, 1_000 + buildMs);
+      const { roadId: segBId } = mustCommitRoad(
+        state,
+        terrain,
+        {
+          grade,
+          elevated: false,
+          waypoints: [
+            { x: 10, y: 10 },
+            { x: 12, y: 10 },
+          ],
+        },
+        2_000 + buildMs,
+      );
+      scheduler.tick(state, 2_000 + buildMs * 2);
+      return { state, segAId, segBId, nowMs: 5_000 + buildMs * 2 };
+    };
+
+    // 1) 普通路：segA 处于 demolishing 时，正逆向闭合四车道方块折线均拦截 ROAD_BUSY
+    const busyNorm = setupCollinearPair('two_lane');
+    const demoNormA = commitDemolish(
+      busyNorm.state,
+      previewDemolish(busyNorm.state, { roadSegmentIds: [busyNorm.segAId] }),
+      busyNorm.nowMs,
+    );
+    expect(demoNormA.ok).toBe(true);
+    for (const waypoints of [forwardSquare, reverseSquare]) {
+      const preview = previewRoadPlan(busyNorm.state, terrain, {
+        grade: 'four_lane',
+        waypoints,
+      });
+      expect(preview.valid).toBe(false);
+      expect(preview.errorCodes).toContain('ROAD_BUSY');
+    }
+
+    // 2) 普通路：segA 处于 active 时，正逆向闭合四车道方块折线均裁剪 segA 为 [(8,10),(9,10)] 且完工无两车道残骸
+    for (const waypoints of [forwardSquare, reverseSquare]) {
+      const activeNorm = setupCollinearPair('two_lane');
+      const { res } = mustCommitRoad(
+        activeNorm.state,
+        terrain,
+        { grade: 'four_lane', waypoints },
+        activeNorm.nowMs,
+      );
+      expect(res.syncDelta.roadsRemove).toEqual([activeNorm.segAId, activeNorm.segBId]);
+      const trimmedA = listRoadSegments(activeNorm.state).find(
+        (r) =>
+          getRoadSegment(activeNorm.state, r.id)?.status === 'active' && r.grade === 'two_lane',
+      );
+      expect(trimmedA?.tiles).toEqual([tileIndexOf(8, 10), tileIndexOf(9, 10)]);
+      scheduler.tick(activeNorm.state, activeNorm.nowMs + 100_000);
+      const remnantsAt10 = listRoadSegments(activeNorm.state).filter(
+        (r) => r.grade === 'two_lane' && r.tiles.includes(tileIndexOf(10, 10)),
+      );
+      expect(remnantsAt10).toHaveLength(0);
+      expect(rebuildRoadGridAndGraph(activeNorm.state).componentCount).toBe(1);
+    }
+
+    // 3) 地面高速：逆向闭合高架高速折线在 segA 忙碌时拦截 ROAD_BUSY，活跃态提交后正确裁剪 segA 为 [(8,10),(9,10)]
+    const activeHw = setupCollinearPair('highway');
+    const demoHwA = commitDemolish(
+      activeHw.state,
+      previewDemolish(activeHw.state, { roadSegmentIds: [activeHw.segAId] }),
+      activeHw.nowMs,
+    );
+    if (!demoHwA.ok) throw new Error('demoHwA failed');
+    const busyHwRev = previewRoadPlan(activeHw.state, terrain, {
+      grade: 'highway',
+      elevated: true,
+      waypoints: reverseSquare,
+    });
+    expect(busyHwRev.valid).toBe(false);
+    expect(busyHwRev.errorCodes).toContain('ROAD_BUSY');
+    expect(undoLastAction(activeHw.state, demoHwA.undoRecord, activeHw.nowMs + 1_000).ok).toBe(
+      true,
+    );
+
+    const { res: hwCommit } = mustCommitRoad(
+      activeHw.state,
+      terrain,
+      { grade: 'highway', elevated: true, waypoints: reverseSquare },
+      activeHw.nowMs + 2_000,
+    );
+    expect(hwCommit.syncDelta.roadsRemove).toEqual([activeHw.segAId, activeHw.segBId]);
+    const trimmedHwA = listRoadSegments(activeHw.state).find(
+      (r) =>
+        getRoadSegment(activeHw.state, r.id)?.status === 'active' &&
+        !r.elevated &&
+        r.tiles.includes(tileIndexOf(8, 10)),
+    );
+    expect(trimmedHwA?.tiles).toEqual([tileIndexOf(8, 10), tileIndexOf(9, 10)]);
+    scheduler.tick(activeHw.state, activeHw.nowMs + 3_000_000);
+    const groundAt10 = listRoadSegments(activeHw.state).filter(
+      (r) => r.grade === 'highway' && !r.elevated && r.tiles.includes(tileIndexOf(10, 10)),
+    );
+    expect(groundAt10).toHaveLength(0);
+  });
 });

@@ -367,14 +367,12 @@ export function getAdjacentDir8Bit(fromTile: number, toTile: number): number {
   return ROAD_DIR8_BIT_BY_DELTA[(dy + 1) * 3 + (dx + 1)] ?? 0;
 }
 
-/** 计算某格在指定路径中的 8 方向邻接位掩码（单格路径或未命中返回 0）。 */
-export function getTileDirMaskInPath(tiles: ArrayLike<number>, tile: number): number {
+function getTileDirMaskAtIndex(tiles: ArrayLike<number>, index: number): number {
+  const tile = tiles[index];
+  if (tile === undefined) return 0;
   let mask = 0;
-  for (let i = 0; i < tiles.length; i++) {
-    if (tiles[i] !== tile) continue;
-    if (i > 0) mask |= getAdjacentDir8Bit(tile, tiles[i - 1] ?? tile);
-    if (i + 1 < tiles.length) mask |= getAdjacentDir8Bit(tile, tiles[i + 1] ?? tile);
-  }
+  if (index > 0) mask |= getAdjacentDir8Bit(tile, tiles[index - 1] ?? tile);
+  if (index + 1 < tiles.length) mask |= getAdjacentDir8Bit(tile, tiles[index + 1] ?? tile);
   return mask;
 }
 
@@ -415,6 +413,35 @@ export function isPlanTileCollinearWithDirMask(
     isPlanNeighborCollinearWithDirMask(tiles, cur, index - 1, existingDirMask) &&
     isPlanNeighborCollinearWithDirMask(tiles, cur, index + 1, existingDirMask)
   );
+}
+
+function matchesPlanTileCollinearWithDirMask(
+  planTiles: readonly number[],
+  sharedTile: number,
+  segMask: number,
+): boolean {
+  for (let i = 0; i < planTiles.length; i++) {
+    if (planTiles[i] !== sharedTile) continue;
+    if (isPlanTileCollinearWithDirMask(planTiles, i, segMask)) return true;
+  }
+  return false;
+}
+
+/**
+ * 判断既有路段在 `sharedTile` 处是否与规划路径共线：
+ * 逐一比对既有路段与规划路径每次访问 `sharedTile` 时的局部邻接方向，避免闭合/回访折线混并首尾方向或漏判。
+ */
+export function isSegmentCollinearWithPlanAtTile(
+  segTiles: ArrayLike<number>,
+  planTiles: readonly number[],
+  sharedTile: number,
+): boolean {
+  for (let s = 0; s < segTiles.length; s++) {
+    if (segTiles[s] !== sharedTile) continue;
+    const segMask = getTileDirMaskAtIndex(segTiles, s);
+    if (matchesPlanTileCollinearWithDirMask(planTiles, sharedTile, segMask)) return true;
+  }
+  return false;
 }
 
 /**

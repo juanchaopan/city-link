@@ -7303,4 +7303,150 @@ describe('道路地形与等级解锁校验（#30）', () => {
         BALANCE_CONFIG_V1.money.transportInfra.fourLaneRoad.dailyMaintenance,
     });
   });
+
+  it('闭合方块折线（普通路正逆向与高架高速逆向）裁剪共线邻段端点并同步校验 adjustDelta === 0', () => {
+    const terrain = createFlatTestTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const forwardSquare = [
+      { x: 10, y: 10 },
+      { x: 12, y: 10 },
+      { x: 12, y: 12 },
+      { x: 10, y: 12 },
+      { x: 10, y: 10 },
+    ] as const;
+    const reverseSquare = [
+      { x: 10, y: 10 },
+      { x: 10, y: 12 },
+      { x: 12, y: 12 },
+      { x: 12, y: 10 },
+      { x: 10, y: 10 },
+    ] as const;
+
+    const verifyClosedUpgradeCase = (params: {
+      label: string;
+      level: number;
+      initialMoney: number;
+      baseGrade: 'two_lane' | 'highway';
+      targetGrade: 'four_lane' | 'highway';
+      targetElevated: boolean;
+      buildTickMs: number;
+      waypoints: readonly { x: number; y: number }[];
+    }) => {
+      const sim = createCitySimState({ level: params.level, money: params.initialMoney });
+      const harness = createSimSyncServerHarness({
+        level: params.level,
+        initialMoney: params.initialMoney,
+        terrain,
+      });
+      let now = BASE_TIME + 1_000;
+
+      const commitSync = (input: Parameters<typeof previewRoadPlan>[2], stepLabel: string) => {
+        const plan = previewRoadPlan(sim, terrain, input);
+        expect(plan.valid, `${stepLabel}-valid`).toBe(true);
+        const committed = commitRoadPlan(sim, terrain, plan, now);
+        if (!committed.ok) throw new Error(`${stepLabel} failed: ${committed.errorCode}`);
+        const syncRes = harness.push(committed.syncDelta, now);
+        expect(syncRes.adjustDelta, `${stepLabel}-adjustDelta`).toBe(0);
+        expect(syncRes.audit.clipped, `${stepLabel}-clipped`).toBe(false);
+        return committed;
+      };
+
+      const segA = commitSync(
+        {
+          grade: params.baseGrade,
+          elevated: false,
+          waypoints: [
+            { x: 8, y: 10 },
+            { x: 10, y: 10 },
+          ],
+        },
+        `${params.label}-segA`,
+      );
+      now += params.buildTickMs;
+      scheduler.tick(sim, now);
+
+      const segB = commitSync(
+        {
+          grade: params.baseGrade,
+          elevated: false,
+          waypoints: [
+            { x: 10, y: 10 },
+            { x: 12, y: 10 },
+          ],
+        },
+        `${params.label}-segB`,
+      );
+      now += params.buildTickMs;
+      scheduler.tick(sim, now);
+
+      now += 2_000;
+      const closedCommit = commitSync(
+        {
+          grade: params.targetGrade,
+          elevated: params.targetElevated,
+          waypoints: params.waypoints,
+        },
+        `${params.label}-closed`,
+      );
+      expect(closedCommit.syncDelta.roadsRemove).toEqual([
+        segA.createdRoadIds[0] ?? 0,
+        segB.createdRoadIds[0] ?? 0,
+      ]);
+      expect(harness.getState().serverMoney).toBe(sim.money);
+
+      const trimmedA = listRoadSegments(sim).find(
+        (r) =>
+          getRoadSegment(sim, r.id)?.status === 'active' &&
+          r.grade === params.baseGrade &&
+          !r.elevated &&
+          r.tiles.includes(tileIndexOf(8, 10)),
+      );
+      expect(trimmedA?.tiles).toEqual([tileIndexOf(8, 10), tileIndexOf(9, 10)]);
+      const verifiedTrimmedA = harness
+        .getState()
+        .verified.roads.find((r) => r.tiles.includes(tileIndexOf(8, 10)));
+      expect(verifiedTrimmedA?.tiles).toEqual([tileIndexOf(8, 10), tileIndexOf(9, 10)]);
+    };
+
+    verifyClosedUpgradeCase({
+      label: 'norm-forward',
+      level: 4,
+      initialMoney: 1_000_000,
+      baseGrade: 'two_lane',
+      targetGrade: 'four_lane',
+      targetElevated: false,
+      buildTickMs: 20_000,
+      waypoints: forwardSquare,
+    });
+    verifyClosedUpgradeCase({
+      label: 'norm-reverse',
+      level: 4,
+      initialMoney: 1_000_000,
+      baseGrade: 'two_lane',
+      targetGrade: 'four_lane',
+      targetElevated: false,
+      buildTickMs: 20_000,
+      waypoints: reverseSquare,
+    });
+    verifyClosedUpgradeCase({
+      label: 'hw-forward',
+      level: 8,
+      initialMoney: 50_000_000,
+      baseGrade: 'highway',
+      targetGrade: 'highway',
+      targetElevated: true,
+      buildTickMs: 200_000,
+      waypoints: forwardSquare,
+    });
+    verifyClosedUpgradeCase({
+      label: 'hw-reverse',
+      level: 8,
+      initialMoney: 50_000_000,
+      baseGrade: 'highway',
+      targetGrade: 'highway',
+      targetElevated: true,
+      buildTickMs: 200_000,
+      waypoints: reverseSquare,
+    });
+  });
 });

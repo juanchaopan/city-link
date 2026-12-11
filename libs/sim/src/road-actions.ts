@@ -21,9 +21,8 @@ import {
   computeRoadBaseDurationSec,
   decodeRoadLevelCode,
   encodeRoadLevelCode,
-  getTileDirMaskInPath,
-  isPlanTileCollinearWithDirMask,
   isRoadGradeUnlocked,
+  isSegmentCollinearWithPlanAtTile,
 } from './road-geometry';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import type {
@@ -377,17 +376,6 @@ function extractUncoveredTileRuns(
   return runs;
 }
 
-function isCollinearTilePair(
-  segTiles: Uint16Array,
-  planTiles: readonly number[],
-  sharedTile: number,
-): boolean {
-  const planIdx = planTiles.indexOf(sharedTile);
-  if (planIdx < 0) return false;
-  const segDirMask = getTileDirMaskInPath(segTiles, sharedTile);
-  return isPlanTileCollinearWithDirMask(planTiles, planIdx, segDirMask);
-}
-
 function countMatchedSegmentTiles(
   segTiles: Uint16Array,
   segElevated: boolean,
@@ -423,7 +411,8 @@ function shouldSplitOverlappedSegment(
   if (sharedCount >= 2 || sharedCount === segTiles.length) return true;
   if (!hasChange) return false;
   return (
-    preview.pathTiles.length === 1 || isCollinearTilePair(segTiles, preview.pathTiles, lastShared)
+    preview.pathTiles.length === 1 ||
+    isSegmentCollinearWithPlanAtTile(segTiles, preview.pathTiles, lastShared)
   );
 }
 
