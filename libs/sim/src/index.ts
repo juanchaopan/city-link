@@ -118,6 +118,95 @@ export type {
   UpdateRoadSegmentPatch,
 } from './sim-state';
 export { rebuildRoadGridAndGraph } from './road-graph';
+export {
+  buildSnappedPolyline,
+  classifyRoadPath,
+  collectOperationalNormalRoadTiles,
+  computeRoadBaseDurationSec,
+  computeRoadTileUnitCost,
+  concatRoadSegments,
+  countBuildingPopulation,
+  createRoadOccupancyFromSegments,
+  createRoadOccupancyFromState,
+  decodeRoadLevelCode,
+  encodeRoadLevelCode,
+  getRoadTileTerrainMultBps,
+  getRoadUnlockLevel,
+  hasNormalRoadAdjacentToRect,
+  isRoadGradeUnlocked,
+  snapToEightDirections,
+} from './road-geometry';
+export type {
+  BridgeSpanInfo,
+  ClassifiedRoadPath,
+  ClassifiedRoadTile,
+  ClassifyRoadPathInput,
+  GridPoint,
+  RoadOccupancyLookup,
+  RoadPathErrorCode,
+  RoadTileTerrainKind,
+  SnapDirectionResult,
+  SnappedPolylineResult,
+  TileExistingRoadInfo,
+} from './road-geometry';
+export {
+  analyzePlannedIntersections,
+  chebyshevTileDistance,
+  detectAutoInterchanges,
+  detectAutoRamps,
+} from './road-templates';
+export type {
+  InterchangeTemplateKind,
+  PlannedInterchangeItem,
+  PlannedIntersectionAnalysis,
+  PlannedIntersectionItem,
+  PlannedRampItem,
+  RampTemplateKind,
+  TemplateErrorCode,
+} from './road-templates';
+export { previewClearForest, previewDemolish, previewRoadPlan } from './road-planner';
+export type {
+  ClearForestPreview,
+  DemolishPreview,
+  DemolishSelectionInput,
+  PlannedRoadTile,
+  PlannedRoadTileAction,
+  RoadPlanErrorCode,
+  RoadPlanInput,
+  RoadPlanPreview,
+  TileRectInput,
+} from './road-planner';
+export {
+  cancelConstruction,
+  commitClearForest,
+  commitDemolish,
+  commitRoadPlan,
+  toggleIntersectionKind,
+  undoLastAction,
+} from './road-actions';
+export type {
+  ActionFailure,
+  BuildingStatusSnapshot,
+  CancelConstructionResult,
+  CancelConstructionSuccess,
+  CommitActionResult,
+  CommitActionSuccess,
+  FacilityStatusSnapshot,
+  IntersectionOverrideSnapshot,
+  RoadUndoSnapshot,
+  SimSyncDelta,
+  ToggleIntersectionResult,
+  ToggleIntersectionSuccess,
+  UndoRecord,
+  UndoResult,
+  UndoSuccess,
+} from './road-actions';
+export {
+  createGoldenTestTerrain,
+  EXPECTED_SIM_GOLDEN_HASH,
+  runSimGoldenSuite,
+} from './golden-suite';
+export type { GoldenCaseResult, SimGoldenSuiteResult } from './golden-suite';
 export { DEFAULT_FRAME_BUDGET_MS, SimScheduler } from './scheduler';
 export type {
   ConstructionCompletedEvent,

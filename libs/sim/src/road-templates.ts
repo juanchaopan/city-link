@@ -1,0 +1,851 @@
+/**
+ * 道路路口识别与合并、自动匝道（4 种模板）与自动立交（喇叭/苜蓿叶双模板）。
+ *
+ * 全部采用纯整数几何与确定性遍历，供 `road-planner` 预览与客户端虚影渲染共用。
+ */
+
+import type { RoadGrade } from '@city-link/protocol';
+import type { IntersectionKind } from './codec-sections';
+import { BALANCE_CONFIG_V1 } from './config/balance-v1';
+import type { BalanceConfig } from './config/types';
+import { clampInt } from './fixed-math';
+import {
+  ROAD_DIR8_BIT_BY_DELTA,
+  ROAD_DIR8_BIT_SE,
+  ROAD_DIR8_BIT_SW,
+  ROAD_DIR8_DX,
+  ROAD_DIR8_DY,
+} from './road-graph';
+import { getRoadSegmentTiles, ROAD_GRADE_CODE, SIM_MAP_SIZE, SIM_TILE_COUNT } from './sim-state';
+import type { CitySimState } from './sim-state';
+import {
+  getTileCorners,
+  isFlatTile,
+  isInTerrainBounds,
+  isWaterAt,
+  tileIndexOf,
+  tileXOf,
+  tileYOf,
+} from './terrain-view';
+import type { SimTerrainView } from './terrain-view';
+
+/** 四种自动匝道固定模板类型（D4）。 */
+export type RampTemplateKind =
+  'parallel_ground' | 'perpendicular_ground' | 'parallel_elevated' | 'perpendicular_elevated';
+
+/** 两种自动立交固定模板类型（D12）。 */
+export type InterchangeTemplateKind = 'trumpet' | 'cloverleaf';
+
+/** 路口与模板判定错误码。 */
+export type TemplateErrorCode =
+  'INTERSECTION_NOT_FLAT' | 'RAMP_TERRAIN_INVALID' | 'INTERCHANGE_TERRAIN_INVALID';
+
+/** 预览期识别到的单个路口（含隔 1 格合并结果）。 */
+export interface PlannedIntersectionItem {
+  readonly tileIndex: number;
+  readonly x: number;
+  readonly y: number;
+  readonly mergedTiles: number[];
+  readonly legCount: number;
+  readonly defaultKind: IntersectionKind;
+  readonly kind: IntersectionKind;
+  readonly isNew: boolean;
+  readonly snappedFromDiagonalCross: boolean;
+  readonly valid: boolean;
+  readonly errorCode?: 'INTERSECTION_NOT_FLAT';
+}
+
+/** 路口分析与合并结果。 */
+export interface PlannedIntersectionAnalysis {
+  readonly valid: boolean;
+  readonly intersections: PlannedIntersectionItem[];
+  /** 合并映射：每个成员格索引 -> 合并后大路口规范格索引。 */
+  readonly mergeMap: Record<number, number>;
+  readonly errorCodes: TemplateErrorCode[];
+}
+
+/** 预览期自动匹配的匝道项。 */
+export interface PlannedRampItem {
+  readonly template: RampTemplateKind;
+  readonly status: 'valid' | 'invalid';
+  readonly errorCode?: 'RAMP_TERRAIN_INVALID';
+  readonly roadEndpointTile: number;
+  readonly highwayTile: number;
+  readonly highwayElevated: boolean;
+  readonly anchorX: number;
+  readonly anchorY: number;
+  readonly width: number;
+  readonly depth: number;
+  readonly buildCost: number;
+  readonly dailyMaintenance: number;
+  readonly durationSec: number;
+  readonly expropriatedBuildingIds: number[];
+}
+
+/** 预览期自动匹配的立交项。 */
+export interface PlannedInterchangeItem {
+  readonly template: InterchangeTemplateKind;
+  readonly status: 'valid' | 'invalid';
+  readonly errorCode?: 'INTERCHANGE_TERRAIN_INVALID';
+  readonly centerTile: number;
+  readonly anchorX: number;
+  readonly anchorY: number;
+  readonly width: number;
+  readonly depth: number;
+  readonly buildCost: number;
+  readonly dailyMaintenance: number;
+  readonly durationSec: number;
+  readonly expropriatedBuildingIds: number[];
+}
+
+function dirBitBetween(fromTile: number, toTile: number): number {
+  const dx = (toTile & 255) - (fromTile & 255);
+  const dy = (toTile >> 8) - (fromTile >> 8);
+  if (Math.abs(dx) > 1 || Math.abs(dy) > 1 || (dx === 0 && dy === 0)) return 0;
+  return ROAD_DIR8_BIT_BY_DELTA[(dy + 1) * 3 + (dx + 1)] ?? 0;
+}
+
+function popcount8(mask: number): number {
+  let count = 0;
+  let m = mask & 0xff;
+  while (m !== 0) {
+    m &= m - 1;
+    count += 1;
+  }
+  return count;
+}
+
+function addPathToDirMask(dirMap: Map<number, number>, tiles: ArrayLike<number>): void {
+  for (let i = 0; i + 1 < tiles.length; i++) {
+    const a = tiles[i] ?? -1;
+    const b = tiles[i + 1] ?? -1;
+    const ab = dirBitBetween(a, b);
+    if (ab === 0) continue;
+    const ba = dirBitBetween(b, a);
+    dirMap.set(a, (dirMap.get(a) ?? 0) | ab);
+    dirMap.set(b, (dirMap.get(b) ?? 0) | ba);
+  }
+}
+
+function collectExistingNormalDirMap(state: CitySimState): Map<number, number> {
+  const dirMap = new Map<number, number>();
+  const { roads } = state;
+  for (let slot = 0; slot < roads.count; slot++) {
+    if ((roads.grade[slot] ?? 0) === ROAD_GRADE_CODE.HIGHWAY) continue;
+    if ((roads.elevated[slot] ?? 0) !== 0) continue;
+    addPathToDirMask(dirMap, getRoadSegmentTiles(state, slot));
+  }
+  return dirMap;
+}
+
+function touchesPlannedQuad(tile: number, plannedTileSet: ReadonlySet<number>): boolean {
+  const bottomLeft = tile + SIM_MAP_SIZE;
+  return (
+    plannedTileSet.has(tile) ||
+    plannedTileSet.has(tile + 1) ||
+    plannedTileSet.has(bottomLeft) ||
+    plannedTileSet.has(bottomLeft + 1)
+  );
+}
+
+function detectDiagonalCrossTiles(
+  combinedDirMap: Map<number, number>,
+  plannedTileSet: ReadonlySet<number>,
+): Set<number> {
+  const diagTiles = new Set<number>();
+  for (const [tile, mask] of combinedDirMap) {
+    if ((mask & ROAD_DIR8_BIT_SE) === 0) continue;
+    const x = tile & 255;
+    const y = tile >> 8;
+    if (x >= SIM_MAP_SIZE - 1 || y >= SIM_MAP_SIZE - 1) continue;
+    const right = tile + 1;
+    if (((combinedDirMap.get(right) ?? 0) & ROAD_DIR8_BIT_SW) === 0) continue;
+    if (touchesPlannedQuad(tile, plannedTileSet)) {
+      diagTiles.add(tile);
+      diagTiles.add(right);
+    }
+  }
+  return diagTiles;
+}
+
+function findIntersectionCandidates(
+  existingDirMap: Map<number, number>,
+  combinedDirMap: Map<number, number>,
+  diagCrossTiles: ReadonlySet<number>,
+  state: CitySimState,
+): number[] {
+  const candidates: number[] = [];
+  for (const [tile, mask] of combinedDirMap) {
+    const legs = popcount8(mask);
+    const wasInter =
+      popcount8(existingDirMap.get(tile) ?? 0) >= 3 || state.intersectionOverrides.has(tile);
+    if (legs >= 3 || diagCrossTiles.has(tile) || (legs >= 2 && wasInter)) {
+      candidates.push(tile);
+    }
+  }
+  candidates.sort((a, b) => a - b);
+  return candidates;
+}
+
+function ufFindLocal(parent: Int32Array, idx: number): number {
+  let root = idx;
+  while ((parent[root] ?? root) !== root) {
+    root = parent[root] ?? root;
+  }
+  let curr = idx;
+  while (curr !== root) {
+    const next = parent[curr] ?? root;
+    parent[curr] = root;
+    curr = next;
+  }
+  return root;
+}
+
+function tryUnionCandidateNeighbor(
+  idx: number,
+  nbTile: number,
+  tileToIdx: Map<number, number>,
+  parent: Int32Array,
+): void {
+  const nbIdx = tileToIdx.get(nbTile);
+  if (nbIdx === undefined) return;
+  const ra = ufFindLocal(parent, idx);
+  const rb = ufFindLocal(parent, nbIdx);
+  if (ra !== rb) parent[Math.max(ra, rb)] = Math.min(ra, rb);
+}
+
+function unionTileWithNearbyCandidates(
+  idx: number,
+  tile: number,
+  tileToIdx: Map<number, number>,
+  parent: Int32Array,
+): void {
+  const x = tile & 255;
+  const y = tile >> 8;
+  for (let dy = -2; dy <= 2; dy++) {
+    const ny = y + dy;
+    if (ny < 0 || ny >= SIM_MAP_SIZE) continue;
+    for (let dx = -2; dx <= 2; dx++) {
+      const nx = x + dx;
+      if ((dx === 0 && dy === 0) || nx < 0 || nx >= SIM_MAP_SIZE) continue;
+      tryUnionCandidateNeighbor(idx, ny * SIM_MAP_SIZE + nx, tileToIdx, parent);
+    }
+  }
+}
+
+function mergeCandidatesWithinChebyshev2(candidates: readonly number[]): Map<number, number[]> {
+  const count = candidates.length;
+  const parent = new Int32Array(count);
+  const tileToIdx = new Map<number, number>();
+  for (let i = 0; i < count; i++) {
+    parent[i] = i;
+    tileToIdx.set(candidates[i] ?? 0, i);
+  }
+  for (let i = 0; i < count; i++) {
+    unionTileWithNearbyCandidates(i, candidates[i] ?? 0, tileToIdx, parent);
+  }
+  const groups = new Map<number, number[]>();
+  for (let i = 0; i < count; i++) {
+    const root = ufFindLocal(parent, i);
+    const list = groups.get(root);
+    const tile = candidates[i] ?? 0;
+    if (list) list.push(tile);
+    else groups.set(root, [tile]);
+  }
+  return groups;
+}
+
+function isStepInternalToGroup(
+  tile: number,
+  dirIdx: number,
+  groupSet: ReadonlySet<number>,
+): boolean {
+  const dx = ROAD_DIR8_DX[dirIdx] ?? 0;
+  const dy = ROAD_DIR8_DY[dirIdx] ?? 0;
+  const x = tile & 255;
+  const y = tile >> 8;
+  for (let step = 1; step <= 2; step++) {
+    const nx = x + dx * step;
+    const ny = y + dy * step;
+    if (nx < 0 || ny < 0 || nx >= SIM_MAP_SIZE || ny >= SIM_MAP_SIZE) return false;
+    if (groupSet.has(ny * SIM_MAP_SIZE + nx)) return true;
+  }
+  return false;
+}
+
+function computeGroupLegCount(
+  groupTiles: readonly number[],
+  combinedDirMap: Map<number, number>,
+  diagCrossTiles: ReadonlySet<number>,
+): number {
+  if (groupTiles.length === 1) {
+    const only = groupTiles[0] ?? 0;
+    const legs = popcount8(combinedDirMap.get(only) ?? 0);
+    return diagCrossTiles.has(only) ? Math.max(4, legs) : legs;
+  }
+  const groupSet = new Set(groupTiles);
+  let external = 0;
+  for (const tile of groupTiles) {
+    const mask = combinedDirMap.get(tile) ?? 0;
+    for (let d = 0; d < 8; d++) {
+      if ((mask & (1 << d)) === 0) continue;
+      if (!isStepInternalToGroup(tile, d, groupSet)) external += 1;
+    }
+  }
+  return external;
+}
+
+function isFlatLandTile(terrain: SimTerrainView, tileIndex: number): boolean {
+  if (tileIndex < 0 || tileIndex >= terrain.surface.length) return false;
+  if (isWaterAt(terrain, tileIndex)) return false;
+  return isFlatTile(terrain, tileXOf(tileIndex, terrain.size), tileYOf(tileIndex, terrain.size));
+}
+
+function resolveGroupKindOverride(
+  groupTiles: readonly number[],
+  state: CitySimState,
+  previewOverrides?: Readonly<Record<number, IntersectionKind>>,
+): IntersectionKind | undefined {
+  for (const t of groupTiles) {
+    const ov = previewOverrides?.[t];
+    if (ov !== undefined) return ov;
+  }
+  for (const t of groupTiles) {
+    const existingOv = state.intersectionOverrides.get(t);
+    if (existingOv !== undefined) return existingOv;
+  }
+  return undefined;
+}
+
+/**
+ * 分析普通道路规划产生的新路口、斜路交叉吸附与隔 1 格路口合并（切比雪夫距离 ≤ 2）。
+ */
+export function analyzePlannedIntersections(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  plannedTiles: readonly number[],
+  previewOverrides?: Readonly<Record<number, IntersectionKind>>,
+): PlannedIntersectionAnalysis {
+  const existingDirMap = collectExistingNormalDirMap(state);
+  const combinedDirMap = new Map(existingDirMap);
+  addPathToDirMask(combinedDirMap, plannedTiles);
+
+  const plannedTileSet = new Set(plannedTiles);
+  const diagCrossTiles = detectDiagonalCrossTiles(combinedDirMap, plannedTileSet);
+  const candidates = findIntersectionCandidates(
+    existingDirMap,
+    combinedDirMap,
+    diagCrossTiles,
+    state,
+  );
+  const groups = mergeCandidatesWithinChebyshev2(candidates);
+
+  const mergeMap: Record<number, number> = {};
+  const intersections: PlannedIntersectionItem[] = [];
+  const errors = new Set<TemplateErrorCode>();
+
+  for (const groupTiles of groups.values()) {
+    const canonical = groupTiles[0] ?? 0;
+    for (const t of groupTiles) {
+      mergeMap[t] = canonical;
+    }
+    const touchesPlan = groupTiles.some((t) => plannedTileSet.has(t) || diagCrossTiles.has(t));
+    if (!touchesPlan) continue;
+
+    const item = buildPlannedIntersectionItem({
+      groupTiles,
+      canonical,
+      existingDirMap,
+      combinedDirMap,
+      diagCrossTiles,
+      state,
+      terrain,
+      previewOverrides,
+    });
+    if (!item.valid) errors.add('INTERSECTION_NOT_FLAT');
+    intersections.push(item);
+  }
+
+  intersections.sort((a, b) => a.tileIndex - b.tileIndex);
+  return {
+    valid: errors.size === 0,
+    intersections,
+    mergeMap,
+    errorCodes: Array.from(errors),
+  };
+}
+
+function buildPlannedIntersectionItem(ctx: {
+  groupTiles: readonly number[];
+  canonical: number;
+  existingDirMap: Map<number, number>;
+  combinedDirMap: Map<number, number>;
+  diagCrossTiles: ReadonlySet<number>;
+  state: CitySimState;
+  terrain: SimTerrainView;
+  previewOverrides?: Readonly<Record<number, IntersectionKind>>;
+}): PlannedIntersectionItem {
+  const { groupTiles, canonical, existingDirMap, combinedDirMap, diagCrossTiles, state, terrain } =
+    ctx;
+  const legCount = computeGroupLegCount(groupTiles, combinedDirMap, diagCrossTiles);
+  const defaultKind: IntersectionKind = legCount >= 5 ? 'roundabout' : 'signal';
+  const kind = resolveGroupKindOverride(groupTiles, state, ctx.previewOverrides) ?? defaultKind;
+  const snappedFromDiagonalCross = groupTiles.some((t) => diagCrossTiles.has(t));
+  const isNew = groupTiles.some((t) => popcount8(existingDirMap.get(t) ?? 0) < 3);
+  const allFlat = groupTiles.every((t) => isFlatLandTile(terrain, t));
+
+  return {
+    tileIndex: canonical,
+    x: tileXOf(canonical, terrain.size),
+    y: tileYOf(canonical, terrain.size),
+    mergedTiles: [...groupTiles],
+    legCount,
+    defaultKind,
+    kind,
+    isNew,
+    snappedFromDiagonalCross,
+    valid: allFlat,
+    ...(!allFlat ? { errorCode: 'INTERSECTION_NOT_FLAT' as const } : {}),
+  };
+}
+
+interface HighwayTileMeta {
+  readonly tile: number;
+  readonly segmentId: number;
+  readonly elevated: boolean;
+  readonly dirX: number;
+  readonly dirY: number;
+}
+
+function recordHighwaySlotMeta(
+  map: Map<number, HighwayTileMeta>,
+  tiles: Uint16Array,
+  segmentId: number,
+  elevated: boolean,
+): void {
+  for (let i = 0; i < tiles.length; i++) {
+    const t = tiles[i] ?? 0;
+    const prev = i > 0 ? (tiles[i - 1] ?? t) : t;
+    const next = i + 1 < tiles.length ? (tiles[i + 1] ?? t) : t;
+    map.set(t, {
+      tile: t,
+      segmentId,
+      elevated,
+      dirX: Math.sign((next & 255) - (prev & 255)),
+      dirY: Math.sign((next >> 8) - (prev >> 8)),
+    });
+  }
+}
+
+function collectHighwayTileMeta(state: CitySimState): Map<number, HighwayTileMeta> {
+  const map = new Map<number, HighwayTileMeta>();
+  const { roads } = state;
+  for (let slot = 0; slot < roads.count; slot++) {
+    if ((roads.grade[slot] ?? 0) !== ROAD_GRADE_CODE.HIGHWAY) continue;
+    recordHighwaySlotMeta(
+      map,
+      getRoadSegmentTiles(state, slot),
+      roads.id[slot] ?? 0,
+      (roads.elevated[slot] ?? 0) !== 0,
+    );
+  }
+  return map;
+}
+
+function isRectInTerrainBounds(
+  terrain: SimTerrainView,
+  rect: { anchorX: number; anchorY: number; width: number; depth: number },
+): boolean {
+  return (
+    rect.anchorX >= 0 &&
+    rect.anchorY >= 0 &&
+    rect.anchorX + rect.width <= terrain.size &&
+    rect.anchorY + rect.depth <= terrain.size
+  );
+}
+
+function checkFlatTileMatchesHeight(
+  terrain: SimTerrainView,
+  x: number,
+  y: number,
+  expectedHeight: number,
+): number {
+  if (!isInTerrainBounds(terrain, x, y)) return -1;
+  const idx = tileIndexOf(x, y, terrain.size);
+  if (isWaterAt(terrain, idx) || !isFlatTile(terrain, x, y)) return -1;
+  const h = getTileCorners(terrain, x, y).minHeight;
+  if (expectedHeight >= 0 && h !== expectedHeight) return -1;
+  return h;
+}
+
+function checkFlatFootprintAndBuildings(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  rect: { anchorX: number; anchorY: number; width: number; depth: number },
+): { valid: boolean; expropriatedBuildingIds: number[] } {
+  if (!isRectInTerrainBounds(terrain, rect)) {
+    return { valid: false, expropriatedBuildingIds: [] };
+  }
+  let expectedHeight = -1;
+  const buildingIds = new Set<number>();
+  for (let dy = 0; dy < rect.depth; dy++) {
+    const y = rect.anchorY + dy;
+    for (let dx = 0; dx < rect.width; dx++) {
+      const x = rect.anchorX + dx;
+      expectedHeight = checkFlatTileMatchesHeight(terrain, x, y, expectedHeight);
+      if (expectedHeight < 0) return { valid: false, expropriatedBuildingIds: [] };
+      const bId = state.buildingGrid[tileIndexOf(x, y, terrain.size)] ?? 0;
+      if (bId > 0) buildingIds.add(bId);
+    }
+  }
+  return { valid: true, expropriatedBuildingIds: Array.from(buildingIds).sort((a, b) => a - b) };
+}
+
+interface BestHighwayCandidate {
+  meta?: HighwayTileMeta;
+  cheb: number;
+  manh: number;
+}
+
+function updateBestHighwayCandidate(
+  best: BestHighwayCandidate,
+  meta: HighwayTileMeta,
+  cheb: number,
+  manh: number,
+): void {
+  const isCloser =
+    cheb < best.cheb ||
+    (cheb === best.cheb && manh < best.manh) ||
+    (cheb === best.cheb &&
+      manh === best.manh &&
+      best.meta !== undefined &&
+      meta.tile < best.meta.tile);
+  if (isCloser) {
+    best.meta = meta;
+    best.cheb = cheb;
+    best.manh = manh;
+  }
+}
+
+function scanHighwayRowNearEndpoint(
+  ex: number,
+  ny: number,
+  absDy: number,
+  hwMap: Map<number, HighwayTileMeta>,
+  best: BestHighwayCandidate,
+): void {
+  const row = ny * SIM_MAP_SIZE;
+  for (let dx = -2; dx <= 2; dx++) {
+    const nx = ex + dx;
+    const cheb = Math.max(Math.abs(dx), absDy);
+    if (cheb < 1 || nx < 0 || nx >= SIM_MAP_SIZE) continue;
+    const meta = hwMap.get(row + nx);
+    if (meta) updateBestHighwayCandidate(best, meta, cheb, Math.abs(dx) + absDy);
+  }
+}
+
+function findNearestHighwayForEndpoint(
+  endpointTile: number,
+  hwMap: Map<number, HighwayTileMeta>,
+): HighwayTileMeta | undefined {
+  if (hwMap.has(endpointTile)) return undefined;
+  const ex = endpointTile & 255;
+  const ey = endpointTile >> 8;
+  const best: BestHighwayCandidate = { cheb: 99, manh: 99 };
+
+  for (let dy = -2; dy <= 2; dy++) {
+    const ny = ey + dy;
+    if (ny >= 0 && ny < SIM_MAP_SIZE) {
+      scanHighwayRowNearEndpoint(ex, ny, Math.abs(dy), hwMap, best);
+    }
+  }
+  return best.meta;
+}
+
+function resolveRampTemplateKind(
+  roadDir: { dx: number; dy: number },
+  hwMeta: HighwayTileMeta,
+): RampTemplateKind {
+  const dot = Math.abs(roadDir.dx * hwMeta.dirX + roadDir.dy * hwMeta.dirY);
+  const cross = Math.abs(roadDir.dx * hwMeta.dirY - roadDir.dy * hwMeta.dirX);
+  const isParallel = dot >= cross && (hwMeta.dirX !== 0 || hwMeta.dirY !== 0);
+  if (hwMeta.elevated) {
+    return isParallel ? 'parallel_elevated' : 'perpendicular_elevated';
+  }
+  return isParallel ? 'parallel_ground' : 'perpendicular_ground';
+}
+
+function computeRampFootprint(
+  endpointTile: number,
+  hwMeta: HighwayTileMeta,
+  template: RampTemplateKind,
+  mapSize: number,
+): { anchorX: number; anchorY: number; width: number; depth: number } {
+  const ex = endpointTile & 255;
+  const ey = endpointTile >> 8;
+  const hx = hwMeta.tile & 255;
+  const hy = hwMeta.tile >> 8;
+  const minX = Math.min(ex, hx);
+  const maxX = Math.max(ex, hx);
+  const minY = Math.min(ey, hy);
+  const maxY = Math.max(ey, hy);
+  const hwHorizontal = Math.abs(hwMeta.dirX) >= Math.abs(hwMeta.dirY);
+
+  let targetW = maxX - minX + 1;
+  let targetD = maxY - minY + 1;
+  if (template === 'parallel_ground') {
+    targetW = Math.max(targetW, hwHorizontal ? 3 : 2);
+    targetD = Math.max(targetD, hwHorizontal ? 2 : 3);
+  } else if (template === 'parallel_elevated') {
+    targetW = Math.max(targetW, hwHorizontal ? 4 : 2);
+    targetD = Math.max(targetD, hwHorizontal ? 2 : 4);
+  } else if (template === 'perpendicular_elevated') {
+    targetW = Math.max(targetW, 3);
+    targetD = Math.max(targetD, 3);
+  } else {
+    targetW = Math.max(targetW, 2);
+    targetD = Math.max(targetD, 2);
+  }
+
+  const anchorX = clampInt(minX, 0, mapSize - targetW);
+  const anchorY = clampInt(minY, 0, mapSize - targetD);
+  return { anchorX, anchorY, width: targetW, depth: targetD };
+}
+
+function isTileTouchingFacilityRect(
+  tile: number,
+  fac: { anchorX: number; anchorY: number; width: number; depth: number },
+): boolean {
+  const x = tile & 255;
+  const y = tile >> 8;
+  return (
+    x >= fac.anchorX - 1 &&
+    x <= fac.anchorX + fac.width &&
+    y >= fac.anchorY - 1 &&
+    y <= fac.anchorY + fac.depth
+  );
+}
+
+function hasExistingRampTouching(state: CitySimState, tileA: number, tileB: number): boolean {
+  for (const fac of state.facilities.values()) {
+    if (fac.kind !== 'transport_facility') continue;
+    if (fac.subtype !== 'ramp' && fac.subtype !== 'interchange') continue;
+    if (isTileTouchingFacilityRect(tileA, fac) && isTileTouchingFacilityRect(tileB, fac)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function endpointApproachDirection(
+  plannedTiles: readonly number[],
+  atEnd: boolean,
+): { dx: number; dy: number } {
+  if (plannedTiles.length < 2) return { dx: 1, dy: 0 };
+  const from = atEnd ? (plannedTiles[plannedTiles.length - 2] ?? 0) : (plannedTiles[1] ?? 0);
+  const to = atEnd ? (plannedTiles[plannedTiles.length - 1] ?? 0) : (plannedTiles[0] ?? 0);
+  return {
+    dx: Math.sign((to & 255) - (from & 255)),
+    dy: Math.sign((to >> 8) - (from >> 8)),
+  };
+}
+
+function buildPlannedRampItem(ctx: {
+  state: CitySimState;
+  terrain: SimTerrainView;
+  endpointTile: number;
+  hwMeta: HighwayTileMeta;
+  roadDir: { dx: number; dy: number };
+  config: BalanceConfig;
+}): PlannedRampItem {
+  const { state, terrain, endpointTile, hwMeta, roadDir, config } = ctx;
+  const template = resolveRampTemplateKind(roadDir, hwMeta);
+  const rect = computeRampFootprint(endpointTile, hwMeta, template, terrain.size);
+  const check = checkFlatFootprintAndBuildings(state, terrain, rect);
+  const rampCost = config.money.transportInfra.ramp;
+  return {
+    template,
+    status: check.valid ? 'valid' : 'invalid',
+    ...(!check.valid ? { errorCode: 'RAMP_TERRAIN_INVALID' as const } : {}),
+    roadEndpointTile: endpointTile,
+    highwayTile: hwMeta.tile,
+    highwayElevated: hwMeta.elevated,
+    ...rect,
+    buildCost: check.valid ? rampCost.buildCost : 0,
+    dailyMaintenance: check.valid ? rampCost.dailyMaintenance : 0,
+    durationSec: check.valid ? config.time.constructionSec.ramp : 0,
+    expropriatedBuildingIds: check.expropriatedBuildingIds,
+  };
+}
+
+function collectPlanEndpoints(plannedTiles: readonly number[]): { tile: number; atEnd: boolean }[] {
+  const endpoints: { tile: number; atEnd: boolean }[] = [];
+  const first = plannedTiles[0];
+  const last = plannedTiles[plannedTiles.length - 1];
+  if (last !== undefined) endpoints.push({ tile: last, atEnd: true });
+  if (first !== undefined && first !== last) endpoints.push({ tile: first, atEnd: false });
+  return endpoints;
+}
+
+/**
+ * 检测普通道路端点落于已有高速旁 1–2 格时自动触发的匝道模板（D4）。
+ */
+export function detectAutoRamps(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  grade: RoadGrade,
+  plannedTiles: readonly number[],
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): PlannedRampItem[] {
+  if (grade === 'highway' || plannedTiles.length === 0) return [];
+  const hwMap = collectHighwayTileMeta(state);
+  if (hwMap.size === 0) return [];
+
+  const ramps: PlannedRampItem[] = [];
+  for (const ep of collectPlanEndpoints(plannedTiles)) {
+    const hwMeta = findNearestHighwayForEndpoint(ep.tile, hwMap);
+    if (!hwMeta || hasExistingRampTouching(state, ep.tile, hwMeta.tile)) continue;
+    ramps.push(
+      buildPlannedRampItem({
+        state,
+        terrain,
+        endpointTile: ep.tile,
+        hwMeta,
+        roadDir: endpointApproachDirection(plannedTiles, ep.atEnd),
+        config,
+      }),
+    );
+  }
+  return ramps;
+}
+
+function isCollinearHighwayCorridor(
+  plannedTiles: readonly number[],
+  hwMap: Map<number, HighwayTileMeta>,
+): boolean {
+  let sharedCount = 0;
+  for (const t of plannedTiles) {
+    if (hwMap.has(t)) sharedCount += 1;
+  }
+  return sharedCount >= 2 && sharedCount === plannedTiles.length;
+}
+
+function findDiagonalHighwayCross(
+  t: number,
+  next: number,
+  hwMap: Map<number, HighwayTileMeta>,
+): number | undefined {
+  const dx = (next & 255) - (t & 255);
+  const dy = (next >> 8) - (t >> 8);
+  if (Math.abs(dx) !== 1 || Math.abs(dy) !== 1) return undefined;
+  const crossA = tileIndexOf((t & 255) + dx, t >> 8, SIM_MAP_SIZE);
+  const crossB = tileIndexOf(t & 255, (t >> 8) + dy, SIM_MAP_SIZE);
+  if (hwMap.has(crossA) && hwMap.has(crossB)) {
+    return Math.min(t, next, crossA, crossB);
+  }
+  return undefined;
+}
+
+function dedupeNearbyCenters(rawCenters: number[]): number[] {
+  rawCenters.sort((a, b) => a - b);
+  const deduped: number[] = [];
+  for (const c of rawCenters) {
+    const near = deduped.some((prev) => chebyshevTileDistance(prev, c) <= 3);
+    if (!near) deduped.push(c);
+  }
+  return deduped;
+}
+
+function findHighwayCrossingCenters(
+  plannedTiles: readonly number[],
+  hwMap: Map<number, HighwayTileMeta>,
+): number[] {
+  if (isCollinearHighwayCorridor(plannedTiles, hwMap)) return [];
+  const rawCenters: number[] = [];
+  for (let i = 0; i < plannedTiles.length; i++) {
+    const t = plannedTiles[i] ?? -1;
+    if (hwMap.has(t)) rawCenters.push(t);
+    if (i + 1 < plannedTiles.length) {
+      const diag = findDiagonalHighwayCross(t, plannedTiles[i + 1] ?? -1, hwMap);
+      if (diag !== undefined) rawCenters.push(diag);
+    }
+  }
+  return dedupeNearbyCenters(rawCenters);
+}
+
+function hasExistingInterchangeAt(state: CitySimState, centerTile: number): boolean {
+  const cx = centerTile & 255;
+  const cy = centerTile >> 8;
+  for (const fac of state.facilities.values()) {
+    if (fac.kind !== 'transport_facility' || fac.subtype !== 'interchange') continue;
+    if (
+      cx >= fac.anchorX &&
+      cx < fac.anchorX + fac.width &&
+      cy >= fac.anchorY &&
+      cy < fac.anchorY + fac.depth
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildPlannedInterchangeItem(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  centerTile: number,
+  template: InterchangeTemplateKind,
+  config: BalanceConfig,
+): PlannedInterchangeItem {
+  const dim = template === 'cloverleaf' ? 7 : 5;
+  const half = dim >> 1;
+  const rect = {
+    anchorX: (centerTile & 255) - half,
+    anchorY: (centerTile >> 8) - half,
+    width: dim,
+    depth: dim,
+  };
+  const check = checkFlatFootprintAndBuildings(state, terrain, rect);
+  const costCfg = config.money.transportInfra.interchange;
+  return {
+    template,
+    status: check.valid ? 'valid' : 'invalid',
+    ...(!check.valid ? { errorCode: 'INTERCHANGE_TERRAIN_INVALID' as const } : {}),
+    centerTile,
+    ...rect,
+    buildCost: costCfg.buildCost,
+    dailyMaintenance: costCfg.dailyMaintenance,
+    durationSec: config.time.constructionSec.interchange,
+    expropriatedBuildingIds: check.expropriatedBuildingIds,
+  };
+}
+
+/**
+ * 检测高速公路与另一条高速公路相交时自动匹配的立交模板（D12：喇叭型/苜蓿叶型）。
+ */
+export function detectAutoInterchanges(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  grade: RoadGrade,
+  plannedTiles: readonly number[],
+  options: { template?: InterchangeTemplateKind; config?: BalanceConfig } = {},
+): PlannedInterchangeItem[] {
+  if (grade !== 'highway' || plannedTiles.length === 0) return [];
+  const hwMap = collectHighwayTileMeta(state);
+  if (hwMap.size === 0) return [];
+
+  const template: InterchangeTemplateKind = options.template ?? 'trumpet';
+  const config = options.config ?? BALANCE_CONFIG_V1;
+  const items: PlannedInterchangeItem[] = [];
+  for (const centerTile of findHighwayCrossingCenters(plannedTiles, hwMap)) {
+    if (hasExistingInterchangeAt(state, centerTile)) continue;
+    items.push(buildPlannedInterchangeItem(state, terrain, centerTile, template, config));
+  }
+  return items;
+}
+
+/** 统计两个 256×256 格索引的切比雪夫距离（供外部测试与渲染复用）。 */
+export function chebyshevTileDistance(tileA: number, tileB: number): number {
+  if (tileA < 0 || tileB < 0 || tileA >= SIM_TILE_COUNT || tileB >= SIM_TILE_COUNT) return 256;
+  return Math.max(Math.abs((tileA & 255) - (tileB & 255)), Math.abs((tileA >> 8) - (tileB >> 8)));
+}

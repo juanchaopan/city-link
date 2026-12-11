@@ -12,6 +12,11 @@
 import type { ConstructionKind, SyncConstruction } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
+import {
+  collectOperationalNormalRoadTiles,
+  decodeRoadLevelCode,
+  hasNormalRoadAdjacentToRect,
+} from './road-geometry';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import {
   removeBuilding,
@@ -20,6 +25,7 @@ import {
   removeRailSegment,
   removeRoadSegment,
   setRoadSegmentStatus,
+  updateRoadSegment,
 } from './sim-state';
 import type { CitySimState } from './sim-state';
 
@@ -118,9 +124,22 @@ function gameHourOf(simTimeSec: number, secPerGameHour: number): number {
   return Math.trunc(simTimeSec / secPerGameHour);
 }
 
-function activateCompletedTarget(state: CitySimState, objectId: number, finishAt: number): void {
-  if (setRoadSegmentStatus(state, objectId, 'active')) return;
-  const facility = state.facilities.get(objectId);
+function activateCompletedTarget(state: CitySimState, c: SyncConstruction, finishAt: number): void {
+  if (c.kind === 'upgrade') {
+    const decoded = decodeRoadLevelCode(c.toLevel);
+    if (
+      decoded &&
+      updateRoadSegment(state, c.objectId, {
+        grade: decoded.grade,
+        elevated: decoded.elevated,
+        status: 'active',
+      })
+    ) {
+      return;
+    }
+  }
+  if (setRoadSegmentStatus(state, c.objectId, 'active')) return;
+  const facility = state.facilities.get(c.objectId);
   if (facility) {
     facility.status = 'active';
     if (
@@ -131,18 +150,32 @@ function activateCompletedTarget(state: CitySimState, objectId: number, finishAt
     }
     return;
   }
-  const building = state.buildings.get(objectId);
+  const building = state.buildings.get(c.objectId);
   if (building) {
     building.status = 'active';
     building.statusSince = finishAt;
   }
 }
 
-function removeDemolishedTarget(state: CitySimState, objectId: number): void {
-  if (removeRoadSegment(state, objectId)) return;
-  if (removeFacility(state, objectId)) return;
-  if (removeBuilding(state, objectId)) return;
+function removeDemolishedTarget(state: CitySimState, objectId: number): boolean {
+  if (removeRoadSegment(state, objectId)) return true;
+  if (removeFacility(state, objectId)) return false;
+  if (removeBuilding(state, objectId)) return false;
   removeRailSegment(state, objectId);
+  return false;
+}
+
+function markDisconnectedBuildingsVacating(state: CitySimState, simNowMs: number): void {
+  if (state.buildings.size === 0) return;
+  const normalRoadMask = collectOperationalNormalRoadTiles(state);
+  const buildings = Array.from(state.buildings.values()).sort((a, b) => a.id - b.id);
+  for (const b of buildings) {
+    if (b.status === 'vacating' || b.status === 'demolishing') continue;
+    if (!hasNormalRoadAdjacentToRect(b, normalRoadMask)) {
+      b.status = 'vacating';
+      b.statusSince = simNowMs;
+    }
+  }
 }
 
 function processSingleConstruction(
@@ -151,10 +184,10 @@ function processSingleConstruction(
   simNowMs: number,
   config: BalanceConfig,
   events: SimSchedulerEvent[],
-): void {
+): boolean {
   if (c.kind === 'demolish') {
     if (c.undoUntil < simNowMs) {
-      removeDemolishedTarget(state, c.objectId);
+      const removedRoad = removeDemolishedTarget(state, c.objectId);
       removeConstruction(state, c.id);
       events.push({
         type: 'demolition_finalized',
@@ -162,12 +195,13 @@ function processSingleConstruction(
         objectId: c.objectId,
         finalizedAt: simNowMs,
       });
+      return removedRoad;
     }
-    return;
+    return false;
   }
-  if (c.finishAt > simNowMs) return;
+  if (c.finishAt > simNowMs) return false;
 
-  activateCompletedTarget(state, c.objectId, c.finishAt);
+  activateCompletedTarget(state, c, c.finishAt);
   removeConstruction(state, c.id);
   const durationMs = Math.max(0, c.finishAt - c.startedAt);
   const thresholdMs = config.time.operation.completionMailThresholdSec * 1_000;
@@ -181,6 +215,7 @@ function processSingleConstruction(
     durationSec: Math.trunc(durationMs / 1_000),
     exceedsMailThreshold: durationMs > thresholdMs,
   });
+  return false;
 }
 
 function processDueConstructions(
@@ -190,8 +225,14 @@ function processDueConstructions(
   events: SimSchedulerEvent[],
 ): void {
   const ordered = Array.from(state.constructions.values()).sort((a, b) => a.id - b.id);
+  let removedAnyRoad = false;
   for (const c of ordered) {
-    processSingleConstruction(state, c, simNowMs, config, events);
+    if (processSingleConstruction(state, c, simNowMs, config, events)) {
+      removedAnyRoad = true;
+    }
+  }
+  if (removedAnyRoad) {
+    markDisconnectedBuildingsVacating(state, simNowMs);
   }
 }
 

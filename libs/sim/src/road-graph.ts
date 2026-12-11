@@ -27,7 +27,7 @@ const TOTAL_LAYER_TILES = LAYER_COUNT * SIM_TILE_COUNT;
 const INITIAL_EDGE_BUF = 8_192;
 const INITIAL_NODE_BUF = 4_096;
 
-const DIR_BIT_BY_DELTA = new Uint8Array([
+export const ROAD_DIR8_BIT_BY_DELTA = new Uint8Array([
   1 << 0,
   1 << 1,
   1 << 2,
@@ -38,6 +38,20 @@ const DIR_BIT_BY_DELTA = new Uint8Array([
   1 << 6,
   1 << 7,
 ]);
+
+export const ROAD_DIR8_BIT_SW = 1 << 5;
+export const ROAD_DIR8_BIT_SE = 1 << 7;
+export const ROAD_DIR8_DX = new Int8Array([-1, 0, 1, -1, 1, -1, 0, 1]);
+export const ROAD_DIR8_DY = new Int8Array([-1, -1, -1, 0, 0, 1, 1, 1]);
+
+const DIR_BIT_BY_DELTA = ROAD_DIR8_BIT_BY_DELTA;
+const DIR_BIT_SW = ROAD_DIR8_BIT_SW;
+const DIR_BIT_SE = ROAD_DIR8_BIT_SE;
+const DIR_DX = ROAD_DIR8_DX;
+const DIR_DY = ROAD_DIR8_DY;
+
+const PRECEDING_MERGE_DX = new Int8Array([-2, -1, 0, 1, 2, -2, -1, 0, 1, 2, -2, -1]);
+const PRECEDING_MERGE_DY = new Int8Array([-2, -2, -2, -2, -2, -1, -1, -1, -1, -1, 0, 0]);
 
 const POPCOUNT_U8 = buildPopcountTable();
 
@@ -70,6 +84,8 @@ interface TopologyScratch {
   readonly endpointFlag: Uint8Array;
   readonly touchedMark: Uint8Array;
   readonly tileMaxGrade: Uint8Array;
+  readonly diagCrossMark: Uint8Array;
+  readonly interIndexByTile: Int32Array;
   readonly tileToNode: Int32Array;
   readonly touchedKeys: Uint32Array;
   readonly junctionKeys: Uint32Array;
@@ -91,11 +107,15 @@ interface TopologyScratch {
 function createTopologyScratch(): TopologyScratch {
   const tileToNode = new Int32Array(TOTAL_LAYER_TILES);
   tileToNode.fill(-1);
+  const interIndexByTile = new Int32Array(SIM_TILE_COUNT);
+  interIndexByTile.fill(-1);
   return {
     dirMask: new Uint8Array(TOTAL_LAYER_TILES),
     endpointFlag: new Uint8Array(TOTAL_LAYER_TILES),
     touchedMark: new Uint8Array(TOTAL_LAYER_TILES),
     tileMaxGrade: new Uint8Array(SIM_TILE_COUNT),
+    diagCrossMark: new Uint8Array(SIM_TILE_COUNT),
+    interIndexByTile,
     tileToNode,
     touchedKeys: new Uint32Array(TOTAL_LAYER_TILES),
     junctionKeys: new Uint32Array(TOTAL_LAYER_TILES),
@@ -127,6 +147,8 @@ function resetScratch(scratch: TopologyScratch): void {
     scratch.tileToNode[key] = -1;
     if (key < SIM_TILE_COUNT) {
       scratch.tileMaxGrade[key] = 0;
+      scratch.diagCrossMark[key] = 0;
+      scratch.interIndexByTile[key] = -1;
     }
   }
   scratch.touchedCount = 0;
@@ -431,47 +453,123 @@ function resolveIntersectionCapacity(
     : specs.twoLaneSignal.baseCapacityPcu;
 }
 
-function recordIntersectionColumn(
+function markDiagonalCrossings(scratch: TopologyScratch): void {
+  for (let i = 0; i < scratch.touchedCount; i++) {
+    const key = u32(scratch.touchedKeys, i);
+    if (key >= SIM_TILE_COUNT) continue;
+    const x = key & 255;
+    const y = key >> 8;
+    if (x >= SIM_MAP_SIZE - 1 || y >= SIM_MAP_SIZE - 1) continue;
+    if ((u8(scratch.dirMask, key) & DIR_BIT_SE) === 0) continue;
+    if ((u8(scratch.dirMask, key + 1) & DIR_BIT_SW) === 0) continue;
+    scratch.diagCrossMark[key] = 1;
+    scratch.diagCrossMark[key + 1] = 1;
+  }
+}
+
+function writeIntersectionSlot(
+  state: CitySimState,
+  canonicalTile: number,
+  override: 'signal' | 'roundabout' | undefined,
+  meta: { legs: number; maxGradeCode: number },
+  config: BalanceConfig,
+): { slot: number; id: number } | undefined {
+  const { intersections } = state;
+  if (intersections.count >= intersections.capacity) return undefined;
+
+  const slot = intersections.count;
+  const id = slot + 1;
+  const kindCode =
+    override !== undefined
+      ? encodeIntersectionKind(override)
+      : meta.legs >= 5
+        ? INTERSECTION_KIND_CODE.ROUNDABOUT
+        : INTERSECTION_KIND_CODE.SIGNAL;
+
+  intersections.id[slot] = id;
+  intersections.tileIndex[slot] = canonicalTile;
+  intersections.kind[slot] = kindCode;
+  intersections.userOverride[slot] = override !== undefined ? 1 : 0;
+  intersections.legCount[slot] = Math.min(255, meta.legs);
+  intersections.capacityPcu[slot] = resolveIntersectionCapacity(
+    kindCode,
+    meta.maxGradeCode,
+    config,
+  );
+  intersections.count = slot + 1;
+  intersections.idToSlot.set(id, slot);
+  return { slot, id };
+}
+
+function recordSingleIntersectionColumn(
   state: CitySimState,
   tile: number,
   legs: number,
   maxGradeCode: number,
   config: BalanceConfig,
 ): void {
-  const { intersections } = state;
-  if (intersections.count >= intersections.capacity) return;
+  const res = writeIntersectionSlot(
+    state,
+    tile,
+    state.intersectionOverrides.get(tile),
+    { legs, maxGradeCode },
+    config,
+  );
+  if (!res) return;
+  state.intersections.tileToSlot.set(tile, res.slot);
+  state.intersectionGrid[tile] = res.id;
+}
 
-  const slot = intersections.count;
-  const id = slot + 1;
-  const override = state.intersectionOverrides.get(tile);
-  const kindCode =
-    override !== undefined
-      ? encodeIntersectionKind(override)
-      : legs >= 5
-        ? INTERSECTION_KIND_CODE.ROUNDABOUT
-        : INTERSECTION_KIND_CODE.SIGNAL;
+function recordIntersectionColumn(
+  state: CitySimState,
+  tiles: readonly number[],
+  legs: number,
+  maxGradeCode: number,
+  config: BalanceConfig,
+): void {
+  const res = writeIntersectionSlot(
+    state,
+    tiles[0] ?? 0,
+    findGroupIntersectionOverride(state, tiles),
+    { legs, maxGradeCode },
+    config,
+  );
+  if (!res) return;
+  for (const tile of tiles) {
+    state.intersections.tileToSlot.set(tile, res.slot);
+    state.intersectionGrid[tile] = res.id;
+  }
+}
 
-  intersections.id[slot] = id;
-  intersections.tileIndex[slot] = tile;
-  intersections.kind[slot] = kindCode;
-  intersections.userOverride[slot] = override !== undefined ? 1 : 0;
-  intersections.legCount[slot] = legs;
-  intersections.capacityPcu[slot] = resolveIntersectionCapacity(kindCode, maxGradeCode, config);
-  intersections.count = slot + 1;
-  intersections.idToSlot.set(id, slot);
-  intersections.tileToSlot.set(tile, slot);
-  state.intersectionGrid[tile] = id;
+function findGroupIntersectionOverride(
+  state: CitySimState,
+  tiles: readonly number[],
+): 'signal' | 'roundabout' | undefined {
+  for (const tile of tiles) {
+    const ov = state.intersectionOverrides.get(tile);
+    if (ov !== undefined) return ov;
+  }
+  return undefined;
+}
+
+function isGroundIntersectionKey(
+  state: CitySimState,
+  scratch: TopologyScratch,
+  key: number,
+): boolean {
+  if (key >= SIM_TILE_COUNT) return false;
+  if (u8(scratch.diagCrossMark, key) !== 0) return true;
+  const legs = u8(POPCOUNT_U8, u8(scratch.dirMask, key));
+  return legs >= 3 || (legs >= 2 && state.intersectionOverrides.has(key));
 }
 
 function collectSortedJunctionKeys(state: CitySimState, scratch: TopologyScratch): Uint32Array {
-  const overrides = state.intersectionOverrides;
   let junctionCount = 0;
   for (let i = 0; i < scratch.touchedCount; i++) {
     const key = u32(scratch.touchedKeys, i);
     const legs = u8(POPCOUNT_U8, u8(scratch.dirMask, key));
     const isEnd = u8(scratch.endpointFlag, key) !== 0;
-    const isOverriddenGround = key < SIM_TILE_COUNT && legs >= 2 && overrides.has(key);
-    if (isEnd || legs >= 3 || isOverriddenGround) {
+    if (isEnd || legs >= 3 || isGroundIntersectionKey(state, scratch, key)) {
       scratch.junctionKeys[junctionCount] = key;
       junctionCount += 1;
     }
@@ -479,6 +577,160 @@ function collectSortedJunctionKeys(state: CitySimState, scratch: TopologyScratch
   const ordered = scratch.junctionKeys.subarray(0, junctionCount);
   ordered.sort();
   return ordered;
+}
+
+function unionPrecedingNeighbors(
+  idx: number,
+  tile: number,
+  uf: { parent: Int32Array; rank: Uint8Array },
+  scratch: TopologyScratch,
+): boolean {
+  const x = tile & 255;
+  const y = tile >> 8;
+  let merged = false;
+  for (let k = 0; k < PRECEDING_MERGE_DX.length; k++) {
+    const nx = x + (PRECEDING_MERGE_DX[k] ?? 0);
+    const ny = y + (PRECEDING_MERGE_DY[k] ?? 0);
+    if (nx < 0 || ny < 0 || nx >= SIM_MAP_SIZE || ny >= SIM_MAP_SIZE) continue;
+    const nbIdx = i32(scratch.interIndexByTile, ny * SIM_MAP_SIZE + nx);
+    if (nbIdx >= 0) {
+      ufUnion(uf.parent, uf.rank, nbIdx, idx);
+      merged = true;
+    }
+  }
+  return merged;
+}
+
+function unionNearbyIntersectionTiles(
+  interTiles: readonly number[],
+  scratch: TopologyScratch,
+): { parent: Int32Array; anyMerged: boolean } {
+  const count = interTiles.length;
+  const uf = { parent: new Int32Array(count), rank: new Uint8Array(count) };
+  let anyMerged = false;
+  for (let i = 0; i < count; i++) {
+    uf.parent[i] = i;
+    const tile = interTiles[i] ?? 0;
+    scratch.interIndexByTile[tile] = i;
+    if (unionPrecedingNeighbors(i, tile, uf, scratch)) {
+      anyMerged = true;
+    }
+  }
+  return { parent: uf.parent, anyMerged };
+}
+
+function isInternalGroupLeg(
+  tile: number,
+  dirIdx: number,
+  groupRoot: number,
+  parent: Int32Array,
+  scratch: TopologyScratch,
+): boolean {
+  const dx = DIR_DX[dirIdx] ?? 0;
+  const dy = DIR_DY[dirIdx] ?? 0;
+  const x = tile & 255;
+  const y = tile >> 8;
+  for (let step = 1; step <= 2; step++) {
+    const nx = x + dx * step;
+    const ny = y + dy * step;
+    if (nx < 0 || ny < 0 || nx >= SIM_MAP_SIZE || ny >= SIM_MAP_SIZE) return false;
+    const nbTile = ny * SIM_MAP_SIZE + nx;
+    const nbIdx = i32(scratch.interIndexByTile, nbTile);
+    if (nbIdx >= 0) return ufFind(parent, nbIdx) === groupRoot;
+    if (u8(scratch.endpointFlag, nbTile) !== 0) return false;
+  }
+  return false;
+}
+
+function countMergedGroupExternalLegs(
+  tiles: readonly number[],
+  groupRoot: number,
+  parent: Int32Array,
+  scratch: TopologyScratch,
+): number {
+  if (tiles.length === 1) {
+    const only = tiles[0] ?? 0;
+    const legs = u8(POPCOUNT_U8, u8(scratch.dirMask, only));
+    return u8(scratch.diagCrossMark, only) !== 0 ? Math.max(4, legs) : legs;
+  }
+  let external = 0;
+  for (const tile of tiles) {
+    const mask = u8(scratch.dirMask, tile);
+    for (let d = 0; d < 8; d++) {
+      if ((mask & (1 << d)) === 0) continue;
+      if (!isInternalGroupLeg(tile, d, groupRoot, parent, scratch)) {
+        external += 1;
+      }
+    }
+  }
+  return external;
+}
+
+function buildUnmergedGroundIntersections(
+  state: CitySimState,
+  interTiles: readonly number[],
+  scratch: TopologyScratch,
+  config: BalanceConfig,
+): void {
+  for (const tile of interTiles) {
+    scratch.tileToNode[tile] = pushNode(
+      scratch,
+      tile,
+      ROAD_NODE_KIND.INTERSECTION,
+      ROAD_LAYER_KIND.GROUND_NORMAL,
+    );
+    const rawLegs = u8(POPCOUNT_U8, u8(scratch.dirMask, tile));
+    const legs = u8(scratch.diagCrossMark, tile) !== 0 ? Math.max(4, rawLegs) : rawLegs;
+    recordSingleIntersectionColumn(state, tile, legs, u8(scratch.tileMaxGrade, tile), config);
+  }
+}
+
+function groupMergedIntersectionTiles(
+  interTiles: readonly number[],
+  parent: Int32Array,
+): Map<number, number[]> {
+  const groups = new Map<number, number[]>();
+  for (let i = 0; i < interTiles.length; i++) {
+    const root = ufFind(parent, i);
+    const list = groups.get(root);
+    const tile = interTiles[i] ?? 0;
+    if (list) list.push(tile);
+    else groups.set(root, [tile]);
+  }
+  return groups;
+}
+
+function buildMergedGroundIntersections(
+  state: CitySimState,
+  interTiles: readonly number[],
+  scratch: TopologyScratch,
+  config: BalanceConfig,
+): void {
+  if (interTiles.length === 0) return;
+  const { parent, anyMerged } = unionNearbyIntersectionTiles(interTiles, scratch);
+  if (!anyMerged) {
+    buildUnmergedGroundIntersections(state, interTiles, scratch, config);
+    return;
+  }
+
+  const groups = groupMergedIntersectionTiles(interTiles, parent);
+  for (const [root, tiles] of groups) {
+    const canonicalTile = tiles[0] ?? 0;
+    const nodeIdx = pushNode(
+      scratch,
+      canonicalTile,
+      ROAD_NODE_KIND.INTERSECTION,
+      ROAD_LAYER_KIND.GROUND_NORMAL,
+    );
+    let maxGrade = 0;
+    for (const tile of tiles) {
+      scratch.tileToNode[tile] = nodeIdx;
+      const g = u8(scratch.tileMaxGrade, tile);
+      if (g > maxGrade) maxGrade = g;
+    }
+    const legs = countMergedGroupExternalLegs(tiles, root, parent, scratch);
+    recordIntersectionColumn(state, tiles, legs, maxGrade, config);
+  }
 }
 
 function buildNodesAndIntersections(
@@ -490,19 +742,22 @@ function buildNodesAndIntersections(
   state.intersections.idToSlot.clear();
   state.intersections.tileToSlot.clear();
 
-  const overrides = state.intersectionOverrides;
+  markDiagonalCrossings(scratch);
   const orderedJunctions = collectSortedJunctionKeys(state, scratch);
+  const groundInterTiles: number[] = [];
+  const otherKeys: number[] = [];
   for (const key of orderedJunctions) {
+    if (isGroundIntersectionKey(state, scratch, key)) {
+      groundInterTiles.push(key);
+    } else {
+      otherKeys.push(key);
+    }
+  }
+  buildMergedGroundIntersections(state, groundInterTiles, scratch, config);
+  for (const key of otherKeys) {
     const layer = key >> 16;
     const tile = key & 0xffff;
-    const legs = u8(POPCOUNT_U8, u8(scratch.dirMask, key));
-    const isIntersection =
-      layer === ROAD_LAYER_KIND.GROUND_NORMAL && (legs >= 3 || (legs >= 2 && overrides.has(tile)));
-    const kind = isIntersection ? ROAD_NODE_KIND.INTERSECTION : ROAD_NODE_KIND.ENDPOINT;
-    scratch.tileToNode[key] = pushNode(scratch, tile, kind, layer);
-    if (isIntersection) {
-      recordIntersectionColumn(state, tile, legs, u8(scratch.tileMaxGrade, tile), config);
-    }
+    scratch.tileToNode[key] = pushNode(scratch, tile, ROAD_NODE_KIND.ENDPOINT, layer);
   }
 }
 
@@ -528,6 +783,10 @@ function emitEdgesForSlot(
   for (let i = 1; i < cnt; i++) {
     const node = i32(scratch.tileToNode, base + u16(pool, off + i));
     if (node < 0) continue;
+    if (node === prevNode) {
+      prevIdx = i;
+      continue;
+    }
     const edgeLen = i - prevIdx;
     appendEdge(scratch, prevNode, node, {
       segmentId: segId,
