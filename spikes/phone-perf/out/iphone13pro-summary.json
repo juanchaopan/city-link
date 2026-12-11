@@ -1,0 +1,111 @@
+{
+  "spikeIssue": "#24",
+  "source": "实机屏幕截图转录（out/iphone13pro-result.jpg）",
+  "testedAt": "2026-12-10",
+  "device": {
+    "runtime": "wx",
+    "brand": "iPhone",
+    "model": "iPhone 13 Pro<iPhone14,2>",
+    "system": "iOS 27.2.1",
+    "sdkVersion": "3.18.2",
+    "pixelRatio": 3,
+    "benchmarkLevel": 41,
+    "iOSHighPerformance": true
+  },
+  "clockCalibration": {
+    "dateDeltaMs": 266,
+    "perfDeltaMs": 266,
+    "wxPerfDetectedUnit": "us"
+  },
+  "render": {
+    "atlasSizePx": 1024,
+    "bakedAtlasSizePx": 2048,
+    "bakedCellPx": 128,
+    "estimatedVramMb": 26.92,
+    "bake256ChunksMs": 212.78,
+    "bakePerChunkAvgMs": 0.83,
+    "memoryWarnings": 0,
+    "scenarios": [
+      {
+        "name": "S1_game_view",
+        "label": "游戏视角（1万楼 + 100车）",
+        "p50Fps": 59.99,
+        "p95Fps": 58.75,
+        "min1sFps": 59.99,
+        "avgVisibleChunks": 43.13
+      },
+      {
+        "name": "S2_mid_zoom",
+        "label": "中景缩放（分块切换前）",
+        "p50Fps": 59.99,
+        "p95Fps": 59.28,
+        "min1sFps": 59.99,
+        "avgVisibleChunks": 106.55
+      },
+      {
+        "name": "S3_birdseye_baked",
+        "label": "鸟瞰全图（256块预画图集）",
+        "p50Fps": 59.99,
+        "p95Fps": 58.55,
+        "min1sFps": 59.99,
+        "avgVisibleChunks": 221.37
+      },
+      {
+        "name": "S4_empty_terrain",
+        "label": "空城满地形（#28 验收项）",
+        "p50Fps": 59.99,
+        "p95Fps": 58.48,
+        "min1sFps": 59.97,
+        "avgVisibleChunks": 43.13
+      }
+    ]
+  },
+  "traffic": {
+    "nodeCount": 4096,
+    "edgeCount": 18112,
+    "standard256x3": {
+      "totalMs": 3937.54,
+      "perZoneSliceP95Ms": 5.97
+    },
+    "fallback256x2": {
+      "totalMs": 3055.69
+    },
+    "fallback64x3": {
+      "totalMs": 1202.21
+    }
+  },
+  "offline": {
+    "offlineRealHours": 8,
+    "offlineGameDays": 20,
+    "loadAndRebuildMs": 917.31,
+    "dailySteps20Ms": 1233.99,
+    "hourlySteps24Ms": 958.83,
+    "traffic256x3Ms": 5743.23,
+    "totalWith256x3Ms": 8869.81,
+    "projectedWith64x3Ms": 4328.79
+  },
+  "save": {
+    "coreCtsvV1GzipKb": 297.12,
+    "fullNaiveCombinedGzipKb": 739.42,
+    "fullColumnarCombinedGzipKb": 527.14
+  },
+  "golden": {
+    "allMatch": true,
+    "matched": 6,
+    "total": 6
+  },
+  "worker": {
+    "supported": true,
+    "roundTripP50Ms": {
+      "4KB": 0.48,
+      "64KB": 0.49,
+      "512KB": 0.63,
+      "4096KB": 7.16
+    }
+  },
+  "edgeGesture": {
+    "within16pxCount": 5,
+    "within16pxCancelledCount": 0,
+    "within16pxHiddenCount": 0
+  }
+}

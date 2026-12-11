@@ -1,0 +1,297 @@
+{
+  "spikeIssue": "#24",
+  "timestamp": "2026-12-11T04:02:37.604Z",
+  "device": {
+    "runtime": "web",
+    "platform": "Win32",
+    "brand": "browser",
+    "model": "desktop-web",
+    "system": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KH",
+    "sdkVersion": "web",
+    "benchmarkLevel": null,
+    "windowWidth": 390,
+    "windowHeight": 844,
+    "pixelRatio": 2,
+    "safeInsets": {
+      "top": 0,
+      "bottom": 0,
+      "capsuleRight": 0,
+      "capsuleTop": 0,
+      "capsuleBottom": 0
+    },
+    "iOSHighPerformance": null,
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36"
+  },
+  "clockCalibration": {
+    "dateDeltaMs": 202,
+    "perfDeltaMs": 201.6,
+    "wxPerfRawDelta": null,
+    "wxPerfDetectedUnit": "unavailable",
+    "scaleApplied": 1
+  },
+  "terrainDecodeMs": 8.3,
+  "fixtureBuildMs": 40.6,
+  "render": {
+    "atlasSizePx": 1024,
+    "bakedAtlasSizePx": 2048,
+    "bakedCellPx": 128,
+    "estimatedVramMb": 26.92,
+    "chunkCount": 256,
+    "totalBuildings": 10000,
+    "totalFullParticles": 75536,
+    "sceneBuildMs": 139.7,
+    "bake256ChunksMs": 164.8,
+    "bakePerChunkAvgMs": 0.64,
+    "bakeZoomThreshold": 0.22,
+    "memoryWarnings": [],
+    "jsHeapAfterMb": 56.8,
+    "scenarios": [
+      {
+        "name": "S1_game_view",
+        "label": "游戏视角（1万楼 + 100车）",
+        "zoom": 0.55,
+        "mode": "chunk-particles",
+        "includeBuildings": true,
+        "durationMs": 2501.8,
+        "frames": 412,
+        "p50Fps": 163.93,
+        "p95Fps": 161.29,
+        "min1sFps": 164.66,
+        "frameMs": {
+          "count": 412,
+          "min": 5.5,
+          "p50": 6.1,
+          "p95": 6.2,
+          "max": 6.6,
+          "avg": 6.07
+        },
+        "avgVisibleChunks": 42.84,
+        "avgVisibleParticles": 12962
+      },
+      {
+        "name": "S2_mid_zoom",
+        "label": "中景缩放（分块切换前）",
+        "zoom": 0.25,
+        "mode": "chunk-particles",
+        "includeBuildings": true,
+        "durationMs": 2501.6,
+        "frames": 412,
+        "p50Fps": 163.93,
+        "p95Fps": 161.29,
+        "min1sFps": 164.67,
+        "frameMs": {
+          "count": 412,
+          "min": 5.5,
+          "p50": 6.1,
+          "p95": 6.2,
+          "max": 6.6,
+          "avg": 6.07
+        },
+        "avgVisibleChunks": 104.16,
+        "avgVisibleParticles": 30953
+      },
+      {
+        "name": "S3_birdseye_baked",
+        "label": "鸟瞰全图（256块预画图集）",
+        "zoom": 0.085,
+        "mode": "baked-atlas",
+        "includeBuildings": true,
+        "durationMs": 2502,
+        "frames": 412,
+        "p50Fps": 163.93,
+        "p95Fps": 156.25,
+        "min1sFps": 164.65,
+        "frameMs": {
+          "count": 412,
+          "min": 5.4,
+          "p50": 6.1,
+          "p95": 6.4,
+          "max": 6.6,
+          "avg": 6.07
+        },
+        "avgVisibleChunks": 221.52,
+        "avgVisibleParticles": 222
+      },
+      {
+        "name": "S4_empty_terrain",
+        "label": "空城满地形（#28 验收项）",
+        "zoom": 0.55,
+        "mode": "chunk-particles",
+        "includeBuildings": false,
+        "durationMs": 2501.6,
+        "frames": 410,
+        "p50Fps": 163.93,
+        "p95Fps": 158.73,
+        "min1sFps": 162.69,
+        "frameMs": {
+          "count": 410,
+          "min": 4.9,
+          "p50": 6.1,
+          "p95": 6.3,
+          "max": 13.4,
+          "avg": 6.1
+        },
+        "avgVisibleChunks": 42.83,
+        "avgVisibleParticles": 10965
+      }
+    ]
+  },
+  "traffic": {
+    "nodeCount": 4096,
+    "edgeCount": 18112,
+    "standard256x3": {
+      "hash": "22f54eccedee46e764a6a374bacb0ea7030e9ed784fea4bfa485c89f7a82bbdf",
+      "totalMs": 504.7,
+      "odBuildMs": 2.7,
+      "dijkstraSummaryMs": {
+        "count": 768,
+        "min": 0.4,
+        "p50": 0.6,
+        "p95": 0.9,
+        "max": 4.2,
+        "avg": 0.65
+      },
+      "amortizedPerFrameMs": 0.01,
+      "perZoneSliceP95Ms": 0.9
+    },
+    "fallback256x2": {
+      "totalMs": 315,
+      "hash": "de339e132b4aa4c158a45ccd65da9e5c83bbd45915fe705c26a32529603ace66"
+    },
+    "fallback64x3": {
+      "totalMs": 134.8,
+      "hash": "d7326851db28a9d3365fc13b67de03363e6637cf7fc927d292d8a2b0e746bf08"
+    }
+  },
+  "offline": {
+    "offlineRealHours": 8,
+    "offlineGameDays": 20,
+    "offlineGameHours": 480,
+    "loadAndRebuildMs": 119.9,
+    "educationAdvanceMs": 3.6,
+    "dailySteps20Ms": 96.8,
+    "hourlySteps24Ms": 62.6,
+    "trafficMs": 480,
+    "totalMs": 762.9,
+    "fallback10d6h2rProjectedMs": 507.55,
+    "hash": "72ab49dace2ac90d8c0f3a7225e08a2f1de9ef69d7f4d5b3fb2400e39727a37f"
+  },
+  "save": {
+    "buildingCount": 10000,
+    "roadCount": 2500,
+    "assignmentCount": 40000,
+    "edgeCount": 18112,
+    "coreCtsvV1": {
+      "rawBytes": 807858,
+      "gzipBytes": 304253,
+      "gzipKb": 297.12,
+      "encodeMs": 118.4,
+      "decodeMs": 152.9,
+      "saveHash": "01881aa44bf5702db2e14dca7815f251710a9522c9d64c180f55556a2f9572aa",
+      "roundTripOk": true
+    },
+    "fullNaiveCombined": {
+      "rawBytes": 1411378,
+      "gzipBytes": 757162,
+      "gzipKb": 739.42,
+      "encodeMs": 241.3,
+      "decodeMs": 29.3,
+      "hash": "154feeb4b9933188132e4e8f40a394b82c05087d4a360677585506ff2fe077ec"
+    },
+    "fullColumnarCombined": {
+      "rawBytes": 1335154,
+      "gzipBytes": 539793,
+      "gzipKb": 527.14,
+      "encodeMs": 273,
+      "decodeMs": 18.5,
+      "hash": "e51813017bfb9fddaa8406398074da1f98129cfe2d4b500833275e2fdc9756e7"
+    }
+  },
+  "golden": {
+    "hashes": {
+      "fixedMath": "eb1e1de232a326e156dfedb71f0a51de38301ae01a40a4b118edca59aad31e79",
+      "saveCodec": "01881aa44bf5702db2e14dca7815f251710a9522c9d64c180f55556a2f9572aa",
+      "syncVerify": "e94f3e9e1b3ad5ad147179ec7dcb0a2c67e4cd377200952f54f4bbf4f115d578",
+      "terrainCodec": "ecf5d45450e03011e769d3715e70abd418d864fbbcba2cca3df123b4426b49dd",
+      "traffic": "22f54eccedee46e764a6a374bacb0ea7030e9ed784fea4bfa485c89f7a82bbdf",
+      "offlineCatchup": "72ab49dace2ac90d8c0f3a7225e08a2f1de9ef69d7f4d5b3fb2400e39727a37f",
+      "master": "bc9150d7c6d2b07e60408cbacdb9ba8d290b4a88ef455e93cc9679f06c914592"
+    },
+    "allMatch": true,
+    "mismatches": [],
+    "elapsedMs": 21.6
+  },
+  "worker": {
+    "supported": true,
+    "error": null,
+    "results": [
+      {
+        "bytes": 4096,
+        "label": "4 KB（增量变化帧）",
+        "roundTripMs": {
+          "count": 10,
+          "min": 0,
+          "p50": 0.1,
+          "p95": 0.4,
+          "max": 1.2,
+          "avg": 0.25
+        },
+        "checksumOk": true
+      },
+      {
+        "bytes": 65536,
+        "label": "64 KB（局部重算）",
+        "roundTripMs": {
+          "count": 10,
+          "min": 0.1,
+          "p50": 0.2,
+          "p95": 0.2,
+          "max": 0.3,
+          "avg": 0.18
+        },
+        "checksumOk": true
+      },
+      {
+        "bytes": 524288,
+        "label": "512 KB（交通/环境场）",
+        "roundTripMs": {
+          "count": 10,
+          "min": 0.6,
+          "p50": 0.7,
+          "p95": 1.4,
+          "max": 1.7,
+          "avg": 0.9
+        },
+        "checksumOk": true
+      },
+      {
+        "bytes": 4194304,
+        "label": "4 MB（全城模拟状态）",
+        "roundTripMs": {
+          "count": 5,
+          "min": 3.3,
+          "p50": 4,
+          "p95": 4.1,
+          "max": 5,
+          "avg": 4.04
+        },
+        "checksumOk": true
+      }
+    ]
+  },
+  "edgeGesture": {
+    "totalStrokes": 0,
+    "within16pxCount": 0,
+    "within16pxCancelledCount": 0,
+    "within16pxHiddenCount": 0,
+    "strokes": []
+  },
+  "verdictSummary": {
+    "C1_render_30fps": "PASS (minP50=163.93, min1s=162.69)",
+    "C2_traffic_2s": "PASS (504.7ms)",
+    "C3_offline_5s": "PASS (762.9ms)",
+    "C4_save_300_600kb": "PASS (columnar=527.14KB, naive=739.42KB)",
+    "C5_golden_hash": "PASS (6/6 match Node)",
+    "C6_edge_16px": "NOT_TESTED"
+  }
+}

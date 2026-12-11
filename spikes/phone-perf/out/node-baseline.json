@@ -1,0 +1,96 @@
+{
+  "runtime": {
+    "engine": "node",
+    "nodeVersion": "v26.13.1",
+    "platform": "win32",
+    "arch": "x64",
+    "cpu": "AMD Ryzen 9 7940HS w/ Radeon 780M Graphics     ",
+    "totalMemMb": 15581,
+    "timestamp": "2026-12-11T03:56:47.472Z"
+  },
+  "fixtureBuildMs": 255.72,
+  "terrainGzBytes": 6860,
+  "traffic": {
+    "nodeCount": 4096,
+    "edgeCount": 18112,
+    "standard256x3": {
+      "hash": "22f54eccedee46e764a6a374bacb0ea7030e9ed784fea4bfa485c89f7a82bbdf",
+      "totalMs": 467.55,
+      "odBuildMs": 1.7,
+      "dijkstraSummaryMs": {
+        "count": 768,
+        "min": 0.45,
+        "p50": 0.53,
+        "p95": 0.88,
+        "max": 4.52,
+        "avg": 0.6
+      },
+      "amortizedPerFrameMs": 0.01,
+      "perZoneSliceP95Ms": 0.88
+    },
+    "fallback256x2": {
+      "totalMs": 280.32,
+      "hash": "de339e132b4aa4c158a45ccd65da9e5c83bbd45915fe705c26a32529603ace66"
+    },
+    "fallback64x3": {
+      "totalMs": 118.67,
+      "hash": "d7326851db28a9d3365fc13b67de03363e6637cf7fc927d292d8a2b0e746bf08"
+    }
+  },
+  "offline": {
+    "offlineRealHours": 8,
+    "offlineGameDays": 20,
+    "offlineGameHours": 480,
+    "loadAndRebuildMs": 136.88,
+    "educationAdvanceMs": 3.07,
+    "dailySteps20Ms": 93.09,
+    "hourlySteps24Ms": 63.02,
+    "trafficMs": 469.02,
+    "totalMs": 765.08,
+    "fallback10d6h2rProjectedMs": 514.93,
+    "hash": "72ab49dace2ac90d8c0f3a7225e08a2f1de9ef69d7f4d5b3fb2400e39727a37f"
+  },
+  "save": {
+    "buildingCount": 10000,
+    "roadCount": 2500,
+    "assignmentCount": 40000,
+    "edgeCount": 18112,
+    "coreCtsvV1": {
+      "rawBytes": 807858,
+      "gzipBytes": 304253,
+      "gzipKb": 297.12,
+      "encodeMs": 130.83,
+      "decodeMs": 149.38,
+      "saveHash": "01881aa44bf5702db2e14dca7815f251710a9522c9d64c180f55556a2f9572aa",
+      "roundTripOk": true
+    },
+    "fullNaiveCombined": {
+      "rawBytes": 1411378,
+      "gzipBytes": 757162,
+      "gzipKb": 739.42,
+      "encodeMs": 260.76,
+      "decodeMs": 42.67,
+      "hash": "154feeb4b9933188132e4e8f40a394b82c05087d4a360677585506ff2fe077ec"
+    },
+    "fullColumnarCombined": {
+      "rawBytes": 1335154,
+      "gzipBytes": 539793,
+      "gzipKb": 527.14,
+      "encodeMs": 299.62,
+      "decodeMs": 59.28,
+      "hash": "e51813017bfb9fddaa8406398074da1f98129cfe2d4b500833275e2fdc9756e7"
+    }
+  },
+  "golden": {
+    "hashes": {
+      "fixedMath": "eb1e1de232a326e156dfedb71f0a51de38301ae01a40a4b118edca59aad31e79",
+      "saveCodec": "01881aa44bf5702db2e14dca7815f251710a9522c9d64c180f55556a2f9572aa",
+      "syncVerify": "e94f3e9e1b3ad5ad147179ec7dcb0a2c67e4cd377200952f54f4bbf4f115d578",
+      "terrainCodec": "ecf5d45450e03011e769d3715e70abd418d864fbbcba2cca3df123b4426b49dd",
+      "traffic": "22f54eccedee46e764a6a374bacb0ea7030e9ed784fea4bfa485c89f7a82bbdf",
+      "offlineCatchup": "72ab49dace2ac90d8c0f3a7225e08a2f1de9ef69d7f4d5b3fb2400e39727a37f",
+      "master": "bc9150d7c6d2b07e60408cbacdb9ba8d290b4a88ef455e93cc9679f06c914592"
+    },
+    "elapsedMs": 25.58
+  }
+}
