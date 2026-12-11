@@ -77,6 +77,7 @@ export interface PlannedRoadTile extends ClassifiedRoadTile {
   readonly tileCost: number;
   readonly needsForestClear: boolean;
   readonly existingSegmentId?: number;
+  readonly existingMatchedSegmentIds?: readonly number[];
   readonly existingGrade?: RoadGrade;
   readonly existingElevated?: boolean;
 }
@@ -192,18 +193,25 @@ function computeShortfall(money: number, totalCost: number): number {
   return totalCost - money;
 }
 
+interface SameLayerExistingRoad {
+  readonly segmentId: number;
+  readonly matchedSegmentIds?: readonly number[];
+  readonly grade: RoadGrade;
+  readonly elevated: boolean;
+}
+
 function resolveSameLayerExisting(
   grade: RoadGrade,
   info: TileExistingRoadInfo,
   highwayMatch: HighwayContinuationMatch | undefined,
-): { segmentId: number; grade: RoadGrade; elevated: boolean; hasBusySegment: boolean } | undefined {
+): SameLayerExistingRoad | undefined {
   if (grade === 'highway') {
     if (!highwayMatch) return undefined;
     return {
       segmentId: highwayMatch.segmentId,
+      matchedSegmentIds: highwayMatch.matchedSegmentIds,
       grade: 'highway',
       elevated: highwayMatch.elevated,
-      hasBusySegment: highwayMatch.hasBusySegment,
     };
   }
   if (!info.hasGroundNormal || info.groundNormalSegmentId === undefined) return undefined;
@@ -211,13 +219,12 @@ function resolveSameLayerExisting(
     segmentId: info.groundNormalSegmentId,
     grade: info.groundNormalGrade ?? 'two_lane',
     elevated: false,
-    hasBusySegment: false,
   };
 }
 
 function evaluateExistingLayerTile(ctx: {
   tile: ClassifiedRoadTile;
-  sameLayer: { segmentId: number; grade: RoadGrade; elevated: boolean };
+  sameLayer: SameLayerExistingRoad;
   terrain: SimTerrainView;
   targetGrade: RoadGrade;
   targetElevated: boolean;
@@ -225,16 +232,7 @@ function evaluateExistingLayerTile(ctx: {
   needsForestClear: boolean;
   config: BalanceConfig;
 }): { tile: PlannedRoadTile; tileCost: number; maintDelta: number } {
-  const {
-    tile,
-    sameLayer,
-    terrain,
-    targetGrade,
-    targetElevated,
-    newMaint,
-    needsForestClear,
-    config,
-  } = ctx;
+  const { tile, sameLayer, terrain, targetGrade, targetElevated, config } = ctx;
   const baseKind = tile.isBridge
     ? 'bridge'
     : isSlopeTile(terrain, tile.x, tile.y)
@@ -255,14 +253,17 @@ function evaluateExistingLayerTile(ctx: {
       ? 'upgrade'
       : 'downgrade';
   const tileCost = isSame ? 0 : Math.max(0, tile.unitCost - oldCost);
-  const maintDelta = isSame ? 0 : newMaint - oldMaint;
+  const maintDelta = isSame ? 0 : ctx.newMaint - oldMaint;
   return {
     tile: {
       ...tile,
       action,
       tileCost,
-      needsForestClear,
+      needsForestClear: ctx.needsForestClear,
       existingSegmentId: sameLayer.segmentId,
+      ...(sameLayer.matchedSegmentIds !== undefined
+        ? { existingMatchedSegmentIds: sameLayer.matchedSegmentIds }
+        : {}),
       existingGrade: sameLayer.grade,
       existingElevated: sameLayer.elevated,
     },
@@ -286,11 +287,10 @@ function isSegmentBusyForPlan(
   state: CitySimState,
   segId: number,
   sharedCount: number,
-  ctx: { planLength: number; action: PlannedRoadTileAction; hasBusySegment: boolean },
+  ctx: { planLength: number; action: PlannedRoadTileAction },
 ): boolean {
   const seg = getRoadSegment(state, segId);
-  if (!seg) return false;
-  if (seg.status === 'active' && !ctx.hasBusySegment) return false;
+  if (!seg || seg.status === 'active') return false;
   return (
     ctx.action === 'upgrade' ||
     ctx.action === 'downgrade' ||
@@ -372,19 +372,17 @@ function accumulatePlannedTile(
     needsForestClear,
     config: ctx.config,
   });
-  const nextShared = recordSharedTileForSeg(
-    acc.sharedTilesBySeg,
-    sameLayer.segmentId,
-    tile.tileIndex,
-  );
-  if (
-    isSegmentBusyForPlan(ctx.state, sameLayer.segmentId, nextShared, {
-      planLength: ctx.planLength,
-      action: res.tile.action,
-      hasBusySegment: sameLayer.hasBusySegment,
-    })
-  ) {
-    acc.hasBusyRoad = true;
+  const matchedIds = sameLayer.matchedSegmentIds ?? [sameLayer.segmentId];
+  for (const segId of matchedIds) {
+    const nextShared = recordSharedTileForSeg(acc.sharedTilesBySeg, segId, tile.tileIndex);
+    if (
+      isSegmentBusyForPlan(ctx.state, segId, nextShared, {
+        planLength: ctx.planLength,
+        action: res.tile.action,
+      })
+    ) {
+      acc.hasBusyRoad = true;
+    }
   }
   if (res.tile.action === 'upgrade') acc.hasUpgrade = true;
   if (res.tile.action === 'downgrade') acc.hasDowngrade = true;

@@ -23,6 +23,13 @@ import { SimScheduler } from './scheduler';
 import { createCitySimState, getRoadSegment, listRoadSegments } from './sim-state';
 import { estimateChangesBuildCostFloor } from './sync-costs';
 import {
+  MutableRoadOccupancy,
+  recordCancelledBuildRoadTileCredits,
+  recordRemovedRoadTileCredits,
+  verifySingleRoadUpsert,
+} from './sync-road-verify';
+import type { RemovedRoadTileCreditMap } from './sync-road-verify';
+import {
   buildBaselineChangesFromSave,
   calculateOfflineClaim,
   decayByHalfLife,
@@ -7929,6 +7936,575 @@ describe('道路地形与等级解锁校验（#30）', () => {
       expect(undoSync.adjustDelta, `${label}-undo-sync`).toBe(0);
       expect(undoSync.audit.clipped, `${label}-undo-sync`).toBe(false);
       expect(harness.getState().serverMoney).toBe(sim.money);
+    }
+  });
+
+  it('三段弯折地面高速中未命中对角段（活跃或在建）跨升级格提交及同步零纠偏且工单完整', () => {
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const elevatedLoop = [
+      { x: 10, y: 10 },
+      { x: 12, y: 10 },
+      { x: 12, y: 13 },
+      { x: 11, y: 13 },
+      { x: 11, y: 11 },
+    ] as const;
+
+    const pushPlanAt = (args: {
+      sim: ReturnType<typeof createCitySimState>;
+      harness: ReturnType<typeof createSimSyncServerHarness>;
+      caseTerrain: SimTerrainView;
+      input: Parameters<typeof previewRoadPlan>[2];
+      nowMs: number;
+      tag: string;
+    }) => {
+      const { sim, harness, caseTerrain, input, nowMs, tag } = args;
+      const plan = previewRoadPlan(sim, caseTerrain, input);
+      expect(plan.valid, tag).toBe(true);
+      const committed = commitRoadPlan(sim, caseTerrain, plan, nowMs);
+      if (!committed.ok) throw new Error(`${tag} commit failed`);
+      const syncRes = harness.push(committed.syncDelta, nowMs);
+      expect(syncRes.adjustDelta, `${tag}-adjustDelta`).toBe(0);
+      expect(syncRes.audit.clipped, `${tag}-clipped`).toBe(false);
+      expect(harness.getState().serverMoney, `${tag}-money`).toBe(sim.money);
+      return committed;
+    };
+
+    interface DiagSetupCtx {
+      sim: ReturnType<typeof createCitySimState>;
+      harness: ReturnType<typeof createSimSyncServerHarness>;
+      caseTerrain: SimTerrainView;
+      baseNow: number;
+      label: string;
+      keepDiagConstructing: boolean;
+    }
+
+    const setupTwoTileSync = (ctx: DiagSetupCtx) => {
+      const { sim, harness, caseTerrain, label, keepDiagConstructing } = ctx;
+      let now = ctx.baseNow + 2_000;
+      const segD = pushPlanAt({
+        sim,
+        harness,
+        caseTerrain,
+        input: {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 10, y: 10 },
+            { x: 11, y: 11 },
+          ],
+        },
+        nowMs: now,
+        tag: `${label}-segD`,
+      });
+      now += 1_000;
+      const segB = pushPlanAt({
+        sim,
+        harness,
+        caseTerrain,
+        input: {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 11, y: 11 },
+            { x: 11, y: 13 },
+          ],
+        },
+        nowMs: now,
+        tag: `${label}-segB`,
+      });
+      const segBOrder = sim.constructions.get(segB.createdConstructionIds[0] ?? 0);
+      now = keepDiagConstructing && segBOrder ? segBOrder.finishAt + 1_000 : now + 300_000;
+      scheduler.tick(sim, now);
+      return {
+        segBId: segB.createdRoadIds[0] ?? 0,
+        segDId: segD.createdRoadIds[0] ?? 0,
+        segDOrderId: segD.createdConstructionIds[0] ?? 0,
+        now,
+      };
+    };
+
+    const setupFourTileSync = (ctx: DiagSetupCtx) => {
+      const { sim, harness, caseTerrain, label, keepDiagConstructing } = ctx;
+      let now = ctx.baseNow + 2_000;
+      const segB = pushPlanAt({
+        sim,
+        harness,
+        caseTerrain,
+        input: {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 11, y: 11 },
+            { x: 11, y: 13 },
+          ],
+        },
+        nowMs: now,
+        tag: `${label}-segB`,
+      });
+      now += 300_000;
+      scheduler.tick(sim, now);
+      now += 2_000;
+      const segD = pushPlanAt({
+        sim,
+        harness,
+        caseTerrain,
+        input: {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 9, y: 9 },
+            { x: 12, y: 12 },
+          ],
+        },
+        nowMs: now,
+        tag: `${label}-segD`,
+      });
+      if (!keepDiagConstructing) {
+        now += 300_000;
+        scheduler.tick(sim, now);
+      }
+      return {
+        segBId: segB.createdRoadIds[0] ?? 0,
+        segDId: segD.createdRoadIds[0] ?? 0,
+        segDOrderId: segD.createdConstructionIds[0] ?? 0,
+        now,
+      };
+    };
+
+    const runScenario = (sc: {
+      label: string;
+      isTwoTile: boolean;
+      expectedDiagTiles: readonly number[];
+      keepDiagConstructing: boolean;
+    }) => {
+      const caseTerrain = createFlatTestTerrain();
+      if (sc.keepDiagConstructing && sc.isTwoTile) {
+        caseTerrain.surface[tileIndexOf(11, 11)] = TERRAIN_SURFACE.FOREST;
+      }
+      const sim = createCitySimState({ level: 8, money: 50_000_000 });
+      const harness = createSimSyncServerHarness({
+        level: 8,
+        initialMoney: 50_000_000,
+        terrain: caseTerrain,
+      });
+      let now = BASE_TIME + 1_000;
+      const segA = pushPlanAt({
+        sim,
+        harness,
+        caseTerrain,
+        input: {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 8, y: 10 },
+            { x: 10, y: 10 },
+          ],
+        },
+        nowMs: now,
+        tag: `${sc.label}-segA`,
+      });
+      now += 300_000;
+      scheduler.tick(sim, now);
+
+      const setupCtx: DiagSetupCtx = {
+        sim,
+        harness,
+        caseTerrain,
+        baseNow: now,
+        label: sc.label,
+        keepDiagConstructing: sc.keepDiagConstructing,
+      };
+      const setup = sc.isTwoTile ? setupTwoTileSync(setupCtx) : setupFourTileSync(setupCtx);
+      const loopCommit = pushPlanAt({
+        sim,
+        harness,
+        caseTerrain,
+        input: { grade: 'highway', elevated: true, waypoints: elevatedLoop },
+        nowMs: setup.now + 1_000,
+        tag: `${sc.label}-loop`,
+      });
+      expect(loopCommit.syncDelta.roadsRemove, sc.label).toEqual(
+        [segA.createdRoadIds[0] ?? 0, setup.segBId].sort((a, b) => a - b),
+      );
+      const verifiedSegD = harness.getState().verified.roads.find((r) => r.id === setup.segDId);
+      expect(verifiedSegD?.tiles, sc.label).toEqual(sc.expectedDiagTiles);
+      if (sc.keepDiagConstructing) {
+        expect(
+          harness.getState().verified.constructions.some((c) => c.id === setup.segDOrderId),
+          sc.label,
+        ).toBe(true);
+      }
+    };
+
+    const twoTiles = [tileIndexOf(10, 10), tileIndexOf(11, 11)];
+    const fourTiles = [
+      tileIndexOf(9, 9),
+      tileIndexOf(10, 10),
+      tileIndexOf(11, 11),
+      tileIndexOf(12, 12),
+    ];
+    runScenario({
+      label: '2-tile-active',
+      isTwoTile: true,
+      expectedDiagTiles: twoTiles,
+      keepDiagConstructing: false,
+    });
+    runScenario({
+      label: '2-tile-constructing',
+      isTwoTile: true,
+      expectedDiagTiles: twoTiles,
+      keepDiagConstructing: true,
+    });
+    runScenario({
+      label: '4-tile-active',
+      isTwoTile: false,
+      expectedDiagTiles: fourTiles,
+      keepDiagConstructing: false,
+    });
+    runScenario({
+      label: '4-tile-constructing',
+      isTwoTile: false,
+      expectedDiagTiles: fourTiles,
+      keepDiagConstructing: true,
+    });
+  });
+
+  it('双交叉地面高速同时被 P 字形高架升级拆段与 10 秒撤销均零纠偏，单删双报交点升级仍拦截作弊', () => {
+    const terrain = createFlatTestTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const sim = createCitySimState({ level: 8, money: 50_000_000 });
+    const harness = createSimSyncServerHarness({ level: 8, initialMoney: 50_000_000, terrain });
+    let now = BASE_TIME + 1_000;
+
+    const segACommit = commitRoadPlan(
+      sim,
+      terrain,
+      previewRoadPlan(sim, terrain, {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 8, y: 10 },
+          { x: 11, y: 10 },
+        ],
+      }),
+      now,
+    );
+    if (!segACommit.ok) throw new Error('segA commit failed');
+    const segAId = segACommit.createdRoadIds[0] ?? 0;
+    expect(harness.push(segACommit.syncDelta, now).adjustDelta).toBe(0);
+    now += 300_000;
+    scheduler.tick(sim, now);
+
+    now += 2_000;
+    const segBCommit = commitRoadPlan(
+      sim,
+      terrain,
+      previewRoadPlan(sim, terrain, {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 10, y: 9 },
+          { x: 10, y: 12 },
+        ],
+      }),
+      now,
+    );
+    if (!segBCommit.ok) throw new Error('segB commit failed');
+    const segBId = segBCommit.createdRoadIds[0] ?? 0;
+    expect(harness.push(segBCommit.syncDelta, now).adjustDelta).toBe(0);
+    now += 3_000_000;
+    scheduler.tick(sim, now);
+
+    // 1) P 字形高架同时局部升级拆段 segA 与 segB：合计实付 675,000，同步零纠偏
+    now += 2_000;
+    const pPlan = previewRoadPlan(sim, terrain, {
+      grade: 'highway',
+      elevated: true,
+      waypoints: [
+        { x: 10, y: 10 },
+        { x: 12, y: 10 },
+        { x: 12, y: 12 },
+        { x: 10, y: 12 },
+        { x: 10, y: 9 },
+      ],
+    });
+    expect(pPlan.valid).toBe(true);
+    expect(pPlan.roadCost).toBe(675_000);
+    expect(pPlan.totalCost).toBe(675_000);
+
+    const pCommit = commitRoadPlan(sim, terrain, pPlan, now);
+    if (!pCommit.ok) throw new Error('P-shape commit failed');
+    expect(pCommit.syncDelta.roadsRemove).toEqual([segAId, segBId]);
+    const pSync = harness.push(pCommit.syncDelta, now);
+    expect(pSync.adjustDelta).toBe(0);
+    expect(pSync.audit.clipped).toBe(false);
+    expect(harness.getState().serverMoney).toBe(sim.money);
+
+    // 2) 10 秒内撤销恢复 segA 与 segB：交点双凭证出桶归零，同步零纠偏
+    now += 4_000;
+    const undoRes = undoLastAction(sim, pCommit.undoRecord, now);
+    if (!undoRes.ok) throw new Error('P-shape undo failed');
+    const undoSync = harness.push(undoRes.syncDelta, now);
+    expect(undoSync.adjustDelta).toBe(0);
+    expect(undoSync.audit.clipped).toBe(false);
+    expect(harness.getState().serverMoney).toBe(sim.money);
+    expect(harness.getState().verified.roads.find((r) => r.id === segAId)?.tiles).toHaveLength(4);
+    expect(harness.getState().verified.roads.find((r) => r.id === segBId)?.tiles).toHaveLength(4);
+
+    // 3) 反作弊检验：仅删 1 条已核地面高速却在交点上报 2 条互相垂直的地面高速升级子段，服务端准确扣回 35,000
+    const singleRoadState = createEmptyVerifiedState();
+    singleRoadState.roads = [
+      {
+        id: 1,
+        grade: 'highway',
+        elevated: false,
+        tiles: [tileIndexOf(8, 10), tileIndexOf(9, 10), tileIndexOf(10, 10), tileIndexOf(11, 10)],
+        length: 4,
+      },
+    ];
+    const cheatNow = BASE_TIME + 10_000;
+    const cheatRes = verifySyncBatch({
+      verifiedState: singleRoadState,
+      cityMeta: makeCityMeta({ level: 8, lastSyncAt: cheatNow }),
+      request: makeSyncRequest({
+        syncSeq: 0,
+        moneyDelta: -250_000,
+        expenseReported: 250_000,
+        changes: {
+          ...emptyChanges(),
+          roadsRemove: [1],
+          roadsUpsert: [
+            {
+              id: 2,
+              grade: 'highway',
+              elevated: false,
+              tiles: [tileIndexOf(10, 10), tileIndexOf(11, 10)],
+              length: 2,
+            },
+            {
+              id: 3,
+              grade: 'highway',
+              elevated: false,
+              tiles: [tileIndexOf(10, 9), tileIndexOf(10, 10), tileIndexOf(10, 11)],
+              length: 3,
+            },
+          ],
+          constructionsUpsert: [
+            {
+              id: 101,
+              objectId: 2,
+              kind: 'upgrade',
+              fromLevel: 3,
+              toLevel: 4,
+              paid: 100_000,
+              startedAt: cheatNow,
+              finishAt: cheatNow + 120_000,
+              undoUntil: cheatNow + 10_000,
+            },
+            {
+              id: 102,
+              objectId: 3,
+              kind: 'upgrade',
+              fromLevel: 3,
+              toLevel: 4,
+              paid: 150_000,
+              startedAt: cheatNow,
+              finishAt: cheatNow + 120_000,
+              undoUntil: cheatNow + 10_000,
+            },
+          ],
+        },
+      }),
+      serverNow: cheatNow,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(cheatRes.audit.clipped).toBe(true);
+    expect(cheatRes.audit.reasons).toContain('EXPENSE_UNDERREPORTED');
+    // 除交点复用被扣 35,000 外，未曾存在过的 (10,9) 与 (10,11) 也各需补 35,000；
+    // 再单独验证仅交点 (10,10) 重复消费的纯 35,000 差额场景
+    expect(cheatRes.adjustDelta).toBe(-3 * 35_000);
+
+    const exactCrossCheatState = createEmptyVerifiedState();
+    exactCrossCheatState.roads = [
+      {
+        id: 1,
+        grade: 'highway',
+        elevated: false,
+        tiles: [tileIndexOf(10, 10), tileIndexOf(11, 10)],
+        length: 2,
+      },
+      {
+        id: 2,
+        grade: 'highway',
+        elevated: false,
+        tiles: [tileIndexOf(10, 9)],
+        length: 1,
+      },
+      {
+        id: 3,
+        grade: 'highway',
+        elevated: false,
+        tiles: [tileIndexOf(10, 11)],
+        length: 1,
+      },
+    ];
+    const exactCheatRes = verifySyncBatch({
+      verifiedState: exactCrossCheatState,
+      cityMeta: makeCityMeta({ level: 8, lastSyncAt: cheatNow }),
+      request: makeSyncRequest({
+        syncSeq: 0,
+        moneyDelta: -250_000,
+        expenseReported: 250_000,
+        changes: {
+          ...emptyChanges(),
+          roadsRemove: [1, 2, 3],
+          roadsUpsert: [
+            {
+              id: 10,
+              grade: 'highway',
+              elevated: false,
+              tiles: [tileIndexOf(10, 10), tileIndexOf(11, 10)],
+              length: 2,
+            },
+            {
+              id: 11,
+              grade: 'highway',
+              elevated: false,
+              tiles: [tileIndexOf(10, 9), tileIndexOf(10, 10), tileIndexOf(10, 11)],
+              length: 3,
+            },
+          ],
+          constructionsUpsert: [
+            {
+              id: 201,
+              objectId: 10,
+              kind: 'upgrade',
+              fromLevel: 3,
+              toLevel: 4,
+              paid: 100_000,
+              startedAt: cheatNow,
+              finishAt: cheatNow + 120_000,
+              undoUntil: cheatNow + 10_000,
+            },
+            {
+              id: 202,
+              objectId: 11,
+              kind: 'upgrade',
+              fromLevel: 3,
+              toLevel: 4,
+              paid: 150_000,
+              startedAt: cheatNow,
+              finishAt: cheatNow + 120_000,
+              undoUntil: cheatNow + 10_000,
+            },
+          ],
+        },
+      }),
+      serverNow: cheatNow,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(exactCheatRes.audit.clipped).toBe(true);
+    expect(exactCheatRes.audit.reasons).toContain('EXPENSE_UNDERREPORTED');
+    expect(exactCheatRes.adjustDelta).toBe(-35_000);
+  });
+
+  it('同格历史凭证桶按最高合法抵扣额优先弹出，等额时优先无预算上限完整凭证且不受入桶顺序影响', () => {
+    const terrain = createFlatTestTerrain();
+    const tile = tileIndexOf(20, 20);
+    const tile2 = tileIndexOf(21, 20);
+    const twoLane = BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.buildCost; // 4_000
+    const fourLane = BALANCE_CONFIG_V1.money.transportInfra.fourLaneRoad.buildCost; // 12_000
+
+    // 1) 同桶混存封顶四车道 (budget=8_000) 与完整两车道 (4_000)，无论谁先入桶均优先给出 8_000 抵扣
+    for (const cancelledFirst of [true, false]) {
+      const credits: RemovedRoadTileCreditMap = new Map();
+      const budgetSeg: SyncRoadSegment = {
+        id: 1,
+        grade: 'four_lane',
+        elevated: false,
+        tiles: [tile],
+        length: 1,
+      };
+      const twoLaneSeg: SyncRoadSegment = {
+        id: 2,
+        grade: 'two_lane',
+        elevated: false,
+        tiles: [tile],
+        length: 1,
+      };
+      if (cancelledFirst) {
+        recordCancelledBuildRoadTileCredits(budgetSeg, 8_000, credits);
+        recordRemovedRoadTileCredits(twoLaneSeg, credits);
+      } else {
+        recordRemovedRoadTileCredits(twoLaneSeg, credits);
+        recordCancelledBuildRoadTileCredits(budgetSeg, 8_000, credits);
+      }
+      const res = verifySingleRoadUpsert({
+        road: { id: 10, grade: 'four_lane', elevated: false, tiles: [tile], length: 1 },
+        prev: undefined,
+        cityLevel: 8,
+        terrain,
+        occupancy: new MutableRoadOccupancy([]),
+        removedCredits: credits,
+        config: BALANCE_CONFIG_V1,
+      });
+      expect(res.accepted).toBe(true);
+      if (res.accepted) {
+        expect(res.costFloor).toBe(fourLane - 8_000);
+      }
+    }
+
+    // 2) 同桶混存共享预算四车道 (budget=12_000 覆盖 tile & tile2) 与完整四车道 (tile)：
+    //    先在 tile 上弹出无上限完整凭证，保留共享预算 12_000 供 tile2 使用，总造价差为 0
+    const tieCredits: RemovedRoadTileCreditMap = new Map();
+    recordCancelledBuildRoadTileCredits(
+      { id: 3, grade: 'four_lane', elevated: false, tiles: [tile, tile2], length: 2 },
+      fourLane,
+      tieCredits,
+    );
+    recordRemovedRoadTileCredits(
+      { id: 4, grade: 'four_lane', elevated: false, tiles: [tile], length: 1 },
+      tieCredits,
+    );
+    const resBoth = verifySingleRoadUpsert({
+      road: { id: 11, grade: 'four_lane', elevated: false, tiles: [tile, tile2], length: 2 },
+      prev: undefined,
+      cityLevel: 8,
+      terrain,
+      occupancy: new MutableRoadOccupancy([]),
+      removedCredits: tieCredits,
+      config: BALANCE_CONFIG_V1,
+    });
+    expect(resBoth.accepted).toBe(true);
+    if (resBoth.accepted) {
+      expect(resBoth.costFloor).toBe(0);
+    }
+
+    // 3) 预算耗尽后回退至剩余完整两车道凭证
+    const exhaustedCredits: RemovedRoadTileCreditMap = new Map();
+    recordCancelledBuildRoadTileCredits(
+      { id: 5, grade: 'four_lane', elevated: false, tiles: [tile, tile2], length: 2 },
+      fourLane,
+      exhaustedCredits,
+    );
+    recordRemovedRoadTileCredits(
+      { id: 6, grade: 'two_lane', elevated: false, tiles: [tile2], length: 1 },
+      exhaustedCredits,
+    );
+    const resFallback = verifySingleRoadUpsert({
+      road: { id: 12, grade: 'four_lane', elevated: false, tiles: [tile, tile2], length: 2 },
+      prev: undefined,
+      cityLevel: 8,
+      terrain,
+      occupancy: new MutableRoadOccupancy([]),
+      removedCredits: exhaustedCredits,
+      config: BALANCE_CONFIG_V1,
+    });
+    expect(resFallback.accepted).toBe(true);
+    if (resFallback.accepted) {
+      expect(resFallback.costFloor).toBe(fourLane - twoLane);
     }
   });
 });

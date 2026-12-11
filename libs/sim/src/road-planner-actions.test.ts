@@ -2232,4 +2232,198 @@ describe('road-planner & road-actions', () => {
       ]);
     }
   });
+
+  it('三段弯折地面高速中未命中的 45° 对角段（活跃或在建、2 格或 4 格穿越）跨两处升级格时保持完好', () => {
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const elevatedLoop = [
+      { x: 10, y: 10 },
+      { x: 12, y: 10 },
+      { x: 12, y: 13 },
+      { x: 11, y: 13 },
+      { x: 11, y: 11 },
+    ] as const;
+
+    const setupTwoTileDiag = (
+      state: ReturnType<typeof createCitySimState>,
+      caseTerrain: SimTerrainView,
+      keepDiagConstructing: boolean,
+    ) => {
+      const segDCommit = mustCommitRoad(
+        state,
+        caseTerrain,
+        {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 10, y: 10 },
+            { x: 11, y: 11 },
+          ],
+        },
+        310_000,
+      );
+      const segBCommit = mustCommitRoad(
+        state,
+        caseTerrain,
+        {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 11, y: 11 },
+            { x: 11, y: 13 },
+          ],
+        },
+        311_000,
+      );
+      const segBOrder = state.constructions.get(segBCommit.res.createdConstructionIds[0] ?? 0);
+      const nowMs = keepDiagConstructing && segBOrder ? segBOrder.finishAt + 1_000 : 1_000_000;
+      scheduler.tick(state, nowMs);
+      return {
+        segBId: segBCommit.roadId,
+        segDId: segDCommit.roadId,
+        segDOrderId: segDCommit.res.createdConstructionIds[0] ?? 0,
+        nowMs: nowMs + 1_000,
+      };
+    };
+
+    const setupFourTileDiag = (
+      state: ReturnType<typeof createCitySimState>,
+      caseTerrain: SimTerrainView,
+      keepDiagConstructing: boolean,
+    ) => {
+      const segBCommit = mustCommitRoad(
+        state,
+        caseTerrain,
+        {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 11, y: 11 },
+            { x: 11, y: 13 },
+          ],
+        },
+        310_000,
+      );
+      scheduler.tick(state, 650_000);
+      const segDCommit = mustCommitRoad(
+        state,
+        caseTerrain,
+        {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 9, y: 9 },
+            { x: 12, y: 12 },
+          ],
+        },
+        660_000,
+      );
+      if (!keepDiagConstructing) scheduler.tick(state, 1_000_000);
+      return {
+        segBId: segBCommit.roadId,
+        segDId: segDCommit.roadId,
+        segDOrderId: segDCommit.res.createdConstructionIds[0] ?? 0,
+        nowMs: keepDiagConstructing ? 665_000 : 1_010_000,
+      };
+    };
+
+    const assertLoopPreservesDiag = (args: {
+      state: ReturnType<typeof createCitySimState>;
+      caseTerrain: SimTerrainView;
+      segAId: number;
+      segBId: number;
+      segDId: number;
+      segDOrderId: number;
+      nowMs: number;
+      label: string;
+      expectedDiagTiles: readonly number[];
+      keepDiagConstructing: boolean;
+    }) => {
+      const { state, caseTerrain, segAId, segBId, segDId, segDOrderId, nowMs, label } = args;
+      const plan = previewRoadPlan(state, caseTerrain, {
+        grade: 'highway',
+        elevated: true,
+        waypoints: elevatedLoop,
+      });
+      expect(plan.valid, label).toBe(true);
+      expect(plan.errorCodes, label).not.toContain('ROAD_BUSY');
+      expect(plan.roadCost, label).toBe(3 * 50_000 + 6 * 85_000);
+      expect(plan.tiles[0]?.existingMatchedSegmentIds, label).toEqual([segAId]);
+      expect(plan.tiles[7]?.existingMatchedSegmentIds, label).toEqual([segBId]);
+      expect(plan.tiles[8]?.existingMatchedSegmentIds, label).toEqual([segBId]);
+
+      const committed = commitRoadPlan(state, caseTerrain, plan, nowMs);
+      if (!committed.ok) throw new Error(`${label} commit failed`);
+      expect(committed.syncDelta.roadsRemove, label).toEqual(
+        [segAId, segBId].sort((a, b) => a - b),
+      );
+
+      const segD = getRoadSegment(state, segDId);
+      expect(segD?.tiles, label).toEqual(args.expectedDiagTiles);
+      expect(segD?.status, label).toBe(args.keepDiagConstructing ? 'constructing' : 'active');
+      expect(state.constructions.has(segDOrderId), label).toBe(args.keepDiagConstructing);
+    };
+
+    const runScenario = (sc: {
+      label: string;
+      isTwoTile: boolean;
+      expectedDiagTiles: readonly number[];
+      keepDiagConstructing: boolean;
+    }) => {
+      const caseTerrain = createFlatTerrain();
+      if (sc.keepDiagConstructing && sc.isTwoTile) {
+        caseTerrain.surface[tileIndexOf(11, 11)] = TERRAIN_SURFACE.FOREST;
+      }
+      const state = createCitySimState({ level: 8, money: 50_000_000 });
+      const { roadId: segAId } = mustCommitRoad(
+        state,
+        caseTerrain,
+        {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 8, y: 10 },
+            { x: 10, y: 10 },
+          ],
+        },
+        1_000,
+      );
+      scheduler.tick(state, 300_000);
+      const setup = sc.isTwoTile
+        ? setupTwoTileDiag(state, caseTerrain, sc.keepDiagConstructing)
+        : setupFourTileDiag(state, caseTerrain, sc.keepDiagConstructing);
+      assertLoopPreservesDiag({ state, caseTerrain, segAId, ...setup, ...sc });
+    };
+
+    const twoTiles = [tileIndexOf(10, 10), tileIndexOf(11, 11)];
+    const fourTiles = [
+      tileIndexOf(9, 9),
+      tileIndexOf(10, 10),
+      tileIndexOf(11, 11),
+      tileIndexOf(12, 12),
+    ];
+    runScenario({
+      label: '2-tile-active',
+      isTwoTile: true,
+      expectedDiagTiles: twoTiles,
+      keepDiagConstructing: false,
+    });
+    runScenario({
+      label: '2-tile-constructing',
+      isTwoTile: true,
+      expectedDiagTiles: twoTiles,
+      keepDiagConstructing: true,
+    });
+    runScenario({
+      label: '4-tile-active',
+      isTwoTile: false,
+      expectedDiagTiles: fourTiles,
+      keepDiagConstructing: false,
+    });
+    runScenario({
+      label: '4-tile-constructing',
+      isTwoTile: false,
+      expectedDiagTiles: fourTiles,
+      keepDiagConstructing: true,
+    });
+  });
 });

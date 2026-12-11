@@ -69,7 +69,7 @@ import {
   recordRemovedRoadTileCredits,
   verifySingleRoadUpsert,
 } from './sync-road-verify';
-import type { RemovedRoadTileSpec } from './sync-road-verify';
+import type { RemovedRoadTileCreditMap } from './sync-road-verify';
 import { isRiverAt, isSlopeTile, isTerrainSurfaceForest, tileXOf, tileYOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
 import { createEmptyVerifiedState, VERIFIED_DATA_VERSION } from './verified-codec';
@@ -440,7 +440,7 @@ interface InfraApplyParams {
   preExistingCovered: ReadonlySet<number> | undefined;
   clearedForestSet: Set<number>;
   requiredForestOut: Set<number> | undefined;
-  initialRemovedRoadCredits: Map<number, RemovedRoadTileSpec>;
+  initialRemovedRoadCredits: RemovedRoadTileCreditMap;
   config: BalanceConfig;
 }
 
@@ -593,7 +593,7 @@ function processSingleRoadUpsert(
   params: InfraApplyParams,
   ctx: {
     occupancy: MutableRoadOccupancy | undefined;
-    removedCredits: Map<number, RemovedRoadTileSpec>;
+    removedCredits: RemovedRoadTileCreditMap;
     infraBuildCostById: Map<number, number>;
     roadUncoveredForestById: Map<number, number>;
   },
@@ -653,12 +653,15 @@ function applyRoadChanges(
   roadUncoveredForestById: Map<number, number>,
   clips: ClipCollector,
 ): { roadCostFloor: number; occupancy: MutableRoadOccupancy | undefined } {
-  const { roadsMap, constructionsMap, changes, terrain, config } = params;
-  const removedCredits = new Map<number, RemovedRoadTileSpec>(params.initialRemovedRoadCredits);
+  const { roadsMap, constructionsMap, changes, terrain } = params;
+  const removedCredits: RemovedRoadTileCreditMap = new Map();
+  for (const [key, specs] of params.initialRemovedRoadCredits) {
+    removedCredits.set(key, [...specs]);
+  }
   for (const id of changes.roadsRemove) {
     const removed = roadsMap.get(id);
     if (removed) {
-      recordRemovedRoadTileCredits(removed, removedCredits, config);
+      recordRemovedRoadTileCredits(removed, removedCredits);
       markRemovedRoadForestCleared(removed, terrain, params.clearedForestSet);
     }
     roadsMap.delete(id);
@@ -760,7 +763,7 @@ interface ConstructionsCancelContext {
   terrain: SimTerrainView | undefined;
   clearedForestSet: Set<number>;
   paidForestCredit: { value: number };
-  cancelledRoadCredits: Map<number, RemovedRoadTileSpec>;
+  cancelledRoadCredits: RemovedRoadTileCreditMap;
   config: BalanceConfig;
 }
 
@@ -2326,7 +2329,7 @@ function initEntityMapsAndCancel(
   validCancelRefund: number;
   clearedForestSet: Set<number>;
   paidForestCredit: { value: number };
-  cancelledRoadCredits: Map<number, RemovedRoadTileSpec>;
+  cancelledRoadCredits: RemovedRoadTileCreditMap;
 } {
   const { baseState, changes } = params;
   const objectsMap = indexById(baseState.objects);
@@ -2336,7 +2339,7 @@ function initEntityMapsAndCancel(
   const clearedForestSet = new Set<number>();
   addClearedForestRunsToSet(baseState.clearedForestRuns, clearedForestSet);
   const paidForestCredit = { value: Math.max(0, baseState.paidForestCredit) };
-  const cancelledRoadCredits = new Map<number, RemovedRoadTileSpec>();
+  const cancelledRoadCredits: RemovedRoadTileCreditMap = new Map();
   const cancelledIdSet = new Set<number>([
     ...changes.constructionsCancel.cancelledIds,
     ...changes.constructionsCancel.clientCancelledBorderConstructionIds,

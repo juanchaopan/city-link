@@ -45,13 +45,16 @@ interface TileLayerCounts {
 
 type TileDirCountsKey = 'normalDirCounts' | 'groundHighwayDirCounts' | 'elevatedHighwayDirCounts';
 
-/** 批次内被裁剪/移除旧路段在各格留下的历史规格凭证（单格仅允许抵扣一次，防重复抵扣）。 */
+/** 批次内被裁剪/移除旧路段在各格留下的历史规格凭证（每条旧段在单格仅允许抵扣一次，防重复抵扣）。 */
 export interface RemovedRoadTileSpec {
   readonly grade: RoadGrade;
   readonly elevated: boolean;
   /** 可选共享抵扣预算上限（用于取消含历史旧格抵扣的 build 道路纵深防御，确保总抵扣不超过未退还旧格价值）。 */
   readonly creditBudget?: { value: number };
 }
+
+/** 按同层道路格键分桶保存的历史规格凭证表（每移除/取消一条路段在对应格压入一条凭证）。 */
+export type RemovedRoadTileCreditMap = Map<number, RemovedRoadTileSpec[]>;
 
 function dirIndexBetween(fromTile: number, toTile: number): number {
   const dx = (toTile & 255) - (fromTile & 255);
@@ -259,24 +262,32 @@ export function roadLayerTileKey(grade: RoadGrade, elevated: boolean, tileIndex:
   return layer * MAP_TILE_COUNT + tileIndex;
 }
 
-/** 记录本批 `roadsRemove` 中原已核路段各格的历史规格，供局部换等级拆分旧段时单次抵扣。 */
+function pushRemovedTileCredit(
+  credits: RemovedRoadTileCreditMap,
+  key: number,
+  spec: RemovedRoadTileSpec,
+): void {
+  const bucket = credits.get(key);
+  if (bucket) {
+    bucket.push(spec);
+  } else {
+    credits.set(key, [spec]);
+  }
+}
+
+/** 记录本批 `roadsRemove` 中原已核路段各格的历史规格，供局部换等级拆分旧段时按段数逐次抵扣。 */
 export function recordRemovedRoadTileCredits(
   seg: SyncRoadSegment,
-  credits: Map<number, RemovedRoadTileSpec>,
-  config: BalanceConfig,
+  credits: RemovedRoadTileCreditMap,
 ): void {
-  const incomingCost = computeRoadTileUnitCost(seg.grade, seg.elevated, 'flat', config);
+  const seen = new Set<number>();
   for (const tile of seg.tiles) {
-    const key = roadLayerTileKey(seg.grade, seg.elevated, tile);
-    const existing = credits.get(key);
-    if (!existing || existing.creditBudget !== undefined) {
-      credits.set(key, { grade: seg.grade, elevated: seg.elevated });
-      continue;
-    }
-    const existingCost = computeRoadTileUnitCost(existing.grade, existing.elevated, 'flat', config);
-    if (incomingCost > existingCost) {
-      credits.set(key, { grade: seg.grade, elevated: seg.elevated });
-    }
+    if (seen.has(tile)) continue;
+    seen.add(tile);
+    pushRemovedTileCredit(credits, roadLayerTileKey(seg.grade, seg.elevated, tile), {
+      grade: seg.grade,
+      elevated: seg.elevated,
+    });
   }
 }
 
@@ -284,16 +295,30 @@ export function recordRemovedRoadTileCredits(
 export function recordCancelledBuildRoadTileCredits(
   seg: SyncRoadSegment,
   priorCreditAmount: number,
-  credits: Map<number, RemovedRoadTileSpec>,
+  credits: RemovedRoadTileCreditMap,
 ): void {
   if (priorCreditAmount <= 0 || seg.tiles.length === 0) return;
   const budget = { value: priorCreditAmount };
+  const seen = new Set<number>();
   for (const tile of seg.tiles) {
-    const key = roadLayerTileKey(seg.grade, seg.elevated, tile);
-    if (!credits.has(key)) {
-      credits.set(key, { grade: seg.grade, elevated: seg.elevated, creditBudget: budget });
-    }
+    if (seen.has(tile)) continue;
+    seen.add(tile);
+    pushRemovedTileCredit(credits, roadLayerTileKey(seg.grade, seg.elevated, tile), {
+      grade: seg.grade,
+      elevated: seg.elevated,
+      creditBudget: budget,
+    });
   }
+}
+
+function computeCandidateEffectiveCredit(
+  nextUnitCost: number,
+  rawOldUnitCost: number,
+  credit: RemovedRoadTileSpec,
+): number {
+  const effectiveOld = Math.min(nextUnitCost, rawOldUnitCost);
+  if (!credit.creditBudget) return effectiveOld;
+  return Math.min(effectiveOld, Math.max(0, credit.creditBudget.value));
 }
 
 function applyTileCreditBudget(
@@ -301,10 +326,10 @@ function applyTileCreditBudget(
   rawOldUnitCost: number,
   credit: RemovedRoadTileSpec,
 ): number {
-  const effectiveOld = Math.min(nextUnitCost, rawOldUnitCost);
-  if (!credit.creditBudget) return effectiveOld;
-  const applied = Math.min(effectiveOld, Math.max(0, credit.creditBudget.value));
-  credit.creditBudget.value -= applied;
+  const applied = computeCandidateEffectiveCredit(nextUnitCost, rawOldUnitCost, credit);
+  if (credit.creditBudget) {
+    credit.creditBudget.value -= applied;
+  }
   return applied;
 }
 
@@ -320,17 +345,71 @@ export function isRoadUpsertLevelAllowed(
   return cityLevel >= getRoadUnlockLevel(road.grade);
 }
 
-function consumeRemovedTileCredit(
-  grade: RoadGrade,
-  elevated: boolean,
-  tileIndex: number,
-  credits: Map<number, RemovedRoadTileSpec> | undefined,
-): RemovedRoadTileSpec | undefined {
+interface CreditCandidateRank {
+  readonly effectiveCredit: number;
+  readonly isUnlimited: boolean;
+  readonly rawOldUnitCost: number;
+  readonly remainingBudget: number;
+}
+
+function rankRemovedCreditCandidate(
+  spec: RemovedRoadTileSpec,
+  nextUnitCost: number,
+  computeOldUnitCost: (spec: RemovedRoadTileSpec) => number,
+): CreditCandidateRank {
+  const rawOldUnitCost = computeOldUnitCost(spec);
+  const effectiveCredit = computeCandidateEffectiveCredit(nextUnitCost, rawOldUnitCost, spec);
+  return {
+    effectiveCredit,
+    isUnlimited: spec.creditBudget === undefined,
+    rawOldUnitCost,
+    remainingBudget: spec.creditBudget ? Math.max(0, spec.creditBudget.value) : 0,
+  };
+}
+
+function isBetterRemovedCreditRank(cand: CreditCandidateRank, best: CreditCandidateRank): boolean {
+  if (cand.effectiveCredit !== best.effectiveCredit) {
+    return cand.effectiveCredit > best.effectiveCredit;
+  }
+  if (cand.isUnlimited !== best.isUnlimited) {
+    return cand.isUnlimited;
+  }
+  if (cand.rawOldUnitCost !== best.rawOldUnitCost) {
+    return cand.rawOldUnitCost > best.rawOldUnitCost;
+  }
+  return cand.remainingBudget > best.remainingBudget;
+}
+
+function consumeRemovedTileCredit(params: {
+  grade: RoadGrade;
+  elevated: boolean;
+  tileIndex: number;
+  nextUnitCost: number;
+  credits: RemovedRoadTileCreditMap | undefined;
+  computeOldUnitCost: (spec: RemovedRoadTileSpec) => number;
+}):
+  { readonly credit: RemovedRoadTileSpec; readonly removedRawStaticUnitCost: number } | undefined {
+  const { grade, elevated, tileIndex, nextUnitCost, credits, computeOldUnitCost } = params;
   if (!credits) return undefined;
   const key = roadLayerTileKey(grade, elevated, tileIndex);
-  const spec = credits.get(key);
-  if (spec) credits.delete(key);
-  return spec;
+  const bucket = credits.get(key);
+  if (!bucket || bucket.length === 0) return undefined;
+  const first = bucket[0];
+  if (!first) return undefined;
+  let bestIdx = 0;
+  let bestRank = rankRemovedCreditCandidate(first, nextUnitCost, computeOldUnitCost);
+  for (let i = 1; i < bucket.length; i++) {
+    const spec = bucket[i];
+    if (!spec) continue;
+    const rank = rankRemovedCreditCandidate(spec, nextUnitCost, computeOldUnitCost);
+    if (isBetterRemovedCreditRank(rank, bestRank)) {
+      bestIdx = i;
+      bestRank = rank;
+    }
+  }
+  const [picked] = bucket.splice(bestIdx, 1);
+  if (bucket.length === 0) credits.delete(key);
+  return picked ? { credit: picked, removedRawStaticUnitCost: bestRank.rawOldUnitCost } : undefined;
 }
 
 function resolveNewTilePriorCredit(params: {
@@ -345,7 +424,7 @@ function resolveNewTilePriorCredit(params: {
   }
   if (
     credit.creditBudget &&
-    Math.min(nextUnitCost, removedRawStaticUnitCost, Math.max(0, credit.creditBudget.value)) <=
+    computeCandidateEffectiveCredit(nextUnitCost, removedRawStaticUnitCost, credit) <=
       existingStaticUnitCost
   ) {
     return existingStaticUnitCost;
@@ -354,11 +433,42 @@ function resolveNewTilePriorCredit(params: {
   return Math.max(existingStaticUnitCost, removedOldUnit);
 }
 
+function computeFlatTilePriorCredit(params: {
+  road: SyncRoadSegment;
+  tileIdx: number;
+  nextUnit: number;
+  removedCredits: RemovedRoadTileCreditMap | undefined;
+  occupancy: MutableRoadOccupancy | undefined;
+  config: BalanceConfig;
+}): number {
+  const { road, tileIdx, nextUnit, removedCredits, occupancy, config } = params;
+  const tile = road.tiles[tileIdx] ?? 0;
+  const existingSpec = occupancy?.getMaxExistingSameLayerSpec(road, tileIdx, config);
+  const existingStaticUnitCost = existingSpec
+    ? computeRoadTileUnitCost(existingSpec.grade, existingSpec.elevated, 'flat', config)
+    : 0;
+  const consumed = consumeRemovedTileCredit({
+    grade: road.grade,
+    elevated: road.elevated,
+    tileIndex: tile,
+    nextUnitCost: nextUnit,
+    credits: removedCredits,
+    computeOldUnitCost: (spec) =>
+      computeRoadTileUnitCost(spec.grade, spec.elevated, 'flat', config),
+  });
+  return resolveNewTilePriorCredit({
+    nextUnitCost: nextUnit,
+    existingStaticUnitCost,
+    credit: consumed?.credit,
+    removedRawStaticUnitCost: consumed?.removedRawStaticUnitCost ?? 0,
+  });
+}
+
 function computeFlatRoadDeltaCost(params: {
   road: SyncRoadSegment;
   prev: SyncRoadSegment | undefined;
   nextLen: number;
-  removedCredits: Map<number, RemovedRoadTileSpec> | undefined;
+  removedCredits: RemovedRoadTileCreditMap | undefined;
   occupancy: MutableRoadOccupancy | undefined;
   config: BalanceConfig;
 }): number {
@@ -376,20 +486,13 @@ function computeFlatRoadDeltaCost(params: {
   }
   let sum = Math.max(0, nextLen - road.tiles.length) * nextUnit;
   for (let i = 0; i < road.tiles.length; i++) {
-    const tile = road.tiles[i] ?? 0;
-    const existingSpec = occupancy?.getMaxExistingSameLayerSpec(road, i, config);
-    const existingStaticUnitCost = existingSpec
-      ? computeRoadTileUnitCost(existingSpec.grade, existingSpec.elevated, 'flat', config)
-      : 0;
-    const credit = consumeRemovedTileCredit(road.grade, road.elevated, tile, removedCredits);
-    const removedRawStaticUnitCost = credit
-      ? computeRoadTileUnitCost(credit.grade, credit.elevated, 'flat', config)
-      : 0;
-    const priorCredit = resolveNewTilePriorCredit({
-      nextUnitCost: nextUnit,
-      existingStaticUnitCost,
-      credit,
-      removedRawStaticUnitCost,
+    const priorCredit = computeFlatTilePriorCredit({
+      road,
+      tileIdx: i,
+      nextUnit,
+      removedCredits,
+      occupancy,
+      config,
     });
     sum += Math.max(0, nextUnit - priorCredit);
   }
@@ -443,7 +546,7 @@ function computeNewTerrainTilePriorCredit(params: {
   ct: ClassifiedRoadTile;
   tileIdx: number;
   occupancy: MutableRoadOccupancy;
-  removedCredits: Map<number, RemovedRoadTileSpec> | undefined;
+  removedCredits: RemovedRoadTileCreditMap | undefined;
   terrain: SimTerrainView;
   config: BalanceConfig;
 }): number {
@@ -452,15 +555,19 @@ function computeNewTerrainTilePriorCredit(params: {
   const existingStaticUnitCost = existingSpec
     ? computeImmutableOldUnitCost(ct, existingSpec, terrain, config)
     : 0;
-  const credit = consumeRemovedTileCredit(road.grade, road.elevated, ct.tileIndex, removedCredits);
-  const removedRawStaticUnitCost = credit
-    ? computeImmutableOldUnitCost(ct, credit, terrain, config)
-    : 0;
+  const consumed = consumeRemovedTileCredit({
+    grade: road.grade,
+    elevated: road.elevated,
+    tileIndex: ct.tileIndex,
+    nextUnitCost: ct.unitCost,
+    credits: removedCredits,
+    computeOldUnitCost: (spec) => computeImmutableOldUnitCost(ct, spec, terrain, config),
+  });
   return resolveNewTilePriorCredit({
     nextUnitCost: ct.unitCost,
     existingStaticUnitCost,
-    credit,
-    removedRawStaticUnitCost,
+    credit: consumed?.credit,
+    removedRawStaticUnitCost: consumed?.removedRawStaticUnitCost ?? 0,
   });
 }
 
@@ -469,7 +576,7 @@ function computeTerrainTilesDeltaCost(params: {
   classifiedTiles: readonly ClassifiedRoadTile[];
   prev: SyncRoadSegment | undefined;
   occupancy: MutableRoadOccupancy;
-  removedCredits: Map<number, RemovedRoadTileSpec> | undefined;
+  removedCredits: RemovedRoadTileCreditMap | undefined;
   terrain: SimTerrainView;
   config: BalanceConfig;
 }): number {
@@ -550,7 +657,7 @@ function verifyFlatRoadUpsert(params: {
   prev: SyncRoadSegment | undefined;
   nextLen: number;
   occupancy: MutableRoadOccupancy | undefined;
-  removedCredits: Map<number, RemovedRoadTileSpec> | undefined;
+  removedCredits: RemovedRoadTileCreditMap | undefined;
   config: BalanceConfig;
 }): VerifyRoadUpsertResult {
   const { road, prev, nextLen, occupancy, removedCredits, config } = params;
@@ -580,7 +687,7 @@ export function verifySingleRoadUpsert(params: {
   cityLevel: number;
   terrain: SimTerrainView | undefined;
   occupancy: MutableRoadOccupancy | undefined;
-  removedCredits?: Map<number, RemovedRoadTileSpec>;
+  removedCredits?: RemovedRoadTileCreditMap;
   config: BalanceConfig;
 }): VerifyRoadUpsertResult {
   const { road, prev, cityLevel, terrain, occupancy, removedCredits, config } = params;

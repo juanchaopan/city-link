@@ -258,10 +258,11 @@ interface RoadCommitContext {
 }
 
 interface MatchedUpgradeContext {
+  readonly isHighway: boolean;
   readonly matchedGroundTiles: ReadonlySet<number>;
-  readonly matchedElevatedTiles: ReadonlySet<number>;
   readonly gradeChangedGroundTiles: ReadonlySet<number>;
-  readonly gradeChangedElevatedTiles: ReadonlySet<number>;
+  readonly matchedTilesBySegId: ReadonlyMap<number, ReadonlySet<number>>;
+  readonly gradeChangedTilesBySegId: ReadonlyMap<number, ReadonlySet<number>>;
 }
 
 interface OverlappedTilesByElevation {
@@ -269,24 +270,51 @@ interface OverlappedTilesByElevation {
   readonly elevated: ReadonlySet<number>;
 }
 
+function addTileToSegMap(map: Map<number, Set<number>>, segId: number, tileIndex: number): void {
+  let set = map.get(segId);
+  if (!set) {
+    set = new Set<number>();
+    map.set(segId, set);
+  }
+  set.add(tileIndex);
+}
+
+function recordHighwayMatchedTile(
+  tile: PlannedRoadTile,
+  isChanged: boolean,
+  matchedTilesBySegId: Map<number, Set<number>>,
+  gradeChangedTilesBySegId: Map<number, Set<number>>,
+): void {
+  if (tile.existingSegmentId === undefined) return;
+  const segIds = tile.existingMatchedSegmentIds ?? [tile.existingSegmentId];
+  for (const segId of segIds) {
+    addTileToSegMap(matchedTilesBySegId, segId, tile.tileIndex);
+    if (isChanged) addTileToSegMap(gradeChangedTilesBySegId, segId, tile.tileIndex);
+  }
+}
+
 function collectMatchedUpgradeContext(preview: RoadPlanPreview): MatchedUpgradeContext {
+  const isHighway = preview.grade === 'highway';
   const matchedGroundTiles = new Set<number>();
-  const matchedElevatedTiles = new Set<number>();
   const gradeChangedGroundTiles = new Set<number>();
-  const gradeChangedElevatedTiles = new Set<number>();
+  const matchedTilesBySegId = new Map<number, Set<number>>();
+  const gradeChangedTilesBySegId = new Map<number, Set<number>>();
   for (const tile of preview.tiles) {
     if (tile.existingSegmentId === undefined) continue;
-    const isElevated = Boolean(tile.existingElevated);
-    (isElevated ? matchedElevatedTiles : matchedGroundTiles).add(tile.tileIndex);
-    if (tile.action === 'upgrade' || tile.action === 'downgrade') {
-      (isElevated ? gradeChangedElevatedTiles : gradeChangedGroundTiles).add(tile.tileIndex);
+    const isChanged = tile.action === 'upgrade' || tile.action === 'downgrade';
+    if (isHighway) {
+      recordHighwayMatchedTile(tile, isChanged, matchedTilesBySegId, gradeChangedTilesBySegId);
+      continue;
     }
+    matchedGroundTiles.add(tile.tileIndex);
+    if (isChanged) gradeChangedGroundTiles.add(tile.tileIndex);
   }
   return {
+    isHighway,
     matchedGroundTiles,
-    matchedElevatedTiles,
     gradeChangedGroundTiles,
-    gradeChangedElevatedTiles,
+    matchedTilesBySegId,
+    gradeChangedTilesBySegId,
   };
 }
 
@@ -393,22 +421,15 @@ function extractUncoveredTileRuns(
   return runs;
 }
 
-function shouldSplitOverlappedSegment(
+function shouldSplitOverlappedNormalSegment(
   segTiles: Uint16Array,
-  segElevated: boolean,
   preview: RoadPlanPreview,
   upgradeCtx: MatchedUpgradeContext,
 ): boolean {
-  const matchedTiles = segElevated
-    ? upgradeCtx.matchedElevatedTiles
-    : upgradeCtx.matchedGroundTiles;
-  const gradeChangedTiles = segElevated
-    ? upgradeCtx.gradeChangedElevatedTiles
-    : upgradeCtx.gradeChangedGroundTiles;
   const { sharedCount, firstShared, hasChange } = summarizeSegmentTileOverlap(
     segTiles,
-    (tile) => matchedTiles.has(tile),
-    gradeChangedTiles,
+    (tile) => upgradeCtx.matchedGroundTiles.has(tile),
+    upgradeCtx.gradeChangedGroundTiles,
   );
   if (sharedCount === 0) return false;
   if (sharedCount >= 2 || segTiles.length === 1) return true;
@@ -418,9 +439,7 @@ function shouldSplitOverlappedSegment(
     isSegmentCollinearWithPlanAtTile(segTiles, preview.pathTiles, firstShared, (idx) => {
       const planned = preview.tiles[idx];
       return (
-        planned !== undefined &&
-        Boolean(planned.existingElevated) === segElevated &&
-        (planned.action === 'upgrade' || planned.action === 'downgrade')
+        planned !== undefined && (planned.action === 'upgrade' || planned.action === 'downgrade')
       );
     })
   );
@@ -435,23 +454,43 @@ function resolveRoadSegmentsByIds(state: CitySimState, ids: readonly number[]): 
   return result;
 }
 
+function collectHighwaySegmentsToSplit(
+  state: CitySimState,
+  upgradeCtx: MatchedUpgradeContext,
+): RoadSegmentView[] {
+  const ids: number[] = [];
+  for (const [segId, matchedTiles] of upgradeCtx.matchedTilesBySegId) {
+    const seg = getRoadSegment(state, segId);
+    if (!seg) continue;
+    const changed = upgradeCtx.gradeChangedTilesBySegId.get(segId);
+    if (
+      (changed !== undefined && changed.size > 0) ||
+      matchedTiles.size >= 2 ||
+      seg.tiles.length === 1
+    ) {
+      ids.push(segId);
+    }
+  }
+  ids.sort((a, b) => a - b);
+  return resolveRoadSegmentsByIds(state, ids);
+}
+
 function collectSegmentsToSplit(
   state: CitySimState,
   preview: RoadPlanPreview,
   upgradeCtx: MatchedUpgradeContext,
 ): RoadSegmentView[] {
-  if (upgradeCtx.matchedGroundTiles.size === 0 && upgradeCtx.matchedElevatedTiles.size === 0) {
+  if (upgradeCtx.isHighway) {
+    return collectHighwaySegmentsToSplit(state, upgradeCtx);
+  }
+  if (upgradeCtx.matchedGroundTiles.size === 0) {
     return [];
   }
-  const wantHighway = preview.grade === 'highway';
   const ids: number[] = [];
   const { roads } = state;
   for (let slot = 0; slot < roads.count; slot++) {
-    const isHw = (roads.grade[slot] ?? 0) === ROAD_GRADE_CODE.HIGHWAY;
-    if (isHw !== wantHighway) continue;
-    const segTiles = getRoadSegmentTiles(state, slot);
-    const segElevated = (roads.elevated[slot] ?? 0) !== 0;
-    if (shouldSplitOverlappedSegment(segTiles, segElevated, preview, upgradeCtx)) {
+    if ((roads.grade[slot] ?? 0) === ROAD_GRADE_CODE.HIGHWAY) continue;
+    if (shouldSplitOverlappedNormalSegment(getRoadSegmentTiles(state, slot), preview, upgradeCtx)) {
       ids.push(roads.id[slot] ?? 0);
     }
   }
@@ -464,17 +503,18 @@ function collectSegmentOverlapTiles(
   upgradeCtx: MatchedUpgradeContext,
   overlappedOut: Set<number>,
 ): Set<number> {
-  const matchedTiles = seg.elevated
-    ? upgradeCtx.matchedElevatedTiles
+  const matchedTiles = upgradeCtx.isHighway
+    ? upgradeCtx.matchedTilesBySegId.get(seg.id)
     : upgradeCtx.matchedGroundTiles;
-  const gradeChangedTiles = seg.elevated
-    ? upgradeCtx.gradeChangedElevatedTiles
+  const gradeChangedTiles = upgradeCtx.isHighway
+    ? upgradeCtx.gradeChangedTilesBySegId.get(seg.id)
     : upgradeCtx.gradeChangedGroundTiles;
   const segChangedTiles = new Set<number>();
+  if (!matchedTiles) return segChangedTiles;
   for (const tile of seg.tiles) {
     if (!matchedTiles.has(tile)) continue;
     overlappedOut.add(tile);
-    if (gradeChangedTiles.has(tile)) segChangedTiles.add(tile);
+    if (gradeChangedTiles?.has(tile)) segChangedTiles.add(tile);
   }
   return segChangedTiles;
 }
