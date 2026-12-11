@@ -24,6 +24,7 @@ import {
   isRoadGradeUnlocked,
   isSegmentCollinearWithPlanAtTile,
   resolveRoadTileTerrainKind,
+  summarizeSegmentTileOverlap,
 } from './road-geometry';
 import type {
   BridgeSpanInfo,
@@ -301,7 +302,7 @@ function isSegmentBusyForPlan(
 
 interface EvalAccum {
   tiles: PlannedRoadTile[];
-  sharedCountBySeg: Map<number, number>;
+  sharedTilesBySeg: Map<number, Set<number>>;
   roadCost: number;
   roadFullCost: number;
   dailyMaintenanceDelta: number;
@@ -311,20 +312,36 @@ interface EvalAccum {
   hasBusyRoad: boolean;
 }
 
+function recordSharedTileForSeg(
+  sharedTilesBySeg: Map<number, Set<number>>,
+  segId: number,
+  tileIndex: number,
+): number {
+  let tiles = sharedTilesBySeg.get(segId);
+  if (!tiles) {
+    tiles = new Set<number>();
+    sharedTilesBySeg.set(segId, tiles);
+  }
+  tiles.add(tileIndex);
+  return tiles.size;
+}
+
+interface PlannedTileEvalContext {
+  readonly state: CitySimState;
+  readonly planLength: number;
+  readonly grade: RoadGrade;
+  readonly elevated: boolean;
+  readonly newMaint: number;
+  readonly existingRoads: RoadOccupancyLookup;
+  readonly highwayContinuationMatches: ReadonlyMap<number, HighwayContinuationMatch>;
+  readonly terrain: SimTerrainView;
+  readonly clearedForestBits: Uint8Array;
+  readonly config: BalanceConfig;
+}
+
 function accumulatePlannedTile(
   tile: ClassifiedRoadTile,
-  ctx: {
-    state: CitySimState;
-    planLength: number;
-    grade: RoadGrade;
-    elevated: boolean;
-    newMaint: number;
-    existingRoads: RoadOccupancyLookup;
-    highwayContinuationMatches: ReadonlyMap<number, HighwayContinuationMatch>;
-    terrain: SimTerrainView;
-    clearedForestBits: Uint8Array;
-    config: BalanceConfig;
-  },
+  ctx: PlannedTileEvalContext,
   acc: EvalAccum,
 ): void {
   const info = ctx.existingRoads(tile.tileIndex);
@@ -354,8 +371,11 @@ function accumulatePlannedTile(
     needsForestClear,
     config: ctx.config,
   });
-  const nextShared = (acc.sharedCountBySeg.get(sameLayer.segmentId) ?? 0) + 1;
-  acc.sharedCountBySeg.set(sameLayer.segmentId, nextShared);
+  const nextShared = recordSharedTileForSeg(
+    acc.sharedTilesBySeg,
+    sameLayer.segmentId,
+    tile.tileIndex,
+  );
   if (
     isSegmentBusyForPlan(ctx.state, sameLayer.segmentId, nextShared, {
       planLength: ctx.planLength,
@@ -396,18 +416,14 @@ function isBusyNormalSegmentAffected(
   planTileSet: ReadonlySet<number>,
   gradeChangedTiles: ReadonlySet<number>,
 ): boolean {
-  let sharedCount = 0;
-  let lastSharedTile = -1;
-  let hasChange = false;
-  for (const tile of segTiles) {
-    if (!planTileSet.has(tile)) continue;
-    sharedCount += 1;
-    lastSharedTile = tile;
-    if (gradeChangedTiles.has(tile)) hasChange = true;
-  }
+  const { sharedCount, firstShared, hasChange } = summarizeSegmentTileOverlap(
+    segTiles,
+    (tile) => planTileSet.has(tile),
+    gradeChangedTiles,
+  );
   if (!hasChange || sharedCount === 0) return false;
-  if (sharedCount >= 2 || sharedCount === segTiles.length || planTiles.length === 1) return true;
-  return isSegmentCollinearWithPlanAtTile(segTiles, planTiles, lastSharedTile);
+  if (sharedCount >= 2 || segTiles.length === 1 || planTiles.length === 1) return true;
+  return isSegmentCollinearWithPlanAtTile(segTiles, planTiles, firstShared);
 }
 
 function hasBusyAffectedNormalSegment(
@@ -446,7 +462,7 @@ function evaluatePlannedRoadTiles(ctx: {
   const newMaint = getRoadCostConfig(ctx.grade, ctx.elevated, ctx.config).dailyMaintenance;
   const acc: EvalAccum = {
     tiles: [],
-    sharedCountBySeg: new Map<number, number>(),
+    sharedTilesBySeg: new Map<number, Set<number>>(),
     roadCost: 0,
     roadFullCost: 0,
     dailyMaintenanceDelta: 0,

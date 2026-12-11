@@ -7449,4 +7449,160 @@ describe('道路地形与等级解锁校验（#30）', () => {
       waypoints: reverseSquare,
     });
   });
+
+  it('闭合既有普通路与闭合既有地面高速在起终点相交或换级时与服务端校验完全对齐（adjustDelta === 0）', () => {
+    const terrain = createFlatTestTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const closedLoop = [
+      { x: 10, y: 10 },
+      { x: 12, y: 10 },
+      { x: 12, y: 12 },
+      { x: 10, y: 12 },
+      { x: 10, y: 10 },
+    ] as const;
+
+    const runClosedExistingScenario = (params: {
+      label: string;
+      level: number;
+      initialMoney: number;
+      baseGrade: 'two_lane' | 'highway';
+      buildTickMs: number;
+      crossInput: Parameters<typeof previewRoadPlan>[2];
+      expectClosedSplit: boolean;
+      expectedRoadCost: number;
+      expectedInterchangeCount?: number;
+      expectedCreatedRoadTileCount?: number;
+    }) => {
+      const sim = createCitySimState({ level: params.level, money: params.initialMoney });
+      const harness = createSimSyncServerHarness({
+        level: params.level,
+        initialMoney: params.initialMoney,
+        terrain,
+      });
+      let now = BASE_TIME + 1_000;
+
+      const commitSync = (input: Parameters<typeof previewRoadPlan>[2], stepLabel: string) => {
+        const plan = previewRoadPlan(sim, terrain, input);
+        expect(plan.valid, `${stepLabel}-valid`).toBe(true);
+        const committed = commitRoadPlan(sim, terrain, plan, now);
+        if (!committed.ok) throw new Error(`${stepLabel} failed: ${committed.errorCode}`);
+        const syncRes = harness.push(committed.syncDelta, now);
+        expect(syncRes.adjustDelta, `${stepLabel}-adjustDelta`).toBe(0);
+        expect(syncRes.audit.clipped, `${stepLabel}-clipped`).toBe(false);
+        return { plan, committed };
+      };
+
+      const { committed: closedCommit } = commitSync(
+        { grade: params.baseGrade, elevated: false, waypoints: closedLoop },
+        `${params.label}-closed`,
+      );
+      const closedId = closedCommit.createdRoadIds[0] ?? 0;
+      now += params.buildTickMs;
+      scheduler.tick(sim, now);
+
+      now += 2_000;
+      const { plan: crossPlan, committed: crossCommit } = commitSync(
+        params.crossInput,
+        `${params.label}-cross`,
+      );
+      expect(crossPlan.roadCost, `${params.label}-roadCost`).toBe(params.expectedRoadCost);
+      if (params.expectedInterchangeCount !== undefined) {
+        expect(crossPlan.interchanges).toHaveLength(params.expectedInterchangeCount);
+      }
+      if (params.expectClosedSplit) {
+        expect(crossCommit.syncDelta.roadsRemove).toEqual([closedId]);
+      } else {
+        expect(crossCommit.syncDelta.roadsRemove).toEqual([]);
+        expect(getRoadSegment(sim, closedId)?.tiles).toHaveLength(9);
+      }
+      if (params.expectedCreatedRoadTileCount !== undefined) {
+        expect(crossCommit.createdRoadIds).toHaveLength(1);
+        expect(getRoadSegment(sim, crossCommit.createdRoadIds[0] ?? 0)?.tiles).toHaveLength(
+          params.expectedCreatedRoadTileCount,
+        );
+      }
+      expect(harness.getState().serverMoney).toBe(sim.money);
+    };
+
+    // 1) 闭合两车道普通路被同级斜路在 (10,10) 单格交叉：斜路完整 3 格、闭合段不拆段
+    runClosedExistingScenario({
+      label: 'closed-norm-diag',
+      level: 4,
+      initialMoney: 1_000_000,
+      baseGrade: 'two_lane',
+      buildTickMs: 25_000,
+      crossInput: {
+        grade: 'two_lane',
+        waypoints: [
+          { x: 9, y: 9 },
+          { x: 11, y: 11 },
+        ],
+      },
+      expectClosedSplit: false,
+      expectedRoadCost: 2 * 4_000,
+      expectedCreatedRoadTileCount: 3,
+    });
+
+    // 2) 闭合两车道普通路被非共线四车道拐角在 (10,10) 单格交叉：闭合段不拆段
+    runClosedExistingScenario({
+      label: 'closed-norm-noncollinear-4lane',
+      level: 4,
+      initialMoney: 1_000_000,
+      baseGrade: 'two_lane',
+      buildTickMs: 25_000,
+      crossInput: {
+        grade: 'four_lane',
+        waypoints: [
+          { x: 9, y: 10 },
+          { x: 10, y: 10 },
+          { x: 10, y: 9 },
+        ],
+      },
+      expectClosedSplit: false,
+      expectedRoadCost: 2 * 10_000 + 6_000,
+      expectedCreatedRoadTileCount: 3,
+    });
+
+    // 3) 闭合地面高速被非共线高架拐角穿过 (10,10)：全价 3×85,000 + 立交、不拆段
+    runClosedExistingScenario({
+      label: 'closed-hw-noncollinear-corner',
+      level: 8,
+      initialMoney: 50_000_000,
+      baseGrade: 'highway',
+      buildTickMs: 300_000,
+      crossInput: {
+        grade: 'highway',
+        elevated: true,
+        waypoints: [
+          { x: 9, y: 10 },
+          { x: 10, y: 10 },
+          { x: 10, y: 9 },
+        ],
+      },
+      expectClosedSplit: false,
+      expectedRoadCost: 3 * 85_000,
+      expectedInterchangeCount: 1,
+      expectedCreatedRoadTileCount: 3,
+    });
+
+    // 4) 闭合地面高速被水平共线高架穿过 (10,10)->(11,10)：命中跨高程换级并裁剪闭合段
+    runClosedExistingScenario({
+      label: 'closed-hw-collinear-horiz',
+      level: 8,
+      initialMoney: 50_000_000,
+      baseGrade: 'highway',
+      buildTickMs: 300_000,
+      crossInput: {
+        grade: 'highway',
+        elevated: true,
+        waypoints: [
+          { x: 9, y: 10 },
+          { x: 11, y: 10 },
+        ],
+      },
+      expectClosedSplit: true,
+      expectedRoadCost: 85_000 + 2 * 50_000,
+      expectedInterchangeCount: 0,
+    });
+  });
 });

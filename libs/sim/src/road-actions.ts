@@ -23,6 +23,7 @@ import {
   encodeRoadLevelCode,
   isRoadGradeUnlocked,
   isSegmentCollinearWithPlanAtTile,
+  summarizeSegmentTileOverlap,
 } from './road-geometry';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import type {
@@ -376,24 +377,6 @@ function extractUncoveredTileRuns(
   return runs;
 }
 
-function countMatchedSegmentTiles(
-  segTiles: Uint16Array,
-  segElevated: boolean,
-  matchedElevatedByTile: ReadonlyMap<number, boolean>,
-  gradeChangedTiles: ReadonlySet<number>,
-): { sharedCount: number; lastShared: number; hasChange: boolean } {
-  let sharedCount = 0;
-  let lastShared = -1;
-  let hasChange = false;
-  for (const tile of segTiles) {
-    if (matchedElevatedByTile.get(tile) !== segElevated) continue;
-    sharedCount += 1;
-    lastShared = tile;
-    if (gradeChangedTiles.has(tile)) hasChange = true;
-  }
-  return { sharedCount, lastShared, hasChange };
-}
-
 function shouldSplitOverlappedSegment(
   segTiles: Uint16Array,
   segElevated: boolean,
@@ -401,18 +384,17 @@ function shouldSplitOverlappedSegment(
   matchedElevatedByTile: ReadonlyMap<number, boolean>,
   gradeChangedTiles: ReadonlySet<number>,
 ): boolean {
-  const { sharedCount, lastShared, hasChange } = countMatchedSegmentTiles(
+  const { sharedCount, firstShared, hasChange } = summarizeSegmentTileOverlap(
     segTiles,
-    segElevated,
-    matchedElevatedByTile,
+    (tile) => matchedElevatedByTile.get(tile) === segElevated,
     gradeChangedTiles,
   );
   if (sharedCount === 0) return false;
-  if (sharedCount >= 2 || sharedCount === segTiles.length) return true;
+  if (sharedCount >= 2 || segTiles.length === 1) return true;
   if (!hasChange) return false;
   return (
     preview.pathTiles.length === 1 ||
-    isSegmentCollinearWithPlanAtTile(segTiles, preview.pathTiles, lastShared)
+    isSegmentCollinearWithPlanAtTile(segTiles, preview.pathTiles, firstShared)
   );
 }
 

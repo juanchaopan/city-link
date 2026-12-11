@@ -8,9 +8,10 @@ import {
   toggleIntersectionKind,
   undoLastAction,
 } from './road-actions';
-import { snapToEightDirections } from './road-geometry';
+import { buildSnappedPolyline, snapToEightDirections } from './road-geometry';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import { previewClearForest, previewDemolish, previewRoadPlan } from './road-planner';
+import { collectHighwayContinuationMatches } from './road-templates';
 import { SimScheduler } from './scheduler';
 import {
   addRoadSegment,
@@ -1595,5 +1596,379 @@ describe('road-planner & road-actions', () => {
       (r) => r.grade === 'highway' && !r.elevated && r.tiles.includes(tileIndexOf(10, 10)),
     );
     expect(groundAt10).toHaveLength(0);
+  });
+
+  it('闭合既有普通路在起终点单格交叉时按去重格数判定：同级斜路保持完整、非共线升级不拆段且不误报忙碌', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const closedSquare = [
+      { x: 10, y: 10 },
+      { x: 12, y: 10 },
+      { x: 12, y: 12 },
+      { x: 10, y: 12 },
+      { x: 10, y: 10 },
+    ] as const;
+
+    // 1) 同级两车道斜路在 (10,10) 单格交叉闭合段：斜路保持完整 3 格，闭合段不拆段
+    const stateDiag = createCitySimState({ level: 4, money: 1_000_000 });
+    const { roadId: closedDiagId } = mustCommitRoad(
+      stateDiag,
+      terrain,
+      { grade: 'two_lane', waypoints: closedSquare },
+      1_000,
+    );
+    scheduler.tick(stateDiag, 25_000);
+
+    const { res: diagCommit, roadId: diagId } = mustCommitRoad(
+      stateDiag,
+      terrain,
+      {
+        grade: 'two_lane',
+        waypoints: [
+          { x: 9, y: 9 },
+          { x: 11, y: 11 },
+        ],
+      },
+      30_000,
+    );
+    expect(diagCommit.syncDelta.roadsRemove).toEqual([]);
+    expect(diagCommit.createdRoadIds).toHaveLength(1);
+    expect(getRoadSegment(stateDiag, diagId)?.tiles).toEqual([
+      tileIndexOf(9, 9),
+      tileIndexOf(10, 10),
+      tileIndexOf(11, 11),
+    ]);
+    expect(getRoadSegment(stateDiag, closedDiagId)?.tiles).toHaveLength(9);
+
+    // 2) 非共线四车道拐角在 (10,10) 单格交叉闭合段：闭合段不拆段
+    const stateCorner = createCitySimState({ level: 4, money: 1_000_000 });
+    const { roadId: closedCornerId } = mustCommitRoad(
+      stateCorner,
+      terrain,
+      { grade: 'two_lane', waypoints: closedSquare },
+      1_000,
+    );
+    scheduler.tick(stateCorner, 25_000);
+
+    const { res: cornerCommit } = mustCommitRoad(
+      stateCorner,
+      terrain,
+      {
+        grade: 'four_lane',
+        waypoints: [
+          { x: 9, y: 10 },
+          { x: 10, y: 10 },
+          { x: 10, y: 9 },
+        ],
+      },
+      30_000,
+    );
+    expect(cornerCommit.syncDelta.roadsRemove).toEqual([]);
+    expect(getRoadSegment(stateCorner, closedCornerId)?.tiles).toHaveLength(9);
+
+    // 3) 闭合段拆除中且另有活跃两车道覆盖 (10,10) 时，非共线四车道不误报 ROAD_BUSY，水平共线四车道准确拦截
+    const stateBusy = createCitySimState({ level: 4, money: 1_000_000 });
+    const { roadId: busyClosedId } = mustCommitRoad(
+      stateBusy,
+      terrain,
+      { grade: 'two_lane', waypoints: closedSquare },
+      1_000,
+    );
+    scheduler.tick(stateBusy, 25_000);
+    mustCommitRoad(
+      stateBusy,
+      terrain,
+      {
+        grade: 'two_lane',
+        waypoints: [
+          { x: 9, y: 10 },
+          { x: 10, y: 10 },
+          { x: 10, y: 9 },
+        ],
+      },
+      30_000,
+    );
+    scheduler.tick(stateBusy, 60_000);
+    const demoClosed = commitDemolish(
+      stateBusy,
+      previewDemolish(stateBusy, { roadSegmentIds: [busyClosedId] }),
+      65_000,
+    );
+    expect(demoClosed.ok).toBe(true);
+
+    const nonCollinearPlan = previewRoadPlan(stateBusy, terrain, {
+      grade: 'four_lane',
+      waypoints: [
+        { x: 9, y: 10 },
+        { x: 10, y: 10 },
+        { x: 10, y: 9 },
+      ],
+    });
+    expect(nonCollinearPlan.valid).toBe(true);
+    expect(nonCollinearPlan.errorCodes).not.toContain('ROAD_BUSY');
+
+    const collinearPlan = previewRoadPlan(stateBusy, terrain, {
+      grade: 'four_lane',
+      waypoints: [
+        { x: 9, y: 10 },
+        { x: 10, y: 10 },
+        { x: 11, y: 10 },
+      ],
+    });
+    expect(collinearPlan.valid).toBe(false);
+    expect(collinearPlan.errorCodes).toContain('ROAD_BUSY');
+
+    // 4) 闭合规划路径仅在起终点单格与忙碌普通路同级相交时不误报 ROAD_BUSY
+    const stateTouch = createCitySimState({ level: 4, money: 1_000_000 });
+    const { roadId: busyLineId } = mustCommitRoad(
+      stateTouch,
+      terrain,
+      {
+        grade: 'two_lane',
+        waypoints: [
+          { x: 8, y: 10 },
+          { x: 10, y: 10 },
+        ],
+      },
+      1_000,
+    );
+    scheduler.tick(stateTouch, 25_000);
+    const demoLine = commitDemolish(
+      stateTouch,
+      previewDemolish(stateTouch, { roadSegmentIds: [busyLineId] }),
+      30_000,
+    );
+    expect(demoLine.ok).toBe(true);
+    const closedSameGrade = previewRoadPlan(stateTouch, terrain, {
+      grade: 'two_lane',
+      waypoints: closedSquare,
+    });
+    expect(closedSameGrade.valid).toBe(true);
+    expect(closedSameGrade.errorCodes).not.toContain('ROAD_BUSY');
+  });
+
+  it('闭合既有地面高速按访问方向独立判定跨高程共线换级，且单格升级区分单闭合段与双段交叉歧义', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const closedSquare = [
+      { x: 10, y: 10 },
+      { x: 12, y: 10 },
+      { x: 12, y: 12 },
+      { x: 10, y: 12 },
+      { x: 10, y: 10 },
+    ] as const;
+
+    const setupClosedGroundHw = () => {
+      const state = createCitySimState({ level: 8, money: 50_000_000 });
+      const { roadId: closedHwId } = mustCommitRoad(
+        state,
+        terrain,
+        { grade: 'highway', elevated: false, waypoints: closedSquare },
+        1_000,
+      );
+      scheduler.tick(state, 300_000);
+      return { state, closedHwId };
+    };
+
+    // 1) 非共线高架拐角穿过 (10,10)：按全价 3×85,000 + 立交，不拆闭合地面高速
+    const cornerCase = setupClosedGroundHw();
+    const cornerPlan = previewRoadPlan(cornerCase.state, terrain, {
+      grade: 'highway',
+      elevated: true,
+      waypoints: [
+        { x: 9, y: 10 },
+        { x: 10, y: 10 },
+        { x: 10, y: 9 },
+      ],
+    });
+    expect(cornerPlan.valid).toBe(true);
+    expect(cornerPlan.roadCost).toBe(3 * 85_000);
+    expect(cornerPlan.tiles.every((t) => t.action === 'new')).toBe(true);
+    expect(cornerPlan.interchanges).toHaveLength(1);
+    expect(cornerPlan.interchanges[0]?.centerTile).toBe(tileIndexOf(10, 10));
+    const cornerCommit = commitRoadPlan(cornerCase.state, terrain, cornerPlan, 310_000);
+    expect(cornerCommit.ok).toBe(true);
+    if (!cornerCommit.ok) return;
+    expect(cornerCommit.syncDelta.roadsRemove).toEqual([]);
+    expect(getRoadSegment(cornerCase.state, cornerCase.closedHwId)?.tiles).toHaveLength(9);
+
+    // 2) 水平共线高架高速穿过 (10,10)->(11,10)：命中跨高程共线换级并裁剪闭合地面高速
+    const horizCase = setupClosedGroundHw();
+    const horizPlan = previewRoadPlan(horizCase.state, terrain, {
+      grade: 'highway',
+      elevated: true,
+      waypoints: [
+        { x: 9, y: 10 },
+        { x: 11, y: 10 },
+      ],
+    });
+    expect(horizPlan.valid).toBe(true);
+    expect(horizPlan.roadCost).toBe(85_000 + 2 * 50_000);
+    expect(horizPlan.interchanges).toHaveLength(0);
+    const horizCommit = commitRoadPlan(horizCase.state, terrain, horizPlan, 310_000);
+    expect(horizCommit.ok).toBe(true);
+    if (!horizCommit.ok) return;
+    expect(horizCommit.syncDelta.roadsRemove).toEqual([horizCase.closedHwId]);
+    const trimmedGround = listRoadSegments(horizCase.state).find(
+      (r) =>
+        getRoadSegment(horizCase.state, r.id)?.status === 'active' &&
+        r.grade === 'highway' &&
+        !r.elevated,
+    );
+    expect(trimmedGround?.tiles).toHaveLength(6);
+
+    // 3) 单格高架升级单条闭合高速不误判歧义；两条不同地面高速交点仍拒绝单格跨高程歧义升级
+    const singleClosed = setupClosedGroundHw();
+    const singleTileClosed = previewRoadPlan(singleClosed.state, terrain, {
+      grade: 'highway',
+      elevated: true,
+      waypoints: [{ x: 10, y: 10 }],
+    });
+    expect(singleTileClosed.valid).toBe(true);
+    expect(singleTileClosed.roadCost).toBe(50_000);
+    expect(singleTileClosed.tiles[0]?.action).toBe('upgrade');
+    expect(singleTileClosed.interchanges).toHaveLength(0);
+
+    const dualCross = createCitySimState({ level: 8, money: 50_000_000 });
+    mustCommitRoad(
+      dualCross,
+      terrain,
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 8, y: 10 },
+          { x: 12, y: 10 },
+        ],
+      },
+      1_000,
+    );
+    scheduler.tick(dualCross, 300_000);
+    mustCommitRoad(
+      dualCross,
+      terrain,
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 10, y: 8 },
+          { x: 10, y: 12 },
+        ],
+      },
+      310_000,
+    );
+    scheduler.tick(dualCross, 3_000_000);
+    const ambiguousSingle = previewRoadPlan(dualCross, terrain, {
+      grade: 'highway',
+      elevated: true,
+      waypoints: [{ x: 10, y: 10 }],
+    });
+    expect(ambiguousSingle.tiles[0]?.action).toBe('new');
+    expect(ambiguousSingle.roadCost).toBe(85_000);
+  });
+
+  it('正交双地面高速一忙一闲共享端点时，闭合高架折线正逆向均拦截 ROAD_BUSY 且同高程优先一致', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const forwardSquare = [
+      { x: 10, y: 10 },
+      { x: 12, y: 10 },
+      { x: 12, y: 12 },
+      { x: 10, y: 12 },
+      { x: 10, y: 10 },
+    ] as const;
+    const reverseSquare = [
+      { x: 10, y: 10 },
+      { x: 10, y: 12 },
+      { x: 12, y: 12 },
+      { x: 12, y: 10 },
+      { x: 10, y: 10 },
+    ] as const;
+
+    for (const busyTarget of ['segA', 'segC'] as const) {
+      const state = createCitySimState({ level: 8, money: 50_000_000 });
+      const { roadId: segAId } = mustCommitRoad(
+        state,
+        terrain,
+        {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 8, y: 10 },
+            { x: 10, y: 10 },
+          ],
+        },
+        1_000,
+      );
+      scheduler.tick(state, 300_000);
+      const { roadId: segCId } = mustCommitRoad(
+        state,
+        terrain,
+        {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 10, y: 8 },
+            { x: 10, y: 10 },
+          ],
+        },
+        310_000,
+      );
+      scheduler.tick(state, 650_000);
+
+      const busyId = busyTarget === 'segA' ? segAId : segCId;
+      const demo = commitDemolish(
+        state,
+        previewDemolish(state, { roadSegmentIds: [busyId] }),
+        660_000,
+      );
+      expect(demo.ok).toBe(true);
+
+      for (const waypoints of [forwardSquare, reverseSquare]) {
+        const plan = previewRoadPlan(state, terrain, {
+          grade: 'highway',
+          elevated: true,
+          waypoints,
+        });
+        expect(plan.valid).toBe(false);
+        expect(plan.errorCodes).toContain('ROAD_BUSY');
+        const commitRes = commitRoadPlan(state, terrain, plan, 665_000);
+        expect(commitRes.ok).toBe(false);
+        expect(getRoadSegment(state, busyId)?.status).toBe('demolishing');
+        expect(getRoadSegment(state, busyId)?.tiles).toHaveLength(3);
+      }
+    }
+
+    // 同格一次命中同高程、一次命中跨高程时，正逆向遍历均固定优先保留同高程匹配
+    const mixedState = createCitySimState({ level: 8, money: 50_000_000 });
+    const groundId = addRoadSegment(mixedState, {
+      grade: 'highway',
+      elevated: false,
+      tiles: [tileIndexOf(8, 10), tileIndexOf(9, 10), tileIndexOf(10, 10)],
+      status: 'active',
+    });
+    const elevId = addRoadSegment(mixedState, {
+      grade: 'highway',
+      elevated: true,
+      tiles: [
+        tileIndexOf(10, 8),
+        tileIndexOf(10, 9),
+        tileIndexOf(10, 10),
+        tileIndexOf(10, 11),
+        tileIndexOf(10, 12),
+      ],
+      status: 'active',
+    });
+    expect(groundId).toBeGreaterThan(0);
+    const fwdTiles = buildSnappedPolyline(forwardSquare, SIM_MAP_SIZE).tiles;
+    const revTiles = buildSnappedPolyline(reverseSquare, SIM_MAP_SIZE).tiles;
+    const fwdMatch = collectHighwayContinuationMatches(mixedState, fwdTiles, true).get(
+      tileIndexOf(10, 10),
+    );
+    const revMatch = collectHighwayContinuationMatches(mixedState, revTiles, true).get(
+      tileIndexOf(10, 10),
+    );
+    expect(fwdMatch).toMatchObject({ elevated: true, segmentId: elevId });
+    expect(revMatch).toMatchObject({ elevated: true, segmentId: elevId });
   });
 });

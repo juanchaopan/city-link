@@ -427,6 +427,28 @@ function matchesPlanTileCollinearWithDirMask(
   return false;
 }
 
+/** 统计既有路段与规划命中格集合之间的去重共享格数、首个共享格与是否包含换级格。 */
+export function summarizeSegmentTileOverlap(
+  segTiles: Iterable<number>,
+  isTileMatched: (tile: number) => boolean,
+  gradeChangedTiles: ReadonlySet<number>,
+): { readonly sharedCount: number; readonly firstShared: number; readonly hasChange: boolean } {
+  let sharedCount = 0;
+  let firstShared = -1;
+  let hasChange = false;
+  for (const tile of segTiles) {
+    if (!isTileMatched(tile)) continue;
+    if (gradeChangedTiles.has(tile)) hasChange = true;
+    if (firstShared === -1) {
+      firstShared = tile;
+      sharedCount = 1;
+    } else if (tile !== firstShared) {
+      sharedCount = 2;
+    }
+  }
+  return { sharedCount, firstShared, hasChange };
+}
+
 /**
  * 判断既有路段在 `sharedTile` 处是否与规划路径共线：
  * 逐一比对既有路段与规划路径每次访问 `sharedTile` 时的局部邻接方向，避免闭合/回访折线混并首尾方向或漏判。
