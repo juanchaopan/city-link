@@ -26,6 +26,7 @@ import {
   MutableRoadOccupancy,
   recordCancelledBuildRoadTileCredits,
   recordRemovedRoadTileCredits,
+  roadLayerTileKey,
   verifySingleRoadUpsert,
 } from './sync-road-verify';
 import type { RemovedRoadTileCreditMap } from './sync-road-verify';
@@ -8415,7 +8416,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     const tile = tileIndexOf(20, 20);
     const tile2 = tileIndexOf(21, 20);
     const twoLane = BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.buildCost; // 4_000
-    const fourLane = BALANCE_CONFIG_V1.money.transportInfra.fourLaneRoad.buildCost; // 12_000
+    const fourLane = BALANCE_CONFIG_V1.money.transportInfra.fourLaneRoad.buildCost; // 10_000
 
     // 1) 同桶混存封顶四车道 (budget=8_000) 与完整两车道 (4_000)，无论谁先入桶均优先给出 8_000 抵扣
     for (const cancelledFirst of [true, false]) {
@@ -8456,8 +8457,8 @@ describe('道路地形与等级解锁校验（#30）', () => {
       }
     }
 
-    // 2) 同桶混存共享预算四车道 (budget=12_000 覆盖 tile & tile2) 与完整四车道 (tile)：
-    //    先在 tile 上弹出无上限完整凭证，保留共享预算 12_000 供 tile2 使用，总造价差为 0
+    // 2) 同桶混存共享预算四车道 (budget=10_000 覆盖 tile & tile2) 与完整四车道 (tile)：
+    //    先在 tile 上弹出无上限完整凭证，保留共享预算 10_000 供 tile2 使用，总造价差为 0
     const tieCredits: RemovedRoadTileCreditMap = new Map();
     recordCancelledBuildRoadTileCredits(
       { id: 3, grade: 'four_lane', elevated: false, tiles: [tile, tile2], length: 2 },
@@ -8505,6 +8506,214 @@ describe('道路地形与等级解锁校验（#30）', () => {
     expect(resFallback.accepted).toBe(true);
     if (resFallback.accepted) {
       expect(resFallback.costFloor).toBe(fourLane - twoLane);
+    }
+  });
+
+  it('离线合批续接水平地面高速并局部升级交叉垂直高速中段时，交点凭证不被空耗且同步零纠偏', () => {
+    const terrain = createFlatTestTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const sim = createCitySimState({ level: 8, money: 50_000_000 });
+    const harness = createSimSyncServerHarness({ level: 8, initialMoney: 50_000_000, terrain });
+    let now = BASE_TIME + 1_000;
+
+    // 1) 建立既有水平地面高速 segH = [(8,10),(9,10),(10,10)] 与垂直地面高速 segV = [(10,8)..(10,12)]
+    const segHCommit = commitRoadPlan(
+      sim,
+      terrain,
+      previewRoadPlan(sim, terrain, {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 8, y: 10 },
+          { x: 10, y: 10 },
+        ],
+      }),
+      now,
+    );
+    if (!segHCommit.ok) throw new Error('segH commit failed');
+    expect(harness.push(segHCommit.syncDelta, now).adjustDelta).toBe(0);
+    now += 300_000;
+    scheduler.tick(sim, now);
+
+    now += 2_000;
+    const segVCommit = commitRoadPlan(
+      sim,
+      terrain,
+      previewRoadPlan(sim, terrain, {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 10, y: 8 },
+          { x: 10, y: 12 },
+        ],
+      }),
+      now,
+    );
+    if (!segVCommit.ok) throw new Error('segV commit failed');
+    const segVId = segVCommit.createdRoadIds[0] ?? 0;
+    expect(harness.push(segVCommit.syncDelta, now).adjustDelta).toBe(0);
+    now += 3_000_000;
+    scheduler.tick(sim, now);
+
+    // 2) 离线同批操作 A：从 segH 端点向东续接 [(10,10),(11,10),(12,10)]（实付 70,000）
+    now += 2_000;
+    const extPlan = previewRoadPlan(sim, terrain, {
+      grade: 'highway',
+      elevated: false,
+      waypoints: [
+        { x: 10, y: 10 },
+        { x: 12, y: 10 },
+      ],
+    });
+    expect(extPlan.valid).toBe(true);
+    expect(extPlan.roadCost).toBe(70_000);
+    const extCommit = commitRoadPlan(sim, terrain, extPlan, now);
+    if (!extCommit.ok) throw new Error('segH extension commit failed');
+    expect(extCommit.syncDelta.expenseReported).toBe(70_000);
+    expect(extCommit.syncDelta.roadsUpsert[0]?.tiles).toEqual([
+      tileIndexOf(10, 10),
+      tileIndexOf(11, 10),
+      tileIndexOf(12, 10),
+    ]);
+
+    // 3) 离线同批操作 B：将 segV 中段 (10,9)-(10,10)-(10,11) 局部升级为高架（实付 150,000）
+    const upgPlan = previewRoadPlan(sim, terrain, {
+      grade: 'highway',
+      elevated: true,
+      waypoints: [
+        { x: 10, y: 9 },
+        { x: 10, y: 11 },
+      ],
+    });
+    expect(upgPlan.valid).toBe(true);
+    expect(upgPlan.roadCost).toBe(150_000);
+    const upgCommit = commitRoadPlan(sim, terrain, upgPlan, now);
+    if (!upgCommit.ok) throw new Error('segV partial upgrade commit failed');
+    expect(upgCommit.syncDelta.expenseReported).toBe(150_000);
+    expect(upgCommit.syncDelta.roadsRemove).toContain(segVId);
+
+    // 4) 合并两步离线增量为单批上报：road1 排在 segV 拆分升级段之前，交点 (10,10) 既有 segH 静态抵扣不应空耗 segV 凭证
+    const mergedDelta: SimSyncDelta = {
+      moneyDelta: extCommit.syncDelta.moneyDelta + upgCommit.syncDelta.moneyDelta,
+      expenseReported: extCommit.syncDelta.expenseReported + upgCommit.syncDelta.expenseReported,
+      roadsUpsert: [...extCommit.syncDelta.roadsUpsert, ...upgCommit.syncDelta.roadsUpsert],
+      roadsRemove: [...extCommit.syncDelta.roadsRemove, ...upgCommit.syncDelta.roadsRemove],
+      objectsUpsert: [...extCommit.syncDelta.objectsUpsert, ...upgCommit.syncDelta.objectsUpsert],
+      objectsRemove: [...extCommit.syncDelta.objectsRemove, ...upgCommit.syncDelta.objectsRemove],
+      buildingsUpsert: [
+        ...extCommit.syncDelta.buildingsUpsert,
+        ...upgCommit.syncDelta.buildingsUpsert,
+      ],
+      buildingsRemove: [
+        ...extCommit.syncDelta.buildingsRemove,
+        ...upgCommit.syncDelta.buildingsRemove,
+      ],
+      constructionsUpsert: [
+        ...extCommit.syncDelta.constructionsUpsert,
+        ...upgCommit.syncDelta.constructionsUpsert,
+      ],
+      cancelledConstructionIds: [
+        ...extCommit.syncDelta.cancelledConstructionIds,
+        ...upgCommit.syncDelta.cancelledConstructionIds,
+      ],
+      clearedForestTiles:
+        extCommit.syncDelta.clearedForestTiles + upgCommit.syncDelta.clearedForestTiles,
+    };
+    const mergedSync = harness.push(mergedDelta, now);
+    expect(mergedSync.adjustDelta).toBe(0);
+    expect(mergedSync.audit.clipped).toBe(false);
+    expect(harness.getState().serverMoney).toBe(sim.money);
+  });
+
+  it('同桶普通路混合凭证优先消耗低规格并保留高规格，且封顶凭证不高于既有同层造价时不弹出', () => {
+    const terrain = createFlatTestTerrain();
+    const tile = tileIndexOf(20, 20);
+    const tile2 = tileIndexOf(21, 20);
+    const twoLane = BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.buildCost; // 4_000
+    const fourLane = BALANCE_CONFIG_V1.money.transportInfra.fourLaneRoad.buildCost; // 10_000
+    const now = BASE_TIME + 5_000;
+
+    // 1) 同格同时移除已核 two_lane (4,000) 与 four_lane (10,000)，无论入桶顺序如何：
+    //    先 roadsUpsert two_lane 优先弹出 two_lane 凭证，保留 four_lane 凭证供后续 four_lane 使用，总差价为 0
+    for (const removeOrder of [
+      [1, 2],
+      [2, 1],
+    ]) {
+      const state = createEmptyVerifiedState();
+      state.roads = [
+        { id: 1, grade: 'two_lane', elevated: false, tiles: [tile], length: 1 },
+        { id: 2, grade: 'four_lane', elevated: false, tiles: [tile], length: 1 },
+      ];
+      const res = verifySyncBatch({
+        verifiedState: state,
+        cityMeta: makeCityMeta({ level: 8, money: 500_000, lastSyncAt: now }),
+        request: makeSyncRequest({
+          syncSeq: 0,
+          moneyDelta: 0,
+          expenseReported: 0,
+          changes: {
+            ...emptyChanges(),
+            roadsRemove: removeOrder,
+            roadsUpsert: [
+              { id: 10, grade: 'two_lane', elevated: false, tiles: [tile], length: 1 },
+              { id: 11, grade: 'four_lane', elevated: false, tiles: [tile], length: 1 },
+            ],
+          },
+        }),
+        serverNow: now,
+        newlyAppliedCredits: [],
+        terrain,
+      });
+      expect(res.minExpense).toBe(0);
+      expect(res.adjustDelta).toBe(0);
+      expect(res.audit.clipped).toBe(false);
+    }
+
+    // 2) 封顶预算凭证未能严格超过既有同层静态抵扣 (existingStaticUnitCost = 4,000) 时不弹出、不扣预算
+    for (const cappedBudget of [3_000, twoLane]) {
+      for (const useTerrain of [true, false]) {
+        const credits: RemovedRoadTileCreditMap = new Map();
+        recordCancelledBuildRoadTileCredits(
+          { id: 3, grade: 'four_lane', elevated: false, tiles: [tile, tile2], length: 2 },
+          cappedBudget,
+          credits,
+        );
+        const occupancy = new MutableRoadOccupancy([
+          { id: 4, grade: 'two_lane', elevated: false, tiles: [tile], length: 1 },
+        ]);
+        const keyTile = roadLayerTileKey('four_lane', false, tile);
+
+        const firstRes = verifySingleRoadUpsert({
+          road: { id: 20, grade: 'four_lane', elevated: false, tiles: [tile], length: 1 },
+          prev: undefined,
+          cityLevel: 8,
+          terrain: useTerrain ? terrain : undefined,
+          occupancy,
+          removedCredits: credits,
+          config: BALANCE_CONFIG_V1,
+        });
+        expect(firstRes.accepted).toBe(true);
+        if (firstRes.accepted) {
+          expect(firstRes.costFloor).toBe(fourLane - twoLane);
+        }
+        // tile 桶内凭证未被弹出
+        expect(credits.get(keyTile)?.length).toBe(1);
+
+        // 完整共享预算仍可用于空格 tile2 的四车道建设
+        const secondRes = verifySingleRoadUpsert({
+          road: { id: 21, grade: 'four_lane', elevated: false, tiles: [tile2], length: 1 },
+          prev: undefined,
+          cityLevel: 8,
+          terrain: useTerrain ? terrain : undefined,
+          occupancy,
+          removedCredits: credits,
+          config: BALANCE_CONFIG_V1,
+        });
+        expect(secondRes.accepted).toBe(true);
+        if (secondRes.accepted) {
+          expect(secondRes.costFloor).toBe(fourLane - cappedBudget);
+        }
+      }
     }
   });
 });

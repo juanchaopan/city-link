@@ -375,25 +375,16 @@ function isBetterRemovedCreditRank(cand: CreditCandidateRank, best: CreditCandid
     return cand.isUnlimited;
   }
   if (cand.rawOldUnitCost !== best.rawOldUnitCost) {
-    return cand.rawOldUnitCost > best.rawOldUnitCost;
+    return cand.rawOldUnitCost < best.rawOldUnitCost;
   }
   return cand.remainingBudget > best.remainingBudget;
 }
 
-function consumeRemovedTileCredit(params: {
-  grade: RoadGrade;
-  elevated: boolean;
-  tileIndex: number;
-  nextUnitCost: number;
-  credits: RemovedRoadTileCreditMap | undefined;
-  computeOldUnitCost: (spec: RemovedRoadTileSpec) => number;
-}):
-  { readonly credit: RemovedRoadTileSpec; readonly removedRawStaticUnitCost: number } | undefined {
-  const { grade, elevated, tileIndex, nextUnitCost, credits, computeOldUnitCost } = params;
-  if (!credits) return undefined;
-  const key = roadLayerTileKey(grade, elevated, tileIndex);
-  const bucket = credits.get(key);
-  if (!bucket || bucket.length === 0) return undefined;
+function selectBestRemovedCredit(
+  bucket: readonly RemovedRoadTileSpec[],
+  nextUnitCost: number,
+  computeOldUnitCost: (spec: RemovedRoadTileSpec) => number,
+): { readonly index: number; readonly rank: CreditCandidateRank } | undefined {
   const first = bucket[0];
   if (!first) return undefined;
   let bestIdx = 0;
@@ -407,9 +398,39 @@ function consumeRemovedTileCredit(params: {
       bestRank = rank;
     }
   }
-  const [picked] = bucket.splice(bestIdx, 1);
+  return { index: bestIdx, rank: bestRank };
+}
+
+function consumeRemovedTileCredit(params: {
+  grade: RoadGrade;
+  elevated: boolean;
+  tileIndex: number;
+  nextUnitCost: number;
+  existingStaticUnitCost: number;
+  credits: RemovedRoadTileCreditMap | undefined;
+  computeOldUnitCost: (spec: RemovedRoadTileSpec) => number;
+}):
+  { readonly credit: RemovedRoadTileSpec; readonly removedRawStaticUnitCost: number } | undefined {
+  const {
+    grade,
+    elevated,
+    tileIndex,
+    nextUnitCost,
+    existingStaticUnitCost,
+    credits,
+    computeOldUnitCost,
+  } = params;
+  if (!credits || existingStaticUnitCost >= nextUnitCost) return undefined;
+  const key = roadLayerTileKey(grade, elevated, tileIndex);
+  const bucket = credits.get(key);
+  if (!bucket || bucket.length === 0) return undefined;
+  const best = selectBestRemovedCredit(bucket, nextUnitCost, computeOldUnitCost);
+  if (!best || best.rank.effectiveCredit <= existingStaticUnitCost) return undefined;
+  const [picked] = bucket.splice(best.index, 1);
   if (bucket.length === 0) credits.delete(key);
-  return picked ? { credit: picked, removedRawStaticUnitCost: bestRank.rawOldUnitCost } : undefined;
+  return picked
+    ? { credit: picked, removedRawStaticUnitCost: best.rank.rawOldUnitCost }
+    : undefined;
 }
 
 function resolveNewTilePriorCredit(params: {
@@ -419,18 +440,10 @@ function resolveNewTilePriorCredit(params: {
   removedRawStaticUnitCost: number;
 }): number {
   const { nextUnitCost, existingStaticUnitCost, credit, removedRawStaticUnitCost } = params;
-  if (!credit || removedRawStaticUnitCost <= existingStaticUnitCost) {
+  if (!credit) {
     return existingStaticUnitCost;
   }
-  if (
-    credit.creditBudget &&
-    computeCandidateEffectiveCredit(nextUnitCost, removedRawStaticUnitCost, credit) <=
-      existingStaticUnitCost
-  ) {
-    return existingStaticUnitCost;
-  }
-  const removedOldUnit = applyTileCreditBudget(nextUnitCost, removedRawStaticUnitCost, credit);
-  return Math.max(existingStaticUnitCost, removedOldUnit);
+  return applyTileCreditBudget(nextUnitCost, removedRawStaticUnitCost, credit);
 }
 
 function computeFlatTilePriorCredit(params: {
@@ -452,6 +465,7 @@ function computeFlatTilePriorCredit(params: {
     elevated: road.elevated,
     tileIndex: tile,
     nextUnitCost: nextUnit,
+    existingStaticUnitCost,
     credits: removedCredits,
     computeOldUnitCost: (spec) =>
       computeRoadTileUnitCost(spec.grade, spec.elevated, 'flat', config),
@@ -560,6 +574,7 @@ function computeNewTerrainTilePriorCredit(params: {
     elevated: road.elevated,
     tileIndex: ct.tileIndex,
     nextUnitCost: ct.unitCost,
+    existingStaticUnitCost,
     credits: removedCredits,
     computeOldUnitCost: (spec) => computeImmutableOldUnitCost(ct, spec, terrain, config),
   });

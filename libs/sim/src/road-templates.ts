@@ -21,13 +21,7 @@ import {
   ROAD_DIR8_DX,
   ROAD_DIR8_DY,
 } from './road-graph';
-import {
-  getRoadSegmentTiles,
-  OBJECT_STATUS_CODE,
-  ROAD_GRADE_CODE,
-  SIM_MAP_SIZE,
-  SIM_TILE_COUNT,
-} from './sim-state';
+import { getRoadSegmentTiles, ROAD_GRADE_CODE, SIM_MAP_SIZE, SIM_TILE_COUNT } from './sim-state';
 import type { CitySimState } from './sim-state';
 import {
   getTileCorners,
@@ -376,14 +370,12 @@ function buildPlannedIntersectionItem(ctx: {
 interface HighwayLayerSegmentMeta {
   readonly segmentId: number;
   readonly dirMask: number;
-  readonly isBusy: boolean;
 }
 
 interface HighwayLayerMeta {
   segmentId: number;
   dirMask: number;
   hasEndpoint: boolean;
-  hasBusySegment: boolean;
   segments: HighwayLayerSegmentMeta[];
 }
 
@@ -405,14 +397,13 @@ interface RampHighwayAxisMeta {
 export interface HighwayContinuationMatch {
   readonly elevated: boolean;
   readonly segmentId: number;
-  readonly hasBusySegment: boolean;
   readonly matchedSegmentIds: readonly number[];
 }
 
 function ensureHighwayLayer(
   map: Map<number, HighwayTileLayerMeta>,
   tile: number,
-  info: { segmentId: number; elevated: boolean; isBusy: boolean },
+  info: { segmentId: number; elevated: boolean },
 ): HighwayLayerMeta {
   let entry = map.get(tile);
   if (!entry) {
@@ -428,13 +419,11 @@ function ensureHighwayLayer(
       segmentId: info.segmentId,
       dirMask: 0,
       hasEndpoint: false,
-      hasBusySegment: info.isBusy,
       segments: [],
     };
     entry[key] = layer;
   } else {
     layer.segmentId = info.segmentId;
-    if (info.isBusy) layer.hasBusySegment = true;
   }
   return layer;
 }
@@ -442,7 +431,7 @@ function ensureHighwayLayer(
 function recordHighwaySlotMeta(
   map: Map<number, HighwayTileLayerMeta>,
   tiles: Uint16Array,
-  info: { segmentId: number; elevated: boolean; isBusy: boolean },
+  info: { segmentId: number; elevated: boolean },
 ): void {
   const len = tiles.length;
   for (let i = 0; i < len; i++) {
@@ -453,7 +442,7 @@ function recordHighwaySlotMeta(
     if (i > 0) segDirMask |= getAdjacentDir8Bit(t, tiles[i - 1] ?? 0);
     if (i + 1 < len) segDirMask |= getAdjacentDir8Bit(t, tiles[i + 1] ?? 0);
     layer.dirMask |= segDirMask;
-    layer.segments.push({ segmentId: info.segmentId, dirMask: segDirMask, isBusy: info.isBusy });
+    layer.segments.push({ segmentId: info.segmentId, dirMask: segDirMask });
   }
 }
 
@@ -465,7 +454,6 @@ function collectHighwayTileMeta(state: CitySimState): Map<number, HighwayTileLay
     recordHighwaySlotMeta(map, getRoadSegmentTiles(state, slot), {
       segmentId: roads.id[slot] ?? 0,
       elevated: (roads.elevated[slot] ?? 0) !== 0,
-      isBusy: (roads.status[slot] ?? 0) !== OBJECT_STATUS_CODE.ACTIVE,
     });
   }
   return map;
@@ -793,12 +781,10 @@ function findCollinearLayerMatch(
 ): HighwayContinuationMatch | undefined {
   let matchedSegId: number | undefined;
   const matchedSegIds = new Set<number>();
-  let hasBusySegment = false;
   for (const seg of layer.segments) {
     if (!isPlanTileCollinearWithDirMask(plannedTiles, index, seg.dirMask)) continue;
     matchedSegId = seg.segmentId;
     matchedSegIds.add(seg.segmentId);
-    if (seg.isBusy) hasBusySegment = true;
   }
   if (matchedSegId === undefined) return undefined;
   if (rejectAmbiguousSingleTile && plannedTiles.length <= 1 && matchedSegIds.size > 1) {
@@ -807,7 +793,6 @@ function findCollinearLayerMatch(
   return {
     elevated,
     segmentId: matchedSegId,
-    hasBusySegment,
     matchedSegmentIds: Array.from(matchedSegIds),
   };
 }
@@ -832,7 +817,6 @@ function resolveHighwayTileContinuationMatch(
       findCollinearLayerMatch(plannedTiles, index, targetElevated, sameLayer, false) ?? {
         elevated: targetElevated,
         segmentId: sameLayer.segmentId,
-        hasBusySegment: sameLayer.hasBusySegment,
         matchedSegmentIds: Array.from(new Set(sameLayer.segments.map((s) => s.segmentId))),
       }
     );
