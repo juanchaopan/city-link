@@ -401,4 +401,53 @@ describe('city.sync 道路按需地形缓存与防作弊端到端验证（#30）
     // 验证落盘的已核数据中仅保留合法路段 10 与 11，越级高速 12 与踩湖路段 13 未写入
     expect(await readVerifiedRoadIds(server, created.cityId)).toEqual([10, 11]);
   });
+
+  it('C16：已配置地形服务与 terrain_file_id 但地形文件缺失或损坏时 fail-closed 返回 INTERNAL 错误，绝不跳过校验', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      let nowMs = 1_700_000_000_000;
+      const server = createMemoryServer({ now: () => nowMs });
+      const created = await createCityOnServer(server, 'openid-road-failclosed', '闭环城');
+      const slotDoc = mustPresent(server.database.slots.get(created.slotId), 'slot');
+      const terrainFileId = mustPresent(slotDoc.terrain_file_id, 'terrain_file_id');
+      server.database.terrainFiles.delete(terrainFileId);
+
+      nowMs += 30_000;
+      const syncMissing = await server.call(
+        makeSyncReq(
+          {
+            cityId: created.cityId,
+            sessionId: created.sessionId,
+            batchId: 'b-missing-terrain',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            moneyDelta: -8_000,
+            expenseReported: 8_000,
+            changes: emptyChanges({
+              roadsUpsert: [
+                {
+                  id: 1,
+                  grade: 'two_lane',
+                  elevated: false,
+                  tiles: [tileIndexOf(5, 5), tileIndexOf(6, 5)],
+                  length: 2,
+                },
+              ],
+            }),
+          },
+        ),
+        'openid-road-failclosed',
+      );
+      expect(syncMissing.ok).toBe(false);
+      if (!syncMissing.ok) {
+        expect(syncMissing.code).toBe('INTERNAL');
+      }
+      // 城市 sync_seq 不得推进，非法/未核道路不得落盘
+      expect(server.database.cities.get(created.cityId)?.sync_seq).toBe(0);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });

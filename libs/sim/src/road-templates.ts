@@ -10,6 +10,7 @@ import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { clampInt } from './fixed-math';
 import {
+  mergeConnectedIntersectionTiles,
   ROAD_DIR8_BIT_BY_DELTA,
   ROAD_DIR8_BIT_SE,
   ROAD_DIR8_BIT_SW,
@@ -169,17 +170,13 @@ function detectDiagonalCrossTiles(
 }
 
 function findIntersectionCandidates(
-  existingDirMap: Map<number, number>,
   combinedDirMap: Map<number, number>,
   diagCrossTiles: ReadonlySet<number>,
-  state: CitySimState,
 ): number[] {
   const candidates: number[] = [];
   for (const [tile, mask] of combinedDirMap) {
     const legs = popcount8(mask);
-    const wasInter =
-      popcount8(existingDirMap.get(tile) ?? 0) >= 3 || state.intersectionOverrides.has(tile);
-    if (legs >= 3 || diagCrossTiles.has(tile) || (legs >= 2 && wasInter)) {
+    if (legs >= 3 || diagCrossTiles.has(tile)) {
       candidates.push(tile);
     }
   }
@@ -201,51 +198,20 @@ function ufFindLocal(parent: Int32Array, idx: number): number {
   return root;
 }
 
-function tryUnionCandidateNeighbor(
-  idx: number,
-  nbTile: number,
-  tileToIdx: Map<number, number>,
-  parent: Int32Array,
-): void {
-  const nbIdx = tileToIdx.get(nbTile);
-  if (nbIdx === undefined) return;
-  const ra = ufFindLocal(parent, idx);
-  const rb = ufFindLocal(parent, nbIdx);
-  if (ra !== rb) parent[Math.max(ra, rb)] = Math.min(ra, rb);
-}
-
-function unionTileWithNearbyCandidates(
-  idx: number,
-  tile: number,
-  tileToIdx: Map<number, number>,
-  parent: Int32Array,
-): void {
-  const x = tile & 255;
-  const y = tile >> 8;
-  for (let dy = -2; dy <= 2; dy++) {
-    const ny = y + dy;
-    if (ny < 0 || ny >= SIM_MAP_SIZE) continue;
-    for (let dx = -2; dx <= 2; dx++) {
-      const nx = x + dx;
-      if ((dx === 0 && dy === 0) || nx < 0 || nx >= SIM_MAP_SIZE) continue;
-      tryUnionCandidateNeighbor(idx, ny * SIM_MAP_SIZE + nx, tileToIdx, parent);
-    }
-  }
-}
-
-function mergeCandidatesWithinChebyshev2(candidates: readonly number[]): Map<number, number[]> {
-  const count = candidates.length;
-  const parent = new Int32Array(count);
+function mergeCandidatesWithinChebyshev2(
+  candidates: readonly number[],
+  combinedDirMap: Map<number, number>,
+): Map<number, number[]> {
   const tileToIdx = new Map<number, number>();
-  for (let i = 0; i < count; i++) {
-    parent[i] = i;
-    tileToIdx.set(candidates[i] ?? 0, i);
-  }
-  for (let i = 0; i < count; i++) {
-    unionTileWithNearbyCandidates(i, candidates[i] ?? 0, tileToIdx, parent);
-  }
+  const { parent } = mergeConnectedIntersectionTiles(candidates, {
+    setIdx: (tile, idx) => {
+      tileToIdx.set(tile, idx);
+    },
+    getIdx: (tile) => tileToIdx.get(tile) ?? -1,
+    dirMaskOf: (tile) => combinedDirMap.get(tile) ?? 0,
+  });
   const groups = new Map<number, number[]>();
-  for (let i = 0; i < count; i++) {
+  for (let i = 0; i < candidates.length; i++) {
     const root = ufFindLocal(parent, i);
     const list = groups.get(root);
     const tile = candidates[i] ?? 0;
@@ -332,13 +298,8 @@ export function analyzePlannedIntersections(
 
   const plannedTileSet = new Set(plannedTiles);
   const diagCrossTiles = detectDiagonalCrossTiles(combinedDirMap, plannedTileSet);
-  const candidates = findIntersectionCandidates(
-    existingDirMap,
-    combinedDirMap,
-    diagCrossTiles,
-    state,
-  );
-  const groups = mergeCandidatesWithinChebyshev2(candidates);
+  const candidates = findIntersectionCandidates(combinedDirMap, diagCrossTiles);
+  const groups = mergeCandidatesWithinChebyshev2(candidates, combinedDirMap);
 
   const mergeMap: Record<number, number> = {};
   const intersections: PlannedIntersectionItem[] = [];
@@ -415,6 +376,7 @@ interface HighwayTileMeta {
   readonly elevated: boolean;
   readonly dirX: number;
   readonly dirY: number;
+  readonly isEndpoint: boolean;
 }
 
 function recordHighwaySlotMeta(
@@ -427,12 +389,15 @@ function recordHighwaySlotMeta(
     const t = tiles[i] ?? 0;
     const prev = i > 0 ? (tiles[i - 1] ?? t) : t;
     const next = i + 1 < tiles.length ? (tiles[i + 1] ?? t) : t;
+    const isEnd = i === 0 || i === tiles.length - 1;
+    const existing = map.get(t);
     map.set(t, {
       tile: t,
       segmentId,
       elevated,
       dirX: Math.sign((next & 255) - (prev & 255)),
       dirY: Math.sign((next >> 8) - (prev >> 8)),
+      isEndpoint: existing ? existing.isEndpoint && isEnd : isEnd,
     });
   }
 }
@@ -687,6 +652,31 @@ function collectPlanEndpoints(plannedTiles: readonly number[]): { tile: number; 
   return endpoints;
 }
 
+function rectOverlapsTileSet(
+  rect: { anchorX: number; anchorY: number; width: number; depth: number },
+  occupied: ReadonlySet<number>,
+): boolean {
+  for (let dy = 0; dy < rect.depth; dy++) {
+    const row = (rect.anchorY + dy) * SIM_MAP_SIZE;
+    for (let dx = 0; dx < rect.width; dx++) {
+      if (occupied.has(row + rect.anchorX + dx)) return true;
+    }
+  }
+  return false;
+}
+
+function recordRectInTileSet(
+  rect: { anchorX: number; anchorY: number; width: number; depth: number },
+  occupied: Set<number>,
+): void {
+  for (let dy = 0; dy < rect.depth; dy++) {
+    const row = (rect.anchorY + dy) * SIM_MAP_SIZE;
+    for (let dx = 0; dx < rect.width; dx++) {
+      occupied.add(row + rect.anchorX + dx);
+    }
+  }
+}
+
 /**
  * 检测普通道路端点落于已有高速旁 1–2 格时自动触发的匝道模板（D4）。
  */
@@ -702,32 +692,88 @@ export function detectAutoRamps(
   if (hwMap.size === 0) return [];
 
   const ramps: PlannedRampItem[] = [];
+  const occupiedTiles = new Set<number>();
   for (const ep of collectPlanEndpoints(plannedTiles)) {
+    if (ramps.some((prev) => chebyshevTileDistance(ep.tile, prev.roadEndpointTile) < 3)) {
+      continue;
+    }
     const hwMeta = findNearestHighwayForEndpoint(ep.tile, hwMap);
     if (!hwMeta || hasExistingRampTouching(state, ep.tile, hwMeta.tile)) continue;
-    ramps.push(
-      buildPlannedRampItem({
-        state,
-        terrain,
-        endpointTile: ep.tile,
-        hwMeta,
-        roadDir: endpointApproachDirection(plannedTiles, ep.atEnd),
-        config,
-      }),
-    );
+    const item = buildPlannedRampItem({
+      state,
+      terrain,
+      endpointTile: ep.tile,
+      hwMeta,
+      roadDir: endpointApproachDirection(plannedTiles, ep.atEnd),
+      config,
+    });
+    if (rectOverlapsTileSet(item, occupiedTiles)) continue;
+    recordRectInTileSet(item, occupiedTiles);
+    ramps.push(item);
   }
   return ramps;
 }
 
-function isCollinearHighwayCorridor(
+function isCollinearDirection(ax: number, ay: number, bx: number, by: number): boolean {
+  if ((ax === 0 && ay === 0) || (bx === 0 && by === 0)) return true;
+  return ax * by - ay * bx === 0;
+}
+
+function isPlanCollinearAtTile(
   plannedTiles: readonly number[],
-  hwMap: Map<number, HighwayTileMeta>,
+  index: number,
+  meta: HighwayTileMeta,
 ): boolean {
-  let sharedCount = 0;
-  for (const t of plannedTiles) {
-    if (hwMap.has(t)) sharedCount += 1;
+  if (plannedTiles.length < 2) return true;
+  const cur = plannedTiles[index] ?? 0;
+  const cx = cur & 255;
+  const cy = cur >> 8;
+  if (index > 0) {
+    const prev = plannedTiles[index - 1] ?? cur;
+    if (!isCollinearDirection(cx - (prev & 255), cy - (prev >> 8), meta.dirX, meta.dirY)) {
+      return false;
+    }
   }
-  return sharedCount >= 2 && sharedCount === plannedTiles.length;
+  if (index + 1 < plannedTiles.length) {
+    const next = plannedTiles[index + 1] ?? cur;
+    if (!isCollinearDirection((next & 255) - cx, (next >> 8) - cy, meta.dirX, meta.dirY)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isHighwayContinuationTile(
+  plannedTiles: readonly number[],
+  index: number,
+  meta: HighwayTileMeta,
+): boolean {
+  const isPlanEndpoint = index === 0 || index === plannedTiles.length - 1;
+  if (isPlanEndpoint && meta.isEndpoint) {
+    return true;
+  }
+  return isPlanCollinearAtTile(plannedTiles, index, meta);
+}
+
+/**
+ * 收集高速路径中属于「端点续接或同向共线重合」的既有高速格（不弹立交且不重复计新建费）。
+ */
+export function collectHighwayContinuationTiles(
+  state: CitySimState,
+  plannedTiles: readonly number[],
+): ReadonlySet<number> {
+  const result = new Set<number>();
+  if (plannedTiles.length === 0) return result;
+  const hwMap = collectHighwayTileMeta(state);
+  if (hwMap.size === 0) return result;
+  for (let i = 0; i < plannedTiles.length; i++) {
+    const t = plannedTiles[i] ?? -1;
+    const meta = hwMap.get(t);
+    if (meta && isHighwayContinuationTile(plannedTiles, i, meta)) {
+      result.add(t);
+    }
+  }
+  return result;
 }
 
 function findDiagonalHighwayCross(
@@ -756,19 +802,43 @@ function dedupeNearbyCenters(rawCenters: number[]): number[] {
   return deduped;
 }
 
+function isTileHighwayContinuation(
+  plannedTiles: readonly number[],
+  index: number,
+  hwMap: Map<number, HighwayTileMeta>,
+): boolean {
+  const meta = hwMap.get(plannedTiles[index] ?? -1);
+  return meta !== undefined && isHighwayContinuationTile(plannedTiles, index, meta);
+}
+
+function findNonContinuationDiagonalCross(
+  plannedTiles: readonly number[],
+  index: number,
+  hwMap: Map<number, HighwayTileMeta>,
+): number | undefined {
+  if (index + 1 >= plannedTiles.length) return undefined;
+  if (
+    isTileHighwayContinuation(plannedTiles, index, hwMap) ||
+    isTileHighwayContinuation(plannedTiles, index + 1, hwMap)
+  ) {
+    return undefined;
+  }
+  return findDiagonalHighwayCross(plannedTiles[index] ?? -1, plannedTiles[index + 1] ?? -1, hwMap);
+}
+
 function findHighwayCrossingCenters(
   plannedTiles: readonly number[],
   hwMap: Map<number, HighwayTileMeta>,
 ): number[] {
-  if (isCollinearHighwayCorridor(plannedTiles, hwMap)) return [];
   const rawCenters: number[] = [];
   for (let i = 0; i < plannedTiles.length; i++) {
     const t = plannedTiles[i] ?? -1;
-    if (hwMap.has(t)) rawCenters.push(t);
-    if (i + 1 < plannedTiles.length) {
-      const diag = findDiagonalHighwayCross(t, plannedTiles[i + 1] ?? -1, hwMap);
-      if (diag !== undefined) rawCenters.push(diag);
+    const meta = hwMap.get(t);
+    if (meta && !isHighwayContinuationTile(plannedTiles, i, meta)) {
+      rawCenters.push(t);
     }
+    const diag = findNonContinuationDiagonalCross(plannedTiles, i, hwMap);
+    if (diag !== undefined) rawCenters.push(diag);
   }
   return dedupeNearbyCenters(rawCenters);
 }

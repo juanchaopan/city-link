@@ -259,4 +259,84 @@ describe('road-templates', () => {
       errorCode: 'INTERCHANGE_TERRAIN_INVALID',
     });
   });
+
+  it('C4：高速端点续接与共线局部重合延长不误弹立交，非共线 T 字/十字交汇才弹出立交', () => {
+    const terrain = createFlatTerrain();
+    const state = createCitySimState({ level: 8 });
+    addRoadSegment(state, {
+      grade: 'highway',
+      elevated: false,
+      tiles: snapToEightDirections(10, 30, 20, 30).tiles,
+    });
+
+    // 1) 从端点 (20, 30) 同向续修至 (28, 30) -> 不弹立交
+    const extendFromEnd = detectAutoInterchanges(
+      state,
+      terrain,
+      'highway',
+      snapToEightDirections(20, 30, 28, 30).tiles,
+    );
+    expect(extendFromEnd).toHaveLength(0);
+
+    // 2) 与既有高速局部共线重合 (17..20, 30) 后向外延伸至 (26, 30) -> 不弹立交
+    const overlapAndExtend = detectAutoInterchanges(
+      state,
+      terrain,
+      'highway',
+      snapToEightDirections(17, 30, 26, 30).tiles,
+    );
+    expect(overlapAndExtend).toHaveLength(0);
+
+    // 3) 非端点 T 字垂直交汇于 (15, 30) -> 弹出立交
+    const tJunction = detectAutoInterchanges(
+      state,
+      terrain,
+      'highway',
+      snapToEightDirections(15, 30, 15, 38).tiles,
+    );
+    expect(tJunction).toHaveLength(1);
+    expect(tJunction[0]?.centerTile).toBe(tileIndexOf(15, 30));
+  });
+
+  it('C5 & C10：预览期不合并未连通隔 1 格路口且按直径 ≤ 2 封顶；平行高速短路仅生成 1 座匝道防重', () => {
+    const terrain = createFlatTerrain();
+    const state = createCitySimState({ level: 8 });
+    // 两条不连通的水平路在 y=10 与 y=12，规划垂直支路只连接 y=10
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: snapToEightDirections(8, 10, 14, 10).tiles,
+    });
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: snapToEightDirections(8, 12, 14, 12).tiles,
+    });
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: snapToEightDirections(11, 12, 11, 15).tiles,
+    });
+    const interAnalysis = analyzePlannedIntersections(
+      state,
+      terrain,
+      snapToEightDirections(11, 7, 11, 10).tiles,
+    );
+    expect(interAnalysis.mergeMap[tileIndexOf(11, 10)]).toBe(tileIndexOf(11, 10));
+    expect(interAnalysis.mergeMap[tileIndexOf(11, 12)]).toBe(tileIndexOf(11, 12));
+
+    // C10：水平高速旁画 2 格短路 (y=41, x=20..21) 仅生成 1 座匝道
+    addRoadSegment(state, {
+      grade: 'highway',
+      elevated: false,
+      tiles: snapToEightDirections(10, 40, 35, 40).tiles,
+    });
+    const shortParallelRamps = detectAutoRamps(
+      state,
+      terrain,
+      'two_lane',
+      snapToEightDirections(20, 41, 21, 41).tiles,
+    );
+    expect(shortParallelRamps).toHaveLength(1);
+  });
 });

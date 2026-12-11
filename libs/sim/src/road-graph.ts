@@ -288,59 +288,19 @@ function getSortedRoadSlots(state: CitySimState): Uint32Array {
   return slots;
 }
 
-function fillRectGrid(
-  grid: Uint32Array,
-  rect: { anchorX: number; anchorY: number; width: number; depth: number },
-  value: number,
-): void {
-  const { anchorX, anchorY, width, depth } = rect;
-  for (let dy = 0; dy < depth; dy++) {
-    const row = (anchorY + dy) * SIM_MAP_SIZE;
-    for (let dx = 0; dx < width; dx++) {
-      const idx = row + anchorX + dx;
-      if (idx >= 0 && idx < SIM_TILE_COUNT) {
-        grid[idx] = value;
-      }
-    }
-  }
-}
-
-function rebuildRailAndBuildingGrids(state: CitySimState): void {
-  if (state.rails.size > 0) {
-    const sortedRails = Array.from(state.rails.values()).sort((a, b) => a.id - b.id);
-    for (const rail of sortedRails) {
-      for (const tile of rail.tiles) {
-        state.railGrid[tile] = rail.id;
-      }
-    }
-  }
-  if (state.buildings.size > 0) {
-    const sortedBuildings = Array.from(state.buildings.values()).sort((a, b) => a.id - b.id);
-    for (const b of sortedBuildings) {
-      fillRectGrid(state.buildingGrid, b, b.id);
-    }
-  }
-}
-
-function rebuildStaticObjectGrids(state: CitySimState): SyncFacilityObject[] {
+function resetRoadGridsAndCollectBridgeFacilities(state: CitySimState): SyncFacilityObject[] {
   state.groundRoadGrid.fill(0);
   state.elevatedRoadGrid.fill(0);
-  state.railGrid.fill(0);
   state.intersectionGrid.fill(0);
-  state.buildingGrid.fill(0);
-  state.facilityGrid.fill(0);
-
-  rebuildRailAndBuildingGrids(state);
 
   const bridgeFacilities: SyncFacilityObject[] = [];
-  if (state.facilities.size > 0) {
-    const sortedFacilities = Array.from(state.facilities.values()).sort((a, b) => a.id - b.id);
-    for (const f of sortedFacilities) {
-      fillRectGrid(state.facilityGrid, f, f.id);
-      if (isOperationalBridgeFacility(f)) {
-        bridgeFacilities.push(f);
-      }
+  for (const f of state.facilities.values()) {
+    if (isOperationalBridgeFacility(f)) {
+      bridgeFacilities.push(f);
     }
+  }
+  if (bridgeFacilities.length > 1) {
+    bridgeFacilities.sort((a, b) => a.id - b.id);
   }
   return bridgeFacilities;
 }
@@ -552,24 +512,52 @@ function findGroupIntersectionOverride(
   return undefined;
 }
 
-function isGroundIntersectionKey(
-  state: CitySimState,
-  scratch: TopologyScratch,
-  key: number,
-): boolean {
-  if (key >= SIM_TILE_COUNT) return false;
-  if (u8(scratch.diagCrossMark, key) !== 0) return true;
-  const legs = u8(POPCOUNT_U8, u8(scratch.dirMask, key));
-  return legs >= 3 || (legs >= 2 && state.intersectionOverrides.has(key));
+function collectConstructingNormalRoadTiles(state: CitySimState): Set<number> {
+  const tiles = new Set<number>();
+  const { roads } = state;
+  const pool = roads.tilePool;
+  for (let slot = 0; slot < roads.count; slot++) {
+    if (u8(roads.status, slot) !== OBJECT_STATUS_CODE.CONSTRUCTING) continue;
+    if (
+      roadLayerOf(u8(roads.grade, slot), u8(roads.elevated, slot)) !== ROAD_LAYER_KIND.GROUND_NORMAL
+    ) {
+      continue;
+    }
+    const off = u32(roads.tileOffset, slot);
+    const cnt = u16(roads.tileCount, slot);
+    for (let i = 0; i < cnt; i++) {
+      tiles.add(u16(pool, off + i));
+    }
+  }
+  return tiles;
 }
 
-function collectSortedJunctionKeys(state: CitySimState, scratch: TopologyScratch): Uint32Array {
+function pruneStaleIntersectionOverrides(state: CitySimState, scratch: TopologyScratch): void {
+  if (state.intersectionOverrides.size === 0) return;
+  let constructingTiles: Set<number> | undefined;
+  for (const tile of state.intersectionOverrides.keys()) {
+    if (u8(scratch.diagCrossMark, tile) !== 0) continue;
+    if (u8(POPCOUNT_U8, u8(scratch.dirMask, tile)) >= 3) continue;
+    constructingTiles ??= collectConstructingNormalRoadTiles(state);
+    if (!constructingTiles.has(tile)) {
+      state.intersectionOverrides.delete(tile);
+    }
+  }
+}
+
+function isGroundIntersectionKey(scratch: TopologyScratch, key: number): boolean {
+  if (key >= SIM_TILE_COUNT) return false;
+  if (u8(scratch.diagCrossMark, key) !== 0) return true;
+  return u8(POPCOUNT_U8, u8(scratch.dirMask, key)) >= 3;
+}
+
+function collectSortedJunctionKeys(scratch: TopologyScratch): Uint32Array {
   let junctionCount = 0;
   for (let i = 0; i < scratch.touchedCount; i++) {
     const key = u32(scratch.touchedKeys, i);
     const legs = u8(POPCOUNT_U8, u8(scratch.dirMask, key));
     const isEnd = u8(scratch.endpointFlag, key) !== 0;
-    if (isEnd || legs >= 3 || isGroundIntersectionKey(state, scratch, key)) {
+    if (isEnd || legs >= 3 || isGroundIntersectionKey(scratch, key)) {
       scratch.junctionKeys[junctionCount] = key;
       junctionCount += 1;
     }
@@ -579,11 +567,116 @@ function collectSortedJunctionKeys(state: CitySimState, scratch: TopologyScratch
   return ordered;
 }
 
+function isAdjacentGroundRoadConnected(
+  tileA: number,
+  tileB: number,
+  dx: number,
+  dy: number,
+  dirMaskOf: (tile: number) => number,
+): boolean {
+  const bit = u8(DIR_BIT_BY_DELTA, (dy + 1) * 3 + (dx + 1));
+  if ((dirMaskOf(tileA) & bit) !== 0) return true;
+  if (dy === 0 && Math.abs(dx) === 1) {
+    const left = dx > 0 ? tileA : tileB;
+    const right = dx > 0 ? tileB : tileA;
+    return (dirMaskOf(left) & DIR_BIT_SE) !== 0 && (dirMaskOf(right) & DIR_BIT_SW) !== 0;
+  }
+  return false;
+}
+
+function hasTwoStepGroundRoadBridge(
+  a: { x: number; y: number; mask: number },
+  b: { x: number; y: number },
+  dirMaskOf: (tile: number) => number,
+): boolean {
+  const minMx = Math.max(0, Math.max(a.x, b.x) - 1);
+  const maxMx = Math.min(SIM_MAP_SIZE - 1, Math.min(a.x, b.x) + 1);
+  const minMy = Math.max(0, Math.max(a.y, b.y) - 1);
+  const maxMy = Math.min(SIM_MAP_SIZE - 1, Math.min(a.y, b.y) + 1);
+  for (let my = minMy; my <= maxMy; my++) {
+    for (let mx = minMx; mx <= maxMx; mx++) {
+      const bitAM = u8(DIR_BIT_BY_DELTA, (my - a.y + 1) * 3 + (mx - a.x + 1));
+      if ((a.mask & bitAM) === 0) continue;
+      const bitMB = u8(DIR_BIT_BY_DELTA, (b.y - my + 1) * 3 + (b.x - mx + 1));
+      if ((dirMaskOf(my * SIM_MAP_SIZE + mx) & bitMB) !== 0) return true;
+    }
+  }
+  return false;
+}
+
+/** 判断切比雪夫距离 ≤ 2 的两个地面普通路路口格是否存在实际道路连通（含斜路交叉对）。 */
+export function areGroundRoadTilesConnectedWithin2(
+  tileA: number,
+  tileB: number,
+  dirMaskOf: (tile: number) => number,
+): boolean {
+  const x1 = tileA & 255;
+  const y1 = tileA >> 8;
+  const x2 = tileB & 255;
+  const y2 = tileB >> 8;
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const dist = Math.max(Math.abs(dx), Math.abs(dy));
+  if (dist === 1) return isAdjacentGroundRoadConnected(tileA, tileB, dx, dy, dirMaskOf);
+  if (dist === 2) {
+    return hasTwoStepGroundRoadBridge(
+      { x: x1, y: y1, mask: dirMaskOf(tileA) },
+      { x: x2, y: y2 },
+      dirMaskOf,
+    );
+  }
+  return false;
+}
+
+interface BoundedIntersectionUnion {
+  readonly parent: Int32Array;
+  readonly minX: Uint8Array;
+  readonly maxX: Uint8Array;
+  readonly minY: Uint8Array;
+  readonly maxY: Uint8Array;
+}
+
+function tryBoundedMerge(uf: BoundedIntersectionUnion, idxA: number, idxB: number): boolean {
+  const ra = ufFind(uf.parent, idxA);
+  const rb = ufFind(uf.parent, idxB);
+  if (ra === rb) return false;
+  const nextMinX = Math.min(u8(uf.minX, ra), u8(uf.minX, rb));
+  const nextMaxX = Math.max(u8(uf.maxX, ra), u8(uf.maxX, rb));
+  const nextMinY = Math.min(u8(uf.minY, ra), u8(uf.minY, rb));
+  const nextMaxY = Math.max(u8(uf.maxY, ra), u8(uf.maxY, rb));
+  if (nextMaxX - nextMinX > 2 || nextMaxY - nextMinY > 2) return false;
+  const root = Math.min(ra, rb);
+  const child = Math.max(ra, rb);
+  uf.parent[child] = root;
+  uf.minX[root] = nextMinX;
+  uf.maxX[root] = nextMaxX;
+  uf.minY[root] = nextMinY;
+  uf.maxY[root] = nextMaxY;
+  return true;
+}
+
+function tryUnionNeighborCoord(
+  idx: number,
+  tile: number,
+  coord: { nx: number; ny: number },
+  uf: BoundedIntersectionUnion,
+  lookup: { getIdx: (tile: number) => number; dirMaskOf: (tile: number) => number },
+): boolean {
+  if (coord.nx < 0 || coord.ny < 0 || coord.nx >= SIM_MAP_SIZE || coord.ny >= SIM_MAP_SIZE) {
+    return false;
+  }
+  const nbTile = coord.ny * SIM_MAP_SIZE + coord.nx;
+  const nbIdx = lookup.getIdx(nbTile);
+  if (nbIdx < 0) return false;
+  if (!areGroundRoadTilesConnectedWithin2(nbTile, tile, lookup.dirMaskOf)) return false;
+  return tryBoundedMerge(uf, nbIdx, idx);
+}
+
 function unionPrecedingNeighbors(
   idx: number,
   tile: number,
-  uf: { parent: Int32Array; rank: Uint8Array },
-  scratch: TopologyScratch,
+  uf: BoundedIntersectionUnion,
+  lookup: { getIdx: (tile: number) => number; dirMaskOf: (tile: number) => number },
 ): boolean {
   const x = tile & 255;
   const y = tile >> 8;
@@ -591,32 +684,61 @@ function unionPrecedingNeighbors(
   for (let k = 0; k < PRECEDING_MERGE_DX.length; k++) {
     const nx = x + (PRECEDING_MERGE_DX[k] ?? 0);
     const ny = y + (PRECEDING_MERGE_DY[k] ?? 0);
-    if (nx < 0 || ny < 0 || nx >= SIM_MAP_SIZE || ny >= SIM_MAP_SIZE) continue;
-    const nbIdx = i32(scratch.interIndexByTile, ny * SIM_MAP_SIZE + nx);
-    if (nbIdx >= 0) {
-      ufUnion(uf.parent, uf.rank, nbIdx, idx);
+    if (tryUnionNeighborCoord(idx, tile, { nx, ny }, uf, lookup)) {
       merged = true;
     }
   }
   return merged;
 }
 
-function unionNearbyIntersectionTiles(
+/**
+ * 对按格索引升序排列的路口候选集合执行「道路连通 + 切比雪夫直径 ≤ 2 封顶」的确定性合并。
+ */
+export function mergeConnectedIntersectionTiles(
   interTiles: readonly number[],
-  scratch: TopologyScratch,
+  lookup: {
+    setIdx?: (tile: number, idx: number) => void;
+    getIdx: (tile: number) => number;
+    dirMaskOf: (tile: number) => number;
+  },
 ): { parent: Int32Array; anyMerged: boolean } {
   const count = interTiles.length;
-  const uf = { parent: new Int32Array(count), rank: new Uint8Array(count) };
+  const uf: BoundedIntersectionUnion = {
+    parent: new Int32Array(count),
+    minX: new Uint8Array(count),
+    maxX: new Uint8Array(count),
+    minY: new Uint8Array(count),
+    maxY: new Uint8Array(count),
+  };
   let anyMerged = false;
   for (let i = 0; i < count; i++) {
-    uf.parent[i] = i;
     const tile = interTiles[i] ?? 0;
-    scratch.interIndexByTile[tile] = i;
-    if (unionPrecedingNeighbors(i, tile, uf, scratch)) {
+    const x = tile & 255;
+    const y = tile >> 8;
+    uf.parent[i] = i;
+    uf.minX[i] = x;
+    uf.maxX[i] = x;
+    uf.minY[i] = y;
+    uf.maxY[i] = y;
+    lookup.setIdx?.(tile, i);
+    if (unionPrecedingNeighbors(i, tile, uf, lookup)) {
       anyMerged = true;
     }
   }
   return { parent: uf.parent, anyMerged };
+}
+
+function unionNearbyIntersectionTiles(
+  interTiles: readonly number[],
+  scratch: TopologyScratch,
+): { parent: Int32Array; anyMerged: boolean } {
+  return mergeConnectedIntersectionTiles(interTiles, {
+    setIdx: (tile, idx) => {
+      scratch.interIndexByTile[tile] = idx;
+    },
+    getIdx: (tile) => i32(scratch.interIndexByTile, tile),
+    dirMaskOf: (tile) => u8(scratch.dirMask, tile),
+  });
 }
 
 function isInternalGroupLeg(
@@ -743,11 +865,12 @@ function buildNodesAndIntersections(
   state.intersections.tileToSlot.clear();
 
   markDiagonalCrossings(scratch);
-  const orderedJunctions = collectSortedJunctionKeys(state, scratch);
+  pruneStaleIntersectionOverrides(state, scratch);
+  const orderedJunctions = collectSortedJunctionKeys(scratch);
   const groundInterTiles: number[] = [];
   const otherKeys: number[] = [];
   for (const key of orderedJunctions) {
-    if (isGroundIntersectionKey(state, scratch, key)) {
+    if (isGroundIntersectionKey(scratch, key)) {
       groundInterTiles.push(key);
     } else {
       otherKeys.push(key);
@@ -1017,7 +1140,7 @@ export function rebuildRoadGridAndGraph(
 ): RoadGraph {
   const scratch = SHARED_SCRATCH;
   try {
-    const bridgeFacilities = rebuildStaticObjectGrids(state);
+    const bridgeFacilities = resetRoadGridsAndCollectBridgeFacilities(state);
     const sortedSlots = getSortedRoadSlots(state);
     const operationalSlots = populateRoadGridsAndTopology(state, sortedSlots, scratch);
     if (bridgeFacilities.length > 0) {

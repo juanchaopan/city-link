@@ -360,7 +360,14 @@ async function loadBaselineUnappliedCredits(params: {
 }
 
 function changesNeedTerrain(changes: SyncChanges): boolean {
-  return changes.roadsUpsert.length > 0 || changes.clearedForestTiles > 0;
+  if (changes.roadsUpsert.length > 0 || changes.clearedForestTiles > 0) {
+    return true;
+  }
+  return changes.objectsUpsert.some(
+    (obj) =>
+      obj.kind === 'transport_facility' &&
+      (obj.subtype === 'ramp' || obj.subtype === 'interchange'),
+  );
 }
 
 async function loadTerrainViewIfNeeded(

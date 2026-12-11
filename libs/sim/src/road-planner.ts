@@ -18,9 +18,11 @@ import {
   concatRoadSegments,
   countBuildingPopulation,
   createRoadOccupancyFromState,
+  EMPTY_TILE_ROAD_INFO,
   getRoadUnlockLevel,
   hasNormalRoadAdjacentToRect,
   isRoadGradeUnlocked,
+  resolveRoadTileTerrainKind,
 } from './road-geometry';
 import type {
   BridgeSpanInfo,
@@ -28,11 +30,11 @@ import type {
   GridPoint,
   RoadOccupancyLookup,
   RoadPathErrorCode,
-  RoadTileTerrainKind,
   TileExistingRoadInfo,
 } from './road-geometry';
 import {
   analyzePlannedIntersections,
+  collectHighwayContinuationTiles,
   detectAutoInterchanges,
   detectAutoRamps,
 } from './road-templates';
@@ -47,13 +49,14 @@ import type {
 import { getRoadSegment, getRoadSegmentTiles, SIM_MAP_SIZE, SIM_TILE_COUNT } from './sim-state';
 import type { CitySimState } from './sim-state';
 import { getRoadCostConfig } from './sync-costs';
-import { hasForestAt, tileIndexOf } from './terrain-view';
+import { hasForestAt, isSlopeTile, tileIndexOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
 
 export type { InterchangeTemplateKind, RampTemplateKind };
 
 /** 道路规划预览错误码集合。 */
-export type RoadPlanErrorCode = RoadPathErrorCode | TemplateErrorCode | 'LEVEL_LOCKED';
+export type RoadPlanErrorCode =
+  RoadPathErrorCode | TemplateErrorCode | 'LEVEL_LOCKED' | 'ROAD_BUSY' | 'NO_CHANGES';
 
 /** 单格道路在本次规划中的变更类型。 */
 export type PlannedRoadTileAction = 'new' | 'upgrade' | 'downgrade' | 'unchanged';
@@ -207,34 +210,37 @@ function resolveSameLayerExisting(
   };
 }
 
-function oldTerrainKindForSameLayer(
-  tile: ClassifiedRoadTile,
-  oldGrade: RoadGrade,
-  oldElevated: boolean,
-  info: TileExistingRoadInfo,
-): RoadTileTerrainKind {
-  if (tile.isBridge) return 'bridge';
-  if (oldGrade === 'highway') {
-    if (info.hasGroundNormal) return oldElevated ? 'elevated_over' : 'overpass';
-  } else if (info.hasGroundHighway) {
-    return 'overpass';
-  }
-  return tile.terrainKind === 'slope' ? 'slope' : 'flat';
-}
-
 function evaluateExistingLayerTile(ctx: {
   tile: ClassifiedRoadTile;
   sameLayer: { segmentId: number; grade: RoadGrade; elevated: boolean };
-  info: TileExistingRoadInfo;
+  terrain: SimTerrainView;
   targetGrade: RoadGrade;
   targetElevated: boolean;
   newMaint: number;
   needsForestClear: boolean;
   config: BalanceConfig;
 }): { tile: PlannedRoadTile; tileCost: number; maintDelta: number } {
-  const { tile, sameLayer, info, targetGrade, targetElevated, newMaint, needsForestClear, config } =
-    ctx;
-  const oldKind = oldTerrainKindForSameLayer(tile, sameLayer.grade, sameLayer.elevated, info);
+  const {
+    tile,
+    sameLayer,
+    terrain,
+    targetGrade,
+    targetElevated,
+    newMaint,
+    needsForestClear,
+    config,
+  } = ctx;
+  const baseKind = tile.isBridge
+    ? 'bridge'
+    : isSlopeTile(terrain, tile.x, tile.y)
+      ? 'slope'
+      : 'flat';
+  const oldKind = resolveRoadTileTerrainKind(
+    baseKind,
+    sameLayer.grade,
+    sameLayer.elevated,
+    EMPTY_TILE_ROAD_INFO,
+  );
   const oldCost = computeRoadTileUnitCost(sameLayer.grade, sameLayer.elevated, oldKind, config);
   const oldMaint = getRoadCostConfig(sameLayer.grade, sameLayer.elevated, config).dailyMaintenance;
   const isSame = sameLayer.grade === targetGrade && sameLayer.elevated === targetElevated;
@@ -268,60 +274,126 @@ interface EvaluatedRoadTiles {
   readonly hasNew: boolean;
   readonly hasUpgrade: boolean;
   readonly hasDowngrade: boolean;
+  readonly hasBusyRoad: boolean;
+}
+
+function isSegmentBusyForPlan(
+  state: CitySimState,
+  segId: number,
+  sharedCount: number,
+  ctx: { planLength: number; action: PlannedRoadTileAction },
+): boolean {
+  const seg = getRoadSegment(state, segId);
+  if (!seg || seg.status === 'active') return false;
+  return (
+    ctx.action === 'upgrade' ||
+    ctx.action === 'downgrade' ||
+    sharedCount >= 2 ||
+    ctx.planLength === 1 ||
+    seg.tiles.length === 1
+  );
+}
+
+interface EvalAccum {
+  tiles: PlannedRoadTile[];
+  sharedCountBySeg: Map<number, number>;
+  roadCost: number;
+  roadFullCost: number;
+  dailyMaintenanceDelta: number;
+  hasNew: boolean;
+  hasUpgrade: boolean;
+  hasDowngrade: boolean;
+  hasBusyRoad: boolean;
+}
+
+function accumulatePlannedTile(
+  tile: ClassifiedRoadTile,
+  ctx: {
+    state: CitySimState;
+    planLength: number;
+    grade: RoadGrade;
+    elevated: boolean;
+    newMaint: number;
+    existingRoads: RoadOccupancyLookup;
+    highwayContinuationTiles: ReadonlySet<number>;
+    terrain: SimTerrainView;
+    clearedForestBits: Uint8Array;
+    config: BalanceConfig;
+  },
+  acc: EvalAccum,
+): void {
+  const info = ctx.existingRoads(tile.tileIndex);
+  const sameLayer = resolveSameLayerExisting(
+    ctx.grade,
+    info,
+    ctx.highwayContinuationTiles.has(tile.tileIndex),
+  );
+  const needsForestClear = hasForestAt(ctx.terrain, ctx.clearedForestBits, tile.tileIndex);
+  acc.roadFullCost += tile.unitCost;
+
+  if (!sameLayer) {
+    acc.hasNew = true;
+    acc.roadCost += tile.unitCost;
+    acc.dailyMaintenanceDelta += ctx.newMaint;
+    acc.tiles.push({ ...tile, action: 'new', tileCost: tile.unitCost, needsForestClear });
+    return;
+  }
+
+  const res = evaluateExistingLayerTile({
+    tile,
+    sameLayer,
+    terrain: ctx.terrain,
+    targetGrade: ctx.grade,
+    targetElevated: ctx.elevated,
+    newMaint: ctx.newMaint,
+    needsForestClear,
+    config: ctx.config,
+  });
+  const nextShared = (acc.sharedCountBySeg.get(sameLayer.segmentId) ?? 0) + 1;
+  acc.sharedCountBySeg.set(sameLayer.segmentId, nextShared);
+  if (
+    isSegmentBusyForPlan(ctx.state, sameLayer.segmentId, nextShared, {
+      planLength: ctx.planLength,
+      action: res.tile.action,
+    })
+  ) {
+    acc.hasBusyRoad = true;
+  }
+  if (res.tile.action === 'upgrade') acc.hasUpgrade = true;
+  if (res.tile.action === 'downgrade') acc.hasDowngrade = true;
+  acc.roadCost += res.tileCost;
+  acc.dailyMaintenanceDelta += res.maintDelta;
+  acc.tiles.push(res.tile);
 }
 
 function evaluatePlannedRoadTiles(ctx: {
+  state: CitySimState;
   classifiedTiles: readonly ClassifiedRoadTile[];
   grade: RoadGrade;
   elevated: boolean;
   existingRoads: RoadOccupancyLookup;
-  isCollinearHighway: boolean;
+  highwayContinuationTiles: ReadonlySet<number>;
   terrain: SimTerrainView;
   clearedForestBits: Uint8Array;
   config: BalanceConfig;
 }): EvaluatedRoadTiles {
-  const { classifiedTiles, grade, elevated, existingRoads, isCollinearHighway, config } = ctx;
-  const newMaint = getRoadCostConfig(grade, elevated, config).dailyMaintenance;
-  const tiles: PlannedRoadTile[] = [];
-  let roadCost = 0;
-  let roadFullCost = 0;
-  let dailyMaintenanceDelta = 0;
-  let hasNew = false;
-  let hasUpgrade = false;
-  let hasDowngrade = false;
-
-  for (const tile of classifiedTiles) {
-    const info = existingRoads(tile.tileIndex);
-    const sameLayer = resolveSameLayerExisting(grade, info, isCollinearHighway);
-    const needsForestClear = hasForestAt(ctx.terrain, ctx.clearedForestBits, tile.tileIndex);
-    roadFullCost += tile.unitCost;
-
-    if (!sameLayer) {
-      hasNew = true;
-      roadCost += tile.unitCost;
-      dailyMaintenanceDelta += newMaint;
-      tiles.push({ ...tile, action: 'new', tileCost: tile.unitCost, needsForestClear });
-      continue;
-    }
-
-    const res = evaluateExistingLayerTile({
-      tile,
-      sameLayer,
-      info,
-      targetGrade: grade,
-      targetElevated: elevated,
-      newMaint,
-      needsForestClear,
-      config,
-    });
-    if (res.tile.action === 'upgrade') hasUpgrade = true;
-    if (res.tile.action === 'downgrade') hasDowngrade = true;
-    roadCost += res.tileCost;
-    dailyMaintenanceDelta += res.maintDelta;
-    tiles.push(res.tile);
+  const newMaint = getRoadCostConfig(ctx.grade, ctx.elevated, ctx.config).dailyMaintenance;
+  const acc: EvalAccum = {
+    tiles: [],
+    sharedCountBySeg: new Map<number, number>(),
+    roadCost: 0,
+    roadFullCost: 0,
+    dailyMaintenanceDelta: 0,
+    hasNew: false,
+    hasUpgrade: false,
+    hasDowngrade: false,
+    hasBusyRoad: false,
+  };
+  const stepCtx = { ...ctx, planLength: ctx.classifiedTiles.length, newMaint };
+  for (const tile of ctx.classifiedTiles) {
+    accumulatePlannedTile(tile, stepCtx, acc);
   }
-
-  return { tiles, roadCost, roadFullCost, dailyMaintenanceDelta, hasNew, hasUpgrade, hasDowngrade };
+  return acc;
 }
 
 function collectExtraForestAndBuildings(
@@ -399,27 +471,20 @@ function computeRoadDurationForPlan(
   return baseSec;
 }
 
-function checkCollinearHighwayPlan(
-  grade: RoadGrade,
-  pathTiles: readonly number[],
-  existingRoads: RoadOccupancyLookup,
-): boolean {
-  if (grade !== 'highway' || pathTiles.length < 2) return false;
-  for (const t of pathTiles) {
-    const info = existingRoads(t);
-    if (!info.hasGroundHighway && !info.hasElevatedHighway) return false;
-  }
-  return true;
-}
+const EMPTY_NUMBER_SET: ReadonlySet<number> = new Set();
 
 function collectPlanErrors(ctx: {
   unlocked: boolean;
+  hasBusyRoad: boolean;
+  noChanges: boolean;
   pathErrors: readonly RoadPathErrorCode[];
   interErrors: readonly TemplateErrorCode[];
   interchanges: readonly PlannedInterchangeItem[];
 }): RoadPlanErrorCode[] {
   const errors = new Set<RoadPlanErrorCode>();
   if (!ctx.unlocked) errors.add('LEVEL_LOCKED');
+  if (ctx.hasBusyRoad) errors.add('ROAD_BUSY');
+  if (ctx.noChanges) errors.add('NO_CHANGES');
   for (const e of ctx.pathErrors) errors.add(e);
   for (const e of ctx.interErrors) errors.add(e);
   for (const ic of ctx.interchanges) {
@@ -444,13 +509,17 @@ export function previewRoadPlan(
     { tiles: pathTiles, grade: input.grade, elevated, terrain, existingRoads },
     config,
   );
-  const isCollinearHighway = checkCollinearHighwayPlan(input.grade, pathTiles, existingRoads);
+  const highwayContinuationTiles =
+    input.grade === 'highway'
+      ? collectHighwayContinuationTiles(state, pathTiles)
+      : EMPTY_NUMBER_SET;
   const evalRes = evaluatePlannedRoadTiles({
+    state,
     classifiedTiles: classified.tiles,
     grade: input.grade,
     elevated,
     existingRoads,
-    isCollinearHighway,
+    highwayContinuationTiles,
     terrain,
     clearedForestBits: state.clearedForestBits,
     config,
@@ -570,17 +639,26 @@ interface AssemblePreviewContext {
   readonly config: BalanceConfig;
 }
 
+function isNoChangesRoadPlan(ctx: AssemblePreviewContext, clearedForestCount: number): boolean {
+  if (ctx.pathTiles.length === 0 || clearedForestCount > 0) return false;
+  if (ctx.evalRes.hasNew || ctx.evalRes.hasUpgrade || ctx.evalRes.hasDowngrade) return false;
+  if (ctx.ramps.some((r) => r.status === 'valid')) return false;
+  return !ctx.interchanges.some((ic) => ic.status === 'valid');
+}
+
 function assembleRoadPlanPreview(ctx: AssemblePreviewContext): RoadPlanPreview {
-  const errorCodes = collectPlanErrors({
-    unlocked: isRoadGradeUnlocked(ctx.state.level, ctx.input.grade),
-    pathErrors: ctx.classified.errorCodes,
-    interErrors: ctx.interAnalysis.errorCodes,
-    interchanges: ctx.interchanges,
-  });
   const extras = collectExtraForestAndBuildings(ctx.state, ctx.terrain, ctx.pathTiles, [
     ...ctx.ramps,
     ...ctx.interchanges,
   ]);
+  const errorCodes = collectPlanErrors({
+    unlocked: isRoadGradeUnlocked(ctx.state.level, ctx.input.grade),
+    hasBusyRoad: ctx.evalRes.hasBusyRoad,
+    noChanges: isNoChangesRoadPlan(ctx, extras.clearedForestTiles.length),
+    pathErrors: ctx.classified.errorCodes,
+    interErrors: ctx.interAnalysis.errorCodes,
+    interchanges: ctx.interchanges,
+  });
   const facTotals = sumFacilityPreviewTotals(ctx.ramps, ctx.interchanges);
   const fin = computePreviewFinanceAndTiming({
     money: ctx.state.money,
@@ -731,22 +809,13 @@ function resolveDemolishSelection(
   }
 
   const roadSegmentIds = Array.from(sets.roads)
-    .filter((id) => {
-      const seg = getRoadSegment(state, id);
-      return seg !== undefined && seg.status !== 'demolishing';
-    })
+    .filter((id) => getRoadSegment(state, id)?.status === 'active')
     .sort((a, b) => a - b);
   const buildingIds = Array.from(sets.buildings)
-    .filter((id) => {
-      const b = state.buildings.get(id);
-      return b !== undefined && b.status !== 'demolishing';
-    })
+    .filter((id) => state.buildings.get(id)?.status === 'active')
     .sort((a, b) => a - b);
   const facilityIds = Array.from(sets.facilities)
-    .filter((id) => {
-      const f = state.facilities.get(id);
-      return f !== undefined && f.status !== 'demolishing';
-    })
+    .filter((id) => state.facilities.get(id)?.status === 'active')
     .sort((a, b) => a - b);
 
   return { roadSegmentIds, buildingIds, facilityIds };

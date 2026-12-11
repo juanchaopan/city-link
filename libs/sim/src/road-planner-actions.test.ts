@@ -18,6 +18,8 @@ import {
   getIntersectionAtTile,
   getRoadSegment,
   isForestCleared,
+  listRoadSegments,
+  setIntersectionOverride,
   SIM_MAP_SIZE,
   upsertBuilding,
 } from './sim-state';
@@ -349,5 +351,263 @@ describe('road-planner & road-actions', () => {
 
     scheduler.tick(state, 150_100); // 搬空满 120s 移除
     expect(state.buildings.has(401)).toBe(false);
+  });
+
+  it('C1：短工期 5s 两车道在 6s 完工后，9.9s 撤销仍全额退还并删除路段', () => {
+    const terrain = createFlatTerrain();
+    const state = createCitySimState({ level: 4, money: 500_000 });
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+
+    const plan = previewRoadPlan(state, terrain, {
+      grade: 'two_lane',
+      waypoints: [
+        { x: 10, y: 10 },
+        { x: 12, y: 10 }, // 3 格 = 12,000, 工期 5s
+      ],
+    });
+    const cRoad = commitRoadPlan(state, terrain, plan, 1_000);
+    expect(cRoad.ok).toBe(true);
+    if (!cRoad.ok) return;
+    scheduler.tick(state, 7_000); // 已过 5s 完工
+    expect(getRoadSegment(state, cRoad.createdRoadIds[0] ?? 0)?.status).toBe('active');
+    const u99 = undoLastAction(state, cRoad.undoRecord, 10_900); // 9.9s 仍在撤销窗内
+    expect(u99.ok).toBe(true);
+    expect(state.money).toBe(500_000);
+    expect(state.roads.count).toBe(0);
+  });
+
+  it('C2：清森林工程 toLevel=0 支持撤销恢复位图与超时按比例取消；拆除 finishAt===startedAt；超时取消报 CONSTRUCTION_ALREADY_FINISHED', () => {
+    const terrain = createFlatTerrain();
+    for (let x = 2; x <= 6; x++) {
+      terrain.surface[tileIndexOf(x, 2)] = TERRAIN_SURFACE.FOREST; // 5 格 = 15s 清森林工期
+    }
+    const state = createCitySimState({ level: 4, money: 500_000 });
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+
+    const brush = previewClearForest(state, terrain, { x0: 2, y0: 2, x1: 6, y1: 2 });
+    const cForest1 = commitClearForest(state, terrain, brush, 20_000);
+    expect(cForest1.ok).toBe(true);
+    if (!cForest1.ok) return;
+    expect(cForest1.syncDelta.constructionsUpsert[0]).toMatchObject({
+      kind: 'build',
+      fromLevel: 0,
+      toLevel: 0,
+    });
+    const cancelWithinUndo = cancelConstruction(
+      state,
+      cForest1.createdConstructionIds[0] ?? 0,
+      25_000,
+    );
+    expect(cancelWithinUndo).toMatchObject({
+      ok: true,
+      fullRefund: true,
+      refunded: brush.totalCost,
+    });
+    expect(isForestCleared(state, tileIndexOf(2, 2))).toBe(false);
+
+    // 超过 10s 但在 15s 工期内（+12s，剩 3/15 = 20%）：按比例退款不恢复位图
+    const cForest2 = commitClearForest(state, terrain, brush, 30_000);
+    expect(cForest2.ok).toBe(true);
+    if (!cForest2.ok) return;
+    const cancelProrated = cancelConstruction(
+      state,
+      cForest2.createdConstructionIds[0] ?? 0,
+      42_000,
+    );
+    expect(cancelProrated).toMatchObject({
+      ok: true,
+      fullRefund: false,
+      refunded: Math.floor((brush.totalCost * 3) / 15),
+    });
+    expect(isForestCleared(state, tileIndexOf(2, 2))).toBe(true);
+
+    // 拆除工程 finishAt === startedAt；普通工程超过 finishAt 且超过 undoUntil 取消报 CONSTRUCTION_ALREADY_FINISHED
+    const plan = previewRoadPlan(state, terrain, {
+      grade: 'two_lane',
+      waypoints: [
+        { x: 10, y: 10 },
+        { x: 12, y: 10 },
+      ],
+    });
+    const cRoad2 = commitRoadPlan(state, terrain, plan, 60_000);
+    expect(cRoad2.ok).toBe(true);
+    if (!cRoad2.ok) return;
+    expect(cancelConstruction(state, cRoad2.createdConstructionIds[0] ?? 0, 75_000)).toEqual({
+      ok: false,
+      errorCode: 'CONSTRUCTION_ALREADY_FINISHED',
+    });
+    scheduler.tick(state, 75_000);
+    const demoPrev = previewDemolish(state, { roadSegmentIds: [cRoad2.createdRoadIds[0] ?? 0] });
+    const cDemo = commitDemolish(state, demoPrev, 80_000);
+    expect(cDemo).toMatchObject({
+      ok: true,
+      syncDelta: {
+        constructionsUpsert: [{ finishAt: 80_000, undoUntil: 90_000 }],
+      },
+    });
+  });
+
+  it('C3 & C8：拒绝同级重画 NO_CHANGES、拒绝触碰在建/升级/拆除中路段 ROAD_BUSY、局部换等级拆分旧段且升级开工保持旧等级', () => {
+    const terrain = createFlatTerrain();
+    const state = createCitySimState({ level: 4, money: 500_000 });
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+
+    // 1) 新建 6 格两车道 (10..15, 20)
+    const basePlan = previewRoadPlan(state, terrain, {
+      grade: 'two_lane',
+      waypoints: [
+        { x: 10, y: 20 },
+        { x: 15, y: 20 },
+      ],
+    });
+    const cBase = commitRoadPlan(state, terrain, basePlan, 1_000);
+    expect(cBase.ok).toBe(true);
+    if (!cBase.ok) return;
+    const baseId = cBase.createdRoadIds[0] ?? 0;
+
+    // 施工期间禁止拆除，也禁止重叠换等级（ROAD_BUSY）
+    expect(previewDemolish(state, { roadSegmentIds: [baseId] }).valid).toBe(false);
+    const busyUp = previewRoadPlan(state, terrain, {
+      grade: 'four_lane',
+      waypoints: [
+        { x: 11, y: 20 },
+        { x: 13, y: 20 },
+      ],
+    });
+    expect(busyUp.valid).toBe(false);
+    expect(busyUp.errorCodes).toContain('ROAD_BUSY');
+
+    // 完工后同级重画必须返回 NO_CHANGES
+    scheduler.tick(state, 20_000);
+    const sameRedraw = previewRoadPlan(state, terrain, {
+      grade: 'two_lane',
+      waypoints: [
+        { x: 11, y: 20 },
+        { x: 14, y: 20 },
+      ],
+    });
+    expect(sameRedraw.valid).toBe(false);
+    expect(sameRedraw.errorCodes).toContain('NO_CHANGES');
+
+    // 2) 局部换等级：仅把中间 2 格 (12..13, 20) 升为四车道 -> 拆分裁剪旧段为 [10,11] 与 [14,15]，新段保持旧等级 two_lane 开工
+    const partialUp = previewRoadPlan(state, terrain, {
+      grade: 'four_lane',
+      waypoints: [
+        { x: 12, y: 20 },
+        { x: 13, y: 20 },
+      ],
+    });
+    expect(partialUp.valid).toBe(true);
+    expect(partialUp.totalCost).toBe(12_000);
+    const cPart = commitRoadPlan(state, terrain, partialUp, 30_000);
+    expect(cPart.ok).toBe(true);
+    if (!cPart.ok) return;
+
+    // 旧段已被移除并拆成 2 个裁剪段 + 1 个升级段，绝无同层重叠格
+    expect(cPart.syncDelta.roadsRemove).toEqual([baseId]);
+    const allRoads = listRoadSegments(state);
+    expect(allRoads).toHaveLength(3);
+    const seenTiles = new Set<number>();
+    for (const r of allRoads) {
+      for (const t of r.tiles) {
+        expect(seenTiles.has(t)).toBe(false);
+        seenTiles.add(t);
+      }
+    }
+    expect(seenTiles.size).toBe(6);
+    // C8：升级开工 syncDelta.roadsUpsert 中保持旧等级 two_lane，工程记录携带 upgrade 1->2
+    const upRoadId = cPart.createdRoadIds[0] ?? 0;
+    expect(cPart.syncDelta.roadsUpsert.find((r) => r.id === upRoadId)?.grade).toBe('two_lane');
+    expect(cPart.syncDelta.constructionsUpsert[0]).toMatchObject({
+      objectId: upRoadId,
+      kind: 'upgrade',
+      fromLevel: 1,
+      toLevel: 2,
+      paid: 12_000,
+    });
+
+    // 撤销局部换等级后完整恢复原单段
+    const uPart = undoLastAction(state, cPart.undoRecord, 35_000);
+    expect(uPart.ok).toBe(true);
+    expect(listRoadSegments(state)).toHaveLength(1);
+    expect(getRoadSegment(state, baseId)?.tiles).toHaveLength(6);
+  });
+
+  it('C4 & C11 & C12：高速端点续修不重复计费；多工程批次单删后拒绝整批撤销防双退；D3 切回默认路口类型清理旧覆写', () => {
+    const terrain = createFlatTerrain();
+    const state = createCitySimState({ level: 8, money: 10_000_000 });
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+
+    // C4：高速端点续修不弹立交且共享端点不重复计费
+    addRoadSegment(state, {
+      grade: 'highway',
+      elevated: false,
+      tiles: snapToEightDirections(10, 40, 15, 40).tiles,
+    });
+    const hwExt = previewRoadPlan(state, terrain, {
+      grade: 'highway',
+      elevated: false,
+      waypoints: [
+        { x: 15, y: 40 },
+        { x: 18, y: 40 }, // 4 格，其中 (15,40) 为共享端点不收费，仅收 3 * 35_000
+      ],
+    });
+    expect(hwExt.valid).toBe(true);
+    expect(hwExt.interchanges).toHaveLength(0);
+    expect(hwExt.roadCost).toBe(3 * 35_000);
+
+    // C11：普通路 + 自动匝道形成 2 个工程，先单独取消匝道后整批撤销必须拒绝防双退
+    const roadWithRamp = previewRoadPlan(state, terrain, {
+      grade: 'two_lane',
+      waypoints: [
+        { x: 12, y: 45 },
+        { x: 12, y: 41 },
+      ],
+    });
+    expect(roadWithRamp.ramps).toHaveLength(1);
+    const moneyBefore = state.money;
+    const cMulti = commitRoadPlan(state, terrain, roadWithRamp, 10_000);
+    expect(cMulti.ok).toBe(true);
+    if (!cMulti.ok) return;
+    expect(cMulti.createdConstructionIds).toHaveLength(2);
+    // 5s 后路完工但保留至 10s，先单独取消匝道工程
+    scheduler.tick(state, 16_000);
+    const cancelRamp = cancelConstruction(state, cMulti.createdConstructionIds[1] ?? 0, 17_000);
+    expect(cancelRamp.ok).toBe(true);
+    // 再尝试整批撤销必须被拒绝（防止双倍退款）
+    expect(undoLastAction(state, cMulti.undoRecord, 18_000)).toEqual({
+      ok: false,
+      errorCode: 'UNDO_NOT_APPLICABLE',
+    });
+    expect(state.money).toBeLessThan(moneyBefore);
+
+    // C12：已有路口覆写为 roundabout，在 D3 预览切回默认 signal 后删除旧覆写
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: snapToEightDirections(30, 30, 36, 30).tiles,
+    });
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: snapToEightDirections(33, 28, 33, 30).tiles,
+    });
+    const jTile = tileIndexOf(33, 30);
+    setIntersectionOverride(state, jTile, 'roundabout');
+    const d3Revert = previewRoadPlan(state, terrain, {
+      grade: 'two_lane',
+      waypoints: [
+        { x: 33, y: 30 },
+        { x: 33, y: 33 },
+      ],
+      intersectionOverrides: { [jTile]: 'signal' },
+    });
+    const cRevert = commitRoadPlan(state, terrain, d3Revert, 50_000);
+    expect(cRevert.ok).toBe(true);
+    expect(state.intersectionOverrides.has(jTile)).toBe(false);
+    if (cRevert.ok) {
+      undoLastAction(state, cRevert.undoRecord, 52_000);
+      expect(state.intersectionOverrides.get(jTile)).toBe('roundabout');
+    }
   });
 });

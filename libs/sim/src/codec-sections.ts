@@ -28,7 +28,8 @@ const MAX_BUILDING_FOOTPRINT_DIM = 16;
 const MAX_FACILITY_FOOTPRINT_DIM = 64;
 const MAX_ZONE_PATCHES = MAP_TILE_COUNT;
 const MAX_BUILDINGS = 65_536;
-const MAX_ROADS = 65_536;
+const MAX_ROADS = 16_384;
+const MAX_TOTAL_ROAD_TILES = 262_144;
 const MAX_RAILS = 65_536;
 const MAX_FACILITIES = 16_384;
 const MAX_CONSTRUCTIONS = 16_384;
@@ -162,6 +163,12 @@ export function decodeIntersectionKind(code: number): IntersectionKind {
   return codeToEnum(INTERSECTION_KINDS, code, 'IntersectionKind');
 }
 
+function assertSectionExhausted(reader: ByteReader, label: string): void {
+  if (reader.remaining() !== 0) {
+    throw new Error(`Trailing bytes in ${label} section: ${String(reader.remaining())} unread`);
+  }
+}
+
 function assertZonePatchBounds(start: number, runCount: number): void {
   if (
     !Number.isSafeInteger(start) ||
@@ -265,6 +272,7 @@ export function decodeZonePatchesSection(bytes: Uint8Array): ZonePatch[] {
     assertZonePatchBounds(start, runCount);
     result.push({ start, count: runCount, zone, densityCap });
   }
+  assertSectionExhausted(reader, 'zonePatches');
   return result;
 }
 
@@ -362,6 +370,7 @@ export function decodeBuildingsSection(bytes: Uint8Array): SyncBuilding[] {
   for (let i = 0; i < count; i++) {
     result.push(readBuilding(reader));
   }
+  assertSectionExhausted(reader, 'buildings');
   return result;
 }
 
@@ -406,19 +415,36 @@ export function encodeRoadsSection(roads: readonly SyncRoadSegment[]): Uint8Arra
   return writer.toUint8Array();
 }
 
-/** 解码道路段列表。 */
+/** 解码道路段列表，校验 ID 唯一且 >= 1、有效长度 >= 1、总格数上限及无尾随垃圾字节。 */
 export function decodeRoadsSection(bytes: Uint8Array): SyncRoadSegment[] {
   const reader = new ByteReader(bytes);
   const count = assertBoundedCount(reader.readU32(), MAX_ROADS, 'roads');
   const result: SyncRoadSegment[] = [];
+  const seenIds = new Set<number>();
+  let totalTiles = 0;
   for (let i = 0; i < count; i++) {
     const id = reader.readU32();
+    if (id < 1) {
+      throw new Error(`Road segment ID must be >= 1, got ${String(id)}`);
+    }
+    if (seenIds.has(id)) {
+      throw new Error(`Duplicate road segment ID: ${String(id)}`);
+    }
+    seenIds.add(id);
     const grade = codeToEnum(ROAD_GRADES, reader.readU8(), 'RoadGrade');
     const elevated = reader.readBool();
     const length = reader.readU32();
+    if (length < 1) {
+      throw new Error(`Road segment #${String(id)} length must be >= 1`);
+    }
     const tiles = readTilesArray(reader);
+    totalTiles += tiles.length;
+    if (totalTiles > MAX_TOTAL_ROAD_TILES) {
+      throw new Error(`Total road tiles exceeds limit: ${String(totalTiles)}`);
+    }
     result.push({ id, grade, elevated, length, tiles });
   }
+  assertSectionExhausted(reader, 'roads');
   return result;
 }
 
@@ -446,6 +472,7 @@ export function decodeRailsSection(bytes: Uint8Array): SyncRailSegment[] {
     const tiles = readTilesArray(reader);
     result.push({ id, length, tiles });
   }
+  assertSectionExhausted(reader, 'rails');
   return result;
 }
 
@@ -503,6 +530,7 @@ export function decodeFacilitiesSection(bytes: Uint8Array): SyncFacilityObject[]
       finishAt,
     });
   }
+  assertSectionExhausted(reader, 'objects');
   return result;
 }
 
@@ -564,6 +592,7 @@ export function decodeConstructionsSection(bytes: Uint8Array): SyncConstruction[
     }
     result.push(item);
   }
+  assertSectionExhausted(reader, 'constructions');
   return result;
 }
 
@@ -618,6 +647,7 @@ export function decodeIntersectionsSection(bytes: Uint8Array): SavedIntersection
     const kind = decodeIntersectionKind(reader.readU8());
     result.push({ tileIndex, kind });
   }
+  assertSectionExhausted(reader, 'intersections');
   return result;
 }
 
@@ -649,5 +679,6 @@ export function decodeClearedForestSection(bytes: Uint8Array): ClearedForestRun[
     result.push({ start, count: runCount });
     prevEnd = start + runCount;
   }
+  assertSectionExhausted(reader, 'clearedForestRuns');
   return result;
 }

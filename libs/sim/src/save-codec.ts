@@ -224,6 +224,9 @@ function decodeLocalStateSection(bytes: Uint8Array): CitySaveLocalState {
   for (let i = 0; i < tagCount; i++) {
     seenNewTags.push(reader.readString());
   }
+  if (reader.remaining() !== 0) {
+    throw new Error(`Trailing bytes in localState section: ${String(reader.remaining())} unread`);
+  }
   return {
     localNetSinceAck,
     tutorialStep,
@@ -524,10 +527,10 @@ export function loadCitySaveIntoState(
   loadSaveObjects(state, save);
 
   const runs = save.clearedForestRuns ?? [];
-  if (runs.length > 0) {
-    applyClearedForestRuns(state, runs);
-  } else {
+  if (save.header.schemaVersion === 1 && runs.length === 0) {
     state.clearedForestTiles = save.localState.clearedForestTiles;
+  } else {
+    applyClearedForestRuns(state, runs);
   }
   for (const item of save.intersections ?? []) {
     setIntersectionOverride(state, item.tileIndex, item.kind);

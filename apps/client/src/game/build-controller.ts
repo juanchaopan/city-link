@@ -2,6 +2,7 @@ import type {
   ConstructionKind,
   RoadGrade,
   SyncChanges,
+  SyncConstruction,
   SyncFacilityObject,
 } from '@city-link/protocol';
 import {
@@ -769,6 +770,17 @@ function resolveConstructionTitle(
   return '施工工地';
 }
 
+function findActiveConstructionAtObject(
+  state: CitySimState,
+  objectId: number,
+  nowMs: number,
+): SyncConstruction | undefined {
+  if (objectId <= 0) return undefined;
+  const c = findConstructionByObjectId(state, objectId);
+  if (!c || c.kind === 'demolish' || nowMs >= c.finishAt) return undefined;
+  return c;
+}
+
 function findInspectConstructionAtTile(
   state: CitySimState,
   tileIndex: number,
@@ -781,9 +793,8 @@ function findInspectConstructionAtTile(
     state.buildingGrid[tileIndex] ?? 0,
   ];
   for (const objectId of candidates) {
-    if (objectId <= 0) continue;
-    const c = findConstructionByObjectId(state, objectId);
-    if (!c || c.kind === 'demolish') continue;
+    const c = findActiveConstructionAtObject(state, objectId, nowMs);
+    if (!c) continue;
     const totalMs = Math.max(1, c.finishAt - c.startedAt);
     const remainMs = Math.max(0, c.finishAt - nowMs);
     const canFullUndo = nowMs <= c.undoUntil;

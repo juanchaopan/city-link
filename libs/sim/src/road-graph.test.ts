@@ -5,6 +5,7 @@ import {
   addRoadSegment,
   createCitySimState,
   getIntersectionAtTile,
+  removeRoadSegment,
   ROAD_NODE_KIND,
   setIntersectionOverride,
   SIM_MAP_SIZE,
@@ -224,5 +225,84 @@ describe('road-graph', () => {
     }
     samples.sort((a, b) => a - b);
     expect(samples[2] ?? 999).toBeLessThan(10);
+  });
+
+  it('C5：未由道路连通的隔 1 格双路口不得合并，连续链式路口按切比雪夫直径 ≤ 2 封顶不吞并整排', () => {
+    // 1) 两条平行但不连通的街道各自有 T 字路口 (10,10) 与 (10,12)，中间 (10,11) 无路
+    const unconnected = createCitySimState();
+    addRoadSegment(unconnected, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: lineTiles(8, 10, 1, 0, 4),
+    });
+    addRoadSegment(unconnected, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: lineTiles(10, 8, 0, 1, 2),
+    });
+    addRoadSegment(unconnected, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: lineTiles(8, 12, 1, 0, 4),
+    });
+    addRoadSegment(unconnected, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: lineTiles(10, 12, 0, 1, 2),
+    });
+    rebuildRoadGridAndGraph(unconnected);
+    const interTop = getIntersectionAtTile(unconnected, tile(10, 10));
+    const interBottom = getIntersectionAtTile(unconnected, tile(10, 12));
+    expect(interTop).toBeDefined();
+    expect(interBottom).toBeDefined();
+    expect(interTop?.id).not.toBe(interBottom?.id);
+
+    // 2) 一条主干道每隔 2 格设 1 个十字路口：(10,30), (12,30), (14,30), (16,30)
+    const chain = createCitySimState();
+    addRoadSegment(chain, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: lineTiles(6, 30, 1, 0, 14),
+    });
+    for (const cx of [10, 12, 14, 16]) {
+      addRoadSegment(chain, {
+        grade: 'two_lane',
+        elevated: false,
+        tiles: lineTiles(cx, 28, 0, 1, 4),
+      });
+    }
+    rebuildRoadGridAndGraph(chain);
+    const id10 = getIntersectionAtTile(chain, tile(10, 30))?.id;
+    const id12 = getIntersectionAtTile(chain, tile(12, 30))?.id;
+    const id14 = getIntersectionAtTile(chain, tile(14, 30))?.id;
+    const id16 = getIntersectionAtTile(chain, tile(16, 30))?.id;
+    expect(id10).toBe(id12);
+    expect(id14).not.toBe(id10);
+    expect(id14).toBe(id16);
+  });
+
+  it('C12：拆路后接入腿数不足 3 时自动清理过时的 intersectionOverrides 恢复普通直路', () => {
+    const state = createCitySimState();
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: lineTiles(10, 20, 1, 0, 6),
+    });
+    const branchId = addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: lineTiles(13, 20, 0, 1, 3),
+    });
+    const junction = tile(13, 20);
+    setIntersectionOverride(state, junction, 'roundabout');
+    rebuildRoadGridAndGraph(state);
+    expect(getIntersectionAtTile(state, junction)?.kind).toBe('roundabout');
+    expect(state.intersectionOverrides.get(junction)).toBe('roundabout');
+
+    // 移除支路后 (13, 20) 仅剩 2 条腿 -> 自动清理覆写并恢复普通直路
+    removeRoadSegment(state, branchId);
+    rebuildRoadGridAndGraph(state);
+    expect(state.intersectionOverrides.has(junction)).toBe(false);
+    expect(getIntersectionAtTile(state, junction)).toBeUndefined();
   });
 });

@@ -1,6 +1,7 @@
 import { DEFAULT_BALANCE_CONFIG } from './config/index';
 
 export * from './config/index';
+export { decodeObjectStatus, decodeRoadGrade } from './codec-sections';
 export { crc32, sha256Hex } from './crypto';
 export { decodeUtf8, encodeUtf8 } from './binary-io';
 export {
@@ -126,7 +127,6 @@ export {
   computeRoadTileUnitCost,
   concatRoadSegments,
   countBuildingPopulation,
-  createRoadOccupancyFromSegments,
   createRoadOccupancyFromState,
   decodeRoadLevelCode,
   encodeRoadLevelCode,

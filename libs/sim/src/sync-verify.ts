@@ -23,7 +23,12 @@ import { BALANCE_CONFIG_V1, BPS_SCALE, CURRENCY_SUBUNIT_PER_YUAN } from './confi
 import type { BalanceConfig } from './config/types';
 import { integerSqrt } from './config/validate-helpers';
 import { clampInt, decayByHalfLife, floorDiv, mulDivCeil, mulDivFloor } from './fixed-math';
-import { getRoadUnlockLevel } from './road-geometry';
+import {
+  computeRoadBaseDurationSec,
+  decodeRoadLevelCode,
+  encodeRoadLevelCode,
+  getRoadUnlockLevel,
+} from './road-geometry';
 import type { CitySaveData } from './save-codec';
 import {
   applyZonePatches,
@@ -38,10 +43,16 @@ import {
 } from './sync-costs';
 import type { BudgetByService, PolicyTier } from './sync-costs';
 import {
-  computeClearForestCostFloor,
+  collectNewFacilityForestTiles,
+  collectNewRoadForestTiles,
+  collectPreExistingCoveredTiles,
+  computeEffectiveClearedForestTiles,
+  computeRoadUpgradeCosts,
   MutableRoadOccupancy,
+  recordRemovedRoadTileCredits,
   verifySingleRoadUpsert,
 } from './sync-road-verify';
+import type { RemovedRoadTileSpec } from './sync-road-verify';
 import type { SimTerrainView } from './terrain-view';
 import { createEmptyVerifiedState, VERIFIED_DATA_VERSION } from './verified-codec';
 import type {
@@ -403,7 +414,11 @@ interface InfraApplyParams {
   constructionsMap: Map<number, SyncConstruction>;
   changes: SyncChanges;
   cityLevel: number;
+  serverNow: number;
+  adSpeedups: Readonly<Record<number, number>>;
   terrain: SimTerrainView | undefined;
+  preExistingCovered: ReadonlySet<number> | undefined;
+  requiredForestOut: Set<number> | undefined;
   config: BalanceConfig;
 }
 
@@ -412,48 +427,170 @@ interface InfraApplyResult {
   rails: SyncRailSegment[];
   roadsMap: Map<number, SyncRoadSegment>;
   railsMap: Map<number, SyncRailSegment>;
+  occupancy: MutableRoadOccupancy | undefined;
   infraBuildCostFloor: number;
   infraBuildCostById: Map<number, number>;
+}
+
+function findPendingRoadUpgradeConstruction(
+  constructionsMap: ReadonlyMap<number, SyncConstruction>,
+  road: SyncRoadSegment,
+  prev: SyncRoadSegment,
+): SyncConstruction | undefined {
+  if (road.grade === prev.grade && road.elevated === prev.elevated) return undefined;
+  const targetLevel = encodeRoadLevelCode(road.grade, road.elevated);
+  let matched: SyncConstruction | undefined;
+  for (const item of constructionsMap.values()) {
+    if (item.objectId === road.id && item.kind === 'upgrade' && item.toLevel === targetLevel) {
+      if (!matched || item.startedAt >= matched.startedAt) matched = item;
+    }
+  }
+  return matched;
+}
+
+function resolveRoadUpgradeCompletion(
+  params: {
+    verifiedRoad: SyncRoadSegment;
+    rawCostFloor: number;
+    prev: SyncRoadSegment;
+    activeUpgrade: SyncConstruction;
+    serverNow: number;
+    adSpeedups: Readonly<Record<number, number>>;
+  },
+  clips: ClipCollector,
+): { road: SyncRoadSegment; costFloor: number; completed: boolean } {
+  const speedupSec = Object.hasOwn(params.adSpeedups, params.activeUpgrade.id)
+    ? (params.adSpeedups[params.activeUpgrade.id] ?? 0)
+    : 0;
+  const minFinishAt = Math.max(
+    params.activeUpgrade.startedAt,
+    params.activeUpgrade.finishAt - speedupSec * MS_PER_SEC,
+  );
+  if (minFinishAt > params.serverNow) {
+    clips.add('PREMATURE_COMPLETION');
+    return {
+      road: { ...params.verifiedRoad, grade: params.prev.grade, elevated: params.prev.elevated },
+      costFloor: 0,
+      completed: false,
+    };
+  }
+  return {
+    road: params.verifiedRoad,
+    costFloor: Math.max(0, params.rawCostFloor - params.activeUpgrade.paid),
+    completed: true,
+  };
+}
+
+function settleVerifiedRoadWithPendingUpgrade(
+  params: InfraApplyParams,
+  verified: { road: SyncRoadSegment; costFloor: number },
+  prev: SyncRoadSegment | undefined,
+  occupancy: MutableRoadOccupancy | undefined,
+  clips: ClipCollector,
+): { road: SyncRoadSegment; costFloor: number } {
+  const activeUpgrade = prev
+    ? findPendingRoadUpgradeConstruction(params.constructionsMap, verified.road, prev)
+    : undefined;
+  if (!prev || !activeUpgrade) {
+    return verified;
+  }
+  const outcome = resolveRoadUpgradeCompletion(
+    {
+      verifiedRoad: verified.road,
+      rawCostFloor: verified.costFloor,
+      prev,
+      activeUpgrade,
+      serverNow: params.serverNow,
+      adSpeedups: params.adSpeedups,
+    },
+    clips,
+  );
+  if (outcome.completed) {
+    params.constructionsMap.delete(activeUpgrade.id);
+  } else if (occupancy) {
+    occupancy.removeSegment(verified.road);
+    occupancy.addSegment(outcome.road);
+  }
+  return { road: outcome.road, costFloor: outcome.costFloor };
+}
+
+function processSingleRoadUpsert(
+  road: SyncRoadSegment,
+  params: InfraApplyParams,
+  ctx: {
+    occupancy: MutableRoadOccupancy | undefined;
+    removedCredits: Map<number, RemovedRoadTileSpec>;
+    infraBuildCostById: Map<number, number>;
+  },
+  clips: ClipCollector,
+): number {
+  const prev = params.roadsMap.get(road.id);
+  if (!prev && params.roadsMap.size >= MAX_ROADS_PER_CITY) {
+    clips.add('ROAD_REJECTED');
+    return 0;
+  }
+  const verified = verifySingleRoadUpsert({
+    road,
+    prev,
+    cityLevel: params.cityLevel,
+    terrain: params.terrain,
+    occupancy: ctx.occupancy,
+    removedCredits: ctx.removedCredits,
+    config: params.config,
+  });
+  if (!verified.accepted) {
+    clips.add('ROAD_REJECTED');
+    return 0;
+  }
+  const settled = settleVerifiedRoadWithPendingUpgrade(
+    params,
+    verified,
+    prev,
+    ctx.occupancy,
+    clips,
+  );
+  if (params.terrain && params.preExistingCovered && params.requiredForestOut) {
+    collectNewRoadForestTiles(
+      settled.road,
+      prev,
+      params.preExistingCovered,
+      params.terrain,
+      params.requiredForestOut,
+    );
+  }
+  addCostById(ctx.infraBuildCostById, settled.road.id, settled.costFloor);
+  params.roadsMap.set(settled.road.id, settled.road);
+  return settled.costFloor;
 }
 
 function applyRoadChanges(
   params: InfraApplyParams,
   infraBuildCostById: Map<number, number>,
   clips: ClipCollector,
-): number {
-  const { roadsMap, constructionsMap, changes, cityLevel, terrain, config } = params;
+): { roadCostFloor: number; occupancy: MutableRoadOccupancy | undefined } {
+  const { roadsMap, constructionsMap, changes, terrain, config } = params;
+  const removedCredits = new Map<number, RemovedRoadTileSpec>();
   for (const id of changes.roadsRemove) {
+    const removed = roadsMap.get(id);
+    if (removed) recordRemovedRoadTileCredits(removed, removedCredits, config);
     roadsMap.delete(id);
     deleteConstructionsForObject(constructionsMap, id);
   }
-  const occupancy =
-    terrain !== undefined && changes.roadsUpsert.length > 0
-      ? new MutableRoadOccupancy(roadsMap.values())
-      : undefined;
+  const needOccupancy =
+    terrain !== undefined &&
+    (changes.roadsUpsert.length > 0 ||
+      changes.constructionsUpsert.some((c) => c.kind === 'upgrade'));
+  const occupancy = needOccupancy ? new MutableRoadOccupancy(roadsMap.values()) : undefined;
   let roadCostFloor = 0;
   for (const road of changes.roadsUpsert) {
-    const prev = roadsMap.get(road.id);
-    if (!prev && roadsMap.size >= MAX_ROADS_PER_CITY) {
-      clips.add('ROAD_REJECTED');
-      continue;
-    }
-    const verified = verifySingleRoadUpsert({
+    roadCostFloor += processSingleRoadUpsert(
       road,
-      prev,
-      cityLevel,
-      terrain,
-      occupancy,
-      config,
-    });
-    if (!verified.accepted) {
-      clips.add('ROAD_REJECTED');
-      continue;
-    }
-    roadCostFloor += verified.costFloor;
-    addCostById(infraBuildCostById, verified.road.id, verified.costFloor);
-    roadsMap.set(verified.road.id, verified.road);
+      params,
+      { occupancy, removedCredits, infraBuildCostById },
+      clips,
+    );
   }
-  return roadCostFloor;
+  return { roadCostFloor, occupancy };
 }
 
 function applyRailChanges(
@@ -482,13 +619,14 @@ function applyRailChanges(
 
 function applyRoadAndRailChanges(params: InfraApplyParams, clips: ClipCollector): InfraApplyResult {
   const infraBuildCostById = new Map<number, number>();
-  const roadCostFloor = applyRoadChanges(params, infraBuildCostById, clips);
+  const { roadCostFloor, occupancy } = applyRoadChanges(params, infraBuildCostById, clips);
   const railCostFloor = applyRailChanges(params, infraBuildCostById);
   return {
     roads: sortedValuesById(params.roadsMap),
     rails: sortedValuesById(params.railsMap),
     roadsMap: params.roadsMap,
     railsMap: params.railsMap,
+    occupancy,
     infraBuildCostFloor: roadCostFloor + railCostFloor,
     infraBuildCostById,
   };
@@ -505,14 +643,11 @@ function computeCancelRefund(
   if (serverCancelledIds?.has(prev.id)) {
     return prev.paid;
   }
-  if (prev.finishAt <= prev.startedAt) {
-    return serverNow <= prev.undoUntil ? prev.paid : 0;
-  }
-  if (serverNow >= prev.finishAt) {
-    return 0;
-  }
   if (serverNow <= prev.undoUntil) {
     return prev.paid;
+  }
+  if (prev.finishAt <= prev.startedAt || serverNow >= prev.finishAt) {
+    return 0;
   }
   const totalMs = prev.finishAt - prev.startedAt;
   const remainingMs = prev.finishAt - serverNow;
@@ -535,12 +670,27 @@ function cancelUpgradeConstruction(
   refund: number,
 ): number {
   const obj = ctx.objectsMap.get(prev.objectId);
-  if (obj?.status !== 'upgrading' || obj.level >= prev.toLevel) {
-    return 0;
+  if (obj) {
+    if (obj.status !== 'upgrading' || obj.level >= prev.toLevel) {
+      return 0;
+    }
+    const restoredLevel = prev.fromLevel > 0 ? Math.min(obj.level, prev.fromLevel) : obj.level;
+    ctx.objectsMap.set(prev.objectId, { ...obj, status: 'active', level: restoredLevel });
+    return refund;
   }
-  const restoredLevel = prev.fromLevel > 0 ? Math.min(obj.level, prev.fromLevel) : obj.level;
-  ctx.objectsMap.set(prev.objectId, { ...obj, status: 'active', level: restoredLevel });
-  return refund;
+  const road = ctx.roadsMap.get(prev.objectId);
+  if (road) {
+    const fromSpec = decodeRoadLevelCode(prev.fromLevel);
+    if (fromSpec) {
+      ctx.roadsMap.set(prev.objectId, {
+        ...road,
+        grade: fromSpec.grade,
+        elevated: fromSpec.elevated,
+      });
+    }
+    return refund;
+  }
+  return 0;
 }
 
 function cancelBuildConstruction(
@@ -558,6 +708,9 @@ function cancelBuildConstruction(
     return refund;
   }
   if (ctx.roadsMap.delete(prev.objectId) || ctx.railsMap.delete(prev.objectId)) {
+    return refund;
+  }
+  if (prev.fromLevel === 0 && prev.toLevel === 0) {
     return refund;
   }
   return 0;
@@ -683,6 +836,9 @@ interface FacilityApplyParams {
   windowStart: number;
   serverNow: number;
   objectSpeedupSec: Map<number, number>;
+  terrain: SimTerrainView | undefined;
+  preExistingCovered: ReadonlySet<number> | undefined;
+  requiredForestOut: Set<number> | undefined;
   config: BalanceConfig;
 }
 
@@ -732,6 +888,15 @@ function applyFacilityChanges(
     }
     facilityBuildCostFloor += outcome.buildCost;
     addCostById(facilityBuildCostById, outcome.verified.id, outcome.buildCost);
+    if (params.terrain && params.preExistingCovered && params.requiredForestOut) {
+      collectNewFacilityForestTiles(
+        outcome.verified,
+        prev,
+        params.preExistingCovered,
+        params.terrain,
+        params.requiredForestOut,
+      );
+    }
     objectsMap.set(outcome.verified.id, outcome.verified);
   }
 
@@ -982,28 +1147,121 @@ interface ConstructionsUpsertContext {
   objectsMap: Map<number, SyncFacilityObject>;
   roadsMap: Map<number, SyncRoadSegment>;
   railsMap: Map<number, SyncRailSegment>;
+  buildingsMap: Map<number, SyncBuilding>;
+  vacatingBuildings: readonly SyncBuilding[];
   cancelledIdSet: ReadonlySet<number>;
   remainingCostByObjectId: Map<number, number>;
+  remainingClearForestCost: { value: number };
+  roadUpgradeCostFloor: { value: number };
+  effectiveClearedForestTiles: number;
+  cityLevel: number;
+  terrain: SimTerrainView | undefined;
+  occupancy: MutableRoadOccupancy | undefined;
   windowStart: number;
   serverNow: number;
   adSpeedups: Readonly<Record<number, number>>;
   config: BalanceConfig;
 }
 
+function isClearForestConstruction(
+  item: Pick<SyncConstruction, 'kind' | 'fromLevel' | 'toLevel'>,
+): boolean {
+  return item.kind === 'build' && item.fromLevel === 0 && item.toLevel === 0;
+}
+
+function doesRoadOverlapVacating(
+  road: SyncRoadSegment,
+  vacating: readonly SyncBuilding[],
+): boolean {
+  if (vacating.length === 0) return false;
+  for (const tile of road.tiles) {
+    const x = tile & 255;
+    const y = tile >> 8;
+    for (const b of vacating) {
+      if (x >= b.anchorX && x < b.anchorX + b.width && y >= b.anchorY && y < b.anchorY + b.depth) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function doesFacilityOverlapVacating(
+  obj: SyncFacilityObject,
+  vacating: readonly SyncBuilding[],
+): boolean {
+  for (const b of vacating) {
+    const overlapX = obj.anchorX < b.anchorX + b.width && obj.anchorX + obj.width > b.anchorX;
+    const overlapY = obj.anchorY < b.anchorY + b.depth && obj.anchorY + obj.depth > b.anchorY;
+    if (overlapX && overlapY) return true;
+  }
+  return false;
+}
+
+function resolveRoadConstructionDurationSec(
+  item: Pick<SyncConstruction, 'kind' | 'toLevel'>,
+  road: SyncRoadSegment,
+  ctx: ConstructionsUpsertContext,
+): number {
+  const target =
+    item.kind === 'upgrade'
+      ? (decodeRoadLevelCode(item.toLevel) ?? { grade: road.grade, elevated: road.elevated })
+      : { grade: road.grade, elevated: road.elevated };
+  const baseSec = computeRoadBaseDurationSec(
+    target.grade,
+    target.elevated,
+    getEffectiveSegmentLength(road),
+    ctx.config,
+  );
+  let roadSec = baseSec;
+  if (item.kind === 'upgrade') {
+    const costs = computeRoadUpgradeCosts({
+      road,
+      targetGrade: target.grade,
+      targetElevated: target.elevated,
+      terrain: ctx.terrain,
+      occupancy: ctx.occupancy,
+      config: ctx.config,
+    });
+    if (costs.deltaCost > 0 && costs.fullCost > 0) {
+      roadSec = Math.max(1, mulDivCeil(baseSec, costs.deltaCost, costs.fullCost));
+    }
+  }
+  if (doesRoadOverlapVacating(road, ctx.vacatingBuildings)) {
+    return Math.max(roadSec, ctx.config.time.constructionSec.expropriateOrDisconnectVacate);
+  }
+  return roadSec;
+}
+
 function resolveConstructionDurationMs(
-  item: Pick<SyncConstruction, 'objectId' | 'kind' | 'toLevel'>,
+  item: Pick<SyncConstruction, 'objectId' | 'kind' | 'fromLevel' | 'toLevel' | 'paid'>,
   ctx: ConstructionsUpsertContext,
 ): number {
   if (item.kind === 'demolish') return 0;
+  if (isClearForestConstruction(item)) {
+    const perTileCost = ctx.config.money.clearForestPerTile;
+    const tiles = perTileCost > 0 ? Math.floor(item.paid / perTileCost) : 0;
+    return tiles * ctx.config.time.constructionSec.clearForestPerTile * MS_PER_SEC;
+  }
   const obj = ctx.objectsMap.get(item.objectId);
-  if (!obj) return 0;
-  const targetObj =
-    item.kind === 'upgrade' && item.toLevel > 0 ? { ...obj, level: item.toLevel } : obj;
-  return getFacilityConstructionSec(targetObj, ctx.config) * MS_PER_SEC;
+  if (obj) {
+    const targetObj =
+      item.kind === 'upgrade' && item.toLevel > 0 ? { ...obj, level: item.toLevel } : obj;
+    const baseSec = getFacilityConstructionSec(targetObj, ctx.config);
+    const sec = doesFacilityOverlapVacating(obj, ctx.vacatingBuildings)
+      ? Math.max(baseSec, ctx.config.time.constructionSec.expropriateOrDisconnectVacate)
+      : baseSec;
+    return sec * MS_PER_SEC;
+  }
+  const road = ctx.roadsMap.get(item.objectId);
+  if (road) {
+    return resolveRoadConstructionDurationSec(item, road, ctx) * MS_PER_SEC;
+  }
+  return 0;
 }
 
 function clampConstructionFinishAt(
-  item: Pick<SyncConstruction, 'id' | 'objectId' | 'kind' | 'toLevel'>,
+  item: Pick<SyncConstruction, 'id' | 'objectId' | 'kind' | 'fromLevel' | 'toLevel' | 'paid'>,
   startedAt: number,
   reportedFinishAt: number,
   ctx: ConstructionsUpsertContext,
@@ -1020,7 +1278,19 @@ function clampConstructionFinishAt(
   const speedupMs = speedupSec * MS_PER_SEC;
   const minFinishAt = computeMinFinishAt(startedAt, durationMs, speedupMs);
   const vacateMs = ctx.config.time.constructionSec.expropriateOrDisconnectVacate * MS_PER_SEC;
-  const maxFinishAt = startedAt + Math.max(0, Math.max(durationMs, vacateMs) - speedupMs);
+  let maxDurationMs = durationMs;
+  if (ctx.roadsMap.has(item.objectId)) {
+    const forestExtraMs =
+      ctx.effectiveClearedForestTiles > 0
+        ? ctx.effectiveClearedForestTiles *
+          ctx.config.time.constructionSec.clearForestPerTile *
+          MS_PER_SEC
+        : 0;
+    maxDurationMs = durationMs + forestExtraMs;
+  } else if (ctx.objectsMap.has(item.objectId)) {
+    maxDurationMs = Math.max(durationMs, vacateMs);
+  }
+  const maxFinishAt = startedAt + Math.max(0, maxDurationMs - speedupMs);
   const clamped = clampInt(reportedFinishAt, minFinishAt, maxFinishAt);
   if (clamped !== reportedFinishAt) {
     clips.add('FINISH_AT_CLAMPED');
@@ -1042,13 +1312,23 @@ function updateExistingConstruction(
   ctx.constructionsMap.set(prev.id, { ...prev, finishAt: nextFinishAt });
 }
 
-function hasConstructionTarget(objectId: number, ctx: ConstructionsUpsertContext): boolean {
-  return ctx.objectsMap.has(objectId) || ctx.roadsMap.has(objectId) || ctx.railsMap.has(objectId);
+function hasConstructionTarget(raw: SyncConstruction, ctx: ConstructionsUpsertContext): boolean {
+  if (isClearForestConstruction(raw)) {
+    return ctx.effectiveClearedForestTiles > 0;
+  }
+  if (raw.kind === 'demolish' && ctx.buildingsMap.has(raw.objectId)) {
+    return true;
+  }
+  return (
+    ctx.objectsMap.has(raw.objectId) ||
+    ctx.roadsMap.has(raw.objectId) ||
+    ctx.railsMap.has(raw.objectId)
+  );
 }
 
 function allocateConstructionPaid(
   raw: SyncConstruction,
-  remainingCostByObjectId: Map<number, number>,
+  ctx: ConstructionsUpsertContext,
   clips: ClipCollector,
 ): number {
   if (raw.kind === 'demolish') {
@@ -1057,13 +1337,51 @@ function allocateConstructionPaid(
     }
     return 0;
   }
-  const availableCost = remainingCostByObjectId.get(raw.objectId) ?? 0;
-  const paid = Math.min(raw.paid, availableCost);
+  if (isClearForestConstruction(raw)) {
+    const paid = Math.min(raw.paid, ctx.remainingClearForestCost.value);
+    if (paid !== raw.paid) clips.add('CONSTRUCTION_PAID_CLAMPED');
+    ctx.remainingClearForestCost.value -= paid;
+    return paid;
+  }
+  const objAvail = ctx.remainingCostByObjectId.get(raw.objectId) ?? 0;
+  const fromObj = Math.min(raw.paid, objAvail);
+  ctx.remainingCostByObjectId.set(raw.objectId, objAvail - fromObj);
+  let paid = fromObj;
+  if (paid < raw.paid && ctx.roadsMap.has(raw.objectId) && ctx.remainingClearForestCost.value > 0) {
+    const fromForest = Math.min(raw.paid - paid, ctx.remainingClearForestCost.value);
+    ctx.remainingClearForestCost.value -= fromForest;
+    paid += fromForest;
+  }
   if (paid !== raw.paid) {
     clips.add('CONSTRUCTION_PAID_CLAMPED');
   }
-  remainingCostByObjectId.set(raw.objectId, availableCost - paid);
   return paid;
+}
+
+function registerRoadUpgradeConstructionCost(
+  raw: SyncConstruction,
+  ctx: ConstructionsUpsertContext,
+): boolean {
+  if (raw.kind !== 'upgrade') return true;
+  const road = ctx.roadsMap.get(raw.objectId);
+  if (!road) return true;
+  const target = decodeRoadLevelCode(raw.toLevel);
+  if (!target || ctx.cityLevel < getRoadUnlockLevel(target.grade)) {
+    return false;
+  }
+  if (road.grade !== target.grade || road.elevated !== target.elevated) {
+    const { deltaCost } = computeRoadUpgradeCosts({
+      road,
+      targetGrade: target.grade,
+      targetElevated: target.elevated,
+      terrain: ctx.terrain,
+      occupancy: ctx.occupancy,
+      config: ctx.config,
+    });
+    ctx.roadUpgradeCostFloor.value += deltaCost;
+    addCostById(ctx.remainingCostByObjectId, road.id, deltaCost);
+  }
+  return true;
 }
 
 function insertNewConstruction(
@@ -1072,8 +1390,9 @@ function insertNewConstruction(
   clips: ClipCollector,
 ): void {
   if (
-    !hasConstructionTarget(raw.objectId, ctx) ||
-    ctx.constructionsMap.size >= MAX_CONSTRUCTIONS_PER_CITY
+    !hasConstructionTarget(raw, ctx) ||
+    ctx.constructionsMap.size >= MAX_CONSTRUCTIONS_PER_CITY ||
+    !registerRoadUpgradeConstructionCost(raw, ctx)
   ) {
     clips.add('CONSTRUCTION_REJECTED');
     return;
@@ -1086,8 +1405,8 @@ function insertNewConstruction(
     clips,
   );
   const undoUntil = startedAt + ctx.config.time.operation.undoWindowSec * MS_PER_SEC;
-  const paid = allocateConstructionPaid(raw, ctx.remainingCostByObjectId, clips);
-  const finishAt = clampConstructionFinishAt(raw, startedAt, raw.finishAt, ctx, clips);
+  const paid = allocateConstructionPaid(raw, ctx, clips);
+  const finishAt = clampConstructionFinishAt({ ...raw, paid }, startedAt, raw.finishAt, ctx, clips);
   ctx.constructionsMap.set(raw.id, { ...raw, paid, startedAt, finishAt, undoUntil });
 }
 
@@ -1544,68 +1863,30 @@ function mergeCostMaps(
   return merged;
 }
 
-interface FacilitiesAndConstructionsResult {
+interface CoreEntityApplyResult {
+  infra: InfraApplyResult;
   objects: SyncFacilityObject[];
-  constructions: SyncConstruction[];
+  objectsMap: Map<number, SyncFacilityObject>;
   facilityBuildCostFloor: number;
+  facilityBuildCostById: Map<number, number>;
+  constructionsMap: Map<number, SyncConstruction>;
+  cancelledIdSet: ReadonlySet<number>;
+  validCancelRefund: number;
+  requiredForestCount: number;
 }
 
-function applyFacilitiesAndConstructions(
-  params: EntityChangesParams,
-  state: {
-    objectsMap: Map<number, SyncFacilityObject>;
-    constructionsMap: Map<number, SyncConstruction>;
-    cancelledIdSet: ReadonlySet<number>;
-    infra: InfraApplyResult;
-  },
-  clips: ClipCollector,
-): FacilitiesAndConstructionsResult {
-  const { changes, config } = params;
-  const { objectsMap, constructionsMap, cancelledIdSet, infra } = state;
-  const objectSpeedupSec = collectDedupedObjectSpeedupSec(
-    constructionsMap,
-    changes.constructionsUpsert,
-    cancelledIdSet,
-    params.adSpeedups,
-  );
-  const facRes = applyFacilityChanges(
-    {
-      objectsMap,
-      constructionsMap,
-      changes,
-      levelIdx: params.levelIdx,
-      windowStart: params.windowStart,
-      serverNow: params.serverNow,
-      objectSpeedupSec,
-      config,
-    },
-    clips,
-  );
-  const upsertCtx: ConstructionsUpsertContext = {
-    constructionsMap,
-    objectsMap: facRes.objectsMap,
-    roadsMap: infra.roadsMap,
-    railsMap: infra.railsMap,
-    cancelledIdSet,
-    remainingCostByObjectId: mergeCostMaps(facRes.facilityBuildCostById, infra.infraBuildCostById),
-    windowStart: params.windowStart,
-    serverNow: params.serverNow,
-    adSpeedups: params.adSpeedups,
-    config,
-  };
-  applyConstructionsUpsert(changes.constructionsUpsert, upsertCtx, clips);
-  return {
-    objects: facRes.objects,
-    constructions: sortedValuesById(constructionsMap),
-    facilityBuildCostFloor: facRes.facilityBuildCostFloor,
-  };
-}
-
-function applyInfraFacilitiesAndConstructions(
+function initEntityMapsAndCancel(
   params: EntityChangesParams,
   clips: ClipCollector,
-): { infra: InfraApplyResult; fac: FacilitiesAndConstructionsResult; validCancelRefund: number } {
-  const { baseState, changes, config } = params;
+): {
+  objectsMap: Map<number, SyncFacilityObject>;
+  roadsMap: Map<number, SyncRoadSegment>;
+  railsMap: Map<number, SyncRailSegment>;
+  constructionsMap: Map<number, SyncConstruction>;
+  cancelledIdSet: ReadonlySet<number>;
+  validCancelRefund: number;
+} {
+  const { baseState, changes } = params;
   const objectsMap = indexById(baseState.objects);
   const roadsMap = indexById(baseState.roads);
   const railsMap = indexById(baseState.rails);
@@ -1626,24 +1907,158 @@ function applyInfraFacilitiesAndConstructions(
     },
     clips,
   );
+  return { objectsMap, roadsMap, railsMap, constructionsMap, cancelledIdSet, validCancelRefund };
+}
+
+function applyInfraAndFacilities(
+  params: EntityChangesParams,
+  clips: ClipCollector,
+): CoreEntityApplyResult {
+  const { changes, config, terrain, serverNow, adSpeedups } = params;
+  const init = initEntityMapsAndCancel(params, clips);
+  const preExistingCovered =
+    terrain !== undefined
+      ? collectPreExistingCoveredTiles(init.roadsMap.values(), init.objectsMap.values())
+      : undefined;
+  const requiredForestOut = terrain !== undefined ? new Set<number>() : undefined;
   const infra = applyRoadAndRailChanges(
     {
-      roadsMap,
-      railsMap,
-      constructionsMap,
+      roadsMap: init.roadsMap,
+      railsMap: init.railsMap,
+      constructionsMap: init.constructionsMap,
       changes,
       cityLevel: params.levelIdx + 1,
-      terrain: params.terrain,
+      serverNow,
+      adSpeedups,
+      terrain,
+      preExistingCovered,
+      requiredForestOut,
       config,
     },
     clips,
   );
-  const fac = applyFacilitiesAndConstructions(
-    params,
-    { objectsMap, constructionsMap, cancelledIdSet, infra },
+  const objectSpeedupSec = collectDedupedObjectSpeedupSec(
+    init.constructionsMap,
+    changes.constructionsUpsert,
+    init.cancelledIdSet,
+    adSpeedups,
+  );
+  const facRes = applyFacilityChanges(
+    {
+      objectsMap: init.objectsMap,
+      constructionsMap: init.constructionsMap,
+      changes,
+      levelIdx: params.levelIdx,
+      windowStart: params.windowStart,
+      serverNow,
+      objectSpeedupSec,
+      terrain,
+      preExistingCovered,
+      requiredForestOut,
+      config,
+    },
     clips,
   );
-  return { infra, fac, validCancelRefund };
+  return {
+    infra,
+    ...facRes,
+    constructionsMap: init.constructionsMap,
+    cancelledIdSet: init.cancelledIdSet,
+    validCancelRefund: init.validCancelRefund,
+    requiredForestCount: requiredForestOut?.size ?? 0,
+  };
+}
+
+function applyConstructionsAfterBuildings(
+  params: EntityChangesParams,
+  core: CoreEntityApplyResult,
+  buildings: readonly SyncBuilding[],
+  clips: ClipCollector,
+): { clearForestCostFloor: number; roadUpgradeCostFloor: number } {
+  const effectiveClearedForestTiles = computeEffectiveClearedForestTiles(
+    params.changes.clearedForestTiles,
+    core.requiredForestCount,
+    params.terrain,
+  );
+  const clearForestCostFloor = effectiveClearedForestTiles * params.config.money.clearForestPerTile;
+  const roadUpgradeCostFloor = { value: 0 };
+  applyConstructionsUpsert(
+    params.changes.constructionsUpsert,
+    {
+      constructionsMap: core.constructionsMap,
+      objectsMap: core.objectsMap,
+      roadsMap: core.infra.roadsMap,
+      railsMap: core.infra.railsMap,
+      buildingsMap: indexById(buildings),
+      vacatingBuildings: buildings.filter((b) => b.status === 'vacating'),
+      cancelledIdSet: core.cancelledIdSet,
+      remainingCostByObjectId: mergeCostMaps(
+        core.facilityBuildCostById,
+        core.infra.infraBuildCostById,
+      ),
+      remainingClearForestCost: { value: clearForestCostFloor },
+      roadUpgradeCostFloor,
+      effectiveClearedForestTiles,
+      cityLevel: params.levelIdx + 1,
+      terrain: params.terrain,
+      occupancy: core.infra.occupancy,
+      windowStart: params.windowStart,
+      serverNow: params.serverNow,
+      adSpeedups: params.adSpeedups,
+      config: params.config,
+    },
+    clips,
+  );
+  return { clearForestCostFloor, roadUpgradeCostFloor: roadUpgradeCostFloor.value };
+}
+
+function finalizeAllEntityChanges(
+  params: EntityChangesParams,
+  core: CoreEntityApplyResult,
+  zoneResult: ReturnType<typeof applyZonePatches>,
+  buildings: SyncBuilding[],
+  extraCosts: {
+    clearForestCostFloor: number;
+    roadUpgradeCostFloor: number;
+    hasAgriTechPark: boolean;
+  },
+): EntityChangesResult {
+  const { baseState, config } = params;
+  const totals = computeVerifiedTotals(
+    {
+      buildings,
+      roads: core.infra.roads,
+      rails: core.infra.rails,
+      objects: core.objects,
+      zoneTileCounts: zoneResult.zoneTileCounts,
+      budgetByService: params.budgetByService,
+    },
+    config,
+  );
+  const buildCostFloor =
+    zoneResult.zoningBuildCostFloor +
+    core.infra.infraBuildCostFloor +
+    core.facilityBuildCostFloor +
+    extraCosts.roadUpgradeCostFloor +
+    extraCosts.clearForestCostFloor;
+  const nextVerifiedState = buildNextVerifiedSnapshot({
+    baseState,
+    nextSyncSeq: params.nextSyncSeq,
+    configVersion: config.version,
+    zonePatches: zoneResult.zonePatches,
+    buildings,
+    objects: core.objects,
+    roads: core.infra.roads,
+    rails: core.infra.rails,
+    constructions: sortedValuesById(core.constructionsMap),
+    totals,
+  });
+  return {
+    nextVerifiedState,
+    buildCostFloor,
+    validCancelRefund: core.validCancelRefund,
+    hasAgriTechPark: extraCosts.hasAgriTechPark,
+  };
 }
 
 function applyAllEntityChanges(
@@ -1652,11 +2067,9 @@ function applyAllEntityChanges(
 ): EntityChangesResult {
   const { baseState, changes, config } = params;
   const zoneResult = applyZonePatches(baseState.zonePatches, changes.zonePatches, config);
-  if (zoneResult.truncated) {
-    clips.add('ZONE_PATCH_LIMIT_EXCEEDED');
-  }
-  const { infra, fac, validCancelRefund } = applyInfraFacilitiesAndConstructions(params, clips);
-  const hasAgriTechPark = hasActiveAgriTechPark(fac.objects);
+  if (zoneResult.truncated) clips.add('ZONE_PATCH_LIMIT_EXCEEDED');
+  const core = applyInfraAndFacilities(params, clips);
+  const hasAgriTechPark = hasActiveAgriTechPark(core.objects);
   const buildings = applyBuildingChanges(
     baseState.buildings,
     changes,
@@ -1669,40 +2082,17 @@ function applyAllEntityChanges(
     },
     clips,
   );
-  const totals = computeVerifiedTotals(
-    {
-      buildings,
-      roads: infra.roads,
-      rails: infra.rails,
-      objects: fac.objects,
-      zoneTileCounts: zoneResult.zoneTileCounts,
-      budgetByService: params.budgetByService,
-    },
-    config,
+  const { clearForestCostFloor, roadUpgradeCostFloor } = applyConstructionsAfterBuildings(
+    params,
+    core,
+    buildings,
+    clips,
   );
-  const buildCostFloor =
-    zoneResult.zoningBuildCostFloor +
-    infra.infraBuildCostFloor +
-    fac.facilityBuildCostFloor +
-    computeClearForestCostFloor(changes.clearedForestTiles, params.terrain, config);
-
-  return {
-    nextVerifiedState: buildNextVerifiedSnapshot({
-      baseState,
-      nextSyncSeq: params.nextSyncSeq,
-      configVersion: config.version,
-      zonePatches: zoneResult.zonePatches,
-      buildings,
-      objects: fac.objects,
-      roads: infra.roads,
-      rails: infra.rails,
-      constructions: fac.constructions,
-      totals,
-    }),
-    buildCostFloor,
-    validCancelRefund,
+  return finalizeAllEntityChanges(params, core, zoneResult, buildings, {
+    clearForestCostFloor,
+    roadUpgradeCostFloor,
     hasAgriTechPark,
-  };
+  });
 }
 
 function sumCreditsAmount(credits: readonly PendingCredit[]): number {

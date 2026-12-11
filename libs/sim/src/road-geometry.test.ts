@@ -293,4 +293,76 @@ describe('road-geometry', () => {
       unitCost: 212_500,
     });
   });
+
+  it('S2：高架高速跨坡地普通路必须保留 slope (1.5×) 而非覆盖为 elevated_over (1.0×)', () => {
+    const terrain = createFlatTerrain();
+    // 抬高 x >= 21, y in [18..25] 至高度 2，使 (20, 20) 为直坡
+    for (let vy = 18; vy <= 25; vy++) {
+      for (let vx = 21; vx <= 28; vx++) {
+        setV(terrain, vx, vy, 2);
+      }
+    }
+    const state = createCitySimState({ level: 8 });
+    // 在坡地格 (20, 20) 已有地面普通路（东西向直行上坡）
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: snapToEightDirections(18, 20, 22, 20).tiles,
+    });
+    const occ = createRoadOccupancyFromState(state);
+
+    // 高架高速南北向经过 (20, 20) 坡地普通路上方
+    const elevOverSlope = classifyRoadPath({
+      tiles: snapToEightDirections(20, 18, 20, 22).tiles,
+      grade: 'highway',
+      elevated: true,
+      terrain,
+      existingRoads: occ,
+    });
+    expect(elevOverSlope.valid).toBe(true);
+    expect(elevOverSlope.tiles[2]).toMatchObject({
+      terrainKind: 'slope',
+      isElevatedOver: true,
+      unitCost: 127_500, // 85,000 * 1.5
+    });
+  });
+
+  it('C9：两笔普通路在坡地格首尾相接转向必须返回 TURN_ON_SLOPE，同向直行续接允许', () => {
+    const terrain = createFlatTerrain();
+    // 高台 x >= 21, y in [18..26]，使 (20, 22) 为东西向直坡
+    for (let vy = 18; vy <= 26; vy++) {
+      for (let vx = 21; vx <= 28; vx++) {
+        setV(terrain, vx, vy, 2);
+      }
+    }
+    const state = createCitySimState({ level: 2 });
+    // 第一笔：从西向东画到坡地格 (20, 22) 停止
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [tileIndexOf(18, 22), tileIndexOf(19, 22), tileIndexOf(20, 22)],
+    });
+    const occ = createRoadOccupancyFromState(state);
+
+    // 第二笔从坡地格 (20, 22) 向南拐弯 -> 必须拒绝 TURN_ON_SLOPE
+    const turnStroke = classifyRoadPath({
+      tiles: [tileIndexOf(20, 22), tileIndexOf(20, 23), tileIndexOf(20, 24)],
+      grade: 'two_lane',
+      elevated: false,
+      terrain,
+      existingRoads: occ,
+    });
+    expect(turnStroke.valid).toBe(false);
+    expect(turnStroke.errorCodes).toContain('TURN_ON_SLOPE');
+
+    // 第二笔从坡地格 (20, 22) 同向继续向东 -> 允许
+    const straightStroke = classifyRoadPath({
+      tiles: [tileIndexOf(20, 22), tileIndexOf(21, 22), tileIndexOf(22, 22)],
+      grade: 'two_lane',
+      elevated: false,
+      terrain,
+      existingRoads: occ,
+    });
+    expect(straightStroke.valid).toBe(true);
+  });
 });

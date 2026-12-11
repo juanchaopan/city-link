@@ -219,4 +219,43 @@ describe('scheduler', () => {
     expect(afterLoad.hourlyStepsRun).toBe(0);
     expect(afterLoad.pendingHourlySteps).toBe(0);
   });
+
+  it('C1：短工期工程（5s 两车道）完工后立即激活通车且仅发一次完工事件，但在 10s undoUntil 内保留记录至超窗再移除', () => {
+    const clockMs = 0;
+    const scheduler = new SimScheduler({ nowMs: () => clockMs });
+    const state = createCitySimState();
+    const roadId = addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [tile(5, 5), tile(6, 5)],
+      status: 'constructing',
+    });
+    upsertConstruction(state, {
+      id: 300,
+      objectId: roadId,
+      kind: 'build',
+      fromLevel: 0,
+      toLevel: 1,
+      paid: 8_000,
+      startedAt: 1_000,
+      finishAt: 6_000, // 5s 完工
+      undoUntil: 11_000, // 10s 撤销窗
+    });
+
+    // t = 6s：道路立刻激活通车，发 1 次 construction_completed，但工程记录保留至 11s
+    const t6 = scheduler.tick(state, 6_000);
+    expect(getRoadSegment(state, roadId)?.status).toBe('active');
+    expect(state.constructions.has(300)).toBe(true);
+    expect(t6.events.filter((e) => e.type === 'construction_completed')).toHaveLength(1);
+
+    // t = 9.9s：不再重复发 construction_completed，工程记录仍保留以支持 10 秒全额撤销
+    const t99 = scheduler.tick(state, 10_900);
+    expect(state.constructions.has(300)).toBe(true);
+    expect(t99.events.filter((e) => e.type === 'construction_completed')).toHaveLength(0);
+
+    // t = 10.1s：超过 undoUntil 后自动清理工程记录
+    const t101 = scheduler.tick(state, 11_100);
+    expect(state.constructions.has(300)).toBe(false);
+    expect(t101.events.filter((e) => e.type === 'construction_completed')).toHaveLength(0);
+  });
 });

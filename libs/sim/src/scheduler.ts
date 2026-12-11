@@ -9,7 +9,7 @@
  * 严禁内部直接读取 Date，帧耗时完全由调用方注入的纯数字时钟回调 `nowMs` 度量。
  */
 
-import type { ConstructionKind, SyncConstruction } from '@city-link/protocol';
+import type { ConstructionKind, SyncBuilding, SyncConstruction } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import {
@@ -19,6 +19,7 @@ import {
 } from './road-geometry';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import {
+  getRoadSegment,
   removeBuilding,
   removeConstruction,
   removeFacility,
@@ -124,7 +125,37 @@ function gameHourOf(simTimeSec: number, secPerGameHour: number): number {
   return Math.trunc(simTimeSec / secPerGameHour);
 }
 
-function activateCompletedTarget(state: CitySimState, c: SyncConstruction, finishAt: number): void {
+function isClearForestConstruction(c: SyncConstruction): boolean {
+  return c.kind === 'build' && c.fromLevel === 0 && c.toLevel === 0;
+}
+
+function needsCompletionActivation(
+  state: CitySimState,
+  c: SyncConstruction,
+  completedConstructionIds: ReadonlySet<number>,
+): boolean {
+  if (completedConstructionIds.has(c.id)) {
+    return false;
+  }
+  if (isClearForestConstruction(c)) {
+    return true;
+  }
+  const road = getRoadSegment(state, c.objectId);
+  if (road) {
+    return road.status === 'constructing' || road.status === 'upgrading';
+  }
+  const facility = state.facilities.get(c.objectId);
+  if (facility) {
+    return facility.status === 'constructing' || facility.status === 'upgrading';
+  }
+  const building = state.buildings.get(c.objectId);
+  if (building) {
+    return building.status === 'constructing' || building.status === 'upgrading';
+  }
+  return false;
+}
+
+function activateCompletedRoadTarget(state: CitySimState, c: SyncConstruction): boolean {
   if (c.kind === 'upgrade') {
     const decoded = decodeRoadLevelCode(c.toLevel);
     if (
@@ -135,11 +166,18 @@ function activateCompletedTarget(state: CitySimState, c: SyncConstruction, finis
         status: 'active',
       })
     ) {
-      return;
+      return true;
     }
   }
-  if (setRoadSegmentStatus(state, c.objectId, 'active')) return;
-  const facility = state.facilities.get(c.objectId);
+  return setRoadSegmentStatus(state, c.objectId, 'active');
+}
+
+function activateCompletedNonRoadTarget(
+  state: CitySimState,
+  objectId: number,
+  finishAt: number,
+): boolean {
+  const facility = state.facilities.get(objectId);
   if (facility) {
     facility.status = 'active';
     if (
@@ -148,13 +186,30 @@ function activateCompletedTarget(state: CitySimState, c: SyncConstruction, finis
     ) {
       state.roadGraphDirty = true;
     }
-    return;
+    return true;
   }
-  const building = state.buildings.get(c.objectId);
+  const building = state.buildings.get(objectId);
   if (building) {
     building.status = 'active';
     building.statusSince = finishAt;
+    return true;
   }
+  return false;
+}
+
+function activateCompletedTarget(
+  state: CitySimState,
+  c: SyncConstruction,
+  finishAt: number,
+  completedConstructionIds: Set<number>,
+): boolean {
+  if (!needsCompletionActivation(state, c, completedConstructionIds)) {
+    return false;
+  }
+  completedConstructionIds.add(c.id);
+  if (isClearForestConstruction(c)) return true;
+  if (activateCompletedRoadTarget(state, c)) return true;
+  return activateCompletedNonRoadTarget(state, c.objectId, finishAt);
 }
 
 function removeDemolishedTarget(state: CitySimState, objectId: number): boolean {
@@ -178,13 +233,31 @@ function markDisconnectedBuildingsVacating(state: CitySimState, simNowMs: number
   }
 }
 
-function processSingleConstruction(
+function isConstructionDue(
   state: CitySimState,
   c: SyncConstruction,
   simNowMs: number,
-  config: BalanceConfig,
-  events: SimSchedulerEvent[],
+  completedConstructionIds: ReadonlySet<number>,
 ): boolean {
+  if (c.kind === 'demolish') {
+    return c.undoUntil < simNowMs;
+  }
+  if (c.finishAt > simNowMs) return false;
+  if (simNowMs > c.undoUntil) return true;
+  return needsCompletionActivation(state, c, completedConstructionIds);
+}
+
+function processSingleConstruction(
+  state: CitySimState,
+  c: SyncConstruction,
+  ctx: {
+    simNowMs: number;
+    config: BalanceConfig;
+    events: SimSchedulerEvent[];
+    completedConstructionIds: Set<number>;
+  },
+): boolean {
+  const { simNowMs, config, events, completedConstructionIds } = ctx;
   if (c.kind === 'demolish') {
     if (c.undoUntil < simNowMs) {
       const removedRoad = removeDemolishedTarget(state, c.objectId);
@@ -201,38 +274,55 @@ function processSingleConstruction(
   }
   if (c.finishAt > simNowMs) return false;
 
-  activateCompletedTarget(state, c, c.finishAt);
-  removeConstruction(state, c.id);
-  const durationMs = Math.max(0, c.finishAt - c.startedAt);
-  const thresholdMs = config.time.operation.completionMailThresholdSec * 1_000;
-  events.push({
-    type: 'construction_completed',
-    constructionId: c.id,
-    objectId: c.objectId,
-    kind: c.kind,
-    startedAt: c.startedAt,
-    finishAt: c.finishAt,
-    durationSec: Math.trunc(durationMs / 1_000),
-    exceedsMailThreshold: durationMs > thresholdMs,
-  });
+  if (activateCompletedTarget(state, c, c.finishAt, completedConstructionIds)) {
+    const durationMs = Math.max(0, c.finishAt - c.startedAt);
+    const thresholdMs = config.time.operation.completionMailThresholdSec * 1_000;
+    events.push({
+      type: 'construction_completed',
+      constructionId: c.id,
+      objectId: c.objectId,
+      kind: c.kind,
+      startedAt: c.startedAt,
+      finishAt: c.finishAt,
+      durationSec: Math.trunc(durationMs / 1_000),
+      exceedsMailThreshold: durationMs > thresholdMs,
+    });
+  }
+  if (simNowMs > c.undoUntil) {
+    removeConstruction(state, c.id);
+    completedConstructionIds.delete(c.id);
+  }
   return false;
 }
 
 function processDueConstructions(
   state: CitySimState,
-  simNowMs: number,
-  config: BalanceConfig,
-  events: SimSchedulerEvent[],
+  ctx: {
+    simNowMs: number;
+    config: BalanceConfig;
+    events: SimSchedulerEvent[];
+    completedConstructionIds: Set<number>;
+  },
 ): void {
-  const ordered = Array.from(state.constructions.values()).sort((a, b) => a.id - b.id);
+  let due: SyncConstruction[] | undefined;
+  for (const c of state.constructions.values()) {
+    if (isConstructionDue(state, c, ctx.simNowMs, ctx.completedConstructionIds)) {
+      due ??= [];
+      due.push(c);
+    }
+  }
+  if (!due) return;
+  if (due.length > 1) {
+    due.sort((a, b) => a.id - b.id);
+  }
   let removedAnyRoad = false;
-  for (const c of ordered) {
-    if (processSingleConstruction(state, c, simNowMs, config, events)) {
+  for (const c of due) {
+    if (processSingleConstruction(state, c, ctx)) {
       removedAnyRoad = true;
     }
   }
   if (removedAnyRoad) {
-    markDisconnectedBuildingsVacating(state, simNowMs);
+    markDisconnectedBuildingsVacating(state, ctx.simNowMs);
   }
 }
 
@@ -243,16 +333,24 @@ function processDueVacatingObjects(
   events: SimSchedulerEvent[],
 ): void {
   const vacateMs = config.time.constructionSec.expropriateOrDisconnectVacate * 1_000;
-  const buildings = Array.from(state.buildings.values()).sort((a, b) => a.id - b.id);
-  for (const b of buildings) {
+  let due: SyncBuilding[] | undefined;
+  for (const b of state.buildings.values()) {
     if (b.status === 'vacating' && b.statusSince + vacateMs <= simNowMs) {
-      removeBuilding(state, b.id);
-      events.push({
-        type: 'vacating_removed',
-        objectId: b.id,
-        removedAt: simNowMs,
-      });
+      due ??= [];
+      due.push(b);
     }
+  }
+  if (!due) return;
+  if (due.length > 1) {
+    due.sort((a, b) => a.id - b.id);
+  }
+  for (const b of due) {
+    removeBuilding(state, b.id);
+    events.push({
+      type: 'vacating_removed',
+      objectId: b.id,
+      removedAt: simNowMs,
+    });
   }
 }
 
@@ -266,6 +364,7 @@ export class SimScheduler {
   private readonly dailySlots: RegisteredStep[][];
   private readonly hourlyQueue: QueuedStep[] = [];
   private readonly dailyQueue: QueuedStep[] = [];
+  private readonly completedConstructionIds = new Set<number>();
   private lastGameHour: number | null = null;
 
   constructor(options: SimSchedulerOptions) {
@@ -301,6 +400,7 @@ export class SimScheduler {
   initializeFromState(state: CitySimState): void {
     this.hourlyQueue.length = 0;
     this.dailyQueue.length = 0;
+    this.completedConstructionIds.clear();
     this.lastGameHour = gameHourOf(state.simTime, this.config.time.calendar.secPerGameHour);
   }
 
@@ -338,7 +438,12 @@ export class SimScheduler {
     currentHour: number,
     events: SimSchedulerEvent[],
   ): void {
-    processDueConstructions(state, simNowMs, this.config, events);
+    processDueConstructions(state, {
+      simNowMs,
+      config: this.config,
+      events,
+      completedConstructionIds: this.completedConstructionIds,
+    });
     processDueVacatingObjects(state, simNowMs, this.config, events);
     const ctx: SimTaskContext = {
       state,

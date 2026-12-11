@@ -2288,14 +2288,15 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
     expect(res.nextVerifiedState.totals.hourlyMaintenanceFloor).toBe(0);
   });
 
-  it('constructionsUpsert 道路工期夹紧至 startedAt（10 秒撤销窗内全退、过窗为 0），设施 finishAt 夹紧上界且只减不增', () => {
+  it('constructionsUpsert 道路工期按等级夹紧（10 秒撤销窗内全退、过窗完工后为 0），设施 finishAt 夹紧上界且只减不增', () => {
     const roadCost = 5 * BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.buildCost;
+    const twoLaneDurMs = BALANCE_CONFIG_V1.time.constructionSec.twoLaneRoad * 1_000;
     const policeCost = BALANCE_CONFIG_V1.money.publicServices.policeStation.buildCost;
     const policeDurMs = BALANCE_CONFIG_V1.time.constructionSec.policeStation * 1_000;
     const vacateMs = BALANCE_CONFIG_V1.time.constructionSec.expropriateOrDisconnectVacate * 1_000;
     const startNow = BASE_TIME + 10_000;
 
-    // 1. 道路上报超大 finishAt -> 夹紧到 startedAt；警局上报超大 finishAt -> 夹紧到 max(30s, 120s) = 120s
+    // 1. 道路上报超大 finishAt -> 夹紧到两车道标准工期 5s；警局上报超大 finishAt -> 夹紧到 max(30s, 120s) = 120s
     const resInsert = verifySyncBatch({
       verifiedState: createEmptyVerifiedState(),
       cityMeta: makeCityMeta(),
@@ -2380,10 +2381,10 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
 
     expect(resInsert.audit.reasons).toContain('FINISH_AT_CLAMPED');
     expect(resInsert.nextVerifiedState.constructions.find((c) => c.id === 1910)?.finishAt).toBe(
-      startNow,
+      startNow + twoLaneDurMs,
     );
     expect(resInsert.nextVerifiedState.constructions.find((c) => c.id === 1911)?.finishAt).toBe(
-      startNow,
+      startNow + twoLaneDurMs,
     );
     expect(resInsert.nextVerifiedState.constructions.find((c) => c.id === 1920)?.finishAt).toBe(
       startNow + policeDurMs,
@@ -2982,5 +2983,496 @@ describe('道路地形与等级解锁校验（#30）', () => {
     });
     expect(resClamped.minExpense).toBe(5 * perTile);
     expect(resClamped.adjustDelta).toBe(0);
+  });
+
+  it('S1 & S2：禁止在地面高速上临时交叉便宜两车道虚高旧价 0 元升高速高架；高架高速跨坡地普通路保留 1.5× 倍率', () => {
+    const terrain = createFlatTestTerrain();
+    setRectPlateauHeight(terrain, { x0: 21, y0: 18, x1: 26, y1: 24 }, 1); // (20, 20) 为直坡
+    const state = createEmptyVerifiedState();
+    // 已有地面高速 (10,10)..(12,10)（平地，历史单价 35,000）与横穿它的两车道 (11,9)..(11,11)
+    // 以及坡地普通路 (19,20)..(21,20)
+    state.roads = [
+      {
+        id: 1,
+        grade: 'highway',
+        elevated: false,
+        tiles: [tileIndexOf(10, 10), tileIndexOf(11, 10), tileIndexOf(12, 10)],
+        length: 3,
+      },
+      {
+        id: 2,
+        grade: 'two_lane',
+        elevated: false,
+        tiles: [tileIndexOf(11, 9), tileIndexOf(11, 10), tileIndexOf(11, 11)],
+        length: 3,
+      },
+      {
+        id: 3,
+        grade: 'two_lane',
+        elevated: false,
+        tiles: [tileIndexOf(19, 20), tileIndexOf(20, 20), tileIndexOf(21, 20)],
+        length: 3,
+      },
+    ];
+
+    // S1：把地面高速 1 升为高架高速，3 格每格真实差价 85,000 - 35,000 = 50,000，合计 150,000
+    // 若旧价误按跨线桥 87,500 算则中间格会漏收 50,000
+    // S2：新建高架高速 4 沿坡边 (20,19)-(20,20)-(20,21) 跨坡地普通路 (20,20)：3 格均保留坡地 1.5× (127,500 * 3 = 382,500)
+    const expectedS1Delta = 3 * (85_000 - 35_000);
+    const expectedS2Cost = 127_500 * 3;
+    const expectedTotal = expectedS1Delta + expectedS2Cost;
+
+    const res = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta({ level: 7 }),
+      request: makeSyncRequest({
+        moneyDelta: -(expectedTotal - 50_000), // 企图在交叉格逃费 50,000
+        expenseReported: expectedTotal - 50_000,
+        changes: {
+          ...emptyChanges(),
+          roadsUpsert: [
+            {
+              id: 1,
+              grade: 'highway',
+              elevated: true,
+              tiles: [tileIndexOf(10, 10), tileIndexOf(11, 10), tileIndexOf(12, 10)],
+              length: 3,
+            },
+            {
+              id: 4,
+              grade: 'highway',
+              elevated: true,
+              tiles: [tileIndexOf(20, 19), tileIndexOf(20, 20), tileIndexOf(20, 21)],
+              length: 3,
+            },
+          ],
+        },
+      }),
+      serverNow: BASE_TIME + 5_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+
+    expect(res.minExpense).toBe(expectedTotal);
+    expect(res.adjustDelta).toBe(-50_000);
+    expect(res.audit.reasons).toContain('MONEY_DELTA_CAPPED');
+  });
+
+  it('S3：上报 clearedForestTiles=0 但新建道路与匝道踩中原森林格时强制计入去重清森林造价下限，既有已覆盖格不重复计费', () => {
+    const terrain = createFlatTestTerrain();
+    // 森林在 (10,10), (11,10), (12,10), (12,11) 共 4 格
+    terrain.surface[tileIndexOf(10, 10)] = TERRAIN_SURFACE.FOREST;
+    terrain.surface[tileIndexOf(11, 10)] = TERRAIN_SURFACE.FOREST;
+    terrain.surface[tileIndexOf(12, 10)] = TERRAIN_SURFACE.FOREST;
+    terrain.surface[tileIndexOf(12, 11)] = TERRAIN_SURFACE.FOREST;
+
+    const state = createEmptyVerifiedState();
+    // 已有道路 1 已覆盖 (10, 10)（历史批次已清林）
+    state.roads = [
+      {
+        id: 1,
+        grade: 'two_lane',
+        elevated: false,
+        tiles: [tileIndexOf(9, 10), tileIndexOf(10, 10)],
+        length: 2,
+      },
+    ];
+
+    const perTileForest = BALANCE_CONFIG_V1.money.clearForestPerTile;
+    const twoLaneCost = BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.buildCost;
+    const rampCost = BALANCE_CONFIG_V1.money.transportInfra.ramp.buildCost;
+    // 新增道路 2 覆盖 (10,10)-(11,10)-(12,10) -> 新踩森林 (11,10), (12,10)
+    // 新增匝道 50 覆盖 (12,10)-(13,11) -> 与路重叠 (12,10) 去重，额外新踩森林 (12,11)
+    // 去重后 requiredForestTiles = 3（不含已核路网覆盖的 (10,10)）
+    const roadAndRampOnly = 3 * twoLaneCost + rampCost;
+    const res = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta({ level: 2 }),
+      request: makeSyncRequest({
+        moneyDelta: -roadAndRampOnly,
+        expenseReported: roadAndRampOnly,
+        changes: {
+          ...emptyChanges(),
+          roadsUpsert: [
+            {
+              id: 2,
+              grade: 'two_lane',
+              elevated: false,
+              tiles: [tileIndexOf(10, 10), tileIndexOf(11, 10), tileIndexOf(12, 10)],
+              length: 3,
+            },
+          ],
+          objectsUpsert: [
+            makeFacility({
+              id: 50,
+              kind: 'transport_facility',
+              subtype: 'ramp',
+              anchorX: 12,
+              anchorY: 10,
+              width: 2,
+              depth: 2,
+              status: 'constructing',
+              startedAt: BASE_TIME + 5_000,
+              finishAt: BASE_TIME + 35_000,
+            }),
+          ],
+          clearedForestTiles: 0, // 恶意谎报 0
+        },
+      }),
+      serverNow: BASE_TIME + 5_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+
+    expect(res.minExpense).toBe(roadAndRampOnly + 3 * perTileForest);
+    expect(res.adjustDelta).toBe(-(3 * perTileForest));
+  });
+
+  it('C1 & C2 & C8 & C9：短工期 9.9s 全退、道路换等级两批闭环与中途取消恢复、清森林与拆楼工程放行、跨笔坡地转向拒收', () => {
+    const terrain = createFlatTestTerrain();
+    setRectPlateauHeight(terrain, { x0: 21, y0: 18, x1: 26, y1: 24 }, 1); // (20, 20) 为直坡
+    terrain.surface[tileIndexOf(3, 3)] = TERRAIN_SURFACE.FOREST;
+    terrain.surface[tileIndexOf(4, 3)] = TERRAIN_SURFACE.FOREST;
+
+    const state = createEmptyVerifiedState();
+    const startAt = BASE_TIME + 1_000;
+    const twoLaneTiles = [tileIndexOf(5, 5), tileIndexOf(6, 5), tileIndexOf(7, 5)];
+    const perForest = BALANCE_CONFIG_V1.money.clearForestPerTile;
+
+    // 1) 短工期 5s 两车道 + 2 格独立清森林工程（6s）+ 拆楼工程（finishAt === startedAt）+ 坡地第一笔直路
+    state.zonePatches = makeRectZonePatches({
+      x: 10,
+      y: 10,
+      width: 2,
+      depth: 2,
+      zone: 'residential',
+    });
+    state.buildings = [makeResBuilding({ id: 400, anchorX: 10, anchorY: 10 })];
+    const roadCost = 3 * BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.buildCost;
+    const slopeRoadCost = 4_000 * 2 + 6_000;
+    const forestCost = 2 * perForest;
+    const batch1Cost = roadCost + slopeRoadCost + forestCost;
+    const res1 = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta({ level: 4 }),
+      request: makeSyncRequest({
+        moneyDelta: -batch1Cost,
+        expenseReported: batch1Cost,
+        changes: {
+          ...emptyChanges(),
+          roadsUpsert: [
+            { id: 10, grade: 'two_lane', elevated: false, tiles: twoLaneTiles, length: 3 },
+            {
+              id: 11,
+              grade: 'two_lane',
+              elevated: false,
+              tiles: [tileIndexOf(18, 20), tileIndexOf(19, 20), tileIndexOf(20, 20)],
+              length: 3,
+            },
+          ],
+          constructionsUpsert: [
+            {
+              id: 100,
+              objectId: 10,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: roadCost,
+              startedAt: startAt,
+              finishAt: startAt + 5_000,
+              undoUntil: startAt + 10_000,
+            },
+            {
+              id: 101,
+              objectId: 999,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 0,
+              paid: forestCost,
+              startedAt: startAt,
+              finishAt: startAt + 6_000,
+              undoUntil: startAt + 10_000,
+            },
+            {
+              id: 102,
+              objectId: 400,
+              kind: 'demolish',
+              fromLevel: 1,
+              toLevel: 0,
+              paid: 0,
+              startedAt: startAt,
+              finishAt: startAt,
+              undoUntil: startAt + 10_000,
+            },
+          ],
+          clearedForestTiles: 2,
+        },
+      }),
+      serverNow: startAt,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(res1.audit.clipped).toBe(false);
+    expect(res1.nextVerifiedState.constructions.map((c) => c.id)).toEqual([100, 101, 102]);
+
+    // 2) C1：在 9.9s（已超 5s/6s finishAt，仍在 10s undoUntil 内）撤销两车道 100 与清森林 101 -> 两项均 100% 全退（扣除留存道路 11 的 9.9s 维护费）
+    const undoTime = startAt + 9_900;
+    const maint99 = Math.floor(
+      (Math.floor((3 * BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.dailyMaintenance) / 24) *
+        Math.floor(9_900 / BALANCE_CONFIG_V1.time.calendar.secPerGameHour)) /
+        1_000,
+    );
+    const resUndo = verifySyncBatch({
+      verifiedState: res1.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 4, lastSyncAt: startAt }),
+      request: makeSyncRequest({
+        syncSeq: 1,
+        moneyDelta: roadCost + forestCost - maint99,
+        expenseReported: 0,
+        changes: {
+          ...emptyChanges(),
+          constructionsCancel: {
+            cancelledIds: [100, 101],
+            clientCancelledBorderConstructionIds: [],
+          },
+        },
+      }),
+      serverNow: undoTime,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resUndo.adjustDelta).toBe(0);
+    expect(resUndo.minExpense).toBe(maint99 - (roadCost + forestCost));
+
+    // 3) C9：从坡地端点 (20, 20) 第二笔向南转向 -> 服务端拒收 ROAD_REJECTED
+    const resSlopeTurn = verifySyncBatch({
+      verifiedState: resUndo.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 4, lastSyncAt: undoTime }),
+      request: makeSyncRequest({
+        syncSeq: 2,
+        changes: {
+          ...emptyChanges(),
+          roadsUpsert: [
+            {
+              id: 12,
+              grade: 'two_lane',
+              elevated: false,
+              tiles: [tileIndexOf(20, 20), tileIndexOf(20, 21), tileIndexOf(20, 22)],
+              length: 3,
+            },
+          ],
+        },
+      }),
+      serverNow: undoTime + 5_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resSlopeTurn.audit.reasons).toContain('ROAD_REJECTED');
+    expect(resSlopeTurn.nextVerifiedState.roads.find((r) => r.id === 12)).toBeUndefined();
+
+    // 4) C8 & C2：道路 11 升四车道（开工保持 two_lane + upgrade 工程 1->2），完工后不重复收费
+    const upStart = undoTime + 10_000;
+    const upDelta = 2 * (10_000 - 4_000) + (15_000 - 6_000); // 2 平地 + 1 坡地 = 21_000
+    const resUpStart = verifySyncBatch({
+      verifiedState: resSlopeTurn.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 4, lastSyncAt: upStart }),
+      request: makeSyncRequest({
+        syncSeq: 3,
+        moneyDelta: -upDelta,
+        expenseReported: upDelta,
+        changes: {
+          ...emptyChanges(),
+          roadsUpsert: [
+            {
+              id: 11,
+              grade: 'two_lane',
+              elevated: false,
+              tiles: [tileIndexOf(18, 20), tileIndexOf(19, 20), tileIndexOf(20, 20)],
+              length: 3,
+            },
+          ],
+          constructionsUpsert: [
+            {
+              id: 200,
+              objectId: 11,
+              kind: 'upgrade',
+              fromLevel: 1,
+              toLevel: 2,
+              paid: upDelta,
+              startedAt: upStart,
+              finishAt: upStart + 18_000,
+              undoUntil: upStart + 10_000,
+            },
+          ],
+        },
+      }),
+      serverNow: upStart,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resUpStart.audit.clipped).toBe(false);
+    expect(resUpStart.minExpense).toBe(upDelta);
+    expect(resUpStart.nextVerifiedState.roads.find((r) => r.id === 11)?.grade).toBe('two_lane');
+
+    // 完工后（+18s）上报目标等级 four_lane -> 核销 paid 不重复收费且清理工程 200
+    const upDone = upStart + 18_000;
+    const resUpDone = verifySyncBatch({
+      verifiedState: resUpStart.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 4, lastSyncAt: upDone }),
+      request: makeSyncRequest({
+        syncSeq: 4,
+        moneyDelta: 0,
+        expenseReported: 0,
+        changes: {
+          ...emptyChanges(),
+          roadsUpsert: [
+            {
+              id: 11,
+              grade: 'four_lane',
+              elevated: false,
+              tiles: [tileIndexOf(18, 20), tileIndexOf(19, 20), tileIndexOf(20, 20)],
+              length: 3,
+            },
+          ],
+        },
+      }),
+      serverNow: upDone,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resUpDone.nextVerifiedState.roads.find((r) => r.id === 11)?.grade).toBe('four_lane');
+    expect(resUpDone.nextVerifiedState.constructions.find((c) => c.id === 200)).toBeUndefined();
+    expect(resUpDone.adjustDelta).toBe(0);
+  });
+
+  it('C2 & C3：道路穿森林工程 paid 由清森林池覆盖不误夹紧，道路升级取消按 fromLevel 退费，局部拆分换等级服务端零误截断', () => {
+    const terrain = createFlatTestTerrain();
+    terrain.surface[tileIndexOf(10, 30)] = TERRAIN_SURFACE.FOREST;
+    terrain.surface[tileIndexOf(11, 30)] = TERRAIN_SURFACE.FOREST;
+
+    const perForest = BALANCE_CONFIG_V1.money.clearForestPerTile;
+    const roadPaid = 2 * 4_000 + 2 * perForest;
+    const startAt = BASE_TIME + 2_000;
+
+    // 1) 道路穿 2 格森林，道路工程 paid 包含 2 格清森林费，不触发 CONSTRUCTION_PAID_CLAMPED 或 FINISH_AT_CLAMPED
+    const resForestRoad = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ level: 4 }),
+      request: makeSyncRequest({
+        moneyDelta: -roadPaid,
+        expenseReported: roadPaid,
+        changes: {
+          ...emptyChanges(),
+          roadsUpsert: [
+            {
+              id: 30,
+              grade: 'two_lane',
+              elevated: false,
+              tiles: [tileIndexOf(10, 30), tileIndexOf(11, 30)],
+              length: 2,
+            },
+          ],
+          constructionsUpsert: [
+            {
+              id: 300,
+              objectId: 30,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: roadPaid,
+              startedAt: startAt,
+              finishAt: startAt + 11_000, // 5s + 6s
+              undoUntil: startAt + 10_000,
+            },
+          ],
+          clearedForestTiles: 2,
+        },
+      }),
+      serverNow: startAt,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resForestRoad.audit.clipped).toBe(false);
+    expect(resForestRoad.nextVerifiedState.constructions[0]?.paid).toBe(roadPaid);
+
+    // 2) 局部拆分换等级：已有 4 格两车道 [40..43] -> 拆为裁剪段 [40],[43] + 升级段 [41,42] (upgrade 1->2, paid=12_000)
+    const splitBase = createEmptyVerifiedState();
+    splitBase.roads = [
+      {
+        id: 40,
+        grade: 'two_lane',
+        elevated: false,
+        tiles: [tileIndexOf(10, 40), tileIndexOf(11, 40), tileIndexOf(12, 40), tileIndexOf(13, 40)],
+        length: 4,
+      },
+    ];
+    const upPaid = 2 * (10_000 - 4_000);
+    const resSplit = verifySyncBatch({
+      verifiedState: splitBase,
+      cityMeta: makeCityMeta({ level: 4 }),
+      request: makeSyncRequest({
+        moneyDelta: -upPaid,
+        expenseReported: upPaid,
+        changes: {
+          ...emptyChanges(),
+          roadsRemove: [40],
+          roadsUpsert: [
+            { id: 41, grade: 'two_lane', elevated: false, tiles: [tileIndexOf(10, 40)], length: 1 },
+            { id: 42, grade: 'two_lane', elevated: false, tiles: [tileIndexOf(13, 40)], length: 1 },
+            {
+              id: 43,
+              grade: 'two_lane',
+              elevated: false,
+              tiles: [tileIndexOf(11, 40), tileIndexOf(12, 40)],
+              length: 2,
+            },
+          ],
+          constructionsUpsert: [
+            {
+              id: 400,
+              objectId: 43,
+              kind: 'upgrade',
+              fromLevel: 1,
+              toLevel: 2,
+              paid: upPaid,
+              startedAt: startAt,
+              finishAt: startAt + 18_000,
+              undoUntil: startAt + 10_000,
+            },
+          ],
+        },
+      }),
+      serverNow: startAt,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resSplit.audit.clipped).toBe(false);
+    expect(resSplit.minExpense).toBe(upPaid);
+    expect(resSplit.adjustDelta).toBe(0);
+
+    // 3) 道路升级在 10s 撤销窗内取消 -> 退还全额 upPaid（扣 5s 在线维护费）且保持旧等级 two_lane
+    const maint5s = Math.floor(
+      (Math.floor((4 * BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.dailyMaintenance) / 24) *
+        Math.floor(5_000 / BALANCE_CONFIG_V1.time.calendar.secPerGameHour)) /
+        1_000,
+    );
+    const resCancelUp = verifySyncBatch({
+      verifiedState: resSplit.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 4, lastSyncAt: startAt }),
+      request: makeSyncRequest({
+        syncSeq: 1,
+        moneyDelta: upPaid - maint5s,
+        expenseReported: 0,
+        changes: {
+          ...emptyChanges(),
+          constructionsCancel: { cancelledIds: [400], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+      serverNow: startAt + 5_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resCancelUp.adjustDelta).toBe(0);
+    expect(resCancelUp.nextVerifiedState.roads.find((r) => r.id === 43)?.grade).toBe('two_lane');
   });
 });

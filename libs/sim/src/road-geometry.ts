@@ -4,10 +4,11 @@
  * 全整数运算、无三角函数与平台依赖，客户端规划预览与服务端同步校验直接复用同一份逻辑。
  */
 
-import type { RoadGrade, SyncBuilding, SyncRoadSegment } from '@city-link/protocol';
+import type { RoadGrade, SyncBuilding } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { ceilDiv, clampInt, mulDivFloor } from './fixed-math';
+import { ROAD_DIR8_BIT_BY_DELTA, ROAD_DIR8_DX, ROAD_DIR8_DY } from './road-graph';
 import {
   getRoadSegmentTiles,
   OBJECT_STATUS_CODE,
@@ -81,6 +82,7 @@ export interface TileExistingRoadInfo {
   readonly hasGroundNormal: boolean;
   readonly groundNormalGrade?: 'two_lane' | 'four_lane';
   readonly groundNormalSegmentId?: number;
+  readonly groundNormalDirMask?: number;
   readonly hasGroundHighway: boolean;
   readonly groundHighwaySegmentId?: number;
   readonly hasElevatedHighway: boolean;
@@ -132,7 +134,8 @@ export interface ClassifiedRoadPath {
   readonly bridgeSpans: BridgeSpanInfo[];
 }
 
-const EMPTY_TILE_ROAD_INFO: TileExistingRoadInfo = {
+/** 空道路分层占位常量（供升级旧单价核算等无动态交叉场景复用）。 */
+export const EMPTY_TILE_ROAD_INFO: TileExistingRoadInfo = {
   hasGroundNormal: false,
   hasGroundHighway: false,
   hasElevatedHighway: false,
@@ -142,6 +145,7 @@ interface MutableTileRoadInfo {
   hasGroundNormal: boolean;
   groundNormalGrade?: 'two_lane' | 'four_lane';
   groundNormalSegmentId?: number;
+  groundNormalDirMask: number;
   hasGroundHighway: boolean;
   groundHighwaySegmentId?: number;
   hasElevatedHighway: boolean;
@@ -355,16 +359,36 @@ export function buildSnappedPolyline(
   };
 }
 
+function stepDirBitBetween(fromTile: number, toTile: number): number {
+  const dx = (toTile & 255) - (fromTile & 255);
+  const dy = (toTile >> 8) - (fromTile >> 8);
+  if (Math.abs(dx) > 1 || Math.abs(dy) > 1 || (dx === 0 && dy === 0)) return 0;
+  return ROAD_DIR8_BIT_BY_DELTA[(dy + 1) * 3 + (dx + 1)] ?? 0;
+}
+
+function getOrCreateTileOccupancy(
+  map: Map<number, MutableTileRoadInfo>,
+  tile: number,
+): MutableTileRoadInfo {
+  let info = map.get(tile);
+  if (!info) {
+    info = {
+      hasGroundNormal: false,
+      groundNormalDirMask: 0,
+      hasGroundHighway: false,
+      hasElevatedHighway: false,
+    };
+    map.set(tile, info);
+  }
+  return info;
+}
+
 function recordTileOccupancy(
   map: Map<number, MutableTileRoadInfo>,
   tile: number,
   seg: { id: number; grade: RoadGrade; elevated: boolean },
-): void {
-  let info = map.get(tile);
-  if (!info) {
-    info = { hasGroundNormal: false, hasGroundHighway: false, hasElevatedHighway: false };
-    map.set(tile, info);
-  }
+): MutableTileRoadInfo {
+  const info = getOrCreateTileOccupancy(map, tile);
   if (seg.grade === 'highway') {
     if (seg.elevated) {
       info.hasElevatedHighway = true;
@@ -373,26 +397,35 @@ function recordTileOccupancy(
       info.hasGroundHighway = true;
       info.groundHighwaySegmentId = seg.id;
     }
-    return;
+    return info;
   }
   info.hasGroundNormal = true;
   info.groundNormalSegmentId = seg.id;
   if (info.groundNormalGrade !== 'four_lane') {
     info.groundNormalGrade = seg.grade;
   }
+  return info;
 }
 
-/** 从同步道路段列表构造已有道路分层占位查询器（供服务端与无状态校验复用）。 */
-export function createRoadOccupancyFromSegments(
-  segments: readonly SyncRoadSegment[],
-): RoadOccupancyLookup {
-  const map = new Map<number, MutableTileRoadInfo>();
-  for (const seg of segments) {
-    for (const tile of seg.tiles) {
-      recordTileOccupancy(map, tile, seg);
+function recordSegmentTilesOccupancy(
+  map: Map<number, MutableTileRoadInfo>,
+  tiles: ArrayLike<number>,
+  seg: { id: number; grade: RoadGrade; elevated: boolean },
+): void {
+  const isNormal = seg.grade !== 'highway';
+  for (let i = 0; i < tiles.length; i++) {
+    const tile = tiles[i] ?? 0;
+    const info = recordTileOccupancy(map, tile, seg);
+    if (isNormal && i + 1 < tiles.length) {
+      const next = tiles[i + 1] ?? 0;
+      const ab = stepDirBitBetween(tile, next);
+      const ba = stepDirBitBetween(next, tile);
+      if (ab !== 0) {
+        info.groundNormalDirMask |= ab;
+        getOrCreateTileOccupancy(map, next).groundNormalDirMask |= ba;
+      }
     }
   }
-  return (tileIndex: number) => map.get(tileIndex) ?? EMPTY_TILE_ROAD_INFO;
 }
 
 /** 从 `CitySimState` 列式道路存储构造已有道路分层占位查询器。 */
@@ -409,10 +442,7 @@ export function createRoadOccupancyFromState(state: CitySimState): RoadOccupancy
           ? 'four_lane'
           : 'highway';
     const elevated = (roads.elevated[slot] ?? 0) !== 0;
-    const tiles = getRoadSegmentTiles(state, slot);
-    for (const tile of tiles) {
-      recordTileOccupancy(map, tile, { id, grade, elevated });
-    }
+    recordSegmentTilesOccupancy(map, getRoadSegmentTiles(state, slot), { id, grade, elevated });
   }
   return (tileIndex: number) => map.get(tileIndex) ?? EMPTY_TILE_ROAD_INFO;
 }
@@ -579,7 +609,6 @@ interface CrossingEval {
 
 function applyCrossingOverlay(
   baseKind: RoadTileTerrainKind,
-  isBridge: boolean,
   grade: RoadGrade,
   elevated: boolean,
   existing: TileExistingRoadInfo,
@@ -592,7 +621,7 @@ function applyCrossingOverlay(
   }
   if (grade === 'highway' && elevated && existing.hasGroundNormal) {
     return {
-      terrainKind: isBridge ? 'bridge' : 'elevated_over',
+      terrainKind: baseKind === 'flat' ? 'elevated_over' : baseKind,
       isOverpass: false,
       isElevatedOver: true,
     };
@@ -608,8 +637,22 @@ export function resolveRoadTileTerrainKind(
   existing: TileExistingRoadInfo,
 ): RoadTileTerrainKind {
   const effectiveElevated = grade === 'highway' && elevated;
-  return applyCrossingOverlay(baseKind, baseKind === 'bridge', grade, effectiveElevated, existing)
-    .terrainKind;
+  return applyCrossingOverlay(baseKind, grade, effectiveElevated, existing).terrainKind;
+}
+
+function hasNonCollinearExistingNormalDir(
+  dirMask: number | undefined,
+  dirX: number,
+  dirY: number,
+): boolean {
+  if (!dirMask) return false;
+  for (let d = 0; d < 8; d++) {
+    if ((dirMask & (1 << d)) === 0) continue;
+    const edx = ROAD_DIR8_DX[d] ?? 0;
+    const edy = ROAD_DIR8_DY[d] ?? 0;
+    if (edx * dirY - edy * dirX !== 0) return true;
+  }
+  return false;
 }
 
 interface TileEvalContext {
@@ -637,7 +680,7 @@ function classifySingleRoadTile(ctx: TileEvalContext): ClassifiedRoadTile {
   }
   if (isRiverAt(input.terrain, tile)) {
     const err: RoadPathErrorCode | undefined = step.isTurn ? 'TURN_ON_BRIDGE' : bridgeError;
-    const cross = applyCrossingOverlay('bridge', true, input.grade, elevated, existing);
+    const cross = applyCrossingOverlay('bridge', input.grade, elevated, existing);
     return buildClassifiedTile(tile, step, {
       terrainKind: cross.terrainKind,
       cutSlope: false,
@@ -649,6 +692,18 @@ function classifySingleRoadTile(ctx: TileEvalContext): ClassifiedRoadTile {
     });
   }
   return classifyLandRoadTile(tile, step, { input, elevated, existing, config });
+}
+
+function hasSlopeTurnViolation(
+  isSlope: boolean,
+  step: StepGeometry,
+  grade: RoadGrade,
+  existing: TileExistingRoadInfo,
+): boolean {
+  if (!isSlope) return false;
+  if (step.isTurn) return true;
+  if (grade === 'highway' || !step.hasDir) return false;
+  return hasNonCollinearExistingNormalDir(existing.groundNormalDirMask, step.dirX, step.dirY);
 }
 
 function classifyLandRoadTile(
@@ -667,13 +722,20 @@ function classifyLandRoadTile(
     return makeErrorTile(tile, step, 'SADDLE_TILE', { grade: input.grade, elevated, config });
   }
   const isSlope = shape === TILE_SHAPE.RAMP || shape === TILE_SHAPE.CORNER;
-  const err: RoadPathErrorCode | undefined = isSlope && step.isTurn ? 'TURN_ON_SLOPE' : undefined;
+  const err: RoadPathErrorCode | undefined = hasSlopeTurnViolation(
+    isSlope,
+    step,
+    input.grade,
+    existing,
+  )
+    ? 'TURN_ON_SLOPE'
+    : undefined;
   const cutSlope =
     isSlope &&
     step.hasDir &&
     isCutAndFillSlope(input.terrain, step.x, step.y, step.dirX, step.dirY);
   const baseKind: RoadTileTerrainKind = isSlope ? 'slope' : 'flat';
-  const cross = applyCrossingOverlay(baseKind, false, input.grade, elevated, existing);
+  const cross = applyCrossingOverlay(baseKind, input.grade, elevated, existing);
   return buildClassifiedTile(tile, step, {
     terrainKind: cross.terrainKind,
     cutSlope,

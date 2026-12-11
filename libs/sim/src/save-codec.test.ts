@@ -1,6 +1,14 @@
 import { gunzipSync, gzipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
 import { ByteWriter, readSections, writeSection } from './binary-io';
+import {
+  decodeClearedForestSection,
+  decodeIntersectionsSection,
+  decodeRoadsSection,
+  encodeClearedForestSection,
+  encodeIntersectionsSection,
+  encodeRoadsSection,
+} from './codec-sections';
 import { crc32 } from './crypto';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import {
@@ -383,5 +391,77 @@ describe('save-codec (CTSV v2 & v1 compat)', () => {
     expect(restored.clearedForestTiles).toBe(4);
     expect(restored.intersectionOverrides).toEqual(state.intersectionOverrides);
     expect(restored.nextObjectId).toBe(state.nextObjectId);
+  });
+
+  it('C17：道路段解码拒绝 id<1 / 重复 id / length<1 / 总格超限与尾随垃圾字节；v2 读档严格以 clearedForestRuns 位图为准', () => {
+    // 1) decodeRoadsSection 校验 id >= 1、length >= 1、id 唯一与无尾随字节
+    const makeRawRoadBytes = (
+      roads: readonly { id: number; length: number; tiles: number[] }[],
+      trailingBytes = 0,
+    ): Uint8Array => {
+      const w = new ByteWriter();
+      w.writeU32(roads.length);
+      for (const r of roads) {
+        w.writeU32(r.id);
+        w.writeU8(0);
+        w.writeBool(false);
+        w.writeU32(r.length);
+        w.writeU16(r.tiles.length);
+        for (const tile of r.tiles) w.writeU16(tile);
+      }
+      for (let i = 0; i < trailingBytes; i++) w.writeU8(0xff);
+      return w.toUint8Array();
+    };
+
+    expect(() =>
+      decodeRoadsSection(makeRawRoadBytes([{ id: 0, length: 2, tiles: [1, 2] }])),
+    ).toThrow(/ID must be >= 1/);
+    expect(() =>
+      decodeRoadsSection(
+        makeRawRoadBytes([
+          { id: 1, length: 2, tiles: [1, 2] },
+          { id: 1, length: 2, tiles: [3, 4] },
+        ]),
+      ),
+    ).toThrow(/Duplicate road segment ID/);
+    expect(() =>
+      decodeRoadsSection(makeRawRoadBytes([{ id: 1, length: 0, tiles: [1, 2] }])),
+    ).toThrow(/length must be >= 1/);
+    expect(() =>
+      decodeRoadsSection(makeRawRoadBytes([{ id: 1, length: 2, tiles: [1, 2] }], 1)),
+    ).toThrow(/Trailing bytes/);
+
+    // 其他段解码器同样拒绝尾随垃圾字节
+    const goodRoads = encodeRoadsSection([
+      { id: 1, grade: 'two_lane', elevated: false, length: 2, tiles: [1, 2] },
+    ]);
+    const trailingRoads = new Uint8Array(goodRoads.byteLength + 1);
+    trailingRoads.set(goodRoads);
+    expect(() => decodeRoadsSection(trailingRoads)).toThrow(/Trailing bytes/);
+
+    const goodInter = encodeIntersectionsSection([{ tileIndex: 10, kind: 'signal' }]);
+    const trailingInter = new Uint8Array(goodInter.byteLength + 1);
+    trailingInter.set(goodInter);
+    expect(() => decodeIntersectionsSection(trailingInter)).toThrow(/Trailing bytes/);
+
+    const goodForest = encodeClearedForestSection([{ start: 5, count: 2 }]);
+    const trailingForest = new Uint8Array(goodForest.byteLength + 1);
+    trailingForest.set(goodForest);
+    expect(() => decodeClearedForestSection(trailingForest)).toThrow(/Trailing bytes/);
+
+    // 2) CTSV v2 读档时 clearedForestRuns 为空则 clearedForestTiles 必为 0，绝不回退信任 localState.clearedForestTiles
+    const v2Save = createInitialCitySave();
+    v2Save.localState.clearedForestTiles = 999;
+    v2Save.clearedForestRuns = [];
+    const loadedV2 = loadCitySaveIntoState(v2Save);
+    expect(loadedV2.clearedForestTiles).toBe(0);
+
+    // CTSV v1 读档仍兼容回退读取 localState.clearedForestTiles
+    const v1Save = createInitialCitySave();
+    v1Save.header.schemaVersion = 1;
+    v1Save.localState.clearedForestTiles = 42;
+    v1Save.clearedForestRuns = [];
+    const loadedV1 = loadCitySaveIntoState(v1Save);
+    expect(loadedV1.clearedForestTiles).toBe(42);
   });
 });

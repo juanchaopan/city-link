@@ -31,9 +31,11 @@ import {
   getIntersectionAtTile,
   getIntersectionOverride,
   getRoadSegment,
+  getRoadSegmentTiles,
   removeConstruction,
   removeFacility,
   removeRoadSegment,
+  ROAD_GRADE_CODE,
   setForestCleared,
   setIntersectionOverride,
   setRoadSegmentStatus,
@@ -113,7 +115,7 @@ export interface ActionFailure {
     | 'UNDO_NOT_APPLICABLE'
     | 'CONSTRUCTION_NOT_FOUND'
     | 'CANNOT_CANCEL_DEMOLISH'
-    | 'ALREADY_COMPLETED'
+    | 'CONSTRUCTION_ALREADY_FINISHED'
     | 'INTERSECTION_NOT_FOUND';
   readonly requiredMoney?: number;
   readonly shortfall?: number;
@@ -288,13 +290,7 @@ function commitRoadSegmentForPlan(ctx: RoadCommitContext): void {
     upsertConstruction(state, construction);
     ctx.createdConstructionIds.push(cId);
     syncDelta.constructionsUpsert.push(construction);
-    syncDelta.roadsUpsert.push({
-      id: matchedId,
-      grade: preview.grade,
-      elevated: preview.elevated,
-      tiles: [...prev.tiles],
-      length: prev.length,
-    });
+    syncDelta.roadsUpsert.push(toSyncRoad(prev));
     return;
   }
 
@@ -307,15 +303,148 @@ function resolveNewSegmentInitialAttrs(preview: RoadPlanPreview): {
   isGradeChangeOnly: boolean;
 } {
   const isGradeChangeOnly = preview.isUpgradeOnly || preview.isDowngradeOnly;
-  const first = preview.tiles[0];
-  if (!isGradeChangeOnly || !first) {
+  const changed = preview.tiles.find((t) => t.action === 'upgrade' || t.action === 'downgrade');
+  const sample = changed ?? preview.tiles[0];
+  if (!isGradeChangeOnly || !sample) {
     return { grade: preview.grade, elevated: preview.elevated, isGradeChangeOnly };
   }
   return {
-    grade: first.existingGrade ?? preview.grade,
-    elevated: first.existingElevated ?? preview.elevated,
+    grade: sample.existingGrade ?? preview.grade,
+    elevated: sample.existingElevated ?? preview.elevated,
     isGradeChangeOnly,
   };
+}
+
+function extractUncoveredTileRuns(
+  tiles: readonly number[],
+  coveredSet: ReadonlySet<number>,
+): number[][] {
+  const runs: number[][] = [];
+  let current: number[] = [];
+  for (const tile of tiles) {
+    if (coveredSet.has(tile)) {
+      if (current.length > 0) {
+        runs.push(current);
+        current = [];
+      }
+    } else {
+      current.push(tile);
+    }
+  }
+  if (current.length > 0) {
+    runs.push(current);
+  }
+  return runs;
+}
+
+function tangentVectorAtTile(
+  tiles: readonly number[],
+  tile: number,
+): { dx: number; dy: number } | null {
+  const idx = tiles.indexOf(tile);
+  if (idx < 0 || tiles.length < 2) return null;
+  const other = idx > 0 ? (tiles[idx - 1] ?? tile) : (tiles[1] ?? tile);
+  return { dx: (tile & 255) - (other & 255), dy: (tile >> 8) - (other >> 8) };
+}
+
+function isCollinearTilePair(
+  segTiles: readonly number[],
+  planTiles: readonly number[],
+  sharedTile: number,
+): boolean {
+  const sVec = tangentVectorAtTile(segTiles, sharedTile);
+  const pVec = tangentVectorAtTile(planTiles, sharedTile);
+  if (!sVec || !pVec) return true;
+  return sVec.dx * pVec.dy - sVec.dy * pVec.dx === 0;
+}
+
+function shouldSplitOverlappedSegment(
+  segTiles: Uint16Array,
+  planTiles: readonly number[],
+  sameLayerPlanTiles: ReadonlySet<number>,
+  gradeChangedTiles: ReadonlySet<number>,
+): boolean {
+  let sharedCount = 0;
+  let lastShared = -1;
+  let hasChange = false;
+  for (const tile of segTiles) {
+    if (!sameLayerPlanTiles.has(tile)) continue;
+    sharedCount += 1;
+    lastShared = tile;
+    if (gradeChangedTiles.has(tile)) hasChange = true;
+  }
+  if (sharedCount === 0) return false;
+  if (sharedCount >= 2 || sharedCount === segTiles.length) return true;
+  if (!hasChange) return false;
+  return planTiles.length === 1 || isCollinearTilePair(Array.from(segTiles), planTiles, lastShared);
+}
+
+function collectSegmentsToSplit(
+  state: CitySimState,
+  preview: RoadPlanPreview,
+  sameLayerPlanTiles: ReadonlySet<number>,
+  gradeChangedTiles: ReadonlySet<number>,
+): RoadSegmentView[] {
+  if (sameLayerPlanTiles.size === 0) return [];
+  const wantHighway = preview.grade === 'highway';
+  const ids: number[] = [];
+  const { roads } = state;
+  for (let slot = 0; slot < roads.count; slot++) {
+    const isHw = (roads.grade[slot] ?? 0) === ROAD_GRADE_CODE.HIGHWAY;
+    if (isHw !== wantHighway) continue;
+    const segTiles = getRoadSegmentTiles(state, slot);
+    if (
+      shouldSplitOverlappedSegment(
+        segTiles,
+        preview.pathTiles,
+        sameLayerPlanTiles,
+        gradeChangedTiles,
+      )
+    ) {
+      ids.push(roads.id[slot] ?? 0);
+    }
+  }
+  ids.sort((a, b) => a - b);
+  const result: RoadSegmentView[] = [];
+  for (const id of ids) {
+    const seg = getRoadSegment(state, id);
+    if (seg) result.push(seg);
+  }
+  return result;
+}
+
+function splitAndTrimOverlappedSegments(ctx: RoadCommitContext): void {
+  const { state, preview, syncDelta } = ctx;
+  const sameLayerPlanTiles = new Set<number>();
+  const gradeChangedTiles = new Set<number>();
+  for (const tile of preview.tiles) {
+    if (tile.existingSegmentId !== undefined) sameLayerPlanTiles.add(tile.tileIndex);
+    if (tile.action === 'upgrade' || tile.action === 'downgrade') {
+      gradeChangedTiles.add(tile.tileIndex);
+    }
+  }
+  const affected = collectSegmentsToSplit(state, preview, sameLayerPlanTiles, gradeChangedTiles);
+  for (const seg of affected) {
+    ctx.roadSnapshots.push({ id: seg.id, existed: true, previous: seg });
+    removeRoadSegment(state, seg.id);
+    syncDelta.roadsRemove.push(seg.id);
+    for (const subTiles of extractUncoveredTileRuns(seg.tiles, sameLayerPlanTiles)) {
+      const trimmedId = addRoadSegment(state, {
+        grade: seg.grade,
+        elevated: seg.elevated,
+        tiles: subTiles,
+        status: seg.status,
+      });
+      ctx.roadSnapshots.push({ id: trimmedId, existed: false });
+      syncDelta.roadsUpsert.push({
+        id: trimmedId,
+        grade: seg.grade,
+        elevated: seg.elevated,
+        tiles: [...subTiles],
+        length: subTiles.length,
+      });
+    }
+  }
 }
 
 function commitNewOrPartialRoadSegment(
@@ -323,6 +452,7 @@ function commitNewOrPartialRoadSegment(
   params: { roadPaid: number; finishAt: number; toLevel: number },
 ): void {
   const { state, preview, nowMs, undoUntil, syncDelta } = ctx;
+  splitAndTrimOverlappedSegments(ctx);
   const init = resolveNewSegmentInitialAttrs(preview);
 
   const roadId = addRoadSegment(state, {
@@ -351,8 +481,8 @@ function commitNewOrPartialRoadSegment(
   syncDelta.constructionsUpsert.push(construction);
   syncDelta.roadsUpsert.push({
     id: roadId,
-    grade: preview.grade,
-    elevated: preview.elevated,
+    grade: init.grade,
+    elevated: init.elevated,
     tiles: [...preview.pathTiles],
     length: preview.pathTiles.length,
   });
@@ -456,6 +586,40 @@ function commitPlannedFacilities(ctx: {
   }
 }
 
+function clearMergedIntersectionOverrides(
+  state: CitySimState,
+  tiles: readonly number[],
+  snapshots: IntersectionOverrideSnapshot[],
+): void {
+  for (const tile of tiles) {
+    const prev = getIntersectionOverride(state, tile);
+    if (prev !== undefined) {
+      snapshots.push({ tileIndex: tile, previousKind: prev });
+      clearIntersectionOverride(state, tile);
+    }
+  }
+}
+
+function applyPlannedIntersectionOverrides(
+  state: CitySimState,
+  intersections: RoadPlanPreview['intersections'],
+): IntersectionOverrideSnapshot[] {
+  const snapshots: IntersectionOverrideSnapshot[] = [];
+  for (const inter of intersections) {
+    if (inter.kind === inter.defaultKind) {
+      clearMergedIntersectionOverrides(state, inter.mergedTiles, snapshots);
+      continue;
+    }
+    const prev = getIntersectionOverride(state, inter.tileIndex);
+    snapshots.push({
+      tileIndex: inter.tileIndex,
+      ...(prev !== undefined ? { previousKind: prev } : {}),
+    });
+    setIntersectionOverride(state, inter.tileIndex, inter.kind);
+  }
+  return snapshots;
+}
+
 function applyRoadPlanSideEffects(ctx: {
   state: CitySimState;
   terrain: SimTerrainView;
@@ -467,15 +631,11 @@ function applyRoadPlanSideEffects(ctx: {
   buildingSnapshots: BuildingStatusSnapshot[];
   intersectionSnapshots: IntersectionOverrideSnapshot[];
 } {
-  const clearedForestTiles: number[] = [];
-  for (const tile of ctx.preview.clearedForestTiles) {
-    if (
-      hasForestAt(ctx.terrain, ctx.state.clearedForestBits, tile) &&
-      setForestCleared(ctx.state, tile, true)
-    ) {
-      clearedForestTiles.push(tile);
-    }
-  }
+  const clearedForestTiles = clearForestListInState(
+    ctx.state,
+    ctx.terrain,
+    ctx.preview.clearedForestTiles,
+  );
   ctx.syncDelta.clearedForestTiles = clearedForestTiles.length;
 
   const buildingSnapshots: BuildingStatusSnapshot[] = [];
@@ -496,16 +656,10 @@ function applyRoadPlanSideEffects(ctx: {
     });
   }
 
-  const intersectionSnapshots: IntersectionOverrideSnapshot[] = [];
-  for (const inter of ctx.preview.intersections) {
-    if (inter.kind === inter.defaultKind) continue;
-    const prev = getIntersectionOverride(ctx.state, inter.tileIndex);
-    intersectionSnapshots.push({
-      tileIndex: inter.tileIndex,
-      ...(prev !== undefined ? { previousKind: prev } : {}),
-    });
-    setIntersectionOverride(ctx.state, inter.tileIndex, inter.kind);
-  }
+  const intersectionSnapshots = applyPlannedIntersectionOverrides(
+    ctx.state,
+    ctx.preview.intersections,
+  );
 
   return { clearedForestTiles, buildingSnapshots, intersectionSnapshots };
 }
@@ -705,13 +859,14 @@ export function commitClearForest(
     objectId: batchId,
     kind: 'build',
     fromLevel: 0,
-    toLevel: 1,
+    toLevel: 0,
     paid: preview.totalCost,
     startedAt: nowMs,
     finishAt: nowMs + preview.durationSec * 1_000,
     undoUntil,
   };
   upsertConstruction(state, construction);
+  state.clearForestConstructionTiles.set(cId, cleared);
 
   const syncDelta = createEmptySyncDelta();
   syncDelta.moneyDelta = -preview.totalCost;
@@ -753,7 +908,7 @@ function makeDemolishConstruction(
     toLevel: 0,
     paid: 0,
     startedAt: nowMs,
-    finishAt: undoUntil,
+    finishAt: nowMs,
     undoUntil,
   };
   upsertConstruction(state, c);
@@ -929,7 +1084,7 @@ export function undoLastAction(
   }
   if (
     undoRecord.createdConstructionIds.length > 0 &&
-    !undoRecord.createdConstructionIds.some((id) => state.constructions.has(id))
+    !undoRecord.createdConstructionIds.every((id) => state.constructions.has(id))
   ) {
     return { ok: false, errorCode: 'UNDO_NOT_APPLICABLE' };
   }
@@ -959,6 +1114,27 @@ export function undoLastAction(
   return { ok: true, refunded: undoRecord.paid, syncDelta };
 }
 
+function applyBuildCancelCleanup(
+  state: CitySimState,
+  c: SyncConstruction,
+  fullRefund: boolean,
+  syncDelta: MutableSyncDelta,
+): void {
+  if (c.fromLevel === 0 && c.toLevel === 0) {
+    if (fullRefund) {
+      for (const tile of state.clearForestConstructionTiles.get(c.id) ?? []) {
+        setForestCleared(state, tile, false);
+      }
+    }
+    return;
+  }
+  if (removeRoadSegment(state, c.objectId)) {
+    syncDelta.roadsRemove.push(c.objectId);
+  } else if (removeFacility(state, c.objectId)) {
+    syncDelta.objectsRemove.push(c.objectId);
+  }
+}
+
 /**
  * 取消在建或换等级中的工程：10 秒内全额退，超过 10 秒按剩余工期比例向下取整退还。
  */
@@ -970,7 +1146,9 @@ export function cancelConstruction(
   const c = state.constructions.get(constructionId);
   if (!c) return { ok: false, errorCode: 'CONSTRUCTION_NOT_FOUND' };
   if (c.kind === 'demolish') return { ok: false, errorCode: 'CANNOT_CANCEL_DEMOLISH' };
-  if (nowMs >= c.finishAt) return { ok: false, errorCode: 'ALREADY_COMPLETED' };
+  if (nowMs > c.undoUntil && nowMs >= c.finishAt) {
+    return { ok: false, errorCode: 'CONSTRUCTION_ALREADY_FINISHED' };
+  }
 
   const fullRefund = nowMs <= c.undoUntil;
   const totalMs = Math.max(1, c.finishAt - c.startedAt);
@@ -978,18 +1156,13 @@ export function cancelConstruction(
   const refunded = fullRefund ? c.paid : mulDivFloor(c.paid, remainMs, totalMs);
 
   state.money += refunded;
-  removeConstruction(state, c.id);
 
   const syncDelta = createEmptySyncDelta();
   syncDelta.moneyDelta = refunded;
   syncDelta.cancelledConstructionIds.push(c.id);
 
   if (c.kind === 'build') {
-    if (removeRoadSegment(state, c.objectId)) {
-      syncDelta.roadsRemove.push(c.objectId);
-    } else if (removeFacility(state, c.objectId)) {
-      syncDelta.objectsRemove.push(c.objectId);
-    }
+    applyBuildCancelCleanup(state, c, fullRefund, syncDelta);
   } else {
     const decoded = decodeRoadLevelCode(c.fromLevel);
     if (decoded) {
@@ -1004,6 +1177,7 @@ export function cancelConstruction(
     const restored = getRoadSegment(state, c.objectId);
     if (restored) syncDelta.roadsUpsert.push(toSyncRoad(restored));
   }
+  removeConstruction(state, c.id);
 
   return {
     ok: true,

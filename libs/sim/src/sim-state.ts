@@ -229,6 +229,8 @@ export interface CitySimState {
   readonly buildings: Map<number, SyncBuilding>;
   readonly facilities: Map<number, SyncFacilityObject>;
   readonly constructions: Map<number, SyncConstruction>;
+  /** 独立清森林工程关联的格索引集合（运行时用于撤销/取消恢复位图，不持久化）。 */
+  readonly clearForestConstructionTiles: Map<number, readonly number[]>;
   zonePatches: ZonePatch[];
 
   /** 派生网格层（读档时全量重建，不进存档）。 */
@@ -344,6 +346,7 @@ export function createCitySimState(options: CreateCitySimStateOptions = {}): Cit
     buildings: new Map<number, SyncBuilding>(),
     facilities: new Map<number, SyncFacilityObject>(),
     constructions: new Map<number, SyncConstruction>(),
+    clearForestConstructionTiles: new Map<number, readonly number[]>(),
     zonePatches: [],
 
     groundRoadGrid: new Uint32Array(SIM_TILE_COUNT),
@@ -665,6 +668,7 @@ export function upsertConstruction(state: CitySimState, construction: SyncConstr
 
 /** 移除工程记录。 */
 export function removeConstruction(state: CitySimState, id: number): boolean {
+  state.clearForestConstructionTiles.delete(id);
   return state.constructions.delete(id);
 }
 

@@ -10,6 +10,7 @@ import {
   type TerrainData,
 } from '@city-link/terrain/codec';
 import { describe, expect, it, vi } from 'vitest';
+import { AppError } from '../../shared';
 import { decodeTerrainView, MAX_CACHED_TERRAINS, TerrainViewCache } from './terrain-cache';
 
 function makeEncodedTerrain(seed: number, riverTile?: number): Uint8Array {
@@ -117,25 +118,49 @@ describe('TerrainViewCache', () => {
     }
   });
 
-  it('存储缺失或解码失败时安全降级返回 undefined 且不缓存失败项', async () => {
+  it('存储缺失、解码失败或 I/O 异常时 fail-closed 抛出可重试 INTERNAL 错误且不缓存失败项，并去重同键并发在途加载（C16）', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const cache = new TerrainViewCache();
 
-      const missing = await cache.getOrLoad('missing', () => Promise.resolve(null));
-      expect(missing).toBeUndefined();
+      await expect(cache.getOrLoad('missing', () => Promise.resolve(null))).rejects.toMatchObject({
+        code: 'INTERNAL',
+        message: '地形数据暂不可用，请重试',
+      });
       expect(cache.size).toBe(0);
 
-      const corrupt = await cache.getOrLoad('corrupt', () =>
-        Promise.resolve(new Uint8Array([1, 2, 3])),
+      await expect(
+        cache.getOrLoad('corrupt', () => Promise.resolve(new Uint8Array([1, 2, 3]))),
+      ).rejects.toBeInstanceOf(AppError);
+      expect(cache.size).toBe(0);
+
+      await expect(
+        cache.getOrLoad('boom', () => Promise.reject(new Error('io timeout'))),
+      ).rejects.toMatchObject({
+        code: 'INTERNAL',
+        message: '地形数据暂不可用，请重试',
+      });
+      expect(cache.size).toBe(0);
+      expect(warnSpy).toHaveBeenCalledTimes(3);
+
+      // 并发请求同一 terrainFileId 时合并为单次加载与解码
+      const bytes = makeEncodedTerrain(3);
+      let resolveLoad!: (value: Uint8Array | null) => void;
+      const loader = vi.fn(
+        () =>
+          new Promise<Uint8Array | null>((resolve) => {
+            resolveLoad = resolve;
+          }),
       );
-      expect(corrupt).toBeUndefined();
-      expect(cache.size).toBe(0);
-
-      const rejected = await cache.getOrLoad('boom', () => Promise.reject(new Error('io timeout')));
-      expect(rejected).toBeUndefined();
-      expect(cache.size).toBe(0);
-      expect(warnSpy).toHaveBeenCalledTimes(2);
+      const p1 = cache.getOrLoad('concurrent-1', loader);
+      const p2 = cache.getOrLoad('concurrent-1', loader);
+      const p3 = cache.getOrLoad('concurrent-1', loader);
+      expect(loader).toHaveBeenCalledTimes(1);
+      resolveLoad(bytes);
+      const [v1, v2, v3] = await Promise.all([p1, p2, p3]);
+      expect(v1).toBe(v2);
+      expect(v2).toBe(v3);
+      expect(cache.size).toBe(1);
     } finally {
       warnSpy.mockRestore();
     }
