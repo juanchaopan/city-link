@@ -164,6 +164,9 @@ export async function startApp(platform: Platform): Promise<void> {
   platform.onWheelZoom((event) => {
     rootView.handleWheelZoom(event);
   });
+  platform.onPointerCancel((pointerId) => {
+    rootView.handlePointerCancel(pointerId);
+  });
 
   let elapsedMs = 0;
   app.ticker.add((ticker) => {

@@ -1,9 +1,9 @@
-import { SYSTEM_AVATARS } from '@city-link/protocol';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import type { GameClockSnapshot } from '../../game/game-clock';
 import type { NeighborMapEntry } from '../../game/neighbor-loader';
 import type { CityScreenState } from '../../game/start-flow';
+import { resolveAvatarLabel } from '../../render/neighbor-gray-map';
 import { createActionButton } from '../components';
 import {
   formatCardMoney,
@@ -31,11 +31,6 @@ import type { UiLayoutMetrics } from './types';
 
 const { color, fontSize, radius, size, space } = tokens;
 
-const AVATAR_PALETTE = [
-  0xdba66e, 0x88b4c4, 0xe0aa63, 0x6f8da6, 0x9fa8ad, 0xd98757, 0xd9b8b8, 0xc78f5c, 0x8d959b,
-  0x91b0ba, 0xc49c6e, 0x6e9bc2,
-] as const;
-
 export type CityMiniCardKind = 'level' | 'money' | 'population' | 'satisfaction' | 'build' | 'view';
 
 export type CityFullScreenKind = 'mail' | 'my-cities' | 'region';
@@ -43,6 +38,7 @@ export type CityFullScreenKind = 'mail' | 'my-cities' | 'region';
 export interface CityOverlayMeta {
   readonly anchor?: Point2D;
   readonly neighbor?: NeighborMapEntry;
+  readonly worldAnchor?: Point2D;
 }
 
 export interface CityOverlayHost {
@@ -156,18 +152,16 @@ function populateNeighborHeader(
   content: Container,
   city: NonNullable<NeighborMapEntry['city']>,
 ): void {
-  const idx = Math.max(0, Math.min(SYSTEM_AVATARS.length - 1, city.avatarId - 1));
-  const avatar = SYSTEM_AVATARS[idx];
-  const avatarColor = AVATAR_PALETTE[idx] ?? AVATAR_PALETTE[0];
+  const avatarMeta = resolveAvatarLabel(city.avatarId);
 
   content.addChild(
     new Graphics()
       .circle(26, 26, 15)
-      .fill(avatarColor)
+      .fill(avatarMeta.color)
       .stroke({ color: color.goldStroke, width: 2 }),
   );
   const initial = createText(
-    avatar ? avatar.name.slice(0, 1) : '邻',
+    avatarMeta.initial,
     { fill: color.navyDark, fontSize: fontSize.caption, fontWeight: 'bold' },
     false,
   );
@@ -409,6 +403,20 @@ function createBubbleFromSpec(
   });
 }
 
+function createCheckedBubbleFromSpec(
+  metrics: UiLayoutMetrics,
+  stack: OverlayStack,
+  spec: { content: Container; width: number; height: number; anchor: Point2D },
+): BubbleOverlayHandle | null {
+  const handle = createBubbleFromSpec(metrics, stack, spec);
+  if (handle.isOutOfView()) {
+    handle.destroy();
+    stack.dismissPrimaryOverlay();
+    return null;
+  }
+  return handle;
+}
+
 function mountBubbleForEntry(
   entry: PrimaryOverlayEntry,
   metrics: UiLayoutMetrics,
@@ -429,7 +437,7 @@ function mountBubbleForEntry(
     dateText.anchor.set(0.5, 0.5);
     dateText.position.set(width / 2, height / 2);
     content.addChild(dateText);
-    return createBubbleFromSpec(metrics, stack, {
+    return createCheckedBubbleFromSpec(metrics, stack, {
       content,
       width,
       height,
@@ -439,7 +447,7 @@ function mountBubbleForEntry(
   if (entry.id === 'neighbor' && meta.neighbor) {
     const width = 224;
     const built = buildNeighborBubbleContent(meta.neighbor, width);
-    return createBubbleFromSpec(metrics, stack, {
+    return createCheckedBubbleFromSpec(metrics, stack, {
       content: built.content,
       width,
       height: built.height,
@@ -534,7 +542,11 @@ export function createCityOverlayHost(
       const primary = stack.getState().primary;
       if (primary?.kind === 'bubble') {
         activeBubble = mountBubbleForEntry(primary, metrics, stack, clock, row2BottomY);
-        if (activeBubble) primaryLayer.addChild(activeBubble.view);
+        if (activeBubble) {
+          primaryLayer.addChild(activeBubble.view);
+        } else if (!stack.hasPrimary()) {
+          return;
+        }
       } else if (primary?.kind === 'mini-card') {
         activeMiniCard = mountMiniCardForEntry(primary, metrics, state, row2BottomY);
         primaryLayer.addChild(activeMiniCard.view);

@@ -1,4 +1,3 @@
-import type { EdgeDirection } from '@city-link/protocol';
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import { computeGameClock, type GameClockSnapshot } from '../../game/game-clock';
 import type { NeighborMapEntry } from '../../game/neighbor-loader';
@@ -21,8 +20,13 @@ import {
   createCityHud,
   resolveDisplayMoney,
 } from './city-hud';
-import { type CityMiniCardKind, createCityOverlayHost } from './city-overlays';
+import {
+  type CityMiniCardKind,
+  type CityOverlayMeta,
+  createCityOverlayHost,
+} from './city-overlays';
 import type { ScreenView, StartFlowUiActions, UiLayoutMetrics, WheelZoomInput } from './types';
+import { resolveUpdateOverlayMode } from './update-overlay';
 
 export {
   buildCityHudStructureKey,
@@ -40,11 +44,13 @@ export {
 const { color, fontSize, space } = tokens;
 
 const CLOCK_REFRESH_INTERVAL_MS = 1_000;
+const INITIAL_BUBBLE_EDGE_PAD = 16;
 
 export interface CityScreenView extends ScreenView {
   updateHud(next: CityScreenState): void;
   tickFrame(deltaMs: number): void;
   handleWheelZoom(event: WheelZoomInput): void;
+  handlePointerCancel(pointerId: number | null): void;
 }
 
 const END_REASON_TEXT: Record<string, string> = {
@@ -65,7 +71,6 @@ interface CityScreenRuntime {
   clock: GameClockSnapshot;
   hud: CityHudHandle;
   mapView: CityMapView | null;
-  trackedNeighborEdge: EdgeDirection | null;
   clockAccumMs: number;
 }
 
@@ -74,7 +79,6 @@ function createHudActionHandlers(
   overlayStack: ReturnType<typeof createOverlayStack>,
 ): CityHudCallbacks {
   const toggleMiniCard = (id: CityMiniCardKind, anchor?: Point2D) => {
-    rt.trackedNeighborEdge = null;
     overlayStack.togglePrimary({ kind: 'mini-card', id, meta: anchor ? { anchor } : undefined });
   };
 
@@ -83,7 +87,6 @@ function createHudActionHandlers(
       toggleMiniCard('level', anchor);
     },
     onPressTime: (anchor) => {
-      rt.trackedNeighborEdge = null;
       overlayStack.togglePrimary({ kind: 'bubble', id: 'game-date', meta: { anchor } });
     },
     onPressMoney: (anchor) => {
@@ -96,11 +99,9 @@ function createHudActionHandlers(
       toggleMiniCard('satisfaction', anchor);
     },
     onPressMail: () => {
-      rt.trackedNeighborEdge = null;
       overlayStack.pushFullScreen({ id: 'mail', title: '站内信' });
     },
     onPressMyCities: () => {
-      rt.trackedNeighborEdge = null;
       overlayStack.pushFullScreen({ id: 'my-cities', title: '我的城市' });
     },
     onPressBuild: () => {
@@ -110,7 +111,6 @@ function createHudActionHandlers(
       toggleMiniCard('view');
     },
     onPressRegion: () => {
-      rt.trackedNeighborEdge = null;
       overlayStack.pushFullScreen({ id: 'region', title: rt.state.city.regionName });
     },
     onPressOverview: () => {
@@ -143,7 +143,7 @@ function mountTerrainFallback(
 
 function mountMapOrFallback(params: {
   readonly metrics: UiLayoutMetrics;
-  readonly state: CityScreenState;
+  readonly rt: CityScreenRuntime;
   readonly actions: Pick<StartFlowUiActions, 'onRetryTerrain' | 'onRequestNeighbors' | 'now'>;
   readonly backdrop: Graphics;
   readonly mapLayer: Container;
@@ -152,7 +152,8 @@ function mountMapOrFallback(params: {
   readonly onTapNeighbor: (entry: NeighborMapEntry, screenPos: Point2D) => void;
   readonly onCameraChange: () => void;
 }): CityMapView | null {
-  const { metrics, state, actions, backdrop, mapLayer, overlayStack, wheelListeners } = params;
+  const { metrics, rt, actions, backdrop, mapLayer, overlayStack, wheelListeners } = params;
+  const state = rt.state;
   if (!state.terrain) {
     mountTerrainFallback(metrics, state, backdrop, mapLayer, {
       onDismissOverlay: () => {
@@ -167,7 +168,8 @@ function mountMapOrFallback(params: {
     terrain: state.terrain,
     viewport: { width: metrics.width, height: metrics.height },
     isOverlayOpen: () => overlayStack.hasPrimary(),
-    isInteractionDisabled: () => overlayStack.hasFullScreen(),
+    isInteractionDisabled: () =>
+      overlayStack.hasFullScreen() || resolveUpdateOverlayMode(rt.state) !== 'none',
     onDismissOverlay: () => {
       overlayStack.dismissPrimaryOverlay();
     },
@@ -198,12 +200,13 @@ function syncNeighborAnchorForRuntime(
   overlayStack: ReturnType<typeof createOverlayStack>,
   overlayHost: ReturnType<typeof createCityOverlayHost>,
 ): void {
-  if (!rt.trackedNeighborEdge || !rt.mapView) return;
-  if (overlayStack.getState().primary?.id !== 'neighbor') {
-    rt.trackedNeighborEdge = null;
-    return;
-  }
-  const worldPos = getNeighborCenterWorld(rt.trackedNeighborEdge);
+  if (!rt.mapView) return;
+  const primary = overlayStack.getState().primary;
+  const meta =
+    primary?.id === 'neighbor' ? (primary.meta as CityOverlayMeta | undefined) : undefined;
+  const edge = meta?.neighbor?.edge;
+  if (!edge) return;
+  const worldPos = meta.worldAnchor ?? getNeighborCenterWorld(edge);
   const screen = rt.mapView.camera.worldToScreen(worldPos.x, worldPos.y);
   overlayHost.updateWorldBubbleAnchor(screen.x, screen.y);
 }
@@ -212,14 +215,12 @@ function stepCityScreenFrame(
   rt: CityScreenRuntime,
   deltaMs: number,
   deps: {
-    overlayStack: ReturnType<typeof createOverlayStack>;
     overlayHost: ReturnType<typeof createCityOverlayHost>;
     nowFn?: () => number;
   },
 ): void {
   rt.mapView?.update(deltaMs);
   deps.overlayHost.step(deltaMs);
-  syncNeighborAnchorForRuntime(rt, deps.overlayStack, deps.overlayHost);
   rt.clockAccumMs += Math.max(0, deltaMs);
   if (rt.clockAccumMs >= CLOCK_REFRESH_INTERVAL_MS) {
     rt.clockAccumMs %= CLOCK_REFRESH_INTERVAL_MS;
@@ -241,6 +242,9 @@ function applyHudUpdate(
   const prevNeighbors = rt.state.neighbors;
   rt.state = next;
   rt.clock = computeCurrentClock(next, deps.nowFn);
+  if (resolveUpdateOverlayMode(next) !== 'none') {
+    rt.mapView?.cancelPointer(null);
+  }
   if (next.neighbors !== prevNeighbors) {
     rt.mapView?.setNeighbors(next.neighbors);
   }
@@ -296,13 +300,15 @@ function createCityScreenHandle(params: {
     },
     tickFrame: (deltaMs) => {
       stepCityScreenFrame(params.rt, deltaMs, {
-        overlayStack: params.overlayStack,
         overlayHost: params.overlayHost,
         nowFn: params.nowFn,
       });
     },
     handleWheelZoom: (event) => {
       for (const listener of params.wheelListeners) listener(event);
+    },
+    handlePointerCancel: (pointerId) => {
+      params.rt.mapView?.cancelPointer(pointerId);
     },
     destroy: () => {
       params.unsubscribeOverlay();
@@ -315,16 +321,34 @@ function createCityScreenHandle(params: {
   };
 }
 
+function clampInitialBubbleAnchor(pos: Point2D, metrics: UiLayoutMetrics): Point2D {
+  const safeTop = Math.max(metrics.top, metrics.capsuleBottom);
+  const minX = INITIAL_BUBBLE_EDGE_PAD;
+  const maxX = Math.max(minX, metrics.width - INITIAL_BUBBLE_EDGE_PAD);
+  const minY = safeTop + INITIAL_BUBBLE_EDGE_PAD;
+  const maxY = Math.max(minY, metrics.height - metrics.bottom - INITIAL_BUBBLE_EDGE_PAD);
+  return {
+    x: Math.max(minX, Math.min(maxX, pos.x)),
+    y: Math.max(minY, Math.min(maxY, pos.y)),
+  };
+}
+
 function bindNeighborTap(
   rt: CityScreenRuntime,
+  metrics: UiLayoutMetrics,
   overlayStack: ReturnType<typeof createOverlayStack>,
 ): (entry: NeighborMapEntry, screenPos: Point2D) => void {
   return (entry, screenPos) => {
-    rt.trackedNeighborEdge = entry.edge;
+    const clamped = clampInitialBubbleAnchor(screenPos, metrics);
+    const isClamped = clamped.x !== screenPos.x || clamped.y !== screenPos.y;
+    const worldAnchor =
+      isClamped && rt.mapView
+        ? rt.mapView.camera.screenToWorld(clamped.x, clamped.y)
+        : getNeighborCenterWorld(entry.edge);
     overlayStack.openPrimary({
       kind: 'bubble',
       id: 'neighbor',
-      meta: { anchor: screenPos, neighbor: entry },
+      meta: { anchor: clamped, neighbor: entry, worldAnchor },
     });
   };
 }
@@ -338,7 +362,6 @@ function createInitialRuntime(
     clock: computeCurrentClock(initialState, nowFn),
     hud: null as unknown as CityHudHandle,
     mapView: null,
-    trackedNeighborEdge: null,
     clockAccumMs: 0,
   };
 }
@@ -370,20 +393,21 @@ export function createCityScreen(
   hudLayer.addChild(rt.hud.view);
 
   const unsubscribeOverlay = overlayStack.subscribe(() => {
-    if (overlayStack.getState().primary?.id !== 'neighbor') rt.trackedNeighborEdge = null;
+    if (overlayStack.hasFullScreen()) {
+      rt.mapView?.cancelPointer(null);
+    }
     overlayHost.syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
-    syncAnchor();
   });
 
   rt.mapView = mountMapOrFallback({
     metrics,
-    state: initialState,
+    rt,
     actions,
     backdrop,
     mapLayer,
     overlayStack,
     wheelListeners,
-    onTapNeighbor: bindNeighborTap(rt, overlayStack),
+    onTapNeighbor: bindNeighborTap(rt, metrics, overlayStack),
     onCameraChange: syncAnchor,
   });
 

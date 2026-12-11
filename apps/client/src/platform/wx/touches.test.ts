@@ -11,6 +11,7 @@ interface CapturedPointer {
   clientX: number;
   clientY: number;
   buttons: number;
+  target: unknown;
 }
 
 function makeTouch(identifier: number, x: number, y: number): WechatMinigame.Touch {
@@ -47,7 +48,9 @@ function setupTouchHarness() {
     },
   };
 
+  const canvasTarget = {} as ICanvas;
   const received: CapturedPointer[] = [];
+  const cancelledOrder: string[] = [];
   const record = (event: PointerEvent) => {
     received.push({
       type: event.type,
@@ -56,7 +59,11 @@ function setupTouchHarness() {
       clientX: event.clientX,
       clientY: event.clientY,
       buttons: event.buttons,
+      target: event.target,
     });
+    if (event.type === 'pointerup' && event.target === null) {
+      cancelledOrder.push(`upOutside:${String(event.pointerId)}`);
+    }
   };
 
   const fakeEvents = {
@@ -65,10 +72,17 @@ function setupTouchHarness() {
     _onPointerUp: vi.fn(record),
   } as unknown as EventSystem;
 
-  connectTouches(fakeEvents, {} as ICanvas);
+  const cancelledIds: (number | null)[] = [];
+  connectTouches(fakeEvents, canvasTarget, (pointerId) => {
+    cancelledIds.push(pointerId);
+    cancelledOrder.push(`cancel:${String(pointerId)}`);
+  });
 
   return {
+    canvasTarget,
     received,
+    cancelledIds,
+    cancelledOrder,
     emit(
       kind: 'start' | 'move' | 'end' | 'cancel',
       changedTouches: WechatMinigame.Touch[],
@@ -102,7 +116,16 @@ describe('微信多点触摸转发（connectTouches）', () => {
     h.emit('move', [makeTouch(1, 120, 220)], [f1]);
     h.emit('end', [f1], []);
 
-    expect(h.received).toEqual([
+    expect(
+      h.received.map((e) => ({
+        type: e.type,
+        pointerId: e.pointerId,
+        isPrimary: e.isPrimary,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        buttons: e.buttons,
+      })),
+    ).toEqual([
       {
         type: 'pointerdown',
         pointerId: 1,
@@ -174,7 +197,7 @@ describe('微信多点触摸转发（connectTouches）', () => {
     ]);
   });
 
-  it('touchcancel 准确转发为 pointerup 并重置 primaryPointerId', () => {
+  it('touchcancel 先通知 onPointerCancel 再以 target=null 走 pointerupoutside，并对残留活跃 ID 做兜底取消', () => {
     const h = setupTouchHarness();
     const f1 = makeTouch(7, 40, 60);
     const f2 = makeTouch(8, 140, 160);
@@ -182,22 +205,29 @@ describe('微信多点触摸转发（connectTouches）', () => {
 
     h.emit('start', [f1], [f1]);
     h.emit('start', [f2], [f1, f2]);
-    h.emit('cancel', [f1, f2], []);
+    // changedTouches 仅报了 f1，但 touches 已清空 -> 残留活跃 ID 8 也必须兜底取消
+    h.emit('cancel', [f1], []);
     h.emit('start', [f3], [f3]);
 
-    expect(h.received).toEqual([
-      { type: 'pointerdown', pointerId: 7, isPrimary: true, clientX: 40, clientY: 60, buttons: 1 },
-      {
-        type: 'pointerdown',
-        pointerId: 8,
-        isPrimary: false,
-        clientX: 140,
-        clientY: 160,
-        buttons: 1,
-      },
-      { type: 'pointerup', pointerId: 7, isPrimary: true, clientX: 40, clientY: 60, buttons: 0 },
-      { type: 'pointerup', pointerId: 8, isPrimary: false, clientX: 140, clientY: 160, buttons: 0 },
-      { type: 'pointerdown', pointerId: 9, isPrimary: true, clientX: 90, clientY: 110, buttons: 1 },
-    ]);
+    expect(h.cancelledIds).toEqual([7, 8]);
+    // 严格先回调 onPointerCancel，再以 target=null 通知 Pixi 释放按下态，防止误触点击
+    expect(h.cancelledOrder).toEqual(['cancel:7', 'upOutside:7', 'cancel:8', 'upOutside:8']);
+
+    const cancelUps = h.received.filter((e) => e.type === 'pointerup');
+    expect(cancelUps).toHaveLength(2);
+    expect(cancelUps[0]).toMatchObject({ pointerId: 7, isPrimary: true, target: null, buttons: 0 });
+    expect(cancelUps[1]).toMatchObject({
+      pointerId: 8,
+      isPrimary: false,
+      target: null,
+      buttons: 0,
+    });
+    // 重置 primaryPointerId 后新按下手指 9 成为主指针且带正常画布 target
+    expect(h.received[h.received.length - 1]).toMatchObject({
+      type: 'pointerdown',
+      pointerId: 9,
+      isPrimary: true,
+      target: h.canvasTarget,
+    });
   });
 });

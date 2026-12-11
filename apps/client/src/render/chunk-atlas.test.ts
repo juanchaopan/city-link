@@ -7,7 +7,7 @@ import {
   WATER_NONE,
   WATER_RIVER,
 } from '@city-link/terrain/codec';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   ATLAS_CELL_SIZE,
   BAKED_ATLAS_SIZE,
@@ -233,6 +233,46 @@ describe('chunk-atlas 16×16 分块视野剔除、2048 预画图集与脏块分�
     expect(mapView.getRenderStats().zoomTier).toBe('overview');
     expect(mapView.getRenderStats().renderMode).toBe('baked');
 
+    mapView.destroy();
+  });
+
+  it('预计算静态包围盒零分配、flushDirty 队列为空 O(1) 返回且镜头静止帧不触发重算同步', () => {
+    // 静态预计算表：同一 (cx, cy) 返回完全相同的 WorldBounds 对象引用
+    expect(getChunkWorldBounds(3, 5)).toBe(getChunkWorldBounds(3, 5));
+    expect(getChunkWorldBounds(0, 0)).toBe(getChunkWorldBounds(0, 0));
+
+    const terrain = makeTerrain256();
+    const chunkMap = new ChunkAtlasMap(terrain);
+    expect(chunkMap.flushDirty()).toBe(false);
+    chunkMap.markChunkDirty(1, 1);
+    expect(chunkMap.flushDirty()).toBe(true);
+    expect(chunkMap.flushDirty()).toBe(false);
+    chunkMap.destroy();
+
+    const onCameraChange = vi.fn();
+    const mapView = createCityMapView({
+      terrain,
+      viewport: { width: 390, height: 844 },
+      onCameraChange,
+    });
+    const chunkUpdateSpy = vi.spyOn(ChunkAtlasMap.prototype, 'update');
+    const flushSpy = vi.spyOn(ChunkAtlasMap.prototype, 'flushDirty');
+
+    // 镜头静止帧：仅调 flushDirty，不调用 ChunkAtlasMap.update 与 onCameraChange
+    mapView.update(16);
+    mapView.update(16);
+    expect(chunkUpdateSpy).not.toHaveBeenCalled();
+    expect(flushSpy).toHaveBeenCalledTimes(2);
+    expect(onCameraChange).not.toHaveBeenCalled();
+
+    // 触发飞行动画帧：调用同步与 onCameraChange
+    mapView.flyToOverview();
+    mapView.update(100);
+    expect(chunkUpdateSpy).toHaveBeenCalledTimes(1);
+    expect(onCameraChange).toHaveBeenCalledTimes(1);
+
+    chunkUpdateSpy.mockRestore();
+    flushSpy.mockRestore();
     mapView.destroy();
   });
 });

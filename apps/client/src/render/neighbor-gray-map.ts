@@ -61,6 +61,13 @@ const HIGHWAY_CENTER_COLOR = 0xcbd1d5;
 const RAIL_BASE_COLOR = 0x5c6268;
 const RAIL_SLEEPER_COLOR = 0xe8ecef;
 
+/** 单个邻居干线渲染总点数硬上限与铁路轨枕虚线总段数硬上限（客户端纵深防御）。 */
+export const MAX_RENDER_TRUNK_POINTS = 1024;
+export const MAX_RAIL_SLEEPERS_PER_NEIGHBOR = 2000;
+
+const RAIL_SLEEPER_DASH_LENGTH = 16;
+const RAIL_SLEEPER_DASH_GAP = 20;
+
 const BADGE_BG_OCCUPIED = 0x1e3f4d;
 const BADGE_STROKE_OCCUPIED = 0xe9c46a;
 const BADGE_BG_EMPTY = 0x3b4d56;
@@ -90,6 +97,10 @@ export interface NeighborGrayRaster {
 
 export interface NeighborGrayMapOptions {
   readonly onTapNeighbor?: (entry: NeighborMapEntry, anchorScreenPos: ScreenPoint) => void;
+  readonly isOverlayOpen?: () => boolean;
+  readonly isInteractionDisabled?: () => boolean;
+  readonly onDismissOverlay?: () => void;
+  readonly onBadgePointerHandled?: (pointerId: number) => void;
   readonly now?: () => number;
 }
 
@@ -99,6 +110,7 @@ interface RenderedNeighborSlot {
   readonly worldContainer: Container;
   readonly texture: Texture | null;
   readonly badge: Container;
+  readonly cancelBadgePointer: (pointerId: number | null) => void;
   readonly centerWorld: WorldPoint;
 }
 
@@ -205,25 +217,40 @@ export function rasterizeGrayNeighborTerrain(downsampled: DownsampledTerrain): N
   };
 }
 
+function appendDashedSegmentPath(
+  g: Graphics,
+  a: WorldPoint,
+  b: WorldPoint,
+  dash: { length: number; gap: number; maxCount?: number },
+): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const total = Math.hypot(dx, dy);
+  const limit = dash.maxCount ?? Number.POSITIVE_INFINITY;
+  if (total < 1 || limit <= 0) return 0;
+
+  const ux = dx / total;
+  const uy = dy / total;
+  const stride = dash.length + dash.gap;
+  let count = 0;
+  for (let dist = 0; dist < total && count < limit; dist += stride) {
+    const end = Math.min(total, dist + dash.length);
+    g.moveTo(a.x + ux * dist, a.y + uy * dist).lineTo(a.x + ux * end, a.y + uy * end);
+    count += 1;
+  }
+  return count;
+}
+
 function drawDashedSegment(
   g: Graphics,
   a: WorldPoint,
   b: WorldPoint,
   dash: { length: number; gap: number; color: number; width: number; alpha?: number },
 ): void {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const total = Math.hypot(dx, dy);
-  if (total < 1) return;
-
-  const ux = dx / total;
-  const uy = dy / total;
-  const stride = dash.length + dash.gap;
-  for (let dist = 0; dist < total; dist += stride) {
-    const end = Math.min(total, dist + dash.length);
-    g.moveTo(a.x + ux * dist, a.y + uy * dist).lineTo(a.x + ux * end, a.y + uy * end);
+  const drawn = appendDashedSegmentPath(g, a, b, dash);
+  if (drawn > 0) {
+    g.stroke({ color: dash.color, width: dash.width, alpha: dash.alpha ?? 1, cap: 'butt' });
   }
-  g.stroke({ color: dash.color, width: dash.width, alpha: dash.alpha ?? 1, cap: 'butt' });
 }
 
 function drawPolyline(g: Graphics, points: readonly WorldPoint[]): void {
@@ -236,28 +263,57 @@ function drawPolyline(g: Graphics, points: readonly WorldPoint[]): void {
   }
 }
 
-function drawRailSleepers(g: Graphics, worldPts: readonly WorldPoint[]): void {
-  for (let i = 0; i < worldPts.length - 1; i += 1) {
-    const a = worldPts[i];
-    const b = worldPts[i + 1];
-    if (!a || !b) continue;
-    drawDashedSegment(g, a, b, {
-      length: 16,
-      gap: 20,
-      color: RAIL_SLEEPER_COLOR,
-      width: 10,
-    });
+function drawAllRailSleepers(
+  g: Graphics,
+  railPolylines: readonly (readonly WorldPoint[])[],
+  maxSleepers: number,
+): void {
+  let remaining = maxSleepers;
+  let drawnTotal = 0;
+
+  for (const worldPts of railPolylines) {
+    for (let i = 0; i < worldPts.length - 1 && remaining > 0; i += 1) {
+      const a = worldPts[i];
+      const b = worldPts[i + 1];
+      if (!a || !b) continue;
+      const drawn = appendDashedSegmentPath(g, a, b, {
+        length: RAIL_SLEEPER_DASH_LENGTH,
+        gap: RAIL_SLEEPER_DASH_GAP,
+        maxCount: remaining,
+      });
+      drawnTotal += drawn;
+      remaining -= drawn;
+    }
+    if (remaining <= 0) break;
+  }
+
+  if (drawnTotal > 0) {
+    g.stroke({ color: RAIL_SLEEPER_COLOR, width: 10, cap: 'butt' });
   }
 }
 
-function drawNeighborTrunkLines(
+/** 绘制单邻高速与铁路干线：强制总点数与轨枕段数硬上限，并将整邻全部轨枕虚线合并为单次 stroke。 */
+export function drawNeighborTrunkLines(
   g: Graphics,
   edge: EdgeDirection,
   lines: readonly NeighborTrunkLine[],
 ): void {
+  let remainingPoints = MAX_RENDER_TRUNK_POINTS;
+  const railPolylines: WorldPoint[][] = [];
+
   for (const line of lines) {
     if (line.points.length < 2) continue;
-    const worldPts = line.points.map((pt) => neighborTileToWorld(edge, pt.x + 0.5, pt.y + 0.5, 0));
+    if (remainingPoints < 2) break;
+    const takeCount = Math.min(line.points.length, remainingPoints);
+    remainingPoints -= takeCount;
+
+    const worldPts: WorldPoint[] = [];
+    for (let i = 0; i < takeCount; i += 1) {
+      const pt = line.points[i];
+      if (pt) worldPts.push(neighborTileToWorld(edge, pt.x + 0.5, pt.y + 0.5, 0));
+    }
+    if (worldPts.length < 2) continue;
+
     if (line.kind === 'highway') {
       drawPolyline(g, worldPts);
       g.stroke({ color: HIGHWAY_BASE_COLOR, width: 50, cap: 'round', join: 'round' });
@@ -266,8 +322,12 @@ function drawNeighborTrunkLines(
     } else {
       drawPolyline(g, worldPts);
       g.stroke({ color: RAIL_BASE_COLOR, width: 26, cap: 'butt', join: 'miter' });
-      drawRailSleepers(g, worldPts);
+      railPolylines.push(worldPts);
     }
+  }
+
+  if (railPolylines.length > 0) {
+    drawAllRailSleepers(g, railPolylines, MAX_RAIL_SLEEPERS_PER_NEIGHBOR);
   }
 }
 
@@ -334,47 +394,96 @@ function drawPlaceholderDiamond(g: Graphics, edge: EdgeDirection): void {
     .stroke({ color: PLACEHOLDER_STROKE, width: 6 });
 }
 
-function resolveAvatarLabel(avatarId: number): { color: number; initial: string } {
+/** 按头像编号解析系统头像的底色与首字标识，供邻居名牌与邻居气泡共用。 */
+export function resolveAvatarLabel(avatarId: number): { color: number; initial: string } {
   const idx = Math.max(0, Math.min(SYSTEM_AVATARS.length - 1, avatarId - 1));
   const avatar = SYSTEM_AVATARS[idx];
   const color = AVATAR_COLORS[idx] ?? AVATAR_COLORS[0];
   return { color, initial: avatar ? avatar.name.slice(0, 1) : '邻' };
 }
 
+type BadgeTapOptions = Pick<
+  NeighborGrayMapOptions,
+  | 'onTapNeighbor'
+  | 'isOverlayOpen'
+  | 'isInteractionDisabled'
+  | 'onDismissOverlay'
+  | 'onBadgePointerHandled'
+>;
+
+function dispatchBadgeTap(
+  badge: Container,
+  entry: NeighborMapEntry,
+  options: BadgeTapOptions,
+  context: { readonly pointerId: number; readonly hadOverlay: boolean },
+): void {
+  options.onBadgePointerHandled?.(context.pointerId);
+  if (context.hadOverlay || options.isOverlayOpen?.()) {
+    options.onDismissOverlay?.();
+    return;
+  }
+  options.onTapNeighbor?.(entry, { x: badge.x, y: badge.y });
+}
+
 function bindBadgeTap(
   badge: Container,
   entry: NeighborMapEntry,
-  onTapNeighbor?: (entry: NeighborMapEntry, anchorScreenPos: ScreenPoint) => void,
-): void {
-  if (!onTapNeighbor) return;
+  options: BadgeTapOptions,
+): (pointerId: number | null) => void {
+  if (!options.onTapNeighbor && !options.onDismissOverlay) {
+    return () => undefined;
+  }
+  let activePointerId: number | null = null;
   let downX = 0;
   let downY = 0;
-  let pressed = false;
+  let maxTravelPx = 0;
+  let startedWithOverlayOpen = false;
+
+  const reset = (pointerId: number | null) => {
+    if (pointerId !== null && pointerId !== activePointerId) return;
+    activePointerId = null;
+    maxTravelPx = 0;
+    startedWithOverlayOpen = false;
+  };
 
   badge.on('pointerdown', (event: FederatedPointerEvent) => {
-    pressed = true;
+    if (options.isInteractionDisabled?.() || activePointerId !== null) return;
+    activePointerId = event.pointerId;
     downX = event.global.x;
     downY = event.global.y;
-    event.stopPropagation();
+    maxTravelPx = 0;
+    startedWithOverlayOpen = options.isOverlayOpen?.() ?? false;
   });
-  badge.on('pointerup', (event: FederatedPointerEvent) => {
-    if (!pressed) return;
-    pressed = false;
+
+  badge.on('globalpointermove', (event: FederatedPointerEvent) => {
+    if (event.pointerId !== activePointerId) return;
     const dist = Math.hypot(event.global.x - downX, event.global.y - downY);
-    if (dist <= TAP_SLOP_PX) {
-      event.stopPropagation();
-      onTapNeighbor(entry, { x: badge.x, y: badge.y });
-    }
+    if (dist > maxTravelPx) maxTravelPx = dist;
   });
-  badge.on('pointerupoutside', () => {
-    pressed = false;
+
+  badge.on('pointerup', (event: FederatedPointerEvent) => {
+    if (event.pointerId !== activePointerId) return;
+    const dist = Math.max(maxTravelPx, Math.hypot(event.global.x - downX, event.global.y - downY));
+    const hadOverlay = startedWithOverlayOpen;
+    reset(null);
+    if (dist > TAP_SLOP_PX || options.isInteractionDisabled?.()) return;
+    event.stopPropagation();
+    dispatchBadgeTap(badge, entry, options, { pointerId: event.pointerId, hadOverlay });
   });
+
+  badge.on('pointerupoutside', (event: FederatedPointerEvent) => {
+    reset(event.pointerId);
+  });
+  badge.on('pointercancel', (event: FederatedPointerEvent) => {
+    reset(event.pointerId);
+  });
+  return reset;
 }
 
 function createEmptyNeighborBadge(
   entry: NeighborMapEntry,
-  onTapNeighbor?: (entry: NeighborMapEntry, anchorScreenPos: ScreenPoint) => void,
-): Container {
+  tapOptions: BadgeTapOptions,
+): { readonly badge: Container; readonly cancelBadgePointer: (pointerId: number | null) => void } {
   const root = new Container();
   root.label = `neighbor-badge-${entry.edge}`;
   const label = new Text({
@@ -406,20 +515,20 @@ function createEmptyNeighborBadge(
     Math.max(pillW, BADGE_MIN_TOUCH_H),
     BADGE_MIN_TOUCH_H,
   );
-  bindBadgeTap(root, entry, onTapNeighbor);
-  return root;
+  const cancelBadgePointer = bindBadgeTap(root, entry, tapOptions);
+  return { badge: root, cancelBadgePointer };
 }
 
 function addSproutTag(root: Container, centerX: number): void {
   const sproutBg = new Graphics()
-    .circle(centerX, 0, 10)
+    .circle(centerX, 0, 11)
     .fill(SPROUT_BG_COLOR)
     .stroke({ color: SPROUT_TEXT_COLOR, width: 1 });
   const sproutText = new Text({
     text: '芽',
     style: {
       fontFamily: RENDER_FONT,
-      fontSize: 10,
+      fontSize: 12,
       fontWeight: 'bold',
       fill: SPROUT_TEXT_COLOR,
       padding: 2,
@@ -459,10 +568,10 @@ function addAvatarMedallion(
 function createOccupiedNeighborBadge(
   entry: NeighborMapEntry,
   isProtected: boolean,
-  onTapNeighbor?: (entry: NeighborMapEntry, anchorScreenPos: ScreenPoint) => void,
-): Container {
+  tapOptions: BadgeTapOptions,
+): { readonly badge: Container; readonly cancelBadgePointer: (pointerId: number | null) => void } {
   const city = entry.city;
-  if (!city) return createEmptyNeighborBadge(entry, onTapNeighbor);
+  if (!city) return createEmptyNeighborBadge(entry, tapOptions);
 
   const root = new Container();
   root.label = `neighbor-badge-${entry.edge}`;
@@ -503,8 +612,8 @@ function createOccupiedNeighborBadge(
   root.eventMode = 'static';
   root.cursor = 'pointer';
   root.hitArea = new Rectangle(-touchW / 2, -BADGE_MIN_TOUCH_H / 2, touchW, BADGE_MIN_TOUCH_H);
-  bindBadgeTap(root, entry, onTapNeighbor);
-  return root;
+  const cancelBadgePointer = bindBadgeTap(root, entry, tapOptions);
+  return { badge: root, cancelBadgePointer };
 }
 
 function buildEntryCacheKey(entry: NeighborMapEntry, isProtected: boolean): string {
@@ -518,7 +627,7 @@ function buildRenderedSlot(
   entry: NeighborMapEntry,
   key: string,
   isProtected: boolean,
-  onTapNeighbor?: (entry: NeighborMapEntry, anchorScreenPos: ScreenPoint) => void,
+  tapOptions: BadgeTapOptions,
 ): RenderedNeighborSlot {
   const worldContainer = new Container();
   worldContainer.label = `neighbor-world-${entry.edge}`;
@@ -555,17 +664,18 @@ function buildRenderedSlot(
   drawNeighborGuides(overlay, entry.edge);
   worldContainer.addChild(overlay);
 
-  const badge =
+  const badgeResult =
     entry.status === 'occupied' && entry.city
-      ? createOccupiedNeighborBadge(entry, isProtected, onTapNeighbor)
-      : createEmptyNeighborBadge(entry, onTapNeighbor);
+      ? createOccupiedNeighborBadge(entry, isProtected, tapOptions)
+      : createEmptyNeighborBadge(entry, tapOptions);
 
   return {
     key,
     entry,
     worldContainer,
     texture,
-    badge,
+    badge: badgeResult.badge,
+    cancelBadgePointer: badgeResult.cancelBadgePointer,
     centerWorld: getNeighborCenterWorld(entry.edge),
   };
 }
@@ -582,13 +692,19 @@ function destroyRenderedSlot(slot: RenderedNeighborSlot): void {
 export class NeighborGrayMap {
   readonly worldLayer = new Container();
   readonly badgeLayer = new Container();
-  private readonly onTapNeighbor?: (entry: NeighborMapEntry, anchorScreenPos: ScreenPoint) => void;
+  private readonly tapOptions: BadgeTapOptions;
   private readonly now: () => number;
   private readonly slots = new Map<EdgeDirection, RenderedNeighborSlot>();
   private destroyed = false;
 
   constructor(options: NeighborGrayMapOptions = {}) {
-    this.onTapNeighbor = options.onTapNeighbor;
+    this.tapOptions = {
+      onTapNeighbor: options.onTapNeighbor,
+      isOverlayOpen: options.isOverlayOpen,
+      isInteractionDisabled: options.isInteractionDisabled,
+      onDismissOverlay: options.onDismissOverlay,
+      onBadgePointerHandled: options.onBadgePointerHandled,
+    };
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -607,10 +723,18 @@ export class NeighborGrayMap {
     if (existing) {
       destroyRenderedSlot(existing);
     }
-    const rendered = buildRenderedSlot(entry, nextKey, isProtected, this.onTapNeighbor);
+    const rendered = buildRenderedSlot(entry, nextKey, isProtected, this.tapOptions);
     this.slots.set(entry.edge, rendered);
     this.worldLayer.addChild(rendered.worldContainer);
     this.badgeLayer.addChild(rendered.badge);
+  }
+
+  /** 复位指定指针（或全部指针）在邻居名牌上的按压跟踪态。 */
+  cancelPointer(pointerId: number | null): void {
+    if (this.destroyed) return;
+    for (const slot of this.slots.values()) {
+      slot.cancelBadgePointer(pointerId);
+    }
   }
 
   /** 更新最多 4 个相邻位置的数据，按需增量重建变更方向的灰阶纹理、干线与浮标。 */

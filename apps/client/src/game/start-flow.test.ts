@@ -2068,4 +2068,63 @@ describe('N2 版本更新、N3 维护态与同步状态接入', () => {
     expect(getCityNeighbors).toHaveBeenCalledTimes(1);
     expect(flow.store.get()).toMatchObject({ screen: 'city', neighborsStatus: 'ready' });
   });
+
+  it('neighborsStatus=loading 期间被隐私授权中断并同意恢复后，重置为 idle 且允许重新拉取邻居不卡死', async () => {
+    let resolveFirst!: (val: { serverTime: number; neighbors: [] }) => void;
+    const getCityNeighbors = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ serverTime: number; neighbors: [] }>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        serverTime: BASE_TIME + 1_000,
+        neighbors: [],
+      });
+
+    const flow = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({ state: 'active_city', sessionId: 's1', city: makeCity() }),
+          ),
+        ),
+        agreePrivacy: vi.fn(() =>
+          Promise.resolve({ privacyVersion: 1, agreedAt: BASE_TIME, serverTime: BASE_TIME }),
+        ),
+        getCityNeighbors,
+        downloadTerrain: vi.fn(() => Promise.resolve(SAMPLE_TERRAIN_BYTES)),
+      }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    await flow.start();
+    const firstReq = flow.requestNeighbors();
+    expect(flow.store.get()).toMatchObject({ screen: 'city', neighborsStatus: 'loading' });
+
+    // 邻居加载期间突发微信隐私授权中断
+    const resolvePrivacy = vi.fn();
+    flow.handleNeedPrivacyAuthorization({ notifyExposed: vi.fn(), resolve: resolvePrivacy });
+    expect(flow.store.get().screen).toBe('privacy');
+
+    // 同意隐私并恢复主城：neighborsStatus 必须回到 idle，而不是永久卡在 loading
+    await flow.agree();
+    expect(resolvePrivacy).toHaveBeenCalledWith(true);
+    expect(flow.store.get()).toMatchObject({ screen: 'city', neighborsStatus: 'idle' });
+
+    // 即使旧请求此时迟到返回，也被旧 token 丢弃不污染状态
+    resolveFirst({ serverTime: BASE_TIME, neighbors: [] });
+    await firstReq;
+    expect(flow.store.get()).toMatchObject({ screen: 'city', neighborsStatus: 'idle' });
+
+    // 回城后再次触发 requestNeighbors 能正常发起并进入 ready
+    await flow.requestNeighbors();
+    expect(getCityNeighbors).toHaveBeenCalledTimes(2);
+    expect(flow.store.get()).toMatchObject({ screen: 'city', neighborsStatus: 'ready' });
+  });
 });

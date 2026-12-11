@@ -224,11 +224,11 @@ function createLevelBadge(
   // 底部清晰 LvN 小圆徽标
   const lvLabel = createText(
     `Lv${String(level)}`,
-    { fill: color.brown, fontSize: 10, fontWeight: 'bold' },
+    { fill: color.brown, fontSize: fontSize.xs, fontWeight: 'bold' },
     false,
   );
-  const pillW = Math.max(28, Math.ceil(lvLabel.width) + 8);
-  const pillH = 15;
+  const pillW = Math.max(30, Math.ceil(lvLabel.width) + 8);
+  const pillH = 16;
   const pillX = Math.round(r - pillW / 2);
   const pillY = HUD_BADGE_DIAMETER - pillH + 2;
   visual.addChild(
@@ -258,12 +258,14 @@ function createSproutTag(daysLeft: number): Container {
   tag.label = 'city-sprout-tag';
   const label = createText(
     `🌱 剩 ${String(daysLeft)} 天`,
-    { fill: color.sproutText, fontSize: 11, fontWeight: 'bold' },
+    { fill: color.sproutText, fontSize: fontSize.xs, fontWeight: 'bold' },
     false,
   );
   const w = Math.ceil(label.width) + 10;
-  const h = 18;
-  tag.addChild(new Graphics().roundRect(0, 0, w, h, 9).fill({ color: color.sproutBg, alpha: 0.9 }));
+  const h = 20;
+  tag.addChild(
+    new Graphics().roundRect(0, 0, w, h, h / 2).fill({ color: color.sproutBg, alpha: 0.9 }),
+  );
   label.position.set(5, Math.round((h - label.height) / 2));
   tag.addChild(label);
   return tag;
@@ -304,7 +306,7 @@ function createTimeRowButton(clock: GameClockSnapshot, onPress?: () => void): Ti
 
   const button = new ButtonContainer(visual);
   button.label = 'city-time-button';
-  button.hitArea = new Rectangle(-4, -10, 74, 32);
+  button.hitArea = new Rectangle(-4, -14, 74, size.minTouch);
   stopDownPropagation(button);
   if (onPress) {
     button.onPress.connect(() => {
@@ -345,7 +347,11 @@ function createCoinMedallion(): Container {
       .circle(coinR, coinR, coinR - 4)
       .stroke({ color: color.goldBright, width: 1.2 }),
   );
-  const coinGlyph = createText('¥', { fill: color.brown, fontSize: 11, fontWeight: 'bold' }, false);
+  const coinGlyph = createText(
+    '¥',
+    { fill: color.brown, fontSize: fontSize.xs, fontWeight: 'bold' },
+    false,
+  );
   coinGlyph.anchor.set(0.5, 0.5);
   coinGlyph.position.set(coinR, coinR);
   coin.addChild(coinGlyph);
@@ -358,7 +364,11 @@ function createMoneyPlusBadge(): Container {
   plusBtn.addChild(
     new Graphics().circle(9, 9, 9).fill(color.gold).stroke({ color: color.brown, width: 1.4 }),
   );
-  const plusGlyph = createText('+', { fill: color.brown, fontSize: 13, fontWeight: 'bold' }, false);
+  const plusGlyph = createText(
+    '+',
+    { fill: color.brown, fontSize: fontSize.caption, fontWeight: 'bold' },
+    false,
+  );
   plusGlyph.anchor.set(0.5, 0.5);
   plusGlyph.position.set(9, 8.5);
   plusBtn.addChild(plusGlyph);
@@ -578,20 +588,21 @@ function createSideMailButton(
     const countStr = pendingMailCount > 99 ? '99+' : String(pendingMailCount);
     const badgeText = createText(
       countStr,
-      { fill: color.textPrimary, fontSize: 10, fontWeight: 'bold' },
+      { fill: color.textPrimary, fontSize: fontSize.xs, fontWeight: 'bold' },
       false,
     );
-    const badgeW = Math.max(18, Math.ceil(badgeText.width) + 8);
+    const badgeH = 20;
+    const badgeW = Math.max(badgeH, Math.ceil(badgeText.width) + 8);
     const badge = new Container();
     badge.label = 'city-mail-badge';
     badge.addChild(
       new Graphics()
-        .roundRect(0, 0, badgeW, 18, 9)
+        .roundRect(0, 0, badgeW, badgeH, badgeH / 2)
         .fill(color.mailBadge)
         .stroke({ color: color.textPrimary, width: 1.2 }),
     );
     badgeText.anchor.set(0.5, 0.5);
-    badgeText.position.set(badgeW / 2, 9);
+    badgeText.position.set(badgeW / 2, badgeH / 2);
     badge.addChild(badgeText);
     badge.position.set(dim - badgeW + 4, -5);
     visual.addChild(badge);
@@ -775,24 +786,44 @@ function populateRow2Metrics(
     metrics.capsuleBottom > 0 ? metrics.capsuleBottom + 4 : 0,
   );
   const row2BottomY = row2Y + ROW2_PILL_HEIGHT;
+  const maxRow2Right = metrics.width - space.s - SIDE_BUTTON_SIZE - space.s;
+  const maxRow2Width = Math.max(120, maxRow2Right - row2BaseX);
+
+  const row2Container = new Container();
+  row2Container.label = 'city-hud-row2';
+  const toScreenCenterX = (localCenterX: number) =>
+    row2BaseX + localCenterX * row2Container.scale.x;
 
   const moneyPill = createMoneyPill(resolveDisplayMoney(state), state.netIncomeNegative, () => {
-    callbacks?.onPressMoney?.({ x: row2BaseX + moneyPill.getWidth() / 2, y: row2BottomY });
+    callbacks?.onPressMoney?.({ x: toScreenCenterX(moneyPill.getWidth() / 2), y: row2BottomY });
   });
   const popPill = createPopulationPill(state.population, () => {
-    callbacks?.onPressPopulation?.({ x: popPill.view.x + popPill.width / 2, y: row2BottomY });
+    callbacks?.onPressPopulation?.({
+      x: toScreenCenterX(popPill.view.x + popPill.width / 2),
+      y: row2BottomY,
+    });
   });
   const satPill = createSatisfactionPill(state.satisfactionTier, () => {
-    callbacks?.onPressSatisfaction?.({ x: satPill.view.x + satPill.width / 2, y: row2BottomY });
+    callbacks?.onPressSatisfaction?.({
+      x: toScreenCenterX(satPill.view.x + satPill.width / 2),
+      y: row2BottomY,
+    });
   });
 
   const relayout = () => {
-    moneyPill.view.position.set(row2BaseX, row2Y);
-    popPill.view.position.set(row2BaseX + moneyPill.getWidth() + ROW2_PILL_GAP, row2Y);
-    satPill.view.position.set(popPill.view.x + popPill.width + ROW2_PILL_GAP, row2Y);
+    const moneyW = moneyPill.getWidth();
+    moneyPill.view.position.set(0, 0);
+    popPill.view.position.set(moneyW + ROW2_PILL_GAP, 0);
+    satPill.view.position.set(popPill.view.x + popPill.width + ROW2_PILL_GAP, 0);
+
+    const totalW = satPill.view.x + satPill.width;
+    const scale = totalW > maxRow2Width ? maxRow2Width / totalW : 1;
+    row2Container.scale.set(scale, scale);
+    row2Container.position.set(row2BaseX, row2Y + Math.round((ROW2_PILL_HEIGHT * (1 - scale)) / 2));
   };
   relayout();
-  hud.addChild(moneyPill.view, popPill.view, satPill.view);
+  row2Container.addChild(moneyPill.view, popPill.view, satPill.view);
+  hud.addChild(row2Container);
 
   return {
     row2Y,

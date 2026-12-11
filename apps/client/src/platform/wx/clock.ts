@@ -92,13 +92,14 @@ export function createWxMonotonicClock(deps: WxMonotonicClockDeps): () => number
   const readWx = deps.wxPerformanceNow;
   const initialRaw = readWx();
   const initialWall = readWall();
+  let initialized = Number.isFinite(initialRaw);
   const cal: CalibrationState = {
     calibrated: false,
     scale: MICROSECOND_TO_MS,
-    anchorRaw: Number.isFinite(initialRaw) ? initialRaw : 0,
-    anchorWall: Number.isFinite(initialWall) ? initialWall : 0,
+    anchorRaw: initialized ? initialRaw : Number.NaN,
+    anchorWall: Number.isFinite(initialWall) ? initialWall : Number.NaN,
   };
-  let prevRaw = cal.anchorRaw;
+  let prevRaw = initialized ? initialRaw : Number.NaN;
   let elapsedMs = 0;
 
   return () => {
@@ -107,8 +108,22 @@ export function createWxMonotonicClock(deps: WxMonotonicClockDeps): () => number
       return elapsedMs;
     }
     const wall = readWall();
+    if (!initialized) {
+      initialized = true;
+      cal.anchorRaw = raw;
+      if (Number.isFinite(wall)) {
+        cal.anchorWall = wall;
+      }
+      prevRaw = raw;
+      return elapsedMs;
+    }
     if (Number.isFinite(wall)) {
-      tryCalibrateScale(cal, raw, wall);
+      if (!Number.isFinite(cal.anchorWall)) {
+        cal.anchorRaw = raw;
+        cal.anchorWall = wall;
+      } else {
+        tryCalibrateScale(cal, raw, wall);
+      }
     }
     const rawStep = raw - prevRaw;
     if (rawStep > 0) {

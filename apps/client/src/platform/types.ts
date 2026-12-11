@@ -37,6 +37,7 @@ export interface SafeInsets {
   capsuleRight: number;
   capsuleTop: number;
   capsuleBottom: number;
+  safeAreaTop?: number;
 }
 
 export type CallGame = (request: GameRequest) => Promise<unknown>;
@@ -111,4 +112,5 @@ export interface Platform extends BinaryStorage {
   monotonicNow(): number;
   connectInput(renderer: Renderer): void;
   onWheelZoom(listener: (event: WheelZoomEvent) => void): () => void;
+  onPointerCancel(listener: (pointerId: number | null) => void): () => void;
 }

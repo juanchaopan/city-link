@@ -1,6 +1,7 @@
 import type { ButtonContainer } from '@pixi/ui';
 import { Container } from 'pixi.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { resolveTopBarY } from './components';
 import {
   BUBBLE_EDGE_MARGIN,
   computeBubblePosition,
@@ -176,6 +177,77 @@ describe('ui/overlay Pixi 三类浮层组件渲染与交互', () => {
     pressButton(backBtn);
     expect(onBack).toHaveBeenCalledTimes(1);
 
+    full.destroy();
+  });
+
+  it('BubbleOverlay 初始出屏不触发同步重入 onOutOfView，isOutOfView 准确反映初始状态', () => {
+    const onOutOfView = vi.fn();
+    const outBubble = createBubbleOverlay({
+      content: new Container(),
+      width: 180,
+      height: 80,
+      anchor: { x: -40, y: 200 },
+      viewport: { width: 390, height: 844 },
+      safeTop: 80,
+      onOutOfView,
+    });
+
+    expect(outBubble.isOutOfView()).toBe(true);
+    expect(outBubble.view.visible).toBe(false);
+    expect(onOutOfView).not.toHaveBeenCalled();
+
+    // 仅后续 updateAnchor 移出视口才触发 onOutOfView
+    outBubble.updateAnchor(200, 300);
+    expect(outBubble.isOutOfView()).toBe(false);
+    expect(outBubble.view.visible).toBe(true);
+
+    outBubble.updateAnchor(-10, 300);
+    expect(outBubble.isOutOfView()).toBe(true);
+    expect(onOutOfView).toHaveBeenCalledTimes(1);
+
+    outBubble.destroy();
+  });
+
+  it('灵动岛机型 safeAreaTop > capsuleTop 时 resolveTopBarY 与 FullScreenOverlay 顶栏同时避让安全区与胶囊', () => {
+    const safeAreaTop = 59;
+    const dynamicIslandMetrics: UiLayoutMetrics = {
+      width: 393,
+      height: 852,
+      top: 86,
+      bottom: 34,
+      capsuleRight: 96,
+      capsuleTop: 54,
+      capsuleBottom: 86,
+      safeAreaTop,
+    };
+    const topBarY = resolveTopBarY(dynamicIslandMetrics);
+    expect(topBarY).toBeGreaterThanOrEqual(safeAreaTop + 4);
+    expect(topBarY).toBeGreaterThanOrEqual(dynamicIslandMetrics.capsuleTop + 4);
+
+    // 网页端（top=0, capsuleTop=0, safeAreaTop=0）保持原 8px 顶距不偏移
+    expect(
+      resolveTopBarY({
+        width: 390,
+        height: 844,
+        top: 0,
+        bottom: 0,
+        capsuleRight: 0,
+        capsuleTop: 0,
+        capsuleBottom: 0,
+        safeAreaTop: 0,
+      }),
+    ).toBe(8);
+
+    const full = createFullScreenOverlay({
+      title: '站内信',
+      metrics: dynamicIslandMetrics,
+      content: new Container(),
+      onBack: vi.fn(),
+      instant: true,
+    });
+    const backBtn = findByLabel(full.view, 'fullscreen-back-button');
+    expect(backBtn?.y).toBe(topBarY);
+    expect(backBtn?.y).toBeGreaterThan(safeAreaTop);
     full.destroy();
   });
 });

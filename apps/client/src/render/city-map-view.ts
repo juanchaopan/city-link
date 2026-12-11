@@ -46,6 +46,7 @@ export interface CityMapView {
   resize(width: number, height: number): void;
   setNeighbors(entries: readonly NeighborMapEntry[]): void;
   markChunkDirty(cx: number, cy: number): void;
+  cancelPointer(pointerId: number | null): void;
   flyToOverview(): void;
   setCameraInstant(wx: number, wy: number, zoom: number): void;
   getRenderStats(): CityMapRenderStats;
@@ -60,9 +61,11 @@ class CityMapViewController implements CityMapView {
   private readonly neighborMap: NeighborGrayMap;
   private readonly hitLayer = new Container();
   private readonly worldContainer = new Container();
+  private readonly pointerCancelListeners = new Set<(pointerId: number | null) => void>();
   private readonly detachGestures: () => void;
   private destroyed = false;
   private wasNearBorder = false;
+  private frameDirty = false;
 
   constructor(options: CityMapViewOptions) {
     this.options = options;
@@ -72,10 +75,19 @@ class CityMapViewController implements CityMapView {
     this.chunkMap = new ChunkAtlasMap(options.terrain);
     this.neighborMap = new NeighborGrayMap({
       ...(options.onTapNeighbor ? { onTapNeighbor: options.onTapNeighbor } : {}),
+      ...(options.isOverlayOpen ? { isOverlayOpen: options.isOverlayOpen } : {}),
+      ...(options.isInteractionDisabled
+        ? { isInteractionDisabled: options.isInteractionDisabled }
+        : {}),
+      ...(options.onDismissOverlay ? { onDismissOverlay: options.onDismissOverlay } : {}),
+      onBadgePointerHandled: (pointerId) => {
+        this.emitGesturePointerCancel(pointerId);
+      },
       ...(options.now ? { now: options.now } : {}),
     });
 
     this.hitLayer.label = 'city-map-hit-layer';
+    this.hitLayer.eventMode = 'static';
     this.hitLayer.hitArea = new Rectangle(0, 0, options.viewport.width, options.viewport.height);
 
     this.worldContainer.label = 'city-map-world';
@@ -89,8 +101,14 @@ class CityMapViewController implements CityMapView {
     this.syncFrame();
   }
 
+  private emitGesturePointerCancel(pointerId: number | null): void {
+    for (const listener of this.pointerCancelListeners) {
+      listener(pointerId);
+    }
+  }
+
   private bindGestures(options: CityMapViewOptions): () => void {
-    return attachMapGestures(this.hitLayer, this.camera, {
+    return attachMapGestures(this.view, this.camera, {
       viewport: () => this.camera.getViewport(),
       ...(options.isOverlayOpen ? { isOverlayOpen: options.isOverlayOpen } : {}),
       ...(options.isInteractionDisabled
@@ -101,6 +119,12 @@ class CityMapViewController implements CityMapView {
       ...(options.onPanStart ? { onPanStart: options.onPanStart } : {}),
       ...(options.onPanEnd ? { onPanEnd: options.onPanEnd } : {}),
       ...(options.subscribeWheelZoom ? { subscribeWheelZoom: options.subscribeWheelZoom } : {}),
+      subscribePointerCancel: (listener) => {
+        this.pointerCancelListeners.add(listener);
+        return () => {
+          this.pointerCancelListeners.delete(listener);
+        };
+      },
       onCameraChange: () => {
         this.syncFrame();
         options.onCameraChange?.(this.camera.getState());
@@ -135,10 +159,15 @@ class CityMapViewController implements CityMapView {
   update(deltaMs: number): void {
     if (this.destroyed) return;
     const moved = this.camera.step(deltaMs);
-    this.syncFrame();
-    if (moved) {
-      this.options.onCameraChange?.(this.camera.getState());
+    if (moved || this.frameDirty) {
+      this.frameDirty = false;
+      this.syncFrame();
+      if (moved) {
+        this.options.onCameraChange?.(this.camera.getState());
+      }
+      return;
     }
+    this.chunkMap.flushDirty();
   }
 
   resize(width: number, height: number): void {
@@ -157,6 +186,15 @@ class CityMapViewController implements CityMapView {
   markChunkDirty(cx: number, cy: number): void {
     if (this.destroyed) return;
     this.chunkMap.markChunkDirty(cx, cy);
+    if (this.camera.getState().renderMode === 'detailed') {
+      this.frameDirty = true;
+    }
+  }
+
+  cancelPointer(pointerId: number | null): void {
+    if (this.destroyed) return;
+    this.emitGesturePointerCancel(pointerId);
+    this.neighborMap.cancelPointer(pointerId);
   }
 
   flyToOverview(): void {
@@ -188,6 +226,7 @@ class CityMapViewController implements CityMapView {
     if (this.destroyed) return;
     this.destroyed = true;
     this.detachGestures();
+    this.pointerCancelListeners.clear();
     this.chunkMap.destroy();
     this.neighborMap.destroy();
     this.view.destroy({ children: true });

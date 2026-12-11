@@ -98,4 +98,41 @@ describe('微信单调时钟单位校准（createWxMonotonicClock）', () => {
     wallMs += 40;
     expect(clock()).toBe(70);
   });
+
+  it('wx.getPerformance().now() 构造首读为 NaN 时不以 0 锚定导致骤跳，首条有限读数仅初始化锚点', () => {
+    let wallMs = 1_700_000_000_000;
+    let rawUs = Number.NaN;
+
+    const clock = createWxMonotonicClock({
+      wxPerformanceNow: () => rawUs,
+      wallNow: () => wallMs,
+    });
+
+    // 持续返回 NaN 时保持 0
+    expect(clock()).toBe(0);
+
+    // 首条有限读数（开机已 50 秒 = 50_000_000 µs）：仅初始化锚点，返回 0 不骤跳
+    wallMs += 100;
+    rawUs = 50_000_000;
+    expect(clock()).toBe(0);
+
+    // 下次正常推进 25ms（微秒源推进 25_000 µs）：正确校准微秒比例并返回 25ms
+    wallMs += 25;
+    rawUs += 25_000;
+    expect(clock()).toBeCloseTo(25, 6);
+
+    // 毫秒源首读 NaN 场景同样不骤跳并正确校准为 1:1
+    let msWall = 2_000_000;
+    let rawMs = Number.NaN;
+    const msClock = createWxMonotonicClock({
+      wxPerformanceNow: () => rawMs,
+      wallNow: () => msWall,
+    });
+    msWall += 50;
+    rawMs = 98_000;
+    expect(msClock()).toBe(0);
+    msWall += 30;
+    rawMs += 30;
+    expect(msClock()).toBeCloseTo(30, 6);
+  });
 });

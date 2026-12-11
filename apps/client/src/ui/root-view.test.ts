@@ -208,6 +208,13 @@ describe('root-view 纹理复用判定', () => {
     ).toBe(false);
     expect(canUpdateCityHudInPlace(prev, { ...prev, terrain: terrainB })).toBe(false);
     expect(canUpdateCityHudInPlace(makeCityState(null), prev)).toBe(false);
+    // 不同 cityId（即使同为 terrain: null）不得原地复用旧城视图与浮层
+    expect(
+      canUpdateCityHudInPlace(makeCityState(null), {
+        ...makeCityState(null),
+        city: { ...prev.city, cityId: 'city-2' },
+      }),
+    ).toBe(false);
   });
 });
 
@@ -343,6 +350,17 @@ describe('root-view 顶层 N2 版本更新覆盖层挂载与切换', () => {
 
     root.tickFrame(16);
     root.handleWheelZoom({ x: 195, y: 422, deltaY: -100 });
+
+    // N2 系统强提示期间忽略滚轮缩放（地图缩放容器保持不变）且支持 pointerCancel 转发
+    const mapWorld = findByLabel(root.view, 'city-map-world');
+    expect(mapWorld).not.toBeNull();
+    const scaleBeforeN2 = mapWorld?.scale.x ?? 0;
+
+    store.set({ ...cityState, updateOverlay: 'required', updateReason: 'client_outdated' });
+    root.handleWheelZoom({ x: 195, y: 422, deltaY: -300 });
+    expect(mapWorld?.scale.x).toBe(scaleBeforeN2);
+
+    root.handlePointerCancel(null);
     root.destroy();
   });
 });

@@ -94,6 +94,7 @@ const WEB_SAFE_INSETS: SafeInsets = {
   capsuleRight: 0,
   capsuleTop: 0,
   capsuleBottom: 0,
+  safeAreaTop: 0,
 };
 
 function createWebBinaryStorage(): BinaryStorage {
@@ -420,6 +421,63 @@ function subscribeWebWheelZoom(
   };
 }
 
+interface EventTargetLike {
+  addEventListener?: (type: string, fn: (event: unknown) => void) => void;
+  removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
+}
+
+function dispatchWebTouchCancel(
+  event: unknown,
+  listener: (pointerId: number | null) => void,
+): void {
+  const touchEvent = event as { changedTouches?: ArrayLike<{ identifier?: number }> } | null;
+  const changed = touchEvent?.changedTouches;
+  if (changed && changed.length > 0) {
+    for (const touch of Array.from(changed)) {
+      listener(typeof touch.identifier === 'number' ? touch.identifier : null);
+    }
+    return;
+  }
+  listener(null);
+}
+
+function subscribeWebPointerCancel(
+  canvas: HTMLCanvasElement,
+  listener: (pointerId: number | null) => void,
+): () => void {
+  const targets: EventTargetLike[] = [
+    window as unknown as EventTargetLike,
+    canvas as unknown as EventTargetLike,
+  ].filter((t) => typeof t.addEventListener === 'function');
+  if (targets.length === 0) {
+    return () => undefined;
+  }
+
+  let lastHandledEvent: unknown = null;
+  const onPointerCancel = (event: unknown) => {
+    if (event && event === lastHandledEvent) return;
+    lastHandledEvent = event;
+    const rawId = (event as { pointerId?: unknown } | null)?.pointerId;
+    listener(typeof rawId === 'number' ? rawId : null);
+  };
+  const onTouchCancel = (event: unknown) => {
+    if (event && event === lastHandledEvent) return;
+    lastHandledEvent = event;
+    dispatchWebTouchCancel(event, listener);
+  };
+
+  for (const target of targets) {
+    target.addEventListener?.('pointercancel', onPointerCancel);
+    target.addEventListener?.('touchcancel', onTouchCancel);
+  }
+  return () => {
+    for (const target of targets) {
+      target.removeEventListener?.('pointercancel', onPointerCancel);
+      target.removeEventListener?.('touchcancel', onTouchCancel);
+    }
+  };
+}
+
 export function createWebPlatform(
   canvas: HTMLCanvasElement,
   callGame: CallGame,
@@ -466,5 +524,6 @@ export function createWebPlatform(
     monotonicNow: () => performance.now(),
     connectInput: () => undefined,
     onWheelZoom: (listener) => subscribeWebWheelZoom(canvas, listener),
+    onPointerCancel: (listener) => subscribeWebPointerCancel(canvas, listener),
   };
 }

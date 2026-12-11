@@ -171,4 +171,54 @@ describe('map-gesture 统一触控与鼠标手势状态机', () => {
     detach();
     expect(unsubscribe).toHaveBeenCalledTimes(1);
   });
+
+  it('pointerCancel 与 isInteractionDisabled 中途进入禁用态时中止进行中拖拽并回弹，不误触发点选', () => {
+    const camera = new MapCamera(viewport);
+    let disabled = false;
+    const onTap = vi.fn();
+    const onPanEnd = vi.fn();
+    const onDismissOverlay = vi.fn();
+    const gesture = createMapGestureState(camera, {
+      viewport: () => viewport,
+      isInteractionDisabled: () => disabled,
+      onTap,
+      onPanEnd,
+      onDismissOverlay,
+    });
+
+    // 1. 按下后收到 pointerCancel：清空活跃指针且不触发点选
+    gesture.pointerDown(1, 180, 300);
+    gesture.pointerCancel(1);
+    expect(gesture.getDebugSnapshot().activePointerCount).toBe(0);
+    expect(onTap).not.toHaveBeenCalled();
+
+    // 2. 拖拽进行中进入禁用态（如弹整屏或 N2 强提示）：move/up 立即 reset 并调用 releaseDrag
+    const releaseSpy = vi.spyOn(camera, 'releaseDrag');
+    gesture.pointerDown(2, 180, 300);
+    gesture.pointerMove(2, 220, 300);
+    expect(gesture.getDebugSnapshot().hasDragged).toBe(true);
+
+    disabled = true;
+    gesture.pointerMove(2, 260, 300);
+    expect(gesture.getDebugSnapshot().activePointerCount).toBe(0);
+    expect(gesture.getDebugSnapshot().hasDragged).toBe(false);
+    expect(releaseSpy).toHaveBeenCalled();
+    expect(onPanEnd).toHaveBeenCalledTimes(1);
+
+    // 3. 禁用态下按压未拖动时的 pointerUp 也不触发点选
+    disabled = false;
+    gesture.pointerDown(3, 180, 300);
+    disabled = true;
+    gesture.pointerUp(3, 180, 300);
+    expect(gesture.getDebugSnapshot().activePointerCount).toBe(0);
+    expect(onTap).not.toHaveBeenCalled();
+
+    // 4. cancelAll 在拖拽中正确中止并清理全部指针
+    disabled = false;
+    gesture.pointerDown(4, 150, 300);
+    gesture.pointerDown(5, 250, 300);
+    gesture.cancelAll();
+    expect(gesture.getDebugSnapshot().activePointerCount).toBe(0);
+    expect(gesture.getDebugSnapshot().hasDragged).toBe(false);
+  });
 });

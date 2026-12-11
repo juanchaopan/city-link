@@ -85,8 +85,7 @@ interface DetailedCacheEntry {
   lastUsedFrame: number;
 }
 
-/** 计算第 (cx, cy) 个 16×16 分块包含最大高度与底板厚度后的世界包围盒。 */
-export function getChunkWorldBounds(cx: number, cy: number): WorldBounds {
+function computeChunkWorldBounds(cx: number, cy: number): WorldBounds {
   const anchor = tileToWorld(cx * CHUNK_TILES, cy * CHUNK_TILES, 0);
   return {
     minX: anchor.x - CHUNK_HALF_WORLD_W,
@@ -94,6 +93,27 @@ export function getChunkWorldBounds(cx: number, cy: number): WorldBounds {
     minY: anchor.y - CHUNK_TOP_PAD,
     maxY: anchor.y + CHUNK_TILES * TILE_H + CHUNK_SLAB_DEPTH,
   };
+}
+
+function buildChunkWorldBounds(): readonly WorldBounds[] {
+  const bounds: WorldBounds[] = [];
+  for (let cy = 0; cy < CHUNKS_PER_AXIS; cy += 1) {
+    for (let cx = 0; cx < CHUNKS_PER_AXIS; cx += 1) {
+      bounds.push(computeChunkWorldBounds(cx, cy));
+    }
+  }
+  return bounds;
+}
+
+const CHUNK_WORLD_BOUNDS: readonly WorldBounds[] = buildChunkWorldBounds();
+
+/** 计算第 (cx, cy) 个 16×16 分块包含最大高度与底板厚度后的世界包围盒（复用静态预计算表）。 */
+export function getChunkWorldBounds(cx: number, cy: number): WorldBounds {
+  if (cx >= 0 && cx < CHUNKS_PER_AXIS && cy >= 0 && cy < CHUNKS_PER_AXIS) {
+    const cached = CHUNK_WORLD_BOUNDS[cy * CHUNKS_PER_AXIS + cx];
+    if (cached) return cached;
+  }
+  return computeChunkWorldBounds(cx, cy);
 }
 
 function boundsIntersect(a: WorldBounds, b: WorldBounds): boolean {
@@ -117,9 +137,12 @@ export function computeVisibleChunks(
 
   const visible: ChunkCoord[] = [];
   for (let cy = 0; cy < CHUNKS_PER_AXIS; cy += 1) {
+    const rowBase = cy * CHUNKS_PER_AXIS;
     for (let cx = 0; cx < CHUNKS_PER_AXIS; cx += 1) {
-      if (boundsIntersect(getChunkWorldBounds(cx, cy), expanded)) {
-        visible.push({ cx, cy, index: cy * CHUNKS_PER_AXIS + cx });
+      const index = rowBase + cx;
+      const bounds = CHUNK_WORLD_BOUNDS[index];
+      if (bounds && boundsIntersect(bounds, expanded)) {
+        visible.push({ cx, cy, index });
       }
     }
   }
@@ -385,11 +408,9 @@ export class ChunkAtlasMap {
     this.dirtyQueue.markDirty(index);
   }
 
-  /** 按当前视口与渲染模式更新可见分块、分帧处理脏块并维护精细缓存上限。 */
-  update(viewportWorldBounds: WorldBounds, renderMode: MapRenderMode): void {
-    if (this.destroyed) return;
-    this.frameCounter += 1;
-
+  /** 仅在存在待重绘脏块时分帧烘焙最多 2 块并刷新图集，队列为空时 O(1) 返回 false。 */
+  flushDirty(): boolean {
+    if (this.destroyed || !this.dirtyQueue.hasDirty()) return false;
     const rebaked = this.dirtyQueue.flush(MAX_BAKE_PER_FRAME, (idx) => {
       const cx = idx % CHUNKS_PER_AXIS;
       const cy = Math.floor(idx / CHUNKS_PER_AXIS);
@@ -397,7 +418,17 @@ export class ChunkAtlasMap {
     });
     if (rebaked > 0) {
       this.atlasSource.update();
+      return true;
     }
+    return false;
+  }
+
+  /** 按当前视口与渲染模式更新可见分块、分帧处理脏块并维护精细缓存上限。 */
+  update(viewportWorldBounds: WorldBounds, renderMode: MapRenderMode): void {
+    if (this.destroyed) return;
+    this.frameCounter += 1;
+
+    this.flushDirty();
 
     this.visibilityMask.fill(0);
     const visible = computeVisibleChunks(viewportWorldBounds, 1);

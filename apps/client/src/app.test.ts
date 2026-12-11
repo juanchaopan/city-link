@@ -62,6 +62,7 @@ function makeFakePlatform(): {
     monotonicNow: () => 0,
     connectInput: () => undefined,
     onWheelZoom: () => () => undefined,
+    onPointerCancel: () => () => undefined,
   };
   return {
     platform,

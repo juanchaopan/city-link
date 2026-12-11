@@ -46,6 +46,7 @@ function safeInsets(): SafeInsets {
     capsuleRight: Math.max(0, windowWidth - menuButton.left),
     capsuleTop: menuButton.top,
     capsuleBottom: menuButton.bottom,
+    safeAreaTop: safeArea.top,
   };
 }
 
@@ -279,6 +280,7 @@ export function createWxPlatform(): Platform {
   const cloudFiles = createWxCloudFiles(fs);
   const updateManager = createWxUpdateManager();
   const textInput = createWxTextInput();
+  const pointerCancelListeners = new Set<(pointerId: number | null) => void>();
 
   return {
     canvas,
@@ -310,8 +312,18 @@ export function createWxPlatform(): Platform {
     now: () => Date.now(),
     monotonicNow: () => performance.now(),
     connectInput: (renderer) => {
-      connectTouches(renderer.events, canvas);
+      connectTouches(renderer.events, canvas, (pointerId) => {
+        for (const listener of pointerCancelListeners) {
+          listener(pointerId);
+        }
+      });
     },
     onWheelZoom: () => () => undefined,
+    onPointerCancel: (listener) => {
+      pointerCancelListeners.add(listener);
+      return () => {
+        pointerCancelListeners.delete(listener);
+      };
+    },
   };
 }

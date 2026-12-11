@@ -1,9 +1,13 @@
-/** 1 现实秒 = 1 游戏分钟（即 1 现实分钟 = 1 游戏小时）。 */
-export const REAL_MS_PER_GAME_MINUTE = 1_000;
+import { BALANCE_CONFIG_V1 } from '@city-link/sim';
+
+const CALENDAR = BALANCE_CONFIG_V1.time.calendar;
+
+/** 游戏日历换算常量，与 BALANCE_CONFIG_V1.time.calendar 保持单一事实来源。 */
 export const GAME_MINUTES_PER_HOUR = 60;
-export const GAME_HOURS_PER_DAY = 24;
-export const GAME_DAYS_PER_MONTH = 30;
-export const GAME_MONTHS_PER_YEAR = 12;
+export const REAL_MS_PER_GAME_MINUTE = (CALENDAR.secPerGameHour * 1_000) / GAME_MINUTES_PER_HOUR;
+export const GAME_HOURS_PER_DAY = CALENDAR.gameHoursPerDay;
+export const GAME_DAYS_PER_MONTH = CALENDAR.gameDaysPerMonth;
+export const GAME_MONTHS_PER_YEAR = CALENDAR.gameMonthsPerYear;
 
 /** 昼夜分界：06:00 起为昼，20:00 起至次日 05:59 为夜。 */
 export const DAY_START_HOUR = 6;

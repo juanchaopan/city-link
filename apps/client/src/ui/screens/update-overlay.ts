@@ -1,5 +1,5 @@
 import { Container, Graphics } from 'pixi.js';
-import type { UpdateOverlayMode } from '../../game/start-flow';
+import type { StartFlowState, UpdateOverlayMode } from '../../game/start-flow';
 import {
   createActionButton,
   createNavyBackdrop,
@@ -33,6 +33,15 @@ const REQUIRED_BUTTON_HEIGHT = 50;
 const REQUIRED_BUTTON_BOTTOM_RESERVE = 96;
 
 export type ActiveUpdateOverlayMode = Exclude<UpdateOverlayMode, 'none'>;
+
+/** 归一化当前是否需要顶层挂载 N2 版本更新覆盖层（L2 隐私页期间暂缓兼容更新小卡，强制更新仍立即显示）。 */
+export function resolveUpdateOverlayMode(state: StartFlowState): UpdateOverlayMode {
+  const mode = state.updateOverlay ?? 'none';
+  if (mode === 'optional' && state.screen === 'privacy') {
+    return 'none';
+  }
+  return mode;
+}
 
 export type UpdateOverlayActions = Pick<StartFlowUiActions, 'onDismissUpdate' | 'onRestartUpdate'>;
 

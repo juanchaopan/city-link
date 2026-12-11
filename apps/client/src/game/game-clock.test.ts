@@ -1,9 +1,12 @@
+import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import { describe, expect, it } from 'vitest';
 import {
   computeGameClock,
   GAME_DAYS_PER_MONTH,
   GAME_HOURS_PER_DAY,
+  GAME_MINUTES_PER_HOUR,
   GAME_MONTHS_PER_YEAR,
+  REAL_MS_PER_GAME_MINUTE,
 } from './game-clock';
 
 const ORIGIN = 1_700_000_000_000;
@@ -79,5 +82,13 @@ describe('游戏日历时钟换算（computeGameClock）', () => {
     expect(computeGameClock(ORIGIN + 19 * REAL_MIN_MS + 59_000, ORIGIN).isNight).toBe(false);
     expect(computeGameClock(ORIGIN + 20 * REAL_MIN_MS, ORIGIN).isNight).toBe(true);
     expect(computeGameClock(ORIGIN + 23 * REAL_MIN_MS + 59_000, ORIGIN).isNight).toBe(true);
+  });
+
+  it('日历换算常量严格对齐 BALANCE_CONFIG_V1.time.calendar', () => {
+    const cal = BALANCE_CONFIG_V1.time.calendar;
+    expect(REAL_MS_PER_GAME_MINUTE * GAME_MINUTES_PER_HOUR).toBe(cal.secPerGameHour * 1_000);
+    expect(GAME_HOURS_PER_DAY).toBe(cal.gameHoursPerDay);
+    expect(GAME_DAYS_PER_MONTH).toBe(cal.gameDaysPerMonth);
+    expect(GAME_MONTHS_PER_YEAR).toBe(cal.gameMonthsPerYear);
   });
 });

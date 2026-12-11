@@ -1,11 +1,14 @@
 import { splitGraphemes } from '@city-link/protocol';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { ButtonContainer } from '@pixi/ui';
+import type { Container, FederatedPointerEvent, Rectangle, Text } from 'pixi.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { NeighborMapEntry } from '../../game/neighbor-loader';
 import type { CityEndedScreenState, CityScreenState } from '../../game/start-flow';
+import { createOverlayStack } from '../overlay';
 import { collectTexts, findByLabel, installMockCanvasAdapter, pressButton } from '../test-helpers';
 import { resolveCityDockItems } from './city-dock';
+import { createCityOverlayHost } from './city-overlays';
 import {
   computeCityHudPlateLayout,
   computeMaintenanceBannerLayout,
@@ -473,5 +476,148 @@ describe('B1/B1a/N3 主界面顶底栏、浮层交互与 2.5D 分块地图整合
       expect(collectTexts(screen.view)).toContain(expectedText);
       screen.destroy();
     }
+  });
+
+  it('360px 基准宽大数值第二行严格避让右侧信封列，时间按钮热区 >= 44px 且全顶栏字号 >= 12px', () => {
+    const base360: UiLayoutMetrics = {
+      width: 360,
+      height: 640,
+      top: 20,
+      bottom: 0,
+      capsuleRight: 95,
+      capsuleTop: 24,
+      capsuleBottom: 56,
+    };
+    const screen = createCityScreen(
+      base360,
+      makeCityScreenState({
+        money: 9_999_900_000, // 9999.9万
+        displayMoney: 9_999_900_000,
+        netIncomeNegative: true,
+        population: 125_000, // 12.5万
+        satisfactionTier: 'normal',
+        pendingMailCount: 99,
+      }),
+      { onRetryTerrain: vi.fn() },
+    );
+
+    // 时间按钮点击热区高度 >= 44px
+    const timeBtn = findByLabel(screen.view, 'city-time-button');
+    const timeHit = timeBtn?.hitArea as Rectangle | null | undefined;
+    expect(timeHit?.height ?? 0).toBeGreaterThanOrEqual(44);
+
+    // 顶栏所有文本节点字号均 >= 12px
+    const hudRoot = findByLabel(screen.view, 'city-hud-root');
+    expect(hudRoot).not.toBeNull();
+    const collectFontSizes = (node: Container, out: number[]): void => {
+      if ('text' in node && 'style' in node) {
+        const fs = (node as unknown as Text).style.fontSize;
+        if (Number.isFinite(fs)) out.push(fs);
+      }
+      for (const child of node.children) collectFontSizes(child, out);
+    };
+    const fontSizes: number[] = [];
+    if (hudRoot) collectFontSizes(hudRoot, fontSizes);
+    expect(fontSizes.length).toBeGreaterThan(0);
+    for (const fs of fontSizes) {
+      expect(fs).toBeGreaterThanOrEqual(12);
+    }
+
+    // 第二行在 360px 基准宽大数值下右缘严格 <= 300px（右侧信封 x=308，间距 8px）
+    const row2 = findByLabel(screen.view, 'city-hud-row2');
+    const mailBtn = findByLabel(screen.view, 'city-mail-button');
+    const satPill = findByLabel(screen.view, 'city-satisfaction-pill');
+    expect(row2).not.toBeNull();
+    expect(mailBtn).not.toBeNull();
+    expect(satPill).not.toBeNull();
+    if (row2 && mailBtn && satPill) {
+      const satRightLocal = satPill.x + (satPill.hitArea as Rectangle).width;
+      const row2RightPx = row2.x + satRightLocal * row2.scale.x;
+      expect(row2RightPx).toBeLessThanOrEqual(mailBtn.x - 8 + 0.5);
+      expect(row2RightPx).toBeLessThanOrEqual(300.5);
+    }
+
+    screen.destroy();
+  });
+
+  it('半露邻居名牌点击可正常弹出气泡、主浮层打开时点邻居名牌仅关浮层、整屏打开后阻断地图拖拽与滚轮', () => {
+    const terrain = makeSmallTerrain(11);
+    const north = makeNeighborEntry('N');
+    const screen = createCityScreen(
+      metrics,
+      makeCityScreenState({
+        terrainStatus: 'ready',
+        terrain,
+        initialCamera: { worldX: 0, worldY: 2048, zoom: 0.42 },
+        neighbors: [north],
+        neighborsStatus: 'ready',
+      }),
+      { onRetryTerrain: vi.fn() },
+    );
+
+    const badge = findByLabel(screen.view, 'neighbor-badge-N');
+    const mapView = findByLabel(screen.view, 'city-map-view');
+    const mapWorld = findByLabel(screen.view, 'city-map-world');
+    expect(badge).not.toBeNull();
+    expect(mapView).not.toBeNull();
+    expect(mapWorld).not.toBeNull();
+    if (!badge || !mapView || !mapWorld) return;
+
+    const makeEvt = (pointerId: number, x: number, y: number) =>
+      ({
+        pointerId,
+        global: { x, y },
+        stopPropagation: vi.fn(),
+      }) as unknown as FederatedPointerEvent;
+
+    // 1. 半露名牌（中心略微在左屏外 x=-10，但右半露在屏内）：点击弹出气泡且留在 primaryLayer
+    badge.position.set(-10, 220);
+    badge.emit('pointerdown', makeEvt(1, 12, 220));
+    badge.emit('pointerup', makeEvt(1, 14, 220));
+    expect(findByLabel(screen.view, 'bubble-overlay')).not.toBeNull();
+
+    // 2. 主浮层（气泡）已打开时再次点击邻居名牌：仅关闭当前浮层，不重新打开气泡
+    badge.position.set(180, 220);
+    badge.emit('pointerdown', makeEvt(2, 180, 220));
+    badge.emit('pointerup', makeEvt(2, 181, 220));
+    expect(findByLabel(screen.view, 'bubble-overlay')).toBeNull();
+
+    // 3. 在途拖拽期间打开整屏：立即中止拖拽且后续移动/滚轮不再平移或缩放地图
+    mapView.emit('pointerdown', makeEvt(3, 180, 400));
+    mapView.emit('globalpointermove', makeEvt(3, 220, 400));
+    pressButton(findByLabel(screen.view, 'city-mail-button') as ButtonContainer | null);
+    expect(findByLabel(screen.view, 'fullscreen-overlay')).not.toBeNull();
+
+    const posAfterOpen = { x: mapWorld.x, y: mapWorld.y, scale: mapWorld.scale.x };
+    mapView.emit('globalpointermove', makeEvt(3, 300, 400));
+    mapView.emit('pointerup', makeEvt(3, 300, 400));
+    screen.handleWheelZoom({ x: 195, y: 422, deltaY: -200 });
+    expect(mapWorld.x).toBe(posAfterOpen.x);
+    expect(mapWorld.y).toBe(posAfterOpen.y);
+    expect(mapWorld.scale.x).toBe(posAfterOpen.scale);
+
+    screen.destroy();
+  });
+
+  it('CityOverlayHost 挂载初始锚点在屏外的气泡时立即销毁句柄并清栈，不泄漏进 primaryLayer', () => {
+    const stack = createOverlayStack();
+    const host = createCityOverlayHost(metrics, stack);
+    const state = makeCityScreenState();
+    const clock = { year: 1, month: 1, day: 1, hour: 12, minute: 0, isNight: false };
+    const unsub = stack.subscribe(() => {
+      host.syncFromStack(state, clock, 120);
+    });
+
+    stack.openPrimary({
+      kind: 'bubble',
+      id: 'neighbor',
+      meta: { anchor: { x: -300, y: 200 }, neighbor: makeNeighborEntry('N') },
+    });
+
+    expect(stack.hasPrimary()).toBe(false);
+    expect(host.primaryLayer.children).toHaveLength(0);
+
+    unsub();
+    host.destroy();
   });
 });

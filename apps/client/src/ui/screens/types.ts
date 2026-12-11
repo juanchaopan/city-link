@@ -17,6 +17,7 @@ export interface UiLayoutMetrics {
   readonly capsuleRight: number;
   readonly capsuleTop: number;
   readonly capsuleBottom: number;
+  readonly safeAreaTop?: number;
 }
 
 /** 由 app.ts 注入到界面的交互回调表，ui 层不直接访问 net 与 platform。 */
@@ -48,5 +49,6 @@ export interface ScreenView {
   readonly view: Container;
   tickFrame?(deltaMs: number): void;
   handleWheelZoom?(event: WheelZoomInput): void;
+  handlePointerCancel?(pointerId: number | null): void;
   destroy(): void;
 }

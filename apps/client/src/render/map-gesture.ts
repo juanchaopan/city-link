@@ -40,6 +40,7 @@ export interface MapGestureOptions {
 
 export interface AttachMapGesturesOptions extends MapGestureOptions {
   readonly subscribeWheelZoom?: (listener: (event: WheelZoomEvent) => void) => () => void;
+  readonly subscribePointerCancel?: (listener: (pointerId: number | null) => void) => () => void;
 }
 
 export interface MapGestureDebugSnapshot {
@@ -53,6 +54,7 @@ export interface MapGestureState {
   pointerMove(pointerId: number, x: number, y: number): void;
   pointerUp(pointerId: number, x?: number, y?: number): void;
   pointerCancel(pointerId: number): void;
+  cancelAll(): void;
   handleWheel(event: WheelZoomEvent): void;
   reset(): void;
   getDebugSnapshot(): MapGestureDebugSnapshot;
@@ -199,6 +201,24 @@ function finishPointerSession(
   session.startedWithOverlayOpen = false;
 }
 
+function abortActiveSession(rt: GestureRuntime): void {
+  const { session, camera, options } = rt;
+  const hadSession = session.pointers.size > 0 || session.hasDragged;
+  const wasDragged = session.hasDragged;
+  session.pointers.clear();
+  session.hasDragged = false;
+  session.inEdgeGuardZone = false;
+  session.startedWithOverlayOpen = false;
+  session.pinchDistance = null;
+  if (hadSession) {
+    camera.releaseDrag();
+  }
+  if (wasDragged) {
+    options.onPanEnd?.();
+    options.onCameraChange?.();
+  }
+}
+
 function handlePointerEnd(
   rt: GestureRuntime,
   pointerId: number,
@@ -206,6 +226,10 @@ function handlePointerEnd(
   x?: number,
   y?: number,
 ): void {
+  if (rt.options.isInteractionDisabled?.()) {
+    abortActiveSession(rt);
+    return;
+  }
   const { session } = rt;
   const ptr = session.pointers.get(pointerId);
   if (!ptr) return;
@@ -248,6 +272,10 @@ function handlePointerDown(rt: GestureRuntime, pointerId: number, x: number, y: 
 }
 
 function handlePointerMove(rt: GestureRuntime, pointerId: number, x: number, y: number): void {
+  if (rt.options.isInteractionDisabled?.()) {
+    abortActiveSession(rt);
+    return;
+  }
   const ptr = rt.session.pointers.get(pointerId);
   if (!ptr) return;
   const prevX = ptr.x;
@@ -294,6 +322,10 @@ export function createMapGestureState(
 
     pointerCancel(pointerId) {
       handlePointerEnd(rt, pointerId, true);
+    },
+
+    cancelAll() {
+      abortActiveSession(rt);
     },
 
     handleWheel(event) {
@@ -354,6 +386,13 @@ export function attachMapGestures(
   const unsubscribeWheel = options.subscribeWheelZoom?.((wheelEvent) => {
     state.handleWheel(wheelEvent);
   });
+  const unsubscribeCancel = options.subscribePointerCancel?.((pointerId) => {
+    if (pointerId === null) {
+      state.cancelAll();
+    } else {
+      state.pointerCancel(pointerId);
+    }
+  });
 
   return () => {
     hitTarget.off('pointerdown', onDown);
@@ -362,6 +401,7 @@ export function attachMapGestures(
     hitTarget.off('pointerupoutside', onUp);
     hitTarget.off('pointercancel', onCancel);
     unsubscribeWheel?.();
+    unsubscribeCancel?.();
     state.reset();
   };
 }
