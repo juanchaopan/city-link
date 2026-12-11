@@ -273,10 +273,10 @@ flowchart TB
 ## 依赖更新
 
 - **当前工具**：Mend Renovate GitHub App（根目录 `renovate.json`，详见 ADR-0014），基于 `config:recommended` 与 `helpers:pinGitHubActionDigests`，每周调度并设置 3 天发布冷却（`minimumReleaseAge: "3 days"`）。
-- **管理范围与分组**：管理 `npm` 依赖、`github-actions`、CI `node-version`（仅 LTS）与 `packageManager`（`pnpm`）；按 `actions`、`typescript-toolchain`（`typescript`、`typescript-eslint`、`@typescript-eslint/*`、`dependency-cruiser`）和 `minor-and-patch` 分组；常规大版本单独开 PR，`typescript` 暂通过 `allowedVersions: "<7"` 拦截 7.x（对应长期挂起 issue #63）。
+- **管理范围与分组**：管理 `npm` 依赖、`github-actions`、CI `node-version`（仅 LTS）与 `packageManager`（`pnpm`）；按 `actions`、`typescript-toolchain`（`typescript`、`typescript-eslint`、`@typescript-eslint/*`、`dependency-cruiser`）、`minor-and-patch-prod`（生产运行依赖小版本/补丁）和 `minor-and-patch`（开发与目录依赖小版本/补丁）分组；常规大版本单独开 PR，`typescript` 暂通过 `allowedVersions: "<7"` 拦截 7.x（对应长期挂起 issue #63）。
 - **提交与 PR 格式**：启用 Conventional Commits，生产运行依赖（`dependencies`）使用 `fix(deps)`，其余开发、构建、运行时与 CI 依赖使用 `chore(deps)`。
 - **安全警报**：保留 GitHub Dependabot 安全警报（alerts）供 Renovate `vulnerabilityAlerts` 统一开安全 PR，停用 Dependabot 版本更新与安全更新自动 PR 以避免重复。
-- **版本锁定**：第三方 GitHub Actions 锁定完整 commit SHA，Node、Task 与 `@playwright/test` 锁定精确版本号，由 Renovate 定期提出更新 PR。
+- **版本锁定**：第三方 GitHub Actions 锁定完整 commit SHA，Node 与 `@playwright/test` 锁定精确版本号，均由 Renovate 定期提出更新 PR；`Task`（`arduino/setup-task` 的 `version` 输入）锁定精确版本号并按需手动更新（Renovate 默认不内置识别该输入，需要时再按 ADR-0014 补充 `customManagers`）。
 
 ## 平台设置、应用、环境变量与密钥
 

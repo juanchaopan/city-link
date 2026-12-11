@@ -20,7 +20,7 @@
 ## 决策
 
 1. 在仓库根目录新增 `renovate.json`，并删除 `.github/dependabot.yml`，由 Mend Renovate GitHub App 统一负责依赖自动更新。
-2. `renovate.json` 基于 `config:recommended` 与 `helpers:pinGitHubActionDigests`，配置每周调度、`minimumReleaseAge: "3 days"` 防供应链投毒冷却、分组策略（`actions`、`typescript-toolchain`、`minor-and-patch`）以及 Conventional Commits（生产运行依赖使用 `fix(deps)`，其余开发、构建、运行时与 CI 依赖使用 `chore(deps)`）。
+2. `renovate.json` 基于 `config:recommended` 与 `helpers:pinGitHubActionDigests`，配置每周调度、`minimumReleaseAge: "3 days"` 防供应链投毒冷却、4 个分组策略（`actions`、`typescript-toolchain`、`minor-and-patch-prod`、`minor-and-patch`）以及 Conventional Commits（生产运行依赖使用 `fix(deps)`，其余开发、构建、运行时与 CI 依赖使用 `chore(deps)`）。
 3. 启用对 CI `node-version`（仅 LTS）与 `packageManager`（`pnpm`）的跟踪；对 `typescript` 设置 `allowedVersions: "<7"` 拦截 7.x，待 #63 解除挂起时再移除该限制。
 4. 将 `renovate.json` 列入 `.github/risk-rules.txt` 的 `[high]` 路径，与原 `.github/dependabot.yml` 保持同等高风险管控。
 5. 保留 GitHub 仓库的 Dependabot 安全警报（alerts）供 Renovate `vulnerabilityAlerts` 读取并开安全 PR，关闭 GitHub Dependabot 安全更新（security updates）避免重复开 PR。
