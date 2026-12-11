@@ -14,6 +14,7 @@
 .githooks/**
 .claude/**
 Taskfile.yml
+renovate.json
 CLAUDE.md
 REVIEW.md
 AGENTS.md
