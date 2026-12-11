@@ -22,6 +22,7 @@ import {
   encodeDensityTier,
   encodeZoneType,
 } from './codec-sections';
+import type { PolicyTier } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type {
   BalanceConfig,
@@ -43,8 +44,7 @@ const WASTE_SITE_SUBTYPES = new Set(['waste_site', 'wasteLand', 'waste_land', 'w
 const PARK_SUBTYPES = new Set(['park', 'small_park', 'plaza']);
 const METRO_STATION_SUBTYPES = new Set(['metro_station', 'metroStation', 'metro']);
 
-/** 低/正常/高三档政策。 */
-export type PolicyTier = 'low' | 'normal' | 'high';
+export type { PolicyTier } from './codec-sections';
 
 /** 四类公共服务预算档位。 */
 export interface BudgetByService {

@@ -31,6 +31,7 @@ const MAX_OBJECTS_PER_BATCH = 1_000;
 const MAX_CONSTRUCTIONS_PER_BATCH = 500;
 const MAX_IMMEDIATE_OPS_PER_BATCH = 16;
 const MAX_UNMET_DEMAND_KEYS = 64;
+const MAX_EXPORT_SUPPLY_KEYS = 64;
 const MAX_THROUGH_ROUTE_CONGESTION = 64;
 const MAX_UINT32 = 0xffffffff;
 const MAX_UINT16 = 0xffff;
@@ -39,6 +40,7 @@ const MAX_SAVE_FILE_LENGTH = 256;
 const MIN_CONGESTION_MILLI = 1000;
 const MAX_CONGESTION_MILLI = 100_000;
 const UNMET_DEMAND_KEY_PATTERN = /^[a-z0-9_:-]{1,64}$/i;
+const EXPORT_SUPPLY_KEY_PATTERN = /^[a-zA-Z0-9_]+:[1-4]$/;
 
 const coordSchema = z
   .number()
@@ -57,6 +59,10 @@ const nonNegIntSchema = z.number().int().nonnegative();
 const timestampMsSchema = nonNegIntSchema;
 const shortTextSchema = z.string().min(1).max(MAX_SHORT_TEXT_LENGTH);
 const unmetDemandKeySchema = z.string().regex(UNMET_DEMAND_KEY_PATTERN);
+export const exportSupplyKeySchema = z
+  .string()
+  .max(MAX_SHORT_TEXT_LENGTH)
+  .regex(EXPORT_SUPPLY_KEY_PATTERN);
 
 export const zoneTypeSchema = z.enum([
   'none',
@@ -291,13 +297,19 @@ export const throughRouteCongestionItemSchema = z.object({
 });
 export type ThroughRouteCongestionItem = z.infer<typeof throughRouteCongestionItemSchema>;
 
-/** 城市摘要上报中采信客户端并由服务端夹紧的两项原始指标。 */
+/** 城市摘要上报中采信客户端并由服务端夹紧的原始指标。 */
 export const syncSummaryReportSchema = z.object({
   unmetDemand: z
     .record(unmetDemandKeySchema, nonNegIntSchema)
     .refine((rec) => Object.keys(rec).length <= MAX_UNMET_DEMAND_KEYS, {
       error: '未满足需求类别数不能超过上限',
     }),
+  exportSupply: z
+    .record(exportSupplyKeySchema, nonNegIntSchema)
+    .refine((rec) => Object.keys(rec).length <= MAX_EXPORT_SUPPLY_KEYS, {
+      error: '对外供应类别数不能超过上限',
+    })
+    .optional(),
   throughRouteCongestion: z
     .array(throughRouteCongestionItemSchema)
     .max(MAX_THROUGH_ROUTE_CONGESTION),

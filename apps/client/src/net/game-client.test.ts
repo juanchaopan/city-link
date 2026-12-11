@@ -337,8 +337,8 @@ describe('游戏接口客户端（协议 v4）', () => {
     }).not.toThrow();
   });
 
-  it('支持 city.sync、credit.list（协议 v5）及提取 MAINTENANCE 的 maintenanceUntil', async () => {
-    expect(PROTOCOL_VERSION).toBe(5);
+  it('支持 city.sync、credit.list（协议 v6）及提取 MAINTENANCE 的 maintenanceUntil', async () => {
+    expect(PROTOCOL_VERSION).toBe(6);
     const syncResult = {
       serverTime: 1_700_000_120_000,
       syncSeq: 1,

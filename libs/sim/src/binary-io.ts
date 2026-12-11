@@ -159,6 +159,12 @@ export class ByteWriter {
     this.pos += 2;
   }
 
+  writeI16(value: number): void {
+    this.ensure(2);
+    this.view.setInt16(this.pos, value, true);
+    this.pos += 2;
+  }
+
   writeU32(value: number): void {
     this.ensure(4);
     this.view.setUint32(this.pos, value >>> 0, true);
@@ -236,6 +242,13 @@ export class ByteReader {
   readU16(): number {
     this.requireBytes(2);
     const val = this.view.getUint16(this.pos, true);
+    this.pos += 2;
+    return val;
+  }
+
+  readI16(): number {
+    this.requireBytes(2);
+    const val = this.view.getInt16(this.pos, true);
     this.pos += 2;
     return val;
   }

@@ -26,9 +26,10 @@ import {
   removeRailSegment,
   removeRoadSegment,
   setRoadSegmentStatus,
+  syncZonePatchesFromGrids,
   updateRoadSegment,
 } from './sim-state';
-import type { CitySimState } from './sim-state';
+import type { CitySimState, PendingZoneDemolition } from './sim-state';
 
 /** 默认每帧模拟时间预算（毫秒）。 */
 export const DEFAULT_FRAME_BUDGET_MS = 4;
@@ -61,6 +62,23 @@ export interface VacatingRemovedEvent {
   readonly removedAt: number;
 }
 
+/** 自生长新楼或升降星/密度重建楼完工事件。 */
+export interface BuildingCompletedEvent {
+  readonly type: 'building_completed';
+  readonly objectId: number;
+  readonly previousStatus: 'constructing' | 'rebuilding';
+  readonly completedAt: number;
+}
+
+/** 推土机“分区 + 楼”过 10 秒撤销期后清空分区与移除建筑事件。 */
+export interface ZoneDemolitionFinalizedEvent {
+  readonly type: 'zone_demolition_finalized';
+  readonly batchId: number;
+  readonly removedBuildingIds: readonly number[];
+  readonly clearedZoneTiles: readonly number[];
+  readonly finalizedAt: number;
+}
+
 /** 路网图重建完成事件。 */
 export interface RoadGraphRebuiltEvent {
   readonly type: 'road_graph_rebuilt';
@@ -74,6 +92,8 @@ export type SimSchedulerEvent =
   | ConstructionCompletedEvent
   | DemolitionFinalizedEvent
   | VacatingRemovedEvent
+  | BuildingCompletedEvent
+  | ZoneDemolitionFinalizedEvent
   | RoadGraphRebuiltEvent;
 
 /** 分片任务执行上下文。 */
@@ -354,6 +374,131 @@ function processDueVacatingObjects(
   }
 }
 
+function resolveBuildingAutoFinishAt(
+  b: SyncBuilding,
+  constructionManagedIds: ReadonlySet<number>,
+  config: BalanceConfig,
+): { previousStatus: 'constructing' | 'rebuilding'; finishAt: number } | undefined {
+  if (b.status === 'constructing') {
+    if (constructionManagedIds.has(b.id)) return undefined;
+    return {
+      previousStatus: 'constructing',
+      finishAt: b.statusSince + config.time.constructionSec.buildingNewGrowth * 1_000,
+    };
+  }
+  if (b.status === 'rebuilding') {
+    const sec = config.time.constructionSec.buildingRebuildByDensity[b.density];
+    return {
+      previousStatus: 'rebuilding',
+      finishAt: b.statusSince + sec * 1_000,
+    };
+  }
+  return undefined;
+}
+
+interface DueAutoBuilding {
+  readonly b: SyncBuilding;
+  readonly previousStatus: 'constructing' | 'rebuilding';
+  readonly finishAt: number;
+}
+
+function collectDueAutoBuildings(
+  state: CitySimState,
+  simNowMs: number,
+  config: BalanceConfig,
+): DueAutoBuilding[] {
+  const managedIds = new Set<number>();
+  for (const c of state.constructions.values()) {
+    if (c.kind !== 'demolish') managedIds.add(c.objectId);
+  }
+  const due: DueAutoBuilding[] = [];
+  for (const b of state.buildings.values()) {
+    const info = resolveBuildingAutoFinishAt(b, managedIds, config);
+    if (info && info.finishAt <= simNowMs) {
+      due.push({ b, ...info });
+    }
+  }
+  return due;
+}
+
+function processDueBuildingGrowthAndRebuild(
+  state: CitySimState,
+  simNowMs: number,
+  config: BalanceConfig,
+  events: SimSchedulerEvent[],
+): void {
+  if (state.buildings.size === 0) return;
+  const due = collectDueAutoBuildings(state, simNowMs, config);
+  if (due.length === 0) return;
+  due.sort((a, b) => a.b.id - b.b.id);
+  for (const item of due) {
+    item.b.status = 'active';
+    item.b.statusSince = item.finishAt;
+    events.push({
+      type: 'building_completed',
+      objectId: item.b.id,
+      previousStatus: item.previousStatus,
+      completedAt: item.finishAt,
+    });
+  }
+}
+
+function finalizeSingleZoneDemolition(
+  state: CitySimState,
+  item: PendingZoneDemolition,
+  simNowMs: number,
+  events: SimSchedulerEvent[],
+): boolean {
+  state.pendingZoneDemolitions.delete(item.batchId);
+  for (const bId of item.buildingIds) {
+    removeBuilding(state, bId);
+  }
+  const clearedZoneTiles: number[] = [];
+  for (const tile of item.zoneTiles) {
+    if ((state.zoneGrid[tile] ?? 0) !== 0) {
+      state.zoneGrid[tile] = 0;
+      state.densityGrid[tile] = 0;
+      clearedZoneTiles.push(tile);
+    }
+  }
+  events.push({
+    type: 'zone_demolition_finalized',
+    batchId: item.batchId,
+    removedBuildingIds: [...item.buildingIds],
+    clearedZoneTiles,
+    finalizedAt: simNowMs,
+  });
+  return clearedZoneTiles.length > 0;
+}
+
+function processDueZoneDemolitions(
+  state: CitySimState,
+  simNowMs: number,
+  events: SimSchedulerEvent[],
+): void {
+  if (state.pendingZoneDemolitions.size === 0) return;
+  let due: PendingZoneDemolition[] | undefined;
+  for (const item of state.pendingZoneDemolitions.values()) {
+    if (item.undoUntil < simNowMs) {
+      due ??= [];
+      due.push(item);
+    }
+  }
+  if (!due) return;
+  if (due.length > 1) {
+    due.sort((a, b) => a.batchId - b.batchId);
+  }
+  let zoneChanged = false;
+  for (const item of due) {
+    if (finalizeSingleZoneDemolition(state, item, simNowMs, events)) {
+      zoneChanged = true;
+    }
+  }
+  if (zoneChanged) {
+    syncZonePatchesFromGrids(state);
+  }
+}
+
 /** 分片帧预算模拟调度器。 */
 export class SimScheduler {
   private readonly nowMs: () => number;
@@ -444,6 +589,8 @@ export class SimScheduler {
       events,
       completedConstructionIds: this.completedConstructionIds,
     });
+    processDueZoneDemolitions(state, simNowMs, events);
+    processDueBuildingGrowthAndRebuild(state, simNowMs, this.config, events);
     processDueVacatingObjects(state, simNowMs, this.config, events);
     const ctx: SimTaskContext = {
       state,

@@ -259,7 +259,7 @@ describe('city-sim-bridge 城市模拟桥接层', () => {
     rebuildRoadGridAndGraph(state);
 
     const exported = session.exportSave(9);
-    expect(exported.header.schemaVersion).toBe(2);
+    expect(exported.header.schemaVersion).toBe(3);
     expect(exported.header.saveSeq).toBe(9);
     const encoded = encodeCitySave(exported);
     const decoded = decodeCitySave(encoded.bytes);

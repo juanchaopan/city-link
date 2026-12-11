@@ -748,4 +748,57 @@ describe('同步与入账协议 v4（sync.ts）', () => {
       }).success,
     ).toBe(false);
   });
+
+  it('协议 v6 syncSummaryReport 支持可选 exportSupply 字段并兼容省略该字段的 v5 请求', () => {
+    const v5Summary = { unmetDemand: { consumerGood: 10 }, throughRouteCongestion: [] };
+    expect(syncSummaryReportSchema.parse(v5Summary)).toEqual(v5Summary);
+
+    const v5Req = buildCitySyncRequest({ protocolVersion: 5, summaryReport: v5Summary });
+    expect(citySyncRequestSchema.parse(v5Req)).toEqual(v5Req);
+
+    const v6Summary = {
+      unmetDemand: { buildingMaterial: 5 },
+      exportSupply: {
+        'consumerGood:2': 120,
+        'officeService:3': 45,
+        'agriculture:1': 80,
+        'highTech:4': 0,
+      },
+      throughRouteCongestion: [],
+    };
+    expect(syncSummaryReportSchema.parse(v6Summary)).toEqual(v6Summary);
+
+    // 非法键格式或星级范围被拒绝
+    for (const badKey of ['consumerGood', 'consumerGood:0', 'consumerGood:5', 'bad-key:1', ':2']) {
+      expect(
+        syncSummaryReportSchema.safeParse({
+          unmetDemand: {},
+          exportSupply: { [badKey]: 10 },
+          throughRouteCongestion: [],
+        }).success,
+      ).toBe(false);
+    }
+
+    // 负数或非整数值被拒绝
+    expect(
+      syncSummaryReportSchema.safeParse({
+        unmetDemand: {},
+        exportSupply: { 'consumerGood:1': -1 },
+        throughRouteCongestion: [],
+      }).success,
+    ).toBe(false);
+
+    // 键数超 64 上限被拒绝
+    const tooManyExportKeys: Record<string, number> = {};
+    for (let i = 0; i < 65; i++) {
+      tooManyExportKeys[`item_${String(i)}:1`] = i;
+    }
+    expect(
+      syncSummaryReportSchema.safeParse({
+        unmetDemand: {},
+        exportSupply: tooManyExportKeys,
+        throughRouteCongestion: [],
+      }).success,
+    ).toBe(false);
+  });
 });

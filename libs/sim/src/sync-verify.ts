@@ -19,7 +19,7 @@ import type {
   TaxByClass,
 } from '@city-link/protocol';
 import { encodeDensityTier, encodeZoneType } from './codec-sections';
-import type { ClearedForestRun } from './codec-sections';
+import type { ClearedForestRun, TaxRateByClass } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE, CURRENCY_SUBUNIT_PER_YUAN } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { integerSqrt } from './config/validate-helpers';
@@ -81,6 +81,7 @@ import type {
 } from './verified-codec';
 
 export { decayByHalfLife } from './fixed-math';
+export type { TaxRateByClass } from './codec-sections';
 export type { BudgetByService, PolicyTier } from './sync-costs';
 
 const MAP_GRID_SIZE = 256;
@@ -94,14 +95,6 @@ const MAX_RAILS_PER_CITY = 65_536;
 const MAX_CONSTRUCTIONS_PER_CITY = 16_384;
 const MAX_SALE_RATE_MILLI = 1_000;
 const MS_PER_SEC = 1_000;
-
-/** 四类税率档位。 */
-export interface TaxRateByClass {
-  residential: PolicyTier;
-  commercial: PolicyTier;
-  industrial: PolicyTier;
-  agricultural: PolicyTier;
-}
 
 /** 服务端传入的当前城市元数据（来自 city 文档）。 */
 export interface CityMetaForVerify {
