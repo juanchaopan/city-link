@@ -368,7 +368,7 @@ function changesNeedTerrain(changes: SyncChanges): boolean {
     changes.clearedForestTiles > 0 ||
     changes.constructionsCancel.cancelledIds.length > 0 ||
     changes.constructionsCancel.clientCancelledBorderConstructionIds.length > 0 ||
-    changes.constructionsUpsert.some((c) => c.kind === 'upgrade')
+    changes.constructionsUpsert.length > 0
   );
 }
 

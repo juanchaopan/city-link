@@ -443,19 +443,6 @@ export function encodeTileSetToClearedForestRuns(tiles: ReadonlySet<number>): Cl
   return runs;
 }
 
-/** 从格集合中移除设施占地覆盖的全部格索引。 */
-export function deleteFacilityFootprintFromSet(
-  obj: Pick<SyncFacilityObject, 'anchorX' | 'anchorY' | 'width' | 'depth'>,
-  target: Set<number>,
-): void {
-  for (let dy = 0; dy < obj.depth; dy++) {
-    const row = (obj.anchorY + dy) * MAP_GRID_SIZE;
-    for (let dx = 0; dx < obj.width; dx++) {
-      target.delete(row + obj.anchorX + dx);
-    }
-  }
-}
-
 /** 将已被既有道路或设施覆盖的原生森林格并入已清森林集合（用于拆除旧路段/旧设施时保留已清状态）。 */
 export function markRemovedRoadForestCleared(
   road: SyncRoadSegment,

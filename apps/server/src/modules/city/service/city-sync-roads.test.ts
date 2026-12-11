@@ -743,4 +743,162 @@ describe('city.sync 道路按需地形缓存与防作弊端到端验证（#30）
     });
     expect(resRebuild.adjustDelta).toBe(0);
   });
+
+  it('终审边界修复 #2：仅提交伪装为 kind=build 的 constructionsUpsert 更新既有道路 upgrade 工程时仍按需加载地形并阻止缩短跨线桥工期', async () => {
+    let nowMs = 1_700_000_000_000;
+    const baseServer = createMemoryServer({ now: () => nowMs });
+    const created = await createCityOnServer(baseServer, 'openid-spoof-build-upgrade', '跨线桥城');
+    const db = baseServer.database;
+    const slotDoc = mustPresent(db.slots.get(created.slotId), 'slot');
+    const terrainFileId = mustPresent(slotDoc.terrain_file_id, 'terrain_file_id');
+    db.terrainFiles.set(terrainFileId, buildControlledTerrainBytes());
+    const cityDoc = mustPresent(db.cities.get(created.cityId), 'city');
+    cityDoc.level = 7;
+
+    // 1. 建地面高速 701 (48..52, 50) 与跨过它的两车道 702 (50, 49..51)
+    const hwCost = 5 * BALANCE_CONFIG_V1.money.transportInfra.highwayGround.buildCost;
+    const twoLaneOverpassCost =
+      2 * BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.buildCost +
+      Math.floor((BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.buildCost * 25_000) / 10_000);
+    const buildRoadsCost = hwCost + twoLaneOverpassCost;
+    nowMs += 30_000;
+    const resBuild = await baseServer.call(
+      makeSyncReq(
+        {
+          cityId: created.cityId,
+          sessionId: created.sessionId,
+          batchId: 'b-build-cross',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          moneyDelta: -buildRoadsCost,
+          expenseReported: buildRoadsCost,
+          changes: emptyChanges({
+            roadsUpsert: [
+              {
+                id: 701,
+                grade: 'highway',
+                elevated: false,
+                tiles: [
+                  tileIndexOf(48, 50),
+                  tileIndexOf(49, 50),
+                  tileIndexOf(50, 50),
+                  tileIndexOf(51, 50),
+                  tileIndexOf(52, 50),
+                ],
+                length: 5,
+              },
+              {
+                id: 702,
+                grade: 'two_lane',
+                elevated: false,
+                tiles: [tileIndexOf(50, 49), tileIndexOf(50, 50), tileIndexOf(50, 51)],
+                length: 3,
+              },
+            ],
+          }),
+        },
+      ),
+      'openid-spoof-build-upgrade',
+    );
+    expect(resBuild.ok).toBe(true);
+
+    // 2. 发起两车道 702 升四车道工程 7101（跨线桥权威工期 22s，差价 33_000）
+    const upgradeStartedAt = nowMs;
+    const upgradeDelta = 33_000;
+    const resStartUpgrade = await baseServer.call(
+      makeSyncReq(
+        {
+          cityId: created.cityId,
+          sessionId: created.sessionId,
+          batchId: 'b-start-upgrade',
+          syncSeq: 1,
+          clientSentAt: nowMs,
+        },
+        {
+          moneyDelta: -upgradeDelta,
+          expenseReported: upgradeDelta,
+          changes: emptyChanges({
+            constructionsUpsert: [
+              {
+                id: 7101,
+                objectId: 702,
+                kind: 'upgrade',
+                fromLevel: 1,
+                toLevel: 2,
+                paid: upgradeDelta,
+                startedAt: upgradeStartedAt,
+                finishAt: upgradeStartedAt + 22_000,
+                undoUntil: upgradeStartedAt + 10_000,
+              },
+            ],
+          }),
+        },
+      ),
+      'openid-spoof-build-upgrade',
+    );
+    expect(resStartUpgrade.ok).toBe(true);
+
+    // 3. 全新空缓存 app 实例仅收到伪装为 kind='build' 的 constructionsUpsert，企图跳过地形加载并缩短工期到 18s
+    nowMs += 5_000;
+    const terrainStorage = createMemoryTerrainStorage(db);
+    const getTerrainSpy = vi.spyOn(terrainStorage, 'getTerrainFile');
+    const app = createGameApp({
+      now: () => nowMs,
+      generateId: createMemoryIdGenerator('sp'),
+      hashOpenid: memoryHashOpenid,
+      moderator: createMemoryContentModerator(),
+      identityRepository: createMemoryIdentityRepository(db),
+      terrainStorage,
+      verifiedStorage: createMemoryVerifiedStorage(db),
+      worldRepository: createMemoryWorldRepository(db),
+      cityRepository: createMemoryCityRepository(db),
+      tradeRepository: createMemoryTradeRepository(db),
+      jobRepository: createMemoryJobQueueRepository(db),
+      switchRepository: createMemoryOpsSwitchRepository(db),
+      conflictRetryDelayMs: 1,
+    });
+    const player = mustPresent(db.players.get(created.playerId), 'player');
+
+    const resSpoof = await app.city.syncCity({
+      player,
+      request: makeSyncReq(
+        {
+          cityId: created.cityId,
+          sessionId: created.sessionId,
+          batchId: 'b-spoof-build-kind',
+          syncSeq: 2,
+          clientSentAt: nowMs,
+        },
+        {
+          changes: emptyChanges({
+            constructionsUpsert: [
+              {
+                id: 7101,
+                objectId: 702,
+                kind: 'build',
+                fromLevel: 0,
+                toLevel: 1,
+                paid: upgradeDelta,
+                startedAt: upgradeStartedAt,
+                finishAt: upgradeStartedAt + 18_000,
+                undoUntil: upgradeStartedAt + 10_000,
+              },
+            ],
+          }),
+        },
+      ),
+    });
+    expect(resSpoof.syncSeq).toBe(3);
+    expect(getTerrainSpy).toHaveBeenCalledTimes(1);
+
+    const updatedFile = mustPresent(db.cities.get(created.cityId)?.verified_file, 'verified_file');
+    const verifiedAfter = decodeVerifiedState(
+      mustPresent(await baseServer.downloadCloudFile(updatedFile), 'verified bytes'),
+    );
+    expect(verifiedAfter.constructions.find((c) => c.id === 7101)?.finishAt).toBe(
+      upgradeStartedAt + 22_000,
+    );
+  });
 });
