@@ -363,6 +363,9 @@ function changesNeedTerrain(changes: SyncChanges): boolean {
   if (changes.roadsUpsert.length > 0 || changes.clearedForestTiles > 0) {
     return true;
   }
+  if (changes.constructionsUpsert.some((c) => c.kind === 'upgrade')) {
+    return true;
+  }
   return changes.objectsUpsert.some(
     (obj) =>
       obj.kind === 'transport_facility' &&
@@ -434,6 +437,8 @@ async function computeBaselineRebuildBatch(
     serverNow,
     existingPorts: prevVerified.ports,
     existingSaleCaps: prevVerified.saleCaps,
+    existingClearedForestRuns: prevVerified.clearedForestRuns,
+    existingPaidForestCredit: prevVerified.paidForestCredit,
     adSpeedups,
     terrain,
   });

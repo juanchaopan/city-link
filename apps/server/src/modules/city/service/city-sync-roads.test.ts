@@ -450,4 +450,104 @@ describe('city.sync 道路按需地形缓存与防作弊端到端验证（#30）
       warnSpy.mockRestore();
     }
   });
+
+  it('终审修复 #4：仅提交纯 constructionsUpsert(kind=upgrade) 且无 roadsUpsert 时仍按需加载地形并核对坡地升级差价', async () => {
+    let nowMs = 1_700_000_000_000;
+    const baseServer = createMemoryServer({ now: () => nowMs });
+    const created = await createCityOnServer(baseServer, 'openid-pure-upgrade', '坡路升级城');
+    const db = baseServer.database;
+    const slotDoc = mustPresent(db.slots.get(created.slotId), 'slot');
+    const terrainFileId = mustPresent(slotDoc.terrain_file_id, 'terrain_file_id');
+    db.terrainFiles.set(terrainFileId, buildControlledTerrainBytes());
+    const cityDoc = mustPresent(db.cities.get(created.cityId), 'city');
+    cityDoc.level = 4;
+
+    // 1. 先通过 baseServer 建成 3 格坡路 (10,10)-(11,10)-(12,10)（2 平地 + 1 坡地 = 14_000）
+    nowMs += 30_000;
+    const buildRes = await baseServer.call(
+      makeSyncReq(
+        {
+          cityId: created.cityId,
+          sessionId: created.sessionId,
+          batchId: 'b-build-slope',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          moneyDelta: -14_000,
+          expenseReported: 14_000,
+          changes: emptyChanges({
+            roadsUpsert: [
+              {
+                id: 10,
+                grade: 'two_lane',
+                elevated: false,
+                tiles: [tileIndexOf(10, 10), tileIndexOf(11, 10), tileIndexOf(12, 10)],
+                length: 3,
+              },
+            ],
+          }),
+        },
+      ),
+      'openid-pure-upgrade',
+    );
+    expect(buildRes.ok).toBe(true);
+
+    // 2. 用全新 app 实例（空 LRU 缓存）发送仅含 constructionsUpsert(kind='upgrade') 且 roadsUpsert=[] 的同步
+    const terrainStorage = createMemoryTerrainStorage(db);
+    const getTerrainSpy = vi.spyOn(terrainStorage, 'getTerrainFile');
+    const app = createGameApp({
+      now: () => nowMs,
+      generateId: createMemoryIdGenerator('up'),
+      hashOpenid: memoryHashOpenid,
+      moderator: createMemoryContentModerator(),
+      identityRepository: createMemoryIdentityRepository(db),
+      terrainStorage,
+      verifiedStorage: createMemoryVerifiedStorage(db),
+      worldRepository: createMemoryWorldRepository(db),
+      cityRepository: createMemoryCityRepository(db),
+      tradeRepository: createMemoryTradeRepository(db),
+      jobRepository: createMemoryJobQueueRepository(db),
+      switchRepository: createMemoryOpsSwitchRepository(db),
+      conflictRetryDelayMs: 1,
+    });
+    const player = mustPresent(db.players.get(created.playerId), 'player');
+
+    // 坡路升四车道真实差价：2*(10_000-4_000) + (15_000-6_000) = 21_000；客户端谎报平地差价 18_000（欠报 3_000）
+    const flatUpgradeDelta = 3 * (10_000 - 4_000);
+    const syncUpgrade = await app.city.syncCity({
+      player,
+      request: makeSyncReq(
+        {
+          cityId: created.cityId,
+          sessionId: created.sessionId,
+          batchId: 'b-pure-upgrade',
+          syncSeq: 1,
+          clientSentAt: nowMs,
+        },
+        {
+          moneyDelta: -flatUpgradeDelta,
+          expenseReported: flatUpgradeDelta,
+          changes: emptyChanges({
+            constructionsUpsert: [
+              {
+                id: 200,
+                objectId: 10,
+                kind: 'upgrade',
+                fromLevel: 1,
+                toLevel: 2,
+                paid: flatUpgradeDelta,
+                startedAt: nowMs,
+                finishAt: nowMs + 18_000,
+                undoUntil: nowMs + 10_000,
+              },
+            ],
+          }),
+        },
+      ),
+    });
+
+    expect(getTerrainSpy).toHaveBeenCalledTimes(1);
+    expect(syncUpgrade.adjustDelta).toBe(-3_000);
+  });
 });

@@ -6,6 +6,7 @@
  */
 
 import type { RoadGrade, SyncFacilityObject, SyncRoadSegment } from '@city-link/protocol';
+import type { ClearedForestRun } from './codec-sections';
 import type { BalanceConfig } from './config/types';
 import {
   classifyRoadPath,
@@ -25,6 +26,7 @@ import type { SimTerrainView } from './terrain-view';
 
 const MAP_GRID_SIZE = 256;
 const MAP_TILE_COUNT = MAP_GRID_SIZE * MAP_GRID_SIZE;
+const MAX_CLEARED_FOREST_RUN_LEN = 65_535;
 const DIR_IDX_BY_DELTA = [0, 1, 2, 3, -1, 4, 5, 6, 7] as const;
 
 interface TileLayerCounts {
@@ -407,12 +409,92 @@ export function verifySingleRoadUpsert(params: {
   return { accepted: true, road: verifiedRoad, costFloor: tilesCost + extraCost };
 }
 
-/** 收集批处理前已核路网与设施覆盖的格集合（这些格上的森林在历史批次已清除）。 */
+/** 将升序游程编码的已核清森林格展开至目标格集合。 */
+export function addClearedForestRunsToSet(
+  runs: readonly ClearedForestRun[],
+  target: Set<number>,
+): void {
+  for (const run of runs) {
+    const end = Math.min(MAP_TILE_COUNT, run.start + run.count);
+    for (let tile = Math.max(0, run.start); tile < end; tile++) {
+      target.add(tile);
+    }
+  }
+}
+
+/** 将已核清森林格集合压缩为规范的升序非重叠 RLE（相邻游程自动合并，每段长度不超过 u16 上限）。 */
+export function encodeTileSetToClearedForestRuns(tiles: ReadonlySet<number>): ClearedForestRun[] {
+  if (tiles.size === 0) return [];
+  const sorted = Array.from(tiles).sort((a, b) => a - b);
+  const runs: ClearedForestRun[] = [];
+  let start = sorted[0] ?? 0;
+  let count = 1;
+  for (let i = 1; i < sorted.length; i++) {
+    const tile = sorted[i] ?? 0;
+    if (tile === start + count && count < MAX_CLEARED_FOREST_RUN_LEN) {
+      count += 1;
+    } else {
+      runs.push({ start, count });
+      start = tile;
+      count = 1;
+    }
+  }
+  runs.push({ start, count });
+  return runs;
+}
+
+/** 从格集合中移除设施占地覆盖的全部格索引。 */
+export function deleteFacilityFootprintFromSet(
+  obj: Pick<SyncFacilityObject, 'anchorX' | 'anchorY' | 'width' | 'depth'>,
+  target: Set<number>,
+): void {
+  for (let dy = 0; dy < obj.depth; dy++) {
+    const row = (obj.anchorY + dy) * MAP_GRID_SIZE;
+    for (let dx = 0; dx < obj.width; dx++) {
+      target.delete(row + obj.anchorX + dx);
+    }
+  }
+}
+
+/** 将已被既有道路或设施覆盖的原生森林格并入已清森林集合（用于拆除旧路段/旧设施时保留已清状态）。 */
+export function markRemovedRoadForestCleared(
+  road: SyncRoadSegment,
+  terrain: SimTerrainView | undefined,
+  clearedForestSet: Set<number>,
+): void {
+  if (!terrain) return;
+  for (const tile of road.tiles) {
+    if (isTerrainSurfaceForest(terrain.surface[tile] ?? 0)) {
+      clearedForestSet.add(tile);
+    }
+  }
+}
+
+/** 将已被拆除旧设施覆盖的原生森林格并入已清森林集合。 */
+export function markRemovedFacilityForestCleared(
+  obj: SyncFacilityObject,
+  terrain: SimTerrainView | undefined,
+  clearedForestSet: Set<number>,
+): void {
+  if (!terrain) return;
+  for (let dy = 0; dy < obj.depth; dy++) {
+    const row = (obj.anchorY + dy) * terrain.size;
+    for (let dx = 0; dx < obj.width; dx++) {
+      const tile = row + obj.anchorX + dx;
+      if (isTerrainSurfaceForest(terrain.surface[tile] ?? 0)) {
+        clearedForestSet.add(tile);
+      }
+    }
+  }
+}
+
+/** 收集批处理前已核路网、设施与历史已清森林覆盖的格集合（这些格上的森林在历史批次已清除）。 */
 export function collectPreExistingCoveredTiles(
   roads: Iterable<SyncRoadSegment>,
   objects: Iterable<SyncFacilityObject>,
+  clearedForestTiles?: ReadonlySet<number>,
 ): Set<number> {
-  const covered = new Set<number>();
+  const covered = new Set<number>(clearedForestTiles);
   for (const road of roads) {
     for (const tile of road.tiles) {
       covered.add(tile);
