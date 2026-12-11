@@ -65,6 +65,7 @@ import {
   markRemovedFacilityForestCleared,
   markRemovedRoadForestCleared,
   MutableRoadOccupancy,
+  recordCancelledBuildRoadTileCredits,
   recordRemovedRoadTileCredits,
   verifySingleRoadUpsert,
 } from './sync-road-verify';
@@ -439,6 +440,7 @@ interface InfraApplyParams {
   preExistingCovered: ReadonlySet<number> | undefined;
   clearedForestSet: Set<number>;
   requiredForestOut: Set<number> | undefined;
+  initialRemovedRoadCredits: Map<number, RemovedRoadTileSpec>;
   config: BalanceConfig;
 }
 
@@ -652,7 +654,7 @@ function applyRoadChanges(
   clips: ClipCollector,
 ): { roadCostFloor: number; occupancy: MutableRoadOccupancy | undefined } {
   const { roadsMap, constructionsMap, changes, terrain, config } = params;
-  const removedCredits = new Map<number, RemovedRoadTileSpec>();
+  const removedCredits = new Map<number, RemovedRoadTileSpec>(params.initialRemovedRoadCredits);
   for (const id of changes.roadsRemove) {
     const removed = roadsMap.get(id);
     if (removed) {
@@ -758,6 +760,7 @@ interface ConstructionsCancelContext {
   terrain: SimTerrainView | undefined;
   clearedForestSet: Set<number>;
   paidForestCredit: { value: number };
+  cancelledRoadCredits: Map<number, RemovedRoadTileSpec>;
   config: BalanceConfig;
 }
 
@@ -952,12 +955,13 @@ function cancelRoadBuildConstruction(
   refund: number,
 ): number {
   ctx.roadsMap.delete(prev.objectId);
-  const perTile = ctx.config.money.clearForestPerTile;
-  if (refund <= 0 || perTile <= 0) {
-    return refund;
-  }
   const roadOnlyCostFloor = computeRoadOnlyCostFloor(road, ctx.roadsMap, ctx.terrain, ctx.config);
-  if (refund <= roadOnlyCostFloor) {
+  const unrefundedPriorCredit = Math.max(0, roadOnlyCostFloor - prev.paid);
+  if (unrefundedPriorCredit > 0) {
+    recordCancelledBuildRoadTileCredits(road, unrefundedPriorCredit, ctx.cancelledRoadCredits);
+  }
+  const perTile = ctx.config.money.clearForestPerTile;
+  if (refund <= roadOnlyCostFloor || perTile <= 0) {
     return refund;
   }
   const maxRollback = ceilDiv(refund - roadOnlyCostFloor, perTile);
@@ -2246,6 +2250,7 @@ function initEntityMapsAndCancel(
   validCancelRefund: number;
   clearedForestSet: Set<number>;
   paidForestCredit: { value: number };
+  cancelledRoadCredits: Map<number, RemovedRoadTileSpec>;
 } {
   const { baseState, changes } = params;
   const objectsMap = indexById(baseState.objects);
@@ -2255,6 +2260,7 @@ function initEntityMapsAndCancel(
   const clearedForestSet = new Set<number>();
   addClearedForestRunsToSet(baseState.clearedForestRuns, clearedForestSet);
   const paidForestCredit = { value: Math.max(0, baseState.paidForestCredit) };
+  const cancelledRoadCredits = new Map<number, RemovedRoadTileSpec>();
   const cancelledIdSet = new Set<number>([
     ...changes.constructionsCancel.cancelledIds,
     ...changes.constructionsCancel.clientCancelledBorderConstructionIds,
@@ -2272,6 +2278,7 @@ function initEntityMapsAndCancel(
       terrain: params.terrain,
       clearedForestSet,
       paidForestCredit,
+      cancelledRoadCredits,
       config: params.config,
     },
     clips,
@@ -2286,6 +2293,7 @@ function initEntityMapsAndCancel(
     validCancelRefund,
     clearedForestSet,
     paidForestCredit,
+    cancelledRoadCredits,
   };
 }
 
@@ -2327,6 +2335,7 @@ function applyInfraAndFacilities(
       constructionsMap,
       cityLevel: params.levelIdx + 1,
       adSpeedups,
+      initialRemovedRoadCredits: init.cancelledRoadCredits,
     },
     clips,
   );
@@ -2390,17 +2399,19 @@ function reconcileForestClearing(
   nextPaidForestCredit: number;
 } {
   const uncoveredCount = core.uncoveredForestTiles?.size ?? 0;
-  const creditUsed = params.isBaselineRebuild
-    ? 0
-    : Math.min(core.paidForestCredit.value, uncoveredCount);
-  const requiredForestTiles = uncoveredCount - creditUsed;
+  const prevPaidForestCredit = params.isBaselineRebuild ? 0 : core.paidForestCredit.value;
+  const requiredForestTiles = Math.max(0, uncoveredCount - prevPaidForestCredit);
   const effectiveClearedForestTiles = computeEffectiveClearedForestTiles(
     params.changes.clearedForestTiles,
     requiredForestTiles,
     params.terrain,
   );
-  const roadPaidForestTiles = Math.min(core.roadUncoveredForestCount, requiredForestTiles);
-  const extraPaidForestTiles = Math.max(0, effectiveClearedForestTiles - requiredForestTiles);
+  const paidForUncovered = Math.min(effectiveClearedForestTiles, uncoveredCount);
+  const creditUsed = params.isBaselineRebuild
+    ? 0
+    : Math.min(prevPaidForestCredit, uncoveredCount - paidForUncovered);
+  const roadPaidForestTiles = Math.min(core.roadUncoveredForestCount, paidForUncovered);
+  const extraPaidForestTiles = Math.max(0, effectiveClearedForestTiles - uncoveredCount);
   if (core.uncoveredForestTiles) {
     for (const tile of core.uncoveredForestTiles) {
       core.clearedForestSet.add(tile);

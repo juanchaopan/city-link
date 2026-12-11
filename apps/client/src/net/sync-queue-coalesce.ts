@@ -1,0 +1,526 @@
+import type {
+  BaselineRebuild,
+  ImmediateOp,
+  SaveHeader,
+  SyncChanges,
+  SyncConstruction,
+  TaxByClass,
+} from '@city-link/protocol';
+
+const DEFAULT_CLEAR_FOREST_PER_TILE = 1_500;
+
+/** 供离线队列取消合并逻辑消费的最小待发批次结构（避免与 `sync-queue.ts` 形成循环依赖）。 */
+export interface CoalesceableQueuedBatch {
+  readonly batchId: string;
+  readonly partCount: number;
+  readonly moneyDelta: number;
+  readonly taxReportedByClass: TaxByClass;
+  readonly expenseReported: number;
+  readonly xpDelta: number;
+  readonly changes: SyncChanges;
+  readonly saveHeader?: SaveHeader;
+  readonly baselineRebuild?: BaselineRebuild;
+  readonly immediateOps?: ImmediateOp[];
+}
+
+/** 供离线队列取消合并逻辑消费的最小入队草稿结构。 */
+export interface CoalesceableBatchDraft {
+  readonly moneyDelta: number;
+  readonly taxReportedByClass: TaxByClass;
+  readonly expenseReported: number;
+  readonly xpDelta: number;
+  readonly changes: SyncChanges;
+  readonly baselineRebuild?: BaselineRebuild;
+  readonly immediateOps?: ImmediateOp[];
+}
+
+export interface CoalesceCancelInput<
+  TBatch extends CoalesceableQueuedBatch,
+  TDraft extends CoalesceableBatchDraft,
+> {
+  readonly queue: readonly TBatch[];
+  readonly inFlightBatchId: string | null;
+  readonly draft: TDraft;
+  readonly clearForestPerTile?: number;
+  readonly estimateChangesBuildCost?: (changes: SyncChanges) => number;
+}
+
+export interface CoalesceCancelResult<
+  TBatch extends CoalesceableQueuedBatch,
+  TDraft extends CoalesceableBatchDraft,
+> {
+  readonly coalesced: boolean;
+  readonly nextQueue: TBatch[];
+  readonly remainingDraft: TDraft | null;
+}
+
+function isZeroTax(tax: TaxByClass): boolean {
+  return (
+    tax.residential === 0 && tax.commercial === 0 && tax.industrial === 0 && tax.agricultural === 0
+  );
+}
+
+const ALL_CHANGE_ARRAY_KEYS = [
+  'zonePatches',
+  'buildingsUpsert',
+  'buildingsRemove',
+  'roadsUpsert',
+  'roadsRemove',
+  'railsUpsert',
+  'railsRemove',
+  'objectsUpsert',
+  'objectsRemove',
+  'constructionsUpsert',
+] as const;
+
+const COMPLETION_FORBIDDEN_ARRAY_KEYS = [
+  'zonePatches',
+  'constructionsUpsert',
+  'roadsRemove',
+  'objectsRemove',
+  'buildingsRemove',
+  'railsUpsert',
+  'railsRemove',
+] as const;
+
+function hasAnyCancelIds(changes: SyncChanges): boolean {
+  const cancel = changes.constructionsCancel;
+  return cancel.cancelledIds.length > 0 || cancel.clientCancelledBorderConstructionIds.length > 0;
+}
+
+function hasAnyArrayItems(
+  changes: SyncChanges,
+  keys: readonly (typeof ALL_CHANGE_ARRAY_KEYS)[number][],
+): boolean {
+  return keys.some((key) => changes[key].length > 0);
+}
+
+function hasAnyEntityChanges(changes: SyncChanges): boolean {
+  return (
+    changes.clearedForestTiles > 0 ||
+    hasAnyCancelIds(changes) ||
+    hasAnyArrayItems(changes, ALL_CHANGE_ARRAY_KEYS)
+  );
+}
+
+function hasSpecialMetadata(batch: CoalesceableQueuedBatch): boolean {
+  return Boolean(batch.saveHeader ?? batch.baselineRebuild ?? batch.immediateOps?.length);
+}
+
+function isEmptyBatch(batch: CoalesceableQueuedBatch): boolean {
+  return (
+    batch.moneyDelta === 0 &&
+    batch.expenseReported === 0 &&
+    batch.xpDelta === 0 &&
+    isZeroTax(batch.taxReportedByClass) &&
+    !hasSpecialMetadata(batch) &&
+    !hasAnyEntityChanges(batch.changes)
+  );
+}
+
+function isCoalesceableCancelDraft(draft: CoalesceableBatchDraft): boolean {
+  const cancel = draft.changes.constructionsCancel;
+  if (cancel.cancelledIds.length === 0 || cancel.clientCancelledBorderConstructionIds.length > 0) {
+    return false;
+  }
+  if (draft.baselineRebuild || draft.immediateOps?.length) return false;
+  if (draft.xpDelta !== 0 || draft.expenseReported !== 0 || !isZeroTax(draft.taxReportedByClass)) {
+    return false;
+  }
+  return (
+    draft.changes.clearedForestTiles === 0 &&
+    !hasAnyArrayItems(draft.changes, ['constructionsUpsert', 'zonePatches'])
+  );
+}
+
+function isEligibleTargetBatch(
+  batch: CoalesceableQueuedBatch,
+  inFlightBatchId: string | null,
+): boolean {
+  if (batch.batchId === inFlightBatchId || batch.partCount > 1) return false;
+  if (batch.baselineRebuild || batch.immediateOps?.length) return false;
+  return batch.changes.constructionsUpsert.length > 0;
+}
+
+function isPureConstructionBatch(batch: CoalesceableQueuedBatch): boolean {
+  if (batch.xpDelta !== 0 || !isZeroTax(batch.taxReportedByClass) || hasSpecialMetadata(batch)) {
+    return false;
+  }
+  const c = batch.changes;
+  return (
+    !hasAnyCancelIds(c) &&
+    c.zonePatches.length === 0 &&
+    c.railsUpsert.length === 0 &&
+    c.railsRemove.length === 0
+  );
+}
+
+function isPureCompletionRefreshBatch(batch: CoalesceableQueuedBatch): boolean {
+  if (
+    batch.moneyDelta !== 0 ||
+    batch.expenseReported !== 0 ||
+    batch.xpDelta !== 0 ||
+    !isZeroTax(batch.taxReportedByClass) ||
+    hasSpecialMetadata(batch)
+  ) {
+    return false;
+  }
+  return (
+    batch.changes.clearedForestTiles === 0 &&
+    !hasAnyCancelIds(batch.changes) &&
+    !hasAnyArrayItems(batch.changes, COMPLETION_FORBIDDEN_ARRAY_KEYS)
+  );
+}
+
+function collectBatchTouchedEntityIds(batch: CoalesceableQueuedBatch): Set<number> {
+  const ids = new Set<number>();
+  const c = batch.changes;
+  for (const r of c.roadsUpsert) ids.add(r.id);
+  for (const id of c.roadsRemove) ids.add(id);
+  for (const o of c.objectsUpsert) ids.add(o.id);
+  for (const id of c.objectsRemove) ids.add(id);
+  for (const b of c.buildingsUpsert) ids.add(b.id);
+  for (const id of c.buildingsRemove) ids.add(id);
+  for (const item of c.constructionsUpsert) ids.add(item.objectId);
+  return ids;
+}
+
+function batchReferencesAnyId(batch: CoalesceableQueuedBatch, ids: ReadonlySet<number>): boolean {
+  const c = batch.changes;
+  return (
+    c.roadsUpsert.some((r) => ids.has(r.id)) ||
+    c.roadsRemove.some((id) => ids.has(id)) ||
+    c.objectsUpsert.some((o) => ids.has(o.id)) ||
+    c.objectsRemove.some((id) => ids.has(id)) ||
+    c.buildingsUpsert.some((b) => ids.has(b.id)) ||
+    c.buildingsRemove.some((id) => ids.has(id)) ||
+    c.constructionsUpsert.some((item) => ids.has(item.objectId))
+  );
+}
+
+function canSafelyPruneAfterTarget(
+  queue: readonly CoalesceableQueuedBatch[],
+  targetIdx: number,
+  touchedIds: ReadonlySet<number>,
+): boolean {
+  for (let j = targetIdx + 1; j < queue.length; j += 1) {
+    const later = queue[j];
+    if (!later) continue;
+    if (!batchReferencesAnyId(later, touchedIds)) continue;
+    if (!isPureCompletionRefreshBatch(later)) return false;
+  }
+  return true;
+}
+
+function stripObjectsFromCompletionBatches<TBatch extends CoalesceableQueuedBatch>(
+  queue: TBatch[],
+  startIdx: number,
+  removedObjectIds: ReadonlySet<number>,
+): TBatch[] {
+  if (removedObjectIds.size === 0) return queue;
+  const out: TBatch[] = [];
+  for (let i = 0; i < queue.length; i += 1) {
+    const batch = queue[i];
+    if (!batch) continue;
+    if (i < startIdx || !isPureCompletionRefreshBatch(batch)) {
+      out.push(batch);
+      continue;
+    }
+    const nextChanges: SyncChanges = {
+      ...batch.changes,
+      roadsUpsert: batch.changes.roadsUpsert.filter((r) => !removedObjectIds.has(r.id)),
+      objectsUpsert: batch.changes.objectsUpsert.filter((o) => !removedObjectIds.has(o.id)),
+      buildingsUpsert: batch.changes.buildingsUpsert.filter((b) => !removedObjectIds.has(b.id)),
+    };
+    const nextBatch: TBatch = { ...batch, changes: nextChanges };
+    if (!isEmptyBatch(nextBatch)) {
+      out.push(nextBatch);
+    }
+  }
+  return out;
+}
+
+function createEmptyChangesShell(): SyncChanges {
+  return {
+    zonePatches: [],
+    buildingsUpsert: [],
+    buildingsRemove: [],
+    roadsUpsert: [],
+    roadsRemove: [],
+    railsUpsert: [],
+    railsRemove: [],
+    objectsUpsert: [],
+    objectsRemove: [],
+    constructionsUpsert: [],
+    constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
+    clearedForestTiles: 0,
+    opLogCount: 0,
+    opLogDigest: '',
+  };
+}
+
+function isClearForestOrder(c: SyncConstruction): boolean {
+  return c.kind === 'build' && c.fromLevel === 0 && c.toLevel === 0;
+}
+
+function estimateRemovedObjectCost(
+  target: CoalesceableQueuedBatch,
+  cancelled: readonly SyncConstruction[],
+  estimateBuildCost?: (changes: SyncChanges) => number,
+): number {
+  const buildObjIds = new Set<number>();
+  for (const c of cancelled) {
+    if (c.kind === 'build' && !isClearForestOrder(c)) {
+      buildObjIds.add(c.objectId);
+    }
+  }
+  if (buildObjIds.size === 0) return 0;
+  const removedRoads = target.changes.roadsUpsert.filter((r) => buildObjIds.has(r.id));
+  const removedObjects = target.changes.objectsUpsert.filter((o) => buildObjIds.has(o.id));
+  if (estimateBuildCost) {
+    return Math.max(
+      0,
+      Math.floor(
+        estimateBuildCost({
+          ...createEmptyChangesShell(),
+          roadsUpsert: removedRoads,
+          objectsUpsert: removedObjects,
+        }),
+      ),
+    );
+  }
+  return 0;
+}
+
+function computeNextClearedForestTiles(params: {
+  target: CoalesceableQueuedBatch;
+  cancelled: readonly SyncConstruction[];
+  refund: number;
+  nextExpenseReported: number;
+  hasRemainingWork: boolean;
+  clearForestPerTile: number;
+  estimateBuildCost?: (changes: SyncChanges) => number;
+}): number {
+  const origCleared = params.target.changes.clearedForestTiles;
+  if (origCleared <= 0 || params.clearForestPerTile <= 0) return origCleared;
+  const hasBuildCancel = params.cancelled.some((c) => c.kind === 'build');
+  let nextCleared = origCleared;
+  if (hasBuildCancel) {
+    const objCost = estimateRemovedObjectCost(
+      params.target,
+      params.cancelled,
+      params.estimateBuildCost,
+    );
+    if (params.refund > objCost) {
+      const rolledBack = Math.ceil((params.refund - objCost) / params.clearForestPerTile);
+      nextCleared = Math.max(0, origCleared - rolledBack);
+    }
+  }
+  if (!params.hasRemainingWork) {
+    const affordable = Math.floor(params.nextExpenseReported / params.clearForestPerTile);
+    nextCleared = Math.min(nextCleared, affordable);
+  }
+  return nextCleared;
+}
+
+function restoresAllRemovedAndMutatedEntities(
+  target: CoalesceableQueuedBatch,
+  draft: CoalesceableBatchDraft,
+): boolean {
+  if (target.changes.roadsRemove.length > 0) {
+    const restoredRoadIds = new Set(draft.changes.roadsUpsert.map((r) => r.id));
+    if (!target.changes.roadsRemove.every((id) => restoredRoadIds.has(id))) {
+      return false;
+    }
+  }
+  if (target.changes.buildingsUpsert.length > 0) {
+    const restoredBuildingIds = new Set(draft.changes.buildingsUpsert.map((b) => b.id));
+    if (!target.changes.buildingsUpsert.every((b) => restoredBuildingIds.has(b.id))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function tryFullBatchUndoCoalesce<
+  TBatch extends CoalesceableQueuedBatch,
+  TDraft extends CoalesceableBatchDraft,
+>(params: {
+  queue: readonly TBatch[];
+  targetIdx: number;
+  target: TBatch;
+  draft: TDraft;
+}): CoalesceCancelResult<TBatch, TDraft> | null {
+  const { queue, targetIdx, target, draft } = params;
+  if (!isPureConstructionBatch(target)) return null;
+  if (draft.moneyDelta < 0 || target.moneyDelta + draft.moneyDelta !== 0) return null;
+  if (!restoresAllRemovedAndMutatedEntities(target, draft)) return null;
+
+  const touchedIds = collectBatchTouchedEntityIds(target);
+  if (!canSafelyPruneAfterTarget(queue, targetIdx, touchedIds)) return null;
+
+  const withoutTarget = queue.filter((_, idx) => idx !== targetIdx);
+  const cleaned = stripObjectsFromCompletionBatches(withoutTarget, targetIdx, touchedIds);
+  return { coalesced: true, nextQueue: cleaned, remainingDraft: null };
+}
+
+function shouldStripUpgradeRoadUpsert(
+  target: CoalesceableQueuedBatch,
+  remainingConstructions: readonly SyncConstruction[],
+  objectId: number,
+): boolean {
+  if (target.changes.roadsRemove.length > 0) return false;
+  return !remainingConstructions.some((item) => item.objectId === objectId);
+}
+
+function collectCancelRemovalSets(
+  target: CoalesceableQueuedBatch,
+  cancelled: readonly SyncConstruction[],
+  remainingConstructions: readonly SyncConstruction[],
+): { removedRoadIds: Set<number>; removedFacilityIds: Set<number>; prunedObjectIds: Set<number> } {
+  const removedRoadIds = new Set<number>();
+  const removedFacilityIds = new Set<number>();
+  const prunedObjectIds = new Set<number>();
+  for (const c of cancelled) {
+    prunedObjectIds.add(c.objectId);
+    if (c.kind === 'build' && !isClearForestOrder(c)) {
+      removedRoadIds.add(c.objectId);
+      removedFacilityIds.add(c.objectId);
+    } else if (
+      c.kind === 'upgrade' &&
+      shouldStripUpgradeRoadUpsert(target, remainingConstructions, c.objectId)
+    ) {
+      removedRoadIds.add(c.objectId);
+    }
+  }
+  return { removedRoadIds, removedFacilityIds, prunedObjectIds };
+}
+
+function applyPartialCancelToTarget<TBatch extends CoalesceableQueuedBatch>(params: {
+  target: TBatch;
+  cancelled: readonly SyncConstruction[];
+  cancelledIdSet: ReadonlySet<number>;
+  refund: number;
+  clearForestPerTile: number;
+  estimateBuildCost?: (changes: SyncChanges) => number;
+}): { nextBatch: TBatch; prunedObjectIds: Set<number> } {
+  const { target, cancelled, cancelledIdSet, refund } = params;
+  const remainingConstructions = target.changes.constructionsUpsert.filter(
+    (c) => !cancelledIdSet.has(c.id),
+  );
+  const { removedRoadIds, removedFacilityIds, prunedObjectIds } = collectCancelRemovalSets(
+    target,
+    cancelled,
+    remainingConstructions,
+  );
+  const nextRoadsUpsert = target.changes.roadsUpsert.filter((r) => !removedRoadIds.has(r.id));
+  const nextObjectsUpsert = target.changes.objectsUpsert.filter(
+    (o) => !removedFacilityIds.has(o.id),
+  );
+  const nextExpenseReported = Math.max(0, target.expenseReported - refund);
+  const hasRemainingWork =
+    remainingConstructions.length > 0 ||
+    nextRoadsUpsert.length > 0 ||
+    nextObjectsUpsert.length > 0 ||
+    target.changes.roadsRemove.length > 0 ||
+    target.changes.objectsRemove.length > 0;
+  const nextCleared = computeNextClearedForestTiles({
+    target,
+    cancelled,
+    refund,
+    nextExpenseReported,
+    hasRemainingWork,
+    clearForestPerTile: params.clearForestPerTile,
+    estimateBuildCost: params.estimateBuildCost,
+  });
+  const nextBatch: TBatch = {
+    ...target,
+    moneyDelta: target.moneyDelta + refund,
+    expenseReported: nextExpenseReported,
+    changes: {
+      ...target.changes,
+      roadsUpsert: nextRoadsUpsert,
+      objectsUpsert: nextObjectsUpsert,
+      constructionsUpsert: remainingConstructions,
+      clearedForestTiles: nextCleared,
+    },
+  };
+  return { nextBatch, prunedObjectIds };
+}
+
+function findSingleTargetBatchForCancels<TBatch extends CoalesceableQueuedBatch>(
+  queue: readonly TBatch[],
+  inFlightBatchId: string | null,
+  cancelledIds: readonly number[],
+): { targetIdx: number; target: TBatch; matched: SyncConstruction[] } | null {
+  const cancelSet = new Set<number>(cancelledIds);
+  let foundIdx = -1;
+  let matched: SyncConstruction[] = [];
+
+  for (let i = 0; i < queue.length; i += 1) {
+    const batch = queue[i];
+    if (!batch || !isEligibleTargetBatch(batch, inFlightBatchId)) continue;
+    const hits = batch.changes.constructionsUpsert.filter((c) => cancelSet.has(c.id));
+    if (hits.length === 0) continue;
+    if (foundIdx !== -1) return null;
+    foundIdx = i;
+    matched = hits;
+  }
+  if (foundIdx < 0 || matched.length !== cancelSet.size) return null;
+  const target = queue[foundIdx];
+  return target ? { targetIdx: foundIdx, target, matched } : null;
+}
+
+/**
+ * 尝试将待入队的撤销/取消草稿与未发送离线队列中对应的创建批次合并抵消。
+ *
+ * 严格跳过正在发送中的 `inFlight` 批次与无关操作，确保 120 秒周期同步前及离线场景下的
+ * 10 秒撤销与 D8 按比例取消不把已取消工单延迟发往服务端触发超时拒退。
+ */
+export function coalesceCancelDraftWithQueue<
+  TBatch extends CoalesceableQueuedBatch,
+  TDraft extends CoalesceableBatchDraft,
+>(input: CoalesceCancelInput<TBatch, TDraft>): CoalesceCancelResult<TBatch, TDraft> {
+  const { queue, inFlightBatchId, draft } = input;
+  const passthrough: CoalesceCancelResult<TBatch, TDraft> = {
+    coalesced: false,
+    nextQueue: queue.slice(),
+    remainingDraft: draft,
+  };
+  if (!isCoalesceableCancelDraft(draft)) return passthrough;
+
+  const cancelledIds = draft.changes.constructionsCancel.cancelledIds;
+  const found = findSingleTargetBatchForCancels(queue, inFlightBatchId, cancelledIds);
+  if (!found) return passthrough;
+
+  const { targetIdx, target, matched } = found;
+  if (matched.length === target.changes.constructionsUpsert.length) {
+    const fullUndo = tryFullBatchUndoCoalesce({ queue, targetIdx, target, draft });
+    if (fullUndo) return fullUndo;
+  }
+
+  const cancelledObjIds = new Set<number>(matched.map((c) => c.objectId));
+  if (!canSafelyPruneAfterTarget(queue, targetIdx, cancelledObjIds)) {
+    return passthrough;
+  }
+
+  const { nextBatch, prunedObjectIds } = applyPartialCancelToTarget({
+    target,
+    cancelled: matched,
+    cancelledIdSet: new Set<number>(cancelledIds),
+    refund: draft.moneyDelta,
+    clearForestPerTile: input.clearForestPerTile ?? DEFAULT_CLEAR_FOREST_PER_TILE,
+    estimateBuildCost: input.estimateChangesBuildCost,
+  });
+
+  const updatedQueue = queue.slice();
+  if (isEmptyBatch(nextBatch)) {
+    updatedQueue.splice(targetIdx, 1);
+    const cleaned = stripObjectsFromCompletionBatches(updatedQueue, targetIdx, prunedObjectIds);
+    return { coalesced: true, nextQueue: cleaned, remainingDraft: null };
+  }
+
+  updatedQueue[targetIdx] = nextBatch;
+  const cleaned = stripObjectsFromCompletionBatches(updatedQueue, targetIdx + 1, prunedObjectIds);
+  return { coalesced: true, nextQueue: cleaned, remainingDraft: null };
+}

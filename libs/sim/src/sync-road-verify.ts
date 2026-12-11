@@ -40,6 +40,8 @@ interface TileLayerCounts {
 export interface RemovedRoadTileSpec {
   readonly grade: RoadGrade;
   readonly elevated: boolean;
+  /** 可选共享抵扣预算上限（用于取消含历史旧格抵扣的 build 道路纵深防御，确保总抵扣不超过未退还旧格价值）。 */
+  readonly creditBudget?: { value: number };
 }
 
 function dirIndexBetween(fromTile: number, toTile: number): number {
@@ -170,7 +172,7 @@ export function recordRemovedRoadTileCredits(
   for (const tile of seg.tiles) {
     const key = roadLayerTileKey(seg.grade, tile);
     const existing = credits.get(key);
-    if (!existing) {
+    if (!existing || existing.creditBudget !== undefined) {
       credits.set(key, { grade: seg.grade, elevated: seg.elevated });
       continue;
     }
@@ -179,6 +181,34 @@ export function recordRemovedRoadTileCredits(
       credits.set(key, { grade: seg.grade, elevated: seg.elevated });
     }
   }
+}
+
+/** 记录取消带历史旧格抵扣的 build 道路时未退还的旧格价值预算，供同批恢复原路段抵扣。 */
+export function recordCancelledBuildRoadTileCredits(
+  seg: SyncRoadSegment,
+  priorCreditAmount: number,
+  credits: Map<number, RemovedRoadTileSpec>,
+): void {
+  if (priorCreditAmount <= 0 || seg.tiles.length === 0) return;
+  const budget = { value: priorCreditAmount };
+  for (const tile of seg.tiles) {
+    const key = roadLayerTileKey(seg.grade, tile);
+    if (!credits.has(key)) {
+      credits.set(key, { grade: seg.grade, elevated: seg.elevated, creditBudget: budget });
+    }
+  }
+}
+
+function applyTileCreditBudget(
+  nextUnitCost: number,
+  rawOldUnitCost: number,
+  credit: RemovedRoadTileSpec,
+): number {
+  const effectiveOld = Math.min(nextUnitCost, rawOldUnitCost);
+  if (!credit.creditBudget) return effectiveOld;
+  const applied = Math.min(effectiveOld, Math.max(0, credit.creditBudget.value));
+  credit.creditBudget.value -= applied;
+  return applied;
 }
 
 /** 校验道路等级是否满足当前城市解锁等级；已有路段保持同级不变时放行。 */
@@ -227,7 +257,11 @@ function computeFlatRoadDeltaCost(
   for (const tile of road.tiles) {
     const credit = consumeRemovedTileCredit(road.grade, tile, removedCredits);
     const oldUnit = credit
-      ? computeRoadTileUnitCost(credit.grade, credit.elevated, 'flat', config)
+      ? applyTileCreditBudget(
+          nextUnit,
+          computeRoadTileUnitCost(credit.grade, credit.elevated, 'flat', config),
+          credit,
+        )
       : 0;
     sum += Math.max(0, nextUnit - oldUnit);
   }
@@ -297,7 +331,11 @@ function computeTerrainTilesDeltaCost(params: {
       ? consumeRemovedTileCredit(roadGrade, ct.tileIndex, removedCredits)
       : undefined;
     if (credit) {
-      const oldUnitCost = computeImmutableOldUnitCost(ct, credit, terrain, config);
+      const oldUnitCost = applyTileCreditBudget(
+        ct.unitCost,
+        computeImmutableOldUnitCost(ct, credit, terrain, config),
+        credit,
+      );
       sum += Math.max(0, ct.unitCost - oldUnitCost);
       continue;
     }

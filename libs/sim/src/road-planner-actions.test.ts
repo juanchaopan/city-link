@@ -610,4 +610,219 @@ describe('road-planner & road-actions', () => {
       expect(state.intersectionOverrides.get(jTile)).toBe('roundabout');
     }
   });
+
+  it('修复 #2A：两车道 + 四车道混合升级延伸干净拆分子段且撤销完整恢复', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const stateA = createCitySimState({ level: 4, money: 500_000 });
+    const baseA = commitRoadPlan(
+      stateA,
+      terrain,
+      previewRoadPlan(stateA, terrain, {
+        grade: 'two_lane',
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 13, y: 10 },
+        ],
+      }),
+      1_000,
+    );
+    expect(baseA.ok).toBe(true);
+    if (!baseA.ok) return;
+    const baseAId = baseA.createdRoadIds[0] ?? 0;
+    scheduler.tick(stateA, 15_000);
+    const moneyBeforeA = stateA.money;
+
+    const mixedUpPreview = previewRoadPlan(stateA, terrain, {
+      grade: 'four_lane',
+      waypoints: [
+        { x: 12, y: 10 },
+        { x: 15, y: 10 },
+      ],
+    });
+    expect(mixedUpPreview.totalCost).toBe(32_000);
+    const commitA = commitRoadPlan(stateA, terrain, mixedUpPreview, 20_000);
+    expect(commitA.ok).toBe(true);
+    if (!commitA.ok) return;
+
+    expect(commitA.syncDelta.roadsRemove).toEqual([baseAId]);
+    expect(commitA.syncDelta.constructionsUpsert).toHaveLength(2);
+    const upOrder = commitA.syncDelta.constructionsUpsert.find((c) => c.kind === 'upgrade');
+    const buildOrder = commitA.syncDelta.constructionsUpsert.find((c) => c.kind === 'build');
+    expect(upOrder).toMatchObject({ fromLevel: 1, toLevel: 2, paid: 12_000 });
+    expect(buildOrder).toMatchObject({ fromLevel: 0, toLevel: 2, paid: 20_000 });
+    expect(getRoadSegment(stateA, upOrder?.objectId ?? 0)).toMatchObject({
+      grade: 'two_lane',
+      status: 'upgrading',
+      tiles: [tileIndexOf(12, 10), tileIndexOf(13, 10)],
+    });
+    expect(getRoadSegment(stateA, buildOrder?.objectId ?? 0)).toMatchObject({
+      grade: 'four_lane',
+      status: 'constructing',
+      tiles: [tileIndexOf(14, 10), tileIndexOf(15, 10)],
+    });
+    expect(undoLastAction(stateA, commitA.undoRecord, 22_000).ok).toBe(true);
+    expect(stateA.money).toBe(moneyBeforeA);
+    expect(listRoadSegments(stateA)).toHaveLength(1);
+    expect(getRoadSegment(stateA, baseAId)?.tiles).toEqual([
+      tileIndexOf(10, 10),
+      tileIndexOf(11, 10),
+      tileIndexOf(12, 10),
+      tileIndexOf(13, 10),
+    ]);
+  });
+
+  it('修复 #2B：同级续画覆盖保留原旧段不动仅建新格', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+
+    const stateB = createCitySimState({ level: 4, money: 500_000 });
+    const baseB = commitRoadPlan(
+      stateB,
+      terrain,
+      previewRoadPlan(stateB, terrain, {
+        grade: 'two_lane',
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 13, y: 10 },
+        ],
+      }),
+      1_000,
+    );
+    expect(baseB.ok).toBe(true);
+    if (!baseB.ok) return;
+    const baseBId = baseB.createdRoadIds[0] ?? 0;
+    scheduler.tick(stateB, 15_000);
+
+    const sameExtPreview = previewRoadPlan(stateB, terrain, {
+      grade: 'two_lane',
+      waypoints: [
+        { x: 12, y: 10 },
+        { x: 15, y: 10 },
+      ],
+    });
+    expect(sameExtPreview.totalCost).toBe(8_000);
+    const commitB = commitRoadPlan(stateB, terrain, sameExtPreview, 20_000);
+    expect(commitB.ok).toBe(true);
+    if (!commitB.ok) return;
+    expect(commitB.syncDelta.roadsRemove).toEqual([]);
+    expect(commitB.syncDelta.constructionsUpsert).toHaveLength(1);
+    expect(commitB.syncDelta.constructionsUpsert[0]).toMatchObject({ kind: 'build', paid: 8_000 });
+    expect(getRoadSegment(stateB, baseBId)?.tiles).toHaveLength(4);
+    expect(getRoadSegment(stateB, commitB.createdRoadIds[0] ?? 0)?.tiles).toEqual([
+      tileIndexOf(14, 10),
+      tileIndexOf(15, 10),
+    ]);
+  });
+
+  it('修复 #2C：混合降级延伸原地降级保留旧高等级通车，新空地纯新建', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const stateC = createCitySimState({ level: 4, money: 500_000 });
+    const baseC = commitRoadPlan(
+      stateC,
+      terrain,
+      previewRoadPlan(stateC, terrain, {
+        grade: 'four_lane',
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 13, y: 10 },
+        ],
+      }),
+      1_000,
+    );
+    expect(baseC.ok).toBe(true);
+    if (!baseC.ok) return;
+    scheduler.tick(stateC, 40_000);
+
+    const mixedDownPreview = previewRoadPlan(stateC, terrain, {
+      grade: 'two_lane',
+      waypoints: [
+        { x: 12, y: 10 },
+        { x: 15, y: 10 },
+      ],
+    });
+    expect(mixedDownPreview.totalCost).toBe(8_000);
+    const commitC = commitRoadPlan(stateC, terrain, mixedDownPreview, 50_000);
+    expect(commitC.ok).toBe(true);
+    if (!commitC.ok) return;
+    const downOrder = commitC.syncDelta.constructionsUpsert.find((c) => c.kind === 'upgrade');
+    const newOrder = commitC.syncDelta.constructionsUpsert.find((c) => c.kind === 'build');
+    expect(downOrder).toMatchObject({ fromLevel: 2, toLevel: 1, paid: 0 });
+    expect(newOrder).toMatchObject({ fromLevel: 0, toLevel: 1, paid: 8_000 });
+    expect(getRoadSegment(stateC, downOrder?.objectId ?? 0)).toMatchObject({
+      grade: 'four_lane',
+      status: 'upgrading',
+      tiles: [tileIndexOf(12, 10), tileIndexOf(13, 10)],
+    });
+  });
+
+  it('修复 #4：D8 取消带清森林道路按退款超纯路造价部分对称恢复 clearedForestBits，排除仍被占用格', () => {
+    const terrain = createFlatTerrain();
+    for (let x = 10; x <= 13; x++) {
+      terrain.surface[tileIndexOf(x, 10)] = TERRAIN_SURFACE.FOREST;
+    }
+    const state = createCitySimState({ level: 4, money: 500_000 });
+    const plan = previewRoadPlan(state, terrain, {
+      grade: 'four_lane',
+      waypoints: [
+        { x: 10, y: 10 },
+        { x: 13, y: 10 }, // 4 格四车道 (40,000) + 4 格森林 (6,000) = 46,000
+      ],
+    });
+    expect(plan.totalCost).toBe(46_000);
+    expect(plan.clearedForestTiles).toHaveLength(4);
+
+    // 1) 10 秒内 D8 cancelConstruction 全额退款：4 格森林全部恢复未清，同址重修正常重收 4 格清林费
+    const c1 = commitRoadPlan(state, terrain, plan, 1_000);
+    expect(c1.ok).toBe(true);
+    if (!c1.ok) return;
+    expect(state.clearedForestTiles).toBe(4);
+    const cancel1 = cancelConstruction(state, c1.createdConstructionIds[0] ?? 0, 5_000);
+    expect(cancel1).toMatchObject({ ok: true, fullRefund: true, refunded: 46_000 });
+    expect(state.clearedForestTiles).toBe(0);
+    for (let x = 10; x <= 13; x++) {
+      expect(isForestCleared(state, tileIndexOf(x, 10))).toBe(false);
+    }
+    const replan1 = previewRoadPlan(state, terrain, {
+      grade: 'four_lane',
+      waypoints: [
+        { x: 10, y: 10 },
+        { x: 13, y: 10 },
+      ],
+    });
+    expect(replan1.clearedForestTiles).toHaveLength(4);
+    expect(replan1.totalCost).toBe(46_000);
+
+    // 2) 非压楼 42s 工期在 21s 后 D8 取消（refund=23,000 <= roadOnlyCostFloor=40,000）：不回滚已清森林
+    const c2 = commitRoadPlan(state, terrain, replan1, 20_000);
+    expect(c2.ok).toBe(true);
+    if (!c2.ok) return;
+    const cancel2 = cancelConstruction(state, c2.createdConstructionIds[0] ?? 0, 41_000);
+    expect(cancel2).toMatchObject({ ok: true, fullRefund: false, refunded: 23_000 });
+    expect(state.clearedForestTiles).toBe(4);
+
+    // 3) 压楼 120s 森林道路 15s 后取消（refund=floor(46,000*105/120)=40,250 > 40,000 -> 回滚 1 格）
+    for (let x = 20; x <= 23; x++) {
+      terrain.surface[tileIndexOf(x, 20)] = TERRAIN_SURFACE.FOREST;
+    }
+    upsertBuilding(state, makeBuilding(601, 22, 20, 10));
+    const vacPlan = previewRoadPlan(state, terrain, {
+      grade: 'four_lane',
+      waypoints: [
+        { x: 20, y: 20 },
+        { x: 23, y: 20 },
+      ],
+    });
+    expect(vacPlan.effectiveDurationSec).toBe(120);
+    const c3 = commitRoadPlan(state, terrain, vacPlan, 100_000);
+    expect(c3.ok).toBe(true);
+    if (!c3.ok) return;
+    const cancel3 = cancelConstruction(state, c3.createdConstructionIds[0] ?? 0, 115_000);
+    expect(cancel3).toMatchObject({ ok: true, fullRefund: false, refunded: 40_250 });
+    expect(isForestCleared(state, tileIndexOf(20, 20))).toBe(false);
+    expect(isForestCleared(state, tileIndexOf(21, 20))).toBe(true);
+    expect(isForestCleared(state, tileIndexOf(22, 20))).toBe(true);
+    expect(isForestCleared(state, tileIndexOf(23, 20))).toBe(true);
+  });
 });

@@ -740,4 +740,223 @@ describe('SyncQueue 离线同步队列', () => {
     expect(fallbackParts[0]?.changes.roadsUpsert).toHaveLength(0);
     expect(fallbackParts[0]?.changes.buildingsUpsert).toHaveLength(0);
   });
+
+  it('修复 #1 队列合并：10 秒全额撤销抵消未发创建批次（含 5s 完工刷新）并移除空批次，不影响无关操作', () => {
+    const kv = createMemoryKv();
+    const queue = createSyncQueue({
+      cityId: 'p1_1',
+      client: { syncCity: vi.fn() },
+      storage: kv,
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: 0, creditsApplied: 1 }),
+    });
+
+    // 先入队一笔无关操作（不应受影响）
+    queue.enqueue(
+      makeDraft({
+        batchId: 'unrelated-1',
+        moneyDelta: -4_000,
+        expenseReported: 4_000,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [{ id: 1, grade: 'two_lane', elevated: false, tiles: [10], length: 1 }],
+        },
+      }),
+    );
+
+    // 建路批次（t=10s）
+    queue.enqueue(
+      makeDraft({
+        batchId: 'build-road-2',
+        moneyDelta: -16_000,
+        expenseReported: 16_000,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [
+            { id: 2, grade: 'two_lane', elevated: false, tiles: [20, 21, 22, 23], length: 4 },
+          ],
+          constructionsUpsert: [
+            {
+              id: 201,
+              objectId: 2,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: 16_000,
+              startedAt: 10_000,
+              finishAt: 15_000,
+              undoUntil: 20_000,
+            },
+          ],
+        },
+      }),
+    );
+
+    // 中间插入 5s 完工后的纯状态刷新批次（t=16s）
+    queue.enqueue(
+      makeDraft({
+        batchId: 'complete-road-2',
+        moneyDelta: 0,
+        expenseReported: 0,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [
+            { id: 2, grade: 'two_lane', elevated: false, tiles: [20, 21, 22, 23], length: 4 },
+          ],
+        },
+      }),
+    );
+    expect(queue.getPendingBatches()).toHaveLength(3);
+
+    // 10 秒内撤销（t=18s）：建路批次与完工刷新批次一并抵消移除，不产生新的取消批次
+    const emitted = queue.enqueue(
+      makeDraft({
+        batchId: 'undo-road-2',
+        moneyDelta: 16_000,
+        expenseReported: 0,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsRemove: [2],
+          constructionsCancel: { cancelledIds: [201], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+    );
+    expect(emitted).toHaveLength(0);
+    expect(queue.getPendingBatches().map((b) => b.batchId)).toEqual(['unrelated-1']);
+  });
+
+  it('修复 #1 队列合并：D8 按比例取消移除未发工单与新建道路，保留净扣款与净支出；严禁触碰 inFlight 批次', async () => {
+    const kv = createMemoryKv();
+    let resolveInFlight: ((res: CitySyncResult) => void) | null = null;
+    const sent: SyncCityInput[] = [];
+    const syncCity = vi.fn((input: SyncCityInput) => {
+      sent.push(input);
+      if (sent.length === 1) {
+        return new Promise<CitySyncResult>((resolve) => {
+          resolveInFlight = resolve;
+        });
+      }
+      return Promise.resolve(makeSyncResult(sent.length));
+    });
+
+    const queue = createSyncQueue({
+      cityId: 'p1_1',
+      client: { syncCity },
+      storage: kv,
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: sent.length, creditsApplied: 1 }),
+    });
+
+    // 批次 1：将被 flush 设为 inFlight
+    queue.enqueue(
+      makeDraft({
+        batchId: 'inflight-build',
+        moneyDelta: -40_000,
+        expenseReported: 40_000,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [
+            { id: 10, grade: 'four_lane', elevated: false, tiles: [1, 2, 3, 4], length: 4 },
+          ],
+          constructionsUpsert: [
+            {
+              id: 1001,
+              objectId: 10,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 2,
+              paid: 40_000,
+              startedAt: 1_000,
+              finishAt: 31_000,
+              undoUntil: 11_000,
+            },
+          ],
+        },
+      }),
+    );
+
+    // 批次 2：未发送的离线四车道建造（40,000）
+    queue.enqueue(
+      makeDraft({
+        batchId: 'offline-build',
+        moneyDelta: -40_000,
+        expenseReported: 40_000,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [
+            { id: 11, grade: 'four_lane', elevated: false, tiles: [5, 6, 7, 8], length: 4 },
+          ],
+          constructionsUpsert: [
+            {
+              id: 1002,
+              objectId: 11,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 2,
+              paid: 40_000,
+              startedAt: 2_000,
+              finishAt: 32_000,
+              undoUntil: 12_000,
+            },
+          ],
+        },
+      }),
+    );
+
+    const flushPromise = queue.flush();
+    expect(syncCity).toHaveBeenCalledTimes(1);
+
+    // 对未发送的批次 2 执行 D8 按比例取消（退 20,000）-> 就地合并为净扣款 -20,000、无工单无路段
+    const emittedD8 = queue.enqueue(
+      makeDraft({
+        batchId: 'd8-cancel-1002',
+        moneyDelta: 20_000,
+        expenseReported: 0,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsRemove: [11],
+          constructionsCancel: { cancelledIds: [1002], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+    );
+    expect(emittedD8).toHaveLength(0);
+    const pendingMid = queue.getPendingBatches();
+    expect(pendingMid[1]).toMatchObject({
+      batchId: 'offline-build',
+      moneyDelta: -20_000,
+      expenseReported: 20_000,
+    });
+    expect(pendingMid[1]?.changes.roadsUpsert).toEqual([]);
+    expect(pendingMid[1]?.changes.constructionsUpsert).toEqual([]);
+
+    // 对正在 inFlight 的批次 1 执行撤销 -> 绝不篡改批次 1，撤销批次正常排入队尾等待紧接发送
+    const emittedInFlightUndo = queue.enqueue(
+      makeDraft({
+        batchId: 'undo-inflight-1001',
+        moneyDelta: 40_000,
+        expenseReported: 0,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsRemove: [10],
+          constructionsCancel: { cancelledIds: [1001], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+    );
+    expect(emittedInFlightUndo).toHaveLength(1);
+    expect(emittedInFlightUndo[0]?.batchId).toBe('undo-inflight-1001');
+
+    (resolveInFlight as ((res: CitySyncResult) => void) | null)?.(makeSyncResult(1));
+    await flushPromise;
+    expect(sent.map((s) => s.batchId)).toEqual([
+      'inflight-build',
+      'offline-build',
+      'undo-inflight-1001',
+    ]);
+  });
 });

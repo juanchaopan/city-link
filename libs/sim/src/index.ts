@@ -113,6 +113,7 @@ export type {
   CreateCitySimStateOptions,
   IntersectionColumns,
   IntersectionView,
+  RoadConstructionForestMeta,
   RoadGraph,
   RoadSegmentColumns,
   RoadSegmentView,

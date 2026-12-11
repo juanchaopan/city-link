@@ -146,6 +146,7 @@ export interface BuildSyncBatchInput {
   readonly moneyDelta?: number;
   readonly expenseReported?: number;
   readonly changes?: Partial<SyncChanges>;
+  readonly flushImmediately?: boolean;
 }
 
 export interface BuildSyncSink {
@@ -271,7 +272,10 @@ function isRoadTool(tool: ActiveBuildTool | null): tool is RoadGrade {
 }
 
 /** 将 `libs/sim` 产出的 `SimSyncDelta` 转换为 `SyncController.enqueueLocalChanges` 入参。 */
-export function simSyncDeltaToBatchInput(delta: SimSyncDelta): BuildSyncBatchInput {
+export function simSyncDeltaToBatchInput(
+  delta: SimSyncDelta,
+  options?: { readonly flushImmediately?: boolean },
+): BuildSyncBatchInput {
   return {
     moneyDelta: delta.moneyDelta,
     expenseReported: delta.expenseReported,
@@ -289,12 +293,17 @@ export function simSyncDeltaToBatchInput(delta: SimSyncDelta): BuildSyncBatchInp
       },
       clearedForestTiles: delta.clearedForestTiles,
     },
+    ...(options?.flushImmediately ? { flushImmediately: true } : {}),
   };
 }
 
-function dispatchSyncDelta(rt: BuildRuntime, delta: SimSyncDelta): void {
+function dispatchSyncDelta(
+  rt: BuildRuntime,
+  delta: SimSyncDelta,
+  options?: { readonly flushImmediately?: boolean },
+): void {
   if (rt.syncController) {
-    rt.syncController.enqueueLocalChanges(simSyncDeltaToBatchInput(delta));
+    rt.syncController.enqueueLocalChanges(simSyncDeltaToBatchInput(delta, options));
     rt.syncController.saveManager?.markDirty();
   }
   rt.saveManager?.markDirty();
@@ -776,7 +785,7 @@ function executeUndoLast(rt: BuildRuntime, nowMs: number): UndoResult {
   }
   rt.activeUndo = null;
   finalizeMutation(rt, dirtyTiles, nowMs);
-  dispatchSyncDelta(rt, result.syncDelta);
+  dispatchSyncDelta(rt, result.syncDelta, { flushImmediately: true });
   return result;
 }
 
@@ -794,13 +803,13 @@ function executeCancelConstruction(
     const fac = state.facilities.get(targetC.objectId);
     if (fac) dirtyTiles.push(...collectTilesForRect(fac));
   }
-  const result = cancelConstruction(state, constructionId, nowMs);
+  const result = cancelConstruction(state, constructionId, nowMs, rt.session.getConfig());
   if (!result.ok) return result;
   if (rt.activeUndo?.createdConstructionIds.includes(constructionId)) {
     rt.activeUndo = null;
   }
   finalizeMutation(rt, dirtyTiles, nowMs);
-  dispatchSyncDelta(rt, result.syncDelta);
+  dispatchSyncDelta(rt, result.syncDelta, { flushImmediately: true });
   return result;
 }
 

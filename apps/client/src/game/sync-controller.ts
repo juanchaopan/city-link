@@ -66,6 +66,8 @@ export interface LocalSyncInput {
   readonly changes?: Partial<SyncChanges>;
   readonly summaryReport?: SyncSummaryReport;
   readonly immediateOps?: ImmediateOp[];
+  /** 若为 true 且本次入队未在本地待发队列中完全抵消，在线时立即调度一次同步（用于已同步工单的撤销/取消）。 */
+  readonly flushImmediately?: boolean;
 }
 
 export interface BaselineRebuildParams {
@@ -759,6 +761,7 @@ function createQueueForRuntime(rt: SyncControllerRuntime, reschedule: () => void
       creditsApplied: rt.creditsApplied,
     }),
     estimateChangesBuildCost: (changes) => estimateChangesBuildCostFloor(changes),
+    clearForestPerTile: BALANCE_CONFIG_V1.money.clearForestPerTile,
     now: rt.now,
     jitterMs: rt.options.jitterMs,
     scheduleTimeout: rt.scheduleTimeout,
@@ -795,7 +798,16 @@ function attachQueueAndCycles(rt: SyncControllerRuntime): {
       rt.smoother.applyDelta(input.moneyDelta, rt.now(), { smooth: false });
     }
     rt.saveManager.markDirty();
-    return rt.queue.enqueue(buildDraftFromInput(rt, input));
+    const parts = rt.queue.enqueue(buildDraftFromInput(rt, input));
+    if (
+      input.flushImmediately &&
+      parts.length > 0 &&
+      rt.sessionId !== null &&
+      rt.connectionStatus === 'online'
+    ) {
+      void rt.queue.flush();
+    }
+    return parts;
   };
 
   const syncNow = async (input?: LocalSyncInput): Promise<void> => {

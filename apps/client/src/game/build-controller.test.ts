@@ -540,4 +540,36 @@ describe('build-controller 建造、清森林、拆除、撤销与检查状态�
     expect(seenVersionsDuringSync).toEqual([verBeforeCommit + 1]);
     unsub();
   });
+
+  it('修复 #1：10 秒撤销与 D8 工地取消向同步层标记 flushImmediately=true，常规建造不触发即时同步', () => {
+    const terrain = makeTestTerrain();
+    const session = createCitySimSession({ terrain, money: 500_000, level: 4 });
+    const mockSync = makeMockSync();
+    const ctrl = createBuildController({
+      session,
+      syncController: mockSync.sink,
+      nowMs: () => 1_000,
+    });
+
+    ctrl.selectTool('four_lane');
+    ctrl.beginStroke(10, 10);
+    ctrl.updateStroke(13, 10);
+    ctrl.endStroke();
+    expect(ctrl.confirmPreview(1_000).ok).toBe(true);
+    expect(mockSync.batches[0]?.flushImmediately).toBeUndefined();
+
+    expect(ctrl.undoLast(4_000).ok).toBe(true);
+    expect(mockSync.batches[1]?.flushImmediately).toBe(true);
+
+    ctrl.beginStroke(20, 20);
+    ctrl.updateStroke(23, 20);
+    ctrl.endStroke();
+    const built = ctrl.confirmPreview(10_000);
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(mockSync.batches[2]?.flushImmediately).toBeUndefined();
+
+    expect(ctrl.cancelConstructionSite(built.createdConstructionIds[0] ?? 0, 25_000).ok).toBe(true);
+    expect(mockSync.batches[3]?.flushImmediately).toBe(true);
+  });
 });

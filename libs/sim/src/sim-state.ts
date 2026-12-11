@@ -202,6 +202,12 @@ export interface CreateCitySimStateOptions {
   readonly nextObjectId?: number;
 }
 
+/** 运行时记录建路工程实际新清除的森林格与纯路造价下限（用于 D8 取消对称恢复位图，不持久化）。 */
+export interface RoadConstructionForestMeta {
+  readonly clearedTiles: readonly number[];
+  readonly roadOnlyCostFloor: number;
+}
+
 /** 城市模拟核心状态（列式对象层 + 派生网格层 + 路网图）。 */
 export interface CitySimState {
   configVersion: number;
@@ -231,6 +237,8 @@ export interface CitySimState {
   readonly constructions: Map<number, SyncConstruction>;
   /** 独立清森林工程关联的格索引集合（运行时用于撤销/取消恢复位图，不持久化）。 */
   readonly clearForestConstructionTiles: Map<number, readonly number[]>;
+  /** 建路工程关联的新清森林格与纯路造价下限（运行时用于 D8 取消对称恢复位图，不持久化）。 */
+  readonly roadConstructionForestMeta: Map<number, RoadConstructionForestMeta>;
   zonePatches: ZonePatch[];
 
   /** 派生网格层（读档时全量重建，不进存档）。 */
@@ -347,6 +355,7 @@ export function createCitySimState(options: CreateCitySimStateOptions = {}): Cit
     facilities: new Map<number, SyncFacilityObject>(),
     constructions: new Map<number, SyncConstruction>(),
     clearForestConstructionTiles: new Map<number, readonly number[]>(),
+    roadConstructionForestMeta: new Map<number, RoadConstructionForestMeta>(),
     zonePatches: [],
 
     groundRoadGrid: new Uint32Array(SIM_TILE_COUNT),
@@ -669,6 +678,7 @@ export function upsertConstruction(state: CitySimState, construction: SyncConstr
 /** 移除工程记录。 */
 export function removeConstruction(state: CitySimState, id: number): boolean {
   state.clearForestConstructionTiles.delete(id);
+  state.roadConstructionForestMeta.delete(id);
   return state.constructions.delete(id);
 }
 

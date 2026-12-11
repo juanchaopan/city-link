@@ -11,10 +11,14 @@ import {
   createInitialCitySave,
   encodeCitySave,
   estimateChangesBuildCostFloor,
+  SIM_MAP_SIZE,
+  TERRAIN_SURFACE,
   verifySyncBatch,
 } from '@city-link/sim';
 import { describe, expect, it, vi } from 'vitest';
 import { createGameClient, GameClientError, type SyncCityInput } from '../net/game-client';
+import { createBuildController } from './build-controller';
+import { createCitySimSession } from './city-sim-bridge';
 import type { SaveBinaryStorage, SaveCloudStorage, SaveKvStorage } from './save-manager';
 import { createStartFlow } from './start-flow';
 import { createSyncController } from './sync-controller';
@@ -957,5 +961,245 @@ describe('SyncController 城市同步主控器', () => {
       credits_applied: 3,
     });
     rebuildCtrl.dispose();
+  });
+
+  it('修复 #1 端到端：120s 周期内建+撤、离线建+D8 取消、已同步工单在线撤销即时同步全程经 verifySyncBatch 核验 adjustDelta === 0', async () => {
+    const createFlatView = () => {
+      const heights = new Uint8Array((SIM_MAP_SIZE + 1) * (SIM_MAP_SIZE + 1));
+      const surface = new Uint8Array(SIM_MAP_SIZE * SIM_MAP_SIZE);
+      heights.fill(1);
+      surface.fill(TERRAIN_SURFACE.LAND);
+      return { size: SIM_MAP_SIZE, heights, surface };
+    };
+    const terrain = createFlatView();
+
+    const createVerifyHarness = (initialMoney: number, startTime: number) => {
+      let verified = createEmptyVerifiedState();
+      let serverMoney = initialMoney;
+      let lastSyncAt = startTime;
+      let syncSeq = 0;
+      const adjustDeltas: number[] = [];
+      const calls: SyncCityInput[] = [];
+
+      const syncCity = vi.fn((input: SyncCityInput) => {
+        calls.push(input);
+        const now = currentNowMs;
+        const res = verifySyncBatch({
+          verifiedState: verified,
+          cityMeta: {
+            level: 4,
+            xp: 0,
+            money: serverMoney,
+            creditsApplied: 1,
+            lastSyncAt,
+            taxByClass: {
+              residential: 'normal',
+              commercial: 'normal',
+              industrial: 'normal',
+              agricultural: 'normal',
+            },
+            budgetByService: {
+              police: 'normal',
+              fire: 'normal',
+              hospital: 'normal',
+              school: 'normal',
+            },
+            verifiedTaxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+            verifiedHoursMilli: 0,
+            isBot: false,
+          },
+          request: {
+            action: 'city.sync',
+            protocolVersion: 5,
+            cityId: input.cityId,
+            batchId: input.batchId,
+            partIndex: input.partIndex,
+            partCount: input.partCount,
+            sessionId: input.sessionId,
+            syncSeq: input.syncSeq,
+            configVersion: input.configVersion,
+            clientSentAt: input.clientSentAt,
+            moneyDelta: input.moneyDelta,
+            taxReportedByClass: input.taxReportedByClass,
+            expenseReported: input.expenseReported,
+            xpDelta: input.xpDelta,
+            creditsApplied: input.creditsApplied,
+            changes: input.changes,
+            summaryReport: input.summaryReport,
+          },
+          serverNow: now,
+          newlyAppliedCredits: [],
+          terrain,
+        });
+        verified = res.nextVerifiedState;
+        serverMoney = res.nextMoney;
+        lastSyncAt = now;
+        syncSeq += 1;
+        adjustDeltas.push(res.adjustDelta);
+        return Promise.resolve(
+          makeSyncResult({
+            serverTime: now,
+            syncSeq,
+            adjustDelta: res.adjustDelta,
+          }),
+        );
+      });
+
+      return {
+        syncCity,
+        calls,
+        adjustDeltas,
+        getState: () => ({ verified, serverMoney, syncSeq }),
+      };
+    };
+
+    // 场景 1：正常 120s 周期同步内：t=10s 建两车道 -> t=13s 撤销 -> t=120s 周期同步
+    let currentNowMs = 1_700_000_000_000;
+    const h1 = createVerifyHarness(500_000, currentNowMs);
+    const timers1: { delay: number; fn: () => void }[] = [];
+    const sync1 = createSyncController({
+      cityId: 'c1',
+      sessionId: 's1',
+      syncSeq: 0,
+      money: 500_000,
+      creditsApplied: 1,
+      client: { syncCity: h1.syncCity, listCredits: vi.fn() },
+      kvStorage: createTestKv(),
+      now: () => currentNowMs,
+      scheduleTimeout: (fn, delay) => {
+        const entry = { delay, fn };
+        timers1.push(entry);
+        return entry;
+      },
+      cancelTimeout: vi.fn(),
+    });
+    const sim1 = createCitySimSession({ terrain, money: 500_000, level: 4 });
+    const build1 = createBuildController({
+      session: sim1,
+      syncController: sync1,
+      nowMs: () => currentNowMs,
+    });
+    sync1.start();
+
+    currentNowMs += 10_000; // t=10s 建 4 格两车道 (16,000)
+    build1.selectTool('two_lane');
+    build1.beginStroke(10, 10);
+    build1.updateStroke(13, 10);
+    build1.endStroke();
+    expect(build1.confirmPreview(currentNowMs).ok).toBe(true);
+    expect(sync1.getStatus().pendingBatchCount).toBe(1);
+
+    currentNowMs += 3_000; // t=13s 10 秒内撤销 -> 本地未发队列直接抵消，不发多余请求
+    expect(build1.undoLast(currentNowMs).ok).toBe(true);
+    expect(sync1.getStatus().pendingBatchCount).toBe(0);
+    expect(h1.syncCity).toHaveBeenCalledTimes(0);
+
+    currentNowMs += 107_000; // t=120s 触发周期同步
+    timers1[0]?.fn();
+    await vi.waitFor(() => {
+      expect(h1.syncCity).toHaveBeenCalledTimes(1);
+    });
+    expect(h1.adjustDeltas).toEqual([0]);
+    expect(h1.getState().serverMoney).toBe(500_000);
+    expect(sync1.getStatus().money).toBe(500_000);
+    expect(sim1.getState().money).toBe(500_000);
+    expect(h1.getState().verified.roads).toHaveLength(0);
+    sync1.dispose();
+
+    // 场景 2：离线建四车道 (30s, 40,000) -> t=15s D8 按比例取消 (退 20,000) -> t=120s 联网同步
+    currentNowMs = 1_700_000_000_000;
+    const h2 = createVerifyHarness(500_000, currentNowMs);
+    const sync2 = createSyncController({
+      cityId: 'c2',
+      sessionId: null,
+      initialOffline: true,
+      syncSeq: 0,
+      money: 500_000,
+      creditsApplied: 1,
+      client: { syncCity: h2.syncCity, listCredits: vi.fn() },
+      kvStorage: createTestKv(),
+      now: () => currentNowMs,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+    const sim2 = createCitySimSession({ terrain, money: 500_000, level: 4 });
+    const build2 = createBuildController({
+      session: sim2,
+      syncController: sync2,
+      nowMs: () => currentNowMs,
+    });
+
+    build2.selectTool('four_lane');
+    build2.beginStroke(10, 10);
+    build2.updateStroke(13, 10);
+    build2.endStroke();
+    const built2 = build2.confirmPreview(currentNowMs);
+    expect(built2.ok).toBe(true);
+    if (!built2.ok) return;
+
+    currentNowMs += 15_000; // t=15s 离线 D8 取消退 50% (20,000)
+    const cancelled2 = build2.cancelConstructionSite(
+      built2.createdConstructionIds[0] ?? 0,
+      currentNowMs,
+    );
+    expect(cancelled2).toMatchObject({ ok: true, fullRefund: false, refunded: 20_000 });
+    expect(h2.syncCity).toHaveBeenCalledTimes(0);
+
+    currentNowMs += 105_000; // t=120s 恢复联网同步
+    await sync2.resumeOnlineSession({ sessionId: 's2', syncSeq: 0 });
+    expect(h2.syncCity).toHaveBeenCalledTimes(1);
+    expect(h2.adjustDeltas).toEqual([0]);
+    expect(h2.getState().serverMoney).toBe(480_000);
+    expect(sync2.getStatus().money).toBe(480_000);
+    expect(sim2.getState().money).toBe(480_000);
+    expect(h2.getState().verified.roads).toHaveLength(0);
+    expect(h2.getState().verified.constructions).toHaveLength(0);
+    sync2.dispose();
+
+    // 场景 3：建路先同步给服务端 -> 3 秒后在线撤销 -> 立即触发同步且服务端核验 adjustDelta === 0
+    currentNowMs = 1_700_000_000_000;
+    const h3 = createVerifyHarness(500_000, currentNowMs);
+    const sync3 = createSyncController({
+      cityId: 'c3',
+      sessionId: 's3',
+      syncSeq: 0,
+      money: 500_000,
+      creditsApplied: 1,
+      client: { syncCity: h3.syncCity, listCredits: vi.fn() },
+      kvStorage: createTestKv(),
+      now: () => currentNowMs,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+    const sim3 = createCitySimSession({ terrain, money: 500_000, level: 4 });
+    const build3 = createBuildController({
+      session: sim3,
+      syncController: sync3,
+      nowMs: () => currentNowMs,
+    });
+
+    currentNowMs += 10_000;
+    build3.selectTool('two_lane');
+    build3.beginStroke(10, 10);
+    build3.updateStroke(13, 10);
+    build3.endStroke();
+    expect(build3.confirmPreview(currentNowMs).ok).toBe(true);
+    // 先把建路批次同步给服务端
+    await sync3.syncNow();
+    expect(h3.syncCity).toHaveBeenCalledTimes(1);
+    expect(h3.getState().serverMoney).toBe(484_000);
+
+    // 3 秒后在线撤销 -> 无需等 120s 周期，立即自动触发第二次 syncCity
+    currentNowMs += 3_000;
+    expect(build3.undoLast(currentNowMs).ok).toBe(true);
+    await vi.waitFor(() => {
+      expect(h3.syncCity).toHaveBeenCalledTimes(2);
+    });
+    expect(h3.adjustDeltas).toEqual([0, 0]);
+    expect(h3.getState().serverMoney).toBe(500_000);
+    expect(sync3.getStatus().money).toBe(500_000);
+    expect(sim3.getState().money).toBe(500_000);
+    expect(h3.getState().verified.roads).toHaveLength(0);
+    sync3.dispose();
   });
 });
