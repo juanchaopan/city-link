@@ -9,12 +9,14 @@ interface MockState {
   collections: Map<string, FakeCollectionState>;
   transactionRejection: (() => Promise<never>) | null;
   updateCalls: { collection: string; id: string; data: Record<string, unknown> }[];
+  whereInCalls: number;
 }
 
 const mockState: MockState = vi.hoisted(() => ({
   collections: new Map<string, FakeCollectionState>(),
   transactionRejection: null,
   updateCalls: [],
+  whereInCalls: 0,
 }));
 
 function getCollection(name: string): FakeCollectionState {
@@ -31,11 +33,22 @@ vi.mock('wx-server-sdk', () => ({
     DYNAMIC_CURRENT_ENV: 'current',
     init: vi.fn(),
     database: () => ({
+      command: {
+        in: (values: readonly unknown[]) => ({ $in: values }),
+      },
       collection: (name: string) => ({
         where: (condition: Record<string, unknown>) => ({
           limit: () => ({
             get: () => {
               const id = condition._id;
+              if (typeof id === 'object' && id !== null && '$in' in id) {
+                mockState.whereInCalls += 1;
+                const ids = (id as { $in: unknown[] }).$in;
+                const data = Array.from(getCollection(name).docs.values()).filter((doc) =>
+                  ids.includes(doc._id),
+                );
+                return Promise.resolve({ data });
+              }
               if (typeof id !== 'string') return Promise.resolve({ data: [] });
               const found = getCollection(name).docs.get(id);
               return Promise.resolve({ data: found ? [found] : [] });
@@ -107,6 +120,7 @@ describe('云开发 identity 仓储', () => {
     mockState.collections.clear();
     mockState.transactionRejection = null;
     mockState.updateCalls.length = 0;
+    mockState.whereInCalls = 0;
   });
 
   it('在事务里写入 player_openid 与 player，并支持按哈希和玩家编号查回', async () => {
@@ -203,5 +217,21 @@ describe('云开发 identity 仓储', () => {
     expect(updated?.last_online_at).toBe(1_700_100_000_000);
     expect(updated?.privacy_version).toBe(1);
     expect(updated?.privacy_agreed_at).toBe(1_700_200_000_000);
+  });
+
+  it('findPlayersByIds 空数组直接返回且非空使用单次 _.in 批量查询', async () => {
+    const repo = createCloudbaseIdentityRepository();
+    expect(await repo.findPlayersByIds([])).toEqual([]);
+    expect(mockState.whereInCalls).toBe(0);
+
+    const p1 = makeSamplePlayer('player-a');
+    const p2 = makeSamplePlayer('player-b');
+    await repo.createPlayerWithOpenid('hash-a', p1);
+    await repo.createPlayerWithOpenid('hash-b', p2);
+
+    const found = await repo.findPlayersByIds(['player-a', 'player-b', 'player-a', 'missing']);
+    expect(found).toHaveLength(2);
+    expect(found.map((p) => p.id).sort()).toEqual(['player-a', 'player-b']);
+    expect(mockState.whereInCalls).toBe(1);
   });
 });

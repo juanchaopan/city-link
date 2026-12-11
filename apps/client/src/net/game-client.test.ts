@@ -337,8 +337,8 @@ describe('游戏接口客户端（协议 v4）', () => {
     }).not.toThrow();
   });
 
-  it('支持 city.sync、credit.list（协议 v4）及提取 MAINTENANCE 的 maintenanceUntil', async () => {
-    expect(PROTOCOL_VERSION).toBe(4);
+  it('支持 city.sync、credit.list（协议 v5）及提取 MAINTENANCE 的 maintenanceUntil', async () => {
+    expect(PROTOCOL_VERSION).toBe(5);
     const syncResult = {
       serverTime: 1_700_000_120_000,
       syncSeq: 1,
@@ -421,14 +421,18 @@ describe('游戏接口客户端（协议 v4）', () => {
     expect(syncRes).toEqual(syncResult);
     expect(callGame).toHaveBeenNthCalledWith(
       1,
-      expect.objectContaining({ action: 'city.sync', protocolVersion: 4, batchId: 'b-1' }),
+      expect.objectContaining({
+        action: 'city.sync',
+        protocolVersion: PROTOCOL_VERSION,
+        batchId: 'b-1',
+      }),
     );
 
     const creditsRes = await client.listCredits({ cityId: 'p1_1', afterSeq: 0 });
     expect(creditsRes).toEqual(creditResult);
     expect(callGame).toHaveBeenNthCalledWith(2, {
       action: 'credit.list',
-      protocolVersion: 4,
+      protocolVersion: PROTOCOL_VERSION,
       cityId: 'p1_1',
       afterSeq: 0,
     });

@@ -20,6 +20,7 @@ import {
   markPostCommitDoneInCloudbase,
   recordSyncAuditInCloudbase,
   stampCityInCloudbase,
+  upsertCitySnapshotIfNewerInCloudbase,
   upsertCitySummaryInCloudbase,
 } from './city-sync-tx';
 import {
@@ -319,9 +320,18 @@ async function markHistoryEndSeenInCloudbase(playerId: string, seenAt: number): 
     .update({ data: { end_seen_at: seenAt } });
 }
 
-async function upsertSnapshotInCloudbase(snapshot: CitySnapshotDoc): Promise<void> {
-  const { id, ...rest } = snapshot;
-  await getDatabase().collection('city_snapshot').doc(id).set({ data: rest });
+async function findCitySnapshotsByIdsInCloudbase(
+  db: CloudbaseDatabase,
+  cityIds: readonly string[],
+): Promise<readonly CitySnapshotDoc[]> {
+  if (cityIds.length === 0) return [];
+  const uniqueIds = Array.from(new Set(cityIds));
+  const res = await db
+    .collection('city_snapshot')
+    .where({ _id: db.command.in(uniqueIds) })
+    .limit(CLOUDBASE_MAX_LIMIT)
+    .get<StoredDoc<CitySnapshotDoc>>();
+  return res.data.map(fromStoredDoc);
 }
 
 /** 微信云数据库版 city 仓储：开新城、盖章同步、边界接口与城市结束全部使用 doc() 事务。 */
@@ -343,7 +353,9 @@ export function createCloudbaseCityRepository(): CityRepository {
       backfillBorderInCloudbase(getDatabase(), pairId, slotId, cityId),
     deliverMoveInMailIdempotent: (mail, neighborCityId) =>
       deliverMailInCloudbase(getDatabase(), mail, neighborCityId),
-    upsertCitySnapshot: upsertSnapshotInCloudbase,
+    upsertCitySnapshotIfNewer: (snapshot) =>
+      upsertCitySnapshotIfNewerInCloudbase(getDatabase(), snapshot),
+    findCitySnapshotsByIds: (cityIds) => findCitySnapshotsByIdsInCloudbase(getDatabase(), cityIds),
     stampCitySync: (input) => stampCityInCloudbase(getDatabase(), input),
     markLastBatchPostCommitDone: (cityId, expectedSyncSeq) =>
       markPostCommitDoneInCloudbase(getDatabase(), cityId, expectedSyncSeq),

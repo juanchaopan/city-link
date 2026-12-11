@@ -5,6 +5,7 @@ import type {
   CancelBorderConstructionTxInput,
   CancelBorderConstructionTxResult,
   CityDoc,
+  CitySnapshotDoc,
   CitySummaryDoc,
   MailDoc,
   RunningPortRef,
@@ -248,6 +249,30 @@ export async function cancelBorderConstructionInCloudbase(
   } catch (error) {
     if (isDuplicateKeyOrConflictError(error)) return { status: 'version_conflict' };
     throw error;
+  }
+}
+
+/** 云数据库按 sync_seq 单调递增条件写入 city_snapshot（不让旧同步覆盖新快照，冲突时安全重试）。 */
+export async function upsertCitySnapshotIfNewerInCloudbase(
+  db: CloudbaseDatabase,
+  snapshot: CitySnapshotDoc,
+): Promise<void> {
+  for (let attempt = 0; attempt < MAX_TX_RETRIES; attempt += 1) {
+    try {
+      await db.runTransaction(async (tx) => {
+        const existing = await getDocOrNull<StoredDoc<CitySnapshotDoc>>(
+          tx.collection('city_snapshot').doc(snapshot.id),
+        );
+        if (existing && existing.sync_seq >= snapshot.sync_seq) {
+          return;
+        }
+        const { id, ...body } = snapshot;
+        await tx.collection('city_snapshot').doc(id).set({ data: body });
+      });
+      return;
+    } catch (error) {
+      if (!isDuplicateKeyOrConflictError(error)) throw error;
+    }
   }
 }
 

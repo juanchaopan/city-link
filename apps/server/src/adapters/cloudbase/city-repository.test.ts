@@ -688,4 +688,68 @@ describe('云开发 city 仓储', () => {
     expect(reviveRes).toEqual({ status: 'running_port_conflict' });
     expect(getTable('city').get('p2_1')?.running_port).toBeNull();
   });
+
+  it('upsertCitySnapshotIfNewer 按 sync_seq 单调写入且 findCitySnapshotsByIds 使用单次 _.in 批量查询', async () => {
+    const repo = createCloudbaseCityRepository();
+    expect(await repo.findCitySnapshotsByIds([])).toEqual([]);
+    expect(mockDb.whereInCalls).toBe(0);
+
+    const snap0 = {
+      id: 'p1_1',
+      city_id: 'p1_1',
+      region_id: 'c_1_1',
+      sync_seq: 0,
+      trunk_lines: [],
+      name: '青川市',
+      level: 1,
+      avatar_id: 2,
+      protected_until: 1_700_259_200_000,
+      created_at: 1_700_000_000_000,
+    };
+    await repo.upsertCitySnapshotIfNewer(snap0);
+    expect(getTable('city_snapshot').get('p1_1')).toMatchObject({ sync_seq: 0, name: '青川市' });
+
+    // 事务冲突 1 次后重试写入更高 sync_seq=2 的干线快照成功
+    mockDb.txConflictsRemaining = 1;
+    const snap2 = {
+      ...snap0,
+      sync_seq: 2,
+      level: 3,
+      trunk_lines: [
+        {
+          kind: 'highway' as const,
+          points: [
+            { x: 10, y: 10 },
+            { x: 100, y: 10 },
+          ],
+        },
+      ],
+    };
+    await repo.upsertCitySnapshotIfNewer(snap2);
+    expect(getTable('city_snapshot').get('p1_1')).toMatchObject({ sync_seq: 2, level: 3 });
+
+    // 旧 sync_seq=1 与同 sync_seq=2 不得覆盖最新快照
+    await repo.upsertCitySnapshotIfNewer({ ...snap0, sync_seq: 1, name: '旧名', level: 1 });
+    await repo.upsertCitySnapshotIfNewer({ ...snap0, sync_seq: 2, name: '同序覆盖', level: 1 });
+    expect(getTable('city_snapshot').get('p1_1')).toMatchObject({
+      sync_seq: 2,
+      name: '青川市',
+      level: 3,
+      trunk_lines: snap2.trunk_lines,
+    });
+
+    // 写入第二个快照并验证单次 _.in 批量查回
+    await repo.upsertCitySnapshotIfNewer({
+      ...snap0,
+      id: 'p2_1',
+      city_id: 'p2_1',
+      name: '明月湾',
+      avatar_id: 5,
+    });
+    const batch = await repo.findCitySnapshotsByIds(['p1_1', 'p2_1', 'p1_1', 'missing']);
+    expect(mockDb.whereInCalls).toBe(1);
+    expect(batch).toHaveLength(2);
+    expect(batch.find((s) => s.city_id === 'p1_1')).toEqual(snap2);
+    expect(batch.find((s) => s.city_id === 'p2_1')?.name).toBe('明月湾');
+  });
 });

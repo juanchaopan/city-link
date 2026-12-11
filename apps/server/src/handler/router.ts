@@ -179,7 +179,7 @@ async function handleSlotAction(
 async function handleCityScopedAction(
   request: Extract<
     GameRequest,
-    { action: 'city.create' | 'session.resume' | 'city.sync' | 'credit.list' }
+    { action: 'city.create' | 'session.resume' | 'city.sync' | 'credit.list' | 'city.neighbors' }
   >,
   caller: Caller,
   services: Services,
@@ -216,6 +216,8 @@ async function handleCityScopedAction(
       await services.city.assertCityOwnership(player, request.cityId);
       return services.trade.listCredits(request.cityId, request.afterSeq);
     }
+    case 'city.neighbors':
+      return services.city.getCityNeighbors(player.id, request);
   }
 }
 
@@ -237,6 +239,7 @@ async function routeAuthenticatedAction(
     case 'session.resume':
     case 'city.sync':
     case 'credit.list':
+    case 'city.neighbors':
       return handleCityScopedAction(request, caller, services, maintenance);
   }
 }

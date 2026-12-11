@@ -37,6 +37,7 @@ import type {
   CityDoc,
   CityInboxDoc,
   CityRepository,
+  CitySnapshotDoc,
   CitySummaryDoc,
   LastBatchImmediateOpRecord,
   LastBatchResult,
@@ -48,6 +49,7 @@ import {
   getSideDoc,
   toImmediateOpResult,
 } from './city-border';
+import { buildPlannedCitySnapshot } from './city-snapshot';
 import { buildPlannedCitySummary } from './city-summary';
 import {
   clearPendingFlagOnEndedCity,
@@ -103,6 +105,7 @@ interface SyncPlan {
   hasVerifiedAdGrants: boolean;
   regionResult: RegionResultSummary | null;
   plannedSummary: CitySummaryDoc | null;
+  plannedSnapshot: CitySnapshotDoc | null;
 }
 
 /** 构造已核数据文件云存储路径（附唯一尝试 ID 避免同 sync_seq 并发请求相互覆盖或误删）。 */
@@ -798,6 +801,14 @@ function assembleSyncPlan(params: {
       hadPendingPostCommit: base.hadPendingPostCommit,
       serverNow,
     }),
+    plannedSnapshot: buildPlannedCitySnapshot({
+      city,
+      avatarId: player.avatar_id,
+      request,
+      prevVerified,
+      nextVerified: batch.nextVerifiedState,
+      hadPendingPostCommit: base.hadPendingPostCommit,
+    }),
   };
 }
 
@@ -892,7 +903,8 @@ function buildStampLastBatchResult(
     plan.plannedPortCompletions.length > 0 ||
     hasCancelledToClear ||
     plan.cityEndReason !== null ||
-    plan.plannedSummary !== null;
+    plan.plannedSummary !== null ||
+    plan.plannedSnapshot !== null;
 
   return {
     syncSeq: nextSyncSeq,
@@ -1154,6 +1166,7 @@ async function runPostStampCommitAndResponse(params: {
     clearCancelledConstructionIds: params.cancelledIds,
     plannedPortCompletions: plan.plannedPortCompletions,
     plannedSummary: plan.plannedSummary,
+    plannedSnapshot: plan.plannedSnapshot,
     ourSlot,
     serverNow: params.serverNow,
   });

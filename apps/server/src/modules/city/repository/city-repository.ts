@@ -4,6 +4,7 @@ import type {
   ImmediateOpStatus,
   ImmediateOpType,
   NameStatus,
+  NeighborTrunkLine,
   TaxByClass,
 } from '@city-link/protocol';
 import type { BudgetByService, TaxRateByClass } from '@city-link/sim';
@@ -196,7 +197,7 @@ export interface CitySnapshotDoc {
   city_id: string;
   region_id: string;
   sync_seq: number;
-  trunk_lines: unknown[];
+  trunk_lines: NeighborTrunkLine[];
   name: string;
   level: number;
   avatar_id: number;
@@ -344,7 +345,8 @@ export interface CityRepository {
   listBorderPairsByCity(cityId: string): Promise<BorderPairDoc[]>;
   backfillBorderPairCity(pairId: string, slotId: string, cityId: string): Promise<boolean>;
   deliverMoveInMailIdempotent(mail: MailDoc, neighborCityId: string): Promise<boolean>;
-  upsertCitySnapshot(snapshot: CitySnapshotDoc): Promise<void>;
+  upsertCitySnapshotIfNewer(snapshot: CitySnapshotDoc): Promise<void>;
+  findCitySnapshotsByIds(cityIds: readonly string[]): Promise<readonly CitySnapshotDoc[]>;
   stampCitySync(input: StampCitySyncInput): Promise<boolean>;
   markLastBatchPostCommitDone(cityId: string, expectedSyncSeq: number): Promise<boolean>;
   applyBorderPairMutationTx(

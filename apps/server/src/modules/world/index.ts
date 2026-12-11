@@ -27,6 +27,7 @@ export {
   type OnCityCreatedResult,
   type OpenRegionBatchResult,
   type PreviewSlotInput,
+  type RegionNeighborSlot,
   type SelectSlotInput,
   type SlotContext,
   type WorldPlayerContext,

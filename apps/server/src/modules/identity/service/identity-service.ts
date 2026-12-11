@@ -30,6 +30,7 @@ export interface IdentityService {
   resolveOrCreatePlayer(openid: string): Promise<ResolvedPlayer>;
   requireExistingPlayer(openid: string): Promise<PlayerDoc>;
   findPlayerById(playerId: string): Promise<PlayerDoc | null>;
+  findPlayersByIds(playerIds: readonly string[]): Promise<PlayerDoc[]>;
   agreePrivacy(openid: string, version: number): Promise<PrivacyAgreeResult>;
   checkText(openid: string, text: string): Promise<ModerationOutcome>;
 }
@@ -118,6 +119,7 @@ export function createIdentityService({
     },
 
     findPlayerById: (playerId) => repository.findPlayerById(playerId),
+    findPlayersByIds: (playerIds) => repository.findPlayersByIds(playerIds),
 
     async agreePrivacy(openid, version) {
       assertValidOpenid(openid);

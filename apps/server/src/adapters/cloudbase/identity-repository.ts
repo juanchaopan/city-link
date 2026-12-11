@@ -3,7 +3,7 @@ import type {
   NewPlayerRecord,
   PlayerDoc,
 } from '../../modules/identity/repository/identity-repository';
-import { getDatabase, isDuplicateKeyOrConflictError } from './db';
+import { CLOUDBASE_MAX_LIMIT, getDatabase, isDuplicateKeyOrConflictError } from './db';
 
 const PLAYER_COLLECTION = 'player';
 const PLAYER_OPENID_COLLECTION = 'player_openid';
@@ -86,6 +86,17 @@ export function createCloudbaseIdentityRepository(): IdentityRepository {
         .limit(1)
         .get<StoredPlayerRecord>();
       return result.data[0] ? toPlayerDoc(result.data[0]) : null;
+    },
+    async findPlayersByIds(playerIds) {
+      if (playerIds.length === 0) return [];
+      const uniqueIds = Array.from(new Set(playerIds));
+      const db = getDatabase();
+      const result = await db
+        .collection(PLAYER_COLLECTION)
+        .where({ _id: db.command.in(uniqueIds) })
+        .limit(CLOUDBASE_MAX_LIMIT)
+        .get<StoredPlayerRecord>();
+      return result.data.map(toPlayerDoc);
     },
     createPlayerWithOpenid: createPlayerTx,
     async updateLastOnlineAt(playerId, lastOnlineAt) {

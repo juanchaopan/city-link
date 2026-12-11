@@ -4,6 +4,8 @@ import {
   validateCityName,
   type ActiveCityBootstrap,
   type CityCreateResult,
+  type CityNeighborsRequest,
+  type CityNeighborsResult,
   type CitySyncRequest,
   type CitySyncResult,
   type EndedCitySummary,
@@ -18,6 +20,8 @@ import { toPendingCredit, type TradeService } from '../../trade';
 import type { NeighborCityInfo, WorldService } from '../../world';
 import type { CityDoc, CityRepository, VerifiedDataStorage } from '../repository/city-repository';
 import { buildActiveCityBootstrap, buildCreateCityTxInput } from './city-bootstrap';
+import { executeGetCityNeighbors } from './city-neighbors';
+import { buildInitialCitySnapshot } from './city-snapshot';
 import { executeSyncCity } from './city-sync';
 import { clearPendingFlagOnEndedCity, recoverPendingPostCommit } from './city-sync-postcommit';
 
@@ -64,6 +68,10 @@ export interface CityService {
   enterCityBootstrap(player: PlayerDoc): Promise<EnterCityOutcome>;
   resumeSession(input: ResumeSessionInput): Promise<SessionResumeResult>;
   syncCity(input: SyncCityActionInput): Promise<CitySyncResult>;
+  getCityNeighbors(
+    playerId: string,
+    request: Pick<CityNeighborsRequest, 'cityId'>,
+  ): Promise<CityNeighborsResult>;
   assertCityOwnership(player: PlayerDoc, cityId: string): Promise<CityDoc>;
   beginCityEnd(cityId: string, reason: string): Promise<boolean>;
   markEndedCitiesSeen(playerId: string): Promise<void>;
@@ -213,9 +221,19 @@ async function handleCreateCityTxFailure(
 
 async function finalizeCreatedCity(
   deps: CityServiceDependencies,
-  params: { regionId: string; slotId: string; playerId: string; cityId: string; nowMs: number },
+  params: {
+    regionId: string;
+    slotId: string;
+    playerId: string;
+    city: CityDoc;
+    avatarId: number;
+    nowMs: number;
+  },
 ): Promise<void> {
-  await deps.ops.enqueueJob('city_move_in', params.cityId, { cityId: params.cityId });
+  await deps.repository.upsertCitySnapshotIfNewer(
+    buildInitialCitySnapshot(params.city, params.avatarId),
+  );
+  await deps.ops.enqueueJob('city_move_in', params.city.id, { cityId: params.city.id });
   await deps.repository.markHistoryCitiesEndSeen(params.playerId, params.nowMs);
 
   const post = await deps.world.onCityCreated({
@@ -283,7 +301,8 @@ async function executeCreateCity(
     regionId: slotCtx.region.id,
     slotId: slotCtx.slot.id,
     playerId: player.id,
-    cityId: txInput.city.id,
+    city: txInput.city,
+    avatarId: player.avatar_id,
     nowMs,
   });
   const bootstrap = buildActiveCityBootstrap(txInput.city, slotCtx, [
@@ -420,18 +439,9 @@ async function executeCityMoveIn(deps: CityServiceDependencies, cityId: string):
     );
   }
 
-  await deps.repository.upsertCitySnapshot({
-    id: city.id,
-    city_id: city.id,
-    region_id: city.region_id,
-    sync_seq: city.sync_seq,
-    trunk_lines: [],
-    name: city.name,
-    level: city.level,
-    avatar_id: owner?.avatar_id ?? 1,
-    protected_until: city.protected_until,
-    created_at: city.created_at,
-  });
+  await deps.repository.upsertCitySnapshotIfNewer(
+    buildInitialCitySnapshot(city, owner?.avatar_id ?? 1),
+  );
 }
 
 async function loadNeighborCitySummaries(
@@ -441,13 +451,8 @@ async function loadNeighborCitySummaries(
   if (cityIds.length === 0) return new Map();
   const cities = await deps.repository.findCitiesByIds(cityIds);
   const uniquePlayerIds = Array.from(new Set(cities.map((c) => c.player_id)));
-  const players = await Promise.all(
-    uniquePlayerIds.map((playerId) => deps.identity.findPlayerById(playerId)),
-  );
-  const playerMap = new Map<string, PlayerDoc>();
-  for (const player of players) {
-    if (player) playerMap.set(player.id, player);
-  }
+  const players = await deps.identity.findPlayersByIds(uniquePlayerIds);
+  const playerMap = new Map<string, PlayerDoc>(players.map((player) => [player.id, player]));
   const result = new Map<string, NeighborCityInfo>();
   for (const city of cities) {
     const player = playerMap.get(city.player_id);
@@ -491,6 +496,8 @@ export function createCityService(deps: CityServiceDependencies): CityService {
         maintenance,
       });
     },
+
+    getCityNeighbors: (playerId, request) => executeGetCityNeighbors(deps, playerId, request),
 
     async assertCityOwnership(player, cityId) {
       if (player.status !== 'active') {

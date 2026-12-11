@@ -60,6 +60,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     resolveOrCreatePlayer: () => Promise.resolve({ player: samplePlayer, serverTime: 42 }),
     requireExistingPlayer: () => Promise.resolve(samplePlayer),
     findPlayerById: () => Promise.resolve(samplePlayer),
+    findPlayersByIds: () => Promise.resolve([samplePlayer]),
     agreePrivacy: (_openid, version) =>
       Promise.resolve({ privacyVersion: version, agreedAt: 42, serverTime: 42 }),
     checkText: () => Promise.resolve('pass'),
@@ -77,6 +78,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     onCityCreated: vi.fn(),
     getSlotContext: vi.fn(),
     getAdjacentSlots: vi.fn(),
+    getRegionNeighborSlots: vi.fn(() => Promise.resolve([])),
   };
 
   const city: CityService = {
@@ -84,6 +86,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     enterCityBootstrap: () => Promise.resolve({ kind: 'none' }),
     resumeSession: vi.fn(() => Promise.resolve({ serverTime: 42, sessionId: 'sess-1' })),
     syncCity: vi.fn(),
+    getCityNeighbors: vi.fn(() => Promise.resolve({ serverTime: 42, neighbors: [] })),
     assertCityOwnership: vi.fn(),
     beginCityEnd: vi.fn(() => Promise.resolve(true)),
     markEndedCitiesSeen: vi.fn(() => Promise.resolve()),
@@ -108,19 +111,19 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
 }
 
 describe('入口路由与滑窗限流、维护模式', () => {
-  it('把 ping 和 enter 路由到对应模块并兼容协议 v3 客户端，响应附带 syncIntervalSec 与 maintenance', async () => {
+  it('把 ping 和 enter 路由到对应模块并兼容协议 v4 客户端，响应附带 syncIntervalSec 与 maintenance', async () => {
     const handle = createRouter(createStubServices());
 
     const currentPing = await handle({ action: 'ping', protocolVersion: PROTOCOL_VERSION }, caller);
-    const v3Ping = await handle({ action: 'ping', protocolVersion: MIN_PROTOCOL_VERSION }, caller);
+    const v4Ping = await handle({ action: 'ping', protocolVersion: MIN_PROTOCOL_VERSION }, caller);
     expect(currentPing).toEqual({ ok: true, data: { serverTime: 42 }, requestId: 'request-1' });
-    expect(v3Ping).toEqual({ ok: true, data: { serverTime: 42 }, requestId: 'request-1' });
+    expect(v4Ping).toEqual({ ok: true, data: { serverTime: 42 }, requestId: 'request-1' });
 
-    const v3Enter = await handle(
+    const v4Enter = await handle(
       { action: 'enter', protocolVersion: MIN_PROTOCOL_VERSION },
       caller,
     );
-    expect(v3Enter).toMatchObject({
+    expect(v4Enter).toMatchObject({
       ok: true,
       requestId: 'request-1',
       data: {
@@ -277,6 +280,7 @@ describe('入口路由与滑窗限流、维护模式', () => {
         forceTakeover: true,
       },
       { action: 'credit.list', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1', afterSeq: 0 },
+      { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1' },
     ];
     for (const req of blockedActions) {
       await expect(handle(req, caller)).resolves.toEqual({
@@ -305,6 +309,43 @@ describe('入口路由与滑窗限流、维护模式', () => {
     });
     expect(ownershipSpy).toHaveBeenCalledWith(samplePlayer, 'p1_1');
     expect(listSpy).toHaveBeenCalledWith('p1_1', 2);
+  });
+
+  it('city.neighbors 校验登录后路由至 city.getCityNeighbors 并透传领域错误', async () => {
+    const services = createStubServices();
+    const neighborsSpy = vi.spyOn(services.city, 'getCityNeighbors');
+    const handle = createRouter(services);
+
+    const res = await handle(
+      { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1' },
+      caller,
+    );
+    expect(res).toEqual({
+      ok: true,
+      requestId: 'request-1',
+      data: { serverTime: 42, neighbors: [] },
+    });
+    expect(neighborsSpy).toHaveBeenCalledWith('player-1', {
+      action: 'city.neighbors',
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: 'p1_1',
+    });
+
+    neighborsSpy.mockRejectedValueOnce(new AppError('NOT_FOUND', '城市不存在'));
+    await expect(
+      handle(
+        { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: 'other' },
+        caller,
+      ),
+    ).resolves.toEqual({ ok: false, code: 'NOT_FOUND', requestId: 'request-1' });
+
+    neighborsSpy.mockRejectedValueOnce(new AppError('CITY_ENDED', '城市已结束'));
+    await expect(
+      handle(
+        { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: 'ended' },
+        caller,
+      ),
+    ).resolves.toEqual({ ok: false, code: 'CITY_ENDED', requestId: 'request-1' });
   });
 
   it('city.sync 请求超 256 KB 直接拒斥 BAD_REQUEST，回包超 512 KB 自动截断 newCredits 保证不超上限', async () => {

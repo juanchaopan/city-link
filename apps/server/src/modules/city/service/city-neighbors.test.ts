@@ -1,0 +1,519 @@
+import {
+  cityCreateResultSchema,
+  cityNeighborsResultSchema,
+  citySyncResultSchema,
+  enterResultSchema,
+  MAX_NEIGHBOR_TRUNK_LINES,
+  MAX_NEIGHBOR_TRUNK_POINTS,
+  PROTOCOL_VERSION,
+  REQUIRED_PRIVACY_VERSION,
+  slotPreviewResultSchema,
+  type CitySyncRequest,
+  type SyncChanges,
+} from '@city-link/protocol';
+import { CONFIG_VERSION, createEmptyVerifiedState } from '@city-link/sim';
+import { describe, expect, it, vi } from 'vitest';
+import { createMemoryCityRepository } from '../../../adapters/memory/city-repository';
+import { createMemoryContentModerator } from '../../../adapters/memory/content-moderator';
+import { memoryHashOpenid } from '../../../adapters/memory/hash-openid';
+import { createMemoryIdGenerator } from '../../../adapters/memory/id-generator';
+import { createMemoryIdentityRepository } from '../../../adapters/memory/identity-repository';
+import {
+  createMemoryJobQueueRepository,
+  createMemoryOpsSwitchRepository,
+} from '../../../adapters/memory/ops-repository';
+import { createMemoryTerrainStorage } from '../../../adapters/memory/terrain-storage';
+import { createMemoryTradeRepository } from '../../../adapters/memory/trade-repository';
+import { createMemoryVerifiedStorage } from '../../../adapters/memory/verified-storage';
+import { createMemoryWorldRepository } from '../../../adapters/memory/world-repository';
+import { createGameApp } from '../../../app';
+import { createMemoryServer, type MemoryServer } from '../../../memory';
+import { extractTrunkLinesFromVerified } from './city-snapshot';
+
+function emptyChanges(overrides: Partial<SyncChanges> = {}): SyncChanges {
+  return {
+    zonePatches: [],
+    buildingsUpsert: [],
+    buildingsRemove: [],
+    roadsUpsert: [],
+    roadsRemove: [],
+    railsUpsert: [],
+    railsRemove: [],
+    objectsUpsert: [],
+    objectsRemove: [],
+    constructionsUpsert: [],
+    constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
+    clearedForestTiles: 0,
+    opLogCount: 0,
+    opLogDigest: '',
+    ...overrides,
+  };
+}
+
+function makeSyncReq(
+  base: {
+    cityId: string;
+    sessionId: string;
+    batchId: string;
+    syncSeq: number;
+    clientSentAt: number;
+  },
+  overrides: Partial<CitySyncRequest> = {},
+): CitySyncRequest {
+  return {
+    action: 'city.sync',
+    protocolVersion: PROTOCOL_VERSION,
+    cityId: base.cityId,
+    batchId: base.batchId,
+    partIndex: 1,
+    partCount: 1,
+    sessionId: base.sessionId,
+    syncSeq: base.syncSeq,
+    configVersion: CONFIG_VERSION,
+    clientSentAt: base.clientSentAt,
+    moneyDelta: 0,
+    taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+    expenseReported: 0,
+    xpDelta: 0,
+    creditsApplied: 1,
+    changes: emptyChanges(),
+    summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
+    ...overrides,
+  };
+}
+
+async function createPlayerCity(
+  server: MemoryServer,
+  openid: string,
+  name: string,
+): Promise<{
+  playerId: string;
+  cityId: string;
+  slotId: string;
+  slotX: number;
+  slotY: number;
+  sessionId: string;
+}> {
+  const enterRes = await server.call(
+    { action: 'enter', protocolVersion: PROTOCOL_VERSION },
+    openid,
+  );
+  if (!enterRes.ok) throw new Error('enter failed');
+  const playerId = enterResultSchema.parse(enterRes.data).playerId;
+
+  await server.call(
+    {
+      action: 'privacy.agree',
+      protocolVersion: PROTOCOL_VERSION,
+      version: REQUIRED_PRIVACY_VERSION,
+    },
+    openid,
+  );
+  const previewRes = await server.call(
+    { action: 'slot.preview', protocolVersion: PROTOCOL_VERSION },
+    openid,
+  );
+  if (!previewRes.ok) throw new Error('slot.preview failed');
+  const slotId = slotPreviewResultSchema.parse(previewRes.data).current.slotId;
+
+  const createRes = await server.call(
+    { action: 'city.create', protocolVersion: PROTOCOL_VERSION, slotId, name },
+    openid,
+  );
+  if (!createRes.ok) throw new Error('city.create failed');
+  const created = cityCreateResultSchema.parse(createRes.data);
+  return {
+    playerId,
+    cityId: created.city.cityId,
+    slotId: created.city.slotId,
+    slotX: created.city.slotX,
+    slotY: created.city.slotY,
+    sessionId: created.sessionId,
+  };
+}
+
+function mustFindSlot(server: MemoryServer, regionId: string, x: number, y: number) {
+  const slot = Array.from(server.database.slots.values()).find(
+    (s) => s.region_id === regionId && s.x === x && s.y === y,
+  );
+  if (!slot) throw new Error(`slot not found: ${regionId} (${String(x)},${String(y)})`);
+  return slot;
+}
+
+function placeCitiesAtCoords(
+  server: MemoryServer,
+  placements: readonly { cityId: string; x: number; y: number }[],
+) {
+  for (const s of server.database.slots.values()) {
+    s.city_id = null;
+    s.free = true;
+  }
+  return placements.map(({ cityId, x, y }) => {
+    const slot = mustFindSlot(server, 'c_1_1', x, y);
+    slot.city_id = cityId;
+    slot.free = false;
+    const cityDoc = server.database.cities.get(cityId);
+    if (!cityDoc) throw new Error(`city not found: ${cityId}`);
+    cityDoc.slot_id = slot.id;
+    return { slot, cityDoc };
+  });
+}
+
+async function callOk<T>(
+  server: MemoryServer,
+  request: unknown,
+  openid: string,
+  parse: (data: unknown) => T,
+): Promise<T> {
+  const res = await server.call(request, openid);
+  expect(res.ok).toBe(true);
+  if (!res.ok) throw new Error(`unexpected error: ${res.code}`);
+  return parse(res.data);
+}
+
+describe('city.neighbors 与 city_snapshot 服务', () => {
+  it('本人查询返回同地区 N/E/S/W 固定顺序邻位，区分空位与占用态，且不泄露资金/存档/openid', async () => {
+    const nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+
+    const cityA = await createPlayerCity(server, 'openid-owner-a', '东港市');
+    const cityB = await createPlayerCity(server, 'openid-neighbor-b', '北湾城');
+
+    // 验证建城即写入初始 city_snapshot（sync_seq = 0）
+    expect(server.database.citySnapshots.get(cityA.cityId)).toMatchObject({
+      city_id: cityA.cityId,
+      sync_seq: 0,
+      name: '东港市',
+      level: 1,
+      trunk_lines: [],
+    });
+
+    // 把 cityA 放到内部格 (1,1)，把 cityB 放到其北邻 (1,0)，便于验证四方向 N/E/S/W 固定顺序
+    const placed = placeCitiesAtCoords(server, [
+      { cityId: cityA.cityId, x: 1, y: 1 },
+      { cityId: cityB.cityId, x: 1, y: 0 },
+    ]);
+    const [placedA, placedB] = placed;
+    if (!placedA || !placedB) throw new Error('missing placed entries');
+
+    const parsed = await callOk(
+      server,
+      { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: cityA.cityId },
+      'openid-owner-a',
+      (data) => cityNeighborsResultSchema.parse(data),
+    );
+    expect(parsed.serverTime).toBe(nowMs);
+    expect(parsed.neighbors.map((n) => n.edge)).toEqual(['N', 'E', 'S', 'W']);
+
+    const north = parsed.neighbors[0];
+    expect(north).toMatchObject({
+      status: 'occupied',
+      slotId: placedB.slot.id,
+      slotX: 1,
+      slotY: 0,
+      terrainVersion: 1,
+      city: {
+        cityId: cityB.cityId,
+        name: '北湾城',
+        level: 1,
+        avatarId: server.database.players.get(cityB.playerId)?.avatar_id,
+        protectedUntil: placedB.cityDoc.protected_until,
+        trunkLines: [],
+      },
+    });
+    expect(north?.terrainFileId).toContain(placedB.slot.id);
+    expect(north?.terrainCacheKey).toContain(placedB.slot.id);
+
+    // 不暴露资金、存档、openid 等隐私或内部字段
+    const serialized = JSON.stringify(parsed);
+    expect(serialized).not.toContain('openid-neighbor-b');
+    expect(serialized).not.toContain('money');
+    expect(serialized).not.toContain('saveFile');
+
+    // E/S/W 均为空位
+    expect(parsed.neighbors.slice(1).map((item) => item.status)).toEqual([
+      'empty',
+      'empty',
+      'empty',
+    ]);
+    expect(parsed.neighbors.slice(1).every((item) => item.city === undefined)).toBe(true);
+  });
+
+  it('角落位置仅返回同地区 0..3 范围内的邻位，不跨地区越界', async () => {
+    const server = createMemoryServer({ now: () => 1_700_000_000_000 });
+    const cityA = await createPlayerCity(server, 'openid-corner', '角港');
+    placeCitiesAtCoords(server, [{ cityId: cityA.cityId, x: 0, y: 0 }]);
+
+    const cornerParsed = await callOk(
+      server,
+      { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: cityA.cityId },
+      'openid-corner',
+      (data) => cityNeighborsResultSchema.parse(data),
+    );
+    expect(cornerParsed.neighbors.map((n) => n.edge)).toEqual(['E', 'S']);
+  });
+
+  it('拒绝非本人查询（NOT_FOUND）与已结束城市查询（CITY_ENDED），且已结束邻居按 empty 返回', async () => {
+    const nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+
+    const cityA = await createPlayerCity(server, 'openid-a', '青川');
+    const cityB = await createPlayerCity(server, 'openid-b', '白鹭');
+
+    await expect(
+      server.call(
+        { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: cityA.cityId },
+        'openid-b',
+      ),
+    ).resolves.toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
+    await expect(
+      server.call(
+        { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: 'nonexistent' },
+        'openid-a',
+      ),
+    ).resolves.toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
+    // 把 cityB 放到 cityA 同地区东邻，随后启动 cityB 结束（status='ending'，slot.city_id 尚未清）
+    placeCitiesAtCoords(server, [
+      { cityId: cityA.cityId, x: 0, y: 0 },
+      { cityId: cityB.cityId, x: 1, y: 0 },
+    ]);
+    expect(await server.beginCityEnd(cityB.cityId, 'bankrupt')).toBe(true);
+
+    const parsedA = await callOk(
+      server,
+      { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: cityA.cityId },
+      'openid-a',
+      (data) => cityNeighborsResultSchema.parse(data),
+    );
+    const east = parsedA.neighbors.find((n) => n.edge === 'E');
+    expect(east?.status).toBe('empty');
+    expect(east?.city).toBeUndefined();
+
+    await expect(
+      server.call(
+        { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: cityB.cityId },
+        'openid-b',
+      ),
+    ).resolves.toMatchObject({ ok: false, code: 'CITY_ENDED' });
+  });
+
+  it('city.sync 盖章后提取高速与铁路干线更新 city_snapshot，普通道路不重复写，且旧 sync_seq 不回退', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+
+    const cityA = await createPlayerCity(server, 'openid-sync-a', '主城');
+    const cityB = await createPlayerCity(server, 'openid-sync-b', '邻城');
+
+    placeCitiesAtCoords(server, [
+      { cityId: cityA.cityId, x: 0, y: 0 },
+      { cityId: cityB.cityId, x: 1, y: 0 },
+    ]);
+
+    // 1. 仅建两车道普通路 -> 不触发 city_snapshot 更新（sync_seq 仍保持 0）
+    nowMs += 60_000;
+    const sync1 = await callOk(
+      server,
+      makeSyncReq(
+        {
+          cityId: cityB.cityId,
+          sessionId: cityB.sessionId,
+          batchId: 'b-street',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          changes: emptyChanges({
+            roadsUpsert: [
+              { id: 1, grade: 'two_lane', elevated: false, tiles: [10, 11, 12], length: 3 },
+            ],
+          }),
+        },
+      ),
+      'openid-sync-b',
+      (data) => citySyncResultSchema.parse(data),
+    );
+    expect(sync1.syncSeq).toBe(1);
+    expect(server.database.citySnapshots.get(cityB.cityId)?.sync_seq).toBe(0);
+
+    // 2. 建一条高速路（直行共线简化）和一条 L 形铁路 -> 更新 city_snapshot 至 sync_seq = 2
+    nowMs += 60_000;
+    const sync2 = await callOk(
+      server,
+      makeSyncReq(
+        {
+          cityId: cityB.cityId,
+          sessionId: cityB.sessionId,
+          batchId: 'b-trunks',
+          syncSeq: 1,
+          clientSentAt: nowMs,
+        },
+        {
+          changes: emptyChanges({
+            roadsUpsert: [
+              {
+                id: 2,
+                grade: 'highway',
+                elevated: false,
+                tiles: [10 * 256 + 5, 10 * 256 + 6, 10 * 256 + 7],
+                length: 3,
+              },
+            ],
+            railsUpsert: [
+              {
+                id: 3,
+                tiles: [20 * 256 + 1, 20 * 256 + 2, 21 * 256 + 2, 22 * 256 + 2],
+                length: 4,
+              },
+            ],
+          }),
+        },
+      ),
+      'openid-sync-b',
+      (data) => citySyncResultSchema.parse(data),
+    );
+    expect(sync2.syncSeq).toBe(2);
+
+    const updatedSnap = server.database.citySnapshots.get(cityB.cityId);
+    expect(updatedSnap?.sync_seq).toBe(2);
+    expect(updatedSnap?.trunk_lines).toEqual([
+      {
+        kind: 'highway',
+        points: [
+          { x: 5, y: 10 },
+          { x: 7, y: 10 },
+        ],
+      },
+      {
+        kind: 'rail',
+        points: [
+          { x: 1, y: 20 },
+          { x: 2, y: 20 },
+          { x: 2, y: 22 },
+        ],
+      },
+    ]);
+
+    // 3. 迟到的 city_move_in（sync_seq = 0）不得回退 sync_seq = 2 的快照
+    await server.app.city.runCityMoveIn(cityB.cityId);
+    expect(server.database.citySnapshots.get(cityB.cityId)?.sync_seq).toBe(2);
+    expect(server.database.citySnapshots.get(cityB.cityId)?.trunk_lines).toHaveLength(2);
+
+    // 4. cityA 调用 city.neighbors 可立即看到 cityB 的最新干线
+    const parsedNeighbors = await callOk(
+      server,
+      { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: cityA.cityId },
+      'openid-sync-a',
+      (data) => cityNeighborsResultSchema.parse(data),
+    );
+    const east = parsedNeighbors.neighbors.find((n) => n.edge === 'E');
+    expect(east?.city?.trunkLines).toEqual(updatedSnap?.trunk_lines);
+  });
+
+  it('单次批量查库且老城市缺失 city_snapshot 时回退批量查 city + player 补齐摘要', async () => {
+    const nowMs = 1_700_000_000_000;
+    const baseServer = createMemoryServer({ now: () => nowMs });
+    const db = baseServer.database;
+
+    const cityCenter = await createPlayerCity(baseServer, 'openid-center', '中心城');
+    const cityN = await createPlayerCity(baseServer, 'openid-n', '北邻');
+    const cityE = await createPlayerCity(baseServer, 'openid-e', '东邻');
+    const cityS = await createPlayerCity(baseServer, 'openid-s', '南邻');
+
+    placeCitiesAtCoords(baseServer, [
+      { cityId: cityCenter.cityId, x: 1, y: 1 },
+      { cityId: cityN.cityId, x: 1, y: 0 },
+      { cityId: cityE.cityId, x: 2, y: 1 },
+      { cityId: cityS.cityId, x: 1, y: 2 },
+    ]);
+
+    // 删除东邻与南邻的 snapshot，模拟历史老城市缺失快照
+    db.citySnapshots.delete(cityE.cityId);
+    db.citySnapshots.delete(cityS.cityId);
+
+    const cityRepo = createMemoryCityRepository(db);
+    const identityRepo = createMemoryIdentityRepository(db);
+    const snapBatchSpy = vi.spyOn(cityRepo, 'findCitySnapshotsByIds');
+    const cityBatchSpy = vi.spyOn(cityRepo, 'findCitiesByIds');
+    const citySingleSpy = vi.spyOn(cityRepo, 'findCityById');
+    const playerBatchSpy = vi.spyOn(identityRepo, 'findPlayersByIds');
+    const playerSingleSpy = vi.spyOn(identityRepo, 'findPlayerById');
+
+    const instrumentedApp = createGameApp({
+      now: () => nowMs,
+      generateId: createMemoryIdGenerator('spy'),
+      hashOpenid: memoryHashOpenid,
+      moderator: createMemoryContentModerator(),
+      identityRepository: identityRepo,
+      terrainStorage: createMemoryTerrainStorage(db),
+      verifiedStorage: createMemoryVerifiedStorage(db),
+      worldRepository: createMemoryWorldRepository(db),
+      cityRepository: cityRepo,
+      tradeRepository: createMemoryTradeRepository(db),
+      jobRepository: createMemoryJobQueueRepository(db),
+      switchRepository: createMemoryOpsSwitchRepository(db),
+    });
+
+    const parsed = cityNeighborsResultSchema.parse(
+      await instrumentedApp.city.getCityNeighbors(cityCenter.playerId, {
+        cityId: cityCenter.cityId,
+      }),
+    );
+
+    // 查自己城市 1 次 findCityById，邻城全部走单次批量查，绝不循环逐条查库
+    expect(citySingleSpy).toHaveBeenCalledTimes(1);
+    expect(snapBatchSpy).toHaveBeenCalledTimes(1);
+    expect(cityBatchSpy).toHaveBeenCalledTimes(1);
+    expect(playerBatchSpy).toHaveBeenCalledTimes(1);
+    expect(playerSingleSpy).toHaveBeenCalledTimes(0);
+
+    expect(parsed.neighbors.map((n) => n.edge)).toEqual(['N', 'E', 'S', 'W']);
+    expect(parsed.neighbors[0]?.city?.name).toBe('北邻');
+    expect(parsed.neighbors[1]?.city).toEqual({
+      cityId: cityE.cityId,
+      name: '东邻',
+      level: 1,
+      avatarId: db.players.get(cityE.playerId)?.avatar_id,
+      protectedUntil: db.cities.get(cityE.cityId)?.protected_until,
+      trunkLines: [],
+    });
+    expect(parsed.neighbors[2]?.city?.name).toBe('南邻');
+    expect(parsed.neighbors[3]?.status).toBe('empty');
+  });
+
+  it('extractTrunkLinesFromVerified 遵守 128 条干线与 256 点折线上限，并过滤普通路与单格段', () => {
+    const state = createEmptyVerifiedState(CONFIG_VERSION);
+    // 1 条单格高速（应跳过）+ 1 条普通两车道（应忽略）+ 1 条 300 格锯齿高速（应降采样至 256 点）
+    const zigzagTiles: number[] = [];
+    for (let i = 0; i < 300; i += 1) {
+      const x = i % 200;
+      const y = (i % 2 === 0 ? 10 : 11) + Math.floor(i / 200) * 5;
+      zigzagTiles.push(y * 256 + x);
+    }
+    state.roads.push(
+      { id: 1, grade: 'highway', elevated: false, tiles: [10], length: 1 },
+      { id: 2, grade: 'two_lane', elevated: false, tiles: [10, 11, 12], length: 3 },
+      { id: 3, grade: 'highway', elevated: false, tiles: zigzagTiles, length: zigzagTiles.length },
+    );
+    // 再塞 140 条铁路，总计应截断至 128 条
+    for (let i = 0; i < 140; i += 1) {
+      state.rails.push({
+        id: 100 + i,
+        tiles: [i * 256 + 1, i * 256 + 2],
+        length: 2,
+      });
+    }
+
+    const lines = extractTrunkLinesFromVerified(state);
+    expect(lines).toHaveLength(MAX_NEIGHBOR_TRUNK_LINES);
+    expect(lines[0]?.kind).toBe('highway');
+    expect(lines[0]?.points).toHaveLength(MAX_NEIGHBOR_TRUNK_POINTS);
+    expect(lines[0]?.points[0]).toEqual({ x: 0, y: 10 });
+    expect(lines[0]?.points[MAX_NEIGHBOR_TRUNK_POINTS - 1]).toEqual({
+      x: 299 % 200,
+      y: 11 + Math.floor(299 / 200) * 5,
+    });
+    expect(lines[1]?.kind).toBe('rail');
+  });
+});

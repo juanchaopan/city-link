@@ -12,6 +12,7 @@ import type {
   BorderPairDoc,
   CityDoc,
   CityRepository,
+  CitySnapshotDoc,
   CitySummaryDoc,
   LastBatchImmediateOpRecord,
   LastBatchResult,
@@ -60,6 +61,7 @@ export interface ExecutePostCommitInput {
   clearCancelledConstructionIds: readonly number[];
   plannedPortCompletions?: readonly PlannedPortCompletion[];
   plannedSummary: CitySummaryDoc | null;
+  plannedSnapshot?: CitySnapshotDoc | null;
   ourSlot?: SlotDoc | null;
   serverNow: number;
 }
@@ -559,6 +561,12 @@ async function applyCityEndAndSummaryStage(
       stampedSeq,
     );
     if (sumRes === 'stale') return true;
+  }
+  if (input.plannedSnapshot) {
+    if (!(await isCityStillAtStampedSeq(deps.repository, city.id, stampedSeq))) {
+      return true;
+    }
+    await deps.repository.upsertCitySnapshotIfNewer(input.plannedSnapshot);
   }
   return false;
 }
