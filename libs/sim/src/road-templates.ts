@@ -373,11 +373,18 @@ function buildPlannedIntersectionItem(ctx: {
   };
 }
 
+interface HighwayLayerSegmentMeta {
+  readonly segmentId: number;
+  dirMask: number;
+  readonly isBusy: boolean;
+}
+
 interface HighwayLayerMeta {
   segmentId: number;
   dirMask: number;
   hasEndpoint: boolean;
   hasBusySegment: boolean;
+  segments: HighwayLayerSegmentMeta[];
 }
 
 interface HighwayTileLayerMeta {
@@ -421,6 +428,7 @@ function ensureHighwayLayer(
       dirMask: 0,
       hasEndpoint: false,
       hasBusySegment: info.isBusy,
+      segments: [],
     };
     entry[key] = layer;
   } else {
@@ -428,6 +436,19 @@ function ensureHighwayLayer(
     if (info.isBusy) layer.hasBusySegment = true;
   }
   return layer;
+}
+
+function upsertLayerSegmentMeta(
+  layer: HighwayLayerMeta,
+  info: { segmentId: number; isBusy: boolean },
+  dirBits: number,
+): void {
+  const existing = layer.segments.find((s) => s.segmentId === info.segmentId);
+  if (existing) {
+    existing.dirMask |= dirBits;
+    return;
+  }
+  layer.segments.push({ segmentId: info.segmentId, dirMask: dirBits, isBusy: info.isBusy });
 }
 
 function recordHighwaySlotMeta(
@@ -440,14 +461,11 @@ function recordHighwaySlotMeta(
     const t = tiles[i] ?? 0;
     const layer = ensureHighwayLayer(map, t, info);
     if (i === 0 || i === len - 1) layer.hasEndpoint = true;
-    if (i + 1 < len) {
-      const next = tiles[i + 1] ?? 0;
-      const ab = getAdjacentDir8Bit(t, next);
-      if (ab !== 0) {
-        layer.dirMask |= ab;
-        ensureHighwayLayer(map, next, info).dirMask |= getAdjacentDir8Bit(next, t);
-      }
-    }
+    let segDirMask = 0;
+    if (i > 0) segDirMask |= getAdjacentDir8Bit(t, tiles[i - 1] ?? 0);
+    if (i + 1 < len) segDirMask |= getAdjacentDir8Bit(t, tiles[i + 1] ?? 0);
+    layer.dirMask |= segDirMask;
+    upsertLayerSegmentMeta(layer, info, segDirMask);
   }
 }
 
@@ -778,6 +796,29 @@ export function detectAutoRamps(
   return ramps;
 }
 
+function findCollinearLayerMatch(
+  plannedTiles: readonly number[],
+  index: number,
+  elevated: boolean,
+  layer: HighwayLayerMeta,
+  rejectAmbiguousSingleTile = false,
+): HighwayContinuationMatch | undefined {
+  let matchedSegId: number | undefined;
+  let matchedCount = 0;
+  let hasBusySegment = false;
+  for (const seg of layer.segments) {
+    if (!isPlanTileCollinearWithDirMask(plannedTiles, index, seg.dirMask)) continue;
+    matchedSegId = seg.segmentId;
+    matchedCount += 1;
+    if (seg.isBusy) hasBusySegment = true;
+  }
+  if (matchedSegId === undefined) return undefined;
+  if (rejectAmbiguousSingleTile && plannedTiles.length <= 1 && matchedCount > 1) {
+    return undefined;
+  }
+  return { elevated, segmentId: matchedSegId, hasBusySegment };
+}
+
 function resolveHighwayTileContinuationMatch(
   plannedTiles: readonly number[],
   index: number,
@@ -794,21 +835,18 @@ function resolveHighwayTileContinuationMatch(
       sameLayer.dirMask,
     )
   ) {
-    return {
-      elevated: targetElevated,
-      segmentId: sameLayer.segmentId,
-      hasBusySegment: sameLayer.hasBusySegment,
-    };
+    return (
+      findCollinearLayerMatch(plannedTiles, index, targetElevated, sameLayer) ?? {
+        elevated: targetElevated,
+        segmentId: sameLayer.segmentId,
+        hasBusySegment: sameLayer.hasBusySegment,
+      }
+    );
   }
   const otherLayer = targetElevated ? entry.ground : entry.elevated;
-  if (otherLayer && isPlanTileCollinearWithDirMask(plannedTiles, index, otherLayer.dirMask)) {
-    return {
-      elevated: !targetElevated,
-      segmentId: otherLayer.segmentId,
-      hasBusySegment: otherLayer.hasBusySegment,
-    };
-  }
-  return undefined;
+  return otherLayer
+    ? findCollinearLayerMatch(plannedTiles, index, !targetElevated, otherLayer, true)
+    : undefined;
 }
 
 /**

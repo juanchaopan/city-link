@@ -19,7 +19,7 @@ import {
 import { previewClearForest, previewRoadPlan } from './road-planner';
 import { createInitialCitySave } from './save-codec';
 import { SimScheduler } from './scheduler';
-import { createCitySimState } from './sim-state';
+import { createCitySimState, getRoadSegment } from './sim-state';
 import { estimateChangesBuildCostFloor } from './sync-costs';
 import {
   buildBaselineChangesFromSave,
@@ -6589,5 +6589,451 @@ describe('道路地形与等级解锁校验（#30）', () => {
     expect(resB.minExpense).toBe(105_000);
     expect(resB.adjustDelta).toBe(-35_000);
     expect(resB.audit.reasons).toContain('EXPENSE_UNDERREPORTED');
+  });
+
+  it('正交高速立交升级与延长、双段 L 拐角擦角/共线延长、十字普通路升级与单格交叉升级全链路 adjustDelta === 0', () => {
+    const terrain = createFlatTestTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+
+    const assertZeroClip = (res: ReturnType<typeof verifySyncBatch>, label: string) => {
+      expect(res.adjustDelta, `${label}-adjustDelta`).toBe(0);
+      expect(res.audit.clipped, `${label}-clipped`).toBe(false);
+    };
+
+    const verifyBuildUndoAndD8Cancel = (params: {
+      label: string;
+      sim: ReturnType<typeof createCitySimState>;
+      harness: ReturnType<typeof createSimSyncServerHarness>;
+      nowRef: { value: number };
+      planInput: Parameters<typeof previewRoadPlan>[2];
+      afterCommitCheck: (
+        committed: Extract<ReturnType<typeof commitRoadPlan>, { ok: true }>,
+        plan: ReturnType<typeof previewRoadPlan>,
+      ) => void;
+    }) => {
+      const { label, sim, harness, nowRef, planInput, afterCommitCheck } = params;
+      nowRef.value += 2_000;
+      const moneyBefore = sim.money;
+      const plan1 = previewRoadPlan(sim, terrain, planInput);
+      expect(plan1.canConfirm, `${label}-plan1`).toBe(true);
+      const commit1 = commitRoadPlan(sim, terrain, plan1, nowRef.value);
+      expect(commit1.ok, `${label}-commit1`).toBe(true);
+      if (!commit1.ok) return;
+      afterCommitCheck(commit1, plan1);
+      assertZeroClip(harness.push(commit1.syncDelta, nowRef.value), `${label}-sync1`);
+      expect(harness.getState().serverMoney, `${label}-money1`).toBe(sim.money);
+
+      nowRef.value += 3_000;
+      const undo1 = undoLastAction(sim, commit1.undoRecord, nowRef.value);
+      expect(undo1.ok, `${label}-undo1`).toBe(true);
+      if (!undo1.ok) return;
+      assertZeroClip(harness.push(undo1.syncDelta, nowRef.value), `${label}-syncUndo`);
+      expect(sim.money, `${label}-undoSimMoney`).toBe(moneyBefore);
+      expect(harness.getState().serverMoney, `${label}-undoServerMoney`).toBe(moneyBefore);
+
+      nowRef.value += 2_000;
+      const plan2 = previewRoadPlan(sim, terrain, planInput);
+      const commit2 = commitRoadPlan(sim, terrain, plan2, nowRef.value);
+      expect(commit2.ok, `${label}-commit2`).toBe(true);
+      if (!commit2.ok) return;
+      assertZeroClip(harness.push(commit2.syncDelta, nowRef.value), `${label}-sync2`);
+
+      nowRef.value += 14_000;
+      for (const cId of commit2.createdConstructionIds) {
+        const cancelled = cancelConstruction(sim, cId, nowRef.value);
+        expect(cancelled.ok, `${label}-cancel-${String(cId)}`).toBe(true);
+        if (!cancelled.ok) return;
+        assertZeroClip(harness.push(cancelled.syncDelta, nowRef.value), `${label}-syncCancel`);
+        expect(harness.getState().serverMoney, `${label}-cancelMoney`).toBe(sim.money);
+      }
+    };
+
+    const setupTwoBaseRoads = (
+      roadA: Parameters<typeof previewRoadPlan>[2],
+      roadB: Parameters<typeof previewRoadPlan>[2],
+    ) => {
+      const sim = createCitySimState({ level: 8, money: 50_000_000 });
+      const harness = createSimSyncServerHarness({ level: 8, initialMoney: 50_000_000, terrain });
+      const nowRef = { value: BASE_TIME + 1_000 };
+      const cA = commitRoadPlan(sim, terrain, previewRoadPlan(sim, terrain, roadA), nowRef.value);
+      expect(cA.ok).toBe(true);
+      if (!cA.ok) throw new Error('baseA failed');
+      assertZeroClip(harness.push(cA.syncDelta, nowRef.value), 'baseA');
+      nowRef.value += 2_000;
+      const cB = commitRoadPlan(sim, terrain, previewRoadPlan(sim, terrain, roadB), nowRef.value);
+      expect(cB.ok).toBe(true);
+      if (!cB.ok) throw new Error('baseB failed');
+      assertZeroClip(harness.push(cB.syncDelta, nowRef.value), 'baseB');
+      nowRef.value += 2_000_000;
+      scheduler.tick(sim, nowRef.value);
+      return {
+        sim,
+        harness,
+        nowRef,
+        segAId: cA.createdRoadIds[0] ?? 0,
+        segBId: cB.createdRoadIds[0] ?? 0,
+        facBId: cB.createdFacilityIds[0] ?? 0,
+      };
+    };
+
+    // 1) 正交地面高速立交处升级东西向为高架（含整段 5 格升级与局部 4 格拆段升级）
+    const crossHw = setupTwoBaseRoads(
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 14, y: 10 },
+        ],
+      },
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 12, y: 8 },
+          { x: 12, y: 12 },
+        ],
+      },
+    );
+    expect(crossHw.facBId).toBeGreaterThan(0);
+
+    verifyBuildUndoAndD8Cancel({
+      label: '正交高速立交整段升级东西向为高架',
+      sim: crossHw.sim,
+      harness: crossHw.harness,
+      nowRef: crossHw.nowRef,
+      planInput: {
+        grade: 'highway',
+        elevated: true,
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 14, y: 10 },
+        ],
+      },
+      afterCommitCheck: (committed, plan) => {
+        expect(plan.roadCost).toBe(5 * 50_000);
+        expect(plan.interchanges).toHaveLength(0);
+        expect(committed.syncDelta.constructionsUpsert).toHaveLength(1);
+        expect(committed.syncDelta.constructionsUpsert[0]).toMatchObject({
+          kind: 'upgrade',
+          fromLevel: 3,
+          toLevel: 4,
+          paid: 5 * 50_000,
+        });
+        expect(getRoadSegment(crossHw.sim, crossHw.segBId)?.tiles).toHaveLength(5);
+        expect(crossHw.sim.facilities.has(crossHw.facBId)).toBe(true);
+      },
+    });
+
+    const crossHwPartial = setupTwoBaseRoads(
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 14, y: 10 },
+        ],
+      },
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 12, y: 8 },
+          { x: 12, y: 12 },
+        ],
+      },
+    );
+    verifyBuildUndoAndD8Cancel({
+      label: '正交高速立交局部拆段升级东西向为高架',
+      sim: crossHwPartial.sim,
+      harness: crossHwPartial.harness,
+      nowRef: crossHwPartial.nowRef,
+      planInput: {
+        grade: 'highway',
+        elevated: true,
+        waypoints: [
+          { x: 11, y: 10 },
+          { x: 14, y: 10 },
+        ],
+      },
+      afterCommitCheck: (committed, plan) => {
+        expect(plan.roadCost).toBe(4 * 50_000);
+        expect(committed.syncDelta.roadsRemove).toEqual([crossHwPartial.segAId]);
+        expect(committed.syncDelta.constructionsUpsert).toHaveLength(1);
+        expect(committed.syncDelta.constructionsUpsert[0]).toMatchObject({
+          kind: 'upgrade',
+          paid: 4 * 50_000,
+        });
+        expect(getRoadSegment(crossHwPartial.sim, crossHwPartial.segBId)?.tiles).toHaveLength(5);
+      },
+    });
+
+    // 2) 正交地面高速立交处同高程延长东西向：仅新建延伸格、无 0 元幽灵 build 段
+    const extendHw = setupTwoBaseRoads(
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 14, y: 10 },
+        ],
+      },
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 12, y: 8 },
+          { x: 12, y: 12 },
+        ],
+      },
+    );
+    verifyBuildUndoAndD8Cancel({
+      label: '正交高速立交同高程延长东西向',
+      sim: extendHw.sim,
+      harness: extendHw.harness,
+      nowRef: extendHw.nowRef,
+      planInput: {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 15, y: 10 },
+        ],
+      },
+      afterCommitCheck: (committed, plan) => {
+        expect(plan.roadCost).toBe(35_000);
+        expect(committed.syncDelta.constructionsUpsert).toHaveLength(1);
+        expect(committed.syncDelta.constructionsUpsert[0]).toMatchObject({
+          kind: 'build',
+          paid: 35_000,
+        });
+        expect(getRoadSegment(extendHw.sim, committed.createdRoadIds[0] ?? 0)?.tiles).toEqual([
+          tileIndexOf(15, 10),
+        ]);
+        expect(getRoadSegment(extendHw.sim, extendHw.segBId)?.tiles).toHaveLength(5);
+      },
+    });
+
+    // 3) 双段地面高速 L 拐角被高架高速 L 折线擦角穿过：3 × 85,000 + 弹立交，两段地面高速完好
+    const lCornerGraze = setupTwoBaseRoads(
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 12, y: 10 },
+        ],
+      },
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 12, y: 10 },
+          { x: 12, y: 12 },
+        ],
+      },
+    );
+    verifyBuildUndoAndD8Cancel({
+      label: '双段地面高速L拐角被高架L折线擦角穿过',
+      sim: lCornerGraze.sim,
+      harness: lCornerGraze.harness,
+      nowRef: lCornerGraze.nowRef,
+      planInput: {
+        grade: 'highway',
+        elevated: true,
+        waypoints: [
+          { x: 13, y: 10 },
+          { x: 12, y: 10 },
+          { x: 12, y: 9 },
+        ],
+      },
+      afterCommitCheck: (committed, plan) => {
+        expect(plan.roadCost).toBe(3 * 85_000);
+        expect(plan.interchanges).toHaveLength(1);
+        expect(committed.syncDelta.roadsRemove).toEqual([]);
+        expect(getRoadSegment(lCornerGraze.sim, lCornerGraze.segAId)?.tiles).toHaveLength(3);
+        expect(getRoadSegment(lCornerGraze.sim, lCornerGraze.segBId)?.tiles).toHaveLength(3);
+      },
+    });
+
+    // 4) 双段地面高速 L 拐角处沿其中一臂直线共线延长为高架：仅拆共线臂，另一垂直臂完整 3 格
+    const lCornerCollinear = setupTwoBaseRoads(
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 12, y: 10 },
+        ],
+      },
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 12, y: 10 },
+          { x: 12, y: 12 },
+        ],
+      },
+    );
+    verifyBuildUndoAndD8Cancel({
+      label: '双段地面高速L拐角沿水平臂共线延长为高架',
+      sim: lCornerCollinear.sim,
+      harness: lCornerCollinear.harness,
+      nowRef: lCornerCollinear.nowRef,
+      planInput: {
+        grade: 'highway',
+        elevated: true,
+        waypoints: [
+          { x: 12, y: 10 },
+          { x: 14, y: 10 },
+        ],
+      },
+      afterCommitCheck: (committed, plan) => {
+        expect(plan.roadCost).toBe(50_000 + 2 * 85_000);
+        expect(plan.interchanges).toHaveLength(0);
+        expect(committed.syncDelta.roadsRemove).toEqual([lCornerCollinear.segAId]);
+        expect(getRoadSegment(lCornerCollinear.sim, lCornerCollinear.segBId)?.tiles).toEqual([
+          tileIndexOf(12, 10),
+          tileIndexOf(12, 11),
+          tileIndexOf(12, 12),
+        ]);
+      },
+    });
+
+    // 5) 两条正交两车道普通路十字路口，将东西向升级为四车道：南北向完整 5 格，东西向单一连续 5 格 upgrade 工单
+    const crossNormal = setupTwoBaseRoads(
+      {
+        grade: 'two_lane',
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 14, y: 10 },
+        ],
+      },
+      {
+        grade: 'two_lane',
+        waypoints: [
+          { x: 12, y: 8 },
+          { x: 12, y: 12 },
+        ],
+      },
+    );
+    verifyBuildUndoAndD8Cancel({
+      label: '正交两车道十字路口升级东西向为四车道',
+      sim: crossNormal.sim,
+      harness: crossNormal.harness,
+      nowRef: crossNormal.nowRef,
+      planInput: {
+        grade: 'four_lane',
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 14, y: 10 },
+        ],
+      },
+      afterCommitCheck: (committed, plan) => {
+        expect(plan.roadCost).toBe(5 * 6_000);
+        expect(committed.syncDelta.roadsRemove).toEqual([crossNormal.segAId]);
+        expect(committed.syncDelta.constructionsUpsert).toHaveLength(1);
+        expect(committed.syncDelta.constructionsUpsert[0]).toMatchObject({
+          kind: 'upgrade',
+          fromLevel: 1,
+          toLevel: 2,
+          paid: 5 * 6_000,
+        });
+        expect(getRoadSegment(crossNormal.sim, crossNormal.segBId)?.tiles).toHaveLength(5);
+        const upgradingRoad = getRoadSegment(
+          crossNormal.sim,
+          committed.syncDelta.constructionsUpsert[0]?.objectId ?? 0,
+        );
+        expect(upgradingRoad).toMatchObject({
+          grade: 'two_lane',
+          status: 'upgrading',
+          tiles: [
+            tileIndexOf(10, 10),
+            tileIndexOf(11, 10),
+            tileIndexOf(12, 10),
+            tileIndexOf(13, 10),
+            tileIndexOf(14, 10),
+          ],
+        });
+      },
+    });
+
+    // 6) 单格计划落在多段相交格上（普通路十字路口单格升四车道 & 高速立交单格升高架）
+    const singleNormal = setupTwoBaseRoads(
+      {
+        grade: 'two_lane',
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 14, y: 10 },
+        ],
+      },
+      {
+        grade: 'two_lane',
+        waypoints: [
+          { x: 12, y: 8 },
+          { x: 12, y: 12 },
+        ],
+      },
+    );
+    verifyBuildUndoAndD8Cancel({
+      label: '正交两车道十字格单格升四车道',
+      sim: singleNormal.sim,
+      harness: singleNormal.harness,
+      nowRef: singleNormal.nowRef,
+      planInput: {
+        grade: 'four_lane',
+        waypoints: [{ x: 12, y: 10 }],
+      },
+      afterCommitCheck: (committed, plan) => {
+        expect(plan.roadCost).toBe(6_000);
+        expect(committed.syncDelta.constructionsUpsert).toHaveLength(1);
+        expect(committed.syncDelta.constructionsUpsert[0]).toMatchObject({
+          kind: 'upgrade',
+          paid: 6_000,
+        });
+      },
+    });
+
+    const singleHw = setupTwoBaseRoads(
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 14, y: 10 },
+        ],
+      },
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 12, y: 8 },
+          { x: 12, y: 12 },
+        ],
+      },
+    );
+    verifyBuildUndoAndD8Cancel({
+      label: '正交地面高速立交格单格新高架不截断双地面段',
+      sim: singleHw.sim,
+      harness: singleHw.harness,
+      nowRef: singleHw.nowRef,
+      planInput: {
+        grade: 'highway',
+        elevated: true,
+        waypoints: [{ x: 12, y: 10 }],
+      },
+      afterCommitCheck: (committed, plan) => {
+        expect(plan.roadCost).toBe(85_000);
+        expect(plan.interchanges).toHaveLength(0);
+        expect(committed.syncDelta.roadsRemove).toEqual([]);
+        expect(committed.syncDelta.constructionsUpsert).toHaveLength(1);
+        expect(committed.syncDelta.constructionsUpsert[0]).toMatchObject({
+          kind: 'build',
+          paid: 85_000,
+        });
+        expect(getRoadSegment(singleHw.sim, singleHw.segAId)?.tiles).toHaveLength(5);
+        expect(getRoadSegment(singleHw.sim, singleHw.segBId)?.tiles).toHaveLength(5);
+      },
+    });
   });
 });

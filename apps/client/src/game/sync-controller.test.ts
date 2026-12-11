@@ -1365,7 +1365,7 @@ describe('SyncController 城市同步主控器', () => {
     ];
     verified.buildings = [b701];
 
-    // 1a) 修复 #3：带 pending saveHeader 的压楼建路 -> 10 秒撤销
+    // 1a) 带 pending saveHeader 的压楼建路 -> 10 秒撤销
     const exproHash = await stagePendingSaveHeader();
     currentNowMs += 2_000;
     drawRoad('two_lane', 10, 10, 13, 10);
@@ -1378,7 +1378,7 @@ describe('SyncController 城市同步主控器', () => {
     expect(verified.roads).toHaveLength(0);
     expect(seenSaveHeaders).toContain(exproHash);
 
-    // 1b) 修复 #3：带 pending saveHeader 的拆段换级 + 推土机拆除 -> 10 秒撤销
+    // 1b) 带 pending saveHeader 的拆段换级 + 推土机拆除 -> 10 秒撤销
     currentNowMs += 2_000;
     drawRoad('two_lane', 10, 30, 13, 30);
     expect(build.confirmPreview(currentNowMs).ok).toBe(true);
@@ -1408,7 +1408,7 @@ describe('SyncController 城市同步主控器', () => {
     expect(verified.buildings.find((b) => b.id === 701)?.status).toBe('active');
     expect(seenSaveHeaders).toContain(demoHash);
 
-    // 2) 修复 #4a：4 格过河桥 + 6 格平地森林四车道 -> 第 12 秒 D8 按比例取消 -> 队列合并保留 6 格森林 -> 同址重修同步全程 adjustDelta === 0
+    // 2) 4 格过河桥 + 6 格平地森林四车道 -> 第 12 秒 D8 按比例取消 -> 队列合并保留 6 格森林 -> 同址重修同步全程 adjustDelta === 0
     currentNowMs += 5_000;
     drawRoad('four_lane', 20, 20, 31, 20);
     const bridgeBuild = build.confirmPreview(currentNowMs);

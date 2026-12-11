@@ -1083,4 +1083,75 @@ describe('road-planner & road-actions', () => {
     expect(diagCross.interchanges).toHaveLength(1);
     expect(diagCross.interchanges[0]?.centerTile).toBe(tileIndexOf(11, 10));
   });
+
+  it('正交高速交叉格按段精确匹配共线方向：垂直在建高速不误挡水平段，升级后立交与南北段连通不断裂', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const state = createCitySimState({ level: 8, money: 50_000_000 });
+
+    const ewCommit = commitRoadPlan(
+      state,
+      terrain,
+      previewRoadPlan(state, terrain, {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 14, y: 10 },
+        ],
+      }),
+      1_000,
+    );
+    expect(ewCommit.ok).toBe(true);
+    if (!ewCommit.ok) return;
+    scheduler.tick(state, 200_000);
+
+    // 新建垂直南北向地面高速（仍在建），不应误挡已完成水平段的同高程延长或高架升级
+    const nsCommit = commitRoadPlan(
+      state,
+      terrain,
+      previewRoadPlan(state, terrain, {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 12, y: 8 },
+          { x: 12, y: 12 },
+        ],
+      }),
+      201_000,
+    );
+    expect(nsCommit.ok).toBe(true);
+    if (!nsCommit.ok) return;
+    const nsId = nsCommit.createdRoadIds[0] ?? 0;
+
+    const ewUpgradeWhileNsBusy = previewRoadPlan(state, terrain, {
+      grade: 'highway',
+      elevated: true,
+      waypoints: [
+        { x: 10, y: 10 },
+        { x: 14, y: 10 },
+      ],
+    });
+    expect(ewUpgradeWhileNsBusy.valid).toBe(true);
+    expect(ewUpgradeWhileNsBusy.errorCodes).not.toContain('ROAD_BUSY');
+
+    // 而升级仍在建的南北段本身则准确拦截 ROAD_BUSY
+    const nsUpgradeWhileNsBusy = previewRoadPlan(state, terrain, {
+      grade: 'highway',
+      elevated: true,
+      waypoints: [
+        { x: 12, y: 8 },
+        { x: 12, y: 12 },
+      ],
+    });
+    expect(nsUpgradeWhileNsBusy.valid).toBe(false);
+    expect(nsUpgradeWhileNsBusy.errorCodes).toContain('ROAD_BUSY');
+
+    // 提交水平段高架升级并待全部完工：南北段仍保持完整 5 格且全网经立交保持单连通分量
+    const upCommit = commitRoadPlan(state, terrain, ewUpgradeWhileNsBusy, 202_000);
+    expect(upCommit.ok).toBe(true);
+    scheduler.tick(state, 3_000_000);
+    expect(getRoadSegment(state, nsId)?.tiles).toHaveLength(5);
+    expect(rebuildRoadGridAndGraph(state).componentCount).toBe(1);
+  });
 });

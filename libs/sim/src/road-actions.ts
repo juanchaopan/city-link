@@ -395,7 +395,6 @@ function shouldSplitOverlappedSegment(
     gradeChangedTiles,
   );
   if (sharedCount === 0) return false;
-  if (preview.grade === 'highway' && segElevated !== preview.elevated && hasChange) return true;
   if (sharedCount >= 2 || sharedCount === segTiles.length) return true;
   if (!hasChange) return false;
   return (
@@ -439,6 +438,21 @@ function collectSegmentsToSplit(
   return result;
 }
 
+function collectSegmentOverlapTiles(
+  seg: RoadSegmentView,
+  matchedElevatedByTile: ReadonlyMap<number, boolean>,
+  gradeChangedTiles: ReadonlySet<number>,
+  overlappedTiles: Set<number>,
+): Set<number> {
+  const segChangedTiles = new Set<number>();
+  for (const tile of seg.tiles) {
+    if (matchedElevatedByTile.get(tile) !== seg.elevated) continue;
+    overlappedTiles.add(tile);
+    if (gradeChangedTiles.has(tile)) segChangedTiles.add(tile);
+  }
+  return segChangedTiles;
+}
+
 function splitAndTrimGradeChangedSegments(ctx: RoadCommitContext): ReadonlySet<number> {
   const { state, preview, syncDelta } = ctx;
   const matchedElevatedByTile = new Map<number, boolean>();
@@ -452,14 +466,20 @@ function splitAndTrimGradeChangedSegments(ctx: RoadCommitContext): ReadonlySet<n
     }
   }
   const affected = collectSegmentsToSplit(state, preview, matchedElevatedByTile, gradeChangedTiles);
-  const overlappedIds = new Set<number>(affected.map((seg) => seg.id));
+  const overlappedTiles = new Set<number>();
 
   for (const seg of affected) {
-    if (!seg.tiles.some((tile) => gradeChangedTiles.has(tile))) continue;
+    const segChangedTiles = collectSegmentOverlapTiles(
+      seg,
+      matchedElevatedByTile,
+      gradeChangedTiles,
+      overlappedTiles,
+    );
+    if (segChangedTiles.size === 0) continue;
     ctx.roadSnapshots.push({ id: seg.id, existed: true, previous: seg });
     removeRoadSegment(state, seg.id);
     syncDelta.roadsRemove.push(seg.id);
-    for (const subTiles of extractUncoveredTileRuns(seg.tiles, gradeChangedTiles)) {
+    for (const subTiles of extractUncoveredTileRuns(seg.tiles, segChangedTiles)) {
       const trimmedId = addRoadSegment(state, {
         grade: seg.grade,
         elevated: seg.elevated,
@@ -476,7 +496,7 @@ function splitAndTrimGradeChangedSegments(ctx: RoadCommitContext): ReadonlySet<n
       });
     }
   }
-  return overlappedIds;
+  return overlappedTiles;
 }
 
 function appendUpgradeTileToSubRuns(
@@ -501,11 +521,10 @@ function appendUpgradeTileToSubRuns(
 function appendTileToSubRuns(
   runs: PlannedSubRun[],
   tile: PlannedRoadTile,
-  overlappedIds: ReadonlySet<number>,
+  overlappedTiles: ReadonlySet<number>,
   preview: RoadPlanPreview,
 ): void {
-  const isOverlapped =
-    tile.existingSegmentId !== undefined && overlappedIds.has(tile.existingSegmentId);
+  const isOverlapped = overlappedTiles.has(tile.tileIndex);
   if (isOverlapped && tile.action === 'unchanged') return;
   if (isOverlapped && (tile.action === 'upgrade' || tile.action === 'downgrade')) {
     appendUpgradeTileToSubRuns(runs, tile, preview);
@@ -521,11 +540,11 @@ function appendTileToSubRuns(
 
 function partitionPlannedRoadSubRuns(
   preview: RoadPlanPreview,
-  overlappedIds: ReadonlySet<number>,
+  overlappedTiles: ReadonlySet<number>,
 ): PlannedSubRun[] {
   const runs: PlannedSubRun[] = [];
   for (const tile of preview.tiles) {
-    appendTileToSubRuns(runs, tile, overlappedIds, preview);
+    appendTileToSubRuns(runs, tile, overlappedTiles, preview);
   }
   return runs;
 }
@@ -702,8 +721,8 @@ function commitBuildSubRun(
 }
 
 function commitSplitRoadSubPlans(ctx: RoadCommitContext, toLevel: number): void {
-  const overlappedIds = splitAndTrimGradeChangedSegments(ctx);
-  const subRuns = partitionPlannedRoadSubRuns(ctx.preview, overlappedIds);
+  const overlappedTiles = splitAndTrimGradeChangedSegments(ctx);
+  const subRuns = partitionPlannedRoadSubRuns(ctx.preview, overlappedTiles);
   const expropriatedSet = new Set<number>(ctx.preview.expropriatedBuildingIds);
   for (const sub of subRuns) {
     if (sub.kind === 'upgrade') {
