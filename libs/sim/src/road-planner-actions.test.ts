@@ -1154,4 +1154,312 @@ describe('road-planner & road-actions', () => {
     expect(getRoadSegment(state, nsId)?.tiles).toHaveLength(5);
     expect(rebuildRoadGridAndGraph(state).componentCount).toBe(1);
   });
+
+  const mustCommitRoad = (
+    state: ReturnType<typeof createCitySimState>,
+    terrain: SimTerrainView,
+    input: Parameters<typeof previewRoadPlan>[2],
+    nowMs: number,
+  ) => {
+    const plan = previewRoadPlan(state, terrain, input);
+    const res = commitRoadPlan(state, terrain, plan, nowMs);
+    if (!res.ok) throw new Error(`commitRoadPlan failed: ${res.errorCode}`);
+    return { plan, res, roadId: res.createdRoadIds[0] ?? 0 };
+  };
+
+  it('双段共线端接地面高速先升后建段时裁剪邻段重叠端点，完工后普通路穿过不按跨线桥收费且二次升级无残骸', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const state = createCitySimState({ level: 8, money: 50_000_000 });
+
+    const { roadId: segAId } = mustCommitRoad(
+      state,
+      terrain,
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 12, y: 10 },
+        ],
+      },
+      1_000,
+    );
+    scheduler.tick(state, 200_000);
+
+    const { roadId: segBId } = mustCommitRoad(
+      state,
+      terrain,
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 12, y: 10 },
+          { x: 14, y: 10 },
+        ],
+      },
+      201_000,
+    );
+    scheduler.tick(state, 400_000);
+
+    // 若先建段 segA 处于拆除中（busy），尝试升级共线邻段 segB 必须拦截 ROAD_BUSY
+    const demoA = commitDemolish(
+      state,
+      previewDemolish(state, { roadSegmentIds: [segAId] }),
+      405_000,
+    );
+    if (!demoA.ok) throw new Error('demoA failed');
+    const blockedUpB = previewRoadPlan(state, terrain, {
+      grade: 'highway',
+      elevated: true,
+      waypoints: [
+        { x: 12, y: 10 },
+        { x: 14, y: 10 },
+      ],
+    });
+    expect(blockedUpB.valid).toBe(false);
+    expect(blockedUpB.errorCodes).toContain('ROAD_BUSY');
+    expect(undoLastAction(state, demoA.undoRecord, 406_000).ok).toBe(true);
+
+    // 1) 整段升级后建段 segB 为高架高速：segA 被裁为 [(10,10),(11,10)]，不残留地面高速于 (12,10)
+    const upBInput = {
+      grade: 'highway' as const,
+      elevated: true,
+      waypoints: [
+        { x: 12, y: 10 },
+        { x: 14, y: 10 },
+      ],
+    };
+    const { plan: upBPlan, res: upBCommit } = mustCommitRoad(state, terrain, upBInput, 410_000);
+    expect(upBPlan.roadCost).toBe(3 * 50_000);
+    expect(upBCommit.syncDelta.roadsRemove).toEqual([segAId, segBId]);
+
+    const trimmedA = listRoadSegments(state).find(
+      (r) => getRoadSegment(state, r.id)?.status === 'active' && !r.elevated,
+    );
+    expect(trimmedA?.tiles).toEqual([tileIndexOf(10, 10), tileIndexOf(11, 10)]);
+
+    // 10 秒内撤销应完整恢复 segA 与 segB 各 3 格
+    expect(undoLastAction(state, upBCommit.undoRecord, 415_000).ok).toBe(true);
+    expect(getRoadSegment(state, segAId)?.tiles).toEqual([
+      tileIndexOf(10, 10),
+      tileIndexOf(11, 10),
+      tileIndexOf(12, 10),
+    ]);
+    expect(getRoadSegment(state, segBId)?.tiles).toEqual([
+      tileIndexOf(12, 10),
+      tileIndexOf(13, 10),
+      tileIndexOf(14, 10),
+    ]);
+
+    // 2) 重新提交升级并推进完工后，普通路穿过 (12,10) 按平地 1.0× 计费而非 2.5× 跨线桥
+    mustCommitRoad(state, terrain, upBInput, 420_000);
+    scheduler.tick(state, 900_000);
+
+    const crossNormalPreview = previewRoadPlan(state, terrain, {
+      grade: 'two_lane',
+      waypoints: [
+        { x: 12, y: 8 },
+        { x: 12, y: 12 },
+      ],
+    });
+    expect(crossNormalPreview.valid).toBe(true);
+    const centerTile = crossNormalPreview.tiles.find((t) => t.tileIndex === tileIndexOf(12, 10));
+    expect(centerTile).toMatchObject({ isOverpass: false, terrainKind: 'flat', unitCost: 4_000 });
+
+    // 3) 再将 segA 从 (10,10) 到 (12,10) 升为高架：全网仅剩高架高速共 5 格，无任何地面高速残骸且单连通
+    const { plan: upAPlan } = mustCommitRoad(
+      state,
+      terrain,
+      {
+        grade: 'highway',
+        elevated: true,
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 12, y: 10 },
+        ],
+      },
+      910_000,
+    );
+    expect(upAPlan.roadCost).toBe(2 * 50_000);
+    scheduler.tick(state, 1_500_000);
+
+    const finalRoads = listRoadSegments(state);
+    expect(finalRoads.every((r) => r.grade === 'highway' && r.elevated)).toBe(true);
+    expect(finalRoads.reduce((sum, r) => sum + r.tiles.length, 0)).toBe(5);
+    expect(rebuildRoadGridAndGraph(state).componentCount).toBe(1);
+  });
+
+  it('双段共线端接两车道普通路先升后建段、再升先建段无 1 格两车道残骸，且邻段在建/拆除中时准确拦截 ROAD_BUSY', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const state = createCitySimState({ level: 4, money: 500_000 });
+
+    const { roadId: segAId } = mustCommitRoad(
+      state,
+      terrain,
+      {
+        grade: 'two_lane',
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 12, y: 10 },
+        ],
+      },
+      1_000,
+    );
+    scheduler.tick(state, 20_000);
+
+    const { roadId: segBId } = mustCommitRoad(
+      state,
+      terrain,
+      {
+        grade: 'two_lane',
+        waypoints: [
+          { x: 12, y: 10 },
+          { x: 14, y: 10 },
+        ],
+      },
+      21_000,
+    );
+    scheduler.tick(state, 40_000);
+
+    // 若先建段 segA 正在拆除（busy），尝试升级后建段 segB 为四车道必须拒绝 ROAD_BUSY
+    const demoA = commitDemolish(
+      state,
+      previewDemolish(state, { roadSegmentIds: [segAId] }),
+      42_000,
+    );
+    if (!demoA.ok) throw new Error('demoA failed');
+    const busyPlan = previewRoadPlan(state, terrain, {
+      grade: 'four_lane',
+      waypoints: [
+        { x: 12, y: 10 },
+        { x: 14, y: 10 },
+      ],
+    });
+    expect(busyPlan.valid).toBe(false);
+    expect(busyPlan.errorCodes).toContain('ROAD_BUSY');
+    expect(undoLastAction(state, demoA.undoRecord, 43_000).ok).toBe(true);
+
+    // 1) 升后建段 segB 为四车道：segA 被裁为 [(10,10),(11,10)]
+    const { res: upBCommit } = mustCommitRoad(
+      state,
+      terrain,
+      {
+        grade: 'four_lane',
+        waypoints: [
+          { x: 12, y: 10 },
+          { x: 14, y: 10 },
+        ],
+      },
+      45_000,
+    );
+    expect(upBCommit.syncDelta.roadsRemove).toEqual([segAId, segBId]);
+    scheduler.tick(state, 100_000);
+
+    // 2) 再升先建段 segA（(10,10)->(12,10)）为四车道：完工后全为四车道且总格数精确为 5
+    mustCommitRoad(
+      state,
+      terrain,
+      {
+        grade: 'four_lane',
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 12, y: 10 },
+        ],
+      },
+      105_000,
+    );
+    scheduler.tick(state, 160_000);
+
+    const finalRoads = listRoadSegments(state);
+    expect(finalRoads.every((r) => r.grade === 'four_lane')).toBe(true);
+    expect(finalRoads.reduce((sum, r) => sum + r.tiles.length, 0)).toBe(5);
+    expect(rebuildRoadGridAndGraph(state).componentCount).toBe(1);
+  });
+
+  it('独立单段与正交高速立交单臂整段升级走原地快速路径，保持原 segmentId 不拆段', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const state = createCitySimState({ level: 8, money: 50_000_000 });
+
+    // 1) 独立单段两车道原地升级四车道
+    const { roadId: singleId } = mustCommitRoad(
+      state,
+      terrain,
+      {
+        grade: 'two_lane',
+        waypoints: [
+          { x: 5, y: 5 },
+          { x: 8, y: 5 },
+        ],
+      },
+      1_000,
+    );
+    scheduler.tick(state, 20_000);
+
+    const { res: singleUp } = mustCommitRoad(
+      state,
+      terrain,
+      {
+        grade: 'four_lane',
+        waypoints: [
+          { x: 5, y: 5 },
+          { x: 8, y: 5 },
+        ],
+      },
+      25_000,
+    );
+    expect(singleUp.syncDelta.roadsRemove).toEqual([]);
+    expect(singleUp.syncDelta.constructionsUpsert[0]?.objectId).toBe(singleId);
+
+    // 2) 正交地面高速立交：整段升级后建的南北臂为高架，仍走原地快速路径保留原 segmentId
+    const { roadId: ewId } = mustCommitRoad(
+      state,
+      terrain,
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 20, y: 20 },
+          { x: 24, y: 20 },
+        ],
+      },
+      30_000,
+    );
+    scheduler.tick(state, 200_000);
+
+    const { roadId: nsId } = mustCommitRoad(
+      state,
+      terrain,
+      {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 22, y: 18 },
+          { x: 22, y: 22 },
+        ],
+      },
+      205_000,
+    );
+    scheduler.tick(state, 2_500_000);
+
+    const { res: nsUp } = mustCommitRoad(
+      state,
+      terrain,
+      {
+        grade: 'highway',
+        elevated: true,
+        waypoints: [
+          { x: 22, y: 18 },
+          { x: 22, y: 22 },
+        ],
+      },
+      2_505_000,
+    );
+    expect(nsUp.syncDelta.roadsRemove).toEqual([]);
+    expect(nsUp.syncDelta.constructionsUpsert[0]?.objectId).toBe(nsId);
+    expect(getRoadSegment(state, ewId)?.tiles).toHaveLength(5);
+    expect(getRoadSegment(state, nsId)?.status).toBe('upgrading');
+  });
 });

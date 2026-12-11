@@ -257,22 +257,47 @@ interface RoadCommitContext {
   readonly syncDelta: MutableSyncDelta;
 }
 
+function collectMatchedUpgradeContext(preview: RoadPlanPreview): {
+  matchedElevatedByTile: Map<number, boolean>;
+  gradeChangedTiles: Set<number>;
+} {
+  const matchedElevatedByTile = new Map<number, boolean>();
+  const gradeChangedTiles = new Set<number>();
+  for (const tile of preview.tiles) {
+    if (tile.existingSegmentId !== undefined) {
+      matchedElevatedByTile.set(tile.tileIndex, Boolean(tile.existingElevated));
+    }
+    if (tile.action === 'upgrade' || tile.action === 'downgrade') {
+      gradeChangedTiles.add(tile.tileIndex);
+    }
+  }
+  return { matchedElevatedByTile, gradeChangedTiles };
+}
+
+function findSingleMatchedSegmentId(tiles: readonly PlannedRoadTile[]): number | undefined {
+  let onlyId: number | undefined;
+  for (const t of tiles) {
+    if (t.existingSegmentId === undefined) continue;
+    if (onlyId !== undefined && onlyId !== t.existingSegmentId) return undefined;
+    onlyId = t.existingSegmentId;
+  }
+  return onlyId;
+}
+
 function findFullMatchedExistingRoadId(
   state: CitySimState,
   preview: RoadPlanPreview,
 ): number | undefined {
   if (!preview.isUpgradeOnly && !preview.isDowngradeOnly) return undefined;
-  const ids = new Set<number>();
-  for (const t of preview.tiles) {
-    if (t.existingSegmentId !== undefined) ids.add(t.existingSegmentId);
-  }
-  if (ids.size !== 1) return undefined;
-  const onlyId = Array.from(ids)[0];
+  const onlyId = findSingleMatchedSegmentId(preview.tiles);
   if (onlyId === undefined) return undefined;
   const seg = getRoadSegment(state, onlyId);
   if (!seg) return undefined;
   const planSet = new Set(preview.pathTiles);
-  return seg.tiles.every((tile) => planSet.has(tile)) ? onlyId : undefined;
+  if (!seg.tiles.every((tile) => planSet.has(tile))) return undefined;
+  const { matchedElevatedByTile, gradeChangedTiles } = collectMatchedUpgradeContext(preview);
+  const affected = collectSegmentsToSplit(state, preview, matchedElevatedByTile, gradeChangedTiles);
+  return affected.length === 1 && affected[0]?.id === onlyId ? onlyId : undefined;
 }
 
 function commitRoadSegmentForPlan(ctx: RoadCommitContext): void {
@@ -455,16 +480,7 @@ function collectSegmentOverlapTiles(
 
 function splitAndTrimGradeChangedSegments(ctx: RoadCommitContext): ReadonlySet<number> {
   const { state, preview, syncDelta } = ctx;
-  const matchedElevatedByTile = new Map<number, boolean>();
-  const gradeChangedTiles = new Set<number>();
-  for (const tile of preview.tiles) {
-    if (tile.existingSegmentId !== undefined) {
-      matchedElevatedByTile.set(tile.tileIndex, Boolean(tile.existingElevated));
-    }
-    if (tile.action === 'upgrade' || tile.action === 'downgrade') {
-      gradeChangedTiles.add(tile.tileIndex);
-    }
-  }
+  const { matchedElevatedByTile, gradeChangedTiles } = collectMatchedUpgradeContext(preview);
   const affected = collectSegmentsToSplit(state, preview, matchedElevatedByTile, gradeChangedTiles);
   const overlappedTiles = new Set<number>();
 
@@ -546,7 +562,9 @@ function partitionPlannedRoadSubRuns(
   for (const tile of preview.tiles) {
     appendTileToSubRuns(runs, tile, overlappedTiles, preview);
   }
-  return runs;
+  return runs.filter(
+    (run) => run.kind === 'upgrade' || run.tiles.some((tile) => tile.action !== 'unchanged'),
+  );
 }
 
 function hasExpropriatedBuildingOnTiles(

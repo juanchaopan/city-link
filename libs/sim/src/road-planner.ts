@@ -20,7 +20,9 @@ import {
   createRoadOccupancyFromState,
   EMPTY_TILE_ROAD_INFO,
   getRoadUnlockLevel,
+  getTileDirMaskInPath,
   hasNormalRoadAdjacentToRect,
+  isPlanTileCollinearWithDirMask,
   isRoadGradeUnlocked,
   resolveRoadTileTerrainKind,
 } from './road-geometry';
@@ -47,7 +49,14 @@ import type {
   RampTemplateKind,
   TemplateErrorCode,
 } from './road-templates';
-import { getRoadSegment, getRoadSegmentTiles, SIM_MAP_SIZE, SIM_TILE_COUNT } from './sim-state';
+import {
+  getRoadSegment,
+  getRoadSegmentTiles,
+  OBJECT_STATUS_CODE,
+  ROAD_GRADE_CODE,
+  SIM_MAP_SIZE,
+  SIM_TILE_COUNT,
+} from './sim-state';
 import type { CitySimState } from './sim-state';
 import { getRoadCostConfig } from './sync-costs';
 import { hasForestAt, isSlopeTile, tileIndexOf } from './terrain-view';
@@ -364,6 +373,76 @@ function accumulatePlannedTile(
   acc.tiles.push(res.tile);
 }
 
+function collectNormalGradeChangeIndex(plannedTiles: readonly PlannedRoadTile[]): {
+  planTiles: number[];
+  planIndexByTile: Map<number, number>;
+  gradeChangedTiles: Set<number>;
+} {
+  const planTiles: number[] = [];
+  const planIndexByTile = new Map<number, number>();
+  const gradeChangedTiles = new Set<number>();
+  for (let i = 0; i < plannedTiles.length; i++) {
+    const t = plannedTiles[i];
+    if (!t) continue;
+    planTiles.push(t.tileIndex);
+    planIndexByTile.set(t.tileIndex, i);
+    if (t.action === 'upgrade' || t.action === 'downgrade') {
+      gradeChangedTiles.add(t.tileIndex);
+    }
+  }
+  return { planTiles, planIndexByTile, gradeChangedTiles };
+}
+
+function isBusyNormalSegmentAffected(
+  segTiles: Uint16Array,
+  planTiles: readonly number[],
+  planIndexByTile: ReadonlyMap<number, number>,
+  gradeChangedTiles: ReadonlySet<number>,
+): boolean {
+  let sharedCount = 0;
+  let lastSharedTile = -1;
+  let lastSharedPlanIdx = -1;
+  let hasChange = false;
+  for (const tile of segTiles) {
+    const planIdx = planIndexByTile.get(tile);
+    if (planIdx === undefined) continue;
+    sharedCount += 1;
+    lastSharedTile = tile;
+    lastSharedPlanIdx = planIdx;
+    if (gradeChangedTiles.has(tile)) hasChange = true;
+  }
+  if (!hasChange || sharedCount === 0) return false;
+  if (sharedCount >= 2 || sharedCount === segTiles.length || planTiles.length === 1) return true;
+  return isPlanTileCollinearWithDirMask(
+    planTiles,
+    lastSharedPlanIdx,
+    getTileDirMaskInPath(segTiles, lastSharedTile),
+  );
+}
+
+function hasBusyAffectedNormalSegment(
+  state: CitySimState,
+  plannedTiles: readonly PlannedRoadTile[],
+): boolean {
+  const { planTiles, planIndexByTile, gradeChangedTiles } =
+    collectNormalGradeChangeIndex(plannedTiles);
+  if (gradeChangedTiles.size === 0) return false;
+  const { roads } = state;
+  for (let slot = 0; slot < roads.count; slot++) {
+    if (
+      roads.grade[slot] === ROAD_GRADE_CODE.HIGHWAY ||
+      roads.status[slot] === OBJECT_STATUS_CODE.ACTIVE
+    ) {
+      continue;
+    }
+    const segTiles = getRoadSegmentTiles(state, slot);
+    if (isBusyNormalSegmentAffected(segTiles, planTiles, planIndexByTile, gradeChangedTiles)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function evaluatePlannedRoadTiles(ctx: {
   state: CitySimState;
   classifiedTiles: readonly ClassifiedRoadTile[];
@@ -390,6 +469,14 @@ function evaluatePlannedRoadTiles(ctx: {
   const stepCtx = { ...ctx, planLength: ctx.classifiedTiles.length, newMaint };
   for (const tile of ctx.classifiedTiles) {
     accumulatePlannedTile(tile, stepCtx, acc);
+  }
+  if (
+    ctx.grade !== 'highway' &&
+    !acc.hasBusyRoad &&
+    (acc.hasUpgrade || acc.hasDowngrade) &&
+    hasBusyAffectedNormalSegment(ctx.state, acc.tiles)
+  ) {
+    acc.hasBusyRoad = true;
   }
   return acc;
 }

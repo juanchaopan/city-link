@@ -17,9 +17,10 @@ import {
   undoLastAction,
 } from './road-actions';
 import { previewClearForest, previewRoadPlan } from './road-planner';
+import { rebuildRoadGridAndGraph } from './road-graph';
 import { createInitialCitySave } from './save-codec';
 import { SimScheduler } from './scheduler';
-import { createCitySimState, getRoadSegment } from './sim-state';
+import { createCitySimState, getRoadSegment, listRoadSegments } from './sim-state';
 import { estimateChangesBuildCostFloor } from './sync-costs';
 import {
   buildBaselineChangesFromSave,
@@ -7034,6 +7035,272 @@ describe('道路地形与等级解锁校验（#30）', () => {
         expect(getRoadSegment(singleHw.sim, singleHw.segAId)?.tiles).toHaveLength(5);
         expect(getRoadSegment(singleHw.sim, singleHw.segBId)?.tiles).toHaveLength(5);
       },
+    });
+  });
+
+  it('双段共线端接地面高速与两车道普通路先升后建段再升先建段全链路零残骸且 adjustDelta === 0', () => {
+    const terrain = createFlatTestTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+
+    const assertZeroClip = (res: ReturnType<typeof verifySyncBatch>, label: string) => {
+      expect(res.adjustDelta, `${label}-adjustDelta`).toBe(0);
+      expect(res.audit.clipped, `${label}-clipped`).toBe(false);
+    };
+
+    const commitAndSync = (
+      sim: ReturnType<typeof createCitySimState>,
+      harness: ReturnType<typeof createSimSyncServerHarness>,
+      input: Parameters<typeof previewRoadPlan>[2],
+      nowMs: number,
+      label: string,
+    ) => {
+      const committed = commitRoadPlan(sim, terrain, previewRoadPlan(sim, terrain, input), nowMs);
+      if (!committed.ok) throw new Error(`${label} failed: ${committed.errorCode}`);
+      assertZeroClip(harness.push(committed.syncDelta, nowMs), label);
+      return committed;
+    };
+
+    const syncCompletedRoad = (
+      sim: ReturnType<typeof createCitySimState>,
+      harness: ReturnType<typeof createSimSyncServerHarness>,
+      roadId: number,
+      nowMs: number,
+      label: string,
+    ) => {
+      const seg = getRoadSegment(sim, roadId);
+      if (!seg) throw new Error(`${label} missing road ${String(roadId)}`);
+      assertZeroClip(
+        harness.push(
+          {
+            moneyDelta: 0,
+            expenseReported: 0,
+            roadsUpsert: [
+              {
+                id: seg.id,
+                grade: seg.grade,
+                elevated: seg.elevated,
+                tiles: [...seg.tiles],
+                length: seg.length,
+              },
+            ],
+            roadsRemove: [],
+            objectsUpsert: [],
+            objectsRemove: [],
+            buildingsUpsert: [],
+            buildingsRemove: [],
+            constructionsUpsert: [],
+            cancelledConstructionIds: [],
+            clearedForestTiles: 0,
+          },
+          nowMs,
+        ),
+        label,
+      );
+    };
+
+    const undoAndSync = (
+      sim: ReturnType<typeof createCitySimState>,
+      harness: ReturnType<typeof createSimSyncServerHarness>,
+      undoRecord: Parameters<typeof undoLastAction>[1],
+      nowMs: number,
+      label: string,
+    ) => {
+      const res = undoLastAction(sim, undoRecord, nowMs);
+      if (!res.ok) throw new Error(`${label} failed`);
+      assertZeroClip(harness.push(res.syncDelta, nowMs), label);
+    };
+
+    const cancelAndSync = (
+      sim: ReturnType<typeof createCitySimState>,
+      harness: ReturnType<typeof createSimSyncServerHarness>,
+      constructionId: number | undefined,
+      nowMs: number,
+      label: string,
+    ) => {
+      const res = cancelConstruction(sim, constructionId ?? 0, nowMs);
+      if (!res.ok) throw new Error(`${label} failed`);
+      assertZeroClip(harness.push(res.syncDelta, nowMs), label);
+    };
+
+    const runCollinearUpgradeLifecycle = (params: {
+      label: string;
+      level: number;
+      initialMoney: number;
+      baseGrade: 'highway' | 'two_lane';
+      targetGrade: 'highway' | 'four_lane';
+      targetElevated: boolean;
+      buildTickMs: number;
+      upgradeTickMs: number;
+      d8CancelDelayMs: number;
+      expectedDailyMaintPerTile: number;
+      afterFirstUpgradeDone?: (sim: ReturnType<typeof createCitySimState>) => void;
+    }) => {
+      const sim = createCitySimState({ level: params.level, money: params.initialMoney });
+      const harness = createSimSyncServerHarness({
+        level: params.level,
+        initialMoney: params.initialMoney,
+        terrain,
+      });
+      let now = BASE_TIME + 1_000;
+      const segA = commitAndSync(
+        sim,
+        harness,
+        {
+          grade: params.baseGrade,
+          elevated: false,
+          waypoints: [
+            { x: 10, y: 10 },
+            { x: 12, y: 10 },
+          ],
+        },
+        now,
+        `${params.label}-buildA`,
+      );
+      now += params.buildTickMs;
+      scheduler.tick(sim, now);
+
+      const segB = commitAndSync(
+        sim,
+        harness,
+        {
+          grade: params.baseGrade,
+          elevated: false,
+          waypoints: [
+            { x: 12, y: 10 },
+            { x: 14, y: 10 },
+          ],
+        },
+        now,
+        `${params.label}-buildB`,
+      );
+      now += params.buildTickMs;
+      scheduler.tick(sim, now);
+
+      const [segAId = 0] = segA.createdRoadIds;
+      const [segBId = 0] = segB.createdRoadIds;
+      const upBInput = {
+        grade: params.targetGrade,
+        elevated: params.targetElevated,
+        waypoints: [
+          { x: 12, y: 10 },
+          { x: 14, y: 10 },
+        ],
+      };
+
+      // 升后建段 segB + 10s 撤销
+      const moneyBeforeUp = sim.money;
+      now += 2_000;
+      const upB1 = commitAndSync(sim, harness, upBInput, now, `${params.label}-upB1`);
+      expect(upB1.syncDelta.roadsRemove).toEqual([segAId, segBId]);
+      expect(harness.getState().serverMoney).toBe(sim.money);
+
+      now += 3_000;
+      undoAndSync(sim, harness, upB1.undoRecord, now, `${params.label}-undoB1`);
+      expect(sim.money).toBe(moneyBeforeUp);
+      expect(harness.getState().serverMoney).toBe(moneyBeforeUp);
+      expect(getRoadSegment(sim, segAId)?.tiles).toHaveLength(3);
+      expect(getRoadSegment(sim, segBId)?.tiles).toHaveLength(3);
+
+      // 重升 segB + 超过 10s 后 D8 按比例取消并校验 RoadGraph 连通
+      now += 2_000;
+      const upB2 = commitAndSync(sim, harness, upBInput, now, `${params.label}-upB2`);
+      now += params.d8CancelDelayMs;
+      cancelAndSync(sim, harness, upB2.createdConstructionIds[0], now, `${params.label}-cancelB2`);
+      expect(harness.getState().serverMoney).toBe(sim.money);
+      expect(rebuildRoadGridAndGraph(sim).componentCount).toBe(1);
+
+      // 再次升 segB 完工 -> 再升 segA 完工 -> 全网精确 5 格目标规格与维护费
+      now += 2_000;
+      const upB3 = commitAndSync(sim, harness, upBInput, now, `${params.label}-upB3`);
+      now += params.upgradeTickMs;
+      scheduler.tick(sim, now);
+      syncCompletedRoad(
+        sim,
+        harness,
+        upB3.syncDelta.constructionsUpsert[0]?.objectId ?? 0,
+        now,
+        `${params.label}-upB3-done`,
+      );
+      params.afterFirstUpgradeDone?.(sim);
+
+      now += 2_000;
+      const upA = commitAndSync(
+        sim,
+        harness,
+        {
+          grade: params.targetGrade,
+          elevated: params.targetElevated,
+          waypoints: [
+            { x: 10, y: 10 },
+            { x: 12, y: 10 },
+          ],
+        },
+        now,
+        `${params.label}-upA`,
+      );
+      now += params.upgradeTickMs;
+      scheduler.tick(sim, now);
+      syncCompletedRoad(
+        sim,
+        harness,
+        upA.syncDelta.constructionsUpsert[0]?.objectId ?? 0,
+        now,
+        `${params.label}-upA-done`,
+      );
+
+      const verifiedRoads = harness.getState().verified.roads;
+      expect(
+        verifiedRoads.every(
+          (r) => r.grade === params.targetGrade && r.elevated === params.targetElevated,
+        ),
+      ).toBe(true);
+      expect(verifiedRoads.reduce((sum, r) => sum + r.tiles.length, 0)).toBe(5);
+      expect(harness.getState().verified.totals.hourlyMaintenanceFloor).toBe(
+        Math.floor((5 * params.expectedDailyMaintPerTile) / 24),
+      );
+      expect(listRoadSegments(sim).reduce((sum, r) => sum + r.tiles.length, 0)).toBe(5);
+      expect(rebuildRoadGridAndGraph(sim).componentCount).toBe(1);
+    };
+
+    runCollinearUpgradeLifecycle({
+      label: 'hw',
+      level: 8,
+      initialMoney: 50_000_000,
+      baseGrade: 'highway',
+      targetGrade: 'highway',
+      targetElevated: true,
+      buildTickMs: 200_000,
+      upgradeTickMs: 500_000,
+      d8CancelDelayMs: 14_000,
+      expectedDailyMaintPerTile:
+        BALANCE_CONFIG_V1.money.transportInfra.highwayElevated.dailyMaintenance,
+      afterFirstUpgradeDone: (sim) => {
+        const crossAt12 = previewRoadPlan(sim, terrain, {
+          grade: 'two_lane',
+          waypoints: [
+            { x: 12, y: 8 },
+            { x: 12, y: 12 },
+          ],
+        });
+        expect(crossAt12.tiles.find((t) => t.tileIndex === tileIndexOf(12, 10))?.isOverpass).toBe(
+          false,
+        );
+        expect(crossAt12.roadCost).toBe(5 * 4_000);
+      },
+    });
+
+    runCollinearUpgradeLifecycle({
+      label: 'norm',
+      level: 4,
+      initialMoney: 500_000,
+      baseGrade: 'two_lane',
+      targetGrade: 'four_lane',
+      targetElevated: false,
+      buildTickMs: 20_000,
+      upgradeTickMs: 60_000,
+      d8CancelDelayMs: 12_000,
+      expectedDailyMaintPerTile:
+        BALANCE_CONFIG_V1.money.transportInfra.fourLaneRoad.dailyMaintenance,
     });
   });
 });
