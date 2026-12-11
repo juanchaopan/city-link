@@ -12,6 +12,7 @@ import {
   BALANCE_CONFIG_V1,
   CONFIG_VERSION,
   decodeVerifiedState,
+  encodeVerifiedState,
   TERRAIN_SURFACE,
   tileIndexOf,
 } from '@city-link/sim';
@@ -549,5 +550,197 @@ describe('city.sync 道路按需地形缓存与防作弊端到端验证（#30）
 
     expect(getTerrainSpy).toHaveBeenCalledTimes(1);
     expect(syncUpgrade.adjustDelta).toBe(-3_000);
+  });
+
+  it('终审复查修复 #4：普通设施新建与旧 CTVF 拆路/拆设施均按需加载地形（杜绝设施绕过清林费与拆除漏记已清森林）', async () => {
+    let nowMs = 1_700_000_000_000;
+    const baseServer = createMemoryServer({ now: () => nowMs });
+    const created = await createCityOnServer(baseServer, 'openid-fac-remove-terrain', '清林拆除城');
+    const db = baseServer.database;
+    const slotDoc = mustPresent(db.slots.get(created.slotId), 'slot');
+    const terrainFileId = mustPresent(slotDoc.terrain_file_id, 'terrain_file_id');
+    db.terrainFiles.set(terrainFileId, buildControlledTerrainBytes());
+
+    const makeFreshApp = () => {
+      const terrainStorage = createMemoryTerrainStorage(db);
+      const getTerrainSpy = vi.spyOn(terrainStorage, 'getTerrainFile');
+      const app = createGameApp({
+        now: () => nowMs,
+        generateId: createMemoryIdGenerator('fr'),
+        hashOpenid: memoryHashOpenid,
+        moderator: createMemoryContentModerator(),
+        identityRepository: createMemoryIdentityRepository(db),
+        terrainStorage,
+        verifiedStorage: createMemoryVerifiedStorage(db),
+        worldRepository: createMemoryWorldRepository(db),
+        cityRepository: createMemoryCityRepository(db),
+        tradeRepository: createMemoryTradeRepository(db),
+        jobRepository: createMemoryJobQueueRepository(db),
+        switchRepository: createMemoryOpsSwitchRepository(db),
+        conflictRetryDelayMs: 1,
+      });
+      return { app, getTerrainSpy };
+    };
+    const player = mustPresent(db.players.get(created.playerId), 'player');
+    const policeCost = BALANCE_CONFIG_V1.money.publicServices.policeStation.buildCost;
+    const perForest = BALANCE_CONFIG_V1.money.clearForestPerTile;
+
+    // 1. 全新空缓存 app 同步普通设施（警局 2x2 落在 (0,5)-(1,6)，踩中 y=5 的 (0,5),(1,5) 共 2 格原生森林），客户端谎报 clearedForestTiles=0
+    nowMs += 30_000;
+    const { app: app1, getTerrainSpy: spy1 } = makeFreshApp();
+    const resFac = await app1.city.syncCity({
+      player,
+      request: makeSyncReq(
+        {
+          cityId: created.cityId,
+          sessionId: created.sessionId,
+          batchId: 'b-fac-forest',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          moneyDelta: -policeCost,
+          expenseReported: policeCost,
+          changes: emptyChanges({
+            objectsUpsert: [
+              {
+                id: 50,
+                kind: 'public_service',
+                subtype: 'policeStation',
+                level: 1,
+                anchorX: 0,
+                anchorY: 5,
+                width: 2,
+                depth: 2,
+                status: 'constructing',
+                startedAt: nowMs,
+                finishAt: nowMs + 30_000,
+              },
+            ],
+            clearedForestTiles: 0,
+          }),
+        },
+      ),
+    });
+    expect(spy1).toHaveBeenCalledTimes(1);
+    expect(resFac.adjustDelta).toBe(-(2 * perForest));
+
+    // 2. 铺设道路覆盖原生森林 (2,5)-(3,5)，然后把已核文件的 clearedForestRuns 清空以模拟旧版 CTVF
+    const twoLane = BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.buildCost;
+    const resRoad = await app1.city.syncCity({
+      player,
+      request: makeSyncReq(
+        {
+          cityId: created.cityId,
+          sessionId: created.sessionId,
+          batchId: 'b-road-forest',
+          syncSeq: 1,
+          clientSentAt: nowMs,
+        },
+        {
+          moneyDelta: -(2 * twoLane + 2 * perForest),
+          expenseReported: 2 * twoLane + 2 * perForest,
+          changes: emptyChanges({
+            roadsUpsert: [
+              {
+                id: 60,
+                grade: 'two_lane',
+                elevated: false,
+                tiles: [tileIndexOf(2, 5), tileIndexOf(3, 5)],
+                length: 2,
+              },
+            ],
+            clearedForestTiles: 2,
+          }),
+        },
+      ),
+    });
+    expect(resRoad.adjustDelta).toBe(0);
+
+    // 模拟旧版 CTVF（尚无 clearedForestRuns，但道路 60 与设施 50 已存在于已核数据）
+    const cityDoc = mustPresent(db.cities.get(created.cityId), 'city');
+    const verifiedFile = mustPresent(cityDoc.verified_file, 'verified_file');
+    const currentVerified = decodeVerifiedState(
+      mustPresent(await baseServer.downloadCloudFile(verifiedFile), 'verified bytes'),
+    );
+    db.verifiedFiles.set(
+      verifiedFile,
+      encodeVerifiedState({ ...currentVerified, clearedForestRuns: [] }),
+    );
+
+    // 3. 全新空缓存 app 仅提交 roadsRemove=[60] 与 objectsRemove=[50] -> 必须按需加载地形并补记 (0..3, 5) 为已清森林
+    const { app: app2, getTerrainSpy: spy2 } = makeFreshApp();
+    const resRemove = await app2.city.syncCity({
+      player,
+      request: makeSyncReq(
+        {
+          cityId: created.cityId,
+          sessionId: created.sessionId,
+          batchId: 'b-remove-legacy',
+          syncSeq: 2,
+          clientSentAt: nowMs,
+        },
+        {
+          changes: emptyChanges({
+            roadsRemove: [60],
+            objectsRemove: [50],
+          }),
+        },
+      ),
+    });
+    expect(spy2).toHaveBeenCalledTimes(1);
+    expect(resRemove.syncSeq).toBe(3);
+
+    const updatedFile = mustPresent(db.cities.get(created.cityId)?.verified_file, 'updated_file');
+    const afterRemoveState = decodeVerifiedState(
+      mustPresent(await baseServer.downloadCloudFile(updatedFile), 'afterRemove bytes'),
+    );
+    expect(afterRemoveState.clearedForestRuns).toEqual([{ start: tileIndexOf(0, 5), count: 4 }]);
+
+    // 4. 在拆除原址重修道路与设施且 clearedForestTiles=0 -> 不二次收取清林费
+    const resRebuild = await app2.city.syncCity({
+      player,
+      request: makeSyncReq(
+        {
+          cityId: created.cityId,
+          sessionId: created.sessionId,
+          batchId: 'b-rebuild-after-remove',
+          syncSeq: 3,
+          clientSentAt: nowMs,
+        },
+        {
+          moneyDelta: -(policeCost + 2 * twoLane),
+          expenseReported: policeCost + 2 * twoLane,
+          changes: emptyChanges({
+            objectsUpsert: [
+              {
+                id: 51,
+                kind: 'public_service',
+                subtype: 'policeStation',
+                level: 1,
+                anchorX: 0,
+                anchorY: 5,
+                width: 2,
+                depth: 2,
+                status: 'constructing',
+                startedAt: nowMs,
+                finishAt: nowMs + 30_000,
+              },
+            ],
+            roadsUpsert: [
+              {
+                id: 61,
+                grade: 'two_lane',
+                elevated: false,
+                tiles: [tileIndexOf(2, 5), tileIndexOf(3, 5)],
+                length: 2,
+              },
+            ],
+            clearedForestTiles: 0,
+          }),
+        },
+      ),
+    });
+    expect(resRebuild.adjustDelta).toBe(0);
   });
 });

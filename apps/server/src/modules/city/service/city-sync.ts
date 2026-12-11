@@ -360,16 +360,15 @@ async function loadBaselineUnappliedCredits(params: {
 }
 
 function changesNeedTerrain(changes: SyncChanges): boolean {
-  if (changes.roadsUpsert.length > 0 || changes.clearedForestTiles > 0) {
-    return true;
-  }
-  if (changes.constructionsUpsert.some((c) => c.kind === 'upgrade')) {
-    return true;
-  }
-  return changes.objectsUpsert.some(
-    (obj) =>
-      obj.kind === 'transport_facility' &&
-      (obj.subtype === 'ramp' || obj.subtype === 'interchange'),
+  return (
+    changes.roadsUpsert.length > 0 ||
+    changes.roadsRemove.length > 0 ||
+    changes.objectsUpsert.length > 0 ||
+    changes.objectsRemove.length > 0 ||
+    changes.clearedForestTiles > 0 ||
+    changes.constructionsCancel.cancelledIds.length > 0 ||
+    changes.constructionsCancel.clientCancelledBorderConstructionIds.length > 0 ||
+    changes.constructionsUpsert.some((c) => c.kind === 'upgrade')
   );
 }
 
