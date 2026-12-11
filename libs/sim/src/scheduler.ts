@@ -1,0 +1,385 @@
+/**
+ * 固定 4 ms 帧预算的分片模拟调度器（SimScheduler）。
+ *
+ * 按优先级调度三类任务：
+ * 1. realtime（每帧优先）：工程完工、拆除撤销期满生效、搬空楼到期移除、脏路网重建；
+ * 2. hourly（跨游戏整点入队）：按步分片，超帧预算留待下一帧续跑；
+ * 3. daily（按 24 个游戏小时槽位分摊）：在当帧整点队列清空后按剩余预算分片执行。
+ *
+ * 严禁内部直接读取 Date，帧耗时完全由调用方注入的纯数字时钟回调 `nowMs` 度量。
+ */
+
+import type { ConstructionKind, SyncConstruction } from '@city-link/protocol';
+import { BALANCE_CONFIG_V1 } from './config/balance-v1';
+import type { BalanceConfig } from './config/types';
+import { rebuildRoadGridAndGraph } from './road-graph';
+import {
+  removeBuilding,
+  removeConstruction,
+  removeFacility,
+  removeRailSegment,
+  removeRoadSegment,
+  setRoadSegmentStatus,
+} from './sim-state';
+import type { CitySimState } from './sim-state';
+
+/** 默认每帧模拟时间预算（毫秒）。 */
+export const DEFAULT_FRAME_BUDGET_MS = 4;
+
+/** 工程完工结构化事件（供 UI 提示及后续 #34 站内信消费）。 */
+export interface ConstructionCompletedEvent {
+  readonly type: 'construction_completed';
+  readonly constructionId: number;
+  readonly objectId: number;
+  readonly kind: Extract<ConstructionKind, 'build' | 'upgrade'>;
+  readonly startedAt: number;
+  readonly finishAt: number;
+  readonly durationSec: number;
+  /** 工期是否严格超过 10 分钟阈值（`config.time.operation.completionMailThresholdSec`）。 */
+  readonly exceedsMailThreshold: boolean;
+}
+
+/** 拆除过 10 秒撤销窗口后正式移除事件。 */
+export interface DemolitionFinalizedEvent {
+  readonly type: 'demolition_finalized';
+  readonly constructionId: number;
+  readonly objectId: number;
+  readonly finalizedAt: number;
+}
+
+/** 被征收或断路建筑搬空到期移除事件。 */
+export interface VacatingRemovedEvent {
+  readonly type: 'vacating_removed';
+  readonly objectId: number;
+  readonly removedAt: number;
+}
+
+/** 路网图重建完成事件。 */
+export interface RoadGraphRebuiltEvent {
+  readonly type: 'road_graph_rebuilt';
+  readonly nodeCount: number;
+  readonly edgeCount: number;
+  readonly componentCount: number;
+}
+
+/** 调度器产出的结构化事件联合类型。 */
+export type SimSchedulerEvent =
+  | ConstructionCompletedEvent
+  | DemolitionFinalizedEvent
+  | VacatingRemovedEvent
+  | RoadGraphRebuiltEvent;
+
+/** 分片任务执行上下文。 */
+export interface SimTaskContext {
+  readonly state: CitySimState;
+  readonly simNowMs: number;
+  readonly gameHour: number;
+  readonly config: BalanceConfig;
+  readonly events: SimSchedulerEvent[];
+}
+
+/** 实时/整点/全天步骤处理器签名。 */
+export type SimStepHandler = (ctx: SimTaskContext) => void;
+
+/** 构造 SimScheduler 的配置项。 */
+export interface SimSchedulerOptions {
+  /** 单调毫秒时钟回调（不直接读取 Date）。 */
+  readonly nowMs: () => number;
+  /** 单帧模拟预算（毫秒，默认 4 ms）。 */
+  readonly frameBudgetMs?: number;
+  /** 数值配置（默认 BALANCE_CONFIG_V1）。 */
+  readonly config?: BalanceConfig;
+}
+
+/** 单次 `tick()` 的执行摘要。 */
+export interface SimTickResult {
+  readonly events: SimSchedulerEvent[];
+  readonly realtimeCompleted: boolean;
+  readonly hourlyStepsRun: number;
+  readonly dailyStepsRun: number;
+  readonly pendingHourlySteps: number;
+  readonly pendingDailySteps: number;
+  readonly budgetExhausted: boolean;
+  readonly elapsedMs: number;
+}
+
+interface RegisteredStep {
+  readonly name: string;
+  readonly run: SimStepHandler;
+}
+
+interface QueuedStep {
+  readonly gameHour: number;
+  readonly step: RegisteredStep;
+}
+
+function gameHourOf(simTimeSec: number, secPerGameHour: number): number {
+  if (simTimeSec <= 0) return 0;
+  return Math.trunc(simTimeSec / secPerGameHour);
+}
+
+function activateCompletedTarget(state: CitySimState, objectId: number, finishAt: number): void {
+  if (setRoadSegmentStatus(state, objectId, 'active')) return;
+  const facility = state.facilities.get(objectId);
+  if (facility) {
+    facility.status = 'active';
+    if (
+      facility.kind === 'transport_facility' &&
+      (facility.subtype === 'ramp' || facility.subtype === 'interchange')
+    ) {
+      state.roadGraphDirty = true;
+    }
+    return;
+  }
+  const building = state.buildings.get(objectId);
+  if (building) {
+    building.status = 'active';
+    building.statusSince = finishAt;
+  }
+}
+
+function removeDemolishedTarget(state: CitySimState, objectId: number): void {
+  if (removeRoadSegment(state, objectId)) return;
+  if (removeFacility(state, objectId)) return;
+  if (removeBuilding(state, objectId)) return;
+  removeRailSegment(state, objectId);
+}
+
+function processSingleConstruction(
+  state: CitySimState,
+  c: SyncConstruction,
+  simNowMs: number,
+  config: BalanceConfig,
+  events: SimSchedulerEvent[],
+): void {
+  if (c.kind === 'demolish') {
+    if (c.undoUntil < simNowMs) {
+      removeDemolishedTarget(state, c.objectId);
+      removeConstruction(state, c.id);
+      events.push({
+        type: 'demolition_finalized',
+        constructionId: c.id,
+        objectId: c.objectId,
+        finalizedAt: simNowMs,
+      });
+    }
+    return;
+  }
+  if (c.finishAt > simNowMs) return;
+
+  activateCompletedTarget(state, c.objectId, c.finishAt);
+  removeConstruction(state, c.id);
+  const durationMs = Math.max(0, c.finishAt - c.startedAt);
+  const thresholdMs = config.time.operation.completionMailThresholdSec * 1_000;
+  events.push({
+    type: 'construction_completed',
+    constructionId: c.id,
+    objectId: c.objectId,
+    kind: c.kind,
+    startedAt: c.startedAt,
+    finishAt: c.finishAt,
+    durationSec: Math.trunc(durationMs / 1_000),
+    exceedsMailThreshold: durationMs > thresholdMs,
+  });
+}
+
+function processDueConstructions(
+  state: CitySimState,
+  simNowMs: number,
+  config: BalanceConfig,
+  events: SimSchedulerEvent[],
+): void {
+  const ordered = Array.from(state.constructions.values()).sort((a, b) => a.id - b.id);
+  for (const c of ordered) {
+    processSingleConstruction(state, c, simNowMs, config, events);
+  }
+}
+
+function processDueVacatingObjects(
+  state: CitySimState,
+  simNowMs: number,
+  config: BalanceConfig,
+  events: SimSchedulerEvent[],
+): void {
+  const vacateMs = config.time.constructionSec.expropriateOrDisconnectVacate * 1_000;
+  const buildings = Array.from(state.buildings.values()).sort((a, b) => a.id - b.id);
+  for (const b of buildings) {
+    if (b.status === 'vacating' && b.statusSince + vacateMs <= simNowMs) {
+      removeBuilding(state, b.id);
+      events.push({
+        type: 'vacating_removed',
+        objectId: b.id,
+        removedAt: simNowMs,
+      });
+    }
+  }
+}
+
+/** 分片帧预算模拟调度器。 */
+export class SimScheduler {
+  private readonly nowMs: () => number;
+  private readonly frameBudgetMs: number;
+  private readonly config: BalanceConfig;
+  private readonly realtimeHandlers: RegisteredStep[] = [];
+  private readonly hourlyHandlers: RegisteredStep[] = [];
+  private readonly dailySlots: RegisteredStep[][];
+  private readonly hourlyQueue: QueuedStep[] = [];
+  private readonly dailyQueue: QueuedStep[] = [];
+  private lastGameHour: number | null = null;
+
+  constructor(options: SimSchedulerOptions) {
+    this.nowMs = options.nowMs;
+    this.frameBudgetMs = options.frameBudgetMs ?? DEFAULT_FRAME_BUDGET_MS;
+    this.config = options.config ?? BALANCE_CONFIG_V1;
+    const hoursPerDay = this.config.time.calendar.gameHoursPerDay;
+    this.dailySlots = Array.from({ length: hoursPerDay }, () => []);
+  }
+
+  /** 注册实时阶段自定义处理器（每帧优先执行）。 */
+  registerRealtimeStep(name: string, run: SimStepHandler): void {
+    this.realtimeHandlers.push({ name, run });
+  }
+
+  /** 注册整点分片步骤处理器（按注册顺序跨帧续跑）。 */
+  registerHourlyStep(name: string, run: SimStepHandler): void {
+    this.hourlyHandlers.push({ name, run });
+  }
+
+  /** 注册全天 24 小时分摊槽位（`0 <= hourSlot < gameHoursPerDay`）的处理器。 */
+  registerDailyStep(hourSlot: number, name: string, run: SimStepHandler): void {
+    const hoursPerDay = this.dailySlots.length;
+    if (!Number.isSafeInteger(hourSlot) || hourSlot < 0 || hourSlot >= hoursPerDay) {
+      throw new RangeError(
+        `Daily hourSlot out of range [0, ${String(hoursPerDay - 1)}]: ${String(hourSlot)}`,
+      );
+    }
+    this.dailySlots[hourSlot]?.push({ name, run });
+  }
+
+  /** 读档后同步调度器已处理的游戏小时游标并清空待跑队列。 */
+  initializeFromState(state: CitySimState): void {
+    this.hourlyQueue.length = 0;
+    this.dailyQueue.length = 0;
+    this.lastGameHour = gameHourOf(state.simTime, this.config.time.calendar.secPerGameHour);
+  }
+
+  /** 查询当前待续跑的整点/全天队列深度。 */
+  getPendingCounts(): { readonly hourly: number; readonly daily: number } {
+    return { hourly: this.hourlyQueue.length, daily: this.dailyQueue.length };
+  }
+
+  private enqueueCrossedHours(state: CitySimState, deltaSimSec: number): number {
+    const secPerHour = this.config.time.calendar.secPerGameHour;
+    const hoursPerDay = this.dailySlots.length;
+    this.lastGameHour ??= gameHourOf(state.simTime, secPerHour);
+    if (deltaSimSec > 0) {
+      state.simTime += deltaSimSec;
+    }
+    const currentHour = gameHourOf(state.simTime, secPerHour);
+    if (currentHour > this.lastGameHour) {
+      for (let h = this.lastGameHour + 1; h <= currentHour; h++) {
+        for (const step of this.hourlyHandlers) {
+          this.hourlyQueue.push({ gameHour: h, step });
+        }
+        const slot = this.dailySlots[h % hoursPerDay] ?? [];
+        for (const step of slot) {
+          this.dailyQueue.push({ gameHour: h, step });
+        }
+      }
+      this.lastGameHour = currentHour;
+    }
+    return currentHour;
+  }
+
+  private runRealtimePhase(
+    state: CitySimState,
+    simNowMs: number,
+    currentHour: number,
+    events: SimSchedulerEvent[],
+  ): void {
+    processDueConstructions(state, simNowMs, this.config, events);
+    processDueVacatingObjects(state, simNowMs, this.config, events);
+    const ctx: SimTaskContext = {
+      state,
+      simNowMs,
+      gameHour: currentHour,
+      config: this.config,
+      events,
+    };
+    for (const handler of this.realtimeHandlers) {
+      handler.run(ctx);
+    }
+    if (state.roadGraphDirty) {
+      const graph = rebuildRoadGridAndGraph(state, this.config);
+      events.push({
+        type: 'road_graph_rebuilt',
+        nodeCount: graph.nodeCount,
+        edgeCount: graph.edgeCount,
+        componentCount: graph.componentCount,
+      });
+    }
+  }
+
+  private drainQueueWithinBudget(
+    queue: QueuedStep[],
+    frameStartMs: number,
+    state: CitySimState,
+    simNowMs: number,
+    events: SimSchedulerEvent[],
+  ): { runCount: number; budgetExhausted: boolean } {
+    let runCount = 0;
+    while (queue.length > 0) {
+      if (this.nowMs() - frameStartMs >= this.frameBudgetMs) {
+        return { runCount, budgetExhausted: true };
+      }
+      const next = queue.shift();
+      if (!next) break;
+      next.step.run({
+        state,
+        simNowMs,
+        gameHour: next.gameHour,
+        config: this.config,
+        events,
+      });
+      runCount += 1;
+    }
+    return { runCount, budgetExhausted: false };
+  }
+
+  /**
+   * 推进一帧模拟调度。
+   *
+   * @param state 城市模拟状态
+   * @param simNowMs 当前服务端对齐时钟（毫秒），用于工程完工与撤销窗口判定
+   * @param deltaSimSec 本帧推进的模拟秒数（默认 0，调用方也可先自行更新 `state.simTime`）
+   */
+  tick(state: CitySimState, simNowMs: number, deltaSimSec = 0): SimTickResult {
+    const frameStartMs = this.nowMs();
+    const events: SimSchedulerEvent[] = [];
+    const currentHour = this.enqueueCrossedHours(state, deltaSimSec);
+    this.runRealtimePhase(state, simNowMs, currentHour, events);
+
+    const hourlyRes = this.drainQueueWithinBudget(
+      this.hourlyQueue,
+      frameStartMs,
+      state,
+      simNowMs,
+      events,
+    );
+    const dailyRes = hourlyRes.budgetExhausted
+      ? { runCount: 0, budgetExhausted: true }
+      : this.drainQueueWithinBudget(this.dailyQueue, frameStartMs, state, simNowMs, events);
+
+    const elapsedMs = Math.max(0, this.nowMs() - frameStartMs);
+    return {
+      events,
+      realtimeCompleted: true,
+      hourlyStepsRun: hourlyRes.runCount,
+      dailyStepsRun: dailyRes.runCount,
+      pendingHourlySteps: this.hourlyQueue.length,
+      pendingDailySteps: this.dailyQueue.length,
+      budgetExhausted: hourlyRes.budgetExhausted || dailyRes.budgetExhausted,
+      elapsedMs,
+    };
+  }
+}
