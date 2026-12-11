@@ -306,7 +306,7 @@ describe('road-graph', () => {
     expect(getIntersectionAtTile(state, junction)).toBeUndefined();
   });
 
-  it('第 2 轮修复 #1：同层共线相邻端点自动建立衔接边保持单连通分量，平行相邻路与跨层路绝不误连', () => {
+  it('同层共线相邻端点自动建立衔接边保持单连通分量，平行相邻路与跨层路绝不误连', () => {
     // 1) 同层共线相邻三段：[10..11] 两车道 + [12..13] 四车道 + [14..15] 四车道 -> componentCount === 1
     const splitState = createCitySimState();
     const s1 = addRoadSegment(splitState, {
@@ -390,5 +390,31 @@ describe('road-graph', () => {
     expect(gCross.componentCount).toBe(3);
     expect(gCross.segmentComponent.get(lNormal)).not.toBe(gCross.segmentComponent.get(lGroundHw));
     expect(gCross.segmentComponent.get(lGroundHw)).not.toBe(gCross.segmentComponent.get(lElevHw));
+  });
+
+  it('非相邻损坏路段数据触发端点衔接边界守卫，不越界索引方向表且不误连远端路段', () => {
+    const state = createCitySimState();
+    // 构造损坏路段：前后两格间隔超过 1 格（dx=3, dy=0），按无守卫公式 (dy+1)*3+(dx+1) 会越界或错位
+    const corruptId = addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [tile(10, 10), tile(13, 10)],
+    });
+    // 在假想延伸格 (16, 10) 与相邻格 (14, 10) 放置其他路段端点，确认绝不被误连
+    const farId = addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [tile(16, 10), tile(17, 10)],
+    });
+    const nearId = addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [tile(14, 10), tile(15, 10)],
+    });
+
+    const graph = rebuildRoadGridAndGraph(state);
+    expect(graph.segmentComponent.get(corruptId)).not.toBe(graph.segmentComponent.get(farId));
+    expect(graph.segmentComponent.get(corruptId)).not.toBe(graph.segmentComponent.get(nearId));
+    expectSymmetricCsr(graph);
   });
 });

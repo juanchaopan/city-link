@@ -333,7 +333,7 @@ describe('road-layer 2.5D 等距投影反查、分块道路绘制与交互虚影
     mapView.destroy();
   });
 
-  it('第 2 轮修复 #1：buildAbuttingRoadEndpointMap 精确衔接拆段/换级共线相邻端点，绝不误连平行相邻路或跨层路', () => {
+  it('buildAbuttingRoadEndpointMap 精确衔接拆段/换级共线相邻端点，绝不误连平行相邻路或跨层路', () => {
     const links = buildAbuttingRoadEndpointMap([
       {
         id: 1,

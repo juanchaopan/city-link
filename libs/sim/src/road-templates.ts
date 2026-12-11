@@ -10,14 +10,24 @@ import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { clampInt } from './fixed-math';
 import {
+  getAdjacentDir8Bit,
+  isPlanTileCollinearWithDirMask,
+  isSameElevationHighwayContinuationAtTile,
+} from './road-geometry';
+import {
   mergeConnectedIntersectionTiles,
-  ROAD_DIR8_BIT_BY_DELTA,
   ROAD_DIR8_BIT_SE,
   ROAD_DIR8_BIT_SW,
   ROAD_DIR8_DX,
   ROAD_DIR8_DY,
 } from './road-graph';
-import { getRoadSegmentTiles, ROAD_GRADE_CODE, SIM_MAP_SIZE, SIM_TILE_COUNT } from './sim-state';
+import {
+  getRoadSegmentTiles,
+  OBJECT_STATUS_CODE,
+  ROAD_GRADE_CODE,
+  SIM_MAP_SIZE,
+  SIM_TILE_COUNT,
+} from './sim-state';
 import type { CitySimState } from './sim-state';
 import {
   getTileCorners,
@@ -99,13 +109,6 @@ export interface PlannedInterchangeItem {
   readonly expropriatedBuildingIds: number[];
 }
 
-function dirBitBetween(fromTile: number, toTile: number): number {
-  const dx = (toTile & 255) - (fromTile & 255);
-  const dy = (toTile >> 8) - (fromTile >> 8);
-  if (Math.abs(dx) > 1 || Math.abs(dy) > 1 || (dx === 0 && dy === 0)) return 0;
-  return ROAD_DIR8_BIT_BY_DELTA[(dy + 1) * 3 + (dx + 1)] ?? 0;
-}
-
 function popcount8(mask: number): number {
   let count = 0;
   let m = mask & 0xff;
@@ -120,9 +123,9 @@ function addPathToDirMask(dirMap: Map<number, number>, tiles: ArrayLike<number>)
   for (let i = 0; i + 1 < tiles.length; i++) {
     const a = tiles[i] ?? -1;
     const b = tiles[i + 1] ?? -1;
-    const ab = dirBitBetween(a, b);
+    const ab = getAdjacentDir8Bit(a, b);
     if (ab === 0) continue;
-    const ba = dirBitBetween(b, a);
+    const ba = getAdjacentDir8Bit(b, a);
     dirMap.set(a, (dirMap.get(a) ?? 0) | ab);
     dirMap.set(b, (dirMap.get(b) ?? 0) | ba);
   }
@@ -370,51 +373,112 @@ function buildPlannedIntersectionItem(ctx: {
   };
 }
 
-interface HighwayTileMeta {
+interface HighwayLayerMeta {
+  segmentId: number;
+  dirMask: number;
+  hasEndpoint: boolean;
+  hasBusySegment: boolean;
+}
+
+interface HighwayTileLayerMeta {
   readonly tile: number;
-  readonly segmentId: number;
+  lastElevated: boolean;
+  ground?: HighwayLayerMeta;
+  elevated?: HighwayLayerMeta;
+}
+
+interface RampHighwayAxisMeta {
+  readonly tile: number;
   readonly elevated: boolean;
   readonly dirX: number;
   readonly dirY: number;
-  readonly isEndpoint: boolean;
+}
+
+/** 某格高速规划命中的既有高速续接或跨高程共线换级匹配结果。 */
+export interface HighwayContinuationMatch {
+  readonly elevated: boolean;
+  readonly segmentId: number;
+  readonly hasBusySegment: boolean;
+}
+
+function ensureHighwayLayer(
+  map: Map<number, HighwayTileLayerMeta>,
+  tile: number,
+  info: { segmentId: number; elevated: boolean; isBusy: boolean },
+): HighwayLayerMeta {
+  let entry = map.get(tile);
+  if (!entry) {
+    entry = { tile, lastElevated: info.elevated };
+    map.set(tile, entry);
+  } else {
+    entry.lastElevated = info.elevated;
+  }
+  const key = info.elevated ? 'elevated' : 'ground';
+  let layer = entry[key];
+  if (!layer) {
+    layer = {
+      segmentId: info.segmentId,
+      dirMask: 0,
+      hasEndpoint: false,
+      hasBusySegment: info.isBusy,
+    };
+    entry[key] = layer;
+  } else {
+    layer.segmentId = info.segmentId;
+    if (info.isBusy) layer.hasBusySegment = true;
+  }
+  return layer;
 }
 
 function recordHighwaySlotMeta(
-  map: Map<number, HighwayTileMeta>,
+  map: Map<number, HighwayTileLayerMeta>,
   tiles: Uint16Array,
-  segmentId: number,
-  elevated: boolean,
+  info: { segmentId: number; elevated: boolean; isBusy: boolean },
 ): void {
-  for (let i = 0; i < tiles.length; i++) {
+  const len = tiles.length;
+  for (let i = 0; i < len; i++) {
     const t = tiles[i] ?? 0;
-    const prev = i > 0 ? (tiles[i - 1] ?? t) : t;
-    const next = i + 1 < tiles.length ? (tiles[i + 1] ?? t) : t;
-    const isEnd = i === 0 || i === tiles.length - 1;
-    const existing = map.get(t);
-    map.set(t, {
-      tile: t,
-      segmentId,
-      elevated,
-      dirX: Math.sign((next & 255) - (prev & 255)),
-      dirY: Math.sign((next >> 8) - (prev >> 8)),
-      isEndpoint: existing ? existing.isEndpoint && isEnd : isEnd,
-    });
+    const layer = ensureHighwayLayer(map, t, info);
+    if (i === 0 || i === len - 1) layer.hasEndpoint = true;
+    if (i + 1 < len) {
+      const next = tiles[i + 1] ?? 0;
+      const ab = getAdjacentDir8Bit(t, next);
+      if (ab !== 0) {
+        layer.dirMask |= ab;
+        ensureHighwayLayer(map, next, info).dirMask |= getAdjacentDir8Bit(next, t);
+      }
+    }
   }
 }
 
-function collectHighwayTileMeta(state: CitySimState): Map<number, HighwayTileMeta> {
-  const map = new Map<number, HighwayTileMeta>();
+function collectHighwayTileMeta(state: CitySimState): Map<number, HighwayTileLayerMeta> {
+  const map = new Map<number, HighwayTileLayerMeta>();
   const { roads } = state;
   for (let slot = 0; slot < roads.count; slot++) {
     if ((roads.grade[slot] ?? 0) !== ROAD_GRADE_CODE.HIGHWAY) continue;
-    recordHighwaySlotMeta(
-      map,
-      getRoadSegmentTiles(state, slot),
-      roads.id[slot] ?? 0,
-      (roads.elevated[slot] ?? 0) !== 0,
-    );
+    recordHighwaySlotMeta(map, getRoadSegmentTiles(state, slot), {
+      segmentId: roads.id[slot] ?? 0,
+      elevated: (roads.elevated[slot] ?? 0) !== 0,
+      isBusy: (roads.status[slot] ?? 0) !== OBJECT_STATUS_CODE.ACTIVE,
+    });
   }
   return map;
+}
+
+function resolvePrimaryAxisFromDirMask(dirMask: number): { dirX: number; dirY: number } {
+  for (let d = 0; d < 8; d++) {
+    if ((dirMask & (1 << d)) !== 0) {
+      return { dirX: ROAD_DIR8_DX[d] ?? 0, dirY: ROAD_DIR8_DY[d] ?? 0 };
+    }
+  }
+  return { dirX: 0, dirY: 0 };
+}
+
+function pickRampHighwayMeta(entry: HighwayTileLayerMeta): RampHighwayAxisMeta {
+  const elevated = entry.lastElevated ? entry.elevated !== undefined : entry.ground === undefined;
+  const layer = elevated ? entry.elevated : entry.ground;
+  const axis = resolvePrimaryAxisFromDirMask(layer?.dirMask ?? 0);
+  return { tile: entry.tile, elevated, dirX: axis.dirX, dirY: axis.dirY };
 }
 
 function isRectInTerrainBounds(
@@ -467,14 +531,14 @@ function checkFlatFootprintAndBuildings(
 }
 
 interface BestHighwayCandidate {
-  meta?: HighwayTileMeta;
+  meta?: HighwayTileLayerMeta;
   cheb: number;
   manh: number;
 }
 
 function updateBestHighwayCandidate(
   best: BestHighwayCandidate,
-  meta: HighwayTileMeta,
+  meta: HighwayTileLayerMeta,
   cheb: number,
   manh: number,
 ): void {
@@ -496,7 +560,7 @@ function scanHighwayRowNearEndpoint(
   ex: number,
   ny: number,
   absDy: number,
-  hwMap: Map<number, HighwayTileMeta>,
+  hwMap: Map<number, HighwayTileLayerMeta>,
   best: BestHighwayCandidate,
 ): void {
   const row = ny * SIM_MAP_SIZE;
@@ -511,8 +575,8 @@ function scanHighwayRowNearEndpoint(
 
 function findNearestHighwayForEndpoint(
   endpointTile: number,
-  hwMap: Map<number, HighwayTileMeta>,
-): HighwayTileMeta | undefined {
+  hwMap: Map<number, HighwayTileLayerMeta>,
+): RampHighwayAxisMeta | undefined {
   if (hwMap.has(endpointTile)) return undefined;
   const ex = endpointTile & 255;
   const ey = endpointTile >> 8;
@@ -524,12 +588,12 @@ function findNearestHighwayForEndpoint(
       scanHighwayRowNearEndpoint(ex, ny, Math.abs(dy), hwMap, best);
     }
   }
-  return best.meta;
+  return best.meta ? pickRampHighwayMeta(best.meta) : undefined;
 }
 
 function resolveRampTemplateKind(
   roadDir: { dx: number; dy: number },
-  hwMeta: HighwayTileMeta,
+  hwMeta: RampHighwayAxisMeta,
 ): RampTemplateKind {
   const dot = Math.abs(roadDir.dx * hwMeta.dirX + roadDir.dy * hwMeta.dirY);
   const cross = Math.abs(roadDir.dx * hwMeta.dirY - roadDir.dy * hwMeta.dirX);
@@ -542,7 +606,7 @@ function resolveRampTemplateKind(
 
 function computeRampFootprint(
   endpointTile: number,
-  hwMeta: HighwayTileMeta,
+  hwMeta: RampHighwayAxisMeta,
   template: RampTemplateKind,
   mapSize: number,
 ): { anchorX: number; anchorY: number; width: number; depth: number } {
@@ -619,7 +683,7 @@ function buildPlannedRampItem(ctx: {
   state: CitySimState;
   terrain: SimTerrainView;
   endpointTile: number;
-  hwMeta: HighwayTileMeta;
+  hwMeta: RampHighwayAxisMeta;
   roadDir: { dx: number; dy: number };
   config: BalanceConfig;
 }): PlannedRampItem {
@@ -714,64 +778,57 @@ export function detectAutoRamps(
   return ramps;
 }
 
-function isCollinearDirection(ax: number, ay: number, bx: number, by: number): boolean {
-  if ((ax === 0 && ay === 0) || (bx === 0 && by === 0)) return true;
-  return ax * by - ay * bx === 0;
-}
-
-function isPlanCollinearAtTile(
+function resolveHighwayTileContinuationMatch(
   plannedTiles: readonly number[],
   index: number,
-  meta: HighwayTileMeta,
-): boolean {
-  if (plannedTiles.length < 2) return true;
-  const cur = plannedTiles[index] ?? 0;
-  const cx = cur & 255;
-  const cy = cur >> 8;
-  if (index > 0) {
-    const prev = plannedTiles[index - 1] ?? cur;
-    if (!isCollinearDirection(cx - (prev & 255), cy - (prev >> 8), meta.dirX, meta.dirY)) {
-      return false;
-    }
+  targetElevated: boolean,
+  entry: HighwayTileLayerMeta,
+): HighwayContinuationMatch | undefined {
+  const sameLayer = targetElevated ? entry.elevated : entry.ground;
+  if (
+    sameLayer &&
+    isSameElevationHighwayContinuationAtTile(
+      plannedTiles,
+      index,
+      sameLayer.hasEndpoint,
+      sameLayer.dirMask,
+    )
+  ) {
+    return {
+      elevated: targetElevated,
+      segmentId: sameLayer.segmentId,
+      hasBusySegment: sameLayer.hasBusySegment,
+    };
   }
-  if (index + 1 < plannedTiles.length) {
-    const next = plannedTiles[index + 1] ?? cur;
-    if (!isCollinearDirection((next & 255) - cx, (next >> 8) - cy, meta.dirX, meta.dirY)) {
-      return false;
-    }
+  const otherLayer = targetElevated ? entry.ground : entry.elevated;
+  if (otherLayer && isPlanTileCollinearWithDirMask(plannedTiles, index, otherLayer.dirMask)) {
+    return {
+      elevated: !targetElevated,
+      segmentId: otherLayer.segmentId,
+      hasBusySegment: otherLayer.hasBusySegment,
+    };
   }
-  return true;
-}
-
-function isHighwayContinuationTile(
-  plannedTiles: readonly number[],
-  index: number,
-  meta: HighwayTileMeta,
-): boolean {
-  const isPlanEndpoint = index === 0 || index === plannedTiles.length - 1;
-  if (isPlanEndpoint && meta.isEndpoint) {
-    return true;
-  }
-  return isPlanCollinearAtTile(plannedTiles, index, meta);
+  return undefined;
 }
 
 /**
- * 收集高速路径中属于「端点续接或同向共线重合」的既有高速格（不弹立交且不重复计新建费）。
+ * 收集高速路径中属于「同高程端点续接/共线重合」或「跨高程严格共线换级」的既有高速格匹配信息。
  */
-export function collectHighwayContinuationTiles(
+export function collectHighwayContinuationMatches(
   state: CitySimState,
   plannedTiles: readonly number[],
-): ReadonlySet<number> {
-  const result = new Set<number>();
+  targetElevated: boolean,
+): ReadonlyMap<number, HighwayContinuationMatch> {
+  const result = new Map<number, HighwayContinuationMatch>();
   if (plannedTiles.length === 0) return result;
   const hwMap = collectHighwayTileMeta(state);
   if (hwMap.size === 0) return result;
   for (let i = 0; i < plannedTiles.length; i++) {
     const t = plannedTiles[i] ?? -1;
-    const meta = hwMap.get(t);
-    if (meta && isHighwayContinuationTile(plannedTiles, i, meta)) {
-      result.add(t);
-    }
+    const entry = hwMap.get(t);
+    if (!entry) continue;
+    const match = resolveHighwayTileContinuationMatch(plannedTiles, i, targetElevated, entry);
+    if (match) result.set(t, match);
   }
   return result;
 }
@@ -779,7 +836,7 @@ export function collectHighwayContinuationTiles(
 function findDiagonalHighwayCross(
   t: number,
   next: number,
-  hwMap: Map<number, HighwayTileMeta>,
+  hwMap: Map<number, HighwayTileLayerMeta>,
 ): number | undefined {
   const dx = (next & 255) - (t & 255);
   const dy = (next >> 8) - (t >> 8);
@@ -805,21 +862,26 @@ function dedupeNearbyCenters(rawCenters: number[]): number[] {
 function isTileHighwayContinuation(
   plannedTiles: readonly number[],
   index: number,
-  hwMap: Map<number, HighwayTileMeta>,
+  targetElevated: boolean,
+  hwMap: Map<number, HighwayTileLayerMeta>,
 ): boolean {
-  const meta = hwMap.get(plannedTiles[index] ?? -1);
-  return meta !== undefined && isHighwayContinuationTile(plannedTiles, index, meta);
+  const entry = hwMap.get(plannedTiles[index] ?? -1);
+  return (
+    entry !== undefined &&
+    resolveHighwayTileContinuationMatch(plannedTiles, index, targetElevated, entry) !== undefined
+  );
 }
 
 function findNonContinuationDiagonalCross(
   plannedTiles: readonly number[],
   index: number,
-  hwMap: Map<number, HighwayTileMeta>,
+  targetElevated: boolean,
+  hwMap: Map<number, HighwayTileLayerMeta>,
 ): number | undefined {
   if (index + 1 >= plannedTiles.length) return undefined;
   if (
-    isTileHighwayContinuation(plannedTiles, index, hwMap) ||
-    isTileHighwayContinuation(plannedTiles, index + 1, hwMap)
+    isTileHighwayContinuation(plannedTiles, index, targetElevated, hwMap) ||
+    isTileHighwayContinuation(plannedTiles, index + 1, targetElevated, hwMap)
   ) {
     return undefined;
   }
@@ -828,16 +890,20 @@ function findNonContinuationDiagonalCross(
 
 function findHighwayCrossingCenters(
   plannedTiles: readonly number[],
-  hwMap: Map<number, HighwayTileMeta>,
+  targetElevated: boolean,
+  hwMap: Map<number, HighwayTileLayerMeta>,
 ): number[] {
   const rawCenters: number[] = [];
   for (let i = 0; i < plannedTiles.length; i++) {
     const t = plannedTiles[i] ?? -1;
-    const meta = hwMap.get(t);
-    if (meta && !isHighwayContinuationTile(plannedTiles, i, meta)) {
+    const entry = hwMap.get(t);
+    if (
+      entry &&
+      resolveHighwayTileContinuationMatch(plannedTiles, i, targetElevated, entry) === undefined
+    ) {
       rawCenters.push(t);
     }
-    const diag = findNonContinuationDiagonalCross(plannedTiles, i, hwMap);
+    const diag = findNonContinuationDiagonalCross(plannedTiles, i, targetElevated, hwMap);
     if (diag !== undefined) rawCenters.push(diag);
   }
   return dedupeNearbyCenters(rawCenters);
@@ -898,16 +964,21 @@ export function detectAutoInterchanges(
   terrain: SimTerrainView,
   grade: RoadGrade,
   plannedTiles: readonly number[],
-  options: { template?: InterchangeTemplateKind; config?: BalanceConfig } = {},
+  options: {
+    elevated?: boolean;
+    template?: InterchangeTemplateKind;
+    config?: BalanceConfig;
+  } = {},
 ): PlannedInterchangeItem[] {
   if (grade !== 'highway' || plannedTiles.length === 0) return [];
   const hwMap = collectHighwayTileMeta(state);
   if (hwMap.size === 0) return [];
 
+  const targetElevated = Boolean(options.elevated);
   const template: InterchangeTemplateKind = options.template ?? 'trumpet';
   const config = options.config ?? BALANCE_CONFIG_V1;
   const items: PlannedInterchangeItem[] = [];
-  for (const centerTile of findHighwayCrossingCenters(plannedTiles, hwMap)) {
+  for (const centerTile of findHighwayCrossingCenters(plannedTiles, targetElevated, hwMap)) {
     if (hasExistingInterchangeAt(state, centerTile)) continue;
     items.push(buildPlannedInterchangeItem(state, terrain, centerTile, template, config));
   }

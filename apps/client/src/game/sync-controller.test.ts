@@ -965,7 +965,7 @@ describe('SyncController 城市同步主控器', () => {
     rebuildCtrl.dispose();
   });
 
-  it('修复 #1 端到端：120s 周期内建+撤、离线建+D8 取消、已同步工单在线撤销即时同步全程经 verifySyncBatch 核验 adjustDelta === 0', async () => {
+  it('端到端同步：120s 周期内建+撤、离线建+D8 取消、已同步工单在线撤销即时同步全程经 verifySyncBatch 核验 adjustDelta === 0', async () => {
     const createFlatView = () => {
       const heights = new Uint8Array((SIM_MAP_SIZE + 1) * (SIM_MAP_SIZE + 1));
       const surface = new Uint8Array(SIM_MAP_SIZE * SIM_MAP_SIZE);
@@ -1205,7 +1205,7 @@ describe('SyncController 城市同步主控器', () => {
     sync3.dispose();
   });
 
-  it('第 2 轮修复 #3 & #4a 端到端：携带 saveHeader 的压楼建路/拆段换级/拆除 + 10 秒撤销不丢恢复与 saveHeader；4 格过河桥 + 6 格森林 D8 取消重修全程 adjustDelta === 0', async () => {
+  it('端到端同步：携带 saveHeader 的压楼建路/拆段换级/拆除 + 10 秒撤销不丢恢复与 saveHeader；4 格过河桥 + 6 格森林 D8 取消重修全程 adjustDelta === 0', async () => {
     let currentNowMs = 1_700_000_000_000;
     const heights = new Uint8Array((SIM_MAP_SIZE + 1) * (SIM_MAP_SIZE + 1));
     const surface = new Uint8Array(SIM_MAP_SIZE * SIM_MAP_SIZE);

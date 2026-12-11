@@ -452,7 +452,7 @@ describe('city.sync 道路按需地形缓存与防作弊端到端验证（#30）
     }
   });
 
-  it('终审修复 #4：仅提交纯 constructionsUpsert(kind=upgrade) 且无 roadsUpsert 时仍按需加载地形并核对坡地升级差价', async () => {
+  it('仅提交纯 constructionsUpsert(kind=upgrade) 且无 roadsUpsert 时仍按需加载地形并核对坡地升级差价', async () => {
     let nowMs = 1_700_000_000_000;
     const baseServer = createMemoryServer({ now: () => nowMs });
     const created = await createCityOnServer(baseServer, 'openid-pure-upgrade', '坡路升级城');
@@ -552,7 +552,7 @@ describe('city.sync 道路按需地形缓存与防作弊端到端验证（#30）
     expect(syncUpgrade.adjustDelta).toBe(-3_000);
   });
 
-  it('终审复查修复 #4：普通设施新建与旧 CTVF 拆路/拆设施均按需加载地形（杜绝设施绕过清林费与拆除漏记已清森林）', async () => {
+  it('普通设施新建与旧 CTVF 拆路/拆设施均按需加载地形（杜绝设施绕过清林费与拆除漏记已清森林）', async () => {
     let nowMs = 1_700_000_000_000;
     const baseServer = createMemoryServer({ now: () => nowMs });
     const created = await createCityOnServer(baseServer, 'openid-fac-remove-terrain', '清林拆除城');
@@ -744,7 +744,7 @@ describe('city.sync 道路按需地形缓存与防作弊端到端验证（#30）
     expect(resRebuild.adjustDelta).toBe(0);
   });
 
-  it('终审边界修复 #2：仅提交伪装为 kind=build 的 constructionsUpsert 更新既有道路 upgrade 工程时仍按需加载地形并阻止缩短跨线桥工期', async () => {
+  it('仅提交伪装为 kind=build 的 constructionsUpsert 更新既有道路 upgrade 工程时仍按需加载地形并阻止缩短跨线桥工期', async () => {
     let nowMs = 1_700_000_000_000;
     const baseServer = createMemoryServer({ now: () => nowMs });
     const created = await createCityOnServer(baseServer, 'openid-spoof-build-upgrade', '跨线桥城');

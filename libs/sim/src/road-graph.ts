@@ -361,6 +361,10 @@ interface EndpointAlignmentInfo {
   readonly isSingle: boolean;
 }
 
+function isValidMapCoord(x: number, y: number): boolean {
+  return x >= 0 && y >= 0 && x < SIM_MAP_SIZE && y < SIM_MAP_SIZE;
+}
+
 function tryPushEndpointCandidate(
   scratch: TopologyScratch,
   roads: CitySimState['roads'],
@@ -375,6 +379,7 @@ function tryPushEndpointCandidate(
   const innerTile = isEnd ? u16(pool, off + cnt - 2) : u16(pool, off + 1);
   const dx = (endTile & 255) - (innerTile & 255);
   const dy = (endTile >> 8) - (innerTile >> 8);
+  if (Math.abs(dx) > 1 || Math.abs(dy) > 1) return;
   const bitAB = u8(DIR_BIT_BY_DELTA, (dy + 1) * 3 + (dx + 1));
   const gradeCode = u8(roads.grade, slot);
   const base = roadLayerOf(gradeCode, u8(roads.elevated, slot)) * SIM_TILE_COUNT;
@@ -382,7 +387,7 @@ function tryPushEndpointCandidate(
   if (bitAB === 0 || (u8(scratch.dirMask, keyA) & bitAB) !== 0) return;
   const bx = (endTile & 255) + dx;
   const by = (endTile >> 8) + dy;
-  if (bx < 0 || by < 0 || bx >= SIM_MAP_SIZE || by >= SIM_MAP_SIZE) return;
+  if (!isValidMapCoord(bx, by)) return;
   const keyB = base + by * SIM_MAP_SIZE + bx;
   if (u8(scratch.endpointFlag, keyB) === 0) return;
   out.push({

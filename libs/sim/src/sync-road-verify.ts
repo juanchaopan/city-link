@@ -13,6 +13,7 @@ import {
   computeRoadTileUnitCost,
   EMPTY_TILE_ROAD_INFO,
   getRoadUnlockLevel,
+  isSameElevationHighwayContinuationAtTile,
   resolveRoadTileTerrainKind,
 } from './road-geometry';
 import type {
@@ -20,7 +21,6 @@ import type {
   RoadOccupancyLookup,
   TileExistingRoadInfo,
 } from './road-geometry';
-import { ROAD_DIR8_DX, ROAD_DIR8_DY } from './road-graph';
 import { getEffectiveSegmentLength } from './sync-costs';
 import { isSlopeTile, isTerrainSurfaceForest } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
@@ -85,46 +85,6 @@ function buildDirMask(dirCounts: Uint16Array | undefined): number {
     if ((dirCounts[d] ?? 0) > 0) mask |= 1 << d;
   }
   return mask;
-}
-
-function isStepCollinearWithMask(dx: number, dy: number, mask: number): boolean {
-  if (mask === 0) return true;
-  for (let d = 0; d < 8; d++) {
-    if ((mask & (1 << d)) === 0) continue;
-    const edx = ROAD_DIR8_DX[d] ?? 0;
-    const edy = ROAD_DIR8_DY[d] ?? 0;
-    if (edx * dy - edy * dx === 0) return true;
-  }
-  return false;
-}
-
-function isNeighborTileCollinear(
-  tiles: readonly number[],
-  curTile: number,
-  neighborIndex: number,
-  existingDirMask: number,
-): boolean {
-  if (neighborIndex < 0 || neighborIndex >= tiles.length) return true;
-  const other = tiles[neighborIndex] ?? curTile;
-  const dx = (other & 255) - (curTile & 255);
-  const dy = (other >> 8) - (curTile >> 8);
-  return isStepCollinearWithMask(dx, dy, existingDirMask);
-}
-
-function isHighwayContinuationAtTile(
-  tiles: readonly number[],
-  index: number,
-  existingEndpointCount: number,
-  existingDirMask: number,
-): boolean {
-  if (tiles.length <= 1) return true;
-  const isPlanEndpoint = index === 0 || index === tiles.length - 1;
-  if (isPlanEndpoint && existingEndpointCount > 0) return true;
-  const cur = tiles[index] ?? 0;
-  return (
-    isNeighborTileCollinear(tiles, cur, index - 1, existingDirMask) &&
-    isNeighborTileCollinear(tiles, cur, index + 1, existingDirMask)
-  );
 }
 
 function dirCountsKeyForRoad(grade: RoadGrade, elevated: boolean): TileDirCountsKey {
@@ -276,7 +236,7 @@ export class MutableRoadOccupancy {
     const dirMask = buildDirMask(
       elevated ? counts.elevatedHighwayDirCounts : counts.groundHighwayDirCounts,
     );
-    return isHighwayContinuationAtTile(road.tiles, tileIdx, epCount, dirMask)
+    return isSameElevationHighwayContinuationAtTile(road.tiles, tileIdx, epCount > 0, dirMask)
       ? { grade: 'highway', elevated }
       : undefined;
   }

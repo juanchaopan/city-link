@@ -541,7 +541,7 @@ describe('build-controller 建造、清森林、拆除、撤销与检查状态�
     unsub();
   });
 
-  it('修复 #1：10 秒撤销与 D8 工地取消向同步层标记 flushImmediately=true，常规建造不触发即时同步', () => {
+  it('10 秒撤销与 D8 工地取消向同步层标记 flushImmediately=true，常规建造不触发即时同步', () => {
     const terrain = makeTestTerrain();
     const session = createCitySimSession({ terrain, money: 500_000, level: 4 });
     const mockSync = makeMockSync();

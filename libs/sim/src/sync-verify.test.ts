@@ -3489,7 +3489,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     expect(resCancelUp.nextVerifiedState.roads.find((r) => r.id === 43)?.grade).toBe('two_lane');
   });
 
-  it('终审修复 #1：绝不信任客户端 fromLevel，拒绝同级/越级升级工程并防止取消升级 0 元变高架高速', () => {
+  it('绝不信任客户端 fromLevel，拒绝同级/越级升级工程并防止取消升级 0 元变高架高速', () => {
     const terrain = createFlatTestTerrain();
     const startAt = BASE_TIME + 1_000;
     const roadTiles = [tileIndexOf(10, 10), tileIndexOf(11, 10), tileIndexOf(12, 10)];
@@ -3632,7 +3632,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     });
   });
 
-  it('终审修复 #2：先独立清森林再修路、森林格拆路重修均不二次扣费；取消清森林扣回额度并阻止逃费与白嫖', () => {
+  it('先独立清森林再修路、森林格拆路重修均不二次扣费；取消清森林扣回额度并阻止逃费与白嫖', () => {
     const terrain = createFlatTestTerrain();
     // 5 格原生森林：(10,10)..(14,10)
     for (let x = 10; x <= 14; x++) {
@@ -3900,7 +3900,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     expect(resDoubleDip.adjustDelta).toBeLessThanOrEqual(-(3 * perForest));
   });
 
-  it('终审修复 #3：短工期道路换等级在 5–10s 撤销窗内完工同步后保留撤销资格，撤销恢复原等级零误扣且超窗后惰性清理', () => {
+  it('短工期道路换等级在 5–10s 撤销窗内完工同步后保留撤销资格，撤销恢复原等级零误扣且超窗后惰性清理', () => {
     const terrain = createFlatTestTerrain();
     const t0 = BASE_TIME + 1_000;
     const roadTiles = Array.from({ length: 10 }, (_, idx) => tileIndexOf(10 + idx, 10));
@@ -4041,7 +4041,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     expect(resExtended.nextVerifiedState.constructions).toHaveLength(0);
   });
 
-  it('终审复查修复 #1：新建费池与升级差价池严格隔离，阻止同批建路叠加降级工程 0 元白嫖与设施跨池挪用', () => {
+  it('新建费池与升级差价池严格隔离，阻止同批建路叠加降级工程 0 元白嫖与设施跨池挪用', () => {
     const terrain = createFlatTestTerrain();
     const t0 = BASE_TIME + 1_000;
     const hwTiles = [tileIndexOf(10, 10), tileIndexOf(11, 10), tileIndexOf(12, 10)];
@@ -4224,7 +4224,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     );
   });
 
-  it('终审复查修复 #2：道路随建清林费池与独立清林刷子费池严格隔离，杜绝 0 元刷满 paidForestCredit 与 objectId 冲突绕过', () => {
+  it('道路随建清林费池与独立清林刷子费池严格隔离，杜绝 0 元刷满 paidForestCredit 与 objectId 冲突绕过', () => {
     const terrain = createFlatTestTerrain();
     // (0..24, 5) 共 25 格原生森林，(10..11, 30) 共 2 格原生森林
     for (let x = 0; x < 25; x++) {
@@ -4433,7 +4433,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     expect(resCancelBrushCollision.nextVerifiedState.roads.find((r) => r.id === 21)).toBeDefined();
   });
 
-  it('终审复查修复 #3：强制单条道路最多 1 条 upgrade 工程不变量（拒收并发在建升级、新升级清除旧保留升级防双取消白嫖）', () => {
+  it('强制单条道路最多 1 条 upgrade 工程不变量（拒收并发在建升级、新升级清除旧保留升级防双取消白嫖）', () => {
     const terrain = createFlatTestTerrain();
     const t0 = BASE_TIME + 1_000;
     const roadTiles = [tileIndexOf(10, 10), tileIndexOf(11, 10), tileIndexOf(12, 10)];
@@ -4560,7 +4560,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     expect(resDoubleCancel.adjustDelta).toBe(-upDelta);
   });
 
-  it('终审复查修复 #5：撤销建路/建设施仅按实际退还清林费回滚 clearedForestSet，不误伤已清林地与设施重修', () => {
+  it('撤销建路/建设施仅按实际退还清林费回滚 clearedForestSet，不误伤已清林地与设施重修', () => {
     const terrain = createFlatTestTerrain();
     // 坡地 (11, 10) + 森林 (10..12, 10)
     setRectPlateauHeight(terrain, { x0: 12, y0: 8, x1: 18, y1: 12 }, 1);
@@ -4904,7 +4904,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     ]);
   });
 
-  it('终审边界修复 #1：道路随建清林费池与清林额外工期按 roadId 严格隔离，同时受全局 paidForestCredit 抵扣后上限约束', () => {
+  it('道路随建清林费池与清林额外工期按 roadId 严格隔离，同时受全局 paidForestCredit 抵扣后上限约束', () => {
     const terrain = createFlatTestTerrain();
     for (let x = 10; x <= 13; x++) {
       terrain.surface[tileIndexOf(x, 10)] = TERRAIN_SURFACE.FOREST;
@@ -5041,7 +5041,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     );
   });
 
-  it('终审边界修复 #2：更新既有道路 upgrade 工程时伪装 kind=build 仍加载 occupancy，无法缩短跨线桥升级工期', () => {
+  it('更新既有道路 upgrade 工程时伪装 kind=build 仍加载 occupancy，无法缩短跨线桥升级工期', () => {
     const terrain = createFlatTestTerrain();
     const t0 = BASE_TIME + 1_000;
     const baseState = createEmptyVerifiedState();
@@ -5137,7 +5137,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     );
   });
 
-  it('终审边界修复 #3：撤销跨线桥建路计入 overpass 溢价不误删已清森林，且回滚格严格排除既有道路与设施占地', () => {
+  it('撤销跨线桥建路计入 overpass 溢价不误删已清森林，且回滚格严格排除既有道路与设施占地', () => {
     const terrain = createFlatTestTerrain();
     const perForest = BALANCE_CONFIG_V1.money.clearForestPerTile; // 1_500
     const t0 = BASE_TIME + 1_000;
@@ -5315,7 +5315,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     ]);
   });
 
-  it('终审边界修复 #4：独立清林工程碰撞设施或道路 objectId 时不得拉长工期至 120s 或叠加道路清林工期', () => {
+  it('独立清林工程碰撞设施或道路 objectId 时不得拉长工期至 120s 或叠加道路清林工期', () => {
     const terrain = createFlatTestTerrain();
     terrain.surface[tileIndexOf(5, 5)] = TERRAIN_SURFACE.FOREST;
     terrain.surface[tileIndexOf(6, 5)] = TERRAIN_SURFACE.FOREST;
@@ -5403,7 +5403,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     );
   });
 
-  it('审批修复 #2：混合升级+新建、同级续画覆盖与混合降级+延伸经 10 秒撤销同步全程 adjustDelta === 0，且服务端纵深防御兜底历史混合段', () => {
+  it('混合升级+新建、同级续画覆盖与混合降级+延伸经 10 秒撤销同步全程 adjustDelta === 0，且服务端纵深防御兜底历史混合段', () => {
     const terrain = createFlatTestTerrain();
     const scheduler = new SimScheduler({ nowMs: () => 0 });
 
@@ -5663,7 +5663,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     expect(resNoBypass.adjustDelta).toBeLessThanOrEqual(-20_000);
   });
 
-  it('审批修复 #3：存在历史 paidForestCredit=4 时在另一片森林修路不误触 CONSTRUCTION_PAID_CLAMPED，四类森林场景全通过', () => {
+  it('存在历史 paidForestCredit=4 时在另一片森林修路不误触 CONSTRUCTION_PAID_CLAMPED，四类森林场景全通过', () => {
     const terrain = createFlatTestTerrain();
     for (let x = 5; x <= 8; x++) terrain.surface[tileIndexOf(x, 5)] = TERRAIN_SURFACE.FOREST;
     for (let x = 30; x <= 33; x++) terrain.surface[tileIndexOf(x, 30)] = TERRAIN_SURFACE.FOREST;
@@ -5906,7 +5906,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     expect(resSplitPool.nextVerifiedState.paidForestCredit).toBe(498);
   });
 
-  it('审批修复 #4：4 格森林建四车道 -> 10 秒内 D8 cancelConstruction -> 同址重修同步全程对称且 adjustDelta === 0', () => {
+  it('4 格森林建四车道 -> 10 秒内 D8 cancelConstruction -> 同址重修同步全程对称且 adjustDelta === 0', () => {
     const terrain = createFlatTestTerrain();
     for (let x = 10; x <= 13; x++) {
       terrain.surface[tileIndexOf(x, 10)] = TERRAIN_SURFACE.FOREST;
@@ -6051,7 +6051,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     };
   }
 
-  it('第 2 轮修复 #2：两车道十字路口、丁字路口、端点单格续画与四车道跨两车道十字路口建+10秒撤全程 adjustDelta === 0 且森林零错回滚', () => {
+  it('两车道十字路口、丁字路口、端点单格续画与四车道跨两车道十字路口建+10秒撤全程 adjustDelta === 0 且森林零错回滚', () => {
     const terrain = createFlatTestTerrain();
     // 在十字路口非重叠格放森林以验证撤销时森林零错回滚
     terrain.surface[tileIndexOf(12, 8)] = TERRAIN_SURFACE.FOREST;
@@ -6155,7 +6155,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     }
   });
 
-  it('第 2 轮修复 #4b：10 格独立清森林刷子第 12 秒 D8 按比例取消（退 9,000）客户端保留 4 格与服务端 paidForestCredit=4 严格对称，随后建路 adjustDelta === 0', () => {
+  it('10 格独立清森林刷子第 12 秒 D8 按比例取消（退 9,000）客户端保留 4 格与服务端 paidForestCredit=4 严格对称，随后建路 adjustDelta === 0', () => {
     const terrain = createFlatTestTerrain();
     for (let x = 10; x < 20; x++) {
       terrain.surface[tileIndexOf(x, 10)] = TERRAIN_SURFACE.FOREST;
@@ -6205,7 +6205,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     expect(harness.getState().serverMoney).toBe(sim.money);
   });
 
-  it('第 2 轮修复 #5：森林上自动匝道与自动立交将设施占地清林费纳入工单 paid，建+10秒撤销全程 adjustDelta === 0', () => {
+  it('森林上自动匝道与自动立交将设施占地清林费纳入工单 paid，建+10秒撤销全程 adjustDelta === 0', () => {
     const terrain = createFlatTestTerrain();
     // 在大范围铺森林，覆盖自动匝道与自动立交占地
     for (let y = 18; y <= 45; y++) {
@@ -6302,5 +6302,292 @@ describe('道路地形与等级解锁校验（#30）', () => {
     expect(rIcUndo.audit.clipped).toBe(false);
     expect(sim.money).toBe(moneyBeforeIc);
     expect(harness.getState().serverMoney).toBe(moneyBeforeIc);
+  });
+
+  it('跨高程高速端点 90°/45° 拐弯、同高程 90° 续画、单格高速换高程与 L 形拐角对角穿过全链路建/撤/D8 取消 adjustDelta === 0', () => {
+    const terrain = createFlatTestTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+
+    const runScenario = (params: {
+      label: string;
+      baseElevated: boolean;
+      baseWaypoints: readonly { x: number; y: number }[];
+      planElevated: boolean;
+      planWaypoints: readonly { x: number; y: number }[];
+      expectedRoadCost: number;
+      expectedInterchangeCount: number;
+    }) => {
+      const sim = createCitySimState({ level: 8, money: 50_000_000 });
+      const harness = createSimSyncServerHarness({ level: 8, initialMoney: 50_000_000, terrain });
+      let now = BASE_TIME + 1_000;
+
+      const basePlan = previewRoadPlan(sim, terrain, {
+        grade: 'highway',
+        elevated: params.baseElevated,
+        waypoints: params.baseWaypoints,
+      });
+      const baseCommit = commitRoadPlan(sim, terrain, basePlan, now);
+      expect(baseCommit.ok, `${params.label}-base`).toBe(true);
+      if (!baseCommit.ok) return;
+      const rBase = harness.push(baseCommit.syncDelta, now);
+      expect(rBase.adjustDelta, `${params.label}-base-sync`).toBe(0);
+      expect(rBase.audit.clipped, `${params.label}-base-clipped`).toBe(false);
+
+      now += 1_000_000;
+      scheduler.tick(sim, now);
+
+      // 1) 预览 -> 提交 -> 同步 -> 10 秒撤销 -> 同步
+      now += 2_000;
+      const moneyBefore = sim.money;
+      const plan = previewRoadPlan(sim, terrain, {
+        grade: 'highway',
+        elevated: params.planElevated,
+        waypoints: params.planWaypoints,
+      });
+      expect(plan.canConfirm, `${params.label}-canConfirm`).toBe(true);
+      expect(plan.roadCost, `${params.label}-roadCost`).toBe(params.expectedRoadCost);
+      expect(plan.interchanges, `${params.label}-interchanges`).toHaveLength(
+        params.expectedInterchangeCount,
+      );
+
+      const committed = commitRoadPlan(sim, terrain, plan, now);
+      expect(committed.ok, `${params.label}-commit`).toBe(true);
+      if (!committed.ok) return;
+      const rBuild = harness.push(committed.syncDelta, now);
+      expect(rBuild.adjustDelta, `${params.label}-build-adjust`).toBe(0);
+      expect(rBuild.audit.clipped, `${params.label}-build-clipped`).toBe(false);
+      expect(harness.getState().serverMoney, `${params.label}-build-money`).toBe(sim.money);
+
+      now += 3_000;
+      const undone = undoLastAction(sim, committed.undoRecord, now);
+      expect(undone.ok, `${params.label}-undo`).toBe(true);
+      if (!undone.ok) return;
+      const rUndo = harness.push(undone.syncDelta, now);
+      expect(rUndo.adjustDelta, `${params.label}-undo-adjust`).toBe(0);
+      expect(rUndo.audit.clipped, `${params.label}-undo-clipped`).toBe(false);
+      expect(sim.money, `${params.label}-undo-sim-money`).toBe(moneyBefore);
+      expect(harness.getState().serverMoney, `${params.label}-undo-server-money`).toBe(moneyBefore);
+
+      // 2) 再次提交 -> 超 10 秒后逐个 D8 按比例取消 -> 同步
+      now += 2_000;
+      const plan2 = previewRoadPlan(sim, terrain, {
+        grade: 'highway',
+        elevated: params.planElevated,
+        waypoints: params.planWaypoints,
+      });
+      const committed2 = commitRoadPlan(sim, terrain, plan2, now);
+      expect(committed2.ok, `${params.label}-commit2`).toBe(true);
+      if (!committed2.ok) return;
+      const rBuild2 = harness.push(committed2.syncDelta, now);
+      expect(rBuild2.adjustDelta, `${params.label}-build2-adjust`).toBe(0);
+      expect(rBuild2.audit.clipped, `${params.label}-build2-clipped`).toBe(false);
+
+      now += 20_000;
+      for (const cId of committed2.createdConstructionIds) {
+        const cancelled = cancelConstruction(sim, cId, now);
+        expect(cancelled.ok, `${params.label}-d8-${String(cId)}`).toBe(true);
+        if (!cancelled.ok) return;
+        const rCancel = harness.push(cancelled.syncDelta, now);
+        expect(rCancel.adjustDelta, `${params.label}-d8-adjust-${String(cId)}`).toBe(0);
+        expect(rCancel.audit.clipped, `${params.label}-d8-clipped-${String(cId)}`).toBe(false);
+        expect(harness.getState().serverMoney, `${params.label}-d8-money-${String(cId)}`).toBe(
+          sim.money,
+        );
+      }
+    };
+
+    // 1) 地面高速端点 90° 拐弯接高架高速：不跨高程互抵，3 格高架 255,000 + 自动立交
+    runScenario({
+      label: '地面高速端点90°接高架高速',
+      baseElevated: false,
+      baseWaypoints: [
+        { x: 10, y: 10 },
+        { x: 12, y: 10 },
+      ],
+      planElevated: true,
+      planWaypoints: [
+        { x: 12, y: 10 },
+        { x: 12, y: 12 },
+      ],
+      expectedRoadCost: 3 * 85_000,
+      expectedInterchangeCount: 1,
+    });
+
+    // 2) 高架高速端点 90° 拐弯接地面高速：不跨高程互抵，3 格地面 105,000 + 自动立交
+    runScenario({
+      label: '高架高速端点90°接地面高速',
+      baseElevated: true,
+      baseWaypoints: [
+        { x: 10, y: 10 },
+        { x: 12, y: 10 },
+      ],
+      planElevated: false,
+      planWaypoints: [
+        { x: 12, y: 10 },
+        { x: 12, y: 12 },
+      ],
+      expectedRoadCost: 3 * 35_000,
+      expectedInterchangeCount: 1,
+    });
+
+    // 3) 地面高速端点 45° 拐弯接高架高速：不跨高程互抵，3 格高架 255,000 + 自动立交
+    runScenario({
+      label: '地面高速端点45°接高架高速',
+      baseElevated: false,
+      baseWaypoints: [
+        { x: 10, y: 10 },
+        { x: 12, y: 10 },
+      ],
+      planElevated: true,
+      planWaypoints: [
+        { x: 12, y: 10 },
+        { x: 14, y: 12 },
+      ],
+      expectedRoadCost: 3 * 85_000,
+      expectedInterchangeCount: 1,
+    });
+
+    // 4) 同高程地面高速端点 90° 拐弯续画：正常抵扣共享格 (12,10)，仅付 2 格 70,000 且不弹立交
+    runScenario({
+      label: '同高程地面高速端点90°续画',
+      baseElevated: false,
+      baseWaypoints: [
+        { x: 10, y: 10 },
+        { x: 12, y: 10 },
+      ],
+      planElevated: false,
+      planWaypoints: [
+        { x: 12, y: 10 },
+        { x: 12, y: 12 },
+      ],
+      expectedRoadCost: 2 * 35_000,
+      expectedInterchangeCount: 0,
+    });
+
+    // 5a) 单格地面高速原地共线升级为高架高速：补差价 50,000，不弹立交
+    runScenario({
+      label: '单格地面高速原地升级为高架',
+      baseElevated: false,
+      baseWaypoints: [{ x: 12, y: 10 }],
+      planElevated: true,
+      planWaypoints: [{ x: 12, y: 10 }],
+      expectedRoadCost: 50_000,
+      expectedInterchangeCount: 0,
+    });
+
+    // 5b) 单格地面高速端点接高架高速 90° L 形拐弯：拆旧单格走升级差价 50,000 + 2 格新建 170,000 = 220,000
+    runScenario({
+      label: '单格地面高速端点接高架高速90°拐弯',
+      baseElevated: false,
+      baseWaypoints: [{ x: 12, y: 10 }],
+      planElevated: true,
+      planWaypoints: [
+        { x: 12, y: 10 },
+        { x: 12, y: 11 },
+        { x: 13, y: 11 },
+      ],
+      expectedRoadCost: 50_000 + 2 * 85_000,
+      expectedInterchangeCount: 0,
+    });
+
+    // 6) 单段 L 形地面高速拐角 (11,10) 被对角地面高速穿过：不误判共线、不误抵扣，3 格 105,000 + 自动立交
+    runScenario({
+      label: 'L形地面高速拐角被对角地面高速穿过',
+      baseElevated: false,
+      baseWaypoints: [
+        { x: 10, y: 10 },
+        { x: 11, y: 10 },
+        { x: 11, y: 11 },
+      ],
+      planElevated: false,
+      planWaypoints: [
+        { x: 10, y: 9 },
+        { x: 12, y: 11 },
+      ],
+      expectedRoadCost: 3 * 35_000,
+      expectedInterchangeCount: 1,
+    });
+  });
+
+  it('反作弊检验：跨高程非共线端点拐弯与 L 形折线拐角对角穿过伪造抵扣少报支出均被服务端扣回 -35,000', () => {
+    const terrain = createFlatTestTerrain();
+
+    // 场景 A：已有地面高速 [(10,10),(11,10),(12,10)]，伪造高架高速 90° 拐弯少报 35,000（按 220,000 报）
+    const groundSeg: SyncRoadSegment = {
+      id: 1,
+      grade: 'highway',
+      elevated: false,
+      tiles: [tileIndexOf(10, 10), tileIndexOf(11, 10), tileIndexOf(12, 10)],
+      length: 3,
+    };
+    const verifiedA: VerifiedCityState = {
+      ...createEmptyVerifiedState(),
+      roads: [groundSeg],
+    };
+    const resA = verifySyncBatch({
+      verifiedState: verifiedA,
+      cityMeta: makeCityMeta({ level: 8, money: 5_000_000 }),
+      request: makeSyncRequest({
+        moneyDelta: -220_000,
+        expenseReported: 220_000,
+        changes: {
+          ...emptyChanges(),
+          roadsUpsert: [
+            {
+              id: 2,
+              grade: 'highway',
+              elevated: true,
+              tiles: [tileIndexOf(12, 10), tileIndexOf(12, 11), tileIndexOf(12, 12)],
+              length: 3,
+            },
+          ],
+        },
+      }),
+      serverNow: BASE_TIME + 10_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resA.minExpense).toBe(255_000);
+    expect(resA.adjustDelta).toBe(-35_000);
+    expect(resA.audit.reasons).toContain('EXPENSE_UNDERREPORTED');
+
+    // 场景 B：已有单段 L 形地面高速 [(10,10),(11,10),(11,11)]，伪造对角地面高速穿过拐角少报 35,000（按 70,000 报）
+    const lShapeSeg: SyncRoadSegment = {
+      id: 1,
+      grade: 'highway',
+      elevated: false,
+      tiles: [tileIndexOf(10, 10), tileIndexOf(11, 10), tileIndexOf(11, 11)],
+      length: 3,
+    };
+    const verifiedB: VerifiedCityState = {
+      ...createEmptyVerifiedState(),
+      roads: [lShapeSeg],
+    };
+    const resB = verifySyncBatch({
+      verifiedState: verifiedB,
+      cityMeta: makeCityMeta({ level: 8, money: 5_000_000 }),
+      request: makeSyncRequest({
+        moneyDelta: -70_000,
+        expenseReported: 70_000,
+        changes: {
+          ...emptyChanges(),
+          roadsUpsert: [
+            {
+              id: 2,
+              grade: 'highway',
+              elevated: false,
+              tiles: [tileIndexOf(10, 9), tileIndexOf(11, 10), tileIndexOf(12, 11)],
+              length: 3,
+            },
+          ],
+        },
+      }),
+      serverNow: BASE_TIME + 10_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resB.minExpense).toBe(105_000);
+    expect(resB.adjustDelta).toBe(-35_000);
+    expect(resB.audit.reasons).toContain('EXPENSE_UNDERREPORTED');
   });
 });

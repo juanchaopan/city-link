@@ -613,7 +613,7 @@ describe('road-planner & road-actions', () => {
     }
   });
 
-  it('修复 #2A：两车道 + 四车道混合升级延伸干净拆分子段且撤销完整恢复', () => {
+  it('两车道与四车道混合升级延伸干净拆分子段且撤销完整恢复', () => {
     const terrain = createFlatTerrain();
     const scheduler = new SimScheduler({ nowMs: () => 0 });
     const stateA = createCitySimState({ level: 4, money: 500_000 });
@@ -674,7 +674,7 @@ describe('road-planner & road-actions', () => {
     ]);
   });
 
-  it('修复 #2B：同级续画覆盖保留原旧段不动仅建新格', () => {
+  it('同级续画覆盖保留原旧段不动仅建新格', () => {
     const terrain = createFlatTerrain();
     const scheduler = new SimScheduler({ nowMs: () => 0 });
 
@@ -717,7 +717,7 @@ describe('road-planner & road-actions', () => {
     ]);
   });
 
-  it('修复 #2C：混合降级延伸原地降级保留旧高等级通车，新空地纯新建', () => {
+  it('混合降级延伸原地降级保留旧高等级通车，新空地纯新建', () => {
     const terrain = createFlatTerrain();
     const scheduler = new SimScheduler({ nowMs: () => 0 });
     const stateC = createCitySimState({ level: 4, money: 500_000 });
@@ -759,7 +759,7 @@ describe('road-planner & road-actions', () => {
     });
   });
 
-  it('修复 #4：D8 取消带清森林道路按退款超纯路造价部分对称恢复 clearedForestBits，排除仍被占用格', () => {
+  it('D8 取消带清森林道路按退款超纯路造价部分对称恢复 clearedForestBits，排除仍被占用格', () => {
     const terrain = createFlatTerrain();
     for (let x = 10; x <= 13; x++) {
       terrain.surface[tileIndexOf(x, 10)] = TERRAIN_SURFACE.FOREST;
@@ -828,7 +828,7 @@ describe('road-planner & road-actions', () => {
     expect(isForestCleared(state, tileIndexOf(23, 20))).toBe(true);
   });
 
-  it('第 2 轮修复 #1：混合升级延伸与同级共线续画完工后均保持单连通分量，平行相邻道路保持双分量', () => {
+  it('混合升级延伸与同级共线续画完工后均保持单连通分量，平行相邻道路保持双分量', () => {
     const terrain = createFlatTerrain();
     const scheduler = new SimScheduler({ nowMs: () => 0 });
 
@@ -937,7 +937,7 @@ describe('road-planner & road-actions', () => {
     expect(gParallel.componentCount).toBe(2);
   });
 
-  it('第 2 轮修复 #4b：10 格独立清森林刷子第 12 秒 D8 按比例取消（退 9,000）精确恢复 6 格、保留 4 格并带出 rolledBackForestTiles', () => {
+  it('10 格独立清森林刷子第 12 秒 D8 按比例取消（退 9,000）精确恢复 6 格、保留 4 格并带出 rolledBackForestTiles', () => {
     const terrain = createFlatTerrain();
     for (let x = 10; x < 20; x++) {
       terrain.surface[tileIndexOf(x, 10)] = TERRAIN_SURFACE.FOREST;
@@ -965,5 +965,122 @@ describe('road-planner & road-actions', () => {
     for (let x = 16; x < 20; x++) {
       expect(isForestCleared(state, tileIndexOf(x, 10))).toBe(true);
     }
+  });
+
+  it('高速按高程分层判定续接与共线：跨高程非共线拐弯不互抵且弹立交，跨高程共线延长精确拆段', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const stateCross = createCitySimState({ level: 8, money: 20_000_000 });
+    const baseRes = commitRoadPlan(
+      stateCross,
+      terrain,
+      previewRoadPlan(stateCross, terrain, {
+        grade: 'highway',
+        elevated: false,
+        waypoints: [
+          { x: 10, y: 10 },
+          { x: 12, y: 10 },
+        ],
+      }),
+      1_000,
+    );
+    expect(baseRes.ok).toBe(true);
+    if (!baseRes.ok) return;
+    const baseHwId = baseRes.createdRoadIds[0] ?? 0;
+    scheduler.tick(stateCross, 120_000);
+
+    const turn90Elev = previewRoadPlan(stateCross, terrain, {
+      grade: 'highway',
+      elevated: true,
+      waypoints: [
+        { x: 12, y: 10 },
+        { x: 12, y: 12 },
+      ],
+    });
+    expect(turn90Elev.roadCost).toBe(3 * 85_000);
+    expect(turn90Elev.tiles[0]?.action).toBe('new');
+    expect(turn90Elev.interchanges).toHaveLength(1);
+    expect(turn90Elev.interchanges[0]?.centerTile).toBe(tileIndexOf(12, 10));
+
+    const turn45Elev = previewRoadPlan(stateCross, terrain, {
+      grade: 'highway',
+      elevated: true,
+      waypoints: [
+        { x: 12, y: 10 },
+        { x: 14, y: 12 },
+      ],
+    });
+    expect(turn45Elev.roadCost).toBe(3 * 85_000);
+    expect(turn45Elev.tiles[0]?.action).toBe('new');
+    expect(turn45Elev.interchanges).toHaveLength(1);
+
+    // 同高程地面高速端点 90° 拐弯：共享格 (12,10) 正常抵扣且不弹立交
+    const turn90Same = previewRoadPlan(stateCross, terrain, {
+      grade: 'highway',
+      elevated: false,
+      waypoints: [
+        { x: 12, y: 10 },
+        { x: 12, y: 12 },
+      ],
+    });
+    expect(turn90Same.roadCost).toBe(2 * 35_000);
+    expect(turn90Same.tiles[0]?.action).toBe('unchanged');
+    expect(turn90Same.interchanges).toHaveLength(0);
+
+    // 跨高程共线延长 (12,10)->(14,10)：(12,10) 按差价升级并拆分旧段，不弹立交
+    const collinearElev = previewRoadPlan(stateCross, terrain, {
+      grade: 'highway',
+      elevated: true,
+      waypoints: [
+        { x: 12, y: 10 },
+        { x: 14, y: 10 },
+      ],
+    });
+    expect(collinearElev.roadCost).toBe(50_000 + 2 * 85_000);
+    expect(collinearElev.tiles[0]?.action).toBe('upgrade');
+    expect(collinearElev.interchanges).toHaveLength(0);
+    const colCommit = commitRoadPlan(stateCross, terrain, collinearElev, 130_000);
+    expect(colCommit.ok).toBe(true);
+    if (!colCommit.ok) return;
+    expect(colCommit.syncDelta.roadsRemove).toEqual([baseHwId]);
+    expect(colCommit.syncDelta.constructionsUpsert.find((c) => c.kind === 'upgrade')).toMatchObject(
+      { fromLevel: 3, toLevel: 4, paid: 50_000 },
+    );
+  });
+
+  it('单段 L 形地面高速拐角被对角高速穿过时不虚构 45° 切向，识别为非共线交叉并弹立交', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const stateL = createCitySimState({ level: 8, money: 20_000_000 });
+    expect(
+      commitRoadPlan(
+        stateL,
+        terrain,
+        previewRoadPlan(stateL, terrain, {
+          grade: 'highway',
+          elevated: false,
+          waypoints: [
+            { x: 10, y: 10 },
+            { x: 11, y: 10 },
+            { x: 11, y: 11 },
+          ],
+        }),
+        1_000,
+      ).ok,
+    ).toBe(true);
+    scheduler.tick(stateL, 120_000);
+
+    const diagCross = previewRoadPlan(stateL, terrain, {
+      grade: 'highway',
+      elevated: false,
+      waypoints: [
+        { x: 10, y: 9 },
+        { x: 12, y: 11 },
+      ],
+    });
+    expect(diagCross.roadCost).toBe(3 * 35_000);
+    expect(diagCross.tiles[1]?.action).toBe('new');
+    expect(diagCross.interchanges).toHaveLength(1);
+    expect(diagCross.interchanges[0]?.centerTile).toBe(tileIndexOf(11, 10));
   });
 });

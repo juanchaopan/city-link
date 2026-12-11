@@ -741,7 +741,7 @@ describe('SyncQueue 离线同步队列', () => {
     expect(fallbackParts[0]?.changes.buildingsUpsert).toHaveLength(0);
   });
 
-  it('修复 #1 队列合并：10 秒全额撤销抵消未发创建批次（含 5s 完工刷新）并移除空批次，不影响无关操作', () => {
+  it('队列合并：10 秒全额撤销抵消未发创建批次（含 5s 完工刷新）并移除空批次，不影响无关操作', () => {
     const kv = createMemoryKv();
     const queue = createSyncQueue({
       cityId: 'p1_1',
@@ -828,7 +828,7 @@ describe('SyncQueue 离线同步队列', () => {
     expect(queue.getPendingBatches().map((b) => b.batchId)).toEqual(['unrelated-1']);
   });
 
-  it('修复 #1 队列合并：D8 按比例取消移除未发工单与新建道路，保留净扣款与净支出；严禁触碰 inFlight 批次', async () => {
+  it('队列合并：D8 按比例取消移除未发工单与新建道路，保留净扣款与净支出；严禁触碰 inFlight 批次', async () => {
     const kv = createMemoryKv();
     let resolveInFlight: ((res: CitySyncResult) => void) | null = null;
     const sent: SyncCityInput[] = [];
@@ -960,7 +960,7 @@ describe('SyncQueue 离线同步队列', () => {
     ]);
   });
 
-  it('第 2 轮修复 #3：携带 saveHeader 的压楼建路/拆分换级/拆除批次在 10 秒撤销后保留纯 saveHeader 空批且不丢失云档头；部分取消严禁丢弃实体恢复', () => {
+  it('携带 saveHeader 的压楼建路/拆分换级/拆除批次在 10 秒撤销后保留纯 saveHeader 空批且不丢失云档头；部分取消严禁丢弃实体恢复', () => {
     const kv = createMemoryKv();
     const queue = createSyncQueue({
       cityId: 'p1_hdr',
@@ -1090,7 +1090,7 @@ describe('SyncQueue 离线同步队列', () => {
     ]);
   });
 
-  it('第 2 轮修复 #4a：rolledBackForestTiles 精确扣减待发队列 clearedForestTiles，含桥四车道 D8 按比例取消不误清零', () => {
+  it('rolledBackForestTiles 精确扣减待发队列 clearedForestTiles，含桥四车道 D8 按比例取消不误清零', () => {
     const kv = createMemoryKv();
     const queue = createSyncQueue({
       cityId: 'p1_bridge_forest',

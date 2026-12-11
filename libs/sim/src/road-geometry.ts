@@ -359,11 +359,78 @@ export function buildSnappedPolyline(
   };
 }
 
-function stepDirBitBetween(fromTile: number, toTile: number): number {
+/** 计算相邻两格的 8 方向位掩码；非相邻或同格返回 0。 */
+export function getAdjacentDir8Bit(fromTile: number, toTile: number): number {
   const dx = (toTile & 255) - (fromTile & 255);
   const dy = (toTile >> 8) - (fromTile >> 8);
   if (Math.abs(dx) > 1 || Math.abs(dy) > 1 || (dx === 0 && dy === 0)) return 0;
   return ROAD_DIR8_BIT_BY_DELTA[(dy + 1) * 3 + (dx + 1)] ?? 0;
+}
+
+/** 计算某格在指定路径中的 8 方向邻接位掩码（单格路径或未命中返回 0）。 */
+export function getTileDirMaskInPath(tiles: ArrayLike<number>, tile: number): number {
+  let mask = 0;
+  for (let i = 0; i < tiles.length; i++) {
+    if (tiles[i] !== tile) continue;
+    if (i > 0) mask |= getAdjacentDir8Bit(tile, tiles[i - 1] ?? tile);
+    if (i + 1 < tiles.length) mask |= getAdjacentDir8Bit(tile, tiles[i + 1] ?? tile);
+  }
+  return mask;
+}
+
+/** 判断向量 `(dx, dy)` 是否与既有 8 方向邻接位掩码中的至少一个方向共线（空掩码视为单格无方向，任意方向共线）。 */
+export function isStepCollinearWithDirMask(dx: number, dy: number, dirMask: number): boolean {
+  if (dirMask === 0) return true;
+  for (let d = 0; d < 8; d++) {
+    if ((dirMask & (1 << d)) === 0) continue;
+    const edx = ROAD_DIR8_DX[d] ?? 0;
+    const edy = ROAD_DIR8_DY[d] ?? 0;
+    if (edx * dy - edy * dx === 0) return true;
+  }
+  return false;
+}
+
+function isPlanNeighborCollinearWithDirMask(
+  tiles: readonly number[],
+  curTile: number,
+  neighborIndex: number,
+  existingDirMask: number,
+): boolean {
+  if (neighborIndex < 0 || neighborIndex >= tiles.length) return true;
+  const other = tiles[neighborIndex] ?? curTile;
+  const dx = (other & 255) - (curTile & 255);
+  const dy = (other >> 8) - (curTile >> 8);
+  return isStepCollinearWithDirMask(dx, dy, existingDirMask);
+}
+
+/** 判断规划路径在 `index` 处的前后邻接方向是否均与既有 8 方向邻接位掩码共线。 */
+export function isPlanTileCollinearWithDirMask(
+  tiles: readonly number[],
+  index: number,
+  existingDirMask: number,
+): boolean {
+  if (tiles.length <= 1) return true;
+  const cur = tiles[index] ?? 0;
+  return (
+    isPlanNeighborCollinearWithDirMask(tiles, cur, index - 1, existingDirMask) &&
+    isPlanNeighborCollinearWithDirMask(tiles, cur, index + 1, existingDirMask)
+  );
+}
+
+/**
+ * 判断高速路径在 `index` 处是否属于同高程既有高速的续接或共线重合格：
+ * 单格规划、端点对端点续接（允许 90°/45° 拐弯）或前后邻接方向与既有同高程位掩码共线。
+ */
+export function isSameElevationHighwayContinuationAtTile(
+  tiles: readonly number[],
+  index: number,
+  hasExistingEndpoint: boolean,
+  existingDirMask: number,
+): boolean {
+  if (tiles.length <= 1) return true;
+  const isPlanEndpoint = index === 0 || index === tiles.length - 1;
+  if (isPlanEndpoint && hasExistingEndpoint) return true;
+  return isPlanTileCollinearWithDirMask(tiles, index, existingDirMask);
 }
 
 function getOrCreateTileOccupancy(
@@ -418,8 +485,8 @@ function recordSegmentTilesOccupancy(
     const info = recordTileOccupancy(map, tile, seg);
     if (isNormal && i + 1 < tiles.length) {
       const next = tiles[i + 1] ?? 0;
-      const ab = stepDirBitBetween(tile, next);
-      const ba = stepDirBitBetween(next, tile);
+      const ab = getAdjacentDir8Bit(tile, next);
+      const ba = getAdjacentDir8Bit(next, tile);
       if (ab !== 0) {
         info.groundNormalDirMask |= ab;
         getOrCreateTileOccupancy(map, next).groundNormalDirMask |= ba;

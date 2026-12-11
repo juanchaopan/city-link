@@ -21,6 +21,8 @@ import {
   computeRoadBaseDurationSec,
   decodeRoadLevelCode,
   encodeRoadLevelCode,
+  getTileDirMaskInPath,
+  isPlanTileCollinearWithDirMask,
   isRoadGradeUnlocked,
 } from './road-geometry';
 import { rebuildRoadGridAndGraph } from './road-graph';
@@ -350,55 +352,64 @@ function extractUncoveredTileRuns(
   return runs;
 }
 
-function tangentVectorAtTile(
-  tiles: readonly number[],
-  tile: number,
-): { dx: number; dy: number } | null {
-  const idx = tiles.indexOf(tile);
-  if (idx < 0 || tiles.length < 2) return null;
-  const other = idx > 0 ? (tiles[idx - 1] ?? tile) : (tiles[1] ?? tile);
-  return { dx: (tile & 255) - (other & 255), dy: (tile >> 8) - (other >> 8) };
-}
-
 function isCollinearTilePair(
-  segTiles: readonly number[],
+  segTiles: Uint16Array,
   planTiles: readonly number[],
   sharedTile: number,
 ): boolean {
-  const sVec = tangentVectorAtTile(segTiles, sharedTile);
-  const pVec = tangentVectorAtTile(planTiles, sharedTile);
-  if (!sVec || !pVec) return true;
-  return sVec.dx * pVec.dy - sVec.dy * pVec.dx === 0;
+  const planIdx = planTiles.indexOf(sharedTile);
+  if (planIdx < 0) return false;
+  const segDirMask = getTileDirMaskInPath(segTiles, sharedTile);
+  return isPlanTileCollinearWithDirMask(planTiles, planIdx, segDirMask);
 }
 
-function shouldSplitOverlappedSegment(
+function countMatchedSegmentTiles(
   segTiles: Uint16Array,
-  planTiles: readonly number[],
-  sameLayerPlanTiles: ReadonlySet<number>,
+  segElevated: boolean,
+  matchedElevatedByTile: ReadonlyMap<number, boolean>,
   gradeChangedTiles: ReadonlySet<number>,
-): boolean {
+): { sharedCount: number; lastShared: number; hasChange: boolean } {
   let sharedCount = 0;
   let lastShared = -1;
   let hasChange = false;
   for (const tile of segTiles) {
-    if (!sameLayerPlanTiles.has(tile)) continue;
+    if (matchedElevatedByTile.get(tile) !== segElevated) continue;
     sharedCount += 1;
     lastShared = tile;
     if (gradeChangedTiles.has(tile)) hasChange = true;
   }
+  return { sharedCount, lastShared, hasChange };
+}
+
+function shouldSplitOverlappedSegment(
+  segTiles: Uint16Array,
+  segElevated: boolean,
+  preview: RoadPlanPreview,
+  matchedElevatedByTile: ReadonlyMap<number, boolean>,
+  gradeChangedTiles: ReadonlySet<number>,
+): boolean {
+  const { sharedCount, lastShared, hasChange } = countMatchedSegmentTiles(
+    segTiles,
+    segElevated,
+    matchedElevatedByTile,
+    gradeChangedTiles,
+  );
   if (sharedCount === 0) return false;
+  if (preview.grade === 'highway' && segElevated !== preview.elevated && hasChange) return true;
   if (sharedCount >= 2 || sharedCount === segTiles.length) return true;
   if (!hasChange) return false;
-  return planTiles.length === 1 || isCollinearTilePair(Array.from(segTiles), planTiles, lastShared);
+  return (
+    preview.pathTiles.length === 1 || isCollinearTilePair(segTiles, preview.pathTiles, lastShared)
+  );
 }
 
 function collectSegmentsToSplit(
   state: CitySimState,
   preview: RoadPlanPreview,
-  sameLayerPlanTiles: ReadonlySet<number>,
+  matchedElevatedByTile: ReadonlyMap<number, boolean>,
   gradeChangedTiles: ReadonlySet<number>,
 ): RoadSegmentView[] {
-  if (sameLayerPlanTiles.size === 0) return [];
+  if (matchedElevatedByTile.size === 0) return [];
   const wantHighway = preview.grade === 'highway';
   const ids: number[] = [];
   const { roads } = state;
@@ -406,11 +417,13 @@ function collectSegmentsToSplit(
     const isHw = (roads.grade[slot] ?? 0) === ROAD_GRADE_CODE.HIGHWAY;
     if (isHw !== wantHighway) continue;
     const segTiles = getRoadSegmentTiles(state, slot);
+    const segElevated = (roads.elevated[slot] ?? 0) !== 0;
     if (
       shouldSplitOverlappedSegment(
         segTiles,
-        preview.pathTiles,
-        sameLayerPlanTiles,
+        segElevated,
+        preview,
+        matchedElevatedByTile,
         gradeChangedTiles,
       )
     ) {
@@ -428,15 +441,17 @@ function collectSegmentsToSplit(
 
 function splitAndTrimGradeChangedSegments(ctx: RoadCommitContext): ReadonlySet<number> {
   const { state, preview, syncDelta } = ctx;
-  const sameLayerPlanTiles = new Set<number>();
+  const matchedElevatedByTile = new Map<number, boolean>();
   const gradeChangedTiles = new Set<number>();
   for (const tile of preview.tiles) {
-    if (tile.existingSegmentId !== undefined) sameLayerPlanTiles.add(tile.tileIndex);
+    if (tile.existingSegmentId !== undefined) {
+      matchedElevatedByTile.set(tile.tileIndex, Boolean(tile.existingElevated));
+    }
     if (tile.action === 'upgrade' || tile.action === 'downgrade') {
       gradeChangedTiles.add(tile.tileIndex);
     }
   }
-  const affected = collectSegmentsToSplit(state, preview, sameLayerPlanTiles, gradeChangedTiles);
+  const affected = collectSegmentsToSplit(state, preview, matchedElevatedByTile, gradeChangedTiles);
   const overlappedIds = new Set<number>(affected.map((seg) => seg.id));
 
   for (const seg of affected) {
