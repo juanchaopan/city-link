@@ -959,4 +959,206 @@ describe('SyncQueue 离线同步队列', () => {
       'undo-inflight-1001',
     ]);
   });
+
+  it('第 2 轮修复 #3：携带 saveHeader 的压楼建路/拆分换级/拆除批次在 10 秒撤销后保留纯 saveHeader 空批且不丢失云档头；部分取消严禁丢弃实体恢复', () => {
+    const kv = createMemoryKv();
+    const queue = createSyncQueue({
+      cityId: 'p1_hdr',
+      client: { syncCity: vi.fn() },
+      storage: kv,
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: 0, creditsApplied: 1 }),
+    });
+
+    const saveHeader = {
+      saveSeq: 1,
+      saveFile: 'saves/p1_hdr/full.ctsv.gz',
+      saveHash: 'a'.repeat(64),
+      saveMoney: 484_000,
+      schemaVersion: 2,
+      configVersion: 1,
+    };
+
+    // 1) 携带 saveHeader 的压楼建路批次 + 10 秒撤销 -> 实体与资金抵消，保留纯 saveHeader 空批次
+    queue.enqueue(
+      makeDraft({
+        batchId: 'expro-with-hdr',
+        moneyDelta: -16_000,
+        expenseReported: 16_000,
+        xpDelta: 0,
+        saveHeader,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [
+            { id: 20, grade: 'two_lane', elevated: false, tiles: [10, 11, 12, 13], length: 4 },
+          ],
+          buildingsUpsert: [{ ...makeBuilding(500), status: 'vacating' }],
+          constructionsUpsert: [
+            {
+              id: 2001,
+              objectId: 20,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: 16_000,
+              startedAt: 1_000,
+              finishAt: 121_000,
+              undoUntil: 11_000,
+            },
+          ],
+        },
+      }),
+    );
+    const emittedUndo = queue.enqueue(
+      makeDraft({
+        batchId: 'undo-expro',
+        moneyDelta: 16_000,
+        expenseReported: 0,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsRemove: [20],
+          buildingsUpsert: [{ ...makeBuilding(500), status: 'active' }],
+          constructionsCancel: { cancelledIds: [2001], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+    );
+    expect(emittedUndo).toHaveLength(0);
+    const pending1 = queue.getPendingBatches();
+    expect(pending1).toHaveLength(1);
+    expect(pending1[0]).toMatchObject({
+      batchId: 'expro-with-hdr',
+      moneyDelta: 0,
+      expenseReported: 0,
+      saveHeader,
+    });
+    expect(pending1[0]?.changes.roadsUpsert).toEqual([]);
+    expect(pending1[0]?.changes.buildingsUpsert).toEqual([]);
+    expect(pending1[0]?.changes.constructionsUpsert).toEqual([]);
+
+    // 2) applyPartialCancelToTarget 硬守卫：若目标批次含税收/经验无法走全批次抵消，而撤销草稿携带实体恢复（buildingsUpsert / roadsUpsert / objectsUpsert），必须 passthrough 绝不丢弃实体恢复
+    queue.clear();
+    queue.enqueue(
+      makeDraft({
+        batchId: 'mixed-tax-and-split',
+        moneyDelta: -10_000,
+        expenseReported: 12_000,
+        taxReportedByClass: { residential: 2_000, commercial: 0, industrial: 0, agricultural: 0 },
+        xpDelta: 5,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsRemove: [1],
+          roadsUpsert: [
+            { id: 2, grade: 'two_lane', elevated: false, tiles: [10, 11], length: 2 },
+            { id: 3, grade: 'two_lane', elevated: false, tiles: [12, 13], length: 2 },
+          ],
+          constructionsUpsert: [
+            {
+              id: 3001,
+              objectId: 3,
+              kind: 'upgrade',
+              fromLevel: 1,
+              toLevel: 2,
+              paid: 12_000,
+              startedAt: 1_000,
+              finishAt: 19_000,
+              undoUntil: 11_000,
+            },
+          ],
+        },
+      }),
+    );
+    const passthroughDraft = queue.enqueue(
+      makeDraft({
+        batchId: 'undo-split-restore',
+        moneyDelta: 12_000,
+        expenseReported: 0,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsRemove: [2, 3],
+          roadsUpsert: [
+            { id: 1, grade: 'two_lane', elevated: false, tiles: [10, 11, 12, 13], length: 4 },
+          ],
+          constructionsCancel: { cancelledIds: [3001], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+    );
+    expect(passthroughDraft).toHaveLength(1);
+    expect(queue.getPendingBatches().map((b) => b.batchId)).toEqual([
+      'mixed-tax-and-split',
+      'undo-split-restore',
+    ]);
+  });
+
+  it('第 2 轮修复 #4a：rolledBackForestTiles 精确扣减待发队列 clearedForestTiles，含桥四车道 D8 按比例取消不误清零', () => {
+    const kv = createMemoryKv();
+    const queue = createSyncQueue({
+      cityId: 'p1_bridge_forest',
+      client: { syncCity: vi.fn() },
+      storage: kv,
+      clearForestPerTile: 1_500,
+      estimateChangesBuildCost: () => 100_000, // 无地形平地估值偏低，若盲猜会误将 6 格森林清零
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: 0, creditsApplied: 1 }),
+    });
+
+    // 4 格桥 (100,000) + 6 格平地森林四车道 (60,000 + 9,000) = 169,000
+    queue.enqueue(
+      makeDraft({
+        batchId: 'bridge-forest-build',
+        moneyDelta: -169_000,
+        expenseReported: 169_000,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [
+            {
+              id: 88,
+              grade: 'four_lane',
+              elevated: false,
+              tiles: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+              length: 10,
+            },
+          ],
+          constructionsUpsert: [
+            {
+              id: 8801,
+              objectId: 88,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 2,
+              paid: 169_000,
+              startedAt: 1_000,
+              finishAt: 49_000,
+              undoUntil: 11_000,
+            },
+          ],
+          clearedForestTiles: 6,
+        },
+      }),
+    );
+
+    // 第 12 秒 D8 取消退 126,750（<= 160,000 纯路造价下限），模拟层精确告知 rolledBackForestTiles: 0
+    const emitted = queue.enqueue(
+      makeDraft({
+        batchId: 'd8-cancel-bridge-forest',
+        moneyDelta: 126_750,
+        expenseReported: 0,
+        xpDelta: 0,
+        rolledBackForestTiles: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsRemove: [88],
+          constructionsCancel: { cancelledIds: [8801], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+    );
+    expect(emitted).toHaveLength(0);
+    const merged = queue.getPendingBatches()[0];
+    expect(merged).toMatchObject({
+      batchId: 'bridge-forest-build',
+      moneyDelta: -42_250,
+      expenseReported: 42_250,
+    });
+    expect(merged?.changes.clearedForestTiles).toBe(6);
+  });
 });

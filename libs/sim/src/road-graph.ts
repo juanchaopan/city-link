@@ -79,6 +79,12 @@ function buildPopcountTable(): Uint8Array {
   return table;
 }
 
+interface AbuttingEndpointLink {
+  readonly keyA: number;
+  readonly keyB: number;
+  readonly gradeCode: number;
+}
+
 interface TopologyScratch {
   readonly dirMask: Uint8Array;
   readonly endpointFlag: Uint8Array;
@@ -89,6 +95,7 @@ interface TopologyScratch {
   readonly tileToNode: Int32Array;
   readonly touchedKeys: Uint32Array;
   readonly junctionKeys: Uint32Array;
+  readonly abuttingLinks: AbuttingEndpointLink[];
   touchedCount: number;
   nodeCount: number;
   nodeTile: Uint16Array;
@@ -119,6 +126,7 @@ function createTopologyScratch(): TopologyScratch {
     tileToNode,
     touchedKeys: new Uint32Array(TOTAL_LAYER_TILES),
     junctionKeys: new Uint32Array(TOTAL_LAYER_TILES),
+    abuttingLinks: [],
     touchedCount: 0,
     nodeCount: 0,
     nodeTile: new Uint16Array(INITIAL_NODE_BUF),
@@ -151,6 +159,7 @@ function resetScratch(scratch: TopologyScratch): void {
       scratch.interIndexByTile[key] = -1;
     }
   }
+  scratch.abuttingLinks.length = 0;
   scratch.touchedCount = 0;
   scratch.nodeCount = 0;
   scratch.edgeCount = 0;
@@ -330,6 +339,171 @@ function markSegmentTopology(
       scratch.dirMask[curKey] = u8(scratch.dirMask, curKey) | stepDirBit(cur, next);
       scratch.dirMask[nextKey] = u8(scratch.dirMask, nextKey) | stepDirBit(next, cur);
     }
+  }
+}
+
+interface AbuttingCandidate {
+  readonly keyA: number;
+  readonly keyB: number;
+  readonly dx: number;
+  readonly dy: number;
+  readonly bitAB: number;
+  readonly oppBit: number;
+  readonly segId: number;
+  readonly gradeCode: number;
+}
+
+interface EndpointAlignmentInfo {
+  readonly segId: number;
+  readonly gradeCode: number;
+  readonly dx: number;
+  readonly dy: number;
+  readonly isSingle: boolean;
+}
+
+function tryPushEndpointCandidate(
+  scratch: TopologyScratch,
+  roads: CitySimState['roads'],
+  slot: number,
+  isEnd: boolean,
+  out: AbuttingCandidate[],
+): void {
+  const off = u32(roads.tileOffset, slot);
+  const cnt = u16(roads.tileCount, slot);
+  const pool = roads.tilePool;
+  const endTile = isEnd ? u16(pool, off + cnt - 1) : u16(pool, off);
+  const innerTile = isEnd ? u16(pool, off + cnt - 2) : u16(pool, off + 1);
+  const dx = (endTile & 255) - (innerTile & 255);
+  const dy = (endTile >> 8) - (innerTile >> 8);
+  const bitAB = u8(DIR_BIT_BY_DELTA, (dy + 1) * 3 + (dx + 1));
+  const gradeCode = u8(roads.grade, slot);
+  const base = roadLayerOf(gradeCode, u8(roads.elevated, slot)) * SIM_TILE_COUNT;
+  const keyA = base + endTile;
+  if (bitAB === 0 || (u8(scratch.dirMask, keyA) & bitAB) !== 0) return;
+  const bx = (endTile & 255) + dx;
+  const by = (endTile >> 8) + dy;
+  if (bx < 0 || by < 0 || bx >= SIM_MAP_SIZE || by >= SIM_MAP_SIZE) return;
+  const keyB = base + by * SIM_MAP_SIZE + bx;
+  if (u8(scratch.endpointFlag, keyB) === 0) return;
+  out.push({
+    keyA,
+    keyB,
+    dx,
+    dy,
+    bitAB,
+    oppBit: u8(DIR_BIT_BY_DELTA, (-dy + 1) * 3 + (-dx + 1)),
+    segId: u32(roads.id, slot),
+    gradeCode,
+  });
+}
+
+function collectAbuttingCandidates(
+  state: CitySimState,
+  operationalSlots: Uint32Array,
+  scratch: TopologyScratch,
+): AbuttingCandidate[] {
+  const { roads } = state;
+  const candidates: AbuttingCandidate[] = [];
+  for (const slot of operationalSlots) {
+    if (u16(roads.tileCount, slot) < 2) continue;
+    tryPushEndpointCandidate(scratch, roads, slot, false, candidates);
+    tryPushEndpointCandidate(scratch, roads, slot, true, candidates);
+  }
+  return candidates;
+}
+
+function pushEndpointAlignment(
+  map: Map<number, EndpointAlignmentInfo[]>,
+  key: number,
+  info: EndpointAlignmentInfo,
+): void {
+  const list = map.get(key);
+  if (list) list.push(info);
+  else map.set(key, [info]);
+}
+
+function recordSlotEndpointAlignments(
+  state: CitySimState,
+  slot: number,
+  targetKeys: ReadonlySet<number>,
+  map: Map<number, EndpointAlignmentInfo[]>,
+): void {
+  const { roads } = state;
+  const cnt = u16(roads.tileCount, slot);
+  if (cnt === 0) return;
+  const pool = roads.tilePool;
+  const off = u32(roads.tileOffset, slot);
+  const segId = u32(roads.id, slot);
+  const gradeCode = u8(roads.grade, slot);
+  const base = roadLayerOf(gradeCode, u8(roads.elevated, slot)) * SIM_TILE_COUNT;
+  const first = u16(pool, off);
+  if (cnt === 1) {
+    if (targetKeys.has(base + first)) {
+      pushEndpointAlignment(map, base + first, { segId, gradeCode, dx: 0, dy: 0, isSingle: true });
+    }
+    return;
+  }
+  if (targetKeys.has(base + first)) {
+    const second = u16(pool, off + 1);
+    pushEndpointAlignment(map, base + first, {
+      segId,
+      gradeCode,
+      dx: (first & 255) - (second & 255),
+      dy: (first >> 8) - (second >> 8),
+      isSingle: false,
+    });
+  }
+  const last = u16(pool, off + cnt - 1);
+  if (targetKeys.has(base + last)) {
+    const prev = u16(pool, off + cnt - 2);
+    pushEndpointAlignment(map, base + last, {
+      segId,
+      gradeCode,
+      dx: (last & 255) - (prev & 255),
+      dy: (last >> 8) - (prev >> 8),
+      isSingle: false,
+    });
+  }
+}
+
+function buildTargetEndpointAlignments(
+  state: CitySimState,
+  operationalSlots: Uint32Array,
+  targetKeys: ReadonlySet<number>,
+): Map<number, EndpointAlignmentInfo[]> {
+  const map = new Map<number, EndpointAlignmentInfo[]>();
+  for (const slot of operationalSlots) {
+    recordSlotEndpointAlignments(state, slot, targetKeys, map);
+  }
+  return map;
+}
+
+function linkAbuttingSegmentEndpoints(
+  state: CitySimState,
+  operationalSlots: Uint32Array,
+  scratch: TopologyScratch,
+): void {
+  const candidates = collectAbuttingCandidates(state, operationalSlots, scratch);
+  if (candidates.length === 0) return;
+
+  const targetKeys = new Set<number>(candidates.map((c) => c.keyB));
+  const alignments = buildTargetEndpointAlignments(state, operationalSlots, targetKeys);
+
+  for (const cand of candidates) {
+    if ((u8(scratch.dirMask, cand.keyA) & cand.bitAB) !== 0) continue;
+    const list = alignments.get(cand.keyB);
+    if (!list) continue;
+    const matched = list.find(
+      (b) => b.segId !== cand.segId && (b.isSingle || (b.dx === -cand.dx && b.dy === -cand.dy)),
+    );
+    if (!matched) continue;
+    scratch.dirMask[cand.keyA] = u8(scratch.dirMask, cand.keyA) | cand.bitAB;
+    scratch.dirMask[cand.keyB] = u8(scratch.dirMask, cand.keyB) | cand.oppBit;
+    scratch.abuttingLinks.push({
+      keyA: cand.keyA,
+      keyB: cand.keyB,
+      gradeCode: Math.min(cand.gradeCode, matched.gradeCode),
+    });
   }
 }
 
@@ -923,6 +1097,22 @@ function emitEdgesForSlot(
   }
 }
 
+function buildAbuttingEndpointEdges(scratch: TopologyScratch, config: BalanceConfig): void {
+  for (const link of scratch.abuttingLinks) {
+    const nodeA = i32(scratch.tileToNode, link.keyA);
+    const nodeB = i32(scratch.tileToNode, link.keyB);
+    if (nodeA < 0 || nodeB < 0 || nodeA === nodeB) continue;
+    const spec = roadSpecForGrade(link.gradeCode, config);
+    appendEdge(scratch, nodeA, nodeB, {
+      segmentId: 0,
+      length: 1,
+      grade: link.gradeCode,
+      lanes: spec.lanes,
+      baseTravelTime: spec.baseTravelTimeCentiMinPerTile,
+    });
+  }
+}
+
 function buildSegmentEdges(
   state: CitySimState,
   operationalSlots: Uint32Array,
@@ -932,6 +1122,7 @@ function buildSegmentEdges(
   for (const slot of operationalSlots) {
     emitEdgesForSlot(state, slot, scratch, config);
   }
+  buildAbuttingEndpointEdges(scratch, config);
 }
 
 function buildFacilityBridgeNodesAndEdges(
@@ -1143,6 +1334,7 @@ export function rebuildRoadGridAndGraph(
     const bridgeFacilities = resetRoadGridsAndCollectBridgeFacilities(state);
     const sortedSlots = getSortedRoadSlots(state);
     const operationalSlots = populateRoadGridsAndTopology(state, sortedSlots, scratch);
+    linkAbuttingSegmentEndpoints(state, operationalSlots, scratch);
     if (bridgeFacilities.length > 0) {
       markFacilityContactEndpoints(scratch, bridgeFacilities);
     }

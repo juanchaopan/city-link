@@ -147,6 +147,7 @@ export interface BuildSyncBatchInput {
   readonly expenseReported?: number;
   readonly changes?: Partial<SyncChanges>;
   readonly flushImmediately?: boolean;
+  readonly rolledBackForestTiles?: number;
 }
 
 export interface BuildSyncSink {
@@ -293,6 +294,9 @@ export function simSyncDeltaToBatchInput(
       },
       clearedForestTiles: delta.clearedForestTiles,
     },
+    ...(delta.rolledBackForestTiles !== undefined
+      ? { rolledBackForestTiles: delta.rolledBackForestTiles }
+      : {}),
     ...(options?.flushImmediately ? { flushImmediately: true } : {}),
   };
 }
@@ -802,6 +806,8 @@ function executeCancelConstruction(
     if (road) dirtyTiles.push(...road.tiles);
     const fac = state.facilities.get(targetC.objectId);
     if (fac) dirtyTiles.push(...collectTilesForRect(fac));
+    const clearTiles = state.clearForestConstructionTiles.get(constructionId);
+    if (clearTiles) dirtyTiles.push(...clearTiles);
   }
   const result = cancelConstruction(state, constructionId, nowMs, rt.session.getConfig());
   if (!result.ok) return result;

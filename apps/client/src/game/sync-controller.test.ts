@@ -13,6 +13,8 @@ import {
   estimateChangesBuildCostFloor,
   SIM_MAP_SIZE,
   TERRAIN_SURFACE,
+  tileIndexOf,
+  upsertBuilding,
   verifySyncBatch,
 } from '@city-link/sim';
 import { describe, expect, it, vi } from 'vitest';
@@ -1201,5 +1203,240 @@ describe('SyncController 城市同步主控器', () => {
     expect(sim3.getState().money).toBe(500_000);
     expect(h3.getState().verified.roads).toHaveLength(0);
     sync3.dispose();
+  });
+
+  it('第 2 轮修复 #3 & #4a 端到端：携带 saveHeader 的压楼建路/拆段换级/拆除 + 10 秒撤销不丢恢复与 saveHeader；4 格过河桥 + 6 格森林 D8 取消重修全程 adjustDelta === 0', async () => {
+    let currentNowMs = 1_700_000_000_000;
+    const heights = new Uint8Array((SIM_MAP_SIZE + 1) * (SIM_MAP_SIZE + 1));
+    const surface = new Uint8Array(SIM_MAP_SIZE * SIM_MAP_SIZE);
+    heights.fill(1);
+    surface.fill(TERRAIN_SURFACE.LAND);
+    for (let x = 21; x <= 24; x++) {
+      surface[tileIndexOf(x, 20, SIM_MAP_SIZE)] = TERRAIN_SURFACE.RIVER;
+    }
+    for (let x = 26; x <= 31; x++) {
+      surface[tileIndexOf(x, 20, SIM_MAP_SIZE)] = TERRAIN_SURFACE.FOREST;
+    }
+    const terrain = { size: SIM_MAP_SIZE, heights, surface };
+
+    let verified = createEmptyVerifiedState();
+    let serverMoney = 1_000_000;
+    let syncSeq = 0;
+    const seenSaveHeaders: string[] = [];
+    const adjustDeltas: number[] = [];
+
+    const syncCity = vi.fn((input: SyncCityInput) => {
+      if (input.saveHeader) seenSaveHeaders.push(input.saveHeader.saveHash);
+      const res = verifySyncBatch({
+        verifiedState: verified,
+        cityMeta: {
+          level: 4,
+          xp: 0,
+          money: serverMoney,
+          creditsApplied: 1,
+          lastSyncAt: currentNowMs,
+          taxByClass: {
+            residential: 'normal',
+            commercial: 'normal',
+            industrial: 'normal',
+            agricultural: 'normal',
+          },
+          budgetByService: {
+            police: 'normal',
+            fire: 'normal',
+            hospital: 'normal',
+            school: 'normal',
+          },
+          verifiedTaxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+          verifiedHoursMilli: 0,
+          isBot: false,
+        },
+        request: {
+          action: 'city.sync',
+          protocolVersion: 5,
+          cityId: input.cityId,
+          batchId: input.batchId,
+          partIndex: input.partIndex,
+          partCount: input.partCount,
+          sessionId: input.sessionId,
+          syncSeq: input.syncSeq,
+          configVersion: input.configVersion,
+          clientSentAt: input.clientSentAt,
+          moneyDelta: input.moneyDelta,
+          taxReportedByClass: input.taxReportedByClass,
+          expenseReported: input.expenseReported,
+          xpDelta: input.xpDelta,
+          creditsApplied: input.creditsApplied,
+          changes: input.changes,
+          summaryReport: input.summaryReport,
+          ...(input.saveHeader ? { saveHeader: input.saveHeader } : {}),
+        },
+        serverNow: currentNowMs,
+        newlyAppliedCredits: [],
+        terrain,
+      });
+      verified = res.nextVerifiedState;
+      serverMoney = res.nextMoney;
+      syncSeq += 1;
+      adjustDeltas.push(res.adjustDelta);
+      return Promise.resolve(
+        makeSyncResult({ serverTime: currentNowMs, syncSeq, adjustDelta: res.adjustDelta }),
+      );
+    });
+
+    const sync = createSyncController({
+      cityId: 'c_r2_e2e',
+      sessionId: 's_r2_e2e',
+      syncSeq: 0,
+      money: 1_000_000,
+      creditsApplied: 1,
+      client: { syncCity, listCredits: vi.fn() },
+      kvStorage: createTestKv(),
+      binaryStorage: createTestBinary(),
+      cloudStorage: createTestCloud(),
+      now: () => currentNowMs,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+    const sim = createCitySimSession({ terrain, money: 1_000_000, level: 4 });
+    const build = createBuildController({
+      session: sim,
+      syncController: sync,
+      nowMs: () => currentNowMs,
+    });
+    const stagePendingSaveHeader = async (): Promise<string> => {
+      sync.saveManager.markDirty();
+      const hdr = await sync.saveManager.uploadSave(
+        createInitialCitySave({
+          configVersion: 1,
+          saveSeq: syncSeq,
+          money: serverMoney,
+          creditsApplied: 1,
+        }),
+      );
+      return hdr.saveHash;
+    };
+    const drawRoad = (
+      grade: 'two_lane' | 'four_lane',
+      x0: number,
+      y0: number,
+      x1: number,
+      y1: number,
+    ) => {
+      build.selectTool(grade);
+      build.beginStroke(x0, y0);
+      build.updateStroke(x1, y1);
+      build.endStroke();
+    };
+
+    const b701: SyncBuilding = {
+      id: 701,
+      type: 'residential',
+      anchorX: 11,
+      anchorY: 10,
+      width: 2,
+      depth: 2,
+      doorRoadId: 0,
+      category: 'res',
+      variant: 1,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [10, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: currentNowMs,
+    };
+    upsertBuilding(sim.getState(), b701);
+    verified.zonePatches = [
+      {
+        start: tileIndexOf(11, 10, SIM_MAP_SIZE),
+        count: 2,
+        zone: 'residential',
+        densityCap: 'low',
+      },
+      {
+        start: tileIndexOf(11, 11, SIM_MAP_SIZE),
+        count: 2,
+        zone: 'residential',
+        densityCap: 'low',
+      },
+    ];
+    verified.buildings = [b701];
+
+    // 1a) 修复 #3：带 pending saveHeader 的压楼建路 -> 10 秒撤销
+    const exproHash = await stagePendingSaveHeader();
+    currentNowMs += 2_000;
+    drawRoad('two_lane', 10, 10, 13, 10);
+    expect(build.confirmPreview(currentNowMs).ok).toBe(true);
+    expect(sim.getState().buildings.get(701)?.status).toBe('vacating');
+    currentNowMs += 3_000;
+    expect(build.undoLast(currentNowMs).ok).toBe(true);
+    await sync.syncNow();
+    expect(verified.buildings.find((b) => b.id === 701)?.status).toBe('active');
+    expect(verified.roads).toHaveLength(0);
+    expect(seenSaveHeaders).toContain(exproHash);
+
+    // 1b) 修复 #3：带 pending saveHeader 的拆段换级 + 推土机拆除 -> 10 秒撤销
+    currentNowMs += 2_000;
+    drawRoad('two_lane', 10, 30, 13, 30);
+    expect(build.confirmPreview(currentNowMs).ok).toBe(true);
+    currentNowMs += 10_000;
+    sim.stepFrame(currentNowMs);
+    await sync.syncNow();
+    const baseRoadId = verified.roads[0]?.id;
+
+    const splitHash = await stagePendingSaveHeader();
+    currentNowMs += 2_000;
+    drawRoad('four_lane', 12, 30, 15, 30);
+    expect(build.confirmPreview(currentNowMs).ok).toBe(true);
+    currentNowMs += 3_000;
+    expect(build.undoLast(currentNowMs).ok).toBe(true);
+    await sync.syncNow();
+    expect(verified.roads.map((r) => r.id)).toEqual([baseRoadId]);
+    expect(seenSaveHeaders).toContain(splitHash);
+
+    const demoHash = await stagePendingSaveHeader();
+    currentNowMs += 2_000;
+    build.selectTool('demolish');
+    build.tapDemolishTile(11, 10);
+    expect(build.confirmDemolish(currentNowMs).ok).toBe(true);
+    currentNowMs += 3_000;
+    expect(build.undoLast(currentNowMs).ok).toBe(true);
+    await sync.syncNow();
+    expect(verified.buildings.find((b) => b.id === 701)?.status).toBe('active');
+    expect(seenSaveHeaders).toContain(demoHash);
+
+    // 2) 修复 #4a：4 格过河桥 + 6 格平地森林四车道 -> 第 12 秒 D8 按比例取消 -> 队列合并保留 6 格森林 -> 同址重修同步全程 adjustDelta === 0
+    currentNowMs += 5_000;
+    drawRoad('four_lane', 20, 20, 31, 20);
+    const bridgeBuild = build.confirmPreview(currentNowMs);
+    expect(bridgeBuild.ok).toBe(true);
+    if (!bridgeBuild.ok) return;
+
+    currentNowMs += 12_000;
+    const bridgeCancel = build.cancelConstructionSite(
+      bridgeBuild.createdConstructionIds[0] ?? 0,
+      currentNowMs,
+    );
+    expect(bridgeCancel).toMatchObject({
+      ok: true,
+      fullRefund: false,
+      syncDelta: { rolledBackForestTiles: 0 },
+    });
+    await sync.syncNow();
+    expect(verified.paidForestCredit).toBe(6);
+    expect(serverMoney).toBe(sim.getState().money);
+
+    currentNowMs += 5_000;
+    drawRoad('four_lane', 20, 20, 31, 20);
+    expect(build.getSnapshot(currentNowMs).roadPreview?.clearedForestTiles).toHaveLength(0);
+    expect(build.confirmPreview(currentNowMs).ok).toBe(true);
+    await sync.syncNow();
+    expect(adjustDeltas.every((d) => d === 0)).toBe(true);
+    expect(verified.paidForestCredit).toBe(0);
+    expect(serverMoney).toBe(sim.getState().money);
+    sync.dispose();
   });
 });

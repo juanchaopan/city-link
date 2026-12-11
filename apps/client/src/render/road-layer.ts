@@ -18,6 +18,8 @@ import {
   TOTAL_CHUNKS,
 } from './map-camera';
 import {
+  type AbuttingRoadEndpointLink,
+  buildAbuttingRoadEndpointMap,
   drawBuiltFacility,
   drawBuiltIntersection,
   drawBuiltRoadSegmentInChunk,
@@ -76,6 +78,7 @@ interface IndexedSnapshotBuckets {
   readonly byChunk: Map<number, ChunkRoadBucket>;
   readonly groundNormalSet: Set<number>;
   readonly groundHighwaySet: Set<number>;
+  readonly abuttingLinksByRoadId: ReadonlyMap<number, readonly AbuttingRoadEndpointLink[]>;
 }
 
 function getOrCreateBucket(map: Map<number, ChunkRoadBucket>, chunkIdx: number): ChunkRoadBucket {
@@ -116,11 +119,14 @@ function indexSnapshotByChunk(snapshot: ReadonlyRoadRenderSnapshot | null): Inde
   const byChunk = new Map<number, ChunkRoadBucket>();
   const groundNormalSet = new Set<number>();
   const groundHighwaySet = new Set<number>();
-  if (!snapshot) return { byChunk, groundNormalSet, groundHighwaySet };
+  if (!snapshot) {
+    return { byChunk, groundNormalSet, groundHighwaySet, abuttingLinksByRoadId: new Map() };
+  }
 
   for (const road of snapshot.roads) {
     indexRoadIntoChunks(road, byChunk, groundNormalSet, groundHighwaySet);
   }
+  const abuttingLinksByRoadId = buildAbuttingRoadEndpointMap(snapshot.roads);
   for (const inter of snapshot.intersections) {
     const cIdx = chunkIndexOfTile(inter.tileIndex);
     getOrCreateBucket(byChunk, cIdx).intersections.push(inter);
@@ -132,16 +138,19 @@ function indexSnapshotByChunk(snapshot: ReadonlyRoadRenderSnapshot | null): Inde
       getOrCreateBucket(byChunk, cy * CHUNKS_PER_AXIS + cx).facilities.push(fac);
     }
   }
-  return { byChunk, groundNormalSet, groundHighwaySet };
+  return { byChunk, groundNormalSet, groundHighwaySet, abuttingLinksByRoadId };
 }
 
 function drawChunkBucket(
   g: Graphics,
   terrain: TerrainData,
   bucket: ChunkRoadBucket,
-  groundNormalSet: ReadonlySet<number>,
-  groundHighwaySet: ReadonlySet<number>,
+  indexed: Pick<
+    IndexedSnapshotBuckets,
+    'groundNormalSet' | 'groundHighwaySet' | 'abuttingLinksByRoadId'
+  >,
 ): void {
+  const { groundNormalSet, groundHighwaySet, abuttingLinksByRoadId } = indexed;
   g.clear();
   // 先画地面普通路、再画地面高速、再画路口、最后画高架高速与设施，保持 2.5D 遮挡顺序正确。
   const orderedRoads = [...bucket.roads].sort((a, b) => {
@@ -159,6 +168,7 @@ function drawChunkBucket(
       chunkTiles: bucket.tiles,
       groundNormalSet,
       groundHighwaySet,
+      abuttingLinks: abuttingLinksByRoadId.get(road.id),
     });
   }
   for (const inter of bucket.intersections) {
@@ -173,6 +183,7 @@ function drawChunkBucket(
       chunkTiles: bucket.tiles,
       groundNormalSet,
       groundHighwaySet,
+      abuttingLinks: abuttingLinksByRoadId.get(road.id),
     });
   }
   for (const fac of bucket.facilities) {
@@ -312,13 +323,7 @@ export class RoadLayer {
       this.chunkGraphics.set(chunkIdx, g);
       this.builtChunkLayer.addChild(g);
     }
-    drawChunkBucket(
-      g,
-      this.terrain,
-      bucket,
-      this.indexed.groundNormalSet,
-      this.indexed.groundHighwaySet,
-    );
+    drawChunkBucket(g, this.terrain, bucket, this.indexed);
   }
 
   /** 计算当前预览虚影蓝色端点把手的屏幕坐标列表（供 UI 叠加与命中测试）。 */

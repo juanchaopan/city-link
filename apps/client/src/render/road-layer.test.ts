@@ -23,6 +23,7 @@ import { createCitySimSession, toSimTerrainView } from '../game/city-sim-bridge'
 import { computeVisibleChunks } from './chunk-atlas';
 import { createCityMapView } from './city-map-view';
 import { MAP_SIZE, MapCamera, ZOOM_TIERS } from './map-camera';
+import { buildAbuttingRoadEndpointMap } from './road-draw-built';
 import {
   buildBakedRoadColorLookup,
   RoadLayer,
@@ -330,5 +331,58 @@ describe('road-layer 2.5D 等距投影反查、分块道路绘制与交互虚影
     expect(mapView.getRenderStats().roadLayer.dirtyChunkCount).toBe(0);
 
     mapView.destroy();
+  });
+
+  it('第 2 轮修复 #1：buildAbuttingRoadEndpointMap 精确衔接拆段/换级共线相邻端点，绝不误连平行相邻路或跨层路', () => {
+    const links = buildAbuttingRoadEndpointMap([
+      {
+        id: 1,
+        grade: 'two_lane',
+        elevated: false,
+        status: 'active',
+        tiles: [tileIndexOf(10, 10, SIM_MAP_SIZE), tileIndexOf(11, 10, SIM_MAP_SIZE)],
+        length: 2,
+      },
+      {
+        id: 2,
+        grade: 'four_lane',
+        elevated: false,
+        status: 'active',
+        tiles: [tileIndexOf(12, 10, SIM_MAP_SIZE), tileIndexOf(13, 10, SIM_MAP_SIZE)],
+        length: 2,
+      },
+      // 与路段 1/2 平行相邻在 y=11 的道路（绝不可误连）
+      {
+        id: 3,
+        grade: 'two_lane',
+        elevated: false,
+        status: 'active',
+        tiles: [
+          tileIndexOf(10, 11, SIM_MAP_SIZE),
+          tileIndexOf(11, 11, SIM_MAP_SIZE),
+          tileIndexOf(12, 11, SIM_MAP_SIZE),
+          tileIndexOf(13, 11, SIM_MAP_SIZE),
+        ],
+        length: 4,
+      },
+      // 同向紧邻路段 2 末端但在高速层的道路（跨层绝不可误连）
+      {
+        id: 4,
+        grade: 'highway',
+        elevated: false,
+        status: 'active',
+        tiles: [tileIndexOf(14, 10, SIM_MAP_SIZE), tileIndexOf(15, 10, SIM_MAP_SIZE)],
+        length: 2,
+      },
+    ]);
+
+    expect(links.get(1)).toEqual([
+      { endpointIdx: 1, neighborTile: tileIndexOf(12, 10, SIM_MAP_SIZE) },
+    ]);
+    expect(links.get(2)).toEqual([
+      { endpointIdx: 0, neighborTile: tileIndexOf(11, 10, SIM_MAP_SIZE) },
+    ]);
+    expect(links.get(3)).toBeUndefined();
+    expect(links.get(4)).toBeUndefined();
   });
 });

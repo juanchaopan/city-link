@@ -20,6 +20,7 @@ import type {
   RoadOccupancyLookup,
   TileExistingRoadInfo,
 } from './road-geometry';
+import { ROAD_DIR8_DX, ROAD_DIR8_DY } from './road-graph';
 import { getEffectiveSegmentLength } from './sync-costs';
 import { isSlopeTile, isTerrainSurfaceForest } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
@@ -31,10 +32,18 @@ const DIR_IDX_BY_DELTA = [0, 1, 2, 3, -1, 4, 5, 6, 7] as const;
 
 interface TileLayerCounts {
   groundNormal: number;
+  twoLane: number;
+  fourLane: number;
   groundHighway: number;
   elevatedHighway: number;
+  groundHighwayEndpoint: number;
+  elevatedHighwayEndpoint: number;
   normalDirCounts?: Uint16Array;
+  groundHighwayDirCounts?: Uint16Array;
+  elevatedHighwayDirCounts?: Uint16Array;
 }
+
+type TileDirCountsKey = 'normalDirCounts' | 'groundHighwayDirCounts' | 'elevatedHighwayDirCounts';
 
 /** 批次内被裁剪/移除旧路段在各格留下的历史规格凭证（单格仅允许抵扣一次，防重复抵扣）。 */
 export interface RemovedRoadTileSpec {
@@ -51,19 +60,25 @@ function dirIndexBetween(fromTile: number, toTile: number): number {
   return DIR_IDX_BY_DELTA[(dy + 1) * 3 + (dx + 1)] ?? -1;
 }
 
-function adjustNormalDirCount(counts: TileLayerCounts, dirIdx: number, delta: 1 | -1): void {
+function adjustDirCountByKey(
+  counts: TileLayerCounts,
+  key: TileDirCountsKey,
+  dirIdx: number,
+  delta: 1 | -1,
+): void {
   if (dirIdx < 0) return;
   if (delta > 0) {
-    counts.normalDirCounts ??= new Uint16Array(8);
-    counts.normalDirCounts[dirIdx] = (counts.normalDirCounts[dirIdx] ?? 0) + 1;
+    counts[key] ??= new Uint16Array(8);
+    counts[key][dirIdx] = (counts[key][dirIdx] ?? 0) + 1;
     return;
   }
-  if (!counts.normalDirCounts) return;
-  const cur = counts.normalDirCounts[dirIdx] ?? 0;
-  if (cur > 0) counts.normalDirCounts[dirIdx] = cur - 1;
+  const arr = counts[key];
+  if (!arr) return;
+  const cur = arr[dirIdx] ?? 0;
+  if (cur > 0) arr[dirIdx] = cur - 1;
 }
 
-function buildNormalDirMask(dirCounts: Uint16Array | undefined): number {
+function buildDirMask(dirCounts: Uint16Array | undefined): number {
   if (!dirCounts) return 0;
   let mask = 0;
   for (let d = 0; d < 8; d++) {
@@ -72,7 +87,87 @@ function buildNormalDirMask(dirCounts: Uint16Array | undefined): number {
   return mask;
 }
 
-/** 支持按路段增删的轻量路网分层占位计数器，用于单批多段道路顺序核验跨线桥与坡地跨笔转向。 */
+function isStepCollinearWithMask(dx: number, dy: number, mask: number): boolean {
+  if (mask === 0) return true;
+  for (let d = 0; d < 8; d++) {
+    if ((mask & (1 << d)) === 0) continue;
+    const edx = ROAD_DIR8_DX[d] ?? 0;
+    const edy = ROAD_DIR8_DY[d] ?? 0;
+    if (edx * dy - edy * dx === 0) return true;
+  }
+  return false;
+}
+
+function isNeighborTileCollinear(
+  tiles: readonly number[],
+  curTile: number,
+  neighborIndex: number,
+  existingDirMask: number,
+): boolean {
+  if (neighborIndex < 0 || neighborIndex >= tiles.length) return true;
+  const other = tiles[neighborIndex] ?? curTile;
+  const dx = (other & 255) - (curTile & 255);
+  const dy = (other >> 8) - (curTile >> 8);
+  return isStepCollinearWithMask(dx, dy, existingDirMask);
+}
+
+function isHighwayContinuationAtTile(
+  tiles: readonly number[],
+  index: number,
+  existingEndpointCount: number,
+  existingDirMask: number,
+): boolean {
+  if (tiles.length <= 1) return true;
+  const isPlanEndpoint = index === 0 || index === tiles.length - 1;
+  if (isPlanEndpoint && existingEndpointCount > 0) return true;
+  const cur = tiles[index] ?? 0;
+  return (
+    isNeighborTileCollinear(tiles, cur, index - 1, existingDirMask) &&
+    isNeighborTileCollinear(tiles, cur, index + 1, existingDirMask)
+  );
+}
+
+function dirCountsKeyForRoad(grade: RoadGrade, elevated: boolean): TileDirCountsKey {
+  if (grade !== 'highway') return 'normalDirCounts';
+  return elevated ? 'elevatedHighwayDirCounts' : 'groundHighwayDirCounts';
+}
+
+function decrementTileLayerCounts(
+  counts: TileLayerCounts,
+  grade: RoadGrade,
+  isElevated: boolean,
+): boolean {
+  if (grade === 'two_lane') {
+    counts.twoLane = Math.max(0, counts.twoLane - 1);
+    counts.groundNormal = counts.twoLane + counts.fourLane;
+  } else if (grade === 'four_lane') {
+    counts.fourLane = Math.max(0, counts.fourLane - 1);
+    counts.groundNormal = counts.twoLane + counts.fourLane;
+  } else if (isElevated) {
+    counts.elevatedHighway = Math.max(0, counts.elevatedHighway - 1);
+  } else {
+    counts.groundHighway = Math.max(0, counts.groundHighway - 1);
+  }
+  return counts.groundNormal === 0 && counts.groundHighway === 0 && counts.elevatedHighway === 0;
+}
+
+function pickMaxGroundNormalSpec(
+  counts: TileLayerCounts,
+  config: BalanceConfig,
+): { grade: RoadGrade; elevated: boolean } | undefined {
+  if (counts.twoLane > 0 && counts.fourLane > 0) {
+    const fourCost = computeRoadTileUnitCost('four_lane', false, 'flat', config);
+    const twoCost = computeRoadTileUnitCost('two_lane', false, 'flat', config);
+    return fourCost >= twoCost
+      ? { grade: 'four_lane', elevated: false }
+      : { grade: 'two_lane', elevated: false };
+  }
+  if (counts.fourLane > 0) return { grade: 'four_lane', elevated: false };
+  if (counts.twoLane > 0) return { grade: 'two_lane', elevated: false };
+  return undefined;
+}
+
+/** 支持按路段增删的轻量路网分层占位计数器，用于单批多段道路顺序核验跨线桥、坡地跨笔转向与同层共享格静态抵扣。 */
 export class MutableRoadOccupancy {
   private readonly tiles = new Map<number, TileLayerCounts>();
 
@@ -85,13 +180,21 @@ export class MutableRoadOccupancy {
   private getOrCreate(tile: number): TileLayerCounts {
     let counts = this.tiles.get(tile);
     if (!counts) {
-      counts = { groundNormal: 0, groundHighway: 0, elevatedHighway: 0 };
+      counts = {
+        groundNormal: 0,
+        twoLane: 0,
+        fourLane: 0,
+        groundHighway: 0,
+        elevatedHighway: 0,
+        groundHighwayEndpoint: 0,
+        elevatedHighwayEndpoint: 0,
+      };
       this.tiles.set(tile, counts);
     }
     return counts;
   }
 
-  private adjustSegmentNormalDirs(tiles: readonly number[], delta: 1 | -1): void {
+  private adjustSegmentDirs(tiles: readonly number[], key: TileDirCountsKey, delta: 1 | -1): void {
     for (let i = 0; i + 1 < tiles.length; i++) {
       const a = tiles[i] ?? 0;
       const b = tiles[i + 1] ?? 0;
@@ -100,8 +203,19 @@ export class MutableRoadOccupancy {
       const ba = dirIndexBetween(b, a);
       const ca = delta > 0 ? this.getOrCreate(a) : this.tiles.get(a);
       const cb = delta > 0 ? this.getOrCreate(b) : this.tiles.get(b);
-      if (ca) adjustNormalDirCount(ca, ab, delta);
-      if (cb) adjustNormalDirCount(cb, ba, delta);
+      if (ca) adjustDirCountByKey(ca, key, ab, delta);
+      if (cb) adjustDirCountByKey(cb, key, ba, delta);
+    }
+  }
+
+  private adjustHighwayEndpoints(tiles: readonly number[], elevated: boolean, delta: 1 | -1): void {
+    if (tiles.length === 0) return;
+    const epKey = elevated ? 'elevatedHighwayEndpoint' : 'groundHighwayEndpoint';
+    const endpoints =
+      tiles.length === 1 ? [tiles[0] ?? 0] : [tiles[0] ?? 0, tiles[tiles.length - 1] ?? 0];
+    for (const tile of endpoints) {
+      const counts = delta > 0 ? this.getOrCreate(tile) : this.tiles.get(tile);
+      if (counts) counts[epKey] = Math.max(0, counts[epKey] + delta);
     }
   }
 
@@ -110,7 +224,11 @@ export class MutableRoadOccupancy {
     const isElevated = isHighway && seg.elevated;
     for (const tile of seg.tiles) {
       const counts = this.getOrCreate(tile);
-      if (!isHighway) {
+      if (seg.grade === 'two_lane') {
+        counts.twoLane += 1;
+        counts.groundNormal += 1;
+      } else if (seg.grade === 'four_lane') {
+        counts.fourLane += 1;
         counts.groundNormal += 1;
       } else if (isElevated) {
         counts.elevatedHighway += 1;
@@ -118,31 +236,49 @@ export class MutableRoadOccupancy {
         counts.groundHighway += 1;
       }
     }
-    if (!isHighway) {
-      this.adjustSegmentNormalDirs(seg.tiles, 1);
+    this.adjustSegmentDirs(seg.tiles, dirCountsKeyForRoad(seg.grade, isElevated), 1);
+    if (isHighway) {
+      this.adjustHighwayEndpoints(seg.tiles, isElevated, 1);
     }
   }
 
   removeSegment(seg: SyncRoadSegment): void {
     const isHighway = seg.grade === 'highway';
     const isElevated = isHighway && seg.elevated;
-    if (!isHighway) {
-      this.adjustSegmentNormalDirs(seg.tiles, -1);
+    this.adjustSegmentDirs(seg.tiles, dirCountsKeyForRoad(seg.grade, isElevated), -1);
+    if (isHighway) {
+      this.adjustHighwayEndpoints(seg.tiles, isElevated, -1);
     }
     for (const tile of seg.tiles) {
       const counts = this.tiles.get(tile);
-      if (!counts) continue;
-      if (!isHighway) {
-        counts.groundNormal = Math.max(0, counts.groundNormal - 1);
-      } else if (isElevated) {
-        counts.elevatedHighway = Math.max(0, counts.elevatedHighway - 1);
-      } else {
-        counts.groundHighway = Math.max(0, counts.groundHighway - 1);
-      }
-      if (counts.groundNormal === 0 && counts.groundHighway === 0 && counts.elevatedHighway === 0) {
+      if (counts && decrementTileLayerCounts(counts, seg.grade, isElevated)) {
         this.tiles.delete(tile);
       }
     }
+  }
+
+  /** 查询目标道路在第 `tileIdx` 格处可抵扣的既有同层最高道路规格（高速仅在端点续接/共线重合时抵扣）。 */
+  getMaxExistingSameLayerSpec(
+    road: Pick<SyncRoadSegment, 'grade' | 'elevated' | 'tiles'>,
+    tileIdx: number,
+    config: BalanceConfig,
+  ): { grade: RoadGrade; elevated: boolean } | undefined {
+    const tile = road.tiles[tileIdx] ?? -1;
+    const counts = this.tiles.get(tile);
+    if (!counts) return undefined;
+    if (road.grade !== 'highway') {
+      return pickMaxGroundNormalSpec(counts, config);
+    }
+    const elevated = road.elevated;
+    const count = elevated ? counts.elevatedHighway : counts.groundHighway;
+    if (count <= 0) return undefined;
+    const epCount = elevated ? counts.elevatedHighwayEndpoint : counts.groundHighwayEndpoint;
+    const dirMask = buildDirMask(
+      elevated ? counts.elevatedHighwayDirCounts : counts.groundHighwayDirCounts,
+    );
+    return isHighwayContinuationAtTile(road.tiles, tileIdx, epCount, dirMask)
+      ? { grade: 'highway', elevated }
+      : undefined;
   }
 
   readonly lookup: RoadOccupancyLookup = (tileIndex: number): TileExistingRoadInfo => {
@@ -150,7 +286,7 @@ export class MutableRoadOccupancy {
     if (!counts) return EMPTY_TILE_ROAD_INFO;
     return {
       hasGroundNormal: counts.groundNormal > 0,
-      groundNormalDirMask: buildNormalDirMask(counts.normalDirCounts),
+      groundNormalDirMask: buildDirMask(counts.normalDirCounts),
       hasGroundHighway: counts.groundHighway > 0,
       hasElevatedHighway: counts.elevatedHighway > 0,
     };
@@ -235,13 +371,36 @@ function consumeRemovedTileCredit(
   return spec;
 }
 
-function computeFlatRoadDeltaCost(
-  road: SyncRoadSegment,
-  prev: SyncRoadSegment | undefined,
-  nextLen: number,
-  removedCredits: Map<number, RemovedRoadTileSpec> | undefined,
-  config: BalanceConfig,
-): number {
+function resolveNewTilePriorCredit(params: {
+  nextUnitCost: number;
+  existingStaticUnitCost: number;
+  credit: RemovedRoadTileSpec | undefined;
+  removedRawStaticUnitCost: number;
+}): number {
+  const { nextUnitCost, existingStaticUnitCost, credit, removedRawStaticUnitCost } = params;
+  if (!credit || removedRawStaticUnitCost <= existingStaticUnitCost) {
+    return existingStaticUnitCost;
+  }
+  if (
+    credit.creditBudget &&
+    Math.min(nextUnitCost, removedRawStaticUnitCost, Math.max(0, credit.creditBudget.value)) <=
+      existingStaticUnitCost
+  ) {
+    return existingStaticUnitCost;
+  }
+  const removedOldUnit = applyTileCreditBudget(nextUnitCost, removedRawStaticUnitCost, credit);
+  return Math.max(existingStaticUnitCost, removedOldUnit);
+}
+
+function computeFlatRoadDeltaCost(params: {
+  road: SyncRoadSegment;
+  prev: SyncRoadSegment | undefined;
+  nextLen: number;
+  removedCredits: Map<number, RemovedRoadTileSpec> | undefined;
+  occupancy: MutableRoadOccupancy | undefined;
+  config: BalanceConfig;
+}): number {
+  const { road, prev, nextLen, removedCredits, occupancy, config } = params;
   const nextUnit = computeRoadTileUnitCost(road.grade, road.elevated, 'flat', config);
   if (prev) {
     const prevLen = getEffectiveSegmentLength(prev);
@@ -250,20 +409,27 @@ function computeFlatRoadDeltaCost(
     const addedLen = Math.max(0, nextLen - prevLen);
     return commonLen * Math.max(0, nextUnit - prevUnit) + addedLen * nextUnit;
   }
-  if (!removedCredits || removedCredits.size === 0) {
+  if ((!removedCredits || removedCredits.size === 0) && !occupancy) {
     return nextLen * nextUnit;
   }
   let sum = Math.max(0, nextLen - road.tiles.length) * nextUnit;
-  for (const tile of road.tiles) {
-    const credit = consumeRemovedTileCredit(road.grade, tile, removedCredits);
-    const oldUnit = credit
-      ? applyTileCreditBudget(
-          nextUnit,
-          computeRoadTileUnitCost(credit.grade, credit.elevated, 'flat', config),
-          credit,
-        )
+  for (let i = 0; i < road.tiles.length; i++) {
+    const tile = road.tiles[i] ?? 0;
+    const existingSpec = occupancy?.getMaxExistingSameLayerSpec(road, i, config);
+    const existingStaticUnitCost = existingSpec
+      ? computeRoadTileUnitCost(existingSpec.grade, existingSpec.elevated, 'flat', config)
       : 0;
-    sum += Math.max(0, nextUnit - oldUnit);
+    const credit = consumeRemovedTileCredit(road.grade, tile, removedCredits);
+    const removedRawStaticUnitCost = credit
+      ? computeRoadTileUnitCost(credit.grade, credit.elevated, 'flat', config)
+      : 0;
+    const priorCredit = resolveNewTilePriorCredit({
+      nextUnitCost: nextUnit,
+      existingStaticUnitCost,
+      credit,
+      removedRawStaticUnitCost,
+    });
+    sum += Math.max(0, nextUnit - priorCredit);
   }
   return sum;
 }
@@ -310,36 +476,64 @@ function computeImmutableOldUnitCost(
   return computeRoadTileUnitCost(spec.grade, spec.elevated, oldKind, config);
 }
 
-function computeTerrainTilesDeltaCost(params: {
-  classifiedTiles: readonly ClassifiedRoadTile[];
-  roadGrade: RoadGrade;
-  prev: SyncRoadSegment | undefined;
+function computeNewTerrainTilePriorCredit(params: {
+  road: SyncRoadSegment;
+  ct: ClassifiedRoadTile;
+  tileIdx: number;
+  occupancy: MutableRoadOccupancy;
   removedCredits: Map<number, RemovedRoadTileSpec> | undefined;
   terrain: SimTerrainView;
   config: BalanceConfig;
 }): number {
-  const { classifiedTiles, roadGrade, prev, removedCredits, terrain, config } = params;
+  const { road, ct, tileIdx, occupancy, removedCredits, terrain, config } = params;
+  const existingSpec = occupancy.getMaxExistingSameLayerSpec(road, tileIdx, config);
+  const existingStaticUnitCost = existingSpec
+    ? computeImmutableOldUnitCost(ct, existingSpec, terrain, config)
+    : 0;
+  const credit = consumeRemovedTileCredit(road.grade, ct.tileIndex, removedCredits);
+  const removedRawStaticUnitCost = credit
+    ? computeImmutableOldUnitCost(ct, credit, terrain, config)
+    : 0;
+  return resolveNewTilePriorCredit({
+    nextUnitCost: ct.unitCost,
+    existingStaticUnitCost,
+    credit,
+    removedRawStaticUnitCost,
+  });
+}
+
+function computeTerrainTilesDeltaCost(params: {
+  road: SyncRoadSegment;
+  classifiedTiles: readonly ClassifiedRoadTile[];
+  prev: SyncRoadSegment | undefined;
+  occupancy: MutableRoadOccupancy;
+  removedCredits: Map<number, RemovedRoadTileSpec> | undefined;
+  terrain: SimTerrainView;
+  config: BalanceConfig;
+}): number {
+  const { road, classifiedTiles, prev, occupancy, removedCredits, terrain, config } = params;
   const prevTileSet = prev ? new Set<number>(prev.tiles) : undefined;
   let sum = 0;
-  for (const ct of classifiedTiles) {
-    if (prev && prevTileSet?.has(ct.tileIndex)) {
-      const oldUnitCost = computeImmutableOldUnitCost(ct, prev, terrain, config);
+  for (let i = 0; i < classifiedTiles.length; i++) {
+    const ct = classifiedTiles[i];
+    if (!ct) continue;
+    if (prev) {
+      const oldUnitCost = prevTileSet?.has(ct.tileIndex)
+        ? computeImmutableOldUnitCost(ct, prev, terrain, config)
+        : 0;
       sum += Math.max(0, ct.unitCost - oldUnitCost);
       continue;
     }
-    const credit = !prev
-      ? consumeRemovedTileCredit(roadGrade, ct.tileIndex, removedCredits)
-      : undefined;
-    if (credit) {
-      const oldUnitCost = applyTileCreditBudget(
-        ct.unitCost,
-        computeImmutableOldUnitCost(ct, credit, terrain, config),
-        credit,
-      );
-      sum += Math.max(0, ct.unitCost - oldUnitCost);
-      continue;
-    }
-    sum += ct.unitCost;
+    const priorCredit = computeNewTerrainTilePriorCredit({
+      road,
+      ct,
+      tileIdx: i,
+      occupancy,
+      removedCredits,
+      terrain,
+      config,
+    });
+    sum += Math.max(0, ct.unitCost - priorCredit);
   }
   return sum;
 }
@@ -389,6 +583,29 @@ export type VerifyRoadUpsertResult =
   | { readonly accepted: true; readonly road: SyncRoadSegment; readonly costFloor: number }
   | { readonly accepted: false };
 
+function verifyFlatRoadUpsert(params: {
+  road: SyncRoadSegment;
+  prev: SyncRoadSegment | undefined;
+  nextLen: number;
+  occupancy: MutableRoadOccupancy | undefined;
+  removedCredits: Map<number, RemovedRoadTileSpec> | undefined;
+  config: BalanceConfig;
+}): VerifyRoadUpsertResult {
+  const { road, prev, nextLen, occupancy, removedCredits, config } = params;
+  if (prev && occupancy) occupancy.removeSegment(prev);
+  const costFloor = computeFlatRoadDeltaCost({
+    road,
+    prev,
+    nextLen,
+    removedCredits,
+    occupancy,
+    config,
+  });
+  const verifiedRoad: SyncRoadSegment = { ...road, length: nextLen };
+  occupancy?.addSegment(verifiedRoad);
+  return { accepted: true, road: verifiedRoad, costFloor };
+}
+
 /**
  * 核验单条 `roadsUpsert` 的等级解锁、地形合法性，并计算权威造价下限。
  *
@@ -410,15 +627,9 @@ export function verifySingleRoadUpsert(params: {
   }
   const nextLen = getEffectiveSegmentLength(road);
   if (!terrain || !occupancy) {
-    return {
-      accepted: true,
-      road: { ...road, length: nextLen },
-      costFloor: computeFlatRoadDeltaCost(road, prev, nextLen, removedCredits, config),
-    };
+    return verifyFlatRoadUpsert({ road, prev, nextLen, occupancy, removedCredits, config });
   }
-  if (prev) {
-    occupancy.removeSegment(prev);
-  }
+  if (prev) occupancy.removeSegment(prev);
   const classified = classifyRoadPath(
     {
       tiles: road.tiles,
@@ -434,9 +645,10 @@ export function verifySingleRoadUpsert(params: {
     return { accepted: false };
   }
   const tilesCost = computeTerrainTilesDeltaCost({
+    road,
     classifiedTiles: classified.tiles,
-    roadGrade: road.grade,
     prev,
+    occupancy,
     removedCredits,
     terrain,
     config,

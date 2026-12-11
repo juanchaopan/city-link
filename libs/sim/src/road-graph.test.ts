@@ -305,4 +305,90 @@ describe('road-graph', () => {
     expect(state.intersectionOverrides.has(junction)).toBe(false);
     expect(getIntersectionAtTile(state, junction)).toBeUndefined();
   });
+
+  it('第 2 轮修复 #1：同层共线相邻端点自动建立衔接边保持单连通分量，平行相邻路与跨层路绝不误连', () => {
+    // 1) 同层共线相邻三段：[10..11] 两车道 + [12..13] 四车道 + [14..15] 四车道 -> componentCount === 1
+    const splitState = createCitySimState();
+    const s1 = addRoadSegment(splitState, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [tile(10, 10), tile(11, 10)],
+    });
+    const s2 = addRoadSegment(splitState, {
+      grade: 'four_lane',
+      elevated: false,
+      tiles: [tile(12, 10), tile(13, 10)],
+    });
+    const s3 = addRoadSegment(splitState, {
+      grade: 'four_lane',
+      elevated: false,
+      tiles: [tile(14, 10), tile(15, 10)],
+    });
+    const gSplit = rebuildRoadGridAndGraph(splitState);
+    expect(gSplit.componentCount).toBe(1);
+    expect(gSplit.segmentComponent.get(s1)).toBe(gSplit.segmentComponent.get(s2));
+    expect(gSplit.segmentComponent.get(s2)).toBe(gSplit.segmentComponent.get(s3));
+    expectSymmetricCsr(gSplit);
+
+    // 2) 1 格端点与指向它的邻接端点共线衔接（[10..11] + [12] + [13..14]）
+    const singleState = createCitySimState();
+    const a1 = addRoadSegment(singleState, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [tile(10, 20), tile(11, 20)],
+    });
+    const a2 = addRoadSegment(singleState, {
+      grade: 'four_lane',
+      elevated: false,
+      tiles: [tile(12, 20)],
+    });
+    const a3 = addRoadSegment(singleState, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [tile(13, 20), tile(14, 20)],
+    });
+    const gSingle = rebuildRoadGridAndGraph(singleState);
+    expect(gSingle.componentCount).toBe(1);
+    expect(gSingle.segmentComponent.get(a1)).toBe(gSingle.segmentComponent.get(a2));
+    expect(gSingle.segmentComponent.get(a2)).toBe(gSingle.segmentComponent.get(a3));
+    expectSymmetricCsr(gSingle);
+
+    // 3) 平行相邻道路 y=10 与 y=11（均向东）绝不误连 -> componentCount === 2
+    const parallelState = createCitySimState();
+    const p1 = addRoadSegment(parallelState, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: lineTiles(10, 10, 1, 0, 4),
+    });
+    const p2 = addRoadSegment(parallelState, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: lineTiles(10, 11, 1, 0, 4),
+    });
+    const gParallel = rebuildRoadGridAndGraph(parallelState);
+    expect(gParallel.componentCount).toBe(2);
+    expect(gParallel.segmentComponent.get(p1)).not.toBe(gParallel.segmentComponent.get(p2));
+
+    // 4) 同向相邻但跨层（地面普通路 vs 地面高速，地面高速 vs 高架高速）绝不误连
+    const crossLayerState = createCitySimState();
+    const lNormal = addRoadSegment(crossLayerState, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [tile(10, 30), tile(11, 30)],
+    });
+    const lGroundHw = addRoadSegment(crossLayerState, {
+      grade: 'highway',
+      elevated: false,
+      tiles: [tile(12, 30), tile(13, 30)],
+    });
+    const lElevHw = addRoadSegment(crossLayerState, {
+      grade: 'highway',
+      elevated: true,
+      tiles: [tile(14, 30), tile(15, 30)],
+    });
+    const gCross = rebuildRoadGridAndGraph(crossLayerState);
+    expect(gCross.componentCount).toBe(3);
+    expect(gCross.segmentComponent.get(lNormal)).not.toBe(gCross.segmentComponent.get(lGroundHw));
+    expect(gCross.segmentComponent.get(lGroundHw)).not.toBe(gCross.segmentComponent.get(lElevHw));
+  });
 });

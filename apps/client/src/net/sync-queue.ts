@@ -77,6 +77,8 @@ export interface SyncBatchDraft {
   saveHeader?: SaveHeader;
   baselineRebuild?: BaselineRebuild;
   immediateOps?: ImmediateOp[];
+  /** 本次取消/撤销实际回滚的精确森林格数（仅本地未发队列合并使用，不发往服务端）。 */
+  rolledBackForestTiles?: number;
 }
 
 /** 持久化在离线队列中的单个可幂等重发批次。 */

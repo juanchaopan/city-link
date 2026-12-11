@@ -51,7 +51,7 @@ import {
   upsertFacility,
 } from './sim-state';
 import type { CitySimState, RoadSegmentView } from './sim-state';
-import { hasForestAt } from './terrain-view';
+import { hasForestAt, tileIndexOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
 
 /** 单次操作产出的同步增量包（字段与 `SyncChanges` 对齐，可直接喂给离线同步队列）。 */
@@ -67,6 +67,8 @@ export interface SimSyncDelta {
   readonly constructionsUpsert: SyncConstruction[];
   readonly cancelledConstructionIds: number[];
   readonly clearedForestTiles: number;
+  /** 本次撤销/取消实际回滚恢复的森林格数（仅本地未发队列合并使用，不发往服务端）。 */
+  readonly rolledBackForestTiles?: number;
 }
 
 /** 道路段撤销快照。 */
@@ -188,6 +190,7 @@ interface MutableSyncDelta {
   constructionsUpsert: SyncConstruction[];
   cancelledConstructionIds: number[];
   clearedForestTiles: number;
+  rolledBackForestTiles?: number;
 }
 
 function createEmptySyncDelta(): MutableSyncDelta {
@@ -239,11 +242,13 @@ function validateRoadPlanCommit(
 
 interface RoadCommitContext {
   readonly state: CitySimState;
+  readonly terrain: SimTerrainView;
   readonly preview: RoadPlanPreview;
   readonly nowMs: number;
   readonly undoUntil: number;
   readonly vacateSec: number;
   readonly config: BalanceConfig;
+  readonly attributedForestTiles: Set<number>;
   readonly roadSnapshots: RoadUndoSnapshot[];
   readonly createdConstructionIds: number[];
   readonly createdRoadIds: number[];
@@ -276,8 +281,15 @@ function commitRoadSegmentForPlan(ctx: RoadCommitContext): void {
   if (matchedId !== undefined) {
     const prev = getRoadSegment(state, matchedId);
     if (!prev) return;
-    const roadPaid = preview.roadCost + preview.forestCost;
-    const rawRoadSec = preview.roadDurationSec + preview.forestDurationSec;
+    const roadForestTiles = collectSubRunClearedForestTiles(
+      preview.tiles,
+      ctx.attributedForestTiles,
+    );
+    const roadForestCost = roadForestTiles.length * ctx.config.money.clearForestPerTile;
+    const roadForestSec =
+      roadForestTiles.length * ctx.config.time.constructionSec.clearForestPerTile;
+    const roadPaid = preview.roadCost + roadForestCost;
+    const rawRoadSec = preview.roadDurationSec + roadForestSec;
     const finalSec =
       preview.expropriatedBuildingIds.length > 0 ? Math.max(rawRoadSec, vacateSec) : rawRoadSec;
     ctx.roadSnapshots.push({ id: matchedId, existed: true, previous: prev });
@@ -516,12 +528,14 @@ function hasExpropriatedBuildingOnTiles(
   return false;
 }
 
-function collectSubRunClearedForestTiles(tiles: readonly PlannedRoadTile[]): number[] {
+function collectSubRunClearedForestTiles(
+  tiles: readonly PlannedRoadTile[],
+  attributedForestTiles: Set<number>,
+): number[] {
   const cleared: number[] = [];
-  const seen = new Set<number>();
   for (const tile of tiles) {
-    if (!tile.needsForestClear || seen.has(tile.tileIndex)) continue;
-    seen.add(tile.tileIndex);
+    if (!tile.needsForestClear || attributedForestTiles.has(tile.tileIndex)) continue;
+    attributedForestTiles.add(tile.tileIndex);
     cleared.push(tile.tileIndex);
   }
   return cleared;
@@ -589,6 +603,7 @@ function commitUpgradeSubRun(
 function computeBuildSubRunFinance(
   sub: Extract<PlannedSubRun, { kind: 'build' }>,
   preview: RoadPlanPreview,
+  attributedForestTiles: Set<number>,
   config: BalanceConfig,
 ): {
   tileIndices: number[];
@@ -598,12 +613,10 @@ function computeBuildSubRunFinance(
   rawSec: number;
 } {
   const tileIndices = sub.tiles.map((t) => t.tileIndex);
-  const clearedForestTiles = collectSubRunClearedForestTiles(sub.tiles);
+  const clearedForestTiles = collectSubRunClearedForestTiles(sub.tiles, attributedForestTiles);
   let subRoadPaid = 0;
-  let roadOnlyCostFloor = 0;
   for (const t of sub.tiles) {
     subRoadPaid += t.tileCost;
-    roadOnlyCostFloor += t.unitCost;
   }
   const forestCost = clearedForestTiles.length * config.money.clearForestPerTile;
   const forestSec = clearedForestTiles.length * config.time.constructionSec.clearForestPerTile;
@@ -616,7 +629,7 @@ function computeBuildSubRunFinance(
   return {
     tileIndices,
     clearedForestTiles,
-    roadOnlyCostFloor,
+    roadOnlyCostFloor: subRoadPaid,
     paid: subRoadPaid + forestCost,
     rawSec: baseSec + forestSec,
   };
@@ -629,7 +642,7 @@ function commitBuildSubRun(
   expropriatedSet: ReadonlySet<number>,
 ): void {
   const { state, preview, nowMs, undoUntil, vacateSec, config, syncDelta } = ctx;
-  const stats = computeBuildSubRunFinance(sub, preview, config);
+  const stats = computeBuildSubRunFinance(sub, preview, ctx.attributedForestTiles, config);
   const finalSec = hasExpropriatedBuildingOnTiles(state, stats.tileIndices, expropriatedSet)
     ? Math.max(stats.rawSec, vacateSec)
     : stats.rawSec;
@@ -730,57 +743,96 @@ function collectPlannedFacilitySpecs(preview: RoadPlanPreview): PlannedFacilityS
   return items;
 }
 
-function commitPlannedFacilities(ctx: {
-  state: CitySimState;
-  preview: RoadPlanPreview;
-  nowMs: number;
-  undoUntil: number;
-  vacateSec: number;
-  facilitySnapshots: FacilityStatusSnapshot[];
-  createdConstructionIds: number[];
-  createdFacilityIds: number[];
-  syncDelta: MutableSyncDelta;
-}): void {
-  const items = collectPlannedFacilitySpecs(ctx.preview);
-  for (const item of items) {
-    const facId = allocateObjectId(ctx.state);
-    const durSec = item.hasExpropriate
-      ? Math.max(item.durationSec, ctx.vacateSec)
-      : item.durationSec;
-    const finishAt = ctx.nowMs + durSec * 1_000;
-    const fac: SyncFacilityObject = {
-      id: facId,
-      kind: 'transport_facility',
-      subtype: item.subtype,
-      level: 1,
-      anchorX: item.anchorX,
-      anchorY: item.anchorY,
-      width: item.width,
-      depth: item.depth,
-      status: 'constructing',
-      startedAt: ctx.nowMs,
-      finishAt,
-    };
-    upsertFacility(ctx.state, fac);
-    ctx.facilitySnapshots.push({ id: facId, existed: false });
-    ctx.createdFacilityIds.push(facId);
-    ctx.syncDelta.objectsUpsert.push(fac);
+function collectFacilityAttributedForestTiles(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  item: Pick<PlannedFacilitySpec, 'anchorX' | 'anchorY' | 'width' | 'depth'>,
+  attributedForestTiles: Set<number>,
+): number[] {
+  const cleared: number[] = [];
+  for (let dy = 0; dy < item.depth; dy++) {
+    const y = item.anchorY + dy;
+    for (let dx = 0; dx < item.width; dx++) {
+      const tile = tileIndexOf(item.anchorX + dx, y, terrain.size);
+      if (attributedForestTiles.has(tile)) continue;
+      if (!hasForestAt(terrain, state.clearedForestBits, tile)) continue;
+      attributedForestTiles.add(tile);
+      cleared.push(tile);
+    }
+  }
+  return cleared;
+}
 
-    const cId = allocateObjectId(ctx.state);
-    const construction: SyncConstruction = {
-      id: cId,
-      objectId: facId,
-      kind: 'build',
-      fromLevel: 0,
-      toLevel: 1,
-      paid: item.buildCost,
-      startedAt: ctx.nowMs,
-      finishAt,
-      undoUntil: ctx.undoUntil,
-    };
-    upsertConstruction(ctx.state, construction);
-    ctx.createdConstructionIds.push(cId);
-    ctx.syncDelta.constructionsUpsert.push(construction);
+interface FacilityCommitContext {
+  readonly state: CitySimState;
+  readonly terrain: SimTerrainView;
+  readonly nowMs: number;
+  readonly undoUntil: number;
+  readonly vacateSec: number;
+  readonly config: BalanceConfig;
+  readonly attributedForestTiles: Set<number>;
+  readonly facilitySnapshots: FacilityStatusSnapshot[];
+  readonly createdConstructionIds: number[];
+  readonly createdFacilityIds: number[];
+  readonly syncDelta: MutableSyncDelta;
+}
+
+function commitSinglePlannedFacility(ctx: FacilityCommitContext, item: PlannedFacilitySpec): void {
+  const facForestTiles = collectFacilityAttributedForestTiles(
+    ctx.state,
+    ctx.terrain,
+    item,
+    ctx.attributedForestTiles,
+  );
+  const facId = allocateObjectId(ctx.state);
+  const durSec = item.hasExpropriate ? Math.max(item.durationSec, ctx.vacateSec) : item.durationSec;
+  const finishAt = ctx.nowMs + durSec * 1_000;
+  const fac: SyncFacilityObject = {
+    id: facId,
+    kind: 'transport_facility',
+    subtype: item.subtype,
+    level: 1,
+    anchorX: item.anchorX,
+    anchorY: item.anchorY,
+    width: item.width,
+    depth: item.depth,
+    status: 'constructing',
+    startedAt: ctx.nowMs,
+    finishAt,
+  };
+  upsertFacility(ctx.state, fac);
+  ctx.facilitySnapshots.push({ id: facId, existed: false });
+  ctx.createdFacilityIds.push(facId);
+  ctx.syncDelta.objectsUpsert.push(fac);
+
+  const cId = allocateObjectId(ctx.state);
+  const construction: SyncConstruction = {
+    id: cId,
+    objectId: facId,
+    kind: 'build',
+    fromLevel: 0,
+    toLevel: 1,
+    paid: item.buildCost + facForestTiles.length * ctx.config.money.clearForestPerTile,
+    startedAt: ctx.nowMs,
+    finishAt,
+    undoUntil: ctx.undoUntil,
+  };
+  upsertConstruction(ctx.state, construction);
+  if (facForestTiles.length > 0) {
+    ctx.state.roadConstructionForestMeta.set(cId, {
+      clearedTiles: facForestTiles,
+      roadOnlyCostFloor: item.buildCost,
+    });
+  }
+  ctx.createdConstructionIds.push(cId);
+  ctx.syncDelta.constructionsUpsert.push(construction);
+}
+
+function commitPlannedFacilities(
+  ctx: FacilityCommitContext & { readonly preview: RoadPlanPreview },
+): void {
+  for (const item of collectPlannedFacilitySpecs(ctx.preview)) {
+    commitSinglePlannedFacility(ctx, item);
   }
 }
 
@@ -900,15 +952,18 @@ function executeRoadPlanEntities(ctx: ExecuteRoadPlanInput) {
   const createdConstructionIds: number[] = [];
   const createdRoadIds: number[] = [];
   const createdFacilityIds: number[] = [];
+  const attributedForestTiles = new Set<number>();
 
   commitRoadSegmentForPlan({
     ...ctx,
+    attributedForestTiles,
     roadSnapshots,
     createdConstructionIds,
     createdRoadIds,
   });
   commitPlannedFacilities({
     ...ctx,
+    attributedForestTiles,
     facilitySnapshots,
     createdConstructionIds,
     createdFacilityIds,
@@ -1279,9 +1334,13 @@ export function undoLastAction(
   }
   restoreRoadSnapshots(state, undoRecord.roadSnapshots, syncDelta);
   restoreFacilityAndBuildingSnapshots(state, undoRecord, syncDelta);
+  let rolledBackForestTiles = 0;
   for (const tile of undoRecord.clearedForestTiles) {
-    setForestCleared(state, tile, false);
+    if (setForestCleared(state, tile, false)) {
+      rolledBackForestTiles += 1;
+    }
   }
+  syncDelta.rolledBackForestTiles = rolledBackForestTiles;
   for (const snap of undoRecord.intersectionSnapshots) {
     if (snap.previousKind !== undefined) {
       setIntersectionOverride(state, snap.tileIndex, snap.previousKind);
@@ -1311,12 +1370,45 @@ function collectOccupiedRoadOrFacilityTiles(
   return occupied;
 }
 
+function restoreUnoccupiedForestTiles(
+  state: CitySimState,
+  candidateTiles: readonly number[],
+  maxRollback: number,
+): number {
+  if (candidateTiles.length === 0 || maxRollback <= 0) return 0;
+  const occupied = collectOccupiedRoadOrFacilityTiles(state, new Set(candidateTiles));
+  let rolled = 0;
+  for (const tile of candidateTiles) {
+    if (occupied.has(tile)) continue;
+    if (setForestCleared(state, tile, false)) {
+      rolled += 1;
+      if (rolled >= maxRollback) break;
+    }
+  }
+  return rolled;
+}
+
+function rollbackIndependentClearForestTiles(
+  state: CitySimState,
+  constructionId: number,
+  refunded: number,
+  config: BalanceConfig,
+): number {
+  const tiles = state.clearForestConstructionTiles.get(constructionId);
+  const perTile = config.money.clearForestPerTile;
+  if (!tiles || tiles.length === 0 || perTile <= 0 || refunded <= 0) {
+    return 0;
+  }
+  const maxRollback = Math.min(tiles.length, ceilDiv(refunded, perTile));
+  return restoreUnoccupiedForestTiles(state, tiles, maxRollback);
+}
+
 function rollbackRoadClearedForestTiles(
   state: CitySimState,
   constructionId: number,
   refunded: number,
   config: BalanceConfig,
-): void {
+): number {
   const meta = state.roadConstructionForestMeta.get(constructionId);
   const perTile = config.money.clearForestPerTile;
   if (
@@ -1325,44 +1417,34 @@ function rollbackRoadClearedForestTiles(
     perTile <= 0 ||
     refunded <= meta.roadOnlyCostFloor
   ) {
-    return;
+    return 0;
   }
   const maxRollback = Math.min(
     meta.clearedTiles.length,
     ceilDiv(refunded - meta.roadOnlyCostFloor, perTile),
   );
-  if (maxRollback <= 0) return;
-  const occupied = collectOccupiedRoadOrFacilityTiles(state, new Set(meta.clearedTiles));
-  let rolled = 0;
-  for (const tile of meta.clearedTiles) {
-    if (occupied.has(tile)) continue;
-    setForestCleared(state, tile, false);
-    rolled += 1;
-    if (rolled >= maxRollback) break;
-  }
+  return restoreUnoccupiedForestTiles(state, meta.clearedTiles, maxRollback);
 }
 
 function applyBuildCancelCleanup(
   state: CitySimState,
   c: SyncConstruction,
-  refund: { readonly fullRefund: boolean; readonly refunded: number },
+  refunded: number,
   syncDelta: MutableSyncDelta,
   config: BalanceConfig,
-): void {
+): number {
   if (c.fromLevel === 0 && c.toLevel === 0) {
-    if (refund.fullRefund) {
-      for (const tile of state.clearForestConstructionTiles.get(c.id) ?? []) {
-        setForestCleared(state, tile, false);
-      }
-    }
-    return;
+    return rollbackIndependentClearForestTiles(state, c.id, refunded, config);
   }
   if (removeRoadSegment(state, c.objectId)) {
     syncDelta.roadsRemove.push(c.objectId);
-    rollbackRoadClearedForestTiles(state, c.id, refund.refunded, config);
-  } else if (removeFacility(state, c.objectId)) {
-    syncDelta.objectsRemove.push(c.objectId);
+    return rollbackRoadClearedForestTiles(state, c.id, refunded, config);
   }
+  if (removeFacility(state, c.objectId)) {
+    syncDelta.objectsRemove.push(c.objectId);
+    return rollbackRoadClearedForestTiles(state, c.id, refunded, config);
+  }
+  return 0;
 }
 
 /**
@@ -1393,8 +1475,15 @@ export function cancelConstruction(
   syncDelta.cancelledConstructionIds.push(c.id);
 
   if (c.kind === 'build') {
-    applyBuildCancelCleanup(state, c, { fullRefund, refunded }, syncDelta, config);
+    syncDelta.rolledBackForestTiles = applyBuildCancelCleanup(
+      state,
+      c,
+      refunded,
+      syncDelta,
+      config,
+    );
   } else {
+    syncDelta.rolledBackForestTiles = 0;
     const decoded = decodeRoadLevelCode(c.fromLevel);
     if (decoded) {
       updateRoadSegment(state, c.objectId, {

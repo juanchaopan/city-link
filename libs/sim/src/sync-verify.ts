@@ -665,8 +665,8 @@ function applyRoadChanges(
     deleteConstructionsForObject(constructionsMap, id);
   }
   const needOccupancy =
-    terrain !== undefined &&
-    (changes.roadsUpsert.length > 0 || changes.constructionsUpsert.length > 0);
+    changes.roadsUpsert.length > 0 ||
+    (terrain !== undefined && changes.constructionsUpsert.length > 0);
   const occupancy = needOccupancy ? new MutableRoadOccupancy(roadsMap.values()) : undefined;
   let roadCostFloor = 0;
   for (const road of changes.roadsUpsert) {
@@ -852,6 +852,24 @@ function resolveRoadTileBaseKind(
     : 'flat';
 }
 
+function computeExistingSameLayerStaticUnitCost(
+  occupancy: MutableRoadOccupancy | undefined,
+  road: SyncRoadSegment,
+  tileIdx: number,
+  baseKind: 'flat' | 'slope' | 'bridge',
+  config: BalanceConfig,
+): number {
+  const existingSpec = occupancy?.getMaxExistingSameLayerSpec(road, tileIdx, config);
+  if (!existingSpec) return 0;
+  const oldKind = resolveRoadTileTerrainKind(
+    baseKind,
+    existingSpec.grade,
+    existingSpec.elevated,
+    EMPTY_TILE_ROAD_INFO,
+  );
+  return computeRoadTileUnitCost(existingSpec.grade, existingSpec.elevated, oldKind, config);
+}
+
 function computeRoadOnlyCostFloor(
   road: SyncRoadSegment,
   roadsMap: ReadonlyMap<number, SyncRoadSegment>,
@@ -860,16 +878,24 @@ function computeRoadOnlyCostFloor(
 ): number {
   const flatUnit = computeRoadTileUnitCost(road.grade, road.elevated, 'flat', config);
   const effectiveLen = getEffectiveSegmentLength(road);
-  if (!terrain) {
-    return effectiveLen * flatUnit;
-  }
   const occupancy = buildLocalRoadOccupancy(road.tiles, roadsMap);
   let sum = Math.max(0, effectiveLen - road.tiles.length) * flatUnit;
-  for (const tile of road.tiles) {
-    const baseKind = resolveRoadTileBaseKind(terrain, tile);
-    const existing = occupancy ? occupancy.lookup(tile) : EMPTY_TILE_ROAD_INFO;
-    const terrainKind = resolveRoadTileTerrainKind(baseKind, road.grade, road.elevated, existing);
-    sum += computeRoadTileUnitCost(road.grade, road.elevated, terrainKind, config);
+  for (let i = 0; i < road.tiles.length; i++) {
+    const tile = road.tiles[i] ?? 0;
+    const baseKind = terrain ? resolveRoadTileBaseKind(terrain, tile) : 'flat';
+    const existing = terrain && occupancy ? occupancy.lookup(tile) : EMPTY_TILE_ROAD_INFO;
+    const terrainKind = terrain
+      ? resolveRoadTileTerrainKind(baseKind, road.grade, road.elevated, existing)
+      : 'flat';
+    const newUnit = computeRoadTileUnitCost(road.grade, road.elevated, terrainKind, config);
+    const existingUnit = computeExistingSameLayerStaticUnitCost(
+      occupancy,
+      road,
+      i,
+      baseKind,
+      config,
+    );
+    sum += Math.max(0, newUnit - existingUnit);
   }
   return sum;
 }
@@ -934,6 +960,24 @@ function selectRollbackRoadForestTiles(
   return candidates.filter((tile) => !occupied.has(tile)).slice(0, maxCount);
 }
 
+function collectFacilityClearedForestTiles(
+  obj: Pick<SyncFacilityObject, 'anchorX' | 'anchorY' | 'width' | 'depth'>,
+  clearedForestSet: ReadonlySet<number>,
+  terrain: SimTerrainView | undefined,
+): number[] {
+  const result: number[] = [];
+  for (let dy = 0; dy < obj.depth; dy++) {
+    const row = (obj.anchorY + dy) * MAP_GRID_SIZE;
+    for (let dx = 0; dx < obj.width; dx++) {
+      const tile = row + obj.anchorX + dx;
+      if (!clearedForestSet.has(tile)) continue;
+      if (terrain && !isTerrainSurfaceForest(terrain.surface[tile] ?? 0)) continue;
+      result.push(tile);
+    }
+  }
+  return result;
+}
+
 function cancelFacilityBuildConstruction(
   prev: SyncConstruction,
   obj: SyncFacilityObject,
@@ -945,6 +989,21 @@ function cancelFacilityBuildConstruction(
     return 0;
   }
   ctx.objectsMap.delete(prev.objectId);
+  const facilityOnlyCostFloor = getFacilityBuildCost(obj, ctx.config);
+  const perTile = ctx.config.money.clearForestPerTile;
+  if (refund > facilityOnlyCostFloor && perTile > 0) {
+    const maxRollback = ceilDiv(refund - facilityOnlyCostFloor, perTile);
+    const candidates = collectFacilityClearedForestTiles(obj, ctx.clearedForestSet, ctx.terrain);
+    const rollbackTiles = selectRollbackRoadForestTiles(
+      candidates,
+      ctx.roadsMap,
+      ctx.objectsMap,
+      maxRollback,
+    );
+    for (const tile of rollbackTiles) {
+      ctx.clearedForestSet.delete(tile);
+    }
+  }
   return refund;
 }
 
@@ -1149,6 +1208,28 @@ function removeFacilities(params: FacilityApplyParams): void {
   }
 }
 
+function trackFacilityUncoveredForest(
+  params: FacilityApplyParams,
+  verified: SyncFacilityObject,
+  prev: SyncFacilityObject | undefined,
+  facilityUncoveredForestById: Map<number, number>,
+): void {
+  if (!params.terrain || !params.preExistingCovered || !params.requiredForestOut) return;
+  const beforeCount = params.requiredForestOut.size;
+  collectNewFacilityForestTiles(
+    verified,
+    prev,
+    params.preExistingCovered,
+    params.terrain,
+    params.requiredForestOut,
+  );
+  addCostById(
+    facilityUncoveredForestById,
+    verified.id,
+    params.requiredForestOut.size - beforeCount,
+  );
+}
+
 function applyFacilityChanges(
   params: FacilityApplyParams,
   clips: ClipCollector,
@@ -1158,12 +1239,14 @@ function applyFacilityChanges(
   facilityBuildCostFloor: number;
   facilityBuildCostById: Map<number, number>;
   facilityUpgradeCostById: Map<number, number>;
+  facilityUncoveredForestById: Map<number, number>;
 } {
   const { objectsMap } = params;
   removeFacilities(params);
   let facilityBuildCostFloor = 0;
   const facilityBuildCostById = new Map<number, number>();
   const facilityUpgradeCostById = new Map<number, number>();
+  const facilityUncoveredForestById = new Map<number, number>();
 
   for (const raw of params.changes.objectsUpsert) {
     if (!isFacilityAllowed(raw, objectsMap, params.levelIdx, params.config)) {
@@ -1185,15 +1268,7 @@ function applyFacilityChanges(
     const costPool =
       outcome.mutation === 'upgrade' ? facilityUpgradeCostById : facilityBuildCostById;
     addCostById(costPool, outcome.verified.id, outcome.buildCost);
-    if (params.terrain && params.preExistingCovered && params.requiredForestOut) {
-      collectNewFacilityForestTiles(
-        outcome.verified,
-        prev,
-        params.preExistingCovered,
-        params.terrain,
-        params.requiredForestOut,
-      );
-    }
+    trackFacilityUncoveredForest(params, outcome.verified, prev, facilityUncoveredForestById);
     objectsMap.set(outcome.verified.id, outcome.verified);
   }
 
@@ -1203,6 +1278,7 @@ function applyFacilityChanges(
     facilityBuildCostFloor,
     facilityBuildCostById,
     facilityUpgradeCostById,
+    facilityUncoveredForestById,
   };
 }
 
@@ -1450,8 +1526,8 @@ interface ConstructionsUpsertContext {
   cancelledIdSet: ReadonlySet<number>;
   remainingBuildCostByObjectId: Map<number, number>;
   remainingUpgradeCostByObjectId: Map<number, number>;
-  remainingRoadBuildForestCost: { value: number };
-  remainingRoadForestCostById: Map<number, number>;
+  remainingBuildForestCost: { value: number };
+  remainingBuildForestCostById: Map<number, number>;
   remainingIndependentClearForestCost: { value: number };
   roadUpgradeCostFloor: { value: number };
   effectiveClearedForestTiles: number;
@@ -1652,12 +1728,12 @@ function allocateBuildConstructionPaid(
   ctx: ConstructionsUpsertContext,
 ): number {
   let paid = consumeFromCostMap(ctx.remainingBuildCostByObjectId, raw.objectId, raw.paid);
-  if (paid < raw.paid && ctx.roadsMap.has(raw.objectId)) {
-    const ownAvail = ctx.remainingRoadForestCostById.get(raw.objectId) ?? 0;
-    const fromForest = Math.min(raw.paid - paid, ctx.remainingRoadBuildForestCost.value, ownAvail);
+  if (paid < raw.paid && (ctx.roadsMap.has(raw.objectId) || ctx.objectsMap.has(raw.objectId))) {
+    const ownAvail = ctx.remainingBuildForestCostById.get(raw.objectId) ?? 0;
+    const fromForest = Math.min(raw.paid - paid, ctx.remainingBuildForestCost.value, ownAvail);
     if (fromForest > 0) {
-      ctx.remainingRoadForestCostById.set(raw.objectId, ownAvail - fromForest);
-      ctx.remainingRoadBuildForestCost.value -= fromForest;
+      ctx.remainingBuildForestCostById.set(raw.objectId, ownAvail - fromForest);
+      ctx.remainingBuildForestCost.value -= fromForest;
       paid += fromForest;
     }
   }
@@ -2229,12 +2305,12 @@ interface CoreEntityApplyResult {
   facilityBuildCostFloor: number;
   facilityBuildCostById: Map<number, number>;
   facilityUpgradeCostById: Map<number, number>;
+  facilityUncoveredForestById: Map<number, number>;
   constructionsMap: Map<number, SyncConstruction>;
   cancelledIdSet: ReadonlySet<number>;
   validCancelRefund: number;
   clearedForestSet: Set<number>;
   paidForestCredit: { value: number };
-  roadUncoveredForestCount: number;
   uncoveredForestTiles: Set<number> | undefined;
 }
 
@@ -2339,7 +2415,6 @@ function applyInfraAndFacilities(
     },
     clips,
   );
-  const roadUncoveredForestCount = forestCtx.requiredForestOut?.size ?? 0;
   const objectSpeedupSec = collectDedupedObjectSpeedupSec(
     constructionsMap,
     changes.constructionsUpsert,
@@ -2365,7 +2440,6 @@ function applyInfraAndFacilities(
     validCancelRefund: init.validCancelRefund,
     clearedForestSet,
     paidForestCredit: init.paidForestCredit,
-    roadUncoveredForestCount,
     uncoveredForestTiles: forestCtx.requiredForestOut,
   };
 }
@@ -2393,7 +2467,7 @@ function reconcileForestClearing(
   core: CoreEntityApplyResult,
 ): {
   effectiveClearedForestTiles: number;
-  roadPaidForestTiles: number;
+  buildPaidForestTiles: number;
   extraPaidForestTiles: number;
   clearForestCostFloor: number;
   nextPaidForestCredit: number;
@@ -2410,7 +2484,6 @@ function reconcileForestClearing(
   const creditUsed = params.isBaselineRebuild
     ? 0
     : Math.min(prevPaidForestCredit, uncoveredCount - paidForUncovered);
-  const roadPaidForestTiles = Math.min(core.roadUncoveredForestCount, paidForUncovered);
   const extraPaidForestTiles = Math.max(0, effectiveClearedForestTiles - uncoveredCount);
   if (core.uncoveredForestTiles) {
     for (const tile of core.uncoveredForestTiles) {
@@ -2427,22 +2500,22 @@ function reconcileForestClearing(
   });
   return {
     effectiveClearedForestTiles,
-    roadPaidForestTiles,
+    buildPaidForestTiles: paidForUncovered,
     extraPaidForestTiles,
     clearForestCostFloor: effectiveClearedForestTiles * params.config.money.clearForestPerTile,
     nextPaidForestCredit,
   };
 }
 
-function buildRoadForestCostMap(
-  roadUncoveredForestById: ReadonlyMap<number, number>,
+function buildForestCostMap(
+  uncoveredForestById: ReadonlyMap<number, number>,
   perForestTile: number,
 ): Map<number, number> {
   const map = new Map<number, number>();
-  for (const [roadId, tiles] of roadUncoveredForestById.entries()) {
+  for (const [id, tiles] of uncoveredForestById.entries()) {
     const cost = tiles * perForestTile;
     if (cost > 0) {
-      map.set(roadId, cost);
+      map.set(id, cost);
     }
   }
   return map;
@@ -2472,10 +2545,10 @@ function applyConstructionsAfterBuildings(
         core.infra.infraBuildCostById,
       ),
       remainingUpgradeCostByObjectId: new Map(core.facilityUpgradeCostById),
-      remainingRoadBuildForestCost: { value: forest.roadPaidForestTiles * perForestTile },
-      remainingRoadForestCostById: buildRoadForestCostMap(
-        core.infra.roadUncoveredForestById,
-        perForestTile,
+      remainingBuildForestCost: { value: forest.buildPaidForestTiles * perForestTile },
+      remainingBuildForestCostById: mergeCostMaps(
+        buildForestCostMap(core.infra.roadUncoveredForestById, perForestTile),
+        buildForestCostMap(core.facilityUncoveredForestById, perForestTile),
       ),
       remainingIndependentClearForestCost: { value: forest.extraPaidForestTiles * perForestTile },
       roadUpgradeCostFloor,

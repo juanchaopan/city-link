@@ -405,7 +405,7 @@ describe('road-planner & road-actions', () => {
     });
     expect(isForestCleared(state, tileIndexOf(2, 2))).toBe(false);
 
-    // 超过 10s 但在 15s 工期内（+12s，剩 3/15 = 20%）：按比例退款不恢复位图
+    // 超过 10s 但在 15s 工期内（+12s，剩 3/15 = 20%，退 1 格清林费）：按比例对称回滚 1 格，保留 4 格已清
     const cForest2 = commitClearForest(state, terrain, brush, 30_000);
     expect(cForest2.ok).toBe(true);
     if (!cForest2.ok) return;
@@ -419,7 +419,9 @@ describe('road-planner & road-actions', () => {
       fullRefund: false,
       refunded: Math.floor((brush.totalCost * 3) / 15),
     });
-    expect(isForestCleared(state, tileIndexOf(2, 2))).toBe(true);
+    expect(isForestCleared(state, tileIndexOf(2, 2))).toBe(false);
+    expect(isForestCleared(state, tileIndexOf(3, 2))).toBe(true);
+    expect(state.clearedForestTiles).toBe(4);
 
     // 拆除工程 finishAt === startedAt；普通工程超过 finishAt 且超过 undoUntil 取消报 CONSTRUCTION_ALREADY_FINISHED
     const plan = previewRoadPlan(state, terrain, {
@@ -824,5 +826,144 @@ describe('road-planner & road-actions', () => {
     expect(isForestCleared(state, tileIndexOf(21, 20))).toBe(true);
     expect(isForestCleared(state, tileIndexOf(22, 20))).toBe(true);
     expect(isForestCleared(state, tileIndexOf(23, 20))).toBe(true);
+  });
+
+  it('第 2 轮修复 #1：混合升级延伸与同级共线续画完工后均保持单连通分量，平行相邻道路保持双分量', () => {
+    const terrain = createFlatTerrain();
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+
+    // 1) [10..13] 两车道 + [12..15] 四车道（混合升级延伸）完工后 componentCount === 1
+    const stateMixed = createCitySimState({ level: 4, money: 500_000 });
+    expect(
+      commitRoadPlan(
+        stateMixed,
+        terrain,
+        previewRoadPlan(stateMixed, terrain, {
+          grade: 'two_lane',
+          waypoints: [
+            { x: 10, y: 10 },
+            { x: 13, y: 10 },
+          ],
+        }),
+        1_000,
+      ).ok,
+    ).toBe(true);
+    scheduler.tick(stateMixed, 20_000);
+    expect(
+      commitRoadPlan(
+        stateMixed,
+        terrain,
+        previewRoadPlan(stateMixed, terrain, {
+          grade: 'four_lane',
+          waypoints: [
+            { x: 12, y: 10 },
+            { x: 15, y: 10 },
+          ],
+        }),
+        21_000,
+      ).ok,
+    ).toBe(true);
+    scheduler.tick(stateMixed, 120_000);
+    const gMixed = rebuildRoadGridAndGraph(stateMixed);
+    expect(gMixed.componentCount).toBe(1);
+
+    // 2) [10..13] 两车道 + [12..15] 两车道（同级共线续画）完工后 componentCount === 1
+    const stateCont = createCitySimState({ level: 4, money: 500_000 });
+    expect(
+      commitRoadPlan(
+        stateCont,
+        terrain,
+        previewRoadPlan(stateCont, terrain, {
+          grade: 'two_lane',
+          waypoints: [
+            { x: 10, y: 10 },
+            { x: 13, y: 10 },
+          ],
+        }),
+        1_000,
+      ).ok,
+    ).toBe(true);
+    scheduler.tick(stateCont, 20_000);
+    expect(
+      commitRoadPlan(
+        stateCont,
+        terrain,
+        previewRoadPlan(stateCont, terrain, {
+          grade: 'two_lane',
+          waypoints: [
+            { x: 12, y: 10 },
+            { x: 15, y: 10 },
+          ],
+        }),
+        21_000,
+      ).ok,
+    ).toBe(true);
+    scheduler.tick(stateCont, 120_000);
+    const gCont = rebuildRoadGridAndGraph(stateCont);
+    expect(gCont.componentCount).toBe(1);
+
+    // 3) 平行相邻道路 y=10 与 y=11 完工后保持 componentCount === 2 绝不误连
+    const stateParallel = createCitySimState({ level: 4, money: 500_000 });
+    expect(
+      commitRoadPlan(
+        stateParallel,
+        terrain,
+        previewRoadPlan(stateParallel, terrain, {
+          grade: 'two_lane',
+          waypoints: [
+            { x: 10, y: 10 },
+            { x: 13, y: 10 },
+          ],
+        }),
+        1_000,
+      ).ok,
+    ).toBe(true);
+    expect(
+      commitRoadPlan(
+        stateParallel,
+        terrain,
+        previewRoadPlan(stateParallel, terrain, {
+          grade: 'two_lane',
+          waypoints: [
+            { x: 10, y: 11 },
+            { x: 13, y: 11 },
+          ],
+        }),
+        2_000,
+      ).ok,
+    ).toBe(true);
+    scheduler.tick(stateParallel, 30_000);
+    const gParallel = rebuildRoadGridAndGraph(stateParallel);
+    expect(gParallel.componentCount).toBe(2);
+  });
+
+  it('第 2 轮修复 #4b：10 格独立清森林刷子第 12 秒 D8 按比例取消（退 9,000）精确恢复 6 格、保留 4 格并带出 rolledBackForestTiles', () => {
+    const terrain = createFlatTerrain();
+    for (let x = 10; x < 20; x++) {
+      terrain.surface[tileIndexOf(x, 10)] = TERRAIN_SURFACE.FOREST;
+    }
+    const state = createCitySimState({ level: 4, money: 500_000 });
+    const brush = previewClearForest(state, terrain, { x0: 10, y0: 10, x1: 19, y1: 10 });
+    expect(brush.tileCount).toBe(10);
+    expect(brush.totalCost).toBe(15_000);
+    expect(brush.durationSec).toBe(30);
+
+    const committed = commitClearForest(state, terrain, brush, 1_000);
+    expect(committed.ok).toBe(true);
+    if (!committed.ok) return;
+    expect(state.clearedForestTiles).toBe(10);
+
+    // 第 12 秒（剩 18/30 = 60% -> 退 9,000）D8 按比例取消 -> 精确回滚 6 格、保留 4 格
+    const cancelled = cancelConstruction(state, committed.createdConstructionIds[0] ?? 0, 13_000);
+    expect(cancelled).toMatchObject({ ok: true, fullRefund: false, refunded: 9_000 });
+    if (!cancelled.ok) return;
+    expect(cancelled.syncDelta.rolledBackForestTiles).toBe(6);
+    expect(state.clearedForestTiles).toBe(4);
+    for (let x = 10; x < 16; x++) {
+      expect(isForestCleared(state, tileIndexOf(x, 10))).toBe(false);
+    }
+    for (let x = 16; x < 20; x++) {
+      expect(isForestCleared(state, tileIndexOf(x, 10))).toBe(true);
+    }
   });
 });

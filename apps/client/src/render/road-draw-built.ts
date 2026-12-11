@@ -53,6 +53,156 @@ const ROAD_STYLE = {
 const SLOPE_WALL_DEPTH = 5;
 const BRIDGE_WALL_DEPTH = 5;
 const PROGRESS_RING_RADIUS = 7;
+const MAP_TILE_COUNT = MAP_SIZE * MAP_SIZE;
+
+/** 同层共线相邻端点衔接目标（消除换级/拆段衔接处的视觉断缝）。 */
+export interface AbuttingRoadEndpointLink {
+  readonly endpointIdx: number;
+  readonly neighborTile: number;
+}
+
+interface RoadEndpointRecord {
+  readonly roadId: number;
+  readonly endpointIdx: number;
+  readonly tile: number;
+  readonly layer: number;
+  readonly dx: number;
+  readonly dy: number;
+  readonly isSingle: boolean;
+}
+
+function roadRenderLayerOf(road: ReadonlyRoadRenderItem): number {
+  if (road.grade !== 'highway') return 0;
+  return road.elevated ? 2 : 1;
+}
+
+function pushEndpointRecord(
+  byLayerTile: Map<number, RoadEndpointRecord[]>,
+  rec: RoadEndpointRecord,
+): void {
+  const key = rec.layer * MAP_TILE_COUNT + rec.tile;
+  const list = byLayerTile.get(key);
+  if (list) list.push(rec);
+  else byLayerTile.set(key, [rec]);
+}
+
+function addRoadSegmentEndpoints(
+  road: ReadonlyRoadRenderItem,
+  byLayerTile: Map<number, RoadEndpointRecord[]>,
+  all: RoadEndpointRecord[],
+): void {
+  const cnt = road.tiles.length;
+  if (cnt === 0) return;
+  const layer = roadRenderLayerOf(road);
+  const first = road.tiles[0] ?? 0;
+  if (cnt === 1) {
+    const rec: RoadEndpointRecord = {
+      roadId: road.id,
+      endpointIdx: 0,
+      tile: first,
+      layer,
+      dx: 0,
+      dy: 0,
+      isSingle: true,
+    };
+    all.push(rec);
+    pushEndpointRecord(byLayerTile, rec);
+    return;
+  }
+  const second = road.tiles[1] ?? first;
+  const last = road.tiles[cnt - 1] ?? first;
+  const prevLast = road.tiles[cnt - 2] ?? last;
+  const startRec: RoadEndpointRecord = {
+    roadId: road.id,
+    endpointIdx: 0,
+    tile: first,
+    layer,
+    dx: (first % MAP_SIZE) - (second % MAP_SIZE),
+    dy: Math.floor(first / MAP_SIZE) - Math.floor(second / MAP_SIZE),
+    isSingle: false,
+  };
+  const endRec: RoadEndpointRecord = {
+    roadId: road.id,
+    endpointIdx: cnt - 1,
+    tile: last,
+    layer,
+    dx: (last % MAP_SIZE) - (prevLast % MAP_SIZE),
+    dy: Math.floor(last / MAP_SIZE) - Math.floor(prevLast / MAP_SIZE),
+    isSingle: false,
+  };
+  all.push(startRec, endRec);
+  pushEndpointRecord(byLayerTile, startRec);
+  pushEndpointRecord(byLayerTile, endRec);
+}
+
+function collectRoadEndpoints(roads: readonly ReadonlyRoadRenderItem[]): {
+  byLayerTile: Map<number, RoadEndpointRecord[]>;
+  all: RoadEndpointRecord[];
+} {
+  const byLayerTile = new Map<number, RoadEndpointRecord[]>();
+  const all: RoadEndpointRecord[] = [];
+  for (const road of roads) {
+    addRoadSegmentEndpoints(road, byLayerTile, all);
+  }
+  return { byLayerTile, all };
+}
+
+function appendUniqueAbuttingLink(
+  out: Map<number, AbuttingRoadEndpointLink[]>,
+  roadId: number,
+  link: AbuttingRoadEndpointLink,
+): void {
+  let list = out.get(roadId);
+  if (!list) {
+    list = [];
+    out.set(roadId, list);
+  }
+  if (
+    !list.some(
+      (item) => item.endpointIdx === link.endpointIdx && item.neighborTile === link.neighborTile,
+    )
+  ) {
+    list.push(link);
+  }
+}
+
+function linkEndpointWithAlignedNeighbors(
+  epA: RoadEndpointRecord,
+  neighbors: readonly RoadEndpointRecord[],
+  out: Map<number, AbuttingRoadEndpointLink[]>,
+): void {
+  for (const epB of neighbors) {
+    if (epB.roadId === epA.roadId) continue;
+    if (!epB.isSingle && (epB.dx !== -epA.dx || epB.dy !== -epA.dy)) continue;
+    appendUniqueAbuttingLink(out, epA.roadId, {
+      endpointIdx: epA.endpointIdx,
+      neighborTile: epB.tile,
+    });
+    appendUniqueAbuttingLink(out, epB.roadId, {
+      endpointIdx: epB.endpointIdx,
+      neighborTile: epA.tile,
+    });
+  }
+}
+
+/** 扫描快照内全部同层道路段，建立共线对准的 8 邻接端点衔接索引（绝不误连平行相邻道路）。 */
+export function buildAbuttingRoadEndpointMap(
+  roads: readonly ReadonlyRoadRenderItem[],
+): Map<number, readonly AbuttingRoadEndpointLink[]> {
+  const out = new Map<number, AbuttingRoadEndpointLink[]>();
+  const { byLayerTile, all } = collectRoadEndpoints(roads);
+  for (const epA of all) {
+    if (epA.isSingle) continue;
+    const nx = (epA.tile % MAP_SIZE) + epA.dx;
+    const ny = Math.floor(epA.tile / MAP_SIZE) + epA.dy;
+    if (nx < 0 || ny < 0 || nx >= MAP_SIZE || ny >= MAP_SIZE) continue;
+    const neighbors = byLayerTile.get(epA.layer * MAP_TILE_COUNT + ny * MAP_SIZE + nx);
+    if (neighbors) {
+      linkEndpointWithAlignedNeighbors(epA, neighbors, out);
+    }
+  }
+  return out;
+}
 
 /** 绘制通用等距菱形路径并填充/描边。 */
 export function traceIsoDiamond(g: Graphics, cx: number, cy: number, scale = 1): void {
@@ -277,6 +427,22 @@ function drawRoadTileBase(ctx: {
   }
 }
 
+function resolveRoadTileDeckPoint(
+  terrain: TerrainData,
+  road: ReadonlyRoadRenderItem,
+  tile: number,
+  groundNormalSet: ReadonlySet<number>,
+  groundHighwaySet: ReadonlySet<number>,
+): { groundPt: WorldPoint; deckPt: WorldPoint; isBridgeLike: boolean } {
+  const groundPt = tileCenterToWorld(terrain, tile % MAP_SIZE, Math.floor(tile / MAP_SIZE), 0);
+  const isBridgeLike =
+    isTerrainRiverTile(terrain, tile) ||
+    isOverpassTile(road, tile, groundNormalSet, groundHighwaySet);
+  const lift = road.elevated ? ELEVATED_VISUAL_OFFSET_Y : isBridgeLike ? 4 : 0;
+  const deckPt = lift > 0 ? { x: groundPt.x, y: groundPt.y - lift } : groundPt;
+  return { groundPt, deckPt, isBridgeLike };
+}
+
 /** 将一条已建/在建/拆除中道路段在目标分块内的部分绘制到分块 Graphics。 */
 export function drawBuiltRoadSegmentInChunk(ctx: {
   readonly g: Graphics;
@@ -285,8 +451,9 @@ export function drawBuiltRoadSegmentInChunk(ctx: {
   readonly chunkTiles: ReadonlySet<number>;
   readonly groundNormalSet: ReadonlySet<number>;
   readonly groundHighwaySet: ReadonlySet<number>;
+  readonly abuttingLinks?: readonly AbuttingRoadEndpointLink[];
 }): void {
-  const { g, terrain, road, chunkTiles, groundNormalSet, groundHighwaySet } = ctx;
+  const { g, terrain, road, chunkTiles, groundNormalSet, groundHighwaySet, abuttingLinks } = ctx;
   const scale = roadDeckScaleByGrade(road.grade);
   const width = roadWidthByGrade(road.grade);
   const fillColor = roadFillByGrade(road.grade);
@@ -295,12 +462,13 @@ export function drawBuiltRoadSegmentInChunk(ctx: {
 
   const points: WorldPoint[] = [];
   for (const tile of road.tiles) {
-    const groundPt = tileCenterToWorld(terrain, tile % MAP_SIZE, Math.floor(tile / MAP_SIZE), 0);
-    const isBridgeLike =
-      isTerrainRiverTile(terrain, tile) ||
-      isOverpassTile(road, tile, groundNormalSet, groundHighwaySet);
-    const lift = road.elevated ? ELEVATED_VISUAL_OFFSET_Y : isBridgeLike ? 4 : 0;
-    const deckPt = lift > 0 ? { x: groundPt.x, y: groundPt.y - lift } : groundPt;
+    const { groundPt, deckPt, isBridgeLike } = resolveRoadTileDeckPoint(
+      terrain,
+      road,
+      tile,
+      groundNormalSet,
+      groundHighwaySet,
+    );
     points.push(deckPt);
 
     if (chunkTiles.has(tile)) {
@@ -318,19 +486,86 @@ export function drawBuiltRoadSegmentInChunk(ctx: {
     }
   }
 
-  drawBuiltRoadLinks({ g, road, points, chunkTiles, width, fillColor });
+  drawBuiltRoadLinks({
+    g,
+    terrain,
+    road,
+    points,
+    chunkTiles,
+    groundNormalSet,
+    groundHighwaySet,
+    abuttingLinks,
+    width,
+    fillColor,
+  });
   drawBuiltRoadStatusOverlay({ g, road, points, chunkTiles, scale, isSite, isDemolishing });
+}
+
+function drawRoadStrokeSpan(
+  g: Graphics,
+  p0: WorldPoint,
+  p1: WorldPoint,
+  road: ReadonlyRoadRenderItem,
+  style: { width: number; fillColor: number },
+): void {
+  g.moveTo(p0.x, p0.y);
+  g.lineTo(p1.x, p1.y);
+  g.stroke({ color: style.fillColor, width: style.width, cap: 'round', join: 'round' });
+  drawRoadMarkings(g, p0, p1, road.grade, road.elevated);
+}
+
+function drawAbuttingRoadLinkStubs(ctx: {
+  readonly g: Graphics;
+  readonly terrain: TerrainData;
+  readonly road: ReadonlyRoadRenderItem;
+  readonly points: readonly WorldPoint[];
+  readonly chunkTiles: ReadonlySet<number>;
+  readonly groundNormalSet: ReadonlySet<number>;
+  readonly groundHighwaySet: ReadonlySet<number>;
+  readonly abuttingLinks: readonly AbuttingRoadEndpointLink[];
+  readonly style: { width: number; fillColor: number };
+}): void {
+  const {
+    g,
+    terrain,
+    road,
+    points,
+    chunkTiles,
+    groundNormalSet,
+    groundHighwaySet,
+    abuttingLinks,
+    style,
+  } = ctx;
+  for (const link of abuttingLinks) {
+    const t0 = road.tiles[link.endpointIdx] ?? -1;
+    const p0 = points[link.endpointIdx];
+    if (!p0 || !chunkTiles.has(t0)) continue;
+    const { deckPt: pNeighbor } = resolveRoadTileDeckPoint(
+      terrain,
+      road,
+      link.neighborTile,
+      groundNormalSet,
+      groundHighwaySet,
+    );
+    const pMid: WorldPoint = { x: (p0.x + pNeighbor.x) * 0.5, y: (p0.y + pNeighbor.y) * 0.5 };
+    drawRoadStrokeSpan(g, p0, pMid, road, style);
+  }
 }
 
 function drawBuiltRoadLinks(ctx: {
   readonly g: Graphics;
+  readonly terrain: TerrainData;
   readonly road: ReadonlyRoadRenderItem;
   readonly points: readonly WorldPoint[];
   readonly chunkTiles: ReadonlySet<number>;
+  readonly groundNormalSet: ReadonlySet<number>;
+  readonly groundHighwaySet: ReadonlySet<number>;
+  readonly abuttingLinks?: readonly AbuttingRoadEndpointLink[];
   readonly width: number;
   readonly fillColor: number;
 }): void {
-  const { g, road, points, chunkTiles, width, fillColor } = ctx;
+  const { g, road, points, chunkTiles, abuttingLinks, width, fillColor } = ctx;
+  const style = { width, fillColor };
   for (let i = 0; i + 1 < points.length; i += 1) {
     const t0 = road.tiles[i] ?? -1;
     const t1 = road.tiles[i + 1] ?? -1;
@@ -338,11 +573,10 @@ function drawBuiltRoadLinks(ctx: {
     const p0 = points[i];
     const p1 = points[i + 1];
     if (!p0 || !p1) continue;
-
-    g.moveTo(p0.x, p0.y);
-    g.lineTo(p1.x, p1.y);
-    g.stroke({ color: fillColor, width, cap: 'round', join: 'round' });
-    drawRoadMarkings(g, p0, p1, road.grade, road.elevated);
+    drawRoadStrokeSpan(g, p0, p1, road, style);
+  }
+  if (abuttingLinks && abuttingLinks.length > 0) {
+    drawAbuttingRoadLinkStubs({ ...ctx, abuttingLinks, style });
   }
 }
 

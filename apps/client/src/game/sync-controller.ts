@@ -68,6 +68,8 @@ export interface LocalSyncInput {
   readonly immediateOps?: ImmediateOp[];
   /** 若为 true 且本次入队未在本地待发队列中完全抵消，在线时立即调度一次同步（用于已同步工单的撤销/取消）。 */
   readonly flushImmediately?: boolean;
+  /** 本次取消/撤销实际回滚的精确森林格数（仅本地未发队列合并使用，不发往服务端）。 */
+  readonly rolledBackForestTiles?: number;
 }
 
 export interface BaselineRebuildParams {
@@ -325,6 +327,9 @@ function buildDraftFromInput(rt: SyncControllerRuntime, input: LocalSyncInput): 
     summaryReport: input.summaryReport ?? EMPTY_SUMMARY,
     ...(saveHeader ? { saveHeader } : {}),
     ...(input.immediateOps ? { immediateOps: input.immediateOps } : {}),
+    ...(input.rolledBackForestTiles !== undefined
+      ? { rolledBackForestTiles: input.rolledBackForestTiles }
+      : {}),
   };
 }
 
