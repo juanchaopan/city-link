@@ -221,4 +221,94 @@ describe('map-gesture 统一触控与鼠标手势状态机', () => {
     expect(gesture.getDebugSnapshot().activePointerCount).toBe(0);
     expect(gesture.getDebugSnapshot().hasDragged).toBe(false);
   });
+
+  it('建造模式单指拖动触发画路回调且不平移镜头，画入 16px 边缘触发边缘自动平移，点选仍触发 onTap', () => {
+    const camera = new MapCamera(viewport);
+    const onStrokeStart = vi.fn();
+    const onStrokeMove = vi.fn();
+    const onStrokeEnd = vi.fn();
+    const onStrokeCancel = vi.fn();
+    const onEdgeAutoPan = vi.fn();
+    const onTap = vi.fn();
+
+    const gesture = createMapGestureState(camera, {
+      viewport: () => viewport,
+      isBuildStrokeMode: () => true,
+      onStrokeStart,
+      onStrokeMove,
+      onStrokeEnd,
+      onStrokeCancel,
+      onEdgeAutoPan,
+      onTap,
+    });
+
+    // 1. 避开 16px 边缘按下并拖动超过 8px：进入画路态，相机保持不动。
+    const worldBefore = camera.getState();
+    gesture.pointerDown(1, 180, 300);
+    gesture.pointerMove(1, 220, 300);
+    expect(gesture.getDebugSnapshot().strokeActive).toBe(true);
+    expect(onStrokeStart).toHaveBeenCalledTimes(1);
+    expect(onStrokeMove).toHaveBeenCalledTimes(1);
+    expect(camera.getState().worldX).toBe(worldBefore.worldX);
+
+    // 2. 拖到右边缘 16px 内触发边缘自动平移事件，松手结束画路并停止边缘平移。
+    gesture.pointerMove(1, viewport.width - 4, 300);
+    expect(onEdgeAutoPan).toHaveBeenCalledWith(expect.objectContaining({ dirX: 1, dirY: 0 }));
+    gesture.pointerUp(1, viewport.width - 4, 300);
+    expect(onStrokeEnd).toHaveBeenCalledTimes(1);
+    expect(onStrokeCancel).not.toHaveBeenCalled();
+    expect(onTap).not.toHaveBeenCalled();
+    expect(onEdgeAutoPan).toHaveBeenLastCalledWith(expect.objectContaining({ dirX: 0, dirY: 0 }));
+
+    // 3. 在 16px 边缘防误触区内开始拖动不进入画路，防止与系统返回手势冲突。
+    onStrokeStart.mockClear();
+    gesture.pointerDown(2, EDGE_GUARD_PX - 4, 300);
+    gesture.pointerMove(2, 60, 300);
+    gesture.pointerUp(2, 60, 300);
+    expect(onStrokeStart).not.toHaveBeenCalled();
+
+    // 4. 建造模式下短按（<= 8px）仍触发 onTap（点新路口切换图标或拆除点选）。
+    gesture.pointerDown(3, 180, 300);
+    gesture.pointerUp(3, 183, 301);
+    expect(onTap).toHaveBeenCalledTimes(1);
+  });
+
+  it('建造模式画路途中第二根手指落下立即作废当前笔并无缝切为双指平移/捏合缩放', () => {
+    const camera = new MapCamera(viewport);
+    camera.setInstant(CITY_CENTER_WORLD.x, CITY_CENTER_WORLD.y, ZOOM_TIERS.street);
+    const onStrokeStart = vi.fn();
+    const onStrokeMove = vi.fn();
+    const onStrokeEnd = vi.fn();
+    const onStrokeCancel = vi.fn();
+
+    const gesture = createMapGestureState(camera, {
+      viewport: () => viewport,
+      isBuildStrokeMode: () => true,
+      onStrokeStart,
+      onStrokeMove,
+      onStrokeEnd,
+      onStrokeCancel,
+    });
+
+    // 第一指开始画路。
+    gesture.pointerDown(1, 140, 400);
+    gesture.pointerMove(1, 180, 400);
+    expect(gesture.getDebugSnapshot().strokeActive).toBe(true);
+    expect(onStrokeStart).toHaveBeenCalledTimes(1);
+
+    // 画到一半第二指落下：立刻触发 onStrokeCancel 并退出画路态。
+    const zoomBeforePinch = camera.getState().zoom;
+    gesture.pointerDown(2, 260, 400);
+    expect(onStrokeCancel).toHaveBeenCalledTimes(1);
+    expect(gesture.getDebugSnapshot().strokeActive).toBe(false);
+
+    // 两指张开即刻捏合缩放，且不触发 onStrokeEnd。
+    gesture.pointerMove(1, 100, 400);
+    gesture.pointerMove(2, 340, 400);
+    expect(camera.getState().zoom).toBeGreaterThan(zoomBeforePinch);
+
+    gesture.pointerUp(2, 340, 400);
+    gesture.pointerUp(1, 100, 400);
+    expect(onStrokeEnd).not.toHaveBeenCalled();
+  });
 });

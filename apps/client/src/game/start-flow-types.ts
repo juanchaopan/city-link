@@ -12,6 +12,8 @@ import {
 import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { GameClientError } from '../net/game-client';
+import type { ReadonlyBuildStateSnapshot } from './build-controller';
+import type { ReadonlyRoadRenderSnapshot } from './city-sim-bridge';
 import type {
   DownsampledTerrain,
   NeighborMapEntry,
@@ -165,6 +167,8 @@ export interface CityScreenState extends UpdateOverlayFields {
     readonly zoom: number;
   };
   readonly clockNowMs?: number;
+  readonly roadRenderSnapshot?: ReadonlyRoadRenderSnapshot;
+  readonly buildSnapshot?: ReadonlyBuildStateSnapshot;
 }
 
 export interface SessionConflictScreenState extends UpdateOverlayFields {

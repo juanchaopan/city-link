@@ -1,4 +1,12 @@
-import { isNavigableTile, type TerrainData } from '@city-link/terrain/codec';
+import {
+  decodeSurfaceMineral,
+  decodeSurfaceWater,
+  encodeSurfaceByte,
+  isNavigableTile,
+  isSurfaceForest,
+  type TerrainData,
+  WATER_NONE,
+} from '@city-link/terrain/codec';
 import { BufferImageSource, Container, Rectangle, Sprite, Texture } from 'pixi.js';
 import {
   CHUNK_TILES,
@@ -69,6 +77,12 @@ export interface ChunkAtlasStats {
   readonly pendingDirtyCount: number;
 }
 
+/** 分块光栅化只读覆盖信息：已清森林位图与预画档道路快速着色回调。 */
+export interface ChunkTerrainOverlay {
+  readonly clearedForestBits?: Uint8Array;
+  readonly getBakedRoadColor?: (tileIndex: number) => number;
+}
+
 interface ChunkRasterParams {
   readonly target: DiamondPixelTarget;
   readonly originX: number;
@@ -76,6 +90,8 @@ interface ChunkRasterParams {
   readonly tileH: number;
   readonly elevStep: number;
   readonly slabDepth: number;
+  readonly overlay?: ChunkTerrainOverlay;
+  readonly drawBakedRoads?: boolean;
 }
 
 interface DetailedCacheEntry {
@@ -214,6 +230,42 @@ function drawTileVerticalDrop(
   }
 }
 
+function isBitCleared(bits: Uint8Array | undefined, tileIndex: number): boolean {
+  if (!bits) return false;
+  return ((bits[tileIndex >> 3] ?? 0) & (1 << (tileIndex & 7))) !== 0;
+}
+
+function resolveEffectiveSurfaceByte(
+  rawSurface: number,
+  tileIndex: number,
+  clearedForestBits?: Uint8Array,
+): number {
+  if (
+    isBitCleared(clearedForestBits, tileIndex) &&
+    decodeSurfaceWater(rawSurface) === WATER_NONE &&
+    isSurfaceForest(rawSurface)
+  ) {
+    return encodeSurfaceByte(WATER_NONE, false, decodeSurfaceMineral(rawSurface));
+  }
+  return rawSurface;
+}
+
+function paintTileWithOverlay(
+  params: ChunkRasterParams,
+  topX: number,
+  topY: number,
+  rgb: number,
+  tileIndex: number,
+): void {
+  fillIsoDiamond(params.target, topX, topY, params.tileH, rgb);
+  if (!params.drawBakedRoads || !params.overlay?.getBakedRoadColor) return;
+  const roadRgb = params.overlay.getBakedRoadColor(tileIndex);
+  if (roadRgb < 0) return;
+  const insetH = Math.max(2, (params.tileH - 2) & ~1);
+  const insetTopY = topY + ((params.tileH - insetH) >> 1);
+  fillIsoDiamond(params.target, topX, insetTopY, insetH, roadRgb);
+}
+
 function rasterizeChunkTiles(
   terrain: TerrainData,
   cx: number,
@@ -239,8 +291,14 @@ function rasterizeChunkTiles(
       const tx = baseTx + lx;
       if (tx >= mapSize) break;
 
+      const tileIndex = rowOffset + tx;
       sampleTileElevation(terrain.heights, vertexStride, tx, ty, sample);
-      const surfaceByte = terrain.surface[rowOffset + tx] ?? 0;
+      const rawSurface = terrain.surface[tileIndex] ?? 0;
+      const surfaceByte = resolveEffectiveSurfaceByte(
+        rawSurface,
+        tileIndex,
+        params.overlay?.clearedForestBits,
+      );
       const nav = isNavigableTile(terrain.navigableBits, mapSize, tx, ty);
       const rgb = resolveTerrainTileColor(sample, surfaceByte, nav, tx, ty);
 
@@ -266,7 +324,7 @@ function rasterizeChunkTiles(
           rgb: SLAB_SE_COLOR,
         });
       }
-      fillIsoDiamond(params.target, topX, topY, params.tileH, rgb);
+      paintTileWithOverlay(params, topX, topY, rgb, tileIndex);
     }
   }
 }
@@ -277,6 +335,7 @@ export function bakeChunkPixels(
   cx: number,
   cy: number,
   atlasPixels: Uint8Array,
+  overlay?: ChunkTerrainOverlay,
 ): void {
   if (cx < 0 || cx >= CHUNKS_PER_AXIS || cy < 0 || cy >= CHUNKS_PER_AXIS) return;
   const slotX = cx * ATLAS_CELL_SIZE;
@@ -297,11 +356,18 @@ export function bakeChunkPixels(
     tileH: BAKED_TILE_H,
     elevStep: BAKED_ELEV_STEP,
     slabDepth: BAKED_SLAB_DEPTH,
+    overlay,
+    drawBakedRoads: true,
   });
 }
 
 /** 纯函数将单个 16×16 分块光栅化为 512×288 高清 RGBA 像素缓冲（精细分块模式）。 */
-export function rasterizeDetailedChunk(terrain: TerrainData, cx: number, cy: number): Uint8Array {
+export function rasterizeDetailedChunk(
+  terrain: TerrainData,
+  cx: number,
+  cy: number,
+  overlay?: ChunkTerrainOverlay,
+): Uint8Array {
   const pixels = new Uint8Array(DETAILED_CHUNK_WIDTH * DETAILED_CHUNK_HEIGHT * 4);
   if (cx < 0 || cx >= CHUNKS_PER_AXIS || cy < 0 || cy >= CHUNKS_PER_AXIS) {
     return pixels;
@@ -321,6 +387,8 @@ export function rasterizeDetailedChunk(terrain: TerrainData, cx: number, cy: num
     tileH: TILE_H,
     elevStep: ELEV_STEP,
     slabDepth: CHUNK_SLAB_DEPTH,
+    overlay,
+    drawBakedRoads: false,
   });
   return pixels;
 }
@@ -339,6 +407,7 @@ export class ChunkAtlasMap {
   private readonly detailedCache = new Map<number, DetailedCacheEntry>();
   private readonly dirtyQueue = new DirtyChunkQueue();
   private readonly visibilityMask = new Uint8Array(TOTAL_CHUNKS);
+  private overlay: ChunkTerrainOverlay | undefined;
   private frameCounter = 0;
   private visibleChunkCount = 0;
   private destroyed = false;
@@ -388,12 +457,17 @@ export class ChunkAtlasMap {
     }
   }
 
+  /** 设置分块光栅化的只读覆盖源（已清森林位图与预画道路颜色查询）。 */
+  setOverlay(overlay: ChunkTerrainOverlay | null): void {
+    this.overlay = overlay ?? undefined;
+  }
+
   /** 同步烘焙全部 256 块进单张 2048×2048 预画图集，保证首帧与视觉快照无空白。 */
   bakeAllNow(): void {
     if (this.destroyed) return;
     for (let cy = 0; cy < CHUNKS_PER_AXIS; cy += 1) {
       for (let cx = 0; cx < CHUNKS_PER_AXIS; cx += 1) {
-        bakeChunkPixels(this.terrain, cx, cy, this.atlasPixels);
+        bakeChunkPixels(this.terrain, cx, cy, this.atlasPixels, this.overlay);
       }
     }
     this.atlasSource.update();
@@ -414,7 +488,7 @@ export class ChunkAtlasMap {
     const rebaked = this.dirtyQueue.flush(MAX_BAKE_PER_FRAME, (idx) => {
       const cx = idx % CHUNKS_PER_AXIS;
       const cy = Math.floor(idx / CHUNKS_PER_AXIS);
-      bakeChunkPixels(this.terrain, cx, cy, this.atlasPixels);
+      bakeChunkPixels(this.terrain, cx, cy, this.atlasPixels, this.overlay);
     });
     if (rebaked > 0) {
       this.atlasSource.update();
@@ -477,7 +551,7 @@ export class ChunkAtlasMap {
     const container = this.detailedContainers[chunk.index];
     if (!container) return;
 
-    const pixels = rasterizeDetailedChunk(this.terrain, chunk.cx, chunk.cy);
+    const pixels = rasterizeDetailedChunk(this.terrain, chunk.cx, chunk.cy, this.overlay);
     const source = new BufferImageSource({
       resource: pixels,
       width: DETAILED_CHUNK_WIDTH,

@@ -1,0 +1,312 @@
+import {
+  addRoadSegment,
+  commitDemolish,
+  commitRoadPlan,
+  createInitialCitySave,
+  decodeCitySave,
+  encodeCitySave,
+  previewDemolish,
+  previewRoadPlan,
+  rebuildRoadGridAndGraph,
+  setForestCleared,
+  setIntersectionOverride,
+  SIM_MAP_SIZE,
+  TERRAIN_SURFACE,
+  tileIndexOf,
+  upsertBuilding,
+  upsertConstruction,
+  upsertFacility,
+} from '@city-link/sim';
+import {
+  encodeSurfaceByte,
+  MINERAL_NONE,
+  packNavigableBits,
+  type TerrainData,
+  WATER_NONE,
+} from '@city-link/terrain/codec';
+import { describe, expect, it } from 'vitest';
+import {
+  collectChunksForTiles,
+  COMPLETION_FLASH_DURATION_MS,
+  createCitySimSession,
+  toSimTerrainView,
+} from './city-sim-bridge';
+import { createCityGameStore } from './store';
+
+function makeFlatTerrain(forestTiles: number[] = []): TerrainData {
+  const size = SIM_MAP_SIZE;
+  const heights = new Uint8Array((size + 1) * (size + 1));
+  const surface = new Uint8Array(size * size);
+  for (const t of forestTiles) {
+    surface[t] = encodeSurfaceByte(WATER_NONE, true, MINERAL_NONE);
+  }
+  return {
+    header: {
+      formatVersion: 1,
+      mapSize: size,
+      heightLevels: 5,
+      slopeRun: 1,
+      riverWidth: 5,
+      climate: 'temperate',
+      seed: 42,
+      salt: 0,
+      terrainScore: 900,
+      mineralArea: 0,
+      flags: { coastal: false, gateway: false, confluence: false, inland: true },
+      terrainVersion: 1,
+    },
+    heights,
+    surface,
+    navigableBits: packNavigableBits(new Uint8Array(size * size)),
+    edgeBuildableBits: new Uint8Array((size >> 3) * 4),
+  };
+}
+
+describe('city-sim-bridge 城市模拟桥接层与 CityGameStore', () => {
+  it('每帧按 4 ms 预算分片推进整点/全天任务，超预算步骤留待下一帧续跑', () => {
+    let perfClock = 0;
+    const session = createCitySimSession({
+      terrain: makeFlatTerrain(),
+      clockOriginMs: 0,
+      frameBudgetMs: 4,
+      perfNow: () => perfClock,
+    });
+
+    const ran: string[] = [];
+    session.registerHourlyStep('h1', () => {
+      ran.push('h1');
+      perfClock += 3;
+    });
+    session.registerHourlyStep('h2', () => {
+      ran.push('h2');
+      perfClock += 3;
+    });
+    session.registerHourlyStep('h3', () => {
+      ran.push('h3');
+      perfClock += 1;
+    });
+    session.registerDailyStep(1, 'd1', () => {
+      ran.push('d1');
+    });
+
+    // 推进 60 秒跨过第 1 游戏小时：h1 (0->3) 与 h2 (3->6 >= 4) 执行后预算耗尽，h3 与 d1 延后到下一帧。
+    const step1 = session.stepFrame(60_000);
+    expect(step1.tick.budgetExhausted).toBe(true);
+    expect(step1.tick.hourlyStepsRun).toBe(2);
+    expect(step1.tick.pendingHourlySteps).toBe(1);
+    expect(step1.tick.pendingDailySteps).toBe(1);
+    expect(ran).toEqual(['h1', 'h2']);
+
+    // 下一帧续跑剩余整点与全天步骤。
+    perfClock = 100;
+    const step2 = session.stepFrame(60_016);
+    expect(step2.tick.budgetExhausted).toBe(false);
+    expect(step2.tick.pendingHourlySteps).toBe(0);
+    expect(step2.tick.pendingDailySteps).toBe(0);
+    expect(ran).toEqual(['h1', 'h2', 'h3', 'd1']);
+    expect(session.getGameClock(60_000)).toMatchObject({
+      year: 1,
+      month: 1,
+      day: 1,
+      hour: 1,
+      minute: 0,
+    });
+  });
+
+  it('工程完工产出事件、400 ms 完工闪光及脏分块，拆除到期与搬空到期正确标脏移除前分块', () => {
+    const terrain = makeFlatTerrain();
+    const session = createCitySimSession({
+      terrain,
+      money: 5_000_000,
+      level: 3,
+      clockOriginMs: 1_000,
+    });
+    const state = session.getState();
+
+    // 1. 建造一条跨两个 16×16 分块（x=14..18, y=10）的两车道（工期 5s）。
+    const plan = previewRoadPlan(state, toSimTerrainView(terrain), {
+      grade: 'two_lane',
+      waypoints: [
+        { x: 14, y: 10 },
+        { x: 18, y: 10 },
+      ],
+    });
+    const commit = commitRoadPlan(state, toSimTerrainView(terrain), plan, 1_000);
+    expect(commit.ok).toBe(true);
+    if (!commit.ok) return;
+
+    // 未到完工时刻：仍在建，无完工闪光。
+    const mid = session.stepFrame(3_000, 10);
+    expect(mid.completedFlashes).toHaveLength(0);
+    expect(session.getRenderSnapshot(3_000).constructions).toHaveLength(1);
+
+    // 到达完工时刻 6_000：产出 construction_completed、400 ms 闪光与两个脏分块 (0,0) 和 (1,0)。
+    const done = session.stepFrame(6_000, 20);
+    expect(done.events.some((e) => e.type === 'construction_completed')).toBe(true);
+    expect(done.completedFlashes).toHaveLength(1);
+    expect(done.hasActiveFlashes).toBe(true);
+    expect(done.dirtyChunks.map((c) => `${String(c.cx)},${String(c.cy)}`)).toEqual(['0,0', '1,0']);
+
+    // 闪光在 200 ms 后强度约 0.5，在 400 ms 后自动过期清除。
+    const midFlash = session.getRenderSnapshot(6_200).completionFlashes;
+    expect(midFlash).toHaveLength(1);
+    expect(midFlash[0]?.intensity).toBeCloseTo(0.5, 2);
+
+    const afterFlash = session.stepFrame(6_000 + COMPLETION_FLASH_DURATION_MS, 30);
+    expect(afterFlash.hasActiveFlashes).toBe(false);
+    expect(session.getRenderSnapshot(6_400).completionFlashes).toHaveLength(0);
+
+    // 2. 拆除该路段并推进超过 10 秒：对象被移除，但 dirtyChunks 仍包含移除前占用的两个分块。
+    session.consumeDirtyChunks();
+    const roadId = commit.createdRoadIds[0] ?? 0;
+    const demPrev = previewDemolish(state, { roadSegmentIds: [roadId] });
+    const demRes = commitDemolish(state, demPrev, 10_000);
+    expect(demRes.ok).toBe(true);
+
+    const finalized = session.stepFrame(20_100, 40);
+    expect(finalized.events.some((e) => e.type === 'demolition_finalized')).toBe(true);
+    expect(finalized.dirtyChunks.map((c) => `${String(c.cx)},${String(c.cy)}`)).toEqual([
+      '0,0',
+      '1,0',
+    ]);
+    expect(session.getRenderSnapshot(20_100).roads).toHaveLength(0);
+
+    // 3. 搬空楼到期移除也正确收集脏分块。
+    upsertBuilding(state, {
+      id: 900,
+      type: 'residential',
+      anchorX: 33,
+      anchorY: 33,
+      width: 2,
+      depth: 2,
+      doorRoadId: 0,
+      category: 'res',
+      variant: 1,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [10, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'vacating',
+      statusSince: 20_000,
+    });
+    const vacStep = session.stepFrame(140_500, 50);
+    expect(vacStep.events.some((e) => e.type === 'vacating_removed')).toBe(true);
+    expect(vacStep.dirtyChunks.map((c) => `${String(c.cx)},${String(c.cy)}`)).toEqual(['2,2']);
+  });
+
+  it('支持 CTSV v1 与 v2 存档加载、导出与路网图/已清森林/路口覆写往返一致', () => {
+    const forestTile = tileIndexOf(20, 20, SIM_MAP_SIZE);
+    const terrain = makeFlatTerrain([forestTile]);
+    expect(terrain.surface[forestTile]).toBe(TERRAIN_SURFACE.FOREST);
+
+    // CTSV v1 存档加载兼容。
+    const v1Save = createInitialCitySave({ money: 2_000_000, saveSeq: 3 });
+    v1Save.header.schemaVersion = 1;
+    const session = createCitySimSession({ terrain, initialSave: v1Save, level: 4 });
+    expect(session.getState().money).toBe(2_000_000);
+    expect(session.getState().saveSeq).toBe(3);
+
+    // 写入两条十字路口道路、路口覆写、已清森林、在建工地与设施，导出 CTSV v2 编码后再读回。
+    const state = session.getState();
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [
+        tileIndexOf(10, 12, SIM_MAP_SIZE),
+        tileIndexOf(11, 12, SIM_MAP_SIZE),
+        tileIndexOf(12, 12, SIM_MAP_SIZE),
+        tileIndexOf(13, 12, SIM_MAP_SIZE),
+      ],
+    });
+    addRoadSegment(state, {
+      grade: 'four_lane',
+      elevated: false,
+      tiles: [
+        tileIndexOf(12, 10, SIM_MAP_SIZE),
+        tileIndexOf(12, 11, SIM_MAP_SIZE),
+        tileIndexOf(12, 12, SIM_MAP_SIZE),
+        tileIndexOf(12, 13, SIM_MAP_SIZE),
+      ],
+    });
+    const crossTile = tileIndexOf(12, 12, SIM_MAP_SIZE);
+    setIntersectionOverride(state, crossTile, 'roundabout');
+    setForestCleared(state, forestTile, true);
+    upsertFacility(state, {
+      id: 500,
+      kind: 'transport_facility',
+      subtype: 'ramp',
+      level: 1,
+      anchorX: 30,
+      anchorY: 30,
+      width: 2,
+      depth: 2,
+      status: 'constructing',
+      startedAt: 1_000,
+      finishAt: 31_000,
+    });
+    upsertConstruction(state, {
+      id: 501,
+      objectId: 500,
+      kind: 'build',
+      fromLevel: 0,
+      toLevel: 1,
+      paid: 60_000,
+      startedAt: 1_000,
+      finishAt: 31_000,
+      undoUntil: 11_000,
+    });
+    rebuildRoadGridAndGraph(state);
+
+    const exported = session.exportSave(9);
+    expect(exported.header.schemaVersion).toBe(2);
+    expect(exported.header.saveSeq).toBe(9);
+    const encoded = encodeCitySave(exported);
+    const decoded = decodeCitySave(encoded.bytes);
+
+    const session2 = createCitySimSession({ terrain, initialSave: decoded, level: 4 });
+    const snap2 = session2.getRenderSnapshot(10_000);
+    expect(snap2.roads).toHaveLength(2);
+    expect(snap2.intersections.find((i) => i.tileIndex === crossTile)?.kind).toBe('roundabout');
+    expect(snap2.clearedForestTiles).toBe(1);
+    expect(snap2.facilities).toHaveLength(1);
+    expect(snap2.facilities[0]?.construction?.constructionId).toBe(501);
+    expect(collectChunksForTiles([crossTile, forestTile]).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('CityGameStore 聚合模拟与建造只读快照，支持状态订阅与释放', () => {
+    const terrain = makeFlatTerrain();
+    let now = 5_000;
+    const gameStore = createCityGameStore({
+      terrain,
+      money: 3_500_000,
+      level: 1,
+      nowMs: () => now,
+    });
+
+    const snapshots: number[] = [];
+    const unsub = gameStore.subscribe((snap) => {
+      snapshots.push(snap.money);
+    });
+
+    expect(gameStore.getSnapshot().hasNewBuildCards).toBe(true);
+    gameStore.buildController.selectTool('two_lane');
+    gameStore.buildController.beginStroke(10, 10);
+    gameStore.buildController.updateStroke(14, 10);
+    gameStore.buildController.endStroke();
+    const res = gameStore.buildController.confirmPreview(now);
+    expect(res.ok).toBe(true);
+
+    expect(gameStore.getSnapshot().money).toBe(3_500_000 - 5 * 4_000);
+    expect(gameStore.getSnapshot().activeUndoRemainingMs).toBe(10_000);
+    expect(snapshots.length).toBeGreaterThan(0);
+
+    now += 2_000;
+    gameStore.stepFrame(now);
+    expect(gameStore.getSnapshot().activeUndoRemainingMs).toBe(8_000);
+
+    unsub();
+    gameStore.dispose();
+  });
+});

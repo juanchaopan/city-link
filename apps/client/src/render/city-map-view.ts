@@ -1,18 +1,40 @@
 import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Rectangle } from 'pixi.js';
+import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import type { NeighborMapEntry } from '../game/neighbor-loader';
 import type { Viewport, WheelZoomEvent } from '../platform/types';
-import { ChunkAtlasMap } from './chunk-atlas';
+import { ChunkAtlasMap, computeVisibleChunks } from './chunk-atlas';
 import {
   isViewportNearBorder,
   MapCamera,
   type MapCameraState,
   type MapRenderMode,
   type ScreenPoint,
+  type TilePoint,
   type ZoomTier,
 } from './map-camera';
-import { attachMapGestures, type MapPanStartEvent, type MapTapEvent } from './map-gesture';
+import {
+  attachMapGestures,
+  type MapEdgeAutoPanEvent,
+  type MapPanStartEvent,
+  type MapStrokeEvent,
+  type MapTapEvent,
+} from './map-gesture';
 import { NeighborGrayMap } from './neighbor-gray-map';
+import {
+  buildBakedRoadColorLookup,
+  ELEVATED_VISUAL_OFFSET_Y,
+  type PreviewHandleScreenMarker,
+  type PreviewIntersectionScreenMarker,
+  RoadLayer,
+  type RoadLayerPreviewInput,
+  type RoadLayerStats,
+  tileCenterToWorld,
+  worldToTileWithElevation,
+} from './road-layer';
+
+/** 画路拖入边缘 16 px 区域时的缓慢自动平移速度（逻辑像素/秒）。 */
+const EDGE_AUTO_PAN_SPEED_PX_PER_SEC = 180;
 
 export interface CityMapRenderStats {
   readonly renderMode: MapRenderMode;
@@ -21,6 +43,7 @@ export interface CityMapRenderStats {
   readonly atlasHeight: number;
   readonly zoom: number;
   readonly zoomTier: ZoomTier;
+  readonly roadLayer: RoadLayerStats;
 }
 
 export interface CityMapViewOptions {
@@ -28,10 +51,17 @@ export interface CityMapViewOptions {
   readonly viewport: Pick<Viewport, 'width' | 'height'>;
   readonly isOverlayOpen?: () => boolean;
   readonly isInteractionDisabled?: () => boolean;
+  readonly isBuildStrokeMode?: () => boolean;
   readonly onDismissOverlay?: () => void;
   readonly onTapMap?: (event: MapTapEvent) => void;
   readonly onPanStart?: (event: MapPanStartEvent) => void;
   readonly onPanEnd?: () => void;
+  readonly shouldAcceptStroke?: (event: MapStrokeEvent) => boolean;
+  readonly onStrokeStart?: (event: MapStrokeEvent) => void;
+  readonly onStrokeMove?: (event: MapStrokeEvent) => void;
+  readonly onStrokeEnd?: (event: MapStrokeEvent) => void;
+  readonly onStrokeCancel?: () => void;
+  readonly onEdgeAutoPan?: (event: MapEdgeAutoPanEvent) => void;
   readonly onTapNeighbor?: (entry: NeighborMapEntry, anchorScreenPos: ScreenPoint) => void;
   readonly onNearBorder?: () => void;
   readonly onCameraChange?: (state: MapCameraState) => void;
@@ -45,6 +75,25 @@ export interface CityMapView {
   update(deltaMs: number): void;
   resize(width: number, height: number): void;
   setNeighbors(entries: readonly NeighborMapEntry[]): void;
+  setSimSnapshot(
+    snapshot: ReadonlyRoadRenderSnapshot | null,
+    dirtyChunks?: readonly { cx: number; cy: number }[],
+  ): void;
+  setBuildPreview(preview: RoadLayerPreviewInput | null): void;
+  screenToTile(screenX: number, screenY: number): TilePoint;
+  tileToScreen(tileX: number, tileY: number, elevated?: boolean): ScreenPoint;
+  getPreviewHandleScreenMarkers(): PreviewHandleScreenMarker[];
+  hitTestPreviewHandle(
+    screenX: number,
+    screenY: number,
+    hitRadiusPx?: number,
+  ): PreviewHandleScreenMarker | null;
+  getPreviewIntersectionScreenMarkers(): PreviewIntersectionScreenMarker[];
+  hitTestPreviewIntersection(
+    screenX: number,
+    screenY: number,
+    hitRadiusPx?: number,
+  ): PreviewIntersectionScreenMarker | null;
   markChunkDirty(cx: number, cy: number): void;
   cancelPointer(pointerId: number | null): void;
   flyToOverview(): void;
@@ -57,22 +106,27 @@ class CityMapViewController implements CityMapView {
   readonly view = new Container();
   readonly camera: MapCamera;
   private readonly options: CityMapViewOptions;
+  private readonly terrain: TerrainData;
   private readonly chunkMap: ChunkAtlasMap;
+  private readonly roadLayer: RoadLayer;
   private readonly neighborMap: NeighborGrayMap;
   private readonly hitLayer = new Container();
   private readonly worldContainer = new Container();
   private readonly pointerCancelListeners = new Set<(pointerId: number | null) => void>();
   private readonly detachGestures: () => void;
+  private edgePanDir: { dirX: -1 | 0 | 1; dirY: -1 | 0 | 1 } = { dirX: 0, dirY: 0 };
   private destroyed = false;
   private wasNearBorder = false;
   private frameDirty = false;
 
   constructor(options: CityMapViewOptions) {
     this.options = options;
+    this.terrain = options.terrain;
     this.view.label = 'city-map-view';
 
     this.camera = new MapCamera(options.viewport);
     this.chunkMap = new ChunkAtlasMap(options.terrain);
+    this.roadLayer = new RoadLayer(options.terrain);
     this.neighborMap = new NeighborGrayMap({
       ...(options.onTapNeighbor ? { onTapNeighbor: options.onTapNeighbor } : {}),
       ...(options.isOverlayOpen ? { isOverlayOpen: options.isOverlayOpen } : {}),
@@ -92,7 +146,11 @@ class CityMapViewController implements CityMapView {
 
     this.worldContainer.label = 'city-map-world';
     this.worldContainer.eventMode = 'none';
-    this.worldContainer.addChild(this.neighborMap.worldLayer, this.chunkMap.view);
+    this.worldContainer.addChild(
+      this.neighborMap.worldLayer,
+      this.chunkMap.view,
+      this.roadLayer.view,
+    );
 
     this.neighborMap.badgeLayer.label = 'city-map-neighbor-badges';
     this.view.addChild(this.hitLayer, this.worldContainer, this.neighborMap.badgeLayer);
@@ -110,15 +168,24 @@ class CityMapViewController implements CityMapView {
   private bindGestures(options: CityMapViewOptions): () => void {
     return attachMapGestures(this.view, this.camera, {
       viewport: () => this.camera.getViewport(),
-      ...(options.isOverlayOpen ? { isOverlayOpen: options.isOverlayOpen } : {}),
-      ...(options.isInteractionDisabled
-        ? { isInteractionDisabled: options.isInteractionDisabled }
-        : {}),
-      ...(options.onDismissOverlay ? { onDismissOverlay: options.onDismissOverlay } : {}),
-      ...(options.onTapMap ? { onTap: options.onTapMap } : {}),
-      ...(options.onPanStart ? { onPanStart: options.onPanStart } : {}),
-      ...(options.onPanEnd ? { onPanEnd: options.onPanEnd } : {}),
-      ...(options.subscribeWheelZoom ? { subscribeWheelZoom: options.subscribeWheelZoom } : {}),
+      resolveTile: (wx, wy) => worldToTileWithElevation(this.terrain, wx, wy),
+      isOverlayOpen: options.isOverlayOpen,
+      isInteractionDisabled: options.isInteractionDisabled,
+      isBuildStrokeMode: options.isBuildStrokeMode,
+      onDismissOverlay: options.onDismissOverlay,
+      onTap: options.onTapMap,
+      onPanStart: options.onPanStart,
+      onPanEnd: options.onPanEnd,
+      shouldAcceptStroke: options.shouldAcceptStroke,
+      onStrokeStart: options.onStrokeStart,
+      onStrokeMove: options.onStrokeMove,
+      onStrokeEnd: options.onStrokeEnd,
+      onStrokeCancel: options.onStrokeCancel,
+      onEdgeAutoPan: (event) => {
+        this.edgePanDir = { dirX: event.dirX, dirY: event.dirY };
+        options.onEdgeAutoPan?.(event);
+      },
+      subscribeWheelZoom: options.subscribeWheelZoom,
       subscribePointerCancel: (listener) => {
         this.pointerCancelListeners.add(listener);
         return () => {
@@ -145,6 +212,7 @@ class CityMapViewController implements CityMapView {
 
     const bounds = this.camera.getViewportWorldBounds();
     this.chunkMap.update(bounds, state.renderMode);
+    this.roadLayer.update(computeVisibleChunks(bounds, 1), state.renderMode);
     this.neighborMap.updateScreenLayout(this.camera);
 
     const nearBorder = isViewportNearBorder(bounds);
@@ -156,9 +224,18 @@ class CityMapViewController implements CityMapView {
     }
   }
 
+  private applyEdgeAutoPan(deltaMs: number): boolean {
+    if (this.edgePanDir.dirX === 0 && this.edgePanDir.dirY === 0) return false;
+    const stepPx = (Math.max(0, deltaMs) / 1_000) * EDGE_AUTO_PAN_SPEED_PX_PER_SEC;
+    this.camera.panByScreenDelta(-this.edgePanDir.dirX * stepPx, -this.edgePanDir.dirY * stepPx);
+    return true;
+  }
+
   update(deltaMs: number): void {
     if (this.destroyed) return;
-    const moved = this.camera.step(deltaMs);
+    const edgeMoved = this.applyEdgeAutoPan(deltaMs);
+    const animMoved = this.camera.step(deltaMs);
+    const moved = edgeMoved || animMoved;
     if (moved || this.frameDirty) {
       this.frameDirty = false;
       this.syncFrame();
@@ -183,9 +260,74 @@ class CityMapViewController implements CityMapView {
     this.neighborMap.updateScreenLayout(this.camera);
   }
 
+  setSimSnapshot(
+    snapshot: ReadonlyRoadRenderSnapshot | null,
+    dirtyChunks?: readonly { cx: number; cy: number }[],
+  ): void {
+    if (this.destroyed) return;
+    this.chunkMap.setOverlay(
+      snapshot
+        ? {
+            clearedForestBits: snapshot.clearedForestBits,
+            getBakedRoadColor: buildBakedRoadColorLookup(snapshot),
+          }
+        : null,
+    );
+    this.roadLayer.setSnapshot(snapshot, dirtyChunks);
+    if (dirtyChunks) {
+      for (const chunk of dirtyChunks) {
+        this.chunkMap.markChunkDirty(chunk.cx, chunk.cy);
+      }
+    }
+    if (this.camera.getState().renderMode === 'detailed') {
+      this.frameDirty = true;
+    }
+  }
+
+  setBuildPreview(preview: RoadLayerPreviewInput | null): void {
+    if (this.destroyed) return;
+    this.roadLayer.setPreview(preview);
+  }
+
+  screenToTile(screenX: number, screenY: number): TilePoint {
+    const world = this.camera.screenToWorld(screenX, screenY);
+    return worldToTileWithElevation(this.terrain, world.x, world.y);
+  }
+
+  tileToScreen(tileX: number, tileY: number, elevated = false): ScreenPoint {
+    const lift = elevated ? ELEVATED_VISUAL_OFFSET_Y : 0;
+    const world = tileCenterToWorld(this.terrain, tileX, tileY, lift);
+    return this.camera.worldToScreen(world.x, world.y);
+  }
+
+  getPreviewHandleScreenMarkers(): PreviewHandleScreenMarker[] {
+    return this.roadLayer.getPreviewHandleScreenMarkers(this.camera);
+  }
+
+  hitTestPreviewHandle(
+    screenX: number,
+    screenY: number,
+    hitRadiusPx?: number,
+  ): PreviewHandleScreenMarker | null {
+    return this.roadLayer.hitTestPreviewHandle(screenX, screenY, this.camera, hitRadiusPx);
+  }
+
+  getPreviewIntersectionScreenMarkers(): PreviewIntersectionScreenMarker[] {
+    return this.roadLayer.getPreviewIntersectionScreenMarkers(this.camera);
+  }
+
+  hitTestPreviewIntersection(
+    screenX: number,
+    screenY: number,
+    hitRadiusPx?: number,
+  ): PreviewIntersectionScreenMarker | null {
+    return this.roadLayer.hitTestPreviewIntersection(screenX, screenY, this.camera, hitRadiusPx);
+  }
+
   markChunkDirty(cx: number, cy: number): void {
     if (this.destroyed) return;
     this.chunkMap.markChunkDirty(cx, cy);
+    this.roadLayer.markChunkDirty(cx, cy);
     if (this.camera.getState().renderMode === 'detailed') {
       this.frameDirty = true;
     }
@@ -193,6 +335,7 @@ class CityMapViewController implements CityMapView {
 
   cancelPointer(pointerId: number | null): void {
     if (this.destroyed) return;
+    this.edgePanDir = { dirX: 0, dirY: 0 };
     this.emitGesturePointerCancel(pointerId);
     this.neighborMap.cancelPointer(pointerId);
   }
@@ -219,15 +362,18 @@ class CityMapViewController implements CityMapView {
       atlasHeight: atlas.atlasHeight,
       zoom: cam.zoom,
       zoomTier: cam.zoomTier,
+      roadLayer: this.roadLayer.getStats(),
     };
   }
 
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.edgePanDir = { dirX: 0, dirY: 0 };
     this.detachGestures();
     this.pointerCancelListeners.clear();
     this.chunkMap.destroy();
+    this.roadLayer.destroy();
     this.neighborMap.destroy();
     this.view.destroy({ children: true });
   }
@@ -235,7 +381,7 @@ class CityMapViewController implements CityMapView {
 
 /**
  * 主城 2.5D 交互地图容器：组装无旋转镜头、16×16 分块与 2048×2048 预画图集、
- * 邻居 4 倍降采样灰色画面（G4）及统一触控/鼠标手势控制器。
+ * 道路/工地/交互虚影层、邻居 4 倍降采样灰色画面（G4）及统一触控/鼠标手势控制器。
  */
 export function createCityMapView(options: CityMapViewOptions): CityMapView {
   return new CityMapViewController(options);
