@@ -1,4 +1,5 @@
 import { createMemoryServer } from '@city-link/server/memory';
+import { runSimGoldenSuite, type SimGoldenSuiteResult } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Graphics } from 'pixi.js';
 import { createStore } from '../game/store';
@@ -17,6 +18,11 @@ import type { StartFlowUiActions, UiLayoutMetrics } from '../ui/screens/types';
 import { createText } from '../ui/text';
 import { tokens } from '../ui/tokens';
 import {
+  BUILD_GALLERY_SCREENS,
+  type BuildGalleryScreenId,
+  buildRoadGalleryShowcase,
+} from './build-showcase';
+import {
   buildGalleryState,
   buildSampleRegionMini,
   GALLERY_FIXED_TIME,
@@ -24,7 +30,19 @@ import {
 } from './fixtures';
 import { buildS1EmptyStatesShowcase, buildS4AsyncStatesShowcase } from './showcase-views';
 
-const VALID_SCREENS = new Set<GalleryScreenId>([
+declare global {
+  interface Window {
+    __runSimGoldenSuite?: () => SimGoldenSuiteResult;
+  }
+}
+
+window.__runSimGoldenSuite = () => runSimGoldenSuite();
+
+type AnyGalleryScreenId = GalleryScreenId | BuildGalleryScreenId;
+
+const BUILD_SCREEN_SET = new Set<string>(BUILD_GALLERY_SCREENS);
+
+const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   'L1',
   'L1-offline',
   'L2',
@@ -42,6 +60,7 @@ const VALID_SCREENS = new Set<GalleryScreenId>([
   'n2-required',
   'n3-maintenance',
   'city-sync-pending',
+  ...BUILD_GALLERY_SCREENS,
 ]);
 
 const SWATCH_COLORS: readonly number[] = [
@@ -79,10 +98,10 @@ const NOOP_ACTIONS: StartFlowUiActions = {
   now: () => GALLERY_FIXED_TIME,
 };
 
-function parseScreenParam(): GalleryScreenId | null {
+function parseScreenParam(): AnyGalleryScreenId | null {
   const param = new URLSearchParams(window.location.search).get('screen');
   if (!param) return null;
-  return VALID_SCREENS.has(param as GalleryScreenId) ? (param as GalleryScreenId) : null;
+  return VALID_SCREENS.has(param as AnyGalleryScreenId) ? (param as AnyGalleryScreenId) : null;
 }
 
 async function loadShowcaseTerrain(
@@ -203,12 +222,22 @@ if (screenParam === 'S1') {
   app.stage.addChild(buildS4AsyncStatesShowcase(metrics));
 } else {
   const terrain = await loadShowcaseTerrain();
-  if (screenParam) {
+  if (screenParam && BUILD_SCREEN_SET.has(screenParam)) {
+    app.stage.addChild(
+      buildRoadGalleryShowcase(screenParam as BuildGalleryScreenId, metrics, terrain),
+    );
+  } else if (screenParam) {
     const neighborTerrain =
       screenParam === 'G4'
         ? await loadShowcaseTerrain('memory://terrain/c1/v1/c_1_1_2.bin.gz')
         : undefined;
-    const store = createStore(buildGalleryState(screenParam, terrain, neighborTerrain));
+    const store = createStore(
+      buildGalleryState(
+        screenParam as Exclude<GalleryScreenId, 'S1' | 'S4'>,
+        terrain,
+        neighborTerrain,
+      ),
+    );
     const root = createRootView(metrics, store, NOOP_ACTIONS);
     app.stage.addChild(root.view);
   } else {

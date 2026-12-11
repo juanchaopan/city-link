@@ -1,4 +1,6 @@
 import type { Container } from 'pixi.js';
+import type { BuildController, BuildSyncSink } from '../../game/build-controller';
+import type { CitySimSession } from '../../game/city-sim-bridge';
 import type { PrivacyDocumentKind } from '../../game/start-flow';
 
 /** 滚轮缩放输入结构（与 platform/types 的 WheelZoomEvent 结构兼容，避免 ui 反向依赖 platform）。 */
@@ -41,6 +43,11 @@ export interface StartFlowUiActions {
   readonly onDismissUpdate: () => void;
   readonly onRestartUpdate: () => void;
   readonly onRequestNeighbors?: () => void;
+  readonly getBuildSyncSink?: () => BuildSyncSink | undefined;
+  readonly onSpeedUpRequest?: (constructionId: number) => void;
+  readonly simSession?: CitySimSession;
+  readonly buildController?: BuildController;
+  readonly frozenSim?: boolean;
   readonly now?: () => number;
 }
 

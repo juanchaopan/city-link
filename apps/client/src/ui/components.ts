@@ -6,7 +6,7 @@ import { tokens } from './tokens';
 
 const { color, fontSize, radius, size, space } = tokens;
 
-export type ButtonVariant = 'green' | 'cyan' | 'gray' | 'gold' | 'navy';
+export type ButtonVariant = 'green' | 'cyan' | 'gray' | 'gold' | 'navy' | 'danger';
 
 interface ButtonPalette {
   readonly fill: number;
@@ -51,6 +51,13 @@ const BUTTON_PALETTES: Record<ButtonVariant, ButtonPalette> = {
     shadow: color.navyDark,
     border: color.gold,
     text: color.goldLight,
+  },
+  danger: {
+    fill: color.danger,
+    highlight: color.dangerLight,
+    shadow: color.dangerDark,
+    border: color.dangerBorder,
+    text: color.textPrimary,
   },
 };
 

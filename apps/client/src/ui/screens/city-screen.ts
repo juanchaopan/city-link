@@ -13,6 +13,7 @@ import {
 import { createOverlayStack, type Point2D } from '../overlay';
 import { createText } from '../text';
 import { tokens } from '../tokens';
+import { type CityBuildHostHandle, createCityBuildHost } from './city-build-host';
 import {
   buildCityHudStructureKey,
   type CityHudCallbacks,
@@ -47,6 +48,7 @@ const CLOCK_REFRESH_INTERVAL_MS = 1_000;
 const INITIAL_BUBBLE_EDGE_PAD = 16;
 
 export interface CityScreenView extends ScreenView {
+  readonly buildHost?: CityBuildHostHandle | null;
   updateHud(next: CityScreenState): void;
   tickFrame(deltaMs: number): void;
   handleWheelZoom(event: WheelZoomInput): void;
@@ -71,6 +73,8 @@ interface CityScreenRuntime {
   clock: GameClockSnapshot;
   hud: CityHudHandle;
   mapView: CityMapView | null;
+  buildHost: CityBuildHostHandle | null;
+  trayFocusActive: boolean;
   clockAccumMs: number;
 }
 
@@ -78,7 +82,14 @@ function createHudActionHandlers(
   rt: CityScreenRuntime,
   overlayStack: ReturnType<typeof createOverlayStack>,
 ): CityHudCallbacks {
+  const closeBuildOverlays = () => {
+    rt.buildHost?.closeTray();
+    if (rt.buildHost?.hasBlockingOverlay()) {
+      rt.buildHost.dismissOverlay();
+    }
+  };
   const toggleMiniCard = (id: CityMiniCardKind, anchor?: Point2D) => {
+    closeBuildOverlays();
     overlayStack.togglePrimary({ kind: 'mini-card', id, meta: anchor ? { anchor } : undefined });
   };
 
@@ -87,6 +98,7 @@ function createHudActionHandlers(
       toggleMiniCard('level', anchor);
     },
     onPressTime: (anchor) => {
+      closeBuildOverlays();
       overlayStack.togglePrimary({ kind: 'bubble', id: 'game-date', meta: { anchor } });
     },
     onPressMoney: (anchor) => {
@@ -99,18 +111,26 @@ function createHudActionHandlers(
       toggleMiniCard('satisfaction', anchor);
     },
     onPressMail: () => {
+      closeBuildOverlays();
       overlayStack.pushFullScreen({ id: 'mail', title: '站内信' });
     },
     onPressMyCities: () => {
+      closeBuildOverlays();
       overlayStack.pushFullScreen({ id: 'my-cities', title: '我的城市' });
     },
     onPressBuild: () => {
+      if (rt.buildHost) {
+        overlayStack.dismissPrimaryOverlay();
+        rt.buildHost.toggleTray();
+        return;
+      }
       toggleMiniCard('build');
     },
     onPressView: () => {
       toggleMiniCard('view');
     },
     onPressRegion: () => {
+      closeBuildOverlays();
       overlayStack.pushFullScreen({ id: 'region', title: rt.state.city.regionName });
     },
     onPressOverview: () => {
@@ -141,6 +161,27 @@ function mountTerrainFallback(
   );
 }
 
+function buildMapBuildGestureCallbacks(rt: CityScreenRuntime) {
+  return {
+    isBuildStrokeMode: () => Boolean(rt.buildHost?.isBuildStrokeMode()),
+    onTapMap: (event: Parameters<CityBuildHostHandle['handleMapTap']>[0]) => {
+      rt.buildHost?.handleMapTap(event);
+    },
+    onStrokeStart: (event: Parameters<CityBuildHostHandle['handleStrokeStart']>[0]) => {
+      rt.buildHost?.handleStrokeStart(event);
+    },
+    onStrokeMove: (event: Parameters<CityBuildHostHandle['handleStrokeMove']>[0]) => {
+      rt.buildHost?.handleStrokeMove(event);
+    },
+    onStrokeEnd: (event: Parameters<CityBuildHostHandle['handleStrokeEnd']>[0]) => {
+      rt.buildHost?.handleStrokeEnd(event);
+    },
+    onStrokeCancel: () => {
+      rt.buildHost?.handleStrokeCancel();
+    },
+  };
+}
+
 function mountMapOrFallback(params: {
   readonly metrics: UiLayoutMetrics;
   readonly rt: CityScreenRuntime;
@@ -167,12 +208,14 @@ function mountMapOrFallback(params: {
   const mapView = createCityMapView({
     terrain: state.terrain,
     viewport: { width: metrics.width, height: metrics.height },
-    isOverlayOpen: () => overlayStack.hasPrimary(),
+    isOverlayOpen: () => overlayStack.hasPrimary() || Boolean(rt.buildHost?.hasBlockingOverlay()),
     isInteractionDisabled: () =>
       overlayStack.hasFullScreen() || resolveUpdateOverlayMode(rt.state) !== 'none',
     onDismissOverlay: () => {
+      if (rt.buildHost?.dismissOverlay()) return;
       overlayStack.dismissPrimaryOverlay();
     },
+    ...buildMapBuildGestureCallbacks(rt),
     onNearBorder: () => {
       actions.onRequestNeighbors?.();
     },
@@ -220,6 +263,7 @@ function stepCityScreenFrame(
   },
 ): void {
   rt.mapView?.update(deltaMs);
+  rt.buildHost?.tickFrame(deltaMs);
   deps.overlayHost.step(deltaMs);
   rt.clockAccumMs += Math.max(0, deltaMs);
   if (rt.clockAccumMs >= CLOCK_REFRESH_INTERVAL_MS) {
@@ -237,11 +281,15 @@ function applyHudUpdate(
     hudLayer: Container;
     hudCallbacks: CityHudCallbacks;
     nowFn?: () => number;
+    fromExternal?: boolean;
   },
 ): void {
   const prevNeighbors = rt.state.neighbors;
   rt.state = next;
   rt.clock = computeCurrentClock(next, deps.nowFn);
+  if (deps.fromExternal) {
+    rt.buildHost?.onExternalStateUpdate(next);
+  }
   if (resolveUpdateOverlayMode(next) !== 'none') {
     rt.mapView?.cancelPointer(null);
   }
@@ -257,6 +305,7 @@ function applyHudUpdate(
     child.destroy({ children: true });
   }
   rt.hud = createCityHud(deps.metrics, next, rt.clock, deps.hudCallbacks);
+  rt.hud.setTrayFocusMode(rt.trayFocusActive);
   deps.hudLayer.addChild(rt.hud.view);
 }
 
@@ -290,12 +339,16 @@ function createCityScreenHandle(params: {
 }): CityScreenView {
   return {
     view: params.view,
+    get buildHost() {
+      return params.rt.buildHost;
+    },
     updateHud: (next) => {
       applyHudUpdate(params.rt, next, {
         metrics: params.metrics,
         hudLayer: params.hudLayer,
         hudCallbacks: params.hudCallbacks,
         nowFn: params.nowFn,
+        fromExternal: true,
       });
     },
     tickFrame: (deltaMs) => {
@@ -313,6 +366,8 @@ function createCityScreenHandle(params: {
     destroy: () => {
       params.unsubscribeOverlay();
       params.wheelListeners.clear();
+      params.rt.buildHost?.destroy();
+      params.rt.buildHost = null;
       params.overlayHost.destroy();
       params.rt.mapView?.destroy();
       params.rt.mapView = null;
@@ -362,40 +417,100 @@ function createInitialRuntime(
     clock: computeCurrentClock(initialState, nowFn),
     hud: null as unknown as CityHudHandle,
     mapView: null,
+    buildHost: null,
+    trayFocusActive: false,
     clockAccumMs: 0,
   };
 }
 
-/** 创建主界面（B1/B1a/G4）：整合 2.5D 分块地图、顶/底栏 HUD、三类浮层与多层返回栈。 */
+type CityScreenActions = Pick<
+  StartFlowUiActions,
+  | 'onRetryTerrain'
+  | 'onRequestNeighbors'
+  | 'getBuildSyncSink'
+  | 'onSpeedUpRequest'
+  | 'simSession'
+  | 'buildController'
+  | 'frozenSim'
+  | 'now'
+>;
+
+function mountCityBuildHostIfTerrainReady(params: {
+  readonly metrics: UiLayoutMetrics;
+  readonly rt: CityScreenRuntime;
+  readonly hudLayer: Container;
+  readonly hudCallbacks: CityHudCallbacks;
+  readonly overlayStack: ReturnType<typeof createOverlayStack>;
+  readonly actions: CityScreenActions;
+}): CityBuildHostHandle | null {
+  const { metrics, rt, hudLayer, hudCallbacks, overlayStack, actions } = params;
+  if (!rt.state.terrain) return null;
+
+  return createCityBuildHost({
+    metrics,
+    initialState: rt.state,
+    terrain: rt.state.terrain,
+    simSession: actions.simSession,
+    buildController: actions.buildController,
+    syncSink: actions.getBuildSyncSink?.(),
+    frozenSim: actions.frozenSim,
+    now: actions.now,
+    callbacks: {
+      onSpeedUpRequest: actions.onSpeedUpRequest,
+      onPressMoney: () => {
+        overlayStack.togglePrimary({ kind: 'mini-card', id: 'money' });
+      },
+      onModeOrStateChanged: ({ mode, moneyFen, hasNewBuildCards }) => {
+        rt.trayFocusActive = mode === 'tray';
+        hudLayer.visible = mode === 'idle' || mode === 'tray';
+        rt.hud.setTrayFocusMode(rt.trayFocusActive);
+        if (
+          moneyFen !== resolveDisplayMoney(rt.state) ||
+          hasNewBuildCards !== rt.state.hasNewBuildCards
+        ) {
+          applyHudUpdate(
+            rt,
+            { ...rt.state, money: moneyFen, displayMoney: moneyFen, hasNewBuildCards },
+            { metrics, hudLayer, hudCallbacks, nowFn: actions.now, fromExternal: false },
+          );
+        }
+      },
+    },
+  });
+}
+
+/** 创建主界面（B1/B1a/G4）：整合 2.5D 分块地图、顶/底栏 HUD、建造系统、三类浮层与多层返回栈。 */
 export function createCityScreen(
   metrics: UiLayoutMetrics,
   initialState: CityScreenState,
-  actions: Pick<StartFlowUiActions, 'onRetryTerrain' | 'onRequestNeighbors' | 'now'>,
+  actions: CityScreenActions,
 ): CityScreenView {
   const { view, backdrop, mapLayer, hudLayer } = createCityScreenLayers(metrics);
   const overlayStack = createOverlayStack();
   const overlayHost = createCityOverlayHost(metrics, overlayStack);
-  view.addChild(
-    backdrop,
-    mapLayer,
-    hudLayer,
-    overlayHost.primaryLayer,
-    overlayHost.fullScreenLayer,
-  );
-
   const wheelListeners = new Set<(event: WheelZoomInput) => void>();
   const rt = createInitialRuntime(initialState, actions.now);
-  const syncAnchor = () => {
-    syncNeighborAnchorForRuntime(rt, overlayStack, overlayHost);
-  };
   const hudCallbacks = createHudActionHandlers(rt, overlayStack);
+
   rt.hud = createCityHud(metrics, rt.state, rt.clock, hudCallbacks);
   hudLayer.addChild(rt.hud.view);
+  rt.buildHost = mountCityBuildHostIfTerrainReady({
+    metrics,
+    rt,
+    hudLayer,
+    hudCallbacks,
+    overlayStack,
+    actions,
+  });
+
+  view.addChild(backdrop, mapLayer, hudLayer);
+  if (rt.buildHost) {
+    view.addChild(rt.buildHost.trayAndModeLayer, rt.buildHost.bubbleLayer, rt.buildHost.undoLayer);
+  }
+  view.addChild(overlayHost.primaryLayer, overlayHost.fullScreenLayer);
 
   const unsubscribeOverlay = overlayStack.subscribe(() => {
-    if (overlayStack.hasFullScreen()) {
-      rt.mapView?.cancelPointer(null);
-    }
+    if (overlayStack.hasFullScreen()) rt.mapView?.cancelPointer(null);
     overlayHost.syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
   });
 
@@ -408,8 +523,12 @@ export function createCityScreen(
     overlayStack,
     wheelListeners,
     onTapNeighbor: bindNeighborTap(rt, metrics, overlayStack),
-    onCameraChange: syncAnchor,
+    onCameraChange: () => {
+      syncNeighborAnchorForRuntime(rt, overlayStack, overlayHost);
+      rt.buildHost?.onCameraChange();
+    },
   });
+  rt.buildHost?.bindMapView(rt.mapView);
 
   return createCityScreenHandle({
     view,
