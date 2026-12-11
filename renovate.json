@@ -1,0 +1,70 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "timezone": "Asia/Shanghai",
+  "schedule": ["* 0-6 * * 1"],
+  "prConcurrentLimit": 5,
+  "minimumReleaseAge": "3 days",
+  "semanticCommits": "enabled",
+  "semanticCommitType": "chore",
+  "semanticCommitScope": "deps",
+  "vulnerabilityAlerts": {
+    "enabled": true
+  },
+  "packageRules": [
+    {
+      "description": "生产运行依赖更新（含大版本与安全修复）使用 fix(deps) 前缀",
+      "matchDepTypes": ["dependencies"],
+      "semanticCommitType": "fix"
+    },
+    {
+      "description": "pnpm-workspace.yaml catalog 中的生产运行依赖 zod 使用 fix(deps) 前缀",
+      "matchFileNames": ["pnpm-workspace.yaml"],
+      "matchPackageNames": ["zod"],
+      "semanticCommitType": "fix"
+    },
+    {
+      "description": "开发与目录依赖的 minor/patch 更新合并为一组",
+      "matchManagers": ["npm"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "matchDepTypes": ["devDependencies", "pnpm.catalog.default", "catalog"],
+      "groupName": "minor-and-patch"
+    },
+    {
+      "description": "生产运行依赖的 minor/patch 更新合并为一组",
+      "matchManagers": ["npm"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "matchDepTypes": ["dependencies"],
+      "groupName": "minor-and-patch-prod"
+    },
+    {
+      "description": "pnpm-workspace.yaml catalog 中生产依赖 zod 的 minor/patch 更新归入 minor-and-patch-prod，覆盖 minor-and-patch 规则",
+      "matchManagers": ["npm"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "matchFileNames": ["pnpm-workspace.yaml"],
+      "matchPackageNames": ["zod"],
+      "groupName": "minor-and-patch-prod"
+    },
+    {
+      "description": "TypeScript 工具链合并升级，覆盖 minor-and-patch 规则",
+      "matchPackageNames": [
+        "typescript",
+        "typescript-eslint",
+        "/^@typescript-eslint\\//",
+        "dependency-cruiser"
+      ],
+      "groupName": "typescript-toolchain"
+    },
+    {
+      "description": "关联长期挂起 issue #63：暂拦截 TypeScript 7.x，待上游 typescript-eslint 支持 TS 7 并解除挂起后移除",
+      "matchPackageNames": ["typescript"],
+      "allowedVersions": "<7"
+    },
+    {
+      "description": "GitHub Actions 引用合并升级（仅匹配 action，不混入 uses-with 的 node-version）",
+      "matchManagers": ["github-actions"],
+      "matchDepTypes": ["action"],
+      "groupName": "actions"
+    }
+  ]
+}

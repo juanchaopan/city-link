@@ -31,7 +31,7 @@ const ISSUE_TYPE_TO_COMMIT = {
 const VALID_STEPS = ['kickoff', 'architect', 'design', 'scaffold', 'implement'];
 const MAX_HEADER_LENGTH = 100;
 const GENERIC_HEADER = new RegExp(`^(${TYPES.join('|')})(\\([^()\\s][^()]*\\))?!?: \\S`);
-const DEPS_HEADER = /^(fix|chore|build|ci)\(deps[^)]*\): \S/;
+const DEPS_HEADER = /^(fix|chore|build|ci)\(deps[^)]*\)!?: \S/;
 const STEP_LINE = new RegExp(`^Step: (${VALID_STEPS.join('|')})$`);
 const ISSUE_BRANCH = /^(feature|fix|refactor|maintenance)\/(\d+)-.+$/;
 const RELEASE_BRANCH = /^release\/(.+)$/;
@@ -125,7 +125,7 @@ function checkHeader(header, branchInfo, label) {
 
   if (branchInfo.kind === 'deps') {
     if (!DEPS_HEADER.test(header)) {
-      return `${label}必须符合依赖更新格式 "(fix|chore|build|ci)(deps...): <描述>"`;
+      return `${label}必须符合依赖更新格式 "(fix|chore|build|ci)(deps...)!?: <描述>"`;
     }
     return null;
   }

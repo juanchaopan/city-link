@@ -265,16 +265,18 @@ flowchart TB
 - **PR 前本地 AI 正确性审查级别**：`high`。每次开 PR 前依次执行简化审查、正确性审查（`high`）与安全审查（三代理对应方式见 `AGENTS.md`）。
 - **CI AI 审查员**：无（不使用云端 `claude-review` 或 `security-review` 工作流，避免 CI 密钥与外部额度依赖）。
 - **风险规则**：维护在 `.github/risk-rules.txt`，由 `.github/workflows/ai-review.yml` 中的 `risk` job（读取目标分支规则）判定 `risk:low` / `risk:medium` / `risk:high`：
-  - `[high]`：流程与检查配置（`.github/**`、`.githooks/**`、`.claude/**`、`Taskfile.yml`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`.jscpd.json`、`eslint.config.*`、`tsconfig.base.json`、`pnpm-workspace.yaml`、`scripts/**`）、视觉基准图（`**/*-snapshots/**`）、发布与构建配置（`apps/client/config/**`、`apps/client/vite/**`、`apps/client/vite.config.ts`、`apps/server/cloud/**`、`apps/server/scripts/**`）、微信适配（`apps/client/src/platform/wx/**`）、服务端核心业务与协议（`apps/server/src/handler/**`、`apps/server/src/adapters/cloudbase/**`、`apps/server/src/modules/{identity,trade,city}/**`、`libs/protocol/**`）、环境密钥文件（`**/.env*`）；`release/*` PR 恒为高风险。
+  - `[high]`：流程与检查配置（`.github/**`、`.githooks/**`、`.claude/**`、`Taskfile.yml`、`renovate.json`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`.jscpd.json`、`eslint.config.*`、`tsconfig.base.json`、`pnpm-workspace.yaml`、`scripts/**`）、视觉基准图（`**/*-snapshots/**`）、发布与构建配置（`apps/client/config/**`、`apps/client/vite/**`、`apps/client/vite.config.ts`、`apps/server/cloud/**`、`apps/server/scripts/**`）、微信适配（`apps/client/src/platform/wx/**`）、服务端核心业务与协议（`apps/server/src/handler/**`、`apps/server/src/adapters/cloudbase/**`、`apps/server/src/modules/{identity,trade,city}/**`、`libs/protocol/**`）、环境密钥文件（`**/.env*`）；`release/*` PR 恒为高风险。
   - `[low]`：`.docs/**`、`**/*.md`、`**/*.txt`、`LICENSE`；从 `main` 回合并恒为低风险。
   - 其余路径为 `medium`。
   - 中/高风险 PR 必须带 `human-reviewed` 标签方可通过 `risk-gate`；新提交推送时自动撤回 `human-reviewed` 标签。
 
 ## 依赖更新
 
-- **当前工具**：GitHub Dependabot（`.github/dependabot.yml`），每周检查 `npm` 与 `github-actions` 依赖，小版本/补丁分组，TypeScript 工具链独立分组。
-- **后续计划**：迁移至 Renovate 由独立维护 issue #53 跟踪（届时 PR 标题按 `fix(deps)` / `chore(deps)` 区分运行依赖与开发依赖）。
-- **版本锁定**：第三方 GitHub Actions 锁定完整 commit SHA，Node 与 Task 锁定精确版本号，由依赖更新工具定期提出更新 PR。
+- **当前工具**：Mend Renovate GitHub App（根目录 `renovate.json`，详见 ADR-0014），基于 `config:recommended` 与 `helpers:pinGitHubActionDigests`，每周调度并设置 3 天发布冷却（`minimumReleaseAge: "3 days"`）。
+- **管理范围与分组**：管理 `npm` 依赖、`github-actions`、CI `node-version`（仅 LTS）与 `packageManager`（`pnpm`）；按 `actions`、`typescript-toolchain`（`typescript`、`typescript-eslint`、`@typescript-eslint/*`、`dependency-cruiser`）、`minor-and-patch-prod`（生产运行依赖小版本/补丁）和 `minor-and-patch`（开发与目录依赖小版本/补丁）分组；常规大版本单独开 PR，`typescript` 暂通过 `allowedVersions: "<7"` 拦截 7.x（对应长期挂起 issue #63）。
+- **提交与 PR 格式**：启用 Conventional Commits，生产运行依赖（`dependencies`）使用 `fix(deps)`，其余开发、构建、运行时与 CI 依赖使用 `chore(deps)`。
+- **安全警报**：保留 GitHub Dependabot 安全警报（alerts）供 Renovate `vulnerabilityAlerts` 统一开安全 PR，停用 Dependabot 版本更新与安全更新自动 PR 以避免重复。
+- **版本锁定**：第三方 GitHub Actions 锁定完整 commit SHA，Node 与 `@playwright/test` 锁定精确版本号，均由 Renovate 定期提出更新 PR；`Task`（`arduino/setup-task` 的 `version` 输入）锁定精确版本号并按需手动更新（Renovate 默认不内置识别该输入，需要时再按 ADR-0014 补充 `customManagers`）。
 
 ## 平台设置、应用、环境变量与密钥
 
@@ -287,7 +289,7 @@ flowchart TB
 - **允许的合并方式**：仅 `squash`。
 - **远程 issue 分支保留**：关闭合并后自动删除（`delete_branch_on_merge: false`），保留远程分支记录。
 - **平台标签**：`type:feature`、`type:fix`、`type:refactor`、`type:maintenance`、`type:ops`、`type:spike`、`size:S`、`size:M`、`size:L`、`size:XL`、`risk:low`、`risk:medium`、`risk:high`、`human-reviewed`。
-- **平台应用**：当前仅使用 GitHub 内置 Dependabot；不安装 CI AI 审查应用（迁移 Renovate 时在 #53 办理）。
+- **平台应用**：安装 Mend Renovate GitHub App（用于依赖自动更新，详见 ADR-0014）；保留 GitHub Dependabot 安全警报（alerts）供 Renovate 读取，关闭 Dependabot 版本更新与安全更新自动 PR；不安装 CI AI 审查应用。
 
 ### 环境变量与密钥
 
@@ -500,4 +502,4 @@ sequenceDiagram
 - 10 级以后的内容（摩天楼、高铁）：等级表和配置表按版本扩展。
 - Cocos Creator：ADR-0003 真机验证失败时，`libs/*`、`net` 和服务端可以保留，只换掉 `render`、`ui` 和 `platform`。
 
-Last changed: #29 (2026-12-04)
+Last changed: #53 (2026-12-10)

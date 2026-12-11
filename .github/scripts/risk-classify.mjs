@@ -3,7 +3,7 @@
 // 在 GitHub Actions 里运行：读取 PR 改动的文件，对照 .github/risk-rules.txt 得出 low / medium / high，
 // 打上对应的 risk:* 标签。人工确认只对看过的那次提交有效，所以 PR 收到新提交时不算已确认，并撤掉 human-reviewed 标签。
 // 发布 PR（release/* 分支）一律算高风险；同一仓库里从 main 或 master 回合并的 PR 算低风险。
-// 来自 fork 和 Dependabot 的 PR 拿到的令牌是只读的：这时只定级、不改标签，判断结果照样输出。
+// 来自 fork 等使用只读令牌的 PR 无法写标签：这时只定级、不改标签，判断结果照样输出。
 // 结果写入 GITHUB_OUTPUT 的 tier 和 approved，供后面的 job 使用。
 //
 // 在本地检验规则：node .github/scripts/risk-classify.mjs --dry-run [--head <分支名>] <文件路径> ...
@@ -146,7 +146,7 @@ let labelNote = '';
 try {
   syncLabels();
 } catch (error) {
-  labelNote = `令牌没有写权限（来自 fork 或 Dependabot 的 PR），没有更新标签：${String(error.stderr ?? error.message).trim()}`;
+  labelNote = `令牌没有写权限（例如来自 fork 等只读令牌的 PR），没有更新标签：${String(error.stderr ?? error.message).trim()}`;
   console.warn(labelNote);
 }
 
