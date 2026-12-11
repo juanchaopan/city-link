@@ -732,27 +732,47 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
     );
     expect(server.database.citySnapshots.get(cityB.cityId)?.sync_seq).toBe(2);
 
-    // 4. buildPlannedCitySnapshot 传入 prevCity 变化时同样触发快照更新
+    // 4. buildPlannedCitySnapshot 基于 existingSnapshot 检测元信息与头像变化
+    const currentSnapshot = server.database.citySnapshots.get(cityB.cityId);
+    if (!currentSnapshot) throw new Error('missing cityB snapshot');
     const emptyState = createEmptyVerifiedState(CONFIG_VERSION);
-    const plannedByPrevCity = buildPlannedCitySnapshot({
+    const basePlanInput = {
       city: cityBDoc,
-      avatarId: 1,
+      avatarId: currentSnapshot.avatar_id,
       request: makeSyncReq({
         cityId: cityB.cityId,
         sessionId: cityB.sessionId,
-        batchId: 'b-prev-diff',
+        batchId: 'b-snapshot-diff',
         syncSeq: 3,
         clientSentAt: nowMs,
       }),
       prevVerified: emptyState,
       nextVerified: emptyState,
       hadPendingPostCommit: false,
-      prevCity: { name: '旧名字', level: 1, protected_until: 0 },
-    });
-    expect(plannedByPrevCity).toMatchObject({
+    };
+    expect(buildPlannedCitySnapshot({ ...basePlanInput, existingSnapshot: currentSnapshot })).toBe(
+      null,
+    );
+    expect(
+      buildPlannedCitySnapshot({
+        ...basePlanInput,
+        existingSnapshot: { ...currentSnapshot, name: '旧名字', level: 1, protected_until: 0 },
+      }),
+    ).toMatchObject({
       name: '新港湾',
       level: 5,
       protected_until: cityBDoc.protected_until,
+    });
+    expect(
+      buildPlannedCitySnapshot({
+        ...basePlanInput,
+        avatarId: currentSnapshot.avatar_id + 1,
+        existingSnapshot: currentSnapshot,
+      }),
+    ).toMatchObject({ avatar_id: currentSnapshot.avatar_id + 1 });
+    expect(buildPlannedCitySnapshot({ ...basePlanInput, existingSnapshot: null })).toMatchObject({
+      name: '新港湾',
+      level: 5,
     });
   });
 

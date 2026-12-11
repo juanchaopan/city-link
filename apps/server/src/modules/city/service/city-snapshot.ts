@@ -201,29 +201,18 @@ export function buildInitialCitySnapshot(city: CityDoc, avatarId: number): CityS
   };
 }
 
-function hasCityMetaDiff(
-  current: Pick<CityDoc, 'name' | 'level' | 'protected_until'>,
-  previous: Pick<CityDoc, 'name' | 'level' | 'protected_until'>,
-): boolean {
-  return (
-    current.name !== previous.name ||
-    current.level !== previous.level ||
-    current.protected_until !== previous.protected_until
-  );
-}
-
 function isSnapshotMetaChanged(
   city: CityDoc,
   avatarId: number,
-  existingSnapshot: CitySnapshotDoc | null | undefined,
-  prevCity?: Pick<CityDoc, 'name' | 'level' | 'protected_until'>,
+  existingSnapshot: CitySnapshotDoc | null,
 ): boolean {
-  if (prevCity && hasCityMetaDiff(city, prevCity)) {
-    return true;
-  }
-  if (existingSnapshot === null) return true;
-  if (existingSnapshot === undefined) return false;
-  return hasCityMetaDiff(city, existingSnapshot) || existingSnapshot.avatar_id !== avatarId;
+  if (!existingSnapshot) return true;
+  return (
+    city.name !== existingSnapshot.name ||
+    city.level !== existingSnapshot.level ||
+    city.protected_until !== existingSnapshot.protected_until ||
+    existingSnapshot.avatar_id !== avatarId
+  );
 }
 
 /** 在名称/等级/保护期/头像变化、干线变化、重建基线或补做未完盖章写入时构造待写入的 city_snapshot。 */
@@ -234,8 +223,7 @@ export function buildPlannedCitySnapshot(params: {
   prevVerified: VerifiedCityState;
   nextVerified: VerifiedCityState;
   hadPendingPostCommit: boolean;
-  existingSnapshot?: CitySnapshotDoc | null;
-  prevCity?: Pick<CityDoc, 'name' | 'level' | 'protected_until'>;
+  existingSnapshot: CitySnapshotDoc | null;
 }): CitySnapshotDoc | null {
   const {
     city,
@@ -245,9 +233,8 @@ export function buildPlannedCitySnapshot(params: {
     nextVerified,
     hadPendingPostCommit,
     existingSnapshot,
-    prevCity,
   } = params;
-  const metaChanged = isSnapshotMetaChanged(city, avatarId, existingSnapshot, prevCity);
+  const metaChanged = isSnapshotMetaChanged(city, avatarId, existingSnapshot);
   const forceUpdate = hadPendingPostCommit || request.baselineRebuild !== undefined || metaChanged;
   const hasNetworkInput =
     request.changes.roadsUpsert.length > 0 ||
