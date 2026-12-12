@@ -2,13 +2,18 @@
  * 跨引擎确定性金标准测试套件（Node V8 / Chromium / WebKit 共用）。
  *
  * 在固定 256×256 合成地形上串联运行八方向画路、坡/切坡/桥/跨线桥、斜路交叉、隔 1 格路口合并、
- * 自动匝道、双模板立交、换等级、清森林、压楼征收、10 秒撤销/取消/拆除、调度器完工与 CTSV v2 读档重建路网图，
+ * 自动匝道、双模板立交、换等级、清森林、压楼征收、10 秒撤销/取消/拆除、划区/重刷/征收、
+ * 确定性长新楼、人口学历就业与本城市场、调度器完工与 CTSV v3 读档重建路网图，
  * 逐项与总计输出纯 TS SHA-256 摘要，验证跨引擎逐位一致。
  */
 
-import type { SyncBuilding } from '@city-link/protocol';
+import type { SyncBuilding, SyncFacilityObject } from '@city-link/protocol';
 import { encodeUtf8 } from './binary-io';
+import { computeDemandBars, stepBuildingGrowth } from './building-growth';
+import { recomputeEnvironmentField, recomputeUtilities } from './city-utilities-env';
 import { sha256Hex } from './crypto';
+import { runFullHourlyTick } from './hourly-pipeline';
+import { computeCityPopulationSummary } from './population-sim';
 import {
   cancelConstruction,
   commitDemolish,
@@ -26,15 +31,18 @@ import {
 } from './save-codec';
 import { SimScheduler } from './scheduler';
 import {
+  addRoadSegment,
   createCitySimState,
   getIntersectionAtTile,
   getRoadSegment,
   SIM_MAP_SIZE,
   upsertBuilding,
+  upsertFacility,
 } from './sim-state';
 import type { CitySimState, RoadGraph } from './sim-state';
 import { TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
+import { applyZoneBrush, undoZoneAction } from './zone-actions';
 
 /** 单条金标准用例的哈希摘要。 */
 export interface GoldenCaseResult {
@@ -50,7 +58,7 @@ export interface SimGoldenSuiteResult {
 
 /** 跨引擎锁定金标准总哈希（由 Node V8、Chromium、WebKit 共同严格断言）。 */
 export const EXPECTED_SIM_GOLDEN_HASH =
-  '245ad797f55b6685d61e7dd4b48d252e9540f299cdf07b88261bd8826cf0bf12';
+  '8ba006510e2d857d1fbb278205d4e86bb85d70d6c15683fdff7da743f6ac6ffe';
 
 function hashJson(value: unknown): string {
   return sha256Hex(encodeUtf8(JSON.stringify(value)));
@@ -469,6 +477,259 @@ function runCase6SchedulerAndSaveRoundtrip(
   };
 }
 
+function makeGoldenFacility(
+  id: number,
+  kind: SyncFacilityObject['kind'],
+  subtype: string,
+  pos: { x: number; y: number; w: number; d: number },
+  level = 1,
+): SyncFacilityObject {
+  return {
+    id,
+    kind,
+    subtype,
+    level,
+    anchorX: pos.x,
+    anchorY: pos.y,
+    width: pos.w,
+    depth: pos.d,
+    status: 'active',
+    startedAt: 0,
+    finishAt: 0,
+  };
+}
+
+function makeStraightRoadTiles(x0: number, y0: number, len: number): number[] {
+  const tiles: number[] = [];
+  for (let i = 0; i < len; i++) {
+    tiles.push(tileIndexOf(x0 + i, y0));
+  }
+  return tiles;
+}
+
+function runCase7ZoneBrushRezoneExpropriateUndo(terrain: SimTerrainView): GoldenCaseResult {
+  const s = createCitySimState({ level: 6, money: 50_000_000, nextObjectId: 1 });
+  addRoadSegment(s, {
+    id: 1,
+    grade: 'two_lane',
+    elevated: false,
+    tiles: makeStraightRoadTiles(10, 16, 12),
+    status: 'active',
+  });
+  rebuildRoadGridAndGraph(s);
+
+  const z1 = applyZoneBrush(
+    s,
+    terrain,
+    { zone: 'residential', densityCap: 'low', rect: { x0: 12, y0: 13, x1: 17, y1: 15 } },
+    10_000,
+  );
+  const z2 = applyZoneBrush(
+    s,
+    terrain,
+    { zone: 'residential', densityCap: 'medium', rect: { x0: 12, y0: 14, x1: 15, y1: 15 } },
+    12_000,
+  );
+  const z3 = applyZoneBrush(
+    s,
+    terrain,
+    { zone: 'residential', densityCap: 'low', rect: { x0: 12, y0: 14, x1: 13, y1: 15 } },
+    14_000,
+  );
+  upsertBuilding(s, makeTestBuilding(900, 14, 14, 16));
+  const rezone = applyZoneBrush(
+    s,
+    terrain,
+    { zone: 'commercial', densityCap: 'low', rect: { x0: 14, y0: 14, x1: 15, y1: 15 } },
+    20_000,
+  );
+  const statusAfterRezone = s.buildings.get(900)?.status;
+  const undoRes = rezone.ok ? undoZoneAction(s, rezone.undoHandle, 25_000) : null;
+
+  return {
+    name: 'case7_zone_brush_rezone_expropriate_undo',
+    hash: hashJson({
+      z1Cost: z1.ok ? z1.preview.totalCost : -1,
+      z1ForestPrepay: z1.ok ? z1.preview.forestPrepayTiles.length : -1,
+      z2UpgradeCost: z2.ok ? z2.preview.zoneCost : -1,
+      z3DowngradeNoRefund: z3.ok ? z3.preview.hasDowngradeNoRefund : false,
+      rezoneExprop: rezone.ok ? rezone.preview.expropriatedBuildingIds : [],
+      statusAfterRezone,
+      undoOk: undoRes?.ok,
+      restoredStatus: s.buildings.get(900)?.status,
+      money: s.money,
+    }),
+  };
+}
+
+function buildGrowthTestCity(terrain: SimTerrainView): CitySimState {
+  const s = createCitySimState({ level: 4, money: 50_000_000, nextObjectId: 1 });
+  addRoadSegment(s, {
+    id: 1,
+    grade: 'four_lane',
+    elevated: false,
+    tiles: makeStraightRoadTiles(10, 16, 16),
+    status: 'active',
+  });
+  upsertFacility(
+    s,
+    makeGoldenFacility(2, 'utility_plant', 'waterPlant', { x: 10, y: 17, w: 2, d: 2 }, 2),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(3, 'utility_plant', 'thermalPowerPlant', { x: 13, y: 17, w: 2, d: 2 }, 2),
+  );
+  rebuildRoadGridAndGraph(s);
+  applyZoneBrush(
+    s,
+    terrain,
+    { zone: 'residential', densityCap: 'medium', rect: { x0: 11, y0: 13, x1: 18, y1: 15 } },
+    1_000,
+  );
+  applyZoneBrush(
+    s,
+    terrain,
+    { zone: 'industrial', densityCap: 'low', rect: { x0: 19, y0: 12, x1: 24, y1: 15 } },
+    1_000,
+  );
+  recomputeUtilities(s);
+  recomputeEnvironmentField(s, terrain);
+  computeDemandBars(s, terrain, 4);
+  s.demandBars[2] = 6_000;
+  return s;
+}
+
+function runCase8DeterministicGrowthSameSeed(terrain: SimTerrainView): GoldenCaseResult {
+  const sA = buildGrowthTestCity(terrain);
+  const sB = buildGrowthTestCity(terrain);
+  const gA = stepBuildingGrowth(sA, {
+    terrain,
+    cityLevel: 4,
+    climate: 'temperate',
+    simNowMs: 60_000,
+    citySeed: 20260401,
+  });
+  const gB = stepBuildingGrowth(sB, {
+    terrain,
+    cityLevel: 4,
+    climate: 'temperate',
+    simNowMs: 60_000,
+    citySeed: 20260401,
+  });
+  const listA = Array.from(sA.buildings.values()).sort((a, b) => a.id - b.id);
+  const listB = Array.from(sB.buildings.values()).sort((a, b) => a.id - b.id);
+
+  return {
+    name: 'case8_deterministic_growth_same_seed',
+    hash: hashJson({
+      sameIds: gA.createdBuildingIds.join(',') === gB.createdBuildingIds.join(','),
+      sameBuildings: JSON.stringify(listA) === JSON.stringify(listB),
+      clearedForestA: sA.clearedForestTiles,
+      clearedForestB: sB.clearedForestTiles,
+      buildings: listA.map((b) => [
+        b.id,
+        b.type,
+        b.category,
+        b.anchorX,
+        b.anchorY,
+        b.width,
+        b.depth,
+        b.variant,
+        b.styleSeed,
+      ]),
+    }),
+  };
+}
+
+function setupPopEduMarketCity(terrain: SimTerrainView): CitySimState {
+  const s = createCitySimState({ level: 6, money: 50_000_000, nextObjectId: 1 });
+  addRoadSegment(s, {
+    id: 1,
+    grade: 'four_lane',
+    elevated: false,
+    tiles: makeStraightRoadTiles(10, 120, 24),
+    status: 'active',
+  });
+  upsertFacility(
+    s,
+    makeGoldenFacility(2, 'utility_plant', 'waterPlant', { x: 10, y: 121, w: 2, d: 2 }, 2),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(3, 'utility_plant', 'solarPowerPlant', { x: 13, y: 121, w: 3, d: 3 }, 2),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(4, 'public_service', 'elementarySchool', { x: 17, y: 121, w: 3, d: 2 }),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(5, 'public_service', 'middleSchool', { x: 21, y: 121, w: 3, d: 3 }),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(6, 'reward_building', 'university', { x: 25, y: 121, w: 4, d: 4 }),
+  );
+  rebuildRoadGridAndGraph(s);
+
+  applyZoneBrush(
+    s,
+    terrain,
+    { zone: 'residential', densityCap: 'medium', rect: { x0: 10, y0: 117, x1: 17, y1: 119 } },
+    1_000,
+  );
+  applyZoneBrush(
+    s,
+    terrain,
+    { zone: 'commercial', densityCap: 'low', rect: { x0: 18, y0: 117, x1: 23, y1: 119 } },
+    1_000,
+  );
+  applyZoneBrush(
+    s,
+    terrain,
+    { zone: 'industrial', densityCap: 'low', rect: { x0: 24, y0: 116, x1: 31, y1: 119 } },
+    1_000,
+  );
+  return s;
+}
+
+function runCase9PopulationEduJobsMarketV3Roundtrip(terrain: SimTerrainView): GoldenCaseResult {
+  const s = setupPopEduMarketCity(terrain);
+  const sched = new SimScheduler({ nowMs: () => 0 });
+  const deps = { terrain, climate: 'temperate' as const, citySeed: 99123 };
+
+  let lastMarketTax = 0;
+  for (let h = 1; h <= 8; h++) {
+    const simNowMs = h * 60_000;
+    s.simTime = h * 60;
+    sched.tick(s, simNowMs, 0);
+    const tickRes = runFullHourlyTick(s, simNowMs, deps, h);
+    lastMarketTax = tickRes.market.totalHourlyTax;
+  }
+
+  const popSummary = computeCityPopulationSummary(s, 6);
+  const save = exportCitySave(s);
+  const encoded = encodeCitySave(save);
+  const decoded = decodeCitySave(encoded.bytes);
+  const reloaded = loadCitySaveIntoState(decoded);
+
+  return {
+    name: 'case9_population_edu_jobs_market_v3_roundtrip',
+    hash: hashJson({
+      saveHash: encoded.saveHash,
+      buildingCount: s.buildings.size,
+      reloadedBuildingCount: reloaded.buildings.size,
+      reloadedJobRows: reloaded.jobAssignments.length,
+      reloadedRuntimeCount: reloaded.buildingRuntime.size,
+      popSummary,
+      demandBars: s.demandBars,
+      lastMarketTax,
+      exportSupply: s.localMarketSnapshot.exportSupply,
+      unmetDemand: s.localMarketSnapshot.unmetDemand,
+    }),
+  };
+}
+
 /**
  * 运行完整跨引擎确定性金标准测试套件并返回分项与总计 SHA-256 哈希。
  */
@@ -490,6 +751,9 @@ export function runSimGoldenSuite(): SimGoldenSuiteResult {
     runCase4UpgradeDowngradeExpropriate(state, terrain, scheduler),
     runCase5UndoCancelDemolish(state, terrain, scheduler),
     runCase6SchedulerAndSaveRoundtrip(state, scheduler),
+    runCase7ZoneBrushRezoneExpropriateUndo(terrain),
+    runCase8DeterministicGrowthSameSeed(terrain),
+    runCase9PopulationEduJobsMarketV3Roundtrip(terrain),
   ];
 
   const overallHash = sha256Hex(encodeUtf8(cases.map((c) => `${c.name}:${c.hash}`).join('\n')));

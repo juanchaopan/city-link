@@ -1,0 +1,424 @@
+import type { SyncBuilding, SyncFacilityObject } from '@city-link/protocol';
+import { describe, expect, it } from 'vitest';
+import {
+  computeDemandBars,
+  stepBuildingGrowth,
+  stepDailyBuildingEvaluation,
+} from './building-growth';
+import { recomputeEnvironmentField, recomputeUtilities } from './city-utilities-env';
+import { rebuildRoadGridAndGraph } from './road-graph';
+import { ensureBuildingRuntime } from './sim-helpers';
+import {
+  addRoadSegment,
+  createCitySimState,
+  isForestCleared,
+  isZoneForestPaid,
+  SIM_MAP_SIZE,
+  upsertBuilding,
+  upsertFacility,
+} from './sim-state';
+import {
+  encodeTerrainSurfaceByte,
+  TERRAIN_MINERAL,
+  TERRAIN_SURFACE,
+  tileIndexOf,
+} from './terrain-view';
+import type { SimTerrainView } from './terrain-view';
+import { applyZoneBrush } from './zone-actions';
+
+function makeFlatTerrain(size = SIM_MAP_SIZE): SimTerrainView {
+  const heights = new Uint8Array((size + 1) * (size + 1));
+  const surface = new Uint8Array(size * size);
+  heights.fill(1);
+  surface.fill(TERRAIN_SURFACE.LAND);
+  return { size, heights, surface };
+}
+
+function makeRoadTiles(x0: number, y0: number, len: number, dx = 1, dy = 0): number[] {
+  const tiles: number[] = [];
+  for (let i = 0; i < len; i++) tiles.push(tileIndexOf(x0 + i * dx, y0 + i * dy));
+  return tiles;
+}
+
+function makePlant(
+  id: number,
+  subtype: string,
+  x: number,
+  y: number,
+  level = 2,
+): SyncFacilityObject {
+  return {
+    id,
+    kind: 'utility_plant',
+    subtype,
+    level,
+    anchorX: x,
+    anchorY: y,
+    width: 2,
+    depth: 2,
+    status: 'active',
+    startedAt: 0,
+    finishAt: 0,
+  };
+}
+
+function mustBuilding(state: ReturnType<typeof createCitySimState>, id: number): SyncBuilding {
+  const b = state.buildings.get(id);
+  if (!b) throw new Error(`missing building ${String(id)}`);
+  return b;
+}
+
+function mustRuntime(state: ReturnType<typeof createCitySimState>, id: number) {
+  const rt = state.buildingRuntime.get(id);
+  if (!rt) throw new Error(`missing runtime ${String(id)}`);
+  return rt;
+}
+
+describe('building-growth', () => {
+  it('需求条正确响应税率系数、满意度很差时住宅需求清零与农业 Lv2 解锁', () => {
+    const terrain = makeFlatTerrain();
+    const state = createCitySimState({ level: 1 });
+    const barsLv1 = computeDemandBars(state, terrain, 1);
+    expect(barsLv1[0]).toBeGreaterThan(0);
+    expect(barsLv1[3]).toBe(0); // Lv1 农业未解锁
+
+    const barsNormal = computeDemandBars(state, terrain, 3);
+    expect(barsNormal[3]).toBeGreaterThan(0); // Lv3 农业有需求
+
+    state.taxByClass.residential = 'low';
+    const barsLowTax = computeDemandBars(state, terrain, 3);
+    state.taxByClass.residential = 'high';
+    const barsHighTax = computeDemandBars(state, terrain, 3);
+    expect(barsLowTax[0]).toBeGreaterThan(barsNormal[0]);
+    expect(barsHighTax[0]).toBeLessThan(barsNormal[0]);
+
+    // 住宅满意度“很差”时住宅需求为 0
+    const house: SyncBuilding = {
+      id: 1,
+      type: 'residential',
+      anchorX: 10,
+      anchorY: 10,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [10, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    };
+    upsertBuilding(state, house);
+    ensureBuildingRuntime(state, house).satisfaction = 100;
+    expect(computeDemandBars(state, terrain, 3)[0]).toBe(0);
+  });
+
+  it('同一种子两次长新楼完全一致；无矿不长矿产、无电不长温室、踩森林长楼清树并消预付位；斜路可对调宽高', () => {
+    const buildSetup = (withMineral: boolean, withPower: boolean, diagonal: boolean) => {
+      const terrain = makeFlatTerrain();
+      // 在住宅区种森林
+      for (let y = 13; y <= 15; y++) {
+        for (let x = 10; x <= 17; x++) {
+          terrain.surface[tileIndexOf(x, y)] = encodeTerrainSurfaceByte(
+            TERRAIN_SURFACE.LAND,
+            true,
+            0,
+          );
+        }
+      }
+      if (withMineral) {
+        for (let y = 12; y <= 15; y++) {
+          for (let x = 20; x <= 29; x++) {
+            terrain.surface[tileIndexOf(x, y)] = encodeTerrainSurfaceByte(
+              TERRAIN_SURFACE.LAND,
+              false,
+              TERRAIN_MINERAL.IRON,
+            );
+          }
+        }
+      }
+
+      const state = createCitySimState({ level: 4, money: 50_000_000 });
+      if (diagonal) {
+        addRoadSegment(state, {
+          id: 1,
+          grade: 'two_lane',
+          elevated: false,
+          tiles: makeRoadTiles(10, 16, 14, 1, 1),
+        });
+      } else {
+        addRoadSegment(state, {
+          id: 1,
+          grade: 'four_lane',
+          elevated: false,
+          tiles: makeRoadTiles(10, 16, 26),
+        });
+      }
+      upsertFacility(state, makePlant(2, 'waterPlant', 10, 17, 2));
+      if (withPower) {
+        upsertFacility(state, makePlant(3, 'solarPowerPlant', 13, 17, 2));
+      }
+      rebuildRoadGridAndGraph(state);
+
+      if (diagonal) {
+        applyZoneBrush(
+          state,
+          terrain,
+          { zone: 'residential', densityCap: 'low', rect: { x0: 10, y0: 16, x1: 22, y1: 28 } },
+          1_000,
+        );
+      } else {
+        applyZoneBrush(
+          state,
+          terrain,
+          { zone: 'residential', densityCap: 'medium', rect: { x0: 10, y0: 13, x1: 17, y1: 15 } },
+          1_000,
+        );
+        applyZoneBrush(
+          state,
+          terrain,
+          { zone: 'industrial', densityCap: 'low', rect: { x0: 20, y0: 12, x1: 29, y1: 15 } },
+          1_000,
+        );
+        applyZoneBrush(
+          state,
+          terrain,
+          { zone: 'agricultural', densityCap: 'low', rect: { x0: 20, y0: 17, x1: 35, y1: 24 } },
+          1_000,
+        );
+      }
+      recomputeUtilities(state);
+      recomputeEnvironmentField(state, terrain);
+      state.demandBars = [8_000, 0, 8_000, 8_000];
+      return { state, terrain };
+    };
+
+    // 1. 同一种子两次长楼完全一致
+    const a = buildSetup(false, true, false);
+    const b = buildSetup(false, true, false);
+    const resA = stepBuildingGrowth(a.state, {
+      terrain: a.terrain,
+      cityLevel: 4,
+      climate: 'temperate',
+      simNowMs: 60_000,
+      citySeed: 777,
+    });
+    const resB = stepBuildingGrowth(b.state, {
+      terrain: b.terrain,
+      cityLevel: 4,
+      climate: 'temperate',
+      simNowMs: 60_000,
+      citySeed: 777,
+    });
+    expect(resA.createdBuildingIds.length).toBeGreaterThan(0);
+    expect(resA).toEqual(resB);
+    expect(Array.from(a.state.buildings.values())).toEqual(Array.from(b.state.buildings.values()));
+
+    // 无矿地形绝不长 mineral 工业楼
+    for (const bld of a.state.buildings.values()) {
+      expect(bld.category).not.toBe('mineral');
+    }
+
+    // 踩在森林上的住宅长楼后应已清树并清除预付标记
+    const resBuildings = Array.from(a.state.buildings.values()).filter(
+      (x) => x.type === 'residential',
+    );
+    expect(resBuildings.length).toBeGreaterThan(0);
+    const firstRes = resBuildings[0];
+    if (!firstRes) throw new Error('expected residential building');
+    const footTile = tileIndexOf(firstRes.anchorX, firstRes.anchorY);
+    expect(isForestCleared(a.state, footTile)).toBe(true);
+    expect(isZoneForestPaid(a.state, footTile)).toBe(false);
+
+    // 无电时仅农田可长，且绝不长 greenhouse
+    const noPow = buildSetup(false, false, false);
+    stepBuildingGrowth(noPow.state, {
+      terrain: noPow.terrain,
+      cityLevel: 4,
+      climate: 'temperate',
+      simNowMs: 60_000,
+      citySeed: 888,
+    });
+    const agrOnly = Array.from(noPow.state.buildings.values());
+    expect(agrOnly.length).toBeGreaterThan(0);
+    for (const f of agrOnly) {
+      expect(f.type).toBe('agricultural');
+      expect(f.category).not.toBe('greenhouse');
+    }
+
+    // 斜路旁正常长出楼（允许宽深对调）
+    const diag = buildSetup(false, true, true);
+    const diagRes = stepBuildingGrowth(diag.state, {
+      terrain: diag.terrain,
+      cityLevel: 4,
+      climate: 'temperate',
+      simNowMs: 60_000,
+      citySeed: 555,
+    });
+    expect(diagRes.createdBuildingIds.length).toBeGreaterThan(0);
+  });
+
+  it('每日 id%24 轮转判定即时扣减人才池防超额，高税 3 日降星，商场剩余消费升星与低售出 3 日降星', () => {
+    const terrain = makeFlatTerrain();
+    const state = createCitySimState({ level: 4, money: 50_000_000 });
+    addRoadSegment(state, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(10, 20, 40),
+    });
+    upsertFacility(state, makePlant(2, 'waterPlant', 10, 21, 2));
+    upsertFacility(state, makePlant(3, 'solarPowerPlant', 13, 21, 2));
+    rebuildRoadGridAndGraph(state);
+
+    // 划中密度工业/商业区
+    applyZoneBrush(
+      state,
+      terrain,
+      { zone: 'industrial', densityCap: 'medium', rect: { x0: 10, y0: 17, x1: 25, y1: 19 } },
+      1_000,
+    );
+    applyZoneBrush(
+      state,
+      terrain,
+      { zone: 'commercial', densityCap: 'medium', rect: { x0: 26, y0: 17, x1: 35, y1: 19 } },
+      1_000,
+    );
+
+    // 两栋同槽位 (id % 24 === 2) 的 1★ 工厂 (2x2 low = 12 岗 -> 升 2★ 需新增 6 个 2★ 学历人)
+    const f1: SyncBuilding = {
+      id: 26, // 26 % 24 = 2
+      type: 'industrial',
+      anchorX: 10,
+      anchorY: 18,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'consumerGood',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [12, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    };
+    const f2: SyncBuilding = { ...f1, id: 50, anchorX: 13 }; // 50 % 24 = 2
+    // 一栋住宅仅提供 7 名小学学历富余人才 -> 只够第一栋(id=26)升 2★，扣完后 id=50 人才不够不能升！
+    const res: SyncBuilding = {
+      id: 100,
+      type: 'residential',
+      anchorX: 16,
+      anchorY: 18,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 7, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    };
+    upsertBuilding(state, f1);
+    upsertBuilding(state, f2);
+    upsertBuilding(state, res);
+    recomputeUtilities(state);
+    state.localMarketSnapshot.buildingEffectiveStarBps.set(26, 10_000);
+    state.localMarketSnapshot.buildingEffectiveStarBps.set(50, 10_000);
+
+    const simNowMs = 2_000_000; // > 1 游戏日 (1_440_000 ms)
+    const eval1 = stepDailyBuildingEvaluation(state, {
+      terrain,
+      cityLevel: 4,
+      hourSlot: 2,
+      simNowMs,
+    });
+    expect(eval1.upgradedStarIds).toEqual([26]);
+    expect(state.buildings.get(26)?.stars).toBe(2);
+    expect(state.buildings.get(26)?.status).toBe('rebuilding');
+    expect(state.buildings.get(50)?.stars).toBe(1);
+
+    // 高税连续 3 日触发降星
+    mustBuilding(state, 26).status = 'active';
+    mustRuntime(state, 26).starsSince = 0;
+    state.taxByClass.industrial = 'high';
+    state.taxHighDays.industrial = 3;
+    const evalHighTax = stepDailyBuildingEvaluation(state, {
+      terrain,
+      cityLevel: 4,
+      hourSlot: 2,
+      simNowMs: simNowMs + 2_000_000,
+    });
+    expect(evalHighTax.downgradedStarIds).toContain(26);
+    expect(state.buildings.get(26)?.stars).toBe(1);
+
+    // 商场升星检查高一档剩余消费 >= 15%，连续 3 日低售出 (<20%) 降星
+    const mall: SyncBuilding = {
+      id: 74, // 74 % 24 = 2
+      type: 'commercial',
+      anchorX: 26,
+      anchorY: 18,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'retail',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [12, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    };
+    upsertBuilding(state, mall);
+    recomputeUtilities(state);
+    mustBuilding(state, 100).residentsByEdu = [0, 30, 0, 0];
+    state.localMarketSnapshot.buildingEffectiveStarBps.set(74, 10_000);
+    state.localMarketSnapshot.mallSurplusByStarBps = [0, 1_000, 0, 0]; // 仅 10% < 15%
+    const mallNoUp = stepDailyBuildingEvaluation(state, {
+      terrain,
+      cityLevel: 4,
+      hourSlot: 2,
+      simNowMs: simNowMs + 4_000_000,
+    });
+    expect(mallNoUp.upgradedStarIds).not.toContain(74);
+
+    state.localMarketSnapshot.mallSurplusByStarBps = [0, 2_000, 0, 0]; // 20% >= 15%
+    const mallUp = stepDailyBuildingEvaluation(state, {
+      terrain,
+      cityLevel: 4,
+      hourSlot: 2,
+      simNowMs: simNowMs + 6_000_000,
+    });
+    expect(mallUp.upgradedStarIds).toContain(74);
+    expect(state.buildings.get(74)?.stars).toBe(2);
+
+    // 商场低售出连续 3 日触发降星
+    mustBuilding(state, 74).status = 'active';
+    const rt74 = mustRuntime(state, 74);
+    rt74.starsSince = 0;
+    rt74.lowPerfDays = 2;
+    state.localMarketSnapshot.buildingEffectiveStarBps.set(74, 2_000); // 2★ 售出率 10% < 20%
+    const mallDown = stepDailyBuildingEvaluation(state, {
+      terrain,
+      cityLevel: 4,
+      hourSlot: 2,
+      simNowMs: simNowMs + 8_000_000,
+    });
+    expect(mallDown.downgradedStarIds).toContain(74);
+    expect(state.buildings.get(74)?.stars).toBe(1);
+  });
+});

@@ -18,6 +18,7 @@ import {
   hasNormalRoadAdjacentToRect,
 } from './road-geometry';
 import { rebuildRoadGridAndGraph } from './road-graph';
+import { applyVacatingProgress, clearVacatingBaseline } from './sim-helpers';
 import {
   getRoadSegment,
   removeBuilding,
@@ -365,6 +366,7 @@ function processDueVacatingObjects(
     due.sort((a, b) => a.id - b.id);
   }
   for (const b of due) {
+    clearVacatingBaseline(state, b.id);
     removeBuilding(state, b.id);
     events.push({
       type: 'vacating_removed',
@@ -591,6 +593,7 @@ export class SimScheduler {
     });
     processDueZoneDemolitions(state, simNowMs, events);
     processDueBuildingGrowthAndRebuild(state, simNowMs, this.config, events);
+    applyVacatingProgress(state, simNowMs, this.config);
     processDueVacatingObjects(state, simNowMs, this.config, events);
     const ctx: SimTaskContext = {
       state,

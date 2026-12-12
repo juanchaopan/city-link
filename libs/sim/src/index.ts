@@ -308,6 +308,82 @@ export type {
   ZoneUndoHandle,
 } from './zone-actions';
 export {
+  applyVacatingProgress,
+  apportionLargestRemainder,
+  clearVacatingBaseline,
+  computeBuildingJobsByStars,
+  computeBuildingTotalJobCapacity,
+  computeBuildingUtilityUsage,
+  computeResidentialCapacity,
+  ensureBuildingRuntime,
+  getVacatingRemainingBps,
+  mergeAndSortJobAssignments,
+} from './sim-helpers';
+export {
+  getCityAverageSatisfaction,
+  getResidentialEnvIncomeStarCap,
+  getSatisfactionTier,
+  recomputeEnvironmentField,
+  recomputeNearbyMallMask,
+  recomputeResidentialSatisfaction,
+  recomputeUtilities,
+} from './city-utilities-env';
+export type {
+  CityAverageSatisfaction,
+  NearbyMallSummary,
+  SatisfactionTier,
+  SatisfactionUpdateSummary,
+  UtilitiesSummary,
+} from './city-utilities-env';
+export {
+  computeLocalMarket,
+  getBuildingMissingChannel,
+  MARKET_COMMODITY_KEYS,
+} from './local-market';
+export type {
+  ExternalTierSaleRates,
+  ExternalVisitorsInput,
+  LocalMarketExternalInput,
+  LocalMarketResult,
+  MissingChannelKind,
+} from './local-market';
+export {
+  computeCityPopulationSummary,
+  stepDailyJobSwitch,
+  stepEducationAdvance,
+  stepJobMatching,
+  stepPopulationMoveInOut,
+} from './population-sim';
+export type {
+  CityPopulationSummary,
+  DailyJobSwitchSummary,
+  EducationAdvanceSummary,
+  JobMatchingSummary,
+  MoveInOutSummary,
+  StarLaborBreakdown,
+} from './population-sim';
+export {
+  computeDemandBars,
+  stepBuildingGrowth,
+  stepDailyBuildingEvaluation,
+} from './building-growth';
+export type {
+  BuildingGrowthContext,
+  BuildingGrowthResult,
+  DailyBuildingEvalContext,
+  DailyBuildingEvalResult,
+} from './building-growth';
+export {
+  createHourlySimPipeline,
+  registerHourlySimPipeline,
+  runFullHourlyTick,
+} from './hourly-pipeline';
+export type {
+  FullHourlyTickResult,
+  HourlySimPipelineDeps,
+  HourlySimStepDefinition,
+} from './hourly-pipeline';
+export {
   createGoldenTestTerrain,
   EXPECTED_SIM_GOLDEN_HASH,
   runSimGoldenSuite,

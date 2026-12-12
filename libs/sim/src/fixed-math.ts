@@ -114,8 +114,22 @@ function mulDivWithRemainder(
   };
 }
 
+const FAST_MUL_LIMIT = 67_108_863;
+
 /** 防溢出纯整数乘除（向下取整）：floor(a * b / denominator)。 */
 export function mulDivFloor(a: number, b: number, denominator: number): number {
+  if (
+    a >= 0 &&
+    b >= 0 &&
+    denominator > 0 &&
+    a <= FAST_MUL_LIMIT &&
+    b <= FAST_MUL_LIMIT &&
+    Number.isInteger(a) &&
+    Number.isInteger(b) &&
+    Number.isInteger(denominator)
+  ) {
+    return intDiv(a * b, denominator);
+  }
   return mulDivWithRemainder(a, b, denominator).quotient;
 }
 
