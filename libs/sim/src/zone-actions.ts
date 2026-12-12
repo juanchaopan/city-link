@@ -28,6 +28,7 @@ import {
   allocateObjectId,
   getRoadSegmentTiles,
   isZoneForestPaid,
+  markBuildingDerivedDirty,
   removeConstruction,
   setZoneForestPaid,
   SIM_MAP_SIZE,
@@ -760,6 +761,7 @@ function expropriateBuildingsOnRezone(
     snapshots.push({ id: b.id, previousStatus: b.status, previousStatusSince: b.statusSince });
     b.status = 'vacating';
     b.statusSince = simNowMs;
+    markBuildingDerivedDirty(state, b);
     upserts.push(cloneSyncBuilding(b));
   }
   return { snapshots, upserts };
@@ -839,6 +841,7 @@ export function undoZoneAction(
     if (!b) continue;
     b.status = snap.previousStatus;
     b.statusSince = snap.previousStatusSince;
+    markBuildingDerivedDirty(state, b);
     buildingsUpsert.push(cloneSyncBuilding(b));
   }
 
@@ -996,6 +999,7 @@ function markBuildingsDemolishing(
     });
     b.status = 'demolishing';
     b.statusSince = simNowMs;
+    markBuildingDerivedDirty(state, b);
     buildingsUpsert.push(cloneSyncBuilding(b));
 
     const c: SyncConstruction = {
@@ -1099,6 +1103,7 @@ export function undoZoneOrBuildingDemolish(
     if (!b) continue;
     b.status = snap.previousStatus;
     b.statusSince = snap.previousStatusSince;
+    markBuildingDerivedDirty(state, b);
     restoredBuildingIds.push(b.id);
     buildingsUpsert.push(cloneSyncBuilding(b));
   }

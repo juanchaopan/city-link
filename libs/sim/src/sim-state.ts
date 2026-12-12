@@ -305,6 +305,15 @@ export interface CitySimState {
 
   roadGraph: RoadGraph;
   roadGraphDirty: boolean;
+  utilitiesDirty: boolean;
+  envTerrainDirty: boolean;
+  envDynamicDirty: boolean;
+  nearbyMallDirty: boolean;
+  zoneCandidatesDirty: boolean;
+  buildingsVersion: number;
+  buildingStatusVersion: number;
+  facilitiesVersion: number;
+  jobAssignmentsVersion: number;
 }
 
 /** 构造空的列式路网图实例。 */
@@ -480,7 +489,55 @@ export function createCitySimState(options: CreateCitySimStateOptions = {}): Cit
 
     roadGraph: createEmptyRoadGraph(),
     roadGraphDirty: false,
+    utilitiesDirty: true,
+    envTerrainDirty: true,
+    envDynamicDirty: true,
+    nearbyMallDirty: true,
+    zoneCandidatesDirty: true,
+    buildingsVersion: 0,
+    buildingStatusVersion: 0,
+    facilitiesVersion: 0,
+    jobAssignmentsVersion: 0,
   };
+}
+
+/** 标记就业分配表已变更，失效相关列式聚合缓存。 */
+export function markJobAssignmentsDirty(state: CitySimState): void {
+  state.jobAssignmentsVersion += 1;
+}
+
+function isPollutingBuilding(building: Pick<SyncBuilding, 'type' | 'category'>): boolean {
+  return building.type === 'industrial' || building.category === 'livestock';
+}
+
+/** 标记与道路拓扑关联的派生缓存脏位（路网图、水电、就近商场、长楼候选格）。 */
+export function markRoadDerivedDirty(state: CitySimState): void {
+  state.roadGraphDirty = true;
+  state.utilitiesDirty = true;
+  state.nearbyMallDirty = true;
+  state.zoneCandidatesDirty = true;
+}
+
+/** 标记建筑增删或状态/密度变更触发的派生缓存脏位。 */
+export function markBuildingDerivedDirty(
+  state: CitySimState,
+  building?: Pick<SyncBuilding, 'type' | 'category'>,
+): void {
+  state.buildingStatusVersion += 1;
+  state.utilitiesDirty = true;
+  state.nearbyMallDirty = true;
+  state.zoneCandidatesDirty = true;
+  if (!building || isPollutingBuilding(building)) {
+    state.envDynamicDirty = true;
+  }
+}
+
+/** 标记设施增删或状态变更触发的派生缓存脏位。 */
+export function markFacilityDerivedDirty(state: CitySimState): void {
+  state.utilitiesDirty = true;
+  state.envDynamicDirty = true;
+  state.zoneCandidatesDirty = true;
+  state.facilitiesVersion += 1;
 }
 
 /** 分配下一个 32 位单调递增对象编号。 */
@@ -570,7 +627,7 @@ export function addRoadSegment(state: CitySimState, input: AddRoadSegmentInput):
   roads.length[slot] = Math.min(MAX_UINT16, Math.max(1, input.length ?? input.tiles.length));
   roads.count = slot + 1;
   roads.idToSlot.set(id, slot);
-  state.roadGraphDirty = true;
+  markRoadDerivedDirty(state);
   return id;
 }
 
@@ -600,7 +657,7 @@ export function updateRoadSegment(
   } else if (patch.length !== undefined) {
     roads.length[slot] = Math.min(MAX_UINT16, Math.max(1, patch.length));
   }
-  state.roadGraphDirty = true;
+  markRoadDerivedDirty(state);
   return true;
 }
 
@@ -633,7 +690,7 @@ export function removeRoadSegment(state: CitySimState, id: number): boolean {
   }
   roads.count = last;
   roads.idToSlot.delete(id);
-  state.roadGraphDirty = true;
+  markRoadDerivedDirty(state);
   return true;
 }
 
@@ -710,6 +767,7 @@ export function upsertRailSegment(state: CitySimState, rail: SyncRailSegment): v
     validateTileIndex(tile);
     state.railGrid[tile] = rail.id;
   }
+  state.zoneCandidatesDirty = true;
 }
 
 /** 移除铁路段并清理其派生格层占位。 */
@@ -720,6 +778,7 @@ export function removeRailSegment(state: CitySimState, id: number): boolean {
     if (state.railGrid[tile] === id) state.railGrid[tile] = 0;
   }
   state.rails.delete(id);
+  state.zoneCandidatesDirty = true;
   return true;
 }
 
@@ -728,6 +787,7 @@ export function upsertBuilding(state: CitySimState, building: SyncBuilding): voi
   const prev = state.buildings.get(building.id);
   if (prev) {
     fillFootprintGrid(state.buildingGrid, prev, 0);
+    if (isPollutingBuilding(prev)) state.envDynamicDirty = true;
   }
   state.buildings.set(building.id, {
     ...building,
@@ -736,6 +796,8 @@ export function upsertBuilding(state: CitySimState, building: SyncBuilding): voi
   });
   advanceObjectIdPast(state, building.id);
   fillFootprintGrid(state.buildingGrid, building, building.id);
+  state.buildingsVersion += 1;
+  markBuildingDerivedDirty(state, building);
 }
 
 /** 移除建筑对象并清理其派生格层占位、扩展运行态与关联就业分配记录。 */
@@ -749,7 +811,10 @@ export function removeBuilding(state: CitySimState, id: number): boolean {
     state.jobAssignments = state.jobAssignments.filter(
       (row) => row.residentialId !== id && row.employerId !== id,
     );
+    state.jobAssignmentsVersion += 1;
   }
+  state.buildingsVersion += 1;
+  markBuildingDerivedDirty(state, prev);
   return true;
 }
 
@@ -773,6 +838,7 @@ export function upsertFacility(state: CitySimState, facility: SyncFacilityObject
   if (isRoadBridgingFacility(facility)) {
     state.roadGraphDirty = true;
   }
+  markFacilityDerivedDirty(state);
 }
 
 /** 移除设施对象并清理其派生格层占位。 */
@@ -784,6 +850,7 @@ export function removeFacility(state: CitySimState, id: number): boolean {
   if (isRoadBridgingFacility(prev)) {
     state.roadGraphDirty = true;
   }
+  markFacilityDerivedDirty(state);
   return true;
 }
 
@@ -833,6 +900,7 @@ export function setForestCleared(state: CitySimState, tileIndex: number, cleared
     state.clearedForestBits[byteIdx] = prevByte & ~bitMask;
     state.clearedForestTiles = Math.max(0, state.clearedForestTiles - 1);
   }
+  state.envTerrainDirty = true;
   return true;
 }
 
@@ -880,6 +948,7 @@ export function applyClearedForestRuns(
     }
   }
   state.clearedForestTiles = total;
+  state.envTerrainDirty = true;
   return total;
 }
 
@@ -896,7 +965,7 @@ export function setIntersectionOverride(
     state.intersections.kind[slot] = encodeIntersectionKind(kind);
     state.intersections.userOverride[slot] = 1;
   }
-  state.roadGraphDirty = true;
+  markRoadDerivedDirty(state);
 }
 
 /** 移除指定格子的路口类型覆写并标脏路网图。 */
@@ -907,7 +976,7 @@ export function clearIntersectionOverride(state: CitySimState, tileIndex: number
   if (slot !== undefined) {
     state.intersections.userOverride[slot] = 0;
   }
-  state.roadGraphDirty = true;
+  markRoadDerivedDirty(state);
   return true;
 }
 
@@ -951,6 +1020,8 @@ export function rebuildZoneGrids(state: CitySimState): void {
       state.densityGrid.fill(dCode, start, end);
     }
   }
+  state.zoneCandidatesDirty = true;
+  state.utilitiesDirty = true;
 }
 
 /** 将当前 `zoneGrid` 与 `densityGrid` 压缩为规范化 RLE 段并写回 `state.zonePatches`。 */
@@ -981,6 +1052,8 @@ export function syncZonePatchesFromGrids(state: CitySimState): ZonePatch[] {
     i = end;
   }
   state.zonePatches = patches;
+  state.zoneCandidatesDirty = true;
+  state.utilitiesDirty = true;
   return patches;
 }
 

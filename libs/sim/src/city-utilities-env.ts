@@ -5,19 +5,20 @@
  */
 
 import type { SyncBuilding, SyncFacilityObject } from '@city-link/protocol';
-import { getBuildingCategorySpec, isMallCategory } from './building-catalog';
 import { decodeZoneType } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { integerSqrt } from './config/validate-helpers';
 import { clampInt, floorDiv, mulDivFloor } from './fixed-math';
 import {
-  buildRoadTileGraphLookup,
   computeBuildingUtilityUsage,
-  ensureBuildingRuntime,
   ensureRoadGraphFresh,
   findRectRoadContact,
-  getSortedBuildings,
+  getBuildingDenseIndex,
+  getCachedBuildingRoadContact,
+  getCachedRoadTileGraphLookup,
+  getJobAssignmentsCache,
+  getOrInitDenseRuntime,
   getSortedFacilities,
   hasStateRewardBuilding,
   i16At,
@@ -33,7 +34,7 @@ import {
   u32At,
   u8At,
 } from './sim-helpers';
-import type { RoadMultiSourceSeed, RoadTileGraphLookup } from './sim-helpers';
+import type { BuildingDenseIndex, RoadMultiSourceSeed, RoadTileGraphLookup } from './sim-helpers';
 import { SIM_MAP_SIZE, SIM_TILE_COUNT } from './sim-state';
 import type { CitySimState } from './sim-state';
 import { isObjectOperational } from './sync-costs';
@@ -87,23 +88,98 @@ const BFS_QUEUE = new Uint16Array(SIM_TILE_COUNT);
 const IND_POLL_GRID = new Int32Array(SIM_TILE_COUNT);
 const ENV_ACCUM_GRID = new Int32Array(SIM_TILE_COUNT);
 
-interface CircleStampTable {
+const COUNTING_SORT_MAX_DIST = 4_096;
+const UTIL_COUNT_BUCKETS = new Int32Array(COUNTING_SORT_MAX_DIST);
+
+interface UtilScratchBuffers {
+  waterSlots: Int32Array;
+  waterComp: Int32Array;
+  waterDist: Int32Array;
+  waterUsage: Int32Array;
+  powerSlots: Int32Array;
+  powerComp: Int32Array;
+  powerDist: Int32Array;
+  powerUsage: Int32Array;
+  sortedOrder: Int32Array;
+}
+
+const UTIL_SCRATCH: UtilScratchBuffers = {
+  waterSlots: new Int32Array(16_384),
+  waterComp: new Int32Array(16_384),
+  waterDist: new Int32Array(16_384),
+  waterUsage: new Int32Array(16_384),
+  powerSlots: new Int32Array(16_384),
+  powerComp: new Int32Array(16_384),
+  powerDist: new Int32Array(16_384),
+  powerUsage: new Int32Array(16_384),
+  sortedOrder: new Int32Array(16_384),
+};
+
+function ensureUtilScratchCapacity(minCap: number): UtilScratchBuffers {
+  if (UTIL_SCRATCH.waterSlots.length >= minCap) return UTIL_SCRATCH;
+  let cap = UTIL_SCRATCH.waterSlots.length;
+  while (cap < minCap) cap <<= 1;
+  UTIL_SCRATCH.waterSlots = new Int32Array(cap);
+  UTIL_SCRATCH.waterComp = new Int32Array(cap);
+  UTIL_SCRATCH.waterDist = new Int32Array(cap);
+  UTIL_SCRATCH.waterUsage = new Int32Array(cap);
+  UTIL_SCRATCH.powerSlots = new Int32Array(cap);
+  UTIL_SCRATCH.powerComp = new Int32Array(cap);
+  UTIL_SCRATCH.powerDist = new Int32Array(cap);
+  UTIL_SCRATCH.powerUsage = new Int32Array(cap);
+  UTIL_SCRATCH.sortedOrder = new Int32Array(cap);
+  return UTIL_SCRATCH;
+}
+
+interface CityEnvUtilitiesCache {
+  readonly terrainBaseGrid: Int32Array;
+  terrainRef: SimTerrainView | null;
+  terrainBuilt: boolean;
+  lastEnvAvgVersion: number;
+  lastUtilitiesSummary: UtilitiesSummary | null;
+  lastNearbyMallSummary: NearbyMallSummary | null;
+}
+
+const ENV_UTILITIES_CACHE = new WeakMap<CitySimState, CityEnvUtilitiesCache>();
+
+function getOrCreateEnvUtilitiesCache(state: CitySimState): CityEnvUtilitiesCache {
+  let cache = ENV_UTILITIES_CACHE.get(state);
+  if (!cache) {
+    cache = {
+      terrainBaseGrid: new Int32Array(SIM_TILE_COUNT),
+      terrainRef: null,
+      terrainBuilt: false,
+      lastEnvAvgVersion: -1,
+      lastUtilitiesSummary: null,
+      lastNearbyMallSummary: null,
+    };
+    ENV_UTILITIES_CACHE.set(state, cache);
+  }
+  return cache;
+}
+
+interface StampedScoreTable {
+  readonly radius: number;
   readonly dx: Int8Array;
   readonly dy: Int8Array;
-  /** 距离衰减比例（0..10_000 bps），线性衰减 `(r - d) / r`。 */
-  readonly decayBps: Uint16Array;
+  readonly offset: Int32Array;
+  readonly delta: Int16Array;
   readonly length: number;
 }
 
-const CIRCLE_STAMP_CACHE = new Map<number, CircleStampTable>();
+const STAMPED_SCORE_CACHE = new Map<number, StampedScoreTable>();
 
-function getCircleStampTable(radius: number): CircleStampTable {
-  const cached = CIRCLE_STAMP_CACHE.get(radius);
+function getStampedScoreTable(radius: number, centerScore: number): StampedScoreTable {
+  const key = radius * 131_072 + (centerScore + 65_536);
+  const cached = STAMPED_SCORE_CACHE.get(key);
   if (cached) return cached;
   const r2 = radius * radius;
+  const absCenter = Math.abs(centerScore);
+  const sign = centerScore < 0 ? -1 : 1;
   const dxList: number[] = [];
   const dyList: number[] = [];
-  const decayList: number[] = [];
+  const offsetList: number[] = [];
+  const deltaList: number[] = [];
   for (let dy = -radius; dy <= radius; dy++) {
     for (let dx = -radius; dx <= radius; dx++) {
       const dist2 = dx * dx + dy * dy;
@@ -112,18 +188,23 @@ function getCircleStampTable(radius: number): CircleStampTable {
       const radiusScaled = radius * 10;
       const decayBps = floorDiv((radiusScaled - distScaled) * BPS_SCALE, radiusScaled);
       if (decayBps <= 0) continue;
+      const mag = Math.trunc((absCenter * decayBps) / BPS_SCALE);
+      if (mag === 0) continue;
       dxList.push(dx);
       dyList.push(dy);
-      decayList.push(decayBps);
+      offsetList.push((dy << 8) + dx);
+      deltaList.push(sign * mag);
     }
   }
-  const table: CircleStampTable = {
+  const table: StampedScoreTable = {
+    radius,
     dx: Int8Array.from(dxList),
     dy: Int8Array.from(dyList),
-    decayBps: Uint16Array.from(decayList),
+    offset: Int32Array.from(offsetList),
+    delta: Int16Array.from(deltaList),
     length: dxList.length,
   };
-  CIRCLE_STAMP_CACHE.set(radius, table);
+  STAMPED_SCORE_CACHE.set(key, table);
   return table;
 }
 
@@ -191,28 +272,67 @@ function fillBuildingMask(mask: Uint8Array, b: SyncBuilding): void {
   }
 }
 
-interface UtilityDemandEntry {
-  readonly building: SyncBuilding;
-  readonly comp: number;
-  readonly dist: number;
-  readonly usage: number;
+function buildSortedUtilityOrder(
+  count: number,
+  dists: Int32Array,
+  maxDist: number,
+  order: Int32Array,
+): void {
+  if (maxDist < COUNTING_SORT_MAX_DIST) {
+    UTIL_COUNT_BUCKETS.fill(0, 0, maxDist + 1);
+    for (let i = 0; i < count; i++) {
+      const d = i32At(dists, i);
+      UTIL_COUNT_BUCKETS[d] = i32At(UTIL_COUNT_BUCKETS, d) + 1;
+    }
+    let acc = 0;
+    for (let d = 0; d <= maxDist; d++) {
+      const c = i32At(UTIL_COUNT_BUCKETS, d);
+      UTIL_COUNT_BUCKETS[d] = acc;
+      acc += c;
+    }
+    for (let i = 0; i < count; i++) {
+      const d = i32At(dists, i);
+      const pos = i32At(UTIL_COUNT_BUCKETS, d);
+      order[pos] = i;
+      UTIL_COUNT_BUCKETS[d] = pos + 1;
+    }
+    return;
+  }
+  const idxArr = new Array<number>(count);
+  for (let i = 0; i < count; i++) idxArr[i] = i;
+  idxArr.sort((a, b) => i32At(dists, a) - i32At(dists, b) || a - b);
+  for (let i = 0; i < count; i++) order[i] = idxArr[i] ?? 0;
 }
 
-function allocateSingleUtility(
-  entries: UtilityDemandEntry[],
+function allocateSingleUtilityFlat(
+  index: BuildingDenseIndex,
+  data: {
+    count: number;
+    slots: Int32Array;
+    comps: Int32Array;
+    dists: Int32Array;
+    usages: Int32Array;
+    maxDist: number;
+    order: Int32Array;
+  },
   remByComp: Int32Array,
   mask: Uint8Array,
 ): { usedTotal: number; suppliedCount: number } {
-  entries.sort((a, b) => a.dist - b.dist || a.building.id - b.building.id);
+  if (data.count === 0) return { usedTotal: 0, suppliedCount: 0 };
+  buildSortedUtilityOrder(data.count, data.dists, data.maxDist, data.order);
   let usedTotal = 0;
   let suppliedCount = 0;
-  for (const item of entries) {
-    const rem = remByComp[item.comp] ?? 0;
-    if (rem < item.usage) continue;
-    remByComp[item.comp] = rem - item.usage;
-    usedTotal += item.usage;
+  for (let i = 0; i < data.count; i++) {
+    const k = i32At(data.order, i);
+    const comp = i32At(data.comps, k);
+    const usage = i32At(data.usages, k);
+    const rem = remByComp[comp] ?? 0;
+    if (rem < usage) continue;
+    remByComp[comp] = rem - usage;
+    usedTotal += usage;
     suppliedCount += 1;
-    fillBuildingMask(mask, item.building);
+    const b = index.all[i32At(data.slots, k)];
+    if (b) fillBuildingMask(mask, b);
   }
   return { usedTotal, suppliedCount };
 }
@@ -352,6 +472,114 @@ function collectUtilityPlants(
   };
 }
 
+function recordBuildingPowerDemand(
+  buf: UtilScratchBuffers,
+  pCount: number,
+  pMaxDist: number,
+  slot: number,
+  entry: { comp: number; usage: number; dist: number },
+): { pCount: number; pMaxDist: number } {
+  if (entry.dist >= ROAD_DIST_INF) return { pCount, pMaxDist };
+  buf.powerSlots[pCount] = slot;
+  buf.powerComp[pCount] = entry.comp;
+  buf.powerDist[pCount] = entry.dist;
+  buf.powerUsage[pCount] = entry.usage;
+  return { pCount: pCount + 1, pMaxDist: entry.dist > pMaxDist ? entry.dist : pMaxDist };
+}
+
+function collectBuildingUtilityDemands(
+  state: CitySimState,
+  index: BuildingDenseIndex,
+  lookup: RoadTileGraphLookup,
+  shortest: {
+    water: ReturnType<typeof runMultiSourceRoadDijkstra>;
+    power: ReturnType<typeof runMultiSourceRoadDijkstra>;
+  },
+  config: BalanceConfig,
+): { wCount: number; wMaxDist: number; pCount: number; pMaxDist: number; buf: UtilScratchBuffers } {
+  const buf = ensureUtilScratchCapacity(Math.max(16, index.count));
+  let wCount = 0;
+  let wMaxDist = 0;
+  let pCount = 0;
+  let pMaxDist = 0;
+  for (let slot = 0; slot < index.count; slot++) {
+    const b = index.all[slot];
+    if (!b) continue;
+    const contact = getCachedBuildingRoadContact(state, index, slot, lookup);
+    if (!contact || contact.componentId < 0) continue;
+    const usage = computeBuildingUtilityUsage(b, config);
+    const wDist = queryNearestSourceFromContact(shortest.water, contact).dist;
+    if (wDist < ROAD_DIST_INF) {
+      buf.waterSlots[wCount] = slot;
+      buf.waterComp[wCount] = contact.componentId;
+      buf.waterDist[wCount] = wDist;
+      buf.waterUsage[wCount] = usage;
+      if (wDist > wMaxDist) wMaxDist = wDist;
+      wCount += 1;
+    }
+    if (u8At(index.requiresPower, slot) !== 0) {
+      const pDist = queryNearestSourceFromContact(shortest.power, contact).dist;
+      const next = recordBuildingPowerDemand(buf, pCount, pMaxDist, slot, {
+        comp: contact.componentId,
+        usage,
+        dist: pDist,
+      });
+      pCount = next.pCount;
+      pMaxDist = next.pMaxDist;
+    }
+  }
+  return { wCount, wMaxDist, pCount, pMaxDist, buf };
+}
+
+const EMPTY_UTILITIES_SUMMARY: UtilitiesSummary = {
+  waterCapacityTotal: 0,
+  waterUsedTotal: 0,
+  powerCapacityTotal: 0,
+  powerUsedTotal: 0,
+  wateredBuildingCount: 0,
+  poweredBuildingCount: 0,
+};
+
+function allocateCityUtilitiesFlat(
+  index: BuildingDenseIndex,
+  d: ReturnType<typeof collectBuildingUtilityDemands>,
+  plants: ReturnType<typeof collectUtilityPlants>,
+  state: CitySimState,
+): {
+  waterRes: { usedTotal: number; suppliedCount: number };
+  powerRes: { usedTotal: number; suppliedCount: number };
+} {
+  const waterRes = allocateSingleUtilityFlat(
+    index,
+    {
+      count: d.wCount,
+      slots: d.buf.waterSlots,
+      comps: d.buf.waterComp,
+      dists: d.buf.waterDist,
+      usages: d.buf.waterUsage,
+      maxDist: d.wMaxDist,
+      order: d.buf.sortedOrder,
+    },
+    plants.waterCapByComp,
+    state.waterMask,
+  );
+  const powerRes = allocateSingleUtilityFlat(
+    index,
+    {
+      count: d.pCount,
+      slots: d.buf.powerSlots,
+      comps: d.buf.powerComp,
+      dists: d.buf.powerDist,
+      usages: d.buf.powerUsage,
+      maxDist: d.pMaxDist,
+      order: d.buf.sortedOrder,
+    },
+    plants.powerCapByComp,
+    state.powerMask,
+  );
+  return { waterRes, powerRes };
+}
+
 /**
  * 按路网连通分片重算全城水电供应并刷新 `state.waterMask` 与 `state.powerMask`。
  *
@@ -363,53 +591,32 @@ export function recomputeUtilities(
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): UtilitiesSummary {
   const graph = ensureRoadGraphFresh(state, config);
+  const cache = getOrCreateEnvUtilitiesCache(state);
   state.waterMask.fill(0);
   state.powerMask.fill(0);
-
   if (graph.componentCount === 0) {
-    return {
-      waterCapacityTotal: 0,
-      waterUsedTotal: 0,
-      powerCapacityTotal: 0,
-      powerUsedTotal: 0,
-      wateredBuildingCount: 0,
-      poweredBuildingCount: 0,
-    };
+    state.utilitiesDirty = false;
+    cache.lastUtilitiesSummary = EMPTY_UTILITIES_SUMMARY;
+    return EMPTY_UTILITIES_SUMMARY;
   }
 
-  const lookup = buildRoadTileGraphLookup(state);
+  const index = getBuildingDenseIndex(state);
+  const lookup = getCachedRoadTileGraphLookup(state);
   const plants = collectUtilityPlants(state, lookup, graph.componentCount, config);
   const waterShortest = runMultiSourceRoadDijkstra(graph, plants.waterSeeds);
   const powerShortest = runMultiSourceRoadDijkstra(graph, plants.powerSeeds);
-
-  const waterEntries: UtilityDemandEntry[] = [];
-  const powerEntries: UtilityDemandEntry[] = [];
-
-  for (const b of getSortedBuildings(state)) {
-    const contact = findRectRoadContact(lookup, b, b.doorRoadId);
-    if (!contact || contact.componentId < 0) continue;
-    const usage = computeBuildingUtilityUsage(b, config);
-    const wQuery = queryNearestSourceFromContact(waterShortest, contact);
-    if (wQuery.dist < ROAD_DIST_INF) {
-      waterEntries.push({ building: b, comp: contact.componentId, dist: wQuery.dist, usage });
-    }
-    const spec = getBuildingCategorySpec(b.category);
-    const needsPower = spec ? spec.requiresPower : b.type !== 'agricultural';
-    if (needsPower) {
-      const pQuery = queryNearestSourceFromContact(powerShortest, contact);
-      if (pQuery.dist < ROAD_DIST_INF) {
-        powerEntries.push({ building: b, comp: contact.componentId, dist: pQuery.dist, usage });
-      }
-    }
-  }
-
-  const waterRes = allocateSingleUtility(waterEntries, plants.waterCapByComp, state.waterMask);
-  const powerRes = allocateSingleUtility(powerEntries, plants.powerCapByComp, state.powerMask);
-
+  const d = collectBuildingUtilityDemands(
+    state,
+    index,
+    lookup,
+    { water: waterShortest, power: powerShortest },
+    config,
+  );
+  const { waterRes, powerRes } = allocateCityUtilitiesFlat(index, d, plants, state);
   propagateEmptyZoneUtilityMask(state, lookup, plants.waterCapByComp, state.waterMask, config);
   propagateEmptyZoneUtilityMask(state, lookup, plants.powerCapByComp, state.powerMask, config);
 
-  return {
+  const summary: UtilitiesSummary = {
     waterCapacityTotal: plants.waterCapacityTotal,
     waterUsedTotal: waterRes.usedTotal,
     powerCapacityTotal: plants.powerCapacityTotal,
@@ -417,6 +624,22 @@ export function recomputeUtilities(
     wateredBuildingCount: waterRes.suppliedCount,
     poweredBuildingCount: powerRes.suppliedCount,
   };
+  state.utilitiesDirty = false;
+  state.zoneCandidatesDirty = true;
+  cache.lastUtilitiesSummary = summary;
+  return summary;
+}
+
+/** 仅在水电或路网标脏时重算水电供应，稳态直接返回缓存汇总（O(1)）。 */
+export function ensureUtilitiesFresh(
+  state: CitySimState,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): UtilitiesSummary {
+  const cache = getOrCreateEnvUtilitiesCache(state);
+  if (!state.utilitiesDirty && !state.roadGraphDirty && cache.lastUtilitiesSummary) {
+    return cache.lastUtilitiesSummary;
+  }
+  return recomputeUtilities(state, config);
 }
 
 function addMultiSourceLinearBfsBonus(
@@ -445,6 +668,7 @@ function addMultiSourceLinearBfsBonus(
 function applyWaterAndForestEnv(
   state: CitySimState,
   terrain: SimTerrainView,
+  target: Int32Array,
   config: BalanceConfig,
 ): void {
   const { waterEdge, forest } = config.growth.environment.sources;
@@ -458,7 +682,7 @@ function applyWaterAndForestEnv(
       wTail += 1;
     }
   }
-  addMultiSourceLinearBfsBonus(wTail, waterEdge.radius, waterEdge.centerScore, ENV_ACCUM_GRID);
+  addMultiSourceLinearBfsBonus(wTail, waterEdge.radius, waterEdge.centerScore, target);
 
   BFS_DIST.fill(-1);
   let fTail = 0;
@@ -469,7 +693,7 @@ function applyWaterAndForestEnv(
       fTail += 1;
     }
   }
-  addMultiSourceLinearBfsBonus(fTail, forest.radius, forest.centerScore, ENV_ACCUM_GRID);
+  addMultiSourceLinearBfsBonus(fTail, forest.radius, forest.centerScore, target);
 }
 
 function seedParkFootprintToBfs(fac: SyncFacilityObject, tail: number): number {
@@ -500,6 +724,35 @@ function applyParkEnv(state: CitySimState, config: BalanceConfig): void {
   addMultiSourceLinearBfsBonus(tail, parkSrc.radius, parkSrc.centerScore, ENV_ACCUM_GRID);
 }
 
+function stampCircleInterior(grid: Int32Array, base: number, table: StampedScoreTable): void {
+  const offsets = table.offset;
+  const delta = table.delta;
+  const len = table.length;
+  for (let i = 0; i < len; i++) {
+    const idx = base + (offsets[i] ?? 0);
+    grid[idx] = (grid[idx] ?? 0) + (delta[i] ?? 0);
+  }
+}
+
+function stampCircleClipped(
+  grid: Int32Array,
+  cx: number,
+  cy: number,
+  table: StampedScoreTable,
+): void {
+  const dxArr = table.dx;
+  const dyArr = table.dy;
+  const delta = table.delta;
+  const len = table.length;
+  for (let i = 0; i < len; i++) {
+    const nx = cx + (dxArr[i] ?? 0);
+    const ny = cy + (dyArr[i] ?? 0);
+    if (nx < 0 || ny < 0 || nx >= SIM_MAP_SIZE || ny >= SIM_MAP_SIZE) continue;
+    const idx = (ny << 8) | nx;
+    grid[idx] = (grid[idx] ?? 0) + (delta[i] ?? 0);
+  }
+}
+
 function stampCircleScore(
   grid: Int32Array,
   cx: number,
@@ -508,16 +761,11 @@ function stampCircleScore(
   centerScore: number,
 ): void {
   if (radius <= 0 || centerScore === 0) return;
-  const table = getCircleStampTable(radius);
-  const absCenter = Math.abs(centerScore);
-  const sign = centerScore < 0 ? -1 : 1;
-  for (let i = 0; i < table.length; i++) {
-    const nx = cx + i8At(table.dx, i);
-    const ny = cy + i8At(table.dy, i);
-    if (nx < 0 || ny < 0 || nx >= SIM_MAP_SIZE || ny >= SIM_MAP_SIZE) continue;
-    const mag = Math.trunc((absCenter * u16At(table.decayBps, i)) / BPS_SCALE);
-    const idx = (ny << 8) | nx;
-    grid[idx] = i32At(grid, idx) + sign * mag;
+  const table = getStampedScoreTable(radius, centerScore);
+  if (cx >= radius && cx < SIM_MAP_SIZE - radius && cy >= radius && cy < SIM_MAP_SIZE - radius) {
+    stampCircleInterior(grid, (cy << 8) | cx, table);
+  } else {
+    stampCircleClipped(grid, cx, cy, table);
   }
 }
 
@@ -540,16 +788,14 @@ function zeroCircleGrid(grid: Int32Array, cx: number, cy: number, radius: number
   }
 }
 
-function resolveIndustrialPollutionSpec(
-  b: SyncBuilding,
+function resolvePollutionSpecByCode(
+  code: number,
   config: BalanceConfig,
 ): { radius: number; centerScore: number } | undefined {
-  if (!isObjectOperational(b.status)) return undefined;
-  const spec = getBuildingCategorySpec(b.category);
-  if (!spec || spec.pollution === 'none') return undefined;
+  if (code === 0) return undefined;
   const s = config.growth.environment.sources;
-  if (spec.pollution === 'heavy') return s.heavyIndustrialPollution;
-  if (spec.pollution === 'medium') return s.mediumIndustrialPollution;
+  if (code === 3) return s.heavyIndustrialPollution;
+  if (code === 2) return s.mediumIndustrialPollution;
   return s.lightIndustrialPollution;
 }
 
@@ -573,10 +819,18 @@ function clearWetlandParkPollution(state: CitySimState): void {
 function applyIndustrialPollutionEnv(state: CitySimState, config: BalanceConfig): void {
   IND_POLL_GRID.fill(0);
   const ecoMultBps = hasStateRewardBuilding(state, 'eco_center') ? 7_000 : BPS_SCALE;
+  const index = getBuildingDenseIndex(state);
+  let anyPolluter = false;
 
-  for (const b of state.buildings.values()) {
-    const src = resolveIndustrialPollutionSpec(b, config);
+  for (let i = 0; i < index.employerSlots.length; i++) {
+    const slot = i32At(index.employerSlots, i);
+    const code = u8At(index.pollutionCode, slot);
+    if (code === 0) continue;
+    const b = index.all[slot];
+    if (!b || !isObjectOperational(b.status)) continue;
+    const src = resolvePollutionSpecByCode(code, config);
     if (!src) continue;
+    anyPolluter = true;
     const scaledScore = -mulDivFloor(Math.abs(src.centerScore), ecoMultBps, BPS_SCALE);
     stampCircleScore(
       IND_POLL_GRID,
@@ -586,6 +840,7 @@ function applyIndustrialPollutionEnv(state: CitySimState, config: BalanceConfig)
       scaledScore,
     );
   }
+  if (!anyPolluter) return;
   clearWetlandParkPollution(state);
   for (let i = 0; i < SIM_TILE_COUNT; i++) {
     ENV_ACCUM_GRID[i] = i32At(ENV_ACCUM_GRID, i) + i32At(IND_POLL_GRID, i);
@@ -656,17 +911,86 @@ function applyRewardSideEffectEnv(
 }
 
 function updateBuildingEnvAverages(state: CitySimState): void {
-  for (const b of getSortedBuildings(state)) {
+  const index = getBuildingDenseIndex(state);
+  const envGrid = state.envScoreGrid;
+  for (let slot = 0; slot < index.count; slot++) {
+    const b = index.all[slot];
+    if (!b) continue;
     let sum = 0;
     const area = Math.max(1, b.width * b.depth);
     for (let dy = 0; dy < b.depth; dy++) {
       const row = (b.anchorY + dy) * SIM_MAP_SIZE;
       for (let dx = 0; dx < b.width; dx++) {
-        sum += state.envScoreGrid[row + b.anchorX + dx] ?? 0;
+        sum += i16At(envGrid, row + b.anchorX + dx);
       }
     }
-    const rt = ensureBuildingRuntime(state, b);
+    const rt = getOrInitDenseRuntime(state, index, slot);
     rt.envAvg = Math.trunc(sum / area);
+  }
+  getOrCreateEnvUtilitiesCache(state).lastEnvAvgVersion = index.version;
+}
+
+function rebuildEnvTerrainBaseline(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  config: BalanceConfig,
+): void {
+  const cache = getOrCreateEnvUtilitiesCache(state);
+  cache.terrainBaseGrid.fill(0);
+  applyWaterAndForestEnv(state, terrain, cache.terrainBaseGrid, config);
+  cache.terrainRef = terrain;
+  cache.terrainBuilt = true;
+  state.envTerrainDirty = false;
+  state.envDynamicDirty = true;
+}
+
+function rebuildEnvDynamicLayer(state: CitySimState, config: BalanceConfig): void {
+  const cache = getOrCreateEnvUtilitiesCache(state);
+  ENV_ACCUM_GRID.set(cache.terrainBaseGrid);
+  applyParkEnv(state, config);
+  applyIndustrialPollutionEnv(state, config);
+  applyFacilityPollutionAndNoiseEnv(state, config);
+
+  const citywideBonus = clampInt(
+    sumStateRewardAddBonus(state, 'citywide_env', config),
+    0,
+    config.growth.environment.maxCitywideRewardBonus,
+  );
+  const envGrid = state.envScoreGrid;
+  for (let i = 0; i < SIM_TILE_COUNT; i++) {
+    envGrid[i] = clampInt(i32At(ENV_ACCUM_GRID, i) + citywideBonus, MIN_INT16, MAX_INT16);
+  }
+  updateBuildingEnvAverages(state);
+  state.envDynamicDirty = false;
+  state.zoneCandidatesDirty = true;
+}
+
+/** 仅在地形首次绑定或森林位图变化时重算水边+森林静态基线场（稳态 O(1)）。 */
+export function ensureEnvTerrainFresh(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): void {
+  const cache = getOrCreateEnvUtilitiesCache(state);
+  if (state.envTerrainDirty || !cache.terrainBuilt || cache.terrainRef !== terrain) {
+    rebuildEnvTerrainBaseline(state, terrain, config);
+  }
+}
+
+/** 仅在污染/绿化/设施源变化时叠加动态环境层并刷新建筑 `envAvg`（稳态 O(1)）。 */
+export function ensureEnvDynamicFresh(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): void {
+  ensureEnvTerrainFresh(state, terrain, config);
+  const cache = getOrCreateEnvUtilitiesCache(state);
+  if (state.envDynamicDirty) {
+    rebuildEnvDynamicLayer(state, config);
+    return;
+  }
+  if (cache.lastEnvAvgVersion !== state.buildingsVersion) {
+    updateBuildingEnvAverages(state);
   }
 }
 
@@ -678,26 +1002,8 @@ export function recomputeEnvironmentField(
   terrain: SimTerrainView,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): void {
-  ENV_ACCUM_GRID.fill(0);
-  applyWaterAndForestEnv(state, terrain, config);
-  applyParkEnv(state, config);
-  applyIndustrialPollutionEnv(state, config);
-  applyFacilityPollutionAndNoiseEnv(state, config);
-
-  const citywideBonus = clampInt(
-    sumStateRewardAddBonus(state, 'citywide_env', config),
-    0,
-    config.growth.environment.maxCitywideRewardBonus,
-  );
-  for (let i = 0; i < SIM_TILE_COUNT; i++) {
-    state.envScoreGrid[i] = clampInt(
-      (ENV_ACCUM_GRID[i] ?? 0) + citywideBonus,
-      MIN_INT16,
-      MAX_INT16,
-    );
-  }
-
-  updateBuildingEnvAverages(state);
+  rebuildEnvTerrainBaseline(state, terrain, config);
+  rebuildEnvDynamicLayer(state, config);
 }
 
 /**
@@ -719,14 +1025,16 @@ export function getResidentialEnvIncomeStarCap(
 
 function collectActiveMallSeeds(
   state: CitySimState,
+  index: BuildingDenseIndex,
   lookup: RoadTileGraphLookup,
 ): RoadMultiSourceSeed[] {
   const mallSeeds: RoadMultiSourceSeed[] = [];
-  for (const b of getSortedBuildings(state)) {
-    if (b.type !== 'commercial' || !isMallCategory(b.category) || !isObjectOperational(b.status)) {
-      continue;
-    }
-    const contact = findRectRoadContact(lookup, b, b.doorRoadId);
+  for (let i = 0; i < index.employerSlots.length; i++) {
+    const slot = i32At(index.employerSlots, i);
+    if (u8At(index.isMall, slot) === 0) continue;
+    const b = index.all[slot];
+    if (b?.type !== 'commercial' || !isObjectOperational(b.status)) continue;
+    const contact = getCachedBuildingRoadContact(state, index, slot, lookup);
     if (!contact) continue;
     mallSeeds.push({
       sourceId: b.id,
@@ -749,25 +1057,54 @@ export function recomputeNearbyMallMask(
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): NearbyMallSummary {
   const graph = ensureRoadGraphFresh(state, config);
+  const cache = getOrCreateEnvUtilitiesCache(state);
   state.nearbyMallMask.fill(0);
-  if (graph.nodeCount === 0) return { activeMallCount: 0, coveredResidentialCount: 0 };
+  if (graph.nodeCount === 0) {
+    const empty: NearbyMallSummary = { activeMallCount: 0, coveredResidentialCount: 0 };
+    state.nearbyMallDirty = false;
+    cache.lastNearbyMallSummary = empty;
+    return empty;
+  }
 
-  const lookup = buildRoadTileGraphLookup(state);
-  const mallSeeds = collectActiveMallSeeds(state, lookup);
-  if (mallSeeds.length === 0) return { activeMallCount: 0, coveredResidentialCount: 0 };
+  const index = getBuildingDenseIndex(state);
+  const lookup = getCachedRoadTileGraphLookup(state);
+  const mallSeeds = collectActiveMallSeeds(state, index, lookup);
+  if (mallSeeds.length === 0) {
+    const empty: NearbyMallSummary = { activeMallCount: 0, coveredResidentialCount: 0 };
+    state.nearbyMallDirty = false;
+    cache.lastNearbyMallSummary = empty;
+    return empty;
+  }
 
   const maxDist = config.growth.nearbyMallMaxRoadDistance;
   const shortest = runMultiSourceRoadDijkstra(graph, mallSeeds, maxDist);
   let coveredResidentialCount = 0;
-  for (const b of getSortedBuildings(state)) {
-    if (b.type !== 'residential') continue;
-    const contact = findRectRoadContact(lookup, b, b.doorRoadId);
+  for (let i = 0; i < index.residentialSlots.length; i++) {
+    const slot = i32At(index.residentialSlots, i);
+    const b = index.all[slot];
+    if (!b) continue;
+    const contact = getCachedBuildingRoadContact(state, index, slot, lookup);
     if (contact && queryNearestSourceFromContact(shortest, contact).dist <= maxDist) {
       fillBuildingMask(state.nearbyMallMask, b);
       coveredResidentialCount += 1;
     }
   }
-  return { activeMallCount: mallSeeds.length, coveredResidentialCount };
+  const summary: NearbyMallSummary = { activeMallCount: mallSeeds.length, coveredResidentialCount };
+  state.nearbyMallDirty = false;
+  cache.lastNearbyMallSummary = summary;
+  return summary;
+}
+
+/** 仅在路网或建筑标脏时重算就近商场覆盖掩码，稳态直接返回缓存汇总（O(1)）。 */
+export function ensureNearbyMallFresh(
+  state: CitySimState,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): NearbyMallSummary {
+  const cache = getOrCreateEnvUtilitiesCache(state);
+  if (!state.nearbyMallDirty && !state.roadGraphDirty && cache.lastNearbyMallSummary) {
+    return cache.lastNearbyMallSummary;
+  }
+  return recomputeNearbyMallMask(state, config);
 }
 
 /** 将满意度整数分（0..1000）映射为五档枚举（0=很差..4=很好）。 */
@@ -783,73 +1120,12 @@ export function getSatisfactionTier(
   return 4;
 }
 
-interface ResJobSatMetrics {
-  employed: number;
-  underemployedBy2Plus: number;
-  weightedExcessCommute: number;
+function rdI32Local(arr: Int32Array, idx: number): number {
+  return arr[idx] ?? 0;
 }
 
-function collectResidentialJobSatMetrics(
-  state: CitySimState,
-  longCommuteThreshold: number,
-): Map<number, ResJobSatMetrics> {
-  const map = new Map<number, ResJobSatMetrics>();
-  for (const row of state.jobAssignments) {
-    if (row.count <= 0) continue;
-    let m = map.get(row.residentialId);
-    if (!m) {
-      m = { employed: 0, underemployedBy2Plus: 0, weightedExcessCommute: 0 };
-      map.set(row.residentialId, m);
-    }
-    m.employed += row.count;
-    const emp = state.buildings.get(row.employerId);
-    if (emp && row.edu - (emp.stars - 1) >= 2) {
-      m.underemployedBy2Plus += row.count;
-    }
-    if (row.commuteMinutes > longCommuteThreshold) {
-      m.weightedExcessCommute += row.count * (row.commuteMinutes - longCommuteThreshold);
-    }
-  }
-  return map;
-}
-
-function computeEnvSatContribution(envAvg: number, config: BalanceConfig): number {
-  const f = config.growth.satisfaction.factors;
-  if (envAvg > 0) {
-    return Math.min(f.envPositiveCap, floorDiv(envAvg * f.envPositivePer10, 10));
-  }
-  if (envAvg < 0) {
-    return -floorDiv(-envAvg * Math.abs(f.envNegativePer10), 10);
-  }
-  return 0;
-}
-
-function computeEmploymentSatContribution(
-  totalPop: number,
-  metrics: ResJobSatMetrics | undefined,
-  config: BalanceConfig,
-): number {
-  if (totalPop <= 0) return 0;
-  const f = config.growth.satisfaction.factors;
-  const employed = metrics?.employed ?? 0;
-  const unemployed = Math.max(0, totalPop - employed);
-  let delta = -mulDivFloor(unemployed, Math.abs(f.unemployedPenalty), totalPop);
-  if (metrics && metrics.underemployedBy2Plus > 0) {
-    delta -= mulDivFloor(
-      metrics.underemployedBy2Plus,
-      Math.abs(f.underemployedBy2PlusPenalty),
-      totalPop,
-    );
-  }
-  if (metrics && metrics.weightedExcessCommute > 0 && employed > 0) {
-    const avgExcess = floorDiv(metrics.weightedExcessCommute, employed);
-    const commutePen = Math.min(
-      Math.abs(f.commuteMaxPenalty),
-      floorDiv(avgExcess * Math.abs(f.commutePenaltyPer10Min), 10),
-    );
-    delta -= commutePen;
-  }
-  return delta;
+function clampLocal(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
 }
 
 interface RewardSatFlags {
@@ -871,40 +1147,167 @@ function computeRewardSatContribution(
   }
   if (flags.culturalBonus > 0 && totalPop > 0) {
     const highEdu = b.residentsByEdu[2] + b.residentsByEdu[3];
-    bonus += mulDivFloor(flags.culturalBonus, highEdu, totalPop);
+    bonus += Math.trunc((flags.culturalBonus * highEdu) / totalPop);
   }
-  return clampInt(bonus, 0, cap);
+  return bonus < 0 ? 0 : bonus > cap ? cap : bonus;
 }
 
-function computeResidentialTargetSatisfaction(
+interface SatLoopParams {
+  readonly waterMask: Uint8Array;
+  readonly powerMask: Uint8Array;
+  readonly nearbyMallMask: Uint8Array;
+  readonly employed: Int32Array;
+  readonly underemp2: Int32Array;
+  readonly excessCommute: Int32Array;
+  readonly basePlusTax: number;
+  readonly missingWaterPenalty: number;
+  readonly missingPowerPenalty: number;
+  readonly nearbyMallBonus: number;
+  readonly envPosPer10: number;
+  readonly envPosCap: number;
+  readonly envNegPer10Abs: number;
+  readonly unempPenAbs: number;
+  readonly u2PenAbs: number;
+  readonly commPenPer10Abs: number;
+  readonly commMaxPenAbs: number;
+  readonly moveRatioBps: number;
+  readonly minScore: number;
+  readonly maxScore: number;
+  readonly maxRewardBonus: number;
+  readonly rewardFlags: RewardSatFlags;
+  readonly hasRewards: boolean;
+}
+
+function buildSatLoopParams(
   state: CitySimState,
-  b: SyncBuilding,
-  metrics: ResJobSatMetrics | undefined,
-  rewardFlags: RewardSatFlags,
+  index: BuildingDenseIndex,
   config: BalanceConfig,
-): number {
+): SatLoopParams {
   const satCfg = config.growth.satisfaction;
   const f = satCfg.factors;
-  const anchorTile = b.anchorY * SIM_MAP_SIZE + b.anchorX;
-  const rt = ensureBuildingRuntime(state, b);
-  const totalPop =
-    b.residentsByEdu[0] + b.residentsByEdu[1] + b.residentsByEdu[2] + b.residentsByEdu[3];
-
-  let target = satCfg.baseScore;
-  if ((state.waterMask[anchorTile] ?? 0) === 0) target += f.missingWaterPenalty;
-  if ((state.powerMask[anchorTile] ?? 0) === 0) target += f.missingPowerPenalty;
-  target += computeEnvSatContribution(rt.envAvg, config);
-  if ((state.nearbyMallMask[anchorTile] ?? 0) !== 0) target += f.nearbyMallBonus;
-  target += computeEmploymentSatContribution(totalPop, metrics, config);
-  target += f.residentialTaxDelta[state.taxByClass.residential];
-  target += computeRewardSatContribution(
-    b,
-    rt.visualStars,
-    totalPop,
+  const jobCache = getJobAssignmentsCache(state, index, config.growth.longCommuteThresholdMinutes);
+  const rewardFlags: RewardSatFlags = {
+    baseCitywide: sumStateRewardAddBonus(state, 'citywide_satisfaction', config),
+    zooBonus: sumStateRewardAddBonus(state, 'satisfaction_star_1_2', config),
+    culturalBonus: sumStateRewardAddBonus(state, 'satisfaction_edu_middle_uni', config),
+  };
+  return {
+    waterMask: state.waterMask,
+    powerMask: state.powerMask,
+    nearbyMallMask: state.nearbyMallMask,
+    employed: jobCache.resEmployed,
+    underemp2: jobCache.resUnderemp2,
+    excessCommute: jobCache.resExcessCommute,
+    basePlusTax: satCfg.baseScore + f.residentialTaxDelta[state.taxByClass.residential],
+    missingWaterPenalty: f.missingWaterPenalty,
+    missingPowerPenalty: f.missingPowerPenalty,
+    nearbyMallBonus: f.nearbyMallBonus,
+    envPosPer10: f.envPositivePer10,
+    envPosCap: f.envPositiveCap,
+    envNegPer10Abs: Math.abs(f.envNegativePer10),
+    unempPenAbs: Math.abs(f.unemployedPenalty),
+    u2PenAbs: Math.abs(f.underemployedBy2PlusPenalty),
+    commPenPer10Abs: Math.abs(f.commutePenaltyPer10Min),
+    commMaxPenAbs: Math.abs(f.commuteMaxPenalty),
+    moveRatioBps: satCfg.hourlyMoveRatioBps,
+    minScore: satCfg.minScore,
+    maxScore: satCfg.maxScore,
+    maxRewardBonus: satCfg.maxCitywideRewardBonus,
     rewardFlags,
-    satCfg.maxCitywideRewardBonus,
-  );
-  return clampInt(target, satCfg.minScore, satCfg.maxScore);
+    hasRewards: (rewardFlags.baseCitywide | rewardFlags.zooBonus | rewardFlags.culturalBonus) !== 0,
+  };
+}
+
+function computeEmpSatDeltaFast(p: SatLoopParams, slot: number, totalPop: number): number {
+  const emp = rdI32Local(p.employed, slot);
+  const unemp = totalPop > emp ? totalPop - emp : 0;
+  let delta = unemp > 0 ? -Math.trunc((unemp * p.unempPenAbs) / totalPop) : 0;
+  const u2 = rdI32Local(p.underemp2, slot);
+  if (u2 > 0) delta -= Math.trunc((u2 * p.u2PenAbs) / totalPop);
+  const ec = rdI32Local(p.excessCommute, slot);
+  if (ec > 0 && emp > 0) {
+    const pen = Math.trunc((Math.trunc(ec / emp) * p.commPenPer10Abs) / 10);
+    delta -= pen < p.commMaxPenAbs ? pen : p.commMaxPenAbs;
+  }
+  return delta;
+}
+
+function computeResidentialTargetSatFast(
+  p: SatLoopParams,
+  b: SyncBuilding,
+  slot: number,
+  totalPop: number,
+  rt: { readonly envAvg: number; readonly visualStars: number },
+): number {
+  const tile = (b.anchorY << 8) | b.anchorX;
+  let target = p.basePlusTax;
+  if (p.waterMask[tile] === 0) target += p.missingWaterPenalty;
+  if (p.powerMask[tile] === 0) target += p.missingPowerPenalty;
+  if (p.nearbyMallMask[tile] !== 0) target += p.nearbyMallBonus;
+  const envAvg = rt.envAvg;
+  if (envAvg > 0) {
+    const pos = Math.trunc((envAvg * p.envPosPer10) / 10);
+    target += pos < p.envPosCap ? pos : p.envPosCap;
+  } else if (envAvg < 0) {
+    target -= Math.trunc((-envAvg * p.envNegPer10Abs) / 10);
+  }
+  if (totalPop > 0) target += computeEmpSatDeltaFast(p, slot, totalPop);
+  if (p.hasRewards) {
+    target += computeRewardSatContribution(
+      b,
+      rt.visualStars,
+      totalPop,
+      p.rewardFlags,
+      p.maxRewardBonus,
+    );
+  }
+  return clampLocal(target, p.minScore, p.maxScore);
+}
+
+function stepSingleHouseSatisfaction(
+  p: SatLoopParams,
+  b: SyncBuilding,
+  slot: number,
+  pop: number,
+  rt: { satisfaction: number; readonly envAvg: number; readonly visualStars: number },
+): number {
+  const target = computeResidentialTargetSatFast(p, b, slot, pop, rt);
+  const delta = target - rt.satisfaction;
+  const step =
+    delta >= 0
+      ? Math.trunc((delta * p.moveRatioBps) / BPS_SCALE)
+      : -Math.trunc((-delta * p.moveRatioBps) / BPS_SCALE);
+  rt.satisfaction = clampLocal(rt.satisfaction + step, p.minScore, p.maxScore);
+  return rt.satisfaction;
+}
+
+/**
+ * 按分片区间刷新部分住宅满意度 `runtime.satisfaction`（供 4 ms 分片整点管道拆分，零跨栋依赖）。
+ */
+export function recomputeResidentialSatisfactionSlice(
+  state: CitySimState,
+  sliceIndex: number,
+  totalSlices: number,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): void {
+  const index = getBuildingDenseIndex(state);
+  const resSlots = index.residentialSlots;
+  const n = resSlots.length;
+  const start = Math.trunc((n * sliceIndex) / totalSlices);
+  const end = Math.trunc((n * (sliceIndex + 1)) / totalSlices);
+  if (start >= end) return;
+  const p = buildSatLoopParams(state, index, config);
+  const all = index.all;
+  const runtimes = index.runtimes;
+
+  for (let i = start; i < end; i++) {
+    const slot = rdI32Local(resSlots, i);
+    const b = all[slot];
+    if (!b) continue;
+    const rt = runtimes[slot] ?? getOrInitDenseRuntime(state, index, slot);
+    const r = b.residentsByEdu;
+    stepSingleHouseSatisfaction(p, b, slot, r[0] + r[1] + r[2] + r[3], rt);
+  }
 }
 
 /**
@@ -914,42 +1317,42 @@ export function recomputeResidentialSatisfaction(
   state: CitySimState,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): SatisfactionUpdateSummary {
-  const satCfg = config.growth.satisfaction;
-  const metricsByRes = collectResidentialJobSatMetrics(
-    state,
-    config.growth.longCommuteThresholdMinutes,
-  );
-  const rewardFlags: RewardSatFlags = {
-    baseCitywide: sumStateRewardAddBonus(state, 'citywide_satisfaction', config),
-    zooBonus: sumStateRewardAddBonus(state, 'satisfaction_star_1_2', config),
-    culturalBonus: sumStateRewardAddBonus(state, 'satisfaction_edu_middle_uni', config),
-  };
+  const index = getBuildingDenseIndex(state);
+  const p = buildSatLoopParams(state, index, config);
 
   let updated = 0;
-  for (const b of getSortedBuildings(state)) {
-    if (b.type !== 'residential') continue;
-    const rt = ensureBuildingRuntime(state, b);
-    const target = computeResidentialTargetSatisfaction(
-      state,
-      b,
-      metricsByRes.get(b.id),
-      rewardFlags,
-      config,
-    );
-    const delta = target - rt.satisfaction;
-    const step =
-      delta >= 0
-        ? mulDivFloor(delta, satCfg.hourlyMoveRatioBps, BPS_SCALE)
-        : -mulDivFloor(-delta, satCfg.hourlyMoveRatioBps, BPS_SCALE);
-    rt.satisfaction = clampInt(rt.satisfaction + step, satCfg.minScore, satCfg.maxScore);
+  let weightedSum = 0;
+  let totalPop = 0;
+  let houseSum = 0;
+  let houseCount = 0;
+  const all = index.all;
+  const runtimes = index.runtimes;
+  const resSlots = index.residentialSlots;
+
+  for (let i = 0; i < resSlots.length; i++) {
+    const slot = rdI32Local(resSlots, i);
+    const b = all[slot];
+    if (!b) continue;
+    const rt = runtimes[slot] ?? getOrInitDenseRuntime(state, index, slot);
+    const r = b.residentsByEdu;
+    const pop = r[0] + r[1] + r[2] + r[3];
+    const sat = stepSingleHouseSatisfaction(p, b, slot, pop, rt);
     updated += 1;
+    if (b.status !== 'constructing') {
+      weightedSum += sat * pop;
+      totalPop += pop;
+      houseSum += sat;
+      houseCount += 1;
+    }
   }
 
-  const avg = getCityAverageSatisfaction(state, config);
+  const fallbackScore =
+    houseCount > 0 ? Math.trunc(houseSum / houseCount) : config.growth.satisfaction.baseScore;
+  const averageScore = totalPop > 0 ? Math.trunc(weightedSum / totalPop) : fallbackScore;
   return {
     updatedResidentialCount: updated,
-    averageScore: avg.score,
-    averageTier: avg.tier,
+    averageScore,
+    averageTier: getSatisfactionTier(averageScore, config),
   };
 }
 
@@ -958,15 +1361,18 @@ export function getCityAverageSatisfaction(
   state: CitySimState,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): CityAverageSatisfaction {
+  const index = getBuildingDenseIndex(state);
+  const baseScore = config.growth.satisfaction.baseScore;
   let weightedSum = 0;
   let totalPop = 0;
   let houseSum = 0;
   let houseCount = 0;
 
-  for (const b of getSortedBuildings(state)) {
-    if (b.type !== 'residential' || b.status === 'constructing') continue;
-    const sat =
-      state.buildingRuntime.get(b.id)?.satisfaction ?? config.growth.satisfaction.baseScore;
+  for (let i = 0; i < index.residentialSlots.length; i++) {
+    const slot = i32At(index.residentialSlots, i);
+    const b = index.all[slot];
+    if (!b || b.status === 'constructing') continue;
+    const sat = index.runtimes[slot]?.satisfaction ?? baseScore;
     const pop =
       b.residentsByEdu[0] + b.residentsByEdu[1] + b.residentsByEdu[2] + b.residentsByEdu[3];
     weightedSum += sat * pop;
@@ -980,7 +1386,7 @@ export function getCityAverageSatisfaction(
       ? Math.trunc(weightedSum / totalPop)
       : houseCount > 0
         ? Math.trunc(houseSum / houseCount)
-        : config.growth.satisfaction.baseScore;
+        : baseScore;
   return {
     score,
     tier: getSatisfactionTier(score, config),

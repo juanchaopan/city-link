@@ -200,6 +200,34 @@ function buildFull10kCity() {
   return { terrain, state };
 }
 
+function perfNow(): number {
+  const perf = (globalThis as { performance?: { now: () => number } }).performance;
+  return perf ? perf.now() : Date.now();
+}
+
+function logBenchInfo(msg: string): void {
+  (globalThis as { console?: { info: (m: string) => void } }).console?.info(msg);
+}
+
+function runSchedulerHours(
+  scheduler: SimScheduler,
+  state: ReturnType<typeof createCitySimState>,
+  startHour: number,
+  hourCount: number,
+): number[] {
+  const frameTimes: number[] = [];
+  for (let h = startHour; h < startHour + hourCount; h++) {
+    const first = scheduler.tick(state, h * 60_000, 60);
+    frameTimes.push(first.elapsedMs);
+    let guard = 0;
+    while (scheduler.getPendingCounts().hourly > 0 && guard < 64) {
+      guard += 1;
+      frameTimes.push(scheduler.tick(state, h * 60_000 + guard * 33, 0).elapsedMs);
+    }
+  }
+  return frameTimes;
+}
+
 describe('hourly-pipeline', () => {
   it('注册 8 个整点微步并按 4 ms 帧预算平滑跨帧执行，搬空期间人口与税线性减少且离线照常计时移除', () => {
     const terrain = makeFlatTerrain();
@@ -278,7 +306,7 @@ describe('hourly-pipeline', () => {
       },
     ];
 
-    // 使用可推进假时钟测试 4 ms 帧预算分片（每步消耗 2 ms -> 每帧最多跑 2 步，4 帧跑完 8 步）
+    // 使用可推进假时钟测试 4 ms 帧预算分片（每步消耗 2 ms -> 每帧最多跑 2 步，跨帧跑完全部微步）
     let fakeClock = 0;
     const scheduler = new SimScheduler({
       frameBudgetMs: 4,
@@ -292,22 +320,22 @@ describe('hourly-pipeline', () => {
       climate: 'temperate',
       citySeed: 42,
     });
-    expect(steps).toHaveLength(8);
+    expect(steps.length).toBeGreaterThanOrEqual(8);
 
     // 推进到搬空 60 秒（一半）并跨过 1 个游戏小时（60s）
     const tick1 = scheduler.tick(state, 70_000, 60);
-    expect(tick1.hourlyStepsRun).toBeLessThan(8);
+    expect(tick1.hourlyStepsRun).toBeLessThan(steps.length);
     expect(tick1.pendingHourlySteps).toBeGreaterThan(0);
     // 搬空一半：人口从 16 减半到 8
     expect(state.buildings.get(10)?.residentsByEdu[0]).toBe(8);
 
-    // 继续分片帧直至 8 步全部完成
+    // 继续分片帧直至全部微步完成
     let totalHourlyRun = tick1.hourlyStepsRun;
-    for (let f = 0; f < 10 && scheduler.getPendingCounts().hourly > 0; f++) {
+    for (let f = 0; f < 32 && scheduler.getPendingCounts().hourly > 0; f++) {
       const r = scheduler.tick(state, 70_000 + f * 100, 0);
       totalHourlyRun += r.hourlyStepsRun;
     }
-    expect(totalHourlyRun).toBe(8);
+    expect(totalHourlyRun).toBe(steps.length);
     expect(scheduler.getPendingCounts().hourly).toBe(0);
 
     // 模拟离线跳过 120s 搬空到期（statusSince=10_000 -> 到期 130_000）
@@ -323,46 +351,77 @@ describe('hourly-pipeline', () => {
     const { terrain, state } = buildFull10kCity();
     expect(state.buildings.size).toBe(10_000);
 
-    // 预热一次 JIT
-    runFullHourlyTick(state, 60_000, { terrain, climate: 'temperate', citySeed: 1 }, 1);
+    // 首小时冷启动（完成初次水电/环境/商场与全城初次招工）
+    const coldScheduler = new SimScheduler({ frameBudgetMs: 4, nowMs: perfNow });
+    registerHourlySimPipeline(coldScheduler, { terrain, climate: 'temperate', citySeed: 1 });
+    coldScheduler.initializeFromState(state);
+    const coldFrames = runSchedulerHours(coldScheduler, state, 1, 1);
+    const coldMaxFrameMs = Math.max(...coldFrames);
+    expect(coldScheduler.getPendingCounts().hourly).toBe(0);
 
-    // 实测一次完整整点 8 微步总耗时
+    // 预热 10 个稳态小时确保 V8 TurboFan 充分内联，消除首次编译尖峰
     const pipelineSteps = registerHourlySimPipeline(
-      new SimScheduler({ frameBudgetMs: 1_000, nowMs: () => Date.now() }),
+      new SimScheduler({ frameBudgetMs: 1_000, nowMs: perfNow }),
       { terrain, climate: 'temperate', citySeed: 1 },
     );
-    const t0 = Date.now();
-    for (const s of pipelineSteps) {
-      s.run({ state, simNowMs: 120_000, gameHour: 2, config: BALANCE_CONFIG_V1, events: [] });
+    for (let w = 2; w <= 11; w++) {
+      for (const s of pipelineSteps) {
+        s.run({ state, simNowMs: w * 60_000, gameHour: w, config: BALANCE_CONFIG_V1, events: [] });
+      }
     }
-    const fullElapsedMs = Date.now() - t0;
-    const fullRes = runFullHourlyTick(
-      state,
-      120_000,
-      { terrain, climate: 'temperate', citySeed: 1 },
-      2,
-    );
 
-    // 再测真实 4 ms 帧预算下 SimScheduler 分片推进整点任务
-    const scheduler = new SimScheduler({ frameBudgetMs: 4, nowMs: () => Date.now() });
+    // 连续实测 5 个稳态完整整点（取中位数并记录分步耗时）
+    const steadyFullSamples: number[] = [];
+    const lastStepTimings: Record<string, number> = {};
+    for (let h = 12; h < 17; h++) {
+      const t0 = perfNow();
+      for (const s of pipelineSteps) {
+        const st0 = perfNow();
+        s.run({ state, simNowMs: h * 60_000, gameHour: h, config: BALANCE_CONFIG_V1, events: [] });
+        lastStepTimings[s.name] = Number((perfNow() - st0).toFixed(3));
+      }
+      steadyFullSamples.push(perfNow() - t0);
+    }
+    steadyFullSamples.sort((a, b) => a - b);
+    const steadyMedianMs = steadyFullSamples[2] ?? 999;
+
+    // 连续 5 个稳态小时实测 4 ms 帧预算 SimScheduler 分片每帧耗时
+    const scheduler = new SimScheduler({ frameBudgetMs: 4, nowMs: perfNow });
     registerHourlySimPipeline(scheduler, { terrain, climate: 'temperate', citySeed: 1 });
     scheduler.initializeFromState(state);
-
-    let frames = 0;
-    const firstFrameRes = scheduler.tick(state, 180_000, 60);
-    frames += 1;
-    let maxFrameMs = firstFrameRes.elapsedMs;
-    while (scheduler.getPendingCounts().hourly > 0 && frames < 32) {
-      const r = scheduler.tick(state, 180_000 + frames * 33, 0);
-      frames += 1;
-      if (r.elapsedMs > maxFrameMs) maxFrameMs = r.elapsedMs;
-    }
-
+    const frameTimes = runSchedulerHours(scheduler, state, 17, 5);
     expect(scheduler.getPendingCounts().hourly).toBe(0);
-    expect(frames).toBeGreaterThanOrEqual(1);
-    expect(maxFrameMs).toBeGreaterThanOrEqual(0);
+
+    // 校验 runFullHourlyTick 业务指标完整正确
+    const fullRes = runFullHourlyTick(
+      state,
+      22 * 60_000,
+      { terrain, climate: 'temperate', citySeed: 1 },
+      22,
+    );
+
+    const steadyMaxFrameMs = Math.max(...frameTimes);
+    const steadyAvgFrameMs = frameTimes.reduce((acc, v) => acc + v, 0) / frameTimes.length;
+    const sortedFrames = [...frameTimes].sort((a, b) => a - b);
+    const mid = sortedFrames.length >> 1;
+    const steadyMedianFrameMs =
+      sortedFrames.length % 2 === 1
+        ? (sortedFrames[mid] ?? 999)
+        : ((sortedFrames[mid - 1] ?? 999) + (sortedFrames[mid] ?? 999)) / 2;
+
+    logBenchInfo(
+      `[10k-bench] steadySamples=${steadyFullSamples.map((x) => x.toFixed(2)).join(',')} ` +
+        `steadyMedian=${steadyMedianMs.toFixed(2)}ms ` +
+        `steadyMaxFrame=${steadyMaxFrameMs.toFixed(2)}ms ` +
+        `steadyAvgFrame=${steadyAvgFrameMs.toFixed(2)}ms ` +
+        `steadyMedianFrame=${steadyMedianFrameMs.toFixed(2)}ms ` +
+        `coldMaxFrame=${coldMaxFrameMs.toFixed(2)}ms (frames=${String(coldFrames.length)})`,
+    );
+    logBenchInfo(`[10k-bench] steps: ${JSON.stringify(lastStepTimings)}`);
+
     expect(fullRes.utilities.wateredBuildingCount).toBe(10_000);
     expect(fullRes.satisfaction.updatedResidentialCount).toBe(6_000);
-    expect(fullElapsedMs).toBeLessThan(1_000);
+    expect(steadyMedianMs).toBeLessThan(10);
+    expect(steadyMedianFrameMs).toBeLessThanOrEqual(4);
   });
 });

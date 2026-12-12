@@ -41,6 +41,9 @@ import {
   getIntersectionOverride,
   getRoadSegment,
   getRoadSegmentTiles,
+  markBuildingDerivedDirty,
+  markFacilityDerivedDirty,
+  markRoadDerivedDirty,
   removeConstruction,
   removeFacility,
   removeRoadSegment,
@@ -999,6 +1002,7 @@ function applyRoadPlanSideEffects(ctx: {
     });
     b.status = 'vacating';
     b.statusSince = ctx.nowMs;
+    markBuildingDerivedDirty(ctx.state, b);
     ctx.syncDelta.buildingsUpsert.push({
       ...b,
       residentsByEdu: [...b.residentsByEdu],
@@ -1069,7 +1073,7 @@ function executeRoadPlanEntities(ctx: ExecuteRoadPlanInput) {
     createdFacilityIds,
   });
   const sideEffects = applyRoadPlanSideEffects(ctx);
-  ctx.state.roadGraphDirty = true;
+  markRoadDerivedDirty(ctx.state);
   return {
     roadSnapshots,
     facilitySnapshots,
@@ -1279,6 +1283,7 @@ function markTargetsDemolishing(
     if (!fac) continue;
     facilitySnapshots.push({ id: facId, existed: true, previousStatus: fac.status });
     fac.status = 'demolishing';
+    markFacilityDerivedDirty(state);
     const c = makeDemolishConstruction(state, facId, timing.nowMs, timing.undoUntil);
     createdConstructionIds.push(c.id);
     syncDelta.constructionsUpsert.push(c);
@@ -1294,6 +1299,7 @@ function markTargetsDemolishing(
     });
     b.status = 'demolishing';
     b.statusSince = timing.nowMs;
+    markBuildingDerivedDirty(state, b);
     const c = makeDemolishConstruction(state, bId, timing.nowMs, timing.undoUntil);
     createdConstructionIds.push(c.id);
     syncDelta.constructionsUpsert.push(c);
@@ -1389,6 +1395,7 @@ function restoreFacilityAndBuildingSnapshots(
     const fac = state.facilities.get(snap.id);
     if (fac && snap.previousStatus) {
       fac.status = snap.previousStatus;
+      markFacilityDerivedDirty(state);
       syncDelta.objectsUpsert.push({ ...fac });
     }
   }
@@ -1397,6 +1404,7 @@ function restoreFacilityAndBuildingSnapshots(
     if (!b) continue;
     b.status = snap.previousStatus;
     b.statusSince = snap.previousStatusSince;
+    markBuildingDerivedDirty(state, b);
     syncDelta.buildingsUpsert.push({
       ...b,
       residentsByEdu: [...b.residentsByEdu],
@@ -1448,7 +1456,7 @@ export function undoLastAction(
       clearIntersectionOverride(state, snap.tileIndex);
     }
   }
-  state.roadGraphDirty = true;
+  markRoadDerivedDirty(state);
   return { ok: true, refunded: undoRecord.paid, syncDelta };
 }
 

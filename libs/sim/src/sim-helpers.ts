@@ -11,6 +11,8 @@ import type {
   SyncBuilding,
   SyncFacilityObject,
 } from '@city-link/protocol';
+import { getBuildingCategorySpec } from './building-catalog';
+import type { MarketCommodityKey } from './building-catalog';
 import type { BuildingRuntimeState, JobAssignmentRow } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
@@ -92,6 +94,499 @@ interface VacatingBaseline {
 }
 
 const VACATING_BASELINES = new WeakMap<CitySimState, Map<number, VacatingBaseline>>();
+
+const MAX_DENSE_ID_TABLE = 131_072;
+
+/** 市场 7 类商品/服务键对应的紧凑整数下标（0..6）。 */
+export const MARKET_KEY_TO_INDEX: Readonly<Record<MarketCommodityKey, number>> = {
+  agriculture: 0,
+  mineral: 1,
+  buildingMaterial: 2,
+  industrialGood: 3,
+  consumerGood: 4,
+  highTech: 5,
+  officeService: 6,
+};
+
+/** 建筑密集索引缓存（仅在建筑增删 `buildingsVersion` 变化时重建，热循环零 Map 查找）。 */
+export interface BuildingDenseIndex {
+  readonly version: number;
+  readonly count: number;
+  readonly all: readonly SyncBuilding[];
+  readonly runtimes: (BuildingRuntimeState | undefined)[];
+  readonly residentials: readonly SyncBuilding[];
+  readonly residentialSlots: Int32Array;
+  readonly employers: readonly SyncBuilding[];
+  readonly employerSlots: Int32Array;
+  readonly bySlot24: readonly (readonly SyncBuilding[])[];
+  readonly resBySlot24: readonly (readonly SyncBuilding[])[];
+  readonly idToDense: Int32Array;
+  readonly idToDenseOverflow: Map<number, number> | null;
+  readonly marketKeyIdx: Int8Array;
+  readonly isMall: Uint8Array;
+  readonly isOffice: Uint8Array;
+  readonly requiresPower: Uint8Array;
+  readonly pollutionCode: Uint8Array;
+  readonly nonZeroJobStarMask: number;
+}
+
+const BUILDING_INDEX_CACHE = new WeakMap<CitySimState, BuildingDenseIndex>();
+const ROAD_LOOKUP_CACHE = new WeakMap<RoadGraph, RoadTileGraphLookup>();
+
+interface BuildingContactCache {
+  roadGraph: RoadGraph;
+  buildingsVersion: number;
+  contacts: (RoadContact | null | undefined)[];
+}
+
+interface NonActiveBuildingsCache {
+  statusVersion: number;
+  buildingsVersion: number;
+  count: number;
+  readonly vacating: SyncBuilding[];
+  readonly autoBuild: SyncBuilding[];
+}
+
+const NON_ACTIVE_BUILDINGS_CACHE = new WeakMap<CitySimState, NonActiveBuildingsCache>();
+
+function isNonActiveCacheFresh(
+  state: CitySimState,
+  index: BuildingDenseIndex,
+  cache: NonActiveBuildingsCache,
+): boolean {
+  return (
+    index.count > 256 &&
+    cache.statusVersion === state.buildingStatusVersion &&
+    cache.buildingsVersion === index.version &&
+    cache.count === index.count
+  );
+}
+
+/** 获取当前处于搬空/施工/重建态的建筑缓存列表（稳态全 active 时 O(1) 返回空数组）。 */
+export function getNonActiveBuildingsCache(state: CitySimState): {
+  readonly vacating: readonly SyncBuilding[];
+  readonly autoBuild: readonly SyncBuilding[];
+} {
+  const index = getBuildingDenseIndex(state);
+  let cache = NON_ACTIVE_BUILDINGS_CACHE.get(state);
+  if (cache && isNonActiveCacheFresh(state, index, cache)) return cache;
+  if (!cache) {
+    cache = { statusVersion: -1, buildingsVersion: -1, count: -1, vacating: [], autoBuild: [] };
+    NON_ACTIVE_BUILDINGS_CACHE.set(state, cache);
+  }
+  cache.vacating.length = 0;
+  cache.autoBuild.length = 0;
+  for (const b of index.all) {
+    if (b.status === 'active') continue;
+    if (b.status === 'vacating') cache.vacating.push(b);
+    else if (b.status === 'constructing' || b.status === 'rebuilding') cache.autoBuild.push(b);
+  }
+  cache.statusVersion = state.buildingStatusVersion;
+  cache.buildingsVersion = index.version;
+  cache.count = index.count;
+  return cache;
+}
+
+const BUILDING_CONTACT_CACHE = new WeakMap<CitySimState, BuildingContactCache>();
+
+function encodePollutionCode(level: 'none' | 'light' | 'medium' | 'heavy'): number {
+  if (level === 'heavy') return 3;
+  if (level === 'medium') return 2;
+  if (level === 'light') return 1;
+  return 0;
+}
+
+function collectSortedBuildingsRaw(state: CitySimState): SyncBuilding[] {
+  const all: SyncBuilding[] = [];
+  let prevId = -1;
+  let sorted = true;
+  for (const b of state.buildings.values()) {
+    all.push(b);
+    if (b.id < prevId) sorted = false;
+    prevId = b.id;
+  }
+  if (!sorted) all.sort((a, b) => a.id - b.id);
+  return all;
+}
+
+function scanDenseIdBounds(all: readonly SyncBuilding[]): {
+  maxDenseId: number;
+  hasOverflow: boolean;
+} {
+  let maxDenseId = -1;
+  let hasOverflow = false;
+  for (const b of all) {
+    if (b.id >= 0 && b.id < MAX_DENSE_ID_TABLE) {
+      if (b.id > maxDenseId) maxDenseId = b.id;
+    } else if (b.id >= MAX_DENSE_ID_TABLE) {
+      hasOverflow = true;
+    }
+  }
+  return { maxDenseId, hasOverflow };
+}
+
+function populateDenseIdLookup(all: readonly SyncBuilding[]): {
+  idToDense: Int32Array;
+  idToDenseOverflow: Map<number, number> | null;
+} {
+  const { maxDenseId, hasOverflow } = scanDenseIdBounds(all);
+  const idToDense = new Int32Array(maxDenseId + 1);
+  idToDense.fill(-1);
+  const idToDenseOverflow = hasOverflow ? new Map<number, number>() : null;
+  for (let i = 0; i < all.length; i++) {
+    const id = all[i]?.id ?? -1;
+    if (id >= 0 && id < idToDense.length) idToDense[id] = i;
+    else if (idToDenseOverflow && id >= MAX_DENSE_ID_TABLE) idToDenseOverflow.set(id, i);
+  }
+  return { idToDense, idToDenseOverflow };
+}
+
+function fillBuildingCategoryColumns(all: readonly SyncBuilding[]): {
+  marketKeyIdx: Int8Array;
+  isMall: Uint8Array;
+  isOffice: Uint8Array;
+  requiresPower: Uint8Array;
+  pollutionCode: Uint8Array;
+} {
+  const n = all.length;
+  const marketKeyIdx = new Int8Array(n);
+  marketKeyIdx.fill(-1);
+  const isMall = new Uint8Array(n);
+  const isOffice = new Uint8Array(n);
+  const requiresPower = new Uint8Array(n);
+  const pollutionCode = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const b = all[i];
+    if (!b) continue;
+    const spec = getBuildingCategorySpec(b.category);
+    if (spec) {
+      marketKeyIdx[i] = spec.marketKey ? MARKET_KEY_TO_INDEX[spec.marketKey] : -1;
+      isMall[i] = spec.isMall ? 1 : 0;
+      isOffice[i] = spec.isOffice ? 1 : 0;
+      requiresPower[i] = spec.requiresPower ? 1 : 0;
+      pollutionCode[i] = encodePollutionCode(spec.pollution);
+    } else {
+      requiresPower[i] = b.type !== 'agricultural' ? 1 : 0;
+    }
+  }
+  return { marketKeyIdx, isMall, isOffice, requiresPower, pollutionCode };
+}
+
+function buildBuildingDenseIndex(state: CitySimState): BuildingDenseIndex {
+  const all = collectSortedBuildingsRaw(state);
+  const n = all.length;
+  const runtimes = new Array<BuildingRuntimeState | undefined>(n);
+  const residentials: SyncBuilding[] = [];
+  const resSlotsArr: number[] = [];
+  const employers: SyncBuilding[] = [];
+  const empSlotsArr: number[] = [];
+  const bySlot24: SyncBuilding[][] = Array.from({ length: 24 }, () => []);
+  const resBySlot24: SyncBuilding[][] = Array.from({ length: 24 }, () => []);
+
+  let nonZeroJobStarMask = 0;
+  for (let i = 0; i < n; i++) {
+    const b = all[i];
+    if (!b) continue;
+    runtimes[i] = state.buildingRuntime.get(b.id);
+    const s24 = ((b.id % 24) + 24) % 24;
+    bySlot24[s24]?.push(b);
+    if (b.type === 'residential') {
+      residentials.push(b);
+      resSlotsArr.push(i);
+      resBySlot24[s24]?.push(b);
+    } else {
+      employers.push(b);
+      empSlotsArr.push(i);
+      const j = b.jobsByStars;
+      if (j[0] > 0) nonZeroJobStarMask |= 1;
+      if (j[1] > 0) nonZeroJobStarMask |= 2;
+      if (j[2] > 0) nonZeroJobStarMask |= 4;
+      if (j[3] > 0) nonZeroJobStarMask |= 8;
+    }
+  }
+
+  return {
+    version: state.buildingsVersion,
+    count: n,
+    all,
+    runtimes,
+    residentials,
+    residentialSlots: Int32Array.from(resSlotsArr),
+    employers,
+    employerSlots: Int32Array.from(empSlotsArr),
+    bySlot24,
+    resBySlot24,
+    ...populateDenseIdLookup(all),
+    ...fillBuildingCategoryColumns(all),
+    nonZeroJobStarMask,
+  };
+}
+
+/** 获取或重建按 ID 升序的建筑密集索引缓存（稳态 O(1) 零分配）。 */
+export function getBuildingDenseIndex(state: CitySimState): BuildingDenseIndex {
+  const cached = BUILDING_INDEX_CACHE.get(state);
+  if (cached?.version === state.buildingsVersion && cached.count === state.buildings.size) {
+    return cached;
+  }
+  const built = buildBuildingDenseIndex(state);
+  BUILDING_INDEX_CACHE.set(state, built);
+  return built;
+}
+
+/** 按建筑 ID 在密集索引中 O(1) 查找槽位，不存在返回 -1。 */
+export function lookupBuildingDenseSlot(index: BuildingDenseIndex, id: number): number {
+  if (id >= 0 && id < index.idToDense.length) {
+    return index.idToDense[id] ?? -1;
+  }
+  return index.idToDenseOverflow?.get(id) ?? -1;
+}
+
+/** 按密集槽位 O(1) 读取或惰性初始化建筑扩展运行态。 */
+export function getOrInitDenseRuntime(
+  state: CitySimState,
+  index: BuildingDenseIndex,
+  slot: number,
+  simTimeSec?: number,
+): BuildingRuntimeState {
+  let rt = index.runtimes[slot];
+  if (rt) return rt;
+  const b = index.all[slot];
+  if (!b) throw new RangeError(`Invalid building dense slot: ${String(slot)}`);
+  rt = ensureBuildingRuntime(state, b, simTimeSec);
+  index.runtimes[slot] = rt;
+  return rt;
+}
+
+/** 就业分配表的列式派生聚合缓存（仅在分配表/建筑/雇主星级变化时单次重建，稳态零扫描）。 */
+export interface JobAssignmentsCache {
+  rowsRef: JobAssignmentRow[] | null;
+  rowsLen: number;
+  jobVersion: number;
+  buildingsVersion: number;
+  empStarsHash: number;
+  longCommuteThreshold: number;
+  rowCount: number;
+  hasExternalEmployer: boolean;
+  totalFilledJobs: number;
+  underemployedWorkers: number;
+  colResSlot: Int32Array;
+  colEmpSlot: Int32Array;
+  colEmpId: Int32Array;
+  colCount: Int32Array;
+  empWorkers: Int32Array;
+  resEmployed: Int32Array;
+  resUnderemp2: Int32Array;
+  resExcessCommute: Int32Array;
+  resAssignedEdu: Int32Array;
+  empAssignedEdu: Int32Array;
+  readonly slot24NeededTiersMask: Uint8Array;
+}
+
+const JOB_CACHE = new WeakMap<CitySimState, JobAssignmentsCache>();
+
+function computeEmployerStarsHash(index: BuildingDenseIndex): number {
+  const all = index.all;
+  const slots = index.employerSlots;
+  let h = slots.length;
+  for (let i = 0; i < slots.length; i++) {
+    const b = all[i32At(slots, i)];
+    if (b) h = (Math.imul(h, 31) + b.stars) | 0;
+  }
+  return h;
+}
+
+function createEmptyJobCache(): JobAssignmentsCache {
+  return {
+    rowsRef: null,
+    rowsLen: -1,
+    jobVersion: -1,
+    buildingsVersion: -1,
+    empStarsHash: 0,
+    longCommuteThreshold: -1,
+    rowCount: 0,
+    hasExternalEmployer: false,
+    totalFilledJobs: 0,
+    underemployedWorkers: 0,
+    colResSlot: new Int32Array(0),
+    colEmpSlot: new Int32Array(0),
+    colEmpId: new Int32Array(0),
+    colCount: new Int32Array(0),
+    empWorkers: new Int32Array(0),
+    resEmployed: new Int32Array(0),
+    resUnderemp2: new Int32Array(0),
+    resExcessCommute: new Int32Array(0),
+    resAssignedEdu: new Int32Array(0),
+    empAssignedEdu: new Int32Array(0),
+    slot24NeededTiersMask: new Uint8Array(24),
+  };
+}
+
+function resizeJobCacheBuffers(
+  cache: JobAssignmentsCache,
+  buildingCount: number,
+  rowCap: number,
+): void {
+  if (cache.colResSlot.length < rowCap) {
+    let cap = Math.max(256, cache.colResSlot.length);
+    while (cap < rowCap) cap <<= 1;
+    cache.colResSlot = new Int32Array(cap);
+    cache.colEmpSlot = new Int32Array(cap);
+    cache.colEmpId = new Int32Array(cap);
+    cache.colCount = new Int32Array(cap);
+  }
+  if (cache.empWorkers.length < buildingCount) {
+    let cap = Math.max(256, cache.empWorkers.length);
+    while (cap < buildingCount) cap <<= 1;
+    cache.empWorkers = new Int32Array(cap);
+    cache.resEmployed = new Int32Array(cap);
+    cache.resUnderemp2 = new Int32Array(cap);
+    cache.resExcessCommute = new Int32Array(cap);
+    cache.resAssignedEdu = new Int32Array(cap * 4);
+    cache.empAssignedEdu = new Int32Array(cap * 4);
+  }
+  cache.empWorkers.fill(0, 0, buildingCount);
+  cache.resEmployed.fill(0, 0, buildingCount);
+  cache.resUnderemp2.fill(0, 0, buildingCount);
+  cache.resExcessCommute.fill(0, 0, buildingCount);
+  cache.resAssignedEdu.fill(0, 0, buildingCount * 4);
+  cache.empAssignedEdu.fill(0, 0, buildingCount * 4);
+  cache.slot24NeededTiersMask.fill(0);
+}
+
+function computeRowSwitchTierMask(
+  row: JobAssignmentRow,
+  empStars: number,
+  longThreshold: number,
+): number {
+  let mask = 0;
+  if (row.edu >= empStars) {
+    for (let t = empStars; t <= row.edu; t++) mask |= 1 << t;
+  }
+  if (row.commuteMinutes > longThreshold) {
+    mask |= 1 << clampInt(empStars - 1, 0, row.edu);
+  }
+  return mask;
+}
+
+function accumulateResStatsIntoJobCache(
+  row: JobAssignmentRow,
+  resSlot: number,
+  emp: SyncBuilding | undefined,
+  cache: JobAssignmentsCache,
+  longThreshold: number,
+): void {
+  const cnt = row.count;
+  const e = clampInt(row.edu, 0, 3);
+  cache.resEmployed[resSlot] = (cache.resEmployed[resSlot] ?? 0) + cnt;
+  const rIdx = (resSlot << 2) + e;
+  cache.resAssignedEdu[rIdx] = (cache.resAssignedEdu[rIdx] ?? 0) + cnt;
+  if (emp && row.edu - (emp.stars - 1) >= 2) {
+    cache.resUnderemp2[resSlot] = (cache.resUnderemp2[resSlot] ?? 0) + cnt;
+  }
+  if (row.commuteMinutes > longThreshold) {
+    cache.resExcessCommute[resSlot] =
+      (cache.resExcessCommute[resSlot] ?? 0) + cnt * (row.commuteMinutes - longThreshold);
+  }
+}
+
+function recordEmployerJobRowIntoCache(
+  row: JobAssignmentRow,
+  empSlot: number,
+  emp: SyncBuilding | undefined,
+  cache: JobAssignmentsCache,
+  longThreshold: number,
+): void {
+  if (empSlot >= 0) {
+    const e = clampInt(row.edu, 0, 3);
+    cache.empWorkers[empSlot] = (cache.empWorkers[empSlot] ?? 0) + row.count;
+    const eIdx = (empSlot << 2) + e;
+    cache.empAssignedEdu[eIdx] = (cache.empAssignedEdu[eIdx] ?? 0) + row.count;
+  }
+  if (!emp) return;
+  if (row.edu >= emp.stars) cache.underemployedWorkers += row.count;
+  const mask = computeRowSwitchTierMask(row, emp.stars, longThreshold);
+  if (mask !== 0) {
+    const s24 = ((row.residentialId % 24) + 24) % 24;
+    cache.slot24NeededTiersMask[s24] = (cache.slot24NeededTiersMask[s24] ?? 0) | mask;
+  }
+}
+
+function accumulateSingleJobRowIntoCache(
+  row: JobAssignmentRow,
+  writeIdx: number,
+  index: BuildingDenseIndex,
+  cache: JobAssignmentsCache,
+  longThreshold: number,
+): boolean {
+  const resSlot = lookupBuildingDenseSlot(index, row.residentialId);
+  const empSlot = lookupBuildingDenseSlot(index, row.employerId);
+  cache.colResSlot[writeIdx] = resSlot;
+  cache.colEmpSlot[writeIdx] = empSlot;
+  cache.colEmpId[writeIdx] = row.employerId;
+  cache.colCount[writeIdx] = row.count;
+  cache.totalFilledJobs += row.count;
+
+  const emp = empSlot >= 0 ? index.all[empSlot] : undefined;
+  recordEmployerJobRowIntoCache(row, empSlot, emp, cache, longThreshold);
+  if (resSlot >= 0) accumulateResStatsIntoJobCache(row, resSlot, emp, cache, longThreshold);
+  return empSlot < 0;
+}
+
+function isJobCacheFresh(
+  state: CitySimState,
+  index: BuildingDenseIndex,
+  starsHash: number,
+  longThreshold: number,
+  cache: JobAssignmentsCache,
+): boolean {
+  return (
+    cache.rowsRef === state.jobAssignments &&
+    cache.rowsLen === state.jobAssignments.length &&
+    cache.jobVersion === state.jobAssignmentsVersion &&
+    cache.buildingsVersion === index.version &&
+    cache.empStarsHash === starsHash &&
+    cache.longCommuteThreshold === longThreshold
+  );
+}
+
+/** 获取或单次重建就业分配表的列式与按楼聚合缓存（稳态 O(1) 零全表扫描）。 */
+export function getJobAssignmentsCache(
+  state: CitySimState,
+  index: BuildingDenseIndex,
+  longCommuteThreshold: number,
+): JobAssignmentsCache {
+  let cache = JOB_CACHE.get(state);
+  const rows = state.jobAssignments;
+  const starsHash = index.count <= 256 ? computeEmployerStarsHash(index) : 0;
+  if (cache && isJobCacheFresh(state, index, starsHash, longCommuteThreshold, cache)) return cache;
+  if (!cache) {
+    cache = createEmptyJobCache();
+    JOB_CACHE.set(state, cache);
+  }
+  resizeJobCacheBuffers(cache, index.count, rows.length);
+  cache.totalFilledJobs = 0;
+  cache.underemployedWorkers = 0;
+  let hasExternal = false;
+  let writeIdx = 0;
+
+  for (const row of rows) {
+    if (row.count <= 0) continue;
+    if (accumulateSingleJobRowIntoCache(row, writeIdx, index, cache, longCommuteThreshold)) {
+      hasExternal = true;
+    }
+    writeIdx += 1;
+  }
+
+  cache.rowCount = writeIdx;
+  cache.hasExternalEmployer = hasExternal;
+  cache.rowsRef = rows;
+  cache.rowsLen = rows.length;
+  cache.jobVersion = state.jobAssignmentsVersion;
+  cache.buildingsVersion = index.version;
+  cache.empStarsHash = starsHash;
+  cache.longCommuteThreshold = longCommuteThreshold;
+  return cache;
+}
 
 function getOrCreateVacatingMap(state: CitySimState): Map<number, VacatingBaseline> {
   let map = VACATING_BASELINES.get(state);
@@ -192,18 +687,9 @@ function distributeRemainderSlots(
   }
 }
 
-/** 按对象 ID 升序返回当前全部建筑数组（已按升序插入时跳过 O(N log N) 排序）。 */
-export function getSortedBuildings(state: CitySimState): SyncBuilding[] {
-  const out: SyncBuilding[] = [];
-  let prevId = -1;
-  let sorted = true;
-  for (const b of state.buildings.values()) {
-    out.push(b);
-    if (b.id < prevId) sorted = false;
-    prevId = b.id;
-  }
-  if (!sorted) out.sort((a, b) => a.id - b.id);
-  return out;
+/** 按对象 ID 升序返回当前全部建筑只读数组（命中缓存时 O(1) 零分配）。 */
+export function getSortedBuildings(state: CitySimState): readonly SyncBuilding[] {
+  return getBuildingDenseIndex(state).all;
 }
 
 /** 按对象 ID 升序返回当前全部设施数组（已按升序插入时跳过排序）。 */
@@ -448,32 +934,39 @@ function getOrResetVacatingBaseline(
  * 幂等按已过时间线性缩减 `vacating` 搬空中楼宇的人口、岗位与就业分配。
  * 无论逐帧调用还是离线恢复后一次跳步调用，结果完全一致且不依赖帧率。
  */
+function pruneStaleVacatingBaselines(
+  state: CitySimState,
+  baselines: Map<number, VacatingBaseline>,
+): void {
+  for (const id of Array.from(baselines.keys())) {
+    if (state.buildings.get(id)?.status !== 'vacating') baselines.delete(id);
+  }
+}
+
 export function applyVacatingProgress(
   state: CitySimState,
   simNowMs: number,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): void {
   if (state.buildings.size === 0) return;
+  const { vacating } = getNonActiveBuildingsCache(state);
+  if (vacating.length === 0) {
+    VACATING_BASELINES.get(state)?.clear();
+    return;
+  }
   const baselines = getOrCreateVacatingMap(state);
   let anyTrimmed = false;
 
-  for (const b of getSortedBuildings(state)) {
-    if (b.status !== 'vacating') {
-      baselines.delete(b.id);
-      continue;
-    }
+  for (const b of vacating) {
     const base = getOrResetVacatingBaseline(baselines, b);
     const remBps = getVacatingRemainingBps(b, simNowMs, config);
-    if (shrinkVacatingBuilding(state, b, base, remBps)) {
-      anyTrimmed = true;
-    }
+    if (shrinkVacatingBuilding(state, b, base, remBps)) anyTrimmed = true;
   }
 
-  for (const id of Array.from(baselines.keys())) {
-    if (!state.buildings.has(id)) baselines.delete(id);
-  }
+  pruneStaleVacatingBaselines(state, baselines);
   if (anyTrimmed) {
     state.jobAssignments = state.jobAssignments.filter((r) => r.count > 0);
+    state.jobAssignmentsVersion += 1;
   }
 }
 
@@ -681,6 +1174,44 @@ export function buildRoadTileGraphLookup(state: CitySimState): RoadTileGraphLook
   return lookup;
 }
 
+/** 获取按当前 `state.roadGraph` 实例缓存的路面格-图映射表（路网重建自动失效）。 */
+export function getCachedRoadTileGraphLookup(state: CitySimState): RoadTileGraphLookup {
+  const cached = ROAD_LOOKUP_CACHE.get(state.roadGraph);
+  if (cached) return cached;
+  const built = buildRoadTileGraphLookup(state);
+  ROAD_LOOKUP_CACHE.set(state.roadGraph, built);
+  return built;
+}
+
+/** 按密集建筑槽位获取缓存的开门路网接触点（路网重建或建筑增删自动失效）。 */
+export function getCachedBuildingRoadContact(
+  state: CitySimState,
+  index: BuildingDenseIndex,
+  slot: number,
+  lookup: RoadTileGraphLookup,
+): RoadContact | undefined {
+  let cache = BUILDING_CONTACT_CACHE.get(state);
+  if (
+    cache?.roadGraph !== state.roadGraph ||
+    cache.buildingsVersion !== index.version ||
+    cache.contacts.length !== index.count
+  ) {
+    cache = {
+      roadGraph: state.roadGraph,
+      buildingsVersion: index.version,
+      contacts: new Array<RoadContact | null | undefined>(index.count),
+    };
+    BUILDING_CONTACT_CACHE.set(state, cache);
+  }
+  const existing = cache.contacts[slot];
+  if (existing !== undefined) return existing ?? undefined;
+  const b = index.all[slot];
+  if (!b) return undefined;
+  const found = findRectRoadContact(lookup, b, b.doorRoadId) ?? null;
+  cache.contacts[slot] = found;
+  return found ?? undefined;
+}
+
 function readContactAtTile(
   lookup: RoadTileGraphLookup,
   tile: number,
@@ -752,9 +1283,26 @@ export function findRectRoadContact(
 }
 
 interface FlatMinHeap {
-  readonly dist: Int32Array;
-  readonly node: Int32Array;
+  dist: Int32Array;
+  node: Int32Array;
   size: number;
+}
+
+const SHARED_DIJKSTRA_HEAP: FlatMinHeap = {
+  dist: new Int32Array(16_384),
+  node: new Int32Array(16_384),
+  size: 0,
+};
+
+function acquireSharedDijkstraHeap(minCap: number): FlatMinHeap {
+  if (SHARED_DIJKSTRA_HEAP.dist.length < minCap) {
+    let cap = SHARED_DIJKSTRA_HEAP.dist.length;
+    while (cap < minCap) cap <<= 1;
+    SHARED_DIJKSTRA_HEAP.dist = new Int32Array(cap);
+    SHARED_DIJKSTRA_HEAP.node = new Int32Array(cap);
+  }
+  SHARED_DIJKSTRA_HEAP.size = 0;
+  return SHARED_DIJKSTRA_HEAP;
 }
 
 function heapPush(heap: FlatMinHeap, d: number, n: number): void {
@@ -871,16 +1419,27 @@ function seedMultiSourceHeap(
  * 在 `RoadGraph` 上运行多源最短路（纯整数二叉堆 Dijkstra，支持距离截断与同段直连查询）。
  * 距离相等时按较小 `sourceId` 确定性破平局。
  */
+function allocateDijkstraBuffers(
+  n: number,
+  reuseBuffers?: { dist: Int32Array; sourceId: Int32Array },
+): { dist: Int32Array; sourceId: Int32Array } {
+  const dist =
+    reuseBuffers && reuseBuffers.dist.length >= n ? reuseBuffers.dist : new Int32Array(n);
+  dist.fill(ROAD_DIST_INF, 0, n);
+  const sourceId =
+    reuseBuffers && reuseBuffers.sourceId.length >= n ? reuseBuffers.sourceId : new Int32Array(n);
+  sourceId.fill(-1, 0, n);
+  return { dist, sourceId };
+}
+
 export function runMultiSourceRoadDijkstra(
   graph: RoadGraph,
   seeds: readonly RoadMultiSourceSeed[],
   maxDist = ROAD_DIST_INF - 1,
+  reuseBuffers?: { dist: Int32Array; sourceId: Int32Array },
 ): RoadMultiSourceResult {
   const n = graph.nodeCount;
-  const dist = new Int32Array(n);
-  dist.fill(ROAD_DIST_INF);
-  const sourceId = new Int32Array(n);
-  sourceId.fill(-1);
+  const { dist, sourceId } = allocateDijkstraBuffers(n, reuseBuffers);
   const segmentSources = new Map<number, RoadMultiSourceSeed[]>();
 
   if (n === 0 || seeds.length === 0) {
@@ -888,11 +1447,7 @@ export function runMultiSourceRoadDijkstra(
   }
 
   const heapCap = Math.max(256, n * 4 + seeds.length * 2);
-  const heap: FlatMinHeap = {
-    dist: new Int32Array(heapCap),
-    node: new Int32Array(heapCap),
-    size: 0,
-  };
+  const heap = acquireSharedDijkstraHeap(heapCap);
   seedMultiSourceHeap(seeds, dist, sourceId, heap, { maxDist, segmentSources });
 
   while (heap.size > 0) {

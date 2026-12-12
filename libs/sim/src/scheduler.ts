@@ -18,9 +18,17 @@ import {
   hasNormalRoadAdjacentToRect,
 } from './road-geometry';
 import { rebuildRoadGridAndGraph } from './road-graph';
-import { applyVacatingProgress, clearVacatingBaseline } from './sim-helpers';
+import {
+  applyVacatingProgress,
+  clearVacatingBaseline,
+  getNonActiveBuildingsCache,
+  getSortedBuildings,
+} from './sim-helpers';
 import {
   getRoadSegment,
+  markBuildingDerivedDirty,
+  markFacilityDerivedDirty,
+  markRoadDerivedDirty,
   removeBuilding,
   removeConstruction,
   removeFacility,
@@ -201,11 +209,12 @@ function activateCompletedNonRoadTarget(
   const facility = state.facilities.get(objectId);
   if (facility) {
     facility.status = 'active';
+    markFacilityDerivedDirty(state);
     if (
       facility.kind === 'transport_facility' &&
       (facility.subtype === 'ramp' || facility.subtype === 'interchange')
     ) {
-      state.roadGraphDirty = true;
+      markRoadDerivedDirty(state);
     }
     return true;
   }
@@ -213,6 +222,7 @@ function activateCompletedNonRoadTarget(
   if (building) {
     building.status = 'active';
     building.statusSince = finishAt;
+    markBuildingDerivedDirty(state, building);
     return true;
   }
   return false;
@@ -244,12 +254,12 @@ function removeDemolishedTarget(state: CitySimState, objectId: number): boolean 
 function markDisconnectedBuildingsVacating(state: CitySimState, simNowMs: number): void {
   if (state.buildings.size === 0) return;
   const normalRoadMask = collectOperationalNormalRoadTiles(state);
-  const buildings = Array.from(state.buildings.values()).sort((a, b) => a.id - b.id);
-  for (const b of buildings) {
+  for (const b of getSortedBuildings(state)) {
     if (b.status === 'vacating' || b.status === 'demolishing') continue;
     if (!hasNormalRoadAdjacentToRect(b, normalRoadMask)) {
       b.status = 'vacating';
       b.statusSince = simNowMs;
+      markBuildingDerivedDirty(state, b);
     }
   }
 }
@@ -353,18 +363,17 @@ function processDueVacatingObjects(
   config: BalanceConfig,
   events: SimSchedulerEvent[],
 ): void {
+  const { vacating } = getNonActiveBuildingsCache(state);
+  if (vacating.length === 0) return;
   const vacateMs = config.time.constructionSec.expropriateOrDisconnectVacate * 1_000;
   let due: SyncBuilding[] | undefined;
-  for (const b of state.buildings.values()) {
-    if (b.status === 'vacating' && b.statusSince + vacateMs <= simNowMs) {
+  for (const b of vacating) {
+    if (b.statusSince + vacateMs <= simNowMs) {
       due ??= [];
       due.push(b);
     }
   }
   if (!due) return;
-  if (due.length > 1) {
-    due.sort((a, b) => a.id - b.id);
-  }
   for (const b of due) {
     clearVacatingBaseline(state, b.id);
     removeBuilding(state, b.id);
@@ -378,11 +387,11 @@ function processDueVacatingObjects(
 
 function resolveBuildingAutoFinishAt(
   b: SyncBuilding,
-  constructionManagedIds: ReadonlySet<number>,
+  constructionManagedIds: ReadonlySet<number> | null,
   config: BalanceConfig,
 ): { previousStatus: 'constructing' | 'rebuilding'; finishAt: number } | undefined {
   if (b.status === 'constructing') {
-    if (constructionManagedIds.has(b.id)) return undefined;
+    if (constructionManagedIds?.has(b.id)) return undefined;
     return {
       previousStatus: 'constructing',
       finishAt: b.statusSince + config.time.constructionSec.buildingNewGrowth * 1_000,
@@ -409,12 +418,17 @@ function collectDueAutoBuildings(
   simNowMs: number,
   config: BalanceConfig,
 ): DueAutoBuilding[] {
-  const managedIds = new Set<number>();
-  for (const c of state.constructions.values()) {
-    if (c.kind !== 'demolish') managedIds.add(c.objectId);
+  const { autoBuild } = getNonActiveBuildingsCache(state);
+  if (autoBuild.length === 0) return [];
+  let managedIds: Set<number> | null = null;
+  if (state.constructions.size > 0) {
+    managedIds = new Set<number>();
+    for (const c of state.constructions.values()) {
+      if (c.kind !== 'demolish') managedIds.add(c.objectId);
+    }
   }
   const due: DueAutoBuilding[] = [];
-  for (const b of state.buildings.values()) {
+  for (const b of autoBuild) {
     const info = resolveBuildingAutoFinishAt(b, managedIds, config);
     if (info && info.finishAt <= simNowMs) {
       due.push({ b, ...info });
@@ -432,10 +446,10 @@ function processDueBuildingGrowthAndRebuild(
   if (state.buildings.size === 0) return;
   const due = collectDueAutoBuildings(state, simNowMs, config);
   if (due.length === 0) return;
-  due.sort((a, b) => a.b.id - b.b.id);
   for (const item of due) {
     item.b.status = 'active';
     item.b.statusSince = item.finishAt;
+    markBuildingDerivedDirty(state, item.b);
     events.push({
       type: 'building_completed',
       objectId: item.b.id,

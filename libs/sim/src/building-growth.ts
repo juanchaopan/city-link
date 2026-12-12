@@ -18,33 +18,37 @@ import {
   pickBuildingVariantAndStyle,
 } from './building-catalog';
 import type { BuildingCategory, BuildingCategorySpec } from './building-catalog';
-import { getCityAverageSatisfaction, getSatisfactionTier } from './city-utilities-env';
+import { getSatisfactionTier } from './city-utilities-env';
 import { decodeDensityTier, decodeZoneType, encodeZoneType } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig, LotDimensionRange } from './config/types';
 import { ceilDiv, clampInt, floorDiv, mulDivFloor } from './fixed-math';
 import {
-  addTuple4At,
   apportionLargestRemainder,
   atZero,
   computeBuildingJobsByStars,
   computeResidentialCapacity,
   ensureBuildingRuntime,
   ensureRoadGraphFresh,
+  getBuildingDenseIndex,
   getEligibleJobTiersForEdu,
-  getSortedBuildings,
+  getJobAssignmentsCache,
+  getOrInitDenseRuntime,
   hasStateRewardBuilding,
   i16At,
   i8At,
+  lookupBuildingDenseSlot,
   ORTHO_DX,
   ORTHO_DY,
   u16At,
   u32At,
   u8At,
 } from './sim-helpers';
+import type { BuildingDenseIndex } from './sim-helpers';
 import {
   allocateObjectId,
   getRoadSegmentTiles,
+  markBuildingDerivedDirty,
   OBJECT_STATUS_CODE,
   ROAD_GRADE_CODE,
   setForestCleared,
@@ -53,7 +57,7 @@ import {
   SIM_TILE_COUNT,
   upsertBuilding,
 } from './sim-state';
-import type { CitySimState } from './sim-state';
+import type { CitySimState, RoadGraph } from './sim-state';
 import {
   decodeTerrainMineral,
   getTileCorners,
@@ -147,7 +151,70 @@ function isTileEmptyOfInfra(state: CitySimState, tile: number): boolean {
   );
 }
 
+interface CachedEmployerDemandTotals {
+  readonly buildingsVersion: number;
+  readonly statusVersion: number;
+  readonly config: BalanceConfig;
+  readonly totalJobs: number;
+  readonly mallCapacity: number;
+  readonly nonOfficeJobs: number;
+  readonly officeJobs: number;
+}
+
+interface GrowthDerivedCache {
+  agriCountValid: boolean;
+  agriCountTerrain: SimTerrainView | null;
+  openBuildableAgriCount: number;
+  roadInfoGraph: RoadGraph | null;
+  roadInfo: NormalRoadSurfaceInfo | null;
+  candidatesValid: boolean;
+  candidatesTerrain: SimTerrainView | null;
+  candidatesByZone: Record<BrushZoneType, ScoredCandidateTile[]> | null;
+  empDemandTotals: CachedEmployerDemandTotals | null;
+}
+
+const GROWTH_CACHE = new WeakMap<CitySimState, GrowthDerivedCache>();
+
+function syncGrowthDerivedCache(state: CitySimState): GrowthDerivedCache {
+  let cache = GROWTH_CACHE.get(state);
+  if (!cache) {
+    cache = {
+      agriCountValid: false,
+      agriCountTerrain: null,
+      openBuildableAgriCount: 0,
+      roadInfoGraph: null,
+      roadInfo: null,
+      candidatesValid: false,
+      candidatesTerrain: null,
+      candidatesByZone: null,
+      empDemandTotals: null,
+    };
+    GROWTH_CACHE.set(state, cache);
+  }
+  if (state.zoneCandidatesDirty) {
+    cache.agriCountValid = false;
+    cache.candidatesValid = false;
+    state.zoneCandidatesDirty = false;
+  }
+  return cache;
+}
+
+function isSaddleTileFast(terrain: SimTerrainView, x: number, y: number): boolean {
+  const stride = terrain.size + 1;
+  const row0 = y * stride + x;
+  const row1 = row0 + stride;
+  const nw = u8At(terrain.heights, row0);
+  const ne = u8At(terrain.heights, row0 + 1);
+  const se = u8At(terrain.heights, row1 + 1);
+  const sw = u8At(terrain.heights, row1);
+  return nw === se && ne === sw && nw !== ne;
+}
+
 function countOpenBuildableAgriTiles(state: CitySimState, terrain: SimTerrainView): number {
+  const cache = syncGrowthDerivedCache(state);
+  if (cache.agriCountValid && cache.agriCountTerrain === terrain) {
+    return cache.openBuildableAgriCount;
+  }
   const agrCode = encodeZoneType('agricultural');
   let count = 0;
   for (let tile = 0; tile < SIM_TILE_COUNT; tile++) {
@@ -155,12 +222,15 @@ function countOpenBuildableAgriTiles(state: CitySimState, terrain: SimTerrainVie
     if ((zCode !== 0 && zCode !== agrCode) || !isTileEmptyOfInfra(state, tile)) continue;
     if (
       isWaterSurface(u8At(terrain.surface, tile)) ||
-      isSaddleTile(terrain, tile & 255, tile >> 8)
+      isSaddleTileFast(terrain, tile & 255, tile >> 8)
     ) {
       continue;
     }
     count += 1;
   }
+  cache.openBuildableAgriCount = count;
+  cache.agriCountTerrain = terrain;
+  cache.agriCountValid = true;
   return count;
 }
 
@@ -173,56 +243,136 @@ interface DemandCityStats {
   nonOfficeJobs: number;
   officeJobs: number;
   resPopByIncomeStar: [number, number, number, number];
+  satWeightedSum: number;
+  satPop: number;
+  satHouseSum: number;
+  satHouseCount: number;
 }
 
-function accumulateBuildingDemandStats(
-  state: CitySimState,
+function accumulateResDemandStat(
   b: SyncBuilding,
+  rt: { readonly satisfaction: number; readonly visualStars: number } | undefined,
   stats: DemandCityStats,
-  config: BalanceConfig,
+  baseSat: number,
 ): void {
-  if (b.type === 'residential') {
-    const pop =
-      b.residentsByEdu[0] + b.residentsByEdu[1] + b.residentsByEdu[2] + b.residentsByEdu[3];
-    stats.totalPop += pop;
-    const vStar = clampInt(state.buildingRuntime.get(b.id)?.visualStars ?? b.stars, 1, 4);
-    addTuple4At(stats.resPopByIncomeStar, vStar - 1, pop);
-    return;
+  const r = b.residentsByEdu;
+  const pop = r[0] + r[1] + r[2] + r[3];
+  if (b.status !== 'constructing') {
+    const sat = rt?.satisfaction ?? baseSat;
+    stats.satWeightedSum += sat * pop;
+    stats.satPop += pop;
+    stats.satHouseSum += sat;
+    stats.satHouseCount += 1;
   }
-  const jobs = b.jobsByStars[0] + b.jobsByStars[1] + b.jobsByStars[2] + b.jobsByStars[3];
-  stats.totalJobs += jobs;
-  if (b.type === 'commercial' && isMallCategory(b.category)) {
-    const mult = config.growth.densityMultipliers[b.density];
-    stats.mallCapacity +=
-      b.width * b.depth * mult * config.growth.lowDensityBasePerTile.mallServiceCapacityPerDay;
-    stats.nonOfficeJobs += jobs;
-  } else if (b.type === 'commercial' && isOfficeCategory(b.category)) {
-    stats.officeJobs += jobs;
+  if (b.status === 'vacating') return;
+  stats.totalPop += pop;
+  const rawStar = (rt?.visualStars ?? b.stars) - 1;
+  const sIdx = rawStar < 0 ? 0 : rawStar > 3 ? 3 : rawStar;
+  stats.resPopByIncomeStar[sIdx] = (stats.resPopByIncomeStar[sIdx] ?? 0) + pop;
+}
+
+function isEmployerDemandCacheValid(
+  state: CitySimState,
+  index: BuildingDenseIndex,
+  prev: CachedEmployerDemandTotals | null,
+  config: BalanceConfig,
+): prev is CachedEmployerDemandTotals {
+  return (
+    prev !== null &&
+    index.count > 256 &&
+    prev.buildingsVersion === index.version &&
+    prev.statusVersion === state.buildingStatusVersion &&
+    prev.config === config
+  );
+}
+
+function accumulateSingleEmployerTotals(
+  b: SyncBuilding,
+  isMall: boolean,
+  isOffice: boolean,
+  totals: { totalJobs: number; mallCapacity: number; nonOfficeJobs: number; officeJobs: number },
+  cfg: { mults: BalanceConfig['growth']['densityMultipliers']; mallBase: number },
+): void {
+  const j = b.jobsByStars;
+  const jobs = j[0] + j[1] + j[2] + j[3];
+  totals.totalJobs += jobs;
+  if (b.type === 'commercial' && isMall) {
+    totals.mallCapacity += b.width * b.depth * cfg.mults[b.density] * cfg.mallBase;
+    totals.nonOfficeJobs += jobs;
+  } else if (b.type === 'commercial' && isOffice) {
+    totals.officeJobs += jobs;
   } else {
-    stats.nonOfficeJobs += jobs;
+    totals.nonOfficeJobs += jobs;
   }
+}
+
+function getCachedEmployerDemandTotals(
+  state: CitySimState,
+  index: BuildingDenseIndex,
+  config: BalanceConfig,
+): CachedEmployerDemandTotals {
+  const cache = syncGrowthDerivedCache(state);
+  if (isEmployerDemandCacheValid(state, index, cache.empDemandTotals, config)) {
+    return cache.empDemandTotals;
+  }
+  const totals = { totalJobs: 0, mallCapacity: 0, nonOfficeJobs: 0, officeJobs: 0 };
+  const all = index.all;
+  const cfg = {
+    mults: config.growth.densityMultipliers,
+    mallBase: config.growth.lowDensityBasePerTile.mallServiceCapacityPerDay,
+  };
+  for (const slot of index.employerSlots) {
+    const b = all[slot];
+    if (!b || b.status === 'vacating') continue;
+    accumulateSingleEmployerTotals(
+      b,
+      (index.isMall[slot] ?? 0) !== 0,
+      (index.isOffice[slot] ?? 0) !== 0,
+      totals,
+      cfg,
+    );
+  }
+  const next: CachedEmployerDemandTotals = {
+    buildingsVersion: index.version,
+    statusVersion: state.buildingStatusVersion,
+    config,
+    ...totals,
+  };
+  cache.empDemandTotals = next;
+  return next;
+}
+
+function rdSlotI32(arr: Int32Array, idx: number): number {
+  return arr[idx] ?? 0;
 }
 
 function collectDemandCityStats(state: CitySimState, config: BalanceConfig): DemandCityStats {
+  const index = getBuildingDenseIndex(state);
+  const empTotals = getCachedEmployerDemandTotals(state, index, config);
+  const jobCache = getJobAssignmentsCache(state, index, config.growth.longCommuteThresholdMinutes);
   const stats: DemandCityStats = {
     totalPop: 0,
-    totalJobs: 0,
-    filledJobs: 0,
-    underemployedWorkers: 0,
-    mallCapacity: 0,
-    nonOfficeJobs: 0,
-    officeJobs: 0,
+    totalJobs: empTotals.totalJobs,
+    filledJobs: jobCache.totalFilledJobs,
+    underemployedWorkers: jobCache.underemployedWorkers,
+    mallCapacity: empTotals.mallCapacity,
+    nonOfficeJobs: empTotals.nonOfficeJobs,
+    officeJobs: empTotals.officeJobs,
     resPopByIncomeStar: [0, 0, 0, 0],
+    satWeightedSum: 0,
+    satPop: 0,
+    satHouseSum: 0,
+    satHouseCount: 0,
   };
+  const baseSat = config.growth.satisfaction.baseScore;
+  const all = index.all;
+  const runtimes = index.runtimes;
+  const resSlots = index.residentialSlots;
 
-  for (const b of state.buildings.values()) {
-    if (b.status !== 'vacating') accumulateBuildingDemandStats(state, b, stats, config);
-  }
-  for (const row of state.jobAssignments) {
-    if (row.count <= 0) continue;
-    stats.filledJobs += row.count;
-    const emp = state.buildings.get(row.employerId);
-    if (emp && row.edu >= emp.stars) stats.underemployedWorkers += row.count;
+  for (let i = 0; i < resSlots.length; i++) {
+    const slot = rdSlotI32(resSlots, i);
+    const b = all[slot];
+    if (b) accumulateResDemandStat(b, runtimes[slot], stats, baseSat);
   }
   return stats;
 }
@@ -324,10 +474,16 @@ export function computeDemandBars(
   const taxMult = g.taxDemandMultipliersBps;
   const stats = collectDemandCityStats(state, config);
 
-  const avgSat = getCityAverageSatisfaction(state, config);
+  const avgSatScore =
+    stats.satPop > 0
+      ? Math.trunc(stats.satWeightedSum / stats.satPop)
+      : stats.satHouseCount > 0
+        ? Math.trunc(stats.satHouseSum / stats.satHouseCount)
+        : config.growth.satisfaction.baseScore;
+  const avgSatTier = getSatisfactionTier(avgSatScore, config);
   const emptyJobs = Math.max(0, stats.totalJobs - stats.filledJobs);
   const resBase = atZero(g.residentialBaseDemandByLevel, lvIdx);
-  const resNeeded = avgSat.tier === 0 ? 0 : ceilDiv(emptyJobs + resBase, base.residentialResidents);
+  const resNeeded = avgSatTier === 0 ? 0 : ceilDiv(emptyJobs + resBase, base.residentialResidents);
 
   const comNeeded = computeCommercialNeededTiles(state, stats, config);
   const surplusWorkers =
@@ -1205,6 +1361,19 @@ function resolveCandidateBrushZone(
   return isTileTerrainBuildableForZone(terrain, zone, tile, x, y) ? zone : undefined;
 }
 
+function getCachedNormalRoadSurfaceInfo(
+  state: CitySimState,
+  cache: GrowthDerivedCache,
+): NormalRoadSurfaceInfo {
+  if (cache.roadInfo && cache.roadInfoGraph === state.roadGraph) {
+    return cache.roadInfo;
+  }
+  const info = buildNormalRoadSurfaceInfo(state);
+  cache.roadInfo = info;
+  cache.roadInfoGraph = state.roadGraph;
+  return info;
+}
+
 function collectCandidateTilesByZone(
   state: CitySimState,
   terrain: SimTerrainView,
@@ -1221,20 +1390,42 @@ function collectCandidateTilesByZone(
   if (state.zonePatches.length === 0) return out;
   const weights = config.growth.siteScoreWeightsBps;
 
-  for (let tile = 0; tile < SIM_TILE_COUNT; tile++) {
-    const zone = resolveCandidateBrushZone(state, terrain, roadInfo, tile);
-    if (!zone) continue;
-    const adj = sampleCoarseAdjacency(coarseCounts[zone], tile & 255, tile >> 8);
-    const env = clampInt(i16At(state.envScoreGrid, tile), -200, 200);
-    out[zone].push({
-      tileIndex: tile,
-      score: adj * weights.sameKindAdjacency + env * weights.environment,
-    });
+  for (const patch of state.zonePatches) {
+    const start = Math.max(0, patch.start);
+    const end = Math.min(SIM_TILE_COUNT, patch.start + patch.count);
+    for (let tile = start; tile < end; tile++) {
+      const zone = resolveCandidateBrushZone(state, terrain, roadInfo, tile);
+      if (!zone) continue;
+      const adj = sampleCoarseAdjacency(coarseCounts[zone], tile & 255, tile >> 8);
+      const env = clampInt(i16At(state.envScoreGrid, tile), -200, 200);
+      out[zone].push({
+        tileIndex: tile,
+        score: adj * weights.sameKindAdjacency + env * weights.environment,
+      });
+    }
   }
   for (const zone of ZONE_ORDER) {
     out[zone].sort((a, b) => b.score - a.score || a.tileIndex - b.tileIndex);
   }
   return out;
+}
+
+function getCachedCandidatesByZone(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  roadInfo: NormalRoadSurfaceInfo,
+  config: BalanceConfig,
+  cache: GrowthDerivedCache,
+): Record<BrushZoneType, ScoredCandidateTile[]> {
+  if (cache.candidatesValid && cache.candidatesTerrain === terrain && cache.candidatesByZone) {
+    return cache.candidatesByZone;
+  }
+  const coarseCounts = buildCoarseTypeCounts(state);
+  const built = collectCandidateTilesByZone(state, terrain, roadInfo, coarseCounts, config);
+  cache.candidatesByZone = built;
+  cache.candidatesTerrain = terrain;
+  cache.candidatesValid = true;
+  return built;
 }
 
 function growBuildingsForSingleZone(
@@ -1287,6 +1478,15 @@ function growBuildingsForSingleZone(
   return created;
 }
 
+function hasAnyActiveZoneDemand(state: CitySimState, cityLevel: number): boolean {
+  return (
+    state.demandBars[0] > 0 ||
+    state.demandBars[1] > 0 ||
+    state.demandBars[2] > 0 ||
+    (cityLevel >= 2 && state.demandBars[3] > 0)
+  );
+}
+
 /**
  * 每小时确定性长新楼：按需求条限额在满足贴路/水电/平地条件的空分区内挑格、挑类、挑大占地矩形并清树开工。
  */
@@ -1294,30 +1494,27 @@ export function stepBuildingGrowth(
   state: CitySimState,
   ctx: BuildingGrowthContext,
 ): BuildingGrowthResult {
-  const config = ctx.config ?? BALANCE_CONFIG_V1;
-  const citySeed = ctx.citySeed ?? 1;
-  ensureRoadGraphFresh(state, config);
-
-  const roadInfo = buildNormalRoadSurfaceInfo(state);
-  const coarseCounts = buildCoarseTypeCounts(state);
-  const candidatesByZone = collectCandidateTilesByZone(
-    state,
-    ctx.terrain,
-    roadInfo,
-    coarseCounts,
-    config,
-  );
-  const lvIdx = clampInt(ctx.cityLevel - 1, 0, 9);
-  const maxPerCat = atZero(config.growth.maxNewBuildingsPerCategoryPerHourByLevel, lvIdx);
-
-  const createdBuildingIds: number[] = [];
   const createdByType: Record<BrushZoneType, number> = {
     residential: 0,
     commercial: 0,
     industrial: 0,
     agricultural: 0,
   };
+  if (state.zonePatches.length === 0 || !hasAnyActiveZoneDemand(state, ctx.cityLevel)) {
+    return { createdBuildingIds: [], createdByType };
+  }
 
+  const config = ctx.config ?? BALANCE_CONFIG_V1;
+  const citySeed = ctx.citySeed ?? 1;
+  ensureRoadGraphFresh(state, config);
+
+  const cache = syncGrowthDerivedCache(state);
+  const roadInfo = getCachedNormalRoadSurfaceInfo(state, cache);
+  const candidatesByZone = getCachedCandidatesByZone(state, ctx.terrain, roadInfo, config, cache);
+  const lvIdx = clampInt(ctx.cityLevel - 1, 0, 9);
+  const maxPerCat = atZero(config.growth.maxNewBuildingsPerCategoryPerHourByLevel, lvIdx);
+
+  const createdBuildingIds: number[] = [];
   for (let zIdx = 0; zIdx < ZONE_ORDER.length; zIdx++) {
     const zone = ZONE_ORDER[zIdx];
     const barBps = atZero(state.demandBars, zIdx);
@@ -1337,11 +1534,10 @@ export function stepBuildingGrowth(
 }
 
 function computeCitySurplusTalentPool(state: CitySimState): [number, number, number, number] {
+  const index = getBuildingDenseIndex(state);
   const pool: [number, number, number, number] = [0, 0, 0, 0];
-  for (const b of state.buildings.values()) {
-    if (b.type !== 'residential' || b.status === 'constructing' || b.status === 'vacating') {
-      continue;
-    }
+  for (const b of index.residentials) {
+    if (b.status === 'constructing' || b.status === 'vacating') continue;
     pool[0] += b.residentsByEdu[0];
     pool[1] += b.residentsByEdu[1];
     pool[2] += b.residentsByEdu[2];
@@ -1349,7 +1545,8 @@ function computeCitySurplusTalentPool(state: CitySimState): [number, number, num
   }
   for (const row of state.jobAssignments) {
     if (row.count <= 0) continue;
-    const emp = state.buildings.get(row.employerId);
+    const empSlot = lookupBuildingDenseSlot(index, row.employerId);
+    const emp = empSlot >= 0 ? index.all[empSlot] : undefined;
     if (!emp || row.edu >= emp.stars) continue;
     const e = clampInt(row.edu, 0, 3);
     pool[e] = Math.max(0, (pool[e] ?? 0) - row.count);
@@ -1442,6 +1639,7 @@ function reconcileEmployerWorkersAfterRebuild(
   }
   if (anyRemoved) {
     state.jobAssignments = state.jobAssignments.filter((r) => r.count > 0);
+    state.jobAssignmentsVersion += 1;
   }
 }
 
@@ -1479,6 +1677,7 @@ function trimResidentialOverflowAfterDowngrade(
     trimResJobRowsForEdu(state, b.id, e, atZero(b.residentsByEdu, e));
   }
   state.jobAssignments = state.jobAssignments.filter((r) => r.count > 0);
+  state.jobAssignmentsVersion += 1;
 }
 
 function resolveNextResidentialDensity(
@@ -1505,43 +1704,6 @@ function resolveNextResidentialDensity(
 
 function defaultRuntimeSecOf(b: SyncBuilding): number {
   return Math.trunc(Math.max(0, b.statusSince) / 1_000);
-}
-
-function evaluateResidentialBuilding(
-  state: CitySimState,
-  b: SyncBuilding,
-  ctx: {
-    simNowSec: number;
-    holdSec: number;
-    maxStar: number;
-    zoneDensityCap: DensityTier;
-    hasUtilities: boolean;
-    config: BalanceConfig;
-  },
-): { nextStars: number; nextDensity: DensityTier } {
-  const rt = ensureBuildingRuntime(state, b, defaultRuntimeSecOf(b));
-  const ring = rt.incomeDayRing;
-  const avgMilli = Math.trunc((ring[0] + ring[1] + ring[2]) / 3);
-  ring[2] = ring[1];
-  ring[1] = ring[0];
-
-  let nextStars = b.stars;
-  const targetVisual = clampInt(floorDiv(avgMilli + 500, 1_000), 1, ctx.maxStar);
-  if (targetVisual !== rt.visualStars && ctx.simNowSec >= rt.visualStarSince + ctx.holdSec) {
-    rt.visualStars = targetVisual > rt.visualStars ? rt.visualStars + 1 : rt.visualStars - 1;
-    rt.visualStarSince = ctx.simNowSec;
-    nextStars = rt.visualStars;
-  }
-  const nextDensity =
-    ctx.simNowSec >= rt.densitySince + ctx.holdSec
-      ? resolveNextResidentialDensity(state, b, {
-          satScore: rt.satisfaction,
-          zoneDensityCap: ctx.zoneDensityCap,
-          hasUtilities: ctx.hasUtilities,
-          config: ctx.config,
-        })
-      : b.density;
-  return { nextStars, nextDensity };
 }
 
 function shouldCompanyDowngradeStar(
@@ -1606,7 +1768,7 @@ function evaluateCompanyStarChange(
     holdSec: number;
     maxAllowedStar: number;
     hasUtilities: boolean;
-    talentPool: [number, number, number, number];
+    getTalentPool: () => [number, number, number, number];
     hasVocational: boolean;
     hasConvention: boolean;
     config: BalanceConfig;
@@ -1631,13 +1793,17 @@ function evaluateCompanyStarChange(
     b.stars + 1,
     ctx.config,
   );
-  const ok = tryConsumeTalentForAddedJobs(ctx.talentPool, diffJobsTuple4(nextJobs, b.jobsByStars), {
-    isIndustrial: b.type === 'industrial',
-    isOffice: b.type === 'commercial' && isOfficeCategory(b.category),
-    hasVocational: ctx.hasVocational,
-    hasConvention: ctx.hasConvention,
-    config: ctx.config,
-  });
+  const ok = tryConsumeTalentForAddedJobs(
+    ctx.getTalentPool(),
+    diffJobsTuple4(nextJobs, b.jobsByStars),
+    {
+      isIndustrial: b.type === 'industrial',
+      isOffice: b.type === 'commercial' && isOfficeCategory(b.category),
+      hasVocational: ctx.hasVocational,
+      hasConvention: ctx.hasConvention,
+      config: ctx.config,
+    },
+  );
   return ok ? b.stars + 1 : b.stars;
 }
 
@@ -1673,7 +1839,7 @@ function evaluateCompanyDensityChange(
     zoneDensityCap: DensityTier;
     nextStars: number;
     hasUtilities: boolean;
-    talentPool: [number, number, number, number];
+    getTalentPool: () => [number, number, number, number];
     hasVocational: boolean;
     hasConvention: boolean;
     config: BalanceConfig;
@@ -1704,7 +1870,7 @@ function evaluateCompanyDensityChange(
   const area = b.width * b.depth;
   const baseJobs = computeBuildingJobsByStars(b.type, area, b.density, ctx.nextStars, ctx.config);
   const upJobs = computeBuildingJobsByStars(b.type, area, candDensity, ctx.nextStars, ctx.config);
-  const ok = tryConsumeTalentForAddedJobs(ctx.talentPool, diffJobsTuple4(upJobs, baseJobs), {
+  const ok = tryConsumeTalentForAddedJobs(ctx.getTalentPool(), diffJobsTuple4(upJobs, baseJobs), {
     isIndustrial: b.type === 'industrial',
     isOffice: b.type === 'commercial' && isOfficeCategory(b.category),
     hasVocational: ctx.hasVocational,
@@ -1712,24 +1878,6 @@ function evaluateCompanyDensityChange(
     config: ctx.config,
   });
   return ok ? candDensity : b.density;
-}
-
-function updateCompanyLowPerfDays(
-  state: CitySimState,
-  b: SyncBuilding,
-  config: BalanceConfig,
-): void {
-  const rt = ensureBuildingRuntime(state, b, defaultRuntimeSecOf(b));
-  const effStarBps = state.localMarketSnapshot.buildingEffectiveStarBps.get(b.id) ?? 0;
-  const isMall = b.type === 'commercial' && isMallCategory(b.category);
-  const mallLow =
-    isMall && floorDiv(effStarBps, Math.max(1, b.stars)) < config.growth.solidStarThresholdBps;
-  const lowEff = effStarBps < config.growth.lowEffectiveStarThresholdBps;
-  if (mallLow || lowEff) {
-    rt.lowPerfDays = Math.min(255, rt.lowPerfDays + 1);
-  } else {
-    rt.lowPerfDays = 0;
-  }
 }
 
 function applyBuildingRebuild(
@@ -1763,6 +1911,7 @@ function applyBuildingRebuild(
   b.status = 'rebuilding';
   b.statusSince = params.simNowMs;
   b.growthCount += 1;
+  markBuildingDerivedDirty(state, b);
 
   const spec = getBuildingCategorySpec(b.category);
   if (spec) {
@@ -1806,6 +1955,7 @@ function advanceDailyCityCounters(state: CitySimState): void {
 }
 
 interface EvalRunShared {
+  readonly index: BuildingDenseIndex;
   readonly terrain: SimTerrainView;
   readonly cityLevel: number;
   readonly simNowMs: number;
@@ -1815,7 +1965,7 @@ interface EvalRunShared {
   readonly hasAgriTechPark: boolean;
   readonly hasVocational: boolean;
   readonly hasConvention: boolean;
-  readonly talentPool: [number, number, number, number];
+  readonly getTalentPool: () => [number, number, number, number];
   readonly config: BalanceConfig;
 }
 
@@ -1827,12 +1977,105 @@ interface EvalRunOutput {
   readonly downgradedDensityIds: number[];
 }
 
-function hasBuildingUtilitiesAtAnchor(state: CitySimState, b: SyncBuilding): boolean {
-  const anchorIdx = b.anchorY * SIM_MAP_SIZE + b.anchorX;
-  if (u8At(state.waterMask, anchorIdx) === 0) return false;
+function hasBuildingPowerRequirementFallback(b: SyncBuilding): boolean {
   const spec = getBuildingCategorySpec(b.category);
-  const needsPower = spec ? spec.requiresPower : b.type !== 'agricultural';
-  return !needsPower || u8At(state.powerMask, anchorIdx) !== 0;
+  return spec ? spec.requiresPower : b.type !== 'agricultural';
+}
+
+function evaluateResidentialDecisionFast(
+  state: CitySimState,
+  b: SyncBuilding,
+  rt: ReturnType<typeof ensureBuildingRuntime>,
+  zoneDensityCap: DensityTier,
+  ctx: { hasUtilities: boolean; shared: EvalRunShared },
+): { nextStars: number; nextDensity: DensityTier } {
+  const { shared, hasUtilities } = ctx;
+  const ring = rt.incomeDayRing;
+  const avgMilli = Math.trunc((ring[0] + ring[1] + ring[2]) / 3);
+  ring[2] = ring[1];
+  ring[1] = ring[0];
+  const maxStar = getTypeMaxStarForLevel(
+    'residential',
+    shared.cityLevel,
+    shared.hasAgriTechPark,
+    shared.config,
+  );
+  let nextStars = b.stars;
+  const targetVisual = clampInt(Math.trunc((avgMilli + 500) / 1_000), 1, maxStar);
+  if (targetVisual !== rt.visualStars && shared.simNowSec >= rt.visualStarSince + shared.holdSec) {
+    rt.visualStars = targetVisual > rt.visualStars ? rt.visualStars + 1 : rt.visualStars - 1;
+    rt.visualStarSince = shared.simNowSec;
+    nextStars = rt.visualStars;
+  }
+  const nextDensity =
+    shared.simNowSec >= rt.densitySince + shared.holdSec
+      ? resolveNextResidentialDensity(state, b, {
+          satScore: rt.satisfaction,
+          zoneDensityCap,
+          hasUtilities,
+          config: shared.config,
+        })
+      : b.density;
+  return { nextStars, nextDensity };
+}
+
+function updateLowPerfDaysFast(
+  state: CitySimState,
+  b: SyncBuilding,
+  rt: ReturnType<typeof ensureBuildingRuntime>,
+  isMall: boolean,
+  config: BalanceConfig,
+): void {
+  const effStarBps = state.localMarketSnapshot.buildingEffectiveStarBps.get(b.id) ?? 0;
+  const mallLow =
+    isMall &&
+    Math.trunc(effStarBps / (b.stars > 1 ? b.stars : 1)) < config.growth.solidStarThresholdBps;
+  if (mallLow || effStarBps < config.growth.lowEffectiveStarThresholdBps) {
+    rt.lowPerfDays = rt.lowPerfDays < 255 ? rt.lowPerfDays + 1 : 255;
+  } else {
+    rt.lowPerfDays = 0;
+  }
+}
+
+function evaluateCompanyDecisionFast(
+  state: CitySimState,
+  b: SyncBuilding,
+  rt: ReturnType<typeof ensureBuildingRuntime>,
+  zoneDensityCap: DensityTier,
+  ctx: { isMall: boolean; hasUtilities: boolean; shared: EvalRunShared },
+): { nextStars: number; nextDensity: DensityTier } {
+  const { shared, hasUtilities, isMall } = ctx;
+  updateLowPerfDaysFast(state, b, rt, isMall, shared.config);
+  const starReady = shared.simNowSec >= rt.starsSince + shared.holdSec;
+  const densityReady =
+    b.type !== 'agricultural' && shared.simNowSec >= rt.densitySince + shared.holdSec;
+  if (!starReady && !densityReady) {
+    return { nextStars: b.stars, nextDensity: b.density };
+  }
+  const maxAllowedStar = Math.min(
+    getCategoryMaxStars(b.category, shared.hasAgriTechPark),
+    getTypeMaxStarForLevel(b.type, shared.cityLevel, shared.hasAgriTechPark, shared.config),
+  );
+  const nextStars = starReady
+    ? evaluateCompanyStarChange(state, b, { ...shared, maxAllowedStar, hasUtilities })
+    : b.stars;
+  const nextDensity = densityReady
+    ? evaluateCompanyDensityChange(state, b, { ...shared, zoneDensityCap, nextStars, hasUtilities })
+    : b.density;
+  return { nextStars, nextDensity };
+}
+
+function resolveEvalUtilityFlag(
+  state: CitySimState,
+  index: BuildingDenseIndex,
+  b: SyncBuilding,
+  slot: number,
+  anchorIdx: number,
+): boolean {
+  if ((state.waterMask[anchorIdx] ?? 0) === 0) return false;
+  const needsPower =
+    slot >= 0 ? (index.requiresPower[slot] ?? 1) !== 0 : hasBuildingPowerRequirementFallback(b);
+  return !needsPower || (state.powerMask[anchorIdx] ?? 0) !== 0;
 }
 
 function evaluateSingleBuildingDecision(
@@ -1843,38 +2086,24 @@ function evaluateSingleBuildingDecision(
   const anchorIdx = b.anchorY * SIM_MAP_SIZE + b.anchorX;
   const zoneDensityCap =
     b.type === 'agricultural' ? 'low' : decodeDensityTier(u8At(state.densityGrid, anchorIdx));
-  const hasUtilities = hasBuildingUtilitiesAtAnchor(state, b);
+  const slot = lookupBuildingDenseSlot(shared.index, b.id);
+  const rt =
+    slot >= 0
+      ? getOrInitDenseRuntime(state, shared.index, slot, defaultRuntimeSecOf(b))
+      : ensureBuildingRuntime(state, b, defaultRuntimeSecOf(b));
+  const hasUtilities = resolveEvalUtilityFlag(state, shared.index, b, slot, anchorIdx);
 
   if (b.type === 'residential') {
-    return evaluateResidentialBuilding(state, b, {
-      ...shared,
-      maxStar: getTypeMaxStarForLevel(
-        'residential',
-        shared.cityLevel,
-        shared.hasAgriTechPark,
-        shared.config,
-      ),
-      zoneDensityCap,
-      hasUtilities,
-    });
+    return evaluateResidentialDecisionFast(state, b, rt, zoneDensityCap, { hasUtilities, shared });
   }
-  updateCompanyLowPerfDays(state, b, shared.config);
-  const maxAllowedStar = Math.min(
-    getCategoryMaxStars(b.category, shared.hasAgriTechPark),
-    getTypeMaxStarForLevel(b.type, shared.cityLevel, shared.hasAgriTechPark, shared.config),
-  );
-  const nextStars = evaluateCompanyStarChange(state, b, {
-    ...shared,
-    maxAllowedStar,
+  const isMall =
+    b.type === 'commercial' &&
+    (slot >= 0 ? (shared.index.isMall[slot] ?? 0) !== 0 : isMallCategory(b.category));
+  return evaluateCompanyDecisionFast(state, b, rt, zoneDensityCap, {
+    isMall,
     hasUtilities,
+    shared,
   });
-  const nextDensity = evaluateCompanyDensityChange(state, b, {
-    ...shared,
-    zoneDensityCap,
-    nextStars,
-    hasUtilities,
-  });
-  return { nextStars, nextDensity };
 }
 
 function recordEvalTransition(
@@ -1889,6 +2118,16 @@ function recordEvalTransition(
   else if (densityIndex(nextDensity) < densityIndex(b.density)) out.downgradedDensityIds.push(b.id);
 }
 
+function resolveSlotBuildingsForEval(
+  index: BuildingDenseIndex,
+  slot: number,
+  hoursPerDay: number,
+): readonly SyncBuilding[] {
+  return hoursPerDay === 24
+    ? (index.bySlot24[slot] ?? [])
+    : index.all.filter((b) => b.id % hoursPerDay === slot);
+}
+
 /**
  * 每日按 `building.id % 24 === hourSlot` 轮转判定星级与密度，即时扣减当小时全城人才池。
  */
@@ -1901,8 +2140,21 @@ export function stepDailyBuildingEvaluation(
   const slot = ((ctx.hourSlot % hoursPerDay) + hoursPerDay) % hoursPerDay;
   if (slot === 0) advanceDailyCityCounters(state);
 
+  const index = getBuildingDenseIndex(state);
+  const slotBuildings = resolveSlotBuildingsForEval(index, slot, hoursPerDay);
+  const out: EvalRunOutput = {
+    evaluatedCount: 0,
+    upgradedStarIds: [],
+    downgradedStarIds: [],
+    upgradedDensityIds: [],
+    downgradedDensityIds: [],
+  };
+  if (slotBuildings.length === 0) return out;
+
+  let cachedTalentPool: [number, number, number, number] | null = null;
   const simNowSec = Math.trunc(ctx.simNowMs / 1_000);
   const shared: EvalRunShared = {
+    index,
     terrain: ctx.terrain,
     cityLevel: ctx.cityLevel,
     simNowMs: ctx.simNowMs,
@@ -1912,20 +2164,15 @@ export function stepDailyBuildingEvaluation(
     hasAgriTechPark: hasStateRewardBuilding(state, 'agri_tech_park'),
     hasVocational: hasStateRewardBuilding(state, 'vocational_college'),
     hasConvention: hasStateRewardBuilding(state, 'convention_center'),
-    talentPool: computeCitySurplusTalentPool(state),
+    getTalentPool: () => {
+      cachedTalentPool ??= computeCitySurplusTalentPool(state);
+      return cachedTalentPool;
+    },
     config,
   };
-  const out: EvalRunOutput = {
-    evaluatedCount: 0,
-    upgradedStarIds: [],
-    downgradedStarIds: [],
-    upgradedDensityIds: [],
-    downgradedDensityIds: [],
-  };
 
-  for (const b of getSortedBuildings(state)) {
-    if (b.id % hoursPerDay !== slot || (b.status !== 'active' && b.status !== 'upgrading'))
-      continue;
+  for (const b of slotBuildings) {
+    if (b.status !== 'active' && b.status !== 'upgrading') continue;
     out.evaluatedCount += 1;
     const { nextStars, nextDensity } = evaluateSingleBuildingDecision(state, b, shared);
     if (nextStars !== b.stars || nextDensity !== b.density) {
