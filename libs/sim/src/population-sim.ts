@@ -13,6 +13,7 @@ import { clampInt, floorDiv, mulDivCeil, mulDivFloor } from './fixed-math';
 import {
   apportionLargestRemainder,
   atZero,
+  computeNewResidentEducationBps,
   ensureRoadGraphFresh,
   getBuildingDenseIndex,
   getCachedBuildingRoadContact,
@@ -214,23 +215,11 @@ function resolveNewResidentEduDistBps(
   cityLevel: number,
   config: BalanceConfig,
 ): [number, number, number, number] {
-  const lvIdx = clampInt(cityLevel - 1, 0, 9);
-  const base = config.growth.newResidentEducationBps[lvIdx] ?? [BPS_SCALE, 0, 0, 0];
-  const dist: [number, number, number, number] = [base[0], base[1], base[2], base[3]];
-  if (!hasStateRewardBuilding(state, 'talent_center')) return dist;
-
-  const shift = config.growth.talentCenterShiftBps;
-  const take0 = Math.min(dist[0], shift.totalShift);
-  const take1 = Math.min(dist[1], shift.totalShift - take0);
-  const actual = take0 + take1;
-  if (actual <= 0) return dist;
-
-  dist[0] -= take0;
-  dist[1] -= take1;
-  const addMid = mulDivFloor(actual, shift.toMiddle, shift.totalShift);
-  dist[2] += addMid;
-  dist[3] += actual - addMid;
-  return dist;
+  return computeNewResidentEducationBps(
+    cityLevel - 1,
+    hasStateRewardBuilding(state, 'talent_center'),
+    config,
+  );
 }
 
 function buildMoveOutJobLookup(

@@ -1,6 +1,12 @@
-import type { CitySyncRequest, SyncFacilityObject, TaxByClass } from '@city-link/protocol';
+import type {
+  CitySyncRequest,
+  SyncChanges,
+  SyncFacilityObject,
+  TaxByClass,
+} from '@city-link/protocol';
 import {
   BALANCE_CONFIG_V1,
+  computeVerifiedSupply,
   isObjectOperational,
   type VerifiedCityState,
   type VerifiedTotals,
@@ -172,6 +178,23 @@ function clampUnmetDemand(
   return Object.fromEntries(clamped);
 }
 
+/**
+ * 把客户端上报的剩余供应逐项夹紧到 `[0, 已核权威供应]`：缺省（协议 v5 客户端）按空对象处理，
+ * 原型污染键丢弃，已核供应中不存在的键夹紧为 0。
+ */
+export function clampExportSupply(
+  reported: Readonly<Record<string, number>> | undefined,
+  verifiedSupply: Readonly<Record<string, number>>,
+): Record<string, number> {
+  const clamped = new Map<string, number>();
+  for (const [key, rawValue] of Object.entries(reported ?? {})) {
+    if (isForbiddenObjectKey(key)) continue;
+    const cap = Object.hasOwn(verifiedSupply, key) ? (verifiedSupply[key] ?? 0) : 0;
+    clamped.set(key, Math.max(0, Math.min(Math.trunc(rawValue), cap)));
+  }
+  return Object.fromEntries(clamped);
+}
+
 function filterAndClampThroughRoutes(
   reported: CitySyncRequest['summaryReport']['throughRouteCongestion'],
   verifiedState: VerifiedCityState,
@@ -261,6 +284,17 @@ function computeTaxPerGameDay(taxByClass: TaxByClass, hoursMilli: number): numbe
   return Math.floor((totalTax * dayHoursMilli) / hoursMilli);
 }
 
+function hasStructuralChanges(changes: SyncChanges): boolean {
+  return (
+    changes.buildingsUpsert.length > 0 ||
+    changes.buildingsRemove.length > 0 ||
+    changes.objectsUpsert.length > 0 ||
+    changes.objectsRemove.length > 0 ||
+    changes.roadsUpsert.length > 0 ||
+    changes.railsUpsert.length > 0
+  );
+}
+
 /** 按已核数据与夹紧后的上报指标构造计划写入的 city_summary（未发生结构/日历变更时返回 null）。 */
 export function buildPlannedCitySummary(params: {
   city: CityDoc;
@@ -282,15 +316,13 @@ export function buildPlannedCitySummary(params: {
     city.sync_seq === 0 ||
     params.plannedImmediateOps.some((o) => o.status === 'accepted') ||
     nextVerified.totals.totalPopulation !== prevVerified.totals.totalPopulation ||
-    request.changes.objectsUpsert.length > 0 ||
-    request.changes.objectsRemove.length > 0 ||
-    request.changes.roadsUpsert.length > 0 ||
-    request.changes.railsUpsert.length > 0;
+    hasStructuralChanges(request.changes);
   if (!structuralChanged) return null;
 
   const onlineUntilRaw = params.serverNow + BALANCE_CONFIG_V1.time.inMarketWindowSec * 1_000;
   const onlineUntil = Math.ceil(onlineUntilRaw / HOUR_MS) * HOUR_MS;
   const objectMetrics = deriveObjectSummaryMetrics(nextVerified.objects);
+  const verifiedSupply = computeVerifiedSupply(nextVerified, BALANCE_CONFIG_V1);
 
   return {
     id: city.id,
@@ -309,6 +341,8 @@ export function buildPlannedCitySummary(params: {
       nextVerified.totals,
       objectMetrics.activeObjectCount,
     ),
+    export_supply: clampExportSupply(request.summaryReport.exportSupply, verifiedSupply),
+    verified_supply: verifiedSupply,
     through_routes: filterAndClampThroughRoutes(
       request.summaryReport.throughRouteCongestion,
       nextVerified,

@@ -114,6 +114,10 @@ export interface CitySummaryDoc {
   online_until: number;
   ended: boolean;
   unmet_demand?: Record<string, number>;
+  /** 客户端上报并夹紧到 `verified_supply` 的每日剩余供应（`category:star` → 数量）。 */
+  export_supply?: Record<string, number>;
+  /** 服务端按已核楼宇重算的每日权威供应上限。 */
+  verified_supply?: Record<string, number>;
   through_routes?: unknown[];
   docks?: number;
   facilities?: Record<string, number>;

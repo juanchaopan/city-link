@@ -765,6 +765,38 @@ export function sumStateRewardAddBonus(
   return sum;
 }
 
+/**
+ * 计算新居民 [无, 小学, 中学, 大学] 四档学历比例（bps，总和 10_000）：
+ * 按城市等级查表，有人才中心时先从无学历再从小学转移固定比例到中学与大学。
+ */
+export function computeNewResidentEducationBps(
+  levelIdx: number,
+  hasTalentCenter: boolean,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): [number, number, number, number] {
+  const base = config.growth.newResidentEducationBps[clampInt(levelIdx, 0, 9)] ?? [
+    BPS_SCALE,
+    0,
+    0,
+    0,
+  ];
+  const dist: [number, number, number, number] = [base[0], base[1], base[2], base[3]];
+  if (!hasTalentCenter) return dist;
+
+  const shift = config.growth.talentCenterShiftBps;
+  const take0 = Math.min(dist[0], shift.totalShift);
+  const take1 = Math.min(dist[1], shift.totalShift - take0);
+  const actual = take0 + take1;
+  if (actual <= 0) return dist;
+
+  dist[0] -= take0;
+  dist[1] -= take1;
+  const addMid = mulDivFloor(actual, shift.toMiddle, shift.totalShift);
+  dist[2] += addMid;
+  dist[3] += actual - addMid;
+  return dist;
+}
+
 /** 计算单栋住宅最大可住人口上限。 */
 export function computeResidentialCapacity(
   building: Pick<SyncBuilding, 'width' | 'depth' | 'density'>,

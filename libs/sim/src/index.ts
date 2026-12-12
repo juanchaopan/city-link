@@ -436,6 +436,7 @@ export {
   MAX_INCOMING_ZONE_PATCH_TILES,
 } from './sync-costs';
 export type { AppliedZoneChanges, BudgetByService, PolicyTier } from './sync-costs';
+export { computeVerifiedSupply } from './verified-supply';
 export {
   buildBaselineChangesFromSave,
   calculateOfflineClaim,

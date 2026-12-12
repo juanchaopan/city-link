@@ -42,6 +42,15 @@ import {
 } from './road-geometry';
 import type { CitySaveData } from './save-codec';
 import {
+  collectBuildingForestTiles,
+  countBrushZoneForestTiles,
+  countNewlyZonedForestTiles,
+  sanitizeIncomingZonePatches,
+  verifyBuildingUpsert,
+} from './sync-building-verify';
+import type { BuildingVerifyClipReason, BuildingVerifyContext } from './sync-building-verify';
+import { capCityEducation, capCityJobsByEducation } from './sync-city-caps';
+import {
   applyZonePatches,
   computeVerifiedTotals,
   findRewardBuilding,
@@ -113,17 +122,10 @@ export interface CityMetaForVerify {
 
 /** 同步校验触发的截断/修正原因标识。 */
 export type SyncClipReason =
+  | BuildingVerifyClipReason
   | 'STARTED_AT_CLAMPED'
   | 'FINISH_AT_CLAMPED'
   | 'PREMATURE_COMPLETION'
-  | 'BUILDING_FOOTPRINT_INVALID'
-  | 'BUILDING_COUNT_CAPPED'
-  | 'BUILDING_OVERLAP'
-  | 'BUILDING_OUTSIDE_ZONE'
-  | 'BUILDING_STAR_CAPPED'
-  | 'BUILDING_RESIDENTS_CAPPED'
-  | 'BUILDING_JOBS_CAPPED'
-  | 'BUILDING_JOB_STAR_CAPPED'
   | 'ROAD_REJECTED'
   | 'FACILITY_REJECTED'
   | 'CONSTRUCTION_REJECTED'
@@ -285,134 +287,6 @@ function indexById<T extends { id: number }>(items: readonly T[]): Map<number, T
 
 function sortedValuesById<T extends { id: number }>(map: Map<number, T>): T[] {
   return [...map.values()].sort((a, b) => a.id - b.id);
-}
-
-function clampTuple4FromTop(
-  tuple: readonly [number, number, number, number],
-  maxSum: number,
-): [number, number, number, number] {
-  const out: [number, number, number, number] = [tuple[0], tuple[1], tuple[2], tuple[3]];
-  let excess = out[0] + out[1] + out[2] + out[3] - maxSum;
-  for (let i = 3; i >= 0 && excess > 0; i--) {
-    const current = out[i] ?? 0;
-    const cut = Math.min(current, excess);
-    out[i] = current - cut;
-    excess -= cut;
-  }
-  return out;
-}
-
-function sumTuple4(tuple: readonly [number, number, number, number]): number {
-  return tuple[0] + tuple[1] + tuple[2] + tuple[3];
-}
-
-interface SanitizeBuildingContext {
-  stars: number;
-  area: number;
-  densityMult: number;
-  config: BalanceConfig;
-}
-
-function sanitizeBuilding(
-  raw: SyncBuilding,
-  levelIdx: number,
-  hasAgriTechPark: boolean,
-  config: BalanceConfig,
-  clips: ClipCollector,
-): SyncBuilding {
-  const starCap = getBuildingStarCap(raw.type, levelIdx, hasAgriTechPark, config);
-  let stars = raw.stars;
-  if (stars > starCap) {
-    stars = starCap;
-    clips.add('BUILDING_STAR_CAPPED');
-  }
-  const ctx: SanitizeBuildingContext = {
-    stars,
-    area: raw.width * raw.depth,
-    densityMult: config.growth.densityMultipliers[raw.density],
-    config,
-  };
-  if (raw.type === 'residential') {
-    return sanitizeResidentialBuilding(raw, ctx, clips);
-  }
-  return sanitizeWorkBuilding(raw, ctx, clips);
-}
-
-function getBuildingStarCap(
-  type: SyncBuilding['type'],
-  levelIdx: number,
-  hasAgriTechPark: boolean,
-  config: BalanceConfig,
-): number {
-  if (type === 'industrial') {
-    return config.experience.indStarCaps[levelIdx] ?? 1;
-  }
-  if (type === 'agricultural') {
-    const caps = hasAgriTechPark
-      ? config.experience.agrStarCapsWithTechPark
-      : config.experience.agrStarCaps;
-    return caps[levelIdx] ?? 1;
-  }
-  return config.experience.resComStarCaps[levelIdx] ?? 1;
-}
-
-function sanitizeResidentialBuilding(
-  raw: SyncBuilding,
-  ctx: SanitizeBuildingContext,
-  clips: ClipCollector,
-): SyncBuilding {
-  const maxRes =
-    ctx.area * ctx.config.growth.lowDensityBasePerTile.residentialResidents * ctx.densityMult;
-  let residentsByEdu: [number, number, number, number] = [...raw.residentsByEdu];
-  if (sumTuple4(residentsByEdu) > maxRes) {
-    residentsByEdu = clampTuple4FromTop(residentsByEdu, maxRes);
-    clips.add('BUILDING_RESIDENTS_CAPPED');
-  }
-  const jobsByStars: [number, number, number, number] = [0, 0, 0, 0];
-  if (sumTuple4(raw.jobsByStars) > 0) {
-    clips.add('BUILDING_JOBS_CAPPED');
-  }
-  return { ...raw, stars: ctx.stars, residentsByEdu, jobsByStars };
-}
-
-function sanitizeWorkBuilding(
-  raw: SyncBuilding,
-  ctx: SanitizeBuildingContext,
-  clips: ClipCollector,
-): SyncBuilding {
-  const residentsByEdu: [number, number, number, number] = [0, 0, 0, 0];
-  if (sumTuple4(raw.residentsByEdu) > 0) {
-    clips.add('BUILDING_RESIDENTS_CAPPED');
-  }
-  let jobsByStars: [number, number, number, number] = [...raw.jobsByStars];
-  for (let s = ctx.stars; s < 4; s++) {
-    if ((jobsByStars[s] ?? 0) > 0) {
-      jobsByStars[s] = 0;
-      clips.add('BUILDING_JOB_STAR_CAPPED');
-    }
-  }
-  const maxJobs = computeMaxBuildingJobs(raw.type, ctx.area, ctx.densityMult, ctx.config);
-  if (sumTuple4(jobsByStars) > maxJobs) {
-    jobsByStars = clampTuple4FromTop(jobsByStars, maxJobs);
-    clips.add('BUILDING_JOBS_CAPPED');
-  }
-  return { ...raw, stars: ctx.stars, residentsByEdu, jobsByStars };
-}
-
-function computeMaxBuildingJobs(
-  type: SyncBuilding['type'],
-  area: number,
-  densityMult: number,
-  config: BalanceConfig,
-): number {
-  const base = config.growth.lowDensityBasePerTile;
-  if (type === 'commercial') {
-    return area * Math.max(base.mallJobs, base.officeJobs) * densityMult;
-  }
-  if (type === 'industrial') {
-    return area * base.industrialJobs * densityMult;
-  }
-  return Math.max(1, mulDivCeil(area, base.agricultureJobsBps, BPS_SCALE));
 }
 
 function addCostById(map: Map<number, number>, id: number, amount: number): void {
@@ -2172,16 +2046,37 @@ function fillBuildingFootprint(b: SyncBuilding, occupied: Uint32Array, value: nu
   }
 }
 
+interface BuildingApplyParams extends BuildingVerifyContext {
+  zoneGrid: Uint8Array;
+  densityGrid: Uint8Array;
+  clearedForestSet: ReadonlySet<number>;
+  /** 本批需付清林费（或抵扣已预付清林费）的新踩森林格，仅传入地形时收集。 */
+  requiredForestOut: Set<number> | undefined;
+}
+
+function isBuildingPlacementValid(
+  raw: SyncBuilding,
+  ctx: { isOverCount: boolean; occupied: Uint32Array; params: BuildingApplyParams },
+  clips: ClipCollector,
+): boolean {
+  if (!isBuildingFootprintValid(raw)) {
+    clips.add('BUILDING_FOOTPRINT_INVALID');
+  } else if (ctx.isOverCount) {
+    clips.add('BUILDING_COUNT_CAPPED');
+  } else if (!isBuildingWithinMatchingZone(raw, ctx.params.zoneGrid, ctx.params.densityGrid)) {
+    clips.add('BUILDING_OUTSIDE_ZONE');
+  } else if (hasBuildingOverlap(raw, ctx.occupied)) {
+    clips.add('BUILDING_OVERLAP');
+  } else {
+    return true;
+  }
+  return false;
+}
+
 function applyBuildingChanges(
   prevBuildings: readonly SyncBuilding[],
   changes: SyncChanges,
-  params: {
-    levelIdx: number;
-    hasAgriTechPark: boolean;
-    zoneGrid: Uint8Array;
-    densityGrid: Uint8Array;
-    config: BalanceConfig;
-  },
+  params: BuildingApplyParams,
   clips: ClipCollector,
 ): SyncBuilding[] {
   const buildingsMap = indexById(prevBuildings);
@@ -2193,34 +2088,23 @@ function applyBuildingChanges(
     fillBuildingFootprint(existing, occupied, existing.id);
   }
   for (const raw of changes.buildingsUpsert) {
-    if (!isBuildingFootprintValid(raw)) {
-      clips.add('BUILDING_FOOTPRINT_INVALID');
-      continue;
-    }
     const prev = buildingsMap.get(raw.id);
-    if (!prev && buildingsMap.size >= MAX_BUILDINGS_PER_CITY) {
-      clips.add('BUILDING_COUNT_CAPPED');
-      continue;
-    }
-    if (!isBuildingWithinMatchingZone(raw, params.zoneGrid, params.densityGrid)) {
-      clips.add('BUILDING_OUTSIDE_ZONE');
-      continue;
-    }
-    if (hasBuildingOverlap(raw, occupied)) {
-      clips.add('BUILDING_OVERLAP');
-      continue;
-    }
-    const clean = sanitizeBuilding(
-      raw,
-      params.levelIdx,
-      params.hasAgriTechPark,
-      params.config,
-      clips,
-    );
+    const isOverCount = !prev && buildingsMap.size >= MAX_BUILDINGS_PER_CITY;
+    if (!isBuildingPlacementValid(raw, { isOverCount, occupied, params }, clips)) continue;
+    const clean = verifyBuildingUpsert(raw, params, clips);
+    if (!clean) continue;
     if (prev) {
       fillBuildingFootprint(prev, occupied, 0);
     }
     fillBuildingFootprint(clean, occupied, clean.id);
+    if (params.terrain && params.requiredForestOut) {
+      collectBuildingForestTiles(
+        clean,
+        params.terrain,
+        params.clearedForestSet,
+        params.requiredForestOut,
+      );
+    }
     buildingsMap.set(clean.id, clean);
   }
   return sortedValuesById(buildingsMap);
@@ -2619,27 +2503,88 @@ function finalizeAllEntityChanges(
   };
 }
 
+/** 新划在未清森林上的分区预付清林费：计入费用下限，并记入已付清林费供后续长楼清树抵扣。 */
+function prepayZoneForest(
+  params: EntityChangesParams,
+  zoneResult: ReturnType<typeof applyZonePatches>,
+  core: CoreEntityApplyResult,
+): void {
+  if (!params.terrain || params.isBaselineRebuild) return;
+  const tiles = countNewlyZonedForestTiles(
+    params.baseState.zonePatches,
+    zoneResult.zoneGrid,
+    params.terrain,
+    core.clearedForestSet,
+  );
+  zoneResult.zoningBuildCostFloor += tiles * params.config.money.clearForestPerTile;
+  core.paidForestCredit.value += tiles;
+}
+
+/**
+ * 重建基线时分区取自完整存档：每个仍有森林的刷子分区格都已在划区时付过清森林费，
+ * 已付清林费至少等于这些格数（本批长楼清掉的森林格除外）。
+ */
+function restoreBaselineZoneForestCredit(
+  params: EntityChangesParams,
+  zoneResult: ReturnType<typeof applyZonePatches>,
+  core: CoreEntityApplyResult,
+): void {
+  if (!params.terrain || !params.isBaselineRebuild) return;
+  const zonedForestTiles = countBrushZoneForestTiles(
+    zoneResult.zoneGrid,
+    params.terrain,
+    (tile) => core.clearedForestSet.has(tile) || (core.uncoveredForestTiles?.has(tile) ?? false),
+  );
+  core.paidForestCredit.value = Math.max(core.paidForestCredit.value, zonedForestTiles);
+}
+
+function applyVerifiedBuildings(
+  params: EntityChangesParams,
+  core: CoreEntityApplyResult,
+  zoneResult: ReturnType<typeof applyZonePatches>,
+  clips: ClipCollector,
+): { buildings: SyncBuilding[]; hasAgriTechPark: boolean } {
+  const { config, levelIdx } = params;
+  const hasAgriTechPark = hasActiveAgriTechPark(core.objects);
+  const upserted = applyBuildingChanges(
+    params.baseState.buildings,
+    params.changes,
+    {
+      levelIdx,
+      hasAgriTechPark,
+      terrain: params.terrain,
+      config,
+      zoneGrid: zoneResult.zoneGrid,
+      densityGrid: zoneResult.densityGrid,
+      clearedForestSet: core.clearedForestSet,
+      requiredForestOut: core.uncoveredForestTiles,
+    },
+    clips,
+  );
+  const capCtx = { levelIdx, objects: core.objects, config };
+  const educated = capCityEducation(upserted, capCtx, clips);
+  return { buildings: capCityJobsByEducation(educated, capCtx, clips), hasAgriTechPark };
+}
+
 function applyAllEntityChanges(
   params: EntityChangesParams,
   clips: ClipCollector,
 ): EntityChangesResult {
   const { baseState, changes, config } = params;
-  const zoneResult = applyZonePatches(baseState.zonePatches, changes.zonePatches, config);
+  const zoneResult = applyZonePatches(
+    baseState.zonePatches,
+    sanitizeIncomingZonePatches(
+      changes.zonePatches,
+      { levelIdx: params.levelIdx, terrain: params.terrain },
+      clips,
+    ),
+    config,
+  );
   if (zoneResult.truncated) clips.add('ZONE_PATCH_LIMIT_EXCEEDED');
   const core = applyInfraAndFacilities(params, clips);
-  const hasAgriTechPark = hasActiveAgriTechPark(core.objects);
-  const buildings = applyBuildingChanges(
-    baseState.buildings,
-    changes,
-    {
-      levelIdx: params.levelIdx,
-      hasAgriTechPark,
-      zoneGrid: zoneResult.zoneGrid,
-      densityGrid: zoneResult.densityGrid,
-      config,
-    },
-    clips,
-  );
+  prepayZoneForest(params, zoneResult, core);
+  const { buildings, hasAgriTechPark } = applyVerifiedBuildings(params, core, zoneResult, clips);
+  restoreBaselineZoneForestCredit(params, zoneResult, core);
   const { clearForestCostFloor, roadUpgradeCostFloor, nextPaidForestCredit } =
     applyConstructionsAfterBuildings(params, core, buildings, clips);
   return finalizeAllEntityChanges(params, core, zoneResult, buildings, {

@@ -148,7 +148,7 @@ function makeResBuilding(overrides: Partial<SyncBuilding> = {}): SyncBuilding {
     width: 2,
     depth: 2,
     doorRoadId: 100,
-    category: 'res_house',
+    category: 'residential',
     variant: 0,
     styleSeed: 1,
     growthCount: 1,
@@ -345,7 +345,7 @@ describe('verifySyncBatch', () => {
             width: 2,
             depth: 2,
             doorRoadId: 100,
-            category: 'mall',
+            category: 'retail',
             variant: 0,
             styleSeed: 2,
             growthCount: 1,
@@ -379,6 +379,35 @@ describe('verifySyncBatch', () => {
     expect(res.audit.reasons).toContain('BUILDING_RESIDENTS_CAPPED');
     expect(res.audit.reasons).toContain('BUILDING_JOB_STAR_CAPPED');
     expect(res.audit.reasons).toContain('BUILDING_JOBS_CAPPED');
+  });
+
+  it('拒绝类别不在目录内的建筑并记 BUILDING_CATEGORY_INVALID，不留占位类别后门', () => {
+    const serverNow = BASE_TIME + 2 * MINUTE_MS;
+    const res = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ level: 1 }),
+      request: makeSyncRequest({
+        changes: {
+          ...emptyChanges(),
+          zonePatches: makeRectZonePatches({
+            x: 10,
+            y: 10,
+            width: 4,
+            depth: 2,
+            zone: 'residential',
+          }),
+          buildingsUpsert: [
+            makeResBuilding({ id: 1, category: 'res_house' }),
+            makeResBuilding({ id: 2, anchorX: 12, category: 'residential' }),
+          ],
+        },
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+
+    expect(res.nextVerifiedState.buildings.map((b) => b.id)).toEqual([2]);
+    expect(res.audit.reasons).toContain('BUILDING_CATEGORY_INVALID');
   });
 
   it('超报税收或少报支出时触发截断并严格满足资金守恒不变量', () => {
@@ -1403,7 +1432,7 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
         width: 2,
         depth: 2,
         doorRoadId: 100,
-        category: 'farm',
+        category: 'grain',
         variant: 0,
         styleSeed: 1,
         growthCount: 1,
@@ -1636,7 +1665,7 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               width: 2,
               depth: 2,
               doorRoadId: 10,
-              category: 'farm',
+              category: 'orchard',
               variant: 0,
               styleSeed: 1,
               growthCount: 1,

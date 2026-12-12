@@ -1,0 +1,898 @@
+import type {
+  CitySyncRequest,
+  SyncBuilding,
+  SyncChanges,
+  SyncFacilityObject,
+  ZonePatch,
+} from '@city-link/protocol';
+import { PROTOCOL_VERSION } from '@city-link/protocol';
+import { describe, expect, it } from 'vitest';
+import { BALANCE_CONFIG_V1 } from './config/balance-v1';
+import type { BuildingClipSink } from './sync-building-verify';
+import { capCityEducation, capCityJobsByEducation } from './sync-city-caps';
+import type { CityCapContext } from './sync-city-caps';
+import { verifyBaselineRebuild, verifySyncBatch } from './sync-verify';
+import type { CityMetaForVerify, VerifySyncBatchResult } from './sync-verify';
+import {
+  encodeTerrainSurfaceByte,
+  TERRAIN_MINERAL,
+  TERRAIN_SURFACE,
+  tileIndexOf,
+} from './terrain-view';
+import type { SimTerrainView } from './terrain-view';
+import { createEmptyVerifiedState } from './verified-codec';
+import type { VerifiedCityState } from './verified-codec';
+import { computeVerifiedSupply } from './verified-supply';
+
+const BASE_TIME = 1_700_000_000_000;
+const SERVER_NOW = BASE_TIME + 2 * 60_000;
+const FOREST_FEE = BALANCE_CONFIG_V1.money.clearForestPerTile;
+const RESIDENTIAL_LOW_COST = BALANCE_CONFIG_V1.money.zoning.residentialBuildCost.low;
+
+type BuildingOverrides = Partial<SyncBuilding> & Pick<SyncBuilding, 'id' | 'type' | 'category'>;
+
+function makeBuilding(o: BuildingOverrides): SyncBuilding {
+  return {
+    anchorX: 0,
+    anchorY: 0,
+    width: 2,
+    depth: 2,
+    doorRoadId: 1,
+    variant: 0,
+    styleSeed: 1,
+    growthCount: 1,
+    density: 'low',
+    stars: 1,
+    residentsByEdu: [0, 0, 0, 0],
+    jobsByStars: [0, 0, 0, 0],
+    status: 'active',
+    statusSince: BASE_TIME,
+    ...o,
+  };
+}
+
+function makeHouse(id: number, residentsByEdu: SyncBuilding['residentsByEdu']): SyncBuilding {
+  return makeBuilding({ id, type: 'residential', category: 'residential', residentsByEdu });
+}
+
+function makeCompany(
+  id: number,
+  category: string,
+  type: SyncBuilding['type'],
+  stars: number,
+  jobsByStars: SyncBuilding['jobsByStars'],
+): SyncBuilding {
+  return makeBuilding({ id, type, category, stars, jobsByStars });
+}
+
+function makeReward(subtype: string, status: SyncFacilityObject['status'] = 'active') {
+  const object: SyncFacilityObject = {
+    id: 900,
+    kind: 'reward_building',
+    subtype,
+    level: 1,
+    anchorX: 250,
+    anchorY: 250,
+    width: 4,
+    depth: 4,
+    status,
+    startedAt: BASE_TIME,
+    finishAt: BASE_TIME,
+  };
+  return object;
+}
+
+function rectPatches(
+  [x, y, width, depth]: readonly [number, number, number, number],
+  zone: ZonePatch['zone'],
+  densityCap: ZonePatch['densityCap'] = 'low',
+): ZonePatch[] {
+  return Array.from({ length: depth }, (_, dy) => ({
+    start: (y + dy) * 256 + x,
+    count: width,
+    zone,
+    densityCap,
+  }));
+}
+
+function makeChanges(overrides: Partial<SyncChanges> = {}): SyncChanges {
+  return {
+    zonePatches: [],
+    buildingsUpsert: [],
+    buildingsRemove: [],
+    roadsUpsert: [],
+    roadsRemove: [],
+    railsUpsert: [],
+    railsRemove: [],
+    objectsUpsert: [],
+    objectsRemove: [],
+    constructionsUpsert: [],
+    constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
+    clearedForestTiles: 0,
+    opLogCount: 0,
+    opLogDigest: '',
+    ...overrides,
+  };
+}
+
+function makeMeta(level: number): CityMetaForVerify {
+  const normal = {
+    residential: 'normal',
+    commercial: 'normal',
+    industrial: 'normal',
+    agricultural: 'normal',
+  } as const;
+  return {
+    level,
+    xp: 0,
+    money: 3_500_000,
+    creditsApplied: 1,
+    lastSyncAt: BASE_TIME,
+    taxByClass: normal,
+    budgetByService: { police: 'normal', fire: 'normal', hospital: 'normal', school: 'normal' },
+    verifiedTaxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+    verifiedHoursMilli: 0,
+    isBot: false,
+  };
+}
+
+function makeRequest(changes: SyncChanges): CitySyncRequest {
+  return {
+    protocolVersion: PROTOCOL_VERSION,
+    action: 'city.sync',
+    cityId: 'p1_1',
+    batchId: 'batch-1',
+    partIndex: 1,
+    partCount: 1,
+    sessionId: 'sess-1',
+    syncSeq: 0,
+    configVersion: 1,
+    clientSentAt: SERVER_NOW,
+    moneyDelta: 0,
+    taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+    expenseReported: 0,
+    xpDelta: 0,
+    creditsApplied: 1,
+    changes,
+    summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
+  };
+}
+
+function runVerify(
+  changes: SyncChanges,
+  options: { level?: number; terrain?: SimTerrainView; state?: VerifiedCityState } = {},
+): VerifySyncBatchResult {
+  return verifySyncBatch({
+    verifiedState: options.state ?? createEmptyVerifiedState(),
+    cityMeta: makeMeta(options.level ?? 1),
+    request: makeRequest(changes),
+    serverNow: SERVER_NOW,
+    newlyAppliedCredits: [],
+    terrain: options.terrain,
+  });
+}
+
+/** 全图高度 1 的平地、无水无森林无矿的地形。 */
+function makeFlatTerrain(): SimTerrainView {
+  return {
+    size: 256,
+    heights: new Uint8Array(257 * 257).fill(1),
+    surface: new Uint8Array(256 * 256),
+  };
+}
+
+function setVertexHeight(terrain: SimTerrainView, vx: number, vy: number, height: number): void {
+  terrain.heights[vy * 257 + vx] = height;
+}
+
+function setSurface(terrain: SimTerrainView, x: number, y: number, surfaceByte: number): void {
+  terrain.surface[tileIndexOf(x, y)] = surfaceByte;
+}
+
+function findBuilding(res: VerifySyncBatchResult, id: number): SyncBuilding | undefined {
+  return res.nextVerifiedState.buildings.find((b) => b.id === id);
+}
+
+function collectReasons(): { reasons: Set<string>; sink: BuildingClipSink } {
+  const reasons = new Set<string>();
+  return {
+    reasons,
+    sink: {
+      add: (reason) => {
+        reasons.add(reason);
+      },
+    },
+  };
+}
+
+function capContext(levelIdx: number, objects: SyncFacilityObject[] = []): CityCapContext {
+  return { levelIdx, objects, config: BALANCE_CONFIG_V1 };
+}
+
+describe('服务端核楼：类别、星级与单栋人数/岗位分布', () => {
+  it('类别不属于目录或与建筑大类不符时拒绝该楼并记 BUILDING_CATEGORY_INVALID', () => {
+    const res = runVerify(
+      makeChanges({
+        zonePatches: rectPatches([10, 10, 8, 2], 'residential'),
+        buildingsUpsert: [
+          makeBuilding({
+            id: 1,
+            type: 'residential',
+            category: 'res_low',
+            anchorX: 10,
+            anchorY: 10,
+          }),
+          makeBuilding({
+            id: 2,
+            type: 'residential',
+            category: 'retail',
+            anchorX: 12,
+            anchorY: 10,
+          }),
+          makeBuilding({
+            id: 3,
+            type: 'residential',
+            category: 'residential',
+            anchorX: 14,
+            anchorY: 10,
+          }),
+        ],
+      }),
+    );
+    expect(res.nextVerifiedState.buildings.map((b) => b.id)).toEqual([3]);
+    expect(res.audit.reasons).toContain('BUILDING_CATEGORY_INVALID');
+  });
+
+  it('星级同时受类别最高星级与城市等级上限约束', () => {
+    const res = runVerify(
+      makeChanges({
+        zonePatches: [
+          ...rectPatches([10, 10, 2, 2], 'residential'),
+          ...rectPatches([20, 20, 2, 2], 'commercial'),
+        ],
+        buildingsUpsert: [
+          makeBuilding({
+            id: 1,
+            type: 'residential',
+            category: 'residential',
+            anchorX: 10,
+            anchorY: 10,
+            stars: 4,
+          }),
+          makeBuilding({
+            id: 2,
+            type: 'commercial',
+            category: 'retail',
+            anchorX: 20,
+            anchorY: 20,
+            stars: 4,
+          }),
+        ],
+      }),
+      { level: 3 },
+    );
+    expect(findBuilding(res, 1)?.stars).toBe(2); // 住宅 4★，3 级城市上限 2★
+    expect(res.audit.reasons).toContain('BUILDING_STAR_CAPPED');
+
+    const level10 = runVerify(
+      makeChanges({
+        zonePatches: rectPatches([20, 20, 2, 2], 'commercial'),
+        buildingsUpsert: [
+          makeBuilding({
+            id: 2,
+            type: 'commercial',
+            category: 'retail',
+            anchorX: 20,
+            anchorY: 20,
+            stars: 4,
+          }),
+        ],
+      }),
+      { level: 10 },
+    );
+    expect(findBuilding(level10, 2)?.stars).toBe(2); // 零售类别最高 2★，10 级城市上限 4★
+  });
+
+  it('农业科技园生效时农田可到 3★，未生效时按类别 1★ 上限截断', () => {
+    const farm = makeBuilding({
+      id: 5,
+      type: 'agricultural',
+      category: 'grain',
+      anchorX: 30,
+      anchorY: 30,
+      stars: 3,
+      jobsByStars: [1, 0, 0, 0],
+    });
+    const changes = makeChanges({
+      zonePatches: rectPatches([30, 30, 2, 2], 'agricultural'),
+      buildingsUpsert: [farm],
+    });
+    const withoutPark = runVerify(changes, { level: 5 });
+    expect(findBuilding(withoutPark, 5)?.stars).toBe(1);
+
+    const state = createEmptyVerifiedState();
+    state.objects = [makeReward('agri_tech_park')];
+    const withPark = runVerify(changes, { level: 5, state });
+    expect(findBuilding(withPark, 5)?.stars).toBe(3);
+    expect(withPark.audit.reasons).not.toContain('BUILDING_STAR_CAPPED');
+  });
+
+  it('单栋住宅人数超过 面积 × 4 × 密度倍数 时自高学历向下截断', () => {
+    const res = runVerify(
+      makeChanges({
+        zonePatches: rectPatches([10, 10, 2, 2], 'residential', 'medium'),
+        buildingsUpsert: [
+          makeBuilding({
+            id: 1,
+            type: 'residential',
+            category: 'residential',
+            anchorX: 10,
+            anchorY: 10,
+            density: 'medium',
+            residentsByEdu: [20, 20, 0, 0],
+          }),
+        ],
+      }),
+      { level: 3 },
+    );
+    // 2×2 中密度上限 4 × 4 × 2 = 32
+    expect(findBuilding(res, 1)?.residentsByEdu).toEqual([20, 12, 0, 0]);
+    expect(res.audit.reasons).toContain('BUILDING_RESIDENTS_CAPPED');
+  });
+
+  it('单栋公司岗位总数与 jobStarDistributionBps 各档上限逐级截断', () => {
+    const house = makeHouse(1, [0, 16, 0, 0]);
+    const retail = (jobsByStars: SyncBuilding['jobsByStars']) =>
+      makeBuilding({
+        id: 2,
+        type: 'commercial',
+        category: 'retail',
+        anchorX: 20,
+        anchorY: 20,
+        stars: 2,
+        jobsByStars,
+      });
+    const zones = [
+      ...rectPatches([10, 10, 2, 2], 'residential'),
+      ...rectPatches([20, 20, 2, 2], 'commercial'),
+    ];
+    const run = (jobs: SyncBuilding['jobsByStars']) =>
+      runVerify(
+        makeChanges({
+          zonePatches: zones,
+          buildingsUpsert: [{ ...house, anchorX: 10, anchorY: 10 }, retail(jobs)],
+        }),
+        { level: 3 },
+      );
+
+    // 总岗位上限 2×2×3 = 12；2★ 分布 5000/5000 → 每档最多 6
+    const overTotal = run([10, 10, 0, 0]);
+    expect(findBuilding(overTotal, 2)?.jobsByStars).toEqual([6, 2, 0, 0]);
+    expect(overTotal.audit.reasons).toContain('BUILDING_JOBS_CAPPED');
+    expect(overTotal.audit.reasons).toContain('BUILDING_JOB_STAR_CAPPED');
+
+    const overSlot = run([2, 10, 0, 0]);
+    expect(findBuilding(overSlot, 2)?.jobsByStars).toEqual([2, 6, 0, 0]);
+    expect(overSlot.audit.reasons).toContain('BUILDING_JOB_STAR_CAPPED');
+    expect(overSlot.audit.reasons).not.toContain('BUILDING_JOBS_CAPPED');
+
+    const overStar = run([4, 4, 4, 0]);
+    expect(findBuilding(overStar, 2)?.jobsByStars).toEqual([4, 4, 0, 0]); // 2★ 楼不存在 3★ 岗位
+  });
+});
+
+describe('服务端核楼：占地地形', () => {
+  const industrialZone = rectPatches([30, 30, 4, 4], 'industrial');
+
+  function mineralBuilding(): SyncBuilding {
+    return makeBuilding({
+      id: 7,
+      type: 'industrial',
+      category: 'mineral',
+      anchorX: 30,
+      anchorY: 30,
+      jobsByStars: [12, 0, 0, 0],
+    });
+  }
+
+  it('矿产楼占地内没有矿产格时拒绝并记 BUILDING_TERRAIN_INVALID，含矿产格时通过', () => {
+    const terrain = makeFlatTerrain();
+    const changes = makeChanges({
+      zonePatches: industrialZone,
+      buildingsUpsert: [mineralBuilding()],
+    });
+    const rejected = runVerify(changes, { terrain });
+    expect(findBuilding(rejected, 7)).toBeUndefined();
+    expect(rejected.audit.reasons).toContain('BUILDING_TERRAIN_INVALID');
+
+    setSurface(terrain, 31, 31, encodeTerrainSurfaceByte(0, false, TERRAIN_MINERAL.COAL));
+    const accepted = runVerify(changes, { terrain });
+    expect(findBuilding(accepted, 7)?.jobsByStars).toEqual([12, 0, 0, 0]);
+    expect(accepted.audit.reasons).not.toContain('BUILDING_TERRAIN_INVALID');
+  });
+
+  it('普通楼占地含水面或坡地时拒绝，纯平地通过', () => {
+    const house = (id: number, x: number): SyncBuilding =>
+      makeBuilding({
+        id,
+        type: 'residential',
+        category: 'residential',
+        anchorX: x,
+        anchorY: 10,
+        residentsByEdu: [4, 0, 0, 0],
+      });
+    const terrain = makeFlatTerrain();
+    setSurface(terrain, 11, 10, TERRAIN_SURFACE.RIVER); // 楼 1 (10..11) 踩河
+    setVertexHeight(terrain, 15, 10, 2); // 楼 2 (14..15) 含坡地
+    setVertexHeight(terrain, 15, 11, 2);
+    const state = createEmptyVerifiedState();
+    state.zonePatches = rectPatches([10, 10, 12, 2], 'residential');
+    const res = runVerify(
+      makeChanges({ buildingsUpsert: [house(1, 10), house(2, 14), house(3, 18)] }),
+      {
+        terrain,
+        state,
+      },
+    );
+    expect(res.nextVerifiedState.buildings.map((b) => b.id)).toEqual([3]);
+    expect(res.audit.reasons).toContain('BUILDING_TERRAIN_INVALID');
+  });
+
+  it('农田允许缓坡，踩水面或陡坡（高差大于 1）时拒绝', () => {
+    const farm = (id: number, x: number): SyncBuilding =>
+      makeBuilding({
+        id,
+        type: 'agricultural',
+        category: 'vegetable',
+        anchorX: x,
+        anchorY: 40,
+        jobsByStars: [1, 0, 0, 0],
+      });
+    const terrain = makeFlatTerrain();
+    setVertexHeight(terrain, 11, 40, 2); // 农田 1 (10..11)：缓坡
+    setVertexHeight(terrain, 11, 41, 2);
+    setSurface(terrain, 14, 40, TERRAIN_SURFACE.LAKE); // 农田 2 (14..15)：踩湖
+    setVertexHeight(terrain, 18, 40, 3); // 农田 3 (18..19)：陡坡（高差 2）
+    const state = createEmptyVerifiedState();
+    state.zonePatches = rectPatches([10, 40, 12, 2], 'agricultural');
+    const res = runVerify(
+      makeChanges({ buildingsUpsert: [farm(1, 10), farm(2, 14), farm(3, 18), farm(4, 20)] }),
+      { level: 2, terrain, state },
+    );
+    expect(res.nextVerifiedState.buildings.map((b) => b.id)).toEqual([1, 4]);
+    expect(res.audit.reasons).toContain('BUILDING_TERRAIN_INVALID');
+  });
+
+  it('未传入地形时不做地形判定', () => {
+    const res = runVerify(
+      makeChanges({ zonePatches: industrialZone, buildingsUpsert: [mineralBuilding()] }),
+    );
+    expect(findBuilding(res, 7)).toBeDefined();
+  });
+
+  it('重建基线与增量同步走同一套核楼逻辑', () => {
+    const terrain = makeFlatTerrain();
+    const rebuild = verifyBaselineRebuild({
+      rebuild: {
+        saveHash: 'hash',
+        creditsApplied: 1,
+        fullChanges: makeChanges({
+          zonePatches: [...industrialZone, ...rectPatches([10, 10, 4, 2], 'residential')],
+          buildingsUpsert: [
+            mineralBuilding(),
+            makeBuilding({
+              id: 8,
+              type: 'residential',
+              category: 'res_low',
+              anchorX: 10,
+              anchorY: 10,
+            }),
+          ],
+        }),
+      },
+      expectedSaveHash: 'hash',
+      saveMoney: 0,
+      cityMeta: { level: 1, budgetByService: makeMeta(1).budgetByService },
+      unappliedCredits: [],
+      nextSyncSeq: 1,
+      serverNow: SERVER_NOW,
+      terrain,
+    });
+    expect(rebuild.ok).toBe(true);
+    if (!rebuild.ok) return;
+    expect(rebuild.verifiedState.buildings).toEqual([]);
+    expect(rebuild.audit.reasons).toContain('BUILDING_TERRAIN_INVALID');
+    expect(rebuild.audit.reasons).toContain('BUILDING_CATEGORY_INVALID');
+  });
+});
+
+describe('服务端核分区：水面、解锁与清森林费', () => {
+  it('分区补丁覆盖的水面格被跳过，不划区也不计费', () => {
+    const terrain = makeFlatTerrain();
+    setSurface(terrain, 13, 10, TERRAIN_SURFACE.RIVER);
+    setSurface(terrain, 14, 10, TERRAIN_SURFACE.SEA);
+    const res = runVerify(
+      makeChanges({
+        zonePatches: [{ start: 10 * 256 + 10, count: 10, zone: 'residential', densityCap: 'low' }],
+      }),
+      { terrain },
+    );
+    expect(res.nextVerifiedState.totals.zoneTileCounts.residential).toBe(8);
+    expect(res.nextVerifiedState.zonePatches.map((p) => [p.start, p.count])).toEqual([
+      [10 * 256 + 10, 3],
+      [10 * 256 + 15, 5],
+    ]);
+    expect(res.minExpense).toBe(8 * RESIDENTIAL_LOW_COST);
+  });
+
+  it('越级分区与密度被拒绝并记 ZONE_LEVEL_LOCKED，达到解锁等级后通过', () => {
+    const patches = [
+      ...rectPatches([10, 10, 2, 1], 'agricultural'),
+      ...rectPatches([10, 12, 2, 1], 'residential', 'medium'),
+      ...rectPatches([10, 14, 2, 1], 'residential', 'high'),
+    ];
+    const countsAt = (level: number) => {
+      const res = runVerify(makeChanges({ zonePatches: patches }), { level });
+      const { residential, agricultural } = res.nextVerifiedState.totals.zoneTileCounts;
+      return { residential, agricultural, locked: res.audit.reasons.includes('ZONE_LEVEL_LOCKED') };
+    };
+    expect(countsAt(1)).toEqual({ residential: 0, agricultural: 0, locked: true });
+    expect(countsAt(2)).toEqual({ residential: 0, agricultural: 2, locked: true });
+    expect(countsAt(3)).toEqual({ residential: 2, agricultural: 2, locked: true });
+    expect(countsAt(6)).toEqual({ residential: 4, agricultural: 2, locked: false });
+  });
+
+  it('新划在未清森林上的分区预付清森林费并记入已付清林费，随后长楼清树不二次扣费', () => {
+    const terrain = makeFlatTerrain();
+    for (let dy = 0; dy < 2; dy++) {
+      for (let dx = 0; dx < 4; dx++) setSurface(terrain, 20 + dx, 20 + dy, TERRAIN_SURFACE.FOREST);
+    }
+    const zone = runVerify(
+      makeChanges({ zonePatches: rectPatches([20, 20, 4, 2], 'residential') }),
+      {
+        terrain,
+      },
+    );
+    expect(zone.minExpense).toBe(8 * (RESIDENTIAL_LOW_COST + FOREST_FEE));
+    expect(zone.nextVerifiedState.paidForestCredit).toBe(8);
+
+    const house = makeBuilding({
+      id: 1,
+      type: 'residential',
+      category: 'residential',
+      anchorX: 20,
+      anchorY: 20,
+      status: 'constructing',
+    });
+    const grow = runVerify(makeChanges({ buildingsUpsert: [house] }), {
+      terrain,
+      state: zone.nextVerifiedState,
+    });
+    expect(grow.minExpense).toBe(0);
+    expect(findBuilding(grow, 1)).toBeDefined();
+    expect(grow.nextVerifiedState.paidForestCredit).toBe(4);
+    const cleared = grow.nextVerifiedState.clearedForestRuns.reduce((sum, r) => sum + r.count, 0);
+    expect(cleared).toBe(4);
+  });
+
+  it('没有预付清森林费的长楼踩森林仍按每格清森林费计入费用下限', () => {
+    const terrain = makeFlatTerrain();
+    for (let dx = 0; dx < 2; dx++) {
+      setSurface(terrain, 20 + dx, 20, TERRAIN_SURFACE.FOREST);
+      setSurface(terrain, 20 + dx, 21, TERRAIN_SURFACE.FOREST);
+    }
+    const state = createEmptyVerifiedState();
+    state.zonePatches = rectPatches([20, 20, 2, 2], 'residential');
+    const res = runVerify(
+      makeChanges({
+        buildingsUpsert: [
+          makeBuilding({
+            id: 1,
+            type: 'residential',
+            category: 'residential',
+            anchorX: 20,
+            anchorY: 20,
+          }),
+        ],
+      }),
+      { terrain, state },
+    );
+    expect(res.minExpense).toBe(4 * FOREST_FEE);
+  });
+});
+
+describe('服务端核全城学历比例（CITY_EDUCATION_CAPPED）', () => {
+  const sum = (b: readonly SyncBuilding[], edu: number) =>
+    b.reduce((total, item) => total + (item.residentsByEdu[edu] ?? 0), 0);
+
+  it('无大学时全城大学生仅允许新居民自带比例，超额按建筑 ID 顺序降一档且不减总人口', () => {
+    const { reasons, sink } = collectReasons();
+    const input = [makeHouse(1, [0, 0, 0, 5]), makeHouse(2, [0, 15, 0, 0])];
+    const out = capCityEducation(input, capContext(0), sink);
+    expect(out.map((b) => b.residentsByEdu)).toEqual([
+      [0, 0, 5, 0],
+      [0, 15, 0, 0],
+    ]);
+    expect(reasons).toContain('CITY_EDUCATION_CAPPED');
+    expect(input[0]?.residentsByEdu).toEqual([0, 0, 0, 5]);
+  });
+
+  it('有活跃大学时大学占比上限为升学上限加新居民自带，并按建筑顺序截断', () => {
+    const { reasons, sink } = collectReasons();
+    const out = capCityEducation(
+      [makeHouse(1, [0, 0, 0, 3]), makeHouse(2, [0, 0, 0, 3]), makeHouse(3, [0, 14, 0, 0])],
+      capContext(0, [makeReward('university')]),
+      sink,
+    );
+    // 总 20 人，大学上限 20% = 4 人，超额 2 人由 ID 最小的建筑先降一档
+    expect(sum(out, 3)).toBe(4);
+    expect(out[0]?.residentsByEdu).toEqual([0, 0, 2, 1]);
+    expect(out[1]?.residentsByEdu).toEqual([0, 0, 0, 3]);
+    expect(reasons).toContain('CITY_EDUCATION_CAPPED');
+  });
+
+  it('新居民自带比例随城市等级上升，10 级无大学也允许 22% 大学生', () => {
+    const { sink } = collectReasons();
+    const out = capCityEducation(
+      [makeHouse(1, [0, 0, 0, 30]), makeHouse(2, [70, 0, 0, 0])],
+      capContext(9),
+      sink,
+    );
+    expect(out[0]?.residentsByEdu).toEqual([0, 0, 8, 22]);
+  });
+
+  it('人才中心上移新居民学历，放宽大学生上限', () => {
+    const { sink } = collectReasons();
+    const houses = [makeHouse(1, [0, 0, 0, 10]), makeHouse(2, [90, 0, 0, 0])];
+    // 1 级自带 [7500, 2500, 0, 0]，人才中心把 500bps 转到中学 300 与大学 200 → 大学上限 2%
+    const plain = capCityEducation(houses, capContext(0), sink);
+    const talent = capCityEducation(houses, capContext(0, [makeReward('talent_center')]), sink);
+    expect(sum(plain, 3)).toBe(0);
+    expect(sum(talent, 3)).toBe(2);
+  });
+
+  it('中学及以上占比超限时降一档，图书馆提高上限', () => {
+    const houses = [makeHouse(1, [0, 2, 18, 0])];
+    const plain = collectReasons();
+    expect(capCityEducation(houses, capContext(0), plain.sink)[0]?.residentsByEdu).toEqual([
+      0, 6, 14, 0,
+    ]);
+    expect(plain.reasons).toContain('CITY_EDUCATION_CAPPED');
+
+    const library = collectReasons();
+    const withLibrary = capCityEducation(
+      houses,
+      capContext(0, [makeReward('library')]),
+      library.sink,
+    );
+    expect(withLibrary[0]?.residentsByEdu).toEqual([0, 5, 15, 0]);
+
+    const idle = collectReasons();
+    capCityEducation(houses, capContext(0, [makeReward('library', 'constructing')]), idle.sink);
+    expect(idle.reasons).toContain('CITY_EDUCATION_CAPPED');
+  });
+
+  it('未超限时不改动也不记原因，经 verifySyncBatch 截断后同步全城汇总', () => {
+    const quiet = collectReasons();
+    const balanced = [makeHouse(1, [10, 6, 0, 0])];
+    expect(capCityEducation(balanced, capContext(0), quiet.sink)).toEqual(balanced);
+    expect(quiet.reasons.size).toBe(0);
+
+    const res = runVerify(
+      makeChanges({
+        zonePatches: rectPatches([10, 10, 2, 2], 'residential'),
+        buildingsUpsert: [
+          makeBuilding({
+            id: 1,
+            type: 'residential',
+            category: 'residential',
+            anchorX: 10,
+            anchorY: 10,
+            residentsByEdu: [0, 4, 0, 12],
+          }),
+        ],
+      }),
+    );
+    expect(findBuilding(res, 1)?.residentsByEdu).toEqual([0, 4, 12, 0]);
+    expect(res.nextVerifiedState.totals.residentsByEdu).toEqual([0, 4, 12, 0]);
+    expect(res.audit.reasons).toContain('CITY_EDUCATION_CAPPED');
+  });
+});
+
+describe('服务端核全城岗位按学历累计（CITY_JOBS_EDU_CAPPED）', () => {
+  const office = (id: number, stars: number, jobs: SyncBuilding['jobsByStars']) =>
+    makeCompany(id, 'businessService', 'commercial', stars, jobs);
+  const jobsOf = (list: readonly SyncBuilding[]) => list.map((b) => b.jobsByStars);
+
+  it('4★ 岗位总数不超过大学人数，按建筑 ID 顺序削减', () => {
+    const { reasons, sink } = collectReasons();
+    const out = capCityJobsByEducation(
+      [makeHouse(1, [0, 0, 0, 3]), office(2, 4, [0, 0, 0, 6]), office(3, 4, [0, 0, 0, 6])],
+      capContext(9),
+      sink,
+    );
+    expect(jobsOf(out)).toEqual([
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 3],
+    ]);
+    expect(reasons).toContain('CITY_JOBS_EDU_CAPPED');
+  });
+
+  it('3★+4★ 岗位不超过中学+大学，2★ 及以上不超过小学+中学+大学', () => {
+    const mid = collectReasons();
+    const out3 = capCityJobsByEducation(
+      [makeHouse(1, [0, 0, 2, 1]), office(2, 4, [0, 0, 5, 1])],
+      capContext(9),
+      mid.sink,
+    );
+    expect(out3[1]?.jobsByStars).toEqual([0, 0, 2, 1]);
+
+    const low = collectReasons();
+    const out2 = capCityJobsByEducation(
+      [makeHouse(1, [0, 4, 0, 0]), office(2, 2, [7, 10, 0, 0])],
+      capContext(9),
+      low.sink,
+    );
+    expect(out2[1]?.jobsByStars).toEqual([7, 4, 0, 0]);
+    expect(low.reasons).toContain('CITY_JOBS_EDU_CAPPED');
+  });
+
+  it('有活跃职业技术学院时工业 3★ 岗位不占中学+大学配额，商业 3★ 不放宽', () => {
+    const factory = makeCompany(2, 'consumerGood', 'industrial', 3, [0, 0, 5, 0]);
+    const shop = makeCompany(3, 'hospitality', 'commercial', 3, [0, 0, 5, 0]);
+    const house = makeHouse(1, [0, 5, 0, 0]);
+    const plain = collectReasons();
+    expect(jobsOf(capCityJobsByEducation([house, factory], capContext(9), plain.sink))).toEqual([
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+    ]);
+
+    const vocational = collectReasons();
+    const ctx = capContext(9, [makeReward('vocational_college')]);
+    expect(jobsOf(capCityJobsByEducation([house, factory], ctx, vocational.sink))).toEqual([
+      [0, 0, 0, 0],
+      [0, 0, 5, 0],
+    ]);
+    expect(vocational.reasons.size).toBe(0);
+
+    const commercial = capCityJobsByEducation([house, shop], ctx, collectReasons().sink);
+    expect(commercial[1]?.jobsByStars).toEqual([0, 0, 0, 0]);
+  });
+
+  it('有活跃会展中心时办公类 3★/4★ 学历需求按 8000bps 折算，非办公不放宽', () => {
+    const house = makeHouse(1, [0, 0, 0, 8]);
+    const none = collectReasons();
+    expect(
+      capCityJobsByEducation([house, office(2, 4, [0, 0, 0, 10])], capContext(9), none.sink)[1]
+        ?.jobsByStars,
+    ).toEqual([0, 0, 0, 8]);
+
+    const ctx = capContext(9, [makeReward('convention_center')]);
+    const relaxed = collectReasons();
+    expect(
+      capCityJobsByEducation([house, office(2, 4, [0, 0, 0, 10])], ctx, relaxed.sink)[1]
+        ?.jobsByStars,
+    ).toEqual([0, 0, 0, 10]);
+    expect(relaxed.reasons.size).toBe(0);
+
+    const partial = capCityJobsByEducation(
+      [house, office(2, 4, [0, 0, 0, 20])],
+      ctx,
+      collectReasons().sink,
+    );
+    expect(partial[1]?.jobsByStars).toEqual([0, 0, 0, 11]); // 折算后 floor(11 × 0.8) = 8 个学历名额
+
+    const factory = makeCompany(3, 'consumerGood', 'industrial', 4, [0, 0, 0, 10]);
+    const industrial = capCityJobsByEducation([house, factory], ctx, collectReasons().sink);
+    expect(industrial[1]?.jobsByStars).toEqual([0, 0, 0, 8]);
+  });
+
+  it('经 verifySyncBatch 截断后重算全城岗位汇总', () => {
+    const res = runVerify(
+      makeChanges({
+        zonePatches: rectPatches([20, 20, 2, 2], 'commercial'),
+        buildingsUpsert: [
+          makeBuilding({
+            id: 2,
+            type: 'commercial',
+            category: 'retail',
+            anchorX: 20,
+            anchorY: 20,
+            stars: 2,
+            jobsByStars: [6, 6, 0, 0],
+          }),
+        ],
+      }),
+      { level: 3 },
+    );
+    expect(findBuilding(res, 2)?.jobsByStars).toEqual([6, 0, 0, 0]);
+    expect(res.nextVerifiedState.totals.commercialJobsByStars).toEqual([6, 0, 0, 0]);
+    expect(res.audit.reasons).toContain('CITY_JOBS_EDU_CAPPED');
+  });
+});
+
+describe('computeVerifiedSupply', () => {
+  it('按已核活跃楼宇与产量系数重算每类每星每日权威供应', () => {
+    const buildings: SyncBuilding[] = [
+      makeCompany(1, 'consumerGood', 'industrial', 2, [0, 5, 0, 0]),
+      makeCompany(2, 'consumerGood', 'industrial', 2, [0, 3, 0, 0]),
+      makeCompany(3, 'businessService', 'commercial', 3, [0, 0, 6, 4]),
+      makeCompany(4, 'fintech', 'commercial', 4, [0, 0, 0, 4]),
+      makeCompany(5, 'mineral', 'industrial', 1, [4, 0, 0, 0]),
+      makeBuilding({
+        id: 6,
+        type: 'agricultural',
+        category: 'grain',
+        stars: 1,
+        jobsByStars: [1, 0, 0, 0],
+      }),
+      makeBuilding({
+        id: 7,
+        type: 'agricultural',
+        category: 'orchard',
+        stars: 2,
+        width: 3,
+        depth: 2,
+        jobsByStars: [1, 0, 0, 0],
+      }),
+      makeCompany(8, 'retail', 'commercial', 2, [6, 6, 0, 0]),
+      makeHouse(9, [10, 0, 0, 0]),
+      makeBuilding({
+        id: 10,
+        type: 'industrial',
+        category: 'consumerGood',
+        stars: 2,
+        jobsByStars: [0, 9, 0, 0],
+        status: 'constructing',
+      }),
+      makeBuilding({
+        id: 11,
+        type: 'industrial',
+        category: 'consumerGood',
+        stars: 2,
+        jobsByStars: [0, 9, 0, 0],
+        status: 'rebuilding',
+      }),
+      makeBuilding({
+        id: 12,
+        type: 'industrial',
+        category: 'highTech',
+        stars: 3,
+        jobsByStars: [0, 0, 8, 0],
+        status: 'demolishing',
+      }),
+    ];
+    const supply = computeVerifiedSupply({ buildings, objects: [] }, BALANCE_CONFIG_V1);
+    expect(supply).toEqual({
+      'consumerGood:2': 11, // floor(5 × 1.5) + floor(3 × 1.5)
+      'officeService:3': 15, // 10 个岗位 × 1.5
+      'officeService:4': 8, // 4 个岗位 × 2.0
+      'mineral:1': 4, // 4 × 1.2 向下取整
+      'agriculture:1': 48, // 2×2 格 × 12
+      'agriculture:2': 72, // 3×2 格 × 12
+      'highTech:3': 9, // 8 × 1.2 向下取整
+    });
+  });
+
+  it('有活跃农业科技园时农田供应乘 1.35，农田星级最高计 3★，非活跃科技园不生效', () => {
+    const farm = makeBuilding({
+      id: 1,
+      type: 'agricultural',
+      category: 'grain',
+      stars: 3,
+      jobsByStars: [1, 0, 0, 0],
+    });
+    const active = computeVerifiedSupply(
+      { buildings: [farm], objects: [makeReward('agri_tech_park')] },
+      BALANCE_CONFIG_V1,
+    );
+    expect(active).toEqual({ 'agriculture:3': 64 }); // floor(48 × 13_500 / 10_000)
+    const idle = computeVerifiedSupply(
+      { buildings: [farm], objects: [makeReward('agri_tech_park', 'constructing')] },
+      BALANCE_CONFIG_V1,
+    );
+    expect(idle).toEqual({ 'agriculture:3': 48 });
+    expect(computeVerifiedSupply({ buildings: [], objects: [] }, BALANCE_CONFIG_V1)).toEqual({});
+  });
+});
