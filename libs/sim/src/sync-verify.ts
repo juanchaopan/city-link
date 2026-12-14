@@ -42,6 +42,7 @@ import {
 } from './road-geometry';
 import type { CitySaveData } from './save-codec';
 import {
+  clampDetachedDemolishingCapacity,
   clampVacatingBuildingCapacity,
   collectBuildingForestTiles,
   countBrushZoneForestTiles,
@@ -639,6 +640,11 @@ const BRUSH_ZONE_CODES: ReadonlySet<number> = new Set([
   encodeZoneType('agricultural'),
 ]);
 
+interface RolledBackMaxDensity {
+  readonly zone: number;
+  readonly maxDensity: number;
+}
+
 interface ConstructionsCancelContext {
   constructionsMap: Map<number, SyncConstruction>;
   zoneUndoWindowsMap: Map<number, VerifiedZoneUndoWindow>;
@@ -656,6 +662,7 @@ interface ConstructionsCancelContext {
   zoneResult: AppliedZoneChanges;
   consumedUndoTiles: Set<number>;
   rolledBackCreatedZoneByTile: Map<number, number>;
+  rolledBackMaxDensityByTile: Map<number, RolledBackMaxDensity>;
   waivedRezoneCost: { value: number };
   config: BalanceConfig;
 }
@@ -960,6 +967,23 @@ function isUndoRevertedPrepaidForestTile(
   );
 }
 
+function recordRolledBackZoneTile(
+  tile: number,
+  run: VerifiedZoneUndoRun,
+  ctx: ConstructionsCancelContext,
+): void {
+  if (run.newZone !== run.prevZone && run.newZone !== 0) {
+    ctx.rolledBackCreatedZoneByTile.set(tile, run.newZone);
+    return;
+  }
+  if (run.newZone === run.prevZone && run.newZone !== 0 && run.newDensity > run.prevDensity) {
+    const existing = ctx.rolledBackMaxDensityByTile.get(tile);
+    if (!existing || run.prevDensity < existing.maxDensity) {
+      ctx.rolledBackMaxDensityByTile.set(tile, { zone: run.newZone, maxDensity: run.prevDensity });
+    }
+  }
+}
+
 function accumulateZoneUndoRunRollback(
   run: VerifiedZoneUndoRun,
   ctx: ConstructionsCancelContext,
@@ -984,9 +1008,7 @@ function accumulateZoneUndoRunRollback(
     if (ctx.consumedUndoTiles.has(tile)) continue;
     if (!isExactRevertedUndoTile(tile, run, ctx.zoneResult)) continue;
     ctx.consumedUndoTiles.add(tile);
-    if (run.newZone !== run.prevZone && run.newZone !== 0) {
-      ctx.rolledBackCreatedZoneByTile.set(tile, run.newZone);
-    }
+    recordRolledBackZoneTile(tile, run, ctx);
     acc.waiver += revertTileCost;
     acc.origZoneCost += origTileCost;
     if (isUndoRevertedPrepaidForestTile(tile, run, ctx)) acc.forestTiles += 1;
@@ -2213,8 +2235,50 @@ function overlapsRolledBackCreatedZone(
   return false;
 }
 
+function exceedsRolledBackZoneDensity(
+  b: SyncBuilding,
+  rolledBackMaxDensityByTile: ReadonlyMap<number, RolledBackMaxDensity>,
+): boolean {
+  if (rolledBackMaxDensityByTile.size === 0) return false;
+  const bZone = encodeZoneType(b.type);
+  const bDensity = encodeDensityTier(b.density);
+  for (let dy = 0; dy < b.depth; dy++) {
+    const rowStart = (b.anchorY + dy) * MAP_GRID_SIZE + b.anchorX;
+    for (let dx = 0; dx < b.width; dx++) {
+      const cap = rolledBackMaxDensityByTile.get(rowStart + dx);
+      if (cap?.zone === bZone && bDensity > cap.maxDensity) return true;
+    }
+  }
+  return false;
+}
+
+function isBuildingInvalidatedByZoneUndo(
+  b: SyncBuilding,
+  params: Pick<BuildingApplyParams, 'rolledBackCreatedZoneByTile' | 'rolledBackMaxDensityByTile'>,
+): boolean {
+  return (
+    overlapsRolledBackCreatedZone(b, params.rolledBackCreatedZoneByTile) ||
+    exceedsRolledBackZoneDensity(b, params.rolledBackMaxDensityByTile)
+  );
+}
+
+function isExistingBuildingZoneMatched(
+  raw: SyncBuilding,
+  prev: SyncBuilding | undefined,
+  sameExisting: boolean,
+  params: BuildingApplyParams,
+): boolean {
+  const allowHigherDensity =
+    (params.isBaselineRebuild && isBuildingTypeDensityUnlocked(raw, params.levelIdx + 1)) ||
+    (sameExisting &&
+      prev !== undefined &&
+      encodeDensityTier(raw.density) <= encodeDensityTier(prev.density));
+  return isBuildingFootprintInZone(raw, params.zoneGrid, params.densityGrid, allowHigherDensity);
+}
+
 function isVacatingBuildingPlacementAllowed(
   raw: SyncBuilding,
+  prev: SyncBuilding | undefined,
   sameExisting: boolean,
   params: BuildingApplyParams,
 ): boolean {
@@ -2226,7 +2290,11 @@ function isVacatingBuildingPlacementAllowed(
       statusSince + vacateMs > params.serverNow
     );
   }
-  return sameExisting && !overlapsRolledBackCreatedZone(raw, params.rolledBackCreatedZoneByTile);
+  if (!sameExisting || isBuildingInvalidatedByZoneUndo(raw, params)) return false;
+  if (prev?.status === 'demolishing') {
+    return isExistingBuildingZoneMatched(raw, prev, sameExisting, params);
+  }
+  return true;
 }
 
 function isBuildingFootprintInZone(
@@ -2255,20 +2323,19 @@ function isBuildingWithinMatchingZone(
 ): boolean {
   const sameExisting = prev !== undefined && isSameBuildingFootprintAndType(raw, prev);
   if (raw.status === 'vacating') {
-    return isVacatingBuildingPlacementAllowed(raw, sameExisting, params);
+    return isVacatingBuildingPlacementAllowed(raw, prev, sameExisting, params);
   }
-  if (
-    raw.status === 'demolishing' &&
-    sameExisting &&
-    prev.status === 'vacating' &&
-    !overlapsRolledBackCreatedZone(raw, params.rolledBackCreatedZoneByTile)
-  ) {
+  if (isBuildingInvalidatedByZoneUndo(raw, params)) {
+    return false;
+  }
+  if (isExistingBuildingZoneMatched(raw, prev, sameExisting, params)) {
     return true;
   }
-  const allowHigherDensity =
-    (params.isBaselineRebuild && isBuildingTypeDensityUnlocked(raw, params.levelIdx + 1)) ||
-    (sameExisting && encodeDensityTier(raw.density) <= encodeDensityTier(prev.density));
-  return isBuildingFootprintInZone(raw, params.zoneGrid, params.densityGrid, allowHigherDensity);
+  return (
+    raw.status === 'demolishing' &&
+    sameExisting &&
+    (prev.status === 'vacating' || prev.status === 'demolishing')
+  );
 }
 
 function hasBuildingOverlap(raw: SyncBuilding, occupied: Uint32Array): boolean {
@@ -2301,8 +2368,11 @@ interface BuildingApplyParams extends BuildingVerifyContext {
   densityGrid: Uint8Array;
   clearedForestSet: ReadonlySet<number>;
   isBaselineRebuild: boolean;
+  windowStart: number;
   serverNow: number;
+  constructionsMap: Map<number, SyncConstruction>;
   rolledBackCreatedZoneByTile: ReadonlyMap<number, number>;
+  rolledBackMaxDensityByTile: ReadonlyMap<number, RolledBackMaxDensity>;
   /** 本批需付清林费（或抵扣已预付清林费）的新踩森林格，仅传入地形时收集。 */
   requiredForestOut: Set<number> | undefined;
 }
@@ -2333,12 +2403,48 @@ function isBuildingPlacementValid(
   return false;
 }
 
+function findDemolishConstructionUndoUntil(
+  buildingId: number,
+  constructionsMap: ReadonlyMap<number, SyncConstruction>,
+): number | undefined {
+  let earliest: number | undefined;
+  for (const c of constructionsMap.values()) {
+    if (c.kind === 'demolish' && c.objectId === buildingId) {
+      earliest = earliest === undefined ? c.undoUntil : Math.min(earliest, c.undoUntil);
+    }
+  }
+  return earliest;
+}
+
+function resolveDemolishingDeadline(
+  b: SyncBuilding,
+  constructionsMap: ReadonlyMap<number, SyncConstruction>,
+  config: BalanceConfig,
+): number {
+  const undoWindowMs = config.time.operation.undoWindowSec * MS_PER_SEC;
+  const byStatusSince = b.statusSince + undoWindowMs;
+  const constructionUndoUntil = findDemolishConstructionUndoUntil(b.id, constructionsMap);
+  return constructionUndoUntil !== undefined
+    ? Math.min(constructionUndoUntil, byStatusSince)
+    : byStatusSince;
+}
+
+function deleteDemolishConstructionsForBuilding(
+  constructionsMap: Map<number, SyncConstruction>,
+  buildingId: number,
+): void {
+  for (const [id, item] of constructionsMap.entries()) {
+    if (item.kind === 'demolish' && item.objectId === buildingId) {
+      constructionsMap.delete(id);
+    }
+  }
+}
+
 function normalizeVacatingUpsert(
   raw: SyncBuilding,
   prev: SyncBuilding | undefined,
   params: BuildingApplyParams,
 ): { expired: boolean; building: SyncBuilding } {
-  if (raw.status !== 'vacating') return { expired: false, building: raw };
   const authStatusSince =
     !params.isBaselineRebuild && prev?.status === 'vacating'
       ? Math.min(prev.statusSince, params.serverNow)
@@ -2352,44 +2458,93 @@ function normalizeVacatingUpsert(
   return { expired: false, building };
 }
 
+function normalizeDemolishingUpsert(
+  raw: SyncBuilding,
+  prev: SyncBuilding | undefined,
+  params: BuildingApplyParams,
+): { expired: boolean; building: SyncBuilding } {
+  const authStatusSince =
+    !params.isBaselineRebuild && prev?.status === 'demolishing'
+      ? Math.min(prev.statusSince, params.serverNow)
+      : clampInt(raw.statusSince, params.windowStart, params.serverNow);
+  const building =
+    authStatusSince === raw.statusSince ? raw : { ...raw, statusSince: authStatusSince };
+  const deadline = resolveDemolishingDeadline(building, params.constructionsMap, params.config);
+  return { expired: params.serverNow >= deadline, building };
+}
+
+function normalizeBuildingStatusUpsert(
+  raw: SyncBuilding,
+  prev: SyncBuilding | undefined,
+  params: BuildingApplyParams,
+): { expired: boolean; building: SyncBuilding } {
+  if (raw.status === 'vacating') return normalizeVacatingUpsert(raw, prev, params);
+  if (raw.status === 'demolishing') return normalizeDemolishingUpsert(raw, prev, params);
+  return { expired: false, building: raw };
+}
+
+function removeBuildingDuringSweep(
+  id: number,
+  buildingsMap: Map<number, SyncBuilding>,
+  constructionsMap: Map<number, SyncConstruction>,
+): void {
+  buildingsMap.delete(id);
+  deleteDemolishConstructionsForBuilding(constructionsMap, id);
+}
+
 function sweepPostUpsertBuildings(
   buildingsMap: Map<number, SyncBuilding>,
   params: BuildingApplyParams,
   clips: ClipCollector,
 ): void {
   for (const [id, b] of Array.from(buildingsMap.entries())) {
-    if (overlapsRolledBackCreatedZone(b, params.rolledBackCreatedZoneByTile)) {
-      buildingsMap.delete(id);
+    if (isBuildingInvalidatedByZoneUndo(b, params)) {
+      removeBuildingDuringSweep(id, buildingsMap, params.constructionsMap);
       continue;
     }
-    if (b.status !== 'vacating') continue;
-    const clamped = clampVacatingBuildingCapacity(b, params.serverNow, params.config, clips);
-    if (!clamped) buildingsMap.delete(id);
-    else if (clamped !== b) buildingsMap.set(id, clamped);
+    if (b.status === 'vacating') {
+      const clamped = clampVacatingBuildingCapacity(b, params.serverNow, params.config, clips);
+      if (!clamped) removeBuildingDuringSweep(id, buildingsMap, params.constructionsMap);
+      else if (clamped !== b) buildingsMap.set(id, clamped);
+    } else if (
+      b.status === 'demolishing' &&
+      params.serverNow >= resolveDemolishingDeadline(b, params.constructionsMap, params.config)
+    ) {
+      removeBuildingDuringSweep(id, buildingsMap, params.constructionsMap);
+    }
   }
 }
 
-function processSingleBuildingUpsert(
-  raw: SyncBuilding,
+function removeBuildingFromApplyMaps(
+  prev: SyncBuilding,
+  buildingsMap: Map<number, SyncBuilding>,
+  occupied: Uint32Array,
+  constructionsMap: Map<number, SyncConstruction>,
+): void {
+  fillBuildingFootprint(prev, occupied, 0);
+  buildingsMap.delete(prev.id);
+  deleteDemolishConstructionsForBuilding(constructionsMap, prev.id);
+}
+
+function applyDetachedDemolishingClamp(
+  clean: SyncBuilding,
+  prev: SyncBuilding | undefined,
+  params: BuildingApplyParams,
+  clips: ClipCollector,
+): SyncBuilding | undefined {
+  if (clean.status !== 'demolishing' || !prev) return clean;
+  const sameExisting = isSameBuildingFootprintAndType(clean, prev);
+  if (isExistingBuildingZoneMatched(clean, prev, sameExisting, params)) return clean;
+  return clampDetachedDemolishingCapacity(clean, prev, params.serverNow, params.config, clips);
+}
+
+function commitVerifiedBuilding(
+  clean: SyncBuilding,
+  prev: SyncBuilding | undefined,
   buildingsMap: Map<number, SyncBuilding>,
   occupied: Uint32Array,
   params: BuildingApplyParams,
-  clips: ClipCollector,
 ): void {
-  const prev = buildingsMap.get(raw.id);
-  const normalized = normalizeVacatingUpsert(raw, prev, params);
-  if (normalized.expired) {
-    if (prev) {
-      fillBuildingFootprint(prev, occupied, 0);
-      buildingsMap.delete(prev.id);
-    }
-    return;
-  }
-  const candidate = normalized.building;
-  const isOverCount = !prev && buildingsMap.size >= MAX_BUILDINGS_PER_CITY;
-  if (!isBuildingPlacementValid(candidate, { prev, isOverCount, occupied, params }, clips)) return;
-  const clean = verifyBuildingUpsert(candidate, params, clips);
-  if (!clean) return;
   if (prev) fillBuildingFootprint(prev, occupied, 0);
   fillBuildingFootprint(clean, occupied, clean.id);
   if (params.terrain && params.requiredForestOut) {
@@ -2403,6 +2558,32 @@ function processSingleBuildingUpsert(
   buildingsMap.set(clean.id, clean);
 }
 
+function processSingleBuildingUpsert(
+  raw: SyncBuilding,
+  buildingsMap: Map<number, SyncBuilding>,
+  occupied: Uint32Array,
+  params: BuildingApplyParams,
+  clips: ClipCollector,
+): void {
+  const prev = buildingsMap.get(raw.id);
+  const normalized = normalizeBuildingStatusUpsert(raw, prev, params);
+  if (normalized.expired) {
+    if (prev) removeBuildingFromApplyMaps(prev, buildingsMap, occupied, params.constructionsMap);
+    return;
+  }
+  const candidate = normalized.building;
+  const isOverCount = !prev && buildingsMap.size >= MAX_BUILDINGS_PER_CITY;
+  if (!isBuildingPlacementValid(candidate, { prev, isOverCount, occupied, params }, clips)) return;
+  const verified = verifyBuildingUpsert(candidate, params, clips);
+  if (!verified) return;
+  const clean = applyDetachedDemolishingClamp(verified, prev, params, clips);
+  if (!clean) {
+    if (prev) removeBuildingFromApplyMaps(prev, buildingsMap, occupied, params.constructionsMap);
+    return;
+  }
+  commitVerifiedBuilding(clean, prev, buildingsMap, occupied, params);
+}
+
 function applyBuildingChanges(
   prevBuildings: readonly SyncBuilding[],
   changes: SyncChanges,
@@ -2412,6 +2593,7 @@ function applyBuildingChanges(
   const buildingsMap = indexById(prevBuildings);
   for (const id of changes.buildingsRemove) {
     buildingsMap.delete(id);
+    deleteDemolishConstructionsForBuilding(params.constructionsMap, id);
   }
   const occupied = new Uint32Array(MAP_TILE_COUNT);
   for (const existing of buildingsMap.values()) {
@@ -2506,6 +2688,7 @@ interface CoreEntityApplyResult {
   zoneUndoWindowsMap: Map<number, VerifiedZoneUndoWindow>;
   consumedUndoTiles: Set<number>;
   rolledBackCreatedZoneByTile: Map<number, number>;
+  rolledBackMaxDensityByTile: Map<number, RolledBackMaxDensity>;
   cancelledIdSet: ReadonlySet<number>;
   validCancelRefund: number;
   clearedForestSet: Set<number>;
@@ -2582,6 +2765,7 @@ interface InitialEntityMaps {
   zoneUndoWindowsMap: Map<number, VerifiedZoneUndoWindow>;
   consumedUndoTiles: Set<number>;
   rolledBackCreatedZoneByTile: Map<number, number>;
+  rolledBackMaxDensityByTile: Map<number, RolledBackMaxDensity>;
   cancelledIdSet: ReadonlySet<number>;
   validCancelRefund: number;
   clearedForestSet: Set<number>;
@@ -2613,6 +2797,7 @@ function initEntityMapsAndCancel(
   const cancelledRoadCredits: RemovedRoadTileCreditMap = new Map();
   const consumedUndoTiles = new Set<number>();
   const rolledBackCreatedZoneByTile = new Map<number, number>();
+  const rolledBackMaxDensityByTile = new Map<number, RolledBackMaxDensity>();
   const waivedRezoneCost = { value: 0 };
   const cancelledIdSet = new Set<number>([
     ...params.changes.constructionsCancel.cancelledIds,
@@ -2630,6 +2815,7 @@ function initEntityMapsAndCancel(
       zoneResult,
       consumedUndoTiles,
       rolledBackCreatedZoneByTile,
+      rolledBackMaxDensityByTile,
       waivedRezoneCost,
       config: params.config,
     },
@@ -2641,6 +2827,7 @@ function initEntityMapsAndCancel(
     ...base,
     consumedUndoTiles,
     rolledBackCreatedZoneByTile,
+    rolledBackMaxDensityByTile,
     cancelledIdSet,
     validCancelRefund,
     cancelledRoadCredits,
@@ -2715,6 +2902,7 @@ function applyInfraAndFacilities(
     zoneUndoWindowsMap: init.zoneUndoWindowsMap,
     consumedUndoTiles: init.consumedUndoTiles,
     rolledBackCreatedZoneByTile: init.rolledBackCreatedZoneByTile,
+    rolledBackMaxDensityByTile: init.rolledBackMaxDensityByTile,
     cancelledIdSet,
     validCancelRefund: init.validCancelRefund,
     clearedForestSet,
@@ -2972,13 +3160,16 @@ function applyVerifiedBuildings(
       levelIdx,
       hasAgriTechPark,
       terrain: params.terrain,
+      windowStart: params.windowStart,
       serverNow: params.serverNow,
       config,
       zoneGrid: zoneResult.zoneGrid,
       densityGrid: zoneResult.densityGrid,
       clearedForestSet: core.clearedForestSet,
       isBaselineRebuild: params.isBaselineRebuild ?? false,
+      constructionsMap: core.constructionsMap,
       rolledBackCreatedZoneByTile: core.rolledBackCreatedZoneByTile,
+      rolledBackMaxDensityByTile: core.rolledBackMaxDensityByTile,
       requiredForestOut: core.uncoveredForestTiles,
     },
     clips,

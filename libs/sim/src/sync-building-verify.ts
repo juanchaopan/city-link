@@ -230,6 +230,31 @@ export function isBuildingLotSizeAllowed(
   return (raw.width <= maxW && raw.depth <= maxD) || (raw.width <= maxD && raw.depth <= maxW);
 }
 
+function clampBuildingToCapacityLimit(
+  b: SyncBuilding,
+  maxLimit: number,
+  clips: BuildingClipSink,
+): SyncBuilding {
+  if (b.type === 'residential') {
+    if (sumTuple4(b.residentsByEdu) <= maxLimit) return b;
+    clips.add('BUILDING_RESIDENTS_CAPPED');
+    return { ...b, residentsByEdu: clampTuple4FromTop(b.residentsByEdu, maxLimit) };
+  }
+  if (sumTuple4(b.jobsByStars) <= maxLimit) return b;
+  clips.add('BUILDING_JOBS_CAPPED');
+  return { ...b, jobsByStars: clampTuple4FromTop(b.jobsByStars, maxLimit) };
+}
+
+function computeBuildingBaseCapacity(b: SyncBuilding, config: BalanceConfig): number {
+  return b.type === 'residential'
+    ? computeResidentialCapacity(b, config)
+    : computeBuildingTotalJobCapacity(b.type, b.width * b.depth, b.density, config);
+}
+
+function getBuildingCurrentLoad(b: SyncBuilding): number {
+  return b.type === 'residential' ? sumTuple4(b.residentsByEdu) : sumTuple4(b.jobsByStars);
+}
+
 /**
  * 校验并夹紧 `vacating` 搬空中建筑：到期（`serverNow >= statusSince + 120s`）返回 `undefined` 移除；
  * 未到期按剩余时间比例 `mulDivCeil(maxCap, remainingMs, vacateDurationMs)` 夹紧人口与岗位上限。
@@ -245,24 +270,36 @@ export function clampVacatingBuildingCapacity(
   const deadline = b.statusSince + vacateDurationMs;
   if (serverNow >= deadline) return undefined;
   const remainingMs = Math.min(vacateDurationMs, Math.max(0, deadline - serverNow));
-  if (b.type === 'residential') {
-    const maxResidents = mulDivCeil(
-      computeResidentialCapacity(b, config),
+  const maxCap = mulDivCeil(computeBuildingBaseCapacity(b, config), remainingMs, vacateDurationMs);
+  return clampBuildingToCapacityLimit(b, maxCap, clips);
+}
+
+/**
+ * 夹紧已脱离匹配分区的 `demolishing` 建筑人口与岗位上限：
+ * - 由 `vacating` 转入时：搬空倒计时已到期返回 `undefined` 移除；未到期取剩余时间比例上限与 `prev` 当前值的较小者；
+ * - 已在 `demolishing` 态重复上报时：不得高于 `prev` 当前人口/岗位。
+ */
+export function clampDetachedDemolishingCapacity(
+  b: SyncBuilding,
+  prev: SyncBuilding,
+  serverNow: number,
+  config: BalanceConfig,
+  clips: BuildingClipSink,
+): SyncBuilding | undefined {
+  let maxCap = getBuildingCurrentLoad(prev);
+  if (prev.status === 'vacating') {
+    const vacateDurationMs = config.time.constructionSec.expropriateOrDisconnectVacate * 1_000;
+    const vacateDeadline = prev.statusSince + vacateDurationMs;
+    if (serverNow >= vacateDeadline) return undefined;
+    const remainingMs = Math.min(vacateDurationMs, Math.max(0, vacateDeadline - serverNow));
+    const ratioCap = mulDivCeil(
+      computeBuildingBaseCapacity(b, config),
       remainingMs,
       vacateDurationMs,
     );
-    if (sumTuple4(b.residentsByEdu) <= maxResidents) return b;
-    clips.add('BUILDING_RESIDENTS_CAPPED');
-    return { ...b, residentsByEdu: clampTuple4FromTop(b.residentsByEdu, maxResidents) };
+    maxCap = Math.min(maxCap, ratioCap);
   }
-  const maxJobs = mulDivCeil(
-    computeBuildingTotalJobCapacity(b.type, b.width * b.depth, b.density, config),
-    remainingMs,
-    vacateDurationMs,
-  );
-  if (sumTuple4(b.jobsByStars) <= maxJobs) return b;
-  clips.add('BUILDING_JOBS_CAPPED');
-  return { ...b, jobsByStars: clampTuple4FromTop(b.jobsByStars, maxJobs) };
+  return clampBuildingToCapacityLimit(b, maxCap, clips);
 }
 
 type Footprint = Pick<SyncBuilding, 'anchorX' | 'anchorY' | 'width' | 'depth'>;

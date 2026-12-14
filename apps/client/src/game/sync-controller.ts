@@ -750,12 +750,10 @@ function flushPendingTaxIntoQueue(rt: SyncControllerRuntime, enqueueEmptyIfIdle:
       moneyDelta: rt.pendingLocalTaxMoney,
       taxReportedByClass: { ...rt.pendingLocalTaxByClass },
     };
-    if (rt.queue.attachTaxToHeadBatch(taxPayload)) {
-      clearPendingLocalTax(rt);
-      return;
-    }
-    if (rt.queue.getPendingBatches().length === 0) {
-      rt.queue.enqueue(buildDraftFromInput(rt, taxPayload));
+    if (
+      rt.queue.attachTaxToHeadBatch(taxPayload) ||
+      rt.queue.enqueue(buildDraftFromInput(rt, taxPayload)).length > 0
+    ) {
       clearPendingLocalTax(rt);
     }
     return;

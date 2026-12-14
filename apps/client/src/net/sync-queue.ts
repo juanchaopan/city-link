@@ -831,22 +831,24 @@ function completeHeadBatch(
   emitQueueState(rt);
 }
 
+function isBatchSafeForTaxAttach(rt: SyncQueueRuntime, batch: QueuedSyncBatch): boolean {
+  return (
+    batch.partIndex === batch.partCount &&
+    batch.batchId !== rt.inFlightBatchId &&
+    !rt.attemptedBatchIds.has(batch.batchId) &&
+    !batch.baselineRebuild
+  );
+}
+
 function attachTaxToHeadBatchInRuntime(
   rt: SyncQueueRuntime,
   tax: { readonly moneyDelta: number; readonly taxReportedByClass: TaxByClass },
 ): boolean {
   if (rt.disposed || rt.queue.length === 0) return false;
-  const idx = rt.queue.findIndex((batch) => batch.partIndex === batch.partCount);
+  const idx = rt.queue.findIndex((batch) => isBatchSafeForTaxAttach(rt, batch));
   if (idx < 0) return false;
   const target = rt.queue[idx];
-  if (
-    !target ||
-    target.batchId === rt.inFlightBatchId ||
-    rt.attemptedBatchIds.has(target.batchId) ||
-    target.baselineRebuild
-  ) {
-    return false;
-  }
+  if (!target) return false;
   const updated: QueuedSyncBatch = {
     ...target,
     moneyDelta: target.moneyDelta + tax.moneyDelta,

@@ -1437,4 +1437,453 @@ describe('安全与正确性复查加固回归测试（#31 缺陷 1–4）', () 
     expect(findBuilding(lv6Swapped, 82)).toBeDefined();
     expect(lv6Swapped.audit.reasons).toEqual([]);
   });
+
+  it('终审修复 1a：vacating→demolishing(119s) 无法恢复满额人口/岗位/出口供应、禁切回 vacating 续命、过 10s 自动移除', () => {
+    const t0 = SERVER_NOW;
+    const initZones = [
+      ...rectPatches([10, 10, 2, 2], 'residential', 'low'),
+      ...rectPatches([20, 20, 2, 2], 'industrial', 'low'),
+    ];
+    const house = makeBuilding({
+      id: 301,
+      type: 'residential',
+      category: 'residential',
+      anchorX: 10,
+      anchorY: 10,
+      residentsByEdu: [4, 12, 0, 0],
+      statusSince: t0,
+    });
+    const factory = makeBuilding({
+      id: 302,
+      type: 'industrial',
+      category: 'consumerGood',
+      anchorX: 20,
+      anchorY: 20,
+      stars: 2,
+      jobsByStars: [6, 6, 0, 0],
+      statusSince: t0,
+    });
+    const b0 = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeMeta(4),
+      request: makeStepReq(
+        makeChanges({ zonePatches: initZones, buildingsUpsert: [house, factory] }),
+        { clientSentAt: t0 },
+      ),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+    });
+    expect(computeVerifiedSupply(b0.nextVerifiedState, BALANCE_CONFIG_V1)).toEqual({
+      'consumerGood:2': 18,
+    });
+
+    // t0+1s：清空两栋楼所在分区，双双进入 vacating
+    const tVacate = t0 + 1_000;
+    const b1 = verifySyncBatch({
+      verifiedState: b0.nextVerifiedState,
+      cityMeta: { ...makeMeta(4), money: b0.nextMoney, lastSyncAt: t0 },
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: [
+            ...rectPatches([10, 10, 2, 2], 'none'),
+            ...rectPatches([20, 20, 2, 2], 'none'),
+          ],
+          buildingsUpsert: [
+            { ...house, status: 'vacating', statusSince: tVacate },
+            { ...factory, status: 'vacating', statusSince: tVacate },
+          ],
+        }),
+        { clientSentAt: tVacate },
+      ),
+      serverNow: tVacate,
+      newlyAppliedCredits: [],
+    });
+    expect(findBuilding(b1, 301)).toMatchObject({ status: 'vacating' });
+    expect(findBuilding(b1, 302)).toMatchObject({ status: 'vacating' });
+    expect(computeVerifiedSupply(b1.nextVerifiedState, BALANCE_CONFIG_V1)).toEqual({});
+
+    // tVacate+119s（仅剩 1s）：攻击者切 demolishing 并试图报回满额 16 人与 12 岗
+    const tDemolish = tVacate + 119_000;
+    const b2 = verifySyncBatch({
+      verifiedState: b1.nextVerifiedState,
+      cityMeta: { ...makeMeta(4), money: b1.nextMoney, lastSyncAt: tVacate },
+      request: makeStepReq(
+        makeChanges({
+          buildingsUpsert: [
+            {
+              ...house,
+              status: 'demolishing',
+              statusSince: tDemolish + 999_000,
+              residentsByEdu: [4, 12, 0, 0],
+            },
+            {
+              ...factory,
+              status: 'demolishing',
+              statusSince: tDemolish + 999_000,
+              jobsByStars: [6, 6, 0, 0],
+            },
+          ],
+          constructionsUpsert: [
+            {
+              id: 910,
+              objectId: 301,
+              kind: 'demolish',
+              fromLevel: 0,
+              toLevel: 0,
+              paid: 0,
+              startedAt: tDemolish,
+              finishAt: tDemolish + 10_000,
+              undoUntil: tDemolish + 10_000,
+            },
+          ],
+        }),
+        { clientSentAt: tDemolish },
+      ),
+      serverNow: tDemolish,
+      newlyAppliedCredits: [],
+    });
+    // statusSince 夹紧到 serverNow；人口/岗位按剩余 1/120 比例夹紧至 1；工厂出口供应仅 1（而非满额 18）
+    expect(findBuilding(b2, 301)).toMatchObject({
+      status: 'demolishing',
+      statusSince: tDemolish,
+      residentsByEdu: [1, 0, 0, 0],
+    });
+    expect(findBuilding(b2, 302)).toMatchObject({
+      status: 'demolishing',
+      statusSince: tDemolish,
+      jobsByStars: [1, 0, 0, 0],
+    });
+    expect(computeVerifiedSupply(b2.nextVerifiedState, BALANCE_CONFIG_V1)).toEqual({
+      'consumerGood:2': 1,
+    });
+    expect(b2.audit.reasons).toContain('BUILDING_RESIDENTS_CAPPED');
+    expect(b2.audit.reasons).toContain('BUILDING_JOBS_CAPPED');
+
+    // tDemolish+5s：企图把住宅由 demolishing 切回 vacating 重置 120s，并把工厂 statusSince 延后且拉满岗位 -> 均被阻断
+    const tMid = tDemolish + 5_000;
+    const b3 = verifySyncBatch({
+      verifiedState: b2.nextVerifiedState,
+      cityMeta: { ...makeMeta(4), money: b2.nextMoney, lastSyncAt: tDemolish },
+      request: makeStepReq(
+        makeChanges({
+          buildingsUpsert: [
+            { ...house, status: 'vacating', statusSince: tMid, residentsByEdu: [4, 12, 0, 0] },
+            { ...factory, status: 'demolishing', statusSince: tMid, jobsByStars: [6, 6, 0, 0] },
+          ],
+        }),
+        { clientSentAt: tMid },
+      ),
+      serverNow: tMid,
+      newlyAppliedCredits: [],
+    });
+    expect(b3.audit.reasons).toContain('BUILDING_OUTSIDE_ZONE');
+    expect(findBuilding(b3, 301)).toMatchObject({
+      status: 'demolishing',
+      statusSince: tDemolish,
+      residentsByEdu: [1, 0, 0, 0],
+    });
+    expect(findBuilding(b3, 302)).toMatchObject({
+      statusSince: tDemolish,
+      jobsByStars: [1, 0, 0, 0],
+    });
+
+    // tDemolish+10s（即使客户端不报 buildingsRemove）：超过 10s 拆除撤销窗自动从 verifiedState 移除，人口/供应归零
+    const tExpired = tDemolish + 10_000;
+    const b4 = verifySyncBatch({
+      verifiedState: b3.nextVerifiedState,
+      cityMeta: { ...makeMeta(4), money: b3.nextMoney, lastSyncAt: tMid },
+      request: makeStepReq(makeChanges({}), { clientSentAt: tExpired }),
+      serverNow: tExpired,
+      newlyAppliedCredits: [],
+    });
+    expect(b4.nextVerifiedState.buildings).toEqual([]);
+    expect(b4.nextVerifiedState.totals.totalPopulation).toBe(0);
+    expect(b4.nextVerifiedState.constructions).toEqual([]);
+    expect(computeVerifiedSupply(b4.nextVerifiedState, BALANCE_CONFIG_V1)).toEqual({});
+  });
+
+  it('终审修复 1b：vacating 超 120s 后禁转 demolishing；verifyBaselineRebuild 清理超时 demolishing 且拒绝无分区 demolishing', () => {
+    const t0 = SERVER_NOW;
+    const house = makeBuilding({
+      id: 310,
+      type: 'residential',
+      category: 'residential',
+      anchorX: 10,
+      anchorY: 10,
+      residentsByEdu: [16, 0, 0, 0],
+      statusSince: t0,
+    });
+    const b0 = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeMeta(4),
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: rectPatches([10, 10, 2, 2], 'residential', 'low'),
+          buildingsUpsert: [house],
+        }),
+        { clientSentAt: t0 },
+      ),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+    });
+    const tVacate = t0 + 1_000;
+    const b1 = verifySyncBatch({
+      verifiedState: b0.nextVerifiedState,
+      cityMeta: { ...makeMeta(4), money: b0.nextMoney, lastSyncAt: t0 },
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: rectPatches([10, 10, 2, 2], 'none'),
+          buildingsUpsert: [{ ...house, status: 'vacating', statusSince: tVacate }],
+        }),
+        { clientSentAt: tVacate },
+      ),
+      serverNow: tVacate,
+      newlyAppliedCredits: [],
+    });
+    // 已满 120s 搬空到期时，企图切 demolishing 续 10s -> 直接移除
+    const bLate = verifySyncBatch({
+      verifiedState: b1.nextVerifiedState,
+      cityMeta: { ...makeMeta(4), money: b1.nextMoney, lastSyncAt: tVacate },
+      request: makeStepReq(
+        makeChanges({
+          buildingsUpsert: [{ ...house, status: 'demolishing', statusSince: tVacate + 120_000 }],
+        }),
+        { clientSentAt: tVacate + 120_000 },
+      ),
+      serverNow: tVacate + 120_000,
+      newlyAppliedCredits: [],
+    });
+    expect(findBuilding(bLate, 310)).toBeUndefined();
+
+    // verifyBaselineRebuild：超时 10s 的 demolishing 自动清理；无分区的 demolishing 拒绝；有效区内未超时 demolishing 保留并在到期后清理
+    const rebuild = verifyBaselineRebuild({
+      rebuild: {
+        saveHash: 'hash-demolishing-check',
+        creditsApplied: 0,
+        fullChanges: makeChanges({
+          zonePatches: [
+            ...rectPatches([10, 10, 2, 2], 'residential', 'low'),
+            ...rectPatches([14, 10, 2, 2], 'residential', 'low'),
+          ],
+          buildingsUpsert: [
+            makeBuilding({
+              id: 311,
+              type: 'residential',
+              category: 'residential',
+              anchorX: 10,
+              anchorY: 10,
+              status: 'demolishing',
+              statusSince: t0 - 10_000,
+              residentsByEdu: [10, 0, 0, 0],
+            }),
+            makeBuilding({
+              id: 312,
+              type: 'residential',
+              category: 'residential',
+              anchorX: 30,
+              anchorY: 30,
+              status: 'demolishing',
+              statusSince: t0 - 1_000,
+              residentsByEdu: [10, 0, 0, 0],
+            }),
+            makeBuilding({
+              id: 313,
+              type: 'residential',
+              category: 'residential',
+              anchorX: 14,
+              anchorY: 10,
+              status: 'demolishing',
+              statusSince: t0 - 3_000,
+              residentsByEdu: [10, 0, 0, 0],
+            }),
+          ],
+        }),
+      },
+      expectedSaveHash: 'hash-demolishing-check',
+      saveMoney: 1_000_000,
+      cityMeta: { level: 4, budgetByService: NORMAL_BUDGET },
+      unappliedCredits: [],
+      nextSyncSeq: 2,
+      serverNow: t0,
+    });
+    expect(rebuild.ok).toBe(true);
+    if (!rebuild.ok) return;
+    expect(rebuild.verifiedState.buildings.map((b) => b.id)).toEqual([313]);
+    expect(rebuild.audit.reasons).toContain('BUILDING_OUTSIDE_ZONE');
+
+    // 7 秒后（statusSince = t0 - 3_000，已满 10s）自动清理 313
+    const after7s = verifySyncBatch({
+      verifiedState: rebuild.verifiedState,
+      cityMeta: { ...makeMeta(4), lastSyncAt: t0 },
+      request: makeStepReq(makeChanges({}), { clientSentAt: t0 + 7_000 }),
+      serverNow: t0 + 7_000,
+      newlyAppliedCredits: [],
+    });
+    expect(after7s.nextVerifiedState.buildings).toEqual([]);
+
+    // demolish 工单 undoUntil 早于 statusSince + 10s 时，按较早的 undoUntil 到期移除
+    const tDem = t0 + 3_000;
+    const withEarlyOrder = verifySyncBatch({
+      verifiedState: b0.nextVerifiedState,
+      cityMeta: { ...makeMeta(4), money: b0.nextMoney, lastSyncAt: t0 },
+      request: makeStepReq(
+        makeChanges({
+          buildingsUpsert: [{ ...house, status: 'demolishing', statusSince: tDem }],
+          constructionsUpsert: [
+            {
+              id: 911,
+              objectId: 310,
+              kind: 'demolish',
+              fromLevel: 0,
+              toLevel: 0,
+              paid: 0,
+              startedAt: t0,
+              finishAt: t0 + 10_000,
+              undoUntil: t0 + 10_000,
+            },
+          ],
+        }),
+        { clientSentAt: tDem },
+      ),
+      serverNow: tDem,
+      newlyAppliedCredits: [],
+    });
+    expect(findBuilding(withEarlyOrder, 310)?.status).toBe('demolishing');
+    const atOrderExpiry = verifySyncBatch({
+      verifiedState: withEarlyOrder.nextVerifiedState,
+      cityMeta: { ...makeMeta(4), money: withEarlyOrder.nextMoney, lastSyncAt: tDem },
+      request: makeStepReq(makeChanges({}), { clientSentAt: t0 + 10_000 }),
+      serverNow: t0 + 10_000,
+      newlyAppliedCredits: [],
+    });
+    expect(findBuilding(atOrderExpiry, 310)).toBeUndefined();
+    expect(atOrderExpiry.nextVerifiedState.constructions).toEqual([]);
+  });
+
+  it('终审修复 2：Lv6 同类分区低密升密高密长出高密楼 B1 后 10s 内撤销且省略 buildingsRemove，服务端自动清理 B1 并保留原低密楼 B0', () => {
+    const t0 = SERVER_NOW;
+    const lowCost = 8 * BALANCE_CONFIG_V1.money.zoning.residentialBuildCost.low;
+    const highCost = 8 * BALANCE_CONFIG_V1.money.zoning.residentialBuildCost.high;
+    const upgradeCost = highCost - lowCost;
+
+    const b0Low = makeBuilding({
+      id: 401,
+      type: 'residential',
+      category: 'residential',
+      density: 'low',
+      anchorX: 10,
+      anchorY: 10,
+      width: 2,
+      depth: 2,
+      residentsByEdu: [12, 0, 0, 0],
+      statusSince: t0,
+    });
+
+    // 1. 初始低密住宅区 (10..13, 10..11) + 原有低密楼 B0 (10..11, 10..11)
+    const step0 = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeMeta(6),
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: rectPatches([10, 10, 4, 2], 'residential', 'low'),
+          buildingsUpsert: [b0Low],
+        }),
+        { moneyDelta: -lowCost, expenseReported: lowCost, clientSentAt: t0 },
+      ),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+    });
+    expect(step0.adjustDelta).toBe(0);
+    expect(findBuilding(step0, 401)?.density).toBe('low');
+
+    // 2. 升密为高密并登记 10s 划区撤销窗口 800
+    const tUpgrade = t0 + 1_000;
+    const undoWin = {
+      id: 800,
+      objectId: 800,
+      kind: 'build' as const,
+      fromLevel: 0,
+      toLevel: 1,
+      paid: upgradeCost,
+      startedAt: tUpgrade,
+      finishAt: tUpgrade + 10_000,
+      undoUntil: tUpgrade + 10_000,
+    };
+    const step1 = verifySyncBatch({
+      verifiedState: step0.nextVerifiedState,
+      cityMeta: { ...makeMeta(6), money: step0.nextMoney, lastSyncAt: t0 },
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: rectPatches([10, 10, 4, 2], 'residential', 'high'),
+          constructionsUpsert: [undoWin],
+        }),
+        { moneyDelta: -upgradeCost, expenseReported: upgradeCost, clientSentAt: tUpgrade },
+      ),
+      serverNow: tUpgrade,
+      newlyAppliedCredits: [],
+    });
+    expect(step1.adjustDelta).toBe(0);
+
+    // 3. 在升密区右侧长出高密楼 B1 (12..13, 10..11)
+    const tGrow = tUpgrade + 2_000;
+    const b1High = makeBuilding({
+      id: 402,
+      type: 'residential',
+      category: 'residential',
+      density: 'high',
+      anchorX: 12,
+      anchorY: 10,
+      width: 2,
+      depth: 2,
+      residentsByEdu: [40, 0, 0, 0],
+      statusSince: tGrow,
+    });
+    const step2 = verifySyncBatch({
+      verifiedState: step1.nextVerifiedState,
+      cityMeta: { ...makeMeta(6), money: step1.nextMoney, lastSyncAt: tUpgrade },
+      request: makeStepReq(makeChanges({ buildingsUpsert: [b1High] }), { clientSentAt: tGrow }),
+      serverNow: tGrow,
+      newlyAppliedCredits: [],
+    });
+    expect(step2.nextVerifiedState.buildings.map((b) => b.id)).toEqual([401, 402]);
+
+    // 4a. 10 秒内撤销升密回低密，且恶意省略 buildingsRemove -> 服务端自动清理 B1，同时完整保留原低密楼 B0
+    const tUndo = tUpgrade + 5_000;
+    const undoOmitRemove = verifySyncBatch({
+      verifiedState: step2.nextVerifiedState,
+      cityMeta: { ...makeMeta(6), money: step2.nextMoney, lastSyncAt: tGrow },
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: rectPatches([10, 10, 4, 2], 'residential', 'low'),
+          constructionsCancel: { cancelledIds: [800], clientCancelledBorderConstructionIds: [] },
+        }),
+        { moneyDelta: upgradeCost, expenseReported: 0, clientSentAt: tUndo },
+      ),
+      serverNow: tUndo,
+      newlyAppliedCredits: [],
+    });
+    expect(undoOmitRemove.adjustDelta).toBe(0);
+    expect(undoOmitRemove.nextVerifiedState.buildings.map((b) => b.id)).toEqual([401]);
+    expect(findBuilding(undoOmitRemove, 401)?.residentsByEdu).toEqual([12, 0, 0, 0]);
+    expect(findBuilding(undoOmitRemove, 402)).toBeUndefined();
+
+    // 4b. 即使攻击者在撤销同批试图把 B1 改报为 vacating 续命 -> 同样被拒绝并清理 B1，保留 B0
+    const undoTryVacate = verifySyncBatch({
+      verifiedState: step2.nextVerifiedState,
+      cityMeta: { ...makeMeta(6), money: step2.nextMoney, lastSyncAt: tGrow },
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: rectPatches([10, 10, 4, 2], 'residential', 'low'),
+          buildingsUpsert: [{ ...b1High, status: 'vacating', statusSince: tUndo }],
+          constructionsCancel: { cancelledIds: [800], clientCancelledBorderConstructionIds: [] },
+        }),
+        { moneyDelta: upgradeCost, expenseReported: 0, clientSentAt: tUndo },
+      ),
+      serverNow: tUndo,
+      newlyAppliedCredits: [],
+    });
+    expect(undoTryVacate.audit.reasons).toContain('BUILDING_OUTSIDE_ZONE');
+    expect(undoTryVacate.nextVerifiedState.buildings.map((b) => b.id)).toEqual([401]);
+    expect(findBuilding(undoTryVacate, 402)).toBeUndefined();
+  });
 });
