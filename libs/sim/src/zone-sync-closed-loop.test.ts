@@ -1,9 +1,11 @@
 import type { CitySyncRequest, SyncBuilding, SyncChanges, ZonePatch } from '@city-link/protocol';
 import { PROTOCOL_VERSION } from '@city-link/protocol';
 import { describe, expect, it } from 'vitest';
+import { stepDailyBuildingEvaluation } from './building-growth';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import { SimScheduler } from './scheduler';
+import { ensureBuildingRuntime } from './sim-helpers';
 import {
   addRoadSegment,
   buildDeltaZonePatches,
@@ -581,5 +583,155 @@ describe('分区增量补丁、10 秒撤销退款与服务端闭环校验（Item
     expect(bFinal.nextVerifiedState.totals.zoneTileCounts.residential).toBe(0);
     expect(bFinal.nextVerifiedState.totals.zoneTileCounts.commercial).toBe(4);
     expect(bFinal.nextVerifiedState.buildings).toHaveLength(0);
+  });
+
+  it('每日密度判定遍历完整占地取最小 densityGrid：跨高/低密格不升密，高密楼局部非锚点降密按设计降密且零 BUILDING_OUTSIDE_ZONE', () => {
+    const { state, terrain } = setupCityWithRoad(6, 5_000_000);
+    state.simTime = 0;
+
+    const brushAndSync = (
+      prev: VerifySyncBatchResult | null,
+      input: Parameters<typeof applyZoneBrush>[2],
+      nowMs: number,
+      extraBuildings: SyncBuilding[] = [],
+    ): VerifySyncBatchResult => {
+      const res = assertOk(applyZoneBrush(state, terrain, input, nowMs));
+      const synced = syncDeltaToServer({
+        verifiedState: prev ? prev.nextVerifiedState : createEmptyVerifiedState(),
+        level: 6,
+        serverMoney: prev ? prev.nextMoney : 5_000_000,
+        lastSyncAt: prev ? nowMs - 100 : BASE_TIME,
+        serverNow: nowMs,
+        moneyDelta: res.syncDelta.moneyDelta,
+        expenseReported: res.syncDelta.expenseReported,
+        changes: { ...zoneDeltaToChanges(res.syncDelta), buildingsUpsert: extraBuildings },
+        terrain,
+      });
+      expect(synced.audit.reasons).toEqual([]);
+      return synced;
+    };
+
+    const syncDowngradedBuilding = (
+      prev: VerifySyncBatchResult,
+      bId: number,
+      expectedDensity: 'medium' | 'low',
+      nowMs: number,
+    ): VerifySyncBatchResult => {
+      const updated = state.buildings.get(bId);
+      expect(updated?.density).toBe(expectedDensity);
+      const synced = syncDeltaToServer({
+        verifiedState: prev.nextVerifiedState,
+        level: 6,
+        serverMoney: prev.nextMoney,
+        lastSyncAt: nowMs - 1_000,
+        serverNow: nowMs,
+        moneyDelta: 0,
+        expenseReported: 0,
+        changes: makeEmptyChanges({ buildingsUpsert: updated ? [updated] : [] }),
+        terrain,
+      });
+      expect(synced.audit.reasons).not.toContain('BUILDING_OUTSIDE_ZONE');
+      expect(synced.audit.clipped).toBe(false);
+      expect(synced.nextVerifiedState.buildings.find((b) => b.id === bId)?.density).toBe(
+        expectedDensity,
+      );
+      return synced;
+    };
+
+    const mixedRes = makeResBuilding(24, 10, 11, 'low'); // 24 % 24 = 0，锚点 (10,11)=high，非锚点 (11,12)=low
+    const mixedCom: SyncBuilding = {
+      id: 48, // 48 % 24 = 0，锚点 (12,11)=high，非锚点 (13,12)=low
+      type: 'commercial',
+      anchorX: 12,
+      anchorY: 11,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'retail',
+      variant: 0,
+      styleSeed: 2,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [12, 0, 0, 0],
+      status: 'active',
+      statusSince: BASE_TIME,
+    };
+    const highRes = makeResBuilding(72, 14, 11, 'high'); // 72 % 24 = 0，整片 2×2 全为 high
+    highRes.residentsByEdu = [40, 0, 0, 0];
+
+    let cur = brushAndSync(
+      null,
+      { zone: 'residential', densityCap: 'high', rect: { x0: 10, y0: 11, x1: 11, y1: 12 } },
+      BASE_TIME + 1_000,
+    );
+    cur = brushAndSync(
+      cur,
+      { zone: 'commercial', densityCap: 'high', rect: { x0: 12, y0: 11, x1: 13, y1: 12 } },
+      BASE_TIME + 1_100,
+    );
+    cur = brushAndSync(
+      cur,
+      { zone: 'residential', densityCap: 'high', rect: { x0: 14, y0: 11, x1: 15, y1: 12 } },
+      BASE_TIME + 1_200,
+    );
+    cur = brushAndSync(
+      cur,
+      { zone: 'residential', densityCap: 'low', rect: { x0: 11, y0: 12, x1: 11, y1: 12 } },
+      BASE_TIME + 1_300,
+    );
+    cur = brushAndSync(
+      cur,
+      { zone: 'commercial', densityCap: 'low', rect: { x0: 13, y0: 12, x1: 13, y1: 12 } },
+      BASE_TIME + 1_400,
+      [mixedRes, { ...mixedCom, jobsByStars: [0, 0, 0, 0] }, highRes],
+    );
+
+    for (const b of [mixedRes, mixedCom, highRes]) {
+      upsertBuilding(state, b);
+      ensureBuildingRuntime(state, b, 0).satisfaction = 900;
+      const idx = t(b.anchorX, b.anchorY);
+      state.waterMask[idx] = 1;
+      state.powerMask[idx] = 1;
+    }
+    state.demandBars = [9_000, 9_000, 9_000, 0];
+    state.localMarketSnapshot.buildingEffectiveStarBps.set(48, 10_000);
+
+    // 仅把高密住宅 72 的非锚点格 (15, 12) 降密为 low，并同步给服务端
+    const bCorner = brushAndSync(
+      cur,
+      { zone: 'residential', densityCap: 'low', rect: { x0: 15, y0: 12, x1: 15, y1: 12 } },
+      BASE_TIME + 3_000,
+    );
+
+    // 第 1 次每日轮转：跨高/低密格的 24 与 48 不得升密；高密楼 72 因非锚点格降密至 medium
+    state.simTime = 3_000;
+    const day1 = stepDailyBuildingEvaluation(state, {
+      terrain,
+      cityLevel: 6,
+      hourSlot: 0,
+      simNowMs: BASE_TIME + 4_000,
+    });
+    expect(day1.upgradedDensityIds).toEqual([]);
+    expect(day1.downgradedDensityIds).toEqual([72]);
+    expect(state.buildings.get(24)?.density).toBe('low');
+    expect(state.buildings.get(48)?.density).toBe('low');
+    const bDay1 = syncDowngradedBuilding(bCorner, 72, 'medium', BASE_TIME + 4_000);
+
+    // 重建完工后（rebuilding -> active）第 2 次每日轮转：72 继续降密至 low，同步零 BUILDING_OUTSIDE_ZONE
+    const highAfterDay1 = state.buildings.get(72);
+    if (highAfterDay1) highAfterDay1.status = 'active';
+    state.buildingStatusVersion += 1;
+    state.simTime = 6_000;
+    const day2 = stepDailyBuildingEvaluation(state, {
+      terrain,
+      cityLevel: 6,
+      hourSlot: 0,
+      simNowMs: BASE_TIME + 5_000,
+    });
+    expect(day2.upgradedDensityIds).toEqual([]);
+    expect(day2.downgradedDensityIds).toEqual([72]);
+    syncDowngradedBuilding(bDay1, 72, 'low', BASE_TIME + 5_000);
   });
 });

@@ -10,6 +10,7 @@ import {
   BALANCE_CONFIG_V1,
   type BalanceConfig,
   type CityMetaForVerify,
+  computeBuildingJobsByStars,
   createEmptyVerifiedState,
   getZoneTileBuildCost,
   rebuildRoadGridAndGraph,
@@ -34,6 +35,7 @@ import type { GameClient } from '../net/game-client';
 import type { KeyValueStorage } from '../platform/types';
 import { createBuildController } from './build-controller';
 import { createCitySimSession, toSimTerrainView } from './city-sim-bridge';
+import { projectEmployedJobsByStars } from './city-sim-helpers';
 import { createSyncController } from './sync-controller';
 
 /** 基于 BALANCE_CONFIG_V1 仅关闭 #33 维护费扣款项，保留全部造价、清林、税收与模拟数值用于 #31 同步契约校验。 */
@@ -75,6 +77,10 @@ function makeContractBalanceConfig(): BalanceConfig {
           perCoveredPopDailyMaintenance: 0,
         },
       },
+    },
+    map: {
+      ...base.map,
+      rewardBuildings: base.map.rewardBuildings.map((r) => ({ ...r, dailyMaintenance: 0 })),
     },
   };
 }
@@ -475,6 +481,57 @@ async function stepAndSyncOneHour(
   return hourStep.hourlyTaxDelta ? sumTax(hourStep.hourlyTaxDelta.taxByClass) : 0;
 }
 
+function placeBuildingsWithAssignments(
+  rig: ReturnType<typeof createContractRig>,
+  buildings: readonly SyncBuilding[],
+  assignments: readonly { residentialId: number; employerId: number; edu: number; count: number }[],
+): void {
+  const st = rig.session.getState();
+  for (const b of buildings) {
+    st.buildings.set(b.id, {
+      ...b,
+      residentsByEdu: [...b.residentsByEdu],
+      jobsByStars: [...b.jobsByStars],
+    });
+    for (let dy = 0; dy < b.depth; dy += 1) {
+      for (let dx = 0; dx < b.width; dx += 1) {
+        st.buildingGrid[tileIndexOf(b.anchorX + dx, b.anchorY + dy, SIM_MAP_SIZE)] = b.id;
+      }
+    }
+  }
+  for (const row of assignments) {
+    st.jobAssignments.push({ ...row, transitRatioBps: 0, commuteMinutes: 4 });
+  }
+  st.jobAssignmentsVersion += 1;
+  rig.session.notifyStateMutated(undefined, rig.getNow());
+  rig.syncController.enqueueLocalChanges({
+    changes: { buildingsUpsert: rig.session.projectBuildingsForSync(buildings) },
+  });
+}
+
+function assertLatestBuildingSyncClean(
+  rig: ReturnType<typeof createContractRig>,
+  buildingId: number,
+  expected: {
+    status: SyncBuilding['status'];
+    jobsByStars: readonly [number, number, number, number];
+    allowDemolishFinishClamp?: boolean;
+  },
+): void {
+  const latestReq = rig.server.requests[rig.server.requests.length - 1];
+  const latestRes = rig.server.results[rig.server.results.length - 1];
+  const sent = latestReq?.changes.buildingsUpsert.find((b) => b.id === buildingId);
+  expect(sent?.status).toBe(expected.status);
+  expect(sent?.jobsByStars).toEqual(expected.jobsByStars);
+  expect(latestRes?.audit.reasons).not.toContain('CITY_JOBS_EDU_CAPPED');
+  expect(latestRes?.audit.reasons).not.toContain('BUILDING_JOBS_CAPPED');
+  if (!expected.allowDemolishFinishClamp) {
+    expect(latestRes?.audit.reasons).toEqual([]);
+    expect(latestRes?.audit.clipped).toBe(false);
+  }
+  expect(latestRes?.adjustDelta).toBe(0);
+}
+
 describe('客户端 → 服务端端到端同步契约（CitySimSession + BuildController + SyncController + verifySyncBatch）', () => {
   it('场景 1：森林地划区扣分区费+清林费，10 秒内撤销分别验证「队列内合并抵消」与「已同步后服务端全额退款」', async () => {
     const forestTiles: number[] = [];
@@ -818,6 +875,227 @@ describe('客户端 → 服务端端到端同步契约（CitySimSession + BuildC
     expect(st.buildings.has(950)).toBe(false);
     expect(rig.server.getVerifiedState().buildings.some((b) => b.id === 950)).toBe(false);
     expect(rig.session.getState().money).toBeGreaterThan(moneyBeforeCom);
+
+    rig.syncController.dispose();
+  });
+
+  it('场景 7：8 名居民 + 未满岗 1★ 工业楼（容量 20、在岗 8）经改规划征收、推土机拆除、修路征收与 10 秒撤销后同步零审计截断', async () => {
+    const rig = createContractRig({
+      cityId: 'city-contract-7',
+      startNowMs: 10_000,
+      level: 4,
+    });
+
+    applyZoneRect(rig, 'zone_residential', { x0: 20, y0: 21, x1: 21, y1: 22 });
+    applyZoneRect(rig, 'zone_industrial', { x0: 22, y0: 21, x1: 24, y1: 23 });
+    await rig.syncController.syncNow();
+
+    const house: SyncBuilding = {
+      id: 700,
+      type: 'residential',
+      anchorX: 20,
+      anchorY: 21,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [8, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 10_000,
+    };
+    const factory: SyncBuilding = {
+      id: 701,
+      type: 'industrial',
+      anchorX: 22,
+      anchorY: 21,
+      width: 3,
+      depth: 3,
+      doorRoadId: 1,
+      category: 'consumerGood',
+      variant: 0,
+      styleSeed: 2,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [20, 0, 0, 0],
+      status: 'active',
+      statusSince: 10_000,
+    };
+    placeBuildingsWithAssignments(
+      rig,
+      [house, factory],
+      [{ residentialId: 700, employerId: 701, edu: 0, count: 8 }],
+    );
+    await rig.syncController.syncNow();
+    expect(rig.server.results[rig.server.results.length - 1]?.audit.clipped).toBe(false);
+
+    // 改规划征收 + 10 秒内撤销恢复
+    rig.advanceTo(25_000);
+    applyZoneRect(rig, 'zone_commercial', { x0: 22, y0: 21, x1: 24, y1: 23 });
+    await rig.syncController.syncNow();
+    assertLatestBuildingSyncClean(rig, 701, { status: 'vacating', jobsByStars: [8, 0, 0, 0] });
+
+    rig.advanceTo(30_000);
+    expect(rig.buildController.undoLast(rig.getNow()).ok).toBe(true);
+    await rig.syncController.syncNow();
+    assertLatestBuildingSyncClean(rig, 701, { status: 'active', jobsByStars: [8, 0, 0, 0] });
+
+    // 推土机拆除 + 10 秒内撤销恢复
+    rig.advanceTo(45_000);
+    rig.buildController.selectTool('demolish');
+    rig.buildController.selectDemolishRect({ x0: 22, y0: 21, x1: 24, y1: 23 });
+    expect(rig.buildController.confirmDemolish(rig.getNow()).ok).toBe(true);
+    await rig.syncController.syncNow();
+    assertLatestBuildingSyncClean(rig, 701, {
+      status: 'demolishing',
+      jobsByStars: [8, 0, 0, 0],
+      allowDemolishFinishClamp: true,
+    });
+
+    rig.advanceTo(50_000);
+    expect(rig.buildController.undoLast(rig.getNow()).ok).toBe(true);
+    await rig.syncController.syncNow();
+    assertLatestBuildingSyncClean(rig, 701, { status: 'active', jobsByStars: [8, 0, 0, 0] });
+
+    // 修路征收 + 10 秒内撤销恢复
+    rig.advanceTo(65_000);
+    rig.buildController.selectTool('two_lane');
+    rig.buildController.beginStroke(23, 20);
+    rig.buildController.updateStroke(23, 25);
+    rig.buildController.endStroke();
+    expect(rig.buildController.confirmPreview(rig.getNow()).ok).toBe(true);
+    await rig.syncController.syncNow();
+    assertLatestBuildingSyncClean(rig, 701, { status: 'vacating', jobsByStars: [8, 0, 0, 0] });
+
+    rig.advanceTo(70_000);
+    expect(rig.buildController.undoLast(rig.getNow()).ok).toBe(true);
+    await rig.syncController.syncNow();
+    assertLatestBuildingSyncClean(rig, 701, { status: 'active', jobsByStars: [8, 0, 0, 0] });
+
+    rig.syncController.dispose();
+  });
+
+  it('场景 8：活跃 vocational_college 下 4★ 工业楼仅将 edu=0/1 溢出填入 3★，4★ 槽位严格为 0 且同步零 CITY_JOBS_EDU_CAPPED', async () => {
+    const rig = createContractRig({
+      cityId: 'city-contract-8',
+      startNowMs: 10_000,
+      level: 9,
+    });
+    const st = rig.session.getState();
+
+    const vocCollege = {
+      id: 200,
+      kind: 'reward_building' as const,
+      subtype: 'vocational_college',
+      level: 1,
+      anchorX: 30,
+      anchorY: 18,
+      width: 2,
+      depth: 2,
+      status: 'active' as const,
+      startedAt: 0,
+      finishAt: 0,
+    };
+    upsertFacility(st, vocCollege);
+    rig.server.getVerifiedState().objects.push(vocCollege);
+
+    rig.buildController.selectTool('zone_residential');
+    expect(rig.buildController.setZoneDensityCap('high').ok).toBe(true);
+    applyZoneRect(rig, 'zone_residential', { x0: 20, y0: 21, x1: 21, y1: 22 });
+
+    rig.buildController.selectTool('zone_industrial');
+    expect(rig.buildController.setZoneDensityCap('medium').ok).toBe(true);
+    applyZoneRect(rig, 'zone_industrial', { x0: 22, y0: 21, x1: 24, y1: 23 });
+    await rig.syncController.syncNow();
+
+    const capacity4Star = computeBuildingJobsByStars('industrial', 9, 'medium', 4, CONTRACT_CONFIG);
+    const factory4: SyncBuilding = {
+      id: 801,
+      type: 'industrial',
+      anchorX: 22,
+      anchorY: 21,
+      width: 3,
+      depth: 3,
+      doorRoadId: 1,
+      category: 'highTech',
+      variant: 0,
+      styleSeed: 5,
+      growthCount: 1,
+      density: 'medium',
+      stars: 4,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [...capacity4Star],
+      status: 'active',
+      statusSince: 10_000,
+    };
+
+    // 纯函数断言：仅有 edu=0/1 工人且超量时，溢出只填 3★（star=2），4★（star=3）严格为 0
+    const excessEdu0 = capacity4Star[0] + capacity4Star[2] + 5;
+    const edu1Workers = capacity4Star[1];
+    const workersMap = new Map<number, [number, number, number, number]>([
+      [801, [excessEdu0, edu1Workers, 0, 0]],
+    ]);
+    expect(projectEmployedJobsByStars(factory4, workersMap, true)).toEqual([
+      capacity4Star[0],
+      capacity4Star[1],
+      capacity4Star[2],
+      0,
+    ]);
+    expect(projectEmployedJobsByStars(factory4, workersMap, false)).toEqual([
+      capacity4Star[0],
+      capacity4Star[1],
+      0,
+      0,
+    ]);
+
+    const edu0Count = capacity4Star[0] + capacity4Star[2];
+    const houseHigh: SyncBuilding = {
+      id: 800,
+      type: 'residential',
+      anchorX: 20,
+      anchorY: 21,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'high',
+      stars: 1,
+      residentsByEdu: [edu0Count, edu1Workers, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 10_000,
+    };
+    placeBuildingsWithAssignments(
+      rig,
+      [houseHigh, factory4],
+      [
+        { residentialId: 800, employerId: 801, edu: 0, count: edu0Count },
+        { residentialId: 800, employerId: 801, edu: 1, count: edu1Workers },
+      ],
+    );
+    await rig.syncController.syncNow();
+    const baseRes = rig.server.results[rig.server.results.length - 1];
+    expect(baseRes?.audit.reasons).toEqual([]);
+    expect(baseRes?.audit.clipped).toBe(false);
+
+    // 经 BuildController 改规划征收 4★ 工业楼 -> 3★ 满额、4★ 严格为 0，服务端零 CITY_JOBS_EDU_CAPPED
+    rig.advanceTo(25_000);
+    applyZoneRect(rig, 'zone_commercial', { x0: 22, y0: 21, x1: 24, y1: 23 });
+    await rig.syncController.syncNow();
+    assertLatestBuildingSyncClean(rig, 801, {
+      status: 'vacating',
+      jobsByStars: [capacity4Star[0], capacity4Star[1], capacity4Star[2], 0],
+    });
 
     rig.syncController.dispose();
   });

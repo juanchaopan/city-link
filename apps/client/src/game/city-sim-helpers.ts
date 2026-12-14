@@ -18,6 +18,7 @@ import {
   getCategoryPollutionLevel,
   getSatisfactionTier,
   hasActiveAgriTechPark,
+  hasActiveRewardBuilding,
   isFlatTile,
   isMallCategory,
   isSaddleTile,
@@ -225,6 +226,101 @@ export function buildDetailedBuildingItems(
   }
   items.sort((a, b) => a.id - b.id);
   return items;
+}
+
+/** 从当前就业分配表汇总各用工楼宇按学历档位（0..3）统计的在岗人数。 */
+export function buildEmployerWorkersByEduMap(
+  state: CitySimState,
+): Map<number, [number, number, number, number]> {
+  const map = new Map<number, [number, number, number, number]>();
+  for (const row of state.jobAssignments) {
+    if (row.count <= 0) continue;
+    let tuple = map.get(row.employerId);
+    if (!tuple) {
+      tuple = [0, 0, 0, 0];
+      map.set(row.employerId, tuple);
+    }
+    const e = row.edu & 3;
+    tuple[e] = (tuple[e] ?? 0) + row.count;
+  }
+  return map;
+}
+
+/** 判断城市是否存在生效中的职业技术学院奖励建筑。 */
+export function hasActiveVocationalCollege(state: CitySimState): boolean {
+  return hasActiveRewardBuilding(Array.from(state.facilities.values()), 'vocational_college');
+}
+
+function fillEmployedJobsForEdu(
+  workersCount: number,
+  edu: number,
+  rem: [number, number, number, number],
+  out: [number, number, number, number],
+): number {
+  let w = workersCount;
+  for (let star = edu; star >= 0 && w > 0; star -= 1) {
+    const avail = rem[star] ?? 0;
+    const take = w < avail ? w : avail;
+    out[star] = (out[star] ?? 0) + take;
+    rem[star] = avail - take;
+    w -= take;
+  }
+  return w;
+}
+
+function applyVocationalStar3Overflow(
+  overflow: number,
+  rem: [number, number, number, number],
+  out: [number, number, number, number],
+): void {
+  if (overflow <= 0) return;
+  const take = overflow < rem[2] ? overflow : rem[2];
+  out[2] += take;
+  rem[2] -= take;
+}
+
+/**
+ * 将楼宇岗位容量按在岗员工学历投影为服务端可核验的实际在岗分布。
+ * 活跃职业技术学院仅允许工业楼未上中学/小学工人的溢出补入 3★（star = 2）槽位。
+ */
+export function projectEmployedJobsByStars(
+  b: SyncBuilding,
+  workersByEdu: ReadonlyMap<number, readonly [number, number, number, number]>,
+  hasVocational: boolean,
+): [number, number, number, number] {
+  if (b.type === 'residential' || b.status === 'constructing') return [0, 0, 0, 0];
+  const workers = workersByEdu.get(b.id);
+  if (!workers) return [0, 0, 0, 0];
+  const rem: [number, number, number, number] = [...b.jobsByStars];
+  const out: [number, number, number, number] = [0, 0, 0, 0];
+  let vocationalOverflow = 0;
+  for (let edu = 3; edu >= 0; edu -= 1) {
+    const leftover = fillEmployedJobsForEdu(workers[edu] ?? 0, edu, rem, out);
+    if (edu < 2) vocationalOverflow += leftover;
+  }
+  if (hasVocational && b.type === 'industrial') {
+    applyVocationalStar3Overflow(vocationalOverflow, rem, out);
+  }
+  return out;
+}
+
+/** 将待同步楼宇列表投影为客户端上报载荷（非住宅楼 `jobsByStars` 转为实际在岗分布）。 */
+export function projectBuildingsForSync(
+  state: CitySimState,
+  buildings: readonly SyncBuilding[],
+): SyncBuilding[] {
+  if (buildings.length === 0) return [];
+  let workersByEdu: Map<number, [number, number, number, number]> | null = null;
+  let hasVocational: boolean | null = null;
+  return buildings.map((b) => {
+    if (b.type === 'residential') {
+      return { ...b, residentsByEdu: [...b.residentsByEdu], jobsByStars: [0, 0, 0, 0] };
+    }
+    workersByEdu ??= buildEmployerWorkersByEduMap(state);
+    hasVocational ??= hasActiveVocationalCollege(state);
+    const jobs = projectEmployedJobsByStars(b, workersByEdu, hasVocational);
+    return { ...b, residentsByEdu: [...b.residentsByEdu], jobsByStars: jobs };
+  });
 }
 
 /** 从本城市场快照构造协议 v6 同步摘要（携带 `exportSupply` 与 7 类 `unmetDemand`）。 */

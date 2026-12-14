@@ -2067,14 +2067,38 @@ function resolveEvalUtilityFlag(
   return !needsPower || (state.powerMask[anchorIdx] ?? 0) !== 0;
 }
 
+function isFootprintInMapBounds(b: SyncBuilding): boolean {
+  return (
+    b.width > 0 &&
+    b.depth > 0 &&
+    b.anchorX >= 0 &&
+    b.anchorY >= 0 &&
+    b.anchorX + b.width <= SIM_MAP_SIZE &&
+    b.anchorY + b.depth <= SIM_MAP_SIZE
+  );
+}
+
+function resolveBuildingZoneDensityCap(state: CitySimState, b: SyncBuilding): DensityTier {
+  if (b.type === 'agricultural' || !isFootprintInMapBounds(b)) return 'low';
+  let minCode = 2;
+  for (let dy = 0; dy < b.depth; dy++) {
+    const rowStart = (b.anchorY + dy) * SIM_MAP_SIZE + b.anchorX;
+    for (let dx = 0; dx < b.width; dx++) {
+      const code = u8At(state.densityGrid, rowStart + dx);
+      if (code < minCode) minCode = code;
+      if (minCode === 0) return 'low';
+    }
+  }
+  return decodeDensityTier(minCode);
+}
+
 function evaluateSingleBuildingDecision(
   state: CitySimState,
   b: SyncBuilding,
   shared: EvalRunShared,
 ): { nextStars: number; nextDensity: DensityTier } {
   const anchorIdx = b.anchorY * SIM_MAP_SIZE + b.anchorX;
-  const zoneDensityCap =
-    b.type === 'agricultural' ? 'low' : decodeDensityTier(u8At(state.densityGrid, anchorIdx));
+  const zoneDensityCap = resolveBuildingZoneDensityCap(state, b);
   const slot = lookupBuildingDenseSlot(shared.index, b.id);
   const rt =
     slot >= 0

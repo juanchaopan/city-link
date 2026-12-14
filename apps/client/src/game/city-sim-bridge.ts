@@ -56,9 +56,13 @@ import {
 import type { Climate, TerrainData } from '@city-link/terrain/codec';
 import {
   buildDetailedBuildingItems,
+  buildEmployerWorkersByEduMap,
   buildSyncSummaryReportFromState,
   countCityTotalPopulation,
+  hasActiveVocationalCollege,
   installDemoStarterUtilities,
+  projectBuildingsForSync,
+  projectEmployedJobsByStars,
   type ReadonlyBuildingRenderItem,
 } from './city-sim-helpers';
 import { computeGameClock, type GameClockSnapshot } from './game-clock';
@@ -243,6 +247,7 @@ export interface CitySimSession {
   getTaxRates(): Readonly<TaxRateByClass>;
   setTaxRate(cls: keyof TaxRateByClass, tier: PolicyTier): void;
   buildSyncSummaryReport(): SyncSummaryReport;
+  projectBuildingsForSync(buildings: readonly SyncBuilding[]): SyncBuilding[];
   registerRealtimeStep(name: string, run: SimStepHandler): void;
   registerHourlyStep(name: string, run: SimStepHandler): void;
   registerDailyStep(hourSlot: number, name: string, run: SimStepHandler): void;
@@ -741,59 +746,6 @@ function pruneFlashList(list: ActiveFlashEntry[], simNowMs: number): boolean {
   return removed;
 }
 
-function buildEmployerWorkersByEduMap(
-  state: CitySimState,
-): Map<number, [number, number, number, number]> {
-  const map = new Map<number, [number, number, number, number]>();
-  for (const row of state.jobAssignments) {
-    if (row.count <= 0) continue;
-    let tuple = map.get(row.employerId);
-    if (!tuple) {
-      tuple = [0, 0, 0, 0];
-      map.set(row.employerId, tuple);
-    }
-    const e = row.edu & 3;
-    tuple[e] = (tuple[e] ?? 0) + row.count;
-  }
-  return map;
-}
-
-function fillEmployedJobsForEdu(
-  workersCount: number,
-  edu: number,
-  rem: [number, number, number, number],
-  out: [number, number, number, number],
-): number {
-  let w = workersCount;
-  for (let star = edu; star >= 0 && w > 0; star -= 1) {
-    const avail = rem[star] ?? 0;
-    const take = w < avail ? w : avail;
-    out[star] = (out[star] ?? 0) + take;
-    rem[star] = avail - take;
-    w -= take;
-  }
-  return w;
-}
-
-function projectEmployedJobsByStars(
-  b: SyncBuilding,
-  workersByEdu: ReadonlyMap<number, readonly [number, number, number, number]>,
-): [number, number, number, number] {
-  if (b.type === 'residential' || b.status === 'constructing') return [0, 0, 0, 0];
-  const workers = workersByEdu.get(b.id);
-  if (!workers) return [0, 0, 0, 0];
-  const rem: [number, number, number, number] = [...b.jobsByStars];
-  const out: [number, number, number, number] = [0, 0, 0, 0];
-  let overflow = 0;
-  for (let edu = 3; edu >= 0; edu -= 1) {
-    overflow += fillEmployedJobsForEdu(workers[edu] ?? 0, edu, rem, out);
-  }
-  if (overflow > 0) {
-    fillEmployedJobsForEdu(overflow, 3, rem, out);
-  }
-  return out;
-}
-
 function captureTrackedBuildingMeta(
   rt: SessionRuntime,
   b: SyncBuilding,
@@ -819,8 +771,9 @@ function captureTrackedBuildingMeta(
 function syncKnownBuildings(rt: SessionRuntime): void {
   rt.knownBuildings.clear();
   const workersByEdu = buildEmployerWorkersByEduMap(rt.state);
+  const hasVocational = hasActiveVocationalCollege(rt.state);
   for (const b of rt.state.buildings.values()) {
-    const employedJobs = projectEmployedJobsByStars(b, workersByEdu);
+    const employedJobs = projectEmployedJobsByStars(b, workersByEdu, hasVocational);
     rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b, employedJobs));
   }
 }
@@ -864,6 +817,7 @@ interface TickSyncBuffers {
   readonly buildingsUpsertIds: Set<number>;
   readonly buildingsRemoveIds: Set<number>;
   workersByEdu: Map<number, [number, number, number, number]> | null;
+  hasVocational: boolean | null;
 }
 
 function createTickSyncBuffers(): TickSyncBuffers {
@@ -879,6 +833,7 @@ function createTickSyncBuffers(): TickSyncBuffers {
     buildingsUpsertIds: new Set<number>(),
     buildingsRemoveIds: new Set<number>(),
     workersByEdu: null,
+    hasVocational: null,
   };
 }
 
@@ -890,6 +845,11 @@ function getBufWorkersByEdu(
   return buf.workersByEdu;
 }
 
+function getBufHasVocational(state: CitySimState, buf: TickSyncBuffers): boolean {
+  buf.hasVocational ??= hasActiveVocationalCollege(state);
+  return buf.hasVocational;
+}
+
 function pushUniqueBuildingUpsert(
   state: CitySimState,
   buf: TickSyncBuffers,
@@ -898,7 +858,11 @@ function pushUniqueBuildingUpsert(
 ): [number, number, number, number] {
   const jobs: [number, number, number, number] = employedJobs
     ? [employedJobs[0], employedJobs[1], employedJobs[2], employedJobs[3]]
-    : projectEmployedJobsByStars(b, getBufWorkersByEdu(state, buf));
+    : projectEmployedJobsByStars(
+        b,
+        getBufWorkersByEdu(state, buf),
+        getBufHasVocational(state, buf),
+      );
   if (buf.buildingsUpsertIds.has(b.id)) return jobs;
   buf.buildingsUpsertIds.add(b.id);
   buf.buildingsUpsert.push({
@@ -1004,7 +968,11 @@ function handleCompletedEvent(
   collectCompletionSync(rt.state, objectId, out.buf);
   const completedBld = rt.state.buildings.get(objectId);
   if (completedBld) {
-    const jobs = projectEmployedJobsByStars(completedBld, getBufWorkersByEdu(rt.state, out.buf));
+    const jobs = projectEmployedJobsByStars(
+      completedBld,
+      getBufWorkersByEdu(rt.state, out.buf),
+      getBufHasVocational(rt.state, out.buf),
+    );
     rt.knownBuildings.set(objectId, captureTrackedBuildingMeta(rt, completedBld, jobs));
   }
   if (tiles.length === 0) return;
@@ -1134,7 +1102,11 @@ function diffSingleHourlyBuilding(
     buf: TickSyncBuffers;
   },
 ): boolean {
-  const employedJobs = projectEmployedJobsByStars(b, getBufWorkersByEdu(rt.state, out.buf));
+  const employedJobs = projectEmployedJobsByStars(
+    b,
+    getBufWorkersByEdu(rt.state, out.buf),
+    getBufHasVocational(rt.state, out.buf),
+  );
   const prev = rt.knownBuildings.get(b.id);
   if (!prev) {
     out.dirtyTiles.push(...collectTilesForRect(b));
@@ -1551,6 +1523,8 @@ function createSessionExtraMethods(rt: SessionRuntime) {
       emitSnapshot(rt, rt.lastSimNowMs ?? 0);
     },
     buildSyncSummaryReport: () => buildSyncSummaryReportFromState(rt.state),
+    projectBuildingsForSync: (buildings: readonly SyncBuilding[]) =>
+      projectBuildingsForSync(rt.state, buildings),
     registerRealtimeStep: (name: string, run: SimStepHandler) => {
       rt.scheduler.registerRealtimeStep(name, run);
     },

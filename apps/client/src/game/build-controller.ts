@@ -402,9 +402,24 @@ export function simSyncDeltaToBatchInput(
   return anySimSyncDeltaToBatchInput(delta, options);
 }
 
+function projectSyncBatchBuildings(
+  rt: BuildRuntime,
+  batch: BuildSyncBatchInput,
+): BuildSyncBatchInput {
+  const upserts = batch.changes?.buildingsUpsert;
+  if (!upserts || upserts.length === 0) return batch;
+  return {
+    ...batch,
+    changes: {
+      ...batch.changes,
+      buildingsUpsert: rt.session.projectBuildingsForSync(upserts),
+    },
+  };
+}
+
 function dispatchSyncBatch(rt: BuildRuntime, batch: BuildSyncBatchInput): void {
   if (rt.syncController) {
-    rt.syncController.enqueueLocalChanges(batch);
+    rt.syncController.enqueueLocalChanges(projectSyncBatchBuildings(rt, batch));
     rt.syncController.saveManager?.markDirty();
   }
   rt.saveManager?.markDirty();

@@ -507,7 +507,11 @@ describe('building-growth', () => {
     for (const id of [48, 72]) {
       const b = mustBuilding(state, id);
       const idx = tileIndexOf(b.anchorX, b.anchorY);
-      state.densityGrid[idx] = 1; // medium
+      for (let dy = 0; dy < b.depth; dy++) {
+        for (let dx = 0; dx < b.width; dx++) {
+          state.densityGrid[tileIndexOf(b.anchorX + dx, b.anchorY + dy)] = 1; // medium
+        }
+      }
       state.waterMask[idx] = 1;
       state.powerMask[idx] = 1;
       ensureBuildingRuntime(state, b, 0);
