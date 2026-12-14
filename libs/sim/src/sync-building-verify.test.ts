@@ -22,7 +22,7 @@ import {
 import type { SimTerrainView } from './terrain-view';
 import { createEmptyVerifiedState } from './verified-codec';
 import type { VerifiedCityState } from './verified-codec';
-import { computeVerifiedSupply } from './verified-supply';
+import { computeBuildingDailySupply, computeVerifiedSupply } from './verified-supply';
 
 const BASE_TIME = 1_700_000_000_000;
 const SERVER_NOW = BASE_TIME + 2 * 60_000;
@@ -894,5 +894,29 @@ describe('computeVerifiedSupply', () => {
     );
     expect(idle).toEqual({ 'agriculture:3': 48 });
     expect(computeVerifiedSupply({ buildings: [], objects: [] }, BALANCE_CONFIG_V1)).toEqual({});
+  });
+
+  it('computeBuildingDailySupply 统一计算农田、商场、工业与办公单栋日产量', () => {
+    const house = makeHouse(1, [10, 0, 0, 0]);
+    const mall = makeCompany(2, 'retail', 'commercial', 2, [6, 6, 0, 0]);
+    const factory = makeCompany(3, 'consumerGood', 'industrial', 2, [0, 8, 0, 0]);
+    const farm = makeBuilding({
+      id: 4,
+      type: 'agricultural',
+      category: 'grain',
+      width: 2,
+      depth: 2,
+      stars: 1,
+      jobsByStars: [1, 0, 0, 0],
+    });
+    expect(computeBuildingDailySupply(house, 10, false, BALANCE_CONFIG_V1)).toBe(0);
+    expect(computeBuildingDailySupply(mall, 12, false, BALANCE_CONFIG_V1)).toBe(
+      4 *
+        BALANCE_CONFIG_V1.growth.densityMultipliers.low *
+        BALANCE_CONFIG_V1.growth.lowDensityBasePerTile.mallServiceCapacityPerDay,
+    );
+    expect(computeBuildingDailySupply(factory, 5, false, BALANCE_CONFIG_V1)).toBe(7);
+    expect(computeBuildingDailySupply(farm, 1, false, BALANCE_CONFIG_V1)).toBe(48);
+    expect(computeBuildingDailySupply(farm, 1, true, BALANCE_CONFIG_V1)).toBe(64);
   });
 });

@@ -81,12 +81,6 @@ export interface RoadMultiSourceResult {
   readonly segmentSources: Map<number, RoadMultiSourceSeed[]>;
 }
 
-/** 单个雇主在 4 个星级档位（1★..4★）上的空岗统计与总在岗人数。 */
-export interface EmployerJobStats {
-  readonly openByStar: [number, number, number, number];
-  readonly totalAssigned: number;
-}
-
 interface VacatingBaseline {
   readonly statusSince: number;
   readonly residentsByEdu: [number, number, number, number];
@@ -627,11 +621,6 @@ export function atZero(arr: readonly number[], idx: number): number {
   return arr[idx] ?? 0;
 }
 
-/** 安全读取带哨兵值的普通整数数组下标，缺省返回 -1。 */
-export function atNeg1(arr: readonly number[], idx: number): number {
-  return arr[idx] ?? -1;
-}
-
 /** 对 4 元组指定下标安全累加增量。 */
 export function addTuple4At(
   tuple: [number, number, number, number],
@@ -795,6 +784,24 @@ export function computeNewResidentEducationBps(
   dist[2] += addMid;
   dist[3] += actual - addMid;
   return dist;
+}
+
+/** 按城市等级下标（0..9）与建筑大类查询允许的最高星级上限。 */
+export function getBuildingTypeStarCapForLevel(
+  type: BuildingType,
+  levelIdx: number,
+  hasAgriTechPark: boolean,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  const idx = clampInt(levelIdx, 0, 9);
+  if (type === 'industrial') return config.experience.indStarCaps[idx] ?? 1;
+  if (type === 'agricultural') {
+    const caps = hasAgriTechPark
+      ? config.experience.agrStarCapsWithTechPark
+      : config.experience.agrStarCaps;
+    return caps[idx] ?? 1;
+  }
+  return config.experience.resComStarCaps[idx] ?? 1;
 }
 
 /** 计算单栋住宅最大可住人口上限。 */
@@ -1029,29 +1036,6 @@ export function mergeAndSortJobAssignments(rows: readonly JobAssignmentRow[]): J
   );
 }
 
-function allocateWorkersToJobSlots(
-  b: SyncBuilding,
-  assignedByEdu: readonly [number, number, number, number],
-  hasVocational: boolean,
-): [number, number, number, number] {
-  const open: [number, number, number, number] = [...b.jobsByStars];
-  const isInd = b.type === 'industrial';
-  for (let edu = 3; edu >= 0; edu--) {
-    let rem = assignedByEdu[edu] ?? 0;
-    if (rem <= 0) continue;
-    const tiers = getEligibleJobTiersForEdu(edu, isInd && hasVocational);
-    for (const s of tiers) {
-      if (rem <= 0) break;
-      const avail = open[s] ?? 0;
-      if (avail <= 0) continue;
-      const take = Math.min(rem, avail);
-      open[s] = avail - take;
-      rem -= take;
-    }
-  }
-  return open;
-}
-
 /** 查询给定学历档位（0..3）可胜任的岗位星级索引（0..3）优先级序列。 */
 export function getEligibleJobTiersForEdu(
   edu: number,
@@ -1063,35 +1047,8 @@ export function getEligibleJobTiersForEdu(
   return allowVocationalStar3 ? [2, 0] : [0];
 }
 
-/** 汇总所有非住宅雇主建筑的各星级剩余空岗与总在岗人数。 */
-export function computeEmployerJobStatsMap(
-  state: CitySimState,
-  hasVocational: boolean,
-): Map<number, EmployerJobStats> {
-  const assignedByEmp = new Map<number, [number, number, number, number]>();
-  for (const row of state.jobAssignments) {
-    if (row.count <= 0) continue;
-    let tuple = assignedByEmp.get(row.employerId);
-    if (!tuple) {
-      tuple = [0, 0, 0, 0];
-      assignedByEmp.set(row.employerId, tuple);
-    }
-    const eduIdx = clampInt(row.edu, 0, 3);
-    tuple[eduIdx] = (tuple[eduIdx] ?? 0) + row.count;
-  }
-
-  const result = new Map<number, EmployerJobStats>();
-  for (const b of state.buildings.values()) {
-    if (b.type === 'residential') continue;
-    const byEdu = assignedByEmp.get(b.id) ?? [0, 0, 0, 0];
-    const totalAssigned = byEdu[0] + byEdu[1] + byEdu[2] + byEdu[3];
-    const openByStar = allocateWorkersToJobSlots(b, byEdu, hasVocational);
-    result.set(b.id, { openByStar, totalAssigned });
-  }
-  return result;
-}
-
-function isOperationalNormalRoadSlot(state: CitySimState, slot: number): boolean {
+/** 判断道路槽位是否为在用且非高架、非高速的普通路面段。 */
+export function isOperationalNormalRoadSlot(state: CitySimState, slot: number): boolean {
   const status = state.roads.status[slot] ?? 0;
   const isOp =
     status === OBJECT_STATUS_CODE.ACTIVE ||

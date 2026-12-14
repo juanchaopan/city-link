@@ -4,27 +4,44 @@
  */
 
 import type { SyncBuilding } from '@city-link/protocol';
-import { formatExportSupplyKey, getBuildingCategorySpec } from './building-catalog';
+import { formatExportSupplyKey, getBuildingCategorySpec, isMallCategory } from './building-catalog';
 import type { MarketCommodityKey } from './building-catalog';
-import { BPS_SCALE } from './config/balance-v1';
+import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig, SupplyPerWorkerDayBpsConfig } from './config/types';
-import { mulDivFloor } from './fixed-math';
+import { clampInt, mulDivFloor } from './fixed-math';
 import { hasActiveAgriTechPark, isObjectOperational } from './sync-costs';
 import type { VerifiedCityState } from './verified-codec';
 
 const MAX_AGRICULTURE_STAR = 3;
 
-function agricultureDaily(b: SyncBuilding, techMultBps: number, config: BalanceConfig): number {
-  const outputPerTile = config.growth.lowDensityBasePerTile.agricultureOutputPerDay;
-  return mulDivFloor(b.width * b.depth * outputPerTile, techMultBps, BPS_SCALE);
-}
-
-/** 全部岗位都有人在岗时的每日产量（每人每日产量系数按楼的星级取，逐楼向下取整）。 */
-function workerDaily(b: SyncBuilding, category: string, config: BalanceConfig): number {
+/**
+ * 计算单栋建筑的每日产量（农田/工业/办公）或每日服务容量（商场）；住宅返回 0。
+ *
+ * - 农田：占地格数 × 每格日产量（有活跃农业科技园乘提升系数）；
+ * - 商场：占地格数 × 密度系数 × 低密度每格日服务容量；
+ * - 工业与办公：`workers`（在岗人数或满编岗位上限）× 对应类别与星级的每人每日产量系数（bps）。
+ */
+export function computeBuildingDailySupply(
+  building: Pick<SyncBuilding, 'type' | 'category' | 'width' | 'depth' | 'density' | 'stars'>,
+  workers: number,
+  hasAgriTechPark: boolean,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  if (building.type === 'residential') return 0;
+  const area = building.width * building.depth;
+  if (building.type === 'agricultural') {
+    const base = config.growth.lowDensityBasePerTile;
+    const techMultBps = hasAgriTechPark ? base.agricultureTechParkOutputMultiplierBps : BPS_SCALE;
+    return mulDivFloor(area * base.agricultureOutputPerDay, techMultBps, BPS_SCALE);
+  }
+  if (isMallCategory(building.category)) {
+    const mult = config.growth.densityMultipliers[building.density];
+    return area * mult * config.growth.lowDensityBasePerTile.mallServiceCapacityPerDay;
+  }
   const rates = config.demand.supplyPerWorkerDayBps;
-  if (!Object.hasOwn(rates, category)) return 0;
-  const rateBps = rates[category as keyof SupplyPerWorkerDayBpsConfig][b.stars - 1] ?? 0;
-  const workers = b.jobsByStars[0] + b.jobsByStars[1] + b.jobsByStars[2] + b.jobsByStars[3];
+  if (!Object.hasOwn(rates, building.category)) return 0;
+  const starIdx = clampInt(building.stars - 1, 0, 3);
+  const rateBps = rates[building.category as keyof SupplyPerWorkerDayBpsConfig][starIdx] ?? 0;
   return mulDivFloor(workers, rateBps, BPS_SCALE);
 }
 
@@ -43,17 +60,13 @@ export function computeVerifiedSupply(
   state: Pick<VerifiedCityState, 'buildings' | 'objects'>,
   config: BalanceConfig,
 ): Record<string, number> {
-  const techMultBps = hasActiveAgriTechPark(state.objects)
-    ? config.growth.lowDensityBasePerTile.agricultureTechParkOutputMultiplierBps
-    : BPS_SCALE;
+  const hasTechPark = hasActiveAgriTechPark(state.objects);
   const supply = new Map<string, number>();
   for (const b of state.buildings) {
     const spec = getBuildingCategorySpec(b.category);
     if (!spec?.marketKey || !isObjectOperational(b.status)) continue;
-    const daily =
-      spec.marketKey === 'agriculture'
-        ? agricultureDaily(b, techMultBps, config)
-        : workerDaily(b, spec.id, config);
+    const workers = b.jobsByStars[0] + b.jobsByStars[1] + b.jobsByStars[2] + b.jobsByStars[3];
+    const daily = computeBuildingDailySupply(b, workers, hasTechPark, config);
     if (daily <= 0) continue;
     const key = formatExportSupplyKey(spec.marketKey, supplyStarFor(spec.marketKey, b.stars));
     supply.set(key, (supply.get(key) ?? 0) + daily);

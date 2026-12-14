@@ -1120,14 +1120,6 @@ export function getSatisfactionTier(
   return 4;
 }
 
-function rdI32Local(arr: Int32Array, idx: number): number {
-  return arr[idx] ?? 0;
-}
-
-function clampLocal(v: number, min: number, max: number): number {
-  return v < min ? min : v > max ? max : v;
-}
-
 interface RewardSatFlags {
   readonly baseCitywide: number;
   readonly zooBonus: number;
@@ -1219,12 +1211,12 @@ function buildSatLoopParams(
 }
 
 function computeEmpSatDeltaFast(p: SatLoopParams, slot: number, totalPop: number): number {
-  const emp = rdI32Local(p.employed, slot);
+  const emp = i32At(p.employed, slot);
   const unemp = totalPop > emp ? totalPop - emp : 0;
   let delta = unemp > 0 ? -Math.trunc((unemp * p.unempPenAbs) / totalPop) : 0;
-  const u2 = rdI32Local(p.underemp2, slot);
+  const u2 = i32At(p.underemp2, slot);
   if (u2 > 0) delta -= Math.trunc((u2 * p.u2PenAbs) / totalPop);
-  const ec = rdI32Local(p.excessCommute, slot);
+  const ec = i32At(p.excessCommute, slot);
   if (ec > 0 && emp > 0) {
     const pen = Math.trunc((Math.trunc(ec / emp) * p.commPenPer10Abs) / 10);
     delta -= pen < p.commMaxPenAbs ? pen : p.commMaxPenAbs;
@@ -1261,7 +1253,7 @@ function computeResidentialTargetSatFast(
       p.maxRewardBonus,
     );
   }
-  return clampLocal(target, p.minScore, p.maxScore);
+  return clampInt(target, p.minScore, p.maxScore);
 }
 
 function stepSingleHouseSatisfaction(
@@ -1277,7 +1269,7 @@ function stepSingleHouseSatisfaction(
     delta >= 0
       ? Math.trunc((delta * p.moveRatioBps) / BPS_SCALE)
       : -Math.trunc((-delta * p.moveRatioBps) / BPS_SCALE);
-  rt.satisfaction = clampLocal(rt.satisfaction + step, p.minScore, p.maxScore);
+  rt.satisfaction = clampInt(rt.satisfaction + step, p.minScore, p.maxScore);
   return rt.satisfaction;
 }
 
@@ -1301,7 +1293,7 @@ export function recomputeResidentialSatisfactionSlice(
   const runtimes = index.runtimes;
 
   for (let i = start; i < end; i++) {
-    const slot = rdI32Local(resSlots, i);
+    const slot = i32At(resSlots, i);
     const b = all[slot];
     if (!b) continue;
     const rt = runtimes[slot] ?? getOrInitDenseRuntime(state, index, slot);
@@ -1330,7 +1322,7 @@ export function recomputeResidentialSatisfaction(
   const resSlots = index.residentialSlots;
 
   for (let i = 0; i < resSlots.length; i++) {
-    const slot = rdI32Local(resSlots, i);
+    const slot = i32At(resSlots, i);
     const b = all[slot];
     if (!b) continue;
     const rt = runtimes[slot] ?? getOrInitDenseRuntime(state, index, slot);

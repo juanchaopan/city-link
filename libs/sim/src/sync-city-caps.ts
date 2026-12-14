@@ -93,8 +93,7 @@ export function capCityEducation(
 
   const excessUniversity = edu[3] - universityLimit;
   if (excessUniversity > 0) demoteResidents(next, 3, excessUniversity);
-  const afterUniversity = sumResidentsByEdu(next);
-  const excessMiddleUp = afterUniversity[2] + afterUniversity[3] - middleUpLimit;
+  const excessMiddleUp = edu[2] + edu[3] - middleUpLimit;
   if (excessMiddleUp > 0) demoteResidents(next, 2, excessMiddleUp);
   if (excessUniversity > 0 || excessMiddleUp > 0) clips.add('CITY_EDUCATION_CAPPED');
   return next;

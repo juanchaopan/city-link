@@ -24,6 +24,7 @@ import {
   DEFAULT_FRAME_BUDGET_MS,
   diagnoseEmptyZoneTile as diagnoseEmptyZoneTileSim,
   type EmptyZoneTileDiagnosis,
+  getCityAverageSatisfaction,
   getRoadSegment,
   getRoadSegmentTiles,
   INTERSECTION_KIND_CODE,
@@ -32,6 +33,7 @@ import {
   rebuildRoadGridAndGraph,
   registerHourlySimPipeline,
   restoreCitySimState,
+  type SatisfactionTier,
   SIM_MAP_SIZE,
   SimScheduler,
   type SimSchedulerEvent,
@@ -156,6 +158,7 @@ export interface ReadonlyRoadRenderSnapshot {
   readonly demandBars: readonly [number, number, number, number];
   readonly populationSummary: CityPopulationSummary;
   readonly populationDelta1h: number;
+  readonly averageSatisfactionTier: SatisfactionTier;
   readonly taxByClass: Readonly<TaxRateByClass>;
 }
 
@@ -252,6 +255,7 @@ interface CachedStaticRenderLists {
   readonly facilitiesBase: readonly ReadonlyFacilityRenderItem[];
   readonly buildings: readonly ReadonlyBuildingRenderItem[];
   readonly populationSummary: CityPopulationSummary;
+  readonly averageSatisfactionTier: SatisfactionTier;
 }
 
 interface SessionRuntime {
@@ -551,6 +555,7 @@ function getCachedStaticLists(rt: SessionRuntime): CachedStaticRenderLists {
     rt.config,
     rt.lastHourlyPopulation,
   );
+  const avgSat = getCityAverageSatisfaction(rt.state, rt.config);
   const built: CachedStaticRenderLists = {
     version: rt.version,
     roadsBase: buildRoadItemsBase(rt.state),
@@ -561,6 +566,7 @@ function getCachedStaticLists(rt: SessionRuntime): CachedStaticRenderLists {
       ...summary,
       populationDelta1h: rt.populationDelta1h,
     },
+    averageSatisfactionTier: avgSat.tier,
   };
   rt.cachedStatic = built;
   return built;
@@ -645,6 +651,7 @@ function buildRenderSnapshot(rt: SessionRuntime, simNowMs: number): ReadonlyRoad
     demandBars: [db[0], db[1], db[2], db[3]],
     populationSummary: staticLists.populationSummary,
     populationDelta1h: rt.populationDelta1h,
+    averageSatisfactionTier: staticLists.averageSatisfactionTier,
     taxByClass: { ...rt.state.taxByClass },
   };
 

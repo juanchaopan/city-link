@@ -337,10 +337,12 @@ export type {
 } from './city-utilities-env';
 export {
   computeLocalMarket,
+  detectCityChannels,
   getBuildingMissingChannel,
   MARKET_COMMODITY_KEYS,
 } from './local-market';
 export type {
+  CityChannelAvailability,
   ExternalTierSaleRates,
   ExternalVisitorsInput,
   LocalMarketExternalInput,
@@ -436,7 +438,7 @@ export {
   MAX_INCOMING_ZONE_PATCH_TILES,
 } from './sync-costs';
 export type { AppliedZoneChanges, BudgetByService, PolicyTier } from './sync-costs';
-export { computeVerifiedSupply } from './verified-supply';
+export { computeBuildingDailySupply, computeVerifiedSupply } from './verified-supply';
 export {
   buildBaselineChangesFromSave,
   calculateOfflineClaim,

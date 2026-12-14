@@ -232,11 +232,11 @@ export function drawSatisfactionFaceGlyph(
   const k = r / 14;
   g.circle(cx, cy, r)
     .fill(meta.color)
-    .stroke({ color: color.brown, width: Math.max(1.2, 1.5 * k) });
+    .stroke({ color: color.brown, width: Math.max(1.2, 1.6 * k) });
   g.circle(cx - 4 * k, cy - 2.5 * k, 1.5 * k).fill(color.brown);
   g.circle(cx + 4 * k, cy - 2.5 * k, 1.5 * k).fill(color.brown);
 
-  const sw = Math.max(1.3, 1.7 * k);
+  const sw = Math.max(1.3, 1.8 * k);
   if (tier === 'great' || tier === 'good') {
     const smileR = (tier === 'great' ? 5 : 4) * k;
     g.moveTo(cx - smileR, cy + 2 * k)

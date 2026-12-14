@@ -1,6 +1,5 @@
 import {
   type CityPopulationSummary,
-  getSatisfactionTier,
   type MissingChannelKind,
   mulDivFloor,
   SIM_MAP_SIZE,
@@ -175,36 +174,6 @@ interface BuildHostRuntime {
 
 function resolveSimNowMs(rt: BuildHostRuntime): number {
   return rt.cityState.clockNowMs ?? rt.nowFn() + rt.cityState.serverTimeOffsetMs;
-}
-
-function computeCitySatisfactionTier(
-  simSnap: ReadonlyRoadRenderSnapshot,
-  config: ReturnType<CitySimSession['getConfig']>,
-): SatisfactionTier {
-  let weightedSum = 0;
-  let weightTotal = 0;
-  let fallbackSum = 0;
-  let fallbackCount = 0;
-  for (const b of simSnap.buildings) {
-    if (b.type !== 'residential' || b.status === 'demolishing') continue;
-    fallbackSum += b.satisfaction;
-    fallbackCount += 1;
-    if (b.totalResidents > 0) {
-      weightedSum += b.satisfaction * b.totalResidents;
-      weightTotal += b.totalResidents;
-    }
-  }
-  if (weightTotal > 0) {
-    return simSatisfactionTierToUi(
-      getSatisfactionTier(Math.round(weightedSum / weightTotal), config),
-    );
-  }
-  if (fallbackCount > 0) {
-    return simSatisfactionTierToUi(
-      getSatisfactionTier(Math.round(fallbackSum / fallbackCount), config),
-    );
-  }
-  return 'normal';
 }
 
 function hasNonEmptySimSnapshot(snap: ReadonlyRoadRenderSnapshot): boolean {
@@ -524,7 +493,7 @@ function collectSimHudDelta(
   rt.lastKnownSimMoney = simSnap.money;
 
   const nextPop = simSnap.populationSummary.totalPopulation;
-  const nextSat = computeCitySatisfactionTier(simSnap, rt.simSession.getConfig());
+  const nextSat = simSatisfactionTierToUi(simSnap.averageSatisfactionTier);
   const needsInitialLiveSync =
     !rt.frozenSim &&
     !rt.initialLivePopSynced &&
@@ -1101,7 +1070,7 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
     inStepFrame: false,
     lastKnownSimMoney: initialSimSnap.money,
     lastKnownSimPopulation: initialSimSnap.populationSummary.totalPopulation,
-    lastKnownSimSatisfaction: computeCitySatisfactionTier(initialSimSnap, simSession.getConfig()),
+    lastKnownSimSatisfaction: simSatisfactionTierToUi(initialSimSnap.averageSatisfactionTier),
     initialLivePopSynced: false,
     lastUndoVisibleKey: '',
   };

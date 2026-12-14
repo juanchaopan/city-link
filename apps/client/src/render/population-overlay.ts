@@ -5,9 +5,9 @@ import type {
   ReadonlyBuildingRenderItem,
   ReadonlyRoadRenderSnapshot,
 } from '../game/city-sim-bridge';
-import { computeBuildingFootprintQuad } from './building-draw';
+import { chunkIndexOfBuilding, computeBuildingFootprintQuad } from './building-draw';
 import type { ChunkCoord } from './chunk-atlas';
-import { CHUNK_TILES, CHUNKS_PER_AXIS, TOTAL_CHUNKS } from './map-camera';
+import { TOTAL_CHUNKS } from './map-camera';
 import { adjustBrightness } from './terrain-raster';
 
 /** F4 人口和岗位视图五分项与关闭态。 */
@@ -265,12 +265,6 @@ function drawMallModeBuilding(
   return false;
 }
 
-function chunkIndexOfBuilding(b: ReadonlyBuildingRenderItem): number {
-  const cx = Math.max(0, Math.min(CHUNKS_PER_AXIS - 1, Math.floor(b.anchorX / CHUNK_TILES)));
-  const cy = Math.max(0, Math.min(CHUNKS_PER_AXIS - 1, Math.floor(b.anchorY / CHUNK_TILES)));
-  return cy * CHUNKS_PER_AXIS + cx;
-}
-
 /**
  * F4 人口和岗位视图覆盖层（支持 `off | population | jobs | education | unemployed | mall`）。
  *
@@ -281,6 +275,7 @@ export class PopulationOverlay {
   private readonly terrain: TerrainData;
   private readonly graphics = new Graphics();
   private readonly visibilityMask = new Uint8Array(TOTAL_CHUNKS);
+  private readonly nextVisibilityMask = new Uint8Array(TOTAL_CHUNKS);
   private mode: PopulationViewMode = 'off';
   private snapshot: ReadonlyRoadRenderSnapshot | null = null;
   private hasVisibleChunks = false;
@@ -331,15 +326,24 @@ export class PopulationOverlay {
     }
   }
 
-  /** 更新可见分块集合并重绘视野内覆盖层。 */
+  /** 更新可见分块集合；仅在分块掩码有增减或首次初始化时重绘视野内覆盖层。 */
   update(visibleChunks: readonly ChunkCoord[]): void {
     if (this.destroyed) return;
-    this.visibilityMask.fill(0);
+    const isFirstInit = !this.hasVisibleChunks;
+    this.nextVisibilityMask.fill(0);
     for (const chunk of visibleChunks) {
-      this.visibilityMask[chunk.index] = 1;
+      this.nextVisibilityMask[chunk.index] = 1;
+    }
+    let changed = isFirstInit;
+    for (let i = 0; i < TOTAL_CHUNKS; i += 1) {
+      const nextVal = this.nextVisibilityMask[i] ?? 0;
+      if (this.visibilityMask[i] !== nextVal) {
+        this.visibilityMask[i] = nextVal;
+        changed = true;
+      }
     }
     this.hasVisibleChunks = true;
-    if (this.mode === 'off') return;
+    if (!changed || this.mode === 'off') return;
     this.dirty = true;
     this.redrawIfNeeded();
   }

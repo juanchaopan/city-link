@@ -10,7 +10,7 @@ import type {
   ReadonlyBuildingRenderItem,
   ReadonlyRoadRenderSnapshot,
 } from '../game/city-sim-bridge';
-import { ELEV_STEP, MAP_SIZE, TILE_H, TILE_W } from './map-camera';
+import { CHUNK_TILES, CHUNKS_PER_AXIS, ELEV_STEP, MAP_SIZE, TILE_H, TILE_W } from './map-camera';
 import { drawDashedIsoDiamond, drawProgressRing, traceIsoDiamond } from './road-draw-built';
 import { sampleTileHeightInfo, tileCenterToWorld } from './road-projection';
 import { adjustBrightness, blendRgb } from './terrain-raster';
@@ -67,6 +67,15 @@ const OVERLAY_COLORS = {
   scaffoldBase: 0xd9c698,
   smokeGray: 0x7a828c,
 } as const;
+
+/** 计算楼宇锚点所属的 16×16 渲染分块一维索引。 */
+export function chunkIndexOfBuilding(
+  b: Pick<ReadonlyBuildingRenderItem, 'anchorX' | 'anchorY'>,
+): number {
+  const cx = Math.max(0, Math.min(CHUNKS_PER_AXIS - 1, Math.floor(b.anchorX / CHUNK_TILES)));
+  const cy = Math.max(0, Math.min(CHUNKS_PER_AXIS - 1, Math.floor(b.anchorY / CHUNK_TILES)));
+  return cy * CHUNKS_PER_AXIS + cx;
+}
 
 /** 计算矩形建筑占地在 2.5D 世界坐标下的四个角点（可选向中心内缩 `insetRatio`）。 */
 export function computeBuildingFootprintQuad(

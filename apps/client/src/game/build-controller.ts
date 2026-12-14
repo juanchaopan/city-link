@@ -76,10 +76,7 @@ import {
   anySimSyncDeltaToBatchInput,
   type BuildSyncBatchInput,
   collectContiguousEmptyZoneTiles,
-  collectZoneBrushDirtyTiles,
-  collectZoneDemolishDirtyTiles,
-  collectZoneDemolishUndoDirtyTiles,
-  collectZoneUndoDirtyTiles,
+  collectZoneAndBuildingDirtyTiles,
   mapZoneFailureToActionFailure,
   mergeDemolishSyncBatchInput,
   wrapZoneDemolishAsDemolishPreview,
@@ -987,7 +984,11 @@ function executeConfirmZoneBrush(rt: BuildRuntime, nowMs: number): BuildConfirmR
     notifyBuildChange(rt, nowMs);
     return mapZoneFailureToActionFailure(result);
   }
-  const dirtyTiles = collectZoneBrushDirtyTiles(state, result.preview);
+  const dirtyTiles = collectZoneAndBuildingDirtyTiles(
+    state,
+    result.preview.tileIndices,
+    result.preview.expropriatedBuildingIds,
+  );
   rt.activeUndo = { kind: 'zone', handle: result.undoHandle };
   clearDraftState(rt);
   finalizeMutation(rt, dirtyTiles, nowMs, { zoneChanged: true });
@@ -1044,7 +1045,11 @@ function executePureZoneDemolish(
   const input = buildZoneDemolishInputFromDraft(rt);
   if (!input) return { ok: false, errorCode: 'INVALID_PLAN' };
   const state = rt.session.getState();
-  const dirtyTiles = collectZoneDemolishDirtyTiles(state, zonePreview);
+  const dirtyTiles = collectZoneAndBuildingDirtyTiles(
+    state,
+    zonePreview.zoneTiles,
+    zonePreview.buildingIds,
+  );
   const result = applyZoneOrBuildingDemolish(state, input, nowMs, rt.session.getConfig());
   if (!result.ok) return mapZoneFailureToActionFailure(result);
   rt.activeUndo = { kind: 'zone_demolish', handle: result.undoHandle };
@@ -1076,7 +1081,7 @@ function executeMixedDemolish(
   const roadOnlyPreview: DemolishPreview = { ...preview, buildingIds: [] };
   const dirtyTiles = [
     ...collectDemolishDirtyTiles(state, roadOnlyPreview),
-    ...collectZoneDemolishDirtyTiles(state, zonePreview),
+    ...collectZoneAndBuildingDirtyTiles(state, zonePreview.zoneTiles, zonePreview.buildingIds),
   ];
   const roadRes = commitDemolish(state, roadOnlyPreview, nowMs, rt.session.getConfig());
   if (!roadRes.ok) return roadRes;
@@ -1157,7 +1162,11 @@ function executeUndoZoneEntry(
   nowMs: number,
 ): BuildUndoResult {
   const state = rt.session.getState();
-  const dirtyTiles = collectZoneUndoDirtyTiles(state, handle);
+  const dirtyTiles = collectZoneAndBuildingDirtyTiles(
+    state,
+    handle.tileSnapshots.map((snap) => snap.tileIndex),
+    handle.buildingSnapshots.map((snap) => snap.id),
+  );
   const result = undoZoneAction(state, handle, nowMs);
   if (!result.ok) {
     if (result.errorCode === 'UNDO_EXPIRED') {
@@ -1178,7 +1187,11 @@ function executeUndoZoneDemolishEntry(
   nowMs: number,
 ): BuildUndoResult {
   const state = rt.session.getState();
-  const dirtyTiles = collectZoneDemolishUndoDirtyTiles(state, handle);
+  const dirtyTiles = collectZoneAndBuildingDirtyTiles(
+    state,
+    handle.zoneTiles,
+    handle.buildingSnapshots.map((snap) => snap.id),
+  );
   const result = undoZoneOrBuildingDemolish(state, handle, nowMs);
   if (!result.ok) {
     if (result.errorCode === 'UNDO_EXPIRED') {
@@ -1201,7 +1214,11 @@ function executeUndoMixedEntry(
   const state = rt.session.getState();
   const dirtyTiles = [
     ...collectUndoDirtyTiles(state, entry.roadRecord),
-    ...collectZoneDemolishUndoDirtyTiles(state, entry.zoneHandle),
+    ...collectZoneAndBuildingDirtyTiles(
+      state,
+      entry.zoneHandle.zoneTiles,
+      entry.zoneHandle.buildingSnapshots.map((snap) => snap.id),
+    ),
   ];
   const zoneRes = undoZoneOrBuildingDemolish(state, entry.zoneHandle, nowMs);
   if (!zoneRes.ok) {

@@ -19,6 +19,7 @@ import { createText } from '../text';
 import { tokens } from '../tokens';
 import { createCityBottomDock } from './city-dock';
 import type { UiLayoutMetrics } from './types';
+import { drawSatisfactionFaceGlyph } from './zone-icons';
 
 const { color, fontSize, radius, size, space } = tokens;
 
@@ -493,29 +494,6 @@ function createPopulationPill(
   return { view: button, width };
 }
 
-function drawSatisfactionFace(g: Graphics, cx: number, cy: number, tier: SatisfactionTier): void {
-  const meta = SATISFACTION_META[tier];
-  const r = ROW2_PILL_HEIGHT / 2;
-  g.circle(cx, cy, r).fill(meta.color).stroke({ color: color.brown, width: 1.6 });
-  g.circle(cx - 4, cy - 2.5, 1.5).fill(color.brown);
-  g.circle(cx + 4, cy - 2.5, 1.5).fill(color.brown);
-
-  if (tier === 'great' || tier === 'good') {
-    const smileR = tier === 'great' ? 5 : 4;
-    g.moveTo(cx - smileR, cy + 2)
-      .arc(cx, cy + 1.5, smileR, 0.2, Math.PI - 0.2)
-      .stroke({ color: color.brown, width: 1.8, cap: 'round' });
-  } else if (tier === 'normal') {
-    g.moveTo(cx - 4, cy + 4)
-      .lineTo(cx + 4, cy + 4)
-      .stroke({ color: color.brown, width: 1.8, cap: 'round' });
-  } else {
-    g.moveTo(cx - 4, cy + 6)
-      .arc(cx, cy + 7, 4.5, Math.PI + 0.25, Math.PI * 2 - 0.25)
-      .stroke({ color: color.brown, width: 1.8, cap: 'round' });
-  }
-}
-
 function createSatisfactionPill(
   tier: SatisfactionTier,
   onPress?: () => void,
@@ -540,7 +518,7 @@ function createSatisfactionPill(
       .stroke({ color: color.gold, width: 1.5 }),
   );
   const face = new Graphics();
-  drawSatisfactionFace(face, r, r, tier);
+  drawSatisfactionFaceGlyph(face, r, r, r, tier);
   visual.addChild(face);
 
   text.position.set(ROW2_PILL_HEIGHT + 3, Math.round((ROW2_PILL_HEIGHT - text.height) / 2));

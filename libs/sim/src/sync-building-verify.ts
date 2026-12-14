@@ -13,7 +13,11 @@ import { encodeZoneType } from './codec-sections';
 import { BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { ceilDiv } from './fixed-math';
-import { computeBuildingTotalJobCapacity, computeResidentialCapacity } from './sim-helpers';
+import {
+  computeBuildingTotalJobCapacity,
+  computeResidentialCapacity,
+  getBuildingTypeStarCapForLevel,
+} from './sim-helpers';
 import {
   decodeTerrainMineral,
   getTileCorners,
@@ -223,18 +227,6 @@ function isFootprintTerrainValid(
   return !spec.requiresMineralTile || footprintHasMineral(b, terrain);
 }
 
-function getLevelStarCap(type: SyncBuilding['type'], ctx: BuildingVerifyContext): number {
-  const { levelIdx, hasAgriTechPark, config } = ctx;
-  if (type === 'industrial') return config.experience.indStarCaps[levelIdx] ?? 1;
-  if (type === 'agricultural') {
-    const caps = hasAgriTechPark
-      ? config.experience.agrStarCapsWithTechPark
-      : config.experience.agrStarCaps;
-    return caps[levelIdx] ?? 1;
-  }
-  return config.experience.resComStarCaps[levelIdx] ?? 1;
-}
-
 function capBuildingStars(
   raw: SyncBuilding,
   spec: BuildingCategorySpec,
@@ -243,7 +235,7 @@ function capBuildingStars(
 ): number {
   const cap = Math.min(
     getCategoryMaxStars(spec.id, ctx.hasAgriTechPark),
-    getLevelStarCap(raw.type, ctx),
+    getBuildingTypeStarCapForLevel(raw.type, ctx.levelIdx, ctx.hasAgriTechPark, ctx.config),
   );
   if (raw.stars <= cap) return raw.stars;
   clips.add('BUILDING_STAR_CAPPED');

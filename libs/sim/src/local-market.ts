@@ -20,6 +20,10 @@ import {
   getVacatingRemainingBps,
   hasAppliedVacatingProgress,
   hasStateRewardBuilding,
+  i32At,
+  i8At,
+  lookupBuildingDenseSlot,
+  u8At,
 } from './sim-helpers';
 import type { BuildingDenseIndex, JobAssignmentsCache } from './sim-helpers';
 import type { CitySimState, LocalMarketSnapshot } from './sim-state';
@@ -77,7 +81,8 @@ export interface HourlyLocalMarketTaxSummary {
   readonly totalHourlyTax: number;
 }
 
-interface CityChannelAvailability {
+/** 城市当前已连通并生效的对外货运/航空通道可用性。 */
+export interface CityChannelAvailability {
   readonly hasRiverPort: boolean;
   readonly hasRail: boolean;
   readonly hasDomesticAirport: boolean;
@@ -121,18 +126,6 @@ const EXPORT_KEY_TABLE: readonly string[] = (() => {
   }
   return out;
 })();
-
-function rdI32(arr: Int32Array, idx: number): number {
-  return arr[idx] ?? 0;
-}
-
-function rdU8(arr: Uint8Array, idx: number): number {
-  return arr[idx] ?? 0;
-}
-
-function rdI8(arr: Int8Array, idx: number): number {
-  return arr[idx] ?? -1;
-}
 
 function clampStarIdx(stars: number, maxIdx = 3): number {
   const s = stars - 1;
@@ -229,7 +222,8 @@ function recordTransportFacilityChannel(
   if (INTL_PORT_SUBTYPES.has(sub)) ch.hasIntlPort = true;
 }
 
-function detectCityChannels(state: CitySimState): CityChannelAvailability {
+/** 扫描城市已生效的铁路、河港与机场设施，返回对外通道可用性汇总。 */
+export function detectCityChannels(state: CitySimState): CityChannelAvailability {
   const ch = {
     hasRiverPort: false,
     hasRail: state.rails.size > 0,
@@ -271,8 +265,13 @@ export function getBuildingMissingChannel(
   state: CitySimState,
   building: SyncBuilding,
   solidStars: number,
+  channels?: CityChannelAvailability,
 ): MissingChannelKind {
-  return resolveMissingChannelWithFlags(building, solidStars, detectCityChannels(state));
+  return resolveMissingChannelWithFlags(
+    building,
+    solidStars,
+    channels ?? detectCityChannels(state),
+  );
 }
 
 const SUPPLY_RATE_KEYS: readonly (keyof BalanceConfig['demand']['supplyPerWorkerDayBps'])[] = [
@@ -308,7 +307,7 @@ function lookupSupplyRateBpsFast(category: string, mKeyIdx: number, starIdx: num
   } else if (mKeyIdx < 1 || mKeyIdx > 5) {
     return 0;
   }
-  return rowIdx > 0 ? rdI32(SUPPLY_RATE_TABLE, (rowIdx << 2) | starIdx) : 0;
+  return rowIdx > 0 ? i32At(SUPPLY_RATE_TABLE, (rowIdx << 2) | starIdx) : 0;
 }
 
 interface DownstreamWorkers {
@@ -333,18 +332,13 @@ function loadPrevSolidFromSyncCache(
   const syncedSolid = cache.syncedSolid;
   const empSlots = index.employerSlots;
   for (let i = 0; i < empSlots.length; i++) {
-    const slot = rdI32(empSlots, i);
-    const s = rdU8(syncedSolid, slot);
+    const slot = i32At(empSlots, i);
+    const s = u8At(syncedSolid, slot);
     const eff = s > 1 ? s : 1;
     prevSolid[slot] = eff;
     if (eff > maxSolid) maxSolid = eff;
   }
   return maxSolid;
-}
-
-function resolveDenseSlotFromIndex(index: BuildingDenseIndex, bId: number): number {
-  if (bId >= 0 && bId < index.idToDense.length) return index.idToDense[bId] ?? -1;
-  return index.idToDenseOverflow?.get(bId) ?? -1;
 }
 
 function loadPrevSolidFromSnapshotMap(
@@ -356,7 +350,7 @@ function loadPrevSolidFromSnapshotMap(
   prevSolid.fill(1, 0, index.count);
   let maxSolid = 1;
   for (const [bId, solid] of prevMap) {
-    const slot = resolveDenseSlotFromIndex(index, bId);
+    const slot = lookupBuildingDenseSlot(index, bId);
     if (slot < 0) continue;
     const eff = solid > 1 ? solid : 1;
     prevSolid[slot] = eff;
@@ -405,7 +399,7 @@ function populateResidentialEnvCaps(
 
   const resSlots = index.residentialSlots;
   for (let i = 0; i < resSlots.length; i++) {
-    const slot = rdI32(resSlots, i);
+    const slot = i32At(resSlots, i);
     const b = all[slot];
     if (!isBuildingMarketActive(b)) continue;
     const rt = runtimes[slot] ?? getOrInitDenseRuntime(state, index, slot);
@@ -426,12 +420,12 @@ function aggregateResPopAllStar1(
   const all = index.all;
   const resSlots = index.residentialSlots;
   for (let i = 0; i < resSlots.length; i++) {
-    const slot = rdI32(resSlots, i);
+    const slot = i32At(resSlots, i);
     const b = all[slot];
     if (!isBuildingMarketActive(b)) continue;
     const r = b.residentsByEdu;
     const pop = r[0] + r[1] + r[2] + r[3];
-    const emp = rdI32(employed, slot);
+    const emp = i32At(employed, slot);
     totalPop += emp > pop ? emp : pop;
   }
   return {
@@ -461,15 +455,15 @@ function sumMultiStarJobRows(
   for (let i = 0; i < rowCount; i++) {
     const resSlot = colRes[i] ?? -1;
     if (resSlot < 0) continue;
-    const envCap = rdU8(envCapArr, resSlot);
+    const envCap = u8At(envCapArr, resSlot);
     if (envCap === 0) continue;
     const empSlot = colEmp[i] ?? -1;
     const empSolid =
-      empSlot >= 0 ? rdU8(prevSolid, empSlot) : Math.max(1, prevMap.get(colEmpId[i] ?? -1) ?? 1);
+      empSlot >= 0 ? u8At(prevSolid, empSlot) : Math.max(1, prevMap.get(colEmpId[i] ?? -1) ?? 1);
     const incStar = clampInt(empSolid < envCap ? empSolid : envCap, 1, 4);
-    const cnt = rdI32(colCnt, i);
+    const cnt = i32At(colCnt, i);
     addTuple4At(byStar, incStar - 1, cnt);
-    prevStarSum[resSlot] = rdI32(prevStarSum, resSlot) + cnt * incStar;
+    prevStarSum[resSlot] = i32At(prevStarSum, resSlot) + cnt * incStar;
   }
   return byStar;
 }
@@ -498,12 +492,12 @@ function aggregateResPopByPrevSolid(
   const envCapArr = buf.envCap;
   const resSlots = index.residentialSlots;
   for (let i = 0; i < resSlots.length; i++) {
-    const slot = rdI32(resSlots, i);
-    if (rdU8(envCapArr, slot) === 0) continue;
+    const slot = i32At(resSlots, i);
+    if (u8At(envCapArr, slot) === 0) continue;
     const b = all[slot];
     if (!b) continue;
     const r = b.residentsByEdu;
-    const diff = r[0] + r[1] + r[2] + r[3] - rdI32(employed, slot);
+    const diff = r[0] + r[1] + r[2] + r[3] - i32At(employed, slot);
     if (diff > 0) {
       byStar[0] += diff;
       totalPop += diff;
@@ -567,7 +561,7 @@ function accumulateAgriSupply(
   const raw = Math.trunc((b.width * b.depth * base.agricultureOutputPerDay * techMult) / BPS_SCALE);
   const sup = b.status === 'vacating' ? applyVacateScale(state, b, raw, ctx, true) : raw;
   const idx = clampStarIdx(b.stars, 2);
-  COMM_SUPPLY[idx] = rdI32(COMM_SUPPLY, idx) + sup;
+  COMM_SUPPLY[idx] = i32At(COMM_SUPPLY, idx) + sup;
   ctx.buf.dailySupply[slot] = sup;
   ctx.downstream.nonOfficeJobs += sumBuildingJobs(b);
 }
@@ -595,20 +589,20 @@ function accumulateCommoditySupply(
   slot: number,
   ctx: EmployerSupplyCtx,
 ): void {
-  const mKeyIdx = rdI8(ctx.index.marketKeyIdx, slot);
+  const mKeyIdx = i8At(ctx.index.marketKeyIdx, slot);
   if (mKeyIdx < 0) return;
   const starIdx = clampStarIdx(b.stars);
-  const workers = rdI32(ctx.workersArr, slot);
+  const workers = i32At(ctx.workersArr, slot);
   const rateBps = lookupSupplyRateBpsFast(b.category, mKeyIdx, starIdx);
   const rawSup = Math.trunc((workers * rateBps) / BPS_SCALE);
   const sup = b.status === 'vacating' ? applyVacateScale(state, b, rawSup, ctx, false) : rawSup;
   const bucket = (mKeyIdx << 2) | starIdx;
-  COMM_SUPPLY[bucket] = rdI32(COMM_SUPPLY, bucket) + sup;
+  COMM_SUPPLY[bucket] = i32At(COMM_SUPPLY, bucket) + sup;
   ctx.buf.dailySupply[slot] = sup;
   if (b.type === 'industrial') {
     recordIndustrialDownstream(b, workers, ctx.downstream);
     ctx.downstream.nonOfficeJobs += sumBuildingJobs(b);
-  } else if (rdU8(ctx.index.isOffice, slot) !== 0) {
+  } else if (u8At(ctx.index.isOffice, slot) !== 0) {
     ctx.downstream.officeWorkers += workers;
   }
 }
@@ -647,11 +641,11 @@ function aggregateAllEmployerSupply(
   const all = index.all;
   const empSlots = index.employerSlots;
   for (let i = 0; i < empSlots.length; i++) {
-    const slot = rdI32(empSlots, i);
+    const slot = i32At(empSlots, i);
     const b = all[slot];
     if (!isBuildingMarketActive(b)) continue;
     if (b.type === 'agricultural') accumulateAgriSupply(state, b, slot, ctx);
-    else if (b.type === 'commercial' && rdU8(index.isMall, slot) !== 0) {
+    else if (b.type === 'commercial' && u8At(index.isMall, slot) !== 0) {
       hospitalityCap4 += accumulateMallSupply(state, b, slot, ctx);
     } else accumulateCommoditySupply(state, b, slot, ctx);
   }
@@ -764,13 +758,13 @@ function matchSingleCommodity(
   },
   config: BalanceConfig,
 ): void {
-  let remDemand = rdI32(COMM_LOCAL_DEMAND, catIdx);
+  let remDemand = i32At(COMM_LOCAL_DEMAND, catIdx);
   let totalCatSup = 0;
   let weightedSoldSum = 0;
   const maxStar = catIdx === 0 ? 3 : 4;
   for (let star = 1; star <= maxStar; star++) {
     const bucket = (catIdx << 2) | (star - 1);
-    const sup = rdI32(COMM_SUPPLY, bucket);
+    const sup = i32At(COMM_SUPPLY, bucket);
     const localSold = sup < remDemand ? sup : remDemand;
     remDemand -= localSold;
     const leftover = sup - localSold;
@@ -992,12 +986,12 @@ function computeEmployerTaxAmount(
   if (effStarBps <= 0) return 0;
   const p = ctx.taxParams;
   if (b.type === 'agricultural') {
-    const raw = Math.trunc((rdI32(ctx.dailySupplyArr, slot) * p.agrBase * effStarBps) / BPS_SCALE);
+    const raw = Math.trunc((i32At(ctx.dailySupplyArr, slot) * p.agrBase * effStarBps) / BPS_SCALE);
     return Math.trunc((raw * p.agrTaxMult) / BPS_SCALE);
   }
   const baseHour = b.type === 'commercial' ? p.comBase : p.indBase;
   const taxMult = b.type === 'commercial' ? p.comTaxMult : p.indTaxMult;
-  const raw = Math.trunc((rdI32(ctx.workersArr, slot) * baseHour * effStarBps) / BPS_SCALE);
+  const raw = Math.trunc((i32At(ctx.workersArr, slot) * baseHour * effStarBps) / BPS_SCALE);
   const tax = Math.trunc((raw * taxMult) / BPS_SCALE);
   return b.status === 'vacating' ? applyVacateScale(state, b, tax, ctx, false) : tax;
 }
@@ -1008,17 +1002,17 @@ function writeSingleEmployerStarOutcome(
   ctx: NonResAssignContext,
 ): boolean {
   const starIdx = clampStarIdx(b.stars);
-  if (b.type === 'commercial' && rdU8(ctx.index.isMall, slot) !== 0) {
+  if (b.type === 'commercial' && u8At(ctx.index.isMall, slot) !== 0) {
     const rate = ctx.mallOutcome.saleRateByStarBps[starIdx] ?? 0;
     ctx.buf.effStarBps[slot] = rate * b.stars;
     ctx.buf.newSolid[slot] = resolveMallSolidStar(b.stars, rate, ctx.solidThreshold);
     return true;
   }
-  const mKeyIdx = rdI8(ctx.index.marketKeyIdx, slot);
+  const mKeyIdx = i8At(ctx.index.marketKeyIdx, slot);
   if (mKeyIdx < 0) return false;
   const bucket = (mKeyIdx << 2) | starIdx;
-  ctx.buf.effStarBps[slot] = rdI32(COMM_EFF_STAR_BPS, bucket);
-  ctx.buf.newSolid[slot] = rdU8(COMM_SOLID_STARS, bucket);
+  ctx.buf.effStarBps[slot] = i32At(COMM_EFF_STAR_BPS, bucket);
+  ctx.buf.newSolid[slot] = u8At(COMM_SOLID_STARS, bucket);
   return true;
 }
 
@@ -1029,9 +1023,9 @@ function isEmployerSyncEntryDirty(
   solid: number,
 ): boolean {
   return (
-    rdU8(cache.syncedActive, slot) === 0 ||
-    rdI32(cache.syncedEff, slot) !== effStarBps ||
-    rdU8(cache.syncedSolid, slot) !== solid
+    u8At(cache.syncedActive, slot) === 0 ||
+    i32At(cache.syncedEff, slot) !== effStarBps ||
+    u8At(cache.syncedSolid, slot) !== solid
   );
 }
 
@@ -1076,7 +1070,7 @@ function recordEmployerSolidAndDirty(
 ): void {
   const effSolid = solid > 1 ? solid : 1;
   if (effSolid > acc.maxNewSolid) acc.maxNewSolid = effSolid;
-  const prevS = ctx.maxPrevSolid <= 1 ? 1 : rdU8(ctx.buf.prevSolid, slot);
+  const prevS = ctx.maxPrevSolid <= 1 ? 1 : u8At(ctx.buf.prevSolid, slot);
   if (effSolid !== prevS) acc.solidChanged = true;
   if (!acc.mapsDirty && isEmployerSyncEntryDirty(ctx.cache, slot, effStarBps, solid)) {
     acc.mapsDirty = true;
@@ -1107,15 +1101,15 @@ function assignNonResStarsAndComputeTaxes(
   const empSlots = index.employerSlots;
 
   for (let i = 0; i < empSlots.length; i++) {
-    const slot = rdI32(empSlots, i);
+    const slot = i32At(empSlots, i);
     const b = all[slot];
     if (!isBuildingMarketActive(b)) {
-      if (!acc.mapsDirty && rdU8(ctx.cache.syncedActive, slot) !== 0) acc.mapsDirty = true;
+      if (!acc.mapsDirty && u8At(ctx.cache.syncedActive, slot) !== 0) acc.mapsDirty = true;
       continue;
     }
     if (!writeSingleEmployerStarOutcome(b, slot, ctx)) continue;
-    const effStarBps = rdI32(buf.effStarBps, slot);
-    const solid = rdU8(buf.newSolid, slot);
+    const effStarBps = i32At(buf.effStarBps, slot);
+    const solid = u8At(buf.newSolid, slot);
     recordEmployerSolidAndDirty(slot, effStarBps, solid, ctx, acc);
     accumulateNonResTaxByType(
       b.type,
@@ -1156,8 +1150,8 @@ function isEmployerSlotTrackedInMarket(
 ): boolean {
   if (b.status === 'constructing' || b.status === 'rebuilding') return false;
   return (
-    (b.type === 'commercial' && rdU8(index.isMall, slot) !== 0) ||
-    rdI8(index.marketKeyIdx, slot) >= 0
+    (b.type === 'commercial' && u8At(index.isMall, slot) !== 0) ||
+    i8At(index.marketKeyIdx, slot) >= 0
   );
 }
 
@@ -1168,14 +1162,14 @@ function syncSingleTrackedSlotToMaps(
   buf: MarketScratchBuffers,
   maps: { effMap: Map<number, number>; solidMap: Map<number, number>; cache: MarketSyncCache },
 ): number {
-  const eff = rdI32(buf.effStarBps, slot);
-  const sol = rdU8(buf.newSolid, slot);
-  const wasActive = rdU8(maps.cache.syncedActive, slot);
-  if (fullRebuild || wasActive === 0 || rdI32(maps.cache.syncedEff, slot) !== eff) {
+  const eff = i32At(buf.effStarBps, slot);
+  const sol = u8At(buf.newSolid, slot);
+  const wasActive = u8At(maps.cache.syncedActive, slot);
+  if (fullRebuild || wasActive === 0 || i32At(maps.cache.syncedEff, slot) !== eff) {
     maps.effMap.set(bId, eff);
     maps.cache.syncedEff[slot] = eff;
   }
-  if (fullRebuild || wasActive === 0 || rdU8(maps.cache.syncedSolid, slot) !== sol) {
+  if (fullRebuild || wasActive === 0 || u8At(maps.cache.syncedSolid, slot) !== sol) {
     maps.solidMap.set(bId, sol);
     maps.cache.syncedSolid[slot] = sol;
   }
@@ -1196,11 +1190,11 @@ function syncSnapshotMapsInPlace(
   const maps = { effMap, solidMap, cache };
   let maxSol = 1;
   for (let i = 0; i < empSlots.length; i++) {
-    const slot = rdI32(empSlots, i);
+    const slot = i32At(empSlots, i);
     const b = all[slot];
     if (!b) continue;
     if (!isEmployerSlotTrackedInMarket(index, b, slot)) {
-      if (!fullRebuild && rdU8(cache.syncedActive, slot) !== 0) {
+      if (!fullRebuild && u8At(cache.syncedActive, slot) !== 0) {
         effMap.delete(b.id);
         solidMap.delete(b.id);
         cache.syncedActive[slot] = 0;
@@ -1235,15 +1229,15 @@ function buildFreshPerBuildingMaps(
   const empSlots = index.employerSlots;
 
   for (let i = 0; i < empSlots.length; i++) {
-    const slot = rdI32(empSlots, i);
+    const slot = i32At(empSlots, i);
     const b = all[slot];
     if (!b || !isEmployerSlotTrackedInMarket(index, b, slot)) continue;
-    const isMall = b.type === 'commercial' && rdU8(index.isMall, slot) !== 0;
-    const eff = rdI32(buf.effStarBps, slot);
-    const sol = rdU8(buf.newSolid, slot);
+    const isMall = b.type === 'commercial' && u8At(index.isMall, slot) !== 0;
+    const eff = i32At(buf.effStarBps, slot);
+    const sol = u8At(buf.newSolid, slot);
     effectiveStarBps.set(b.id, eff);
     solidStars.set(b.id, sol);
-    dailySupplyByBuilding.set(b.id, rdI32(buf.dailySupply, slot));
+    dailySupplyByBuilding.set(b.id, i32At(buf.dailySupply, slot));
     missingChannels.set(b.id, isMall ? null : resolveMissingChannelWithFlags(b, sol, channels));
   }
   return { effectiveStarBps, solidStars, missingChannels, dailySupplyByBuilding };
@@ -1268,15 +1262,15 @@ function accumulateResidentialIncomeSecondPass(
   for (let i = 0; i < rowCount; i++) {
     const resSlot = colRes[i] ?? -1;
     if (resSlot < 0) continue;
-    const envCap = rdU8(envCapArr, resSlot);
+    const envCap = u8At(envCapArr, resSlot);
     if (envCap === 0) continue;
     const empSlot = colEmp[i] ?? -1;
-    const rawSolid = empSlot >= 0 ? rdU8(newSolidArr, empSlot) : 1;
+    const rawSolid = empSlot >= 0 ? u8At(newSolidArr, empSlot) : 1;
     const empSolid = rawSolid > 1 ? rawSolid : 1;
     const incStar = clampInt(empSolid < envCap ? empSolid : envCap, 1, 4);
-    const cnt = rdI32(colCnt, i);
-    starSum[resSlot] = rdI32(starSum, resSlot) + cnt * incStar;
-    empCount[resSlot] = rdI32(empCount, resSlot) + cnt;
+    const cnt = i32At(colCnt, i);
+    starSum[resSlot] = i32At(starSum, resSlot) + cnt * incStar;
+    empCount[resSlot] = i32At(empCount, resSlot) + cnt;
   }
 }
 
@@ -1331,12 +1325,12 @@ function computeResidentialHourlyTaxFast(
   const runtimes = index.runtimes;
   const resSlots = index.residentialSlots;
   for (let i = 0; i < resSlots.length; i++) {
-    const slot = rdI32(resSlots, i);
+    const slot = i32At(resSlots, i);
     const b = all[slot];
     if (!isBuildingMarketActive(b)) continue;
     const rt = runtimes[slot] ?? getOrInitDenseRuntime(state, index, slot);
-    const starSum = rdI32(starSumArr, slot);
-    const empCount = rdI32(empCountArr, slot);
+    const starSum = i32At(starSumArr, slot);
+    const empCount = i32At(empCountArr, slot);
     rt.incomeDayRing[0] = empCount > 0 ? Math.trunc((starSum * 1_000) / empCount) : 1_000;
     const taxed = Math.trunc((starSum * basePerHour * taxMult) / BPS_SCALE);
     totalTax += b.status === 'vacating' ? applyVacateScale(state, b, taxed, opts, false) : taxed;
@@ -1522,18 +1516,6 @@ export function finishHourlyLocalMarketPhase(
   session: HourlyLocalMarketSession,
 ): HourlyLocalMarketTaxSummary {
   return commitHourlyMarketOutcome(session.state, finishCoreMarketPhase2(session));
-}
-
-/**
- * 整点管道专用的零多余 Map 分配市场结算：原地增量刷新 `state.localMarketSnapshot` 并返回四类税收。
- */
-export function computeLocalMarketForHourly(
-  state: CitySimState,
-  config: BalanceConfig = BALANCE_CONFIG_V1,
-  externalInput?: LocalMarketExternalInput,
-): HourlyLocalMarketTaxSummary {
-  const session = prepareCoreMarketPhase1(state, config, externalInput, true);
-  return commitHourlyMarketOutcome(state, finishCoreMarketPhase2(session));
 }
 
 /**

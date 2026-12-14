@@ -17,11 +17,8 @@ import {
   tileXOf,
   tileYOf,
   type ZoneActionFailure,
-  type ZoneBrushPreview,
-  type ZoneDemolishUndoHandle,
   type ZoneOrBuildingDemolishPreview,
   type ZoneSyncDelta,
-  type ZoneUndoHandle,
 } from '@city-link/sim';
 import { collectTilesForRect } from './city-sim-bridge';
 
@@ -158,53 +155,15 @@ export function mapZoneFailureToActionFailure(failure: ZoneActionFailure): Actio
   return { ok: false, errorCode: 'INVALID_PLAN' };
 }
 
-/** 收集分区画刷变更与征收楼宇涉及的所有需要标脏的格索引。 */
-export function collectZoneBrushDirtyTiles(
+/** 收集基础格集与关联楼宇占地涉及的全部标脏格索引。 */
+export function collectZoneAndBuildingDirtyTiles(
   state: CitySimState,
-  preview: ZoneBrushPreview,
+  baseTiles: Iterable<number>,
+  buildingIds: Iterable<number>,
 ): number[] {
-  const tiles = [...preview.tileIndices];
-  for (const bId of preview.expropriatedBuildingIds) {
+  const tiles = Array.from(baseTiles);
+  for (const bId of buildingIds) {
     const b = state.buildings.get(bId);
-    if (b) tiles.push(...collectTilesForRect(b));
-  }
-  return tiles;
-}
-
-/** 收集分区撤销句柄涉及的全部标脏格索引。 */
-export function collectZoneUndoDirtyTiles(state: CitySimState, handle: ZoneUndoHandle): number[] {
-  const tiles: number[] = [];
-  for (const snap of handle.tileSnapshots) {
-    tiles.push(snap.tileIndex);
-  }
-  for (const snap of handle.buildingSnapshots) {
-    const b = state.buildings.get(snap.id);
-    if (b) tiles.push(...collectTilesForRect(b));
-  }
-  return tiles;
-}
-
-/** 收集分区+楼拆除预览或撤销句柄涉及的全部标脏格索引。 */
-export function collectZoneDemolishDirtyTiles(
-  state: CitySimState,
-  target: Pick<ZoneOrBuildingDemolishPreview, 'buildingIds' | 'zoneTiles'>,
-): number[] {
-  const tiles: number[] = [...target.zoneTiles];
-  for (const bId of target.buildingIds) {
-    const b = state.buildings.get(bId);
-    if (b) tiles.push(...collectTilesForRect(b));
-  }
-  return tiles;
-}
-
-/** 收集分区+楼拆除撤销句柄涉及的全部标脏格索引。 */
-export function collectZoneDemolishUndoDirtyTiles(
-  state: CitySimState,
-  handle: ZoneDemolishUndoHandle,
-): number[] {
-  const tiles: number[] = [...handle.zoneTiles];
-  for (const snap of handle.buildingSnapshots) {
-    const b = state.buildings.get(snap.id);
     if (b) tiles.push(...collectTilesForRect(b));
   }
   return tiles;

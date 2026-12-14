@@ -9,7 +9,10 @@ import {
   addRoadSegment,
   allocateObjectId,
   type BalanceConfig,
+  type CityChannelAvailability,
   type CitySimState,
+  computeBuildingDailySupply,
+  detectCityChannels,
   getBuildingMissingChannel,
   getBuildingVarietyName,
   getCategoryPollutionLevel,
@@ -21,7 +24,6 @@ import {
   isValidBuildingCategory,
   isWaterAt,
   type MissingChannelKind,
-  mulDivFloor,
   type PollutionLevel,
   rebuildRoadGridAndGraph,
   recomputeUtilities,
@@ -98,40 +100,6 @@ function resolveSellDestinationText(b: SyncBuilding, solidStars: number): string
   return '暂无销路';
 }
 
-const SUPPLY_RATE_KEYS: ReadonlySet<string> = new Set([
-  'mineral',
-  'buildingMaterial',
-  'industrialGood',
-  'consumerGood',
-  'highTech',
-  'businessService',
-  'fintech',
-]);
-
-function computeBuildingDailyOutput(
-  b: SyncBuilding,
-  filledJobs: number,
-  hasAgriTechPark: boolean,
-  config: BalanceConfig,
-): number {
-  if (b.type === 'residential') return 0;
-  const area = b.width * b.depth;
-  if (b.type === 'agricultural') {
-    const base = config.growth.lowDensityBasePerTile;
-    const mult = hasAgriTechPark ? base.agricultureTechParkOutputMultiplierBps : 10_000;
-    return mulDivFloor(area * base.agricultureOutputPerDay, mult, 10_000);
-  }
-  if (isMallCategory(b.category)) {
-    const mult = config.growth.densityMultipliers[b.density];
-    return area * mult * config.growth.lowDensityBasePerTile.mallServiceCapacityPerDay;
-  }
-  if (!SUPPLY_RATE_KEYS.has(b.category)) return 0;
-  const key = b.category as keyof BalanceConfig['demand']['supplyPerWorkerDayBps'];
-  const starIdx = Math.max(0, Math.min(3, b.stars - 1));
-  const rateBps = config.demand.supplyPerWorkerDayBps[key][starIdx] ?? 0;
-  return mulDivFloor(filledJobs, rateBps, 10_000);
-}
-
 function resolveBuildingSolidStars(state: CitySimState, b: SyncBuilding): number {
   const fromMarket = state.localMarketSnapshot.buildingSolidStars.get(b.id);
   if (fromMarket !== undefined) return fromMarket;
@@ -147,11 +115,12 @@ function resolveBuildingMissingChannel(
   state: CitySimState,
   b: SyncBuilding,
   solidStars: number,
+  channels: CityChannelAvailability,
 ): MissingChannelKind {
   if (b.type === 'residential' || isMallCategory(b.category) || solidStars >= b.stars) {
     return null;
   }
-  return getBuildingMissingChannel(state, b, solidStars);
+  return getBuildingMissingChannel(state, b, solidStars, channels);
 }
 
 function readBuildingMaskFlags(
@@ -187,6 +156,7 @@ function buildSingleBuildingRenderItem(
   ctx: {
     readonly jobs: JobAggregateMaps;
     readonly hasAgriTechPark: boolean;
+    readonly channels: CityChannelAvailability;
     readonly config: BalanceConfig;
   },
 ): ReadonlyBuildingRenderItem {
@@ -230,10 +200,10 @@ function buildSingleBuildingRenderItem(
     satisfactionTier: getSatisfactionTier(rt.satisfaction, ctx.config),
     ...masks,
     envAvg: rt.envAvg,
-    missingChannel: resolveBuildingMissingChannel(state, b, solidStars),
+    missingChannel: resolveBuildingMissingChannel(state, b, solidStars, ctx.channels),
     sellDestinationText: resolveSellDestinationText(b, solidStars),
     pollutionTier,
-    dailyOutput: computeBuildingDailyOutput(b, filledJobs, ctx.hasAgriTechPark, ctx.config),
+    dailyOutput: computeBuildingDailySupply(b, filledJobs, ctx.hasAgriTechPark, ctx.config),
   };
 }
 
@@ -246,6 +216,7 @@ export function buildDetailedBuildingItems(
   const ctx = {
     jobs: aggregateJobAssignments(state),
     hasAgriTechPark: hasActiveAgriTechPark(Array.from(state.facilities.values())),
+    channels: detectCityChannels(state),
     config,
   };
   const items: ReadonlyBuildingRenderItem[] = [];

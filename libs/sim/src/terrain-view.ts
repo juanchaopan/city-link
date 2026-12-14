@@ -210,9 +210,22 @@ export function isSlopeTile(terrain: SimTerrainView, x: number, y: number): bool
   return shape === TILE_SHAPE.RAMP || shape === TILE_SHAPE.CORNER;
 }
 
-/** 判断地块 `(x, y)` 是否为禁止通行的鞍形格或陡崖格。 */
+function heightAt(heights: Uint8Array, idx: number): number {
+  return heights[idx] ?? 0;
+}
+
+/** 判断地块 `(x, y)` 是否为禁止通行的鞍形格或陡崖格（零对象分配）。 */
 export function isSaddleTile(terrain: SimTerrainView, x: number, y: number): boolean {
-  return getTileShape(terrain, x, y) === TILE_SHAPE.SADDLE;
+  if (!isInTerrainBounds(terrain, x, y)) return true;
+  const v = terrain.size + 1;
+  const i0 = y * v + x;
+  const heights = terrain.heights;
+  const nw = heightAt(heights, i0);
+  const ne = heightAt(heights, i0 + 1);
+  const se = heightAt(heights, i0 + v + 1);
+  const sw = heightAt(heights, i0 + v);
+  if (Math.max(nw, ne, se, sw) - Math.min(nw, ne, se, sw) > 1) return true;
+  return nw === se && ne === sw && nw !== ne;
 }
 
 /**

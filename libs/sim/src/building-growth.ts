@@ -4,7 +4,7 @@
  * 严格遵循纯整数与确定性 PRNG（`citySeed ^ buildingId ^ growthCount`），零 Math.random / Date。
  */
 
-import type { BuildingType, Climate, DensityTier, SyncBuilding } from '@city-link/protocol';
+import type { Climate, DensityTier, SyncBuilding } from '@city-link/protocol';
 import {
   deriveBuildingSeed,
   getBuildingCategorySpec,
@@ -31,12 +31,15 @@ import {
   ensureBuildingRuntime,
   ensureRoadGraphFresh,
   getBuildingDenseIndex,
+  getBuildingTypeStarCapForLevel,
   getEligibleJobTiersForEdu,
   getJobAssignmentsCache,
   getOrInitDenseRuntime,
   hasStateRewardBuilding,
   i16At,
+  i32At,
   i8At,
+  isOperationalNormalRoadSlot,
   lookupBuildingDenseSlot,
   ORTHO_DX,
   ORTHO_DY,
@@ -49,8 +52,6 @@ import {
   allocateObjectId,
   getRoadSegmentTiles,
   markBuildingDerivedDirty,
-  OBJECT_STATUS_CODE,
-  ROAD_GRADE_CODE,
   setForestCleared,
   setZoneForestPaid,
   SIM_MAP_SIZE,
@@ -125,23 +126,6 @@ function densityIndex(d: DensityTier): number {
   return 2;
 }
 
-function getTypeMaxStarForLevel(
-  type: BuildingType,
-  cityLevel: number,
-  hasAgriTechPark: boolean,
-  config: BalanceConfig,
-): number {
-  const lvIdx = clampInt(cityLevel - 1, 0, 9);
-  if (type === 'industrial') return atZero(config.experience.indStarCaps, lvIdx);
-  if (type === 'agricultural') {
-    const arr = hasAgriTechPark
-      ? config.experience.agrStarCapsWithTechPark
-      : config.experience.agrStarCaps;
-    return atZero(arr, lvIdx);
-  }
-  return atZero(config.experience.resComStarCaps, lvIdx);
-}
-
 function isTileEmptyOfInfra(state: CitySimState, tile: number): boolean {
   return (
     u32At(state.buildingGrid, tile) === 0 &&
@@ -199,17 +183,6 @@ function syncGrowthDerivedCache(state: CitySimState): GrowthDerivedCache {
   return cache;
 }
 
-function isSaddleTileFast(terrain: SimTerrainView, x: number, y: number): boolean {
-  const stride = terrain.size + 1;
-  const row0 = y * stride + x;
-  const row1 = row0 + stride;
-  const nw = u8At(terrain.heights, row0);
-  const ne = u8At(terrain.heights, row0 + 1);
-  const se = u8At(terrain.heights, row1 + 1);
-  const sw = u8At(terrain.heights, row1);
-  return nw === se && ne === sw && nw !== ne;
-}
-
 function countOpenBuildableAgriTiles(state: CitySimState, terrain: SimTerrainView): number {
   const cache = syncGrowthDerivedCache(state);
   if (cache.agriCountValid && cache.agriCountTerrain === terrain) {
@@ -222,7 +195,7 @@ function countOpenBuildableAgriTiles(state: CitySimState, terrain: SimTerrainVie
     if ((zCode !== 0 && zCode !== agrCode) || !isTileEmptyOfInfra(state, tile)) continue;
     if (
       isWaterSurface(u8At(terrain.surface, tile)) ||
-      isSaddleTileFast(terrain, tile & 255, tile >> 8)
+      isSaddleTile(terrain, tile & 255, tile >> 8)
     ) {
       continue;
     }
@@ -342,10 +315,6 @@ function getCachedEmployerDemandTotals(
   return next;
 }
 
-function rdSlotI32(arr: Int32Array, idx: number): number {
-  return arr[idx] ?? 0;
-}
-
 function collectDemandCityStats(state: CitySimState, config: BalanceConfig): DemandCityStats {
   const index = getBuildingDenseIndex(state);
   const empTotals = getCachedEmployerDemandTotals(state, index, config);
@@ -370,7 +339,7 @@ function collectDemandCityStats(state: CitySimState, config: BalanceConfig): Dem
   const resSlots = index.residentialSlots;
 
   for (let i = 0; i < resSlots.length; i++) {
-    const slot = rdSlotI32(resSlots, i);
+    const slot = i32At(resSlots, i);
     const b = all[slot];
     if (b) accumulateResDemandStat(b, runtimes[slot], stats, baseSat);
   }
@@ -514,19 +483,6 @@ interface NormalRoadSurfaceInfo {
   readonly diagMask: Uint8Array;
 }
 
-function isNormalOperationalRoadSlot(state: CitySimState, slot: number): boolean {
-  const status = u8At(state.roads.status, slot);
-  const isOp =
-    status === OBJECT_STATUS_CODE.ACTIVE ||
-    status === OBJECT_STATUS_CODE.UPGRADING ||
-    status === OBJECT_STATUS_CODE.DEMOLISHING;
-  if (!isOp) return false;
-  return (
-    u8At(state.roads.elevated, slot) === 0 &&
-    u8At(state.roads.grade, slot) !== ROAD_GRADE_CODE.HIGHWAY
-  );
-}
-
 function stampRoadSlotSurface(
   info: NormalRoadSurfaceInfo,
   tiles: Uint16Array,
@@ -556,7 +512,7 @@ function buildNormalRoadSurfaceInfo(state: CitySimState): NormalRoadSurfaceInfo 
     diagMask: new Uint8Array(SIM_TILE_COUNT),
   };
   for (let slot = 0; slot < state.roads.count; slot++) {
-    if (!isNormalOperationalRoadSlot(state, slot)) continue;
+    if (!isOperationalNormalRoadSlot(state, slot)) continue;
     stampRoadSlotSurface(
       info,
       getRoadSegmentTiles(state, slot),
@@ -1127,9 +1083,9 @@ function pickCategoryForTile(
 
   const hasAgriTechPark = hasStateRewardBuilding(state, 'agri_tech_park');
   const hasTechPark = hasStateRewardBuilding(state, 'tech_park');
-  const typeMaxStar = getTypeMaxStarForLevel(
+  const typeMaxStar = getBuildingTypeStarCapForLevel(
     params.zone,
-    params.cityLevel,
+    params.cityLevel - 1,
     hasAgriTechPark,
     params.config,
   );
@@ -1994,9 +1950,9 @@ function evaluateResidentialDecisionFast(
   const avgMilli = Math.trunc((ring[0] + ring[1] + ring[2]) / 3);
   ring[2] = ring[1];
   ring[1] = ring[0];
-  const maxStar = getTypeMaxStarForLevel(
+  const maxStar = getBuildingTypeStarCapForLevel(
     'residential',
-    shared.cityLevel,
+    shared.cityLevel - 1,
     shared.hasAgriTechPark,
     shared.config,
   );
@@ -2054,7 +2010,12 @@ function evaluateCompanyDecisionFast(
   }
   const maxAllowedStar = Math.min(
     getCategoryMaxStars(b.category, shared.hasAgriTechPark),
-    getTypeMaxStarForLevel(b.type, shared.cityLevel, shared.hasAgriTechPark, shared.config),
+    getBuildingTypeStarCapForLevel(
+      b.type,
+      shared.cityLevel - 1,
+      shared.hasAgriTechPark,
+      shared.config,
+    ),
   );
   const nextStars = starReady
     ? evaluateCompanyStarChange(state, b, { ...shared, maxAllowedStar, hasUtilities })

@@ -15,7 +15,8 @@ import {
   type TerrainData,
   WATER_NONE,
 } from '@city-link/terrain/codec';
-import { describe, expect, it } from 'vitest';
+import { Graphics } from 'pixi.js';
+import { describe, expect, it, vi } from 'vitest';
 import { createCitySimSession, toSimTerrainView } from '../game/city-sim-bridge';
 import {
   buildBakedBuildingColorLookup,
@@ -284,15 +285,23 @@ describe('building-layer & population-overlay 2.5D 楼宇与 F4 人口视图渲�
       densityCap: 'low',
       rect: { x0: 8, y0: 11, x1: 12, y1: 12 },
     });
-    layer.setZoneBrushPreview(zonePrev);
+    layer.setBuildPreview({ zonePreview: zonePrev });
     expect(layer.getStats().hasZonePreview).toBe(true);
 
     const demPrev = previewZoneOrBuildingDemolish(session.getState(), {
       rect: { x0: 8, y0: 11, x1: 12, y1: 12 },
     });
-    layer.setZoneDemolishPreview(demPrev);
+    layer.setBuildPreview({
+      zonePreview: zonePrev,
+      zoneDemolishPreview: demPrev,
+      extraDangerBuildingIds: [101],
+    });
+    layer.setSelectedBuilding(101);
     layer.setSelectedBuilding(101);
     layer.setHighlightedEmptyZoneTiles([tileIndexOf(12, 11, SIM_MAP_SIZE)]);
+    layer.setHighlightedEmptyZoneTiles([tileIndexOf(12, 11, SIM_MAP_SIZE)]);
+    layer.setBuildPreview(null);
+    expect(layer.getStats().hasZonePreview).toBe(false);
 
     // 占地四角投影应保持有效数值
     const b0 = snap.buildings[0];
@@ -386,5 +395,94 @@ describe('building-layer & population-overlay 2.5D 楼宇与 F4 人口视图渲�
 
     mapView.update(16);
     mapView.destroy();
+  });
+
+  it('BuildingLayer 合并预览 setter 与选中/空分区无变化早退不触发冗余清屏重绘', () => {
+    const terrain = makeRenderTestTerrain();
+    const session = seedMixedBuildingsCity(terrain);
+    const snap = session.getRenderSnapshot(2_000);
+    const layer = new BuildingLayer(terrain);
+    layer.setSnapshot(snap);
+
+    const clearSpy = vi.spyOn(Graphics.prototype, 'clear');
+    clearSpy.mockClear();
+
+    const zonePrev = previewZoneBrush(session.getState(), toSimTerrainView(terrain), {
+      zone: 'commercial',
+      densityCap: 'low',
+      rect: { x0: 8, y0: 11, x1: 12, y1: 12 },
+    });
+    const demPrev = previewZoneOrBuildingDemolish(session.getState(), {
+      rect: { x0: 8, y0: 11, x1: 12, y1: 12 },
+    });
+
+    // 一次性合并设置 3 项预览仅触发 1 次覆盖层 clear
+    layer.setBuildPreview({
+      zonePreview: zonePrev,
+      zoneDemolishPreview: demPrev,
+      extraDangerBuildingIds: [101],
+    });
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+
+    // 相同内容重复调用直接早退，不重绘
+    layer.setBuildPreview({
+      zonePreview: zonePrev,
+      zoneDemolishPreview: demPrev,
+      extraDangerBuildingIds: [101],
+    });
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+
+    // 选中楼宇与空分区重复传相同值或空值早退，不触发重绘
+    layer.setSelectedBuilding(null);
+    layer.setHighlightedEmptyZoneTiles(null);
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+
+    layer.setSelectedBuilding(101, [10, 11]);
+    expect(clearSpy).toHaveBeenCalledTimes(2);
+    layer.setSelectedBuilding(101, [10, 11]);
+    expect(clearSpy).toHaveBeenCalledTimes(2);
+
+    layer.setHighlightedEmptyZoneTiles([20, 21]);
+    expect(clearSpy).toHaveBeenCalledTimes(3);
+    layer.setHighlightedEmptyZoneTiles([20, 21]);
+    expect(clearSpy).toHaveBeenCalledTimes(3);
+
+    clearSpy.mockRestore();
+    layer.destroy();
+  });
+
+  it('PopulationOverlay 视野分块掩码不变时平移不触发冗余重绘', () => {
+    const terrain = makeRenderTestTerrain();
+    const session = seedMixedBuildingsCity(terrain);
+    const snap = session.getRenderSnapshot(2_000);
+    const overlay = new PopulationOverlay(terrain);
+    overlay.setSnapshot(snap);
+    overlay.setMode('population');
+
+    const cam = new MapCamera({ width: 390, height: 844 });
+    const ptNear = tileCenterToWorld(terrain, 12, 12);
+    cam.setInstant(ptNear.x, ptNear.y, ZOOM_TIERS.street);
+    const nearVisible = computeVisibleChunks(cam.getViewportWorldBounds(), 1);
+
+    const clearSpy = vi.spyOn(Graphics.prototype, 'clear');
+    clearSpy.mockClear();
+
+    // 首次更新可见分块应触发一次重绘
+    overlay.update(nearVisible);
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+
+    // 相同可见分块再次调用（模拟轻微平移未跨越分块边界）不重绘
+    overlay.update(nearVisible);
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+
+    // 切到远处不同可见分块集合才再次重绘
+    const ptFar = tileCenterToWorld(terrain, 165, 165);
+    cam.setInstant(ptFar.x, ptFar.y, ZOOM_TIERS.street);
+    const farVisible = computeVisibleChunks(cam.getViewportWorldBounds(), 1);
+    overlay.update(farVisible);
+    expect(clearSpy).toHaveBeenCalledTimes(2);
+
+    clearSpy.mockRestore();
+    overlay.destroy();
   });
 });

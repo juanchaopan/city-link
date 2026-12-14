@@ -359,9 +359,15 @@ class CityMapViewController implements CityMapView {
   setBuildPreview(preview: RoadLayerPreviewInput | null): void {
     if (this.destroyed) return;
     this.roadLayer.setPreview(preview);
-    this.buildingLayer.setZoneBrushPreview(preview?.zonePreview ?? null);
-    this.buildingLayer.setZoneDemolishPreview(preview?.zoneDemolishPreview ?? null);
-    this.buildingLayer.setExtraDangerBuildingIds(collectDangerBuildingIdsFromPreview(preview));
+    this.buildingLayer.setBuildPreview(
+      preview
+        ? {
+            zonePreview: preview.zonePreview ?? null,
+            zoneDemolishPreview: preview.zoneDemolishPreview ?? null,
+            extraDangerBuildingIds: collectDangerBuildingIdsFromPreview(preview),
+          }
+        : null,
+    );
   }
 
   setPopulationViewMode(mode: PopulationViewMode): void {

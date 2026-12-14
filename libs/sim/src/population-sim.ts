@@ -21,11 +21,15 @@ import {
   getEligibleJobTiersForEdu,
   getJobAssignmentsCache,
   hasStateRewardBuilding,
+  i32At,
   lookupBuildingDenseSlot,
   mergeAndSortJobAssignments,
   queryNearestSourceFromContact,
   ROAD_DIST_INF,
   runMultiSourceRoadDijkstra,
+  u16At,
+  u32At,
+  u8At,
 } from './sim-helpers';
 import type {
   BuildingDenseIndex,
@@ -173,22 +177,6 @@ function acquirePathBuffers(
     PATH_SRC_POOL[slotIdx] = sourceId;
   }
   return { dist, sourceId };
-}
-
-function getI32(arr: Int32Array, idx: number): number {
-  return arr[idx] ?? 0;
-}
-
-function getU32(arr: Uint32Array, idx: number): number {
-  return arr[idx] ?? 0;
-}
-
-function getU16(arr: Uint16Array, idx: number): number {
-  return arr[idx] ?? 0;
-}
-
-function getU8(arr: Uint8Array, idx: number): number {
-  return arr[idx] ?? 0;
 }
 
 function resolveSatTierInline(
@@ -387,7 +375,7 @@ export function stepPopulationMoveInOut(
   const resSlots = index.residentialSlots;
 
   for (let i = 0; i < resSlots.length; i++) {
-    const slot = getI32(resSlots, i);
+    const slot = i32At(resSlots, i);
     const b = all[slot];
     if (!isResidentialEligibleForMove(b)) continue;
     const sat = runtimes[slot]?.satisfaction ?? defaultSat;
@@ -695,13 +683,13 @@ function subtractMultiStarEmployerAssigned(
   table: readonly (readonly number[])[],
 ): void {
   for (let edu = 3; edu >= 0; edu--) {
-    let rem = getI32(empAssigned, base + edu);
+    let rem = i32At(empAssigned, base + edu);
     if (rem <= 0) continue;
     const tiers = table[edu];
     if (!tiers) continue;
     for (const s of tiers) {
       if (rem <= 0) break;
-      const avail = getI32(empOpen, base + s);
+      const avail = i32At(empOpen, base + s);
       if (avail <= 0) continue;
       const take = rem < avail ? rem : avail;
       empOpen[base + s] = avail - take;
@@ -724,10 +712,10 @@ function computeSingleEmployerOpenMask(
   empOpen[base + 3] = j[3];
   if ((j[1] | j[2] | j[3]) === 0) {
     const sum =
-      getI32(empAssigned, base) +
-      getI32(empAssigned, base + 1) +
-      getI32(empAssigned, base + 2) +
-      getI32(empAssigned, base + 3);
+      i32At(empAssigned, base) +
+      i32At(empAssigned, base + 1) +
+      i32At(empAssigned, base + 2) +
+      i32At(empAssigned, base + 3);
     empOpen[base] = j[0] > sum ? j[0] - sum : 0;
   } else {
     const table =
@@ -735,10 +723,10 @@ function computeSingleEmployerOpenMask(
     subtractMultiStarEmployerAssigned(empOpen, empAssigned, base, table);
   }
   let mask = 0;
-  if (getI32(empOpen, base) > 0) mask |= 1;
-  if (getI32(empOpen, base + 1) > 0) mask |= 2;
-  if (getI32(empOpen, base + 2) > 0) mask |= 4;
-  if (getI32(empOpen, base + 3) > 0) mask |= 8;
+  if (i32At(empOpen, base) > 0) mask |= 1;
+  if (i32At(empOpen, base + 1) > 0) mask |= 2;
+  if (i32At(empOpen, base + 2) > 0) mask |= 4;
+  if (i32At(empOpen, base + 3) > 0) mask |= 8;
   return mask;
 }
 
@@ -752,7 +740,7 @@ function computeEmployerOpenByStarIntoBuf(
   const all = index.all;
   const empSlots = index.employerSlots;
   for (let i = 0; i < empSlots.length; i++) {
-    const slot = getI32(empSlots, i);
+    const slot = i32At(empSlots, i);
     const b = all[slot];
     const base = slot << 2;
     if (!b || (b.status !== 'active' && b.status !== 'vacating')) {
@@ -798,16 +786,16 @@ function registerEmployerSlotInIndex(
     distB: contact.distB,
   };
   for (let t = 0; t < 4; t++) {
-    const open = getI32(empIndex.openBySlotStar, base + t);
+    const open = i32At(empIndex.openBySlotStar, base + t);
     if (open <= 0) continue;
     empIndex.byTierZone[t]?.[zIdx]?.push(slot);
-    empIndex.openByCompTier[compBase + t] = getI32(empIndex.openByCompTier, compBase + t) + open;
+    empIndex.openByCompTier[compBase + t] = i32At(empIndex.openByCompTier, compBase + t) + open;
     buckets.seedsByTier[t]?.push(seed);
   }
-  const o2 = getI32(empIndex.openBySlotStar, base + 2);
+  const o2 = i32At(empIndex.openBySlotStar, base + 2);
   if (b.type === 'industrial' && o2 > 0) {
     empIndex.openInd3ByComp[contact.componentId] =
-      getI32(empIndex.openInd3ByComp, contact.componentId) + o2;
+      i32At(empIndex.openInd3ByComp, contact.componentId) + o2;
     if (buckets.hasVocational) buckets.ind3Seeds.push(seed);
   }
 }
@@ -853,13 +841,13 @@ function buildEmployerSpatialIndexAndSeeds(
   const empSlots = index.employerSlots;
 
   for (let i = 0; i < empSlots.length; i++) {
-    const slot = getI32(empSlots, i);
+    const slot = i32At(empSlots, i);
     const base = slot << 2;
     const anyOpen =
-      getI32(openBySlotStar, base) |
-      getI32(openBySlotStar, base + 1) |
-      getI32(openBySlotStar, base + 2) |
-      getI32(openBySlotStar, base + 3);
+      i32At(openBySlotStar, base) |
+      i32At(openBySlotStar, base + 1) |
+      i32At(openBySlotStar, base + 2) |
+      i32At(openBySlotStar, base + 3);
     if (anyOpen === 0) continue;
     const b = all[slot];
     if (!b || !isObjectOperational(b.status)) continue;
@@ -878,8 +866,8 @@ function hasAnyOpenJobsInComp(
   indOnly: boolean,
 ): boolean {
   if (compId < 0 || compId >= empIndex.compCount) return false;
-  if (indOnly) return getI32(empIndex.openInd3ByComp, compId) > 0;
-  return getI32(empIndex.openByCompTier, compId * 4 + tier) > 0;
+  if (indOnly) return i32At(empIndex.openInd3ByComp, compId) > 0;
+  return i32At(empIndex.openByCompTier, compId * 4 + tier) > 0;
 }
 
 function consumeEmployerOpenSlot(
@@ -889,13 +877,13 @@ function consumeEmployerOpenSlot(
   take: number,
 ): void {
   const key = (empSlot << 2) + tier;
-  empIndex.openBySlotStar[key] = Math.max(0, getI32(empIndex.openBySlotStar, key) - take);
+  empIndex.openBySlotStar[key] = Math.max(0, i32At(empIndex.openBySlotStar, key) - take);
   const compId = empIndex.empCompId[empSlot] ?? -1;
   if (compId < 0 || compId >= empIndex.compCount) return;
   const idx = compId * 4 + tier;
-  empIndex.openByCompTier[idx] = Math.max(0, getI32(empIndex.openByCompTier, idx) - take);
-  if (tier === 2 && getU8(empIndex.empIsInd, empSlot) !== 0) {
-    empIndex.openInd3ByComp[compId] = Math.max(0, getI32(empIndex.openInd3ByComp, compId) - take);
+  empIndex.openByCompTier[idx] = Math.max(0, i32At(empIndex.openByCompTier, idx) - take);
+  if (tier === 2 && u8At(empIndex.empIsInd, empSlot) !== 0) {
+    empIndex.openInd3ByComp[compId] = Math.max(0, i32At(empIndex.openInd3ByComp, compId) - take);
   }
 }
 
@@ -904,14 +892,14 @@ function estimateSlotRoadDist(
   empSlot: number,
   resContact: RoadContact,
 ): number {
-  if (getU32(empIndex.empSegId, empSlot) === resContact.segmentId) {
-    return Math.abs(getU16(empIndex.empPos, empSlot) - resContact.pos);
+  if (u32At(empIndex.empSegId, empSlot) === resContact.segmentId) {
+    return Math.abs(u16At(empIndex.empPos, empSlot) - resContact.pos);
   }
   const resX = resContact.roadTile & 255;
   const resY = resContact.roadTile >> 8;
   return (
-    Math.abs(resX - getU8(empIndex.empRoadX, empSlot)) +
-    Math.abs(resY - getU8(empIndex.empRoadY, empSlot))
+    Math.abs(resX - u8At(empIndex.empRoadX, empSlot)) +
+    Math.abs(resY - u8At(empIndex.empRoadY, empSlot))
   );
 }
 
@@ -930,10 +918,10 @@ function isExistingEmployerEligible(
   empSlot: number,
   params: { resContact: RoadContact; tier: number; indOnly: boolean },
 ): boolean {
-  if (empSlot < 0 || getI32(empIndex.openBySlotStar, (empSlot << 2) + params.tier) <= 0) {
+  if (empSlot < 0 || i32At(empIndex.openBySlotStar, (empSlot << 2) + params.tier) <= 0) {
     return false;
   }
-  if (params.indOnly && getU8(empIndex.empIsInd, empSlot) === 0) return false;
+  if (params.indOnly && u8At(empIndex.empIsInd, empSlot) === 0) return false;
   return (empIndex.empCompId[empSlot] ?? -1) === params.resContact.componentId;
 }
 
@@ -976,10 +964,10 @@ function scanTierZoneBucketWithPrune(
   let write = 0;
 
   for (const empSlot of bucket) {
-    if (getI32(openArr, (empSlot << 2) + query.tier) <= 0) continue;
+    if (i32At(openArr, (empSlot << 2) + query.tier) <= 0) continue;
     bucket[write] = empSlot;
     write += 1;
-    if (query.indOnly && getU8(isIndArr, empSlot) === 0) continue;
+    if (query.indOnly && u8At(isIndArr, empSlot) === 0) continue;
     if ((compArr[empSlot] ?? -1) !== resComp) continue;
     const d = estimateSlotRoadDist(empIndex, empSlot, resContact);
     const empId = all[empSlot]?.id ?? -1;
@@ -1068,7 +1056,7 @@ function resolveNearestOpenEmployerForTier(
   const q = queryNearestSourceFromContact(shortest, params.resContact);
   if (q.sourceId >= 0 && q.dist < ROAD_DIST_INF) {
     const empSlot = lookupBuildingDenseSlot(empIndex.index, q.sourceId);
-    if (empSlot >= 0 && getI32(empIndex.openBySlotStar, (empSlot << 2) + params.tier) > 0) {
+    if (empSlot >= 0 && i32At(empIndex.openBySlotStar, (empSlot << 2) + params.tier) > 0) {
       return { empId: q.sourceId, empSlot, dist: q.dist };
     }
   }
@@ -1132,7 +1120,7 @@ function assignBatchToSingleTier(
   while (rem > 0) {
     const chosen = chooseEmployerForSingleStep(ctx);
     if (!chosen || chosen.empSlot < 0) break;
-    const avail = getI32(ctx.empIndex.openBySlotStar, (chosen.empSlot << 2) + ctx.tier);
+    const avail = i32At(ctx.empIndex.openBySlotStar, (chosen.empSlot << 2) + ctx.tier);
     if (avail <= 0) break;
 
     const take = rem < avail ? rem : avail;
@@ -1175,13 +1163,13 @@ export interface JobMatchingSession {
 function sumHouseUnassigned(res: SyncBuilding, base: number, resArr: Int32Array): number {
   const r = res.residentsByEdu;
   let sum = 0;
-  const d0 = r[0] - getI32(resArr, base);
+  const d0 = r[0] - i32At(resArr, base);
   if (d0 > 0) sum += d0;
-  const d1 = r[1] - getI32(resArr, base + 1);
+  const d1 = r[1] - i32At(resArr, base + 1);
   if (d1 > 0) sum += d1;
-  const d2 = r[2] - getI32(resArr, base + 2);
+  const d2 = r[2] - i32At(resArr, base + 2);
   if (d2 > 0) sum += d2;
-  const d3 = r[3] - getI32(resArr, base + 3);
+  const d3 = r[3] - i32At(resArr, base + 3);
   if (d3 > 0) sum += d3;
   return sum;
 }
@@ -1195,7 +1183,7 @@ function collectUnassignedResidentialSlots(
   const all = index.all;
   const resSlots = index.residentialSlots;
   for (let i = 0; i < resSlots.length; i++) {
-    const slot = getI32(resSlots, i);
+    const slot = i32At(resSlots, i);
     const res = all[slot];
     if (!res || res.status === 'constructing' || res.status === 'vacating') continue;
     const u = sumHouseUnassigned(res, slot << 2, resArr);
@@ -1235,7 +1223,7 @@ function countTotalUnassignedOnly(index: BuildingDenseIndex, resArr: Int32Array)
   const all = index.all;
   const resSlots = index.residentialSlots;
   for (let i = 0; i < resSlots.length; i++) {
-    const slot = getI32(resSlots, i);
+    const slot = i32At(resSlots, i);
     const res = all[slot];
     if (!res || res.status === 'constructing' || res.status === 'vacating') continue;
     totalUnassigned += sumHouseUnassigned(res, slot << 2, resArr);
@@ -1376,7 +1364,7 @@ function matchSingleHouseInSession(
   for (let edu = 3; edu >= 0; edu--) {
     const unassigned = Math.max(
       0,
-      atZero(res.residentsByEdu, edu) - getI32(session.resAssignedEdu, base + edu),
+      atZero(res.residentsByEdu, edu) - i32At(session.resAssignedEdu, base + edu),
     );
     if (unassigned <= 0) continue;
     if (!resContact) {
@@ -1463,7 +1451,7 @@ function commitJobSwitchMove(
   if (!target.existingEmpIds.has(target.empId) && target.existingEmpIds.size >= target.maxEmps) {
     return 0;
   }
-  const avail = getI32(target.empIndex.openBySlotStar, (target.empSlot << 2) + target.tier);
+  const avail = i32At(target.empIndex.openBySlotStar, (target.empSlot << 2) + target.tier);
   if (avail <= 0) return 0;
 
   const move = Math.min(target.moveMax, avail);
@@ -1706,7 +1694,7 @@ export function stepDailyJobSwitch(
   if (slotHouses.length === 0) return { switchedUnderemployed: 0, switchedLongCommute: 0 };
 
   const jobCache = getJobAssignmentsCache(state, index, config.growth.longCommuteThresholdMinutes);
-  const neededTiersMask = hoursPerDay === 24 ? getU8(jobCache.slot24NeededTiersMask, slot) : 0x0f;
+  const neededTiersMask = hoursPerDay === 24 ? u8At(jobCache.slot24NeededTiersMask, slot) : 0x0f;
   if ((neededTiersMask & index.nonZeroJobStarMask) === 0) {
     return { switchedUnderemployed: 0, switchedLongCommute: 0 };
   }

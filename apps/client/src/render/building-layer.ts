@@ -11,6 +11,7 @@ import type {
   ReadonlyRoadRenderSnapshot,
 } from '../game/city-sim-bridge';
 import {
+  chunkIndexOfBuilding,
   drawBuildingOutlineSet,
   drawDetailedBuilding,
   drawDynamicBuildingStatusOverlay,
@@ -19,7 +20,7 @@ import {
   drawZoneDemolishPreviewOverlay,
 } from './building-draw';
 import type { ChunkCoord } from './chunk-atlas';
-import { CHUNK_TILES, CHUNKS_PER_AXIS, type MapRenderMode, TOTAL_CHUNKS } from './map-camera';
+import { CHUNKS_PER_AXIS, type MapRenderMode, TOTAL_CHUNKS } from './map-camera';
 
 export { buildBakedBuildingColorLookup, computeBuildingFootprintQuad } from './building-draw';
 
@@ -37,10 +38,21 @@ export interface BuildingLayerStats {
   readonly starFlashCount: number;
 }
 
-function chunkIndexOfBuilding(b: ReadonlyBuildingRenderItem): number {
-  const cx = Math.max(0, Math.min(CHUNKS_PER_AXIS - 1, Math.floor(b.anchorX / CHUNK_TILES)));
-  const cy = Math.max(0, Math.min(CHUNKS_PER_AXIS - 1, Math.floor(b.anchorY / CHUNK_TILES)));
-  return cy * CHUNKS_PER_AXIS + cx;
+/** 楼宇动态覆盖层的建造/拆除预览入参。 */
+export interface BuildingLayerPreviewInput {
+  readonly zonePreview?: ZoneBrushPreview | null;
+  readonly zoneDemolishPreview?: ZoneOrBuildingDemolishPreview | null;
+  readonly extraDangerBuildingIds?: readonly number[];
+}
+
+function areNumberListsEqual(a: readonly number[] | null, b: readonly number[] | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function indexBuildingsByChunk(
@@ -132,35 +144,46 @@ export class BuildingLayer {
     this.redrawOverlayIfNeeded();
   }
 
-  /** 设置 D5 分区画刷预览虚影。 */
-  setZoneBrushPreview(preview: ZoneBrushPreview | null): void {
+  /** 一次性更新分区画刷虚影、推土机拆分区/楼红框与额外征收/拆除建筑 ID，并仅重绘一次覆盖层。 */
+  setBuildPreview(preview: BuildingLayerPreviewInput | null): void {
     if (this.destroyed) return;
-    this.zonePreview = preview;
+    const nextZonePreview = preview?.zonePreview ?? null;
+    const nextZoneDemolishPreview = preview?.zoneDemolishPreview ?? null;
+    const nextExtraDangerIds = preview?.extraDangerBuildingIds ?? [];
+    if (this.isSameBuildPreview(nextZonePreview, nextZoneDemolishPreview, nextExtraDangerIds)) {
+      return;
+    }
+    this.zonePreview = nextZonePreview;
+    this.zoneDemolishPreview = nextZoneDemolishPreview;
+    this.extraDangerBuildingIds = nextExtraDangerIds;
     this.overlayDirty = true;
     this.redrawOverlayIfNeeded();
   }
 
-  /** 设置推土机“分区 + 楼”拆除预览红框。 */
-  setZoneDemolishPreview(preview: ZoneOrBuildingDemolishPreview | null): void {
-    if (this.destroyed) return;
-    this.zoneDemolishPreview = preview;
-    this.overlayDirty = true;
-    this.redrawOverlayIfNeeded();
-  }
-
-  /** 同步道路/推土机征收或拆除建筑 ID，确保红框绘制在楼宇立体图形之上。 */
-  setExtraDangerBuildingIds(ids: readonly number[]): void {
-    if (this.destroyed) return;
-    this.extraDangerBuildingIds = ids;
-    this.overlayDirty = true;
-    this.redrawOverlayIfNeeded();
+  private isSameBuildPreview(
+    zonePreview: ZoneBrushPreview | null,
+    zoneDemolishPreview: ZoneOrBuildingDemolishPreview | null,
+    extraDangerBuildingIds: readonly number[],
+  ): boolean {
+    return (
+      this.zonePreview === zonePreview &&
+      this.zoneDemolishPreview === zoneDemolishPreview &&
+      areNumberListsEqual(this.extraDangerBuildingIds, extraDangerBuildingIds)
+    );
   }
 
   /** 设置选中楼宇或农田金边高亮（E1/E2/E6）。 */
   setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void {
     if (this.destroyed) return;
+    const nextTiles = tiles ?? null;
+    if (
+      this.selectedBuildingId === buildingId &&
+      areNumberListsEqual(this.selectedTiles, nextTiles)
+    ) {
+      return;
+    }
     this.selectedBuildingId = buildingId;
-    this.selectedTiles = tiles ?? null;
+    this.selectedTiles = nextTiles;
     this.overlayDirty = true;
     this.redrawOverlayIfNeeded();
   }
@@ -168,6 +191,7 @@ export class BuildingLayer {
   /** 设置空分区同块轮廓高亮（E12）。 */
   setHighlightedEmptyZoneTiles(tiles: readonly number[] | null): void {
     if (this.destroyed) return;
+    if (areNumberListsEqual(this.highlightedEmptyZoneTiles, tiles)) return;
     this.highlightedEmptyZoneTiles = tiles;
     this.overlayDirty = true;
     this.redrawOverlayIfNeeded();
