@@ -16,6 +16,7 @@ import {
   packNavigableBits,
   type TerrainData,
   WATER_NONE,
+  WATER_RIVER,
 } from '@city-link/terrain/codec';
 import { describe, expect, it, vi } from 'vitest';
 import { type BuildSyncBatchInput, createBuildController } from './build-controller';
@@ -571,5 +572,373 @@ describe('build-controller 建造、清森林、拆除、撤销与检查状态�
 
     expect(ctrl.cancelConstructionSite(built.createdConstructionIds[0] ?? 0, 25_000).ok).toBe(true);
     expect(mockSync.batches[3]?.flushImmediately).toBe(true);
+  });
+
+  it('分区刷：四卡启用、密度锁（Lv3/Lv6）、农业 Lv2 锁、水面过滤/坡格/清林预付、资金不足与 10 秒撤销', () => {
+    const f1 = tileIndexOf(22, 21, SIM_MAP_SIZE);
+    const terrain = makeTestTerrain({ forestTiles: [f1] });
+    terrain.surface[tileIndexOf(20, 21, SIM_MAP_SIZE)] = encodeSurfaceByte(
+      WATER_RIVER,
+      false,
+      MINERAL_NONE,
+    );
+    const stride = SIM_MAP_SIZE + 1;
+    terrain.heights[21 * stride + 24] = 1;
+    terrain.heights[22 * stride + 24] = 1;
+
+    const lv1Ctrl = createBuildController({
+      session: createCitySimSession({ terrain, money: 500_000, level: 1 }),
+      nowMs: () => 1_000,
+    });
+    expect(
+      lv1Ctrl
+        .getSnapshot(1_000)
+        .catalogByCategory.zones.every((c) => c.implemented && c.activeTool),
+    ).toBe(true);
+    expect(lv1Ctrl.selectTool('zone_agriculture')).toEqual({
+      ok: false,
+      errorCode: 'LEVEL_LOCKED',
+      requiredLevel: 2,
+    });
+    expect(lv1Ctrl.setZoneDensityCap('medium')).toEqual({
+      ok: false,
+      locked: true,
+      unlockLevel: 3,
+    });
+    expect(lv1Ctrl.setZoneDensityCap('high')).toEqual({ ok: false, locked: true, unlockLevel: 6 });
+
+    const session = createCitySimSession({ terrain, money: 3_000, level: 3 });
+    const state = session.getState();
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 8 }, (_, i) => tileIndexOf(19 + i, 20, SIM_MAP_SIZE)),
+    });
+    rebuildRoadGridAndGraph(state);
+
+    const mockSync = makeMockSync();
+    const ctrl = createBuildController({
+      session,
+      syncController: mockSync.sink,
+      nowMs: () => 10_000,
+    });
+    expect(ctrl.setZoneDensityCap('medium')).toEqual({
+      ok: true,
+      locked: false,
+      densityCap: 'medium',
+    });
+    expect(ctrl.selectTool('zone_residential')).toEqual({ ok: true, tool: 'zone_residential' });
+
+    ctrl.beginStroke(20, 21);
+    ctrl.updateStroke(23, 21);
+    ctrl.endStroke();
+
+    const preview = ctrl.getSnapshot(10_000).zonePreview;
+    expect(preview).toMatchObject({
+      canConfirm: false,
+      forestPrepayTiles: [f1],
+    });
+    expect(preview?.excludedWaterTiles).toContain(tileIndexOf(20, 21, SIM_MAP_SIZE));
+    expect(preview?.tileIndices).toHaveLength(3);
+    expect(preview?.slopeTiles).toContain(tileIndexOf(23, 21, SIM_MAP_SIZE));
+    expect(ctrl.confirmPreview(10_000)).toMatchObject({
+      ok: false,
+      errorCode: 'INSUFFICIENT_FUNDS',
+    });
+
+    ctrl.cancelActiveStroke();
+    expect(ctrl.getSnapshot(10_000).zonePreview).toBeNull();
+
+    session.setMoney(500_000);
+    ctrl.beginStroke(20, 21);
+    ctrl.updateStroke(23, 21);
+    ctrl.endStroke();
+    expect(ctrl.confirmPreview(10_000).ok).toBe(true);
+    expect(mockSync.batches[0]?.changes?.clearedForestTiles).toBe(0);
+
+    expect(ctrl.undoLast(19_900).ok).toBe(true);
+    expect(session.getState().money).toBe(500_000);
+    expect(session.getState().zoneGrid[tileIndexOf(21, 21, SIM_MAP_SIZE)]).toBe(0);
+
+    ctrl.beginStroke(21, 21);
+    ctrl.updateStroke(22, 21);
+    ctrl.endStroke();
+    expect(ctrl.confirmPreview(20_000).ok).toBe(true);
+    expect(ctrl.undoLast(30_100)).toEqual({ ok: false, errorCode: 'UNDO_EXPIRED' });
+  });
+
+  it('分区重刷三情形（同密0费/升密差价/降密不退款）与换类征收', () => {
+    const terrain = makeTestTerrain();
+    const session = createCitySimSession({ terrain, money: 1_000_000, level: 6 });
+    const state = session.getState();
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 8 }, (_, i) => tileIndexOf(10 + i, 10, SIM_MAP_SIZE)),
+    });
+    rebuildRoadGridAndGraph(state);
+
+    const ctrl = createBuildController({ session, nowMs: () => 1_000 });
+    ctrl.selectTool('zone_residential');
+    ctrl.setZoneDensityCap('low');
+    ctrl.beginStroke(11, 11);
+    ctrl.updateStroke(12, 12);
+    ctrl.endStroke();
+    expect(ctrl.confirmPreview(1_000).ok).toBe(true);
+
+    // 同类同密重刷：0 费、无变更
+    ctrl.beginStroke(11, 11);
+    ctrl.updateStroke(12, 12);
+    ctrl.endStroke();
+    expect(ctrl.getSnapshot(2_000).zonePreview).toMatchObject({
+      changedTileCount: 0,
+      totalCost: 0,
+    });
+
+    // 同类升密：仅收差价
+    ctrl.setZoneDensityCap('medium');
+    expect(ctrl.getSnapshot(2_000).zonePreview).toMatchObject({ changedTileCount: 4 });
+    expect(ctrl.confirmPreview(2_000).ok).toBe(true);
+
+    // 同类降密：0 费、不退款
+    ctrl.setZoneDensityCap('low');
+    ctrl.beginStroke(11, 11);
+    ctrl.updateStroke(12, 12);
+    ctrl.endStroke();
+    expect(ctrl.getSnapshot(3_000).zonePreview).toMatchObject({
+      totalCost: 0,
+      hasDowngradeNoRefund: true,
+    });
+    expect(ctrl.confirmPreview(3_000).ok).toBe(true);
+
+    // 换类分区征收旧住宅楼
+    upsertBuilding(state, {
+      id: 710,
+      type: 'residential',
+      anchorX: 11,
+      anchorY: 11,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 3,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [10, 6, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    session.notifyStateMutated();
+
+    ctrl.selectTool('zone_commercial');
+    ctrl.beginStroke(11, 11);
+    ctrl.updateStroke(12, 12);
+    ctrl.endStroke();
+    expect(ctrl.getSnapshot(4_000).zonePreview).toMatchObject({
+      expropriatedBuildingIds: [710],
+      expropriatedBuildingCount: 1,
+      expropriatedAffectedCount: 16,
+    });
+    expect(ctrl.confirmPreview(4_000).ok).toBe(true);
+    expect(state.buildings.get(710)?.status).toBe('vacating');
+
+    expect(ctrl.undoLast(5_000).ok).toBe(true);
+    expect(state.buildings.get(710)?.status).toBe('active');
+  });
+
+  it('推土机拆“分区 + 楼”：点选单栋楼与矩形框选、负资金免费可用、10 秒撤销与到期清分区', () => {
+    const terrain = makeTestTerrain();
+    const session = createCitySimSession({ terrain, money: 1_000_000, level: 4 });
+    const state = session.getState();
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 8 }, (_, i) => tileIndexOf(10 + i, 10, SIM_MAP_SIZE)),
+    });
+    rebuildRoadGridAndGraph(state);
+
+    const ctrl = createBuildController({ session, nowMs: () => 1_000 });
+    ctrl.selectTool('zone_residential');
+    ctrl.beginStroke(11, 11);
+    ctrl.updateStroke(12, 12);
+    ctrl.endStroke();
+    expect(ctrl.confirmPreview(1_000).ok).toBe(true);
+
+    upsertBuilding(state, {
+      id: 711,
+      type: 'residential',
+      anchorX: 11,
+      anchorY: 11,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 3,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [10, 6, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    session.notifyStateMutated();
+
+    session.setMoney(-80_000);
+    ctrl.selectTool('demolish');
+    ctrl.tapDemolishTile(11, 11);
+    expect(ctrl.getSnapshot(6_000).zoneDemolishPreview).toMatchObject({
+      buildingIds: [711],
+      canAfford: true,
+      totalCost: 0,
+    });
+    expect(ctrl.confirmDemolish(6_000).ok).toBe(true);
+    expect(state.buildings.get(711)?.status).toBe('demolishing');
+    expect(ctrl.undoLast(9_000).ok).toBe(true);
+    expect(state.buildings.get(711)?.status).toBe('active');
+
+    ctrl.beginStroke(11, 11);
+    ctrl.updateStroke(12, 12);
+    ctrl.endStroke();
+    expect(ctrl.confirmDemolish(10_000).ok).toBe(true);
+    const stepFinal = session.stepFrame(20_200);
+    expect(stepFinal.syncChanges?.buildingsRemove).toContain(711);
+    expect(state.buildings.has(711)).toBe(false);
+    expect(state.zoneGrid[tileIndexOf(11, 11, SIM_MAP_SIZE)]).toBe(0);
+  });
+
+  it('点选优先级（工地>设施>楼>路口>路段>空分区格）与 E1/E2/E6/E12 完整输出', () => {
+    const terrain = makeTestTerrain();
+    const session = createCitySimSession({ terrain, money: 500_000, level: 4 });
+    const state = session.getState();
+
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 12 }, (_, i) => tileIndexOf(10 + i, 10, SIM_MAP_SIZE)),
+    });
+    rebuildRoadGridAndGraph(state);
+
+    const ctrl = createBuildController({ session, nowMs: () => 1_000 });
+    ctrl.selectTool('zone_residential');
+    ctrl.beginStroke(10, 11);
+    ctrl.updateStroke(12, 11);
+    ctrl.endStroke();
+    expect(ctrl.confirmPreview(1_000).ok).toBe(true);
+
+    const e12 = ctrl.inspectTile(tileIndexOf(11, 11, SIM_MAP_SIZE), 2_000);
+    expect(e12).toMatchObject({
+      kind: 'empty_zone',
+      diagnosis: { zone: 'residential', missingWater: true },
+    });
+    expect(e12?.kind === 'empty_zone' ? e12.contiguousTiles.length : 0).toBe(3);
+
+    upsertBuilding(state, {
+      id: 801,
+      type: 'residential',
+      anchorX: 14,
+      anchorY: 11,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [8, 4, 2, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    upsertBuilding(state, {
+      id: 802,
+      type: 'industrial',
+      anchorX: 16,
+      anchorY: 11,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'buildingMaterial',
+      variant: 0,
+      styleSeed: 2,
+      growthCount: 1,
+      density: 'low',
+      stars: 2,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [10, 6, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    upsertBuilding(state, {
+      id: 803,
+      type: 'agricultural',
+      anchorX: 18,
+      anchorY: 11,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'grain',
+      variant: 0,
+      styleSeed: 3,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [4, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    session.notifyStateMutated();
+
+    expect(ctrl.inspectTile(tileIndexOf(14, 11, SIM_MAP_SIZE), 2_000)).toMatchObject({
+      kind: 'building',
+      building: { type: 'residential', totalResidents: 14 },
+    });
+    expect(ctrl.inspectTile(tileIndexOf(16, 11, SIM_MAP_SIZE), 2_000)).toMatchObject({
+      kind: 'building',
+      building: {
+        type: 'industrial',
+        missingChannel: 'riverPort',
+        sellDestinationText: '销往本城',
+      },
+    });
+    expect(ctrl.inspectTile(tileIndexOf(18, 11, SIM_MAP_SIZE), 2_000)).toMatchObject({
+      kind: 'farm',
+      building: { category: 'grain' },
+    });
+
+    upsertFacility(state, {
+      id: 950,
+      kind: 'public_service',
+      subtype: 'police_station',
+      level: 1,
+      anchorX: 14,
+      anchorY: 11,
+      width: 1,
+      depth: 1,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    expect(ctrl.inspectTile(tileIndexOf(14, 11, SIM_MAP_SIZE), 2_000)?.kind).toBe('facility');
+
+    upsertConstruction(state, {
+      id: 951,
+      objectId: 950,
+      kind: 'build',
+      fromLevel: 0,
+      toLevel: 1,
+      paid: 10_000,
+      startedAt: 1_000,
+      finishAt: 20_000,
+      undoUntil: 11_000,
+    });
+    expect(ctrl.inspectTile(tileIndexOf(14, 11, SIM_MAP_SIZE), 2_000)?.kind).toBe('construction');
   });
 });

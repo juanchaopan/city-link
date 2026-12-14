@@ -1,13 +1,18 @@
 import {
   addRoadSegment,
+  applyZoneBrush,
   commitDemolish,
   commitRoadPlan,
   createInitialCitySave,
   decodeCitySave,
   encodeCitySave,
+  isForestCleared,
+  isZoneForestPaid,
   previewDemolish,
   previewRoadPlan,
   rebuildRoadGridAndGraph,
+  recomputeUtilities,
+  SAVE_SCHEMA_VERSION,
   setForestCleared,
   setIntersectionOverride,
   SIM_MAP_SIZE,
@@ -24,13 +29,16 @@ import {
   type TerrainData,
   WATER_NONE,
 } from '@city-link/terrain/codec';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   collectChunksForTiles,
   COMPLETION_FLASH_DURATION_MS,
   createCitySimSession,
+  ensureDemoStarterUtilities,
+  STAR_UPGRADE_FLASH_DURATION_MS,
   toSimTerrainView,
 } from './city-sim-bridge';
+import { createSyncController } from './sync-controller';
 
 function makeFlatTerrain(forestTiles: number[] = []): TerrainData {
   const size = SIM_MAP_SIZE;
@@ -61,6 +69,43 @@ function makeFlatTerrain(forestTiles: number[] = []): TerrainData {
   };
 }
 
+function makeForestBlockTiles(x0: number, y0: number, x1: number, y1: number): number[] {
+  const out: number[] = [];
+  for (let y = y0; y <= y1; y += 1) {
+    for (let x = x0; x <= x1; x += 1) {
+      out.push(tileIndexOf(x, y, SIM_MAP_SIZE));
+    }
+  }
+  return out;
+}
+
+function drainHourlyPipelineFrames(
+  session: ReturnType<typeof createCitySimSession>,
+  startMs: number,
+): {
+  frames: number;
+  totalHourlySteps: number;
+  sawBuildingUpsert: boolean;
+  reportedClearedForestTiles: number;
+  endMs: number;
+} {
+  let frames = 0;
+  let totalHourlySteps = 0;
+  let sawBuildingUpsert = false;
+  let reportedClearedForestTiles = 0;
+  let nowMs = startMs;
+  while (frames < 30) {
+    const res = session.stepFrame(nowMs);
+    frames += 1;
+    totalHourlySteps += res.tick.hourlyStepsRun;
+    sawBuildingUpsert = sawBuildingUpsert || (res.syncChanges?.buildingsUpsert?.length ?? 0) > 0;
+    reportedClearedForestTiles += res.syncChanges?.clearedForestTiles ?? 0;
+    if (res.tick.pendingHourlySteps === 0) break;
+    nowMs += 16;
+  }
+  return { frames, totalHourlySteps, sawBuildingUpsert, reportedClearedForestTiles, endMs: nowMs };
+}
+
 describe('city-sim-bridge 城市模拟桥接层', () => {
   it('每帧按 4 ms 预算分片推进整点/全天任务，超预算步骤留待下一帧续跑', () => {
     let perfClock = 0;
@@ -69,6 +114,7 @@ describe('city-sim-bridge 城市模拟桥接层', () => {
       clockOriginMs: 0,
       frameBudgetMs: 4,
       perfNow: () => perfClock,
+      enableHourlyPipeline: false,
     });
 
     const ran: string[] = [];
@@ -259,7 +305,7 @@ describe('city-sim-bridge 城市模拟桥接层', () => {
     rebuildRoadGridAndGraph(state);
 
     const exported = session.exportSave(9);
-    expect(exported.header.schemaVersion).toBe(2);
+    expect(exported.header.schemaVersion).toBe(3);
     expect(exported.header.saveSeq).toBe(9);
     const encoded = encodeCitySave(exported);
     const decoded = decodeCitySave(encoded.bytes);
@@ -408,5 +454,412 @@ describe('city-sim-bridge 城市模拟桥接层', () => {
 
     const stepVacDone = session.stepFrame(180_200, 40);
     expect(stepVacDone.syncChanges?.buildingsRemove).toContain(800);
+  });
+
+  it('默认挂载 22 步整点管道并在 4 ms 帧预算内分片长楼、更新需求条与人口汇总，且长楼清预付森林不报 clearedForestTiles', () => {
+    const terrain = makeFlatTerrain(makeForestBlockTiles(20, 21, 25, 23));
+    let perfClock = 0;
+    const session = createCitySimSession({
+      terrain,
+      money: 5_000_000,
+      level: 3,
+      clockOriginMs: 0,
+      frameBudgetMs: 4,
+      perfNow: () => {
+        perfClock += 1;
+        return perfClock;
+      },
+    });
+    const state = session.getState();
+
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 10 }, (_, i) => tileIndexOf(18 + i, 20, SIM_MAP_SIZE)),
+      status: 'active',
+    });
+    upsertFacility(state, {
+      id: 901,
+      kind: 'utility_plant',
+      subtype: 'water_plant',
+      level: 1,
+      anchorX: 18,
+      anchorY: 18,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    upsertFacility(state, {
+      id: 902,
+      kind: 'utility_plant',
+      subtype: 'thermal_power_plant',
+      level: 1,
+      anchorX: 21,
+      anchorY: 18,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    rebuildRoadGridAndGraph(state);
+    recomputeUtilities(state);
+
+    const brushRes = applyZoneBrush(
+      state,
+      toSimTerrainView(terrain),
+      { zone: 'residential', densityCap: 'low', rect: { x0: 20, y0: 21, x1: 25, y1: 23 } },
+      1_000,
+    );
+    expect(brushRes.ok).toBe(true);
+    expect(isZoneForestPaid(state, tileIndexOf(20, 21, SIM_MAP_SIZE))).toBe(true);
+    session.notifyStateMutated(undefined, 1_000, { zoneChanged: true });
+
+    const run = drainHourlyPipelineFrames(session, 60_000);
+    expect(run.frames).toBeGreaterThan(1);
+    expect(run.totalHourlySteps).toBe(22);
+    expect(run.sawBuildingUpsert).toBe(true);
+    // 严格遵守清森林费合同：长楼清掉预付森林格后，clearedForestBits 已置位但绝不报进 syncChanges.clearedForestTiles。
+    expect(run.reportedClearedForestTiles).toBe(0);
+    const snap = session.getRenderSnapshot(run.endMs);
+    expect(snap.buildings.length).toBeGreaterThan(0);
+    expect(snap.demandBars[0]).toBeGreaterThan(0);
+    expect(snap.zoneVersion).toBeGreaterThan(1);
+    const firstBld = snap.buildings[0];
+    expect(firstBld).toBeDefined();
+    const anchorIdx = tileIndexOf(firstBld?.anchorX ?? 0, firstBld?.anchorY ?? 0, SIM_MAP_SIZE);
+    expect(isForestCleared(state, anchorIdx)).toBe(true);
+    expect(isZoneForestPaid(state, anchorIdx)).toBe(false);
+  });
+
+  it('升星 600 ms 闪光、四类税率读写、CTSV v3 往返与旧 v2 兼容、exportSupply/unmetDemand 进同步批次', async () => {
+    const terrain = makeFlatTerrain();
+    const session = createCitySimSession({
+      terrain,
+      money: 800_000,
+      level: 4,
+      clockOriginMs: 0,
+    });
+    const state = session.getState();
+
+    // 税率读写接口
+    expect(session.getTaxRates()).toEqual({
+      residential: 'normal',
+      commercial: 'normal',
+      industrial: 'normal',
+      agricultural: 'normal',
+    });
+    session.setTaxRate('residential', 'low');
+    session.setTaxRate('industrial', 'high');
+    expect(session.getTaxRates()).toEqual({
+      residential: 'low',
+      commercial: 'normal',
+      industrial: 'high',
+      agricultural: 'normal',
+    });
+
+    // 放入一栋工厂与一栋住宅，验证升星 600 ms 闪光淡出与协议 v6 摘要进入 city.sync。
+    upsertBuilding(state, {
+      id: 501,
+      type: 'industrial',
+      anchorX: 12,
+      anchorY: 12,
+      width: 2,
+      depth: 2,
+      doorRoadId: 0,
+      category: 'consumerGood',
+      variant: 0,
+      styleSeed: 7,
+      growthCount: 1,
+      density: 'low',
+      stars: 2,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [8, 8, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    state.localMarketSnapshot.exportSupply = { 'consumerGood:2': 42 };
+    state.localMarketSnapshot.unmetDemand = { agriculture: 15, mineral: 0 };
+    session.notifyStateMutated(undefined, 10_000);
+
+    session.triggerStarUpgradeFlashes([501], 10_000);
+    const flashHalf = session.getRenderSnapshot(10_000 + STAR_UPGRADE_FLASH_DURATION_MS / 2);
+    expect(flashHalf.starUpgradeFlashes).toHaveLength(1);
+    expect(flashHalf.starUpgradeFlashes[0]?.intensity).toBeCloseTo(0.5, 2);
+    const flashGone = session.getRenderSnapshot(10_000 + STAR_UPGRADE_FLASH_DURATION_MS);
+    expect(flashGone.starUpgradeFlashes).toHaveLength(0);
+
+    // 协议 v6 summaryReport 携带 exportSupply 与 unmetDemand 进入 SyncController。
+    const capturedReports: unknown[] = [];
+    const kv = new Map<string, string>();
+    const syncCtrl = createSyncController({
+      cityId: 'city_v6_summary',
+      sessionId: 'sess_v6',
+      syncSeq: 0,
+      money: 800_000,
+      creditsApplied: 0,
+      client: {
+        syncCity: vi.fn(async (req: { readonly summaryReport: unknown }) => {
+          capturedReports.push(req.summaryReport);
+          return Promise.resolve({
+            serverTime: 20_000,
+            syncSeq: 1,
+            adjustDelta: 0,
+            adjustPending: 0,
+            cityInbox: {
+              creditSeq: 0,
+              portsVersion: 0,
+              mailVersion: 0,
+              adjustFlag: false,
+              tollPending: 0,
+            },
+            newCredits: [],
+            adResults: [],
+            immediateOpResults: [],
+            syncIntervalSec: 120,
+            freeGrantRemaining: {},
+            gameDate: 1,
+          });
+        }),
+        listCredits: vi.fn(),
+      },
+      kvStorage: {
+        get: (k) => kv.get(k) ?? null,
+        set: (k, v) => {
+          kv.set(k, v);
+        },
+        remove: (k) => {
+          kv.delete(k);
+        },
+      },
+      getSummaryReport: () => session.buildSyncSummaryReport(),
+    });
+    await syncCtrl.syncNow();
+    expect(capturedReports[0]).toEqual({
+      exportSupply: { 'consumerGood:2': 42 },
+      unmetDemand: { agriculture: 15, mineral: 0 },
+      throughRouteCongestion: [],
+    });
+    syncCtrl.dispose();
+
+    // CTSV v3 导出与重载保持税率、建筑与运行态一致。
+    const exportedV3 = session.exportSave(3);
+    expect(exportedV3.header.schemaVersion).toBe(SAVE_SCHEMA_VERSION);
+    const encodedV3 = encodeCitySave(exportedV3);
+    const sessionReload = createCitySimSession({
+      terrain,
+      initialSave: decodeCitySave(encodedV3.bytes),
+    });
+    expect(sessionReload.getTaxRates()).toEqual({
+      residential: 'low',
+      commercial: 'normal',
+      industrial: 'high',
+      agricultural: 'normal',
+    });
+    expect(sessionReload.getRenderSnapshot().buildings.map((b) => b.id)).toEqual([501]);
+
+    // 向后兼容读取旧 CTSV v2 存档（无 buildingRuntime/jobAssignments/taxByClass）。
+    const legacyV2 = createInitialCitySave({ money: 123_456, saveSeq: 2 });
+    legacyV2.header.schemaVersion = 2;
+    delete legacyV2.buildingRuntime;
+    delete legacyV2.jobAssignments;
+    delete legacyV2.localState.taxByClass;
+    const fromV2 = createCitySimSession({ terrain, initialSave: legacyV2 });
+    expect(fromV2.getState().money).toBe(123_456);
+    expect(fromV2.getTaxRates().residential).toBe('normal');
+  });
+
+  it('ensureDemoStarterUtilities 仅在空城幂等预置起手两车道与连路的一级水厂、火电厂', () => {
+    const terrain = makeFlatTerrain();
+    const session = createCitySimSession({ terrain, money: 500_000, level: 1 });
+    expect(ensureDemoStarterUtilities(session)).toBe(true);
+    // 幂等：重复调用不再新增。
+    expect(ensureDemoStarterUtilities(session)).toBe(false);
+
+    const snap = session.getRenderSnapshot();
+    expect(snap.roads).toHaveLength(1);
+    expect(snap.facilities).toHaveLength(2);
+    expect(snap.facilities.map((f) => f.subtype).sort()).toEqual([
+      'thermal_power_plant',
+      'water_plant',
+    ]);
+    // 贴路空分区格可直接获得水电掩码。
+    const roadTile = snap.roads[0]?.tiles[0] ?? 0;
+    const rx = roadTile % SIM_MAP_SIZE;
+    const ry = Math.floor(roadTile / SIM_MAP_SIZE);
+    const res = applyZoneBrush(
+      session.getState(),
+      toSimTerrainView(terrain),
+      {
+        zone: 'residential',
+        densityCap: 'low',
+        rect: { x0: rx, y0: ry + 1, x1: rx + 2, y1: ry + 1 },
+      },
+      1_000,
+    );
+    expect(res.ok).toBe(true);
+    recomputeUtilities(session.getState());
+    const diag = session.diagnoseEmptyZoneTile(tileIndexOf(rx, ry + 1, SIM_MAP_SIZE));
+    expect(diag.missingWater).toBe(false);
+    expect(diag.missingPower).toBe(false);
+    expect(diag.missingRoad).toBe(false);
+  });
+
+  it('读档后立即刷新水电、环境与就近商场掩码，且仅推进模拟秒不重建建筑静态列表', () => {
+    const terrain = makeFlatTerrain();
+    const src = createCitySimSession({ terrain, money: 2_000_000, level: 3, clockOriginMs: 0 });
+    const st = src.getState();
+    addRoadSegment(st, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 10 }, (_, i) => tileIndexOf(30 + i, 30, SIM_MAP_SIZE)),
+      status: 'active',
+    });
+    upsertFacility(st, {
+      id: 201,
+      kind: 'utility_plant',
+      subtype: 'water_plant',
+      level: 1,
+      anchorX: 30,
+      anchorY: 28,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    upsertFacility(st, {
+      id: 202,
+      kind: 'utility_plant',
+      subtype: 'thermal_power_plant',
+      level: 1,
+      anchorX: 33,
+      anchorY: 28,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    upsertBuilding(st, {
+      id: 301,
+      type: 'residential',
+      anchorX: 30,
+      anchorY: 31,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [10, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    upsertBuilding(st, {
+      id: 302,
+      type: 'commercial',
+      anchorX: 33,
+      anchorY: 31,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'retail',
+      variant: 0,
+      styleSeed: 2,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [10, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    const saved = src.exportSave(5);
+
+    // 1. 首次 initialSave 载入后不跑整点步，水电与就近商场掩码立即为真
+    const restored = createCitySimSession({ terrain, initialSave: saved, clockOriginMs: 0 });
+    const resItem = restored.getRenderSnapshot(1_000).buildings.find((b) => b.id === 301);
+    expect(resItem?.hasWater).toBe(true);
+    expect(resItem?.hasPower).toBe(true);
+    expect(resItem?.hasNearbyMall).toBe(true);
+
+    // 2. loadSave 热换档同样立即刷新派生掩码
+    const second = createCitySimSession({ terrain, clockOriginMs: 0 });
+    second.loadSave(saved);
+    const resItem2 = second.getRenderSnapshot(1_000).buildings.find((b) => b.id === 301);
+    expect(resItem2?.hasWater).toBe(true);
+    expect(resItem2?.hasPower).toBe(true);
+    expect(resItem2?.hasNearbyMall).toBe(true);
+
+    // 3. 仅推进模拟秒数（未跨整点、无事件）时，静态建筑列表缓存保持同一引用不重建
+    const snapBefore = restored.getRenderSnapshot(1_000);
+    restored.stepFrame(5_000);
+    const snapAfter = restored.getRenderSnapshot(5_000);
+    expect(snapAfter.simTime).toBe(5);
+    expect(snapAfter.buildings).toBe(snapBefore.buildings);
+  });
+
+  it('缺陷 7：搬空 120 秒期间常规帧不逐秒入队 buildingsUpsert 且不重建静态建筑列表，到期时正常移除', () => {
+    const terrain = makeFlatTerrain();
+    const session = createCitySimSession({
+      terrain,
+      money: 2_000_000,
+      level: 3,
+      clockOriginMs: 0,
+    });
+    const st = session.getState();
+    upsertBuilding(st, {
+      id: 401,
+      type: 'residential',
+      anchorX: 10,
+      anchorY: 10,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [16, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'vacating',
+      statusSince: 10_000,
+    });
+    st.jobAssignments.push({
+      residentialId: 401,
+      employerId: 402,
+      edu: 0,
+      count: 16,
+      transitRatioBps: 0,
+      commuteMinutes: 5,
+    });
+    session.notifyStateMutated(undefined, 10_000);
+
+    const initialSnap = session.getRenderSnapshot(10_000);
+    // 10s..59s（未跨 60s 整点）逐秒推进 49 帧：绝不产出 syncChanges，静态列表引用全程复用
+    for (let sec = 11; sec <= 59; sec += 1) {
+      const nowMs = sec * 1_000;
+      const step = session.stepFrame(nowMs);
+      expect(step.syncChanges).toBeNull();
+      const snap = session.getRenderSnapshot(nowMs);
+      expect(snap.buildings).toBe(initialSnap.buildings);
+    }
+
+    // 130s（statusSince 10s + 120s 到期）：产出 vacating_removed 与 buildingsRemove: [401]
+    const expired = session.stepFrame(130_000);
+    expect(expired.events.some((e) => e.type === 'vacating_removed' && e.objectId === 401)).toBe(
+      true,
+    );
+    expect(expired.syncChanges?.buildingsRemove).toEqual([401]);
+    expect(st.buildings.has(401)).toBe(false);
   });
 });

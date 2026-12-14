@@ -1,0 +1,387 @@
+import {
+  BALANCE_CONFIG_V1,
+  type BalanceConfig,
+  type ZoneBrushPreview,
+  type ZoneOrBuildingDemolishPreview,
+} from '@city-link/sim';
+import type { TerrainData } from '@city-link/terrain/codec';
+import { Container, Graphics } from 'pixi.js';
+import type {
+  ReadonlyBuildingRenderItem,
+  ReadonlyRoadRenderSnapshot,
+} from '../game/city-sim-bridge';
+import {
+  chunkIndexOfBuilding,
+  drawBuildingOutlineSet,
+  drawDetailedBuilding,
+  drawDynamicBuildingStatusOverlay,
+  drawTileSetHighlight,
+  drawZoneBrushPreviewOverlay,
+  drawZoneDemolishPreviewOverlay,
+} from './building-draw';
+import type { ChunkCoord } from './chunk-atlas';
+import { CHUNKS_PER_AXIS, type MapRenderMode, TOTAL_CHUNKS } from './map-camera';
+
+export { buildBakedBuildingColorLookup, computeBuildingFootprintQuad } from './building-draw';
+
+const SELECT_GOLD_COLOR = 0xffd147;
+const EMPTY_ZONE_OUTLINE_COLOR = 0x4dd0e1;
+const DANGER_RED_COLOR = 0xd2473a;
+
+/** 楼宇渲染层统计（用于性能回归与单测校验）。 */
+export interface BuildingLayerStats {
+  readonly activeChunkGraphicsCount: number;
+  readonly visibleChunkGraphicsCount: number;
+  readonly dirtyChunkCount: number;
+  readonly buildingCount: number;
+  readonly hasZonePreview: boolean;
+  readonly starFlashCount: number;
+}
+
+/** 楼宇动态覆盖层的建造/拆除预览入参。 */
+export interface BuildingLayerPreviewInput {
+  readonly zonePreview?: ZoneBrushPreview | null;
+  readonly zoneDemolishPreview?: ZoneOrBuildingDemolishPreview | null;
+  readonly extraDangerBuildingIds?: readonly number[];
+}
+
+function areNumberListsEqual(a: readonly number[] | null, b: readonly number[] | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+interface IndexedBuildings {
+  readonly byChunk: Map<number, ReadonlyBuildingRenderItem[]>;
+  readonly byId: Map<number, ReadonlyBuildingRenderItem>;
+  readonly nonActive: ReadonlyBuildingRenderItem[];
+}
+
+function indexBuildings(snapshot: ReadonlyRoadRenderSnapshot | null): IndexedBuildings {
+  const byChunk = new Map<number, ReadonlyBuildingRenderItem[]>();
+  const byId = new Map<number, ReadonlyBuildingRenderItem>();
+  const nonActive: ReadonlyBuildingRenderItem[] = [];
+  if (!snapshot || snapshot.buildings.length === 0) {
+    return { byChunk, byId, nonActive };
+  }
+
+  for (const b of snapshot.buildings) {
+    byId.set(b.id, b);
+    if (b.status !== 'active') nonActive.push(b);
+    const cIdx = chunkIndexOfBuilding(b);
+    const list = byChunk.get(cIdx);
+    if (list) list.push(b);
+    else byChunk.set(cIdx, [b]);
+  }
+  // 块内按等距画家顺序（anchorX + anchorY 从远到近）排序，确保 2.5D 前后遮挡正确。
+  for (const list of byChunk.values()) {
+    list.sort((a, b) => a.anchorX + a.anchorY - (b.anchorX + b.anchorY) || a.id - b.id);
+  }
+  return { byChunk, byId, nonActive };
+}
+
+/**
+ * 256×256 精细档 2.5D 模块化建筑渲染层与动态覆盖层。
+ *
+ * 严格按 16×16 分块延迟创建 `Graphics`（零逐格 Sprite），只读 `game` 状态快照，绝不修改 `game` 状态。
+ */
+export class BuildingLayer {
+  readonly view = new Container();
+  private readonly terrain: TerrainData;
+  private readonly config: BalanceConfig;
+  private readonly builtChunkLayer = new Container();
+  private readonly overlayGraphics = new Graphics();
+  private readonly chunkGraphics = new Map<number, Graphics>();
+  private readonly dirtyChunks = new Set<number>();
+  private readonly visibilityMask = new Uint8Array(TOTAL_CHUNKS);
+  private readonly nextVisibilityMask = new Uint8Array(TOTAL_CHUNKS);
+  private snapshot: ReadonlyRoadRenderSnapshot | null = null;
+  private indexedBuildingsRef: readonly ReadonlyBuildingRenderItem[] | null = null;
+  private byChunk = new Map<number, ReadonlyBuildingRenderItem[]>();
+  private byId = new Map<number, ReadonlyBuildingRenderItem>();
+  private nonActiveBuildings: ReadonlyBuildingRenderItem[] = [];
+  private hasVisibleChunks = false;
+  private zonePreview: ZoneBrushPreview | null = null;
+  private zoneDemolishPreview: ZoneOrBuildingDemolishPreview | null = null;
+  private extraDangerBuildingIds: readonly number[] = [];
+  private selectedBuildingId: number | null = null;
+  private selectedTiles: readonly number[] | null = null;
+  private highlightedEmptyZoneTiles: readonly number[] | null = null;
+  private visibleChunkGraphicsCount = 0;
+  private overlayDirty = false;
+  private destroyed = false;
+
+  constructor(terrain: TerrainData, config: BalanceConfig = BALANCE_CONFIG_V1) {
+    this.terrain = terrain;
+    this.config = config;
+    this.view.label = 'city-building-layer';
+    this.builtChunkLayer.label = 'city-building-built-chunks';
+    this.overlayGraphics.label = 'city-building-overlay';
+    this.view.addChild(this.builtChunkLayer, this.overlayGraphics);
+  }
+
+  private syncBuildingIndicesIfNeeded(snapshot: ReadonlyRoadRenderSnapshot | null): void {
+    const nextRef = snapshot?.buildings ?? null;
+    if (nextRef === this.indexedBuildingsRef) return;
+    const indexed = indexBuildings(snapshot);
+    this.byChunk = indexed.byChunk;
+    this.byId = indexed.byId;
+    this.nonActiveBuildings = indexed.nonActive;
+    this.indexedBuildingsRef = nextRef;
+  }
+
+  /** 仅刷新动态覆盖层（施工进度环、搬空红框、升星闪光、预览虚影与高亮），不标脏分块。 */
+  refreshOverlay(snapshot: ReadonlyRoadRenderSnapshot | null): void {
+    if (this.destroyed) return;
+    this.snapshot = snapshot;
+    this.syncBuildingIndicesIfNeeded(snapshot);
+    this.overlayDirty = true;
+    this.redrawOverlayIfNeeded();
+  }
+
+  /** 更新只读模拟快照，标脏变更分块与动态覆盖层；显式空数组 `[]` 仅刷新动态覆盖层。 */
+  setSnapshot(
+    snapshot: ReadonlyRoadRenderSnapshot | null,
+    dirtyChunks?: readonly { cx: number; cy: number }[],
+  ): void {
+    if (this.destroyed) return;
+    if (dirtyChunks?.length === 0) {
+      this.refreshOverlay(snapshot);
+      return;
+    }
+    const prevKeys = new Set(this.byChunk.keys());
+    this.snapshot = snapshot;
+    this.indexedBuildingsRef = null;
+    this.syncBuildingIndicesIfNeeded(snapshot);
+
+    if (dirtyChunks && dirtyChunks.length > 0) {
+      for (const c of dirtyChunks) {
+        this.markChunkDirty(c.cx, c.cy);
+      }
+    } else {
+      for (const key of prevKeys) this.dirtyChunks.add(key);
+      for (const key of this.byChunk.keys()) this.dirtyChunks.add(key);
+    }
+
+    this.overlayDirty = true;
+    this.redrawOverlayIfNeeded();
+  }
+
+  /** 一次性更新分区画刷虚影、推土机拆分区/楼红框与额外征收/拆除建筑 ID，并仅重绘一次覆盖层。 */
+  setBuildPreview(preview: BuildingLayerPreviewInput | null): void {
+    if (this.destroyed) return;
+    const nextZonePreview = preview?.zonePreview ?? null;
+    const nextZoneDemolishPreview = preview?.zoneDemolishPreview ?? null;
+    const nextExtraDangerIds = preview?.extraDangerBuildingIds ?? [];
+    if (this.isSameBuildPreview(nextZonePreview, nextZoneDemolishPreview, nextExtraDangerIds)) {
+      return;
+    }
+    this.zonePreview = nextZonePreview;
+    this.zoneDemolishPreview = nextZoneDemolishPreview;
+    this.extraDangerBuildingIds = nextExtraDangerIds;
+    this.overlayDirty = true;
+    this.redrawOverlayIfNeeded();
+  }
+
+  private isSameBuildPreview(
+    zonePreview: ZoneBrushPreview | null,
+    zoneDemolishPreview: ZoneOrBuildingDemolishPreview | null,
+    extraDangerBuildingIds: readonly number[],
+  ): boolean {
+    return (
+      this.zonePreview === zonePreview &&
+      this.zoneDemolishPreview === zoneDemolishPreview &&
+      areNumberListsEqual(this.extraDangerBuildingIds, extraDangerBuildingIds)
+    );
+  }
+
+  /** 设置选中楼宇或农田金边高亮（E1/E2/E6）。 */
+  setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void {
+    if (this.destroyed) return;
+    const nextTiles = tiles ?? null;
+    if (
+      this.selectedBuildingId === buildingId &&
+      areNumberListsEqual(this.selectedTiles, nextTiles)
+    ) {
+      return;
+    }
+    this.selectedBuildingId = buildingId;
+    this.selectedTiles = nextTiles;
+    this.overlayDirty = true;
+    this.redrawOverlayIfNeeded();
+  }
+
+  /** 设置空分区同块轮廓高亮（E12）。 */
+  setHighlightedEmptyZoneTiles(tiles: readonly number[] | null): void {
+    if (this.destroyed) return;
+    if (areNumberListsEqual(this.highlightedEmptyZoneTiles, tiles)) return;
+    this.highlightedEmptyZoneTiles = tiles;
+    this.overlayDirty = true;
+    this.redrawOverlayIfNeeded();
+  }
+
+  /** 标脏指定 16×16 分块，等待可见时按需重绘。 */
+  markChunkDirty(cx: number, cy: number): void {
+    if (this.destroyed) return;
+    if (cx < 0 || cx >= CHUNKS_PER_AXIS || cy < 0 || cy >= CHUNKS_PER_AXIS) return;
+    this.dirtyChunks.add(cy * CHUNKS_PER_AXIS + cx);
+  }
+
+  private updateVisibilityMask(visibleChunks: readonly ChunkCoord[]): boolean {
+    const first = !this.hasVisibleChunks;
+    this.nextVisibilityMask.fill(0);
+    for (const chunk of visibleChunks) {
+      this.nextVisibilityMask[chunk.index] = 1;
+    }
+    let changed = first;
+    for (let i = 0; i < TOTAL_CHUNKS; i += 1) {
+      const nextVal = this.nextVisibilityMask[i] ?? 0;
+      if (this.visibilityMask[i] !== nextVal) {
+        this.visibilityMask[i] = nextVal;
+        changed = true;
+      }
+    }
+    this.hasVisibleChunks = true;
+    return changed;
+  }
+
+  /** 按可见分块与渲染模式裁剪分块并按需重绘脏块。 */
+  update(visibleChunks: readonly ChunkCoord[], renderMode: MapRenderMode): void {
+    if (this.destroyed) return;
+    const visChanged = this.updateVisibilityMask(visibleChunks);
+    if (visChanged && this.nonActiveBuildings.length > 0) {
+      this.overlayDirty = true;
+    }
+    this.redrawOverlayIfNeeded();
+
+    if (renderMode === 'baked') {
+      this.builtChunkLayer.visible = false;
+      this.visibleChunkGraphicsCount = 0;
+      return;
+    }
+
+    this.builtChunkLayer.visible = true;
+    for (const chunk of visibleChunks) {
+      if (this.dirtyChunks.has(chunk.index)) {
+        this.rebuildChunkGraphics(chunk.index);
+      }
+    }
+
+    let visibleCount = 0;
+    for (const [idx, g] of this.chunkGraphics) {
+      const isVis = this.visibilityMask[idx] === 1;
+      g.visible = isVis;
+      if (isVis) visibleCount += 1;
+    }
+    this.visibleChunkGraphicsCount = visibleCount;
+  }
+
+  private redrawOverlayIfNeeded(): void {
+    if (!this.overlayDirty) return;
+    this.overlayDirty = false;
+    const g = this.overlayGraphics;
+    g.clear();
+
+    if (this.snapshot) {
+      drawDynamicBuildingStatusOverlay(g, this.terrain, this.snapshot, this.config, {
+        buildings: this.nonActiveBuildings,
+        visibilityMask: this.hasVisibleChunks ? this.visibilityMask : undefined,
+      });
+    }
+    if (this.zonePreview) {
+      drawZoneBrushPreviewOverlay(g, this.terrain, this.snapshot, this.zonePreview, this.byId);
+    }
+    if (this.zoneDemolishPreview) {
+      drawZoneDemolishPreviewOverlay(
+        g,
+        this.terrain,
+        this.snapshot,
+        this.zoneDemolishPreview,
+        this.byId,
+      );
+    }
+    if (this.snapshot && this.extraDangerBuildingIds.length > 0) {
+      drawBuildingOutlineSet(g, this.terrain, this.snapshot, new Set(this.extraDangerBuildingIds), {
+        strokeColor: DANGER_RED_COLOR,
+        fillAlpha: 0.24,
+        byId: this.byId,
+      });
+    }
+    this.drawSelectionHighlights(g);
+  }
+
+  private drawSelectionHighlights(g: Graphics): void {
+    if (this.highlightedEmptyZoneTiles && this.highlightedEmptyZoneTiles.length > 0) {
+      drawTileSetHighlight(
+        g,
+        this.terrain,
+        this.highlightedEmptyZoneTiles,
+        EMPTY_ZONE_OUTLINE_COLOR,
+        0.22,
+      );
+    }
+    if (this.selectedBuildingId !== null && this.snapshot) {
+      drawBuildingOutlineSet(g, this.terrain, this.snapshot, new Set([this.selectedBuildingId]), {
+        strokeColor: SELECT_GOLD_COLOR,
+        fillAlpha: 0.18,
+        byId: this.byId,
+      });
+    } else if (this.selectedTiles && this.selectedTiles.length > 0) {
+      drawTileSetHighlight(g, this.terrain, this.selectedTiles, SELECT_GOLD_COLOR, 0.2);
+    }
+  }
+
+  private rebuildChunkGraphics(chunkIdx: number): void {
+    this.dirtyChunks.delete(chunkIdx);
+    const list = this.byChunk.get(chunkIdx);
+    const existing = this.chunkGraphics.get(chunkIdx);
+
+    if (!list || list.length === 0) {
+      if (existing) {
+        existing.removeFromParent();
+        existing.destroy();
+        this.chunkGraphics.delete(chunkIdx);
+      }
+      return;
+    }
+
+    const g = existing ?? new Graphics();
+    if (!existing) {
+      this.chunkGraphics.set(chunkIdx, g);
+      this.builtChunkLayer.addChild(g);
+    }
+    g.clear();
+    const climate = this.terrain.header.climate;
+    for (const b of list) {
+      drawDetailedBuilding(g, this.terrain, b, climate);
+    }
+  }
+
+  getStats(): BuildingLayerStats {
+    return {
+      activeChunkGraphicsCount: this.chunkGraphics.size,
+      visibleChunkGraphicsCount: this.visibleChunkGraphicsCount,
+      dirtyChunkCount: this.dirtyChunks.size,
+      buildingCount: this.snapshot?.buildings.length ?? 0,
+      hasZonePreview: Boolean(this.zonePreview ?? this.zoneDemolishPreview),
+      starFlashCount: this.snapshot?.starUpgradeFlashes.length ?? 0,
+    };
+  }
+
+  /** 彻底销毁全部动态分块 Graphics 与叠层容器。 */
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    for (const g of this.chunkGraphics.values()) {
+      g.destroy();
+    }
+    this.chunkGraphics.clear();
+    this.dirtyChunks.clear();
+    this.overlayGraphics.destroy();
+    this.view.destroy({ children: true });
+  }
+}

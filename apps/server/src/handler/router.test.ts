@@ -112,19 +112,22 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
 }
 
 describe('入口路由与滑窗限流、维护模式', () => {
-  it('把 ping 和 enter 路由到对应模块并兼容协议 v4 客户端，响应附带 syncIntervalSec 与 maintenance', async () => {
+  it('把 ping 和 enter 路由到对应模块并兼容协议 v5 客户端，响应附带 syncIntervalSec 与 maintenance', async () => {
     const handle = createRouter(createStubServices());
 
     const currentPing = await handle({ action: 'ping', protocolVersion: PROTOCOL_VERSION }, caller);
-    const v4Ping = await handle({ action: 'ping', protocolVersion: MIN_PROTOCOL_VERSION }, caller);
+    const prevPing = await handle(
+      { action: 'ping', protocolVersion: MIN_PROTOCOL_VERSION },
+      caller,
+    );
     expect(currentPing).toEqual({ ok: true, data: { serverTime: 42 }, requestId: 'request-1' });
-    expect(v4Ping).toEqual({ ok: true, data: { serverTime: 42 }, requestId: 'request-1' });
+    expect(prevPing).toEqual({ ok: true, data: { serverTime: 42 }, requestId: 'request-1' });
 
-    const v4Enter = await handle(
+    const prevEnter = await handle(
       { action: 'enter', protocolVersion: MIN_PROTOCOL_VERSION },
       caller,
     );
-    expect(v4Enter).toMatchObject({
+    expect(prevEnter).toMatchObject({
       ok: true,
       requestId: 'request-1',
       data: {

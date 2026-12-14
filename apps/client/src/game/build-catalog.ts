@@ -1,5 +1,6 @@
 import {
   type BalanceConfig,
+  type BrushZoneType,
   type CitySimState,
   findConstructionByObjectId,
   type RewardBuildingConfig,
@@ -11,8 +12,13 @@ import type { Climate } from '@city-link/terrain/codec';
 export type BuildCategoryId =
   'roads' | 'zones' | 'services' | 'utilities' | 'transit' | 'hubs' | 'parks' | 'rewards';
 
-/** #30 本次可直接进入建造/拆除模式的激活工具。 */
-export type ActiveBuildTool = 'two_lane' | 'four_lane' | 'highway' | 'clear_forest' | 'demolish';
+/** 分区画刷激活工具联合类型。 */
+export type ZoneBuildTool =
+  'zone_residential' | 'zone_commercial' | 'zone_industrial' | 'zone_agriculture';
+
+/** 可直接进入建造/拆除模式的激活工具。 */
+export type ActiveBuildTool =
+  'two_lane' | 'four_lane' | 'highway' | ZoneBuildTool | 'clear_forest' | 'demolish';
 
 /** 奖励建筑卡片状态（对齐 D2 / D2b）。 */
 export type RewardCardStatus = 'available' | 'constructing' | 'built' | 'locked';
@@ -134,7 +140,8 @@ const STATIC_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     name: '住宅区',
     unlockLevel: 1,
     unitLabel: '格',
-    implemented: false,
+    activeTool: 'zone_residential',
+    implemented: true,
     costOf: (c) => ({ buildCost: c.money.zoning.residentialBuildCost.low, dailyMaintenance: 0 }),
   },
   {
@@ -143,7 +150,8 @@ const STATIC_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     name: '商业区',
     unlockLevel: 1,
     unitLabel: '格',
-    implemented: false,
+    activeTool: 'zone_commercial',
+    implemented: true,
     costOf: (c) => ({ buildCost: c.money.zoning.commercialBuildCost.low, dailyMaintenance: 0 }),
   },
   {
@@ -152,7 +160,8 @@ const STATIC_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     name: '工业区',
     unlockLevel: 1,
     unitLabel: '格',
-    implemented: false,
+    activeTool: 'zone_industrial',
+    implemented: true,
     costOf: (c) => ({ buildCost: c.money.zoning.industrialBuildCost.low, dailyMaintenance: 0 }),
   },
   {
@@ -161,7 +170,8 @@ const STATIC_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     name: '农田',
     unlockLevel: 2,
     unitLabel: '格',
-    implemented: false,
+    activeTool: 'zone_agriculture',
+    implemented: true,
     costOf: (c) => ({ buildCost: c.money.zoning.agricultureBuildCost, dailyMaintenance: 0 }),
   },
   // 公共服务
@@ -506,18 +516,38 @@ export function buildCatalogSnapshot(
   };
 }
 
+/** 判断工具是否为四类分区画刷之一。 */
+export function isZoneBuildTool(tool: ActiveBuildTool | null): tool is ZoneBuildTool {
+  return (
+    tool === 'zone_residential' ||
+    tool === 'zone_commercial' ||
+    tool === 'zone_industrial' ||
+    tool === 'zone_agriculture'
+  );
+}
+
+/** 将分区激活工具映射为 `libs/sim` 的 `BrushZoneType`。 */
+export function toolToBrushZoneType(tool: ZoneBuildTool): BrushZoneType {
+  if (tool === 'zone_residential') return 'residential';
+  if (tool === 'zone_commercial') return 'commercial';
+  if (tool === 'zone_industrial') return 'industrial';
+  return 'agricultural';
+}
+
+const BUILD_TOOL_LABELS: Readonly<Record<ActiveBuildTool, string>> = {
+  two_lane: '两车道',
+  four_lane: '四车道',
+  highway: '高速公路',
+  zone_residential: '住宅区',
+  zone_commercial: '商业区',
+  zone_industrial: '工业区',
+  zone_agriculture: '农田',
+  clear_forest: '清森林',
+  demolish: '拆除',
+};
+
 /** 获取单个激活工具的中文显示名（顶部建造模式工具名胶囊用）。 */
 export function getBuildToolDisplayName(tool: ActiveBuildTool, highwayElevated = false): string {
-  switch (tool) {
-    case 'two_lane':
-      return '两车道';
-    case 'four_lane':
-      return '四车道';
-    case 'highway':
-      return highwayElevated ? '高架高速' : '高速公路';
-    case 'clear_forest':
-      return '清森林';
-    case 'demolish':
-      return '拆除';
-  }
+  if (tool === 'highway' && highwayElevated) return '高架高速';
+  return BUILD_TOOL_LABELS[tool];
 }

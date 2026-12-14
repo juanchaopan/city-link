@@ -8,6 +8,7 @@ import {
   sessionResumeResultSchema,
   slotPreviewResultSchema,
   type CitySyncRequest,
+  type SyncBuilding,
   type SyncChanges,
 } from '@city-link/protocol';
 import {
@@ -16,7 +17,7 @@ import {
   createInitialCitySave,
   encodeCitySave,
 } from '@city-link/sim';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createMemoryCityRepository } from '../../../adapters/memory/city-repository';
 import { createMemoryContentModerator } from '../../../adapters/memory/content-moderator';
 import { memoryHashOpenid } from '../../../adapters/memory/hash-openid';
@@ -132,6 +133,7 @@ function buildCustomApp(params: {
   db: MemoryDatabase;
   now: () => number;
   verifiedStorage?: VerifiedDataStorage;
+  terrainStorage?: ReturnType<typeof createMemoryTerrainStorage>;
   conflictRetryDelayMs?: number;
 }): GameApp {
   return createGameApp({
@@ -140,7 +142,7 @@ function buildCustomApp(params: {
     hashOpenid: memoryHashOpenid,
     moderator: createMemoryContentModerator(),
     identityRepository: createMemoryIdentityRepository(params.db),
-    terrainStorage: createMemoryTerrainStorage(params.db),
+    terrainStorage: params.terrainStorage ?? createMemoryTerrainStorage(params.db),
     verifiedStorage: params.verifiedStorage ?? createMemoryVerifiedStorage(params.db),
     worldRepository: createMemoryWorldRepository(params.db),
     cityRepository: createMemoryCityRepository(params.db),
@@ -971,5 +973,83 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
     const creditsData = creditListResultSchema.parse(creditsRes.data);
     expect(creditsData.credits).toHaveLength(1);
     expect(creditsData.latestSeq).toBe(1);
+  });
+});
+
+describe('city.sync 分区与楼宇按需加载地形缓存（#31）', () => {
+  function makeHouse(id: number, anchorX: number): SyncBuilding {
+    return {
+      id,
+      type: 'residential',
+      anchorX,
+      anchorY: 10,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'constructing',
+      statusSince: 1_700_000_000_000,
+    };
+  }
+
+  it('仅含 zonePatches 或 buildingsUpsert 的同步读取地形并命中 LRU 缓存，空变更不读取', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+    const created = await createPlayerCity(server, 'openid-zone-cache', '分区城');
+    const db = server.database;
+    const player = mustGet(db.players.get(created.playerId), 'player');
+    const terrainStorage = createMemoryTerrainStorage(db);
+    const getTerrainSpy = vi.spyOn(terrainStorage, 'getTerrainFile');
+    const app = buildCustomApp({ db, now: () => nowMs, terrainStorage });
+
+    let syncSeq = 0;
+    const sync = async (batchId: string, changes: SyncChanges, target: GameApp = app) => {
+      nowMs += 30_000;
+      const result = await target.city.syncCity({
+        player,
+        request: makeSyncReq(
+          {
+            cityId: created.cityId,
+            sessionId: created.sessionId,
+            batchId,
+            syncSeq,
+            clientSentAt: nowMs,
+          },
+          { changes },
+        ),
+      });
+      syncSeq = result.syncSeq;
+    };
+
+    await sync('b-empty', emptyChanges());
+    expect(getTerrainSpy).toHaveBeenCalledTimes(0);
+
+    await sync(
+      'b-zone',
+      emptyChanges({
+        zonePatches: [{ start: 10 * 256 + 10, count: 4, zone: 'residential', densityCap: 'low' }],
+      }),
+    );
+    expect(getTerrainSpy).toHaveBeenCalledTimes(1);
+
+    await sync('b-building', emptyChanges({ buildingsUpsert: [makeHouse(1, 10)] }));
+    expect(getTerrainSpy).toHaveBeenCalledTimes(1);
+
+    const coldStorage = createMemoryTerrainStorage(db);
+    const coldReadSpy = vi.spyOn(coldStorage, 'getTerrainFile');
+    const coldApp = buildCustomApp({ db, now: () => nowMs, terrainStorage: coldStorage });
+    await sync('b-cold', emptyChanges({ buildingsUpsert: [makeHouse(2, 12)] }), coldApp);
+    expect(coldReadSpy).toHaveBeenCalledTimes(1);
+
+    const summary = mustGet(db.citySummaries.get(created.cityId), 'summary');
+    expect(summary.export_supply).toEqual({});
+    expect(summary.verified_supply).toEqual({});
   });
 });

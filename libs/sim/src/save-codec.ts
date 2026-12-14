@@ -1,11 +1,11 @@
 /**
- * 完整城市存档二进制编解码器（CTSV v2，向后兼容读取 v1）。
+ * 完整城市存档二进制编解码器（CTSV v3，向后兼容读取 v1 与 v2）。
  *
  * 布局：48 字节固定头 + 按段头（u8 sectionId + u32 byteLength）封装的对象与手机本地状态段，
  * 整体经 fflate 确定性 gzipSync 压缩。saveHash 对压缩后的字节流计算纯 TS SHA-256。
  *
- * 存档仅持久化对象层与路口覆写/已清森林集合，绝不存储派生格子层或路网图；
- * 读档时由 `loadCitySaveIntoState` 重建全部派生网格与 `RoadGraph`。
+ * 存档仅持久化对象层、建筑运行态、就业分配与路口覆写/已清森林集合，绝不存储派生格子层或路网图；
+ * 读档时由 `loadCitySaveIntoState` / `restoreCitySimState` 重建全部派生网格与 `RoadGraph`。
  */
 
 import type {
@@ -32,53 +32,82 @@ import {
   writeSection,
 } from './binary-io';
 import {
+  decodeBuildingRuntimeSection,
   decodeBuildingsSection,
   decodeClearedForestSection,
   decodeConstructionsSection,
   decodeFacilitiesSection,
   decodeIntersectionsSection,
+  decodeJobAssignmentsSection,
+  decodePolicyTier,
   decodeRailsSection,
   decodeRoadsSection,
   decodeZonePatchesSection,
+  encodeBuildingRuntimeSection,
   encodeBuildingsSection,
   encodeClearedForestSection,
   encodeConstructionsSection,
   encodeFacilitiesSection,
   encodeIntersectionsSection,
+  encodeJobAssignmentsSection,
+  encodePolicyTier,
   encodeRailsSection,
   encodeRoadsSection,
   encodeZonePatchesSection,
+  encodeZoneType,
 } from './codec-sections';
-import type { ClearedForestRun, SavedIntersectionOverride } from './codec-sections';
+import type {
+  BuildingRuntimeState,
+  ClearedForestRun,
+  JobAssignmentRow,
+  SavedIntersectionOverride,
+  TaxRateByClass,
+} from './codec-sections';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { crc32, sha256Hex } from './crypto';
 import { rebuildRoadGridAndGraph } from './road-graph';
+import { exportVacatingBaselines, restoreVacatingBaselines } from './sim-helpers';
 import {
   addRoadSegment,
   applyClearedForestRuns,
   createCitySimState,
+  createDefaultBuildingRuntime,
+  createDefaultTaxRateByClass,
   exportClearedForestRuns,
+  isForestCleared,
   listRoadSegments,
+  rebuildZoneGrids,
   setIntersectionOverride,
+  setZoneForestPaid,
+  SIM_TILE_COUNT,
   upsertBuilding,
   upsertConstruction,
   upsertFacility,
   upsertRailSegment,
 } from './sim-state';
-import type { CitySimState, TaxHighDays } from './sim-state';
+import type {
+  CitySimState,
+  PendingZoneDemolition,
+  SavedVacatingBaseline,
+  TaxHighDays,
+} from './sim-state';
 
 export type {
+  BuildingRuntimeState,
   ClearedForestRun,
   IntersectionKind,
+  JobAssignmentRow,
+  PolicyTier,
   SavedIntersectionOverride,
+  TaxRateByClass,
 } from './codec-sections';
 export type { TaxHighDays } from './sim-state';
 
-/** 当前完整存档格式版本号（CTSV v2）。 */
-export const SAVE_SCHEMA_VERSION = 2;
+/** 当前完整存档格式版本号（CTSV v3）。 */
+export const SAVE_SCHEMA_VERSION = 3;
 
-/** 解码器支持的最低存档格式版本号（兼容 CTSV v1）。 */
+/** 解码器支持的最低存档格式版本号（兼容 CTSV v1 与 v2）。 */
 export const MIN_SUPPORTED_SAVE_SCHEMA_VERSION = 1;
 
 /** CTSV 固定二进制头部字节数。 */
@@ -88,6 +117,12 @@ const SAVE_MAGIC = 'CTSV';
 const MAX_SAVE_COMPRESSED_BYTES = 2 * 1024 * 1024;
 const MAX_SAVE_RAW_BYTES = 8 * 1024 * 1024;
 const MAX_SEEN_NEW_TAGS = 512;
+const MAX_DEMAND_BAR_BPS = 10_000;
+const MAX_PENDING_ZONE_DEMOLITIONS = 1_024;
+const MAX_PENDING_DEMOLISH_BUILDINGS = 16_384;
+const MAX_TOTAL_PENDING_DEMOLISH_TILES = 65_536;
+const MAX_TOTAL_PENDING_DEMOLISH_BUILDINGS = 16_384;
+const MAX_VACATING_BASELINES = 16_384;
 
 const SECTION_ZONES = 1;
 const SECTION_BUILDINGS = 2;
@@ -98,6 +133,8 @@ const SECTION_CONSTRUCTIONS = 6;
 const SECTION_LOCAL_STATE = 7;
 const SECTION_INTERSECTIONS = 8;
 const SECTION_CLEARED_FOREST = 9;
+const SECTION_BUILDING_RUNTIME = 10;
+const SECTION_JOB_ASSIGNMENTS = 11;
 
 /** 完整存档 48 字节固定头包含的业务元信息。 */
 export interface CitySaveHeader {
@@ -121,6 +158,18 @@ export interface CitySaveLocalState {
   taxHighDays: TaxHighDays;
   clearedForestTiles: number;
   nextObjectId: number;
+  /** CTSV v3 扩展：四类税率档位（读 v1/v2 时缺省按全 normal）。 */
+  taxByClass?: TaxRateByClass;
+  /** CTSV v3 扩展：累计运行游戏小时数（读 v1/v2 时缺省为 0）。 */
+  simHourCount?: number;
+  /** CTSV v3 扩展：近 3 游戏日净建造支出滑窗（分，读 v1/v2 时缺省为 [0,0,0]）。 */
+  recentBuildSpend?: [number, number, number];
+  /** CTSV v3 扩展：四根实时需求条 bps（0..10_000，读 v1/v2 时缺省为 [0,0,0,0]）。 */
+  demandBars?: [number, number, number, number];
+  /** CTSV v3 扩展：推土机 10 秒撤销期内的待落地“分区 + 楼”拆除批次。 */
+  pendingZoneDemolitions?: PendingZoneDemolition[];
+  /** CTSV v3 扩展：搬空中建筑的初始人口/岗位基线（防读档二次腰斩）。 */
+  vacatingBaselines?: SavedVacatingBaseline[];
 }
 
 /** 完整城市存档内存结构。 */
@@ -133,10 +182,14 @@ export interface CitySaveData {
   objects: SyncFacilityObject[];
   constructions: SyncConstruction[];
   localState: CitySaveLocalState;
-  /** CTSV v2 路口类型覆写记录（可选，编码时缺省按空数组处理）。 */
+  /** CTSV v2+ 路口类型覆写记录（可选，编码时缺省按空数组处理）。 */
   intersections?: SavedIntersectionOverride[];
-  /** CTSV v2 已清除森林格升序 RLE 段（可选，编码时缺省按空数组处理）。 */
+  /** CTSV v2+ 已清除森林格升序 RLE 段（可选，编码时缺省按空数组处理）。 */
   clearedForestRuns?: ClearedForestRun[];
+  /** CTSV v3 建筑扩展运行态段（可选，编码时缺省按空数组处理）。 */
+  buildingRuntime?: BuildingRuntimeState[];
+  /** CTSV v3 就业分配表段（可选，编码时缺省按空数组处理）。 */
+  jobAssignments?: JobAssignmentRow[];
 }
 
 /** 新建初始存档的可选参数。 */
@@ -155,7 +208,7 @@ export interface EncodedCitySave {
   saveHash: string;
 }
 
-/** 构造一座全新空城的初始完整存档结构（CTSV v2）。 */
+/** 构造一座全新空城的初始完整存档结构（CTSV v3）。 */
 export function createInitialCitySave(options: InitialCitySaveOptions = {}): CitySaveData {
   return {
     header: {
@@ -181,15 +234,111 @@ export function createInitialCitySave(options: InitialCitySaveOptions = {}): Cit
       taxHighDays: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
       clearedForestTiles: 0,
       nextObjectId: 1,
+      taxByClass: createDefaultTaxRateByClass(),
+      simHourCount: 0,
+      recentBuildSpend: [0, 0, 0],
+      demandBars: [0, 0, 0, 0],
     },
     intersections: [],
     clearedForestRuns: [],
+    buildingRuntime: [],
+    jobAssignments: [],
   };
+}
+
+function encodePendingZoneDemolitions(
+  writer: ByteWriter,
+  items: readonly PendingZoneDemolition[],
+): void {
+  assertBoundedCount(items.length, MAX_PENDING_ZONE_DEMOLITIONS, 'pendingZoneDemolitions');
+  writer.writeU16(items.length);
+  let totalTiles = 0;
+  let totalBuildings = 0;
+  for (const item of items) {
+    assertBoundedCount(item.zoneTiles.length, SIM_TILE_COUNT, 'pendingZoneDemolition.zoneTiles');
+    totalTiles += item.zoneTiles.length;
+    assertBoundedCount(
+      totalTiles,
+      MAX_TOTAL_PENDING_DEMOLISH_TILES,
+      'pendingZoneDemolitions.totalZoneTiles',
+    );
+    assertBoundedCount(
+      item.buildingIds.length,
+      MAX_PENDING_DEMOLISH_BUILDINGS,
+      'pendingZoneDemolition.buildingIds',
+    );
+    totalBuildings += item.buildingIds.length;
+    assertBoundedCount(
+      totalBuildings,
+      MAX_TOTAL_PENDING_DEMOLISH_BUILDINGS,
+      'pendingZoneDemolitions.totalBuildingIds',
+    );
+    writer.writeU32(item.batchId >>> 0);
+    writer.writeSafeInt64(item.undoUntil);
+    writer.writeU32(item.zoneTiles.length);
+    for (const tile of item.zoneTiles) {
+      if (!Number.isSafeInteger(tile) || tile < 0 || tile >= SIM_TILE_COUNT) {
+        throw new Error(`Invalid pendingZoneDemolition tile: ${String(tile)}`);
+      }
+      writer.writeU16(tile);
+    }
+    writer.writeU16(item.buildingIds.length);
+    for (const bId of item.buildingIds) {
+      writer.writeU32(bId >>> 0);
+    }
+  }
+}
+
+function encodeVacatingBaselines(
+  writer: ByteWriter,
+  items: readonly SavedVacatingBaseline[],
+): void {
+  assertBoundedCount(items.length, MAX_VACATING_BASELINES, 'vacatingBaselines');
+  writer.writeU16(items.length);
+  for (const item of items) {
+    writer.writeU32(item.buildingId >>> 0);
+    writer.writeSafeInt64(item.statusSince);
+    for (let i = 0; i < 4; i++) writer.writeU32((item.residentsByEdu[i] ?? 0) >>> 0);
+    for (let i = 0; i < 4; i++) writer.writeU32((item.jobsByStars[i] ?? 0) >>> 0);
+  }
+}
+
+function encodeDemandBars(writer: ByteWriter, bars: readonly number[]): void {
+  for (let i = 0; i < 4; i++) {
+    const val = bars[i] ?? 0;
+    if (!Number.isSafeInteger(val) || val < 0 || val > MAX_DEMAND_BAR_BPS) {
+      throw new Error(`Invalid demandBars[${String(i)}] value: ${String(val)}`);
+    }
+    writer.writeU16(val);
+  }
+}
+
+function encodeLocalStateExtTail(writer: ByteWriter, local: CitySaveLocalState): void {
+  const pendingDemolitions = local.pendingZoneDemolitions ?? [];
+  const vacatingBaselines = local.vacatingBaselines ?? [];
+  if (pendingDemolitions.length === 0 && vacatingBaselines.length === 0) return;
+  encodePendingZoneDemolitions(writer, pendingDemolitions);
+  encodeVacatingBaselines(writer, vacatingBaselines);
+}
+
+function encodeLocalStateTail(writer: ByteWriter, local: CitySaveLocalState): void {
+  const taxByClass = local.taxByClass ?? createDefaultTaxRateByClass();
+  writer.writeU8(encodePolicyTier(taxByClass.residential));
+  writer.writeU8(encodePolicyTier(taxByClass.commercial));
+  writer.writeU8(encodePolicyTier(taxByClass.industrial));
+  writer.writeU8(encodePolicyTier(taxByClass.agricultural));
+  writer.writeU32((local.simHourCount ?? 0) >>> 0);
+  const spend = local.recentBuildSpend ?? [0, 0, 0];
+  writer.writeSafeInt64(spend[0]);
+  writer.writeSafeInt64(spend[1]);
+  writer.writeSafeInt64(spend[2]);
+  encodeDemandBars(writer, local.demandBars ?? [0, 0, 0, 0]);
+  encodeLocalStateExtTail(writer, local);
 }
 
 function encodeLocalStateSection(local: CitySaveLocalState): Uint8Array {
   assertBoundedCount(local.seenNewTags.length, MAX_SEEN_NEW_TAGS, 'seenNewTags');
-  const writer = new ByteWriter(64 + local.seenNewTags.length * 16);
+  const writer = new ByteWriter(112 + local.seenNewTags.length * 16);
   writer.writeSafeInt64(local.localNetSinceAck);
   writer.writeU16(local.tutorialStep);
   writer.writeBool(local.firstTaxReported);
@@ -203,7 +352,132 @@ function encodeLocalStateSection(local: CitySaveLocalState): Uint8Array {
   for (const tag of local.seenNewTags) {
     writer.writeString(tag);
   }
+  encodeLocalStateTail(writer, local);
   return writer.toUint8Array();
+}
+
+function decodePendingZoneDemolitions(reader: ByteReader): PendingZoneDemolition[] {
+  const count = assertBoundedCount(
+    reader.readU16(),
+    MAX_PENDING_ZONE_DEMOLITIONS,
+    'pendingZoneDemolitions',
+  );
+  const items: PendingZoneDemolition[] = [];
+  let totalTiles = 0;
+  let totalBuildings = 0;
+  for (let i = 0; i < count; i++) {
+    const batchId = reader.readU32();
+    const undoUntil = reader.readSafeInt64();
+    const tileCount = assertBoundedCount(
+      reader.readU32(),
+      SIM_TILE_COUNT,
+      'pendingZoneDemolition.zoneTiles',
+    );
+    totalTiles += tileCount;
+    assertBoundedCount(
+      totalTiles,
+      MAX_TOTAL_PENDING_DEMOLISH_TILES,
+      'pendingZoneDemolitions.totalZoneTiles',
+    );
+    const zoneTiles: number[] = [];
+    for (let t = 0; t < tileCount; t++) {
+      zoneTiles.push(reader.readU16());
+    }
+    const bCount = assertBoundedCount(
+      reader.readU16(),
+      MAX_PENDING_DEMOLISH_BUILDINGS,
+      'pendingZoneDemolition.buildingIds',
+    );
+    totalBuildings += bCount;
+    assertBoundedCount(
+      totalBuildings,
+      MAX_TOTAL_PENDING_DEMOLISH_BUILDINGS,
+      'pendingZoneDemolitions.totalBuildingIds',
+    );
+    const buildingIds: number[] = [];
+    for (let b = 0; b < bCount; b++) {
+      buildingIds.push(reader.readU32());
+    }
+    items.push({ batchId, undoUntil, zoneTiles, buildingIds });
+  }
+  return items;
+}
+
+function decodeVacatingBaselines(reader: ByteReader): SavedVacatingBaseline[] {
+  const count = assertBoundedCount(reader.readU16(), MAX_VACATING_BASELINES, 'vacatingBaselines');
+  const items: SavedVacatingBaseline[] = [];
+  for (let i = 0; i < count; i++) {
+    const buildingId = reader.readU32();
+    const statusSince = reader.readSafeInt64();
+    const residentsByEdu: [number, number, number, number] = [
+      reader.readU32(),
+      reader.readU32(),
+      reader.readU32(),
+      reader.readU32(),
+    ];
+    const jobsByStars: [number, number, number, number] = [
+      reader.readU32(),
+      reader.readU32(),
+      reader.readU32(),
+      reader.readU32(),
+    ];
+    items.push({ buildingId, statusSince, residentsByEdu, jobsByStars });
+  }
+  return items;
+}
+
+function decodeLocalStateTail(reader: ByteReader): {
+  taxByClass: TaxRateByClass;
+  simHourCount: number;
+  recentBuildSpend: [number, number, number];
+  demandBars: [number, number, number, number];
+  pendingZoneDemolitions: PendingZoneDemolition[];
+  vacatingBaselines: SavedVacatingBaseline[];
+} {
+  if (reader.remaining() === 0) {
+    return {
+      taxByClass: createDefaultTaxRateByClass(),
+      simHourCount: 0,
+      recentBuildSpend: [0, 0, 0],
+      demandBars: [0, 0, 0, 0],
+      pendingZoneDemolitions: [],
+      vacatingBaselines: [],
+    };
+  }
+  const taxByClass: TaxRateByClass = {
+    residential: decodePolicyTier(reader.readU8()),
+    commercial: decodePolicyTier(reader.readU8()),
+    industrial: decodePolicyTier(reader.readU8()),
+    agricultural: decodePolicyTier(reader.readU8()),
+  };
+  const simHourCount = reader.readU32();
+  const recentBuildSpend: [number, number, number] = [
+    reader.readSafeInt64(),
+    reader.readSafeInt64(),
+    reader.readSafeInt64(),
+  ];
+  const demandBars: [number, number, number, number] = [
+    reader.readU16(),
+    reader.readU16(),
+    reader.readU16(),
+    reader.readU16(),
+  ];
+  for (let i = 0; i < 4; i++) {
+    const val = demandBars[i] ?? 0;
+    if (val > MAX_DEMAND_BAR_BPS) {
+      throw new Error(`Invalid demandBars[${String(i)}] value: ${String(val)}`);
+    }
+  }
+  const pendingZoneDemolitions = reader.remaining() > 0 ? decodePendingZoneDemolitions(reader) : [];
+  const vacatingBaselines = reader.remaining() > 0 ? decodeVacatingBaselines(reader) : [];
+  return {
+    taxByClass,
+    simHourCount,
+    recentBuildSpend,
+    demandBars,
+    pendingZoneDemolitions,
+    vacatingBaselines,
+  };
 }
 
 function decodeLocalStateSection(bytes: Uint8Array): CitySaveLocalState {
@@ -224,6 +498,7 @@ function decodeLocalStateSection(bytes: Uint8Array): CitySaveLocalState {
   for (let i = 0; i < tagCount; i++) {
     seenNewTags.push(reader.readString());
   }
+  const tail = decodeLocalStateTail(reader);
   if (reader.remaining() !== 0) {
     throw new Error(`Trailing bytes in localState section: ${String(reader.remaining())} unread`);
   }
@@ -235,6 +510,14 @@ function decodeLocalStateSection(bytes: Uint8Array): CitySaveLocalState {
     taxHighDays,
     clearedForestTiles,
     nextObjectId,
+    taxByClass: tail.taxByClass,
+    simHourCount: tail.simHourCount,
+    recentBuildSpend: tail.recentBuildSpend,
+    demandBars: tail.demandBars,
+    ...(tail.pendingZoneDemolitions.length > 0
+      ? { pendingZoneDemolitions: tail.pendingZoneDemolitions }
+      : {}),
+    ...(tail.vacatingBaselines.length > 0 ? { vacatingBaselines: tail.vacatingBaselines } : {}),
   };
 }
 
@@ -267,6 +550,16 @@ function buildSavePayload(save: CitySaveData): Uint8Array {
     writer,
     SECTION_CLEARED_FOREST,
     encodeClearedForestSection(save.clearedForestRuns ?? []),
+  );
+  writeSection(
+    writer,
+    SECTION_BUILDING_RUNTIME,
+    encodeBuildingRuntimeSection(save.buildingRuntime ?? []),
+  );
+  writeSection(
+    writer,
+    SECTION_JOB_ASSIGNMENTS,
+    encodeJobAssignmentsSection(save.jobAssignments ?? []),
   );
   return writer.toUint8Array();
 }
@@ -343,30 +636,40 @@ export function encodeCitySave(save: CitySaveData): EncodedCitySave {
   return { bytes, saveHash: computeSaveHash(bytes) };
 }
 
-function decodeOptionalV2Sections(
+function decodeOptionalVersionedSections(
   sections: Map<number, Uint8Array>,
   schemaVersion: number,
 ): {
   intersections: SavedIntersectionOverride[];
   clearedForestRuns: ClearedForestRun[];
+  buildingRuntime: BuildingRuntimeState[];
+  jobAssignments: JobAssignmentRow[];
 } {
-  if (schemaVersion >= SAVE_SCHEMA_VERSION) {
-    return {
-      intersections: decodeIntersectionsSection(requireSection(sections, SECTION_INTERSECTIONS)),
-      clearedForestRuns: decodeClearedForestSection(
-        requireSection(sections, SECTION_CLEARED_FOREST),
-      ),
-    };
-  }
-  const interBytes = sections.get(SECTION_INTERSECTIONS);
-  const forestBytes = sections.get(SECTION_CLEARED_FOREST);
+  const interBytes =
+    schemaVersion >= 2
+      ? requireSection(sections, SECTION_INTERSECTIONS)
+      : sections.get(SECTION_INTERSECTIONS);
+  const forestBytes =
+    schemaVersion >= 2
+      ? requireSection(sections, SECTION_CLEARED_FOREST)
+      : sections.get(SECTION_CLEARED_FOREST);
+  const runtimeBytes =
+    schemaVersion >= 3
+      ? requireSection(sections, SECTION_BUILDING_RUNTIME)
+      : sections.get(SECTION_BUILDING_RUNTIME);
+  const jobsBytes =
+    schemaVersion >= 3
+      ? requireSection(sections, SECTION_JOB_ASSIGNMENTS)
+      : sections.get(SECTION_JOB_ASSIGNMENTS);
   return {
     intersections: interBytes ? decodeIntersectionsSection(interBytes) : [],
     clearedForestRuns: forestBytes ? decodeClearedForestSection(forestBytes) : [],
+    buildingRuntime: runtimeBytes ? decodeBuildingRuntimeSection(runtimeBytes) : [],
+    jobAssignments: jobsBytes ? decodeJobAssignmentsSection(jobsBytes) : [],
   };
 }
 
-/** 解压并校验 CTSV v1/v2 完整存档，对魔数、版本、长度、CRC32 与解压上限做严格检查。 */
+/** 解压并校验 CTSV v1/v2/v3 完整存档，对魔数、版本、长度、CRC32 与解压上限做严格检查。 */
 export function decodeCitySave(bytes: Uint8Array): CitySaveData {
   const raw = decompressGzipBounded(
     bytes,
@@ -390,7 +693,7 @@ export function decodeCitySave(bytes: Uint8Array): CitySaveData {
   }
 
   const sections = readSections(payload);
-  const v2 = decodeOptionalV2Sections(sections, header.schemaVersion);
+  const versioned = decodeOptionalVersionedSections(sections, header.schemaVersion);
   return {
     header,
     zonePatches: decodeZonePatchesSection(requireSection(sections, SECTION_ZONES)),
@@ -400,8 +703,10 @@ export function decodeCitySave(bytes: Uint8Array): CitySaveData {
     objects: decodeFacilitiesSection(requireSection(sections, SECTION_OBJECTS)),
     constructions: decodeConstructionsSection(requireSection(sections, SECTION_CONSTRUCTIONS)),
     localState: decodeLocalStateSection(requireSection(sections, SECTION_LOCAL_STATE)),
-    intersections: v2.intersections,
-    clearedForestRuns: v2.clearedForestRuns,
+    intersections: versioned.intersections,
+    clearedForestRuns: versioned.clearedForestRuns,
+    buildingRuntime: versioned.buildingRuntime,
+    jobAssignments: versioned.jobAssignments,
   };
 }
 
@@ -409,8 +714,36 @@ function sortById<T extends { readonly id: number }>(items: Iterable<T>): T[] {
   return Array.from(items).sort((a, b) => a.id - b.id);
 }
 
+function exportSortedBuildingRuntime(state: CitySimState): BuildingRuntimeState[] {
+  return Array.from(state.buildingRuntime.values())
+    .sort((a, b) => a.buildingId - b.buildingId)
+    .map((item) => ({
+      ...item,
+      incomeDayRing: [...item.incomeDayRing],
+    }));
+}
+
+function exportSortedJobAssignments(state: CitySimState): JobAssignmentRow[] {
+  return state.jobAssignments
+    .map((row) => ({ ...row }))
+    .sort(
+      (a, b) => a.residentialId - b.residentialId || a.employerId - b.employerId || a.edu - b.edu,
+    );
+}
+
+function exportSortedPendingZoneDemolitions(state: CitySimState): PendingZoneDemolition[] {
+  return Array.from(state.pendingZoneDemolitions.values())
+    .sort((a, b) => a.batchId - b.batchId)
+    .map((item) => ({
+      batchId: item.batchId,
+      undoUntil: item.undoUntil,
+      zoneTiles: [...item.zoneTiles].sort((a, b) => a - b),
+      buildingIds: [...item.buildingIds].sort((a, b) => a - b),
+    }));
+}
+
 /**
- * 将内存模拟状态导出为 CTSV v2 存档对象（仅含对象层、路口覆写与已清森林 RLE，不含派生网格与路网图）。
+ * 将内存模拟状态导出为 CTSV v3 存档对象（仅含对象层、运行态、就业分配、路口覆写与已清森林 RLE，不含派生网格与路网图）。
  */
 export function exportCitySave(state: CitySimState): CitySaveData {
   const intersections: SavedIntersectionOverride[] = Array.from(
@@ -418,6 +751,8 @@ export function exportCitySave(state: CitySimState): CitySaveData {
   )
     .map(([tileIndex, kind]) => ({ tileIndex, kind }))
     .sort((a, b) => a.tileIndex - b.tileIndex);
+  const pendingZoneDemolitions = exportSortedPendingZoneDemolitions(state);
+  const vacatingBaselines = exportVacatingBaselines(state);
 
   return {
     header: {
@@ -447,11 +782,22 @@ export function exportCitySave(state: CitySimState): CitySaveData {
       taxHighDays: { ...state.taxHighDays },
       clearedForestTiles: state.clearedForestTiles,
       nextObjectId: state.nextObjectId,
+      taxByClass: { ...state.taxByClass },
+      simHourCount: state.simHourCount,
+      recentBuildSpend: [...state.recentBuildSpend],
+      demandBars: [...state.demandBars],
+      ...(pendingZoneDemolitions.length > 0 ? { pendingZoneDemolitions } : {}),
+      ...(vacatingBaselines.length > 0 ? { vacatingBaselines } : {}),
     },
     intersections,
     clearedForestRuns: exportClearedForestRuns(state.clearedForestBits),
+    buildingRuntime: exportSortedBuildingRuntime(state),
+    jobAssignments: exportSortedJobAssignments(state),
   };
 }
+
+/** `exportCitySave` 的语义别名：捕获当前城市模拟状态为 CTSV v3 存档快照。 */
+export const snapshotCitySimState = exportCitySave;
 
 function deriveRoadStatusMap(
   constructions: readonly SyncConstruction[],
@@ -474,10 +820,63 @@ function loadSaveLocalState(state: CitySimState, save: CitySaveData): void {
   state.taxHighDays.commercial = local.taxHighDays.commercial;
   state.taxHighDays.industrial = local.taxHighDays.industrial;
   state.taxHighDays.agricultural = local.taxHighDays.agricultural;
+  const taxByClass = local.taxByClass ?? createDefaultTaxRateByClass();
+  state.taxByClass.residential = taxByClass.residential;
+  state.taxByClass.commercial = taxByClass.commercial;
+  state.taxByClass.industrial = taxByClass.industrial;
+  state.taxByClass.agricultural = taxByClass.agricultural;
+  state.simHourCount = local.simHourCount ?? 0;
+  const spend = local.recentBuildSpend ?? [0, 0, 0];
+  state.recentBuildSpend = [spend[0], spend[1], spend[2]];
+  const bars = local.demandBars ?? [0, 0, 0, 0];
+  state.demandBars = [bars[0], bars[1], bars[2], bars[3]];
   for (const tag of local.seenNewTags) {
     state.seenNewTags.add(tag);
   }
   state.zonePatches = save.zonePatches.map((patch) => ({ ...patch }));
+  rebuildZoneGrids(state);
+  for (const pending of local.pendingZoneDemolitions ?? []) {
+    state.pendingZoneDemolitions.set(pending.batchId, {
+      batchId: pending.batchId,
+      undoUntil: pending.undoUntil,
+      zoneTiles: [...pending.zoneTiles],
+      buildingIds: [...pending.buildingIds],
+    });
+  }
+}
+
+const BRUSH_ZONE_CODE_SET = new Set<number>([
+  encodeZoneType('residential'),
+  encodeZoneType('commercial'),
+  encodeZoneType('industrial'),
+  encodeZoneType('agricultural'),
+]);
+
+function restorePaidZoneForestBits(state: CitySimState): void {
+  state.paidZoneForestBits.fill(0);
+  for (let tile = 0; tile < SIM_TILE_COUNT; tile++) {
+    if (BRUSH_ZONE_CODE_SET.has(state.zoneGrid[tile] ?? 0) && !isForestCleared(state, tile)) {
+      setZoneForestPaid(state, tile, true);
+    }
+  }
+}
+
+function loadSaveRuntimeAndJobs(state: CitySimState, save: CitySaveData): void {
+  for (const runtime of save.buildingRuntime ?? []) {
+    if (!state.buildings.has(runtime.buildingId)) continue;
+    state.buildingRuntime.set(runtime.buildingId, {
+      ...runtime,
+      incomeDayRing: [...runtime.incomeDayRing],
+    });
+  }
+  for (const building of state.buildings.values()) {
+    if (!state.buildingRuntime.has(building.id)) {
+      state.buildingRuntime.set(building.id, createDefaultBuildingRuntime(building, state.simTime));
+    }
+  }
+  state.jobAssignments = (save.jobAssignments ?? [])
+    .filter((row) => state.buildings.has(row.residentialId) && state.buildings.has(row.employerId))
+    .map((row) => ({ ...row }));
 }
 
 function loadSaveObjects(state: CitySimState, save: CitySaveData): void {
@@ -525,6 +924,8 @@ export function loadCitySaveIntoState(
 
   loadSaveLocalState(state, save);
   loadSaveObjects(state, save);
+  loadSaveRuntimeAndJobs(state, save);
+  restoreVacatingBaselines(state, save.localState.vacatingBaselines ?? []);
 
   const runs = save.clearedForestRuns ?? [];
   if (save.header.schemaVersion === 1 && runs.length === 0) {
@@ -532,6 +933,7 @@ export function loadCitySaveIntoState(
   } else {
     applyClearedForestRuns(state, runs);
   }
+  restorePaidZoneForestBits(state);
   for (const item of save.intersections ?? []) {
     setIntersectionOverride(state, item.tileIndex, item.kind);
   }
@@ -542,3 +944,6 @@ export function loadCitySaveIntoState(
   }
   return state;
 }
+
+/** `loadCitySaveIntoState` 的语义别名：从 CTSV v1/v2/v3 存档还原城市模拟状态并重建派生网格与路网图。 */
+export const restoreCitySimState = loadCitySaveIntoState;

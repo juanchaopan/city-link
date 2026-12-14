@@ -16,15 +16,27 @@ import type {
   ZonePatch,
 } from '@city-link/protocol';
 import {
+  decodeDensityTier,
   decodeIntersectionKind,
   decodeObjectStatus,
   decodeRoadGrade,
+  decodeZoneType,
+  encodeDensityTier,
   encodeIntersectionKind,
   encodeObjectStatus,
   encodeRoadGrade,
+  encodeZoneType,
 } from './codec-sections';
-import type { ClearedForestRun, IntersectionKind } from './codec-sections';
+import type {
+  BuildingRuntimeState,
+  ClearedForestRun,
+  IntersectionKind,
+  JobAssignmentRow,
+  TaxRateByClass,
+} from './codec-sections';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from './config/balance-v1';
+
+export type { BuildingRuntimeState, JobAssignmentRow, TaxRateByClass } from './codec-sections';
 
 /** 城市地图边长（单位：格）。 */
 export const SIM_MAP_SIZE = 256;
@@ -208,6 +220,38 @@ export interface RoadConstructionForestMeta {
   readonly roadOnlyCostFloor: number;
 }
 
+/** 推土机拆除“分区 + 楼”在 10 秒撤销期内的待生效批次（满 10 秒由调度器清理，随 CTSV v3 持久化）。 */
+export interface PendingZoneDemolition {
+  readonly batchId: number;
+  readonly undoUntil: number;
+  zoneTiles: number[];
+  readonly buildingIds: readonly number[];
+}
+
+/** 搬空中建筑的初始人数/岗位基线（随 CTSV v3 持久化，防读档二次腰斩）。 */
+export interface SavedVacatingBaseline {
+  readonly buildingId: number;
+  readonly statusSince: number;
+  readonly residentsByEdu: [number, number, number, number];
+  readonly jobsByStars: [number, number, number, number];
+}
+
+/** 本城市场最近一次每小时结算快照（运行态，不进存档）。 */
+export interface LocalMarketSnapshot {
+  /** 本城买卖后剩余可出口供应（键格式 `category:star`）。 */
+  exportSupply: Record<string, number>;
+  /** 本城剩余未满足需求（按 7 类市场键）。 */
+  unmetDemand: Record<string, number>;
+  /** 每栋建筑的计税星级（bps，10_000 = 1.0★）。 */
+  buildingEffectiveStarBps: Map<number, number>;
+  /** 每栋建筑的最高实心星级（0..4）。 */
+  buildingSolidStars: Map<number, number>;
+  /** 商场各收入星级（1★..4★）剩余消费比例（bps）。 */
+  mallSurplusByStarBps: [number, number, number, number];
+  /** 各类别最近一次本城/地区售出率（bps，0..10_000）。 */
+  categorySaleRateBps: Record<string, number>;
+}
+
 /** 城市模拟核心状态（列式对象层 + 派生网格层 + 路网图）。 */
 export interface CitySimState {
   configVersion: number;
@@ -225,6 +269,11 @@ export interface CitySimState {
   firstTaxReported: boolean;
   readonly seenNewTags: Set<string>;
   readonly taxHighDays: TaxHighDays;
+  readonly taxByClass: TaxRateByClass;
+  simHourCount: number;
+  recentBuildSpend: [number, number, number];
+  demandBars: [number, number, number, number];
+  localMarketSnapshot: LocalMarketSnapshot;
   clearedForestTiles: number;
   nextObjectId: number;
 
@@ -233,15 +282,25 @@ export interface CitySimState {
   readonly intersectionOverrides: Map<number, IntersectionKind>;
   readonly rails: Map<number, SyncRailSegment>;
   readonly buildings: Map<number, SyncBuilding>;
+  readonly buildingRuntime: Map<number, BuildingRuntimeState>;
+  jobAssignments: JobAssignmentRow[];
   readonly facilities: Map<number, SyncFacilityObject>;
   readonly constructions: Map<number, SyncConstruction>;
   /** 独立清森林工程关联的格索引集合（运行时用于撤销/取消恢复位图，不持久化）。 */
   readonly clearForestConstructionTiles: Map<number, readonly number[]>;
   /** 建路工程关联的新清森林格与纯路造价下限（运行时用于 D8 取消对称恢复位图，不持久化）。 */
   readonly roadConstructionForestMeta: Map<number, RoadConstructionForestMeta>;
+  /** 推土机 10 秒撤销期内的待落地“分区 + 楼”拆除批次（运行时维护，不持久化）。 */
+  readonly pendingZoneDemolitions: Map<number, PendingZoneDemolition>;
   zonePatches: ZonePatch[];
 
   /** 派生网格层（读档时全量重建，不进存档）。 */
+  readonly zoneGrid: Uint8Array;
+  readonly densityGrid: Uint8Array;
+  readonly envScoreGrid: Int16Array;
+  readonly waterMask: Uint8Array;
+  readonly powerMask: Uint8Array;
+  readonly nearbyMallMask: Uint8Array;
   readonly groundRoadGrid: Uint32Array;
   readonly elevatedRoadGrid: Uint32Array;
   readonly railGrid: Uint32Array;
@@ -249,9 +308,21 @@ export interface CitySimState {
   readonly buildingGrid: Uint32Array;
   readonly facilityGrid: Uint32Array;
   readonly clearedForestBits: Uint8Array;
+  /** 划区时已预收清林费但尚未砍树的格子位图（防长楼或同步二次扣费）。 */
+  readonly paidZoneForestBits: Uint8Array;
 
   roadGraph: RoadGraph;
   roadGraphDirty: boolean;
+  utilitiesDirty: boolean;
+  envTerrainDirty: boolean;
+  envDynamicDirty: boolean;
+  nearbyMallDirty: boolean;
+  zoneCandidatesDirty: boolean;
+  buildingsVersion: number;
+  buildingStatusVersion: number;
+  buildingMetaVersion: number;
+  facilitiesVersion: number;
+  jobAssignmentsVersion: number;
 }
 
 /** 构造空的列式路网图实例。 */
@@ -335,6 +406,50 @@ function resolveInitialHeader(options: CreateCitySimStateOptions): {
   };
 }
 
+/** 构造默认的四类正常税率档位对象。 */
+export function createDefaultTaxRateByClass(): TaxRateByClass {
+  return {
+    residential: 'normal',
+    commercial: 'normal',
+    industrial: 'normal',
+    agricultural: 'normal',
+  };
+}
+
+/** 构造空的本城市场运行态快照。 */
+export function createEmptyLocalMarketSnapshot(): LocalMarketSnapshot {
+  return {
+    exportSupply: {},
+    unmetDemand: {},
+    buildingEffectiveStarBps: new Map<number, number>(),
+    buildingSolidStars: new Map<number, number>(),
+    mallSurplusByStarBps: [0, 0, 0, 0],
+    categorySaleRateBps: {},
+  };
+}
+
+/** 为单栋建筑构造安全的默认扩展运行态（读旧 v1/v2 存档或新长楼初始化使用）。 */
+export function createDefaultBuildingRuntime(
+  building: Pick<SyncBuilding, 'id' | 'stars'>,
+  simTimeSec = 0,
+): BuildingRuntimeState {
+  const starMilli = building.stars * 1_000;
+  const safeSince = simTimeSec >= 0 ? simTimeSec >>> 0 : 0;
+  return {
+    buildingId: building.id,
+    doorDir: 0,
+    visualStars: building.stars,
+    lowPerfDays: 0,
+    flags: 0,
+    densitySince: safeSince,
+    starsSince: safeSince,
+    visualStarSince: safeSince,
+    incomeDayRing: [starMilli, starMilli, starMilli],
+    satisfaction: BALANCE_CONFIG_V1.growth.satisfaction.baseScore,
+    envAvg: 0,
+  };
+}
+
 /** 创建全新的定长列式城市模拟状态。 */
 export function createCitySimState(options: CreateCitySimStateOptions = {}): CitySimState {
   const header = resolveInitialHeader(options);
@@ -345,6 +460,11 @@ export function createCitySimState(options: CreateCitySimStateOptions = {}): Cit
     firstTaxReported: false,
     seenNewTags: new Set<string>(),
     taxHighDays: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+    taxByClass: createDefaultTaxRateByClass(),
+    simHourCount: 0,
+    recentBuildSpend: [0, 0, 0],
+    demandBars: [0, 0, 0, 0],
+    localMarketSnapshot: createEmptyLocalMarketSnapshot(),
     clearedForestTiles: 0,
 
     roads: createRoadSegmentColumns(),
@@ -352,12 +472,21 @@ export function createCitySimState(options: CreateCitySimStateOptions = {}): Cit
     intersectionOverrides: new Map<number, IntersectionKind>(),
     rails: new Map<number, SyncRailSegment>(),
     buildings: new Map<number, SyncBuilding>(),
+    buildingRuntime: new Map<number, BuildingRuntimeState>(),
+    jobAssignments: [],
     facilities: new Map<number, SyncFacilityObject>(),
     constructions: new Map<number, SyncConstruction>(),
     clearForestConstructionTiles: new Map<number, readonly number[]>(),
     roadConstructionForestMeta: new Map<number, RoadConstructionForestMeta>(),
+    pendingZoneDemolitions: new Map<number, PendingZoneDemolition>(),
     zonePatches: [],
 
+    zoneGrid: new Uint8Array(SIM_TILE_COUNT),
+    densityGrid: new Uint8Array(SIM_TILE_COUNT),
+    envScoreGrid: new Int16Array(SIM_TILE_COUNT),
+    waterMask: new Uint8Array(SIM_TILE_COUNT),
+    powerMask: new Uint8Array(SIM_TILE_COUNT),
+    nearbyMallMask: new Uint8Array(SIM_TILE_COUNT),
     groundRoadGrid: new Uint32Array(SIM_TILE_COUNT),
     elevatedRoadGrid: new Uint32Array(SIM_TILE_COUNT),
     railGrid: new Uint32Array(SIM_TILE_COUNT),
@@ -365,10 +494,65 @@ export function createCitySimState(options: CreateCitySimStateOptions = {}): Cit
     buildingGrid: new Uint32Array(SIM_TILE_COUNT),
     facilityGrid: new Uint32Array(SIM_TILE_COUNT),
     clearedForestBits: new Uint8Array(CLEARED_FOREST_BITS_BYTES),
+    paidZoneForestBits: new Uint8Array(CLEARED_FOREST_BITS_BYTES),
 
     roadGraph: createEmptyRoadGraph(),
     roadGraphDirty: false,
+    utilitiesDirty: true,
+    envTerrainDirty: true,
+    envDynamicDirty: true,
+    nearbyMallDirty: true,
+    zoneCandidatesDirty: true,
+    buildingsVersion: 0,
+    buildingStatusVersion: 0,
+    buildingMetaVersion: 0,
+    facilitiesVersion: 0,
+    jobAssignmentsVersion: 0,
   };
+}
+
+/** 标记就业分配表已变更，失效相关列式聚合缓存。 */
+export function markJobAssignmentsDirty(state: CitySimState): void {
+  state.jobAssignmentsVersion += 1;
+}
+
+function isPollutingBuilding(building: Pick<SyncBuilding, 'type' | 'category'>): boolean {
+  return building.type === 'industrial' || building.category === 'livestock';
+}
+
+/** 标记与道路拓扑关联的派生缓存脏位（路网图、水电、就近商场、长楼候选格）。 */
+export function markRoadDerivedDirty(state: CitySimState): void {
+  state.roadGraphDirty = true;
+  state.utilitiesDirty = true;
+  state.nearbyMallDirty = true;
+  state.zoneCandidatesDirty = true;
+}
+
+/** 标记建筑增删或状态/密度变更触发的派生缓存脏位。 */
+export function markBuildingDerivedDirty(
+  state: CitySimState,
+  building?: Pick<SyncBuilding, 'type' | 'category'>,
+): void {
+  state.buildingStatusVersion += 1;
+  state.utilitiesDirty = true;
+  state.nearbyMallDirty = true;
+  state.zoneCandidatesDirty = true;
+  if (!building || isPollutingBuilding(building)) {
+    state.envDynamicDirty = true;
+  }
+}
+
+/** 标记建筑星级、密度或岗位分布等元信息已变更，失效建筑索引与就业缓存。 */
+export function markBuildingMetaDirty(state: CitySimState): void {
+  state.buildingMetaVersion += 1;
+}
+
+/** 标记设施增删或状态变更触发的派生缓存脏位。 */
+export function markFacilityDerivedDirty(state: CitySimState): void {
+  state.utilitiesDirty = true;
+  state.envDynamicDirty = true;
+  state.zoneCandidatesDirty = true;
+  state.facilitiesVersion += 1;
 }
 
 /** 分配下一个 32 位单调递增对象编号。 */
@@ -458,7 +642,7 @@ export function addRoadSegment(state: CitySimState, input: AddRoadSegmentInput):
   roads.length[slot] = Math.min(MAX_UINT16, Math.max(1, input.length ?? input.tiles.length));
   roads.count = slot + 1;
   roads.idToSlot.set(id, slot);
-  state.roadGraphDirty = true;
+  markRoadDerivedDirty(state);
   return id;
 }
 
@@ -488,7 +672,7 @@ export function updateRoadSegment(
   } else if (patch.length !== undefined) {
     roads.length[slot] = Math.min(MAX_UINT16, Math.max(1, patch.length));
   }
-  state.roadGraphDirty = true;
+  markRoadDerivedDirty(state);
   return true;
 }
 
@@ -521,7 +705,7 @@ export function removeRoadSegment(state: CitySimState, id: number): boolean {
   }
   roads.count = last;
   roads.idToSlot.delete(id);
-  state.roadGraphDirty = true;
+  markRoadDerivedDirty(state);
   return true;
 }
 
@@ -598,6 +782,7 @@ export function upsertRailSegment(state: CitySimState, rail: SyncRailSegment): v
     validateTileIndex(tile);
     state.railGrid[tile] = rail.id;
   }
+  state.zoneCandidatesDirty = true;
 }
 
 /** 移除铁路段并清理其派生格层占位。 */
@@ -608,6 +793,7 @@ export function removeRailSegment(state: CitySimState, id: number): boolean {
     if (state.railGrid[tile] === id) state.railGrid[tile] = 0;
   }
   state.rails.delete(id);
+  state.zoneCandidatesDirty = true;
   return true;
 }
 
@@ -616,6 +802,7 @@ export function upsertBuilding(state: CitySimState, building: SyncBuilding): voi
   const prev = state.buildings.get(building.id);
   if (prev) {
     fillFootprintGrid(state.buildingGrid, prev, 0);
+    if (isPollutingBuilding(prev)) state.envDynamicDirty = true;
   }
   state.buildings.set(building.id, {
     ...building,
@@ -624,14 +811,27 @@ export function upsertBuilding(state: CitySimState, building: SyncBuilding): voi
   });
   advanceObjectIdPast(state, building.id);
   fillFootprintGrid(state.buildingGrid, building, building.id);
+  state.buildingsVersion += 1;
+  state.buildingMetaVersion += 1;
+  markBuildingDerivedDirty(state, building);
 }
 
-/** 移除建筑对象并清理其派生格层占位。 */
+/** 移除建筑对象并清理其派生格层占位、扩展运行态与关联就业分配记录。 */
 export function removeBuilding(state: CitySimState, id: number): boolean {
   const prev = state.buildings.get(id);
   if (!prev) return false;
   fillFootprintGrid(state.buildingGrid, prev, 0);
   state.buildings.delete(id);
+  state.buildingRuntime.delete(id);
+  if (state.jobAssignments.length > 0) {
+    state.jobAssignments = state.jobAssignments.filter(
+      (row) => row.residentialId !== id && row.employerId !== id,
+    );
+    state.jobAssignmentsVersion += 1;
+  }
+  state.buildingsVersion += 1;
+  state.buildingMetaVersion += 1;
+  markBuildingDerivedDirty(state, prev);
   return true;
 }
 
@@ -655,6 +855,7 @@ export function upsertFacility(state: CitySimState, facility: SyncFacilityObject
   if (isRoadBridgingFacility(facility)) {
     state.roadGraphDirty = true;
   }
+  markFacilityDerivedDirty(state);
 }
 
 /** 移除设施对象并清理其派生格层占位。 */
@@ -666,6 +867,7 @@ export function removeFacility(state: CitySimState, id: number): boolean {
   if (isRoadBridgingFacility(prev)) {
     state.roadGraphDirty = true;
   }
+  markFacilityDerivedDirty(state);
   return true;
 }
 
@@ -715,6 +917,7 @@ export function setForestCleared(state: CitySimState, tileIndex: number, cleared
     state.clearedForestBits[byteIdx] = prevByte & ~bitMask;
     state.clearedForestTiles = Math.max(0, state.clearedForestTiles - 1);
   }
+  state.envTerrainDirty = true;
   return true;
 }
 
@@ -762,6 +965,7 @@ export function applyClearedForestRuns(
     }
   }
   state.clearedForestTiles = total;
+  state.envTerrainDirty = true;
   return total;
 }
 
@@ -778,7 +982,7 @@ export function setIntersectionOverride(
     state.intersections.kind[slot] = encodeIntersectionKind(kind);
     state.intersections.userOverride[slot] = 1;
   }
-  state.roadGraphDirty = true;
+  markRoadDerivedDirty(state);
 }
 
 /** 移除指定格子的路口类型覆写并标脏路网图。 */
@@ -789,7 +993,7 @@ export function clearIntersectionOverride(state: CitySimState, tileIndex: number
   if (slot !== undefined) {
     state.intersections.userOverride[slot] = 0;
   }
-  state.roadGraphDirty = true;
+  markRoadDerivedDirty(state);
   return true;
 }
 
@@ -817,6 +1021,133 @@ export function getIntersectionAtTile(
     legCount: intersections.legCount[slot] ?? 0,
     capacityPcu: intersections.capacityPcu[slot] ?? 0,
   };
+}
+
+/** 从 `state.zonePatches` 全量重建派生网格 `zoneGrid` 与 `densityGrid`。 */
+export function rebuildZoneGrids(state: CitySimState): void {
+  state.zoneGrid.fill(0);
+  state.densityGrid.fill(0);
+  for (const patch of state.zonePatches) {
+    const zCode = encodeZoneType(patch.zone);
+    const dCode = encodeDensityTier(patch.densityCap);
+    const start = Math.max(0, patch.start);
+    const end = Math.min(SIM_TILE_COUNT, patch.start + patch.count);
+    if (start < end) {
+      state.zoneGrid.fill(zCode, start, end);
+      state.densityGrid.fill(dCode, start, end);
+    }
+  }
+  state.zoneCandidatesDirty = true;
+  state.utilitiesDirty = true;
+}
+
+/** 将当前 `zoneGrid` 与 `densityGrid` 压缩为规范化 RLE 段并写回 `state.zonePatches`。 */
+export function syncZonePatchesFromGrids(state: CitySimState): ZonePatch[] {
+  const patches: ZonePatch[] = [];
+  let i = 0;
+  while (i < SIM_TILE_COUNT) {
+    const zCode = state.zoneGrid[i] ?? 0;
+    if (zCode === 0) {
+      i += 1;
+      continue;
+    }
+    const dCode = state.densityGrid[i] ?? 0;
+    let end = i + 1;
+    while (
+      end < SIM_TILE_COUNT &&
+      state.zoneGrid[end] === zCode &&
+      state.densityGrid[end] === dCode
+    ) {
+      end += 1;
+    }
+    patches.push({
+      start: i,
+      count: end - i,
+      zone: decodeZoneType(zCode),
+      densityCap: decodeDensityTier(dCode),
+    });
+    i = end;
+  }
+  state.zonePatches = patches;
+  state.zoneCandidatesDirty = true;
+  state.utilitiesDirty = true;
+  return patches;
+}
+
+function readNormalizedZoneDensity(
+  state: CitySimState,
+  tileIndex: number,
+): { readonly zCode: number; readonly dCode: number } {
+  const zCode = state.zoneGrid[tileIndex] ?? 0;
+  return { zCode, dCode: zCode === 0 ? 0 : (state.densityGrid[tileIndex] ?? 0) };
+}
+
+function scanDeltaZonePatchRun(
+  state: CitySimState,
+  sorted: readonly number[],
+  startCursor: number,
+  startTile: number,
+  target: { readonly zCode: number; readonly dCode: number },
+): { readonly nextCursor: number; readonly lastTile: number } {
+  let cursor = startCursor;
+  let last = startTile;
+  while (cursor < sorted.length) {
+    const next = sorted[cursor] ?? -1;
+    if (next === last) {
+      cursor += 1;
+      continue;
+    }
+    if (next !== last + 1 || next >= SIM_TILE_COUNT) break;
+    const nd = readNormalizedZoneDensity(state, next);
+    if (nd.zCode !== target.zCode || nd.dCode !== target.dCode) break;
+    last = next;
+    cursor += 1;
+  }
+  return { nextCursor: cursor, lastTile: last };
+}
+
+/** 按指定变更格索引集合生成最小增量 RLE 分区补丁（包含退回空地时的 `{ zone: 'none', densityCap: 'low' }` 段）。 */
+export function buildDeltaZonePatches(
+  state: CitySimState,
+  tileIndices: readonly number[],
+): ZonePatch[] {
+  if (tileIndices.length === 0) return [];
+  const sorted = [...tileIndices].sort((a, b) => a - b);
+  const patches: ZonePatch[] = [];
+  let i = 0;
+  while (i < sorted.length) {
+    const start = sorted[i] ?? -1;
+    i += 1;
+    if (start < 0 || start >= SIM_TILE_COUNT) continue;
+    const head = readNormalizedZoneDensity(state, start);
+    const run = scanDeltaZonePatchRun(state, sorted, i, start, head);
+    i = run.nextCursor;
+    patches.push({
+      start,
+      count: run.lastTile - start + 1,
+      zone: decodeZoneType(head.zCode),
+      densityCap: decodeDensityTier(head.dCode),
+    });
+  }
+  return patches;
+}
+
+/** 查询指定格是否已在划区时预付清森林费。 */
+export function isZoneForestPaid(state: CitySimState, tileIndex: number): boolean {
+  if (tileIndex < 0 || tileIndex >= SIM_TILE_COUNT) return false;
+  return ((state.paidZoneForestBits[tileIndex >> 3] ?? 0) & (1 << (tileIndex & 7))) !== 0;
+}
+
+/** 设置或取消指定格的划区预付清林费标记，位实际变化时返回 true。 */
+export function setZoneForestPaid(state: CitySimState, tileIndex: number, paid = true): boolean {
+  validateTileIndex(tileIndex);
+  const byteIdx = tileIndex >> 3;
+  const bitMask = 1 << (tileIndex & 7);
+  const prevByte = state.paidZoneForestBits[byteIdx] ?? 0;
+  const wasPaid = (prevByte & bitMask) !== 0;
+  if (wasPaid === paid) return false;
+  state.paidZoneForestBits[byteIdx] = paid ? prevByte | bitMask : prevByte & ~bitMask;
+  return true;
 }
 
 /** 将工具标签标记为已查看（消除建造托盘“新”徽标）。 */

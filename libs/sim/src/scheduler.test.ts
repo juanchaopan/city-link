@@ -258,4 +258,53 @@ describe('scheduler', () => {
     expect(state.constructions.has(300)).toBe(false);
     expect(t101.events.filter((e) => e.type === 'construction_completed')).toHaveLength(0);
   });
+
+  it('推进自生长新楼（60s）与低/中/高密度重建楼（60s/180s/360s）完工转 active', () => {
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const state = createCitySimState();
+    const base = {
+      type: 'residential' as const,
+      anchorY: 5,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0] as [number, number, number, number],
+      jobsByStars: [0, 0, 0, 0] as [number, number, number, number],
+      statusSince: 10_000,
+    };
+
+    upsertBuilding(state, { ...base, id: 1, anchorX: 1, density: 'low', status: 'constructing' });
+    upsertBuilding(state, { ...base, id: 2, anchorX: 4, density: 'low', status: 'rebuilding' });
+    upsertBuilding(state, { ...base, id: 3, anchorX: 7, density: 'medium', status: 'rebuilding' });
+    upsertBuilding(state, { ...base, id: 4, anchorX: 10, density: 'high', status: 'rebuilding' });
+
+    // 59.9s：全部尚未完工
+    scheduler.tick(state, 69_900);
+    expect(state.buildings.get(1)?.status).toBe('constructing');
+    expect(state.buildings.get(2)?.status).toBe('rebuilding');
+
+    // 60s：自生长新楼与低密重建楼完工
+    const r60 = scheduler.tick(state, 70_000);
+    expect(state.buildings.get(1)?.status).toBe('active');
+    expect(state.buildings.get(2)?.status).toBe('active');
+    expect(state.buildings.get(3)?.status).toBe('rebuilding');
+    expect(state.buildings.get(4)?.status).toBe('rebuilding');
+    expect(r60.events.filter((e) => e.type === 'building_completed')).toHaveLength(2);
+
+    // 180s：中密重建楼完工，高密仍在重建
+    const r180 = scheduler.tick(state, 190_000);
+    expect(state.buildings.get(3)?.status).toBe('active');
+    expect(state.buildings.get(4)?.status).toBe('rebuilding');
+    expect(r180.events.filter((e) => e.type === 'building_completed')).toHaveLength(1);
+
+    // 360s：高密重建楼完工
+    const r360 = scheduler.tick(state, 370_000);
+    expect(state.buildings.get(4)?.status).toBe('active');
+    expect(r360.events.filter((e) => e.type === 'building_completed')).toHaveLength(1);
+  });
 });

@@ -18,6 +18,7 @@ import {
   verifySyncBatch,
 } from '@city-link/sim';
 import { describe, expect, it, vi } from 'vitest';
+import { buildSyncQueueStorageKey } from '../net/sync-queue';
 import { createGameClient, GameClientError, type SyncCityInput } from '../net/game-client';
 import { createBuildController } from './build-controller';
 import { createCitySimSession } from './city-sim-bridge';
@@ -1438,5 +1439,197 @@ describe('SyncController 城市同步主控器', () => {
     expect(verified.paidForestCredit).toBe(0);
     expect(serverMoney).toBe(sim.getState().money);
     sync.dispose();
+  });
+
+  it('recordLocalTaxAccrual 不拆独立批次、首发送失败重试不丢不重，且不影响已入队操作', async () => {
+    let attempts = 0;
+    const seenTax: number[] = [];
+    const seenBatchIds: string[] = [];
+    const syncCity = vi.fn((req: SyncCityInput) => {
+      attempts += 1;
+      seenBatchIds.push(req.batchId);
+      seenTax.push(
+        req.taxReportedByClass.residential +
+          req.taxReportedByClass.commercial +
+          req.taxReportedByClass.industrial +
+          req.taxReportedByClass.agricultural,
+      );
+      if (attempts === 1) {
+        return Promise.reject(new GameClientError({ kind: 'network', message: 'offline' }));
+      }
+      return Promise.resolve(makeSyncResult({ syncSeq: attempts }));
+    });
+
+    const controller = createSyncController({
+      cityId: 'p1_tax_retry',
+      sessionId: 'sess-1',
+      syncSeq: 0,
+      money: 100_000,
+      creditsApplied: 0,
+      client: { syncCity, listCredits: vi.fn() },
+      kvStorage: createTestKv(),
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    // 先入队一笔修路操作（-5_000）
+    controller.enqueueLocalChanges({ moneyDelta: -5_000, expenseReported: 5_000 });
+    expect(controller.getStatus().pendingBatchCount).toBe(1);
+    expect(controller.getStatus().money).toBe(95_000);
+
+    // 两次整点税累计（+1_200, +1_800）-> 立即更新逻辑资金至 98_000，不增加队列批次数
+    controller.recordLocalTaxAccrual({
+      moneyDelta: 1_200,
+      taxByClass: { residential: 1_200, commercial: 0, industrial: 0, agricultural: 0 },
+    });
+    controller.recordLocalTaxAccrual({
+      moneyDelta: 1_800,
+      taxByClass: { residential: 1_000, commercial: 800, industrial: 0, agricultural: 0 },
+    });
+    expect(controller.getStatus().pendingBatchCount).toBe(1);
+    expect(controller.getStatus().money).toBe(98_000);
+
+    // 首次同步网络失败：已合并进首批（tax=3_000, moneyDelta=-2_000），保留原 batchId 待重试
+    await controller.syncNow();
+    expect(attempts).toBe(1);
+    expect(seenTax).toEqual([3_000]);
+    expect(controller.getStatus().pendingBatchCount).toBe(1);
+
+    // 退避重试前又产生第 3 小时税 +500：不得污染已发过一次的 batchId，但需持久化入队并随本次恢复紧随发出
+    controller.recordLocalTaxAccrual({
+      moneyDelta: 500,
+      taxByClass: { residential: 500, commercial: 0, industrial: 0, agricultural: 0 },
+    });
+    expect(controller.getStatus().money).toBe(98_500);
+
+    // 重试恢复：第 1 批以相同 batchId 与原税额 3_000 成功确认，随后紧接以新 batchId 自动发出 +500
+    await controller.onNetworkOnline();
+    expect(attempts).toBe(3);
+    expect(seenBatchIds[1]).toBe(seenBatchIds[0]);
+    expect(seenBatchIds[2]).not.toBe(seenBatchIds[0]);
+    expect(seenTax).toEqual([3_000, 3_000, 500]);
+    expect(controller.getStatus().pendingBatchCount).toBe(0);
+    expect(controller.getStatus().money).toBe(98_500);
+
+    controller.dispose();
+  });
+
+  it('队头处于 inFlight 或 attempted 时调用 onHide/syncNow：待发税收立即持久化入队且不污染旧 batchId，并优先附着到后续未发批次', async () => {
+    const kv = createTestKv();
+    let resolveFirst!: (res: CitySyncResult) => void;
+    const sent: SyncCityInput[] = [];
+    const syncCity = vi
+      .fn<(input: SyncCityInput) => Promise<CitySyncResult>>()
+      .mockImplementationOnce(
+        (input) =>
+          new Promise<CitySyncResult>((resolve) => {
+            sent.push(input);
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementation((input) => {
+        sent.push(input);
+        return Promise.resolve(makeSyncResult({ syncSeq: sent.length }));
+      });
+
+    const controller = createSyncController({
+      cityId: 'p1_tax_inflight',
+      sessionId: 'sess-1',
+      syncSeq: 0,
+      money: 100_000,
+      creditsApplied: 0,
+      client: { syncCity, listCredits: vi.fn() },
+      kvStorage: kv,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    // 场景 A：队头批次 1 在途（inFlight）时累计整点税 +700 并退后台 onHide()
+    controller.enqueueLocalChanges({
+      batchId: 'op-inflight-1',
+      moneyDelta: -4_000,
+      expenseReported: 4_000,
+    });
+    const firstFlush = controller.syncNow();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.batchId).toBe('op-inflight-1');
+
+    controller.recordLocalTaxAccrual({
+      moneyDelta: 700,
+      taxByClass: { residential: 700, commercial: 0, industrial: 0, agricultural: 0 },
+    });
+    const hidePromise = controller.onHide();
+
+    // 在途请求返回前：待发税收已立即作为新批次持久化写入 kvStorage（防进程回收丢税），且未污染 op-inflight-1
+    await vi.waitFor(() => {
+      const persistedRaw = kv.get(buildSyncQueueStorageKey('p1_tax_inflight'));
+      expect(persistedRaw).not.toBeNull();
+      const persisted = JSON.parse(persistedRaw ?? '[]') as {
+        batchId: string;
+        moneyDelta: number;
+        taxReportedByClass: { residential: number };
+      }[];
+      expect(persisted).toHaveLength(2);
+      expect(persisted[0]?.batchId).toBe('op-inflight-1');
+      expect(persisted[0]?.taxReportedByClass.residential).toBe(0);
+      expect(persisted[1]?.batchId).not.toBe('op-inflight-1');
+      expect(persisted[1]?.moneyDelta).toBe(700);
+      expect(persisted[1]?.taxReportedByClass.residential).toBe(700);
+    });
+
+    resolveFirst(makeSyncResult({ syncSeq: 1 }));
+    await Promise.all([firstFlush, hidePromise]);
+
+    expect(sent).toHaveLength(2);
+    expect(sent[1]?.batchId).not.toBe('op-inflight-1');
+    expect(sent[1]?.taxReportedByClass.residential).toBe(700);
+    expect(controller.getStatus().pendingBatchCount).toBe(0);
+    controller.dispose();
+
+    // 场景 B：队头为 attempted 且队尾已有未发批次 B2 时，待发税收跳过队头直接附着到 B2，不拆出第 3 批
+    const sent2: SyncCityInput[] = [];
+    let attempt2 = 0;
+    const syncCity2 = vi.fn((input: SyncCityInput) => {
+      attempt2 += 1;
+      sent2.push(input);
+      if (attempt2 === 1) {
+        return Promise.reject(new GameClientError({ kind: 'network', message: 'offline' }));
+      }
+      return Promise.resolve(makeSyncResult({ syncSeq: attempt2 }));
+    });
+    const c2 = createSyncController({
+      cityId: 'p1_tax_second_batch',
+      sessionId: 'sess-2',
+      syncSeq: 0,
+      money: 100_000,
+      creditsApplied: 0,
+      client: { syncCity: syncCity2, listCredits: vi.fn() },
+      kvStorage: createTestKv(),
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+    c2.enqueueLocalChanges({
+      batchId: 'head-attempted',
+      moneyDelta: -2_000,
+      expenseReported: 2_000,
+    });
+    await c2.syncNow();
+    expect(sent2).toHaveLength(1);
+
+    c2.enqueueLocalChanges({ batchId: 'tail-fresh', moneyDelta: -1_000, expenseReported: 1_000 });
+    c2.recordLocalTaxAccrual({
+      moneyDelta: 400,
+      taxByClass: { residential: 400, commercial: 0, industrial: 0, agricultural: 0 },
+    });
+    await c2.syncNow();
+
+    expect(sent2).toHaveLength(3);
+    expect(sent2[1]?.batchId).toBe('head-attempted');
+    expect(sent2[1]?.taxReportedByClass.residential).toBe(0);
+    expect(sent2[2]?.batchId).toBe('tail-fresh');
+    expect(sent2[2]?.moneyDelta).toBe(-600);
+    expect(sent2[2]?.taxReportedByClass.residential).toBe(400);
+    expect(c2.getStatus().pendingBatchCount).toBe(0);
+    c2.dispose();
   });
 });

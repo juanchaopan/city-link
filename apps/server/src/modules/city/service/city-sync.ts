@@ -361,6 +361,8 @@ async function loadBaselineUnappliedCredits(params: {
 
 function changesNeedTerrain(changes: SyncChanges): boolean {
   return (
+    changes.zonePatches.length > 0 ||
+    changes.buildingsUpsert.length > 0 ||
     changes.roadsUpsert.length > 0 ||
     changes.roadsRemove.length > 0 ||
     changes.objectsUpsert.length > 0 ||

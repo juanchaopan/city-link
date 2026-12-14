@@ -37,6 +37,62 @@ const MAX_INTERSECTIONS = 16_384;
 const MAX_CLEARED_FOREST_RUNS = MAP_TILE_COUNT;
 const MAX_CLEARED_FOREST_RUN_LEN = 65_535;
 const MAX_TILES_PER_SEGMENT = 4_096;
+const MAX_BUILDING_RUNTIMES = 65_536;
+const MAX_JOB_ASSIGNMENTS = 262_144;
+const MAX_UINT16 = 0xffff;
+const MIN_INT16 = -32_768;
+const MAX_INT16 = 32_767;
+const MAX_BPS = 10_000;
+
+/** 低/正常/高三档政策（税率与预算通用）。 */
+export type PolicyTier = 'low' | 'normal' | 'high';
+
+/** 四类分区各自独立的税率档位。 */
+export interface TaxRateByClass {
+  residential: PolicyTier;
+  commercial: PolicyTier;
+  industrial: PolicyTier;
+  agricultural: PolicyTier;
+}
+
+/** 持久化在 CTSV v3 的单栋建筑扩展运行态（段 10，每条定长 30 字节）。 */
+export interface BuildingRuntimeState {
+  buildingId: number;
+  /** 开门朝向（0=N, 1=E, 2=S, 3=W）。 */
+  doorDir: number;
+  /** 经 3 日平滑后的外观星级（1..4）。 */
+  visualStars: number;
+  /** 连续低表现游戏日数（低 4 位 0..15 记低计税星 < 0.5★ 天数，高 4 位 0..15 记商场低售出 < 20% 天数）。 */
+  lowPerfDays: number;
+  /** 运行态位标志（u8）。 */
+  flags: number;
+  /** 上次密度变化的模拟时刻（u32 秒）。 */
+  densitySince: number;
+  /** 上次星级变化的模拟时刻（u32 秒）。 */
+  starsSince: number;
+  /** 上次外观星级变化的模拟时刻（u32 秒）。 */
+  visualStarSince: number;
+  /** 近 3 游戏日加权收入星级 × 1000（3 × u16）。 */
+  incomeDayRing: [number, number, number];
+  /** 住宅满意度分（i16，通常 0..1000）。 */
+  satisfaction: number;
+  /** 占地环境均值分（i16）。 */
+  envAvg: number;
+}
+
+/** 持久化在 CTSV v3 的单条就业分配记录（段 11，每条定长 16 字节）。 */
+export interface JobAssignmentRow {
+  residentialId: number;
+  employerId: number;
+  /** 学历档位（0=无, 1=小学, 2=中学, 3=大学）。 */
+  edu: number;
+  /** 该组在岗人数（u16）。 */
+  count: number;
+  /** 公交地铁出行比例（万分比 bps，0..10_000）。 */
+  transitRatioBps: number;
+  /** 单程通勤游戏分钟数（u16）。 */
+  commuteMinutes: number;
+}
 
 /** 路口通行控制类型。 */
 export type IntersectionKind = 'signal' | 'roundabout';
@@ -98,6 +154,8 @@ const CONSTRUCTION_KINDS: readonly ConstructionKind[] = ['build', 'upgrade', 'de
 const BORDER_PORT_KINDS: readonly BorderPortKind[] = ['highway', 'rail'];
 
 const INTERSECTION_KINDS: readonly IntersectionKind[] = ['signal', 'roundabout'];
+
+const POLICY_TIERS: readonly PolicyTier[] = ['low', 'normal', 'high'];
 
 function enumToCode<T extends string>(table: readonly T[], value: T, label: string): number {
   const idx = table.indexOf(value);
@@ -161,6 +219,14 @@ export function encodeIntersectionKind(kind: IntersectionKind): number {
 
 export function decodeIntersectionKind(code: number): IntersectionKind {
   return codeToEnum(INTERSECTION_KINDS, code, 'IntersectionKind');
+}
+
+export function encodePolicyTier(tier: PolicyTier): number {
+  return enumToCode(POLICY_TIERS, tier, 'PolicyTier');
+}
+
+export function decodePolicyTier(code: number): PolicyTier {
+  return codeToEnum(POLICY_TIERS, code, 'PolicyTier');
 }
 
 function assertSectionExhausted(reader: ByteReader, label: string): void {
@@ -680,5 +746,156 @@ export function decodeClearedForestSection(bytes: Uint8Array): ClearedForestRun[
     prevEnd = start + runCount;
   }
   assertSectionExhausted(reader, 'clearedForestRuns');
+  return result;
+}
+
+/** 读取低计税星（< 0.5★）连续天数（低 4 位，0..15）。 */
+export function getLowEffectiveStarDays(lowPerfDays: number): number {
+  return lowPerfDays & 0x0f;
+}
+
+/** 读取商场低售出（< 20%）连续天数（高 4 位，0..15）。 */
+export function getMallLowSaleDays(lowPerfDays: number): number {
+  return (lowPerfDays >> 4) & 0x0f;
+}
+
+/** 打包低计税星连续天数（低 4 位，0..15）与商场低售出连续天数（高 4 位，0..15）为单个 u8。 */
+export function packLowPerfDays(lowEffStarDays: number, mallLowSaleDays: number): number {
+  const low = Math.max(0, Math.min(15, lowEffStarDays | 0));
+  const high = Math.max(0, Math.min(15, mallLowSaleDays | 0));
+  return (high << 4) | low;
+}
+
+function assertRangeInt(value: number, min: number, max: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${label} out of range [${String(min)}, ${String(max)}]: ${String(value)}`);
+  }
+}
+
+function assertBuildingRuntimeInvariants(item: BuildingRuntimeState): void {
+  assertRangeInt(item.buildingId, 1, 0xffff_ffff, 'buildingRuntime.buildingId');
+  assertRangeInt(item.doorDir, 0, 3, 'buildingRuntime.doorDir');
+  assertRangeInt(item.visualStars, 1, 4, 'buildingRuntime.visualStars');
+  assertRangeInt(item.lowPerfDays, 0, 255, 'buildingRuntime.lowPerfDays');
+  assertRangeInt(item.flags, 0, 255, 'buildingRuntime.flags');
+  assertRangeInt(item.densitySince, 0, 0xffff_ffff, 'buildingRuntime.densitySince');
+  assertRangeInt(item.starsSince, 0, 0xffff_ffff, 'buildingRuntime.starsSince');
+  assertRangeInt(item.visualStarSince, 0, 0xffff_ffff, 'buildingRuntime.visualStarSince');
+  for (let i = 0; i < 3; i++) {
+    assertRangeInt(item.incomeDayRing[i] ?? 0, 0, MAX_UINT16, 'buildingRuntime.incomeDayRing');
+  }
+  assertRangeInt(item.satisfaction, MIN_INT16, MAX_INT16, 'buildingRuntime.satisfaction');
+  assertRangeInt(item.envAvg, MIN_INT16, MAX_INT16, 'buildingRuntime.envAvg');
+}
+
+/** 编码 CTSV v3 建筑扩展运行态段（段 10，每条定长 30 字节）。 */
+export function encodeBuildingRuntimeSection(items: readonly BuildingRuntimeState[]): Uint8Array {
+  assertBoundedCount(items.length, MAX_BUILDING_RUNTIMES, 'buildingRuntime');
+  const writer = new ByteWriter(4 + items.length * 30);
+  writer.writeU32(items.length);
+  for (const item of items) {
+    assertBuildingRuntimeInvariants(item);
+    writer.writeU32(item.buildingId);
+    writer.writeU8(item.doorDir);
+    writer.writeU8(item.visualStars);
+    writer.writeU8(item.lowPerfDays);
+    writer.writeU8(item.flags);
+    writer.writeU32(item.densitySince);
+    writer.writeU32(item.starsSince);
+    writer.writeU32(item.visualStarSince);
+    writer.writeU16(item.incomeDayRing[0]);
+    writer.writeU16(item.incomeDayRing[1]);
+    writer.writeU16(item.incomeDayRing[2]);
+    writer.writeI16(item.satisfaction);
+    writer.writeI16(item.envAvg);
+  }
+  return writer.toUint8Array();
+}
+
+function readSingleBuildingRuntime(reader: ByteReader): BuildingRuntimeState {
+  const item: BuildingRuntimeState = {
+    buildingId: reader.readU32(),
+    doorDir: reader.readU8(),
+    visualStars: reader.readU8(),
+    lowPerfDays: reader.readU8(),
+    flags: reader.readU8(),
+    densitySince: reader.readU32(),
+    starsSince: reader.readU32(),
+    visualStarSince: reader.readU32(),
+    incomeDayRing: [reader.readU16(), reader.readU16(), reader.readU16()],
+    satisfaction: reader.readI16(),
+    envAvg: reader.readI16(),
+  };
+  assertBuildingRuntimeInvariants(item);
+  return item;
+}
+
+/** 解码 CTSV v3 建筑扩展运行态段（段 10），校验 ID 唯一与字段边界。 */
+export function decodeBuildingRuntimeSection(bytes: Uint8Array): BuildingRuntimeState[] {
+  const reader = new ByteReader(bytes);
+  const count = assertBoundedCount(reader.readU32(), MAX_BUILDING_RUNTIMES, 'buildingRuntime');
+  const result: BuildingRuntimeState[] = [];
+  const seenIds = new Set<number>();
+  for (let i = 0; i < count; i++) {
+    const item = readSingleBuildingRuntime(reader);
+    if (seenIds.has(item.buildingId)) {
+      throw new Error(`Duplicate buildingRuntime buildingId: ${String(item.buildingId)}`);
+    }
+    seenIds.add(item.buildingId);
+    result.push(item);
+  }
+  assertSectionExhausted(reader, 'buildingRuntime');
+  return result;
+}
+
+function assertJobAssignmentInvariants(row: JobAssignmentRow): void {
+  assertRangeInt(row.residentialId, 1, 0xffff_ffff, 'jobAssignment.residentialId');
+  assertRangeInt(row.employerId, 1, 0xffff_ffff, 'jobAssignment.employerId');
+  assertRangeInt(row.edu, 0, 3, 'jobAssignment.edu');
+  assertRangeInt(row.count, 0, MAX_UINT16, 'jobAssignment.count');
+  assertRangeInt(row.transitRatioBps, 0, MAX_BPS, 'jobAssignment.transitRatioBps');
+  assertRangeInt(row.commuteMinutes, 0, MAX_UINT16, 'jobAssignment.commuteMinutes');
+}
+
+/** 编码 CTSV v3 就业分配表段（段 11，每条定长 16 字节）。 */
+export function encodeJobAssignmentsSection(rows: readonly JobAssignmentRow[]): Uint8Array {
+  assertBoundedCount(rows.length, MAX_JOB_ASSIGNMENTS, 'jobAssignments');
+  const writer = new ByteWriter(4 + rows.length * 16);
+  writer.writeU32(rows.length);
+  for (const row of rows) {
+    assertJobAssignmentInvariants(row);
+    writer.writeU32(row.residentialId);
+    writer.writeU32(row.employerId);
+    writer.writeU8(row.edu);
+    writer.writeU8(0);
+    writer.writeU16(row.count);
+    writer.writeU16(row.transitRatioBps);
+    writer.writeU16(row.commuteMinutes);
+  }
+  return writer.toUint8Array();
+}
+
+/** 解码 CTSV v3 就业分配表段（段 11）。 */
+export function decodeJobAssignmentsSection(bytes: Uint8Array): JobAssignmentRow[] {
+  const reader = new ByteReader(bytes);
+  const count = assertBoundedCount(reader.readU32(), MAX_JOB_ASSIGNMENTS, 'jobAssignments');
+  const result: JobAssignmentRow[] = [];
+  for (let i = 0; i < count; i++) {
+    const residentialId = reader.readU32();
+    const employerId = reader.readU32();
+    const edu = reader.readU8();
+    reader.readU8();
+    const row: JobAssignmentRow = {
+      residentialId,
+      employerId,
+      edu,
+      count: reader.readU16(),
+      transitRatioBps: reader.readU16(),
+      commuteMinutes: reader.readU16(),
+    };
+    assertJobAssignmentInvariants(row);
+    result.push(row);
+  }
+  assertSectionExhausted(reader, 'jobAssignments');
   return result;
 }

@@ -134,6 +134,10 @@ export interface SyncQueueState {
 
 export interface SyncQueue {
   enqueue(draft: SyncBatchDraft): readonly QueuedSyncBatch[];
+  attachTaxToHeadBatch(tax: {
+    readonly moneyDelta: number;
+    readonly taxReportedByClass: TaxByClass;
+  }): boolean;
   flush(): Promise<void>;
   resetBackoffAndFlush(): Promise<void>;
   getPendingBatches(): readonly QueuedSyncBatch[];
@@ -749,6 +753,7 @@ interface SyncQueueRuntime {
   readonly generateBatchId: () => string;
   queue: QueuedSyncBatch[];
   inFlightBatchId: string | null;
+  readonly attemptedBatchIds: Set<string>;
   activeFlush: Promise<void> | null;
   retryTimer: unknown;
   retryAttempt: number;
@@ -815,6 +820,7 @@ function completeHeadBatch(
   head: QueuedSyncBatch,
   result: CitySyncResult,
 ): void {
+  rt.attemptedBatchIds.delete(head.batchId);
   if (rt.queue[0]?.batchId === head.batchId) {
     rt.queue = rt.queue.slice(1);
     persistQueue(rt.options.storage, rt.storageKey, rt.queue);
@@ -823,6 +829,40 @@ function completeHeadBatch(
   clearQueueRetryTimer(rt);
   rt.options.onBatchSuccess?.(result, head);
   emitQueueState(rt);
+}
+
+function isBatchSafeForTaxAttach(rt: SyncQueueRuntime, batch: QueuedSyncBatch): boolean {
+  return (
+    batch.partIndex === batch.partCount &&
+    batch.batchId !== rt.inFlightBatchId &&
+    !rt.attemptedBatchIds.has(batch.batchId) &&
+    !batch.baselineRebuild
+  );
+}
+
+function attachTaxToHeadBatchInRuntime(
+  rt: SyncQueueRuntime,
+  tax: { readonly moneyDelta: number; readonly taxReportedByClass: TaxByClass },
+): boolean {
+  if (rt.disposed || rt.queue.length === 0) return false;
+  const idx = rt.queue.findIndex((batch) => isBatchSafeForTaxAttach(rt, batch));
+  if (idx < 0) return false;
+  const target = rt.queue[idx];
+  if (!target) return false;
+  const updated: QueuedSyncBatch = {
+    ...target,
+    moneyDelta: target.moneyDelta + tax.moneyDelta,
+    taxReportedByClass: {
+      residential: target.taxReportedByClass.residential + tax.taxReportedByClass.residential,
+      commercial: target.taxReportedByClass.commercial + tax.taxReportedByClass.commercial,
+      industrial: target.taxReportedByClass.industrial + tax.taxReportedByClass.industrial,
+      agricultural: target.taxReportedByClass.agricultural + tax.taxReportedByClass.agricultural,
+    },
+  };
+  rt.queue = rt.queue.slice();
+  rt.queue[idx] = updated;
+  persistQueue(rt.options.storage, rt.storageKey, rt.queue);
+  return true;
 }
 
 async function drainSyncQueue(rt: SyncQueueRuntime, onTriggerFlush: () => void): Promise<void> {
@@ -834,6 +874,7 @@ async function drainSyncQueue(rt: SyncQueueRuntime, onTriggerFlush: () => void):
 
     try {
       rt.inFlightBatchId = head.batchId;
+      rt.attemptedBatchIds.add(head.batchId);
       const result = await rt.options.client.syncCity(buildSyncInput(rt.options.cityId, head, ctx));
       rt.inFlightBatchId = null;
       if (isQueueDisposed(rt)) return;
@@ -874,6 +915,7 @@ function createRuntime(options: SyncQueueOptions): SyncQueueRuntime {
       }),
     queue: loadPersistedQueue(options.storage, storageKey),
     inFlightBatchId: null,
+    attemptedBatchIds: new Set<string>(),
     activeFlush: null,
     retryTimer: null,
     retryAttempt: 0,
@@ -938,6 +980,7 @@ export function createSyncQueue(options: SyncQueueOptions): SyncQueue {
 
   return {
     enqueue: (draft) => enqueueDraftToRuntime(rt, draft),
+    attachTaxToHeadBatch: (tax) => attachTaxToHeadBatchInRuntime(rt, tax),
     flush,
     resetBackoffAndFlush() {
       clearQueueRetryTimer(rt);
@@ -953,6 +996,7 @@ export function createSyncQueue(options: SyncQueueOptions): SyncQueue {
       rt.generation += 1;
       clearQueueRetryTimer(rt);
       rt.retryAttempt = 0;
+      rt.attemptedBatchIds.clear();
       rt.queue = [];
       persistQueue(options.storage, rt.storageKey, rt.queue);
       emitQueueState(rt);

@@ -6,6 +6,8 @@ import type {
   PlannedRampItem,
   RoadPlanPreview,
   TileRectInput,
+  ZoneBrushPreview,
+  ZoneOrBuildingDemolishPreview,
 } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { Graphics } from 'pixi.js';
@@ -43,13 +45,15 @@ const OVERLAY_STYLE = {
 const HANDLE_WORLD_RADIUS = 8;
 const INTERSECTION_BADGE_RADIUS = 7.5;
 
-/** 传入 `RoadLayer` 的只读建造预览包（可由 `ReadonlyBuildStateSnapshot` 直接组装）。 */
+/** 传入 `RoadLayer` / `CityMapView` 的只读建造预览包（可由 `ReadonlyBuildStateSnapshot` 直接组装）。 */
 export interface RoadLayerPreviewInput {
   readonly roadPreview: RoadPlanPreview | null;
   readonly handles: readonly RoadPreviewHandle[];
   readonly clearForestRect: TileRectInput | null;
   readonly clearForestPreview: ClearForestPreview | null;
   readonly demolishPreview: DemolishPreview | null;
+  readonly zonePreview?: ZoneBrushPreview | null;
+  readonly zoneDemolishPreview?: ZoneOrBuildingDemolishPreview | null;
 }
 
 /** 绘制单个非法格子的灰暗底块与红色叉标。 */

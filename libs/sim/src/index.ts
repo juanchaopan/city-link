@@ -1,7 +1,63 @@
 import { DEFAULT_BALANCE_CONFIG } from './config/index';
 
 export * from './config/index';
-export { decodeObjectStatus, decodeRoadGrade } from './codec-sections';
+export {
+  decodeBuildingRuntimeSection,
+  decodeDensityTier,
+  decodeJobAssignmentsSection,
+  decodeObjectStatus,
+  decodePolicyTier,
+  decodeRoadGrade,
+  decodeZoneType,
+  encodeBuildingRuntimeSection,
+  encodeDensityTier,
+  encodeJobAssignmentsSection,
+  encodePolicyTier,
+  encodeZoneType,
+  getLowEffectiveStarDays,
+  getMallLowSaleDays,
+  packLowPerfDays,
+} from './codec-sections';
+export {
+  BUILDING_CATEGORIES,
+  BUILDING_CATEGORY_MAP,
+  deriveBuildingSeed,
+  FOOD_FACTORY_VARIETY_NAMES,
+  formatExportSupplyKey,
+  getBuildingCategorySpec,
+  getBuildingVarietyName,
+  getCategoryMarketKey,
+  getCategoryMaxStars,
+  getCategoryMinStars,
+  getCategoryPollutionLevel,
+  getVarietiesForBuilding,
+  isCategoryForBuildingType,
+  isFoodFactoryVariety,
+  isMallCategory,
+  isOfficeCategory,
+  isValidBuildingCategory,
+  listCategoriesByBuildingType,
+  mixSeed32,
+  pickBuildingVariantAndStyle,
+  RESIDENTIAL_VARIETIES,
+} from './building-catalog';
+export type {
+  AgriculturalCategory,
+  BuildingCategory,
+  BuildingCategorySpec,
+  CommercialCategory,
+  IndustrialCategory,
+  MallCategory,
+  MarketCommodityKey,
+  OfficeCategory,
+  PickBuildingVariantInput,
+  PickedBuildingVariant,
+  PollutionLevel,
+  PreferredTransportMode,
+  ResidentialCategory,
+  ResidentialVarietyTable,
+  TerrainPreferenceTag,
+} from './building-catalog';
 export { crc32, sha256Hex } from './crypto';
 export { decodeUtf8, encodeUtf8 } from './binary-io';
 export {
@@ -20,10 +76,13 @@ export {
   exportCitySave,
   loadCitySaveIntoState,
   MIN_SUPPORTED_SAVE_SCHEMA_VERSION,
+  restoreCitySimState,
   SAVE_HEADER_BYTES,
   SAVE_SCHEMA_VERSION,
+  snapshotCitySimState,
 } from './save-codec';
 export type {
+  BuildingRuntimeState,
   CitySaveData,
   CitySaveHeader,
   CitySaveLocalState,
@@ -31,6 +90,7 @@ export type {
   EncodedCitySave,
   InitialCitySaveOptions,
   IntersectionKind,
+  JobAssignmentRow,
   SavedIntersectionOverride,
   TaxHighDays,
 } from './save-codec';
@@ -69,9 +129,13 @@ export {
   addRoadSegment,
   allocateObjectId,
   applyClearedForestRuns,
+  buildDeltaZonePatches,
   CLEARED_FOREST_BITS_BYTES,
   clearIntersectionOverride,
   createCitySimState,
+  createDefaultBuildingRuntime,
+  createDefaultTaxRateByClass,
+  createEmptyLocalMarketSnapshot,
   createEmptyRoadGraph,
   exportClearedForestRuns,
   findConstructionByObjectId,
@@ -81,12 +145,15 @@ export {
   getRoadSegmentTiles,
   INTERSECTION_KIND_CODE,
   isForestCleared,
+  isZoneForestPaid,
   listRoadSegments,
+  markBuildingMetaDirty,
   markSeenNewTag,
   MAX_INTERSECTIONS,
   MAX_ROAD_SEGMENTS,
   MAX_ROAD_TILE_POOL,
   OBJECT_STATUS_CODE,
+  rebuildZoneGrids,
   removeBuilding,
   removeConstruction,
   removeFacility,
@@ -99,8 +166,10 @@ export {
   setForestCleared,
   setIntersectionOverride,
   setRoadSegmentStatus,
+  setZoneForestPaid,
   SIM_MAP_SIZE,
   SIM_TILE_COUNT,
+  syncZonePatchesFromGrids,
   updateRoadSegment,
   upsertBuilding,
   upsertConstruction,
@@ -113,10 +182,13 @@ export type {
   CreateCitySimStateOptions,
   IntersectionColumns,
   IntersectionView,
+  LocalMarketSnapshot,
+  PendingZoneDemolition,
   RoadConstructionForestMeta,
   RoadGraph,
   RoadSegmentColumns,
   RoadSegmentView,
+  SavedVacatingBaseline,
   UpdateRoadSegmentPatch,
 } from './sim-state';
 export { rebuildRoadGridAndGraph } from './road-graph';
@@ -204,6 +276,124 @@ export type {
   UndoSuccess,
 } from './road-actions';
 export {
+  applyZoneBrush,
+  applyZoneOrBuildingDemolish,
+  countBuildingAffectedPeople,
+  diagnoseEmptyZoneTile,
+  getZoneBrushDepth,
+  getZoneBrushUnlockLevel,
+  previewZoneBrush,
+  previewZoneOrBuildingDemolish,
+  undoZoneAction,
+  undoZoneOrBuildingDemolish,
+} from './zone-actions';
+export type {
+  ApplyZoneBrushResult,
+  ApplyZoneBrushSuccess,
+  ApplyZoneDemolishResult,
+  ApplyZoneDemolishSuccess,
+  BrushZoneType,
+  EmptyZoneTileDiagnosis,
+  EmptyZoneTileReason,
+  ExpropriatedBuildingSummary,
+  PreviewZoneTile,
+  UndoZoneActionResult,
+  UndoZoneActionSuccess,
+  UndoZoneDemolishResult,
+  UndoZoneDemolishSuccess,
+  ZoneActionFailure,
+  ZoneBrushInput,
+  ZoneBrushPreview,
+  ZoneBuildingUndoSnapshot,
+  ZoneDemolishUndoHandle,
+  ZoneOrBuildingDemolishInput,
+  ZoneOrBuildingDemolishPreview,
+  ZoneSyncDelta,
+  ZoneTileBrushAction,
+  ZoneTileUndoSnapshot,
+  ZoneUndoHandle,
+} from './zone-actions';
+export {
+  applyVacatingProgress,
+  apportionLargestRemainder,
+  clearVacatingBaseline,
+  computeBuildingJobsByStars,
+  computeBuildingTotalJobCapacity,
+  computeBuildingUtilityUsage,
+  computeResidentialCapacity,
+  ensureBuildingRuntime,
+  getNonActiveBuildingsCache,
+  getVacatingRemainingBps,
+  mergeAndSortJobAssignments,
+} from './sim-helpers';
+export {
+  getCityAverageSatisfaction,
+  getResidentialEnvIncomeStarCap,
+  getSatisfactionTier,
+  recomputeEnvironmentField,
+  recomputeNearbyMallMask,
+  recomputeResidentialSatisfaction,
+  recomputeUtilities,
+} from './city-utilities-env';
+export type {
+  CityAverageSatisfaction,
+  NearbyMallSummary,
+  SatisfactionTier,
+  SatisfactionUpdateSummary,
+  UtilitiesSummary,
+} from './city-utilities-env';
+export {
+  computeLocalMarket,
+  detectCityChannels,
+  getBuildingMissingChannel,
+  MARKET_COMMODITY_KEYS,
+} from './local-market';
+export type {
+  CityChannelAvailability,
+  ExternalTierSaleRates,
+  ExternalVisitorsInput,
+  HourlyLocalMarketTaxSummary,
+  LocalMarketExternalInput,
+  LocalMarketResult,
+  MissingChannelKind,
+} from './local-market';
+export {
+  computeCityPopulationSummary,
+  stepDailyJobSwitch,
+  stepEducationAdvance,
+  stepJobMatching,
+  stepPopulationMoveInOut,
+} from './population-sim';
+export type {
+  CityPopulationSummary,
+  DailyJobSwitchSummary,
+  EducationAdvanceSummary,
+  JobMatchingSummary,
+  MoveInOutSummary,
+  StarLaborBreakdown,
+} from './population-sim';
+export {
+  computeDemandBars,
+  stepBuildingGrowth,
+  stepDailyBuildingEvaluation,
+} from './building-growth';
+export type {
+  BuildingGrowthContext,
+  BuildingGrowthResult,
+  DailyBuildingEvalContext,
+  DailyBuildingEvalResult,
+} from './building-growth';
+export {
+  createHourlySimPipeline,
+  registerHourlySimPipeline,
+  runFullHourlyTick,
+} from './hourly-pipeline';
+export type {
+  FullHourlyTickResult,
+  HourlySimPipelineDeps,
+  HourlySimStepDefinition,
+} from './hourly-pipeline';
+export {
   createGoldenTestTerrain,
   EXPECTED_SIM_GOLDEN_HASH,
   runSimGoldenSuite,
@@ -211,6 +401,7 @@ export {
 export type { GoldenCaseResult, SimGoldenSuiteResult } from './golden-suite';
 export { DEFAULT_FRAME_BUDGET_MS, SimScheduler } from './scheduler';
 export type {
+  BuildingCompletedEvent,
   ConstructionCompletedEvent,
   DemolitionFinalizedEvent,
   RoadGraphRebuiltEvent,
@@ -220,6 +411,7 @@ export type {
   SimTaskContext,
   SimTickResult,
   VacatingRemovedEvent,
+  ZoneDemolitionFinalizedEvent,
 } from './scheduler';
 export {
   createEmptyVerifiedState,
@@ -235,6 +427,8 @@ export type {
   VerifiedSaleCaps,
   VerifiedTotals,
   VerifiedZoneTileCounts,
+  VerifiedZoneUndoRun,
+  VerifiedZoneUndoWindow,
 } from './verified-codec';
 export {
   applyZonePatches,
@@ -254,6 +448,7 @@ export {
   MAX_INCOMING_ZONE_PATCH_TILES,
 } from './sync-costs';
 export type { AppliedZoneChanges, BudgetByService, PolicyTier } from './sync-costs';
+export { computeBuildingDailySupply, computeVerifiedSupply } from './verified-supply';
 export {
   buildBaselineChangesFromSave,
   calculateOfflineClaim,

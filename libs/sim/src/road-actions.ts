@@ -13,7 +13,7 @@ import type {
   SyncFacilityObject,
   SyncRoadSegment,
 } from '@city-link/protocol';
-import type { IntersectionKind } from './codec-sections';
+import type { IntersectionKind, JobAssignmentRow } from './codec-sections';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { ceilDiv, mulDivCeil, mulDivFloor } from './fixed-math';
@@ -33,6 +33,7 @@ import type {
   RoadPlanErrorCode,
   RoadPlanPreview,
 } from './road-planner';
+import { collectBuildingJobAssignmentsSnapshot, restoreBuildingUndoSnapshots } from './sim-helpers';
 import {
   addRoadSegment,
   allocateObjectId,
@@ -41,6 +42,9 @@ import {
   getIntersectionOverride,
   getRoadSegment,
   getRoadSegmentTiles,
+  markBuildingDerivedDirty,
+  markFacilityDerivedDirty,
+  markRoadDerivedDirty,
   removeConstruction,
   removeFacility,
   removeRoadSegment,
@@ -85,6 +89,9 @@ export interface BuildingStatusSnapshot {
   readonly id: number;
   readonly previousStatus: ObjectStatus;
   readonly previousStatusSince: number;
+  readonly previousResidentsByEdu?: [number, number, number, number];
+  readonly previousJobsByStars?: [number, number, number, number];
+  readonly previousJobAssignments?: JobAssignmentRow[];
 }
 
 /** 设施状态撤销快照。 */
@@ -996,9 +1003,13 @@ function applyRoadPlanSideEffects(ctx: {
       id: bId,
       previousStatus: b.status,
       previousStatusSince: b.statusSince,
+      previousResidentsByEdu: [...b.residentsByEdu],
+      previousJobsByStars: [...b.jobsByStars],
+      previousJobAssignments: collectBuildingJobAssignmentsSnapshot(ctx.state, bId),
     });
     b.status = 'vacating';
     b.statusSince = ctx.nowMs;
+    markBuildingDerivedDirty(ctx.state, b);
     ctx.syncDelta.buildingsUpsert.push({
       ...b,
       residentsByEdu: [...b.residentsByEdu],
@@ -1069,7 +1080,7 @@ function executeRoadPlanEntities(ctx: ExecuteRoadPlanInput) {
     createdFacilityIds,
   });
   const sideEffects = applyRoadPlanSideEffects(ctx);
-  ctx.state.roadGraphDirty = true;
+  markRoadDerivedDirty(ctx.state);
   return {
     roadSnapshots,
     facilitySnapshots,
@@ -1279,6 +1290,7 @@ function markTargetsDemolishing(
     if (!fac) continue;
     facilitySnapshots.push({ id: facId, existed: true, previousStatus: fac.status });
     fac.status = 'demolishing';
+    markFacilityDerivedDirty(state);
     const c = makeDemolishConstruction(state, facId, timing.nowMs, timing.undoUntil);
     createdConstructionIds.push(c.id);
     syncDelta.constructionsUpsert.push(c);
@@ -1291,9 +1303,13 @@ function markTargetsDemolishing(
       id: bId,
       previousStatus: b.status,
       previousStatusSince: b.statusSince,
+      previousResidentsByEdu: [...b.residentsByEdu],
+      previousJobsByStars: [...b.jobsByStars],
+      previousJobAssignments: collectBuildingJobAssignmentsSnapshot(state, bId),
     });
     b.status = 'demolishing';
     b.statusSince = timing.nowMs;
+    markBuildingDerivedDirty(state, b);
     const c = makeDemolishConstruction(state, bId, timing.nowMs, timing.undoUntil);
     createdConstructionIds.push(c.id);
     syncDelta.constructionsUpsert.push(c);
@@ -1389,20 +1405,13 @@ function restoreFacilityAndBuildingSnapshots(
     const fac = state.facilities.get(snap.id);
     if (fac && snap.previousStatus) {
       fac.status = snap.previousStatus;
+      markFacilityDerivedDirty(state);
       syncDelta.objectsUpsert.push({ ...fac });
     }
   }
-  for (const snap of undoRecord.buildingSnapshots) {
-    const b = state.buildings.get(snap.id);
-    if (!b) continue;
-    b.status = snap.previousStatus;
-    b.statusSince = snap.previousStatusSince;
-    syncDelta.buildingsUpsert.push({
-      ...b,
-      residentsByEdu: [...b.residentsByEdu],
-      jobsByStars: [...b.jobsByStars],
-    });
-  }
+  syncDelta.buildingsUpsert.push(
+    ...restoreBuildingUndoSnapshots(state, undoRecord.buildingSnapshots),
+  );
 }
 
 /**
@@ -1448,7 +1457,7 @@ export function undoLastAction(
       clearIntersectionOverride(state, snap.tileIndex);
     }
   }
-  state.roadGraphDirty = true;
+  markRoadDerivedDirty(state);
   return { ok: true, refunded: undoRecord.paid, syncDelta };
 }
 

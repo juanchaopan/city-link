@@ -1,6 +1,8 @@
+import type { BrushZoneType } from '@city-link/sim';
 import { Graphics } from 'pixi.js';
 import type { BuildCategoryId } from '../../game/build-catalog';
 import { tokens } from '../tokens';
+import { drawZoneTypeIcon } from './zone-icons';
 
 const { color } = tokens;
 
@@ -93,6 +95,13 @@ export function drawBulldozerGlyph(g: Graphics, cx: number, cy: number): void {
   g.poly([cx + 9, cy - 3, cx + 13, cy - 1, cx + 12, cy + 6, cx + 9, cy + 6]).fill(color.goldLight);
 }
 
+const ZONE_ITEM_GLYPHS: Partial<Record<string, BrushZoneType>> = {
+  zone_residential: 'residential',
+  zone_commercial: 'commercial',
+  zone_industrial: 'industrial',
+  zone_agriculture: 'agricultural',
+};
+
 /** 绘制卡片主图标。 */
 export function drawCatalogItemGlyph(
   g: Graphics,
@@ -101,6 +110,11 @@ export function drawCatalogItemGlyph(
   cx: number,
   cy: number,
 ): void {
+  const zoneGlyph = ZONE_ITEM_GLYPHS[itemId];
+  if (zoneGlyph) {
+    drawZoneTypeIcon(g, zoneGlyph, cx, cy, 1.1);
+    return;
+  }
   if (itemId === 'two_lane') {
     drawTwoLaneGlyph(g, cx, cy);
     return;

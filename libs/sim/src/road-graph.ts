@@ -1352,6 +1352,9 @@ export function rebuildRoadGridAndGraph(
     const graph = finalizeRoadGraph(state, operationalSlots, scratch);
     state.roadGraph = graph;
     state.roadGraphDirty = false;
+    state.utilitiesDirty = true;
+    state.nearbyMallDirty = true;
+    state.zoneCandidatesDirty = true;
     return graph;
   } finally {
     resetScratch(scratch);
