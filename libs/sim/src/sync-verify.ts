@@ -2290,11 +2290,11 @@ function isVacatingBuildingPlacementAllowed(
       statusSince + vacateMs > params.serverNow
     );
   }
-  if (!sameExisting || isBuildingInvalidatedByZoneUndo(raw, params)) return false;
-  if (prev?.status === 'demolishing') {
+  if (!sameExisting || !prev || isBuildingInvalidatedByZoneUndo(raw, params)) return false;
+  if (prev.status === 'demolishing') {
     return isExistingBuildingZoneMatched(raw, prev, sameExisting, params);
   }
-  return true;
+  return encodeDensityTier(raw.density) <= encodeDensityTier(prev.density);
 }
 
 function isBuildingFootprintInZone(
@@ -2334,6 +2334,7 @@ function isBuildingWithinMatchingZone(
   return (
     raw.status === 'demolishing' &&
     sameExisting &&
+    encodeDensityTier(raw.density) <= encodeDensityTier(prev.density) &&
     (prev.status === 'vacating' || prev.status === 'demolishing')
   );
 }

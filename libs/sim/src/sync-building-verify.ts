@@ -293,7 +293,7 @@ export function clampDetachedDemolishingCapacity(
     if (serverNow >= vacateDeadline) return undefined;
     const remainingMs = Math.min(vacateDurationMs, Math.max(0, vacateDeadline - serverNow));
     const ratioCap = mulDivCeil(
-      computeBuildingBaseCapacity(b, config),
+      computeBuildingBaseCapacity(prev, config),
       remainingMs,
       vacateDurationMs,
     );

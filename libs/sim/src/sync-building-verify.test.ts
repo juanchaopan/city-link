@@ -8,6 +8,7 @@ import type {
 import { PROTOCOL_VERSION } from '@city-link/protocol';
 import { describe, expect, it } from 'vitest';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
+import { clampDetachedDemolishingCapacity } from './sync-building-verify';
 import type { BuildingClipSink } from './sync-building-verify';
 import { capCityEducation, capCityJobsByEducation } from './sync-city-caps';
 import type { CityCapContext } from './sync-city-caps';
@@ -1885,5 +1886,182 @@ describe('安全与正确性复查加固回归测试（#31 缺陷 1–4）', () 
     expect(undoTryVacate.audit.reasons).toContain('BUILDING_OUTSIDE_ZONE');
     expect(undoTryVacate.nextVerifiedState.buildings.map((b) => b.id)).toEqual([401]);
     expect(findBuilding(undoTryVacate, 402)).toBeUndefined();
+  });
+
+  it('脱离分区搬空与拆除禁止原地升密，且脱离分区拆除按权威 prev 容量衰减夹紧', () => {
+    const t0 = SERVER_NOW;
+    const lowHouse = makeBuilding({
+      id: 501,
+      type: 'residential',
+      category: 'residential',
+      density: 'low',
+      anchorX: 10,
+      anchorY: 10,
+      residentsByEdu: [16, 0, 0, 0],
+      statusSince: t0,
+    });
+    const b0 = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeMeta(6),
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: rectPatches([10, 10, 2, 2], 'residential', 'low'),
+          buildingsUpsert: [lowHouse],
+        }),
+        { clientSentAt: t0 },
+      ),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+    });
+
+    // 清空分区同时篡改 vacating 为高密 -> 拒绝（BUILDING_OUTSIDE_ZONE），保留原低密态
+    const tVacate = t0 + 1_000;
+    const clearAndTamperVacating = verifySyncBatch({
+      verifiedState: b0.nextVerifiedState,
+      cityMeta: { ...makeMeta(6), money: b0.nextMoney, lastSyncAt: t0 },
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: rectPatches([10, 10, 2, 2], 'none'),
+          buildingsUpsert: [
+            {
+              ...lowHouse,
+              density: 'high',
+              status: 'vacating',
+              statusSince: tVacate,
+              residentsByEdu: [48, 0, 0, 0],
+            },
+          ],
+        }),
+        { clientSentAt: tVacate },
+      ),
+      serverNow: tVacate,
+      newlyAppliedCredits: [],
+    });
+    expect(clearAndTamperVacating.audit.reasons).toContain('BUILDING_OUTSIDE_ZONE');
+    expect(findBuilding(clearAndTamperVacating, 501)).toMatchObject({
+      density: 'low',
+      status: 'active',
+    });
+
+    // 正常清空分区并进入低密 vacating
+    const b1 = verifySyncBatch({
+      verifiedState: b0.nextVerifiedState,
+      cityMeta: { ...makeMeta(6), money: b0.nextMoney, lastSyncAt: t0 },
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: rectPatches([10, 10, 2, 2], 'none'),
+          buildingsUpsert: [{ ...lowHouse, status: 'vacating', statusSince: tVacate }],
+        }),
+        { clientSentAt: tVacate },
+      ),
+      serverNow: tVacate,
+      newlyAppliedCredits: [],
+    });
+    expect(findBuilding(b1, 501)).toMatchObject({ density: 'low', status: 'vacating' });
+
+    // 搬空过半（60s/120s）：在 vacating 态与 vacating -> demolishing 态篡改高密均被拒绝
+    const tHalf = tVacate + 60_000;
+    const tamperVacating = verifySyncBatch({
+      verifiedState: b1.nextVerifiedState,
+      cityMeta: { ...makeMeta(6), money: b1.nextMoney, lastSyncAt: tVacate },
+      request: makeStepReq(
+        makeChanges({
+          buildingsUpsert: [
+            {
+              ...lowHouse,
+              density: 'high',
+              status: 'vacating',
+              statusSince: tVacate,
+              residentsByEdu: [32, 0, 0, 0],
+            },
+          ],
+        }),
+        { clientSentAt: tHalf },
+      ),
+      serverNow: tHalf,
+      newlyAppliedCredits: [],
+    });
+    expect(tamperVacating.audit.reasons).toContain('BUILDING_OUTSIDE_ZONE');
+    expect(findBuilding(tamperVacating, 501)).toMatchObject({
+      density: 'low',
+      status: 'vacating',
+      residentsByEdu: [8, 0, 0, 0],
+    });
+
+    const tamperDemolishing = verifySyncBatch({
+      verifiedState: b1.nextVerifiedState,
+      cityMeta: { ...makeMeta(6), money: b1.nextMoney, lastSyncAt: tVacate },
+      request: makeStepReq(
+        makeChanges({
+          buildingsUpsert: [
+            {
+              ...lowHouse,
+              density: 'high',
+              status: 'demolishing',
+              statusSince: tHalf,
+              residentsByEdu: [16, 0, 0, 0],
+            },
+          ],
+        }),
+        { clientSentAt: tHalf },
+      ),
+      serverNow: tHalf,
+      newlyAppliedCredits: [],
+    });
+    expect(tamperDemolishing.audit.reasons).toContain('BUILDING_OUTSIDE_ZONE');
+    expect(findBuilding(tamperDemolishing, 501)).toMatchObject({
+      density: 'low',
+      status: 'vacating',
+      residentsByEdu: [8, 0, 0, 0],
+    });
+
+    // 正常低密 vacating -> demolishing：严格按权威 prev 容量（16）的一半衰减夹紧至 8
+    const normalDemolishing = verifySyncBatch({
+      verifiedState: b1.nextVerifiedState,
+      cityMeta: { ...makeMeta(6), money: b1.nextMoney, lastSyncAt: tVacate },
+      request: makeStepReq(
+        makeChanges({
+          buildingsUpsert: [
+            {
+              ...lowHouse,
+              density: 'low',
+              status: 'demolishing',
+              statusSince: tHalf,
+              residentsByEdu: [16, 0, 0, 0],
+            },
+          ],
+        }),
+        { clientSentAt: tHalf },
+      ),
+      serverNow: tHalf,
+      newlyAppliedCredits: [],
+    });
+    expect(normalDemolishing.audit.reasons).not.toContain('BUILDING_OUTSIDE_ZONE');
+    expect(normalDemolishing.audit.reasons).toContain('BUILDING_RESIDENTS_CAPPED');
+    expect(findBuilding(normalDemolishing, 501)).toMatchObject({
+      density: 'low',
+      status: 'demolishing',
+      residentsByEdu: [8, 0, 0, 0],
+    });
+
+    // 直接校验 clampDetachedDemolishingCapacity：即便入参 b 密度偏高，仍以权威 prev 基准容量（16）计算衰减上限
+    const directClips = collectReasons();
+    const prevVacating: SyncBuilding = { ...lowHouse, status: 'vacating', statusSince: tVacate };
+    const tamperedCandidate: SyncBuilding = {
+      ...lowHouse,
+      density: 'high',
+      status: 'demolishing',
+      statusSince: tHalf,
+      residentsByEdu: [16, 0, 0, 0],
+    };
+    const clamped = clampDetachedDemolishingCapacity(
+      tamperedCandidate,
+      prevVacating,
+      tHalf,
+      BALANCE_CONFIG_V1,
+      directClips.sink,
+    );
+    expect(clamped?.residentsByEdu).toEqual([8, 0, 0, 0]);
+    expect(directClips.reasons).toContain('BUILDING_RESIDENTS_CAPPED');
   });
 });
