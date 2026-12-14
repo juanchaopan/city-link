@@ -14,6 +14,7 @@ import {
 } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { ButtonContainer } from '@pixi/ui';
+import { Graphics } from 'pixi.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createBuildController } from '../../game/build-controller';
 import { createCitySimSession, type ReadonlyBuildingRenderItem } from '../../game/city-sim-bridge';
@@ -625,6 +626,125 @@ describe('D5 / D9 / E1 / E2 / E6 / E12 / C3 / F4 界面与交互', () => {
     expect(controller.getMode()).toBe('tray');
     expect(controller.getSnapshot(BASE_TIME).selectedCategory).toBe('hubs');
 
+    screen.destroy();
+  });
+
+  it('CityBuildHost 整点无分块变更时刷新 HUD/人口/税收并入队 SyncSink，活跃施工楼每 500 ms 节流刷新进度环', () => {
+    const terrain = makeTerrain();
+    let nowMs = BASE_TIME;
+    const session = createCitySimSession({
+      terrain,
+      money: 1_000_000,
+      level: 3,
+      clockOriginMs: BASE_TIME,
+      frameBudgetMs: 1_000,
+    });
+    const st = session.getState();
+    addRoadSegment(st, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 10 }, (_, i) => tileIndexOf(20 + i, 50, SIM_MAP_SIZE)),
+      status: 'active',
+    });
+    upsertFacility(st, {
+      id: 501,
+      kind: 'utility_plant',
+      subtype: 'water_plant',
+      level: 1,
+      anchorX: 20,
+      anchorY: 48,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    upsertFacility(st, {
+      id: 502,
+      kind: 'utility_plant',
+      subtype: 'thermal_power_plant',
+      level: 1,
+      anchorX: 23,
+      anchorY: 48,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    upsertBuilding(st, makeRawBuilding(601, 'residential', 'residential', 20, 51));
+    upsertBuilding(st, makeRawBuilding(602, 'commercial', 'retail', 24, 51));
+    rebuildRoadGridAndGraph(st, BALANCE_CONFIG_V1);
+    recomputeUtilities(st, BALANCE_CONFIG_V1);
+    session.notifyStateMutated(undefined, nowMs);
+
+    const enqueued: { moneyDelta?: number; taxReportedByClass?: unknown; changes?: unknown }[] = [];
+    let logicalMoney = 1_000_000;
+    const syncSink = {
+      enqueueLocalChanges: vi.fn(
+        (input: { moneyDelta?: number; taxReportedByClass?: unknown; changes?: unknown }) => {
+          enqueued.push(input);
+          if (input.moneyDelta) logicalMoney += input.moneyDelta;
+        },
+      ),
+      saveManager: { markDirty: vi.fn() },
+    };
+
+    const liveState: CityScreenState = {
+      ...makeCityState(terrain, 3),
+      clockNowMs: undefined,
+      money: 1_000_000,
+      displayMoney: 1_000_000,
+      logicalMoney: 1_000_000,
+    };
+    const screen = createCityScreen(METRICS, liveState, {
+      onRetryTerrain: () => undefined,
+      simSession: session,
+      getBuildSyncSink: () => syncSink,
+      frozenSim: false,
+      now: () => nowMs,
+    });
+
+    // 1. 跨过 2 个游戏小时（第 1 小时完成就业匹配，第 2 小时产出本城市场税收），入队 SyncSink 且外部状态同步不抹零
+    nowMs = BASE_TIME + 60_000;
+    screen.tickFrame(16);
+    nowMs = BASE_TIME + 120_000;
+    screen.tickFrame(16);
+    const taxedEntry = enqueued.find((item) => (item.moneyDelta ?? 0) > 0);
+    expect(taxedEntry).toBeDefined();
+    expect(taxedEntry?.taxReportedByClass).toBeDefined();
+    expect(logicalMoney).toBe(session.getState().money);
+    expect(logicalMoney).toBeGreaterThan(1_000_000);
+
+    // 模拟 SyncController 推回最新 logicalMoney：绝不将整点税收覆盖清零
+    screen.updateHud({
+      ...liveState,
+      money: logicalMoney,
+      displayMoney: logicalMoney,
+      logicalMoney,
+    });
+    expect(session.getState().money).toBe(logicalMoney);
+
+    // 2. 存在 constructing 活跃施工楼时每 500 ms 节流刷新一次，无施工楼时不空转
+    upsertBuilding(st, {
+      ...makeRawBuilding(699, 'residential', 'residential', 27, 51),
+      status: 'constructing',
+      statusSince: nowMs,
+    });
+    session.notifyStateMutated(undefined, nowMs);
+    const clearSpy = vi.spyOn(Graphics.prototype, 'clear');
+    clearSpy.mockClear();
+
+    nowMs += 100;
+    screen.tickFrame(100);
+    const clearsAt100 = clearSpy.mock.calls.length;
+
+    nowMs += 500;
+    screen.tickFrame(500);
+    const clearsAt600 = clearSpy.mock.calls.length;
+    expect(clearsAt600).toBeGreaterThan(clearsAt100);
+
+    clearSpy.mockRestore();
     screen.destroy();
   });
 });

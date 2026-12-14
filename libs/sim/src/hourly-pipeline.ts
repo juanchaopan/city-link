@@ -35,6 +35,7 @@ import {
 } from './local-market';
 import type {
   HourlyLocalMarketSession,
+  HourlyLocalMarketTaxSummary,
   LocalMarketExternalInput,
   LocalMarketResult,
 } from './local-market';
@@ -69,6 +70,8 @@ export interface HourlySimPipelineDeps {
   readonly getExternalMarketInput?: (state: CitySimState) => LocalMarketExternalInput | undefined;
   /** 是否在整点市场步后直接将本小时四类税收计入 `state.money` 与 `state.localNetSinceAck`（默认 true）。 */
   readonly creditHourlyTax?: boolean;
+  /** 整点市场步结算完成后的只读回调（供客户端追踪本小时四类税收增量与同步上报）。 */
+  readonly onHourlyMarketComputed?: (summary: HourlyLocalMarketTaxSummary) => void;
   readonly config?: BalanceConfig;
 }
 
@@ -196,6 +199,7 @@ function createLocalMarketMicroSteps(
         const market = finishHourlyLocalMarketPhase(activeMarket);
         activeMarket = null;
         applyHourlyTaxCredit(ctx.state, market.totalHourlyTax, deps);
+        deps.onHourlyMarketComputed?.(market);
       },
     },
   ];
@@ -336,6 +340,7 @@ export function runFullHourlyTick(
 
   const market = computeLocalMarket(state, cfg, resolveExternalInput(state, simNowMs, deps));
   applyHourlyTaxCredit(state, market.totalHourlyTax, deps);
+  deps.onHourlyMarketComputed?.(market);
 
   const moveInOut = stepPopulationMoveInOut(state, cityLevel, cfg);
   const education = stepEducationAdvance(state, cfg);

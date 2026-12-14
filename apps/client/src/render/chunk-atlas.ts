@@ -585,6 +585,15 @@ export class ChunkAtlasMap {
     this.dirtyQueue.markDirty(index);
   }
 
+  /** 清空全部精细缓存并将全部 256 分块排入预画重绘队列（用于首次载入含数据存档或完整换档）。 */
+  markAllChunksDirty(): void {
+    if (this.destroyed) return;
+    for (const key of Array.from(this.detailedCache.keys())) {
+      this.evictDetailedEntry(key);
+    }
+    this.dirtyQueue.markAllDirty();
+  }
+
   /** 仅在存在待重绘脏块时分帧烘焙最多 2 块并刷新图集，队列为空时 O(1) 返回 false。 */
   flushDirty(): boolean {
     if (this.destroyed || !this.dirtyQueue.hasDirty()) return false;

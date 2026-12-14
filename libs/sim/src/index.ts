@@ -322,6 +322,7 @@ export {
   computeBuildingUtilityUsage,
   computeResidentialCapacity,
   ensureBuildingRuntime,
+  getNonActiveBuildingsCache,
   getVacatingRemainingBps,
   mergeAndSortJobAssignments,
 } from './sim-helpers';
@@ -351,6 +352,7 @@ export type {
   CityChannelAvailability,
   ExternalTierSaleRates,
   ExternalVisitorsInput,
+  HourlyLocalMarketTaxSummary,
   LocalMarketExternalInput,
   LocalMarketResult,
   MissingChannelKind,

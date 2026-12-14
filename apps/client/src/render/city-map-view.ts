@@ -11,6 +11,7 @@ import {
 import { ChunkAtlasMap, computeVisibleChunks } from './chunk-atlas';
 import {
   isViewportNearBorder,
+  MAP_SIZE,
   MapCamera,
   type MapCameraState,
   type MapRenderMode,
@@ -145,6 +146,7 @@ class CityMapViewController implements CityMapView {
   private readonly hitLayer = new Container();
   private readonly worldContainer = new Container();
   private readonly pointerCancelListeners = new Set<(pointerId: number | null) => void>();
+  private readonly bakedBuildingColorTable = new Int32Array(MAP_SIZE * MAP_SIZE);
   private readonly detachGestures: () => void;
   private edgePanDir: { dirX: -1 | 0 | 1; dirY: -1 | 0 | 1 } = { dirX: 0, dirY: 0 };
   private destroyed = false;
@@ -332,7 +334,10 @@ class CityMapViewController implements CityMapView {
             zoneGrid: snapshot.zoneGrid,
             densityGrid: snapshot.densityGrid,
             getBakedRoadColor: buildBakedRoadColorLookup(snapshot),
-            getBakedBuildingColor: buildBakedBuildingColorLookup(snapshot),
+            getBakedBuildingColor: buildBakedBuildingColorLookup(
+              snapshot,
+              this.bakedBuildingColorTable,
+            ),
           }
         : null,
     );
@@ -343,6 +348,8 @@ class CityMapViewController implements CityMapView {
       for (const chunk of dirtyChunks) {
         this.chunkMap.markChunkDirty(chunk.cx, chunk.cy);
       }
+    } else {
+      this.chunkMap.markAllChunksDirty();
     }
     const shouldSyncNow =
       !this.hasAppliedNonEmptySnapshot || dirtyChunks === undefined || dirtyChunks.length > 0;

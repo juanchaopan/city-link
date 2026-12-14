@@ -371,6 +371,7 @@ export function drawZoneBrushPreviewOverlay(
   terrain: TerrainData,
   snapshot: ReadonlyRoadRenderSnapshot | null,
   preview: ZoneBrushPreview,
+  byId?: ReadonlyMap<number, ReadonlyBuildingRenderItem>,
 ): void {
   const zoneRgb = ZONE_BRUSH_RGB[preview.zone];
   for (const tile of preview.tiles) {
@@ -388,7 +389,20 @@ export function drawZoneBrushPreviewOverlay(
   drawBuildingOutlineSet(g, terrain, snapshot, new Set(preview.expropriatedBuildingIds), {
     strokeColor: OVERLAY_COLORS.dangerRed,
     fillAlpha: 0.28,
+    byId,
   });
+}
+
+function drawSingleBuildingOutline(
+  g: Graphics,
+  terrain: TerrainData,
+  b: ReadonlyBuildingRenderItem,
+  style: { readonly strokeColor: number; readonly fillAlpha: number },
+): void {
+  const q = computeBuildingFootprintQuad(terrain, b, 0.02);
+  traceQuad(g, q);
+  g.fill({ color: style.strokeColor, alpha: style.fillAlpha });
+  g.stroke({ color: style.strokeColor, width: 2.2 });
 }
 
 /** 绘制一组楼宇的彩色描边高亮（红色用于征收/拆除，金色用于选中）。 */
@@ -397,15 +411,23 @@ export function drawBuildingOutlineSet(
   terrain: TerrainData,
   snapshot: ReadonlyRoadRenderSnapshot,
   buildingIds: ReadonlySet<number>,
-  style: { readonly strokeColor: number; readonly fillAlpha: number },
+  style: {
+    readonly strokeColor: number;
+    readonly fillAlpha: number;
+    readonly byId?: ReadonlyMap<number, ReadonlyBuildingRenderItem>;
+  },
 ): void {
   if (buildingIds.size === 0) return;
+  if (style.byId) {
+    for (const id of buildingIds) {
+      const b = style.byId.get(id);
+      if (b) drawSingleBuildingOutline(g, terrain, b, style);
+    }
+    return;
+  }
   for (const b of snapshot.buildings) {
     if (!buildingIds.has(b.id)) continue;
-    const q = computeBuildingFootprintQuad(terrain, b, 0.02);
-    traceQuad(g, q);
-    g.fill({ color: style.strokeColor, alpha: style.fillAlpha });
-    g.stroke({ color: style.strokeColor, width: 2.2 });
+    drawSingleBuildingOutline(g, terrain, b, style);
   }
 }
 
@@ -415,6 +437,7 @@ export function drawZoneDemolishPreviewOverlay(
   terrain: TerrainData,
   snapshot: ReadonlyRoadRenderSnapshot | null,
   preview: ZoneOrBuildingDemolishPreview,
+  byId?: ReadonlyMap<number, ReadonlyBuildingRenderItem>,
 ): void {
   for (const tile of preview.zoneTiles) {
     const pt = tileCenterToWorld(terrain, tile % MAP_SIZE, Math.floor(tile / MAP_SIZE), 0);
@@ -426,6 +449,7 @@ export function drawZoneDemolishPreviewOverlay(
     drawBuildingOutlineSet(g, terrain, snapshot, new Set(preview.buildingIds), {
       strokeColor: OVERLAY_COLORS.dangerRed,
       fillAlpha: 0.3,
+      byId,
     });
   }
 }
@@ -446,30 +470,48 @@ export function drawTileSetHighlight(
   }
 }
 
-/** 绘制在建/重建楼宇进度环、搬空/拆除红框与 600 ms 升星闪光淡出。 */
+function drawSingleDynamicBuildingStatus(
+  g: Graphics,
+  terrain: TerrainData,
+  b: ReadonlyBuildingRenderItem,
+  simNowMs: number,
+  config: BalanceConfig,
+): void {
+  if (b.status === 'constructing' || b.status === 'rebuilding') {
+    const durMs =
+      b.status === 'constructing'
+        ? config.time.constructionSec.buildingNewGrowth * 1_000
+        : config.time.constructionSec.buildingRebuildByDensity[b.density] * 1_000;
+    const elapsed = Math.max(0, simNowMs - b.statusSince);
+    const progress = Math.min(1, elapsed / Math.max(1, durMs));
+    const q = computeBuildingFootprintQuad(terrain, b, 0.04);
+    drawProgressRing(g, q.centerX, q.centerY - 12, progress);
+    return;
+  }
+  if (b.status === 'vacating' || b.status === 'demolishing') {
+    const q = computeBuildingFootprintQuad(terrain, b, 0.02);
+    traceQuad(g, q);
+    g.fill({ color: OVERLAY_COLORS.dangerRed, alpha: 0.22 });
+    g.stroke({ color: OVERLAY_COLORS.dangerRed, width: 2 });
+  }
+}
+
+/** 绘制在建/重建楼宇进度环、搬空/拆除红框与 600 ms 升星闪光淡出（支持非活跃子集与可见分块裁剪）。 */
 export function drawDynamicBuildingStatusOverlay(
   g: Graphics,
   terrain: TerrainData,
   snapshot: ReadonlyRoadRenderSnapshot,
   config: BalanceConfig,
+  options?: {
+    readonly buildings?: readonly ReadonlyBuildingRenderItem[];
+    readonly visibilityMask?: Uint8Array;
+  },
 ): void {
-  const newGrowthMs = config.time.constructionSec.buildingNewGrowth * 1_000;
-  for (const b of snapshot.buildings) {
-    if (b.status === 'constructing' || b.status === 'rebuilding') {
-      const durMs =
-        b.status === 'constructing'
-          ? newGrowthMs
-          : config.time.constructionSec.buildingRebuildByDensity[b.density] * 1_000;
-      const elapsed = Math.max(0, snapshot.simNowMs - b.statusSince);
-      const progress = Math.min(1, elapsed / Math.max(1, durMs));
-      const q = computeBuildingFootprintQuad(terrain, b, 0.04);
-      drawProgressRing(g, q.centerX, q.centerY - 12, progress);
-    } else if (b.status === 'vacating' || b.status === 'demolishing') {
-      const q = computeBuildingFootprintQuad(terrain, b, 0.02);
-      traceQuad(g, q);
-      g.fill({ color: OVERLAY_COLORS.dangerRed, alpha: 0.22 });
-      g.stroke({ color: OVERLAY_COLORS.dangerRed, width: 2 });
-    }
+  const targets = options?.buildings ?? snapshot.buildings;
+  const visMask = options?.visibilityMask;
+  for (const b of targets) {
+    if (visMask && visMask[chunkIndexOfBuilding(b)] !== 1) continue;
+    drawSingleDynamicBuildingStatus(g, terrain, b, snapshot.simNowMs, config);
   }
   drawStarFlashes(g, terrain, snapshot.starUpgradeFlashes);
 }
@@ -508,23 +550,40 @@ function packBakedBuildingValue(b: ReadonlyBuildingRenderItem): number {
   return ((liftPx & 0x7f) << 24) | (resolveBakedBuildingRoofRgb(b) & 0xff_ffff);
 }
 
-/** 构造预画分块图集 O(1) 稳定楼宇 2.5D 轮廓查找回调（零每帧对象分配）。 */
+const BAKED_BUILDING_TILE_COUNT = MAP_SIZE * MAP_SIZE;
+
+function fillBakedBuildingFootprint(
+  byTile: Int32Array,
+  b: ReadonlyBuildingRenderItem,
+  packed: number,
+): void {
+  for (let dy = 0; dy < b.depth; dy += 1) {
+    const row = (b.anchorY + dy) * MAP_SIZE;
+    for (let dx = 0; dx < b.width; dx += 1) {
+      const idx = row + b.anchorX + dx;
+      if (idx >= 0 && idx < BAKED_BUILDING_TILE_COUNT) {
+        byTile[idx] = packed;
+      }
+    }
+  }
+}
+
+/** 构造预画分块图集 O(1) 稳定楼宇 2.5D 轮廓查找回调（定长 Int32Array，支持外部复用零分配）。 */
 export function buildBakedBuildingColorLookup(
   snapshot: ReadonlyRoadRenderSnapshot | null,
+  reusableTable?: Int32Array,
 ): (tileIndex: number) => number {
   if (!snapshot || snapshot.buildings.length === 0) {
     return () => -1;
   }
-  const byTile = new Map<number, number>();
+  const byTile =
+    reusableTable?.length === BAKED_BUILDING_TILE_COUNT
+      ? reusableTable
+      : new Int32Array(BAKED_BUILDING_TILE_COUNT);
+  byTile.fill(-1);
   for (const b of snapshot.buildings) {
     const packed = packBakedBuildingValue(b);
-    if (packed < 0) continue;
-    for (let dy = 0; dy < b.depth; dy += 1) {
-      const row = (b.anchorY + dy) * MAP_SIZE;
-      for (let dx = 0; dx < b.width; dx += 1) {
-        byTile.set(row + b.anchorX + dx, packed);
-      }
-    }
+    if (packed >= 0) fillBakedBuildingFootprint(byTile, b, packed);
   }
-  return (tileIndex) => byTile.get(tileIndex) ?? -1;
+  return (tileIndex) => byTile[tileIndex] ?? -1;
 }

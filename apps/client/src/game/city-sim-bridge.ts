@@ -9,11 +9,13 @@ import type {
   SyncFacilityObject,
   SyncRoadSegment,
   SyncSummaryReport,
+  TaxByClass,
   ZonePatch,
 } from '@city-link/protocol';
 import {
   BALANCE_CONFIG_V1,
   type BalanceConfig,
+  buildDeltaZonePatches,
   type CityPopulationSummary,
   type CitySaveData,
   type CitySimState,
@@ -25,12 +27,17 @@ import {
   diagnoseEmptyZoneTile as diagnoseEmptyZoneTileSim,
   type EmptyZoneTileDiagnosis,
   getCityAverageSatisfaction,
+  getNonActiveBuildingsCache,
   getRoadSegment,
   getRoadSegmentTiles,
+  type HourlyLocalMarketTaxSummary,
   INTERSECTION_KIND_CODE,
   type IntersectionKind,
   type PolicyTier,
   rebuildRoadGridAndGraph,
+  recomputeEnvironmentField,
+  recomputeNearbyMallMask,
+  recomputeUtilities,
   registerHourlySimPipeline,
   restoreCitySimState,
   type SatisfactionTier,
@@ -162,6 +169,12 @@ export interface ReadonlyRoadRenderSnapshot {
   readonly taxByClass: Readonly<TaxRateByClass>;
 }
 
+/** 单帧或待上报的整点本城市场税收增量。 */
+export interface HourlyTaxDelta {
+  readonly moneyDelta: number;
+  readonly taxByClass: TaxByClass;
+}
+
 /** 单帧模拟推进摘要。 */
 export interface SimFrameStepResult {
   readonly tick: SimTickResult;
@@ -171,6 +184,7 @@ export interface SimFrameStepResult {
   readonly starUpgradeFlashes: readonly CompletionFlashItem[];
   readonly hasActiveFlashes: boolean;
   readonly syncChanges: Partial<SyncChanges> | null;
+  readonly hourlyTaxDelta: HourlyTaxDelta | null;
 }
 
 /** 构造城市模拟会话的参数。 */
@@ -228,6 +242,7 @@ export interface CitySimSession {
   triggerStarUpgradeFlashes(buildingIds: Iterable<number>, simNowMs?: number): void;
   getTaxRates(): Readonly<TaxRateByClass>;
   setTaxRate(cls: keyof TaxRateByClass, tier: PolicyTier): void;
+  consumePendingHourlyTax(): HourlyTaxDelta | null;
   buildSyncSummaryReport(): SyncSummaryReport;
   registerRealtimeStep(name: string, run: SimStepHandler): void;
   registerHourlyStep(name: string, run: SimStepHandler): void;
@@ -246,10 +261,35 @@ interface TrackedBuildingMeta {
   readonly visualStars: number;
   readonly density: DensityTier;
   readonly status: ObjectStatus;
+  readonly res0: number;
+  readonly res1: number;
+  readonly res2: number;
+  readonly res3: number;
+  readonly job0: number;
+  readonly job1: number;
+  readonly job2: number;
+  readonly job3: number;
+}
+
+interface MutableTaxAccum {
+  moneyDelta: number;
+  residential: number;
+  commercial: number;
+  industrial: number;
+  agricultural: number;
 }
 
 interface CachedStaticRenderLists {
-  readonly version: number;
+  readonly listVersion: number;
+  readonly buildingsVersion: number;
+  readonly buildingStatusVersion: number;
+  readonly buildingMetaVersion: number;
+  readonly facilitiesVersion: number;
+  readonly jobAssignmentsVersion: number;
+  readonly zoneVersion: number;
+  readonly roadCount: number;
+  readonly intersectionCount: number;
+  readonly level: number;
   readonly roadsBase: readonly ReadonlyRoadRenderItem[];
   readonly intersections: readonly ReadonlyIntersectionRenderItem[];
   readonly facilitiesBase: readonly ReadonlyFacilityRenderItem[];
@@ -264,6 +304,7 @@ interface SessionRuntime {
   readonly citySeed: number;
   readonly config: BalanceConfig;
   readonly clockOriginMs: number | null;
+  readonly creditHourlyTax: boolean;
   scheduler: SimScheduler;
   readonly listeners: Set<(snapshot: ReadonlyRoadRenderSnapshot) => void>;
   readonly pendingDirtyChunkIndices: Set<number>;
@@ -272,12 +313,15 @@ interface SessionRuntime {
   readonly knownBuildings: Map<number, TrackedBuildingMeta>;
   state: CitySimState;
   version: number;
+  listVersion: number;
   zoneVersion: number;
   lastHourlyPopulation: number;
   populationDelta1h: number;
   lastSimNowMs: number | null;
   subSecondRemainderMs: number;
   perfNowOverride: number | null;
+  frameTaxDelta: MutableTaxAccum | null;
+  pendingHourlyTax: MutableTaxAccum | null;
   cachedStatic: CachedStaticRenderLists | null;
   cachedSnapshot: ReadonlyRoadRenderSnapshot | null;
   cachedSnapshotVersion: number;
@@ -439,9 +483,9 @@ function snapshotExpiringTargetTiles(
   let targets = initialTargets;
   const vacateMs = config.time.constructionSec.expropriateOrDisconnectVacate * 1_000;
   let vacatingBuildingIds: Set<number> | null = null;
+  const { vacating } = getNonActiveBuildingsCache(state);
 
-  for (const b of state.buildings.values()) {
-    if (b.status !== 'vacating') continue;
+  for (const b of vacating) {
     if (hasRoadDemolish) {
       vacatingBuildingIds ??= new Set<number>();
       vacatingBuildingIds.add(b.id);
@@ -545,23 +589,44 @@ function buildFacilityItemsBase(state: CitySimState): ReadonlyFacilityRenderItem
   return items;
 }
 
+function isStaticListsCacheFresh(rt: SessionRuntime, cached: CachedStaticRenderLists): boolean {
+  const st = rt.state;
+  return (
+    cached.listVersion === rt.listVersion &&
+    cached.buildingsVersion === st.buildingsVersion &&
+    cached.buildingStatusVersion === st.buildingStatusVersion &&
+    cached.buildingMetaVersion === st.buildingMetaVersion &&
+    cached.facilitiesVersion === st.facilitiesVersion &&
+    cached.jobAssignmentsVersion === st.jobAssignmentsVersion &&
+    cached.zoneVersion === rt.zoneVersion &&
+    cached.roadCount === st.roads.count &&
+    cached.intersectionCount === st.intersections.count &&
+    cached.level === st.level
+  );
+}
+
 function getCachedStaticLists(rt: SessionRuntime): CachedStaticRenderLists {
-  if (rt.cachedStatic?.version === rt.version) {
+  if (rt.cachedStatic && isStaticListsCacheFresh(rt, rt.cachedStatic)) {
     return rt.cachedStatic;
   }
-  const summary = computeCityPopulationSummary(
-    rt.state,
-    rt.state.level,
-    rt.config,
-    rt.lastHourlyPopulation,
-  );
-  const avgSat = getCityAverageSatisfaction(rt.state, rt.config);
+  const st = rt.state;
+  const summary = computeCityPopulationSummary(st, st.level, rt.config, rt.lastHourlyPopulation);
+  const avgSat = getCityAverageSatisfaction(st, rt.config);
   const built: CachedStaticRenderLists = {
-    version: rt.version,
-    roadsBase: buildRoadItemsBase(rt.state),
-    intersections: buildIntersectionItems(rt.state),
-    facilitiesBase: buildFacilityItemsBase(rt.state),
-    buildings: buildDetailedBuildingItems(rt.state, rt.config),
+    listVersion: rt.listVersion,
+    buildingsVersion: st.buildingsVersion,
+    buildingStatusVersion: st.buildingStatusVersion,
+    buildingMetaVersion: st.buildingMetaVersion,
+    facilitiesVersion: st.facilitiesVersion,
+    jobAssignmentsVersion: st.jobAssignmentsVersion,
+    zoneVersion: rt.zoneVersion,
+    roadCount: st.roads.count,
+    intersectionCount: st.intersections.count,
+    level: st.level,
+    roadsBase: buildRoadItemsBase(st),
+    intersections: buildIntersectionItems(st),
+    facilitiesBase: buildFacilityItemsBase(st),
+    buildings: buildDetailedBuildingItems(st, rt.config),
     populationSummary: {
       ...summary,
       populationDelta1h: rt.populationDelta1h,
@@ -681,16 +746,37 @@ function pruneFlashList(list: ActiveFlashEntry[], simNowMs: number): boolean {
   return removed;
 }
 
+function captureTrackedBuildingMeta(rt: SessionRuntime, b: SyncBuilding): TrackedBuildingMeta {
+  const runtime = rt.state.buildingRuntime.get(b.id);
+  return {
+    stars: b.stars,
+    visualStars: runtime?.visualStars ?? b.stars,
+    density: b.density,
+    status: b.status,
+    res0: b.residentsByEdu[0],
+    res1: b.residentsByEdu[1],
+    res2: b.residentsByEdu[2],
+    res3: b.residentsByEdu[3],
+    job0: b.jobsByStars[0],
+    job1: b.jobsByStars[1],
+    job2: b.jobsByStars[2],
+    job3: b.jobsByStars[3],
+  };
+}
+
 function syncKnownBuildings(rt: SessionRuntime): void {
   rt.knownBuildings.clear();
   for (const b of rt.state.buildings.values()) {
-    const runtime = rt.state.buildingRuntime.get(b.id);
-    rt.knownBuildings.set(b.id, {
-      stars: b.stars,
-      visualStars: runtime?.visualStars ?? b.stars,
-      density: b.density,
-      status: b.status,
-    });
+    rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b));
+  }
+}
+
+function pruneRemovedKnownBuildings(rt: SessionRuntime): void {
+  if (rt.knownBuildings.size === rt.state.buildings.size) return;
+  for (const id of Array.from(rt.knownBuildings.keys())) {
+    if (!rt.state.buildings.has(id)) {
+      rt.knownBuildings.delete(id);
+    }
   }
 }
 
@@ -722,6 +808,7 @@ interface TickSyncBuffers {
   readonly buildingsUpsert: SyncBuilding[];
   readonly buildingsRemove: number[];
   readonly buildingsUpsertIds: Set<number>;
+  readonly buildingsRemoveIds: Set<number>;
 }
 
 function createTickSyncBuffers(): TickSyncBuffers {
@@ -735,6 +822,7 @@ function createTickSyncBuffers(): TickSyncBuffers {
     buildingsUpsert: [],
     buildingsRemove: [],
     buildingsUpsertIds: new Set<number>(),
+    buildingsRemoveIds: new Set<number>(),
   };
 }
 
@@ -746,6 +834,12 @@ function pushUniqueBuildingUpsert(buf: TickSyncBuffers, b: SyncBuilding): void {
     residentsByEdu: [...b.residentsByEdu],
     jobsByStars: [...b.jobsByStars],
   });
+}
+
+function pushUniqueBuildingRemove(buf: TickSyncBuffers, id: number): void {
+  if (buf.buildingsRemoveIds.has(id)) return;
+  buf.buildingsRemoveIds.add(id);
+  buf.buildingsRemove.push(id);
 }
 
 const TICK_SYNC_ARRAY_KEYS = [
@@ -805,7 +899,7 @@ function recordDemolitionRemoval(
     return true;
   }
   if (kind === 'facility') buf.objectsRemove.push(objectId);
-  else if (kind === 'building') buf.buildingsRemove.push(objectId);
+  else if (kind === 'building') pushUniqueBuildingRemove(buf, objectId);
   else buf.railsRemove.push(objectId);
   return false;
 }
@@ -816,8 +910,9 @@ function collectNewlyVacatingBuildings(
   buf: TickSyncBuffers,
   dirtyTiles: number[],
 ): void {
-  for (const b of state.buildings.values()) {
-    if (b.status === 'vacating' && !preVacating?.has(b.id)) {
+  const { vacating } = getNonActiveBuildingsCache(state);
+  for (const b of vacating) {
+    if (!preVacating?.has(b.id)) {
       pushUniqueBuildingUpsert(buf, b);
       dirtyTiles.push(...collectTilesForRect(b));
     }
@@ -833,6 +928,10 @@ function handleCompletedEvent(
   const tiles = collectObjectTiles(rt.state, objectId);
   out.dirtyTiles.push(...tiles);
   collectCompletionSync(rt.state, objectId, out.buf);
+  const completedBld = rt.state.buildings.get(objectId);
+  if (completedBld) {
+    rt.knownBuildings.set(objectId, captureTrackedBuildingMeta(rt, completedBld));
+  }
   if (tiles.length === 0) return;
   const entry: ActiveFlashEntry = {
     objectId,
@@ -848,21 +947,44 @@ function handleZoneDemolitionEvent(
   rt: SessionRuntime,
   ev: Extract<SimSchedulerEvent, { type: 'zone_demolition_finalized' }>,
   preTick: PreTickExpiringSnapshot,
-  out: { dirtyTiles: number[]; buf: TickSyncBuffers },
+  out: { dirtyTiles: number[]; clearedZoneTiles: number[]; buf: TickSyncBuffers },
 ): void {
   for (const bId of ev.removedBuildingIds) {
     const info = preTick.targets?.get(bId);
     if (info) out.dirtyTiles.push(...info.tiles);
-    out.buf.buildingsRemove.push(bId);
+    pushUniqueBuildingRemove(out.buf, bId);
+    rt.knownBuildings.delete(bId);
   }
   if (ev.clearedZoneTiles.length > 0) {
     out.dirtyTiles.push(...ev.clearedZoneTiles);
-    out.buf.zonePatches.length = 0;
-    for (const p of rt.state.zonePatches) {
-      out.buf.zonePatches.push({ ...p });
-    }
+    out.clearedZoneTiles.push(...ev.clearedZoneTiles);
     rt.zoneVersion += 1;
   }
+}
+
+function handleDemolitionFinalizedEvent(
+  rt: SessionRuntime,
+  objectId: number,
+  preTick: PreTickExpiringSnapshot,
+  out: { dirtyTiles: number[]; buf: TickSyncBuffers },
+): boolean {
+  const info = preTick.targets?.get(objectId);
+  if (!info) return false;
+  out.dirtyTiles.push(...info.tiles);
+  if (info.kind === 'building') rt.knownBuildings.delete(objectId);
+  return recordDemolitionRemoval(info.kind, objectId, out.buf);
+}
+
+function handleVacatingRemovedEvent(
+  rt: SessionRuntime,
+  objectId: number,
+  preTick: PreTickExpiringSnapshot,
+  out: { dirtyTiles: number[]; buf: TickSyncBuffers },
+): void {
+  const info = preTick.targets?.get(objectId);
+  if (info) out.dirtyTiles.push(...info.tiles);
+  pushUniqueBuildingRemove(out.buf, objectId);
+  rt.knownBuildings.delete(objectId);
 }
 
 function processSingleTickEvent(
@@ -870,22 +992,22 @@ function processSingleTickEvent(
   ev: SimSchedulerEvent,
   preTick: PreTickExpiringSnapshot,
   simNowMs: number,
-  out: { dirtyTiles: number[]; newFlashes: CompletionFlashItem[]; buf: TickSyncBuffers },
+  out: {
+    dirtyTiles: number[];
+    clearedZoneTiles: number[];
+    newFlashes: CompletionFlashItem[];
+    buf: TickSyncBuffers;
+  },
 ): boolean {
   if (ev.type === 'construction_completed' || ev.type === 'building_completed') {
     handleCompletedEvent(rt, ev.objectId, simNowMs, out);
     return false;
   }
   if (ev.type === 'demolition_finalized') {
-    const info = preTick.targets?.get(ev.objectId);
-    if (!info) return false;
-    out.dirtyTiles.push(...info.tiles);
-    return recordDemolitionRemoval(info.kind, ev.objectId, out.buf);
+    return handleDemolitionFinalizedEvent(rt, ev.objectId, preTick, out);
   }
   if (ev.type === 'vacating_removed') {
-    const info = preTick.targets?.get(ev.objectId);
-    if (info) out.dirtyTiles.push(...info.tiles);
-    out.buf.buildingsRemove.push(ev.objectId);
+    handleVacatingRemovedEvent(rt, ev.objectId, preTick, out);
     return false;
   }
   if (ev.type === 'zone_demolition_finalized') {
@@ -909,6 +1031,51 @@ function hasBuildingVisualChanged(
   return { changed, starUp };
 }
 
+function hasBuildingPopOrJobsChanged(b: SyncBuilding, prev: TrackedBuildingMeta): boolean {
+  const r = b.residentsByEdu;
+  const j = b.jobsByStars;
+  return (
+    r[0] !== prev.res0 ||
+    r[1] !== prev.res1 ||
+    r[2] !== prev.res2 ||
+    r[3] !== prev.res3 ||
+    j[0] !== prev.job0 ||
+    j[1] !== prev.job1 ||
+    j[2] !== prev.job2 ||
+    j[3] !== prev.job3
+  );
+}
+
+function diffSingleHourlyBuilding(
+  rt: SessionRuntime,
+  b: SyncBuilding,
+  simNowMs: number,
+  out: {
+    dirtyTiles: number[];
+    starFlashes: CompletionFlashItem[];
+    buf: TickSyncBuffers;
+  },
+): boolean {
+  const prev = rt.knownBuildings.get(b.id);
+  if (!prev) {
+    out.dirtyTiles.push(...collectTilesForRect(b));
+    pushUniqueBuildingUpsert(out.buf, b);
+    rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b));
+    return true;
+  }
+  const visStars = rt.state.buildingRuntime.get(b.id)?.visualStars ?? b.stars;
+  const visual = hasBuildingVisualChanged(b, visStars, prev);
+  const popOrJobsChanged = hasBuildingPopOrJobsChanged(b, prev);
+  if (visual.starUp) pushStarUpgradeFlash(rt, b, simNowMs, out.starFlashes);
+  if (visual.changed) out.dirtyTiles.push(...collectTilesForRect(b));
+  if (visual.changed || popOrJobsChanged) {
+    pushUniqueBuildingUpsert(out.buf, b);
+    rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b));
+    return true;
+  }
+  return false;
+}
+
 function diffHourlyBuildingMutations(
   rt: SessionRuntime,
   simNowMs: number,
@@ -920,24 +1087,25 @@ function diffHourlyBuildingMutations(
 ): boolean {
   let changed = false;
   for (const b of rt.state.buildings.values()) {
-    const prev = rt.knownBuildings.get(b.id);
-    if (!prev) {
+    if (diffSingleHourlyBuilding(rt, b, simNowMs, out)) {
       changed = true;
-      out.dirtyTiles.push(...collectTilesForRect(b));
-      pushUniqueBuildingUpsert(out.buf, b);
-      continue;
-    }
-    const visStars = rt.state.buildingRuntime.get(b.id)?.visualStars ?? b.stars;
-    const diff = hasBuildingVisualChanged(b, visStars, prev);
-    if (diff.starUp) pushStarUpgradeFlash(rt, b, simNowMs, out.starFlashes);
-    if (diff.changed) {
-      changed = true;
-      out.dirtyTiles.push(...collectTilesForRect(b));
-      pushUniqueBuildingUpsert(out.buf, b);
     }
   }
-  if (changed || rt.knownBuildings.size !== rt.state.buildings.size) {
-    syncKnownBuildings(rt);
+  pruneRemovedKnownBuildings(rt);
+  return changed;
+}
+
+function diffVacatingBuildingProgress(rt: SessionRuntime, buf: TickSyncBuffers): boolean {
+  const { vacating } = getNonActiveBuildingsCache(rt.state);
+  if (vacating.length === 0) return false;
+  let changed = false;
+  for (const b of vacating) {
+    const prev = rt.knownBuildings.get(b.id);
+    if (prev?.status !== b.status || hasBuildingPopOrJobsChanged(b, prev)) {
+      pushUniqueBuildingUpsert(buf, b);
+      rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b));
+      changed = true;
+    }
   }
   return changed;
 }
@@ -953,19 +1121,73 @@ function handleTickEvents(
   newFlashes: CompletionFlashItem[];
 } {
   const dirtyTiles: number[] = [];
+  const clearedZoneTiles: number[] = [];
   const newFlashes: CompletionFlashItem[] = [];
   if (events.length === 0) return { dirtyTiles, newFlashes };
 
   let finalizedRoadDemolish = false;
   for (const ev of events) {
-    if (processSingleTickEvent(rt, ev, preTick, simNowMs, { dirtyTiles, newFlashes, buf })) {
+    if (
+      processSingleTickEvent(rt, ev, preTick, simNowMs, {
+        dirtyTiles,
+        clearedZoneTiles,
+        newFlashes,
+        buf,
+      })
+    ) {
       finalizedRoadDemolish = true;
+    }
+  }
+  if (clearedZoneTiles.length > 0) {
+    for (const patch of buildDeltaZonePatches(rt.state, clearedZoneTiles)) {
+      buf.zonePatches.push(patch);
     }
   }
   if (finalizedRoadDemolish) {
     collectNewlyVacatingBuildings(rt.state, preTick.vacatingBuildingIds, buf, dirtyTiles);
   }
   return { dirtyTiles, newFlashes };
+}
+
+function accumulateTaxDelta(
+  target: MutableTaxAccum | null,
+  summary: HourlyLocalMarketTaxSummary,
+): MutableTaxAccum {
+  const tax = summary.hourlyTaxByClass;
+  if (!target) {
+    return {
+      moneyDelta: summary.totalHourlyTax,
+      residential: tax.residential,
+      commercial: tax.commercial,
+      industrial: tax.industrial,
+      agricultural: tax.agricultural,
+    };
+  }
+  target.moneyDelta += summary.totalHourlyTax;
+  target.residential += tax.residential;
+  target.commercial += tax.commercial;
+  target.industrial += tax.industrial;
+  target.agricultural += tax.agricultural;
+  return target;
+}
+
+function recordHourlyMarketTax(rt: SessionRuntime, summary: HourlyLocalMarketTaxSummary): void {
+  if (!rt.creditHourlyTax || summary.totalHourlyTax <= 0) return;
+  rt.frameTaxDelta = accumulateTaxDelta(rt.frameTaxDelta, summary);
+  rt.pendingHourlyTax = accumulateTaxDelta(rt.pendingHourlyTax, summary);
+}
+
+function toHourlyTaxDelta(accum: MutableTaxAccum | null): HourlyTaxDelta | null {
+  if (!accum || accum.moneyDelta <= 0) return null;
+  return {
+    moneyDelta: accum.moneyDelta,
+    taxByClass: {
+      residential: accum.residential,
+      commercial: accum.commercial,
+      industrial: accum.industrial,
+      agricultural: accum.agricultural,
+    },
+  };
 }
 
 function updatePopulationDeltaIfHourAdvanced(rt: SessionRuntime, prevSimHourCount: number): void {
@@ -975,13 +1197,25 @@ function updatePopulationDeltaIfHourAdvanced(rt: SessionRuntime, prevSimHourCoun
   rt.lastHourlyPopulation = curPop;
 }
 
-function didStepFrameMutate(tick: SimTickResult, pruned: boolean, deltaSimSec: number): boolean {
+function didStepFrameMutate(
+  tick: SimTickResult,
+  pruned: boolean,
+  deltaSimSec: number,
+  vacatingChanged: boolean,
+): boolean {
   return (
     tick.events.length > 0 ||
     tick.hourlyStepsRun > 0 ||
     tick.dailyStepsRun > 0 ||
     pruned ||
-    deltaSimSec > 0
+    deltaSimSec > 0 ||
+    vacatingChanged
+  );
+}
+
+function didStaticListsMutate(tick: SimTickResult, vacatingChanged: boolean): boolean {
+  return (
+    tick.events.length > 0 || tick.hourlyStepsRun > 0 || tick.dailyStepsRun > 0 || vacatingChanged
   );
 }
 
@@ -995,6 +1229,7 @@ function runStepFrame(
   const preTick = snapshotExpiringTargetTiles(rt.state, simNowMs, rt.config);
   const prevSimHourCount = rt.state.simHourCount;
 
+  rt.frameTaxDelta = null;
   rt.perfNowOverride = perfNowMs ?? null;
   let tick: SimTickResult;
   try {
@@ -1003,19 +1238,23 @@ function runStepFrame(
     rt.perfNowOverride = null;
   }
 
+  const hourlyTaxDelta = toHourlyTaxDelta(rt.frameTaxDelta);
+  rt.frameTaxDelta = null;
   const pruned = pruneFlashList(rt.flashes, simNowMs) || pruneFlashList(rt.starFlashes, simNowMs);
   const buf = createTickSyncBuffers();
   const { dirtyTiles, newFlashes } = handleTickEvents(rt, tick.events, preTick, simNowMs, buf);
   const newStarFlashes: CompletionFlashItem[] = [];
-  const hourlyChanged =
-    tick.hourlyStepsRun > 0
-      ? diffHourlyBuildingMutations(rt, simNowMs, { dirtyTiles, starFlashes: newStarFlashes, buf })
-      : false;
-  if (tick.events.length > 0 && !hourlyChanged) syncKnownBuildings(rt);
+  if (tick.hourlyStepsRun > 0) {
+    diffHourlyBuildingMutations(rt, simNowMs, { dirtyTiles, starFlashes: newStarFlashes, buf });
+  }
+  const vacatingChanged = diffVacatingBuildingProgress(rt, buf);
   updatePopulationDeltaIfHourAdvanced(rt, prevSimHourCount);
 
   const dirtyChunks = dirtyTiles.length > 0 ? recordDirtyTiles(rt, dirtyTiles) : [];
-  if (didStepFrameMutate(tick, pruned, deltaSimSec)) {
+  if (didStaticListsMutate(tick, vacatingChanged)) {
+    rt.listVersion += 1;
+  }
+  if (didStepFrameMutate(tick, pruned, deltaSimSec, vacatingChanged)) {
     rt.version += 1;
     emitSnapshot(rt, simNowMs);
   }
@@ -1028,10 +1267,28 @@ function runStepFrame(
     starUpgradeFlashes: newStarFlashes,
     hasActiveFlashes: rt.flashes.length > 0 || rt.starFlashes.length > 0,
     syncChanges: finalizeTickSyncChanges(buf),
+    hourlyTaxDelta,
   };
 }
 
-function createInitialState(options: CitySimSessionOptions, config: BalanceConfig): CitySimState {
+function refreshDerivedFieldsAfterRestore(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  config: BalanceConfig,
+): void {
+  if (state.roads.count === 0 && state.facilities.size === 0 && state.buildings.size === 0) {
+    return;
+  }
+  recomputeUtilities(state, config);
+  recomputeEnvironmentField(state, terrain, config);
+  recomputeNearbyMallMask(state, config);
+}
+
+function createInitialState(
+  options: CitySimSessionOptions,
+  terrain: SimTerrainView,
+  config: BalanceConfig,
+): CitySimState {
   if (options.initialSave) {
     const loaded = restoreCitySimState(options.initialSave, config);
     applyMetaPatch(loaded, {
@@ -1039,6 +1296,7 @@ function createInitialState(options: CitySimSessionOptions, config: BalanceConfi
       ...(options.level !== undefined ? { level: options.level } : {}),
       ...(options.xp !== undefined ? { xp: options.xp } : {}),
     });
+    refreshDerivedFieldsAfterRestore(loaded, terrain, config);
     return loaded;
   }
   const state = createCitySimState({
@@ -1065,6 +1323,33 @@ function drainDirtyChunks(rt: SessionRuntime): DirtyChunkCoord[] {
   return out;
 }
 
+function attachSessionScheduler(rt: SessionRuntime, options: CitySimSessionOptions): void {
+  const nowMsFn = (): number => {
+    if (options.perfNow) return options.perfNow();
+    if (rt.perfNowOverride !== null) return rt.perfNowOverride;
+    return typeof performance !== 'undefined' ? performance.now() : 0;
+  };
+  const scheduler = new SimScheduler({
+    nowMs: nowMsFn,
+    frameBudgetMs: options.frameBudgetMs ?? DEFAULT_FRAME_BUDGET_MS,
+    config: rt.config,
+  });
+  if (options.enableHourlyPipeline !== false) {
+    registerHourlySimPipeline(scheduler, {
+      terrain: rt.terrain,
+      climate: rt.climate,
+      citySeed: rt.citySeed,
+      config: rt.config,
+      creditHourlyTax: options.creditHourlyTax,
+      onHourlyMarketComputed: (summary) => {
+        recordHourlyMarketTax(rt, summary);
+      },
+    });
+  }
+  scheduler.initializeFromState(rt.state);
+  rt.scheduler = scheduler;
+}
+
 function createSessionRuntime(
   options: CitySimSessionOptions,
   config: BalanceConfig,
@@ -1075,7 +1360,7 @@ function createSessionRuntime(
     (isTerrainData(options.terrain) ? options.terrain.header.climate : 'temperate');
   const citySeed =
     options.citySeed ?? (isTerrainData(options.terrain) ? options.terrain.header.seed : 1);
-  const state = createInitialState(options, config);
+  const state = createInitialState(options, terrain, config);
 
   const rt: SessionRuntime = {
     terrain,
@@ -1083,6 +1368,7 @@ function createSessionRuntime(
     citySeed,
     config,
     clockOriginMs: options.clockOriginMs ?? null,
+    creditHourlyTax: options.creditHourlyTax !== false,
     scheduler: null as unknown as SimScheduler,
     listeners: new Set(),
     pendingDirtyChunkIndices: new Set(),
@@ -1091,12 +1377,15 @@ function createSessionRuntime(
     knownBuildings: new Map(),
     state,
     version: 1,
+    listVersion: 1,
     zoneVersion: 1,
     lastHourlyPopulation: countCityTotalPopulation(state),
     populationDelta1h: 0,
     lastSimNowMs: null,
     subSecondRemainderMs: 0,
     perfNowOverride: null,
+    frameTaxDelta: null,
+    pendingHourlyTax: null,
     cachedStatic: null,
     cachedSnapshot: null,
     cachedSnapshotVersion: 0,
@@ -1104,27 +1393,7 @@ function createSessionRuntime(
   };
 
   syncKnownBuildings(rt);
-  const nowMsFn = (): number => {
-    if (options.perfNow) return options.perfNow();
-    if (rt.perfNowOverride !== null) return rt.perfNowOverride;
-    return typeof performance !== 'undefined' ? performance.now() : 0;
-  };
-  const scheduler = new SimScheduler({
-    nowMs: nowMsFn,
-    frameBudgetMs: options.frameBudgetMs ?? DEFAULT_FRAME_BUDGET_MS,
-    config,
-  });
-  if (options.enableHourlyPipeline !== false) {
-    registerHourlySimPipeline(scheduler, {
-      terrain,
-      climate,
-      citySeed,
-      config,
-      creditHourlyTax: options.creditHourlyTax,
-    });
-  }
-  scheduler.initializeFromState(state);
-  rt.scheduler = scheduler;
+  attachSessionScheduler(rt, options);
   return rt;
 }
 
@@ -1140,15 +1409,19 @@ function applyLoadedSave(
 ): void {
   rt.state = restoreCitySimState(save, rt.config);
   applyMetaPatch(rt.state, overrides);
+  refreshDerivedFieldsAfterRestore(rt.state, rt.terrain, rt.config);
   rt.scheduler.initializeFromState(rt.state);
   rt.flashes.length = 0;
   rt.starFlashes.length = 0;
   rt.subSecondRemainderMs = 0;
+  rt.frameTaxDelta = null;
+  rt.pendingHourlyTax = null;
   rt.lastHourlyPopulation = countCityTotalPopulation(rt.state);
   rt.populationDelta1h = 0;
   rt.zoneVersion += 1;
   syncKnownBuildings(rt);
   markAllRuntimeChunksDirty(rt);
+  rt.listVersion += 1;
   rt.version += 1;
   emitSnapshot(rt, rt.lastSimNowMs ?? 0);
 }
@@ -1197,8 +1470,14 @@ function createSessionExtraMethods(rt: SessionRuntime) {
     setTaxRate(cls: keyof TaxRateByClass, tier: PolicyTier) {
       if (rt.state.taxByClass[cls] === tier) return;
       rt.state.taxByClass[cls] = tier;
+      rt.listVersion += 1;
       rt.version += 1;
       emitSnapshot(rt, rt.lastSimNowMs ?? 0);
+    },
+    consumePendingHourlyTax() {
+      const out = toHourlyTaxDelta(rt.pendingHourlyTax);
+      rt.pendingHourlyTax = null;
+      return out;
     },
     buildSyncSummaryReport: () => buildSyncSummaryReportFromState(rt.state),
     registerRealtimeStep: (name: string, run: SimStepHandler) => {
@@ -1233,7 +1512,9 @@ export function createCitySimSession(options: CitySimSessionOptions): CitySimSes
       return snapshotCitySimState(rt.state);
     },
     syncMeta(patch) {
+      const prevLevel = rt.state.level;
       applyMetaPatch(rt.state, patch);
+      if (rt.state.level !== prevLevel) rt.listVersion += 1;
       rt.version += 1;
       emitSnapshot(rt, rt.lastSimNowMs ?? 0);
     },
@@ -1253,6 +1534,7 @@ export function createCitySimSession(options: CitySimSessionOptions): CitySimSes
       if (dirtyTiles) recordDirtyTiles(rt, dirtyTiles);
       if (mutateOptions?.zoneChanged) rt.zoneVersion += 1;
       syncKnownBuildings(rt);
+      rt.listVersion += 1;
       rt.version += 1;
       emitSnapshot(rt, simNowMs ?? rt.lastSimNowMs ?? 0);
     },

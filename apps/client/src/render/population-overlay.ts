@@ -106,11 +106,10 @@ function drawBarColumn(
   g.stroke({ color: adjustBrightness(color, -45), width: 1 });
 }
 
-function drawFootprintFill(
+function traceFootprintPath(
   g: Graphics,
   terrain: TerrainData,
   b: ReadonlyBuildingRenderItem,
-  style: { readonly fillColor: number; readonly alpha: number; readonly strokeColor?: number },
 ): { centerX: number; centerY: number } {
   const q = computeBuildingFootprintQuad(terrain, b, 0.04);
   g.moveTo(q.topX, q.topY);
@@ -118,11 +117,21 @@ function drawFootprintFill(
   g.lineTo(q.bottomX, q.bottomY);
   g.lineTo(q.leftX, q.leftY);
   g.closePath();
+  return { centerX: q.centerX, centerY: q.centerY };
+}
+
+function drawFootprintFill(
+  g: Graphics,
+  terrain: TerrainData,
+  b: ReadonlyBuildingRenderItem,
+  style: { readonly fillColor: number; readonly alpha: number; readonly strokeColor?: number },
+): { centerX: number; centerY: number } {
+  const center = traceFootprintPath(g, terrain, b);
   g.fill({ color: style.fillColor, alpha: style.alpha });
   if (style.strokeColor !== undefined) {
     g.stroke({ color: style.strokeColor, width: 1.8, alpha: Math.min(1, style.alpha + 0.25) });
   }
-  return { centerX: q.centerX, centerY: q.centerY };
+  return center;
 }
 
 function drawEmptyBriefcaseBadge(g: Graphics, cx: number, cy: number): void {
@@ -216,50 +225,60 @@ function drawUnemployedBuilding(
   return true;
 }
 
+interface MallDrawTargets {
+  readonly staticGraphics: Graphics;
+  readonly flashGraphics: Graphics;
+  readonly flashStrokeGraphics: Graphics;
+  hasFlash: boolean;
+}
+
 function drawBuildingInPopulationMode(
-  g: Graphics,
+  targets: MallDrawTargets,
   terrain: TerrainData,
   b: ReadonlyBuildingRenderItem,
   mode: Exclude<PopulationViewMode, 'off'>,
-  blinkAlpha: number,
 ): boolean {
-  if (mode === 'population') return drawPopulationBarBuilding(g, terrain, b);
-  if (mode === 'jobs') return drawJobsBarBuilding(g, terrain, b);
-  if (mode === 'education') return drawEducationBuilding(g, terrain, b);
-  if (mode === 'unemployed') return drawUnemployedBuilding(g, terrain, b);
-  return drawMallModeBuilding(g, terrain, b, blinkAlpha);
+  if (mode === 'population') return drawPopulationBarBuilding(targets.staticGraphics, terrain, b);
+  if (mode === 'jobs') return drawJobsBarBuilding(targets.staticGraphics, terrain, b);
+  if (mode === 'education') return drawEducationBuilding(targets.staticGraphics, terrain, b);
+  if (mode === 'unemployed') return drawUnemployedBuilding(targets.staticGraphics, terrain, b);
+  return drawMallModeBuilding(targets, terrain, b);
 }
 
 function drawMallModeBuilding(
-  g: Graphics,
+  targets: MallDrawTargets,
   terrain: TerrainData,
   b: ReadonlyBuildingRenderItem,
-  blinkAlpha: number,
 ): boolean {
   if (b.type === 'commercial' && isMallCategory(b.category)) {
     const idx = Math.max(0, Math.min(3, b.stars - 1));
     const fillColor = MALL_STAR_COLORS[idx] ?? MALL_STAR_COLORS[0];
-    const center = drawFootprintFill(g, terrain, b, {
+    const center = drawFootprintFill(targets.staticGraphics, terrain, b, {
       fillColor,
       alpha: 0.8,
       strokeColor: OVERLAY_PALETTE.starGold,
     });
-    drawMallStarCapsule(g, center.centerX, center.centerY, b.stars);
+    drawMallStarCapsule(targets.staticGraphics, center.centerX, center.centerY, b.stars);
     return true;
   }
   if (b.type === 'residential') {
-    drawFootprintFill(
-      g,
-      terrain,
-      b,
-      b.hasNearbyMall
-        ? { fillColor: OVERLAY_PALETTE.mallCoveredRes, alpha: 0.68, strokeColor: 0x168077 }
-        : {
-            fillColor: OVERLAY_PALETTE.mallMissingRes,
-            alpha: blinkAlpha,
-            strokeColor: OVERLAY_PALETTE.unemployedBorder,
-          },
-    );
+    if (b.hasNearbyMall) {
+      drawFootprintFill(targets.staticGraphics, terrain, b, {
+        fillColor: OVERLAY_PALETTE.mallCoveredRes,
+        alpha: 0.68,
+        strokeColor: 0x168077,
+      });
+    } else {
+      traceFootprintPath(targets.flashGraphics, terrain, b);
+      targets.flashGraphics.fill({ color: OVERLAY_PALETTE.mallMissingRes, alpha: 1 });
+      traceFootprintPath(targets.flashStrokeGraphics, terrain, b);
+      targets.flashStrokeGraphics.stroke({
+        color: OVERLAY_PALETTE.unemployedBorder,
+        width: 1.8,
+        alpha: 1,
+      });
+      targets.hasFlash = true;
+    }
     return true;
   }
   return false;
@@ -268,17 +287,21 @@ function drawMallModeBuilding(
 /**
  * F4 人口和岗位视图覆盖层（支持 `off | population | jobs | education | unemployed | mall`）。
  *
- * 严格按可见分块裁剪并批量绘制于单个 `Graphics`（零逐楼 Sprite），支持固定时钟冻结以配合 F4b 视觉快照测试。
+ * 严格按可见分块裁剪并批量绘制于共享 `Graphics`（零逐楼 Sprite）；F4b 缺商场住宅拆出独立闪烁层，
+ * `tick()` 仅 O(1) 调整透明度而不清屏重绘，支持固定时钟冻结以配合 F4b 视觉快照测试。
  */
 export class PopulationOverlay {
   readonly view = new Container();
   private readonly terrain: TerrainData;
   private readonly graphics = new Graphics();
+  private readonly flashGraphics = new Graphics();
+  private readonly flashStrokeGraphics = new Graphics();
   private readonly visibilityMask = new Uint8Array(TOTAL_CHUNKS);
   private readonly nextVisibilityMask = new Uint8Array(TOTAL_CHUNKS);
   private mode: PopulationViewMode = 'off';
   private snapshot: ReadonlyRoadRenderSnapshot | null = null;
   private hasVisibleChunks = false;
+  private hasFlashContent = false;
   private elapsedMs = 0;
   private frozenTimeMs: number | null = null;
   private renderedBuildingCount = 0;
@@ -290,7 +313,9 @@ export class PopulationOverlay {
     this.view.label = 'city-population-overlay';
     this.view.visible = false;
     this.graphics.label = 'city-population-overlay-graphics';
-    this.view.addChild(this.graphics);
+    this.flashGraphics.label = 'city-population-overlay-flash-fill';
+    this.flashStrokeGraphics.label = 'city-population-overlay-flash-stroke';
+    this.view.addChild(this.graphics, this.flashGraphics, this.flashStrokeGraphics);
   }
 
   getMode(): PopulationViewMode {
@@ -321,8 +346,7 @@ export class PopulationOverlay {
     if (this.destroyed) return;
     this.frozenTimeMs = timeMs;
     if (this.mode === 'mall') {
-      this.dirty = true;
-      this.redrawIfNeeded();
+      this.applyMallBlinkAlpha();
     }
   }
 
@@ -348,34 +372,56 @@ export class PopulationOverlay {
     this.redrawIfNeeded();
   }
 
-  /** 帧步进：仅在 F4b 商场模式且未冻结时钟时推进 1200 ms 呼吸动画。 */
+  /** 帧步进：仅在 F4b 商场模式且未冻结时钟时 O(1) 调整呼吸透明度，不触发几何体重绘。 */
   tick(deltaMs: number): void {
     if (this.destroyed || this.mode !== 'mall' || this.frozenTimeMs !== null) return;
     if (deltaMs <= 0) return;
     this.elapsedMs = (this.elapsedMs + deltaMs) % MALL_BLINK_PERIOD_MS;
-    this.dirty = true;
-    this.redrawIfNeeded();
+    this.applyMallBlinkAlpha();
+  }
+
+  private applyMallBlinkAlpha(): void {
+    const effectiveTime = this.frozenTimeMs ?? this.elapsedMs;
+    const blinkAlpha = computeBlinkAlpha(effectiveTime);
+    this.flashGraphics.alpha = blinkAlpha;
+    this.flashStrokeGraphics.alpha = Math.min(1, blinkAlpha + 0.25);
+  }
+
+  private clearFlashLayersIfNeeded(): void {
+    if (!this.hasFlashContent) return;
+    this.flashGraphics.clear();
+    this.flashStrokeGraphics.clear();
+    this.hasFlashContent = false;
   }
 
   private redrawIfNeeded(): void {
     if (!this.dirty) return;
     this.dirty = false;
     this.graphics.clear();
+    this.clearFlashLayersIfNeeded();
     this.renderedBuildingCount = 0;
 
     if (this.mode === 'off' || !this.snapshot || this.snapshot.buildings.length === 0) {
       return;
     }
-    const effectiveTime = this.frozenTimeMs ?? this.elapsedMs;
-    const blinkAlpha = computeBlinkAlpha(effectiveTime);
+    const targets: MallDrawTargets = {
+      staticGraphics: this.graphics,
+      flashGraphics: this.flashGraphics,
+      flashStrokeGraphics: this.flashStrokeGraphics,
+      hasFlash: false,
+    };
     let count = 0;
     for (const b of this.snapshot.buildings) {
       if (this.hasVisibleChunks && this.visibilityMask[chunkIndexOfBuilding(b)] !== 1) {
         continue;
       }
-      if (drawBuildingInPopulationMode(this.graphics, this.terrain, b, this.mode, blinkAlpha)) {
+      if (drawBuildingInPopulationMode(targets, this.terrain, b, this.mode)) {
         count += 1;
       }
+    }
+    this.hasFlashContent = targets.hasFlash;
+    if (this.mode === 'mall') {
+      this.applyMallBlinkAlpha();
     }
     this.renderedBuildingCount = count;
   }
@@ -394,6 +440,8 @@ export class PopulationOverlay {
     if (this.destroyed) return;
     this.destroyed = true;
     this.graphics.destroy();
+    this.flashGraphics.destroy();
+    this.flashStrokeGraphics.destroy();
     this.view.destroy({ children: true });
   }
 }

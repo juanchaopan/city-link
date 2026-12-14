@@ -1,5 +1,6 @@
 import {
   type CityPopulationSummary,
+  getNonActiveBuildingsCache,
   type MissingChannelKind,
   mulDivFloor,
   SIM_MAP_SIZE,
@@ -58,6 +59,7 @@ import { simSatisfactionTierToUi } from './zone-icons';
 const { color, fontSize, space } = tokens;
 
 const TOAST_DURATION_MS = 2_400;
+const PROGRESS_RING_REFRESH_INTERVAL_MS = 500;
 const DEFAULT_SPEEDUP_TOAST = '激励视频将于后续版本开放';
 
 export interface CityBuildHostCallbacks {
@@ -163,6 +165,7 @@ interface BuildHostRuntime {
   activeBubble: ActiveMapBubble | null;
   syncedNonEmptySim: boolean;
   lastSyncedSimVersion: number;
+  lastProgressRingRefreshMs: number;
   hadActiveFlashes: boolean;
   inStepFrame: boolean;
   lastKnownSimMoney: number;
@@ -912,25 +915,63 @@ function createHostModeUi(rt: BuildHostRuntime): BuildModeUiHandle {
   });
 }
 
-function emitLiveHudUpdateFromSim(rt: BuildHostRuntime, simSnap: ReadonlyRoadRenderSnapshot): void {
+function refreshBuildModeBarIfOpen(
+  rt: BuildHostRuntime,
+  buildSnap: ReadonlyBuildStateSnapshot,
+  simSnap: ReadonlyRoadRenderSnapshot,
+  moneyMutated: boolean,
+): void {
+  if (buildSnap.mode !== 'build' && buildSnap.mode !== 'demolish') return;
+  const displayMoneyFen = moneyMutated ? simSnap.money : resolveDisplayMoney(rt.cityState);
+  syncTrayOrModeLayer(rt, buildSnap, simSnap, displayMoneyFen);
+}
+
+function applySimHudDeltaToHost(
+  rt: BuildHostRuntime,
+  simSnap: ReadonlyRoadRenderSnapshot,
+  buildSnap: ReadonlyBuildStateSnapshot,
+  hudDelta: ReturnType<typeof collectSimHudDelta>,
+): void {
+  if (!hudDelta.moneyMutated && !hudDelta.popPatch) return;
+  rt.cityState = {
+    ...rt.cityState,
+    ...(hudDelta.moneyMutated
+      ? { money: simSnap.money, displayMoney: simSnap.money, logicalMoney: simSnap.money }
+      : {}),
+    ...(hudDelta.popPatch ?? {}),
+  };
+  rt.callbacks.onModeOrStateChanged({
+    mode: buildSnap.mode,
+    ...(hudDelta.moneyMutated ? { moneyFen: simSnap.money } : {}),
+    ...(hudDelta.popPatch ?? {}),
+    hasNewBuildCards: buildSnap.hasAnyNewTag,
+  });
+}
+
+function emitLiveHudUpdateFromSim(
+  rt: BuildHostRuntime,
+  simSnap: ReadonlyRoadRenderSnapshot,
+  refreshBuildModeUi = false,
+): void {
   const hudDelta = collectSimHudDelta(rt, simSnap);
-  if (hudDelta.moneyMutated || hudDelta.popPatch) {
-    rt.cityState = {
-      ...rt.cityState,
-      ...(hudDelta.moneyMutated
-        ? { money: simSnap.money, displayMoney: simSnap.money, logicalMoney: simSnap.money }
-        : {}),
-      ...(hudDelta.popPatch ?? {}),
-    };
-    const buildSnap = rt.buildController.getSnapshot(simSnap.simNowMs);
-    rt.callbacks.onModeOrStateChanged({
-      mode: buildSnap.mode,
-      ...(hudDelta.moneyMutated ? { moneyFen: simSnap.money } : {}),
-      ...(hudDelta.popPatch ?? {}),
-      hasNewBuildCards: buildSnap.hasAnyNewTag,
-    });
+  const buildSnap = rt.buildController.getSnapshot(simSnap.simNowMs);
+  applySimHudDeltaToHost(rt, simSnap, buildSnap, hudDelta);
+  if (refreshBuildModeUi || hudDelta.moneyMutated) {
+    refreshBuildModeBarIfOpen(rt, buildSnap, simSnap, hudDelta.moneyMutated);
   }
   rt.callbacks.onSimSnapshotUpdated?.(simSnap);
+}
+
+function hasActiveProgressBuildings(rt: BuildHostRuntime): boolean {
+  const cache = getNonActiveBuildingsCache(rt.simSession.getState());
+  return cache.autoBuild.length > 0 || cache.vacating.length > 0;
+}
+
+function refreshProgressRingsIfDue(rt: BuildHostRuntime, nowMs: number): void {
+  if (!hasActiveProgressBuildings(rt)) return;
+  if (nowMs - rt.lastProgressRingRefreshMs < PROGRESS_RING_REFRESH_INTERVAL_MS) return;
+  rt.lastProgressRingRefreshMs = nowMs;
+  rt.mapView?.refreshRoadOverlay(rt.simSession.getRenderSnapshot(nowMs));
 }
 
 function applySimStepToMap(
@@ -941,19 +982,42 @@ function applySimStepToMap(
 ): void {
   const pendingChunks = rt.simSession.consumeDirtyChunks();
   const dirtyChunks = pendingChunks.length > 0 ? pendingChunks : stepRes.dirtyChunks;
+  const steppedSim = stepRes.tick.hourlyStepsRun > 0 || stepRes.tick.dailyStepsRun > 0;
   if (dirtyChunks.length > 0) {
     const simSnap = rt.simSession.getRenderSnapshot(nowMs);
     rt.lastSyncedSimVersion = simSnap.version;
+    rt.lastProgressRingRefreshMs = nowMs;
     rt.mapView?.setSimSnapshot(simSnap, dirtyChunks);
-    emitLiveHudUpdateFromSim(rt, simSnap);
+    emitLiveHudUpdateFromSim(rt, simSnap, steppedSim);
     return;
   }
-  if (stepRes.events.length > 0 || stepRes.hasActiveFlashes || flashJustEnded) {
+  const needsOverlayRefresh =
+    stepRes.events.length > 0 || stepRes.hasActiveFlashes || flashJustEnded || steppedSim;
+  if (needsOverlayRefresh) {
     const simSnap = rt.simSession.getRenderSnapshot(nowMs);
     rt.lastSyncedSimVersion = simSnap.version;
+    rt.lastProgressRingRefreshMs = nowMs;
     rt.mapView?.refreshRoadOverlay(simSnap);
-    emitLiveHudUpdateFromSim(rt, simSnap);
+    emitLiveHudUpdateFromSim(rt, simSnap, steppedSim);
+    return;
   }
+  refreshProgressRingsIfDue(rt, nowMs);
+}
+
+function enqueueStepSyncUpdates(
+  rt: BuildHostRuntime,
+  stepRes: ReturnType<CitySimSession['stepFrame']>,
+): void {
+  if (!rt.syncSink) return;
+  const hourlyTax = rt.simSession.consumePendingHourlyTax() ?? stepRes.hourlyTaxDelta;
+  if (!stepRes.syncChanges && !hourlyTax) return;
+  rt.syncSink.enqueueLocalChanges({
+    ...(hourlyTax
+      ? { moneyDelta: hourlyTax.moneyDelta, taxReportedByClass: hourlyTax.taxByClass }
+      : {}),
+    ...(stepRes.syncChanges ? { changes: stepRes.syncChanges } : {}),
+  });
+  rt.syncSink.saveManager?.markDirty();
 }
 
 function stepSimForFrame(rt: BuildHostRuntime, nowMs: number): void {
@@ -965,10 +1029,7 @@ function stepSimForFrame(rt: BuildHostRuntime, nowMs: number): void {
   } finally {
     rt.inStepFrame = false;
   }
-  if (stepRes.syncChanges && rt.syncSink) {
-    rt.syncSink.enqueueLocalChanges({ changes: stepRes.syncChanges });
-    rt.syncSink.saveManager?.markDirty();
-  }
+  enqueueStepSyncUpdates(rt, stepRes);
   const flashJustEnded = rt.hadActiveFlashes && !stepRes.hasActiveFlashes;
   rt.hadActiveFlashes = stepRes.hasActiveFlashes;
   applySimStepToMap(rt, nowMs, stepRes, flashJustEnded);
@@ -1066,6 +1127,7 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
     activeBubble: null,
     syncedNonEmptySim: false,
     lastSyncedSimVersion: 0,
+    lastProgressRingRefreshMs: Number.NEGATIVE_INFINITY,
     hadActiveFlashes: false,
     inStepFrame: false,
     lastKnownSimMoney: initialSimSnap.money,

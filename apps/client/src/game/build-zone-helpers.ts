@@ -4,6 +4,7 @@ import type {
   SyncConstruction,
   SyncFacilityObject,
   SyncRoadSegment,
+  TaxByClass,
   ZonePatch,
 } from '@city-link/protocol';
 import {
@@ -36,6 +37,7 @@ export type AnySimSyncDelta = SimSyncDelta | ZoneSyncDelta;
 /** 与 `SyncController` 结构兼容的增量同步通道入参。 */
 export interface BuildSyncBatchInput {
   readonly moneyDelta?: number;
+  readonly taxReportedByClass?: TaxByClass;
   readonly expenseReported?: number;
   readonly changes?: Partial<SyncChanges>;
   readonly flushImmediately?: boolean;

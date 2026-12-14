@@ -485,4 +485,57 @@ describe('building-layer & population-overlay 2.5D 楼宇与 F4 人口视图渲�
     clearSpy.mockRestore();
     overlay.destroy();
   });
+
+  it('PopulationOverlay 在 mall 模式下 tick 仅 O(1) 调整闪烁层透明度零清屏重绘，且复用的 Int32Array 查表与首次全量载入标脏正确', () => {
+    const terrain = makeRenderTestTerrain();
+    const session = seedMixedBuildingsCity(terrain);
+    const state = session.getState();
+    // 让 101 住宅缺少就近商场以绘制闪烁层
+    state.nearbyMallMask[tileIndexOf(8, 11, SIM_MAP_SIZE)] = 0;
+    session.notifyStateMutated(undefined, 2_000);
+    const snap = session.getRenderSnapshot(2_000);
+
+    const overlay = new PopulationOverlay(terrain);
+    overlay.setSnapshot(snap);
+    overlay.setMode('mall');
+    const cam = new MapCamera({ width: 390, height: 844 });
+    const ptNear = tileCenterToWorld(terrain, 12, 12);
+    cam.setInstant(ptNear.x, ptNear.y, ZOOM_TIERS.street);
+    overlay.update(computeVisibleChunks(cam.getViewportWorldBounds(), 1));
+
+    const clearSpy = vi.spyOn(Graphics.prototype, 'clear');
+    clearSpy.mockClear();
+
+    // 连续 10 帧 tick 推进呼吸动画：零 clear 调用，blinkAlpha 正常变化
+    const alpha0 = overlay.getStats().blinkAlpha;
+    for (let i = 0; i < 10; i += 1) {
+      overlay.tick(50);
+    }
+    expect(clearSpy).toHaveBeenCalledTimes(0);
+    expect(overlay.getStats().blinkAlpha).not.toBe(alpha0);
+
+    // 冻结在 600 ms 峰值帧同样零 clear 重绘
+    overlay.setFrozenTimeMs(MALL_BLINK_PERIOD_MS / 2);
+    expect(clearSpy).toHaveBeenCalledTimes(0);
+    expect(overlay.getStats().blinkAlpha).toBeCloseTo(0.85, 5);
+
+    clearSpy.mockRestore();
+    overlay.destroy();
+
+    // 可复用 Int32Array(65536) 预画楼宇查表零 Map 分配且查表结果一致
+    const table = new Int32Array(MAP_SIZE * MAP_SIZE);
+    const lookup = buildBakedBuildingColorLookup(snap, table);
+    expect(lookup(tileIndexOf(8, 11, MAP_SIZE))).toBeGreaterThanOrEqual(0);
+    expect(lookup(tileIndexOf(0, 0, MAP_SIZE))).toBe(-1);
+
+    // 首次载入含既有分区/楼宇的全量快照（不传 dirtyChunks）：立即标脏全部 256 分块并清空旧精细缓存
+    const mapView = createCityMapView({ terrain, viewport: { width: 390, height: 844 } });
+    mapView.setCameraInstant(ptNear.x, ptNear.y, ZOOM_TIERS.street);
+    const rasterSpy = vi.spyOn(Graphics.prototype, 'clear');
+    mapView.setSimSnapshot(snap);
+    // 同步完成首帧精细视野绘制后，仍有其余待分帧烘焙的脏块排队
+    expect(mapView.getRenderStats().buildingLayer.visibleChunkGraphicsCount).toBeGreaterThan(0);
+    rasterSpy.mockRestore();
+    mapView.destroy();
+  });
 });

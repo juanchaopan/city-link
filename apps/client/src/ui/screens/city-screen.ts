@@ -102,6 +102,7 @@ interface CityScreenRuntime {
   populationViewUi: PopulationViewHandle | null;
   trayFocusActive: boolean;
   clockAccumMs: number;
+  lastC3SummaryKey: string;
 }
 
 function readCityPopulationSummary(rt: CityScreenRuntime): CityPopulationSummary {
@@ -591,6 +592,7 @@ function createInitialRuntime(
     populationViewUi: null,
     trayFocusActive: false,
     clockAccumMs: 0,
+    lastC3SummaryKey: '',
   };
 }
 
@@ -659,16 +661,38 @@ function applyBuildHostStatePatch(
   }
 }
 
+function buildPopulationSummaryKey(summary: CityPopulationSummary): string {
+  return `${String(summary.totalPopulation)}:${String(summary.populationDelta1h)}:${String(summary.filledJobs)}:${String(summary.totalJobs)}:${String(summary.unemployedCount)}`;
+}
+
+function refreshOpenPopulationMiniCardIfChanged(
+  rt: CityScreenRuntime,
+  overlayStack: ReturnType<typeof createOverlayStack>,
+  overlayHost: ReturnType<typeof createCityOverlayHost>,
+): void {
+  const primary = overlayStack.getState().primary;
+  if (primary?.kind !== 'mini-card' || primary.id !== 'population') {
+    rt.lastC3SummaryKey = '';
+    return;
+  }
+  const key = buildPopulationSummaryKey(readCityPopulationSummary(rt));
+  if (key === rt.lastC3SummaryKey) return;
+  rt.lastC3SummaryKey = key;
+  overlayHost.syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
+}
+
 function mountCityBuildHostIfTerrainReady(params: {
   readonly metrics: UiLayoutMetrics;
   readonly rt: CityScreenRuntime;
   readonly hudLayer: Container;
   readonly hudCallbacks: CityHudCallbacks;
   readonly overlayStack: ReturnType<typeof createOverlayStack>;
+  readonly overlayHost: ReturnType<typeof createCityOverlayHost>;
   readonly popViewCtrl: PopulationViewController;
   readonly actions: CityScreenActions;
 }): CityBuildHostHandle | null {
-  const { metrics, rt, hudLayer, hudCallbacks, overlayStack, popViewCtrl, actions } = params;
+  const { metrics, rt, hudLayer, hudCallbacks, overlayStack, overlayHost, popViewCtrl, actions } =
+    params;
   if (!rt.state.terrain) return null;
 
   return createCityBuildHost({
@@ -687,6 +711,7 @@ function mountCityBuildHostIfTerrainReady(params: {
       },
       onSimSnapshotUpdated: () => {
         popViewCtrl.refresh();
+        refreshOpenPopulationMiniCardIfChanged(rt, overlayStack, overlayHost);
       },
       onModeOrStateChanged: (patch) => {
         applyBuildHostStatePatch(patch, {
@@ -765,6 +790,7 @@ function setupCityScreenControllers(params: {
     hudLayer: layers.hudLayer,
     hudCallbacks,
     overlayStack,
+    overlayHost,
     popViewCtrl,
     actions,
   });

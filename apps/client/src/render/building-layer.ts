@@ -55,13 +55,23 @@ function areNumberListsEqual(a: readonly number[] | null, b: readonly number[] |
   return true;
 }
 
-function indexBuildingsByChunk(
-  snapshot: ReadonlyRoadRenderSnapshot | null,
-): Map<number, ReadonlyBuildingRenderItem[]> {
+interface IndexedBuildings {
+  readonly byChunk: Map<number, ReadonlyBuildingRenderItem[]>;
+  readonly byId: Map<number, ReadonlyBuildingRenderItem>;
+  readonly nonActive: ReadonlyBuildingRenderItem[];
+}
+
+function indexBuildings(snapshot: ReadonlyRoadRenderSnapshot | null): IndexedBuildings {
   const byChunk = new Map<number, ReadonlyBuildingRenderItem[]>();
-  if (!snapshot || snapshot.buildings.length === 0) return byChunk;
+  const byId = new Map<number, ReadonlyBuildingRenderItem>();
+  const nonActive: ReadonlyBuildingRenderItem[] = [];
+  if (!snapshot || snapshot.buildings.length === 0) {
+    return { byChunk, byId, nonActive };
+  }
 
   for (const b of snapshot.buildings) {
+    byId.set(b.id, b);
+    if (b.status !== 'active') nonActive.push(b);
     const cIdx = chunkIndexOfBuilding(b);
     const list = byChunk.get(cIdx);
     if (list) list.push(b);
@@ -71,7 +81,7 @@ function indexBuildingsByChunk(
   for (const list of byChunk.values()) {
     list.sort((a, b) => a.anchorX + a.anchorY - (b.anchorX + b.anchorY) || a.id - b.id);
   }
-  return byChunk;
+  return { byChunk, byId, nonActive };
 }
 
 /**
@@ -88,8 +98,13 @@ export class BuildingLayer {
   private readonly chunkGraphics = new Map<number, Graphics>();
   private readonly dirtyChunks = new Set<number>();
   private readonly visibilityMask = new Uint8Array(TOTAL_CHUNKS);
+  private readonly nextVisibilityMask = new Uint8Array(TOTAL_CHUNKS);
   private snapshot: ReadonlyRoadRenderSnapshot | null = null;
+  private indexedBuildingsRef: readonly ReadonlyBuildingRenderItem[] | null = null;
   private byChunk = new Map<number, ReadonlyBuildingRenderItem[]>();
+  private byId = new Map<number, ReadonlyBuildingRenderItem>();
+  private nonActiveBuildings: ReadonlyBuildingRenderItem[] = [];
+  private hasVisibleChunks = false;
   private zonePreview: ZoneBrushPreview | null = null;
   private zoneDemolishPreview: ZoneOrBuildingDemolishPreview | null = null;
   private extraDangerBuildingIds: readonly number[] = [];
@@ -109,10 +124,21 @@ export class BuildingLayer {
     this.view.addChild(this.builtChunkLayer, this.overlayGraphics);
   }
 
+  private syncBuildingIndicesIfNeeded(snapshot: ReadonlyRoadRenderSnapshot | null): void {
+    const nextRef = snapshot?.buildings ?? null;
+    if (nextRef === this.indexedBuildingsRef) return;
+    const indexed = indexBuildings(snapshot);
+    this.byChunk = indexed.byChunk;
+    this.byId = indexed.byId;
+    this.nonActiveBuildings = indexed.nonActive;
+    this.indexedBuildingsRef = nextRef;
+  }
+
   /** 仅刷新动态覆盖层（施工进度环、搬空红框、升星闪光、预览虚影与高亮），不标脏分块。 */
   refreshOverlay(snapshot: ReadonlyRoadRenderSnapshot | null): void {
     if (this.destroyed) return;
     this.snapshot = snapshot;
+    this.syncBuildingIndicesIfNeeded(snapshot);
     this.overlayDirty = true;
     this.redrawOverlayIfNeeded();
   }
@@ -129,7 +155,8 @@ export class BuildingLayer {
     }
     const prevKeys = new Set(this.byChunk.keys());
     this.snapshot = snapshot;
-    this.byChunk = indexBuildingsByChunk(snapshot);
+    this.indexedBuildingsRef = null;
+    this.syncBuildingIndicesIfNeeded(snapshot);
 
     if (dirtyChunks && dirtyChunks.length > 0) {
       for (const c of dirtyChunks) {
@@ -204,9 +231,31 @@ export class BuildingLayer {
     this.dirtyChunks.add(cy * CHUNKS_PER_AXIS + cx);
   }
 
+  private updateVisibilityMask(visibleChunks: readonly ChunkCoord[]): boolean {
+    const first = !this.hasVisibleChunks;
+    this.nextVisibilityMask.fill(0);
+    for (const chunk of visibleChunks) {
+      this.nextVisibilityMask[chunk.index] = 1;
+    }
+    let changed = first;
+    for (let i = 0; i < TOTAL_CHUNKS; i += 1) {
+      const nextVal = this.nextVisibilityMask[i] ?? 0;
+      if (this.visibilityMask[i] !== nextVal) {
+        this.visibilityMask[i] = nextVal;
+        changed = true;
+      }
+    }
+    this.hasVisibleChunks = true;
+    return changed;
+  }
+
   /** 按可见分块与渲染模式裁剪分块并按需重绘脏块。 */
   update(visibleChunks: readonly ChunkCoord[], renderMode: MapRenderMode): void {
     if (this.destroyed) return;
+    const visChanged = this.updateVisibilityMask(visibleChunks);
+    if (visChanged && this.nonActiveBuildings.length > 0) {
+      this.overlayDirty = true;
+    }
     this.redrawOverlayIfNeeded();
 
     if (renderMode === 'baked') {
@@ -216,9 +265,7 @@ export class BuildingLayer {
     }
 
     this.builtChunkLayer.visible = true;
-    this.visibilityMask.fill(0);
     for (const chunk of visibleChunks) {
-      this.visibilityMask[chunk.index] = 1;
       if (this.dirtyChunks.has(chunk.index)) {
         this.rebuildChunkGraphics(chunk.index);
       }
@@ -240,18 +287,28 @@ export class BuildingLayer {
     g.clear();
 
     if (this.snapshot) {
-      drawDynamicBuildingStatusOverlay(g, this.terrain, this.snapshot, this.config);
+      drawDynamicBuildingStatusOverlay(g, this.terrain, this.snapshot, this.config, {
+        buildings: this.nonActiveBuildings,
+        visibilityMask: this.hasVisibleChunks ? this.visibilityMask : undefined,
+      });
     }
     if (this.zonePreview) {
-      drawZoneBrushPreviewOverlay(g, this.terrain, this.snapshot, this.zonePreview);
+      drawZoneBrushPreviewOverlay(g, this.terrain, this.snapshot, this.zonePreview, this.byId);
     }
     if (this.zoneDemolishPreview) {
-      drawZoneDemolishPreviewOverlay(g, this.terrain, this.snapshot, this.zoneDemolishPreview);
+      drawZoneDemolishPreviewOverlay(
+        g,
+        this.terrain,
+        this.snapshot,
+        this.zoneDemolishPreview,
+        this.byId,
+      );
     }
     if (this.snapshot && this.extraDangerBuildingIds.length > 0) {
       drawBuildingOutlineSet(g, this.terrain, this.snapshot, new Set(this.extraDangerBuildingIds), {
         strokeColor: DANGER_RED_COLOR,
         fillAlpha: 0.24,
+        byId: this.byId,
       });
     }
     this.drawSelectionHighlights(g);
@@ -271,6 +328,7 @@ export class BuildingLayer {
       drawBuildingOutlineSet(g, this.terrain, this.snapshot, new Set([this.selectedBuildingId]), {
         strokeColor: SELECT_GOLD_COLOR,
         fillAlpha: 0.18,
+        byId: this.byId,
       });
     } else if (this.selectedTiles && this.selectedTiles.length > 0) {
       drawTileSetHighlight(g, this.terrain, this.selectedTiles, SELECT_GOLD_COLOR, 0.2);

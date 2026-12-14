@@ -706,4 +706,103 @@ describe('city-sim-bridge 城市模拟桥接层', () => {
     expect(diag.missingPower).toBe(false);
     expect(diag.missingRoad).toBe(false);
   });
+
+  it('读档后立即刷新水电、环境与就近商场掩码，且仅推进模拟秒不重建建筑静态列表', () => {
+    const terrain = makeFlatTerrain();
+    const src = createCitySimSession({ terrain, money: 2_000_000, level: 3, clockOriginMs: 0 });
+    const st = src.getState();
+    addRoadSegment(st, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 10 }, (_, i) => tileIndexOf(30 + i, 30, SIM_MAP_SIZE)),
+      status: 'active',
+    });
+    upsertFacility(st, {
+      id: 201,
+      kind: 'utility_plant',
+      subtype: 'water_plant',
+      level: 1,
+      anchorX: 30,
+      anchorY: 28,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    upsertFacility(st, {
+      id: 202,
+      kind: 'utility_plant',
+      subtype: 'thermal_power_plant',
+      level: 1,
+      anchorX: 33,
+      anchorY: 28,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    upsertBuilding(st, {
+      id: 301,
+      type: 'residential',
+      anchorX: 30,
+      anchorY: 31,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [10, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    upsertBuilding(st, {
+      id: 302,
+      type: 'commercial',
+      anchorX: 33,
+      anchorY: 31,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'retail',
+      variant: 0,
+      styleSeed: 2,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [10, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    const saved = src.exportSave(5);
+
+    // 1. 首次 initialSave 载入后不跑整点步，水电与就近商场掩码立即为真
+    const restored = createCitySimSession({ terrain, initialSave: saved, clockOriginMs: 0 });
+    const resItem = restored.getRenderSnapshot(1_000).buildings.find((b) => b.id === 301);
+    expect(resItem?.hasWater).toBe(true);
+    expect(resItem?.hasPower).toBe(true);
+    expect(resItem?.hasNearbyMall).toBe(true);
+
+    // 2. loadSave 热换档同样立即刷新派生掩码
+    const second = createCitySimSession({ terrain, clockOriginMs: 0 });
+    second.loadSave(saved);
+    const resItem2 = second.getRenderSnapshot(1_000).buildings.find((b) => b.id === 301);
+    expect(resItem2?.hasWater).toBe(true);
+    expect(resItem2?.hasPower).toBe(true);
+    expect(resItem2?.hasNearbyMall).toBe(true);
+
+    // 3. 仅推进模拟秒数（未跨整点、无事件）时，静态建筑列表缓存保持同一引用不重建
+    const snapBefore = restored.getRenderSnapshot(1_000);
+    restored.stepFrame(5_000);
+    const snapAfter = restored.getRenderSnapshot(5_000);
+    expect(snapAfter.simTime).toBe(5);
+    expect(snapAfter.buildings).toBe(snapBefore.buildings);
+  });
 });
