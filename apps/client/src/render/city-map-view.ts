@@ -3,6 +3,11 @@ import { Container, Rectangle } from 'pixi.js';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import type { NeighborMapEntry } from '../game/neighbor-loader';
 import type { Viewport, WheelZoomEvent } from '../platform/types';
+import {
+  buildBakedBuildingColorLookup,
+  BuildingLayer,
+  type BuildingLayerStats,
+} from './building-layer';
 import { ChunkAtlasMap, computeVisibleChunks } from './chunk-atlas';
 import {
   isViewportNearBorder,
@@ -22,6 +27,11 @@ import {
 } from './map-gesture';
 import { NeighborGrayMap } from './neighbor-gray-map';
 import {
+  PopulationOverlay,
+  type PopulationOverlayStats,
+  type PopulationViewMode,
+} from './population-overlay';
+import {
   buildBakedRoadColorLookup,
   ELEVATED_VISUAL_OFFSET_Y,
   type PreviewHandleScreenMarker,
@@ -33,7 +43,7 @@ import {
   worldToTileWithElevation,
 } from './road-layer';
 
-/** 画路拖入边缘 16 px 区域时的缓慢自动平移速度（逻辑像素/秒）。 */
+/** 画路/刷子拖入边缘 16 px 区域时的缓慢自动平移速度（逻辑像素/秒）。 */
 const EDGE_AUTO_PAN_SPEED_PX_PER_SEC = 180;
 
 export interface CityMapRenderStats {
@@ -44,6 +54,8 @@ export interface CityMapRenderStats {
   readonly zoom: number;
   readonly zoomTier: ZoomTier;
   readonly roadLayer: RoadLayerStats;
+  readonly buildingLayer: BuildingLayerStats;
+  readonly populationOverlay: PopulationOverlayStats;
 }
 
 export interface CityMapViewOptions {
@@ -81,6 +93,10 @@ export interface CityMapView {
   ): void;
   refreshRoadOverlay(snapshot: ReadonlyRoadRenderSnapshot | null): void;
   setBuildPreview(preview: RoadLayerPreviewInput | null): void;
+  setPopulationViewMode(mode: PopulationViewMode): void;
+  setPopulationOverlayFrozenTime(timeMs: number | null): void;
+  setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void;
+  setHighlightedEmptyZoneTiles(tiles: readonly number[] | null): void;
   screenToTile(screenX: number, screenY: number): TilePoint;
   tileToScreen(tileX: number, tileY: number, elevated?: boolean): ScreenPoint;
   getPreviewHandleScreenMarkers(): PreviewHandleScreenMarker[];
@@ -103,6 +119,19 @@ export interface CityMapView {
   destroy(): void;
 }
 
+function collectDangerBuildingIdsFromPreview(preview: RoadLayerPreviewInput | null): number[] {
+  if (!preview) return [];
+  const ids = new Set<number>();
+  if (preview.roadPreview) {
+    for (const id of preview.roadPreview.expropriatedBuildingIds) ids.add(id);
+  }
+  if (preview.demolishPreview) {
+    for (const id of preview.demolishPreview.buildingIds) ids.add(id);
+    for (const id of preview.demolishPreview.disconnectedBuildingIds) ids.add(id);
+  }
+  return Array.from(ids);
+}
+
 class CityMapViewController implements CityMapView {
   readonly view = new Container();
   readonly camera: MapCamera;
@@ -110,6 +139,8 @@ class CityMapViewController implements CityMapView {
   private readonly terrain: TerrainData;
   private readonly chunkMap: ChunkAtlasMap;
   private readonly roadLayer: RoadLayer;
+  private readonly buildingLayer: BuildingLayer;
+  private readonly populationOverlay: PopulationOverlay;
   private readonly neighborMap: NeighborGrayMap;
   private readonly hitLayer = new Container();
   private readonly worldContainer = new Container();
@@ -129,6 +160,8 @@ class CityMapViewController implements CityMapView {
     this.camera = new MapCamera(options.viewport);
     this.chunkMap = new ChunkAtlasMap(options.terrain);
     this.roadLayer = new RoadLayer(options.terrain);
+    this.buildingLayer = new BuildingLayer(options.terrain);
+    this.populationOverlay = new PopulationOverlay(options.terrain);
     this.neighborMap = new NeighborGrayMap({
       ...(options.onTapNeighbor ? { onTapNeighbor: options.onTapNeighbor } : {}),
       ...(options.isOverlayOpen ? { isOverlayOpen: options.isOverlayOpen } : {}),
@@ -148,10 +181,13 @@ class CityMapViewController implements CityMapView {
 
     this.worldContainer.label = 'city-map-world';
     this.worldContainer.eventMode = 'none';
+    // 2.5D 图层顺序：邻居灰底 → 地形与分区底色（含预画图集）→ 道路/桥/设施 → 楼宇（含分区虚影与高亮）→ F4 人口岗位视图
     this.worldContainer.addChild(
       this.neighborMap.worldLayer,
       this.chunkMap.view,
       this.roadLayer.view,
+      this.buildingLayer.view,
+      this.populationOverlay.view,
     );
 
     this.neighborMap.badgeLayer.label = 'city-map-neighbor-badges';
@@ -213,8 +249,11 @@ class CityMapViewController implements CityMapView {
     );
 
     const bounds = this.camera.getViewportWorldBounds();
+    const visibleChunks = computeVisibleChunks(bounds, 1);
     this.chunkMap.update(bounds, state.renderMode);
-    this.roadLayer.update(computeVisibleChunks(bounds, 1), state.renderMode);
+    this.roadLayer.update(visibleChunks, state.renderMode);
+    this.buildingLayer.update(visibleChunks, state.renderMode);
+    this.populationOverlay.update(visibleChunks);
     this.neighborMap.updateScreenLayout(this.camera);
 
     const nearBorder = isViewportNearBorder(bounds);
@@ -238,6 +277,7 @@ class CityMapViewController implements CityMapView {
     const edgeMoved = this.applyEdgeAutoPan(deltaMs);
     const animMoved = this.camera.step(deltaMs);
     const moved = edgeMoved || animMoved;
+    this.populationOverlay.tick(deltaMs);
     if (moved || this.frameDirty) {
       this.frameDirty = false;
       this.syncFrame();
@@ -265,6 +305,8 @@ class CityMapViewController implements CityMapView {
   refreshRoadOverlay(snapshot: ReadonlyRoadRenderSnapshot | null): void {
     if (this.destroyed) return;
     this.roadLayer.refreshOverlay(snapshot);
+    this.buildingLayer.refreshOverlay(snapshot);
+    this.populationOverlay.setSnapshot(snapshot);
   }
 
   setSimSnapshot(
@@ -273,7 +315,7 @@ class CityMapViewController implements CityMapView {
   ): void {
     if (this.destroyed) return;
     if (dirtyChunks?.length === 0) {
-      this.roadLayer.refreshOverlay(snapshot);
+      this.refreshRoadOverlay(snapshot);
       return;
     }
     this.applyFullSimSnapshot(snapshot, dirtyChunks);
@@ -287,11 +329,16 @@ class CityMapViewController implements CityMapView {
       snapshot
         ? {
             clearedForestBits: snapshot.clearedForestBits,
+            zoneGrid: snapshot.zoneGrid,
+            densityGrid: snapshot.densityGrid,
             getBakedRoadColor: buildBakedRoadColorLookup(snapshot),
+            getBakedBuildingColor: buildBakedBuildingColorLookup(snapshot),
           }
         : null,
     );
     this.roadLayer.setSnapshot(snapshot, dirtyChunks);
+    this.buildingLayer.setSnapshot(snapshot, dirtyChunks);
+    this.populationOverlay.setSnapshot(snapshot);
     if (dirtyChunks) {
       for (const chunk of dirtyChunks) {
         this.chunkMap.markChunkDirty(chunk.cx, chunk.cy);
@@ -312,6 +359,29 @@ class CityMapViewController implements CityMapView {
   setBuildPreview(preview: RoadLayerPreviewInput | null): void {
     if (this.destroyed) return;
     this.roadLayer.setPreview(preview);
+    this.buildingLayer.setZoneBrushPreview(preview?.zonePreview ?? null);
+    this.buildingLayer.setZoneDemolishPreview(preview?.zoneDemolishPreview ?? null);
+    this.buildingLayer.setExtraDangerBuildingIds(collectDangerBuildingIdsFromPreview(preview));
+  }
+
+  setPopulationViewMode(mode: PopulationViewMode): void {
+    if (this.destroyed) return;
+    this.populationOverlay.setMode(mode);
+  }
+
+  setPopulationOverlayFrozenTime(timeMs: number | null): void {
+    if (this.destroyed) return;
+    this.populationOverlay.setFrozenTimeMs(timeMs);
+  }
+
+  setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void {
+    if (this.destroyed) return;
+    this.buildingLayer.setSelectedBuilding(buildingId, tiles);
+  }
+
+  setHighlightedEmptyZoneTiles(tiles: readonly number[] | null): void {
+    if (this.destroyed) return;
+    this.buildingLayer.setHighlightedEmptyZoneTiles(tiles);
   }
 
   screenToTile(screenX: number, screenY: number): TilePoint {
@@ -353,6 +423,7 @@ class CityMapViewController implements CityMapView {
     if (this.destroyed) return;
     this.chunkMap.markChunkDirty(cx, cy);
     this.roadLayer.markChunkDirty(cx, cy);
+    this.buildingLayer.markChunkDirty(cx, cy);
     if (this.camera.getState().renderMode === 'detailed') {
       this.frameDirty = true;
     }
@@ -388,6 +459,8 @@ class CityMapViewController implements CityMapView {
       zoom: cam.zoom,
       zoomTier: cam.zoomTier,
       roadLayer: this.roadLayer.getStats(),
+      buildingLayer: this.buildingLayer.getStats(),
+      populationOverlay: this.populationOverlay.getStats(),
     };
   }
 
@@ -399,6 +472,8 @@ class CityMapViewController implements CityMapView {
     this.pointerCancelListeners.clear();
     this.chunkMap.destroy();
     this.roadLayer.destroy();
+    this.buildingLayer.destroy();
+    this.populationOverlay.destroy();
     this.neighborMap.destroy();
     this.view.destroy({ children: true });
   }
@@ -406,7 +481,7 @@ class CityMapViewController implements CityMapView {
 
 /**
  * 主城 2.5D 交互地图容器：组装无旋转镜头、16×16 分块与 2048×2048 预画图集、
- * 道路/工地/交互虚影层、邻居 4 倍降采样灰色画面（G4）及统一触控/鼠标手势控制器。
+ * 道路/工地/交互虚影层、2.5D 楼宇层、F4 人口岗位覆盖层、邻居灰色画面及统一手势控制器。
  */
 export function createCityMapView(options: CityMapViewOptions): CityMapView {
   return new CityMapViewController(options);

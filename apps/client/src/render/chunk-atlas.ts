@@ -21,6 +21,8 @@ import {
   type WorldBounds,
 } from './map-camera';
 import {
+  adjustBrightness,
+  blendRgb,
   type DiamondPixelTarget,
   fillIsoDiamond,
   fillIsoLowerHalf,
@@ -77,10 +79,14 @@ export interface ChunkAtlasStats {
   readonly pendingDirtyCount: number;
 }
 
-/** 分块光栅化只读覆盖信息：已清森林位图与预画档道路快速着色回调。 */
+/** 分块光栅化只读覆盖信息：已清森林位图、分区底色网格与预画档道路/楼宇快速着色回调。 */
 export interface ChunkTerrainOverlay {
   readonly clearedForestBits?: Uint8Array;
+  readonly zoneGrid?: Uint8Array;
+  readonly densityGrid?: Uint8Array;
   readonly getBakedRoadColor?: (tileIndex: number) => number;
+  /** 预画档稳定楼宇 2.5D 轮廓查询：打包整数 `((liftPx & 0x7f) << 24) | rgb`，无楼返回 `-1`。 */
+  readonly getBakedBuildingColor?: (tileIndex: number) => number;
 }
 
 interface ChunkRasterParams {
@@ -250,6 +256,63 @@ function resolveEffectiveSurfaceByte(
   return rawSurface;
 }
 
+const ZONE_GROUND_RGB: readonly number[] = [
+  -1,
+  0x4caf50, // 1: residential 住宅绿
+  0x3b82f6, // 2: commercial 商业蓝
+  0xeab308, // 3: industrial 工业黄
+  0xb07d44, // 4: agricultural 农业棕
+];
+
+const ZONE_DENSITY_ALPHA: readonly number[] = [0.36, 0.44, 0.52];
+const ZONE_SLOPE_FADED_ALPHA = 0.16;
+
+function resolveZoneTintAlpha(
+  zoneCode: number,
+  slopeMode: number,
+  tileIndex: number,
+  densityGrid?: Uint8Array,
+): number {
+  if (slopeMode !== 0 && zoneCode !== 4) return ZONE_SLOPE_FADED_ALPHA;
+  const densityCode = densityGrid?.[tileIndex] ?? 0;
+  return ZONE_DENSITY_ALPHA[densityCode] ?? 0.36;
+}
+
+function applyZoneGroundTint(
+  baseRgb: number,
+  surfaceByte: number,
+  slopeMode: number,
+  tileIndex: number,
+  overlay?: ChunkTerrainOverlay,
+): number {
+  const zoneGrid = overlay?.zoneGrid;
+  if (!zoneGrid || decodeSurfaceWater(surfaceByte) !== WATER_NONE) return baseRgb;
+  const zoneCode = zoneGrid[tileIndex] ?? 0;
+  const tintRgb = ZONE_GROUND_RGB[zoneCode] ?? -1;
+  if (tintRgb < 0) return baseRgb;
+  return blendRgb(
+    baseRgb,
+    tintRgb,
+    resolveZoneTintAlpha(zoneCode, slopeMode, tileIndex, overlay.densityGrid),
+  );
+}
+
+function drawBakedBuildingStamp(
+  params: ChunkRasterParams,
+  topX: number,
+  topY: number,
+  packed: number,
+): void {
+  const roofRgb = packed & 0xff_ffff;
+  const liftPx = Math.max(1, (packed >>> 24) & 0x7f);
+  const wallRgb = adjustBrightness(roofRgb, -42);
+  const roofTopY = topY - liftPx;
+  for (let d = 1; d <= liftPx; d += 1) {
+    fillIsoLowerHalf(params.target, topX, roofTopY + d, params.tileH, wallRgb);
+  }
+  fillIsoDiamond(params.target, topX, roofTopY, params.tileH, roofRgb);
+}
+
 function paintTileWithOverlay(
   params: ChunkRasterParams,
   topX: number,
@@ -258,12 +321,55 @@ function paintTileWithOverlay(
   tileIndex: number,
 ): void {
   fillIsoDiamond(params.target, topX, topY, params.tileH, rgb);
-  if (!params.drawBakedRoads || !params.overlay?.getBakedRoadColor) return;
-  const roadRgb = params.overlay.getBakedRoadColor(tileIndex);
-  if (roadRgb < 0) return;
-  const insetH = Math.max(2, (params.tileH - 2) & ~1);
-  const insetTopY = topY + ((params.tileH - insetH) >> 1);
-  fillIsoDiamond(params.target, topX, insetTopY, insetH, roadRgb);
+  if (!params.drawBakedRoads) return;
+  if (params.overlay?.getBakedRoadColor) {
+    const roadRgb = params.overlay.getBakedRoadColor(tileIndex);
+    if (roadRgb >= 0) {
+      const insetH = Math.max(2, (params.tileH - 2) & ~1);
+      const insetTopY = topY + ((params.tileH - insetH) >> 1);
+      fillIsoDiamond(params.target, topX, insetTopY, insetH, roadRgb);
+      return;
+    }
+  }
+  if (params.overlay?.getBakedBuildingColor) {
+    const packed = params.overlay.getBakedBuildingColor(tileIndex);
+    if (packed >= 0) {
+      drawBakedBuildingStamp(params, topX, topY, packed);
+    }
+  }
+}
+
+function drawTileElevationDrops(
+  params: ChunkRasterParams,
+  geom: {
+    tx: number;
+    ty: number;
+    lastTile: number;
+    topX: number;
+    topY: number;
+    baseTopY: number;
+    avgH: number;
+    cliffDepth: number;
+  },
+): void {
+  if (geom.avgH > 0) {
+    drawTileVerticalDrop(params.target, geom.topX, geom.topY, params.tileH, {
+      depth: geom.cliffDepth,
+      rgb: SLOPE_EARTH_SHADE,
+    });
+  }
+  if (geom.ty === geom.lastTile) {
+    drawTileVerticalDrop(params.target, geom.topX, geom.topY, params.tileH, {
+      depth: Math.max(1, geom.baseTopY + params.slabDepth - geom.topY),
+      rgb: SLAB_SW_COLOR,
+    });
+  }
+  if (geom.tx === geom.lastTile) {
+    drawTileVerticalDrop(params.target, geom.topX, geom.topY, params.tileH, {
+      depth: Math.max(1, geom.baseTopY + params.slabDepth - geom.topY),
+      rgb: SLAB_SE_COLOR,
+    });
+  }
 }
 
 function rasterizeChunkTiles(
@@ -293,37 +399,34 @@ function rasterizeChunkTiles(
 
       const tileIndex = rowOffset + tx;
       sampleTileElevation(terrain.heights, vertexStride, tx, ty, sample);
-      const rawSurface = terrain.surface[tileIndex] ?? 0;
       const surfaceByte = resolveEffectiveSurfaceByte(
-        rawSurface,
+        terrain.surface[tileIndex] ?? 0,
         tileIndex,
         params.overlay?.clearedForestBits,
       );
       const nav = isNavigableTile(terrain.navigableBits, mapSize, tx, ty);
-      const rgb = resolveTerrainTileColor(sample, surfaceByte, nav, tx, ty);
+      const baseRgb = resolveTerrainTileColor(sample, surfaceByte, nav, tx, ty);
+      const rgb = applyZoneGroundTint(
+        baseRgb,
+        surfaceByte,
+        sample.slopeMode,
+        tileIndex,
+        params.overlay,
+      );
 
       const topX = params.originX + (lx - ly) * halfTileW;
       const baseTopY = params.originY + (lx + ly) * halfTileH;
       const topY = baseTopY - Math.round(sample.avgH * params.elevStep);
-
-      if (sample.avgH > 0) {
-        drawTileVerticalDrop(params.target, topX, topY, params.tileH, {
-          depth: cliffDepth,
-          rgb: SLOPE_EARTH_SHADE,
-        });
-      }
-      if (ty === lastTile) {
-        drawTileVerticalDrop(params.target, topX, topY, params.tileH, {
-          depth: Math.max(1, baseTopY + params.slabDepth - topY),
-          rgb: SLAB_SW_COLOR,
-        });
-      }
-      if (tx === lastTile) {
-        drawTileVerticalDrop(params.target, topX, topY, params.tileH, {
-          depth: Math.max(1, baseTopY + params.slabDepth - topY),
-          rgb: SLAB_SE_COLOR,
-        });
-      }
+      drawTileElevationDrops(params, {
+        tx,
+        ty,
+        lastTile,
+        topX,
+        topY,
+        baseTopY,
+        avgH: sample.avgH,
+        cliffDepth,
+      });
       paintTileWithOverlay(params, topX, topY, rgb, tileIndex);
     }
   }

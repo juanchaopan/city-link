@@ -1161,4 +1161,75 @@ describe('SyncQueue 离线同步队列', () => {
     });
     expect(merged?.changes.clearedForestTiles).toBe(6);
   });
+
+  it('含 zonePatches 的批次或取消草稿严禁被合并抵消，完整保留分区补丁顺序', () => {
+    const queue = createSyncQueue({
+      cityId: 'p1_zone_no_coalesce',
+      client: { syncCity: vi.fn().mockResolvedValue(makeSyncResult(1)) },
+      storage: createMemoryKv(),
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: 0, creditsApplied: 1 }),
+    });
+
+    queue.enqueue(
+      makeDraft({
+        batchId: 'zone-and-construction',
+        moneyDelta: -5_000,
+        expenseReported: 5_000,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          zonePatches: [{ start: 100, count: 9, zone: 'residential', densityCap: 'low' }],
+          constructionsUpsert: [
+            {
+              id: 9001,
+              objectId: 901,
+              kind: 'demolish',
+              fromLevel: 0,
+              toLevel: 0,
+              paid: 0,
+              startedAt: 1_000,
+              finishAt: 11_000,
+              undoUntil: 11_000,
+            },
+          ],
+        },
+      }),
+    );
+
+    // 取消工单草稿命中含 zonePatches 的目标批次：不得抵消原批次，也不得破坏 zonePatches。
+    const emitted1 = queue.enqueue(
+      makeDraft({
+        batchId: 'cancel-9001',
+        moneyDelta: 0,
+        expenseReported: 0,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          constructionsCancel: { cancelledIds: [9001], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+    );
+    expect(emitted1).toHaveLength(1);
+    expect(queue.getPendingBatches()).toHaveLength(2);
+    expect(queue.getPendingBatches()[0]?.changes.zonePatches).toEqual([
+      { start: 100, count: 9, zone: 'residential', densityCap: 'low' },
+    ]);
+
+    // 含 zonePatches 的撤销草稿也不得进入抵消，按序入队。
+    const emitted2 = queue.enqueue(
+      makeDraft({
+        batchId: 'zone-undo-with-patch',
+        moneyDelta: 5_000,
+        expenseReported: 0,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          zonePatches: [],
+          constructionsCancel: { cancelledIds: [9001], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+    );
+    expect(emitted2).toHaveLength(1);
+    expect(queue.getPendingBatches()).toHaveLength(3);
+  });
 });

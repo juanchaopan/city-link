@@ -207,7 +207,7 @@ function clampByte(value: number): number {
   return Math.round(value);
 }
 
-function blendRgb(base: number, tint: number, ratio: number): number {
+export function blendRgb(base: number, tint: number, ratio: number): number {
   const inv = 1 - ratio;
   const r = clampByte(((base >> 16) & 0xff) * inv + ((tint >> 16) & 0xff) * ratio);
   const g = clampByte(((base >> 8) & 0xff) * inv + ((tint >> 8) & 0xff) * ratio);

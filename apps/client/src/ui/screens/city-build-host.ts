@@ -549,6 +549,7 @@ function openInspectBubbleForResult(
     });
     return true;
   }
+  if (inspect.kind !== 'road') return false;
   const built = createRoadInspectBubbleContent(inspect, () => {
     showToastMessage(rt, '车流去向视图将于后续版本开放');
   });

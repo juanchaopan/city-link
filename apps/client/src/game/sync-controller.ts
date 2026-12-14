@@ -109,6 +109,7 @@ export interface SyncControllerOptions {
   readonly binaryStorage?: SaveBinaryStorage;
   readonly cloudStorage?: SaveCloudStorage;
   readonly getSaveData?: () => CitySaveData;
+  readonly getSummaryReport?: () => SyncSummaryReport;
   readonly collectPeriodicInput?: () => LocalSyncInput | null;
   readonly now?: () => number;
   readonly jitterMs?: (baseDelayMs: number, attempt: number) => number;
@@ -312,10 +313,25 @@ function applyOrderedCredits(
   return totalAdded;
 }
 
+function resolveSummaryReportForDraft(
+  rt: SyncControllerRuntime,
+  input: LocalSyncInput,
+): SyncSummaryReport {
+  return input.summaryReport ?? rt.options.getSummaryReport?.() ?? EMPTY_SUMMARY;
+}
+
 function buildDraftFromInput(rt: SyncControllerRuntime, input: LocalSyncInput): SyncBatchDraft {
   const saveHeader = rt.saveManager.getPendingSaveHeader();
-  return {
+  const optionalFields: Partial<SyncBatchDraft> = {
     ...(input.batchId ? { batchId: input.batchId } : {}),
+    ...(saveHeader ? { saveHeader } : {}),
+    ...(input.immediateOps ? { immediateOps: input.immediateOps } : {}),
+    ...(input.rolledBackForestTiles !== undefined
+      ? { rolledBackForestTiles: input.rolledBackForestTiles }
+      : {}),
+  };
+  return {
+    ...optionalFields,
     configVersion: rt.configVersion,
     clientSentAt: rt.now(),
     moneyDelta: input.moneyDelta ?? 0,
@@ -324,12 +340,7 @@ function buildDraftFromInput(rt: SyncControllerRuntime, input: LocalSyncInput): 
     xpDelta: input.xpDelta ?? 0,
     creditsApplied: rt.creditsApplied,
     changes: mergeChanges(input.changes),
-    summaryReport: input.summaryReport ?? EMPTY_SUMMARY,
-    ...(saveHeader ? { saveHeader } : {}),
-    ...(input.immediateOps ? { immediateOps: input.immediateOps } : {}),
-    ...(input.rolledBackForestTiles !== undefined
-      ? { rolledBackForestTiles: input.rolledBackForestTiles }
-      : {}),
+    summaryReport: resolveSummaryReportForDraft(rt, input),
   };
 }
 

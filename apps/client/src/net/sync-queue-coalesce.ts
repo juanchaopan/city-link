@@ -146,6 +146,7 @@ function isEligibleTargetBatch(
 ): boolean {
   if (batch.batchId === inFlightBatchId || batch.partCount > 1) return false;
   if (batch.baselineRebuild || batch.immediateOps?.length) return false;
+  if (batch.changes.zonePatches.length > 0) return false;
   return batch.changes.constructionsUpsert.length > 0;
 }
 

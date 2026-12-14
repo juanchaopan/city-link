@@ -16,7 +16,11 @@ import {
 import { decodeTerrain, type TerrainData } from '@city-link/terrain/codec';
 import { type GameClient, GameClientError } from '../net/game-client';
 import { buildSyncQueueStorageKey } from '../net/sync-queue';
-import { type CitySimSession, createCitySimSession } from './city-sim-bridge';
+import {
+  type CitySimSession,
+  createCitySimSession,
+  ensureDemoStarterUtilities,
+} from './city-sim-bridge';
 import { loadNeighborsForCity, type NeighborMapEntry } from './neighbor-loader';
 import {
   buildLocalSaveMetaKey,
@@ -69,6 +73,8 @@ export interface StartFlowDependencies {
   randomIndex?: (length: number) => number;
   scheduleTimeout?: (fn: () => void, ms: number) => unknown;
   cancelTimeout?: (handle: unknown) => void;
+  /** 仅本地内存演示入口启用：待 `#32` 造厂工具上线后移除。 */
+  enableDemoStarterUtilities?: boolean;
 }
 
 export interface StartFlowController {
@@ -123,6 +129,7 @@ interface FlowRuntime {
   readonly randomIndex?: (length: number) => number;
   readonly scheduleTimeout?: (fn: () => void, ms: number) => unknown;
   readonly cancelTimeout?: (handle: unknown) => void;
+  readonly enableDemoStarterUtilities: boolean;
   lastEnter: EnterResult | null;
   lastPreview: PreviewScreenState | null;
   lastEndedCity: EndedCitySummary | null;
@@ -202,6 +209,9 @@ function ensureCitySimSession(
   });
   if (syncSnap) {
     session.getState().creditsApplied = syncSnap.creditsApplied;
+  }
+  if (rt.enableDemoStarterUtilities && !initialSave) {
+    ensureDemoStarterUtilities(session);
   }
   rt.activeSimSession = { cityId: city.cityId, session };
   return session;
@@ -613,6 +623,10 @@ function attachCitySyncController(
     binaryStorage: rt.binaryStorage,
     cloudStorage: rt.cloudStorage,
     getSaveData: () => resolveCurrentCitySaveData(rt, city, money),
+    getSummaryReport: () =>
+      rt.activeSimSession?.cityId === city.cityId
+        ? rt.activeSimSession.session.buildSyncSummaryReport()
+        : { unmetDemand: {}, throughRouteCongestion: [] },
     onBaselineLoaded: (save) => {
       handleBaselineSaveLoaded(rt, city.cityId, save);
     },
@@ -1677,6 +1691,7 @@ export function createStartFlow(deps: StartFlowDependencies): StartFlowControlle
     randomIndex: deps.randomIndex,
     scheduleTimeout: deps.scheduleTimeout,
     cancelTimeout: deps.cancelTimeout,
+    enableDemoStarterUtilities: Boolean(deps.enableDemoStarterUtilities),
     lastEnter: null,
     lastPreview: null,
     lastEndedCity: null,

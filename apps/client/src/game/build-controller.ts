@@ -1,12 +1,14 @@
 import type {
   ConstructionKind,
+  DensityTier,
   RoadGrade,
-  SyncChanges,
   SyncConstruction,
   SyncFacilityObject,
 } from '@city-link/protocol';
 import {
   type ActionFailure,
+  applyZoneBrush,
+  applyZoneOrBuildingDemolish,
   cancelConstruction,
   type CancelConstructionResult,
   type CitySaveData,
@@ -15,13 +17,16 @@ import {
   commitClearForest,
   commitDemolish,
   commitRoadPlan,
-  type CommitActionResult,
+  type CommitActionSuccess,
   type DemolishPreview,
   type DemolishSelectionInput,
+  type EmptyZoneTileDiagnosis,
   findConstructionByObjectId,
   getIntersectionAtTile,
   getRoadSegment,
   getRoadUnlockLevel,
+  getZoneBrushUnlockLevel,
+  type GridPoint,
   type InterchangeTemplateKind,
   type IntersectionKind,
   type IntersectionView,
@@ -31,11 +36,12 @@ import {
   previewClearForest,
   previewDemolish,
   previewRoadPlan,
+  previewZoneBrush,
+  previewZoneOrBuildingDemolish,
   rebuildRoadGridAndGraph,
   type RoadPlanPreview,
   type RoadSegmentView,
   SIM_MAP_SIZE,
-  type SimSyncDelta,
   snapToEightDirections,
   tileIndexOf,
   type TileRectInput,
@@ -45,8 +51,15 @@ import {
   type ToggleIntersectionResult,
   undoLastAction,
   type UndoRecord,
-  type UndoResult,
-  type GridPoint,
+  type UndoSuccess,
+  undoZoneAction,
+  undoZoneOrBuildingDemolish,
+  type ZoneBrushPreview,
+  type ZoneDemolishUndoHandle,
+  type ZoneOrBuildingDemolishInput,
+  type ZoneOrBuildingDemolishPreview,
+  type ZoneSyncDelta,
+  type ZoneUndoHandle,
 } from '@city-link/sim';
 import {
   type ActiveBuildTool,
@@ -55,8 +68,27 @@ import {
   type BuildCategoryId,
   type BuildCategoryMeta,
   getBuildToolDisplayName,
+  isZoneBuildTool,
+  toolToBrushZoneType,
 } from './build-catalog';
-import { type CitySimSession, collectTilesForRect } from './city-sim-bridge';
+import {
+  type AnySimSyncDelta,
+  anySimSyncDeltaToBatchInput,
+  type BuildSyncBatchInput,
+  collectContiguousEmptyZoneTiles,
+  collectZoneBrushDirtyTiles,
+  collectZoneDemolishDirtyTiles,
+  collectZoneDemolishUndoDirtyTiles,
+  collectZoneUndoDirtyTiles,
+  mapZoneFailureToActionFailure,
+  mergeDemolishSyncBatchInput,
+  wrapZoneDemolishAsDemolishPreview,
+} from './build-zone-helpers';
+import {
+  type CitySimSession,
+  collectTilesForRect,
+  type ReadonlyBuildingRenderItem,
+} from './city-sim-bridge';
 
 export type {
   ActiveBuildTool,
@@ -64,8 +96,15 @@ export type {
   BuildCategoryId,
   BuildCategoryMeta,
   RewardCardStatus,
+  ZoneBuildTool,
 } from './build-catalog';
-export { BUILD_CATEGORIES, getBuildToolDisplayName } from './build-catalog';
+export {
+  BUILD_CATEGORIES,
+  getBuildToolDisplayName,
+  isZoneBuildTool,
+  toolToBrushZoneType,
+} from './build-catalog';
+export type { AnySimSyncDelta, BuildSyncBatchInput } from './build-zone-helpers';
 
 /** 建造交互顶层状态：空闲地图 / D1 建造托盘 / 建造画线刷子模式 / D9 拆除模式。 */
 export type BuildInteractionMode = 'idle' | 'tray' | 'build' | 'demolish';
@@ -79,10 +118,14 @@ export interface RoadPreviewHandle {
   readonly tileIndex: number;
 }
 
+/** 底部 10 秒撤销按钮动作类别。 */
+export type ActiveUndoActionKind =
+  UndoRecord['actionKind'] | 'zone' | 'zone_demolish' | 'mixed_demolish';
+
 /** 底部 10 秒撤销按钮状态视图（D7）。 */
 export interface ActiveUndoInfo {
   readonly batchId: number;
-  readonly actionKind: UndoRecord['actionKind'];
+  readonly actionKind: ActiveUndoActionKind;
   readonly startedAt: number;
   readonly undoUntil: number;
   readonly paid: number;
@@ -95,7 +138,49 @@ export type SelectToolResult =
   | { readonly ok: true; readonly tool: ActiveBuildTool }
   | { readonly ok: false; readonly errorCode: 'LEVEL_LOCKED'; readonly requiredLevel: number };
 
-/** 点地图检查结果（按 ui-map.md 第 7 节优先级：工地 > 设施 > 路口 > 路段）。 */
+/** 切换分区密度上限的结果（未解锁时拒绝切换并返回 `unlockLevel`）。 */
+export type SetZoneDensityResult =
+  | { readonly ok: true; readonly locked: false; readonly densityCap: DensityTier }
+  | { readonly ok: false; readonly locked: true; readonly unlockLevel: number };
+
+/** 确认建造/划区/拆除结果（保持 `createdConstructionIds` 字段兼容既有调用方）。 */
+export type BuildConfirmResult =
+  | CommitActionSuccess
+  | {
+      readonly ok: true;
+      readonly batchId: number;
+      readonly kind: 'zone';
+      readonly createdConstructionIds: readonly number[];
+      readonly createdRoadIds: readonly number[];
+      readonly createdFacilityIds: readonly number[];
+      readonly preview: ZoneBrushPreview;
+      readonly syncDelta: ZoneSyncDelta;
+    }
+  | {
+      readonly ok: true;
+      readonly batchId: number;
+      readonly kind: 'zone_demolish';
+      readonly createdConstructionIds: readonly number[];
+      readonly createdRoadIds: readonly number[];
+      readonly createdFacilityIds: readonly number[];
+      readonly buildingIds: readonly number[];
+      readonly zoneTiles: readonly number[];
+      readonly syncDelta: ZoneSyncDelta;
+    }
+  | ActionFailure;
+
+/** 10 秒撤销执行结果（兼容道路/清森林/常规拆除与划区/分区拆楼）。 */
+export type BuildUndoResult =
+  | UndoSuccess
+  | {
+      readonly ok: true;
+      readonly kind: 'zone' | 'zone_demolish' | 'mixed_demolish';
+      readonly refunded: number;
+      readonly syncDelta: ZoneSyncDelta;
+    }
+  | ActionFailure;
+
+/** 点地图检查结果（按 ui-map.md 第 7 节优先级：工地 > 设施 > 楼 > 路口 > 路段 > 空分区格）。 */
 export type MapInspectResult =
   | {
       readonly kind: 'construction';
@@ -123,6 +208,22 @@ export type MapInspectResult =
       readonly facility: SyncFacilityObject;
     }
   | {
+      readonly kind: 'building';
+      readonly tileIndex: number;
+      readonly x: number;
+      readonly y: number;
+      readonly building: ReadonlyBuildingRenderItem;
+      readonly tiles: readonly number[];
+    }
+  | {
+      readonly kind: 'farm';
+      readonly tileIndex: number;
+      readonly x: number;
+      readonly y: number;
+      readonly building: ReadonlyBuildingRenderItem;
+      readonly tiles: readonly number[];
+    }
+  | {
       readonly kind: 'intersection';
       readonly tileIndex: number;
       readonly x: number;
@@ -139,16 +240,15 @@ export type MapInspectResult =
       readonly road: RoadSegmentView;
       readonly lanes: number;
       readonly loadRatioBps: number;
+    }
+  | {
+      readonly kind: 'empty_zone';
+      readonly tileIndex: number;
+      readonly x: number;
+      readonly y: number;
+      readonly diagnosis: EmptyZoneTileDiagnosis;
+      readonly contiguousTiles: readonly number[];
     };
-
-/** 与 `SyncController` 结构兼容的增量同步通道，避免与 `store.ts` 产生循环依赖。 */
-export interface BuildSyncBatchInput {
-  readonly moneyDelta?: number;
-  readonly expenseReported?: number;
-  readonly changes?: Partial<SyncChanges>;
-  readonly flushImmediately?: boolean;
-  readonly rolledBackForestTiles?: number;
-}
 
 export interface BuildSyncSink {
   enqueueLocalChanges(input: BuildSyncBatchInput): unknown;
@@ -167,14 +267,18 @@ export interface ReadonlyBuildStateSnapshot {
   readonly activeToolName: string | null;
   readonly highwayElevated: boolean;
   readonly interchangeTemplate: InterchangeTemplateKind;
+  readonly zoneDensityCap: DensityTier;
   readonly isDrawingStroke: boolean;
   readonly waypoints: readonly GridPoint[];
   readonly handles: readonly RoadPreviewHandle[];
   readonly roadPreview: RoadPlanPreview | null;
+  readonly zoneBrushRect: TileRectInput | null;
+  readonly zonePreview: ZoneBrushPreview | null;
   readonly clearForestRect: TileRectInput | null;
   readonly clearForestPreview: ClearForestPreview | null;
   readonly demolishRect: TileRectInput | null;
   readonly demolishPreview: DemolishPreview | null;
+  readonly zoneDemolishPreview: ZoneOrBuildingDemolishPreview | null;
   readonly categories: readonly BuildCategoryMeta[];
   readonly catalogItems: readonly BuildCatalogItem[];
   readonly catalogByCategory: Readonly<Record<BuildCategoryId, readonly BuildCatalogItem[]>>;
@@ -189,7 +293,7 @@ export interface BuildControllerOptions {
   readonly nowMs?: () => number;
 }
 
-/** 建造、清森林、拆除、10 秒撤销与地图检查纯逻辑状态机（零 Pixi 依赖）。 */
+/** 建造、分区刷、清森林、拆除、10 秒撤销与地图检查纯逻辑状态机（零 Pixi 依赖）。 */
 export interface BuildController {
   getMode(): BuildInteractionMode;
   getSnapshot(nowMs?: number): ReadonlyBuildStateSnapshot;
@@ -198,6 +302,7 @@ export interface BuildController {
   closeTray(): void;
   selectCategory(category: BuildCategoryId): void;
   selectTool(tool: ActiveBuildTool): SelectToolResult;
+  setZoneDensityCap(density: DensityTier): SetZoneDensityResult;
   backFromBuild(): void;
   exitBuildMode(): void;
   markToolSeen(tag: string): boolean;
@@ -217,12 +322,13 @@ export interface BuildController {
   setHighwayElevated(elevated: boolean): RoadPlanPreview | null;
   setInterchangeTemplate(template: InterchangeTemplateKind): RoadPlanPreview | null;
   togglePreviewIntersectionKind(tileIndex: number): IntersectionKind | null;
-  confirmPreview(nowMs: number): CommitActionResult;
+  confirmPreview(nowMs: number): BuildConfirmResult;
   tapDemolishTile(tileX: number, tileY: number): DemolishPreview;
   selectDemolishRect(rect: TileRectInput): DemolishPreview;
   selectDemolishTargets(input: DemolishSelectionInput): DemolishPreview;
-  confirmDemolish(nowMs: number): CommitActionResult;
-  undoLast(nowMs: number): UndoResult;
+  previewZoneDemolish(input: ZoneOrBuildingDemolishInput): ZoneOrBuildingDemolishPreview;
+  confirmDemolish(nowMs: number): BuildConfirmResult;
+  undoLast(nowMs: number): BuildUndoResult;
   cancelConstructionSite(constructionId: number, nowMs: number): CancelConstructionResult;
   getUndoRemainingMs(nowMs: number): number;
   getActiveUndo(nowMs: number): ActiveUndoInfo | null;
@@ -230,6 +336,16 @@ export interface BuildController {
   toggleBuiltIntersectionKind(tileIndex: number, nowMs: number): ToggleIntersectionResult;
   refreshPreview(): void;
 }
+
+type StoredUndoEntry =
+  | { readonly kind: 'road'; readonly record: UndoRecord }
+  | { readonly kind: 'zone'; readonly handle: ZoneUndoHandle }
+  | { readonly kind: 'zone_demolish'; readonly handle: ZoneDemolishUndoHandle }
+  | {
+      readonly kind: 'mixed_demolish';
+      readonly roadRecord: UndoRecord;
+      readonly zoneHandle: ZoneDemolishUndoHandle;
+    };
 
 interface BuildRuntime {
   readonly session: CitySimSession;
@@ -243,17 +359,21 @@ interface BuildRuntime {
   activeTool: ActiveBuildTool | null;
   highwayElevated: boolean;
   interchangeTemplate: InterchangeTemplateKind;
+  zoneDensityCap: DensityTier;
   isDrawingStroke: boolean;
   waypoints: GridPoint[];
   previewIntersectionOverrides: Record<number, IntersectionKind>;
   roadPreview: RoadPlanPreview | null;
+  zoneBrushRect: TileRectInput | null;
+  zonePreview: ZoneBrushPreview | null;
   clearForestRect: TileRectInput | null;
   clearForestPreview: ClearForestPreview | null;
   demolishDragMode: 'path' | 'box';
   demolishDragTiles: number[];
   demolishRect: TileRectInput | null;
   demolishPreview: DemolishPreview | null;
-  activeUndo: UndoRecord | null;
+  zoneDemolishPreview: ZoneOrBuildingDemolishPreview | null;
+  activeUndo: StoredUndoEntry | null;
   cachedCatalog: ReturnType<typeof buildCatalogSnapshot> | null;
   cachedCatalogSimVersion: number;
   cachedCatalogBuildVersion: number;
@@ -272,45 +392,28 @@ function isRoadTool(tool: ActiveBuildTool | null): tool is RoadGrade {
   return tool === 'two_lane' || tool === 'four_lane' || tool === 'highway';
 }
 
-/** 将 `libs/sim` 产出的 `SimSyncDelta` 转换为 `SyncController.enqueueLocalChanges` 入参。 */
+/** 将 `libs/sim` 产出的 `SimSyncDelta` 或 `ZoneSyncDelta` 转换为 `SyncController.enqueueLocalChanges` 入参。 */
 export function simSyncDeltaToBatchInput(
-  delta: SimSyncDelta,
+  delta: AnySimSyncDelta,
   options?: { readonly flushImmediately?: boolean },
 ): BuildSyncBatchInput {
-  return {
-    moneyDelta: delta.moneyDelta,
-    expenseReported: delta.expenseReported,
-    changes: {
-      roadsUpsert: delta.roadsUpsert,
-      roadsRemove: delta.roadsRemove,
-      objectsUpsert: delta.objectsUpsert,
-      objectsRemove: delta.objectsRemove,
-      buildingsUpsert: delta.buildingsUpsert,
-      buildingsRemove: delta.buildingsRemove,
-      constructionsUpsert: delta.constructionsUpsert,
-      constructionsCancel: {
-        cancelledIds: delta.cancelledConstructionIds,
-        clientCancelledBorderConstructionIds: [],
-      },
-      clearedForestTiles: delta.clearedForestTiles,
-    },
-    ...(delta.rolledBackForestTiles !== undefined
-      ? { rolledBackForestTiles: delta.rolledBackForestTiles }
-      : {}),
-    ...(options?.flushImmediately ? { flushImmediately: true } : {}),
-  };
+  return anySimSyncDeltaToBatchInput(delta, options);
+}
+
+function dispatchSyncBatch(rt: BuildRuntime, batch: BuildSyncBatchInput): void {
+  if (rt.syncController) {
+    rt.syncController.enqueueLocalChanges(batch);
+    rt.syncController.saveManager?.markDirty();
+  }
+  rt.saveManager?.markDirty();
 }
 
 function dispatchSyncDelta(
   rt: BuildRuntime,
-  delta: SimSyncDelta,
+  delta: AnySimSyncDelta,
   options?: { readonly flushImmediately?: boolean },
 ): void {
-  if (rt.syncController) {
-    rt.syncController.enqueueLocalChanges(simSyncDeltaToBatchInput(delta, options));
-    rt.syncController.saveManager?.markDirty();
-  }
-  rt.saveManager?.markDirty();
+  dispatchSyncBatch(rt, simSyncDeltaToBatchInput(delta, options));
 }
 
 function clearDraftState(rt: BuildRuntime): void {
@@ -318,11 +421,14 @@ function clearDraftState(rt: BuildRuntime): void {
   rt.waypoints = [];
   rt.previewIntersectionOverrides = {};
   rt.roadPreview = null;
+  rt.zoneBrushRect = null;
+  rt.zonePreview = null;
   rt.clearForestRect = null;
   rt.clearForestPreview = null;
   rt.demolishDragTiles = [];
   rt.demolishRect = null;
   rt.demolishPreview = null;
+  rt.zoneDemolishPreview = null;
 }
 
 function buildHandles(rt: BuildRuntime): RoadPreviewHandle[] {
@@ -339,17 +445,61 @@ function buildHandles(rt: BuildRuntime): RoadPreviewHandle[] {
   }));
 }
 
-function buildActiveUndoInfo(rt: BuildRuntime, nowMs: number): ActiveUndoInfo | null {
-  const undo = rt.activeUndo;
-  if (!undo || nowMs > undo.undoUntil) return null;
+function readUndoTiming(entry: StoredUndoEntry): {
+  batchId: number;
+  actionKind: ActiveUndoActionKind;
+  startedAt: number;
+  undoUntil: number;
+  paid: number;
+} {
+  if (entry.kind === 'road') {
+    const r = entry.record;
+    return {
+      batchId: r.batchId,
+      actionKind: r.actionKind,
+      startedAt: r.startedAt,
+      undoUntil: r.undoUntil,
+      paid: r.paid,
+    };
+  }
+  if (entry.kind === 'zone') {
+    const h = entry.handle;
+    return {
+      batchId: h.batchId,
+      actionKind: 'zone',
+      startedAt: h.startedAt,
+      undoUntil: h.undoUntil,
+      paid: h.paid,
+    };
+  }
+  if (entry.kind === 'zone_demolish') {
+    const h = entry.handle;
+    return {
+      batchId: h.batchId,
+      actionKind: 'zone_demolish',
+      startedAt: h.startedAt,
+      undoUntil: h.undoUntil,
+      paid: 0,
+    };
+  }
   return {
-    batchId: undo.batchId,
-    actionKind: undo.actionKind,
-    startedAt: undo.startedAt,
-    undoUntil: undo.undoUntil,
-    paid: undo.paid,
-    remainingMs: Math.max(0, undo.undoUntil - nowMs),
-    totalWindowMs: Math.max(1, undo.undoUntil - undo.startedAt),
+    batchId: entry.roadRecord.batchId,
+    actionKind: 'mixed_demolish',
+    startedAt: entry.roadRecord.startedAt,
+    undoUntil: Math.min(entry.roadRecord.undoUntil, entry.zoneHandle.undoUntil),
+    paid: 0,
+  };
+}
+
+function buildActiveUndoInfo(rt: BuildRuntime, nowMs: number): ActiveUndoInfo | null {
+  const entry = rt.activeUndo;
+  if (!entry) return null;
+  const meta = readUndoTiming(entry);
+  if (nowMs > meta.undoUntil) return null;
+  return {
+    ...meta,
+    remainingMs: Math.max(0, meta.undoUntil - nowMs),
+    totalWindowMs: Math.max(1, meta.undoUntil - meta.startedAt),
   };
 }
 
@@ -394,14 +544,18 @@ function buildStateSnapshot(rt: BuildRuntime, nowMs: number): ReadonlyBuildState
       : null,
     highwayElevated: rt.highwayElevated,
     interchangeTemplate: rt.interchangeTemplate,
+    zoneDensityCap: rt.zoneDensityCap,
     isDrawingStroke: rt.isDrawingStroke,
     waypoints: rt.waypoints.map((pt) => ({ ...pt })),
     handles: buildHandles(rt),
     roadPreview: rt.roadPreview,
+    zoneBrushRect: rt.zoneBrushRect ? { ...rt.zoneBrushRect } : null,
+    zonePreview: rt.zonePreview,
     clearForestRect: rt.clearForestRect ? { ...rt.clearForestRect } : null,
     clearForestPreview: rt.clearForestPreview,
     demolishRect: rt.demolishRect ? { ...rt.demolishRect } : null,
     demolishPreview: rt.demolishPreview,
+    zoneDemolishPreview: rt.zoneDemolishPreview,
     categories: catalog.categories,
     catalogItems: catalog.items,
     catalogByCategory: catalog.itemsByCategory,
@@ -440,6 +594,26 @@ function recomputeRoadPreview(rt: BuildRuntime): RoadPlanPreview | null {
   return preview;
 }
 
+function recomputeZonePreview(rt: BuildRuntime): ZoneBrushPreview | null {
+  if (!isZoneBuildTool(rt.activeTool) || !rt.zoneBrushRect) {
+    rt.zonePreview = null;
+    return null;
+  }
+  const zone = toolToBrushZoneType(rt.activeTool);
+  const preview = previewZoneBrush(
+    rt.session.getState(),
+    rt.session.getTerrainView(),
+    {
+      zone,
+      densityCap: zone === 'agricultural' ? 'low' : rt.zoneDensityCap,
+      rect: rt.zoneBrushRect,
+    },
+    rt.session.getConfig(),
+  );
+  rt.zonePreview = preview;
+  return preview;
+}
+
 function recomputeClearForestPreview(rt: BuildRuntime): ClearForestPreview | null {
   if (rt.activeTool !== 'clear_forest' || !rt.clearForestRect) {
     rt.clearForestPreview = null;
@@ -474,6 +648,39 @@ function hasRoadAtTile(state: CitySimState, tileIdx: number): boolean {
   return (state.groundRoadGrid[tileIdx] ?? 0) > 0 || (state.elevatedRoadGrid[tileIdx] ?? 0) > 0;
 }
 
+function refreshDemolishSelectionPreviews(
+  rt: BuildRuntime,
+  selection: DemolishSelectionInput,
+  zoneInput: ZoneOrBuildingDemolishInput,
+): DemolishPreview {
+  const state = rt.session.getState();
+  const config = rt.session.getConfig();
+  const basePreview = previewDemolish(state, selection, config);
+  const zonePreview = previewZoneOrBuildingDemolish(state, zoneInput, config);
+  const hasRoadsOrFacs =
+    basePreview.roadSegmentIds.length > 0 || basePreview.facilityIds.length > 0;
+
+  rt.zoneDemolishPreview = zonePreview.valid ? zonePreview : null;
+  if (!hasRoadsOrFacs && zonePreview.valid) {
+    rt.demolishPreview = wrapZoneDemolishAsDemolishPreview(zonePreview);
+  } else {
+    rt.demolishPreview = basePreview;
+  }
+  return rt.demolishPreview;
+}
+
+function beginDemolishStroke(rt: BuildRuntime, x: number, y: number): void {
+  const state = rt.session.getState();
+  const idx = tileIndexOf(x, y, SIM_MAP_SIZE);
+  const hasBldOrFac = (state.buildingGrid[idx] ?? 0) > 0 || (state.facilityGrid[idx] ?? 0) > 0;
+  rt.isDrawingStroke = true;
+  rt.demolishDragMode = hasRoadAtTile(state, idx) && !hasBldOrFac ? 'path' : 'box';
+  rt.demolishDragTiles = [idx];
+  rt.demolishRect = { x0: x, y0: y, x1: x, y1: y };
+  refreshDemolishSelectionPreviews(rt, { tiles: [idx] }, { tileIndex: idx });
+  notifyBuildChange(rt);
+}
+
 function beginToolStroke(rt: BuildRuntime, tileX: number, tileY: number): void {
   const x = clampCoord(tileX);
   const y = clampCoord(tileY);
@@ -485,6 +692,13 @@ function beginToolStroke(rt: BuildRuntime, tileX: number, tileY: number): void {
     notifyBuildChange(rt);
     return;
   }
+  if (isZoneBuildTool(rt.activeTool)) {
+    rt.isDrawingStroke = true;
+    rt.zoneBrushRect = { x0: x, y0: y, x1: x, y1: y };
+    recomputeZonePreview(rt);
+    notifyBuildChange(rt);
+    return;
+  }
   if (rt.activeTool === 'clear_forest') {
     rt.isDrawingStroke = true;
     rt.clearForestRect = { x0: x, y0: y, x1: x, y1: y };
@@ -493,15 +707,7 @@ function beginToolStroke(rt: BuildRuntime, tileX: number, tileY: number): void {
     return;
   }
   if (rt.activeTool === 'demolish') {
-    const state = rt.session.getState();
-    const idx = tileIndexOf(x, y, SIM_MAP_SIZE);
-    const hasBldOrFac = (state.buildingGrid[idx] ?? 0) > 0 || (state.facilityGrid[idx] ?? 0) > 0;
-    rt.isDrawingStroke = true;
-    rt.demolishDragMode = hasRoadAtTile(state, idx) && !hasBldOrFac ? 'path' : 'box';
-    rt.demolishDragTiles = [idx];
-    rt.demolishRect = { x0: x, y0: y, x1: x, y1: y };
-    rt.demolishPreview = previewDemolish(state, { tiles: [idx] }, rt.session.getConfig());
-    notifyBuildChange(rt);
+    beginDemolishStroke(rt, x, y);
   }
 }
 
@@ -531,7 +737,6 @@ function updateDemolishStroke(rt: BuildRuntime, x: number, y: number): void {
   if (prevTile === targetIdx && rt.demolishRect?.x1 === x && rt.demolishRect.y1 === y) {
     return;
   }
-  const state = rt.session.getState();
   const prevX = prevTile !== undefined ? tileXOf(prevTile, SIM_MAP_SIZE) : x;
   const prevY = prevTile !== undefined ? tileYOf(prevTile, SIM_MAP_SIZE) : y;
   pushLineTiles(rt.demolishDragTiles, prevX, prevY, x, y);
@@ -539,9 +744,32 @@ function updateDemolishStroke(rt: BuildRuntime, x: number, y: number): void {
   const startRect = rt.demolishRect ?? { x0: x, y0: y, x1: x, y1: y };
   rt.demolishRect = { x0: startRect.x0, y0: startRect.y0, x1: x, y1: y };
 
-  const selection: DemolishSelectionInput =
-    rt.demolishDragMode === 'path' ? { tiles: rt.demolishDragTiles } : { rect: rt.demolishRect };
-  rt.demolishPreview = previewDemolish(state, selection, rt.session.getConfig());
+  if (rt.demolishDragMode === 'path') {
+    rt.zoneDemolishPreview = null;
+    rt.demolishPreview = previewDemolish(
+      rt.session.getState(),
+      { tiles: rt.demolishDragTiles },
+      rt.session.getConfig(),
+    );
+  } else {
+    refreshDemolishSelectionPreviews(rt, { rect: rt.demolishRect }, { rect: rt.demolishRect });
+  }
+  notifyBuildChange(rt);
+}
+
+function updateZoneBrushStroke(rt: BuildRuntime, x: number, y: number): void {
+  if (!rt.zoneBrushRect) return;
+  if (rt.zoneBrushRect.x1 === x && rt.zoneBrushRect.y1 === y) return;
+  rt.zoneBrushRect = { x0: rt.zoneBrushRect.x0, y0: rt.zoneBrushRect.y0, x1: x, y1: y };
+  recomputeZonePreview(rt);
+  notifyBuildChange(rt);
+}
+
+function updateClearForestStroke(rt: BuildRuntime, x: number, y: number): void {
+  if (!rt.clearForestRect) return;
+  if (rt.clearForestRect.x1 === x && rt.clearForestRect.y1 === y) return;
+  rt.clearForestRect = { x0: rt.clearForestRect.x0, y0: rt.clearForestRect.y0, x1: x, y1: y };
+  recomputeClearForestPreview(rt);
   notifyBuildChange(rt);
 }
 
@@ -551,16 +779,11 @@ function updateToolStroke(rt: BuildRuntime, tileX: number, tileY: number): void 
   const y = clampCoord(tileY);
   if (isRoadTool(rt.activeTool)) {
     updateRoadStroke(rt, x, y);
-    return;
-  }
-  if (rt.activeTool === 'clear_forest' && rt.clearForestRect) {
-    if (rt.clearForestRect.x1 === x && rt.clearForestRect.y1 === y) return;
-    rt.clearForestRect = { x0: rt.clearForestRect.x0, y0: rt.clearForestRect.y0, x1: x, y1: y };
-    recomputeClearForestPreview(rt);
-    notifyBuildChange(rt);
-    return;
-  }
-  if (rt.activeTool === 'demolish') {
+  } else if (isZoneBuildTool(rt.activeTool)) {
+    updateZoneBrushStroke(rt, x, y);
+  } else if (rt.activeTool === 'clear_forest') {
+    updateClearForestStroke(rt, x, y);
+  } else if (rt.activeTool === 'demolish') {
     updateDemolishStroke(rt, x, y);
   }
 }
@@ -705,16 +928,21 @@ function collectUndoDirtyTiles(state: CitySimState, undo: UndoRecord): number[] 
   return tiles;
 }
 
-function finalizeMutation(rt: BuildRuntime, dirtyTiles: Iterable<number>, nowMs: number): void {
+function finalizeMutation(
+  rt: BuildRuntime,
+  dirtyTiles: Iterable<number>,
+  nowMs: number,
+  options?: { readonly zoneChanged?: boolean },
+): void {
   const state = rt.session.getState();
   if (state.roadGraphDirty) {
     rebuildRoadGridAndGraph(state, rt.session.getConfig());
   }
-  rt.session.notifyStateMutated(dirtyTiles, nowMs);
+  rt.session.notifyStateMutated(dirtyTiles, nowMs, options);
   notifyBuildChange(rt, nowMs);
 }
 
-function executeConfirmRoad(rt: BuildRuntime, nowMs: number): CommitActionResult {
+function executeConfirmRoad(rt: BuildRuntime, nowMs: number): BuildConfirmResult {
   const preview = recomputeRoadPreview(rt);
   if (!preview) return { ok: false, errorCode: 'INVALID_PLAN' };
   const state = rt.session.getState();
@@ -730,14 +958,53 @@ function executeConfirmRoad(rt: BuildRuntime, nowMs: number): CommitActionResult
     notifyBuildChange(rt, nowMs);
     return result;
   }
-  rt.activeUndo = result.undoRecord;
+  rt.activeUndo = { kind: 'road', record: result.undoRecord };
   clearDraftState(rt);
   finalizeMutation(rt, dirtyTiles, nowMs);
   dispatchSyncDelta(rt, result.syncDelta);
   return result;
 }
 
-function executeConfirmClearForest(rt: BuildRuntime, nowMs: number): CommitActionResult {
+function executeConfirmZoneBrush(rt: BuildRuntime, nowMs: number): BuildConfirmResult {
+  if (!isZoneBuildTool(rt.activeTool) || !rt.zoneBrushRect) {
+    return { ok: false, errorCode: 'INVALID_PLAN' };
+  }
+  const zone = toolToBrushZoneType(rt.activeTool);
+  const state = rt.session.getState();
+  const result = applyZoneBrush(
+    state,
+    rt.session.getTerrainView(),
+    {
+      zone,
+      densityCap: zone === 'agricultural' ? 'low' : rt.zoneDensityCap,
+      rect: rt.zoneBrushRect,
+    },
+    nowMs,
+    rt.session.getConfig(),
+  );
+  if (!result.ok) {
+    recomputeZonePreview(rt);
+    notifyBuildChange(rt, nowMs);
+    return mapZoneFailureToActionFailure(result);
+  }
+  const dirtyTiles = collectZoneBrushDirtyTiles(state, result.preview);
+  rt.activeUndo = { kind: 'zone', handle: result.undoHandle };
+  clearDraftState(rt);
+  finalizeMutation(rt, dirtyTiles, nowMs, { zoneChanged: true });
+  dispatchSyncDelta(rt, result.syncDelta);
+  return {
+    ok: true,
+    batchId: result.undoHandle.batchId,
+    kind: 'zone',
+    createdConstructionIds: [],
+    createdRoadIds: [],
+    createdFacilityIds: [],
+    preview: result.preview,
+    syncDelta: result.syncDelta,
+  };
+}
+
+function executeConfirmClearForest(rt: BuildRuntime, nowMs: number): BuildConfirmResult {
   const preview = recomputeClearForestPreview(rt);
   if (!preview) return { ok: false, errorCode: 'INVALID_PLAN' };
   const state = rt.session.getState();
@@ -752,7 +1019,7 @@ function executeConfirmClearForest(rt: BuildRuntime, nowMs: number): CommitActio
     notifyBuildChange(rt, nowMs);
     return result;
   }
-  rt.activeUndo = result.undoRecord;
+  rt.activeUndo = { kind: 'road', record: result.undoRecord };
   const dirtyTiles = [...preview.forestTiles];
   clearDraftState(rt);
   finalizeMutation(rt, dirtyTiles, nowMs);
@@ -760,26 +1027,117 @@ function executeConfirmClearForest(rt: BuildRuntime, nowMs: number): CommitActio
   return result;
 }
 
-function executeConfirmDemolish(rt: BuildRuntime, nowMs: number): CommitActionResult {
-  const preview = rt.demolishPreview;
-  if (!preview?.valid) return { ok: false, errorCode: 'INVALID_PLAN' };
+function buildZoneDemolishInputFromDraft(rt: BuildRuntime): ZoneOrBuildingDemolishInput | null {
+  if (rt.demolishRect) return { rect: rt.demolishRect };
+  const firstTile = rt.demolishDragTiles[0];
+  if (firstTile !== undefined) return { tileIndex: firstTile };
+  const firstBld = rt.zoneDemolishPreview?.buildingIds[0];
+  if (firstBld !== undefined) return { buildingId: firstBld };
+  return null;
+}
+
+function executePureZoneDemolish(
+  rt: BuildRuntime,
+  zonePreview: ZoneOrBuildingDemolishPreview,
+  nowMs: number,
+): BuildConfirmResult {
+  const input = buildZoneDemolishInputFromDraft(rt);
+  if (!input) return { ok: false, errorCode: 'INVALID_PLAN' };
+  const state = rt.session.getState();
+  const dirtyTiles = collectZoneDemolishDirtyTiles(state, zonePreview);
+  const result = applyZoneOrBuildingDemolish(state, input, nowMs, rt.session.getConfig());
+  if (!result.ok) return mapZoneFailureToActionFailure(result);
+  rt.activeUndo = { kind: 'zone_demolish', handle: result.undoHandle };
+  clearDraftState(rt);
+  finalizeMutation(rt, dirtyTiles, nowMs);
+  dispatchSyncDelta(rt, result.syncDelta);
+  return {
+    ok: true,
+    batchId: result.batchId,
+    kind: 'zone_demolish',
+    createdConstructionIds: result.undoHandle.createdConstructionIds,
+    createdRoadIds: [],
+    createdFacilityIds: [],
+    buildingIds: result.buildingIds,
+    zoneTiles: result.zoneTiles,
+    syncDelta: result.syncDelta,
+  };
+}
+
+function executeMixedDemolish(
+  rt: BuildRuntime,
+  preview: DemolishPreview,
+  zonePreview: ZoneOrBuildingDemolishPreview,
+  nowMs: number,
+): BuildConfirmResult {
+  const input = buildZoneDemolishInputFromDraft(rt);
+  if (!input) return { ok: false, errorCode: 'INVALID_PLAN' };
+  const state = rt.session.getState();
+  const roadOnlyPreview: DemolishPreview = { ...preview, buildingIds: [] };
+  const dirtyTiles = [
+    ...collectDemolishDirtyTiles(state, roadOnlyPreview),
+    ...collectZoneDemolishDirtyTiles(state, zonePreview),
+  ];
+  const roadRes = commitDemolish(state, roadOnlyPreview, nowMs, rt.session.getConfig());
+  if (!roadRes.ok) return roadRes;
+  const zoneRes = applyZoneOrBuildingDemolish(state, input, nowMs, rt.session.getConfig());
+  if (!zoneRes.ok) {
+    undoLastAction(state, roadRes.undoRecord, nowMs);
+    return mapZoneFailureToActionFailure(zoneRes);
+  }
+  rt.activeUndo = {
+    kind: 'mixed_demolish',
+    roadRecord: roadRes.undoRecord,
+    zoneHandle: zoneRes.undoHandle,
+  };
+  clearDraftState(rt);
+  finalizeMutation(rt, dirtyTiles, nowMs);
+  dispatchSyncBatch(rt, mergeDemolishSyncBatchInput(roadRes.syncDelta, zoneRes.syncDelta));
+  return roadRes;
+}
+
+function executeStandardDemolish(
+  rt: BuildRuntime,
+  preview: DemolishPreview,
+  nowMs: number,
+): BuildConfirmResult {
   const state = rt.session.getState();
   const dirtyTiles = collectDemolishDirtyTiles(state, preview);
   const result = commitDemolish(state, preview, nowMs, rt.session.getConfig());
   if (!result.ok) return result;
-  rt.activeUndo = result.undoRecord;
+  rt.activeUndo = { kind: 'road', record: result.undoRecord };
   clearDraftState(rt);
   finalizeMutation(rt, dirtyTiles, nowMs);
   dispatchSyncDelta(rt, result.syncDelta);
   return result;
 }
 
-function executeUndoLast(rt: BuildRuntime, nowMs: number): UndoResult {
-  const undo = rt.activeUndo;
-  if (!undo) return { ok: false, errorCode: 'UNDO_NOT_APPLICABLE' };
+function hasRoadOrFacilityTarget(preview: DemolishPreview | null): boolean {
+  if (!preview) return false;
+  return preview.roadSegmentIds.length > 0 || preview.facilityIds.length > 0;
+}
+
+function executeConfirmDemolish(rt: BuildRuntime, nowMs: number): BuildConfirmResult {
+  const preview = rt.demolishPreview;
+  const zonePreview = rt.zoneDemolishPreview;
+  if (!hasRoadOrFacilityTarget(preview) && zonePreview?.valid) {
+    return executePureZoneDemolish(rt, zonePreview, nowMs);
+  }
+  if (!preview?.valid) return { ok: false, errorCode: 'INVALID_PLAN' };
+  if (zonePreview?.valid && zonePreview.zoneTiles.length > 0) {
+    return executeMixedDemolish(rt, preview, zonePreview, nowMs);
+  }
+  return executeStandardDemolish(rt, preview, nowMs);
+}
+
+function executeUndoRoadEntry(
+  rt: BuildRuntime,
+  record: UndoRecord,
+  nowMs: number,
+): BuildUndoResult {
   const state = rt.session.getState();
-  const dirtyTiles = collectUndoDirtyTiles(state, undo);
-  const result = undoLastAction(state, undo, nowMs);
+  const dirtyTiles = collectUndoDirtyTiles(state, record);
+  const result = undoLastAction(state, record, nowMs);
   if (!result.ok) {
     if (result.errorCode === 'UNDO_EXPIRED') {
       rt.activeUndo = null;
@@ -791,6 +1149,93 @@ function executeUndoLast(rt: BuildRuntime, nowMs: number): UndoResult {
   finalizeMutation(rt, dirtyTiles, nowMs);
   dispatchSyncDelta(rt, result.syncDelta, { flushImmediately: true });
   return result;
+}
+
+function executeUndoZoneEntry(
+  rt: BuildRuntime,
+  handle: ZoneUndoHandle,
+  nowMs: number,
+): BuildUndoResult {
+  const state = rt.session.getState();
+  const dirtyTiles = collectZoneUndoDirtyTiles(state, handle);
+  const result = undoZoneAction(state, handle, nowMs);
+  if (!result.ok) {
+    if (result.errorCode === 'UNDO_EXPIRED') {
+      rt.activeUndo = null;
+      notifyBuildChange(rt, nowMs);
+    }
+    return mapZoneFailureToActionFailure(result);
+  }
+  rt.activeUndo = null;
+  finalizeMutation(rt, dirtyTiles, nowMs, { zoneChanged: true });
+  dispatchSyncDelta(rt, result.syncDelta, { flushImmediately: true });
+  return { ok: true, kind: 'zone', refunded: result.refunded, syncDelta: result.syncDelta };
+}
+
+function executeUndoZoneDemolishEntry(
+  rt: BuildRuntime,
+  handle: ZoneDemolishUndoHandle,
+  nowMs: number,
+): BuildUndoResult {
+  const state = rt.session.getState();
+  const dirtyTiles = collectZoneDemolishUndoDirtyTiles(state, handle);
+  const result = undoZoneOrBuildingDemolish(state, handle, nowMs);
+  if (!result.ok) {
+    if (result.errorCode === 'UNDO_EXPIRED') {
+      rt.activeUndo = null;
+      notifyBuildChange(rt, nowMs);
+    }
+    return mapZoneFailureToActionFailure(result);
+  }
+  rt.activeUndo = null;
+  finalizeMutation(rt, dirtyTiles, nowMs);
+  dispatchSyncDelta(rt, result.syncDelta, { flushImmediately: true });
+  return { ok: true, kind: 'zone_demolish', refunded: 0, syncDelta: result.syncDelta };
+}
+
+function executeUndoMixedEntry(
+  rt: BuildRuntime,
+  entry: Extract<StoredUndoEntry, { kind: 'mixed_demolish' }>,
+  nowMs: number,
+): BuildUndoResult {
+  const state = rt.session.getState();
+  const dirtyTiles = [
+    ...collectUndoDirtyTiles(state, entry.roadRecord),
+    ...collectZoneDemolishUndoDirtyTiles(state, entry.zoneHandle),
+  ];
+  const zoneRes = undoZoneOrBuildingDemolish(state, entry.zoneHandle, nowMs);
+  if (!zoneRes.ok) {
+    if (zoneRes.errorCode === 'UNDO_EXPIRED') {
+      rt.activeUndo = null;
+      notifyBuildChange(rt, nowMs);
+    }
+    return mapZoneFailureToActionFailure(zoneRes);
+  }
+  const roadRes = undoLastAction(state, entry.roadRecord, nowMs);
+  if (!roadRes.ok) {
+    rt.activeUndo = null;
+    finalizeMutation(rt, dirtyTiles, nowMs);
+    dispatchSyncDelta(rt, zoneRes.syncDelta, { flushImmediately: true });
+    return roadRes;
+  }
+  rt.activeUndo = null;
+  finalizeMutation(rt, dirtyTiles, nowMs);
+  dispatchSyncBatch(
+    rt,
+    mergeDemolishSyncBatchInput(roadRes.syncDelta, zoneRes.syncDelta, { flushImmediately: true }),
+  );
+  return { ok: true, kind: 'mixed_demolish', refunded: 0, syncDelta: zoneRes.syncDelta };
+}
+
+function executeUndoLast(rt: BuildRuntime, nowMs: number): BuildUndoResult {
+  const entry = rt.activeUndo;
+  if (!entry) return { ok: false, errorCode: 'UNDO_NOT_APPLICABLE' };
+  if (entry.kind === 'road') return executeUndoRoadEntry(rt, entry.record, nowMs);
+  if (entry.kind === 'zone') return executeUndoZoneEntry(rt, entry.handle, nowMs);
+  if (entry.kind === 'zone_demolish') {
+    return executeUndoZoneDemolishEntry(rt, entry.handle, nowMs);
+  }
+  return executeUndoMixedEntry(rt, entry, nowMs);
 }
 
 function executeCancelConstruction(
@@ -811,7 +1256,10 @@ function executeCancelConstruction(
   }
   const result = cancelConstruction(state, constructionId, nowMs, rt.session.getConfig());
   if (!result.ok) return result;
-  if (rt.activeUndo?.createdConstructionIds.includes(constructionId)) {
+  if (
+    rt.activeUndo?.kind === 'road' &&
+    rt.activeUndo.record.createdConstructionIds.includes(constructionId)
+  ) {
     rt.activeUndo = null;
   }
   finalizeMutation(rt, dirtyTiles, nowMs);
@@ -896,6 +1344,26 @@ function findInspectConstructionAtTile(
   return null;
 }
 
+function inspectBuildingAtTile(
+  rt: BuildRuntime,
+  tileIndex: number,
+  x: number,
+  y: number,
+  nowMs: number,
+): Extract<MapInspectResult, { kind: 'building' | 'farm' }> | null {
+  const state = rt.session.getState();
+  const bId = state.buildingGrid[tileIndex] ?? 0;
+  if (bId <= 0) return null;
+  const snap = rt.session.getRenderSnapshot(nowMs);
+  const building = snap.buildings.find((item) => item.id === bId);
+  if (!building) return null;
+  const tiles = collectTilesForRect(building);
+  if (building.type === 'agricultural') {
+    return { kind: 'farm', tileIndex, x, y, building, tiles };
+  }
+  return { kind: 'building', tileIndex, x, y, building, tiles };
+}
+
 function inspectRoadAtTile(
   rt: BuildRuntime,
   tileIndex: number,
@@ -916,6 +1384,52 @@ function inspectRoadAtTile(
   return { kind: 'road', tileIndex, x, y, road, lanes, loadRatioBps: 0 };
 }
 
+function inspectEmptyZoneAtTile(
+  rt: BuildRuntime,
+  tileIndex: number,
+  x: number,
+  y: number,
+): Extract<MapInspectResult, { kind: 'empty_zone' }> | null {
+  const state = rt.session.getState();
+  if ((state.zoneGrid[tileIndex] ?? 0) === 0) return null;
+  const diagnosis = rt.session.diagnoseEmptyZoneTile(tileIndex);
+  if (!diagnosis.isEmptyZone) return null;
+  const contiguousTiles = collectContiguousEmptyZoneTiles(state, tileIndex);
+  return { kind: 'empty_zone', tileIndex, x, y, diagnosis, contiguousTiles };
+}
+
+function inspectFacilityAtTile(
+  state: CitySimState,
+  tileIndex: number,
+  x: number,
+  y: number,
+): Extract<MapInspectResult, { kind: 'facility' }> | null {
+  const facId = state.facilityGrid[tileIndex] ?? 0;
+  const fac = facId > 0 ? state.facilities.get(facId) : undefined;
+  return fac ? { kind: 'facility', tileIndex, x, y, facility: { ...fac } } : null;
+}
+
+function inspectIntersectionAtTile(
+  rt: BuildRuntime,
+  tileIndex: number,
+  x: number,
+  y: number,
+): Extract<MapInspectResult, { kind: 'intersection' }> | null {
+  const state = rt.session.getState();
+  const inter = getIntersectionAtTile(state, tileIndex);
+  if (!inter) return null;
+  const toggleCost = rt.session.getConfig().money.transportInfra.fourLaneRoad.buildCost;
+  return {
+    kind: 'intersection',
+    tileIndex,
+    x,
+    y,
+    intersection: inter,
+    toggleCost,
+    canAffordToggle: state.money >= toggleCost,
+  };
+}
+
 function inspectTileAt(
   rt: BuildRuntime,
   tileIndex: number,
@@ -923,46 +1437,47 @@ function inspectTileAt(
 ): MapInspectResult | null {
   if (tileIndex < 0 || tileIndex >= SIM_MAP_SIZE * SIM_MAP_SIZE) return null;
   const state = rt.session.getState();
-  const config = rt.session.getConfig();
-  if (state.roadGraphDirty) rebuildRoadGridAndGraph(state, config);
+  if (state.roadGraphDirty) rebuildRoadGridAndGraph(state, rt.session.getConfig());
   const x = tileXOf(tileIndex, SIM_MAP_SIZE);
   const y = tileYOf(tileIndex, SIM_MAP_SIZE);
 
-  // 优先级 1：工地（D8）
-  const site = findInspectConstructionAtTile(state, tileIndex, nowMs);
-  if (site) return site;
+  // 优先级：工地 > 设施 > 楼 > 路口 > 路段 > 空分区格
+  return (
+    findInspectConstructionAtTile(state, tileIndex, nowMs) ??
+    inspectFacilityAtTile(state, tileIndex, x, y) ??
+    inspectBuildingAtTile(rt, tileIndex, x, y, nowMs) ??
+    inspectIntersectionAtTile(rt, tileIndex, x, y) ??
+    inspectRoadAtTile(rt, tileIndex, x, y) ??
+    inspectEmptyZoneAtTile(rt, tileIndex, x, y)
+  );
+}
 
-  // 优先级 2：设施
-  const facId = state.facilityGrid[tileIndex] ?? 0;
-  const fac = facId > 0 ? state.facilities.get(facId) : undefined;
-  if (fac) return { kind: 'facility', tileIndex, x, y, facility: { ...fac } };
-
-  // 优先级 3：路口（E8）
-  const inter = getIntersectionAtTile(state, tileIndex);
-  if (inter) {
-    const toggleCost = config.money.transportInfra.fourLaneRoad.buildCost;
-    return {
-      kind: 'intersection',
-      tileIndex,
-      x,
-      y,
-      intersection: inter,
-      toggleCost,
-      canAffordToggle: state.money >= toggleCost,
-    };
+function checkToolUnlockRequirement(
+  rt: BuildRuntime,
+  tool: ActiveBuildTool,
+): { readonly locked: false } | { readonly locked: true; readonly requiredLevel: number } {
+  const level = rt.session.getState().level;
+  if (isRoadTool(tool) && !isRoadGradeUnlocked(level, tool)) {
+    return { locked: true, requiredLevel: getRoadUnlockLevel(tool) };
   }
-
-  // 优先级 4：路段（E3，高架优先于地面）
-  return inspectRoadAtTile(rt, tileIndex, x, y);
+  if (isZoneBuildTool(tool)) {
+    const zone = toolToBrushZoneType(tool);
+    const reqLv = getZoneBrushUnlockLevel(zone, 'low');
+    if (level < reqLv) return { locked: true, requiredLevel: reqLv };
+    if (level < getZoneBrushUnlockLevel(zone, rt.zoneDensityCap)) {
+      rt.zoneDensityCap = 'low';
+    }
+  }
+  return { locked: false };
 }
 
 function selectActiveTool(rt: BuildRuntime, tool: ActiveBuildTool): SelectToolResult {
-  const state = rt.session.getState();
-  if (isRoadTool(tool) && !isRoadGradeUnlocked(state.level, tool)) {
-    return { ok: false, errorCode: 'LEVEL_LOCKED', requiredLevel: getRoadUnlockLevel(tool) };
+  const check = checkToolUnlockRequirement(rt, tool);
+  if (check.locked) {
+    return { ok: false, errorCode: 'LEVEL_LOCKED', requiredLevel: check.requiredLevel };
   }
   if (tool !== 'demolish') {
-    markSeenNewTag(state, tool);
+    markSeenNewTag(rt.session.getState(), tool);
     rt.saveManager?.markDirty();
     rt.syncController?.saveManager?.markDirty();
   }
@@ -971,6 +1486,19 @@ function selectActiveTool(rt: BuildRuntime, tool: ActiveBuildTool): SelectToolRe
   rt.mode = tool === 'demolish' ? 'demolish' : 'build';
   notifyBuildChange(rt);
   return { ok: true, tool };
+}
+
+function applySetZoneDensityCap(rt: BuildRuntime, density: DensityTier): SetZoneDensityResult {
+  const unlockLevel = getZoneBrushUnlockLevel('residential', density);
+  if (rt.session.getState().level < unlockLevel) {
+    return { ok: false, locked: true, unlockLevel };
+  }
+  rt.zoneDensityCap = density;
+  if (isZoneBuildTool(rt.activeTool) && rt.zoneBrushRect) {
+    recomputeZonePreview(rt);
+  }
+  notifyBuildChange(rt);
+  return { ok: true, locked: false, densityCap: density };
 }
 
 function executeToggleBuiltIntersection(
@@ -1012,6 +1540,7 @@ function createBuildToolActions(rt: BuildRuntime) {
       notifyBuildChange(rt);
     },
     selectTool: (tool: ActiveBuildTool) => selectActiveTool(rt, tool),
+    setZoneDensityCap: (density: DensityTier) => applySetZoneDensityCap(rt, density),
     backFromBuild() {
       clearDraftState(rt);
       if (rt.mode === 'build' || rt.mode === 'demolish') {
@@ -1078,8 +1607,9 @@ function createBuildStrokeActions(rt: BuildRuntime) {
       return preview;
     },
     togglePreviewIntersectionKind: (tileIndex: number) => togglePreviewIntersection(rt, tileIndex),
-    confirmPreview(nowMs: number): CommitActionResult {
+    confirmPreview(nowMs: number): BuildConfirmResult {
       if (isRoadTool(rt.activeTool)) return executeConfirmRoad(rt, nowMs);
+      if (isZoneBuildTool(rt.activeTool)) return executeConfirmZoneBrush(rt, nowMs);
       if (rt.activeTool === 'clear_forest') return executeConfirmClearForest(rt, nowMs);
       if (rt.activeTool === 'demolish') return executeConfirmDemolish(rt, nowMs);
       const failure: ActionFailure = { ok: false, errorCode: 'INVALID_PLAN' };
@@ -1088,20 +1618,16 @@ function createBuildStrokeActions(rt: BuildRuntime) {
   };
 }
 
-function createBuildDemolishAndInspectActions(rt: BuildRuntime) {
+function createBuildDemolishActions(rt: BuildRuntime) {
   return {
     tapDemolishTile(tileX: number, tileY: number) {
       const idx = tileIndexOf(clampCoord(tileX), clampCoord(tileY), SIM_MAP_SIZE);
       rt.isDrawingStroke = false;
       rt.demolishRect = null;
       rt.demolishDragTiles = [idx];
-      rt.demolishPreview = previewDemolish(
-        rt.session.getState(),
-        { tiles: [idx] },
-        rt.session.getConfig(),
-      );
+      const preview = refreshDemolishSelectionPreviews(rt, { tiles: [idx] }, { tileIndex: idx });
       notifyBuildChange(rt);
-      return rt.demolishPreview;
+      return preview;
     },
     selectDemolishRect(rect: TileRectInput) {
       rt.isDrawingStroke = false;
@@ -1111,40 +1637,63 @@ function createBuildDemolishAndInspectActions(rt: BuildRuntime) {
         x1: clampCoord(rect.x1),
         y1: clampCoord(rect.y1),
       };
-      rt.demolishPreview = previewDemolish(
-        rt.session.getState(),
+      const preview = refreshDemolishSelectionPreviews(
+        rt,
         { rect: rt.demolishRect },
-        rt.session.getConfig(),
+        { rect: rt.demolishRect },
       );
       notifyBuildChange(rt);
-      return rt.demolishPreview;
+      return preview;
     },
     selectDemolishTargets(input: DemolishSelectionInput) {
       rt.isDrawingStroke = false;
       rt.demolishRect = input.rect ? { ...input.rect } : null;
+      rt.zoneDemolishPreview = null;
       rt.demolishPreview = previewDemolish(rt.session.getState(), input, rt.session.getConfig());
       notifyBuildChange(rt);
       return rt.demolishPreview;
     },
+    previewZoneDemolish(input: ZoneOrBuildingDemolishInput) {
+      rt.isDrawingStroke = false;
+      rt.demolishRect = input.rect ? { ...input.rect } : null;
+      rt.demolishDragTiles = input.tileIndex !== undefined ? [input.tileIndex] : [];
+      const zonePrev = previewZoneOrBuildingDemolish(
+        rt.session.getState(),
+        input,
+        rt.session.getConfig(),
+      );
+      rt.zoneDemolishPreview = zonePrev.valid ? zonePrev : null;
+      rt.demolishPreview = zonePrev.valid ? wrapZoneDemolishAsDemolishPreview(zonePrev) : null;
+      notifyBuildChange(rt);
+      return zonePrev;
+    },
     confirmDemolish: (nowMs: number) => executeConfirmDemolish(rt, nowMs),
+  };
+}
+
+function createBuildInspectAndUndoActions(rt: BuildRuntime) {
+  return {
     undoLast: (nowMs: number) => executeUndoLast(rt, nowMs),
     cancelConstructionSite: (constructionId: number, nowMs: number) =>
       executeCancelConstruction(rt, constructionId, nowMs),
-    getUndoRemainingMs: (nowMs: number) =>
-      rt.activeUndo ? Math.max(0, rt.activeUndo.undoUntil - nowMs) : 0,
+    getUndoRemainingMs: (nowMs: number) => {
+      if (!rt.activeUndo) return 0;
+      return Math.max(0, readUndoTiming(rt.activeUndo).undoUntil - nowMs);
+    },
     getActiveUndo: (nowMs: number) => buildActiveUndoInfo(rt, nowMs),
     inspectTile: (tileIndex: number, nowMs: number) => inspectTileAt(rt, tileIndex, nowMs),
     toggleBuiltIntersectionKind: (tileIndex: number, nowMs: number) =>
       executeToggleBuiltIntersection(rt, tileIndex, nowMs),
     refreshPreview() {
       if (isRoadTool(rt.activeTool) && rt.waypoints.length > 0) recomputeRoadPreview(rt);
+      if (isZoneBuildTool(rt.activeTool) && rt.zoneBrushRect) recomputeZonePreview(rt);
       if (rt.activeTool === 'clear_forest' && rt.clearForestRect) recomputeClearForestPreview(rt);
       notifyBuildChange(rt);
     },
   };
 }
 
-/** 创建城市建造、清森林、拆除、10 秒撤销与地图检查状态机。 */
+/** 创建城市建造、分区刷、清森林、拆除、10 秒撤销与地图检查状态机。 */
 export function createBuildController(options: BuildControllerOptions): BuildController {
   const rt: BuildRuntime = {
     session: options.session,
@@ -1158,16 +1707,20 @@ export function createBuildController(options: BuildControllerOptions): BuildCon
     activeTool: null,
     highwayElevated: false,
     interchangeTemplate: 'trumpet',
+    zoneDensityCap: 'low',
     isDrawingStroke: false,
     waypoints: [],
     previewIntersectionOverrides: {},
     roadPreview: null,
+    zoneBrushRect: null,
+    zonePreview: null,
     clearForestRect: null,
     clearForestPreview: null,
     demolishDragMode: 'box',
     demolishDragTiles: [],
     demolishRect: null,
     demolishPreview: null,
+    zoneDemolishPreview: null,
     activeUndo: null,
     cachedCatalog: null,
     cachedCatalogSimVersion: 0,
@@ -1187,6 +1740,7 @@ export function createBuildController(options: BuildControllerOptions): BuildCon
     },
     ...createBuildToolActions(rt),
     ...createBuildStrokeActions(rt),
-    ...createBuildDemolishAndInspectActions(rt),
+    ...createBuildDemolishActions(rt),
+    ...createBuildInspectAndUndoActions(rt),
   };
 }
