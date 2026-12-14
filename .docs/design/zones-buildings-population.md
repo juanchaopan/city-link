@@ -33,7 +33,7 @@
   - 同类降密度格：不退款（气泡标“不退款”），超出新上限的楼在后续判定中降密；
   - 换为另一类分区：按新分区全额收费，范围内旧楼染红预览栋数与受影响人数（商工农按岗位计），确认后旧楼进入 2 分钟 `vacating` 搬空，征收本身免费；
   - 落在未清除森林格上的新分区：划区确认时一次计入清森林费（¥15/格），树木保留至长楼时清除，不再二次收费；
-  - 确认后 10 秒内点底部「撤销」按钮，全额退款并按原样恢复分区、楼宇与森林费用状态；
+  - 确认后 10 秒内点底部「撤销」按钮，全额退款并按原样恢复分区、楼宇与森林费用状态（含自动清理 10 秒撤销期内新长出的楼）；
   - 推土机拆除模式（D9/D9b）：点一栋楼选中“楼 + 分区”，拖出矩形批量选中区内“分区 + 楼”；确认后进入 10 秒 `demolishing` 可撤销态，10 秒后移除楼并清空对应分区格。
 - **点选优先级**：沿用 `ui-map.md` 第 7 节（`工地 > 设施 > 楼 > 路口 > 路段 > 空分区格`），点击楼或空分区格弹出 E1/E2/E6/E12 气泡；点气泡外地图仅关闭气泡不误触地图。
 - **主界面 B1 → C3 → F4**：点顶部人口胶囊展开 C3 人口小卡；点右下“看地图 ›”进入 F4 人口和岗位视图（也可经底栏「视图」→ F0 进入 F4）；左上角返回回到进入层。
@@ -61,7 +61,7 @@
   - `envScoreGrid: Int16Array(65536)`（地形水边/森林 + 工业/养殖污染线性衰减，供选址、收入星级上限与基础满意度使用）；
   - `waterMask: Uint8Array(65536)`、`powerMask: Uint8Array(65536)`（按路网连通分量与水厂/电厂容量由近到远 BFS 分配）。
 - 建筑扩展运行态（随 `CTSV v3` `SECTION_BUILDING_RUNTIME` 持久化）：
-  - `doorDir: u8`（0..3）、`densitySince: u32`、`starsSince: u32`、`visualStars: u8`（1..4）、`visualStarSince: u32`、`incomeDayRing: [u16, u16, u16]`（近 3 日加权收入星×1000）、`lowPerfDays: u8`、`satisfaction: i16`（0..1000，住宅用）、`envAvg: i16`。
+  - `doorDir: u8`（0..3）、`densitySince: u32`、`starsSince: u32`、`visualStars: u8`（1..4）、`visualStarSince: u32`、`incomeDayRing: [u16, u16, u16]`（近 3 日加权收入星×1000）、`lowPerfDays: u8`（低 4 位记连续低计税星 `<0.5★` 天数、高 4 位记商场连续低售出 `<20%` 天数）、`satisfaction: i16`（0..1000，住宅用）、`envAvg: i16`。
 - 就业分配表（随 `CTSV v3` `SECTION_JOB_ASSIGNMENTS` 持久化）：
   - 行结构 `{ residentialId: u32, employerId: u32, edu: u8 (0..3), count: u16, transitRatioBps: u16, commuteMinutes: u16 }`；同一 `(residentialId, employerId, edu)` 自动合并，每栋住宅最多对应 `8` 家雇主（`maxEmployersPerResidential = 8`）。
 - 建筑目录（`libs/sim/src/building-catalog.ts`）：
@@ -77,7 +77,7 @@
   - 四类统一乘 `taxDemandMultipliersBps[taxTier] / 10_000`，条长 `barBps = floor(neededTiles * 10_000 / (neededTiles + demandBarSmoothConstantByLevel[lv-1]))`。
 - **长新楼**：
   - 每小时每类最多开工 `ceilDiv(barBps * maxNewBuildingsPerCategoryPerHourByLevel[lv-1], 10_000)` 栋；
-  - 仅在“同类型空分区、贴两车道/四车道、同高平地（农田允许缓坡且非水）、满足水电（住宅/商业/工业需水+电；农田需水）、能放下最小尺寸”的候选格中按 `siteScoreWeightsBps`（同类临近 60% + 环境分 40%，同分取小格索引）挑格；
+  - 仅在“同类型空分区、贴两车道/四车道、同高平地（农田允许缓坡且非水）、满足水电（住宅/商业/工业需水+电；农田需水）、非高架下方、能放下最小尺寸”的候选格中按 `siteScoreWeightsBps`（同类临近 60% + 环境分 40%，同分取小格索引）挑格；
   - 按 `catalog.md` 第 2 节纯整数打分公式挑类别（无矿格矿产为 0、无电格温室为 0），再用确定性 PRNG 按尺寸表找包含该格、一条边贴路、偏向大尺寸的最大矩形（斜路宽高可对调；多摆法取贴路最近、次取最小锚点格索引），门开在最高等级贴路边；
   - 新楼从低密度 1★ 起步，`status = 'constructing'`，60 秒完工转 `active`；落地若踩未清森林格，此时置位 `clearedForestBits`（不重复扣费）。
 
@@ -100,9 +100,9 @@
   - 找工作（每小时）：对 4 档学历各跑一次多源最短路（起点为所有有对应档空岗的公司门口路网节点），为每节点标记最近空岗公司及距离；有未分配居民的住宅按 ID 顺序优先进距最近空岗 ≤ 1.5× 的已有雇主组（受每宅最多 8 家雇主约束），否则填最近对口空岗，无对口则降档匹配，仍无即失业；
   - 每日轮转判定与换岗（每小时处理 `id % 24 === currentHour`）：
     - 住宅：按 `dailyJobSwitchUnderemployedBps`（15%）将屈才居民换至更高档空岗；按 `dailyJobSwitchLongCommuteBps`（20%）将通勤 > 45 分钟居民换至更近同档空岗；
-    - 全部楼：星级与密度一起判，每次最多升降 1 档，且距上次变化满 1 游戏日；升星须满足等级与类别上限、非高税、人才池富余够（判定即时扣减当小时人才池）、商场另须高一档顾客剩余 ≥ `mallUpgradeSurplusBps`（15%）；降星/降密触发后进入 `rebuilding`（60s/180s/360s）并按新星级重分 `jobStarDistributionBps`（学历不足或溢出员工退回未分配）。
+    - 全部楼：星级与密度一起判，每次最多升降 1 档，且距上次变化满 1 游戏日（统一按 `state.simTime` 建城秒计）；升星须满足等级与类别上限、非高税、人才池富余够（判定即时扣减当小时人才池）、商场另须高一档顾客剩余 ≥ `mallUpgradeSurplusBps`（15%）；降星/降密触发后进入 `rebuilding`（60s/180s/360s）并按新星级重分 `jobStarDistributionBps`（学历不足或溢出员工退回未分配）。
 - **每小时整点分片调度与性能指标**：
-  - 将整点拆为 8 个原子微步入队 `SimScheduler`（4 ms 帧预算）：供水电重算 → 环境与就近商场 → 本城市场 → 搬进搬出 → 升学 → 找工作 → 基础满意度 → 长新楼与当小时轮转判定/换岗；256×256 满城（1 万栋楼）单次整点任务在中端安卓目标 ≤ 5 ms、分片后单帧 ≤ 4 ms。
+  - 将整点拆为 22 个原子微步入队 `SimScheduler`（4 ms 帧预算）：供水电重算 → 地形/动态环境与就近商场（脏标记按需重算）→ 本城市场（2 步）→ 搬进搬出 → 升学 → 找工作（准备 + 4 档最短路 + 4 分片分配）→ 基础满意度（2 步）→ 需求条与长新楼 → 当小时换岗与轮转判定；256×256 满城（1 万栋楼）单次稳态整点在桌面 Node 实测 `2.2–5.5 ms`、分片后中位单帧 `3.0 ms`（≤ 4 ms 预算）。
 
 ---
 
@@ -117,19 +117,20 @@
 
 - `SAVE_SCHEMA_VERSION = 3`，解码兼容 `1..3`。
 - 新增段：
-  - `SECTION_BUILDING_RUNTIME = 10`：每栋楼定长 22 字节（`buildingId u32, doorDir u8, visualStars u8, lowPerfDays u8, flags u8, densitySince u32, starsSince u32, visualStarSince u32, incomeRing[3] u16, satisfaction i16, envAvg i16`）；
-  - `SECTION_JOB_ASSIGNMENTS = 11`：每条分配定长 14 字节（`residentialId u32, employerId u32, edu u8, pad u8, count u16, transitRatioBps u16, commuteMinutes u16`）；
-  - `SECTION_LOCAL_STATE` 尾部向后兼容扩展：四类税率档、`simHourCount`、`recentBuildSpend[3]`（近 3 游戏日净建造支出）、`demandBars[4]`。
+  - `SECTION_BUILDING_RUNTIME = 10`：每栋楼定长 30 字节（`buildingId u32, doorDir u8, visualStars u8, lowPerfDays u8, flags u8, densitySince u32, starsSince u32, visualStarSince u32, incomeRing[3] u16, satisfaction i16, envAvg i16`）；
+  - `SECTION_JOB_ASSIGNMENTS = 11`：每条分配定长 16 字节（`residentialId u32, employerId u32, edu u8, pad u8, count u16, transitRatioBps u16, commuteMinutes u16`）；
+  - `SECTION_LOCAL_STATE` 尾部向后兼容扩展：四类税率档、`simHourCount`、`recentBuildSpend[3]`（近 3 游戏日净建造支出）、`demandBars[4]`，以及可选尾段 `pendingZoneDemolitions`（跨条目上限 65,536 格 / 16,384 栋防 OOM）与 `vacatingBaselines`。
 
-### 3.3 服务端核楼与 `city_summary`（`libs/sim` + `apps/server`）
+### 3.3 服务端核楼、撤销窗快照与 `city_summary`（`libs/sim` + `apps/server`）
 
 - `apps/server/src/modules/city/service/city-sync.ts` 扩展 `changesNeedTerrain`：当 `zonePatches.length > 0 || buildingsUpsert.length > 0` 时复用 64 份 LRU `TerrainViewCache` 传入 `SimTerrainView`。
-- `verifySyncBatch` 与 `verifyBaselineRebuild` 强化五项核楼与截断（新增审计码 `BUILDING_CATEGORY_INVALID`、`BUILDING_TERRAIN_INVALID`、`CITY_EDUCATION_CAPPED`、`CITY_JOBS_EDU_CAPPED`）：
-  1. **类别与星级范围**：`category` 必须属于 `building.type` 的目录集合；`stars` 截断至 `min(类别最大星级(含农业科技园), 城市等级星级上限)`；
-  2. **地形与分区**：分区补丁自动剔除水面格并按未清森林格计入清森林费下限（记入 `paidForestCredit`，后续长楼清树不二次收费）；非农田楼占地须全为同高平地且非水；农田须非水且不含陡坡/鞍形；`mineral` 工业楼占地至少含 1 格 `TERRAIN_SURFACE_MINERAL`，否则拒绝该楼并记 `BUILDING_TERRAIN_INVALID`；
+- 服务端独占 `CTVF v1` 新增可选段 `SECTION_ZONE_UNDO_WINDOWS = 12`（空时不写、向后兼容）：在常规 `city.sync` 记录活跃 10 秒划区撤销窗的原格游程差分快照，10 秒内撤销须逐格精确匹配 `(newZone, newDensity) -> (prevZone, prevDensity)` 方豁免回退造价并核准退款与森林额度回退，消费即删、超时清理；`verifyBaselineRebuild` 严禁创建或继承任何划区撤销窗。
+- `verifySyncBatch` 与 `verifyBaselineRebuild` 强化五项核楼与截断（新增审计码 `ZONE_LEVEL_LOCKED`、`BUILDING_CATEGORY_INVALID`、`BUILDING_TERRAIN_INVALID`、`CITY_EDUCATION_CAPPED`、`CITY_JOBS_EDU_CAPPED`）：
+  1. **类别、解锁、尺寸与星级范围**：`category` 必须属于 `building.type` 目录；建筑类型与密度须满足城市等级解锁（农业 Lv2、中密 Lv3、高密 Lv6，越级记 `ZONE_LEVEL_LOCKED`）；占地 `(width, depth)`（兼容斜路对调）受当前等级已解锁最高密度的 `lotSizes` 约束；`stars` 截断至 `min(类别最大星级(含农业科技园), 城市等级星级上限)`；
+  2. **地形、分区与搬空/拆除时效**：分区补丁自动剔除水面与越级格，按非刷子分区转刷子分区的新增未清森林格计入清林费下限（记入 `paidForestCredit`）；非农田楼占地须全为同高平地且非水，农田须非水且不含陡坡/鞍形，`mineral` 工业楼占地至少含 1 格 `TERRAIN_SURFACE_MINERAL`（否则记 `BUILDING_TERRAIN_INVALID`）；脱离分区的 `vacating`（120s）与 `demolishing`（10s）均由服务端锁定权威 `statusSince`、禁止原地升密、按剩余时间衰减容量并在超时后自动清理；
   3. **单栋人数与岗位分布**：住宅人数 ≤ `area * 4 * densityMult`；商工农岗位总数 ≤ 单栋上限，且各星级岗位 `jobsByStars[s]` 不超过按 `jobStarDistributionBps[stars-1]` 折算的对应档上限（允许取整余量 +1）；
   4. **全城学历比例**：汇总全城已核住宅四档学历，按“升学上限（小学 100%、中学 70%/图书馆 75%、大学 20% 且无大学建筑时仅取新居民自带上限）+ 新居民自带学历上限余量”自高学历向低学历截断并记 `CITY_EDUCATION_CAPPED`；
-  5. **全城岗位按学历累计比较**：核对后的全城 4★ 岗 ≤ 大学人数、3★+4★ 岗 ≤ 中学+大学人数（有职业技术学院时 3★ 工业岗放宽至小学+）、2★+3★+4★ 岗 ≤ 小学+中学+大学人数（有会展中心时办公高学历需求放宽 20%），超额部分自高星向低星截断并记 `CITY_JOBS_EDU_CAPPED`。
+  5. **全城岗位按学历累计比较**：全城总岗位（`group = 0`）≤ 全城总人口，2★+3★+4★ ≤ 小学+中学+大学，3★+4★ ≤ 中学+大学，4★ ≤ 大学；有职业技术学院时 3★ 工业岗放宽至无中学学历要求（含没上学与小学，仍受总人口约束）；有会展中心时办公高学历需求在整组内以 bps 精算单位放宽 20%（无单栋取整归零绕过）；超额部分自高星向低星截断并记 `CITY_JOBS_EDU_CAPPED`。
 - **`city_summary` 写入**：
   - 服务端按核对后的 `nextVerified.buildings` 重算权威 `verified_supply`（按 `category:star`），将客户端上报的 `summaryReport.exportSupply` 逐项夹紧至 `[0, verified_supply[k]]` 写入 `city_summary.export_supply` 与 `city_summary.verified_supply`；当 `buildingsUpsert.length > 0 || buildingsRemove.length > 0` 时亦触发摘要更新。
 
@@ -140,11 +141,11 @@
 | 场景 | 表现与数据归宿 |
 | --- | --- |
 | 刷子覆盖水面或纯坡地 | 水面自动过滤不划区、不计费；坡地划入但画淡不长楼；选区有效格为 0 时 `✓` 置灰 |
-| 未解锁分区或密度（农业 Lv2、中密 Lv3、高密 Lv6） | 托盘卡/密度胶囊带锁，点击冒 `LvN 解锁`；模拟层与服务端同步均拒绝越级分区或密度 |
-| 资金不足（含负资金） | 允许预览划区与改规划，`✓` 置灰且价格气泡写「差 ¥X」；模拟执行层硬拒绝超额扣款；纯拆除免费、负资金可用 |
-| 撤销超时（`now > undoUntil`） | 10 秒后底部撤销按钮消失；模拟层拒绝撤销 |
+| 未解锁分区或密度（农业 Lv2、中密 Lv3、高密 Lv6） | 托盘卡/密度胶囊带锁，点击冒 `LvN 解锁`；模拟层与服务端同步均拒绝越级分区或密度（`ZONE_LEVEL_LOCKED`） |
+| 资金不足（含负资金） | 允许预览划区与改规划，`✓` 置灰且价格气泡写「差 ¥X」；模拟执行层硬拒绝超额扣款；0 元同区降密与纯拆除在负资金下可用 |
+| 撤销超时（`now > undoUntil`） | 10 秒后底部撤销按钮消失；模拟层与服务端均拒绝撤销 |
 | 离线期间楼宇搬空/生长/升学 | 搬空按 `statusSince + 120s` 照常计时，离线返回同步补齐；不回退已完工楼 |
 | 服务端截断超标楼/岗位/学历/供应 | 服务端截断 `nextVerified`、记录 `sync_audit` 原因码、夹紧 `export_supply` 与税收上限，返回 `adjustDelta` 由客户端 1.2 秒静默平滑修正 |
 | 跨引擎确定性 | 扩展 `runSimGoldenSuite()` 纳入划区、重刷、征收、确定性长楼、人口/学历/找工作、本城市场、CTSV v3 往返与服务端五项核楼向量，Node / Chromium / WebKit 三引擎 SHA-256 哈希严格一致 |
 
-Last changed: #31 (2026-12-11)
+Last changed: #31 (2026-12-14)
