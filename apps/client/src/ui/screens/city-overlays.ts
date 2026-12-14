@@ -1,3 +1,4 @@
+import type { CityPopulationSummary } from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import type { GameClockSnapshot } from '../../game/game-clock';
@@ -5,12 +6,7 @@ import type { NeighborMapEntry } from '../../game/neighbor-loader';
 import type { CityScreenState } from '../../game/start-flow';
 import { resolveAvatarLabel } from '../../render/neighbor-gray-map';
 import { createActionButton } from '../components';
-import {
-  formatCardMoney,
-  formatGameDateLabel,
-  formatPopulation,
-  SATISFACTION_META,
-} from '../format';
+import { formatCardMoney, formatGameDateLabel, SATISFACTION_META } from '../format';
 import {
   type BubbleOverlayHandle,
   createBubbleOverlay,
@@ -27,7 +23,10 @@ import { createText } from '../text';
 import { tokens } from '../tokens';
 import { computeCityDockTopY } from './city-dock';
 import { resolveDisplayMoney } from './city-hud';
+import { buildFallbackPopulationSummary, createPopulationMiniCard } from './population-card';
+import type { PopulationViewEntrySource } from './population-view';
 import type { UiLayoutMetrics } from './types';
+import { drawPeopleIcon } from './zone-icons';
 
 const { color, fontSize, radius, size, space } = tokens;
 
@@ -39,6 +38,12 @@ export interface CityOverlayMeta {
   readonly anchor?: Point2D;
   readonly neighbor?: NeighborMapEntry;
   readonly worldAnchor?: Point2D;
+}
+
+export interface CityOverlayHostOptions {
+  readonly getPopulationSummary?: () => CityPopulationSummary;
+  readonly onOpenPopulationView?: (source: PopulationViewEntrySource) => void;
+  readonly instant?: boolean;
 }
 
 export interface CityOverlayHost {
@@ -81,8 +86,99 @@ function createPlaceholderBody(width: number, lines: readonly string[]): Contain
   return content;
 }
 
+const VIEW_TRAY_ITEMS: readonly {
+  readonly id: string;
+  readonly label: string;
+  readonly enabled: boolean;
+}[] = [
+  { id: 'population', label: '人口岗位', enabled: true },
+  { id: 'traffic', label: '交通', enabled: false },
+  { id: 'services', label: '公共服务', enabled: false },
+  { id: 'utilities', label: '水电燃气', enabled: false },
+  { id: 'satisfaction', label: '满意度', enabled: false },
+  { id: 'environment', label: '环境', enabled: false },
+  { id: 'freight', label: '货运', enabled: false },
+  { id: 'metro', label: '地铁', enabled: false },
+];
+
+function createViewTrayItemButton(params: {
+  readonly id: string;
+  readonly label: string;
+  readonly width: number;
+  readonly height: number;
+  readonly enabled: boolean;
+  readonly onPress?: () => void;
+}): ButtonContainer {
+  const visual = new Container();
+  const g = new Graphics()
+    .roundRect(0, 0, params.width, params.height, radius.s)
+    .fill(params.enabled ? color.cyan : color.cardLockedBg)
+    .stroke({
+      color: params.enabled ? color.gold : color.cardLockedBorder,
+      width: params.enabled ? 1.8 : 1.2,
+    });
+  if (params.id === 'population') {
+    drawPeopleIcon(g, params.width / 2, 16, 0.9);
+  }
+  visual.addChild(g);
+
+  const txt = createText(
+    params.label,
+    {
+      fill: params.enabled ? color.textPrimary : color.grayText,
+      fontSize: fontSize.xs,
+      fontWeight: 'bold',
+    },
+    false,
+  );
+  txt.anchor.set(0.5, 0.5);
+  txt.position.set(params.width / 2, params.id === 'population' ? 34 : params.height / 2);
+  visual.addChild(txt);
+
+  const btn = new ButtonContainer(visual);
+  btn.label = `view-tray-${params.id}`;
+  btn.enabled = params.enabled;
+  btn.hitArea = new Rectangle(0, 0, params.width, Math.max(size.minTouch, params.height));
+  btn.on('pointerdown', (event) => {
+    event.stopPropagation();
+  });
+  if (params.enabled && params.onPress) {
+    const onPress = params.onPress;
+    btn.onPress.connect(() => {
+      onPress();
+    });
+  }
+  return btn;
+}
+
+function buildViewTrayBody(width: number, onOpenPopulation: () => void): Container {
+  const content = new Container();
+  content.label = 'view-tray-body';
+  const pad = space.m;
+  const gap = space.s;
+  const cols = 4;
+  const itemW = Math.floor((width - pad * 2 - gap * (cols - 1)) / cols);
+  const itemH = 46;
+
+  VIEW_TRAY_ITEMS.forEach((item, idx) => {
+    const col = idx % cols;
+    const row = Math.floor(idx / cols);
+    const btn = createViewTrayItemButton({
+      id: item.id,
+      label: item.label,
+      width: itemW,
+      height: itemH,
+      enabled: item.enabled,
+      onPress: item.id === 'population' ? onOpenPopulation : undefined,
+    });
+    btn.position.set(pad + col * (itemW + gap), pad + row * (itemH + gap));
+    content.addChild(btn);
+  });
+  return content;
+}
+
 function buildTopMiniCardSpec(
-  kind: 'level' | 'money' | 'population' | 'satisfaction',
+  kind: 'level' | 'money' | 'satisfaction',
   state: CityScreenState,
   anchorY: number,
 ): MiniCardSpec {
@@ -103,13 +199,6 @@ function buildTopMiniCardSpec(
         '收支明细、24 小时曲线与税率调节将在后续工单接入',
       ],
     },
-    population: {
-      title: '城市人口',
-      lines: [
-        `总人口：${formatPopulation(state.population)}`,
-        '学历分布与星级岗位统计将在后续工单接入',
-      ],
-    },
     satisfaction: {
       title: `满意度 · ${SATISFACTION_META[state.satisfactionTier].label}`,
       lines: [
@@ -122,28 +211,20 @@ function buildTopMiniCardSpec(
 }
 
 function buildMiniCardSpec(
-  kind: CityMiniCardKind,
+  kind: Exclude<CityMiniCardKind, 'population' | 'view'>,
   state: CityScreenState,
   row2BottomY: number,
   metrics: UiLayoutMetrics,
 ): MiniCardSpec {
-  if (kind === 'build' || kind === 'view') {
+  if (kind === 'build') {
     const anchorY = computeCityDockTopY(metrics) - space.s;
-    return kind === 'build'
-      ? {
-          title: '建造托盘',
-          anchorEdge: 'bottom',
-          anchorY,
-          height: 128,
-          lines: ['道路、分区与公共设施建造托盘', '具体建造工具将在建造系统工单接入'],
-        }
-      : {
-          title: '城市视图',
-          anchorEdge: 'bottom',
-          anchorY,
-          height: 128,
-          lines: ['交通、服务、水电与人口叠加视图', '各专题视图将在视图系统工单接入'],
-        };
+    return {
+      title: '建造托盘',
+      anchorEdge: 'bottom',
+      anchorY,
+      height: 128,
+      lines: ['道路、分区与公共设施建造托盘', '具体建造工具将在建造系统工单接入'],
+    };
   }
   return buildTopMiniCardSpec(kind, state, row2BottomY + space.s);
 }
@@ -457,15 +538,37 @@ function mountBubbleForEntry(
   return null;
 }
 
-function mountMiniCardForEntry(
-  entry: PrimaryOverlayEntry,
-  metrics: UiLayoutMetrics,
-  state: CityScreenState,
-  row2BottomY: number,
-): MiniCardOverlayHandle {
+interface MountMiniCardContext {
+  readonly entry: PrimaryOverlayEntry;
+  readonly metrics: UiLayoutMetrics;
+  readonly stack: OverlayStack;
+  readonly state: CityScreenState;
+  readonly row2BottomY: number;
+  readonly options?: CityOverlayHostOptions;
+}
+
+function mountViewOrDefaultMiniCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
+  const { entry, metrics, stack, state, row2BottomY, options } = ctx;
+  const kind = entry.id as Exclude<CityMiniCardKind, 'population'>;
   const meta = (entry.meta ?? {}) as CityOverlayMeta;
-  const spec = buildMiniCardSpec(entry.id as CityMiniCardKind, state, row2BottomY, metrics);
   const width = Math.min(324, metrics.width - space.l * 2);
+  if (kind === 'view') {
+    return createMiniCardOverlay({
+      title: '城市视图',
+      content: buildViewTrayBody(width, () => {
+        stack.dismissPrimaryOverlay();
+        options?.onOpenPopulationView?.('view-tray');
+      }),
+      width,
+      height: 162,
+      anchorEdge: 'bottom',
+      anchorY: computeCityDockTopY(metrics) - space.s,
+      viewportWidth: metrics.width,
+      centerX: meta.anchor?.x,
+      instant: options?.instant,
+    });
+  }
+  const spec = buildMiniCardSpec(kind, state, row2BottomY, metrics);
   return createMiniCardOverlay({
     title: spec.title,
     content: createPlaceholderBody(width, spec.lines),
@@ -475,7 +578,27 @@ function mountMiniCardForEntry(
     anchorY: spec.anchorY,
     viewportWidth: metrics.width,
     centerX: meta.anchor?.x,
+    instant: options?.instant,
   });
+}
+
+function mountMiniCardForEntry(ctx: MountMiniCardContext): MiniCardOverlayHandle {
+  if (ctx.entry.id === 'population') {
+    const summary =
+      ctx.options?.getPopulationSummary?.() ??
+      buildFallbackPopulationSummary(ctx.state.city.level, ctx.state.population);
+    return createPopulationMiniCard({
+      summary,
+      anchorY: ctx.row2BottomY + space.s,
+      viewportWidth: ctx.metrics.width,
+      instant: ctx.options?.instant,
+      onViewMap: () => {
+        ctx.stack.dismissPrimaryOverlay();
+        ctx.options?.onOpenPopulationView?.('c3');
+      },
+    });
+  }
+  return mountViewOrDefaultMiniCard(ctx);
 }
 
 function buildFullScreenOverlayForEntry(
@@ -506,67 +629,74 @@ function buildFullScreenOverlayForEntry(
   });
 }
 
+interface OverlayHostState {
+  activeBubble: BubbleOverlayHandle | null;
+  activeMiniCard: MiniCardOverlayHandle | null;
+  activeFullScreen: FullScreenOverlayHandle | null;
+}
+
+function clearOverlayPrimary(st: OverlayHostState, primaryLayer: Container): void {
+  st.activeBubble?.destroy();
+  st.activeBubble = null;
+  st.activeMiniCard?.destroy();
+  st.activeMiniCard = null;
+  primaryLayer.removeChildren();
+}
+
+function clearOverlayFullScreen(st: OverlayHostState, fullScreenLayer: Container): void {
+  st.activeFullScreen?.destroy();
+  st.activeFullScreen = null;
+  fullScreenLayer.removeChildren();
+}
+
 /** 创建主界面浮层宿主：同步渲染 OverlayStack 中的气泡、小卡与多层整屏。 */
 export function createCityOverlayHost(
   metrics: UiLayoutMetrics,
   stack: OverlayStack,
+  options?: CityOverlayHostOptions,
 ): CityOverlayHost {
   const primaryLayer = new Container();
   primaryLayer.label = 'city-primary-overlay-layer';
   const fullScreenLayer = new Container();
   fullScreenLayer.label = 'city-fullscreen-overlay-layer';
-
-  let activeBubble: BubbleOverlayHandle | null = null;
-  let activeMiniCard: MiniCardOverlayHandle | null = null;
-  let activeFullScreen: FullScreenOverlayHandle | null = null;
-
-  const clearPrimary = () => {
-    activeBubble?.destroy();
-    activeBubble = null;
-    activeMiniCard?.destroy();
-    activeMiniCard = null;
-    primaryLayer.removeChildren();
-  };
-
-  const clearFullScreen = () => {
-    activeFullScreen?.destroy();
-    activeFullScreen = null;
-    fullScreenLayer.removeChildren();
-  };
+  const st: OverlayHostState = { activeBubble: null, activeMiniCard: null, activeFullScreen: null };
 
   return {
     primaryLayer,
     fullScreenLayer,
     syncFromStack(state, clock, row2BottomY) {
-      clearPrimary();
+      clearOverlayPrimary(st, primaryLayer);
       const primary = stack.getState().primary;
       if (primary?.kind === 'bubble') {
-        activeBubble = mountBubbleForEntry(primary, metrics, stack, clock, row2BottomY);
-        if (activeBubble) {
-          primaryLayer.addChild(activeBubble.view);
-        } else if (!stack.hasPrimary()) {
-          return;
-        }
+        st.activeBubble = mountBubbleForEntry(primary, metrics, stack, clock, row2BottomY);
+        if (st.activeBubble) primaryLayer.addChild(st.activeBubble.view);
+        else if (!stack.hasPrimary()) return;
       } else if (primary?.kind === 'mini-card') {
-        activeMiniCard = mountMiniCardForEntry(primary, metrics, state, row2BottomY);
-        primaryLayer.addChild(activeMiniCard.view);
+        st.activeMiniCard = mountMiniCardForEntry({
+          entry: primary,
+          metrics,
+          stack,
+          state,
+          row2BottomY,
+          options,
+        });
+        primaryLayer.addChild(st.activeMiniCard.view);
       }
-
-      clearFullScreen();
-      activeFullScreen = buildFullScreenOverlayForEntry(metrics, stack, state);
-      if (activeFullScreen) fullScreenLayer.addChild(activeFullScreen.view);
+      clearOverlayFullScreen(st, fullScreenLayer);
+      st.activeFullScreen = buildFullScreenOverlayForEntry(metrics, stack, state);
+      if (st.activeFullScreen) fullScreenLayer.addChild(st.activeFullScreen.view);
     },
     updateWorldBubbleAnchor(screenX, screenY) {
-      activeBubble?.updateAnchor(screenX, screenY);
+      st.activeBubble?.updateAnchor(screenX, screenY);
     },
     step(deltaMs) {
-      activeBubble?.step(deltaMs);
-      activeMiniCard?.step(deltaMs);
-      activeFullScreen?.step(deltaMs);
+      st.activeBubble?.step(deltaMs);
+      st.activeMiniCard?.step(deltaMs);
+      st.activeFullScreen?.step(deltaMs);
     },
     destroy() {
-      clearPrimary();
-      clearFullScreen();
+      clearOverlayPrimary(st, primaryLayer);
+      clearOverlayFullScreen(st, fullScreenLayer);
     },
   };
 }

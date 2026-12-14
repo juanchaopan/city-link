@@ -1,12 +1,18 @@
+import type { DensityTier } from '@city-link/protocol';
 import type {
   ClearForestPreview,
   InterchangeTemplateKind,
   RoadPlanErrorCode,
   RoadPlanPreview,
+  ZoneBrushPreview,
 } from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
-import type { ActiveBuildTool } from '../../game/build-catalog';
+import {
+  type ActiveBuildTool,
+  isZoneBuildTool,
+  toolToBrushZoneType,
+} from '../../game/build-catalog';
 import type { ActiveUndoInfo, ReadonlyBuildStateSnapshot } from '../../game/build-controller';
 import { createOfflineBadge, resolveTopBarY } from '../components';
 import { formatCardMoney, formatCountdown, MINUS_SIGN } from '../format';
@@ -14,6 +20,11 @@ import type { Point2D } from '../overlay';
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import { drawBulldozerGlyph, drawCatalogItemGlyph } from './build-icons';
+import {
+  createDemandBarsCard,
+  createZoneDensityCapRow,
+  type DemandBarsCardHandle,
+} from './build-zone-widgets';
 import { computeCityDockTopY } from './city-dock';
 import { createMoneyPill, type MoneyPillHandle } from './city-hud';
 import type { UiLayoutMetrics } from './types';
@@ -47,6 +58,7 @@ export interface BuildModeCallbacks {
   readonly onPressMoney?: () => void;
   readonly onSelectHighwayElevated: (elevated: boolean) => void;
   readonly onSelectInterchangeTemplate: (template: InterchangeTemplateKind) => void;
+  readonly onSelectZoneDensity?: (density: DensityTier) => void;
   readonly onCancelPreview: () => void;
   readonly onConfirmPreview: () => void;
 }
@@ -58,6 +70,8 @@ export interface BuildModeUiHandle {
     readonly moneyFen: number;
     readonly disconnected: boolean;
     readonly previewAnchor: Point2D | null;
+    readonly level?: number;
+    readonly demandBars?: readonly [number, number, number, number];
   }): void;
   updatePreviewAnchor(anchor: Point2D | null): void;
   destroy(): void;
@@ -146,22 +160,75 @@ function formatClearForestBubble(preview: ClearForestPreview): PriceBubbleModel 
   };
 }
 
+function formatZoneBrushBubble(preview: ZoneBrushPreview): PriceBubbleModel {
+  const shortfallText =
+    !preview.canAfford && preview.shortfall > 0 ? `差 ${formatCardMoney(preview.shortfall)}` : null;
+  if (!preview.unlocked) {
+    return {
+      primaryLine: `Lv${String(preview.requiredLevel)} 解锁`,
+      detailLine: null,
+      expropriatedCount: 0,
+      expropriatedPopulation: 0,
+      shortfallText: null,
+      errorText: '当前城市等级未解锁',
+      canConfirm: false,
+    };
+  }
+  if (!preview.valid) {
+    return {
+      primaryLine: '未选中可划区格',
+      detailLine: null,
+      expropriatedCount: 0,
+      expropriatedPopulation: 0,
+      shortfallText: null,
+      errorText: '请贴近道路拖动划区',
+      canConfirm: false,
+    };
+  }
+  const primaryLine =
+    preview.hasDowngradeNoRefund && preview.totalCost === 0
+      ? '不退款'
+      : formatCardMoney(preview.totalCost);
+  const details: string[] = [];
+  if (preview.forestCost > 0) {
+    details.push(`含清森林 ${formatCardMoney(preview.forestCost)}`);
+  }
+  if (preview.slopeTiles.length > 0) {
+    details.push(`坡地 ${String(preview.slopeTiles.length)} 格不长楼`);
+  }
+  return {
+    primaryLine,
+    detailLine: details.length > 0 ? details.join(' · ') : null,
+    expropriatedCount: preview.expropriatedBuildingCount,
+    expropriatedPopulation: preview.expropriatedAffectedCount,
+    shortfallText,
+    errorText: null,
+    canConfirm: preview.canConfirm,
+  };
+}
+
+function formatRoadPlanBubble(p: RoadPlanPreview): PriceBubbleModel {
+  const firstErr = p.errorCodes[0];
+  return {
+    primaryLine: resolveRoadPrimaryLine(p),
+    detailLine: resolveRoadDetailLine(p),
+    expropriatedCount: p.expropriatedBuildingCount,
+    expropriatedPopulation: p.expropriatedPopulation,
+    shortfallText: !p.canAfford && p.shortfall > 0 ? `差 ${formatCardMoney(p.shortfall)}` : null,
+    errorText: !p.valid && firstErr ? ROAD_ERROR_LABELS[firstErr] : null,
+    canConfirm: p.canConfirm,
+  };
+}
+
 /** 按当前建造预览生成价格气泡的结构化文案模型（供 UI 渲染与单测共用）。 */
 export function formatPriceBubbleModel(
   snapshot: ReadonlyBuildStateSnapshot,
 ): PriceBubbleModel | null {
   if (snapshot.roadPreview && snapshot.roadPreview.pathTiles.length > 0) {
-    const p = snapshot.roadPreview;
-    const firstErr = p.errorCodes[0];
-    return {
-      primaryLine: resolveRoadPrimaryLine(p),
-      detailLine: resolveRoadDetailLine(p),
-      expropriatedCount: p.expropriatedBuildingCount,
-      expropriatedPopulation: p.expropriatedPopulation,
-      shortfallText: !p.canAfford && p.shortfall > 0 ? `差 ${formatCardMoney(p.shortfall)}` : null,
-      errorText: !p.valid && firstErr ? ROAD_ERROR_LABELS[firstErr] : null,
-      canConfirm: p.canConfirm,
-    };
+    return formatRoadPlanBubble(snapshot.roadPreview);
+  }
+  if (snapshot.zonePreview && snapshot.zoneBrushRect) {
+    return formatZoneBrushBubble(snapshot.zonePreview);
   }
   if (snapshot.clearForestPreview && snapshot.clearForestRect) {
     return formatClearForestBubble(snapshot.clearForestPreview);
@@ -190,6 +257,7 @@ interface HeaderBuildResult {
   readonly moneyPill: MoneyPillHandle;
   readonly offlineBadge: Container | null;
   readonly moneyX: number;
+  readonly demandCard: DemandBarsCardHandle | null;
 }
 
 function mountBuildModeMoneyRow(params: {
@@ -212,7 +280,7 @@ function mountBuildModeMoneyRow(params: {
     offlineBadge.position.set(pos.x + moneyPill.getWidth() + 6, pos.y + 4);
     params.layer.addChild(offlineBadge);
   }
-  return { bottomY: pos.bottomY, moneyPill, offlineBadge, moneyX: pos.x };
+  return { bottomY: pos.bottomY, moneyPill, offlineBadge, moneyX: pos.x, demandCard: null };
 }
 
 function createBuildBackButton(onBack: () => void): ButtonContainer {
@@ -260,7 +328,8 @@ function createToolNamePill(
   if (tool === 'demolish') {
     drawBulldozerGlyph(g, 24, pillH / 2);
   } else {
-    drawCatalogItemGlyph(g, tool, tool === 'clear_forest' ? 'parks' : 'roads', 24, pillH / 2);
+    const cat = isZoneBuildTool(tool) ? 'zones' : tool === 'clear_forest' ? 'parks' : 'roads';
+    drawCatalogItemGlyph(g, tool, cat, 24, pillH / 2);
   }
   visual.addChild(g);
 
@@ -445,7 +514,7 @@ function placePriceBubble(
   bubble.view.position.set(x, Math.max(safeTopY, y));
 }
 
-function mountToolOptionStrips(params: {
+function mountHighwayOptionStrips(params: {
   readonly layer: Container;
   readonly metrics: UiLayoutMetrics;
   readonly snapshot: ReadonlyBuildStateSnapshot;
@@ -493,12 +562,46 @@ function mountToolOptionStrips(params: {
   return bottomY;
 }
 
+function mountToolOptionStrips(params: {
+  readonly layer: Container;
+  readonly metrics: UiLayoutMetrics;
+  readonly snapshot: ReadonlyBuildStateSnapshot;
+  readonly level: number;
+  readonly leftX: number;
+  readonly startY: number;
+  readonly callbacks: BuildModeCallbacks;
+}): number {
+  let bottomY = mountHighwayOptionStrips(params);
+  const { snapshot, layer, level, leftX, callbacks } = params;
+  if (!isZoneBuildTool(snapshot.activeTool) || snapshot.activeTool === 'zone_agriculture') {
+    return bottomY;
+  }
+  const zone = toolToBrushZoneType(snapshot.activeTool);
+  if (zone === 'agricultural') return bottomY;
+  const densityRow = createZoneDensityCapRow({
+    zone,
+    selected: snapshot.zoneDensityCap,
+    level,
+    onSelect: (tier) => {
+      callbacks.onSelectZoneDensity?.(tier);
+    },
+  });
+  densityRow.view.position.set(leftX, bottomY);
+  layer.addChild(densityRow.view);
+  bottomY += densityRow.height + space.s;
+  return bottomY;
+}
+
 function buildHeaderStructureKey(
   snapshot: ReadonlyBuildStateSnapshot,
   disconnected: boolean,
+  level: number,
 ): string {
   const hasInterchanges = (snapshot.roadPreview?.interchanges.length ?? 0) > 0;
-  return `${snapshot.activeTool ?? ''}:${snapshot.activeToolName ?? ''}:${String(snapshot.highwayElevated)}:${String(hasInterchanges)}:${snapshot.interchangeTemplate}:${String(disconnected)}`;
+  const densityKey = isZoneBuildTool(snapshot.activeTool)
+    ? `${snapshot.zoneDensityCap}:${String(level)}`
+    : '';
+  return `${snapshot.activeTool ?? ''}:${snapshot.activeToolName ?? ''}:${String(snapshot.highwayElevated)}:${String(hasInterchanges)}:${snapshot.interchangeTemplate}:${densityKey}:${String(disconnected)}`;
 }
 
 function rebuildHeaderLayer(params: {
@@ -506,6 +609,8 @@ function rebuildHeaderLayer(params: {
   readonly metrics: UiLayoutMetrics;
   readonly snapshot: ReadonlyBuildStateSnapshot;
   readonly moneyFen: number;
+  readonly level: number;
+  readonly demandBars: readonly [number, number, number, number];
   readonly disconnected: boolean;
   readonly callbacks: BuildModeCallbacks;
 }): HeaderBuildResult {
@@ -539,15 +644,26 @@ function rebuildHeaderLayer(params: {
     onPress: callbacks.onPressMoney,
   });
 
-  const bottomY = mountToolOptionStrips({
+  const optionBottomY = mountToolOptionStrips({
     layer,
     metrics,
     snapshot,
+    level: params.level,
     leftX,
     startY: moneyRow.bottomY + space.s,
     callbacks,
   });
-  return { ...moneyRow, bottomY };
+
+  let demandCard: DemandBarsCardHandle | null = null;
+  let bottomY = optionBottomY;
+  if (isZoneBuildTool(snapshot.activeTool)) {
+    demandCard = createDemandBarsCard(params.demandBars);
+    const demandY = moneyRow.bottomY + space.s;
+    demandCard.view.position.set(metrics.width - demandCard.width - space.m, demandY);
+    layer.addChild(demandCard.view);
+    bottomY = Math.max(bottomY, demandY + demandCard.height + space.s);
+  }
+  return { ...moneyRow, demandCard, bottomY };
 }
 
 function mountPreviewConfirmActions(
@@ -576,7 +692,50 @@ function mountPreviewConfirmActions(
   layer.addChild(cancelBtn, confirmBtn);
 }
 
-/** 创建建造模式 UI（顶栏返回/工具名/资金/按需高速高架与立交选项条、价格气泡与底部 ✕/✓）。 */
+interface BuildModeUiState {
+  currentBubble: {
+    readonly view: Container;
+    readonly width: number;
+    readonly height: number;
+  } | null;
+  headerState: HeaderBuildResult | null;
+  lastHeaderKey: string;
+  headerBottomY: number;
+}
+
+function syncBuildHeader(
+  st: BuildModeUiState,
+  headerLayer: Container,
+  metrics: UiLayoutMetrics,
+  callbacks: BuildModeCallbacks,
+  params: Parameters<BuildModeUiHandle['update']>[0],
+): void {
+  const level = params.level ?? 1;
+  const demandBars: readonly [number, number, number, number] = params.demandBars ?? [0, 0, 0, 0];
+  const nextKey = buildHeaderStructureKey(params.snapshot, params.disconnected, level);
+  if (nextKey !== st.lastHeaderKey || !st.headerState) {
+    st.lastHeaderKey = nextKey;
+    st.headerState = rebuildHeaderLayer({
+      layer: headerLayer,
+      metrics,
+      snapshot: params.snapshot,
+      moneyFen: params.moneyFen,
+      level,
+      demandBars,
+      disconnected: params.disconnected,
+      callbacks,
+    });
+    st.headerBottomY = st.headerState.bottomY;
+    return;
+  }
+  st.headerState.moneyPill.update(params.moneyFen);
+  st.headerState.demandCard?.update(demandBars);
+  if (st.headerState.offlineBadge) {
+    st.headerState.offlineBadge.x = st.headerState.moneyX + st.headerState.moneyPill.getWidth() + 6;
+  }
+}
+
+/** 创建建造模式 UI（顶栏返回/工具名/资金/按需选项条与右侧需求条、价格气泡与底部 ✕/✓）。 */
 export function createBuildModeUi(
   metrics: UiLayoutMetrics,
   callbacks: BuildModeCallbacks,
@@ -587,51 +746,32 @@ export function createBuildModeUi(
   const previewLayer = new Container();
   view.addChild(headerLayer, previewLayer);
 
-  let currentBubble: {
-    readonly view: Container;
-    readonly width: number;
-    readonly height: number;
-  } | null = null;
-  let headerState: HeaderBuildResult | null = null;
-  let lastHeaderKey = '';
-  let headerBottomY = 120;
+  const st: BuildModeUiState = {
+    currentBubble: null,
+    headerState: null,
+    lastHeaderKey: '',
+    headerBottomY: 120,
+  };
 
   return {
     view,
     update(params) {
-      const nextKey = buildHeaderStructureKey(params.snapshot, params.disconnected);
-      if (nextKey !== lastHeaderKey || !headerState) {
-        lastHeaderKey = nextKey;
-        headerState = rebuildHeaderLayer({
-          layer: headerLayer,
-          metrics,
-          snapshot: params.snapshot,
-          moneyFen: params.moneyFen,
-          disconnected: params.disconnected,
-          callbacks,
-        });
-        headerBottomY = headerState.bottomY;
-      } else {
-        headerState.moneyPill.update(params.moneyFen);
-        if (headerState.offlineBadge) {
-          headerState.offlineBadge.x = headerState.moneyX + headerState.moneyPill.getWidth() + 6;
-        }
-      }
+      syncBuildHeader(st, headerLayer, metrics, callbacks, params);
       for (const child of previewLayer.removeChildren()) child.destroy({ children: true });
-      currentBubble = null;
+      st.currentBubble = null;
 
       const model = formatPriceBubbleModel(params.snapshot);
       if (!model) return;
       const bubble = buildPriceBubbleView(model);
-      currentBubble = bubble;
+      st.currentBubble = bubble;
       const anchor = params.previewAnchor ?? { x: metrics.width / 2, y: metrics.height * 0.56 };
-      placePriceBubble(bubble, anchor, metrics, headerBottomY + 4);
+      placePriceBubble(bubble, anchor, metrics, st.headerBottomY + 4);
       previewLayer.addChild(bubble.view);
       mountPreviewConfirmActions(previewLayer, metrics, model.canConfirm, callbacks);
     },
     updatePreviewAnchor(anchor) {
-      if (!currentBubble || !anchor) return;
-      placePriceBubble(currentBubble, anchor, metrics, headerBottomY + 4);
+      if (!st.currentBubble || !anchor) return;
+      placePriceBubble(st.currentBubble, anchor, metrics, st.headerBottomY + 4);
     },
     destroy() {
       view.destroy({ children: true });
