@@ -110,7 +110,6 @@ export interface SyncControllerOptions {
   readonly cloudStorage?: SaveCloudStorage;
   readonly getSaveData?: () => CitySaveData;
   readonly getSummaryReport?: () => SyncSummaryReport;
-  readonly collectPeriodicInput?: () => LocalSyncInput | null;
   readonly now?: () => number;
   readonly jitterMs?: (baseDelayMs: number, attempt: number) => number;
   readonly scheduleTimeout?: (fn: () => void, ms: number) => unknown;
@@ -130,6 +129,10 @@ export interface SyncController {
   stop(): void;
   dispose(): void;
   enqueueLocalChanges(input: LocalSyncInput): readonly QueuedSyncBatch[];
+  recordLocalTaxAccrual(delta: {
+    readonly moneyDelta: number;
+    readonly taxByClass: TaxByClass;
+  }): void;
   syncNow(input?: LocalSyncInput): Promise<void>;
   onHide(): Promise<void>;
   onShow(): Promise<void>;
@@ -174,6 +177,13 @@ interface SyncControllerRuntime {
   running: boolean;
   disposed: boolean;
   rebuilding: boolean;
+  pendingLocalTaxMoney: number;
+  pendingLocalTaxByClass: {
+    residential: number;
+    commercial: number;
+    industrial: number;
+    agricultural: number;
+  };
 }
 
 function createMemoryBinaryFallback(): SaveBinaryStorage {
@@ -596,6 +606,7 @@ async function runBaselineRebuild(
 
     rt.smoother.setImmediate(baseMoney + sum);
     rt.creditsApplied = maxSeq;
+    clearPendingLocalTax(rt);
     rt.saveManager.saveLocal(downloaded.data);
     rt.options.onBaselineLoaded?.(downloaded.data);
     rt.queue.clear();
@@ -682,7 +693,76 @@ function initControllerRuntime(options: SyncControllerOptions): SyncControllerRu
     running: false,
     disposed: false,
     rebuilding: false,
+    pendingLocalTaxMoney: 0,
+    pendingLocalTaxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
   };
+}
+
+function hasPendingLocalTax(rt: SyncControllerRuntime): boolean {
+  const t = rt.pendingLocalTaxByClass;
+  return (
+    rt.pendingLocalTaxMoney !== 0 ||
+    t.residential !== 0 ||
+    t.commercial !== 0 ||
+    t.industrial !== 0 ||
+    t.agricultural !== 0
+  );
+}
+
+function clearPendingLocalTax(rt: SyncControllerRuntime): void {
+  rt.pendingLocalTaxMoney = 0;
+  rt.pendingLocalTaxByClass.residential = 0;
+  rt.pendingLocalTaxByClass.commercial = 0;
+  rt.pendingLocalTaxByClass.industrial = 0;
+  rt.pendingLocalTaxByClass.agricultural = 0;
+}
+
+function recordLocalTaxAccrualInRuntime(
+  rt: SyncControllerRuntime,
+  delta: { readonly moneyDelta: number; readonly taxByClass: TaxByClass },
+): void {
+  if (isControllerDisposed(rt)) return;
+  const t = delta.taxByClass;
+  if (
+    delta.moneyDelta === 0 &&
+    t.residential === 0 &&
+    t.commercial === 0 &&
+    t.industrial === 0 &&
+    t.agricultural === 0
+  ) {
+    return;
+  }
+  rt.pendingLocalTaxMoney += delta.moneyDelta;
+  rt.pendingLocalTaxByClass.residential += t.residential;
+  rt.pendingLocalTaxByClass.commercial += t.commercial;
+  rt.pendingLocalTaxByClass.industrial += t.industrial;
+  rt.pendingLocalTaxByClass.agricultural += t.agricultural;
+  if (delta.moneyDelta !== 0) {
+    rt.smoother.applyDelta(delta.moneyDelta, rt.now(), { smooth: false });
+  }
+  rt.saveManager.markDirty();
+  publishSnapshot(rt);
+}
+
+function flushPendingTaxIntoQueue(rt: SyncControllerRuntime, enqueueEmptyIfIdle: boolean): void {
+  if (hasPendingLocalTax(rt)) {
+    const taxPayload = {
+      moneyDelta: rt.pendingLocalTaxMoney,
+      taxReportedByClass: { ...rt.pendingLocalTaxByClass },
+    };
+    if (rt.queue.attachTaxToHeadBatch(taxPayload)) {
+      clearPendingLocalTax(rt);
+      return;
+    }
+    if (rt.queue.getPendingBatches().length === 0) {
+      rt.queue.enqueue(buildDraftFromInput(rt, taxPayload));
+      clearPendingLocalTax(rt);
+    }
+    return;
+  }
+  if (enqueueEmptyIfIdle && rt.queue.getPendingBatches().length === 0) {
+    rt.queue.enqueue(buildDraftFromInput(rt, {}));
+  }
 }
 
 function applySessionUpdate(
@@ -700,7 +780,8 @@ function applySessionUpdate(
     rt.maintenanceUntil = undefined;
   }
   publishSnapshot(rt);
-  if (sessionId !== null && rt.queue.getPendingBatches().length > 0) {
+  if (sessionId !== null && (rt.queue.getPendingBatches().length > 0 || hasPendingLocalTax(rt))) {
+    flushPendingTaxIntoQueue(rt, false);
     void rt.queue.resetBackoffAndFlush();
   }
 }
@@ -745,6 +826,7 @@ async function runResumeOnlineSession(
     );
   }
   if (!isControllerDisposed(rt) && !params.maintenance?.active) {
+    flushPendingTaxIntoQueue(rt, false);
     await rt.queue.resetBackoffAndFlush();
   }
 }
@@ -821,6 +903,7 @@ function attachQueueAndCycles(rt: SyncControllerRuntime): {
       rt.sessionId !== null &&
       rt.connectionStatus === 'online'
     ) {
+      flushPendingTaxIntoQueue(rt, false);
       void rt.queue.flush();
     }
     return parts;
@@ -830,11 +913,8 @@ function attachQueueAndCycles(rt: SyncControllerRuntime): {
     if (isControllerDisposed(rt)) return;
     if (input) {
       enqueueLocalChanges(input);
-    } else if (rt.queue.getPendingBatches().length === 0) {
-      const collected = rt.options.collectPeriodicInput?.();
-      if (collected) enqueueLocalChanges(collected);
-      else rt.queue.enqueue(buildDraftFromInput(rt, {}));
     }
+    flushPendingTaxIntoQueue(rt, !input);
     await rt.queue.flush();
   };
 
@@ -882,6 +962,12 @@ function createUpdatePromptActions(rt: SyncControllerRuntime) {
   };
 }
 
+function flushQueueOnResume(rt: SyncControllerRuntime): Promise<void> {
+  if (rt.disposed) return Promise.resolve();
+  if (rt.sessionId !== null) flushPendingTaxIntoQueue(rt, false);
+  return rt.queue.resetBackoffAndFlush();
+}
+
 /** 创建城市同步主控器（周期/退后台同步、离线队列、入账与资金平滑、重建基线与状态快照）。 */
 export function createSyncController(options: SyncControllerOptions): SyncController {
   const rt = initControllerRuntime(options);
@@ -911,10 +997,13 @@ export function createSyncController(options: SyncControllerOptions): SyncContro
       rt.queue.dispose();
     },
     enqueueLocalChanges,
+    recordLocalTaxAccrual: (delta) => {
+      recordLocalTaxAccrualInRuntime(rt, delta);
+    },
     syncNow,
     onHide: () => runOnHide(rt, syncNow),
-    onShow: () => (rt.disposed ? Promise.resolve() : rt.queue.resetBackoffAndFlush()),
-    onNetworkOnline: () => (rt.disposed ? Promise.resolve() : rt.queue.resetBackoffAndFlush()),
+    onShow: () => flushQueueOnResume(rt),
+    onNetworkOnline: () => flushQueueOnResume(rt),
     tick(nowMs) {
       const before = rt.smoother.getDisplayMoney();
       const next = rt.smoother.tick(nowMs);

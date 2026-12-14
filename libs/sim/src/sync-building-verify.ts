@@ -7,12 +7,12 @@
  */
 
 import type { SyncBuilding, ZonePatch, ZoneType } from '@city-link/protocol';
-import { getBuildingCategorySpec, getCategoryMaxStars } from './building-catalog';
+import { getBuildingCategorySpec, getCategoryMaxStars, isOfficeCategory } from './building-catalog';
 import type { BuildingCategorySpec } from './building-catalog';
 import { encodeZoneType } from './codec-sections';
 import { BPS_SCALE } from './config/balance-v1';
-import type { BalanceConfig } from './config/types';
-import { ceilDiv } from './fixed-math';
+import type { BalanceConfig, DensityLotSizesConfig, LotDimensionRange } from './config/types';
+import { ceilDiv, mulDivCeil } from './fixed-math';
 import {
   computeBuildingTotalJobCapacity,
   computeResidentialCapacity,
@@ -61,6 +61,8 @@ export interface BuildingVerifyContext {
   readonly hasAgriTechPark: boolean;
   /** 传入时校验占地地形；缺省时跳过所有地形判定。 */
   readonly terrain: SimTerrainView | undefined;
+  /** 服务端权威时间（毫秒），传入时校验并按剩余时间夹紧 `vacating` 搬空楼宇。 */
+  readonly serverNow?: number;
   readonly config: BalanceConfig;
 }
 
@@ -161,22 +163,106 @@ export function countBrushZoneForestTiles(
   return count;
 }
 
-/** 统计本批由空地新划为四类刷子分区、且仍有未清森林的格数（这些格需预付清森林费）。 */
+/** 统计本批由非刷子分区（空地/公园/垃圾用地等）新划为四类刷子分区、且仍有未清森林的格数。 */
 export function countNewlyZonedForestTiles(
-  prevPatches: readonly ZonePatch[],
+  prevZoneGrid: Uint8Array,
   nextZoneGrid: Uint8Array,
   terrain: SimTerrainView,
   clearedForestSet: ReadonlySet<number>,
 ): number {
-  const prevZoneGrid = new Uint8Array(MAP_TILE_COUNT);
-  for (const patch of prevPatches) {
-    prevZoneGrid.fill(encodeZoneType(patch.zone), patch.start, patch.start + patch.count);
-  }
   return countBrushZoneForestTiles(
     nextZoneGrid,
     terrain,
-    (tile) => clearedForestSet.has(tile) || (prevZoneGrid[tile] ?? 0) !== 0,
+    (tile) => clearedForestSet.has(tile) || BRUSH_ZONE_CODES.has(prevZoneGrid[tile] ?? 0),
   );
+}
+
+/** 校验建筑类型与密度是否已达到当前城市等级解锁门槛（农业强制低密度且需 Lv2+）。 */
+export function isBuildingTypeDensityUnlocked(
+  raw: Pick<SyncBuilding, 'type' | 'density'>,
+  cityLevel: number,
+): boolean {
+  if (raw.type === 'agricultural' && raw.density !== 'low') return false;
+  return cityLevel >= getZoneBrushUnlockLevel(raw.type, raw.density);
+}
+
+function getUnlockedMaxLotDims(
+  table: DensityLotSizesConfig,
+  cityLevel: number,
+): { maxW: number; maxD: number } {
+  let maxW = table.low.width.max;
+  let maxD = table.low.depth.max;
+  if (cityLevel >= 3) {
+    maxW = Math.max(maxW, table.medium.width.max);
+    maxD = Math.max(maxD, table.medium.depth.max);
+  }
+  if (cityLevel >= 6) {
+    maxW = Math.max(maxW, table.high.width.max);
+    maxD = Math.max(maxD, table.high.depth.max);
+  }
+  return { maxW, maxD };
+}
+
+function getLotDimsForBuilding(
+  raw: Pick<SyncBuilding, 'type' | 'category'>,
+  cityLevel: number,
+  config: BalanceConfig,
+): { maxW: number; maxD: number } {
+  const lots = config.growth.lotSizes;
+  if (raw.type === 'agricultural') {
+    const agr: LotDimensionRange = lots.agriculture;
+    return { maxW: agr.width.max, maxD: agr.depth.max };
+  }
+  if (raw.type === 'residential') return getUnlockedMaxLotDims(lots.residential, cityLevel);
+  if (raw.type === 'industrial') return getUnlockedMaxLotDims(lots.industrial, cityLevel);
+  const comTable = isOfficeCategory(raw.category) ? lots.office : lots.mall;
+  return getUnlockedMaxLotDims(comTable, cityLevel);
+}
+
+/** 校验建筑占地宽高是否落在当前城市等级已解锁最高密度档的 `lotSizes` 上限内（兼容斜路宽高对调）。 */
+export function isBuildingLotSizeAllowed(
+  raw: Pick<SyncBuilding, 'type' | 'category' | 'width' | 'depth'>,
+  cityLevel: number,
+  config: BalanceConfig,
+): boolean {
+  if (raw.width < 1 || raw.depth < 1) return false;
+  const { maxW, maxD } = getLotDimsForBuilding(raw, cityLevel, config);
+  return (raw.width <= maxW && raw.depth <= maxD) || (raw.width <= maxD && raw.depth <= maxW);
+}
+
+/**
+ * 校验并夹紧 `vacating` 搬空中建筑：到期（`serverNow >= statusSince + 120s`）返回 `undefined` 移除；
+ * 未到期按剩余时间比例 `mulDivCeil(maxCap, remainingMs, vacateDurationMs)` 夹紧人口与岗位上限。
+ */
+export function clampVacatingBuildingCapacity(
+  b: SyncBuilding,
+  serverNow: number,
+  config: BalanceConfig,
+  clips: BuildingClipSink,
+): SyncBuilding | undefined {
+  if (b.status !== 'vacating') return b;
+  const vacateDurationMs = config.time.constructionSec.expropriateOrDisconnectVacate * 1_000;
+  const deadline = b.statusSince + vacateDurationMs;
+  if (serverNow >= deadline) return undefined;
+  const remainingMs = Math.min(vacateDurationMs, Math.max(0, deadline - serverNow));
+  if (b.type === 'residential') {
+    const maxResidents = mulDivCeil(
+      computeResidentialCapacity(b, config),
+      remainingMs,
+      vacateDurationMs,
+    );
+    if (sumTuple4(b.residentsByEdu) <= maxResidents) return b;
+    clips.add('BUILDING_RESIDENTS_CAPPED');
+    return { ...b, residentsByEdu: clampTuple4FromTop(b.residentsByEdu, maxResidents) };
+  }
+  const maxJobs = mulDivCeil(
+    computeBuildingTotalJobCapacity(b.type, b.width * b.depth, b.density, config),
+    remainingMs,
+    vacateDurationMs,
+  );
+  if (sumTuple4(b.jobsByStars) <= maxJobs) return b;
+  clips.add('BUILDING_JOBS_CAPPED');
+  return { ...b, jobsByStars: clampTuple4FromTop(b.jobsByStars, maxJobs) };
 }
 
 type Footprint = Pick<SyncBuilding, 'anchorX' | 'anchorY' | 'width' | 'depth'>;
@@ -304,18 +390,27 @@ function sanitizeWorkBuilding(
 }
 
 /**
- * 核验一栋上报楼：类别属于所在大类的目录、占地地形合法（传入地形时）、
- * 星级不超类别与城市等级上限、住宅人数与岗位总数及星级分布不超单栋上限。
- * 类别非法或地形不合法时拒绝（返回 `undefined`），其余超限按上限截断。
+ * 核验一栋上报楼：类型与密度已达城市等级解锁门槛、类别属于所在大类的目录、占地尺寸不超过配置表上限、
+ * 占地地形合法（传入地形时）、星级不超类别与城市等级上限、住宅人数与岗位总数及星级分布不超单栋上限，
+ * 且对 `vacating` 搬空楼执行 120 秒超时与剩余时间比例衰减夹紧。
  */
 export function verifyBuildingUpsert(
   raw: SyncBuilding,
   ctx: BuildingVerifyContext,
   clips: BuildingClipSink,
 ): SyncBuilding | undefined {
+  const cityLevel = ctx.levelIdx + 1;
+  if (!isBuildingTypeDensityUnlocked(raw, cityLevel)) {
+    clips.add('ZONE_LEVEL_LOCKED');
+    return undefined;
+  }
   const spec = getBuildingCategorySpec(raw.category);
   if (spec?.buildingType !== raw.type) {
     clips.add('BUILDING_CATEGORY_INVALID');
+    return undefined;
+  }
+  if (!isBuildingLotSizeAllowed(raw, cityLevel, ctx.config)) {
+    clips.add('BUILDING_FOOTPRINT_INVALID');
     return undefined;
   }
   if (ctx.terrain && !isFootprintTerrainValid(raw, spec, ctx.terrain)) {
@@ -323,9 +418,14 @@ export function verifyBuildingUpsert(
     return undefined;
   }
   const stars = capBuildingStars(raw, spec, ctx, clips);
-  return raw.type === 'residential'
-    ? sanitizeResidential(raw, stars, ctx, clips)
-    : sanitizeWorkBuilding(raw, stars, ctx, clips);
+  const sanitized =
+    raw.type === 'residential'
+      ? sanitizeResidential(raw, stars, ctx, clips)
+      : sanitizeWorkBuilding(raw, stars, ctx, clips);
+  if (ctx.serverNow !== undefined && sanitized.status === 'vacating') {
+    return clampVacatingBuildingCapacity(sanitized, ctx.serverNow, ctx.config, clips);
+  }
+  return sanitized;
 }
 
 /** 记录楼宇占地内尚未清除的原生森林格（长楼时随楼清树，按已预付清林费抵扣）。 */

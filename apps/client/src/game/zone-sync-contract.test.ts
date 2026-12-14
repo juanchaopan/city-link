@@ -343,22 +343,24 @@ function sumTax(tax: TaxByClass): number {
 function createContractRig(params: {
   cityId: string;
   startNowMs: number;
+  level?: number;
   forestTiles?: readonly number[];
   frameBudgetMs?: number;
 }) {
   const terrain = makeContractTerrain(params.forestTiles ?? []);
   const startMoney = 3_500_000;
+  const level = params.level ?? 3;
   let nowMs = params.startNowMs;
   const server = createMockVerifyServer({
     terrain,
     initialMoney: startMoney,
-    level: 3,
+    level,
     initialServerNow: nowMs,
   });
   const session = createCitySimSession({
     terrain,
     money: startMoney,
-    level: 3,
+    level,
     clockOriginMs: 0,
     ...(params.frameBudgetMs !== undefined ? { frameBudgetMs: params.frameBudgetMs } : {}),
     config: CONTRACT_CONFIG,
@@ -459,21 +461,18 @@ async function stepAndSyncOneHour(
 
   rig.advanceTo(hour * 60_000);
   const hourStep = rig.session.stepFrame(rig.getNow());
-  const hourlyTax = rig.session.consumePendingHourlyTax() ?? hourStep.hourlyTaxDelta;
-  if (hourStep.syncChanges || hourlyTax) {
-    rig.syncController.enqueueLocalChanges({
-      ...(hourlyTax
-        ? { moneyDelta: hourlyTax.moneyDelta, taxReportedByClass: hourlyTax.taxByClass }
-        : {}),
-      ...(hourStep.syncChanges ? { changes: hourStep.syncChanges } : {}),
-    });
+  if (hourStep.hourlyTaxDelta) {
+    rig.syncController.recordLocalTaxAccrual(hourStep.hourlyTaxDelta);
+  }
+  if (hourStep.syncChanges) {
+    rig.syncController.enqueueLocalChanges({ changes: hourStep.syncChanges });
   }
 
   expect(rig.syncController.getStatus().money).toBe(rig.session.getState().money);
   await rig.syncController.syncNow();
   rig.session.setMoney(rig.syncController.getStatus().money);
   expect(rig.session.getState().money).toBe(rig.server.getCityMeta().money);
-  return hourlyTax ? sumTax(hourlyTax.taxByClass) : 0;
+  return hourStep.hourlyTaxDelta ? sumTax(hourStep.hourlyTaxDelta.taxByClass) : 0;
 }
 
 describe('客户端 → 服务端端到端同步契约（CitySimSession + BuildController + SyncController + verifySyncBatch）', () => {
@@ -634,6 +633,191 @@ describe('客户端 → 服务端端到端同步契约（CitySimSession + BuildC
     expect(
       rig.server.requests[rig.server.requests.length - 1]?.summaryReport.exportSupply,
     ).toBeDefined();
+
+    rig.syncController.dispose();
+  });
+
+  it('场景 5（缺陷 6）：120 秒同步周期内先修路再跨 2 个整点计税，首批合并双小时税享完整 120s 窗口且 adjustDelta === 0', async () => {
+    const rig = createContractRig({
+      cityId: 'city-contract-5',
+      startNowMs: 0,
+      frameBudgetMs: 1_000,
+    });
+
+    // 先建立住宅区、商业区与在岗居民并完成一次基线同步（lastSyncAt = 0）
+    applyZoneRect(rig, 'zone_residential', { x0: 20, y0: 21, x1: 23, y1: 22 });
+    applyZoneRect(rig, 'zone_commercial', { x0: 24, y0: 21, x1: 25, y1: 22 });
+    installActiveResidentialBuilding(rig, 510, 20, 21);
+    const shop = {
+      id: 511,
+      type: 'commercial' as const,
+      anchorX: 24,
+      anchorY: 21,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'retail',
+      variant: 0,
+      styleSeed: 9,
+      growthCount: 1,
+      density: 'low' as const,
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0] as [number, number, number, number],
+      jobsByStars: [12, 0, 0, 0] as [number, number, number, number],
+      status: 'active' as const,
+      statusSince: 0,
+    };
+    const st = rig.session.getState();
+    st.buildings.set(shop.id, { ...shop, jobsByStars: [...shop.jobsByStars] });
+    for (let dy = 0; dy < 2; dy += 1) {
+      for (let dx = 0; dx < 2; dx += 1) {
+        st.buildingGrid[tileIndexOf(24 + dx, 21 + dy, SIM_MAP_SIZE)] = shop.id;
+      }
+    }
+    st.jobAssignments.push({
+      residentialId: 510,
+      employerId: 511,
+      edu: 0,
+      count: 12,
+      transitRatioBps: 0,
+      commuteMinutes: 5,
+    });
+    st.jobAssignmentsVersion += 1;
+    rig.session.notifyStateMutated(undefined, rig.getNow());
+    rig.syncController.enqueueLocalChanges({ changes: { buildingsUpsert: [shop] } });
+    await rig.syncController.syncNow();
+    expect(rig.server.results.every((r) => r.adjustDelta === 0)).toBe(true);
+    const baselineSyncCount = rig.server.requests.length;
+
+    // T=30s：玩家修一条新道路（入队第 1 批，尚未到 120 秒周期不发出）
+    rig.advanceTo(30_000);
+    rig.buildController.selectTool('two_lane');
+    rig.buildController.beginStroke(30, 20);
+    rig.buildController.updateStroke(30, 16);
+    rig.buildController.endStroke();
+    expect(rig.buildController.confirmPreview(rig.getNow()).ok).toBe(true);
+    expect(rig.syncController.getStatus().pendingBatchCount).toBe(1);
+
+    const stepAndAccrueHour = (targetMs: number): number => {
+      rig.advanceTo(targetMs);
+      const step = rig.session.stepFrame(rig.getNow());
+      expect(step.hourlyTaxDelta).not.toBeNull();
+      if (step.hourlyTaxDelta) rig.syncController.recordLocalTaxAccrual(step.hourlyTaxDelta);
+      if (step.syncChanges) rig.syncController.enqueueLocalChanges({ changes: step.syncChanges });
+      const tax = step.hourlyTaxDelta ? sumTax(step.hourlyTaxDelta.taxByClass) : 0;
+      expect(tax).toBeGreaterThan(0);
+      expect(rig.syncController.getStatus().money).toBe(rig.session.getState().money);
+      return tax;
+    };
+
+    // T=60s 与 T=120s 两次整点税触发 -> recordLocalTaxAccrual 立即计入逻辑资金，不拆独立队列批次
+    const h1Tax = stepAndAccrueHour(60_000);
+    const h2Tax = stepAndAccrueHour(120_000);
+
+    // T=120s：120 秒周期同步触发 -> 首批（修路批次）合并携带 h1Tax + h2Tax，享完整 2000 毫小时窗口！
+    await rig.syncController.syncNow();
+    const sentAfterBaseline = rig.server.requests.slice(baselineSyncCount);
+    const resultsAfterBaseline = rig.server.results.slice(baselineSyncCount);
+    const firstReq = sentAfterBaseline[0];
+    expect(firstReq).toBeDefined();
+    if (!firstReq) return;
+    expect(sumTax(firstReq.taxReportedByClass)).toBe(h1Tax + h2Tax);
+    for (const res of resultsAfterBaseline) {
+      expect(res.audit.reasons).toEqual([]);
+      expect(res.adjustDelta).toBe(0);
+    }
+    expect(rig.server.getCityMeta().money).toBe(rig.session.getState().money);
+    expect(rig.syncController.getStatus().money).toBe(rig.session.getState().money);
+
+    rig.syncController.dispose();
+  });
+
+  it('场景 6（缺陷 1d + 8）：0 元降密 10 秒撤销零罚款；划区撤销期内长出新楼在两端同步清除无孤儿楼', async () => {
+    const rig = createContractRig({
+      cityId: 'city-contract-6',
+      startNowMs: 10_000,
+      level: 6,
+      frameBudgetMs: 1_000,
+    });
+    const brushDensity = (density: 'high' | 'low') => {
+      rig.buildController.selectTool('zone_residential');
+      expect(rig.buildController.setZoneDensityCap(density).ok).toBe(true);
+      rig.buildController.beginStroke(22, 21);
+      rig.buildController.updateStroke(23, 22);
+      rig.buildController.endStroke();
+      expect(rig.buildController.confirmPreview(rig.getNow()).ok).toBe(true);
+    };
+
+    // 1. 先划高密住宅并同步
+    brushDensity('high');
+    await rig.syncController.syncNow();
+    expect(rig.server.results[0]?.adjustDelta).toBe(0);
+
+    // 2. 0 元降密到 low 并同步 -> 5 秒后撤销回 high -> 服务端零罚款、零审计原因
+    rig.advanceTo(25_000);
+    brushDensity('low');
+    await rig.syncController.syncNow();
+    expect(rig.server.results[1]?.audit.reasons).toEqual([]);
+    expect(rig.server.results[1]?.adjustDelta).toBe(0);
+
+    rig.advanceTo(30_000);
+    expect(rig.buildController.undoLast(rig.getNow()).ok).toBe(true);
+    await rig.syncController.syncNow();
+    expect(rig.server.results[2]?.audit.reasons).toEqual([]);
+    expect(rig.server.results[2]?.adjustDelta).toBe(0);
+
+    // 3. 在空地 (26..27, 21..22) 划商业区并同步 -> 撤销期内跨整点长出新楼 -> 10 秒内撤销 -> 两端均无孤儿楼
+    rig.advanceTo(55_000);
+    applyZoneRect(rig, 'zone_commercial', { x0: 26, y0: 21, x1: 27, y1: 22 });
+    const moneyBeforeCom = rig.session.getState().money;
+    await rig.syncController.syncNow();
+    expect(rig.server.results[3]?.adjustDelta).toBe(0);
+
+    // T=60_000 跨整点：在 (26..27, 21..22) 模拟长出新 constructing 商业楼并同步
+    rig.advanceTo(60_000);
+    const grownCom = {
+      id: 950,
+      type: 'commercial' as const,
+      anchorX: 26,
+      anchorY: 21,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'retail',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low' as const,
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0] as [number, number, number, number],
+      jobsByStars: [0, 0, 0, 0] as [number, number, number, number],
+      status: 'constructing' as const,
+      statusSince: 60_000,
+    };
+    const st = rig.session.getState();
+    st.buildings.set(grownCom.id, { ...grownCom });
+    for (const tile of [
+      tileIndexOf(26, 21, SIM_MAP_SIZE),
+      tileIndexOf(27, 21, SIM_MAP_SIZE),
+      tileIndexOf(26, 22, SIM_MAP_SIZE),
+      tileIndexOf(27, 22, SIM_MAP_SIZE),
+    ]) {
+      st.buildingGrid[tile] = grownCom.id;
+    }
+    rig.syncController.enqueueLocalChanges({ changes: { buildingsUpsert: [grownCom] } });
+    await rig.syncController.syncNow();
+    expect(rig.server.getVerifiedState().buildings.some((b) => b.id === 950)).toBe(true);
+
+    // T=62_000（仍在 55_000+10_000 撤销窗口内）：撤销商业区 -> 客户端与服务端同时移除 950，零孤儿楼
+    rig.advanceTo(62_000);
+    expect(rig.buildController.undoLast(rig.getNow()).ok).toBe(true);
+    await rig.syncController.syncNow();
+    const lastRes = rig.server.results[rig.server.results.length - 1];
+    expect(lastRes?.audit.reasons).toEqual([]);
+    expect(lastRes?.adjustDelta).toBe(0);
+    expect(st.buildings.has(950)).toBe(false);
+    expect(rig.server.getVerifiedState().buildings.some((b) => b.id === 950)).toBe(false);
+    expect(rig.session.getState().money).toBeGreaterThan(moneyBeforeCom);
 
     rig.syncController.dispose();
   });

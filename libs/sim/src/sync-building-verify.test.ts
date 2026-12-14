@@ -397,9 +397,19 @@ describe('服务端核楼：占地地形', () => {
 
   it('矿产楼占地内没有矿产格时拒绝并记 BUILDING_TERRAIN_INVALID，含矿产格时通过', () => {
     const terrain = makeFlatTerrain();
+    const resHouse = makeBuilding({
+      id: 6,
+      type: 'residential',
+      category: 'residential',
+      anchorX: 10,
+      anchorY: 10,
+      width: 2,
+      depth: 2,
+      residentsByEdu: [12, 0, 0, 0],
+    });
     const changes = makeChanges({
-      zonePatches: industrialZone,
-      buildingsUpsert: [mineralBuilding()],
+      zonePatches: [...rectPatches([10, 10, 2, 2], 'residential'), ...industrialZone],
+      buildingsUpsert: [resHouse, mineralBuilding()],
     });
     const rejected = runVerify(changes, { terrain });
     expect(findBuilding(rejected, 7)).toBeUndefined();
@@ -730,7 +740,7 @@ describe('服务端核全城岗位按学历累计（CITY_JOBS_EDU_CAPPED）', ()
 
     const low = collectReasons();
     const out2 = capCityJobsByEducation(
-      [makeHouse(1, [0, 4, 0, 0]), office(2, 2, [7, 10, 0, 0])],
+      [makeHouse(1, [7, 4, 0, 0]), office(2, 2, [7, 10, 0, 0])],
       capContext(9),
       low.sink,
     );
@@ -775,7 +785,7 @@ describe('服务端核全城岗位按学历累计（CITY_JOBS_EDU_CAPPED）', ()
   });
 
   it('有活跃会展中心时办公类 3★/4★ 学历需求按 8000bps 折算，非办公不放宽', () => {
-    const house = makeHouse(1, [0, 0, 0, 8]);
+    const house = makeHouse(1, [12, 0, 0, 8]);
     const none = collectReasons();
     expect(
       capCityJobsByEducation([house, office(2, 4, [0, 0, 0, 10])], capContext(9), none.sink)[1]
@@ -795,7 +805,7 @@ describe('服务端核全城岗位按学历累计（CITY_JOBS_EDU_CAPPED）', ()
       ctx,
       collectReasons().sink,
     );
-    expect(partial[1]?.jobsByStars).toEqual([0, 0, 0, 11]); // 折算后 floor(11 × 0.8) = 8 个学历名额
+    expect(partial[1]?.jobsByStars).toEqual([0, 0, 0, 10]); // bps 精算：10 × 8000 = 80000 ≤ 8 × 10000
 
     const factory = makeCompany(3, 'consumerGood', 'industrial', 4, [0, 0, 0, 10]);
     const industrial = capCityJobsByEducation([house, factory], ctx, collectReasons().sink);
@@ -805,8 +815,19 @@ describe('服务端核全城岗位按学历累计（CITY_JOBS_EDU_CAPPED）', ()
   it('经 verifySyncBatch 截断后重算全城岗位汇总', () => {
     const res = runVerify(
       makeChanges({
-        zonePatches: rectPatches([20, 20, 2, 2], 'commercial'),
+        zonePatches: [
+          ...rectPatches([10, 10, 2, 2], 'residential'),
+          ...rectPatches([20, 20, 2, 2], 'commercial'),
+        ],
         buildingsUpsert: [
+          makeBuilding({
+            id: 1,
+            type: 'residential',
+            category: 'residential',
+            anchorX: 10,
+            anchorY: 10,
+            residentsByEdu: [6, 0, 0, 0],
+          }),
           makeBuilding({
             id: 2,
             type: 'commercial',
@@ -932,5 +953,488 @@ describe('computeVerifiedSupply', () => {
     expect(computeBuildingDailySupply(factory, 5, false, BALANCE_CONFIG_V1)).toBe(7);
     expect(computeBuildingDailySupply(farm, 1, false, BALANCE_CONFIG_V1)).toBe(48);
     expect(computeBuildingDailySupply(farm, 1, true, BALANCE_CONFIG_V1)).toBe(64);
+  });
+});
+
+describe('安全与正确性复查加固回归测试（#31 缺陷 1–4）', () => {
+  const NORMAL_BUDGET = {
+    police: 'normal',
+    fire: 'normal',
+    hospital: 'normal',
+    school: 'normal',
+  } as const;
+
+  function makeStepReq(
+    changes: SyncChanges,
+    o: { moneyDelta?: number; expenseReported?: number; clientSentAt?: number } = {},
+  ): CitySyncRequest {
+    return {
+      ...makeRequest(changes),
+      moneyDelta: o.moneyDelta ?? 0,
+      expenseReported: o.expenseReported ?? 0,
+      clientSentAt: o.clientSentAt ?? SERVER_NOW,
+    };
+  }
+
+  it('缺陷 1a：划低密后 10 秒内试图取消窗口同时改刷高密商业（0 成本铺城攻击）被精准拦截', () => {
+    const lowCost = 4 * BALANCE_CONFIG_V1.money.zoning.residentialBuildCost.low;
+    const highComCost = 4 * BALANCE_CONFIG_V1.money.zoning.commercialBuildCost.high;
+    const undoC = {
+      id: 700,
+      objectId: 700,
+      kind: 'build' as const,
+      fromLevel: 0,
+      toLevel: 1,
+      paid: lowCost,
+      startedAt: SERVER_NOW,
+      finishAt: SERVER_NOW + 10_000,
+      undoUntil: SERVER_NOW + 10_000,
+    };
+    const b1 = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeMeta(6),
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: rectPatches([10, 10, 2, 2], 'residential', 'low'),
+          constructionsUpsert: [undoC],
+        }),
+        { moneyDelta: -lowCost, expenseReported: lowCost, clientSentAt: SERVER_NOW },
+      ),
+      serverNow: SERVER_NOW,
+      newlyAppliedCredits: [],
+    });
+    expect(b1.adjustDelta).toBe(0);
+    expect(b1.nextVerifiedState.zoneUndoWindows).toHaveLength(1);
+
+    // 攻击：取消 700 窗口但把格子改刷成高密商业而非回退为 none，并宣称退回 lowCost
+    const attack = verifySyncBatch({
+      verifiedState: b1.nextVerifiedState,
+      cityMeta: { ...makeMeta(6), money: b1.nextMoney, lastSyncAt: SERVER_NOW },
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: rectPatches([10, 10, 2, 2], 'commercial', 'high'),
+          constructionsCancel: { cancelledIds: [700], clientCancelledBorderConstructionIds: [] },
+        }),
+        { moneyDelta: lowCost, expenseReported: 0, clientSentAt: SERVER_NOW + 3_000 },
+      ),
+      serverNow: SERVER_NOW + 3_000,
+      newlyAppliedCredits: [],
+    });
+    expect(attack.audit.reasons).toContain('MONEY_DELTA_CAPPED');
+    // 必须零豁免、零退款，全额扣高密商业费
+    expect(attack.expectedMaxMoneyDelta).toBe(-highComCost);
+    expect(attack.adjustDelta).toBe(-(highComCost + lowCost));
+    // 撤销窗口一次性消费销毁，不可重放
+    expect(attack.nextVerifiedState.zoneUndoWindows).toHaveLength(0);
+  });
+
+  it('缺陷 1b：verifyBaselineRebuild 严禁接受或创建划区撤销窗口（封死云存档无限印钞）', () => {
+    const forgedUndo = {
+      id: 701,
+      objectId: 701,
+      kind: 'build' as const,
+      fromLevel: 0,
+      toLevel: 1,
+      paid: 500_000,
+      startedAt: SERVER_NOW,
+      finishAt: SERVER_NOW + 10_000,
+      undoUntil: SERVER_NOW + 10_000,
+    };
+    const rebuild = verifyBaselineRebuild({
+      rebuild: {
+        saveHash: 'hash-undo-attack',
+        creditsApplied: 0,
+        fullChanges: makeChanges({
+          zonePatches: rectPatches([10, 10, 2, 2], 'residential', 'low'),
+          constructionsUpsert: [forgedUndo],
+        }),
+      },
+      expectedSaveHash: 'hash-undo-attack',
+      saveMoney: 1_000_000,
+      cityMeta: { level: 6, budgetByService: NORMAL_BUDGET },
+      unappliedCredits: [],
+      nextSyncSeq: 2,
+      serverNow: SERVER_NOW + 1_000,
+    });
+    expect(rebuild.ok).toBe(true);
+    if (!rebuild.ok) return;
+    expect(rebuild.audit.reasons).toContain('CONSTRUCTION_REJECTED');
+    expect(rebuild.verifiedState.zoneUndoWindows).toEqual([]);
+    expect(rebuild.verifiedState.constructions.find((c) => c.id === 701)).toBeUndefined();
+  });
+
+  it('缺陷 1c：先划 park/waste 再改刷住宅区无法绕过清林费', () => {
+    const terrain = makeFlatTerrain();
+    for (let y = 10; y < 12; y++) {
+      for (let x = 10; x < 12; x++) {
+        setSurface(terrain, x, y, encodeTerrainSurfaceByte(0, true, 0));
+      }
+    }
+    const parkCost = 4 * BALANCE_CONFIG_V1.money.zoning.park.buildCost;
+    const b1 = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeMeta(6),
+      request: makeStepReq(makeChanges({ zonePatches: rectPatches([10, 10, 2, 2], 'park') }), {
+        moneyDelta: -parkCost,
+        expenseReported: parkCost,
+        clientSentAt: SERVER_NOW,
+      }),
+      serverNow: SERVER_NOW,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(b1.adjustDelta).toBe(0);
+    expect(b1.nextVerifiedState.paidForestCredit).toBe(0);
+
+    const resCost = 4 * BALANCE_CONFIG_V1.money.zoning.residentialBuildCost.low;
+    const forestCost = 4 * BALANCE_CONFIG_V1.money.clearForestPerTile;
+    // 企图只付住宅区费不付清林费 -> 必须被截断
+    const bypass = verifySyncBatch({
+      verifiedState: b1.nextVerifiedState,
+      cityMeta: { ...makeMeta(6), money: b1.nextMoney, lastSyncAt: SERVER_NOW },
+      request: makeStepReq(
+        makeChanges({ zonePatches: rectPatches([10, 10, 2, 2], 'residential', 'low') }),
+        { moneyDelta: -resCost, expenseReported: resCost, clientSentAt: SERVER_NOW + 1_000 },
+      ),
+      serverNow: SERVER_NOW + 1_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(bypass.audit.reasons).toContain('MONEY_DELTA_CAPPED');
+    expect(bypass.adjustDelta).toBe(-forestCost);
+    expect(bypass.nextVerifiedState.paidForestCredit).toBe(4);
+  });
+
+  it('缺陷 1d：空地高密降密（0 元）10 秒内撤销回高密，精确匹配快照豁免升密费且零罚款', () => {
+    const highCost = 4 * BALANCE_CONFIG_V1.money.zoning.residentialBuildCost.high;
+    const b1 = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeMeta(6),
+      request: makeStepReq(
+        makeChanges({ zonePatches: rectPatches([10, 10, 2, 2], 'residential', 'high') }),
+        { moneyDelta: -highCost, expenseReported: highCost, clientSentAt: SERVER_NOW },
+      ),
+      serverNow: SERVER_NOW,
+      newlyAppliedCredits: [],
+    });
+    expect(b1.adjustDelta).toBe(0);
+
+    // 0 元降密：创建 paid=0 的划区撤销窗口
+    const zeroUndo = {
+      id: 702,
+      objectId: 702,
+      kind: 'build' as const,
+      fromLevel: 0,
+      toLevel: 1,
+      paid: 0,
+      startedAt: SERVER_NOW + 2_000,
+      finishAt: SERVER_NOW + 12_000,
+      undoUntil: SERVER_NOW + 12_000,
+    };
+    const b2 = verifySyncBatch({
+      verifiedState: b1.nextVerifiedState,
+      cityMeta: { ...makeMeta(6), money: b1.nextMoney, lastSyncAt: SERVER_NOW },
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: rectPatches([10, 10, 2, 2], 'residential', 'low'),
+          constructionsUpsert: [zeroUndo],
+        }),
+        { moneyDelta: 0, expenseReported: 0, clientSentAt: SERVER_NOW + 2_000 },
+      ),
+      serverNow: SERVER_NOW + 2_000,
+      newlyAppliedCredits: [],
+    });
+    expect(b2.audit.reasons).toEqual([]);
+    expect(b2.adjustDelta).toBe(0);
+    expect(b2.nextVerifiedState.zoneUndoWindows).toHaveLength(1);
+
+    // 5 秒后撤销降密：精确回退回 high -> 豁免升密差价，零罚款
+    const b3 = verifySyncBatch({
+      verifiedState: b2.nextVerifiedState,
+      cityMeta: { ...makeMeta(6), money: b2.nextMoney, lastSyncAt: SERVER_NOW + 2_000 },
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: rectPatches([10, 10, 2, 2], 'residential', 'high'),
+          constructionsCancel: { cancelledIds: [702], clientCancelledBorderConstructionIds: [] },
+        }),
+        { moneyDelta: 0, expenseReported: 0, clientSentAt: SERVER_NOW + 7_000 },
+      ),
+      serverNow: SERVER_NOW + 7_000,
+      newlyAppliedCredits: [],
+    });
+    expect(b3.audit.reasons).toEqual([]);
+    expect(b3.adjustDelta).toBe(0);
+    expect(b3.nextVerifiedState.zoneUndoWindows).toHaveLength(0);
+  });
+
+  it('缺陷 2：拦截 baselineRebuild 1 级越级高密/农田、常规凭空新建 vacating 及搬空 120s 超时与衰减夹紧', () => {
+    // 2a. baselineRebuild Lv1 注入高密住宅与农田 -> 均被 ZONE_LEVEL_LOCKED 拒绝
+    const rebuildLocked = verifyBaselineRebuild({
+      rebuild: {
+        saveHash: 'hash-lv1-locked',
+        creditsApplied: 0,
+        fullChanges: makeChanges({
+          zonePatches: rectPatches([10, 10, 2, 2], 'residential', 'low'),
+          buildingsUpsert: [
+            makeBuilding({
+              id: 1,
+              type: 'residential',
+              category: 'residential',
+              density: 'high',
+              anchorX: 10,
+              anchorY: 10,
+              residentsByEdu: [40, 0, 0, 0],
+            }),
+            makeBuilding({
+              id: 2,
+              type: 'agricultural',
+              category: 'grain',
+              density: 'low',
+              anchorX: 20,
+              anchorY: 20,
+              status: 'vacating',
+              statusSince: SERVER_NOW - 10_000,
+              jobsByStars: [1, 0, 0, 0],
+            }),
+          ],
+        }),
+      },
+      expectedSaveHash: 'hash-lv1-locked',
+      saveMoney: 1_000_000,
+      cityMeta: { level: 1, budgetByService: NORMAL_BUDGET },
+      unappliedCredits: [],
+      nextSyncSeq: 2,
+      serverNow: SERVER_NOW,
+    });
+    expect(rebuildLocked.ok).toBe(true);
+    if (!rebuildLocked.ok) return;
+    expect(rebuildLocked.verifiedState.buildings).toHaveLength(0);
+    expect(rebuildLocked.audit.reasons).toContain('ZONE_LEVEL_LOCKED');
+
+    // 2b. 常规同步禁止凭空新建 vacating 建筑
+    const fakeVacating = runVerify(
+      makeChanges({
+        zonePatches: rectPatches([10, 10, 2, 2], 'residential', 'low'),
+        buildingsUpsert: [
+          makeBuilding({
+            id: 10,
+            type: 'residential',
+            category: 'residential',
+            anchorX: 10,
+            anchorY: 10,
+            status: 'vacating',
+            statusSince: SERVER_NOW,
+            residentsByEdu: [16, 0, 0, 0],
+          }),
+        ],
+      }),
+      { level: 1 },
+    );
+    expect(findBuilding(fakeVacating, 10)).toBeUndefined();
+    expect(fakeVacating.audit.reasons).toContain('BUILDING_OUTSIDE_ZONE');
+
+    // 2c. 既有楼转 vacating 后：60 秒剩余时容量按比例夹紧（16 → 8），企图重置 statusSince 无效，120 秒后自动移除
+    const activeBatch = runVerify(
+      makeChanges({
+        zonePatches: rectPatches([10, 10, 2, 2], 'residential', 'low'),
+        buildingsUpsert: [
+          makeBuilding({
+            id: 11,
+            type: 'residential',
+            category: 'residential',
+            anchorX: 10,
+            anchorY: 10,
+            residentsByEdu: [16, 0, 0, 0],
+          }),
+        ],
+      }),
+      { level: 1 },
+    );
+    const startVacate = verifySyncBatch({
+      verifiedState: activeBatch.nextVerifiedState,
+      cityMeta: { ...makeMeta(1), money: activeBatch.nextMoney, lastSyncAt: SERVER_NOW },
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: rectPatches([10, 10, 2, 2], 'none'),
+          buildingsUpsert: [
+            makeBuilding({
+              id: 11,
+              type: 'residential',
+              category: 'residential',
+              anchorX: 10,
+              anchorY: 10,
+              status: 'vacating',
+              statusSince: SERVER_NOW + 1_000,
+              residentsByEdu: [16, 0, 0, 0],
+            }),
+          ],
+        }),
+        { clientSentAt: SERVER_NOW + 1_000 },
+      ),
+      serverNow: SERVER_NOW + 1_000,
+      newlyAppliedCredits: [],
+    });
+    expect(findBuilding(startVacate, 11)?.status).toBe('vacating');
+
+    // 60 秒后：上报满编 16 人并企图重置 statusSince = SERVER_NOW + 61_000 -> statusSince 锁死且人口夹紧为 8
+    const midVacate = verifySyncBatch({
+      verifiedState: startVacate.nextVerifiedState,
+      cityMeta: { ...makeMeta(1), money: startVacate.nextMoney, lastSyncAt: SERVER_NOW + 1_000 },
+      request: makeStepReq(
+        makeChanges({
+          buildingsUpsert: [
+            makeBuilding({
+              id: 11,
+              type: 'residential',
+              category: 'residential',
+              anchorX: 10,
+              anchorY: 10,
+              status: 'vacating',
+              statusSince: SERVER_NOW + 61_000,
+              residentsByEdu: [16, 0, 0, 0],
+            }),
+          ],
+        }),
+        { clientSentAt: SERVER_NOW + 61_000 },
+      ),
+      serverNow: SERVER_NOW + 61_000,
+      newlyAppliedCredits: [],
+    });
+    expect(findBuilding(midVacate, 11)?.statusSince).toBe(SERVER_NOW + 1_000);
+    expect(findBuilding(midVacate, 11)?.residentsByEdu).toEqual([8, 0, 0, 0]);
+    expect(midVacate.audit.reasons).toContain('BUILDING_RESIDENTS_CAPPED');
+
+    // 满 120 秒（即使不上报任何变更）自动判定搬空到期并移除
+    const expiredVacate = verifySyncBatch({
+      verifiedState: midVacate.nextVerifiedState,
+      cityMeta: { ...makeMeta(1), money: midVacate.nextMoney, lastSyncAt: SERVER_NOW + 61_000 },
+      request: makeStepReq(makeChanges({}), { clientSentAt: SERVER_NOW + 121_000 }),
+      serverNow: SERVER_NOW + 121_000,
+      newlyAppliedCredits: [],
+    });
+    expect(findBuilding(expiredVacate, 11)).toBeUndefined();
+    expect(expiredVacate.nextVerifiedState.totals.totalPopulation).toBe(0);
+  });
+
+  it('缺陷 3：0 人口刷 1★/职技院 3★ 工业岗与会展中心单栋 1 岗取整绕过全部被拦截', () => {
+    // 3a. 0 人口铺满 1★ 岗位与有职技院时的 3★ 工业岗位 -> 全部归零
+    const zeroPopRes = collectReasons();
+    const zeroPopOut = capCityJobsByEducation(
+      [
+        makeCompany(1, 'retail', 'commercial', 1, [12, 0, 0, 0]),
+        makeCompany(2, 'consumerGood', 'industrial', 3, [0, 0, 12, 0]),
+      ],
+      capContext(9, [makeReward('vocational_college')]),
+      zeroPopRes.sink,
+    );
+    expect(zeroPopOut[0]?.jobsByStars).toEqual([0, 0, 0, 0]);
+    expect(zeroPopOut[1]?.jobsByStars).toEqual([0, 0, 0, 0]);
+    expect(zeroPopRes.reasons).toContain('CITY_JOBS_EDU_CAPPED');
+
+    // 3b. 0 大学生 + 会展中心 + 10 栋各报 1 个 4★ 岗的办公楼 -> bps 精算全归零（消除 floor(1*0.8)=0 漏洞）
+    const convCtx = capContext(9, [makeReward('convention_center')]);
+    const zeroUniOffices = Array.from({ length: 10 }, (_, i) =>
+      makeCompany(10 + i, 'businessService', 'commercial', 4, [0, 0, 0, 1]),
+    );
+    const convZeroRes = collectReasons();
+    const convZeroOut = capCityJobsByEducation(
+      [makeHouse(1, [20, 0, 0, 0]), ...zeroUniOffices],
+      convCtx,
+      convZeroRes.sink,
+    );
+    const remaining4Star = convZeroOut.slice(1).reduce((s, b) => s + b.jobsByStars[3], 0);
+    expect(remaining4Star).toBe(0);
+    expect(convZeroRes.reasons).toContain('CITY_JOBS_EDU_CAPPED');
+
+    // 3c. 4 大学生 + 会展中心 + 6 栋各报 1 个 4★ 岗办公楼 -> 精算保留 5 栋（5×8000=40000 ≤ 4×10000）
+    const sixOffices = Array.from({ length: 6 }, (_, i) =>
+      makeCompany(30 + i, 'fintech', 'commercial', 4, [0, 0, 0, 1]),
+    );
+    const convExactRes = collectReasons();
+    const convExactOut = capCityJobsByEducation(
+      [makeHouse(1, [10, 0, 0, 4]), ...sixOffices],
+      convCtx,
+      convExactRes.sink,
+    );
+    const kept4Star = convExactOut.slice(1).reduce((s, b) => s + b.jobsByStars[3], 0);
+    expect(kept4Star).toBe(5);
+    expect(convExactRes.reasons).toContain('CITY_JOBS_EDU_CAPPED');
+  });
+
+  it('缺陷 4：verifyBuildingUpsert 按 lotSizes 严格校验占地尺寸，封堵单格矿伪造 16×16 矿产楼', () => {
+    const terrain = makeFlatTerrain();
+    setSurface(terrain, 20, 20, encodeTerrainSurfaceByte(0, false, TERRAIN_MINERAL.COAL));
+
+    // Lv10 城单格矿尝试伪造 16×16 矿产楼（工业 Lv6+ 最大 6×4）-> BUILDING_FOOTPRINT_INVALID
+    const giantMineral = runVerify(
+      makeChanges({
+        zonePatches: rectPatches([20, 20, 16, 16], 'industrial', 'high'),
+        buildingsUpsert: [
+          makeBuilding({
+            id: 80,
+            type: 'industrial',
+            category: 'mineral',
+            density: 'high',
+            anchorX: 20,
+            anchorY: 20,
+            width: 16,
+            depth: 16,
+            jobsByStars: [12, 0, 0, 0],
+          }),
+        ],
+      }),
+      { level: 10, terrain },
+    );
+    expect(findBuilding(giantMineral, 80)).toBeUndefined();
+    expect(giantMineral.audit.reasons).toContain('BUILDING_FOOTPRINT_INVALID');
+
+    // Lv1 城伪造 4×3 住宅楼（Lv1–2 上限 2×3）被拒绝；Lv6 城允许 4×3 与斜路对调 3×4
+    const lv1Oversized = runVerify(
+      makeChanges({
+        zonePatches: rectPatches([10, 10, 4, 4], 'residential', 'low'),
+        buildingsUpsert: [
+          makeBuilding({
+            id: 81,
+            type: 'residential',
+            category: 'residential',
+            anchorX: 10,
+            anchorY: 10,
+            width: 4,
+            depth: 3,
+          }),
+        ],
+      }),
+      { level: 1 },
+    );
+    expect(findBuilding(lv1Oversized, 81)).toBeUndefined();
+    expect(lv1Oversized.audit.reasons).toContain('BUILDING_FOOTPRINT_INVALID');
+
+    const lv6HighCost = 16 * BALANCE_CONFIG_V1.money.zoning.residentialBuildCost.high;
+    const lv6Swapped = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeMeta(6),
+      request: makeStepReq(
+        makeChanges({
+          zonePatches: rectPatches([10, 10, 4, 4], 'residential', 'high'),
+          buildingsUpsert: [
+            makeBuilding({
+              id: 82,
+              type: 'residential',
+              category: 'residential',
+              density: 'high',
+              anchorX: 10,
+              anchorY: 10,
+              width: 3,
+              depth: 4,
+            }),
+          ],
+        }),
+        { moneyDelta: -lv6HighCost, expenseReported: lv6HighCost, clientSentAt: SERVER_NOW },
+      ),
+      serverNow: SERVER_NOW,
+      newlyAppliedCredits: [],
+    });
+    expect(findBuilding(lv6Swapped, 82)).toBeDefined();
+    expect(lv6Swapped.audit.reasons).toEqual([]);
   });
 });

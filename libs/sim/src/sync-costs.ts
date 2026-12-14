@@ -54,11 +54,13 @@ export interface BudgetByService {
   school: PolicyTier;
 }
 
-/** 分区网格合并结果：压缩后的 RLE 段、分区格数、建造费下限与展开网格。 */
+/** 分区网格合并结果：压缩后的 RLE 段、分区格数、建造费下限与变更前后展开网格。 */
 export interface AppliedZoneChanges {
   zonePatches: ZonePatch[];
   zoneTileCounts: VerifiedZoneTileCounts;
   zoningBuildCostFloor: number;
+  prevZoneGrid: Uint8Array;
+  prevDensityGrid: Uint8Array;
   zoneGrid: Uint8Array;
   densityGrid: Uint8Array;
   truncated: boolean;
@@ -394,6 +396,21 @@ export function getFacilityConstructionSec(obj: SyncFacilityObject, config: Bala
   }
 }
 
+/** 计算单格分区从 `(oldZ, oldD)` 变更为 `(newZ, newD)` 对应的造价下限增量。 */
+export function computeZoneTileTransitionCost(
+  oldZ: number,
+  oldD: number,
+  newZ: number,
+  newD: number,
+  config: BalanceConfig,
+): number {
+  if (newZ === 0) return 0;
+  const newCost = getZoneTileBuildCost(decodeZoneType(newZ), decodeDensityTier(newD), config);
+  if (oldZ !== newZ) return newCost;
+  const oldCost = getZoneTileBuildCost(decodeZoneType(oldZ), decodeDensityTier(oldD), config);
+  return newCost > oldCost ? newCost - oldCost : 0;
+}
+
 function computeZoneTileCostDelta(
   oldZ: number,
   oldD: number,
@@ -456,6 +473,9 @@ export function applyZonePatches(
     densityGrid.fill(dCode, patch.start, end);
   }
 
+  const prevZoneGrid = zoneGrid.slice();
+  const prevDensityGrid = densityGrid.slice();
+
   const { zoningBuildCostFloor, truncated } = applyIncomingZonePatchesToGrid(
     zoneGrid,
     densityGrid,
@@ -466,6 +486,8 @@ export function applyZonePatches(
   return {
     ...compressed,
     zoningBuildCostFloor,
+    prevZoneGrid,
+    prevDensityGrid,
     zoneGrid,
     densityGrid,
     truncated,

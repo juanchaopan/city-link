@@ -102,6 +102,7 @@ function makeSampleVerifiedState(): VerifiedCityState {
     },
     clearedForestRuns: [],
     paidForestCredit: 0,
+    zoneUndoWindows: [],
   };
 }
 
@@ -272,5 +273,80 @@ describe('verified-codec (CTVF v1)', () => {
     expect(() =>
       decodeVerifiedState(rebuildWithBadSection11(outOfRangeWriter.toUint8Array())),
     ).toThrow(/paidForestCredit count out of range/i);
+  });
+
+  it('支持 CTVF 可选段 12（zoneUndoWindows）无损往返、缺省向后兼容及超限/越界防 OOM 校验', () => {
+    // 1. 空 zoneUndoWindows 不写入段 12，旧 CTVF 缺省解码为空数组
+    const emptyWin = makeSampleVerifiedState();
+    const emptyGz = encodeVerifiedState(emptyWin);
+    const emptySections = readSections(gunzipSync(emptyGz).subarray(VERIFIED_HEADER_BYTES));
+    expect(emptySections.has(12)).toBe(false);
+    expect(decodeVerifiedState(emptyGz).zoneUndoWindows).toEqual([]);
+
+    // 2. 非空 zoneUndoWindows 写入段 12 并无损往返
+    const withWin = makeSampleVerifiedState();
+    withWin.zoneUndoWindows = [
+      {
+        constructionId: 888,
+        undoUntil: 1_700_000_010_000,
+        paid: 64_000,
+        forestTilesPaid: 4,
+        runs: [
+          { start: 100, count: 4, prevZone: 0, prevDensity: 0, newZone: 1, newDensity: 2 },
+          { start: 356, count: 2, prevZone: 1, prevDensity: 2, newZone: 2, newDensity: 0 },
+        ],
+      },
+    ];
+    const winGz = encodeVerifiedState(withWin);
+    const winSections = readSections(gunzipSync(winGz).subarray(VERIFIED_HEADER_BYTES));
+    expect(winSections.has(12)).toBe(true);
+    expect(decodeVerifiedState(winGz)).toEqual(withWin);
+
+    // 3. 编码侧拒绝越界 run 与非法 zone 码
+    const badRun = makeSampleVerifiedState();
+    badRun.zoneUndoWindows = [
+      {
+        constructionId: 900,
+        undoUntil: 10_000,
+        paid: 0,
+        forestTilesPaid: 0,
+        runs: [
+          { start: 65_530, count: 10, prevZone: 0, prevDensity: 0, newZone: 1, newDensity: 0 },
+        ],
+      },
+    ];
+    expect(() => encodeVerifiedState(badRun)).toThrow(/ZoneUndoRun out of bounds/i);
+
+    // 4. 解码侧拒绝跨窗口累计 run 数超 65_536 上限（防 OOM）
+    const buildCtvfWithSection12 = (sec12: Uint8Array): Uint8Array => {
+      const payloadWriter = new ByteWriter(512);
+      for (const [id, bytes] of emptySections.entries()) {
+        writeSection(payloadWriter, id, bytes);
+      }
+      writeSection(payloadWriter, 12, sec12);
+      const payload = payloadWriter.toUint8Array();
+      const raw = new Uint8Array(VERIFIED_HEADER_BYTES + payload.byteLength);
+      const view = new DataView(raw.buffer);
+      writeMagic4(raw, 'CTVF');
+      view.setUint16(4, VERIFIED_DATA_VERSION, true);
+      view.setUint16(6, 1, true);
+      view.setUint32(8, 42, true);
+      view.setUint32(12, payload.byteLength, true);
+      view.setUint32(16, crc32(payload), true);
+      raw.set(payload, VERIFIED_HEADER_BYTES);
+      return gzipSync(raw, { mtime: 0 });
+    };
+
+    const badSec12 = new ByteWriter(64);
+    badSec12.writeU16(2);
+    // Window 1: 40_000 runs (仅写头，在读取第 2 窗头之前或校验 runCount 时即拦截)
+    badSec12.writeU32(1);
+    badSec12.writeSafeInt64(10_000);
+    badSec12.writeU32(0);
+    badSec12.writeU32(0);
+    badSec12.writeU32(65_537);
+    expect(() => decodeVerifiedState(buildCtvfWithSection12(badSec12.toUint8Array()))).toThrow(
+      /zoneUndoWindow\.runs count out of range/i,
+    );
   });
 });

@@ -716,5 +716,90 @@ describe('zone-actions (画刷、重刷、征收、撤销、推土机拆分区+�
       2_000,
     );
     expect(downRes.ok).toBe(true);
+    if (downRes.ok) {
+      // 0 元降密仍生成划区撤销窗口凭证（paid = 0），保证 10 秒内撤销不误罚
+      expect(downRes.undoHandle.undoConstructionId).toBeDefined();
+      expect(downRes.syncDelta.constructionsUpsert).toHaveLength(1);
+      expect(downRes.syncDelta.constructionsUpsert[0]?.paid).toBe(0);
+    }
+  });
+
+  it('10 秒划区撤销期内新长出的楼随撤销一并清除并写入 buildingsRemove，同时保留原有建筑恢复', () => {
+    const terrain = createFlatTerrain();
+    const state = createCitySimState({ level: 6, money: 1_000_000 });
+    addRoadSegment(state, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [t(20, 20), t(21, 20), t(22, 20), t(23, 20), t(24, 20), t(25, 20)],
+    });
+    rebuildRoadGridAndGraph(state);
+
+    // 先在 (20..21, 21..22) 放置一栋原有住宅楼 100
+    state.zoneGrid[t(20, 21)] = 1;
+    state.zoneGrid[t(21, 21)] = 1;
+    state.zoneGrid[t(20, 22)] = 1;
+    state.zoneGrid[t(21, 22)] = 1;
+    upsertBuilding(state, {
+      id: 100,
+      type: 'residential',
+      anchorX: 20,
+      anchorY: 21,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [12, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 1_000,
+    });
+
+    // 改刷 (20..23, 21..22) 为商业区：旧楼 100 进入 vacating，(22..23, 21..22) 新划商业空地
+    const brushed = applyZoneBrush(
+      state,
+      terrain,
+      { zone: 'commercial', densityCap: 'low', rect: { x0: 20, y0: 21, x1: 23, y1: 22 } },
+      5_000,
+    );
+    expect(brushed.ok).toBe(true);
+    if (!brushed.ok) return;
+    expect(state.buildings.get(100)?.status).toBe('vacating');
+
+    // 模拟 10 秒撤销期内跨整点在 (22..23, 21..22) 长出一栋新的 constructing 商业楼 200
+    upsertBuilding(state, {
+      id: 200,
+      type: 'commercial',
+      anchorX: 22,
+      anchorY: 21,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'retail',
+      variant: 0,
+      styleSeed: 2,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [12, 0, 0, 0],
+      status: 'constructing',
+      statusSince: 8_000,
+    });
+
+    // 第 9 秒撤销：新楼 200 必须被清理并进入 buildingsRemove，原有旧楼 100 恢复 active
+    const undone = undoZoneAction(state, brushed.undoHandle, 9_000);
+    expect(undone.ok).toBe(true);
+    if (!undone.ok) return;
+    expect(state.buildings.has(200)).toBe(false);
+    expect(state.buildingGrid[t(22, 21)]).toBe(0);
+    expect(undone.syncDelta.buildingsRemove).toEqual([200]);
+    expect(state.buildings.get(100)?.status).toBe('active');
+    expect(undone.syncDelta.buildingsUpsert.map((b) => b.id)).toEqual([100]);
   });
 });

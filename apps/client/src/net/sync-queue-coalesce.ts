@@ -2,6 +2,7 @@ import type {
   BaselineRebuild,
   ImmediateOp,
   SaveHeader,
+  SyncBuilding,
   SyncChanges,
   SyncConstruction,
   TaxByClass,
@@ -9,6 +10,7 @@ import type {
 } from '@city-link/protocol';
 
 const DEFAULT_CLEAR_FOREST_PER_TILE = 1_500;
+const MAP_GRID_SIZE = 256;
 
 /** 供离线队列取消合并逻辑消费的最小待发批次结构（避免与 `sync-queue.ts` 形成循环依赖）。 */
 export interface CoalesceableQueuedBatch {
@@ -277,6 +279,35 @@ function batchReferencesAnyId(batch: CoalesceableQueuedBatch, ids: ReadonlySet<n
   );
 }
 
+function doesRangeOverlapTileRanges(
+  ranges: readonly TileRange[],
+  rowStart: number,
+  rowEnd: number,
+): boolean {
+  for (const r of ranges) {
+    if (r.start >= rowEnd) break;
+    if (r.end > rowStart) return true;
+  }
+  return false;
+}
+
+function doesBuildingOverlapZoneRanges(b: SyncBuilding, ranges: readonly TileRange[]): boolean {
+  for (let dy = 0; dy < b.depth; dy += 1) {
+    const rowStart = (b.anchorY + dy) * MAP_GRID_SIZE + b.anchorX;
+    if (doesRangeOverlapTileRanges(ranges, rowStart, rowStart + b.width)) return true;
+  }
+  return false;
+}
+
+function hasLaterBuildingOverlapWithZoneRanges(
+  later: CoalesceableQueuedBatch,
+  targetZoneRanges: readonly TileRange[],
+): boolean {
+  return later.changes.buildingsUpsert.some((b) =>
+    doesBuildingOverlapZoneRanges(b, targetZoneRanges),
+  );
+}
+
 function canSafelyPruneAfterTarget(
   queue: readonly CoalesceableQueuedBatch[],
   targetIdx: number,
@@ -288,7 +319,8 @@ function canSafelyPruneAfterTarget(
     if (!later) continue;
     if (
       targetZoneRanges.length > 0 &&
-      doZonePatchRangesOverlap(targetZoneRanges, later.changes.zonePatches)
+      (doZonePatchRangesOverlap(targetZoneRanges, later.changes.zonePatches) ||
+        hasLaterBuildingOverlapWithZoneRanges(later, targetZoneRanges))
     ) {
       return false;
     }

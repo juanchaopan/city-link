@@ -1232,4 +1232,94 @@ describe('SyncQueue 离线同步队列', () => {
     expect(emitted2).toHaveLength(1);
     expect(queue.getPendingBatches()).toHaveLength(3);
   });
+
+  it('缺陷 8：划区后队列中已有落在该分区格内的 buildingsUpsert 时，拒绝剪枝抵消以防服务端孤儿楼脱节', () => {
+    const kv = createMemoryKv();
+    const queue = createSyncQueue({
+      cityId: 'p1_1',
+      client: { syncCity: vi.fn() },
+      storage: kv,
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: 0, creditsApplied: 1 }),
+    });
+
+    // Batch 1: 划区 (x=10..11, y=10..11) -> start = 10*256+10 = 2570, count=2; 2826, count=2
+    queue.enqueue(
+      makeDraft({
+        batchId: 'zone-brush-1',
+        moneyDelta: -4_000,
+        expenseReported: 4_000,
+        xpDelta: 0,
+        taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+        changes: {
+          ...createEmptySyncChanges(),
+          zonePatches: [
+            { start: 10 * 256 + 10, count: 2, zone: 'residential', densityCap: 'low' },
+            { start: 11 * 256 + 10, count: 2, zone: 'residential', densityCap: 'low' },
+          ],
+          constructionsUpsert: [
+            {
+              id: 500,
+              objectId: 500,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: 4_000,
+              startedAt: 1_000,
+              finishAt: 11_000,
+              undoUntil: 11_000,
+            },
+          ],
+        },
+      }),
+    );
+
+    // Batch 2: 跨整点在该分区格内长出新楼 (10,10, 2×2)
+    queue.enqueue(
+      makeDraft({
+        batchId: 'hourly-growth-1',
+        moneyDelta: 0,
+        expenseReported: 0,
+        xpDelta: 0,
+        taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+        changes: {
+          ...createEmptySyncChanges(),
+          buildingsUpsert: [
+            {
+              ...makeBuilding(900),
+              anchorX: 10,
+              anchorY: 10,
+              width: 2,
+              depth: 2,
+              status: 'constructing',
+            },
+          ],
+        },
+      }),
+    );
+
+    // Batch 3: 10 秒内撤销划区（即使未带 buildingsRemove，也必须因后续批次 buildingsUpsert 重叠而拒绝抵消）
+    const undoEmitted = queue.enqueue(
+      makeDraft({
+        batchId: 'zone-undo-1',
+        moneyDelta: 4_000,
+        expenseReported: 0,
+        xpDelta: 0,
+        taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+        changes: {
+          ...createEmptySyncChanges(),
+          zonePatches: [
+            { start: 10 * 256 + 10, count: 2, zone: 'none', densityCap: 'low' },
+            { start: 11 * 256 + 10, count: 2, zone: 'none', densityCap: 'low' },
+          ],
+          constructionsCancel: { cancelledIds: [500], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+    );
+    expect(undoEmitted).toHaveLength(1);
+    expect(queue.getPendingBatches().map((b) => b.batchId)).toEqual([
+      'zone-brush-1',
+      'hourly-growth-1',
+      'zone-undo-1',
+    ]);
+  });
 });

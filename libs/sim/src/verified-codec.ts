@@ -32,10 +32,12 @@ import {
   decodeBuildingsSection,
   decodeClearedForestSection,
   decodeConstructionsSection,
+  decodeDensityTier,
   decodeFacilitiesSection,
   decodeRailsSection,
   decodeRoadsSection,
   decodeZonePatchesSection,
+  decodeZoneType,
   encodeBorderPortKind,
   encodeBuildingsSection,
   encodeClearedForestSection,
@@ -61,7 +63,12 @@ const MAX_VERIFIED_RAW_BYTES = 8 * 1024 * 1024;
 const MAX_PORTS = 256;
 const MAX_SALE_CAP_ENTRIES = 1_024;
 const MAX_SALE_RATE_MILLI = 1_000;
-const MAX_PAID_FOREST_CREDIT = 256 * 256;
+const MAP_TILE_COUNT = 256 * 256;
+const MAX_PAID_FOREST_CREDIT = MAP_TILE_COUNT;
+const MAX_ZONE_UNDO_WINDOWS = 256;
+const MAX_TOTAL_ZONE_UNDO_RUNS = MAP_TILE_COUNT;
+const MAX_ZONE_UNDO_RUN_COUNT = 65_535;
+const MAX_U32 = 0xffff_ffff;
 
 const SECTION_ZONES = 1;
 const SECTION_BUILDINGS = 2;
@@ -74,6 +81,26 @@ const SECTION_PORTS = 8;
 const SECTION_SALE_CAPS = 9;
 const SECTION_CLEARED_FOREST = 10;
 const SECTION_PAID_FOREST_CREDIT = 11;
+const SECTION_ZONE_UNDO_WINDOWS = 12;
+
+/** 单段划区前后精确原格快照游程（用于 10 秒撤销精确核验）。 */
+export interface VerifiedZoneUndoRun {
+  start: number;
+  count: number;
+  prevZone: number;
+  prevDensity: number;
+  newZone: number;
+  newDensity: number;
+}
+
+/** 服务端持久化在 CTVF 可选段 12 的单条活跃划区撤销窗口。 */
+export interface VerifiedZoneUndoWindow {
+  constructionId: number;
+  undoUntil: number;
+  paid: number;
+  forestTilesPaid: number;
+  runs: VerifiedZoneUndoRun[];
+}
 
 /** 本城在边界接口对中所处的一侧。 */
 export type VerifiedPortSide = 'a' | 'b';
@@ -132,6 +159,8 @@ export interface VerifiedCityState {
   clearedForestRuns: ClearedForestRun[];
   /** 独立清森林刷子已付费但尚未定位到具体格的剩余森林格额度（旧 CTVF 缺省为 0）。 */
   paidForestCredit: number;
+  /** 活跃划区 10 秒撤销窗口与精确原格快照（旧 CTVF 缺省为空数组）。 */
+  zoneUndoWindows: VerifiedZoneUndoWindow[];
 }
 
 /** 创建零人口零对象的空城已核状态（用于首次同步或重建基线起点）。 */
@@ -170,6 +199,7 @@ export function createEmptyVerifiedState(configVersion = CONFIG_VERSION): Verifi
     },
     clearedForestRuns: [],
     paidForestCredit: 0,
+    zoneUndoWindows: [],
   };
 }
 
@@ -310,6 +340,124 @@ function decodePaidForestCreditSection(bytes: Uint8Array): number {
   return credit;
 }
 
+function assertValidZoneUndoRun(run: VerifiedZoneUndoRun): void {
+  if (
+    !Number.isSafeInteger(run.start) ||
+    !Number.isSafeInteger(run.count) ||
+    run.start < 0 ||
+    run.start >= MAP_TILE_COUNT ||
+    run.count < 1 ||
+    run.count > MAX_ZONE_UNDO_RUN_COUNT ||
+    run.start + run.count > MAP_TILE_COUNT
+  ) {
+    throw new Error(
+      `ZoneUndoRun out of bounds: start=${String(run.start)}, count=${String(run.count)}`,
+    );
+  }
+  decodeZoneType(run.prevZone);
+  decodeDensityTier(run.prevDensity);
+  decodeZoneType(run.newZone);
+  decodeDensityTier(run.newDensity);
+}
+
+function assertValidZoneUndoWindowMeta(win: VerifiedZoneUndoWindow): void {
+  if (
+    !Number.isSafeInteger(win.constructionId) ||
+    win.constructionId < 0 ||
+    win.constructionId > MAX_U32
+  ) {
+    throw new Error(`Invalid zoneUndoWindow constructionId: ${String(win.constructionId)}`);
+  }
+  if (!Number.isSafeInteger(win.undoUntil) || win.undoUntil < 0) {
+    throw new Error(`Invalid zoneUndoWindow undoUntil: ${String(win.undoUntil)}`);
+  }
+  if (!Number.isSafeInteger(win.paid) || win.paid < 0 || win.paid > MAX_U32) {
+    throw new Error(`Invalid zoneUndoWindow paid: ${String(win.paid)}`);
+  }
+  assertBoundedCount(win.forestTilesPaid, MAX_PAID_FOREST_CREDIT, 'zoneUndoWindow.forestTilesPaid');
+}
+
+function encodeZoneUndoWindowsSection(windows: readonly VerifiedZoneUndoWindow[]): Uint8Array {
+  assertBoundedCount(windows.length, MAX_ZONE_UNDO_WINDOWS, 'zoneUndoWindows');
+  const writer = new ByteWriter(8 + windows.length * 32);
+  writer.writeU16(windows.length);
+  let totalRuns = 0;
+  for (const win of windows) {
+    assertValidZoneUndoWindowMeta(win);
+    totalRuns += win.runs.length;
+    assertBoundedCount(totalRuns, MAX_TOTAL_ZONE_UNDO_RUNS, 'zoneUndoWindows.totalRuns');
+    writer.writeU32(win.constructionId >>> 0);
+    writer.writeSafeInt64(win.undoUntil);
+    writer.writeU32(win.paid >>> 0);
+    writer.writeU32(win.forestTilesPaid >>> 0);
+    writer.writeU32(win.runs.length >>> 0);
+    for (const run of win.runs) {
+      assertValidZoneUndoRun(run);
+      writer.writeU16(run.start);
+      writer.writeU16(run.count);
+      writer.writeU8(run.prevZone);
+      writer.writeU8(run.prevDensity);
+      writer.writeU8(run.newZone);
+      writer.writeU8(run.newDensity);
+    }
+  }
+  return writer.toUint8Array();
+}
+
+function decodeSingleZoneUndoWindow(
+  reader: ByteReader,
+  totalRunsRef: { value: number },
+): VerifiedZoneUndoWindow {
+  const constructionId = reader.readU32();
+  const undoUntil = reader.readSafeInt64();
+  const paid = reader.readU32();
+  const forestTilesPaid = assertBoundedCount(
+    reader.readU32(),
+    MAX_PAID_FOREST_CREDIT,
+    'zoneUndoWindow.forestTilesPaid',
+  );
+  if (undoUntil < 0) {
+    throw new Error(`Invalid zoneUndoWindow undoUntil: ${String(undoUntil)}`);
+  }
+  const runCount = assertBoundedCount(
+    reader.readU32(),
+    MAX_TOTAL_ZONE_UNDO_RUNS,
+    'zoneUndoWindow.runs',
+  );
+  totalRunsRef.value += runCount;
+  assertBoundedCount(totalRunsRef.value, MAX_TOTAL_ZONE_UNDO_RUNS, 'zoneUndoWindows.totalRuns');
+  const runs: VerifiedZoneUndoRun[] = [];
+  for (let r = 0; r < runCount; r++) {
+    const run: VerifiedZoneUndoRun = {
+      start: reader.readU16(),
+      count: reader.readU16(),
+      prevZone: reader.readU8(),
+      prevDensity: reader.readU8(),
+      newZone: reader.readU8(),
+      newDensity: reader.readU8(),
+    };
+    assertValidZoneUndoRun(run);
+    runs.push(run);
+  }
+  return { constructionId, undoUntil, paid, forestTilesPaid, runs };
+}
+
+function decodeZoneUndoWindowsSection(bytes: Uint8Array): VerifiedZoneUndoWindow[] {
+  const reader = new ByteReader(bytes);
+  const count = assertBoundedCount(reader.readU16(), MAX_ZONE_UNDO_WINDOWS, 'zoneUndoWindows');
+  const totalRunsRef = { value: 0 };
+  const windows: VerifiedZoneUndoWindow[] = [];
+  for (let i = 0; i < count; i++) {
+    windows.push(decodeSingleZoneUndoWindow(reader, totalRunsRef));
+  }
+  if (reader.remaining() !== 0) {
+    throw new Error(
+      `Trailing bytes in zoneUndoWindows section: ${String(reader.remaining())} unread`,
+    );
+  }
+  return windows;
+}
+
 function validateVerifiedHeader(verifiedVersion: number, configVersion: number): void {
   if (verifiedVersion !== VERIFIED_DATA_VERSION) {
     throw new Error(`Unsupported verifiedVersion: ${String(verifiedVersion)}`);
@@ -343,6 +491,13 @@ function buildVerifiedPayload(state: VerifiedCityState): Uint8Array {
       writer,
       SECTION_PAID_FOREST_CREDIT,
       encodePaidForestCreditSection(state.paidForestCredit),
+    );
+  }
+  if (state.zoneUndoWindows.length > 0) {
+    writeSection(
+      writer,
+      SECTION_ZONE_UNDO_WINDOWS,
+      encodeZoneUndoWindowsSection(state.zoneUndoWindows),
     );
   }
   return writer.toUint8Array();
@@ -411,6 +566,7 @@ export function decodeVerifiedState(bytes: Uint8Array): VerifiedCityState {
   const sections = readSections(payload);
   const clearedForestBytes = sections.get(SECTION_CLEARED_FOREST);
   const paidForestCreditBytes = sections.get(SECTION_PAID_FOREST_CREDIT);
+  const zoneUndoWindowsBytes = sections.get(SECTION_ZONE_UNDO_WINDOWS);
   return {
     verifiedVersion,
     configVersion,
@@ -428,5 +584,6 @@ export function decodeVerifiedState(bytes: Uint8Array): VerifiedCityState {
     paidForestCredit: paidForestCreditBytes
       ? decodePaidForestCreditSection(paidForestCreditBytes)
       : 0,
+    zoneUndoWindows: zoneUndoWindowsBytes ? decodeZoneUndoWindowsSection(zoneUndoWindowsBytes) : [],
   };
 }

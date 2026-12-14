@@ -120,6 +120,8 @@ const MAX_SEEN_NEW_TAGS = 512;
 const MAX_DEMAND_BAR_BPS = 10_000;
 const MAX_PENDING_ZONE_DEMOLITIONS = 1_024;
 const MAX_PENDING_DEMOLISH_BUILDINGS = 16_384;
+const MAX_TOTAL_PENDING_DEMOLISH_TILES = 65_536;
+const MAX_TOTAL_PENDING_DEMOLISH_BUILDINGS = 16_384;
 const MAX_VACATING_BASELINES = 16_384;
 
 const SECTION_ZONES = 1;
@@ -250,12 +252,26 @@ function encodePendingZoneDemolitions(
 ): void {
   assertBoundedCount(items.length, MAX_PENDING_ZONE_DEMOLITIONS, 'pendingZoneDemolitions');
   writer.writeU16(items.length);
+  let totalTiles = 0;
+  let totalBuildings = 0;
   for (const item of items) {
     assertBoundedCount(item.zoneTiles.length, SIM_TILE_COUNT, 'pendingZoneDemolition.zoneTiles');
+    totalTiles += item.zoneTiles.length;
+    assertBoundedCount(
+      totalTiles,
+      MAX_TOTAL_PENDING_DEMOLISH_TILES,
+      'pendingZoneDemolitions.totalZoneTiles',
+    );
     assertBoundedCount(
       item.buildingIds.length,
       MAX_PENDING_DEMOLISH_BUILDINGS,
       'pendingZoneDemolition.buildingIds',
+    );
+    totalBuildings += item.buildingIds.length;
+    assertBoundedCount(
+      totalBuildings,
+      MAX_TOTAL_PENDING_DEMOLISH_BUILDINGS,
+      'pendingZoneDemolitions.totalBuildingIds',
     );
     writer.writeU32(item.batchId >>> 0);
     writer.writeSafeInt64(item.undoUntil);
@@ -347,6 +363,8 @@ function decodePendingZoneDemolitions(reader: ByteReader): PendingZoneDemolition
     'pendingZoneDemolitions',
   );
   const items: PendingZoneDemolition[] = [];
+  let totalTiles = 0;
+  let totalBuildings = 0;
   for (let i = 0; i < count; i++) {
     const batchId = reader.readU32();
     const undoUntil = reader.readSafeInt64();
@@ -354,6 +372,12 @@ function decodePendingZoneDemolitions(reader: ByteReader): PendingZoneDemolition
       reader.readU32(),
       SIM_TILE_COUNT,
       'pendingZoneDemolition.zoneTiles',
+    );
+    totalTiles += tileCount;
+    assertBoundedCount(
+      totalTiles,
+      MAX_TOTAL_PENDING_DEMOLISH_TILES,
+      'pendingZoneDemolitions.totalZoneTiles',
     );
     const zoneTiles: number[] = [];
     for (let t = 0; t < tileCount; t++) {
@@ -363,6 +387,12 @@ function decodePendingZoneDemolitions(reader: ByteReader): PendingZoneDemolition
       reader.readU16(),
       MAX_PENDING_DEMOLISH_BUILDINGS,
       'pendingZoneDemolition.buildingIds',
+    );
+    totalBuildings += bCount;
+    assertBoundedCount(
+      totalBuildings,
+      MAX_TOTAL_PENDING_DEMOLISH_BUILDINGS,
+      'pendingZoneDemolitions.totalBuildingIds',
     );
     const buildingIds: number[] = [];
     for (let b = 0; b < bCount; b++) {

@@ -242,7 +242,6 @@ export interface CitySimSession {
   triggerStarUpgradeFlashes(buildingIds: Iterable<number>, simNowMs?: number): void;
   getTaxRates(): Readonly<TaxRateByClass>;
   setTaxRate(cls: keyof TaxRateByClass, tier: PolicyTier): void;
-  consumePendingHourlyTax(): HourlyTaxDelta | null;
   buildSyncSummaryReport(): SyncSummaryReport;
   registerRealtimeStep(name: string, run: SimStepHandler): void;
   registerHourlyStep(name: string, run: SimStepHandler): void;
@@ -285,7 +284,6 @@ interface CachedStaticRenderLists {
   readonly buildingStatusVersion: number;
   readonly buildingMetaVersion: number;
   readonly facilitiesVersion: number;
-  readonly jobAssignmentsVersion: number;
   readonly zoneVersion: number;
   readonly roadCount: number;
   readonly intersectionCount: number;
@@ -321,7 +319,6 @@ interface SessionRuntime {
   subSecondRemainderMs: number;
   perfNowOverride: number | null;
   frameTaxDelta: MutableTaxAccum | null;
-  pendingHourlyTax: MutableTaxAccum | null;
   cachedStatic: CachedStaticRenderLists | null;
   cachedSnapshot: ReadonlyRoadRenderSnapshot | null;
   cachedSnapshotVersion: number;
@@ -597,7 +594,6 @@ function isStaticListsCacheFresh(rt: SessionRuntime, cached: CachedStaticRenderL
     cached.buildingStatusVersion === st.buildingStatusVersion &&
     cached.buildingMetaVersion === st.buildingMetaVersion &&
     cached.facilitiesVersion === st.facilitiesVersion &&
-    cached.jobAssignmentsVersion === st.jobAssignmentsVersion &&
     cached.zoneVersion === rt.zoneVersion &&
     cached.roadCount === st.roads.count &&
     cached.intersectionCount === st.intersections.count &&
@@ -618,7 +614,6 @@ function getCachedStaticLists(rt: SessionRuntime): CachedStaticRenderLists {
     buildingStatusVersion: st.buildingStatusVersion,
     buildingMetaVersion: st.buildingMetaVersion,
     facilitiesVersion: st.facilitiesVersion,
-    jobAssignmentsVersion: st.jobAssignmentsVersion,
     zoneVersion: rt.zoneVersion,
     roadCount: st.roads.count,
     intersectionCount: st.intersections.count,
@@ -746,7 +741,64 @@ function pruneFlashList(list: ActiveFlashEntry[], simNowMs: number): boolean {
   return removed;
 }
 
-function captureTrackedBuildingMeta(rt: SessionRuntime, b: SyncBuilding): TrackedBuildingMeta {
+function buildEmployerWorkersByEduMap(
+  state: CitySimState,
+): Map<number, [number, number, number, number]> {
+  const map = new Map<number, [number, number, number, number]>();
+  for (const row of state.jobAssignments) {
+    if (row.count <= 0) continue;
+    let tuple = map.get(row.employerId);
+    if (!tuple) {
+      tuple = [0, 0, 0, 0];
+      map.set(row.employerId, tuple);
+    }
+    const e = row.edu & 3;
+    tuple[e] = (tuple[e] ?? 0) + row.count;
+  }
+  return map;
+}
+
+function fillEmployedJobsForEdu(
+  workersCount: number,
+  edu: number,
+  rem: [number, number, number, number],
+  out: [number, number, number, number],
+): number {
+  let w = workersCount;
+  for (let star = edu; star >= 0 && w > 0; star -= 1) {
+    const avail = rem[star] ?? 0;
+    const take = w < avail ? w : avail;
+    out[star] = (out[star] ?? 0) + take;
+    rem[star] = avail - take;
+    w -= take;
+  }
+  return w;
+}
+
+function projectEmployedJobsByStars(
+  b: SyncBuilding,
+  workersByEdu: ReadonlyMap<number, readonly [number, number, number, number]>,
+): [number, number, number, number] {
+  if (b.type === 'residential' || b.status === 'constructing') return [0, 0, 0, 0];
+  const workers = workersByEdu.get(b.id);
+  if (!workers) return [0, 0, 0, 0];
+  const rem: [number, number, number, number] = [...b.jobsByStars];
+  const out: [number, number, number, number] = [0, 0, 0, 0];
+  let overflow = 0;
+  for (let edu = 3; edu >= 0; edu -= 1) {
+    overflow += fillEmployedJobsForEdu(workers[edu] ?? 0, edu, rem, out);
+  }
+  if (overflow > 0) {
+    fillEmployedJobsForEdu(overflow, 3, rem, out);
+  }
+  return out;
+}
+
+function captureTrackedBuildingMeta(
+  rt: SessionRuntime,
+  b: SyncBuilding,
+  employedJobs: readonly [number, number, number, number],
+): TrackedBuildingMeta {
   const runtime = rt.state.buildingRuntime.get(b.id);
   return {
     stars: b.stars,
@@ -757,17 +809,19 @@ function captureTrackedBuildingMeta(rt: SessionRuntime, b: SyncBuilding): Tracke
     res1: b.residentsByEdu[1],
     res2: b.residentsByEdu[2],
     res3: b.residentsByEdu[3],
-    job0: b.jobsByStars[0],
-    job1: b.jobsByStars[1],
-    job2: b.jobsByStars[2],
-    job3: b.jobsByStars[3],
+    job0: employedJobs[0],
+    job1: employedJobs[1],
+    job2: employedJobs[2],
+    job3: employedJobs[3],
   };
 }
 
 function syncKnownBuildings(rt: SessionRuntime): void {
   rt.knownBuildings.clear();
+  const workersByEdu = buildEmployerWorkersByEduMap(rt.state);
   for (const b of rt.state.buildings.values()) {
-    rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b));
+    const employedJobs = projectEmployedJobsByStars(b, workersByEdu);
+    rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b, employedJobs));
   }
 }
 
@@ -809,6 +863,7 @@ interface TickSyncBuffers {
   readonly buildingsRemove: number[];
   readonly buildingsUpsertIds: Set<number>;
   readonly buildingsRemoveIds: Set<number>;
+  workersByEdu: Map<number, [number, number, number, number]> | null;
 }
 
 function createTickSyncBuffers(): TickSyncBuffers {
@@ -823,17 +878,35 @@ function createTickSyncBuffers(): TickSyncBuffers {
     buildingsRemove: [],
     buildingsUpsertIds: new Set<number>(),
     buildingsRemoveIds: new Set<number>(),
+    workersByEdu: null,
   };
 }
 
-function pushUniqueBuildingUpsert(buf: TickSyncBuffers, b: SyncBuilding): void {
-  if (buf.buildingsUpsertIds.has(b.id)) return;
+function getBufWorkersByEdu(
+  state: CitySimState,
+  buf: TickSyncBuffers,
+): Map<number, [number, number, number, number]> {
+  buf.workersByEdu ??= buildEmployerWorkersByEduMap(state);
+  return buf.workersByEdu;
+}
+
+function pushUniqueBuildingUpsert(
+  state: CitySimState,
+  buf: TickSyncBuffers,
+  b: SyncBuilding,
+  employedJobs?: readonly [number, number, number, number],
+): [number, number, number, number] {
+  const jobs: [number, number, number, number] = employedJobs
+    ? [employedJobs[0], employedJobs[1], employedJobs[2], employedJobs[3]]
+    : projectEmployedJobsByStars(b, getBufWorkersByEdu(state, buf));
+  if (buf.buildingsUpsertIds.has(b.id)) return jobs;
   buf.buildingsUpsertIds.add(b.id);
   buf.buildingsUpsert.push({
     ...b,
     residentsByEdu: [...b.residentsByEdu],
-    jobsByStars: [...b.jobsByStars],
+    jobsByStars: jobs,
   });
+  return jobs;
 }
 
 function pushUniqueBuildingRemove(buf: TickSyncBuffers, id: number): void {
@@ -885,7 +958,7 @@ function collectCompletionSync(state: CitySimState, objectId: number, buf: TickS
   }
   const bld = state.buildings.get(objectId);
   if (bld) {
-    pushUniqueBuildingUpsert(buf, bld);
+    pushUniqueBuildingUpsert(state, buf, bld);
   }
 }
 
@@ -905,15 +978,16 @@ function recordDemolitionRemoval(
 }
 
 function collectNewlyVacatingBuildings(
-  state: CitySimState,
+  rt: SessionRuntime,
   preVacating: Set<number> | null,
   buf: TickSyncBuffers,
   dirtyTiles: number[],
 ): void {
-  const { vacating } = getNonActiveBuildingsCache(state);
+  const { vacating } = getNonActiveBuildingsCache(rt.state);
   for (const b of vacating) {
     if (!preVacating?.has(b.id)) {
-      pushUniqueBuildingUpsert(buf, b);
+      const jobs = pushUniqueBuildingUpsert(rt.state, buf, b);
+      rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b, jobs));
       dirtyTiles.push(...collectTilesForRect(b));
     }
   }
@@ -930,7 +1004,8 @@ function handleCompletedEvent(
   collectCompletionSync(rt.state, objectId, out.buf);
   const completedBld = rt.state.buildings.get(objectId);
   if (completedBld) {
-    rt.knownBuildings.set(objectId, captureTrackedBuildingMeta(rt, completedBld));
+    const jobs = projectEmployedJobsByStars(completedBld, getBufWorkersByEdu(rt.state, out.buf));
+    rt.knownBuildings.set(objectId, captureTrackedBuildingMeta(rt, completedBld, jobs));
   }
   if (tiles.length === 0) return;
   const entry: ActiveFlashEntry = {
@@ -1031,18 +1106,21 @@ function hasBuildingVisualChanged(
   return { changed, starUp };
 }
 
-function hasBuildingPopOrJobsChanged(b: SyncBuilding, prev: TrackedBuildingMeta): boolean {
+function hasBuildingPopOrJobsChanged(
+  b: SyncBuilding,
+  employedJobs: readonly [number, number, number, number],
+  prev: TrackedBuildingMeta,
+): boolean {
   const r = b.residentsByEdu;
-  const j = b.jobsByStars;
   return (
     r[0] !== prev.res0 ||
     r[1] !== prev.res1 ||
     r[2] !== prev.res2 ||
     r[3] !== prev.res3 ||
-    j[0] !== prev.job0 ||
-    j[1] !== prev.job1 ||
-    j[2] !== prev.job2 ||
-    j[3] !== prev.job3
+    employedJobs[0] !== prev.job0 ||
+    employedJobs[1] !== prev.job1 ||
+    employedJobs[2] !== prev.job2 ||
+    employedJobs[3] !== prev.job3
   );
 }
 
@@ -1056,21 +1134,22 @@ function diffSingleHourlyBuilding(
     buf: TickSyncBuffers;
   },
 ): boolean {
+  const employedJobs = projectEmployedJobsByStars(b, getBufWorkersByEdu(rt.state, out.buf));
   const prev = rt.knownBuildings.get(b.id);
   if (!prev) {
     out.dirtyTiles.push(...collectTilesForRect(b));
-    pushUniqueBuildingUpsert(out.buf, b);
-    rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b));
+    pushUniqueBuildingUpsert(rt.state, out.buf, b, employedJobs);
+    rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b, employedJobs));
     return true;
   }
   const visStars = rt.state.buildingRuntime.get(b.id)?.visualStars ?? b.stars;
   const visual = hasBuildingVisualChanged(b, visStars, prev);
-  const popOrJobsChanged = hasBuildingPopOrJobsChanged(b, prev);
+  const popOrJobsChanged = hasBuildingPopOrJobsChanged(b, employedJobs, prev);
   if (visual.starUp) pushStarUpgradeFlash(rt, b, simNowMs, out.starFlashes);
   if (visual.changed) out.dirtyTiles.push(...collectTilesForRect(b));
   if (visual.changed || popOrJobsChanged) {
-    pushUniqueBuildingUpsert(out.buf, b);
-    rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b));
+    pushUniqueBuildingUpsert(rt.state, out.buf, b, employedJobs);
+    rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b, employedJobs));
     return true;
   }
   return false;
@@ -1095,19 +1174,19 @@ function diffHourlyBuildingMutations(
   return changed;
 }
 
-function diffVacatingBuildingProgress(rt: SessionRuntime, buf: TickSyncBuffers): boolean {
+function diffNewlyVacatingStatusTransitions(rt: SessionRuntime, buf: TickSyncBuffers): boolean {
   const { vacating } = getNonActiveBuildingsCache(rt.state);
   if (vacating.length === 0) return false;
-  let changed = false;
+  let transitioned = false;
   for (const b of vacating) {
     const prev = rt.knownBuildings.get(b.id);
-    if (prev?.status !== b.status || hasBuildingPopOrJobsChanged(b, prev)) {
-      pushUniqueBuildingUpsert(buf, b);
-      rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b));
-      changed = true;
+    if (prev?.status !== 'vacating') {
+      const jobs = pushUniqueBuildingUpsert(rt.state, buf, b);
+      rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b, jobs));
+      transitioned = true;
     }
   }
-  return changed;
+  return transitioned;
 }
 
 function handleTickEvents(
@@ -1144,7 +1223,7 @@ function handleTickEvents(
     }
   }
   if (finalizedRoadDemolish) {
-    collectNewlyVacatingBuildings(rt.state, preTick.vacatingBuildingIds, buf, dirtyTiles);
+    collectNewlyVacatingBuildings(rt, preTick.vacatingBuildingIds, buf, dirtyTiles);
   }
   return { dirtyTiles, newFlashes };
 }
@@ -1174,7 +1253,6 @@ function accumulateTaxDelta(
 function recordHourlyMarketTax(rt: SessionRuntime, summary: HourlyLocalMarketTaxSummary): void {
   if (!rt.creditHourlyTax || summary.totalHourlyTax <= 0) return;
   rt.frameTaxDelta = accumulateTaxDelta(rt.frameTaxDelta, summary);
-  rt.pendingHourlyTax = accumulateTaxDelta(rt.pendingHourlyTax, summary);
 }
 
 function toHourlyTaxDelta(accum: MutableTaxAccum | null): HourlyTaxDelta | null {
@@ -1247,14 +1325,14 @@ function runStepFrame(
   if (tick.hourlyStepsRun > 0) {
     diffHourlyBuildingMutations(rt, simNowMs, { dirtyTiles, starFlashes: newStarFlashes, buf });
   }
-  const vacatingChanged = diffVacatingBuildingProgress(rt, buf);
+  const vacatingTransitioned = diffNewlyVacatingStatusTransitions(rt, buf);
   updatePopulationDeltaIfHourAdvanced(rt, prevSimHourCount);
 
   const dirtyChunks = dirtyTiles.length > 0 ? recordDirtyTiles(rt, dirtyTiles) : [];
-  if (didStaticListsMutate(tick, vacatingChanged)) {
+  if (didStaticListsMutate(tick, vacatingTransitioned)) {
     rt.listVersion += 1;
   }
-  if (didStepFrameMutate(tick, pruned, deltaSimSec, vacatingChanged)) {
+  if (didStepFrameMutate(tick, pruned, deltaSimSec, vacatingTransitioned)) {
     rt.version += 1;
     emitSnapshot(rt, simNowMs);
   }
@@ -1385,7 +1463,6 @@ function createSessionRuntime(
     subSecondRemainderMs: 0,
     perfNowOverride: null,
     frameTaxDelta: null,
-    pendingHourlyTax: null,
     cachedStatic: null,
     cachedSnapshot: null,
     cachedSnapshotVersion: 0,
@@ -1415,7 +1492,6 @@ function applyLoadedSave(
   rt.starFlashes.length = 0;
   rt.subSecondRemainderMs = 0;
   rt.frameTaxDelta = null;
-  rt.pendingHourlyTax = null;
   rt.lastHourlyPopulation = countCityTotalPopulation(rt.state);
   rt.populationDelta1h = 0;
   rt.zoneVersion += 1;
@@ -1473,11 +1549,6 @@ function createSessionExtraMethods(rt: SessionRuntime) {
       rt.listVersion += 1;
       rt.version += 1;
       emitSnapshot(rt, rt.lastSimNowMs ?? 0);
-    },
-    consumePendingHourlyTax() {
-      const out = toHourlyTaxDelta(rt.pendingHourlyTax);
-      rt.pendingHourlyTax = null;
-      return out;
     },
     buildSyncSummaryReport: () => buildSyncSummaryReportFromState(rt.state),
     registerRealtimeStep: (name: string, run: SimStepHandler) => {

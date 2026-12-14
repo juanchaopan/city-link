@@ -784,4 +784,86 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     expect(decodeZoneType(reloaded.zoneGrid[t(12, 11)] ?? 0)).toBe('none');
     expect(decodeZoneType(reloaded.zoneGrid[t(13, 11)] ?? 0)).toBe('none');
   });
+
+  it('CTSV v3 编码与解码严格强制 pendingZoneDemolitions 跨条目累计格数与建筑数上限（防 OOM）', () => {
+    const baseSave = createInitialCitySave({ saveSeq: 1 });
+    // 1. 两条各 40_000 格（单条合法 < 65_536，累计 80_000 > 65_536）-> 编码直接拒绝
+    const tiles40k = Array.from({ length: 40_000 }, (_, i) => i);
+    const overTilesSave = createInitialCitySave({ saveSeq: 1 });
+    overTilesSave.localState.pendingZoneDemolitions = [
+      { batchId: 1, undoUntil: 10_000, zoneTiles: tiles40k, buildingIds: [] },
+      { batchId: 2, undoUntil: 10_000, zoneTiles: tiles40k, buildingIds: [] },
+    ];
+    expect(() => encodeCitySave(overTilesSave)).toThrow(
+      /pendingZoneDemolitions\.totalZoneTiles count out of range/i,
+    );
+
+    // 2. 两条各 10_000 栋楼（单条合法 < 16_384，累计 20_000 > 16_384）-> 编码直接拒绝
+    const blds10k = Array.from({ length: 10_000 }, (_, i) => i + 1);
+    const overBldsSave = createInitialCitySave({ saveSeq: 1 });
+    overBldsSave.localState.pendingZoneDemolitions = [
+      { batchId: 1, undoUntil: 10_000, zoneTiles: [], buildingIds: blds10k },
+      { batchId: 2, undoUntil: 10_000, zoneTiles: [], buildingIds: blds10k },
+    ];
+    expect(() => encodeCitySave(overBldsSave)).toThrow(
+      /pendingZoneDemolitions\.totalBuildingIds count out of range/i,
+    );
+
+    // 3. 伪造二进制流绕过编码器直接喂给解码器：累计格数超 65_536 与累计建筑数超 16_384 均立即抛错
+    const baseEncoded = encodeCitySave(baseSave);
+    const raw = gunzipSync(baseEncoded.bytes);
+    const sections = readSections(raw.subarray(SAVE_HEADER_BYTES));
+    const baseLocal = sections.get(7);
+    expect(baseLocal).toBeDefined();
+    if (!baseLocal) return;
+
+    const rebuildWithLocalTail = (extTail: Uint8Array): Uint8Array => {
+      const mergedLocal = new Uint8Array(baseLocal.byteLength + extTail.byteLength);
+      mergedLocal.set(baseLocal, 0);
+      mergedLocal.set(extTail, baseLocal.byteLength);
+
+      const payloadWriter = new ByteWriter(mergedLocal.byteLength + 128);
+      for (const [id, bytes] of sections.entries()) {
+        writeSection(payloadWriter, id, id === 7 ? mergedLocal : bytes);
+      }
+      const payload = payloadWriter.toUint8Array();
+      const nextRaw = new Uint8Array(SAVE_HEADER_BYTES + payload.byteLength);
+      nextRaw.set(raw.subarray(0, SAVE_HEADER_BYTES), 0);
+      const view = new DataView(nextRaw.buffer);
+      view.setUint32(32, payload.byteLength >>> 0, true);
+      view.setUint32(36, crc32(payload) >>> 0, true);
+      nextRaw.set(payload, SAVE_HEADER_BYTES);
+      return gzipSync(nextRaw, { mtime: 0 });
+    };
+
+    // 伪造 2 条 pendingZoneDemolitions，每条 40_000 格
+    const badTilesTail = new ByteWriter(160_064);
+    badTilesTail.writeU16(2);
+    for (let item = 0; item < 2; item++) {
+      badTilesTail.writeU32(item + 1);
+      badTilesTail.writeSafeInt64(10_000);
+      badTilesTail.writeU32(40_000);
+      for (let t = 0; t < 40_000; t++) badTilesTail.writeU16(t);
+      badTilesTail.writeU16(0);
+    }
+    badTilesTail.writeU16(0);
+    expect(() => decodeCitySave(rebuildWithLocalTail(badTilesTail.toUint8Array()))).toThrow(
+      /pendingZoneDemolitions\.totalZoneTiles count out of range/i,
+    );
+
+    // 伪造 2 条 pendingZoneDemolitions，每条 10_000 栋建筑
+    const badBldsTail = new ByteWriter(80_064);
+    badBldsTail.writeU16(2);
+    for (let item = 0; item < 2; item++) {
+      badBldsTail.writeU32(item + 1);
+      badBldsTail.writeSafeInt64(10_000);
+      badBldsTail.writeU32(0);
+      badBldsTail.writeU16(10_000);
+      for (let b = 0; b < 10_000; b++) badBldsTail.writeU32(b + 1);
+    }
+    badBldsTail.writeU16(0);
+    expect(() => decodeCitySave(rebuildWithLocalTail(badBldsTail.toUint8Array()))).toThrow(
+      /pendingZoneDemolitions\.totalBuildingIds count out of range/i,
+    );
+  });
 });

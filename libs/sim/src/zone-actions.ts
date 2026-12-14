@@ -38,6 +38,7 @@ import {
   getRoadSegmentTiles,
   isZoneForestPaid,
   markBuildingDerivedDirty,
+  removeBuilding,
   removeConstruction,
   setZoneForestPaid,
   SIM_MAP_SIZE,
@@ -151,6 +152,8 @@ export interface ZoneUndoHandle {
   readonly paid: number;
   readonly tileSnapshots: readonly ZoneTileUndoSnapshot[];
   readonly buildingSnapshots: readonly ZoneBuildingUndoSnapshot[];
+  /** 划区确认前已落在受影响格位上的建筑 ID 升序列表（用于区分撤销期内新长出的建筑）。 */
+  readonly preExistingBuildingIds: readonly number[];
   undone: boolean;
 }
 
@@ -160,6 +163,7 @@ export interface ZoneSyncDelta {
   readonly expenseReported: number;
   readonly zonePatches: ZonePatch[];
   readonly buildingsUpsert: SyncBuilding[];
+  readonly buildingsRemove: number[];
   readonly constructionsUpsert: SyncConstruction[];
   readonly cancelledConstructionIds: number[];
 }
@@ -740,13 +744,16 @@ function pruneOverwrittenPendingZoneDemolitions(
 function applyZoneTileChanges(
   state: CitySimState,
   preview: ZoneBrushPreview,
-): ZoneTileUndoSnapshot[] {
+): { snapshots: ZoneTileUndoSnapshot[]; preExistingBuildingIds: number[] } {
   const targetZCode = encodeZoneType(preview.zone);
   const targetDCode = encodeDensityTier(preview.densityCap);
   const snapshots: ZoneTileUndoSnapshot[] = [];
   const changedTileSet = new Set<number>();
+  const existingBuildingSet = new Set<number>();
   for (const tile of preview.tiles) {
     if (tile.action === 'unchanged') continue;
+    const bId = state.buildingGrid[tile.tileIndex] ?? 0;
+    if (bId > 0) existingBuildingSet.add(bId);
     snapshots.push({
       tileIndex: tile.tileIndex,
       prevZoneCode: state.zoneGrid[tile.tileIndex] ?? 0,
@@ -761,7 +768,10 @@ function applyZoneTileChanges(
     }
   }
   pruneOverwrittenPendingZoneDemolitions(state, changedTileSet);
-  return snapshots;
+  return {
+    snapshots,
+    preExistingBuildingIds: Array.from(existingBuildingSet).sort((a, b) => a - b),
+  };
 }
 
 function captureBuildingUndoSnapshot(
@@ -802,8 +812,7 @@ function createZoneUndoWindowConstruction(
   totalCost: number,
   simNowMs: number,
   undoUntil: number,
-): SyncConstruction | undefined {
-  if (totalCost <= 0) return undefined;
+): SyncConstruction {
   const id = allocateObjectId(state);
   const c: SyncConstruction = {
     id,
@@ -835,7 +844,7 @@ export function applyZoneBrush(
   const failure = validateZoneBrushApply(preview);
   if (failure) return failure;
 
-  const tileSnapshots = applyZoneTileChanges(state, preview);
+  const { snapshots: tileSnapshots, preExistingBuildingIds } = applyZoneTileChanges(state, preview);
   const exprop = expropriateBuildingsOnRezone(state, preview.expropriatedBuildingIds, simNowMs);
 
   state.money -= preview.totalCost;
@@ -853,16 +862,16 @@ export function applyZoneBrush(
     simNowMs,
     undoUntil,
   );
-  const batchId = undoConstruction ? undoConstruction.id : allocateObjectId(state);
 
   const undoHandle: ZoneUndoHandle = {
-    batchId,
-    ...(undoConstruction ? { undoConstructionId: undoConstruction.id } : {}),
+    batchId: undoConstruction.id,
+    undoConstructionId: undoConstruction.id,
     startedAt: simNowMs,
     undoUntil,
     paid: preview.totalCost,
     tileSnapshots,
     buildingSnapshots: exprop.snapshots,
+    preExistingBuildingIds,
     undone: false,
   };
 
@@ -875,14 +884,38 @@ export function applyZoneBrush(
       expenseReported: preview.totalCost,
       zonePatches: deltaPatches,
       buildingsUpsert: exprop.upserts,
-      constructionsUpsert: undoConstruction ? [undoConstruction] : [],
+      buildingsRemove: [],
+      constructionsUpsert: [undoConstruction],
       cancelledConstructionIds: [],
     },
   };
 }
 
+function removeBuildingsGrownDuringUndoWindow(
+  state: CitySimState,
+  handle: ZoneUndoHandle,
+): number[] {
+  const preExisting = new Set<number>(handle.preExistingBuildingIds);
+  for (const snap of handle.buildingSnapshots) {
+    preExisting.add(snap.id);
+  }
+  const grownIds = new Set<number>();
+  for (const snap of handle.tileSnapshots) {
+    const bId = state.buildingGrid[snap.tileIndex] ?? 0;
+    if (bId > 0 && !preExisting.has(bId)) {
+      grownIds.add(bId);
+    }
+  }
+  const removed = Array.from(grownIds).sort((a, b) => a - b);
+  for (const bId of removed) {
+    removeBuilding(state, bId);
+  }
+  return removed;
+}
+
 /**
- * 10 秒内全额撤销划区操作：恢复资金、分区格、预付清林标记与被征收楼宇状态及人口/岗位。
+ * 10 秒内全额撤销划区操作：恢复资金、分区格、预付清林标记与被征收楼宇状态及人口/岗位，
+ * 并清理撤销窗口期内新长在受影响格位上的建筑。
  */
 export function undoZoneAction(
   state: CitySimState,
@@ -902,6 +935,7 @@ export function undoZoneAction(
     state.densityGrid[snap.tileIndex] = snap.prevDensityCode;
     setZoneForestPaid(state, snap.tileIndex, snap.prevPaidForest);
   }
+  const buildingsRemove = removeBuildingsGrownDuringUndoWindow(state, handle);
   const buildingsUpsert = restoreBuildingUndoSnapshots(state, handle.buildingSnapshots);
   const cancelledConstructionIds: number[] = [];
   if (
@@ -927,6 +961,7 @@ export function undoZoneAction(
       expenseReported: 0,
       zonePatches: deltaPatches,
       buildingsUpsert,
+      buildingsRemove,
       constructionsUpsert: [],
       cancelledConstructionIds,
     },
@@ -1133,6 +1168,7 @@ export function applyZoneOrBuildingDemolish(
       expenseReported: 0,
       zonePatches: [],
       buildingsUpsert: marked.buildingsUpsert,
+      buildingsRemove: [],
       constructionsUpsert: marked.constructionsUpsert,
       cancelledConstructionIds: [],
     },
@@ -1174,6 +1210,7 @@ export function undoZoneOrBuildingDemolish(
       expenseReported: 0,
       zonePatches: [],
       buildingsUpsert,
+      buildingsRemove: [],
       constructionsUpsert: [],
       cancelledConstructionIds,
     },

@@ -805,4 +805,61 @@ describe('city-sim-bridge 城市模拟桥接层', () => {
     expect(snapAfter.simTime).toBe(5);
     expect(snapAfter.buildings).toBe(snapBefore.buildings);
   });
+
+  it('缺陷 7：搬空 120 秒期间常规帧不逐秒入队 buildingsUpsert 且不重建静态建筑列表，到期时正常移除', () => {
+    const terrain = makeFlatTerrain();
+    const session = createCitySimSession({
+      terrain,
+      money: 2_000_000,
+      level: 3,
+      clockOriginMs: 0,
+    });
+    const st = session.getState();
+    upsertBuilding(st, {
+      id: 401,
+      type: 'residential',
+      anchorX: 10,
+      anchorY: 10,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [16, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'vacating',
+      statusSince: 10_000,
+    });
+    st.jobAssignments.push({
+      residentialId: 401,
+      employerId: 402,
+      edu: 0,
+      count: 16,
+      transitRatioBps: 0,
+      commuteMinutes: 5,
+    });
+    session.notifyStateMutated(undefined, 10_000);
+
+    const initialSnap = session.getRenderSnapshot(10_000);
+    // 10s..59s（未跨 60s 整点）逐秒推进 49 帧：绝不产出 syncChanges，静态列表引用全程复用
+    for (let sec = 11; sec <= 59; sec += 1) {
+      const nowMs = sec * 1_000;
+      const step = session.stepFrame(nowMs);
+      expect(step.syncChanges).toBeNull();
+      const snap = session.getRenderSnapshot(nowMs);
+      expect(snap.buildings).toBe(initialSnap.buildings);
+    }
+
+    // 130s（statusSince 10s + 120s 到期）：产出 vacating_removed 与 buildingsRemove: [401]
+    const expired = session.stepFrame(130_000);
+    expect(expired.events.some((e) => e.type === 'vacating_removed' && e.objectId === 401)).toBe(
+      true,
+    );
+    expect(expired.syncChanges?.buildingsRemove).toEqual([401]);
+    expect(st.buildings.has(401)).toBe(false);
+  });
 });

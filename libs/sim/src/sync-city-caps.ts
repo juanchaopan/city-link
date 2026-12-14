@@ -9,7 +9,7 @@ import type { SyncBuilding, SyncFacilityObject } from '@city-link/protocol';
 import { isOfficeCategory } from './building-catalog';
 import { BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
-import { ceilDiv, mulDivFloor } from './fixed-math';
+import { ceilDiv } from './fixed-math';
 import { computeNewResidentEducationBps } from './sim-helpers';
 import { hasActiveRewardBuilding } from './sync-costs';
 import { sumTuple4 } from './sync-building-verify';
@@ -101,6 +101,7 @@ export function capCityEducation(
 
 /** 某楼某星岗位在「该星及以上」学历配额组中占用的比例（bps）。 */
 function jobWeightBps(b: SyncBuilding, star: number, group: number, flags: JobCapFlags): number {
+  if (group === 0) return BPS_SCALE;
   if (
     star === 2 &&
     (group === 1 || group === 2) &&
@@ -113,52 +114,43 @@ function jobWeightBps(b: SyncBuilding, star: number, group: number, flags: JobCa
   return BPS_SCALE;
 }
 
-function weightedJobs(raw: number, bps: number): number {
-  return bps === BPS_SCALE ? raw : mulDivFloor(raw, bps, BPS_SCALE);
-}
-
-/** 占用不超过 `weight` 的最大原始岗位数。 */
-function maxRawJobsForWeight(weight: number, bps: number): number {
-  return bps === BPS_SCALE ? weight : ceilDiv((weight + 1) * BPS_SCALE, bps) - 1;
-}
-
-function sumGroupDemand(
+/** 汇总某学历组内所有参与核对的岗位占用量（bps 精算单位，消除单栋向下取整丢失）。 */
+function sumGroupDemandUnits(
   buildings: readonly SyncBuilding[],
   group: number,
   flags: JobCapFlags,
 ): number {
-  let demand = 0;
+  let demandUnits = 0;
   for (const b of buildings) {
     for (let star = group; star < 4; star++) {
-      demand += weightedJobs(b.jobsByStars[star] ?? 0, jobWeightBps(b, star, group, flags));
+      const raw = b.jobsByStars[star] ?? 0;
+      if (raw > 0) demandUnits += raw * jobWeightBps(b, star, group, flags);
     }
   }
-  return demand;
+  return demandUnits;
 }
 
-/** 按建筑顺序削减某星岗位，直至多占的配额削完；返回仍未削完的配额。 */
-function cutStarJobs(
+/** 按建筑顺序以 bps 单位精确削减某星岗位，直至多占配额削完；返回仍未削完的 bps 单位。 */
+function cutStarJobsUnits(
   buildings: SyncBuilding[],
-  target: { star: number; group: number; excess: number },
+  target: { star: number; group: number; excessUnits: number },
   flags: JobCapFlags,
 ): number {
   const { star, group } = target;
-  let remaining = target.excess;
-  for (let i = 0; i < buildings.length && remaining > 0; i++) {
+  let remainingUnits = target.excessUnits;
+  for (let i = 0; i < buildings.length && remainingUnits > 0; i++) {
     const b = buildings[i];
     if (!b) continue;
     const bps = jobWeightBps(b, star, group, flags);
     const raw = b.jobsByStars[star] ?? 0;
-    const weight = weightedJobs(raw, bps);
-    if (weight <= 0) continue;
-    const keepWeight = weight - Math.min(weight, remaining);
-    const keepRaw = Math.min(raw, maxRawJobsForWeight(keepWeight, bps));
-    remaining -= weight - weightedJobs(keepRaw, bps);
+    if (bps <= 0 || raw <= 0) continue;
+    const cutRaw = Math.min(raw, ceilDiv(remainingUnits, bps));
+    remainingUnits = Math.max(0, remainingUnits - cutRaw * bps);
     const jobsByStars: Tuple4 = [...b.jobsByStars];
-    jobsByStars[star] = keepRaw;
+    jobsByStars[star] = raw - cutRaw;
     buildings[i] = { ...b, jobsByStars };
   }
-  return remaining;
+  return remainingUnits;
 }
 
 function capJobGroup(
@@ -167,19 +159,19 @@ function capJobGroup(
   eduLimit: number,
   flags: JobCapFlags,
 ): boolean {
-  let excess = sumGroupDemand(buildings, group, flags) - eduLimit;
-  const hadExcess = excess > 0;
-  for (let star = group; star < 4 && excess > 0; star++) {
-    excess = cutStarJobs(buildings, { star, group, excess }, flags);
+  let excessUnits = sumGroupDemandUnits(buildings, group, flags) - eduLimit * BPS_SCALE;
+  const hadExcess = excessUnits > 0;
+  for (let star = group; star < 4 && excessUnits > 0; star++) {
+    excessUnits = cutStarJobsUnits(buildings, { star, group, excessUnits }, flags);
   }
   return hadExcess;
 }
 
 /**
  * 全城岗位按学历累计核验（需已完成学历比例核验）：
- * - 4★ 岗位 ≤ 大学人数，3★+4★ ≤ 中学+大学，2★+3★+4★ ≤ 小学+中学+大学；
- * - 有活跃会展中心时办公类 3★/4★ 学历需求按放宽后的比例折算；
- * - 有活跃职业技术学院时工业类 3★ 岗位不占小学及以上与中学及以上配额，没上学和小学居民均可胜任。
+ * - 4★ 岗位 ≤ 大学人数，3★+4★ ≤ 中学+大学，2★+3★+4★ ≤ 小学+中学+大学，全星总岗位 ≤ 全城总人口；
+ * - 有活跃会展中心时办公类 3★/4★ 学历需求按 bps 精算放宽（全城总人口门槛不放宽）；
+ * - 有活跃职业技术学院时工业类 3★ 岗位不占小学及以上与中学及以上配额，但仍计入全城总人口上限。
  * 超额部分按建筑顺序自超额星级向下削减。
  */
 export function capCityJobsByEducation(
@@ -196,7 +188,7 @@ export function capCityJobsByEducation(
   };
   let capped = false;
   let eduAtOrAbove = 0;
-  for (let group = 3; group >= 1; group--) {
+  for (let group = 3; group >= 0; group--) {
     eduAtOrAbove += edu[group] ?? 0;
     capped = capJobGroup(next, group, eduAtOrAbove, flags) || capped;
   }

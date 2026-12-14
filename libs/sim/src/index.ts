@@ -427,6 +427,8 @@ export type {
   VerifiedSaleCaps,
   VerifiedTotals,
   VerifiedZoneTileCounts,
+  VerifiedZoneUndoRun,
+  VerifiedZoneUndoWindow,
 } from './verified-codec';
 export {
   applyZonePatches,

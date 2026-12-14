@@ -4,6 +4,7 @@ import type {
   RoadGrade,
   SyncConstruction,
   SyncFacilityObject,
+  TaxByClass,
 } from '@city-link/protocol';
 import {
   type ActionFailure,
@@ -249,6 +250,10 @@ export type MapInspectResult =
 
 export interface BuildSyncSink {
   enqueueLocalChanges(input: BuildSyncBatchInput): unknown;
+  recordLocalTaxAccrual?(delta: {
+    readonly moneyDelta: number;
+    readonly taxByClass: TaxByClass;
+  }): void;
   readonly saveManager?: {
     markDirty(): void;
     loadLocal?: () => { readonly data: CitySaveData } | null;
@@ -1162,10 +1167,15 @@ function executeUndoZoneEntry(
   nowMs: number,
 ): BuildUndoResult {
   const state = rt.session.getState();
+  const affectedBuildingIds = new Set<number>(handle.buildingSnapshots.map((snap) => snap.id));
+  for (const snap of handle.tileSnapshots) {
+    const bId = state.buildingGrid[snap.tileIndex] ?? 0;
+    if (bId > 0) affectedBuildingIds.add(bId);
+  }
   const dirtyTiles = collectZoneAndBuildingDirtyTiles(
     state,
     handle.tileSnapshots.map((snap) => snap.tileIndex),
-    handle.buildingSnapshots.map((snap) => snap.id),
+    affectedBuildingIds,
   );
   const result = undoZoneAction(state, handle, nowMs);
   if (!result.ok) {

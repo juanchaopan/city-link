@@ -1439,4 +1439,81 @@ describe('SyncController 城市同步主控器', () => {
     expect(serverMoney).toBe(sim.getState().money);
     sync.dispose();
   });
+
+  it('recordLocalTaxAccrual 不拆独立批次、首发送失败重试不丢不重，且不影响已入队操作', async () => {
+    let attempts = 0;
+    const seenTax: number[] = [];
+    const seenBatchIds: string[] = [];
+    const syncCity = vi.fn((req: SyncCityInput) => {
+      attempts += 1;
+      seenBatchIds.push(req.batchId);
+      seenTax.push(
+        req.taxReportedByClass.residential +
+          req.taxReportedByClass.commercial +
+          req.taxReportedByClass.industrial +
+          req.taxReportedByClass.agricultural,
+      );
+      if (attempts === 1) {
+        return Promise.reject(new GameClientError({ kind: 'network', message: 'offline' }));
+      }
+      return Promise.resolve(makeSyncResult({ syncSeq: attempts }));
+    });
+
+    const controller = createSyncController({
+      cityId: 'p1_tax_retry',
+      sessionId: 'sess-1',
+      syncSeq: 0,
+      money: 100_000,
+      creditsApplied: 0,
+      client: { syncCity, listCredits: vi.fn() },
+      kvStorage: createTestKv(),
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    // 先入队一笔修路操作（-5_000）
+    controller.enqueueLocalChanges({ moneyDelta: -5_000, expenseReported: 5_000 });
+    expect(controller.getStatus().pendingBatchCount).toBe(1);
+    expect(controller.getStatus().money).toBe(95_000);
+
+    // 两次整点税累计（+1_200, +1_800）-> 立即更新逻辑资金至 98_000，不增加队列批次数
+    controller.recordLocalTaxAccrual({
+      moneyDelta: 1_200,
+      taxByClass: { residential: 1_200, commercial: 0, industrial: 0, agricultural: 0 },
+    });
+    controller.recordLocalTaxAccrual({
+      moneyDelta: 1_800,
+      taxByClass: { residential: 1_000, commercial: 800, industrial: 0, agricultural: 0 },
+    });
+    expect(controller.getStatus().pendingBatchCount).toBe(1);
+    expect(controller.getStatus().money).toBe(98_000);
+
+    // 首次同步网络失败：已合并进首批（tax=3_000, moneyDelta=-2_000），保留原 batchId 待重试
+    await controller.syncNow();
+    expect(attempts).toBe(1);
+    expect(seenTax).toEqual([3_000]);
+    expect(controller.getStatus().pendingBatchCount).toBe(1);
+
+    // 退避重试前又产生第 3 小时税 +500：不得污染已发过一次的 batchId，留待下一批上发
+    controller.recordLocalTaxAccrual({
+      moneyDelta: 500,
+      taxByClass: { residential: 500, commercial: 0, industrial: 0, agricultural: 0 },
+    });
+    expect(controller.getStatus().money).toBe(98_500);
+
+    // 重试恢复：第 1 批以相同 batchId 与原税额 3_000 成功确认，不重复不丢失
+    await controller.onNetworkOnline();
+    expect(attempts).toBe(2);
+    expect(seenBatchIds[1]).toBe(seenBatchIds[0]);
+    expect(seenTax).toEqual([3_000, 3_000]);
+    expect(controller.getStatus().pendingBatchCount).toBe(0);
+
+    // 下次 syncNow 把期间新累加的 +500 单独送上
+    await controller.syncNow();
+    expect(attempts).toBe(3);
+    expect(seenTax).toEqual([3_000, 3_000, 500]);
+    expect(controller.getStatus().money).toBe(98_500);
+
+    controller.dispose();
+  });
 });

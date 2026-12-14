@@ -1009,15 +1009,23 @@ function enqueueStepSyncUpdates(
   stepRes: ReturnType<CitySimSession['stepFrame']>,
 ): void {
   if (!rt.syncSink) return;
-  const hourlyTax = rt.simSession.consumePendingHourlyTax() ?? stepRes.hourlyTaxDelta;
-  if (!stepRes.syncChanges && !hourlyTax) return;
-  rt.syncSink.enqueueLocalChanges({
-    ...(hourlyTax
-      ? { moneyDelta: hourlyTax.moneyDelta, taxReportedByClass: hourlyTax.taxByClass }
-      : {}),
-    ...(stepRes.syncChanges ? { changes: stepRes.syncChanges } : {}),
-  });
-  rt.syncSink.saveManager?.markDirty();
+  const { hourlyTaxDelta, syncChanges } = stepRes;
+  if (hourlyTaxDelta) {
+    if (rt.syncSink.recordLocalTaxAccrual) {
+      rt.syncSink.recordLocalTaxAccrual(hourlyTaxDelta);
+    } else {
+      rt.syncSink.enqueueLocalChanges({
+        moneyDelta: hourlyTaxDelta.moneyDelta,
+        taxReportedByClass: hourlyTaxDelta.taxByClass,
+      });
+    }
+  }
+  if (syncChanges) {
+    rt.syncSink.enqueueLocalChanges({ changes: syncChanges });
+  }
+  if (hourlyTaxDelta || syncChanges) {
+    rt.syncSink.saveManager?.markDirty();
+  }
 }
 
 function stepSimForFrame(rt: BuildHostRuntime, nowMs: number): void {

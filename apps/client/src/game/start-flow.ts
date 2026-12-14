@@ -627,15 +627,6 @@ function attachCitySyncController(
       rt.activeSimSession?.cityId === city.cityId
         ? rt.activeSimSession.session.buildSyncSummaryReport()
         : { unmetDemand: {}, throughRouteCongestion: [] },
-    collectPeriodicInput: () => {
-      if (rt.activeSimSession?.cityId !== city.cityId) return null;
-      const tax = rt.activeSimSession.session.consumePendingHourlyTax();
-      if (!tax) return null;
-      return {
-        moneyDelta: tax.moneyDelta,
-        taxReportedByClass: tax.taxByClass,
-      };
-    },
     onBaselineLoaded: (save) => {
       handleBaselineSaveLoaded(rt, city.cityId, save);
     },

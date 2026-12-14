@@ -60,6 +60,7 @@ export function anySimSyncDeltaToBatchInput(
       changes: {
         zonePatches: delta.zonePatches,
         buildingsUpsert: delta.buildingsUpsert,
+        buildingsRemove: delta.buildingsRemove,
         constructionsUpsert: delta.constructionsUpsert,
         constructionsCancel: {
           cancelledIds: delta.cancelledConstructionIds,
@@ -126,7 +127,7 @@ export function mergeDemolishSyncBatchInput(
       objectsUpsert,
       objectsRemove: roadDelta.objectsRemove,
       buildingsUpsert,
-      buildingsRemove: roadDelta.buildingsRemove,
+      buildingsRemove: [...roadDelta.buildingsRemove, ...zoneDelta.buildingsRemove],
       constructionsUpsert,
       constructionsCancel: { cancelledIds, clientCancelledBorderConstructionIds: [] },
       clearedForestTiles: roadDelta.clearedForestTiles,
