@@ -18,7 +18,12 @@ import type {
   SyncRoadSegment,
   TaxByClass,
 } from '@city-link/protocol';
-import { encodeDensityTier, encodeZoneType } from './codec-sections';
+import {
+  decodeDensityTier,
+  decodeZoneType,
+  encodeDensityTier,
+  encodeZoneType,
+} from './codec-sections';
 import type { ClearedForestRun, TaxRateByClass } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE, CURRENCY_SUBUNIT_PER_YUAN } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
@@ -57,6 +62,7 @@ import {
   getEffectiveSegmentLength,
   getFacilityBuildCost,
   getFacilityConstructionSec,
+  getZoneTileBuildCost,
   hasActiveAgriTechPark,
   isKnownFacility,
   isObjectOperational,
@@ -332,13 +338,20 @@ function isSettledRoadUpgrade(
   return encodeRoadLevelCode(road.grade, road.elevated) === c.toLevel;
 }
 
-function pruneExpiredSettledRoadUpgrades(
+function pruneExpiredSettledConstructions(
   constructionsMap: Map<number, SyncConstruction>,
-  roadsMap: ReadonlyMap<number, SyncRoadSegment>,
+  entityMaps: {
+    objectsMap: ReadonlyMap<number, SyncFacilityObject>;
+    roadsMap: ReadonlyMap<number, SyncRoadSegment>;
+    railsMap: ReadonlyMap<number, SyncRailSegment>;
+  },
   serverNow: number,
 ): void {
   for (const [id, c] of constructionsMap.entries()) {
-    if (serverNow > c.undoUntil && isSettledRoadUpgrade(c, roadsMap)) {
+    if (
+      serverNow > c.undoUntil &&
+      (isSettledRoadUpgrade(c, entityMaps.roadsMap) || isZoneUndoWindowConstruction(c, entityMaps))
+    ) {
       constructionsMap.delete(id);
     }
   }
@@ -618,6 +631,21 @@ function computeCancelRefund(
   return mulDivFloor(prev.paid, Math.min(remainingMs, totalMs), totalMs);
 }
 
+interface ZoneUndoRollbackBudget {
+  releasedZoneCost: number;
+  releasedForestTiles: number;
+  revertedRezonePrevCost: number;
+  revertedRezoneWaivableCost: number;
+  waivedRezoneCost: number;
+}
+
+const BRUSH_ZONE_CODES: ReadonlySet<number> = new Set([
+  encodeZoneType('residential'),
+  encodeZoneType('commercial'),
+  encodeZoneType('industrial'),
+  encodeZoneType('agricultural'),
+]);
+
 interface ConstructionsCancelContext {
   constructionsMap: Map<number, SyncConstruction>;
   objectsMap: Map<number, SyncFacilityObject>;
@@ -631,6 +659,7 @@ interface ConstructionsCancelContext {
   clearedForestSet: Set<number>;
   paidForestCredit: { value: number };
   cancelledRoadCredits: RemovedRoadTileCreditMap;
+  zoneUndoBudget: ZoneUndoRollbackBudget;
   config: BalanceConfig;
 }
 
@@ -907,6 +936,53 @@ function cancelRoadBuildConstruction(
   return refund;
 }
 
+function consumeZoneUndoForestRefund(ctx: ConstructionsCancelContext, rem: number): number {
+  const perTile = ctx.config.money.clearForestPerTile;
+  const budget = ctx.zoneUndoBudget;
+  if (
+    rem <= 0 ||
+    perTile <= 0 ||
+    budget.releasedForestTiles <= 0 ||
+    ctx.paidForestCredit.value <= 0
+  ) {
+    return 0;
+  }
+  const availTiles = Math.min(budget.releasedForestTiles, ctx.paidForestCredit.value);
+  const fromForest = Math.min(rem, availTiles * perTile);
+  const usedTiles = Math.min(availTiles, ceilDiv(fromForest, perTile));
+  budget.releasedForestTiles -= usedTiles;
+  ctx.paidForestCredit.value -= usedTiles;
+  return fromForest;
+}
+
+function consumeZoneUndoRezoneRefund(budget: ZoneUndoRollbackBudget, rem: number): number {
+  if (rem <= 0 || budget.revertedRezonePrevCost <= 0) return 0;
+  const fromRezone = Math.min(rem, budget.revertedRezonePrevCost);
+  const waiver =
+    fromRezone === budget.revertedRezonePrevCost
+      ? budget.revertedRezoneWaivableCost
+      : mulDivFloor(budget.revertedRezoneWaivableCost, fromRezone, budget.revertedRezonePrevCost);
+  budget.revertedRezonePrevCost -= fromRezone;
+  budget.revertedRezoneWaivableCost -= waiver;
+  budget.waivedRezoneCost += waiver;
+  return fromRezone;
+}
+
+function cancelZoneUndoConstruction(ctx: ConstructionsCancelContext, refund: number): number {
+  if (refund <= 0) return 0;
+  const budget = ctx.zoneUndoBudget;
+  let rem = refund;
+  const fromZone = Math.min(rem, budget.releasedZoneCost);
+  budget.releasedZoneCost -= fromZone;
+  rem -= fromZone;
+
+  const fromForest = consumeZoneUndoForestRefund(ctx, rem);
+  rem -= fromForest;
+
+  const fromRezone = consumeZoneUndoRezoneRefund(budget, rem);
+  return fromZone + fromForest + fromRezone;
+}
+
 function cancelBuildConstruction(
   prev: SyncConstruction,
   ctx: ConstructionsCancelContext,
@@ -925,6 +1001,9 @@ function cancelBuildConstruction(
   }
   if (ctx.railsMap.delete(prev.objectId)) {
     return refund;
+  }
+  if (isZoneUndoWindowConstruction(prev, ctx)) {
+    return cancelZoneUndoConstruction(ctx, refund);
   }
   return 0;
 }
@@ -1399,6 +1478,7 @@ interface ConstructionsUpsertContext {
   remainingBuildForestCost: { value: number };
   remainingBuildForestCostById: Map<number, number>;
   remainingIndependentClearForestCost: { value: number };
+  remainingZoneBuildCost: { value: number };
   roadUpgradeCostFloor: { value: number };
   effectiveClearedForestTiles: number;
   roadUncoveredForestById: ReadonlyMap<number, number>;
@@ -1415,6 +1495,25 @@ function isClearForestConstruction(
   item: Pick<SyncConstruction, 'kind' | 'fromLevel' | 'toLevel'>,
 ): boolean {
   return item.kind === 'build' && item.fromLevel === 0 && item.toLevel === 0;
+}
+
+function isZoneUndoWindowConstruction(
+  item: Pick<SyncConstruction, 'id' | 'objectId' | 'kind' | 'fromLevel' | 'toLevel'>,
+  entityMaps: {
+    objectsMap: ReadonlyMap<number, SyncFacilityObject>;
+    roadsMap: ReadonlyMap<number, SyncRoadSegment>;
+    railsMap: ReadonlyMap<number, SyncRailSegment>;
+  },
+): boolean {
+  return (
+    item.kind === 'build' &&
+    item.fromLevel === 0 &&
+    item.toLevel === 1 &&
+    item.id === item.objectId &&
+    !entityMaps.objectsMap.has(item.objectId) &&
+    !entityMaps.roadsMap.has(item.objectId) &&
+    !entityMaps.railsMap.has(item.objectId)
+  );
 }
 
 function doesRoadOverlapVacating(
@@ -1482,7 +1581,7 @@ function resolveRoadConstructionDurationSec(
 }
 
 function resolveConstructionDurationMs(
-  item: Pick<SyncConstruction, 'objectId' | 'kind' | 'fromLevel' | 'toLevel' | 'paid'>,
+  item: Pick<SyncConstruction, 'id' | 'objectId' | 'kind' | 'fromLevel' | 'toLevel' | 'paid'>,
   ctx: ConstructionsUpsertContext,
 ): number {
   if (item.kind === 'demolish') return 0;
@@ -1504,6 +1603,9 @@ function resolveConstructionDurationMs(
   const road = ctx.roadsMap.get(item.objectId);
   if (road) {
     return resolveRoadConstructionDurationSec(item, road, ctx) * MS_PER_SEC;
+  }
+  if (isZoneUndoWindowConstruction(item, ctx)) {
+    return ctx.config.time.operation.undoWindowSec * MS_PER_SEC;
   }
   return 0;
 }
@@ -1543,7 +1645,10 @@ function clampConstructionFinishAt(
     }
     return startedAt;
   }
-  const speedupSec = Object.hasOwn(ctx.adSpeedups, item.id) ? (ctx.adSpeedups[item.id] ?? 0) : 0;
+  const speedupSec =
+    !isZoneUndoWindowConstruction(item, ctx) && Object.hasOwn(ctx.adSpeedups, item.id)
+      ? (ctx.adSpeedups[item.id] ?? 0)
+      : 0;
   const speedupMs = speedupSec * MS_PER_SEC;
   const minFinishAt = computeMinFinishAt(startedAt, durationMs, speedupMs);
   const maxDurationMs = resolveMaxConstructionDurationMs(item, durationMs, ctx);
@@ -1579,11 +1684,14 @@ function hasConstructionTarget(raw: SyncConstruction, ctx: ConstructionsUpsertCo
   if (raw.kind === 'demolish' && ctx.buildingsMap.has(raw.objectId)) {
     return true;
   }
-  return (
+  if (
     ctx.objectsMap.has(raw.objectId) ||
     ctx.roadsMap.has(raw.objectId) ||
     ctx.railsMap.has(raw.objectId)
-  );
+  ) {
+    return true;
+  }
+  return isZoneUndoWindowConstruction(raw, ctx) && ctx.remainingZoneBuildCost.value > 0;
 }
 
 function consumeFromCostMap(map: Map<number, number>, id: number, requested: number): number {
@@ -1623,6 +1731,9 @@ function allocateConstructionPaid(
     ctx.remainingIndependentClearForestCost.value -= paid;
   } else if (raw.kind === 'upgrade') {
     paid = consumeFromCostMap(ctx.remainingUpgradeCostByObjectId, raw.objectId, raw.paid);
+  } else if (isZoneUndoWindowConstruction(raw, ctx)) {
+    paid = Math.min(raw.paid, ctx.remainingZoneBuildCost.value);
+    ctx.remainingZoneBuildCost.value -= paid;
   } else {
     paid = allocateBuildConstructionPaid(raw, ctx);
   }
@@ -2002,10 +2113,31 @@ function isBuildingFootprintValid(raw: SyncBuilding): boolean {
   );
 }
 
-function isBuildingWithinMatchingZone(
+function isSameBuildingFootprintAndType(raw: SyncBuilding, prev: SyncBuilding): boolean {
+  return (
+    raw.anchorX === prev.anchorX &&
+    raw.anchorY === prev.anchorY &&
+    raw.width === prev.width &&
+    raw.depth === prev.depth &&
+    raw.type === prev.type
+  );
+}
+
+function isExemptVacatingBuilding(
+  raw: SyncBuilding,
+  prev: SyncBuilding | undefined,
+  sameExisting: boolean,
+  isBaselineRebuild: boolean,
+): boolean {
+  if (raw.status === 'vacating') return isBaselineRebuild || sameExisting;
+  return raw.status === 'demolishing' && sameExisting && prev?.status === 'vacating';
+}
+
+function isBuildingFootprintInZone(
   raw: SyncBuilding,
   zoneGrid: Uint8Array,
   densityGrid: Uint8Array,
+  allowHigherDensity: boolean,
 ): boolean {
   const expectedZone = encodeZoneType(raw.type);
   const reqDensity = encodeDensityTier(raw.density);
@@ -2013,12 +2145,26 @@ function isBuildingWithinMatchingZone(
     const rowStart = (raw.anchorY + dy) * MAP_GRID_SIZE + raw.anchorX;
     for (let dx = 0; dx < raw.width; dx++) {
       const idx = rowStart + dx;
-      if ((zoneGrid[idx] ?? 0) !== expectedZone || reqDensity > (densityGrid[idx] ?? 0)) {
-        return false;
-      }
+      if ((zoneGrid[idx] ?? 0) !== expectedZone) return false;
+      if (!allowHigherDensity && reqDensity > (densityGrid[idx] ?? 0)) return false;
     }
   }
   return true;
+}
+
+function isBuildingWithinMatchingZone(
+  raw: SyncBuilding,
+  prev: SyncBuilding | undefined,
+  zoneGrid: Uint8Array,
+  densityGrid: Uint8Array,
+  isBaselineRebuild: boolean,
+): boolean {
+  const sameExisting = prev !== undefined && isSameBuildingFootprintAndType(raw, prev);
+  if (isExemptVacatingBuilding(raw, prev, sameExisting, isBaselineRebuild)) return true;
+  const allowHigherDensity =
+    isBaselineRebuild ||
+    (sameExisting && encodeDensityTier(raw.density) <= encodeDensityTier(prev.density));
+  return isBuildingFootprintInZone(raw, zoneGrid, densityGrid, allowHigherDensity);
 }
 
 function hasBuildingOverlap(raw: SyncBuilding, occupied: Uint32Array): boolean {
@@ -2050,20 +2196,34 @@ interface BuildingApplyParams extends BuildingVerifyContext {
   zoneGrid: Uint8Array;
   densityGrid: Uint8Array;
   clearedForestSet: ReadonlySet<number>;
+  isBaselineRebuild: boolean;
   /** 本批需付清林费（或抵扣已预付清林费）的新踩森林格，仅传入地形时收集。 */
   requiredForestOut: Set<number> | undefined;
 }
 
 function isBuildingPlacementValid(
   raw: SyncBuilding,
-  ctx: { isOverCount: boolean; occupied: Uint32Array; params: BuildingApplyParams },
+  ctx: {
+    prev: SyncBuilding | undefined;
+    isOverCount: boolean;
+    occupied: Uint32Array;
+    params: BuildingApplyParams;
+  },
   clips: ClipCollector,
 ): boolean {
   if (!isBuildingFootprintValid(raw)) {
     clips.add('BUILDING_FOOTPRINT_INVALID');
   } else if (ctx.isOverCount) {
     clips.add('BUILDING_COUNT_CAPPED');
-  } else if (!isBuildingWithinMatchingZone(raw, ctx.params.zoneGrid, ctx.params.densityGrid)) {
+  } else if (
+    !isBuildingWithinMatchingZone(
+      raw,
+      ctx.prev,
+      ctx.params.zoneGrid,
+      ctx.params.densityGrid,
+      ctx.params.isBaselineRebuild,
+    )
+  ) {
     clips.add('BUILDING_OUTSIDE_ZONE');
   } else if (hasBuildingOverlap(raw, ctx.occupied)) {
     clips.add('BUILDING_OVERLAP');
@@ -2090,7 +2250,7 @@ function applyBuildingChanges(
   for (const raw of changes.buildingsUpsert) {
     const prev = buildingsMap.get(raw.id);
     const isOverCount = !prev && buildingsMap.size >= MAX_BUILDINGS_PER_CITY;
-    if (!isBuildingPlacementValid(raw, { isOverCount, occupied, params }, clips)) continue;
+    if (!isBuildingPlacementValid(raw, { prev, isOverCount, occupied, params }, clips)) continue;
     const clean = verifyBuildingUpsert(raw, params, clips);
     if (!clean) continue;
     if (prev) {
@@ -2192,12 +2352,165 @@ interface CoreEntityApplyResult {
   clearedForestSet: Set<number>;
   paidForestCredit: { value: number };
   uncoveredForestTiles: Set<number> | undefined;
+  waivedRezoneCost: number;
 }
 
-function initEntityMapsAndCancel(
+function createEmptyZoneUndoBudget(): ZoneUndoRollbackBudget {
+  return {
+    releasedZoneCost: 0,
+    releasedForestTiles: 0,
+    revertedRezonePrevCost: 0,
+    revertedRezoneWaivableCost: 0,
+    waivedRezoneCost: 0,
+  };
+}
+
+function hasAnyCancelledZoneUndo(
+  cancelledIdSet: ReadonlySet<number>,
+  constructionsMap: ReadonlyMap<number, SyncConstruction>,
+  entityMaps: {
+    objectsMap: ReadonlyMap<number, SyncFacilityObject>;
+    roadsMap: ReadonlyMap<number, SyncRoadSegment>;
+    railsMap: ReadonlyMap<number, SyncRailSegment>;
+  },
+): boolean {
+  for (const id of cancelledIdSet) {
+    const c = constructionsMap.get(id);
+    if (c && isZoneUndoWindowConstruction(c, entityMaps)) return true;
+  }
+  return false;
+}
+
+function stampBuildingZoneDensity(
+  b: SyncBuilding,
+  zoneCode: Uint8Array,
+  densityCode: Uint8Array,
+): void {
+  const zc = encodeZoneType(b.type);
+  const dc = encodeDensityTier(b.density);
+  for (let dy = 0; dy < b.depth; dy++) {
+    const row = (b.anchorY + dy) * MAP_GRID_SIZE + b.anchorX;
+    for (let dx = 0; dx < b.width; dx++) {
+      const idx = row + dx;
+      if (idx >= 0 && idx < MAP_TILE_COUNT) {
+        zoneCode[idx] = zc;
+        densityCode[idx] = dc;
+      }
+    }
+  }
+}
+
+function buildExistingBuildingZoneDensityGrids(buildings: readonly SyncBuilding[]): {
+  zoneCode: Uint8Array;
+  densityCode: Uint8Array;
+} {
+  const zoneCode = new Uint8Array(MAP_TILE_COUNT);
+  const densityCode = new Uint8Array(MAP_TILE_COUNT);
+  for (const b of buildings) {
+    stampBuildingZoneDensity(b, zoneCode, densityCode);
+  }
+  return { zoneCode, densityCode };
+}
+
+interface ZoneUndoTileDiffContext {
+  terrain: SimTerrainView | undefined;
+  clearedForestSet: ReadonlySet<number>;
+  bldZoneCode: Uint8Array;
+  bldDensityCode: Uint8Array;
+  config: BalanceConfig;
+}
+
+function isReleasedBrushForestTile(
+  tile: number,
+  prevZ: number,
+  ctx: ZoneUndoTileDiffContext,
+): boolean {
+  return (
+    BRUSH_ZONE_CODES.has(prevZ) &&
+    ctx.terrain !== undefined &&
+    isTerrainSurfaceForest(ctx.terrain.surface[tile] ?? 0) &&
+    !ctx.clearedForestSet.has(tile)
+  );
+}
+
+function isTileRezoneUndoWaivable(
+  tile: number,
+  codes: { prevD: number; nextZ: number; nextD: number },
+  ctx: ZoneUndoTileDiffContext,
+): boolean {
+  if (codes.nextD <= codes.prevD) return true;
+  return (
+    (ctx.bldZoneCode[tile] ?? 0) === codes.nextZ && (ctx.bldDensityCode[tile] ?? 0) >= codes.nextD
+  );
+}
+
+function accumulateZoneUndoTileDiff(
+  tile: number,
+  codes: { prevZ: number; prevD: number; nextZ: number; nextD: number },
+  ctx: ZoneUndoTileDiffContext,
+  budget: ZoneUndoRollbackBudget,
+): void {
+  const { prevZ, prevD, nextZ, nextD } = codes;
+  if (prevZ === 0 || (prevZ === nextZ && prevD === nextD)) return;
+  const prevCost = getZoneTileBuildCost(
+    decodeZoneType(prevZ),
+    decodeDensityTier(prevD),
+    ctx.config,
+  );
+  if (nextZ === 0) {
+    budget.releasedZoneCost += prevCost;
+    if (isReleasedBrushForestTile(tile, prevZ, ctx)) budget.releasedForestTiles += 1;
+    return;
+  }
+  const nextCost = getZoneTileBuildCost(
+    decodeZoneType(nextZ),
+    decodeDensityTier(nextD),
+    ctx.config,
+  );
+  if (nextZ === prevZ) {
+    if (nextCost < prevCost) budget.releasedZoneCost += prevCost - nextCost;
+    return;
+  }
+  budget.revertedRezonePrevCost += prevCost;
+  if (isTileRezoneUndoWaivable(tile, codes, ctx)) {
+    budget.revertedRezoneWaivableCost += nextCost;
+  }
+}
+
+function computeZoneUndoRollbackBudget(
   params: EntityChangesParams,
-  clips: ClipCollector,
-): {
+  zoneResult: ReturnType<typeof applyZonePatches>,
+  clearedForestSet: ReadonlySet<number>,
+): ZoneUndoRollbackBudget {
+  const budget = createEmptyZoneUndoBudget();
+  const prevZoneGrid = new Uint8Array(MAP_TILE_COUNT);
+  const prevDensityGrid = new Uint8Array(MAP_TILE_COUNT);
+  for (const patch of params.baseState.zonePatches) {
+    const end = Math.min(MAP_TILE_COUNT, patch.start + patch.count);
+    prevZoneGrid.fill(encodeZoneType(patch.zone), patch.start, end);
+    prevDensityGrid.fill(encodeDensityTier(patch.densityCap), patch.start, end);
+  }
+  const bldGrids = buildExistingBuildingZoneDensityGrids(params.baseState.buildings);
+  const ctx = {
+    terrain: params.terrain,
+    clearedForestSet,
+    bldZoneCode: bldGrids.zoneCode,
+    bldDensityCode: bldGrids.densityCode,
+    config: params.config,
+  };
+  for (let tile = 0; tile < MAP_TILE_COUNT; tile++) {
+    const prevZ = prevZoneGrid[tile] ?? 0;
+    const prevD = prevDensityGrid[tile] ?? 0;
+    const nextZ = zoneResult.zoneGrid[tile] ?? 0;
+    const nextD = zoneResult.densityGrid[tile] ?? 0;
+    if (prevZ !== nextZ || prevD !== nextD) {
+      accumulateZoneUndoTileDiff(tile, { prevZ, prevD, nextZ, nextD }, ctx, budget);
+    }
+  }
+  return budget;
+}
+
+interface InitialEntityMaps {
   objectsMap: Map<number, SyncFacilityObject>;
   roadsMap: Map<number, SyncRoadSegment>;
   railsMap: Map<number, SyncRailSegment>;
@@ -2207,7 +2520,14 @@ function initEntityMapsAndCancel(
   clearedForestSet: Set<number>;
   paidForestCredit: { value: number };
   cancelledRoadCredits: RemovedRoadTileCreditMap;
-} {
+  waivedRezoneCost: number;
+}
+
+function initEntityMapsAndCancel(
+  params: EntityChangesParams,
+  zoneResult: ReturnType<typeof applyZonePatches>,
+  clips: ClipCollector,
+): InitialEntityMaps {
   const { baseState, changes } = params;
   const objectsMap = indexById(baseState.objects);
   const roadsMap = indexById(baseState.roads);
@@ -2221,6 +2541,10 @@ function initEntityMapsAndCancel(
     ...changes.constructionsCancel.cancelledIds,
     ...changes.constructionsCancel.clientCancelledBorderConstructionIds,
   ]);
+  const entityMaps = { objectsMap, roadsMap, railsMap };
+  const zoneUndoBudget = hasAnyCancelledZoneUndo(cancelledIdSet, constructionsMap, entityMaps)
+    ? computeZoneUndoRollbackBudget(params, zoneResult, clearedForestSet)
+    : createEmptyZoneUndoBudget();
   const validCancelRefund = applyConstructionsCancel(
     {
       constructionsMap,
@@ -2235,11 +2559,12 @@ function initEntityMapsAndCancel(
       clearedForestSet,
       paidForestCredit,
       cancelledRoadCredits,
+      zoneUndoBudget,
       config: params.config,
     },
     clips,
   );
-  pruneExpiredSettledRoadUpgrades(constructionsMap, roadsMap, params.serverNow);
+  pruneExpiredSettledConstructions(constructionsMap, entityMaps, params.serverNow);
   return {
     objectsMap,
     roadsMap,
@@ -2250,6 +2575,7 @@ function initEntityMapsAndCancel(
     clearedForestSet,
     paidForestCredit,
     cancelledRoadCredits,
+    waivedRezoneCost: zoneUndoBudget.waivedRezoneCost,
   };
 }
 
@@ -2275,10 +2601,11 @@ function prepareForestTracking(
 
 function applyInfraAndFacilities(
   params: EntityChangesParams,
+  zoneResult: ReturnType<typeof applyZonePatches>,
   clips: ClipCollector,
 ): CoreEntityApplyResult {
   const { changes, config, terrain, serverNow, adSpeedups } = params;
-  const init = initEntityMapsAndCancel(params, clips);
+  const init = initEntityMapsAndCancel(params, zoneResult, clips);
   const { roadsMap, railsMap, objectsMap, constructionsMap, cancelledIdSet, clearedForestSet } =
     init;
   const forestCtx = prepareForestTracking(terrain, roadsMap, objectsMap, clearedForestSet);
@@ -2321,6 +2648,7 @@ function applyInfraAndFacilities(
     clearedForestSet,
     paidForestCredit: init.paidForestCredit,
     uncoveredForestTiles: forestCtx.requiredForestOut,
+    waivedRezoneCost: init.waivedRezoneCost,
   };
 }
 
@@ -2405,6 +2733,7 @@ function applyConstructionsAfterBuildings(
   params: EntityChangesParams,
   core: CoreEntityApplyResult,
   buildings: readonly SyncBuilding[],
+  zoningBuildCostFloor: number,
   clips: ClipCollector,
 ): { clearForestCostFloor: number; roadUpgradeCostFloor: number; nextPaidForestCredit: number } {
   const forest = reconcileForestClearing(params, core);
@@ -2431,6 +2760,7 @@ function applyConstructionsAfterBuildings(
         buildForestCostMap(core.facilityUncoveredForestById, perForestTile),
       ),
       remainingIndependentClearForestCost: { value: forest.extraPaidForestTiles * perForestTile },
+      remainingZoneBuildCost: { value: Math.max(0, zoningBuildCostFloor) },
       roadUpgradeCostFloor,
       effectiveClearedForestTiles: forest.effectiveClearedForestTiles,
       roadUncoveredForestById: core.infra.roadUncoveredForestById,
@@ -2557,6 +2887,7 @@ function applyVerifiedBuildings(
       zoneGrid: zoneResult.zoneGrid,
       densityGrid: zoneResult.densityGrid,
       clearedForestSet: core.clearedForestSet,
+      isBaselineRebuild: params.isBaselineRebuild ?? false,
       requiredForestOut: core.uncoveredForestTiles,
     },
     clips,
@@ -2581,12 +2912,24 @@ function applyAllEntityChanges(
     config,
   );
   if (zoneResult.truncated) clips.add('ZONE_PATCH_LIMIT_EXCEEDED');
-  const core = applyInfraAndFacilities(params, clips);
+  const core = applyInfraAndFacilities(params, zoneResult, clips);
+  if (core.waivedRezoneCost > 0) {
+    zoneResult.zoningBuildCostFloor = Math.max(
+      0,
+      zoneResult.zoningBuildCostFloor - core.waivedRezoneCost,
+    );
+  }
   prepayZoneForest(params, zoneResult, core);
   const { buildings, hasAgriTechPark } = applyVerifiedBuildings(params, core, zoneResult, clips);
   restoreBaselineZoneForestCredit(params, zoneResult, core);
   const { clearForestCostFloor, roadUpgradeCostFloor, nextPaidForestCredit } =
-    applyConstructionsAfterBuildings(params, core, buildings, clips);
+    applyConstructionsAfterBuildings(
+      params,
+      core,
+      buildings,
+      zoneResult.zoningBuildCostFloor,
+      clips,
+    );
   return finalizeAllEntityChanges(params, core, zoneResult, buildings, {
     clearForestCostFloor,
     roadUpgradeCostFloor,

@@ -1,8 +1,13 @@
 import type { SyncBuilding, SyncFacilityObject } from '@city-link/protocol';
 import { describe, expect, it } from 'vitest';
-import { computeLocalMarket, getBuildingMissingChannel } from './local-market';
+import {
+  beginHourlyLocalMarketPhase,
+  computeLocalMarket,
+  finishHourlyLocalMarketPhase,
+  getBuildingMissingChannel,
+} from './local-market';
 import { applyVacatingProgress, ensureBuildingRuntime } from './sim-helpers';
-import { createCitySimState, upsertBuilding, upsertFacility } from './sim-state';
+import { createCitySimState, removeBuilding, upsertBuilding, upsertFacility } from './sim-state';
 
 function makeBuilding(
   overrides: Partial<SyncBuilding> & Pick<SyncBuilding, 'id' | 'type' | 'category'>,
@@ -340,5 +345,70 @@ describe('local-market', () => {
     const halfRes = computeLocalMarket(state, undefined, { simNowMs: 60_000 });
     expect(halfRes.hourlyTaxByClass.residential).toBe(2_500);
     expect(halfRes.hourlyTaxByClass.industrial).toBe(2_500);
+  });
+
+  it('MARKET_SCRATCH.newSolid 清零且非活跃雇主置位 solidChanged，跨帧市场会话遇删楼自动重算', () => {
+    const state = createCitySimState({ level: 8 });
+    upsertBuilding(
+      state,
+      makeBuilding({
+        id: 1,
+        type: 'residential',
+        category: 'residential',
+        residentsByEdu: [0, 100, 0, 0],
+        jobsByStars: [0, 0, 0, 0],
+      }),
+    );
+    const resB = state.buildings.get(1);
+    if (!resB) throw new Error('missing res');
+    ensureBuildingRuntime(state, resB).envAvg = 80;
+    upsertBuilding(
+      state,
+      makeBuilding({
+        id: 2,
+        type: 'industrial',
+        category: 'consumerGood',
+        stars: 2,
+        jobsByStars: [50, 50, 0, 0],
+      }),
+    );
+    state.jobAssignments = [
+      {
+        residentialId: 1,
+        employerId: 2,
+        edu: 1,
+        count: 100,
+        transitRatioBps: 0,
+        commuteMinutes: 5,
+      },
+    ];
+    // 第 1 轮：2 号厂 2★ 实心 -> 住宅收入星 2000，MARKET_SCRATCH.newSolid[1] = 2
+    const r1 = computeLocalMarket(state, undefined, {
+      regionSaleRates: { 'consumerGood:2': { regionalBps: 10_000 } },
+    });
+    expect(r1.snapshot.buildingSolidStars.get(2)).toBe(2);
+    expect(state.buildingRuntime.get(1)?.incomeDayRing[0]).toBe(2_000);
+
+    // 第 2 轮：2 号厂转 rebuilding（非活跃）-> newSolid 须清零、solidChanged 置位，住宅收入星退回 1000
+    const emp = state.buildings.get(2);
+    if (!emp) throw new Error('missing emp');
+    emp.status = 'rebuilding';
+    state.buildingStatusVersion += 1;
+    const r2 = computeLocalMarket(state, undefined, {
+      regionSaleRates: { 'consumerGood:2': { regionalBps: 10_000 } },
+    });
+    expect(r2.snapshot.buildingSolidStars.has(2)).toBe(false);
+    expect(state.buildingRuntime.get(1)?.incomeDayRing[0]).toBe(1_000);
+
+    // Item 6：跨帧市场会话 Phase 1 -> 帧间删除 2 号厂 -> Phase 2 检测过期并原地重算不崩溃
+    emp.status = 'active';
+    state.buildingStatusVersion += 1;
+    const session = beginHourlyLocalMarketPhase(state, undefined, {
+      regionSaleRates: { 'consumerGood:2': { regionalBps: 10_000 } },
+    });
+    removeBuilding(state, 2);
+    const finished = finishHourlyLocalMarketPhase(session);
+    expect(finished.hourlyTaxByClass.industrial).toBe(0);
+    expect(finished.snapshot.buildingSolidStars.has(2)).toBe(false);
   });
 });

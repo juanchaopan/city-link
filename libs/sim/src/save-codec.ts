@@ -54,6 +54,7 @@ import {
   encodeRailsSection,
   encodeRoadsSection,
   encodeZonePatchesSection,
+  encodeZoneType,
 } from './codec-sections';
 import type {
   BuildingRuntimeState,
@@ -66,6 +67,7 @@ import { BALANCE_CONFIG_V1, CONFIG_VERSION } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { crc32, sha256Hex } from './crypto';
 import { rebuildRoadGridAndGraph } from './road-graph';
+import { exportVacatingBaselines, restoreVacatingBaselines } from './sim-helpers';
 import {
   addRoadSegment,
   applyClearedForestRuns,
@@ -73,15 +75,23 @@ import {
   createDefaultBuildingRuntime,
   createDefaultTaxRateByClass,
   exportClearedForestRuns,
+  isForestCleared,
   listRoadSegments,
   rebuildZoneGrids,
   setIntersectionOverride,
+  setZoneForestPaid,
+  SIM_TILE_COUNT,
   upsertBuilding,
   upsertConstruction,
   upsertFacility,
   upsertRailSegment,
 } from './sim-state';
-import type { CitySimState, TaxHighDays } from './sim-state';
+import type {
+  CitySimState,
+  PendingZoneDemolition,
+  SavedVacatingBaseline,
+  TaxHighDays,
+} from './sim-state';
 
 export type {
   BuildingRuntimeState,
@@ -108,6 +118,9 @@ const MAX_SAVE_COMPRESSED_BYTES = 2 * 1024 * 1024;
 const MAX_SAVE_RAW_BYTES = 8 * 1024 * 1024;
 const MAX_SEEN_NEW_TAGS = 512;
 const MAX_DEMAND_BAR_BPS = 10_000;
+const MAX_PENDING_ZONE_DEMOLITIONS = 1_024;
+const MAX_PENDING_DEMOLISH_BUILDINGS = 16_384;
+const MAX_VACATING_BASELINES = 16_384;
 
 const SECTION_ZONES = 1;
 const SECTION_BUILDINGS = 2;
@@ -151,6 +164,10 @@ export interface CitySaveLocalState {
   recentBuildSpend?: [number, number, number];
   /** CTSV v3 扩展：四根实时需求条 bps（0..10_000，读 v1/v2 时缺省为 [0,0,0,0]）。 */
   demandBars?: [number, number, number, number];
+  /** CTSV v3 扩展：推土机 10 秒撤销期内的待落地“分区 + 楼”拆除批次。 */
+  pendingZoneDemolitions?: PendingZoneDemolition[];
+  /** CTSV v3 扩展：搬空中建筑的初始人口/岗位基线（防读档二次腰斩）。 */
+  vacatingBaselines?: SavedVacatingBaseline[];
 }
 
 /** 完整城市存档内存结构。 */
@@ -227,6 +244,67 @@ export function createInitialCitySave(options: InitialCitySaveOptions = {}): Cit
   };
 }
 
+function encodePendingZoneDemolitions(
+  writer: ByteWriter,
+  items: readonly PendingZoneDemolition[],
+): void {
+  assertBoundedCount(items.length, MAX_PENDING_ZONE_DEMOLITIONS, 'pendingZoneDemolitions');
+  writer.writeU16(items.length);
+  for (const item of items) {
+    assertBoundedCount(item.zoneTiles.length, SIM_TILE_COUNT, 'pendingZoneDemolition.zoneTiles');
+    assertBoundedCount(
+      item.buildingIds.length,
+      MAX_PENDING_DEMOLISH_BUILDINGS,
+      'pendingZoneDemolition.buildingIds',
+    );
+    writer.writeU32(item.batchId >>> 0);
+    writer.writeSafeInt64(item.undoUntil);
+    writer.writeU32(item.zoneTiles.length);
+    for (const tile of item.zoneTiles) {
+      if (!Number.isSafeInteger(tile) || tile < 0 || tile >= SIM_TILE_COUNT) {
+        throw new Error(`Invalid pendingZoneDemolition tile: ${String(tile)}`);
+      }
+      writer.writeU16(tile);
+    }
+    writer.writeU16(item.buildingIds.length);
+    for (const bId of item.buildingIds) {
+      writer.writeU32(bId >>> 0);
+    }
+  }
+}
+
+function encodeVacatingBaselines(
+  writer: ByteWriter,
+  items: readonly SavedVacatingBaseline[],
+): void {
+  assertBoundedCount(items.length, MAX_VACATING_BASELINES, 'vacatingBaselines');
+  writer.writeU16(items.length);
+  for (const item of items) {
+    writer.writeU32(item.buildingId >>> 0);
+    writer.writeSafeInt64(item.statusSince);
+    for (let i = 0; i < 4; i++) writer.writeU32((item.residentsByEdu[i] ?? 0) >>> 0);
+    for (let i = 0; i < 4; i++) writer.writeU32((item.jobsByStars[i] ?? 0) >>> 0);
+  }
+}
+
+function encodeDemandBars(writer: ByteWriter, bars: readonly number[]): void {
+  for (let i = 0; i < 4; i++) {
+    const val = bars[i] ?? 0;
+    if (!Number.isSafeInteger(val) || val < 0 || val > MAX_DEMAND_BAR_BPS) {
+      throw new Error(`Invalid demandBars[${String(i)}] value: ${String(val)}`);
+    }
+    writer.writeU16(val);
+  }
+}
+
+function encodeLocalStateExtTail(writer: ByteWriter, local: CitySaveLocalState): void {
+  const pendingDemolitions = local.pendingZoneDemolitions ?? [];
+  const vacatingBaselines = local.vacatingBaselines ?? [];
+  if (pendingDemolitions.length === 0 && vacatingBaselines.length === 0) return;
+  encodePendingZoneDemolitions(writer, pendingDemolitions);
+  encodeVacatingBaselines(writer, vacatingBaselines);
+}
+
 function encodeLocalStateTail(writer: ByteWriter, local: CitySaveLocalState): void {
   const taxByClass = local.taxByClass ?? createDefaultTaxRateByClass();
   writer.writeU8(encodePolicyTier(taxByClass.residential));
@@ -238,14 +316,8 @@ function encodeLocalStateTail(writer: ByteWriter, local: CitySaveLocalState): vo
   writer.writeSafeInt64(spend[0]);
   writer.writeSafeInt64(spend[1]);
   writer.writeSafeInt64(spend[2]);
-  const bars = local.demandBars ?? [0, 0, 0, 0];
-  for (let i = 0; i < 4; i++) {
-    const val = bars[i] ?? 0;
-    if (!Number.isSafeInteger(val) || val < 0 || val > MAX_DEMAND_BAR_BPS) {
-      throw new Error(`Invalid demandBars[${String(i)}] value: ${String(val)}`);
-    }
-    writer.writeU16(val);
-  }
+  encodeDemandBars(writer, local.demandBars ?? [0, 0, 0, 0]);
+  encodeLocalStateExtTail(writer, local);
 }
 
 function encodeLocalStateSection(local: CitySaveLocalState): Uint8Array {
@@ -268,11 +340,69 @@ function encodeLocalStateSection(local: CitySaveLocalState): Uint8Array {
   return writer.toUint8Array();
 }
 
+function decodePendingZoneDemolitions(reader: ByteReader): PendingZoneDemolition[] {
+  const count = assertBoundedCount(
+    reader.readU16(),
+    MAX_PENDING_ZONE_DEMOLITIONS,
+    'pendingZoneDemolitions',
+  );
+  const items: PendingZoneDemolition[] = [];
+  for (let i = 0; i < count; i++) {
+    const batchId = reader.readU32();
+    const undoUntil = reader.readSafeInt64();
+    const tileCount = assertBoundedCount(
+      reader.readU32(),
+      SIM_TILE_COUNT,
+      'pendingZoneDemolition.zoneTiles',
+    );
+    const zoneTiles: number[] = [];
+    for (let t = 0; t < tileCount; t++) {
+      zoneTiles.push(reader.readU16());
+    }
+    const bCount = assertBoundedCount(
+      reader.readU16(),
+      MAX_PENDING_DEMOLISH_BUILDINGS,
+      'pendingZoneDemolition.buildingIds',
+    );
+    const buildingIds: number[] = [];
+    for (let b = 0; b < bCount; b++) {
+      buildingIds.push(reader.readU32());
+    }
+    items.push({ batchId, undoUntil, zoneTiles, buildingIds });
+  }
+  return items;
+}
+
+function decodeVacatingBaselines(reader: ByteReader): SavedVacatingBaseline[] {
+  const count = assertBoundedCount(reader.readU16(), MAX_VACATING_BASELINES, 'vacatingBaselines');
+  const items: SavedVacatingBaseline[] = [];
+  for (let i = 0; i < count; i++) {
+    const buildingId = reader.readU32();
+    const statusSince = reader.readSafeInt64();
+    const residentsByEdu: [number, number, number, number] = [
+      reader.readU32(),
+      reader.readU32(),
+      reader.readU32(),
+      reader.readU32(),
+    ];
+    const jobsByStars: [number, number, number, number] = [
+      reader.readU32(),
+      reader.readU32(),
+      reader.readU32(),
+      reader.readU32(),
+    ];
+    items.push({ buildingId, statusSince, residentsByEdu, jobsByStars });
+  }
+  return items;
+}
+
 function decodeLocalStateTail(reader: ByteReader): {
   taxByClass: TaxRateByClass;
   simHourCount: number;
   recentBuildSpend: [number, number, number];
   demandBars: [number, number, number, number];
+  pendingZoneDemolitions: PendingZoneDemolition[];
+  vacatingBaselines: SavedVacatingBaseline[];
 } {
   if (reader.remaining() === 0) {
     return {
@@ -280,6 +410,8 @@ function decodeLocalStateTail(reader: ByteReader): {
       simHourCount: 0,
       recentBuildSpend: [0, 0, 0],
       demandBars: [0, 0, 0, 0],
+      pendingZoneDemolitions: [],
+      vacatingBaselines: [],
     };
   }
   const taxByClass: TaxRateByClass = {
@@ -306,7 +438,16 @@ function decodeLocalStateTail(reader: ByteReader): {
       throw new Error(`Invalid demandBars[${String(i)}] value: ${String(val)}`);
     }
   }
-  return { taxByClass, simHourCount, recentBuildSpend, demandBars };
+  const pendingZoneDemolitions = reader.remaining() > 0 ? decodePendingZoneDemolitions(reader) : [];
+  const vacatingBaselines = reader.remaining() > 0 ? decodeVacatingBaselines(reader) : [];
+  return {
+    taxByClass,
+    simHourCount,
+    recentBuildSpend,
+    demandBars,
+    pendingZoneDemolitions,
+    vacatingBaselines,
+  };
 }
 
 function decodeLocalStateSection(bytes: Uint8Array): CitySaveLocalState {
@@ -339,7 +480,14 @@ function decodeLocalStateSection(bytes: Uint8Array): CitySaveLocalState {
     taxHighDays,
     clearedForestTiles,
     nextObjectId,
-    ...tail,
+    taxByClass: tail.taxByClass,
+    simHourCount: tail.simHourCount,
+    recentBuildSpend: tail.recentBuildSpend,
+    demandBars: tail.demandBars,
+    ...(tail.pendingZoneDemolitions.length > 0
+      ? { pendingZoneDemolitions: tail.pendingZoneDemolitions }
+      : {}),
+    ...(tail.vacatingBaselines.length > 0 ? { vacatingBaselines: tail.vacatingBaselines } : {}),
   };
 }
 
@@ -553,6 +701,17 @@ function exportSortedJobAssignments(state: CitySimState): JobAssignmentRow[] {
     );
 }
 
+function exportSortedPendingZoneDemolitions(state: CitySimState): PendingZoneDemolition[] {
+  return Array.from(state.pendingZoneDemolitions.values())
+    .sort((a, b) => a.batchId - b.batchId)
+    .map((item) => ({
+      batchId: item.batchId,
+      undoUntil: item.undoUntil,
+      zoneTiles: [...item.zoneTiles].sort((a, b) => a - b),
+      buildingIds: [...item.buildingIds].sort((a, b) => a - b),
+    }));
+}
+
 /**
  * 将内存模拟状态导出为 CTSV v3 存档对象（仅含对象层、运行态、就业分配、路口覆写与已清森林 RLE，不含派生网格与路网图）。
  */
@@ -562,6 +721,8 @@ export function exportCitySave(state: CitySimState): CitySaveData {
   )
     .map(([tileIndex, kind]) => ({ tileIndex, kind }))
     .sort((a, b) => a.tileIndex - b.tileIndex);
+  const pendingZoneDemolitions = exportSortedPendingZoneDemolitions(state);
+  const vacatingBaselines = exportVacatingBaselines(state);
 
   return {
     header: {
@@ -595,6 +756,8 @@ export function exportCitySave(state: CitySimState): CitySaveData {
       simHourCount: state.simHourCount,
       recentBuildSpend: [...state.recentBuildSpend],
       demandBars: [...state.demandBars],
+      ...(pendingZoneDemolitions.length > 0 ? { pendingZoneDemolitions } : {}),
+      ...(vacatingBaselines.length > 0 ? { vacatingBaselines } : {}),
     },
     intersections,
     clearedForestRuns: exportClearedForestRuns(state.clearedForestBits),
@@ -642,6 +805,30 @@ function loadSaveLocalState(state: CitySimState, save: CitySaveData): void {
   }
   state.zonePatches = save.zonePatches.map((patch) => ({ ...patch }));
   rebuildZoneGrids(state);
+  for (const pending of local.pendingZoneDemolitions ?? []) {
+    state.pendingZoneDemolitions.set(pending.batchId, {
+      batchId: pending.batchId,
+      undoUntil: pending.undoUntil,
+      zoneTiles: [...pending.zoneTiles],
+      buildingIds: [...pending.buildingIds],
+    });
+  }
+}
+
+const BRUSH_ZONE_CODE_SET = new Set<number>([
+  encodeZoneType('residential'),
+  encodeZoneType('commercial'),
+  encodeZoneType('industrial'),
+  encodeZoneType('agricultural'),
+]);
+
+function restorePaidZoneForestBits(state: CitySimState): void {
+  state.paidZoneForestBits.fill(0);
+  for (let tile = 0; tile < SIM_TILE_COUNT; tile++) {
+    if (BRUSH_ZONE_CODE_SET.has(state.zoneGrid[tile] ?? 0) && !isForestCleared(state, tile)) {
+      setZoneForestPaid(state, tile, true);
+    }
+  }
 }
 
 function loadSaveRuntimeAndJobs(state: CitySimState, save: CitySaveData): void {
@@ -708,6 +895,7 @@ export function loadCitySaveIntoState(
   loadSaveLocalState(state, save);
   loadSaveObjects(state, save);
   loadSaveRuntimeAndJobs(state, save);
+  restoreVacatingBaselines(state, save.localState.vacatingBaselines ?? []);
 
   const runs = save.clearedForestRuns ?? [];
   if (save.header.schemaVersion === 1 && runs.length === 0) {
@@ -715,6 +903,7 @@ export function loadCitySaveIntoState(
   } else {
     applyClearedForestRuns(state, runs);
   }
+  restorePaidZoneForestBits(state);
   for (const item of save.intersections ?? []) {
     setIntersectionOverride(state, item.tileIndex, item.kind);
   }

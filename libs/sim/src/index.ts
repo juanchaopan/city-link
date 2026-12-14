@@ -14,6 +14,9 @@ export {
   encodeJobAssignmentsSection,
   encodePolicyTier,
   encodeZoneType,
+  getLowEffectiveStarDays,
+  getMallLowSaleDays,
+  packLowPerfDays,
 } from './codec-sections';
 export {
   BUILDING_CATEGORIES,
@@ -126,6 +129,7 @@ export {
   addRoadSegment,
   allocateObjectId,
   applyClearedForestRuns,
+  buildDeltaZonePatches,
   CLEARED_FOREST_BITS_BYTES,
   clearIntersectionOverride,
   createCitySimState,
@@ -143,6 +147,7 @@ export {
   isForestCleared,
   isZoneForestPaid,
   listRoadSegments,
+  markBuildingMetaDirty,
   markSeenNewTag,
   MAX_INTERSECTIONS,
   MAX_ROAD_SEGMENTS,
@@ -183,6 +188,7 @@ export type {
   RoadGraph,
   RoadSegmentColumns,
   RoadSegmentView,
+  SavedVacatingBaseline,
   UpdateRoadSegmentPatch,
 } from './sim-state';
 export { rebuildRoadGridAndGraph } from './road-graph';

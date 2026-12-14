@@ -26,7 +26,7 @@ import {
   u8At,
 } from './sim-helpers';
 import type { BuildingDenseIndex, JobAssignmentsCache } from './sim-helpers';
-import type { CitySimState, LocalMarketSnapshot } from './sim-state';
+import type { CitySimState, LocalMarketSnapshot, RoadGraph } from './sim-state';
 import { isObjectOperational } from './sync-costs';
 
 /** 全部 7 类市场商品与服务键（固定顺序确保确定性遍历）。 */
@@ -152,9 +152,12 @@ function acquireMarketScratch(n: number): MarketScratchBuffers {
   return MARKET_SCRATCH;
 }
 
+let marketScratchGeneration = 0;
+
 interface MarketSyncCache {
   snapshotRef: LocalMarketSnapshot | null;
   buildingsVersion: number;
+  metaVersion: number;
   count: number;
   mapSize: number;
   maxSyncedSolid: number;
@@ -171,6 +174,7 @@ function getOrCreateMarketSyncCache(state: CitySimState): MarketSyncCache {
     cache = {
       snapshotRef: null,
       buildingsVersion: -1,
+      metaVersion: -1,
       count: 0,
       mapSize: 0,
       maxSyncedSolid: 1,
@@ -328,6 +332,7 @@ function loadPrevSolidFromSyncCache(
   cache: MarketSyncCache,
 ): number {
   if (cache.maxSyncedSolid <= 1) return 1;
+  prevSolid.fill(1, 0, index.count);
   let maxSolid = 1;
   const syncedSolid = cache.syncedSolid;
   const empSlots = index.employerSlots;
@@ -1077,11 +1082,26 @@ function recordEmployerSolidAndDirty(
   }
 }
 
+function markInactiveEmployerDirty(
+  state: CitySimState,
+  buildingId: number,
+  slot: number,
+  ctx: NonResAssignContext,
+  acc: NonResTaxAccum,
+): void {
+  if (!acc.mapsDirty && u8At(ctx.cache.syncedActive, slot) !== 0) acc.mapsDirty = true;
+  const hadPrevSolid = ctx.canCheckSyncUnchanged
+    ? u8At(ctx.cache.syncedActive, slot) !== 0 && u8At(ctx.cache.syncedSolid, slot) !== 0
+    : (state.localMarketSnapshot.buildingSolidStars.get(buildingId) ?? 0) !== 0;
+  if (hadPrevSolid) acc.solidChanged = true;
+}
+
 function assignNonResStarsAndComputeTaxes(
   state: CitySimState,
   ctx: NonResAssignContext,
 ): NonResTaxAccum {
   const { index, buf } = ctx;
+  buf.newSolid.fill(0, 0, index.count);
   const taxCtx = {
     workersArr: ctx.workersArr,
     dailySupplyArr: buf.dailySupply,
@@ -1103,8 +1123,9 @@ function assignNonResStarsAndComputeTaxes(
   for (let i = 0; i < empSlots.length; i++) {
     const slot = i32At(empSlots, i);
     const b = all[slot];
-    if (!isBuildingMarketActive(b)) {
-      if (!acc.mapsDirty && u8At(ctx.cache.syncedActive, slot) !== 0) acc.mapsDirty = true;
+    if (!b) continue;
+    if (b.status === 'constructing' || b.status === 'rebuilding') {
+      markInactiveEmployerDirty(state, b.id, slot, ctx, acc);
       continue;
     }
     if (!writeSingleEmployerStarOutcome(b, slot, ctx)) continue;
@@ -1128,6 +1149,7 @@ function prepareSyncCacheBuffers(
 ): boolean {
   const fullRebuild =
     cache.buildingsVersion !== index.version ||
+    cache.metaVersion !== index.metaVersion ||
     cache.count !== index.count ||
     cache.mapSize !== solidMap.size;
   if (!fullRebuild) return false;
@@ -1205,6 +1227,7 @@ function syncSnapshotMapsInPlace(
     if (sol > maxSol) maxSol = sol;
   }
   cache.buildingsVersion = index.version;
+  cache.metaVersion = index.metaVersion;
   cache.count = index.count;
   cache.mapSize = solidMap.size;
   cache.maxSyncedSolid = maxSol;
@@ -1358,6 +1381,7 @@ function canReuseMarketSyncCache(
     allowInPlaceCache &&
     cache.snapshotRef === state.localMarketSnapshot &&
     cache.buildingsVersion === index.version &&
+    cache.metaVersion === index.metaVersion &&
     cache.count === index.count &&
     cache.mapSize === state.localMarketSnapshot.buildingSolidStars.size
   );
@@ -1368,6 +1392,13 @@ export interface HourlyLocalMarketSession {
   readonly state: CitySimState;
   readonly config: BalanceConfig;
   readonly simNowMs: number;
+  readonly externalInput?: LocalMarketExternalInput;
+  readonly roadGraph: RoadGraph;
+  readonly buildingsVersion: number;
+  readonly buildingStatusVersion: number;
+  readonly buildingMetaVersion: number;
+  readonly jobAssignmentsVersion: number;
+  readonly scratchGeneration: number;
   readonly index: BuildingDenseIndex;
   readonly jobCache: JobAssignmentsCache;
   readonly buf: MarketScratchBuffers;
@@ -1381,12 +1412,36 @@ export interface HourlyLocalMarketSession {
   readonly mallRes: MallMatchOutcome;
 }
 
+function isLocalMarketSessionFresh(session: HourlyLocalMarketSession): boolean {
+  const { state } = session;
+  return (
+    session.scratchGeneration === marketScratchGeneration &&
+    state.roadGraph === session.roadGraph &&
+    state.buildingsVersion === session.buildingsVersion &&
+    state.buildingStatusVersion === session.buildingStatusVersion &&
+    state.buildingMetaVersion === session.buildingMetaVersion &&
+    state.jobAssignmentsVersion === session.jobAssignmentsVersion
+  );
+}
+
+function captureMarketSessionVersions(state: CitySimState, scratchGeneration: number) {
+  return {
+    roadGraph: state.roadGraph,
+    buildingsVersion: state.buildingsVersion,
+    buildingStatusVersion: state.buildingStatusVersion,
+    buildingMetaVersion: state.buildingMetaVersion,
+    jobAssignmentsVersion: state.jobAssignmentsVersion,
+    scratchGeneration,
+  };
+}
+
 function prepareCoreMarketPhase1(
   state: CitySimState,
   config: BalanceConfig,
   externalInput: LocalMarketExternalInput | undefined,
   allowInPlaceCache: boolean,
 ): HourlyLocalMarketSession {
+  marketScratchGeneration += 1;
   const simNowMs = externalInput?.simNowMs ?? state.simTime * 1_000;
   loadSupplyRateTable(config);
   const index = getBuildingDenseIndex(state);
@@ -1421,6 +1476,8 @@ function prepareCoreMarketPhase1(
     state,
     config,
     simNowMs,
+    ...(externalInput ? { externalInput } : {}),
+    ...captureMarketSessionVersions(state, marketScratchGeneration),
     index,
     jobCache,
     buf,
@@ -1515,7 +1572,10 @@ export function beginHourlyLocalMarketPhase(
 export function finishHourlyLocalMarketPhase(
   session: HourlyLocalMarketSession,
 ): HourlyLocalMarketTaxSummary {
-  return commitHourlyMarketOutcome(session.state, finishCoreMarketPhase2(session));
+  const active = isLocalMarketSessionFresh(session)
+    ? session
+    : prepareCoreMarketPhase1(session.state, session.config, session.externalInput, true);
+  return commitHourlyMarketOutcome(active.state, finishCoreMarketPhase2(active));
 }
 
 /**

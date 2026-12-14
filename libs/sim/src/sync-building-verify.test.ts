@@ -758,6 +758,20 @@ describe('服务端核全城岗位按学历累计（CITY_JOBS_EDU_CAPPED）', ()
 
     const commercial = capCityJobsByEducation([house, shop], ctx, collectReasons().sink);
     expect(commercial[1]?.jobsByStars).toEqual([0, 0, 0, 0]);
+
+    // 没上学居民（edu=0）在有职业技术学院时也可胜任 3★ 工业岗位，与客户端一致
+    const uneducatedHouse = makeHouse(1, [5, 0, 0, 0]);
+    const vocUnedu = collectReasons();
+    expect(jobsOf(capCityJobsByEducation([uneducatedHouse, factory], ctx, vocUnedu.sink))).toEqual([
+      [0, 0, 0, 0],
+      [0, 0, 5, 0],
+    ]);
+    expect(vocUnedu.reasons.size).toBe(0);
+    const vocUneduCom = collectReasons();
+    expect(
+      capCityJobsByEducation([uneducatedHouse, shop], ctx, vocUneduCom.sink)[1]?.jobsByStars,
+    ).toEqual([0, 0, 0, 0]);
+    expect(vocUneduCom.reasons).toContain('CITY_JOBS_EDU_CAPPED');
   });
 
   it('有活跃会展中心时办公类 3★/4★ 学历需求按 8000bps 折算，非办公不放宽', () => {

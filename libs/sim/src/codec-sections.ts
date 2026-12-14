@@ -62,7 +62,7 @@ export interface BuildingRuntimeState {
   doorDir: number;
   /** 经 3 日平滑后的外观星级（1..4）。 */
   visualStars: number;
-  /** 连续低表现游戏日数（0..255）。 */
+  /** 连续低表现游戏日数（低 4 位 0..15 记低计税星 < 0.5★ 天数，高 4 位 0..15 记商场低售出 < 20% 天数）。 */
   lowPerfDays: number;
   /** 运行态位标志（u8）。 */
   flags: number;
@@ -747,6 +747,23 @@ export function decodeClearedForestSection(bytes: Uint8Array): ClearedForestRun[
   }
   assertSectionExhausted(reader, 'clearedForestRuns');
   return result;
+}
+
+/** 读取低计税星（< 0.5★）连续天数（低 4 位，0..15）。 */
+export function getLowEffectiveStarDays(lowPerfDays: number): number {
+  return lowPerfDays & 0x0f;
+}
+
+/** 读取商场低售出（< 20%）连续天数（高 4 位，0..15）。 */
+export function getMallLowSaleDays(lowPerfDays: number): number {
+  return (lowPerfDays >> 4) & 0x0f;
+}
+
+/** 打包低计税星连续天数（低 4 位，0..15）与商场低售出连续天数（高 4 位，0..15）为单个 u8。 */
+export function packLowPerfDays(lowEffStarDays: number, mallLowSaleDays: number): number {
+  const low = Math.max(0, Math.min(15, lowEffStarDays | 0));
+  const high = Math.max(0, Math.min(15, mallLowSaleDays | 0));
+  return (high << 4) | low;
 }
 
 function assertRangeInt(value: number, min: number, max: number, label: string): void {

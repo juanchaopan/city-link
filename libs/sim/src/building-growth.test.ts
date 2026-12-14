@@ -6,6 +6,7 @@ import {
   stepDailyBuildingEvaluation,
 } from './building-growth';
 import { recomputeEnvironmentField, recomputeUtilities } from './city-utilities-env';
+import { getLowEffectiveStarDays, getMallLowSaleDays, packLowPerfDays } from './codec-sections';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import { ensureBuildingRuntime } from './sim-helpers';
 import {
@@ -337,7 +338,8 @@ describe('building-growth', () => {
     state.localMarketSnapshot.buildingEffectiveStarBps.set(26, 10_000);
     state.localMarketSnapshot.buildingEffectiveStarBps.set(50, 10_000);
 
-    const simNowMs = 2_000_000; // > 1 游戏日 (1_440_000 ms)
+    const simNowMs = 2_000_000;
+    state.simTime = 2_000; // > 1 游戏日 (1_440 秒)
     const eval1 = stepDailyBuildingEvaluation(state, {
       terrain,
       cityLevel: 4,
@@ -354,6 +356,7 @@ describe('building-growth', () => {
     mustRuntime(state, 26).starsSince = 0;
     state.taxByClass.industrial = 'high';
     state.taxHighDays.industrial = 3;
+    state.simTime = 4_000;
     const evalHighTax = stepDailyBuildingEvaluation(state, {
       terrain,
       cityLevel: 4,
@@ -388,6 +391,7 @@ describe('building-growth', () => {
     mustBuilding(state, 100).residentsByEdu = [0, 30, 0, 0];
     state.localMarketSnapshot.buildingEffectiveStarBps.set(74, 10_000);
     state.localMarketSnapshot.mallSurplusByStarBps = [0, 1_000, 0, 0]; // 仅 10% < 15%
+    state.simTime = 6_000;
     const mallNoUp = stepDailyBuildingEvaluation(state, {
       terrain,
       cityLevel: 4,
@@ -397,6 +401,7 @@ describe('building-growth', () => {
     expect(mallNoUp.upgradedStarIds).not.toContain(74);
 
     state.localMarketSnapshot.mallSurplusByStarBps = [0, 2_000, 0, 0]; // 20% >= 15%
+    state.simTime = 8_000;
     const mallUp = stepDailyBuildingEvaluation(state, {
       terrain,
       cityLevel: 4,
@@ -410,8 +415,9 @@ describe('building-growth', () => {
     mustBuilding(state, 74).status = 'active';
     const rt74 = mustRuntime(state, 74);
     rt74.starsSince = 0;
-    rt74.lowPerfDays = 2;
+    rt74.lowPerfDays = packLowPerfDays(0, 2);
     state.localMarketSnapshot.buildingEffectiveStarBps.set(74, 2_000); // 2★ 售出率 10% < 20%
+    state.simTime = 10_000;
     const mallDown = stepDailyBuildingEvaluation(state, {
       terrain,
       cityLevel: 4,
@@ -420,5 +426,194 @@ describe('building-growth', () => {
     });
     expect(mallDown.downgradedStarIds).toContain(74);
     expect(state.buildings.get(74)?.stars).toBe(1);
+  });
+
+  it('拆位 lowPerfDays 互不误降，时间基准统一为 state.simTime，排除高架格与 vacating 住宅就业扣减', () => {
+    const terrain = makeFlatTerrain();
+    const state = createCitySimState({ level: 8, money: 50_000_000, simTime: 0 });
+    addRoadSegment(state, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(10, 20, 20),
+    });
+    // 高架高速铺在 (10..15, 18) 上，禁止长楼
+    addRoadSegment(state, {
+      id: 2,
+      grade: 'highway',
+      elevated: true,
+      tiles: makeRoadTiles(10, 18, 6),
+    });
+    upsertFacility(state, makePlant(3, 'waterPlant', 10, 21, 2));
+    upsertFacility(state, makePlant(4, 'solarPowerPlant', 13, 21, 2));
+    rebuildRoadGridAndGraph(state);
+
+    // 划在 y=18..19 的住宅区仅 y=19 空出，y=18 被高架占住
+    state.zoneGrid.fill(1, tileIndexOf(10, 18), tileIndexOf(16, 18));
+    state.zoneGrid.fill(1, tileIndexOf(10, 19), tileIndexOf(16, 19));
+    state.zonePatches = [
+      { start: tileIndexOf(10, 18), count: 6, zone: 'residential', densityCap: 'low' },
+      { start: tileIndexOf(10, 19), count: 6, zone: 'residential', densityCap: 'low' },
+    ];
+    recomputeUtilities(state);
+    recomputeEnvironmentField(state, terrain);
+    state.demandBars = [9_000, 0, 0, 0];
+    const unixNowMs = 1_700_000_000_000;
+    const g = stepBuildingGrowth(state, {
+      terrain,
+      cityLevel: 8,
+      climate: 'temperate',
+      simNowMs: unixNowMs,
+      citySeed: 99,
+    });
+    // 所有新长出的楼绝不能落到高架格 y=18 上，且 starsSince 使用 state.simTime=0 而非 Unix 纪元秒
+    for (const id of g.createdBuildingIds) {
+      const b = mustBuilding(state, id);
+      expect(b.anchorY).toBeGreaterThan(18);
+      expect(b.statusSince).toBe(unixNowMs);
+      expect(mustRuntime(state, id).starsSince).toBe(0);
+    }
+
+    // Item 10：4★ 中密商场 18% 售出（effStarBps=7200 >= 5000，售出率<20%）连 3 日只降星不降密
+    const mall4: SyncBuilding = {
+      id: 48, // 48 % 24 = 0
+      type: 'commercial',
+      anchorX: 20,
+      anchorY: 18,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'hospitality',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'medium',
+      stars: 4,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [4, 6, 6, 8],
+      status: 'active',
+      statusSince: unixNowMs,
+    };
+    // 1★ 中密商场 30% 售出（effStarBps=3000 < 5000，售出率>=20%）连 3 日只降密不计商场低售出天数
+    const mall1: SyncBuilding = {
+      ...mall4,
+      id: 72, // 72 % 24 = 0
+      anchorX: 23,
+      stars: 1,
+      jobsByStars: [24, 0, 0, 0],
+    };
+    upsertBuilding(state, mall4);
+    upsertBuilding(state, mall1);
+    for (const id of [48, 72]) {
+      const b = mustBuilding(state, id);
+      const idx = tileIndexOf(b.anchorX, b.anchorY);
+      state.densityGrid[idx] = 1; // medium
+      state.waterMask[idx] = 1;
+      state.powerMask[idx] = 1;
+      ensureBuildingRuntime(state, b, 0);
+    }
+    state.localMarketSnapshot.buildingEffectiveStarBps.set(48, 7_200);
+    state.localMarketSnapshot.buildingEffectiveStarBps.set(72, 3_000);
+
+    // Item 11：未满 1 游戏日（simTime=1_000 < 1_440）即使 Unix simNowMs 很大也不触发变化，但累加低表现天数
+    state.simTime = 1_000;
+    const beforeHold = stepDailyBuildingEvaluation(state, {
+      terrain,
+      cityLevel: 8,
+      hourSlot: 0,
+      simNowMs: unixNowMs + 60_000,
+    });
+    expect(beforeHold.downgradedStarIds).toEqual([]);
+    expect(beforeHold.downgradedDensityIds).toEqual([]);
+    expect(getMallLowSaleDays(mustRuntime(state, 48).lowPerfDays)).toBe(1);
+    expect(getLowEffectiveStarDays(mustRuntime(state, 48).lowPerfDays)).toBe(0);
+    expect(getMallLowSaleDays(mustRuntime(state, 72).lowPerfDays)).toBe(0);
+    expect(getLowEffectiveStarDays(mustRuntime(state, 72).lowPerfDays)).toBe(1);
+
+    // 再过 2 日（总 3 日且 simTime >= 1_440）：48 只降星不降密，72 只降密不降星
+    state.simTime = 2_000;
+    stepDailyBuildingEvaluation(state, { terrain, cityLevel: 8, hourSlot: 0, simNowMs: unixNowMs });
+    state.simTime = 4_000;
+    const day3 = stepDailyBuildingEvaluation(state, {
+      terrain,
+      cityLevel: 8,
+      hourSlot: 0,
+      simNowMs: unixNowMs,
+    });
+    expect(day3.downgradedStarIds).toEqual([48]);
+    expect(day3.downgradedDensityIds).toEqual([72]);
+    expect(mustBuilding(state, 48).density).toBe('medium');
+    expect(mustBuilding(state, 48).stars).toBe(3);
+    expect(mustBuilding(state, 72).density).toBe('low');
+    expect(mustBuilding(state, 72).stars).toBe(1);
+    expect(mustRuntime(state, 48).starsSince).toBe(4_000);
+
+    // Item 13：vacating 住宅的就业行不扣减其他活跃住宅的富余人才池
+    const activeHouse: SyncBuilding = {
+      id: 96,
+      type: 'residential',
+      anchorX: 10,
+      anchorY: 16,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 6, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    };
+    const vacatingHouse: SyncBuilding = { ...activeHouse, id: 97, anchorX: 13, status: 'vacating' };
+    const factory: SyncBuilding = {
+      id: 120, // 120 % 24 = 0
+      type: 'industrial',
+      anchorX: 16,
+      anchorY: 16,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'consumerGood',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [12, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    };
+    upsertBuilding(state, activeHouse);
+    upsertBuilding(state, vacatingHouse);
+    upsertBuilding(state, factory);
+    ensureBuildingRuntime(state, factory, 0);
+    const fIdx = tileIndexOf(16, 16);
+    state.waterMask[fIdx] = 1;
+    state.powerMask[fIdx] = 1;
+    state.localMarketSnapshot.buildingEffectiveStarBps.set(120, 10_000);
+    // vacating 住宅的 6 名小学居民在 2★ 厂工作 -> 不应扣减 activeHouse 的 6 名富余小学人才
+    state.jobAssignments = [
+      {
+        residentialId: 97,
+        employerId: 48,
+        edu: 1,
+        count: 6,
+        transitRatioBps: 0,
+        commuteMinutes: 5,
+      },
+    ];
+    state.simTime = 6_000;
+    const poolEval = stepDailyBuildingEvaluation(state, {
+      terrain,
+      cityLevel: 8,
+      hourSlot: 0,
+      simNowMs: unixNowMs,
+    });
+    expect(poolEval.upgradedStarIds).toContain(120);
   });
 });

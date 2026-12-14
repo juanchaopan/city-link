@@ -8,6 +8,7 @@
 import type {
   BuildingType,
   DensityTier,
+  ObjectStatus,
   SyncBuilding,
   SyncFacilityObject,
 } from '@city-link/protocol';
@@ -21,13 +22,14 @@ import { rebuildRoadGridAndGraph } from './road-graph';
 import {
   createDefaultBuildingRuntime,
   getRoadSegmentTiles,
+  markBuildingDerivedDirty,
   OBJECT_STATUS_CODE,
   ROAD_GRADE_CODE,
   ROAD_LAYER_KIND,
   SIM_MAP_SIZE,
   SIM_TILE_COUNT,
 } from './sim-state';
-import type { CitySimState, RoadGraph } from './sim-state';
+import type { CitySimState, RoadGraph, SavedVacatingBaseline } from './sim-state';
 import { findRewardBuilding, isObjectOperational } from './sync-costs';
 
 /** 多源最短路无穷大距离哨兵值。 */
@@ -102,9 +104,24 @@ export const MARKET_KEY_TO_INDEX: Readonly<Record<MarketCommodityKey, number>> =
   officeService: 6,
 };
 
-/** 建筑密集索引缓存（仅在建筑增删 `buildingsVersion` 变化时重建，热循环零 Map 查找）。 */
+/** 四类建筑分区画刷类型。 */
+export type BrushZoneType = 'residential' | 'commercial' | 'industrial' | 'agricultural';
+
+/** 查询分区类型对应的刷子切比雪夫裁切深度（格）。 */
+export function getZoneBrushDepth(
+  zone: BrushZoneType,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  if (zone === 'residential') return config.growth.brushDepth.residential;
+  if (zone === 'commercial') return config.growth.brushDepth.commercial;
+  if (zone === 'industrial') return config.growth.brushDepth.industrial;
+  return config.growth.brushDepth.agriculture;
+}
+
+/** 建筑密集索引缓存（在建筑增删 `buildingsVersion` 或元信息 `buildingMetaVersion` 变化时重建，热循环零 Map 查找）。 */
 export interface BuildingDenseIndex {
   readonly version: number;
+  readonly metaVersion: number;
   readonly count: number;
   readonly all: readonly SyncBuilding[];
   readonly runtimes: (BuildingRuntimeState | undefined)[];
@@ -301,6 +318,7 @@ function buildBuildingDenseIndex(state: CitySimState): BuildingDenseIndex {
 
   return {
     version: state.buildingsVersion,
+    metaVersion: state.buildingMetaVersion,
     count: n,
     all,
     runtimes,
@@ -319,7 +337,11 @@ function buildBuildingDenseIndex(state: CitySimState): BuildingDenseIndex {
 /** 获取或重建按 ID 升序的建筑密集索引缓存（稳态 O(1) 零分配）。 */
 export function getBuildingDenseIndex(state: CitySimState): BuildingDenseIndex {
   const cached = BUILDING_INDEX_CACHE.get(state);
-  if (cached?.version === state.buildingsVersion && cached.count === state.buildings.size) {
+  if (
+    cached?.version === state.buildingsVersion &&
+    cached.metaVersion === state.buildingMetaVersion &&
+    cached.count === state.buildings.size
+  ) {
     return cached;
   }
   const built = buildBuildingDenseIndex(state);
@@ -357,6 +379,7 @@ export interface JobAssignmentsCache {
   rowsLen: number;
   jobVersion: number;
   buildingsVersion: number;
+  buildingMetaVersion: number;
   empStarsHash: number;
   longCommuteThreshold: number;
   rowCount: number;
@@ -395,6 +418,7 @@ function createEmptyJobCache(): JobAssignmentsCache {
     rowsLen: -1,
     jobVersion: -1,
     buildingsVersion: -1,
+    buildingMetaVersion: -1,
     empStarsHash: 0,
     longCommuteThreshold: -1,
     rowCount: 0,
@@ -538,6 +562,7 @@ function isJobCacheFresh(
     cache.rowsLen === state.jobAssignments.length &&
     cache.jobVersion === state.jobAssignmentsVersion &&
     cache.buildingsVersion === index.version &&
+    cache.buildingMetaVersion === index.metaVersion &&
     cache.empStarsHash === starsHash &&
     cache.longCommuteThreshold === longThreshold
   );
@@ -577,6 +602,7 @@ export function getJobAssignmentsCache(
   cache.rowsLen = rows.length;
   cache.jobVersion = state.jobAssignmentsVersion;
   cache.buildingsVersion = index.version;
+  cache.buildingMetaVersion = index.metaVersion;
   cache.empStarsHash = starsHash;
   cache.longCommuteThreshold = longCommuteThreshold;
   return cache;
@@ -878,6 +904,127 @@ export function clearVacatingBaseline(state: CitySimState, buildingId: number): 
   VACATING_BASELINES.get(state)?.delete(buildingId);
 }
 
+/** 导出当前仍处于 `vacating` 状态建筑的搬空基线（按建筑 ID 升序，供 CTSV v3 持久化）。 */
+export function exportVacatingBaselines(state: CitySimState): SavedVacatingBaseline[] {
+  const map = VACATING_BASELINES.get(state);
+  if (!map || map.size === 0) return [];
+  const out: SavedVacatingBaseline[] = [];
+  for (const [buildingId, base] of map.entries()) {
+    const b = state.buildings.get(buildingId);
+    if (b?.status !== 'vacating' || b.statusSince !== base.statusSince) continue;
+    out.push({
+      buildingId,
+      statusSince: base.statusSince,
+      residentsByEdu: [...base.residentsByEdu],
+      jobsByStars: [...base.jobsByStars],
+    });
+  }
+  out.sort((a, b) => a.buildingId - b.buildingId);
+  return out;
+}
+
+/** 读档恢复搬空中建筑的初始人口/岗位基线（防读档后二次腰斩）。 */
+export function restoreVacatingBaselines(
+  state: CitySimState,
+  baselines: readonly SavedVacatingBaseline[],
+): void {
+  if (baselines.length === 0) return;
+  const map = getOrCreateVacatingMap(state);
+  for (const item of baselines) {
+    const b = state.buildings.get(item.buildingId);
+    if (b?.status !== 'vacating' || b.statusSince !== item.statusSince) continue;
+    map.set(item.buildingId, {
+      statusSince: item.statusSince,
+      residentsByEdu: [...item.residentsByEdu],
+      jobsByStars: [...item.jobsByStars],
+    });
+  }
+}
+
+/** 收集与指定建筑关联的全部就业分配行深拷贝（供 10 秒撤销快照保存）。 */
+export function collectBuildingJobAssignmentsSnapshot(
+  state: CitySimState,
+  buildingId: number,
+): JobAssignmentRow[] {
+  const rows: JobAssignmentRow[] = [];
+  for (const row of state.jobAssignments) {
+    if (row.count > 0 && (row.residentialId === buildingId || row.employerId === buildingId)) {
+      rows.push({ ...row });
+    }
+  }
+  return rows;
+}
+
+/** 单栋建筑撤销恢复项。 */
+export interface BuildingUndoRestoreItem {
+  readonly id: number;
+  readonly previousStatus: ObjectStatus;
+  readonly previousStatusSince: number;
+  readonly previousResidentsByEdu?: readonly [number, number, number, number];
+  readonly previousJobsByStars?: readonly [number, number, number, number];
+  readonly previousJobAssignments?: readonly JobAssignmentRow[];
+}
+
+function restoreJobAssignmentsFromSnapshots(
+  state: CitySimState,
+  snapshots: readonly BuildingUndoRestoreItem[],
+  restoredWithJobs: ReadonlySet<number>,
+): void {
+  const kept = state.jobAssignments.filter(
+    (r) => !restoredWithJobs.has(r.residentialId) && !restoredWithJobs.has(r.employerId),
+  );
+  const seenKeys = new Set<string>();
+  for (const snap of snapshots) {
+    if (!snap.previousJobAssignments || !restoredWithJobs.has(snap.id)) continue;
+    for (const row of snap.previousJobAssignments) {
+      if (row.count <= 0) continue;
+      if (!state.buildings.has(row.residentialId) || !state.buildings.has(row.employerId)) continue;
+      const key = `${String(row.residentialId)}:${String(row.employerId)}:${String(row.edu & 3)}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      kept.push({ ...row });
+    }
+  }
+  state.jobAssignments = mergeAndSortJobAssignments(kept);
+  state.jobAssignmentsVersion += 1;
+}
+
+/** 按撤销快照原样恢复建筑状态、人口、岗位与就业分配行，并清理搬空基线。 */
+export function restoreBuildingUndoSnapshots(
+  state: CitySimState,
+  snapshots: readonly BuildingUndoRestoreItem[],
+): SyncBuilding[] {
+  const upserts: SyncBuilding[] = [];
+  const restoredWithJobs = new Set<number>();
+  for (const snap of snapshots) {
+    const b = state.buildings.get(snap.id);
+    if (!b) continue;
+    b.status = snap.previousStatus;
+    b.statusSince = snap.previousStatusSince;
+    if (snap.previousResidentsByEdu) {
+      b.residentsByEdu = [...snap.previousResidentsByEdu];
+    }
+    if (snap.previousJobsByStars) {
+      b.jobsByStars = [...snap.previousJobsByStars];
+    }
+    if (snap.previousJobAssignments) {
+      restoredWithJobs.add(b.id);
+    }
+    clearVacatingBaseline(state, b.id);
+    state.buildingMetaVersion += 1;
+    markBuildingDerivedDirty(state, b);
+    upserts.push({
+      ...b,
+      residentsByEdu: [...b.residentsByEdu],
+      jobsByStars: [...b.jobsByStars],
+    });
+  }
+  if (restoredWithJobs.size > 0) {
+    restoreJobAssignmentsFromSnapshots(state, snapshots, restoredWithJobs);
+  }
+  return upserts;
+}
+
 /** 查询建筑是否已由 `applyVacatingProgress` 缩减过人口/岗位基线。 */
 export function hasAppliedVacatingProgress(state: CitySimState, buildingId: number): boolean {
   return VACATING_BASELINES.get(state)?.has(buildingId) ?? false;
@@ -1011,10 +1158,10 @@ export function applyVacatingProgress(
 
 /** 合并同 `(residentialId, employerId, edu)` 的就业分配行、移除空行并按确定性顺序排序。 */
 export function mergeAndSortJobAssignments(rows: readonly JobAssignmentRow[]): JobAssignmentRow[] {
-  const byKey = new Map<number, JobAssignmentRow>();
+  const byKey = new Map<string, JobAssignmentRow>();
   for (const row of rows) {
     if (row.count <= 0) continue;
-    const key = (row.residentialId * 1_048_576 + row.employerId) * 4 + (row.edu & 3);
+    const key = `${String(row.residentialId)}:${String(row.employerId)}:${String(row.edu & 3)}`;
     const existing = byKey.get(key);
     if (existing) {
       const total = existing.count + row.count;
@@ -1358,7 +1505,7 @@ function relaxNode(
   heap: FlatMinHeap,
   target: { node: number; newDist: number; srcId: number; maxDist: number },
 ): void {
-  if (target.node < 0 || target.newDist > target.maxDist) return;
+  if (target.node < 0 || target.node >= dist.length || target.newDist > target.maxDist) return;
   const curD = dist[target.node] ?? ROAD_DIST_INF;
   const curSrc = i32At(sourceId, target.node);
   const betterTie = target.newDist === curD && (curSrc < 0 || target.srcId < curSrc);
@@ -1497,24 +1644,27 @@ function querySameSegmentNearest(
   }
 }
 
+function considerContactEndpoint(
+  res: RoadMultiSourceResult,
+  node: number,
+  distOffset: number,
+  best: { dist: number; sourceId: number },
+): void {
+  if (node < 0 || node >= res.dist.length) return;
+  const d = res.dist[node] ?? ROAD_DIST_INF;
+  if (d < ROAD_DIST_INF) {
+    considerCandidateDist(best, d + distOffset, i32At(res.sourceId, node));
+  }
+}
+
 /** 查询某个路网接触点到多源最短路最近起点的精确路网距离与起点编号（含同路段二分直连校正）。 */
 export function queryNearestSourceFromContact(
   res: RoadMultiSourceResult,
   contact: RoadContact,
 ): { readonly dist: number; readonly sourceId: number } {
   const best = { dist: ROAD_DIST_INF, sourceId: -1 };
-  if (contact.nodeA >= 0) {
-    const dA = res.dist[contact.nodeA] ?? ROAD_DIST_INF;
-    if (dA < ROAD_DIST_INF) {
-      considerCandidateDist(best, dA + contact.distA, i32At(res.sourceId, contact.nodeA));
-    }
-  }
-  if (contact.nodeB >= 0) {
-    const dB = res.dist[contact.nodeB] ?? ROAD_DIST_INF;
-    if (dB < ROAD_DIST_INF) {
-      considerCandidateDist(best, dB + contact.distB, i32At(res.sourceId, contact.nodeB));
-    }
-  }
+  considerContactEndpoint(res, contact.nodeA, contact.distA, best);
+  considerContactEndpoint(res, contact.nodeB, contact.distB, best);
   const sameSeg = res.segmentSources.get(contact.segmentId);
   if (sameSeg && sameSeg.length > 0) {
     querySameSegmentNearest(sameSeg, contact.pos, best);

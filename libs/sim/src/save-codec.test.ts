@@ -17,6 +17,8 @@ import {
 } from './codec-sections';
 import { crc32 } from './crypto';
 import { rebuildRoadGridAndGraph } from './road-graph';
+import { SimScheduler } from './scheduler';
+import { applyVacatingProgress } from './sim-helpers';
 import {
   computeSaveHash,
   createInitialCitySave,
@@ -33,6 +35,7 @@ import type { CitySaveData } from './save-codec';
 import {
   addRoadSegment,
   createCitySimState,
+  isZoneForestPaid,
   setForestCleared,
   setIntersectionOverride,
   SIM_MAP_SIZE,
@@ -41,6 +44,8 @@ import {
   upsertFacility,
   upsertRailSegment,
 } from './sim-state';
+import { TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
+import { applyZoneBrush, applyZoneOrBuildingDemolish } from './zone-actions';
 
 function makeSampleSave(): CitySaveData {
   const save = createInitialCitySave({
@@ -680,5 +685,103 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     ]);
     expect(decodeZoneType(restored.zoneGrid[100] ?? 0)).toBe('industrial');
     expect(decodeDensityTier(restored.densityGrid[103] ?? 0)).toBe('medium');
+  });
+
+  it('CTSV v3 持久化 pendingZoneDemolitions 与 vacatingBaselines，读档恢复 paidZoneForestBits 不重复扣林费', () => {
+    const terrain = {
+      size: SIM_MAP_SIZE,
+      heights: new Uint8Array((SIM_MAP_SIZE + 1) * (SIM_MAP_SIZE + 1)).fill(1),
+      surface: new Uint8Array(SIM_MAP_SIZE * SIM_MAP_SIZE).fill(TERRAIN_SURFACE.LAND),
+    };
+    const t = (x: number, y: number) => tileIndexOf(x, y, SIM_MAP_SIZE);
+    terrain.surface[t(10, 11)] = TERRAIN_SURFACE.FOREST;
+    terrain.surface[t(11, 11)] = TERRAIN_SURFACE.FOREST;
+
+    const state = createCitySimState({ level: 4, money: 500_000 });
+    addRoadSegment(state, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [t(10, 10), t(11, 10), t(12, 10), t(13, 10)],
+    });
+    rebuildRoadGridAndGraph(state);
+
+    // 1. 森林格划住宅区 + 预付清林费
+    const z1 = applyZoneBrush(
+      state,
+      terrain,
+      { zone: 'residential', densityCap: 'low', rect: { x0: 10, y0: 11, x1: 11, y1: 11 } },
+      1_000,
+    );
+    expect(z1.ok).toBe(true);
+    expect(isZoneForestPaid(state, t(10, 11))).toBe(true);
+
+    // 2. 在 (12..13, 11) 划区并挂入待拆批次（10s undoUntil=20_000）
+    applyZoneBrush(
+      state,
+      terrain,
+      { zone: 'commercial', densityCap: 'low', rect: { x0: 12, y0: 11, x1: 13, y1: 11 } },
+      2_000,
+    );
+    const dem = applyZoneOrBuildingDemolish(
+      state,
+      { rect: { x0: 12, y0: 11, x1: 13, y1: 11 } },
+      10_000,
+    );
+    expect(dem.ok).toBe(true);
+
+    // 3. 搬空中住宅在 60s 时由 100 人减半至 50 人，然后存盘读档
+    upsertBuilding(state, {
+      id: 50,
+      type: 'residential',
+      anchorX: 10,
+      anchorY: 11,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [100, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'vacating',
+      statusSince: 0,
+    });
+    applyVacatingProgress(state, 60_000);
+    expect(state.buildings.get(50)?.residentsByEdu[0]).toBe(50);
+
+    // 编码再解码读档
+    const encoded = encodeCitySave(exportCitySave(state));
+    const reloaded = loadCitySaveIntoState(decodeCitySave(encoded.bytes));
+    reloaded.level = 4;
+
+    // A. 读档后继续在 60s 推进搬空，绝不二次腰斩（仍为 50）；90s 时线性为 25
+    applyVacatingProgress(reloaded, 60_000);
+    expect(reloaded.buildings.get(50)?.residentsByEdu[0]).toBe(50);
+    applyVacatingProgress(reloaded, 90_000);
+    expect(reloaded.buildings.get(50)?.residentsByEdu[0]).toBe(25);
+
+    // B. 读档后 paidZoneForestBits 已恢复，升级密度不再二次扣森林费
+    expect(isZoneForestPaid(reloaded, t(10, 11))).toBe(true);
+    const up = applyZoneBrush(
+      reloaded,
+      terrain,
+      { zone: 'residential', densityCap: 'medium', rect: { x0: 10, y0: 11, x1: 11, y1: 11 } },
+      65_000,
+    );
+    expect(up.ok).toBe(true);
+    if (up.ok) {
+      expect(up.preview.forestCost).toBe(0);
+    }
+
+    // C. 读档后 pendingZoneDemolitions 完整保留，过 10s（20_001ms）由调度器清空
+    expect(reloaded.pendingZoneDemolitions.size).toBe(1);
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    scheduler.tick(reloaded, 20_500);
+    expect(decodeZoneType(reloaded.zoneGrid[t(12, 11)] ?? 0)).toBe('none');
+    expect(decodeZoneType(reloaded.zoneGrid[t(13, 11)] ?? 0)).toBe('none');
   });
 });

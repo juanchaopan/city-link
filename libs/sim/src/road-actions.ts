@@ -13,7 +13,7 @@ import type {
   SyncFacilityObject,
   SyncRoadSegment,
 } from '@city-link/protocol';
-import type { IntersectionKind } from './codec-sections';
+import type { IntersectionKind, JobAssignmentRow } from './codec-sections';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { ceilDiv, mulDivCeil, mulDivFloor } from './fixed-math';
@@ -33,6 +33,7 @@ import type {
   RoadPlanErrorCode,
   RoadPlanPreview,
 } from './road-planner';
+import { collectBuildingJobAssignmentsSnapshot, restoreBuildingUndoSnapshots } from './sim-helpers';
 import {
   addRoadSegment,
   allocateObjectId,
@@ -88,6 +89,9 @@ export interface BuildingStatusSnapshot {
   readonly id: number;
   readonly previousStatus: ObjectStatus;
   readonly previousStatusSince: number;
+  readonly previousResidentsByEdu?: [number, number, number, number];
+  readonly previousJobsByStars?: [number, number, number, number];
+  readonly previousJobAssignments?: JobAssignmentRow[];
 }
 
 /** 设施状态撤销快照。 */
@@ -999,6 +1003,9 @@ function applyRoadPlanSideEffects(ctx: {
       id: bId,
       previousStatus: b.status,
       previousStatusSince: b.statusSince,
+      previousResidentsByEdu: [...b.residentsByEdu],
+      previousJobsByStars: [...b.jobsByStars],
+      previousJobAssignments: collectBuildingJobAssignmentsSnapshot(ctx.state, bId),
     });
     b.status = 'vacating';
     b.statusSince = ctx.nowMs;
@@ -1296,6 +1303,9 @@ function markTargetsDemolishing(
       id: bId,
       previousStatus: b.status,
       previousStatusSince: b.statusSince,
+      previousResidentsByEdu: [...b.residentsByEdu],
+      previousJobsByStars: [...b.jobsByStars],
+      previousJobAssignments: collectBuildingJobAssignmentsSnapshot(state, bId),
     });
     b.status = 'demolishing';
     b.statusSince = timing.nowMs;
@@ -1399,18 +1409,9 @@ function restoreFacilityAndBuildingSnapshots(
       syncDelta.objectsUpsert.push({ ...fac });
     }
   }
-  for (const snap of undoRecord.buildingSnapshots) {
-    const b = state.buildings.get(snap.id);
-    if (!b) continue;
-    b.status = snap.previousStatus;
-    b.statusSince = snap.previousStatusSince;
-    markBuildingDerivedDirty(state, b);
-    syncDelta.buildingsUpsert.push({
-      ...b,
-      residentsByEdu: [...b.residentsByEdu],
-      jobsByStars: [...b.jobsByStars],
-    });
-  }
+  syncDelta.buildingsUpsert.push(
+    ...restoreBuildingUndoSnapshots(state, undoRecord.buildingSnapshots),
+  );
 }
 
 /**

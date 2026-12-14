@@ -220,12 +220,20 @@ export interface RoadConstructionForestMeta {
   readonly roadOnlyCostFloor: number;
 }
 
-/** 推土机拆除“分区 + 楼”在 10 秒撤销期内的待生效批次（运行时维护，满 10 秒由调度器清理）。 */
+/** 推土机拆除“分区 + 楼”在 10 秒撤销期内的待生效批次（满 10 秒由调度器清理，随 CTSV v3 持久化）。 */
 export interface PendingZoneDemolition {
   readonly batchId: number;
   readonly undoUntil: number;
-  readonly zoneTiles: readonly number[];
+  zoneTiles: number[];
   readonly buildingIds: readonly number[];
+}
+
+/** 搬空中建筑的初始人数/岗位基线（随 CTSV v3 持久化，防读档二次腰斩）。 */
+export interface SavedVacatingBaseline {
+  readonly buildingId: number;
+  readonly statusSince: number;
+  readonly residentsByEdu: [number, number, number, number];
+  readonly jobsByStars: [number, number, number, number];
 }
 
 /** 本城市场最近一次每小时结算快照（运行态，不进存档）。 */
@@ -312,6 +320,7 @@ export interface CitySimState {
   zoneCandidatesDirty: boolean;
   buildingsVersion: number;
   buildingStatusVersion: number;
+  buildingMetaVersion: number;
   facilitiesVersion: number;
   jobAssignmentsVersion: number;
 }
@@ -496,6 +505,7 @@ export function createCitySimState(options: CreateCitySimStateOptions = {}): Cit
     zoneCandidatesDirty: true,
     buildingsVersion: 0,
     buildingStatusVersion: 0,
+    buildingMetaVersion: 0,
     facilitiesVersion: 0,
     jobAssignmentsVersion: 0,
   };
@@ -530,6 +540,11 @@ export function markBuildingDerivedDirty(
   if (!building || isPollutingBuilding(building)) {
     state.envDynamicDirty = true;
   }
+}
+
+/** 标记建筑星级、密度或岗位分布等元信息已变更，失效建筑索引与就业缓存。 */
+export function markBuildingMetaDirty(state: CitySimState): void {
+  state.buildingMetaVersion += 1;
 }
 
 /** 标记设施增删或状态变更触发的派生缓存脏位。 */
@@ -797,6 +812,7 @@ export function upsertBuilding(state: CitySimState, building: SyncBuilding): voi
   advanceObjectIdPast(state, building.id);
   fillFootprintGrid(state.buildingGrid, building, building.id);
   state.buildingsVersion += 1;
+  state.buildingMetaVersion += 1;
   markBuildingDerivedDirty(state, building);
 }
 
@@ -814,6 +830,7 @@ export function removeBuilding(state: CitySimState, id: number): boolean {
     state.jobAssignmentsVersion += 1;
   }
   state.buildingsVersion += 1;
+  state.buildingMetaVersion += 1;
   markBuildingDerivedDirty(state, prev);
   return true;
 }
@@ -1054,6 +1071,64 @@ export function syncZonePatchesFromGrids(state: CitySimState): ZonePatch[] {
   state.zonePatches = patches;
   state.zoneCandidatesDirty = true;
   state.utilitiesDirty = true;
+  return patches;
+}
+
+function readNormalizedZoneDensity(
+  state: CitySimState,
+  tileIndex: number,
+): { readonly zCode: number; readonly dCode: number } {
+  const zCode = state.zoneGrid[tileIndex] ?? 0;
+  return { zCode, dCode: zCode === 0 ? 0 : (state.densityGrid[tileIndex] ?? 0) };
+}
+
+function scanDeltaZonePatchRun(
+  state: CitySimState,
+  sorted: readonly number[],
+  startCursor: number,
+  startTile: number,
+  target: { readonly zCode: number; readonly dCode: number },
+): { readonly nextCursor: number; readonly lastTile: number } {
+  let cursor = startCursor;
+  let last = startTile;
+  while (cursor < sorted.length) {
+    const next = sorted[cursor] ?? -1;
+    if (next === last) {
+      cursor += 1;
+      continue;
+    }
+    if (next !== last + 1 || next >= SIM_TILE_COUNT) break;
+    const nd = readNormalizedZoneDensity(state, next);
+    if (nd.zCode !== target.zCode || nd.dCode !== target.dCode) break;
+    last = next;
+    cursor += 1;
+  }
+  return { nextCursor: cursor, lastTile: last };
+}
+
+/** 按指定变更格索引集合生成最小增量 RLE 分区补丁（包含退回空地时的 `{ zone: 'none', densityCap: 'low' }` 段）。 */
+export function buildDeltaZonePatches(
+  state: CitySimState,
+  tileIndices: readonly number[],
+): ZonePatch[] {
+  if (tileIndices.length === 0) return [];
+  const sorted = [...tileIndices].sort((a, b) => a - b);
+  const patches: ZonePatch[] = [];
+  let i = 0;
+  while (i < sorted.length) {
+    const start = sorted[i] ?? -1;
+    i += 1;
+    if (start < 0 || start >= SIM_TILE_COUNT) continue;
+    const head = readNormalizedZoneDensity(state, start);
+    const run = scanDeltaZonePatchRun(state, sorted, i, start, head);
+    i = run.nextCursor;
+    patches.push({
+      start,
+      count: run.lastTile - start + 1,
+      zone: decodeZoneType(head.zCode),
+      densityCap: decodeDensityTier(head.dCode),
+    });
+  }
   return patches;
 }
 

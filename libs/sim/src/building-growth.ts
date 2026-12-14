@@ -19,7 +19,14 @@ import {
 } from './building-catalog';
 import type { BuildingCategory, BuildingCategorySpec } from './building-catalog';
 import { getSatisfactionTier } from './city-utilities-env';
-import { decodeDensityTier, decodeZoneType, encodeZoneType } from './codec-sections';
+import {
+  decodeDensityTier,
+  decodeZoneType,
+  encodeZoneType,
+  getLowEffectiveStarDays,
+  getMallLowSaleDays,
+  packLowPerfDays,
+} from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig, LotDimensionRange } from './config/types';
 import { ceilDiv, clampInt, floorDiv, mulDivFloor } from './fixed-math';
@@ -130,6 +137,7 @@ function isTileEmptyOfInfra(state: CitySimState, tile: number): boolean {
   return (
     u32At(state.buildingGrid, tile) === 0 &&
     u32At(state.groundRoadGrid, tile) === 0 &&
+    u32At(state.elevatedRoadGrid, tile) === 0 &&
     u32At(state.facilityGrid, tile) === 0 &&
     u32At(state.railGrid, tile) === 0
   );
@@ -138,6 +146,7 @@ function isTileEmptyOfInfra(state: CitySimState, tile: number): boolean {
 interface CachedEmployerDemandTotals {
   readonly buildingsVersion: number;
   readonly statusVersion: number;
+  readonly metaVersion: number;
   readonly config: BalanceConfig;
   readonly totalJobs: number;
   readonly mallCapacity: number;
@@ -255,6 +264,7 @@ function isEmployerDemandCacheValid(
     index.count > 256 &&
     prev.buildingsVersion === index.version &&
     prev.statusVersion === state.buildingStatusVersion &&
+    prev.metaVersion === index.metaVersion &&
     prev.config === config
   );
 }
@@ -308,6 +318,7 @@ function getCachedEmployerDemandTotals(
   const next: CachedEmployerDemandTotals = {
     buildingsVersion: index.version,
     statusVersion: state.buildingStatusVersion,
+    metaVersion: index.metaVersion,
     config,
     ...totals,
   };
@@ -1271,7 +1282,7 @@ function commitNewGrownBuilding(
   };
   upsertBuilding(state, building);
 
-  const rt = ensureBuildingRuntime(state, building, Math.trunc(params.simNowMs / 1_000));
+  const rt = ensureBuildingRuntime(state, building, state.simTime);
   rt.doorDir = params.placed.doorDir;
   rt.envAvg = computeFootprintAvgEnv(state, params.placed);
   clearFootprintForest(state, terrain, building);
@@ -1489,6 +1500,27 @@ export function stepBuildingGrowth(
   return { createdBuildingIds, createdByType };
 }
 
+function deductJobRowFromTalentPool(
+  index: BuildingDenseIndex,
+  row: {
+    readonly residentialId: number;
+    readonly employerId: number;
+    readonly edu: number;
+    readonly count: number;
+  },
+  pool: [number, number, number, number],
+): void {
+  if (row.count <= 0) return;
+  const resSlot = lookupBuildingDenseSlot(index, row.residentialId);
+  const res = resSlot >= 0 ? index.all[resSlot] : undefined;
+  if (!res || res.status === 'constructing' || res.status === 'vacating') return;
+  const empSlot = lookupBuildingDenseSlot(index, row.employerId);
+  const emp = empSlot >= 0 ? index.all[empSlot] : undefined;
+  if (!emp || row.edu >= emp.stars) return;
+  const e = clampInt(row.edu, 0, 3);
+  pool[e] = Math.max(0, (pool[e] ?? 0) - row.count);
+}
+
 function computeCitySurplusTalentPool(state: CitySimState): [number, number, number, number] {
   const index = getBuildingDenseIndex(state);
   const pool: [number, number, number, number] = [0, 0, 0, 0];
@@ -1500,12 +1532,7 @@ function computeCitySurplusTalentPool(state: CitySimState): [number, number, num
     pool[3] += b.residentsByEdu[3];
   }
   for (const row of state.jobAssignments) {
-    if (row.count <= 0) continue;
-    const empSlot = lookupBuildingDenseSlot(index, row.employerId);
-    const emp = empSlot >= 0 ? index.all[empSlot] : undefined;
-    if (!emp || row.edu >= emp.stars) continue;
-    const e = clampInt(row.edu, 0, 3);
-    pool[e] = Math.max(0, (pool[e] ?? 0) - row.count);
+    deductJobRowFromTalentPool(index, row, pool);
   }
   return pool;
 }
@@ -1658,10 +1685,6 @@ function resolveNextResidentialDensity(
   return b.density;
 }
 
-function defaultRuntimeSecOf(b: SyncBuilding): number {
-  return Math.trunc(Math.max(0, b.statusSince) / 1_000);
-}
-
 function shouldCompanyDowngradeStar(
   state: CitySimState,
   b: SyncBuilding,
@@ -1669,7 +1692,7 @@ function shouldCompanyDowngradeStar(
     minStar: number;
     maxAllowedStar: number;
     hasUtilities: boolean;
-    lowPerfDays: number;
+    mallLowSaleDays: number;
     isMall: boolean;
     config: BalanceConfig;
   },
@@ -1678,7 +1701,7 @@ function shouldCompanyDowngradeStar(
   if (b.stars <= ctx.minStar) return false;
   if (state.taxHighDays[b.type] >= ctx.config.money.highTaxDowngradeDays) return true;
   if (!ctx.hasUtilities) return true;
-  return ctx.isMall && ctx.lowPerfDays >= ctx.config.growth.lowPerformanceDowngradeDays;
+  return ctx.isMall && ctx.mallLowSaleDays >= ctx.config.growth.lowPerformanceDowngradeDays;
 }
 
 function diffJobsTuple4(
@@ -1720,7 +1743,7 @@ function evaluateCompanyStarChange(
   state: CitySimState,
   b: SyncBuilding,
   ctx: {
-    simNowSec: number;
+    simTimeSec: number;
     holdSec: number;
     maxAllowedStar: number;
     hasUtilities: boolean;
@@ -1730,12 +1753,17 @@ function evaluateCompanyStarChange(
     config: BalanceConfig;
   },
 ): number {
-  const rt = ensureBuildingRuntime(state, b, defaultRuntimeSecOf(b));
-  if (ctx.simNowSec < rt.starsSince + ctx.holdSec) return b.stars;
+  const rt = ensureBuildingRuntime(state, b, 0);
+  if (ctx.simTimeSec < rt.starsSince + ctx.holdSec) return b.stars;
   const minStar = getCategoryMinStars(b.category);
   const isMall = b.type === 'commercial' && isMallCategory(b.category);
   if (
-    shouldCompanyDowngradeStar(state, b, { ...ctx, minStar, lowPerfDays: rt.lowPerfDays, isMall })
+    shouldCompanyDowngradeStar(state, b, {
+      ...ctx,
+      minStar,
+      mallLowSaleDays: getMallLowSaleDays(rt.lowPerfDays),
+      isMall,
+    })
   ) {
     return Math.max(minStar, b.stars - 1);
   }
@@ -1767,11 +1795,11 @@ function shouldCompanyDowngradeDensity(
   curD: number,
   capD: number,
   hasUtilities: boolean,
-  lowPerfDays: number,
+  lowEffStarDays: number,
   downgradeDays: number,
 ): boolean {
   if (curD > capD) return true;
-  return curD > 0 && (!hasUtilities || lowPerfDays >= downgradeDays);
+  return curD > 0 && (!hasUtilities || lowEffStarDays >= downgradeDays);
 }
 
 function canCompanyAttemptDensityUpgrade(
@@ -1790,7 +1818,7 @@ function evaluateCompanyDensityChange(
   state: CitySimState,
   b: SyncBuilding,
   ctx: {
-    simNowSec: number;
+    simTimeSec: number;
     holdSec: number;
     zoneDensityCap: DensityTier;
     nextStars: number;
@@ -1802,8 +1830,8 @@ function evaluateCompanyDensityChange(
   },
 ): DensityTier {
   if (b.type === 'agricultural') return 'low';
-  const rt = ensureBuildingRuntime(state, b, defaultRuntimeSecOf(b));
-  if (ctx.simNowSec < rt.densitySince + ctx.holdSec) return b.density;
+  const rt = ensureBuildingRuntime(state, b, 0);
+  if (ctx.simTimeSec < rt.densitySince + ctx.holdSec) return b.density;
 
   const curD = densityIndex(b.density);
   const capD = densityIndex(ctx.zoneDensityCap);
@@ -1812,7 +1840,7 @@ function evaluateCompanyDensityChange(
       curD,
       capD,
       ctx.hasUtilities,
-      rt.lowPerfDays,
+      getLowEffectiveStarDays(rt.lowPerfDays),
       ctx.config.growth.lowPerformanceDowngradeDays,
     )
   ) {
@@ -1844,7 +1872,7 @@ function applyBuildingRebuild(
     nextStars: number;
     nextDensity: DensityTier;
     simNowMs: number;
-    simNowSec: number;
+    simTimeSec: number;
     citySeed: number;
     hasVocational: boolean;
     config: BalanceConfig;
@@ -1852,13 +1880,14 @@ function applyBuildingRebuild(
 ): void {
   const starChanged = params.nextStars !== b.stars;
   const densityChanged = params.nextDensity !== b.density;
-  const rt = ensureBuildingRuntime(state, b, params.simNowSec);
+  const rt = ensureBuildingRuntime(state, b, params.simTimeSec);
 
   b.stars = params.nextStars;
   b.density = params.nextDensity;
-  if (starChanged) rt.starsSince = params.simNowSec;
-  if (densityChanged) rt.densitySince = params.simNowSec;
+  if (starChanged) rt.starsSince = params.simTimeSec;
+  if (densityChanged) rt.densitySince = params.simTimeSec;
   rt.lowPerfDays = 0;
+  state.buildingMetaVersion += 1;
 
   if (b.type === 'residential' && !densityChanged) {
     return;
@@ -1915,7 +1944,7 @@ interface EvalRunShared {
   readonly terrain: SimTerrainView;
   readonly cityLevel: number;
   readonly simNowMs: number;
-  readonly simNowSec: number;
+  readonly simTimeSec: number;
   readonly holdSec: number;
   readonly citySeed: number;
   readonly hasAgriTechPark: boolean;
@@ -1958,13 +1987,13 @@ function evaluateResidentialDecisionFast(
   );
   let nextStars = b.stars;
   const targetVisual = clampInt(Math.trunc((avgMilli + 500) / 1_000), 1, maxStar);
-  if (targetVisual !== rt.visualStars && shared.simNowSec >= rt.visualStarSince + shared.holdSec) {
+  if (targetVisual !== rt.visualStars && shared.simTimeSec >= rt.visualStarSince + shared.holdSec) {
     rt.visualStars = targetVisual > rt.visualStars ? rt.visualStars + 1 : rt.visualStars - 1;
-    rt.visualStarSince = shared.simNowSec;
+    rt.visualStarSince = shared.simTimeSec;
     nextStars = rt.visualStars;
   }
   const nextDensity =
-    shared.simNowSec >= rt.densitySince + shared.holdSec
+    shared.simTimeSec >= rt.densitySince + shared.holdSec
       ? resolveNextResidentialDensity(state, b, {
           satScore: rt.satisfaction,
           zoneDensityCap,
@@ -1983,14 +2012,13 @@ function updateLowPerfDaysFast(
   config: BalanceConfig,
 ): void {
   const effStarBps = state.localMarketSnapshot.buildingEffectiveStarBps.get(b.id) ?? 0;
+  const effLow = effStarBps < config.growth.lowEffectiveStarThresholdBps;
   const mallLow =
     isMall &&
     Math.trunc(effStarBps / (b.stars > 1 ? b.stars : 1)) < config.growth.solidStarThresholdBps;
-  if (mallLow || effStarBps < config.growth.lowEffectiveStarThresholdBps) {
-    rt.lowPerfDays = rt.lowPerfDays < 255 ? rt.lowPerfDays + 1 : 255;
-  } else {
-    rt.lowPerfDays = 0;
-  }
+  const nextEffDays = effLow ? Math.min(15, getLowEffectiveStarDays(rt.lowPerfDays) + 1) : 0;
+  const nextMallDays = mallLow ? Math.min(15, getMallLowSaleDays(rt.lowPerfDays) + 1) : 0;
+  rt.lowPerfDays = packLowPerfDays(nextEffDays, nextMallDays);
 }
 
 function evaluateCompanyDecisionFast(
@@ -2002,9 +2030,9 @@ function evaluateCompanyDecisionFast(
 ): { nextStars: number; nextDensity: DensityTier } {
   const { shared, hasUtilities, isMall } = ctx;
   updateLowPerfDaysFast(state, b, rt, isMall, shared.config);
-  const starReady = shared.simNowSec >= rt.starsSince + shared.holdSec;
+  const starReady = shared.simTimeSec >= rt.starsSince + shared.holdSec;
   const densityReady =
-    b.type !== 'agricultural' && shared.simNowSec >= rt.densitySince + shared.holdSec;
+    b.type !== 'agricultural' && shared.simTimeSec >= rt.densitySince + shared.holdSec;
   if (!starReady && !densityReady) {
     return { nextStars: b.stars, nextDensity: b.density };
   }
@@ -2050,8 +2078,8 @@ function evaluateSingleBuildingDecision(
   const slot = lookupBuildingDenseSlot(shared.index, b.id);
   const rt =
     slot >= 0
-      ? getOrInitDenseRuntime(state, shared.index, slot, defaultRuntimeSecOf(b))
-      : ensureBuildingRuntime(state, b, defaultRuntimeSecOf(b));
+      ? getOrInitDenseRuntime(state, shared.index, slot, 0)
+      : ensureBuildingRuntime(state, b, 0);
   const hasUtilities = resolveEvalUtilityFlag(state, shared.index, b, slot, anchorIdx);
 
   if (b.type === 'residential') {
@@ -2113,13 +2141,13 @@ export function stepDailyBuildingEvaluation(
   if (slotBuildings.length === 0) return out;
 
   let cachedTalentPool: [number, number, number, number] | null = null;
-  const simNowSec = Math.trunc(ctx.simNowMs / 1_000);
+  const simTimeSec = Math.max(0, Math.trunc(state.simTime));
   const shared: EvalRunShared = {
     index,
     terrain: ctx.terrain,
     cityLevel: ctx.cityLevel,
     simNowMs: ctx.simNowMs,
-    simNowSec,
+    simTimeSec,
     holdSec: config.growth.visualStarHoldDays * hoursPerDay * config.time.calendar.secPerGameHour,
     citySeed: ctx.citySeed ?? 1,
     hasAgriTechPark: hasStateRewardBuilding(state, 'agri_tech_park'),

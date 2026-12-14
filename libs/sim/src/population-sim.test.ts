@@ -1,16 +1,33 @@
 import type { SyncBuilding, SyncFacilityObject } from '@city-link/protocol';
 import { describe, expect, it } from 'vitest';
+import { stepDailyBuildingEvaluation } from './building-growth';
 import {
+  beginJobMatchingSession,
   computeCityPopulationSummary,
+  isJobMatchingSessionValid,
   stepDailyJobSwitch,
   stepEducationAdvance,
   stepJobMatching,
+  stepJobMatchingAssignSlice,
+  stepJobMatchingTierPath,
   stepPopulationMoveInOut,
 } from './population-sim';
 import { rebuildRoadGridAndGraph } from './road-graph';
-import { ensureBuildingRuntime } from './sim-helpers';
-import { addRoadSegment, createCitySimState, upsertBuilding, upsertFacility } from './sim-state';
-import { tileIndexOf } from './terrain-view';
+import {
+  ensureBuildingRuntime,
+  mergeAndSortJobAssignments,
+  runMultiSourceRoadDijkstra,
+} from './sim-helpers';
+import {
+  addRoadSegment,
+  createCitySimState,
+  markJobAssignmentsDirty,
+  removeBuilding,
+  removeRoadSegment,
+  upsertBuilding,
+  upsertFacility,
+} from './sim-state';
+import { TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
 
 function makeRoadTiles(x0: number, y0: number, len: number): number[] {
   const tiles: number[] = [];
@@ -339,5 +356,180 @@ describe('population-sim', () => {
     expect(summary.byStar).toHaveLength(3);
     expect(summary.filledJobs).toBe(40);
     expect(summary.unemployedCount).toBe(0);
+  });
+
+  it('OPEN_JOBS_MASK_CACHE 按版本判失效（>256 栋楼释放岗位立即可招），原地升星失效建筑索引与就业缓存', () => {
+    const state = createCitySimState({ level: 5 });
+    addRoadSegment(state, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(10, 20, 240),
+    });
+    rebuildRoadGridAndGraph(state);
+
+    // 放置 260 栋楼（>256 触发缓存路径）：240 栋小宅 + 20 栋满员 1★ 工厂（全部连通同一路网）
+    addRoadSegment(state, {
+      id: 2,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(10, 25, 240),
+    });
+    addRoadSegment(state, {
+      id: 3,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [
+        tileIndexOf(10, 20),
+        tileIndexOf(10, 21),
+        tileIndexOf(10, 22),
+        tileIndexOf(10, 23),
+        tileIndexOf(10, 24),
+        tileIndexOf(10, 25),
+      ],
+    });
+    rebuildRoadGridAndGraph(state);
+    for (let i = 0; i < 240; i++) {
+      upsertBuilding(state, {
+        ...makeHouse(10 + i, 12 + (i % 120) * 2, i < 120 ? 18 : 26, [1, 0, 0, 0]),
+        width: 2,
+        depth: 2,
+        density: 'low',
+      });
+    }
+    for (let j = 0; j < 20; j++) {
+      upsertBuilding(
+        state,
+        makeFactory({ id: 500 + j, x: 12 + j * 4, y: 21, stars: 1, jobsByStars: [12, 0, 0, 0] }),
+      );
+    }
+    // 全部 240 人先填满 240 个岗位，缓存 openTierMask === 0
+    for (let i = 0; i < 240; i++) {
+      state.jobAssignments.push({
+        residentialId: 10 + i,
+        employerId: 500 + Math.trunc(i / 12),
+        edu: 0,
+        count: 1,
+        transitRatioBps: 0,
+        commuteMinutes: 5,
+      });
+    }
+    markJobAssignmentsDirty(state);
+    expect(stepJobMatching(state).newlyMatched).toBe(0);
+
+    // 移除第 0 条就业行并递增版本（不替换数组引用也不改楼宇集合）-> 必须立即招到人
+    state.jobAssignments.splice(0, 1);
+    markJobAssignmentsDirty(state);
+    expect(stepJobMatching(state).newlyMatched).toBe(1);
+
+    // Item 4：>256 栋楼场景下原地升星（stars 1->2）须失效 BuildingDenseIndex.nonZeroJobStarMask 与 JOB_CACHE
+    const terrain = {
+      size: 256,
+      heights: new Uint8Array(257 * 257).fill(1),
+      surface: new Uint8Array(256 * 256).fill(TERRAIN_SURFACE.LAND),
+    };
+    const empId = 504; // 504 % 24 = 0
+    const emp = state.buildings.get(empId);
+    const res24 = state.buildings.get(24); // 24 % 24 = 0
+    if (!emp || !res24) throw new Error('missing buildings');
+    res24.residentsByEdu = [0, 10, 0, 0];
+    state.jobAssignments.push({
+      residentialId: 24,
+      employerId: 500,
+      edu: 1,
+      count: 9,
+      transitRatioBps: 0,
+      commuteMinutes: 10,
+    });
+    markJobAssignmentsDirty(state);
+    const empTile = tileIndexOf(emp.anchorX, emp.anchorY);
+    state.waterMask[empTile] = 1;
+    state.powerMask[empTile] = 1;
+    state.localMarketSnapshot.buildingEffectiveStarBps.set(empId, 10_000);
+    state.simTime = 2_000;
+    const evalRes = stepDailyBuildingEvaluation(state, {
+      terrain,
+      cityLevel: 5,
+      hourSlot: 0,
+      simNowMs: 2_000_000,
+    });
+    expect(evalRes.upgradedStarIds).toContain(empId);
+    emp.status = 'active';
+    state.buildingStatusVersion += 1;
+    const sw = stepDailyJobSwitch(state, 0);
+    expect(sw.switchedUnderemployed).toBeGreaterThan(0);
+  });
+
+  it('跨帧找工作会话在帧间删楼或路网变化时安全中止且不写脏行；demolishing 可招工；u32 就业键无碰撞', () => {
+    const state = createCitySimState({ level: 5 });
+    const r1 = addRoadSegment(state, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(10, 20, 30),
+    });
+    const r2 = addRoadSegment(state, {
+      id: 2,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(25, 15, 10),
+    });
+    rebuildRoadGridAndGraph(state);
+
+    upsertBuilding(state, makeHouse(10, 12, 17, [8, 0, 0, 0]));
+    upsertBuilding(
+      state,
+      makeFactory({ id: 20, x: 16, y: 21, stars: 1, jobsByStars: [8, 0, 0, 0] }),
+    );
+    const { session } = beginJobMatchingSession(state);
+    expect(session).not.toBeNull();
+    if (!session) return;
+    expect(isJobMatchingSessionValid(session)).toBe(true);
+
+    // 帧间删除路段重建更小的路网并删除雇主楼 -> 续跑绝不越界崩溃也不写入已删雇主
+    removeRoadSegment(state, r2);
+    rebuildRoadGridAndGraph(state);
+    removeBuilding(state, 20);
+    expect(isJobMatchingSessionValid(session)).toBe(false);
+    stepJobMatchingTierPath(session, 0);
+    stepJobMatchingAssignSlice(session, 0, 1);
+    expect(session.aborted).toBe(true);
+    expect(state.jobAssignments.some((r) => r.employerId === 20)).toBe(false);
+    expect(r1).toBe(1);
+
+    // relaxNode 越界保护：传入超范围 nodeA/nodeB 不崩溃
+    const dij = runMultiSourceRoadDijkstra(state.roadGraph, [
+      { sourceId: 1, segmentId: 1, pos: 0, nodeA: 99_999, distA: 0, nodeB: -5, distB: 0 },
+    ]);
+    expect(dij.dist.length).toBe(state.roadGraph.nodeCount);
+
+    // demolishing 雇主仍可招工，vacating 雇主不招工
+    upsertBuilding(state, {
+      ...makeFactory({ id: 30, x: 16, y: 21, stars: 1, jobsByStars: [4, 0, 0, 0] }),
+      status: 'demolishing',
+    });
+    upsertBuilding(state, {
+      ...makeFactory({ id: 31, x: 20, y: 21, stars: 1, jobsByStars: [4, 0, 0, 0] }),
+      status: 'vacating',
+    });
+    const m = stepJobMatching(state);
+    expect(m.newlyMatched).toBe(4);
+    expect(state.jobAssignments.every((r) => r.employerId === 30)).toBe(true);
+
+    // mergeAndSortJobAssignments 全范围 u32 ID 无键碰撞
+    const merged = mergeAndSortJobAssignments([
+      {
+        residentialId: 1,
+        employerId: 1_048_577,
+        edu: 0,
+        count: 3,
+        transitRatioBps: 0,
+        commuteMinutes: 5,
+      },
+      { residentialId: 2, employerId: 1, edu: 0, count: 4, transitRatioBps: 0, commuteMinutes: 6 },
+    ]);
+    expect(merged).toHaveLength(2);
+    expect(merged[0]?.count).toBe(3);
+    expect(merged[1]?.count).toBe(4);
   });
 });

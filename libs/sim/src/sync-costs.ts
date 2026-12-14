@@ -512,8 +512,13 @@ function compressZoneGrid(
 export function estimateChangesBuildCostFloor(
   changes: SyncChanges,
   config: BalanceConfig = BALANCE_CONFIG_V1,
+  existingZonePatches: readonly ZonePatch[] = [],
 ): number {
-  let total = applyZonePatches([], changes.zonePatches, config).zoningBuildCostFloor;
+  let total = applyZonePatches(
+    existingZonePatches,
+    changes.zonePatches,
+    config,
+  ).zoningBuildCostFloor;
   for (const road of changes.roadsUpsert) {
     total +=
       getEffectiveSegmentLength(road) *

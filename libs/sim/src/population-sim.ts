@@ -39,7 +39,7 @@ import type {
   RoadMultiSourceSeed,
   RoadTileGraphLookup,
 } from './sim-helpers';
-import type { CitySimState } from './sim-state';
+import type { CitySimState, RoadGraph } from './sim-state';
 import { isObjectOperational } from './sync-costs';
 
 const TRAFFIC_ZONE_SHIFT = 4;
@@ -93,9 +93,12 @@ export interface CityPopulationSummary {
 }
 
 interface OpenJobsZeroCache {
-  jobCache: JobAssignmentsCache | null;
+  rowsRef: JobAssignmentRow[] | null;
+  jobVersion: number;
+  rowsLen: number;
   buildingsVersion: number;
   statusVersion: number;
+  metaVersion: number;
   hasVocational: boolean;
   openTierMask: number;
 }
@@ -105,16 +108,18 @@ const OPEN_JOBS_MASK_CACHE = new WeakMap<CitySimState, OpenJobsZeroCache>();
 function getCachedZeroOpenTierMask(
   state: CitySimState,
   index: BuildingDenseIndex,
-  jobCache: JobAssignmentsCache,
   hasVocational: boolean,
 ): boolean {
   if (index.count <= 256) return false;
   const cached = OPEN_JOBS_MASK_CACHE.get(state);
   return (
     cached?.openTierMask === 0 &&
-    cached.jobCache === jobCache &&
+    cached.rowsRef === state.jobAssignments &&
+    cached.jobVersion === state.jobAssignmentsVersion &&
+    cached.rowsLen === state.jobAssignments.length &&
     cached.buildingsVersion === index.version &&
     cached.statusVersion === state.buildingStatusVersion &&
+    cached.metaVersion === index.metaVersion &&
     cached.hasVocational === hasVocational
   );
 }
@@ -122,14 +127,16 @@ function getCachedZeroOpenTierMask(
 function recordOpenTierMaskCache(
   state: CitySimState,
   index: BuildingDenseIndex,
-  jobCache: JobAssignmentsCache,
   hasVocational: boolean,
   openTierMask: number,
 ): void {
   OPEN_JOBS_MASK_CACHE.set(state, {
-    jobCache,
+    rowsRef: state.jobAssignments,
+    jobVersion: state.jobAssignmentsVersion,
+    rowsLen: state.jobAssignments.length,
     buildingsVersion: index.version,
     statusVersion: state.buildingStatusVersion,
+    metaVersion: index.metaVersion,
     hasVocational,
     openTierMask,
   });
@@ -743,7 +750,7 @@ function computeEmployerOpenByStarIntoBuf(
     const slot = i32At(empSlots, i);
     const b = all[slot];
     const base = slot << 2;
-    if (!b || (b.status !== 'active' && b.status !== 'vacating')) {
+    if (!b || !isObjectOperational(b.status)) {
       empOpen[base] = 0;
       empOpen[base + 1] = 0;
       empOpen[base + 2] = 0;
@@ -1124,6 +1131,7 @@ function assignBatchToSingleTier(
     if (avail <= 0) break;
 
     const take = rem < avail ? rem : avail;
+    if (!state.buildings.has(ctx.res.id) || !state.buildings.has(chosen.empId)) break;
     consumeEmployerOpenSlot(ctx.empIndex, chosen.empSlot, ctx.tier, take);
     ctx.existingEmpIds.add(chosen.empId);
     state.jobAssignments.push({
@@ -1143,6 +1151,12 @@ function assignBatchToSingleTier(
 /** 分片找工作会话状态（供整点管道将 4 档最短路与住宅分配拆成独立微步）。 */
 export interface JobMatchingSession {
   readonly state: CitySimState;
+  readonly roadGraph: RoadGraph;
+  readonly buildingsVersion: number;
+  readonly buildingStatusVersion: number;
+  readonly buildingMetaVersion: number;
+  readonly jobAssignmentsVersion: number;
+  aborted: boolean;
   readonly index: BuildingDenseIndex;
   readonly lookup: RoadTileGraphLookup;
   readonly resAssignedEdu: Int32Array;
@@ -1231,6 +1245,42 @@ function countTotalUnassignedOnly(index: BuildingDenseIndex, resArr: Int32Array)
   return totalUnassigned;
 }
 
+function createJobMatchingSession(params: {
+  state: CitySimState;
+  index: BuildingDenseIndex;
+  lookup: RoadTileGraphLookup;
+  resAssignedEdu: Int32Array;
+  hasVocational: boolean;
+  config: BalanceConfig;
+  unassignedResSlots: number[];
+  totalUnassigned: number;
+  built: ReturnType<typeof buildEmployerSpatialIndexAndSeeds>;
+}): JobMatchingSession {
+  const { state } = params;
+  return {
+    state,
+    roadGraph: state.roadGraph,
+    buildingsVersion: state.buildingsVersion,
+    buildingStatusVersion: state.buildingStatusVersion,
+    buildingMetaVersion: state.buildingMetaVersion,
+    jobAssignmentsVersion: state.jobAssignmentsVersion,
+    aborted: false,
+    index: params.index,
+    lookup: params.lookup,
+    resAssignedEdu: params.resAssignedEdu,
+    hasVocational: params.hasVocational,
+    config: params.config,
+    unassignedResSlots: params.unassignedResSlots,
+    totalUnassigned: params.totalUnassigned,
+    ...params.built,
+    generalPaths: [null, null, null, null],
+    vocationalInd3Path: null,
+    employersByRes: buildEmployersByResForSlots(state, params.index, params.unassignedResSlots),
+    newlyMatchedAccum: 0,
+    remainingUnemployedAccum: 0,
+  };
+}
+
 /** 准备找工作会话；若全城无未分配居民或无任何空岗位则立即返回快捷结果（O(1) 跳过最短路）。 */
 export function beginJobMatchingSession(
   state: CitySimState,
@@ -1241,7 +1291,7 @@ export function beginJobMatchingSession(
   const index = getBuildingDenseIndex(state);
   const jobCache = getJobAssignmentsCache(state, index, config.growth.longCommuteThresholdMinutes);
   const hasVocational = hasStateRewardBuilding(state, 'vocational_college');
-  const openTierMask = getCachedZeroOpenTierMask(state, index, jobCache, hasVocational)
+  const openTierMask = getCachedZeroOpenTierMask(state, index, hasVocational)
     ? 0
     : computeEmployerOpenByStarIntoBuf(
         index,
@@ -1249,7 +1299,7 @@ export function beginJobMatchingSession(
         acquireEmpOpenStarBuf(index.count),
         hasVocational,
       );
-  recordOpenTierMaskCache(state, index, jobCache, hasVocational, openTierMask);
+  recordOpenTierMaskCache(state, index, hasVocational, openTierMask);
   if (openTierMask === 0) {
     return {
       session: null,
@@ -1261,7 +1311,6 @@ export function beginJobMatchingSession(
       },
     };
   }
-  const empOpenStar = EMP_OPEN_STAR_BUF;
   const { slots: unassignedResSlots, totalUnassigned } = collectUnassignedResidentialSlots(
     index,
     jobCache.resAssignedEdu,
@@ -1270,9 +1319,15 @@ export function beginJobMatchingSession(
     return { session: null, earlySummary: { newlyMatched: 0, remainingUnemployed: 0 } };
   }
   const lookup = getCachedRoadTileGraphLookup(state);
-  const built = buildEmployerSpatialIndexAndSeeds(state, index, lookup, empOpenStar, hasVocational);
+  const built = buildEmployerSpatialIndexAndSeeds(
+    state,
+    index,
+    lookup,
+    EMP_OPEN_STAR_BUF,
+    hasVocational,
+  );
   return {
-    session: {
+    session: createJobMatchingSession({
       state,
       index,
       lookup,
@@ -1281,20 +1336,33 @@ export function beginJobMatchingSession(
       config,
       unassignedResSlots,
       totalUnassigned,
-      ...built,
-      generalPaths: [null, null, null, null],
-      vocationalInd3Path: null,
-      employersByRes: buildEmployersByResForSlots(state, index, unassignedResSlots),
-      newlyMatchedAccum: 0,
-      remainingUnemployedAccum: 0,
-    },
+      built,
+    }),
     earlySummary: { newlyMatched: 0, remainingUnemployed: totalUnassigned },
   };
 }
 
+/** 判断跨帧分片找工作会话是否仍与当前路网、建筑和就业分配状态一致。 */
+export function isJobMatchingSessionValid(session: JobMatchingSession): boolean {
+  const { state } = session;
+  return (
+    !session.aborted &&
+    !state.roadGraphDirty &&
+    state.roadGraph === session.roadGraph &&
+    state.buildingsVersion === session.buildingsVersion &&
+    state.buildingStatusVersion === session.buildingStatusVersion &&
+    state.buildingMetaVersion === session.buildingMetaVersion &&
+    state.jobAssignmentsVersion === session.jobAssignmentsVersion
+  );
+}
+
 /** 执行单个学历/岗位星级档位（0..3）的多源最短路计算（零数组分配复用缓冲）。 */
 export function stepJobMatchingTierPath(session: JobMatchingSession, tier: number): void {
-  const graph = session.state.roadGraph;
+  if (!isJobMatchingSessionValid(session)) {
+    session.aborted = true;
+    return;
+  }
+  const graph = session.roadGraph;
   const seeds = session.seedsByTier[tier] ?? [];
   const bufs = acquirePathBuffers(tier, graph.nodeCount);
   session.generalPaths[tier] = runMultiSourceRoadDijkstra(graph, seeds, ROAD_DIST_INF - 1, bufs);
@@ -1345,7 +1413,7 @@ function matchSingleHouseInSession(
   resSlot: number,
 ): { matched: number; unemployed: number } {
   const res = session.index.all[resSlot];
-  if (!res) return { matched: 0, unemployed: 0 };
+  if (!res || !session.state.buildings.has(res.id)) return { matched: 0, unemployed: 0 };
   const resContact = getCachedBuildingRoadContact(
     session.state,
     session.index,
@@ -1381,12 +1449,31 @@ function matchSingleHouseInSession(
   return { matched, unemployed };
 }
 
+function abortStaleJobMatchingSession(session: JobMatchingSession): JobMatchingSummary {
+  session.aborted = true;
+  if (session.newlyMatchedAccum > 0) {
+    const { buildings } = session.state;
+    session.state.jobAssignments = mergeAndSortJobAssignments(
+      session.state.jobAssignments.filter(
+        (r) => buildings.has(r.residentialId) && buildings.has(r.employerId),
+      ),
+    );
+    session.state.jobAssignmentsVersion += 1;
+    session.newlyMatchedAccum = 0;
+  }
+  return { newlyMatched: 0, remainingUnemployed: 0 };
+}
+
 /** 按分片区间执行部分住宅的找工作分配（`sliceIndex` 从 0 到 `totalSlices - 1`）。 */
 export function stepJobMatchingAssignSlice(
   session: JobMatchingSession,
   sliceIndex: number,
   totalSlices: number,
 ): JobMatchingSummary | undefined {
+  if (!isJobMatchingSessionValid(session)) {
+    const res = abortStaleJobMatchingSession(session);
+    return sliceIndex + 1 < totalSlices ? undefined : res;
+  }
   const n = session.unassignedResSlots.length;
   const start = Math.trunc((n * sliceIndex) / totalSlices);
   const end = Math.trunc((n * (sliceIndex + 1)) / totalSlices);
@@ -1660,7 +1747,7 @@ function resolveActiveSwitchMask(
   hasVocational: boolean,
 ): { activeMask: number; empOpenStar: Int32Array } {
   const empOpenStar = acquireEmpOpenStarBuf(index.count);
-  if (getCachedZeroOpenTierMask(state, index, jobCache, hasVocational)) {
+  if (getCachedZeroOpenTierMask(state, index, hasVocational)) {
     return { activeMask: 0, empOpenStar };
   }
   const openTierMask = computeEmployerOpenByStarIntoBuf(
@@ -1669,7 +1756,7 @@ function resolveActiveSwitchMask(
     empOpenStar,
     hasVocational,
   );
-  recordOpenTierMaskCache(state, index, jobCache, hasVocational, openTierMask);
+  recordOpenTierMaskCache(state, index, hasVocational, openTierMask);
   return { activeMask: neededTiersMask & openTierMask, empOpenStar };
 }
 

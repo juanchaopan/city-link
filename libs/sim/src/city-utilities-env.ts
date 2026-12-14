@@ -20,6 +20,7 @@ import {
   getJobAssignmentsCache,
   getOrInitDenseRuntime,
   getSortedFacilities,
+  getZoneBrushDepth,
   hasStateRewardBuilding,
   i16At,
   i32At,
@@ -40,7 +41,6 @@ import type { CitySimState } from './sim-state';
 import { isObjectOperational } from './sync-costs';
 import { hasForestAt, isWaterSurface } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
-import { getZoneBrushDepth } from './zone-actions';
 
 const MIN_INT16 = -32_768;
 const MAX_INT16 = 32_767;

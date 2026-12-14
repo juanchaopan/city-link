@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { decodeDensityTier, decodeZoneType } from './codec-sections';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
+import { commitRoadPlan, undoLastAction } from './road-actions';
+import { rebuildRoadGridAndGraph } from './road-graph';
+import { previewRoadPlan } from './road-planner';
 import { SimScheduler } from './scheduler';
+import { applyVacatingProgress, hasAppliedVacatingProgress } from './sim-helpers';
 import {
   addRoadSegment,
   createCitySimState,
@@ -506,5 +510,211 @@ describe('zone-actions (画刷、重刷、征收、撤销、推土机拆分区+�
     const dNoRoad = diagnoseEmptyZoneTile(state, terrain, t(60, 61));
     expect(dNoRoad.missingRoad).toBe(true);
     expect(dNoRoad.primaryReason).toBe('missingRoad');
+  });
+
+  it('搬空 10 秒内撤销（划区与修路）完整恢复人口/岗位/就业分配并清理搬空基线', () => {
+    const terrain = createFlatTerrain();
+    const state = createCitySimState({ level: 4, money: 1_000_000 });
+    addRoadSegment(state, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [t(20, 20), t(21, 20), t(22, 20), t(23, 20), t(24, 20), t(25, 20)],
+    });
+    rebuildRoadGridAndGraph(state);
+
+    applyZoneBrush(
+      state,
+      terrain,
+      { zone: 'residential', densityCap: 'low', rect: { x0: 20, y0: 21, x1: 21, y1: 22 } },
+      1_000,
+    );
+    upsertBuilding(state, {
+      id: 901,
+      type: 'residential',
+      anchorX: 20,
+      anchorY: 21,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [16, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 500,
+    });
+    upsertBuilding(state, {
+      id: 902,
+      type: 'industrial',
+      anchorX: 23,
+      anchorY: 21,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'mineral',
+      variant: 0,
+      styleSeed: 2,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [16, 0, 0, 0],
+      status: 'active',
+      statusSince: 500,
+    });
+    state.jobAssignments = [
+      {
+        residentialId: 901,
+        employerId: 902,
+        edu: 0,
+        count: 16,
+        transitRatioBps: 0,
+        commuteMinutes: 5,
+      },
+    ];
+
+    // 改规划触发住宅 901 搬空，推进 6 秒后人口被线性缩减，9 秒内撤销必须原样恢复
+    const rezone = applyZoneBrush(
+      state,
+      terrain,
+      { zone: 'commercial', densityCap: 'low', rect: { x0: 20, y0: 21, x1: 21, y1: 22 } },
+      10_000,
+    );
+    expect(rezone.ok).toBe(true);
+    if (!rezone.ok) return;
+    applyVacatingProgress(state, 16_000);
+    expect(state.buildings.get(901)?.residentsByEdu[0]).toBeLessThan(16);
+    expect(hasAppliedVacatingProgress(state, 901)).toBe(true);
+
+    const undone = undoZoneAction(state, rezone.undoHandle, 19_000);
+    expect(undone.ok).toBe(true);
+    expect(state.buildings.get(901)?.status).toBe('active');
+    expect(state.buildings.get(901)?.residentsByEdu).toEqual([16, 0, 0, 0]);
+    expect(state.jobAssignments).toEqual([
+      {
+        residentialId: 901,
+        employerId: 902,
+        edu: 0,
+        count: 16,
+        transitRatioBps: 0,
+        commuteMinutes: 5,
+      },
+    ]);
+    expect(hasAppliedVacatingProgress(state, 901)).toBe(false);
+
+    // 修路压楼征收后推进 6 秒再 10 秒撤销，同样完整恢复人口/岗位/就业行
+    const roadPrev = previewRoadPlan(state, terrain, {
+      grade: 'two_lane',
+      waypoints: [
+        { x: 20, y: 21 },
+        { x: 21, y: 21 },
+      ],
+    });
+    const roadCommit = commitRoadPlan(state, terrain, roadPrev, 30_000);
+    expect(roadCommit.ok).toBe(true);
+    if (!roadCommit.ok) return;
+    applyVacatingProgress(state, 36_000);
+    expect(state.buildings.get(901)?.residentsByEdu[0]).toBeLessThan(16);
+    const roadUndo = undoLastAction(state, roadCommit.undoRecord, 39_000);
+    expect(roadUndo.ok).toBe(true);
+    expect(state.buildings.get(901)?.residentsByEdu).toEqual([16, 0, 0, 0]);
+    expect(state.jobAssignments[0]?.count).toBe(16);
+  });
+
+  it('排除高架高速格、E12 自动刷新脏水电与负资金 0 元降密可确认', () => {
+    const terrain = createFlatTerrain();
+    const state = createCitySimState({ level: 6, money: 1_000_000 });
+    addRoadSegment(state, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [t(30, 30), t(31, 30), t(32, 30), t(33, 30)],
+    });
+    addRoadSegment(state, {
+      id: 2,
+      grade: 'highway',
+      elevated: true,
+      tiles: [t(31, 31), t(32, 31)],
+    });
+    upsertFacility(state, {
+      id: 3,
+      kind: 'utility_plant',
+      subtype: 'waterPlant',
+      level: 1,
+      anchorX: 30,
+      anchorY: 28,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    upsertFacility(state, {
+      id: 4,
+      kind: 'utility_plant',
+      subtype: 'thermalPowerPlant',
+      level: 1,
+      anchorX: 32,
+      anchorY: 28,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    rebuildRoadGridAndGraph(state);
+
+    // 1. 高架高速格 (31, 31) 与 (32, 31) 被排除，不划入分区
+    const prev = previewZoneBrush(state, terrain, {
+      zone: 'residential',
+      densityCap: 'medium',
+      rect: { x0: 30, y0: 31, x1: 33, y1: 31 },
+    });
+    expect(prev.tileIndices).toEqual([t(30, 31), t(33, 31)]);
+    const applied = applyZoneBrush(
+      state,
+      terrain,
+      { zone: 'residential', densityCap: 'medium', rect: { x0: 30, y0: 31, x1: 33, y1: 31 } },
+      1_000,
+    );
+    expect(applied.ok).toBe(true);
+
+    // 2. 即使此前未手动调 recomputeUtilities（utilitiesDirty === true），E12 诊断自动刷新水电掩码
+    expect(state.utilitiesDirty).toBe(true);
+    state.demandBars[0] = 5_000;
+    const diag = diagnoseEmptyZoneTile(state, terrain, t(30, 31));
+    expect(diag.ready).toBe(true);
+    expect(diag.missingWater).toBe(false);
+    expect(diag.missingPower).toBe(false);
+
+    // 路面格与高架格不被误判为空分区格
+    state.zoneGrid[t(30, 30)] = 1;
+    state.zoneGrid[t(31, 31)] = 1;
+    expect(diagnoseEmptyZoneTile(state, terrain, t(30, 30)).isEmptyZone).toBe(false);
+    expect(diagnoseEmptyZoneTile(state, terrain, t(31, 31)).isEmptyZone).toBe(false);
+
+    // 3. 负资金时 0 元同类降密允许预览确认并执行
+    state.money = -10_000;
+    const downPrev = previewZoneBrush(state, terrain, {
+      zone: 'residential',
+      densityCap: 'low',
+      rect: { x0: 30, y0: 31, x1: 33, y1: 31 },
+    });
+    expect(downPrev.totalCost).toBe(0);
+    expect(downPrev.canAfford).toBe(true);
+    expect(downPrev.shortfall).toBe(0);
+    expect(downPrev.canConfirm).toBe(true);
+    const downRes = applyZoneBrush(
+      state,
+      terrain,
+      { zone: 'residential', densityCap: 'low', rect: { x0: 30, y0: 31, x1: 33, y1: 31 } },
+      2_000,
+    );
+    expect(downRes.ok).toBe(true);
   });
 });

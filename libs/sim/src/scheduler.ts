@@ -35,6 +35,7 @@ import {
   removeRailSegment,
   removeRoadSegment,
   setRoadSegmentStatus,
+  setZoneForestPaid,
   syncZonePatchesFromGrids,
   updateRoadSegment,
 } from './sim-state';
@@ -466,21 +467,25 @@ function finalizeSingleZoneDemolition(
   events: SimSchedulerEvent[],
 ): boolean {
   state.pendingZoneDemolitions.delete(item.batchId);
+  const removedBuildingIds: number[] = [];
   for (const bId of item.buildingIds) {
-    removeBuilding(state, bId);
+    if (removeBuilding(state, bId)) {
+      removedBuildingIds.push(bId);
+    }
   }
   const clearedZoneTiles: number[] = [];
   for (const tile of item.zoneTiles) {
     if ((state.zoneGrid[tile] ?? 0) !== 0) {
       state.zoneGrid[tile] = 0;
       state.densityGrid[tile] = 0;
+      setZoneForestPaid(state, tile, false);
       clearedZoneTiles.push(tile);
     }
   }
   events.push({
     type: 'zone_demolition_finalized',
     batchId: item.batchId,
-    removedBuildingIds: [...item.buildingIds],
+    removedBuildingIds,
     clearedZoneTiles,
     finalizedAt: simNowMs,
   });

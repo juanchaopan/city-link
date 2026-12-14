@@ -13,19 +13,28 @@ import type {
   ZonePatch,
   ZoneType,
 } from '@city-link/protocol';
+import { ensureUtilitiesFresh } from './city-utilities-env';
 import {
   decodeDensityTier,
   decodeZoneType,
   encodeDensityTier,
   encodeZoneType,
 } from './codec-sections';
+import type { JobAssignmentRow } from './codec-sections';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { clampInt } from './fixed-math';
 import { collectOperationalNormalRoadTiles, countBuildingPopulation } from './road-geometry';
 import type { TileRectInput } from './road-planner';
 import {
+  collectBuildingJobAssignmentsSnapshot,
+  getZoneBrushDepth,
+  restoreBuildingUndoSnapshots,
+} from './sim-helpers';
+import type { BrushZoneType } from './sim-helpers';
+import {
   allocateObjectId,
+  buildDeltaZonePatches,
   getRoadSegmentTiles,
   isZoneForestPaid,
   markBuildingDerivedDirty,
@@ -49,8 +58,8 @@ import {
 } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
 
-/** 四类建筑分区画刷类型。 */
-export type BrushZoneType = 'residential' | 'commercial' | 'industrial' | 'agricultural';
+export { getZoneBrushDepth } from './sim-helpers';
+export type { BrushZoneType } from './sim-helpers';
 
 /** 单格分区画刷变更分类。 */
 export type ZoneTileBrushAction =
@@ -128,11 +137,15 @@ export interface ZoneBuildingUndoSnapshot {
   readonly id: number;
   readonly previousStatus: ObjectStatus;
   readonly previousStatusSince: number;
+  readonly previousResidentsByEdu?: [number, number, number, number];
+  readonly previousJobsByStars?: [number, number, number, number];
+  readonly previousJobAssignments?: JobAssignmentRow[];
 }
 
 /** 分区画刷 10 秒撤销句柄。 */
 export interface ZoneUndoHandle {
   readonly batchId: number;
+  readonly undoConstructionId?: number;
   readonly startedAt: number;
   readonly undoUntil: number;
   readonly paid: number;
@@ -284,17 +297,6 @@ export function getZoneBrushUnlockLevel(zone: BrushZoneType, densityCap: Density
   return Math.max(ZONE_UNLOCK_LEVEL[zone], DENSITY_UNLOCK_LEVEL[effectiveDensity]);
 }
 
-/** 查询分区类型对应的刷子切比雪夫裁切深度（格）。 */
-export function getZoneBrushDepth(
-  zone: BrushZoneType,
-  config: BalanceConfig = BALANCE_CONFIG_V1,
-): number {
-  if (zone === 'residential') return config.growth.brushDepth.residential;
-  if (zone === 'commercial') return config.growth.brushDepth.commercial;
-  if (zone === 'industrial') return config.growth.brushDepth.industrial;
-  return config.growth.brushDepth.agriculture;
-}
-
 /** 统计单栋建筑受影响人数：住宅按居民数，商工农按在岗/岗位数。 */
 export function countBuildingAffectedPeople(building: SyncBuilding): number {
   if (building.type === 'residential') {
@@ -304,11 +306,10 @@ export function countBuildingAffectedPeople(building: SyncBuilding): number {
   return j[0] + j[1] + j[2] + j[3];
 }
 
-function collectGroundRoadMask(state: CitySimState): Uint8Array {
+function collectRoadInfraMask(state: CitySimState): Uint8Array {
   const mask = new Uint8Array(SIM_TILE_COUNT);
   const { roads } = state;
   for (let slot = 0; slot < roads.count; slot++) {
-    if ((roads.elevated[slot] ?? 0) !== 0) continue;
     for (const tile of getRoadSegmentTiles(state, slot)) {
       mask[tile] = 1;
     }
@@ -501,11 +502,12 @@ function createBrushScanAccum(): BrushScanAccum {
 
 function isTileBlockedByInfra(
   state: CitySimState,
-  groundRoadMask: Uint8Array,
+  roadInfraMask: Uint8Array,
   tileIdx: number,
 ): boolean {
   return (
-    (groundRoadMask[tileIdx] ?? 0) !== 0 ||
+    (roadInfraMask[tileIdx] ?? 0) !== 0 ||
+    (state.elevatedRoadGrid[tileIdx] ?? 0) !== 0 ||
     (state.railGrid[tileIdx] ?? 0) !== 0 ||
     (state.facilityGrid[tileIdx] ?? 0) !== 0
   );
@@ -648,7 +650,7 @@ export function previewZoneBrush(
   const unlocked = state.level >= requiredLevel;
   const rect = clampRect(input.rect, terrain.size);
   const normalRoadMask = collectOperationalNormalRoadTiles(state);
-  const groundRoadMask = collectGroundRoadMask(state);
+  const groundRoadMask = collectRoadInfraMask(state);
   const withinDepth = buildWithinRoadDepthMask(rect, normalRoadMask, brushDepth, terrain.size);
 
   const acc = createBrushScanAccum();
@@ -665,8 +667,8 @@ export function previewZoneBrush(
   const exp = summarizeExpropriatedBuildings(state, acc.expropriatedSet);
   const forestCost = acc.forestPrepayTiles.length * config.money.clearForestPerTile;
   const totalCost = acc.zoneCost + forestCost;
-  const canAfford = state.money >= 0 && state.money >= totalCost;
-  const shortfall = canAfford ? 0 : Math.max(0, totalCost - state.money);
+  const canAfford = totalCost === 0 || state.money >= totalCost;
+  const shortfall = totalCost === 0 ? 0 : Math.max(0, totalCost - state.money);
   const valid = unlocked && acc.changedTileCount > 0;
 
   return {
@@ -724,6 +726,17 @@ function validateZoneBrushApply(preview: ZoneBrushPreview): ZoneActionFailure | 
   return undefined;
 }
 
+function pruneOverwrittenPendingZoneDemolitions(
+  state: CitySimState,
+  changedTileSet: ReadonlySet<number>,
+): void {
+  if (state.pendingZoneDemolitions.size === 0 || changedTileSet.size === 0) return;
+  for (const item of state.pendingZoneDemolitions.values()) {
+    if (item.zoneTiles.length === 0) continue;
+    item.zoneTiles = item.zoneTiles.filter((tile) => !changedTileSet.has(tile));
+  }
+}
+
 function applyZoneTileChanges(
   state: CitySimState,
   preview: ZoneBrushPreview,
@@ -731,6 +744,7 @@ function applyZoneTileChanges(
   const targetZCode = encodeZoneType(preview.zone);
   const targetDCode = encodeDensityTier(preview.densityCap);
   const snapshots: ZoneTileUndoSnapshot[] = [];
+  const changedTileSet = new Set<number>();
   for (const tile of preview.tiles) {
     if (tile.action === 'unchanged') continue;
     snapshots.push({
@@ -739,13 +753,29 @@ function applyZoneTileChanges(
       prevDensityCode: state.densityGrid[tile.tileIndex] ?? 0,
       prevPaidForest: isZoneForestPaid(state, tile.tileIndex),
     });
+    changedTileSet.add(tile.tileIndex);
     state.zoneGrid[tile.tileIndex] = targetZCode;
     state.densityGrid[tile.tileIndex] = targetDCode;
     if (tile.needsForestPrepay) {
       setZoneForestPaid(state, tile.tileIndex, true);
     }
   }
+  pruneOverwrittenPendingZoneDemolitions(state, changedTileSet);
   return snapshots;
+}
+
+function captureBuildingUndoSnapshot(
+  state: CitySimState,
+  b: SyncBuilding,
+): ZoneBuildingUndoSnapshot {
+  return {
+    id: b.id,
+    previousStatus: b.status,
+    previousStatusSince: b.statusSince,
+    previousResidentsByEdu: [...b.residentsByEdu],
+    previousJobsByStars: [...b.jobsByStars],
+    previousJobAssignments: collectBuildingJobAssignmentsSnapshot(state, b.id),
+  };
 }
 
 function expropriateBuildingsOnRezone(
@@ -758,13 +788,36 @@ function expropriateBuildingsOnRezone(
   for (const bId of buildingIds) {
     const b = state.buildings.get(bId);
     if (!b) continue;
-    snapshots.push({ id: b.id, previousStatus: b.status, previousStatusSince: b.statusSince });
+    snapshots.push(captureBuildingUndoSnapshot(state, b));
     b.status = 'vacating';
     b.statusSince = simNowMs;
     markBuildingDerivedDirty(state, b);
     upserts.push(cloneSyncBuilding(b));
   }
   return { snapshots, upserts };
+}
+
+function createZoneUndoWindowConstruction(
+  state: CitySimState,
+  totalCost: number,
+  simNowMs: number,
+  undoUntil: number,
+): SyncConstruction | undefined {
+  if (totalCost <= 0) return undefined;
+  const id = allocateObjectId(state);
+  const c: SyncConstruction = {
+    id,
+    objectId: id,
+    kind: 'build',
+    fromLevel: 0,
+    toLevel: 1,
+    paid: totalCost,
+    startedAt: simNowMs,
+    finishAt: undoUntil,
+    undoUntil,
+  };
+  upsertConstruction(state, c);
+  return c;
 }
 
 /**
@@ -787,12 +840,26 @@ export function applyZoneBrush(
 
   state.money -= preview.totalCost;
   state.recentBuildSpend[0] += preview.totalCost;
-  const patches = syncZonePatchesFromGrids(state);
+  syncZonePatchesFromGrids(state);
+  const deltaPatches = buildDeltaZonePatches(
+    state,
+    tileSnapshots.map((s) => s.tileIndex),
+  );
+
+  const undoUntil = simNowMs + config.time.operation.undoWindowSec * 1_000;
+  const undoConstruction = createZoneUndoWindowConstruction(
+    state,
+    preview.totalCost,
+    simNowMs,
+    undoUntil,
+  );
+  const batchId = undoConstruction ? undoConstruction.id : allocateObjectId(state);
 
   const undoHandle: ZoneUndoHandle = {
-    batchId: allocateObjectId(state),
+    batchId,
+    ...(undoConstruction ? { undoConstructionId: undoConstruction.id } : {}),
     startedAt: simNowMs,
-    undoUntil: simNowMs + config.time.operation.undoWindowSec * 1_000,
+    undoUntil,
     paid: preview.totalCost,
     tileSnapshots,
     buildingSnapshots: exprop.snapshots,
@@ -806,16 +873,16 @@ export function applyZoneBrush(
     syncDelta: {
       moneyDelta: -preview.totalCost,
       expenseReported: preview.totalCost,
-      zonePatches: patches.map((p) => ({ ...p })),
+      zonePatches: deltaPatches,
       buildingsUpsert: exprop.upserts,
-      constructionsUpsert: [],
+      constructionsUpsert: undoConstruction ? [undoConstruction] : [],
       cancelledConstructionIds: [],
     },
   };
 }
 
 /**
- * 10 秒内全额撤销划区操作：恢复资金、分区格、预付清林标记与被征收楼宇状态。
+ * 10 秒内全额撤销划区操作：恢复资金、分区格、预付清林标记与被征收楼宇状态及人口/岗位。
  */
 export function undoZoneAction(
   state: CitySimState,
@@ -835,19 +902,22 @@ export function undoZoneAction(
     state.densityGrid[snap.tileIndex] = snap.prevDensityCode;
     setZoneForestPaid(state, snap.tileIndex, snap.prevPaidForest);
   }
-  const buildingsUpsert: SyncBuilding[] = [];
-  for (const snap of handle.buildingSnapshots) {
-    const b = state.buildings.get(snap.id);
-    if (!b) continue;
-    b.status = snap.previousStatus;
-    b.statusSince = snap.previousStatusSince;
-    markBuildingDerivedDirty(state, b);
-    buildingsUpsert.push(cloneSyncBuilding(b));
+  const buildingsUpsert = restoreBuildingUndoSnapshots(state, handle.buildingSnapshots);
+  const cancelledConstructionIds: number[] = [];
+  if (
+    handle.undoConstructionId !== undefined &&
+    removeConstruction(state, handle.undoConstructionId)
+  ) {
+    cancelledConstructionIds.push(handle.undoConstructionId);
   }
 
   state.money += handle.paid;
   state.recentBuildSpend[0] = Math.max(0, state.recentBuildSpend[0] - handle.paid);
-  const patches = syncZonePatchesFromGrids(state);
+  syncZonePatchesFromGrids(state);
+  const deltaPatches = buildDeltaZonePatches(
+    state,
+    handle.tileSnapshots.map((s) => s.tileIndex),
+  );
 
   return {
     ok: true,
@@ -855,10 +925,10 @@ export function undoZoneAction(
     syncDelta: {
       moneyDelta: handle.paid,
       expenseReported: 0,
-      zonePatches: patches.map((p) => ({ ...p })),
+      zonePatches: deltaPatches,
       buildingsUpsert,
       constructionsUpsert: [],
-      cancelledConstructionIds: [],
+      cancelledConstructionIds,
     },
   };
 }
@@ -992,11 +1062,7 @@ function markBuildingsDemolishing(
   for (const bId of buildingIds) {
     const b = state.buildings.get(bId);
     if (!b) continue;
-    buildingSnapshots.push({
-      id: b.id,
-      previousStatus: b.status,
-      previousStatusSince: b.statusSince,
-    });
+    buildingSnapshots.push(captureBuildingUndoSnapshot(state, b));
     b.status = 'demolishing';
     b.statusSince = simNowMs;
     markBuildingDerivedDirty(state, b);
@@ -1096,17 +1162,8 @@ export function undoZoneOrBuildingDemolish(
     }
   }
 
-  const restoredBuildingIds: number[] = [];
-  const buildingsUpsert: SyncBuilding[] = [];
-  for (const snap of handle.buildingSnapshots) {
-    const b = state.buildings.get(snap.id);
-    if (!b) continue;
-    b.status = snap.previousStatus;
-    b.statusSince = snap.previousStatusSince;
-    markBuildingDerivedDirty(state, b);
-    restoredBuildingIds.push(b.id);
-    buildingsUpsert.push(cloneSyncBuilding(b));
-  }
+  const buildingsUpsert = restoreBuildingUndoSnapshots(state, handle.buildingSnapshots);
+  const restoredBuildingIds = buildingsUpsert.map((b) => b.id);
 
   return {
     ok: true,
@@ -1153,12 +1210,20 @@ function makeNonEmptyDiagnosis(
   };
 }
 
-function isEmptyBrushZoneTile(state: CitySimState, tileIndex: number, zone: ZoneType): boolean {
-  if (!isBrushZoneType(zone)) return false;
+function isTileFreeOfRoadOrInfra(state: CitySimState, tileIndex: number): boolean {
   return (
-    (state.buildingGrid[tileIndex] ?? 0) === 0 &&
+    (state.groundRoadGrid[tileIndex] ?? 0) === 0 &&
+    (state.elevatedRoadGrid[tileIndex] ?? 0) === 0 &&
     (state.facilityGrid[tileIndex] ?? 0) === 0 &&
     (state.railGrid[tileIndex] ?? 0) === 0
+  );
+}
+
+function isEmptyBrushZoneTile(state: CitySimState, tileIndex: number, zone: ZoneType): boolean {
+  return (
+    isBrushZoneType(zone) &&
+    (state.buildingGrid[tileIndex] ?? 0) === 0 &&
+    isTileFreeOfRoadOrInfra(state, tileIndex)
   );
 }
 
@@ -1237,6 +1302,9 @@ export function diagnoseEmptyZoneTile(
   const densityCap = decodeDensityTier(state.densityGrid[tileIndex] ?? 0);
   if (!isEmptyBrushZoneTile(state, tileIndex, zone) || !isBrushZoneType(zone)) {
     return makeNonEmptyDiagnosis(tileIndex, zone, densityCap);
+  }
+  if (state.utilitiesDirty) {
+    ensureUtilitiesFresh(state, config);
   }
 
   const flags = computeEmptyZoneFlags(state, terrain, tileIndex, zone, config);

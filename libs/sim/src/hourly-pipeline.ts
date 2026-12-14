@@ -40,6 +40,7 @@ import type {
 } from './local-market';
 import {
   beginJobMatchingSession,
+  isJobMatchingSessionValid,
   stepDailyJobSwitch,
   stepEducationAdvance,
   stepJobMatching,
@@ -188,7 +189,10 @@ function createLocalMarketMicroSteps(
     {
       name: 'hourly_local_market_tax',
       run: (ctx) => {
-        if (!activeMarket) return;
+        if (activeMarket?.state !== ctx.state) {
+          activeMarket = null;
+          return;
+        }
         const market = finishHourlyLocalMarketPhase(activeMarket);
         activeMarket = null;
         applyHourlyTaxCredit(ctx.state, market.totalHourlyTax, deps);
@@ -203,15 +207,27 @@ function createJobMatchingMicroSteps(
   let activeSession: JobMatchingSession | null = null;
   const runTier =
     (tier: number): SimStepHandler =>
-    () => {
-      if (activeSession) stepJobMatchingTierPath(activeSession, tier);
+    (ctx) => {
+      if (activeSession?.state !== ctx.state) {
+        activeSession = null;
+        return;
+      }
+      if (!isJobMatchingSessionValid(activeSession)) {
+        activeSession.aborted = true;
+        activeSession = null;
+        return;
+      }
+      stepJobMatchingTierPath(activeSession, tier);
     };
   const runAssignSlice =
     (sliceIdx: number): SimStepHandler =>
-    () => {
-      if (!activeSession) return;
+    (ctx) => {
+      if (activeSession?.state !== ctx.state) {
+        activeSession = null;
+        return;
+      }
       stepJobMatchingAssignSlice(activeSession, sliceIdx, 4);
-      if (sliceIdx === 3) activeSession = null;
+      if (sliceIdx === 3 || activeSession.aborted) activeSession = null;
     };
   return [
     {

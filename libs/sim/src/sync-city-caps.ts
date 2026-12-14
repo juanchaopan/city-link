@@ -101,7 +101,14 @@ export function capCityEducation(
 
 /** 某楼某星岗位在「该星及以上」学历配额组中占用的比例（bps）。 */
 function jobWeightBps(b: SyncBuilding, star: number, group: number, flags: JobCapFlags): number {
-  if (star === 2 && group === 2 && flags.hasVocational && b.type === 'industrial') return 0;
+  if (
+    star === 2 &&
+    (group === 1 || group === 2) &&
+    flags.hasVocational &&
+    b.type === 'industrial'
+  ) {
+    return 0;
+  }
   if (star >= 2 && flags.hasConvention && isOfficeCategory(b.category)) return flags.officeBps;
   return BPS_SCALE;
 }
@@ -172,7 +179,7 @@ function capJobGroup(
  * 全城岗位按学历累计核验（需已完成学历比例核验）：
  * - 4★ 岗位 ≤ 大学人数，3★+4★ ≤ 中学+大学，2★+3★+4★ ≤ 小学+中学+大学；
  * - 有活跃会展中心时办公类 3★/4★ 学历需求按放宽后的比例折算；
- * - 有活跃职业技术学院时工业类 3★ 岗位不占中学+大学配额，仅计入小学及以上配额。
+ * - 有活跃职业技术学院时工业类 3★ 岗位不占小学及以上与中学及以上配额，没上学和小学居民均可胜任。
  * 超额部分按建筑顺序自超额星级向下削减。
  */
 export function capCityJobsByEducation(
