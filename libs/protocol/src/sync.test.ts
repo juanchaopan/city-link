@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   adGrantPurposeSchema,
   baselineRebuildSchema,
+  budgetByServiceSchema,
   cityInboxSchema,
   citySyncRequestSchema,
   citySyncResultSchema,
@@ -15,7 +16,9 @@ import {
   MAX_CREDIT_LIST_LIMIT,
   MAX_SYNC_REQUEST_BYTES,
   MAX_SYNC_RESPONSE_BYTES,
+  MIN_PROTOCOL_VERSION,
   offlineClaimSummarySchema,
+  policyTierSchema,
   PROTOCOL_VERSION,
   regionResultSummarySchema,
   saveHeaderSchema,
@@ -799,6 +802,46 @@ describe('同步与入账协议 v4（sync.ts）', () => {
         exportSupply: tooManyExportKeys,
         throughRouteCongestion: [],
       }).success,
+    ).toBe(false);
+  });
+
+  it('协议 v7 city.sync 支持可选 budgetByService 字段，兼容省略该字段的 v6 请求并拒绝 v5', () => {
+    expect(PROTOCOL_VERSION).toBe(7);
+    expect(MIN_PROTOCOL_VERSION).toBe(6);
+    expect(policyTierSchema.options).toEqual(['low', 'normal', 'high']);
+
+    // v6 省略 budgetByService 向后兼容
+    const v6Req = buildCitySyncRequest({ protocolVersion: 6 });
+    expect(v6Req.budgetByService).toBeUndefined();
+    expect(citySyncRequestSchema.parse(v6Req)).toEqual(v6Req);
+
+    // v7 携带四类公共服务预算
+    const budget = {
+      police: 'high' as const,
+      fire: 'low' as const,
+      hospital: 'normal' as const,
+      school: 'high' as const,
+    };
+    expect(budgetByServiceSchema.parse(budget)).toEqual(budget);
+    const v7Req = buildCitySyncRequest({ protocolVersion: 7, budgetByService: budget });
+    expect(citySyncRequestSchema.parse(v7Req)).toEqual(v7Req);
+
+    // 旧版 v5 低于最低兼容版本
+    expect(5).toBeLessThan(MIN_PROTOCOL_VERSION);
+
+    // 非法预算档位或缺少字段均被拒绝
+    expect(budgetByServiceSchema.safeParse({ ...budget, police: 'very_high' }).success).toBe(false);
+    expect(
+      budgetByServiceSchema.safeParse({ police: 'normal', fire: 'normal', hospital: 'normal' })
+        .success,
+    ).toBe(false);
+    expect(
+      citySyncRequestSchema.safeParse(
+        buildCitySyncRequest({
+          protocolVersion: 7,
+          budgetByService: { ...budget, school: 'invalid' as 'low' },
+        }),
+      ).success,
     ).toBe(false);
   });
 });

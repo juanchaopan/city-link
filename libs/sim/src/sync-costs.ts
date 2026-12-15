@@ -5,6 +5,7 @@
  */
 
 import type {
+  BudgetByService,
   DensityTier,
   ObjectStatus,
   RoadGrade,
@@ -22,7 +23,6 @@ import {
   encodeDensityTier,
   encodeZoneType,
 } from './codec-sections';
-import type { PolicyTier } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type {
   BalanceConfig,
@@ -30,6 +30,11 @@ import type {
   PublicServiceCostConfig,
   RewardBuildingConfig,
 } from './config/types';
+import {
+  getPublicServiceBudgetGroup,
+  PUBLIC_SERVICE_SUBTYPE_MAP,
+  UTILITY_PLANT_SUBTYPE_MAP,
+} from './facility-catalog';
 import { clampInt, floorDiv, mulDivFloor } from './fixed-math';
 import type { VerifiedTotals, VerifiedZoneTileCounts } from './verified-codec';
 
@@ -44,15 +49,7 @@ const WASTE_SITE_SUBTYPES = new Set(['waste_site', 'wasteLand', 'waste_land', 'w
 const PARK_SUBTYPES = new Set(['park', 'small_park', 'plaza']);
 const METRO_STATION_SUBTYPES = new Set(['metro_station', 'metroStation', 'metro']);
 
-export type { PolicyTier } from './codec-sections';
-
-/** 四类公共服务预算档位。 */
-export interface BudgetByService {
-  police: PolicyTier;
-  fire: PolicyTier;
-  hospital: PolicyTier;
-  school: PolicyTier;
-}
+export type { BudgetByService, PolicyTier } from '@city-link/protocol';
 
 /** 分区网格合并结果：压缩后的 RLE 段、分区格数、建造费下限与变更前后展开网格。 */
 export interface AppliedZoneChanges {
@@ -66,48 +63,8 @@ export interface AppliedZoneChanges {
   truncated: boolean;
 }
 
-const PUBLIC_SERVICE_KEYS: ReadonlyMap<string, keyof BalanceConfig['money']['publicServices']> =
-  new Map([
-    ['policeStation', 'policeStation'],
-    ['police_station', 'policeStation'],
-    ['police', 'policeStation'],
-    ['fireStation', 'fireStation'],
-    ['fire_station', 'fireStation'],
-    ['fire', 'fireStation'],
-    ['hospital', 'hospital'],
-    ['elementarySchool', 'elementarySchool'],
-    ['elementary_school', 'elementarySchool'],
-    ['middleSchool', 'middleSchool'],
-    ['middle_school', 'middleSchool'],
-  ]);
-
-const PUBLIC_SERVICE_BUDGET_GROUP: Readonly<
-  Record<keyof BalanceConfig['money']['publicServices'], keyof BudgetByService>
-> = {
-  policeStation: 'police',
-  fireStation: 'fire',
-  hospital: 'hospital',
-  elementarySchool: 'school',
-  middleSchool: 'school',
-};
-
-const UTILITY_KEYS: ReadonlyMap<string, keyof BalanceConfig['money']['utilities']> = new Map([
-  ['waterPlant', 'waterPlant'],
-  ['water_plant', 'waterPlant'],
-  ['water', 'waterPlant'],
-  ['groundwaterPlant', 'groundwaterPlant'],
-  ['groundwater_plant', 'groundwaterPlant'],
-  ['thermalPowerPlant', 'thermalPowerPlant'],
-  ['thermal_power_plant', 'thermalPowerPlant'],
-  ['power', 'thermalPowerPlant'],
-  ['windPowerPlant', 'windPowerPlant'],
-  ['wind_power_plant', 'windPowerPlant'],
-  ['solarPowerPlant', 'solarPowerPlant'],
-  ['solar_power_plant', 'solarPowerPlant'],
-  ['gasPlant', 'gasPlant'],
-  ['gas_plant', 'gasPlant'],
-  ['gas', 'gasPlant'],
-]);
+const PUBLIC_SERVICE_KEYS = PUBLIC_SERVICE_SUBTYPE_MAP;
+const UTILITY_KEYS = UTILITY_PLANT_SUBTYPE_MAP;
 
 const HUB_KEYS: ReadonlyMap<string, keyof BalanceConfig['money']['hubs']> = new Map([
   ['riverPort', 'riverPort'],
@@ -285,7 +242,7 @@ function getPublicServiceDailyMaint(
   const key = PUBLIC_SERVICE_KEYS.get(obj.subtype);
   if (!key) return 0;
   const fixed = config.money.publicServices[key].fixedDailyMaintenance;
-  const group = PUBLIC_SERVICE_BUDGET_GROUP[key];
+  const group = getPublicServiceBudgetGroup(key);
   const multBps = config.money.budgetMaintMultipliersBps[budget[group]];
   return mulDivFloor(fixed, multBps, BPS_SCALE);
 }

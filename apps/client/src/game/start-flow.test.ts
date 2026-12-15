@@ -23,6 +23,7 @@ import {
   decodeCitySave,
   encodeCitySave,
   exportCitySave,
+  SAVE_SCHEMA_VERSION,
   SIM_MAP_SIZE,
   tileIndexOf,
 } from '@city-link/sim';
@@ -2217,7 +2218,7 @@ describe('N2 版本更新、N3 维护态与同步状态接入', () => {
 
     expect(uploadedBytes).toHaveLength(1);
     const decodedUploaded = decodeCitySave(uploadedBytes[0] ?? new Uint8Array());
-    expect(decodedUploaded.header.schemaVersion).toBe(3);
+    expect(decodedUploaded.header.schemaVersion).toBe(SAVE_SCHEMA_VERSION);
     expect(decodedUploaded.roads).toHaveLength(2);
     flow.dispose();
   });

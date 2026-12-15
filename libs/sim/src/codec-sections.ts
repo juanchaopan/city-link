@@ -6,11 +6,13 @@
 
 import type {
   BorderPortKind,
+  BudgetByService,
   BuildingType,
   ConstructionKind,
   DensityTier,
   FacilityKind,
   ObjectStatus,
+  PolicyTier,
   RoadGrade,
   SyncBuilding,
   SyncConstruction,
@@ -21,6 +23,8 @@ import type {
   ZoneType,
 } from '@city-link/protocol';
 import { assertBoundedCount, ByteReader, ByteWriter } from './binary-io';
+import { BALANCE_CONFIG_V1 } from './config/balance-v1';
+import type { BalanceConfig } from './config/types';
 
 const MAP_GRID_SIZE = 256;
 const MAP_TILE_COUNT = MAP_GRID_SIZE * MAP_GRID_SIZE;
@@ -39,13 +43,74 @@ const MAX_CLEARED_FOREST_RUN_LEN = 65_535;
 const MAX_TILES_PER_SEGMENT = 4_096;
 const MAX_BUILDING_RUNTIMES = 65_536;
 const MAX_JOB_ASSIGNMENTS = 262_144;
+const MAX_PENDING_FACILITY_UPGRADES = 1_024;
+const MAX_SUBTYPE_LENGTH = 64;
 const MAX_UINT16 = 0xffff;
 const MIN_INT16 = -32_768;
 const MAX_INT16 = 32_767;
 const MAX_BPS = 10_000;
 
-/** 低/正常/高三档政策（税率与预算通用）。 */
-export type PolicyTier = 'low' | 'normal' | 'high';
+export type { BudgetByService, PolicyTier } from '@city-link/protocol';
+
+/** 八项新解锁服务与就近商场的在线等待期固定序列化顺序（CTSV v4 段 12）。 */
+export const SERVICE_GRACE_KEYS = [
+  'nearbyMall',
+  'elementary',
+  'police',
+  'waste',
+  'middle',
+  'fire',
+  'hospital',
+  'gas',
+] as const;
+
+/** 单项服务在线等待期键名。 */
+export type ServiceGraceKey = (typeof SERVICE_GRACE_KEYS)[number];
+
+/** 八项服务与就近商场的解锁城市等级。 */
+export const SERVICE_GRACE_UNLOCK_LEVEL: Readonly<Record<ServiceGraceKey, number>> = {
+  nearbyMall: 1,
+  elementary: 2,
+  police: 2,
+  waste: 2,
+  middle: 3,
+  fire: 3,
+  hospital: 4,
+  gas: 4,
+};
+
+/** 单项服务的在线等待期与计满进度（CTSV v4 段 12，每项定长 4 字节）。 */
+export interface ServiceGraceEntry {
+  unlocked: boolean;
+  remainingOnlineHours: number;
+  rampHours: number;
+}
+
+/** 八项服务与就近商场的在线等待期状态映射。 */
+export type ServiceGraceMap = Record<ServiceGraceKey, ServiceGraceEntry>;
+
+/** 设施换等级 / 换种类在建期间的替换元数据（CTSV v4 段 12）。 */
+export interface PendingFacilityUpgrade {
+  constructionId: number;
+  facilityId: number;
+  fromSubtype: string;
+  fromLevel: number;
+  fromWidth: number;
+  fromDepth: number;
+  toSubtype: string;
+  toLevel: number;
+  toAnchorX: number;
+  toAnchorY: number;
+  toWidth: number;
+  toDepth: number;
+}
+
+/** CTSV v4 段 12（`SECTION_SERVICE_STATE`）完整内存结构。 */
+export interface ServiceStateSectionData {
+  budgetByService: BudgetByService;
+  serviceGrace: ServiceGraceMap;
+  pendingFacilityUpgrades: PendingFacilityUpgrade[];
+}
 
 /** 四类分区各自独立的税率档位。 */
 export interface TaxRateByClass {
@@ -898,4 +963,188 @@ export function decodeJobAssignmentsSection(bytes: Uint8Array): JobAssignmentRow
   }
   assertSectionExhausted(reader, 'jobAssignments');
   return result;
+}
+
+/** 构造默认的四类正常公共服务预算档位。 */
+export function createDefaultBudgetByService(): BudgetByService {
+  return {
+    police: 'normal',
+    fire: 'normal',
+    hospital: 'normal',
+    school: 'normal',
+  };
+}
+
+/** 按指定城市等级初始化八项服务的在线等待期（已解锁项设为 72 小时等待期，未解锁项为未激活）。 */
+export function createDefaultServiceGrace(
+  cityLevel = 1,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): ServiceGraceMap {
+  const graceHours = config.growth.satisfaction.newServiceGraceGameHours;
+  const makeEntry = (key: ServiceGraceKey): ServiceGraceEntry => {
+    const unlocked = cityLevel >= SERVICE_GRACE_UNLOCK_LEVEL[key];
+    return {
+      unlocked,
+      remainingOnlineHours: unlocked ? graceHours : 0,
+      rampHours: 0,
+    };
+  };
+  return {
+    nearbyMall: makeEntry('nearbyMall'),
+    elementary: makeEntry('elementary'),
+    police: makeEntry('police'),
+    waste: makeEntry('waste'),
+    middle: makeEntry('middle'),
+    fire: makeEntry('fire'),
+    hospital: makeEntry('hospital'),
+    gas: makeEntry('gas'),
+  };
+}
+
+/** 深拷贝八项服务在线等待期映射。 */
+export function cloneServiceGraceMap(src: ServiceGraceMap): ServiceGraceMap {
+  return {
+    nearbyMall: { ...src.nearbyMall },
+    elementary: { ...src.elementary },
+    police: { ...src.police },
+    waste: { ...src.waste },
+    middle: { ...src.middle },
+    fire: { ...src.fire },
+    hospital: { ...src.hospital },
+    gas: { ...src.gas },
+  };
+}
+
+function assertSubtypeText(value: string, label: string): void {
+  if (value.length < 1 || value.length > MAX_SUBTYPE_LENGTH) {
+    throw new Error(`${label} length out of range [1, ${String(MAX_SUBTYPE_LENGTH)}]`);
+  }
+}
+
+function assertServiceGraceEntry(key: ServiceGraceKey, entry: ServiceGraceEntry): void {
+  assertRangeInt(entry.remainingOnlineHours, 0, 255, `serviceGrace.${key}.remainingOnlineHours`);
+  assertRangeInt(entry.rampHours, 0, 255, `serviceGrace.${key}.rampHours`);
+}
+
+function assertPendingFacilityUpgrade(item: PendingFacilityUpgrade): void {
+  assertRangeInt(item.constructionId, 1, 0xffff_ffff, 'pendingFacilityUpgrade.constructionId');
+  assertRangeInt(item.facilityId, 1, 0xffff_ffff, 'pendingFacilityUpgrade.facilityId');
+  assertSubtypeText(item.fromSubtype, 'pendingFacilityUpgrade.fromSubtype');
+  assertRangeInt(item.fromLevel, 1, 10, 'pendingFacilityUpgrade.fromLevel');
+  assertRangeInt(item.fromWidth, 1, MAX_FACILITY_FOOTPRINT_DIM, 'pendingFacilityUpgrade.fromWidth');
+  assertRangeInt(item.fromDepth, 1, MAX_FACILITY_FOOTPRINT_DIM, 'pendingFacilityUpgrade.fromDepth');
+  assertSubtypeText(item.toSubtype, 'pendingFacilityUpgrade.toSubtype');
+  assertRangeInt(item.toLevel, 1, 10, 'pendingFacilityUpgrade.toLevel');
+  assertFootprintInBounds(item.facilityId, 'PendingFacilityUpgrade', {
+    anchorX: item.toAnchorX,
+    anchorY: item.toAnchorY,
+    width: item.toWidth,
+    depth: item.toDepth,
+    maxDim: MAX_FACILITY_FOOTPRINT_DIM,
+  });
+}
+
+function writePendingFacilityUpgrade(writer: ByteWriter, item: PendingFacilityUpgrade): void {
+  assertPendingFacilityUpgrade(item);
+  writer.writeU32(item.constructionId);
+  writer.writeU32(item.facilityId);
+  writer.writeString(item.fromSubtype);
+  writer.writeU8(item.fromLevel);
+  writer.writeU8(item.fromWidth);
+  writer.writeU8(item.fromDepth);
+  writer.writeString(item.toSubtype);
+  writer.writeU8(item.toLevel);
+  writer.writeU8(item.toAnchorX);
+  writer.writeU8(item.toAnchorY);
+  writer.writeU8(item.toWidth);
+  writer.writeU8(item.toDepth);
+}
+
+function readPendingFacilityUpgrade(reader: ByteReader): PendingFacilityUpgrade {
+  const item: PendingFacilityUpgrade = {
+    constructionId: reader.readU32(),
+    facilityId: reader.readU32(),
+    fromSubtype: reader.readString(),
+    fromLevel: reader.readU8(),
+    fromWidth: reader.readU8(),
+    fromDepth: reader.readU8(),
+    toSubtype: reader.readString(),
+    toLevel: reader.readU8(),
+    toAnchorX: reader.readU8(),
+    toAnchorY: reader.readU8(),
+    toWidth: reader.readU8(),
+    toDepth: reader.readU8(),
+  };
+  assertPendingFacilityUpgrade(item);
+  return item;
+}
+
+/** 编码 CTSV v4 公共服务预算、等待期与设施升级替换元数据段（段 12）。 */
+export function encodeServiceStateSection(data: ServiceStateSectionData): Uint8Array {
+  assertBoundedCount(
+    data.pendingFacilityUpgrades.length,
+    MAX_PENDING_FACILITY_UPGRADES,
+    'pendingFacilityUpgrades',
+  );
+  const writer = new ByteWriter(40 + data.pendingFacilityUpgrades.length * 48);
+  writer.writeU8(encodePolicyTier(data.budgetByService.police));
+  writer.writeU8(encodePolicyTier(data.budgetByService.fire));
+  writer.writeU8(encodePolicyTier(data.budgetByService.hospital));
+  writer.writeU8(encodePolicyTier(data.budgetByService.school));
+
+  for (const key of SERVICE_GRACE_KEYS) {
+    const entry = data.serviceGrace[key];
+    assertServiceGraceEntry(key, entry);
+    writer.writeBool(entry.unlocked);
+    writer.writeU8(entry.remainingOnlineHours);
+    writer.writeU8(entry.rampHours);
+    writer.writeU8(0);
+  }
+
+  writer.writeU16(data.pendingFacilityUpgrades.length);
+  for (const upgrade of data.pendingFacilityUpgrades) {
+    writePendingFacilityUpgrade(writer, upgrade);
+  }
+  return writer.toUint8Array();
+}
+
+/** 解码 CTSV v4 公共服务预算、等待期与设施升级替换元数据段（段 12）。 */
+export function decodeServiceStateSection(bytes: Uint8Array): ServiceStateSectionData {
+  const reader = new ByteReader(bytes);
+  const budgetByService: BudgetByService = {
+    police: decodePolicyTier(reader.readU8()),
+    fire: decodePolicyTier(reader.readU8()),
+    hospital: decodePolicyTier(reader.readU8()),
+    school: decodePolicyTier(reader.readU8()),
+  };
+
+  const serviceGrace = createDefaultServiceGrace(1);
+  for (const key of SERVICE_GRACE_KEYS) {
+    const unlocked = reader.readBool();
+    const remainingOnlineHours = reader.readU8();
+    const rampHours = reader.readU8();
+    reader.readU8();
+    serviceGrace[key] = { unlocked, remainingOnlineHours, rampHours };
+  }
+
+  const count = assertBoundedCount(
+    reader.readU16(),
+    MAX_PENDING_FACILITY_UPGRADES,
+    'pendingFacilityUpgrades',
+  );
+  const pendingFacilityUpgrades: PendingFacilityUpgrade[] = [];
+  const seenConstructionIds = new Set<number>();
+  for (let i = 0; i < count; i++) {
+    const item = readPendingFacilityUpgrade(reader);
+    if (seenConstructionIds.has(item.constructionId)) {
+      throw new Error(
+        `Duplicate pendingFacilityUpgrade constructionId: ${String(item.constructionId)}`,
+      );
+    }
+    seenConstructionIds.add(item.constructionId);
+    pendingFacilityUpgrades.push(item);
+  }
+
+  assertSectionExhausted(reader, 'serviceState');
+  return { budgetByService, serviceGrace, pendingFacilityUpgrades };
 }

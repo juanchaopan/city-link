@@ -1556,6 +1556,42 @@ function applyBuildCancelCleanup(
   return 0;
 }
 
+function restoreCancelledUpgradeTarget(
+  state: CitySimState,
+  c: SyncConstruction,
+  syncDelta: MutableSyncDelta,
+): void {
+  const fac = state.facilities.get(c.objectId);
+  if (fac) {
+    const pending = state.pendingFacilityUpgrades.get(c.id);
+    const restoredFac: SyncFacilityObject = pending
+      ? {
+          ...fac,
+          subtype: pending.fromSubtype,
+          level: pending.fromLevel,
+          width: pending.fromWidth,
+          depth: pending.fromDepth,
+          status: 'active',
+        }
+      : { ...fac, status: 'active' };
+    upsertFacility(state, restoredFac);
+    syncDelta.objectsUpsert.push(restoredFac);
+    return;
+  }
+  const decoded = decodeRoadLevelCode(c.fromLevel);
+  if (decoded) {
+    updateRoadSegment(state, c.objectId, {
+      grade: decoded.grade,
+      elevated: decoded.elevated,
+      status: 'active',
+    });
+  } else {
+    setRoadSegmentStatus(state, c.objectId, 'active');
+  }
+  const restored = getRoadSegment(state, c.objectId);
+  if (restored) syncDelta.roadsUpsert.push(toSyncRoad(restored));
+}
+
 /**
  * 取消在建或换等级中的工程：10 秒内全额退，超过 10 秒按剩余工期比例向下取整退还。
  */
@@ -1578,7 +1614,6 @@ export function cancelConstruction(
   const refunded = fullRefund ? c.paid : mulDivFloor(c.paid, remainMs, totalMs);
 
   state.money += refunded;
-
   const syncDelta = createEmptySyncDelta();
   syncDelta.moneyDelta = refunded;
   syncDelta.cancelledConstructionIds.push(c.id);
@@ -1593,18 +1628,7 @@ export function cancelConstruction(
     );
   } else {
     syncDelta.rolledBackForestTiles = 0;
-    const decoded = decodeRoadLevelCode(c.fromLevel);
-    if (decoded) {
-      updateRoadSegment(state, c.objectId, {
-        grade: decoded.grade,
-        elevated: decoded.elevated,
-        status: 'active',
-      });
-    } else {
-      setRoadSegmentStatus(state, c.objectId, 'active');
-    }
-    const restored = getRoadSegment(state, c.objectId);
-    if (restored) syncDelta.roadsUpsert.push(toSyncRoad(restored));
+    restoreCancelledUpgradeTarget(state, c, syncDelta);
   }
   removeConstruction(state, c.id);
 

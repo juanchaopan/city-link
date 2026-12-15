@@ -2,19 +2,25 @@ import { gunzipSync, gzipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
 import { ByteWriter, readSections, writeSection } from './binary-io';
 import {
+  createDefaultBudgetByService,
+  createDefaultServiceGrace,
   decodeBuildingRuntimeSection,
   decodeClearedForestSection,
   decodeDensityTier,
   decodeIntersectionsSection,
   decodeJobAssignmentsSection,
   decodeRoadsSection,
+  decodeServiceStateSection,
   decodeZoneType,
   encodeBuildingRuntimeSection,
   encodeClearedForestSection,
   encodeIntersectionsSection,
   encodeJobAssignmentsSection,
   encodeRoadsSection,
+  encodeServiceStateSection,
+  SERVICE_GRACE_KEYS,
 } from './codec-sections';
+import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import { crc32 } from './crypto';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import { SimScheduler } from './scheduler';
@@ -865,5 +871,182 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     expect(() => decodeCitySave(rebuildWithLocalTail(badBldsTail.toUint8Array()))).toThrow(
       /pendingZoneDemolitions\.totalBuildingIds count out of range/i,
     );
+  });
+
+  it('CTSV v4 段 12 往返保留预算、八项在线等待期与换厂元数据，且兼容读取缺失段 12 的 v3 存档', () => {
+    expect(SAVE_SCHEMA_VERSION).toBe(4);
+    const state = createCitySimState({ level: 4, simTime: 3_600, money: 900_000 });
+    state.budgetByService.police = 'high';
+    state.budgetByService.fire = 'low';
+    state.budgetByService.hospital = 'high';
+    state.budgetByService.school = 'normal';
+    state.serviceGrace.nearbyMall = { unlocked: true, remainingOnlineHours: 0, rampHours: 24 };
+    state.serviceGrace.police = { unlocked: true, remainingOnlineHours: 15, rampHours: 0 };
+    state.serviceGrace.fire = { unlocked: true, remainingOnlineHours: 0, rampHours: 12 };
+    state.serviceGrace.gas = { unlocked: true, remainingOnlineHours: 70, rampHours: 0 };
+
+    upsertFacility(state, {
+      id: 400,
+      kind: 'utility_plant',
+      subtype: 'thermalPowerPlant',
+      level: 1,
+      anchorX: 12,
+      anchorY: 14,
+      width: 2,
+      depth: 2,
+      status: 'upgrading',
+      startedAt: 10_000,
+      finishAt: 310_000,
+    });
+    upsertConstruction(state, {
+      id: 401,
+      objectId: 400,
+      kind: 'upgrade',
+      fromLevel: 1,
+      toLevel: 2,
+      paid: 1_700_000,
+      startedAt: 10_000,
+      finishAt: 310_000,
+      undoUntil: 20_000,
+    });
+    state.pendingFacilityUpgrades.set(401, {
+      constructionId: 401,
+      facilityId: 400,
+      fromSubtype: 'thermalPowerPlant',
+      fromLevel: 1,
+      fromWidth: 2,
+      fromDepth: 2,
+      toSubtype: 'windPowerPlant',
+      toLevel: 2,
+      toAnchorX: 12,
+      toAnchorY: 14,
+      toWidth: 3,
+      toDepth: 3,
+    });
+
+    const exported = exportCitySave(state);
+    expect(exported.header.schemaVersion).toBe(4);
+    const encoded = encodeCitySave(exported);
+    const decoded = decodeCitySave(encoded.bytes);
+    expect(decoded.budgetByService).toEqual({
+      police: 'high',
+      fire: 'low',
+      hospital: 'high',
+      school: 'normal',
+    });
+    expect(decoded.serviceGrace).toEqual(state.serviceGrace);
+    expect(decoded.pendingFacilityUpgrades).toEqual([state.pendingFacilityUpgrades.get(401)]);
+
+    const restored = loadCitySaveIntoState(decoded, BALANCE_CONFIG_V1, 4);
+    expect(restored.budgetByService).toEqual(state.budgetByService);
+    expect(restored.serviceGrace).toEqual(state.serviceGrace);
+    expect(restored.pendingFacilityUpgrades.get(401)).toEqual(
+      state.pendingFacilityUpgrades.get(401),
+    );
+    expect(restored.serviceCoverageGrid).toBeInstanceOf(Uint8Array);
+    expect(restored.serviceCoverageGrid.length).toBe(65_536);
+    expect(restored.gasMask.length).toBe(65_536);
+    expect(restored.envGreenGrid.length).toBe(65_536);
+    expect(restored.envNoiseGrid.length).toBe(65_536);
+    expect(restored.envPollutionGrid.length).toBe(65_536);
+    expect(restored.envExhaustGrid.length).toBe(65_536);
+    expect(restored.serviceCoverageDirty).toBe(true);
+
+    // 构造不含段 12 的 CTSV v3 存档并验证按城市等级恢复默认服务状态
+    const v4Raw = gunzipSync(encoded.bytes);
+    const v4Sections = readSections(v4Raw.subarray(SAVE_HEADER_BYTES));
+    const pw = new ByteWriter(512);
+    for (let secId = 1; secId <= 11; secId++) {
+      const sec = v4Sections.get(secId);
+      if (!sec) throw new Error(`missing section ${String(secId)}`);
+      writeSection(pw, secId, sec);
+    }
+    const v3Payload = pw.toUint8Array();
+    const v3Raw = new Uint8Array(SAVE_HEADER_BYTES + v3Payload.byteLength);
+    v3Raw.set(v4Raw.subarray(0, SAVE_HEADER_BYTES), 0);
+    const v3View = new DataView(v3Raw.buffer);
+    v3View.setUint16(4, 3, true);
+    v3View.setUint32(32, v3Payload.byteLength, true);
+    v3View.setUint32(36, crc32(v3Payload), true);
+    v3Raw.set(v3Payload, SAVE_HEADER_BYTES);
+
+    const decodedV3 = decodeCitySave(gzipSync(v3Raw, { mtime: 0 }));
+    expect(decodedV3.header.schemaVersion).toBe(3);
+    expect(decodedV3.budgetByService).toEqual(createDefaultBudgetByService());
+    expect(decodedV3.serviceGrace).toBeUndefined();
+    expect(decodedV3.pendingFacilityUpgrades).toEqual([]);
+
+    // 按 Lv3 恢复：Lv1-3 项 unlocked=true, remaining=72, ramp=0；Lv4 项（hospital/gas）unlocked=false
+    const restoredFromV3 = loadCitySaveIntoState(decodedV3, BALANCE_CONFIG_V1, 3);
+    expect(restoredFromV3.budgetByService).toEqual(createDefaultBudgetByService());
+    expect(restoredFromV3.pendingFacilityUpgrades.size).toBe(0);
+    expect(restoredFromV3.serviceGrace).toEqual(createDefaultServiceGrace(3));
+    expect(restoredFromV3.serviceGrace.police).toEqual({
+      unlocked: true,
+      remainingOnlineHours: 72,
+      rampHours: 0,
+    });
+    expect(restoredFromV3.serviceGrace.fire).toEqual({
+      unlocked: true,
+      remainingOnlineHours: 72,
+      rampHours: 0,
+    });
+    expect(restoredFromV3.serviceGrace.hospital).toEqual({
+      unlocked: false,
+      remainingOnlineHours: 0,
+      rampHours: 0,
+    });
+    expect(restoredFromV3.serviceGrace.gas).toEqual({
+      unlocked: false,
+      remainingOnlineHours: 0,
+      rampHours: 0,
+    });
+
+    // 验证段 12 严格上限与异常防御
+    expect(SERVICE_GRACE_KEYS).toEqual([
+      'nearbyMall',
+      'elementary',
+      'police',
+      'waste',
+      'middle',
+      'fire',
+      'hospital',
+      'gas',
+    ]);
+    const validSec = encodeServiceStateSection({
+      budgetByService: createDefaultBudgetByService(),
+      serviceGrace: createDefaultServiceGrace(2),
+      pendingFacilityUpgrades: [],
+    });
+    expect(validSec.byteLength).toBe(4 + 8 * 4 + 2);
+    expect(decodeServiceStateSection(validSec).pendingFacilityUpgrades).toEqual([]);
+
+    // 尾随垃圾字节抛错
+    const trailing = new Uint8Array(validSec.byteLength + 1);
+    trailing.set(validSec, 0);
+    expect(() => decodeServiceStateSection(trailing)).toThrow(/Trailing bytes/i);
+
+    // 超过 1024 条换厂记录抛错
+    const tooMany = Array.from({ length: 1_025 }, (_, i) => ({
+      constructionId: i + 1,
+      facilityId: i + 1,
+      fromSubtype: 'waterPlant',
+      fromLevel: 1,
+      fromWidth: 2,
+      fromDepth: 2,
+      toSubtype: 'waterPlant',
+      toLevel: 2,
+      toAnchorX: 0,
+      toAnchorY: 0,
+      toWidth: 3,
+      toDepth: 3,
+    }));
+    expect(() =>
+      encodeServiceStateSection({
+        budgetByService: createDefaultBudgetByService(),
+        serviceGrace: createDefaultServiceGrace(1),
+        pendingFacilityUpgrades: tooMany,
+      }),
+    ).toThrow(/pendingFacilityUpgrades count out of range/i);
   });
 });

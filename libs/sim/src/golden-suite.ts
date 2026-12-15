@@ -58,7 +58,7 @@ export interface SimGoldenSuiteResult {
 
 /** 跨引擎锁定金标准总哈希（由 Node V8、Chromium、WebKit 共同严格断言）。 */
 export const EXPECTED_SIM_GOLDEN_HASH =
-  '8ba006510e2d857d1fbb278205d4e86bb85d70d6c15683fdff7da743f6ac6ffe';
+  'c15528c9bcfc9bb49e89119fc98fdddfd30373bec5650161e252cebed0e5466d';
 
 function hashJson(value: unknown): string {
   return sha256Hex(encodeUtf8(JSON.stringify(value)));
