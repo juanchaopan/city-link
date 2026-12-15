@@ -143,18 +143,19 @@
 - 新增紧凑二进制段 `SECTION_SERVICE_STATE = 12`：
   - `budgetByService`：4 字节（`police, fire, hospital, school` 各 1 字节编码 `0..2`）；
   - `serviceGrace`：固定 8 项，每项 4 字节（`unlocked u8, remainingOnlineHours u8, rampHours u8, reserved u8`）；
-  - `pendingFacilityUpgrades`：`count u16` + 每条记录 `constructionId u32, facilityId u32, fromSubtype len+utf8, fromLevel u8, fromWidth u8, fromDepth u8, toSubtype len+utf8, toLevel u8, toAnchorX u8, toAnchorY u8, toWidth u8, toDepth u8`（数量上限 `1,024`）。
+  - `pendingFacilityUpgrades`：`count u16` + 每条记录 `constructionId u32, facilityId u32, fromSubtype len+utf8, fromLevel u8, fromAnchorX u8, fromAnchorY u8, fromWidth u8, fromDepth u8, toSubtype len+utf8, toLevel u8, toAnchorX u8, toAnchorY u8, toWidth u8, toDepth u8`（数量上限 `1,024`）。
 - 读取 `v1 / v2 / v3` 存档缺省该段时，预算置全 `normal`，等待期按当前城市等级初始化，升级替换表为空。
 
 ### 3.3 服务端核设施与气候地形校验（`libs/sim` + `apps/server`）
 
-- `apps/server/src/modules/city/service/city-sync.ts` 读取所属 `slot.climate`（按 `slotId` 在云函数实例内轻缓存不可变气候），连同 `TerrainViewCache` 传入 `verifySyncBatch` 与 `verifyBaselineRebuild`，并在盖章原子更新 `city.budget_by_service`。
+- `apps/server/src/modules/city/service/city-sync.ts` 读取所属 `slot.climate`（按 `slotId` 在云函数实例内轻缓存不可变气候），连同 `TerrainViewCache` 传入 `verifySyncBatch` 与 `verifyBaselineRebuild`，并在最终分片盖章原子更新 `city.budget_by_service`（多批分片 `partIndex < partCount` 冻结离线前预算基线，离线维护费始终按离开前已持久预算核算）。
+- 服务端独占 `CTVF v1` 新增向后兼容可选段 `SECTION_FACILITY_UPGRADE_ROLLBACK = 13`（空时不写，条数上限 `1,024`，每条森林格上限 `64`），记录换等级/换种类前原厂完整规格与本批新清扩容森林格，用于 10 秒撤销窗内提前完工精确回滚以及与客户端一致的取消/超时按比例清林回滚。
 - `verifySyncBatch` / `verifyBaselineRebuild` 强化核设施（复用 `FACILITY_REJECTED` 并新增审计码 `FACILITY_LEVEL_LOCKED`、`FACILITY_TERRAIN_INVALID`、`FACILITY_CLIMATE_INVALID`）：
-  1. **解锁等级与配置占地**：公共服务、水电燃气厂（含二级 Lv5、三级 Lv6、燃气 Lv4、风电/太阳能 Lv5）、垃圾用地 Lv2、公园 Lv4、奖励建筑均校验城市等级与精确配置占地（公园与垃圾用地按矩形面积校验上限）；
+  1. **解锁等级、配置占地与防 DoS 上限**：公共服务、水电燃气厂（含二级 Lv5、三级 Lv6、燃气 Lv4、风电/太阳能 Lv5）、垃圾用地 Lv2、公园 Lv4、奖励建筑均校验城市等级与精确配置占地；单批增量刷子设施（公园+垃圾）总格数上限 `16,384`（无同占地豁免），并拒绝非法位移/尺寸篡改、设施重叠及对未生效（`constructing`）厂发起换等级/换种类；
   2. **奖励建筑唯一性与气候互斥**：拒绝重复建造或跨气候专属奖励建筑；
-  3. **地形条件核验**：接入 `SimTerrainView` 时统一复用 `libs/sim` 纯整数地形检查函数（水厂临水、风电丘陵/海边、湿地/温泉/古镇/海滨/雪山、中央公园纯空地不可叠分区/楼/路）；
-  4. **换等级与换种类核价**：同种升级按差价与按比例工期核对，降级允许 0 元且按新造工期核对，换种类按新造全价核对；
-  5. **双项维护费下限**：`computeVerifiedTotals` 按已核公共服务圆形覆盖范围汇总各服务覆盖住宅总人口，计入 `perCoveredPopDailyMaintenance` 与四档 `budgetByService` 维护费倍率（及 `civic_service_center` −20% 折扣）。
+  3. **地形条件核验**：接入 `SimTerrainView` 时统一复用 `libs/sim` 纯整数地形检查函数（水厂临水、风电丘陵/海边、湿地/温泉/古镇/海滨湖泊分量缓存、雪山、中央公园单批共享 65,536 字节障碍位图校验纯空地不可叠分区/楼/路/铁）；
+  4. **换等级与换种类核价**：同种升级按差价与按比例工期核对，降级允许 0 元且按新造工期核对，换种类按新造全价核对，服务端权威绑定 `fromLevel`/`toLevel` 并核对扩容清林费与重叠 `vacating` 建筑工期；
+  5. **双项维护费下限**：`computeVerifiedTotals` 按已核公共服务圆形覆盖范围汇总各服务覆盖住宅总人口（大规模场景自动切换 512×512 双倍坐标纯整数扫线，与精确圆边界逐分一致），计入 `perCoveredPopDailyMaintenance` 与四档 `budgetByService` 维护费倍率（及 `civic_service_center` −20% 折扣）。
 
 ---
 
