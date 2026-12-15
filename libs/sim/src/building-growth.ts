@@ -18,7 +18,7 @@ import {
   pickBuildingVariantAndStyle,
 } from './building-catalog';
 import type { BuildingCategory, BuildingCategorySpec } from './building-catalog';
-import { getSatisfactionTier } from './city-utilities-env';
+import { getSatisfactionTier } from './satisfaction-sim';
 import {
   decodeDensityTier,
   decodeZoneType,
@@ -42,6 +42,7 @@ import {
   getEligibleJobTiersForEdu,
   getJobAssignmentsCache,
   getOrInitDenseRuntime,
+  getStateRewardMultiplyBps,
   hasStateRewardBuilding,
   i16At,
   i32At,
@@ -385,7 +386,7 @@ function computeCommercialNeededTiles(
 ): number {
   const base = config.growth.lowDensityBasePerTile;
   const mallRates = config.demand.residentDemandPerDayBps.mallConsumptionByStar;
-  const towerMult = hasStateRewardBuilding(state, 'sightseeing_tower') ? 12_000 : BPS_SCALE;
+  const towerMult = getStateRewardMultiplyBps(state, 'com_office_demand', config);
   let mallDemand = 0;
   for (let s = 0; s < 4; s++) {
     mallDemand += mulDivFloor(atZero(stats.resPopByIncomeStar, s), atZero(mallRates, s), BPS_SCALE);
@@ -1006,8 +1007,9 @@ function computeCategoryDemandFactorBps(
   const snap = state.localMarketSnapshot;
   if (spec.isMall) {
     const base = snap.mallSurplusByStarBps[0] > 0 ? BPS_SCALE : 8_000;
-    if (spec.id === 'hospitality' && hasStateRewardBuilding(state, 'hot_spring_resort')) {
-      return Math.min(20_000, base * 2);
+    if (spec.id === 'hospitality') {
+      const mult = getStateRewardMultiplyBps(state, 'hospitality_demand', config);
+      return Math.min(20_000, mulDivFloor(base, mult, BPS_SCALE));
     }
     return base;
   }

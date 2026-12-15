@@ -1,23 +1,30 @@
 import type { SyncBuilding, SyncFacilityObject } from '@city-link/protocol';
 import { describe, expect, it } from 'vitest';
+import { computeDemandBars, stepBuildingGrowth } from './building-growth';
 import {
-  getCityAverageSatisfaction,
   getResidentialEnvIncomeStarCap,
-  getSatisfactionTier,
+  getUtilityPlantUsage,
   recomputeEnvironmentField,
   recomputeNearbyMallMask,
-  recomputeResidentialSatisfaction,
   recomputeUtilities,
+  setCongestionExhaustSources,
 } from './city-utilities-env';
 import { rebuildRoadGridAndGraph } from './road-graph';
+import {
+  getCityAverageSatisfaction,
+  getSatisfactionTier,
+  recomputeResidentialSatisfaction,
+} from './satisfaction-sim';
 import { ensureBuildingRuntime } from './sim-helpers';
 import {
   addRoadSegment,
+  BUILDING_SERVICE_FLAG,
   createCitySimState,
   setForestCleared,
   SIM_MAP_SIZE,
   upsertBuilding,
   upsertFacility,
+  upsertRailSegment,
 } from './sim-state';
 import { encodeTerrainSurfaceByte, TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
@@ -214,6 +221,33 @@ describe('city-utilities-env', () => {
     terrain.surface[tileIndexOf(30, 30)] = encodeTerrainSurfaceByte(TERRAIN_SURFACE.LAND, true, 0);
 
     const state = createCitySimState({ level: 8, money: 50_000_000 });
+    // 为公园、环保中心、湿地公园、中央公园铺路使其连路生效
+    addRoadSegment(state, {
+      id: 901,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(13, 9, 6),
+    });
+    addRoadSegment(state, {
+      id: 902,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(64, 64, 10),
+    });
+    addRoadSegment(state, {
+      id: 903,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(79, 79, 6),
+    });
+    addRoadSegment(state, {
+      id: 904,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(99, 99, 10),
+    });
+    rebuildRoadGridAndGraph(state);
+
     // 重工业厂在 (60, 60)
     upsertBuilding(
       state,
@@ -298,6 +332,10 @@ describe('city-utilities-env', () => {
     recomputeEnvironmentField(state, terrain);
     expect(state.envScoreGrid[tileIndexOf(200, 200)]).toBe(35);
 
+    // 独立四通道校验：envGreenGrid / envPollutionGrid / envNoiseGrid / envExhaustGrid
+    expect(state.envGreenGrid[tileIndexOf(11, 10)]).toBeGreaterThan(20);
+    expect(state.envPollutionGrid[tileIndexOf(63, 60)]).toBe(0); // 湿地公园半径 16 格内工业污染清零
+
     // 环境收入星级上限与博物馆 -25 放宽
     expect(getResidentialEnvIncomeStarCap(-10, false)).toBe(1);
     expect(getResidentialEnvIncomeStarCap(-10, true)).toBe(2);
@@ -305,6 +343,275 @@ describe('city-utilities-env', () => {
     expect(getResidentialEnvIncomeStarCap(20, true)).toBe(3);
     expect(getResidentialEnvIncomeStarCap(95, false)).toBe(4);
     expect(getResidentialEnvIncomeStarCap(70, true)).toBe(4);
+  });
+
+  it('四通道环境场分别记录绿化、污染（含连路火电/垃圾/动物园）、噪音（高速/铁路/机场/地铁/植物园 -30%）与拥堵尾气', () => {
+    const terrain = makeFlatTerrain();
+    const state = createCitySimState({ level: 9, money: 50_000_000 });
+    // 常规道路（连路火电厂、垃圾用地、动物园、植物园）
+    addRoadSegment(state, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(10, 20, 40),
+    });
+    // 高速公路噪音源（y=80, x=20..30）
+    addRoadSegment(state, {
+      id: 2,
+      grade: 'highway',
+      elevated: false,
+      tiles: makeRoadTiles(20, 80, 11),
+    });
+    // 铁路噪音源（y=110, x=20..30）
+    upsertRailSegment(state, {
+      id: 3,
+      tiles: makeRoadTiles(20, 110, 11),
+      length: 11,
+    });
+    // 连路火电厂 (10,21) 与 未连路火电厂 (150,150)
+    upsertFacility(
+      state,
+      makeFacility({
+        id: 10,
+        kind: 'utility_plant',
+        subtype: 'thermalPowerPlant',
+        anchorX: 10,
+        anchorY: 21,
+      }),
+    );
+    upsertFacility(
+      state,
+      makeFacility({
+        id: 11,
+        kind: 'utility_plant',
+        subtype: 'thermalPowerPlant',
+        anchorX: 150,
+        anchorY: 150,
+      }),
+    );
+    // 连路垃圾用地 (35,21) 与 地铁站 (140,80) 与 机场 (180,180)
+    upsertFacility(
+      state,
+      makeFacility({ id: 12, kind: 'waste_site', subtype: 'waste_site', anchorX: 35, anchorY: 21 }),
+    );
+    upsertFacility(
+      state,
+      makeFacility({
+        id: 13,
+        kind: 'metro_station',
+        subtype: 'metro_station',
+        anchorX: 140,
+        anchorY: 80,
+      }),
+    );
+    upsertFacility(
+      state,
+      makeFacility({
+        id: 14,
+        kind: 'transport_facility',
+        subtype: 'domesticAirport',
+        anchorX: 180,
+        anchorY: 180,
+        width: 8,
+        depth: 6,
+      }),
+    );
+    rebuildRoadGridAndGraph(state);
+
+    recomputeEnvironmentField(state, terrain);
+    const thermalPollBefore = state.envPollutionGrid[tileIndexOf(11, 22)] ?? 0;
+    expect(thermalPollBefore).toBe(-35);
+    // 未连路火电厂不产生污染
+    expect(state.envPollutionGrid[tileIndexOf(151, 151)]).toBe(0);
+    // 连路垃圾用地污染 -45
+    expect(state.envPollutionGrid[tileIndexOf(35, 21)]).toBe(-45);
+    // 高速/铁路/地铁/机场噪音进入 envNoiseGrid
+    expect(state.envNoiseGrid[tileIndexOf(25, 80)]).toBe(-30);
+    expect(state.envNoiseGrid[tileIndexOf(25, 110)]).toBe(-20);
+    expect(state.envNoiseGrid[tileIndexOf(140, 80)]).toBe(-15);
+    expect(state.envNoiseGrid[tileIndexOf(184, 183)]).toBe(-55);
+    expect(state.envExhaustGrid[tileIndexOf(25, 80)]).toBe(0);
+
+    // 环保中心（连路）使连路火电厂污染乘 70%（-35 -> -24），不影响垃圾用地（仍 -45）
+    upsertFacility(
+      state,
+      makeFacility({
+        id: 15,
+        kind: 'reward_building',
+        subtype: 'eco_center',
+        anchorX: 20,
+        anchorY: 21,
+      }),
+    );
+    // 植物园（连路）使全城噪音乘 70%（高速 -30 -> -21，铁路 -20 -> -14）
+    upsertFacility(
+      state,
+      makeFacility({
+        id: 16,
+        kind: 'reward_building',
+        subtype: 'botanical_garden',
+        anchorX: 24,
+        anchorY: 21,
+        width: 4,
+        depth: 4,
+      }),
+    );
+    // 注入一条满拥堵尾气源（50_000 bps -> 中心 -25）
+    setCongestionExhaustSources(state, [{ tileIndex: tileIndexOf(25, 80), congestionBps: 50_000 }]);
+    recomputeEnvironmentField(state, terrain);
+
+    expect(state.envPollutionGrid[tileIndexOf(11, 22)]).toBe(-24);
+    expect(state.envPollutionGrid[tileIndexOf(35, 21)]).toBe(-45);
+    expect(state.envNoiseGrid[tileIndexOf(25, 80)]).toBe(-21);
+    expect(state.envNoiseGrid[tileIndexOf(25, 110)]).toBe(-14);
+    expect(state.envExhaustGrid[tileIndexOf(25, 80)]).toBe(-25);
+    expect(state.envScoreGrid[tileIndexOf(25, 80)]).toBe(-46);
+  });
+
+  it('燃气按路网分片由近到远供应、输出单厂用量与供到楼清单，且缺燃气不阻挡长新楼', () => {
+    const terrain = makeFlatTerrain();
+    const state = createCitySimState({ level: 5, money: 50_000_000 });
+    // 分片 A（y=20, x=10..40）与分片 B（y=50, x=10..25）
+    addRoadSegment(state, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(10, 20, 31),
+    });
+    addRoadSegment(state, {
+      id: 2,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(10, 50, 16),
+    });
+    // 分片 A：水厂 2 级(1200)、火电 2 级(1200)、燃气 1 级(400)
+    upsertFacility(
+      state,
+      makeFacility({
+        id: 10,
+        kind: 'utility_plant',
+        subtype: 'waterPlant',
+        level: 2,
+        anchorX: 10,
+        anchorY: 21,
+        width: 3,
+        depth: 3,
+      }),
+    );
+    upsertFacility(
+      state,
+      makeFacility({
+        id: 11,
+        kind: 'utility_plant',
+        subtype: 'thermalPowerPlant',
+        level: 2,
+        anchorX: 14,
+        anchorY: 21,
+        width: 3,
+        depth: 3,
+      }),
+    );
+    upsertFacility(
+      state,
+      makeFacility({
+        id: 12,
+        kind: 'utility_plant',
+        subtype: 'gasPlant',
+        level: 1,
+        anchorX: 18,
+        anchorY: 21,
+        width: 2,
+        depth: 2,
+      }),
+    );
+    // 分片 B：仅水厂 + 电厂，无燃气厂
+    upsertFacility(
+      state,
+      makeFacility({
+        id: 13,
+        kind: 'utility_plant',
+        subtype: 'waterPlant',
+        level: 1,
+        anchorX: 10,
+        anchorY: 51,
+      }),
+    );
+    upsertFacility(
+      state,
+      makeFacility({
+        id: 14,
+        kind: 'utility_plant',
+        subtype: 'thermalPowerPlant',
+        level: 1,
+        anchorX: 13,
+        anchorY: 51,
+      }),
+    );
+    rebuildRoadGridAndGraph(state);
+
+    // 分片 A 上放 5 栋 5×4 高密住宅（单栋用量 20×4=80，5 栋恰好用满 400）+ 第 6 栋（距离最远应断气）
+    for (let i = 0; i < 5; i++) {
+      upsertBuilding(
+        state,
+        makeBuilding({
+          id: 200 + i,
+          anchorX: 10 + i * 5,
+          anchorY: 16,
+          width: 5,
+          depth: 4,
+          density: 'high',
+        }),
+      );
+    }
+    upsertBuilding(
+      state,
+      makeBuilding({
+        id: 205,
+        anchorX: 36,
+        anchorY: 16,
+        width: 3,
+        depth: 4,
+        density: 'high', // usage = 48，距离燃气厂最远
+      }),
+    );
+
+    const summary = recomputeUtilities(state);
+    expect(summary.gasCapacityTotal).toBe(400);
+    expect(summary.gasUsedTotal).toBe(400);
+    expect(summary.gassedBuildingCount).toBe(5);
+    expect(state.gasMask[tileIndexOf(18, 16)]).toBe(1);
+    expect(state.gasMask[tileIndexOf(36, 16)]).toBe(0);
+    expect((state.buildingServiceFlags.get(201) ?? 0) & BUILDING_SERVICE_FLAG.GAS).not.toBe(0);
+    expect((state.buildingServiceFlags.get(205) ?? 0) & BUILDING_SERVICE_FLAG.GAS).toBe(0);
+
+    // E7 燃气厂用量与供到建筑 ID 列表
+    const gasUsage = getUtilityPlantUsage(state, 12);
+    expect(gasUsage?.connected).toBe(true);
+    expect(gasUsage?.capacity).toBe(400);
+    expect(gasUsage?.usedCapacity).toBe(400);
+    expect(gasUsage?.suppliedBuildingIds).toHaveLength(5);
+    expect(gasUsage?.suppliedBuildingIds).not.toContain(205);
+
+    // 分片 B 有水有电但无燃气：划住宅分区后照常能长新楼（缺燃气不阻挡长新楼）
+    applyZoneBrush(
+      state,
+      terrain,
+      { zone: 'residential', densityCap: 'low', rect: { x0: 16, y0: 47, x1: 23, y1: 49 } },
+      1_000,
+    );
+    recomputeUtilities(state);
+    expect(state.waterMask[tileIndexOf(18, 49)]).toBe(1);
+    expect(state.powerMask[tileIndexOf(18, 49)]).toBe(1);
+    expect(state.gasMask[tileIndexOf(18, 49)]).toBe(0);
+    computeDemandBars(state, terrain, 5);
+    const grown = stepBuildingGrowth(state, {
+      terrain,
+      cityLevel: 5,
+      climate: 'temperate',
+      simNowMs: 60_000,
+      citySeed: 77,
+    });
+    expect(grown.createdByType.residential).toBeGreaterThan(0);
   });
 
   it('就近商场按 16 格路网距离覆盖，住宅满意度按水电/环境/商场/就业/屈才/税率/体育场每小时向目标移动 30%', () => {

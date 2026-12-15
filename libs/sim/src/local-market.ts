@@ -17,6 +17,7 @@ import {
   getBuildingDenseIndex,
   getJobAssignmentsCache,
   getOrInitDenseRuntime,
+  getStateRewardMultiplyBps,
   getVacatingRemainingBps,
   hasAppliedVacatingProgress,
   hasStateRewardBuilding,
@@ -694,8 +695,9 @@ function computeLocalCommodityDemandsFlat(
     d.officeServiceDemandPerNonOfficeJobBps,
     BPS_SCALE,
   );
-  if (hasStateRewardBuilding(state, 'sightseeing_tower')) {
-    officeService = mulDivFloor(officeService, 12_000, BPS_SCALE);
+  const towerMult = getStateRewardMultiplyBps(state, 'com_office_demand', config);
+  if (towerMult !== BPS_SCALE) {
+    officeService = mulDivFloor(officeService, towerMult, BPS_SCALE);
   }
 
   COMM_LOCAL_DEMAND[0] = agriculture;
@@ -857,7 +859,7 @@ function computeRawMallDemands(
   shortAndShopperSpend: number;
 } {
   const rd = config.demand.residentDemandPerDayBps.mallConsumptionByStar;
-  const towerMult = hasStateRewardBuilding(state, 'sightseeing_tower') ? 12_000 : BPS_SCALE;
+  const towerMult = getStateRewardMultiplyBps(state, 'com_office_demand', config);
   const resDemand: [number, number, number, number] = [0, 0, 0, 0];
   for (let s = 0; s < 4; s++) {
     resDemand[s] = mulDivFloor(

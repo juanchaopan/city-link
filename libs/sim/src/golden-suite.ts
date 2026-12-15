@@ -10,10 +10,29 @@
 import type { SyncBuilding, SyncFacilityObject } from '@city-link/protocol';
 import { encodeUtf8 } from './binary-io';
 import { computeDemandBars, stepBuildingGrowth } from './building-growth';
-import { recomputeEnvironmentField, recomputeUtilities } from './city-utilities-env';
+import {
+  getResidentialEnvIncomeStarCapForState,
+  getUtilityPlantUsage,
+  recomputeEnvironmentField,
+  recomputeUtilities,
+} from './city-utilities-env';
 import { sha256Hex } from './crypto';
 import { runFullHourlyTick } from './hourly-pipeline';
 import { computeCityPopulationSummary } from './population-sim';
+import {
+  advanceServiceGraceOnlineHour,
+  computeCitySatisfactionBreakdown,
+  getSatisfactionTier,
+  recomputeResidentialSatisfaction,
+} from './satisfaction-sim';
+import {
+  computeCityMaintenanceBreakdown,
+  computeRewardAttractionSummary,
+  computeWasteStatus,
+  getPublicServiceFacilityStats,
+  getResidentialSchoolStatus,
+  recomputeServiceCoverage,
+} from './service-coverage';
 import {
   cancelConstruction,
   commitDemolish,
@@ -58,7 +77,7 @@ export interface SimGoldenSuiteResult {
 
 /** 跨引擎锁定金标准总哈希（由 Node V8、Chromium、WebKit 共同严格断言）。 */
 export const EXPECTED_SIM_GOLDEN_HASH =
-  'c15528c9bcfc9bb49e89119fc98fdddfd30373bec5650161e252cebed0e5466d';
+  '418a90f006d06ebd3438820338bdc4064ab373ed3788afc2a5463682a13afd53';
 
 function hashJson(value: unknown): string {
   return sha256Hex(encodeUtf8(JSON.stringify(value)));
@@ -730,6 +749,212 @@ function runCase9PopulationEduJobsMarketV3Roundtrip(terrain: SimTerrainView): Go
   };
 }
 
+function setupCase10Roads(s: CitySimState): void {
+  addRoadSegment(s, {
+    id: 1,
+    grade: 'four_lane',
+    elevated: false,
+    tiles: makeStraightRoadTiles(10, 150, 71),
+    status: 'active',
+  });
+  addRoadSegment(s, {
+    id: 2,
+    grade: 'two_lane',
+    elevated: false,
+    tiles: makeStraightRoadTiles(10, 185, 26),
+    status: 'active',
+  });
+  addRoadSegment(s, {
+    id: 3,
+    grade: 'highway',
+    elevated: false,
+    tiles: makeStraightRoadTiles(10, 205, 21),
+    status: 'active',
+  });
+}
+
+function setupCase10RoadsAndFacilities(s: CitySimState): void {
+  setupCase10Roads(s);
+  upsertFacility(
+    s,
+    makeGoldenFacility(10, 'utility_plant', 'waterPlant', { x: 10, y: 151, w: 3, d: 3 }, 2),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(11, 'utility_plant', 'thermalPowerPlant', { x: 14, y: 151, w: 3, d: 3 }, 2),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(12, 'utility_plant', 'gasPlant', { x: 18, y: 151, w: 2, d: 2 }, 1),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(13, 'waste_site', 'waste_site', { x: 22, y: 151, w: 2, d: 1 }),
+  );
+  upsertFacility(s, makeGoldenFacility(14, 'park', 'park', { x: 26, y: 151, w: 2, d: 2 }));
+  upsertFacility(
+    s,
+    makeGoldenFacility(15, 'public_service', 'policeStation', { x: 30, y: 151, w: 2, d: 2 }),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(16, 'public_service', 'elementarySchool', { x: 34, y: 151, w: 3, d: 2 }),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(17, 'public_service', 'middleSchool', { x: 56, y: 151, w: 3, d: 3 }),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(18, 'public_service', 'fireStation', { x: 180, y: 180, w: 2, d: 2 }),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(19, 'utility_plant', 'waterPlant', { x: 10, y: 186, w: 2, d: 2 }, 1),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(20, 'utility_plant', 'thermalPowerPlant', { x: 14, y: 186, w: 2, d: 2 }, 1),
+  );
+  rebuildRoadGridAndGraph(s);
+}
+
+function setupCase10Buildings(s: CitySimState): void {
+  // 5 栋高密住宅（5×4 high -> 单栋 80，5 栋恰用满燃气 400）+ 远端住宅（断气）
+  // 含派出所圆周精确边界住宅：派出所中心 2x=(62,304), 住宅 (58,151) 2×2 中心 2x=(118,304) -> dx=56 == 2*28（圈上！）
+  upsertBuilding(s, { ...makeTestBuilding(100, 10, 146, 60), width: 5, depth: 4, density: 'high' });
+  upsertBuilding(s, { ...makeTestBuilding(101, 16, 146, 60), width: 5, depth: 4, density: 'high' });
+  upsertBuilding(s, { ...makeTestBuilding(102, 22, 146, 60), width: 5, depth: 4, density: 'high' });
+  upsertBuilding(s, { ...makeTestBuilding(103, 28, 146, 60), width: 5, depth: 4, density: 'high' });
+  upsertBuilding(s, { ...makeTestBuilding(104, 34, 146, 60), width: 5, depth: 4, density: 'high' });
+  // 精确在派出所圆周上的住宅 (58,148)：中心 2x=(118,298)，与 (62,304) 距离平方 56^2+6^2>56^2；放 (58,151) 贴 y=150 路！
+  upsertBuilding(s, makeTestBuilding(105, 58, 151, 40)); // 圈上(dx=56,dy=0)、在小学圈内(dx=47<=52)、在中学圈内 -> both
+  upsertBuilding(s, makeTestBuilding(106, 59, 151, 40)); // 派出所圈外(dx=58>56)、小学圈内(dx=49<=52)、中学圈内 -> both
+  upsertBuilding(s, makeTestBuilding(107, 68, 151, 50)); // 仅中学圈内不在小学圈内 -> none
+  // 分片 B：远端住宅（超 300 断水电）与近端住宅（有水电无燃气）
+  upsertBuilding(s, { ...makeTestBuilding(108, 10, 181, 30), width: 5, depth: 4, density: 'high' });
+  upsertBuilding(s, { ...makeTestBuilding(109, 16, 181, 30), width: 5, depth: 4, density: 'high' });
+  upsertBuilding(s, { ...makeTestBuilding(110, 22, 181, 30), width: 5, depth: 4, density: 'high' });
+  upsertBuilding(s, { ...makeTestBuilding(111, 28, 181, 30), width: 5, depth: 4, density: 'high' });
+}
+
+function addCase10RewardsAndCheckEnv(
+  s: CitySimState,
+  terrain: SimTerrainView,
+): Record<string, unknown> {
+  const beforeEnv = {
+    thermalPoll: s.envPollutionGrid[tileIndexOf(15, 152)],
+    highwayNoise: s.envNoiseGrid[tileIndexOf(20, 205)],
+    museumCapBefore: getResidentialEnvIncomeStarCapForState(s, 20),
+  };
+  upsertFacility(
+    s,
+    makeGoldenFacility(30, 'reward_building', 'eco_center', { x: 40, y: 151, w: 2, d: 2 }),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(31, 'reward_building', 'wetland_park', { x: 44, y: 151, w: 6, d: 6 }),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(32, 'reward_building', 'botanical_garden', { x: 51, y: 151, w: 4, d: 4 }),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(33, 'reward_building', 'central_park', { x: 60, y: 151, w: 8, d: 8 }),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(34, 'reward_building', 'museum', { x: 70, y: 151, w: 3, d: 3 }),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(35, 'reward_building', 'stadium', { x: 74, y: 151, w: 4, d: 4 }),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(36, 'reward_building', 'civic_service_center', {
+      x: 18,
+      y: 186,
+      w: 4,
+      d: 4,
+    }),
+  );
+  upsertFacility(
+    s,
+    makeGoldenFacility(37, 'reward_building', 'sightseeing_tower', { x: 24, y: 186, w: 3, d: 3 }),
+  );
+  recomputeEnvironmentField(s, terrain);
+  return {
+    ...beforeEnv,
+    thermalPollAfterEco: s.envPollutionGrid[tileIndexOf(15, 152)],
+    highwayNoiseAfterBotanical: s.envNoiseGrid[tileIndexOf(20, 205)],
+    farEnvWithCentralPark: s.envScoreGrid[tileIndexOf(220, 220)],
+    museumCapAfter: getResidentialEnvIncomeStarCapForState(s, 20),
+    attraction: computeRewardAttractionSummary(s),
+  };
+}
+
+function runCase10ServicesUtilitiesGraceEnvSatisfactionRewards(
+  terrain: SimTerrainView,
+): GoldenCaseResult {
+  const s = createCitySimState({ level: 10, money: 50_000_000, nextObjectId: 1 });
+  setupCase10RoadsAndFacilities(s);
+  setupCase10Buildings(s);
+  s.budgetByService.police = 'high';
+  s.budgetByService.school = 'low';
+
+  const util = recomputeUtilities(s);
+  const cov = recomputeServiceCoverage(s);
+  const waste = computeWasteStatus(s);
+  recomputeEnvironmentField(s, terrain);
+
+  // 等待期：离线 20h 跳过，在线推进 72h + 12h（50% 扣分）+ 12h（100% 扣分）
+  for (let i = 0; i < 20; i++) advanceServiceGraceOnlineHour(s, true);
+  const graceAfterOffline = s.serviceGrace.police.remainingOnlineHours;
+  for (let i = 0; i < 84; i++) advanceServiceGraceOnlineHour(s, false);
+  const satMidRamp = recomputeResidentialSatisfaction(s);
+  for (let i = 0; i < 12; i++) advanceServiceGraceOnlineHour(s, false);
+  const satFullRamp = recomputeResidentialSatisfaction(s);
+
+  const envRewards = addCase10RewardsAndCheckEnv(s, terrain);
+  const satAfterRewards = recomputeResidentialSatisfaction(s);
+  const c4 = computeCitySatisfactionBreakdown(s);
+  const maint = computeCityMaintenanceBreakdown(s);
+
+  // CTSV v4 存档往返验证 budgetByService 与 serviceGrace
+  const encoded = encodeCitySave(exportCitySave(s));
+  const reloaded = loadCitySaveIntoState(decodeCitySave(encoded.bytes));
+
+  return {
+    name: 'case10_services_utilities_grace_env_satisfaction_rewards',
+    hash: hashJson({
+      gasUsed: util.gasUsedTotal,
+      gassedCount: util.gassedBuildingCount,
+      gasPlantUsage: getUtilityPlantUsage(s, 12),
+      compBWatered108: s.waterMask[tileIndexOf(10, 181)],
+      compBWatered111: s.waterMask[tileIndexOf(28, 181)],
+      policeCovered105: getPublicServiceFacilityStats(s, 15)?.coveredPopulation,
+      school105: getResidentialSchoolStatus(s.buildingServiceFlags.get(105) ?? 0),
+      school106: getResidentialSchoolStatus(s.buildingServiceFlags.get(106) ?? 0),
+      school107: getResidentialSchoolStatus(s.buildingServiceFlags.get(107) ?? 0),
+      disconnectedServices: cov.disconnectedServiceIds,
+      wasteShortfallBps: waste.shortfallBps,
+      graceAfterOffline,
+      satMidRamp,
+      satFullRamp,
+      satAfterRewards,
+      tierBounds: [249, 250, 420, 580, 760].map((v) => getSatisfactionTier(v)),
+      c4,
+      envRewards,
+      maintHourly: maint.totalHourlyMaintenance,
+      civicDiscountBps: maint.civicDiscountBps,
+      reloadedBudget: reloaded.budgetByService,
+      reloadedGracePolice: reloaded.serviceGrace.police,
+    }),
+  };
+}
+
 /**
  * 运行完整跨引擎确定性金标准测试套件并返回分项与总计 SHA-256 哈希。
  */
@@ -754,6 +979,7 @@ export function runSimGoldenSuite(): SimGoldenSuiteResult {
     runCase7ZoneBrushRezoneExpropriateUndo(terrain),
     runCase8DeterministicGrowthSameSeed(terrain),
     runCase9PopulationEduJobsMarketV3Roundtrip(terrain),
+    runCase10ServicesUtilitiesGraceEnvSatisfactionRewards(terrain),
   ];
 
   const overallHash = sha256Hex(encodeUtf8(cases.map((c) => `${c.name}:${c.hash}`).join('\n')));

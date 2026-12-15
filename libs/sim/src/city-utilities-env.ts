@@ -1,25 +1,31 @@
 /**
- * 水电供应分配、环境场（O(65536) 多源距离场 + 预计算衰减圆）、就近商场与住宅基础满意度。
+ * 水电燃气分片供应、四通道环境场（绿化/噪音/污染/尾气 + 综合分）与就近商场覆盖。
  *
  * 严格纯整数运算与确定性遍历，无浮点/随机/Date，复用定长 TypedArray 暂存区保证 256×256 毫秒级性能。
  */
 
 import type { SyncBuilding, SyncFacilityObject } from '@city-link/protocol';
-import { decodeZoneType } from './codec-sections';
+import { decodeObjectStatus, decodeZoneType } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { integerSqrt } from './config/validate-helpers';
+import { getUtilityResourceCategory, normalizeUtilityPlantSubtype } from './facility-catalog';
+import type { UtilityPlantKey, UtilityResourceCategory } from './facility-catalog';
 import { clampInt, floorDiv, mulDivFloor } from './fixed-math';
+import { analyzeParkClusters, analyzeWasteClusters, computeWasteStatus } from './service-coverage';
 import {
+  applyBuildingServiceFlagGroup,
+  apportionLargestRemainder,
   computeBuildingUtilityUsage,
   ensureRoadGraphFresh,
   findRectRoadContact,
   getBuildingDenseIndex,
   getCachedBuildingRoadContact,
   getCachedRoadTileGraphLookup,
-  getJobAssignmentsCache,
+  getConnectedRewardBuildings,
   getOrInitDenseRuntime,
   getSortedFacilities,
+  getStateRewardMultiplyBps,
   getZoneBrushDepth,
   hasStateRewardBuilding,
   i16At,
@@ -36,9 +42,15 @@ import {
   u8At,
 } from './sim-helpers';
 import type { BuildingDenseIndex, RoadMultiSourceSeed, RoadTileGraphLookup } from './sim-helpers';
-import { SIM_MAP_SIZE, SIM_TILE_COUNT } from './sim-state';
+import {
+  BUILDING_SERVICE_FLAG,
+  getRoadSegmentTiles,
+  ROAD_GRADE_CODE,
+  SIM_MAP_SIZE,
+  SIM_TILE_COUNT,
+} from './sim-state';
 import type { CitySimState } from './sim-state';
-import { isObjectOperational } from './sync-costs';
+import { findRewardBuilding, isObjectOperational } from './sync-costs';
 import { hasForestAt, isWaterSurface } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
 
@@ -49,17 +61,56 @@ const MAX_BRUSH_DEPTH = 8;
 const CHEBYSHEV_DX = new Int8Array([-1, 0, 1, -1, 1, -1, 0, 1]);
 const CHEBYSHEV_DY = new Int8Array([-1, -1, -1, 0, 0, 1, 1, 1]);
 
-/** 满意度五档枚举值（0=很差, 1=差, 2=一般, 3=好, 4=很好）。 */
-export type SatisfactionTier = 0 | 1 | 2 | 3 | 4;
+const BUILDING_SERVICE_FLAG_UTILITY_MASK =
+  BUILDING_SERVICE_FLAG.WATER | BUILDING_SERVICE_FLAG.POWER | BUILDING_SERVICE_FLAG.GAS;
 
-/** 水电重算汇总结果。 */
+const AIRPORT_SUBTYPES = new Set([
+  'domesticAirport',
+  'domestic_airport',
+  'internationalAirport',
+  'international_airport',
+  'airport',
+]);
+
+const METRO_STATION_SUBTYPES = new Set(['metro_station', 'metroStation', 'metro']);
+
+/** 单座水电燃气厂的用量与该连通片供到的建筑 ID 列表（供 E7 气泡展示）。 */
+export interface UtilityPlantUsageInfo {
+  readonly facilityId: number;
+  readonly plantKey: UtilityPlantKey;
+  readonly category: UtilityResourceCategory;
+  readonly level: number;
+  readonly connected: boolean;
+  readonly componentId: number;
+  readonly capacity: number;
+  readonly usedCapacity: number;
+  readonly suppliedBuildingIds: readonly number[];
+}
+
+/** 拥堵尾气源输入（预留 #33 交通负荷写入）。 */
+export interface CongestionExhaustSource {
+  readonly tileIndex: number;
+  readonly congestionBps: number;
+}
+
+/** 水电燃气与垃圾重算汇总结果。 */
 export interface UtilitiesSummary {
   readonly waterCapacityTotal: number;
   readonly waterUsedTotal: number;
   readonly powerCapacityTotal: number;
   readonly powerUsedTotal: number;
+  readonly gasCapacityTotal: number;
+  readonly gasUsedTotal: number;
   readonly wateredBuildingCount: number;
   readonly poweredBuildingCount: number;
+  readonly gassedBuildingCount: number;
+  readonly wasteCapacityTotal: number;
+  readonly wasteHandledPopulation: number;
+  readonly wasteUnhandledPopulation: number;
+  readonly wasteShortfallBps: number;
+  readonly wasteHandlingRateBps: number;
+  readonly connectedWasteTileCount: number;
+  readonly disconnectedPlantIds: readonly number[];
 }
 
 /** 就近商场覆盖重算结果。 */
@@ -68,66 +119,66 @@ export interface NearbyMallSummary {
   readonly coveredResidentialCount: number;
 }
 
-/** 全城人口加权平均满意度汇总。 */
-export interface CityAverageSatisfaction {
-  readonly score: number;
-  readonly tier: SatisfactionTier;
-  readonly totalPopulation: number;
-}
-
-/** 单次住宅满意度刷新汇总。 */
-export interface SatisfactionUpdateSummary {
-  readonly updatedResidentialCount: number;
-  readonly averageScore: number;
-  readonly averageTier: SatisfactionTier;
-}
-
 /** 复用暂存区，避免 256×256 全图每次重算分配大数组。 */
 const BFS_DIST = new Int16Array(SIM_TILE_COUNT);
 const BFS_QUEUE = new Uint16Array(SIM_TILE_COUNT);
 const IND_POLL_GRID = new Int32Array(SIM_TILE_COUNT);
-const ENV_ACCUM_GRID = new Int32Array(SIM_TILE_COUNT);
+const ENV_GREEN_ACCUM = new Int32Array(SIM_TILE_COUNT);
+const ENV_NOISE_ACCUM = new Int32Array(SIM_TILE_COUNT);
+const ENV_POLL_ACCUM = new Int32Array(SIM_TILE_COUNT);
+const ENV_EXHAUST_ACCUM = new Int32Array(SIM_TILE_COUNT);
 
 const COUNTING_SORT_MAX_DIST = 4_096;
 const UTIL_COUNT_BUCKETS = new Int32Array(COUNTING_SORT_MAX_DIST);
 
+interface UtilDemandArrays {
+  slots: Int32Array;
+  comp: Int32Array;
+  dist: Int32Array;
+  usage: Int32Array;
+}
+
 interface UtilScratchBuffers {
-  waterSlots: Int32Array;
-  waterComp: Int32Array;
-  waterDist: Int32Array;
-  waterUsage: Int32Array;
-  powerSlots: Int32Array;
-  powerComp: Int32Array;
-  powerDist: Int32Array;
-  powerUsage: Int32Array;
+  readonly water: UtilDemandArrays;
+  readonly power: UtilDemandArrays;
+  readonly gas: UtilDemandArrays;
   sortedOrder: Int32Array;
+  flagBuf: Uint16Array;
+}
+
+function makeDemandArrays(cap: number): UtilDemandArrays {
+  return {
+    slots: new Int32Array(cap),
+    comp: new Int32Array(cap),
+    dist: new Int32Array(cap),
+    usage: new Int32Array(cap),
+  };
 }
 
 const UTIL_SCRATCH: UtilScratchBuffers = {
-  waterSlots: new Int32Array(16_384),
-  waterComp: new Int32Array(16_384),
-  waterDist: new Int32Array(16_384),
-  waterUsage: new Int32Array(16_384),
-  powerSlots: new Int32Array(16_384),
-  powerComp: new Int32Array(16_384),
-  powerDist: new Int32Array(16_384),
-  powerUsage: new Int32Array(16_384),
+  water: makeDemandArrays(16_384),
+  power: makeDemandArrays(16_384),
+  gas: makeDemandArrays(16_384),
   sortedOrder: new Int32Array(16_384),
+  flagBuf: new Uint16Array(16_384),
 };
 
+function resizeDemandArrays(arr: UtilDemandArrays, cap: number): void {
+  arr.slots = new Int32Array(cap);
+  arr.comp = new Int32Array(cap);
+  arr.dist = new Int32Array(cap);
+  arr.usage = new Int32Array(cap);
+}
+
 function ensureUtilScratchCapacity(minCap: number): UtilScratchBuffers {
-  if (UTIL_SCRATCH.waterSlots.length >= minCap) return UTIL_SCRATCH;
-  let cap = UTIL_SCRATCH.waterSlots.length;
+  if (UTIL_SCRATCH.water.slots.length >= minCap) return UTIL_SCRATCH;
+  let cap = UTIL_SCRATCH.water.slots.length;
   while (cap < minCap) cap <<= 1;
-  UTIL_SCRATCH.waterSlots = new Int32Array(cap);
-  UTIL_SCRATCH.waterComp = new Int32Array(cap);
-  UTIL_SCRATCH.waterDist = new Int32Array(cap);
-  UTIL_SCRATCH.waterUsage = new Int32Array(cap);
-  UTIL_SCRATCH.powerSlots = new Int32Array(cap);
-  UTIL_SCRATCH.powerComp = new Int32Array(cap);
-  UTIL_SCRATCH.powerDist = new Int32Array(cap);
-  UTIL_SCRATCH.powerUsage = new Int32Array(cap);
+  resizeDemandArrays(UTIL_SCRATCH.water, cap);
+  resizeDemandArrays(UTIL_SCRATCH.power, cap);
+  resizeDemandArrays(UTIL_SCRATCH.gas, cap);
   UTIL_SCRATCH.sortedOrder = new Int32Array(cap);
+  UTIL_SCRATCH.flagBuf = new Uint16Array(cap);
   return UTIL_SCRATCH;
 }
 
@@ -138,6 +189,8 @@ interface CityEnvUtilitiesCache {
   lastEnvAvgVersion: number;
   lastUtilitiesSummary: UtilitiesSummary | null;
   lastNearbyMallSummary: NearbyMallSummary | null;
+  plantUsageById: Map<number, UtilityPlantUsageInfo>;
+  exhaustSources: readonly CongestionExhaustSource[] | undefined;
 }
 
 const ENV_UTILITIES_CACHE = new WeakMap<CitySimState, CityEnvUtilitiesCache>();
@@ -152,6 +205,8 @@ function getOrCreateEnvUtilitiesCache(state: CitySimState): CityEnvUtilitiesCach
       lastEnvAvgVersion: -1,
       lastUtilitiesSummary: null,
       lastNearbyMallSummary: null,
+      plantUsageById: new Map<number, UtilityPlantUsageInfo>(),
+      exhaustSources: undefined,
     };
     ENV_UTILITIES_CACHE.set(state, cache);
   }
@@ -208,55 +263,36 @@ function getStampedScoreTable(radius: number, centerScore: number): StampedScore
   return table;
 }
 
-type UtilityKind = 'water' | 'power';
-
-const WATER_SUBTYPES: ReadonlyMap<string, 'waterPlant' | 'groundwaterPlant'> = new Map([
-  ['waterPlant', 'waterPlant'],
-  ['water_plant', 'waterPlant'],
-  ['water', 'waterPlant'],
-  ['groundwaterPlant', 'groundwaterPlant'],
-  ['groundwater_plant', 'groundwaterPlant'],
-]);
-
-const POWER_SUBTYPES: ReadonlyMap<
-  string,
-  'thermalPowerPlant' | 'windPowerPlant' | 'solarPowerPlant'
-> = new Map([
-  ['thermalPowerPlant', 'thermalPowerPlant'],
-  ['thermal_power_plant', 'thermalPowerPlant'],
-  ['power', 'thermalPowerPlant'],
-  ['windPowerPlant', 'windPowerPlant'],
-  ['wind_power_plant', 'windPowerPlant'],
-  ['solarPowerPlant', 'solarPowerPlant'],
-  ['solar_power_plant', 'solarPowerPlant'],
-]);
+interface ClassifiedPlant {
+  readonly plantKey: UtilityPlantKey;
+  readonly category: UtilityResourceCategory;
+  readonly level: number;
+  readonly capacity: number;
+}
 
 function classifyUtilityPlant(
   fac: SyncFacilityObject,
   config: BalanceConfig,
-): { kind: UtilityKind; capacity: number } | undefined {
+): ClassifiedPlant | undefined {
   if (fac.kind !== 'utility_plant' || !isObjectOperational(fac.status)) return undefined;
-  const lvl = clampInt(fac.level - 1, 0, 2);
-  const wKey = WATER_SUBTYPES.get(fac.subtype);
-  if (wKey) {
-    const tier = config.map.utilities[wKey][lvl];
-    return tier ? { kind: 'water', capacity: tier.capacity } : undefined;
-  }
-  const pKey = POWER_SUBTYPES.get(fac.subtype);
-  if (pKey) {
-    const tier = config.map.utilities[pKey][lvl];
-    return tier ? { kind: 'power', capacity: tier.capacity } : undefined;
-  }
-  return undefined;
+  const plantKey = normalizeUtilityPlantSubtype(fac.subtype);
+  if (!plantKey) return undefined;
+  const level = clampInt(fac.level, 1, 3);
+  const tier = config.map.utilities[plantKey][level - 1];
+  if (!tier) return undefined;
+  return {
+    plantKey,
+    category: getUtilityResourceCategory(plantKey),
+    level,
+    capacity: tier.capacity,
+  };
 }
 
 function isThermalPowerPlant(fac: SyncFacilityObject): boolean {
   return (
     fac.kind === 'utility_plant' &&
     isObjectOperational(fac.status) &&
-    (fac.subtype === 'thermalPowerPlant' ||
-      fac.subtype === 'thermal_power_plant' ||
-      fac.subtype === 'power')
+    normalizeUtilityPlantSubtype(fac.subtype) === 'thermalPowerPlant'
   );
 }
 
@@ -304,37 +340,63 @@ function buildSortedUtilityOrder(
   for (let i = 0; i < count; i++) order[i] = idxArr[i] ?? 0;
 }
 
+interface SingleUtilityAllocOutcome {
+  readonly usedTotal: number;
+  readonly suppliedCount: number;
+  readonly usedByComp: Int32Array;
+  readonly suppliedByComp: number[][];
+}
+
+function markAllocatedBuildingUtility(
+  b: SyncBuilding | undefined,
+  slot: number,
+  comp: number,
+  targets: { mask: Uint8Array; flagBuf: Uint16Array; flagBit: number },
+  suppliedByComp: number[][],
+): void {
+  if (!b) return;
+  fillBuildingMask(targets.mask, b);
+  targets.flagBuf[slot] = (targets.flagBuf[slot] ?? 0) | targets.flagBit;
+  suppliedByComp[comp]?.push(b.id);
+}
+
 function allocateSingleUtilityFlat(
   index: BuildingDenseIndex,
   data: {
     count: number;
-    slots: Int32Array;
-    comps: Int32Array;
-    dists: Int32Array;
-    usages: Int32Array;
+    arr: UtilDemandArrays;
     maxDist: number;
     order: Int32Array;
+    compCount: number;
   },
   remByComp: Int32Array,
-  mask: Uint8Array,
-): { usedTotal: number; suppliedCount: number } {
-  if (data.count === 0) return { usedTotal: 0, suppliedCount: 0 };
-  buildSortedUtilityOrder(data.count, data.dists, data.maxDist, data.order);
+  targets: { mask: Uint8Array; flagBuf: Uint16Array; flagBit: number },
+): SingleUtilityAllocOutcome {
+  const usedByComp = new Int32Array(data.compCount);
+  const suppliedByComp: number[][] = Array.from({ length: data.compCount }, () => []);
+  if (data.count === 0) {
+    return { usedTotal: 0, suppliedCount: 0, usedByComp, suppliedByComp };
+  }
+  buildSortedUtilityOrder(data.count, data.arr.dist, data.maxDist, data.order);
   let usedTotal = 0;
   let suppliedCount = 0;
   for (let i = 0; i < data.count; i++) {
     const k = i32At(data.order, i);
-    const comp = i32At(data.comps, k);
-    const usage = i32At(data.usages, k);
+    const comp = i32At(data.arr.comp, k);
+    const usage = i32At(data.arr.usage, k);
     const rem = remByComp[comp] ?? 0;
     if (rem < usage) continue;
     remByComp[comp] = rem - usage;
+    usedByComp[comp] = (usedByComp[comp] ?? 0) + usage;
     usedTotal += usage;
     suppliedCount += 1;
-    const b = index.all[i32At(data.slots, k)];
-    if (b) fillBuildingMask(mask, b);
+    const slot = i32At(data.arr.slots, k);
+    markAllocatedBuildingUtility(index.all[slot], slot, comp, targets, suppliedByComp);
   }
-  return { usedTotal, suppliedCount };
+  for (const list of suppliedByComp) {
+    if (list.length > 1) list.sort((a, b) => a - b);
+  }
+  return { usedTotal, suppliedCount, usedByComp, suppliedByComp };
 }
 
 function seedUtilityReachabilityBfs(lookup: RoadTileGraphLookup, remByComp: Int32Array): number {
@@ -415,176 +477,296 @@ function propagateEmptyZoneUtilityMask(
   markEmptyZonedTilesFromBfs(state, mask, config);
 }
 
+interface PlantRecord {
+  readonly facilityId: number;
+  readonly plantKey: UtilityPlantKey;
+  readonly category: UtilityResourceCategory;
+  readonly level: number;
+  readonly connected: boolean;
+  readonly componentId: number;
+  readonly capacity: number;
+}
+
+interface CollectedPlants {
+  readonly capByComp: Record<UtilityResourceCategory, Int32Array>;
+  readonly seeds: Record<UtilityResourceCategory, RoadMultiSourceSeed[]>;
+  readonly capacityTotal: Record<UtilityResourceCategory, number>;
+  readonly records: PlantRecord[];
+  readonly disconnectedIds: number[];
+}
+
+function recordUtilityPlantContact(
+  fac: SyncFacilityObject,
+  info: ClassifiedPlant,
+  lookup: RoadTileGraphLookup,
+  acc: CollectedPlants,
+): void {
+  const contact = findRectRoadContact(lookup, fac);
+  if (!contact || contact.componentId < 0) {
+    acc.disconnectedIds.push(fac.id);
+    acc.records.push({ facilityId: fac.id, ...info, connected: false, componentId: -1 });
+    return;
+  }
+  const comp = contact.componentId;
+  acc.records.push({ facilityId: fac.id, ...info, connected: true, componentId: comp });
+  const catCap = acc.capByComp[info.category];
+  catCap[comp] = (catCap[comp] ?? 0) + info.capacity;
+  acc.capacityTotal[info.category] += info.capacity;
+  acc.seeds[info.category].push({
+    sourceId: fac.id,
+    segmentId: contact.segmentId,
+    pos: contact.pos,
+    nodeA: contact.nodeA,
+    distA: contact.distA,
+    nodeB: contact.nodeB,
+    distB: contact.distB,
+  });
+}
+
 function collectUtilityPlants(
   state: CitySimState,
   lookup: RoadTileGraphLookup,
   compCount: number,
   config: BalanceConfig,
-): {
-  waterCapByComp: Int32Array;
-  powerCapByComp: Int32Array;
-  waterSeeds: RoadMultiSourceSeed[];
-  powerSeeds: RoadMultiSourceSeed[];
-  waterCapacityTotal: number;
-  powerCapacityTotal: number;
-} {
-  const waterCapByComp = new Int32Array(compCount);
-  const powerCapByComp = new Int32Array(compCount);
-  const waterSeeds: RoadMultiSourceSeed[] = [];
-  const powerSeeds: RoadMultiSourceSeed[] = [];
-  let waterCapacityTotal = 0;
-  let powerCapacityTotal = 0;
-
+): CollectedPlants {
+  const acc: CollectedPlants = {
+    capByComp: {
+      water: new Int32Array(compCount),
+      power: new Int32Array(compCount),
+      gas: new Int32Array(compCount),
+    },
+    seeds: { water: [], power: [], gas: [] },
+    capacityTotal: { water: 0, power: 0, gas: 0 },
+    records: [],
+    disconnectedIds: [],
+  };
   for (const fac of getSortedFacilities(state)) {
     const info = classifyUtilityPlant(fac, config);
-    if (!info) continue;
-    const contact = findRectRoadContact(lookup, fac);
-    if (!contact || contact.componentId < 0) continue;
-    const seed: RoadMultiSourceSeed = {
-      sourceId: fac.id,
-      segmentId: contact.segmentId,
-      pos: contact.pos,
-      nodeA: contact.nodeA,
-      distA: contact.distA,
-      nodeB: contact.nodeB,
-      distB: contact.distB,
-    };
-    if (info.kind === 'water') {
-      waterCapByComp[contact.componentId] =
-        (waterCapByComp[contact.componentId] ?? 0) + info.capacity;
-      waterCapacityTotal += info.capacity;
-      waterSeeds.push(seed);
-    } else {
-      powerCapByComp[contact.componentId] =
-        (powerCapByComp[contact.componentId] ?? 0) + info.capacity;
-      powerCapacityTotal += info.capacity;
-      powerSeeds.push(seed);
-    }
+    if (info) recordUtilityPlantContact(fac, info, lookup, acc);
   }
+  return acc;
+}
 
+function pushUtilityDemand(
+  arr: UtilDemandArrays,
+  curCount: number,
+  curMaxDist: number,
+  entry: { slot: number; comp: number; dist: number; usage: number },
+): { count: number; maxDist: number } {
+  if (entry.dist >= ROAD_DIST_INF) return { count: curCount, maxDist: curMaxDist };
+  arr.slots[curCount] = entry.slot;
+  arr.comp[curCount] = entry.comp;
+  arr.dist[curCount] = entry.dist;
+  arr.usage[curCount] = entry.usage;
   return {
-    waterCapByComp,
-    powerCapByComp,
-    waterSeeds,
-    powerSeeds,
-    waterCapacityTotal,
-    powerCapacityTotal,
+    count: curCount + 1,
+    maxDist: entry.dist > curMaxDist ? entry.dist : curMaxDist,
   };
 }
 
-function recordBuildingPowerDemand(
-  buf: UtilScratchBuffers,
-  pCount: number,
-  pMaxDist: number,
-  slot: number,
-  entry: { comp: number; usage: number; dist: number },
-): { pCount: number; pMaxDist: number } {
-  if (entry.dist >= ROAD_DIST_INF) return { pCount, pMaxDist };
-  buf.powerSlots[pCount] = slot;
-  buf.powerComp[pCount] = entry.comp;
-  buf.powerDist[pCount] = entry.dist;
-  buf.powerUsage[pCount] = entry.usage;
-  return { pCount: pCount + 1, pMaxDist: entry.dist > pMaxDist ? entry.dist : pMaxDist };
+interface DemandCounts {
+  wCount: number;
+  wMaxDist: number;
+  pCount: number;
+  pMaxDist: number;
+  gCount: number;
+  gMaxDist: number;
+  readonly buf: UtilScratchBuffers;
 }
 
 function collectBuildingUtilityDemands(
   state: CitySimState,
   index: BuildingDenseIndex,
   lookup: RoadTileGraphLookup,
-  shortest: {
-    water: ReturnType<typeof runMultiSourceRoadDijkstra>;
-    power: ReturnType<typeof runMultiSourceRoadDijkstra>;
-  },
+  shortest: Record<UtilityResourceCategory, ReturnType<typeof runMultiSourceRoadDijkstra>>,
   config: BalanceConfig,
-): { wCount: number; wMaxDist: number; pCount: number; pMaxDist: number; buf: UtilScratchBuffers } {
+): DemandCounts {
   const buf = ensureUtilScratchCapacity(Math.max(16, index.count));
+  buf.flagBuf.fill(0, 0, index.count);
   let wCount = 0;
   let wMaxDist = 0;
   let pCount = 0;
   let pMaxDist = 0;
+  let gCount = 0;
+  let gMaxDist = 0;
+
   for (let slot = 0; slot < index.count; slot++) {
     const b = index.all[slot];
     if (!b) continue;
     const contact = getCachedBuildingRoadContact(state, index, slot, lookup);
     if (!contact || contact.componentId < 0) continue;
     const usage = computeBuildingUtilityUsage(b, config);
-    const wDist = queryNearestSourceFromContact(shortest.water, contact).dist;
-    if (wDist < ROAD_DIST_INF) {
-      buf.waterSlots[wCount] = slot;
-      buf.waterComp[wCount] = contact.componentId;
-      buf.waterDist[wCount] = wDist;
-      buf.waterUsage[wCount] = usage;
-      if (wDist > wMaxDist) wMaxDist = wDist;
-      wCount += 1;
-    }
+    const comp = contact.componentId;
+
+    const wNext = pushUtilityDemand(buf.water, wCount, wMaxDist, {
+      slot,
+      comp,
+      dist: queryNearestSourceFromContact(shortest.water, contact).dist,
+      usage,
+    });
+    wCount = wNext.count;
+    wMaxDist = wNext.maxDist;
+
     if (u8At(index.requiresPower, slot) !== 0) {
-      const pDist = queryNearestSourceFromContact(shortest.power, contact).dist;
-      const next = recordBuildingPowerDemand(buf, pCount, pMaxDist, slot, {
-        comp: contact.componentId,
+      const pNext = pushUtilityDemand(buf.power, pCount, pMaxDist, {
+        slot,
+        comp,
+        dist: queryNearestSourceFromContact(shortest.power, contact).dist,
         usage,
-        dist: pDist,
       });
-      pCount = next.pCount;
-      pMaxDist = next.pMaxDist;
+      pCount = pNext.count;
+      pMaxDist = pNext.maxDist;
+    }
+
+    if (b.type === 'residential') {
+      const gNext = pushUtilityDemand(buf.gas, gCount, gMaxDist, {
+        slot,
+        comp,
+        dist: queryNearestSourceFromContact(shortest.gas, contact).dist,
+        usage,
+      });
+      gCount = gNext.count;
+      gMaxDist = gNext.maxDist;
     }
   }
-  return { wCount, wMaxDist, pCount, pMaxDist, buf };
+  return { wCount, wMaxDist, pCount, pMaxDist, gCount, gMaxDist, buf };
 }
 
-const EMPTY_UTILITIES_SUMMARY: UtilitiesSummary = {
-  waterCapacityTotal: 0,
-  waterUsedTotal: 0,
-  powerCapacityTotal: 0,
-  powerUsedTotal: 0,
-  wateredBuildingCount: 0,
-  poweredBuildingCount: 0,
-};
+function apportionGroupPlantUsage(
+  list: readonly PlantRecord[],
+  outcome: SingleUtilityAllocOutcome,
+  map: Map<number, UtilityPlantUsageInfo>,
+): void {
+  const first = list[0];
+  if (!first) return;
+  const compUsed = outcome.usedByComp[first.componentId] ?? 0;
+  const suppliedIds = outcome.suppliedByComp[first.componentId] ?? [];
+  const shares = apportionLargestRemainder(
+    compUsed,
+    list.map((p) => p.capacity),
+  );
+  for (let i = 0; i < list.length; i++) {
+    const rec = list[i];
+    if (!rec) continue;
+    map.set(rec.facilityId, {
+      ...rec,
+      usedCapacity: Math.min(rec.capacity, shares[i] ?? 0),
+      suppliedBuildingIds: suppliedIds,
+    });
+  }
+}
 
-function allocateCityUtilitiesFlat(
-  index: BuildingDenseIndex,
-  d: ReturnType<typeof collectBuildingUtilityDemands>,
-  plants: ReturnType<typeof collectUtilityPlants>,
+function buildPlantUsageMap(
+  records: readonly PlantRecord[],
+  outcomes: Record<UtilityResourceCategory, SingleUtilityAllocOutcome>,
+): Map<number, UtilityPlantUsageInfo> {
+  const map = new Map<number, UtilityPlantUsageInfo>();
+  const groups = new Map<string, PlantRecord[]>();
+  for (const rec of records) {
+    if (!rec.connected) {
+      map.set(rec.facilityId, { ...rec, usedCapacity: 0, suppliedBuildingIds: [] });
+      continue;
+    }
+    const gKey = `${rec.category}:${String(rec.componentId)}`;
+    const list = groups.get(gKey);
+    if (list) list.push(rec);
+    else groups.set(gKey, [rec]);
+  }
+  for (const list of groups.values()) {
+    const first = list[0];
+    if (first) apportionGroupPlantUsage(list, outcomes[first.category], map);
+  }
+  return map;
+}
+
+function buildEmptyUtilitiesSummary(
   state: CitySimState,
-): {
-  waterRes: { usedTotal: number; suppliedCount: number };
-  powerRes: { usedTotal: number; suppliedCount: number };
-} {
-  const waterRes = allocateSingleUtilityFlat(
-    index,
-    {
-      count: d.wCount,
-      slots: d.buf.waterSlots,
-      comps: d.buf.waterComp,
-      dists: d.buf.waterDist,
-      usages: d.buf.waterUsage,
-      maxDist: d.wMaxDist,
-      order: d.buf.sortedOrder,
+  config: BalanceConfig,
+): { summary: UtilitiesSummary; plantUsage: Map<number, UtilityPlantUsageInfo> } {
+  const waste = computeWasteStatus(state, config);
+  const disconnectedPlantIds: number[] = [];
+  const plantUsage = new Map<number, UtilityPlantUsageInfo>();
+  for (const fac of getSortedFacilities(state)) {
+    const info = classifyUtilityPlant(fac, config);
+    if (!info) continue;
+    disconnectedPlantIds.push(fac.id);
+    plantUsage.set(fac.id, {
+      facilityId: fac.id,
+      plantKey: info.plantKey,
+      category: info.category,
+      level: info.level,
+      connected: false,
+      componentId: -1,
+      capacity: info.capacity,
+      usedCapacity: 0,
+      suppliedBuildingIds: [],
+    });
+  }
+  return {
+    plantUsage,
+    summary: {
+      waterCapacityTotal: 0,
+      waterUsedTotal: 0,
+      powerCapacityTotal: 0,
+      powerUsedTotal: 0,
+      gasCapacityTotal: 0,
+      gasUsedTotal: 0,
+      wateredBuildingCount: 0,
+      poweredBuildingCount: 0,
+      gassedBuildingCount: 0,
+      wasteCapacityTotal: waste.totalCapacity,
+      wasteHandledPopulation: waste.handledPopulation,
+      wasteUnhandledPopulation: waste.unhandledPopulation,
+      wasteShortfallBps: waste.shortfallBps,
+      wasteHandlingRateBps: waste.handlingRateBps,
+      connectedWasteTileCount: waste.connectedTileCount,
+      disconnectedPlantIds,
     },
-    plants.waterCapByComp,
-    state.waterMask,
-  );
-  const powerRes = allocateSingleUtilityFlat(
+  };
+}
+
+function allocateThreeUtilitiesAndPropagate(
+  state: CitySimState,
+  index: BuildingDenseIndex,
+  lookup: RoadTileGraphLookup,
+  plants: CollectedPlants,
+  config: BalanceConfig,
+): Record<UtilityResourceCategory, SingleUtilityAllocOutcome> {
+  const graph = state.roadGraph;
+  const shortest = {
+    water: runMultiSourceRoadDijkstra(graph, plants.seeds.water),
+    power: runMultiSourceRoadDijkstra(graph, plants.seeds.power),
+    gas: runMultiSourceRoadDijkstra(graph, plants.seeds.gas),
+  };
+  const d = collectBuildingUtilityDemands(state, index, lookup, shortest, config);
+  const compCount = graph.componentCount;
+  const water = allocateSingleUtilityFlat(
     index,
-    {
-      count: d.pCount,
-      slots: d.buf.powerSlots,
-      comps: d.buf.powerComp,
-      dists: d.buf.powerDist,
-      usages: d.buf.powerUsage,
-      maxDist: d.pMaxDist,
-      order: d.buf.sortedOrder,
-    },
-    plants.powerCapByComp,
-    state.powerMask,
+    { count: d.wCount, arr: d.buf.water, maxDist: d.wMaxDist, order: d.buf.sortedOrder, compCount },
+    plants.capByComp.water,
+    { mask: state.waterMask, flagBuf: d.buf.flagBuf, flagBit: BUILDING_SERVICE_FLAG.WATER },
   );
-  return { waterRes, powerRes };
+  const power = allocateSingleUtilityFlat(
+    index,
+    { count: d.pCount, arr: d.buf.power, maxDist: d.pMaxDist, order: d.buf.sortedOrder, compCount },
+    plants.capByComp.power,
+    { mask: state.powerMask, flagBuf: d.buf.flagBuf, flagBit: BUILDING_SERVICE_FLAG.POWER },
+  );
+  const gas = allocateSingleUtilityFlat(
+    index,
+    { count: d.gCount, arr: d.buf.gas, maxDist: d.gMaxDist, order: d.buf.sortedOrder, compCount },
+    plants.capByComp.gas,
+    { mask: state.gasMask, flagBuf: d.buf.flagBuf, flagBit: BUILDING_SERVICE_FLAG.GAS },
+  );
+  applyBuildingServiceFlagGroup(state, index, BUILDING_SERVICE_FLAG_UTILITY_MASK, d.buf.flagBuf);
+  propagateEmptyZoneUtilityMask(state, lookup, plants.capByComp.water, state.waterMask, config);
+  propagateEmptyZoneUtilityMask(state, lookup, plants.capByComp.power, state.powerMask, config);
+  propagateEmptyZoneUtilityMask(state, lookup, plants.capByComp.gas, state.gasMask, config);
+  return { water, power, gas };
 }
 
 /**
- * 按路网连通分片重算全城水电供应并刷新 `state.waterMask` 与 `state.powerMask`。
- *
- * - 同分片内已连路且在用的水厂/电厂容量相加，沿路网由近到远分配给建筑（用量 = 占地 × 密度系数）；
- * - 有余量分片内贴路空分区格同步标记可达，供长新楼判定与 E12 缺水/缺电诊断。
+ * 按路网连通分片重算全城水、电、燃气供应与垃圾处理汇总，并刷新 `waterMask`、`powerMask`、`gasMask` 与 `buildingServiceFlags`。
  */
 export function recomputeUtilities(
   state: CitySimState,
@@ -592,45 +774,52 @@ export function recomputeUtilities(
 ): UtilitiesSummary {
   const graph = ensureRoadGraphFresh(state, config);
   const cache = getOrCreateEnvUtilitiesCache(state);
+  const index = getBuildingDenseIndex(state);
   state.waterMask.fill(0);
   state.powerMask.fill(0);
+  state.gasMask.fill(0);
+
   if (graph.componentCount === 0) {
+    const buf = ensureUtilScratchCapacity(Math.max(1, index.count));
+    buf.flagBuf.fill(0, 0, index.count);
+    applyBuildingServiceFlagGroup(state, index, BUILDING_SERVICE_FLAG_UTILITY_MASK, buf.flagBuf);
+    const { summary, plantUsage } = buildEmptyUtilitiesSummary(state, config);
+    cache.plantUsageById = plantUsage;
+    cache.lastUtilitiesSummary = summary;
     state.utilitiesDirty = false;
-    cache.lastUtilitiesSummary = EMPTY_UTILITIES_SUMMARY;
-    return EMPTY_UTILITIES_SUMMARY;
+    return summary;
   }
 
-  const index = getBuildingDenseIndex(state);
   const lookup = getCachedRoadTileGraphLookup(state);
   const plants = collectUtilityPlants(state, lookup, graph.componentCount, config);
-  const waterShortest = runMultiSourceRoadDijkstra(graph, plants.waterSeeds);
-  const powerShortest = runMultiSourceRoadDijkstra(graph, plants.powerSeeds);
-  const d = collectBuildingUtilityDemands(
-    state,
-    index,
-    lookup,
-    { water: waterShortest, power: powerShortest },
-    config,
-  );
-  const { waterRes, powerRes } = allocateCityUtilitiesFlat(index, d, plants, state);
-  propagateEmptyZoneUtilityMask(state, lookup, plants.waterCapByComp, state.waterMask, config);
-  propagateEmptyZoneUtilityMask(state, lookup, plants.powerCapByComp, state.powerMask, config);
-
+  const outcomes = allocateThreeUtilitiesAndPropagate(state, index, lookup, plants, config);
+  const waste = computeWasteStatus(state, config);
   const summary: UtilitiesSummary = {
-    waterCapacityTotal: plants.waterCapacityTotal,
-    waterUsedTotal: waterRes.usedTotal,
-    powerCapacityTotal: plants.powerCapacityTotal,
-    powerUsedTotal: powerRes.usedTotal,
-    wateredBuildingCount: waterRes.suppliedCount,
-    poweredBuildingCount: powerRes.suppliedCount,
+    waterCapacityTotal: plants.capacityTotal.water,
+    waterUsedTotal: outcomes.water.usedTotal,
+    powerCapacityTotal: plants.capacityTotal.power,
+    powerUsedTotal: outcomes.power.usedTotal,
+    gasCapacityTotal: plants.capacityTotal.gas,
+    gasUsedTotal: outcomes.gas.usedTotal,
+    wateredBuildingCount: outcomes.water.suppliedCount,
+    poweredBuildingCount: outcomes.power.suppliedCount,
+    gassedBuildingCount: outcomes.gas.suppliedCount,
+    wasteCapacityTotal: waste.totalCapacity,
+    wasteHandledPopulation: waste.handledPopulation,
+    wasteUnhandledPopulation: waste.unhandledPopulation,
+    wasteShortfallBps: waste.shortfallBps,
+    wasteHandlingRateBps: waste.handlingRateBps,
+    connectedWasteTileCount: waste.connectedTileCount,
+    disconnectedPlantIds: plants.disconnectedIds,
   };
+  cache.plantUsageById = buildPlantUsageMap(plants.records, outcomes);
+  cache.lastUtilitiesSummary = summary;
   state.utilitiesDirty = false;
   state.zoneCandidatesDirty = true;
-  cache.lastUtilitiesSummary = summary;
   return summary;
 }
 
-/** 仅在水电或路网标脏时重算水电供应，稳态直接返回缓存汇总（O(1)）。 */
+/** 仅在水电燃气或路网标脏时重算，稳态 O(1) 返回缓存汇总。 */
 export function ensureUtilitiesFresh(
   state: CitySimState,
   config: BalanceConfig = BALANCE_CONFIG_V1,
@@ -640,6 +829,25 @@ export function ensureUtilitiesFresh(
     return cache.lastUtilitiesSummary;
   }
   return recomputeUtilities(state, config);
+}
+
+/** 查询单座水厂/电厂/燃气厂的估算已用容量与该连通片供到的建筑 ID 列表（供 E7 气泡展示）。 */
+export function getUtilityPlantUsage(
+  state: CitySimState,
+  facilityId: number,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): UtilityPlantUsageInfo | undefined {
+  ensureUtilitiesFresh(state, config);
+  return getOrCreateEnvUtilitiesCache(state).plantUsageById.get(facilityId);
+}
+
+/** 注入拥堵尾气源并标脏动态环境层（供 #33 交通拥堵直接写入尾气通道）。 */
+export function setCongestionExhaustSources(
+  state: CitySimState,
+  sources: readonly CongestionExhaustSource[] | undefined,
+): void {
+  getOrCreateEnvUtilitiesCache(state).exhaustSources = sources;
+  state.envDynamicDirty = true;
 }
 
 function addMultiSourceLinearBfsBonus(
@@ -696,32 +904,33 @@ function applyWaterAndForestEnv(
   addMultiSourceLinearBfsBonus(fTail, forest.radius, forest.centerScore, target);
 }
 
-function seedParkFootprintToBfs(fac: SyncFacilityObject, tail: number): number {
+function seedTilesIntoBfs(tiles: readonly number[], tail: number): number {
   let nextTail = tail;
-  for (let dy = 0; dy < fac.depth; dy++) {
-    const row = (fac.anchorY + dy) * SIM_MAP_SIZE;
-    for (let dx = 0; dx < fac.width; dx++) {
-      const idx = row + fac.anchorX + dx;
-      if (idx >= 0 && idx < SIM_TILE_COUNT && i16At(BFS_DIST, idx) === -1) {
-        BFS_DIST[idx] = 0;
-        BFS_QUEUE[nextTail] = idx;
-        nextTail += 1;
-      }
+  for (const idx of tiles) {
+    if (idx >= 0 && idx < SIM_TILE_COUNT && i16At(BFS_DIST, idx) === -1) {
+      BFS_DIST[idx] = 0;
+      BFS_QUEUE[nextTail] = idx;
+      nextTail += 1;
     }
   }
   return nextTail;
 }
 
-function applyParkEnv(state: CitySimState, config: BalanceConfig): void {
+function applyConnectedParkGreenEnv(
+  state: CitySimState,
+  terrain: SimTerrainView | undefined,
+  config: BalanceConfig,
+): void {
   const parkSrc = config.growth.environment.sources.park;
+  const clusters = analyzeParkClusters(state, terrain, config);
+  if (clusters.length === 0) return;
   BFS_DIST.fill(-1);
   let tail = 0;
-  for (const fac of state.facilities.values()) {
-    if (fac.kind === 'park' && isObjectOperational(fac.status)) {
-      tail = seedParkFootprintToBfs(fac, tail);
-    }
+  for (const cluster of clusters) {
+    if (!cluster.connected) continue;
+    tail = seedTilesIntoBfs(cluster.tiles, tail);
   }
-  addMultiSourceLinearBfsBonus(tail, parkSrc.radius, parkSrc.centerScore, ENV_ACCUM_GRID);
+  addMultiSourceLinearBfsBonus(tail, parkSrc.radius, parkSrc.centerScore, ENV_GREEN_ACCUM);
 }
 
 function stampCircleInterior(grid: Int32Array, base: number, table: StampedScoreTable): void {
@@ -799,114 +1008,261 @@ function resolvePollutionSpecByCode(
   return s.lightIndustrialPollution;
 }
 
-function clearWetlandParkPollution(state: CitySimState): void {
-  for (const fac of state.facilities.values()) {
-    if (
-      fac.kind === 'reward_building' &&
-      fac.subtype === 'wetland_park' &&
-      isObjectOperational(fac.status)
-    ) {
-      zeroCircleGrid(
-        IND_POLL_GRID,
-        fac.anchorX + (fac.width >> 1),
-        fac.anchorY + (fac.depth >> 1),
-        16,
-      );
-    }
+function resolveWetlandZeroRadius(config: BalanceConfig): number {
+  const spec = findRewardBuilding('wetland_park', config);
+  const mod = spec?.modifiers.find(
+    (m) => m.modifierType === 'zero_radius' && m.target === 'industrial_pollution',
+  );
+  return mod ? mod.value : 16;
+}
+
+function applyConnectedWetlandClear(state: CitySimState, config: BalanceConfig): void {
+  const radius = resolveWetlandZeroRadius(config);
+  for (const fac of getConnectedRewardBuildings(state, config)) {
+    if (fac.subtype !== 'wetland_park') continue;
+    zeroCircleGrid(
+      IND_POLL_GRID,
+      fac.anchorX + (fac.width >> 1),
+      fac.anchorY + (fac.depth >> 1),
+      radius,
+    );
   }
 }
 
-function applyIndustrialPollutionEnv(state: CitySimState, config: BalanceConfig): void {
-  IND_POLL_GRID.fill(0);
-  const ecoMultBps = hasStateRewardBuilding(state, 'eco_center') ? 7_000 : BPS_SCALE;
+function stampIndustrialBuildingsPollution(
+  state: CitySimState,
+  ecoMultBps: number,
+  config: BalanceConfig,
+): boolean {
   const index = getBuildingDenseIndex(state);
-  let anyPolluter = false;
-
+  let any = false;
   for (let i = 0; i < index.employerSlots.length; i++) {
     const slot = i32At(index.employerSlots, i);
-    const code = u8At(index.pollutionCode, slot);
-    if (code === 0) continue;
+    const src = resolvePollutionSpecByCode(u8At(index.pollutionCode, slot), config);
+    if (!src) continue;
     const b = index.all[slot];
     if (!b || !isObjectOperational(b.status)) continue;
-    const src = resolvePollutionSpecByCode(code, config);
-    if (!src) continue;
-    anyPolluter = true;
-    const scaledScore = -mulDivFloor(Math.abs(src.centerScore), ecoMultBps, BPS_SCALE);
+    any = true;
+    const scaled = -mulDivFloor(Math.abs(src.centerScore), ecoMultBps, BPS_SCALE);
     stampCircleScore(
       IND_POLL_GRID,
       b.anchorX + (b.width >> 1),
       b.anchorY + (b.depth >> 1),
       src.radius,
-      scaledScore,
+      scaled,
     );
   }
-  if (!anyPolluter) return;
-  clearWetlandParkPollution(state);
-  for (let i = 0; i < SIM_TILE_COUNT; i++) {
-    ENV_ACCUM_GRID[i] = i32At(ENV_ACCUM_GRID, i) + i32At(IND_POLL_GRID, i);
+  return any;
+}
+
+function stampThermalPlantsPollution(
+  state: CitySimState,
+  lookup: RoadTileGraphLookup,
+  ecoMultBps: number,
+  config: BalanceConfig,
+): boolean {
+  const thermalSrc = config.growth.environment.sources.mediumIndustrialPollution;
+  const thermalScaled = -mulDivFloor(Math.abs(thermalSrc.centerScore), ecoMultBps, BPS_SCALE);
+  let any = false;
+  for (const fac of state.facilities.values()) {
+    if (!isThermalPowerPlant(fac) || !findRectRoadContact(lookup, fac)) continue;
+    any = true;
+    stampCircleScore(
+      IND_POLL_GRID,
+      fac.anchorX + (fac.width >> 1),
+      fac.anchorY + (fac.depth >> 1),
+      thermalSrc.radius,
+      thermalScaled,
+    );
+  }
+  return any;
+}
+
+function applyWasteAndZooPollution(state: CitySimState, config: BalanceConfig): void {
+  const s = config.growth.environment.sources;
+  const wasteClusters = analyzeWasteClusters(state, config);
+  if (wasteClusters.length > 0) {
+    BFS_DIST.fill(-1);
+    let wTail = 0;
+    for (const c of wasteClusters) {
+      if (c.connected) wTail = seedTilesIntoBfs(c.tiles, wTail);
+    }
+    addMultiSourceLinearBfsBonus(
+      wTail,
+      s.wasteLandPollution.radius,
+      s.wasteLandPollution.centerScore,
+      ENV_POLL_ACCUM,
+    );
+  }
+  for (const fac of getConnectedRewardBuildings(state, config)) {
+    if (fac.subtype !== 'zoo') continue;
+    stampCircleScore(
+      ENV_POLL_ACCUM,
+      fac.anchorX + (fac.width >> 1),
+      fac.anchorY + (fac.depth >> 1),
+      s.zooOdor.radius,
+      s.zooOdor.centerScore,
+    );
   }
 }
 
-function applyFacilityPollutionAndNoiseEnv(state: CitySimState, config: BalanceConfig): void {
-  const s = config.growth.environment.sources;
-  const noiseMultBps = hasStateRewardBuilding(state, 'botanical_garden') ? 7_000 : BPS_SCALE;
+function applyPollutionChannel(
+  state: CitySimState,
+  lookup: RoadTileGraphLookup,
+  config: BalanceConfig,
+): void {
+  IND_POLL_GRID.fill(0);
+  ENV_POLL_ACCUM.fill(0);
+  const ecoMultBps = getStateRewardMultiplyBps(state, 'industrial_pollution', config);
+  const hasInd = stampIndustrialBuildingsPollution(state, ecoMultBps, config);
+  const hasThermal = stampThermalPlantsPollution(state, lookup, ecoMultBps, config);
+  if (hasInd || hasThermal) {
+    applyConnectedWetlandClear(state, config);
+    ENV_POLL_ACCUM.set(IND_POLL_GRID);
+  }
+  applyWasteAndZooPollution(state, config);
+}
 
-  for (const fac of state.facilities.values()) {
-    if (!isObjectOperational(fac.status)) continue;
-    const cx = fac.anchorX + (fac.width >> 1);
-    const cy = fac.anchorY + (fac.depth >> 1);
-    if (fac.kind === 'waste_site') {
-      stampCircleScore(
-        ENV_ACCUM_GRID,
-        cx,
-        cy,
-        s.wasteLandPollution.radius,
-        s.wasteLandPollution.centerScore,
-      );
-    } else if (isThermalPowerPlant(fac)) {
-      const th = s.mediumIndustrialPollution;
-      stampCircleScore(ENV_ACCUM_GRID, cx, cy, th.radius, th.centerScore);
-    } else if (fac.kind === 'reward_building') {
-      applyRewardSideEffectEnv(fac.subtype, { cx, cy }, noiseMultBps, config);
+function seedHighwayTilesToBfs(state: CitySimState): number {
+  const { roads } = state;
+  let hwTail = 0;
+  for (let slot = 0; slot < roads.count; slot++) {
+    if ((roads.grade[slot] ?? 0) !== ROAD_GRADE_CODE.HIGHWAY) continue;
+    if (!isObjectOperational(decodeObjectStatus(roads.status[slot] ?? 0))) continue;
+    const tiles = getRoadSegmentTiles(state, slot);
+    for (let i = 0; i < tiles.length; i++) {
+      const t = u16At(tiles, i);
+      if (i16At(BFS_DIST, t) !== -1) continue;
+      BFS_DIST[t] = 0;
+      BFS_QUEUE[hwTail] = t;
+      hwTail += 1;
+    }
+  }
+  return hwTail;
+}
+
+function applyHighwayAndRailNoise(state: CitySimState, config: BalanceConfig): void {
+  const s = config.growth.environment.sources;
+  BFS_DIST.fill(-1);
+  addMultiSourceLinearBfsBonus(
+    seedHighwayTilesToBfs(state),
+    s.highwayNoise.radius,
+    s.highwayNoise.centerScore,
+    ENV_NOISE_ACCUM,
+  );
+  if (state.rails.size === 0) return;
+  BFS_DIST.fill(-1);
+  let railTail = 0;
+  for (const rail of state.rails.values()) {
+    railTail = seedTilesIntoBfs(rail.tiles, railTail);
+  }
+  addMultiSourceLinearBfsBonus(
+    railTail,
+    s.railNoise.radius,
+    s.railNoise.centerScore,
+    ENV_NOISE_ACCUM,
+  );
+}
+
+function stampRectDirectScore(grid: Int32Array, fac: SyncFacilityObject, delta: number): void {
+  for (let dy = 0; dy < fac.depth; dy++) {
+    const y = fac.anchorY + dy;
+    if (y < 0 || y >= SIM_MAP_SIZE) continue;
+    const row = y << 8;
+    for (let dx = 0; dx < fac.width; dx++) {
+      const x = fac.anchorX + dx;
+      if (x < 0 || x >= SIM_MAP_SIZE) continue;
+      const idx = row | x;
+      grid[idx] = i32At(grid, idx) + delta;
     }
   }
 }
 
-function applyRewardSideEffectEnv(
+function applyTransportFacilityNoise(state: CitySimState, config: BalanceConfig): void {
+  const s = config.growth.environment.sources;
+  for (const fac of state.facilities.values()) {
+    if (!isObjectOperational(fac.status)) continue;
+    if (fac.kind === 'transport_facility' && AIRPORT_SUBTYPES.has(fac.subtype)) {
+      stampCircleScore(
+        ENV_NOISE_ACCUM,
+        fac.anchorX + (fac.width >> 1),
+        fac.anchorY + (fac.depth >> 1),
+        s.airportNoise.radius,
+        s.airportNoise.centerScore,
+      );
+    } else if (
+      fac.kind === 'metro_station' ||
+      (fac.kind === 'transport_facility' && METRO_STATION_SUBTYPES.has(fac.subtype))
+    ) {
+      stampRectDirectScore(ENV_NOISE_ACCUM, fac, s.metroUnderground.centerScore);
+    }
+  }
+}
+
+function resolveRewardNoiseSource(
   subtype: string,
-  center: { cx: number; cy: number },
-  noiseMultBps: number,
+  config: BalanceConfig,
+): { radius: number; centerScore: number } | undefined {
+  const s = config.growth.environment.sources;
+  if (subtype === 'stadium') return s.stadiumNoise;
+  if (subtype === 'logistics_park') return s.logisticsParkNoise;
+  if (subtype === 'amusement_park') return s.amusementParkNoise;
+  return undefined;
+}
+
+function applyNoiseChannel(state: CitySimState, config: BalanceConfig): void {
+  ENV_NOISE_ACCUM.fill(0);
+  applyHighwayAndRailNoise(state, config);
+  applyTransportFacilityNoise(state, config);
+
+  for (const fac of getConnectedRewardBuildings(state, config)) {
+    const src = resolveRewardNoiseSource(fac.subtype, config);
+    if (!src) continue;
+    stampCircleScore(
+      ENV_NOISE_ACCUM,
+      fac.anchorX + (fac.width >> 1),
+      fac.anchorY + (fac.depth >> 1),
+      src.radius,
+      src.centerScore,
+    );
+  }
+
+  const noiseMultBps = getStateRewardMultiplyBps(state, 'citywide_noise', config);
+  if (noiseMultBps === BPS_SCALE) return;
+  for (let i = 0; i < SIM_TILE_COUNT; i++) {
+    const v = i32At(ENV_NOISE_ACCUM, i);
+    if (v < 0) ENV_NOISE_ACCUM[i] = -mulDivFloor(-v, noiseMultBps, BPS_SCALE);
+  }
+}
+
+function applyExhaustChannel(
+  sources: readonly CongestionExhaustSource[] | undefined,
   config: BalanceConfig,
 ): void {
-  const s = config.growth.environment.sources;
-  const scaleNoise = (score: number): number =>
-    -mulDivFloor(Math.abs(score), noiseMultBps, BPS_SCALE);
-  if (subtype === 'stadium') {
-    stampCircleScore(
-      ENV_ACCUM_GRID,
-      center.cx,
-      center.cy,
-      s.stadiumNoise.radius,
-      scaleNoise(s.stadiumNoise.centerScore),
+  ENV_EXHAUST_ACCUM.fill(0);
+  if (!sources || sources.length === 0) return;
+  const exhaustCfg = config.growth.environment.sources.congestionExhaustMax;
+  const minBps = config.traffic.congestion.minBps;
+  const spanBps = Math.max(1, config.traffic.congestion.maxBps - minBps);
+  const maxAbs = Math.abs(exhaustCfg.centerScore);
+
+  for (const item of sources) {
+    if (item.tileIndex < 0 || item.tileIndex >= SIM_TILE_COUNT) continue;
+    if (item.congestionBps <= minBps) continue;
+    const ratioBps = clampInt(
+      floorDiv((item.congestionBps - minBps) * BPS_SCALE, spanBps),
+      0,
+      BPS_SCALE,
     );
-  } else if (subtype === 'logistics_park') {
+    const score = -mulDivFloor(maxAbs, ratioBps, BPS_SCALE);
+    if (score === 0) continue;
     stampCircleScore(
-      ENV_ACCUM_GRID,
-      center.cx,
-      center.cy,
-      s.logisticsParkNoise.radius,
-      scaleNoise(s.logisticsParkNoise.centerScore),
+      ENV_EXHAUST_ACCUM,
+      item.tileIndex & 255,
+      item.tileIndex >> 8,
+      exhaustCfg.radius,
+      score,
     );
-  } else if (subtype === 'amusement_park') {
-    stampCircleScore(
-      ENV_ACCUM_GRID,
-      center.cx,
-      center.cy,
-      s.amusementParkNoise.radius,
-      scaleNoise(s.amusementParkNoise.centerScore),
-    );
-  } else if (subtype === 'zoo') {
-    stampCircleScore(ENV_ACCUM_GRID, center.cx, center.cy, s.zooOdor.radius, s.zooOdor.centerScore);
   }
 }
 
@@ -944,21 +1300,42 @@ function rebuildEnvTerrainBaseline(
   state.envDynamicDirty = true;
 }
 
-function rebuildEnvDynamicLayer(state: CitySimState, config: BalanceConfig): void {
+function rebuildEnvDynamicLayer(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  config: BalanceConfig,
+): void {
+  ensureRoadGraphFresh(state, config);
   const cache = getOrCreateEnvUtilitiesCache(state);
-  ENV_ACCUM_GRID.set(cache.terrainBaseGrid);
-  applyParkEnv(state, config);
-  applyIndustrialPollutionEnv(state, config);
-  applyFacilityPollutionAndNoiseEnv(state, config);
+  const lookup = getCachedRoadTileGraphLookup(state);
+
+  ENV_GREEN_ACCUM.set(cache.terrainBaseGrid);
+  applyConnectedParkGreenEnv(state, terrain, config);
+  applyPollutionChannel(state, lookup, config);
+  applyNoiseChannel(state, config);
+  applyExhaustChannel(cache.exhaustSources, config);
 
   const citywideBonus = clampInt(
     sumStateRewardAddBonus(state, 'citywide_env', config),
     0,
     config.growth.environment.maxCitywideRewardBonus,
   );
+  const greenGrid = state.envGreenGrid;
+  const noiseGrid = state.envNoiseGrid;
+  const pollGrid = state.envPollutionGrid;
+  const exhaustGrid = state.envExhaustGrid;
   const envGrid = state.envScoreGrid;
+
   for (let i = 0; i < SIM_TILE_COUNT; i++) {
-    envGrid[i] = clampInt(i32At(ENV_ACCUM_GRID, i) + citywideBonus, MIN_INT16, MAX_INT16);
+    const g = clampInt(i32At(ENV_GREEN_ACCUM, i), MIN_INT16, MAX_INT16);
+    const n = clampInt(i32At(ENV_NOISE_ACCUM, i), MIN_INT16, MAX_INT16);
+    const p = clampInt(i32At(ENV_POLL_ACCUM, i), MIN_INT16, MAX_INT16);
+    const e = clampInt(i32At(ENV_EXHAUST_ACCUM, i), MIN_INT16, MAX_INT16);
+    greenGrid[i] = g;
+    noiseGrid[i] = n;
+    pollGrid[i] = p;
+    exhaustGrid[i] = e;
+    envGrid[i] = clampInt(g + n + p + e + citywideBonus, MIN_INT16, MAX_INT16);
   }
   updateBuildingEnvAverages(state);
   state.envDynamicDirty = false;
@@ -977,7 +1354,7 @@ export function ensureEnvTerrainFresh(
   }
 }
 
-/** 仅在污染/绿化/设施源变化时叠加动态环境层并刷新建筑 `envAvg`（稳态 O(1)）。 */
+/** 仅在污染/噪音/绿化/设施源变化时叠加四通道动态环境层并刷新建筑 `envAvg`（稳态 O(1)）。 */
 export function ensureEnvDynamicFresh(
   state: CitySimState,
   terrain: SimTerrainView,
@@ -985,8 +1362,8 @@ export function ensureEnvDynamicFresh(
 ): void {
   ensureEnvTerrainFresh(state, terrain, config);
   const cache = getOrCreateEnvUtilitiesCache(state);
-  if (state.envDynamicDirty) {
-    rebuildEnvDynamicLayer(state, config);
+  if (state.envDynamicDirty || state.roadGraphDirty) {
+    rebuildEnvDynamicLayer(state, terrain, config);
     return;
   }
   if (cache.lastEnvAvgVersion !== state.buildingsVersion) {
@@ -995,15 +1372,19 @@ export function ensureEnvDynamicFresh(
 }
 
 /**
- * 全量重算 256×256 环境场 `state.envScoreGrid` 并更新每栋建筑占地环境均值 `runtime.envAvg`。
+ * 全量重算 256×256 四通道环境场与综合 `state.envScoreGrid`，并更新每栋建筑占地环境均值 `runtime.envAvg`。
  */
 export function recomputeEnvironmentField(
   state: CitySimState,
   terrain: SimTerrainView,
   config: BalanceConfig = BALANCE_CONFIG_V1,
+  exhaustSources?: readonly CongestionExhaustSource[],
 ): void {
+  if (exhaustSources !== undefined) {
+    getOrCreateEnvUtilitiesCache(state).exhaustSources = exhaustSources;
+  }
   rebuildEnvTerrainBaseline(state, terrain, config);
-  rebuildEnvDynamicLayer(state, config);
+  rebuildEnvDynamicLayer(state, terrain, config);
 }
 
 /**
@@ -1021,6 +1402,19 @@ export function getResidentialEnvIncomeStarCap(
     if (envAvg >= req) return star;
   }
   return 1;
+}
+
+/** 根据状态中是否拥有已连路博物馆推导单栋住宅允许的最高收入星级（1..4）。 */
+export function getResidentialEnvIncomeStarCapForState(
+  state: CitySimState,
+  envAvg: number,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  return getResidentialEnvIncomeStarCap(
+    envAvg,
+    hasStateRewardBuilding(state, 'museum', config),
+    config,
+  );
 }
 
 function collectActiveMallSeeds(
@@ -1050,7 +1444,7 @@ function collectActiveMallSeeds(
 }
 
 /**
- * 从所有在用商场门口节点出发跑一次截断多源最短路，标记可达住宅格到 `state.nearbyMallMask`。
+ * 从所有在用商场门口节点出发跑一次截断多源最短路，标记可达住宅格到 `state.nearbyMallMask` 与 `buildingServiceFlags`。
  */
 export function recomputeNearbyMallMask(
   state: CitySimState,
@@ -1058,18 +1452,23 @@ export function recomputeNearbyMallMask(
 ): NearbyMallSummary {
   const graph = ensureRoadGraphFresh(state, config);
   const cache = getOrCreateEnvUtilitiesCache(state);
+  const index = getBuildingDenseIndex(state);
+  const buf = ensureUtilScratchCapacity(Math.max(1, index.count));
+  buf.flagBuf.fill(0, 0, index.count);
   state.nearbyMallMask.fill(0);
+
   if (graph.nodeCount === 0) {
+    applyBuildingServiceFlagGroup(state, index, BUILDING_SERVICE_FLAG.NEARBY_MALL, buf.flagBuf);
     const empty: NearbyMallSummary = { activeMallCount: 0, coveredResidentialCount: 0 };
     state.nearbyMallDirty = false;
     cache.lastNearbyMallSummary = empty;
     return empty;
   }
 
-  const index = getBuildingDenseIndex(state);
   const lookup = getCachedRoadTileGraphLookup(state);
   const mallSeeds = collectActiveMallSeeds(state, index, lookup);
   if (mallSeeds.length === 0) {
+    applyBuildingServiceFlagGroup(state, index, BUILDING_SERVICE_FLAG.NEARBY_MALL, buf.flagBuf);
     const empty: NearbyMallSummary = { activeMallCount: 0, coveredResidentialCount: 0 };
     state.nearbyMallDirty = false;
     cache.lastNearbyMallSummary = empty;
@@ -1086,9 +1485,11 @@ export function recomputeNearbyMallMask(
     const contact = getCachedBuildingRoadContact(state, index, slot, lookup);
     if (contact && queryNearestSourceFromContact(shortest, contact).dist <= maxDist) {
       fillBuildingMask(state.nearbyMallMask, b);
+      buf.flagBuf[slot] = BUILDING_SERVICE_FLAG.NEARBY_MALL;
       coveredResidentialCount += 1;
     }
   }
+  applyBuildingServiceFlagGroup(state, index, BUILDING_SERVICE_FLAG.NEARBY_MALL, buf.flagBuf);
   const summary: NearbyMallSummary = { activeMallCount: mallSeeds.length, coveredResidentialCount };
   state.nearbyMallDirty = false;
   cache.lastNearbyMallSummary = summary;
@@ -1105,283 +1506,4 @@ export function ensureNearbyMallFresh(
     return cache.lastNearbyMallSummary;
   }
   return recomputeNearbyMallMask(state, config);
-}
-
-/** 将满意度整数分（0..1000）映射为五档枚举（0=很差..4=很好）。 */
-export function getSatisfactionTier(
-  score: number,
-  config: BalanceConfig = BALANCE_CONFIG_V1,
-): SatisfactionTier {
-  const t = config.growth.satisfaction.thresholds;
-  if (score < t[0]) return 0;
-  if (score < t[1]) return 1;
-  if (score < t[2]) return 2;
-  if (score < t[3]) return 3;
-  return 4;
-}
-
-interface RewardSatFlags {
-  readonly baseCitywide: number;
-  readonly zooBonus: number;
-  readonly culturalBonus: number;
-}
-
-function computeRewardSatContribution(
-  b: SyncBuilding,
-  visualStars: number,
-  totalPop: number,
-  flags: RewardSatFlags,
-  cap: number,
-): number {
-  let bonus = flags.baseCitywide;
-  if (flags.zooBonus > 0 && visualStars <= 2) {
-    bonus += flags.zooBonus;
-  }
-  if (flags.culturalBonus > 0 && totalPop > 0) {
-    const highEdu = b.residentsByEdu[2] + b.residentsByEdu[3];
-    bonus += Math.trunc((flags.culturalBonus * highEdu) / totalPop);
-  }
-  return bonus < 0 ? 0 : bonus > cap ? cap : bonus;
-}
-
-interface SatLoopParams {
-  readonly waterMask: Uint8Array;
-  readonly powerMask: Uint8Array;
-  readonly nearbyMallMask: Uint8Array;
-  readonly employed: Int32Array;
-  readonly underemp2: Int32Array;
-  readonly excessCommute: Int32Array;
-  readonly basePlusTax: number;
-  readonly missingWaterPenalty: number;
-  readonly missingPowerPenalty: number;
-  readonly nearbyMallBonus: number;
-  readonly envPosPer10: number;
-  readonly envPosCap: number;
-  readonly envNegPer10Abs: number;
-  readonly unempPenAbs: number;
-  readonly u2PenAbs: number;
-  readonly commPenPer10Abs: number;
-  readonly commMaxPenAbs: number;
-  readonly moveRatioBps: number;
-  readonly minScore: number;
-  readonly maxScore: number;
-  readonly maxRewardBonus: number;
-  readonly rewardFlags: RewardSatFlags;
-  readonly hasRewards: boolean;
-}
-
-function buildSatLoopParams(
-  state: CitySimState,
-  index: BuildingDenseIndex,
-  config: BalanceConfig,
-): SatLoopParams {
-  const satCfg = config.growth.satisfaction;
-  const f = satCfg.factors;
-  const jobCache = getJobAssignmentsCache(state, index, config.growth.longCommuteThresholdMinutes);
-  const rewardFlags: RewardSatFlags = {
-    baseCitywide: sumStateRewardAddBonus(state, 'citywide_satisfaction', config),
-    zooBonus: sumStateRewardAddBonus(state, 'satisfaction_star_1_2', config),
-    culturalBonus: sumStateRewardAddBonus(state, 'satisfaction_edu_middle_uni', config),
-  };
-  return {
-    waterMask: state.waterMask,
-    powerMask: state.powerMask,
-    nearbyMallMask: state.nearbyMallMask,
-    employed: jobCache.resEmployed,
-    underemp2: jobCache.resUnderemp2,
-    excessCommute: jobCache.resExcessCommute,
-    basePlusTax: satCfg.baseScore + f.residentialTaxDelta[state.taxByClass.residential],
-    missingWaterPenalty: f.missingWaterPenalty,
-    missingPowerPenalty: f.missingPowerPenalty,
-    nearbyMallBonus: f.nearbyMallBonus,
-    envPosPer10: f.envPositivePer10,
-    envPosCap: f.envPositiveCap,
-    envNegPer10Abs: Math.abs(f.envNegativePer10),
-    unempPenAbs: Math.abs(f.unemployedPenalty),
-    u2PenAbs: Math.abs(f.underemployedBy2PlusPenalty),
-    commPenPer10Abs: Math.abs(f.commutePenaltyPer10Min),
-    commMaxPenAbs: Math.abs(f.commuteMaxPenalty),
-    moveRatioBps: satCfg.hourlyMoveRatioBps,
-    minScore: satCfg.minScore,
-    maxScore: satCfg.maxScore,
-    maxRewardBonus: satCfg.maxCitywideRewardBonus,
-    rewardFlags,
-    hasRewards: (rewardFlags.baseCitywide | rewardFlags.zooBonus | rewardFlags.culturalBonus) !== 0,
-  };
-}
-
-function computeEmpSatDeltaFast(p: SatLoopParams, slot: number, totalPop: number): number {
-  const emp = i32At(p.employed, slot);
-  const unemp = totalPop > emp ? totalPop - emp : 0;
-  let delta = unemp > 0 ? -Math.trunc((unemp * p.unempPenAbs) / totalPop) : 0;
-  const u2 = i32At(p.underemp2, slot);
-  if (u2 > 0) delta -= Math.trunc((u2 * p.u2PenAbs) / totalPop);
-  const ec = i32At(p.excessCommute, slot);
-  if (ec > 0 && emp > 0) {
-    const pen = Math.trunc((Math.trunc(ec / emp) * p.commPenPer10Abs) / 10);
-    delta -= pen < p.commMaxPenAbs ? pen : p.commMaxPenAbs;
-  }
-  return delta;
-}
-
-function computeResidentialTargetSatFast(
-  p: SatLoopParams,
-  b: SyncBuilding,
-  slot: number,
-  totalPop: number,
-  rt: { readonly envAvg: number; readonly visualStars: number },
-): number {
-  const tile = (b.anchorY << 8) | b.anchorX;
-  let target = p.basePlusTax;
-  if (p.waterMask[tile] === 0) target += p.missingWaterPenalty;
-  if (p.powerMask[tile] === 0) target += p.missingPowerPenalty;
-  if (p.nearbyMallMask[tile] !== 0) target += p.nearbyMallBonus;
-  const envAvg = rt.envAvg;
-  if (envAvg > 0) {
-    const pos = Math.trunc((envAvg * p.envPosPer10) / 10);
-    target += pos < p.envPosCap ? pos : p.envPosCap;
-  } else if (envAvg < 0) {
-    target -= Math.trunc((-envAvg * p.envNegPer10Abs) / 10);
-  }
-  if (totalPop > 0) target += computeEmpSatDeltaFast(p, slot, totalPop);
-  if (p.hasRewards) {
-    target += computeRewardSatContribution(
-      b,
-      rt.visualStars,
-      totalPop,
-      p.rewardFlags,
-      p.maxRewardBonus,
-    );
-  }
-  return clampInt(target, p.minScore, p.maxScore);
-}
-
-function stepSingleHouseSatisfaction(
-  p: SatLoopParams,
-  b: SyncBuilding,
-  slot: number,
-  pop: number,
-  rt: { satisfaction: number; readonly envAvg: number; readonly visualStars: number },
-): number {
-  const target = computeResidentialTargetSatFast(p, b, slot, pop, rt);
-  const delta = target - rt.satisfaction;
-  const step =
-    delta >= 0
-      ? Math.trunc((delta * p.moveRatioBps) / BPS_SCALE)
-      : -Math.trunc((-delta * p.moveRatioBps) / BPS_SCALE);
-  rt.satisfaction = clampInt(rt.satisfaction + step, p.minScore, p.maxScore);
-  return rt.satisfaction;
-}
-
-/**
- * 按分片区间刷新部分住宅满意度 `runtime.satisfaction`（供 4 ms 分片整点管道拆分，零跨栋依赖）。
- */
-export function recomputeResidentialSatisfactionSlice(
-  state: CitySimState,
-  sliceIndex: number,
-  totalSlices: number,
-  config: BalanceConfig = BALANCE_CONFIG_V1,
-): void {
-  const index = getBuildingDenseIndex(state);
-  const resSlots = index.residentialSlots;
-  const n = resSlots.length;
-  const start = Math.trunc((n * sliceIndex) / totalSlices);
-  const end = Math.trunc((n * (sliceIndex + 1)) / totalSlices);
-  if (start >= end) return;
-  const p = buildSatLoopParams(state, index, config);
-  const all = index.all;
-  const runtimes = index.runtimes;
-
-  for (let i = start; i < end; i++) {
-    const slot = i32At(resSlots, i);
-    const b = all[slot];
-    if (!b) continue;
-    const rt = runtimes[slot] ?? getOrInitDenseRuntime(state, index, slot);
-    const r = b.residentsByEdu;
-    stepSingleHouseSatisfaction(p, b, slot, r[0] + r[1] + r[2] + r[3], rt);
-  }
-}
-
-/**
- * 每小时刷新每栋住宅的满意度 `runtime.satisfaction`（0..1000，向目标分移动 30%）。
- */
-export function recomputeResidentialSatisfaction(
-  state: CitySimState,
-  config: BalanceConfig = BALANCE_CONFIG_V1,
-): SatisfactionUpdateSummary {
-  const index = getBuildingDenseIndex(state);
-  const p = buildSatLoopParams(state, index, config);
-
-  let updated = 0;
-  let weightedSum = 0;
-  let totalPop = 0;
-  let houseSum = 0;
-  let houseCount = 0;
-  const all = index.all;
-  const runtimes = index.runtimes;
-  const resSlots = index.residentialSlots;
-
-  for (let i = 0; i < resSlots.length; i++) {
-    const slot = i32At(resSlots, i);
-    const b = all[slot];
-    if (!b) continue;
-    const rt = runtimes[slot] ?? getOrInitDenseRuntime(state, index, slot);
-    const r = b.residentsByEdu;
-    const pop = r[0] + r[1] + r[2] + r[3];
-    const sat = stepSingleHouseSatisfaction(p, b, slot, pop, rt);
-    updated += 1;
-    if (b.status !== 'constructing') {
-      weightedSum += sat * pop;
-      totalPop += pop;
-      houseSum += sat;
-      houseCount += 1;
-    }
-  }
-
-  const fallbackScore =
-    houseCount > 0 ? Math.trunc(houseSum / houseCount) : config.growth.satisfaction.baseScore;
-  const averageScore = totalPop > 0 ? Math.trunc(weightedSum / totalPop) : fallbackScore;
-  return {
-    updatedResidentialCount: updated,
-    averageScore,
-    averageTier: getSatisfactionTier(averageScore, config),
-  };
-}
-
-/** 计算全城人口加权平均满意度分与五档枚举（无人口时退回住宅均值或默认 500）。 */
-export function getCityAverageSatisfaction(
-  state: CitySimState,
-  config: BalanceConfig = BALANCE_CONFIG_V1,
-): CityAverageSatisfaction {
-  const index = getBuildingDenseIndex(state);
-  const baseScore = config.growth.satisfaction.baseScore;
-  let weightedSum = 0;
-  let totalPop = 0;
-  let houseSum = 0;
-  let houseCount = 0;
-
-  for (let i = 0; i < index.residentialSlots.length; i++) {
-    const slot = i32At(index.residentialSlots, i);
-    const b = index.all[slot];
-    if (!b || b.status === 'constructing') continue;
-    const sat = index.runtimes[slot]?.satisfaction ?? baseScore;
-    const pop =
-      b.residentsByEdu[0] + b.residentsByEdu[1] + b.residentsByEdu[2] + b.residentsByEdu[3];
-    weightedSum += sat * pop;
-    totalPop += pop;
-    houseSum += sat;
-    houseCount += 1;
-  }
-
-  const score =
-    totalPop > 0
-      ? Math.trunc(weightedSum / totalPop)
-      : houseCount > 0
-        ? Math.trunc(houseSum / houseCount)
-        : baseScore;
-  return {
-    score,
-    tier: getSatisfactionTier(score, config),
-    totalPopulation: totalPop,
-  };
 }

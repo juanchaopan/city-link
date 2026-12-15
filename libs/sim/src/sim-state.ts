@@ -603,11 +603,12 @@ function isPollutingBuilding(building: Pick<SyncBuilding, 'type' | 'category'>):
   return building.type === 'industrial' || building.category === 'livestock';
 }
 
-/** 标记与道路拓扑关联的派生缓存脏位（路网图、水电、公共服务覆盖、就近商场、长楼候选格）。 */
+/** 标记与道路拓扑关联的派生缓存脏位（路网图、水电、公共服务覆盖、动态环境、就近商场、长楼候选格）。 */
 export function markRoadDerivedDirty(state: CitySimState): void {
   state.roadGraphDirty = true;
   state.utilitiesDirty = true;
   state.serviceCoverageDirty = true;
+  state.envDynamicDirty = true;
   state.nearbyMallDirty = true;
   state.zoneCandidatesDirty = true;
 }

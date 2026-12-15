@@ -4,12 +4,13 @@
  * 严格纯整数与最大余数法确定性计算，按对象 ID 升序遍历，保证跨引擎逐位一致。
  */
 
-import type { SyncBuilding, SyncFacilityObject } from '@city-link/protocol';
-import type { SatisfactionTier } from './city-utilities-env';
+import type { SyncBuilding } from '@city-link/protocol';
+import type { SatisfactionTier } from './satisfaction-sim';
 import type { JobAssignmentRow } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { clampInt, floorDiv, mulDivCeil, mulDivFloor } from './fixed-math';
+import { ensureServiceCoverageFresh } from './service-coverage';
 import {
   apportionLargestRemainder,
   atZero,
@@ -39,6 +40,7 @@ import type {
   RoadMultiSourceSeed,
   RoadTileGraphLookup,
 } from './sim-helpers';
+import { BUILDING_SERVICE_FLAG } from './sim-state';
 import type { CitySimState, RoadGraph } from './sim-state';
 import { isObjectOperational } from './sync-costs';
 
@@ -399,30 +401,6 @@ export function stepPopulationMoveInOut(
   return { movedIn, movedOut, netDelta: movedIn - movedOut };
 }
 
-function isSchoolSubtype(fac: SyncFacilityObject, kind: 'elementary' | 'middle'): boolean {
-  if (fac.kind !== 'public_service' || !isObjectOperational(fac.status)) return false;
-  if (kind === 'elementary') {
-    return fac.subtype === 'elementarySchool' || fac.subtype === 'elementary_school';
-  }
-  return fac.subtype === 'middleSchool' || fac.subtype === 'middle_school';
-}
-
-function isBuildingCoveredBySchools(
-  b: SyncBuilding,
-  schools: readonly SyncFacilityObject[],
-  radius: number,
-): boolean {
-  const bx2 = b.anchorX * 2 + b.width;
-  const by2 = b.anchorY * 2 + b.depth;
-  const maxD2 = 4 * radius * radius;
-  for (const s of schools) {
-    const dx = bx2 - (s.anchorX * 2 + s.width);
-    const dy = by2 - (s.anchorY * 2 + s.depth);
-    if (dx * dx + dy * dy <= maxD2) return true;
-  }
-  return false;
-}
-
 function groupActiveRowsByResForEdu(
   state: CitySimState,
   fromEdu: number,
@@ -550,45 +528,18 @@ function advanceSingleEducationStage(
   return applyPerHouseEducationAdvance(state, eligibleHouses, perHouse, fromEdu);
 }
 
-interface EducationSchoolSummary {
-  readonly elemSchools: SyncFacilityObject[];
-  readonly midSchools: SyncFacilityObject[];
-  readonly hasUniversity: boolean;
-  readonly hasLibrary: boolean;
-}
-
-function collectEducationSchools(state: CitySimState): EducationSchoolSummary {
-  const elemSchools: SyncFacilityObject[] = [];
-  const midSchools: SyncFacilityObject[] = [];
-  let hasUniversity = false;
-  let hasLibrary = false;
-  for (const fac of state.facilities.values()) {
-    if (!isObjectOperational(fac.status)) continue;
-    if (isSchoolSubtype(fac, 'elementary')) elemSchools.push(fac);
-    else if (isSchoolSubtype(fac, 'middle')) midSchools.push(fac);
-    else if (fac.kind === 'reward_building') {
-      if (fac.subtype === 'university') hasUniversity = true;
-      else if (fac.subtype === 'library') hasLibrary = true;
-    }
-  }
-  return { elemSchools, midSchools, hasUniversity, hasLibrary };
-}
-
 function filterSchoolCoveredHouses(
+  state: CitySimState,
   houses: readonly SyncBuilding[],
-  facInfo: EducationSchoolSummary,
-  config: BalanceConfig,
 ): { elemCovered: SyncBuilding[]; bothCovered: SyncBuilding[] } {
   const elemCovered: SyncBuilding[] = [];
   const bothCovered: SyncBuilding[] = [];
-  if (facInfo.elemSchools.length === 0) return { elemCovered, bothCovered };
-  const elemR = config.map.publicServices.elementarySchool.radius;
-  const midR = config.map.publicServices.middleSchool.radius;
-  const hasMid = facInfo.midSchools.length > 0;
+  const flags = state.buildingServiceFlags;
   for (const b of houses) {
-    if (!isBuildingCoveredBySchools(b, facInfo.elemSchools, elemR)) continue;
+    const bits = flags.get(b.id) ?? 0;
+    if ((bits & BUILDING_SERVICE_FLAG.ELEMENTARY) === 0) continue;
     elemCovered.push(b);
-    if (hasMid && isBuildingCoveredBySchools(b, facInfo.midSchools, midR)) bothCovered.push(b);
+    if ((bits & BUILDING_SERVICE_FLAG.MIDDLE) !== 0) bothCovered.push(b);
   }
   return { elemCovered, bothCovered };
 }
@@ -615,15 +566,20 @@ export function stepEducationAdvance(
   state: CitySimState,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): EducationAdvanceSummary {
-  const facInfo = collectEducationSchools(state);
-  if (facInfo.elemSchools.length === 0 && !facInfo.hasUniversity) {
+  const covSummary = ensureServiceCoverageFresh(state, config);
+  const hasUniversity = hasStateRewardBuilding(state, 'university', config);
+  const hasElemCovered = covSummary.coveredBuildingCountByService.elementarySchool > 0;
+  if (!hasElemCovered && !hasUniversity) {
     return { toElementary: 0, toMiddle: 0, toUniversity: 0 };
   }
   const index = getBuildingDenseIndex(state);
   const { houses, totalPop } = collectActiveHousesAndPop(index);
   if (totalPop <= 0) return { toElementary: 0, toMiddle: 0, toUniversity: 0 };
 
-  const { elemCovered, bothCovered } = filterSchoolCoveredHouses(houses, facInfo, config);
+  const hasLibrary = hasStateRewardBuilding(state, 'library', config);
+  const { elemCovered, bothCovered } = hasElemCovered
+    ? filterSchoolCoveredHouses(state, houses)
+    : { elemCovered: [], bothCovered: [] };
   const rates = config.growth.educationAdvanceRateBps;
   const caps = config.growth.educationCapBps;
   const toElementary = advanceSingleEducationStage(state, index, elemCovered, {
@@ -634,11 +590,11 @@ export function stepEducationAdvance(
   });
   const toMiddle = advanceSingleEducationStage(state, index, bothCovered, {
     fromEdu: 1,
-    rateBps: facInfo.hasLibrary ? rates.middleWithLibrary : rates.middle,
-    capBps: facInfo.hasLibrary ? caps.middleWithLibrary : caps.middle,
+    rateBps: hasLibrary ? rates.middleWithLibrary : rates.middle,
+    capBps: hasLibrary ? caps.middleWithLibrary : caps.middle,
     totalPop,
   });
-  const toUniversity = facInfo.hasUniversity
+  const toUniversity = hasUniversity
     ? advanceSingleEducationStage(state, index, houses, {
         fromEdu: 2,
         rateBps: rates.university,

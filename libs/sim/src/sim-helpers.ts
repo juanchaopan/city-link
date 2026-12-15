@@ -746,29 +746,89 @@ export function ensureRoadGraphFresh(
   return state.roadGraph;
 }
 
-/** 判断城市是否拥有生效中的指定奖励建筑。 */
-export function hasStateRewardBuilding(state: CitySimState, rewardId: string): boolean {
-  for (const fac of state.facilities.values()) {
-    if (
-      fac.kind === 'reward_building' &&
-      fac.subtype === rewardId &&
-      isObjectOperational(fac.status)
-    ) {
-      return true;
-    }
-  }
-  return false;
+interface ActiveRewardCache {
+  readonly roadGraph: RoadGraph;
+  readonly facilitiesVersion: number;
+  readonly byId: ReadonlyMap<string, SyncFacilityObject>;
+  readonly list: readonly SyncFacilityObject[];
 }
 
-/** 汇总所有生效中奖励建筑对指定 `target` 的 `add` 型修正总和。 */
+const ACTIVE_REWARD_CACHE = new WeakMap<CitySimState, ActiveRewardCache>();
+
+function collectConnectedRewards(
+  state: CitySimState,
+  byId: Map<string, SyncFacilityObject>,
+  list: SyncFacilityObject[],
+): void {
+  const lookup = getCachedRoadTileGraphLookup(state);
+  for (const fac of getSortedFacilities(state)) {
+    if (fac.kind !== 'reward_building' || !isObjectOperational(fac.status)) continue;
+    if (byId.has(fac.subtype) || !findRectRoadContact(lookup, fac)) continue;
+    byId.set(fac.subtype, fac);
+    list.push(fac);
+  }
+}
+
+function getOrBuildActiveRewardCache(
+  state: CitySimState,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): ActiveRewardCache {
+  const graph = ensureRoadGraphFresh(state, config);
+  const cached = ACTIVE_REWARD_CACHE.get(state);
+  if (cached?.roadGraph === graph && cached.facilitiesVersion === state.facilitiesVersion) {
+    return cached;
+  }
+  const byId = new Map<string, SyncFacilityObject>();
+  const list: SyncFacilityObject[] = [];
+  if (graph.nodeCount > 0 && state.facilities.size > 0) {
+    collectConnectedRewards(state, byId, list);
+  }
+  const next: ActiveRewardCache = {
+    roadGraph: graph,
+    facilitiesVersion: state.facilitiesVersion,
+    byId,
+    list,
+  };
+  ACTIVE_REWARD_CACHE.set(state, next);
+  return next;
+}
+
+/** 判断单座设施矩形占地外圈是否 4-邻接至少 1 个在用非高架普通道路格。 */
+export function isFacilityConnectedToRoad(
+  state: CitySimState,
+  rect: { anchorX: number; anchorY: number; width: number; depth: number },
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): boolean {
+  const graph = ensureRoadGraphFresh(state, config);
+  if (graph.nodeCount === 0) return false;
+  return findRectRoadContact(getCachedRoadTileGraphLookup(state), rect) !== undefined;
+}
+
+/** 返回当前所有在用且已连路的生效奖励建筑列表（按设施 ID 升序，每种最多 1 座）。 */
+export function getConnectedRewardBuildings(
+  state: CitySimState,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): readonly SyncFacilityObject[] {
+  return getOrBuildActiveRewardCache(state, config).list;
+}
+
+/** 判断城市是否拥有在用且已连路的指定奖励建筑。 */
+export function hasStateRewardBuilding(
+  state: CitySimState,
+  rewardId: string,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): boolean {
+  return getOrBuildActiveRewardCache(state, config).byId.has(rewardId);
+}
+
+/** 汇总所有已连路生效中奖励建筑对指定 `target` 的 `add` 型修正总和。 */
 export function sumStateRewardAddBonus(
   state: CitySimState,
   target: string,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): number {
   let sum = 0;
-  for (const fac of state.facilities.values()) {
-    if (fac.kind !== 'reward_building' || !isObjectOperational(fac.status)) continue;
+  for (const fac of getOrBuildActiveRewardCache(state, config).list) {
     const spec = findRewardBuilding(fac.subtype, config);
     if (!spec) continue;
     for (const mod of spec.modifiers) {
@@ -778,6 +838,57 @@ export function sumStateRewardAddBonus(
     }
   }
   return sum;
+}
+
+/** 累乘所有已连路生效中奖励建筑对指定 `target` 的 `multiply` 型修正万分比（默认 10_000）。 */
+export function getStateRewardMultiplyBps(
+  state: CitySimState,
+  target: string,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  let multBps = BPS_SCALE;
+  for (const fac of getOrBuildActiveRewardCache(state, config).list) {
+    const spec = findRewardBuilding(fac.subtype, config);
+    if (!spec) continue;
+    for (const mod of spec.modifiers) {
+      if (mod.modifierType === 'multiply' && mod.target === target) {
+        multBps = mulDivFloor(multBps, mod.value, BPS_SCALE);
+      }
+    }
+  }
+  return multBps;
+}
+
+function pruneStaleServiceFlagKeys(state: CitySimState, maxExpected: number): void {
+  if (state.buildingServiceFlags.size <= maxExpected) return;
+  for (const id of Array.from(state.buildingServiceFlags.keys())) {
+    if (!state.buildings.has(id)) state.buildingServiceFlags.delete(id);
+  }
+}
+
+function writeBuildingFlagEntry(flags: Map<number, number>, id: number, next: number): void {
+  const prev = flags.get(id) ?? 0;
+  if (next === prev) return;
+  if (next === 0) flags.delete(id);
+  else flags.set(id, next);
+}
+
+/** 按掩码分组原地更新 `state.buildingServiceFlags` 中全部建筑的标志位并清理失效建筑键。 */
+export function applyBuildingServiceFlagGroup(
+  state: CitySimState,
+  index: BuildingDenseIndex,
+  clearMask: number,
+  nextBitsBySlot: Uint16Array,
+): void {
+  const flags = state.buildingServiceFlags;
+  const keepMask = ~clearMask;
+  pruneStaleServiceFlagKeys(state, index.count);
+  for (let slot = 0; slot < index.count; slot++) {
+    const b = index.all[slot];
+    if (!b) continue;
+    const prev = flags.get(b.id) ?? 0;
+    writeBuildingFlagEntry(flags, b.id, (prev & keepMask) | (nextBitsBySlot[slot] ?? 0));
+  }
 }
 
 /**
