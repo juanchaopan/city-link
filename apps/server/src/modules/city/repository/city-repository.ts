@@ -266,6 +266,7 @@ export interface StampCitySyncInput {
     xp_total: number;
     credits_applied: number;
     adjust_pending: number;
+    budget_by_service?: BudgetByService;
     verified_tax_by_class: TaxByClass;
     verified_hours_milli: number;
     save_file?: string;

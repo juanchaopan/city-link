@@ -600,6 +600,19 @@ export {
 export type { AppliedZoneChanges, BudgetByService, PolicyTier } from './sync-costs';
 export { computeBuildingDailySupply, computeVerifiedSupply } from './verified-supply';
 export {
+  classifyFacilityMutation,
+  computeFacilityMutationCost,
+  computeFacilityMutationDurationSec,
+  computeUtilityUpgradeMinDurationSec,
+  validateFacilityUpsertAllowed,
+} from './sync-facility-verify';
+export type {
+  FacilityClipSink,
+  FacilityMutationKind,
+  FacilityVerifyClipReason,
+  FacilityVerifyContext,
+} from './sync-facility-verify';
+export {
   buildBaselineChangesFromSave,
   calculateOfflineClaim,
   verifyBaselineRebuild,

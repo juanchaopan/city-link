@@ -425,11 +425,18 @@ describe('云开发 city 仓储', () => {
         xp_total: 0,
         credits_applied: 1,
         adjust_pending: 0,
+        budget_by_service: { police: 'high', fire: 'low', hospital: 'normal', school: 'high' },
         verified_tax_by_class: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
         verified_hours_milli: 0,
       },
     });
     expect(okStamp).toBe(true);
+    expect((await repo.findCityById('p1_1'))?.budget_by_service).toEqual({
+      police: 'high',
+      fire: 'low',
+      hospital: 'normal',
+      school: 'high',
+    });
 
     // 摘要条件写入成功，随后启动城市结束（sync_seq+1 且 summary.ended=true）
     expect(

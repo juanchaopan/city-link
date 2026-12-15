@@ -582,6 +582,7 @@ describe('city.sync 道路按需地形缓存与防作弊端到端验证（#30）
       return { app, getTerrainSpy };
     };
     const player = mustPresent(db.players.get(created.playerId), 'player');
+    mustPresent(db.cities.get(created.cityId), 'city').level = 2;
     const policeCost = BALANCE_CONFIG_V1.money.publicServices.policeStation.buildCost;
     const perForest = BALANCE_CONFIG_V1.money.clearForestPerTile;
 
