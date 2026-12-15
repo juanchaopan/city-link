@@ -1,5 +1,11 @@
-import type { CityPopulationSummary } from '@city-link/sim';
+import type {
+  CityPopulationSummary,
+  CitySatisfactionBreakdown,
+  CityWasteStatus,
+  SatisfactionFactorKey,
+} from '@city-link/sim';
 import { Container, Graphics, Rectangle } from 'pixi.js';
+import type { ServiceViewSubMode } from '../../game/build-catalog';
 import { computeGameClock, type GameClockSnapshot } from '../../game/game-clock';
 import type { NeighborMapEntry } from '../../game/neighbor-loader';
 import type { CityEndedScreenState, CityScreenState } from '../../game/start-flow';
@@ -39,6 +45,16 @@ import {
   type PopulationViewEntrySource,
   type PopulationViewHandle,
 } from './population-view';
+import {
+  buildFallbackSatisfactionBreakdown,
+  type SatisfactionFactorTarget,
+} from './satisfaction-card';
+import {
+  type ActiveServiceDataViewMode,
+  createServiceViewUi,
+  type DataViewEntrySource,
+  type ServiceViewHandle,
+} from './service-views';
 import type { ScreenView, StartFlowUiActions, UiLayoutMetrics, WheelZoomInput } from './types';
 import { resolveUpdateOverlayMode } from './update-overlay';
 
@@ -64,6 +80,8 @@ export interface CityScreenView extends ScreenView {
   readonly buildHost?: CityBuildHostHandle | null;
   updateHud(next: CityScreenState): void;
   openPopulationCard(): void;
+  openSatisfactionCard(): void;
+  openViewTray(): void;
   openPopulationView(
     mode?: ActivePopulationViewMode,
     options?: {
@@ -73,6 +91,19 @@ export interface CityScreenView extends ScreenView {
   ): void;
   closePopulationView(): void;
   getPopulationViewMode(): PopulationViewMode;
+  openServiceDataView(
+    mode: ActiveServiceDataViewMode,
+    options?: {
+      readonly serviceSubMode?: ServiceViewSubMode;
+      readonly source?: DataViewEntrySource;
+      readonly frozenTimeMs?: number | null;
+    },
+  ): void;
+  closeServiceDataView(): void;
+  getServiceDataViewState(): {
+    readonly mode: ActiveServiceDataViewMode | 'none';
+    readonly serviceSubMode: ServiceViewSubMode;
+  };
   tickFrame(deltaMs: number): void;
   handleWheelZoom(event: WheelZoomInput): void;
   handlePointerCancel(pointerId: number | null): void;
@@ -100,14 +131,45 @@ interface CityScreenRuntime {
   populationViewMode: PopulationViewMode;
   populationViewSource: PopulationViewEntrySource;
   populationViewUi: PopulationViewHandle | null;
+  serviceViewMode: ActiveServiceDataViewMode | 'none';
+  serviceViewSubMode: ServiceViewSubMode;
+  serviceViewSource: DataViewEntrySource;
+  serviceViewUi: ServiceViewHandle | null;
   trayFocusActive: boolean;
   clockAccumMs: number;
   lastC3SummaryKey: string;
+  lastC4SummaryKey: string;
 }
+
+const FALLBACK_WASTE_STATUS: CityWasteStatus = {
+  totalPopulation: 0,
+  totalCapacity: 0,
+  handledPopulation: 0,
+  unhandledPopulation: 0,
+  shortfallBps: 0,
+  handlingRateBps: 10_000,
+  connectedTileCount: 0,
+  totalTileCount: 0,
+  clusters: [],
+};
 
 function readCityPopulationSummary(rt: CityScreenRuntime): CityPopulationSummary {
   if (rt.buildHost) return rt.buildHost.getPopulationSummary();
   return buildFallbackPopulationSummary(rt.state.city.level, rt.state.population);
+}
+
+function readCitySatisfactionBreakdown(rt: CityScreenRuntime): CitySatisfactionBreakdown {
+  if (rt.buildHost) return rt.buildHost.getSatisfactionBreakdown();
+  return buildFallbackSatisfactionBreakdown(rt.state.satisfactionTier, rt.state.population);
+}
+
+function readCityWasteStatus(rt: CityScreenRuntime): CityWasteStatus {
+  if (rt.buildHost) return rt.buildHost.getWasteStatus();
+  return FALLBACK_WASTE_STATUS;
+}
+
+function isAnyStandaloneViewOpen(rt: CityScreenRuntime): boolean {
+  return rt.populationViewMode !== 'off' || rt.serviceViewMode !== 'none';
 }
 
 interface PopulationViewController {
@@ -115,6 +177,19 @@ interface PopulationViewController {
     mode: ActivePopulationViewMode,
     options?: {
       readonly source?: PopulationViewEntrySource;
+      readonly frozenTimeMs?: number | null;
+    },
+  ): void;
+  close(returnToSource?: boolean): void;
+  refresh(): void;
+}
+
+interface ServiceDataViewController {
+  open(
+    mode: ActiveServiceDataViewMode,
+    options?: {
+      readonly serviceSubMode?: ServiceViewSubMode;
+      readonly source?: DataViewEntrySource;
       readonly frozenTimeMs?: number | null;
     },
   ): void;
@@ -130,12 +205,14 @@ interface PopViewDeps {
   readonly overlayStack: ReturnType<typeof createOverlayStack>;
 }
 
-function reopenPopViewSourceOverlay(
-  source: PopulationViewEntrySource,
+function reopenViewSourceOverlay(
+  source: DataViewEntrySource,
   overlayStack: ReturnType<typeof createOverlayStack>,
 ): void {
   if (source === 'c3') {
     overlayStack.openPrimary({ kind: 'mini-card', id: 'population' });
+  } else if (source === 'c4') {
+    overlayStack.openPrimary({ kind: 'mini-card', id: 'satisfaction' });
   } else if (source === 'view-tray') {
     overlayStack.openPrimary({ kind: 'mini-card', id: 'view' });
   }
@@ -151,6 +228,16 @@ function teardownPopulationViewGraphics(rt: CityScreenRuntime, layer: Container)
   rt.mapView?.setPopulationOverlayFrozenTime(null);
 }
 
+function teardownServiceViewGraphics(rt: CityScreenRuntime, layer: Container): void {
+  rt.serviceViewMode = 'none';
+  rt.serviceViewSource = 'map';
+  rt.serviceViewUi?.destroy();
+  rt.serviceViewUi = null;
+  layer.removeChildren();
+  rt.mapView?.setDataView('none');
+  rt.mapView?.setServiceOverlayFrozenTime(null);
+}
+
 function closePopulationViewInternal(deps: PopViewDeps, returnToSource: boolean): void {
   const { rt, hudLayer, populationViewLayer, overlayStack } = deps;
   if (rt.populationViewMode === 'off') return;
@@ -158,8 +245,8 @@ function closePopulationViewInternal(deps: PopViewDeps, returnToSource: boolean)
   teardownPopulationViewGraphics(rt, populationViewLayer);
   rt.buildHost?.dismissOverlay();
   const buildMode = rt.buildHost?.buildController.getMode() ?? 'idle';
-  hudLayer.visible = buildMode === 'idle' || buildMode === 'tray';
-  if (returnToSource) reopenPopViewSourceOverlay(source, overlayStack);
+  hudLayer.visible = !isAnyStandaloneViewOpen(rt) && (buildMode === 'idle' || buildMode === 'tray');
+  if (returnToSource) reopenViewSourceOverlay(source, overlayStack);
 }
 
 function refreshPopulationViewUi(rt: CityScreenRuntime): void {
@@ -170,7 +257,20 @@ function refreshPopulationViewUi(rt: CityScreenRuntime): void {
   });
 }
 
-function createPopulationViewController(deps: PopViewDeps): PopulationViewController {
+function refreshServiceViewUi(rt: CityScreenRuntime): void {
+  if (rt.serviceViewMode === 'none' || !rt.serviceViewUi) return;
+  rt.serviceViewUi.update({
+    mode: rt.serviceViewMode,
+    serviceSubMode: rt.serviceViewSubMode,
+    cityLevel: rt.state.city.level,
+    wasteStatus: readCityWasteStatus(rt),
+  });
+}
+
+function createPopulationViewController(
+  deps: PopViewDeps,
+  closeServiceView: () => void,
+): PopulationViewController {
   const { rt, metrics, hudLayer, populationViewLayer, overlayStack } = deps;
   const close = (returnToSource = false) => {
     closePopulationViewInternal(deps, returnToSource);
@@ -200,6 +300,7 @@ function createPopulationViewController(deps: PopViewDeps): PopulationViewContro
 
   return {
     open(mode, options) {
+      closeServiceView();
       overlayStack.dismissPrimaryOverlay();
       rt.buildHost?.closeTray();
       if (rt.buildHost?.hasBlockingOverlay()) rt.buildHost.dismissOverlay();
@@ -209,6 +310,84 @@ function createPopulationViewController(deps: PopViewDeps): PopulationViewContro
       rt.mapView?.setPopulationViewMode(mode);
       if (options?.frozenTimeMs !== undefined) {
         rt.mapView?.setPopulationOverlayFrozenTime(options.frozenTimeMs);
+      }
+      ensureUi();
+      refresh();
+    },
+    close,
+    refresh,
+  };
+}
+
+function closeServiceDataViewInternal(
+  deps: PopViewDeps & { readonly serviceViewLayer: Container },
+  returnToSource: boolean,
+): void {
+  const { rt, hudLayer, serviceViewLayer, overlayStack } = deps;
+  if (rt.serviceViewMode === 'none') return;
+  const source = rt.serviceViewSource;
+  teardownServiceViewGraphics(rt, serviceViewLayer);
+  rt.buildHost?.dismissOverlay();
+  const buildMode = rt.buildHost?.buildController.getMode() ?? 'idle';
+  hudLayer.visible = !isAnyStandaloneViewOpen(rt) && (buildMode === 'idle' || buildMode === 'tray');
+  if (returnToSource) reopenViewSourceOverlay(source, overlayStack);
+}
+
+function dismissOverlaysForDataView(
+  rt: CityScreenRuntime,
+  overlayStack: ReturnType<typeof createOverlayStack>,
+): void {
+  overlayStack.dismissPrimaryOverlay();
+  rt.buildHost?.closeTray();
+  if (rt.buildHost?.hasBlockingOverlay()) rt.buildHost.dismissOverlay();
+}
+
+function createServiceDataViewController(
+  deps: PopViewDeps & { readonly serviceViewLayer: Container },
+  closePopView: () => void,
+): ServiceDataViewController {
+  const { rt, metrics, hudLayer, serviceViewLayer, overlayStack } = deps;
+  const close = (returnToSource = false) => {
+    closeServiceDataViewInternal(deps, returnToSource);
+  };
+  const refresh = () => {
+    refreshServiceViewUi(rt);
+  };
+  const ensureUi = () => {
+    if (rt.serviceViewUi) return;
+    rt.serviceViewUi = createServiceViewUi(metrics, {
+      onBack: () => {
+        close(true);
+      },
+      onPressTitlePill: () => {
+        close(false);
+        overlayStack.openPrimary({ kind: 'mini-card', id: 'view' });
+      },
+      onSelectServiceSubMode: (subMode) => {
+        if (rt.serviceViewSubMode === subMode) return;
+        rt.serviceViewSubMode = subMode;
+        if (rt.serviceViewMode === 'service') rt.mapView?.setDataView('service', subMode);
+        refresh();
+      },
+      onLockedSubMode: (requiredLevel) => {
+        rt.buildHost?.showNotice(`Lv${String(requiredLevel)} 解锁`);
+      },
+    });
+    serviceViewLayer.addChild(rt.serviceViewUi.view);
+  };
+
+  return {
+    open(mode, options) {
+      closePopView();
+      dismissOverlaysForDataView(rt, overlayStack);
+      rt.serviceViewMode = mode;
+      const defaultSub = mode === 'service' ? 'police' : rt.serviceViewSubMode;
+      rt.serviceViewSubMode = options?.serviceSubMode ?? defaultSub;
+      rt.serviceViewSource = options?.source ?? 'map';
+      hudLayer.visible = false;
+      rt.mapView?.setDataView(mode, rt.serviceViewSubMode);
+      if (options?.frozenTimeMs !== undefined) {
+        rt.mapView?.setServiceOverlayFrozenTime(options.frozenTimeMs);
       }
       ensureUi();
       refresh();
@@ -304,6 +483,8 @@ function mountTerrainFallback(
 function buildMapBuildGestureCallbacks(rt: CityScreenRuntime) {
   return {
     isBuildStrokeMode: () => Boolean(rt.buildHost?.isBuildStrokeMode()),
+    shouldAcceptStroke: (event: Parameters<CityBuildHostHandle['shouldAcceptStroke']>[0]) =>
+      Boolean(rt.buildHost?.shouldAcceptStroke(event)),
     onTapMap: (event: Parameters<CityBuildHostHandle['handleMapTap']>[0]) => {
       rt.buildHost?.handleMapTap(event);
     },
@@ -456,6 +637,7 @@ function createCityScreenLayers(metrics: UiLayoutMetrics): {
   readonly mapLayer: Container;
   readonly hudLayer: Container;
   readonly populationViewLayer: Container;
+  readonly serviceViewLayer: Container;
 } {
   const view = new Container();
   view.label = 'city-screen-root';
@@ -466,7 +648,9 @@ function createCityScreenLayers(metrics: UiLayoutMetrics): {
   hudLayer.label = 'city-hud-layer';
   const populationViewLayer = new Container();
   populationViewLayer.label = 'city-population-view-layer';
-  return { view, backdrop, mapLayer, hudLayer, populationViewLayer };
+  const serviceViewLayer = new Container();
+  serviceViewLayer.label = 'city-service-view-layer';
+  return { view, backdrop, mapLayer, hudLayer, populationViewLayer, serviceViewLayer };
 }
 
 function destroyCityScreenResources(params: {
@@ -480,12 +664,61 @@ function destroyCityScreenResources(params: {
   params.wheelListeners.clear();
   params.rt.populationViewUi?.destroy();
   params.rt.populationViewUi = null;
+  params.rt.serviceViewUi?.destroy();
+  params.rt.serviceViewUi = null;
   params.rt.buildHost?.destroy();
   params.rt.buildHost = null;
   params.overlayHost.destroy();
   params.rt.mapView?.destroy();
   params.rt.mapView = null;
   params.view.destroy({ children: true });
+}
+
+function createCityScreenViewMethods(params: {
+  readonly rt: CityScreenRuntime;
+  readonly overlayStack: ReturnType<typeof createOverlayStack>;
+  readonly popViewCtrl: PopulationViewController;
+  readonly serviceViewCtrl: ServiceDataViewController;
+}) {
+  const openPrimaryCard = (id: 'population' | 'satisfaction' | 'view') => {
+    params.popViewCtrl.close(false);
+    params.serviceViewCtrl.close(false);
+    params.overlayStack.openPrimary({ kind: 'mini-card', id });
+  };
+  return {
+    openPopulationCard: () => {
+      openPrimaryCard('population');
+    },
+    openSatisfactionCard: () => {
+      openPrimaryCard('satisfaction');
+    },
+    openViewTray: () => {
+      openPrimaryCard('view');
+    },
+    openPopulationView: (
+      mode: ActivePopulationViewMode = 'population',
+      options?: Parameters<CityScreenView['openPopulationView']>[1],
+    ) => {
+      params.popViewCtrl.open(mode, options);
+    },
+    closePopulationView: () => {
+      params.popViewCtrl.close(false);
+    },
+    getPopulationViewMode: () => params.rt.populationViewMode,
+    openServiceDataView: (
+      mode: ActiveServiceDataViewMode,
+      options?: Parameters<CityScreenView['openServiceDataView']>[1],
+    ) => {
+      params.serviceViewCtrl.open(mode, options);
+    },
+    closeServiceDataView: () => {
+      params.serviceViewCtrl.close(false);
+    },
+    getServiceDataViewState: () => ({
+      mode: params.rt.serviceViewMode,
+      serviceSubMode: params.rt.serviceViewSubMode,
+    }),
+  };
 }
 
 function createCityScreenHandle(params: {
@@ -497,6 +730,7 @@ function createCityScreenHandle(params: {
   readonly overlayStack: ReturnType<typeof createOverlayStack>;
   readonly overlayHost: ReturnType<typeof createCityOverlayHost>;
   readonly popViewCtrl: PopulationViewController;
+  readonly serviceViewCtrl: ServiceDataViewController;
   readonly wheelListeners: Set<(event: WheelZoomInput) => void>;
   readonly unsubscribeOverlay: () => void;
   readonly nowFn?: () => number;
@@ -515,17 +749,7 @@ function createCityScreenHandle(params: {
         fromExternal: true,
       });
     },
-    openPopulationCard: () => {
-      params.popViewCtrl.close(false);
-      params.overlayStack.openPrimary({ kind: 'mini-card', id: 'population' });
-    },
-    openPopulationView: (mode = 'population', options) => {
-      params.popViewCtrl.open(mode, options);
-    },
-    closePopulationView: () => {
-      params.popViewCtrl.close(false);
-    },
-    getPopulationViewMode: () => params.rt.populationViewMode,
+    ...createCityScreenViewMethods(params),
     tickFrame: (deltaMs) => {
       stepCityScreenFrame(params.rt, deltaMs, {
         overlayHost: params.overlayHost,
@@ -590,9 +814,14 @@ function createInitialRuntime(
     populationViewMode: 'off',
     populationViewSource: 'map',
     populationViewUi: null,
+    serviceViewMode: 'none',
+    serviceViewSubMode: 'police',
+    serviceViewSource: 'map',
+    serviceViewUi: null,
     trayFocusActive: false,
     clockAccumMs: 0,
     lastC3SummaryKey: '',
+    lastC4SummaryKey: '',
   };
 }
 
@@ -643,16 +872,18 @@ function applyBuildHostStatePatch(
     readonly hudLayer: Container;
     readonly hudCallbacks: CityHudCallbacks;
     readonly popViewCtrl: PopulationViewController;
+    readonly serviceViewCtrl: ServiceDataViewController;
     readonly nowFn?: () => number;
   },
 ): void {
-  const { metrics, rt, hudLayer, hudCallbacks, popViewCtrl, nowFn } = deps;
-  if (patch.mode !== 'idle' && rt.populationViewMode !== 'off') {
-    popViewCtrl.close(false);
+  const { metrics, rt, hudLayer, hudCallbacks, popViewCtrl, serviceViewCtrl, nowFn } = deps;
+  if (patch.mode !== 'idle') {
+    if (rt.populationViewMode !== 'off') popViewCtrl.close(false);
+    if (rt.serviceViewMode !== 'none') serviceViewCtrl.close(false);
   }
   rt.trayFocusActive = patch.mode === 'tray';
   hudLayer.visible =
-    rt.populationViewMode === 'off' && (patch.mode === 'idle' || patch.mode === 'tray');
+    !isAnyStandaloneViewOpen(rt) && (patch.mode === 'idle' || patch.mode === 'tray');
   rt.hud.setTrayFocusMode(rt.trayFocusActive);
 
   const nextState = buildMergedCityStateFromPatch(rt.state, patch);
@@ -665,20 +896,35 @@ function buildPopulationSummaryKey(summary: CityPopulationSummary): string {
   return `${String(summary.totalPopulation)}:${String(summary.populationDelta1h)}:${String(summary.filledJobs)}:${String(summary.totalJobs)}:${String(summary.unemployedCount)}`;
 }
 
-function refreshOpenPopulationMiniCardIfChanged(
+function buildSatisfactionSummaryKey(breakdown: CitySatisfactionBreakdown): string {
+  const factorsKey = breakdown.factors.map((f) => `${f.direction}:${String(f.arrows)}`).join(',');
+  return `${String(breakdown.tier)}:${factorsKey}`;
+}
+
+function refreshOpenMiniCardsIfChanged(
   rt: CityScreenRuntime,
   overlayStack: ReturnType<typeof createOverlayStack>,
   overlayHost: ReturnType<typeof createCityOverlayHost>,
 ): void {
   const primary = overlayStack.getState().primary;
-  if (primary?.kind !== 'mini-card' || primary.id !== 'population') {
-    rt.lastC3SummaryKey = '';
+  if (primary?.kind === 'mini-card' && primary.id === 'population') {
+    rt.lastC4SummaryKey = '';
+    const key = buildPopulationSummaryKey(readCityPopulationSummary(rt));
+    if (key === rt.lastC3SummaryKey) return;
+    rt.lastC3SummaryKey = key;
+    overlayHost.syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
     return;
   }
-  const key = buildPopulationSummaryKey(readCityPopulationSummary(rt));
-  if (key === rt.lastC3SummaryKey) return;
-  rt.lastC3SummaryKey = key;
-  overlayHost.syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
+  if (primary?.kind === 'mini-card' && primary.id === 'satisfaction') {
+    rt.lastC3SummaryKey = '';
+    const key = buildSatisfactionSummaryKey(readCitySatisfactionBreakdown(rt));
+    if (key === rt.lastC4SummaryKey) return;
+    rt.lastC4SummaryKey = key;
+    overlayHost.syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
+    return;
+  }
+  rt.lastC3SummaryKey = '';
+  rt.lastC4SummaryKey = '';
 }
 
 function mountCityBuildHostIfTerrainReady(params: {
@@ -689,10 +935,20 @@ function mountCityBuildHostIfTerrainReady(params: {
   readonly overlayStack: ReturnType<typeof createOverlayStack>;
   readonly overlayHost: ReturnType<typeof createCityOverlayHost>;
   readonly popViewCtrl: PopulationViewController;
+  readonly serviceViewCtrl: ServiceDataViewController;
   readonly actions: CityScreenActions;
 }): CityBuildHostHandle | null {
-  const { metrics, rt, hudLayer, hudCallbacks, overlayStack, overlayHost, popViewCtrl, actions } =
-    params;
+  const {
+    metrics,
+    rt,
+    hudLayer,
+    hudCallbacks,
+    overlayStack,
+    overlayHost,
+    popViewCtrl,
+    serviceViewCtrl,
+    actions,
+  } = params;
   if (!rt.state.terrain) return null;
 
   return createCityBuildHost({
@@ -705,13 +961,15 @@ function mountCityBuildHostIfTerrainReady(params: {
     frozenSim: actions.frozenSim,
     now: actions.now,
     callbacks: {
+      isStandaloneDataViewOpen: () => isAnyStandaloneViewOpen(rt),
       onSpeedUpRequest: actions.onSpeedUpRequest,
       onPressMoney: () => {
         overlayStack.togglePrimary({ kind: 'mini-card', id: 'money' });
       },
       onSimSnapshotUpdated: () => {
         popViewCtrl.refresh();
-        refreshOpenPopulationMiniCardIfChanged(rt, overlayStack, overlayHost);
+        serviceViewCtrl.refresh();
+        refreshOpenMiniCardsIfChanged(rt, overlayStack, overlayHost);
       },
       onModeOrStateChanged: (patch) => {
         applyBuildHostStatePatch(patch, {
@@ -720,6 +978,7 @@ function mountCityBuildHostIfTerrainReady(params: {
           hudLayer,
           hudCallbacks,
           popViewCtrl,
+          serviceViewCtrl,
           nowFn: actions.now,
         });
       },
@@ -741,22 +1000,93 @@ function subscribeCityOverlays(
   });
 }
 
+function handleSatisfactionFactorRoute(params: {
+  readonly key: SatisfactionFactorKey;
+  readonly target: SatisfactionFactorTarget;
+  readonly rt: CityScreenRuntime;
+  readonly overlayStack: ReturnType<typeof createOverlayStack>;
+  readonly popViewCtrl: PopulationViewController;
+  readonly serviceViewCtrl: ServiceDataViewController;
+}): void {
+  const { target, rt, overlayStack, popViewCtrl, serviceViewCtrl } = params;
+  if (target.kind === 'none') return;
+  if (target.kind === 'coming-soon') {
+    rt.buildHost?.showNotice(target.message);
+    return;
+  }
+  overlayStack.dismissPrimaryOverlay();
+  if (target.kind === 'population-view') {
+    popViewCtrl.open(target.mode, { source: 'c4' });
+    return;
+  }
+  if (target.view === 'service') {
+    serviceViewCtrl.open('service', { serviceSubMode: target.subMode, source: 'c4' });
+    return;
+  }
+  serviceViewCtrl.open(target.view, { source: 'c4' });
+}
+
 function assembleCityScreenLayers(params: {
   readonly view: Container;
   readonly backdrop: Graphics;
   readonly mapLayer: Container;
   readonly hudLayer: Container;
   readonly populationViewLayer: Container;
+  readonly serviceViewLayer: Container;
   readonly buildHost: CityBuildHostHandle | null;
   readonly overlayHost: ReturnType<typeof createCityOverlayHost>;
 }): void {
-  const { view, backdrop, mapLayer, hudLayer, populationViewLayer, buildHost, overlayHost } =
-    params;
-  view.addChild(backdrop, mapLayer, hudLayer, populationViewLayer);
+  const {
+    view,
+    backdrop,
+    mapLayer,
+    hudLayer,
+    populationViewLayer,
+    serviceViewLayer,
+    buildHost,
+    overlayHost,
+  } = params;
+  view.addChild(backdrop, mapLayer, hudLayer, populationViewLayer, serviceViewLayer);
   if (buildHost) {
     view.addChild(buildHost.trayAndModeLayer, buildHost.bubbleLayer, buildHost.undoLayer);
   }
   view.addChild(overlayHost.primaryLayer, overlayHost.fullScreenLayer);
+}
+
+function createDualDataViewControllers(params: {
+  readonly metrics: UiLayoutMetrics;
+  readonly rt: CityScreenRuntime;
+  readonly layers: ReturnType<typeof createCityScreenLayers>;
+  readonly overlayStack: ReturnType<typeof createOverlayStack>;
+}) {
+  const { metrics, rt, layers, overlayStack } = params;
+  let serviceViewCtrl: ServiceDataViewController = null as unknown as ServiceDataViewController;
+  const popViewCtrl = createPopulationViewController(
+    {
+      rt,
+      metrics,
+      hudLayer: layers.hudLayer,
+      populationViewLayer: layers.populationViewLayer,
+      overlayStack,
+    },
+    () => {
+      serviceViewCtrl.close(false);
+    },
+  );
+  serviceViewCtrl = createServiceDataViewController(
+    {
+      rt,
+      metrics,
+      hudLayer: layers.hudLayer,
+      populationViewLayer: layers.populationViewLayer,
+      serviceViewLayer: layers.serviceViewLayer,
+      overlayStack,
+    },
+    () => {
+      popViewCtrl.close(false);
+    },
+  );
+  return { popViewCtrl, serviceViewCtrl };
 }
 
 function setupCityScreenControllers(params: {
@@ -767,17 +1097,33 @@ function setupCityScreenControllers(params: {
   readonly actions: CityScreenActions;
 }) {
   const { metrics, rt, layers, overlayStack, actions } = params;
-  const popViewCtrl = createPopulationViewController({
-    rt,
+  const { popViewCtrl, serviceViewCtrl } = createDualDataViewControllers({
     metrics,
-    hudLayer: layers.hudLayer,
-    populationViewLayer: layers.populationViewLayer,
+    rt,
+    layers,
     overlayStack,
   });
   const overlayHost = createCityOverlayHost(metrics, overlayStack, {
     getPopulationSummary: () => readCityPopulationSummary(rt),
-    onOpenPopulationView: (source) => {
-      popViewCtrl.open('population', { source });
+    getSatisfactionBreakdown: () => readCitySatisfactionBreakdown(rt),
+    onOpenPopulationView: (source, mode = 'population') => {
+      popViewCtrl.open(mode, { source });
+    },
+    onOpenServiceDataView: (mode, opts) => {
+      serviceViewCtrl.open(mode, opts);
+    },
+    onSelectSatisfactionFactor: (key, target) => {
+      handleSatisfactionFactorRoute({
+        key,
+        target,
+        rt,
+        overlayStack,
+        popViewCtrl,
+        serviceViewCtrl,
+      });
+    },
+    onShowToast: (message) => {
+      rt.buildHost?.showNotice(message);
     },
     instant: actions.frozenSim,
   });
@@ -792,13 +1138,14 @@ function setupCityScreenControllers(params: {
     overlayStack,
     overlayHost,
     popViewCtrl,
+    serviceViewCtrl,
     actions,
   });
   assembleCityScreenLayers({ ...layers, buildHost: rt.buildHost, overlayHost });
-  return { popViewCtrl, overlayHost, hudCallbacks };
+  return { popViewCtrl, serviceViewCtrl, overlayHost, hudCallbacks };
 }
 
-/** 创建主界面（B1/B1a/G4）：整合 2.5D 分块地图、顶/底栏 HUD、建造系统、人口视图、三类浮层与多层返回栈。 */
+/** 创建主界面（B1/B1a/G4）：整合 2.5D 分块地图、顶/底栏 HUD、建造系统、数据视图、三类浮层与多层返回栈。 */
 export function createCityScreen(
   metrics: UiLayoutMetrics,
   initialState: CityScreenState,
@@ -808,7 +1155,7 @@ export function createCityScreen(
   const overlayStack = createOverlayStack();
   const wheelListeners = new Set<(event: WheelZoomInput) => void>();
   const rt = createInitialRuntime(initialState, actions.now);
-  const { popViewCtrl, overlayHost, hudCallbacks } = setupCityScreenControllers({
+  const { popViewCtrl, serviceViewCtrl, overlayHost, hudCallbacks } = setupCityScreenControllers({
     metrics,
     rt,
     layers,
@@ -841,6 +1188,7 @@ export function createCityScreen(
     overlayStack,
     overlayHost,
     popViewCtrl,
+    serviceViewCtrl,
     wheelListeners,
     unsubscribeOverlay,
     nowFn: actions.now,

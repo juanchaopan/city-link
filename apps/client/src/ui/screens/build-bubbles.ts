@@ -1,9 +1,17 @@
 import type { BuildingType } from '@city-link/protocol';
-import type { DemolishPreview, ZoneOrBuildingDemolishPreview } from '@city-link/sim';
+import {
+  BALANCE_CONFIG_V1,
+  type DemolishPreview,
+  type FacilityDemolishPreview,
+  type ZoneOrBuildingDemolishPreview,
+} from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, type FederatedPointerEvent, Graphics, Rectangle } from 'pixi.js';
 import type { MapInspectResult } from '../../game/build-controller';
-import type { ReadonlyRoadRenderSnapshot } from '../../game/city-sim-bridge';
+import {
+  type ReadonlyRoadRenderSnapshot,
+  resolveFacilityDisplayName,
+} from '../../game/city-sim-bridge';
 import { createActionButton } from '../components';
 import { formatCardMoney, formatCountdown, MINUS_SIGN } from '../format';
 import { createText } from '../text';
@@ -436,10 +444,15 @@ function resolveSingleFacilityLabel(subtype: string | undefined): string {
 function resolveFacilityDemolishTitle(
   facilityIds: readonly number[],
   snapshot: ReadonlyRoadRenderSnapshot | null,
+  facilityPreview?: FacilityDemolishPreview | null,
 ): string {
+  if (facilityPreview?.valid && facilityPreview.facility) {
+    return resolveFacilityDisplayName(facilityPreview.facility, BALANCE_CONFIG_V1);
+  }
   if (facilityIds.length !== 1) return `已选 ${String(facilityIds.length)} 处设施`;
   const fac = snapshot?.facilities.find((f) => f.id === facilityIds[0]);
-  return resolveSingleFacilityLabel(fac?.subtype);
+  if (fac) return resolveFacilityDisplayName(fac, BALANCE_CONFIG_V1);
+  return resolveSingleFacilityLabel(undefined);
 }
 
 function resolveZoneOnlyDemolishTitle(
@@ -463,6 +476,7 @@ function resolveNonZoneDemolishTitle(
   preview: DemolishPreview,
   snapshot: ReadonlyRoadRenderSnapshot | null,
   extraZoneCount: number,
+  facilityPreview?: FacilityDemolishPreview | null,
 ): string {
   const rCount = preview.roadSegmentIds.length;
   const bCount = preview.buildingIds.length;
@@ -476,7 +490,7 @@ function resolveNonZoneDemolishTitle(
       : `已选 ${String(bCount)} 栋楼`;
   }
   if (rCount > 0) return resolveSingleRoadDemolishTitle(preview.roadSegmentIds, snapshot);
-  return resolveFacilityDemolishTitle(preview.facilityIds, snapshot);
+  return resolveFacilityDemolishTitle(preview.facilityIds, snapshot, facilityPreview);
 }
 
 /** 计算 D9 / D9b 拆除气泡标题（支持路段、设施、单栋「楼 + 分区」与批量框选分区/楼）。 */
@@ -484,30 +498,72 @@ export function resolveDemolishBubbleTitle(
   preview: DemolishPreview,
   snapshot: ReadonlyRoadRenderSnapshot | null,
   zonePreview?: ZoneOrBuildingDemolishPreview | null,
+  facilityPreview?: FacilityDemolishPreview | null,
 ): string {
   const hasRoadOrFac = preview.roadSegmentIds.length > 0 || preview.facilityIds.length > 0;
   if (zonePreview?.valid && !hasRoadOrFac) {
     return resolveZoneOnlyDemolishTitle(zonePreview, snapshot);
   }
   const extraZones = zonePreview?.valid ? zonePreview.zoneTiles.length : 0;
-  return resolveNonZoneDemolishTitle(preview, snapshot, extraZones);
+  return resolveNonZoneDemolishTitle(preview, snapshot, extraZones, facilityPreview);
 }
 
-/** 创建 D9 / D9b 拆除选中气泡内容：标题、受影响失路/拆除楼栋数与人口、红色「拆」按钮。 */
+function formatFacilityImpactLine(
+  facImpact: NonNullable<FacilityDemolishPreview['impact']>,
+): string | null {
+  const parts: string[] = [];
+  if (facImpact.affectedBuildingCount > 0) {
+    parts.push(`🏠 影响 ×${String(facImpact.affectedBuildingCount)}`);
+  }
+  if (facImpact.affectedZoneTileCount > 0) {
+    parts.push(`📐 ${String(facImpact.affectedZoneTileCount)} 格`);
+  }
+  if (facImpact.affectedPopulation > 0) {
+    parts.push(`👥 ${String(facImpact.affectedPopulation)}`);
+  }
+  return parts.length > 0 ? parts.join('  ') : null;
+}
+
+function formatDemolishImpactLine(
+  preview: DemolishPreview,
+  zonePreview?: ZoneOrBuildingDemolishPreview | null,
+  facilityPreview?: FacilityDemolishPreview | null,
+): string | null {
+  const facImpact = facilityPreview?.valid ? facilityPreview.impact : undefined;
+  if (facImpact) return formatFacilityImpactLine(facImpact);
+  const parts: string[] = [];
+  const affectedBuildings = preview.disconnectedBuildingCount;
+  const affectedPop = Math.max(preview.totalAffectedPopulation, zonePreview?.affectedCount ?? 0);
+  if (affectedBuildings > 0) parts.push(`🏠 失路 ×${String(affectedBuildings)}`);
+  if (affectedPop > 0) parts.push(`👥 ${String(affectedPop)}`);
+  return parts.length > 0 ? parts.join('  ') : null;
+}
+
+/** 创建 D9 / D9b 拆除选中气泡内容：标题、受影响失路/失覆楼栋与分区数、红色「拆」按钮。 */
 export function createDemolishBubbleContent(
   preview: DemolishPreview,
   snapshot: ReadonlyRoadRenderSnapshot | null,
   onConfirmDemolish: () => void,
   zonePreview?: ZoneOrBuildingDemolishPreview | null,
+  facilityPreview?: FacilityDemolishPreview | null,
 ): BubbleContentResult {
-  const titleText = resolveDemolishBubbleTitle(preview, snapshot, zonePreview);
+  const titleText = resolveDemolishBubbleTitle(preview, snapshot, zonePreview, facilityPreview);
   const title = createText(
     titleText,
     { fill: color.ink, fontSize: fontSize.title, fontWeight: 'bold' },
     false,
   );
   title.label = 'demolish-bubble-title';
-  const width = Math.max(204, Math.ceil(title.width) + space.m * 2);
+  const impactLine = formatDemolishImpactLine(preview, zonePreview, facilityPreview);
+  const impact = impactLine
+    ? createText(
+        impactLine,
+        { fill: color.danger, fontSize: fontSize.caption, fontWeight: 'bold' },
+        false,
+      )
+    : null;
+  const minContentW = Math.max(Math.ceil(title.width), impact ? Math.ceil(impact.width) : 0);
+  const width = Math.max(204, minContentW + space.m * 2);
   const content = new Container();
   content.label = 'demolish-bubble-content';
 
@@ -515,17 +571,7 @@ export function createDemolishBubbleContent(
   content.addChild(title);
 
   let cursorY = 38;
-  const affectedBuildings = preview.disconnectedBuildingCount;
-  const affectedPop = Math.max(preview.totalAffectedPopulation, zonePreview?.affectedCount ?? 0);
-  if (affectedBuildings > 0 || affectedPop > 0) {
-    const parts: string[] = [];
-    if (affectedBuildings > 0) parts.push(`🏠 失路 ×${String(affectedBuildings)}`);
-    if (affectedPop > 0) parts.push(`👥 ${String(affectedPop)}`);
-    const impact = createText(
-      parts.join('  '),
-      { fill: color.danger, fontSize: fontSize.caption, fontWeight: 'bold' },
-      false,
-    );
+  if (impact) {
     impact.label = 'demolish-impact-text';
     impact.position.set(space.m, cursorY);
     content.addChild(impact);
@@ -533,7 +579,8 @@ export function createDemolishBubbleContent(
   }
 
   const btnW = width - space.m * 2;
-  const canConfirm = preview.canConfirm || Boolean(zonePreview?.canConfirm);
+  const canConfirm =
+    preview.canConfirm || Boolean(zonePreview?.canConfirm) || Boolean(facilityPreview?.canConfirm);
   const confirmBtn = createActionButton({
     label: '拆',
     variant: 'danger',

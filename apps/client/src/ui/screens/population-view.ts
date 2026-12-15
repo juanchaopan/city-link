@@ -2,7 +2,7 @@ import type { CityPopulationSummary } from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import type { PopulationViewMode } from '../../render/population-overlay';
-import { resolveTopBarY } from '../components';
+import { createTopBarBackButton, resolveTopBarY } from '../components';
 import { formatPopulation } from '../format';
 import { createText } from '../text';
 import { tokens } from '../tokens';
@@ -22,7 +22,7 @@ const { color, fontSize, radius, size, space } = tokens;
 export type ActivePopulationViewMode = Exclude<PopulationViewMode, 'off'>;
 
 /** 进入 F4 人口和岗位视图的来源层，决定左上角返回回到哪一层。 */
-export type PopulationViewEntrySource = 'c3' | 'view-tray' | 'map';
+export type PopulationViewEntrySource = 'c3' | 'c4' | 'view-tray' | 'map';
 
 const TAB_ORDER: readonly ActivePopulationViewMode[] = [
   'population',
@@ -57,27 +57,7 @@ function stopDown(target: Container): void {
 }
 
 function createViewBackButton(onBack: () => void): ButtonContainer {
-  const dim = size.backButton;
-  const visual = new Container();
-  visual.addChild(
-    new Graphics()
-      .roundRect(0, 0, dim, dim, radius.m)
-      .fill(color.navySurface)
-      .stroke({ color: color.gold, width: 2 }),
-  );
-  const glyph = createText('<', { fill: color.goldLight, fontSize: 20, fontWeight: 'bold' }, false);
-  glyph.anchor.set(0.5, 0.5);
-  glyph.position.set(dim / 2 - 1, dim / 2);
-  visual.addChild(glyph);
-
-  const btn = new ButtonContainer(visual);
-  btn.label = 'population-view-back';
-  btn.hitArea = new Rectangle(0, 0, dim, dim);
-  stopDown(btn);
-  btn.onPress.connect(() => {
-    onBack();
-  });
-  return btn;
+  return createTopBarBackButton('population-view-back', onBack);
 }
 
 function createViewTitlePill(onPress: () => void): ButtonContainer {

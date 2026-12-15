@@ -1,5 +1,7 @@
 import {
   type CityPopulationSummary,
+  type CitySatisfactionBreakdown,
+  type CityWasteStatus,
   getNonActiveBuildingsCache,
   type MissingChannelKind,
   mulDivFloor,
@@ -10,7 +12,11 @@ import {
 } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Graphics } from 'pixi.js';
-import type { BuildCatalogItem } from '../../game/build-catalog';
+import {
+  type BuildCatalogItem,
+  type BuildCategoryId,
+  isFacilityPlaceTool,
+} from '../../game/build-catalog';
 import {
   type BuildController,
   type BuildInteractionMode,
@@ -22,6 +28,8 @@ import {
 import {
   type CitySimSession,
   createCitySimSession,
+  type FacilityInspectDetail,
+  type ReadonlyFacilityRenderItem,
   type ReadonlyRoadRenderSnapshot,
 } from '../../game/city-sim-bridge';
 import type { CityScreenState, SatisfactionTier } from '../../game/start-flow';
@@ -31,6 +39,7 @@ import { type BubbleOverlayHandle, createBubbleOverlay, type Point2D } from '../
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import {
+  type BubbleContentResult,
   type ConstructionBubbleContentHandle,
   createConstructionBubbleContent,
   createDemolishBubbleContent,
@@ -53,6 +62,13 @@ import {
 } from './building-bubbles';
 import { computeCityDockTopY } from './city-dock';
 import { resolveConnectionStatus, resolveDisplayMoney } from './city-hud';
+import {
+  createParkBubbleContent,
+  createPublicServiceBubbleContent,
+  createRewardBuildingBubbleContent,
+  createUtilityPlantBubbleContent,
+  createWasteSiteBubbleContent,
+} from './facility-bubbles';
 import type { UiLayoutMetrics } from './types';
 import { simSatisfactionTierToUi } from './zone-icons';
 
@@ -70,6 +86,7 @@ export interface CityBuildHostCallbacks {
     readonly satisfactionTier?: SatisfactionTier;
     readonly hasNewBuildCards: boolean;
   }) => void;
+  readonly isStandaloneDataViewOpen?: () => boolean;
   readonly onPressMoney?: () => void;
   readonly onSpeedUpRequest?: (constructionId: number) => void;
   readonly onTrafficInspect?: (buildingId: number) => void;
@@ -96,8 +113,10 @@ export interface CityBuildHostHandle {
   readonly buildController: BuildController;
   bindMapView(mapView: CityMapView | null): void;
   toggleTray(): void;
+  openTray(category?: BuildCategoryId): void;
   closeTray(): void;
   isBuildStrokeMode(): boolean;
+  shouldAcceptStroke(event: MapStrokeEvent): boolean;
   hasBlockingOverlay(): boolean;
   dismissOverlay(): boolean;
   handleStrokeStart(event: MapStrokeEvent): void;
@@ -107,6 +126,9 @@ export interface CityBuildHostHandle {
   handleMapTap(event: MapTapEvent): void;
   openInspectBubbleAtTile(tileIndex: number, options?: { initialHoldProgress?: number }): boolean;
   getPopulationSummary(): CityPopulationSummary;
+  getSatisfactionBreakdown(): CitySatisfactionBreakdown;
+  getWasteStatus(): CityWasteStatus;
+  showNotice(message: string): void;
   cancelActiveHold(): void;
   onCameraChange(): void;
   onExternalStateUpdate(next: CityScreenState): void;
@@ -219,6 +241,7 @@ function showToastMessage(rt: BuildHostRuntime, message: string): void {
 
 function clearActiveBubble(rt: BuildHostRuntime): void {
   rt.mapView?.setSelectedBuilding(null);
+  rt.mapView?.setSelectedFacility(null);
   rt.mapView?.setHighlightedEmptyZoneTiles(null);
   if (!rt.activeBubble) return;
   rt.activeBubble.overlay.destroy();
@@ -291,6 +314,27 @@ function computeZoneBrushAnchorScreen(
   return mapView.tileToScreen(Math.round((r.x0 + r.x1) / 2), Math.round((r.y0 + r.y1) / 2));
 }
 
+function computeFacilityPreviewAnchor(
+  mapView: CityMapView,
+  snapshot: ReadonlyBuildStateSnapshot,
+): Point2D | null {
+  if (snapshot.facilityPlacePreview?.rect) {
+    const r = snapshot.facilityPlacePreview.rect;
+    return mapView.tileToScreen(
+      r.anchorX + Math.floor((r.width - 1) / 2),
+      r.anchorY + Math.floor((r.depth - 1) / 2),
+    );
+  }
+  if (snapshot.facilityPlaceAnchor) {
+    return mapView.tileToScreen(snapshot.facilityPlaceAnchor.x, snapshot.facilityPlaceAnchor.y);
+  }
+  if (snapshot.facilityBrushRect) {
+    const r = snapshot.facilityBrushRect;
+    return mapView.tileToScreen(Math.round((r.x0 + r.x1) / 2), Math.round((r.y0 + r.y1) / 2));
+  }
+  return null;
+}
+
 function computePreviewAnchorScreen(
   rt: BuildHostRuntime,
   snapshot: ReadonlyBuildStateSnapshot,
@@ -307,6 +351,8 @@ function computePreviewAnchorScreen(
   }
   const zoneAnchor = computeZoneBrushAnchorScreen(rt.mapView, snapshot);
   if (zoneAnchor) return zoneAnchor;
+  const facAnchor = computeFacilityPreviewAnchor(rt.mapView, snapshot);
+  if (facAnchor) return facAnchor;
   if (snapshot.clearForestRect) {
     const r = snapshot.clearForestRect;
     return rt.mapView.tileToScreen(Math.round((r.x0 + r.x1) / 2), Math.round((r.y0 + r.y1) / 2));
@@ -391,6 +437,7 @@ function syncDemolishBubbleFromSnapshot(
       if (res.ok) clearActiveBubble(rt);
     },
     snapshot.zoneDemolishPreview,
+    snapshot.facilityDemolishPreview,
   );
   mountAnchoredBubble(rt, {
     kind: 'demolish',
@@ -422,6 +469,22 @@ function syncSimSnapshotToMap(rt: BuildHostRuntime, simSnap: ReadonlyRoadRenderS
   }
 }
 
+function hasAnyBuildPreview(snapshot: ReadonlyBuildStateSnapshot): boolean {
+  const hasFacility =
+    snapshot.facilityPlacePreview !== null ||
+    snapshot.facilityBrushPreview !== null ||
+    snapshot.facilityDemolishPreview !== null ||
+    snapshot.facilityValidHighlightTiles.length > 0;
+  if (hasFacility) return true;
+  return (
+    snapshot.roadPreview !== null ||
+    snapshot.zonePreview !== null ||
+    snapshot.clearForestPreview !== null ||
+    snapshot.demolishPreview !== null ||
+    snapshot.zoneDemolishPreview !== null
+  );
+}
+
 function syncMapPreviewAndSnapshot(
   rt: BuildHostRuntime,
   snapshot: ReadonlyBuildStateSnapshot,
@@ -429,15 +492,11 @@ function syncMapPreviewAndSnapshot(
 ): void {
   if (!rt.mapView) return;
   syncSimSnapshotToMap(rt, simSnap);
-  const hasPreview = Boolean(
-    snapshot.roadPreview ??
-    snapshot.zonePreview ??
-    snapshot.clearForestPreview ??
-    snapshot.demolishPreview ??
-    snapshot.zoneDemolishPreview,
-  );
+  if (!rt.callbacks.isStandaloneDataViewOpen?.()) {
+    rt.mapView.setDataView(snapshot.activeDataView.mode, snapshot.activeDataView.serviceSubMode);
+  }
   rt.mapView.setBuildPreview(
-    hasPreview
+    hasAnyBuildPreview(snapshot)
       ? {
           roadPreview: snapshot.roadPreview,
           handles: snapshot.handles,
@@ -446,6 +505,10 @@ function syncMapPreviewAndSnapshot(
           demolishPreview: snapshot.demolishPreview,
           zonePreview: snapshot.zonePreview,
           zoneDemolishPreview: snapshot.zoneDemolishPreview,
+          facilityPlacePreview: snapshot.facilityPlacePreview,
+          facilityBrushPreview: snapshot.facilityBrushPreview,
+          facilityDemolishPreview: snapshot.facilityDemolishPreview,
+          facilityValidHighlightTiles: snapshot.facilityValidHighlightTiles,
         }
       : null,
   );
@@ -453,10 +516,22 @@ function syncMapPreviewAndSnapshot(
 
 function handleTrayCardSelected(rt: BuildHostRuntime, item: BuildCatalogItem): void {
   rt.buildController.markToolSeen(item.newTag);
+  if (item.rewardStatus === 'built') {
+    showToastMessage(rt, `${item.name}已在城中`);
+    return;
+  }
+  if (item.rewardStatus === 'constructing') {
+    showToastMessage(rt, `${item.name}正在建设中`);
+    return;
+  }
   if (item.activeTool) {
     const result = rt.buildController.selectTool(item.activeTool);
     if (!result.ok) {
       rt.tray?.showLockedTooltip(result.requiredLevel);
+      return;
+    }
+    if (isFacilityPlaceTool(result.tool) && rt.mapView) {
+      rt.buildController.setFacilityHighlightViewport(rt.mapView.getVisibleTileBounds());
     }
     return;
   }
@@ -614,27 +689,80 @@ function openConstructionInspectBubble(
   return true;
 }
 
+function buildFacilityBubbleByDetail(
+  rt: BuildHostRuntime,
+  inspect: Extract<MapInspectResult, { kind: 'facility' }>,
+  detail: FacilityInspectDetail,
+): BubbleContentResult | null {
+  if (detail.kind === 'public_service') {
+    return createPublicServiceBubbleContent(detail, (group, tier) => {
+      const nowMs = resolveSimNowMs(rt);
+      rt.buildController.setPublicServiceBudget(group, tier, nowMs);
+      const refreshed = rt.buildController.inspectTile(inspect.tileIndex, nowMs);
+      if (refreshed?.kind === 'facility') openFacilityInspectBubble(rt, refreshed);
+    });
+  }
+  if (detail.kind === 'utility_plant') return createUtilityPlantBubbleContent(detail);
+  if (detail.kind === 'reward_building') return createRewardBuildingBubbleContent(detail);
+  if (detail.kind === 'park') return createParkBubbleContent(detail);
+  if (detail.kind === 'waste_site') return createWasteSiteBubbleContent(detail);
+  if (
+    inspect.facility.kind === 'transport_facility' &&
+    (inspect.facility.subtype === 'ramp' || inspect.facility.subtype === 'interchange')
+  ) {
+    return createFacilityInspectBubbleContent(inspect, () => {
+      showToastMessage(rt, '车流去向视图将于后续版本开放');
+    });
+  }
+  return null;
+}
+
+function findRenderFacilityItem(
+  rt: BuildHostRuntime,
+  facilityId: number,
+  fallback: Extract<MapInspectResult, { kind: 'facility' }>['facility'],
+): ReadonlyFacilityRenderItem {
+  const simSnap = rt.simSession.getRenderSnapshot(resolveSimNowMs(rt));
+  const found = simSnap.facilities.find((f) => f.id === facilityId);
+  if (found) return found;
+  return {
+    id: fallback.id,
+    kind: fallback.kind,
+    subtype: fallback.subtype,
+    level: fallback.level,
+    anchorX: fallback.anchorX,
+    anchorY: fallback.anchorY,
+    width: fallback.width,
+    depth: fallback.depth,
+    status: fallback.status,
+  };
+}
+
 function openFacilityInspectBubble(
   rt: BuildHostRuntime,
   inspect: Extract<MapInspectResult, { kind: 'facility' }>,
 ): boolean {
-  if (
-    inspect.facility.kind !== 'transport_facility' ||
-    (inspect.facility.subtype !== 'ramp' && inspect.facility.subtype !== 'interchange')
-  ) {
-    return false;
-  }
-  const built = createFacilityInspectBubbleContent(inspect, () => {
-    showToastMessage(rt, '车流去向视图将于后续版本开放');
-  });
+  const detail = inspect.detail ?? rt.simSession.getFacilityDetail(inspect.facility.id);
+  if (!detail) return false;
+  const built = buildFacilityBubbleByDetail(rt, inspect, detail);
+  if (!built) return false;
+  const fac = inspect.facility;
+  const cx = fac.anchorX + Math.floor((fac.width - 1) / 2);
+  const cy = fac.anchorY + Math.floor((fac.depth - 1) / 2);
   mountAnchoredBubble(rt, {
     kind: 'facility',
-    tileX: inspect.x,
-    tileY: inspect.y,
+    tileX: cx,
+    tileY: cy,
     content: built.content,
     width: built.width,
     height: built.height,
   });
+  if (detail.kind !== 'generic') {
+    rt.mapView?.setSelectedFacility({
+      facility: findRenderFacilityItem(rt, fac.id, fac),
+      detail,
+    });
+  }
   return true;
 }
 
@@ -848,6 +976,29 @@ function handleHostStrokeEnd(rt: BuildHostRuntime): void {
   rt.strokeDrag.appended = false;
 }
 
+function isTileInsideFacilityPlacePreview(
+  snapshot: ReadonlyBuildStateSnapshot,
+  tileX: number,
+  tileY: number,
+): boolean {
+  const rect = snapshot.facilityPlacePreview?.rect;
+  if (!rect) return false;
+  return (
+    tileX >= rect.anchorX &&
+    tileX < rect.anchorX + rect.width &&
+    tileY >= rect.anchorY &&
+    tileY < rect.anchorY + rect.depth
+  );
+}
+
+function shouldHostAcceptStroke(rt: BuildHostRuntime, event: MapStrokeEvent): boolean {
+  const snap = rt.buildController.getSnapshot(resolveSimNowMs(rt));
+  if (snap.mode === 'build' && isFacilityPlaceTool(snap.activeTool)) {
+    return isTileInsideFacilityPlacePreview(snap, event.tileX, event.tileY);
+  }
+  return snap.mode === 'build' || snap.mode === 'demolish';
+}
+
 function handleHostMapTap(rt: BuildHostRuntime, event: MapTapEvent): void {
   const nowMs = resolveSimNowMs(rt);
   const snap = rt.buildController.getSnapshot(nowMs);
@@ -859,6 +1010,10 @@ function handleHostMapTap(rt: BuildHostRuntime, event: MapTapEvent): void {
     const hitInter = rt.mapView?.hitTestPreviewIntersection(event.screenX, event.screenY);
     if (hitInter) {
       rt.buildController.togglePreviewIntersectionKind(hitInter.tileIndex);
+      return;
+    }
+    if (isFacilityPlaceTool(snap.activeTool)) {
+      rt.buildController.setFacilityPlacementAnchor(event.tileX, event.tileY);
       return;
     }
     if (snap.activeTool === 'clear_forest') {
@@ -1056,6 +1211,13 @@ function stepSimForFrame(rt: BuildHostRuntime, nowMs: number): void {
     rt.inStepFrame = false;
   }
   enqueueStepSyncUpdates(rt, stepRes);
+  if (stepRes.demolitionNotices.length > 0) {
+    const latest = stepRes.demolitionNotices[stepRes.demolitionNotices.length - 1];
+    if (latest) {
+      showToastMessage(rt, latest.message);
+      rt.simSession.dismissNotice(latest.id);
+    }
+  }
   const flashJustEnded = rt.hadActiveFlashes && !stepRes.hasActiveFlashes;
   rt.hadActiveFlashes = stepRes.hasActiveFlashes;
   applySimStepToMap(rt, nowMs, stepRes, flashJustEnded);
@@ -1205,6 +1367,9 @@ function syncCameraAnchors(rt: BuildHostRuntime): void {
   if (!rt.mapView) return;
   if (rt.buildController.getMode() === 'build') {
     const snap = rt.buildController.getSnapshot(resolveSimNowMs(rt));
+    if (isFacilityPlaceTool(snap.activeTool)) {
+      rt.buildController.setFacilityHighlightViewport(rt.mapView.getVisibleTileBounds());
+    }
     rt.modeUi.updatePreviewAnchor(computePreviewAnchorScreen(rt, snap));
   }
   if (rt.activeBubble) {
@@ -1219,6 +1384,7 @@ function syncCameraAnchors(rt: BuildHostRuntime): void {
 
 function createBuildHostGestureHandlers(rt: BuildHostRuntime) {
   return {
+    shouldAcceptStroke: (event: MapStrokeEvent) => shouldHostAcceptStroke(rt, event),
     handleStrokeStart: (event: MapStrokeEvent) => {
       handleHostStrokeStart(rt, event);
     },
@@ -1245,6 +1411,9 @@ function createBuildHostModeHandlers(rt: BuildHostRuntime) {
       if (rt.buildController.getMode() === 'tray') rt.buildController.closeTray();
       else rt.buildController.openTray();
     },
+    openTray(category?: BuildCategoryId) {
+      rt.buildController.openTray(category);
+    },
     closeTray: () => {
       rt.buildController.closeTray();
     },
@@ -1263,6 +1432,26 @@ function createBuildHostModeHandlers(rt: BuildHostRuntime) {
         return true;
       }
       return false;
+    },
+  };
+}
+
+function createBuildHostQueryMethods(rt: BuildHostRuntime) {
+  return {
+    openInspectBubbleAtTile(tileIndex: number, inspectOptions?: { initialHoldProgress?: number }) {
+      const inspect = rt.buildController.inspectTile(tileIndex, resolveSimNowMs(rt));
+      return inspect ? openInspectBubbleForResult(rt, inspect, inspectOptions) : false;
+    },
+    getPopulationSummary: () =>
+      rt.simSession.getRenderSnapshot(resolveSimNowMs(rt)).populationSummary,
+    getSatisfactionBreakdown: () =>
+      rt.simSession.getRenderSnapshot(resolveSimNowMs(rt)).satisfactionBreakdown,
+    getWasteStatus: () => rt.simSession.getRenderSnapshot(resolveSimNowMs(rt)).wasteStatus,
+    showNotice: (message: string) => {
+      showToastMessage(rt, message);
+    },
+    cancelActiveHold: () => {
+      rt.activeBubble?.constructionContent?.cancelHold();
     },
   };
 }
@@ -1293,16 +1482,7 @@ export function createCityBuildHost(options: CityBuildHostOptions): CityBuildHos
     },
     ...createBuildHostModeHandlers(rt),
     ...createBuildHostGestureHandlers(rt),
-    openInspectBubbleAtTile(tileIndex, inspectOptions) {
-      const inspect = rt.buildController.inspectTile(tileIndex, resolveSimNowMs(rt));
-      return inspect ? openInspectBubbleForResult(rt, inspect, inspectOptions) : false;
-    },
-    getPopulationSummary() {
-      return rt.simSession.getRenderSnapshot(resolveSimNowMs(rt)).populationSummary;
-    },
-    cancelActiveHold() {
-      rt.activeBubble?.constructionContent?.cancelHold();
-    },
+    ...createBuildHostQueryMethods(rt),
     onCameraChange: () => {
       syncCameraAnchors(rt);
     },

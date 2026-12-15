@@ -569,13 +569,19 @@ function drawFloatingBudgetEmoji(
   g.circle(cx - 2.4, y - 1.8, 1.1).fill({ color: 0x1e293b, alpha });
   g.circle(cx + 2.4, y - 1.8, 1.1).fill({ color: 0x1e293b, alpha });
   if (ev.tier === 'high') {
-    g.arc(cx, y + 0.5, 3.2, 0.2, Math.PI - 0.2).stroke({ color: 0x1e293b, width: 1.3, alpha });
+    const start = 0.2;
+    g.moveTo(cx + Math.cos(start) * 3.2, y + 0.5 + Math.sin(start) * 3.2)
+      .arc(cx, y + 0.5, 3.2, start, Math.PI - 0.2)
+      .stroke({ color: 0x1e293b, width: 1.3, alpha });
   } else if (ev.tier === 'low') {
-    g.arc(cx, y + 4.5, 3.2, Math.PI + 0.25, Math.PI * 2 - 0.25).stroke({
-      color: 0x1e293b,
-      width: 1.3,
-      alpha,
-    });
+    const start = Math.PI + 0.25;
+    g.moveTo(cx + Math.cos(start) * 3.2, y + 4.5 + Math.sin(start) * 3.2)
+      .arc(cx, y + 4.5, 3.2, start, Math.PI * 2 - 0.25)
+      .stroke({
+        color: 0x1e293b,
+        width: 1.3,
+        alpha,
+      });
   } else {
     g.moveTo(cx - 2.8, y + 2.5)
       .lineTo(cx + 2.8, y + 2.5)

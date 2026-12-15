@@ -28,6 +28,11 @@ import {
   GALLERY_FIXED_TIME,
   type GalleryScreenId,
 } from './fixtures';
+import {
+  buildServiceGalleryShowcase,
+  SERVICE_GALLERY_SCREENS,
+  type ServiceGalleryScreenId,
+} from './service-showcase';
 import { buildS1EmptyStatesShowcase, buildS4AsyncStatesShowcase } from './showcase-views';
 import {
   buildZoneGalleryShowcase,
@@ -43,10 +48,12 @@ declare global {
 
 window.__runSimGoldenSuite = () => runSimGoldenSuite();
 
-type AnyGalleryScreenId = GalleryScreenId | BuildGalleryScreenId | ZoneGalleryScreenId;
+type AnyGalleryScreenId =
+  GalleryScreenId | BuildGalleryScreenId | ZoneGalleryScreenId | ServiceGalleryScreenId;
 
 const BUILD_SCREEN_SET = new Set<string>(BUILD_GALLERY_SCREENS);
 const ZONE_SCREEN_SET = new Set<string>(ZONE_GALLERY_SCREENS);
+const SERVICE_SCREEN_SET = new Set<string>(SERVICE_GALLERY_SCREENS);
 
 const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   'L1',
@@ -68,6 +75,7 @@ const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   'city-sync-pending',
   ...BUILD_GALLERY_SCREENS,
   ...ZONE_GALLERY_SCREENS,
+  ...SERVICE_GALLERY_SCREENS,
 ]);
 
 const SWATCH_COLORS: readonly number[] = [
@@ -229,6 +237,8 @@ if (screenParam === 'S1') {
   app.stage.addChild(buildS4AsyncStatesShowcase(metrics));
 } else if (screenParam && ZONE_SCREEN_SET.has(screenParam)) {
   app.stage.addChild(buildZoneGalleryShowcase(screenParam as ZoneGalleryScreenId, metrics));
+} else if (screenParam && SERVICE_SCREEN_SET.has(screenParam)) {
+  app.stage.addChild(buildServiceGalleryShowcase(screenParam as ServiceGalleryScreenId, metrics));
 } else {
   const terrain = await loadShowcaseTerrain();
   if (screenParam && BUILD_SCREEN_SET.has(screenParam)) {

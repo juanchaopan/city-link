@@ -482,12 +482,18 @@ function drawSatisfactionFaceBadge(
   g.circle(cx - 2.2, y - 1.5, 1).fill({ color: 0x1e293b });
   g.circle(cx + 2.2, y - 1.5, 1).fill({ color: 0x1e293b });
   if (tier >= 3) {
-    g.arc(cx, y + 0.4, 2.8, 0.2, Math.PI - 0.2).stroke({ color: 0x1e293b, width: 1.3 });
+    const start = 0.2;
+    g.moveTo(cx + Math.cos(start) * 2.8, y + 0.4 + Math.sin(start) * 2.8)
+      .arc(cx, y + 0.4, 2.8, start, Math.PI - 0.2)
+      .stroke({ color: 0x1e293b, width: 1.3 });
   } else if (tier <= 1) {
-    g.arc(cx, y + 4.2, 2.8, Math.PI + 0.25, Math.PI * 2 - 0.25).stroke({
-      color: 0x1e293b,
-      width: 1.3,
-    });
+    const start = Math.PI + 0.25;
+    g.moveTo(cx + Math.cos(start) * 2.8, y + 4.2 + Math.sin(start) * 2.8)
+      .arc(cx, y + 4.2, 2.8, start, Math.PI * 2 - 0.25)
+      .stroke({
+        color: 0x1e293b,
+        width: 1.3,
+      });
   } else {
     g.moveTo(cx - 2.5, y + 2.2)
       .lineTo(cx + 2.5, y + 2.2)
