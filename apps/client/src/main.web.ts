@@ -16,6 +16,5 @@ await startApp(
       downloadCloudFile: (fileIdOrPath) => server.downloadCloudFile(fileIdOrPath),
     },
   ),
-  { enableDemoStarterUtilities: true },
 );
 document.documentElement.dataset.ready = 'true';

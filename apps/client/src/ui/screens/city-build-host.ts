@@ -1004,26 +1004,44 @@ function applySimStepToMap(
   refreshProgressRingsIfDue(rt, nowMs);
 }
 
-function enqueueStepSyncUpdates(
-  rt: BuildHostRuntime,
+function enqueueHourlyAccruals(
+  syncSink: BuildSyncSink,
   stepRes: ReturnType<CitySimSession['stepFrame']>,
-): void {
-  if (!rt.syncSink) return;
-  const { hourlyTaxDelta, syncChanges } = stepRes;
+): boolean {
+  const { hourlyTaxDelta, hourlyMaintenanceDelta } = stepRes;
   if (hourlyTaxDelta) {
-    if (rt.syncSink.recordLocalTaxAccrual) {
-      rt.syncSink.recordLocalTaxAccrual(hourlyTaxDelta);
+    if (syncSink.recordLocalTaxAccrual) {
+      syncSink.recordLocalTaxAccrual(hourlyTaxDelta);
     } else {
-      rt.syncSink.enqueueLocalChanges({
+      syncSink.enqueueLocalChanges({
         moneyDelta: hourlyTaxDelta.moneyDelta,
         taxReportedByClass: hourlyTaxDelta.taxByClass,
       });
     }
   }
-  if (syncChanges) {
-    rt.syncSink.enqueueLocalChanges({ changes: syncChanges });
+  if (hourlyMaintenanceDelta) {
+    if (syncSink.recordLocalMaintenanceAccrual) {
+      syncSink.recordLocalMaintenanceAccrual(hourlyMaintenanceDelta);
+    } else {
+      syncSink.enqueueLocalChanges({
+        moneyDelta: hourlyMaintenanceDelta.moneyDelta,
+        expenseReported: hourlyMaintenanceDelta.expenseReported,
+      });
+    }
   }
-  if (hourlyTaxDelta || syncChanges) {
+  return Boolean(hourlyTaxDelta ?? hourlyMaintenanceDelta);
+}
+
+function enqueueStepSyncUpdates(
+  rt: BuildHostRuntime,
+  stepRes: ReturnType<CitySimSession['stepFrame']>,
+): void {
+  if (!rt.syncSink) return;
+  const hadAccrual = enqueueHourlyAccruals(rt.syncSink, stepRes);
+  if (stepRes.syncChanges) {
+    rt.syncSink.enqueueLocalChanges({ changes: stepRes.syncChanges });
+  }
+  if (hadAccrual || stepRes.syncChanges) {
     rt.syncSink.saveManager?.markDirty();
   }
 }

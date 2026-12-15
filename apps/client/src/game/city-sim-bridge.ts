@@ -1,4 +1,5 @@
 import type {
+  BudgetByService,
   ConstructionKind,
   DensityTier,
   ObjectStatus,
@@ -13,34 +14,57 @@ import type {
   ZonePatch,
 } from '@city-link/protocol';
 import {
+  analyzeParkClusters,
+  analyzeWasteClusters,
   BALANCE_CONFIG_V1,
   type BalanceConfig,
   buildDeltaZonePatches,
+  type CityMaintenanceBreakdown,
   type CityPopulationSummary,
+  type CitySatisfactionBreakdown,
   type CitySaveData,
   type CitySimState,
+  type CityWasteStatus,
   computeCityPopulationSummary,
+  computeCitySatisfactionBreakdown,
+  computeWasteStatus,
   createCitySimState,
   decodeObjectStatus,
   decodeRoadGrade,
   DEFAULT_FRAME_BUDGET_MS,
   diagnoseEmptyZoneTile as diagnoseEmptyZoneTileSim,
   type EmptyZoneTileDiagnosis,
+  ensureEnvDynamicFresh,
+  ensureServiceCoverageFresh,
+  ensureUtilitiesFresh,
+  estimateFacilityDemolishImpact,
+  type FacilityDemolishImpact,
   getCityAverageSatisfaction,
+  getDisconnectedFacilityIds,
+  getFacilitySpec,
   getNonActiveBuildingsCache,
+  getPublicServiceBudgetGroup,
   getRoadSegment,
   getRoadSegmentTiles,
   type HourlyLocalMarketTaxSummary,
   INTERSECTION_KIND_CODE,
   type IntersectionKind,
+  normalizePublicServiceSubtype,
+  type ParkClusterInfo,
+  type ParkVariant,
   type PolicyTier,
+  type PublicServiceBudgetGroup,
   rebuildRoadGridAndGraph,
   recomputeEnvironmentField,
   recomputeNearbyMallMask,
+  recomputeServiceCoverage,
   recomputeUtilities,
   registerHourlySimPipeline,
   restoreCitySimState,
   type SatisfactionTier,
+  type ServiceCoverageSummary,
+  setPublicServiceBudget as setPublicServiceBudgetSim,
+  type SetPublicServiceBudgetResult,
   SIM_MAP_SIZE,
   SimScheduler,
   type SimSchedulerEvent,
@@ -52,28 +76,48 @@ import {
   tileIndexOf,
   tileXOf,
   tileYOf,
+  type WasteSiteVariant,
 } from '@city-link/sim';
 import type { Climate, TerrainData } from '@city-link/terrain/codec';
+import type { ActiveDataViewState, DataViewMode, ServiceViewSubMode } from './build-catalog';
 import {
   buildDetailedBuildingItems,
   buildEmployerWorkersByEduMap,
+  buildFacilityInspectDetail,
   buildSyncSummaryReportFromState,
   countCityTotalPopulation,
+  type FacilityInspectDetail,
   hasActiveVocationalCollege,
-  installDemoStarterUtilities,
   projectBuildingsForSync,
   projectEmployedJobsByStars,
   type ReadonlyBuildingRenderItem,
+  resolveFacilityDisplayName,
 } from './city-sim-helpers';
 import { computeGameClock, type GameClockSnapshot } from './game-clock';
+import { createStore, type Store } from './store';
 
-export type { ReadonlyBuildingRenderItem } from './city-sim-helpers';
+export type { ActiveDataViewState, DataViewMode, ServiceViewSubMode } from './build-catalog';
+export type {
+  FacilityInspectDetail,
+  GenericFacilityInspectDetail,
+  ParkInspectDetail,
+  PublicServiceInspectDetail,
+  ReadonlyBuildingRenderItem,
+  RewardBuildingInspectDetail,
+  RewardEffectCircle,
+  UtilityPlantInspectDetail,
+  WasteSiteInspectDetail,
+} from './city-sim-helpers';
+export { resolveFacilityDisplayName, resolveRewardEffectCircle } from './city-sim-helpers';
 
 /** 工程完工后地图金色高亮闪光持续时长（毫秒）。 */
 export const COMPLETION_FLASH_DURATION_MS = 400;
 
 /** 离线或刚升星楼宇金色高亮淡出持续时长（毫秒）。 */
 export const STAR_UPGRADE_FLASH_DURATION_MS = 600;
+
+/** E4 调预算后全城同种公共服务建筑头顶浮动表情持续时长（毫秒）。 */
+export const BUDGET_EMOJI_DURATION_MS = 800;
 
 const CHUNK_SHIFT = 4;
 const CHUNKS_PER_AXIS = SIM_MAP_SIZE >> CHUNK_SHIFT;
@@ -123,7 +167,7 @@ export interface ReadonlyIntersectionRenderItem {
   readonly capacityPcu: number;
 }
 
-/** 面向渲染与 UI 的只读设施项（匝道、立交、奖励建筑等）。 */
+/** 面向渲染与 UI 的只读设施项（公共服务、水电厂、公园、垃圾、奖励建筑、匝道/立交等）。 */
 export interface ReadonlyFacilityRenderItem {
   readonly id: number;
   readonly kind: SyncFacilityObject['kind'];
@@ -134,7 +178,32 @@ export interface ReadonlyFacilityRenderItem {
   readonly width: number;
   readonly depth: number;
   readonly status: ObjectStatus;
+  readonly connectedToRoad?: boolean;
+  readonly parkVariant?: ParkVariant;
+  readonly wasteVariant?: WasteSiteVariant;
+  readonly budgetTier?: PolicyTier;
+  readonly coverageRadius?: number;
   readonly construction?: ReadonlyConstructionProgress;
+}
+
+/** E4 调整公共服务预算后触发的全城同种建筑浮动表情事件（800 ms）。 */
+export interface BudgetEmojiTriggerEvent {
+  readonly group: PublicServiceBudgetGroup;
+  readonly tier: PolicyTier;
+  readonly triggeredAtMs: number;
+  readonly expiresAtMs: number;
+}
+
+/** 城市非阻塞提示条事件（如设施 10 秒拆除落地后的受影响楼宇/分区提示）。 */
+export interface CityNoticeItem {
+  readonly id: number;
+  readonly kind: 'facility_demolished';
+  readonly message: string;
+  readonly facilityId: number;
+  readonly facilityName: string;
+  readonly affectedBuildingCount: number;
+  readonly affectedZoneTileCount: number;
+  readonly createdAtMs: number;
 }
 
 /** 近期完工或升星闪光项（400 ms / 600 ms 淡出）。 */
@@ -146,7 +215,7 @@ export interface CompletionFlashItem {
   readonly intensity: number;
 }
 
-/** 供 render 与 ui 层只读消费的城市道路/分区/楼宇/人口/工地/闪光快照。 */
+/** 供 render 与 ui 层只读消费的城市道路/分区/楼宇/设施/人口/满意度/环境快照。 */
 export interface ReadonlyRoadRenderSnapshot {
   readonly version: number;
   readonly money: number;
@@ -171,12 +240,31 @@ export interface ReadonlyRoadRenderSnapshot {
   readonly populationDelta1h: number;
   readonly averageSatisfactionTier: SatisfactionTier;
   readonly taxByClass: Readonly<TaxRateByClass>;
+  readonly budgetByService: Readonly<BudgetByService>;
+  readonly dataView: ActiveDataViewState;
+  readonly disconnectedFacilityIds: readonly number[];
+  readonly budgetEmojiEvents: readonly BudgetEmojiTriggerEvent[];
+  readonly serviceCoverageSummary: ServiceCoverageSummary;
+  readonly wasteStatus: CityWasteStatus;
+  readonly satisfactionBreakdown: CitySatisfactionBreakdown;
+  readonly parkClusters: readonly ParkClusterInfo[];
+  readonly envScoreGrid: Int16Array;
+  readonly envPollutionGrid: Int16Array;
+  readonly envNoiseGrid: Int16Array;
+  readonly envExhaustGrid: Int16Array;
 }
 
 /** 单帧或待上报的整点本城市场税收增量。 */
 export interface HourlyTaxDelta {
   readonly moneyDelta: number;
   readonly taxByClass: TaxByClass;
+}
+
+/** 单帧或待上报的整点城市维护费扣减增量。 */
+export interface HourlyMaintenanceDelta {
+  readonly moneyDelta: number;
+  readonly expenseReported: number;
+  readonly breakdown: CityMaintenanceBreakdown;
 }
 
 /** 单帧模拟推进摘要。 */
@@ -189,6 +277,8 @@ export interface SimFrameStepResult {
   readonly hasActiveFlashes: boolean;
   readonly syncChanges: Partial<SyncChanges> | null;
   readonly hourlyTaxDelta: HourlyTaxDelta | null;
+  readonly hourlyMaintenanceDelta: HourlyMaintenanceDelta | null;
+  readonly demolitionNotices: readonly CityNoticeItem[];
 }
 
 /** 构造城市模拟会话的参数。 */
@@ -208,6 +298,8 @@ export interface CitySimSessionOptions {
   readonly enableHourlyPipeline?: boolean;
   /** 整点市场步后是否自动将四类税收计入 `state.money`（默认 true）。 */
   readonly creditHourlyTax?: boolean;
+  /** 整点维护步后是否自动从 `state.money` 扣减小时维护费（默认 true）。 */
+  readonly debitHourlyMaintenance?: boolean;
 }
 
 /** 城市模拟元数据同步补丁。 */
@@ -221,6 +313,7 @@ export interface CitySimMetaPatch {
 
 /** 封装 `CitySimState` 与 4 ms 预算 `SimScheduler` 的客户端模拟会话。 */
 export interface CitySimSession {
+  readonly noticeStore: Store<readonly CityNoticeItem[]>;
   getState(): CitySimState;
   getTerrainView(): SimTerrainView;
   getClimate(): Climate;
@@ -238,7 +331,7 @@ export interface CitySimSession {
   notifyStateMutated(
     dirtyTiles?: Iterable<number>,
     simNowMs?: number,
-    options?: { readonly zoneChanged?: boolean },
+    options?: { readonly zoneChanged?: boolean; readonly refreshDerived?: boolean },
   ): void;
   getRenderSnapshot(simNowMs?: number): ReadonlyRoadRenderSnapshot;
   subscribe(listener: (snapshot: ReadonlyRoadRenderSnapshot) => void): () => void;
@@ -246,6 +339,22 @@ export interface CitySimSession {
   triggerStarUpgradeFlashes(buildingIds: Iterable<number>, simNowMs?: number): void;
   getTaxRates(): Readonly<TaxRateByClass>;
   setTaxRate(cls: keyof TaxRateByClass, tier: PolicyTier): void;
+  getBudgetByService(): Readonly<BudgetByService>;
+  setPublicServiceBudget(
+    group: PublicServiceBudgetGroup,
+    tier: PolicyTier,
+    simNowMs?: number,
+  ): SetPublicServiceBudgetResult;
+  getDataViewState(): ActiveDataViewState;
+  setDataViewState(mode: DataViewMode, serviceSubMode?: ServiceViewSubMode): void;
+  getSatisfactionSummary(): CitySatisfactionBreakdown;
+  getServiceCoverageSummary(): ServiceCoverageSummary;
+  getWasteStatus(): CityWasteStatus;
+  getDisconnectedFacilityIds(): readonly number[];
+  getFacilityDetail(facilityId: number): FacilityInspectDetail | null;
+  hitTestFacilityAtTile(tileIndex: number): SyncFacilityObject | null;
+  getNotices(): readonly CityNoticeItem[];
+  dismissNotice(noticeId: number): void;
   buildSyncSummaryReport(): SyncSummaryReport;
   projectBuildingsForSync(buildings: readonly SyncBuilding[]): SyncBuilding[];
   registerRealtimeStep(name: string, run: SimStepHandler): void;
@@ -283,6 +392,12 @@ interface MutableTaxAccum {
   agricultural: number;
 }
 
+interface MutableMaintenanceAccum {
+  moneyDelta: number;
+  expenseReported: number;
+  breakdown: CityMaintenanceBreakdown;
+}
+
 interface CachedStaticRenderLists {
   readonly listVersion: number;
   readonly buildingsVersion: number;
@@ -299,6 +414,11 @@ interface CachedStaticRenderLists {
   readonly buildings: readonly ReadonlyBuildingRenderItem[];
   readonly populationSummary: CityPopulationSummary;
   readonly averageSatisfactionTier: SatisfactionTier;
+  readonly disconnectedFacilityIds: readonly number[];
+  readonly serviceCoverageSummary: ServiceCoverageSummary;
+  readonly wasteStatus: CityWasteStatus;
+  readonly satisfactionBreakdown: CitySatisfactionBreakdown;
+  readonly parkClusters: readonly ParkClusterInfo[];
 }
 
 interface SessionRuntime {
@@ -308,12 +428,17 @@ interface SessionRuntime {
   readonly config: BalanceConfig;
   readonly clockOriginMs: number | null;
   readonly creditHourlyTax: boolean;
+  readonly debitHourlyMaintenance: boolean;
   scheduler: SimScheduler;
+  readonly noticeStore: Store<readonly CityNoticeItem[]>;
+  nextNoticeId: number;
   readonly listeners: Set<(snapshot: ReadonlyRoadRenderSnapshot) => void>;
   readonly pendingDirtyChunkIndices: Set<number>;
   readonly flashes: ActiveFlashEntry[];
   readonly starFlashes: ActiveFlashEntry[];
+  readonly budgetEmojiEvents: BudgetEmojiTriggerEvent[];
   readonly knownBuildings: Map<number, TrackedBuildingMeta>;
+  dataView: ActiveDataViewState;
   state: CitySimState;
   version: number;
   listVersion: number;
@@ -324,6 +449,7 @@ interface SessionRuntime {
   subSecondRemainderMs: number;
   perfNowOverride: number | null;
   frameTaxDelta: MutableTaxAccum | null;
+  frameMaintenanceDelta: MutableMaintenanceAccum | null;
   cachedStatic: CachedStaticRenderLists | null;
   cachedSnapshot: ReadonlyRoadRenderSnapshot | null;
   cachedSnapshotVersion: number;
@@ -386,6 +512,8 @@ type ExpiringObjectKind = 'road' | 'facility' | 'building' | 'rail';
 interface ExpiringTargetInfo {
   readonly kind: ExpiringObjectKind;
   readonly tiles: number[];
+  readonly facilityName?: string;
+  readonly facilityImpact?: FacilityDemolishImpact;
 }
 
 interface PreTickExpiringSnapshot {
@@ -426,11 +554,22 @@ function collectObjectTiles(state: CitySimState, objectId: number): number[] {
   return [];
 }
 
-function inspectExpiringObject(state: CitySimState, objectId: number): ExpiringTargetInfo | null {
+function inspectExpiringObject(
+  state: CitySimState,
+  objectId: number,
+  config: BalanceConfig,
+): ExpiringTargetInfo | null {
   const road = getRoadSegment(state, objectId);
   if (road) return { kind: 'road', tiles: [...road.tiles] };
   const fac = state.facilities.get(objectId);
-  if (fac) return { kind: 'facility', tiles: collectTilesForRect(fac) };
+  if (fac) {
+    return {
+      kind: 'facility',
+      tiles: collectTilesForRect(fac),
+      facilityName: resolveFacilityDisplayName(fac, config),
+      facilityImpact: estimateFacilityDemolishImpact(state, fac, config),
+    };
+  }
   const bld = state.buildings.get(objectId);
   if (bld) return { kind: 'building', tiles: collectTilesForRect(bld) };
   const rail = state.rails.get(objectId);
@@ -459,12 +598,13 @@ function appendPendingZoneDemolishTargets(
 function collectExpiringDemolishTargets(
   state: CitySimState,
   simNowMs: number,
+  config: BalanceConfig,
 ): { targets: Map<number, ExpiringTargetInfo> | null; hasRoadDemolish: boolean } {
   let targets: Map<number, ExpiringTargetInfo> | null = null;
   let hasRoadDemolish = false;
   for (const c of state.constructions.values()) {
     if (c.kind !== 'demolish' || c.undoUntil >= simNowMs) continue;
-    const info = inspectExpiringObject(state, c.objectId);
+    const info = inspectExpiringObject(state, c.objectId, config);
     if (!info) continue;
     targets ??= new Map<number, ExpiringTargetInfo>();
     targets.set(c.objectId, info);
@@ -481,6 +621,7 @@ function snapshotExpiringTargetTiles(
   const { targets: initialTargets, hasRoadDemolish } = collectExpiringDemolishTargets(
     state,
     simNowMs,
+    config,
   );
   let targets = initialTargets;
   const vacateMs = config.time.constructionSec.expropriateOrDisconnectVacate * 1_000;
@@ -572,7 +713,68 @@ function buildIntersectionItems(state: CitySimState): ReadonlyIntersectionRender
   return items;
 }
 
-function buildFacilityItemsBase(state: CitySimState): ReadonlyFacilityRenderItem[] {
+function buildFacilityVariantMaps(
+  parkClusters: readonly ParkClusterInfo[],
+  wasteClusters: readonly {
+    readonly facilityIds: readonly number[];
+    readonly variant: WasteSiteVariant;
+  }[],
+): { parkByFac: Map<number, ParkVariant>; wasteByFac: Map<number, WasteSiteVariant> } {
+  const parkByFac = new Map<number, ParkVariant>();
+  for (const cluster of parkClusters) {
+    for (const id of cluster.facilityIds) parkByFac.set(id, cluster.variant);
+  }
+  const wasteByFac = new Map<number, WasteSiteVariant>();
+  for (const cluster of wasteClusters) {
+    for (const id of cluster.facilityIds) wasteByFac.set(id, cluster.variant);
+  }
+  return { parkByFac, wasteByFac };
+}
+
+function resolveFacilityRenderExtras(
+  state: CitySimState,
+  fac: SyncFacilityObject,
+  config: BalanceConfig,
+  maps: {
+    readonly disconnectedSet: ReadonlySet<number>;
+    readonly parkByFac: ReadonlyMap<number, ParkVariant>;
+    readonly wasteByFac: ReadonlyMap<number, WasteSiteVariant>;
+  },
+): Pick<
+  ReadonlyFacilityRenderItem,
+  'connectedToRoad' | 'parkVariant' | 'wasteVariant' | 'budgetTier' | 'coverageRadius'
+> {
+  const connectedToRoad = !maps.disconnectedSet.has(fac.id);
+  const parkVariant = fac.kind === 'park' ? maps.parkByFac.get(fac.id) : undefined;
+  const wasteVariant = fac.kind === 'waste_site' ? maps.wasteByFac.get(fac.id) : undefined;
+  let budgetTier: PolicyTier | undefined;
+  let coverageRadius: number | undefined;
+  if (fac.kind === 'public_service') {
+    const key = normalizePublicServiceSubtype(fac.subtype);
+    if (key) budgetTier = state.budgetByService[getPublicServiceBudgetGroup(key)];
+    coverageRadius = getFacilitySpec(fac.kind, fac.subtype, fac.level, config)?.coverageRadius;
+  }
+  return {
+    connectedToRoad,
+    ...(parkVariant ? { parkVariant } : {}),
+    ...(wasteVariant ? { wasteVariant } : {}),
+    ...(budgetTier ? { budgetTier } : {}),
+    ...(coverageRadius !== undefined ? { coverageRadius } : {}),
+  };
+}
+
+function buildFacilityItemsBase(
+  state: CitySimState,
+  config: BalanceConfig,
+  disconnectedIds: readonly number[],
+  parkClusters: readonly ParkClusterInfo[],
+): ReadonlyFacilityRenderItem[] {
+  const disconnectedSet = new Set(disconnectedIds);
+  const wasteClusters = analyzeWasteClusters(state, config);
+  const maps = {
+    disconnectedSet,
+    ...buildFacilityVariantMaps(parkClusters, wasteClusters),
+  };
   const items: ReadonlyFacilityRenderItem[] = [];
   for (const fac of state.facilities.values()) {
     items.push({
@@ -585,6 +787,7 @@ function buildFacilityItemsBase(state: CitySimState): ReadonlyFacilityRenderItem
       width: fac.width,
       depth: fac.depth,
       status: fac.status,
+      ...resolveFacilityRenderExtras(state, fac, config, maps),
     });
   }
   items.sort((a, b) => a.id - b.id);
@@ -611,6 +814,11 @@ function getCachedStaticLists(rt: SessionRuntime): CachedStaticRenderLists {
     return rt.cachedStatic;
   }
   const st = rt.state;
+  const serviceCoverageSummary = ensureServiceCoverageFresh(st, rt.config);
+  const wasteStatus = computeWasteStatus(st, rt.config);
+  const disconnectedFacilityIds = getDisconnectedFacilityIds(st, rt.config);
+  const parkClusters = analyzeParkClusters(st, rt.terrain, rt.config);
+  const satisfactionBreakdown = computeCitySatisfactionBreakdown(st, rt.config);
   const summary = computeCityPopulationSummary(st, st.level, rt.config, rt.lastHourlyPopulation);
   const avgSat = getCityAverageSatisfaction(st, rt.config);
   const built: CachedStaticRenderLists = {
@@ -625,13 +833,18 @@ function getCachedStaticLists(rt: SessionRuntime): CachedStaticRenderLists {
     level: st.level,
     roadsBase: buildRoadItemsBase(st),
     intersections: buildIntersectionItems(st),
-    facilitiesBase: buildFacilityItemsBase(st),
+    facilitiesBase: buildFacilityItemsBase(st, rt.config, disconnectedFacilityIds, parkClusters),
     buildings: buildDetailedBuildingItems(st, rt.config),
     populationSummary: {
       ...summary,
       populationDelta1h: rt.populationDelta1h,
     },
     averageSatisfactionTier: avgSat.tier,
+    disconnectedFacilityIds,
+    serviceCoverageSummary,
+    wasteStatus,
+    satisfactionBreakdown,
+    parkClusters,
   };
   rt.cachedStatic = built;
   return built;
@@ -670,6 +883,17 @@ function buildFlashItems(
       expiresAtMs: f.expiresAtMs,
       intensity: Math.max(0, Math.min(1, remain / total)),
     });
+  }
+  return out;
+}
+
+function filterActiveBudgetEmojiEvents(
+  events: readonly BudgetEmojiTriggerEvent[],
+  simNowMs: number,
+): BudgetEmojiTriggerEvent[] {
+  const out: BudgetEmojiTriggerEvent[] = [];
+  for (const ev of events) {
+    if (ev.expiresAtMs > simNowMs) out.push(ev);
   }
   return out;
 }
@@ -718,6 +942,18 @@ function buildRenderSnapshot(rt: SessionRuntime, simNowMs: number): ReadonlyRoad
     populationDelta1h: rt.populationDelta1h,
     averageSatisfactionTier: staticLists.averageSatisfactionTier,
     taxByClass: { ...rt.state.taxByClass },
+    budgetByService: { ...rt.state.budgetByService },
+    dataView: { ...rt.dataView },
+    disconnectedFacilityIds: staticLists.disconnectedFacilityIds,
+    budgetEmojiEvents: filterActiveBudgetEmojiEvents(rt.budgetEmojiEvents, simNowMs),
+    serviceCoverageSummary: staticLists.serviceCoverageSummary,
+    wasteStatus: staticLists.wasteStatus,
+    satisfactionBreakdown: staticLists.satisfactionBreakdown,
+    parkClusters: staticLists.parkClusters,
+    envScoreGrid: rt.state.envScoreGrid,
+    envPollutionGrid: rt.state.envPollutionGrid,
+    envNoiseGrid: rt.state.envNoiseGrid,
+    envExhaustGrid: rt.state.envExhaustGrid,
   };
 
   rt.cachedSnapshot = snapshot;
@@ -957,15 +1193,67 @@ function collectNewlyVacatingBuildings(
   }
 }
 
+function formatFacilityDemolishNoticeMessage(
+  facilityName: string,
+  impact?: FacilityDemolishImpact,
+): string {
+  const bldCount = impact?.affectedBuildingCount ?? 0;
+  const zoneCount = impact?.affectedZoneTileCount ?? 0;
+  if (bldCount > 0 && zoneCount > 0) {
+    return `已拆除${facilityName}，受影响楼宇 ${String(bldCount)} 栋 · 分区 ${String(zoneCount)} 格`;
+  }
+  if (bldCount > 0) {
+    return `已拆除${facilityName}，受影响楼宇 ${String(bldCount)} 栋`;
+  }
+  if (zoneCount > 0) {
+    return `已拆除${facilityName}，受影响分区 ${String(zoneCount)} 格`;
+  }
+  return `已拆除${facilityName}`;
+}
+
+function pushDemolitionNotice(
+  rt: SessionRuntime,
+  objectId: number,
+  info: ExpiringTargetInfo,
+  simNowMs: number,
+  outNotices: CityNoticeItem[],
+): void {
+  const facilityName = info.facilityName ?? '设施';
+  const item: CityNoticeItem = {
+    id: rt.nextNoticeId,
+    kind: 'facility_demolished',
+    message: formatFacilityDemolishNoticeMessage(facilityName, info.facilityImpact),
+    facilityId: objectId,
+    facilityName,
+    affectedBuildingCount: info.facilityImpact?.affectedBuildingCount ?? 0,
+    affectedZoneTileCount: info.facilityImpact?.affectedZoneTileCount ?? 0,
+    createdAtMs: simNowMs,
+  };
+  rt.nextNoticeId += 1;
+  outNotices.push(item);
+  const current = rt.noticeStore.get();
+  const next =
+    current.length >= 16 ? [...current.slice(current.length - 15), item] : [...current, item];
+  rt.noticeStore.set(next);
+}
+
 function handleCompletedEvent(
   rt: SessionRuntime,
   objectId: number,
   simNowMs: number,
-  out: { dirtyTiles: number[]; newFlashes: CompletionFlashItem[]; buf: TickSyncBuffers },
+  out: {
+    dirtyTiles: number[];
+    newFlashes: CompletionFlashItem[];
+    buf: TickSyncBuffers;
+    facilityMutated: boolean;
+  },
 ): void {
   const tiles = collectObjectTiles(rt.state, objectId);
   out.dirtyTiles.push(...tiles);
   collectCompletionSync(rt.state, objectId, out.buf);
+  if (rt.state.facilities.has(objectId)) {
+    out.facilityMutated = true;
+  }
   const completedBld = rt.state.buildings.get(objectId);
   if (completedBld) {
     const jobs = projectEmployedJobsByStars(
@@ -1009,12 +1297,22 @@ function handleDemolitionFinalizedEvent(
   rt: SessionRuntime,
   objectId: number,
   preTick: PreTickExpiringSnapshot,
-  out: { dirtyTiles: number[]; buf: TickSyncBuffers },
+  simNowMs: number,
+  out: {
+    dirtyTiles: number[];
+    buf: TickSyncBuffers;
+    notices: CityNoticeItem[];
+    facilityMutated: boolean;
+  },
 ): boolean {
   const info = preTick.targets?.get(objectId);
   if (!info) return false;
   out.dirtyTiles.push(...info.tiles);
   if (info.kind === 'building') rt.knownBuildings.delete(objectId);
+  if (info.kind === 'facility') {
+    out.facilityMutated = true;
+    pushDemolitionNotice(rt, objectId, info, simNowMs, out.notices);
+  }
   return recordDemolitionRemoval(info.kind, objectId, out.buf);
 }
 
@@ -1040,6 +1338,8 @@ function processSingleTickEvent(
     clearedZoneTiles: number[];
     newFlashes: CompletionFlashItem[];
     buf: TickSyncBuffers;
+    notices: CityNoticeItem[];
+    facilityMutated: boolean;
   },
 ): boolean {
   if (ev.type === 'construction_completed' || ev.type === 'building_completed') {
@@ -1047,7 +1347,7 @@ function processSingleTickEvent(
     return false;
   }
   if (ev.type === 'demolition_finalized') {
-    return handleDemolitionFinalizedEvent(rt, ev.objectId, preTick, out);
+    return handleDemolitionFinalizedEvent(rt, ev.objectId, preTick, simNowMs, out);
   }
   if (ev.type === 'vacating_removed') {
     handleVacatingRemovedEvent(rt, ev.objectId, preTick, out);
@@ -1170,22 +1470,25 @@ function handleTickEvents(
 ): {
   dirtyTiles: number[];
   newFlashes: CompletionFlashItem[];
+  notices: CityNoticeItem[];
 } {
   const dirtyTiles: number[] = [];
   const clearedZoneTiles: number[] = [];
   const newFlashes: CompletionFlashItem[] = [];
-  if (events.length === 0) return { dirtyTiles, newFlashes };
+  const notices: CityNoticeItem[] = [];
+  if (events.length === 0) return { dirtyTiles, newFlashes, notices };
 
+  const out = {
+    dirtyTiles,
+    clearedZoneTiles,
+    newFlashes,
+    buf,
+    notices,
+    facilityMutated: false,
+  };
   let finalizedRoadDemolish = false;
   for (const ev of events) {
-    if (
-      processSingleTickEvent(rt, ev, preTick, simNowMs, {
-        dirtyTiles,
-        clearedZoneTiles,
-        newFlashes,
-        buf,
-      })
-    ) {
+    if (processSingleTickEvent(rt, ev, preTick, simNowMs, out)) {
       finalizedRoadDemolish = true;
     }
   }
@@ -1197,7 +1500,58 @@ function handleTickEvents(
   if (finalizedRoadDemolish) {
     collectNewlyVacatingBuildings(rt, preTick.vacatingBuildingIds, buf, dirtyTiles);
   }
-  return { dirtyTiles, newFlashes };
+  if (out.facilityMutated) {
+    recomputeFacilityDerivedFields(rt.state, rt.terrain, rt.config);
+  }
+  return { dirtyTiles, newFlashes, notices };
+}
+
+function recomputeFacilityDerivedFields(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  config: BalanceConfig,
+): void {
+  recomputeServiceCoverage(state, config);
+  recomputeUtilities(state, config);
+  recomputeEnvironmentField(state, terrain, config);
+}
+
+function pruneBudgetEmojiEvents(list: BudgetEmojiTriggerEvent[], simNowMs: number): boolean {
+  let removed = false;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const item = list[i];
+    if (!item || item.expiresAtMs <= simNowMs) {
+      list.splice(i, 1);
+      removed = true;
+    }
+  }
+  return removed;
+}
+
+function recordHourlyMaintenance(rt: SessionRuntime, summary: CityMaintenanceBreakdown): void {
+  if (!rt.debitHourlyMaintenance || summary.totalHourlyMaintenance <= 0) return;
+  if (!rt.frameMaintenanceDelta) {
+    rt.frameMaintenanceDelta = {
+      moneyDelta: -summary.totalHourlyMaintenance,
+      expenseReported: summary.totalHourlyMaintenance,
+      breakdown: summary,
+    };
+    return;
+  }
+  rt.frameMaintenanceDelta.moneyDelta -= summary.totalHourlyMaintenance;
+  rt.frameMaintenanceDelta.expenseReported += summary.totalHourlyMaintenance;
+  rt.frameMaintenanceDelta.breakdown = summary;
+}
+
+function toHourlyMaintenanceDelta(
+  accum: MutableMaintenanceAccum | null,
+): HourlyMaintenanceDelta | null {
+  if (!accum || accum.expenseReported <= 0) return null;
+  return {
+    moneyDelta: accum.moneyDelta,
+    expenseReported: accum.expenseReported,
+    breakdown: accum.breakdown,
+  };
 }
 
 function accumulateTaxDelta(
@@ -1269,6 +1623,22 @@ function didStaticListsMutate(tick: SimTickResult, vacatingChanged: boolean): bo
   );
 }
 
+function executeSchedulerTick(
+  rt: SessionRuntime,
+  simNowMs: number,
+  deltaSimSec: number,
+  perfNowMs?: number,
+): SimTickResult {
+  rt.frameTaxDelta = null;
+  rt.frameMaintenanceDelta = null;
+  rt.perfNowOverride = perfNowMs ?? null;
+  try {
+    return rt.scheduler.tick(rt.state, simNowMs, deltaSimSec);
+  } finally {
+    rt.perfNowOverride = null;
+  }
+}
+
 function runStepFrame(
   rt: SessionRuntime,
   simNowMs: number,
@@ -1279,20 +1649,23 @@ function runStepFrame(
   const preTick = snapshotExpiringTargetTiles(rt.state, simNowMs, rt.config);
   const prevSimHourCount = rt.state.simHourCount;
 
-  rt.frameTaxDelta = null;
-  rt.perfNowOverride = perfNowMs ?? null;
-  let tick: SimTickResult;
-  try {
-    tick = rt.scheduler.tick(rt.state, simNowMs, deltaSimSec);
-  } finally {
-    rt.perfNowOverride = null;
-  }
-
+  const tick = executeSchedulerTick(rt, simNowMs, deltaSimSec, perfNowMs);
   const hourlyTaxDelta = toHourlyTaxDelta(rt.frameTaxDelta);
+  const hourlyMaintenanceDelta = toHourlyMaintenanceDelta(rt.frameMaintenanceDelta);
   rt.frameTaxDelta = null;
-  const pruned = pruneFlashList(rt.flashes, simNowMs) || pruneFlashList(rt.starFlashes, simNowMs);
+  rt.frameMaintenanceDelta = null;
+  const pruned =
+    pruneFlashList(rt.flashes, simNowMs) ||
+    pruneFlashList(rt.starFlashes, simNowMs) ||
+    pruneBudgetEmojiEvents(rt.budgetEmojiEvents, simNowMs);
   const buf = createTickSyncBuffers();
-  const { dirtyTiles, newFlashes } = handleTickEvents(rt, tick.events, preTick, simNowMs, buf);
+  const { dirtyTiles, newFlashes, notices } = handleTickEvents(
+    rt,
+    tick.events,
+    preTick,
+    simNowMs,
+    buf,
+  );
   const newStarFlashes: CompletionFlashItem[] = [];
   if (tick.hourlyStepsRun > 0) {
     diffHourlyBuildingMutations(rt, simNowMs, { dirtyTiles, starFlashes: newStarFlashes, buf });
@@ -1301,23 +1674,23 @@ function runStepFrame(
   updatePopulationDeltaIfHourAdvanced(rt, prevSimHourCount);
 
   const dirtyChunks = dirtyTiles.length > 0 ? recordDirtyTiles(rt, dirtyTiles) : [];
-  if (didStaticListsMutate(tick, vacatingTransitioned)) {
-    rt.listVersion += 1;
-  }
+  if (didStaticListsMutate(tick, vacatingTransitioned)) rt.listVersion += 1;
   if (didStepFrameMutate(tick, pruned, deltaSimSec, vacatingTransitioned)) {
     rt.version += 1;
     emitSnapshot(rt, simNowMs);
   }
-
   return {
     tick,
     events: tick.events,
     dirtyChunks,
     completedFlashes: newFlashes,
     starUpgradeFlashes: newStarFlashes,
-    hasActiveFlashes: rt.flashes.length > 0 || rt.starFlashes.length > 0,
+    hasActiveFlashes:
+      rt.flashes.length > 0 || rt.starFlashes.length > 0 || rt.budgetEmojiEvents.length > 0,
     syncChanges: finalizeTickSyncChanges(buf),
     hourlyTaxDelta,
+    hourlyMaintenanceDelta,
+    demolitionNotices: notices,
   };
 }
 
@@ -1329,6 +1702,7 @@ function refreshDerivedFieldsAfterRestore(
   if (state.roads.count === 0 && state.facilities.size === 0 && state.buildings.size === 0) {
     return;
   }
+  recomputeServiceCoverage(state, config);
   recomputeUtilities(state, config);
   recomputeEnvironmentField(state, terrain, config);
   recomputeNearbyMallMask(state, config);
@@ -1391,8 +1765,12 @@ function attachSessionScheduler(rt: SessionRuntime, options: CitySimSessionOptio
       citySeed: rt.citySeed,
       config: rt.config,
       creditHourlyTax: options.creditHourlyTax,
+      debitHourlyMaintenance: rt.debitHourlyMaintenance,
       onHourlyMarketComputed: (summary) => {
         recordHourlyMarketTax(rt, summary);
+      },
+      onHourlyMaintenanceComputed: (summary) => {
+        recordHourlyMaintenance(rt, summary);
       },
     });
   }
@@ -1419,12 +1797,17 @@ function createSessionRuntime(
     config,
     clockOriginMs: options.clockOriginMs ?? null,
     creditHourlyTax: options.creditHourlyTax !== false,
+    debitHourlyMaintenance: options.debitHourlyMaintenance !== false,
     scheduler: null as unknown as SimScheduler,
+    noticeStore: createStore<readonly CityNoticeItem[]>([]),
+    nextNoticeId: 1,
     listeners: new Set(),
     pendingDirtyChunkIndices: new Set(),
     flashes: [],
     starFlashes: [],
+    budgetEmojiEvents: [],
     knownBuildings: new Map(),
+    dataView: { mode: 'none', serviceSubMode: 'police' },
     state,
     version: 1,
     listVersion: 1,
@@ -1435,6 +1818,7 @@ function createSessionRuntime(
     subSecondRemainderMs: 0,
     perfNowOverride: null,
     frameTaxDelta: null,
+    frameMaintenanceDelta: null,
     cachedStatic: null,
     cachedSnapshot: null,
     cachedSnapshotVersion: 0,
@@ -1462,8 +1846,10 @@ function applyLoadedSave(
   rt.scheduler.initializeFromState(rt.state);
   rt.flashes.length = 0;
   rt.starFlashes.length = 0;
+  rt.budgetEmojiEvents.length = 0;
   rt.subSecondRemainderMs = 0;
   rt.frameTaxDelta = null;
+  rt.frameMaintenanceDelta = null;
   rt.lastHourlyPopulation = countCityTotalPopulation(rt.state);
   rt.populationDelta1h = 0;
   rt.zoneVersion += 1;
@@ -1492,19 +1878,63 @@ function triggerStarFlashesForIds(
   }
 }
 
-/**
- * 临时演示预置（待 `#32` 造厂工具上线后移除）：
- * 仅在本地内存演示模式且城市尚无水电厂/道路/建筑时预置一段起手两车道与连路的一级水厂、火电厂。
- */
-export function ensureDemoStarterUtilities(session: CitySimSession): boolean {
-  const dirtyTiles = installDemoStarterUtilities(
-    session.getState(),
-    session.getTerrainView(),
-    session.getConfig(),
-  );
-  if (!dirtyTiles) return false;
-  session.notifyStateMutated(dirtyTiles);
-  return true;
+function applyPublicServiceBudgetChange(
+  rt: SessionRuntime,
+  group: PublicServiceBudgetGroup,
+  tier: PolicyTier,
+  simNowMs?: number,
+): SetPublicServiceBudgetResult {
+  const result = setPublicServiceBudgetSim(rt.state, group, tier);
+  const nowMs = simNowMs ?? rt.lastSimNowMs ?? 0;
+  if (result.changed) {
+    rt.budgetEmojiEvents.push({
+      group,
+      tier,
+      triggeredAtMs: nowMs,
+      expiresAtMs: nowMs + BUDGET_EMOJI_DURATION_MS,
+    });
+    rt.listVersion += 1;
+    rt.version += 1;
+    emitSnapshot(rt, nowMs);
+  }
+  return result;
+}
+
+function createSessionQueryMethods(rt: SessionRuntime) {
+  return {
+    getBudgetByService: (): Readonly<BudgetByService> => ({ ...rt.state.budgetByService }),
+    setPublicServiceBudget: (
+      group: PublicServiceBudgetGroup,
+      tier: PolicyTier,
+      simNowMs?: number,
+    ) => applyPublicServiceBudgetChange(rt, group, tier, simNowMs),
+    getDataViewState: (): ActiveDataViewState => ({ ...rt.dataView }),
+    setDataViewState(mode: DataViewMode, serviceSubMode?: ServiceViewSubMode) {
+      const nextSub = serviceSubMode ?? rt.dataView.serviceSubMode;
+      if (rt.dataView.mode === mode && rt.dataView.serviceSubMode === nextSub) return;
+      rt.dataView = { mode, serviceSubMode: nextSub };
+      rt.version += 1;
+      emitSnapshot(rt, rt.lastSimNowMs ?? 0);
+    },
+    getSatisfactionSummary: () => computeCitySatisfactionBreakdown(rt.state, rt.config),
+    getServiceCoverageSummary: () => ensureServiceCoverageFresh(rt.state, rt.config),
+    getWasteStatus: () => computeWasteStatus(rt.state, rt.config),
+    getDisconnectedFacilityIds: () => getDisconnectedFacilityIds(rt.state, rt.config),
+    getFacilityDetail: (facilityId: number) =>
+      buildFacilityInspectDetail(rt.state, rt.terrain, facilityId, rt.config),
+    hitTestFacilityAtTile(tileIndex: number): SyncFacilityObject | null {
+      if (tileIndex < 0 || tileIndex >= SIM_MAP_SIZE * SIM_MAP_SIZE) return null;
+      const facId = rt.state.facilityGrid[tileIndex] ?? 0;
+      const fac = facId > 0 ? rt.state.facilities.get(facId) : undefined;
+      return fac ? { ...fac } : null;
+    },
+    getNotices: () => rt.noticeStore.get(),
+    dismissNotice(noticeId: number) {
+      const cur = rt.noticeStore.get();
+      const next = cur.filter((item) => item.id !== noticeId);
+      if (next.length !== cur.length) rt.noticeStore.set(next);
+    },
+  };
 }
 
 function createSessionExtraMethods(rt: SessionRuntime) {
@@ -1522,6 +1952,7 @@ function createSessionExtraMethods(rt: SessionRuntime) {
       rt.version += 1;
       emitSnapshot(rt, rt.lastSimNowMs ?? 0);
     },
+    ...createSessionQueryMethods(rt),
     buildSyncSummaryReport: () => buildSyncSummaryReportFromState(rt.state),
     projectBuildingsForSync: (buildings: readonly SyncBuilding[]) =>
       projectBuildingsForSync(rt.state, buildings),
@@ -1537,12 +1968,13 @@ function createSessionExtraMethods(rt: SessionRuntime) {
   };
 }
 
-/** 创建驱动客户端模拟与渲染快照的城市模拟会话（4 ms 帧预算调度 + 整点模拟管道 + CTSV v1/v2/v3 存档）。 */
+/** 创建驱动客户端模拟与渲染快照的城市模拟会话（4 ms 帧预算调度 + 整点模拟管道 + CTSV v1–v4 存档）。 */
 export function createCitySimSession(options: CitySimSessionOptions): CitySimSession {
   const config = options.config ?? BALANCE_CONFIG_V1;
   const rt = createSessionRuntime(options, config);
 
   return {
+    noticeStore: rt.noticeStore,
     getState: () => rt.state,
     getTerrainView: () => rt.terrain,
     getClimate: () => rt.climate,
@@ -1578,6 +2010,11 @@ export function createCitySimSession(options: CitySimSessionOptions): CitySimSes
     notifyStateMutated(dirtyTiles, simNowMs, mutateOptions) {
       if (dirtyTiles) recordDirtyTiles(rt, dirtyTiles);
       if (mutateOptions?.zoneChanged) rt.zoneVersion += 1;
+      if (mutateOptions?.refreshDerived) {
+        ensureServiceCoverageFresh(rt.state, rt.config);
+        ensureUtilitiesFresh(rt.state, rt.config);
+        ensureEnvDynamicFresh(rt.state, rt.terrain, rt.config);
+      }
       syncKnownBuildings(rt);
       rt.listVersion += 1;
       rt.version += 1;

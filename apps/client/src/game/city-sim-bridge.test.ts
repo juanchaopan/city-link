@@ -34,7 +34,6 @@ import {
   collectChunksForTiles,
   COMPLETION_FLASH_DURATION_MS,
   createCitySimSession,
-  ensureDemoStarterUtilities,
   STAR_UPGRADE_FLASH_DURATION_MS,
   toSimTerrainView,
 } from './city-sim-bridge';
@@ -671,40 +670,14 @@ describe('city-sim-bridge 城市模拟桥接层', () => {
     expect(fromV2.getTaxRates().residential).toBe('normal');
   });
 
-  it('ensureDemoStarterUtilities 仅在空城幂等预置起手两车道与连路的一级水厂、火电厂', () => {
+  it('新建空城不再自动预置演示水电厂与起手路，须由玩家自行造厂', () => {
     const terrain = makeFlatTerrain();
     const session = createCitySimSession({ terrain, money: 500_000, level: 1 });
-    expect(ensureDemoStarterUtilities(session)).toBe(true);
-    // 幂等：重复调用不再新增。
-    expect(ensureDemoStarterUtilities(session)).toBe(false);
-
     const snap = session.getRenderSnapshot();
-    expect(snap.roads).toHaveLength(1);
-    expect(snap.facilities).toHaveLength(2);
-    expect(snap.facilities.map((f) => f.subtype).sort()).toEqual([
-      'thermal_power_plant',
-      'water_plant',
-    ]);
-    // 贴路空分区格可直接获得水电掩码。
-    const roadTile = snap.roads[0]?.tiles[0] ?? 0;
-    const rx = roadTile % SIM_MAP_SIZE;
-    const ry = Math.floor(roadTile / SIM_MAP_SIZE);
-    const res = applyZoneBrush(
-      session.getState(),
-      toSimTerrainView(terrain),
-      {
-        zone: 'residential',
-        densityCap: 'low',
-        rect: { x0: rx, y0: ry + 1, x1: rx + 2, y1: ry + 1 },
-      },
-      1_000,
-    );
-    expect(res.ok).toBe(true);
-    recomputeUtilities(session.getState());
-    const diag = session.diagnoseEmptyZoneTile(tileIndexOf(rx, ry + 1, SIM_MAP_SIZE));
-    expect(diag.missingWater).toBe(false);
-    expect(diag.missingPower).toBe(false);
-    expect(diag.missingRoad).toBe(false);
+    expect(snap.roads).toHaveLength(0);
+    expect(snap.facilities).toHaveLength(0);
+    expect(snap.buildings).toHaveLength(0);
+    expect(session.getDisconnectedFacilityIds()).toEqual([]);
   });
 
   it('读档后立即刷新水电、环境与就近商场掩码，且仅推进模拟秒不重建建筑静态列表', () => {

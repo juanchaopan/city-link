@@ -115,6 +115,26 @@ function indexRoadIntoChunks(
   }
 }
 
+function isRoadLayerFacility(fac: ReadonlyFacilityRenderItem): boolean {
+  return (
+    fac.kind === 'transport_facility' && (fac.subtype === 'ramp' || fac.subtype === 'interchange')
+  );
+}
+
+function indexRoadFacilitiesIntoChunks(
+  facilities: readonly ReadonlyFacilityRenderItem[],
+  byChunk: Map<number, ChunkRoadBucket>,
+): void {
+  for (const fac of facilities) {
+    if (!isRoadLayerFacility(fac)) continue;
+    const cx = Math.floor((fac.anchorX + Math.floor(fac.width / 2)) / CHUNK_TILES);
+    const cy = Math.floor((fac.anchorY + Math.floor(fac.depth / 2)) / CHUNK_TILES);
+    if (cx >= 0 && cx < CHUNKS_PER_AXIS && cy >= 0 && cy < CHUNKS_PER_AXIS) {
+      getOrCreateBucket(byChunk, cy * CHUNKS_PER_AXIS + cx).facilities.push(fac);
+    }
+  }
+}
+
 function indexSnapshotByChunk(snapshot: ReadonlyRoadRenderSnapshot | null): IndexedSnapshotBuckets {
   const byChunk = new Map<number, ChunkRoadBucket>();
   const groundNormalSet = new Set<number>();
@@ -131,13 +151,7 @@ function indexSnapshotByChunk(snapshot: ReadonlyRoadRenderSnapshot | null): Inde
     const cIdx = chunkIndexOfTile(inter.tileIndex);
     getOrCreateBucket(byChunk, cIdx).intersections.push(inter);
   }
-  for (const fac of snapshot.facilities) {
-    const cx = Math.floor((fac.anchorX + Math.floor(fac.width / 2)) / CHUNK_TILES);
-    const cy = Math.floor((fac.anchorY + Math.floor(fac.depth / 2)) / CHUNK_TILES);
-    if (cx >= 0 && cx < CHUNKS_PER_AXIS && cy >= 0 && cy < CHUNKS_PER_AXIS) {
-      getOrCreateBucket(byChunk, cy * CHUNKS_PER_AXIS + cx).facilities.push(fac);
-    }
-  }
+  indexRoadFacilitiesIntoChunks(snapshot.facilities, byChunk);
   return { byChunk, groundNormalSet, groundHighwaySet, abuttingLinksByRoadId };
 }
 

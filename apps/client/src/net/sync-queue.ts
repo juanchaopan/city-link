@@ -1,5 +1,6 @@
 import {
   type BaselineRebuild,
+  type BudgetByService,
   type CitySyncResult,
   type ImmediateOp,
   MAX_SYNC_REQUEST_BYTES,
@@ -74,6 +75,7 @@ export interface SyncBatchDraft {
   creditsApplied: number;
   changes: SyncChanges;
   summaryReport: SyncSummaryReport;
+  budgetByService?: BudgetByService;
   saveHeader?: SaveHeader;
   baselineRebuild?: BaselineRebuild;
   immediateOps?: ImmediateOp[];
@@ -95,6 +97,7 @@ export interface QueuedSyncBatch {
   readonly creditsApplied: number;
   readonly changes: SyncChanges;
   readonly summaryReport: SyncSummaryReport;
+  readonly budgetByService?: BudgetByService;
   readonly saveHeader?: SaveHeader;
   readonly baselineRebuild?: BaselineRebuild;
   readonly immediateOps?: ImmediateOp[];
@@ -137,6 +140,8 @@ export interface SyncQueue {
   attachTaxToHeadBatch(tax: {
     readonly moneyDelta: number;
     readonly taxReportedByClass: TaxByClass;
+    readonly expenseReported?: number;
+    readonly budgetByService?: BudgetByService;
   }): boolean;
   flush(): Promise<void>;
   resetBackoffAndFlush(): Promise<void>;
@@ -269,6 +274,7 @@ function buildTailBatch(
     creditsApplied: draft.creditsApplied,
     changes: effectiveChanges,
     summaryReport: draft.summaryReport,
+    ...(draft.budgetByService ? { budgetByService: { ...draft.budgetByService } } : {}),
     ...(draft.saveHeader ? { saveHeader: draft.saveHeader } : {}),
     ...(baselineRebuild ? { baselineRebuild } : {}),
     ...(draft.immediateOps ? { immediateOps: draft.immediateOps } : {}),
@@ -733,6 +739,7 @@ function buildSyncInput(
       : Math.max(batch.creditsApplied, ctx.creditsApplied),
     changes: batch.changes,
     summaryReport: batch.summaryReport,
+    ...(batch.budgetByService ? { budgetByService: batch.budgetByService } : {}),
     ...(batch.saveHeader ? { saveHeader: batch.saveHeader } : {}),
     ...(batch.baselineRebuild ? { baselineRebuild: batch.baselineRebuild } : {}),
     ...(batch.immediateOps ? { immediateOps: batch.immediateOps } : {}),
@@ -842,7 +849,12 @@ function isBatchSafeForTaxAttach(rt: SyncQueueRuntime, batch: QueuedSyncBatch): 
 
 function attachTaxToHeadBatchInRuntime(
   rt: SyncQueueRuntime,
-  tax: { readonly moneyDelta: number; readonly taxReportedByClass: TaxByClass },
+  tax: {
+    readonly moneyDelta: number;
+    readonly taxReportedByClass: TaxByClass;
+    readonly expenseReported?: number;
+    readonly budgetByService?: BudgetByService;
+  },
 ): boolean {
   if (rt.disposed || rt.queue.length === 0) return false;
   const idx = rt.queue.findIndex((batch) => isBatchSafeForTaxAttach(rt, batch));
@@ -852,12 +864,14 @@ function attachTaxToHeadBatchInRuntime(
   const updated: QueuedSyncBatch = {
     ...target,
     moneyDelta: target.moneyDelta + tax.moneyDelta,
+    expenseReported: target.expenseReported + (tax.expenseReported ?? 0),
     taxReportedByClass: {
       residential: target.taxReportedByClass.residential + tax.taxReportedByClass.residential,
       commercial: target.taxReportedByClass.commercial + tax.taxReportedByClass.commercial,
       industrial: target.taxReportedByClass.industrial + tax.taxReportedByClass.industrial,
       agricultural: target.taxReportedByClass.agricultural + tax.taxReportedByClass.agricultural,
     },
+    ...(tax.budgetByService ? { budgetByService: { ...tax.budgetByService } } : {}),
   };
   rt.queue = rt.queue.slice();
   rt.queue[idx] = updated;

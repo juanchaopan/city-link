@@ -1,6 +1,8 @@
 import type {
+  BudgetByService,
   ConstructionKind,
   DensityTier,
+  PolicyTier,
   RoadGrade,
   SyncConstruction,
   SyncFacilityObject,
@@ -11,18 +13,27 @@ import {
   applyZoneBrush,
   applyZoneOrBuildingDemolish,
   cancelConstruction,
+  cancelFacilityConstruction,
   type CancelConstructionResult,
   type CitySaveData,
   type CitySimState,
   type ClearForestPreview,
   commitClearForest,
   commitDemolish,
+  commitFacilityBrush,
+  commitFacilityDemolish,
+  commitPlaceFacility,
   commitRoadPlan,
   type CommitActionSuccess,
   type DemolishPreview,
   type DemolishSelectionInput,
   type EmptyZoneTileDiagnosis,
+  type FacilityBrushPreview,
+  type FacilityDemolishPreview,
+  type FacilitySyncDelta,
+  type FacilityUndoRecord,
   findConstructionByObjectId,
+  getFacilitySpec,
   getIntersectionAtTile,
   getRoadSegment,
   getRoadUnlockLevel,
@@ -34,14 +45,20 @@ import {
   isRoadGradeUnlocked,
   markSeenNewTag,
   mulDivFloor,
+  type PlaceFacilityPreview,
   previewClearForest,
   previewDemolish,
+  previewFacilityBrush,
+  previewFacilityDemolish,
+  previewPlaceFacility,
   previewRoadPlan,
   previewZoneBrush,
   previewZoneOrBuildingDemolish,
+  type PublicServiceBudgetGroup,
   rebuildRoadGridAndGraph,
   type RoadPlanPreview,
   type RoadSegmentView,
+  type SetPublicServiceBudgetResult,
   SIM_MAP_SIZE,
   snapToEightDirections,
   tileIndexOf,
@@ -50,6 +67,7 @@ import {
   tileYOf,
   toggleIntersectionKind,
   type ToggleIntersectionResult,
+  undoFacilityAction,
   undoLastAction,
   type UndoRecord,
   type UndoSuccess,
@@ -64,14 +82,31 @@ import {
 } from '@city-link/sim';
 import {
   type ActiveBuildTool,
+  type ActiveDataViewState,
   buildCatalogSnapshot,
   type BuildCatalogItem,
   type BuildCategoryId,
   type BuildCategoryMeta,
+  getAutoViewForBuildTool,
   getBuildToolDisplayName,
+  isFacilityBrushTool,
+  isFacilityPlaceTool,
   isZoneBuildTool,
+  resolveFacilityPlaceToolSpec,
   toolToBrushZoneType,
+  toolToFacilityBrushKind,
+  toolToNewTag,
 } from './build-catalog';
+import {
+  collectFacilityBrushDirtyTiles,
+  collectFacilityPlaceDirtyTiles,
+  collectFacilityUndoDirtyTiles,
+  collectValidFacilityTerrainTiles,
+  facilitySyncDeltaToBatchInput,
+  mapFacilityFailureToActionFailure,
+  type TileViewportBounds,
+  wrapFacilityDemolishAsDemolishPreview,
+} from './build-facility-helpers';
 import {
   type AnySimSyncDelta,
   anySimSyncDeltaToBatchInput,
@@ -85,23 +120,39 @@ import {
 import {
   type CitySimSession,
   collectTilesForRect,
+  type FacilityInspectDetail,
   type ReadonlyBuildingRenderItem,
+  resolveFacilityDisplayName,
 } from './city-sim-bridge';
 
 export type {
   ActiveBuildTool,
+  ActiveDataViewState,
   BuildCatalogItem,
   BuildCategoryId,
   BuildCategoryMeta,
+  DataViewMode,
+  FacilityBrushBuildTool,
+  FacilityPlaceBuildTool,
+  PublicServiceBuildTool,
+  RewardBuildTool,
   RewardCardStatus,
+  ServiceViewSubMode,
+  UtilityPlantBuildTool,
   ZoneBuildTool,
 } from './build-catalog';
 export {
   BUILD_CATEGORIES,
+  getAutoViewForBuildTool,
   getBuildToolDisplayName,
+  isFacilityBrushTool,
+  isFacilityPlaceTool,
   isZoneBuildTool,
+  resolveFacilityPlaceToolSpec,
   toolToBrushZoneType,
+  toolToFacilityBrushKind,
 } from './build-catalog';
+export type { TileViewportBounds } from './build-facility-helpers';
 export type { AnySimSyncDelta, BuildSyncBatchInput } from './build-zone-helpers';
 
 /** 建造交互顶层状态：空闲地图 / D1 建造托盘 / 建造画线刷子模式 / D9 拆除模式。 */
@@ -118,7 +169,11 @@ export interface RoadPreviewHandle {
 
 /** 底部 10 秒撤销按钮动作类别。 */
 export type ActiveUndoActionKind =
-  UndoRecord['actionKind'] | 'zone' | 'zone_demolish' | 'mixed_demolish';
+  | UndoRecord['actionKind']
+  | 'zone'
+  | 'zone_demolish'
+  | 'mixed_demolish'
+  | FacilityUndoRecord['actionKind'];
 
 /** 底部 10 秒撤销按钮状态视图（D7）。 */
 export interface ActiveUndoInfo {
@@ -165,9 +220,39 @@ export type BuildConfirmResult =
       readonly zoneTiles: readonly number[];
       readonly syncDelta: ZoneSyncDelta;
     }
+  | {
+      readonly ok: true;
+      readonly batchId: number;
+      readonly kind: 'facility_place';
+      readonly createdConstructionIds: readonly number[];
+      readonly createdRoadIds: readonly number[];
+      readonly createdFacilityIds: readonly number[];
+      readonly preview: PlaceFacilityPreview;
+      readonly syncDelta: FacilitySyncDelta;
+    }
+  | {
+      readonly ok: true;
+      readonly batchId: number;
+      readonly kind: 'facility_brush';
+      readonly createdConstructionIds: readonly number[];
+      readonly createdRoadIds: readonly number[];
+      readonly createdFacilityIds: readonly number[];
+      readonly preview: FacilityBrushPreview;
+      readonly syncDelta: FacilitySyncDelta;
+    }
+  | {
+      readonly ok: true;
+      readonly batchId: number;
+      readonly kind: 'facility_demolish';
+      readonly createdConstructionIds: readonly number[];
+      readonly createdRoadIds: readonly number[];
+      readonly createdFacilityIds: readonly number[];
+      readonly facilityId: number;
+      readonly syncDelta: FacilitySyncDelta;
+    }
   | ActionFailure;
 
-/** 10 秒撤销执行结果（兼容道路/清森林/常规拆除与划区/分区拆楼）。 */
+/** 10 秒撤销执行结果（兼容道路/清森林/常规拆除、划区/分区拆楼与设施建造/刷子/拆除）。 */
 export type BuildUndoResult =
   | UndoSuccess
   | {
@@ -175,6 +260,12 @@ export type BuildUndoResult =
       readonly kind: 'zone' | 'zone_demolish' | 'mixed_demolish';
       readonly refunded: number;
       readonly syncDelta: ZoneSyncDelta;
+    }
+  | {
+      readonly ok: true;
+      readonly kind: 'facility';
+      readonly refunded: number;
+      readonly syncDelta: FacilitySyncDelta;
     }
   | ActionFailure;
 
@@ -204,6 +295,7 @@ export type MapInspectResult =
       readonly x: number;
       readonly y: number;
       readonly facility: SyncFacilityObject;
+      readonly detail?: FacilityInspectDetail | null;
     }
   | {
       readonly kind: 'building';
@@ -254,6 +346,11 @@ export interface BuildSyncSink {
     readonly moneyDelta: number;
     readonly taxByClass: TaxByClass;
   }): void;
+  recordLocalMaintenanceAccrual?(delta: {
+    readonly moneyDelta: number;
+    readonly expenseReported: number;
+  }): void;
+  recordBudgetByServiceChange?(budget: BudgetByService): void;
   readonly saveManager?: {
     markDirty(): void;
     loadLocal?: () => { readonly data: CitySaveData } | null;
@@ -276,6 +373,13 @@ export interface ReadonlyBuildStateSnapshot {
   readonly roadPreview: RoadPlanPreview | null;
   readonly zoneBrushRect: TileRectInput | null;
   readonly zonePreview: ZoneBrushPreview | null;
+  readonly facilityPlaceAnchor: GridPoint | null;
+  readonly facilityPlacePreview: PlaceFacilityPreview | null;
+  readonly facilityBrushRect: TileRectInput | null;
+  readonly facilityBrushPreview: FacilityBrushPreview | null;
+  readonly facilityDemolishPreview: FacilityDemolishPreview | null;
+  readonly facilityValidHighlightTiles: readonly number[];
+  readonly activeDataView: ActiveDataViewState;
   readonly clearForestRect: TileRectInput | null;
   readonly clearForestPreview: ClearForestPreview | null;
   readonly demolishRect: TileRectInput | null;
@@ -324,6 +428,13 @@ export interface BuildController {
   setHighwayElevated(elevated: boolean): RoadPlanPreview | null;
   setInterchangeTemplate(template: InterchangeTemplateKind): RoadPlanPreview | null;
   togglePreviewIntersectionKind(tileIndex: number): IntersectionKind | null;
+  setFacilityPlacementAnchor(tileX: number, tileY: number): PlaceFacilityPreview | null;
+  setFacilityHighlightViewport(bounds: TileViewportBounds | null): readonly number[];
+  setPublicServiceBudget(
+    group: PublicServiceBudgetGroup,
+    tier: PolicyTier,
+    nowMs?: number,
+  ): SetPublicServiceBudgetResult;
   confirmPreview(nowMs: number): BuildConfirmResult;
   tapDemolishTile(tileX: number, tileY: number): DemolishPreview;
   selectDemolishRect(rect: TileRectInput): DemolishPreview;
@@ -343,6 +454,7 @@ type StoredUndoEntry =
   | { readonly kind: 'road'; readonly record: UndoRecord }
   | { readonly kind: 'zone'; readonly handle: ZoneUndoHandle }
   | { readonly kind: 'zone_demolish'; readonly handle: ZoneDemolishUndoHandle }
+  | { readonly kind: 'facility'; readonly record: FacilityUndoRecord }
   | {
       readonly kind: 'mixed_demolish';
       readonly roadRecord: UndoRecord;
@@ -359,6 +471,7 @@ interface BuildRuntime {
   mode: BuildInteractionMode;
   selectedCategory: BuildCategoryId;
   activeTool: ActiveBuildTool | null;
+  savedDataViewBeforeBuild: ActiveDataViewState | null;
   highwayElevated: boolean;
   interchangeTemplate: InterchangeTemplateKind;
   zoneDensityCap: DensityTier;
@@ -368,6 +481,14 @@ interface BuildRuntime {
   roadPreview: RoadPlanPreview | null;
   zoneBrushRect: TileRectInput | null;
   zonePreview: ZoneBrushPreview | null;
+  facilityPlaceAnchor: GridPoint | null;
+  facilityPlacePreview: PlaceFacilityPreview | null;
+  facilityBrushRect: TileRectInput | null;
+  facilityBrushPreview: FacilityBrushPreview | null;
+  facilityDemolishPreview: FacilityDemolishPreview | null;
+  facilityHighlightViewport: TileViewportBounds | null;
+  cachedHighlightTiles: readonly number[];
+  cachedHighlightKey: string;
   clearForestRect: TileRectInput | null;
   clearForestPreview: ClearForestPreview | null;
   demolishDragMode: 'path' | 'box';
@@ -440,6 +561,11 @@ function clearDraftState(rt: BuildRuntime): void {
   rt.roadPreview = null;
   rt.zoneBrushRect = null;
   rt.zonePreview = null;
+  rt.facilityPlaceAnchor = null;
+  rt.facilityPlacePreview = null;
+  rt.facilityBrushRect = null;
+  rt.facilityBrushPreview = null;
+  rt.facilityDemolishPreview = null;
   rt.clearForestRect = null;
   rt.clearForestPreview = null;
   rt.demolishDragTiles = [];
@@ -499,6 +625,16 @@ function readUndoTiming(entry: StoredUndoEntry): {
       paid: 0,
     };
   }
+  if (entry.kind === 'facility') {
+    const r = entry.record;
+    return {
+      batchId: r.batchId,
+      actionKind: r.actionKind,
+      startedAt: r.startedAt,
+      undoUntil: r.undoUntil,
+      paid: r.paid,
+    };
+  }
   return {
     batchId: entry.roadRecord.batchId,
     actionKind: 'mixed_demolish',
@@ -549,6 +685,37 @@ function getCachedCatalog(
   return catalog;
 }
 
+function resolveFacilityHighlightTiles(rt: BuildRuntime): readonly number[] {
+  const toolSpec = resolveFacilityPlaceToolSpec(rt.activeTool);
+  const bounds = rt.facilityHighlightViewport;
+  if (!toolSpec || !bounds) return [];
+  const spec = getFacilitySpec(
+    toolSpec.kind,
+    toolSpec.subtype,
+    toolSpec.level,
+    rt.session.getConfig(),
+  );
+  if (!spec) return [];
+  const key = [
+    rt.activeTool,
+    rt.session.getVersion(),
+    bounds.minX,
+    bounds.maxX,
+    bounds.minY,
+    bounds.maxY,
+  ].join(':');
+  if (rt.cachedHighlightKey === key) return rt.cachedHighlightTiles;
+  rt.cachedHighlightKey = key;
+  rt.cachedHighlightTiles = collectValidFacilityTerrainTiles(
+    rt.session.getState(),
+    rt.session.getTerrainView(),
+    spec,
+    bounds,
+    rt.session.getConfig(),
+  );
+  return rt.cachedHighlightTiles;
+}
+
 function buildStateSnapshot(rt: BuildRuntime, nowMs: number): ReadonlyBuildStateSnapshot {
   const catalog = getCachedCatalog(rt, nowMs);
   return {
@@ -568,6 +735,13 @@ function buildStateSnapshot(rt: BuildRuntime, nowMs: number): ReadonlyBuildState
     roadPreview: rt.roadPreview,
     zoneBrushRect: rt.zoneBrushRect ? { ...rt.zoneBrushRect } : null,
     zonePreview: rt.zonePreview,
+    facilityPlaceAnchor: rt.facilityPlaceAnchor ? { ...rt.facilityPlaceAnchor } : null,
+    facilityPlacePreview: rt.facilityPlacePreview,
+    facilityBrushRect: rt.facilityBrushRect ? { ...rt.facilityBrushRect } : null,
+    facilityBrushPreview: rt.facilityBrushPreview,
+    facilityDemolishPreview: rt.facilityDemolishPreview,
+    facilityValidHighlightTiles: resolveFacilityHighlightTiles(rt),
+    activeDataView: rt.session.getDataViewState(),
     clearForestRect: rt.clearForestRect ? { ...rt.clearForestRect } : null,
     clearForestPreview: rt.clearForestPreview,
     demolishRect: rt.demolishRect ? { ...rt.demolishRect } : null,
@@ -646,6 +820,47 @@ function recomputeClearForestPreview(rt: BuildRuntime): ClearForestPreview | nul
   return preview;
 }
 
+function recomputeFacilityPlacePreview(rt: BuildRuntime): PlaceFacilityPreview | null {
+  const toolSpec = resolveFacilityPlaceToolSpec(rt.activeTool);
+  if (!toolSpec || !rt.facilityPlaceAnchor) {
+    rt.facilityPlacePreview = null;
+    return null;
+  }
+  const preview = previewPlaceFacility(
+    rt.session.getState(),
+    rt.session.getTerrainView(),
+    {
+      kind: toolSpec.kind,
+      subtype: toolSpec.subtype,
+      level: toolSpec.level,
+      anchorX: rt.facilityPlaceAnchor.x,
+      anchorY: rt.facilityPlaceAnchor.y,
+      cityClimate: rt.session.getClimate(),
+    },
+    rt.session.getConfig(),
+  );
+  rt.facilityPlacePreview = preview;
+  return preview;
+}
+
+function recomputeFacilityBrushPreview(rt: BuildRuntime): FacilityBrushPreview | null {
+  if (!isFacilityBrushTool(rt.activeTool) || !rt.facilityBrushRect) {
+    rt.facilityBrushPreview = null;
+    return null;
+  }
+  const preview = previewFacilityBrush(
+    rt.session.getState(),
+    rt.session.getTerrainView(),
+    {
+      kind: toolToFacilityBrushKind(rt.activeTool),
+      rect: rt.facilityBrushRect,
+    },
+    rt.session.getConfig(),
+  );
+  rt.facilityBrushPreview = preview;
+  return preview;
+}
+
 function pushLineTiles(out: number[], x0: number, y0: number, x1: number, y1: number): void {
   const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0));
   if (steps === 0) {
@@ -674,11 +889,24 @@ function refreshDemolishSelectionPreviews(
   const config = rt.session.getConfig();
   const basePreview = previewDemolish(state, selection, config);
   const zonePreview = previewZoneOrBuildingDemolish(state, zoneInput, config);
-  const hasRoadsOrFacs =
-    basePreview.roadSegmentIds.length > 0 || basePreview.facilityIds.length > 0;
+  const hasRoads = basePreview.roadSegmentIds.length > 0;
+  const hasFacs = basePreview.facilityIds.length > 0;
 
+  rt.facilityDemolishPreview = null;
   rt.zoneDemolishPreview = zonePreview.valid ? zonePreview : null;
-  if (!hasRoadsOrFacs && zonePreview.valid) {
+
+  if (!hasRoads && basePreview.facilityIds.length === 1 && !zonePreview.valid) {
+    const facId = basePreview.facilityIds[0];
+    if (facId !== undefined) {
+      const facPrev = previewFacilityDemolish(state, facId, config);
+      if (facPrev.valid) {
+        rt.facilityDemolishPreview = facPrev;
+        rt.demolishPreview = wrapFacilityDemolishAsDemolishPreview(facPrev);
+        return rt.demolishPreview;
+      }
+    }
+  }
+  if (!hasRoads && !hasFacs && zonePreview.valid) {
     rt.demolishPreview = wrapZoneDemolishAsDemolishPreview(zonePreview);
   } else {
     rt.demolishPreview = basePreview;
@@ -713,6 +941,20 @@ function beginToolStroke(rt: BuildRuntime, tileX: number, tileY: number): void {
     rt.isDrawingStroke = true;
     rt.zoneBrushRect = { x0: x, y0: y, x1: x, y1: y };
     recomputeZonePreview(rt);
+    notifyBuildChange(rt);
+    return;
+  }
+  if (isFacilityPlaceTool(rt.activeTool)) {
+    rt.isDrawingStroke = true;
+    rt.facilityPlaceAnchor = { x, y };
+    recomputeFacilityPlacePreview(rt);
+    notifyBuildChange(rt);
+    return;
+  }
+  if (isFacilityBrushTool(rt.activeTool)) {
+    rt.isDrawingStroke = true;
+    rt.facilityBrushRect = { x0: x, y0: y, x1: x, y1: y };
+    recomputeFacilityBrushPreview(rt);
     notifyBuildChange(rt);
     return;
   }
@@ -790,6 +1032,21 @@ function updateClearForestStroke(rt: BuildRuntime, x: number, y: number): void {
   notifyBuildChange(rt);
 }
 
+function updateFacilityPlaceStroke(rt: BuildRuntime, x: number, y: number): void {
+  if (rt.facilityPlaceAnchor?.x === x && rt.facilityPlaceAnchor.y === y) return;
+  rt.facilityPlaceAnchor = { x, y };
+  recomputeFacilityPlacePreview(rt);
+  notifyBuildChange(rt);
+}
+
+function updateFacilityBrushStroke(rt: BuildRuntime, x: number, y: number): void {
+  if (!rt.facilityBrushRect) return;
+  if (rt.facilityBrushRect.x1 === x && rt.facilityBrushRect.y1 === y) return;
+  rt.facilityBrushRect = { x0: rt.facilityBrushRect.x0, y0: rt.facilityBrushRect.y0, x1: x, y1: y };
+  recomputeFacilityBrushPreview(rt);
+  notifyBuildChange(rt);
+}
+
 function updateToolStroke(rt: BuildRuntime, tileX: number, tileY: number): void {
   if (!rt.isDrawingStroke) return;
   const x = clampCoord(tileX);
@@ -798,6 +1055,10 @@ function updateToolStroke(rt: BuildRuntime, tileX: number, tileY: number): void 
     updateRoadStroke(rt, x, y);
   } else if (isZoneBuildTool(rt.activeTool)) {
     updateZoneBrushStroke(rt, x, y);
+  } else if (isFacilityPlaceTool(rt.activeTool)) {
+    updateFacilityPlaceStroke(rt, x, y);
+  } else if (isFacilityBrushTool(rt.activeTool)) {
+    updateFacilityBrushStroke(rt, x, y);
   } else if (rt.activeTool === 'clear_forest') {
     updateClearForestStroke(rt, x, y);
   } else if (rt.activeTool === 'demolish') {
@@ -949,7 +1210,7 @@ function finalizeMutation(
   rt: BuildRuntime,
   dirtyTiles: Iterable<number>,
   nowMs: number,
-  options?: { readonly zoneChanged?: boolean },
+  options?: { readonly zoneChanged?: boolean; readonly refreshDerived?: boolean },
 ): void {
   const state = rt.session.getState();
   if (state.roadGraphDirty) {
@@ -1048,6 +1309,85 @@ function executeConfirmClearForest(rt: BuildRuntime, nowMs: number): BuildConfir
   return result;
 }
 
+function executeConfirmPlaceFacility(rt: BuildRuntime, nowMs: number): BuildConfirmResult {
+  const toolSpec = resolveFacilityPlaceToolSpec(rt.activeTool);
+  if (!toolSpec || !rt.facilityPlaceAnchor) {
+    return { ok: false, errorCode: 'INVALID_PLAN' };
+  }
+  const state = rt.session.getState();
+  const result = commitPlaceFacility(
+    state,
+    rt.session.getTerrainView(),
+    {
+      kind: toolSpec.kind,
+      subtype: toolSpec.subtype,
+      level: toolSpec.level,
+      anchorX: rt.facilityPlaceAnchor.x,
+      anchorY: rt.facilityPlaceAnchor.y,
+      cityClimate: rt.session.getClimate(),
+    },
+    nowMs,
+    rt.session.getConfig(),
+  );
+  if (!result.ok) {
+    recomputeFacilityPlacePreview(rt);
+    notifyBuildChange(rt, nowMs);
+    return mapFacilityFailureToActionFailure(result);
+  }
+  const dirtyTiles = collectFacilityPlaceDirtyTiles(state, result.preview);
+  rt.activeUndo = { kind: 'facility', record: result.undoRecord };
+  clearDraftState(rt);
+  finalizeMutation(rt, dirtyTiles, nowMs, { refreshDerived: true });
+  dispatchSyncBatch(rt, facilitySyncDeltaToBatchInput(result.syncDelta));
+  return {
+    ok: true,
+    batchId: result.undoRecord.batchId,
+    kind: 'facility_place',
+    createdConstructionIds: [result.constructionId],
+    createdRoadIds: [],
+    createdFacilityIds: [result.facilityId],
+    preview: result.preview,
+    syncDelta: result.syncDelta,
+  };
+}
+
+function executeConfirmFacilityBrush(rt: BuildRuntime, nowMs: number): BuildConfirmResult {
+  if (!isFacilityBrushTool(rt.activeTool) || !rt.facilityBrushRect) {
+    return { ok: false, errorCode: 'INVALID_PLAN' };
+  }
+  const state = rt.session.getState();
+  const result = commitFacilityBrush(
+    state,
+    rt.session.getTerrainView(),
+    {
+      kind: toolToFacilityBrushKind(rt.activeTool),
+      rect: rt.facilityBrushRect,
+    },
+    nowMs,
+    rt.session.getConfig(),
+  );
+  if (!result.ok) {
+    recomputeFacilityBrushPreview(rt);
+    notifyBuildChange(rt, nowMs);
+    return mapFacilityFailureToActionFailure(result);
+  }
+  const dirtyTiles = collectFacilityBrushDirtyTiles(state, result.preview);
+  rt.activeUndo = { kind: 'facility', record: result.undoRecord };
+  clearDraftState(rt);
+  finalizeMutation(rt, dirtyTiles, nowMs, { refreshDerived: true });
+  dispatchSyncBatch(rt, facilitySyncDeltaToBatchInput(result.syncDelta));
+  return {
+    ok: true,
+    batchId: result.undoRecord.batchId,
+    kind: 'facility_brush',
+    createdConstructionIds: result.constructionIds,
+    createdRoadIds: [],
+    createdFacilityIds: result.facilityIds,
+    preview: result.preview,
+    syncDelta: result.syncDelta,
+  };
+}
+
 function buildZoneDemolishInputFromDraft(rt: BuildRuntime): ZoneOrBuildingDemolishInput | null {
   if (rt.demolishRect) return { rect: rt.demolishRect };
   const firstTile = rt.demolishDragTiles[0];
@@ -1142,17 +1482,54 @@ function hasRoadOrFacilityTarget(preview: DemolishPreview | null): boolean {
   return preview.roadSegmentIds.length > 0 || preview.facilityIds.length > 0;
 }
 
-function executeConfirmDemolish(rt: BuildRuntime, nowMs: number): BuildConfirmResult {
+function executeSingleFacilityDemolish(
+  rt: BuildRuntime,
+  facPreview: FacilityDemolishPreview,
+  nowMs: number,
+): BuildConfirmResult {
+  const fac = facPreview.facility;
+  if (!facPreview.valid || !fac) return { ok: false, errorCode: 'INVALID_PLAN' };
+  const state = rt.session.getState();
+  const dirtyTiles = collectTilesForRect(fac);
+  const result = commitFacilityDemolish(state, fac.id, nowMs, rt.session.getConfig());
+  if (!result.ok) return mapFacilityFailureToActionFailure(result);
+  rt.activeUndo = { kind: 'facility', record: result.undoRecord };
+  clearDraftState(rt);
+  finalizeMutation(rt, dirtyTiles, nowMs, { refreshDerived: true });
+  dispatchSyncBatch(rt, facilitySyncDeltaToBatchInput(result.syncDelta));
+  return {
+    ok: true,
+    batchId: result.undoRecord.batchId,
+    kind: 'facility_demolish',
+    createdConstructionIds: [result.constructionId],
+    createdRoadIds: [],
+    createdFacilityIds: [],
+    facilityId: result.facilityId,
+    syncDelta: result.syncDelta,
+  };
+}
+
+function executeNonFacilityDemolish(rt: BuildRuntime, nowMs: number): BuildConfirmResult {
   const preview = rt.demolishPreview;
   const zonePreview = rt.zoneDemolishPreview;
-  if (!hasRoadOrFacilityTarget(preview) && zonePreview?.valid) {
-    return executePureZoneDemolish(rt, zonePreview, nowMs);
+  if (!hasRoadOrFacilityTarget(preview)) {
+    return zonePreview?.valid
+      ? executePureZoneDemolish(rt, zonePreview, nowMs)
+      : { ok: false, errorCode: 'INVALID_PLAN' };
   }
   if (!preview?.valid) return { ok: false, errorCode: 'INVALID_PLAN' };
   if (zonePreview?.valid && zonePreview.zoneTiles.length > 0) {
     return executeMixedDemolish(rt, preview, zonePreview, nowMs);
   }
   return executeStandardDemolish(rt, preview, nowMs);
+}
+
+function executeConfirmDemolish(rt: BuildRuntime, nowMs: number): BuildConfirmResult {
+  const facPreview = rt.facilityDemolishPreview;
+  if (facPreview?.valid && facPreview.facility) {
+    return executeSingleFacilityDemolish(rt, facPreview, nowMs);
+  }
+  return executeNonFacilityDemolish(rt, nowMs);
 }
 
 function executeUndoRoadEntry(
@@ -1269,6 +1646,30 @@ function executeUndoMixedEntry(
   return { ok: true, kind: 'mixed_demolish', refunded: 0, syncDelta: zoneRes.syncDelta };
 }
 
+function executeUndoFacilityEntry(
+  rt: BuildRuntime,
+  record: FacilityUndoRecord,
+  nowMs: number,
+): BuildUndoResult {
+  const state = rt.session.getState();
+  const dirtyTiles = collectFacilityUndoDirtyTiles(state, record);
+  const result = undoFacilityAction(state, record, nowMs);
+  if (!result.ok) {
+    if (result.errorCode === 'UNDO_EXPIRED') {
+      rt.activeUndo = null;
+      notifyBuildChange(rt, nowMs);
+    }
+    return mapFacilityFailureToActionFailure(result);
+  }
+  rt.activeUndo = null;
+  finalizeMutation(rt, dirtyTiles, nowMs, { refreshDerived: true });
+  dispatchSyncBatch(
+    rt,
+    facilitySyncDeltaToBatchInput(result.syncDelta, { flushImmediately: true }),
+  );
+  return { ok: true, kind: 'facility', refunded: result.refunded, syncDelta: result.syncDelta };
+}
+
 function executeUndoLast(rt: BuildRuntime, nowMs: number): BuildUndoResult {
   const entry = rt.activeUndo;
   if (!entry) return { ok: false, errorCode: 'UNDO_NOT_APPLICABLE' };
@@ -1277,7 +1678,78 @@ function executeUndoLast(rt: BuildRuntime, nowMs: number): BuildUndoResult {
   if (entry.kind === 'zone_demolish') {
     return executeUndoZoneDemolishEntry(rt, entry.handle, nowMs);
   }
+  if (entry.kind === 'facility') {
+    return executeUndoFacilityEntry(rt, entry.record, nowMs);
+  }
   return executeUndoMixedEntry(rt, entry, nowMs);
+}
+
+function isFacilityActionConstruction(state: CitySimState, constructionId: number): boolean {
+  const c = state.constructions.get(constructionId);
+  if (!c) return false;
+  if (
+    state.pendingFacilityUpgrades.has(constructionId) ||
+    state.facilityConstructionForestMeta.has(constructionId)
+  ) {
+    return true;
+  }
+  const fac = state.facilities.get(c.objectId);
+  return Boolean(
+    fac &&
+    !(
+      fac.kind === 'transport_facility' &&
+      (fac.subtype === 'ramp' || fac.subtype === 'interchange')
+    ),
+  );
+}
+
+function executeCancelFacilityConstruction(
+  rt: BuildRuntime,
+  constructionId: number,
+  nowMs: number,
+  dirtyTiles: number[],
+): CancelConstructionResult {
+  const result = cancelFacilityConstruction(
+    rt.session.getState(),
+    constructionId,
+    nowMs,
+    rt.session.getConfig(),
+  );
+  if (!result.ok) return mapFacilityFailureToActionFailure(result);
+  if (
+    rt.activeUndo?.kind === 'facility' &&
+    rt.activeUndo.record.createdConstructionIds.includes(constructionId)
+  ) {
+    rt.activeUndo = null;
+  }
+  finalizeMutation(rt, dirtyTiles, nowMs, { refreshDerived: true });
+  dispatchSyncBatch(
+    rt,
+    facilitySyncDeltaToBatchInput(result.syncDelta, { flushImmediately: true }),
+  );
+  return {
+    ok: true,
+    constructionId: result.constructionId,
+    objectId: result.objectId,
+    refunded: result.refunded,
+    fullRefund: result.fullRefund,
+    syncDelta: {
+      moneyDelta: result.syncDelta.moneyDelta,
+      expenseReported: result.syncDelta.expenseReported,
+      roadsUpsert: [],
+      roadsRemove: [],
+      objectsUpsert: result.syncDelta.objectsUpsert,
+      objectsRemove: result.syncDelta.objectsRemove,
+      buildingsUpsert: result.syncDelta.buildingsUpsert,
+      buildingsRemove: result.syncDelta.buildingsRemove,
+      constructionsUpsert: result.syncDelta.constructionsUpsert,
+      cancelledConstructionIds: result.syncDelta.cancelledConstructionIds,
+      clearedForestTiles: result.syncDelta.clearedForestTiles,
+      ...(result.syncDelta.rolledBackForestTiles !== undefined
+        ? { rolledBackForestTiles: result.syncDelta.rolledBackForestTiles }
+        : {}),
+    },
+  };
 }
 
 function executeCancelConstruction(
@@ -1296,6 +1768,9 @@ function executeCancelConstruction(
     const clearTiles = state.clearForestConstructionTiles.get(constructionId);
     if (clearTiles) dirtyTiles.push(...clearTiles);
   }
+  if (isFacilityActionConstruction(state, constructionId)) {
+    return executeCancelFacilityConstruction(rt, constructionId, nowMs, dirtyTiles);
+  }
   const result = cancelConstruction(state, constructionId, nowMs, rt.session.getConfig());
   if (!result.ok) return result;
   if (
@@ -1313,6 +1788,7 @@ function resolveConstructionTitle(
   state: CitySimState,
   objectId: number,
   kind: ConstructionKind,
+  config: ReturnType<CitySimSession['getConfig']>,
 ): string {
   const road = getRoadSegment(state, objectId);
   if (road) {
@@ -1328,9 +1804,8 @@ function resolveConstructionTitle(
   }
   const fac = state.facilities.get(objectId);
   if (fac) {
-    if (fac.subtype === 'ramp') return '高速匝道';
-    if (fac.subtype === 'interchange') return '高速立交';
-    return fac.subtype;
+    const name = resolveFacilityDisplayName(fac, config);
+    return kind === 'upgrade' ? `${name}升级` : name;
   }
   return '施工工地';
 }
@@ -1347,6 +1822,7 @@ function findActiveConstructionAtObject(
 }
 
 function findInspectConstructionAtTile(
+  rt: BuildRuntime,
   state: CitySimState,
   tileIndex: number,
   nowMs: number,
@@ -1372,7 +1848,7 @@ function findInspectConstructionAtTile(
       constructionId: c.id,
       objectId: c.objectId,
       constructionKind: c.kind,
-      title: resolveConstructionTitle(state, c.objectId, c.kind),
+      title: resolveConstructionTitle(state, c.objectId, c.kind, rt.session.getConfig()),
       progress: Math.min(1, Math.max(0, nowMs - c.startedAt) / totalMs),
       remainingMs: remainMs,
       startedAt: c.startedAt,
@@ -1441,6 +1917,7 @@ function inspectEmptyZoneAtTile(
 }
 
 function inspectFacilityAtTile(
+  rt: BuildRuntime,
   state: CitySimState,
   tileIndex: number,
   x: number,
@@ -1448,7 +1925,15 @@ function inspectFacilityAtTile(
 ): Extract<MapInspectResult, { kind: 'facility' }> | null {
   const facId = state.facilityGrid[tileIndex] ?? 0;
   const fac = facId > 0 ? state.facilities.get(facId) : undefined;
-  return fac ? { kind: 'facility', tileIndex, x, y, facility: { ...fac } } : null;
+  if (!fac) return null;
+  return {
+    kind: 'facility',
+    tileIndex,
+    x,
+    y,
+    facility: { ...fac },
+    detail: rt.session.getFacilityDetail(fac.id),
+  };
 }
 
 function inspectIntersectionAtTile(
@@ -1485,13 +1970,37 @@ function inspectTileAt(
 
   // 优先级：工地 > 设施 > 楼 > 路口 > 路段 > 空分区格
   return (
-    findInspectConstructionAtTile(state, tileIndex, nowMs) ??
-    inspectFacilityAtTile(state, tileIndex, x, y) ??
+    findInspectConstructionAtTile(rt, state, tileIndex, nowMs) ??
+    inspectFacilityAtTile(rt, state, tileIndex, x, y) ??
     inspectBuildingAtTile(rt, tileIndex, x, y, nowMs) ??
     inspectIntersectionAtTile(rt, tileIndex, x, y) ??
     inspectRoadAtTile(rt, tileIndex, x, y) ??
     inspectEmptyZoneAtTile(rt, tileIndex, x, y)
   );
+}
+
+function checkFacilityToolUnlockRequirement(
+  rt: BuildRuntime,
+  tool: ActiveBuildTool,
+): { readonly locked: false } | { readonly locked: true; readonly requiredLevel: number } {
+  const level = rt.session.getState().level;
+  const config = rt.session.getConfig();
+  const placeSpec = resolveFacilityPlaceToolSpec(tool);
+  if (placeSpec) {
+    const spec = getFacilitySpec(placeSpec.kind, placeSpec.subtype, placeSpec.level, config);
+    if (spec && level < spec.unlockLevel) {
+      return { locked: true, requiredLevel: spec.unlockLevel };
+    }
+    return { locked: false };
+  }
+  if (isFacilityBrushTool(tool)) {
+    const kind = toolToFacilityBrushKind(tool);
+    const spec = getFacilitySpec(kind, kind, 1, config);
+    if (spec && level < spec.unlockLevel) {
+      return { locked: true, requiredLevel: spec.unlockLevel };
+    }
+  }
+  return { locked: false };
 }
 
 function checkToolUnlockRequirement(
@@ -1509,8 +2018,30 @@ function checkToolUnlockRequirement(
     if (level < getZoneBrushUnlockLevel(zone, rt.zoneDensityCap)) {
       rt.zoneDensityCap = 'low';
     }
+    return { locked: false };
   }
-  return { locked: false };
+  return checkFacilityToolUnlockRequirement(rt, tool);
+}
+
+function applyAutoViewForSelectedTool(rt: BuildRuntime, tool: ActiveBuildTool): void {
+  const autoView = getAutoViewForBuildTool(tool);
+  if (autoView) {
+    rt.savedDataViewBeforeBuild ??= rt.session.getDataViewState();
+    rt.session.setDataViewState(autoView.mode, autoView.serviceSubMode);
+    return;
+  }
+  if (rt.savedDataViewBeforeBuild) {
+    const prev = rt.savedDataViewBeforeBuild;
+    rt.savedDataViewBeforeBuild = null;
+    rt.session.setDataViewState(prev.mode, prev.serviceSubMode);
+  }
+}
+
+function restoreSavedDataView(rt: BuildRuntime): void {
+  if (!rt.savedDataViewBeforeBuild) return;
+  const prev = rt.savedDataViewBeforeBuild;
+  rt.savedDataViewBeforeBuild = null;
+  rt.session.setDataViewState(prev.mode, prev.serviceSubMode);
 }
 
 function selectActiveTool(rt: BuildRuntime, tool: ActiveBuildTool): SelectToolResult {
@@ -1519,13 +2050,14 @@ function selectActiveTool(rt: BuildRuntime, tool: ActiveBuildTool): SelectToolRe
     return { ok: false, errorCode: 'LEVEL_LOCKED', requiredLevel: check.requiredLevel };
   }
   if (tool !== 'demolish') {
-    markSeenNewTag(rt.session.getState(), tool);
+    markSeenNewTag(rt.session.getState(), toolToNewTag(tool));
     rt.saveManager?.markDirty();
     rt.syncController?.saveManager?.markDirty();
   }
   clearDraftState(rt);
   rt.activeTool = tool;
   rt.mode = tool === 'demolish' ? 'demolish' : 'build';
+  applyAutoViewForSelectedTool(rt, tool);
   notifyBuildChange(rt);
   return { ok: true, tool };
 }
@@ -1568,6 +2100,7 @@ function createBuildToolActions(rt: BuildRuntime) {
       clearDraftState(rt);
       rt.activeTool = null;
       rt.mode = 'tray';
+      restoreSavedDataView(rt);
       if (category) rt.selectedCategory = category;
       notifyBuildChange(rt);
     },
@@ -1585,6 +2118,7 @@ function createBuildToolActions(rt: BuildRuntime) {
     setZoneDensityCap: (density: DensityTier) => applySetZoneDensityCap(rt, density),
     backFromBuild() {
       clearDraftState(rt);
+      restoreSavedDataView(rt);
       if (rt.mode === 'build' || rt.mode === 'demolish') {
         rt.activeTool = null;
         rt.mode = 'tray';
@@ -1595,6 +2129,7 @@ function createBuildToolActions(rt: BuildRuntime) {
     },
     exitBuildMode() {
       clearDraftState(rt);
+      restoreSavedDataView(rt);
       rt.activeTool = null;
       rt.mode = 'idle';
       notifyBuildChange(rt);
@@ -1611,6 +2146,37 @@ function createBuildToolActions(rt: BuildRuntime) {
     hasAnyNewTag: () => checkCategoryNewTag(rt),
     categoryHasNewTag: (category: BuildCategoryId) => checkCategoryNewTag(rt, category),
   };
+}
+
+function executeSetPublicServiceBudget(
+  rt: BuildRuntime,
+  group: PublicServiceBudgetGroup,
+  tier: PolicyTier,
+  nowMs?: number,
+): SetPublicServiceBudgetResult {
+  const effectiveNow = nowMs ?? rt.nowMs();
+  const result = rt.session.setPublicServiceBudget(group, tier, effectiveNow);
+  if (!result.changed) return result;
+  const budget: BudgetByService = { ...result.budgetByService };
+  if (rt.syncController?.recordBudgetByServiceChange) {
+    rt.syncController.recordBudgetByServiceChange(budget);
+  } else {
+    rt.syncController?.enqueueLocalChanges({ budgetByService: budget });
+  }
+  rt.syncController?.saveManager?.markDirty();
+  rt.saveManager?.markDirty();
+  notifyBuildChange(rt, effectiveNow);
+  return result;
+}
+
+function executeConfirmActiveTool(rt: BuildRuntime, nowMs: number): BuildConfirmResult {
+  if (isRoadTool(rt.activeTool)) return executeConfirmRoad(rt, nowMs);
+  if (isZoneBuildTool(rt.activeTool)) return executeConfirmZoneBrush(rt, nowMs);
+  if (isFacilityPlaceTool(rt.activeTool)) return executeConfirmPlaceFacility(rt, nowMs);
+  if (isFacilityBrushTool(rt.activeTool)) return executeConfirmFacilityBrush(rt, nowMs);
+  if (rt.activeTool === 'clear_forest') return executeConfirmClearForest(rt, nowMs);
+  if (rt.activeTool === 'demolish') return executeConfirmDemolish(rt, nowMs);
+  return { ok: false, errorCode: 'INVALID_PLAN' };
 }
 
 function createBuildStrokeActions(rt: BuildRuntime) {
@@ -1649,14 +2215,23 @@ function createBuildStrokeActions(rt: BuildRuntime) {
       return preview;
     },
     togglePreviewIntersectionKind: (tileIndex: number) => togglePreviewIntersection(rt, tileIndex),
-    confirmPreview(nowMs: number): BuildConfirmResult {
-      if (isRoadTool(rt.activeTool)) return executeConfirmRoad(rt, nowMs);
-      if (isZoneBuildTool(rt.activeTool)) return executeConfirmZoneBrush(rt, nowMs);
-      if (rt.activeTool === 'clear_forest') return executeConfirmClearForest(rt, nowMs);
-      if (rt.activeTool === 'demolish') return executeConfirmDemolish(rt, nowMs);
-      const failure: ActionFailure = { ok: false, errorCode: 'INVALID_PLAN' };
-      return failure;
+    setFacilityPlacementAnchor(tileX: number, tileY: number) {
+      if (!isFacilityPlaceTool(rt.activeTool)) return null;
+      rt.facilityPlaceAnchor = { x: clampCoord(tileX), y: clampCoord(tileY) };
+      const preview = recomputeFacilityPlacePreview(rt);
+      notifyBuildChange(rt);
+      return preview;
     },
+    setFacilityHighlightViewport(bounds: TileViewportBounds | null) {
+      rt.facilityHighlightViewport = bounds ? { ...bounds } : null;
+      rt.cachedHighlightKey = '';
+      const tiles = resolveFacilityHighlightTiles(rt);
+      notifyBuildChange(rt);
+      return tiles;
+    },
+    setPublicServiceBudget: (group: PublicServiceBudgetGroup, tier: PolicyTier, nowMs?: number) =>
+      executeSetPublicServiceBudget(rt, group, tier, nowMs),
+    confirmPreview: (nowMs: number) => executeConfirmActiveTool(rt, nowMs),
   };
 }
 
@@ -1727,12 +2302,18 @@ function createBuildInspectAndUndoActions(rt: BuildRuntime) {
     toggleBuiltIntersectionKind: (tileIndex: number, nowMs: number) =>
       executeToggleBuiltIntersection(rt, tileIndex, nowMs),
     refreshPreview() {
-      if (isRoadTool(rt.activeTool) && rt.waypoints.length > 0) recomputeRoadPreview(rt);
-      if (isZoneBuildTool(rt.activeTool) && rt.zoneBrushRect) recomputeZonePreview(rt);
-      if (rt.activeTool === 'clear_forest' && rt.clearForestRect) recomputeClearForestPreview(rt);
+      recomputeActiveDraftPreview(rt);
       notifyBuildChange(rt);
     },
   };
+}
+
+function recomputeActiveDraftPreview(rt: BuildRuntime): void {
+  recomputeRoadPreview(rt);
+  recomputeZonePreview(rt);
+  recomputeFacilityPlacePreview(rt);
+  recomputeFacilityBrushPreview(rt);
+  recomputeClearForestPreview(rt);
 }
 
 /** 创建城市建造、分区刷、清森林、拆除、10 秒撤销与地图检查状态机。 */
@@ -1747,6 +2328,7 @@ export function createBuildController(options: BuildControllerOptions): BuildCon
     mode: 'idle',
     selectedCategory: 'roads',
     activeTool: null,
+    savedDataViewBeforeBuild: null,
     highwayElevated: false,
     interchangeTemplate: 'trumpet',
     zoneDensityCap: 'low',
@@ -1756,6 +2338,14 @@ export function createBuildController(options: BuildControllerOptions): BuildCon
     roadPreview: null,
     zoneBrushRect: null,
     zonePreview: null,
+    facilityPlaceAnchor: null,
+    facilityPlacePreview: null,
+    facilityBrushRect: null,
+    facilityBrushPreview: null,
+    facilityDemolishPreview: null,
+    facilityHighlightViewport: null,
+    cachedHighlightTiles: [],
+    cachedHighlightKey: '',
     clearForestRect: null,
     clearForestPreview: null,
     demolishDragMode: 'box',

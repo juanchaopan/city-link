@@ -1,5 +1,6 @@
 import type {
   BaselineRebuild,
+  BudgetByService,
   ImmediateOp,
   SaveHeader,
   SyncBuilding,
@@ -21,6 +22,7 @@ export interface CoalesceableQueuedBatch {
   readonly expenseReported: number;
   readonly xpDelta: number;
   readonly changes: SyncChanges;
+  readonly budgetByService?: BudgetByService;
   readonly saveHeader?: SaveHeader;
   readonly baselineRebuild?: BaselineRebuild;
   readonly immediateOps?: ImmediateOp[];
@@ -33,6 +35,7 @@ export interface CoalesceableBatchDraft {
   readonly expenseReported: number;
   readonly xpDelta: number;
   readonly changes: SyncChanges;
+  readonly budgetByService?: BudgetByService;
   readonly saveHeader?: SaveHeader;
   readonly baselineRebuild?: BaselineRebuild;
   readonly immediateOps?: ImmediateOp[];
@@ -114,7 +117,7 @@ function hasBlockingMetadata(batch: CoalesceableQueuedBatch): boolean {
 }
 
 function hasSpecialMetadata(batch: CoalesceableQueuedBatch): boolean {
-  return Boolean(batch.saveHeader ?? hasBlockingMetadata(batch));
+  return Boolean(batch.saveHeader ?? batch.budgetByService ?? hasBlockingMetadata(batch));
 }
 
 function isEmptyBatch(batch: CoalesceableQueuedBatch): boolean {

@@ -1,41 +1,54 @@
 import type {
+  BudgetByService,
   BuildingType,
   DensityTier,
   ObjectStatus,
+  PolicyTier,
   SyncBuilding,
+  SyncFacilityObject,
   SyncSummaryReport,
 } from '@city-link/protocol';
 import {
-  addRoadSegment,
-  allocateObjectId,
+  analyzeParkClusters,
   type BalanceConfig,
   type CityChannelAvailability,
   type CitySimState,
   computeBuildingDailySupply,
+  computeWasteStatus,
   detectCityChannels,
+  ensureServiceCoverageFresh,
   getBuildingMissingChannel,
   getBuildingVarietyName,
   getCategoryPollutionLevel,
+  getFacilityEffectiveDailyMaintenance,
+  getFacilitySpec,
+  getPublicServiceBudgetGroup,
+  getPublicServiceFacilityStats,
+  getResidentialSchoolStatus,
   getSatisfactionTier,
+  getUtilityPlantUsage,
   hasActiveAgriTechPark,
   hasActiveRewardBuilding,
-  isFlatTile,
+  isFacilityConnectedToRoad,
   isMallCategory,
-  isSaddleTile,
   isValidBuildingCategory,
-  isWaterAt,
   type MissingChannelKind,
+  type ParkVariant,
   type PollutionLevel,
-  rebuildRoadGridAndGraph,
-  recomputeUtilities,
+  type PublicServiceKey,
+  type ResidentialSchoolStatus,
+  type RewardModifier,
+  type RewardSideEffect,
   type SatisfactionTier,
   SIM_MAP_SIZE,
   type SimTerrainView,
   tileIndexOf,
-  upsertFacility,
+  type UtilityPlantKey,
+  type UtilityResourceCategory,
+  type WasteSiteVariant,
 } from '@city-link/sim';
 
-/** 面向渲染层与 UI 层（E1/E2/E6/F4）的只读建筑完整快照项。 */
+/** 面向渲染层与 UI 层（E1/E2/E6/F2/F3/F4/F5）的只读建筑完整快照项。 */
 export interface ReadonlyBuildingRenderItem {
   readonly id: number;
   readonly type: BuildingType;
@@ -64,7 +77,10 @@ export interface ReadonlyBuildingRenderItem {
   readonly satisfactionTier: SatisfactionTier;
   readonly hasWater: boolean;
   readonly hasPower: boolean;
+  readonly hasGas?: boolean;
   readonly hasNearbyMall: boolean;
+  readonly serviceFlags?: number;
+  readonly schoolStatus?: ResidentialSchoolStatus;
   readonly envAvg: number;
   readonly missingChannel: MissingChannelKind;
   readonly sellDestinationText: string;
@@ -72,9 +88,151 @@ export interface ReadonlyBuildingRenderItem {
   readonly dailyOutput: number;
 }
 
+/** 奖励建筑范围圈元数据（E11 与 D6 预览共用）。 */
+export interface RewardEffectCircle {
+  readonly radius: number;
+  readonly kind: 'wetland_clean' | 'noise' | 'odor';
+}
+
+/** E4 公共服务气泡只读详情。 */
+export interface PublicServiceInspectDetail {
+  readonly kind: 'public_service';
+  readonly facilityId: number;
+  readonly name: string;
+  readonly serviceKey: PublicServiceKey;
+  readonly budgetGroup: keyof BudgetByService;
+  readonly budgetTier: PolicyTier;
+  readonly connected: boolean;
+  readonly radius: number;
+  readonly coveredBuildingCount: number;
+  readonly coveredPopulation: number;
+  readonly dailyMaintenance: number;
+  readonly fixedDailyMaintenance: number;
+  readonly perCoveredPopDailyMaintenance: number;
+}
+
+/** E7 水电燃气厂气泡只读详情。 */
+export interface UtilityPlantInspectDetail {
+  readonly kind: 'utility_plant';
+  readonly facilityId: number;
+  readonly name: string;
+  readonly plantKey: UtilityPlantKey;
+  readonly category: UtilityResourceCategory;
+  readonly level: number;
+  readonly connected: boolean;
+  readonly capacity: number;
+  readonly usedCapacity: number;
+  readonly suppliedBuildingIds: readonly number[];
+  readonly dailyMaintenance: number;
+}
+
+/** E11 奖励建筑气泡只读详情。 */
+export interface RewardBuildingInspectDetail {
+  readonly kind: 'reward_building';
+  readonly facilityId: number;
+  readonly name: string;
+  readonly rewardId: string;
+  readonly connected: boolean;
+  readonly dailyMaintenance: number;
+  readonly dailyVisitors: number;
+  readonly effectCircle: RewardEffectCircle | null;
+  readonly modifiers: readonly RewardModifier[];
+  readonly sideEffects: readonly RewardSideEffect[];
+}
+
+/** E12 公园气泡只读详情。 */
+export interface ParkInspectDetail {
+  readonly kind: 'park';
+  readonly facilityId: number;
+  readonly name: string;
+  readonly variant: ParkVariant;
+  readonly connected: boolean;
+  readonly tileCount: number;
+  readonly facilityIds: readonly number[];
+  readonly tiles: readonly number[];
+  readonly envBonusPerTile: number;
+  readonly envRadius: number;
+  readonly dailyMaintenance: number;
+}
+
+/** E12 垃圾处理用气泡只读详情。 */
+export interface WasteSiteInspectDetail {
+  readonly kind: 'waste_site';
+  readonly facilityId: number;
+  readonly name: string;
+  readonly variant: WasteSiteVariant;
+  readonly connected: boolean;
+  readonly tileCount: number;
+  readonly facilityIds: readonly number[];
+  readonly tiles: readonly number[];
+  readonly capacity: number;
+  readonly handledPopulation: number;
+  readonly handlingRateBps: number;
+  readonly dailyMaintenance: number;
+  readonly allWasteTiles: readonly number[];
+}
+
+/** 其他设施（匝道、立交、站等）通用只读详情。 */
+export interface GenericFacilityInspectDetail {
+  readonly kind: 'generic';
+  readonly facilityId: number;
+  readonly name: string;
+  readonly connected: boolean;
+  readonly dailyMaintenance: number;
+}
+
+/** 设施点选气泡统一只读详情（覆盖 E4 / E7 / E11 / E12）。 */
+export type FacilityInspectDetail =
+  | PublicServiceInspectDetail
+  | UtilityPlantInspectDetail
+  | RewardBuildingInspectDetail
+  | ParkInspectDetail
+  | WasteSiteInspectDetail
+  | GenericFacilityInspectDetail;
+
 interface JobAggregateMaps {
   readonly filledByEmployer: Map<number, number>;
   readonly employedByResidential: Map<number, number>;
+}
+
+const UTILITY_LEVEL_ROMAN = ['I', 'II', 'III'] as const;
+
+/** 解析单座设施的中文显示名。 */
+export function resolveFacilityDisplayName(
+  facility: Pick<SyncFacilityObject, 'kind' | 'subtype' | 'level'>,
+  config: BalanceConfig,
+): string {
+  if (facility.subtype === 'ramp') return '高速匝道';
+  if (facility.subtype === 'interchange') return '高速立交';
+  const spec = getFacilitySpec(facility.kind, facility.subtype, facility.level, config);
+  if (!spec) return facility.subtype;
+  if (facility.kind === 'utility_plant') {
+    const roman = UTILITY_LEVEL_ROMAN[Math.max(0, Math.min(2, facility.level - 1))] ?? 'I';
+    return `${spec.name} ${roman}`;
+  }
+  return spec.name;
+}
+
+/** 解析带地图范围的奖励建筑效果圈（湿地公园 / 噪音 / 气味，其余返回 `null`）。 */
+export function resolveRewardEffectCircle(
+  rewardId: string,
+  config: BalanceConfig,
+): RewardEffectCircle | null {
+  const sources = config.growth.environment.sources;
+  if (rewardId === 'wetland_park') {
+    const reward = config.map.rewardBuildings.find((item) => item.id === rewardId);
+    const radius = reward?.modifiers.find((m) => m.target === 'industrial_pollution')?.value ?? 16;
+    return { radius, kind: 'wetland_clean' };
+  }
+  if (rewardId === 'stadium') return { radius: sources.stadiumNoise.radius, kind: 'noise' };
+  if (rewardId === 'logistics_park') {
+    return { radius: sources.logisticsParkNoise.radius, kind: 'noise' };
+  }
+  if (rewardId === 'amusement_park') {
+    return { radius: sources.amusementParkNoise.radius, kind: 'noise' };
+  }
+  if (rewardId === 'zoo') return { radius: sources.zooOdor.radius, kind: 'odor' };
+  return null;
 }
 
 function aggregateJobAssignments(state: CitySimState): JobAggregateMaps {
@@ -126,14 +284,24 @@ function resolveBuildingMissingChannel(
 
 function readBuildingMaskFlags(
   state: CitySimState,
-  anchorX: number,
-  anchorY: number,
-): { hasWater: boolean; hasPower: boolean; hasNearbyMall: boolean } {
-  const anchorIdx = tileIndexOf(anchorX, anchorY, SIM_MAP_SIZE);
+  b: SyncBuilding,
+): {
+  hasWater: boolean;
+  hasPower: boolean;
+  hasGas: boolean;
+  hasNearbyMall: boolean;
+  serviceFlags: number;
+  schoolStatus: ResidentialSchoolStatus;
+} {
+  const anchorIdx = tileIndexOf(b.anchorX, b.anchorY, SIM_MAP_SIZE);
+  const serviceFlags = state.buildingServiceFlags.get(b.id) ?? 0;
   return {
     hasWater: (state.waterMask[anchorIdx] ?? 0) !== 0,
     hasPower: (state.powerMask[anchorIdx] ?? 0) !== 0,
+    hasGas: (state.gasMask[anchorIdx] ?? 0) !== 0,
     hasNearbyMall: (state.nearbyMallMask[anchorIdx] ?? 0) !== 0,
+    serviceFlags,
+    schoolStatus: b.type === 'residential' ? getResidentialSchoolStatus(serviceFlags) : 'none',
   };
 }
 
@@ -168,7 +336,7 @@ function buildSingleBuildingRenderItem(
   const employedRes = Math.min(totalResidents, ctx.jobs.employedByResidential.get(b.id) ?? 0);
   const solidStars = resolveBuildingSolidStars(state, b);
   const rt = readBuildingRuntimeMetrics(state, b, ctx.config);
-  const masks = readBuildingMaskFlags(state, b.anchorX, b.anchorY);
+  const masks = readBuildingMaskFlags(state, b);
   const pollutionTier = isValidBuildingCategory(b.category)
     ? getCategoryPollutionLevel(b.category)
     : 'none';
@@ -208,12 +376,13 @@ function buildSingleBuildingRenderItem(
   };
 }
 
-/** 按建筑 ID 升序构建面向渲染层与 E1/E2/E6/F4 的完整只读建筑快照列表。 */
+/** 按建筑 ID 升序构建面向渲染层与 E1/E2/E6/F2/F3/F4/F5 的完整只读建筑快照列表。 */
 export function buildDetailedBuildingItems(
   state: CitySimState,
   config: BalanceConfig,
 ): ReadonlyBuildingRenderItem[] {
   if (state.buildings.size === 0) return [];
+  ensureServiceCoverageFresh(state, config);
   const ctx = {
     jobs: aggregateJobAssignments(state),
     hasAgriTechPark: hasActiveAgriTechPark(Array.from(state.facilities.values())),
@@ -226,6 +395,175 @@ export function buildDetailedBuildingItems(
   }
   items.sort((a, b) => a.id - b.id);
   return items;
+}
+
+function buildPublicServiceDetail(
+  state: CitySimState,
+  fac: SyncFacilityObject,
+  config: BalanceConfig,
+): PublicServiceInspectDetail | null {
+  const stats = getPublicServiceFacilityStats(state, fac.id, config);
+  const spec = getFacilitySpec(fac.kind, fac.subtype, fac.level, config);
+  if (!stats || !spec) return null;
+  const budgetGroup = getPublicServiceBudgetGroup(stats.serviceKey);
+  return {
+    kind: 'public_service',
+    facilityId: fac.id,
+    name: spec.name,
+    serviceKey: stats.serviceKey,
+    budgetGroup,
+    budgetTier: state.budgetByService[budgetGroup],
+    connected: stats.connected,
+    radius: stats.radius,
+    coveredBuildingCount: stats.coveredBuildingCount,
+    coveredPopulation: stats.coveredPopulation,
+    dailyMaintenance: getFacilityEffectiveDailyMaintenance(state, fac.id, config),
+    fixedDailyMaintenance: spec.dailyMaintenance,
+    perCoveredPopDailyMaintenance: spec.perCoveredPopDailyMaintenance,
+  };
+}
+
+function buildUtilityPlantDetail(
+  state: CitySimState,
+  fac: SyncFacilityObject,
+  config: BalanceConfig,
+): UtilityPlantInspectDetail | null {
+  const usage = getUtilityPlantUsage(state, fac.id, config);
+  if (!usage) return null;
+  return {
+    kind: 'utility_plant',
+    facilityId: fac.id,
+    name: resolveFacilityDisplayName(fac, config),
+    plantKey: usage.plantKey,
+    category: usage.category,
+    level: usage.level,
+    connected: usage.connected,
+    capacity: usage.capacity,
+    usedCapacity: usage.usedCapacity,
+    suppliedBuildingIds: usage.suppliedBuildingIds,
+    dailyMaintenance: getFacilityEffectiveDailyMaintenance(state, fac.id, config),
+  };
+}
+
+function buildRewardBuildingDetail(
+  state: CitySimState,
+  fac: SyncFacilityObject,
+  config: BalanceConfig,
+): RewardBuildingInspectDetail | null {
+  const spec = getFacilitySpec(fac.kind, fac.subtype, fac.level, config);
+  const reward = spec?.rewardConfig;
+  if (!spec || !reward) return null;
+  return {
+    kind: 'reward_building',
+    facilityId: fac.id,
+    name: reward.name,
+    rewardId: reward.id,
+    connected: isFacilityConnectedToRoad(state, fac, config),
+    dailyMaintenance: getFacilityEffectiveDailyMaintenance(state, fac.id, config),
+    dailyVisitors: 0,
+    effectCircle: resolveRewardEffectCircle(reward.id, config),
+    modifiers: reward.modifiers,
+    sideEffects: reward.sideEffects,
+  };
+}
+
+function sumClusterDailyMaintenance(
+  state: CitySimState,
+  facilityIds: readonly number[],
+  config: BalanceConfig,
+): number {
+  let total = 0;
+  for (const id of facilityIds) {
+    total += getFacilityEffectiveDailyMaintenance(state, id, config);
+  }
+  return total;
+}
+
+function buildParkDetail(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  fac: SyncFacilityObject,
+  config: BalanceConfig,
+): ParkInspectDetail {
+  const clusters = analyzeParkClusters(state, terrain, config);
+  const cluster = clusters.find((item) => item.facilityIds.includes(fac.id));
+  const parkSrc = config.growth.environment.sources.park;
+  const memberIds = cluster ? cluster.facilityIds : [fac.id];
+  return {
+    kind: 'park',
+    facilityId: fac.id,
+    name: '公园',
+    variant: cluster ? cluster.variant : 'small_park',
+    connected: cluster ? cluster.connected : isFacilityConnectedToRoad(state, fac, config),
+    tileCount: cluster ? cluster.tileCount : fac.width * fac.depth,
+    facilityIds: memberIds,
+    tiles: cluster ? cluster.tiles : [],
+    envBonusPerTile: parkSrc.centerScore,
+    envRadius: parkSrc.radius,
+    dailyMaintenance: sumClusterDailyMaintenance(state, memberIds, config),
+  };
+}
+
+function buildWasteSiteDetail(
+  state: CitySimState,
+  fac: SyncFacilityObject,
+  config: BalanceConfig,
+): WasteSiteInspectDetail {
+  const waste = computeWasteStatus(state, config);
+  const cluster = waste.clusters.find((item) => item.facilityIds.includes(fac.id));
+  const allWasteTiles = waste.clusters.flatMap((item) => item.tiles);
+  const memberIds = cluster ? cluster.facilityIds : [fac.id];
+  const baseFields = cluster
+    ? {
+        variant: cluster.variant,
+        connected: cluster.connected,
+        tileCount: cluster.tileCount,
+        tiles: cluster.tiles,
+        capacity: cluster.capacity,
+        handledPopulation: cluster.handledPopulation,
+        handlingRateBps: cluster.handlingRateBps,
+      }
+    : {
+        variant: 'landfill' as const,
+        connected: isFacilityConnectedToRoad(state, fac, config),
+        tileCount: fac.width * fac.depth,
+        tiles: [],
+        capacity: 0,
+        handledPopulation: 0,
+        handlingRateBps: waste.handlingRateBps,
+      };
+  return {
+    kind: 'waste_site',
+    facilityId: fac.id,
+    name: '垃圾处理用地',
+    facilityIds: memberIds,
+    dailyMaintenance: sumClusterDailyMaintenance(state, memberIds, config),
+    allWasteTiles,
+    ...baseFields,
+  };
+}
+
+/** 构造单座设施的 E4 / E7 / E11 / E12 只读气泡详情。 */
+export function buildFacilityInspectDetail(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  facilityId: number,
+  config: BalanceConfig,
+): FacilityInspectDetail | null {
+  const fac = state.facilities.get(facilityId);
+  if (!fac) return null;
+  if (fac.kind === 'public_service') return buildPublicServiceDetail(state, fac, config);
+  if (fac.kind === 'utility_plant') return buildUtilityPlantDetail(state, fac, config);
+  if (fac.kind === 'reward_building') return buildRewardBuildingDetail(state, fac, config);
+  if (fac.kind === 'park') return buildParkDetail(state, terrain, fac, config);
+  if (fac.kind === 'waste_site') return buildWasteSiteDetail(state, fac, config);
+  return {
+    kind: 'generic',
+    facilityId: fac.id,
+    name: resolveFacilityDisplayName(fac, config),
+    connected: isFacilityConnectedToRoad(state, fac, config),
+    dailyMaintenance: getFacilityEffectiveDailyMaintenance(state, fac.id, config),
+  };
 }
 
 /** 从当前就业分配表汇总各用工楼宇按学历档位（0..3）统计的在岗人数。 */
@@ -323,7 +661,7 @@ export function projectBuildingsForSync(
   });
 }
 
-/** 从本城市场快照构造协议 v6 同步摘要（携带 `exportSupply` 与 7 类 `unmetDemand`）。 */
+/** 从本城市场快照构造协议同步摘要（携带 `exportSupply` 与 7 类 `unmetDemand`）。 */
 export function buildSyncSummaryReportFromState(state: CitySimState): SyncSummaryReport {
   const { exportSupply, unmetDemand } = state.localMarketSnapshot;
   const exportCopy: Record<string, number> = {};
@@ -349,137 +687,4 @@ export function countCityTotalPopulation(state: CitySimState): number {
     total += b.residentsByEdu[0] + b.residentsByEdu[1] + b.residentsByEdu[2] + b.residentsByEdu[3];
   }
   return total;
-}
-
-function isFlatDryBlock(
-  terrain: SimTerrainView,
-  x0: number,
-  y0: number,
-  w: number,
-  h: number,
-): boolean {
-  if (x0 < 2 || y0 < 2 || x0 + w >= terrain.size - 2 || y0 + h >= terrain.size - 2) {
-    return false;
-  }
-  for (let dy = 0; dy < h; dy += 1) {
-    for (let dx = 0; dx < w; dx += 1) {
-      const tx = x0 + dx;
-      const ty = y0 + dy;
-      const idx = tileIndexOf(tx, ty, terrain.size);
-      if (
-        isWaterAt(terrain, idx) ||
-        isSaddleTile(terrain, tx, ty) ||
-        !isFlatTile(terrain, tx, ty)
-      ) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-function scanStarterRing(
-  terrain: SimTerrainView,
-  center: number,
-  radius: number,
-): { x: number; y: number } | null {
-  for (let dy = -radius; dy <= radius; dy += 4) {
-    for (let dx = -radius; dx <= radius; dx += 4) {
-      if (Math.abs(dx) !== radius && Math.abs(dy) !== radius) continue;
-      const x0 = center + dx - 3;
-      const y0 = center + dy - 2;
-      if (isFlatDryBlock(terrain, x0, y0, 6, 4)) {
-        return { x: x0, y: y0 };
-      }
-    }
-  }
-  return null;
-}
-
-function findDemoStarterSite(terrain: SimTerrainView): { x: number; y: number } | null {
-  const center = Math.floor(terrain.size / 2);
-  for (let radius = 0; radius <= 100; radius += 4) {
-    const found = scanStarterRing(terrain, center, radius);
-    if (found) return found;
-  }
-  return null;
-}
-
-function hasAnyUtilityPlant(state: CitySimState): boolean {
-  for (const fac of state.facilities.values()) {
-    if (fac.kind === 'utility_plant') return true;
-  }
-  return false;
-}
-
-/**
- * 临时演示预置（待 `#32` 水电厂建造工具上线后移除）：
- * 仅在本地内存演示模式且城市尚无任何水电厂、道路与建筑时，
- * 预置一段 6 格起手两车道 + 紧贴该路的一级水厂与一级火电厂，
- * 全程走标准 `state.facilities` / 道路数据结构，不绕过任何 `libs/sim` 水电门控规则。
- */
-export function installDemoStarterUtilities(
-  state: CitySimState,
-  terrain: SimTerrainView,
-  config: BalanceConfig,
-): number[] | null {
-  if (hasAnyUtilityPlant(state) || state.roads.count > 0 || state.buildings.size > 0) {
-    return null;
-  }
-  const site = findDemoStarterSite(terrain);
-  if (!site) return null;
-
-  const roadTiles: number[] = [];
-  const roadY = site.y + 2;
-  for (let i = 0; i < 6; i += 1) {
-    roadTiles.push(tileIndexOf(site.x + i, roadY, SIM_MAP_SIZE));
-  }
-  addRoadSegment(state, {
-    grade: 'two_lane',
-    elevated: false,
-    tiles: roadTiles,
-    status: 'active',
-  });
-
-  const waterId = allocateObjectId(state);
-  upsertFacility(state, {
-    id: waterId,
-    kind: 'utility_plant',
-    subtype: 'water_plant',
-    level: 1,
-    anchorX: site.x,
-    anchorY: site.y,
-    width: 2,
-    depth: 2,
-    status: 'active',
-    startedAt: 0,
-    finishAt: 0,
-  });
-
-  const powerId = allocateObjectId(state);
-  upsertFacility(state, {
-    id: powerId,
-    kind: 'utility_plant',
-    subtype: 'thermal_power_plant',
-    level: 1,
-    anchorX: site.x + 3,
-    anchorY: site.y,
-    width: 2,
-    depth: 2,
-    status: 'active',
-    startedAt: 0,
-    finishAt: 0,
-  });
-
-  rebuildRoadGridAndGraph(state, config);
-  recomputeUtilities(state, config);
-
-  const dirtyTiles = [...roadTiles];
-  for (let dy = 0; dy < 2; dy += 1) {
-    for (let dx = 0; dx < 2; dx += 1) {
-      dirtyTiles.push(tileIndexOf(site.x + dx, site.y + dy, SIM_MAP_SIZE));
-      dirtyTiles.push(tileIndexOf(site.x + 3 + dx, site.y + dy, SIM_MAP_SIZE));
-    }
-  }
-  return dirtyTiles;
 }

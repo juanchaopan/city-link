@@ -1,4 +1,5 @@
 import {
+  type BudgetByService,
   type CitySyncResult,
   type ErrorCode,
   type ImmediateOp,
@@ -65,6 +66,7 @@ export interface LocalSyncInput {
   readonly xpDelta?: number;
   readonly changes?: Partial<SyncChanges>;
   readonly summaryReport?: SyncSummaryReport;
+  readonly budgetByService?: BudgetByService;
   readonly immediateOps?: ImmediateOp[];
   /** 若为 true 且本次入队未在本地待发队列中完全抵消，在线时立即调度一次同步（用于已同步工单的撤销/取消）。 */
   readonly flushImmediately?: boolean;
@@ -110,6 +112,7 @@ export interface SyncControllerOptions {
   readonly cloudStorage?: SaveCloudStorage;
   readonly getSaveData?: () => CitySaveData;
   readonly getSummaryReport?: () => SyncSummaryReport;
+  readonly getBudgetByService?: () => BudgetByService | undefined;
   readonly now?: () => number;
   readonly jitterMs?: (baseDelayMs: number, attempt: number) => number;
   readonly scheduleTimeout?: (fn: () => void, ms: number) => unknown;
@@ -133,6 +136,11 @@ export interface SyncController {
     readonly moneyDelta: number;
     readonly taxByClass: TaxByClass;
   }): void;
+  recordLocalMaintenanceAccrual(delta: {
+    readonly moneyDelta: number;
+    readonly expenseReported: number;
+  }): void;
+  recordBudgetByServiceChange(budget: BudgetByService): void;
   syncNow(input?: LocalSyncInput): Promise<void>;
   onHide(): Promise<void>;
   onShow(): Promise<void>;
@@ -178,6 +186,8 @@ interface SyncControllerRuntime {
   disposed: boolean;
   rebuilding: boolean;
   pendingLocalTaxMoney: number;
+  pendingLocalExpenseReported: number;
+  pendingBudgetByService: BudgetByService | null;
   pendingLocalTaxByClass: {
     residential: number;
     commercial: number;
@@ -330,10 +340,19 @@ function resolveSummaryReportForDraft(
   return input.summaryReport ?? rt.options.getSummaryReport?.() ?? EMPTY_SUMMARY;
 }
 
+function resolveBudgetForDraft(
+  rt: SyncControllerRuntime,
+  input: LocalSyncInput,
+): BudgetByService | undefined {
+  return input.budgetByService ?? rt.pendingBudgetByService ?? rt.options.getBudgetByService?.();
+}
+
 function buildDraftFromInput(rt: SyncControllerRuntime, input: LocalSyncInput): SyncBatchDraft {
   const saveHeader = rt.saveManager.getPendingSaveHeader();
+  const budgetByService = resolveBudgetForDraft(rt, input);
   const optionalFields: Partial<SyncBatchDraft> = {
     ...(input.batchId ? { batchId: input.batchId } : {}),
+    ...(budgetByService ? { budgetByService: { ...budgetByService } } : {}),
     ...(saveHeader ? { saveHeader } : {}),
     ...(input.immediateOps ? { immediateOps: input.immediateOps } : {}),
     ...(input.rolledBackForestTiles !== undefined
@@ -694,6 +713,8 @@ function initControllerRuntime(options: SyncControllerOptions): SyncControllerRu
     disposed: false,
     rebuilding: false,
     pendingLocalTaxMoney: 0,
+    pendingLocalExpenseReported: 0,
+    pendingBudgetByService: null,
     pendingLocalTaxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
   };
 }
@@ -702,6 +723,8 @@ function hasPendingLocalTax(rt: SyncControllerRuntime): boolean {
   const t = rt.pendingLocalTaxByClass;
   return (
     rt.pendingLocalTaxMoney !== 0 ||
+    rt.pendingLocalExpenseReported !== 0 ||
+    rt.pendingBudgetByService !== null ||
     t.residential !== 0 ||
     t.commercial !== 0 ||
     t.industrial !== 0 ||
@@ -711,10 +734,36 @@ function hasPendingLocalTax(rt: SyncControllerRuntime): boolean {
 
 function clearPendingLocalTax(rt: SyncControllerRuntime): void {
   rt.pendingLocalTaxMoney = 0;
+  rt.pendingLocalExpenseReported = 0;
+  rt.pendingBudgetByService = null;
   rt.pendingLocalTaxByClass.residential = 0;
   rt.pendingLocalTaxByClass.commercial = 0;
   rt.pendingLocalTaxByClass.industrial = 0;
   rt.pendingLocalTaxByClass.agricultural = 0;
+}
+
+function recordLocalMaintenanceAccrualInRuntime(
+  rt: SyncControllerRuntime,
+  delta: { readonly moneyDelta: number; readonly expenseReported: number },
+): void {
+  if (isControllerDisposed(rt)) return;
+  if (delta.moneyDelta === 0 && delta.expenseReported === 0) return;
+  rt.pendingLocalTaxMoney += delta.moneyDelta;
+  rt.pendingLocalExpenseReported += Math.max(0, delta.expenseReported);
+  if (delta.moneyDelta !== 0) {
+    rt.smoother.applyDelta(delta.moneyDelta, rt.now(), { smooth: false });
+  }
+  rt.saveManager.markDirty();
+  publishSnapshot(rt);
+}
+
+function recordBudgetByServiceChangeInRuntime(
+  rt: SyncControllerRuntime,
+  budget: BudgetByService,
+): void {
+  if (isControllerDisposed(rt)) return;
+  rt.pendingBudgetByService = { ...budget };
+  rt.saveManager.markDirty();
 }
 
 function recordLocalTaxAccrualInRuntime(
@@ -749,6 +798,8 @@ function flushPendingTaxIntoQueue(rt: SyncControllerRuntime, enqueueEmptyIfIdle:
     const taxPayload = {
       moneyDelta: rt.pendingLocalTaxMoney,
       taxReportedByClass: { ...rt.pendingLocalTaxByClass },
+      expenseReported: rt.pendingLocalExpenseReported,
+      ...(rt.pendingBudgetByService ? { budgetByService: { ...rt.pendingBudgetByService } } : {}),
     };
     if (
       rt.queue.attachTaxToHeadBatch(taxPayload) ||
@@ -895,6 +946,9 @@ function attachQueueAndCycles(rt: SyncControllerRuntime): {
     }
     rt.saveManager.markDirty();
     const parts = rt.queue.enqueue(buildDraftFromInput(rt, input));
+    if (parts.length > 0) {
+      rt.pendingBudgetByService = null;
+    }
     if (
       input.flushImmediately &&
       parts.length > 0 &&
@@ -997,6 +1051,12 @@ export function createSyncController(options: SyncControllerOptions): SyncContro
     enqueueLocalChanges,
     recordLocalTaxAccrual: (delta) => {
       recordLocalTaxAccrualInRuntime(rt, delta);
+    },
+    recordLocalMaintenanceAccrual: (delta) => {
+      recordLocalMaintenanceAccrualInRuntime(rt, delta);
+    },
+    recordBudgetByServiceChange: (budget) => {
+      recordBudgetByServiceChangeInRuntime(rt, budget);
     },
     syncNow,
     onHide: () => runOnHide(rt, syncNow),

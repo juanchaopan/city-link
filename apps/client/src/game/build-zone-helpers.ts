@@ -1,4 +1,5 @@
 import type {
+  BudgetByService,
   SyncBuilding,
   SyncChanges,
   SyncConstruction,
@@ -40,6 +41,7 @@ export interface BuildSyncBatchInput {
   readonly taxReportedByClass?: TaxByClass;
   readonly expenseReported?: number;
   readonly changes?: Partial<SyncChanges>;
+  readonly budgetByService?: BudgetByService;
   readonly flushImmediately?: boolean;
   readonly rolledBackForestTiles?: number;
 }

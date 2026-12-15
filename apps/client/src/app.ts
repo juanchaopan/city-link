@@ -135,13 +135,8 @@ export function bindPlatformEvents(
   };
 }
 
-export interface StartAppOptions {
-  /** 仅本地内存演示入口启用：待 `#32` 造厂工具上线后移除。 */
-  readonly enableDemoStarterUtilities?: boolean;
-}
-
 /** 组装各层并启动。网页版和微信版共用这里，只是传入的 platform 不同。 */
-export async function startApp(platform: Platform, options?: StartAppOptions): Promise<void> {
+export async function startApp(platform: Platform): Promise<void> {
   const app = await createStage(platform, tokens.color.navy);
   const { width, height } = platform.viewport();
   const insets = platform.safeInsets();
@@ -162,7 +157,6 @@ export async function startApp(platform: Platform, options?: StartAppOptions): P
     },
     now: () => platform.now(),
     monotonicNow: () => platform.monotonicNow(),
-    enableDemoStarterUtilities: options?.enableDemoStarterUtilities,
   });
 
   const rootView = createRootView(metrics, controller.store, createUiActions(controller, platform));
