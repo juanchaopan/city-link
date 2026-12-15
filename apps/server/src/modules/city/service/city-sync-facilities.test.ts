@@ -316,7 +316,9 @@ describe('city.sync 设施气候地形核验、协议 v7 budgetByService 持久�
     const after2 = mustPresent(server.database.cities.get(c.cityId), 'cityAfter2');
     expect(after2.budget_by_service).toEqual(highBudget);
 
-    // 第 3 次同步（跨 20 分钟离线门槛，v7 切到 low 档预算）：离线维护费按 low 档计算，且持久化 low 档
+    // 第 3 次同步（跨 20 分钟离线门槛，v7 切到 low 档预算）：
+    // 离线账单严格按离开时的 high 档预算核算（不得被重连上报的新 low 预算追溯降费），
+    // 新 low 档预算持久化后仅作用于本次同步后的在线阶段与后续同步。
     const lowBudget: BudgetByService = {
       police: 'low',
       fire: 'low',
@@ -342,6 +344,10 @@ describe('city.sync 设施气候地形核验、协议 v7 budgetByService 持久�
     expect(sync3.ok).toBe(true);
     if (!sync3.ok) return;
     const res3 = citySyncResultSchema.parse(sync3.data);
+    expect(res3.offlineClaim?.maintenance).toBe(expectedHighHourly * 20);
+    const after3 = mustPresent(server.database.cities.get(c.cityId), 'cityAfter3');
+    expect(after3.budget_by_service).toEqual(lowBudget);
+
     const policeLowDaily = mulDivFloor(
       pubPolice.fixedDailyMaintenance + 16 * pubPolice.perCoveredPopDailyMaintenance,
       BALANCE_CONFIG_V1.money.budgetMaintMultipliersBps.low,
@@ -351,10 +357,33 @@ describe('city.sync 设施气候地形核验、协议 v7 budgetByService 持久�
       roadDaily + policeLowDaily,
       BALANCE_CONFIG_V1.time.calendar.gameHoursPerDay,
     );
-    expect(res3.offlineClaim?.maintenance).toBe(expectedLowHourly * 20);
-    expect(
-      mustPresent(server.database.cities.get(c.cityId), 'cityAfter3').budget_by_service,
-    ).toEqual(lowBudget);
+    const vf3 = decodeVerifiedState(
+      mustPresent(
+        server.database.verifiedFiles.get(mustPresent(after3.verified_file, 'vf3')),
+        'vf3Bytes',
+      ),
+    );
+    expect(vf3.totals.hourlyMaintenanceFloor).toBe(expectedLowHourly);
+
+    // 第 4 次同步（再次跨 20 分钟离线）：此时离开时已持久化 lowBudget，离线账单按 low 档核算
+    nowMs += 20 * 60_000;
+    const sync4 = await server.call(
+      makeSyncReq(
+        {
+          cityId: c.cityId,
+          sessionId: c.sessionId,
+          batchId: 'b-v7-offline-after-low',
+          syncSeq: 3,
+          clientSentAt: nowMs,
+        },
+        {},
+      ),
+      openid,
+    );
+    expect(sync4.ok).toBe(true);
+    if (!sync4.ok) return;
+    const res4 = citySyncResultSchema.parse(sync4.data);
+    expect(res4.offlineClaim?.maintenance).toBe(expectedLowHourly * 20);
   });
 
   it('服务端按 slot.climate 与地形缓存拦截错气候奖励建筑与非法地形水厂/风电/中央公园，并派生 city_summary.reward_attraction', async () => {

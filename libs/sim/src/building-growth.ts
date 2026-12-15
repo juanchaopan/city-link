@@ -59,6 +59,7 @@ import type { BuildingDenseIndex } from './sim-helpers';
 import {
   allocateObjectId,
   getRoadSegmentTiles,
+  isTileReservedByPendingUpgrade,
   markBuildingDerivedDirty,
   setForestCleared,
   setZoneForestPaid,
@@ -140,7 +141,8 @@ function isTileEmptyOfInfra(state: CitySimState, tile: number): boolean {
     u32At(state.groundRoadGrid, tile) === 0 &&
     u32At(state.elevatedRoadGrid, tile) === 0 &&
     u32At(state.facilityGrid, tile) === 0 &&
-    u32At(state.railGrid, tile) === 0
+    u32At(state.railGrid, tile) === 0 &&
+    !isTileReservedByPendingUpgrade(state, tile & 255, tile >> 8)
   );
 }
 

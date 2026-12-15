@@ -24,6 +24,8 @@ import type { ClearedForestRun, TaxRateByClass } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE, CURRENCY_SUBUNIT_PER_YUAN } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { integerSqrt } from './config/validate-helpers';
+import { createFacilityTerrainBatchCache, getFacilitySpec } from './facility-catalog';
+import type { FacilityFootprintRect } from './facility-catalog';
 import {
   ceilDiv,
   clampInt,
@@ -67,9 +69,12 @@ import {
 import type { AppliedZoneChanges, BudgetByService, PolicyTier } from './sync-costs';
 import {
   classifyFacilityMutation,
+  computeBaselineUtilityUpgradeMaxCost,
   computeFacilityMutationCost,
   computeFacilityMutationDurationSec,
   computeUtilityUpgradeMinDurationSec,
+  isUtilityUpgradeTargetLevelUnlocked,
+  MAX_INCOMING_FACILITY_BRUSH_TILES,
   validateFacilityUpsertAllowed,
 } from './sync-facility-verify';
 import type { FacilityMutationKind, FacilityVerifyClipReason } from './sync-facility-verify';
@@ -349,6 +354,15 @@ function isSettledRoadUpgrade(
   return encodeRoadLevelCode(road.grade, road.elevated) === c.toLevel;
 }
 
+function isSettledFacilityUpgrade(
+  c: SyncConstruction,
+  objectsMap: ReadonlyMap<number, SyncFacilityObject>,
+): boolean {
+  if (c.kind !== 'upgrade') return false;
+  const obj = objectsMap.get(c.objectId);
+  return obj?.status === 'active' && obj.level === c.toLevel;
+}
+
 function pruneExpiredSettledConstructions(
   constructionsMap: Map<number, SyncConstruction>,
   entityMaps: {
@@ -361,7 +375,9 @@ function pruneExpiredSettledConstructions(
   for (const [id, c] of constructionsMap.entries()) {
     if (
       serverNow > c.undoUntil &&
-      (isSettledRoadUpgrade(c, entityMaps.roadsMap) || isZoneUndoWindowConstruction(c, entityMaps))
+      (isSettledRoadUpgrade(c, entityMaps.roadsMap) ||
+        isSettledFacilityUpgrade(c, entityMaps.objectsMap) ||
+        isZoneUndoWindowConstruction(c, entityMaps))
     ) {
       constructionsMap.delete(id);
     }
@@ -702,6 +718,40 @@ function cancelRoadUpgradeConstruction(
   return refund;
 }
 
+function canRollbackCompletedPlantUpgrade(
+  prev: SyncConstruction,
+  obj: SyncFacilityObject,
+  ctx: ConstructionsCancelContext,
+): boolean {
+  if (obj.status !== 'active' || obj.kind !== 'utility_plant') return false;
+  const isServerCancelled = ctx.serverCancelledIds?.has(prev.id) ?? false;
+  if (ctx.serverNow > prev.undoUntil && !isServerCancelled) return false;
+  return prev.fromLevel >= 1 && prev.fromLevel < obj.level && obj.level === prev.toLevel;
+}
+
+function cancelFacilityUpgradeConstruction(
+  prev: SyncConstruction,
+  obj: SyncFacilityObject,
+  ctx: ConstructionsCancelContext,
+  refund: number,
+): number {
+  if (obj.status === 'upgrading') {
+    ctx.objectsMap.set(prev.objectId, { ...obj, status: 'active' });
+    return refund;
+  }
+  if (!canRollbackCompletedPlantUpgrade(prev, obj, ctx)) {
+    return 0;
+  }
+  const fp = getFacilitySpec('utility_plant', obj.subtype, prev.fromLevel, ctx.config)?.footprint;
+  ctx.objectsMap.set(prev.objectId, {
+    ...obj,
+    status: 'active',
+    level: prev.fromLevel,
+    ...(fp ? { width: fp.width, depth: fp.depth } : {}),
+  });
+  return refund;
+}
+
 function cancelUpgradeConstruction(
   prev: SyncConstruction,
   ctx: ConstructionsCancelContext,
@@ -709,15 +759,7 @@ function cancelUpgradeConstruction(
 ): number {
   const obj = ctx.objectsMap.get(prev.objectId);
   if (obj) {
-    if (obj.status !== 'upgrading') {
-      return 0;
-    }
-    if (prev.toLevel > prev.fromLevel && obj.level >= prev.toLevel) {
-      return 0;
-    }
-    const restoredLevel = prev.fromLevel > 0 ? prev.fromLevel : obj.level;
-    ctx.objectsMap.set(prev.objectId, { ...obj, status: 'active', level: restoredLevel });
-    return refund;
+    return cancelFacilityUpgradeConstruction(prev, obj, ctx, refund);
   }
   const road = ctx.roadsMap.get(prev.objectId);
   if (road) {
@@ -1129,6 +1171,13 @@ function collectDedupedObjectSpeedupSec(
   return byObjectId;
 }
 
+interface VerifiedFacilityUpgradeMeta {
+  readonly fromLevel: number;
+  readonly toLevel: number;
+  readonly targetRect: FacilityFootprintRect;
+  readonly durationSec: number;
+}
+
 interface FacilityApplyParams {
   objectsMap: Map<number, SyncFacilityObject>;
   roadsMap: ReadonlyMap<number, SyncRoadSegment>;
@@ -1139,6 +1188,7 @@ interface FacilityApplyParams {
   changes: SyncChanges;
   levelIdx: number;
   cityClimate: Climate | undefined;
+  isBaselineRebuild: boolean;
   windowStart: number;
   serverNow: number;
   objectSpeedupSec: Map<number, number>;
@@ -1147,6 +1197,45 @@ interface FacilityApplyParams {
   clearedForestSet: Set<number>;
   requiredForestOut: Set<number> | undefined;
   config: BalanceConfig;
+}
+
+function fillFacilityOccupancyRect(
+  occupancy: Uint32Array,
+  rect: FacilityFootprintRect,
+  value: number,
+  matchId?: number,
+): void {
+  for (let dy = 0; dy < rect.depth; dy++) {
+    const row = (rect.anchorY + dy) * MAP_GRID_SIZE;
+    for (let dx = 0; dx < rect.width; dx++) {
+      const idx = row + rect.anchorX + dx;
+      if (idx < 0 || idx >= MAP_TILE_COUNT) continue;
+      if (matchId === undefined || occupancy[idx] === matchId) {
+        occupancy[idx] = value;
+      }
+    }
+  }
+}
+
+function buildFacilityOccupancyGrid(
+  objectsMap: ReadonlyMap<number, SyncFacilityObject>,
+): Uint32Array {
+  const occupancy = new Uint32Array(MAP_TILE_COUNT);
+  for (const obj of objectsMap.values()) {
+    fillFacilityOccupancyRect(occupancy, obj, obj.id);
+  }
+  return occupancy;
+}
+
+function collectBaselineUpgradingIds(params: FacilityApplyParams): ReadonlySet<number> | undefined {
+  if (!params.isBaselineRebuild) return undefined;
+  const ids = new Set<number>();
+  for (const c of params.changes.constructionsUpsert) {
+    if (c.kind === 'upgrade' && c.toLevel >= 1 && c.toLevel <= 3) {
+      ids.add(c.objectId);
+    }
+  }
+  return ids;
 }
 
 function deleteConstructionsForObject(
@@ -1173,14 +1262,14 @@ function removeFacilities(params: FacilityApplyParams): void {
 
 function trackFacilityUncoveredForest(
   params: FacilityApplyParams,
-  verified: SyncFacilityObject,
+  targetObj: SyncFacilityObject,
   prev: SyncFacilityObject | undefined,
   facilityUncoveredForestById: Map<number, number>,
 ): void {
   if (!params.terrain || !params.preExistingCovered || !params.requiredForestOut) return;
   const beforeCount = params.requiredForestOut.size;
   collectNewFacilityForestTiles(
-    verified,
+    targetObj,
     prev,
     params.preExistingCovered,
     params.terrain,
@@ -1188,13 +1277,119 @@ function trackFacilityUncoveredForest(
   );
   addCostById(
     facilityUncoveredForestById,
-    verified.id,
+    targetObj.id,
     params.requiredForestOut.size - beforeCount,
   );
 }
 
 function isPlantReplacementMutation(mutation: Exclude<FacilityMutationKind, 'rejected'>): boolean {
   return mutation === 'upgrade' || mutation === 'downgrade' || mutation === 'replace_kind';
+}
+
+function isBrushFacilityKind(kind: SyncFacilityObject['kind']): boolean {
+  return kind === 'park' || kind === 'waste_site';
+}
+
+function updateFacilityOccupancyAfterVerify(
+  occupancy: Uint32Array,
+  prev: SyncFacilityObject | undefined,
+  raw: SyncFacilityObject,
+  verified: SyncFacilityObject,
+): void {
+  if (prev) {
+    fillFacilityOccupancyRect(occupancy, prev, 0, prev.id);
+  }
+  fillFacilityOccupancyRect(occupancy, verified, verified.id);
+  if (verified.status === 'upgrading') {
+    fillFacilityOccupancyRect(occupancy, raw, verified.id);
+  }
+}
+
+function settleAcceptedFacilityOutcome(
+  raw: SyncFacilityObject,
+  prev: SyncFacilityObject | undefined,
+  outcome: VerifiedFacilityOutcome,
+  params: FacilityApplyParams,
+  acc: {
+    facilityBuildCostById: Map<number, number>;
+    facilityUpgradeCostById: Map<number, number>;
+    facilityUpgradeMetaById: Map<number, VerifiedFacilityUpgradeMeta>;
+    facilityUncoveredForestById: Map<number, number>;
+    facilityOccupancy: Uint32Array | undefined;
+  },
+): void {
+  if (outcome.mutation === 'morphed') {
+    deleteConstructionsForObject(params.constructionsMap, outcome.verified.id);
+  } else if (outcome.consumedConstructionId !== undefined) {
+    const consumed = params.constructionsMap.get(outcome.consumedConstructionId);
+    if (!consumed || params.serverNow > consumed.undoUntil) {
+      params.constructionsMap.delete(outcome.consumedConstructionId);
+    }
+  }
+  if (isPlantReplacementMutation(outcome.mutation) && prev !== undefined) {
+    addCostById(acc.facilityUpgradeCostById, outcome.verified.id, outcome.buildCost);
+    acc.facilityUpgradeMetaById.set(outcome.verified.id, {
+      fromLevel: prev.level,
+      toLevel: raw.level,
+      targetRect: {
+        anchorX: raw.anchorX,
+        anchorY: raw.anchorY,
+        width: raw.width,
+        depth: raw.depth,
+      },
+      durationSec: outcome.durationSec,
+    });
+  } else {
+    addCostById(acc.facilityBuildCostById, outcome.verified.id, outcome.buildCost);
+  }
+  trackFacilityUncoveredForest(params, raw, prev, acc.facilityUncoveredForestById);
+  if (acc.facilityOccupancy) {
+    updateFacilityOccupancyAfterVerify(acc.facilityOccupancy, prev, raw, outcome.verified);
+  }
+  params.objectsMap.set(outcome.verified.id, outcome.verified);
+}
+
+function tryReserveBrushTileBudget(
+  raw: SyncFacilityObject,
+  prev: SyncFacilityObject | undefined,
+  budget: { used: number; max: number },
+  clips: ClipCollector,
+): boolean {
+  if (prev || !isBrushFacilityKind(raw.kind)) return true;
+  const area = Math.max(0, raw.width) * Math.max(0, raw.depth);
+  if (budget.used + area > budget.max) {
+    clips.add('FACILITY_REJECTED');
+    return false;
+  }
+  budget.used += area;
+  return true;
+}
+
+function createFacilityBatchContext(params: FacilityApplyParams) {
+  const hasUpserts = params.changes.objectsUpsert.length > 0;
+  const facilityOccupancy = hasUpserts ? buildFacilityOccupancyGrid(params.objectsMap) : undefined;
+  const terrainBatchCache =
+    hasUpserts && params.terrain ? createFacilityTerrainBatchCache() : undefined;
+  const baselineUpgradingIds = hasUpserts ? collectBaselineUpgradingIds(params) : undefined;
+  return {
+    acc: {
+      facilityBuildCostById: new Map<number, number>(),
+      facilityUpgradeCostById: new Map<number, number>(),
+      facilityUpgradeMetaById: new Map<number, VerifiedFacilityUpgradeMeta>(),
+      facilityUncoveredForestById: new Map<number, number>(),
+      facilityOccupancy,
+    },
+    baselineUpgradingIds,
+    brushBudget: {
+      used: 0,
+      max: params.isBaselineRebuild ? MAP_TILE_COUNT : MAX_INCOMING_FACILITY_BRUSH_TILES,
+    },
+    verifyCtx: {
+      ...params,
+      ...(terrainBatchCache ? { terrainBatchCache } : {}),
+      ...(facilityOccupancy ? { facilityOccupancy } : {}),
+    },
+  };
 }
 
 function applyFacilityChanges(
@@ -1206,46 +1401,40 @@ function applyFacilityChanges(
   facilityBuildCostFloor: number;
   facilityBuildCostById: Map<number, number>;
   facilityUpgradeCostById: Map<number, number>;
+  facilityUpgradeMetaById: Map<number, VerifiedFacilityUpgradeMeta>;
   facilityUncoveredForestById: Map<number, number>;
 } {
   const { objectsMap } = params;
   removeFacilities(params);
   let facilityBuildCostFloor = 0;
-  const facilityBuildCostById = new Map<number, number>();
-  const facilityUpgradeCostById = new Map<number, number>();
-  const facilityUncoveredForestById = new Map<number, number>();
+  const { acc, baselineUpgradingIds, brushBudget, verifyCtx } = createFacilityBatchContext(params);
 
   for (const raw of params.changes.objectsUpsert) {
-    if (!validateFacilityUpsertAllowed(raw, params, clips)) {
-      continue;
-    }
     const prev = objectsMap.get(raw.id);
-    const outcome = verifySingleFacility(raw, prev, params, clips);
+    if (!tryReserveBrushTileBudget(raw, prev, brushBudget, clips)) continue;
+    if (!validateFacilityUpsertAllowed(raw, verifyCtx, clips)) continue;
+    const outcome = verifySingleFacility(
+      raw,
+      prev,
+      { ...params, isBaselineUpgrading: baselineUpgradingIds?.has(raw.id) ?? false },
+      clips,
+    );
     if (!outcome) {
       clips.add('FACILITY_REJECTED');
       continue;
     }
-    if (outcome.mutation === 'morphed') {
-      deleteConstructionsForObject(params.constructionsMap, outcome.verified.id);
-    } else if (outcome.consumedConstructionId !== undefined) {
-      params.constructionsMap.delete(outcome.consumedConstructionId);
-    }
     facilityBuildCostFloor += outcome.buildCost;
-    const costPool = isPlantReplacementMutation(outcome.mutation)
-      ? facilityUpgradeCostById
-      : facilityBuildCostById;
-    addCostById(costPool, outcome.verified.id, outcome.buildCost);
-    trackFacilityUncoveredForest(params, outcome.verified, prev, facilityUncoveredForestById);
-    objectsMap.set(outcome.verified.id, outcome.verified);
+    settleAcceptedFacilityOutcome(raw, prev, outcome, params, acc);
   }
 
   return {
     objects: sortedValuesById(objectsMap),
     objectsMap,
     facilityBuildCostFloor,
-    facilityBuildCostById,
-    facilityUpgradeCostById,
-    facilityUncoveredForestById,
+    facilityBuildCostById: acc.facilityBuildCostById,
+    facilityUpgradeCostById: acc.facilityUpgradeCostById,
+    facilityUpgradeMetaById: acc.facilityUpgradeMetaById,
+    facilityUncoveredForestById: acc.facilityUncoveredForestById,
   };
 }
 
@@ -1260,11 +1449,10 @@ function resolvePrematureUpgrade(
   finishAt: number,
   clips: ClipCollector,
 ): FacilityCompletionResult {
-  if (rawStatus === 'active') {
+  if (rawStatus === 'active' || rawStatus === 'demolishing') {
     clips.add('PREMATURE_COMPLETION');
-    return { status: 'upgrading', finishAt, keepPrevSpec: true };
   }
-  return { status: rawStatus, finishAt, keepPrevSpec: true };
+  return { status: 'upgrading', finishAt, keepPrevSpec: true };
 }
 
 function resolvePrematureFacility(
@@ -1273,6 +1461,7 @@ function resolvePrematureFacility(
     prev: SyncFacilityObject | undefined;
     mutation: Exclude<FacilityMutationKind, 'rejected'>;
     prevOperational: boolean;
+    isBaselineUpgrading: boolean;
     finishAt: number;
   },
   clips: ClipCollector,
@@ -1284,6 +1473,13 @@ function resolvePrematureFacility(
   ) {
     return resolvePrematureUpgrade(params.raw.status, params.finishAt, clips);
   }
+  if (
+    params.isBaselineUpgrading &&
+    params.raw.kind === 'utility_plant' &&
+    params.raw.status === 'upgrading'
+  ) {
+    return { status: 'upgrading', finishAt: params.finishAt, keepPrevSpec: false };
+  }
   if (isObjectOperational(params.raw.status)) {
     // 未到服务端认定完工时刻却上报任何生效状态（active / upgrading / demolishing），一律强制降回在建态。
     clips.add('PREMATURE_COMPLETION');
@@ -1292,11 +1488,41 @@ function resolvePrematureFacility(
   return { status: params.raw.status, finishAt: params.finishAt, keepPrevSpec: false };
 }
 
+function resolveUnchangedOperationalStatus(
+  prevStatus: SyncFacilityObject['status'],
+  rawStatus: SyncFacilityObject['status'],
+): SyncFacilityObject['status'] {
+  if (rawStatus === 'demolishing') return 'demolishing';
+  if (prevStatus === 'demolishing' && rawStatus === 'active') return 'active';
+  return prevStatus;
+}
+
+function resolveOperationalFacilityShortcut(
+  raw: SyncFacilityObject,
+  prev: SyncFacilityObject | undefined,
+  mutation: Exclude<FacilityMutationKind, 'rejected'>,
+  finishAt: number,
+): FacilityCompletionResult | undefined {
+  if (!prev || !isObjectOperational(prev.status)) return undefined;
+  if (mutation === 'unchanged') {
+    return {
+      status: resolveUnchangedOperationalStatus(prev.status, raw.status),
+      finishAt,
+      keepPrevSpec: false,
+    };
+  }
+  if (isPlantReplacementMutation(mutation) && raw.status === 'upgrading') {
+    return { status: 'upgrading', finishAt, keepPrevSpec: true };
+  }
+  return undefined;
+}
+
 function resolveFacilityCompletion(
   params: {
     raw: SyncFacilityObject;
     prev: SyncFacilityObject | undefined;
     mutation: Exclude<FacilityMutationKind, 'rejected'>;
+    isBaselineUpgrading: boolean;
     startedAt: number;
     minFinishAt: number;
     serverNow: number;
@@ -1308,17 +1534,22 @@ function resolveFacilityCompletion(
     finishAt = params.minFinishAt;
     clips.add('FINISH_AT_CLAMPED');
   }
-  const prevOperational = params.prev !== undefined && isObjectOperational(params.prev.status);
-  if (params.mutation === 'unchanged' && prevOperational) {
-    return { status: params.raw.status, finishAt, keepPrevSpec: false };
-  }
+  const shortcut = resolveOperationalFacilityShortcut(
+    params.raw,
+    params.prev,
+    params.mutation,
+    finishAt,
+  );
+  if (shortcut) return shortcut;
   if (params.minFinishAt > params.serverNow) {
+    const prevOperational = params.prev !== undefined && isObjectOperational(params.prev.status);
     return resolvePrematureFacility(
       {
         raw: params.raw,
         prev: params.prev,
         mutation: params.mutation,
         prevOperational,
+        isBaselineUpgrading: params.isBaselineUpgrading,
         finishAt,
       },
       clips,
@@ -1362,6 +1593,7 @@ function findPendingUpgradeConstruction(
 
 interface SingleFacilityVerifyParams {
   constructionsMap: Map<number, SyncConstruction>;
+  isBaselineUpgrading: boolean;
   windowStart: number;
   serverNow: number;
   objectSpeedupSec: Map<number, number>;
@@ -1371,6 +1603,7 @@ interface SingleFacilityVerifyParams {
 interface VerifiedFacilityOutcome {
   verified: SyncFacilityObject;
   buildCost: number;
+  durationSec: number;
   mutation: Exclude<FacilityMutationKind, 'rejected'>;
   consumedConstructionId: number | undefined;
 }
@@ -1432,14 +1665,14 @@ function verifySingleFacility(
     clips,
   );
   const speedupMs = (params.objectSpeedupSec.get(raw.id) ?? 0) * MS_PER_SEC;
-  const durationMs =
-    computeFacilityMutationDurationSec(raw, prev, mutation, params.config) * MS_PER_SEC;
-  const minFinishAt = computeMinFinishAt(startedAt, durationMs, speedupMs);
+  const durationSec = computeFacilityMutationDurationSec(raw, prev, mutation, params.config);
+  const minFinishAt = computeMinFinishAt(startedAt, durationSec * MS_PER_SEC, speedupMs);
   const completion = resolveFacilityCompletion(
     {
       raw,
       prev,
       mutation,
+      isBaselineUpgrading: params.isBaselineUpgrading,
       startedAt,
       minFinishAt,
       serverNow: params.serverNow,
@@ -1449,6 +1682,7 @@ function verifySingleFacility(
   return {
     verified: buildVerifiedFacilityObject(raw, prev, startedAt, completion),
     buildCost,
+    durationSec,
     mutation,
     consumedConstructionId:
       activeUpgrade && !completion.keepPrevSpec ? activeUpgrade.id : undefined,
@@ -1502,6 +1736,8 @@ interface ConstructionsUpsertContext {
   roadUpgradeCostFloor: { value: number };
   effectiveClearedForestTiles: number;
   roadUncoveredForestById: ReadonlyMap<number, number>;
+  facilityUncoveredForestById: ReadonlyMap<number, number>;
+  facilityUpgradeMetaById: ReadonlyMap<number, VerifiedFacilityUpgradeMeta>;
   cityLevel: number;
   terrain: SimTerrainView | undefined;
   occupancy: MutableRoadOccupancy | undefined;
@@ -1554,12 +1790,12 @@ function doesRoadOverlapVacating(
 }
 
 function doesFacilityOverlapVacating(
-  obj: SyncFacilityObject,
+  rect: FacilityFootprintRect,
   vacating: readonly SyncBuilding[],
 ): boolean {
   for (const b of vacating) {
-    const overlapX = obj.anchorX < b.anchorX + b.width && obj.anchorX + obj.width > b.anchorX;
-    const overlapY = obj.anchorY < b.anchorY + b.depth && obj.anchorY + obj.depth > b.anchorY;
+    const overlapX = rect.anchorX < b.anchorX + b.width && rect.anchorX + rect.width > b.anchorX;
+    const overlapY = rect.anchorY < b.anchorY + b.depth && rect.anchorY + rect.depth > b.anchorY;
     if (overlapX && overlapY) return true;
   }
   return false;
@@ -1614,6 +1850,23 @@ function resolveFacilityConstructionBaseSec(
   return getFacilityConstructionSec(obj, config);
 }
 
+function resolveFacilityConstructionDurationMs(
+  item: Pick<SyncConstruction, 'objectId' | 'kind' | 'fromLevel' | 'toLevel'>,
+  obj: SyncFacilityObject,
+  ctx: ConstructionsUpsertContext,
+): number {
+  const upgradeMeta =
+    item.kind === 'upgrade' ? ctx.facilityUpgradeMetaById.get(item.objectId) : undefined;
+  const footprintRect = upgradeMeta?.targetRect ?? obj;
+  const baseSec = upgradeMeta
+    ? upgradeMeta.durationSec
+    : resolveFacilityConstructionBaseSec(item, obj, ctx.config);
+  const sec = doesFacilityOverlapVacating(footprintRect, ctx.vacatingBuildings)
+    ? Math.max(baseSec, ctx.config.time.constructionSec.expropriateOrDisconnectVacate)
+    : baseSec;
+  return sec * MS_PER_SEC;
+}
+
 function resolveConstructionDurationMs(
   item: Pick<SyncConstruction, 'id' | 'objectId' | 'kind' | 'fromLevel' | 'toLevel' | 'paid'>,
   ctx: ConstructionsUpsertContext,
@@ -1625,21 +1878,64 @@ function resolveConstructionDurationMs(
     return tiles * ctx.config.time.constructionSec.clearForestPerTile * MS_PER_SEC;
   }
   const obj = ctx.objectsMap.get(item.objectId);
-  if (obj) {
-    const baseSec = resolveFacilityConstructionBaseSec(item, obj, ctx.config);
-    const sec = doesFacilityOverlapVacating(obj, ctx.vacatingBuildings)
-      ? Math.max(baseSec, ctx.config.time.constructionSec.expropriateOrDisconnectVacate)
-      : baseSec;
-    return sec * MS_PER_SEC;
-  }
+  if (obj) return resolveFacilityConstructionDurationMs(item, obj, ctx);
   const road = ctx.roadsMap.get(item.objectId);
-  if (road) {
-    return resolveRoadConstructionDurationSec(item, road, ctx) * MS_PER_SEC;
-  }
+  if (road) return resolveRoadConstructionDurationSec(item, road, ctx) * MS_PER_SEC;
   if (isZoneUndoWindowConstruction(item, ctx)) {
     return ctx.config.time.operation.undoWindowSec * MS_PER_SEC;
   }
   return 0;
+}
+
+function shouldClampSplitUpgradeDuration(
+  itemKind: SyncConstruction['kind'],
+  obj: SyncFacilityObject,
+  hasUpgradeMeta: boolean,
+  isBaselineRebuild: boolean,
+): boolean {
+  return (
+    itemKind === 'upgrade' &&
+    !hasUpgradeMeta &&
+    !isBaselineRebuild &&
+    obj.status === 'upgrading' &&
+    obj.finishAt >= obj.startedAt
+  );
+}
+
+function resolveFacilityMaxDurationMs(
+  item: Pick<SyncConstruction, 'objectId' | 'kind' | 'fromLevel' | 'toLevel'>,
+  obj: SyncFacilityObject,
+  durationMs: number,
+  ctx: ConstructionsUpsertContext,
+): number {
+  const upgradeMeta =
+    item.kind === 'upgrade' ? ctx.facilityUpgradeMetaById.get(item.objectId) : undefined;
+  const facForestTiles = ctx.facilityUncoveredForestById.get(item.objectId) ?? 0;
+  const forestExtraMs =
+    facForestTiles * ctx.config.time.constructionSec.clearForestPerTile * MS_PER_SEC;
+  const verifiedToLevel = upgradeMeta ? upgradeMeta.toLevel : item.toLevel;
+  const fullSec =
+    item.kind === 'upgrade' && verifiedToLevel > 0
+      ? getFacilityConstructionSec({ ...obj, level: verifiedToLevel }, ctx.config)
+      : 0;
+  let maxMs = Math.max(durationMs, fullSec * MS_PER_SEC) + forestExtraMs;
+  if (doesFacilityOverlapVacating(upgradeMeta?.targetRect ?? obj, ctx.vacatingBuildings)) {
+    maxMs = Math.max(
+      maxMs,
+      ctx.config.time.constructionSec.expropriateOrDisconnectVacate * MS_PER_SEC,
+    );
+  }
+  if (
+    shouldClampSplitUpgradeDuration(
+      item.kind,
+      obj,
+      upgradeMeta !== undefined,
+      ctx.isBaselineRebuild,
+    )
+  ) {
+    maxMs = Math.min(maxMs, Math.max(durationMs, obj.finishAt - obj.startedAt));
+  }
+  return maxMs;
 }
 
 function resolveMaxConstructionDurationMs(
@@ -1658,12 +1954,7 @@ function resolveMaxConstructionDurationMs(
   }
   const obj = ctx.objectsMap.get(item.objectId);
   if (obj) {
-    const fullSec =
-      item.kind === 'upgrade' && item.toLevel > 0
-        ? getFacilityConstructionSec({ ...obj, level: item.toLevel }, ctx.config)
-        : 0;
-    const vacateMs = ctx.config.time.constructionSec.expropriateOrDisconnectVacate * MS_PER_SEC;
-    return Math.max(durationMs, fullSec * MS_PER_SEC, vacateMs);
+    return resolveFacilityMaxDurationMs(item, obj, durationMs, ctx);
   }
   return durationMs;
 }
@@ -1747,19 +2038,28 @@ function consumeFromCostMap(map: Map<number, number>, id: number, requested: num
   return taken;
 }
 
+function consumeBuildForestCostForObject(
+  objectId: number,
+  needed: number,
+  ctx: ConstructionsUpsertContext,
+): number {
+  if (needed <= 0) return 0;
+  const ownAvail = ctx.remainingBuildForestCostById.get(objectId) ?? 0;
+  const fromForest = Math.min(needed, ctx.remainingBuildForestCost.value, ownAvail);
+  if (fromForest > 0) {
+    ctx.remainingBuildForestCostById.set(objectId, ownAvail - fromForest);
+    ctx.remainingBuildForestCost.value -= fromForest;
+  }
+  return fromForest;
+}
+
 function allocateBuildConstructionPaid(
   raw: SyncConstruction,
   ctx: ConstructionsUpsertContext,
 ): number {
   let paid = consumeFromCostMap(ctx.remainingBuildCostByObjectId, raw.objectId, raw.paid);
   if (paid < raw.paid && (ctx.roadsMap.has(raw.objectId) || ctx.objectsMap.has(raw.objectId))) {
-    const ownAvail = ctx.remainingBuildForestCostById.get(raw.objectId) ?? 0;
-    const fromForest = Math.min(raw.paid - paid, ctx.remainingBuildForestCost.value, ownAvail);
-    if (fromForest > 0) {
-      ctx.remainingBuildForestCostById.set(raw.objectId, ownAvail - fromForest);
-      ctx.remainingBuildForestCost.value -= fromForest;
-      paid += fromForest;
-    }
+    paid += consumeBuildForestCostForObject(raw.objectId, raw.paid - paid, ctx);
   }
   return paid;
 }
@@ -1777,6 +2077,9 @@ function allocateConstructionPaid(
     ctx.remainingIndependentClearForestCost.value -= paid;
   } else if (raw.kind === 'upgrade') {
     paid = consumeFromCostMap(ctx.remainingUpgradeCostByObjectId, raw.objectId, raw.paid);
+    if (paid < raw.paid && ctx.objectsMap.has(raw.objectId)) {
+      paid += consumeBuildForestCostForObject(raw.objectId, raw.paid - paid, ctx);
+    }
   } else if (isZoneUndoWindowConstruction(raw, ctx)) {
     paid = Math.min(raw.paid, ctx.remainingZoneBuildCost.value);
     ctx.remainingZoneBuildCost.value -= paid;
@@ -1796,6 +2099,18 @@ function hasPendingRoadUpgrade(
 ): boolean {
   for (const c of constructionsMap.values()) {
     if (c.objectId === roadId && c.kind === 'upgrade' && c.toLevel !== currentLevel) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasPendingFacilityUpgrade(
+  constructionsMap: ReadonlyMap<number, SyncConstruction>,
+  objectId: number,
+): boolean {
+  for (const c of constructionsMap.values()) {
+    if (c.objectId === objectId && c.kind === 'upgrade') {
       return true;
     }
   }
@@ -1833,6 +2148,45 @@ function prepareRoadUpgradeConstruction(
   return { accepted: true, fromLevel: authoritativeFromLevel };
 }
 
+function prepareFacilityUpgradeConstruction(
+  raw: SyncConstruction,
+  ctx: ConstructionsUpsertContext,
+): { accepted: true; fromLevel: number; toLevel: number } | { accepted: false } {
+  if (raw.kind !== 'upgrade') {
+    return { accepted: true, fromLevel: raw.fromLevel, toLevel: raw.toLevel };
+  }
+  const obj = ctx.objectsMap.get(raw.objectId);
+  if (!obj) {
+    return { accepted: true, fromLevel: raw.fromLevel, toLevel: raw.toLevel };
+  }
+  if (hasPendingFacilityUpgrade(ctx.constructionsMap, obj.id)) {
+    return { accepted: false };
+  }
+  const verifiedMeta = ctx.facilityUpgradeMetaById.get(obj.id);
+  if (verifiedMeta) {
+    return { accepted: true, fromLevel: verifiedMeta.fromLevel, toLevel: verifiedMeta.toLevel };
+  }
+  if (
+    obj.status !== 'upgrading' ||
+    !isUtilityUpgradeTargetLevelUnlocked(obj, raw.toLevel, ctx.cityLevel, ctx.config)
+  ) {
+    return { accepted: false };
+  }
+  if (ctx.isBaselineRebuild) {
+    const { maxUpgradeCost, maxExpansionTiles } = computeBaselineUtilityUpgradeMaxCost(
+      obj,
+      raw.toLevel,
+      ctx.cityLevel,
+      ctx.config,
+    );
+    const forestAllowance =
+      Math.min(maxExpansionTiles, ctx.effectiveClearedForestTiles) *
+      ctx.config.money.clearForestPerTile;
+    addCostById(ctx.remainingUpgradeCostByObjectId, obj.id, maxUpgradeCost + forestAllowance);
+  }
+  return { accepted: true, fromLevel: obj.level, toLevel: raw.toLevel };
+}
+
 function recordVerifiedZoneUndoWindow(
   normalized: SyncConstruction,
   undoUntil: number,
@@ -1863,7 +2217,19 @@ function insertNewConstruction(
     clips.add('CONSTRUCTION_REJECTED');
     return;
   }
-  const normalized: SyncConstruction = { ...raw, fromLevel: roadUpgrade.fromLevel };
+  const facUpgrade = prepareFacilityUpgradeConstruction(
+    { ...raw, fromLevel: roadUpgrade.fromLevel },
+    ctx,
+  );
+  if (!facUpgrade.accepted) {
+    clips.add('CONSTRUCTION_REJECTED');
+    return;
+  }
+  const normalized: SyncConstruction = {
+    ...raw,
+    fromLevel: facUpgrade.fromLevel,
+    toLevel: facUpgrade.toLevel,
+  };
   const startedAt = resolveVerifiedStartedAt(
     normalized.startedAt,
     undefined,
@@ -2657,6 +3023,7 @@ interface CoreEntityApplyResult {
   facilityBuildCostFloor: number;
   facilityBuildCostById: Map<number, number>;
   facilityUpgradeCostById: Map<number, number>;
+  facilityUpgradeMetaById: Map<number, VerifiedFacilityUpgradeMeta>;
   facilityUncoveredForestById: Map<number, number>;
   constructionsMap: Map<number, SyncConstruction>;
   zoneUndoWindowsMap: Map<number, VerifiedZoneUndoWindow>;
@@ -2891,6 +3258,7 @@ function applyInfraAndFacilities(
       constructionsMap: init.constructionsMap,
       levelIdx: params.levelIdx,
       cityClimate: params.cityClimate,
+      isBaselineRebuild: params.isBaselineRebuild ?? false,
       windowStart: params.windowStart,
       objectSpeedupSec,
     },
@@ -2981,14 +3349,13 @@ function buildForestCostMap(
   return map;
 }
 
-function applyConstructionsAfterBuildings(
+function buildConstructionsUpsertContext(
   params: EntityChangesParams,
   core: CoreEntityApplyResult,
   buildings: readonly SyncBuilding[],
   zoneInfo: { zoneResult: AppliedZoneChanges; newlyZonedForestTiles: number },
-  clips: ClipCollector,
-): { clearForestCostFloor: number; roadUpgradeCostFloor: number; nextPaidForestCredit: number } {
-  const forest = reconcileForestClearing(params, core);
+  forest: ReturnType<typeof reconcileForestClearing>,
+): { upsertCtx: ConstructionsUpsertContext; roadUpgradeCostFloor: { value: number } } {
   const perForestTile = params.config.money.clearForestPerTile;
   const roadUpgradeCostFloor = { value: 0 };
   const isBaselineRebuild = params.isBaselineRebuild ?? false;
@@ -2997,9 +3364,9 @@ function applyConstructionsAfterBuildings(
     forestTilesPaid: zoneInfo.newlyZonedForestTiles,
     consumed: false,
   };
-  applyConstructionsUpsert(
-    params.changes.constructionsUpsert,
-    {
+  return {
+    roadUpgradeCostFloor,
+    upsertCtx: {
       constructionsMap: core.constructionsMap,
       zoneUndoWindowsMap: core.zoneUndoWindowsMap,
       batchZoneUndoDiff,
@@ -3025,6 +3392,8 @@ function applyConstructionsAfterBuildings(
       roadUpgradeCostFloor,
       effectiveClearedForestTiles: forest.effectiveClearedForestTiles,
       roadUncoveredForestById: core.infra.roadUncoveredForestById,
+      facilityUncoveredForestById: core.facilityUncoveredForestById,
+      facilityUpgradeMetaById: core.facilityUpgradeMetaById,
       cityLevel: params.levelIdx + 1,
       terrain: params.terrain,
       occupancy: core.infra.occupancy,
@@ -3033,8 +3402,25 @@ function applyConstructionsAfterBuildings(
       adSpeedups: params.adSpeedups,
       config: params.config,
     },
-    clips,
+  };
+}
+
+function applyConstructionsAfterBuildings(
+  params: EntityChangesParams,
+  core: CoreEntityApplyResult,
+  buildings: readonly SyncBuilding[],
+  zoneInfo: { zoneResult: AppliedZoneChanges; newlyZonedForestTiles: number },
+  clips: ClipCollector,
+): { clearForestCostFloor: number; roadUpgradeCostFloor: number; nextPaidForestCredit: number } {
+  const forest = reconcileForestClearing(params, core);
+  const { upsertCtx, roadUpgradeCostFloor } = buildConstructionsUpsertContext(
+    params,
+    core,
+    buildings,
+    zoneInfo,
+    forest,
   );
+  applyConstructionsUpsert(params.changes.constructionsUpsert, upsertCtx, clips);
   return {
     clearForestCostFloor: forest.clearForestCostFloor,
     roadUpgradeCostFloor: roadUpgradeCostFloor.value,

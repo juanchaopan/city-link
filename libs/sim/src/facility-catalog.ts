@@ -69,6 +69,17 @@ export interface FacilityTerrainCheckResult {
   readonly mountainTileCount?: number;
 }
 
+/** 单次批量设施地形校验中复用的湖泊面积判定缓存（同一片湖泊连通分量绝不重复 BFS）。 */
+export interface FacilityTerrainBatchCache {
+  readonly largeLakeByTile: Map<number, boolean>;
+  largeLakeMinTiles: number;
+}
+
+/** 构造单次批量设施地形校验复用的湖泊面积判定缓存。 */
+export function createFacilityTerrainBatchCache(): FacilityTerrainBatchCache {
+  return { largeLakeByTile: new Map<number, boolean>(), largeLakeMinTiles: -1 };
+}
+
 /** 中央公园纯空地检查所需的格子占用只读视图（`CitySimState` 原生满足）。 */
 export interface CentralParkOccupancyView {
   readonly zoneGrid: Uint8Array;
@@ -688,10 +699,33 @@ function somePerimeterTile(
   );
 }
 
+function checkCachedLargeLakeTile(
+  terrain: SimTerrainView,
+  nx: number,
+  ny: number,
+  largeLakeMinTiles: number,
+  cache: FacilityTerrainBatchCache,
+): boolean {
+  if (cache.largeLakeMinTiles !== largeLakeMinTiles) {
+    cache.largeLakeByTile.clear();
+    cache.largeLakeMinTiles = largeLakeMinTiles;
+  }
+  const idx = tileIndexOf(nx, ny, terrain.size);
+  const cached = cache.largeLakeByTile.get(idx);
+  if (cached !== undefined) return cached;
+  const visitedCount = measureConnectedLakeArea(terrain, nx, ny, largeLakeMinTiles);
+  const isLarge = visitedCount >= largeLakeMinTiles;
+  for (let i = 0; i < visitedCount; i++) {
+    cache.largeLakeByTile.set(LAKE_BFS_QUEUE[i] ?? 0, isLarge);
+  }
+  return isLarge;
+}
+
 function hasAdjacentSeaOrLargeLake(
   terrain: SimTerrainView,
   rect: FacilityFootprintRect,
   largeLakeMinTiles: number,
+  batchCache?: FacilityTerrainBatchCache,
 ): boolean {
   if (
     somePerimeterTile(
@@ -702,9 +736,10 @@ function hasAdjacentSeaOrLargeLake(
   ) {
     return true;
   }
+  const cache = batchCache ?? createFacilityTerrainBatchCache();
   return somePerimeterTile(terrain, rect, (nx, ny, surfaceByte) => {
     if (decodeTerrainWater(surfaceByte) !== TERRAIN_SURFACE.LAKE) return false;
-    return measureConnectedLakeArea(terrain, nx, ny, largeLakeMinTiles) >= largeLakeMinTiles;
+    return checkCachedLargeLakeTile(terrain, nx, ny, largeLakeMinTiles, cache);
   });
 }
 
@@ -715,6 +750,7 @@ type FlatRuleChecker = (
   rect: FacilityFootprintRect,
   flatHeight: number,
   config: BalanceConfig,
+  batchCache?: FacilityTerrainBatchCache,
 ) => FacilityTerrainCheckResult;
 
 function flatResult(
@@ -777,23 +813,13 @@ const FLAT_RULE_CHECKERS: Readonly<Record<FlatTerrainRule, FlatRuleChecker>> = {
       flatHeight,
       'NEEDS_LAKE',
     ),
-  adjacent_sea_or_large_lake: (terrain, rect, flatHeight, config) =>
+  adjacent_sea_or_large_lake: (terrain, rect, flatHeight, config, batchCache) =>
     flatResult(
-      hasAdjacentSeaOrLargeLake(terrain, rect, config.map.terrain.largeLakeMinTiles),
+      hasAdjacentSeaOrLargeLake(terrain, rect, config.map.terrain.largeLakeMinTiles, batchCache),
       flatHeight,
       'NEEDS_SEA_OR_LARGE_LAKE',
     ),
 };
-
-function checkFlatPerimeterRule(
-  terrain: SimTerrainView,
-  rect: FacilityFootprintRect,
-  rule: FlatTerrainRule,
-  flatHeight: number,
-  config: BalanceConfig,
-): FacilityTerrainCheckResult {
-  return FLAT_RULE_CHECKERS[rule](terrain, rect, flatHeight, config);
-}
 
 /** 纯整数校验设施占地的地形条件（供客户端预览落盘与服务端核设施共用）。 */
 export function validateFacilityTerrain(
@@ -801,6 +827,7 @@ export function validateFacilityTerrain(
   rect: FacilityFootprintRect,
   rule: FacilityTerrainRule,
   config: BalanceConfig = BALANCE_CONFIG_V1,
+  batchCache?: FacilityTerrainBatchCache,
 ): FacilityTerrainCheckResult {
   if (!isRectInTerrainBounds(terrain, rect)) {
     return { ok: false, errorCode: 'OUT_OF_BOUNDS' };
@@ -810,7 +837,7 @@ export function validateFacilityTerrain(
   }
   const flatCheck = checkUniformFlatLand(terrain, rect);
   if (!flatCheck.ok) return flatCheck;
-  return checkFlatPerimeterRule(terrain, rect, rule, flatCheck.flatHeight ?? 0, config);
+  return FLAT_RULE_CHECKERS[rule](terrain, rect, flatCheck.flatHeight ?? 0, config, batchCache);
 }
 
 function hasNonZeroGridAt(grid: Uint8Array | Uint32Array, idx: number): boolean {

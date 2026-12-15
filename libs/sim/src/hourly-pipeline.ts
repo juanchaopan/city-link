@@ -297,7 +297,12 @@ export function createHourlySimPipeline(
       applyVacatingProgress(ctx.state, ctx.simNowMs, cfg);
       ensureUtilitiesFresh(ctx.state, cfg);
       ensureServiceCoverageFresh(ctx.state, cfg);
-      advanceServiceGraceOnlineHour(ctx.state, resolveIsOffline(ctx.state, deps), cfg);
+      advanceServiceGraceOnlineHour(
+        ctx.state,
+        resolveIsOffline(ctx.state, deps),
+        cfg,
+        resolveCityLevel(ctx.state, deps),
+      );
     }),
     step('hourly_env_terrain', (ctx) => {
       ensureEnvTerrainFresh(ctx.state, deps.terrain, cfgOf(ctx));
@@ -359,7 +364,12 @@ function runHourlyPreMarketStages(
   applyVacatingProgress(state, simNowMs, cfg);
   const utilities = ensureUtilitiesFresh(state, cfg);
   const serviceCoverage = ensureServiceCoverageFresh(state, cfg);
-  advanceServiceGraceOnlineHour(state, resolveIsOffline(state, deps), cfg);
+  advanceServiceGraceOnlineHour(
+    state,
+    resolveIsOffline(state, deps),
+    cfg,
+    resolveCityLevel(state, deps),
+  );
   ensureEnvTerrainFresh(state, deps.terrain, cfg);
   ensureEnvDynamicFresh(state, deps.terrain, cfg);
   const nearbyMall = ensureNearbyMallFresh(state, cfg);

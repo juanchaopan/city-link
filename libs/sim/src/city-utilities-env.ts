@@ -345,6 +345,7 @@ interface SingleUtilityAllocOutcome {
   readonly suppliedCount: number;
   readonly usedByComp: Int32Array;
   readonly suppliedByComp: number[][];
+  readonly exhaustedByComp: Uint8Array;
 }
 
 function markAllocatedBuildingUtility(
@@ -373,9 +374,10 @@ function allocateSingleUtilityFlat(
   targets: { mask: Uint8Array; flagBuf: Uint16Array; flagBit: number },
 ): SingleUtilityAllocOutcome {
   const usedByComp = new Int32Array(data.compCount);
+  const exhaustedByComp = new Uint8Array(data.compCount);
   const suppliedByComp: number[][] = Array.from({ length: data.compCount }, () => []);
   if (data.count === 0) {
-    return { usedTotal: 0, suppliedCount: 0, usedByComp, suppliedByComp };
+    return { usedTotal: 0, suppliedCount: 0, usedByComp, suppliedByComp, exhaustedByComp };
   }
   buildSortedUtilityOrder(data.count, data.arr.dist, data.maxDist, data.order);
   let usedTotal = 0;
@@ -383,9 +385,14 @@ function allocateSingleUtilityFlat(
   for (let i = 0; i < data.count; i++) {
     const k = i32At(data.order, i);
     const comp = i32At(data.arr.comp, k);
+    if ((exhaustedByComp[comp] ?? 0) !== 0) continue;
     const usage = i32At(data.arr.usage, k);
     const rem = remByComp[comp] ?? 0;
-    if (rem < usage) continue;
+    if (rem < usage) {
+      exhaustedByComp[comp] = 1;
+      remByComp[comp] = 0;
+      continue;
+    }
     remByComp[comp] = rem - usage;
     usedByComp[comp] = (usedByComp[comp] ?? 0) + usage;
     usedTotal += usage;
@@ -396,15 +403,19 @@ function allocateSingleUtilityFlat(
   for (const list of suppliedByComp) {
     if (list.length > 1) list.sort((a, b) => a - b);
   }
-  return { usedTotal, suppliedCount, usedByComp, suppliedByComp };
+  return { usedTotal, suppliedCount, usedByComp, suppliedByComp, exhaustedByComp };
 }
 
-function seedUtilityReachabilityBfs(lookup: RoadTileGraphLookup, remByComp: Int32Array): number {
+function seedUtilityReachabilityBfs(
+  lookup: RoadTileGraphLookup,
+  remByComp: Int32Array,
+  exhaustedByComp: Uint8Array,
+): number {
   BFS_DIST.fill(-1);
   let tail = 0;
   for (let tile = 0; tile < SIM_TILE_COUNT; tile++) {
     const comp = lookup.componentId[tile] ?? -1;
-    if (comp >= 0 && (remByComp[comp] ?? 0) > 0) {
+    if (comp >= 0 && (exhaustedByComp[comp] ?? 0) === 0 && (remByComp[comp] ?? 0) > 0) {
       BFS_DIST[tile] = 0;
       BFS_QUEUE[tail] = tile;
       tail += 1;
@@ -457,12 +468,12 @@ function markEmptyZonedTilesFromBfs(
 function propagateEmptyZoneUtilityMask(
   state: CitySimState,
   lookup: RoadTileGraphLookup,
-  remByComp: Int32Array,
+  supply: { remByComp: Int32Array; exhaustedByComp: Uint8Array },
   mask: Uint8Array,
   config: BalanceConfig,
 ): void {
   if (state.zonePatches.length === 0) return;
-  let tail = seedUtilityReachabilityBfs(lookup, remByComp);
+  let tail = seedUtilityReachabilityBfs(lookup, supply.remByComp, supply.exhaustedByComp);
   if (tail === 0) return;
 
   let head = 0;
@@ -759,9 +770,27 @@ function allocateThreeUtilitiesAndPropagate(
     { mask: state.gasMask, flagBuf: d.buf.flagBuf, flagBit: BUILDING_SERVICE_FLAG.GAS },
   );
   applyBuildingServiceFlagGroup(state, index, BUILDING_SERVICE_FLAG_UTILITY_MASK, d.buf.flagBuf);
-  propagateEmptyZoneUtilityMask(state, lookup, plants.capByComp.water, state.waterMask, config);
-  propagateEmptyZoneUtilityMask(state, lookup, plants.capByComp.power, state.powerMask, config);
-  propagateEmptyZoneUtilityMask(state, lookup, plants.capByComp.gas, state.gasMask, config);
+  propagateEmptyZoneUtilityMask(
+    state,
+    lookup,
+    { remByComp: plants.capByComp.water, exhaustedByComp: water.exhaustedByComp },
+    state.waterMask,
+    config,
+  );
+  propagateEmptyZoneUtilityMask(
+    state,
+    lookup,
+    { remByComp: plants.capByComp.power, exhaustedByComp: power.exhaustedByComp },
+    state.powerMask,
+    config,
+  );
+  propagateEmptyZoneUtilityMask(
+    state,
+    lookup,
+    { remByComp: plants.capByComp.gas, exhaustedByComp: gas.exhaustedByComp },
+    state.gasMask,
+    config,
+  );
   return { water, power, gas };
 }
 

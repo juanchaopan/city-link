@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { stepBuildingGrowth } from './building-growth';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import {
   cancelFacilityConstruction,
@@ -12,16 +13,20 @@ import {
   undoFacilityAction,
 } from './facility-actions';
 import { mulDivCeil, mulDivFloor } from './fixed-math';
+import { previewRoadPlan } from './road-planner';
 import { SimScheduler } from './scheduler';
 import {
   addRoadSegment,
   createCitySimState,
   isForestCleared,
+  isTileReservedByPendingUpgrade,
   SIM_MAP_SIZE,
   upsertBuilding,
+  upsertFacility,
 } from './sim-state';
 import { TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
+import { applyZoneBrush, previewZoneBrush } from './zone-actions';
 
 function createFlatTerrain(height = 1, size = SIM_MAP_SIZE): SimTerrainView {
   const heights = new Uint8Array((size + 1) * (size + 1)).fill(height);
@@ -477,5 +482,336 @@ describe('facility-actions', () => {
     expect(finTick.events.some((e) => e.type === 'demolition_finalized')).toBe(true);
     // 预算保持 high 绝不自动降档
     expect(state.budgetByService.police).toBe('high');
+  });
+
+  it('扩容换厂期间 pendingFacilityUpgrades 阻挡长楼、修路与划区，且 FacilityBrushPreview 提供日维护费与垃圾容量增量', () => {
+    const terrain = createFlatTerrain();
+    const state = createCitySimState({ level: 6, money: 50_000_000 });
+    const t = (x: number, y: number) => tileIndexOf(x, y, SIM_MAP_SIZE);
+
+    // 铺设道路 y=9 (x=8..16)
+    addRoadSegment(state, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 9 }, (_, i) => t(8 + i, 9)),
+    });
+    // 已有 L1 地下水厂 (2x2 at 10,10)
+    upsertFacility(state, {
+      id: 10,
+      kind: 'utility_plant',
+      subtype: 'groundwaterPlant',
+      level: 1,
+      anchorX: 10,
+      anchorY: 10,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 10_000,
+    });
+    // 预先划好 (12, 10) 与 (13, 10) 为住宅区并点亮水电
+    applyZoneBrush(
+      state,
+      terrain,
+      { zone: 'residential', rect: { x0: 12, y0: 10, x1: 12, y1: 11 } },
+      1_000,
+    );
+    state.waterMask.fill(1);
+    state.powerMask.fill(1);
+    state.demandBars = [9_000, 0, 0, 0];
+
+    // 发起 L1 (2x2) -> L2 (3x3 at 10..12, 10..12) 升级
+    const up = commitPlaceFacility(
+      state,
+      terrain,
+      {
+        kind: 'utility_plant',
+        subtype: 'groundwaterPlant',
+        level: 2,
+        anchorX: 10,
+        anchorY: 10,
+        cityClimate: 'temperate',
+      },
+      2_000,
+    );
+    expect(up.ok).toBe(true);
+    if (!up.ok) return;
+    expect(isTileReservedByPendingUpgrade(state, 12, 10)).toBe(true);
+    expect(isTileReservedByPendingUpgrade(state, 13, 10)).toBe(false);
+
+    // 1. 道路规划穿过预留格 (12, 10) -> 拦截
+    const roadPlan = previewRoadPlan(state, terrain, {
+      grade: 'two_lane',
+      waypoints: [
+        { x: 12, y: 10 },
+        { x: 12, y: 14 },
+      ],
+    });
+    expect(roadPlan.valid).toBe(false);
+    expect(roadPlan.errorCodes).toContain('ROAD_BUSY');
+
+    // 2. 分区画刷覆盖 (12, 10..11) -> 跳过预留格
+    const zonePrev = previewZoneBrush(state, terrain, {
+      zone: 'commercial',
+      rect: { x0: 12, y0: 10, x1: 13, y1: 11 },
+    });
+    expect(zonePrev.tileIndices).not.toContain(t(12, 10));
+    expect(zonePrev.tileIndices).not.toContain(t(12, 11));
+    expect(zonePrev.tileIndices).toContain(t(13, 10));
+
+    // 3. 长楼不占用预留格 (12, 10..11)
+    const growth = stepBuildingGrowth(state, {
+      terrain,
+      cityLevel: 6,
+      climate: 'temperate',
+      simNowMs: 3_000,
+      citySeed: 7,
+    });
+    expect(growth.createdBuildingIds).toHaveLength(0);
+
+    // 4. FacilityBrushPreview 维护费与垃圾容量增量
+    const parkPrev = previewFacilityBrush(state, terrain, {
+      kind: 'park',
+      rect: { x0: 30, y0: 30, x1: 31, y1: 31 },
+    });
+    expect(parkPrev.dailyMaintenance).toBe(
+      4 * BALANCE_CONFIG_V1.money.zoning.park.dailyMaintenance,
+    );
+    expect(parkPrev.wasteCapacityDelta).toBe(0);
+
+    const wastePrev = previewFacilityBrush(state, terrain, {
+      kind: 'waste_site',
+      rect: { x0: 35, y0: 30, x1: 37, y1: 31 },
+    });
+    expect(wastePrev.dailyMaintenance).toBe(
+      6 * BALANCE_CONFIG_V1.money.zoning.wasteLand.dailyMaintenance,
+    );
+    expect(wastePrev.wasteCapacityDelta).toBe(6 * BALANCE_CONFIG_V1.map.wastePopulationPerTile);
+  });
+
+  it('拆除影响预估 4 处精准修正：农田不需电仅温室需电、垃圾 4-邻接连通块、中学前置小学、电厂按到剩余厂路网距离由近到远判断供', () => {
+    const state = createCitySimState({ level: 6, money: 50_000_000 });
+    const t = (x: number, y: number) => tileIndexOf(x, y, SIM_MAP_SIZE);
+    addRoadSegment(state, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 40 }, (_, i) => t(10 + i, 20)),
+    });
+
+    // 1. 电力拆除预估：火电厂 100 拆除（无其他电厂）-> 粮田不计入，温室计入
+    upsertFacility(state, {
+      id: 100,
+      kind: 'utility_plant',
+      subtype: 'thermalPowerPlant',
+      level: 1,
+      anchorX: 10,
+      anchorY: 18,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 10_000,
+    });
+    upsertBuilding(state, {
+      id: 201,
+      type: 'agricultural',
+      anchorX: 14,
+      anchorY: 21,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'grain_field',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [8, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    upsertBuilding(state, {
+      id: 202,
+      type: 'agricultural',
+      anchorX: 17,
+      anchorY: 21,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'greenhouse',
+      variant: 0,
+      styleSeed: 2,
+      growthCount: 1,
+      density: 'low',
+      stars: 2,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [0, 12, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    const powerDemo = previewFacilityDemolish(state, 100);
+    expect(powerDemo.impact?.affectedBuildingIds).toEqual([202]);
+
+    // 2. 多电厂拆其一：近剩余电厂的住宅 305（高 ID）不断供，远剩余电厂的住宅 301（低 ID）断供
+    upsertFacility(state, {
+      id: 101,
+      kind: 'utility_plant',
+      subtype: 'thermalPowerPlant',
+      level: 1, // cap = 300
+      anchorX: 46,
+      anchorY: 18,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 10_000,
+    });
+    // 远住宅 ID=301 在 (12, 21)（距剩余厂 101 较远，8×8 高密度 -> 用电 256）
+    upsertBuilding(state, {
+      id: 301,
+      type: 'residential',
+      anchorX: 12,
+      anchorY: 21,
+      width: 8,
+      depth: 8,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'high',
+      stars: 1,
+      residentsByEdu: [40, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    // 近住宅 ID=305 在 (40, 21)（距剩余厂 101 最近，8×8 高密度 -> 用电 256，用后余 44 < 256）
+    upsertBuilding(state, {
+      id: 305,
+      type: 'residential',
+      anchorX: 40,
+      anchorY: 21,
+      width: 8,
+      depth: 8,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 2,
+      growthCount: 1,
+      density: 'high',
+      stars: 1,
+      residentsByEdu: [40, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    const powerSplitDemo = previewFacilityDemolish(state, 100);
+    // 剩余厂 101 在 x=46，优先供近楼 305 (x=44)，更远的 301 (x=12) 与 202 (x=17) 断供
+    expect(powerSplitDemo.impact?.affectedBuildingIds).not.toContain(305);
+    expect(powerSplitDemo.impact?.affectedBuildingIds).toContain(301);
+
+    // 3. 中学拆除预估：仅统计同时被连路小学覆盖的住宅
+    const schoolState = createCitySimState({ level: 6, money: 50_000_000 });
+    addRoadSegment(schoolState, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 60 }, (_, i) => t(10 + i, 20)),
+    });
+    upsertFacility(schoolState, {
+      id: 400,
+      kind: 'public_service',
+      subtype: 'elementarySchool',
+      level: 1,
+      anchorX: 10,
+      anchorY: 18,
+      width: 3,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 10_000,
+    });
+    upsertFacility(schoolState, {
+      id: 401,
+      kind: 'public_service',
+      subtype: 'middleSchool',
+      level: 1,
+      anchorX: 30,
+      anchorY: 17,
+      width: 3,
+      depth: 3,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 10_000,
+    });
+    // 住宅 501 在 (20, 21)：同时被小学 (center 11.5, dist ~9.5 <= 26) 与中学 (center 31.5, dist ~10.5 <= 34) 覆盖
+    addResBuilding(schoolState, { id: 501, anchorX: 20, anchorY: 21, doorRoadId: 1, pop: 30 });
+    // 住宅 502 在 (55, 21)：仅被中学覆盖 (dist ~24.5 <= 34)，不被小学覆盖 (dist ~44.5 > 26)
+    addResBuilding(schoolState, { id: 502, anchorX: 55, anchorY: 21, doorRoadId: 1, pop: 50 });
+    const midDemo = previewFacilityDemolish(schoolState, 401);
+    expect(midDemo.impact?.affectedBuildingIds).toEqual([501]);
+    expect(midDemo.impact?.affectedPopulation).toBe(30);
+
+    // 4. 垃圾拆除预估：4-邻接连通块（贴路块 600 + 仅贴 600 的块 601）+ 孤立未连路块 602
+    const wasteState = createCitySimState({ level: 4, money: 50_000_000 });
+    addRoadSegment(wasteState, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 10 }, (_, i) => t(10 + i, 20)),
+    });
+    // 住宅总人口 1,500（每格垃圾处理 500 人 -> 需 3 格连路垃圾）
+    addResBuilding(wasteState, { id: 700, anchorX: 10, anchorY: 21, doorRoadId: 1, pop: 1_500 });
+    // 块 600 (1x1 at 10,19 贴路) + 块 601 (2x1 at 10,18 不直接贴路但 4-邻接 600 -> 整块共 3 格连路)
+    upsertFacility(wasteState, {
+      id: 600,
+      kind: 'waste_site',
+      subtype: 'waste_site',
+      level: 1,
+      anchorX: 10,
+      anchorY: 19,
+      width: 1,
+      depth: 1,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 10_000,
+    });
+    upsertFacility(wasteState, {
+      id: 601,
+      kind: 'waste_site',
+      subtype: 'waste_site',
+      level: 1,
+      anchorX: 10,
+      anchorY: 18,
+      width: 2,
+      depth: 1,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 10_000,
+    });
+    // 未连路垃圾块 602 (1x1 at 50,50)
+    upsertFacility(wasteState, {
+      id: 602,
+      kind: 'waste_site',
+      subtype: 'waste_site',
+      level: 1,
+      anchorX: 50,
+      anchorY: 50,
+      width: 1,
+      depth: 1,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 10_000,
+    });
+    // 拆未连路块 602：不产生任何新增缺口
+    expect(previewFacilityDemolish(wasteState, 602).impact?.affectedBuildingCount).toBe(0);
+    // 拆仅通过 600 连路的块 601：剩余容量从 1500 降至 500 -> 产生缺口
+    expect(previewFacilityDemolish(wasteState, 601).impact?.affectedBuildingIds).toEqual([700]);
+    // 拆桥梁块 600：整块断路，剩余容量降至 0 -> 产生缺口
+    expect(previewFacilityDemolish(wasteState, 600).impact?.affectedBuildingIds).toEqual([700]);
   });
 });

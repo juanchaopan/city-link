@@ -9,15 +9,30 @@ import type {
 } from '@city-link/protocol';
 import { describe, expect, it } from 'vitest';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
+import {
+  cancelFacilityConstruction,
+  commitFacilityDemolish,
+  commitPlaceFacility,
+  undoFacilityAction,
+} from './facility-actions';
+import { isRectCenterCoveredByCircle } from './facility-catalog';
 import { floorDiv, mulDivCeil, mulDivFloor } from './fixed-math';
+import { decodeCitySave, encodeCitySave, exportCitySave } from './save-codec';
+import { SimScheduler } from './scheduler';
 import { computeCityMaintenanceBreakdown } from './service-coverage';
 import { addRoadSegment, createCitySimState, upsertBuilding, upsertFacility } from './sim-state';
 import { computeVerifiedTotals } from './sync-costs';
-import { verifyBaselineRebuild, verifySyncBatch } from './sync-verify';
+import { MAX_INCOMING_FACILITY_BRUSH_TILES } from './sync-facility-verify';
+import {
+  buildBaselineChangesFromSave,
+  verifyBaselineRebuild,
+  verifySyncBatch,
+} from './sync-verify';
 import type { CityMetaForVerify } from './sync-verify';
-import { TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
+import { encodeTerrainSurfaceByte, TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
 import { createEmptyVerifiedState } from './verified-codec';
+import { applyZoneBrush, applyZoneOrBuildingDemolish } from './zone-actions';
 
 const BASE_TIME = 1_700_000_000_000;
 const MINUTE_MS = 60_000;
@@ -177,6 +192,68 @@ function makeHouse(id: number, anchorX: number, anchorY: number, pop: number): S
     status: 'active',
     statusSince: BASE_TIME,
   };
+}
+
+function cloneClientForBranch(
+  src: ReturnType<typeof createCitySimState>,
+  facilityId: number,
+  includePending: boolean,
+): ReturnType<typeof createCitySimState> {
+  const dst = createCitySimState({ level: 6, money: src.money });
+  const fac = src.facilities.get(facilityId);
+  if (fac) upsertFacility(dst, { ...fac });
+  for (const c of src.constructions.values()) dst.constructions.set(c.id, { ...c });
+  if (includePending) {
+    for (const [k, v] of src.pendingFacilityUpgrades) {
+      dst.pendingFacilityUpgrades.set(k, { ...v });
+    }
+  }
+  return dst;
+}
+
+function paintForestExpansion(terrain: SimTerrainView): void {
+  for (let y = 20; y <= 22; y++) {
+    for (let x = 20; x <= 22; x++) {
+      if (x < 22 && y < 22) continue;
+      terrain.surface[tileIndexOf(x, y, 256)] = encodeTerrainSurfaceByte(
+        TERRAIN_SURFACE.LAND,
+        true,
+        0,
+      );
+    }
+  }
+}
+
+function computeReferenceServiceCoveredPop(
+  houses: readonly SyncBuilding[],
+  services: readonly SyncFacilityObject[],
+): Record<
+  'policeStation' | 'fireStation' | 'hospital' | 'elementarySchool' | 'middleSchool',
+  number
+> {
+  const covPop = {
+    policeStation: 0,
+    fireStation: 0,
+    hospital: 0,
+    elementarySchool: 0,
+    middleSchool: 0,
+  };
+  const radii = BALANCE_CONFIG_V1.map.publicServices;
+  const isCovered = (h: SyncBuilding, subtype: keyof typeof covPop, radius: number): boolean =>
+    services.some((s) => s.subtype === subtype && isRectCenterCoveredByCircle(s, h, radius));
+
+  for (const h of houses) {
+    const pop = h.residentsByEdu[0];
+    const hasElem = isCovered(h, 'elementarySchool', radii.elementarySchool.radius);
+    if (hasElem) covPop.elementarySchool += pop;
+    if (isCovered(h, 'policeStation', radii.policeStation.radius)) covPop.policeStation += pop;
+    if (isCovered(h, 'fireStation', radii.fireStation.radius)) covPop.fireStation += pop;
+    if (isCovered(h, 'hospital', radii.hospital.radius)) covPop.hospital += pop;
+    if (hasElem && isCovered(h, 'middleSchool', radii.middleSchool.radius)) {
+      covPop.middleSchool += pop;
+    }
+  }
+  return covPop;
 }
 
 describe('服务端设施权威核验（sync-facility-verify）', () => {
@@ -1356,5 +1433,787 @@ describe('服务端设施权威核验（sync-facility-verify）', () => {
       expect(res.audit.reasons).toContain('FACILITY_TERRAIN_INVALID');
       expect(res.audit.reasons).toContain('FACILITY_CLIMATE_INVALID');
     }
+  });
+
+  it('客户端 commitPlaceFacility 换厂（含扩容清森林）→ 服务端两批同步闭环：开工零截断、完工零重复扣费、10s 撤销与 D8 取消全额/比例退款不被没收', () => {
+    const terrain = createRichTestTerrain();
+    paintForestExpansion(terrain);
+    const clientState = createCitySimState({ level: 6, money: 50_000_000 });
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    const tBuild = BASE_TIME - 600_000;
+    const initPlant = makeFac({
+      id: 400,
+      kind: 'utility_plant',
+      subtype: 'groundwaterPlant',
+      level: 1,
+      anchorX: 20,
+      anchorY: 20,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: tBuild,
+      finishAt: tBuild + 30_000,
+    });
+    upsertFacility(clientState, initPlant);
+
+    const serverState0 = createEmptyVerifiedState();
+    serverState0.objects = [{ ...initPlant }];
+
+    // Batch 1：客户端真实调用 commitPlaceFacility 升级 L1 (2x2) -> L2 (3x3)，扩容清 5 格森林
+    const tStart = BASE_TIME + 10_000;
+    const upCommit = commitPlaceFacility(
+      clientState,
+      terrain,
+      {
+        kind: 'utility_plant',
+        subtype: 'groundwaterPlant',
+        level: 2,
+        anchorX: 20,
+        anchorY: 20,
+        cityClimate: 'temperate',
+      },
+      tStart,
+    );
+    expect(upCommit.ok).toBe(true);
+    if (!upCommit.ok) return;
+    expect(upCommit.preview.clearedForestTiles).toHaveLength(5);
+    // 客户端本地保持旧厂规格，发往服务端的 syncDelta.objectsUpsert 携带目标 L2 3x3 规格
+    expect(clientState.facilities.get(400)).toMatchObject({
+      level: 1,
+      width: 2,
+      depth: 2,
+      status: 'upgrading',
+    });
+    expect(upCommit.syncDelta.objectsUpsert[0]).toMatchObject({
+      id: 400,
+      level: 2,
+      width: 3,
+      depth: 3,
+      status: 'upgrading',
+    });
+
+    const batch1 = verifySyncBatch({
+      verifiedState: serverState0,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: BASE_TIME }),
+      request: makeSyncRequest({
+        syncSeq: 0,
+        moneyDelta: upCommit.syncDelta.moneyDelta,
+        expenseReported: upCommit.syncDelta.expenseReported,
+        changes: emptyChanges({
+          objectsUpsert: upCommit.syncDelta.objectsUpsert,
+          constructionsUpsert: upCommit.syncDelta.constructionsUpsert,
+          clearedForestTiles: upCommit.syncDelta.clearedForestTiles,
+        }),
+      }),
+      serverNow: tStart,
+      newlyAppliedCredits: [],
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(batch1.audit.clipped).toBe(false);
+    expect(batch1.adjustDelta).toBe(0);
+    expect(batch1.nextVerifiedState.objects[0]).toMatchObject({
+      id: 400,
+      level: 1,
+      width: 2,
+      depth: 2,
+      status: 'upgrading',
+    });
+    expect(batch1.nextVerifiedState.constructions[0]).toMatchObject({
+      id: upCommit.constructionId,
+      kind: 'upgrade',
+      fromLevel: 1,
+      toLevel: 2,
+      paid: upCommit.preview.totalCost,
+    });
+
+    // 分支 A（Batch 2 正常完工）：调度器完工后发目标 L2 active -> 零重复扣费、零截断
+    const finishAt = tStart + upCommit.preview.totalDurationSec * 1_000;
+    const finishClient = cloneClientForBranch(clientState, 400, true);
+    scheduler.tick(finishClient, finishAt);
+    const doneFac = finishClient.facilities.get(400);
+    expect(doneFac).toMatchObject({ level: 2, width: 3, depth: 3, status: 'active' });
+    if (!doneFac) return;
+
+    const windowMaint = floorDiv(
+      batch1.nextVerifiedState.totals.hourlyMaintenanceFloor *
+        floorDiv(finishAt - tStart, BALANCE_CONFIG_V1.time.calendar.secPerGameHour),
+      1_000,
+    );
+    const batch2Finish = verifySyncBatch({
+      verifiedState: batch1.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: tStart }),
+      request: makeSyncRequest({
+        syncSeq: 1,
+        moneyDelta: -windowMaint,
+        expenseReported: windowMaint,
+        changes: emptyChanges({ objectsUpsert: [doneFac] }),
+      }),
+      serverNow: finishAt,
+      newlyAppliedCredits: [],
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(batch2Finish.audit.clipped).toBe(false);
+    expect(batch2Finish.adjustDelta).toBe(0);
+    expect(batch2Finish.minExpense).toBe(windowMaint);
+    expect(batch2Finish.nextVerifiedState.objects[0]).toMatchObject({
+      level: 2,
+      width: 3,
+      depth: 3,
+      status: 'active',
+    });
+    expect(batch2Finish.nextVerifiedState.constructions).toHaveLength(0);
+
+    // 分支 B（Batch 2 10s 内全额撤销）：退全款（含扩容清森林费）不被没收
+    const undoAt = tStart + 5_000;
+    const undoClient = cloneClientForBranch(clientState, 400, false);
+    const undoRes = undoFacilityAction(undoClient, upCommit.undoRecord, undoAt);
+    expect(undoRes.ok).toBe(true);
+    if (!undoRes.ok) return;
+    const undoMaint = floorDiv(
+      batch1.nextVerifiedState.totals.hourlyMaintenanceFloor *
+        floorDiv(undoAt - tStart, BALANCE_CONFIG_V1.time.calendar.secPerGameHour),
+      1_000,
+    );
+    const batch2Undo = verifySyncBatch({
+      verifiedState: batch1.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: tStart }),
+      request: makeSyncRequest({
+        syncSeq: 1,
+        moneyDelta: undoRes.syncDelta.moneyDelta - undoMaint,
+        expenseReported: 0,
+        changes: emptyChanges({
+          objectsUpsert: undoRes.syncDelta.objectsUpsert,
+          constructionsCancel: {
+            cancelledIds: undoRes.syncDelta.cancelledConstructionIds,
+            clientCancelledBorderConstructionIds: [],
+          },
+        }),
+      }),
+      serverNow: undoAt,
+      newlyAppliedCredits: [],
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(batch2Undo.adjustDelta).toBe(0);
+    expect(batch2Undo.nextVerifiedState.objects[0]).toMatchObject({
+      level: 1,
+      width: 2,
+      depth: 2,
+      status: 'active',
+    });
+
+    // 分支 C（Batch 2 过 10s 中途取消 D8）：按剩余工期比例退款不被没收
+    const cancelAt = tStart + 60_000;
+    const cancelRes = cancelFacilityConstruction(clientState, upCommit.constructionId, cancelAt);
+    expect(cancelRes.ok).toBe(true);
+    if (!cancelRes.ok) return;
+    expect(cancelRes.fullRefund).toBe(false);
+    expect(cancelRes.refunded).toBeGreaterThan(0);
+    const cancelMaint = floorDiv(
+      batch1.nextVerifiedState.totals.hourlyMaintenanceFloor *
+        floorDiv(cancelAt - tStart, BALANCE_CONFIG_V1.time.calendar.secPerGameHour),
+      1_000,
+    );
+    const batch2Cancel = verifySyncBatch({
+      verifiedState: batch1.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: tStart }),
+      request: makeSyncRequest({
+        syncSeq: 1,
+        moneyDelta: cancelRes.syncDelta.moneyDelta - cancelMaint,
+        expenseReported: 0,
+        changes: emptyChanges({
+          objectsUpsert: cancelRes.syncDelta.objectsUpsert,
+          constructionsCancel: {
+            cancelledIds: cancelRes.syncDelta.cancelledConstructionIds,
+            clientCancelledBorderConstructionIds: [],
+          },
+        }),
+      }),
+      serverNow: cancelAt,
+      newlyAppliedCredits: [],
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(batch2Cancel.adjustDelta).toBe(0);
+    expect(batch2Cancel.nextVerifiedState.objects[0]).toMatchObject({
+      level: 1,
+      width: 2,
+      depth: 2,
+      status: 'active',
+    });
+
+    // 分支 D：在建升级存档经 verifyBaselineRebuild 重建后，工单 paid 与 upgrading 状态均完整保留不被夹 0
+    const rebuildClient = createCitySimState({ level: 6, money: 50_000_000 });
+    upsertFacility(rebuildClient, initPlant);
+    const upForSave = commitPlaceFacility(
+      rebuildClient,
+      terrain,
+      {
+        kind: 'utility_plant',
+        subtype: 'groundwaterPlant',
+        level: 2,
+        anchorX: 20,
+        anchorY: 20,
+        cityClimate: 'temperate',
+      },
+      tStart,
+    );
+    expect(upForSave.ok).toBe(true);
+    if (!upForSave.ok) return;
+    const encoded = encodeCitySave(exportCitySave(rebuildClient));
+    const decoded = decodeCitySave(encoded.bytes);
+    const rebuilt = verifyBaselineRebuild({
+      rebuild: {
+        saveHash: encoded.saveHash,
+        creditsApplied: 0,
+        fullChanges: buildBaselineChangesFromSave(decoded),
+      },
+      expectedSaveHash: encoded.saveHash,
+      saveMoney: decoded.header.money,
+      cityMeta: {
+        level: 6,
+        budgetByService: { police: 'normal', fire: 'normal', hospital: 'normal', school: 'normal' },
+      },
+      unappliedCredits: [],
+      nextSyncSeq: 1,
+      serverNow: tStart + 5_000,
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(rebuilt.ok).toBe(true);
+    if (!rebuilt.ok) return;
+    expect(rebuilt.verifiedState.objects[0]).toMatchObject({
+      id: 400,
+      level: 1,
+      status: 'upgrading',
+    });
+    expect(rebuilt.verifiedState.constructions[0]?.paid).toBe(upForSave.preview.totalCost);
+    expect(rebuilt.audit.reasons).not.toContain('CONSTRUCTION_PAID_CLAMPED');
+  });
+
+  it('防作弊：拦截 0 元翻 upgrading + 伪造 fromLevel:3 取消越级、拦截虚报 toLevel:3 拉长工期、拦截设施 0 元瞬移与异地降级', () => {
+    const terrain = createRichTestTerrain();
+    const t0 = BASE_TIME + 10_000;
+    const baseState = createEmptyVerifiedState();
+    baseState.objects = [
+      makeFac({
+        id: 500,
+        kind: 'utility_plant',
+        subtype: 'groundwaterPlant',
+        level: 1,
+        anchorX: 10,
+        anchorY: 10,
+        width: 2,
+        depth: 2,
+        status: 'active',
+        startedAt: BASE_TIME - 600_000,
+        finishAt: BASE_TIME - 500_000,
+      }),
+      makeFac({
+        id: 501,
+        kind: 'public_service',
+        subtype: 'policeStation',
+        level: 1,
+        anchorX: 30,
+        anchorY: 10,
+        width: 2,
+        depth: 2,
+        status: 'active',
+        startedAt: BASE_TIME - 600_000,
+        finishAt: BASE_TIME - 500_000,
+      }),
+    ];
+
+    const plantObj = baseState.objects[0];
+    const policeObj = baseState.objects[1];
+    if (!plantObj || !policeObj) throw new Error('missing base facility');
+
+    // 1. 企图 0 元将 active 水厂翻成 upgrading + 塞入伪造 fromLevel: 3 工单；同时企图把派出所瞬移到 (100, 100) 逃避人口维护费
+    const resExploit1 = verifySyncBatch({
+      verifiedState: baseState,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        changes: emptyChanges({
+          objectsUpsert: [
+            { ...plantObj, status: 'upgrading', startedAt: t0, finishAt: t0 + 300_000 },
+            { ...policeObj, anchorX: 100, anchorY: 100 },
+          ],
+          constructionsUpsert: [
+            {
+              id: 5001,
+              objectId: 500,
+              kind: 'upgrade',
+              fromLevel: 3,
+              toLevel: 3,
+              paid: 0,
+              startedAt: t0,
+              finishAt: t0 + 1_200_000,
+              undoUntil: t0 + 10_000,
+            },
+          ],
+        }),
+      }),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resExploit1.nextVerifiedState.objects.find((o) => o.id === 500)).toMatchObject({
+      level: 1,
+      status: 'active',
+    });
+    expect(resExploit1.nextVerifiedState.objects.find((o) => o.id === 501)).toMatchObject({
+      anchorX: 30,
+      anchorY: 10,
+    });
+    expect(resExploit1.nextVerifiedState.constructions).toHaveLength(0);
+    expect(resExploit1.audit.reasons).toContain('CONSTRUCTION_REJECTED');
+    expect(resExploit1.audit.reasons).toContain('FACILITY_REJECTED');
+
+    // 2. 合法 L1->L2 升级但工单伪造 fromLevel: 3, toLevel: 3, finishAt: +1200s -> 服务端强制绑定 fromLevel=1, toLevel=2 并按 L2 夹紧工期
+    const gw1Cost = BALANCE_CONFIG_V1.money.utilities.groundwaterPlant[0].buildCost;
+    const gw2Cost = BALANCE_CONFIG_V1.money.utilities.groundwaterPlant[1].buildCost;
+    const diffCost = gw2Cost - gw1Cost;
+    const tier2Ms = BALANCE_CONFIG_V1.time.constructionSec.utilityTier2 * 1_000;
+    const resSpoofUpgrade = verifySyncBatch({
+      verifiedState: baseState,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        moneyDelta: -diffCost,
+        expenseReported: diffCost,
+        changes: emptyChanges({
+          objectsUpsert: [
+            makeFac({
+              id: 500,
+              kind: 'utility_plant',
+              subtype: 'groundwaterPlant',
+              level: 2,
+              anchorX: 10,
+              anchorY: 10,
+              width: 3,
+              depth: 3,
+              status: 'upgrading',
+              startedAt: t0,
+              finishAt: t0 + tier2Ms,
+            }),
+          ],
+          constructionsUpsert: [
+            {
+              id: 5002,
+              objectId: 500,
+              kind: 'upgrade',
+              fromLevel: 3,
+              toLevel: 3,
+              paid: diffCost,
+              startedAt: t0,
+              finishAt: t0 + 1_200_000,
+              undoUntil: t0 + 10_000,
+            },
+          ],
+        }),
+      }),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resSpoofUpgrade.audit.reasons).toContain('FINISH_AT_CLAMPED');
+    expect(resSpoofUpgrade.nextVerifiedState.constructions[0]).toMatchObject({
+      fromLevel: 1,
+      toLevel: 2,
+      finishAt: t0 + tier2Ms,
+    });
+
+    // 3. 公用事业厂异地升级/降级（新旧占地无重叠）直接拒绝
+    const resTeleportPlant = verifySyncBatch({
+      verifiedState: baseState,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        changes: emptyChanges({
+          objectsUpsert: [
+            makeFac({
+              id: 500,
+              kind: 'utility_plant',
+              subtype: 'groundwaterPlant',
+              level: 2,
+              anchorX: 60,
+              anchorY: 60,
+              width: 3,
+              depth: 3,
+              status: 'upgrading',
+              startedAt: t0,
+              finishAt: t0 + tier2Ms,
+            }),
+          ],
+        }),
+      }),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resTeleportPlant.audit.reasons).toContain('FACILITY_REJECTED');
+    expect(resTeleportPlant.nextVerifiedState.objects.find((o) => o.id === 500)).toMatchObject({
+      anchorX: 10,
+      anchorY: 10,
+      level: 1,
+      status: 'active',
+    });
+  });
+
+  it('工期上限两面修复：森林上建医院不误报 FINISH_AT_CLAMPED、无征收警局不得拉长到 120s、正常拆除不触发 FINISH_AT_CLAMPED', () => {
+    const terrain = createRichTestTerrain();
+    // 在 (15..17, 15..17) 铺 9 格森林
+    for (let y = 15; y <= 17; y++) {
+      for (let x = 15; x <= 17; x++) {
+        terrain.surface[tileIndexOf(x, y, 256)] = encodeTerrainSurfaceByte(
+          TERRAIN_SURFACE.LAND,
+          true,
+          0,
+        );
+      }
+    }
+    const t0 = BASE_TIME + 10_000;
+    const hospitalCost = BALANCE_CONFIG_V1.money.publicServices.hospital.buildCost;
+    const forestCost = 9 * BALANCE_CONFIG_V1.money.clearForestPerTile;
+    const hospDurMs =
+      (BALANCE_CONFIG_V1.time.constructionSec.hospital +
+        9 * BALANCE_CONFIG_V1.time.constructionSec.clearForestPerTile) *
+      1_000;
+    const policeCost = BALANCE_CONFIG_V1.money.publicServices.policeStation.buildCost;
+    const policeDurMs = BALANCE_CONFIG_V1.time.constructionSec.policeStation * 1_000;
+
+    // 1. 森林上建医院（180s + 27s = 207s）：零 FINISH_AT_CLAMPED
+    const resForestHosp = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ level: 4 }),
+      request: makeSyncRequest({
+        moneyDelta: -(hospitalCost + forestCost),
+        expenseReported: hospitalCost + forestCost,
+        changes: emptyChanges({
+          clearedForestTiles: 9,
+          objectsUpsert: [
+            makeFac({
+              id: 600,
+              kind: 'public_service',
+              subtype: 'hospital',
+              anchorX: 15,
+              anchorY: 15,
+              width: 3,
+              depth: 3,
+              status: 'constructing',
+              startedAt: t0,
+              finishAt: t0 + hospDurMs,
+            }),
+          ],
+          constructionsUpsert: [
+            {
+              id: 6001,
+              objectId: 600,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: hospitalCost + forestCost,
+              startedAt: t0,
+              finishAt: t0 + hospDurMs,
+              undoUntil: t0 + 10_000,
+            },
+          ],
+        }),
+      }),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resForestHosp.audit.reasons).not.toContain('FINISH_AT_CLAMPED');
+    expect(resForestHosp.nextVerifiedState.constructions[0]?.finishAt).toBe(t0 + hospDurMs);
+
+    // 2. 无征收警局企图把 finishAt 拉长到 120s -> 夹紧回 30s
+    const resNoVacatePolice = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ level: 2 }),
+      request: makeSyncRequest({
+        moneyDelta: -policeCost,
+        expenseReported: policeCost,
+        changes: emptyChanges({
+          objectsUpsert: [
+            makeFac({
+              id: 601,
+              kind: 'public_service',
+              subtype: 'policeStation',
+              anchorX: 20,
+              anchorY: 20,
+              width: 2,
+              depth: 2,
+              status: 'constructing',
+              startedAt: t0,
+              finishAt: t0 + 120_000,
+            }),
+          ],
+          constructionsUpsert: [
+            {
+              id: 6002,
+              objectId: 601,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: policeCost,
+              startedAt: t0,
+              finishAt: t0 + 120_000,
+              undoUntil: t0 + 10_000,
+            },
+          ],
+        }),
+      }),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resNoVacatePolice.audit.reasons).toContain('FINISH_AT_CLAMPED');
+    expect(resNoVacatePolice.nextVerifiedState.constructions[0]?.finishAt).toBe(t0 + policeDurMs);
+
+    // 3. 客户端真实 commitFacilityDemolish 与 applyZoneOrBuildingDemolish 同步到服务端：零 FINISH_AT_CLAMPED
+    const sim = createCitySimState({ level: 4, money: 50_000_000 });
+    addRoadSegment(sim, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [tileIndexOf(10, 12, 256), tileIndexOf(11, 12, 256), tileIndexOf(12, 12, 256)],
+    });
+    const activePolice = makeFac({
+      id: 610,
+      kind: 'public_service',
+      subtype: 'policeStation',
+      anchorX: 10,
+      anchorY: 10,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: BASE_TIME - 600_000,
+      finishAt: BASE_TIME - 500_000,
+    });
+    upsertFacility(sim, activePolice);
+    applyZoneBrush(
+      sim,
+      terrain,
+      { zone: 'residential', rect: { x0: 10, y0: 13, x1: 11, y1: 14 } },
+      t0,
+    );
+    const activeHouse = makeHouse(611, 10, 13, 20);
+    upsertBuilding(sim, activeHouse);
+
+    const demoFac = commitFacilityDemolish(sim, 610, t0);
+    const demoBld = applyZoneOrBuildingDemolish(sim, { buildingId: 611 }, t0);
+    expect(demoFac.ok && demoBld.ok).toBe(true);
+    if (!demoFac.ok || !demoBld.ok) return;
+
+    const demoBase = createEmptyVerifiedState();
+    demoBase.zonePatches = sim.zonePatches.map((p) => ({ ...p }));
+    demoBase.objects = [activePolice];
+    demoBase.buildings = [activeHouse];
+    const resDemo = verifySyncBatch({
+      verifiedState: demoBase,
+      cityMeta: makeCityMeta({ level: 4 }),
+      request: makeSyncRequest({
+        changes: emptyChanges({
+          objectsUpsert: demoFac.syncDelta.objectsUpsert,
+          buildingsUpsert: demoBld.syncDelta.buildingsUpsert,
+          constructionsUpsert: [
+            ...demoFac.syncDelta.constructionsUpsert,
+            ...demoBld.syncDelta.constructionsUpsert,
+          ],
+        }),
+      }),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(resDemo.audit.reasons).not.toContain('FINISH_AT_CLAMPED');
+  });
+
+  it('防 CPU DoS：大湖 BFS 批次缓存、公园/垃圾单批格数上限与重叠拒收、2500 住宅 × 100 公共服务二维扫线精确一致', () => {
+    const terrain = createRichTestTerrain();
+    const t0 = BASE_TIME + 10_000;
+
+    // 1. 200 次重复上报紧邻小湖（6x6=36 < 48 格）的海滨度假村（6×6）-> 湖分量缓存确保毫秒级拒绝
+    const resorts: SyncFacilityObject[] = [];
+    for (let i = 0; i < 200; i++) {
+      resorts.push(
+        makeFac({
+          id: 7000 + i,
+          kind: 'reward_building',
+          subtype: 'seaside_resort',
+          anchorX: 114,
+          anchorY: 12,
+          width: 6,
+          depth: 6,
+          status: 'constructing',
+          startedAt: t0,
+          finishAt: t0 + 180_000,
+        }),
+      );
+    }
+    const resLakeDos = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({ changes: emptyChanges({ objectsUpsert: resorts }) }),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+      terrain,
+      cityClimate: 'hot',
+    });
+    expect(resLakeDos.nextVerifiedState.objects).toHaveLength(0);
+    expect(resLakeDos.audit.reasons).toContain('FACILITY_TERRAIN_INVALID');
+
+    // 2. 6 个不重叠 64×64 公园（共 24,576 格 > 16,384 上限）+ 1 个重叠公园 -> 最多接纳 4 个（16,384 格）
+    const flatTerrain: SimTerrainView = {
+      size: 256,
+      heights: new Uint8Array(257 * 257).fill(1),
+      surface: new Uint8Array(256 * 256).fill(TERRAIN_SURFACE.LAND),
+    };
+    const bigParks: SyncFacilityObject[] = [];
+    for (let i = 0; i < 6; i++) {
+      const gx = (i % 4) * 64;
+      const gy = Math.floor(i / 4) * 64;
+      bigParks.push(
+        makeFac({
+          id: 8000 + i,
+          kind: 'park',
+          subtype: 'park',
+          anchorX: gx,
+          anchorY: gy,
+          width: 64,
+          depth: 64,
+          status: 'constructing',
+          startedAt: t0,
+          finishAt: t0 + 10_000,
+        }),
+      );
+    }
+    const resBrushCap = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({ changes: emptyChanges({ objectsUpsert: bigParks }) }),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+      terrain: flatTerrain,
+    });
+    expect(resBrushCap.nextVerifiedState.objects).toHaveLength(
+      MAX_INCOMING_FACILITY_BRUSH_TILES / (64 * 64),
+    );
+    expect(resBrushCap.audit.reasons).toContain('FACILITY_REJECTED');
+
+    // 3. 2,500 栋混合尺寸住宅 × 100 座连路公共服务（触发二维扫线路径）：与暴力精确圆逐分一致
+    const roadTiles: number[] = [];
+    for (let x = 0; x < 256; x++) roadTiles.push(tileIndexOf(x, 128, 256));
+    const road: SyncRoadSegment = {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: roadTiles,
+      length: roadTiles.length,
+    };
+    const services: SyncFacilityObject[] = [];
+    const subtypes = [
+      { subtype: 'policeStation', w: 2, d: 2 },
+      { subtype: 'fireStation', w: 2, d: 2 },
+      { subtype: 'hospital', w: 3, d: 3 },
+      { subtype: 'elementarySchool', w: 3, d: 2 },
+      { subtype: 'middleSchool', w: 3, d: 3 },
+    ] as const;
+    for (let i = 0; i < 100; i++) {
+      const spec = subtypes[i % subtypes.length];
+      if (!spec) continue;
+      const x = (i * 5) % 248;
+      const y = i % 2 === 0 ? 128 - spec.d : 129;
+      services.push(
+        makeFac({
+          id: 9000 + i,
+          kind: 'public_service',
+          subtype: spec.subtype,
+          anchorX: x,
+          anchorY: y,
+          width: spec.w,
+          depth: spec.d,
+          status: 'active',
+        }),
+      );
+    }
+    const houses: SyncBuilding[] = [];
+    for (let i = 0; i < 2_500; i++) {
+      const col = i % 50;
+      const row = Math.floor(i / 50);
+      const w = (i % 3) + 1;
+      const d = ((i >> 1) % 3) + 1;
+      houses.push({
+        ...makeHouse(10_000 + i, col * 5, row * 5, 10 + (i % 7)),
+        width: w,
+        depth: d,
+      });
+    }
+    const budget: BudgetByService = {
+      police: 'high',
+      fire: 'low',
+      hospital: 'normal',
+      school: 'high',
+    };
+    const zeroZones = {
+      residential: 0,
+      commercial: 0,
+      industrial: 0,
+      agricultural: 0,
+      waste: 0,
+      park: 0,
+    };
+    const sweepTotals = computeVerifiedTotals(
+      {
+        buildings: houses,
+        roads: [road],
+        rails: [],
+        objects: services,
+        zoneTileCounts: zeroZones,
+        budgetByService: budget,
+      },
+      BALANCE_CONFIG_V1,
+    );
+
+    // 暴力逐楼精确圆参考校验
+    const covPop = computeReferenceServiceCoveredPop(houses, services);
+    const pubCfg = BALANCE_CONFIG_V1.money.publicServices;
+    const mult = BALANCE_CONFIG_V1.money.budgetMaintMultipliersBps;
+    const expectedDaily =
+      road.length * BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.dailyMaintenance +
+      mulDivFloor(
+        20 * pubCfg.policeStation.fixedDailyMaintenance +
+          covPop.policeStation * pubCfg.policeStation.perCoveredPopDailyMaintenance,
+        mult.high,
+        BPS_SCALE,
+      ) +
+      mulDivFloor(
+        20 * pubCfg.fireStation.fixedDailyMaintenance +
+          covPop.fireStation * pubCfg.fireStation.perCoveredPopDailyMaintenance,
+        mult.low,
+        BPS_SCALE,
+      ) +
+      mulDivFloor(
+        20 * pubCfg.hospital.fixedDailyMaintenance +
+          covPop.hospital * pubCfg.hospital.perCoveredPopDailyMaintenance,
+        mult.normal,
+        BPS_SCALE,
+      ) +
+      mulDivFloor(
+        20 * pubCfg.elementarySchool.fixedDailyMaintenance +
+          covPop.elementarySchool * pubCfg.elementarySchool.perCoveredPopDailyMaintenance,
+        mult.high,
+        BPS_SCALE,
+      ) +
+      mulDivFloor(
+        20 * pubCfg.middleSchool.fixedDailyMaintenance +
+          covPop.middleSchool * pubCfg.middleSchool.perCoveredPopDailyMaintenance,
+        mult.high,
+        BPS_SCALE,
+      );
+    expect(sweepTotals.hourlyMaintenanceFloor).toBe(
+      floorDiv(expectedDaily, BALANCE_CONFIG_V1.time.calendar.gameHoursPerDay),
+    );
   });
 });

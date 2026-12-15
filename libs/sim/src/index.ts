@@ -158,6 +158,7 @@ export {
   getRoadSegmentTiles,
   INTERSECTION_KIND_CODE,
   isForestCleared,
+  isTileReservedByPendingUpgrade,
   isZoneForestPaid,
   listRoadSegments,
   markBuildingMetaDirty,
@@ -210,6 +211,7 @@ export type {
 export {
   classifyParkVariant,
   classifyWasteSiteVariant,
+  createFacilityTerrainBatchCache,
   getFacilitySpec,
   getPublicServiceBudgetGroup,
   getUtilityResourceCategory,
@@ -232,6 +234,7 @@ export type {
   CentralParkOccupancyView,
   FacilityFootprintRect,
   FacilitySpec,
+  FacilityTerrainBatchCache,
   FacilityTerrainCheckResult,
   FacilityTerrainErrorCode,
   FacilityTerrainRule,
@@ -604,6 +607,7 @@ export {
   computeFacilityMutationCost,
   computeFacilityMutationDurationSec,
   computeUtilityUpgradeMinDurationSec,
+  MAX_INCOMING_FACILITY_BRUSH_TILES,
   validateFacilityUpsertAllowed,
 } from './sync-facility-verify';
 export type {

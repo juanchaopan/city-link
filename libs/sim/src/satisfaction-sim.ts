@@ -136,8 +136,9 @@ export function advanceServiceGraceOnlineHour(
   state: CitySimState,
   isOffline = false,
   config: BalanceConfig = BALANCE_CONFIG_V1,
+  cityLevel?: number,
 ): void {
-  syncServiceGraceForCityLevel(state, config);
+  syncServiceGraceForCityLevel(state, config, cityLevel);
   if (isOffline) return;
   const rampTotal = config.growth.satisfaction.newServiceRampGameHours;
   for (const key of SERVICE_GRACE_KEYS) {

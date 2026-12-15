@@ -20,7 +20,6 @@ import {
   BALANCE_CONFIG_V1,
   buildBaselineChangesFromSave,
   calculateOfflineClaim,
-  computeHourlyMaintenanceFloor,
   computeSaveHash,
   decodeCitySave,
   encodeVerifiedState,
@@ -549,44 +548,16 @@ async function computeBatchVerification(
   };
 }
 
-function resolveOfflineHourlyMaintenanceFloor(
-  prevVerified: VerifiedCityState,
-  effectiveBudgetByService: BudgetByService,
-  hasRequestBudget: boolean,
-): number {
-  if (!hasRequestBudget) {
-    return prevVerified.totals.hourlyMaintenanceFloor;
-  }
-  return computeHourlyMaintenanceFloor(
-    {
-      buildings: prevVerified.buildings,
-      roads: prevVerified.roads,
-      rails: prevVerified.rails,
-      objects: prevVerified.objects,
-      zoneTileCounts: prevVerified.totals.zoneTileCounts,
-      budgetByService: effectiveBudgetByService,
-    },
-    BALANCE_CONFIG_V1,
-  );
-}
-
 function buildOfflineClaimDraftIfEligible(params: {
   city: CityDoc;
   player: PlayerDoc;
   prevVerified: VerifiedCityState;
-  effectiveBudgetByService: BudgetByService;
-  hasRequestBudget: boolean;
   isOfflineGap: boolean;
   isBaselineRebuild: boolean;
   gameDate: number;
   serverNow: number;
 }): OfflineClaimDraft | null {
   if (params.isBaselineRebuild || !params.isOfflineGap) return null;
-  const hourlyMaintenanceFloor = resolveOfflineHourlyMaintenanceFloor(
-    params.prevVerified,
-    params.effectiveBudgetByService,
-    params.hasRequestBudget,
-  );
   const calc = calculateOfflineClaim({
     cityId: params.city.id,
     fromTime: params.city.last_sync_at,
@@ -595,7 +566,7 @@ function buildOfflineClaimDraftIfEligible(params: {
     taxRateByClass: params.city.tax_by_class,
     verifiedTaxByClass: params.city.verified_tax_by_class,
     verifiedHoursMilli: params.city.verified_hours_milli,
-    hourlyMaintenanceFloor,
+    hourlyMaintenanceFloor: params.prevVerified.totals.hourlyMaintenanceFloor,
   });
   if (!calc) return null;
   return {
@@ -895,8 +866,6 @@ function assembleSyncPlan(params: AssembleSyncPlanParams): SyncPlan {
       city,
       player,
       prevVerified,
-      effectiveBudgetByService,
-      hasRequestBudget: request.budgetByService !== undefined,
       isOfflineGap: batch.isOfflineGap,
       isBaselineRebuild: request.baselineRebuild !== undefined,
       gameDate,

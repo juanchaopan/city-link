@@ -739,4 +739,85 @@ describe('city-utilities-env', () => {
     expect(avg.totalPopulation).toBe(20);
     expect(avg.score).toBeGreaterThan(400);
   });
+
+  it('水电燃气分片容量遇近楼不足时立即截断，不再跳过近楼供远处小楼，也不以残余余量点亮空分区', () => {
+    const state = createCitySimState({ level: 4, money: 50_000_000 });
+    addRoadSegment(state, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(10, 20, 30),
+    });
+    // 1 级水厂容量 300，位于 x=10..11
+    upsertFacility(
+      state,
+      makeFacility({
+        id: 10,
+        kind: 'utility_plant',
+        subtype: 'waterPlant',
+        level: 1,
+        anchorX: 10,
+        anchorY: 18,
+        width: 2,
+        depth: 2,
+      }),
+    );
+    // 近楼 A（x=12，10×7 高密度 -> 用量 280，余量剩 20）
+    upsertBuilding(
+      state,
+      makeBuilding({
+        id: 101,
+        type: 'residential',
+        anchorX: 12,
+        anchorY: 21,
+        width: 10,
+        depth: 7,
+        doorRoadId: 1,
+        density: 'high',
+        residentsByEdu: [40, 0, 0, 0],
+      }),
+    );
+    // 中距楼 B（x=24，6×4 中密度 -> 用量 48 > 余量 20 -> 触发分片耗尽截断）
+    upsertBuilding(
+      state,
+      makeBuilding({
+        id: 102,
+        type: 'residential',
+        anchorX: 24,
+        anchorY: 21,
+        width: 6,
+        depth: 4,
+        doorRoadId: 1,
+        density: 'medium',
+        residentsByEdu: [20, 0, 0, 0],
+      }),
+    );
+    // 远距小楼 C（x=34，1×1 低密度 -> 用量 1 <= 20，但因 B 已耗尽截断，C 绝不可越过 B 被供水）
+    upsertBuilding(
+      state,
+      makeBuilding({
+        id: 103,
+        type: 'residential',
+        anchorX: 34,
+        anchorY: 21,
+        width: 1,
+        depth: 1,
+        doorRoadId: 1,
+        density: 'low',
+        residentsByEdu: [4, 0, 0, 0],
+      }),
+    );
+    // 紧邻道路的空住宅分区格 (22, 21)
+    state.zoneGrid[tileIndexOf(22, 21)] = 1;
+    state.zonePatches = [
+      { start: tileIndexOf(22, 21), count: 1, zone: 'residential', densityCap: 'low' },
+    ];
+
+    const summary = recomputeUtilities(state);
+    expect(summary.wateredBuildingCount).toBe(1);
+    expect((state.buildingServiceFlags.get(101) ?? 0) & BUILDING_SERVICE_FLAG.WATER).not.toBe(0);
+    expect((state.buildingServiceFlags.get(102) ?? 0) & BUILDING_SERVICE_FLAG.WATER).toBe(0);
+    expect((state.buildingServiceFlags.get(103) ?? 0) & BUILDING_SERVICE_FLAG.WATER).toBe(0);
+    expect(state.waterMask[tileIndexOf(22, 21)]).toBe(0);
+  });
 });

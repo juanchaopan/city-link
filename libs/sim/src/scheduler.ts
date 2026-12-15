@@ -218,6 +218,7 @@ function activateCompletedNonRoadTarget(
   state: CitySimState,
   c: SyncConstruction,
   finishAt: number,
+  simNowMs: number,
 ): boolean {
   const facility = state.facilities.get(c.objectId);
   if (facility) {
@@ -234,7 +235,9 @@ function activateCompletedNonRoadTarget(
         status: 'active',
         finishAt,
       });
-      state.pendingFacilityUpgrades.delete(c.id);
+      if (simNowMs > c.undoUntil) {
+        state.pendingFacilityUpgrades.delete(c.id);
+      }
     } else {
       facility.status = 'active';
       markFacilityDerivedDirty(state);
@@ -261,6 +264,7 @@ function activateCompletedTarget(
   state: CitySimState,
   c: SyncConstruction,
   finishAt: number,
+  simNowMs: number,
   completedConstructionIds: Set<number>,
 ): boolean {
   if (!needsCompletionActivation(state, c, completedConstructionIds)) {
@@ -269,7 +273,7 @@ function activateCompletedTarget(
   completedConstructionIds.add(c.id);
   if (isClearForestConstruction(c)) return true;
   if (activateCompletedRoadTarget(state, c)) return true;
-  return activateCompletedNonRoadTarget(state, c, finishAt);
+  return activateCompletedNonRoadTarget(state, c, finishAt, simNowMs);
 }
 
 function removeDemolishedTarget(state: CitySimState, objectId: number): boolean {
@@ -347,7 +351,7 @@ function processSingleConstruction(
   }
   if (c.finishAt > simNowMs) return false;
 
-  if (activateCompletedTarget(state, c, c.finishAt, completedConstructionIds)) {
+  if (activateCompletedTarget(state, c, c.finishAt, simNowMs, completedConstructionIds)) {
     const durationMs = Math.max(0, c.finishAt - c.startedAt);
     const thresholdMs = config.time.operation.completionMailThresholdSec * 1_000;
     events.push({

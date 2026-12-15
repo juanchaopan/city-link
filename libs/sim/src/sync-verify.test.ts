@@ -220,6 +220,8 @@ describe('verifySyncBatch', () => {
           }),
           makeFacility({
             id: 52,
+            anchorX: 40,
+            anchorY: 30,
             startedAt: serverNow + 30_000, // 伪造晚于 serverNow 的未来开工时刻
             finishAt: serverNow + 210_000,
           }),
@@ -1059,6 +1061,8 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
             id: 90,
             kind: 'public_service',
             subtype: 'policeStation', // 600_000
+            anchorX: 50,
+            anchorY: 50,
             width: 2,
             depth: 2,
             startedAt: serverNow,
@@ -1623,6 +1627,8 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               id: 302,
               kind: 'reward_building',
               subtype: 'agri_tech_park',
+              anchorX: 40,
+              anchorY: 30,
               width: 3,
               depth: 3,
               status: 'demolishing',
@@ -2362,9 +2368,39 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
     const vacateMs = BALANCE_CONFIG_V1.time.constructionSec.expropriateOrDisconnectVacate * 1_000;
     const startNow = BASE_TIME + 10_000;
 
-    // 1. 道路上报超大 finishAt -> 夹紧到两车道标准工期 5s；警局上报超大 finishAt -> 夹紧到 max(30s, 120s) = 120s
+    // 1. 道路上报超大 finishAt -> 夹紧到两车道标准工期 5s；
+    //    无征收警局 920 上报 30s，有征收搬空楼重叠的警局 921 上报超大 finishAt -> 夹紧到 max(30s, 120s) = 120s
+    const baseState = createEmptyVerifiedState();
+    baseState.zonePatches = makeRectZonePatches({
+      x: 40,
+      y: 30,
+      width: 2,
+      depth: 2,
+      zone: 'residential',
+    });
+    baseState.buildings = [
+      {
+        id: 9921,
+        type: 'residential',
+        anchorX: 40,
+        anchorY: 30,
+        width: 2,
+        depth: 2,
+        doorRoadId: 1,
+        category: 'residential',
+        variant: 0,
+        styleSeed: 1,
+        growthCount: 1,
+        density: 'low',
+        stars: 1,
+        residentsByEdu: [4, 0, 0, 0],
+        jobsByStars: [0, 0, 0, 0],
+        status: 'vacating',
+        statusSince: startNow,
+      },
+    ];
     const resInsert = verifySyncBatch({
-      verifiedState: createEmptyVerifiedState(),
+      verifiedState: baseState,
       cityMeta: makeCityMeta({ level: 2 }),
       request: makeSyncRequest({
         moneyDelta: -(roadCost * 2 + policeCost * 2),
@@ -2380,6 +2416,8 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               id: 920,
               kind: 'public_service',
               subtype: 'policeStation',
+              anchorX: 30,
+              anchorY: 30,
               width: 2,
               depth: 2,
               status: 'constructing',
@@ -2390,6 +2428,8 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               id: 921,
               kind: 'public_service',
               subtype: 'policeStation',
+              anchorX: 40,
+              anchorY: 30,
               width: 2,
               depth: 2,
               status: 'constructing',
@@ -4173,11 +4213,12 @@ describe('道路地形与等级解锁校验（#30）', () => {
       terrain,
     });
     expect(resBuild.audit.reasons).toContain('CONSTRUCTION_PAID_CLAMPED');
+    expect(resBuild.audit.reasons).toContain('CONSTRUCTION_REJECTED');
     expect(resBuild.nextVerifiedState.constructions.find((c) => c.id === 1001)?.paid).toBe(0);
     expect(resBuild.nextVerifiedState.constructions.find((c) => c.id === 1002)?.paid).toBe(
       hwBuildCost,
     );
-    expect(resBuild.nextVerifiedState.constructions.find((c) => c.id === 1003)?.paid).toBe(0);
+    expect(resBuild.nextVerifiedState.constructions.find((c) => c.id === 1003)).toBeUndefined();
 
     // 取消降级工程 1001 并企图套现 255_000 -> 退款为 0，全额负向截断
     const resCancelDowngrade = verifySyncBatch({

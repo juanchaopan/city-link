@@ -52,6 +52,7 @@ import type {
 import {
   getRoadSegment,
   getRoadSegmentTiles,
+  isTileReservedByPendingUpgrade,
   OBJECT_STATUS_CODE,
   ROAD_GRADE_CODE,
   SIM_MAP_SIZE,
@@ -352,13 +353,23 @@ function accumulatePlannedTile(
     ctx.highwayContinuationMatches[index],
   );
   const needsForestClear = hasForestAt(ctx.terrain, ctx.clearedForestBits, tile.tileIndex);
+  const blockedByPendingUpgrade = isTileReservedByPendingUpgrade(ctx.state, tile.x, tile.y);
+  if (blockedByPendingUpgrade) {
+    acc.hasBusyRoad = true;
+  }
   acc.roadFullCost += tile.unitCost;
 
   if (!sameLayer) {
     acc.hasNew = true;
     acc.roadCost += tile.unitCost;
     acc.dailyMaintenanceDelta += ctx.newMaint;
-    acc.tiles.push({ ...tile, action: 'new', tileCost: tile.unitCost, needsForestClear });
+    acc.tiles.push({
+      ...tile,
+      ...(blockedByPendingUpgrade ? { valid: false } : {}),
+      action: 'new',
+      tileCost: tile.unitCost,
+      needsForestClear,
+    });
     return;
   }
 

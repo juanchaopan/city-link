@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { cancelFacilityConstruction } from './facility-actions';
 import { DEFAULT_FRAME_BUDGET_MS, SimScheduler } from './scheduler';
 import {
   addRoadSegment,
@@ -463,5 +464,71 @@ describe('scheduler', () => {
       affectedZoneTileCount: 0,
       affectedPopulation: 16,
     });
+  });
+
+  it('换厂在 10 秒撤销窗内加速完工后暂保留 pendingFacilityUpgrades，取消时退全款并还原旧厂规格', () => {
+    const state = createCitySimState({ money: 1_000_000 });
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    upsertFacility(state, {
+      id: 900,
+      kind: 'utility_plant',
+      subtype: 'thermalPowerPlant',
+      level: 1,
+      anchorX: 20,
+      anchorY: 20,
+      width: 2,
+      depth: 2,
+      status: 'upgrading',
+      startedAt: 1_000,
+      finishAt: 5_000,
+    });
+    upsertConstruction(state, {
+      id: 901,
+      objectId: 900,
+      kind: 'upgrade',
+      fromLevel: 1,
+      toLevel: 2,
+      paid: 2_000_000,
+      startedAt: 1_000,
+      finishAt: 5_000,
+      undoUntil: 11_000,
+    });
+    state.pendingFacilityUpgrades.set(901, {
+      constructionId: 901,
+      facilityId: 900,
+      fromSubtype: 'thermalPowerPlant',
+      fromLevel: 1,
+      fromWidth: 2,
+      fromDepth: 2,
+      toSubtype: 'windPowerPlant',
+      toLevel: 2,
+      toAnchorX: 20,
+      toAnchorY: 20,
+      toWidth: 3,
+      toDepth: 3,
+    });
+
+    scheduler.tick(state, 5_000);
+    expect(state.facilities.get(900)).toMatchObject({
+      subtype: 'windPowerPlant',
+      level: 2,
+      width: 3,
+      depth: 3,
+      status: 'active',
+    });
+    expect(state.pendingFacilityUpgrades.has(901)).toBe(true);
+
+    const cancelRes = cancelFacilityConstruction(state, 901, 7_000);
+    expect(cancelRes.ok).toBe(true);
+    if (!cancelRes.ok) return;
+    expect(cancelRes.refunded).toBe(2_000_000);
+    expect(state.facilities.get(900)).toMatchObject({
+      subtype: 'thermalPowerPlant',
+      level: 1,
+      width: 2,
+      depth: 2,
+      status: 'active',
+    });
+    expect(state.pendingFacilityUpgrades.has(901)).toBe(false);
   });
 });

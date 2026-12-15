@@ -47,8 +47,13 @@ import {
   getSortedBuildings,
   getSortedFacilities,
   isFacilityConnectedToRoad,
+  ORTHO_DX,
+  ORTHO_DY,
+  queryNearestSourceFromContact,
   restoreBuildingUndoSnapshots,
+  runMultiSourceRoadDijkstra,
 } from './sim-helpers';
+import type { RoadMultiSourceSeed, RoadTileGraphLookup } from './sim-helpers';
 import {
   allocateObjectId,
   getRoadSegmentTiles,
@@ -206,6 +211,8 @@ export interface FacilityBrushPreview {
   readonly forestCost: number;
   readonly totalCost: number;
   readonly shortfall: number;
+  readonly dailyMaintenance: number;
+  readonly wasteCapacityDelta: number;
   readonly maxDurationSec: number;
 }
 
@@ -787,12 +794,27 @@ function commitUpgradeOrReplacePlant(
 ): { facilityId: number; constructionId: number; snapshot: FacilityUndoSnapshot } {
   const existing = state.facilities.get(preview.replacedFacilityId ?? 0);
   if (!existing) throw new Error('Expected existing facility for upgrade/replace');
+  const spec = preview.spec;
+  const rect = preview.rect;
+  if (!spec || !rect) throw new Error('Expected spec and rect for upgrade/replace');
   const previousSnapshot: SyncFacilityObject = { ...existing };
   existing.status = 'upgrading';
   existing.startedAt = ctx.nowMs;
   existing.finishAt = ctx.finishAt;
   markFacilityDerivedDirty(state);
-  ctx.syncDelta.objectsUpsert.push({ ...existing });
+  ctx.syncDelta.objectsUpsert.push({
+    id: existing.id,
+    kind: spec.kind,
+    subtype: spec.canonicalSubtype,
+    level: spec.level,
+    anchorX: rect.anchorX,
+    anchorY: rect.anchorY,
+    width: rect.width,
+    depth: rect.depth,
+    status: 'upgrading',
+    startedAt: ctx.nowMs,
+    finishAt: ctx.finishAt,
+  });
   const cId = recordUpgradeConstructionAndMeta(state, previousSnapshot, preview, ctx);
   return {
     facilityId: existing.id,
@@ -1164,6 +1186,11 @@ export function previewFacilityBrush(
   );
   const summary = summarizeBrushRectangles(state, rectangles);
   const totalCost = summary.facilityCost + summary.forestCost;
+  const dailyMaintenance = validTiles.length * spec.dailyMaintenance;
+  const wasteCapacityDelta =
+    input.kind === 'waste_site'
+      ? validTiles.length * (spec.wastePopulationPerTile ?? config.map.wastePopulationPerTile)
+      : 0;
   const valid = unlocked && rectangles.length > 0;
   const canAfford = totalCost === 0 || state.money >= totalCost;
   return {
@@ -1184,6 +1211,8 @@ export function previewFacilityBrush(
     forestCost: summary.forestCost,
     totalCost,
     shortfall: canAfford ? 0 : totalCost - state.money,
+    dailyMaintenance,
+    wasteCapacityDelta,
     maxDurationSec: summary.maxDurationSec,
   };
 }
@@ -1478,11 +1507,17 @@ export function cancelFacilityConstruction(
   };
 }
 
+interface ElementaryPrerequisite {
+  readonly schools: readonly SyncFacilityObject[];
+  readonly radius: number;
+}
+
 function countExclusiveServiceZoneTiles(
   state: CitySimState,
   facility: SyncFacilityObject,
   others: readonly SyncFacilityObject[],
   radius: number,
+  requiredElementary?: ElementaryPrerequisite,
 ): number {
   const minX = Math.max(0, facility.anchorX - radius);
   const maxX = Math.min(SIM_MAP_SIZE - 1, facility.anchorX + facility.width + radius);
@@ -1494,6 +1529,14 @@ function countExclusiveServiceZoneTiles(
     for (let x = minX; x <= maxX; x++) {
       if ((state.zoneGrid[row + x] ?? 0) !== RESIDENTIAL_ZONE_CODE) continue;
       if (!isTileCenterCoveredByCircle(facility, x, y, radius)) continue;
+      if (
+        requiredElementary &&
+        !requiredElementary.schools.some((e) =>
+          isTileCenterCoveredByCircle(e, x, y, requiredElementary.radius),
+        )
+      ) {
+        continue;
+      }
       if (!others.some((o) => isTileCenterCoveredByCircle(o, x, y, radius))) count += 1;
     }
   }
@@ -1505,12 +1548,21 @@ function collectExclusiveServiceBuildings(
   facility: SyncFacilityObject,
   others: readonly SyncFacilityObject[],
   radius: number,
+  requiredElementary?: ElementaryPrerequisite,
 ): { ids: number[]; population: number } {
   const ids: number[] = [];
   let population = 0;
   for (const b of getSortedBuildings(state)) {
     if (b.type !== 'residential' || !isObjectOperational(b.status)) continue;
     if (!isRectCenterCoveredByCircle(facility, b, radius)) continue;
+    if (
+      requiredElementary &&
+      !requiredElementary.schools.some((e) =>
+        isRectCenterCoveredByCircle(e, b, requiredElementary.radius),
+      )
+    ) {
+      continue;
+    }
     if (others.some((o) => isRectCenterCoveredByCircle(o, b, radius))) continue;
     ids.push(b.id);
     population += countBuildingPopulation(b);
@@ -1531,16 +1583,38 @@ function estimatePublicServiceDemolishImpact(
   if (findRectRoadContact(lookup, facility) === undefined) {
     return makeEmptyDemolishImpact(facility);
   }
-  const others = getSortedFacilities(state).filter(
+  const connectedServices = getSortedFacilities(state).filter(
     (f) =>
-      f.id !== facility.id &&
       f.kind === 'public_service' &&
       isObjectOperational(f.status) &&
-      normalizePublicServiceSubtype(f.subtype) === key &&
       findRectRoadContact(lookup, f) !== undefined,
   );
-  const bImpact = collectExclusiveServiceBuildings(state, facility, others, radius);
-  const affectedZoneTileCount = countExclusiveServiceZoneTiles(state, facility, others, radius);
+  const others = connectedServices.filter(
+    (f) => f.id !== facility.id && normalizePublicServiceSubtype(f.subtype) === key,
+  );
+  const requiredElementary: ElementaryPrerequisite | undefined =
+    key === 'middleSchool'
+      ? {
+          schools: connectedServices.filter(
+            (f) => normalizePublicServiceSubtype(f.subtype) === 'elementarySchool',
+          ),
+          radius: config.map.publicServices.elementarySchool.radius,
+        }
+      : undefined;
+  const bImpact = collectExclusiveServiceBuildings(
+    state,
+    facility,
+    others,
+    radius,
+    requiredElementary,
+  );
+  const affectedZoneTileCount = countExclusiveServiceZoneTiles(
+    state,
+    facility,
+    others,
+    radius,
+    requiredElementary,
+  );
   return {
     facilityId: facility.id,
     kind: facility.kind,
@@ -1555,7 +1629,7 @@ function estimatePublicServiceDemolishImpact(
 function buildingNeedsUtility(b: SyncBuilding, category: UtilityResourceCategory): boolean {
   if (category === 'water') return true;
   if (category === 'gas') return b.type === 'residential';
-  return b.type !== 'agricultural' || b.category !== 'farmland';
+  return b.type !== 'agricultural' || b.category === 'greenhouse';
 }
 
 function makeEmptyDemolishImpact(facility: SyncFacilityObject): FacilityDemolishImpact {
@@ -1570,61 +1644,105 @@ function makeEmptyDemolishImpact(facility: SyncFacilityObject): FacilityDemolish
   };
 }
 
-function getOtherPlantContributionInComp(
+function resolveMatchingPlantCapacity(
   other: SyncFacilityObject,
+  excludeId: number,
   category: UtilityResourceCategory,
-  comp: number,
-  lookup: ReturnType<typeof getCachedRoadTileGraphLookup>,
   config: BalanceConfig,
 ): number {
-  if (other.kind !== 'utility_plant' || !isObjectOperational(other.status)) return 0;
+  if (other.id === excludeId || other.kind !== 'utility_plant') return 0;
+  if (!isObjectOperational(other.status)) return 0;
   const oKey = normalizeUtilityPlantSubtype(other.subtype);
   if (!oKey || getUtilityResourceCategory(oKey) !== category) return 0;
-  const cap = getFacilitySpec('utility_plant', oKey, other.level, config)?.utilityCapacity ?? 0;
-  if (cap <= 0) return 0;
-  return findRectRoadContact(lookup, other)?.componentId === comp ? cap : 0;
+  return getFacilitySpec('utility_plant', oKey, other.level, config)?.utilityCapacity ?? 0;
 }
 
-function sumOtherUtilityCapInComponent(
+function collectOtherPlantsInComponent(
   state: CitySimState,
   excludeId: number,
   category: UtilityResourceCategory,
   comp: number,
   config: BalanceConfig,
-): number {
+): { remainingCap: number; seeds: RoadMultiSourceSeed[] } {
   const lookup = getCachedRoadTileGraphLookup(state);
-  let total = 0;
+  let remainingCap = 0;
+  const seeds: RoadMultiSourceSeed[] = [];
   for (const other of getSortedFacilities(state)) {
-    if (other.id === excludeId) continue;
-    total += getOtherPlantContributionInComp(other, category, comp, lookup, config);
+    const cap = resolveMatchingPlantCapacity(other, excludeId, category, config);
+    if (cap <= 0) continue;
+    const contact = findRectRoadContact(lookup, other);
+    if (contact?.componentId !== comp) continue;
+    remainingCap += cap;
+    seeds.push({
+      sourceId: other.id,
+      segmentId: contact.segmentId,
+      pos: contact.pos,
+      nodeA: contact.nodeA,
+      distA: contact.distA,
+      nodeB: contact.nodeB,
+      distB: contact.distB,
+    });
   }
-  return total;
+  return { remainingCap, seeds };
+}
+
+interface UtilityDemandItem {
+  readonly b: SyncBuilding;
+  readonly dist: number;
+  readonly usage: number;
+}
+
+function collectComponentUtilityDemands(
+  state: CitySimState,
+  category: UtilityResourceCategory,
+  comp: number,
+  shortest: ReturnType<typeof runMultiSourceRoadDijkstra> | undefined,
+  config: BalanceConfig,
+): UtilityDemandItem[] {
+  const lookup = getCachedRoadTileGraphLookup(state);
+  const demands: UtilityDemandItem[] = [];
+  for (const b of getSortedBuildings(state)) {
+    if (!isObjectOperational(b.status) || !buildingNeedsUtility(b, category)) continue;
+    const contact = findRectRoadContact(lookup, b, b.doorRoadId);
+    if (contact?.componentId !== comp) continue;
+    const dist = shortest ? queryNearestSourceFromContact(shortest, contact).dist : 0;
+    demands.push({ b, dist, usage: computeBuildingUtilityUsage(b, config) });
+  }
+  if (shortest && demands.length > 1) {
+    demands.sort((a, b) => a.dist - b.dist || a.b.id - b.b.id);
+  }
+  return demands;
 }
 
 function collectUtilityShortfallBuildings(
   state: CitySimState,
   category: UtilityResourceCategory,
   comp: number,
-  remainingCap: number,
+  remaining: { remainingCap: number; seeds: readonly RoadMultiSourceSeed[] },
   config: BalanceConfig,
 ): { ids: number[]; population: number; zoneTiles: number } {
-  const lookup = getCachedRoadTileGraphLookup(state);
-  let rem = remainingCap;
+  const shortest =
+    remaining.remainingCap > 0 && remaining.seeds.length > 0
+      ? runMultiSourceRoadDijkstra(state.roadGraph, remaining.seeds)
+      : undefined;
+  const demands = collectComponentUtilityDemands(state, category, comp, shortest, config);
+
+  let rem = remaining.remainingCap;
+  let exhausted = rem <= 0;
   const ids: number[] = [];
   let population = 0;
   let zoneTiles = 0;
-  for (const b of getSortedBuildings(state)) {
-    if (!isObjectOperational(b.status) || !buildingNeedsUtility(b, category)) continue;
-    if (findRectRoadContact(lookup, b, b.doorRoadId)?.componentId !== comp) continue;
-    const usage = computeBuildingUtilityUsage(b, config);
-    if (rem >= usage) {
-      rem -= usage;
-    } else {
-      ids.push(b.id);
-      population += countBuildingAffectedPeople(b);
-      zoneTiles += b.width * b.depth;
+  for (const item of demands) {
+    if (!exhausted && rem >= item.usage) {
+      rem -= item.usage;
+      continue;
     }
+    exhausted = true;
+    ids.push(item.b.id);
+    population += countBuildingAffectedPeople(item.b);
+    zoneTiles += item.b.width * item.b.depth;
   }
+  if (ids.length > 1) ids.sort((a, b) => a - b);
   return { ids, population, zoneTiles };
 }
 
@@ -1643,14 +1761,20 @@ function estimateUtilityDemolishImpact(
   if (!contact || contact.componentId < 0) return makeEmptyDemolishImpact(facility);
 
   const comp = contact.componentId;
-  const remCap = sumOtherUtilityCapInComponent(
+  const remaining = collectOtherPlantsInComponent(
     state,
     facility.id,
     spec.utilityCategory,
     comp,
     config,
   );
-  const res = collectUtilityShortfallBuildings(state, spec.utilityCategory, comp, remCap, config);
+  const res = collectUtilityShortfallBuildings(
+    state,
+    spec.utilityCategory,
+    comp,
+    remaining,
+    config,
+  );
   return {
     facilityId: facility.id,
     kind: facility.kind,
@@ -1662,21 +1786,91 @@ function estimateUtilityDemolishImpact(
   };
 }
 
-function sumRemainingWasteTiles(
-  state: CitySimState,
-  excludeId: number,
-  config: BalanceConfig,
-): number {
-  ensureRoadGraphFresh(state, config);
-  const lookup = getCachedRoadTileGraphLookup(state);
-  let tiles = 0;
-  for (const f of getSortedFacilities(state)) {
-    if (f.id === excludeId || f.kind !== 'waste_site' || !isObjectOperational(f.status)) continue;
-    if (findRectRoadContact(lookup, f) !== undefined) {
-      tiles += f.width * f.depth;
+function addFacilityTilesToSet(f: SyncFacilityObject, tiles: Set<number>): void {
+  const xStart = Math.max(0, f.anchorX);
+  const yStart = Math.max(0, f.anchorY);
+  const xEnd = Math.min(SIM_MAP_SIZE, f.anchorX + f.width);
+  const yEnd = Math.min(SIM_MAP_SIZE, f.anchorY + f.depth);
+  for (let y = yStart; y < yEnd; y++) {
+    const row = y << 8;
+    for (let x = xStart; x < xEnd; x++) {
+      tiles.add(row | x);
     }
   }
+}
+
+function collectOperationalWasteTileSet(state: CitySimState, excludeId: number): Set<number> {
+  const tiles = new Set<number>();
+  for (const f of getSortedFacilities(state)) {
+    if (f.id === excludeId || f.kind !== 'waste_site' || !isObjectOperational(f.status)) continue;
+    addFacilityTilesToSet(f, tiles);
+  }
   return tiles;
+}
+
+function isInSimBounds(x: number, y: number): boolean {
+  return x >= 0 && y >= 0 && x < SIM_MAP_SIZE && y < SIM_MAP_SIZE;
+}
+
+function expandWasteClusterNeighbors(
+  cur: number,
+  tileSet: ReadonlySet<number>,
+  visited: Set<number>,
+  queue: number[],
+  lookup: RoadTileGraphLookup,
+): boolean {
+  const cx = cur & 255;
+  const cy = cur >> 8;
+  let touchesRoad = false;
+  for (let k = 0; k < 4; k++) {
+    const nx = cx + (ORTHO_DX[k] ?? 0);
+    const ny = cy + (ORTHO_DY[k] ?? 0);
+    if (!isInSimBounds(nx, ny)) continue;
+    const nIdx = (ny << 8) | nx;
+    if ((lookup.segmentId[nIdx] ?? 0) !== 0) touchesRoad = true;
+    if (tileSet.has(nIdx) && !visited.has(nIdx)) {
+      visited.add(nIdx);
+      queue.push(nIdx);
+    }
+  }
+  return touchesRoad;
+}
+
+function measureWasteClusterIfConnected(
+  startTile: number,
+  tileSet: ReadonlySet<number>,
+  visited: Set<number>,
+  lookup: RoadTileGraphLookup,
+): number {
+  const queue: number[] = [startTile];
+  visited.add(startTile);
+  let head = 0;
+  let connected = false;
+  while (head < queue.length) {
+    const cur = queue[head] ?? 0;
+    head += 1;
+    if (expandWasteClusterNeighbors(cur, tileSet, visited, queue, lookup)) {
+      connected = true;
+    }
+  }
+  return connected ? queue.length : 0;
+}
+
+function countConnectedWasteTiles(
+  state: CitySimState,
+  excludeId: number,
+  lookup: RoadTileGraphLookup,
+): number {
+  const tileSet = collectOperationalWasteTileSet(state, excludeId);
+  if (tileSet.size === 0) return 0;
+  const visited = new Set<number>();
+  let total = 0;
+  for (const tile of tileSet) {
+    if (!visited.has(tile)) {
+      total += measureWasteClusterIfConnected(tile, tileSet, visited, lookup);
+    }
+  }
+  return total;
 }
 
 function estimateWasteDemolishImpact(
@@ -1684,8 +1878,13 @@ function estimateWasteDemolishImpact(
   facility: SyncFacilityObject,
   config: BalanceConfig,
 ): FacilityDemolishImpact {
-  const remainingCap =
-    sumRemainingWasteTiles(state, facility.id, config) * config.map.wastePopulationPerTile;
+  ensureRoadGraphFresh(state, config);
+  const lookup = getCachedRoadTileGraphLookup(state);
+  const beforeTiles = countConnectedWasteTiles(state, -1, lookup);
+  const afterTiles = countConnectedWasteTiles(state, facility.id, lookup);
+  if (afterTiles >= beforeTiles) return makeEmptyDemolishImpact(facility);
+
+  const remainingCap = afterTiles * config.map.wastePopulationPerTile;
   let totalPop = 0;
   const resIds: number[] = [];
   for (const b of getSortedBuildings(state)) {
@@ -1862,7 +2061,7 @@ export function commitFacilityDemolish(
     toLevel: 0,
     paid: 0,
     startedAt: nowMs,
-    finishAt: undoUntil,
+    finishAt: nowMs,
     undoUntil,
   };
   upsertConstruction(state, construction);

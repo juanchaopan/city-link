@@ -424,4 +424,18 @@ describe('hourly-pipeline', () => {
     expect(steadyMedianMs).toBeLessThan(10);
     expect(steadyMedianFrameMs).toBeLessThanOrEqual(4);
   });
+
+  it('advanceServiceGraceOnlineHour 遵循 deps.getCityLevel 解锁高等级服务等待期', () => {
+    const terrain = makeFlatTerrain();
+    const state = createCitySimState({ level: 1, money: 5_000_000 });
+    expect(state.serviceGrace.hospital.unlocked).toBe(false);
+    expect(state.serviceGrace.police.unlocked).toBe(false);
+
+    runFullHourlyTick(state, 60_000, { terrain, getCityLevel: () => 4 }, 1);
+    expect(state.serviceGrace.police.unlocked).toBe(true);
+    expect(state.serviceGrace.hospital.unlocked).toBe(true);
+    expect(state.serviceGrace.hospital.remainingOnlineHours).toBe(
+      BALANCE_CONFIG_V1.growth.satisfaction.newServiceGraceGameHours - 1,
+    );
+  });
 });

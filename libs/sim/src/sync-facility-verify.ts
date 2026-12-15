@@ -22,7 +22,12 @@ import {
   normalizeUtilityPlantSubtype,
   validateFacilityTerrain,
 } from './facility-catalog';
-import type { FacilityFootprintRect, FacilitySpec } from './facility-catalog';
+import type {
+  FacilityFootprintRect,
+  FacilitySpec,
+  FacilityTerrainBatchCache,
+  UtilityPlantKey,
+} from './facility-catalog';
 import { mulDivCeil } from './fixed-math';
 import { getRoadUnlockLevel } from './road-geometry';
 import { getFacilityBuildCost, getFacilityConstructionSec, isKnownFacility } from './sync-costs';
@@ -31,6 +36,18 @@ import type { SimTerrainView } from './terrain-view';
 const MAP_GRID_SIZE = 256;
 const MAX_FACILITY_FOOTPRINT_DIM = 64;
 const MAX_FACILITIES_PER_CITY = 16_384;
+
+/** 单次增量同步批处理中新增公园与垃圾处理用地的累计最大格数上限（防 CPU 放大攻击）。 */
+export const MAX_INCOMING_FACILITY_BRUSH_TILES = 16_384;
+
+const ALL_UTILITY_PLANT_KEYS: readonly UtilityPlantKey[] = [
+  'waterPlant',
+  'groundwaterPlant',
+  'thermalPowerPlant',
+  'windPowerPlant',
+  'solarPowerPlant',
+  'gasPlant',
+];
 
 /** 设施核验可能产生的审计原因码。 */
 export type FacilityVerifyClipReason =
@@ -58,6 +75,8 @@ export interface FacilityVerifyContext {
   readonly levelIdx: number;
   readonly cityClimate: Climate | undefined;
   readonly terrain: SimTerrainView | undefined;
+  readonly terrainBatchCache?: FacilityTerrainBatchCache;
+  readonly facilityOccupancy?: Uint32Array;
   readonly config: BalanceConfig;
 }
 
@@ -125,10 +144,27 @@ function hasTilesInRect(
   return false;
 }
 
+function hasFacilityOverlapInOccupancy(occupancy: Uint32Array, raw: SyncFacilityObject): boolean {
+  for (let dy = 0; dy < raw.depth; dy++) {
+    const row = (raw.anchorY + dy) * MAP_GRID_SIZE;
+    for (let dx = 0; dx < raw.width; dx++) {
+      const occupant = occupancy[row + raw.anchorX + dx] ?? 0;
+      if (occupant !== 0 && occupant !== raw.id) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function hasOtherFacilityInRect(
   objectsMap: ReadonlyMap<number, SyncFacilityObject>,
   raw: SyncFacilityObject,
+  occupancy?: Uint32Array,
 ): boolean {
+  if (occupancy) {
+    return hasFacilityOverlapInOccupancy(occupancy, raw);
+  }
   for (const other of objectsMap.values()) {
     if (other.id !== raw.id && rectsOverlap(raw, other)) {
       return true;
@@ -142,7 +178,7 @@ function isCentralParkLandOccupied(raw: SyncFacilityObject, ctx: FacilityVerifyC
   if (ctx.existingBuildings.some((b) => rectsOverlap(raw, b))) return true;
   if (hasTilesInRect(ctx.roadsMap.values(), raw)) return true;
   if (hasTilesInRect(ctx.railsMap.values(), raw)) return true;
-  return hasOtherFacilityInRect(ctx.objectsMap, raw);
+  return hasOtherFacilityInRect(ctx.objectsMap, raw, ctx.facilityOccupancy);
 }
 
 function checkCatalogMetadata(
@@ -179,7 +215,11 @@ function checkCatalogTerrainAndEmptyLand(
   ctx: FacilityVerifyContext,
   clips: FacilityClipSink,
 ): boolean {
-  if (ctx.terrain && !validateFacilityTerrain(ctx.terrain, raw, spec.terrainRule, ctx.config).ok) {
+  if (
+    ctx.terrain &&
+    !validateFacilityTerrain(ctx.terrain, raw, spec.terrainRule, ctx.config, ctx.terrainBatchCache)
+      .ok
+  ) {
     clips.add('FACILITY_TERRAIN_INVALID');
     return false;
   }
@@ -202,6 +242,14 @@ function checkCatalogFacilitySpec(
   );
 }
 
+function isLockedInterchange(raw: SyncFacilityObject, levelIdx: number): boolean {
+  return (
+    raw.kind === 'transport_facility' &&
+    raw.subtype === 'interchange' &&
+    levelIdx + 1 < getRoadUnlockLevel('highway')
+  );
+}
+
 /**
  * 校验设施上报是否满足白名单、数量上限、解锁等级、配置占地、奖励建筑唯一性与气候互斥，
  * 以及（传入地形时）地形与中央公园纯空地条件；拒绝时向 `clips` 写入精确审计码。
@@ -220,16 +268,24 @@ export function validateFacilityUpsertAllowed(
     return false;
   }
   const spec = getFacilitySpec(raw.kind, raw.subtype, raw.level, ctx.config);
-  if (spec) {
-    return checkCatalogFacilitySpec(raw, spec, ctx, clips);
+  if (spec && !checkCatalogFacilitySpec(raw, spec, ctx, clips)) {
+    return false;
   }
-  if (raw.kind === 'transport_facility' && raw.subtype === 'interchange') {
-    if (ctx.levelIdx + 1 < getRoadUnlockLevel('highway')) {
-      clips.add('FACILITY_REJECTED');
-      return false;
-    }
+  if (hasOtherFacilityInRect(ctx.objectsMap, raw, ctx.facilityOccupancy)) {
+    clips.add('FACILITY_REJECTED');
+    return false;
+  }
+  if (!spec && isLockedInterchange(raw, ctx.levelIdx)) {
+    clips.add('FACILITY_REJECTED');
+    return false;
   }
   return true;
+}
+
+function hasSameFootprint(a: FacilityFootprintRect, b: FacilityFootprintRect): boolean {
+  return (
+    a.anchorX === b.anchorX && a.anchorY === b.anchorY && a.width === b.width && a.depth === b.depth
+  );
 }
 
 function classifyUtilityPlantMutation(
@@ -240,13 +296,16 @@ function classifyUtilityPlantMutation(
   const rawKey = normalizeUtilityPlantSubtype(raw.subtype);
   if (!prevKey || !rawKey) return 'morphed';
   if (prevKey === rawKey) {
-    if (raw.level > prev.level) return 'upgrade';
-    if (raw.level < prev.level) return 'downgrade';
-    return 'unchanged';
+    if (raw.level === prev.level) {
+      return hasSameFootprint(raw, prev) ? 'unchanged' : 'rejected';
+    }
+    if (!rectsOverlap(raw, prev)) return 'rejected';
+    return raw.level > prev.level ? 'upgrade' : 'downgrade';
   }
-  return getUtilityResourceCategory(prevKey) === getUtilityResourceCategory(rawKey)
-    ? 'replace_kind'
-    : 'morphed';
+  if (getUtilityResourceCategory(prevKey) === getUtilityResourceCategory(rawKey)) {
+    return rectsOverlap(raw, prev) ? 'replace_kind' : 'rejected';
+  }
+  return 'morphed';
 }
 
 function hasSameNormalizedSubtype(
@@ -269,19 +328,81 @@ export function classifyFacilityMutation(
   if (prev.kind === 'utility_plant' && raw.kind === 'utility_plant') {
     return classifyUtilityPlantMutation(raw, prev);
   }
-  const prevArea = prev.width * prev.depth;
-  const nextArea = raw.width * raw.depth;
-  if (
-    prev.kind !== raw.kind ||
-    !hasSameNormalizedSubtype(prev, raw, config) ||
-    nextArea > prevArea
-  ) {
+  if (prev.kind !== raw.kind || !hasSameNormalizedSubtype(prev, raw, config)) {
     return 'morphed';
   }
-  if (nextArea < prevArea || raw.level < prev.level) {
+  if (!hasSameFootprint(raw, prev) || raw.level < prev.level) {
     return 'rejected';
   }
   return raw.level > prev.level ? 'upgrade' : 'unchanged';
+}
+
+/** 检查水电燃气厂目标等级是否对当前城市等级解锁（同资源类别存在任意已解锁厂即视为合法）。 */
+export function isUtilityUpgradeTargetLevelUnlocked(
+  obj: SyncFacilityObject,
+  toLevel: number,
+  cityLevel: number,
+  config: BalanceConfig,
+): boolean {
+  if (
+    obj.kind !== 'utility_plant' ||
+    !Number.isSafeInteger(toLevel) ||
+    toLevel < 1 ||
+    toLevel > 3
+  ) {
+    return false;
+  }
+  const curKey = normalizeUtilityPlantSubtype(obj.subtype);
+  if (!curKey) return false;
+  const category = getUtilityResourceCategory(curKey);
+  for (const key of ALL_UTILITY_PLANT_KEYS) {
+    if (getUtilityResourceCategory(key) !== category) continue;
+    const spec = getFacilitySpec('utility_plant', key, toLevel, config);
+    if (spec && cityLevel >= spec.unlockLevel) return true;
+  }
+  return false;
+}
+
+function computeUtilityUpgradeCandidateCost(
+  key: string,
+  curKey: string,
+  curLevel: number,
+  toLevel: number,
+  costs: { specCost: number; prevCost: number },
+): number {
+  if (key !== curKey) return costs.specCost;
+  return toLevel > curLevel ? Math.max(0, costs.specCost - costs.prevCost) : 0;
+}
+
+/** 计算基线重建时在建水电燃气厂升级/换种类工单的权威最大合法造价与扩容格数上限。 */
+export function computeBaselineUtilityUpgradeMaxCost(
+  obj: SyncFacilityObject,
+  toLevel: number,
+  cityLevel: number,
+  config: BalanceConfig,
+): { maxUpgradeCost: number; maxExpansionTiles: number } {
+  const curKey = normalizeUtilityPlantSubtype(obj.subtype);
+  if (!curKey || !Number.isSafeInteger(toLevel) || toLevel < 1 || toLevel > 3) {
+    return { maxUpgradeCost: 0, maxExpansionTiles: 0 };
+  }
+  const category = getUtilityResourceCategory(curKey);
+  const prevCost = getFacilityBuildCost(obj, config);
+  const prevArea = obj.width * obj.depth;
+  let maxUpgradeCost = 0;
+  let maxExpansionTiles = 0;
+  for (const key of ALL_UTILITY_PLANT_KEYS) {
+    if (getUtilityResourceCategory(key) !== category) continue;
+    const spec = getFacilitySpec('utility_plant', key, toLevel, config);
+    if (!spec || cityLevel < spec.unlockLevel) continue;
+    const cost = computeUtilityUpgradeCandidateCost(key, curKey, obj.level, toLevel, {
+      specCost: spec.buildCost,
+      prevCost,
+    });
+    maxUpgradeCost = Math.max(maxUpgradeCost, cost);
+    const area = spec.footprint ? spec.footprint.width * spec.footprint.depth : prevArea;
+    maxExpansionTiles = Math.max(maxExpansionTiles, Math.max(0, area - prevArea));
+  }
+  return { maxUpgradeCost, maxExpansionTiles };
 }
 
 /** 计算设施变更的权威建造成本下限（同种升级按差价、降级 0 元、换种类与新造按全价）。 */

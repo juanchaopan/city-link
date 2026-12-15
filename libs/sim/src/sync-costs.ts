@@ -30,6 +30,7 @@ import type {
   PublicServiceCostConfig,
   RewardBuildingConfig,
 } from './config/types';
+import { integerSqrt } from './config/validate-helpers';
 import {
   getPublicServiceBudgetGroup,
   isRectCenterCoveredByCircle,
@@ -594,8 +595,23 @@ function isRectAdjacentToRoadMask(rect: FacilityFootprintRect, mask: Uint8Array)
   );
 }
 
+const DOUBLED_GRID_DIM = MAP_GRID_SIZE * 2;
+const DOUBLED_GRID_SIZE = DOUBLED_GRID_DIM * DOUBLED_GRID_DIM;
+const DIRECT_CIRCLE_WORK_LIMIT = 32_768;
+const VDIST_INF = 0xffff;
+
+let SERVICE_VDIST_SCRATCH: Uint16Array | null = null;
+let SERVICE_COV_SCRATCH: Uint8Array | null = null;
+
+function acquireServiceSweepScratch(): { vDist: Uint16Array; covMask: Uint8Array } {
+  SERVICE_VDIST_SCRATCH ??= new Uint16Array(DOUBLED_GRID_SIZE);
+  SERVICE_COV_SCRATCH ??= new Uint8Array(DOUBLED_GRID_SIZE);
+  return { vDist: SERVICE_VDIST_SCRATCH, covMask: SERVICE_COV_SCRATCH };
+}
+
 interface VerifiedServiceCircle {
   readonly fac: SyncFacilityObject;
+  readonly key: PublicServiceKey;
   readonly radius: number;
   readonly bit: number;
 }
@@ -608,6 +624,18 @@ function createZeroServiceCounts(): Record<PublicServiceKey, number> {
     elementarySchool: 0,
     middleSchool: 0,
   };
+}
+
+function addPopForVerifiedServiceBits(
+  bits: number,
+  pop: number,
+  coveredPop: Record<PublicServiceKey, number>,
+): void {
+  if ((bits & PUBLIC_SERVICE_BIT.policeStation) !== 0) coveredPop.policeStation += pop;
+  if ((bits & PUBLIC_SERVICE_BIT.fireStation) !== 0) coveredPop.fireStation += pop;
+  if ((bits & PUBLIC_SERVICE_BIT.hospital) !== 0) coveredPop.hospital += pop;
+  if ((bits & PUBLIC_SERVICE_BIT.elementarySchool) !== 0) coveredPop.elementarySchool += pop;
+  if ((bits & PUBLIC_SERVICE_BIT.middleSchool) !== 0) coveredPop.middleSchool += pop;
 }
 
 function evaluateBuildingServiceBits(
@@ -632,27 +660,198 @@ function evaluateBuildingServiceBits(
   return bits;
 }
 
+function buildHalfChordTable(r2: number): Int16Array {
+  const table = new Int16Array(r2 + 1);
+  const r2Sq = r2 * r2;
+  for (let d = 0; d <= r2; d++) {
+    table[d] = integerSqrt(r2Sq - d * d);
+  }
+  return table;
+}
+
+function relaxVerticalDistanceRow(vDist: Uint16Array, srcRow: number, dstRow: number): void {
+  for (let x2 = 0; x2 < DOUBLED_GRID_DIM; x2++) {
+    const cand = (vDist[srcRow | x2] ?? VDIST_INF) + 1;
+    if (cand < (vDist[dstRow | x2] ?? VDIST_INF)) {
+      vDist[dstRow | x2] = cand;
+    }
+  }
+}
+
+function fillVerticalDistanceGrid(
+  vDist: Uint16Array,
+  circles: readonly VerifiedServiceCircle[],
+): void {
+  vDist.fill(VDIST_INF);
+  for (const c of circles) {
+    const fx2 = (c.fac.anchorX << 1) + c.fac.width;
+    const fy2 = (c.fac.anchorY << 1) + c.fac.depth;
+    if (fx2 >= 0 && fx2 < DOUBLED_GRID_DIM && fy2 >= 0 && fy2 < DOUBLED_GRID_DIM) {
+      vDist[(fy2 << 9) | fx2] = 0;
+    }
+  }
+  for (let y2 = 1; y2 < DOUBLED_GRID_DIM; y2++) {
+    relaxVerticalDistanceRow(vDist, (y2 - 1) << 9, y2 << 9);
+  }
+  for (let y2 = DOUBLED_GRID_DIM - 2; y2 >= 0; y2--) {
+    relaxVerticalDistanceRow(vDist, (y2 + 1) << 9, y2 << 9);
+  }
+}
+
+interface RowSweepParams {
+  vDist: Uint16Array;
+  covMask: Uint8Array;
+  row: number;
+  r2: number;
+  halfChord: Int16Array;
+  bit: number;
+}
+
+function sweepRowRight(params: RowSweepParams): void {
+  const { vDist, covMask, row, r2, halfChord, bit } = params;
+  let maxReach = -1;
+  for (let x2 = 0; x2 < DOUBLED_GRID_DIM; x2++) {
+    const dy = vDist[row | x2] ?? VDIST_INF;
+    if (dy <= r2) {
+      maxReach = Math.max(maxReach, x2 + (halfChord[dy] ?? 0));
+    }
+    if (maxReach >= x2) {
+      covMask[row | x2] = (covMask[row | x2] ?? 0) | bit;
+    }
+  }
+}
+
+function sweepRowLeft(params: RowSweepParams): void {
+  const { vDist, covMask, row, r2, halfChord, bit } = params;
+  let minReach = DOUBLED_GRID_DIM;
+  for (let x2 = DOUBLED_GRID_DIM - 1; x2 >= 0; x2--) {
+    const dy = vDist[row | x2] ?? VDIST_INF;
+    if (dy <= r2) {
+      minReach = Math.min(minReach, x2 - (halfChord[dy] ?? 0));
+    }
+    if (minReach <= x2) {
+      covMask[row | x2] = (covMask[row | x2] ?? 0) | bit;
+    }
+  }
+}
+
+function stampServiceGroupToDoubledMask(
+  circles: readonly VerifiedServiceCircle[],
+  occupiedRows: readonly number[],
+  vDist: Uint16Array,
+  covMask: Uint8Array,
+): void {
+  const first = circles[0];
+  if (!first) return;
+  const r2 = first.radius << 1;
+  const halfChord = buildHalfChordTable(r2);
+  fillVerticalDistanceGrid(vDist, circles);
+  for (const y2 of occupiedRows) {
+    const params: RowSweepParams = { vDist, covMask, row: y2 << 9, r2, halfChord, bit: first.bit };
+    sweepRowRight(params);
+    sweepRowLeft(params);
+  }
+}
+
+function collectResidentialWithPop(buildings: readonly SyncBuilding[]): {
+  houses: readonly SyncBuilding[];
+  pops: readonly number[];
+  occupiedRows: readonly number[];
+} {
+  const houses: SyncBuilding[] = [];
+  const pops: number[] = [];
+  const rowSet = new Set<number>();
+  for (const b of buildings) {
+    if (b.type !== 'residential') continue;
+    const pop =
+      b.residentsByEdu[0] + b.residentsByEdu[1] + b.residentsByEdu[2] + b.residentsByEdu[3];
+    if (pop <= 0) continue;
+    houses.push(b);
+    pops.push(pop);
+    const by2 = (b.anchorY << 1) + b.depth;
+    if (by2 >= 0 && by2 < DOUBLED_GRID_DIM) rowSet.add(by2);
+  }
+  return { houses, pops, occupiedRows: Array.from(rowSet) };
+}
+
+function readHouseServiceBitsFromMask(b: SyncBuilding, covMask: Uint8Array): number {
+  const bx2 = (b.anchorX << 1) + b.width;
+  const by2 = (b.anchorY << 1) + b.depth;
+  if (bx2 < 0 || bx2 >= DOUBLED_GRID_DIM || by2 < 0 || by2 >= DOUBLED_GRID_DIM) return 0;
+  let bits = covMask[(by2 << 9) | bx2] ?? 0;
+  if ((bits & PUBLIC_SERVICE_BIT.elementarySchool) === 0) {
+    bits &= ~PUBLIC_SERVICE_BIT.middleSchool;
+  }
+  return bits;
+}
+
+function tallyHousesFromDoubledMask(
+  houses: readonly SyncBuilding[],
+  pops: readonly number[],
+  covMask: Uint8Array,
+): Record<PublicServiceKey, number> {
+  const coveredPop = createZeroServiceCounts();
+  for (let i = 0; i < houses.length; i++) {
+    const b = houses[i];
+    const pop = pops[i] ?? 0;
+    if (!b || pop <= 0) continue;
+    const bits = readHouseServiceBitsFromMask(b, covMask);
+    if (bits !== 0) addPopForVerifiedServiceBits(bits, pop, coveredPop);
+  }
+  return coveredPop;
+}
+
+function accumulateCoveredPopulationBySweep(
+  houses: readonly SyncBuilding[],
+  pops: readonly number[],
+  occupiedRows: readonly number[],
+  allCircles: readonly VerifiedServiceCircle[],
+): Record<PublicServiceKey, number> {
+  const byKey: Record<PublicServiceKey, VerifiedServiceCircle[]> = {
+    policeStation: [],
+    fireStation: [],
+    hospital: [],
+    elementarySchool: [],
+    middleSchool: [],
+  };
+  for (const c of allCircles) byKey[c.key].push(c);
+
+  const { vDist, covMask } = acquireServiceSweepScratch();
+  for (const y2 of occupiedRows) {
+    covMask.fill(0, y2 << 9, (y2 + 1) << 9);
+  }
+  for (const key of PUBLIC_SERVICE_KEYS_LIST) {
+    if (byKey[key].length > 0) {
+      stampServiceGroupToDoubledMask(byKey[key], occupiedRows, vDist, covMask);
+    }
+  }
+  return tallyHousesFromDoubledMask(houses, pops, covMask);
+}
+
 function accumulateCoveredPopulationByService(
   buildings: readonly SyncBuilding[],
   otherCircles: readonly VerifiedServiceCircle[],
   middleCircles: readonly VerifiedServiceCircle[],
 ): Record<PublicServiceKey, number> {
   const coveredPop = createZeroServiceCounts();
-  if (buildings.length === 0 || (otherCircles.length === 0 && middleCircles.length === 0)) {
+  const totalCircles = otherCircles.length + middleCircles.length;
+  if (buildings.length === 0 || totalCircles === 0) {
     return coveredPop;
   }
-  for (const b of buildings) {
-    if (b.type !== 'residential') continue;
-    const pop =
-      b.residentsByEdu[0] + b.residentsByEdu[1] + b.residentsByEdu[2] + b.residentsByEdu[3];
-    if (pop <= 0) continue;
+  const { houses, pops, occupiedRows } = collectResidentialWithPop(buildings);
+  if (houses.length === 0) return coveredPop;
+  if (houses.length * totalCircles > DIRECT_CIRCLE_WORK_LIMIT) {
+    return accumulateCoveredPopulationBySweep(houses, pops, occupiedRows, [
+      ...otherCircles,
+      ...middleCircles,
+    ]);
+  }
+  for (let i = 0; i < houses.length; i++) {
+    const b = houses[i];
+    const pop = pops[i] ?? 0;
+    if (!b || pop <= 0) continue;
     const bits = evaluateBuildingServiceBits(b, otherCircles, middleCircles);
-    if (bits === 0) continue;
-    for (const key of PUBLIC_SERVICE_KEYS_LIST) {
-      if ((bits & PUBLIC_SERVICE_BIT[key]) !== 0) {
-        coveredPop[key] += pop;
-      }
-    }
+    if (bits !== 0) addPopForVerifiedServiceBits(bits, pop, coveredPop);
   }
   return coveredPop;
 }
@@ -676,6 +875,7 @@ function computePublicServicesDailyMaintenance(params: {
     if (!params.normalRoadMask || !isRectAdjacentToRoadMask(obj, params.normalRoadMask)) continue;
     const circle: VerifiedServiceCircle = {
       fac: obj,
+      key,
       radius: params.config.map.publicServices[key].radius,
       bit: PUBLIC_SERVICE_BIT[key],
     };

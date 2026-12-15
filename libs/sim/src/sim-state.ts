@@ -646,11 +646,13 @@ export function markFacilityDerivedDirty(state: CitySimState): void {
 export function syncServiceGraceForCityLevel(
   state: CitySimState,
   config: BalanceConfig = BALANCE_CONFIG_V1,
+  cityLevel?: number,
 ): void {
+  const level = cityLevel ?? state.level;
   const graceHours = config.growth.satisfaction.newServiceGraceGameHours;
   for (const key of SERVICE_GRACE_KEYS) {
     const entry = state.serviceGrace[key];
-    if (!entry.unlocked && state.level >= SERVICE_GRACE_UNLOCK_LEVEL[key]) {
+    if (!entry.unlocked && level >= SERVICE_GRACE_UNLOCK_LEVEL[key]) {
       entry.unlocked = true;
       entry.remainingOnlineHours = graceHours;
       entry.rampHours = 0;
@@ -886,6 +888,7 @@ export function upsertRailSegment(state: CitySimState, rail: SyncRailSegment): v
     state.railGrid[tile] = rail.id;
   }
   state.zoneCandidatesDirty = true;
+  state.envDynamicDirty = true;
 }
 
 /** 移除铁路段并清理其派生格层占位。 */
@@ -897,6 +900,7 @@ export function removeRailSegment(state: CitySimState, id: number): boolean {
   }
   state.rails.delete(id);
   state.zoneCandidatesDirty = true;
+  state.envDynamicDirty = true;
   return true;
 }
 
@@ -991,8 +995,26 @@ export function removeConstruction(state: CitySimState, id: number): boolean {
   state.clearForestConstructionTiles.delete(id);
   state.roadConstructionForestMeta.delete(id);
   state.facilityConstructionForestMeta.delete(id);
-  state.pendingFacilityUpgrades.delete(id);
+  if (state.pendingFacilityUpgrades.delete(id)) {
+    state.zoneCandidatesDirty = true;
+  }
   return state.constructions.delete(id);
+}
+
+/** 判断格 `(x, y)` 是否落入在建换等级/换种类水电燃气厂的目标预留占地内（无在建换厂时 O(1) 短路）。 */
+export function isTileReservedByPendingUpgrade(state: CitySimState, x: number, y: number): boolean {
+  if (state.pendingFacilityUpgrades.size === 0) return false;
+  for (const pending of state.pendingFacilityUpgrades.values()) {
+    if (
+      x >= pending.toAnchorX &&
+      x < pending.toAnchorX + pending.toWidth &&
+      y >= pending.toAnchorY &&
+      y < pending.toAnchorY + pending.toDepth
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** 按目标对象编号查找当前关联的工程记录。 */
