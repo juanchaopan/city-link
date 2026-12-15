@@ -22,7 +22,7 @@ import {
   WATER_RIVER,
 } from '@city-link/terrain/codec';
 import { Graphics } from 'pixi.js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createCitySimSession } from '../game/city-sim-bridge';
 import { buildBakedBuildingColorLookup, BuildingLayer } from './building-layer';
 import { createCityMapView } from './city-map-view';
@@ -226,6 +226,22 @@ describe('facility-draw 与 BuildingLayer 设施渲染', () => {
     expect(layer.getStats().visibleChunkGraphicsCount).toBeGreaterThan(0);
     layer.setFrozenTimeMs(500);
     layer.tick(16);
+
+    // 仅存在未连路红标（无预算浮动表情）时，tick 仅 O(1) 更新红标图层 alpha，不重绘主覆盖层
+    const snapNoEmoji = session.getRenderSnapshot(12_000);
+    expect(snapNoEmoji.disconnectedFacilityIds).toContain(16);
+    expect(snapNoEmoji.budgetEmojiEvents).toHaveLength(0);
+    layer.refreshOverlay(snapNoEmoji);
+    layer.setFrozenTimeMs(null);
+    const overlayG = layer.view.getChildByLabel('city-building-overlay') as Graphics;
+    const warnG = layer.view.getChildByLabel('city-building-disconnect-warn') as Graphics;
+    const clearOverlaySpy = vi.spyOn(overlayG, 'clear');
+    const clearWarnSpy = vi.spyOn(warnG, 'clear');
+    const alphaBefore = warnG.alpha;
+    layer.tick(250);
+    expect(clearOverlaySpy).not.toHaveBeenCalled();
+    expect(clearWarnSpy).not.toHaveBeenCalled();
+    expect(warnG.alpha).not.toBe(alphaBefore);
     layer.destroy();
   });
 });
@@ -295,8 +311,23 @@ describe('service-overlays 与 CityMapView：F2/F2a/F2b、F3、F5、F6、D6/D15 
     overlay.setDataView('environment');
     expect(overlay.getStats().renderedCount).toBeGreaterThan(0);
 
+    // 波纹动画步进期间仅重绘波纹层，不再清空静态层与闪烁层
+    const staticG = overlay.view.getChildByLabel('city-service-overlay-static') as Graphics;
+    const flashG = overlay.view.getChildByLabel('city-service-overlay-flash') as Graphics;
+    const rippleG = overlay.view.getChildByLabel('city-service-overlay-ripple') as Graphics;
+    const staticClearSpy = vi.spyOn(staticG, 'clear');
+    const flashClearSpy = vi.spyOn(flashG, 'clear');
+    const rippleClearSpy = vi.spyOn(rippleG, 'clear');
+    overlay.tick(100);
+    expect(staticClearSpy).not.toHaveBeenCalled();
+    expect(flashClearSpy).not.toHaveBeenCalled();
+    expect(rippleClearSpy).toHaveBeenCalledTimes(1);
+
     // 冻结时钟捕获峰值帧
     overlay.setFrozenTimeMs(600);
+    expect(staticClearSpy).not.toHaveBeenCalled();
+    expect(flashClearSpy).not.toHaveBeenCalled();
+    expect(rippleClearSpy).toHaveBeenCalledTimes(2);
     expect(overlay.getStats().frozenTimeMs).toBe(600);
     overlay.tick(100);
     expect(overlay.getStats().blinkAlpha).toBeCloseTo(0.85, 2);

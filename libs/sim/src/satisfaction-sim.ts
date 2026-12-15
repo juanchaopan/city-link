@@ -360,9 +360,12 @@ function computeEnvDelta(p: SatLoopParams, envAvg: number): number {
   return 0;
 }
 
-function computeJobsDelta(p: SatLoopParams, slot: number, totalPop: number): number {
-  if (totalPop <= 0) return 0;
-  const emp = i32At(p.employed, slot);
+function computeJobsDeltaPositivePop(
+  p: SatLoopParams,
+  slot: number,
+  emp: number,
+  totalPop: number,
+): number {
   const unemp = totalPop > emp ? totalPop - emp : 0;
   let delta = unemp > 0 ? -Math.trunc((unemp * p.unempPenAbs) / totalPop) : 0;
   const u2 = i32At(p.underemp2, slot);
@@ -370,27 +373,29 @@ function computeJobsDelta(p: SatLoopParams, slot: number, totalPop: number): num
   return delta;
 }
 
-function computeCommuteDelta(p: SatLoopParams, slot: number, totalPop: number): number {
-  if (totalPop <= 0) return 0;
-  const emp = i32At(p.employed, slot);
+function computeCommuteDeltaWithEmp(p: SatLoopParams, slot: number, emp: number): number {
+  if (emp <= 0) return 0;
   const ec = i32At(p.excessCommute, slot);
-  if (ec <= 0 || emp <= 0) return 0;
+  if (ec <= 0) return 0;
   const pen = Math.trunc((Math.trunc(ec / emp) * p.commPenPer10Abs) / 10);
   return -(pen < p.commMaxPenAbs ? pen : p.commMaxPenAbs);
 }
 
+function computeJobsDelta(p: SatLoopParams, slot: number, totalPop: number): number {
+  if (totalPop <= 0) return 0;
+  return computeJobsDeltaPositivePop(p, slot, i32At(p.employed, slot), totalPop);
+}
+
+function computeCommuteDelta(p: SatLoopParams, slot: number, totalPop: number): number {
+  if (totalPop <= 0) return 0;
+  return computeCommuteDeltaWithEmp(p, slot, i32At(p.employed, slot));
+}
+
 function computeEmpAndCommuteDeltaFast(p: SatLoopParams, slot: number, totalPop: number): number {
   const emp = i32At(p.employed, slot);
-  const unemp = totalPop > emp ? totalPop - emp : 0;
-  let delta = unemp > 0 ? -Math.trunc((unemp * p.unempPenAbs) / totalPop) : 0;
-  const u2 = i32At(p.underemp2, slot);
-  if (u2 > 0) delta -= Math.trunc((u2 * p.u2PenAbs) / totalPop);
-  const ec = i32At(p.excessCommute, slot);
-  if (ec > 0 && emp > 0) {
-    const pen = Math.trunc((Math.trunc(ec / emp) * p.commPenPer10Abs) / 10);
-    delta -= pen < p.commMaxPenAbs ? pen : p.commMaxPenAbs;
-  }
-  return delta;
+  return (
+    computeJobsDeltaPositivePop(p, slot, emp, totalPop) + computeCommuteDeltaWithEmp(p, slot, emp)
+  );
 }
 
 function computeResidentialTargetSatFast(
@@ -475,6 +480,17 @@ export function recomputeResidentialSatisfactionSlice(
   }
 }
 
+function resolveAverageSatisfactionScore(
+  weightedSum: number,
+  totalPop: number,
+  houseSum: number,
+  houseCount: number,
+  baseScore: number,
+): number {
+  if (totalPop > 0) return Math.trunc(weightedSum / totalPop);
+  return houseCount > 0 ? Math.trunc(houseSum / houseCount) : baseScore;
+}
+
 /**
  * 每小时刷新每栋住宅的满意度 `runtime.satisfaction`（0..1000，向目标分移动 30%，非零最小挪 1 分）。
  */
@@ -514,9 +530,13 @@ export function recomputeResidentialSatisfaction(
     }
   }
 
-  const fallbackScore =
-    houseCount > 0 ? Math.trunc(houseSum / houseCount) : config.growth.satisfaction.baseScore;
-  const averageScore = totalPop > 0 ? Math.trunc(weightedSum / totalPop) : fallbackScore;
+  const averageScore = resolveAverageSatisfactionScore(
+    weightedSum,
+    totalPop,
+    houseSum,
+    houseCount,
+    config.growth.satisfaction.baseScore,
+  );
   return {
     updatedResidentialCount: updated,
     averageScore,
@@ -549,12 +569,13 @@ export function getCityAverageSatisfaction(
     houseCount += 1;
   }
 
-  const score =
-    totalPop > 0
-      ? Math.trunc(weightedSum / totalPop)
-      : houseCount > 0
-        ? Math.trunc(houseSum / houseCount)
-        : baseScore;
+  const score = resolveAverageSatisfactionScore(
+    weightedSum,
+    totalPop,
+    houseSum,
+    houseCount,
+    baseScore,
+  );
   return {
     score,
     tier: getSatisfactionTier(score, config),
@@ -581,20 +602,17 @@ function toFactorSummary(key: SatisfactionFactorKey, delta: number): Satisfactio
   };
 }
 
-interface BreakdownHouseInput {
-  readonly b: SyncBuilding;
-  readonly slot: number;
-  readonly pop: number;
-  readonly rt: { readonly envAvg: number; readonly visualStars: number };
-}
-
 function accumulateSingleHouseBreakdown(
   p: SatLoopParams,
-  house: BreakdownHouseInput,
-  weight: number,
+  index: BuildingDenseIndex,
+  slot: number,
+  pop: number,
   sums: Int32Array,
 ): void {
-  const { b, slot, pop, rt } = house;
+  const b = index.all[slot];
+  const rt = index.runtimes[slot];
+  if (!b || !rt) return;
+  const weight = pop > 0 ? pop : 1;
   const tile = (b.anchorY << 8) | b.anchorX;
   const serviceDelta = p.denseServiceFlags
     ? computePublicServiceDelta(p, u16At(p.denseServiceFlags, slot))
@@ -648,35 +666,47 @@ export function computeCitySatisfactionBreakdown(
   ensureUtilitiesFresh(state, config);
   ensureServiceCoverageFresh(state, config);
   ensureNearbyMallFresh(state, config);
-  const avg = getCityAverageSatisfaction(state, config);
   const index = getBuildingDenseIndex(state);
   const p = buildSatLoopParams(state, index, config);
 
   const weightedSums = new Int32Array(SATISFACTION_FACTOR_KEYS.length);
   const houseSums = new Int32Array(SATISFACTION_FACTOR_KEYS.length);
-  let totalWeightPop = 0;
+  let weightedSatSum = 0;
+  let totalPop = 0;
+  let houseSatSum = 0;
   let houseCount = 0;
 
   for (let i = 0; i < index.residentialSlots.length; i++) {
     const slot = i32At(index.residentialSlots, i);
     const b = index.all[slot];
     if (!b || b.status === 'constructing') continue;
-    const rt = index.runtimes[slot] ?? getOrInitDenseRuntime(state, index, slot);
+    const existingRt = index.runtimes[slot];
+    const sat = existingRt ? existingRt.satisfaction : p.baseScore;
+    if (!existingRt) getOrInitDenseRuntime(state, index, slot);
     const pop =
       b.residentsByEdu[0] + b.residentsByEdu[1] + b.residentsByEdu[2] + b.residentsByEdu[3];
-    const house: BreakdownHouseInput = { b, slot, pop, rt };
-    if (pop > 0) {
-      accumulateSingleHouseBreakdown(p, house, pop, weightedSums);
-      totalWeightPop += pop;
-    }
-    accumulateSingleHouseBreakdown(p, house, 1, houseSums);
+    weightedSatSum += sat * pop;
+    totalPop += pop;
+    houseSatSum += sat;
     houseCount += 1;
+    if (pop > 0) {
+      accumulateSingleHouseBreakdown(p, index, slot, pop, weightedSums);
+    } else if (totalPop === 0) {
+      accumulateSingleHouseBreakdown(p, index, slot, 0, houseSums);
+    }
   }
 
+  const score = resolveAverageSatisfactionScore(
+    weightedSatSum,
+    totalPop,
+    houseSatSum,
+    houseCount,
+    p.baseScore,
+  );
   return {
-    score: avg.score,
-    tier: avg.tier,
-    totalPopulation: avg.totalPopulation,
-    ...buildFactorSummaries(weightedSums, houseSums, totalWeightPop, houseCount),
+    score,
+    tier: getSatisfactionTier(score, config),
+    totalPopulation: totalPop,
+    ...buildFactorSummaries(weightedSums, houseSums, totalPop, houseCount),
   };
 }

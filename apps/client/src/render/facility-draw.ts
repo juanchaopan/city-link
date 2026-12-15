@@ -531,7 +531,8 @@ export function drawDetailedFacility(
   }
 }
 
-function computeDisconnectBlinkAlpha(animTimeMs: number): number {
+/** 计算未连路设施警示红标的呼吸闪烁透明度（1,000 ms 周期，供独立图层 O(1) 更新 alpha）。 */
+export function computeDisconnectBlinkAlpha(animTimeMs: number): number {
   const phase =
     ((animTimeMs % DISCONNECTED_WARN_PERIOD_MS) + DISCONNECTED_WARN_PERIOD_MS) %
     DISCONNECTED_WARN_PERIOD_MS;
@@ -609,17 +610,24 @@ function findMatchingBudgetEvent(
   return undefined;
 }
 
-function drawSingleFacilityDynamicOverlay(
+interface FacilityDynamicOverlayContext {
+  readonly snapshot: ReadonlyRoadRenderSnapshot;
+  readonly disconnectedSet: ReadonlySet<number> | null;
+  readonly hasBudgetEvents: boolean;
+  readonly warnAlpha: number;
+}
+
+function hasFacilityStatusOverlay(fac: ReadonlyFacilityRenderItem): boolean {
+  return (
+    fac.status === 'constructing' || fac.status === 'upgrading' || fac.status === 'demolishing'
+  );
+}
+
+function drawFacilityStatusDecor(
   g: Graphics,
-  terrain: TerrainData,
+  q: FootprintQuad,
   fac: ReadonlyFacilityRenderItem,
-  ctx: {
-    readonly snapshot: ReadonlyRoadRenderSnapshot;
-    readonly disconnectedSet: ReadonlySet<number>;
-    readonly warnAlpha: number;
-  },
 ): void {
-  const q = computeBuildingFootprintQuad(terrain, fac, 0.02);
   if (fac.status === 'constructing' || fac.status === 'upgrading') {
     drawProgressRing(g, q.centerX, q.centerY - 16, fac.construction?.progress ?? 0);
   } else if (fac.status === 'demolishing') {
@@ -627,17 +635,68 @@ function drawSingleFacilityDynamicOverlay(
     g.fill({ color: DANGER_RED, alpha: 0.24 });
     g.stroke({ color: DANGER_RED, width: 2.2 });
   }
-  if (ctx.disconnectedSet.has(fac.id)) {
+}
+
+function drawSingleFacilityDynamicOverlay(
+  g: Graphics,
+  terrain: TerrainData,
+  fac: ReadonlyFacilityRenderItem,
+  ctx: FacilityDynamicOverlayContext,
+): void {
+  const hasStatus = hasFacilityStatusOverlay(fac);
+  const isDisconnected = ctx.disconnectedSet?.has(fac.id) ?? false;
+  const emojiEv = ctx.hasBudgetEvents
+    ? findMatchingBudgetEvent(fac, ctx.snapshot.budgetEmojiEvents, ctx.snapshot.simNowMs)
+    : undefined;
+  if (!hasStatus && !isDisconnected && !emojiEv) return;
+
+  const q = computeBuildingFootprintQuad(terrain, fac, 0.02);
+  if (hasStatus) drawFacilityStatusDecor(g, q, fac);
+  if (isDisconnected) {
     drawDisconnectedWarningIcon(g, q.centerX, q.centerY, ctx.warnAlpha);
   }
-  const emojiEv = findMatchingBudgetEvent(
-    fac,
-    ctx.snapshot.budgetEmojiEvents,
-    ctx.snapshot.simNowMs,
-  );
   if (emojiEv) {
     drawFloatingBudgetEmoji(g, q.centerX, q.centerY, emojiEv, ctx.snapshot.simNowMs);
   }
+}
+
+function createDynamicOverlayContext(
+  snapshot: ReadonlyRoadRenderSnapshot,
+  options?: {
+    readonly animTimeMs?: number;
+    readonly skipDisconnectWarnings?: boolean;
+  },
+): FacilityDynamicOverlayContext {
+  const includeWarn =
+    !options?.skipDisconnectWarnings && snapshot.disconnectedFacilityIds.length > 0;
+  return {
+    snapshot,
+    disconnectedSet: includeWarn ? new Set(snapshot.disconnectedFacilityIds) : null,
+    hasBudgetEvents: snapshot.budgetEmojiEvents.length > 0,
+    warnAlpha: computeDisconnectBlinkAlpha(options?.animTimeMs ?? snapshot.simNowMs),
+  };
+}
+
+/** 在独立未连路警示图层上以满不透明度绘制全部可见断路红标（供图层 alpha 做 O(1) 闪烁）。 */
+export function drawDisconnectedFacilityWarnings(
+  g: Graphics,
+  terrain: TerrainData,
+  snapshot: ReadonlyRoadRenderSnapshot,
+  visibilityMask?: Uint8Array,
+): boolean {
+  if (snapshot.facilities.length === 0 || snapshot.disconnectedFacilityIds.length === 0) {
+    return false;
+  }
+  const disconnectedSet = new Set(snapshot.disconnectedFacilityIds);
+  let drewAny = false;
+  for (const fac of snapshot.facilities) {
+    if (!isBuildingLayerFacility(fac) || !disconnectedSet.has(fac.id)) continue;
+    if (visibilityMask && visibilityMask[chunkIndexOfFacility(fac)] !== 1) continue;
+    const q = computeBuildingFootprintQuad(terrain, fac, 0.02);
+    drawDisconnectedWarningIcon(g, q.centerX, q.centerY, 1);
+    drewAny = true;
+  }
+  return drewAny;
 }
 
 /** 绘制设施动态叠层：施工/升级进度环、拆除红框、未连路闪烁红标与 E4 800 ms 预算浮动表情。 */
@@ -648,15 +707,12 @@ export function drawDynamicFacilityStatusOverlay(
   options?: {
     readonly visibilityMask?: Uint8Array;
     readonly animTimeMs?: number;
+    readonly skipDisconnectWarnings?: boolean;
   },
 ): void {
   if (snapshot.facilities.length === 0) return;
   const visMask = options?.visibilityMask;
-  const ctx = {
-    snapshot,
-    disconnectedSet: new Set(snapshot.disconnectedFacilityIds),
-    warnAlpha: computeDisconnectBlinkAlpha(options?.animTimeMs ?? snapshot.simNowMs),
-  };
+  const ctx = createDynamicOverlayContext(snapshot, options);
   for (const fac of snapshot.facilities) {
     if (!isBuildingLayerFacility(fac)) continue;
     if (visMask && visMask[chunkIndexOfFacility(fac)] !== 1) continue;

@@ -39,7 +39,6 @@ import {
   ensureUtilitiesFresh,
   estimateFacilityDemolishImpact,
   type FacilityDemolishImpact,
-  getCityAverageSatisfaction,
   getDisconnectedFacilityIds,
   getFacilitySpec,
   getNonActiveBuildingsCache,
@@ -816,11 +815,10 @@ function getCachedStaticLists(rt: SessionRuntime): CachedStaticRenderLists {
   const st = rt.state;
   const serviceCoverageSummary = ensureServiceCoverageFresh(st, rt.config);
   const wasteStatus = computeWasteStatus(st, rt.config);
-  const disconnectedFacilityIds = getDisconnectedFacilityIds(st, rt.config);
   const parkClusters = analyzeParkClusters(st, rt.terrain, rt.config);
+  const disconnectedFacilityIds = getDisconnectedFacilityIds(st, rt.config);
   const satisfactionBreakdown = computeCitySatisfactionBreakdown(st, rt.config);
   const summary = computeCityPopulationSummary(st, st.level, rt.config, rt.lastHourlyPopulation);
-  const avgSat = getCityAverageSatisfaction(st, rt.config);
   const built: CachedStaticRenderLists = {
     listVersion: rt.listVersion,
     buildingsVersion: st.buildingsVersion,
@@ -839,7 +837,7 @@ function getCachedStaticLists(rt: SessionRuntime): CachedStaticRenderLists {
       ...summary,
       populationDelta1h: rt.populationDelta1h,
     },
-    averageSatisfactionTier: avgSat.tier,
+    averageSatisfactionTier: satisfactionBreakdown.tier,
     disconnectedFacilityIds,
     serviceCoverageSummary,
     wasteStatus,
@@ -1501,19 +1499,19 @@ function handleTickEvents(
     collectNewlyVacatingBuildings(rt, preTick.vacatingBuildingIds, buf, dirtyTiles);
   }
   if (out.facilityMutated) {
-    recomputeFacilityDerivedFields(rt.state, rt.terrain, rt.config);
+    ensureFacilityDerivedFieldsFresh(rt.state, rt.terrain, rt.config);
   }
   return { dirtyTiles, newFlashes, notices };
 }
 
-function recomputeFacilityDerivedFields(
+function ensureFacilityDerivedFieldsFresh(
   state: CitySimState,
   terrain: SimTerrainView,
   config: BalanceConfig,
 ): void {
-  recomputeServiceCoverage(state, config);
-  recomputeUtilities(state, config);
-  recomputeEnvironmentField(state, terrain, config);
+  ensureServiceCoverageFresh(state, config);
+  ensureUtilitiesFresh(state, config);
+  ensureEnvDynamicFresh(state, terrain, config);
 }
 
 function pruneBudgetEmojiEvents(list: BudgetEmojiTriggerEvent[], simNowMs: number): boolean {
@@ -2011,9 +2009,7 @@ export function createCitySimSession(options: CitySimSessionOptions): CitySimSes
       if (dirtyTiles) recordDirtyTiles(rt, dirtyTiles);
       if (mutateOptions?.zoneChanged) rt.zoneVersion += 1;
       if (mutateOptions?.refreshDerived) {
-        ensureServiceCoverageFresh(rt.state, rt.config);
-        ensureUtilitiesFresh(rt.state, rt.config);
-        ensureEnvDynamicFresh(rt.state, rt.terrain, rt.config);
+        ensureFacilityDerivedFieldsFresh(rt.state, rt.terrain, rt.config);
       }
       syncKnownBuildings(rt);
       rt.listVersion += 1;

@@ -35,11 +35,7 @@ import type {
   UtilityResourceCategory,
 } from './facility-catalog';
 import { ceilDiv, clampInt, mulDivCeil, mulDivFloor } from './fixed-math';
-import {
-  collectOperationalNormalRoadTiles,
-  countBuildingPopulation,
-  hasNormalRoadAdjacentToRect,
-} from './road-geometry';
+import { countBuildingPopulation } from './road-geometry';
 import type { BuildingStatusSnapshot } from './road-actions';
 import type { TileRectInput } from './road-planner';
 import {
@@ -50,6 +46,7 @@ import {
   getCachedRoadTileGraphLookup,
   getSortedBuildings,
   getSortedFacilities,
+  isFacilityConnectedToRoad,
   restoreBuildingUndoSnapshots,
 } from './sim-helpers';
 import {
@@ -620,7 +617,6 @@ function buildValidPlacePreview(
   const totalDurationSec =
     expropriatedBuildingIds.length > 0 ? Math.max(rawDurationSec, vacateSec) : rawDurationSec;
   const canAfford = totalCost === 0 || state.money >= totalCost;
-  const normalRoadMask = collectOperationalNormalRoadTiles(state);
 
   return {
     valid: true,
@@ -633,7 +629,7 @@ function buildValidPlacePreview(
       ? { replacedFacilityId: overlap.replacedFacilityId }
       : {}),
     isDowngradeNoRefund: overlap.isDowngradeNoRefund,
-    connectedToRoad: hasNormalRoadAdjacentToRect(rect, normalRoadMask),
+    connectedToRoad: isFacilityConnectedToRoad(state, rect, config),
     clearedForestTiles,
     expropriatedBuildingIds,
     expropriatedBuildingCount: expropriatedBuildingIds.length,
@@ -1529,8 +1525,10 @@ function estimatePublicServiceDemolishImpact(
 ): FacilityDemolishImpact {
   const key = normalizePublicServiceSubtype(facility.subtype);
   const radius = key ? (getFacilitySpec('public_service', key, 1, config)?.coverageRadius ?? 0) : 0;
-  const normalRoadMask = collectOperationalNormalRoadTiles(state);
-  if (!key || radius <= 0 || !hasNormalRoadAdjacentToRect(facility, normalRoadMask)) {
+  if (!key || radius <= 0) return makeEmptyDemolishImpact(facility);
+  ensureRoadGraphFresh(state, config);
+  const lookup = getCachedRoadTileGraphLookup(state);
+  if (findRectRoadContact(lookup, facility) === undefined) {
     return makeEmptyDemolishImpact(facility);
   }
   const others = getSortedFacilities(state).filter(
@@ -1539,7 +1537,7 @@ function estimatePublicServiceDemolishImpact(
       f.kind === 'public_service' &&
       isObjectOperational(f.status) &&
       normalizePublicServiceSubtype(f.subtype) === key &&
-      hasNormalRoadAdjacentToRect(f, normalRoadMask),
+      findRectRoadContact(lookup, f) !== undefined,
   );
   const bImpact = collectExclusiveServiceBuildings(state, facility, others, radius);
   const affectedZoneTileCount = countExclusiveServiceZoneTiles(state, facility, others, radius);
@@ -1664,12 +1662,17 @@ function estimateUtilityDemolishImpact(
   };
 }
 
-function sumRemainingWasteTiles(state: CitySimState, excludeId: number): number {
-  const normalRoadMask = collectOperationalNormalRoadTiles(state);
+function sumRemainingWasteTiles(
+  state: CitySimState,
+  excludeId: number,
+  config: BalanceConfig,
+): number {
+  ensureRoadGraphFresh(state, config);
+  const lookup = getCachedRoadTileGraphLookup(state);
   let tiles = 0;
   for (const f of getSortedFacilities(state)) {
     if (f.id === excludeId || f.kind !== 'waste_site' || !isObjectOperational(f.status)) continue;
-    if (hasNormalRoadAdjacentToRect(f, normalRoadMask)) {
+    if (findRectRoadContact(lookup, f) !== undefined) {
       tiles += f.width * f.depth;
     }
   }
@@ -1682,7 +1685,7 @@ function estimateWasteDemolishImpact(
   config: BalanceConfig,
 ): FacilityDemolishImpact {
   const remainingCap =
-    sumRemainingWasteTiles(state, facility.id) * config.map.wastePopulationPerTile;
+    sumRemainingWasteTiles(state, facility.id, config) * config.map.wastePopulationPerTile;
   let totalPop = 0;
   const resIds: number[] = [];
   for (const b of getSortedBuildings(state)) {
@@ -1759,15 +1762,7 @@ export function estimateFacilityDemolishImpact(
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): FacilityDemolishImpact {
   if (!isObjectOperational(facility.status)) {
-    return {
-      facilityId: facility.id,
-      kind: facility.kind,
-      subtype: facility.subtype,
-      affectedBuildingIds: [],
-      affectedBuildingCount: 0,
-      affectedPopulation: 0,
-      affectedZoneTileCount: 0,
-    };
+    return makeEmptyDemolishImpact(facility);
   }
   switch (facility.kind) {
     case 'public_service':
@@ -1786,25 +1781,9 @@ export function estimateFacilityDemolishImpact(
       if (facility.subtype === 'wetland_park') {
         return estimateRadiusEnvDemolishImpact(state, facility, 16);
       }
-      return {
-        facilityId: facility.id,
-        kind: facility.kind,
-        subtype: facility.subtype,
-        affectedBuildingIds: [],
-        affectedBuildingCount: 0,
-        affectedPopulation: 0,
-        affectedZoneTileCount: 0,
-      };
+      return makeEmptyDemolishImpact(facility);
     default:
-      return {
-        facilityId: facility.id,
-        kind: facility.kind,
-        subtype: facility.subtype,
-        affectedBuildingIds: [],
-        affectedBuildingCount: 0,
-        affectedPopulation: 0,
-        affectedZoneTileCount: 0,
-      };
+      return makeEmptyDemolishImpact(facility);
   }
 }
 

@@ -685,6 +685,15 @@ function getCachedCatalog(
   return catalog;
 }
 
+function areTileViewportBoundsEqual(
+  a: TileViewportBounds | null,
+  b: TileViewportBounds | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.minX === b.minX && a.maxX === b.maxX && a.minY === b.minY && a.maxY === b.maxY;
+}
+
 function resolveFacilityHighlightTiles(rt: BuildRuntime): readonly number[] {
   const toolSpec = resolveFacilityPlaceToolSpec(rt.activeTool);
   const bounds = rt.facilityHighlightViewport;
@@ -2223,8 +2232,10 @@ function createBuildStrokeActions(rt: BuildRuntime) {
       return preview;
     },
     setFacilityHighlightViewport(bounds: TileViewportBounds | null) {
+      if (areTileViewportBoundsEqual(rt.facilityHighlightViewport, bounds)) {
+        return resolveFacilityHighlightTiles(rt);
+      }
       rt.facilityHighlightViewport = bounds ? { ...bounds } : null;
-      rt.cachedHighlightKey = '';
       const tiles = resolveFacilityHighlightTiles(rt);
       notifyBuildChange(rt);
       return tiles;

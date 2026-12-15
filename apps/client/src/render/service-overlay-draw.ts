@@ -90,11 +90,20 @@ const SERVICE_FLAG_BY_KEY: Readonly<Record<PublicServiceKey, number>> = {
   middleSchool: BUILDING_SERVICE_FLAG.MIDDLE,
 };
 
-/** 供覆盖层使用的绘制目标集合（分离静态层与 O(1) 闪烁层）。 */
+/** 缓存的 F3 / F6 扩散波纹源（仅在数据或视野变更时收集，帧步进时 O(sources) 重绘波纹层）。 */
+export interface OverlayRippleSource {
+  readonly cx: number;
+  readonly cy: number;
+  readonly maxRadiusTiles: number;
+  readonly color: number;
+}
+
+/** 供覆盖层使用的绘制目标集合（分离静态层、O(1) 闪烁层与独立波纹层）。 */
 export interface ServiceOverlayDrawTargets {
   readonly staticG: Graphics;
   readonly flashG: Graphics;
   readonly rippleG: Graphics;
+  readonly rippleSources?: OverlayRippleSource[];
   hasFlash: boolean;
   hasRipple: boolean;
 }
@@ -179,6 +188,35 @@ export function drawExpandingRipples(
       width: 1.8,
     });
   }
+}
+
+/** 按缓存波纹源列表批量绘制扩散波纹（供帧步进与冻结时钟直接重绘波纹层）。 */
+export function drawRippleSources(
+  g: Graphics,
+  sources: readonly OverlayRippleSource[],
+  animTimeMs: number,
+): void {
+  for (const src of sources) {
+    drawExpandingRipples(g, src.cx, src.cy, {
+      maxRadiusTiles: src.maxRadiusTiles,
+      color: src.color,
+      animTimeMs,
+    });
+  }
+}
+
+function emitRippleSource(
+  targets: ServiceOverlayDrawTargets,
+  source: OverlayRippleSource,
+  animTimeMs: number,
+): void {
+  targets.rippleSources?.push(source);
+  drawExpandingRipples(targets.rippleG, source.cx, source.cy, {
+    maxRadiusTiles: source.maxRadiusTiles,
+    color: source.color,
+    animTimeMs,
+  });
+  targets.hasRipple = true;
 }
 
 function traceBuildingQuad(
@@ -431,12 +469,11 @@ function drawUtilityPlantRipples(
           ? OVERLAY_COLORS.powerBolt
           : OVERLAY_COLORS.gasFlame;
     const q = computeBuildingFootprintQuad(terrain, fac, 0.02);
-    drawExpandingRipples(targets.rippleG, q.centerX, q.centerY, {
-      maxRadiusTiles: 3 + fac.level,
-      color,
+    emitRippleSource(
+      targets,
+      { cx: q.centerX, cy: q.centerY, maxRadiusTiles: 3 + fac.level, color },
       animTimeMs,
-    });
-    targets.hasRipple = true;
+    );
   }
 }
 
@@ -559,23 +596,26 @@ function drawEnvSourceRipples(
     if (b.pollutionTier !== 'heavy' && b.pollutionTier !== 'medium') continue;
     if (visibilityMask && visibilityMask[chunkIndexOfBuilding(b)] !== 1) continue;
     const q = computeBuildingFootprintQuad(terrain, b, 0.04);
-    drawExpandingRipples(targets.rippleG, q.centerX, q.centerY, {
-      maxRadiusTiles: b.pollutionTier === 'heavy' ? 5 : 3.5,
-      color: OVERLAY_COLORS.pollutionRipple,
+    emitRippleSource(
+      targets,
+      {
+        cx: q.centerX,
+        cy: q.centerY,
+        maxRadiusTiles: b.pollutionTier === 'heavy' ? 5 : 3.5,
+        color: OVERLAY_COLORS.pollutionRipple,
+      },
       animTimeMs,
-    });
-    targets.hasRipple = true;
+    );
   }
   for (const fac of snapshot.facilities) {
     const color = resolveFacilityEnvRippleColor(fac);
     if (color === null) continue;
     const q = computeBuildingFootprintQuad(terrain, fac, 0.04);
-    drawExpandingRipples(targets.rippleG, q.centerX, q.centerY, {
-      maxRadiusTiles: 4,
-      color,
+    emitRippleSource(
+      targets,
+      { cx: q.centerX, cy: q.centerY, maxRadiusTiles: 4, color },
       animTimeMs,
-    });
-    targets.hasRipple = true;
+    );
   }
 }
 
@@ -598,12 +638,11 @@ function drawSingleEnvTile(
   traceIsoDiamond(targets.staticG, pt.x, pt.y, tile.scale);
   targets.staticG.fill({ color: rgb, alpha });
   if ((snapshot.envExhaustGrid[idx] ?? 0) < 0) {
-    drawExpandingRipples(targets.rippleG, pt.x, pt.y, {
-      maxRadiusTiles: 2.5,
-      color: OVERLAY_COLORS.exhaustRipple,
-      animTimeMs: tile.animTimeMs,
-    });
-    targets.hasRipple = true;
+    emitRippleSource(
+      targets,
+      { cx: pt.x, cy: pt.y, maxRadiusTiles: 2.5, color: OVERLAY_COLORS.exhaustRipple },
+      tile.animTimeMs,
+    );
   }
   return true;
 }

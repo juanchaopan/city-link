@@ -913,16 +913,35 @@ function requiresDirectRoadContact(fac: SyncFacilityObject): boolean {
   return !(fac.kind === 'transport_facility' && ROAD_ATTACHED_TRANSPORT_SUBTYPES.has(fac.subtype));
 }
 
+function getParkClustersForConnectivity(
+  state: CitySimState,
+  graph: RoadGraph,
+  lookup: RoadTileGraphLookup,
+): readonly { readonly connected: boolean; readonly facilityIds: readonly number[] }[] {
+  const cache = getOrCreateServiceCache(state);
+  if (
+    cache.parkClusters !== null &&
+    cache.parkRoadGraph === graph &&
+    cache.parkFacilitiesVersion === state.facilitiesVersion
+  ) {
+    return cache.parkClusters;
+  }
+  return collectFacilityClusters(state, 'park', lookup);
+}
+
 /** 列出当前所有在用但未连路生效的设施 ID（供客户端渲染闪红断路标）。 */
 export function getDisconnectedFacilityIds(
   state: CitySimState,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): readonly number[] {
-  ensureRoadGraphFresh(state, config);
+  const graph = ensureRoadGraphFresh(state, config);
   const lookup = getCachedRoadTileGraphLookup(state);
   const disconnected = new Set<number>();
 
-  addDisconnectedClusterFacilityIds(analyzeParkClusters(state, undefined, config), disconnected);
+  addDisconnectedClusterFacilityIds(
+    getParkClustersForConnectivity(state, graph, lookup),
+    disconnected,
+  );
   addDisconnectedClusterFacilityIds(analyzeWasteClusters(state, config), disconnected);
   for (const fac of getSortedFacilities(state)) {
     if (requiresDirectRoadContact(fac) && !findRectRoadContact(lookup, fac)) {

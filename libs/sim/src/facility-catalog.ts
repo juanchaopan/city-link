@@ -845,6 +845,20 @@ export function hasCentralParkEmptyLand(
   return true;
 }
 
+function isDoubledPointCoveredByCircle(
+  source: FacilityFootprintRect,
+  targetX2: number,
+  targetY2: number,
+  radius: number,
+): boolean {
+  const fx2 = 2 * source.anchorX + source.width;
+  const fy2 = 2 * source.anchorY + source.depth;
+  const dx = targetX2 - fx2;
+  const dy = targetY2 - fy2;
+  const r2 = 2 * radius;
+  return dx * dx + dy * dy <= r2 * r2;
+}
+
 /**
  * 纯整数 2 倍坐标精确圆覆盖判定：目标矩形中心落在源矩形中心半径 `radius` 圆内或圆周上返回 true。
  */
@@ -853,14 +867,12 @@ export function isRectCenterCoveredByCircle(
   target: FacilityFootprintRect,
   radius: number,
 ): boolean {
-  const fx2 = 2 * source.anchorX + source.width;
-  const fy2 = 2 * source.anchorY + source.depth;
-  const bx2 = 2 * target.anchorX + target.width;
-  const by2 = 2 * target.anchorY + target.depth;
-  const dx = bx2 - fx2;
-  const dy = by2 - fy2;
-  const r2 = 2 * radius;
-  return dx * dx + dy * dy <= r2 * r2;
+  return isDoubledPointCoveredByCircle(
+    source,
+    2 * target.anchorX + target.width,
+    2 * target.anchorY + target.depth,
+    radius,
+  );
 }
 
 /** 纯整数 2 倍坐标精确圆覆盖判定（单格中心版）。 */
@@ -870,11 +882,7 @@ export function isTileCenterCoveredByCircle(
   tileY: number,
   radius: number,
 ): boolean {
-  return isRectCenterCoveredByCircle(
-    source,
-    { anchorX: tileX, anchorY: tileY, width: 1, depth: 1 },
-    radius,
-  );
+  return isDoubledPointCoveredByCircle(source, 2 * tileX + 1, 2 * tileY + 1, radius);
 }
 
 /** 根据公园连通块面积与是否临水派生公园外观变体。 */

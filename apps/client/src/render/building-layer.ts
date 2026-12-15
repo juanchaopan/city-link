@@ -25,7 +25,9 @@ import {
 import type { ChunkCoord } from './chunk-atlas';
 import {
   chunkIndexOfFacility,
+  computeDisconnectBlinkAlpha,
   drawDetailedFacility,
+  drawDisconnectedFacilityWarnings,
   drawDynamicFacilityStatusOverlay,
   isBuildingLayerFacility,
   packBakedFacilityColor,
@@ -167,6 +169,7 @@ export class BuildingLayer {
   private readonly config: BalanceConfig;
   private readonly builtChunkLayer = new Container();
   private readonly overlayGraphics = new Graphics();
+  private readonly disconnectWarnGraphics = new Graphics();
   private readonly chunkGraphics = new Map<number, Graphics>();
   private readonly dirtyChunks = new Set<number>();
   private readonly visibilityMask = new Uint8Array(TOTAL_CHUNKS);
@@ -189,6 +192,8 @@ export class BuildingLayer {
   private highlightedEmptyZoneTiles: readonly number[] | null = null;
   private visibleChunkGraphicsCount = 0;
   private overlayDirty = false;
+  private disconnectWarnDirty = false;
+  private hasDisconnectWarnGeometry = false;
   private destroyed = false;
 
   constructor(terrain: TerrainData, config: BalanceConfig = BALANCE_CONFIG_V1) {
@@ -197,7 +202,8 @@ export class BuildingLayer {
     this.view.label = 'city-building-layer';
     this.builtChunkLayer.label = 'city-building-built-chunks';
     this.overlayGraphics.label = 'city-building-overlay';
-    this.view.addChild(this.builtChunkLayer, this.overlayGraphics);
+    this.disconnectWarnGraphics.label = 'city-building-disconnect-warn';
+    this.view.addChild(this.builtChunkLayer, this.overlayGraphics, this.disconnectWarnGraphics);
   }
 
   private syncBuildingIndicesIfNeeded(snapshot: ReadonlyRoadRenderSnapshot | null): void {
@@ -213,24 +219,36 @@ export class BuildingLayer {
     this.indexedFacilitiesRef = nextFacRef;
   }
 
+  private applyDisconnectWarnAlpha(): void {
+    this.disconnectWarnGraphics.alpha = computeDisconnectBlinkAlpha(
+      this.frozenTimeMs ?? this.animElapsedMs,
+    );
+  }
+
   /** 设置未连路红标闪烁冻结时钟（视觉回归测试用，传 `null` 恢复实时动画）。 */
   setFrozenTimeMs(timeMs: number | null): void {
     if (this.destroyed) return;
     this.frozenTimeMs = timeMs;
-    this.overlayDirty = true;
-    this.redrawOverlayIfNeeded();
+    this.applyDisconnectWarnAlpha();
+    if ((this.snapshot?.budgetEmojiEvents.length ?? 0) > 0) {
+      this.overlayDirty = true;
+      this.redrawOverlayIfNeeded();
+    }
   }
 
-  /** 推进未连路红标与预算浮动表情动态叠层时钟。 */
+  /** 推进未连路红标 O(1) alpha 闪烁与 800 ms 预算浮动表情动态叠层时钟。 */
   tick(deltaMs: number): void {
-    if (this.destroyed || this.frozenTimeMs !== null || deltaMs <= 0) return;
-    const hasAnim =
-      (this.snapshot?.disconnectedFacilityIds.length ?? 0) > 0 ||
-      (this.snapshot?.budgetEmojiEvents.length ?? 0) > 0;
-    if (!hasAnim) return;
+    const snap = this.snapshot;
+    if (this.destroyed || this.frozenTimeMs !== null || deltaMs <= 0 || !snap) return;
+    const hasDisconnected = snap.disconnectedFacilityIds.length > 0;
+    const hasBudgetEmoji = snap.budgetEmojiEvents.length > 0;
+    if (!hasDisconnected && !hasBudgetEmoji) return;
     this.animElapsedMs += deltaMs;
-    this.overlayDirty = true;
-    this.redrawOverlayIfNeeded();
+    if (hasDisconnected) this.applyDisconnectWarnAlpha();
+    if (hasBudgetEmoji) {
+      this.overlayDirty = true;
+      this.redrawOverlayIfNeeded();
+    }
   }
 
   /** 仅刷新动态覆盖层（施工进度环、搬空红框、升星闪光、预览虚影与高亮），不标脏分块。 */
@@ -239,7 +257,9 @@ export class BuildingLayer {
     this.snapshot = snapshot;
     this.syncBuildingIndicesIfNeeded(snapshot);
     this.overlayDirty = true;
+    this.disconnectWarnDirty = true;
     this.redrawOverlayIfNeeded();
+    this.redrawDisconnectWarnIfNeeded();
   }
 
   /** 更新只读模拟快照，标脏变更分块与动态覆盖层；显式空数组 `[]` 仅刷新动态覆盖层。 */
@@ -268,7 +288,9 @@ export class BuildingLayer {
     }
 
     this.overlayDirty = true;
+    this.disconnectWarnDirty = true;
     this.redrawOverlayIfNeeded();
+    this.redrawDisconnectWarnIfNeeded();
   }
 
   /** 一次性更新分区画刷虚影、推土机拆分区/楼红框与额外征收/拆除建筑 ID，并仅重绘一次覆盖层。 */
@@ -349,14 +371,26 @@ export class BuildingLayer {
     return changed;
   }
 
+  private markOverlaysDirtyOnVisChange(): void {
+    if (this.nonActiveBuildings.length > 0 || (this.snapshot?.budgetEmojiEvents.length ?? 0) > 0) {
+      this.overlayDirty = true;
+    }
+    if (
+      this.hasDisconnectWarnGeometry ||
+      (this.snapshot?.disconnectedFacilityIds.length ?? 0) > 0
+    ) {
+      this.disconnectWarnDirty = true;
+    }
+  }
+
   /** 按可见分块与渲染模式裁剪分块并按需重绘脏块。 */
   update(visibleChunks: readonly ChunkCoord[], renderMode: MapRenderMode): void {
     if (this.destroyed) return;
-    const visChanged = this.updateVisibilityMask(visibleChunks);
-    if (visChanged && this.nonActiveBuildings.length > 0) {
-      this.overlayDirty = true;
+    if (this.updateVisibilityMask(visibleChunks)) {
+      this.markOverlaysDirtyOnVisChange();
     }
     this.redrawOverlayIfNeeded();
+    this.redrawDisconnectWarnIfNeeded();
 
     if (renderMode === 'baked') {
       this.builtChunkLayer.visible = false;
@@ -380,6 +414,29 @@ export class BuildingLayer {
     this.visibleChunkGraphicsCount = visibleCount;
   }
 
+  private redrawDisconnectWarnIfNeeded(): void {
+    if (!this.disconnectWarnDirty) return;
+    this.disconnectWarnDirty = false;
+    const snap = this.snapshot;
+    if (!snap || snap.disconnectedFacilityIds.length === 0) {
+      if (this.hasDisconnectWarnGeometry) {
+        this.disconnectWarnGraphics.clear();
+        this.hasDisconnectWarnGeometry = false;
+      }
+      return;
+    }
+    this.disconnectWarnGraphics.clear();
+    this.hasDisconnectWarnGeometry = drawDisconnectedFacilityWarnings(
+      this.disconnectWarnGraphics,
+      this.terrain,
+      snap,
+      this.hasVisibleChunks ? this.visibilityMask : undefined,
+    );
+    if (this.hasDisconnectWarnGeometry) {
+      this.applyDisconnectWarnAlpha();
+    }
+  }
+
   private redrawOverlayIfNeeded(): void {
     if (!this.overlayDirty) return;
     this.overlayDirty = false;
@@ -393,7 +450,7 @@ export class BuildingLayer {
       });
       drawDynamicFacilityStatusOverlay(g, this.terrain, this.snapshot, {
         visibilityMask: this.hasVisibleChunks ? this.visibilityMask : undefined,
-        animTimeMs: this.frozenTimeMs ?? this.animElapsedMs,
+        skipDisconnectWarnings: true,
       });
     }
     if (this.zonePreview) {
@@ -491,6 +548,7 @@ export class BuildingLayer {
     this.chunkGraphics.clear();
     this.dirtyChunks.clear();
     this.overlayGraphics.destroy();
+    this.disconnectWarnGraphics.destroy();
     this.view.destroy({ children: true });
   }
 }

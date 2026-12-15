@@ -305,6 +305,23 @@ describe('Issue #32 工作单元 4：设施目录、D6/D15 建造换厂与刷子
     expect(waterHighlights).not.toContain(tileIndexOf(22, 20, SIM_MAP_SIZE));
     expect(waterHighlights).toContain(tileIndexOf(16, 20, SIM_MAP_SIZE));
 
+    // 相同视口边界重复调用短路，不递增版本也不触发订阅通知
+    let notifyCount = 0;
+    const unsubscribe = ctrl.subscribe(() => {
+      notifyCount += 1;
+    });
+    const versionBeforeSameBounds = ctrl.getSnapshot(BASE_TIME).version;
+    const sameWaterHighlights = ctrl.setFacilityHighlightViewport({
+      minX: 12,
+      maxX: 24,
+      minY: 18,
+      maxY: 22,
+    });
+    expect(sameWaterHighlights).toBe(waterHighlights);
+    expect(notifyCount).toBe(0);
+    expect(ctrl.getSnapshot(BASE_TIME).version).toBe(versionBeforeSameBounds);
+    unsubscribe();
+
     ctrl.selectTool('wind_power_plant');
     const windHighlights = ctrl.setFacilityHighlightViewport({
       minX: 25,

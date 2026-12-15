@@ -18,9 +18,11 @@ import {
   drawEnvironmentOverlay,
   drawFacilityBuildPreviews,
   drawPublicServiceOverlay,
+  drawRippleSources,
   drawSatisfactionOverlay,
   drawSelectedFacilityHighlight,
   drawUtilitiesOverlay,
+  type OverlayRippleSource,
   type ServiceOverlayDrawTargets,
   SOURCE_RIPPLE_PERIOD_MS,
 } from './service-overlay-draw';
@@ -73,6 +75,7 @@ export class ServiceOverlay {
   private readonly selectionGraphics = new Graphics();
   private readonly visibilityMask = new Uint8Array(TOTAL_CHUNKS);
   private readonly nextVisibilityMask = new Uint8Array(TOTAL_CHUNKS);
+  private readonly rippleSources: OverlayRippleSource[] = [];
   private visibleChunks: readonly ChunkCoord[] = [];
   private hasVisibleChunks = false;
   private mode: DataViewMode = 'none';
@@ -166,8 +169,7 @@ export class ServiceOverlay {
     this.frozenTimeMs = timeMs;
     this.applyBlinkAlpha();
     if (this.hasRippleContent) {
-      this.dataDirty = true;
-      this.redrawDataIfNeeded();
+      this.redrawRipplesOnly();
     }
   }
 
@@ -194,7 +196,7 @@ export class ServiceOverlay {
     this.redrawDataIfNeeded();
   }
 
-  /** 帧步进：O(1) 调整缺失楼闪烁透明度，并在 F3 / F6 有扩散波纹时更新波纹相位。 */
+  /** 帧步进：O(1) 调整缺失楼闪烁透明度，并在 F3 / F6 有扩散波纹时仅重绘波纹层。 */
   tick(deltaMs: number): void {
     if (this.destroyed || this.frozenTimeMs !== null || deltaMs <= 0) return;
     if (!this.hasFlashContent && !this.hasRippleContent) return;
@@ -203,8 +205,7 @@ export class ServiceOverlay {
       this.applyBlinkAlpha();
     }
     if (this.hasRippleContent) {
-      this.dataDirty = true;
-      this.redrawDataIfNeeded();
+      this.redrawRipplesOnly();
     }
   }
 
@@ -220,6 +221,12 @@ export class ServiceOverlay {
   private applyBlinkAlpha(): void {
     const t = this.frozenTimeMs ?? this.elapsedMs;
     this.flashGraphics.alpha = computeServiceBlinkAlpha(t);
+  }
+
+  private redrawRipplesOnly(): void {
+    this.rippleGraphics.clear();
+    if (this.rippleSources.length === 0) return;
+    drawRippleSources(this.rippleGraphics, this.rippleSources, this.frozenTimeMs ?? this.elapsedMs);
   }
 
   private dispatchDataViewDraw(
@@ -256,6 +263,7 @@ export class ServiceOverlay {
     this.staticGraphics.clear();
     this.flashGraphics.clear();
     this.rippleGraphics.clear();
+    this.rippleSources.length = 0;
     this.hasFlashContent = false;
     this.hasRippleContent = false;
     this.renderedCount = 0;
@@ -267,6 +275,7 @@ export class ServiceOverlay {
       staticG: this.staticGraphics,
       flashG: this.flashGraphics,
       rippleG: this.rippleGraphics,
+      rippleSources: this.rippleSources,
       hasFlash: false,
       hasRipple: false,
     };
@@ -331,6 +340,7 @@ export class ServiceOverlay {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.rippleSources.length = 0;
     this.staticGraphics.destroy();
     this.flashGraphics.destroy();
     this.rippleGraphics.destroy();
