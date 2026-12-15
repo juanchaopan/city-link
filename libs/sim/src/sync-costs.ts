@@ -5,6 +5,7 @@
  */
 
 import type {
+  BudgetByService,
   DensityTier,
   ObjectStatus,
   RoadGrade,
@@ -22,7 +23,6 @@ import {
   encodeDensityTier,
   encodeZoneType,
 } from './codec-sections';
-import type { PolicyTier } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type {
   BalanceConfig,
@@ -30,12 +30,38 @@ import type {
   PublicServiceCostConfig,
   RewardBuildingConfig,
 } from './config/types';
+import { integerSqrt } from './config/validate-helpers';
+import {
+  getPublicServiceBudgetGroup,
+  isRectCenterCoveredByCircle,
+  normalizePublicServiceSubtype,
+  PUBLIC_SERVICE_SUBTYPE_MAP,
+  UTILITY_PLANT_SUBTYPE_MAP,
+} from './facility-catalog';
+import type { FacilityFootprintRect, PublicServiceKey } from './facility-catalog';
 import { clampInt, floorDiv, mulDivFloor } from './fixed-math';
 import type { VerifiedTotals, VerifiedZoneTileCounts } from './verified-codec';
 
-const MAP_TILE_COUNT = 256 * 256;
+const MAP_GRID_SIZE = 256;
+const MAP_TILE_COUNT = MAP_GRID_SIZE * MAP_GRID_SIZE;
 const CIVIC_SERVICE_CENTER_ID = 'civic_service_center';
 const AGRI_TECH_PARK_ID = 'agri_tech_park';
+
+const PUBLIC_SERVICE_KEYS_LIST: readonly PublicServiceKey[] = [
+  'policeStation',
+  'fireStation',
+  'hospital',
+  'elementarySchool',
+  'middleSchool',
+];
+
+const PUBLIC_SERVICE_BIT: Readonly<Record<PublicServiceKey, number>> = {
+  policeStation: 1,
+  fireStation: 2,
+  hospital: 4,
+  elementarySchool: 8,
+  middleSchool: 16,
+};
 
 /** 单次同步批处理 `zonePatches` 允许覆盖的累计最大格数（防 CPU 放大攻击）。 */
 export const MAX_INCOMING_ZONE_PATCH_TILES = 262_144;
@@ -44,15 +70,7 @@ const WASTE_SITE_SUBTYPES = new Set(['waste_site', 'wasteLand', 'waste_land', 'w
 const PARK_SUBTYPES = new Set(['park', 'small_park', 'plaza']);
 const METRO_STATION_SUBTYPES = new Set(['metro_station', 'metroStation', 'metro']);
 
-export type { PolicyTier } from './codec-sections';
-
-/** 四类公共服务预算档位。 */
-export interface BudgetByService {
-  police: PolicyTier;
-  fire: PolicyTier;
-  hospital: PolicyTier;
-  school: PolicyTier;
-}
+export type { BudgetByService, PolicyTier } from '@city-link/protocol';
 
 /** 分区网格合并结果：压缩后的 RLE 段、分区格数、建造费下限与变更前后展开网格。 */
 export interface AppliedZoneChanges {
@@ -66,48 +84,8 @@ export interface AppliedZoneChanges {
   truncated: boolean;
 }
 
-const PUBLIC_SERVICE_KEYS: ReadonlyMap<string, keyof BalanceConfig['money']['publicServices']> =
-  new Map([
-    ['policeStation', 'policeStation'],
-    ['police_station', 'policeStation'],
-    ['police', 'policeStation'],
-    ['fireStation', 'fireStation'],
-    ['fire_station', 'fireStation'],
-    ['fire', 'fireStation'],
-    ['hospital', 'hospital'],
-    ['elementarySchool', 'elementarySchool'],
-    ['elementary_school', 'elementarySchool'],
-    ['middleSchool', 'middleSchool'],
-    ['middle_school', 'middleSchool'],
-  ]);
-
-const PUBLIC_SERVICE_BUDGET_GROUP: Readonly<
-  Record<keyof BalanceConfig['money']['publicServices'], keyof BudgetByService>
-> = {
-  policeStation: 'police',
-  fireStation: 'fire',
-  hospital: 'hospital',
-  elementarySchool: 'school',
-  middleSchool: 'school',
-};
-
-const UTILITY_KEYS: ReadonlyMap<string, keyof BalanceConfig['money']['utilities']> = new Map([
-  ['waterPlant', 'waterPlant'],
-  ['water_plant', 'waterPlant'],
-  ['water', 'waterPlant'],
-  ['groundwaterPlant', 'groundwaterPlant'],
-  ['groundwater_plant', 'groundwaterPlant'],
-  ['thermalPowerPlant', 'thermalPowerPlant'],
-  ['thermal_power_plant', 'thermalPowerPlant'],
-  ['power', 'thermalPowerPlant'],
-  ['windPowerPlant', 'windPowerPlant'],
-  ['wind_power_plant', 'windPowerPlant'],
-  ['solarPowerPlant', 'solarPowerPlant'],
-  ['solar_power_plant', 'solarPowerPlant'],
-  ['gasPlant', 'gasPlant'],
-  ['gas_plant', 'gasPlant'],
-  ['gas', 'gasPlant'],
-]);
+const PUBLIC_SERVICE_KEYS = PUBLIC_SERVICE_SUBTYPE_MAP;
+const UTILITY_KEYS = UTILITY_PLANT_SUBTYPE_MAP;
 
 const HUB_KEYS: ReadonlyMap<string, keyof BalanceConfig['money']['hubs']> = new Map([
   ['riverPort', 'riverPort'],
@@ -285,7 +263,7 @@ function getPublicServiceDailyMaint(
   const key = PUBLIC_SERVICE_KEYS.get(obj.subtype);
   if (!key) return 0;
   const fixed = config.money.publicServices[key].fixedDailyMaintenance;
-  const group = PUBLIC_SERVICE_BUDGET_GROUP[key];
+  const group = getPublicServiceBudgetGroup(key);
   const multBps = config.money.budgetMaintMultipliersBps[budget[group]];
   return mulDivFloor(fixed, multBps, BPS_SCALE);
 }
@@ -568,9 +546,373 @@ function addTuple4InPlace(
   target[3] += source[3];
 }
 
-/** 计算给定预算下的城市每小时维护费下限（含市政服务中心常规维护折扣）。 */
+function buildNormalRoadTileMask(roads: readonly SyncRoadSegment[]): Uint8Array {
+  const mask = new Uint8Array(MAP_TILE_COUNT);
+  for (const road of roads) {
+    if (road.grade === 'highway' || road.elevated) continue;
+    for (const tile of road.tiles) {
+      if (tile >= 0 && tile < MAP_TILE_COUNT) {
+        mask[tile] = 1;
+      }
+    }
+  }
+  return mask;
+}
+
+function hasMaskOnHorizontalEdge(
+  mask: Uint8Array,
+  y: number,
+  startX: number,
+  width: number,
+): boolean {
+  if (y < 0 || y >= MAP_GRID_SIZE) return false;
+  const row = y * MAP_GRID_SIZE;
+  for (let dx = 0; dx < width; dx++) {
+    if ((mask[row + startX + dx] ?? 0) !== 0) return true;
+  }
+  return false;
+}
+
+function hasMaskOnVerticalEdge(
+  mask: Uint8Array,
+  x: number,
+  startY: number,
+  depth: number,
+): boolean {
+  if (x < 0 || x >= MAP_GRID_SIZE) return false;
+  for (let dy = 0; dy < depth; dy++) {
+    if ((mask[(startY + dy) * MAP_GRID_SIZE + x] ?? 0) !== 0) return true;
+  }
+  return false;
+}
+
+function isRectAdjacentToRoadMask(rect: FacilityFootprintRect, mask: Uint8Array): boolean {
+  return (
+    hasMaskOnHorizontalEdge(mask, rect.anchorY - 1, rect.anchorX, rect.width) ||
+    hasMaskOnHorizontalEdge(mask, rect.anchorY + rect.depth, rect.anchorX, rect.width) ||
+    hasMaskOnVerticalEdge(mask, rect.anchorX - 1, rect.anchorY, rect.depth) ||
+    hasMaskOnVerticalEdge(mask, rect.anchorX + rect.width, rect.anchorY, rect.depth)
+  );
+}
+
+const DOUBLED_GRID_DIM = MAP_GRID_SIZE * 2;
+const DOUBLED_GRID_SIZE = DOUBLED_GRID_DIM * DOUBLED_GRID_DIM;
+const DIRECT_CIRCLE_WORK_LIMIT = 32_768;
+const VDIST_INF = 0xffff;
+
+let SERVICE_VDIST_SCRATCH: Uint16Array | null = null;
+let SERVICE_COV_SCRATCH: Uint8Array | null = null;
+
+function acquireServiceSweepScratch(): { vDist: Uint16Array; covMask: Uint8Array } {
+  SERVICE_VDIST_SCRATCH ??= new Uint16Array(DOUBLED_GRID_SIZE);
+  SERVICE_COV_SCRATCH ??= new Uint8Array(DOUBLED_GRID_SIZE);
+  return { vDist: SERVICE_VDIST_SCRATCH, covMask: SERVICE_COV_SCRATCH };
+}
+
+interface VerifiedServiceCircle {
+  readonly fac: SyncFacilityObject;
+  readonly key: PublicServiceKey;
+  readonly radius: number;
+  readonly bit: number;
+}
+
+function createZeroServiceCounts(): Record<PublicServiceKey, number> {
+  return {
+    policeStation: 0,
+    fireStation: 0,
+    hospital: 0,
+    elementarySchool: 0,
+    middleSchool: 0,
+  };
+}
+
+function addPopForVerifiedServiceBits(
+  bits: number,
+  pop: number,
+  coveredPop: Record<PublicServiceKey, number>,
+): void {
+  if ((bits & PUBLIC_SERVICE_BIT.policeStation) !== 0) coveredPop.policeStation += pop;
+  if ((bits & PUBLIC_SERVICE_BIT.fireStation) !== 0) coveredPop.fireStation += pop;
+  if ((bits & PUBLIC_SERVICE_BIT.hospital) !== 0) coveredPop.hospital += pop;
+  if ((bits & PUBLIC_SERVICE_BIT.elementarySchool) !== 0) coveredPop.elementarySchool += pop;
+  if ((bits & PUBLIC_SERVICE_BIT.middleSchool) !== 0) coveredPop.middleSchool += pop;
+}
+
+function evaluateBuildingServiceBits(
+  b: SyncBuilding,
+  otherCircles: readonly VerifiedServiceCircle[],
+  middleCircles: readonly VerifiedServiceCircle[],
+): number {
+  let bits = 0;
+  for (const c of otherCircles) {
+    if ((bits & c.bit) === 0 && isRectCenterCoveredByCircle(c.fac, b, c.radius)) {
+      bits |= c.bit;
+    }
+  }
+  if ((bits & PUBLIC_SERVICE_BIT.elementarySchool) !== 0) {
+    for (const c of middleCircles) {
+      if (isRectCenterCoveredByCircle(c.fac, b, c.radius)) {
+        bits |= PUBLIC_SERVICE_BIT.middleSchool;
+        break;
+      }
+    }
+  }
+  return bits;
+}
+
+function buildHalfChordTable(r2: number): Int16Array {
+  const table = new Int16Array(r2 + 1);
+  const r2Sq = r2 * r2;
+  for (let d = 0; d <= r2; d++) {
+    table[d] = integerSqrt(r2Sq - d * d);
+  }
+  return table;
+}
+
+function relaxVerticalDistanceRow(vDist: Uint16Array, srcRow: number, dstRow: number): void {
+  for (let x2 = 0; x2 < DOUBLED_GRID_DIM; x2++) {
+    const cand = (vDist[srcRow | x2] ?? VDIST_INF) + 1;
+    if (cand < (vDist[dstRow | x2] ?? VDIST_INF)) {
+      vDist[dstRow | x2] = cand;
+    }
+  }
+}
+
+function fillVerticalDistanceGrid(
+  vDist: Uint16Array,
+  circles: readonly VerifiedServiceCircle[],
+): void {
+  vDist.fill(VDIST_INF);
+  for (const c of circles) {
+    const fx2 = (c.fac.anchorX << 1) + c.fac.width;
+    const fy2 = (c.fac.anchorY << 1) + c.fac.depth;
+    if (fx2 >= 0 && fx2 < DOUBLED_GRID_DIM && fy2 >= 0 && fy2 < DOUBLED_GRID_DIM) {
+      vDist[(fy2 << 9) | fx2] = 0;
+    }
+  }
+  for (let y2 = 1; y2 < DOUBLED_GRID_DIM; y2++) {
+    relaxVerticalDistanceRow(vDist, (y2 - 1) << 9, y2 << 9);
+  }
+  for (let y2 = DOUBLED_GRID_DIM - 2; y2 >= 0; y2--) {
+    relaxVerticalDistanceRow(vDist, (y2 + 1) << 9, y2 << 9);
+  }
+}
+
+interface RowSweepParams {
+  vDist: Uint16Array;
+  covMask: Uint8Array;
+  row: number;
+  r2: number;
+  halfChord: Int16Array;
+  bit: number;
+}
+
+function sweepRowRight(params: RowSweepParams): void {
+  const { vDist, covMask, row, r2, halfChord, bit } = params;
+  let maxReach = -1;
+  for (let x2 = 0; x2 < DOUBLED_GRID_DIM; x2++) {
+    const dy = vDist[row | x2] ?? VDIST_INF;
+    if (dy <= r2) {
+      maxReach = Math.max(maxReach, x2 + (halfChord[dy] ?? 0));
+    }
+    if (maxReach >= x2) {
+      covMask[row | x2] = (covMask[row | x2] ?? 0) | bit;
+    }
+  }
+}
+
+function sweepRowLeft(params: RowSweepParams): void {
+  const { vDist, covMask, row, r2, halfChord, bit } = params;
+  let minReach = DOUBLED_GRID_DIM;
+  for (let x2 = DOUBLED_GRID_DIM - 1; x2 >= 0; x2--) {
+    const dy = vDist[row | x2] ?? VDIST_INF;
+    if (dy <= r2) {
+      minReach = Math.min(minReach, x2 - (halfChord[dy] ?? 0));
+    }
+    if (minReach <= x2) {
+      covMask[row | x2] = (covMask[row | x2] ?? 0) | bit;
+    }
+  }
+}
+
+function stampServiceGroupToDoubledMask(
+  circles: readonly VerifiedServiceCircle[],
+  occupiedRows: readonly number[],
+  vDist: Uint16Array,
+  covMask: Uint8Array,
+): void {
+  const first = circles[0];
+  if (!first) return;
+  const r2 = first.radius << 1;
+  const halfChord = buildHalfChordTable(r2);
+  fillVerticalDistanceGrid(vDist, circles);
+  for (const y2 of occupiedRows) {
+    const params: RowSweepParams = { vDist, covMask, row: y2 << 9, r2, halfChord, bit: first.bit };
+    sweepRowRight(params);
+    sweepRowLeft(params);
+  }
+}
+
+function collectResidentialWithPop(buildings: readonly SyncBuilding[]): {
+  houses: readonly SyncBuilding[];
+  pops: readonly number[];
+  occupiedRows: readonly number[];
+} {
+  const houses: SyncBuilding[] = [];
+  const pops: number[] = [];
+  const rowSet = new Set<number>();
+  for (const b of buildings) {
+    if (b.type !== 'residential') continue;
+    const pop =
+      b.residentsByEdu[0] + b.residentsByEdu[1] + b.residentsByEdu[2] + b.residentsByEdu[3];
+    if (pop <= 0) continue;
+    houses.push(b);
+    pops.push(pop);
+    const by2 = (b.anchorY << 1) + b.depth;
+    if (by2 >= 0 && by2 < DOUBLED_GRID_DIM) rowSet.add(by2);
+  }
+  return { houses, pops, occupiedRows: Array.from(rowSet) };
+}
+
+function readHouseServiceBitsFromMask(b: SyncBuilding, covMask: Uint8Array): number {
+  const bx2 = (b.anchorX << 1) + b.width;
+  const by2 = (b.anchorY << 1) + b.depth;
+  if (bx2 < 0 || bx2 >= DOUBLED_GRID_DIM || by2 < 0 || by2 >= DOUBLED_GRID_DIM) return 0;
+  let bits = covMask[(by2 << 9) | bx2] ?? 0;
+  if ((bits & PUBLIC_SERVICE_BIT.elementarySchool) === 0) {
+    bits &= ~PUBLIC_SERVICE_BIT.middleSchool;
+  }
+  return bits;
+}
+
+function tallyHousesFromDoubledMask(
+  houses: readonly SyncBuilding[],
+  pops: readonly number[],
+  covMask: Uint8Array,
+): Record<PublicServiceKey, number> {
+  const coveredPop = createZeroServiceCounts();
+  for (let i = 0; i < houses.length; i++) {
+    const b = houses[i];
+    const pop = pops[i] ?? 0;
+    if (!b || pop <= 0) continue;
+    const bits = readHouseServiceBitsFromMask(b, covMask);
+    if (bits !== 0) addPopForVerifiedServiceBits(bits, pop, coveredPop);
+  }
+  return coveredPop;
+}
+
+function accumulateCoveredPopulationBySweep(
+  houses: readonly SyncBuilding[],
+  pops: readonly number[],
+  occupiedRows: readonly number[],
+  allCircles: readonly VerifiedServiceCircle[],
+): Record<PublicServiceKey, number> {
+  const byKey: Record<PublicServiceKey, VerifiedServiceCircle[]> = {
+    policeStation: [],
+    fireStation: [],
+    hospital: [],
+    elementarySchool: [],
+    middleSchool: [],
+  };
+  for (const c of allCircles) byKey[c.key].push(c);
+
+  const { vDist, covMask } = acquireServiceSweepScratch();
+  for (const y2 of occupiedRows) {
+    covMask.fill(0, y2 << 9, (y2 + 1) << 9);
+  }
+  for (const key of PUBLIC_SERVICE_KEYS_LIST) {
+    if (byKey[key].length > 0) {
+      stampServiceGroupToDoubledMask(byKey[key], occupiedRows, vDist, covMask);
+    }
+  }
+  return tallyHousesFromDoubledMask(houses, pops, covMask);
+}
+
+function accumulateCoveredPopulationByService(
+  buildings: readonly SyncBuilding[],
+  otherCircles: readonly VerifiedServiceCircle[],
+  middleCircles: readonly VerifiedServiceCircle[],
+): Record<PublicServiceKey, number> {
+  const coveredPop = createZeroServiceCounts();
+  const totalCircles = otherCircles.length + middleCircles.length;
+  if (buildings.length === 0 || totalCircles === 0) {
+    return coveredPop;
+  }
+  const { houses, pops, occupiedRows } = collectResidentialWithPop(buildings);
+  if (houses.length === 0) return coveredPop;
+  if (houses.length * totalCircles > DIRECT_CIRCLE_WORK_LIMIT) {
+    return accumulateCoveredPopulationBySweep(houses, pops, occupiedRows, [
+      ...otherCircles,
+      ...middleCircles,
+    ]);
+  }
+  for (let i = 0; i < houses.length; i++) {
+    const b = houses[i];
+    const pop = pops[i] ?? 0;
+    if (!b || pop <= 0) continue;
+    const bits = evaluateBuildingServiceBits(b, otherCircles, middleCircles);
+    if (bits !== 0) addPopForVerifiedServiceBits(bits, pop, coveredPop);
+  }
+  return coveredPop;
+}
+
+function computePublicServicesDailyMaintenance(params: {
+  objects: readonly SyncFacilityObject[];
+  buildings: readonly SyncBuilding[];
+  normalRoadMask: Uint8Array | undefined;
+  budgetByService: BudgetByService;
+  config: BalanceConfig;
+}): number {
+  const counts = createZeroServiceCounts();
+  const otherCircles: VerifiedServiceCircle[] = [];
+  const middleCircles: VerifiedServiceCircle[] = [];
+
+  for (const obj of params.objects) {
+    if (obj.kind !== 'public_service' || !isObjectOperational(obj.status)) continue;
+    const key = normalizePublicServiceSubtype(obj.subtype);
+    if (!key) continue;
+    counts[key] += 1;
+    if (!params.normalRoadMask || !isRectAdjacentToRoadMask(obj, params.normalRoadMask)) continue;
+    const circle: VerifiedServiceCircle = {
+      fac: obj,
+      key,
+      radius: params.config.map.publicServices[key].radius,
+      bit: PUBLIC_SERVICE_BIT[key],
+    };
+    if (key === 'middleSchool') middleCircles.push(circle);
+    else otherCircles.push(circle);
+  }
+
+  const coveredPop = accumulateCoveredPopulationByService(
+    params.buildings,
+    otherCircles,
+    middleCircles,
+  );
+  let totalDaily = 0;
+  for (const key of PUBLIC_SERVICE_KEYS_LIST) {
+    const cfg = params.config.money.publicServices[key];
+    const group = getPublicServiceBudgetGroup(key);
+    const multBps = params.config.money.budgetMaintMultipliersBps[params.budgetByService[group]];
+    const fixedDaily = counts[key] * cfg.fixedDailyMaintenance;
+    const popDaily = coveredPop[key] * cfg.perCoveredPopDailyMaintenance;
+    totalDaily += mulDivFloor(fixedDaily + popDaily, multBps, BPS_SCALE);
+  }
+  return totalDaily;
+}
+
+function needsRoadConnectivityMask(objects: readonly SyncFacilityObject[]): boolean {
+  return objects.some(
+    (obj) =>
+      isObjectOperational(obj.status) &&
+      (obj.kind === 'public_service' ||
+        (obj.kind === 'reward_building' && obj.subtype === CIVIC_SERVICE_CENTER_ID)),
+  );
+}
+
+/** 计算给定预算下的城市每小时维护费下限（含公共服务固定+覆盖人口双项费与连路市政服务中心折扣）。 */
 export function computeHourlyMaintenanceFloor(
   inputs: {
+    buildings?: readonly SyncBuilding[];
     roads: readonly SyncRoadSegment[];
     rails: readonly SyncRailSegment[];
     objects: readonly SyncFacilityObject[];
@@ -592,8 +934,22 @@ export function computeHourlyMaintenanceFloor(
   regularDaily += inputs.zoneTileCounts.park * config.money.zoning.park.dailyMaintenance;
   regularDaily += inputs.zoneTileCounts.waste * config.money.zoning.wasteLand.dailyMaintenance;
 
+  const normalRoadMask =
+    inputs.roads.length > 0 && needsRoadConnectivityMask(inputs.objects)
+      ? buildNormalRoadTileMask(inputs.roads)
+      : undefined;
+
+  regularDaily += computePublicServicesDailyMaintenance({
+    objects: inputs.objects,
+    buildings: inputs.buildings ?? [],
+    normalRoadMask,
+    budgetByService: inputs.budgetByService,
+    config,
+  });
+
   let rewardDaily = 0;
   for (const obj of inputs.objects) {
+    if (obj.kind === 'public_service') continue;
     const daily = getFacilityDailyMaintenance(obj, inputs.budgetByService, config);
     if (obj.kind === 'reward_building') {
       rewardDaily += daily;
@@ -602,16 +958,27 @@ export function computeHourlyMaintenanceFloor(
     }
   }
 
-  const discountMultBps = findCivicMaintDiscountBps(inputs.objects, config);
+  const discountMultBps = findCivicMaintDiscountBps(inputs.objects, normalRoadMask, config);
   const discountedRegular = mulDivFloor(regularDaily, discountMultBps, BPS_SCALE);
   return floorDiv(discountedRegular + rewardDaily, config.time.calendar.gameHoursPerDay);
 }
 
 function findCivicMaintDiscountBps(
   objects: readonly SyncFacilityObject[],
+  normalRoadMask: Uint8Array | undefined,
   config: BalanceConfig,
 ): number {
-  if (!hasActiveRewardBuilding(objects, CIVIC_SERVICE_CENTER_ID)) {
+  if (!normalRoadMask) {
+    return BPS_SCALE;
+  }
+  const civic = objects.find(
+    (obj) =>
+      obj.kind === 'reward_building' &&
+      obj.subtype === CIVIC_SERVICE_CENTER_ID &&
+      isObjectOperational(obj.status) &&
+      isRectAdjacentToRoadMask(obj, normalRoadMask),
+  );
+  if (!civic) {
     return BPS_SCALE;
   }
   const reward = findRewardBuilding(CIVIC_SERVICE_CENTER_ID, config);
@@ -661,6 +1028,7 @@ export function computeVerifiedTotals(
     residentsByEdu[0] + residentsByEdu[1] + residentsByEdu[2] + residentsByEdu[3];
   const hourlyMaintenanceFloor = computeHourlyMaintenanceFloor(
     {
+      buildings: inputs.buildings,
       roads: inputs.roads,
       rails: inputs.rails,
       objects: inputs.objects,

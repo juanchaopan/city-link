@@ -145,27 +145,27 @@ function buildSlotPreviewResult(): SlotPreviewResult {
   };
 }
 
-describe('游戏协议 v6', () => {
-  it('协议版本为 6、最低兼容版本为 5、隐私版本为 1', () => {
-    expect(PROTOCOL_VERSION).toBe(6);
-    expect(MIN_PROTOCOL_VERSION).toBe(5);
+describe('游戏协议 v7', () => {
+  it('协议版本为 7、最低兼容版本为 6、隐私版本为 1', () => {
+    expect(PROTOCOL_VERSION).toBe(7);
+    expect(MIN_PROTOCOL_VERSION).toBe(6);
     expect(REQUIRED_PRIVACY_VERSION).toBe(1);
     expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(MIN_PROTOCOL_VERSION);
 
-    const legacyV5Ping = { action: 'ping', protocolVersion: 5 };
-    const legacyV5Enter = { action: 'enter', protocolVersion: 5 };
-    const legacyV5CreditList = {
+    const legacyV6Ping = { action: 'ping', protocolVersion: 6 };
+    const legacyV6Enter = { action: 'enter', protocolVersion: 6 };
+    const legacyV6CreditList = {
       action: 'credit.list',
-      protocolVersion: 5,
+      protocolVersion: 6,
       cityId: 'p_1_1',
       afterSeq: 0,
     };
-    expect(gameRequestSchema.parse(legacyV5Ping)).toEqual(legacyV5Ping);
-    expect(gameRequestSchema.parse(legacyV5Enter)).toEqual(legacyV5Enter);
-    expect(gameRequestSchema.parse(legacyV5CreditList)).toEqual(legacyV5CreditList);
+    expect(gameRequestSchema.parse(legacyV6Ping)).toEqual(legacyV6Ping);
+    expect(gameRequestSchema.parse(legacyV6Enter)).toEqual(legacyV6Enter);
+    expect(gameRequestSchema.parse(legacyV6CreditList)).toEqual(legacyV6CreditList);
 
-    const outdatedV4Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 4 });
-    expect(outdatedV4Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
+    const outdatedV5Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 5 });
+    expect(outdatedV5Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
     expect(requestEnvelopeSchema.safeParse({ action: 'ping', protocolVersion: -1 }).success).toBe(
       false,
     );

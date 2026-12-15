@@ -181,8 +181,13 @@ describe('sim-state', () => {
     expect(state.facilityGrid[10 * SIM_MAP_SIZE + 10]).toBe(0);
     expect(removeBuilding(state, 60)).toBe(true);
     expect(state.buildingGrid[5 * SIM_MAP_SIZE + 4]).toBe(0);
+    state.envDynamicDirty = false;
     expect(removeRailSegment(state, 50)).toBe(true);
     expect(state.railGrid[100]).toBe(0);
+    expect(state.envDynamicDirty).toBe(true);
+    state.envDynamicDirty = false;
+    upsertRailSegment(state, { id: 51, tiles: [101, 102], length: 2 });
+    expect(state.envDynamicDirty).toBe(true);
   });
 
   it('已清森林位图读写、RLE 往返（含整图 65536 格拆段）与路口覆写、seenNewTags 准确工作', () => {

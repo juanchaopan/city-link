@@ -1632,4 +1632,95 @@ describe('SyncController 城市同步主控器', () => {
     expect(c2.getStatus().pendingBatchCount).toBe(0);
     c2.dispose();
   });
+
+  it('调预算→建造→10 秒撤销与多批离线队列调预算均保证最新 budgetByService 到达服务端不回滚', async () => {
+    const sent: SyncCityInput[] = [];
+    const syncCity = vi.fn((input: SyncCityInput) => {
+      sent.push(input);
+      return Promise.resolve(makeSyncResult({ syncSeq: sent.length }));
+    });
+    const controller = createSyncController({
+      cityId: 'p1_budget_undo_e2e',
+      sessionId: 'sess-b1',
+      syncSeq: 0,
+      money: 200_000,
+      creditsApplied: 0,
+      client: { syncCity, listCredits: vi.fn() },
+      kvStorage: createTestKv(),
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    const budgetHigh = {
+      police: 'high',
+      fire: 'normal',
+      hospital: 'normal',
+      school: 'normal',
+    } as const;
+    controller.recordBudgetByServiceChange(budgetHigh);
+    controller.enqueueLocalChanges({
+      batchId: 'build-1',
+      moneyDelta: -10_000,
+      expenseReported: 10_000,
+      changes: {
+        roadsUpsert: [{ id: 7, grade: 'two_lane', elevated: false, tiles: [10], length: 1 }],
+        constructionsUpsert: [
+          {
+            id: 701,
+            objectId: 7,
+            kind: 'build',
+            fromLevel: 0,
+            toLevel: 1,
+            paid: 10_000,
+            startedAt: 1_000,
+            finishAt: 11_000,
+            undoUntil: 11_000,
+          },
+        ],
+      },
+    });
+    // 10 秒撤销：撤销了建造批次，但刚刚调整的预算不得静默丢弃
+    controller.enqueueLocalChanges({
+      batchId: 'undo-1',
+      moneyDelta: 10_000,
+      expenseReported: 0,
+      changes: {
+        roadsRemove: [7],
+        constructionsCancel: { cancelledIds: [701], clientCancelledBorderConstructionIds: [] },
+      },
+    });
+
+    await controller.syncNow();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.moneyDelta).toBe(0);
+    expect(sent[0]?.changes.roadsUpsert).toHaveLength(0);
+    expect(sent[0]?.budgetByService).toEqual(budgetHigh);
+
+    // 多批离线队列后再调新预算：最终发到服务端的尾批必须为最新预算
+    const budgetFinal = {
+      police: 'low',
+      fire: 'high',
+      hospital: 'high',
+      school: 'low',
+    } as const;
+    controller.enqueueLocalChanges({
+      batchId: 'offline-op-1',
+      moneyDelta: -4_000,
+      expenseReported: 4_000,
+      budgetByService: budgetHigh,
+    });
+    controller.enqueueLocalChanges({
+      batchId: 'offline-op-2',
+      moneyDelta: -4_000,
+      expenseReported: 4_000,
+      budgetByService: budgetHigh,
+    });
+    controller.recordBudgetByServiceChange(budgetFinal);
+    await controller.syncNow();
+
+    expect(sent).toHaveLength(3);
+    expect(sent[1]?.budgetByService).toEqual(budgetFinal);
+    expect(sent[2]?.budgetByService).toEqual(budgetFinal);
+    controller.dispose();
+  });
 });

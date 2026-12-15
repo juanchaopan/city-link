@@ -103,6 +103,7 @@ function makeSampleVerifiedState(): VerifiedCityState {
     clearedForestRuns: [],
     paidForestCredit: 0,
     zoneUndoWindows: [],
+    facilityUpgradeRollbacks: [],
   };
 }
 
@@ -347,6 +348,121 @@ describe('verified-codec (CTVF v1)', () => {
     badSec12.writeU32(65_537);
     expect(() => decodeVerifiedState(buildCtvfWithSection12(badSec12.toUint8Array()))).toThrow(
       /zoneUndoWindow\.runs count out of range/i,
+    );
+  });
+
+  it('支持 CTVF 可选段 13（facilityUpgradeRollbacks）无损往返、缺省向后兼容及超限/重复/尾随字节校验', () => {
+    // 1. 空数组不写入段 13，旧 CTVF 缺省解码为空数组
+    const emptyState = makeSampleVerifiedState();
+    const emptyGz = encodeVerifiedState(emptyState);
+    const emptySections = readSections(gunzipSync(emptyGz).subarray(VERIFIED_HEADER_BYTES));
+    expect(emptySections.has(13)).toBe(false);
+    expect(decodeVerifiedState(emptyGz).facilityUpgradeRollbacks).toEqual([]);
+
+    // 2. 非空回滚记录写入段 13 并无损往返
+    const withRollbacks = makeSampleVerifiedState();
+    withRollbacks.facilityUpgradeRollbacks = [
+      {
+        constructionId: 501,
+        facilityId: 50,
+        fromSubtype: 'thermalPowerPlant',
+        fromLevel: 1,
+        fromAnchorX: 10,
+        fromAnchorY: 12,
+        fromWidth: 2,
+        fromDepth: 2,
+        clearedForestTiles: [10 * 256 + 12, 11 * 256 + 12],
+      },
+    ];
+    const rbGz = encodeVerifiedState(withRollbacks);
+    const rbSections = readSections(gunzipSync(rbGz).subarray(VERIFIED_HEADER_BYTES));
+    expect(rbSections.has(13)).toBe(true);
+    expect(decodeVerifiedState(rbGz)).toEqual(withRollbacks);
+
+    // 3. 编码侧拒绝超 1024 条、单条超 64 格森林、重复 constructionId 与越界锚点
+    const tooMany = makeSampleVerifiedState();
+    tooMany.facilityUpgradeRollbacks = Array.from({ length: 1_025 }, (_, i) => ({
+      constructionId: i + 1,
+      facilityId: i + 1,
+      fromSubtype: 'waterPlant',
+      fromLevel: 1,
+      fromAnchorX: 0,
+      fromAnchorY: 0,
+      fromWidth: 2,
+      fromDepth: 2,
+      clearedForestTiles: [],
+    }));
+    expect(() => encodeVerifiedState(tooMany)).toThrow(
+      /facilityUpgradeRollbacks count out of range/i,
+    );
+
+    const tooManyTiles = makeSampleVerifiedState();
+    tooManyTiles.facilityUpgradeRollbacks = [
+      {
+        constructionId: 601,
+        facilityId: 60,
+        fromSubtype: 'waterPlant',
+        fromLevel: 1,
+        fromAnchorX: 10,
+        fromAnchorY: 10,
+        fromWidth: 2,
+        fromDepth: 2,
+        clearedForestTiles: Array.from({ length: 65 }, (_, i) => i),
+      },
+    ];
+    expect(() => encodeVerifiedState(tooManyTiles)).toThrow(
+      /facilityUpgradeRollback\.clearedForestTiles count out of range/i,
+    );
+
+    const dupIds = makeSampleVerifiedState();
+    dupIds.facilityUpgradeRollbacks = [
+      {
+        constructionId: 701,
+        facilityId: 70,
+        fromSubtype: 'waterPlant',
+        fromLevel: 1,
+        fromAnchorX: 10,
+        fromAnchorY: 10,
+        fromWidth: 2,
+        fromDepth: 2,
+        clearedForestTiles: [],
+      },
+      {
+        constructionId: 701,
+        facilityId: 71,
+        fromSubtype: 'waterPlant',
+        fromLevel: 1,
+        fromAnchorX: 20,
+        fromAnchorY: 20,
+        fromWidth: 2,
+        fromDepth: 2,
+        clearedForestTiles: [],
+      },
+    ];
+    expect(() => encodeVerifiedState(dupIds)).toThrow(/Duplicate facilityUpgradeRollback/i);
+
+    // 4. 解码侧拒绝段 13 尾随垃圾字节
+    const sec13 = rbSections.get(13);
+    if (!sec13) throw new Error('expected section 13');
+    const trailingSec13 = new Uint8Array(sec13.byteLength + 1);
+    trailingSec13.set(sec13, 0);
+    const pw = new ByteWriter(512);
+    for (const [id, bytes] of emptySections.entries()) {
+      writeSection(pw, id, bytes);
+    }
+    writeSection(pw, 13, trailingSec13);
+    const payload = pw.toUint8Array();
+    const raw = new Uint8Array(VERIFIED_HEADER_BYTES + payload.byteLength);
+    const view = new DataView(raw.buffer);
+    writeMagic4(raw, 'CTVF');
+    view.setUint16(4, VERIFIED_DATA_VERSION, true);
+    view.setUint16(6, 1, true);
+    view.setUint32(8, 42, true);
+    view.setUint32(12, payload.byteLength, true);
+    view.setUint32(16, crc32(payload), true);
+    raw.set(payload, VERIFIED_HEADER_BYTES);
+    expect(() => decodeVerifiedState(gzipSync(raw, { mtime: 0 }))).toThrow(
+      /Trailing bytes in facilityUpgradeRollbacks/i,
     );
   });
 });

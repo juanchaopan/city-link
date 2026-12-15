@@ -1,8 +1,10 @@
 import {
   MAX_CREDIT_LIST_LIMIT,
+  type BudgetByService,
   type CityInbox,
   type CitySyncRequest,
   type CitySyncResult,
+  type Climate,
   type ExecutedAdResult,
   type ImmediateOp,
   type ImmediateOpReasonCode,
@@ -62,7 +64,7 @@ import {
   type PlannedTollTransfer,
   type PostCommitDeps,
 } from './city-sync-postcommit';
-import type { TerrainViewCache } from './terrain-cache';
+import type { SlotClimateCache, TerrainViewCache } from './terrain-cache';
 
 const DEFAULT_CONFLICT_RETRY_DELAY_MS = 50;
 const MAX_CONFLICT_RETRY_DELAY_MS = 3_000;
@@ -75,6 +77,7 @@ const MS_PER_GAME_DAY =
 export interface SyncCityDeps extends PostCommitDeps {
   terrain?: TerrainService;
   terrainCache?: TerrainViewCache;
+  climateCache?: SlotClimateCache;
   generateId: IdGenerator;
   conflictRetryDelayMs?: number;
 }
@@ -101,6 +104,7 @@ interface ComputedSyncBatch {
 
 interface SyncPlan {
   batch: ComputedSyncBatch;
+  effectiveBudgetByService: BudgetByService;
   gameDate: number;
   offlineClaimDraft: OfflineClaimDraft | null;
   plannedImmediateOps: LastBatchImmediateOpRecord[];
@@ -273,7 +277,18 @@ async function tryBuildTrustedSaveBaseline(
   }
 }
 
-function buildCityMeta(city: CityDoc, player: PlayerDoc): CityMetaForVerify {
+function resolveEffectiveBudgetByService(city: CityDoc, request: CitySyncRequest): BudgetByService {
+  if (request.partIndex < request.partCount) {
+    return { ...city.budget_by_service };
+  }
+  return request.budgetByService ? { ...request.budgetByService } : { ...city.budget_by_service };
+}
+
+function buildCityMeta(
+  city: CityDoc,
+  player: PlayerDoc,
+  budgetByService: BudgetByService,
+): CityMetaForVerify {
   return {
     level: city.level,
     xp: city.xp,
@@ -281,7 +296,7 @@ function buildCityMeta(city: CityDoc, player: PlayerDoc): CityMetaForVerify {
     creditsApplied: city.credits_applied,
     lastSyncAt: city.last_sync_at,
     taxByClass: city.tax_by_class,
-    budgetByService: city.budget_by_service,
+    budgetByService,
     verifiedTaxByClass: city.verified_tax_by_class,
     verifiedHoursMilli: city.verified_hours_milli,
     isBot: player.kind === 'bot',
@@ -396,9 +411,29 @@ interface BaselineRebuildBatchParams {
   city: CityDoc;
   inbox: CityInboxDoc | null;
   ourSlot: SlotDoc | null;
+  cityClimate: Climate | undefined;
+  effectiveBudgetByService: BudgetByService;
   request: CitySyncRequest;
   prevVerified: VerifiedCityState;
   serverNow: number;
+}
+
+function toBaselineComputedBatch(
+  city: CityDoc,
+  rebuildRes: Extract<ReturnType<typeof verifyBaselineRebuild>, { ok: true }>,
+): ComputedSyncBatch {
+  return {
+    nextVerifiedState: rebuildRes.verifiedState,
+    adjustDelta: 0,
+    nextMoney: rebuildRes.expectedMoneyAfterCredits,
+    nextXp: city.xp,
+    nextXpTotal: city.xp_total,
+    nextCreditsApplied: rebuildRes.creditsApplied,
+    nextVerifiedTaxByClass: city.verified_tax_by_class,
+    nextVerifiedHoursMilli: city.verified_hours_milli,
+    isOfflineGap: false,
+    audit: rebuildRes.audit,
+  };
 }
 
 async function computeBaselineRebuildBatch(
@@ -431,7 +466,7 @@ async function computeBaselineRebuildBatch(
     },
     expectedSaveHash,
     saveMoney: city.save_money ?? 0,
-    cityMeta: { level: city.level, budgetByService: city.budget_by_service },
+    cityMeta: { level: city.level, budgetByService: params.effectiveBudgetByService },
     unappliedCredits: creditsCtx.unappliedCredits,
     targetCreditsApplied: creditsCtx.targetClientCreditsApplied,
     nextSyncSeq: city.sync_seq + 1,
@@ -442,38 +477,34 @@ async function computeBaselineRebuildBatch(
     existingPaidForestCredit: prevVerified.paidForestCredit,
     adSpeedups,
     terrain,
+    ...(params.cityClimate !== undefined ? { cityClimate: params.cityClimate } : {}),
   });
   if (!rebuildRes.ok) {
     throw new AppError('BAD_REQUEST', rebuildRes.reason);
   }
-  return {
-    nextVerifiedState: rebuildRes.verifiedState,
-    adjustDelta: 0,
-    nextMoney: rebuildRes.expectedMoneyAfterCredits,
-    nextXp: city.xp,
-    nextXpTotal: city.xp_total,
-    nextCreditsApplied: rebuildRes.creditsApplied,
-    nextVerifiedTaxByClass: city.verified_tax_by_class,
-    nextVerifiedHoursMilli: city.verified_hours_milli,
-    isOfflineGap: false,
-    audit: rebuildRes.audit,
-  };
+  return toBaselineComputedBatch(city, rebuildRes);
 }
 
-async function computeBatchVerification(params: {
+interface BatchVerificationParams {
   deps: SyncCityDeps;
   city: CityDoc;
   inbox: CityInboxDoc | null;
   ourSlot: SlotDoc | null;
+  cityClimate: Climate | undefined;
+  effectiveBudgetByService: BudgetByService;
   player: PlayerDoc;
   request: CitySyncRequest;
   prevVerified: VerifiedCityState;
   serverNow: number;
-}): Promise<ComputedSyncBatch> {
-  const { deps, city, inbox, ourSlot, player, request, prevVerified, serverNow } = params;
-  if (request.baselineRebuild) {
+}
+
+async function computeBatchVerification(
+  params: BatchVerificationParams,
+): Promise<ComputedSyncBatch> {
+  if (params.request.baselineRebuild) {
     return computeBaselineRebuildBatch(params);
   }
+  const { deps, city, inbox, ourSlot, player, request, prevVerified, serverNow } = params;
   const maxCreditSeq = inbox?.credit_seq ?? 0;
   const nextCreditsApplied = Math.max(
     city.credits_applied,
@@ -493,15 +524,17 @@ async function computeBatchVerification(params: {
       loadTerrainViewIfNeeded(deps, ourSlot, request.changes),
     ]);
 
+  const needClimate = request.changes.objectsUpsert.length > 0 && params.cityClimate !== undefined;
   const verifyRes = verifySyncBatch({
     verifiedState: { ...prevVerified, syncSeq: city.sync_seq },
-    cityMeta: buildCityMeta(city, player),
+    cityMeta: buildCityMeta(city, player, params.effectiveBudgetByService),
     request,
     serverNow,
     newlyAppliedCredits,
     adSpeedupsByConstructionId: adSpeedups,
     serverCancelledConstructionIds,
     terrain,
+    ...(needClimate ? { cityClimate: params.cityClimate } : {}),
   });
 
   return {
@@ -806,25 +839,31 @@ interface BuildSyncPlanParams {
   prevVerified: VerifiedCityState;
   existingSnapshot: CitySnapshotDoc | null;
   ourSlot: SlotDoc | null;
+  cityClimate: Climate | undefined;
   clockOrigin: number;
   hadPendingPostCommit: boolean;
   serverNow: number;
 }
 
-function assembleSyncPlan(params: {
+interface AssembleSyncPlanParams {
   base: BuildSyncPlanParams;
   batch: ComputedSyncBatch;
+  effectiveBudgetByService: BudgetByService;
   gameDate: number;
   prevGameDate: number;
   plannedImmediateOps: LastBatchImmediateOpRecord[];
   portRecheck: { portExpired: boolean; completions: PlannedPortCompletion[] };
   hasVerifiedAdGrants: boolean;
   regionResult: RegionResultSummary | null;
-}): SyncPlan {
-  const { base, batch, gameDate, prevGameDate, plannedImmediateOps, portRecheck } = params;
+}
+
+function assembleSyncPlan(params: AssembleSyncPlanParams): SyncPlan {
+  const { base, batch, effectiveBudgetByService, gameDate, prevGameDate, plannedImmediateOps } =
+    params;
   const { city, player, request, inbox, prevVerified, serverNow } = base;
   return {
     batch,
+    effectiveBudgetByService,
     gameDate,
     offlineClaimDraft: buildOfflineClaimDraftIfEligible({
       city,
@@ -836,8 +875,8 @@ function assembleSyncPlan(params: {
       serverNow,
     }),
     plannedImmediateOps,
-    plannedPortCompletions: portRecheck.completions,
-    cityEndReason: detectCityEndReason(city, portRecheck.portExpired, serverNow),
+    plannedPortCompletions: params.portRecheck.completions,
+    cityEndReason: detectCityEndReason(city, params.portRecheck.portExpired, serverNow),
     plannedTollTransfer: planTollTransfer(city, inbox, serverNow),
     hasVerifiedAdGrants: params.hasVerifiedAdGrants,
     regionResult: params.regionResult,
@@ -867,8 +906,19 @@ function assembleSyncPlan(params: {
 }
 
 async function buildSyncPlan(params: BuildSyncPlanParams): Promise<SyncPlan> {
-  const { deps, city, player, request, inbox, prevVerified, ourSlot, clockOrigin, serverNow } =
-    params;
+  const {
+    deps,
+    city,
+    player,
+    request,
+    inbox,
+    prevVerified,
+    ourSlot,
+    cityClimate,
+    clockOrigin,
+    serverNow,
+  } = params;
+  const effectiveBudgetByService = resolveEffectiveBudgetByService(city, request);
   const gameDate = computeGameDate(clockOrigin, serverNow);
   const prevGameDate = computeGameDate(clockOrigin, city.last_sync_at);
   const batch = await computeBatchVerification({
@@ -876,6 +926,8 @@ async function buildSyncPlan(params: BuildSyncPlanParams): Promise<SyncPlan> {
     city,
     inbox,
     ourSlot,
+    cityClimate,
+    effectiveBudgetByService,
     player,
     request,
     prevVerified,
@@ -904,6 +956,7 @@ async function buildSyncPlan(params: BuildSyncPlanParams): Promise<SyncPlan> {
   return assembleSyncPlan({
     base: params,
     batch,
+    effectiveBudgetByService,
     gameDate,
     prevGameDate,
     plannedImmediateOps,
@@ -1020,6 +1073,7 @@ function buildStampPatch(params: {
     xp_total: plan.batch.nextXpTotal,
     credits_applied: plan.batch.nextCreditsApplied,
     adjust_pending: plan.batch.adjustDelta,
+    budget_by_service: { ...plan.effectiveBudgetByService },
     verified_tax_by_class: plan.batch.nextVerifiedTaxByClass,
     verified_hours_milli: plan.batch.nextVerifiedHoursMilli,
     ...savePatch,
@@ -1212,7 +1266,12 @@ async function runPostStampCommitAndResponse(params: {
 }): Promise<CitySyncResult> {
   const { deps, city, ourSlot, input, plan, nextSyncSeq, lastBatchResult, uploadedFileId } = params;
   const postOutcome = await executePostCommitWrites(deps, {
-    city: { ...city, sync_seq: nextSyncSeq, last_batch_result: lastBatchResult },
+    city: {
+      ...city,
+      sync_seq: nextSyncSeq,
+      last_batch_result: lastBatchResult,
+      budget_by_service: { ...plan.effectiveBudgetByService },
+    },
     stampedSeq: nextSyncSeq,
     lastBatchResult,
     verifiedState: plan.batch.nextVerifiedState,
@@ -1284,6 +1343,32 @@ async function stampAndCommitSync(params: {
   });
 }
 
+function resolveCachedSlotClimate(
+  climateCache: SlotClimateCache | undefined,
+  slotId: string,
+  slotClimate: Climate | undefined,
+): Climate | undefined {
+  if (slotClimate !== undefined) {
+    climateCache?.set(slotId, slotClimate);
+    return slotClimate;
+  }
+  return climateCache?.get(slotId);
+}
+
+function extractSyncContextFields(
+  deps: SyncCityDeps,
+  city: CityDoc,
+  slotCtx: Awaited<ReturnType<SyncCityDeps['world']['getSlotContext']>>,
+  snapshots: readonly CitySnapshotDoc[],
+) {
+  return {
+    existingSnapshot: snapshots[0] ?? null,
+    ourSlot: slotCtx?.slot ?? null,
+    cityClimate: resolveCachedSlotClimate(deps.climateCache, city.slot_id, slotCtx?.region.climate),
+    clockOrigin: slotCtx?.country.clock_origin ?? city.created_at,
+  };
+}
+
 async function executeSingleSyncAttempt(
   deps: SyncCityDeps,
   input: SyncCityInput,
@@ -1313,9 +1398,7 @@ async function executeSingleSyncAttempt(
     deps.world.getSlotContext(city.slot_id),
     deps.repository.findCitySnapshotsByIds([city.id]),
   ]);
-  const existingSnapshot = snapshots[0] ?? null;
-  const clockOrigin = slotCtx?.country.clock_origin ?? city.created_at;
-  const ourSlot = slotCtx?.slot ?? null;
+  const ctxFields = extractSyncContextFields(deps, city, slotCtx, snapshots);
   const plan = await buildSyncPlan({
     deps,
     city,
@@ -1323,13 +1406,11 @@ async function executeSingleSyncAttempt(
     request: input.request,
     inbox,
     prevVerified,
-    existingSnapshot,
-    ourSlot,
-    clockOrigin,
+    ...ctxFields,
     hadPendingPostCommit,
     serverNow,
   });
-  return stampAndCommitSync({ deps, city, ourSlot, input, plan, serverNow });
+  return stampAndCommitSync({ deps, city, ourSlot: ctxFields.ourSlot, input, plan, serverNow });
 }
 
 /**

@@ -678,11 +678,21 @@ describe('D5 / D9 / E1 / E2 / E6 / E12 / C3 / F4 界面与交互', () => {
     recomputeUtilities(st, BALANCE_CONFIG_V1);
     session.notifyStateMutated(undefined, nowMs);
 
-    const enqueued: { moneyDelta?: number; taxReportedByClass?: unknown; changes?: unknown }[] = [];
+    const enqueued: {
+      moneyDelta?: number;
+      taxReportedByClass?: unknown;
+      expenseReported?: number;
+      changes?: unknown;
+    }[] = [];
     let logicalMoney = 1_000_000;
     const syncSink = {
       enqueueLocalChanges: vi.fn(
-        (input: { moneyDelta?: number; taxReportedByClass?: unknown; changes?: unknown }) => {
+        (input: {
+          moneyDelta?: number;
+          taxReportedByClass?: unknown;
+          expenseReported?: number;
+          changes?: unknown;
+        }) => {
           enqueued.push(input);
           if (input.moneyDelta) logicalMoney += input.moneyDelta;
         },
@@ -705,16 +715,18 @@ describe('D5 / D9 / E1 / E2 / E6 / E12 / C3 / F4 界面与交互', () => {
       now: () => nowMs,
     });
 
-    // 1. 跨过 2 个游戏小时（第 1 小时完成就业匹配，第 2 小时产出本城市场税收），入队 SyncSink 且外部状态同步不抹零
+    // 1. 跨过 2 个游戏小时（第 1 小时完成就业匹配与维护扣费，第 2 小时产出本城市场税收与维护扣费），入队 SyncSink 且外部状态同步不抹零
     nowMs = BASE_TIME + 60_000;
     screen.tickFrame(16);
     nowMs = BASE_TIME + 120_000;
     screen.tickFrame(16);
     const taxedEntry = enqueued.find((item) => (item.moneyDelta ?? 0) > 0);
+    const maintEntry = enqueued.find((item) => (item.expenseReported ?? 0) > 0);
     expect(taxedEntry).toBeDefined();
     expect(taxedEntry?.taxReportedByClass).toBeDefined();
+    expect(maintEntry).toBeDefined();
+    expect(maintEntry?.moneyDelta).toBe(-(maintEntry?.expenseReported ?? 0));
     expect(logicalMoney).toBe(session.getState().money);
-    expect(logicalMoney).toBeGreaterThan(1_000_000);
 
     // 模拟 SyncController 推回最新 logicalMoney：绝不将整点税收覆盖清零
     screen.updateHud({

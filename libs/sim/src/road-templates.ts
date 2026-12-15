@@ -21,7 +21,13 @@ import {
   ROAD_DIR8_DX,
   ROAD_DIR8_DY,
 } from './road-graph';
-import { getRoadSegmentTiles, ROAD_GRADE_CODE, SIM_MAP_SIZE, SIM_TILE_COUNT } from './sim-state';
+import {
+  getRoadSegmentTiles,
+  isTileReservedByPendingUpgrade,
+  ROAD_GRADE_CODE,
+  SIM_MAP_SIZE,
+  SIM_TILE_COUNT,
+} from './sim-state';
 import type { CitySimState } from './sim-state';
 import {
   getTileCorners,
@@ -516,7 +522,9 @@ function checkFlatFootprintAndBuildings(
     for (let dx = 0; dx < rect.width; dx++) {
       const x = rect.anchorX + dx;
       expectedHeight = checkFlatTileMatchesHeight(terrain, x, y, expectedHeight);
-      if (expectedHeight < 0) return { valid: false, expropriatedBuildingIds: [] };
+      if (expectedHeight < 0 || isTileReservedByPendingUpgrade(state, x, y)) {
+        return { valid: false, expropriatedBuildingIds: [] };
+      }
       const bId = state.buildingGrid[tileIndexOf(x, y, terrain.size)] ?? 0;
       if (bId > 0) buildingIds.add(bId);
     }

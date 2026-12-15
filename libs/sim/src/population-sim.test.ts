@@ -117,6 +117,13 @@ function makeFacility(
 describe('population-sim', () => {
   it('搬进搬出按满意度分流，人才中心提高新居民学历，很差满意度优先扣未分配再扣在岗', () => {
     const state = createCitySimState({ level: 7 });
+    addRoadSegment(state, {
+      id: 1000,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(48, 49, 10),
+    });
+    rebuildRoadGridAndGraph(state);
     upsertBuilding(state, makeHouse(1, 10, 10, [0, 0, 0, 0]));
     upsertBuilding(state, makeHouse(2, 16, 10, [50, 0, 0, 0]));
     upsertBuilding(state, { ...makeHouse(3, 22, 10, [0, 0, 0, 0]), status: 'constructing' });
@@ -158,6 +165,19 @@ describe('population-sim', () => {
 
   it('三段升学严格顺序推进并受全城上限（含图书馆 +5% 与加速）约束，升学拆分合并就业分配行', () => {
     const state = createCitySimState({ level: 6 });
+    addRoadSegment(state, {
+      id: 1000,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(10, 14, 24),
+    });
+    addRoadSegment(state, {
+      id: 1001,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(24, 24, 10),
+    });
+    rebuildRoadGridAndGraph(state);
     upsertBuilding(state, makeHouse(1, 10, 10, [100, 100, 100, 0]));
     upsertBuilding(state, makeHouse(2, 16, 10, [100, 100, 100, 0]));
     // 全员在岗于同一雇主，验证升学后拆组并合并
@@ -205,6 +225,19 @@ describe('population-sim', () => {
 
     // 测中学全城上限：无图书馆 70% 上限 vs 有图书馆 75% 上限
     const capState = createCitySimState({ level: 6 });
+    addRoadSegment(capState, {
+      id: 1000,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(10, 14, 16),
+    });
+    addRoadSegment(capState, {
+      id: 1001,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(18, 19, 8),
+    });
+    rebuildRoadGridAndGraph(capState);
     upsertBuilding(capState, makeHouse(1, 10, 10, [0, 300, 700, 0])); // 已达 70% 中学上限
     upsertFacility(capState, makeFacility(10, 'public_service', 'elementarySchool', 12, 12));
     upsertFacility(capState, makeFacility(11, 'public_service', 'middleSchool', 12, 15));
@@ -212,6 +245,21 @@ describe('population-sim', () => {
 
     upsertFacility(capState, makeFacility(12, 'reward_building', 'library', 20, 20));
     expect(stepEducationAdvance(capState).toMiddle).toBeGreaterThan(0);
+
+    // 未连路的学校与大学不得触发升学
+    const disconnectedState = createCitySimState({ level: 6 });
+    upsertBuilding(disconnectedState, makeHouse(1, 10, 10, [100, 100, 100, 0]));
+    upsertFacility(
+      disconnectedState,
+      makeFacility(10, 'public_service', 'elementarySchool', 12, 12),
+    );
+    upsertFacility(disconnectedState, makeFacility(11, 'public_service', 'middleSchool', 12, 15));
+    upsertFacility(disconnectedState, makeFacility(12, 'reward_building', 'university', 25, 25));
+    expect(stepEducationAdvance(disconnectedState)).toEqual({
+      toElementary: 0,
+      toMiddle: 0,
+      toUniversity: 0,
+    });
   });
 
   it('找工作支持 1.5 倍已有雇主优先、每宅 8 雇主上限、降档匹配与职业技术学院放宽 3★ 工业岗', () => {

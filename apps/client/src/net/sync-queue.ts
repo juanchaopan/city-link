@@ -1,5 +1,6 @@
 import {
   type BaselineRebuild,
+  type BudgetByService,
   type CitySyncResult,
   type ImmediateOp,
   MAX_SYNC_REQUEST_BYTES,
@@ -74,6 +75,7 @@ export interface SyncBatchDraft {
   creditsApplied: number;
   changes: SyncChanges;
   summaryReport: SyncSummaryReport;
+  budgetByService?: BudgetByService;
   saveHeader?: SaveHeader;
   baselineRebuild?: BaselineRebuild;
   immediateOps?: ImmediateOp[];
@@ -95,6 +97,7 @@ export interface QueuedSyncBatch {
   readonly creditsApplied: number;
   readonly changes: SyncChanges;
   readonly summaryReport: SyncSummaryReport;
+  readonly budgetByService?: BudgetByService;
   readonly saveHeader?: SaveHeader;
   readonly baselineRebuild?: BaselineRebuild;
   readonly immediateOps?: ImmediateOp[];
@@ -137,6 +140,8 @@ export interface SyncQueue {
   attachTaxToHeadBatch(tax: {
     readonly moneyDelta: number;
     readonly taxReportedByClass: TaxByClass;
+    readonly expenseReported?: number;
+    readonly budgetByService?: BudgetByService;
   }): boolean;
   flush(): Promise<void>;
   resetBackoffAndFlush(): Promise<void>;
@@ -269,6 +274,7 @@ function buildTailBatch(
     creditsApplied: draft.creditsApplied,
     changes: effectiveChanges,
     summaryReport: draft.summaryReport,
+    ...(draft.budgetByService ? { budgetByService: { ...draft.budgetByService } } : {}),
     ...(draft.saveHeader ? { saveHeader: draft.saveHeader } : {}),
     ...(baselineRebuild ? { baselineRebuild } : {}),
     ...(draft.immediateOps ? { immediateOps: draft.immediateOps } : {}),
@@ -733,6 +739,7 @@ function buildSyncInput(
       : Math.max(batch.creditsApplied, ctx.creditsApplied),
     changes: batch.changes,
     summaryReport: batch.summaryReport,
+    ...(batch.budgetByService ? { budgetByService: batch.budgetByService } : {}),
     ...(batch.saveHeader ? { saveHeader: batch.saveHeader } : {}),
     ...(batch.baselineRebuild ? { baselineRebuild: batch.baselineRebuild } : {}),
     ...(batch.immediateOps ? { immediateOps: batch.immediateOps } : {}),
@@ -840,27 +847,73 @@ function isBatchSafeForTaxAttach(rt: SyncQueueRuntime, batch: QueuedSyncBatch): 
   );
 }
 
+function findLastSafeTaxBatchIndex(rt: SyncQueueRuntime): number {
+  for (let i = rt.queue.length - 1; i >= 0; i -= 1) {
+    const batch = rt.queue[i];
+    if (batch && isBatchSafeForTaxAttach(rt, batch)) return i;
+  }
+  return -1;
+}
+
+function hasTrailingBudgetAfter(queue: readonly QueuedSyncBatch[], tailIdx: number): boolean {
+  for (let j = tailIdx + 1; j < queue.length; j += 1) {
+    if (queue[j]?.budgetByService) return true;
+  }
+  return false;
+}
+
+function applyBudgetToQueueTail(
+  rt: SyncQueueRuntime,
+  nextQueue: QueuedSyncBatch[],
+  tailIdx: number,
+  budget: BudgetByService,
+): void {
+  for (let i = 0; i < tailIdx; i += 1) {
+    const b = nextQueue[i];
+    if (b?.budgetByService && isBatchSafeForTaxAttach(rt, b)) {
+      nextQueue[i] = { ...b, budgetByService: { ...budget } };
+    }
+  }
+  const tail = nextQueue[tailIdx];
+  if (tail) {
+    nextQueue[tailIdx] = { ...tail, budgetByService: { ...budget } };
+  }
+}
+
 function attachTaxToHeadBatchInRuntime(
   rt: SyncQueueRuntime,
-  tax: { readonly moneyDelta: number; readonly taxReportedByClass: TaxByClass },
+  tax: {
+    readonly moneyDelta: number;
+    readonly taxReportedByClass: TaxByClass;
+    readonly expenseReported?: number;
+    readonly budgetByService?: BudgetByService;
+  },
 ): boolean {
   if (rt.disposed || rt.queue.length === 0) return false;
-  const idx = rt.queue.findIndex((batch) => isBatchSafeForTaxAttach(rt, batch));
-  if (idx < 0) return false;
-  const target = rt.queue[idx];
-  if (!target) return false;
-  const updated: QueuedSyncBatch = {
-    ...target,
-    moneyDelta: target.moneyDelta + tax.moneyDelta,
+  const headIdx = rt.queue.findIndex((batch) => isBatchSafeForTaxAttach(rt, batch));
+  const tailIdx = findLastSafeTaxBatchIndex(rt);
+  if (headIdx < 0 || tailIdx < 0) return false;
+  if (tax.budgetByService && hasTrailingBudgetAfter(rt.queue, tailIdx)) return false;
+
+  const headTarget = rt.queue[headIdx];
+  if (!headTarget) return false;
+  const nextQueue = rt.queue.slice();
+  nextQueue[headIdx] = {
+    ...headTarget,
+    moneyDelta: headTarget.moneyDelta + tax.moneyDelta,
+    expenseReported: headTarget.expenseReported + (tax.expenseReported ?? 0),
     taxReportedByClass: {
-      residential: target.taxReportedByClass.residential + tax.taxReportedByClass.residential,
-      commercial: target.taxReportedByClass.commercial + tax.taxReportedByClass.commercial,
-      industrial: target.taxReportedByClass.industrial + tax.taxReportedByClass.industrial,
-      agricultural: target.taxReportedByClass.agricultural + tax.taxReportedByClass.agricultural,
+      residential: headTarget.taxReportedByClass.residential + tax.taxReportedByClass.residential,
+      commercial: headTarget.taxReportedByClass.commercial + tax.taxReportedByClass.commercial,
+      industrial: headTarget.taxReportedByClass.industrial + tax.taxReportedByClass.industrial,
+      agricultural:
+        headTarget.taxReportedByClass.agricultural + tax.taxReportedByClass.agricultural,
     },
   };
-  rt.queue = rt.queue.slice();
-  rt.queue[idx] = updated;
+  if (tax.budgetByService) {
+    applyBudgetToQueueTail(rt, nextQueue, tailIdx, tax.budgetByService);
+  }
+  rt.queue = nextQueue;
   persistQueue(rt.options.storage, rt.storageKey, rt.queue);
   return true;
 }
@@ -933,15 +986,18 @@ function enqueueDraftToRuntime(
   const coalesced = coalesceCancelDraftWithQueue({
     queue: rt.queue,
     inFlightBatchId: rt.inFlightBatchId,
+    attemptedBatchIds: rt.attemptedBatchIds,
     draft,
     clearForestPerTile: options.clearForestPerTile,
     estimateChangesBuildCost: options.estimateChangesBuildCost,
   });
   if (coalesced.coalesced) {
     rt.queue = coalesced.nextQueue;
-    persistQueue(options.storage, rt.storageKey, rt.queue);
-    emitQueueState(rt);
-    if (!coalesced.remainingDraft) return [];
+    if (!coalesced.remainingDraft) {
+      persistQueue(options.storage, rt.storageKey, rt.queue);
+      emitQueueState(rt);
+      return [];
+    }
   }
   const effectiveDraft = coalesced.remainingDraft ?? draft;
   const parts = splitSyncBatch({

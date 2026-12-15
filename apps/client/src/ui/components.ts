@@ -1,5 +1,5 @@
 import { ButtonContainer } from '@pixi/ui';
-import { Container, Graphics } from 'pixi.js';
+import { Container, Graphics, Rectangle } from 'pixi.js';
 import type { UiLayoutMetrics } from './screens/types';
 import { createText } from './text';
 import { tokens } from './tokens';
@@ -546,4 +546,31 @@ export function formatCountdownMmSs(totalSeconds: number): string {
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+/** 创建建造模式与数据视图共用的左上角圆角方框 `<` 返回按钮（44×44 点击区）。 */
+export function createTopBarBackButton(label: string, onBack: () => void): ButtonContainer {
+  const dim = size.backButton;
+  const visual = new Container();
+  visual.addChild(
+    new Graphics()
+      .roundRect(0, 0, dim, dim, radius.m)
+      .fill(color.navySurface)
+      .stroke({ color: color.gold, width: 2 }),
+  );
+  const glyph = createText('<', { fill: color.goldLight, fontSize: 20, fontWeight: 'bold' }, false);
+  glyph.anchor.set(0.5, 0.5);
+  glyph.position.set(dim / 2 - 1, dim / 2);
+  visual.addChild(glyph);
+
+  const btn = new ButtonContainer(visual);
+  btn.label = label;
+  btn.hitArea = new Rectangle(0, 0, dim, dim);
+  btn.on('pointerdown', (event) => {
+    event.stopPropagation();
+  });
+  btn.onPress.connect(() => {
+    onBack();
+  });
+  return btn;
 }

@@ -68,6 +68,11 @@ const MAX_PAID_FOREST_CREDIT = MAP_TILE_COUNT;
 const MAX_ZONE_UNDO_WINDOWS = 256;
 const MAX_TOTAL_ZONE_UNDO_RUNS = MAP_TILE_COUNT;
 const MAX_ZONE_UNDO_RUN_COUNT = 65_535;
+const MAX_FACILITY_UPGRADE_ROLLBACKS = 1_024;
+const MAX_ROLLBACK_CLEARED_FOREST_TILES = 64;
+const MAX_FACILITY_FOOTPRINT_DIM = 64;
+const MAX_SUBTYPE_LENGTH = 64;
+const MAP_GRID_SIZE = 256;
 const MAX_U32 = 0xffff_ffff;
 
 const SECTION_ZONES = 1;
@@ -82,6 +87,7 @@ const SECTION_SALE_CAPS = 9;
 const SECTION_CLEARED_FOREST = 10;
 const SECTION_PAID_FOREST_CREDIT = 11;
 const SECTION_ZONE_UNDO_WINDOWS = 12;
+const SECTION_FACILITY_UPGRADE_ROLLBACK = 13;
 
 /** 单段划区前后精确原格快照游程（用于 10 秒撤销精确核验）。 */
 export interface VerifiedZoneUndoRun {
@@ -100,6 +106,19 @@ export interface VerifiedZoneUndoWindow {
   paid: number;
   forestTilesPaid: number;
   runs: VerifiedZoneUndoRun[];
+}
+
+/** 服务端持久化在 CTVF 可选段 13 的单条设施换等级/换种类回滚记录。 */
+export interface VerifiedFacilityUpgradeRollback {
+  constructionId: number;
+  facilityId: number;
+  fromSubtype: string;
+  fromLevel: number;
+  fromAnchorX: number;
+  fromAnchorY: number;
+  fromWidth: number;
+  fromDepth: number;
+  clearedForestTiles: number[];
 }
 
 /** 本城在边界接口对中所处的一侧。 */
@@ -161,6 +180,8 @@ export interface VerifiedCityState {
   paidForestCredit: number;
   /** 活跃划区 10 秒撤销窗口与精确原格快照（旧 CTVF 缺省为空数组）。 */
   zoneUndoWindows: VerifiedZoneUndoWindow[];
+  /** 活跃设施换等级/换种类工单的原规格与本批新清森林格回滚记录（旧 CTVF 缺省为空数组）。 */
+  facilityUpgradeRollbacks: VerifiedFacilityUpgradeRollback[];
 }
 
 /** 创建零人口零对象的空城已核状态（用于首次同步或重建基线起点）。 */
@@ -200,6 +221,7 @@ export function createEmptyVerifiedState(configVersion = CONFIG_VERSION): Verifi
     clearedForestRuns: [],
     paidForestCredit: 0,
     zoneUndoWindows: [],
+    facilityUpgradeRollbacks: [],
   };
 }
 
@@ -458,6 +480,158 @@ function decodeZoneUndoWindowsSection(bytes: Uint8Array): VerifiedZoneUndoWindow
   return windows;
 }
 
+function assertRollbackIntRange(value: number, min: number, max: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${label} out of range [${String(min)}, ${String(max)}]: ${String(value)}`);
+  }
+}
+
+function assertValidFacilityUpgradeRollback(item: VerifiedFacilityUpgradeRollback): void {
+  assertRollbackIntRange(item.constructionId, 1, MAX_U32, 'facilityUpgradeRollback.constructionId');
+  assertRollbackIntRange(item.facilityId, 1, MAX_U32, 'facilityUpgradeRollback.facilityId');
+  if (item.fromSubtype.length < 1 || item.fromSubtype.length > MAX_SUBTYPE_LENGTH) {
+    throw new Error(`Invalid facilityUpgradeRollback.fromSubtype length`);
+  }
+  assertRollbackIntRange(item.fromLevel, 1, 10, 'facilityUpgradeRollback.fromLevel');
+  assertRollbackIntRange(
+    item.fromWidth,
+    1,
+    MAX_FACILITY_FOOTPRINT_DIM,
+    'facilityUpgradeRollback.fromWidth',
+  );
+  assertRollbackIntRange(
+    item.fromDepth,
+    1,
+    MAX_FACILITY_FOOTPRINT_DIM,
+    'facilityUpgradeRollback.fromDepth',
+  );
+  assertRollbackIntRange(
+    item.fromAnchorX,
+    0,
+    MAP_GRID_SIZE - item.fromWidth,
+    'facilityUpgradeRollback.fromAnchorX',
+  );
+  assertRollbackIntRange(
+    item.fromAnchorY,
+    0,
+    MAP_GRID_SIZE - item.fromDepth,
+    'facilityUpgradeRollback.fromAnchorY',
+  );
+  assertBoundedCount(
+    item.clearedForestTiles.length,
+    MAX_ROLLBACK_CLEARED_FOREST_TILES,
+    'facilityUpgradeRollback.clearedForestTiles',
+  );
+  for (const tile of item.clearedForestTiles) {
+    assertRollbackIntRange(
+      tile,
+      0,
+      MAP_TILE_COUNT - 1,
+      'facilityUpgradeRollback.clearedForestTile',
+    );
+  }
+}
+
+function writeSingleFacilityUpgradeRollback(
+  writer: ByteWriter,
+  item: VerifiedFacilityUpgradeRollback,
+): void {
+  assertValidFacilityUpgradeRollback(item);
+  writer.writeU32(item.constructionId >>> 0);
+  writer.writeU32(item.facilityId >>> 0);
+  writer.writeString(item.fromSubtype);
+  writer.writeU8(item.fromLevel);
+  writer.writeU8(item.fromAnchorX);
+  writer.writeU8(item.fromAnchorY);
+  writer.writeU8(item.fromWidth);
+  writer.writeU8(item.fromDepth);
+  writer.writeU8(item.clearedForestTiles.length);
+  for (const tile of item.clearedForestTiles) {
+    writer.writeU16(tile);
+  }
+}
+
+function encodeFacilityUpgradeRollbacksSection(
+  items: readonly VerifiedFacilityUpgradeRollback[],
+): Uint8Array {
+  assertBoundedCount(items.length, MAX_FACILITY_UPGRADE_ROLLBACKS, 'facilityUpgradeRollbacks');
+  const writer = new ByteWriter(4 + items.length * 40);
+  writer.writeU16(items.length);
+  const seenIds = new Set<number>();
+  for (const item of items) {
+    if (seenIds.has(item.constructionId)) {
+      throw new Error(
+        `Duplicate facilityUpgradeRollback constructionId: ${String(item.constructionId)}`,
+      );
+    }
+    seenIds.add(item.constructionId);
+    writeSingleFacilityUpgradeRollback(writer, item);
+  }
+  return writer.toUint8Array();
+}
+
+function readSingleFacilityUpgradeRollback(reader: ByteReader): VerifiedFacilityUpgradeRollback {
+  const constructionId = reader.readU32();
+  const facilityId = reader.readU32();
+  const fromSubtype = reader.readString();
+  const fromLevel = reader.readU8();
+  const fromAnchorX = reader.readU8();
+  const fromAnchorY = reader.readU8();
+  const fromWidth = reader.readU8();
+  const fromDepth = reader.readU8();
+  const tileCount = assertBoundedCount(
+    reader.readU8(),
+    MAX_ROLLBACK_CLEARED_FOREST_TILES,
+    'facilityUpgradeRollback.clearedForestTiles',
+  );
+  const clearedForestTiles: number[] = [];
+  for (let t = 0; t < tileCount; t++) {
+    clearedForestTiles.push(reader.readU16());
+  }
+  const item: VerifiedFacilityUpgradeRollback = {
+    constructionId,
+    facilityId,
+    fromSubtype,
+    fromLevel,
+    fromAnchorX,
+    fromAnchorY,
+    fromWidth,
+    fromDepth,
+    clearedForestTiles,
+  };
+  assertValidFacilityUpgradeRollback(item);
+  return item;
+}
+
+function decodeFacilityUpgradeRollbacksSection(
+  bytes: Uint8Array,
+): VerifiedFacilityUpgradeRollback[] {
+  const reader = new ByteReader(bytes);
+  const count = assertBoundedCount(
+    reader.readU16(),
+    MAX_FACILITY_UPGRADE_ROLLBACKS,
+    'facilityUpgradeRollbacks',
+  );
+  const items: VerifiedFacilityUpgradeRollback[] = [];
+  const seenIds = new Set<number>();
+  for (let i = 0; i < count; i++) {
+    const item = readSingleFacilityUpgradeRollback(reader);
+    if (seenIds.has(item.constructionId)) {
+      throw new Error(
+        `Duplicate facilityUpgradeRollback constructionId: ${String(item.constructionId)}`,
+      );
+    }
+    seenIds.add(item.constructionId);
+    items.push(item);
+  }
+  if (reader.remaining() !== 0) {
+    throw new Error(
+      `Trailing bytes in facilityUpgradeRollbacks section: ${String(reader.remaining())} unread`,
+    );
+  }
+  return items;
+}
+
 function validateVerifiedHeader(verifiedVersion: number, configVersion: number): void {
   if (verifiedVersion !== VERIFIED_DATA_VERSION) {
     throw new Error(`Unsupported verifiedVersion: ${String(verifiedVersion)}`);
@@ -498,6 +672,13 @@ function buildVerifiedPayload(state: VerifiedCityState): Uint8Array {
       writer,
       SECTION_ZONE_UNDO_WINDOWS,
       encodeZoneUndoWindowsSection(state.zoneUndoWindows),
+    );
+  }
+  if (state.facilityUpgradeRollbacks.length > 0) {
+    writeSection(
+      writer,
+      SECTION_FACILITY_UPGRADE_ROLLBACK,
+      encodeFacilityUpgradeRollbacksSection(state.facilityUpgradeRollbacks),
     );
   }
   return writer.toUint8Array();
@@ -567,6 +748,7 @@ export function decodeVerifiedState(bytes: Uint8Array): VerifiedCityState {
   const clearedForestBytes = sections.get(SECTION_CLEARED_FOREST);
   const paidForestCreditBytes = sections.get(SECTION_PAID_FOREST_CREDIT);
   const zoneUndoWindowsBytes = sections.get(SECTION_ZONE_UNDO_WINDOWS);
+  const upgradeRollbacksBytes = sections.get(SECTION_FACILITY_UPGRADE_ROLLBACK);
   return {
     verifiedVersion,
     configVersion,
@@ -585,5 +767,8 @@ export function decodeVerifiedState(bytes: Uint8Array): VerifiedCityState {
       ? decodePaidForestCreditSection(paidForestCreditBytes)
       : 0,
     zoneUndoWindows: zoneUndoWindowsBytes ? decodeZoneUndoWindowsSection(zoneUndoWindowsBytes) : [],
+    facilityUpgradeRollbacks: upgradeRollbacksBytes
+      ? decodeFacilityUpgradeRollbacksSection(upgradeRollbacksBytes)
+      : [],
   };
 }

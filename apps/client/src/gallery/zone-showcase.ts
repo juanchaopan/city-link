@@ -41,7 +41,7 @@ export const ZONE_GALLERY_SCREENS: readonly ZoneGalleryScreenId[] = [
 
 const F4B_PEAK_BLINK_TIME_MS = 600;
 
-function createZoneShowcaseTerrain(withLocalSlope = false): TerrainData {
+export function createZoneShowcaseTerrain(withLocalSlope = false): TerrainData {
   const golden = createGoldenTestTerrain();
   const heights = new Uint8Array(golden.heights);
   const surface = new Uint8Array(golden.surface);
@@ -85,7 +85,7 @@ function createZoneShowcaseTerrain(withLocalSlope = false): TerrainData {
   };
 }
 
-interface BuildingSeedSpec {
+export interface BuildingSeedSpec {
   readonly id: number;
   readonly type: BuildingType;
   readonly category: string;
@@ -103,7 +103,7 @@ interface BuildingSeedSpec {
   readonly jobsByStars?: [number, number, number, number];
 }
 
-function addRoadLine(
+export function addRoadLine(
   state: CitySimState,
   line: { readonly x0: number; readonly y0: number; readonly x1: number; readonly y1: number },
   grade: 'two_lane' | 'four_lane' = 'two_lane',
@@ -120,7 +120,7 @@ function addRoadLine(
   addRoadSegment(state, { grade, elevated: false, tiles, status: 'active' });
 }
 
-function seedBuilding(state: CitySimState, spec: BuildingSeedSpec): void {
+export function seedBuilding(state: CitySimState, spec: BuildingSeedSpec): void {
   const b: SyncBuilding = {
     id: spec.id,
     type: spec.type,

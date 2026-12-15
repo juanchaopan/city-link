@@ -150,6 +150,19 @@ export const adGrantPurposeSchema = z.enum([
 ]);
 export type AdGrantPurpose = z.infer<typeof adGrantPurposeSchema>;
 
+/** 低 / 正常 / 高三档政策（税率与公共服务预算通用）。 */
+export const policyTierSchema = z.enum(['low', 'normal', 'high']);
+export type PolicyTier = z.infer<typeof policyTierSchema>;
+
+/** 警察、消防、医院、学校四类公共服务独立预算档位。 */
+export const budgetByServiceSchema = z.object({
+  police: policyTierSchema,
+  fire: policyTierSchema,
+  hospital: policyTierSchema,
+  school: policyTierSchema,
+});
+export type BudgetByService = z.infer<typeof budgetByServiceSchema>;
+
 /** 住宅、商业、工业、农业四类税收（单位：整数分）。 */
 export const taxByClassSchema = z.object({
   residential: nonNegIntSchema,
@@ -429,6 +442,7 @@ export const citySyncRequestSchema = requestEnvelopeSchema
     creditsApplied: nonNegIntSchema,
     changes: syncChangesSchema,
     summaryReport: syncSummaryReportSchema,
+    budgetByService: budgetByServiceSchema.optional(),
     saveHeader: saveHeaderSchema.optional(),
     baselineRebuild: baselineRebuildSchema.optional(),
     immediateOps: z.array(immediateOpSchema).max(MAX_IMMEDIATE_OPS_PER_BATCH).optional(),

@@ -1,7 +1,11 @@
 import type { DensityTier } from '@city-link/protocol';
 import type {
   ClearForestPreview,
+  FacilityBrushPreview,
+  FacilityTerrainErrorCode,
   InterchangeTemplateKind,
+  PlaceFacilityErrorCode,
+  PlaceFacilityPreview,
   RoadPlanErrorCode,
   RoadPlanPreview,
   ZoneBrushPreview,
@@ -10,12 +14,16 @@ import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import {
   type ActiveBuildTool,
+  type BuildCategoryId,
+  isFacilityBrushTool,
+  isFacilityPlaceTool,
   isZoneBuildTool,
+  resolveFacilityPlaceToolSpec,
   toolToBrushZoneType,
 } from '../../game/build-catalog';
 import type { ActiveUndoInfo, ReadonlyBuildStateSnapshot } from '../../game/build-controller';
-import { createOfflineBadge, resolveTopBarY } from '../components';
-import { formatCardMoney, formatCountdown, MINUS_SIGN } from '../format';
+import { createOfflineBadge, createTopBarBackButton, resolveTopBarY } from '../components';
+import { formatCardMoney, formatCountdown, formatPopulation, MINUS_SIGN } from '../format';
 import type { Point2D } from '../overlay';
 import { createText } from '../text';
 import { tokens } from '../tokens';
@@ -27,6 +35,7 @@ import {
 } from './build-zone-widgets';
 import { computeCityDockTopY } from './city-dock';
 import { createMoneyPill, type MoneyPillHandle } from './city-hud';
+import { createDataViewLegendCapsule } from './service-views';
 import type { UiLayoutMetrics } from './types';
 
 const { color, fontSize, radius, size, space } = tokens;
@@ -220,6 +229,113 @@ function formatRoadPlanBubble(p: RoadPlanPreview): PriceBubbleModel {
   };
 }
 
+const FACILITY_PLACE_ERROR_LABELS: Readonly<Record<PlaceFacilityErrorCode, string>> = {
+  UNKNOWN_FACILITY: '未知设施类型',
+  LEVEL_LOCKED: '城市等级不足',
+  CLIMATE_LOCKED: '本气候不可建造该建筑',
+  REWARD_ALREADY_BUILT: '城里已有该奖励建筑',
+  TERRAIN_INVALID: '此处地形不满足建造条件',
+  BLOCKED_BY_ROAD_OR_RAIL: '此处有道路或铁路阻挡',
+  BLOCKED_BY_FACILITY: '此处已有其他设施',
+  CENTRAL_PARK_NEEDS_EMPTY_LAND: '中央公园须建在纯空地上',
+  SAME_PLANT_AND_LEVEL: '该处已是同种类同级别厂',
+  PLANT_BUSY: '旧厂正在施工或拆除中',
+};
+
+const FACILITY_TERRAIN_ERROR_LABELS: Readonly<Record<FacilityTerrainErrorCode, string>> = {
+  OUT_OF_BOUNDS: '超出城市边界',
+  ON_WATER: '不可建在水面上',
+  NOT_FLAT: '占地须为平地',
+  HEIGHT_MISMATCH: '占地须为同高平地',
+  NEEDS_WATER_ADJACENT: '须紧邻河、湖或海',
+  NEEDS_HILL_OR_SEA: '风电场须位于丘陵或海边',
+  NEEDS_RIVER_OR_LAKE: '须紧邻河或湖',
+  NEEDS_RIVER_LAKE_OR_MOUNTAIN: '须紧邻河、湖或山',
+  NEEDS_MOUNTAIN_TILES: '须包含至少 6 格山地',
+  NEEDS_LAKE: '须紧邻湖泊',
+  NEEDS_SEA_OR_LARGE_LAKE: '须紧邻海或大湖',
+};
+
+function resolveFacilityPlaceError(p: PlaceFacilityPreview): string | null {
+  if (p.valid) return null;
+  if (p.terrainErrorCode) return FACILITY_TERRAIN_ERROR_LABELS[p.terrainErrorCode];
+  return p.errorCode ? FACILITY_PLACE_ERROR_LABELS[p.errorCode] : '此处不可放置';
+}
+
+function resolveFacilityPlacePrimary(p: PlaceFacilityPreview): string {
+  const maint = p.spec?.dailyMaintenance ?? 0;
+  const maintPart = maint > 0 ? ` · 每天 ${MINUS_SIGN}${formatCardMoney(maint)}` : '';
+  if (p.isDowngradeNoRefund) return `不退款${maintPart}`;
+  if (p.mode === 'upgrade_level') return `升级差价 ${formatCardMoney(p.totalCost)}${maintPart}`;
+  return `${formatCardMoney(p.totalCost)}${maintPart}`;
+}
+
+function formatFacilityPlaceBubble(p: PlaceFacilityPreview): PriceBubbleModel {
+  const details: string[] = [];
+  if (p.forestCost > 0) details.push(`含清森林 ${formatCardMoney(p.forestCost)}`);
+  if (p.valid && !p.connectedToRoad) details.push('未连路（建成后需接路生效）');
+  return {
+    primaryLine: resolveFacilityPlacePrimary(p),
+    detailLine: details.length > 0 ? details.join(' · ') : null,
+    expropriatedCount: p.expropriatedBuildingCount,
+    expropriatedPopulation: p.expropriatedAffectedCount,
+    shortfallText: !p.canAfford && p.shortfall > 0 ? `差 ${formatCardMoney(p.shortfall)}` : null,
+    errorText: resolveFacilityPlaceError(p),
+    canConfirm: p.canConfirm,
+  };
+}
+
+function buildInvalidFacilityBrushBubble(p: FacilityBrushPreview): PriceBubbleModel {
+  return {
+    primaryLine: !p.unlocked
+      ? `Lv${String(p.requiredLevel)} 解锁`
+      : p.kind === 'park'
+        ? '未选中可建公园格'
+        : '未选中可建垃圾用地格',
+    detailLine: null,
+    expropriatedCount: 0,
+    expropriatedPopulation: 0,
+    shortfallText: null,
+    errorText: !p.unlocked ? '当前城市等级未解锁' : '请在平坦空地上拖动划区',
+    canConfirm: false,
+  };
+}
+
+function formatFacilityBrushBubble(p: FacilityBrushPreview): PriceBubbleModel {
+  if (!p.unlocked || !p.valid) return buildInvalidFacilityBrushBubble(p);
+  const dailyMaint = p.dailyMaintenance;
+  const maintPart = dailyMaint > 0 ? ` · 每天 ${MINUS_SIGN}${formatCardMoney(dailyMaint)}` : '';
+  const details: string[] = [];
+  if (p.kind === 'waste_site' && p.wasteCapacityDelta > 0) {
+    details.push(`容量 +${formatPopulation(p.wasteCapacityDelta)} 人`);
+  }
+  if (p.forestCost > 0) details.push(`含清森林 ${formatCardMoney(p.forestCost)}`);
+  return {
+    primaryLine: `${formatCardMoney(p.totalCost)}${maintPart}`,
+    detailLine: details.length > 0 ? details.join(' · ') : null,
+    expropriatedCount: p.expropriatedBuildingCount,
+    expropriatedPopulation: p.expropriatedAffectedCount,
+    shortfallText: !p.canAfford && p.shortfall > 0 ? `差 ${formatCardMoney(p.shortfall)}` : null,
+    errorText: null,
+    canConfirm: p.canConfirm,
+  };
+}
+
+function formatFacilityOrForestBubble(
+  snapshot: ReadonlyBuildStateSnapshot,
+): PriceBubbleModel | null {
+  if (snapshot.facilityPlacePreview && snapshot.facilityPlaceAnchor) {
+    return formatFacilityPlaceBubble(snapshot.facilityPlacePreview);
+  }
+  if (snapshot.facilityBrushPreview && snapshot.facilityBrushRect) {
+    return formatFacilityBrushBubble(snapshot.facilityBrushPreview);
+  }
+  if (snapshot.clearForestPreview && snapshot.clearForestRect) {
+    return formatClearForestBubble(snapshot.clearForestPreview);
+  }
+  return null;
+}
+
 /** 按当前建造预览生成价格气泡的结构化文案模型（供 UI 渲染与单测共用）。 */
 export function formatPriceBubbleModel(
   snapshot: ReadonlyBuildStateSnapshot,
@@ -230,10 +346,7 @@ export function formatPriceBubbleModel(
   if (snapshot.zonePreview && snapshot.zoneBrushRect) {
     return formatZoneBrushBubble(snapshot.zonePreview);
   }
-  if (snapshot.clearForestPreview && snapshot.clearForestRect) {
-    return formatClearForestBubble(snapshot.clearForestPreview);
-  }
-  return null;
+  return formatFacilityOrForestBubble(snapshot);
 }
 
 /** 计算建造/托盘模式下顶部资金格位置（与 B1 主界面第二行资金格同位）。 */
@@ -284,27 +397,19 @@ function mountBuildModeMoneyRow(params: {
 }
 
 function createBuildBackButton(onBack: () => void): ButtonContainer {
-  const dim = size.backButton;
-  const visual = new Container();
-  visual.addChild(
-    new Graphics()
-      .roundRect(0, 0, dim, dim, radius.m)
-      .fill(color.navySurface)
-      .stroke({ color: color.gold, width: 2 }),
-  );
-  const glyph = createText('<', { fill: color.goldLight, fontSize: 20, fontWeight: 'bold' }, false);
-  glyph.anchor.set(0.5, 0.5);
-  glyph.position.set(dim / 2 - 1, dim / 2);
-  visual.addChild(glyph);
+  return createTopBarBackButton('build-mode-back', onBack);
+}
 
-  const btn = new ButtonContainer(visual);
-  btn.label = 'build-mode-back';
-  btn.hitArea = new Rectangle(0, 0, dim, dim);
-  stopDown(btn);
-  btn.onPress.connect(() => {
-    onBack();
-  });
-  return btn;
+function resolveToolIconCategory(tool: ActiveBuildTool): BuildCategoryId {
+  if (isZoneBuildTool(tool)) return 'zones';
+  if (isFacilityBrushTool(tool) || tool === 'clear_forest') return 'parks';
+  if (isFacilityPlaceTool(tool)) {
+    const spec = resolveFacilityPlaceToolSpec(tool);
+    if (spec?.kind === 'public_service') return 'services';
+    if (spec?.kind === 'utility_plant') return 'utilities';
+    return 'rewards';
+  }
+  return 'roads';
 }
 
 function createToolNamePill(
@@ -328,8 +433,7 @@ function createToolNamePill(
   if (tool === 'demolish') {
     drawBulldozerGlyph(g, 24, pillH / 2);
   } else {
-    const cat = isZoneBuildTool(tool) ? 'zones' : tool === 'clear_forest' ? 'parks' : 'roads';
-    drawCatalogItemGlyph(g, tool, cat, 24, pillH / 2);
+    drawCatalogItemGlyph(g, tool, resolveToolIconCategory(tool), 24, pillH / 2);
   }
   visual.addChild(g);
 
@@ -735,6 +839,20 @@ function syncBuildHeader(
   }
 }
 
+function mountBuildAutoViewLegend(
+  layer: Container,
+  metrics: UiLayoutMetrics,
+  snapshot: ReadonlyBuildStateSnapshot,
+): void {
+  const { mode, serviceSubMode } = snapshot.activeDataView;
+  if (mode === 'none' || mode === 'population') return;
+  const legend = createDataViewLegendCapsule(mode, serviceSubMode);
+  if (!legend) return;
+  const legendH = mode === 'satisfaction' ? 42 : 34;
+  legend.position.set(space.m, metrics.height - metrics.bottom - legendH - space.m);
+  layer.addChild(legend);
+}
+
 /** 创建建造模式 UI（顶栏返回/工具名/资金/按需选项条与右侧需求条、价格气泡与底部 ✕/✓）。 */
 export function createBuildModeUi(
   metrics: UiLayoutMetrics,
@@ -759,6 +877,7 @@ export function createBuildModeUi(
       syncBuildHeader(st, headerLayer, metrics, callbacks, params);
       for (const child of previewLayer.removeChildren()) child.destroy({ children: true });
       st.currentBubble = null;
+      mountBuildAutoViewLegend(previewLayer, metrics, params.snapshot);
 
       const model = formatPriceBubbleModel(params.snapshot);
       if (!model) return;

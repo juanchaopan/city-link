@@ -74,6 +74,7 @@ export {
   adGrantPurposeSchema,
   baselineRebuildSchema,
   borderPortKindSchema,
+  budgetByServiceSchema,
   buildingTypeSchema,
   cityInboxSchema,
   citySyncRequestSchema,
@@ -95,6 +96,7 @@ export {
   MAX_SYNC_RESPONSE_BYTES,
   objectStatusSchema,
   offlineClaimSummarySchema,
+  policyTierSchema,
   regionResultSummarySchema,
   roadGradeSchema,
   saveHeaderSchema,
@@ -113,6 +115,7 @@ export {
   type AdGrantPurpose,
   type BaselineRebuild,
   type BorderPortKind,
+  type BudgetByService,
   type BuildingType,
   type CityInbox,
   type CitySyncRequest,
@@ -130,6 +133,7 @@ export {
   type ImmediateOpType,
   type ObjectStatus,
   type OfflineClaimSummary,
+  type PolicyTier,
   type RegionResultSummary,
   type RoadGrade,
   type SaveHeader,
@@ -148,8 +152,8 @@ export {
 } from './sync';
 
 /** 当前协议版本。服务端兼容当前和上一版，更旧的客户端要提示更新。 */
-export const PROTOCOL_VERSION = 6;
-export const MIN_PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 7;
+export const MIN_PROTOCOL_VERSION = 6;
 
 /** 当前生效的隐私保护指引版本，条款更新时递增。 */
 export const REQUIRED_PRIVACY_VERSION = 1;

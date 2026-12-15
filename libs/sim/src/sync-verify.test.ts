@@ -220,6 +220,8 @@ describe('verifySyncBatch', () => {
           }),
           makeFacility({
             id: 52,
+            anchorX: 40,
+            anchorY: 30,
             startedAt: serverNow + 30_000, // 伪造晚于 serverNow 的未来开工时刻
             finishAt: serverNow + 210_000,
           }),
@@ -229,7 +231,7 @@ describe('verifySyncBatch', () => {
 
     const res = verifySyncBatch({
       verifiedState: createEmptyVerifiedState(),
-      cityMeta: makeCityMeta(),
+      cityMeta: makeCityMeta({ level: 4 }),
       request: req,
       serverNow,
       newlyAppliedCredits: [],
@@ -274,7 +276,7 @@ describe('verifySyncBatch', () => {
 
     const resCheat = verifySyncBatch({
       verifiedState: createEmptyVerifiedState(),
-      cityMeta: makeCityMeta(),
+      cityMeta: makeCityMeta({ level: 4 }),
       request: reqCheat,
       serverNow,
       newlyAppliedCredits: [],
@@ -285,7 +287,7 @@ describe('verifySyncBatch', () => {
     // 有 1800 秒广告加速时允许合法完工
     const resSpeedup = verifySyncBatch({
       verifiedState: createEmptyVerifiedState(),
-      cityMeta: makeCityMeta(),
+      cityMeta: makeCityMeta({ level: 4 }),
       request: reqCheat,
       serverNow,
       newlyAppliedCredits: [],
@@ -297,7 +299,7 @@ describe('verifySyncBatch', () => {
     // 已完工对象在后续同步不会回退
     const resNext = verifySyncBatch({
       verifiedState: resSpeedup.nextVerifiedState,
-      cityMeta: makeCityMeta({ lastSyncAt: serverNow }),
+      cityMeta: makeCityMeta({ level: 4, lastSyncAt: serverNow }),
       request: makeSyncRequest({
         syncSeq: 1,
         changes: {
@@ -492,6 +494,8 @@ describe('verifySyncBatch', () => {
             id: 72,
             kind: 'public_service',
             subtype: 'policeStation', // 600_000 分
+            width: 2,
+            depth: 2,
             startedAt: serverNow,
             finishAt: serverNow + 30_000,
           }),
@@ -505,7 +509,7 @@ describe('verifySyncBatch', () => {
 
     const res = verifySyncBatch({
       verifiedState: state,
-      cityMeta: makeCityMeta(),
+      cityMeta: makeCityMeta({ level: 2 }),
       request: req,
       serverNow,
       newlyAppliedCredits: [],
@@ -836,7 +840,7 @@ describe('verifyBaselineRebuild', () => {
       expectedSaveHash: expectedHash,
       saveMoney: save.header.money,
       cityMeta: {
-        level: 1,
+        level: 4,
         budgetByService: { police: 'normal', fire: 'normal', hospital: 'normal', school: 'normal' },
       },
       unappliedCredits: [],
@@ -855,7 +859,7 @@ describe('verifyBaselineRebuild', () => {
       expectedSaveHash: expectedHash,
       saveMoney: save.header.money,
       cityMeta: {
-        level: 1,
+        level: 4,
         budgetByService: { police: 'normal', fire: 'normal', hospital: 'normal', school: 'normal' },
       },
       unappliedCredits: [
@@ -1057,6 +1061,10 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
             id: 90,
             kind: 'public_service',
             subtype: 'policeStation', // 600_000
+            anchorX: 50,
+            anchorY: 50,
+            width: 2,
+            depth: 2,
             startedAt: serverNow,
             finishAt: serverNow + 30_000,
           }),
@@ -1108,7 +1116,7 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
 
     const res = verifySyncBatch({
       verifiedState: state,
-      cityMeta: makeCityMeta(),
+      cityMeta: makeCityMeta({ level: 2 }),
       request: req,
       serverNow,
       newlyAppliedCredits: [],
@@ -1159,7 +1167,7 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
     });
     const res1 = verifySyncBatch({
       verifiedState: createEmptyVerifiedState(),
-      cityMeta: makeCityMeta(),
+      cityMeta: makeCityMeta({ level: 4 }),
       request: req1,
       serverNow: sync1Now,
       newlyAppliedCredits: [],
@@ -1198,7 +1206,7 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
     });
     const res2 = verifySyncBatch({
       verifiedState: res1.nextVerifiedState,
-      cityMeta: makeCityMeta({ lastSyncAt: sync1Now }),
+      cityMeta: makeCityMeta({ level: 4, lastSyncAt: sync1Now }),
       request: req2,
       serverNow: sync2Now,
       newlyAppliedCredits: [],
@@ -1317,7 +1325,7 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
     const serverNow = BASE_TIME + 30_000;
     const res = verifySyncBatch({
       verifiedState: state,
-      cityMeta: makeCityMeta({ level: 2 }), // 2 级允许 city_hall，不允许 unlockLevel=5 的 agri_tech_park
+      cityMeta: makeCityMeta({ level: 5 }), // 5 级允许 city_hall、hospital 与水厂 2 级，不允许 unlockLevel=6 的 university
       request: makeSyncRequest({
         changes: {
           ...emptyChanges(),
@@ -1329,11 +1337,13 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               subtype: 'fake_cheat',
               status: 'active',
             }),
-            // 未解锁奖励建筑 -> 拒绝
+            // 未解锁奖励建筑（unlockLevel=6）-> 拒绝
             makeFacility({
               id: 301,
               kind: 'reward_building',
-              subtype: 'agri_tech_park',
+              subtype: 'university',
+              width: 4,
+              depth: 4,
               status: 'active',
             }),
             // 同 ID 合法奖励建筑第一座与第二座重复 -> 仅保留第一座
@@ -1351,7 +1361,7 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               startedAt: BASE_TIME,
               finishAt: BASE_TIME + 300_000,
             }),
-            // 已有 active 水厂升级到 2 级并宣称立即 active -> 扣差价且降级为 upgrading
+            // 已有 active 水厂升级到 2 级（3x3）并宣称立即 active -> 扣差价且降级为 upgrading
             {
               id: 100,
               kind: 'utility_plant',
@@ -1359,8 +1369,8 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               level: 2,
               anchorX: 10,
               anchorY: 10,
-              width: 2,
-              depth: 2,
+              width: 3,
+              depth: 3,
               status: 'active',
               startedAt: serverNow,
               finishAt: serverNow,
@@ -1607,6 +1617,8 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               id: 301,
               kind: 'reward_building',
               subtype: 'civic_service_center',
+              width: 4,
+              depth: 4,
               status: 'upgrading',
               startedAt: serverNow,
               finishAt: serverNow,
@@ -1615,6 +1627,10 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               id: 302,
               kind: 'reward_building',
               subtype: 'agri_tech_park',
+              anchorX: 40,
+              anchorY: 30,
+              width: 3,
+              depth: 3,
               status: 'demolishing',
               startedAt: serverNow,
               finishAt: serverNow,
@@ -1626,8 +1642,8 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               level: 2,
               anchorX: 10,
               anchorY: 10,
-              width: 2,
-              depth: 2,
+              width: 3,
+              depth: 3,
               status: 'upgrading',
               startedAt: serverNow,
               finishAt: serverNow + waterL2DurMs,
@@ -1722,8 +1738,8 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               level: 2,
               anchorX: 10,
               anchorY: 10,
-              width: 2,
-              depth: 2,
+              width: 3,
+              depth: 3,
               status: 'active',
               startedAt: serverNow,
               finishAt: afterUpgradeNow,
@@ -1779,9 +1795,12 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
     const waterDelta = waterL2Cost - waterL1Cost;
     const waterL1DurMs = BALANCE_CONFIG_V1.time.constructionSec.utilityTier1 * 1_000;
     const waterL2DurMs = BALANCE_CONFIG_V1.time.constructionSec.utilityTier2 * 1_000;
+    const waterUpgradeDurMs =
+      Math.ceil((BALANCE_CONFIG_V1.time.constructionSec.utilityTier2 * waterDelta) / waterL2Cost) *
+      1_000;
     expect(waterL2DurMs).toBeGreaterThan(waterL1DurMs);
 
-    // 1. 发起 1→2 升级，但客户端故意按 1 级短工期报 finishAt -> 升级工单必须按 toLevel=2 工期夹紧
+    // 1. 发起 1→2 升级，但客户端故意按 1 级短工期报 finishAt -> 升级工单必须按比例工期夹紧
     const resStart = verifySyncBatch({
       verifiedState: state,
       cityMeta: makeCityMeta({ level: 10 }),
@@ -1798,8 +1817,8 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               level: 2,
               anchorX: 10,
               anchorY: 10,
-              width: 2,
-              depth: 2,
+              width: 3,
+              depth: 3,
               status: 'upgrading',
               startedAt: startNow,
               finishAt: startNow + waterL1DurMs,
@@ -1811,8 +1830,8 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               level: 2,
               anchorX: 20,
               anchorY: 20,
-              width: 2,
-              depth: 2,
+              width: 3,
+              depth: 3,
               status: 'upgrading',
               startedAt: startNow,
               finishAt: startNow + waterL2DurMs,
@@ -1849,7 +1868,7 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
     });
 
     const c710 = resStart.nextVerifiedState.constructions.find((c) => c.id === 710);
-    expect(c710?.finishAt).toBe(startNow + waterL2DurMs);
+    expect(c710?.finishAt).toBe(startNow + waterUpgradeDurMs);
     expect(resStart.audit.reasons).toContain('FINISH_AT_CLAMPED');
 
     // 2. 210 升级完工后工单 710 立即消费删除；211 发生变形（改为医院）后工单 711 立即清理
@@ -1869,8 +1888,8 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               level: 2,
               anchorX: 10,
               anchorY: 10,
-              width: 2,
-              depth: 2,
+              width: 3,
+              depth: 3,
               status: 'active',
               startedAt: startNow,
               finishAt: finishNow,
@@ -1949,8 +1968,8 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               level: 2,
               anchorX: 10,
               anchorY: 10,
-              width: 2,
-              depth: 2,
+              width: 3,
+              depth: 3,
               status: 'active',
               startedAt: cheatNow,
               finishAt: cheatNow,
@@ -2088,7 +2107,7 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
     const nextNow = startNow + 10_000;
     const resReinsert = verifySyncBatch({
       verifiedState: resCancel.nextVerifiedState,
-      cityMeta: makeCityMeta({ lastSyncAt: startNow }),
+      cityMeta: makeCityMeta({ level: 4, lastSyncAt: startNow }),
       request: makeSyncRequest({
         syncSeq: 1,
         moneyDelta: 0,
@@ -2180,7 +2199,7 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
     // 1. 同批新建警局 701，先插 demolish 工单企图窃取预算，再插合法 build 工单
     const resInsert = verifySyncBatch({
       verifiedState: createEmptyVerifiedState(),
-      cityMeta: makeCityMeta(),
+      cityMeta: makeCityMeta({ level: 2 }),
       request: makeSyncRequest({
         moneyDelta: -policeCost,
         expenseReported: policeCost,
@@ -2191,6 +2210,8 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               id: 701,
               kind: 'public_service',
               subtype: 'policeStation',
+              width: 2,
+              depth: 2,
               status: 'constructing',
               startedAt: serverNow,
               finishAt: serverNow + 60_000,
@@ -2347,10 +2368,40 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
     const vacateMs = BALANCE_CONFIG_V1.time.constructionSec.expropriateOrDisconnectVacate * 1_000;
     const startNow = BASE_TIME + 10_000;
 
-    // 1. 道路上报超大 finishAt -> 夹紧到两车道标准工期 5s；警局上报超大 finishAt -> 夹紧到 max(30s, 120s) = 120s
+    // 1. 道路上报超大 finishAt -> 夹紧到两车道标准工期 5s；
+    //    无征收警局 920 上报 30s，有征收搬空楼重叠的警局 921 上报超大 finishAt -> 夹紧到 max(30s, 120s) = 120s
+    const baseState = createEmptyVerifiedState();
+    baseState.zonePatches = makeRectZonePatches({
+      x: 40,
+      y: 30,
+      width: 2,
+      depth: 2,
+      zone: 'residential',
+    });
+    baseState.buildings = [
+      {
+        id: 9921,
+        type: 'residential',
+        anchorX: 40,
+        anchorY: 30,
+        width: 2,
+        depth: 2,
+        doorRoadId: 1,
+        category: 'residential',
+        variant: 0,
+        styleSeed: 1,
+        growthCount: 1,
+        density: 'low',
+        stars: 1,
+        residentsByEdu: [4, 0, 0, 0],
+        jobsByStars: [0, 0, 0, 0],
+        status: 'vacating',
+        statusSince: startNow,
+      },
+    ];
     const resInsert = verifySyncBatch({
-      verifiedState: createEmptyVerifiedState(),
-      cityMeta: makeCityMeta(),
+      verifiedState: baseState,
+      cityMeta: makeCityMeta({ level: 2 }),
       request: makeSyncRequest({
         moneyDelta: -(roadCost * 2 + policeCost * 2),
         expenseReported: roadCost * 2 + policeCost * 2,
@@ -2365,6 +2416,10 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               id: 920,
               kind: 'public_service',
               subtype: 'policeStation',
+              anchorX: 30,
+              anchorY: 30,
+              width: 2,
+              depth: 2,
               status: 'constructing',
               startedAt: startNow,
               finishAt: startNow + policeDurMs,
@@ -2373,6 +2428,10 @@ describe('安全与边界回归测试（C7/C8/C9/C14 与防作弊）', () => {
               id: 921,
               kind: 'public_service',
               subtype: 'policeStation',
+              anchorX: 40,
+              anchorY: 30,
+              width: 2,
+              depth: 2,
               status: 'constructing',
               startedAt: startNow,
               finishAt: startNow + vacateMs,
@@ -4084,12 +4143,10 @@ describe('道路地形与等级解锁校验（#30）', () => {
     const t0 = BASE_TIME + 1_000;
     const hwTiles = [tileIndexOf(10, 10), tileIndexOf(11, 10), tileIndexOf(12, 10)];
     const hwBuildCost = 3 * BALANCE_CONFIG_V1.money.transportInfra.highwayElevated.buildCost; // 255_000
-    const waterL1Cost = BALANCE_CONFIG_V1.money.utilities.waterPlant[0].buildCost;
-    const waterL2Cost = BALANCE_CONFIG_V1.money.utilities.waterPlant[1].buildCost;
-    const waterDelta = waterL2Cost - waterL1Cost;
+    const waterL1Cost = BALANCE_CONFIG_V1.money.utilities.groundwaterPlant[0].buildCost;
 
     // 1. 同批新建高架高速 + 叠加 0 元降级工程（企图挪用 255_000 建路费）+ 合法 build 工程
-    //    同时新建 1 级水厂 + 企图用 upgrade 工程挪用其建设费
+    //    同时新建 1 级地下水厂 + 企图用 upgrade 工程挪用其建设费
     const resBuild = verifySyncBatch({
       verifiedState: createEmptyVerifiedState(),
       cityMeta: makeCityMeta({ level: 7, lastSyncAt: t0 }),
@@ -4103,7 +4160,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
             makeFacility({
               id: 20,
               kind: 'utility_plant',
-              subtype: 'waterPlant',
+              subtype: 'groundwaterPlant',
               level: 1,
               anchorX: 30,
               anchorY: 30,
@@ -4156,11 +4213,12 @@ describe('道路地形与等级解锁校验（#30）', () => {
       terrain,
     });
     expect(resBuild.audit.reasons).toContain('CONSTRUCTION_PAID_CLAMPED');
+    expect(resBuild.audit.reasons).toContain('CONSTRUCTION_REJECTED');
     expect(resBuild.nextVerifiedState.constructions.find((c) => c.id === 1001)?.paid).toBe(0);
     expect(resBuild.nextVerifiedState.constructions.find((c) => c.id === 1002)?.paid).toBe(
       hwBuildCost,
     );
-    expect(resBuild.nextVerifiedState.constructions.find((c) => c.id === 1003)?.paid).toBe(0);
+    expect(resBuild.nextVerifiedState.constructions.find((c) => c.id === 1003)).toBeUndefined();
 
     // 取消降级工程 1001 并企图套现 255_000 -> 退款为 0，全额负向截断
     const resCancelDowngrade = verifySyncBatch({
@@ -4185,13 +4243,16 @@ describe('道路地形与等级解锁校验（#30）', () => {
       elevated: true,
     });
 
-    // 2. 既有 1 级水厂升级 2 级时，同批 build 工程不得窃取升级差价，upgrade 工程完整拿到 waterDelta
+    // 2. 既有 1 级地下水厂升级 2 级时，同批 build 工程不得窃取升级差价，upgrade 工程完整拿到差价
+    const gwDelta =
+      BALANCE_CONFIG_V1.money.utilities.groundwaterPlant[1].buildCost -
+      BALANCE_CONFIG_V1.money.utilities.groundwaterPlant[0].buildCost;
     const upgradeBase = createEmptyVerifiedState();
     upgradeBase.objects = [
       makeFacility({
         id: 21,
         kind: 'utility_plant',
-        subtype: 'waterPlant',
+        subtype: 'groundwaterPlant',
         level: 1,
         anchorX: 40,
         anchorY: 40,
@@ -4206,20 +4267,20 @@ describe('道路地形与等级解锁校验（#30）', () => {
       verifiedState: upgradeBase,
       cityMeta: makeCityMeta({ level: 10, lastSyncAt: t0 }),
       request: makeSyncRequest({
-        moneyDelta: -waterDelta,
-        expenseReported: waterDelta,
+        moneyDelta: -gwDelta,
+        expenseReported: gwDelta,
         changes: {
           ...emptyChanges(),
           objectsUpsert: [
             makeFacility({
               id: 21,
               kind: 'utility_plant',
-              subtype: 'waterPlant',
+              subtype: 'groundwaterPlant',
               level: 2,
               anchorX: 40,
               anchorY: 40,
-              width: 2,
-              depth: 2,
+              width: 3,
+              depth: 3,
               status: 'upgrading',
               startedAt: t0,
               finishAt: t0 + BALANCE_CONFIG_V1.time.constructionSec.utilityTier2 * 1_000,
@@ -4232,7 +4293,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
               kind: 'build',
               fromLevel: 0,
               toLevel: 1,
-              paid: waterDelta,
+              paid: gwDelta,
               startedAt: t0,
               finishAt: t0 + BALANCE_CONFIG_V1.time.constructionSec.utilityTier1 * 1_000,
               undoUntil: t0 + 10_000,
@@ -4243,7 +4304,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
               kind: 'upgrade',
               fromLevel: 1,
               toLevel: 2,
-              paid: waterDelta,
+              paid: gwDelta,
               startedAt: t0,
               finishAt: t0 + BALANCE_CONFIG_V1.time.constructionSec.utilityTier2 * 1_000,
               undoUntil: t0 + 10_000,
@@ -4258,7 +4319,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     expect(resFacUpgrade.audit.reasons).toContain('CONSTRUCTION_PAID_CLAMPED');
     expect(resFacUpgrade.nextVerifiedState.constructions.find((c) => c.id === 1004)?.paid).toBe(0);
     expect(resFacUpgrade.nextVerifiedState.constructions.find((c) => c.id === 1005)?.paid).toBe(
-      waterDelta,
+      gwDelta,
     );
   });
 

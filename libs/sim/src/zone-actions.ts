@@ -36,6 +36,7 @@ import {
   allocateObjectId,
   buildDeltaZonePatches,
   getRoadSegmentTiles,
+  isTileReservedByPendingUpgrade,
   isZoneForestPaid,
   markBuildingDerivedDirty,
   removeBuilding,
@@ -513,7 +514,8 @@ function isTileBlockedByInfra(
     (roadInfraMask[tileIdx] ?? 0) !== 0 ||
     (state.elevatedRoadGrid[tileIdx] ?? 0) !== 0 ||
     (state.railGrid[tileIdx] ?? 0) !== 0 ||
-    (state.facilityGrid[tileIdx] ?? 0) !== 0
+    (state.facilityGrid[tileIdx] ?? 0) !== 0 ||
+    isTileReservedByPendingUpgrade(state, tileIdx & 255, tileIdx >> 8)
   );
 }
 
@@ -1111,7 +1113,7 @@ function markBuildingsDemolishing(
       toLevel: 0,
       paid: 0,
       startedAt: simNowMs,
-      finishAt: undoUntil,
+      finishAt: simNowMs,
       undoUntil,
     };
     upsertConstruction(state, c);
@@ -1252,7 +1254,8 @@ function isTileFreeOfRoadOrInfra(state: CitySimState, tileIndex: number): boolea
     (state.groundRoadGrid[tileIndex] ?? 0) === 0 &&
     (state.elevatedRoadGrid[tileIndex] ?? 0) === 0 &&
     (state.facilityGrid[tileIndex] ?? 0) === 0 &&
-    (state.railGrid[tileIndex] ?? 0) === 0
+    (state.railGrid[tileIndex] ?? 0) === 0 &&
+    !isTileReservedByPendingUpgrade(state, tileIndex & 255, tileIndex >> 8)
   );
 }
 

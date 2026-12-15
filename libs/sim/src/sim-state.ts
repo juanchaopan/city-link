@@ -6,6 +6,7 @@
  */
 
 import type {
+  BudgetByService,
   ObjectStatus,
   RoadGrade,
   SyncBuilding,
@@ -16,6 +17,8 @@ import type {
   ZonePatch,
 } from '@city-link/protocol';
 import {
+  createDefaultBudgetByService,
+  createDefaultServiceGrace,
   decodeDensityTier,
   decodeIntersectionKind,
   decodeObjectStatus,
@@ -26,17 +29,37 @@ import {
   encodeObjectStatus,
   encodeRoadGrade,
   encodeZoneType,
+  SERVICE_GRACE_KEYS,
+  SERVICE_GRACE_UNLOCK_LEVEL,
 } from './codec-sections';
 import type {
   BuildingRuntimeState,
   ClearedForestRun,
   IntersectionKind,
   JobAssignmentRow,
+  PendingFacilityUpgrade,
+  ServiceGraceMap,
   TaxRateByClass,
 } from './codec-sections';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from './config/balance-v1';
+import type { BalanceConfig } from './config/types';
 
-export type { BuildingRuntimeState, JobAssignmentRow, TaxRateByClass } from './codec-sections';
+export {
+  createDefaultBudgetByService,
+  createDefaultServiceGrace,
+  SERVICE_GRACE_KEYS,
+  SERVICE_GRACE_UNLOCK_LEVEL,
+};
+export type {
+  BudgetByService,
+  BuildingRuntimeState,
+  JobAssignmentRow,
+  PendingFacilityUpgrade,
+  ServiceGraceEntry,
+  ServiceGraceKey,
+  ServiceGraceMap,
+  TaxRateByClass,
+} from './codec-sections';
 
 /** 城市地图边长（单位：格）。 */
 export const SIM_MAP_SIZE = 256;
@@ -99,6 +122,28 @@ export const ROAD_LAYER_KIND = {
   GROUND_HIGHWAY: 1,
   ELEVATED_HIGHWAY: 2,
   FACILITY_BRIDGE: 3,
+} as const;
+
+/** 格子级公共服务覆盖位掩码（写入 `serviceCoverageGrid`）。 */
+export const SERVICE_COVERAGE_BIT = {
+  POLICE: 1 << 0,
+  FIRE: 1 << 1,
+  HOSPITAL: 1 << 2,
+  ELEMENTARY: 1 << 3,
+  MIDDLE: 1 << 4,
+} as const;
+
+/** 单栋楼精确服务与公用事业状态位掩码（写入 `buildingServiceFlags`）。 */
+export const BUILDING_SERVICE_FLAG = {
+  WATER: 1 << 0,
+  POWER: 1 << 1,
+  GAS: 1 << 2,
+  POLICE: 1 << 3,
+  FIRE: 1 << 4,
+  HOSPITAL: 1 << 5,
+  ELEMENTARY: 1 << 6,
+  MIDDLE: 1 << 7,
+  NEARBY_MALL: 1 << 8,
 } as const;
 
 /** 各类高税连续游戏日数统计。 */
@@ -220,6 +265,12 @@ export interface RoadConstructionForestMeta {
   readonly roadOnlyCostFloor: number;
 }
 
+/** 运行时记录设施工程实际新清除的森林格与纯设施造价下限（用于 D8 取消对称恢复位图，不持久化）。 */
+export interface FacilityConstructionForestMeta {
+  readonly clearedTiles: readonly number[];
+  readonly facilityOnlyCostFloor: number;
+}
+
 /** 推土机拆除“分区 + 楼”在 10 秒撤销期内的待生效批次（满 10 秒由调度器清理，随 CTSV v3 持久化）。 */
 export interface PendingZoneDemolition {
   readonly batchId: number;
@@ -270,6 +321,8 @@ export interface CitySimState {
   readonly seenNewTags: Set<string>;
   readonly taxHighDays: TaxHighDays;
   readonly taxByClass: TaxRateByClass;
+  readonly budgetByService: BudgetByService;
+  readonly serviceGrace: ServiceGraceMap;
   simHourCount: number;
   recentBuildSpend: [number, number, number];
   demandBars: [number, number, number, number];
@@ -286,10 +339,14 @@ export interface CitySimState {
   jobAssignments: JobAssignmentRow[];
   readonly facilities: Map<number, SyncFacilityObject>;
   readonly constructions: Map<number, SyncConstruction>;
+  /** 换等级 / 换种类在建期间的设施替换元数据（按 constructionId 索引，随 CTSV v4 段 12 持久化）。 */
+  readonly pendingFacilityUpgrades: Map<number, PendingFacilityUpgrade>;
   /** 独立清森林工程关联的格索引集合（运行时用于撤销/取消恢复位图，不持久化）。 */
   readonly clearForestConstructionTiles: Map<number, readonly number[]>;
   /** 建路工程关联的新清森林格与纯路造价下限（运行时用于 D8 取消对称恢复位图，不持久化）。 */
   readonly roadConstructionForestMeta: Map<number, RoadConstructionForestMeta>;
+  /** 设施建造/升级工程关联的新清森林格与纯设施造价下限（运行时用于 D8 取消对称恢复位图，不持久化）。 */
+  readonly facilityConstructionForestMeta: Map<number, FacilityConstructionForestMeta>;
   /** 推土机 10 秒撤销期内的待落地“分区 + 楼”拆除批次（运行时维护，不持久化）。 */
   readonly pendingZoneDemolitions: Map<number, PendingZoneDemolition>;
   zonePatches: ZonePatch[];
@@ -298,9 +355,16 @@ export interface CitySimState {
   readonly zoneGrid: Uint8Array;
   readonly densityGrid: Uint8Array;
   readonly envScoreGrid: Int16Array;
+  readonly envGreenGrid: Int16Array;
+  readonly envNoiseGrid: Int16Array;
+  readonly envPollutionGrid: Int16Array;
+  readonly envExhaustGrid: Int16Array;
   readonly waterMask: Uint8Array;
   readonly powerMask: Uint8Array;
+  readonly gasMask: Uint8Array;
+  readonly serviceCoverageGrid: Uint8Array;
   readonly nearbyMallMask: Uint8Array;
+  readonly buildingServiceFlags: Map<number, number>;
   readonly groundRoadGrid: Uint32Array;
   readonly elevatedRoadGrid: Uint32Array;
   readonly railGrid: Uint32Array;
@@ -314,6 +378,7 @@ export interface CitySimState {
   roadGraph: RoadGraph;
   roadGraphDirty: boolean;
   utilitiesDirty: boolean;
+  serviceCoverageDirty: boolean;
   envTerrainDirty: boolean;
   envDynamicDirty: boolean;
   nearbyMallDirty: boolean;
@@ -450,6 +515,32 @@ export function createDefaultBuildingRuntime(
   };
 }
 
+function createDerivedGrids() {
+  return {
+    zoneGrid: new Uint8Array(SIM_TILE_COUNT),
+    densityGrid: new Uint8Array(SIM_TILE_COUNT),
+    envScoreGrid: new Int16Array(SIM_TILE_COUNT),
+    envGreenGrid: new Int16Array(SIM_TILE_COUNT),
+    envNoiseGrid: new Int16Array(SIM_TILE_COUNT),
+    envPollutionGrid: new Int16Array(SIM_TILE_COUNT),
+    envExhaustGrid: new Int16Array(SIM_TILE_COUNT),
+    waterMask: new Uint8Array(SIM_TILE_COUNT),
+    powerMask: new Uint8Array(SIM_TILE_COUNT),
+    gasMask: new Uint8Array(SIM_TILE_COUNT),
+    serviceCoverageGrid: new Uint8Array(SIM_TILE_COUNT),
+    nearbyMallMask: new Uint8Array(SIM_TILE_COUNT),
+    buildingServiceFlags: new Map<number, number>(),
+    groundRoadGrid: new Uint32Array(SIM_TILE_COUNT),
+    elevatedRoadGrid: new Uint32Array(SIM_TILE_COUNT),
+    railGrid: new Uint32Array(SIM_TILE_COUNT),
+    intersectionGrid: new Uint32Array(SIM_TILE_COUNT),
+    buildingGrid: new Uint32Array(SIM_TILE_COUNT),
+    facilityGrid: new Uint32Array(SIM_TILE_COUNT),
+    clearedForestBits: new Uint8Array(CLEARED_FOREST_BITS_BYTES),
+    paidZoneForestBits: new Uint8Array(CLEARED_FOREST_BITS_BYTES),
+  };
+}
+
 /** 创建全新的定长列式城市模拟状态。 */
 export function createCitySimState(options: CreateCitySimStateOptions = {}): CitySimState {
   const header = resolveInitialHeader(options);
@@ -461,6 +552,8 @@ export function createCitySimState(options: CreateCitySimStateOptions = {}): Cit
     seenNewTags: new Set<string>(),
     taxHighDays: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
     taxByClass: createDefaultTaxRateByClass(),
+    budgetByService: createDefaultBudgetByService(),
+    serviceGrace: createDefaultServiceGrace(header.level),
     simHourCount: 0,
     recentBuildSpend: [0, 0, 0],
     demandBars: [0, 0, 0, 0],
@@ -476,29 +569,19 @@ export function createCitySimState(options: CreateCitySimStateOptions = {}): Cit
     jobAssignments: [],
     facilities: new Map<number, SyncFacilityObject>(),
     constructions: new Map<number, SyncConstruction>(),
+    pendingFacilityUpgrades: new Map<number, PendingFacilityUpgrade>(),
     clearForestConstructionTiles: new Map<number, readonly number[]>(),
     roadConstructionForestMeta: new Map<number, RoadConstructionForestMeta>(),
+    facilityConstructionForestMeta: new Map<number, FacilityConstructionForestMeta>(),
     pendingZoneDemolitions: new Map<number, PendingZoneDemolition>(),
     zonePatches: [],
 
-    zoneGrid: new Uint8Array(SIM_TILE_COUNT),
-    densityGrid: new Uint8Array(SIM_TILE_COUNT),
-    envScoreGrid: new Int16Array(SIM_TILE_COUNT),
-    waterMask: new Uint8Array(SIM_TILE_COUNT),
-    powerMask: new Uint8Array(SIM_TILE_COUNT),
-    nearbyMallMask: new Uint8Array(SIM_TILE_COUNT),
-    groundRoadGrid: new Uint32Array(SIM_TILE_COUNT),
-    elevatedRoadGrid: new Uint32Array(SIM_TILE_COUNT),
-    railGrid: new Uint32Array(SIM_TILE_COUNT),
-    intersectionGrid: new Uint32Array(SIM_TILE_COUNT),
-    buildingGrid: new Uint32Array(SIM_TILE_COUNT),
-    facilityGrid: new Uint32Array(SIM_TILE_COUNT),
-    clearedForestBits: new Uint8Array(CLEARED_FOREST_BITS_BYTES),
-    paidZoneForestBits: new Uint8Array(CLEARED_FOREST_BITS_BYTES),
+    ...createDerivedGrids(),
 
     roadGraph: createEmptyRoadGraph(),
     roadGraphDirty: false,
     utilitiesDirty: true,
+    serviceCoverageDirty: true,
     envTerrainDirty: true,
     envDynamicDirty: true,
     nearbyMallDirty: true,
@@ -520,10 +603,12 @@ function isPollutingBuilding(building: Pick<SyncBuilding, 'type' | 'category'>):
   return building.type === 'industrial' || building.category === 'livestock';
 }
 
-/** 标记与道路拓扑关联的派生缓存脏位（路网图、水电、就近商场、长楼候选格）。 */
+/** 标记与道路拓扑关联的派生缓存脏位（路网图、水电、公共服务覆盖、动态环境、就近商场、长楼候选格）。 */
 export function markRoadDerivedDirty(state: CitySimState): void {
   state.roadGraphDirty = true;
   state.utilitiesDirty = true;
+  state.serviceCoverageDirty = true;
+  state.envDynamicDirty = true;
   state.nearbyMallDirty = true;
   state.zoneCandidatesDirty = true;
 }
@@ -535,6 +620,7 @@ export function markBuildingDerivedDirty(
 ): void {
   state.buildingStatusVersion += 1;
   state.utilitiesDirty = true;
+  state.serviceCoverageDirty = true;
   state.nearbyMallDirty = true;
   state.zoneCandidatesDirty = true;
   if (!building || isPollutingBuilding(building)) {
@@ -550,9 +636,28 @@ export function markBuildingMetaDirty(state: CitySimState): void {
 /** 标记设施增删或状态变更触发的派生缓存脏位。 */
 export function markFacilityDerivedDirty(state: CitySimState): void {
   state.utilitiesDirty = true;
+  state.serviceCoverageDirty = true;
   state.envDynamicDirty = true;
   state.zoneCandidatesDirty = true;
   state.facilitiesVersion += 1;
+}
+
+/** 城市升级或读旧档校准等级后，激活达到解锁等级的新服务在线等待期（已解锁项保持原进度）。 */
+export function syncServiceGraceForCityLevel(
+  state: CitySimState,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+  cityLevel?: number,
+): void {
+  const level = cityLevel ?? state.level;
+  const graceHours = config.growth.satisfaction.newServiceGraceGameHours;
+  for (const key of SERVICE_GRACE_KEYS) {
+    const entry = state.serviceGrace[key];
+    if (!entry.unlocked && level >= SERVICE_GRACE_UNLOCK_LEVEL[key]) {
+      entry.unlocked = true;
+      entry.remainingOnlineHours = graceHours;
+      entry.rampHours = 0;
+    }
+  }
 }
 
 /** 分配下一个 32 位单调递增对象编号。 */
@@ -783,6 +888,7 @@ export function upsertRailSegment(state: CitySimState, rail: SyncRailSegment): v
     state.railGrid[tile] = rail.id;
   }
   state.zoneCandidatesDirty = true;
+  state.envDynamicDirty = true;
 }
 
 /** 移除铁路段并清理其派生格层占位。 */
@@ -794,6 +900,7 @@ export function removeRailSegment(state: CitySimState, id: number): boolean {
   }
   state.rails.delete(id);
   state.zoneCandidatesDirty = true;
+  state.envDynamicDirty = true;
   return true;
 }
 
@@ -823,6 +930,7 @@ export function removeBuilding(state: CitySimState, id: number): boolean {
   fillFootprintGrid(state.buildingGrid, prev, 0);
   state.buildings.delete(id);
   state.buildingRuntime.delete(id);
+  state.buildingServiceFlags.delete(id);
   if (state.jobAssignments.length > 0) {
     state.jobAssignments = state.jobAssignments.filter(
       (row) => row.residentialId !== id && row.employerId !== id,
@@ -858,12 +966,17 @@ export function upsertFacility(state: CitySimState, facility: SyncFacilityObject
   markFacilityDerivedDirty(state);
 }
 
-/** 移除设施对象并清理其派生格层占位。 */
+/** 移除设施对象并清理其派生格层占位与关联升级替换记录。 */
 export function removeFacility(state: CitySimState, id: number): boolean {
   const prev = state.facilities.get(id);
   if (!prev) return false;
   fillFootprintGrid(state.facilityGrid, prev, 0);
   state.facilities.delete(id);
+  for (const [cId, pending] of state.pendingFacilityUpgrades) {
+    if (pending.facilityId === id) {
+      state.pendingFacilityUpgrades.delete(cId);
+    }
+  }
   if (isRoadBridgingFacility(prev)) {
     state.roadGraphDirty = true;
   }
@@ -881,7 +994,27 @@ export function upsertConstruction(state: CitySimState, construction: SyncConstr
 export function removeConstruction(state: CitySimState, id: number): boolean {
   state.clearForestConstructionTiles.delete(id);
   state.roadConstructionForestMeta.delete(id);
+  state.facilityConstructionForestMeta.delete(id);
+  if (state.pendingFacilityUpgrades.delete(id)) {
+    state.zoneCandidatesDirty = true;
+  }
   return state.constructions.delete(id);
+}
+
+/** 判断格 `(x, y)` 是否落入在建换等级/换种类水电燃气厂的目标预留占地内（无在建换厂时 O(1) 短路）。 */
+export function isTileReservedByPendingUpgrade(state: CitySimState, x: number, y: number): boolean {
+  if (state.pendingFacilityUpgrades.size === 0) return false;
+  for (const pending of state.pendingFacilityUpgrades.values()) {
+    if (
+      x >= pending.toAnchorX &&
+      x < pending.toAnchorX + pending.toWidth &&
+      y >= pending.toAnchorY &&
+      y < pending.toAnchorY + pending.toDepth
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** 按目标对象编号查找当前关联的工程记录。 */

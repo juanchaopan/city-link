@@ -14,6 +14,7 @@ import {
   createInitialCitySave,
   decodeVerifiedState,
   encodeCitySave,
+  validateFacilityTerrain,
 } from '@city-link/sim';
 import { describe, expect, it } from 'vitest';
 import { createMemoryCityRepository } from '../../../adapters/memory/city-repository';
@@ -43,6 +44,29 @@ import {
   makeLineHeadMailId,
 } from './city-border';
 import { buildVerifiedFilePath } from './city-sync';
+import { decodeTerrainView } from './terrain-cache';
+
+function findFlatRectOnSlot(
+  server: MemoryServer,
+  slotId: string,
+  width: number,
+  depth: number,
+): { anchorX: number; anchorY: number } {
+  const slot = mustGet(server.database.slots.get(slotId), 'slot');
+  const bytes = mustGet(
+    server.database.terrainFiles.get(mustGet(slot.terrain_file_id ?? undefined, 'terrain_file_id')),
+    'terrainBytes',
+  );
+  const view = decodeTerrainView(bytes);
+  for (let y = 2; y <= view.size - depth - 2; y += 2) {
+    for (let x = 2; x <= view.size - width - 2; x += 2) {
+      if (validateFacilityTerrain(view, { anchorX: x, anchorY: y, width, depth }, 'flat_land').ok) {
+        return { anchorX: x, anchorY: y };
+      }
+    }
+  }
+  throw new Error(`未在位置 ${slotId} 找到 ${String(width)}×${String(depth)} 平地`);
+}
 
 function makeEmptyChanges(overrides: Partial<SyncChanges> = {}): SyncChanges {
   return {
@@ -436,6 +460,8 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
     );
 
     // 3. 尾批（partIndex=2, partCount=2）：推进 last_sync_at，并上报真实存档 + 夸大 saveMoney -> 夹紧到已核资金
+    mustGet(server.database.cities.get(a.cityId), 'cityForPolice').level = 2;
+    const policePos = findFlatRectOnSlot(server, a.slotId, 2, 2);
     const saveData = createInitialCitySave({
       saveSeq: 2,
       money: 3_500_000,
@@ -447,8 +473,8 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
       kind: 'public_service',
       subtype: 'policeStation',
       level: 1,
-      anchorX: 20,
-      anchorY: 20,
+      anchorX: policePos.anchorX,
+      anchorY: policePos.anchorY,
       width: 2,
       depth: 2,
       status: 'active',
@@ -905,6 +931,8 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
     const cityA = mustGet(server.database.cities.get(a.cityId), 'cityA');
     cityA.level = 6;
     cityA.last_sync_at = nowMs - 60_000;
+    mustGet(server.database.regions.get(cityA.region_id), 'regionA').climate = 'cold';
+    const icePos = findFlatRectOnSlot(server, a.slotId, 4, 4);
     seedExecutedSpeedupGrants(server, a.playerId, a.cityId, nowMs);
 
     const syncRes = await server.call(
@@ -937,8 +965,8 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
                 kind: 'reward_building',
                 subtype: 'ice_world',
                 level: 1,
-                anchorX: 20,
-                anchorY: 20,
+                anchorX: icePos.anchorX,
+                anchorY: icePos.anchorY,
                 width: 4,
                 depth: 4,
                 status: 'active',
@@ -1198,6 +1226,8 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
 
     // 先写入一座已有设施与存档头，形成非空已核状态
     nowMs += 60_000;
+    mustGet(server.database.cities.get(a.cityId), 'cityForSaveErr').level = 2;
+    const seedPolicePos = findFlatRectOnSlot(server, a.slotId, 2, 2);
     const initRes = await server.call(
       makeSyncRequest(
         {
@@ -1215,8 +1245,8 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
                 kind: 'public_service',
                 subtype: 'policeStation',
                 level: 1,
-                anchorX: 10,
-                anchorY: 10,
+                anchorX: seedPolicePos.anchorX,
+                anchorY: seedPolicePos.anchorY,
                 width: 2,
                 depth: 2,
                 status: 'constructing',
@@ -1810,6 +1840,8 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
     const a = await setupCity(server, openid, '防绕过工期城');
 
     // 客户端本地构造 startedAt = nowMs + 60_000（医院 180 秒未完工）却写成 status: 'active' 的云存档
+    mustGet(server.database.cities.get(a.cityId), 'cityForHospital').level = 4;
+    const hospPos = findFlatRectOnSlot(server, a.slotId, 3, 3);
     nowMs += 60_000;
     const cheatSave = createInitialCitySave({
       saveSeq: 1,
@@ -1822,8 +1854,8 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
       kind: 'public_service',
       subtype: 'hospital',
       level: 1,
-      anchorX: 30,
-      anchorY: 30,
+      anchorX: hospPos.anchorX,
+      anchorY: hospPos.anchorY,
       width: 3,
       depth: 3,
       status: 'active',

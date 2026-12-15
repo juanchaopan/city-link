@@ -1,8 +1,9 @@
-import type {
-  BrushZoneType,
-  EmptyZoneTileDiagnosis,
-  EmptyZoneTileReason,
-  MissingChannelKind,
+import {
+  BUILDING_SERVICE_FLAG,
+  type BrushZoneType,
+  type EmptyZoneTileDiagnosis,
+  type EmptyZoneTileReason,
+  type MissingChannelKind,
 } from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
@@ -32,12 +33,12 @@ import {
 
 const { color, fontSize, radius, size, space } = tokens;
 
-const SERVICE_ORDER: readonly ServiceIconKind[] = [
-  'police',
-  'fire',
-  'hospital',
-  'elementary',
-  'middle',
+const SERVICE_ORDER: readonly { readonly kind: ServiceIconKind; readonly bit: number }[] = [
+  { kind: 'police', bit: BUILDING_SERVICE_FLAG.POLICE },
+  { kind: 'fire', bit: BUILDING_SERVICE_FLAG.FIRE },
+  { kind: 'hospital', bit: BUILDING_SERVICE_FLAG.HOSPITAL },
+  { kind: 'elementary', bit: BUILDING_SERVICE_FLAG.ELEMENTARY },
+  { kind: 'middle', bit: BUILDING_SERVICE_FLAG.MIDDLE },
 ];
 
 const EMPTY_ZONE_TITLES: Readonly<Record<BrushZoneType, string>> = {
@@ -91,15 +92,18 @@ function drawResidentialServiceUtilityRow(
   width: number,
 ): void {
   const row3Y = 76;
+  const flags = building.serviceFlags ?? 0;
+  const hasGas = building.hasGas ?? (flags & BUILDING_SERVICE_FLAG.GAS) !== 0;
   SERVICE_ORDER.forEach((svc, idx) => {
-    drawServiceIcon(g, svc, 22 + idx * 24, row3Y, false);
+    const lit = (flags & svc.bit) !== 0;
+    drawServiceIcon(g, svc.kind, 22 + idx * 24, row3Y, lit);
   });
   g.moveTo(140, row3Y - 9)
     .lineTo(140, row3Y + 9)
     .stroke({ color: color.parchmentBorder, width: 1.4 });
   drawUtilityIcon(g, { kind: 'water', cx: 158, cy: row3Y, lit: building.hasWater });
   drawUtilityIcon(g, { kind: 'power', cx: 184, cy: row3Y, lit: building.hasPower });
-  drawUtilityIcon(g, { kind: 'gas', cx: 210, cy: row3Y, lit: false });
+  drawUtilityIcon(g, { kind: 'gas', cx: 210, cy: row3Y, lit: hasGas });
   drawEducationFourColorBar(
     g,
     { x: space.m, y: 96, width: width - space.m * 2, height: 15 },

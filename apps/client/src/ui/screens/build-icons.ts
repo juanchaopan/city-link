@@ -2,7 +2,20 @@ import type { BrushZoneType } from '@city-link/sim';
 import { Graphics } from 'pixi.js';
 import type { BuildCategoryId } from '../../game/build-catalog';
 import { tokens } from '../tokens';
-import { drawZoneTypeIcon } from './zone-icons';
+import {
+  drawPillarHallIcon,
+  drawRecycleIcon,
+  drawSolarPanelIcon,
+  drawTreeIcon,
+  drawUtilitiesTriIcon,
+  drawWindTurbineIcon,
+} from './service-icons';
+import {
+  drawServiceIcon,
+  drawUtilityIcon,
+  drawZoneTypeIcon,
+  type ServiceIconKind,
+} from './zone-icons';
 
 const { color } = tokens;
 
@@ -102,6 +115,57 @@ const ZONE_ITEM_GLYPHS: Partial<Record<string, BrushZoneType>> = {
   zone_agriculture: 'agricultural',
 };
 
+const SERVICE_ITEM_GLYPHS: Partial<Record<string, ServiceIconKind>> = {
+  police_station: 'police',
+  fire_station: 'fire',
+  hospital: 'hospital',
+  elementary_school: 'elementary',
+  middle_school: 'middle',
+};
+
+function drawUtilityItemGlyph(g: Graphics, itemId: string, cx: number, cy: number): boolean {
+  if (itemId.startsWith('water_plant')) {
+    drawUtilityIcon(g, { kind: 'water', cx, cy, lit: true, scale: 1.35 });
+    return true;
+  }
+  if (itemId.startsWith('groundwater_plant')) {
+    g.circle(cx, cy + 5, 7).stroke({ color: color.brown, width: 1.8 });
+    drawUtilityIcon(g, { kind: 'water', cx, cy: cy - 2, lit: true, scale: 1.1 });
+    return true;
+  }
+  if (itemId.startsWith('thermal_power_plant')) {
+    drawUtilityIcon(g, { kind: 'power', cx, cy, lit: true, scale: 1.35 });
+    return true;
+  }
+  if (itemId.startsWith('wind_power_plant')) {
+    drawWindTurbineIcon(g, cx, cy, 1.15);
+    return true;
+  }
+  if (itemId.startsWith('solar_power_plant')) {
+    drawSolarPanelIcon(g, cx, cy, 1.15);
+    return true;
+  }
+  if (itemId.startsWith('gas_plant')) {
+    drawUtilityIcon(g, { kind: 'gas', cx, cy, lit: true, scale: 1.35 });
+    return true;
+  }
+  return false;
+}
+
+const DIRECT_ITEM_GLYPHS: Readonly<Record<string, (g: Graphics, cx: number, cy: number) => void>> =
+  {
+    two_lane: drawTwoLaneGlyph,
+    four_lane: drawFourLaneGlyph,
+    highway: drawHighwayGlyph,
+    clear_forest: drawClearForestGlyph,
+    park: (g, cx, cy) => {
+      drawTreeIcon(g, cx, cy, 1.15);
+    },
+    waste_land: (g, cx, cy) => {
+      drawRecycleIcon(g, cx, cy, 1.25);
+    },
+  };
+
 /** 绘制卡片主图标。 */
 export function drawCatalogItemGlyph(
   g: Graphics,
@@ -115,28 +179,19 @@ export function drawCatalogItemGlyph(
     drawZoneTypeIcon(g, zoneGlyph, cx, cy, 1.1);
     return;
   }
-  if (itemId === 'two_lane') {
-    drawTwoLaneGlyph(g, cx, cy);
+  const serviceGlyph = SERVICE_ITEM_GLYPHS[itemId];
+  if (serviceGlyph) {
+    drawServiceIcon(g, serviceGlyph, cx, cy, true);
     return;
   }
-  if (itemId === 'four_lane') {
-    drawFourLaneGlyph(g, cx, cy);
+  const direct = DIRECT_ITEM_GLYPHS[itemId];
+  if (direct) {
+    direct(g, cx, cy);
     return;
   }
-  if (itemId === 'highway') {
-    drawHighwayGlyph(g, cx, cy);
-    return;
-  }
+  if (drawUtilityItemGlyph(g, itemId, cx, cy)) return;
   if (itemId.startsWith('rail_')) {
     drawRailGlyph(g, cx, cy);
-    return;
-  }
-  if (itemId === 'clear_forest') {
-    drawClearForestGlyph(g, cx, cy);
-    return;
-  }
-  if (category === 'rewards') {
-    drawTrophyGlyph(g, cx, cy);
     return;
   }
   drawCategoryIcon(g, category, cx, cy);
@@ -157,23 +212,10 @@ export function drawCategoryIcon(
       drawBuildingBadgeGlyph(g, cx, cy, color.green);
       return;
     case 'services':
-      drawBuildingBadgeGlyph(g, cx, cy, color.refreshBlue);
+      drawPillarHallIcon(g, cx, cy, 0.92);
       return;
     case 'utilities':
-      g.poly([
-        cx + 1,
-        cy - 10,
-        cx - 6,
-        cy + 1,
-        cx,
-        cy + 1,
-        cx - 2,
-        cy + 10,
-        cx + 7,
-        cy - 1,
-        cx + 1,
-        cy - 1,
-      ]).fill(color.starGold);
+      drawUtilitiesTriIcon(g, cx, cy, 0.85);
       return;
     case 'transit':
       g.roundRect(cx - 9, cy - 7, 18, 13, 3).fill(color.warningAmber);

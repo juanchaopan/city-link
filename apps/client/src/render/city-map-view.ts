@@ -1,5 +1,7 @@
 import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Rectangle } from 'pixi.js';
+import type { DataViewMode, ServiceViewSubMode } from '../game/build-catalog';
+import type { TileViewportBounds } from '../game/build-facility-helpers';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import type { NeighborMapEntry } from '../game/neighbor-loader';
 import type { Viewport, WheelZoomEvent } from '../platform/types';
@@ -10,6 +12,7 @@ import {
 } from './building-layer';
 import { ChunkAtlasMap, computeVisibleChunks } from './chunk-atlas';
 import {
+  CHUNK_TILES,
   isViewportNearBorder,
   MAP_SIZE,
   MapCamera,
@@ -43,6 +46,13 @@ import {
   tileCenterToWorld,
   worldToTileWithElevation,
 } from './road-layer';
+import {
+  type SelectedFacilityHighlight,
+  ServiceOverlay,
+  type ServiceOverlayStats,
+} from './service-overlays';
+
+export type { SelectedFacilityHighlight, ServiceOverlayStats } from './service-overlays';
 
 /** 画路/刷子拖入边缘 16 px 区域时的缓慢自动平移速度（逻辑像素/秒）。 */
 const EDGE_AUTO_PAN_SPEED_PX_PER_SEC = 180;
@@ -57,6 +67,7 @@ export interface CityMapRenderStats {
   readonly roadLayer: RoadLayerStats;
   readonly buildingLayer: BuildingLayerStats;
   readonly populationOverlay: PopulationOverlayStats;
+  readonly serviceOverlay: ServiceOverlayStats;
 }
 
 export interface CityMapViewOptions {
@@ -96,8 +107,12 @@ export interface CityMapView {
   setBuildPreview(preview: RoadLayerPreviewInput | null): void;
   setPopulationViewMode(mode: PopulationViewMode): void;
   setPopulationOverlayFrozenTime(timeMs: number | null): void;
+  setDataView(mode: DataViewMode, serviceSubMode?: ServiceViewSubMode): void;
+  setServiceOverlayFrozenTime(timeMs: number | null): void;
   setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void;
+  setSelectedFacility(highlight: SelectedFacilityHighlight | null): void;
   setHighlightedEmptyZoneTiles(tiles: readonly number[] | null): void;
+  getVisibleTileBounds(): TileViewportBounds;
   screenToTile(screenX: number, screenY: number): TilePoint;
   tileToScreen(tileX: number, tileY: number, elevated?: boolean): ScreenPoint;
   getPreviewHandleScreenMarkers(): PreviewHandleScreenMarker[];
@@ -142,6 +157,7 @@ class CityMapViewController implements CityMapView {
   private readonly roadLayer: RoadLayer;
   private readonly buildingLayer: BuildingLayer;
   private readonly populationOverlay: PopulationOverlay;
+  private readonly serviceOverlay: ServiceOverlay;
   private readonly neighborMap: NeighborGrayMap;
   private readonly hitLayer = new Container();
   private readonly worldContainer = new Container();
@@ -164,6 +180,7 @@ class CityMapViewController implements CityMapView {
     this.roadLayer = new RoadLayer(options.terrain);
     this.buildingLayer = new BuildingLayer(options.terrain);
     this.populationOverlay = new PopulationOverlay(options.terrain);
+    this.serviceOverlay = new ServiceOverlay(options.terrain);
     this.neighborMap = new NeighborGrayMap({
       ...(options.onTapNeighbor ? { onTapNeighbor: options.onTapNeighbor } : {}),
       ...(options.isOverlayOpen ? { isOverlayOpen: options.isOverlayOpen } : {}),
@@ -183,13 +200,14 @@ class CityMapViewController implements CityMapView {
 
     this.worldContainer.label = 'city-map-world';
     this.worldContainer.eventMode = 'none';
-    // 2.5D 图层顺序：邻居灰底 → 地形与分区底色（含预画图集）→ 道路/桥/设施 → 楼宇（含分区虚影与高亮）→ F4 人口岗位视图
+    // 2.5D 图层顺序：邻居灰底 → 地形与分区底色 → 道路/桥 → 楼宇与设施 → F4 人口视图 → F2/F3/F5/F6 与设施预览/高亮层
     this.worldContainer.addChild(
       this.neighborMap.worldLayer,
       this.chunkMap.view,
       this.roadLayer.view,
       this.buildingLayer.view,
       this.populationOverlay.view,
+      this.serviceOverlay.view,
     );
 
     this.neighborMap.badgeLayer.label = 'city-map-neighbor-badges';
@@ -256,6 +274,7 @@ class CityMapViewController implements CityMapView {
     this.roadLayer.update(visibleChunks, state.renderMode);
     this.buildingLayer.update(visibleChunks, state.renderMode);
     this.populationOverlay.update(visibleChunks);
+    this.serviceOverlay.update(visibleChunks);
     this.neighborMap.updateScreenLayout(this.camera);
 
     const nearBorder = isViewportNearBorder(bounds);
@@ -279,7 +298,9 @@ class CityMapViewController implements CityMapView {
     const edgeMoved = this.applyEdgeAutoPan(deltaMs);
     const animMoved = this.camera.step(deltaMs);
     const moved = edgeMoved || animMoved;
+    this.buildingLayer.tick(deltaMs);
     this.populationOverlay.tick(deltaMs);
+    this.serviceOverlay.tick(deltaMs);
     if (moved || this.frameDirty) {
       this.frameDirty = false;
       this.syncFrame();
@@ -309,6 +330,7 @@ class CityMapViewController implements CityMapView {
     this.roadLayer.refreshOverlay(snapshot);
     this.buildingLayer.refreshOverlay(snapshot);
     this.populationOverlay.setSnapshot(snapshot);
+    this.serviceOverlay.setSnapshot(snapshot);
   }
 
   setSimSnapshot(
@@ -344,6 +366,7 @@ class CityMapViewController implements CityMapView {
     this.roadLayer.setSnapshot(snapshot, dirtyChunks);
     this.buildingLayer.setSnapshot(snapshot, dirtyChunks);
     this.populationOverlay.setSnapshot(snapshot);
+    this.serviceOverlay.setSnapshot(snapshot);
     if (dirtyChunks) {
       for (const chunk of dirtyChunks) {
         this.chunkMap.markChunkDirty(chunk.cx, chunk.cy);
@@ -375,6 +398,16 @@ class CityMapViewController implements CityMapView {
           }
         : null,
     );
+    this.serviceOverlay.setBuildPreview(
+      preview
+        ? {
+            facilityPlacePreview: preview.facilityPlacePreview ?? null,
+            facilityBrushPreview: preview.facilityBrushPreview ?? null,
+            facilityDemolishPreview: preview.facilityDemolishPreview ?? null,
+            facilityValidHighlightTiles: preview.facilityValidHighlightTiles,
+          }
+        : null,
+    );
   }
 
   setPopulationViewMode(mode: PopulationViewMode): void {
@@ -387,14 +420,56 @@ class CityMapViewController implements CityMapView {
     this.populationOverlay.setFrozenTimeMs(timeMs);
   }
 
+  setDataView(mode: DataViewMode, serviceSubMode?: ServiceViewSubMode): void {
+    if (this.destroyed) return;
+    this.serviceOverlay.setDataView(mode, serviceSubMode);
+    if (mode !== 'population' && this.populationOverlay.getMode() !== 'off') {
+      this.populationOverlay.setMode('off');
+    }
+  }
+
+  setServiceOverlayFrozenTime(timeMs: number | null): void {
+    if (this.destroyed) return;
+    this.serviceOverlay.setFrozenTimeMs(timeMs);
+    this.buildingLayer.setFrozenTimeMs(timeMs);
+  }
+
   setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void {
     if (this.destroyed) return;
     this.buildingLayer.setSelectedBuilding(buildingId, tiles);
   }
 
+  setSelectedFacility(highlight: SelectedFacilityHighlight | null): void {
+    if (this.destroyed) return;
+    this.serviceOverlay.setSelectedFacility(highlight);
+  }
+
   setHighlightedEmptyZoneTiles(tiles: readonly number[] | null): void {
     if (this.destroyed) return;
     this.buildingLayer.setHighlightedEmptyZoneTiles(tiles);
+  }
+
+  getVisibleTileBounds(): TileViewportBounds {
+    const visible = computeVisibleChunks(this.camera.getViewportWorldBounds(), 0);
+    if (visible.length === 0) {
+      return { minX: 0, maxX: MAP_SIZE - 1, minY: 0, maxY: MAP_SIZE - 1 };
+    }
+    let minCx = 16;
+    let maxCx = 0;
+    let minCy = 16;
+    let maxCy = 0;
+    for (const chunk of visible) {
+      if (chunk.cx < minCx) minCx = chunk.cx;
+      if (chunk.cx > maxCx) maxCx = chunk.cx;
+      if (chunk.cy < minCy) minCy = chunk.cy;
+      if (chunk.cy > maxCy) maxCy = chunk.cy;
+    }
+    return {
+      minX: Math.max(0, minCx * CHUNK_TILES),
+      maxX: Math.min(MAP_SIZE - 1, (maxCx + 1) * CHUNK_TILES - 1),
+      minY: Math.max(0, minCy * CHUNK_TILES),
+      maxY: Math.min(MAP_SIZE - 1, (maxCy + 1) * CHUNK_TILES - 1),
+    };
   }
 
   screenToTile(screenX: number, screenY: number): TilePoint {
@@ -474,6 +549,7 @@ class CityMapViewController implements CityMapView {
       roadLayer: this.roadLayer.getStats(),
       buildingLayer: this.buildingLayer.getStats(),
       populationOverlay: this.populationOverlay.getStats(),
+      serviceOverlay: this.serviceOverlay.getStats(),
     };
   }
 
@@ -487,6 +563,7 @@ class CityMapViewController implements CityMapView {
     this.roadLayer.destroy();
     this.buildingLayer.destroy();
     this.populationOverlay.destroy();
+    this.serviceOverlay.destroy();
     this.neighborMap.destroy();
     this.view.destroy({ children: true });
   }

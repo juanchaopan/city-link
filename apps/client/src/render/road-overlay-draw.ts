@@ -1,6 +1,9 @@
 import type {
   ClearForestPreview,
   DemolishPreview,
+  FacilityBrushPreview,
+  FacilityDemolishPreview,
+  PlaceFacilityPreview,
   PlannedInterchangeItem,
   PlannedIntersectionItem,
   PlannedRampItem,
@@ -54,6 +57,10 @@ export interface RoadLayerPreviewInput {
   readonly demolishPreview: DemolishPreview | null;
   readonly zonePreview?: ZoneBrushPreview | null;
   readonly zoneDemolishPreview?: ZoneOrBuildingDemolishPreview | null;
+  readonly facilityPlacePreview?: PlaceFacilityPreview | null;
+  readonly facilityBrushPreview?: FacilityBrushPreview | null;
+  readonly facilityDemolishPreview?: FacilityDemolishPreview | null;
+  readonly facilityValidHighlightTiles?: readonly number[];
 }
 
 /** 绘制单个非法格子的灰暗底块与红色叉标。 */

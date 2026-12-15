@@ -9,9 +9,15 @@
  * 严禁内部直接读取 Date，帧耗时完全由调用方注入的纯数字时钟回调 `nowMs` 度量。
  */
 
-import type { ConstructionKind, SyncBuilding, SyncConstruction } from '@city-link/protocol';
+import type {
+  ConstructionKind,
+  FacilityKind,
+  SyncBuilding,
+  SyncConstruction,
+} from '@city-link/protocol';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
+import { estimateFacilityDemolishImpact } from './facility-actions';
 import {
   collectOperationalNormalRoadTiles,
   decodeRoadLevelCode,
@@ -38,6 +44,7 @@ import {
   setZoneForestPaid,
   syncZonePatchesFromGrids,
   updateRoadSegment,
+  upsertFacility,
 } from './sim-state';
 import type { CitySimState, PendingZoneDemolition } from './sim-state';
 
@@ -63,6 +70,11 @@ export interface DemolitionFinalizedEvent {
   readonly constructionId: number;
   readonly objectId: number;
   readonly finalizedAt: number;
+  readonly facilityKind?: FacilityKind;
+  readonly facilitySubtype?: string;
+  readonly affectedBuildingCount?: number;
+  readonly affectedZoneTileCount?: number;
+  readonly affectedPopulation?: number;
 }
 
 /** 被征收或断路建筑搬空到期移除事件。 */
@@ -204,13 +216,32 @@ function activateCompletedRoadTarget(state: CitySimState, c: SyncConstruction): 
 
 function activateCompletedNonRoadTarget(
   state: CitySimState,
-  objectId: number,
+  c: SyncConstruction,
   finishAt: number,
+  simNowMs: number,
 ): boolean {
-  const facility = state.facilities.get(objectId);
+  const facility = state.facilities.get(c.objectId);
   if (facility) {
-    facility.status = 'active';
-    markFacilityDerivedDirty(state);
+    const pending = state.pendingFacilityUpgrades.get(c.id);
+    if (pending?.facilityId === facility.id) {
+      upsertFacility(state, {
+        ...facility,
+        subtype: pending.toSubtype,
+        level: pending.toLevel,
+        anchorX: pending.toAnchorX,
+        anchorY: pending.toAnchorY,
+        width: pending.toWidth,
+        depth: pending.toDepth,
+        status: 'active',
+        finishAt,
+      });
+      if (simNowMs > c.undoUntil) {
+        state.pendingFacilityUpgrades.delete(c.id);
+      }
+    } else {
+      facility.status = 'active';
+      markFacilityDerivedDirty(state);
+    }
     if (
       facility.kind === 'transport_facility' &&
       (facility.subtype === 'ramp' || facility.subtype === 'interchange')
@@ -219,7 +250,7 @@ function activateCompletedNonRoadTarget(
     }
     return true;
   }
-  const building = state.buildings.get(objectId);
+  const building = state.buildings.get(c.objectId);
   if (building) {
     building.status = 'active';
     building.statusSince = finishAt;
@@ -233,6 +264,7 @@ function activateCompletedTarget(
   state: CitySimState,
   c: SyncConstruction,
   finishAt: number,
+  simNowMs: number,
   completedConstructionIds: Set<number>,
 ): boolean {
   if (!needsCompletionActivation(state, c, completedConstructionIds)) {
@@ -241,7 +273,7 @@ function activateCompletedTarget(
   completedConstructionIds.add(c.id);
   if (isClearForestConstruction(c)) return true;
   if (activateCompletedRoadTarget(state, c)) return true;
-  return activateCompletedNonRoadTarget(state, c.objectId, finishAt);
+  return activateCompletedNonRoadTarget(state, c, finishAt, simNowMs);
 }
 
 function removeDemolishedTarget(state: CitySimState, objectId: number): boolean {
@@ -292,6 +324,10 @@ function processSingleConstruction(
   const { simNowMs, config, events, completedConstructionIds } = ctx;
   if (c.kind === 'demolish') {
     if (c.undoUntil < simNowMs) {
+      const targetFac = state.facilities.get(c.objectId);
+      const impact = targetFac
+        ? estimateFacilityDemolishImpact(state, targetFac, config)
+        : undefined;
       const removedRoad = removeDemolishedTarget(state, c.objectId);
       removeConstruction(state, c.id);
       events.push({
@@ -299,6 +335,15 @@ function processSingleConstruction(
         constructionId: c.id,
         objectId: c.objectId,
         finalizedAt: simNowMs,
+        ...(impact
+          ? {
+              facilityKind: impact.kind,
+              facilitySubtype: impact.subtype,
+              affectedBuildingCount: impact.affectedBuildingCount,
+              affectedZoneTileCount: impact.affectedZoneTileCount,
+              affectedPopulation: impact.affectedPopulation,
+            }
+          : {}),
       });
       return removedRoad;
     }
@@ -306,7 +351,7 @@ function processSingleConstruction(
   }
   if (c.finishAt > simNowMs) return false;
 
-  if (activateCompletedTarget(state, c, c.finishAt, completedConstructionIds)) {
+  if (activateCompletedTarget(state, c, c.finishAt, simNowMs, completedConstructionIds)) {
     const durationMs = Math.max(0, c.finishAt - c.startedAt);
     const thresholdMs = config.time.operation.completionMailThresholdSec * 1_000;
     events.push({

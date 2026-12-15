@@ -15,7 +15,7 @@ import { drawDashedIsoDiamond, drawProgressRing, traceIsoDiamond } from './road-
 import { sampleTileHeightInfo, tileCenterToWorld } from './road-projection';
 import { adjustBrightness, blendRgb } from './terrain-raster';
 
-interface FootprintQuad {
+export interface FootprintQuad {
   readonly topX: number;
   readonly topY: number;
   readonly rightX: number;
@@ -552,15 +552,16 @@ function packBakedBuildingValue(b: ReadonlyBuildingRenderItem): number {
 
 const BAKED_BUILDING_TILE_COUNT = MAP_SIZE * MAP_SIZE;
 
-function fillBakedBuildingFootprint(
+/** 将矩形占地写入预画图集颜色查找表（供楼宇与设施共用）。 */
+export function fillBakedRectFootprint(
   byTile: Int32Array,
-  b: ReadonlyBuildingRenderItem,
+  rect: { anchorX: number; anchorY: number; width: number; depth: number },
   packed: number,
 ): void {
-  for (let dy = 0; dy < b.depth; dy += 1) {
-    const row = (b.anchorY + dy) * MAP_SIZE;
-    for (let dx = 0; dx < b.width; dx += 1) {
-      const idx = row + b.anchorX + dx;
+  for (let dy = 0; dy < rect.depth; dy += 1) {
+    const row = (rect.anchorY + dy) * MAP_SIZE;
+    for (let dx = 0; dx < rect.width; dx += 1) {
+      const idx = row + rect.anchorX + dx;
       if (idx >= 0 && idx < BAKED_BUILDING_TILE_COUNT) {
         byTile[idx] = packed;
       }
@@ -583,7 +584,7 @@ export function buildBakedBuildingColorLookup(
   byTile.fill(-1);
   for (const b of snapshot.buildings) {
     const packed = packBakedBuildingValue(b);
-    if (packed >= 0) fillBakedBuildingFootprint(byTile, b, packed);
+    if (packed >= 0) fillBakedRectFootprint(byTile, b, packed);
   }
   return (tileIndex) => byTile[tileIndex] ?? -1;
 }
