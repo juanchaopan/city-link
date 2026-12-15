@@ -20,7 +20,13 @@ import { floorDiv, mulDivCeil, mulDivFloor } from './fixed-math';
 import { decodeCitySave, encodeCitySave, exportCitySave } from './save-codec';
 import { SimScheduler } from './scheduler';
 import { computeCityMaintenanceBreakdown } from './service-coverage';
-import { addRoadSegment, createCitySimState, upsertBuilding, upsertFacility } from './sim-state';
+import {
+  addRoadSegment,
+  createCitySimState,
+  exportClearedForestRuns,
+  upsertBuilding,
+  upsertFacility,
+} from './sim-state';
 import { computeVerifiedTotals } from './sync-costs';
 import { MAX_INCOMING_FACILITY_BRUSH_TILES } from './sync-facility-verify';
 import {
@@ -2736,5 +2742,273 @@ describe('服务端设施权威核验（sync-facility-verify）', () => {
     });
     expect(resCpDos.nextVerifiedState.objects).toHaveLength(0);
     expect(resCpDos.audit.reasons).toContain('FACILITY_TERRAIN_INVALID');
+  });
+
+  it('同 ID 重复 64×64 公园受 16,384 刷子预算拦截（无同占地豁免）', () => {
+    const t0 = 1_700_000_000_000;
+    const flatTerrain: SimTerrainView = {
+      size: 256,
+      heights: new Uint8Array(257 * 257).fill(1),
+      surface: new Uint8Array(256 * 256).fill(TERRAIN_SURFACE.LAND),
+    };
+    const existingPark = makeFac({
+      id: 8300,
+      kind: 'park',
+      subtype: 'park',
+      anchorX: 0,
+      anchorY: 0,
+      width: 64,
+      depth: 64,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    const baseState = createEmptyVerifiedState();
+    baseState.objects = [existingPark];
+
+    // 1,000 条与既有 64×64 公园完全同 ID、同占地的重复上报，以及末尾 1 条合法 1×1 新公园：
+    // 前 4 条重复上报即耗尽 4 × 4,096 = 16,384 格预算，第 5..1,000 条与末尾新公园均被 FACILITY_REJECTED 拦下
+    const dupSpam: SyncFacilityObject[] = Array.from({ length: 1_000 }, () => ({
+      ...existingPark,
+    }));
+    const trailingPark = makeFac({
+      id: 8301,
+      kind: 'park',
+      subtype: 'park',
+      anchorX: 70,
+      anchorY: 0,
+      width: 1,
+      depth: 1,
+      status: 'constructing',
+      startedAt: t0,
+      finishAt: t0 + 10_000,
+    });
+
+    const res = verifySyncBatch({
+      verifiedState: baseState,
+      cityMeta: makeCityMeta({ level: 10, lastSyncAt: t0 }),
+      request: makeSyncRequest({
+        changes: emptyChanges({ objectsUpsert: [...dupSpam, trailingPark] }),
+      }),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+      terrain: flatTerrain,
+    });
+
+    expect(res.audit.reasons).toContain('FACILITY_REJECTED');
+    expect(res.nextVerifiedState.objects.map((o) => o.id)).toEqual([8300]);
+  });
+
+  it('超时按比例取消换厂按退款差额决定清林回滚，与客户端 cancelFacilityConstruction 一致', () => {
+    const t0 = 1_700_000_000_000;
+    const perTile = BALANCE_CONFIG_V1.money.clearForestPerTile;
+
+    // 场景 A（升级 Lv1→Lv2 扩容 5 格森林）：超时取消退款 <= 设施本体差价，客户端与服务端均回滚 0 格清林
+    const terrainA = createRichTestTerrain();
+    paintForestExpansion(terrainA);
+    const clientA = createCitySimState({ level: 6, money: 50_000_000 });
+    const lv1Plant = makeFac({
+      id: 8400,
+      kind: 'utility_plant',
+      subtype: 'thermalPowerPlant',
+      level: 1,
+      anchorX: 20,
+      anchorY: 20,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: t0 - 600_000,
+      finishAt: t0 - 570_000,
+    });
+    upsertFacility(clientA, lv1Plant);
+    const baseStateA = createEmptyVerifiedState();
+    baseStateA.objects = [lv1Plant];
+
+    const upCommit = commitPlaceFacility(
+      clientA,
+      terrainA,
+      {
+        kind: 'utility_plant',
+        subtype: 'thermalPowerPlant',
+        level: 2,
+        anchorX: 20,
+        anchorY: 20,
+        cityClimate: 'temperate',
+      },
+      t0,
+    );
+    expect(upCommit.ok).toBe(true);
+    if (!upCommit.ok) return;
+    expect(upCommit.syncDelta.clearedForestTiles).toBe(5);
+
+    const b1A = verifySyncBatch({
+      verifiedState: baseStateA,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: t0 }),
+      request: makeSyncRequest({
+        moneyDelta: upCommit.syncDelta.moneyDelta,
+        expenseReported: upCommit.syncDelta.expenseReported,
+        changes: emptyChanges({
+          objectsUpsert: upCommit.syncDelta.objectsUpsert,
+          constructionsUpsert: upCommit.syncDelta.constructionsUpsert,
+          clearedForestTiles: upCommit.syncDelta.clearedForestTiles,
+        }),
+      }),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+      terrain: terrainA,
+      cityClimate: 'temperate',
+    });
+    expect(b1A.audit.clipped).toBe(false);
+    expect(b1A.nextVerifiedState.clearedForestRuns).toEqual(
+      exportClearedForestRuns(clientA.clearedForestBits),
+    );
+
+    const cancelAtA = t0 + 20_000;
+    const cancelA = cancelFacilityConstruction(clientA, upCommit.constructionId, cancelAtA);
+    expect(cancelA.ok).toBe(true);
+    if (!cancelA.ok) return;
+    expect(cancelA.fullRefund).toBe(false);
+    expect(cancelA.syncDelta.rolledBackForestTiles).toBe(0);
+    expect(clientA.clearedForestTiles).toBe(5);
+
+    const maintA = floorDiv(
+      b1A.nextVerifiedState.totals.hourlyMaintenanceFloor *
+        floorDiv(cancelAtA - t0, BALANCE_CONFIG_V1.time.calendar.secPerGameHour),
+      1_000,
+    );
+    const b2A = verifySyncBatch({
+      verifiedState: b1A.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: t0 }),
+      request: makeSyncRequest({
+        syncSeq: 1,
+        moneyDelta: cancelA.syncDelta.moneyDelta - maintA,
+        changes: emptyChanges({
+          objectsUpsert: cancelA.syncDelta.objectsUpsert,
+          constructionsCancel: {
+            cancelledIds: cancelA.syncDelta.cancelledConstructionIds,
+            clientCancelledBorderConstructionIds: [],
+          },
+        }),
+      }),
+      serverNow: cancelAtA,
+      newlyAppliedCredits: [],
+      terrain: terrainA,
+      cityClimate: 'temperate',
+    });
+    expect(b2A.adjustDelta).toBe(0);
+    expect(b2A.nextVerifiedState.clearedForestRuns).toEqual(
+      exportClearedForestRuns(clientA.clearedForestBits),
+    );
+    expect(b2A.nextVerifiedState.clearedForestRuns.reduce((s, r) => s + r.count, 0)).toBe(5);
+
+    // 场景 B（降级 Lv2→Lv1 偏移落在新 2 格森林，设施差价为 0）：超时部分退款按 ceilDiv 精确回滚 1 格，两端完全一致
+    const terrainB = createRichTestTerrain();
+    terrainB.surface[tileIndexOf(23, 20, 256)] = encodeTerrainSurfaceByte(
+      TERRAIN_SURFACE.LAND,
+      true,
+      0,
+    );
+    terrainB.surface[tileIndexOf(23, 21, 256)] = encodeTerrainSurfaceByte(
+      TERRAIN_SURFACE.LAND,
+      true,
+      0,
+    );
+    const clientB = createCitySimState({ level: 6, money: 50_000_000 });
+    const lv2Plant = makeFac({
+      id: 8401,
+      kind: 'utility_plant',
+      subtype: 'thermalPowerPlant',
+      level: 2,
+      anchorX: 20,
+      anchorY: 20,
+      width: 3,
+      depth: 3,
+      status: 'active',
+      startedAt: t0 - 600_000,
+      finishAt: t0 - 300_000,
+    });
+    upsertFacility(clientB, lv2Plant);
+    const baseStateB = createEmptyVerifiedState();
+    baseStateB.objects = [lv2Plant];
+
+    const downCommit = commitPlaceFacility(
+      clientB,
+      terrainB,
+      {
+        kind: 'utility_plant',
+        subtype: 'thermalPowerPlant',
+        level: 1,
+        anchorX: 22,
+        anchorY: 20,
+        cityClimate: 'temperate',
+      },
+      t0,
+    );
+    expect(downCommit.ok).toBe(true);
+    if (!downCommit.ok) return;
+    expect(downCommit.syncDelta.clearedForestTiles).toBe(2);
+    expect(downCommit.syncDelta.moneyDelta).toBe(-2 * perTile);
+
+    const b1B = verifySyncBatch({
+      verifiedState: baseStateB,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: t0 }),
+      request: makeSyncRequest({
+        moneyDelta: downCommit.syncDelta.moneyDelta,
+        expenseReported: downCommit.syncDelta.expenseReported,
+        changes: emptyChanges({
+          objectsUpsert: downCommit.syncDelta.objectsUpsert,
+          constructionsUpsert: downCommit.syncDelta.constructionsUpsert,
+          clearedForestTiles: downCommit.syncDelta.clearedForestTiles,
+        }),
+      }),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+      terrain: terrainB,
+      cityClimate: 'temperate',
+    });
+    expect(b1B.audit.clipped).toBe(false);
+    expect(b1B.nextVerifiedState.clearedForestRuns).toEqual(
+      exportClearedForestRuns(clientB.clearedForestBits),
+    );
+
+    const cancelAtB = t0 + 20_000;
+    const cancelB = cancelFacilityConstruction(clientB, downCommit.constructionId, cancelAtB);
+    expect(cancelB.ok).toBe(true);
+    if (!cancelB.ok) return;
+    expect(cancelB.fullRefund).toBe(false);
+    expect(cancelB.refunded).toBeGreaterThan(0);
+    expect(cancelB.refunded).toBeLessThan(perTile);
+    expect(cancelB.syncDelta.rolledBackForestTiles).toBe(1);
+    expect(clientB.clearedForestTiles).toBe(1);
+
+    const maintB = floorDiv(
+      b1B.nextVerifiedState.totals.hourlyMaintenanceFloor *
+        floorDiv(cancelAtB - t0, BALANCE_CONFIG_V1.time.calendar.secPerGameHour),
+      1_000,
+    );
+    const b2B = verifySyncBatch({
+      verifiedState: b1B.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: t0 }),
+      request: makeSyncRequest({
+        syncSeq: 1,
+        moneyDelta: cancelB.syncDelta.moneyDelta - maintB,
+        changes: emptyChanges({
+          objectsUpsert: cancelB.syncDelta.objectsUpsert,
+          constructionsCancel: {
+            cancelledIds: cancelB.syncDelta.cancelledConstructionIds,
+            clientCancelledBorderConstructionIds: [],
+          },
+        }),
+      }),
+      serverNow: cancelAtB,
+      newlyAppliedCredits: [],
+      terrain: terrainB,
+      cityClimate: 'temperate',
+    });
+    expect(b2B.adjustDelta).toBe(0);
+    expect(b2B.nextVerifiedState.clearedForestRuns).toEqual(
+      exportClearedForestRuns(clientB.clearedForestBits),
+    );
+    expect(b2B.nextVerifiedState.clearedForestRuns.reduce((s, r) => s + r.count, 0)).toBe(1);
   });
 });

@@ -738,16 +738,42 @@ function doesRectOverlapOtherFacility(
   return false;
 }
 
+function computeUpgradeMaxForestRollback(
+  tileCount: number,
+  prev: SyncConstruction,
+  refund: number,
+  ctx: ConstructionsCancelContext,
+): number {
+  if (ctx.serverNow <= prev.undoUntil || (ctx.serverCancelledIds?.has(prev.id) ?? false)) {
+    return tileCount;
+  }
+  const perTile = ctx.config.money.clearForestPerTile;
+  const facilityOnlyCostFloor = Math.max(0, prev.paid - tileCount * perTile);
+  if (perTile <= 0 || refund <= facilityOnlyCostFloor) {
+    return 0;
+  }
+  return Math.min(tileCount, ceilDiv(refund - facilityOnlyCostFloor, perTile));
+}
+
 function rollbackUpgradeClearedForestTiles(
   rollback: VerifiedFacilityUpgradeRollback | undefined,
+  prev: SyncConstruction,
+  refund: number,
   ctx: ConstructionsCancelContext,
 ): void {
   if (!rollback || rollback.clearedForestTiles.length === 0) return;
+  const maxRollback = computeUpgradeMaxForestRollback(
+    rollback.clearedForestTiles.length,
+    prev,
+    refund,
+    ctx,
+  );
+  if (maxRollback <= 0) return;
   const rollbackTiles = selectRollbackRoadForestTiles(
     rollback.clearedForestTiles,
     ctx.roadsMap,
     ctx.objectsMap,
-    rollback.clearedForestTiles.length,
+    maxRollback,
   );
   for (const tile of rollbackTiles) {
     ctx.clearedForestSet.delete(tile);
@@ -783,7 +809,7 @@ function cancelFacilityUpgradeConstruction(
   ctx.upgradeRollbacksMap.delete(prev.id);
   if (obj.status === 'upgrading') {
     ctx.objectsMap.set(prev.objectId, { ...obj, status: 'active' });
-    rollbackUpgradeClearedForestTiles(rollback, ctx);
+    rollbackUpgradeClearedForestTiles(rollback, prev, refund, ctx);
     return refund;
   }
   if (!canRollbackCompletedPlantUpgrade(prev, obj, rollback, ctx)) {
@@ -799,7 +825,7 @@ function cancelFacilityUpgradeConstruction(
     width: rollback.fromWidth,
     depth: rollback.fromDepth,
   });
-  rollbackUpgradeClearedForestTiles(rollback, ctx);
+  rollbackUpgradeClearedForestTiles(rollback, prev, refund, ctx);
   return refund;
 }
 
@@ -1418,27 +1444,12 @@ function settleAcceptedFacilityOutcome(
   params.objectsMap.set(outcome.verified.id, outcome.verified);
 }
 
-function isSameBrushFootprint(
-  raw: SyncFacilityObject,
-  prev: SyncFacilityObject | undefined,
-): boolean {
-  if (!prev) return false;
-  return (
-    prev.kind === raw.kind &&
-    prev.anchorX === raw.anchorX &&
-    prev.anchorY === raw.anchorY &&
-    prev.width === raw.width &&
-    prev.depth === raw.depth
-  );
-}
-
 function tryReserveBrushTileBudget(
   raw: SyncFacilityObject,
-  prev: SyncFacilityObject | undefined,
   budget: { used: number; max: number },
   clips: ClipCollector,
 ): boolean {
-  if (!isBrushFacilityKind(raw.kind) || isSameBrushFootprint(raw, prev)) return true;
+  if (!isBrushFacilityKind(raw.kind)) return true;
   const area = Math.max(0, raw.width) * Math.max(0, raw.depth);
   if (budget.used + area > budget.max) {
     clips.add('FACILITY_REJECTED');
@@ -1499,7 +1510,7 @@ function applyFacilityChanges(
       clips.add('FACILITY_REJECTED');
       continue;
     }
-    if (!tryReserveBrushTileBudget(raw, prev, brushBudget, clips)) continue;
+    if (!tryReserveBrushTileBudget(raw, brushBudget, clips)) continue;
     if (!validateFacilityUpsertAllowed(raw, verifyCtx, clips)) continue;
     const outcome = verifySingleFacility(
       raw,
