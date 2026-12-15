@@ -835,4 +835,202 @@ describe('city-sim-bridge 城市模拟桥接层', () => {
     expect(expired.syncChanges?.buildingsRemove).toEqual([401]);
     expect(st.buildings.has(401)).toBe(false);
   });
+
+  it('旧档读档与 syncMeta 升级校准 serviceGrace；奖励建筑须连路生效；道路完工/拆除即时刷新动态环境', () => {
+    const terrain = makeFlatTerrain();
+    // 1. 构造不带 serviceGrace 的旧档（模拟 v1-v3 升级读档）
+    const oldSave = createInitialCitySave({ money: 5_000_000 });
+    delete oldSave.serviceGrace;
+
+    const restoredLv4 = createCitySimSession({
+      terrain,
+      initialSave: oldSave,
+      level: 4,
+      clockOriginMs: 0,
+    });
+    expect(restoredLv4.getState().serviceGrace.police.unlocked).toBe(true);
+    expect(restoredLv4.getState().serviceGrace.fire.unlocked).toBe(true);
+    expect(restoredLv4.getState().serviceGrace.hospital.unlocked).toBe(true);
+    expect(restoredLv4.getState().serviceGrace.gas.unlocked).toBe(true);
+
+    // loadSave 传入更高城市等级同样校准 serviceGrace；syncMeta 升级时解锁对应等待期
+    const lv1Session = createCitySimSession({ terrain, level: 1, clockOriginMs: 0 });
+    expect(lv1Session.getState().serviceGrace.police.unlocked).toBe(false);
+    lv1Session.syncMeta({ level: 3 });
+    expect(lv1Session.getState().serviceGrace.police.unlocked).toBe(true);
+    expect(lv1Session.getState().serviceGrace.fire.unlocked).toBe(true);
+    expect(lv1Session.getState().serviceGrace.hospital.unlocked).toBe(false);
+    lv1Session.loadSave(oldSave, { level: 4 });
+    expect(lv1Session.getState().serviceGrace.hospital.unlocked).toBe(true);
+
+    // 2. 农业科技园 / 职业技术学院未连路时不生效，连路后生效
+    const rewSession = createCitySimSession({
+      terrain,
+      level: 8,
+      money: 5_000_000,
+      clockOriginMs: 0,
+    });
+    const rewSt = rewSession.getState();
+    addRoadSegment(rewSt, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 10 }, (_, i) => tileIndexOf(10 + i, 10, SIM_MAP_SIZE)),
+      status: 'active',
+    });
+    // 未连路的奖励建筑（远离道路）
+    upsertFacility(rewSt, {
+      id: 701,
+      kind: 'reward_building',
+      subtype: 'agri_tech_park',
+      level: 1,
+      anchorX: 40,
+      anchorY: 40,
+      width: 4,
+      depth: 4,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    upsertFacility(rewSt, {
+      id: 702,
+      kind: 'reward_building',
+      subtype: 'vocational_college',
+      level: 1,
+      anchorX: 50,
+      anchorY: 50,
+      width: 4,
+      depth: 4,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    upsertBuilding(rewSt, {
+      id: 710,
+      type: 'agricultural',
+      anchorX: 12,
+      anchorY: 11,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'grainFarm',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 2,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [20, 20, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    upsertBuilding(rewSt, {
+      id: 711,
+      type: 'industrial',
+      anchorX: 15,
+      anchorY: 11,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'heavyIndustry',
+      variant: 0,
+      styleSeed: 2,
+      growthCount: 1,
+      density: 'low',
+      stars: 3,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [0, 0, 20, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    rewSt.jobAssignments.push(
+      {
+        residentialId: 900,
+        employerId: 710,
+        edu: 1,
+        count: 20,
+        transitRatioBps: 0,
+        commuteMinutes: 5,
+      },
+      {
+        residentialId: 900,
+        employerId: 711,
+        edu: 0,
+        count: 10,
+        transitRatioBps: 0,
+        commuteMinutes: 5,
+      },
+    );
+    rebuildRoadGridAndGraph(rewSt);
+    rewSession.notifyStateMutated(undefined, 1_000, { refreshDerived: true });
+
+    const farmDisconnected = rewSession
+      .getRenderSnapshot(1_000)
+      .buildings.find((b) => b.id === 710);
+    const indBld = rewSt.buildings.get(711);
+    if (!farmDisconnected || !indBld) throw new Error('expected buildings 710 and 711');
+    const indDisconnected = rewSession.projectBuildingsForSync([indBld])[0];
+    expect(indDisconnected?.jobsByStars).toEqual([0, 0, 0, 0]);
+
+    // 将两座奖励建筑铺路连通后，农业产量 +35% 且职业技术学院溢出补位生效
+    addRoadSegment(rewSt, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [tileIndexOf(39, 40, SIM_MAP_SIZE), tileIndexOf(39, 41, SIM_MAP_SIZE)],
+      status: 'active',
+    });
+    addRoadSegment(rewSt, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [tileIndexOf(49, 50, SIM_MAP_SIZE), tileIndexOf(49, 51, SIM_MAP_SIZE)],
+      status: 'active',
+    });
+    rebuildRoadGridAndGraph(rewSt);
+    rewSession.notifyStateMutated(undefined, 2_000, { refreshDerived: true });
+    const farmConnected = rewSession.getRenderSnapshot(2_000).buildings.find((b) => b.id === 710);
+    const indConnected = rewSession.projectBuildingsForSync([indBld])[0];
+    if (!farmConnected) throw new Error('expected farmConnected');
+    expect(farmConnected.dailyOutput).toBeGreaterThan(farmDisconnected.dailyOutput);
+    expect(indConnected?.jobsByStars).toEqual([0, 0, 10, 0]);
+
+    // 3. 高速公路完工与拆除到期后，不等待整点即立刻刷新动态环境噪音场
+    const hwSession = createCitySimSession({
+      terrain,
+      level: 8,
+      money: 5_000_000,
+      clockOriginMs: 0,
+      enableHourlyPipeline: false,
+    });
+    const hwSt = hwSession.getState();
+    const hwPlan = previewRoadPlan(hwSt, toSimTerrainView(terrain), {
+      grade: 'highway',
+      elevated: false,
+      waypoints: [
+        { x: 20, y: 20 },
+        { x: 25, y: 20 },
+      ],
+    });
+    const hwCommit = commitRoadPlan(hwSt, toSimTerrainView(terrain), hwPlan, 1_000);
+    expect(hwCommit.ok).toBe(true);
+    if (!hwCommit.ok) return;
+    hwSession.notifyStateMutated(undefined, 1_000, { refreshDerived: true });
+    const nearbyTile = tileIndexOf(22, 21, SIM_MAP_SIZE);
+    expect(hwSession.getRenderSnapshot(1_000).envNoiseGrid[nearbyTile]).toBe(0);
+
+    // 推进到高速完工（未跑任何整点步）→ 立即出现高速噪音
+    const hwCid = hwCommit.createdConstructionIds[0];
+    const hwConst = hwCid !== undefined ? hwSt.constructions.get(hwCid) : undefined;
+    if (!hwConst) throw new Error('expected highway construction');
+    hwSession.stepFrame(hwConst.finishAt + 100);
+    expect(
+      hwSession.getRenderSnapshot(hwConst.finishAt + 100).envNoiseGrid[nearbyTile],
+    ).toBeLessThan(0);
+
+    // 拆除该高速并推进过 10s 撤销窗 → 立即清空高速噪音
+    const demPrev = previewDemolish(hwSt, { roadSegmentIds: hwCommit.createdRoadIds });
+    const demRes = commitDemolish(hwSt, demPrev, hwConst.finishAt + 200);
+    expect(demRes.ok).toBe(true);
+    if (!demRes.ok) return;
+    hwSession.stepFrame(hwConst.finishAt + 12_000);
+    expect(hwSession.getRenderSnapshot(hwConst.finishAt + 12_000).envNoiseGrid[nearbyTile]).toBe(0);
+  });
 });

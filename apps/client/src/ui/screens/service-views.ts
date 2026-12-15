@@ -335,6 +335,25 @@ function renderServiceSubRow(params: {
   }
 }
 
+function buildServiceViewRenderKey(
+  params: ServiceViewUpdateParams,
+  metrics: UiLayoutMetrics,
+): string {
+  return [
+    params.mode,
+    params.serviceSubMode,
+    params.cityLevel,
+    params.wasteStatus.handlingRateBps,
+    params.wasteStatus.handledPopulation,
+    params.wasteStatus.totalCapacity,
+    metrics.width,
+    metrics.height,
+    metrics.top,
+    metrics.bottom,
+    metrics.capsuleBottom,
+  ].join('|');
+}
+
 /** 创建 F2 / F2a / F2b / F3 / F5 / F6 数据视图 UI（顶栏返回与视图名、无资金、分项/图例/垃圾率条）。 */
 export function createServiceViewUi(
   metrics: UiLayoutMetrics,
@@ -360,9 +379,15 @@ export function createServiceViewUi(
     SERVICE_SUB_MODE_DEFS.length * TAB_DIAMETER + (SERVICE_SUB_MODE_DEFS.length - 1) * TAB_GAP;
   const tabStartX = Math.max(space.s, Math.round((metrics.width - totalTabsW) / 2));
 
+  let lastRenderKey: string | null = null;
+
   return {
     view,
     update(params) {
+      const renderKey = buildServiceViewRenderKey(params, metrics);
+      if (renderKey === lastRenderKey) return;
+      lastRenderKey = renderKey;
+
       for (const c of titleLayer.removeChildren()) c.destroy({ children: true });
       for (const c of subLayer.removeChildren()) c.destroy({ children: true });
       for (const c of legendLayer.removeChildren()) c.destroy({ children: true });

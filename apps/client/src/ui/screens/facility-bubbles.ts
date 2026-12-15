@@ -395,6 +395,7 @@ export function createParkBubbleContent(detail: ParkInspectDetail): BubbleConten
   infoText.position.set(barX + barW + 8, 45);
 
   content.addChild(g, title, infoText);
+  if (!detail.connected) attachDisconnectedTag(content, width - space.m, 12);
   return { content, width, height };
 }
 
@@ -426,6 +427,15 @@ function drawWasteCapacityRing(
   drawRecycleIcon(g, cx, cy, 0.95);
 }
 
+/** 判断 E12 垃圾处理用地气泡是否处于告警过载态（全城有垃圾缺口或该块已满载）。 */
+export function isWasteSiteOverloaded(detail: WasteSiteInspectDetail): boolean {
+  return (
+    detail.cityShortfallBps > 0 ||
+    detail.cityHandlingRateBps < 10_000 ||
+    (detail.capacity > 0 && detail.handledPopulation >= detail.capacity)
+  );
+}
+
 /** 创建 E12 垃圾处理用地气泡：容量环（已处理人数 / 总容量）与每天维护费。 */
 export function createWasteSiteBubbleContent(detail: WasteSiteInspectDetail): BubbleContentResult {
   const width = 236;
@@ -444,7 +454,7 @@ export function createWasteSiteBubbleContent(detail: WasteSiteInspectDetail): Bu
   title.position.set(38, 12);
 
   const ratio = detail.capacity > 0 ? Math.min(1, detail.handledPopulation / detail.capacity) : 0;
-  const overloaded = detail.handlingRateBps < 10_000;
+  const overloaded = isWasteSiteOverloaded(detail);
   drawWasteCapacityRing(g, { cx: 34, cy: 68, ringR: 20, ratio01: ratio, overloaded });
 
   const capText = createText(

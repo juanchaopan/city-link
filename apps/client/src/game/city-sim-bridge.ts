@@ -71,6 +71,7 @@ import {
   type SimTerrainView,
   type SimTickResult,
   snapshotCitySimState,
+  syncServiceGraceForCityLevel,
   type TaxRateByClass,
   tileIndexOf,
   tileXOf,
@@ -217,6 +218,7 @@ export interface CompletionFlashItem {
 /** 供 render 与 ui 层只读消费的城市道路/分区/楼宇/设施/人口/满意度/环境快照。 */
 export interface ReadonlyRoadRenderSnapshot {
   readonly version: number;
+  readonly listVersion: number;
   readonly money: number;
   readonly level: number;
   readonly xp: number;
@@ -648,10 +650,17 @@ function recordDirtyTiles(rt: SessionRuntime, tiles: Iterable<number>): DirtyChu
   return chunks;
 }
 
-function applyMetaPatch(state: CitySimState, patch?: CitySimMetaPatch): void {
+function applyMetaPatch(
+  state: CitySimState,
+  patch: CitySimMetaPatch | undefined,
+  config: BalanceConfig,
+): void {
   if (!patch) return;
   if (patch.money !== undefined) state.money = patch.money;
-  if (patch.level !== undefined) state.level = patch.level;
+  if (patch.level !== undefined) {
+    state.level = patch.level;
+    syncServiceGraceForCityLevel(state, config);
+  }
   if (patch.xp !== undefined) state.xp = patch.xp;
   if (patch.saveSeq !== undefined) state.saveSeq = patch.saveSeq;
   if (patch.creditsApplied !== undefined) state.creditsApplied = patch.creditsApplied;
@@ -808,12 +817,31 @@ function isStaticListsCacheFresh(rt: SessionRuntime, cached: CachedStaticRenderL
   );
 }
 
+function hasDirtyDerivedFields(st: CitySimState): boolean {
+  return st.serviceCoverageDirty || st.utilitiesDirty || st.envDynamicDirty || st.roadGraphDirty;
+}
+
+function syncDerivedListsIfDirty(
+  st: CitySimState,
+  terrain: SimTerrainView,
+  config: BalanceConfig,
+): ServiceCoverageSummary {
+  const serviceCoverageSummary = ensureServiceCoverageFresh(st, config);
+  if (st.utilitiesDirty || st.roadGraphDirty) ensureUtilitiesFresh(st, config);
+  if (st.envDynamicDirty || st.roadGraphDirty) ensureEnvDynamicFresh(st, terrain, config);
+  return serviceCoverageSummary;
+}
+
 function getCachedStaticLists(rt: SessionRuntime): CachedStaticRenderLists {
-  if (rt.cachedStatic && isStaticListsCacheFresh(rt, rt.cachedStatic)) {
+  const st = rt.state;
+  if (
+    !hasDirtyDerivedFields(st) &&
+    rt.cachedStatic &&
+    isStaticListsCacheFresh(rt, rt.cachedStatic)
+  ) {
     return rt.cachedStatic;
   }
-  const st = rt.state;
-  const serviceCoverageSummary = ensureServiceCoverageFresh(st, rt.config);
+  const serviceCoverageSummary = syncDerivedListsIfDirty(st, rt.terrain, rt.config);
   const wasteStatus = computeWasteStatus(st, rt.config);
   const parkClusters = analyzeParkClusters(st, rt.terrain, rt.config);
   const disconnectedFacilityIds = getDisconnectedFacilityIds(st, rt.config);
@@ -896,6 +924,24 @@ function filterActiveBudgetEmojiEvents(
   return out;
 }
 
+function collectSnapshotConstructions(
+  state: CitySimState,
+  simNowMs: number,
+): {
+  readonly constructions: ReadonlyConstructionProgress[];
+  readonly byObjectId: Map<number, ReadonlyConstructionProgress>;
+} {
+  const constructions: ReadonlyConstructionProgress[] = [];
+  const byObjectId = new Map<number, ReadonlyConstructionProgress>();
+  for (const c of state.constructions.values()) {
+    const item = buildConstructionProgress(c, simNowMs);
+    constructions.push(item);
+    byObjectId.set(c.objectId, item);
+  }
+  constructions.sort((a, b) => a.constructionId - b.constructionId);
+  return { constructions, byObjectId };
+}
+
 function buildRenderSnapshot(rt: SessionRuntime, simNowMs: number): ReadonlyRoadRenderSnapshot {
   if (
     rt.cachedSnapshot &&
@@ -905,19 +951,12 @@ function buildRenderSnapshot(rt: SessionRuntime, simNowMs: number): ReadonlyRoad
     return rt.cachedSnapshot;
   }
 
-  const constructions: ReadonlyConstructionProgress[] = [];
-  const byObjectId = new Map<number, ReadonlyConstructionProgress>();
-  for (const c of rt.state.constructions.values()) {
-    const item = buildConstructionProgress(c, simNowMs);
-    constructions.push(item);
-    byObjectId.set(c.objectId, item);
-  }
-  constructions.sort((a, b) => a.constructionId - b.constructionId);
-
+  const { constructions, byObjectId } = collectSnapshotConstructions(rt.state, simNowMs);
   const staticLists = getCachedStaticLists(rt);
   const db = rt.state.demandBars;
   const snapshot: ReadonlyRoadRenderSnapshot = {
     version: rt.version,
+    listVersion: staticLists.listVersion,
     money: rt.state.money,
     level: rt.state.level,
     xp: rt.state.xp,
@@ -1005,7 +1044,7 @@ function captureTrackedBuildingMeta(
 function syncKnownBuildings(rt: SessionRuntime): void {
   rt.knownBuildings.clear();
   const workersByEdu = buildEmployerWorkersByEduMap(rt.state);
-  const hasVocational = hasActiveVocationalCollege(rt.state);
+  const hasVocational = hasActiveVocationalCollege(rt.state, rt.config);
   for (const b of rt.state.buildings.values()) {
     const employedJobs = projectEmployedJobsByStars(b, workersByEdu, hasVocational);
     rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b, employedJobs));
@@ -1079,8 +1118,12 @@ function getBufWorkersByEdu(
   return buf.workersByEdu;
 }
 
-function getBufHasVocational(state: CitySimState, buf: TickSyncBuffers): boolean {
-  buf.hasVocational ??= hasActiveVocationalCollege(state);
+function getBufHasVocational(
+  state: CitySimState,
+  buf: TickSyncBuffers,
+  config: BalanceConfig,
+): boolean {
+  buf.hasVocational ??= hasActiveVocationalCollege(state, config);
   return buf.hasVocational;
 }
 
@@ -1088,6 +1131,7 @@ function pushUniqueBuildingUpsert(
   state: CitySimState,
   buf: TickSyncBuffers,
   b: SyncBuilding,
+  config: BalanceConfig,
   employedJobs?: readonly [number, number, number, number],
 ): [number, number, number, number] {
   const jobs: [number, number, number, number] = employedJobs
@@ -1095,7 +1139,7 @@ function pushUniqueBuildingUpsert(
     : projectEmployedJobsByStars(
         b,
         getBufWorkersByEdu(state, buf),
-        getBufHasVocational(state, buf),
+        getBufHasVocational(state, buf, config),
       );
   if (buf.buildingsUpsertIds.has(b.id)) return jobs;
   buf.buildingsUpsertIds.add(b.id);
@@ -1137,7 +1181,12 @@ function finalizeTickSyncChanges(buf: TickSyncBuffers): Partial<SyncChanges> | n
   return hasAny ? (out as Partial<SyncChanges>) : null;
 }
 
-function collectCompletionSync(state: CitySimState, objectId: number, buf: TickSyncBuffers): void {
+function collectCompletionSync(
+  state: CitySimState,
+  objectId: number,
+  buf: TickSyncBuffers,
+  config: BalanceConfig,
+): void {
   const road = getRoadSegment(state, objectId);
   if (road) {
     buf.roadsUpsert.push({
@@ -1156,7 +1205,7 @@ function collectCompletionSync(state: CitySimState, objectId: number, buf: TickS
   }
   const bld = state.buildings.get(objectId);
   if (bld) {
-    pushUniqueBuildingUpsert(state, buf, bld);
+    pushUniqueBuildingUpsert(state, buf, bld, config);
   }
 }
 
@@ -1184,7 +1233,7 @@ function collectNewlyVacatingBuildings(
   const { vacating } = getNonActiveBuildingsCache(rt.state);
   for (const b of vacating) {
     if (!preVacating?.has(b.id)) {
-      const jobs = pushUniqueBuildingUpsert(rt.state, buf, b);
+      const jobs = pushUniqueBuildingUpsert(rt.state, buf, b, rt.config);
       rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b, jobs));
       dirtyTiles.push(...collectTilesForRect(b));
     }
@@ -1248,8 +1297,8 @@ function handleCompletedEvent(
 ): void {
   const tiles = collectObjectTiles(rt.state, objectId);
   out.dirtyTiles.push(...tiles);
-  collectCompletionSync(rt.state, objectId, out.buf);
-  if (rt.state.facilities.has(objectId)) {
+  collectCompletionSync(rt.state, objectId, out.buf, rt.config);
+  if (rt.state.facilities.has(objectId) || getRoadSegment(rt.state, objectId) !== undefined) {
     out.facilityMutated = true;
   }
   const completedBld = rt.state.buildings.get(objectId);
@@ -1257,7 +1306,7 @@ function handleCompletedEvent(
     const jobs = projectEmployedJobsByStars(
       completedBld,
       getBufWorkersByEdu(rt.state, out.buf),
-      getBufHasVocational(rt.state, out.buf),
+      getBufHasVocational(rt.state, out.buf, rt.config),
     );
     rt.knownBuildings.set(objectId, captureTrackedBuildingMeta(rt, completedBld, jobs));
   }
@@ -1310,6 +1359,9 @@ function handleDemolitionFinalizedEvent(
   if (info.kind === 'facility') {
     out.facilityMutated = true;
     pushDemolitionNotice(rt, objectId, info, simNowMs, out.notices);
+  }
+  if (info.kind === 'road') {
+    out.facilityMutated = true;
   }
   return recordDemolitionRemoval(info.kind, objectId, out.buf);
 }
@@ -1403,12 +1455,12 @@ function diffSingleHourlyBuilding(
   const employedJobs = projectEmployedJobsByStars(
     b,
     getBufWorkersByEdu(rt.state, out.buf),
-    getBufHasVocational(rt.state, out.buf),
+    getBufHasVocational(rt.state, out.buf, rt.config),
   );
   const prev = rt.knownBuildings.get(b.id);
   if (!prev) {
     out.dirtyTiles.push(...collectTilesForRect(b));
-    pushUniqueBuildingUpsert(rt.state, out.buf, b, employedJobs);
+    pushUniqueBuildingUpsert(rt.state, out.buf, b, rt.config, employedJobs);
     rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b, employedJobs));
     return true;
   }
@@ -1418,7 +1470,7 @@ function diffSingleHourlyBuilding(
   if (visual.starUp) pushStarUpgradeFlash(rt, b, simNowMs, out.starFlashes);
   if (visual.changed) out.dirtyTiles.push(...collectTilesForRect(b));
   if (visual.changed || popOrJobsChanged) {
-    pushUniqueBuildingUpsert(rt.state, out.buf, b, employedJobs);
+    pushUniqueBuildingUpsert(rt.state, out.buf, b, rt.config, employedJobs);
     rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b, employedJobs));
     return true;
   }
@@ -1451,7 +1503,7 @@ function diffNewlyVacatingStatusTransitions(rt: SessionRuntime, buf: TickSyncBuf
   for (const b of vacating) {
     const prev = rt.knownBuildings.get(b.id);
     if (prev?.status !== 'vacating') {
-      const jobs = pushUniqueBuildingUpsert(rt.state, buf, b);
+      const jobs = pushUniqueBuildingUpsert(rt.state, buf, b, rt.config);
       rt.knownBuildings.set(b.id, captureTrackedBuildingMeta(rt, b, jobs));
       transitioned = true;
     }
@@ -1712,12 +1764,18 @@ function createInitialState(
   config: BalanceConfig,
 ): CitySimState {
   if (options.initialSave) {
-    const loaded = restoreCitySimState(options.initialSave, config);
-    applyMetaPatch(loaded, {
-      ...(options.money !== undefined ? { money: options.money } : {}),
-      ...(options.level !== undefined ? { level: options.level } : {}),
-      ...(options.xp !== undefined ? { xp: options.xp } : {}),
-    });
+    const effectiveLevel = Math.max(1, options.level ?? 1);
+    const loaded = restoreCitySimState(options.initialSave, config, effectiveLevel);
+    applyMetaPatch(
+      loaded,
+      {
+        ...(options.money !== undefined ? { money: options.money } : {}),
+        ...(options.level !== undefined ? { level: options.level } : {}),
+        ...(options.xp !== undefined ? { xp: options.xp } : {}),
+      },
+      config,
+    );
+    syncServiceGraceForCityLevel(loaded, config);
     refreshDerivedFieldsAfterRestore(loaded, terrain, config);
     return loaded;
   }
@@ -1838,8 +1896,10 @@ function applyLoadedSave(
   save: CitySaveData,
   overrides?: CitySimMetaPatch,
 ): void {
-  rt.state = restoreCitySimState(save, rt.config);
-  applyMetaPatch(rt.state, overrides);
+  const effectiveLevel = Math.max(1, overrides?.level ?? rt.state.level);
+  rt.state = restoreCitySimState(save, rt.config, effectiveLevel);
+  applyMetaPatch(rt.state, overrides, rt.config);
+  syncServiceGraceForCityLevel(rt.state, rt.config);
   refreshDerivedFieldsAfterRestore(rt.state, rt.terrain, rt.config);
   rt.scheduler.initializeFromState(rt.state);
   rt.flashes.length = 0;
@@ -1953,7 +2013,7 @@ function createSessionExtraMethods(rt: SessionRuntime) {
     ...createSessionQueryMethods(rt),
     buildSyncSummaryReport: () => buildSyncSummaryReportFromState(rt.state),
     projectBuildingsForSync: (buildings: readonly SyncBuilding[]) =>
-      projectBuildingsForSync(rt.state, buildings),
+      projectBuildingsForSync(rt.state, buildings, rt.config),
     registerRealtimeStep: (name: string, run: SimStepHandler) => {
       rt.scheduler.registerRealtimeStep(name, run);
     },
@@ -1988,7 +2048,7 @@ export function createCitySimSession(options: CitySimSessionOptions): CitySimSes
     },
     syncMeta(patch) {
       const prevLevel = rt.state.level;
-      applyMetaPatch(rt.state, patch);
+      applyMetaPatch(rt.state, patch, rt.config);
       if (rt.state.level !== prevLevel) rt.listVersion += 1;
       rt.version += 1;
       emitSnapshot(rt, rt.lastSimNowMs ?? 0);

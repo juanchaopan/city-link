@@ -945,8 +945,9 @@ function attachQueueAndCycles(rt: SyncControllerRuntime): {
       rt.smoother.applyDelta(input.moneyDelta, rt.now(), { smooth: false });
     }
     rt.saveManager.markDirty();
-    const parts = rt.queue.enqueue(buildDraftFromInput(rt, input));
-    if (parts.length > 0) {
+    const draft = buildDraftFromInput(rt, input);
+    const parts = rt.queue.enqueue(draft);
+    if (draft.budgetByService) {
       rt.pendingBudgetByService = null;
     }
     if (

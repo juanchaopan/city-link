@@ -200,7 +200,7 @@ function createViewTrayItemButton(params: {
   if (unlocked) {
     drawViewTrayIcon(g, def.id, width / 2, 20);
   } else {
-    drawLockIcon(g, width / 2, 18, 0.95);
+    drawLockIcon(g, width / 2, 15, 0.85);
   }
   visual.addChild(g);
 
@@ -214,17 +214,17 @@ function createViewTrayItemButton(params: {
     false,
   );
   txt.anchor.set(0.5, 0.5);
-  txt.position.set(width / 2, unlocked ? 40 : 35);
+  txt.position.set(width / 2, unlocked ? 40 : 34);
   visual.addChild(txt);
 
   if (!unlocked) {
     const lvTxt = createText(
       `Lv${String(def.unlockLevel)}`,
-      { fill: color.grayText, fontSize: 10, fontWeight: 'bold' },
+      { fill: color.grayText, fontSize: fontSize.xs, fontWeight: 'bold' },
       false,
     );
     lvTxt.anchor.set(0.5, 0.5);
-    lvTxt.position.set(width / 2, 49);
+    lvTxt.position.set(width / 2, 48);
     visual.addChild(lvTxt);
   }
 

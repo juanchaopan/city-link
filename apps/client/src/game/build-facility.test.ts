@@ -1,6 +1,7 @@
 import type { BudgetByService, CitySyncResult, SyncBuilding } from '@city-link/protocol';
 import {
   addRoadSegment,
+  applyZoneBrush,
   BALANCE_CONFIG_V1,
   rebuildRoadGridAndGraph,
   recomputeEnvironmentField,
@@ -637,5 +638,98 @@ describe('Issue #32 工作单元 4：设施目录、D6/D15 建造换厂与刷子
     });
     expect(captured[0]?.expenseReported).toBe(step.hourlyMaintenanceDelta?.expenseReported);
     syncCtrl.dispose();
+  });
+
+  it('建在原分区格上的设施用推土机单点优先走单设施拆除预览与确认；取消设施扩建标脏外圈恢复森林格', () => {
+    // 1. 建在原分区格上的设施：单格点选推土机应命中单设施拆除而非被底层分区屏蔽
+    // 选 (32,21) 放在相邻分块 cx=2, cy=1，与 2×2 原厂 (30,21) 所在的 cx=1, cy=1 分属不同分块，
+    // 确保只有纳入 facilityConstructionForestMeta.clearedTiles 时 cx=2 才会被标脏！
+    const forestTile = tileIndexOf(32, 21, SIM_MAP_SIZE);
+    const terrain = makeFacilityTestTerrain({ forestTiles: [forestTile] });
+    const session = createCitySimSession({ terrain, level: 8, money: 50_000_000 });
+    const state = session.getState();
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 20 }, (_, i) => tileIndexOf(18 + i, 20, SIM_MAP_SIZE)),
+      status: 'active',
+    });
+    rebuildRoadGridAndGraph(state, BALANCE_CONFIG_V1);
+
+    const zoneRes = applyZoneBrush(
+      state,
+      session.getTerrainView(),
+      { zone: 'residential', densityCap: 'low', rect: { x0: 20, y0: 18, x1: 22, y1: 19 } },
+      BASE_TIME,
+      BALANCE_CONFIG_V1,
+    );
+    expect(zoneRes.ok).toBe(true);
+    const facTile = tileIndexOf(20, 18, SIM_MAP_SIZE);
+    expect(state.zoneGrid[facTile]).toBeGreaterThan(0);
+
+    upsertFacility(state, {
+      id: 410,
+      kind: 'public_service',
+      subtype: 'policeStation',
+      level: 1,
+      anchorX: 20,
+      anchorY: 18,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    session.notifyStateMutated(undefined, BASE_TIME, { refreshDerived: true });
+
+    const ctrl = createBuildController({ session, nowMs: () => BASE_TIME });
+    ctrl.selectTool('demolish');
+    ctrl.tapDemolishTile(20, 18);
+    const demSnap = ctrl.getSnapshot(BASE_TIME);
+    expect(demSnap.facilityDemolishPreview?.valid).toBe(true);
+    expect(demSnap.facilityDemolishPreview?.facility?.id).toBe(410);
+    expect(demSnap.zoneDemolishPreview).toBeNull();
+
+    const confirmDem = ctrl.confirmDemolish(BASE_TIME + 500);
+    expect(confirmDem.ok).toBe(true);
+    if (confirmDem.ok && 'kind' in confirmDem) {
+      expect(confirmDem.kind).toBe('facility_demolish');
+    }
+    expect(state.zoneGrid[facTile]).toBeGreaterThan(0);
+
+    // 2. 2×2 地下水厂 I (30,21) 升级为 3×3 地下水厂 II 清除跨分块外圈 (32,21) 森林后取消施工
+    upsertFacility(state, {
+      id: 420,
+      kind: 'utility_plant',
+      subtype: 'groundwaterPlant',
+      level: 1,
+      anchorX: 30,
+      anchorY: 21,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    session.notifyStateMutated(undefined, BASE_TIME + 1_000, { refreshDerived: true });
+    session.consumeDirtyChunks();
+
+    ctrl.selectTool('groundwater_plant_2');
+    ctrl.setFacilityPlacementAnchor(30, 21);
+    const upgradeRes = ctrl.confirmPreview(BASE_TIME + 2_000);
+    expect(upgradeRes.ok).toBe(true);
+    if (!upgradeRes.ok) return;
+    const upgradeCid = upgradeRes.createdConstructionIds[0];
+    if (upgradeCid === undefined) throw new Error('expected upgrade construction id');
+    expect(state.facilityConstructionForestMeta.get(upgradeCid)?.clearedTiles).toContain(
+      forestTile,
+    );
+
+    session.consumeDirtyChunks();
+    const cancelRes = ctrl.cancelConstructionSite(upgradeCid, BASE_TIME + 3_000);
+    expect(cancelRes.ok).toBe(true);
+    const dirtyChunks = session.consumeDirtyChunks();
+    const forestChunkIdx = (21 >> 4) * 16 + (32 >> 4);
+    expect(dirtyChunks.some((c) => c.index === forestChunkIdx)).toBe(true);
   });
 });

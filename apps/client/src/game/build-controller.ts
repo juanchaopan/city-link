@@ -889,6 +889,33 @@ function hasRoadAtTile(state: CitySimState, tileIdx: number): boolean {
   return (state.groundRoadGrid[tileIdx] ?? 0) > 0 || (state.elevatedRoadGrid[tileIdx] ?? 0) > 0;
 }
 
+function isSingleTileZoneInput(zoneInput: ZoneOrBuildingDemolishInput): boolean {
+  if (zoneInput.tileIndex !== undefined) return true;
+  return Boolean(
+    zoneInput.rect &&
+    zoneInput.rect.x0 === zoneInput.rect.x1 &&
+    zoneInput.rect.y0 === zoneInput.rect.y1,
+  );
+}
+
+function trySelectSingleFacilityDemolish(
+  rt: BuildRuntime,
+  basePreview: DemolishPreview,
+  zoneInput: ZoneOrBuildingDemolishInput,
+  zonePreview: ZoneOrBuildingDemolishPreview,
+): DemolishPreview | null {
+  if (basePreview.roadSegmentIds.length > 0 || basePreview.facilityIds.length !== 1) return null;
+  if (!isSingleTileZoneInput(zoneInput) && zonePreview.valid) return null;
+  const facId = basePreview.facilityIds[0];
+  if (facId === undefined) return null;
+  const facPrev = previewFacilityDemolish(rt.session.getState(), facId, rt.session.getConfig());
+  if (!facPrev.valid) return null;
+  rt.facilityDemolishPreview = facPrev;
+  rt.zoneDemolishPreview = null;
+  rt.demolishPreview = wrapFacilityDemolishAsDemolishPreview(facPrev);
+  return rt.demolishPreview;
+}
+
 function refreshDemolishSelectionPreviews(
   rt: BuildRuntime,
   selection: DemolishSelectionInput,
@@ -898,28 +925,18 @@ function refreshDemolishSelectionPreviews(
   const config = rt.session.getConfig();
   const basePreview = previewDemolish(state, selection, config);
   const zonePreview = previewZoneOrBuildingDemolish(state, zoneInput, config);
-  const hasRoads = basePreview.roadSegmentIds.length > 0;
-  const hasFacs = basePreview.facilityIds.length > 0;
 
   rt.facilityDemolishPreview = null;
   rt.zoneDemolishPreview = zonePreview.valid ? zonePreview : null;
 
-  if (!hasRoads && basePreview.facilityIds.length === 1 && !zonePreview.valid) {
-    const facId = basePreview.facilityIds[0];
-    if (facId !== undefined) {
-      const facPrev = previewFacilityDemolish(state, facId, config);
-      if (facPrev.valid) {
-        rt.facilityDemolishPreview = facPrev;
-        rt.demolishPreview = wrapFacilityDemolishAsDemolishPreview(facPrev);
-        return rt.demolishPreview;
-      }
-    }
-  }
-  if (!hasRoads && !hasFacs && zonePreview.valid) {
-    rt.demolishPreview = wrapZoneDemolishAsDemolishPreview(zonePreview);
-  } else {
-    rt.demolishPreview = basePreview;
-  }
+  const singleFac = trySelectSingleFacilityDemolish(rt, basePreview, zoneInput, zonePreview);
+  if (singleFac) return singleFac;
+
+  const hasRoadOrFac = basePreview.roadSegmentIds.length > 0 || basePreview.facilityIds.length > 0;
+  rt.demolishPreview =
+    !hasRoadOrFac && zonePreview.valid
+      ? wrapZoneDemolishAsDemolishPreview(zonePreview)
+      : basePreview;
   return rt.demolishPreview;
 }
 
@@ -1761,22 +1778,42 @@ function executeCancelFacilityConstruction(
   };
 }
 
+function collectCancelConstructionDirtyTiles(
+  state: CitySimState,
+  constructionId: number,
+): number[] {
+  const targetC = state.constructions.get(constructionId);
+  if (!targetC) return [];
+  const dirtyTiles: number[] = [];
+  const road = getRoadSegment(state, targetC.objectId);
+  if (road) dirtyTiles.push(...road.tiles);
+  const fac = state.facilities.get(targetC.objectId);
+  if (fac) dirtyTiles.push(...collectTilesForRect(fac));
+  const clearTiles = state.clearForestConstructionTiles.get(constructionId);
+  if (clearTiles) dirtyTiles.push(...clearTiles);
+  const facForestMeta = state.facilityConstructionForestMeta.get(constructionId);
+  if (facForestMeta) dirtyTiles.push(...facForestMeta.clearedTiles);
+  const pendingUpgrade = state.pendingFacilityUpgrades.get(constructionId);
+  if (pendingUpgrade) {
+    dirtyTiles.push(
+      ...collectTilesForRect({
+        anchorX: pendingUpgrade.toAnchorX,
+        anchorY: pendingUpgrade.toAnchorY,
+        width: pendingUpgrade.toWidth,
+        depth: pendingUpgrade.toDepth,
+      }),
+    );
+  }
+  return dirtyTiles;
+}
+
 function executeCancelConstruction(
   rt: BuildRuntime,
   constructionId: number,
   nowMs: number,
 ): CancelConstructionResult {
   const state = rt.session.getState();
-  const targetC = state.constructions.get(constructionId);
-  const dirtyTiles: number[] = [];
-  if (targetC) {
-    const road = getRoadSegment(state, targetC.objectId);
-    if (road) dirtyTiles.push(...road.tiles);
-    const fac = state.facilities.get(targetC.objectId);
-    if (fac) dirtyTiles.push(...collectTilesForRect(fac));
-    const clearTiles = state.clearForestConstructionTiles.get(constructionId);
-    if (clearTiles) dirtyTiles.push(...clearTiles);
-  }
+  const dirtyTiles = collectCancelConstructionDirtyTiles(state, constructionId);
   if (isFacilityActionConstruction(state, constructionId)) {
     return executeCancelFacilityConstruction(rt, constructionId, nowMs, dirtyTiles);
   }

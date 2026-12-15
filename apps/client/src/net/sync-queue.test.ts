@@ -1322,4 +1322,273 @@ describe('SyncQueue 离线同步队列', () => {
       'zone-undo-1',
     ]);
   });
+
+  it('多批离线队列 attachTaxToHeadBatch 更新预算到队尾并同步刷新前序未发批陈旧预算，不回滚服务端', async () => {
+    const sent: SyncCityInput[] = [];
+    const queue = createSyncQueue({
+      cityId: 'p1_budget_tail',
+      client: {
+        syncCity: vi.fn((input: SyncCityInput) => {
+          sent.push(input);
+          return Promise.resolve(makeSyncResult(sent.length));
+        }),
+      },
+      storage: createMemoryKv(),
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: sent.length, creditsApplied: 0 }),
+    });
+
+    const oldBudget = {
+      police: 'low',
+      fire: 'normal',
+      hospital: 'normal',
+      school: 'normal',
+    } as const;
+    const latestBudget = {
+      police: 'high',
+      fire: 'high',
+      hospital: 'normal',
+      school: 'low',
+    } as const;
+
+    queue.enqueue(makeDraft({ batchId: 'b1', budgetByService: oldBudget }));
+    queue.enqueue(makeDraft({ batchId: 'b2', budgetByService: oldBudget }));
+
+    const attached = queue.attachTaxToHeadBatch({
+      moneyDelta: 500,
+      taxReportedByClass: { residential: 500, commercial: 0, industrial: 0, agricultural: 0 },
+      budgetByService: latestBudget,
+    });
+    expect(attached).toBe(true);
+
+    await queue.flush();
+    expect(sent).toHaveLength(2);
+    expect(sent[0]?.budgetByService).toEqual(latestBudget);
+    expect(sent[1]?.budgetByService).toEqual(latestBudget);
+  });
+
+  it('短工期完工刷新批带 budgetByService 时仍可被 10 秒撤销抵消，并保留最新预算', () => {
+    const queue = createSyncQueue({
+      cityId: 'p1_budget_completion_undo',
+      client: { syncCity: vi.fn() },
+      storage: createMemoryKv(),
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: 0, creditsApplied: 0 }),
+    });
+
+    const budgetA = {
+      police: 'normal',
+      fire: 'normal',
+      hospital: 'normal',
+      school: 'normal',
+    } as const;
+    const budgetB = {
+      police: 'high',
+      fire: 'normal',
+      hospital: 'normal',
+      school: 'normal',
+    } as const;
+
+    queue.enqueue(
+      makeDraft({
+        batchId: 'unrelated-keep',
+        moneyDelta: -4_000,
+        expenseReported: 4_000,
+        xpDelta: 0,
+        budgetByService: budgetA,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [{ id: 1, grade: 'two_lane', elevated: false, tiles: [10], length: 1 }],
+        },
+      }),
+    );
+    queue.enqueue(
+      makeDraft({
+        batchId: 'build-short',
+        moneyDelta: -8_000,
+        expenseReported: 8_000,
+        xpDelta: 0,
+        budgetByService: budgetA,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [{ id: 2, grade: 'two_lane', elevated: false, tiles: [20, 21], length: 2 }],
+          constructionsUpsert: [
+            {
+              id: 201,
+              objectId: 2,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: 8_000,
+              startedAt: 10_000,
+              finishAt: 15_000,
+              undoUntil: 20_000,
+            },
+          ],
+        },
+      }),
+    );
+    // 5 秒完工刷新批同样携带 budgetByService
+    queue.enqueue(
+      makeDraft({
+        batchId: 'complete-short',
+        moneyDelta: 0,
+        expenseReported: 0,
+        xpDelta: 0,
+        budgetByService: budgetB,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [{ id: 2, grade: 'two_lane', elevated: false, tiles: [20, 21], length: 2 }],
+        },
+      }),
+    );
+
+    const emitted = queue.enqueue(
+      makeDraft({
+        batchId: 'undo-short',
+        moneyDelta: 8_000,
+        expenseReported: 0,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsRemove: [2],
+          constructionsCancel: { cancelledIds: [201], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+    );
+    expect(emitted).toHaveLength(0);
+    const pending = queue.getPendingBatches();
+    expect(pending.map((b) => b.batchId)).toEqual(['unrelated-keep']);
+    expect(pending[0]?.budgetByService).toEqual(budgetB);
+  });
+
+  it('单批整批撤销与部分取消均不静默丢弃最新 budgetByService', () => {
+    const budgetHigh = {
+      police: 'high',
+      fire: 'low',
+      hospital: 'normal',
+      school: 'normal',
+    } as const;
+    const budgetMax = { police: 'high', fire: 'high', hospital: 'high', school: 'high' } as const;
+
+    // 场景 A：队列仅含单批建造（带最新预算）→ 10s 撤销保留轻量预算批
+    const q1 = createSyncQueue({
+      cityId: 'p1_undo_keep_budget',
+      client: { syncCity: vi.fn() },
+      storage: createMemoryKv(),
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: 0, creditsApplied: 0 }),
+    });
+    q1.enqueue(
+      makeDraft({
+        batchId: 'only-build',
+        moneyDelta: -10_000,
+        expenseReported: 10_000,
+        xpDelta: 0,
+        budgetByService: budgetHigh,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [{ id: 5, grade: 'two_lane', elevated: false, tiles: [30], length: 1 }],
+          constructionsUpsert: [
+            {
+              id: 501,
+              objectId: 5,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: 10_000,
+              startedAt: 1_000,
+              finishAt: 11_000,
+              undoUntil: 11_000,
+            },
+          ],
+        },
+      }),
+    );
+    const emitted1 = q1.enqueue(
+      makeDraft({
+        batchId: 'only-undo',
+        moneyDelta: 10_000,
+        expenseReported: 0,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsRemove: [5],
+          constructionsCancel: { cancelledIds: [501], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+    );
+    expect(emitted1).toHaveLength(0);
+    const pending1 = q1.getPendingBatches();
+    expect(pending1).toHaveLength(1);
+    expect(pending1[0]?.moneyDelta).toBe(0);
+    expect(pending1[0]?.expenseReported).toBe(0);
+    expect(pending1[0]?.changes.roadsUpsert).toHaveLength(0);
+    expect(pending1[0]?.budgetByService).toEqual(budgetHigh);
+
+    // 场景 B：部分取消合并时将 draft.budgetByService 覆写到 target 并同步刷新后续安全批
+    const q2 = createSyncQueue({
+      cityId: 'p1_partial_cancel_budget',
+      client: { syncCity: vi.fn() },
+      storage: createMemoryKv(),
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: 0, creditsApplied: 0 }),
+    });
+    q2.enqueue(
+      makeDraft({
+        batchId: 'multi-build',
+        moneyDelta: -40_000,
+        expenseReported: 40_000,
+        xpDelta: 0,
+        budgetByService: budgetHigh,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [
+            { id: 10, grade: 'four_lane', elevated: false, tiles: [1, 2], length: 2 },
+            { id: 11, grade: 'four_lane', elevated: false, tiles: [3, 4], length: 2 },
+          ],
+          constructionsUpsert: [
+            {
+              id: 601,
+              objectId: 10,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 2,
+              paid: 20_000,
+              startedAt: 1_000,
+              finishAt: 31_000,
+              undoUntil: 11_000,
+            },
+            {
+              id: 602,
+              objectId: 11,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 2,
+              paid: 20_000,
+              startedAt: 1_000,
+              finishAt: 31_000,
+              undoUntil: 11_000,
+            },
+          ],
+        },
+      }),
+    );
+    q2.enqueue(makeDraft({ batchId: 'later-op', budgetByService: budgetHigh }));
+
+    q2.enqueue(
+      makeDraft({
+        batchId: 'partial-cancel',
+        moneyDelta: 15_000,
+        expenseReported: 0,
+        xpDelta: 0,
+        budgetByService: budgetMax,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsRemove: [10],
+          constructionsCancel: { cancelledIds: [601], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+    );
+    const pending2 = q2.getPendingBatches();
+    expect(pending2).toHaveLength(2);
+    expect(pending2[0]?.budgetByService).toEqual(budgetMax);
+    expect(pending2[1]?.budgetByService).toEqual(budgetMax);
+  });
 });

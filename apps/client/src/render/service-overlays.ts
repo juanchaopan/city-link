@@ -29,6 +29,7 @@ import {
 
 export {
   computeServiceBlinkAlpha,
+  MAX_ENV_RIPPLE_SOURCES,
   SATISFACTION_TIER_COLORS,
   SERVICE_BLINK_PERIOD_MS,
   SOURCE_RIPPLE_PERIOD_MS,
@@ -53,10 +54,63 @@ export interface ServiceOverlayStats {
   readonly mode: DataViewMode;
   readonly serviceSubMode: ServiceViewSubMode;
   readonly renderedCount: number;
+  readonly rippleSourceCount: number;
   readonly blinkAlpha: number;
   readonly frozenTimeMs: number | null;
   readonly hasFacilityPreview: boolean;
   readonly hasSelectedFacility: boolean;
+}
+
+interface SnapshotOverlayKey {
+  readonly listVersion: number;
+  readonly level: number;
+  readonly buildings: ReadonlyRoadRenderSnapshot['buildings'];
+  readonly wasteStatus: ReadonlyRoadRenderSnapshot['wasteStatus'];
+  readonly serviceCoverageSummary: ReadonlyRoadRenderSnapshot['serviceCoverageSummary'];
+  readonly satisfactionBreakdown: ReadonlyRoadRenderSnapshot['satisfactionBreakdown'];
+  readonly disconnectedFacilityIds: ReadonlyRoadRenderSnapshot['disconnectedFacilityIds'];
+  readonly averageSatisfactionTier: ReadonlyRoadRenderSnapshot['averageSatisfactionTier'];
+  readonly envScoreGrid: ReadonlyRoadRenderSnapshot['envScoreGrid'];
+  readonly envExhaustGrid: ReadonlyRoadRenderSnapshot['envExhaustGrid'];
+}
+
+function captureSnapshotOverlayKey(
+  snapshot: ReadonlyRoadRenderSnapshot | null,
+): SnapshotOverlayKey | null {
+  if (!snapshot) return null;
+  return {
+    listVersion: snapshot.listVersion,
+    level: snapshot.level,
+    buildings: snapshot.buildings,
+    wasteStatus: snapshot.wasteStatus,
+    serviceCoverageSummary: snapshot.serviceCoverageSummary,
+    satisfactionBreakdown: snapshot.satisfactionBreakdown,
+    disconnectedFacilityIds: snapshot.disconnectedFacilityIds,
+    averageSatisfactionTier: snapshot.averageSatisfactionTier,
+    envScoreGrid: snapshot.envScoreGrid,
+    envExhaustGrid: snapshot.envExhaustGrid,
+  };
+}
+
+const SNAPSHOT_OVERLAY_KEY_FIELDS: readonly (keyof SnapshotOverlayKey)[] = [
+  'listVersion',
+  'level',
+  'buildings',
+  'wasteStatus',
+  'serviceCoverageSummary',
+  'satisfactionBreakdown',
+  'disconnectedFacilityIds',
+  'averageSatisfactionTier',
+  'envScoreGrid',
+  'envExhaustGrid',
+];
+
+function isSameSnapshotOverlayKey(
+  prev: SnapshotOverlayKey | null,
+  next: ReadonlyRoadRenderSnapshot | null,
+): boolean {
+  if (prev === null || next === null) return prev === null && next === null;
+  return SNAPSHOT_OVERLAY_KEY_FIELDS.every((field) => prev[field] === next[field]);
 }
 
 /**
@@ -81,6 +135,9 @@ export class ServiceOverlay {
   private mode: DataViewMode = 'none';
   private serviceSubMode: ServiceViewSubMode = 'police';
   private snapshot: ReadonlyRoadRenderSnapshot | null = null;
+  private lastDataSnapshotKey: SnapshotOverlayKey | null = null;
+  private lastPreviewSnapshotKey: SnapshotOverlayKey | null = null;
+  private lastSelectionSnapshotKey: SnapshotOverlayKey | null = null;
   private previewInput: ServiceOverlayPreviewInput | null = null;
   private selectedFacility: SelectedFacilityHighlight | null = null;
   private elapsedMs = 0;
@@ -129,19 +186,29 @@ export class ServiceOverlay {
     this.redrawDataIfNeeded();
   }
 
-  /** 更新只读模拟快照。 */
+  /** 更新只读模拟快照（按数据脏键去重，未激活或核心数据未变时直接短路不重绘）。 */
   setSnapshot(snapshot: ReadonlyRoadRenderSnapshot | null): void {
-    if (this.destroyed) return;
+    if (this.destroyed || this.snapshot === snapshot) return;
     this.snapshot = snapshot;
-    if (this.isServiceOverlayViewActive()) {
+    if (
+      this.isServiceOverlayViewActive() &&
+      !isSameSnapshotOverlayKey(this.lastDataSnapshotKey, snapshot)
+    ) {
       this.dataDirty = true;
       this.redrawDataIfNeeded();
     }
-    if (this.previewInput) {
+    this.refreshAuxLayersForSnapshot(snapshot);
+  }
+
+  private refreshAuxLayersForSnapshot(snapshot: ReadonlyRoadRenderSnapshot | null): void {
+    if (this.previewInput && !isSameSnapshotOverlayKey(this.lastPreviewSnapshotKey, snapshot)) {
       this.previewDirty = true;
       this.redrawPreviewIfNeeded();
     }
-    if (this.selectedFacility) {
+    if (
+      this.selectedFacility &&
+      !isSameSnapshotOverlayKey(this.lastSelectionSnapshotKey, snapshot)
+    ) {
       this.selectionDirty = true;
       this.redrawSelectionIfNeeded();
     }
@@ -268,7 +335,11 @@ export class ServiceOverlay {
     this.hasRippleContent = false;
     this.renderedCount = 0;
 
-    if (!this.snapshot || !this.isServiceOverlayViewActive()) return;
+    if (!this.snapshot || !this.isServiceOverlayViewActive()) {
+      this.lastDataSnapshotKey = null;
+      return;
+    }
+    this.lastDataSnapshotKey = captureSnapshotOverlayKey(this.snapshot);
     const visMask = this.hasVisibleChunks ? this.visibilityMask : null;
     const animTime = this.frozenTimeMs ?? this.elapsedMs;
     const targets: ServiceOverlayDrawTargets = {
@@ -290,7 +361,11 @@ export class ServiceOverlay {
     if (!this.previewDirty) return;
     this.previewDirty = false;
     this.previewGraphics.clear();
-    if (!this.previewInput) return;
+    if (!this.previewInput) {
+      this.lastPreviewSnapshotKey = null;
+      return;
+    }
+    this.lastPreviewSnapshotKey = captureSnapshotOverlayKey(this.snapshot);
     drawFacilityBuildPreviews(this.previewGraphics, this.terrain, this.snapshot, {
       placePreview: this.previewInput.facilityPlacePreview,
       brushPreview: this.previewInput.facilityBrushPreview,
@@ -303,7 +378,11 @@ export class ServiceOverlay {
     if (!this.selectionDirty) return;
     this.selectionDirty = false;
     this.selectionGraphics.clear();
-    if (!this.selectedFacility) return;
+    if (!this.selectedFacility) {
+      this.lastSelectionSnapshotKey = null;
+      return;
+    }
+    this.lastSelectionSnapshotKey = captureSnapshotOverlayKey(this.snapshot);
     drawSelectedFacilityHighlight(
       this.selectionGraphics,
       this.terrain,
@@ -330,6 +409,7 @@ export class ServiceOverlay {
       mode: this.mode,
       serviceSubMode: this.serviceSubMode,
       renderedCount: this.renderedCount,
+      rippleSourceCount: this.rippleSources.length,
       blinkAlpha: computeServiceBlinkAlpha(t),
       frozenTimeMs: this.frozenTimeMs,
       hasFacilityPreview: this.hasActiveFacilityPreview(),

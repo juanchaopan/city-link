@@ -27,6 +27,7 @@ import { createCitySimSession, type ReadonlyBuildingRenderItem } from '../../gam
 import type { CityScreenState } from '../../game/start-flow';
 import { MINUS_SIGN } from '../format';
 import { collectTexts, findByLabel, installMockCanvasAdapter, pressButton } from '../test-helpers';
+import { tokens } from '../tokens';
 import { createDemolishBubbleContent, resolveDemolishBubbleTitle } from './build-bubbles';
 import { formatPriceBubbleModel } from './build-mode-ui';
 import { createBuildTray } from './build-tray';
@@ -38,6 +39,7 @@ import {
   createRewardBuildingBubbleContent,
   createUtilityPlantBubbleContent,
   createWasteSiteBubbleContent,
+  isWasteSiteOverloaded,
 } from './facility-bubbles';
 import {
   buildFallbackSatisfactionBreakdown,
@@ -601,22 +603,54 @@ describe('E1 真实服务/燃气图标与 E4 / E7 / E11 / E12 设施气泡', () 
     });
     expect(collectTexts(e12Park.content).join(' ')).toContain(`+25 · 每天 ${MINUS_SIGN}¥10`);
 
-    const e12Waste = createWasteSiteBubbleContent({
-      kind: 'waste_site',
+    const e12ParkDisconnected = createParkBubbleContent({
+      kind: 'park',
+      facilityId: 40,
+      name: '街心公园',
+      variant: 'neighborhood_park',
+      connected: false,
+      tileCount: 4,
+      facilityIds: [40],
+      tiles: [1, 2, 3, 4],
+      envBonusPerTile: 25,
+      envRadius: 8,
+      dailyMaintenance: 1_000,
+    });
+    expect(findByLabel(e12ParkDisconnected.content, 'facility-disconnected-badge')).not.toBeNull();
+
+    // 垃圾宽裕空闲（全城处理率 100%、单块利用率 80%）→ 健康绿色（非过载）
+    const healthyWasteDetail = {
+      kind: 'waste_site' as const,
       facilityId: 5,
       name: '垃圾处理用地',
-      variant: 'landfill',
+      variant: 'landfill' as const,
       connected: true,
       tileCount: 4,
       facilityIds: [5],
       tiles: [1, 2, 3, 4],
-      capacity: 4000,
-      handledPopulation: 3200,
-      handlingRateBps: 10_000,
+      capacity: 4_000,
+      handledPopulation: 3_200,
+      utilizationBps: 8_000,
+      cityHandlingRateBps: 10_000,
+      cityShortfallBps: 0,
       dailyMaintenance: 2_000,
       allWasteTiles: [1, 2, 3, 4],
-    });
+    };
+    expect(isWasteSiteOverloaded(healthyWasteDetail)).toBe(false);
+    const e12Waste = createWasteSiteBubbleContent(healthyWasteDetail);
     expect(collectTexts(e12Waste.content).join(' ')).toContain('3,200 / 4,000 人');
+
+    // 全城垃圾超载（存在缺口 shortfallBps > 0）→ 告警琥珀色（过载）
+    const overloadedWasteDetail = {
+      ...healthyWasteDetail,
+      handledPopulation: 4_000,
+      utilizationBps: 10_000,
+      cityHandlingRateBps: 7_500,
+      cityShortfallBps: 2_500,
+    };
+    expect(isWasteSiteOverloaded(overloadedWasteDetail)).toBe(true);
+    const e12WasteOverloaded = createWasteSiteBubbleContent(overloadedWasteDetail);
+    expect(collectTexts(e12WasteOverloaded.content).join(' ')).toContain('4,000 / 4,000 人');
   });
 });
 
@@ -632,6 +666,20 @@ describe('F0 视图托盘与 F2 / F2a / F2b / F3 / F5 / F6 视图切换与返回
     });
 
     screen.openViewTray();
+    // F0 视图托盘锁文字字号不小于 tokens.fontSize.xs (12px)
+    const lockedBtn = findByLabel(screen.view, 'view-tray-services');
+    const lvTextNodes: { text: string; style?: { fontSize?: number } }[] = [];
+    const walkText = (node: { children?: readonly unknown[]; text?: unknown; style?: unknown }) => {
+      if (typeof node.text === 'string') {
+        lvTextNodes.push(node as { text: string; style?: { fontSize?: number } });
+      }
+      for (const ch of node.children ?? []) {
+        walkText(ch as { children?: readonly unknown[]; text?: unknown; style?: unknown });
+      }
+    };
+    if (lockedBtn) walkText(lockedBtn);
+    const lv2Label = lvTextNodes.find((t) => t.text === 'Lv2');
+    expect(lv2Label?.style?.fontSize).toBe(tokens.fontSize.xs);
     // Lv1 点公共服务 → 冒 Lv2 解锁
     pressButton(findByLabel(screen.view, 'view-tray-services') as ButtonContainer);
     expect(collectTexts(screen.view).join('')).toContain('Lv2 解锁');
@@ -669,6 +717,10 @@ describe('F0 视图托盘与 F2 / F2a / F2b / F3 / F5 / F6 视图切换与返回
 
     ui.update({ mode: 'service', serviceSubMode: 'police', cityLevel: 2, wasteStatus });
     expect(findByLabel(ui.view, 'service-view-legend-police')).not.toBeNull();
+    // 脏键去重：相同参数重复 update 不销毁重建按钮实例
+    const schoolTabBefore = findByLabel(ui.view, 'service-tab-school');
+    ui.update({ mode: 'service', serviceSubMode: 'police', cityLevel: 2, wasteStatus });
+    expect(findByLabel(ui.view, 'service-tab-school')).toBe(schoolTabBefore);
     // Lv2 点消防（Lv3 解锁）应触发 onLocked(3)
     pressButton(findByLabel(ui.view, 'service-tab-fire') as ButtonContainer);
     expect(onLocked).toHaveBeenCalledWith(3);

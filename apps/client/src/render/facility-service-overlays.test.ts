@@ -34,6 +34,7 @@ import {
 } from './facility-draw';
 import {
   computeServiceBlinkAlpha,
+  MAX_ENV_RIPPLE_SOURCES,
   SATISFACTION_TIER_COLORS,
   SERVICE_BLINK_PERIOD_MS,
   ServiceOverlay,
@@ -388,5 +389,91 @@ describe('service-overlays 与 CityMapView：F2/F2a/F2b、F3、F5、F6、D6/D15 
     expect(mapView.getRenderStats().serviceOverlay.mode).toBe('service');
     expect(mapView.getRenderStats().serviceOverlay.serviceSubMode).toBe('hospital');
     mapView.destroy();
+  });
+
+  it('F6 波纹源受 MAX_ENV_RIPPLE_SOURCES 上限保护且设施按视野裁剪；setSnapshot 脏键去重；F3 Lv1-3 不误标缺气', () => {
+    const terrain = makeRenderTestTerrain();
+    // 1. F3 Lv1-3 住宅供齐水电（hasGas=false）不应闪烁灰闪，升至 Lv4 后才标缺气闪烁
+    const lv2Session = createCitySimSession({ terrain, level: 2, money: 5_000_000 });
+    const lv2St = lv2Session.getState();
+    addRoadSegment(lv2St, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 10 }, (_, i) => tileIndexOf(20 + i, 24, SIM_MAP_SIZE)),
+      status: 'active',
+    });
+    upsertFacility(lv2St, makeFacility(1, 'utility_plant', 'groundwaterPlant', { x: 20, y: 22 }));
+    upsertFacility(lv2St, makeFacility(2, 'utility_plant', 'windPowerPlant', { x: 23, y: 22 }));
+    upsertBuilding(lv2St, makeBuilding(10, 'residential', 22, 25));
+    rebuildRoadGridAndGraph(lv2St, BALANCE_CONFIG_V1);
+    recomputeUtilities(lv2St, BALANCE_CONFIG_V1);
+    lv2Session.notifyStateMutated(undefined, 10_000);
+
+    const lv2Snap = lv2Session.getRenderSnapshot(10_000);
+    const resItem = lv2Snap.buildings.find((b) => b.id === 10);
+    expect(resItem?.hasWater).toBe(true);
+    expect(resItem?.hasPower).toBe(true);
+    expect(resItem?.hasGas).toBe(false);
+
+    const f3Overlay = new ServiceOverlay(terrain);
+    const f3FlashG = f3Overlay.view.getChildByLabel('city-service-overlay-flash') as Graphics;
+    const f3FillSpy = vi.spyOn(f3FlashG, 'fill');
+    f3Overlay.setSnapshot(lv2Snap);
+    f3Overlay.setDataView('utilities');
+    expect(f3FillSpy).not.toHaveBeenCalled();
+
+    // 升到 Lv4 解锁燃气后，同一住宅因缺气触发灰闪
+    lv2Session.syncMeta({ level: 4 });
+    f3Overlay.setSnapshot(lv2Session.getRenderSnapshot(11_000));
+    expect(f3FillSpy).toHaveBeenCalled();
+
+    // 2. ServiceOverlay.setSnapshot 脏键去重：仅推进 simTime（核心数据未变）不清空重绘
+    const f3StaticG = f3Overlay.view.getChildByLabel('city-service-overlay-static') as Graphics;
+    const f3StaticClear = vi.spyOn(f3StaticG, 'clear');
+    lv2Session.stepFrame(12_000);
+    f3Overlay.setSnapshot(lv2Session.getRenderSnapshot(12_000));
+    expect(f3StaticClear).not.toHaveBeenCalled();
+    // mode === 'none' 时同样短路
+    f3Overlay.setDataView('none');
+    f3StaticClear.mockClear();
+    lv2Session.syncMeta({ level: 5 });
+    f3Overlay.setSnapshot(lv2Session.getRenderSnapshot(13_000));
+    expect(f3StaticClear).not.toHaveBeenCalled();
+    f3Overlay.destroy();
+
+    // 3. F6 满城全景下波纹源总数严格受限于 MAX_ENV_RIPPLE_SOURCES (64)，且视野外设施被裁剪
+    const f6Session = createCitySimSession({ terrain, level: 8, money: 10_000_000 });
+    const f6St = f6Session.getState();
+    for (let i = 0; i < 80; i += 1) {
+      const bx = 20 + (i % 20) * 4;
+      const by = 20 + Math.floor(i / 20) * 4;
+      upsertBuilding(f6St, makeBuilding(100 + i, 'industrial', bx, by));
+    }
+    // 放一座视野外设施 (200, 200)
+    upsertFacility(
+      f6St,
+      makeFacility(900, 'utility_plant', 'thermalPowerPlant', { x: 200, y: 200 }),
+    );
+    recomputeEnvironmentField(f6St, f6Session.getTerrainView(), BALANCE_CONFIG_V1);
+    f6St.envExhaustGrid.fill(-30);
+    f6St.envScoreGrid.fill(-30);
+    f6Session.notifyStateMutated(undefined, 20_000);
+
+    const f6Overlay = new ServiceOverlay(terrain);
+    f6Overlay.setSnapshot(f6Session.getRenderSnapshot(20_000));
+    // 仅暴露 1 个空分块 (0,0) 时，视野外设施与工业楼被裁剪，仅留 1 个分块尾气代表源
+    f6Overlay.update([{ cx: 0, cy: 0, index: 0 }]);
+    f6Overlay.setDataView('environment');
+    expect(f6Overlay.getStats().rippleSourceCount).toBe(1);
+
+    // 暴露全城 256 个分块时，波纹源严格 <= MAX_ENV_RIPPLE_SOURCES (64)
+    const allChunks = Array.from({ length: 256 }, (_, idx) => ({
+      cx: idx % 16,
+      cy: Math.floor(idx / 16),
+      index: idx,
+    }));
+    f6Overlay.update(allChunks);
+    expect(f6Overlay.getStats().rippleSourceCount).toBe(MAX_ENV_RIPPLE_SOURCES);
+    f6Overlay.destroy();
   });
 });

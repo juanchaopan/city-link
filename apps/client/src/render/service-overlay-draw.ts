@@ -3,12 +3,14 @@ import {
   BUILDING_SERVICE_FLAG,
   type FacilityBrushPreview,
   type FacilityDemolishPreview,
+  getFacilitySpec,
   getUtilityResourceCategory,
   normalizePublicServiceSubtype,
   normalizeUtilityPlantSubtype,
   type PlaceFacilityPreview,
   type PublicServiceKey,
   type SatisfactionTier,
+  SERVICE_GRACE_UNLOCK_LEVEL,
 } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { Graphics } from 'pixi.js';
@@ -37,6 +39,13 @@ export const SERVICE_BLINK_PERIOD_MS = 1_200;
 
 /** F3 厂 / F6 污染噪音尾气源波纹扩散周期（毫秒）。 */
 export const SOURCE_RIPPLE_PERIOD_MS = 1_600;
+
+/** F6 环境视图扩散波纹源上限（按设施 > 重污染 > 中污染 > 分块代表尾气格优先裁剪）。 */
+export const MAX_ENV_RIPPLE_SOURCES = 64;
+
+const GAS_UNLOCK_LEVEL =
+  getFacilitySpec('utility_plant', 'gasPlant', 1, BALANCE_CONFIG_V1)?.unlockLevel ??
+  SERVICE_GRACE_UNLOCK_LEVEL.gas;
 
 /** F5 满意度五档五色（最差一档用深橙，不用红）。 */
 export const SATISFACTION_TIER_COLORS: readonly [number, number, number, number, number] = [
@@ -432,13 +441,16 @@ function drawMissingUtilityIcons(
   }
 }
 
-function checkBuildingUtilityMissing(b: ReadonlyBuildingRenderItem): {
+function checkBuildingUtilityMissing(
+  b: ReadonlyBuildingRenderItem,
+  cityLevel: number,
+): {
   readonly water: boolean;
   readonly power: boolean;
   readonly gas: boolean;
 } {
   const needsPower = b.type !== 'agricultural' || b.category === 'greenhouse';
-  const needsGas = b.type === 'residential';
+  const needsGas = b.type === 'residential' && cityLevel >= GAS_UNLOCK_LEVEL;
   return {
     water: !b.hasWater,
     power: needsPower && !b.hasPower,
@@ -489,7 +501,7 @@ export function drawUtilitiesOverlay(
   for (const b of snapshot.buildings) {
     if (visibilityMask && visibilityMask[chunkIndexOfBuilding(b)] !== 1) continue;
     count += 1;
-    const missing = checkBuildingUtilityMissing(b);
+    const missing = checkBuildingUtilityMissing(b, snapshot.level);
     if (!missing.water && !missing.power && !missing.gas) {
       fillBuildingQuad(targets.staticG, terrain, b, {
         fillColor: OVERLAY_COLORS.utilSuppliedBlue,
@@ -585,65 +597,134 @@ function resolveFacilityEnvRippleColor(fac: ReadonlyFacilityRenderItem): number 
   return null;
 }
 
-function drawEnvSourceRipples(
+interface ExhaustRippleCandidate {
+  readonly tx: number;
+  readonly ty: number;
+  readonly severity: number;
+}
+
+function emitFacilityEnvRipples(
   targets: ServiceOverlayDrawTargets,
   terrain: TerrainData,
   snapshot: ReadonlyRoadRenderSnapshot,
-  visibilityMask: Uint8Array | null,
-  animTimeMs: number,
+  ctx: {
+    readonly visibilityMask: Uint8Array | null;
+    readonly animTimeMs: number;
+    remaining: number;
+  },
 ): void {
-  for (const b of snapshot.buildings) {
-    if (b.pollutionTier !== 'heavy' && b.pollutionTier !== 'medium') continue;
-    if (visibilityMask && visibilityMask[chunkIndexOfBuilding(b)] !== 1) continue;
-    const q = computeBuildingFootprintQuad(terrain, b, 0.04);
-    emitRippleSource(
-      targets,
-      {
-        cx: q.centerX,
-        cy: q.centerY,
-        maxRadiusTiles: b.pollutionTier === 'heavy' ? 5 : 3.5,
-        color: OVERLAY_COLORS.pollutionRipple,
-      },
-      animTimeMs,
-    );
-  }
   for (const fac of snapshot.facilities) {
+    if (ctx.remaining <= 0) return;
+    if (ctx.visibilityMask && ctx.visibilityMask[chunkIndexOfBuilding(fac)] !== 1) continue;
     const color = resolveFacilityEnvRippleColor(fac);
     if (color === null) continue;
     const q = computeBuildingFootprintQuad(terrain, fac, 0.04);
     emitRippleSource(
       targets,
       { cx: q.centerX, cy: q.centerY, maxRadiusTiles: 4, color },
-      animTimeMs,
+      ctx.animTimeMs,
     );
+    ctx.remaining -= 1;
   }
 }
 
-function drawSingleEnvTile(
+function emitBuildingEnvRipplesByTier(
   targets: ServiceOverlayDrawTargets,
   terrain: TerrainData,
   snapshot: ReadonlyRoadRenderSnapshot,
-  tile: {
-    readonly tx: number;
-    readonly ty: number;
-    readonly scale: number;
+  tier: 'heavy' | 'medium',
+  ctx: {
+    readonly visibilityMask: Uint8Array | null;
     readonly animTimeMs: number;
+    remaining: number;
   },
-): boolean {
-  const idx = tile.ty * MAP_SIZE + tile.tx;
-  const score = snapshot.envScoreGrid[idx] ?? 0;
-  if (score >= -4 && score <= 4) return false;
-  const { rgb, alpha } = resolveEnvTileColor(score);
-  const pt = tileCenterToWorld(terrain, tile.tx, tile.ty, 0);
-  traceIsoDiamond(targets.staticG, pt.x, pt.y, tile.scale);
-  targets.staticG.fill({ color: rgb, alpha });
-  if ((snapshot.envExhaustGrid[idx] ?? 0) < 0) {
+): void {
+  const radius = tier === 'heavy' ? 5 : 3.5;
+  for (const b of snapshot.buildings) {
+    if (ctx.remaining <= 0) return;
+    if (b.pollutionTier !== tier) continue;
+    if (ctx.visibilityMask && ctx.visibilityMask[chunkIndexOfBuilding(b)] !== 1) continue;
+    const q = computeBuildingFootprintQuad(terrain, b, 0.04);
+    emitRippleSource(
+      targets,
+      {
+        cx: q.centerX,
+        cy: q.centerY,
+        maxRadiusTiles: radius,
+        color: OVERLAY_COLORS.pollutionRipple,
+      },
+      ctx.animTimeMs,
+    );
+    ctx.remaining -= 1;
+  }
+}
+
+function emitExhaustEnvRipples(
+  targets: ServiceOverlayDrawTargets,
+  terrain: TerrainData,
+  candidates: readonly ExhaustRippleCandidate[],
+  ctx: { readonly animTimeMs: number; remaining: number },
+): void {
+  if (ctx.remaining <= 0 || candidates.length === 0) return;
+  const sorted =
+    candidates.length > ctx.remaining
+      ? [...candidates].sort((a, b) => b.severity - a.severity)
+      : candidates;
+  for (const item of sorted) {
+    if (ctx.remaining <= 0) return;
+    const pt = tileCenterToWorld(terrain, item.tx, item.ty, 0);
     emitRippleSource(
       targets,
       { cx: pt.x, cy: pt.y, maxRadiusTiles: 2.5, color: OVERLAY_COLORS.exhaustRipple },
-      tile.animTimeMs,
+      ctx.animTimeMs,
     );
+    ctx.remaining -= 1;
   }
+}
+
+function drawEnvSourceRipples(
+  targets: ServiceOverlayDrawTargets,
+  terrain: TerrainData,
+  snapshot: ReadonlyRoadRenderSnapshot,
+  ctx: {
+    readonly visibilityMask: Uint8Array | null;
+    readonly animTimeMs: number;
+    readonly exhaustCandidates: readonly ExhaustRippleCandidate[];
+  },
+): void {
+  const budget = {
+    visibilityMask: ctx.visibilityMask,
+    animTimeMs: ctx.animTimeMs,
+    remaining: MAX_ENV_RIPPLE_SOURCES,
+  };
+  emitFacilityEnvRipples(targets, terrain, snapshot, budget);
+  emitBuildingEnvRipplesByTier(targets, terrain, snapshot, 'heavy', budget);
+  emitBuildingEnvRipplesByTier(targets, terrain, snapshot, 'medium', budget);
+  emitExhaustEnvRipples(targets, terrain, ctx.exhaustCandidates, budget);
+}
+
+function pickStrongerExhaust(
+  current: ExhaustRippleCandidate | null,
+  tx: number,
+  ty: number,
+  exhaustVal: number,
+): ExhaustRippleCandidate | null {
+  if (exhaustVal >= 0) return current;
+  const severity = -exhaustVal;
+  return !current || severity > current.severity ? { tx, ty, severity } : current;
+}
+
+function drawEnvTileAt(
+  staticG: Graphics,
+  terrain: TerrainData,
+  score: number,
+  tile: { readonly tx: number; readonly ty: number; readonly scale: number },
+): boolean {
+  if (score >= -4 && score <= 4) return false;
+  const { rgb, alpha } = resolveEnvTileColor(score);
+  const pt = tileCenterToWorld(terrain, tile.tx, tile.ty, 0);
+  traceIsoDiamond(staticG, pt.x, pt.y, tile.scale);
+  staticG.fill({ color: rgb, alpha });
   return true;
 }
 
@@ -652,33 +733,34 @@ function drawEnvChunkTiles(
   terrain: TerrainData,
   snapshot: ReadonlyRoadRenderSnapshot,
   chunk: ChunkCoord,
-  opts: { readonly stride: number; readonly scale: number; readonly animTimeMs: number },
-): number {
+  opts: { readonly stride: number; readonly scale: number },
+): { readonly rendered: number; readonly bestExhaust: ExhaustRippleCandidate | null } {
   const startX = chunk.cx * CHUNK_TILES;
   const startY = chunk.cy * CHUNK_TILES;
+  const maxY = Math.min(MAP_SIZE, startY + CHUNK_TILES);
+  const maxX = Math.min(MAP_SIZE, startX + CHUNK_TILES);
   let rendered = 0;
-  for (let dy = 0; dy < CHUNK_TILES; dy += opts.stride) {
-    const ty = startY + dy;
-    if (ty >= MAP_SIZE) continue;
-    for (let dx = 0; dx < CHUNK_TILES; dx += opts.stride) {
-      const tx = startX + dx;
-      if (tx >= MAP_SIZE) continue;
+  let bestExhaust: ExhaustRippleCandidate | null = null;
+  for (let ty = startY; ty < maxY; ty += opts.stride) {
+    const rowOffset = ty * MAP_SIZE;
+    for (let tx = startX; tx < maxX; tx += opts.stride) {
+      const idx = rowOffset + tx;
+      bestExhaust = pickStrongerExhaust(bestExhaust, tx, ty, snapshot.envExhaustGrid[idx] ?? 0);
       if (
-        drawSingleEnvTile(targets, terrain, snapshot, {
+        drawEnvTileAt(targets.staticG, terrain, snapshot.envScoreGrid[idx] ?? 0, {
           tx,
           ty,
           scale: opts.scale,
-          animTimeMs: opts.animTimeMs,
         })
       ) {
         rendered += 1;
       }
     }
   }
-  return rendered;
+  return { rendered, bestExhaust };
 }
 
-/** 绘制 F6 环境视图（可见分块降采样批量绿→褐着色 + 污染/噪音/尾气源扩散波纹）。 */
+/** 绘制 F6 环境视图（可见分块降采样批量绿→褐着色 + 限流污染/噪音/尾气源扩散波纹）。 */
 export function drawEnvironmentOverlay(
   targets: ServiceOverlayDrawTargets,
   terrain: TerrainData,
@@ -692,14 +774,17 @@ export function drawEnvironmentOverlay(
   const stride = ctx.visibleChunks.length > 16 ? 2 : 1;
   const scale = stride === 2 ? 1.92 : 0.96;
   let rendered = 0;
+  const exhaustCandidates: ExhaustRippleCandidate[] = [];
   for (const chunk of ctx.visibleChunks) {
-    rendered += drawEnvChunkTiles(targets, terrain, snapshot, chunk, {
-      stride,
-      scale,
-      animTimeMs: ctx.animTimeMs,
-    });
+    const chunkRes = drawEnvChunkTiles(targets, terrain, snapshot, chunk, { stride, scale });
+    rendered += chunkRes.rendered;
+    if (chunkRes.bestExhaust) exhaustCandidates.push(chunkRes.bestExhaust);
   }
-  drawEnvSourceRipples(targets, terrain, snapshot, ctx.visibilityMask, ctx.animTimeMs);
+  drawEnvSourceRipples(targets, terrain, snapshot, {
+    visibilityMask: ctx.visibilityMask,
+    animTimeMs: ctx.animTimeMs,
+    exhaustCandidates,
+  });
   return rendered;
 }
 

@@ -10,6 +10,7 @@ import type {
 } from '@city-link/protocol';
 import {
   analyzeParkClusters,
+  BALANCE_CONFIG_V1,
   type BalanceConfig,
   type CityChannelAvailability,
   type CitySimState,
@@ -27,8 +28,7 @@ import {
   getResidentialSchoolStatus,
   getSatisfactionTier,
   getUtilityPlantUsage,
-  hasActiveAgriTechPark,
-  hasActiveRewardBuilding,
+  hasStateRewardBuilding,
   isFacilityConnectedToRoad,
   isMallCategory,
   isValidBuildingCategory,
@@ -155,7 +155,7 @@ export interface ParkInspectDetail {
   readonly dailyMaintenance: number;
 }
 
-/** E12 垃圾处理用气泡只读详情。 */
+/** E12 垃圾处理用地气泡只读详情。 */
 export interface WasteSiteInspectDetail {
   readonly kind: 'waste_site';
   readonly facilityId: number;
@@ -167,7 +167,12 @@ export interface WasteSiteInspectDetail {
   readonly tiles: readonly number[];
   readonly capacity: number;
   readonly handledPopulation: number;
-  readonly handlingRateBps: number;
+  /** 单块容量利用率（bps，0..10000 = `handledPopulation / capacity`）。 */
+  readonly utilizationBps: number;
+  /** 全城垃圾处理率（bps，0..10000；`< 10000` 表示全城垃圾容量不足）。 */
+  readonly cityHandlingRateBps: number;
+  /** 全城垃圾缺口比例（bps，0..10000）。 */
+  readonly cityShortfallBps: number;
   readonly dailyMaintenance: number;
   readonly allWasteTiles: readonly number[];
 }
@@ -385,7 +390,7 @@ export function buildDetailedBuildingItems(
   ensureServiceCoverageFresh(state, config);
   const ctx = {
     jobs: aggregateJobAssignments(state),
-    hasAgriTechPark: hasActiveAgriTechPark(Array.from(state.facilities.values())),
+    hasAgriTechPark: hasStateRewardBuilding(state, 'agri_tech_park', config),
     channels: detectCityChannels(state),
     config,
   };
@@ -521,7 +526,7 @@ function buildWasteSiteDetail(
         tiles: cluster.tiles,
         capacity: cluster.capacity,
         handledPopulation: cluster.handledPopulation,
-        handlingRateBps: cluster.handlingRateBps,
+        utilizationBps: cluster.handlingRateBps,
       }
     : {
         variant: 'landfill' as const,
@@ -530,13 +535,15 @@ function buildWasteSiteDetail(
         tiles: [],
         capacity: 0,
         handledPopulation: 0,
-        handlingRateBps: waste.handlingRateBps,
+        utilizationBps: 0,
       };
   return {
     kind: 'waste_site',
     facilityId: fac.id,
     name: '垃圾处理用地',
     facilityIds: memberIds,
+    cityHandlingRateBps: waste.handlingRateBps,
+    cityShortfallBps: waste.shortfallBps,
     dailyMaintenance: sumClusterDailyMaintenance(state, memberIds, config),
     allWasteTiles,
     ...baseFields,
@@ -584,9 +591,12 @@ export function buildEmployerWorkersByEduMap(
   return map;
 }
 
-/** 判断城市是否存在生效中的职业技术学院奖励建筑。 */
-export function hasActiveVocationalCollege(state: CitySimState): boolean {
-  return hasActiveRewardBuilding(Array.from(state.facilities.values()), 'vocational_college');
+/** 判断城市是否存在已连路且生效中的职业技术学院奖励建筑。 */
+export function hasActiveVocationalCollege(
+  state: CitySimState,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): boolean {
+  return hasStateRewardBuilding(state, 'vocational_college', config);
 }
 
 function fillEmployedJobsForEdu(
@@ -646,6 +656,7 @@ export function projectEmployedJobsByStars(
 export function projectBuildingsForSync(
   state: CitySimState,
   buildings: readonly SyncBuilding[],
+  config: BalanceConfig = BALANCE_CONFIG_V1,
 ): SyncBuilding[] {
   if (buildings.length === 0) return [];
   let workersByEdu: Map<number, [number, number, number, number]> | null = null;
@@ -655,7 +666,7 @@ export function projectBuildingsForSync(
       return { ...b, residentsByEdu: [...b.residentsByEdu], jobsByStars: [0, 0, 0, 0] };
     }
     workersByEdu ??= buildEmployerWorkersByEduMap(state);
-    hasVocational ??= hasActiveVocationalCollege(state);
+    hasVocational ??= hasActiveVocationalCollege(state, config);
     const jobs = projectEmployedJobsByStars(b, workersByEdu, hasVocational);
     return { ...b, residentsByEdu: [...b.residentsByEdu], jobsByStars: jobs };
   });

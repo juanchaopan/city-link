@@ -1,15 +1,14 @@
 import type { DensityTier } from '@city-link/protocol';
-import {
-  BALANCE_CONFIG_V1,
-  type ClearForestPreview,
-  type FacilityBrushPreview,
-  type FacilityTerrainErrorCode,
-  type InterchangeTemplateKind,
-  type PlaceFacilityErrorCode,
-  type PlaceFacilityPreview,
-  type RoadPlanErrorCode,
-  type RoadPlanPreview,
-  type ZoneBrushPreview,
+import type {
+  ClearForestPreview,
+  FacilityBrushPreview,
+  FacilityTerrainErrorCode,
+  InterchangeTemplateKind,
+  PlaceFacilityErrorCode,
+  PlaceFacilityPreview,
+  RoadPlanErrorCode,
+  RoadPlanPreview,
+  ZoneBrushPreview,
 } from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
@@ -304,16 +303,11 @@ function buildInvalidFacilityBrushBubble(p: FacilityBrushPreview): PriceBubbleMo
 
 function formatFacilityBrushBubble(p: FacilityBrushPreview): PriceBubbleModel {
   if (!p.unlocked || !p.valid) return buildInvalidFacilityBrushBubble(p);
-  const tileCount = p.validTiles.length;
-  const zoning = BALANCE_CONFIG_V1.money.zoning;
-  const unitMaint =
-    p.kind === 'park' ? zoning.park.dailyMaintenance : zoning.wasteLand.dailyMaintenance;
-  const dailyMaint = tileCount * unitMaint;
+  const dailyMaint = p.dailyMaintenance;
   const maintPart = dailyMaint > 0 ? ` · 每天 ${MINUS_SIGN}${formatCardMoney(dailyMaint)}` : '';
   const details: string[] = [];
-  if (p.kind === 'waste_site') {
-    const cap = tileCount * BALANCE_CONFIG_V1.map.wastePopulationPerTile;
-    details.push(`容量 +${formatPopulation(cap)} 人`);
+  if (p.kind === 'waste_site' && p.wasteCapacityDelta > 0) {
+    details.push(`容量 +${formatPopulation(p.wasteCapacityDelta)} 人`);
   }
   if (p.forestCost > 0) details.push(`含清森林 ${formatCardMoney(p.forestCost)}`);
   return {
