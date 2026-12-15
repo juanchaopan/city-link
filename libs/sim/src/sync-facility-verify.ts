@@ -30,10 +30,16 @@ import type {
 } from './facility-catalog';
 import { mulDivCeil } from './fixed-math';
 import { getRoadUnlockLevel } from './road-geometry';
-import { getFacilityBuildCost, getFacilityConstructionSec, isKnownFacility } from './sync-costs';
+import {
+  getFacilityBuildCost,
+  getFacilityConstructionSec,
+  isKnownFacility,
+  isObjectOperational,
+} from './sync-costs';
 import type { SimTerrainView } from './terrain-view';
 
 const MAP_GRID_SIZE = 256;
+const MAP_TILE_COUNT = MAP_GRID_SIZE * MAP_GRID_SIZE;
 const MAX_FACILITY_FOOTPRINT_DIM = 64;
 const MAX_FACILITIES_PER_CITY = 16_384;
 
@@ -77,6 +83,7 @@ export interface FacilityVerifyContext {
   readonly terrain: SimTerrainView | undefined;
   readonly terrainBatchCache?: FacilityTerrainBatchCache;
   readonly facilityOccupancy?: Uint32Array;
+  centralParkObstacleBitmap?: Uint8Array;
   readonly config: BalanceConfig;
 }
 
@@ -114,11 +121,11 @@ function rectsOverlap(a: FacilityFootprintRect, b: FacilityFootprintRect): boole
   );
 }
 
-function hasZoneInRect(zoneGrid: Uint8Array, rect: FacilityFootprintRect): boolean {
+function hasNonZeroByteInRect(grid: Uint8Array, rect: FacilityFootprintRect): boolean {
   for (let dy = 0; dy < rect.depth; dy++) {
     const row = (rect.anchorY + dy) * MAP_GRID_SIZE;
     for (let dx = 0; dx < rect.width; dx++) {
-      if ((zoneGrid[row + rect.anchorX + dx] ?? 0) !== 0) {
+      if ((grid[row + rect.anchorX + dx] ?? 0) !== 0) {
         return true;
       }
     }
@@ -126,22 +133,38 @@ function hasZoneInRect(zoneGrid: Uint8Array, rect: FacilityFootprintRect): boole
   return false;
 }
 
-function hasTilesInRect(
+function markRectInBitmap(bitmap: Uint8Array, rect: FacilityFootprintRect): void {
+  const yEnd = Math.min(MAP_GRID_SIZE, rect.anchorY + rect.depth);
+  const xEnd = Math.min(MAP_GRID_SIZE, rect.anchorX + rect.width);
+  for (let y = Math.max(0, rect.anchorY); y < yEnd; y++) {
+    const row = y * MAP_GRID_SIZE;
+    for (let x = Math.max(0, rect.anchorX); x < xEnd; x++) {
+      bitmap[row + x] = 1;
+    }
+  }
+}
+
+function markSegmentTilesInBitmap(
+  bitmap: Uint8Array,
   segments: Iterable<{ readonly tiles: readonly number[] }>,
-  rect: FacilityFootprintRect,
-): boolean {
-  const xEnd = rect.anchorX + rect.width;
-  const yEnd = rect.anchorY + rect.depth;
+): void {
   for (const seg of segments) {
     for (const tile of seg.tiles) {
-      const tx = tile & 255;
-      const ty = tile >> 8;
-      if (tx >= rect.anchorX && tx < xEnd && ty >= rect.anchorY && ty < yEnd) {
-        return true;
+      if (tile >= 0 && tile < MAP_TILE_COUNT) {
+        bitmap[tile] = 1;
       }
     }
   }
-  return false;
+}
+
+function buildCentralParkObstacleBitmap(ctx: FacilityVerifyContext): Uint8Array {
+  const bitmap = new Uint8Array(MAP_TILE_COUNT);
+  for (const b of ctx.existingBuildings) {
+    markRectInBitmap(bitmap, b);
+  }
+  markSegmentTilesInBitmap(bitmap, ctx.roadsMap.values());
+  markSegmentTilesInBitmap(bitmap, ctx.railsMap.values());
+  return bitmap;
 }
 
 function hasFacilityOverlapInOccupancy(occupancy: Uint32Array, raw: SyncFacilityObject): boolean {
@@ -174,11 +197,10 @@ function hasOtherFacilityInRect(
 }
 
 function isCentralParkLandOccupied(raw: SyncFacilityObject, ctx: FacilityVerifyContext): boolean {
-  if (hasZoneInRect(ctx.zoneGrid, raw)) return true;
-  if (ctx.existingBuildings.some((b) => rectsOverlap(raw, b))) return true;
-  if (hasTilesInRect(ctx.roadsMap.values(), raw)) return true;
-  if (hasTilesInRect(ctx.railsMap.values(), raw)) return true;
-  return hasOtherFacilityInRect(ctx.objectsMap, raw, ctx.facilityOccupancy);
+  if (hasOtherFacilityInRect(ctx.objectsMap, raw, ctx.facilityOccupancy)) return true;
+  if (hasNonZeroByteInRect(ctx.zoneGrid, raw)) return true;
+  ctx.centralParkObstacleBitmap ??= buildCentralParkObstacleBitmap(ctx);
+  return hasNonZeroByteInRect(ctx.centralParkObstacleBitmap, raw);
 }
 
 function checkCatalogMetadata(
@@ -288,6 +310,17 @@ function hasSameFootprint(a: FacilityFootprintRect, b: FacilityFootprintRect): b
   );
 }
 
+function classifySameUtilityPlantKey(
+  raw: SyncFacilityObject,
+  prev: SyncFacilityObject,
+): FacilityMutationKind {
+  if (raw.level === prev.level) {
+    return hasSameFootprint(raw, prev) ? 'unchanged' : 'rejected';
+  }
+  if (!rectsOverlap(raw, prev)) return 'rejected';
+  return raw.level > prev.level ? 'upgrade' : 'downgrade';
+}
+
 function classifyUtilityPlantMutation(
   raw: SyncFacilityObject,
   prev: SyncFacilityObject,
@@ -295,12 +328,12 @@ function classifyUtilityPlantMutation(
   const prevKey = normalizeUtilityPlantSubtype(prev.subtype);
   const rawKey = normalizeUtilityPlantSubtype(raw.subtype);
   if (!prevKey || !rawKey) return 'morphed';
+  if (!isObjectOperational(prev.status)) {
+    const sameSpec = prevKey === rawKey && raw.level === prev.level && hasSameFootprint(raw, prev);
+    return sameSpec ? 'unchanged' : 'rejected';
+  }
   if (prevKey === rawKey) {
-    if (raw.level === prev.level) {
-      return hasSameFootprint(raw, prev) ? 'unchanged' : 'rejected';
-    }
-    if (!rectsOverlap(raw, prev)) return 'rejected';
-    return raw.level > prev.level ? 'upgrade' : 'downgrade';
+    return classifySameUtilityPlantKey(raw, prev);
   }
   if (getUtilityResourceCategory(prevKey) === getUtilityResourceCategory(rawKey)) {
     return rectsOverlap(raw, prev) ? 'replace_kind' : 'rejected';

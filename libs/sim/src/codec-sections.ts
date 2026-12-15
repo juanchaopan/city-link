@@ -95,6 +95,8 @@ export interface PendingFacilityUpgrade {
   facilityId: number;
   fromSubtype: string;
   fromLevel: number;
+  fromAnchorX: number;
+  fromAnchorY: number;
   fromWidth: number;
   fromDepth: number;
   toSubtype: string;
@@ -1031,8 +1033,13 @@ function assertPendingFacilityUpgrade(item: PendingFacilityUpgrade): void {
   assertRangeInt(item.facilityId, 1, 0xffff_ffff, 'pendingFacilityUpgrade.facilityId');
   assertSubtypeText(item.fromSubtype, 'pendingFacilityUpgrade.fromSubtype');
   assertRangeInt(item.fromLevel, 1, 10, 'pendingFacilityUpgrade.fromLevel');
-  assertRangeInt(item.fromWidth, 1, MAX_FACILITY_FOOTPRINT_DIM, 'pendingFacilityUpgrade.fromWidth');
-  assertRangeInt(item.fromDepth, 1, MAX_FACILITY_FOOTPRINT_DIM, 'pendingFacilityUpgrade.fromDepth');
+  assertFootprintInBounds(item.facilityId, 'PendingFacilityUpgrade.from', {
+    anchorX: item.fromAnchorX,
+    anchorY: item.fromAnchorY,
+    width: item.fromWidth,
+    depth: item.fromDepth,
+    maxDim: MAX_FACILITY_FOOTPRINT_DIM,
+  });
   assertSubtypeText(item.toSubtype, 'pendingFacilityUpgrade.toSubtype');
   assertRangeInt(item.toLevel, 1, 10, 'pendingFacilityUpgrade.toLevel');
   assertFootprintInBounds(item.facilityId, 'PendingFacilityUpgrade', {
@@ -1050,6 +1057,8 @@ function writePendingFacilityUpgrade(writer: ByteWriter, item: PendingFacilityUp
   writer.writeU32(item.facilityId);
   writer.writeString(item.fromSubtype);
   writer.writeU8(item.fromLevel);
+  writer.writeU8(item.fromAnchorX);
+  writer.writeU8(item.fromAnchorY);
   writer.writeU8(item.fromWidth);
   writer.writeU8(item.fromDepth);
   writer.writeString(item.toSubtype);
@@ -1066,6 +1075,8 @@ function readPendingFacilityUpgrade(reader: ByteReader): PendingFacilityUpgrade 
     facilityId: reader.readU32(),
     fromSubtype: reader.readString(),
     fromLevel: reader.readU8(),
+    fromAnchorX: reader.readU8(),
+    fromAnchorY: reader.readU8(),
     fromWidth: reader.readU8(),
     fromDepth: reader.readU8(),
     toSubtype: reader.readString(),

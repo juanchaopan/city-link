@@ -2216,4 +2216,525 @@ describe('服务端设施权威核验（sync-facility-verify）', () => {
       floorDiv(expectedDaily, BALANCE_CONFIG_V1.time.calendar.gameHoursPerDay),
     );
   });
+
+  it('换种类/降级/偏移锚点升级 10 秒窗内提前完工完整回滚 + 升级取消清林回滚 + 无回滚记录拒放行', () => {
+    const terrain = createRichTestTerrain();
+    const forestTile1 = tileIndexOf(22, 20, 256);
+    const forestTile2 = tileIndexOf(22, 21, 256);
+    terrain.surface[forestTile1] = TERRAIN_SURFACE.FOREST;
+    terrain.surface[forestTile2] = TERRAIN_SURFACE.FOREST;
+
+    const t0 = 1_700_000_000_000;
+    const baseState = createEmptyVerifiedState();
+    const origPlant = makeFac({
+      id: 700,
+      kind: 'utility_plant',
+      subtype: 'thermalPowerPlant',
+      level: 1,
+      anchorX: 19,
+      anchorY: 20,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    baseState.objects = [origPlant];
+
+    // 1. Batch 1：换种类为太阳能电站 Lv2（4×4，锚点偏移至 (20, 20)，新踩 2 格森林）
+    const solarLv2Cost = BALANCE_CONFIG_V1.money.utilities.solarPowerPlant[1].buildCost;
+    const forestCost = 2 * BALANCE_CONFIG_V1.money.clearForestPerTile;
+    const totalPaid = solarLv2Cost + forestCost;
+    const tier2Ms = BALANCE_CONFIG_V1.time.constructionSec.utilityTier2 * 1_000;
+    const forestMs = 2 * BALANCE_CONFIG_V1.time.constructionSec.clearForestPerTile * 1_000;
+    const targetSolar = makeFac({
+      id: 700,
+      kind: 'utility_plant',
+      subtype: 'solarPowerPlant',
+      level: 2,
+      anchorX: 20,
+      anchorY: 20,
+      width: 4,
+      depth: 4,
+      status: 'upgrading',
+      startedAt: t0,
+      finishAt: t0 + tier2Ms + forestMs,
+    });
+
+    const b1 = verifySyncBatch({
+      verifiedState: baseState,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: t0 }),
+      request: makeSyncRequest({
+        moneyDelta: -totalPaid,
+        expenseReported: totalPaid,
+        changes: emptyChanges({
+          objectsUpsert: [targetSolar],
+          constructionsUpsert: [
+            {
+              id: 7001,
+              objectId: 700,
+              kind: 'upgrade',
+              fromLevel: 1,
+              toLevel: 2,
+              paid: totalPaid,
+              startedAt: t0,
+              finishAt: t0 + tier2Ms + forestMs,
+              undoUntil: t0 + 10_000,
+            },
+          ],
+          clearedForestTiles: 2,
+        }),
+      }),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(b1.audit.clipped).toBe(false);
+    expect(b1.nextVerifiedState.facilityUpgradeRollbacks).toEqual([
+      {
+        constructionId: 7001,
+        facilityId: 700,
+        fromSubtype: 'thermalPowerPlant',
+        fromLevel: 1,
+        fromAnchorX: 19,
+        fromAnchorY: 20,
+        fromWidth: 2,
+        fromDepth: 2,
+        clearedForestTiles: [forestTile1, forestTile2],
+      },
+    ]);
+    expect(b1.nextVerifiedState.clearedForestRuns.length).toBeGreaterThan(0);
+
+    // 1b. 若在 upgrading 态直接取消：恢复 active 且回滚 2 格新清森林（堵死升级取消免费清林旁路）
+    const b1CancelUpgrading = verifySyncBatch({
+      verifiedState: b1.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: t0 + 3_000 }),
+      request: makeSyncRequest({
+        moneyDelta: totalPaid,
+        changes: emptyChanges({
+          constructionsCancel: {
+            cancelledIds: [7001],
+            clientCancelledBorderConstructionIds: [],
+          },
+          objectsUpsert: [origPlant],
+        }),
+      }),
+      serverNow: t0 + 3_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(b1CancelUpgrading.adjustDelta).toBe(0);
+    expect(b1CancelUpgrading.audit.clipped).toBe(false);
+    expect(b1CancelUpgrading.nextVerifiedState.clearedForestRuns).toEqual([]);
+    expect(b1CancelUpgrading.nextVerifiedState.facilityUpgradeRollbacks).toEqual([]);
+    expect(b1CancelUpgrading.nextVerifiedState.objects[0]).toMatchObject({
+      subtype: 'thermalPowerPlant',
+      level: 1,
+      anchorX: 19,
+      anchorY: 20,
+      width: 2,
+      depth: 2,
+      status: 'active',
+    });
+
+    // 2. Batch 2（10 秒内通过广告加速提前完工为 active）：保留工单与回滚记录直至 undoUntil
+    const b2 = verifySyncBatch({
+      verifiedState: b1.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: t0 + 3_000 }),
+      request: makeSyncRequest({
+        changes: emptyChanges({
+          objectsUpsert: [{ ...targetSolar, status: 'active', finishAt: t0 + 3_000 }],
+        }),
+      }),
+      serverNow: t0 + 3_000,
+      newlyAppliedCredits: [],
+      adSpeedupsByConstructionId: { 7001: Math.ceil((tier2Ms + forestMs) / 1_000) },
+      terrain,
+    });
+    expect(b2.audit.clipped).toBe(false);
+    expect(b2.nextVerifiedState.objects[0]).toMatchObject({
+      subtype: 'solarPowerPlant',
+      level: 2,
+      anchorX: 20,
+      anchorY: 20,
+      width: 4,
+      depth: 4,
+      status: 'active',
+    });
+    expect(b2.nextVerifiedState.constructions.some((c) => c.id === 7001)).toBe(true);
+    expect(b2.nextVerifiedState.facilityUpgradeRollbacks).toHaveLength(1);
+
+    // 3. Batch 3（10 秒内撤销已提前完工的换种类）：完整回退原厂 subtype/level/anchor/size 与清林，同批原厂对象命中 unchanged 零误报
+    const b3Undo = verifySyncBatch({
+      verifiedState: b2.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: t0 + 5_000 }),
+      request: makeSyncRequest({
+        moneyDelta: totalPaid,
+        changes: emptyChanges({
+          constructionsCancel: {
+            cancelledIds: [7001],
+            clientCancelledBorderConstructionIds: [],
+          },
+          objectsUpsert: [origPlant],
+        }),
+      }),
+      serverNow: t0 + 5_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(b3Undo.adjustDelta).toBe(0);
+    expect(b3Undo.audit.reasons).not.toContain('PREMATURE_COMPLETION');
+    expect(b3Undo.audit.reasons).not.toContain('FACILITY_REJECTED');
+    expect(b3Undo.audit.reasons).not.toContain('FINISH_AT_CLAMPED');
+    expect(b3Undo.nextVerifiedState.objects[0]).toMatchObject({
+      subtype: 'thermalPowerPlant',
+      level: 1,
+      anchorX: 19,
+      anchorY: 20,
+      width: 2,
+      depth: 2,
+      status: 'active',
+    });
+    expect(b3Undo.nextVerifiedState.clearedForestRuns).toEqual([]);
+    expect(b3Undo.nextVerifiedState.facilityUpgradeRollbacks).toEqual([]);
+
+    // 4. 安全：缺失 facilityUpgradeRollbacks 时绝不放行已完工升级的降级回滚（堵死换种类加速白嫖高价厂）
+    const withoutRollback = { ...b2.nextVerifiedState, facilityUpgradeRollbacks: [] };
+    const b3NoRollback = verifySyncBatch({
+      verifiedState: withoutRollback,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: t0 + 5_000 }),
+      request: makeSyncRequest({
+        moneyDelta: totalPaid,
+        changes: emptyChanges({
+          constructionsCancel: {
+            cancelledIds: [7001],
+            clientCancelledBorderConstructionIds: [],
+          },
+        }),
+      }),
+      serverNow: t0 + 5_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(b3NoRollback.adjustDelta).toBe(-totalPaid);
+    expect(b3NoRollback.audit.reasons).toContain('MONEY_DELTA_CAPPED');
+    expect(b3NoRollback.nextVerifiedState.objects[0]).toMatchObject({
+      subtype: 'solarPowerPlant',
+      level: 2,
+    });
+
+    // 5. 超过 undoUntil 后同步自动清理过期已完工工单与回滚记录
+    const b3Expired = verifySyncBatch({
+      verifiedState: b2.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: t0 + 3_000 }),
+      request: makeSyncRequest(),
+      serverNow: t0 + 15_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(b3Expired.nextVerifiedState.constructions).toHaveLength(0);
+    expect(b3Expired.nextVerifiedState.facilityUpgradeRollbacks).toHaveLength(0);
+
+    // 6. 降级（Lv2 -> Lv1 偏移锚点）10 秒内提前完工后撤销：完整回退 Lv2 与原锚点
+    const lv2State = createEmptyVerifiedState();
+    const lv2Plant = makeFac({
+      id: 710,
+      kind: 'utility_plant',
+      subtype: 'groundwaterPlant',
+      level: 2,
+      anchorX: 30,
+      anchorY: 30,
+      width: 3,
+      depth: 3,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    lv2State.objects = [lv2Plant];
+    const tier1Ms = BALANCE_CONFIG_V1.time.constructionSec.utilityTier1 * 1_000;
+    const downTarget = makeFac({
+      id: 710,
+      kind: 'utility_plant',
+      subtype: 'groundwaterPlant',
+      level: 1,
+      anchorX: 31,
+      anchorY: 31,
+      width: 2,
+      depth: 2,
+      status: 'upgrading',
+      startedAt: t0,
+      finishAt: t0 + tier1Ms,
+    });
+    const d1 = verifySyncBatch({
+      verifiedState: lv2State,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: t0 }),
+      request: makeSyncRequest({
+        changes: emptyChanges({
+          objectsUpsert: [downTarget],
+          constructionsUpsert: [
+            {
+              id: 7101,
+              objectId: 710,
+              kind: 'upgrade',
+              fromLevel: 2,
+              toLevel: 1,
+              paid: 0,
+              startedAt: t0,
+              finishAt: t0 + tier1Ms,
+              undoUntil: t0 + 10_000,
+            },
+          ],
+        }),
+      }),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    const d2 = verifySyncBatch({
+      verifiedState: d1.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: t0 }),
+      request: makeSyncRequest({
+        changes: emptyChanges({
+          objectsUpsert: [{ ...downTarget, status: 'active', finishAt: t0 + 2_000 }],
+        }),
+      }),
+      serverNow: t0 + 2_000,
+      newlyAppliedCredits: [],
+      adSpeedupsByConstructionId: { 7101: Math.ceil(tier1Ms / 1_000) },
+      terrain,
+    });
+    expect(d2.nextVerifiedState.objects[0]).toMatchObject({ level: 1, anchorX: 31, anchorY: 31 });
+    const d3 = verifySyncBatch({
+      verifiedState: d2.nextVerifiedState,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: t0 + 4_000 }),
+      request: makeSyncRequest({
+        changes: emptyChanges({
+          constructionsCancel: { cancelledIds: [7101], clientCancelledBorderConstructionIds: [] },
+          objectsUpsert: [lv2Plant],
+        }),
+      }),
+      serverNow: t0 + 4_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(d3.audit.clipped).toBe(false);
+    expect(d3.nextVerifiedState.objects[0]).toMatchObject({
+      subtype: 'groundwaterPlant',
+      level: 2,
+      anchorX: 30,
+      anchorY: 30,
+      width: 3,
+      depth: 3,
+      status: 'active',
+    });
+  });
+
+  it('禁止对未生效（constructing）水电燃气厂执行 upgrade / downgrade / replace_kind', () => {
+    const terrain = createRichTestTerrain();
+    const t0 = 1_700_000_000_000;
+    const baseState = createEmptyVerifiedState();
+    const constructingPlant = makeFac({
+      id: 750,
+      kind: 'utility_plant',
+      subtype: 'thermalPowerPlant',
+      level: 1,
+      anchorX: 20,
+      anchorY: 20,
+      width: 2,
+      depth: 2,
+      status: 'constructing',
+      startedAt: t0,
+      finishAt: t0 + 60_000,
+    });
+    baseState.objects = [constructingPlant];
+
+    // 1. 对 constructing 中的 Lv1 厂发起升级至 Lv2 -> 拒绝
+    const upRes = verifySyncBatch({
+      verifiedState: baseState,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: t0 }),
+      request: makeSyncRequest({
+        changes: emptyChanges({
+          objectsUpsert: [
+            makeFac({
+              id: 750,
+              kind: 'utility_plant',
+              subtype: 'thermalPowerPlant',
+              level: 2,
+              anchorX: 20,
+              anchorY: 20,
+              width: 3,
+              depth: 3,
+              status: 'upgrading',
+              startedAt: t0 + 1_000,
+              finishAt: t0 + 200_000,
+            }),
+          ],
+        }),
+      }),
+      serverNow: t0 + 1_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(upRes.audit.reasons).toContain('FACILITY_REJECTED');
+    expect(upRes.nextVerifiedState.objects[0]).toEqual(constructingPlant);
+
+    // 2. 对 constructing 中的火电厂发起换种类至太阳能 -> 拒绝
+    const repRes = verifySyncBatch({
+      verifiedState: baseState,
+      cityMeta: makeCityMeta({ level: 6, lastSyncAt: t0 }),
+      request: makeSyncRequest({
+        changes: emptyChanges({
+          objectsUpsert: [
+            makeFac({
+              id: 750,
+              kind: 'utility_plant',
+              subtype: 'solarPowerPlant',
+              level: 1,
+              anchorX: 20,
+              anchorY: 20,
+              width: 2,
+              depth: 2,
+              status: 'upgrading',
+              startedAt: t0 + 1_000,
+              finishAt: t0 + 200_000,
+            }),
+          ],
+        }),
+      }),
+      serverNow: t0 + 1_000,
+      newlyAppliedCredits: [],
+      terrain,
+    });
+    expect(repRes.audit.reasons).toContain('FACILITY_REJECTED');
+    expect(repRes.nextVerifiedState.objects[0]).toEqual(constructingPlant);
+  });
+
+  it('封堵两处服务端 CPU DoS 旁路：既有公园非法变尺寸/变形受预算与预分类拦截，1000 条 central_park 复用障碍位图', () => {
+    const t0 = 1_700_000_000_000;
+    const flatTerrain: SimTerrainView = {
+      size: 256,
+      heights: new Uint8Array(257 * 257).fill(1),
+      surface: new Uint8Array(256 * 256).fill(TERRAIN_SURFACE.LAND),
+    };
+
+    // 1. 既有 1×1 公园被 1,000 条 64×64 非法扩容攻击，以及既有普通设施变形为 64×64 公园均受阻拦
+    const baseState = createEmptyVerifiedState();
+    baseState.objects = [
+      makeFac({
+        id: 8100,
+        kind: 'park',
+        subtype: 'park',
+        anchorX: 0,
+        anchorY: 0,
+        width: 1,
+        depth: 1,
+        status: 'active',
+        startedAt: 0,
+        finishAt: 0,
+      }),
+    ];
+    for (let i = 0; i < 6; i++) {
+      baseState.objects.push(
+        makeFac({
+          id: 8200 + i,
+          kind: 'public_service',
+          subtype: 'policeStation',
+          anchorX: (i % 4) * 64,
+          anchorY: Math.floor(i / 4) * 64 + 2,
+          width: 2,
+          depth: 2,
+          status: 'active',
+          startedAt: 0,
+          finishAt: 0,
+        }),
+      );
+    }
+    const resizeSpam: SyncFacilityObject[] = Array.from({ length: 1_000 }, () =>
+      makeFac({
+        id: 8100,
+        kind: 'park',
+        subtype: 'park',
+        anchorX: 0,
+        anchorY: 0,
+        width: 64,
+        depth: 64,
+        status: 'active',
+        startedAt: t0,
+        finishAt: t0 + 10_000,
+      }),
+    );
+    const morphSpam: SyncFacilityObject[] = Array.from({ length: 6 }, (_, i) =>
+      makeFac({
+        id: 8200 + i,
+        kind: 'park',
+        subtype: 'park',
+        anchorX: (i % 4) * 64,
+        anchorY: Math.floor(i / 4) * 64 + 2,
+        width: 64,
+        depth: 64,
+        status: 'constructing',
+        startedAt: t0,
+        finishAt: t0 + 10_000,
+      }),
+    );
+    const resBrushDos = verifySyncBatch({
+      verifiedState: baseState,
+      cityMeta: makeCityMeta({ level: 10, lastSyncAt: t0 }),
+      request: makeSyncRequest({
+        changes: emptyChanges({ objectsUpsert: [...resizeSpam, ...morphSpam] }),
+      }),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+      terrain: flatTerrain,
+    });
+    expect(resBrushDos.audit.reasons).toContain('FACILITY_REJECTED');
+    // 8100 保持 1×1 原状；8200..8205 变形为 64×64 公园受 16,384 格预算限制，最多接纳 4 座
+    expect(resBrushDos.nextVerifiedState.objects.find((o) => o.id === 8100)).toMatchObject({
+      width: 1,
+      depth: 1,
+    });
+    const morphedParks = resBrushDos.nextVerifiedState.objects.filter(
+      (o) => o.id >= 8200 && o.kind === 'park',
+    );
+    expect(morphedParks.length).toBeLessThanOrEqual(MAX_INCOMING_FACILITY_BRUSH_TILES / (64 * 64));
+
+    // 2. 1,000 条 central_park 针对含 2,000 栋楼与道路的城市并发探测：单批懒构建一次障碍位图并快速全部拦截
+    const cpBase = createEmptyVerifiedState();
+    cpBase.roads = [
+      {
+        id: 1,
+        grade: 'two_lane',
+        elevated: false,
+        tiles: Array.from({ length: 200 }, (_, x) => tileIndexOf(x, 5, 256)),
+        length: 200,
+      },
+    ];
+    cpBase.buildings = Array.from({ length: 2_000 }, (_, i) =>
+      makeHouse(90_000 + i, (i % 60) * 4, Math.floor(i / 60) * 4 + 20, 8),
+    );
+    const cpSpam: SyncFacilityObject[] = Array.from({ length: 1_000 }, (_, i) =>
+      makeFac({
+        id: 95_000 + i,
+        kind: 'reward_building',
+        subtype: 'central_park',
+        anchorX: (i % 20) * 8,
+        anchorY: 2,
+        width: 8,
+        depth: 8,
+        status: 'constructing',
+        startedAt: t0,
+        finishAt: t0 + 180_000,
+      }),
+    );
+    const resCpDos = verifySyncBatch({
+      verifiedState: cpBase,
+      cityMeta: makeCityMeta({ level: 10, lastSyncAt: t0 }),
+      request: makeSyncRequest({ changes: emptyChanges({ objectsUpsert: cpSpam }) }),
+      serverNow: t0,
+      newlyAppliedCredits: [],
+      terrain: flatTerrain,
+    });
+    expect(resCpDos.nextVerifiedState.objects).toHaveLength(0);
+    expect(resCpDos.audit.reasons).toContain('FACILITY_TERRAIN_INVALID');
+  });
 });

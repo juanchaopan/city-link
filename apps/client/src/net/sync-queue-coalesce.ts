@@ -268,7 +268,24 @@ function isPureConstructionBatch(batch: CoalesceableQueuedBatch): boolean {
   );
 }
 
-function isPureCompletionRefreshBatch(batch: CoalesceableQueuedBatch): boolean {
+function isSingleUnsentBatch(
+  batch: CoalesceableQueuedBatch,
+  inFlightBatchId: string | null,
+  attemptedBatchIds?: ReadonlySet<string>,
+): boolean {
+  return (
+    batch.partCount === 1 &&
+    batch.batchId !== inFlightBatchId &&
+    !attemptedBatchIds?.has(batch.batchId)
+  );
+}
+
+function isPureCompletionRefreshBatch(
+  batch: CoalesceableQueuedBatch,
+  inFlightBatchId: string | null,
+  attemptedBatchIds?: ReadonlySet<string>,
+): boolean {
+  if (!isSingleUnsentBatch(batch, inFlightBatchId, attemptedBatchIds)) return false;
   if (
     batch.moneyDelta !== 0 ||
     batch.expenseReported !== 0 ||
@@ -340,12 +357,16 @@ function hasLaterBuildingOverlapWithZoneRanges(
   );
 }
 
-function canSafelyPruneAfterTarget(
-  queue: readonly CoalesceableQueuedBatch[],
-  targetIdx: number,
-  touchedIds: ReadonlySet<number>,
-  targetZoneRanges: readonly TileRange[] = [],
-): boolean {
+function canSafelyPruneAfterTarget(params: {
+  readonly queue: readonly CoalesceableQueuedBatch[];
+  readonly targetIdx: number;
+  readonly touchedIds: ReadonlySet<number>;
+  readonly inFlightBatchId: string | null;
+  readonly attemptedBatchIds?: ReadonlySet<string>;
+  readonly targetZoneRanges?: readonly TileRange[];
+}): boolean {
+  const { queue, targetIdx, touchedIds, inFlightBatchId, attemptedBatchIds } = params;
+  const targetZoneRanges = params.targetZoneRanges ?? [];
   for (let j = targetIdx + 1; j < queue.length; j += 1) {
     const later = queue[j];
     if (!later) continue;
@@ -357,7 +378,7 @@ function canSafelyPruneAfterTarget(
       return false;
     }
     if (!batchReferencesAnyId(later, touchedIds)) continue;
-    if (!isPureCompletionRefreshBatch(later)) return false;
+    if (!isPureCompletionRefreshBatch(later, inFlightBatchId, attemptedBatchIds)) return false;
   }
   return true;
 }
@@ -403,12 +424,20 @@ interface StripLoopState<TBatch extends CoalesceableQueuedBatch> {
 function processBatchForCompletionStrip<TBatch extends CoalesceableQueuedBatch>(
   batch: TBatch,
   idx: number,
-  startIdx: number,
-  removedObjectIds: ReadonlySet<number>,
+  ctx: {
+    readonly startIdx: number;
+    readonly removedObjectIds: ReadonlySet<number>;
+    readonly inFlightBatchId: string | null;
+    readonly attemptedBatchIds?: ReadonlySet<string>;
+  },
   acc: StripLoopState<TBatch>,
 ): void {
-  const isTargetRefresh = idx >= startIdx && isPureCompletionRefreshBatch(batch);
-  const candidate = isTargetRefresh ? filterCompletionBatchObjects(batch, removedObjectIds) : batch;
+  const isTargetRefresh =
+    idx >= ctx.startIdx &&
+    isPureCompletionRefreshBatch(batch, ctx.inFlightBatchId, ctx.attemptedBatchIds);
+  const candidate = isTargetRefresh
+    ? filterCompletionBatchObjects(batch, ctx.removedObjectIds)
+    : batch;
   if (isTargetRefresh && isEmptyBatchIgnoringBudget(candidate)) {
     if (batch.budgetByService) {
       acc.latestStrippedBudget = { ...batch.budgetByService };
@@ -417,14 +446,17 @@ function processBatchForCompletionStrip<TBatch extends CoalesceableQueuedBatch>(
     return;
   }
   acc.out.push(candidate);
-  if (idx >= startIdx && candidate.budgetByService) acc.latestKeptBudgetIdx = idx;
+  if (idx >= ctx.startIdx && candidate.budgetByService) acc.latestKeptBudgetIdx = idx;
 }
 
-function stripObjectsFromCompletionBatches<TBatch extends CoalesceableQueuedBatch>(
-  queue: TBatch[],
-  startIdx: number,
-  removedObjectIds: ReadonlySet<number>,
-): StripCompletionResult<TBatch> {
+function stripObjectsFromCompletionBatches<TBatch extends CoalesceableQueuedBatch>(params: {
+  readonly queue: TBatch[];
+  readonly startIdx: number;
+  readonly removedObjectIds: ReadonlySet<number>;
+  readonly inFlightBatchId: string | null;
+  readonly attemptedBatchIds?: ReadonlySet<string>;
+}): StripCompletionResult<TBatch> {
+  const { queue, startIdx, removedObjectIds, inFlightBatchId, attemptedBatchIds } = params;
   if (removedObjectIds.size === 0) {
     return {
       queue,
@@ -437,9 +469,10 @@ function stripObjectsFromCompletionBatches<TBatch extends CoalesceableQueuedBatc
     latestStrippedBudgetIdx: -1,
     latestKeptBudgetIdx: -1,
   };
+  const ctx = { startIdx, removedObjectIds, inFlightBatchId, attemptedBatchIds };
   for (let i = 0; i < queue.length; i += 1) {
     const batch = queue[i];
-    if (batch) processBatchForCompletionStrip(batch, i, startIdx, removedObjectIds, acc);
+    if (batch) processBatchForCompletionStrip(batch, i, ctx, acc);
   }
   return {
     queue: acc.out,
@@ -511,30 +544,67 @@ function applyBudgetToSafeTail<TBatch extends CoalesceableQueuedBatch>(params: {
   return { queue: next, attached: true };
 }
 
-function preserveBudgetAfterCoalesce<TBatch extends CoalesceableQueuedBatch>(params: {
+const STRIPPED_BUDGET_DRAFT_KEYS = new Set([
+  'batchId',
+  'saveHeader',
+  'baselineRebuild',
+  'immediateOps',
+  'rolledBackForestTiles',
+]);
+
+function buildBudgetOnlyRemainingDraft<TDraft extends CoalesceableBatchDraft>(
+  draft: TDraft,
+  budget: BudgetByService,
+): TDraft {
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(draft)) {
+    if (!STRIPPED_BUDGET_DRAFT_KEYS.has(key)) cleaned[key] = value;
+  }
+  cleaned.moneyDelta = 0;
+  cleaned.expenseReported = 0;
+  cleaned.xpDelta = 0;
+  cleaned.taxReportedByClass = { residential: 0, commercial: 0, industrial: 0, agricultural: 0 };
+  cleaned.changes = createEmptyChangesShell();
+  cleaned.budgetByService = { ...budget };
+  return cleaned as TDraft;
+}
+
+function preserveBudgetAfterCoalesce<
+  TBatch extends CoalesceableQueuedBatch,
+  TDraft extends CoalesceableBatchDraft,
+>(params: {
   readonly queue: TBatch[];
   readonly target: TBatch;
+  readonly draft: TDraft;
+  readonly targetRemoved: boolean;
   readonly budget?: BudgetByService;
   readonly inFlightBatchId: string | null;
   readonly attemptedBatchIds?: ReadonlySet<string>;
-}): TBatch[] {
-  if (!params.budget) return params.queue;
+}): { readonly queue: TBatch[]; readonly remainingDraft: TDraft | null } {
+  if (!params.budget) return { queue: params.queue, remainingDraft: null };
   const applied = applyBudgetToSafeTail({
     queue: params.queue,
     budget: params.budget,
     inFlightBatchId: params.inFlightBatchId,
     attemptedBatchIds: params.attemptedBatchIds,
   });
-  if (applied.attached) return applied.queue;
+  if (applied.attached) return { queue: applied.queue, remainingDraft: null };
+  if (!params.targetRemoved) {
+    return {
+      queue: params.queue,
+      remainingDraft: buildBudgetOnlyRemainingDraft(params.draft, params.budget),
+    };
+  }
   const budgetOnlyBatch: TBatch = {
     ...params.target,
     moneyDelta: 0,
+    taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
     expenseReported: 0,
     xpDelta: 0,
     changes: createEmptyChangesShell(),
     budgetByService: { ...params.budget },
   };
-  return [...params.queue, budgetOnlyBatch];
+  return { queue: [...params.queue, budgetOnlyBatch], remainingDraft: null };
 }
 
 function finalizeCoalescedQueue<
@@ -545,30 +615,38 @@ function finalizeCoalescedQueue<
   readonly startIdx: number;
   readonly removedObjectIds: ReadonlySet<number>;
   readonly target: TBatch;
-  readonly draftBudget?: BudgetByService;
+  readonly draft: TDraft;
   readonly targetRemoved: boolean;
   readonly inFlightBatchId: string | null;
   readonly attemptedBatchIds?: ReadonlySet<string>;
 }): CoalesceCancelResult<TBatch, TDraft> {
-  const stripped = stripObjectsFromCompletionBatches(
-    params.queue,
-    params.startIdx,
-    params.removedObjectIds,
-  );
+  const stripped = stripObjectsFromCompletionBatches({
+    queue: params.queue,
+    startIdx: params.startIdx,
+    removedObjectIds: params.removedObjectIds,
+    inFlightBatchId: params.inFlightBatchId,
+    attemptedBatchIds: params.attemptedBatchIds,
+  });
   const budget = resolveBudgetToPreserve({
-    draftBudget: params.draftBudget,
+    draftBudget: params.draft.budgetByService,
     targetBudget: params.target.budgetByService,
     targetRemoved: params.targetRemoved,
     stripped,
   });
-  const nextQueue = preserveBudgetAfterCoalesce({
+  const preserved = preserveBudgetAfterCoalesce({
     queue: stripped.queue,
     target: params.target,
+    draft: params.draft,
+    targetRemoved: params.targetRemoved,
     budget,
     inFlightBatchId: params.inFlightBatchId,
     attemptedBatchIds: params.attemptedBatchIds,
   });
-  return { coalesced: true, nextQueue, remainingDraft: null };
+  return {
+    coalesced: true,
+    nextQueue: preserved.queue,
+    remainingDraft: preserved.remainingDraft,
+  };
 }
 
 function createEmptyChangesShell(): SyncChanges {
@@ -743,6 +821,19 @@ function isMatchingFullUndoPair(
   return { ok: true, zoneRanges: [] };
 }
 
+function buildHeaderOnlyBatch<TBatch extends CoalesceableQueuedBatch>(
+  target: TBatch,
+  saveHeader: SaveHeader,
+): TBatch {
+  return {
+    ...target,
+    moneyDelta: 0,
+    expenseReported: 0,
+    changes: createEmptyChangesShell(),
+    saveHeader,
+  };
+}
+
 function tryFullBatchUndoCoalesce<
   TBatch extends CoalesceableQueuedBatch,
   TDraft extends CoalesceableBatchDraft,
@@ -757,43 +848,33 @@ function tryFullBatchUndoCoalesce<
   const { queue, targetIdx, target, draft, inFlightBatchId, attemptedBatchIds } = params;
   if (draft.moneyDelta < 0 || target.moneyDelta + draft.moneyDelta !== 0) return null;
   const pair = isMatchingFullUndoPair(target, draft);
-  if (!pair.ok) return null;
-  if (!restoresAllRemovedAndMutatedEntities(target, draft)) return null;
+  if (!pair.ok || !restoresAllRemovedAndMutatedEntities(target, draft)) return null;
 
   const touchedIds = collectBatchTouchedEntityIds(target);
-  if (!canSafelyPruneAfterTarget(queue, targetIdx, touchedIds, pair.zoneRanges)) return null;
+  const pruneOk = canSafelyPruneAfterTarget({
+    queue,
+    targetIdx,
+    touchedIds,
+    inFlightBatchId,
+    attemptedBatchIds,
+    targetZoneRanges: pair.zoneRanges,
+  });
+  if (!pruneOk) return null;
 
   const effectiveSaveHeader = draft.saveHeader ?? target.saveHeader;
-  if (effectiveSaveHeader) {
-    const headerOnlyBatch: TBatch = {
-      ...target,
-      moneyDelta: 0,
-      expenseReported: 0,
-      changes: createEmptyChangesShell(),
-      saveHeader: effectiveSaveHeader,
-    };
-    const updatedQueue = queue.slice();
-    updatedQueue[targetIdx] = headerOnlyBatch;
-    return finalizeCoalescedQueue({
-      queue: updatedQueue,
-      startIdx: targetIdx + 1,
-      removedObjectIds: touchedIds,
-      target,
-      draftBudget: draft.budgetByService,
-      targetRemoved: false,
-      inFlightBatchId,
-      attemptedBatchIds,
-    });
-  }
-
-  const withoutTarget = queue.filter((_, idx) => idx !== targetIdx);
+  const targetRemoved = !effectiveSaveHeader;
+  const nextQueue = effectiveSaveHeader
+    ? queue.map((b, idx) =>
+        idx === targetIdx ? buildHeaderOnlyBatch(target, effectiveSaveHeader) : b,
+      )
+    : queue.filter((_, idx) => idx !== targetIdx);
   return finalizeCoalescedQueue({
-    queue: withoutTarget,
-    startIdx: targetIdx,
+    queue: nextQueue,
+    startIdx: targetRemoved ? targetIdx : targetIdx + 1,
     removedObjectIds: touchedIds,
     target,
-    draftBudget: draft.budgetByService,
-    targetRemoved: true,
+    draft,
+    targetRemoved,
     inFlightBatchId,
     attemptedBatchIds,
   });
@@ -943,7 +1024,17 @@ function tryPartialCancelCoalesce<
 }): CoalesceCancelResult<TBatch, TDraft> | null {
   const { input, targetIdx, target, matched, cancelledIds } = params;
   const cancelledObjIds = new Set<number>(matched.map((c) => c.objectId));
-  if (!canSafelyPruneAfterTarget(input.queue, targetIdx, cancelledObjIds)) return null;
+  if (
+    !canSafelyPruneAfterTarget({
+      queue: input.queue,
+      targetIdx,
+      touchedIds: cancelledObjIds,
+      inFlightBatchId: input.inFlightBatchId,
+      attemptedBatchIds: input.attemptedBatchIds,
+    })
+  ) {
+    return null;
+  }
 
   const partial = applyPartialCancelToTarget({
     target,
@@ -966,7 +1057,7 @@ function tryPartialCancelCoalesce<
     startIdx: targetRemoved ? targetIdx : targetIdx + 1,
     removedObjectIds: partial.prunedObjectIds,
     target,
-    draftBudget: input.draft.budgetByService,
+    draft: input.draft,
     targetRemoved,
     inFlightBatchId: input.inFlightBatchId,
     attemptedBatchIds: input.attemptedBatchIds,

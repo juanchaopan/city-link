@@ -1033,4 +1033,38 @@ describe('city-sim-bridge 城市模拟桥接层', () => {
     hwSession.stepFrame(hwConst.finishAt + 12_000);
     expect(hwSession.getRenderSnapshot(hwConst.finishAt + 12_000).envNoiseGrid[nearbyTile]).toBe(0);
   });
+
+  it('仅 envTerrainDirty 置脏（清森林与撤销清森林）时立即重算并刷新 envScoreGrid', () => {
+    const terrain = makeFlatTerrain();
+    const forestTile = tileIndexOf(30, 30, SIM_MAP_SIZE);
+    terrain.surface[forestTile] = TERRAIN_SURFACE.FOREST;
+
+    const session = createCitySimSession({
+      terrain,
+      level: 3,
+      money: 1_000_000,
+      clockOriginMs: 0,
+      enableHourlyPipeline: false,
+    });
+    const st = session.getState();
+    const initialScore = session.getRenderSnapshot(1_000).envScoreGrid[forestTile] ?? 0;
+    expect(initialScore).toBeGreaterThan(0);
+    expect(st.envTerrainDirty).toBe(false);
+    expect(st.envDynamicDirty).toBe(false);
+
+    // 清森林仅置脏 envTerrainDirty（不置脏 envDynamicDirty/roadGraphDirty）
+    expect(setForestCleared(st, forestTile, true)).toBe(true);
+    expect(st.envTerrainDirty).toBe(true);
+    expect(st.envDynamicDirty).toBe(false);
+
+    const afterClearScore = session.getRenderSnapshot(1_000).envScoreGrid[forestTile] ?? 0;
+    expect(afterClearScore).toBeLessThan(initialScore);
+    expect(st.envTerrainDirty).toBe(false);
+
+    // 撤销清森林再次置脏 envTerrainDirty -> envScoreGrid 立即恢复
+    expect(setForestCleared(st, forestTile, false)).toBe(true);
+    expect(st.envTerrainDirty).toBe(true);
+    const afterRestoreScore = session.getRenderSnapshot(1_000).envScoreGrid[forestTile] ?? 0;
+    expect(afterRestoreScore).toBe(initialScore);
+  });
 });

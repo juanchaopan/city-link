@@ -1569,6 +1569,8 @@ function restoreCancelledUpgradeTarget(
           ...fac,
           subtype: pending.fromSubtype,
           level: pending.fromLevel,
+          anchorX: pending.fromAnchorX,
+          anchorY: pending.fromAnchorY,
           width: pending.fromWidth,
           depth: pending.fromDepth,
           status: 'active',

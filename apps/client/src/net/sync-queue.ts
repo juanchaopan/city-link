@@ -993,9 +993,11 @@ function enqueueDraftToRuntime(
   });
   if (coalesced.coalesced) {
     rt.queue = coalesced.nextQueue;
-    persistQueue(options.storage, rt.storageKey, rt.queue);
-    emitQueueState(rt);
-    if (!coalesced.remainingDraft) return [];
+    if (!coalesced.remainingDraft) {
+      persistQueue(options.storage, rt.storageKey, rt.queue);
+      emitQueueState(rt);
+      return [];
+    }
   }
   const effectiveDraft = coalesced.remainingDraft ?? draft;
   const parts = splitSyncBatch({

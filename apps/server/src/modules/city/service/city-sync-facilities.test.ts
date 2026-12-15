@@ -647,4 +647,179 @@ describe('city.sync 设施气候地形核验、协议 v7 budgetByService 持久�
     expect(cache.get('s1')).toBe('cold');
     expect(cache.get('s3')).toBe('hot');
   });
+
+  it('封堵多批分片同步（partIndex < partCount）篡改 budgetByService 绕过离线维护费保护', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
+    const openid = 'openid-multipart-offline-budget';
+    const c = await createCity(server, openid, '分片离线城');
+
+    const cityDoc = mustPresent(server.database.cities.get(c.cityId), 'city');
+    cityDoc.level = 4;
+    const policeCost = BALANCE_CONFIG_V1.money.publicServices.policeStation.buildCost;
+    const roadCost = 4 * BALANCE_CONFIG_V1.money.transportInfra.twoLaneRoad.buildCost;
+    const zoneCost = 4 * BALANCE_CONFIG_V1.money.zoning.residentialBuildCost.low;
+    const highBudget: BudgetByService = {
+      police: 'high',
+      fire: 'high',
+      hospital: 'high',
+      school: 'high',
+    };
+    const lowBudget: BudgetByService = {
+      police: 'low',
+      fire: 'low',
+      hospital: 'low',
+      school: 'low',
+    };
+
+    // 离开前以 high 档预算建成贴路派出所 + 住宅
+    nowMs += 60_000;
+    const setupRes = await server.call(
+      makeSyncReq(
+        {
+          cityId: c.cityId,
+          sessionId: c.sessionId,
+          batchId: 'b-mp-setup',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          moneyDelta: -(policeCost + roadCost + zoneCost),
+          expenseReported: policeCost + roadCost + zoneCost,
+          budgetByService: highBudget,
+          changes: emptyChanges({
+            zonePatches: [
+              { start: tileIndexOf(10, 13), count: 2, zone: 'residential', densityCap: 'low' },
+              { start: tileIndexOf(10, 14), count: 2, zone: 'residential', densityCap: 'low' },
+            ],
+            roadsUpsert: [
+              {
+                id: 1,
+                grade: 'two_lane',
+                elevated: false,
+                tiles: [
+                  tileIndexOf(10, 12),
+                  tileIndexOf(11, 12),
+                  tileIndexOf(12, 12),
+                  tileIndexOf(13, 12),
+                ],
+                length: 4,
+              },
+            ],
+            buildingsUpsert: [
+              {
+                id: 10,
+                type: 'residential',
+                anchorX: 10,
+                anchorY: 13,
+                width: 2,
+                depth: 2,
+                doorRoadId: 1,
+                category: 'residential',
+                variant: 0,
+                styleSeed: 1,
+                growthCount: 1,
+                density: 'low',
+                stars: 1,
+                residentsByEdu: [16, 0, 0, 0],
+                jobsByStars: [0, 0, 0, 0],
+                status: 'active',
+                statusSince: nowMs,
+              },
+            ],
+            objectsUpsert: [
+              {
+                id: 50,
+                kind: 'public_service',
+                subtype: 'policeStation',
+                level: 1,
+                anchorX: 10,
+                anchorY: 10,
+                width: 2,
+                depth: 2,
+                status: 'active',
+                startedAt: nowMs - 60_000,
+                finishAt: nowMs - 30_000,
+              },
+            ],
+          }),
+        },
+      ),
+      openid,
+    );
+    expect(setupRes.ok).toBe(true);
+
+    const cityBeforeOffline = mustPresent(server.database.cities.get(c.cityId), 'cityBefore');
+    const vfBefore = decodeVerifiedState(
+      mustPresent(
+        server.database.verifiedFiles.get(mustPresent(cityBeforeOffline.verified_file, 'vf0')),
+        'vf0Bytes',
+      ),
+    );
+    const highHourlyFloor = vfBefore.totals.hourlyMaintenanceFloor;
+
+    // 离线 20 分钟（20 游戏小时）后重连，攻击者先发 partIndex=1/2 携带 low 预算试图覆盖 hourlyMaintenanceFloor
+    nowMs += 20 * 60_000;
+    const part1Res = await server.call(
+      makeSyncReq(
+        {
+          cityId: c.cityId,
+          sessionId: c.sessionId,
+          batchId: 'b-mp-attack:p1',
+          syncSeq: 1,
+          clientSentAt: nowMs,
+        },
+        {
+          partIndex: 1,
+          partCount: 2,
+          budgetByService: lowBudget,
+        },
+      ),
+      openid,
+    );
+    expect(part1Res.ok).toBe(true);
+    const cityAfterP1 = mustPresent(server.database.cities.get(c.cityId), 'cityAfterP1');
+    // 中间分片严禁改写持久化预算或 hourlyMaintenanceFloor
+    expect(cityAfterP1.budget_by_service).toEqual(highBudget);
+    const vfAfterP1 = decodeVerifiedState(
+      mustPresent(
+        server.database.verifiedFiles.get(mustPresent(cityAfterP1.verified_file, 'vf1')),
+        'vf1Bytes',
+      ),
+    );
+    expect(vfAfterP1.totals.hourlyMaintenanceFloor).toBe(highHourlyFloor);
+
+    // 再发最终分片 partIndex=2/2（携带 low 预算用于重连后）：离线账单仍严格按离开前 high 档结算！
+    const part2Res = await server.call(
+      makeSyncReq(
+        {
+          cityId: c.cityId,
+          sessionId: c.sessionId,
+          batchId: 'b-mp-attack:p2',
+          syncSeq: 2,
+          clientSentAt: nowMs,
+        },
+        {
+          partIndex: 2,
+          partCount: 2,
+          budgetByService: lowBudget,
+        },
+      ),
+      openid,
+    );
+    expect(part2Res.ok).toBe(true);
+    if (!part2Res.ok) return;
+    const parsedP2 = citySyncResultSchema.parse(part2Res.data);
+    expect(parsedP2.offlineClaim?.maintenance).toBe(highHourlyFloor * 20);
+    // 最终分片结算完离线账单后，再将新 low 档预算落库并更新后续维护基线
+    const cityAfterP2 = mustPresent(server.database.cities.get(c.cityId), 'cityAfterP2');
+    expect(cityAfterP2.budget_by_service).toEqual(lowBudget);
+    const vfAfterP2 = decodeVerifiedState(
+      mustPresent(
+        server.database.verifiedFiles.get(mustPresent(cityAfterP2.verified_file, 'vf2')),
+        'vf2Bytes',
+      ),
+    );
+    expect(vfAfterP2.totals.hourlyMaintenanceFloor).toBeLessThan(highHourlyFloor);
+  });
 });

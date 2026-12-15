@@ -818,7 +818,13 @@ function isStaticListsCacheFresh(rt: SessionRuntime, cached: CachedStaticRenderL
 }
 
 function hasDirtyDerivedFields(st: CitySimState): boolean {
-  return st.serviceCoverageDirty || st.utilitiesDirty || st.envDynamicDirty || st.roadGraphDirty;
+  return (
+    st.serviceCoverageDirty ||
+    st.utilitiesDirty ||
+    st.envTerrainDirty ||
+    st.envDynamicDirty ||
+    st.roadGraphDirty
+  );
 }
 
 function syncDerivedListsIfDirty(
@@ -828,7 +834,9 @@ function syncDerivedListsIfDirty(
 ): ServiceCoverageSummary {
   const serviceCoverageSummary = ensureServiceCoverageFresh(st, config);
   if (st.utilitiesDirty || st.roadGraphDirty) ensureUtilitiesFresh(st, config);
-  if (st.envDynamicDirty || st.roadGraphDirty) ensureEnvDynamicFresh(st, terrain, config);
+  if (st.envTerrainDirty || st.envDynamicDirty || st.roadGraphDirty) {
+    ensureEnvDynamicFresh(st, terrain, config);
+  }
   return serviceCoverageSummary;
 }
 
@@ -946,7 +954,8 @@ function buildRenderSnapshot(rt: SessionRuntime, simNowMs: number): ReadonlyRoad
   if (
     rt.cachedSnapshot &&
     rt.cachedSnapshotVersion === rt.version &&
-    rt.cachedSnapshotSimNowMs === simNowMs
+    rt.cachedSnapshotSimNowMs === simNowMs &&
+    !hasDirtyDerivedFields(rt.state)
   ) {
     return rt.cachedSnapshot;
   }

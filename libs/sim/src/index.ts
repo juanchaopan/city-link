@@ -575,6 +575,7 @@ export {
 } from './verified-codec';
 export type {
   VerifiedCityState,
+  VerifiedFacilityUpgradeRollback,
   VerifiedPort,
   VerifiedPortSide,
   VerifiedSaleCaps,

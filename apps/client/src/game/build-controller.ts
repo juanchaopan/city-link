@@ -1797,6 +1797,12 @@ function collectCancelConstructionDirtyTiles(
   if (pendingUpgrade) {
     dirtyTiles.push(
       ...collectTilesForRect({
+        anchorX: pendingUpgrade.fromAnchorX,
+        anchorY: pendingUpgrade.fromAnchorY,
+        width: pendingUpgrade.fromWidth,
+        depth: pendingUpgrade.fromDepth,
+      }),
+      ...collectTilesForRect({
         anchorX: pendingUpgrade.toAnchorX,
         anchorY: pendingUpgrade.toAnchorY,
         width: pendingUpgrade.toWidth,

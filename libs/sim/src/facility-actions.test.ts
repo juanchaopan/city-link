@@ -24,7 +24,7 @@ import {
   upsertBuilding,
   upsertFacility,
 } from './sim-state';
-import { TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
+import { hasForestAt, TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
 import { applyZoneBrush, previewZoneBrush } from './zone-actions';
 
@@ -813,5 +813,94 @@ describe('facility-actions', () => {
     expect(previewFacilityDemolish(wasteState, 601).impact?.affectedBuildingIds).toEqual([700]);
     // 拆桥梁块 600：整块断路，剩余容量降至 0 -> 产生缺口
     expect(previewFacilityDemolish(wasteState, 600).impact?.affectedBuildingIds).toEqual([700]);
+  });
+
+  it('偏移锚点换种类在 10 秒撤销窗内提前完工后取消，精确还原 fromAnchorX/fromAnchorY/规格并回滚清森林', () => {
+    const terrain = createFlatTerrain();
+    // 在新锚点偏移覆盖的 (45, 42) 铺 1 格森林（原厂位于 42..43, 42..43）
+    const forestTile = tileIndexOf(45, 42, SIM_MAP_SIZE);
+    terrain.surface[forestTile] = TERRAIN_SURFACE.FOREST;
+
+    const state = createCitySimState({ level: 6, money: 50_000_000, nextObjectId: 10 });
+    upsertFacility(state, {
+      id: 10,
+      kind: 'utility_plant',
+      subtype: 'thermalPowerPlant',
+      level: 1,
+      anchorX: 42,
+      anchorY: 42,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+
+    // 换种类为太阳能电站 Lv2（3×3），锚点偏移到 (43, 42)，与原 (42..43, 42..43) 重叠且新踩森林 (45, 42)
+    const replaceRes = commitPlaceFacility(
+      state,
+      terrain,
+      {
+        kind: 'utility_plant',
+        subtype: 'solarPowerPlant',
+        level: 2,
+        anchorX: 43,
+        anchorY: 42,
+        cityClimate: 'temperate',
+      },
+      10_000,
+    );
+    expect(replaceRes.ok).toBe(true);
+    if (!replaceRes.ok) return;
+
+    const pending = state.pendingFacilityUpgrades.get(replaceRes.constructionId);
+    expect(pending).toMatchObject({
+      fromSubtype: 'thermalPowerPlant',
+      fromLevel: 1,
+      fromAnchorX: 42,
+      fromAnchorY: 42,
+      fromWidth: 2,
+      fromDepth: 2,
+      toSubtype: 'solarPowerPlant',
+      toLevel: 2,
+      toAnchorX: 43,
+      toAnchorY: 42,
+      toWidth: 4,
+      toDepth: 4,
+    });
+
+    // 模拟 10 秒窗内提前完工（例如看广告加速在 13_000ms 完工）
+    const c = state.constructions.get(replaceRes.constructionId);
+    if (!c) throw new Error('expected upgrade construction');
+    c.finishAt = 13_000;
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    scheduler.tick(state, 13_000);
+    expect(state.facilities.get(10)).toMatchObject({
+      subtype: 'solarPowerPlant',
+      level: 2,
+      anchorX: 43,
+      anchorY: 42,
+      width: 4,
+      depth: 4,
+      status: 'active',
+    });
+
+    // 10 秒窗内（15_000ms <= 20_000ms）取消：精确还原原锚点 (42, 42) 与原规格，并回滚森林格
+    const cancelRes = cancelFacilityConstruction(state, replaceRes.constructionId, 15_000);
+    expect(cancelRes.ok).toBe(true);
+    if (!cancelRes.ok) return;
+    expect(cancelRes.fullRefund).toBe(true);
+    expect(cancelRes.refunded).toBe(replaceRes.preview.totalCost);
+    expect(cancelRes.syncDelta.rolledBackForestTiles).toBe(1);
+    expect(state.facilities.get(10)).toMatchObject({
+      subtype: 'thermalPowerPlant',
+      level: 1,
+      anchorX: 42,
+      anchorY: 42,
+      width: 2,
+      depth: 2,
+      status: 'active',
+    });
+    expect(hasForestAt(terrain, state.clearedForestBits, forestTile)).toBe(true);
   });
 });

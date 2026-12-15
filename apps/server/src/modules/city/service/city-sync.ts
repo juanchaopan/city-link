@@ -278,6 +278,9 @@ async function tryBuildTrustedSaveBaseline(
 }
 
 function resolveEffectiveBudgetByService(city: CityDoc, request: CitySyncRequest): BudgetByService {
+  if (request.partIndex < request.partCount) {
+    return { ...city.budget_by_service };
+  }
   return request.budgetByService ? { ...request.budgetByService } : { ...city.budget_by_service };
 }
 

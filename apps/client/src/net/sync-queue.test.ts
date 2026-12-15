@@ -1591,4 +1591,191 @@ describe('SyncQueue 离线同步队列', () => {
     expect(pending2[0]?.budgetByService).toEqual(budgetMax);
     expect(pending2[1]?.budgetByService).toEqual(budgetMax);
   });
+
+  it('target 未删且队尾有带旧预算拆包批时追加全新 batchId 纯预算批且不克隆旧 tax/saveHeader', () => {
+    const budgetOld = { police: 'low', fire: 'low', hospital: 'low', school: 'low' } as const;
+    const budgetNew = { police: 'high', fire: 'high', hospital: 'high', school: 'high' } as const;
+
+    const kvA = createMemoryKv();
+    let seqA = 0;
+    const qA = createSyncQueue({
+      cityId: 'p1_preserve_budget_new_id',
+      client: { syncCity: vi.fn() },
+      storage: kvA,
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: 0, creditsApplied: 0 }),
+      maxRequestBytes: 1_800,
+      generateBatchId: () => `gen_${String(++seqA)}`,
+    });
+    const saveHeader = {
+      saveFile: 'saves/p1_preserve_budget_new_id/full.ctsv.gz',
+      saveSeq: 1,
+      saveHash: 'a'.repeat(64),
+      saveMoney: 500_000,
+      creditsApplied: 0,
+      schemaVersion: 4,
+      configVersion: 1,
+    };
+    const targetParts = qA.enqueue(
+      makeDraft({
+        batchId: 'target-with-header',
+        moneyDelta: -10_000,
+        expenseReported: 10_000,
+        xpDelta: 0,
+        saveHeader,
+        budgetByService: budgetOld,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [{ id: 5, grade: 'two_lane', elevated: false, tiles: [30], length: 1 }],
+          constructionsUpsert: [
+            {
+              id: 701,
+              objectId: 5,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: 10_000,
+              startedAt: 1_000,
+              finishAt: 11_000,
+              undoUntil: 11_000,
+            },
+          ],
+        },
+      }),
+    );
+    expect(targetParts).toHaveLength(1);
+    const manyRoads = Array.from({ length: 30 }, (_, idx) => ({
+      id: 100 + idx,
+      grade: 'two_lane' as const,
+      elevated: false,
+      tiles: [500 + idx * 3, 501 + idx * 3, 502 + idx * 3],
+      length: 3,
+    }));
+    const splitParts = qA.enqueue(
+      makeDraft({
+        batchId: 'tail-split-old-budget',
+        budgetByService: budgetOld,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: manyRoads,
+        },
+      }),
+    );
+    expect(splitParts.length).toBeGreaterThan(1);
+
+    const emitted = qA.enqueue(
+      makeDraft({
+        batchId: 'undo-with-new-budget',
+        moneyDelta: 10_000,
+        expenseReported: 0,
+        xpDelta: 0,
+        budgetByService: budgetNew,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsRemove: [5],
+          constructionsCancel: { cancelledIds: [701], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+    );
+    expect(emitted).toHaveLength(1);
+    const pendingA = qA.getPendingBatches();
+    const head = pendingA[0];
+    const tail = pendingA[pendingA.length - 1];
+    if (!head || !tail) throw new Error('expected head and tail batches');
+    expect(head.batchId).toBe('target-with-header');
+    expect(head.saveHeader).toEqual(saveHeader);
+    expect(tail.batchId).toBe('gen_1');
+    expect(tail.saveHeader).toBeUndefined();
+    expect(tail.baselineRebuild).toBeUndefined();
+    expect(tail.immediateOps).toBeUndefined();
+    expect(tail.moneyDelta).toBe(0);
+    expect(tail.expenseReported).toBe(0);
+    expect(tail.xpDelta).toBe(0);
+    expect(tail.taxReportedByClass).toEqual({
+      residential: 0,
+      commercial: 0,
+      industrial: 0,
+      agricultural: 0,
+    });
+    expect(tail.changes.roadsUpsert).toHaveLength(0);
+    expect(tail.budgetByService).toEqual(budgetNew);
+    expect(new Set(pendingA.map((b) => b.batchId)).size).toBe(pendingA.length);
+  });
+
+  it('partCount > 1 的拆包完工刷新批引用目标对象时绝不被合并抵消或裁剪破坏', () => {
+    const manyRoads = Array.from({ length: 30 }, (_, idx) => ({
+      id: 100 + idx,
+      grade: 'two_lane' as const,
+      elevated: false,
+      tiles: [500 + idx * 3, 501 + idx * 3, 502 + idx * 3],
+      length: 3,
+    }));
+    const qB = createSyncQueue({
+      cityId: 'p1_split_completion_no_prune',
+      client: { syncCity: vi.fn() },
+      storage: createMemoryKv(),
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: 0, creditsApplied: 0 }),
+      maxRequestBytes: 1_800,
+    });
+    const build9Parts = qB.enqueue(
+      makeDraft({
+        batchId: 'build-9',
+        moneyDelta: -10_000,
+        expenseReported: 10_000,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [{ id: 9, grade: 'two_lane', elevated: false, tiles: [90], length: 1 }],
+          constructionsUpsert: [
+            {
+              id: 801,
+              objectId: 9,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: 10_000,
+              startedAt: 1_000,
+              finishAt: 5_000,
+              undoUntil: 11_000,
+            },
+          ],
+        },
+      }),
+    );
+    expect(build9Parts).toHaveLength(1);
+    const splitRefresh = qB.enqueue(
+      makeDraft({
+        batchId: 'split-refresh',
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [
+            { id: 9, grade: 'two_lane', elevated: false, tiles: [90], length: 1 },
+            ...manyRoads,
+          ],
+        },
+      }),
+    );
+    expect(splitRefresh.length).toBeGreaterThan(1);
+    const beforeCount = qB.getPendingBatches().length;
+
+    const cancelEmitted = qB.enqueue(
+      makeDraft({
+        batchId: 'undo-9',
+        moneyDelta: 10_000,
+        expenseReported: 0,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsRemove: [9],
+          constructionsCancel: { cancelledIds: [801], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+    );
+    expect(cancelEmitted).toHaveLength(1);
+    expect(qB.getPendingBatches()).toHaveLength(beforeCount + 1);
+    const keptRefreshParts = qB
+      .getPendingBatches()
+      .filter((b) => b.batchId.startsWith('split-refresh'));
+    expect(keptRefreshParts).toHaveLength(splitRefresh.length);
+    expect(keptRefreshParts.every((p) => p.partCount === splitRefresh.length)).toBe(true);
+  });
 });
