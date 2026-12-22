@@ -1,7 +1,7 @@
 /**
  * 铁轨与道路交叉的统一判定：新画铁轨穿过已有的路、新画的路穿过已有铁轨，走同一套规则。
  *
- * - 与两车道、四车道直着相交成为平交道口，只能在平地上，不能落在路口格；
+ * - 与两车道、四车道直着相交成为平交道口，平地和坡上都行，不能落在路口格、桥和水面上；
  * - 与地面高速直着相交时后修的一方架跨线桥；
  * - 高架高速和铁轨互不影响。
  */
@@ -110,7 +110,7 @@ function collectCrossingSites(ctx: CrossingContext): CrossingSites {
   };
 }
 
-/** 平交道口占到的全部格子都要是平地，且都不在路口上。 */
+/** 平交道口占到的全部格子都要在陆地上，且都不在路口上。 */
 function analyzeLevelCrossings(
   ctx: CrossingContext,
   isBlocked: (tile: number) => boolean,
@@ -140,13 +140,14 @@ const NO_CROSSINGS: RailCrossingAnalysis = {
   overpassTiles: NO_TILES,
 };
 
+/** 水面上的路和铁轨都是桥，所以桥和水面用同一个判断。 */
 function createLevelCrossingBlocker(
   state: CitySimState,
   terrain: SimTerrainView,
   plannedIntersectionTiles: ReadonlySet<number>,
 ): (tile: number) => boolean {
   return (tile) =>
-    !isLevelLand(terrain, tile) ||
+    isWaterAt(terrain, tile) ||
     plannedIntersectionTiles.has(tile) ||
     (state.intersectionGrid[tile] ?? 0) !== 0;
 }
