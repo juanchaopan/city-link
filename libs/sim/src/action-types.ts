@@ -7,12 +7,14 @@ import type {
   SyncFacilityObject,
   SyncRailSegment,
   SyncRoadSegment,
+  SyncTransitLine,
 } from '@city-link/protocol';
 import type { IntersectionKind, JobAssignmentRow } from './codec-sections';
 import type { RailPlanErrorCode } from './rail-planner';
 import type { RailStationErrorCode } from './rail-station-planner';
 import type { RoadPlanErrorCode } from './road-planner';
 import type { RoadSegmentView } from './sim-state';
+import type { TransitPlanErrorCode } from './transit-plan';
 
 /** 单次操作产出的同步增量包（字段与 `SyncChanges` 对齐，可直接喂给离线同步队列）。 */
 export interface SimSyncDelta {
@@ -23,6 +25,9 @@ export interface SimSyncDelta {
   /** 没有动到铁轨的操作可以不带。 */
   readonly railsUpsert?: SyncRailSegment[];
   readonly railsRemove?: number[];
+  /** 没有动到公交线和地铁线的操作可以不带。 */
+  readonly transitLinesUpsert?: SyncTransitLine[];
+  readonly transitLinesRemove?: number[];
   readonly objectsUpsert: SyncFacilityObject[];
   readonly objectsRemove: number[];
   readonly buildingsUpsert: SyncBuilding[];
@@ -40,6 +45,8 @@ export type MutableSyncDelta = {
 } & {
   railsUpsert: SyncRailSegment[];
   railsRemove: number[];
+  transitLinesUpsert: SyncTransitLine[];
+  transitLinesRemove: number[];
 };
 
 /** 道路段撤销快照。 */
@@ -53,6 +60,12 @@ export interface RoadUndoSnapshot {
 export interface RailUndoSnapshot {
   readonly id: number;
   readonly previous?: SyncRailSegment;
+}
+
+/** 线路撤销快照；原走向在改线期间由城市状态保存，这里只区分是新造的还是原来就有的。 */
+export interface TransitLineUndoSnapshot {
+  readonly id: number;
+  readonly existed: boolean;
 }
 
 /** 建筑状态撤销快照。 */
@@ -81,13 +94,15 @@ export interface IntersectionOverrideSnapshot {
 /** 可在 10 秒窗口内 100% 恢复的完整撤销记录。 */
 export interface UndoRecord {
   readonly batchId: number;
-  readonly actionKind: 'road_plan' | 'rail_plan' | 'rail_station' | 'clear_forest' | 'demolish';
+  readonly actionKind:
+    'road_plan' | 'rail_plan' | 'rail_station' | 'transit_line' | 'clear_forest' | 'demolish';
   readonly startedAt: number;
   readonly undoUntil: number;
   readonly paid: number;
   readonly createdConstructionIds: readonly number[];
   readonly roadSnapshots: readonly RoadUndoSnapshot[];
   readonly railSnapshots: readonly RailUndoSnapshot[];
+  readonly transitLineSnapshots: readonly TransitLineUndoSnapshot[];
   readonly facilitySnapshots: readonly FacilityStatusSnapshot[];
   readonly buildingSnapshots: readonly BuildingStatusSnapshot[];
   readonly clearedForestTiles: readonly number[];
@@ -110,7 +125,7 @@ export interface ActionFailure {
   readonly requiredMoney?: number;
   readonly shortfall?: number;
   readonly planErrorCodes?: readonly (
-    RoadPlanErrorCode | RailPlanErrorCode | RailStationErrorCode
+    RoadPlanErrorCode | RailPlanErrorCode | RailStationErrorCode | TransitPlanErrorCode
   )[];
 }
 
@@ -170,6 +185,8 @@ export function createEmptySyncDelta(): MutableSyncDelta {
     roadsRemove: [],
     railsUpsert: [],
     railsRemove: [],
+    transitLinesUpsert: [],
+    transitLinesRemove: [],
     objectsUpsert: [],
     objectsRemove: [],
     buildingsUpsert: [],
@@ -196,6 +213,7 @@ export function createEmptyUndoRecord(
     createdConstructionIds,
     roadSnapshots: [],
     railSnapshots: [],
+    transitLineSnapshots: [],
     facilitySnapshots: [],
     buildingSnapshots: [],
     clearedForestTiles: [],

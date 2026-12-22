@@ -35,6 +35,11 @@ import {
   upsertRailSegment,
 } from './sim-state';
 import type { CitySimState } from './sim-state';
+import {
+  canUndoTransitLines,
+  restoreTransitLineSnapshots,
+  revertTransitConstruction,
+} from './transit-lifecycle';
 
 function restoreRoadSnapshots(
   state: CitySimState,
@@ -105,13 +110,17 @@ function restoreFacilityAndBuildingSnapshots(
   );
 }
 
-/** 工程和切出来的铁轨段都还在才能撤销；后来的拆除可能已经把同一截铁轨再切开。 */
+/**
+ * 工程和切出来的铁轨段都还在，新建的地铁站也没被别的线用上，才能撤销；
+ * 后来的拆除可能已经把同一截铁轨再切开。
+ */
 function isUndoApplicable(state: CitySimState, undoRecord: UndoRecord): boolean {
   return (
     undoRecord.createdConstructionIds.every((id) => state.constructions.has(id)) &&
     undoRecord.railSnapshots.every(
       ({ id, previous }) => previous !== undefined || getRailSegment(state, id) !== undefined,
-    )
+    ) &&
+    canUndoTransitLines(state, undoRecord)
   );
 }
 
@@ -141,6 +150,7 @@ export function undoLastAction(
   }
   restoreRoadSnapshots(state, undoRecord.roadSnapshots, syncDelta);
   restoreRailSnapshots(state, undoRecord.railSnapshots, syncDelta);
+  restoreTransitLineSnapshots(state, undoRecord.transitLineSnapshots, syncDelta);
   restoreFacilityAndBuildingSnapshots(state, undoRecord, syncDelta);
   let rolledBackForestTiles = 0;
   for (const tile of undoRecord.clearedForestTiles) {
@@ -297,8 +307,45 @@ function restoreCancelledUpgradeTarget(
   if (restored) syncDelta.roadsUpsert.push(toSyncRoad(restored));
 }
 
+/** 把工程对象恢复到开工前，填好同步增量里的退款和森林，返回退款额。 */
+function revertCancelledTarget(
+  state: CitySimState,
+  c: SyncConstruction,
+  refundOf: (paid: number) => number,
+  syncDelta: MutableSyncDelta,
+  config: BalanceConfig,
+): number {
+  if (state.transitLines.has(c.objectId)) {
+    const keptCost = revertTransitConstruction(state, c, syncDelta, config);
+    const refunded = refundOf(c.paid - keptCost);
+    syncDelta.rolledBackForestTiles = rollbackBuildClearedForestTiles(
+      state,
+      c.id,
+      refunded + keptCost,
+      config,
+    );
+    return refunded;
+  }
+  const refunded = refundOf(c.paid);
+  if (c.kind === 'build') {
+    syncDelta.rolledBackForestTiles = applyBuildCancelCleanup(
+      state,
+      c,
+      refunded,
+      syncDelta,
+      config,
+    );
+  } else {
+    syncDelta.rolledBackForestTiles = 0;
+    restoreCancelledUpgradeTarget(state, c, syncDelta);
+  }
+  return refunded;
+}
+
 /**
  * 取消在建或换等级中的工程：10 秒内全额退，超过 10 秒按剩余工期比例向下取整退还。
+ *
+ * 地铁线建的站已经有别的线要用时，站继续建，这一座的钱不退。
  */
 export function cancelConstruction(
   state: CitySimState,
@@ -316,25 +363,14 @@ export function cancelConstruction(
   const fullRefund = nowMs <= c.undoUntil;
   const totalMs = Math.max(1, c.finishAt - c.startedAt);
   const remainMs = Math.max(0, c.finishAt - nowMs);
-  const refunded = fullRefund ? c.paid : mulDivFloor(c.paid, remainMs, totalMs);
+  const refundOf = (paid: number): number =>
+    fullRefund ? paid : mulDivFloor(paid, remainMs, totalMs);
 
-  state.money += refunded;
   const syncDelta = createEmptySyncDelta();
+  const refunded = revertCancelledTarget(state, c, refundOf, syncDelta, config);
+  state.money += refunded;
   syncDelta.moneyDelta = refunded;
   syncDelta.cancelledConstructionIds.push(c.id);
-
-  if (c.kind === 'build') {
-    syncDelta.rolledBackForestTiles = applyBuildCancelCleanup(
-      state,
-      c,
-      refunded,
-      syncDelta,
-      config,
-    );
-  } else {
-    syncDelta.rolledBackForestTiles = 0;
-    restoreCancelledUpgradeTarget(state, c, syncDelta);
-  }
   removeConstruction(state, c.id);
 
   return {

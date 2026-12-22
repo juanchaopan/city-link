@@ -1,5 +1,5 @@
 /**
- * 拆除工具的只读预览：解析选区命中的道路、铁轨、楼和设施，并估算断路影响。
+ * 拆除工具的只读预览：解析选区命中的道路、铁轨、楼、设施和选中的线路，并估算断路影响。
  *
  * 铁轨按两个交汇点（或端点）之间的一段来选；火车站压着的那一段要先拆车站。
  */
@@ -20,6 +20,7 @@ import {
 } from './sim-state';
 import type { CitySimState } from './sim-state';
 import { tileIndexOf } from './terrain-view';
+import { findStationsOnlyServing, findTransitLinesToSuspend } from './transit-demolish';
 
 /** 网格轴对齐矩形选区。 */
 export interface TileRectInput {
@@ -38,6 +39,8 @@ export interface DemolishSelectionInput {
   readonly rect?: TileRectInput;
   /** 只选铁轨的格子；道口上要单独拆铁轨、不动道路时用。 */
   readonly railTiles?: readonly number[];
+  /** 整条拆掉的公交线和地铁线；只能按编号选，点格和框选选不到线。 */
+  readonly transitLineIds?: readonly number[];
 }
 
 /** 铁轨段上两个交汇点（或端点）之间的一段，两头的格子都包含在内。 */
@@ -59,11 +62,16 @@ export interface DemolishPreview {
   readonly undoWindowSec: number;
   readonly roadSegmentIds: readonly number[];
   readonly buildingIds: readonly number[];
+  /** 要拆的设施，含只属于所拆地铁线的站。 */
   readonly facilityIds: readonly number[];
   /** 要拆的铁轨，按铁轨编号和起始下标升序。 */
   readonly railSections?: readonly RailSection[];
   /** 压着选中铁轨、必须先拆的车站；被压着的铁轨不在 `railSections` 里。 */
   readonly blockingStationIds?: readonly number[];
+  /** 要整条拆掉的线路。 */
+  readonly transitLineIds?: readonly number[];
+  /** 拆掉选中的路和地铁站以后会暂停的线路。 */
+  readonly suspendedTransitLineIds?: readonly number[];
   readonly disconnectedBuildingIds: readonly number[];
   readonly disconnectedBuildingCount: number;
   readonly disconnectedPopulation: number;
@@ -175,10 +183,17 @@ function filterSortedIds(ids: Iterable<number>, isActive: (id: number) => boolea
 }
 
 function resolveDemolishSelection(state: CitySimState, selection: DemolishSelectionInput) {
+  const transitLineIds = filterSortedIds(
+    new Set(selection.transitLineIds),
+    (id) => state.transitLines.get(id)?.status === 'active',
+  );
   const hits: HitTargets = {
-    roads: new Set<number>(selection.roadSegmentIds ?? []),
-    buildings: new Set<number>(selection.buildingIds ?? []),
-    facilities: new Set<number>(selection.facilityIds ?? []),
+    roads: new Set<number>(selection.roadSegmentIds),
+    buildings: new Set<number>(selection.buildingIds),
+    facilities: new Set<number>([
+      ...(selection.facilityIds ?? []),
+      ...findStationsOnlyServing(state, transitLineIds),
+    ]),
     tiles: new Set<number>(),
   };
   for (const tile of selection.tiles ?? []) collectTileHitTargets(state, tile, hits);
@@ -198,6 +213,7 @@ function resolveDemolishSelection(state: CitySimState, selection: DemolishSelect
       hits.facilities,
       (id) => state.facilities.get(id)?.status === 'active',
     ),
+    transitLineIds,
     ...selectRailSections(state, new Set([...hits.tiles, ...(selection.railTiles ?? [])])),
   };
 }
@@ -224,7 +240,8 @@ function findDisconnectedBuildings(
 }
 
 /**
- * 预览拆除选中道路、铁轨、建筑和设施的影响，计算因拆路而失去贴路门面的建筑及受影响人口。
+ * 预览拆除选中的道路、铁轨、建筑、设施和线路，计算因拆路而失去贴路门面的建筑、受影响人口，
+ * 以及会暂停的公交线和地铁线。
  *
  * 仅将生效中的普通道路（两车道/四车道）计为建筑可开门道路，地面与高架高速不计入。
  */
@@ -246,6 +263,7 @@ export function previewDemolish(
     targets.buildingIds,
     targets.facilityIds,
     targets.railSections,
+    targets.transitLineIds,
   ].some((selected) => selected.length > 0);
 
   return {
@@ -256,6 +274,7 @@ export function previewDemolish(
     shortfall: 0,
     undoWindowSec: config.time.operation.undoWindowSec,
     ...targets,
+    suspendedTransitLineIds: findTransitLinesToSuspend(state, targets, config),
     disconnectedBuildingIds,
     disconnectedBuildingCount: disconnectedBuildingIds.length,
     disconnectedPopulation,

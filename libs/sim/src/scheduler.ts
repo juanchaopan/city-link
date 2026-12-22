@@ -2,7 +2,7 @@
  * 固定 4 ms 帧预算的分片模拟调度器（SimScheduler）。
  *
  * 按优先级调度三类任务：
- * 1. realtime（每帧优先）：工程完工、拆除撤销期满生效、搬空楼到期移除、脏路网重建；
+ * 1. realtime（每帧优先）：工程完工、拆除撤销期满生效、搬空楼到期移除、脏路网重建、线路改道和暂停；
  * 2. hourly（跨游戏整点入队）：按步分片，超帧预算留待下一帧续跑；
  * 3. daily（按 24 个游戏小时槽位分摊）：在当帧整点队列清空后按剩余预算分片执行。
  *
@@ -41,6 +41,7 @@ import {
   removeFacility,
   removeRailSegment,
   removeRoadSegment,
+  removeTransitLine,
   setRoadSegmentStatus,
   setZoneForestPaid,
   syncZonePatchesFromGrids,
@@ -48,6 +49,9 @@ import {
   upsertFacility,
 } from './sim-state';
 import type { CitySimState, PendingZoneDemolition } from './sim-state';
+import { completeTransitLine } from './transit-lifecycle';
+import type { TransitLineChange } from './transit-lifecycle';
+import { refreshTransitLines } from './transit-refresh';
 
 /** 默认每帧模拟时间预算（毫秒）。 */
 export const DEFAULT_FRAME_BUDGET_MS = 4;
@@ -110,6 +114,11 @@ export interface RoadGraphRebuiltEvent {
   readonly componentCount: number;
 }
 
+/** 线路完工、改道、暂停或恢复，以及随之开通和拆掉的地铁站。 */
+export interface TransitLinesChangedEvent extends TransitLineChange {
+  readonly type: 'transit_lines_changed';
+}
+
 /** 调度器产出的结构化事件联合类型。 */
 export type SimSchedulerEvent =
   | ConstructionCompletedEvent
@@ -117,7 +126,8 @@ export type SimSchedulerEvent =
   | VacatingRemovedEvent
   | BuildingCompletedEvent
   | ZoneDemolitionFinalizedEvent
-  | RoadGraphRebuiltEvent;
+  | RoadGraphRebuiltEvent
+  | TransitLinesChangedEvent;
 
 /** 分片任务执行上下文。 */
 export interface SimTaskContext {
@@ -163,6 +173,14 @@ interface QueuedStep {
   readonly step: RegisteredStep;
 }
 
+/** 处理到期工程时共用的时刻、配置和累计结果。 */
+interface ConstructionPassContext {
+  readonly simNowMs: number;
+  readonly config: BalanceConfig;
+  readonly events: SimSchedulerEvent[];
+  readonly completedConstructionIds: Set<number>;
+}
+
 function gameHourOf(simTimeSec: number, secPerGameHour: number): number {
   if (simTimeSec <= 0) return 0;
   return Math.trunc(simTimeSec / secPerGameHour);
@@ -186,7 +204,8 @@ function needsCompletionActivation(
   const target =
     getRoadSegment(state, c.objectId) ??
     state.facilities.get(c.objectId) ??
-    state.buildings.get(c.objectId);
+    state.buildings.get(c.objectId) ??
+    state.transitLines.get(c.objectId);
   return target?.status === 'constructing' || target?.status === 'upgrading';
 }
 
@@ -207,12 +226,23 @@ function activateCompletedRoadTarget(state: CitySimState, c: SyncConstruction): 
   return setRoadSegmentStatus(state, c.objectId, 'active');
 }
 
+function activateCompletedTransitLine(
+  state: CitySimState,
+  c: SyncConstruction,
+  { config, events }: ConstructionPassContext,
+): boolean {
+  const change = completeTransitLine(state, c, config);
+  if (!change) return false;
+  events.push({ type: 'transit_lines_changed', ...change });
+  return true;
+}
+
 function activateCompletedFacilityOrBuilding(
   state: CitySimState,
   c: SyncConstruction,
-  finishAt: number,
   simNowMs: number,
 ): boolean {
+  const { finishAt } = c;
   const facility = state.facilities.get(c.objectId);
   if (facility) {
     const pending = state.pendingFacilityUpgrades.get(c.id);
@@ -256,19 +286,18 @@ function activateCompletedFacilityOrBuilding(
 function activateCompletedTarget(
   state: CitySimState,
   c: SyncConstruction,
-  finishAt: number,
-  simNowMs: number,
-  completedConstructionIds: Set<number>,
+  ctx: ConstructionPassContext,
 ): boolean {
-  if (!needsCompletionActivation(state, c, completedConstructionIds)) {
+  if (!needsCompletionActivation(state, c, ctx.completedConstructionIds)) {
     return false;
   }
-  completedConstructionIds.add(c.id);
+  ctx.completedConstructionIds.add(c.id);
   return (
     isClearForestConstruction(c) ||
     completeRailSegment(state, c.objectId) ||
+    activateCompletedTransitLine(state, c, ctx) ||
     activateCompletedRoadTarget(state, c) ||
-    activateCompletedFacilityOrBuilding(state, c, finishAt, simNowMs)
+    activateCompletedFacilityOrBuilding(state, c, ctx.simNowMs)
   );
 }
 
@@ -276,6 +305,7 @@ function removeDemolishedTarget(state: CitySimState, objectId: number): boolean 
   if (removeRoadSegment(state, objectId)) return true;
   if (removeFacility(state, objectId)) return false;
   if (removeBuilding(state, objectId)) return false;
+  if (removeTransitLine(state, objectId)) return false;
   removeRailSegment(state, objectId);
   return false;
 }
@@ -310,12 +340,7 @@ function isConstructionDue(
 function processSingleConstruction(
   state: CitySimState,
   c: SyncConstruction,
-  ctx: {
-    simNowMs: number;
-    config: BalanceConfig;
-    events: SimSchedulerEvent[];
-    completedConstructionIds: Set<number>;
-  },
+  ctx: ConstructionPassContext,
 ): boolean {
   const { simNowMs, config, events, completedConstructionIds } = ctx;
   if (c.kind === 'demolish') {
@@ -347,7 +372,7 @@ function processSingleConstruction(
   }
   if (c.finishAt > simNowMs) return false;
 
-  if (activateCompletedTarget(state, c, c.finishAt, simNowMs, completedConstructionIds)) {
+  if (activateCompletedTarget(state, c, ctx)) {
     const durationMs = Math.max(0, c.finishAt - c.startedAt);
     const thresholdMs = config.time.operation.completionMailThresholdSec * 1_000;
     events.push({
@@ -363,20 +388,14 @@ function processSingleConstruction(
   }
   if (simNowMs > c.undoUntil) {
     removeConstruction(state, c.id);
+    // 改线前的走向留到撤销窗口过去，之后不会再回到它
+    state.transitLineOriginals.delete(c.objectId);
     completedConstructionIds.delete(c.id);
   }
   return false;
 }
 
-function processDueConstructions(
-  state: CitySimState,
-  ctx: {
-    simNowMs: number;
-    config: BalanceConfig;
-    events: SimSchedulerEvent[];
-    completedConstructionIds: Set<number>;
-  },
-): void {
+function processDueConstructions(state: CitySimState, ctx: ConstructionPassContext): void {
   let due: SyncConstruction[] | undefined;
   for (const c of state.constructions.values()) {
     if (isConstructionDue(state, c, ctx.simNowMs, ctx.completedConstructionIds)) {
@@ -639,34 +658,27 @@ export class SimScheduler {
     return currentHour;
   }
 
-  private runRealtimePhase(
-    state: CitySimState,
-    simNowMs: number,
-    currentHour: number,
-    events: SimSchedulerEvent[],
-  ): void {
+  private hasFrameTime(frameStartMs: number): boolean {
+    return this.nowMs() - frameStartMs < this.frameBudgetMs;
+  }
+
+  private runRealtimePhase(ctx: SimTaskContext, frameStartMs: number): void {
+    const { state, simNowMs, config, events } = ctx;
     processDueConstructions(state, {
       simNowMs,
-      config: this.config,
+      config,
       events,
       completedConstructionIds: this.completedConstructionIds,
     });
     processDueZoneDemolitions(state, simNowMs, events);
-    processDueBuildingGrowthAndRebuild(state, simNowMs, this.config, events);
-    applyVacatingProgress(state, simNowMs, this.config);
-    processDueVacatingObjects(state, simNowMs, this.config, events);
-    const ctx: SimTaskContext = {
-      state,
-      simNowMs,
-      gameHour: currentHour,
-      config: this.config,
-      events,
-    };
+    processDueBuildingGrowthAndRebuild(state, simNowMs, config, events);
+    applyVacatingProgress(state, simNowMs, config);
+    processDueVacatingObjects(state, simNowMs, config, events);
     for (const handler of this.realtimeHandlers) {
       handler.run(ctx);
     }
     if (state.roadGraphDirty) {
-      const graph = rebuildRoadGridAndGraph(state, this.config);
+      const graph = rebuildRoadGridAndGraph(state, config);
       events.push({
         type: 'road_graph_rebuilt',
         nodeCount: graph.nodeCount,
@@ -674,29 +686,30 @@ export class SimScheduler {
         componentCount: graph.componentCount,
       });
     }
+    const lineIds = refreshTransitLines(state, config, () => this.hasFrameTime(frameStartMs));
+    if (lineIds.length > 0) {
+      events.push({
+        type: 'transit_lines_changed',
+        lineIds,
+        activatedStationIds: [],
+        removedStationIds: [],
+      });
+    }
   }
 
   private drainQueueWithinBudget(
     queue: QueuedStep[],
     frameStartMs: number,
-    state: CitySimState,
-    simNowMs: number,
-    events: SimSchedulerEvent[],
+    ctx: SimTaskContext,
   ): { runCount: number; budgetExhausted: boolean } {
     let runCount = 0;
     while (queue.length > 0) {
-      if (this.nowMs() - frameStartMs >= this.frameBudgetMs) {
+      if (!this.hasFrameTime(frameStartMs)) {
         return { runCount, budgetExhausted: true };
       }
       const next = queue.shift();
       if (!next) break;
-      next.step.run({
-        state,
-        simNowMs,
-        gameHour: next.gameHour,
-        config: this.config,
-        events,
-      });
+      next.step.run({ ...ctx, gameHour: next.gameHour });
       runCount += 1;
     }
     return { runCount, budgetExhausted: false };
@@ -712,19 +725,19 @@ export class SimScheduler {
   tick(state: CitySimState, simNowMs: number, deltaSimSec = 0): SimTickResult {
     const frameStartMs = this.nowMs();
     const events: SimSchedulerEvent[] = [];
-    const currentHour = this.enqueueCrossedHours(state, deltaSimSec);
-    this.runRealtimePhase(state, simNowMs, currentHour, events);
-
-    const hourlyRes = this.drainQueueWithinBudget(
-      this.hourlyQueue,
-      frameStartMs,
+    const ctx: SimTaskContext = {
       state,
       simNowMs,
+      gameHour: this.enqueueCrossedHours(state, deltaSimSec),
+      config: this.config,
       events,
-    );
+    };
+    this.runRealtimePhase(ctx, frameStartMs);
+
+    const hourlyRes = this.drainQueueWithinBudget(this.hourlyQueue, frameStartMs, ctx);
     const dailyRes = hourlyRes.budgetExhausted
       ? { runCount: 0, budgetExhausted: true }
-      : this.drainQueueWithinBudget(this.dailyQueue, frameStartMs, state, simNowMs, events);
+      : this.drainQueueWithinBudget(this.dailyQueue, frameStartMs, ctx);
 
     const elapsedMs = Math.max(0, this.nowMs() - frameStartMs);
     return {

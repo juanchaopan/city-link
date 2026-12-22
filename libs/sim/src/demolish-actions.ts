@@ -1,6 +1,6 @@
 /** 执行拆除：选中对象进入 10 秒撤销窗口，窗口过后由调度器正式移除。 */
 
-import type { SyncRailSegment } from '@city-link/protocol';
+import type { SyncRailSegment, SyncTransitLine } from '@city-link/protocol';
 import { beginPaidAction, changeBuildingsStatus, recordConstruction } from './action-helpers';
 import type { ActionContext } from './action-helpers';
 import { createEmptyUndoRecord } from './action-types';
@@ -9,6 +9,7 @@ import type {
   FacilityStatusSnapshot,
   RailUndoSnapshot,
   RoadUndoSnapshot,
+  TransitLineUndoSnapshot,
 } from './action-types';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
@@ -20,8 +21,10 @@ import {
   removeRailSegment,
   setRoadSegmentStatus,
   upsertRailSegment,
+  upsertTransitLine,
 } from './sim-state';
 import type { CitySimState } from './sim-state';
+import { settleTransitLine } from './transit-lifecycle';
 
 function recordDemolition(ctx: ActionContext, objectId: number): void {
   recordConstruction(ctx, {
@@ -59,6 +62,25 @@ function demolishFacilities(
     markFacilityDerivedDirty(ctx.state);
     recordDemolition(ctx, id);
     ctx.syncDelta.objectsUpsert.push({ ...facility });
+  }
+  return snapshots;
+}
+
+/** 线路在撤销窗口内照常运营，所以只改状态，走向和站都留着。 */
+function demolishTransitLines(
+  ctx: ActionContext,
+  lineIds: readonly number[],
+): TransitLineUndoSnapshot[] {
+  const snapshots: TransitLineUndoSnapshot[] = [];
+  for (const id of lineIds) {
+    const line = ctx.state.transitLines.get(id);
+    if (!line) continue;
+    settleTransitLine(ctx.state, id);
+    const demolishing: SyncTransitLine = { ...line, status: 'demolishing' };
+    upsertTransitLine(ctx.state, demolishing);
+    ctx.syncDelta.transitLinesUpsert.push(demolishing);
+    snapshots.push({ id, existed: true });
+    recordDemolition(ctx, id);
   }
   return snapshots;
 }
@@ -142,6 +164,7 @@ export function commitDemolish(
   const { batchId, ...ctx } = beginPaidAction(state, 0, nowMs, config);
   const roadSnapshots = demolishRoads(ctx, preview.roadSegmentIds);
   const railSnapshots = demolishRails(ctx, preview.railSections ?? []);
+  const transitLineSnapshots = demolishTransitLines(ctx, preview.transitLineIds ?? []);
   const facilitySnapshots = demolishFacilities(ctx, preview.facilityIds);
   const buildingSnapshots = changeBuildingsStatus(ctx, preview.buildingIds, 'demolishing');
   for (const { id } of buildingSnapshots) recordDemolition(ctx, id);
@@ -161,6 +184,7 @@ export function commitDemolish(
       ),
       roadSnapshots,
       railSnapshots,
+      transitLineSnapshots,
       facilitySnapshots,
       buildingSnapshots,
     },
