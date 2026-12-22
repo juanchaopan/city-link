@@ -56,6 +56,7 @@
 - **定长类型数组列式存储（`CitySimState`）**：
   - 全部对象使用 32 位无符号整数 `id`（`nextObjectId` 从 1 单调递增）。
   - 道路段按列存核心索引/元信息与压缩格表，对象层为唯一持久化真相；网格派生层（`groundRoadGrid: Uint32Array(65536)`、`elevatedRoadGrid: Uint32Array(65536)`、`railGrid: Uint32Array(65536)`、`intersectionGrid: Uint32Array(65536)`、`clearedForestBits: Uint8Array(8192)`）在读档时从对象层全量重建。
+  - 首尾相接的合成一条：同等级、都已完工的两段在端点相接时合成一段，规则见 `traffic-rail-transit.md` 第 2.1 节；点选和拆除仍按两个路口之间的一段。
   - 路网图（`RoadGraph`）：节点为路口、路段端点与匝道/立交接点，边带 `segmentId`、长度、等级、车道数、单格基础通行时间与当前通行时间；用并查集（`Int32Array`）维护路网连通分量。全量重建 256×256 城市路网图耗时硬指标 `≤ 10 ms`。
 - **帧预算调度器（`SimScheduler`）**：
   - 每帧预算固定 `4 ms`（`FRAME_BUDGET_MS = 4`），按优先级分片执行三类任务：
@@ -153,4 +154,4 @@
 | 点击 D8 加速按钮（`#37` 前） | 走可注入的 `onSpeedUpRequest` 回调钩子；默认给出「激励视频将于后续版本开放」轻量提示，不免费跳过工期 |
 | 通知推送 | 本 Issue 不发站内信或微信订阅通知；`> 10 分钟` 工程完工产出结构化事件供 `#34` 消费 |
 
-Last changed: #30 (2026-12-11)
+Last changed: #33 (2026-12-22)

@@ -107,9 +107,9 @@ city 的字段：
 
 | 对象 | 主要字段 | 说明 |
 |---|---|---|
-| road_segment | id、grade、tiles、elevated | 两车道、四车道、高速公路 |
+| road_segment | id、grade、tiles、elevated | 两车道、四车道、高速公路；首尾相接、同等级的几段合成一条 |
 | junction | id、tiles、kind、legs | kind：红绿灯、环岛、立交模板、匝道、跨线桥；匝道在普通路拉到高速公路边上时自动生成，可以接在本城的高速或高架上，也可以接在邻居修到边界的高速线头上 |
-| rail_segment | id、tiles | 铁路线 |
+| rail_segment | id、tiles | 铁路线；首尾相接的几段合成一条 |
 | building | 见下表 | 住宅、商业、工业 |
 | farm | id、category、variant、stars、growth | 一片农田，占地和楼一样按尺寸表长；category 见 catalog 第 6 节；星级上限 2，有农业科技园时能到三星的类别 3 |
 | public_service | id、kind | kind：警察、消防、医院、小学、中学 |
