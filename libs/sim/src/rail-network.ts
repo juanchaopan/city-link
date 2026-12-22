@@ -5,6 +5,7 @@
  */
 
 import type { SyncRailSegment } from '@city-link/protocol';
+import { isClosedPath } from './line-path';
 import { getAdjacentDir8Bit } from './road-geometry';
 import type { CitySimState } from './sim-state';
 
@@ -15,7 +16,7 @@ export type RailStatus = 'constructing' | 'active' | 'demolishing';
 export interface RailLayout {
   /** 每格上铁轨朝八个方向的连接位（位序见 `ROAD_DIR8_DX`）；有铁轨但没有相邻格时为 0。 */
   readonly dirMasks: ReadonlyMap<number, number>;
-  /** 交汇点：被经过两次以上的格子，以及斜轨交叉处的四格。 */
+  /** 交汇点：被经过两次以上的格子（一圈铁轨的接头只算一次），以及斜轨交叉处的四格。 */
   readonly junctionTiles: ReadonlySet<number>;
   /** 相邻两格之间已有铁轨的边，键见 `tileEdgeKey`。 */
   readonly edges: ReadonlySet<number>;
@@ -82,7 +83,7 @@ export function buildRailLayout(paths: Iterable<readonly number[]>): RailLayout 
   const edges = new Set<number>();
   for (const tiles of paths) {
     addPathDirMasks(dirMasks, tiles);
-    for (const tile of tiles) {
+    for (const tile of isClosedPath(tiles) ? tiles.slice(1) : tiles) {
       if (visited.has(tile)) junctionTiles.add(tile);
       visited.add(tile);
     }

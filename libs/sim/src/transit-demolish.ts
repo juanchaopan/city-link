@@ -2,8 +2,9 @@
 
 import { buildBusRoadNetwork, isUsableBusRoute, planBusRoute } from './bus-route';
 import type { BalanceConfig } from './config/types';
+import type { RemainingRoads, RoadSection } from './road-sections';
 import { u32At, u8At } from './sim-helpers';
-import { getRoadSegmentTiles, OBJECT_STATUS_CODE } from './sim-state';
+import { OBJECT_STATUS_CODE } from './sim-state';
 import type { CitySimState } from './sim-state';
 import { tileIndexOf } from './terrain-view';
 import {
@@ -35,28 +36,30 @@ export function findStationsOnlyServing(state: CitySimState, lineIds: readonly n
   return stationIds.sort((a, b) => a - b);
 }
 
-/** 选中的路段占的格子，以及拆完后不在了的全部路段（含已经在拆的）。 */
-function collectRemovedRoads(state: CitySimState, selectedIds: ReadonlySet<number>) {
-  const ids = new Set(selectedIds);
-  const tiles = new Set<number>();
+/** 拆完后不能整条照用的路：被切开的，加上已经在拆的。 */
+function collectLeavingRoadIds(state: CitySimState, cutRoadIds: ReadonlySet<number>): Set<number> {
+  const ids = new Set(cutRoadIds);
   for (let slot = 0; slot < state.roads.count; slot++) {
-    const id = u32At(state.roads.id, slot);
-    if (selectedIds.has(id)) {
-      for (const tile of getRoadSegmentTiles(state, slot)) tiles.add(tile);
+    if (u8At(state.roads.status, slot) === OBJECT_STATUS_CODE.DEMOLISHING) {
+      ids.add(u32At(state.roads.id, slot));
     }
-    if (u8At(state.roads.status, slot) === OBJECT_STATUS_CODE.DEMOLISHING) ids.add(id);
   }
-  return { ids, tiles };
+  return ids;
+}
+
+/** 选中要拆的路段、设施和线路。 */
+export interface TransitDemolishSelection {
+  readonly roadSections: readonly RoadSection[];
+  /** 拆掉这些路段以后剩下的路。 */
+  readonly remainingRoads: RemainingRoads;
+  readonly facilityIds: readonly number[];
+  readonly transitLineIds: readonly number[];
 }
 
 /** 正在运营、拆掉选中的路和地铁站以后会暂停的线，按编号升序；一起拆的线不算。 */
 export function findTransitLinesToSuspend(
   state: CitySimState,
-  selection: {
-    readonly roadSegmentIds: readonly number[];
-    readonly facilityIds: readonly number[];
-    readonly transitLineIds: readonly number[];
-  },
+  selection: TransitDemolishSelection,
   config: BalanceConfig,
 ): number[] {
   const leavingIds = collectLeavingLineIds(state, selection.transitLineIds);
@@ -72,12 +75,18 @@ export function findTransitLinesToSuspend(
     .filter((line) => line.mode === 'metro' && line.stops.some((stop) => removedStops.has(stop)))
     .map(({ id }) => id);
 
-  const removedRoads = collectRemovedRoads(state, new Set(selection.roadSegmentIds));
+  const sectionTiles = new Set(selection.roadSections.flatMap(({ tiles }) => tiles));
   const affectedBusLines = lines.filter(
-    (line) => line.mode === 'bus' && line.path.some((tile) => removedRoads.tiles.has(tile)),
+    (line) => line.mode === 'bus' && line.path.some((tile) => sectionTiles.has(tile)),
   );
   if (affectedBusLines.length === 0) return metroIds;
-  const network = buildBusRoadNetwork(state, config, removedRoads.ids);
+  const { cutRoadIds, keptPieces } = selection.remainingRoads;
+  const network = buildBusRoadNetwork(
+    state,
+    config,
+    collectLeavingRoadIds(state, cutRoadIds),
+    keptPieces,
+  );
   const busIds = affectedBusLines
     .filter((line) => !isUsableBusRoute(planBusRoute(network, line.stops, line.loop)))
     .map(({ id }) => id);

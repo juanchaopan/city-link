@@ -2,7 +2,8 @@
  * 固定 4 ms 帧预算的分片模拟调度器（SimScheduler）。
  *
  * 按优先级调度三类任务：
- * 1. realtime（每帧优先）：工程完工、拆除撤销期满生效、搬空楼到期移除、脏路网重建、线路改道和暂停；
+ * 1. realtime（每帧优先）：整理首尾相接的路和铁轨、工程完工、拆除撤销期满生效、搬空楼到期移除、
+ *    脏路网重建、线路改道和暂停；
  * 2. hourly（跨游戏整点入队）：按步分片，超帧预算留待下一帧续跑；
  * 3. daily（按 24 个游戏小时槽位分摊）：在当帧整点队列清空后按剩余预算分片执行。
  *
@@ -18,6 +19,8 @@ import type {
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { estimateFacilityDemolishImpact } from './facility-actions';
+import { tidyLines } from './line-tidy';
+import type { LineTidyChange } from './line-tidy';
 import {
   collectOperationalNormalRoadTiles,
   decodeRoadLevelCode,
@@ -119,6 +122,11 @@ export interface TransitLinesChangedEvent extends TransitLineChange {
   readonly type: 'transit_lines_changed';
 }
 
+/** 首尾相接的路和铁轨合成了一条；玩家看到的路面和铁轨不变，只有编号和分段变了。 */
+export interface LinesTidiedEvent extends LineTidyChange {
+  readonly type: 'lines_tidied';
+}
+
 /** 调度器产出的结构化事件联合类型。 */
 export type SimSchedulerEvent =
   | ConstructionCompletedEvent
@@ -127,7 +135,8 @@ export type SimSchedulerEvent =
   | BuildingCompletedEvent
   | ZoneDemolitionFinalizedEvent
   | RoadGraphRebuiltEvent
-  | TransitLinesChangedEvent;
+  | TransitLinesChangedEvent
+  | LinesTidiedEvent;
 
 /** 分片任务执行上下文。 */
 export interface SimTaskContext {
@@ -662,8 +671,14 @@ export class SimScheduler {
     return this.nowMs() - frameStartMs < this.frameBudgetMs;
   }
 
+  /**
+   * 整理放在工程完工之前：一条路这一帧完工，下一帧才和邻居合成一条，
+   * 所以完工事件里的编号在这一帧里都还查得到。
+   */
   private runRealtimePhase(ctx: SimTaskContext, frameStartMs: number): void {
     const { state, simNowMs, config, events } = ctx;
+    const tidied = tidyLines(state, simNowMs);
+    if (tidied) events.push({ type: 'lines_tidied', ...tidied });
     processDueConstructions(state, {
       simNowMs,
       config,

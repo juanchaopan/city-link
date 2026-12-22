@@ -54,8 +54,8 @@ const TOP_STOPS: readonly Point[] = [
   [36, 20],
 ];
 
-function demolishRoads(city: TransitTestCity, roadSegmentIds: readonly number[]) {
-  const preview = previewDemolish(city.state, { roadSegmentIds });
+function demolishRoads(city: TransitTestCity, selection: Parameters<typeof previewDemolish>[1]) {
+  const preview = previewDemolish(city.state, selection);
   const result = commitDemolish(city.state, preview, city.now);
   if (!result.ok) throw new Error(result.errorCode);
   return preview;
@@ -335,9 +335,15 @@ describe('公交线施工', () => {
 });
 
 describe('公交线改道、暂停和恢复', () => {
-  it('路被拆后改走别的路；拆除预览不把它算进会暂停的线', () => {
+  it('两个路口之间的路被拆后改走别的路；拆除预览不把它算进会暂停的线', () => {
     const city = createTransitTestCity();
-    const top = layRing(city);
+    layRing(city);
+    for (const x of [22, 38]) {
+      layRoad(city, [
+        [x, 20],
+        [x, 15],
+      ]);
+    }
     const lineId = openLine(
       city,
       planBus(city, [
@@ -347,7 +353,11 @@ describe('公交线改道、暂停和恢复', () => {
     );
     expect(lineOf(city, lineId).path).toContain(tileIndexOf(30, 20));
 
-    expect(demolishRoads(city, [top]).suspendedTransitLineIds).toEqual([]);
+    const preview = demolishRoads(city, { tiles: [tileIndexOf(30, 20)] });
+    expect(preview.roadSections?.map(({ tiles }) => tiles)).toEqual([
+      traceTiles([22, 20], [38, 20]),
+    ]);
+    expect(preview.suspendedTransitLineIds).toEqual([]);
     advance(city, 11);
     expect(lineOf(city, lineId)).toMatchObject({
       suspended: false,
@@ -359,7 +369,8 @@ describe('公交线改道、暂停和恢复', () => {
     const city = createTransitTestCity();
     const top = layRing(city);
     const lineId = openLine(city, planBus(city, TOP_STOPS));
-    expect(demolishRoads(city, [top]).suspendedTransitLineIds).toEqual([lineId]);
+    const preview = demolishRoads(city, { roadSegmentIds: [top] });
+    expect(preview.suspendedTransitLineIds).toEqual([lineId]);
     advance(city, 5);
     expect(lineOf(city, lineId).suspended).toBe(false);
 

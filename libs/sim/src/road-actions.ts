@@ -5,7 +5,7 @@
  * 同步产出可直接写入离线同步队列的 `SimSyncDelta`。
  */
 
-import type { RoadGrade, SyncFacilityObject } from '@city-link/protocol';
+import type { SyncFacilityObject } from '@city-link/protocol';
 import {
   applyClearance,
   beginPaidAction,
@@ -37,6 +37,8 @@ import {
 } from './road-geometry';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import type { ClearForestPreview, PlannedRoadTile, RoadPlanPreview } from './road-planner';
+import { extractUncoveredTileRuns, partitionPlannedRoadSubRuns } from './road-sub-runs';
+import type { OverlappedTilesByElevation, PlannedSubRun } from './road-sub-runs';
 import {
   addRoadSegment,
   allocateObjectId,
@@ -107,11 +109,6 @@ interface MatchedUpgradeContext {
   readonly gradeChangedGroundTiles: ReadonlySet<number>;
   readonly matchedTilesBySegId: ReadonlyMap<number, ReadonlySet<number>>;
   readonly gradeChangedTilesBySegId: ReadonlyMap<number, ReadonlySet<number>>;
-}
-
-interface OverlappedTilesByElevation {
-  readonly ground: ReadonlySet<number>;
-  readonly elevated: ReadonlySet<number>;
 }
 
 function addTileToSegMap(map: Map<number, Set<number>>, segId: number, tileIndex: number): void {
@@ -222,40 +219,6 @@ function commitRoadSegmentForPlan(ctx: RoadCommitContext): void {
   commitSplitRoadSubPlans(ctx, toLevel);
 }
 
-type PlannedSubRun =
-  | {
-      readonly kind: 'upgrade';
-      readonly fromGrade: RoadGrade;
-      readonly fromElevated: boolean;
-      readonly tiles: PlannedRoadTile[];
-    }
-  | {
-      readonly kind: 'build';
-      readonly tiles: PlannedRoadTile[];
-    };
-
-function extractUncoveredTileRuns(
-  tiles: readonly number[],
-  coveredSet: ReadonlySet<number>,
-): number[][] {
-  const runs: number[][] = [];
-  let current: number[] = [];
-  for (const tile of tiles) {
-    if (coveredSet.has(tile)) {
-      if (current.length > 0) {
-        runs.push(current);
-        current = [];
-      }
-    } else {
-      current.push(tile);
-    }
-  }
-  if (current.length > 0) {
-    runs.push(current);
-  }
-  return runs;
-}
-
 function shouldSplitOverlappedNormalSegment(
   segTiles: Uint16Array,
   preview: RoadPlanPreview,
@@ -354,6 +317,25 @@ function collectSegmentOverlapTiles(
   return segChangedTiles;
 }
 
+type RoadPieceSpec = Pick<RoadSegmentView, 'grade' | 'elevated' | 'tiles' | 'status'>;
+
+/** 写入一段新编号的路，登记撤销快照与同步增量。 */
+function addRoadPiece(
+  ctx: RoadCommitContext,
+  { grade, elevated, tiles, status }: RoadPieceSpec,
+): number {
+  const id = addRoadSegment(ctx.state, { grade, elevated, tiles, status });
+  ctx.roadSnapshots.push({ id, existed: false });
+  ctx.syncDelta.roadsUpsert.push({
+    id,
+    grade,
+    elevated,
+    tiles: [...tiles],
+    length: tiles.length,
+  });
+  return id;
+}
+
 function splitAndTrimGradeChangedSegments(ctx: RoadCommitContext): OverlappedTilesByElevation {
   const { state, preview, syncDelta } = ctx;
   const upgradeCtx = collectMatchedUpgradeContext(preview);
@@ -368,86 +350,10 @@ function splitAndTrimGradeChangedSegments(ctx: RoadCommitContext): OverlappedTil
     ctx.roadSnapshots.push({ id: seg.id, existed: true, previous: seg });
     removeRoadSegment(state, seg.id);
     syncDelta.roadsRemove.push(seg.id);
-    for (const subTiles of extractUncoveredTileRuns(seg.tiles, segChangedTiles)) {
-      const trimmedId = addRoadSegment(state, {
-        grade: seg.grade,
-        elevated: seg.elevated,
-        tiles: subTiles,
-        status: seg.status,
-      });
-      ctx.roadSnapshots.push({ id: trimmedId, existed: false });
-      syncDelta.roadsUpsert.push({
-        id: trimmedId,
-        grade: seg.grade,
-        elevated: seg.elevated,
-        tiles: [...subTiles],
-        length: subTiles.length,
-      });
-    }
+    const keptRuns = extractUncoveredTileRuns(seg.tiles, segChangedTiles, preview.pathTiles);
+    for (const tiles of keptRuns) addRoadPiece(ctx, { ...seg, tiles });
   }
   return { ground: overlappedGroundTiles, elevated: overlappedElevatedTiles };
-}
-
-function appendUpgradeTileToSubRuns(
-  runs: PlannedSubRun[],
-  tile: PlannedRoadTile,
-  preview: RoadPlanPreview,
-): void {
-  const fromGrade = tile.existingGrade ?? preview.grade;
-  const fromElevated = tile.existingElevated ?? preview.elevated;
-  const last = runs[runs.length - 1];
-  if (
-    last?.kind === 'upgrade' &&
-    last.fromGrade === fromGrade &&
-    last.fromElevated === fromElevated
-  ) {
-    last.tiles.push(tile);
-    return;
-  }
-  runs.push({ kind: 'upgrade', fromGrade, fromElevated, tiles: [tile] });
-}
-
-function isPlannedTileOverlapped(
-  tile: PlannedRoadTile,
-  overlappedTiles: OverlappedTilesByElevation,
-): boolean {
-  if (tile.existingElevated === undefined) return false;
-  return tile.existingElevated
-    ? overlappedTiles.elevated.has(tile.tileIndex)
-    : overlappedTiles.ground.has(tile.tileIndex);
-}
-
-function appendTileToSubRuns(
-  runs: PlannedSubRun[],
-  tile: PlannedRoadTile,
-  overlappedTiles: OverlappedTilesByElevation,
-  preview: RoadPlanPreview,
-): void {
-  const isOverlapped = isPlannedTileOverlapped(tile, overlappedTiles);
-  if (isOverlapped && tile.action === 'unchanged') return;
-  if (isOverlapped && (tile.action === 'upgrade' || tile.action === 'downgrade')) {
-    appendUpgradeTileToSubRuns(runs, tile, preview);
-    return;
-  }
-  const last = runs[runs.length - 1];
-  if (last?.kind === 'build') {
-    last.tiles.push(tile);
-  } else {
-    runs.push({ kind: 'build', tiles: [tile] });
-  }
-}
-
-function partitionPlannedRoadSubRuns(
-  preview: RoadPlanPreview,
-  overlappedTiles: OverlappedTilesByElevation,
-): PlannedSubRun[] {
-  const runs: PlannedSubRun[] = [];
-  for (const tile of preview.tiles) {
-    appendTileToSubRuns(runs, tile, overlappedTiles, preview);
-  }
-  return runs.filter(
-    (run) => run.kind === 'upgrade' || run.tiles.some((tile) => tile.action !== 'unchanged'),
-  );
 }
 
 function hasExpropriatedBuildingOnTiles(
@@ -476,22 +382,10 @@ function collectSubRunClearedForestTiles(
   return cleared;
 }
 
-/** 新建规划路段并登记撤销快照与同步增量。 */
-function createPlannedRoadSegment(
-  ctx: RoadCommitContext,
-  segment: Pick<RoadSegmentView, 'grade' | 'elevated' | 'tiles' | 'status'>,
-): number {
-  const { grade, elevated, tiles } = segment;
-  const id = addRoadSegment(ctx.state, segment);
-  ctx.roadSnapshots.push({ id, existed: false });
+/** 写入规划里要施工的一截路。 */
+function createPlannedRoadSegment(ctx: RoadCommitContext, piece: RoadPieceSpec): number {
+  const id = addRoadPiece(ctx, piece);
   ctx.createdRoadIds.push(id);
-  ctx.syncDelta.roadsUpsert.push({
-    id,
-    grade,
-    elevated,
-    tiles: [...tiles],
-    length: tiles.length,
-  });
   return id;
 }
 
@@ -565,10 +459,20 @@ function commitBuildSubRun(
 }
 
 function commitSplitRoadSubPlans(ctx: RoadCommitContext, toLevel: number): void {
+  const { state, preview } = ctx;
   const overlappedTiles = splitAndTrimGradeChangedSegments(ctx);
-  const subRuns = partitionPlannedRoadSubRuns(ctx.preview, overlappedTiles);
-  const expropriatedSet = new Set<number>(ctx.preview.expropriatedBuildingIds);
-  for (const sub of subRuns) {
+  const { runs, cornerTiles } = partitionPlannedRoadSubRuns(state, preview, overlappedTiles);
+  for (const { tileIndex, existingGrade, existingElevated = false } of cornerTiles) {
+    if (existingGrade === undefined) continue;
+    addRoadPiece(ctx, {
+      grade: existingGrade,
+      elevated: existingElevated,
+      tiles: [tileIndex],
+      status: 'active',
+    });
+  }
+  const expropriatedSet = new Set<number>(preview.expropriatedBuildingIds);
+  for (const sub of runs) {
     if (sub.kind === 'upgrade') {
       commitUpgradeSubRun(ctx, sub, toLevel, expropriatedSet);
     } else {

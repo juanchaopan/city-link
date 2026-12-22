@@ -7,7 +7,7 @@ describe('golden-suite', () => {
     const run1 = runSimGoldenSuite();
     const run2 = runSimGoldenSuite();
 
-    expect(run1.cases).toHaveLength(12);
+    expect(run1.cases).toHaveLength(13);
     expect(run1).toEqual(run2);
     expect(run1.overallHash).toMatch(/^[0-9a-f]{64}$/);
     expect(run1.overallHash).toBe(EXPECTED_SIM_GOLDEN_HASH);

@@ -111,12 +111,15 @@ function restoreFacilityAndBuildingSnapshots(
 }
 
 /**
- * 工程和切出来的铁轨段都还在，新建的地铁站也没被别的线用上，才能撤销；
- * 后来的拆除可能已经把同一截铁轨再切开。
+ * 工程和切出来的道路、铁轨段都还在，新建的地铁站也没被别的线用上，才能撤销；
+ * 后来的拆除或换等级可能已经把同一截再切开。
  */
 function isUndoApplicable(state: CitySimState, undoRecord: UndoRecord): boolean {
   return (
     undoRecord.createdConstructionIds.every((id) => state.constructions.has(id)) &&
+    undoRecord.roadSnapshots.every(
+      ({ id, existed }) => existed || getRoadSegment(state, id) !== undefined,
+    ) &&
     undoRecord.railSnapshots.every(
       ({ id, previous }) => previous !== undefined || getRailSegment(state, id) !== undefined,
     ) &&

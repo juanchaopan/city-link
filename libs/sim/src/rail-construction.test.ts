@@ -194,7 +194,23 @@ describe('铁轨穿过道路', () => {
     }
   });
 
-  it('不能与路同向重叠，不能停在路上，不能落在路口或坡上', () => {
+  it('坡上也能穿，道口那一格按坡的造价；斜着穿也行', () => {
+    const terrain = makeTerrain();
+    raiseEastOf(terrain, 12);
+    const state = makeState();
+    addRoad(state, 'two_lane', [12, 5], [12, 15]);
+    const onSlope = planRail(state, terrain, [10, 10], [14, 10]);
+    expect(onSlope.errorCodes).toEqual([]);
+    expect(onSlope.levelCrossingTiles).toEqual([tileIndexOf(12, 10)]);
+    expect(onSlope.tiles[2]).toMatchObject({ terrainKind: 'slope', tileCost: 33_000 });
+    expect(onSlope.totalCost).toBe(4 * TRACK.buildCost + 33_000);
+
+    const diagonal = planRail(state, makeTerrain(), [10, 8], [14, 12]);
+    expect(diagonal.errorCodes).toEqual([]);
+    expect(diagonal.levelCrossingTiles).toEqual([tileIndexOf(12, 10)]);
+  });
+
+  it('不能与路同向重叠，不能停在路上，不能落在路口、桥和水面上', () => {
     const state = makeState();
     addRoad(state, 'two_lane', [12, 5], [12, 15]);
     addRoad(state, 'two_lane', [8, 7], [16, 7]);
@@ -203,8 +219,10 @@ describe('铁轨穿过道路', () => {
     expect(planRail(state, terrain, [12, 9], [12, 13]).errorCodes).toEqual(invalid);
     expect(planRail(state, terrain, [10, 10], [12, 10]).errorCodes).toEqual(invalid);
     expect(planRail(state, terrain, [10, 9], [14, 5]).errorCodes).toEqual(invalid);
-    raiseEastOf(terrain, 12);
-    expect(planRail(state, terrain, [10, 11], [14, 11]).errorCodes).toEqual(invalid);
+    setSurface(terrain, [[12, 11]], TERRAIN_SURFACE.RIVER);
+    expect(planRail(state, terrain, [10, 11], [14, 11]).errorCodes).toContain(
+      'RAIL_CROSSING_INVALID',
+    );
   });
 
   it('穿过地面高速架跨线桥，从高架下面直接穿过', () => {
@@ -669,6 +687,28 @@ describe('火车站', () => {
     expect(state.facilities.size).toBe(0);
     expect(railTileSets(state)).toEqual([line([10, 10], [30, 10])]);
     expect(previewDemolish(state, rail).valid).toBe(true);
+  });
+
+  it('框里选中车站时，它压着的铁轨只拆框里的部分，框外的留下', () => {
+    const state = stationState();
+    const { createdFacilityIds } = expectOk(
+      commitRailStation(state, makeTerrain(), at(state, 14, 10), NOW),
+    );
+    const scheduler = new SimScheduler({ nowMs: () => 0 });
+    scheduler.tick(state, NOW + 600_000);
+
+    const boxed = [line([13, 10], [18, 10]), line([13, 11], [18, 11])].flat();
+    const preview = previewDemolish(state, { tiles: boxed });
+    expect(preview).toMatchObject({
+      valid: true,
+      facilityIds: createdFacilityIds,
+      blockingStationIds: [],
+    });
+    const later = NOW + 700_000;
+    expectOk(commitDemolish(state, preview, later));
+    scheduler.tick(state, later + UNDO_MS + 1);
+    expect(state.facilities.size).toBe(0);
+    expect(railTileSets(state)).toEqual([line([10, 10], [12, 10]), line([19, 10], [30, 10])]);
   });
 
   it('车站上不能修路，也不能让别的铁轨接进来，只能从两头直着接长', () => {

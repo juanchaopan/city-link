@@ -8,10 +8,12 @@
 import { MAX_TRANSIT_PATH_TILES } from '@city-link/protocol';
 import type { BalanceConfig } from './config/types';
 import { floorDiv } from './fixed-math';
+import { addToGroup } from './grouping';
 import { popMin, pushMin } from './int-heap';
 import { crossingDiagonal, forEachPathEdge } from './rail-network';
 import { getAdjacentDir8Bit } from './road-geometry';
 import { ROAD_DIR8_DX, ROAD_DIR8_DY } from './road-graph';
+import type { KeptRoadPiece } from './road-sections';
 import {
   ensureRoadGraphFresh,
   i32At,
@@ -63,6 +65,7 @@ interface SegmentEnd {
 interface NetworkDraft {
   readonly dirMask: Uint8Array;
   readonly fourLaneMask: Uint8Array;
+  readonly intersectionGrid: Uint32Array;
   readonly roadTiles: Set<number>;
   readonly endsByTile: Map<number, SegmentEnd[]>;
   readonly fourLaneIntersections: Set<number>;
@@ -109,33 +112,32 @@ function linkTiles(draft: NetworkDraft, a: number, b: number, isFourLane: boolea
   }
 }
 
-function addSegmentEnd(draft: NetworkDraft, end: SegmentEnd): void {
-  const list = draft.endsByTile.get(end.tile);
-  if (list) list.push(end);
-  else draft.endsByTile.set(end.tile, [end]);
-}
-
-function addSegment(state: CitySimState, slot: number, draft: NetworkDraft): void {
-  const tiles = getRoadSegmentTiles(state, slot);
-  const isFourLane = u8At(state.roads.grade, slot) === ROAD_GRADE_CODE.FOUR_LANE;
+function addSegment(
+  draft: NetworkDraft,
+  tiles: readonly number[] | Uint16Array,
+  isFourLane: boolean,
+): void {
   for (const tile of tiles) {
     draft.roadTiles.add(tile);
-    const intersectionId = u32At(state.intersectionGrid, tile);
+    const intersectionId = u32At(draft.intersectionGrid, tile);
     if (isFourLane && intersectionId > 0) draft.fourLaneIntersections.add(intersectionId);
   }
   forEachPathEdge(tiles, (from, to) => {
     linkTiles(draft, from, to, isFourLane);
   });
+  const addEnd = (tile: number, outward: number): void => {
+    addToGroup(draft.endsByTile, tile, { tile, outward, isFourLane });
+  };
   const first = tiles[0] ?? 0;
   const second = tiles[1];
   if (second === undefined) {
-    addSegmentEnd(draft, { tile: first, outward: -1, isFourLane });
+    addEnd(first, -1);
     return;
   }
   const last = tiles[tiles.length - 1] ?? 0;
   const beforeLast = tiles[tiles.length - 2] ?? 0;
-  addSegmentEnd(draft, { tile: first, outward: dirIndexOf(second, first), isFourLane });
-  addSegmentEnd(draft, { tile: last, outward: dirIndexOf(beforeLast, last), isFourLane });
+  addEnd(first, dirIndexOf(second, first));
+  addEnd(last, dirIndexOf(beforeLast, last));
 }
 
 /** 从端点再往前一格，正好也是端点，而且两边方向对齐；绕成一圈的路，两头可以属于同一段。 */
@@ -206,23 +208,33 @@ function readIntersectionDelays(
   return delays;
 }
 
-/** 从当前路网算出公交路面网；`excludedRoadIds` 里的路段当作已经拆掉。 */
+/**
+ * 从当前路网算出公交路面网；`excludedRoadIds` 里的路段当作已经拆掉，
+ * `keptPieces` 是这些路段拆开后留下的部分。
+ */
 export function buildBusRoadNetwork(
   state: CitySimState,
   config: BalanceConfig,
   excludedRoadIds?: ReadonlySet<number>,
+  keptPieces: readonly KeptRoadPiece[] = [],
 ): BusRoadNetwork {
   ensureRoadGraphFresh(state, config);
   const draft: NetworkDraft = {
     dirMask: new Uint8Array(SIM_TILE_COUNT),
     fourLaneMask: new Uint8Array(SIM_TILE_COUNT),
+    intersectionGrid: state.intersectionGrid,
     roadTiles: new Set(),
     endsByTile: new Map(),
     fourLaneIntersections: new Set(),
   };
   for (let slot = 0; slot < state.roads.count; slot++) {
     if (excludedRoadIds?.has(u32At(state.roads.id, slot))) continue;
-    if (isOperationalNormalRoadSlot(state, slot)) addSegment(state, slot, draft);
+    if (!isOperationalNormalRoadSlot(state, slot)) continue;
+    const isFourLane = u8At(state.roads.grade, slot) === ROAD_GRADE_CODE.FOUR_LANE;
+    addSegment(draft, getRoadSegmentTiles(state, slot), isFourLane);
+  }
+  for (const { grade, tiles } of keptPieces) {
+    if (grade !== 'highway') addSegment(draft, tiles, grade === 'four_lane');
   }
   linkAlignedEnds(draft);
   linkDiagonalCrossings(draft);

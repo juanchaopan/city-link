@@ -3,7 +3,7 @@
 import type { SyncRailSegment, SyncTransitLine } from '@city-link/protocol';
 import { beginPaidAction, changeBuildingsStatus, recordConstruction } from './action-helpers';
 import type { ActionContext } from './action-helpers';
-import { createEmptyUndoRecord } from './action-types';
+import { createEmptyUndoRecord, toSyncRoad } from './action-types';
 import type {
   CommitActionResult,
   FacilityStatusSnapshot,
@@ -13,17 +13,22 @@ import type {
 } from './action-types';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
-import type { DemolishPreview, RailSection } from './demolish-planner';
+import type { DemolishPreview, RailSection, RoadSection } from './demolish-planner';
+import type { LineCut } from './line-sections';
+import { planRailCuts } from './rail-sections';
+import { planRoadCuts } from './road-sections';
 import {
+  addRoadSegment,
   allocateObjectId,
   getRoadSegment,
   markFacilityDerivedDirty,
   removeRailSegment,
+  removeRoadSegment,
   setRoadSegmentStatus,
   upsertRailSegment,
   upsertTransitLine,
 } from './sim-state';
-import type { CitySimState } from './sim-state';
+import type { CitySimState, RoadSegmentView } from './sim-state';
 import { settleTransitLine } from './transit-lifecycle';
 
 function recordDemolition(ctx: ActionContext, objectId: number): void {
@@ -37,16 +42,36 @@ function recordDemolition(ctx: ActionContext, objectId: number): void {
   });
 }
 
-function demolishRoads(ctx: ActionContext, roadIds: readonly number[]): RoadUndoSnapshot[] {
-  const snapshots: RoadUndoSnapshot[] = [];
-  for (const id of roadIds) {
-    const previous = getRoadSegment(ctx.state, id);
-    if (!previous) continue;
-    snapshots.push({ id, existed: true, previous });
-    setRoadSegmentStatus(ctx.state, id, 'demolishing');
-    recordDemolition(ctx, id);
-  }
-  return snapshots;
+/** 把一条路换成切开后的几截，要拆的几截进入撤销窗口。 */
+function splitRoad(
+  ctx: ActionContext,
+  { line, pieces }: LineCut<RoadSegmentView>,
+): RoadUndoSnapshot[] {
+  removeRoadSegment(ctx.state, line.id);
+  ctx.syncDelta.roadsRemove.push(line.id);
+  const pieceSnapshots = pieces.map(({ tiles, removed }): RoadUndoSnapshot => {
+    const id = addRoadSegment(ctx.state, {
+      grade: line.grade,
+      elevated: line.elevated,
+      tiles,
+      status: removed ? 'demolishing' : 'active',
+    });
+    const piece = getRoadSegment(ctx.state, id);
+    if (piece) ctx.syncDelta.roadsUpsert.push(toSyncRoad(piece));
+    if (removed) recordDemolition(ctx, id);
+    return { id, existed: false };
+  });
+  return [{ id: line.id, existed: true, previous: line }, ...pieceSnapshots];
+}
+
+function demolishRoads(ctx: ActionContext, sections: readonly RoadSection[]): RoadUndoSnapshot[] {
+  return planRoadCuts(ctx.state, sections).flatMap((cut) => {
+    if (cut.pieces.length > 1) return splitRoad(ctx, cut);
+    const { line } = cut;
+    setRoadSegmentStatus(ctx.state, line.id, 'demolishing');
+    recordDemolition(ctx, line.id);
+    return [{ id: line.id, existed: true, previous: line }];
+  });
 }
 
 function demolishFacilities(
@@ -85,68 +110,29 @@ function demolishTransitLines(
   return snapshots;
 }
 
-interface RailPiece {
-  readonly tiles: number[];
-  readonly demolished: boolean;
-}
-
-/** 把一段铁轨切成要拆的和留下的几截，相邻两截共用交汇点那一格。 */
-function cutRailPieces(rail: SyncRailSegment, sections: readonly RailSection[]): RailPiece[] {
-  const pieces: RailPiece[] = [];
-  let keptFrom = 0;
-  for (const { startIndex, endIndex } of sections) {
-    if (startIndex > keptFrom) {
-      pieces.push({ tiles: rail.tiles.slice(keptFrom, startIndex + 1), demolished: false });
-    }
-    pieces.push({ tiles: rail.tiles.slice(startIndex, endIndex + 1), demolished: true });
-    keptFrom = endIndex;
-  }
-  if (keptFrom < rail.tiles.length - 1) {
-    pieces.push({ tiles: rail.tiles.slice(keptFrom), demolished: false });
-  }
-  return pieces;
-}
-
-function demolishRailSections(
+/** 把一条铁轨换成切开后的几截，要拆的几截进入撤销窗口。 */
+function splitRail(
   ctx: ActionContext,
-  rail: SyncRailSegment,
-  sections: readonly RailSection[],
+  { line, pieces }: LineCut<SyncRailSegment>,
 ): RailUndoSnapshot[] {
-  const pieces = cutRailPieces(rail, sections);
-  if (pieces.length === 1) {
-    recordDemolition(ctx, rail.id);
-    return [];
-  }
-  const snapshots: RailUndoSnapshot[] = [{ id: rail.id, previous: rail }];
-  removeRailSegment(ctx.state, rail.id);
-  ctx.syncDelta.railsRemove.push(rail.id);
-  for (const { tiles, demolished } of pieces) {
-    const piece: SyncRailSegment = {
-      id: allocateObjectId(ctx.state),
-      tiles,
-      length: tiles.length,
-    };
+  removeRailSegment(ctx.state, line.id);
+  ctx.syncDelta.railsRemove.push(line.id);
+  const pieceSnapshots = pieces.map(({ tiles, removed }): RailUndoSnapshot => {
+    const piece = { id: allocateObjectId(ctx.state), tiles: [...tiles], length: tiles.length };
     upsertRailSegment(ctx.state, piece);
     ctx.syncDelta.railsUpsert.push(piece);
-    snapshots.push({ id: piece.id });
-    if (demolished) recordDemolition(ctx, piece.id);
-  }
-  return snapshots;
+    if (removed) recordDemolition(ctx, piece.id);
+    return { id: piece.id };
+  });
+  return [{ id: line.id, previous: line }, ...pieceSnapshots];
 }
 
 function demolishRails(ctx: ActionContext, sections: readonly RailSection[]): RailUndoSnapshot[] {
-  const sectionsByRail = new Map<number, RailSection[]>();
-  for (const section of sections) {
-    const group = sectionsByRail.get(section.railId);
-    if (group) group.push(section);
-    else sectionsByRail.set(section.railId, [section]);
-  }
-  const snapshots: RailUndoSnapshot[] = [];
-  for (const [railId, group] of sectionsByRail) {
-    const rail = ctx.state.rails.get(railId);
-    if (rail) snapshots.push(...demolishRailSections(ctx, rail, group));
-  }
-  return snapshots;
+  return planRailCuts(ctx.state, sections).flatMap((cut) => {
+    if (cut.pieces.length > 1) return splitRail(ctx, cut);
+    recordDemolition(ctx, cut.line.id);
+    return [];
+  });
 }
 
 /**
@@ -162,7 +148,7 @@ export function commitDemolish(
     return { ok: false, errorCode: 'INVALID_PLAN' };
   }
   const { batchId, ...ctx } = beginPaidAction(state, 0, nowMs, config);
-  const roadSnapshots = demolishRoads(ctx, preview.roadSegmentIds);
+  const roadSnapshots = demolishRoads(ctx, preview.roadSections ?? []);
   const railSnapshots = demolishRails(ctx, preview.railSections ?? []);
   const transitLineSnapshots = demolishTransitLines(ctx, preview.transitLineIds ?? []);
   const facilitySnapshots = demolishFacilities(ctx, preview.facilityIds);

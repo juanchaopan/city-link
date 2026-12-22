@@ -1,5 +1,6 @@
 /** 金标准套件里各自用独立城市、只共用地形的场景用例，按执行顺序排列。 */
 
+import { runGoldenMergeScenario } from './golden-merge-case';
 import { runGoldenRailScenario } from './golden-rail-case';
 import { runGoldenTransitScenario } from './golden-transit-case';
 import type { SimScheduler } from './scheduler';
@@ -14,4 +15,5 @@ export interface GoldenScenario {
 export const GOLDEN_SCENARIOS: readonly GoldenScenario[] = [
   { name: 'case11_rail_crossing_station_demolish', run: runGoldenRailScenario },
   { name: 'case12_transit_lines_reroute_suspend', run: runGoldenTransitScenario },
+  { name: 'case13_line_merge_section_demolish', run: runGoldenMergeScenario },
 ];
