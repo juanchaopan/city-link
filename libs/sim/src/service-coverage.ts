@@ -6,6 +6,7 @@
  */
 
 import type { SyncBuilding, SyncFacilityObject } from '@city-link/protocol';
+import { decodeRoadGrade } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import {
@@ -38,15 +39,16 @@ import {
 import type { BuildingDenseIndex, RoadTileGraphLookup } from './sim-helpers';
 import {
   BUILDING_SERVICE_FLAG,
+  getRoadSegmentTiles,
   OBJECT_STATUS_CODE,
-  ROAD_GRADE_CODE,
   SERVICE_COVERAGE_BIT,
   SIM_MAP_SIZE,
   SIM_TILE_COUNT,
 } from './sim-state';
 import type { CitySimState, RoadGraph } from './sim-state';
 import {
-  getEffectiveSegmentLength,
+  computeRailsDailyMaintenance,
+  computeRoadsDailyMaintenance,
   getFacilityDailyMaintenance,
   isObjectOperational,
 } from './sync-costs';
@@ -968,43 +970,17 @@ function isRoadSlotOperationalCode(statusCode: number): boolean {
   );
 }
 
-function resolveRoadSlotDailyRate(
-  gradeCode: number,
-  elevated: number,
-  infra: BalanceConfig['money']['transportInfra'],
-): number {
-  if (gradeCode === ROAD_GRADE_CODE.TWO_LANE) return infra.twoLaneRoad.dailyMaintenance;
-  if (gradeCode === ROAD_GRADE_CODE.FOUR_LANE) return infra.fourLaneRoad.dailyMaintenance;
-  return elevated !== 0
-    ? infra.highwayElevated.dailyMaintenance
-    : infra.highwayGround.dailyMaintenance;
-}
-
 function sumOperationalRoadsDailyMaintenance(state: CitySimState, config: BalanceConfig): number {
-  let daily = 0;
   const { roads } = state;
-  const infra = config.money.transportInfra;
-  for (let slot = 0; slot < roads.count; slot++) {
-    if (!isRoadSlotOperationalCode(roads.status[slot] ?? 0)) continue;
-    const perTile = resolveRoadSlotDailyRate(
-      roads.grade[slot] ?? 0,
-      roads.elevated[slot] ?? 0,
-      infra,
-    );
-    const len = roads.length[slot] ?? 0;
-    const tc = roads.tileCount[slot] ?? 0;
-    daily += (len > tc ? len : tc) * perTile;
-  }
-  return daily;
-}
-
-function sumOperationalRailsDailyMaintenance(state: CitySimState, config: BalanceConfig): number {
-  let daily = 0;
-  const perTile = config.money.transportInfra.railTrack.dailyMaintenance;
-  for (const rail of state.rails.values()) {
-    daily += getEffectiveSegmentLength(rail) * perTile;
-  }
-  return daily;
+  const operational = Array.from({ length: roads.count }, (_, slot) => slot)
+    .filter((slot) => isRoadSlotOperationalCode(roads.status[slot] ?? 0))
+    .map((slot) => ({
+      grade: decodeRoadGrade(roads.grade[slot] ?? 0),
+      elevated: roads.elevated[slot] !== 0,
+      length: roads.length[slot] ?? 0,
+      tiles: getRoadSegmentTiles(state, slot),
+    }));
+  return computeRoadsDailyMaintenance(operational, config);
 }
 
 function sumTransitLinesDailyMaintenance(state: CitySimState, config: BalanceConfig): number {
@@ -1099,7 +1075,7 @@ export function computeCityMaintenanceBreakdown(
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): CityMaintenanceBreakdown {
   const dailyRoads = sumOperationalRoadsDailyMaintenance(state, config);
-  const dailyRails = sumOperationalRailsDailyMaintenance(state, config);
+  const dailyRails = computeRailsDailyMaintenance(state.rails.values(), config);
   const dailyTransit = sumTransitLinesDailyMaintenance(state, config);
   const pub = buildPublicServiceMaintenanceDetails(state, config);
   const nonPub = sumNonPublicFacilityDailyMaintenance(state, config);
