@@ -44,9 +44,10 @@ import { BUILDING_SERVICE_FLAG } from './sim-state';
 import type { CitySimState, RoadGraph } from './sim-state';
 import { isObjectOperational } from './sync-costs';
 
-const TRAFFIC_ZONE_SHIFT = 4;
-const TRAFFIC_ZONE_DIM = 16;
-const TRAFFIC_ZONE_COUNT = TRAFFIC_ZONE_DIM * TRAFFIC_ZONE_DIM;
+/** 找空岗时按 16×16 格的小块给雇主分桶，和交通分配用的大区无关。 */
+const EMPLOYER_BLOCK_SHIFT = 4;
+const EMPLOYER_BLOCK_DIM = 16;
+const EMPLOYER_BLOCK_COUNT = EMPLOYER_BLOCK_DIM * EMPLOYER_BLOCK_DIM;
 
 /** 搬进搬出单小时汇总结果。 */
 export interface MoveInOutSummary {
@@ -626,9 +627,9 @@ interface EmployerSpatialIndex {
 }
 
 function zoneIndexOfBuilding(b: SyncBuilding): number {
-  const zx = clampInt(b.anchorX >> TRAFFIC_ZONE_SHIFT, 0, TRAFFIC_ZONE_DIM - 1);
-  const zy = clampInt(b.anchorY >> TRAFFIC_ZONE_SHIFT, 0, TRAFFIC_ZONE_DIM - 1);
-  return zy * TRAFFIC_ZONE_DIM + zx;
+  const zx = clampInt(b.anchorX >> EMPLOYER_BLOCK_SHIFT, 0, EMPLOYER_BLOCK_DIM - 1);
+  const zy = clampInt(b.anchorY >> EMPLOYER_BLOCK_SHIFT, 0, EMPLOYER_BLOCK_DIM - 1);
+  return zy * EMPLOYER_BLOCK_DIM + zx;
 }
 
 const ELIGIBLE_TIERS_STD: readonly (readonly number[])[] = [[0], [1, 0], [2, 1, 0], [3, 2, 1, 0]];
@@ -789,7 +790,7 @@ function buildEmployerSpatialIndexAndSeeds(
     empRoadY: new Uint8Array(n),
     empIsInd: new Uint8Array(n),
     byTierZone: Array.from({ length: 4 }, () =>
-      Array.from({ length: TRAFFIC_ZONE_COUNT }, () => []),
+      Array.from({ length: EMPLOYER_BLOCK_COUNT }, () => []),
     ),
     openByCompTier: new Int32Array(compCount * 4),
     openInd3ByComp: new Int32Array(compCount),
@@ -975,9 +976,9 @@ function scanZoneRingForOpenEmployer(
   const tierBuckets = empIndex.byTierZone[query.tier];
   if (!tierBuckets) return best;
   const x0 = Math.max(0, ring.czx - ring.radius);
-  const x1 = Math.min(TRAFFIC_ZONE_DIM - 1, ring.czx + ring.radius);
+  const x1 = Math.min(EMPLOYER_BLOCK_DIM - 1, ring.czx + ring.radius);
   const y0 = Math.max(0, ring.czy - ring.radius);
-  const y1 = Math.min(TRAFFIC_ZONE_DIM - 1, ring.czy + ring.radius);
+  const y1 = Math.min(EMPLOYER_BLOCK_DIM - 1, ring.czy + ring.radius);
   const rowQuery = {
     resContact: query.resContact,
     bucketQuery: { tier: query.tier, indOnly: query.indOnly, best },
@@ -987,7 +988,12 @@ function scanZoneRingForOpenEmployer(
     scanZoneRowForOpenEmployer(
       empIndex,
       tierBuckets,
-      { rowOff: zy * TRAFFIC_ZONE_DIM, x0, x1, borderOnly: ring.radius > 0 && zy > y0 && zy < y1 },
+      {
+        rowOff: zy * EMPLOYER_BLOCK_DIM,
+        x0,
+        x1,
+        borderOnly: ring.radius > 0 && zy > y0 && zy < y1,
+      },
       rowQuery,
     );
   }
@@ -1001,9 +1007,9 @@ function findFallbackOpenEmployer(
   if (!hasAnyOpenJobsInComp(empIndex, params.resContact.componentId, params.tier, params.indOnly)) {
     return { empId: -1, empSlot: -1, dist: ROAD_DIST_INF };
   }
-  const czx = clampInt(params.res.anchorX >> TRAFFIC_ZONE_SHIFT, 0, TRAFFIC_ZONE_DIM - 1);
-  const czy = clampInt(params.res.anchorY >> TRAFFIC_ZONE_SHIFT, 0, TRAFFIC_ZONE_DIM - 1);
-  for (let radius = 0; radius < TRAFFIC_ZONE_DIM; radius++) {
+  const czx = clampInt(params.res.anchorX >> EMPLOYER_BLOCK_SHIFT, 0, EMPLOYER_BLOCK_DIM - 1);
+  const czy = clampInt(params.res.anchorY >> EMPLOYER_BLOCK_SHIFT, 0, EMPLOYER_BLOCK_DIM - 1);
+  for (let radius = 0; radius < EMPLOYER_BLOCK_DIM; radius++) {
     const found = scanZoneRingForOpenEmployer(empIndex, { czx, czy, radius }, params);
     if (found.empId >= 0) return found;
   }
