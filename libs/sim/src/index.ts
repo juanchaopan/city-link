@@ -391,7 +391,7 @@ export type {
   UndoResult,
   UndoSuccess,
 } from './road-actions';
-export type { RailUndoSnapshot } from './action-types';
+export type { RailUndoSnapshot, TransitLineUndoSnapshot } from './action-types';
 export { findRailComponentAtTile, getRailNetwork, getRailStatus } from './rail-network';
 export type { RailLayout, RailNetwork, RailNetworkComponent, RailStatus } from './rail-network';
 export { previewRailPlan, RAIL_UNLOCK_LEVEL } from './rail-planner';
@@ -416,6 +416,33 @@ export type {
   CommitRailPlanSuccess,
   CommitRailStationResult,
 } from './rail-actions';
+export {
+  computeTransitMaintenance,
+  findMetroStationAtStop,
+  findMetroStationCovering,
+  getNextTransitLineNumber,
+  getOperatingTransitLine,
+  getTransitLineColorIndex,
+  isMetroStationFacility,
+  listOperatingTransitLines,
+  listTransitLines,
+  TRANSIT_LINE_COLOR_COUNT,
+  TRANSIT_MODE_RULES,
+} from './transit-lines';
+export type { TransitLineShape, TransitMaintenance, TransitMode } from './transit-lines';
+export type {
+  InvalidTransitStop,
+  TransitLinePlan,
+  TransitPlanErrorCode,
+  TransitStopErrorCode,
+} from './transit-plan';
+export { previewBusLine } from './bus-line-planner';
+export type { BusLineInput, BusLinePreview } from './bus-line-planner';
+export { previewMetroLine } from './metro-line-planner';
+export type { MetroLineInput, MetroLinePreview, PlannedMetroStation } from './metro-line-planner';
+export { commitTransitLine } from './transit-actions';
+export type { CommitTransitLineResult, CommitTransitLineSuccess } from './transit-actions';
+export type { TransitLineChange } from './transit-lifecycle';
 export {
   applyZoneBrush,
   applyZoneOrBuildingDemolish,
@@ -608,6 +635,7 @@ export type {
   SimStepHandler,
   SimTaskContext,
   SimTickResult,
+  TransitLinesChangedEvent,
   VacatingRemovedEvent,
   ZoneDemolitionFinalizedEvent,
 } from './scheduler';
