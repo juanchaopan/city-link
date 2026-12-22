@@ -123,7 +123,7 @@ function makeEnterResult(): EnterResult {
   };
 }
 
-describe('游戏接口客户端（协议 v4）', () => {
+describe('游戏接口客户端', () => {
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -337,8 +337,7 @@ describe('游戏接口客户端（协议 v4）', () => {
     }).not.toThrow();
   });
 
-  it('支持 city.sync、credit.list（协议 v7）及提取 MAINTENANCE 的 maintenanceUntil', async () => {
-    expect(PROTOCOL_VERSION).toBe(7);
+  it('支持 city.sync、credit.list 及提取 MAINTENANCE 的 maintenanceUntil', async () => {
     const syncResult = {
       serverTime: 1_700_000_120_000,
       syncSeq: 1,

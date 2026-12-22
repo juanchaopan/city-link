@@ -18,6 +18,18 @@ export const MAX_SYNC_RESPONSE_BYTES = 512 * 1024;
 /** 单次 credit.list 最多返回的入账记录条数。 */
 export const MAX_CREDIT_LIST_LIMIT = 100;
 
+/** 单条公交或地铁线的最多站数。 */
+export const MAX_TRANSIT_STOPS_PER_LINE = 32;
+
+/** 单条公交或地铁线走向的最多格数。 */
+export const MAX_TRANSIT_PATH_TILES = 4_096;
+
+/** 公交和地铁线路编号的上限。 */
+export const MAX_TRANSIT_LINE_NUMBER = 99;
+
+/** 单次同步最多携带的线路条数，等于全城公交与地铁线路数上限之和。 */
+export const MAX_TRANSIT_LINES_PER_BATCH = 48;
+
 const MAP_GRID_SIZE = 256;
 const MAP_TILE_COUNT = MAP_GRID_SIZE * MAP_GRID_SIZE;
 const MAX_BUILDING_FOOTPRINT_DIM = 16;
@@ -33,6 +45,8 @@ const MAX_IMMEDIATE_OPS_PER_BATCH = 16;
 const MAX_UNMET_DEMAND_KEYS = 64;
 const MAX_EXPORT_SUPPLY_KEYS = 64;
 const MAX_THROUGH_ROUTE_CONGESTION = 64;
+const MIN_TRANSIT_STOPS_PER_LINE = 2;
+const MIN_TRANSIT_STOPS_PER_LOOP = 3;
 const MAX_UINT32 = 0xffffffff;
 const MAX_UINT16 = 0xffff;
 const MAX_SHORT_TEXT_LENGTH = 64;
@@ -229,6 +243,69 @@ export const syncRailSegmentSchema = z.object({
 });
 export type SyncRailSegment = z.infer<typeof syncRailSegmentSchema>;
 
+export const transitModeSchema = z.enum(['bus', 'metro']);
+export type TransitMode = z.infer<typeof transitModeSchema>;
+
+function areTilesAdjacentInOrder(tiles: readonly number[]): boolean {
+  for (let i = 1; i < tiles.length; i++) {
+    const prev = tiles[i - 1] ?? 0;
+    const cur = tiles[i] ?? 0;
+    const dx = Math.abs((cur % MAP_GRID_SIZE) - (prev % MAP_GRID_SIZE));
+    const dy = Math.abs(Math.floor(cur / MAP_GRID_SIZE) - Math.floor(prev / MAP_GRID_SIZE));
+    if (Math.max(dx, dy) !== 1) return false;
+  }
+  return true;
+}
+
+function visitsStopsInOrder(path: readonly number[], stops: readonly number[]): boolean {
+  let next = 0;
+  for (const tile of path) {
+    if (tile === stops[next]) next += 1;
+  }
+  return next === stops.length;
+}
+
+/**
+ * 同步上报的公交或地铁线（transit_line）。
+ *
+ * 公交的站是路面格，走向必须逐站经过；地铁的站是 2×2 地铁站的锚点格，走向可以从站内任一格穿过，
+ * 要对照已核的地铁站才能判断，所以这里只查公交。
+ */
+export const syncTransitLineSchema = z
+  .object({
+    id: objectIdSchema,
+    mode: transitModeSchema,
+    number: z.number().int().min(1).max(MAX_TRANSIT_LINE_NUMBER),
+    loop: z.boolean(),
+    stops: z.array(tileIndexSchema).min(MIN_TRANSIT_STOPS_PER_LINE).max(MAX_TRANSIT_STOPS_PER_LINE),
+    path: z.array(tileIndexSchema).max(MAX_TRANSIT_PATH_TILES),
+    suspended: z.boolean(),
+    status: objectStatusSchema,
+    startedAt: timestampMsSchema,
+    finishAt: timestampMsSchema,
+  })
+  .refine((line) => line.finishAt >= line.startedAt, {
+    error: '线路完工时刻不能早于开工时刻',
+  })
+  .refine((line) => !line.loop || line.stops.length >= MIN_TRANSIT_STOPS_PER_LOOP, {
+    error: '环线至少要有 3 站',
+  })
+  .refine((line) => new Set(line.stops).size === line.stops.length, {
+    error: '同一条线上的站不能重复',
+  })
+  .refine((line) => (line.path.length === 0) === (line.mode === 'bus' && line.suspended), {
+    error: '只有暂停的公交线走向为空',
+  })
+  .refine((line) => areTilesAdjacentInOrder(line.path), {
+    error: '线路走向的格子必须依次相邻',
+  })
+  .refine(
+    (line) =>
+      line.mode !== 'bus' || line.path.length === 0 || visitsStopsInOrder(line.path, line.stops),
+    { error: '公交线走向必须依次经过每一站' },
+  );
+export type SyncTransitLine = z.infer<typeof syncTransitLineSchema>;
+
 /** 同步上报的城市设施对象（公共服务、公用事业、交通枢纽、奖励建筑等）。 */
 export const syncFacilityObjectSchema = z
   .object({
@@ -281,7 +358,7 @@ export const syncConstructionsCancelSchema = z.object({
 });
 export type SyncConstructionsCancel = z.infer<typeof syncConstructionsCancelSchema>;
 
-/** 单次同步批次携带的城内增量变更负载。 */
+/** 单次同步批次携带的城内增量变更负载；协议 v7 客户端不带线路字段。 */
 export const syncChangesSchema = z.object({
   zonePatches: z.array(zonePatchSchema).max(MAX_ZONE_PATCHES_PER_BATCH),
   buildingsUpsert: z.array(syncBuildingSchema).max(MAX_BUILDINGS_PER_BATCH),
@@ -290,6 +367,8 @@ export const syncChangesSchema = z.object({
   roadsRemove: z.array(objectIdSchema).max(MAX_ROADS_PER_BATCH),
   railsUpsert: z.array(syncRailSegmentSchema).max(MAX_RAILS_PER_BATCH),
   railsRemove: z.array(objectIdSchema).max(MAX_RAILS_PER_BATCH),
+  transitLinesUpsert: z.array(syncTransitLineSchema).max(MAX_TRANSIT_LINES_PER_BATCH).optional(),
+  transitLinesRemove: z.array(objectIdSchema).max(MAX_TRANSIT_LINES_PER_BATCH).optional(),
   objectsUpsert: z.array(syncFacilityObjectSchema).max(MAX_OBJECTS_PER_BATCH),
   objectsRemove: z.array(objectIdSchema).max(MAX_OBJECTS_PER_BATCH),
   constructionsUpsert: z.array(syncConstructionSchema).max(MAX_CONSTRUCTIONS_PER_BATCH),
