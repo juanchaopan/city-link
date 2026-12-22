@@ -167,11 +167,14 @@ export function collectIdleMetroStationIds(state: CitySimState): Set<number> {
   return idle;
 }
 
-/** 地铁线从地下穿过的格子；几条线重叠只算一次，站的占地另有自己的减分，不算在内。 */
+/**
+ * 有地铁从地下开过的格子：暂停的线没有车，不算；几条线重叠只算一次；
+ * 站的占地另有自己的减分，不算在内。
+ */
 export function collectMetroUndergroundTiles(state: CitySimState): Set<number> {
   const tiles = new Set<number>();
   for (const line of listOperatingTransitLines(state)) {
-    if (line.mode !== 'metro') continue;
+    if (line.mode !== 'metro' || line.suspended) continue;
     for (const tile of line.path) {
       const station = findMetroStationCovering(state, tile);
       if (!station || !isObjectOperational(station.status)) tiles.add(tile);
