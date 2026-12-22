@@ -1,5 +1,5 @@
 /**
- * 道路建造/换等级/清森林/拆除只读预览引擎。
+ * 道路建造/换等级与清森林的只读预览引擎。
  *
  * 严格纯函数，不修改 `CitySimState`；输出供客户端虚影与价格气泡渲染，也直接交给 `road-actions` 执行落盘。
  */
@@ -8,19 +8,22 @@ import type { RoadGrade } from '@city-link/protocol';
 import type { IntersectionKind } from './codec-sections';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
+import type { TileRectInput } from './demolish-planner';
 import { clampInt, mulDivCeil } from './fixed-math';
 import {
-  buildSnappedPolyline,
+  collectClearanceTargets,
+  computeShortfall,
+  resolvePlannedPathTiles,
+  sumPopulationByIds,
+} from './plan-helpers';
+import type { LinearPathInput } from './plan-helpers';
+import { findRailStationsOnTiles } from './rail-station-rules';
+import {
   classifyRoadPath,
-  collectOperationalNormalRoadTiles,
   computeRoadBaseDurationSec,
   computeRoadTileUnitCost,
-  concatRoadSegments,
-  countBuildingPopulation,
-  createRoadOccupancyFromState,
   EMPTY_TILE_ROAD_INFO,
   getRoadUnlockLevel,
-  hasNormalRoadAdjacentToRect,
   isRoadGradeUnlocked,
   isSegmentCollinearWithPlanAtTile,
   resolveRoadTileTerrainKind,
@@ -29,11 +32,11 @@ import {
 import type {
   BridgeSpanInfo,
   ClassifiedRoadTile,
-  GridPoint,
   RoadOccupancyLookup,
   RoadPathErrorCode,
   TileExistingRoadInfo,
 } from './road-geometry';
+import { rejectHighwayFacilitiesOnRail, resolveRoadRailContext } from './road-plan-rail';
 import {
   analyzePlannedIntersections,
   collectHighwayContinuationMatches,
@@ -55,19 +58,30 @@ import {
   isTileReservedByPendingUpgrade,
   OBJECT_STATUS_CODE,
   ROAD_GRADE_CODE,
-  SIM_MAP_SIZE,
-  SIM_TILE_COUNT,
 } from './sim-state';
 import type { CitySimState } from './sim-state';
 import { getRoadCostConfig } from './sync-costs';
 import { hasForestAt, isSlopeTile, tileIndexOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
 
+export { previewDemolish } from './demolish-planner';
+export type {
+  DemolishPreview,
+  DemolishSelectionInput,
+  RailSection,
+  TileRectInput,
+} from './demolish-planner';
 export type { InterchangeTemplateKind, RampTemplateKind };
 
 /** 道路规划预览错误码集合。 */
 export type RoadPlanErrorCode =
-  RoadPathErrorCode | TemplateErrorCode | 'LEVEL_LOCKED' | 'ROAD_BUSY' | 'NO_CHANGES';
+  | RoadPathErrorCode
+  | TemplateErrorCode
+  | 'LEVEL_LOCKED'
+  | 'ROAD_BUSY'
+  | 'NO_CHANGES'
+  | 'RAIL_CROSSING_INVALID'
+  | 'ROAD_ON_RAIL_STATION';
 
 /** 单格道路在本次规划中的变更类型。 */
 export type PlannedRoadTileAction = 'new' | 'upgrade' | 'downgrade' | 'unchanged';
@@ -84,13 +98,9 @@ export interface PlannedRoadTile extends ClassifiedRoadTile {
 }
 
 /** 道路规划预览输入参数。 */
-export interface RoadPlanInput {
+export interface RoadPlanInput extends LinearPathInput {
   readonly grade: RoadGrade;
   readonly elevated?: boolean;
-  /** 通过折线控制点经八方向吸附生成路径。 */
-  readonly waypoints?: readonly GridPoint[];
-  /** 直接传入已吸附的一段或多段格序列（多段折线自动去重拼接）。 */
-  readonly segments?: readonly (readonly number[])[];
   /** 用户在 D3 预览期免费覆写的新路口类型（tileIndex -> kind）。 */
   readonly intersectionOverrides?: Readonly<Record<number, IntersectionKind>>;
   /** 立交模板切换（默认 `trumpet`，可切 `cloverleaf`）。 */
@@ -132,14 +142,6 @@ export interface RoadPlanPreview {
   readonly errorCodes: readonly RoadPlanErrorCode[];
 }
 
-/** 网格轴对齐矩形选区。 */
-export interface TileRectInput {
-  readonly x0: number;
-  readonly y0: number;
-  readonly x1: number;
-  readonly y1: number;
-}
-
 /** 独立清森林刷子预览结果。 */
 export interface ClearForestPreview {
   readonly valid: boolean;
@@ -150,48 +152,6 @@ export interface ClearForestPreview {
   readonly totalCost: number;
   readonly shortfall: number;
   readonly durationSec: number;
-}
-
-/** 拆除工具选区输入（支持点选、拖动连选、点格或框选）。 */
-export interface DemolishSelectionInput {
-  readonly roadSegmentIds?: readonly number[];
-  readonly buildingIds?: readonly number[];
-  readonly facilityIds?: readonly number[];
-  readonly tiles?: readonly number[];
-  readonly rect?: TileRectInput;
-}
-
-/** 拆除预览结果（免费且负资金可用）。 */
-export interface DemolishPreview {
-  readonly valid: boolean;
-  readonly canAfford: true;
-  readonly canConfirm: boolean;
-  readonly totalCost: 0;
-  readonly shortfall: 0;
-  readonly undoWindowSec: number;
-  readonly roadSegmentIds: readonly number[];
-  readonly buildingIds: readonly number[];
-  readonly facilityIds: readonly number[];
-  readonly disconnectedBuildingIds: readonly number[];
-  readonly disconnectedBuildingCount: number;
-  readonly disconnectedPopulation: number;
-  readonly demolishedBuildingPopulation: number;
-  readonly totalAffectedPopulation: number;
-}
-
-function resolvePlannedPathTiles(input: RoadPlanInput, mapSize: number): number[] {
-  if (input.waypoints && input.waypoints.length > 0) {
-    return buildSnappedPolyline(input.waypoints, mapSize).tiles;
-  }
-  if (input.segments && input.segments.length > 0) {
-    return concatRoadSegments(input.segments);
-  }
-  return [];
-}
-
-function computeShortfall(money: number, totalCost: number): number {
-  if (totalCost <= 0 || money >= totalCost) return 0;
-  return totalCost - money;
 }
 
 interface SameLayerExistingRoad {
@@ -497,66 +457,6 @@ function evaluatePlannedRoadTiles(ctx: {
   return acc;
 }
 
-function collectExtraForestAndBuildings(
-  state: CitySimState,
-  terrain: SimTerrainView,
-  pathTiles: readonly number[],
-  facilities: readonly {
-    status: 'valid' | 'invalid';
-    anchorX: number;
-    anchorY: number;
-    width: number;
-    depth: number;
-    expropriatedBuildingIds: readonly number[];
-  }[],
-): { clearedForestTiles: number[]; expropriatedBuildingIds: number[] } {
-  const forestSet = new Set<number>();
-  const buildingSet = new Set<number>();
-
-  for (const t of pathTiles) {
-    if (hasForestAt(terrain, state.clearedForestBits, t)) forestSet.add(t);
-    const bId = state.buildingGrid[t] ?? 0;
-    if (bId > 0 && state.buildings.has(bId)) buildingSet.add(bId);
-  }
-
-  for (const fac of facilities) {
-    if (fac.status !== 'valid') continue;
-    for (const bId of fac.expropriatedBuildingIds) {
-      if (state.buildings.has(bId)) buildingSet.add(bId);
-    }
-    collectForestInRect(state, terrain, fac, forestSet);
-  }
-
-  return {
-    clearedForestTiles: Array.from(forestSet).sort((a, b) => a - b),
-    expropriatedBuildingIds: Array.from(buildingSet).sort((a, b) => a - b),
-  };
-}
-
-function collectForestInRect(
-  state: CitySimState,
-  terrain: SimTerrainView,
-  rect: { anchorX: number; anchorY: number; width: number; depth: number },
-  out: Set<number>,
-): void {
-  for (let dy = 0; dy < rect.depth; dy++) {
-    const y = rect.anchorY + dy;
-    for (let dx = 0; dx < rect.width; dx++) {
-      const idx = tileIndexOf(rect.anchorX + dx, y, terrain.size);
-      if (hasForestAt(terrain, state.clearedForestBits, idx)) out.add(idx);
-    }
-  }
-}
-
-function sumPopulationByIds(state: CitySimState, ids: readonly number[]): number {
-  let pop = 0;
-  for (const id of ids) {
-    const b = state.buildings.get(id);
-    if (b) pop += countBuildingPopulation(b);
-  }
-  return pop;
-}
-
 function computeRoadDurationForPlan(
   grade: RoadGrade,
   elevated: boolean,
@@ -574,28 +474,8 @@ function computeRoadDurationForPlan(
 
 const EMPTY_HIGHWAY_MATCHES: readonly (HighwayContinuationMatch | undefined)[] = [];
 
-function collectPlanErrors(ctx: {
-  unlocked: boolean;
-  hasBusyRoad: boolean;
-  noChanges: boolean;
-  pathErrors: readonly RoadPathErrorCode[];
-  interErrors: readonly TemplateErrorCode[];
-  interchanges: readonly PlannedInterchangeItem[];
-}): RoadPlanErrorCode[] {
-  const errors = new Set<RoadPlanErrorCode>();
-  if (!ctx.unlocked) errors.add('LEVEL_LOCKED');
-  if (ctx.hasBusyRoad) errors.add('ROAD_BUSY');
-  if (ctx.noChanges) errors.add('NO_CHANGES');
-  for (const e of ctx.pathErrors) errors.add(e);
-  for (const e of ctx.interErrors) errors.add(e);
-  for (const ic of ctx.interchanges) {
-    if (ic.status === 'invalid' && ic.errorCode) errors.add(ic.errorCode);
-  }
-  return Array.from(errors);
-}
-
 /**
- * 预览道路新建、原处换等级、自动清森林、自动匝道/立交、新路口与压楼征收。
+ * 预览道路新建、原处换等级、自动清森林、自动匝道/立交、新路口与压楼征收，以及穿过铁轨的道口和跨线桥。
  */
 export function previewRoadPlan(
   state: CitySimState,
@@ -603,53 +483,58 @@ export function previewRoadPlan(
   input: RoadPlanInput,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): RoadPlanPreview {
-  const elevated = input.grade === 'highway' && Boolean(input.elevated);
+  const { grade } = input;
+  const elevated = grade === 'highway' && Boolean(input.elevated);
   const pathTiles = resolvePlannedPathTiles(input, terrain.size);
-  const existingRoads = createRoadOccupancyFromState(state);
+  const interAnalysis =
+    grade !== 'highway' && pathTiles.length > 0
+      ? analyzePlannedIntersections(state, terrain, pathTiles, input.intersectionOverrides)
+      : { valid: true, intersections: [], mergeMap: {}, errorCodes: [] };
+  const { intersections } = interAnalysis;
+  const railContext = resolveRoadRailContext(state, terrain, {
+    grade,
+    elevated,
+    pathTiles,
+    intersections,
+  });
+  const { existingRoads, rail } = railContext;
   const classified = classifyRoadPath(
-    { tiles: pathTiles, grade: input.grade, elevated, terrain, existingRoads },
+    { tiles: pathTiles, grade, elevated, terrain, existingRoads },
     config,
   );
-  const highwayContinuationMatches =
-    input.grade === 'highway'
+  const continuationMatches =
+    grade === 'highway'
       ? collectHighwayContinuationMatches(state, pathTiles, elevated)
       : EMPTY_HIGHWAY_MATCHES;
   const evalRes = evaluatePlannedRoadTiles({
     state,
     classifiedTiles: classified.tiles,
-    grade: input.grade,
+    grade,
     elevated,
     existingRoads,
-    highwayContinuationMatches,
+    highwayContinuationMatches: continuationMatches,
     terrain,
     clearedForestBits: state.clearedForestBits,
     config,
   });
-
-  const interAnalysis =
-    input.grade !== 'highway' && pathTiles.length > 0
-      ? analyzePlannedIntersections(state, terrain, pathTiles, input.intersectionOverrides)
-      : { valid: true, intersections: [], mergeMap: {}, errorCodes: [] };
-  const ramps = detectAutoRamps(state, terrain, input.grade, pathTiles, config);
-  const interchanges = detectAutoInterchanges(state, terrain, input.grade, pathTiles, {
-    elevated,
-    ...(input.interchangeTemplate !== undefined ? { template: input.interchangeTemplate } : {}),
-    config,
-    continuationMatches: highwayContinuationMatches,
+  const facilities = rejectHighwayFacilitiesOnRail(rail, terrain.size, {
+    ramps: detectAutoRamps(state, terrain, grade, pathTiles, config),
+    interchanges: detectAutoInterchanges(state, terrain, grade, pathTiles, {
+      elevated,
+      ...(input.interchangeTemplate !== undefined ? { template: input.interchangeTemplate } : {}),
+      config,
+      continuationMatches,
+    }),
   });
-
+  const plan = { state, terrain, input, elevated, pathTiles, config };
+  const { crossingsValid } = railContext;
   return assembleRoadPlanPreview({
-    state,
-    terrain,
-    input,
-    elevated,
-    pathTiles,
+    ...plan,
+    ...facilities,
     classified,
     evalRes,
     interAnalysis,
-    ramps,
-    interchanges,
-    config,
+    crossingsValid,
   });
 }
 
@@ -737,6 +622,7 @@ interface AssemblePreviewContext {
   readonly classified: ReturnType<typeof classifyRoadPath>;
   readonly evalRes: EvaluatedRoadTiles;
   readonly interAnalysis: ReturnType<typeof analyzePlannedIntersections>;
+  readonly crossingsValid: boolean;
   readonly ramps: PlannedRampItem[];
   readonly interchanges: PlannedInterchangeItem[];
   readonly config: BalanceConfig;
@@ -749,19 +635,34 @@ function isNoChangesRoadPlan(ctx: AssemblePreviewContext, clearedForestCount: nu
   return !ctx.interchanges.some((ic) => ic.status === 'valid');
 }
 
+function collectPlanErrors(
+  ctx: AssemblePreviewContext,
+  clearedForestCount: number,
+): RoadPlanErrorCode[] {
+  const checks: readonly (readonly [RoadPlanErrorCode, boolean])[] = [
+    ['LEVEL_LOCKED', !isRoadGradeUnlocked(ctx.state.level, ctx.input.grade)],
+    ['ROAD_BUSY', ctx.evalRes.hasBusyRoad],
+    ['NO_CHANGES', isNoChangesRoadPlan(ctx, clearedForestCount)],
+    ['RAIL_CROSSING_INVALID', !ctx.crossingsValid],
+    ['ROAD_ON_RAIL_STATION', findRailStationsOnTiles(ctx.state, ctx.pathTiles).length > 0],
+  ];
+  const errors = new Set<RoadPlanErrorCode>(
+    checks.filter(([, failed]) => failed).map(([code]) => code),
+  );
+  for (const e of ctx.classified.errorCodes) errors.add(e);
+  for (const e of ctx.interAnalysis.errorCodes) errors.add(e);
+  for (const ic of ctx.interchanges) {
+    if (ic.status === 'invalid' && ic.errorCode) errors.add(ic.errorCode);
+  }
+  return Array.from(errors);
+}
+
 function assembleRoadPlanPreview(ctx: AssemblePreviewContext): RoadPlanPreview {
-  const extras = collectExtraForestAndBuildings(ctx.state, ctx.terrain, ctx.pathTiles, [
+  const extras = collectClearanceTargets(ctx.state, ctx.terrain, ctx.pathTiles, [
     ...ctx.ramps,
     ...ctx.interchanges,
   ]);
-  const errorCodes = collectPlanErrors({
-    unlocked: isRoadGradeUnlocked(ctx.state.level, ctx.input.grade),
-    hasBusyRoad: ctx.evalRes.hasBusyRoad,
-    noChanges: isNoChangesRoadPlan(ctx, extras.clearedForestTiles.length),
-    pathErrors: ctx.classified.errorCodes,
-    interErrors: ctx.interAnalysis.errorCodes,
-    interchanges: ctx.interchanges,
-  });
+  const errorCodes = collectPlanErrors(ctx, extras.clearedForestTiles.length);
   const facTotals = sumFacilityPreviewTotals(ctx.ramps, ctx.interchanges);
   const fin = computePreviewFinanceAndTiming({
     money: ctx.state.money,
@@ -844,144 +745,5 @@ export function previewClearForest(
     totalCost,
     shortfall,
     durationSec,
-  };
-}
-
-function addPositiveId(set: Set<number>, value: number | undefined): void {
-  if (value !== undefined && value > 0) set.add(value);
-}
-
-function collectTileHitTargets(
-  state: CitySimState,
-  tileIdx: number,
-  sets: { roads: Set<number>; buildings: Set<number>; facilities: Set<number> },
-): void {
-  if (tileIdx < 0 || tileIdx >= SIM_TILE_COUNT) return;
-  addPositiveId(sets.roads, state.groundRoadGrid[tileIdx]);
-  addPositiveId(sets.roads, state.elevatedRoadGrid[tileIdx]);
-  addPositiveId(sets.buildings, state.buildingGrid[tileIdx]);
-  addPositiveId(sets.facilities, state.facilityGrid[tileIdx]);
-}
-
-function collectRoadSegmentsInTileSet(
-  state: CitySimState,
-  tileSet: ReadonlySet<number>,
-  out: Set<number>,
-): void {
-  const { roads } = state;
-  for (let slot = 0; slot < roads.count; slot++) {
-    const tiles = getRoadSegmentTiles(state, slot);
-    for (const tile of tiles) {
-      if (tileSet.has(tile)) {
-        out.add(roads.id[slot] ?? 0);
-        break;
-      }
-    }
-  }
-}
-
-function resolveDemolishSelection(
-  state: CitySimState,
-  selection: DemolishSelectionInput,
-): { roadSegmentIds: number[]; buildingIds: number[]; facilityIds: number[] } {
-  const sets = {
-    roads: new Set<number>(selection.roadSegmentIds ?? []),
-    buildings: new Set<number>(selection.buildingIds ?? []),
-    facilities: new Set<number>(selection.facilityIds ?? []),
-  };
-  const hitTiles = new Set<number>();
-  for (const t of selection.tiles ?? []) {
-    hitTiles.add(t);
-    collectTileHitTargets(state, t, sets);
-  }
-  if (selection.rect) {
-    const minX = clampInt(Math.min(selection.rect.x0, selection.rect.x1), 0, SIM_MAP_SIZE - 1);
-    const maxX = clampInt(Math.max(selection.rect.x0, selection.rect.x1), 0, SIM_MAP_SIZE - 1);
-    const minY = clampInt(Math.min(selection.rect.y0, selection.rect.y1), 0, SIM_MAP_SIZE - 1);
-    const maxY = clampInt(Math.max(selection.rect.y0, selection.rect.y1), 0, SIM_MAP_SIZE - 1);
-    for (let y = minY; y <= maxY; y++) {
-      for (let x = minX; x <= maxX; x++) {
-        const idx = tileIndexOf(x, y, SIM_MAP_SIZE);
-        hitTiles.add(idx);
-        collectTileHitTargets(state, idx, sets);
-      }
-    }
-  }
-  if (hitTiles.size > 0) {
-    collectRoadSegmentsInTileSet(state, hitTiles, sets.roads);
-  }
-
-  const roadSegmentIds = Array.from(sets.roads)
-    .filter((id) => getRoadSegment(state, id)?.status === 'active')
-    .sort((a, b) => a - b);
-  const buildingIds = Array.from(sets.buildings)
-    .filter((id) => state.buildings.get(id)?.status === 'active')
-    .sort((a, b) => a - b);
-  const facilityIds = Array.from(sets.facilities)
-    .filter((id) => state.facilities.get(id)?.status === 'active')
-    .sort((a, b) => a - b);
-
-  return { roadSegmentIds, buildingIds, facilityIds };
-}
-
-function findDisconnectedBuildings(
-  state: CitySimState,
-  removedRoadSet: ReadonlySet<number>,
-  removedBuildingSet: ReadonlySet<number>,
-): number[] {
-  if (removedRoadSet.size === 0 || state.buildings.size === 0) return [];
-  const beforeMask = collectOperationalNormalRoadTiles(state);
-  const afterMask = collectOperationalNormalRoadTiles(state, removedRoadSet);
-  const ids: number[] = [];
-  for (const b of state.buildings.values()) {
-    if (removedBuildingSet.has(b.id) || b.status === 'vacating' || b.status === 'demolishing') {
-      continue;
-    }
-    if (hasNormalRoadAdjacentToRect(b, beforeMask) && !hasNormalRoadAdjacentToRect(b, afterMask)) {
-      ids.push(b.id);
-    }
-  }
-  ids.sort((a, b) => a - b);
-  return ids;
-}
-
-/**
- * 预览拆除选中道路/建筑/设施的影响，计算因拆路而失去贴路门面的建筑及受影响人口。
- *
- * 仅将生效中的普通道路（两车道/四车道）计为建筑可开门道路，地面与高架高速不计入。
- */
-export function previewDemolish(
-  state: CitySimState,
-  selection: DemolishSelectionInput,
-  config: BalanceConfig = BALANCE_CONFIG_V1,
-): DemolishPreview {
-  const targets = resolveDemolishSelection(state, selection);
-  const disconnectedBuildingIds = findDisconnectedBuildings(
-    state,
-    new Set(targets.roadSegmentIds),
-    new Set(targets.buildingIds),
-  );
-  const disconnectedPopulation = sumPopulationByIds(state, disconnectedBuildingIds);
-  const demolishedBuildingPopulation = sumPopulationByIds(state, targets.buildingIds);
-  const valid =
-    targets.roadSegmentIds.length > 0 ||
-    targets.buildingIds.length > 0 ||
-    targets.facilityIds.length > 0;
-
-  return {
-    valid,
-    canAfford: true,
-    canConfirm: valid,
-    totalCost: 0,
-    shortfall: 0,
-    undoWindowSec: config.time.operation.undoWindowSec,
-    roadSegmentIds: targets.roadSegmentIds,
-    buildingIds: targets.buildingIds,
-    facilityIds: targets.facilityIds,
-    disconnectedBuildingIds,
-    disconnectedBuildingCount: disconnectedBuildingIds.length,
-    disconnectedPopulation,
-    demolishedBuildingPopulation,
-    totalAffectedPopulation: disconnectedPopulation + demolishedBuildingPopulation,
   };
 }

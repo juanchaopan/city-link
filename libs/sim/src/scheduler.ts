@@ -31,6 +31,7 @@ import {
   getSortedBuildings,
 } from './sim-helpers';
 import {
+  completeRailSegment,
   getRoadSegment,
   markBuildingDerivedDirty,
   markFacilityDerivedDirty,
@@ -179,22 +180,14 @@ function needsCompletionActivation(
   if (completedConstructionIds.has(c.id)) {
     return false;
   }
-  if (isClearForestConstruction(c)) {
+  if (isClearForestConstruction(c) || state.pendingRails.has(c.objectId)) {
     return true;
   }
-  const road = getRoadSegment(state, c.objectId);
-  if (road) {
-    return road.status === 'constructing' || road.status === 'upgrading';
-  }
-  const facility = state.facilities.get(c.objectId);
-  if (facility) {
-    return facility.status === 'constructing' || facility.status === 'upgrading';
-  }
-  const building = state.buildings.get(c.objectId);
-  if (building) {
-    return building.status === 'constructing' || building.status === 'upgrading';
-  }
-  return false;
+  const target =
+    getRoadSegment(state, c.objectId) ??
+    state.facilities.get(c.objectId) ??
+    state.buildings.get(c.objectId);
+  return target?.status === 'constructing' || target?.status === 'upgrading';
 }
 
 function activateCompletedRoadTarget(state: CitySimState, c: SyncConstruction): boolean {
@@ -214,7 +207,7 @@ function activateCompletedRoadTarget(state: CitySimState, c: SyncConstruction): 
   return setRoadSegmentStatus(state, c.objectId, 'active');
 }
 
-function activateCompletedNonRoadTarget(
+function activateCompletedFacilityOrBuilding(
   state: CitySimState,
   c: SyncConstruction,
   finishAt: number,
@@ -271,9 +264,12 @@ function activateCompletedTarget(
     return false;
   }
   completedConstructionIds.add(c.id);
-  if (isClearForestConstruction(c)) return true;
-  if (activateCompletedRoadTarget(state, c)) return true;
-  return activateCompletedNonRoadTarget(state, c, finishAt, simNowMs);
+  return (
+    isClearForestConstruction(c) ||
+    completeRailSegment(state, c.objectId) ||
+    activateCompletedRoadTarget(state, c) ||
+    activateCompletedFacilityOrBuilding(state, c, finishAt, simNowMs)
+  );
 }
 
 function removeDemolishedTarget(state: CitySimState, objectId: number): boolean {

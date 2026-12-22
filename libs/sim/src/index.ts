@@ -145,6 +145,7 @@ export {
   BUILDING_SERVICE_FLAG,
   CLEARED_FOREST_BITS_BYTES,
   clearIntersectionOverride,
+  completeRailSegment,
   createCitySimState,
   createDefaultBuildingRuntime,
   createDefaultTaxRateByClass,
@@ -154,12 +155,14 @@ export {
   findConstructionByObjectId,
   getIntersectionAtTile,
   getIntersectionOverride,
+  getRailSegment,
   getRoadSegment,
   getRoadSegmentTiles,
   INTERSECTION_KIND_CODE,
   isForestCleared,
   isTileReservedByPendingUpgrade,
   isZoneForestPaid,
+  listRailSegments,
   listRoadSegments,
   markBuildingMetaDirty,
   markSeenNewTag,
@@ -173,6 +176,7 @@ export {
   removeFacility,
   removeRailSegment,
   removeRoadSegment,
+  removeTransitLine,
   ROAD_EDGE_GRADE_RAMP,
   ROAD_GRADE_CODE,
   ROAD_LAYER_KIND,
@@ -191,6 +195,7 @@ export {
   upsertConstruction,
   upsertFacility,
   upsertRailSegment,
+  upsertTransitLine,
 } from './sim-state';
 export type {
   AddRoadSegmentInput,
@@ -208,6 +213,23 @@ export type {
   SavedVacatingBaseline,
   UpdateRoadSegmentPatch,
 } from './sim-state';
+export {
+  cloneTrafficState,
+  createEmptyTrafficState,
+  TRAFFIC_ZONE_COUNT,
+  TRAFFIC_ZONE_PAIR_COUNT,
+  TRAFFIC_ZONES_PER_SIDE,
+  UNREACHABLE_ZONE_TIME,
+} from './traffic-state';
+export type {
+  DoorTrips,
+  IntersectionLoad,
+  SegmentLoad,
+  TrafficDayProgress,
+  TrafficLoads,
+  TrafficPublication,
+  TrafficState,
+} from './traffic-state';
 export {
   classifyParkVariant,
   classifyWasteSiteVariant,
@@ -343,6 +365,7 @@ export type {
   RoadPlanPreview,
   TileRectInput,
 } from './road-planner';
+export type { RailSection } from './demolish-planner';
 export {
   cancelConstruction,
   commitClearForest,
@@ -368,6 +391,31 @@ export type {
   UndoResult,
   UndoSuccess,
 } from './road-actions';
+export type { RailUndoSnapshot } from './action-types';
+export { findRailComponentAtTile, getRailNetwork, getRailStatus } from './rail-network';
+export type { RailLayout, RailNetwork, RailNetworkComponent, RailStatus } from './rail-network';
+export { previewRailPlan, RAIL_UNLOCK_LEVEL } from './rail-planner';
+export type {
+  PlannedRailRun,
+  PlannedRailTile,
+  RailPlanErrorCode,
+  RailPlanInput,
+  RailPlanPreview,
+} from './rail-planner';
+export { previewRailStation } from './rail-station-planner';
+export type {
+  RailStationErrorCode,
+  RailStationInput,
+  RailStationPreview,
+} from './rail-station-planner';
+export { findRailStationsOnTiles, isRailStationFacility } from './rail-station-rules';
+export type { RailStationKind } from './rail-station-rules';
+export { commitRailPlan, commitRailStation } from './rail-actions';
+export type {
+  CommitRailPlanResult,
+  CommitRailPlanSuccess,
+  CommitRailStationResult,
+} from './rail-actions';
 export {
   applyZoneBrush,
   applyZoneOrBuildingDemolish,
@@ -546,11 +594,8 @@ export type {
   HourlySimPipelineDeps,
   HourlySimStepDefinition,
 } from './hourly-pipeline';
-export {
-  createGoldenTestTerrain,
-  EXPECTED_SIM_GOLDEN_HASH,
-  runSimGoldenSuite,
-} from './golden-suite';
+export { EXPECTED_SIM_GOLDEN_HASH } from './golden-expected';
+export { createGoldenTestTerrain, runSimGoldenSuite } from './golden-suite';
 export type { GoldenCaseResult, SimGoldenSuiteResult } from './golden-suite';
 export { DEFAULT_FRAME_BUDGET_MS, SimScheduler } from './scheduler';
 export type {

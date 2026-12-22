@@ -106,6 +106,8 @@ const ROAD_ERROR_LABELS: Record<RoadPlanErrorCode, string> = {
   INTERSECTION_NOT_FLAT: '路口须位于平地',
   RAMP_TERRAIN_INVALID: '匝道地形受阻',
   INTERCHANGE_TERRAIN_INVALID: '立交须位于平整地面',
+  RAIL_CROSSING_INVALID: '须在平地上直着穿过铁轨',
+  ROAD_ON_RAIL_STATION: '此处有火车站阻挡',
   ROAD_BUSY: '该路段正在施工或拆除中',
   NO_CHANGES: '该处已是同等级道路',
 };

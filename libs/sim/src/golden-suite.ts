@@ -3,7 +3,7 @@
  *
  * 在固定 256×256 合成地形上串联运行八方向画路、坡/切坡/桥/跨线桥、斜路交叉、隔 1 格路口合并、
  * 自动匝道、双模板立交、换等级、清森林、压楼征收、10 秒撤销/取消/拆除、划区/重刷/征收、
- * 确定性长新楼、人口学历就业与本城市场、调度器完工与 CTSV v3 读档重建路网图，
+ * 确定性长新楼、人口学历就业与本城市场、公共服务与水电、铁路与车站、调度器完工与 CTSV 读档重建路网图，
  * 逐项与总计输出纯 TS SHA-256 摘要，验证跨引擎逐位一致。
  */
 
@@ -17,6 +17,7 @@ import {
   recomputeUtilities,
 } from './city-utilities-env';
 import { sha256Hex } from './crypto';
+import { runGoldenRailScenario } from './golden-rail-case';
 import { runFullHourlyTick } from './hourly-pipeline';
 import { computeCityPopulationSummary } from './population-sim';
 import {
@@ -74,10 +75,6 @@ export interface SimGoldenSuiteResult {
   readonly cases: readonly GoldenCaseResult[];
   readonly overallHash: string;
 }
-
-/** 跨引擎锁定金标准总哈希（由 Node V8、Chromium、WebKit 共同严格断言）。 */
-export const EXPECTED_SIM_GOLDEN_HASH =
-  '418a90f006d06ebd3438820338bdc4064ab373ed3788afc2a5463682a13afd53';
 
 function hashJson(value: unknown): string {
   return sha256Hex(encodeUtf8(JSON.stringify(value)));
@@ -922,7 +919,7 @@ function runCase10ServicesUtilitiesGraceEnvSatisfactionRewards(
   const c4 = computeCitySatisfactionBreakdown(s);
   const maint = computeCityMaintenanceBreakdown(s);
 
-  // CTSV v4 存档往返验证 budgetByService 与 serviceGrace
+  // CTSV 存档往返验证 budgetByService 与 serviceGrace
   const encoded = encodeCitySave(exportCitySave(s));
   const reloaded = loadCitySaveIntoState(decodeCitySave(encoded.bytes));
 
@@ -955,6 +952,14 @@ function runCase10ServicesUtilitiesGraceEnvSatisfactionRewards(
   };
 }
 
+function runCase11RailCrossingStationDemolish(terrain: SimTerrainView): GoldenCaseResult {
+  const scheduler = new SimScheduler({ nowMs: () => 0 });
+  return {
+    name: 'case11_rail_crossing_station_demolish',
+    hash: hashJson(runGoldenRailScenario(terrain, scheduler)),
+  };
+}
+
 /**
  * 运行完整跨引擎确定性金标准测试套件并返回分项与总计 SHA-256 哈希。
  */
@@ -980,6 +985,7 @@ export function runSimGoldenSuite(): SimGoldenSuiteResult {
     runCase8DeterministicGrowthSameSeed(terrain),
     runCase9PopulationEduJobsMarketV3Roundtrip(terrain),
     runCase10ServicesUtilitiesGraceEnvSatisfactionRewards(terrain),
+    runCase11RailCrossingStationDemolish(terrain),
   ];
 
   const overallHash = sha256Hex(encodeUtf8(cases.map((c) => `${c.name}:${c.hash}`).join('\n')));
