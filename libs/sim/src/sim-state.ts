@@ -14,6 +14,7 @@ import type {
   SyncFacilityObject,
   SyncRailSegment,
   SyncRoadSegment,
+  SyncTransitLine,
   ZonePatch,
 } from '@city-link/protocol';
 import {
@@ -43,6 +44,8 @@ import type {
 } from './codec-sections';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
+import { createEmptyTrafficState } from './traffic-state';
+import type { TrafficState } from './traffic-state';
 
 export {
   createDefaultBudgetByService,
@@ -259,7 +262,7 @@ export interface CreateCitySimStateOptions {
   readonly nextObjectId?: number;
 }
 
-/** 运行时记录建路工程实际新清除的森林格与纯路造价下限（用于 D8 取消对称恢复位图，不持久化）。 */
+/** 运行时记录建路、铺轨工程实际新清除的森林格与不含清林费的造价下限（用于 D8 取消对称恢复位图，不持久化）。 */
 export interface RoadConstructionForestMeta {
   readonly clearedTiles: readonly number[];
   readonly roadOnlyCostFloor: number;
@@ -333,7 +336,16 @@ export interface CitySimState {
   readonly roads: RoadSegmentColumns;
   readonly intersections: IntersectionColumns;
   readonly intersectionOverrides: Map<number, IntersectionKind>;
+  /** 已完工的铁路段（含拆除撤销期内的）；维护费、噪音和铁路通道只看这里。 */
   readonly rails: Map<number, SyncRailSegment>;
+  /** 在建的铁路段，完工后移进 `rails`；存档里两者合在一起，读档时按工程记录分开。 */
+  readonly pendingRails: Map<number, SyncRailSegment>;
+  /** 公交线和地铁线；正在改线的线路存新走向。 */
+  readonly transitLines: Map<number, SyncTransitLine>;
+  /** 改线期间的原线路（按线路编号），完工前按它运营，取消和撤销时按它还原。 */
+  readonly transitLineOriginals: Map<number, SyncTransitLine>;
+  /** 交通分配已发布的结果和当天的计算进度。 */
+  traffic: TrafficState;
   readonly buildings: Map<number, SyncBuilding>;
   readonly buildingRuntime: Map<number, BuildingRuntimeState>;
   jobAssignments: JobAssignmentRow[];
@@ -343,7 +355,7 @@ export interface CitySimState {
   readonly pendingFacilityUpgrades: Map<number, PendingFacilityUpgrade>;
   /** 独立清森林工程关联的格索引集合（运行时用于撤销/取消恢复位图，不持久化）。 */
   readonly clearForestConstructionTiles: Map<number, readonly number[]>;
-  /** 建路工程关联的新清森林格与纯路造价下限（运行时用于 D8 取消对称恢复位图，不持久化）。 */
+  /** 建路、铺轨工程关联的新清森林格与不含清林费的造价下限（运行时用于 D8 取消对称恢复位图，不持久化）。 */
   readonly roadConstructionForestMeta: Map<number, RoadConstructionForestMeta>;
   /** 设施建造/升级工程关联的新清森林格与纯设施造价下限（运行时用于 D8 取消对称恢复位图，不持久化）。 */
   readonly facilityConstructionForestMeta: Map<number, FacilityConstructionForestMeta>;
@@ -367,6 +379,7 @@ export interface CitySimState {
   readonly buildingServiceFlags: Map<number, number>;
   readonly groundRoadGrid: Uint32Array;
   readonly elevatedRoadGrid: Uint32Array;
+  /** 每格上的铁路段编号（含在建）；几段共用一格时记编号最大的。 */
   readonly railGrid: Uint32Array;
   readonly intersectionGrid: Uint32Array;
   readonly buildingGrid: Uint32Array;
@@ -388,6 +401,12 @@ export interface CitySimState {
   buildingMetaVersion: number;
   facilitiesVersion: number;
   jobAssignmentsVersion: number;
+  /** 铁路段增删改或完工时加一，铁路网分片缓存据此判断是否过期。 */
+  railsVersion: number;
+  /** 线路增删改时加一。 */
+  transitLinesVersion: number;
+  /** 交通结果发布时加一，道路负荷画面、通勤和尾气据此判断是否刷新。 */
+  trafficVersion: number;
 }
 
 /** 构造空的列式路网图实例。 */
@@ -541,6 +560,30 @@ function createDerivedGrids() {
   };
 }
 
+function createObjectCollections() {
+  return {
+    roads: createRoadSegmentColumns(),
+    intersections: createIntersectionColumns(),
+    intersectionOverrides: new Map<number, IntersectionKind>(),
+    rails: new Map<number, SyncRailSegment>(),
+    pendingRails: new Map<number, SyncRailSegment>(),
+    transitLines: new Map<number, SyncTransitLine>(),
+    transitLineOriginals: new Map<number, SyncTransitLine>(),
+    traffic: createEmptyTrafficState(),
+    buildings: new Map<number, SyncBuilding>(),
+    buildingRuntime: new Map<number, BuildingRuntimeState>(),
+    jobAssignments: [],
+    facilities: new Map<number, SyncFacilityObject>(),
+    constructions: new Map<number, SyncConstruction>(),
+    pendingFacilityUpgrades: new Map<number, PendingFacilityUpgrade>(),
+    clearForestConstructionTiles: new Map<number, readonly number[]>(),
+    roadConstructionForestMeta: new Map<number, RoadConstructionForestMeta>(),
+    facilityConstructionForestMeta: new Map<number, FacilityConstructionForestMeta>(),
+    pendingZoneDemolitions: new Map<number, PendingZoneDemolition>(),
+    zonePatches: [],
+  };
+}
+
 /** 创建全新的定长列式城市模拟状态。 */
 export function createCitySimState(options: CreateCitySimStateOptions = {}): CitySimState {
   const header = resolveInitialHeader(options);
@@ -560,22 +603,7 @@ export function createCitySimState(options: CreateCitySimStateOptions = {}): Cit
     localMarketSnapshot: createEmptyLocalMarketSnapshot(),
     clearedForestTiles: 0,
 
-    roads: createRoadSegmentColumns(),
-    intersections: createIntersectionColumns(),
-    intersectionOverrides: new Map<number, IntersectionKind>(),
-    rails: new Map<number, SyncRailSegment>(),
-    buildings: new Map<number, SyncBuilding>(),
-    buildingRuntime: new Map<number, BuildingRuntimeState>(),
-    jobAssignments: [],
-    facilities: new Map<number, SyncFacilityObject>(),
-    constructions: new Map<number, SyncConstruction>(),
-    pendingFacilityUpgrades: new Map<number, PendingFacilityUpgrade>(),
-    clearForestConstructionTiles: new Map<number, readonly number[]>(),
-    roadConstructionForestMeta: new Map<number, RoadConstructionForestMeta>(),
-    facilityConstructionForestMeta: new Map<number, FacilityConstructionForestMeta>(),
-    pendingZoneDemolitions: new Map<number, PendingZoneDemolition>(),
-    zonePatches: [],
-
+    ...createObjectCollections(),
     ...createDerivedGrids(),
 
     roadGraph: createEmptyRoadGraph(),
@@ -591,6 +619,9 @@ export function createCitySimState(options: CreateCitySimStateOptions = {}): Cit
     buildingMetaVersion: 0,
     facilitiesVersion: 0,
     jobAssignmentsVersion: 0,
+    railsVersion: 0,
+    transitLinesVersion: 0,
+    trafficVersion: 0,
   };
 }
 
@@ -873,34 +904,82 @@ function fillFootprintGrid(
   }
 }
 
-/** 写入或更新铁路段对象，并同步刷新铁路派生格层。 */
-export function upsertRailSegment(state: CitySimState, rail: SyncRailSegment): void {
-  const prev = state.rails.get(rail.id);
-  if (prev) {
-    for (const tile of prev.tiles) {
-      if (state.railGrid[tile] === rail.id) state.railGrid[tile] = 0;
-    }
-  }
-  state.rails.set(rail.id, { ...rail, tiles: [...rail.tiles] });
-  advanceObjectIdPast(state, rail.id);
-  for (const tile of rail.tiles) {
-    validateTileIndex(tile);
-    state.railGrid[tile] = rail.id;
-  }
+function markRailDerivedDirty(state: CitySimState): void {
+  state.railsVersion += 1;
   state.zoneCandidatesDirty = true;
   state.envDynamicDirty = true;
 }
 
-/** 移除铁路段并清理其派生格层占位。 */
+function stampRailTiles(state: CitySimState, rail: SyncRailSegment): void {
+  for (const tile of rail.tiles) {
+    if ((state.railGrid[tile] ?? 0) < rail.id) state.railGrid[tile] = rail.id;
+  }
+}
+
+/** 按编号查找铁路段（含在建）。 */
+export function getRailSegment(state: CitySimState, id: number): SyncRailSegment | undefined {
+  return state.rails.get(id) ?? state.pendingRails.get(id);
+}
+
+/** 按对象编号升序列出全部铁路段（含在建）。 */
+export function listRailSegments(state: CitySimState): SyncRailSegment[] {
+  return [...state.rails.values(), ...state.pendingRails.values()].sort((a, b) => a.id - b.id);
+}
+
+/** 移除铁路段并清理其派生格层占位；与其他段共用的格子改记其余段里编号最大的。 */
 export function removeRailSegment(state: CitySimState, id: number): boolean {
-  const prev = state.rails.get(id);
+  const prev = getRailSegment(state, id);
   if (!prev) return false;
+  state.rails.delete(id);
+  state.pendingRails.delete(id);
   for (const tile of prev.tiles) {
     if (state.railGrid[tile] === id) state.railGrid[tile] = 0;
   }
-  state.rails.delete(id);
-  state.zoneCandidatesDirty = true;
-  state.envDynamicDirty = true;
+  for (const rail of state.rails.values()) stampRailTiles(state, rail);
+  for (const rail of state.pendingRails.values()) stampRailTiles(state, rail);
+  markRailDerivedDirty(state);
+  return true;
+}
+
+/** 写入或更新铁路段对象，并同步刷新铁路派生格层；`underConstruction` 为真时记为在建。 */
+export function upsertRailSegment(
+  state: CitySimState,
+  rail: SyncRailSegment,
+  underConstruction = false,
+): void {
+  for (const tile of rail.tiles) {
+    validateTileIndex(tile);
+  }
+  removeRailSegment(state, rail.id);
+  const stored: SyncRailSegment = { ...rail, tiles: [...rail.tiles] };
+  (underConstruction ? state.pendingRails : state.rails).set(rail.id, stored);
+  advanceObjectIdPast(state, rail.id);
+  stampRailTiles(state, stored);
+  markRailDerivedDirty(state);
+}
+
+/** 在建铁路段完工并投入使用；编号不是在建铁路段时返回 false。 */
+export function completeRailSegment(state: CitySimState, id: number): boolean {
+  const rail = state.pendingRails.get(id);
+  if (!rail) return false;
+  state.pendingRails.delete(id);
+  state.rails.set(id, rail);
+  markRailDerivedDirty(state);
+  return true;
+}
+
+/** 写入或更新一条公交线或地铁线。 */
+export function upsertTransitLine(state: CitySimState, line: SyncTransitLine): void {
+  state.transitLines.set(line.id, { ...line, stops: [...line.stops], path: [...line.path] });
+  advanceObjectIdPast(state, line.id);
+  state.transitLinesVersion += 1;
+}
+
+/** 移除一条线，连同改线期间留着的原线路。 */
+export function removeTransitLine(state: CitySimState, id: number): boolean {
+  if (!state.transitLines.delete(id)) return false;
+  state.transitLineOriginals.delete(id);
+  state.transitLinesVersion += 1;
   return true;
 }
 

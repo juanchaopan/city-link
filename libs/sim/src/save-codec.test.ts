@@ -23,8 +23,6 @@ import {
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import { crc32 } from './crypto';
 import { rebuildRoadGridAndGraph } from './road-graph';
-import { SimScheduler } from './scheduler';
-import { applyVacatingProgress } from './sim-helpers';
 import {
   computeSaveHash,
   createInitialCitySave,
@@ -38,6 +36,8 @@ import {
   snapshotCitySimState,
 } from './save-codec';
 import type { CitySaveData } from './save-codec';
+import { SimScheduler } from './scheduler';
+import { applyVacatingProgress } from './sim-helpers';
 import {
   addRoadSegment,
   createCitySimState,
@@ -49,9 +49,57 @@ import {
   upsertConstruction,
   upsertFacility,
   upsertRailSegment,
+  upsertTransitLine,
 } from './sim-state';
 import { TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
+import { createEmptyTrafficState } from './traffic-state';
 import { applyZoneBrush, applyZoneOrBuildingDemolish } from './zone-actions';
+
+const LAST_SECTION_BY_VERSION = { 1: 7, 2: 9, 3: 11, 4: 12 } as const;
+
+/** 用一份当前版本存档的头和指定的段重新打包，长度和 CRC 都按新负载算好。 */
+function repackSave(
+  bytes: Uint8Array,
+  version: number,
+  pickSections: (sections: Map<number, Uint8Array>) => Iterable<readonly [number, Uint8Array]>,
+): Uint8Array {
+  const source = gunzipSync(bytes);
+  const writer = new ByteWriter(512);
+  for (const [id, section] of pickSections(readSections(source.subarray(SAVE_HEADER_BYTES)))) {
+    writeSection(writer, id, section);
+  }
+  const payload = writer.toUint8Array();
+  const raw = new Uint8Array(SAVE_HEADER_BYTES + payload.byteLength);
+  raw.set(source.subarray(0, SAVE_HEADER_BYTES), 0);
+  const view = new DataView(raw.buffer);
+  view.setUint16(4, version, true);
+  view.setUint32(32, payload.byteLength, true);
+  view.setUint32(36, crc32(payload), true);
+  raw.set(payload, SAVE_HEADER_BYTES);
+  return gzipSync(raw, { mtime: 0 });
+}
+
+/** 把当前版本的存档裁成某个旧版本：只留那一版已有的段，v1、v2 的本地状态段换成没有尾部扩展的旧格式。 */
+function downgradeSave(
+  bytes: Uint8Array,
+  version: keyof typeof LAST_SECTION_BY_VERSION,
+  legacyLocalState?: Uint8Array,
+): Uint8Array {
+  return repackSave(bytes, version, (sections) =>
+    Array.from({ length: LAST_SECTION_BY_VERSION[version] }, (_, i) => {
+      const id = i + 1;
+      const section = id === 7 && legacyLocalState ? legacyLocalState : sections.get(id);
+      if (!section) throw new Error(`missing section ${String(id)}`);
+      return [id, section] as const;
+    }),
+  );
+}
+
+function withTrailingByte(bytes: Uint8Array): Uint8Array {
+  const out = new Uint8Array(bytes.byteLength + 1);
+  out.set(bytes);
+  return out;
+}
 
 function makeSampleSave(): CitySaveData {
   const save = createInitialCitySave({
@@ -175,7 +223,7 @@ function makeSampleSave(): CitySaveData {
   return save;
 }
 
-describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
+describe('save-codec（CTSV 当前版本与旧版本兼容）', () => {
   it('完整存档编解码往返无损、saveHash 确定且头部为 48 字节', () => {
     const sample = makeSampleSave();
     const first = encodeCitySave(sample);
@@ -266,13 +314,10 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     expect(() => encodeCitySave(badFacilitySave)).toThrow(/footprint exceeds bounds/i);
   });
 
-  it('兼容解码 CTSV v1 与 v2 存档（含旧 localState 无尾扩展、缺省 8/9/10/11 段）并自动升级编码为 v3', () => {
+  it('兼容解码 CTSV v1 与 v2 存档（旧 localState 无尾扩展、没有后来的段），重新编码后是当前版本', () => {
     const sample = makeSampleSave();
-    const { bytes: v3Bytes } = encodeCitySave(sample);
-    const v3Raw = gunzipSync(v3Bytes);
-    const v3Sections = readSections(v3Raw.subarray(SAVE_HEADER_BYTES));
+    const { bytes } = encodeCitySave(sample);
 
-    // 构造不含 v3 尾部扩展字节的旧 localState（v1/v2 格式）
     const legacyLocalWriter = new ByteWriter(128);
     legacyLocalWriter.writeSafeInt64(sample.localState.localNetSinceAck);
     legacyLocalWriter.writeU16(sample.localState.tutorialStep);
@@ -287,26 +332,8 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     for (const tag of sample.localState.seenNewTags) legacyLocalWriter.writeString(tag);
     const legacyLocalBytes = legacyLocalWriter.toUint8Array();
 
-    const buildLegacySaveBytes = (version: 1 | 2, maxSectionId: number): Uint8Array => {
-      const pw = new ByteWriter(512);
-      for (let id = 1; id <= maxSectionId; id++) {
-        const sec = id === 7 ? legacyLocalBytes : v3Sections.get(id);
-        if (!sec) throw new Error(`missing section ${String(id)}`);
-        writeSection(pw, id, sec);
-      }
-      const payload = pw.toUint8Array();
-      const raw = new Uint8Array(SAVE_HEADER_BYTES + payload.byteLength);
-      raw.set(v3Raw.subarray(0, SAVE_HEADER_BYTES), 0);
-      const view = new DataView(raw.buffer);
-      view.setUint16(4, version, true);
-      view.setUint32(32, payload.byteLength, true);
-      view.setUint32(36, crc32(payload), true);
-      raw.set(payload, SAVE_HEADER_BYTES);
-      return gzipSync(raw, { mtime: 0 });
-    };
-
     // 1) CTSV v1（仅段 1..7）
-    const decodedV1 = decodeCitySave(buildLegacySaveBytes(1, 7));
+    const decodedV1 = decodeCitySave(downgradeSave(bytes, 1, legacyLocalBytes));
     expect(decodedV1.header.schemaVersion).toBe(1);
     expect(decodedV1.roads).toEqual(sample.roads);
     expect(decodedV1.intersections).toEqual([]);
@@ -324,7 +351,7 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     expect(decodedV1.localState.demandBars).toEqual([0, 0, 0, 0]);
 
     // 2) CTSV v2（段 1..9，无段 10/11 与 localState 尾扩展）
-    const decodedV2 = decodeCitySave(buildLegacySaveBytes(2, 9));
+    const decodedV2 = decodeCitySave(downgradeSave(bytes, 2, legacyLocalBytes));
     expect(decodedV2.header.schemaVersion).toBe(2);
     expect(decodedV2.intersections).toEqual(sample.intersections);
     expect(decodedV2.clearedForestRuns).toEqual(sample.clearedForestRuns);
@@ -338,7 +365,7 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     expect(decodeZoneType(restoredFromV2.zoneGrid[256] ?? 0)).toBe('commercial');
     expect(decodeDensityTier(restoredFromV2.densityGrid[256] ?? 0)).toBe('high');
 
-    // 3) 构造未传新可选字段的旧对象直接编码，自动写出 v3
+    // 3) 没带可选字段的旧对象直接编码，写出当前版本
     const legacyShape: CitySaveData = {
       header: { ...decodedV1.header },
       zonePatches: decodedV1.zonePatches,
@@ -356,6 +383,8 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     expect(decodedReEncoded.clearedForestRuns).toEqual([]);
     expect(decodedReEncoded.buildingRuntime).toEqual([]);
     expect(decodedReEncoded.jobAssignments).toEqual([]);
+    expect(decodedReEncoded.transitLines).toEqual([]);
+    expect(decodedReEncoded.traffic).toEqual(createEmptyTrafficState());
   });
 
   it('exportCitySave + loadCitySaveIntoState 往返后路网图节点/边/连通分量与全部派生网格逐字节一致', () => {
@@ -533,21 +562,17 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     const goodRoads = encodeRoadsSection([
       { id: 1, grade: 'two_lane', elevated: false, length: 2, tiles: [1, 2] },
     ]);
-    const trailingRoads = new Uint8Array(goodRoads.byteLength + 1);
-    trailingRoads.set(goodRoads);
-    expect(() => decodeRoadsSection(trailingRoads)).toThrow(/Trailing bytes/);
+    expect(() => decodeRoadsSection(withTrailingByte(goodRoads))).toThrow(/Trailing bytes/);
 
     const goodInter = encodeIntersectionsSection([{ tileIndex: 10, kind: 'signal' }]);
-    const trailingInter = new Uint8Array(goodInter.byteLength + 1);
-    trailingInter.set(goodInter);
-    expect(() => decodeIntersectionsSection(trailingInter)).toThrow(/Trailing bytes/);
+    expect(() => decodeIntersectionsSection(withTrailingByte(goodInter))).toThrow(/Trailing bytes/);
 
     const goodForest = encodeClearedForestSection([{ start: 5, count: 2 }]);
-    const trailingForest = new Uint8Array(goodForest.byteLength + 1);
-    trailingForest.set(goodForest);
-    expect(() => decodeClearedForestSection(trailingForest)).toThrow(/Trailing bytes/);
+    expect(() => decodeClearedForestSection(withTrailingByte(goodForest))).toThrow(
+      /Trailing bytes/,
+    );
 
-    // 2) CTSV v2 读档时 clearedForestRuns 为空则 clearedForestTiles 必为 0，绝不回退信任 localState.clearedForestTiles
+    // 2) CTSV v2 起读档时 clearedForestRuns 为空则 clearedForestTiles 必为 0，绝不回退信任 localState.clearedForestTiles
     const v2Save = createInitialCitySave();
     v2Save.localState.clearedForestTiles = 999;
     v2Save.clearedForestRuns = [];
@@ -563,7 +588,7 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     expect(loadedV1.clearedForestTiles).toBe(42);
   });
 
-  it('CTSV v3 段 10（建筑运行态）与段 11（就业分配）往返无损、校验非法值并通过 snapshot/restore 完整保留', () => {
+  it('段 10（建筑运行态）与段 11（就业分配）往返无损、校验非法值并通过 snapshot/restore 完整保留', () => {
     const rtBytes = encodeBuildingRuntimeSection([
       {
         buildingId: 10,
@@ -581,10 +606,7 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     ]);
     expect(rtBytes.byteLength).toBe(4 + 30);
     expect(decodeBuildingRuntimeSection(rtBytes)[0]?.envAvg).toBe(-45);
-
-    const trailingRt = new Uint8Array(rtBytes.byteLength + 1);
-    trailingRt.set(rtBytes);
-    expect(() => decodeBuildingRuntimeSection(trailingRt)).toThrow(/Trailing bytes/);
+    expect(() => decodeBuildingRuntimeSection(withTrailingByte(rtBytes))).toThrow(/Trailing bytes/);
 
     const jobBytes = encodeJobAssignmentsSection([
       {
@@ -598,10 +620,7 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     ]);
     expect(jobBytes.byteLength).toBe(4 + 16);
     expect(decodeJobAssignmentsSection(jobBytes)[0]?.commuteMinutes).toBe(35);
-
-    const trailingJobs = new Uint8Array(jobBytes.byteLength + 1);
-    trailingJobs.set(jobBytes);
-    expect(() => decodeJobAssignmentsSection(trailingJobs)).toThrow(/Trailing bytes/);
+    expect(() => decodeJobAssignmentsSection(withTrailingByte(jobBytes))).toThrow(/Trailing bytes/);
 
     // snapshotCitySimState + restoreCitySimState 往返保留运行态、就业分配、税率、需求条与派生分区网格
     const state = createCitySimState({ simTime: 7_200, money: 900_000 });
@@ -693,7 +712,7 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     expect(decodeDensityTier(restored.densityGrid[103] ?? 0)).toBe('medium');
   });
 
-  it('CTSV v3 持久化 pendingZoneDemolitions 与 vacatingBaselines，读档恢复 paidZoneForestBits 不重复扣林费', () => {
+  it('持久化 pendingZoneDemolitions 与 vacatingBaselines，读档恢复 paidZoneForestBits 不重复扣林费', () => {
     const terrain = {
       size: SIM_MAP_SIZE,
       heights: new Uint8Array((SIM_MAP_SIZE + 1) * (SIM_MAP_SIZE + 1)).fill(1),
@@ -791,8 +810,7 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     expect(decodeZoneType(reloaded.zoneGrid[t(13, 11)] ?? 0)).toBe('none');
   });
 
-  it('CTSV v3 编码与解码严格强制 pendingZoneDemolitions 跨条目累计格数与建筑数上限（防 OOM）', () => {
-    const baseSave = createInitialCitySave({ saveSeq: 1 });
+  it('编码与解码严格强制 pendingZoneDemolitions 跨条目累计格数与建筑数上限（防 OOM）', () => {
     // 1. 两条各 40_000 格（单条合法 < 65_536，累计 80_000 > 65_536）-> 编码直接拒绝
     const tiles40k = Array.from({ length: 40_000 }, (_, i) => i);
     const overTilesSave = createInitialCitySave({ saveSeq: 1 });
@@ -816,31 +834,17 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     );
 
     // 3. 伪造二进制流绕过编码器直接喂给解码器：累计格数超 65_536 与累计建筑数超 16_384 均立即抛错
-    const baseEncoded = encodeCitySave(baseSave);
-    const raw = gunzipSync(baseEncoded.bytes);
-    const sections = readSections(raw.subarray(SAVE_HEADER_BYTES));
-    const baseLocal = sections.get(7);
-    expect(baseLocal).toBeDefined();
-    if (!baseLocal) return;
-
-    const rebuildWithLocalTail = (extTail: Uint8Array): Uint8Array => {
-      const mergedLocal = new Uint8Array(baseLocal.byteLength + extTail.byteLength);
-      mergedLocal.set(baseLocal, 0);
-      mergedLocal.set(extTail, baseLocal.byteLength);
-
-      const payloadWriter = new ByteWriter(mergedLocal.byteLength + 128);
-      for (const [id, bytes] of sections.entries()) {
-        writeSection(payloadWriter, id, id === 7 ? mergedLocal : bytes);
-      }
-      const payload = payloadWriter.toUint8Array();
-      const nextRaw = new Uint8Array(SAVE_HEADER_BYTES + payload.byteLength);
-      nextRaw.set(raw.subarray(0, SAVE_HEADER_BYTES), 0);
-      const view = new DataView(nextRaw.buffer);
-      view.setUint32(32, payload.byteLength >>> 0, true);
-      view.setUint32(36, crc32(payload) >>> 0, true);
-      nextRaw.set(payload, SAVE_HEADER_BYTES);
-      return gzipSync(nextRaw, { mtime: 0 });
-    };
+    const baseEncoded = encodeCitySave(createInitialCitySave({ saveSeq: 1 }));
+    const rebuildWithLocalTail = (extTail: Uint8Array): Uint8Array =>
+      repackSave(baseEncoded.bytes, SAVE_SCHEMA_VERSION, (sections) =>
+        Array.from(sections, ([id, section]) => {
+          if (id !== 7) return [id, section] as const;
+          const merged = new Uint8Array(section.byteLength + extTail.byteLength);
+          merged.set(section, 0);
+          merged.set(extTail, section.byteLength);
+          return [id, merged] as const;
+        }),
+      );
 
     // 伪造 2 条 pendingZoneDemolitions，每条 40_000 格
     const badTilesTail = new ByteWriter(160_064);
@@ -873,8 +877,7 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     );
   });
 
-  it('CTSV v4 段 12 往返保留预算、八项在线等待期与换厂元数据，且兼容读取缺失段 12 的 v3 存档', () => {
-    expect(SAVE_SCHEMA_VERSION).toBe(4);
+  it('段 12 往返保留预算、八项在线等待期与换厂元数据，且兼容读取缺失段 12 的 v3 存档', () => {
     const state = createCitySimState({ level: 4, simTime: 3_600, money: 900_000 });
     state.budgetByService.police = 'high';
     state.budgetByService.fire = 'low';
@@ -927,7 +930,7 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     });
 
     const exported = exportCitySave(state);
-    expect(exported.header.schemaVersion).toBe(4);
+    expect(exported.header.schemaVersion).toBe(SAVE_SCHEMA_VERSION);
     const encoded = encodeCitySave(exported);
     const decoded = decodeCitySave(encoded.bytes);
     expect(decoded.budgetByService).toEqual({
@@ -954,25 +957,8 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     expect(restored.envExhaustGrid.length).toBe(65_536);
     expect(restored.serviceCoverageDirty).toBe(true);
 
-    // 构造不含段 12 的 CTSV v3 存档并验证按城市等级恢复默认服务状态
-    const v4Raw = gunzipSync(encoded.bytes);
-    const v4Sections = readSections(v4Raw.subarray(SAVE_HEADER_BYTES));
-    const pw = new ByteWriter(512);
-    for (let secId = 1; secId <= 11; secId++) {
-      const sec = v4Sections.get(secId);
-      if (!sec) throw new Error(`missing section ${String(secId)}`);
-      writeSection(pw, secId, sec);
-    }
-    const v3Payload = pw.toUint8Array();
-    const v3Raw = new Uint8Array(SAVE_HEADER_BYTES + v3Payload.byteLength);
-    v3Raw.set(v4Raw.subarray(0, SAVE_HEADER_BYTES), 0);
-    const v3View = new DataView(v3Raw.buffer);
-    v3View.setUint16(4, 3, true);
-    v3View.setUint32(32, v3Payload.byteLength, true);
-    v3View.setUint32(36, crc32(v3Payload), true);
-    v3Raw.set(v3Payload, SAVE_HEADER_BYTES);
-
-    const decodedV3 = decodeCitySave(gzipSync(v3Raw, { mtime: 0 }));
+    // 不含段 12 的 CTSV v3 存档按城市等级恢复默认服务状态
+    const decodedV3 = decodeCitySave(downgradeSave(encoded.bytes, 3));
     expect(decodedV3.header.schemaVersion).toBe(3);
     expect(decodedV3.budgetByService).toEqual(createDefaultBudgetByService());
     expect(decodedV3.serviceGrace).toBeUndefined();
@@ -1024,9 +1010,7 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
     expect(decodeServiceStateSection(validSec).pendingFacilityUpgrades).toEqual([]);
 
     // 尾随垃圾字节抛错
-    const trailing = new Uint8Array(validSec.byteLength + 1);
-    trailing.set(validSec, 0);
-    expect(() => decodeServiceStateSection(trailing)).toThrow(/Trailing bytes/i);
+    expect(() => decodeServiceStateSection(withTrailingByte(validSec))).toThrow(/Trailing bytes/i);
 
     // 超过 1024 条换厂记录抛错
     const tooMany = Array.from({ length: 1_025 }, (_, i) => ({
@@ -1052,5 +1036,82 @@ describe('save-codec (CTSV v3 & v1/v2 compat)', () => {
         pendingFacilityUpgrades: tooMany,
       }),
     ).toThrow(/pendingFacilityUpgrades count out of range/i);
+  });
+
+  it('CTSV v5 往返保留线路、改线中的原线路和交通进度；缺段 13/14 的 v4 存档按没有线路、零负荷恢复', () => {
+    expect(SAVE_SCHEMA_VERSION).toBe(5);
+    const state = createCitySimState();
+    const original = {
+      id: 60,
+      mode: 'bus' as const,
+      number: 1,
+      stops: [1_000, 1_002],
+      path: [1_000, 1_001, 1_002],
+      loop: false,
+      suspended: false,
+      status: 'active' as const,
+      startedAt: 1_000,
+      finishAt: 2_000,
+    };
+    const rerouted = {
+      ...original,
+      stops: [1_000, 1_003],
+      path: [1_000, 1_001, 1_002, 1_003],
+      status: 'upgrading' as const,
+      startedAt: 5_000,
+      finishAt: 9_000,
+    };
+    upsertTransitLine(state, rerouted);
+    state.transitLineOriginals.set(60, original);
+    state.traffic.published = {
+      ...state.traffic.published,
+      loads: {
+        segments: [{ segmentId: 3, tileA: 10, tileB: 14, forward: 120, backward: 80 }],
+        intersections: [{ tileIndex: 14, load: 200 }],
+      },
+      unroutedTrips: 9,
+    };
+
+    const { bytes } = encodeCitySave(exportCitySave(state));
+    const restored = loadCitySaveIntoState(decodeCitySave(bytes));
+    expect([...restored.transitLines.values()]).toEqual([rerouted]);
+    expect(restored.transitLineOriginals.get(60)).toEqual(original);
+    expect(restored.traffic).toEqual(state.traffic);
+    expect(restored.nextObjectId).toBe(61);
+
+    const fromV4 = loadCitySaveIntoState(decodeCitySave(downgradeSave(bytes, 4)));
+    expect(fromV4.transitLines.size).toBe(0);
+    expect(fromV4.transitLineOriginals.size).toBe(0);
+    expect(fromV4.traffic).toEqual(createEmptyTrafficState());
+
+    // 自称 v5 却缺新段的存档按损坏拒绝
+    const missingTraffic = repackSave(bytes, SAVE_SCHEMA_VERSION, (sections) =>
+      Array.from(sections).filter(([id]) => id !== 14),
+    );
+    expect(() => decodeCitySave(missingTraffic)).toThrow(/section/i);
+  });
+
+  it('在建铁路按工程记录恢复成在建，拆除中的铁路仍算在用', () => {
+    const state = createCitySimState();
+    upsertRailSegment(state, { id: 1, tiles: [900, 901], length: 2 });
+    upsertRailSegment(state, { id: 2, tiles: [901, 902], length: 2 }, true);
+    const construction = {
+      fromLevel: 0,
+      toLevel: 1,
+      paid: 100,
+      startedAt: 0,
+      finishAt: 5_000,
+      undoUntil: 10_000,
+    };
+    upsertConstruction(state, { ...construction, id: 11, objectId: 1, kind: 'demolish' });
+    upsertConstruction(state, { ...construction, id: 12, objectId: 2, kind: 'build' });
+
+    const restored = loadCitySaveIntoState(
+      decodeCitySave(encodeCitySave(exportCitySave(state)).bytes),
+    );
+    expect([...restored.rails.keys()]).toEqual([1]);
+    expect([...restored.pendingRails.keys()]).toEqual([2]);
+    expect(restored.railGrid).toEqual(state.railGrid);
+    expect(restored.railGrid[901]).toBe(2);
   });
 });

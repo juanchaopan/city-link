@@ -1,3 +1,4 @@
+import { TRAFFIC_ZONES_PER_SIDE } from '../traffic-state';
 import {
   asRecord,
   checkDensityValues,
@@ -13,9 +14,6 @@ import {
 } from './validate-helpers';
 
 const WIDE_BPS_BOUNDS: IntBounds = [0, 100_000];
-
-/** 存档里的跨区时间表按 8×8 个大区定长保存，大区边长必须正好把地图每边分成 8 份。 */
-const TRAFFIC_ZONES_PER_SIDE = 8;
 
 const ROAD_SEGMENT_KEYS = ['twoLane', 'fourLane', 'highway', 'ramp'] as const;
 
@@ -196,6 +194,7 @@ function checkRewardBuildingDailyTrips(
   }
 }
 
+/** 存档里的跨区时间表按固定的大区数定长保存，所以大区边长必须正好把地图每边分成那么多份。 */
 function checkZoneSize(
   root: Record<string, unknown>,
   traffic: Record<string, unknown>,

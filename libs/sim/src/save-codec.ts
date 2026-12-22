@@ -1,11 +1,11 @@
 /**
- * 完整城市存档二进制编解码器（CTSV v4，向后兼容读取 v1、v2 与 v3）。
+ * 完整城市存档二进制编解码器（CTSV v5，向后兼容读取 v1 到 v4）。
  *
  * 布局：48 字节固定头 + 按段头（u8 sectionId + u32 byteLength）封装的对象与手机本地状态段，
  * 整体经 fflate 确定性 gzipSync 压缩。saveHash 对压缩后的字节流计算纯 TS SHA-256。
  *
- * 存档仅持久化对象层、建筑运行态、就业分配、服务状态与路口覆写/已清森林集合，绝不存储派生格子层或路网图；
- * 读档时由 `loadCitySaveIntoState` / `restoreCitySimState` 重建全部派生网格与 `RoadGraph`。
+ * 存档仅持久化对象层、建筑运行态、就业分配、服务状态、公交和地铁线、交通状态与路口覆写/已清森林集合，
+ * 绝不存储派生格子层或路网图；读档时由 `loadCitySaveIntoState` / `restoreCitySimState` 重建全部派生网格与 `RoadGraph`。
  */
 
 import type {
@@ -16,6 +16,7 @@ import type {
   SyncFacilityObject,
   SyncRailSegment,
   SyncRoadSegment,
+  SyncTransitLine,
   ZonePatch,
 } from '@city-link/protocol';
 import {
@@ -72,6 +73,9 @@ import type {
   ServiceStateSectionData,
   TaxRateByClass,
 } from './codec-sections';
+import { decodeTrafficSection, encodeTrafficSection } from './codec-traffic';
+import { decodeTransitLinesSection, encodeTransitLinesSection } from './codec-transit';
+import type { TransitLinesSectionData } from './codec-transit';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { crc32, sha256Hex } from './crypto';
@@ -85,6 +89,7 @@ import {
   createDefaultTaxRateByClass,
   exportClearedForestRuns,
   isForestCleared,
+  listRailSegments,
   listRoadSegments,
   rebuildZoneGrids,
   setIntersectionOverride,
@@ -94,6 +99,7 @@ import {
   upsertConstruction,
   upsertFacility,
   upsertRailSegment,
+  upsertTransitLine,
 } from './sim-state';
 import type {
   CitySimState,
@@ -101,6 +107,8 @@ import type {
   SavedVacatingBaseline,
   TaxHighDays,
 } from './sim-state';
+import { cloneTrafficState, createEmptyTrafficState } from './traffic-state';
+import type { TrafficState } from './traffic-state';
 
 export type {
   BudgetByService,
@@ -119,10 +127,10 @@ export type {
 } from './codec-sections';
 export type { TaxHighDays } from './sim-state';
 
-/** 当前完整存档格式版本号（CTSV v4）。 */
-export const SAVE_SCHEMA_VERSION = 4;
+/** 当前完整存档格式版本号（CTSV v5）。 */
+export const SAVE_SCHEMA_VERSION = 5;
 
-/** 解码器支持的最低存档格式版本号（兼容 CTSV v1、v2 与 v3）。 */
+/** 解码器支持的最低存档格式版本号（兼容 CTSV v1 到 v4）。 */
 export const MIN_SUPPORTED_SAVE_SCHEMA_VERSION = 1;
 
 /** CTSV 固定二进制头部字节数。 */
@@ -151,6 +159,8 @@ const SECTION_CLEARED_FOREST = 9;
 const SECTION_BUILDING_RUNTIME = 10;
 const SECTION_JOB_ASSIGNMENTS = 11;
 const SECTION_SERVICE_STATE = 12;
+const SECTION_TRANSIT_LINES = 13;
+const SECTION_TRAFFIC = 14;
 
 /** 完整存档 48 字节固定头包含的业务元信息。 */
 export interface CitySaveHeader {
@@ -194,6 +204,7 @@ export interface CitySaveData {
   zonePatches: ZonePatch[];
   buildings: SyncBuilding[];
   roads: SyncRoadSegment[];
+  /** 全部铁路段（含在建，在建的由工程记录认出）。 */
   rails: SyncRailSegment[];
   objects: SyncFacilityObject[];
   constructions: SyncConstruction[];
@@ -212,6 +223,12 @@ export interface CitySaveData {
   serviceGrace?: ServiceGraceMap;
   /** CTSV v4 设施换等级/换种类在建替换元数据（可选，编码时缺省按空数组处理）。 */
   pendingFacilityUpgrades?: PendingFacilityUpgrade[];
+  /** CTSV v5 公交线和地铁线，按编号升序（可选，编码时缺省按空数组处理）。 */
+  transitLines?: SyncTransitLine[];
+  /** CTSV v5 正在改线的线路原来的样子，按编号升序（可选，编码时缺省按空数组处理）。 */
+  transitLineOriginals?: SyncTransitLine[];
+  /** CTSV v5 交通分配的发布结果和当天进度（可选，编码时缺省按零负荷处理）。 */
+  traffic?: TrafficState;
 }
 
 /** 新建初始存档的可选参数。 */
@@ -230,7 +247,7 @@ export interface EncodedCitySave {
   saveHash: string;
 }
 
-/** 构造一座全新空城的初始完整存档结构（CTSV v4）。 */
+/** 构造一座全新空城的初始完整存档结构（CTSV v5）。 */
 export function createInitialCitySave(options: InitialCitySaveOptions = {}): CitySaveData {
   return {
     header: {
@@ -268,6 +285,9 @@ export function createInitialCitySave(options: InitialCitySaveOptions = {}): Cit
     budgetByService: createDefaultBudgetByService(),
     serviceGrace: createDefaultServiceGrace(1),
     pendingFacilityUpgrades: [],
+    transitLines: [],
+    transitLineOriginals: [],
+    traffic: createEmptyTrafficState(),
   };
 }
 
@@ -561,6 +581,22 @@ function validateSaveHeader(header: CitySaveHeader): void {
   }
 }
 
+function writeTransitAndTrafficSections(writer: ByteWriter, save: CitySaveData): void {
+  writeSection(
+    writer,
+    SECTION_TRANSIT_LINES,
+    encodeTransitLinesSection({
+      lines: save.transitLines ?? [],
+      originals: save.transitLineOriginals ?? [],
+    }),
+  );
+  writeSection(
+    writer,
+    SECTION_TRAFFIC,
+    encodeTrafficSection(save.traffic ?? createEmptyTrafficState()),
+  );
+}
+
 function buildSavePayload(save: CitySaveData): Uint8Array {
   const writer = new ByteWriter(512);
   writeSection(writer, SECTION_ZONES, encodeZonePatchesSection(save.zonePatches));
@@ -595,6 +631,7 @@ function buildSavePayload(save: CitySaveData): Uint8Array {
       pendingFacilityUpgrades: save.pendingFacilityUpgrades ?? [],
     }),
   );
+  writeTransitAndTrafficSections(writer, save);
   return writer.toUint8Array();
 }
 
@@ -652,7 +689,7 @@ export function computeSaveHash(bytes: Uint8Array): string {
   return sha256Hex(bytes);
 }
 
-/** 将完整城市存档编码为 CTSV v2 gzip 字节流并计算确定性 saveHash。 */
+/** 将完整城市存档编码为当前版本的 CTSV gzip 字节流并计算确定性 saveHash。 */
 export function encodeCitySave(save: CitySaveData): EncodedCitySave {
   validateSaveHeader(save.header);
   const payload = buildSavePayload(save);
@@ -690,22 +727,28 @@ function decodeOptionalVersionedSections(
   buildingRuntime: BuildingRuntimeState[];
   jobAssignments: JobAssignmentRow[];
   serviceState?: ServiceStateSectionData;
+  transit: TransitLinesSectionData;
+  traffic: TrafficState;
 } {
   const interBytes = readVersionedSection(sections, SECTION_INTERSECTIONS, schemaVersion, 2);
   const forestBytes = readVersionedSection(sections, SECTION_CLEARED_FOREST, schemaVersion, 2);
   const runtimeBytes = readVersionedSection(sections, SECTION_BUILDING_RUNTIME, schemaVersion, 3);
   const jobsBytes = readVersionedSection(sections, SECTION_JOB_ASSIGNMENTS, schemaVersion, 3);
   const serviceBytes = readVersionedSection(sections, SECTION_SERVICE_STATE, schemaVersion, 4);
+  const transitBytes = readVersionedSection(sections, SECTION_TRANSIT_LINES, schemaVersion, 5);
+  const trafficBytes = readVersionedSection(sections, SECTION_TRAFFIC, schemaVersion, 5);
   return {
     intersections: interBytes ? decodeIntersectionsSection(interBytes) : [],
     clearedForestRuns: forestBytes ? decodeClearedForestSection(forestBytes) : [],
     buildingRuntime: runtimeBytes ? decodeBuildingRuntimeSection(runtimeBytes) : [],
     jobAssignments: jobsBytes ? decodeJobAssignmentsSection(jobsBytes) : [],
     ...(serviceBytes ? { serviceState: decodeServiceStateSection(serviceBytes) } : {}),
+    transit: transitBytes ? decodeTransitLinesSection(transitBytes) : { lines: [], originals: [] },
+    traffic: trafficBytes ? decodeTrafficSection(trafficBytes) : createEmptyTrafficState(),
   };
 }
 
-/** 解压并校验 CTSV v1/v2/v3/v4 完整存档，对魔数、版本、长度、CRC32 与解压上限做严格检查。 */
+/** 解压并校验 CTSV v1 到 v5 完整存档，对魔数、版本、长度、CRC32 与解压上限做严格检查。 */
 export function decodeCitySave(bytes: Uint8Array): CitySaveData {
   const raw = decompressGzipBounded(
     bytes,
@@ -746,11 +789,18 @@ export function decodeCitySave(bytes: Uint8Array): CitySaveData {
     budgetByService: versioned.serviceState?.budgetByService ?? createDefaultBudgetByService(),
     ...(versioned.serviceState ? { serviceGrace: versioned.serviceState.serviceGrace } : {}),
     pendingFacilityUpgrades: versioned.serviceState?.pendingFacilityUpgrades ?? [],
+    transitLines: versioned.transit.lines,
+    transitLineOriginals: versioned.transit.originals,
+    traffic: versioned.traffic,
   };
 }
 
 function sortById<T extends { readonly id: number }>(items: Iterable<T>): T[] {
   return Array.from(items).sort((a, b) => a.id - b.id);
+}
+
+function cloneTransitLine(line: SyncTransitLine): SyncTransitLine {
+  return { ...line, stops: [...line.stops], path: [...line.path] };
 }
 
 function exportSortedBuildingRuntime(state: CitySimState): BuildingRuntimeState[] {
@@ -788,7 +838,8 @@ function exportSortedPendingFacilityUpgrades(state: CitySimState): PendingFacili
 }
 
 /**
- * 将内存模拟状态导出为 CTSV v4 存档对象（仅含对象层、运行态、就业分配、服务状态、路口覆写与已清森林 RLE，不含派生网格与路网图）。
+ * 将内存模拟状态导出为 CTSV v5 存档对象（仅含对象层、运行态、就业分配、服务状态、线路、交通状态、
+ * 路口覆写与已清森林 RLE，不含派生网格与路网图）。
  */
 export function exportCitySave(state: CitySimState): CitySaveData {
   const intersections: SavedIntersectionOverride[] = Array.from(
@@ -816,7 +867,7 @@ export function exportCitySave(state: CitySimState): CitySaveData {
       jobsByStars: [...b.jobsByStars],
     })),
     roads: listRoadSegments(state),
-    rails: sortById(state.rails.values()).map((r) => ({ ...r, tiles: [...r.tiles] })),
+    rails: listRailSegments(state).map((r) => ({ ...r, tiles: [...r.tiles] })),
     objects: sortById(state.facilities.values()).map((f) => ({ ...f })),
     constructions: sortById(state.constructions.values()).map((c) => ({ ...c })),
     localState: {
@@ -841,13 +892,16 @@ export function exportCitySave(state: CitySimState): CitySaveData {
     budgetByService: { ...state.budgetByService },
     serviceGrace: cloneServiceGraceMap(state.serviceGrace),
     pendingFacilityUpgrades: exportSortedPendingFacilityUpgrades(state),
+    transitLines: sortById(state.transitLines.values()).map(cloneTransitLine),
+    transitLineOriginals: sortById(state.transitLineOriginals.values()).map(cloneTransitLine),
+    traffic: cloneTrafficState(state.traffic),
   };
 }
 
-/** `exportCitySave` 的语义别名：捕获当前城市模拟状态为 CTSV v4 存档快照。 */
+/** `exportCitySave` 的语义别名：捕获当前城市模拟状态为 CTSV v5 存档快照。 */
 export const snapshotCitySimState = exportCitySave;
 
-function deriveRoadStatusMap(
+function deriveLinearStatusMap(
   constructions: readonly SyncConstruction[],
 ): Map<number, ObjectStatus> {
   const map = new Map<number, ObjectStatus>();
@@ -931,7 +985,7 @@ function loadSaveObjects(state: CitySimState, save: CitySaveData): void {
   for (const construction of save.constructions) {
     upsertConstruction(state, construction);
   }
-  const roadStatusMap = deriveRoadStatusMap(save.constructions);
+  const linearStatusMap = deriveLinearStatusMap(save.constructions);
   for (const road of save.roads) {
     addRoadSegment(state, {
       id: road.id,
@@ -939,11 +993,11 @@ function loadSaveObjects(state: CitySimState, save: CitySaveData): void {
       elevated: road.elevated,
       tiles: road.tiles,
       length: road.length,
-      status: roadStatusMap.get(road.id) ?? 'active',
+      status: linearStatusMap.get(road.id) ?? 'active',
     });
   }
   for (const rail of save.rails) {
-    upsertRailSegment(state, rail);
+    upsertRailSegment(state, rail, linearStatusMap.get(rail.id) === 'constructing');
   }
   for (const building of save.buildings) {
     upsertBuilding(state, building);
@@ -951,6 +1005,16 @@ function loadSaveObjects(state: CitySimState, save: CitySaveData): void {
   for (const facility of save.objects) {
     upsertFacility(state, facility);
   }
+}
+
+function loadSaveTransitAndTraffic(state: CitySimState, save: CitySaveData): void {
+  for (const line of save.transitLines ?? []) {
+    upsertTransitLine(state, line);
+  }
+  for (const original of save.transitLineOriginals ?? []) {
+    state.transitLineOriginals.set(original.id, cloneTransitLine(original));
+  }
+  if (save.traffic) state.traffic = cloneTrafficState(save.traffic);
 }
 
 function loadSaveServiceState(
@@ -978,7 +1042,7 @@ function loadSaveServiceState(
 }
 
 /**
- * 将完整存档载入定长列式 `CitySimState`，自动恢复已清森林位图、服务状态、路口覆写并全量重建派生网格层与路网图。
+ * 将完整存档载入定长列式 `CitySimState`，自动恢复已清森林位图、服务状态、线路、交通状态、路口覆写并全量重建派生网格层与路网图。
  */
 export function loadCitySaveIntoState(
   save: CitySaveData,
@@ -998,6 +1062,7 @@ export function loadCitySaveIntoState(
 
   loadSaveLocalState(state, save);
   loadSaveObjects(state, save);
+  loadSaveTransitAndTraffic(state, save);
   loadSaveRuntimeAndJobs(state, save);
   loadSaveServiceState(state, save, config);
   restoreVacatingBaselines(state, save.localState.vacatingBaselines ?? []);
@@ -1020,5 +1085,5 @@ export function loadCitySaveIntoState(
   return state;
 }
 
-/** `loadCitySaveIntoState` 的语义别名：从 CTSV v1/v2/v3/v4 存档还原城市模拟状态并重建派生网格与路网图。 */
+/** `loadCitySaveIntoState` 的语义别名：从 CTSV v1 到 v5 存档还原城市模拟状态并重建派生网格与路网图。 */
 export const restoreCitySimState = loadCitySaveIntoState;
