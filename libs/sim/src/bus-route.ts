@@ -2,7 +2,7 @@
  * 公交走向：在两车道和四车道的路面格上，按不堵时的通行时间（路段时间加路口延误）找最短路。
  *
  * 逐格找路，得到的走向就是公交车经过的每一格；接法和路网图一致：同格相交、斜路在四格中间交叉、
- * 两段路首尾对齐地挨着，都算相通。
+ * 两个路段端点对齐地挨着，都算相通。相不相通只看格子和方向，同一条路分成几段存都得到一样的走向。
  */
 
 import { MAX_TRANSIT_PATH_TILES } from '@city-link/protocol';
@@ -55,7 +55,6 @@ export interface BusRoute {
 
 interface SegmentEnd {
   readonly tile: number;
-  readonly segmentId: number;
   /** 从路段往外延伸的方向位序号；只有一格的路段朝哪边都能接，记为 -1。 */
   readonly outward: number;
   readonly isFourLane: boolean;
@@ -118,7 +117,6 @@ function addSegmentEnd(draft: NetworkDraft, end: SegmentEnd): void {
 
 function addSegment(state: CitySimState, slot: number, draft: NetworkDraft): void {
   const tiles = getRoadSegmentTiles(state, slot);
-  const segmentId = u32At(state.roads.id, slot);
   const isFourLane = u8At(state.roads.grade, slot) === ROAD_GRADE_CODE.FOUR_LANE;
   for (const tile of tiles) {
     draft.roadTiles.add(tile);
@@ -131,32 +129,21 @@ function addSegment(state: CitySimState, slot: number, draft: NetworkDraft): voi
   const first = tiles[0] ?? 0;
   const second = tiles[1];
   if (second === undefined) {
-    addSegmentEnd(draft, { tile: first, segmentId, outward: -1, isFourLane });
+    addSegmentEnd(draft, { tile: first, outward: -1, isFourLane });
     return;
   }
   const last = tiles[tiles.length - 1] ?? 0;
   const beforeLast = tiles[tiles.length - 2] ?? 0;
-  addSegmentEnd(draft, {
-    tile: first,
-    segmentId,
-    outward: dirIndexOf(second, first),
-    isFourLane,
-  });
-  addSegmentEnd(draft, {
-    tile: last,
-    segmentId,
-    outward: dirIndexOf(beforeLast, last),
-    isFourLane,
-  });
+  addSegmentEnd(draft, { tile: first, outward: dirIndexOf(second, first), isFourLane });
+  addSegmentEnd(draft, { tile: last, outward: dirIndexOf(beforeLast, last), isFourLane });
 }
 
-/** 从路段端点再往前一格，正好是另一段路的端点，而且两边方向对齐。 */
+/** 从端点再往前一格，正好也是端点，而且两边方向对齐；绕成一圈的路，两头可以属于同一段。 */
 function findAlignedEnds(draft: NetworkDraft, end: SegmentEnd): SegmentEnd[] {
   const next = end.outward < 0 ? undefined : neighborTile(end.tile, end.outward);
   if (next === undefined) return [];
   return (draft.endsByTile.get(next) ?? []).filter(
-    ({ outward, segmentId }) =>
-      segmentId !== end.segmentId && (outward < 0 || outward === 7 - end.outward),
+    ({ outward }) => outward < 0 || outward === 7 - end.outward,
   );
 }
 
