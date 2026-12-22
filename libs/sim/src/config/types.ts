@@ -709,9 +709,12 @@ export interface TransitChoiceConfig {
 
 /** 6. 交通与公交地铁分组配置。 */
 export interface TrafficBalanceConfig {
+  /** 跨区出行汇总用的大区边长（格）。 */
   readonly trafficZoneSize: number;
   readonly dailyAssignmentIterations: number;
   readonly pcuConversion: PcuConversionConfig;
+  /** 副作用带车流的奖励建筑每天的附加车次（往返合计），键是奖励建筑编号。 */
+  readonly rewardBuildingDailyTrips: Readonly<Record<string, number>>;
   readonly congestion: CongestionConfig;
   readonly roadSegments: RoadSegmentsConfig;
   readonly intersections: IntersectionsConfig;
