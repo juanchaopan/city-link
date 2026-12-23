@@ -35,6 +35,11 @@ import {
 } from './service-showcase';
 import { buildS1EmptyStatesShowcase, buildS4AsyncStatesShowcase } from './showcase-views';
 import {
+  buildTransportGalleryShowcase,
+  TRANSPORT_GALLERY_SCREENS,
+  type TransportGalleryScreenId,
+} from './transport-showcase';
+import {
   buildZoneGalleryShowcase,
   ZONE_GALLERY_SCREENS,
   type ZoneGalleryScreenId,
@@ -49,11 +54,16 @@ declare global {
 window.__runSimGoldenSuite = () => runSimGoldenSuite();
 
 type AnyGalleryScreenId =
-  GalleryScreenId | BuildGalleryScreenId | ZoneGalleryScreenId | ServiceGalleryScreenId;
+  | GalleryScreenId
+  | BuildGalleryScreenId
+  | ZoneGalleryScreenId
+  | ServiceGalleryScreenId
+  | TransportGalleryScreenId;
 
 const BUILD_SCREEN_SET = new Set<string>(BUILD_GALLERY_SCREENS);
 const ZONE_SCREEN_SET = new Set<string>(ZONE_GALLERY_SCREENS);
 const SERVICE_SCREEN_SET = new Set<string>(SERVICE_GALLERY_SCREENS);
+const TRANSPORT_SCREEN_SET = new Set<string>(TRANSPORT_GALLERY_SCREENS);
 
 const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   'L1',
@@ -76,6 +86,7 @@ const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   ...BUILD_GALLERY_SCREENS,
   ...ZONE_GALLERY_SCREENS,
   ...SERVICE_GALLERY_SCREENS,
+  ...TRANSPORT_GALLERY_SCREENS,
 ]);
 
 const SWATCH_COLORS: readonly number[] = [
@@ -222,6 +233,44 @@ function buildOverviewPage(metrics: UiLayoutMetrics, terrain: TerrainData): Cont
   return page;
 }
 
+/** 自带地形和组件的场景，不用等示例地形加载；不是这类场景时返回 null。 */
+function buildSelfContainedShowcase(
+  screenId: AnyGalleryScreenId,
+  metrics: UiLayoutMetrics,
+): Container | null {
+  if (screenId === 'S1') return buildS1EmptyStatesShowcase(metrics);
+  if (screenId === 'S4') return buildS4AsyncStatesShowcase(metrics);
+  if (ZONE_SCREEN_SET.has(screenId)) {
+    return buildZoneGalleryShowcase(screenId as ZoneGalleryScreenId, metrics);
+  }
+  if (SERVICE_SCREEN_SET.has(screenId)) {
+    return buildServiceGalleryShowcase(screenId as ServiceGalleryScreenId, metrics);
+  }
+  if (TRANSPORT_SCREEN_SET.has(screenId)) {
+    return buildTransportGalleryShowcase(screenId as TransportGalleryScreenId, metrics);
+  }
+  return null;
+}
+
+async function buildTerrainShowcase(
+  screenId: AnyGalleryScreenId | null,
+  metrics: UiLayoutMetrics,
+): Promise<Container> {
+  const terrain = await loadShowcaseTerrain();
+  if (!screenId) return buildOverviewPage(metrics, terrain);
+  if (BUILD_SCREEN_SET.has(screenId)) {
+    return buildRoadGalleryShowcase(screenId as BuildGalleryScreenId, metrics, terrain);
+  }
+  const neighborTerrain =
+    screenId === 'G4'
+      ? await loadShowcaseTerrain('memory://terrain/c1/v1/c_1_1_2.bin.gz')
+      : undefined;
+  const store = createStore(
+    buildGalleryState(screenId as Exclude<GalleryScreenId, 'S1' | 'S4'>, terrain, neighborTerrain),
+  );
+  return createRootView(metrics, store, NOOP_ACTIONS).view;
+}
+
 const canvas = document.querySelector<HTMLCanvasElement>('#game');
 if (!canvas) throw new Error('页面里没有 #game 画布');
 
@@ -231,38 +280,10 @@ const { width, height } = platform.viewport();
 const metrics: UiLayoutMetrics = { width, height, ...platform.safeInsets() };
 const screenParam = parseScreenParam();
 
-if (screenParam === 'S1') {
-  app.stage.addChild(buildS1EmptyStatesShowcase(metrics));
-} else if (screenParam === 'S4') {
-  app.stage.addChild(buildS4AsyncStatesShowcase(metrics));
-} else if (screenParam && ZONE_SCREEN_SET.has(screenParam)) {
-  app.stage.addChild(buildZoneGalleryShowcase(screenParam as ZoneGalleryScreenId, metrics));
-} else if (screenParam && SERVICE_SCREEN_SET.has(screenParam)) {
-  app.stage.addChild(buildServiceGalleryShowcase(screenParam as ServiceGalleryScreenId, metrics));
-} else {
-  const terrain = await loadShowcaseTerrain();
-  if (screenParam && BUILD_SCREEN_SET.has(screenParam)) {
-    app.stage.addChild(
-      buildRoadGalleryShowcase(screenParam as BuildGalleryScreenId, metrics, terrain),
-    );
-  } else if (screenParam) {
-    const neighborTerrain =
-      screenParam === 'G4'
-        ? await loadShowcaseTerrain('memory://terrain/c1/v1/c_1_1_2.bin.gz')
-        : undefined;
-    const store = createStore(
-      buildGalleryState(
-        screenParam as Exclude<GalleryScreenId, 'S1' | 'S4'>,
-        terrain,
-        neighborTerrain,
-      ),
-    );
-    const root = createRootView(metrics, store, NOOP_ACTIONS);
-    app.stage.addChild(root.view);
-  } else {
-    app.stage.addChild(buildOverviewPage(metrics, terrain));
-  }
-}
+app.stage.addChild(
+  (screenParam && buildSelfContainedShowcase(screenParam, metrics)) ??
+    (await buildTerrainShowcase(screenParam, metrics)),
+);
 
 app.ticker.addOnce(() => {
   document.documentElement.dataset.ready = 'true';
