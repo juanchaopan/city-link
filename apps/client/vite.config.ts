@@ -32,6 +32,11 @@ export default defineConfig(({ mode }) => {
       target: 'es2022',
       rolldownOptions: { input: { main: 'index.html', gallery: 'gallery.html' } },
     },
-    test: { include: ['src/**/*.test.ts'] },
+    test: {
+      include: ['src/**/*.test.ts'],
+      // 端到端测试连的是内存后端，和服务端的测试共用同一份预先生成的地形。
+      globalSetup: ['../server/src/testing/generate-initial-region.ts'],
+      setupFiles: ['../server/src/testing/load-initial-region.ts'],
+    },
   };
 });
