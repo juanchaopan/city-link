@@ -4,7 +4,7 @@ import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import { commitDemolish, commitRoadPlan } from './road-actions';
 import { previewDemolish, previewRoadPlan } from './road-planner';
 import { listRoadSegments } from './sim-state';
-import { verifySyncBatch } from './sync-verify';
+import { verifyChanges } from './sync-test-kit';
 import type { VerifySyncBatchResult } from './sync-verify';
 import { TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
 import { advance, createTransitTestCity, layRoad, traceTiles } from './transit-test-kit';
@@ -41,64 +41,9 @@ function verify(
   changes: Partial<SyncChanges>,
   spent = 0,
 ): VerifySyncBatchResult {
-  return verifySyncBatch({
-    verifiedState: { ...createEmptyVerifiedState(), roads: [...roads] },
-    cityMeta: {
-      level: 8,
-      xp: 0,
-      money: START_MONEY,
-      creditsApplied: 1,
-      lastSyncAt: city.now,
-      taxByClass: {
-        residential: 'normal',
-        commercial: 'normal',
-        industrial: 'normal',
-        agricultural: 'normal',
-      },
-      budgetByService: { police: 'normal', fire: 'normal', hospital: 'normal', school: 'normal' },
-      verifiedTaxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
-      verifiedHoursMilli: 0,
-      isBot: false,
-    },
-    request: {
-      protocolVersion: 8,
-      action: 'city.sync',
-      cityId: 'p1_1',
-      batchId: 'batch-1',
-      partIndex: 1,
-      partCount: 1,
-      sessionId: 'sess-1',
-      syncSeq: 0,
-      configVersion: 1,
-      clientSentAt: city.now,
-      moneyDelta: -spent,
-      taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
-      expenseReported: spent,
-      xpDelta: 0,
-      creditsApplied: 1,
-      changes: {
-        zonePatches: [],
-        buildingsUpsert: [],
-        buildingsRemove: [],
-        roadsUpsert: [],
-        roadsRemove: [],
-        railsUpsert: [],
-        railsRemove: [],
-        objectsUpsert: [],
-        objectsRemove: [],
-        constructionsUpsert: [],
-        constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
-        clearedForestTiles: 0,
-        opLogCount: 0,
-        opLogDigest: '',
-        ...changes,
-      },
-      summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
-    },
-    serverNow: city.now,
-    newlyAppliedCredits: [],
-    terrain: city.terrain,
-  });
+  const verified = { ...createEmptyVerifiedState(), roads: [...roads] };
+  const server = { verified, money: START_MONEY, lastSyncAt: city.now };
+  return verifyChanges(city, server, changes, { moneyDelta: -spent });
 }
 
 /** 没有截断，价钱正好是客户端付的。 */

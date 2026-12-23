@@ -17,7 +17,7 @@ import type { SimTerrainView } from './terrain-view';
 export type GroundRoadLayer = 'normal' | 'highway';
 
 /** 一层地面道路的逐格方向和相邻边。 */
-interface RoadLayer {
+export interface RoadLayer {
   readonly dirMasks: Map<number, number>;
   readonly edges: Set<number>;
 }
@@ -56,15 +56,22 @@ function addPathToLayer(layer: RoadLayer, tiles: ArrayLike<number>): void {
   forEachPathEdge(tiles, (from, to) => layer.edges.add(tileEdgeKey(from, to)));
 }
 
-function collectGroundRoadLayer(state: CitySimState, kind: GroundRoadLayer): RoadLayer {
+/** 把同一层的若干条路并成逐格方向和相邻边。 */
+export function buildRoadLayer(paths: Iterable<ArrayLike<number>>): RoadLayer {
   const layer: RoadLayer = { dirMasks: new Map(), edges: new Set() };
+  for (const tiles of paths) addPathToLayer(layer, tiles);
+  return layer;
+}
+
+function collectGroundRoadLayer(state: CitySimState, kind: GroundRoadLayer): RoadLayer {
+  const paths: ArrayLike<number>[] = [];
   const { roads } = state;
   for (let slot = 0; slot < roads.count; slot++) {
     const isHighway = roads.grade[slot] === ROAD_GRADE_CODE.HIGHWAY;
     if (isHighway !== (kind === 'highway') || roads.elevated[slot] !== 0) continue;
-    addPathToLayer(layer, getRoadSegmentTiles(state, slot));
+    paths.push(getRoadSegmentTiles(state, slot));
   }
-  return layer;
+  return buildRoadLayer(paths);
 }
 
 function crossesStraight(a: number | undefined, b: number | undefined): boolean {
@@ -72,7 +79,8 @@ function crossesStraight(a: number | undefined, b: number | undefined): boolean 
   return isStraightDirMask(a) && isStraightDirMask(b) && a !== b;
 }
 
-interface CrossingContext {
+/** 一条线路和另一层线路的交叉检查输入。 */
+export interface CrossingContext {
   readonly planTiles: readonly number[];
   readonly rail: RailLayout;
   readonly road: RoadLayer;
@@ -121,7 +129,8 @@ function analyzeLevelCrossings(
   return { valid: straight && !tiles.some(isBlocked), tiles };
 }
 
-function analyzeOverpasses(ctx: CrossingContext): {
+/** 与地面高速的交叉：是否都直着穿过，以及线路上要架跨线桥的格子。 */
+export function analyzeOverpasses(ctx: CrossingContext): {
   readonly valid: boolean;
   readonly tiles: ReadonlySet<number>;
 } {
@@ -209,4 +218,14 @@ export function analyzeRoadPlanCrossings(
     valid: level.valid && !intersectionOnRail,
     levelCrossingTiles: level.tiles,
   };
+}
+
+/**
+ * 两个方向位能不能是两条直线在一格上相交；只有一个方向或没有方向的，可能是还没拼全的半截线，算能。
+ */
+export function canCrossStraight(a: number, b: number): boolean {
+  const axesOf = (mask: number): number[] =>
+    [...STRAIGHT_DIR_MASKS].filter((axis) => (mask & ~axis) === 0);
+  const axesOfB = axesOf(b);
+  return axesOf(a).some((axis) => axesOfB.some((other) => other !== axis));
 }

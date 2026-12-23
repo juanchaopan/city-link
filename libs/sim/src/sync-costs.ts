@@ -14,6 +14,7 @@ import type {
   SyncFacilityObject,
   SyncRailSegment,
   SyncRoadSegment,
+  SyncTransitLine,
   ZonePatch,
   ZoneType,
 } from '@city-link/protocol';
@@ -509,6 +510,17 @@ function compressZoneGrid(
   return { zonePatches, zoneTileCounts: counts };
 }
 
+/** 正在动工的地铁线按整条走向估价；公交线不花钱。 */
+function estimateLinesBuildCost(lines: readonly SyncTransitLine[], config: BalanceConfig): number {
+  const { buildCost } = config.money.transportInfra.metroLine;
+  let total = 0;
+  for (const { mode, status, path } of lines) {
+    if (mode !== 'metro' || (status !== 'constructing' && status !== 'upgrading')) continue;
+    total += new Set(path).size * buildCost;
+  }
+  return total;
+}
+
 /** 估算单个 `SyncChanges` 分批的建造费下限（供客户端拆批分摊 expenseReported / moneyDelta）。 */
 export function estimateChangesBuildCostFloor(
   changes: SyncChanges,
@@ -533,6 +545,7 @@ export function estimateChangesBuildCostFloor(
       total += getFacilityBuildCost(obj, config);
     }
   }
+  total += estimateLinesBuildCost(changes.transitLinesUpsert ?? [], config);
   total += changes.clearedForestTiles * config.money.clearForestPerTile;
   return total;
 }
@@ -951,12 +964,15 @@ export function computeHourlyMaintenanceFloor(
     objects: readonly SyncFacilityObject[];
     zoneTileCounts: VerifiedZoneTileCounts;
     budgetByService: BudgetByService;
+    /** 公交线、公交站和地铁线每天的维护费；地铁站算在 `objects` 里。 */
+    transitDailyMaintenance?: number;
   },
   config: BalanceConfig,
 ): number {
   let regularDaily =
     computeRoadsDailyMaintenance(inputs.roads, config) +
-    computeRailsDailyMaintenance(inputs.rails, config);
+    computeRailsDailyMaintenance(inputs.rails, config) +
+    (inputs.transitDailyMaintenance ?? 0);
   regularDaily += inputs.zoneTileCounts.park * config.money.zoning.park.dailyMaintenance;
   regularDaily += inputs.zoneTileCounts.waste * config.money.zoning.wasteLand.dailyMaintenance;
 
@@ -1028,6 +1044,7 @@ export function computeVerifiedTotals(
     objects: readonly SyncFacilityObject[];
     zoneTileCounts: VerifiedZoneTileCounts;
     budgetByService?: BudgetByService;
+    transitDailyMaintenance?: number;
   },
   config: BalanceConfig,
 ): VerifiedTotals {
@@ -1060,6 +1077,7 @@ export function computeVerifiedTotals(
       objects: inputs.objects,
       zoneTileCounts: inputs.zoneTileCounts,
       budgetByService: inputs.budgetByService ?? NORMAL_BUDGET,
+      transitDailyMaintenance: inputs.transitDailyMaintenance ?? 0,
     },
     config,
   );

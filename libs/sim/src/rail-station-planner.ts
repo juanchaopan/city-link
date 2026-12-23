@@ -9,14 +9,15 @@ import type { BalanceConfig } from './config/types';
 import { validateFacilityTerrain } from './facility-catalog';
 import type { FacilityFootprintRect, FacilityTerrainErrorCode } from './facility-catalog';
 import { collectClearanceTargets, computeShortfall, sumPopulationByIds } from './plan-helpers';
-import { buildRailLayout, collectDemolishingRailIds, tileEdgeKey } from './rail-network';
-import type { RailLayout } from './rail-network';
+import { buildRailLayout, collectDemolishingRailIds } from './rail-network';
 import { RAIL_UNLOCK_LEVEL } from './rail-planner';
 import type { RailStationKind } from './rail-station-rules';
+import { findStationTrack, listLengthwiseRows } from './rail-station-track';
+import type { StationTrackLayouts } from './rail-station-track';
 import { ensureRoadGraphFresh, isFacilityConnectedToRoad } from './sim-helpers';
 import { isTileReservedByPendingUpgrade, listRailSegments } from './sim-state';
 import type { CitySimState } from './sim-state';
-import { tileIndexOf, tileXOf, tileYOf } from './terrain-view';
+import { tileXOf, tileYOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
 
 /** 不能放车站的原因。 */
@@ -65,13 +66,6 @@ const STATION_CONFIG_KEYS = {
   rail_passenger_station: 'railPassengerStation',
 } as const satisfies Record<RailStationKind, string>;
 
-interface StationTrackLayouts {
-  /** 全部铁轨，含在建和拆除中的；用来识别岔出去的线和交汇点。 */
-  readonly all: RailLayout;
-  /** 已完工且不在拆除中的铁轨。 */
-  readonly active: RailLayout;
-}
-
 function readTrackLayouts(state: CitySimState): StationTrackLayouts {
   const demolishingIds = collectDemolishingRailIds(state);
   const activeRails = [...state.rails.values()].filter((rail) => !demolishingIds.has(rail.id));
@@ -79,51 +73,6 @@ function readTrackLayouts(state: CitySimState): StationTrackLayouts {
     all: buildRailLayout(listRailSegments(state).map((rail) => rail.tiles)),
     active: buildRailLayout(activeRails.map((rail) => rail.tiles)),
   };
-}
-
-/** 长边方向：横放沿东西，竖放沿南北；位序见 `ROAD_DIR8_DX`。 */
-const HORIZONTAL_DIR_MASK = (1 << 3) | (1 << 4);
-const VERTICAL_DIR_MASK = (1 << 1) | (1 << 6);
-
-/** 占地内沿长边的各行，每行按走向列出格子。 */
-function listLengthwiseRows(rect: FacilityFootprintRect, mapSize: number): number[][] {
-  const { anchorX, anchorY, width, depth } = rect;
-  const horizontal = width > depth;
-  return Array.from({ length: Math.min(width, depth) }, (_, row) =>
-    Array.from({ length: Math.max(width, depth) }, (__, i) =>
-      horizontal
-        ? tileIndexOf(anchorX + i, anchorY + row, mapSize)
-        : tileIndexOf(anchorX + row, anchorY + i, mapSize),
-    ),
-  );
-}
-
-function isStraightActiveTrack(
-  tiles: readonly number[],
-  axisMask: number,
-  layouts: StationTrackLayouts,
-): boolean {
-  return tiles.every((tile, i) => {
-    const next = tiles[i + 1];
-    const linked = next === undefined || layouts.active.edges.has(tileEdgeKey(tile, next));
-    const strays = (layouts.all.dirMasks.get(tile) ?? 0) & ~axisMask;
-    return linked && strays === 0 && !layouts.all.junctionTiles.has(tile);
-  });
-}
-
-/** 找出从占地里穿过的那一行铁轨；另一行上不能再有铁轨。 */
-function findStationTrack(
-  rect: FacilityFootprintRect,
-  layouts: StationTrackLayouts,
-  mapSize: number,
-): number[] {
-  const axisMask = rect.width > rect.depth ? HORIZONTAL_DIR_MASK : VERTICAL_DIR_MASK;
-  const trackRows = listLengthwiseRows(rect, mapSize).filter((row) =>
-    row.some((tile) => layouts.all.dirMasks.has(tile)),
-  );
-  const [track] = trackRows;
-  if (!track || trackRows.length > 1) return [];
-  return isStraightActiveTrack(track, axisMask, layouts) ? track : [];
 }
 
 function isRectInMap(rect: FacilityFootprintRect, mapSize: number): boolean {

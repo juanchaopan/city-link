@@ -75,6 +75,17 @@ const TILE_KEY_SPAN = 0x10000;
 const DIR_SOUTH_WEST = 5;
 const DIR_SOUTH_EAST = 7;
 
+function createNetworkDraft(intersectionGrid: Uint32Array): NetworkDraft {
+  return {
+    dirMask: new Uint8Array(SIM_TILE_COUNT),
+    fourLaneMask: new Uint8Array(SIM_TILE_COUNT),
+    intersectionGrid,
+    roadTiles: new Set(),
+    endsByTile: new Map(),
+    fourLaneIntersections: new Set(),
+  };
+}
+
 function dirIndexOf(from: number, to: number): number {
   return 31 - Math.clz32(getAdjacentDir8Bit(from, to));
 }
@@ -191,6 +202,20 @@ function labelComponents({ roadTiles, dirMask }: NetworkDraft): Int32Array {
   return component;
 }
 
+/** 路段全部加进来以后，补上跨路段的接法，再标出连通片。 */
+function connectDraft(draft: NetworkDraft): Int32Array {
+  linkAlignedEnds(draft);
+  linkDiagonalCrossings(draft);
+  return labelComponents(draft);
+}
+
+/** 一组公交能走的路各格所在的连通片，从 1 开始；0 表示没有路。 */
+export function labelConnectedRoadTiles(paths: Iterable<readonly number[]>): Int32Array {
+  const draft = createNetworkDraft(new Uint32Array(SIM_TILE_COUNT));
+  for (const tiles of paths) addSegment(draft, tiles, false);
+  return connectDraft(draft);
+}
+
 function readIntersectionDelays(
   state: CitySimState,
   fourLaneIntersections: ReadonlySet<number>,
@@ -219,14 +244,7 @@ export function buildBusRoadNetwork(
   keptPieces: readonly KeptRoadPiece[] = [],
 ): BusRoadNetwork {
   ensureRoadGraphFresh(state, config);
-  const draft: NetworkDraft = {
-    dirMask: new Uint8Array(SIM_TILE_COUNT),
-    fourLaneMask: new Uint8Array(SIM_TILE_COUNT),
-    intersectionGrid: state.intersectionGrid,
-    roadTiles: new Set(),
-    endsByTile: new Map(),
-    fourLaneIntersections: new Set(),
-  };
+  const draft = createNetworkDraft(state.intersectionGrid);
   for (let slot = 0; slot < state.roads.count; slot++) {
     if (excludedRoadIds?.has(u32At(state.roads.id, slot))) continue;
     if (!isOperationalNormalRoadSlot(state, slot)) continue;
@@ -236,13 +254,12 @@ export function buildBusRoadNetwork(
   for (const { grade, tiles } of keptPieces) {
     if (grade !== 'highway') addSegment(draft, tiles, grade === 'four_lane');
   }
-  linkAlignedEnds(draft);
-  linkDiagonalCrossings(draft);
+  const component = connectDraft(draft);
   const { twoLane, fourLane } = config.traffic.roadSegments;
   return {
     dirMask: draft.dirMask,
     fourLaneMask: draft.fourLaneMask,
-    component: labelComponents(draft),
+    component,
     intersectionGrid: state.intersectionGrid,
     delayByIntersection: readIntersectionDelays(state, draft.fourLaneIntersections, config),
     twoLaneStepTime: twoLane.baseTravelTimeCentiMinPerTile,
