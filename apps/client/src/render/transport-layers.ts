@@ -5,7 +5,7 @@ import type { TerrainData } from '@city-link/terrain/codec';
 import { type Container, Graphics } from 'pixi.js';
 import type { DataViewMode } from '../game/build-catalog';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
-import type { MapCamera } from './map-camera';
+import type { MapCamera, WorldBounds } from './map-camera';
 import { ParticleAtlas } from './particle-pool';
 import type { RoadLayerPreviewInput } from './road-overlay-draw';
 import { TrafficOverlay, type TrafficSubMode } from './traffic-overlay';
@@ -27,6 +27,12 @@ export interface TransportLayerStats {
   readonly undergroundProgress: number;
 }
 
+/** 镜头现在看到的范围，以及是不是近到画精细图。 */
+interface VisibleArea {
+  readonly bounds: WorldBounds;
+  readonly isDetailed: boolean;
+}
+
 /** 线路、交通和地下视图的全部图层。 */
 export class TransportLayers {
   /**
@@ -43,6 +49,7 @@ export class TransportLayers {
   private dataView: DataViewMode = 'none';
   private trafficSubMode: TrafficSubMode = 'all';
   private preview: RoadLayerPreviewInput | null = null;
+  private visibleArea: VisibleArea | null = null;
   private undergroundProgress = 0;
   private isTimeFrozen = false;
 
@@ -52,6 +59,7 @@ export class TransportLayers {
     this.groundCover.label = 'city-underground-cover';
     this.transit = new TransitLayer(terrain, () => {
       this.settleUnderground();
+      this.refreshVehicleView();
     });
     this.traffic = new TrafficOverlay(terrain, this.atlas);
     this.vehicles = new VehicleLayer(terrain, this.atlas);
@@ -97,11 +105,12 @@ export class TransportLayers {
   updateView(camera: MapCamera): void {
     const { renderMode, zoomTier } = camera.getState();
     const bounds = camera.getViewportWorldBounds();
+    this.visibleArea = { bounds, isDetailed: renderMode === 'detailed' };
     this.groundCover.position.set(bounds.minX, bounds.minY);
     this.groundCover.scale.set(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY);
     this.transit.setRenderMode(renderMode);
     this.traffic.setView(bounds, zoomTier !== 'overview');
-    this.vehicles.setView(bounds, renderMode === 'detailed' && this.showsVehicles());
+    this.refreshVehicleView();
   }
 
   tick(deltaMs: number): void {
@@ -138,6 +147,13 @@ export class TransportLayers {
   /** 交通视图里由箭头和线路表示车流，再画车会挡住颜色。 */
   private showsVehicles(): boolean {
     return this.dataView !== 'traffic' && !this.showsUnderground();
+  }
+
+  /** 按镜头和当前视图决定画不画路上的车；镜头还没定时不画。 */
+  private refreshVehicleView(): void {
+    const { visibleArea } = this;
+    if (!visibleArea) return;
+    this.vehicles.setView(visibleArea.bounds, visibleArea.isDetailed && this.showsVehicles());
   }
 
   private applyMode(): void {
