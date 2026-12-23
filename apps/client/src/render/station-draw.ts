@@ -1,5 +1,6 @@
 /** 画货运站、客运站和地铁站口。 */
 
+import { isMetroStationFacility, isRailStationFacility } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { Graphics } from 'pixi.js';
 import type { ReadonlyFacilityRenderItem } from '../game/city-sim-bridge';
@@ -27,10 +28,8 @@ const STATION_COLOR = {
 
 const CONTAINER_COLORS = [0xd2553f, 0x3a7fc1, 0x4fa35c, 0xe0a93a] as const;
 
-/** 预画图上车站的颜色和抬高的档数。 */
+/** 预画图上车站抬高的档数。 */
 const BAKED_STATION_LIFT = 2;
-
-type StationSubtype = 'rail_freight_station' | 'rail_passenger_station' | 'metro_station';
 
 /** 占地里的一块，`along` 顺着铁轨、`across` 横着，都从 0 到 1。 */
 interface PlotBox {
@@ -44,32 +43,26 @@ interface PlotBox {
 /** 把“顺着、横着”的比例换成世界坐标。 */
 type PlotPoint = (along: number, across: number, lift?: number) => WorldPoint;
 
-function isStationSubtype(subtype: string): subtype is StationSubtype {
-  return (
-    subtype === 'rail_freight_station' ||
-    subtype === 'rail_passenger_station' ||
-    subtype === 'metro_station'
-  );
-}
-
 /** 是不是火车站或地铁站。 */
 export function isStationFacility(
   facility: Pick<ReadonlyFacilityRenderItem, 'kind' | 'subtype'>,
 ): boolean {
-  return facility.kind === 'transport_facility' && isStationSubtype(facility.subtype);
+  return isMetroStationFacility(facility) || isRailStationFacility(facility);
+}
+
+function stationRoofColorOf(subtype: string): number {
+  if (subtype === 'metro_station') return STATION_COLOR.metroGlass;
+  return subtype === 'rail_freight_station'
+    ? STATION_COLOR.freightRoof
+    : STATION_COLOR.passengerRoof;
 }
 
 /** 预画图上车站的颜色（高位是抬高的档数）；没完工时为 -1。 */
-export function packBakedStationColor(facility: ReadonlyFacilityRenderItem): number {
+export function packBakedStationColor(
+  facility: Pick<ReadonlyFacilityRenderItem, 'subtype' | 'status'>,
+): number {
   if (facility.status === 'constructing') return -1;
-  const color = {
-    rail_freight_station: STATION_COLOR.freightRoof,
-    rail_passenger_station: STATION_COLOR.passengerRoof,
-    metro_station: STATION_COLOR.metroGlass,
-  };
-  return isStationSubtype(facility.subtype)
-    ? (BAKED_STATION_LIFT << 24) | color[facility.subtype]
-    : -1;
+  return (BAKED_STATION_LIFT << 24) | stationRoofColorOf(facility.subtype);
 }
 
 /** 铁轨顺着占地的长边穿过车站。 */
