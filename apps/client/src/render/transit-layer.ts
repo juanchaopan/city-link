@@ -5,7 +5,11 @@ import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Graphics } from 'pixi.js';
 import type { TransitTapRejection } from '../game/build-controller';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
-import type { ReadonlyTransitLineItem, TransitRouteShape } from '../game/transport-view';
+import type {
+  ReadonlyTransitLineItem,
+  TransitRouteShape,
+  TransportRoad,
+} from '../game/transport-view';
 import type { MapRenderMode } from './map-camera';
 import { createRoadLiftLookup, tilesToWorldPath, tileWorldOf } from './path-geometry';
 import type { RoadLayerPreviewInput } from './road-overlay-draw';
@@ -38,7 +42,7 @@ export type BusLineDisplay = 'hidden' | 'routes' | 'usage';
 /** 画线用到的数据；三份都还是同一个对象时不用重画。 */
 interface LineSources {
   readonly transitLines: readonly ReadonlyTransitLineItem[];
-  readonly roads: ReadonlyRoadRenderSnapshot['roads'];
+  readonly roads: readonly TransportRoad[];
   readonly usage: TransitUsageView | null;
 }
 
@@ -152,10 +156,11 @@ export class TransitLayer {
 
   private readSources(): LineSources {
     if (!this.snapshot) return NO_SOURCES;
-    const { roads, transport } = this.snapshot;
+    const { transport } = this.snapshot;
+    const { roads, transitLines } = transport.lists;
     return {
       roads,
-      transitLines: transport.lists.transitLines,
+      transitLines,
       usage: this.busDisplay === 'usage' ? transport.getTransitUsage() : null,
     };
   }

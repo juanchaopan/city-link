@@ -135,7 +135,7 @@ export class TrafficOverlay {
   setFlowLines(lines: readonly TrafficFlowLine[] | null): void {
     this.flowLines.clear();
     if (!lines) return;
-    const liftOf = createRoadLiftLookup(this.snapshot?.roads ?? []);
+    const liftOf = createRoadLiftLookup(this.snapshot?.transport.lists.roads ?? []);
     const paths = lines.map(({ tiles, tier }) => ({
       points: tilesToWorldPath(this.terrain, tiles, liftOf),
       width: FLOW_WIDTH[tier],
@@ -177,13 +177,14 @@ export class TrafficOverlay {
   private refreshLoads(): void {
     const { snapshot } = this;
     if (!this.showsLoads || !snapshot) return;
+    const { roads } = snapshot.transport.lists;
     const loads = snapshot.transport.getTrafficLoads();
-    const sources = [loads, snapshot.roads];
+    const sources = [loads, roads];
     if (sources.every((source, i) => source === this.drawnSources[i])) return;
     this.drawnSources = sources;
     this.calmLoads.clear();
     this.jammedLoads.clear();
-    const links = buildTrafficLinkPaths(this.terrain, snapshot.roads, loads);
+    const links = buildTrafficLinkPaths(this.terrain, roads, loads);
     for (const level of ['smooth', 'busy', 'jammed'] as const) {
       const g = level === 'jammed' ? this.jammedLoads : this.calmLoads;
       const matching = links.filter((link) => link.level === level);

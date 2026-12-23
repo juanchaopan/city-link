@@ -46,7 +46,7 @@ export class VehicleLayer {
     if (this.isActive && this.refreshNetwork()) this.restart();
   }
 
-  /** 视野和显示状态变化；收起时不算车道也不推进。 */
+  /** 视野和显示状态变化；收起时不算车道也不推进。拖动时新露出的路由 `tick` 逐步补车。 */
   setView(bounds: WorldBounds, isActive: boolean): void {
     const wasActive = this.isActive;
     this.isActive = isActive;
@@ -54,9 +54,12 @@ export class VehicleLayer {
     this.bounds = bounds;
     if (!isActive) return;
     const hasNewNetwork = this.refreshNetwork();
+    if (!wasActive || hasNewNetwork || this.frozenTimeMs !== null) {
+      this.restart();
+      return;
+    }
     this.fleet.setBounds(bounds);
-    if (!wasActive || hasNewNetwork || this.frozenTimeMs !== null) this.restart();
-    else this.redraw();
+    this.redraw();
   }
 
   /** 时钟定在某一时刻，截图时用；传 null 恢复走动。 */
@@ -84,8 +87,8 @@ export class VehicleLayer {
       this.fleet.setNetwork([], new Set());
       return hadNetwork;
     }
-    const { roads, intersections, transport } = snapshot;
-    const { transitLines } = transport.lists;
+    const { intersections, transport } = snapshot;
+    const { roads, transitLines } = transport.lists;
     const loads = transport.getTrafficLoads();
     const usage = transport.getTransitUsage();
     const sources = [roads, intersections, transitLines, loads, usage];

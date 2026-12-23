@@ -24,6 +24,12 @@ import {
 import { resolveFacilityDisplayName } from './city-sim-helpers';
 import { findRailCrossingSites, type RailCrossingSite } from './rail-crossing-sites';
 
+/** 车和线路沿着走的路，只有位置和高低，不带施工进度。 */
+export interface TransportRoad {
+  readonly elevated: boolean;
+  readonly tiles: readonly number[];
+}
+
 /** 一段铁轨；在建和正在拆的由工程记录认出。 */
 export interface ReadonlyRailRenderItem {
   readonly id: number;
@@ -51,8 +57,10 @@ export interface ReadonlyTransitLineItem extends TransitRouteShape {
   readonly operating?: TransitRouteShape;
 }
 
-/** 铁轨、线路和道口的只读列表；内容没变时一直是同一个对象。 */
+/** 道路、铁轨、线路和道口的只读列表；内容没变时一直是同一个对象。 */
 export interface TransportLists {
+  /** 快照顶层的道路带施工进度，施工时每份都是新数组；按引用判断要不要重画的图层读这一份。 */
+  readonly roads: readonly TransportRoad[];
   readonly rails: readonly ReadonlyRailRenderItem[];
   readonly railCrossings: readonly RailCrossingSite[];
   readonly transitLines: readonly ReadonlyTransitLineItem[];
@@ -111,13 +119,14 @@ function buildTransitLineItem(state: CitySimState, line: SyncTransitLine): Reado
   };
 }
 
-/** 从模拟状态抄出铁轨和线路，并算出道口。 */
+/** 从模拟状态抄出铁轨和线路，并算出道口；道路直接用传入的列表。 */
 export function buildTransportLists(
   state: CitySimState,
   roads: Parameters<typeof findRailCrossingSites>[1],
 ): TransportLists {
   const rails = listRailSegments(state).map(({ id, tiles }) => ({ id, tiles: [...tiles] }));
   return {
+    roads,
     rails,
     railCrossings: findRailCrossingSites(rails, roads),
     transitLines: listTransitLines(state).map((line) => buildTransitLineItem(state, line)),

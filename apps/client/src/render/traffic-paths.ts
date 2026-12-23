@@ -2,9 +2,8 @@
 
 import type { TrafficLoadView, TransitUsageView } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
-import type { ReadonlyRoadRenderItem } from '../game/city-sim-bridge';
 import { classifyTrafficLoad, type TrafficLoadLevel } from '../game/traffic-load-levels';
-import type { ReadonlyTransitLineItem } from '../game/transport-view';
+import type { ReadonlyTransitLineItem, TransportRoad } from '../game/transport-view';
 import type { WorldBounds, WorldPoint } from './map-camera';
 import {
   createRoadLiftLookup,
@@ -55,7 +54,7 @@ export interface BusService {
 /** 按路段算出折线和三色分档。 */
 export function buildTrafficLinkPaths(
   terrain: TerrainData,
-  roads: readonly ReadonlyRoadRenderItem[],
+  roads: readonly TransportRoad[],
   { links }: TrafficLoadView,
 ): TrafficLinkPath[] {
   const liftOf = createRoadLiftLookup(roads);

@@ -2,7 +2,7 @@
 
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { Graphics } from 'pixi.js';
-import type { ReadonlyRoadRenderItem } from '../game/city-sim-bridge';
+import type { TransportRoad } from '../game/transport-view';
 import { MAP_SIZE, type WorldPoint } from './map-camera';
 import { ELEVATED_VISUAL_OFFSET_Y, tileCenterToWorld } from './road-projection';
 
@@ -27,9 +27,7 @@ export function tilesToWorldPath(
 }
 
 /** 查一格的路面抬高多少；只有高架、下面没有地面道路的格子抬高。 */
-export function createRoadLiftLookup(
-  roads: readonly ReadonlyRoadRenderItem[],
-): (tile: number) => number {
+export function createRoadLiftLookup(roads: readonly TransportRoad[]): (tile: number) => number {
   const groundTiles = new Set<number>();
   const elevatedTiles = new Set<number>();
   for (const { elevated, tiles } of roads) {
