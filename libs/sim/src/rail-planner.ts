@@ -62,7 +62,6 @@ export interface PlannedRailTile extends ClassifiedRoadTile {
   /** 该格原来没有铁轨时为 true，只有这样的格子收费。 */
   readonly isNew: boolean;
   readonly tileCost: number;
-  readonly isLevelCrossing: boolean;
 }
 
 /** 一段要新铺的连续铁轨，提交后成为一个铁轨段和一个工地。 */
@@ -222,7 +221,6 @@ function priceRailTiles(
   classified: readonly ClassifiedRoadTile[],
 ): PlannedRailTile[] {
   const { buildCost } = ctx.config.money.transportInfra.railTrack;
-  const crossingTiles = new Set(ctx.crossings.levelCrossingTiles);
   const seen = new Set<number>();
   return classified.map((tile) => {
     const unitCost = mulDivFloor(
@@ -232,13 +230,7 @@ function priceRailTiles(
     );
     const isNew = !seen.has(tile.tileIndex) && !ctx.existing.usable.dirMasks.has(tile.tileIndex);
     seen.add(tile.tileIndex);
-    return {
-      ...tile,
-      unitCost,
-      isNew,
-      tileCost: isNew ? unitCost : 0,
-      isLevelCrossing: crossingTiles.has(tile.tileIndex),
-    };
+    return { ...tile, unitCost, isNew, tileCost: isNew ? unitCost : 0 };
   });
 }
 

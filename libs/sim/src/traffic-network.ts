@@ -31,7 +31,6 @@ export interface TrafficNetwork {
   readonly linkTo: Int32Array;
   /** 走完整段要过的格数。 */
   readonly linkLength: Uint16Array;
-  readonly linkGrade: Uint8Array;
   /** 不堵时每格的通行时间（0.01 游戏分）。 */
   readonly linkStepTime: Uint16Array;
   /** 两个方向合计的日容量（PCU）。 */
@@ -344,7 +343,6 @@ function buildTrafficNetwork(
     linkFrom: Int32Array.from(links, ({ from }) => from),
     linkTo: Int32Array.from(links, ({ to }) => to),
     linkLength: Uint16Array.from(links, ({ tiles }) => tiles.length - 1),
-    linkGrade: Uint8Array.from(links, ({ grade }) => grade),
     linkStepTime: Uint16Array.from(specs, (spec) => spec.baseTravelTimeCentiMinPerTile),
     linkCapacity: Uint32Array.from(specs, (spec) => spec.lanes * spec.laneDailyCapacityPcu),
     ...buildTilePool(links),
