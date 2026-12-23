@@ -7,6 +7,7 @@
 import type { SyncRailSegment } from '@city-link/protocol';
 import { isClosedPath } from './line-path';
 import { getAdjacentDir8Bit } from './road-geometry';
+import { listRailSegments } from './sim-state';
 import type { CitySimState } from './sim-state';
 
 /** 铁轨段的施工状态；拆除撤销窗口内的铁轨仍然通车。 */
@@ -173,21 +174,27 @@ function computeRailNetwork(state: CitySimState): RailNetwork {
   };
 }
 
-interface RailNetworkCacheEntry {
-  readonly version: number;
-  readonly network: RailNetwork;
+/** 包一层缓存：铁轨没有变化时，同一座城返回上次的结果。 */
+function cacheByRailsVersion<TResult>(
+  compute: (state: CitySimState) => TResult,
+): (state: CitySimState) => TResult {
+  const cache = new WeakMap<CitySimState, { readonly version: number; readonly result: TResult }>();
+  return (state) => {
+    const cached = cache.get(state);
+    if (cached?.version === state.railsVersion) return cached.result;
+    const result = compute(state);
+    cache.set(state, { version: state.railsVersion, result });
+    return result;
+  };
 }
 
-const networkCache = new WeakMap<CitySimState, RailNetworkCacheEntry>();
+/** 已完工铁轨的连通分片。 */
+export const getRailNetwork = cacheByRailsVersion(computeRailNetwork);
 
-/** 已完工铁轨的连通分片；铁轨没有变化时复用上次的结果。 */
-export function getRailNetwork(state: CitySimState): RailNetwork {
-  const cached = networkCache.get(state);
-  if (cached?.version === state.railsVersion) return cached.network;
-  const network = computeRailNetwork(state);
-  networkCache.set(state, { version: state.railsVersion, network });
-  return network;
-}
+/** 全部铁轨的布局，在建的也算。 */
+export const getAllRailLayout = cacheByRailsVersion((state) =>
+  buildRailLayout(listRailSegments(state).map(({ tiles }) => tiles)),
+);
 
 /** 查询某格上已完工铁轨所在的分片编号；没有铁轨时返回 undefined。 */
 export function findRailComponentAtTile(state: CitySimState, tile: number): number | undefined {

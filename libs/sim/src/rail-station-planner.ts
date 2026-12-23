@@ -9,13 +9,13 @@ import type { BalanceConfig } from './config/types';
 import { validateFacilityTerrain } from './facility-catalog';
 import type { FacilityFootprintRect, FacilityTerrainErrorCode } from './facility-catalog';
 import { collectClearanceTargets, computeShortfall, sumPopulationByIds } from './plan-helpers';
-import { buildRailLayout, collectDemolishingRailIds } from './rail-network';
+import { buildRailLayout, collectDemolishingRailIds, getAllRailLayout } from './rail-network';
 import { RAIL_UNLOCK_LEVEL } from './rail-planner';
 import type { RailStationKind } from './rail-station-rules';
 import { findStationTrack, listLengthwiseRows } from './rail-station-track';
 import type { StationTrackLayouts } from './rail-station-track';
 import { ensureRoadGraphFresh, isFacilityConnectedToRoad } from './sim-helpers';
-import { isTileReservedByPendingUpgrade, listRailSegments } from './sim-state';
+import { isTileReservedByPendingUpgrade } from './sim-state';
 import type { CitySimState } from './sim-state';
 import { tileXOf, tileYOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
@@ -70,7 +70,7 @@ function readTrackLayouts(state: CitySimState): StationTrackLayouts {
   const demolishingIds = collectDemolishingRailIds(state);
   const activeRails = [...state.rails.values()].filter((rail) => !demolishingIds.has(rail.id));
   return {
-    all: buildRailLayout(listRailSegments(state).map((rail) => rail.tiles)),
+    all: getAllRailLayout(state),
     active: buildRailLayout(activeRails.map((rail) => rail.tiles)),
   };
 }

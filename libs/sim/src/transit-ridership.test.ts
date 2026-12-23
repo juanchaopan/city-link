@@ -135,6 +135,19 @@ describe('每天坐车的人', () => {
     openMetro(city, [98, 40], [98, 80]);
     expect(linesOf(city).map(({ tier }) => tier)).toEqual([2, 0]);
   });
+
+  it('城里没变化时返回同一个对象，线路变了才换', () => {
+    const city = createCity([78, 21], 10_000);
+    const readUsage = () => getTransitUsageView(city.state, BALANCE_CONFIG_V1);
+    const withoutLines = readUsage();
+    expect(readUsage()).toBe(withoutLines);
+    openMetro(city, [10, 23], [78, 23]);
+    const withLine = readUsage();
+    expect(withLine).not.toBe(withoutLines);
+    expect(readUsage()).toBe(withLine);
+    openMetro(city, [98, 40], [98, 80]);
+    expect(readUsage()).not.toBe(withLine);
+  });
 });
 
 describe('公交车占的路', () => {

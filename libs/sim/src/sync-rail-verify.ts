@@ -88,18 +88,18 @@ export function collectStandingRailTiles(
   return standing;
 }
 
-/** 地面高速新跨过已有铁轨时，跨线桥比普通路面多出来的造价。 */
+/** 地面高速新跨过已有铁轨时，跨线桥比普通路面多出来的造价；`isPaid` 查一格的高速是否付过钱。 */
 export function computeOverRailExtraCost(
   road: SyncRoadSegment,
   standingRailTiles: ReadonlySet<number>,
-  paidHighwayTiles: ReadonlySet<number>,
+  isPaid: (tile: number) => boolean,
   terrain: SimTerrainView,
   config: BalanceConfig,
 ): number {
   if (road.grade !== 'highway' || road.elevated) return 0;
   let extra = 0;
   for (const tile of new Set(road.tiles)) {
-    if (!standingRailTiles.has(tile) || paidHighwayTiles.has(tile)) continue;
+    if (!standingRailTiles.has(tile) || isPaid(tile)) continue;
     const baseKind = resolveGroundBaseKind(terrain, tile);
     const unitCostOver = (hasGroundNormal: boolean): number =>
       computeRoadTileUnitCost(

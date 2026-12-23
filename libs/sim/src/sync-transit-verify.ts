@@ -58,7 +58,8 @@ export interface LineApplyResult {
 interface LineBatchContext extends LineApplyParams {
   /** 地铁站的锚点格。 */
   readonly stationStops: ReadonlySet<number>;
-  readonly normalRoadTiles: ReadonlySet<number>;
+  /** 一格上有没有公交能走的普通道路。 */
+  readonly isNormalRoad: (tile: number) => boolean;
   /** 本批刚动工的改线。 */
   readonly newlyEditedLineIds: ReadonlySet<number>;
   readonly buildCostById: Map<number, number>;
@@ -79,16 +80,30 @@ export function collectStationStops(
   return stops;
 }
 
+/** 查普通道路占的格子；大多数批次没有公交线要核对，第一次查时才统计全城。 */
+function createNormalRoadLookup(
+  roadsMap: ReadonlyMap<number, SyncRoadSegment>,
+): (tile: number) => boolean {
+  let normalTiles: ReadonlySet<number> | undefined;
+  return (tile) => {
+    normalTiles ??= new Set(
+      [...roadsMap.values()]
+        .filter(({ grade }) => grade !== 'highway')
+        .flatMap(({ tiles }) => tiles),
+    );
+    return normalTiles.has(tile);
+  };
+}
+
 function createLineBatchContext(params: LineApplyParams, clips: ClipCollector): LineBatchContext {
   const { changes, constructionsMap, roadsMap, objectsMap } = params;
-  const normalRoads = [...roadsMap.values()].filter(({ grade }) => grade !== 'highway');
   const newEdits = changes.constructionsUpsert.filter(
     ({ id, kind }) => kind === 'upgrade' && !constructionsMap.has(id),
   );
   return {
     ...params,
     stationStops: collectStationStops(objectsMap),
-    normalRoadTiles: new Set(normalRoads.flatMap(({ tiles }) => tiles)),
+    isNormalRoad: createNormalRoadLookup(roadsMap),
     newlyEditedLineIds: new Set(newEdits.map(({ objectId }) => objectId)),
     buildCostById: new Map(),
     upgradeCostById: new Map(),
@@ -112,7 +127,7 @@ function hasValidEnds(line: SyncTransitLine): boolean {
 
 function isBusRouteValid(line: SyncTransitLine, ctx: LineBatchContext): boolean {
   if (line.suspended) return true;
-  return hasValidEnds(line) && line.path.every((tile) => ctx.normalRoadTiles.has(tile));
+  return hasValidEnds(line) && line.path.every(ctx.isNormalRoad);
 }
 
 function isMetroTrackValid(

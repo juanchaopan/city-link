@@ -3,7 +3,7 @@
 import { containsSection } from './line-path';
 import { isSectionHit, planLineCuts, splitIntoSections } from './line-sections';
 import type { LineCut, LineSection } from './line-sections';
-import { buildRailLayout, collectDemolishingRailIds } from './rail-network';
+import { collectDemolishingRailIds, getAllRailLayout } from './rail-network';
 import { findRailStationsOnTiles } from './rail-station-rules';
 import { getRailSegment, listRailSegments } from './sim-state';
 import type { CitySimState } from './sim-state';
@@ -87,7 +87,7 @@ export function selectRailSections(state: CitySimState, hits: RailHitInput): Rai
   const railSections: RailSection[] = [];
   const blockingIds = new Set<number>();
   const demolishingIds = collectDemolishingRailIds(state);
-  const { junctionTiles } = buildRailLayout(listRailSegments(state).map((rail) => rail.tiles));
+  const { junctionTiles } = getAllRailLayout(state);
   const isJunction = (tile: number): boolean => junctionTiles.has(tile);
   const activeRails = [...state.rails.values()]
     .filter((rail) => !demolishingIds.has(rail.id))

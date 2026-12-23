@@ -2,7 +2,7 @@
 
 import type { RoadGrade } from '@city-link/protocol';
 import { analyzeRoadPlanCrossings } from './rail-crossing';
-import { buildRailLayout } from './rail-network';
+import { getAllRailLayout } from './rail-network';
 import type { RailLayout } from './rail-network';
 import { createRoadOccupancyFromState } from './road-geometry';
 import type { RoadOccupancyLookup } from './road-geometry';
@@ -11,7 +11,6 @@ import type {
   PlannedIntersectionItem,
   PlannedRampItem,
 } from './road-templates';
-import { listRailSegments } from './sim-state';
 import type { CitySimState } from './sim-state';
 import { tileIndexOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
@@ -37,7 +36,7 @@ export function resolveRoadRailContext(
     readonly intersections: readonly PlannedIntersectionItem[];
   },
 ): RoadRailContext {
-  const rail = buildRailLayout(listRailSegments(state).map((segment) => segment.tiles));
+  const rail = getAllRailLayout(state);
   const existingRoads = createRoadOccupancyFromState(state);
   if (plan.elevated) return { crossingsValid: true, existingRoads, rail };
   const { valid, overpassTiles } = analyzeRoadPlanCrossings(state, terrain, rail, {

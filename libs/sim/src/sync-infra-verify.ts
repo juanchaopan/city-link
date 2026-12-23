@@ -8,6 +8,7 @@ import type {
   SyncRoadSegment,
 } from '@city-link/protocol';
 import type { BalanceConfig } from './config/types';
+import { isSamePath } from './line-path';
 import { encodeRoadLevelCode } from './road-geometry';
 import { deleteSettledRoadUpgradesForRoad } from './sync-construction-settle';
 import {
@@ -67,18 +68,12 @@ export interface InfraApplyResult {
 }
 
 function isRoadGeometryOrSpecChanged(prev: SyncRoadSegment, next: SyncRoadSegment): boolean {
-  if (
+  return (
     prev.grade !== next.grade ||
     prev.elevated !== next.elevated ||
     prev.length !== next.length ||
-    prev.tiles.length !== next.tiles.length
-  ) {
-    return true;
-  }
-  for (let i = 0; i < prev.tiles.length; i++) {
-    if (prev.tiles[i] !== next.tiles[i]) return true;
-  }
-  return false;
+    !isSamePath(prev.tiles, next.tiles)
+  );
 }
 
 function findPendingRoadUpgradeConstruction(
@@ -243,10 +238,11 @@ function createOverRailPricer(
     for (const tile of tiles) paidHighwayTiles.add(tile);
   }
   return (road, prev) => {
+    const prevTiles = new Set(prev?.tiles);
     const cost = computeOverRailExtraCost(
       road,
       standingRailTiles,
-      new Set([...paidHighwayTiles, ...(prev?.tiles ?? [])]),
+      (tile) => paidHighwayTiles.has(tile) || prevTiles.has(tile),
       terrain,
       config,
     );
