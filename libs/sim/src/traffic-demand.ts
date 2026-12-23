@@ -208,13 +208,23 @@ export function* prepareHouseholdDemand(
 /** 一批购物来回按找路的办法分成的三份。 */
 type ShoppingSplit = Readonly<Record<TripRelation, number>>;
 
+/** 用同一种办法找路的商场，以及它们的岗位总数。 */
+interface MallGroup {
+  readonly malls: readonly Mall[];
+  readonly jobs: number;
+  /** 按来回数记下的分到各商场的结果；同一组里很多住宅的来回数一样。 */
+  readonly tripsByTotal: Map<number, readonly HomeTrip[]>;
+}
+
 /** 从同一个大区、同一片路网出发去某个星级的商场，按找路的办法分开。 */
 interface MallChoice {
-  readonly byRelation: ReadonlyMap<TripRelation, readonly Mall[]>;
-  /** 依次是 `RELATIONS` 三种办法的岗位总数。 */
-  readonly weights: readonly number[];
-  /** 按来回数记下的分法；同一组里很多住宅的来回数一样。 */
+  readonly groups: Readonly<Record<TripRelation, MallGroup>>;
+  /** 按来回数记下的三种办法的分法。 */
   readonly splits: Map<number, ShoppingSplit>;
+}
+
+function groupMalls(malls: readonly Mall[]): MallGroup {
+  return { malls, jobs: malls.reduce((sum, { jobs }) => sum + jobs, 0), tripsByTotal: new Map() };
 }
 
 /** 购物的来回分到哪些商场：按全城同星级商场的岗位数，路网不通的也占一份。 */
@@ -248,10 +258,11 @@ export class MallTrips {
 
   /** 一栋住宅的购物来回按找路的办法分成三份。 */
   split(slot: number): ShoppingSplit {
-    const { weights, splits } = this.getChoice(slot);
+    const { groups, splits } = this.getChoice(slot);
     const roundTrips = this.demand.countShopping(slot);
     const known = splits.get(roundTrips);
     if (known) return known;
+    const weights = RELATIONS.map((relation) => groups[relation].jobs);
     const shares = apportionLargestRemainder(roundTrips, weights);
     const split = { direct: atZero(shares, 0), cross: atZero(shares, 1), none: atZero(shares, 2) };
     splits.set(roundTrips, split);
@@ -259,16 +270,20 @@ export class MallTrips {
   }
 
   /** 把一批来回按岗位数分到同一种办法找路的各商场；`slot` 是这一批里任意一栋住宅。 */
-  assign(slot: number, relation: TripRelation, roundTrips: number): HomeTrip[] {
+  assign(slot: number, relation: TripRelation, roundTrips: number): readonly HomeTrip[] {
     if (roundTrips === 0) return [];
-    const malls = this.getChoice(slot).byRelation.get(relation) ?? [];
+    const { malls, tripsByTotal } = this.getChoice(slot).groups[relation];
+    const known = tripsByTotal.get(roundTrips);
+    if (known) return known;
     const jobs = malls.map((mall) => mall.jobs);
     const shares = apportionLargestRemainder(roundTrips, jobs);
-    return malls.map(({ objectId, door }, i) => ({
+    const trips = malls.map(({ objectId, door }, i) => ({
       objectId,
       door,
       roundTrips: atZero(shares, i),
     }));
+    tripsByTotal.set(roundTrips, trips);
+    return trips;
   }
 
   private getChoice(slot: number): MallChoice {
@@ -276,14 +291,16 @@ export class MallTrips {
     const known = this.choices.get(key);
     if (known) return known;
     const { home, door } = homeAt(this.demand.places, slot);
-    const byRelation = new Map<TripRelation, Mall[]>();
+    const byRelation: Record<TripRelation, Mall[]> = { direct: [], cross: [], none: [] };
     for (const mall of this.demand.mallsByStar[home.stars - 1] ?? []) {
-      addToGroup(byRelation, relateDoors(door, mall.door, this.centers), mall);
+      byRelation[relateDoors(door, mall.door, this.centers)].push(mall);
     }
-    const weights = RELATIONS.map((relation) =>
-      (byRelation.get(relation) ?? []).reduce((sum, { jobs }) => sum + jobs, 0),
-    );
-    const choice = { byRelation, weights, splits: new Map<number, ShoppingSplit>() };
+    const groups = {
+      direct: groupMalls(byRelation.direct),
+      cross: groupMalls(byRelation.cross),
+      none: groupMalls(byRelation.none),
+    };
+    const choice = { groups, splits: new Map<number, ShoppingSplit>() };
     this.choices.set(key, choice);
     return choice;
   }

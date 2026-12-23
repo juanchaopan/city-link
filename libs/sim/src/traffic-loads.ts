@@ -77,9 +77,10 @@ function addArcLoad(loads: LinkLoads, arcCode: number, trips: number): void {
 
 /** 把每段路每个方向要加减的车次一起加上去；下标的含义同 `TrafficNetwork.arcCode`。 */
 export function addArcTrips(loads: LinkLoads, tripsByArc: Float64Array): void {
-  tripsByArc.forEach((trips, arcCode) => {
+  for (let arcCode = 0; arcCode < tripsByArc.length; arcCode++) {
+    const trips = tripsByArc[arcCode] ?? 0;
     if (trips !== 0) addArcLoad(loads, arcCode, trips);
-  });
+  }
 }
 
 /** 把几批车沿各自的路放上去。 */

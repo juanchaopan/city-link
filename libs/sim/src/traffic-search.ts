@@ -13,6 +13,8 @@ import { trafficZoneOfTile } from './traffic-network';
 import type { TrafficNetwork } from './traffic-network';
 
 const NODE_KEY_SPAN = 0x1_0000;
+/** 取出键里的节点编号；键超过 32 位时，按位与照样只看最低的 16 位，比取余快。 */
+const NODE_KEY_MASK = NODE_KEY_SPAN - 1;
 const NO_NODE = -1;
 const NO_ARC = -1;
 
@@ -144,7 +146,7 @@ export class TrafficSearch {
     for (let visited = 0; visited < nodesPerBatch; visited++) {
       const key = popMin(heap);
       if (key === undefined) return true;
-      const node = key % NODE_KEY_SPAN;
+      const node = key & NODE_KEY_MASK;
       if (isSettled[node] === 0) this.settle(node);
     }
     return heap.length === 0;
