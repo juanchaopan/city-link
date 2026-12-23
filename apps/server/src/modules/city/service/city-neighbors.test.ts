@@ -168,43 +168,51 @@ function placeCitiesAtCoords(
   });
 }
 
-function isFlatLandHorizontalSpan(
+interface FlatArea {
+  readonly startX: number;
+  readonly startY: number;
+  /** 从左上角往右 `dx`、往下 `dy` 的格子编号。 */
+  readonly tileAt: (dx: number, dy: number) => number;
+}
+
+function isFlatLandArea(
   view: ReturnType<typeof decodeTerrainView>,
-  startX: number,
-  y: number,
-  length: number,
+  start: { readonly x: number; readonly y: number },
+  width: number,
+  height: number,
 ): boolean {
-  for (let dx = 0; dx < length; dx++) {
-    const idx = tileIndexOf(startX + dx, y, view.size);
-    if (isWaterAt(view, idx) || !isFlatTile(view, startX + dx, y)) {
-      return false;
+  for (let y = start.y; y < start.y + height; y++) {
+    for (let x = start.x; x < start.x + width; x++) {
+      if (isWaterAt(view, tileIndexOf(x, y, view.size)) || !isFlatTile(view, x, y)) return false;
     }
   }
   return true;
 }
 
-async function findFlatLandHorizontalRun(
+/** 在城市地形里找一块不临水、没有坡的矩形地，路和铁轨放在上面都合法。 */
+async function findFlatLandArea(
   server: MemoryServer,
   slotId: string,
-  length: number,
-): Promise<{ startX: number; y: number; tiles: number[] }> {
+  width: number,
+  height: number,
+): Promise<FlatArea> {
   const slot = server.database.slots.get(slotId);
   if (!slot?.terrain_file_id) throw new Error(`missing terrain_file_id for ${slotId}`);
   const bytes = await server.readTerrainFile(slot.terrain_file_id);
   if (!bytes) throw new Error(`missing terrain bytes for ${slotId}`);
   const view = decodeTerrainView(bytes);
-  for (let y = 10; y < view.size - 10; y++) {
-    for (let x = 10; x <= view.size - 10 - length; x++) {
-      if (isFlatLandHorizontalSpan(view, x, y, length)) {
+  for (let y = 10; y <= view.size - 10 - height; y++) {
+    for (let x = 10; x <= view.size - 10 - width; x++) {
+      if (isFlatLandArea(view, { x, y }, width, height)) {
         return {
           startX: x,
-          y,
-          tiles: Array.from({ length }, (_, dx) => tileIndexOf(x + dx, y, view.size)),
+          startY: y,
+          tileAt: (dx, dy) => tileIndexOf(x + dx, y + dy, view.size),
         };
       }
     }
   }
-  throw new Error(`no flat run of length ${String(length)} in ${slotId}`);
+  throw new Error(`no flat ${String(width)}×${String(height)} area in ${slotId}`);
 }
 
 async function callOk<T>(
@@ -385,11 +393,11 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
     expect(sync1.syncSeq).toBe(1);
     expect(server.database.citySnapshots.get(cityB.cityId)?.sync_seq).toBe(0);
 
-    // 2. 7 级解锁高速后在合法平地建一条高速路（直行共线简化）和一条 L 形铁路 -> 更新 city_snapshot 至 sync_seq = 2
+    // 2. 7 级解锁高速后在合法平地建一条高速路（直行共线简化），隔一行再建一条 L 形铁路 -> 更新 city_snapshot 至 sync_seq = 2
     const cityBDoc = server.database.cities.get(cityB.cityId);
     if (!cityBDoc) throw new Error('missing cityBDoc');
     cityBDoc.level = 7;
-    const hwRun = await findFlatLandHorizontalRun(server, cityBDoc.slot_id, 3);
+    const { startX, startY, tileAt } = await findFlatLandArea(server, cityBDoc.slot_id, 3, 5);
     nowMs += 60_000;
     const sync2 = await callOk(
       server,
@@ -408,14 +416,14 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
                 id: 2,
                 grade: 'highway',
                 elevated: false,
-                tiles: hwRun.tiles,
-                length: hwRun.tiles.length,
+                tiles: [tileAt(0, 0), tileAt(1, 0), tileAt(2, 0)],
+                length: 3,
               },
             ],
             railsUpsert: [
               {
                 id: 3,
-                tiles: [20 * 256 + 1, 20 * 256 + 2, 21 * 256 + 2, 22 * 256 + 2],
+                tiles: [tileAt(0, 2), tileAt(1, 2), tileAt(1, 3), tileAt(1, 4)],
                 length: 4,
               },
             ],
@@ -433,16 +441,16 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
       {
         kind: 'highway',
         points: [
-          { x: hwRun.startX, y: hwRun.y },
-          { x: hwRun.startX + 2, y: hwRun.y },
+          { x: startX, y: startY },
+          { x: startX + 2, y: startY },
         ],
       },
       {
         kind: 'rail',
         points: [
-          { x: 1, y: 20 },
-          { x: 2, y: 20 },
-          { x: 2, y: 22 },
+          { x: startX, y: startY + 2 },
+          { x: startX + 1, y: startY + 2 },
+          { x: startX + 1, y: startY + 4 },
         ],
       },
     ]);
@@ -684,7 +692,7 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
     const cityBDoc = server.database.cities.get(cityB.cityId);
     if (!cityBDoc) throw new Error('missing cityBDoc');
     cityBDoc.level = 7;
-    const hwRun = await findFlatLandHorizontalRun(server, cityBDoc.slot_id, 2);
+    const { startX, startY, tileAt } = await findFlatLandArea(server, cityBDoc.slot_id, 2, 1);
     nowMs += 60_000;
     await callOk(
       server,
@@ -703,8 +711,8 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
                 id: 1,
                 grade: 'highway',
                 elevated: false,
-                tiles: hwRun.tiles,
-                length: hwRun.tiles.length,
+                tiles: [tileAt(0, 0), tileAt(1, 0)],
+                length: 2,
               },
             ],
           }),
@@ -740,8 +748,8 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
         {
           kind: 'highway',
           points: [
-            { x: hwRun.startX, y: hwRun.y },
-            { x: hwRun.startX + 1, y: hwRun.y },
+            { x: startX, y: startY },
+            { x: startX + 1, y: startY },
           ],
         },
       ],

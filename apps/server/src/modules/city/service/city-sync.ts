@@ -55,6 +55,7 @@ import {
 } from './city-border';
 import { buildPlannedCitySnapshot } from './city-snapshot';
 import { buildPlannedCitySummary } from './city-summary';
+import { changesNeedTerrain, hasBaselineChangesData } from './city-sync-changes';
 import {
   clearPendingFlagOnEndedCity,
   executePostCommitWrites,
@@ -224,17 +225,6 @@ async function collectServerCancelledConstructionIds(
   return confirmed;
 }
 
-function hasBaselineChangesData(changes: SyncChanges): boolean {
-  return (
-    changes.zonePatches.length > 0 ||
-    changes.buildingsUpsert.length > 0 ||
-    changes.roadsUpsert.length > 0 ||
-    changes.railsUpsert.length > 0 ||
-    changes.objectsUpsert.length > 0 ||
-    changes.constructionsUpsert.length > 0
-  );
-}
-
 async function readSaveBytes(
   storage: VerifiedDataStorage,
   saveFile: string,
@@ -372,21 +362,6 @@ async function loadBaselineUnappliedCredits(params: {
       ? await listCreditsAfterSeq(trade, city.id, saveCreditsApplied, targetClientCreditsApplied)
       : [];
   return { saveCreditsApplied, targetClientCreditsApplied, unappliedCredits };
-}
-
-function changesNeedTerrain(changes: SyncChanges): boolean {
-  return (
-    changes.zonePatches.length > 0 ||
-    changes.buildingsUpsert.length > 0 ||
-    changes.roadsUpsert.length > 0 ||
-    changes.roadsRemove.length > 0 ||
-    changes.objectsUpsert.length > 0 ||
-    changes.objectsRemove.length > 0 ||
-    changes.clearedForestTiles > 0 ||
-    changes.constructionsCancel.cancelledIds.length > 0 ||
-    changes.constructionsCancel.clientCancelledBorderConstructionIds.length > 0 ||
-    changes.constructionsUpsert.length > 0
-  );
 }
 
 async function loadTerrainViewIfNeeded(
