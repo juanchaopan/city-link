@@ -2,6 +2,7 @@
 
 import { runGoldenMergeScenario } from './golden-merge-case';
 import { runGoldenRailScenario } from './golden-rail-case';
+import { runGoldenTrafficScenario } from './golden-traffic-case';
 import { runGoldenTransitScenario } from './golden-transit-case';
 import type { SimScheduler } from './scheduler';
 import type { SimTerrainView } from './terrain-view';
@@ -16,4 +17,5 @@ export const GOLDEN_SCENARIOS: readonly GoldenScenario[] = [
   { name: 'case11_rail_crossing_station_demolish', run: runGoldenRailScenario },
   { name: 'case12_transit_lines_reroute_suspend', run: runGoldenTransitScenario },
   { name: 'case13_line_merge_section_demolish', run: runGoldenMergeScenario },
+  { name: 'case14_traffic_assignment_mode_choice', run: runGoldenTrafficScenario },
 ];
