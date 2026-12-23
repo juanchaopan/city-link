@@ -5,6 +5,8 @@ import { integerSqrt } from './config/validate-helpers';
 import { i16At, i32At, u16At, u8At } from './sim-helpers';
 import { SIM_TILE_COUNT } from './sim-state';
 import { tileXOf, tileYOf } from './terrain-view';
+import { finishSteps, forEachInSteps } from './traffic-steps';
+import type { TrafficSteps } from './traffic-steps';
 import type { TransitMode } from './transit-lines';
 import {
   forEachTileAround,
@@ -15,6 +17,9 @@ import {
   TRANSIT_MODES,
 } from './transit-network';
 import type { TransitNetwork, TransitRide, TransitStop } from './transit-network';
+
+/** 一个站要写几百格，一批少做几个。 */
+const STOPS_PER_STEP = 16;
 
 /** 每一格步行范围内最近的站。 */
 interface StopAccessGrid {
@@ -41,18 +46,19 @@ function gapToRange(value: number, min: number, max: number): number {
   return Math.max(min - value, 0, value - max);
 }
 
-function buildAccessGrid(
+function* buildAccessGrid(
   stops: readonly TransitStop[],
   mode: TransitMode,
   radius: number,
   config: BalanceConfig,
-): StopAccessGrid {
+): TrafficSteps<StopAccessGrid> {
   const grid = {
     stop: new Int16Array(SIM_TILE_COUNT).fill(-1),
     distanceSquared: new Uint16Array(SIM_TILE_COUNT),
   };
-  stops.forEach((stop, stopIndex) => {
-    if (stop.mode !== mode) return;
+  const addStop = (stopIndex: number): void => {
+    const stop = stops[stopIndex];
+    if (stop?.mode !== mode) return;
     const rect = getStopRect(stop, config);
     forEachTileAround(rect, radius, (tile) => {
       const dx = gapToRange(tileXOf(tile), rect.minX, rect.maxX);
@@ -64,19 +70,24 @@ function buildAccessGrid(
       grid.stop[tile] = stopIndex;
       grid.distanceSquared[tile] = squared;
     });
-  });
+  };
+  yield* forEachInSteps(stops.length, addStop, STOPS_PER_STEP);
   return grid;
 }
 
 const ACCESS_CACHE = new WeakMap<TransitNetwork, StopAccess>();
 
-function getStopAccess(network: TransitNetwork, config: BalanceConfig): StopAccess {
+/** 逐步算出每一格步行范围内最近的站；同一张站点图只算一次。 */
+export function* prepareStopAccess(
+  network: TransitNetwork,
+  config: BalanceConfig,
+): TrafficSteps<StopAccess> {
   const cached = ACCESS_CACHE.get(network);
   if (cached) return cached;
   const { busWalkRadiusTiles, metroWalkRadiusTiles } = config.traffic.transit;
   const access = {
-    bus: buildAccessGrid(network.stops, 'bus', busWalkRadiusTiles, config),
-    metro: buildAccessGrid(network.stops, 'metro', metroWalkRadiusTiles, config),
+    bus: yield* buildAccessGrid(network.stops, 'bus', busWalkRadiusTiles, config),
+    metro: yield* buildAccessGrid(network.stops, 'metro', metroWalkRadiusTiles, config),
   };
   ACCESS_CACHE.set(network, access);
   return access;
@@ -159,7 +170,7 @@ export function findTransitJourney(
   config: BalanceConfig,
 ): TransitJourney | undefined {
   const rules = config.traffic.transit;
-  const access = getStopAccess(network, config);
+  const access = ACCESS_CACHE.get(network) ?? finishSteps(prepareStopAccess(network, config));
   const arrivals = listNearbyStops(access, toTile, rules);
   if (arrivals.length === 0) return undefined;
   let best: RankedJourney | undefined;

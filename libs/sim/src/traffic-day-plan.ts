@@ -1,26 +1,28 @@
 /**
- * 每个游戏日第 0 小时：发布前一天的结果，更新坐车的比例，汇总当天的跨区出行表。
+ * 每个游戏日第 0 小时：发布前一天的结果，更新坐车的比例，判断当天怎么找路，汇总跨区出行表。
  *
  * 准备期间只读城市状态，可以分很多次做；全部算完后一次写回，中途存档再读档就从头算，结果相同。
  */
 
 import type { BalanceConfig } from './config/types';
 import { addToGroup } from './grouping';
-import { i32At, u32At } from './sim-helpers';
+import { i32At, lookupBuildingDenseSlot, u32At } from './sim-helpers';
+import type { BuildingDenseIndex } from './sim-helpers';
 import { markJobAssignmentsDirty } from './sim-state';
 import type { CitySimState } from './sim-state';
-import { createTransitService, findCommuteDoors } from './traffic-commuters';
+import { findCommuteDoors, prepareTransitService } from './traffic-commuters';
 import type { TransitService } from './traffic-commuters';
-import { getTrafficCosts } from './traffic-costs';
-import { countCommuteRoundTrips, MallTrips } from './traffic-demand';
+import { prepareTrafficCosts } from './traffic-costs';
+import { countCommuteRoundTrips, countResidents, MallTrips } from './traffic-demand';
 import type { TripPlace } from './traffic-demand';
-import { TrafficInputs } from './traffic-inputs';
-import type { ExternalTrip } from './traffic-inputs';
-import { alignLoads, collectIntersectionLoads } from './traffic-loads';
-import { chooseCommute, DriveTimes } from './traffic-mode-choice';
-import type { CommuteChoice } from './traffic-mode-choice';
-import { relateDoors, ZoneCenterPicker } from './traffic-places';
-import type { TrafficPlaces, ZoneCenters } from './traffic-places';
+import { prepareTrafficInputs } from './traffic-inputs';
+import type { ExternalTrip, TrafficInputs } from './traffic-inputs';
+import { collectIntersectionLoads, prepareAlignedLoads } from './traffic-loads';
+import { chooseCommute, prepareDriveTimes } from './traffic-mode-choice';
+import type { DriveTimes } from './traffic-mode-choice';
+import type { TrafficNetwork } from './traffic-network';
+import { createNoCenters, relateDoors, ZoneCenterPicker } from './traffic-places';
+import type { ZoneCenters } from './traffic-places';
 import {
   createUnreachableZoneTimes,
   createZeroLoads,
@@ -29,12 +31,16 @@ import {
   UNREACHABLE_ZONE_TIME,
 } from './traffic-state';
 import type { DoorTrips, TrafficDayProgress, TrafficPublication } from './traffic-state';
+import { forEachInSteps } from './traffic-steps';
+import type { TrafficSteps } from './traffic-steps';
 
-/** 每处理这么多行停一次，让调用方看还有没有时间。 */
-const ROWS_PER_STEP = 128;
+/** 查一组人的坐法比较费时间，一批少做一些。 */
+const COMMUTES_PER_STEP = 64;
+const ROWS_PER_STEP = 256;
 
 interface DoorTotals {
-  readonly place: TripPlace;
+  readonly objectId: number;
+  readonly doorTile: number;
   outbound: number;
   inbound: number;
 }
@@ -42,7 +48,16 @@ interface DoorTotals {
 /** 汇总跨区出行表和各门口的车次。 */
 class CrossZoneTable {
   readonly zoneTrips = new Uint32Array(TRAFFIC_ZONE_PAIR_COUNT);
-  private readonly doors = new Map<number, DoorTotals>();
+  private readonly index: BuildingDenseIndex;
+  /** 楼的门口按槽位放，槽位的先后就是编号的先后，不用再排序。 */
+  private readonly buildingDoors: (DoorTotals | undefined)[];
+  /** 设施和外来车流的门口，数量很少。 */
+  private readonly otherDoors = new Map<number, DoorTotals>();
+
+  constructor(index: BuildingDenseIndex) {
+    this.index = index;
+    this.buildingDoors = new Array<DoorTotals | undefined>(index.count).fill(undefined);
+  }
 
   addZoneTrips(from: number, to: number, trips: number): void {
     const pair = from * TRAFFIC_ZONE_COUNT + to;
@@ -57,136 +72,154 @@ class CrossZoneTable {
 
   /** 记上门口的车次；车次为 0 时也登记，它到代表节点的时间同样要算。 */
   addDoorTrips(place: TripPlace, outbound: number, inbound: number): void {
-    // 一个对象只有一个门口；外来车流没有对象，按路面格区分
-    const key = place.objectId > 0 ? place.objectId : -1 - place.door.tile;
-    const totals = this.doors.get(key) ?? { place, outbound: 0, inbound: 0 };
+    const totals = this.openDoor(place);
     totals.outbound += outbound;
     totals.inbound += inbound;
-    this.doors.set(key, totals);
   }
 
-  toDoorTrips(): DoorTrips {
-    const rows = [...this.doors.values()].sort(
-      (a, b) => a.place.objectId - b.place.objectId || a.place.door.tile - b.place.door.tile,
+  /** 按对象编号和门口格升序整理成列。 */
+  *toDoorTrips(): TrafficSteps<DoorTrips> {
+    const rows: DoorTotals[] = [];
+    const others = [...this.otherDoors.values()].sort(
+      (a, b) => a.objectId - b.objectId || a.doorTile - b.doorTile,
     );
-    return {
-      objectId: Uint32Array.from(rows, ({ place }) => place.objectId),
-      doorTile: Uint16Array.from(rows, ({ place }) => place.door.tile),
-      outbound: Uint32Array.from(rows, ({ outbound }) => outbound),
-      inbound: Uint32Array.from(rows, ({ inbound }) => inbound),
+    let nextOther = 0;
+    const takeOthersBefore = (objectId: number): void => {
+      for (let row = others[nextOther]; row && row.objectId < objectId; row = others[nextOther]) {
+        rows.push(row);
+        nextOther += 1;
+      }
+    };
+    const takeBuilding = (slot: number): void => {
+      const row = this.buildingDoors[slot];
+      if (!row) return;
+      takeOthersBefore(row.objectId);
+      rows.push(row);
+    };
+    yield* forEachInSteps(this.buildingDoors.length, takeBuilding, ROWS_PER_STEP);
+    takeOthersBefore(Infinity);
+    const doors = {
+      objectId: new Uint32Array(rows.length),
+      doorTile: new Uint16Array(rows.length),
+      outbound: new Uint32Array(rows.length),
+      inbound: new Uint32Array(rows.length),
       accessTime: new Uint32Array(rows.length).fill(UNREACHABLE_ZONE_TIME),
       accessTiles: new Uint32Array(rows.length),
     };
+    yield;
+    const writeRow = (i: number): void => {
+      const row = rows[i];
+      if (!row) return;
+      doors.objectId[i] = row.objectId;
+      doors.doorTile[i] = row.doorTile;
+      doors.outbound[i] = row.outbound;
+      doors.inbound[i] = row.inbound;
+    };
+    yield* forEachInSteps(rows.length, writeRow, ROWS_PER_STEP);
+    return doors;
+  }
+
+  private openDoor({ objectId, door }: TripPlace): DoorTotals {
+    const slot = lookupBuildingDenseSlot(this.index, objectId);
+    // 一个对象只有一个门口；外来车流没有对象，按路面格区分
+    const key = objectId > 0 ? objectId : -1 - door.tile;
+    const known = slot >= 0 ? this.buildingDoors[slot] : this.otherDoors.get(key);
+    if (known) return known;
+    const totals = { objectId, doorTile: door.tile, outbound: 0, inbound: 0 };
+    if (slot >= 0) this.buildingDoors[slot] = totals;
+    else this.otherDoors.set(key, totals);
+    return totals;
   }
 }
 
-function publishFinishedDay(
-  { traffic: { day, published } }: CitySimState,
-  { network }: TrafficPlaces,
-): TrafficPublication {
-  if (!day) return published;
-  const loads = alignLoads(day.placed, network);
-  return {
-    loads,
-    intersections: collectIntersectionLoads(network, loads),
-    zoneTimes: day.zoneTimes,
-    routedTrips: day.routedTrips,
-    unroutedTrips: day.unroutedTrips,
+/** 每组上班的人这一天的坐车比例、通勤时间和开车人数，和就业分配表的行对应。 */
+interface CommuteColumns {
+  readonly transitRatioBps: Uint16Array;
+  readonly commuteMinutes: Uint16Array;
+  readonly drivers: Uint32Array;
+}
+
+function* chooseCommutes(
+  { jobAssignments: rows }: CitySimState,
+  service: TransitService,
+  driveTimes: DriveTimes | null,
+): TrafficSteps<CommuteColumns> {
+  const columns = {
+    transitRatioBps: new Uint16Array(rows.length),
+    commuteMinutes: new Uint16Array(rows.length),
+    drivers: new Uint32Array(rows.length),
   };
+  const chooseRow = (i: number): void => {
+    const row = rows[i];
+    if (!row) return;
+    const choice = chooseCommute(row, service, driveTimes);
+    columns.transitRatioBps[i] = choice.transitRatioBps;
+    columns.commuteMinutes[i] = choice.commuteMinutes;
+    columns.drivers[i] = choice.drivers;
+  };
+  yield* forEachInSteps(rows.length, chooseRow, COMMUTES_PER_STEP);
+  return columns;
 }
 
-/** 准备当天的分配；准备期间城里有变化就要重新构造。 */
-export class DayPlan {
-  private readonly state: CitySimState;
-  private readonly config: BalanceConfig;
+/** 把一批出行按找路的办法记进当天的出行表。 */
+class TripPlanner {
+  readonly table: CrossZoneTable;
+  unroutedTrips = 0;
   private readonly inputs: TrafficInputs;
-  private readonly publication: TrafficPublication;
-  private readonly service: TransitService;
-  private readonly driveTimes: DriveTimes | null;
-  /** 和就业分配表的行对应。 */
-  private readonly choices: CommuteChoice[] = [];
-  private readonly table = new CrossZoneTable();
-  private unroutedTrips = 0;
+  private readonly drivers: Uint32Array;
+  private readonly config: BalanceConfig;
 
-  constructor(state: CitySimState, externalTrips: readonly ExternalTrip[], config: BalanceConfig) {
-    this.state = state;
+  constructor(inputs: TrafficInputs, drivers: Uint32Array, config: BalanceConfig) {
+    this.inputs = inputs;
+    this.drivers = drivers;
     this.config = config;
-    this.inputs = new TrafficInputs(state, externalTrips, config);
-    const { places } = this.inputs;
-    this.publication = publishFinishedDay(state, places);
-    const costs = getTrafficCosts(state, places.network, this.publication.loads, config);
-    this.service = createTransitService(state, costs, config);
-    this.driveTimes = state.traffic.day && new DriveTimes(state.traffic.day);
+    this.table = new CrossZoneTable(inputs.places.index);
   }
 
-  isStale(): boolean {
-    return this.inputs.isStale();
+  /** 全城的起点：连着路、有人住的住宅，加上外来车流的起点。 */
+  *countOrigins(): TrafficSteps<number> {
+    const { index } = this.inputs.places;
+    let homes = 0;
+    yield* this.eachHome((slot) => {
+      const home = index.all[slot];
+      if (home && this.inputs.placeAt(slot).door.tile >= 0 && countResidents(home) > 0) homes += 1;
+    });
+    const externalTiles = new Set(
+      this.inputs.externalRoutes.map(({ from }) => from.door.tile).filter((tile) => tile >= 0),
+    );
+    return homes + externalTiles.size;
   }
 
-  /** 逐步做准备，每一步的工作量都很小。 */
-  *steps(): Generator<undefined, void> {
-    for (const row of this.state.jobAssignments) {
-      this.choices.push(chooseCommute(row, this.service, this.driveTimes));
-      if (this.choices.length % ROWS_PER_STEP === 0) yield;
-    }
+  /** 按各门口的车次给每个大区选代表节点。 */
+  *pickCenters(): TrafficSteps<ZoneCenters> {
     const picker = new ZoneCenterPicker();
     yield* this.eachHome((slot) => {
       this.countHomeTrips(slot, picker);
     });
     this.countOtherDoors(picker);
-    const centers = picker.pick(this.inputs.places.network);
     yield;
+    return yield* picker.pick(this.inputs.places.network);
+  }
+
+  *planTrips(centers: ZoneCenters): TrafficSteps {
     yield* this.eachHome((slot) => {
       this.addCommutes(slot, centers);
       this.addRewardTrips(slot, centers);
     });
     yield* this.addShoppingTrips(centers);
     this.addExternalTrips(centers);
+    yield;
   }
 
-  /** 把结果写回城市状态：发布前一天的，开始新的一天。 */
-  commit(dayIndex: number): void {
-    const { state, publication } = this;
-    state.jobAssignments.forEach((row, i) => {
-      const choice = this.choices[i];
-      if (!choice) return;
-      row.transitRatioBps = choice.transitRatioBps;
-      row.commuteMinutes = choice.commuteMinutes;
-    });
-    markJobAssignmentsDirty(state);
-    state.traffic = { published: publication, day: this.createDay(dayIndex) };
-    state.trafficVersion += 1;
-  }
-
-  private createDay(dayIndex: number): TrafficDayProgress {
-    return {
-      dayIndex,
-      zoneTrips: this.table.zoneTrips,
-      doors: this.table.toDoorTrips(),
-      placed: createZeroLoads(this.inputs.places.network.keys),
-      costBasis: this.publication.loads,
-      zoneTimes: createUnreachableZoneTimes(),
-      zoneTiles: new Uint32Array(TRAFFIC_ZONE_PAIR_COUNT),
-      directCommutes: [],
-      completedRounds: 0,
-      completedZones: 0,
-      localHour: 0,
-      localResidentialId: 0,
-      routedTrips: 0,
-      unroutedTrips: this.unroutedTrips,
-    };
-  }
-
-  private *eachHome(visit: (slot: number) => void): Generator<undefined, void> {
+  private eachHome(visit: (slot: number) => void): TrafficSteps {
     const { residentialSlots } = this.inputs.places.index;
-    for (let i = 0; i < residentialSlots.length; i++) {
+    return forEachInSteps(residentialSlots.length, (i) => {
       visit(i32At(residentialSlots, i));
-      if (i % ROWS_PER_STEP === ROWS_PER_STEP - 1) yield;
-    }
+    });
   }
 
   private commuteRoundTrips(rowIndex: number): number {
-    return countCommuteRoundTrips(this.choices[rowIndex]?.drivers ?? 0, this.config);
+    return countCommuteRoundTrips(u32At(this.drivers, rowIndex), this.config);
   }
 
   private countHomeTrips(slot: number, picker: ZoneCenterPicker): void {
@@ -243,8 +276,8 @@ export class DayPlan {
     }
   }
 
-  /** 家门口的车次逐栋记；去哪个商场按组攒起来再分，一组只分摊一次。 */
-  private *addShoppingTrips(centers: ZoneCenters): Generator<undefined, void> {
+  /** 家门口的车次逐栋记；去哪个商场按组攒起来再分，一组只分摊一次，分摊和登记各算一步。 */
+  private *addShoppingTrips(centers: ZoneCenters): TrafficSteps {
     const mallTrips = new MallTrips(this.inputs.demand, centers);
     const batches = new Map<number, { readonly slot: number; readonly roundTrips: number }[]>();
     yield* this.eachHome((slot) => {
@@ -255,14 +288,16 @@ export class DayPlan {
       addToGroup(batches, mallTrips.groupKey(slot), { slot, roundTrips: cross });
     });
     for (const batch of batches.values()) {
+      yield;
       const total = batch.reduce((sum, { roundTrips }) => sum + roundTrips, 0);
       const slot = batch[0]?.slot ?? -1;
       const homeZone = this.inputs.placeAt(slot).door.zone;
-      for (const mall of mallTrips.assign(slot, 'cross', total)) {
+      const trips = mallTrips.assign(slot, 'cross', total);
+      yield;
+      for (const mall of trips) {
         this.table.addZoneRoundTrips(homeZone, mall.door.zone, mall.roundTrips);
         this.table.addDoorTrips(mall, mall.roundTrips, mall.roundTrips);
       }
-      yield;
     }
   }
 
@@ -276,4 +311,84 @@ export class DayPlan {
       this.table.addDoorTrips(to, 0, trips);
     }
   }
+}
+
+function* publishFinishedDay(
+  { traffic: { day, published } }: CitySimState,
+  network: TrafficNetwork,
+): TrafficSteps<TrafficPublication> {
+  if (!day) return published;
+  const loads = yield* prepareAlignedLoads(day.placed, network);
+  yield;
+  return {
+    loads,
+    intersections: collectIntersectionLoads(network, loads),
+    zoneTimes: day.zoneTimes,
+    routedTrips: day.routedTrips,
+    unroutedTrips: day.unroutedTrips,
+  };
+}
+
+/** 准备好、还没写回的一天。 */
+export interface DayPlan {
+  /** 把结果写回城市状态：发布前一天的，开始新的一天。 */
+  readonly commit: (dayIndex: number) => void;
+}
+
+function commitPlan(
+  state: CitySimState,
+  commutes: CommuteColumns,
+  published: TrafficPublication,
+  day: TrafficDayProgress,
+): void {
+  state.jobAssignments.forEach((row, i) => {
+    row.transitRatioBps = commutes.transitRatioBps[i] ?? 0;
+    row.commuteMinutes = commutes.commuteMinutes[i] ?? 0;
+  });
+  markJobAssignmentsDirty(state);
+  state.traffic = { published, day };
+  state.trafficVersion += 1;
+}
+
+/** 逐步准备当天的分配；中途城里变了，要丢掉重来。 */
+export function* prepareDayPlan(
+  state: CitySimState,
+  externalTrips: readonly ExternalTrip[],
+  config: BalanceConfig,
+): TrafficSteps<DayPlan> {
+  const inputs = yield* prepareTrafficInputs(state, externalTrips, config);
+  const { network } = inputs.places;
+  const published = yield* publishFinishedDay(state, network);
+  yield;
+  const costs = yield* prepareTrafficCosts(state, network, published.loads, config);
+  yield;
+  const service = yield* prepareTransitService(state, inputs.places, costs, config);
+  const driveTimes = state.traffic.day && (yield* prepareDriveTimes(state.traffic.day));
+  const commutes = yield* chooseCommutes(state, service, driveTimes);
+
+  const planner = new TripPlanner(inputs, commutes.drivers, config);
+  const originCount = yield* planner.countOrigins();
+  const isDoorToDoor = originCount <= config.traffic.doorToDoorMaxOrigins;
+  yield* planner.planTrips(isDoorToDoor ? createNoCenters() : yield* planner.pickCenters());
+  const day: Omit<TrafficDayProgress, 'dayIndex'> = {
+    isDoorToDoor,
+    zoneTrips: planner.table.zoneTrips,
+    doors: yield* planner.table.toDoorTrips(),
+    placed: createZeroLoads(network.keys),
+    costBasis: published.loads,
+    zoneTimes: createUnreachableZoneTimes(),
+    zoneTiles: new Uint32Array(TRAFFIC_ZONE_PAIR_COUNT),
+    directCommutes: [],
+    completedRounds: 0,
+    completedZones: 0,
+    localHour: 0,
+    localResidentialId: 0,
+    routedTrips: 0,
+    unroutedTrips: planner.unroutedTrips,
+  };
+  return {
+    commit: (dayIndex) => {
+      commitPlan(state, commutes, published, { ...day, dayIndex });
+    },
+  };
 }

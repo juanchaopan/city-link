@@ -13,10 +13,16 @@ import {
   loadAt,
   runTraffic,
   runTrafficDay,
+  ZONED_CONFIG,
 } from './traffic-test-kit';
 import { getTrafficLoadView } from './traffic-views';
 import { createTransitTestCity, layRoad } from './transit-test-kit';
 import type { Point, TransitTestCity } from './transit-test-kit';
+
+const MODES = [
+  { mode: '逐户找路', config: BALANCE_CONFIG_V1 },
+  { mode: '按大区汇总', config: ZONED_CONFIG },
+];
 
 /** 摆一座占 1 格、已经在用的奖励建筑。 */
 function addReward(state: CitySimState, subtype: string, [anchorX, anchorY]: Point): void {
@@ -61,14 +67,14 @@ describe('跨区车流', () => {
   it('每轮放三分之一，余数放最后一轮，第二天第 0 小时才发布', () => {
     const { state } = createCorridorCity(50);
     const placed = [7, 15, 23].map((hour) => {
-      runTraffic(state, hour);
+      runTraffic(state, hour, [], ZONED_CONFIG);
       return placedAt(state, [30, 20]);
     });
     // 每天来回 100 个车次，两个方向各 50：每轮每个方向 16、16、18
     expect(placed).toEqual([32, 64, 100]);
     expect(loadAt(state, [30, 20])).toBe(0);
 
-    runTraffic(state, 24);
+    runTraffic(state, 24, [], ZONED_CONFIG);
     expect(loadAt(state, [30, 20])).toBe(100);
     // 门口到代表节点的一段也有这些车
     expect(loadAt(state, [10, 20])).toBe(100);
@@ -78,8 +84,8 @@ describe('跨区车流', () => {
   it('修一条替代路线后，原路段的负荷下降，两条路加起来仍是全部的车', () => {
     const city = createCorridorCity(1_000);
     const { state } = city;
-    runTrafficDay(state, 0);
-    runTrafficDay(state, 1);
+    runTrafficDay(state, 0, [], ZONED_CONFIG);
+    runTrafficDay(state, 1, [], ZONED_CONFIG);
     const before = loadAt(state, [30, 20]);
     expect(before).toBe(2_000);
 
@@ -87,8 +93,8 @@ describe('跨区车流', () => {
       [14, 24],
       [46, 24],
     ]);
-    runTrafficDay(state, 2);
-    runTrafficDay(state, 3);
+    runTrafficDay(state, 2, [], ZONED_CONFIG);
+    runTrafficDay(state, 3, [], ZONED_CONFIG);
     const after = loadAt(state, [30, 20]);
     expect(after).toBeLessThan(before);
     expect(loadAt(state, [30, 24])).toBe(before - after);
@@ -96,9 +102,9 @@ describe('跨区车流', () => {
 
   it('当天中途拆掉的公司，剩下的车次不再分配', () => {
     const { state, workId } = createCorridorCity(30);
-    runTraffic(state, 7);
+    runTraffic(state, 7, [], ZONED_CONFIG);
     removeBuilding(state, workId);
-    runTraffic(state, 23);
+    runTraffic(state, 23, [], ZONED_CONFIG);
     expect(placedAt(state, [30, 20])).toBe(20);
   });
 });
@@ -159,7 +165,7 @@ describe('区内车流', () => {
   });
 });
 
-describe('车从哪来', () => {
+describe.each(MODES)('车从哪来（$mode）', ({ config }) => {
   it('上下班、购物、奖励建筑和外来车加起来，等于放上路网和没有路可走的车次', () => {
     const city = createCorridorCity(30);
     const { state } = city;
@@ -175,11 +181,12 @@ describe('车从哪来', () => {
     const island = addBuilding(state, { at: [102, 101], type: 'industrial', people: 5 });
     addCommute(state, homes[0] ?? 0, island, 5);
     const fromTile = tileIndexOf(4, 20);
-    runTrafficDay(state, 0, [
+    const externalTrips = [
       { fromTile, toTile: tileIndexOf(60, 20), trips: 71 },
       { fromTile, toTile: tileIndexOf(12, 20), trips: 13 },
       { fromTile, toTile: tileIndexOf(110, 100), trips: 9 },
-    ]);
+    ];
+    runTrafficDay(state, 0, externalTrips, config);
 
     // 一星住户每人每天 0.4 个购物车次：60 人 24 个，两栋 33 人各四舍五入成 14 个
     const shopping = 24 + 14 * 2;
@@ -191,19 +198,19 @@ describe('车从哪来', () => {
   it('外来车只算单程', () => {
     const { state } = createCorridorCity(0);
     const trip = { fromTile: tileIndexOf(4, 20), toTile: tileIndexOf(60, 20), trips: 71 };
-    runTrafficDay(state, 0, [trip]);
-    const link = getTrafficLoadView(state, BALANCE_CONFIG_V1).links.find(({ tiles }) =>
+    runTrafficDay(state, 0, [trip], config);
+    const link = getTrafficLoadView(state, config).links.find(({ tiles }) =>
       tiles.includes(tileIndexOf(30, 20)),
     );
     expect([link?.forward, link?.backward].sort()).toEqual([0, 71]);
   });
-});
 
-describe('通行时间和拥堵', () => {
   it('通勤时间按发布的路程更新，堵车时更长', () => {
     const minutesFor = (commuters: number): number => {
       const { state } = createCorridorCity(commuters);
-      runTrafficDay(state);
+      // 逐户找路时，第二天才按第一天发布的负荷算时间
+      runTrafficDay(state, 0, [], config);
+      runTrafficDay(state, 1, [], config);
       return state.jobAssignments[0]?.commuteMinutes ?? 0;
     };
     const quiet = minutesFor(10);
@@ -211,7 +218,9 @@ describe('通行时间和拥堵', () => {
     expect(quiet).toBe(40);
     expect(minutesFor(1_500)).toBeGreaterThan(quiet);
   });
+});
 
+describe('拥堵', () => {
   it('堵车的路段给周围加尾气，不堵时没有', () => {
     const exhaustFor = (commuters: number): number => {
       const { state, terrain } = createCorridorCity(commuters);
@@ -239,7 +248,7 @@ describe('通行时间和拥堵', () => {
   });
 });
 
-describe('当天改了路', () => {
+describe.each(MODES)('当天改了路（$mode）', ({ config }) => {
   /** 干道中间多一个路口，做到上午时改路，返回当时和当天的负荷。 */
   function runWithChange(change: (city: TransitTestCity) => void): readonly number[] {
     const city = createCorridorCity(200);
@@ -248,10 +257,10 @@ describe('当天改了路', () => {
       [30, 20],
       [30, 28],
     ]);
-    runTraffic(state, 9);
+    runTraffic(state, 9, [], config);
     change(city);
     const midday = placedAt(state, [25, 20]);
-    runTraffic(state, 24);
+    runTraffic(state, 24, [], config);
     return [midday, loadAt(state, [25, 20]), loadAt(state, [35, 20])];
   }
 
@@ -280,7 +289,7 @@ describe('当天改了路', () => {
       [14, 24],
       [46, 24],
     ]);
-    runTraffic(state, 9);
+    runTraffic(state, 9, [], config);
     const before = placedAt(state, [30, 20]);
     expect(before).toBeGreaterThan(0);
 

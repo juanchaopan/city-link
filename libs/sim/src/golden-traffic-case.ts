@@ -1,9 +1,11 @@
 /**
- * 金标准套件的交通用例：跨区和区内分配、替代路线、公交和地铁换乘、坐车比例、外来车和中途存档。
+ * 金标准套件的交通用例：逐户找路和按大区汇总两种做法，替代路线、公交和地铁换乘、坐车比例、
+ * 外来车和中途存档。
  */
 
 import { previewBusLine } from './bus-line-planner';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
+import type { BalanceConfig } from './config/types';
 import { sha256Hex } from './crypto';
 import { previewMetroLine } from './metro-line-planner';
 import {
@@ -29,6 +31,12 @@ const HOURS_PER_DAY = 24;
 const FIRST_HOME_ID = 1_000;
 const FIRST_WORK_ID = 2_000;
 const RELOAD_HOUR = 61;
+
+/** 让这座小城也按大区汇总出行，用大城的算法。 */
+const ZONED_CONFIG: BalanceConfig = {
+  ...BALANCE_CONFIG_V1,
+  traffic: { ...BALANCE_CONFIG_V1.traffic, doorToDoorMaxOrigins: 0 },
+};
 
 const EXTERNAL_TRIPS: readonly ExternalTrip[] = [
   { fromTile: tileIndexOf(104, 120), toTile: tileIndexOf(170, 120), trips: 90 },
@@ -119,6 +127,11 @@ function openLines(state: CitySimState, terrain: SimTerrainView, scheduler: SimS
   scheduler.tick(state, 1_000_000);
 }
 
+const saveCity = (state: CitySimState): Uint8Array => encodeCitySave(exportCitySave(state)).bytes;
+
+const loadCity = (bytes: Uint8Array): CitySimState =>
+  loadCitySaveIntoState(decodeCitySave(bytes), BALANCE_CONFIG_V1, CITY_LEVEL);
+
 function summarize(state: CitySimState): readonly unknown[] {
   const { links, intersections, unroutedTrips } = getTrafficLoadView(state, BALANCE_CONFIG_V1);
   return [
@@ -138,44 +151,53 @@ function summarize(state: CitySimState): readonly unknown[] {
 }
 
 /** 逐小时做到第 `endHour` 小时；到 `RELOAD_HOUR` 时存档再读档，后面用读出来的城市做。 */
-function runHours(start: CitySimState, fromHour: number, endHour: number): CitySimState {
-  const createAssigner = (): TrafficAssigner =>
-    new TrafficAssigner(BALANCE_CONFIG_V1, () => EXTERNAL_TRIPS);
+function runHours(
+  start: CitySimState,
+  fromHour: number,
+  endHour: number,
+  config: BalanceConfig,
+): CitySimState {
+  const createAssigner = (): TrafficAssigner => new TrafficAssigner(config, () => EXTERNAL_TRIPS);
   let state = start;
   let assigner = createAssigner();
   for (let hour = fromHour; hour <= endHour; hour++) {
     assigner.run(state, hour, () => true);
     if (hour !== RELOAD_HOUR) continue;
-    const { bytes } = encodeCitySave(exportCitySave(state));
-    state = loadCitySaveIntoState(decodeCitySave(bytes), BALANCE_CONFIG_V1, CITY_LEVEL);
+    state = loadCity(saveCity(state));
     assigner = createAssigner();
   }
   return state;
 }
 
-/** 在独立的城市里做五天分配，第二天修一条替代路线，返回参与哈希的结果。 */
-export function runGoldenTrafficScenario(
-  terrain: SimTerrainView,
-  scheduler: SimScheduler,
-): Record<string, unknown> {
-  const city = createCity();
-  openLines(city, terrain, scheduler);
-  runHours(city, 0, HOURS_PER_DAY);
+/** 做五天分配，第二天修一条替代路线。 */
+function runFiveDays(city: CitySimState, config: BalanceConfig): Record<string, unknown> {
+  runHours(city, 0, HOURS_PER_DAY, config);
   const firstDay = summarize(city);
 
   layLine(city, [106, 115], [1, 0], 63);
-  const state = runHours(city, HOURS_PER_DAY + 1, HOURS_PER_DAY * 5);
-  const query = new TrafficFlowQuery(
-    state,
-    { kind: 'object', objectId: FIRST_WORK_ID },
-    BALANCE_CONFIG_V1,
-  );
+  const state = runHours(city, HOURS_PER_DAY + 1, HOURS_PER_DAY * 5, config);
+  const target = { kind: 'object', objectId: FIRST_WORK_ID } as const;
+  const query = new TrafficFlowQuery(state, target, config, EXTERNAL_TRIPS);
   query.run(() => true);
   return {
     firstDay,
     lastDay: summarize(state),
     flowLines: query.getLines(),
     jobAssignments: state.jobAssignments,
-    saveHash: sha256Hex(encodeCitySave(exportCitySave(state)).bytes),
+    saveHash: sha256Hex(saveCity(state)),
+  };
+}
+
+/** 同一座独立的城市用两种找路的做法各做一遍，返回参与哈希的结果。 */
+export function runGoldenTrafficScenario(
+  terrain: SimTerrainView,
+  scheduler: SimScheduler,
+): Record<string, unknown> {
+  const city = createCity();
+  openLines(city, terrain, scheduler);
+  const bytes = saveCity(city);
+  return {
+    doorToDoor: runFiveDays(loadCity(bytes), BALANCE_CONFIG_V1),
+    zoned: runFiveDays(loadCity(bytes), ZONED_CONFIG),
   };
 }

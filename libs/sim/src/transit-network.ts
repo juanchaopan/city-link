@@ -16,6 +16,8 @@ import { tileXOf, tileYOf } from './terrain-view';
 import { getLinkTime } from './traffic-costs';
 import type { TrafficCosts } from './traffic-costs';
 import { findRoadStep } from './traffic-path';
+import { finishSteps } from './traffic-steps';
+import type { TrafficSteps } from './traffic-steps';
 import { listOperatingTransitLines, listRectTiles } from './transit-lines';
 import type { TransitMode } from './transit-lines';
 
@@ -160,12 +162,13 @@ type TransitLayout = Pick<
   'lines' | 'stops' | 'nodeLine' | 'nodeStop' | 'nodesByStop'
 >;
 
-function addRideEdges(
+/** 每做完一条线停一次。 */
+function* addRideEdges(
   edges: readonly TransitEdge[][],
   { lines }: TransitLayout,
   costs: TrafficCosts,
   config: BalanceConfig,
-): void {
+): TrafficSteps {
   let firstNode = 0;
   for (const line of lines) {
     const base = firstNode;
@@ -177,6 +180,7 @@ function addRideEdges(
       edges[to]?.push({ target: from, time, section });
     });
     firstNode += stopCount;
+    yield;
   }
 }
 
@@ -230,11 +234,7 @@ function listStops(lines: readonly SyncTransitLine[]): TransitStop[] {
   });
 }
 
-function buildTransitNetwork(
-  lines: readonly SyncTransitLine[],
-  costs: TrafficCosts,
-  config: BalanceConfig,
-): TransitNetwork {
+function layOutNodes(lines: readonly SyncTransitLine[]): TransitLayout {
   const stops = listStops(lines);
   const keyOf = (mode: TransitMode, tile: number): number =>
     TRANSIT_MODE_BIT[mode] * SIM_TILE_COUNT + tile;
@@ -249,17 +249,28 @@ function buildTransitNetwork(
   nodes.forEach(({ stop }, node) => {
     addToGroup(nodeGroups, stop, node);
   });
-  const layout: TransitLayout = {
+  return {
     lines,
     stops,
     nodeLine: Int32Array.from(nodes, ({ line }) => line),
     nodeStop: Int32Array.from(nodes, ({ stop }) => stop),
     nodesByStop: stops.map((_, stop) => nodeGroups.get(stop) ?? []),
   };
-  const edges = nodes.map((): TransitEdge[] => []);
-  addRideEdges(edges, layout, costs, config);
+}
+
+function* buildTransitNetwork(
+  lines: readonly SyncTransitLine[],
+  costs: TrafficCosts,
+  config: BalanceConfig,
+): TrafficSteps<TransitNetwork> {
+  const layout = layOutNodes(lines);
+  yield;
+  const nodeCount = layout.nodeLine.length;
+  const edges = Array.from({ length: nodeCount }, (): TransitEdge[] => []);
+  yield* addRideEdges(edges, layout, costs, config);
   addTransferEdges(edges, layout, config);
-  return { ...layout, nodeCount: nodes.length, edges, treeByStop: new Map() };
+  yield;
+  return { ...layout, nodeCount, edges, treeByStop: new Map() };
 }
 
 interface TransitCacheEntry {
@@ -269,12 +280,12 @@ interface TransitCacheEntry {
 
 const TRANSIT_CACHE = new WeakMap<TrafficCosts, TransitCacheEntry>();
 
-/** 按给定的通行时间建站点图；没有正常运营的线路时返回 null。 */
-export function getTransitNetwork(
+/** 逐步按给定的通行时间建站点图；没有正常运营的线路时返回 null。中途线路变了，要丢掉重来。 */
+export function* prepareTransitNetwork(
   state: CitySimState,
   costs: TrafficCosts,
   config: BalanceConfig,
-): TransitNetwork | null {
+): TrafficSteps<TransitNetwork | null> {
   const { transitLinesVersion } = state;
   const cached = TRANSIT_CACHE.get(costs);
   if (cached?.transitLinesVersion === transitLinesVersion) return cached.network;
@@ -282,9 +293,18 @@ export function getTransitNetwork(
     state.transitLines.size === 0
       ? []
       : listOperatingTransitLines(state).filter(({ suspended }) => !suspended);
-  const network = lines.length > 0 ? buildTransitNetwork(lines, costs, config) : null;
+  const network = lines.length > 0 ? yield* buildTransitNetwork(lines, costs, config) : null;
   TRANSIT_CACHE.set(costs, { transitLinesVersion, network });
   return network;
+}
+
+/** 按给定的通行时间建站点图，一次做完。 */
+export function getTransitNetwork(
+  state: CitySimState,
+  costs: TrafficCosts,
+  config: BalanceConfig,
+): TransitNetwork | null {
+  return finishSteps(prepareTransitNetwork(state, costs, config));
 }
 
 function buildTransitTree(network: TransitNetwork, originStop: number): TransitTree {
@@ -330,4 +350,13 @@ export function getTransitTree(network: TransitNetwork, originStop: number): Tra
   const tree = buildTransitTree(network, originStop);
   network.treeByStop.set(originStop, tree);
   return tree;
+}
+
+/** 每个站各算一次出发的走法，算完一个站停一次。 */
+export function* prepareTransitTrees(network: TransitNetwork): TrafficSteps {
+  for (let stop = 0; stop < network.stops.length; stop++) {
+    if (network.treeByStop.has(stop)) continue;
+    getTransitTree(network, stop);
+    yield;
+  }
 }

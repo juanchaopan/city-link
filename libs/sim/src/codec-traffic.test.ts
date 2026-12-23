@@ -53,6 +53,7 @@ function makeDay(patch: Partial<TrafficDayProgress> = {}): TrafficDayProgress {
   zoneTiles[2] = 41;
   return {
     dayIndex: 6,
+    isDoorToDoor: false,
     zoneTrips,
     doors: makeDoors([0, 900], [12, 40], [12, 41]),
     placed: makeLoads(FIRST, SECOND, ELEVATED),
@@ -85,9 +86,20 @@ function makeState(day: TrafficDayProgress | null = makeDay()): TrafficState {
   };
 }
 
+/** 空的发布结果后面接上伪造的当天进度，依次是轮数、大区数、小时和是否不分大区。 */
+function forgeDay(...head: readonly number[]): Uint8Array {
+  const empty = encodeTrafficSection(createEmptyTrafficState());
+  const forged = new Uint8Array(empty.byteLength + head.length);
+  forged.set(empty);
+  forged[empty.byteLength - 1] = 1;
+  forged.set(head, empty.byteLength);
+  return forged;
+}
+
 describe('codec-traffic', () => {
   it('空状态、没有当天进度和做到一半的状态都无损往返', () => {
-    for (const state of [createEmptyTrafficState(), makeState(null), makeState()]) {
+    const doorToDoor = makeState(makeDay({ isDoorToDoor: true }));
+    for (const state of [createEmptyTrafficState(), makeState(null), makeState(), doorToDoor]) {
       expect(decodeTrafficSection(encodeTrafficSection(state))).toEqual(state);
     }
   });
@@ -138,12 +150,9 @@ describe('codec-traffic', () => {
     trailing.set(good);
     expect(() => decodeTrafficSection(trailing)).toThrow(/Trailing bytes/);
 
-    // 有当天进度的空发布结果后面紧跟轮数、大区数、小时三个字节
-    const empty = encodeTrafficSection(createEmptyTrafficState());
-    const forged = new Uint8Array(empty.byteLength + 3);
-    forged.set(empty);
-    forged[empty.byteLength - 1] = 1;
-    forged[empty.byteLength + 1] = 65;
-    expect(() => decodeTrafficSection(forged)).toThrow(/completedZones out of range/);
+    expect(() => decodeTrafficSection(forgeDay(0, 65, 0, 0))).toThrow(
+      /completedZones out of range/,
+    );
+    expect(() => decodeTrafficSection(forgeDay(0, 0, 0, 2))).toThrow(/isDoorToDoor out of range/);
   });
 });

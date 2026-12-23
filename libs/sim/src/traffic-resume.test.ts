@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
+import type { BalanceConfig } from './config/types';
 import {
   decodeCitySave,
   encodeCitySave,
@@ -10,7 +11,7 @@ import type { CitySimState } from './sim-state';
 import { tileIndexOf } from './terrain-view';
 import { TrafficAssigner } from './traffic-assigner';
 import type { ExternalTrip } from './traffic-inputs';
-import { addBuilding, addCommute } from './traffic-test-kit';
+import { addBuilding, addCommute, ZONED_CONFIG } from './traffic-test-kit';
 import { createTransitTestCity, layRoad, openLine, planBus, planMetro } from './transit-test-kit';
 
 const CITY_LEVEL = 8;
@@ -60,9 +61,6 @@ function createMixedCity(): CitySimState {
   return state;
 }
 
-const createAssigner = (): TrafficAssigner =>
-  new TrafficAssigner(BALANCE_CONFIG_V1, () => EXTERNAL_TRIPS);
-
 function reload(state: CitySimState): CitySimState {
   const { bytes } = encodeCitySave(exportCitySave(state));
   return loadCitySaveIntoState(decodeCitySave(bytes), BALANCE_CONFIG_V1, CITY_LEVEL);
@@ -77,9 +75,11 @@ function progressOf({ traffic: { day } }: CitySimState): string {
 
 /** 逐小时做完两天；`hasTime` 让它停下时，进度每有变化就交给 `onProgress`，可以换一份状态接着做。 */
 function runHourByHour(
+  config: BalanceConfig,
   hasTime: () => boolean,
   onProgress: (state: CitySimState) => CitySimState = (state) => state,
 ): CitySimState {
+  const createAssigner = (): TrafficAssigner => new TrafficAssigner(config, () => EXTERNAL_TRIPS);
   let state = createMixedCity();
   let assigner = createAssigner();
   for (let hour = 0; hour <= LAST_HOUR; hour++) {
@@ -97,16 +97,20 @@ function runHourByHour(
 
 const resultOf = ({ traffic, jobAssignments }: CitySimState): unknown => [traffic, jobAssignments];
 
-describe('交通分配的分片和存档', () => {
-  const whole = runHourByHour(() => true);
+describe.each([
+  { mode: '逐户找路', config: BALANCE_CONFIG_V1, isDoorToDoor: true, minReloads: 25 },
+  { mode: '按大区汇总', config: ZONED_CONFIG, isDoorToDoor: false, minReloads: 50 },
+])('交通分配的分片和存档（$mode）', ({ config, isDoorToDoor, minReloads }) => {
+  const whole = runHourByHour(config, () => true);
 
   it('每一步都停下，和一次做完的结果相同', () => {
     let steps = 0;
-    const sliced = runHourByHour(() => {
+    const sliced = runHourByHour(config, () => {
       steps += 1;
       return false;
     });
     expect(steps).toBeGreaterThan(50);
+    expect(whole.traffic.day?.isDoorToDoor).toBe(isDoorToDoor);
     expect(whole.traffic.published.routedTrips).toBeGreaterThan(0);
     expect(resultOf(sliced)).toEqual(resultOf(whole));
   });
@@ -114,13 +118,14 @@ describe('交通分配的分片和存档', () => {
   it('每做完一个大区或一栋住宅就存档再读档，和不中断的结果相同', () => {
     let reloads = 0;
     const resumed = runHourByHour(
+      config,
       () => false,
       (state) => {
         reloads += 1;
         return reload(state);
       },
     );
-    expect(reloads).toBeGreaterThan(50);
+    expect(reloads).toBeGreaterThan(minReloads);
     // 没有负荷的路段不写进存档，两边都过一遍存档再比
     expect(resultOf(reload(resumed))).toEqual(resultOf(reload(whole)));
   });

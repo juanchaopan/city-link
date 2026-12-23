@@ -251,7 +251,8 @@ export type {
   TransitUsageView,
 } from './traffic-views';
 export { MAX_FLOW_LINES, TrafficFlowQuery } from './traffic-flow-query';
-export type { TrafficFlowLine, TrafficFlowTarget } from './traffic-flow-query';
+export type { TrafficFlowLine } from './traffic-flow-query';
+export type { TrafficFlowTarget } from './traffic-road-selection';
 export {
   classifyParkVariant,
   classifyWasteSiteVariant,

@@ -84,6 +84,12 @@ export interface TrafficPublication {
 export interface TrafficDayProgress {
   /** 从建城起算的第几个游戏日。 */
   readonly dayIndex: number;
+  /**
+   * 当天是否不分大区，全部出行都从门口到门口找路。
+   *
+   * 第 0 小时按起点数判断一次，当天盖楼、拆楼都不再变，否则同一批车会按两种办法各放一遍。
+   */
+  readonly isDoorToDoor: boolean;
   /** 当天的跨区出行表（车次折算成 PCU）。 */
   zoneTrips: Uint32Array;
   doors: DoorTrips;
@@ -92,7 +98,7 @@ export interface TrafficDayProgress {
   /**
    * 当前通行时间所依据的负荷。
    *
-   * 通行时间每轮做完才更新一次，而区内出行和本轮已做完的大区一直在往 `placed` 里加，
+   * 通行时间每轮做完才更新一次，而逐户的出行和本轮已做完的大区一直在往 `placed` 里加，
    * 单凭 `placed` 还原不出当前的通行时间；存下依据，轮次中间读档后才能得到和不中断相同的结果。
    */
   costBasis: LinkLoads;
@@ -100,7 +106,7 @@ export interface TrafficDayProgress {
   readonly zoneTimes: Uint32Array;
   /** 和 `zoneTimes` 同一条路的格数，用来算油费。 */
   readonly zoneTiles: Uint32Array;
-  /** 当天已找过路的区内通勤，按处理的先后排列。 */
+  /** 当天从门口到门口找过路的通勤，按处理的先后排列。 */
   readonly directCommutes: DirectCommute[];
   /** 已做完的跨区分配轮数。 */
   completedRounds: number;
@@ -108,7 +114,7 @@ export interface TrafficDayProgress {
   completedZones: number;
   /** 正在做的游戏小时；24 表示当天全部做完。 */
   localHour: number;
-  /** 这个小时里最后做完区内出行的住宅编号，0 表示还没开始。 */
+  /** 这个小时里最后做完逐户出行的住宅编号，0 表示还没开始。 */
   localResidentialId: number;
   routedTrips: number;
   unroutedTrips: number;

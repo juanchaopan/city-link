@@ -5,6 +5,7 @@ import { validateBalanceConfig } from './validate-schema';
 
 interface RawTraffic {
   trafficZoneSize: unknown;
+  doorToDoorMaxOrigins: unknown;
   rewardBuildingDailyTrips: Record<string, unknown>;
 }
 
@@ -35,6 +36,17 @@ describe('交通分组校验', () => {
       }),
     ).toContainEqual(
       expect.objectContaining({ path: 'traffic.trafficZoneSize', code: 'CONSTRAINT' }),
+    );
+  });
+
+  it('逐户找路的起点数可以是 0，为负数时报错', () => {
+    const issuesWith = (value: number): readonly ValidationIssue[] =>
+      issuesAfter((traffic) => {
+        traffic.doorToDoorMaxOrigins = value;
+      });
+    expect(issuesWith(0)).toEqual([]);
+    expect(issuesWith(-1)).toContainEqual(
+      expect.objectContaining({ path: 'traffic.doorToDoorMaxOrigins', code: 'RANGE' }),
     );
   });
 

@@ -2,86 +2,159 @@
 
 import { i32At } from './sim-helpers';
 import type { DayContext } from './traffic-day-context';
-import { addArcLoad, shareOfRound } from './traffic-loads';
+import { addArcTrips, shareOfRound } from './traffic-loads';
 import { NOT_REACHED } from './traffic-search';
 import type { TrafficSearch } from './traffic-search';
 import { TRAFFIC_ZONE_COUNT } from './traffic-state';
-import type { LinkLoads, TrafficDayProgress } from './traffic-state';
-import type { TrafficSteps, TrafficWorkspace } from './traffic-workspace';
+import type { TrafficDayProgress } from './traffic-state';
+import { forEachInSteps } from './traffic-steps';
+import type { TrafficSteps } from './traffic-steps';
+import type { TrafficFrame, TrafficWorkspace } from './traffic-workspace';
+import { takeShare, TreeTrips } from './traffic-zone-access';
+import type { ZoneAccess } from './traffic-zone-access';
 
-/** 沿一次最短路的树累加从起点开出去和开回起点的车次，再一次放到路上。 */
-class TreeFlow {
-  private readonly search: TrafficSearch;
-  private readonly loads: LinkLoads;
-  private readonly away: Float64Array;
-  private readonly back: Float64Array;
+/** 一步处理几个大区的门口车次。 */
+const ACCESS_ZONES_PER_STEP = 8;
+/** 一步处理开往几个大区的车次。 */
+const TARGETS_PER_STEP = 32;
 
-  constructor(search: TrafficSearch, loads: LinkLoads) {
-    this.search = search;
-    this.loads = loads;
-    this.away = new Float64Array(search.time.length);
-    this.back = new Float64Array(search.time.length);
-  }
-
-  addAtNode(node: number, away: number, back: number): void {
-    this.away[node] = (this.away[node] ?? 0) + away;
-    this.back[node] = (this.back[node] ?? 0) + back;
-  }
-
-  addAtDoor(tile: number, away: number, back: number): void {
-    const approach = this.search.approach(tile);
-    if (!approach) return;
-    if (approach.arcCode >= 0) this.addOnArc(approach.arcCode, away, back);
-    this.addAtNode(approach.viaNode, away, back);
-  }
-
-  /** 从最远的节点往回加，每个节点的车次并到上一个节点；最先走到的是起点，不用再往回。 */
-  place(): void {
-    const { settled, settledCount, parentNode, parentArcCode } = this.search;
-    for (let i = settledCount - 1; i > 0; i--) {
-      const node = i32At(settled, i);
-      const away = this.away[node] ?? 0;
-      const back = this.back[node] ?? 0;
-      if (away + back === 0) continue;
-      this.addOnArc(i32At(parentArcCode, node), away, back);
-      this.addAtNode(i32At(parentNode, node), away, back);
-    }
-  }
-
-  private addOnArc(arcCode: number, away: number, back: number): void {
-    addArcLoad(this.loads, arcCode, away);
-    addArcLoad(this.loads, arcCode ^ 1, back);
-  }
+/** 这一轮要做的一个大区。 */
+interface ZoneJob {
+  readonly zone: number;
+  readonly isLastRound: boolean;
+  /** 一批车次里这一轮放多少。 */
+  readonly share: (total: number) => number;
 }
 
 function isReached({ time }: TrafficSearch, node: number): boolean {
   return node >= 0 && i32At(time, node) !== NOT_REACHED;
 }
 
-/** 放这一轮从这个大区开出去的车次，以及本区各门口和代表节点之间的车次。 */
-function placeRound(
-  day: TrafficDayProgress,
-  context: DayContext,
-  search: TrafficSearch,
-  { zone, rounds }: { readonly zone: number; readonly rounds: number },
-): void {
-  const share = (total: number): number => shareOfRound(total, day.completedRounds, rounds);
-  const flow = new TreeFlow(search, day.placed);
-  for (let target = 0; target < TRAFFIC_ZONE_COUNT; target++) {
-    const trips = share(context.tripsBetween(zone, target));
-    if (trips === 0) continue;
-    const node = i32At(context.centers.node, target);
-    if (isReached(search, node)) {
-      flow.addAtNode(node, trips, 0);
-      day.routedTrips += trips;
-    } else {
-      day.unroutedTrips += trips;
+/** 做一个大区时每段路要加减的车次，下标的含义同 `TrafficNetwork.arcCode`；全部算完才加到负荷上。 */
+class ArcChanges {
+  readonly trips: Float64Array;
+
+  constructor(linkCount: number) {
+    this.trips = new Float64Array(linkCount * 2);
+  }
+
+  add(arcCode: number, trips: number): void {
+    this.trips[arcCode] = (this.trips[arcCode] ?? 0) + trips;
+  }
+}
+
+/** 放这一轮各门口和代表节点之间的车次；全城各大区一起放，后面抵消来回时两段都已经在路上。 */
+function placeAccess(
+  changes: ArcChanges,
+  zones: readonly ZoneAccess[],
+  { share }: ZoneJob,
+): TrafficSteps {
+  const placeZone = (zone: number): void => {
+    for (const [arcCode, leg] of zones[zone]?.arcs ?? []) {
+      changes.add(arcCode, share(leg.beyondInbound + leg.onInbound));
+      changes.add(arcCode ^ 1, share(leg.beyondOutbound + leg.onOutbound));
+    }
+  };
+  return forEachInSteps(zones.length, placeZone, ACCESS_ZONES_PER_STEP);
+}
+
+/** 把从一个大区开出去的车次放到代表节点之间的路上，并抵消两头和门口那一段来回走的部分。 */
+class TrunkPlacer {
+  routedTrips = 0;
+  unroutedTrips = 0;
+  private readonly changes: ArcChanges;
+  private readonly search: TrafficSearch;
+  private readonly from: ZoneAccess;
+  private readonly trunk: TreeTrips;
+  /** 快到终点时来回走的车次，按路段记。 */
+  private readonly turnedBack = new Map<number, number>();
+
+  constructor(changes: ArcChanges, search: TrafficSearch, from: ZoneAccess) {
+    this.changes = changes;
+    this.search = search;
+    this.from = from;
+    this.trunk = new TreeTrips(search);
+  }
+
+  /** 加上开往一个大区的车次；`center` 是那个大区的代表节点。 */
+  addTarget(center: number, trips: number, to: ZoneAccess): void {
+    if (trips === 0) return;
+    if (!isReached(this.search, center)) {
+      this.unroutedTrips += trips;
+      return;
+    }
+    this.routedTrips += trips;
+    this.trunk.add(center, trips);
+    this.cancelArrivals(center, trips, to);
+  }
+
+  place(): void {
+    this.trunk.forEachArc((arcCode, trips) => {
+      const passing = trips - (this.turnedBack.get(arcCode) ?? 0);
+      const { beyondOutbound, onOutbound } = this.from.at(arcCode);
+      const beyond = takeShare(passing, beyondOutbound, this.from.outbound);
+      // 起点就在这段路上时直接朝目的地开，只去掉先开到代表节点的那一趟
+      const on = takeShare(passing, onOutbound, this.from.outbound);
+      this.changes.add(arcCode, passing - beyond);
+      this.changes.add(arcCode ^ 1, -beyond - on);
+    });
+  }
+
+  /** 从终点的代表节点往回看，哪几段路要再倒着开一次。 */
+  private cancelArrivals(center: number, trips: number, to: ZoneAccess): void {
+    const { parentArcCode, parentNode } = this.search;
+    for (let node = center; ; node = i32At(parentNode, node)) {
+      const arcCode = i32At(parentArcCode, node);
+      if (arcCode < 0) return;
+      const { beyondInbound, onInbound } = to.at(arcCode ^ 1);
+      const beyond = takeShare(trips, beyondInbound, to.inbound);
+      // 终点就在这段路上时开到就停：主干的一段留下，只去掉倒着开的；起点在更前面的车走不到这里
+      const on = takeShare(trips, onInbound, to.inbound);
+      const passing = on - takeShare(on, this.from.at(arcCode).beyondOutbound, this.from.outbound);
+      this.changes.add(arcCode ^ 1, -beyond - passing);
+      if (beyond === 0) return;
+      this.turnedBack.set(arcCode, (this.turnedBack.get(arcCode) ?? 0) + beyond);
     }
   }
-  for (const { door, outbound, inbound } of context.doorsByZone[zone] ?? []) {
-    flow.addAtDoor(door.tile, share(inbound), share(outbound));
-  }
-  flow.place();
+}
+
+/** 一个大区算好、还没写进当天进度的结果。 */
+interface ZoneResult {
+  readonly context: DayContext;
+  readonly changes: ArcChanges;
+  /** 找到的路和从这个大区开出去的车次；没有车要开出去时为 null。 */
+  readonly trunk: { readonly search: TrafficSearch; readonly placer: TrunkPlacer } | null;
+}
+
+/** 算一个大区；没有事可做时返回 null。 */
+function* computeZone(
+  workspace: TrafficWorkspace,
+  frame: TrafficFrame,
+  job: ZoneJob,
+): TrafficSteps<ZoneResult | null> {
+  const { context, router } = frame;
+  const { zone, isLastRound, share } = job;
+  const access = yield* workspace.prepareAccess(frame);
+  const from = access[zone];
+  const center = i32At(context.centers.node, zone);
+  // 前几轮不用管没有车次的大区；最后一轮要给每个门口算开车时间
+  const hasTrunk = center >= 0 && (isLastRound || (from?.outbound ?? 0) > 0);
+  if (!hasTrunk && zone !== 0) return null;
+  const changes = new ArcChanges(router.costs.network.linkCount);
+  if (zone === 0) yield* placeAccess(changes, access, job);
+  if (!hasTrunk || !from) return { context, changes, trunk: null };
+  const search = yield* router.searchFromNode(center);
+  const placer = new TrunkPlacer(changes, search, from);
+  const addTarget = (target: number): void => {
+    const to = access[target];
+    if (!to) return;
+    const trips = share(context.tripsBetween(zone, target));
+    placer.addTarget(i32At(context.centers.node, target), trips, to);
+  };
+  yield* forEachInSteps(access.length, addTarget, TARGETS_PER_STEP);
+  placer.place();
+  yield;
+  return { context, changes, trunk: { search, placer } };
 }
 
 /** 记下代表节点到各大区、到本区各门口的时间和格数，第二天算开车时间用。 */
@@ -115,20 +188,17 @@ export function* assignZone(
 ): TrafficSteps<boolean> {
   const { day } = workspace;
   const isLastRound = day.completedRounds === rounds - 1;
-  const search = yield* workspace.searchCity({
-    locate: ({ centers, doorsByZone }) => {
-      // 前几轮不用管没有车次的大区；最后一轮要给每个门口算开车时间
-      const isNeeded =
-        isLastRound || doorsByZone[zone]?.some((door) => door.outbound + door.inbound > 0);
-      return isNeeded ? i32At(centers.node, zone) : -1;
-    },
-    begin: (target, node) => {
-      target.beginAtNode(node);
-    },
-  });
-  if (!search) return false;
-  const context = workspace.getContext();
-  placeRound(day, context, search, { zone, rounds });
-  if (isLastRound) recordTimes(day, context, search, zone);
-  return true;
+  const share = (total: number): number => shareOfRound(total, day.completedRounds, rounds);
+  const result = yield* workspace.compute((frame) =>
+    computeZone(workspace, frame, { zone, isLastRound, share }),
+  );
+  if (result) addArcTrips(day.placed, result.changes.trips);
+  if (result?.trunk) {
+    const { search, placer } = result.trunk;
+    day.routedTrips += placer.routedTrips;
+    day.unroutedTrips += placer.unroutedTrips;
+    if (isLastRound) recordTimes(day, result.context, search, zone);
+  }
+  day.completedZones = zone + 1;
+  return result !== null;
 }

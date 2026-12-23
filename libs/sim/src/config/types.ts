@@ -711,6 +711,8 @@ export interface TransitChoiceConfig {
 export interface TrafficBalanceConfig {
   /** 跨区出行汇总用的大区边长（格）。 */
   readonly trafficZoneSize: number;
+  /** 有人住的住宅加上外来车流的起点不超过这么多个时，全城的出行都从门口到门口找路。 */
+  readonly doorToDoorMaxOrigins: number;
   readonly dailyAssignmentIterations: number;
   readonly pcuConversion: PcuConversionConfig;
   /** 副作用带车流的奖励建筑每天的附加车次（往返合计），键是奖励建筑编号。 */

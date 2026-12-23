@@ -9,6 +9,8 @@ import { countRiders, findCommuteDoors, findCommuteJourney } from './traffic-com
 import type { CommuteDoors, TransitService } from './traffic-commuters';
 import { TRAFFIC_ZONE_COUNT, UNREACHABLE_ZONE_TIME } from './traffic-state';
 import type { DirectCommute, TrafficDayProgress } from './traffic-state';
+import { forEachInSteps } from './traffic-steps';
+import type { TrafficSteps } from './traffic-steps';
 import type { TransitJourney } from './transit-journey';
 
 const BPS = 10_000;
@@ -32,15 +34,17 @@ export interface CommuteChoice {
 /** 前一天分配里各条通勤路线开车的时间和路程。 */
 export class DriveTimes {
   private readonly day: TrafficDayProgress;
-  private readonly directByHome = new Map<number, DirectCommute[]>();
-  private readonly doorRowByObject = new Map<number, number>();
+  private readonly directByHome: ReadonlyMap<number, readonly DirectCommute[]>;
+  private readonly doorRowByObject: ReadonlyMap<number, number>;
 
-  constructor(day: TrafficDayProgress) {
+  constructor(
+    day: TrafficDayProgress,
+    directByHome: ReadonlyMap<number, readonly DirectCommute[]>,
+    doorRowByObject: ReadonlyMap<number, number>,
+  ) {
     this.day = day;
-    for (const commute of day.directCommutes) {
-      addToGroup(this.directByHome, commute.residentialId, commute);
-    }
-    day.doors.objectId.forEach((objectId, row) => this.doorRowByObject.set(objectId, row));
+    this.directByHome = directByHome;
+    this.doorRowByObject = doorRowByObject;
   }
 
   /** 查不到时返回 undefined：前一天没有路，或者前一天做完以后才找到这份工作。 */
@@ -66,6 +70,21 @@ export class DriveTimes {
       u32At(accessTiles, homeRow) + u32At(zoneTiles, pair) + u32At(accessTiles, workRow);
     return { time, tiles };
   }
+}
+
+/** 逐步把前一天的开车时间按住宅和对象编好索引。 */
+export function* prepareDriveTimes(day: TrafficDayProgress): TrafficSteps<DriveTimes> {
+  const { directCommutes, doors } = day;
+  const directByHome = new Map<number, DirectCommute[]>();
+  yield* forEachInSteps(directCommutes.length, (i) => {
+    const commute = directCommutes[i];
+    if (commute) addToGroup(directByHome, commute.residentialId, commute);
+  });
+  const doorRowByObject = new Map<number, number>();
+  yield* forEachInSteps(doors.objectId.length, (row) => {
+    doorRowByObject.set(u32At(doors.objectId, row), row);
+  });
+  return new DriveTimes(day, directByHome, doorRowByObject);
 }
 
 /** 花费折成时间：收入越低，同样的花费折得越多。 */

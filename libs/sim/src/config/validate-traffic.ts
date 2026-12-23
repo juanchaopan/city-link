@@ -227,6 +227,7 @@ export function validateTrafficGroup(
     traffic,
     [
       ['trafficZoneSize', 1, 256],
+      ['doorToDoorMaxOrigins', 0, 65_536],
       ['dailyAssignmentIterations', 1, 100],
     ],
     'traffic',

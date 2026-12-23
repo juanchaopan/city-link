@@ -463,6 +463,7 @@ export const BALANCE_CONFIG_V1: BalanceConfig = deepFreeze({
 
   traffic: {
     trafficZoneSize: 32,
+    doorToDoorMaxOrigins: 512,
     dailyAssignmentIterations: 3,
     pcuConversion: {
       commuteCarTripsPerWorker: 2,

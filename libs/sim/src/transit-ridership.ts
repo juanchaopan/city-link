@@ -14,17 +14,18 @@ import {
   getPublishedCosts,
 } from './traffic-commuters';
 import type { TransitService } from './traffic-commuters';
-import { addArcLoad, shareOfRound } from './traffic-loads';
+import type { RouteTrips } from './traffic-loads';
 import type { TrafficNetwork } from './traffic-network';
 import { findRoadStep } from './traffic-path';
 import type { TrafficPlaces } from './traffic-places';
-import type { LinkLoads } from './traffic-state';
+import { finishSteps, forEachInSteps } from './traffic-steps';
+import type { TrafficSteps } from './traffic-steps';
 import { listTransitRides } from './transit-journey';
 import type { TransitJourney } from './transit-journey';
 import type { TransitNetwork } from './transit-network';
 
-/** 每处理这么多行停一次，让调用方看还有没有时间。 */
-const ROWS_PER_STEP = 128;
+/** 查一组人的坐法比较费时间，一批少做一些。 */
+const COMMUTES_PER_STEP = 64;
 
 /** 全城每天坐车的人，来回算两次。 */
 export interface TransitRidership {
@@ -62,10 +63,10 @@ function addCommuters(
 }
 
 /** 逐步统计坐车的人；没有正常运营的线路时结果为 null。 */
-export function* accumulateRidership(
+function* accumulateRidership(
   service: TransitService,
   rows: readonly JobAssignmentRow[],
-): Generator<undefined, TransitRidership | null> {
+): TrafficSteps<TransitRidership | null> {
   const { network, places } = service;
   if (!network) return null;
   const ridership: TransitRidership = {
@@ -74,16 +75,15 @@ export function* accumulateRidership(
     sectionRiders: network.lines.map((line) => new Uint32Array(line.stops.length)),
     stopRiders: new Uint32Array(network.stops.length),
   };
-  let visited = 0;
-  for (const row of rows) {
-    if (row.transitRatioBps === 0) continue;
+  const addRow = (i: number): void => {
+    const row = rows[i];
+    if (!row || row.transitRatioBps === 0) return;
     const doors = findCommuteDoors(places, row);
     const journey = doors && findCommuteJourney(service, doors);
     const riders = countRiders(row.count, row.transitRatioBps, journey);
     if (journey && riders > 0) addCommuters(ridership, journey, riders);
-    visited += 1;
-    if (visited % ROWS_PER_STEP === 0) yield;
-  }
+  };
+  yield* forEachInSteps(rows.length, addRow, COMMUTES_PER_STEP);
   return ridership;
 }
 
@@ -95,17 +95,6 @@ interface RidershipCacheEntry {
 }
 
 const RIDERSHIP_CACHE = new WeakMap<TransitNetwork, RidershipCacheEntry>();
-
-function computeRidership(
-  service: TransitService,
-  rows: readonly JobAssignmentRow[],
-): TransitRidership | null {
-  const steps = accumulateRidership(service, rows);
-  for (;;) {
-    const step = steps.next();
-    if (step.done) return step.value;
-  }
-}
 
 /** 全城每条线和每个站每天坐车的人；没有正常运营的线路时返回 null。 */
 export function getTransitRidership(
@@ -124,7 +113,7 @@ export function getTransitRidership(
   ) {
     return cached.ridership;
   }
-  const ridership = computeRidership(service, rows);
+  const ridership = finishSteps(accumulateRidership(service, rows));
   if (ridership) {
     RIDERSHIP_CACHE.set(network, { rows, jobAssignmentsVersion, places, ridership });
   }
@@ -149,26 +138,26 @@ function listLineArcs(network: TrafficNetwork, { path }: SyncTransitLine): numbe
 }
 
 /**
- * 把公交车这一轮的车流加到沿线的路上，去程和回程各一半。
+ * 逐条线算公交车自己一整天的车次和经过的路，去程和回程各一半。
  *
  * 发多少班由最挤的一段决定，因为每班车都跑完全程。
  */
-export function placeBusLoads(
-  placed: LinkLoads,
+export function* routeBuses(
+  service: TransitService,
+  rows: readonly JobAssignmentRow[],
   roads: TrafficNetwork,
-  ridership: TransitRidership,
-  round: { readonly index: number; readonly count: number },
   config: BalanceConfig,
-): void {
+): TrafficSteps<RouteTrips[]> {
+  const ridership = yield* accumulateRidership(service, rows);
   const { busPassengerCapacity, busPcu } = config.traffic.pcuConversion;
-  ridership.network.lines.forEach((line, i) => {
-    if (line.mode !== 'bus') return;
+  const routes: RouteTrips[] = [];
+  for (const [i, line] of (ridership?.network.lines ?? []).entries()) {
+    if (!ridership || line.mode !== 'bus') continue;
     const buses = ceilDiv(getPeakSectionRiders(ridership, i), busPassengerCapacity);
-    const trips = shareOfRound(floorDiv(buses * busPcu + 1, 2), round.index, round.count);
-    if (trips === 0) return;
-    for (const arcCode of listLineArcs(roads, line)) {
-      addArcLoad(placed, arcCode, trips);
-      addArcLoad(placed, arcCode ^ 1, trips);
-    }
-  });
+    const trips = floorDiv(buses * busPcu + 1, 2);
+    if (trips === 0) continue;
+    routes.push({ arcCodes: listLineArcs(roads, line), along: trips, against: trips });
+    yield;
+  }
+  return routes;
 }

@@ -9,15 +9,24 @@ import type { SyncBuilding } from '@city-link/protocol';
 import type { BalanceConfig } from './config/types';
 import { floorDiv } from './fixed-math';
 import { addToGroup } from './grouping';
-import { apportionLargestRemainder, atZero, getConnectedRewardBuildings } from './sim-helpers';
+import {
+  apportionLargestRemainder,
+  atZero,
+  getConnectedRewardBuildings,
+  i32At,
+} from './sim-helpers';
 import type { CitySimState } from './sim-state';
 import { isObjectOperational } from './sync-costs';
 import { getFacilityDoor, relateDoors } from './traffic-places';
 import type { TrafficDoor, TrafficPlaces, TripRelation, ZoneCenters } from './traffic-places';
 import { TRAFFIC_ZONE_COUNT } from './traffic-state';
+import { forEachInSteps } from './traffic-steps';
+import type { TrafficSteps } from './traffic-steps';
 
 const BPS = 10_000;
 const STAR_COUNT = 4;
+const LINK_KEY_SPAN = 0x1_0000;
+const BUILDINGS_PER_STEP = 512;
 
 /** 一个去处。 */
 export interface TripPlace {
@@ -44,6 +53,11 @@ const RELATIONS: readonly TripRelation[] = ['direct', 'cross', 'none'];
 const sumFour = (values: readonly number[]): number =>
   values.reduce((sum, value) => sum + value, 0);
 
+/** 一栋住宅现在住着多少人。 */
+export function countResidents({ residentsByEdu }: SyncBuilding): number {
+  return sumFour(residentsByEdu);
+}
+
 /** 开车上班的人每天的来回数。 */
 export function countCommuteRoundTrips(drivers: number, config: BalanceConfig): number {
   return floorDiv(drivers * config.traffic.pcuConversion.commuteCarTripsPerWorker + 1, 2);
@@ -53,7 +67,7 @@ export function countCommuteRoundTrips(drivers: number, config: BalanceConfig): 
 function countShoppingRoundTrips(home: SyncBuilding, config: BalanceConfig): number {
   const { shoppingCarTripsPerResidentByStarBps } = config.traffic.pcuConversion;
   const tripBps = atZero(shoppingCarTripsPerResidentByStarBps, home.stars - 1);
-  return floorDiv(sumFour(home.residentsByEdu) * tripBps + BPS, BPS * 2);
+  return floorDiv(countResidents(home) * tripBps + BPS, BPS * 2);
 }
 
 function homeAt(
@@ -69,18 +83,6 @@ function homeAt(
 /** 门口在同一个大区、同一片路网上的住宅组号相同。 */
 function doorGroupKey({ zone, component }: TrafficDoor): number {
   return (component + 1) * TRAFFIC_ZONE_COUNT + zone;
-}
-
-function listMallsByStar(places: TrafficPlaces): Mall[][] {
-  const malls = Array.from({ length: STAR_COUNT }, (): Mall[] => []);
-  places.index.all.forEach((building, slot) => {
-    const isMall = building.type === 'commercial' && places.index.isMall[slot] === 1;
-    const door = places.doors[slot];
-    if (!isMall || !door || !isObjectOperational(building.status)) return;
-    const jobs = sumFour(building.jobsByStars);
-    if (jobs > 0) malls[building.stars - 1]?.push({ objectId: building.id, door, jobs });
-  });
-  return malls;
 }
 
 function listRewardVisits(
@@ -104,19 +106,25 @@ export class HouseholdDemand {
   /** 每座带车流的奖励建筑每天的来回总数。 */
   readonly rewards: readonly HomeTrip[];
   private readonly config: BalanceConfig;
-  private readonly homeGroups = new Map<number, HomeGroup>();
+  private readonly homeGroups: ReadonlyMap<number, HomeGroup>;
   /** 每座奖励建筑分给每一组住宅的来回数。 */
   private readonly rewardShares: readonly ReadonlyMap<HomeGroup, number>[];
   private readonly visitsByGroup = new Map<HomeGroup, readonly ReadonlyMap<number, number>[]>();
 
-  constructor(state: CitySimState, places: TrafficPlaces, config: BalanceConfig) {
+  constructor(
+    places: TrafficPlaces,
+    mallsByStar: readonly (readonly Mall[])[],
+    rewards: readonly HomeTrip[],
+    homeGroups: ReadonlyMap<number, HomeGroup>,
+    config: BalanceConfig,
+  ) {
     this.places = places;
+    this.mallsByStar = mallsByStar;
+    this.rewards = rewards;
+    this.homeGroups = homeGroups;
     this.config = config;
-    this.mallsByStar = listMallsByStar(places);
-    this.rewards = listRewardVisits(state, places, config);
-    if (this.rewards.length > 0) this.groupHomes();
-    const groups = [...this.homeGroups.values()];
-    this.rewardShares = this.rewards.map(({ roundTrips }) => {
+    const groups = [...homeGroups.values()];
+    this.rewardShares = rewards.map(({ roundTrips }) => {
       const residents = groups.map((group) => group.residents);
       const shares = apportionLargestRemainder(roundTrips, residents);
       return new Map(groups.map((group, i) => [group, atZero(shares, i)]));
@@ -148,30 +156,65 @@ export class HouseholdDemand {
 
   /** 先按人数分到各组，再在组里分到各住宅，不用给全城住宅排序。 */
   private spreadInGroup({ slots }: HomeGroup, roundTrips: number): Map<number, number> {
-    const residents = slots.map((slot) => sumFour(homeAt(this.places, slot).home.residentsByEdu));
+    const residents = slots.map((slot) => countResidents(homeAt(this.places, slot).home));
     const shares = apportionLargestRemainder(roundTrips, residents);
     return new Map(slots.map((slot, i) => [slot, atZero(shares, i)]));
   }
-
-  private groupHomes(): void {
-    for (const slot of this.places.index.residentialSlots) {
-      const { home, door } = homeAt(this.places, slot);
-      const residents = sumFour(home.residentsByEdu);
-      if (residents === 0) continue;
-      const key = doorGroupKey(door);
-      const group = this.homeGroups.get(key) ?? { slots: [], residents: 0 };
-      group.slots.push(slot);
-      group.residents += residents;
-      this.homeGroups.set(key, group);
-    }
-  }
 }
+
+function* listMallsByStar({ index, doors }: TrafficPlaces): TrafficSteps<Mall[][]> {
+  const malls = Array.from({ length: STAR_COUNT }, (): Mall[] => []);
+  const addMall = (slot: number): void => {
+    const building = index.all[slot];
+    const door = doors[slot];
+    if (index.isMall[slot] !== 1 || building?.type !== 'commercial' || !door) return;
+    if (!isObjectOperational(building.status)) return;
+    const jobs = sumFour(building.jobsByStars);
+    if (jobs > 0) malls[building.stars - 1]?.push({ objectId: building.id, door, jobs });
+  };
+  yield* forEachInSteps(index.count, addMall, BUILDINGS_PER_STEP);
+  return malls;
+}
+
+function* groupHomes(places: TrafficPlaces): TrafficSteps<Map<number, HomeGroup>> {
+  const groups = new Map<number, HomeGroup>();
+  const { residentialSlots } = places.index;
+  yield* forEachInSteps(residentialSlots.length, (i) => {
+    const slot = i32At(residentialSlots, i);
+    const { home, door } = homeAt(places, slot);
+    const residents = countResidents(home);
+    if (residents === 0) return;
+    const key = doorGroupKey(door);
+    const group = groups.get(key) ?? { slots: [], residents: 0 };
+    group.slots.push(slot);
+    group.residents += residents;
+    groups.set(key, group);
+  });
+  return groups;
+}
+
+/** 逐步统计全城住户的出行。 */
+export function* prepareHouseholdDemand(
+  state: CitySimState,
+  places: TrafficPlaces,
+  config: BalanceConfig,
+): TrafficSteps<HouseholdDemand> {
+  const mallsByStar = yield* listMallsByStar(places);
+  const rewards = listRewardVisits(state, places, config);
+  const homeGroups = rewards.length > 0 ? yield* groupHomes(places) : new Map<number, HomeGroup>();
+  return new HouseholdDemand(places, mallsByStar, rewards, homeGroups, config);
+}
+
+/** 一批购物来回按找路的办法分成的三份。 */
+type ShoppingSplit = Readonly<Record<TripRelation, number>>;
 
 /** 从同一个大区、同一片路网出发去某个星级的商场，按找路的办法分开。 */
 interface MallChoice {
   readonly byRelation: ReadonlyMap<TripRelation, readonly Mall[]>;
   /** 依次是 `RELATIONS` 三种办法的岗位总数。 */
   readonly weights: readonly number[];
+  /** 按来回数记下的分法；同一组里很多住宅的来回数一样。 */
+  readonly splits: Map<number, ShoppingSplit>;
 }
 
 /** 购物的来回分到哪些商场：按全城同星级商场的岗位数，路网不通的也占一份。 */
@@ -179,23 +222,40 @@ export class MallTrips {
   private readonly demand: HouseholdDemand;
   private readonly centers: ZoneCenters;
   private readonly choices = new Map<number, MallChoice>();
+  private readonly mallsByLink = new Map<number, Mall[]>();
 
   constructor(demand: HouseholdDemand, centers: ZoneCenters) {
     this.demand = demand;
     this.centers = centers;
+    for (const mall of demand.mallsByStar.flat()) {
+      if (mall.door.link >= 0) addToGroup(this.mallsByLink, mall.door.link, mall);
+    }
   }
 
-  /** 可以合在一起分摊的住宅组号相同。 */
+  /**
+   * 可以合在一起分摊的住宅组号相同。
+   *
+   * 一段路跨着两个大区时，路上的住宅去同一段路另一头的商场不走代表节点，和同区别的住宅要分开。
+   */
   groupKey(slot: number): number {
     const { home, door } = homeAt(this.demand.places, slot);
-    return doorGroupKey(door) * STAR_COUNT + home.stars - 1;
+    const isSplitLink = this.mallsByLink
+      .get(door.link)
+      ?.some((mall) => mall.door.zone !== door.zone);
+    const linkKey = isSplitLink ? door.link + 1 : 0;
+    return (doorGroupKey(door) * STAR_COUNT + home.stars - 1) * LINK_KEY_SPAN + linkKey;
   }
 
   /** 一栋住宅的购物来回按找路的办法分成三份。 */
-  split(slot: number): Readonly<Record<TripRelation, number>> {
-    const { weights } = this.getChoice(slot);
-    const shares = apportionLargestRemainder(this.demand.countShopping(slot), weights);
-    return { direct: atZero(shares, 0), cross: atZero(shares, 1), none: atZero(shares, 2) };
+  split(slot: number): ShoppingSplit {
+    const { weights, splits } = this.getChoice(slot);
+    const roundTrips = this.demand.countShopping(slot);
+    const known = splits.get(roundTrips);
+    if (known) return known;
+    const shares = apportionLargestRemainder(roundTrips, weights);
+    const split = { direct: atZero(shares, 0), cross: atZero(shares, 1), none: atZero(shares, 2) };
+    splits.set(roundTrips, split);
+    return split;
   }
 
   /** 把一批来回按岗位数分到同一种办法找路的各商场；`slot` 是这一批里任意一栋住宅。 */
@@ -223,7 +283,7 @@ export class MallTrips {
     const weights = RELATIONS.map((relation) =>
       (byRelation.get(relation) ?? []).reduce((sum, { jobs }) => sum + jobs, 0),
     );
-    const choice = { byRelation, weights };
+    const choice = { byRelation, weights, splits: new Map<number, ShoppingSplit>() };
     this.choices.set(key, choice);
     return choice;
   }

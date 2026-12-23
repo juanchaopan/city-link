@@ -4,9 +4,10 @@ import type { BalanceConfig, CongestionConfig } from './config/types';
 import { clampInt, floorDiv, mulDivFloor } from './fixed-math';
 import { getStateRewardMultiplyBps, i32At, u16At, u32At } from './sim-helpers';
 import type { CitySimState } from './sim-state';
-import { alignLoads, sumNodeLoads } from './traffic-loads';
+import { prepareAlignedLoads, sumNodeLoads } from './traffic-loads';
 import type { TrafficNetwork } from './traffic-network';
 import type { LinkLoads } from './traffic-state';
+import type { TrafficSteps } from './traffic-steps';
 
 const BPS = 10_000;
 
@@ -50,48 +51,50 @@ export function getLinkTime(
   return floorDiv(u16At(network.linkStepTime, link) * tiles * u32At(linkCongestionBps, link), BPS);
 }
 
-function computeArcTimes(costs: Omit<TrafficCosts, 'arcTime'>): Int32Array {
-  const { network, nodeDelay } = costs;
-  const linkTime = Int32Array.from(network.linkLength, (length, link) =>
-    getLinkTime(costs, link, length),
-  );
-  return Int32Array.from(
-    network.arcCode,
-    (code, arc) => i32At(linkTime, code >> 1) + i32At(nodeDelay, u32At(network.arcTarget, arc)),
-  );
+/** 逐项算出一列整数；`Int32Array.from` 带映射函数时要逐项走迭代器，几千项就明显变慢。 */
+function computeColumn(length: number, compute: (index: number) => number): Int32Array {
+  const column = new Int32Array(length);
+  for (let i = 0; i < length; i++) column[i] = compute(i);
+  return column;
 }
 
-function buildTrafficCosts(
+/** 路口、路段、每个走向的通行时间依次算，每算一两列停一次。 */
+function* buildTrafficCosts(
   network: TrafficNetwork,
   loads: LinkLoads,
   intersectionCapacityBps: number,
   config: BalanceConfig,
-): TrafficCosts {
+): TrafficSteps<TrafficCosts> {
   const { congestion } = config.traffic;
   const nodeLoads = sumNodeLoads(network, loads);
+  yield;
   const nodeCapacity = network.nodeCapacity.map((capacity) =>
     mulDivFloor(capacity, intersectionCapacityBps, BPS),
   );
   const nodeCongestionBps = nodeCapacity.map((capacity, node) =>
     computeCongestionBps(u32At(nodeLoads, node), capacity, congestion),
   );
-  const costs = {
-    network,
-    loads,
-    nodeCapacity,
-    nodeCongestionBps,
-    linkCongestionBps: network.linkCapacity.map((capacity, link) =>
-      computeCongestionBps(
-        u32At(loads.forward, link) + u32At(loads.backward, link),
-        capacity,
-        congestion,
-      ),
-    ),
-    nodeDelay: Int32Array.from(network.nodeDelay, (delay, node) =>
-      mulDivFloor(delay, u32At(nodeCongestionBps, node), BPS),
-    ),
-  };
-  return { ...costs, arcTime: computeArcTimes(costs) };
+  yield;
+  const nodeDelay = computeColumn(network.nodeDelay.length, (node) =>
+    mulDivFloor(network.nodeDelay[node] ?? 0, u32At(nodeCongestionBps, node), BPS),
+  );
+  const linkCongestionBps = network.linkCapacity.map((capacity, link) => {
+    const load = u32At(loads.forward, link) + u32At(loads.backward, link);
+    return computeCongestionBps(load, capacity, congestion);
+  });
+  yield;
+  const costs = { network, loads, nodeCapacity, nodeCongestionBps, linkCongestionBps, nodeDelay };
+  const linkTime = computeColumn(network.linkCount, (link) =>
+    getLinkTime(costs, link, u16At(network.linkLength, link)),
+  );
+  yield;
+  const arcTime = computeColumn(
+    network.arcCode.length,
+    (arc) =>
+      i32At(linkTime, u32At(network.arcCode, arc) >> 1) +
+      i32At(nodeDelay, u32At(network.arcTarget, arc)),
+  );
+  return { ...costs, arcTime };
 }
 
 interface CostsCacheEntry {
@@ -101,13 +104,13 @@ interface CostsCacheEntry {
 
 const COSTS_CACHE = new WeakMap<LinkLoads, CostsCacheEntry>();
 
-/** 一组负荷在当前路网上的通行时间；负荷、路网和路口加成都没变时复用上次的结果。`loads` 不能再被修改。 */
-export function getTrafficCosts(
+/** 逐步算一组负荷在当前路网上的通行时间；负荷、路网和路口加成都没变时复用上次的结果。`loads` 不能再被修改。 */
+export function* prepareTrafficCosts(
   state: CitySimState,
   network: TrafficNetwork,
   loads: LinkLoads,
   config: BalanceConfig,
-): TrafficCosts {
+): TrafficSteps<TrafficCosts> {
   const intersectionCapacityBps = getStateRewardMultiplyBps(state, 'intersection_capacity', config);
   const cached = COSTS_CACHE.get(loads);
   if (
@@ -116,12 +119,8 @@ export function getTrafficCosts(
   ) {
     return cached.costs;
   }
-  const costs = buildTrafficCosts(
-    network,
-    alignLoads(loads, network),
-    intersectionCapacityBps,
-    config,
-  );
+  const aligned = yield* prepareAlignedLoads(loads, network);
+  const costs = yield* buildTrafficCosts(network, aligned, intersectionCapacityBps, config);
   COSTS_CACHE.set(loads, { intersectionCapacityBps, costs });
   return costs;
 }

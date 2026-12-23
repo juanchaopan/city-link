@@ -197,6 +197,10 @@ function readDirectCommutes(reader: ByteReader): DirectCommute[] {
   }));
 }
 
+function readFlag(reader: ByteReader, label: string): boolean {
+  return assertInt(reader.readU8(), 1, label) === 1;
+}
+
 function assertStage(
   day: Pick<TrafficDayProgress, 'completedRounds' | 'completedZones' | 'localHour'>,
 ): void {
@@ -210,6 +214,7 @@ function writeDay(writer: ByteWriter, day: TrafficDayProgress): void {
   writer.writeU8(day.completedRounds);
   writer.writeU8(day.completedZones);
   writer.writeU8(day.localHour);
+  writer.writeU8(day.isDoorToDoor ? 1 : 0);
   writeCounter(writer, day.dayIndex, 'traffic.dayIndex');
   writeCounter(writer, day.localResidentialId, 'traffic.localResidentialId');
   writeCounter(writer, day.routedTrips, 'traffic.routedTrips');
@@ -232,6 +237,7 @@ function readDay(reader: ByteReader): TrafficDayProgress {
   assertStage(stage);
   return {
     ...stage,
+    isDoorToDoor: readFlag(reader, 'traffic.isDoorToDoor'),
     dayIndex: reader.readU32(),
     localResidentialId: reader.readU32(),
     routedTrips: reader.readU32(),

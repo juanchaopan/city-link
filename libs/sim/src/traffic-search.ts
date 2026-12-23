@@ -19,6 +19,9 @@ const NO_ARC = -1;
 /** 一批最多处理这么多个节点。 */
 const NODES_PER_BATCH = 256;
 
+/** 只找给定的几个节点时，每处理这么多个就看一次是否都走到了。 */
+const NODES_PER_CHECK = 16;
+
 /** 还没走到的节点的时间。 */
 export const NOT_REACHED = 0x7fff_ffff;
 
@@ -136,19 +139,24 @@ export class TrafficSearch {
   }
 
   /** 接着找一批节点；返回是否全部走完。 */
-  runBatch(): boolean {
-    for (let visited = 0; visited < NODES_PER_BATCH; visited++) {
-      const key = popMin(this.heap);
+  runBatch(nodesPerBatch = NODES_PER_BATCH): boolean {
+    const { heap, isSettled } = this;
+    for (let visited = 0; visited < nodesPerBatch; visited++) {
+      const key = popMin(heap);
       if (key === undefined) return true;
       const node = key % NODE_KEY_SPAN;
-      if (u8At(this.isSettled, node) === 0) this.settle(node);
+      if (isSettled[node] === 0) this.settle(node);
     }
-    return this.heap.length === 0;
+    return heap.length === 0;
   }
 
-  /** 一口气找完，只用在范围很小的时候。 */
-  runAll(): void {
-    while (!this.runBatch());
+  /** 接着找一批节点，给定的节点都走到了就提前停下；返回是否不用再找。 */
+  runBatchTowards(nodes: readonly number[]): boolean {
+    const isDone = (node: number): boolean => u8At(this.isSettled, node) === 1;
+    for (let visited = 0; visited < NODES_PER_BATCH; visited += NODES_PER_CHECK) {
+      if (nodes.every(isDone) || this.runBatch(NODES_PER_CHECK)) return true;
+    }
+    return false;
   }
 
   /** 到一个门口最快的走法；走不到时返回 undefined。 */
@@ -210,28 +218,33 @@ export class TrafficSearch {
   }
 
   private reach(node: number, time: number, tiles: number): void {
-    if (i32At(this.time, node) === NOT_REACHED) this.touched.push(node);
+    if (this.time[node] === NOT_REACHED) this.touched.push(node);
     this.time[node] = time;
     this.tiles[node] = tiles;
     pushMin(this.heap, time * NODE_KEY_SPAN + node);
   }
 
   private settle(node: number): void {
+    const { arcOffset } = this.costs.network;
     this.isSettled[node] = 1;
     this.settled[this.settledCount] = node;
     this.settledCount += 1;
+    const time = this.time[node] ?? 0;
+    const tiles = this.tiles[node] ?? 0;
+    const end = arcOffset[node + 1] ?? 0;
+    for (let arc = arcOffset[node] ?? 0; arc < end; arc++) this.followArc(arc, node, time, tiles);
+  }
+
+  /** 从刚走到的节点沿一段路往前看；一天要看几百万次，直接读数组比经过取值函数快。 */
+  private followArc(arc: number, node: number, nodeTime: number, nodeTiles: number): void {
     const { network, arcTime } = this.costs;
-    const nodeTime = i32At(this.time, node);
-    const end = u32At(network.arcOffset, node + 1);
-    for (let arc = u32At(network.arcOffset, node); arc < end; arc++) {
-      const next = u32At(network.arcTarget, arc);
-      const time = nodeTime + i32At(arcTime, arc);
-      if (time >= i32At(this.time, next)) continue;
-      if (this.zoneLimit !== null && u8At(this.nodeZone, next) !== this.zoneLimit) continue;
-      const code = u32At(network.arcCode, arc);
-      this.reach(next, time, i32At(this.tiles, node) + u16At(network.linkLength, code >> 1));
-      this.parentNode[next] = node;
-      this.parentArcCode[next] = code;
-    }
+    const next = network.arcTarget[arc] ?? 0;
+    const time = nodeTime + (arcTime[arc] ?? 0);
+    if (time >= (this.time[next] ?? 0)) return;
+    if (this.zoneLimit !== null && this.nodeZone[next] !== this.zoneLimit) return;
+    const code = network.arcCode[arc] ?? 0;
+    this.reach(next, time, nodeTiles + (network.linkLength[code >> 1] ?? 0));
+    this.parentNode[next] = node;
+    this.parentArcCode[next] = code;
   }
 }

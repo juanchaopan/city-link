@@ -2,19 +2,27 @@
 
 import type { SyncBuilding } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
+import type { BalanceConfig } from './config/types';
 import { allocateObjectId, markJobAssignmentsDirty, upsertBuilding } from './sim-state';
 import type { CitySimState } from './sim-state';
 import { tileIndexOf } from './terrain-view';
 import { TrafficAssigner } from './traffic-assigner';
 import { getPublishedCosts } from './traffic-commuters';
 import type { ExternalTrip } from './traffic-inputs';
-import { alignLoads } from './traffic-loads';
+import { prepareAlignedLoads } from './traffic-loads';
 import { getTrafficNetwork } from './traffic-network';
 import type { LinkLoads } from './traffic-state';
+import { finishSteps } from './traffic-steps';
 import { createTransitTestCity, layRoad } from './transit-test-kit';
 import type { Point, TransitTestCity } from './transit-test-kit';
 
 const HOURS_PER_DAY = 24;
+
+/** 再小的城也按大区汇总出行的配置，用几栋楼就能测大城的算法。 */
+export const ZONED_CONFIG: BalanceConfig = {
+  ...BALANCE_CONFIG_V1,
+  traffic: { ...BALANCE_CONFIG_V1.traffic, doorToDoorMaxOrigins: 0 },
+};
 
 /** 一栋占 1 格的楼的参数；没写的取能用的最简单的值。 */
 export interface TestBuilding {
@@ -72,8 +80,9 @@ export function runTraffic(
   state: CitySimState,
   gameHour: number,
   externalTrips: readonly ExternalTrip[] = [],
+  config: BalanceConfig = BALANCE_CONFIG_V1,
 ): void {
-  const assigner = new TrafficAssigner(BALANCE_CONFIG_V1, () => externalTrips);
+  const assigner = new TrafficAssigner(config, () => externalTrips);
   const hasAllTime = (): boolean => true;
   if (!state.traffic.day) {
     assigner.run(state, gameHour - (gameHour % HOURS_PER_DAY), hasAllTime);
@@ -86,15 +95,16 @@ export function runTrafficDay(
   state: CitySimState,
   dayIndex = 0,
   externalTrips: readonly ExternalTrip[] = [],
+  config: BalanceConfig = BALANCE_CONFIG_V1,
 ): void {
-  runTraffic(state, dayIndex * HOURS_PER_DAY + HOURS_PER_DAY - 1, externalTrips);
-  runTraffic(state, (dayIndex + 1) * HOURS_PER_DAY, externalTrips);
+  runTraffic(state, dayIndex * HOURS_PER_DAY + HOURS_PER_DAY - 1, externalTrips, config);
+  runTraffic(state, (dayIndex + 1) * HOURS_PER_DAY, externalTrips, config);
 }
 
 /** 经过一格的那段路上两个方向合计的负荷；这一格要在两个路口之间。 */
 export function loadAt(state: CitySimState, [x, y]: Point, loads?: LinkLoads): number {
   const network = getTrafficNetwork(state, BALANCE_CONFIG_V1);
-  const aligned = alignLoads(loads ?? state.traffic.published.loads, network);
+  const aligned = finishSteps(prepareAlignedLoads(loads ?? state.traffic.published.loads, network));
   const link = (network.tileLink[tileIndexOf(x, y)] ?? 0) - 1;
   if (link < 0) throw new Error(`这一格不是路：${String(x)}, ${String(y)}`);
   return (aligned.forward[link] ?? 0) + (aligned.backward[link] ?? 0);

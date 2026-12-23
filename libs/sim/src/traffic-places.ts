@@ -9,6 +9,7 @@ import {
   getCachedRoadTileGraphLookup,
   i32At,
   u16At,
+  u32At,
   u8At,
 } from './sim-helpers';
 import type { BuildingDenseIndex } from './sim-helpers';
@@ -18,6 +19,8 @@ import { tileXOf, tileYOf } from './terrain-view';
 import { getTileComponent, getTrafficNetwork, trafficZoneOfTile } from './traffic-network';
 import type { TrafficNetwork } from './traffic-network';
 import { TRAFFIC_ZONE_COUNT, TRAFFIC_ZONES_PER_SIDE } from './traffic-state';
+import { finishSteps, forEachInSteps } from './traffic-steps';
+import type { TrafficSteps } from './traffic-steps';
 
 const NO_TILE = -1;
 
@@ -25,6 +28,8 @@ const NO_TILE = -1;
 export interface TrafficDoor {
   /** 门口所在的路面格，没有连着路时为 -1。 */
   readonly tile: number;
+  /** 门口所在的路段，没有连着路时为 -1。 */
+  readonly link: number;
   readonly zone: number;
   /** 所在的连通片，没有连着路时为 -1。 */
   readonly component: number;
@@ -55,28 +60,41 @@ export type TripRelation = 'direct' | 'cross' | 'none';
 export function makeDoor(network: TrafficNetwork, tile: number): TrafficDoor {
   const component = tile < 0 ? -1 : getTileComponent(network, tile);
   return component < 0
-    ? { tile: NO_TILE, zone: 0, component }
-    : { tile, zone: trafficZoneOfTile(tile), component };
+    ? { tile: NO_TILE, link: -1, zone: 0, component }
+    : {
+        tile,
+        link: u32At(network.tileLink, tile) - 1,
+        zone: trafficZoneOfTile(tile),
+        component,
+      };
 }
 
 const PLACES_CACHE = new WeakMap<BuildingDenseIndex, TrafficPlaces>();
 
-/** 当前全城楼的门口；楼和路都没变时复用上次的结果。 */
-export function getTrafficPlaces(state: CitySimState, config: BalanceConfig): TrafficPlaces {
+/** 逐步查出当前全城楼的门口；楼和路都没变时复用上次的结果。中途楼或路变了，要丢掉重来。 */
+export function* prepareTrafficPlaces(
+  state: CitySimState,
+  config: BalanceConfig,
+): TrafficSteps<TrafficPlaces> {
   const network = getTrafficNetwork(state, config);
   const index = getBuildingDenseIndex(state);
   const cached = PLACES_CACHE.get(index);
   if (cached?.network === network) return cached;
   const lookup = getCachedRoadTileGraphLookup(state);
-  const doors = index.all.map((_, slot) =>
-    makeDoor(
-      network,
-      getCachedBuildingRoadContact(state, index, slot, lookup)?.roadTile ?? NO_TILE,
-    ),
-  );
+  yield;
+  const doors: TrafficDoor[] = [];
+  yield* forEachInSteps(index.count, (slot) => {
+    const contact = getCachedBuildingRoadContact(state, index, slot, lookup);
+    doors.push(makeDoor(network, contact?.roadTile ?? NO_TILE));
+  });
   const places = { network, index, doors };
   PLACES_CACHE.set(index, places);
   return places;
+}
+
+/** 当前全城楼的门口，一次做完。 */
+export function getTrafficPlaces(state: CitySimState, config: BalanceConfig): TrafficPlaces {
+  return finishSteps(prepareTrafficPlaces(state, config));
 }
 
 /** 一座设施的门口。 */
@@ -89,7 +107,15 @@ export function getFacilityDoor(
   return makeDoor(network, contact?.roadTile ?? NO_TILE);
 }
 
-/** 判断两个门口之间按哪种办法找路。 */
+/** 没有代表节点的大区表：所有出行都从门口到门口找路。 */
+export function createNoCenters(): ZoneCenters {
+  return {
+    component: new Int32Array(TRAFFIC_ZONE_COUNT).fill(-1),
+    node: new Int32Array(TRAFFIC_ZONE_COUNT).fill(-1),
+  };
+}
+
+/** 判断两个门口之间按哪种办法找路；在同一段路上时不用绕到代表节点。 */
 export function relateDoors(
   from: TrafficDoor,
   to: TrafficDoor,
@@ -97,10 +123,11 @@ export function relateDoors(
 ): TripRelation {
   const { component } = from;
   if (component < 0 || component !== to.component) return 'none';
+  if (from.zone === to.zone || from.link === to.link) return 'direct';
   const isAtCenters =
     i32At(centers.component, from.zone) === component &&
     i32At(centers.component, to.zone) === component;
-  return from.zone !== to.zone && isAtCenters ? 'cross' : 'direct';
+  return isAtCenters ? 'cross' : 'direct';
 }
 
 /** 在一片路网里找离大区中心最近的地面节点，距离相同取编号小的。 */
@@ -141,15 +168,16 @@ export class ZoneCenterPicker {
     byComponent?.set(component, (byComponent.get(component) ?? 0) + trips);
   }
 
-  pick(network: TrafficNetwork): ZoneCenters {
-    const component = new Int32Array(TRAFFIC_ZONE_COUNT).fill(-1);
-    const node = new Int32Array(TRAFFIC_ZONE_COUNT).fill(-1);
-    this.tripsByComponent.forEach((byComponent, zone) => {
+  /** 每选好一个大区停一次。 */
+  *pick(network: TrafficNetwork): TrafficSteps<ZoneCenters> {
+    const centers = createNoCenters();
+    for (const [zone, byComponent] of this.tripsByComponent.entries()) {
       const [busiest] = [...byComponent].sort((a, b) => b[1] - a[1] || a[0] - b[0]);
-      if (!busiest) return;
-      component[zone] = busiest[0];
-      node[zone] = findCenterNode(network, zone, busiest[0]);
-    });
-    return { component, node };
+      if (!busiest) continue;
+      centers.component[zone] = busiest[0];
+      centers.node[zone] = findCenterNode(network, zone, busiest[0]);
+      yield;
+    }
+    return centers;
   }
 }
