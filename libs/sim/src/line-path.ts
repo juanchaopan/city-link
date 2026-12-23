@@ -54,6 +54,7 @@ export interface PathPiece {
   readonly removed: boolean;
 }
 
+/** 线上一截的起止下标；一圈的线上跨过接头的一截，止点超出圈长。 */
 interface PathRange {
   readonly start: number;
   readonly end: number;
@@ -69,23 +70,39 @@ function findRange(path: readonly number[], part: readonly number[]): PathRange 
   return undefined;
 }
 
-/** 让 `part` 顺着走向出现在线里；圈改从 `part` 的第一格起头。线里没有这一截时返回 undefined。 */
-function alignPathTo(
-  tiles: readonly number[],
-  part: readonly number[],
-): readonly number[] | undefined {
-  for (const path of [tiles, [...tiles].reverse()]) {
-    if (findRange(path, part)) return path;
-    if (!isClosedPath(path)) continue;
-    const doubled = findRange([...path.slice(0, -1), ...path], part);
-    if (doubled) return rotateClosedPath(path, doubled.start);
-  }
-  return undefined;
+/** 顺着 `path` 的走向找一截；一圈的线首尾相接着找。 */
+function findRangeAround(path: readonly number[], part: readonly number[]): PathRange | undefined {
+  return findRange(isClosedPath(path) ? [...path.slice(0, -1), ...path] : path, part);
 }
 
 /** 判断一条线里有没有这一截，正反方向都算。 */
 export function containsSection(tiles: readonly number[], part: readonly number[]): boolean {
-  return alignPathTo(tiles, part) !== undefined;
+  return (
+    findRangeAround(tiles, part) !== undefined ||
+    findRangeAround(tiles, [...part].reverse()) !== undefined
+  );
+}
+
+/**
+ * 让一圈线从一处切口起头，要切的每一截因此都不跨接头。
+ *
+ * 优先选前面留着的切口，免得挨着的几截被接头分开；整圈都要切时，从哪个切口起头都一样。
+ */
+function rotateToCut(
+  path: readonly number[],
+  parts: readonly (readonly number[])[],
+): readonly number[] {
+  const ringLength = path.length - 1;
+  const ranges = parts.flatMap(
+    (part) => findRangeAround(path, part) ?? findRangeAround(path, [...part].reverse()) ?? [],
+  );
+  const isAfterKept = ({ start }: PathRange): boolean =>
+    ranges.every((other) => {
+      const offset = (start - other.start + ringLength) % ringLength;
+      return offset === 0 || offset > other.end - other.start;
+    });
+  const first = ranges.find(isAfterKept) ?? ranges[0];
+  return first ? rotateClosedPath(path, first.start % ringLength) : path;
 }
 
 function joinRanges(ranges: readonly PathRange[]): PathRange[] {
@@ -104,17 +121,19 @@ function joinRanges(ranges: readonly PathRange[]): PathRange[] {
 /**
  * 从线上切掉几截，挨着的几截合成一截；按走向列出切掉的和留下的，相邻两截共用切口那一格。
  *
- * 只剩一格的边角料不留；线里找不到要切的部分时返回空数组。
+ * 走向跟着第一截；只剩一格的边角料不留，线里找不到要切的部分时返回空数组。
  */
 export function cutPath(
   tiles: readonly number[],
   parts: readonly (readonly number[])[],
 ): PathPiece[] {
-  const path = alignPathTo(tiles, parts[0] ?? []);
-  if (!path) return [];
+  const isForward = findRangeAround(tiles, parts[0] ?? []) !== undefined;
+  const directed = isForward ? tiles : [...tiles].reverse();
+  const path = isClosedPath(directed) ? rotateToCut(directed, parts) : directed;
   const ranges = joinRanges(
     parts.flatMap((part) => findRange(path, part) ?? findRange(path, [...part].reverse()) ?? []),
   );
+  if (ranges.length === 0) return [];
   const pieces: PathPiece[] = [];
   let keptFrom = 0;
   const keepUntil = (end: number): void => {
