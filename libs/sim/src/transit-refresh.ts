@@ -4,6 +4,7 @@ import type { SyncTransitLine } from '@city-link/protocol';
 import { getBusRoadNetwork, isUsableBusRoute, planBusRoute } from './bus-route';
 import type { BusRoadNetwork } from './bus-route';
 import type { BalanceConfig } from './config/types';
+import { isSamePath } from './line-path';
 import { upsertTransitLine } from './sim-state';
 import type { CitySimState } from './sim-state';
 import { findMetroStationAtStop, listTransitLines } from './transit-lines';
@@ -28,15 +29,11 @@ interface RefreshPass {
   finished: boolean;
 }
 
-function isSameRoute(a: readonly number[], b: readonly number[]): boolean {
-  return a.length === b.length && a.every((tile, i) => tile === b[i]);
-}
-
 function rerouteBusLine(line: SyncTransitLine, network: BusRoadNetwork): SyncTransitLine {
   const route = planBusRoute(network, line.stops, line.loop);
   const suspended = !isUsableBusRoute(route);
   const path = suspended ? [] : [...route.path];
-  return suspended === line.suspended && isSameRoute(path, line.path)
+  return suspended === line.suspended && isSamePath(path, line.path)
     ? line
     : { ...line, suspended, path };
 }

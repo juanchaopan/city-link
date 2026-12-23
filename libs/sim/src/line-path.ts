@@ -1,4 +1,4 @@
-/** 一条路或铁轨的格子序列：走向、闭合判断、统一起头的一端，以及按走向切成几截。 */
+/** 一条路、铁轨或线路的格子序列：走向、比较、闭合判断、统一起头的一端，以及按走向切成几截。 */
 
 const MAP_ROW = 256;
 
@@ -17,6 +17,11 @@ export function tileStraightAhead(from: number, to: number): number | undefined 
   const y = 2 * (to >> 8) - (from >> 8);
   if (stepDir(from, to) < 0 || x < 0 || y < 0 || x >= MAP_ROW || y >= MAP_ROW) return undefined;
   return y * MAP_ROW + x;
+}
+
+/** 两串格子逐格相同，走向也相同。 */
+export function isSamePath(a: readonly number[], b: readonly number[]): boolean {
+  return a.length === b.length && a.every((tile, i) => tile === b[i]);
 }
 
 /** 绕成一圈的线首尾是同一格。 */

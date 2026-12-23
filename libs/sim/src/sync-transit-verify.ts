@@ -14,6 +14,7 @@ import type {
   SyncTransitLine,
 } from '@city-link/protocol';
 import type { BalanceConfig } from './config/types';
+import { isSamePath } from './line-path';
 import { getMetroStationRect, isSelfCrossing } from './metro-track';
 import { computeRoadBaseDurationSec } from './road-geometry';
 import { isObjectOperational } from './sync-costs';
@@ -96,10 +97,6 @@ function createLineBatchContext(params: LineApplyParams, clips: ClipCollector): 
   };
 }
 
-function isSamePath(a: SyncTransitLine, b: SyncTransitLine): boolean {
-  return a.path.length === b.path.length && a.path.every((tile, i) => tile === b.path[i]);
-}
-
 /** 走向里原来没有的格数，重复经过的只算一次。 */
 function countNewTiles(line: SyncTransitLine, prev: SyncTransitLine | undefined): number {
   const priorTiles = new Set(prev?.path);
@@ -129,7 +126,7 @@ function isMetroTrackValid(
   );
   const hasStations = line.suspended || line.stops.every((stop) => ctx.stationStops.has(stop));
   if (!passesStops || !hasStations) return false;
-  if (prev && isSamePath(prev, line)) return true;
+  if (prev && isSamePath(prev.path, line.path)) return true;
   return hasValidEnds(line) && !isSelfCrossing(line.path, line.loop);
 }
 
@@ -225,7 +222,7 @@ function updateUnbuiltLine(
   prev: SyncTransitLine,
   ctx: LineBatchContext,
 ): SyncTransitLine {
-  if (!isSamePath(line, prev)) {
+  if (!isSamePath(line.path, prev.path)) {
     ctx.clips.add('TRANSIT_LINE_REJECTED');
     return prev;
   }
@@ -337,7 +334,9 @@ function updateLine(
   const base: SyncTransitLine =
     prev.status === 'constructing' ? { ...prev, status: 'active' } : prev;
   if (line.status === 'upgrading') return startEdit(line, base, ctx);
-  if (line.mode === 'bus' || isSamePath(line, base)) return updateSameRoute(line, base, ctx);
+  if (line.mode === 'bus' || isSamePath(line.path, base.path)) {
+    return updateSameRoute(line, base, ctx);
+  }
   if (line.status === 'constructing') {
     ctx.clips.add('TRANSIT_LINE_REJECTED');
     return prev;

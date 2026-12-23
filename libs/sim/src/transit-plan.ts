@@ -4,6 +4,7 @@ import { MAX_TRANSIT_PATH_TILES, MAX_TRANSIT_STOPS_PER_LINE } from '@city-link/p
 import type { SyncTransitLine } from '@city-link/protocol';
 import type { BalanceConfig } from './config/types';
 import type { FacilityFootprintRect } from './facility-catalog';
+import { isSamePath } from './line-path';
 import { computeShortfall } from './plan-helpers';
 import type { CitySimState } from './sim-state';
 import {
@@ -109,17 +110,13 @@ export function resolveTransitLineTarget(
   };
 }
 
-function isSameTileList(a: readonly number[], b: readonly number[]): boolean {
-  return a.length === b.length && a.every((tile, i) => tile === b[i]);
-}
-
 function isUnchanged(existing: SyncTransitLine | undefined, draft: TransitPlanDraft): boolean {
   return (
     existing !== undefined &&
     !existing.suspended &&
     existing.loop === draft.loop &&
-    isSameTileList(existing.stops, draft.stops) &&
-    isSameTileList(existing.path, draft.pathTiles)
+    isSamePath(existing.stops, draft.stops) &&
+    isSamePath(existing.path, draft.pathTiles)
   );
 }
 

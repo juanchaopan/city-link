@@ -8,7 +8,7 @@
 import { addToGroup } from './grouping';
 import { isSingleTile, readLineTopology, splitAtBends } from './line-joints';
 import type { LineEnd, LineRecord, LineTopology } from './line-joints';
-import { orientPath, orientRing, stepDir } from './line-path';
+import { isSamePath, orientPath, orientRing, stepDir } from './line-path';
 import { tileEdgeKey } from './rail-network';
 
 /** 协议允许的单条路或铁轨的格数上限；接起来会超过时就不接。 */
@@ -341,10 +341,6 @@ function removeCoveredSingles(
         .map(([single]) => single);
       return { tiles, lines: new Set([...lines, ...covered]) };
     });
-}
-
-function isSamePath(a: readonly number[], b: readonly number[]): boolean {
-  return a.length === b.length && a.every((tile, i) => tile === b[i]);
 }
 
 interface NumberedChain {
