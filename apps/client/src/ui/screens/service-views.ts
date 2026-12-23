@@ -18,7 +18,7 @@ import { drawSatisfactionFaceGlyph, drawServiceIcon } from './zone-icons';
 
 const { color, fontSize, size, space } = tokens;
 
-/** 本文件负责渲染的四类数据视图（不含 `'none'` 与独立的 `'population'`）。 */
+/** 顶栏带返回和视图名的数据视图（不含 `'none'` 与独立的 `'population'`）。 */
 export type ActiveServiceDataViewMode = Exclude<DataViewMode, 'none' | 'population'>;
 
 /** 进入数据视图的来源层，用于左上角返回准确回到上一层。 */
@@ -42,6 +42,8 @@ const VIEW_TITLES: Readonly<Record<ActiveServiceDataViewMode, string>> = {
   utilities: '水电燃气',
   satisfaction: '满意度',
   environment: '环境',
+  traffic: '交通',
+  metro: '地铁',
 };
 
 const SATISFACTION_LEGEND_TIERS: readonly {
@@ -107,7 +109,7 @@ function drawViewTitleIcon(
     drawSatisfactionFaceGlyph(g, cx, cy, 10, 'good');
     return;
   }
-  drawTreeIcon(g, cx, cy, 0.95);
+  if (mode === 'environment') drawTreeIcon(g, cx, cy, 0.95);
 }
 
 function createServiceViewBackButton(onBack: () => void): ButtonContainer {
@@ -243,12 +245,12 @@ function createDarkLegendPill(
   return { view: pill, g };
 }
 
-/** 创建 F2 / F2a / F5 / F6 左下角图例胶囊（亦供 D6 建造模式自动打开视图时复用）。 */
+/** 创建 F2 / F2a / F5 / F6 左下角图例胶囊（亦供 D6 建造模式自动打开视图时复用）；没有图例的视图返回 null。 */
 export function createDataViewLegendCapsule(
   mode: ActiveServiceDataViewMode,
   serviceSubMode: ServiceViewSubMode,
 ): Container | null {
-  if (mode === 'utilities') return null;
+  if (mode === 'utilities' || mode === 'traffic' || mode === 'metro') return null;
   if (mode === 'service') {
     if (serviceSubMode === 'waste') return null;
     if (serviceSubMode === 'school') {

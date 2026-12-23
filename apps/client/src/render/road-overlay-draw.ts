@@ -1,12 +1,16 @@
 import type {
+  BusLinePreview,
   ClearForestPreview,
   DemolishPreview,
   FacilityBrushPreview,
   FacilityDemolishPreview,
+  MetroLinePreview,
   PlaceFacilityPreview,
   PlannedInterchangeItem,
   PlannedIntersectionItem,
   PlannedRampItem,
+  RailPlanPreview,
+  RailStationPreview,
   RoadPlanPreview,
   TileRectInput,
   ZoneBrushPreview,
@@ -14,9 +18,10 @@ import type {
 } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { Graphics } from 'pixi.js';
-import type { RoadPreviewHandle } from '../game/build-controller';
+import type { PathPreviewHandle, TransitDraftView } from '../game/build-controller';
 import type { CompletionFlashItem, ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
-import { MAP_SIZE, type WorldPoint } from './map-camera';
+import type { WorldPoint } from './map-camera';
+import { tileWorldOf } from './path-geometry';
 import {
   drawDashedIsoDiamond,
   drawProgressRing,
@@ -47,11 +52,13 @@ const OVERLAY_STYLE = {
 
 const HANDLE_WORLD_RADIUS = 8;
 const INTERSECTION_BADGE_RADIUS = 7.5;
+/** 进度环画在工地中心上方多高。 */
+const PROGRESS_RING_LIFT = 10;
 
 /** 传入 `RoadLayer` / `CityMapView` 的只读建造预览包（可由 `ReadonlyBuildStateSnapshot` 直接组装）。 */
 export interface RoadLayerPreviewInput {
   readonly roadPreview: RoadPlanPreview | null;
-  readonly handles: readonly RoadPreviewHandle[];
+  readonly handles: readonly PathPreviewHandle[];
   readonly clearForestRect: TileRectInput | null;
   readonly clearForestPreview: ClearForestPreview | null;
   readonly demolishPreview: DemolishPreview | null;
@@ -61,10 +68,16 @@ export interface RoadLayerPreviewInput {
   readonly facilityBrushPreview?: FacilityBrushPreview | null;
   readonly facilityDemolishPreview?: FacilityDemolishPreview | null;
   readonly facilityValidHighlightTiles?: readonly number[];
+  readonly railPreview?: RailPlanPreview | null;
+  readonly railStationPreview?: RailStationPreview | null;
+  readonly busPreview?: BusLinePreview | null;
+  readonly metroPreview?: MetroLinePreview | null;
+  readonly transitDraft?: TransitDraftView | null;
+  readonly undergroundVisible?: boolean;
 }
 
 /** 绘制单个非法格子的灰暗底块与红色叉标。 */
-function drawInvalidTileCross(g: Graphics, pt: WorldPoint): void {
+export function drawInvalidTileCross(g: Graphics, pt: WorldPoint): void {
   traceIsoDiamond(g, pt.x, pt.y, 0.94);
   g.fill({ color: OVERLAY_STYLE.invalidFill, alpha: 0.56 });
   g.moveTo(pt.x - 5, pt.y - 3.5);
@@ -189,19 +202,33 @@ function drawPlannedIntersectionBadges(
   }
 }
 
-/** 绘制松手后的蓝色可拖端点把手（D3）。 */
-function drawPreviewHandles(
+/** 绘制松手后的可拖把手；道路是蓝底白边，铁路和地铁是白底彩边。 */
+export function drawPreviewHandles(
   g: Graphics,
   terrain: TerrainData,
-  handles: readonly RoadPreviewHandle[],
-  elevated: boolean,
+  handles: readonly PathPreviewHandle[],
+  style: { readonly fill: number; readonly stroke: number; readonly lift: number },
 ): void {
-  const lift = elevated ? ELEVATED_VISUAL_OFFSET_Y : 0;
   for (const handle of handles) {
-    const pt = tileCenterToWorld(terrain, handle.x, handle.y, lift);
+    const pt = tileCenterToWorld(terrain, handle.x, handle.y, style.lift);
     g.circle(pt.x, pt.y, HANDLE_WORLD_RADIUS);
-    g.fill({ color: OVERLAY_STYLE.handleFill, alpha: 0.92 });
-    g.stroke({ color: OVERLAY_STYLE.handleStroke, width: 2.2 });
+    g.fill({ color: style.fill, alpha: 0.92 });
+    g.stroke({ color: style.stroke, width: 2.2 });
+  }
+}
+
+/** 用红色虚线框出一批要拆的格子。 */
+function drawDangerTiles(
+  g: Graphics,
+  terrain: TerrainData,
+  tiles: Iterable<number>,
+  lift: number,
+): void {
+  for (const tile of tiles) {
+    const pt = tileWorldOf(terrain, tile, lift);
+    traceIsoDiamond(g, pt.x, pt.y, 0.96);
+    g.fill({ color: OVERLAY_STYLE.dangerRed, alpha: 0.3 });
+    drawDashedIsoDiamond(g, pt.x, pt.y, OVERLAY_STYLE.dangerRed, 0.98);
   }
 }
 
@@ -225,7 +252,7 @@ function drawHighlightedBuildings(
   }
 }
 
-/** 只高亮选中的几段，同一条路的其余部分不画。 */
+/** 只高亮选中的几段路，同一条路的其余部分不画。 */
 function drawHighlightedRoadSections(
   g: Graphics,
   terrain: TerrainData,
@@ -234,14 +261,7 @@ function drawHighlightedRoadSections(
 ): void {
   for (const { roadId, tiles } of sections) {
     const road = snapshot.roads.find(({ id }) => id === roadId);
-    if (!road) continue;
-    const lift = road.elevated ? ELEVATED_VISUAL_OFFSET_Y : 0;
-    for (const tile of tiles) {
-      const pt = tileCenterToWorld(terrain, tile % MAP_SIZE, Math.floor(tile / MAP_SIZE), lift);
-      traceIsoDiamond(g, pt.x, pt.y, 0.96);
-      g.fill({ color: OVERLAY_STYLE.dangerRed, alpha: 0.3 });
-      drawDashedIsoDiamond(g, pt.x, pt.y, OVERLAY_STYLE.dangerRed, 0.98);
-    }
+    if (road) drawDangerTiles(g, terrain, tiles, road.elevated ? ELEVATED_VISUAL_OFFSET_Y : 0);
   }
 }
 
@@ -264,19 +284,19 @@ function drawHighlightedFacilities(
   }
 }
 
-function collectHighlightedBuildingIds(preview: RoadLayerPreviewInput): Set<number> {
-  const ids = new Set<number>();
-  if (preview.roadPreview) {
-    for (const id of preview.roadPreview.expropriatedBuildingIds) ids.add(id);
-  }
-  if (preview.demolishPreview) {
-    for (const id of preview.demolishPreview.buildingIds) ids.add(id);
-    for (const id of preview.demolishPreview.disconnectedBuildingIds) ids.add(id);
-  }
-  return ids;
+/** 预览里会被征收、拆掉或断路的楼。 */
+export function collectDangerBuildingIds(preview: RoadLayerPreviewInput): Set<number> {
+  const { roadPreview, railPreview, railStationPreview, metroPreview, demolishPreview } = preview;
+  return new Set([
+    ...[roadPreview, railPreview, railStationPreview, metroPreview].flatMap(
+      (plan) => plan?.expropriatedBuildingIds ?? [],
+    ),
+    ...(demolishPreview?.buildingIds ?? []),
+    ...(demolishPreview?.disconnectedBuildingIds ?? []),
+  ]);
 }
 
-/** 高亮被征收或拆除选中的建筑/设施/路段（红色虚线描边）。 */
+/** 高亮被征收或拆除选中的建筑/设施/路段/铁轨（红色虚线描边）。 */
 function drawExpropriationAndDemolishHighlights(
   g: Graphics,
   terrain: TerrainData,
@@ -284,10 +304,13 @@ function drawExpropriationAndDemolishHighlights(
   preview: RoadLayerPreviewInput,
 ): void {
   if (!snapshot) return;
-  drawHighlightedBuildings(g, terrain, snapshot, collectHighlightedBuildingIds(preview));
-  if (!preview.demolishPreview) return;
-  drawHighlightedRoadSections(g, terrain, snapshot, preview.demolishPreview.roadSections ?? []);
-  drawHighlightedFacilities(g, terrain, snapshot, new Set(preview.demolishPreview.facilityIds));
+  drawHighlightedBuildings(g, terrain, snapshot, collectDangerBuildingIds(preview));
+  const demolish = preview.demolishPreview;
+  if (!demolish) return;
+  drawHighlightedRoadSections(g, terrain, snapshot, demolish.roadSections ?? []);
+  for (const { tiles } of demolish.railSections ?? []) drawDangerTiles(g, terrain, tiles, 0);
+  const facilityIds = [...demolish.facilityIds, ...(demolish.blockingStationIds ?? [])];
+  drawHighlightedFacilities(g, terrain, snapshot, new Set(facilityIds));
 }
 
 /** 绘制清森林刷子橙色半透明选框（D15）。 */
@@ -298,11 +321,25 @@ function drawClearForestOverlay(
 ): void {
   if (!clearForestPreview) return;
   for (const tile of clearForestPreview.forestTiles) {
-    const pt = tileCenterToWorld(terrain, tile % MAP_SIZE, Math.floor(tile / MAP_SIZE), 0);
+    const pt = tileWorldOf(terrain, tile);
     traceIsoDiamond(g, pt.x, pt.y, 0.92);
     g.fill({ color: OVERLAY_STYLE.forestOrange, alpha: 0.44 });
     g.stroke({ color: OVERLAY_STYLE.forestBorder, width: 1.4 });
   }
+}
+
+/** 铁轨和线路的工地中心：走向正中间的那一格。 */
+function resolveTrackCenterWorld(
+  terrain: TerrainData,
+  snapshot: ReadonlyRoadRenderSnapshot,
+  objectId: number,
+): WorldPoint | null {
+  const { rails, transitLines } = snapshot.transport.lists;
+  const tiles =
+    rails.find(({ id }) => id === objectId)?.tiles ??
+    transitLines.find(({ id }) => id === objectId)?.path;
+  const middle = tiles?.[Math.floor(tiles.length / 2)];
+  return middle === undefined ? null : tileWorldOf(terrain, middle);
 }
 
 /** 绘制在建工地动态进度环与 400 ms 完工金色脉动闪光。 */
@@ -317,8 +354,10 @@ function drawActiveConstructionsAndFlashes(
     const facsById = new Map(snapshot.facilities.map((f) => [f.id, f]));
     for (const c of snapshot.constructions) {
       if (c.kind === 'demolish') continue;
-      const center = resolveConstructionCenterWorld(terrain, c, roadsById, facsById);
-      if (center) drawProgressRing(g, center.x, center.y - 10, c.progress);
+      const center =
+        resolveConstructionCenterWorld(terrain, c, roadsById, facsById) ??
+        resolveTrackCenterWorld(terrain, snapshot, c.objectId);
+      if (center) drawProgressRing(g, center.x, center.y - PROGRESS_RING_LIFT, c.progress);
     }
   }
   drawCompletionFlashes(g, terrain, snapshot.completionFlashes);
@@ -333,14 +372,14 @@ function drawCompletionFlashes(
     if (flash.intensity <= 0) continue;
     const alpha = Math.min(0.75, flash.intensity * 0.75);
     for (const tile of flash.tiles) {
-      const pt = tileCenterToWorld(terrain, tile % MAP_SIZE, Math.floor(tile / MAP_SIZE), 0);
+      const pt = tileWorldOf(terrain, tile);
       traceIsoDiamond(g, pt.x, pt.y, 0.96);
       g.fill({ color: OVERLAY_STYLE.flashGold, alpha });
     }
   }
 }
 
-/** 统一重绘动态叠层（工地进度环、完工闪光、建造虚影、把手、路口标、匝道/立交、清森林与征收/拆除高亮）。 */
+/** 统一重绘动态叠层（工地进度环、完工闪光、道路虚影、把手、路口标、匝道/立交、清森林与征收/拆除高亮）。 */
 export function redrawRoadOverlay(
   g: Graphics,
   terrain: TerrainData,
@@ -356,7 +395,11 @@ export function redrawRoadOverlay(
     drawPlannedRamps(g, terrain, preview.roadPreview.ramps);
     drawPlannedInterchanges(g, terrain, preview.roadPreview.interchanges);
     drawPlannedIntersectionBadges(g, terrain, preview.roadPreview.intersections);
-    drawPreviewHandles(g, terrain, preview.handles, preview.roadPreview.elevated);
+    drawPreviewHandles(g, terrain, preview.handles, {
+      fill: OVERLAY_STYLE.handleFill,
+      stroke: OVERLAY_STYLE.handleStroke,
+      lift: preview.roadPreview.elevated ? ELEVATED_VISUAL_OFFSET_Y : 0,
+    });
   }
   drawClearForestOverlay(g, terrain, preview.clearForestPreview);
   drawExpropriationAndDemolishHighlights(g, terrain, snapshot, preview);

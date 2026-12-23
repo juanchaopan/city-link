@@ -1,25 +1,26 @@
 import {
-  type ActionFailure,
   type BalanceConfig,
   type CitySimState,
   type DemolishPreview,
-  type FacilityActionFailure,
   type FacilityBrushPreview,
   type FacilityDemolishPreview,
+  type FacilityFootprintRect,
   type FacilitySpec,
   type FacilitySyncDelta,
   type FacilityUndoRecord,
+  getRailNetwork,
   hasCentralParkEmptyLand,
   isFlatTile,
   isWaterAt,
   type PlaceFacilityPreview,
+  type RailStationKind,
   SIM_MAP_SIZE,
   type SimTerrainView,
   tileIndexOf,
   validateFacilityTerrain,
 } from '@city-link/sim';
-import type { BuildSyncBatchInput } from './build-zone-helpers';
-import { collectTilesForRect } from './city-sim-bridge';
+import type { BuildSyncBatchInput } from './build-sync-input';
+import { collectTilesForRect } from './city-building-changes';
 
 const MAX_HIGHLIGHT_SPAN = 48;
 const MAX_HIGHLIGHT_TILES = 2_048;
@@ -57,37 +58,6 @@ export function facilitySyncDeltaToBatchInput(
       : {}),
     ...(options?.flushImmediately ? { flushImmediately: true } : {}),
   };
-}
-
-/** 将 `FacilityActionFailure` 归一化为控制器对外统一的 `ActionFailure`。 */
-export function mapFacilityFailureToActionFailure(failure: FacilityActionFailure): ActionFailure {
-  if (failure.errorCode === 'LEVEL_LOCKED') {
-    return { ok: false, errorCode: 'LEVEL_LOCKED' };
-  }
-  if (failure.errorCode === 'INSUFFICIENT_FUNDS') {
-    return {
-      ok: false,
-      errorCode: 'INSUFFICIENT_FUNDS',
-      requiredMoney: failure.requiredMoney,
-      shortfall: failure.shortfall,
-    };
-  }
-  if (failure.errorCode === 'UNDO_EXPIRED') {
-    return { ok: false, errorCode: 'UNDO_EXPIRED' };
-  }
-  if (failure.errorCode === 'UNDO_NOT_APPLICABLE') {
-    return { ok: false, errorCode: 'UNDO_NOT_APPLICABLE' };
-  }
-  if (failure.errorCode === 'CONSTRUCTION_NOT_FOUND') {
-    return { ok: false, errorCode: 'CONSTRUCTION_NOT_FOUND' };
-  }
-  if (failure.errorCode === 'CANNOT_CANCEL_DEMOLISH') {
-    return { ok: false, errorCode: 'CANNOT_CANCEL_DEMOLISH' };
-  }
-  if (failure.errorCode === 'CONSTRUCTION_ALREADY_FINISHED') {
-    return { ok: false, errorCode: 'CONSTRUCTION_ALREADY_FINISHED' };
-  }
-  return { ok: false, errorCode: 'INVALID_PLAN' };
 }
 
 /** 收集定点设施放置/换厂涉及的全部标脏格索引。 */
@@ -182,7 +152,8 @@ function clampHighlightBounds(bounds: TileViewportBounds): TileViewportBounds {
   };
 }
 
-function isFlatTileUnblocked(
+/** 平地上没有路和设施；有没有铁轨由调用方判断。 */
+function isFlatTileFree(
   state: CitySimState,
   terrain: SimTerrainView,
   x: number,
@@ -193,20 +164,18 @@ function isFlatTileUnblocked(
   return (
     (state.groundRoadGrid[idx] ?? 0) === 0 &&
     (state.elevatedRoadGrid[idx] ?? 0) === 0 &&
-    (state.railGrid[idx] ?? 0) === 0 &&
     (state.facilityGrid[idx] ?? 0) === 0
   );
 }
 
-function addRectTilesToSet(
-  out: Set<number>,
-  rect: { anchorX: number; anchorY: number; width: number; depth: number },
-): void {
-  for (let dy = 0; dy < rect.depth; dy += 1) {
-    for (let dx = 0; dx < rect.width; dx += 1) {
-      if (out.size >= MAX_HIGHLIGHT_TILES) return;
-      out.add(tileIndexOf(rect.anchorX + dx, rect.anchorY + dy, SIM_MAP_SIZE));
-    }
+function hasRail(state: CitySimState, tile: number): boolean {
+  return (state.railGrid[tile] ?? 0) > 0;
+}
+
+function addRectTilesToSet(out: Set<number>, rect: FacilityFootprintRect): void {
+  for (const tile of collectTilesForRect(rect)) {
+    if (out.size >= MAX_HIGHLIGHT_TILES) return;
+    out.add(tile);
   }
 }
 
@@ -218,39 +187,27 @@ function collectFlatLandHighlights(
   const out: number[] = [];
   for (let y = clamped.minY; y <= clamped.maxY && out.length < MAX_HIGHLIGHT_TILES; y += 1) {
     for (let x = clamped.minX; x <= clamped.maxX && out.length < MAX_HIGHLIGHT_TILES; x += 1) {
-      if (isFlatTileUnblocked(state, terrain, x, y)) {
-        out.push(tileIndexOf(x, y, SIM_MAP_SIZE));
-      }
+      const tile = tileIndexOf(x, y, SIM_MAP_SIZE);
+      if (isFlatTileFree(state, terrain, x, y) && !hasRail(state, tile)) out.push(tile);
     }
   }
   return out;
 }
 
-function hasAnyRoadOrRailInRect(
-  state: CitySimState,
-  rect: { anchorX: number; anchorY: number; width: number; depth: number },
-): boolean {
-  for (let dy = 0; dy < rect.depth; dy += 1) {
-    const row = (rect.anchorY + dy) * SIM_MAP_SIZE;
-    for (let dx = 0; dx < rect.width; dx += 1) {
-      const idx = row + rect.anchorX + dx;
-      if (
-        (state.groundRoadGrid[idx] ?? 0) > 0 ||
-        (state.elevatedRoadGrid[idx] ?? 0) > 0 ||
-        (state.railGrid[idx] ?? 0) > 0
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
+function hasAnyRoadOrRailInRect(state: CitySimState, rect: FacilityFootprintRect): boolean {
+  return collectTilesForRect(rect).some(
+    (tile) =>
+      (state.groundRoadGrid[tile] ?? 0) > 0 ||
+      (state.elevatedRoadGrid[tile] ?? 0) > 0 ||
+      hasRail(state, tile),
+  );
 }
 
 function isSpecialAnchorValid(
   state: CitySimState,
   terrain: SimTerrainView,
   spec: FacilitySpec,
-  rect: { anchorX: number; anchorY: number; width: number; depth: number },
+  rect: FacilityFootprintRect,
   config: BalanceConfig,
 ): boolean {
   if (hasAnyRoadOrRailInRect(state, rect)) return false;
@@ -285,6 +242,78 @@ export function collectValidFacilityTerrainTiles(
         addRectTilesToSet(tiles, rect);
       }
     }
+  }
+  return Array.from(tiles).sort((a, b) => a - b);
+}
+
+/** 车站的一种放法：沿铁轨的走向和垂直方向，以及铁轨在这个走向上的连接位（位序见 `ROAD_DIR8_DX`）。 */
+interface TrackAxis {
+  readonly along: readonly [number, number];
+  readonly across: readonly [number, number];
+  readonly backwardBit: number;
+  readonly forwardBit: number;
+}
+
+const TRACK_AXES: readonly TrackAxis[] = [
+  { along: [1, 0], across: [0, 1], backwardBit: 1 << 3, forwardBit: 1 << 4 },
+  { along: [0, 1], across: [1, 0], backwardBit: 1 << 1, forwardBit: 1 << 6 },
+];
+
+/** 从一格开始沿走向数够车站长度的一排格子；`side` 是往垂直方向挪几行。 */
+function listStationRow(
+  origin: { readonly x: number; readonly y: number },
+  axis: TrackAxis,
+  length: number,
+  side: number,
+): { readonly x: number; readonly y: number; readonly tile: number }[] {
+  return Array.from({ length }, (_, i) => {
+    const x = origin.x + axis.along[0] * i + axis.across[0] * side;
+    const y = origin.y + axis.along[1] * i + axis.across[1] * side;
+    return { x, y, tile: tileIndexOf(x, y, SIM_MAP_SIZE) };
+  }).filter(({ x, y }) => x >= 0 && y >= 0 && x < SIM_MAP_SIZE && y < SIM_MAP_SIZE);
+}
+
+/** 可以放货运站或客运站的铁轨格：一段够长、笔直、平坦的已完工铁轨，旁边至少有一侧空着。 */
+export function collectRailStationTrackTiles(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  kind: RailStationKind,
+  bounds: TileViewportBounds,
+  config: BalanceConfig,
+): number[] {
+  const { layout } = getRailNetwork(state);
+  const footprints = config.map.transportFootprints;
+  const { width, depth } =
+    kind === 'rail_freight_station'
+      ? footprints.railFreightStation
+      : footprints.railPassengerStation;
+  const length = Math.max(width, depth);
+  const isTrack = (tile: number, axis: TrackAxis, isLast: boolean): boolean => {
+    const mask = layout.dirMasks.get(tile) ?? 0;
+    const strays = mask & ~(axis.backwardBit | axis.forwardBit);
+    const linked = isLast || (mask & axis.forwardBit) !== 0;
+    return mask !== 0 && strays === 0 && linked && !layout.junctionTiles.has(tile);
+  };
+  const isRowClear = (row: ReturnType<typeof listStationRow>): boolean =>
+    row.length === length && row.every(({ x, y }) => isFlatTileFree(state, terrain, x, y));
+
+  const clamped = clampHighlightBounds(bounds);
+  const tiles = new Set<number>();
+  const visit = (x: number, y: number, axis: TrackAxis): void => {
+    const track = listStationRow({ x, y }, axis, length, 0);
+    if (!isRowClear(track)) return;
+    if (!track.every(({ tile }, i) => isTrack(tile, axis, i === length - 1))) return;
+    const hasFreeSide = [-1, 1].some((side) => {
+      const row = listStationRow({ x, y }, axis, length, side);
+      return isRowClear(row) && row.every(({ tile }) => !hasRail(state, tile));
+    });
+    if (hasFreeSide) for (const { tile } of track) tiles.add(tile);
+  };
+  for (const start of layout.dirMasks.keys()) {
+    const x = start % SIM_MAP_SIZE;
+    const y = Math.floor(start / SIM_MAP_SIZE);
+    if (x < clamped.minX || x > clamped.maxX || y < clamped.minY || y > clamped.maxY) continue;
+    for (const axis of TRACK_AXES) visit(x, y, axis);
   }
   return Array.from(tiles).sort((a, b) => a - b);
 }

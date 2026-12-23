@@ -1,13 +1,15 @@
 import type { IntersectionKind } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Graphics } from 'pixi.js';
-import type { RoadPreviewHandle } from '../game/build-controller';
+import type { PathPreviewHandle } from '../game/build-controller';
 import type {
   ReadonlyFacilityRenderItem,
   ReadonlyIntersectionRenderItem,
   ReadonlyRoadRenderItem,
   ReadonlyRoadRenderSnapshot,
 } from '../game/city-sim-bridge';
+import type { RailCrossingSite } from '../game/rail-crossing-sites';
+import type { ReadonlyRailRenderItem } from '../game/transport-view';
 import type { ChunkCoord } from './chunk-atlas';
 import {
   CHUNK_TILES,
@@ -17,6 +19,12 @@ import {
   type ScreenPoint,
   TOTAL_CHUNKS,
 } from './map-camera';
+import {
+  drawRailCrossing,
+  drawRailInChunk,
+  indexRailWorks,
+  type RailWorkStatus,
+} from './rail-draw';
 import {
   type AbuttingRoadEndpointLink,
   buildAbuttingRoadEndpointMap,
@@ -42,9 +50,9 @@ export {
 
 const DEFAULT_MARKER_HIT_RADIUS_PX = 22;
 
-/** 端点蓝色把手的屏幕坐标命中项（D3）。 */
+/** 端点把手的屏幕坐标命中项（D3、D11、D14）。 */
 export interface PreviewHandleScreenMarker {
-  readonly handle: RoadPreviewHandle;
+  readonly handle: PathPreviewHandle;
   readonly screenX: number;
   readonly screenY: number;
 }
@@ -70,6 +78,8 @@ export interface RoadLayerStats {
 interface ChunkRoadBucket {
   readonly tiles: Set<number>;
   readonly roads: ReadonlyRoadRenderItem[];
+  readonly rails: ReadonlyRailRenderItem[];
+  readonly railCrossings: RailCrossingSite[];
   readonly intersections: ReadonlyIntersectionRenderItem[];
   readonly facilities: ReadonlyFacilityRenderItem[];
 }
@@ -79,6 +89,7 @@ interface IndexedSnapshotBuckets {
   readonly groundNormalSet: Set<number>;
   readonly groundHighwaySet: Set<number>;
   readonly abuttingLinksByRoadId: ReadonlyMap<number, readonly AbuttingRoadEndpointLink[]>;
+  readonly railWorks: ReadonlyMap<number, RailWorkStatus>;
 }
 
 function getOrCreateBucket(map: Map<number, ChunkRoadBucket>, chunkIdx: number): ChunkRoadBucket {
@@ -87,6 +98,8 @@ function getOrCreateBucket(map: Map<number, ChunkRoadBucket>, chunkIdx: number):
   const created: ChunkRoadBucket = {
     tiles: new Set<number>(),
     roads: [],
+    rails: [],
+    railCrossings: [],
     intersections: [],
     facilities: [],
   };
@@ -115,6 +128,22 @@ function indexRoadIntoChunks(
   }
 }
 
+function indexRailsIntoChunks(
+  { rails, railCrossings }: ReadonlyRoadRenderSnapshot['transport']['lists'],
+  byChunk: Map<number, ChunkRoadBucket>,
+): void {
+  for (const rail of rails) {
+    for (const cIdx of new Set(rail.tiles.map(chunkIndexOfTile))) {
+      getOrCreateBucket(byChunk, cIdx).rails.push(rail);
+    }
+  }
+  for (const site of railCrossings) {
+    const cIdx =
+      Math.floor(site.y / CHUNK_TILES) * CHUNKS_PER_AXIS + Math.floor(site.x / CHUNK_TILES);
+    getOrCreateBucket(byChunk, cIdx).railCrossings.push(site);
+  }
+}
+
 function isRoadLayerFacility(fac: ReadonlyFacilityRenderItem): boolean {
   return (
     fac.kind === 'transport_facility' && (fac.subtype === 'ramp' || fac.subtype === 'interchange')
@@ -140,41 +169,42 @@ function indexSnapshotByChunk(snapshot: ReadonlyRoadRenderSnapshot | null): Inde
   const groundNormalSet = new Set<number>();
   const groundHighwaySet = new Set<number>();
   if (!snapshot) {
-    return { byChunk, groundNormalSet, groundHighwaySet, abuttingLinksByRoadId: new Map() };
+    return {
+      byChunk,
+      groundNormalSet,
+      groundHighwaySet,
+      abuttingLinksByRoadId: new Map(),
+      railWorks: new Map(),
+    };
   }
 
   for (const road of snapshot.roads) {
     indexRoadIntoChunks(road, byChunk, groundNormalSet, groundHighwaySet);
   }
+  indexRailsIntoChunks(snapshot.transport.lists, byChunk);
   const abuttingLinksByRoadId = buildAbuttingRoadEndpointMap(snapshot.roads);
   for (const inter of snapshot.intersections) {
     const cIdx = chunkIndexOfTile(inter.tileIndex);
     getOrCreateBucket(byChunk, cIdx).intersections.push(inter);
   }
   indexRoadFacilitiesIntoChunks(snapshot.facilities, byChunk);
-  return { byChunk, groundNormalSet, groundHighwaySet, abuttingLinksByRoadId };
+  const railWorks = indexRailWorks(snapshot);
+  return { byChunk, groundNormalSet, groundHighwaySet, abuttingLinksByRoadId, railWorks };
 }
 
-function drawChunkBucket(
+function drawChunkRoads(
   g: Graphics,
   terrain: TerrainData,
   bucket: ChunkRoadBucket,
-  indexed: Pick<
-    IndexedSnapshotBuckets,
-    'groundNormalSet' | 'groundHighwaySet' | 'abuttingLinksByRoadId'
-  >,
+  indexed: IndexedSnapshotBuckets,
+  elevated: boolean,
 ): void {
   const { groundNormalSet, groundHighwaySet, abuttingLinksByRoadId } = indexed;
-  g.clear();
-  // 先画地面普通路、再画地面高速、再画路口、最后画高架高速与设施，保持 2.5D 遮挡顺序正确。
-  const orderedRoads = [...bucket.roads].sort((a, b) => {
-    const layerA = a.elevated ? 2 : a.grade === 'highway' ? 1 : 0;
-    const layerB = b.elevated ? 2 : b.grade === 'highway' ? 1 : 0;
-    return layerA - layerB;
-  });
-
-  for (const road of orderedRoads) {
-    if (road.elevated) continue;
+  const layerOf = ({ grade }: ReadonlyRoadRenderItem): number => (grade === 'highway' ? 1 : 0);
+  const roads = bucket.roads
+    .filter((road) => road.elevated === elevated)
+    .sort((a, b) => layerOf(a) - layerOf(b));
+  for (const road of roads) {
     drawBuiltRoadSegmentInChunk({
       g,
       terrain,
@@ -184,29 +214,49 @@ function drawChunkBucket(
       groundHighwaySet,
       abuttingLinks: abuttingLinksByRoadId.get(road.id),
     });
-  }
-  for (const inter of bucket.intersections) {
-    drawBuiltIntersection(g, terrain, inter);
-  }
-  for (const road of orderedRoads) {
-    if (!road.elevated) continue;
-    drawBuiltRoadSegmentInChunk({
-      g,
-      terrain,
-      road,
-      chunkTiles: bucket.tiles,
-      groundNormalSet,
-      groundHighwaySet,
-      abuttingLinks: abuttingLinksByRoadId.get(road.id),
-    });
-  }
-  for (const fac of bucket.facilities) {
-    drawBuiltFacility(g, terrain, fac);
   }
 }
 
+/** 从下往上画：地面普通路、地面高速、铁轨、道口和跨线桥、路口、高架高速、匝道和立交。 */
+function drawChunkBucket(
+  g: Graphics,
+  terrain: TerrainData,
+  chunkIdx: number,
+  bucket: ChunkRoadBucket,
+  indexed: IndexedSnapshotBuckets,
+): void {
+  g.clear();
+  drawChunkRoads(g, terrain, bucket, indexed, false);
+  for (const rail of bucket.rails) {
+    drawRailInChunk(g, terrain, rail, chunkIdx, indexed.railWorks.get(rail.id));
+  }
+  for (const site of bucket.railCrossings) drawRailCrossing(g, terrain, site);
+  for (const inter of bucket.intersections) drawBuiltIntersection(g, terrain, inter);
+  drawChunkRoads(g, terrain, bucket, indexed, true);
+  for (const fac of bucket.facilities) drawBuiltFacility(g, terrain, fac);
+}
+
+/** 找出离触点最近、又在命中半径以内的标记。 */
+function findNearestMarker<T extends { readonly screenX: number; readonly screenY: number }>(
+  markers: readonly T[],
+  screenX: number,
+  screenY: number,
+  hitRadiusPx: number,
+): T | null {
+  let best: T | null = null;
+  let bestDist = hitRadiusPx;
+  for (const marker of markers) {
+    const dist = Math.hypot(screenX - marker.screenX, screenY - marker.screenY);
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = marker;
+    }
+  }
+  return best;
+}
+
 /**
- * 256×256 道路、坡/桥/跨线桥、路口、匝道/立交、工地与建造虚影渲染层。
+ * 256×256 道路、铁轨、道口、坡/桥/跨线桥、路口、匝道/立交、工地与建造虚影渲染层。
  *
  * 严格按 16×16 分块延迟创建 `Graphics`（零逐格 Sprite），只读 `game` 状态快照，绝不修改 `game` 状态。
  */
@@ -337,13 +387,13 @@ export class RoadLayer {
       this.chunkGraphics.set(chunkIdx, g);
       this.builtChunkLayer.addChild(g);
     }
-    drawChunkBucket(g, this.terrain, bucket, this.indexed);
+    drawChunkBucket(g, this.terrain, chunkIdx, bucket, this.indexed);
   }
 
-  /** 计算当前预览虚影蓝色端点把手的屏幕坐标列表（供 UI 叠加与命中测试）。 */
+  /** 计算当前预览虚影端点把手的屏幕坐标列表（供 UI 叠加与命中测试）。 */
   getPreviewHandleScreenMarkers(camera: MapCamera): PreviewHandleScreenMarker[] {
-    if (!this.preview?.roadPreview) return [];
-    const lift = this.preview.roadPreview.elevated ? ELEVATED_VISUAL_OFFSET_Y : 0;
+    if (!this.preview) return [];
+    const lift = this.preview.roadPreview?.elevated ? ELEVATED_VISUAL_OFFSET_Y : 0;
     return this.preview.handles.map((handle) => {
       const world = tileCenterToWorld(this.terrain, handle.x, handle.y, lift);
       const screen = camera.worldToScreen(world.x, world.y);
@@ -351,7 +401,7 @@ export class RoadLayer {
     });
   }
 
-  /** 命中测试：判断屏幕坐标是否点中某个端点蓝色把手（D3）。 */
+  /** 命中测试：判断屏幕坐标是否点中某个端点把手。 */
   hitTestPreviewHandle(
     screenX: number,
     screenY: number,
@@ -359,16 +409,7 @@ export class RoadLayer {
     hitRadiusPx = DEFAULT_MARKER_HIT_RADIUS_PX,
   ): PreviewHandleScreenMarker | null {
     const markers = this.getPreviewHandleScreenMarkers(camera);
-    let best: PreviewHandleScreenMarker | null = null;
-    let bestDist = hitRadiusPx;
-    for (const marker of markers) {
-      const dist = Math.hypot(screenX - marker.screenX, screenY - marker.screenY);
-      if (dist <= bestDist) {
-        bestDist = dist;
-        best = marker;
-      }
-    }
-    return best;
+    return findNearestMarker(markers, screenX, screenY, hitRadiusPx);
   }
 
   /** 计算当前预览期新路口推荐图标的屏幕坐标列表（D3 免费红绿灯↔环岛切换）。 */
@@ -396,16 +437,7 @@ export class RoadLayer {
     hitRadiusPx = DEFAULT_MARKER_HIT_RADIUS_PX,
   ): PreviewIntersectionScreenMarker | null {
     const markers = this.getPreviewIntersectionScreenMarkers(camera);
-    let best: PreviewIntersectionScreenMarker | null = null;
-    let bestDist = hitRadiusPx;
-    for (const marker of markers) {
-      const dist = Math.hypot(screenX - marker.screenX, screenY - marker.screenY);
-      if (dist <= bestDist) {
-        bestDist = dist;
-        best = marker;
-      }
-    }
-    return best;
+    return findNearestMarker(markers, screenX, screenY, hitRadiusPx);
   }
 
   getStats(): RoadLayerStats {

@@ -4,16 +4,28 @@ import {
   type CitySimState,
   findConstructionByObjectId,
   getFacilitySpec,
+  listTransitLines,
+  RAIL_UNLOCK_LEVEL,
   REWARD_BUILDINGS_V1,
+  type RailStationKind,
   type RewardBuildingConfig,
   type RewardTerrainCondition,
+  TRANSIT_MODE_RULES,
+  type TransitMode,
   type UtilityPlantKey,
 } from '@city-link/sim';
 import type { Climate } from '@city-link/terrain/codec';
 
-/** 地图数据视图模式（F0 / F2 / F3 / F4 / F5 / F6）。 */
+/** 地图数据视图模式（F0 到 F6，以及 F8 地铁）。 */
 export type DataViewMode =
-  'none' | 'service' | 'utilities' | 'population' | 'satisfaction' | 'environment';
+  | 'none'
+  | 'traffic'
+  | 'service'
+  | 'utilities'
+  | 'population'
+  | 'satisfaction'
+  | 'environment'
+  | 'metro';
 
 /** F2 公共服务视图子分项（警察 / 消防 / 医院 / 学校 / 垃圾）。 */
 export type ServiceViewSubMode = 'police' | 'fire' | 'hospital' | 'school' | 'waste';
@@ -27,6 +39,12 @@ export interface ActiveDataViewState {
 /** 建造托盘 8 个主分类（对齐 D1 / D2 效果图；推土机单独放最右，匝道和立交不进托盘）。 */
 export type BuildCategoryId =
   'roads' | 'zones' | 'services' | 'utilities' | 'transit' | 'hubs' | 'parks' | 'rewards';
+
+/** 道路画线工具。 */
+export type RoadBuildTool = 'two_lane' | 'four_lane' | 'highway';
+
+/** 沿格子拖出折线的工具：道路、铁路和地铁。 */
+export type PathBuildTool = RoadBuildTool | 'rail_track' | 'metro_line';
 
 /** 分区画刷激活工具联合类型。 */
 export type ZoneBuildTool =
@@ -69,14 +87,12 @@ export type FacilityPlaceBuildTool =
 
 /** 可直接进入建造/拆除模式的激活工具。 */
 export type ActiveBuildTool =
-  | 'two_lane'
-  | 'four_lane'
-  | 'highway'
+  | PathBuildTool
+  | RailStationKind
+  | 'bus_line'
   | ZoneBuildTool
-  | PublicServiceBuildTool
-  | UtilityPlantBuildTool
+  | FacilityPlaceBuildTool
   | FacilityBrushBuildTool
-  | RewardBuildTool
   | 'clear_forest'
   | 'demolish';
 
@@ -117,8 +133,17 @@ export interface BuildCatalogItem {
   readonly footprint?: { readonly width: number; readonly depth: number };
   readonly coverageRadius?: number;
   readonly facilityLevel?: number;
+  /** 线路条数已到上限时是这个上限：卡片变灰，点了提示“最多 N 条”。 */
+  readonly reachedLineLimit?: number;
   readonly autoDataView?: DataViewMode;
   readonly autoServiceSubMode?: ServiceViewSubMode;
+}
+
+interface CatalogMeta {
+  readonly buildCost: number;
+  readonly dailyMaintenance: number;
+  readonly footprint?: { readonly width: number; readonly depth: number };
+  readonly coverageRadius?: number;
 }
 
 interface StaticCatalogDef {
@@ -127,17 +152,14 @@ interface StaticCatalogDef {
   readonly name: string;
   readonly unlockLevel: number;
   readonly unitLabel: '格' | '座';
+  /** 没有工具的卡片还不能用。 */
   readonly activeTool?: ActiveBuildTool;
-  readonly implemented: boolean;
   readonly facilityLevel?: number;
+  /** 这张卡片造的是哪种线路；用来判断条数上限。 */
+  readonly transitMode?: TransitMode;
   readonly autoDataView?: DataViewMode;
   readonly autoServiceSubMode?: ServiceViewSubMode;
-  readonly resolveMeta: (config: BalanceConfig) => {
-    readonly buildCost: number;
-    readonly dailyMaintenance: number;
-    readonly footprint?: { readonly width: number; readonly depth: number };
-    readonly coverageRadius?: number;
-  };
+  readonly resolveMeta: (config: BalanceConfig) => CatalogMeta;
 }
 
 /** 8 个托盘分类固定展示顺序与名称。 */
@@ -153,17 +175,14 @@ export const BUILD_CATEGORIES: readonly { readonly id: BuildCategoryId; readonly
     { id: 'rewards', label: '奖励建筑' },
   ];
 
-const PUBLIC_SERVICE_TOOL_MAP: Readonly<
-  Record<
-    PublicServiceBuildTool,
-    {
-      readonly subtype: string;
-      readonly name: string;
-      readonly unlockLevel: number;
-      readonly serviceSubMode: ServiceViewSubMode;
-    }
-  >
-> = {
+interface PublicServiceToolMeta {
+  readonly subtype: string;
+  readonly name: string;
+  readonly unlockLevel: number;
+  readonly serviceSubMode: ServiceViewSubMode;
+}
+
+const PUBLIC_SERVICE_TOOL_MAP: Readonly<Record<PublicServiceBuildTool, PublicServiceToolMeta>> = {
   police_station: {
     subtype: 'policeStation',
     name: '派出所',
@@ -196,7 +215,11 @@ const PUBLIC_SERVICE_TOOL_MAP: Readonly<
   },
 };
 
-const UTILITY_ROMAN_NUMERALS = ['I', 'II', 'III'] as const;
+const UTILITY_LEVELS = [
+  { level: 1, roman: 'I' },
+  { level: 2, roman: 'II' },
+  { level: 3, roman: 'III' },
+] as const;
 
 interface UtilityPlantSeriesDef {
   readonly baseId: string;
@@ -239,39 +262,41 @@ const UTILITY_TOOL_MAP = new Map<
   { readonly subtype: UtilityPlantKey; readonly level: 1 | 2 | 3; readonly displayName: string }
 >();
 
+function resolveFacilityMeta(
+  config: BalanceConfig,
+  target: Pick<FacilityPlaceToolSpec, 'kind' | 'subtype' | 'level'>,
+): CatalogMeta {
+  const spec = getFacilitySpec(target.kind, target.subtype, target.level, config);
+  return {
+    buildCost: spec?.buildCost ?? 0,
+    dailyMaintenance: spec?.dailyMaintenance ?? 0,
+    ...(spec?.footprint ? { footprint: spec.footprint } : {}),
+    ...(spec?.coverageRadius !== undefined ? { coverageRadius: spec.coverageRadius } : {}),
+  };
+}
+
 function buildUtilityCatalogDefs(): StaticCatalogDef[] {
-  const defs: StaticCatalogDef[] = [];
-  for (const series of UTILITY_PLANT_SERIES) {
-    for (let idx = 0; idx < 3; idx += 1) {
-      const level = (idx + 1) as 1 | 2 | 3;
+  return UTILITY_PLANT_SERIES.flatMap((series) =>
+    UTILITY_LEVELS.map(({ level, roman }, idx): StaticCatalogDef => {
+      const { subtype } = series;
       const toolId = (
         level === 1 ? series.baseId : `${series.baseId}_${String(level)}`
       ) as UtilityPlantBuildTool;
-      const roman = UTILITY_ROMAN_NUMERALS[idx] ?? 'I';
       const displayName = `${series.name} ${roman}`;
-      UTILITY_TOOL_MAP.set(toolId, { subtype: series.subtype, level, displayName });
-      defs.push({
+      UTILITY_TOOL_MAP.set(toolId, { subtype, level, displayName });
+      return {
         id: toolId,
         category: 'utilities',
         name: displayName,
         unlockLevel: series.unlockLevels[idx] ?? 1,
         unitLabel: '座',
         activeTool: toolId,
-        implemented: true,
         facilityLevel: level,
         autoDataView: 'utilities',
-        resolveMeta: (c) => {
-          const spec = getFacilitySpec('utility_plant', series.subtype, level, c);
-          return {
-            buildCost: spec?.buildCost ?? 0,
-            dailyMaintenance: spec?.dailyMaintenance ?? 0,
-            ...(spec?.footprint ? { footprint: spec.footprint } : {}),
-          };
-        },
-      });
-    }
-  }
-  return defs;
+        resolveMeta: (c) => resolveFacilityMeta(c, { kind: 'utility_plant', subtype, level }),
+      };
+    }),
+  );
 }
 
 function buildPublicServiceCatalogDefs(): StaticCatalogDef[] {
@@ -283,32 +308,23 @@ function buildPublicServiceCatalogDefs(): StaticCatalogDef[] {
     'middle_school',
   ];
   return orderedTools.map((tool) => {
-    const meta = PUBLIC_SERVICE_TOOL_MAP[tool];
+    const { subtype, name, unlockLevel, serviceSubMode } = PUBLIC_SERVICE_TOOL_MAP[tool];
     return {
       id: tool,
       category: 'services',
-      name: meta.name,
-      unlockLevel: meta.unlockLevel,
+      name,
+      unlockLevel,
       unitLabel: '座',
       activeTool: tool,
-      implemented: true,
       facilityLevel: 1,
       autoDataView: 'service',
-      autoServiceSubMode: meta.serviceSubMode,
-      resolveMeta: (c) => {
-        const spec = getFacilitySpec('public_service', meta.subtype, 1, c);
-        return {
-          buildCost: spec?.buildCost ?? 0,
-          dailyMaintenance: spec?.dailyMaintenance ?? 0,
-          ...(spec?.footprint ? { footprint: spec.footprint } : {}),
-          ...(spec?.coverageRadius !== undefined ? { coverageRadius: spec.coverageRadius } : {}),
-        };
-      },
+      autoServiceSubMode: serviceSubMode,
+      resolveMeta: (c) => resolveFacilityMeta(c, { kind: 'public_service', subtype, level: 1 }),
     };
   });
 }
 
-const ROAD_AND_ZONE_CATALOG_DEFS: readonly StaticCatalogDef[] = [
+const ROAD_AND_RAIL_CATALOG_DEFS: readonly StaticCatalogDef[] = [
   {
     id: 'two_lane',
     category: 'roads',
@@ -316,7 +332,6 @@ const ROAD_AND_ZONE_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     unlockLevel: 1,
     unitLabel: '格',
     activeTool: 'two_lane',
-    implemented: true,
     resolveMeta: (c) => c.money.transportInfra.twoLaneRoad,
   },
   {
@@ -326,7 +341,6 @@ const ROAD_AND_ZONE_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     unlockLevel: 2,
     unitLabel: '格',
     activeTool: 'four_lane',
-    implemented: true,
     resolveMeta: (c) => c.money.transportInfra.fourLaneRoad,
   },
   {
@@ -336,122 +350,86 @@ const ROAD_AND_ZONE_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     unlockLevel: 7,
     unitLabel: '格',
     activeTool: 'highway',
-    implemented: true,
     resolveMeta: (c) => c.money.transportInfra.highwayGround,
   },
   {
     id: 'rail_track',
     category: 'roads',
     name: '铁路线',
-    unlockLevel: 3,
+    unlockLevel: RAIL_UNLOCK_LEVEL,
     unitLabel: '格',
-    implemented: false,
+    activeTool: 'rail_track',
     resolveMeta: (c) => c.money.transportInfra.railTrack,
   },
   {
     id: 'rail_freight_station',
     category: 'roads',
     name: '货运站',
-    unlockLevel: 3,
+    unlockLevel: RAIL_UNLOCK_LEVEL,
     unitLabel: '座',
-    implemented: false,
-    resolveMeta: (c) => c.money.transportInfra.railFreightStation,
+    activeTool: 'rail_freight_station',
+    resolveMeta: (c) => ({
+      ...c.money.transportInfra.railFreightStation,
+      footprint: c.map.transportFootprints.railFreightStation,
+    }),
   },
   {
     id: 'rail_passenger_station',
     category: 'roads',
     name: '客运站',
-    unlockLevel: 3,
+    unlockLevel: RAIL_UNLOCK_LEVEL,
     unitLabel: '座',
-    implemented: false,
-    resolveMeta: (c) => c.money.transportInfra.railPassengerStation,
-  },
-  {
-    id: 'zone_residential',
-    category: 'zones',
-    name: '住宅区',
-    unlockLevel: 1,
-    unitLabel: '格',
-    activeTool: 'zone_residential',
-    implemented: true,
+    activeTool: 'rail_passenger_station',
     resolveMeta: (c) => ({
-      buildCost: c.money.zoning.residentialBuildCost.low,
-      dailyMaintenance: 0,
+      ...c.money.transportInfra.railPassengerStation,
+      footprint: c.map.transportFootprints.railPassengerStation,
     }),
   },
-  {
-    id: 'zone_commercial',
+];
+
+function defineZoneCard(
+  id: ZoneBuildTool,
+  name: string,
+  unlockLevel: number,
+  readCost: (zoning: BalanceConfig['money']['zoning']) => number,
+): StaticCatalogDef {
+  return {
+    id,
     category: 'zones',
-    name: '商业区',
-    unlockLevel: 1,
+    name,
+    unlockLevel,
     unitLabel: '格',
-    activeTool: 'zone_commercial',
-    implemented: true,
-    resolveMeta: (c) => ({
-      buildCost: c.money.zoning.commercialBuildCost.low,
-      dailyMaintenance: 0,
-    }),
-  },
-  {
-    id: 'zone_industrial',
-    category: 'zones',
-    name: '工业区',
-    unlockLevel: 1,
-    unitLabel: '格',
-    activeTool: 'zone_industrial',
-    implemented: true,
-    resolveMeta: (c) => ({
-      buildCost: c.money.zoning.industrialBuildCost.low,
-      dailyMaintenance: 0,
-    }),
-  },
-  {
-    id: 'zone_agriculture',
-    category: 'zones',
-    name: '农田',
-    unlockLevel: 2,
-    unitLabel: '格',
-    activeTool: 'zone_agriculture',
-    implemented: true,
-    resolveMeta: (c) => ({ buildCost: c.money.zoning.agricultureBuildCost, dailyMaintenance: 0 }),
-  },
+    activeTool: id,
+    resolveMeta: (c) => ({ buildCost: readCost(c.money.zoning), dailyMaintenance: 0 }),
+  };
+}
+
+const ZONE_CATALOG_DEFS: readonly StaticCatalogDef[] = [
+  defineZoneCard('zone_residential', '住宅区', 1, (z) => z.residentialBuildCost.low),
+  defineZoneCard('zone_commercial', '商业区', 1, (z) => z.commercialBuildCost.low),
+  defineZoneCard('zone_industrial', '工业区', 1, (z) => z.industrialBuildCost.low),
+  defineZoneCard('zone_agriculture', '农田', 2, (z) => z.agricultureBuildCost),
 ];
 
 const TRANSIT_HUB_PARK_CATALOG_DEFS: readonly StaticCatalogDef[] = [
   {
-    id: 'bus_stop',
-    category: 'transit',
-    name: '公交站',
-    unlockLevel: 4,
-    unitLabel: '座',
-    implemented: false,
-    resolveMeta: (c) => c.money.transportInfra.busStop,
-  },
-  {
     id: 'bus_line',
     category: 'transit',
     name: '公交线',
-    unlockLevel: 4,
+    unlockLevel: TRANSIT_MODE_RULES.bus.unlockLevel,
     unitLabel: '格',
-    implemented: false,
+    activeTool: 'bus_line',
+    transitMode: 'bus',
     resolveMeta: (c) => c.money.transportInfra.busLine,
-  },
-  {
-    id: 'metro_station',
-    category: 'transit',
-    name: '地铁站',
-    unlockLevel: 6,
-    unitLabel: '座',
-    implemented: false,
-    resolveMeta: (c) => c.money.transportInfra.metroStation,
   },
   {
     id: 'metro_line',
     category: 'transit',
-    name: '地铁线',
-    unlockLevel: 6,
+    name: '地铁',
+    unlockLevel: TRANSIT_MODE_RULES.metro.unlockLevel,
     unitLabel: '格',
-    implemented: false,
+    activeTool: 'metro_line',
+    transitMode: 'metro',
     resolveMeta: (c) => c.money.transportInfra.metroLine,
   },
   {
@@ -460,7 +438,6 @@ const TRANSIT_HUB_PARK_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     name: '内河码头',
     unlockLevel: 2,
     unitLabel: '座',
-    implemented: false,
     resolveMeta: (c) => c.money.hubs.riverPort,
   },
   {
@@ -469,7 +446,6 @@ const TRANSIT_HUB_PARK_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     name: '国内机场',
     unlockLevel: 8,
     unitLabel: '座',
-    implemented: false,
     resolveMeta: (c) => c.money.hubs.domesticAirport,
   },
   {
@@ -478,7 +454,6 @@ const TRANSIT_HUB_PARK_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     name: '国际机场',
     unlockLevel: 9,
     unitLabel: '座',
-    implemented: false,
     resolveMeta: (c) => c.money.hubs.internationalAirport,
   },
   {
@@ -487,7 +462,6 @@ const TRANSIT_HUB_PARK_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     name: '国际港',
     unlockLevel: 10,
     unitLabel: '座',
-    implemented: false,
     resolveMeta: (c) => c.money.hubs.internationalPort,
   },
   {
@@ -497,7 +471,6 @@ const TRANSIT_HUB_PARK_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     unlockLevel: 4,
     unitLabel: '格',
     activeTool: 'park',
-    implemented: true,
     autoDataView: 'environment',
     resolveMeta: (c) => c.money.zoning.park,
   },
@@ -508,7 +481,6 @@ const TRANSIT_HUB_PARK_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     unlockLevel: 2,
     unitLabel: '格',
     activeTool: 'waste_land',
-    implemented: true,
     autoDataView: 'service',
     autoServiceSubMode: 'waste',
     resolveMeta: (c) => c.money.zoning.wasteLand,
@@ -520,17 +492,19 @@ const TRANSIT_HUB_PARK_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     unlockLevel: 1,
     unitLabel: '格',
     activeTool: 'clear_forest',
-    implemented: true,
     resolveMeta: (c) => ({ buildCost: c.money.clearForestPerTile, dailyMaintenance: 0 }),
   },
 ];
 
 const STATIC_CATALOG_DEFS: readonly StaticCatalogDef[] = [
-  ...ROAD_AND_ZONE_CATALOG_DEFS,
+  ...ROAD_AND_RAIL_CATALOG_DEFS,
+  ...ZONE_CATALOG_DEFS,
   ...buildPublicServiceCatalogDefs(),
   ...buildUtilityCatalogDefs(),
   ...TRANSIT_HUB_PARK_CATALOG_DEFS,
 ];
+
+const STATIC_DEF_BY_ID = new Map(STATIC_CATALOG_DEFS.map((def) => [def.id, def]));
 
 const REWARD_AUTO_VIEW_MAP: Readonly<Record<string, DataViewMode>> = {
   eco_center: 'environment',
@@ -564,6 +538,16 @@ function resolveRewardStatus(
   return { status: 'available' };
 }
 
+function resolveReachedLineLimit(
+  state: CitySimState,
+  mode: TransitMode | undefined,
+): number | undefined {
+  if (!mode) return undefined;
+  const { maxLines } = TRANSIT_MODE_RULES[mode];
+  const count = listTransitLines(state).filter((line) => line.mode === mode).length;
+  return count >= maxLines ? maxLines : undefined;
+}
+
 function buildStaticItem(
   def: StaticCatalogDef,
   state: CitySimState,
@@ -571,7 +555,7 @@ function buildStaticItem(
 ): BuildCatalogItem {
   const meta = def.resolveMeta(config);
   const unlocked = state.level >= def.unlockLevel;
-  const isNew = unlocked && !state.seenNewTags.has(def.id);
+  const reachedLineLimit = resolveReachedLineLimit(state, def.transitMode);
   return {
     id: def.id,
     category: def.category,
@@ -581,13 +565,14 @@ function buildStaticItem(
     dailyMaintenance: meta.dailyMaintenance,
     unitLabel: def.unitLabel,
     ...(def.activeTool ? { activeTool: def.activeTool } : {}),
-    implemented: def.implemented,
+    implemented: def.activeTool !== undefined,
     unlocked,
-    isNew,
+    isNew: unlocked && !state.seenNewTags.has(def.id),
     newTag: def.id,
     ...(meta.footprint ? { footprint: meta.footprint } : {}),
     ...(meta.coverageRadius !== undefined ? { coverageRadius: meta.coverageRadius } : {}),
     ...(def.facilityLevel !== undefined ? { facilityLevel: def.facilityLevel } : {}),
+    ...(reachedLineLimit !== undefined ? { reachedLineLimit } : {}),
     ...(def.autoDataView ? { autoDataView: def.autoDataView } : {}),
     ...(def.autoServiceSubMode ? { autoServiceSubMode: def.autoServiceSubMode } : {}),
   };
@@ -671,6 +656,21 @@ export function buildCatalogSnapshot(
   };
 }
 
+/** 判断工具是否为三种等级的道路之一。 */
+export function isRoadBuildTool(tool: ActiveBuildTool | null): tool is RoadBuildTool {
+  return tool === 'two_lane' || tool === 'four_lane' || tool === 'highway';
+}
+
+/** 判断工具是否沿格子拖出折线。 */
+export function isPathBuildTool(tool: ActiveBuildTool | null): tool is PathBuildTool {
+  return isRoadBuildTool(tool) || tool === 'rail_track' || tool === 'metro_line';
+}
+
+/** 判断工具是否为货运站或客运站。 */
+export function isRailStationTool(tool: ActiveBuildTool | null): tool is RailStationKind {
+  return tool === 'rail_freight_station' || tool === 'rail_passenger_station';
+}
+
 /** 判断工具是否为四类分区画刷之一。 */
 export function isZoneBuildTool(tool: ActiveBuildTool | null): tool is ZoneBuildTool {
   return (
@@ -731,20 +731,10 @@ export function getAutoViewForBuildTool(
   tool: ActiveBuildTool | null,
 ): { readonly mode: DataViewMode; readonly serviceSubMode?: ServiceViewSubMode } | null {
   if (!tool) return null;
-  if (tool in PUBLIC_SERVICE_TOOL_MAP) {
-    const meta = PUBLIC_SERVICE_TOOL_MAP[tool as PublicServiceBuildTool];
-    return { mode: 'service', serviceSubMode: meta.serviceSubMode };
-  }
-  if (UTILITY_TOOL_MAP.has(tool as UtilityPlantBuildTool)) {
-    return { mode: 'utilities' };
-  }
-  if (tool === 'park') return { mode: 'environment' };
-  if (tool === 'waste_land') return { mode: 'service', serviceSubMode: 'waste' };
-  if (tool.startsWith('reward:')) {
-    const view = REWARD_AUTO_VIEW_MAP[tool.slice('reward:'.length)];
-    return view ? { mode: view } : null;
-  }
-  return null;
+  const def = STATIC_DEF_BY_ID.get(tool);
+  const mode = def ? def.autoDataView : REWARD_AUTO_VIEW_MAP[toolToNewTag(tool)];
+  if (!mode) return null;
+  return { mode, ...(def?.autoServiceSubMode ? { serviceSubMode: def.autoServiceSubMode } : {}) };
 }
 
 /** 将建造工具转换为 `seenNewTags` 存储键（奖励建筑去掉 `reward:` 前缀）。 */
@@ -752,31 +742,10 @@ export function toolToNewTag(tool: ActiveBuildTool): string {
   return tool.startsWith('reward:') ? tool.slice('reward:'.length) : tool;
 }
 
-const STATIC_TOOL_LABELS: Readonly<Record<string, string>> = {
-  two_lane: '两车道',
-  four_lane: '四车道',
-  highway: '高速公路',
-  zone_residential: '住宅区',
-  zone_commercial: '商业区',
-  zone_industrial: '工业区',
-  zone_agriculture: '农田',
-  park: '公园',
-  waste_land: '垃圾处理用地',
-  clear_forest: '清森林',
-  demolish: '拆除',
-};
-
 /** 获取单个激活工具的中文显示名（顶部建造模式工具名胶囊用）。 */
 export function getBuildToolDisplayName(tool: ActiveBuildTool, highwayElevated = false): string {
   if (tool === 'highway' && highwayElevated) return '高架高速';
-  if (tool in PUBLIC_SERVICE_TOOL_MAP) {
-    return PUBLIC_SERVICE_TOOL_MAP[tool as PublicServiceBuildTool].name;
-  }
-  const utility = UTILITY_TOOL_MAP.get(tool as UtilityPlantBuildTool);
-  if (utility) return utility.displayName;
-  if (tool.startsWith('reward:')) {
-    const rewardId = tool.slice('reward:'.length);
-    return REWARD_NAME_MAP.get(rewardId) ?? rewardId;
-  }
-  return STATIC_TOOL_LABELS[tool] ?? tool;
+  if (tool === 'demolish') return '拆除';
+  const tag = toolToNewTag(tool);
+  return STATIC_DEF_BY_ID.get(tool)?.name ?? REWARD_NAME_MAP.get(tag) ?? tag;
 }
