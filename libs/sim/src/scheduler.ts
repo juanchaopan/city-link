@@ -67,6 +67,12 @@ export const DEFAULT_FRAME_BUDGET_MS = 4;
  */
 const TASK_SLICE_MS = 1;
 
+/** 给分片任务的最后一步留出的时间（毫秒）：剩下的不够做一步时就停，这一帧才不会超过预算。 */
+const TASK_STEP_RESERVE_MS = 0.4;
+
+/** 用掉帧预算的几分之一以后，就不在同一帧里从整点步骤换到分片任务，或者反过来。 */
+const SWITCH_BUDGET_DIVISOR = 4;
+
 /** 工程完工结构化事件（供 UI 提示及后续 #34 站内信消费）。 */
 export interface ConstructionCompletedEvent {
   readonly type: 'construction_completed';
@@ -702,8 +708,9 @@ export class SimScheduler {
     return currentHour;
   }
 
-  private hasFrameTime(frameStartMs: number): boolean {
-    return this.nowMs() - frameStartMs < this.frameBudgetMs;
+  /** 这一帧用掉的时间是否还不到 `limitMs`，默认是整个帧预算。 */
+  private hasFrameTime(frameStartMs: number, limitMs = this.frameBudgetMs): boolean {
+    return this.nowMs() - frameStartMs < limitMs;
   }
 
   /**
@@ -755,27 +762,39 @@ export class SimScheduler {
     hasStepsBehind: boolean,
   ): boolean {
     const sliceStartMs = this.nowMs();
+    const lastStepMs = this.frameBudgetMs - TASK_STEP_RESERVE_MS;
     return task.runSlice(
       ctx,
       () =>
-        this.hasFrameTime(frameStartMs) &&
+        this.hasFrameTime(frameStartMs, lastStepMs) &&
         (hasStepsBehind || this.nowMs() - sliceStartMs < TASK_SLICE_MS),
     );
   }
 
+  /**
+   * 依次做队列里的步骤和分片任务，没有时间就留到下一帧。
+   *
+   * 整点步骤不能中途停下，一步可能就要一两毫秒；它和分片任务要是都用掉不少时间，凑在同一帧里会超过预算。
+   * 所以从一类换到另一类时，这一帧已经用掉一部分预算的，就等下一帧再换。
+   */
   private drainQueueWithinBudget(
     queue: QueuedStep[],
     frameStartMs: number,
     ctx: SimTaskContext,
   ): { runCount: number; budgetExhausted: boolean } {
+    const switchLimitMs = this.frameBudgetMs / SWITCH_BUDGET_DIVISOR;
     let runCount = 0;
+    let wasTask: boolean | undefined;
     for (let next = queue[0]; next; next = queue[0]) {
-      if (!this.hasFrameTime(frameStartMs)) {
+      const { gameHour, step } = next;
+      const isTask = 'runSlice' in step;
+      const isSwitching = wasTask !== undefined && wasTask !== isTask;
+      if (!this.hasFrameTime(frameStartMs, isSwitching ? switchLimitMs : this.frameBudgetMs)) {
         return { runCount, budgetExhausted: true };
       }
-      const { gameHour, step } = next;
+      wasTask = isTask;
       const stepCtx = { ...ctx, gameHour };
-      if ('runSlice' in step) {
+      if (isTask) {
         const hasStepsBehind = queue.some((queued) => queued.gameHour > gameHour);
         if (!this.runTaskSlice(step, stepCtx, frameStartMs, hasStepsBehind)) break;
         queue.shift();

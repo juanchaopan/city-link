@@ -14,6 +14,9 @@ import {
 import { encodeTerrainSurfaceByte, TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
 
+/** 一个游戏小时按 60 帧每秒有 3,600 帧，一小时的步骤和分片任务要在这么多帧里做完。 */
+const MAX_FRAMES_PER_HOUR = 3_600;
+
 function makeFlatTerrain(size = SIM_MAP_SIZE): SimTerrainView {
   const heights = new Uint8Array((size + 1) * (size + 1));
   const surface = new Uint8Array(size * size);
@@ -220,9 +223,9 @@ function runSchedulerHours(
     const first = scheduler.tick(state, h * 60_000, 60);
     frameTimes.push(first.elapsedMs);
     let guard = 0;
-    while (scheduler.getPendingCounts().hourly > 0 && guard < 64) {
+    while (scheduler.getPendingCounts().hourly > 0 && guard < MAX_FRAMES_PER_HOUR) {
       guard += 1;
-      frameTimes.push(scheduler.tick(state, h * 60_000 + guard * 33, 0).elapsedMs);
+      frameTimes.push(scheduler.tick(state, h * 60_000 + guard * 16, 0).elapsedMs);
     }
   }
   return frameTimes;
@@ -306,7 +309,7 @@ describe('hourly-pipeline', () => {
       },
     ];
 
-    // 使用可推进假时钟测试 4 ms 帧预算分片（每步消耗 2 ms -> 每帧最多跑 2 步，跨帧跑完全部微步）
+    // 时钟每读一次前进 2 ms，一帧只够做一小步，要跨很多帧才做完
     let fakeClock = 0;
     const scheduler = new SimScheduler({
       frameBudgetMs: 4,
@@ -331,8 +334,8 @@ describe('hourly-pipeline', () => {
 
     // 继续分片帧直至全部微步完成
     let totalHourlyRun = tick1.hourlyStepsRun;
-    for (let f = 0; f < 32 && scheduler.getPendingCounts().hourly > 0; f++) {
-      const r = scheduler.tick(state, 70_000 + f * 100, 0);
+    for (let f = 0; f < MAX_FRAMES_PER_HOUR && scheduler.getPendingCounts().hourly > 0; f++) {
+      const r = scheduler.tick(state, 70_000 + f * 16, 0);
       totalHourlyRun += r.hourlyStepsRun;
     }
     expect(totalHourlyRun).toBe(steps.length);
