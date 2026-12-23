@@ -1,5 +1,6 @@
 /** 画铁轨、平交道口和跨线桥，以及缩小时预画图上铁轨的颜色。 */
 
+import { SIM_MAP_SIZE, tileIndexOf } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { Graphics } from 'pixi.js';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
@@ -30,8 +31,6 @@ const RAIL_COLOR = {
   bridgeWall: 0x77828d,
   bridgeRail: 0xe6edf4,
   bridgeShadow: 0x162b3a,
-  highwayDeck: 0x323a42,
-  highwayMedian: 0xe89b28,
   constructing: 0xf2c94c,
   demolishing: 0xd2473a,
   baked: 0x7a6248,
@@ -42,10 +41,10 @@ const BALLAST_WIDTH = 7;
 const SLEEPER_LENGTH = 5.6;
 const SLEEPER_SPACING = 4;
 const RAIL_GAUGE_HALF = 1.5;
-/** 跨线桥中间抬多高，桥身多厚。 */
+/** 跨线桥中间抬多高，桥身多厚、多宽。 */
 const OVERPASS_LIFT = 7;
 const OVERPASS_WALL = 4;
-const HIGHWAY_DECK_WIDTH = 14;
+const OVERPASS_WIDTH = BALLAST_WIDTH + 2;
 
 /** 铁轨工程的状态：在建或正在拆。 */
 export type RailWorkStatus = 'constructing' | 'demolishing';
@@ -162,49 +161,43 @@ function drawLevelCrossing(
   drawCrossingSign(g, along(center, [roadStep, 0.42], [railStep, 0.42]));
 }
 
-/** 一方从另一方上面跨过去：两头接地面，中间抬起，下面留影子。 */
-function drawOverpass(
-  g: Graphics,
-  center: WorldPoint,
-  step: WorldPoint,
-  carries: 'rail' | 'highway',
-): void {
-  const width = carries === 'rail' ? BALLAST_WIDTH + 2 : HIGHWAY_DECK_WIDTH;
+/** 铁路从高速上面跨过去：两头接地面，中间抬起，下面留影子。 */
+function drawRailOverpass(g: Graphics, center: WorldPoint, railStep: WorldPoint): void {
   const lifted = (t: number): WorldPoint => {
-    const { x, y } = along(center, [step, t]);
+    const { x, y } = along(center, [railStep, t]);
     return { x, y: y - OVERPASS_LIFT };
   };
-  const start = along(center, [step, -1]);
-  const end = along(center, [step, 1]);
-  const deck = [start, lifted(-0.45), lifted(0.45), end];
-  tracePath(g, [along(center, [step, -0.6]), along(center, [step, 0.6])]);
-  g.stroke({ color: RAIL_COLOR.bridgeShadow, width, alpha: 0.34 });
+  const deck = [
+    along(center, [railStep, -1]),
+    lifted(-0.45),
+    lifted(0.45),
+    along(center, [railStep, 1]),
+  ];
+  tracePath(g, [along(center, [railStep, -0.6]), along(center, [railStep, 0.6])]);
+  g.stroke({ color: RAIL_COLOR.bridgeShadow, width: OVERPASS_WIDTH, alpha: 0.34 });
   tracePath(
     g,
     deck.map(({ x, y }) => ({ x, y: y + OVERPASS_WALL })),
   );
-  g.stroke({ color: RAIL_COLOR.bridgeWall, width, join: 'round' });
+  g.stroke({ color: RAIL_COLOR.bridgeWall, width: OVERPASS_WIDTH, join: 'round' });
   tracePath(g, deck);
-  const deckColor = carries === 'rail' ? RAIL_COLOR.ballast : RAIL_COLOR.highwayDeck;
-  g.stroke({ color: deckColor, width, join: 'round' });
-  for (const side of [-width / 2, width / 2]) tracePath(g, offsetPath(deck, side));
-  g.stroke({ color: RAIL_COLOR.bridgeRail, width: 1.1 });
-  if (carries === 'rail') {
-    drawTrackDetail(g, deck);
-    return;
+  g.stroke({ color: RAIL_COLOR.ballast, width: OVERPASS_WIDTH, join: 'round' });
+  for (const side of [-OVERPASS_WIDTH / 2, OVERPASS_WIDTH / 2]) {
+    tracePath(g, offsetPath(deck, side));
   }
-  tracePath(g, deck);
-  g.stroke({ color: RAIL_COLOR.highwayMedian, width: 1.8 });
+  g.stroke({ color: RAIL_COLOR.bridgeRail, width: 1.1 });
+  drawTrackDetail(g, deck);
 }
 
 /** 画一处铁轨和道路相交；地面道路和铁轨都画完以后再画。 */
 export function drawRailCrossing(g: Graphics, terrain: TerrainData, site: RailCrossingSite): void {
   const center = siteCenterOf(terrain, site.x, site.y);
   const railStep = groundStepOf(terrain, site, site.railDir);
-  const roadStep = groundStepOf(terrain, site, site.roadDir);
-  if (site.kind === 'level') drawLevelCrossing(g, center, railStep, roadStep);
-  else if (site.kind === 'rail_over') drawOverpass(g, center, railStep, 'rail');
-  else drawOverpass(g, center, roadStep, 'highway');
+  if (site.kind === 'rail_over') {
+    drawRailOverpass(g, center, railStep);
+    return;
+  }
+  drawLevelCrossing(g, center, railStep, groundStepOf(terrain, site, site.roadDir));
 }
 
 /** 铁路虚影上的道口图标：青底白叉。 */
@@ -228,15 +221,22 @@ export function indexRailWorks(
   );
 }
 
-/** 在道路颜色之外加上铁轨；道口上显示道路。 */
+/** 在道路颜色之外加上铁轨；平交道口上显示道路，跨线桥上显示铁轨。 */
 export function withBakedRailColors(
   snapshot: ReadonlyRoadRenderSnapshot,
   roadColorOf: (tileIndex: number) => number,
 ): (tileIndex: number) => number {
-  const { rails } = snapshot.transport.lists;
+  const { rails, railCrossings } = snapshot.transport.lists;
   if (rails.length === 0) return roadColorOf;
   const railTiles = new Set(rails.flatMap(({ tiles }) => tiles));
+  // 两条斜线在四格中间相交时没有共用的格子，算出来的编号带小数，对不上任何一格
+  const overpassTiles = new Set(
+    railCrossings
+      .filter(({ kind }) => kind === 'rail_over')
+      .map(({ x, y }) => tileIndexOf(x, y, SIM_MAP_SIZE)),
+  );
   return (tileIndex) => {
+    if (overpassTiles.has(tileIndex)) return RAIL_COLOR.baked;
     const roadColor = roadColorOf(tileIndex);
     return roadColor < 0 && railTiles.has(tileIndex) ? RAIL_COLOR.baked : roadColor;
   };

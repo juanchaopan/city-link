@@ -3,8 +3,8 @@
 import type { RoadGrade } from '@city-link/protocol';
 import { SIM_MAP_SIZE, tileXOf, tileYOf } from '@city-link/sim';
 
-/** 平交道口，或一方从另一方上面跨过去。 */
-export type RailCrossingKind = 'level' | 'rail_over' | 'road_over';
+/** 和普通路平交；和高速相交时，铁路总是从高速上面跨过，和谁先修无关。 */
+export type RailCrossingKind = 'level' | 'rail_over';
 
 /** 一步的方向，两个分量各是 -1、0 或 1。 */
 export interface StepDirection {
@@ -15,7 +15,6 @@ export interface StepDirection {
 /** 一处铁轨和道路相交。 */
 export interface RailCrossingSite {
   readonly kind: RailCrossingKind;
-  readonly grade: RoadGrade;
   /** 相交点的格子坐标；两条斜线在四格中间相交时带半格。 */
   readonly x: number;
   readonly y: number;
@@ -24,19 +23,17 @@ export interface RailCrossingSite {
 }
 
 interface CrossingRoad {
-  readonly id: number;
   readonly grade: RoadGrade;
   readonly elevated: boolean;
   readonly tiles: readonly number[];
 }
 
 interface CrossingRail {
-  readonly id: number;
   readonly tiles: readonly number[];
 }
 
 interface RoadPass {
-  readonly road: CrossingRoad;
+  readonly grade: RoadGrade;
   readonly dir: StepDirection;
 }
 
@@ -76,24 +73,18 @@ function crosses(a: StepDirection, b: StepDirection): boolean {
 function indexRoads(roads: readonly CrossingRoad[]) {
   const byTile = new Map<number, RoadPass>();
   const byDiagonalBlock = new Map<number, RoadPass>();
-  for (const road of roads) {
-    if (road.elevated) continue;
-    road.tiles.forEach((tile, i) => {
-      const dir = getPathDirection(road.tiles, i);
+  for (const { grade, elevated, tiles } of roads) {
+    if (elevated) continue;
+    tiles.forEach((tile, i) => {
+      const dir = getPathDirection(tiles, i);
       if (!dir) return;
-      byTile.set(tile, { road, dir });
-      if (i + 1 < road.tiles.length && isDiagonal(dir)) {
-        byDiagonalBlock.set(diagonalBlockOf(tile, dir), { road, dir });
+      byTile.set(tile, { grade, dir });
+      if (i + 1 < tiles.length && isDiagonal(dir)) {
+        byDiagonalBlock.set(diagonalBlockOf(tile, dir), { grade, dir });
       }
     });
   }
   return { byTile, byDiagonalBlock };
-}
-
-/** 和高速相交时后修的一方架桥，编号大的就是后修的。 */
-function crossingKind(rail: CrossingRail, road: CrossingRoad): RailCrossingKind {
-  if (road.grade !== 'highway') return 'level';
-  return rail.id > road.id ? 'rail_over' : 'road_over';
 }
 
 /** 列出全部铁轨和地面道路相交的位置；高架路不和铁轨相交。 */
@@ -106,7 +97,6 @@ export function findRailCrossingSites(
   const sites: RailCrossingSite[] = [];
   const seen = new Set<string>();
   const addSite = (
-    rail: CrossingRail,
     railDir: StepDirection,
     pass: RoadPass | undefined,
     at: { readonly x: number; readonly y: number },
@@ -114,25 +104,19 @@ export function findRailCrossingSites(
     const key = `${String(at.x)},${String(at.y)}`;
     if (!pass || !crosses(railDir, pass.dir) || seen.has(key)) return;
     seen.add(key);
-    const { road, dir } = pass;
-    sites.push({
-      kind: crossingKind(rail, road),
-      grade: road.grade,
-      ...at,
-      railDir,
-      roadDir: dir,
-    });
+    const kind = pass.grade === 'highway' ? 'rail_over' : 'level';
+    sites.push({ kind, ...at, railDir, roadDir: pass.dir });
   };
-  for (const rail of rails) {
-    rail.tiles.forEach((tile, i) => {
-      const dir = getPathDirection(rail.tiles, i);
+  for (const { tiles } of rails) {
+    tiles.forEach((tile, i) => {
+      const dir = getPathDirection(tiles, i);
       if (!dir) return;
       const x = tileXOf(tile, SIM_MAP_SIZE);
       const y = tileYOf(tile, SIM_MAP_SIZE);
-      addSite(rail, dir, byTile.get(tile), { x, y });
-      if (i + 1 < rail.tiles.length && isDiagonal(dir)) {
+      addSite(dir, byTile.get(tile), { x, y });
+      if (i + 1 < tiles.length && isDiagonal(dir)) {
         const pass = byDiagonalBlock.get(diagonalBlockOf(tile, dir));
-        addSite(rail, dir, pass, { x: x + dir.dx / 2, y: y + dir.dy / 2 });
+        addSite(dir, pass, { x: x + dir.dx / 2, y: y + dir.dy / 2 });
       }
     });
   }

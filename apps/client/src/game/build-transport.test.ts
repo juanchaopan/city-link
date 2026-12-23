@@ -33,6 +33,10 @@ function rowTiles(x0: number, x1: number, y: number): number[] {
   return Array.from({ length: x1 - x0 + 1 }, (_, i) => at(x0 + i, y));
 }
 
+function columnTiles(x: number, y0: number, y1: number): number[] {
+  return Array.from({ length: y1 - y0 + 1 }, (_, i) => at(x, y0 + i));
+}
+
 function createCity(level = TOP_LEVEL): City {
   const session = createCitySimSession({
     terrain: {
@@ -298,24 +302,25 @@ describe('道口位置和交通分档', () => {
     id,
     grade,
     elevated,
-    tiles: [10, 11, 12, 13, 14].map((y) => at(12, y)),
+    tiles: columnTiles(12, 10, 14),
   });
 
-  it('和普通路平交，和高速按先后决定谁跨过谁，高架下面没有道口', () => {
+  it('和普通路平交；和地面高速相交时，不论谁的编号大，都是铁路跨过高速；高架下面没有道口', () => {
     const kindOf = (road: ReturnType<typeof crossingRoad>) =>
       findRailCrossingSites([rail], [road]).map(({ kind, x, y }) => [kind, x, y]);
     expect(kindOf(crossingRoad(1, 'two_lane'))).toEqual([['level', 12, 12]]);
     expect(kindOf(crossingRoad(1, 'highway'))).toEqual([['rail_over', 12, 12]]);
-    expect(kindOf(crossingRoad(9, 'highway'))).toEqual([['road_over', 12, 12]]);
+    expect(kindOf(crossingRoad(9, 'highway'))).toEqual([['rail_over', 12, 12]]);
     expect(kindOf(crossingRoad(1, 'highway', true))).toEqual([]);
   });
 
-  it('两条斜线在四格中间相交时，道口落在半格上', () => {
+  it('两条斜线在四格中间相交时，道口或跨线桥落在半格上', () => {
     const slantRail = { id: 5, tiles: [at(10, 10), at(11, 11)] };
-    const slantRoad = { ...crossingRoad(1, 'two_lane'), tiles: [at(11, 10), at(10, 11)] };
-    expect(findRailCrossingSites([slantRail], [slantRoad])).toMatchObject([
-      { kind: 'level', x: 10.5, y: 10.5 },
-    ]);
+    const sitesWith = (road: ReturnType<typeof crossingRoad>) =>
+      findRailCrossingSites([slantRail], [{ ...road, tiles: [at(11, 10), at(10, 11)] }]);
+    const middle = { x: 10.5, y: 10.5 };
+    expect(sitesWith(crossingRoad(1, 'two_lane'))).toMatchObject([{ kind: 'level', ...middle }]);
+    expect(sitesWith(crossingRoad(9, 'highway'))).toMatchObject([{ kind: 'rail_over', ...middle }]);
   });
 
   it('70% 起变黄，超过 100% 才变红', () => {
