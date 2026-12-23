@@ -45,6 +45,7 @@ import type {
   ReadonlyRoadRenderItem,
   ReadonlyRoadRenderSnapshot,
 } from './city-sim-types';
+import { reuseIfUnchanged } from './reuse-lists';
 import {
   buildTransportLists,
   createTransportRenderView,
@@ -292,6 +293,23 @@ function syncDerivedListsIfDirty(
   return serviceCoverageSummary;
 }
 
+/** 重建路网相关的列表；楼和设施每小时都在变，路没变时这几份沿用上一次的。 */
+function buildNetworkLists(
+  st: CitySimState,
+  previous: CachedStaticRenderLists | null,
+): Pick<CachedStaticRenderLists, 'roadsBase' | 'intersections' | 'transport'> {
+  const roadsBase = reuseIfUnchanged(previous?.roadsBase, buildRoadItemsBase(st));
+  const transport = buildTransportLists(st, roadsBase);
+  return {
+    roadsBase,
+    intersections: reuseIfUnchanged(previous?.intersections, buildIntersectionItems(st)),
+    transport: {
+      ...transport,
+      transitLines: reuseIfUnchanged(previous?.transport.transitLines, transport.transitLines),
+    },
+  };
+}
+
 function getCachedStaticLists(src: SnapshotSource): CachedStaticRenderLists {
   const { state: st, config, cachedStatic } = src;
   if (
@@ -306,14 +324,11 @@ function getCachedStaticLists(src: SnapshotSource): CachedStaticRenderLists {
   const disconnectedFacilityIds = getDisconnectedFacilityIds(st, config);
   const satisfactionBreakdown = computeCitySatisfactionBreakdown(st, config);
   const summary = computeCityPopulationSummary(st, st.level, config, src.lastHourlyPopulation);
-  const roadsBase = buildRoadItemsBase(st);
   const built: CachedStaticRenderLists = {
     versions: readStaticListVersions(src),
-    roadsBase,
-    intersections: buildIntersectionItems(st),
+    ...buildNetworkLists(st, cachedStatic),
     facilitiesBase: buildFacilityItemsBase(st, config, disconnectedFacilityIds, parkClusters),
     buildings: buildDetailedBuildingItems(st, config),
-    transport: buildTransportLists(st, roadsBase),
     populationSummary: { ...summary, populationDelta1h: src.populationDelta1h },
     averageSatisfactionTier: satisfactionBreakdown.tier,
     disconnectedFacilityIds,
