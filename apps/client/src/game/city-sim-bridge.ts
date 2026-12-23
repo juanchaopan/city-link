@@ -8,10 +8,8 @@ import type {
   SyncChanges,
   SyncConstruction,
   SyncFacilityObject,
-  SyncRoadSegment,
   SyncSummaryReport,
   TaxByClass,
-  ZonePatch,
 } from '@city-link/protocol';
 import {
   analyzeParkClusters,
@@ -95,6 +93,19 @@ import {
 } from './city-sim-helpers';
 import { computeGameClock, type GameClockSnapshot } from './game-clock';
 import { createStore, type Store } from './store';
+import {
+  createTickSyncBuffers,
+  type ExpiringObjectKind,
+  finalizeTickSyncChanges,
+  type FourTierCounts,
+  projectBufferedEmployedJobs,
+  pushUniqueBuildingRemove,
+  pushUniqueBuildingUpsert,
+  recordCompletion,
+  recordDemolitionRemoval,
+  recordLinesTidied,
+  type TickSyncBuffers,
+} from './tick-sync-buffers';
 
 export type { ActiveDataViewState, DataViewMode, ServiceViewSubMode } from './build-catalog';
 export type {
@@ -507,8 +518,6 @@ export function collectTilesForRect(rect: {
   }
   return tiles;
 }
-
-type ExpiringObjectKind = 'road' | 'facility' | 'building' | 'rail';
 
 interface ExpiringTargetInfo {
   readonly kind: ExpiringObjectKind;
@@ -1031,7 +1040,7 @@ function pruneFlashList(list: ActiveFlashEntry[], simNowMs: number): boolean {
 function captureTrackedBuildingMeta(
   rt: SessionRuntime,
   b: SyncBuilding,
-  employedJobs: readonly [number, number, number, number],
+  employedJobs: Readonly<FourTierCounts>,
 ): TrackedBuildingMeta {
   const runtime = rt.state.buildingRuntime.get(b.id);
   return {
@@ -1085,152 +1094,6 @@ function pushStarUpgradeFlash(
   };
   rt.starFlashes.push(entry);
   out?.push({ ...entry, intensity: 1 });
-}
-
-interface TickSyncBuffers {
-  readonly zonePatches: ZonePatch[];
-  readonly roadsUpsert: SyncRoadSegment[];
-  readonly roadsRemove: number[];
-  readonly railsRemove: number[];
-  readonly objectsUpsert: SyncFacilityObject[];
-  readonly objectsRemove: number[];
-  readonly buildingsUpsert: SyncBuilding[];
-  readonly buildingsRemove: number[];
-  readonly buildingsUpsertIds: Set<number>;
-  readonly buildingsRemoveIds: Set<number>;
-  workersByEdu: Map<number, [number, number, number, number]> | null;
-  hasVocational: boolean | null;
-}
-
-function createTickSyncBuffers(): TickSyncBuffers {
-  return {
-    zonePatches: [],
-    roadsUpsert: [],
-    roadsRemove: [],
-    railsRemove: [],
-    objectsUpsert: [],
-    objectsRemove: [],
-    buildingsUpsert: [],
-    buildingsRemove: [],
-    buildingsUpsertIds: new Set<number>(),
-    buildingsRemoveIds: new Set<number>(),
-    workersByEdu: null,
-    hasVocational: null,
-  };
-}
-
-function getBufWorkersByEdu(
-  state: CitySimState,
-  buf: TickSyncBuffers,
-): Map<number, [number, number, number, number]> {
-  buf.workersByEdu ??= buildEmployerWorkersByEduMap(state);
-  return buf.workersByEdu;
-}
-
-function getBufHasVocational(
-  state: CitySimState,
-  buf: TickSyncBuffers,
-  config: BalanceConfig,
-): boolean {
-  buf.hasVocational ??= hasActiveVocationalCollege(state, config);
-  return buf.hasVocational;
-}
-
-function pushUniqueBuildingUpsert(
-  state: CitySimState,
-  buf: TickSyncBuffers,
-  b: SyncBuilding,
-  config: BalanceConfig,
-  employedJobs?: readonly [number, number, number, number],
-): [number, number, number, number] {
-  const jobs: [number, number, number, number] = employedJobs
-    ? [employedJobs[0], employedJobs[1], employedJobs[2], employedJobs[3]]
-    : projectEmployedJobsByStars(
-        b,
-        getBufWorkersByEdu(state, buf),
-        getBufHasVocational(state, buf, config),
-      );
-  if (buf.buildingsUpsertIds.has(b.id)) return jobs;
-  buf.buildingsUpsertIds.add(b.id);
-  buf.buildingsUpsert.push({
-    ...b,
-    residentsByEdu: [...b.residentsByEdu],
-    jobsByStars: jobs,
-  });
-  return jobs;
-}
-
-function pushUniqueBuildingRemove(buf: TickSyncBuffers, id: number): void {
-  if (buf.buildingsRemoveIds.has(id)) return;
-  buf.buildingsRemoveIds.add(id);
-  buf.buildingsRemove.push(id);
-}
-
-const TICK_SYNC_ARRAY_KEYS = [
-  'zonePatches',
-  'roadsUpsert',
-  'roadsRemove',
-  'railsRemove',
-  'objectsUpsert',
-  'objectsRemove',
-  'buildingsUpsert',
-  'buildingsRemove',
-] as const;
-
-/** 注意：长楼清除已预付森林格绝不写入 `clearedForestTiles`，由服务端按划区清林抵扣核对。 */
-function finalizeTickSyncChanges(buf: TickSyncBuffers): Partial<SyncChanges> | null {
-  const out: Partial<Record<(typeof TICK_SYNC_ARRAY_KEYS)[number], unknown>> = {};
-  let hasAny = false;
-  for (const key of TICK_SYNC_ARRAY_KEYS) {
-    if (buf[key].length > 0) {
-      out[key] = buf[key];
-      hasAny = true;
-    }
-  }
-  return hasAny ? (out as Partial<SyncChanges>) : null;
-}
-
-function collectCompletionSync(
-  state: CitySimState,
-  objectId: number,
-  buf: TickSyncBuffers,
-  config: BalanceConfig,
-): void {
-  const road = getRoadSegment(state, objectId);
-  if (road) {
-    buf.roadsUpsert.push({
-      id: road.id,
-      grade: road.grade,
-      elevated: road.elevated,
-      tiles: [...road.tiles],
-      length: road.length,
-    });
-    return;
-  }
-  const fac = state.facilities.get(objectId);
-  if (fac) {
-    buf.objectsUpsert.push({ ...fac });
-    return;
-  }
-  const bld = state.buildings.get(objectId);
-  if (bld) {
-    pushUniqueBuildingUpsert(state, buf, bld, config);
-  }
-}
-
-function recordDemolitionRemoval(
-  kind: ExpiringObjectKind,
-  objectId: number,
-  buf: TickSyncBuffers,
-): boolean {
-  if (kind === 'road') {
-    buf.roadsRemove.push(objectId);
-    return true;
-  }
-  if (kind === 'facility') buf.objectsRemove.push(objectId);
-  else if (kind === 'building') pushUniqueBuildingRemove(buf, objectId);
-  else buf.railsRemove.push(objectId);
-  return false;
 }
 
 function collectNewlyVacatingBuildings(
@@ -1306,17 +1169,13 @@ function handleCompletedEvent(
 ): void {
   const tiles = collectObjectTiles(rt.state, objectId);
   out.dirtyTiles.push(...tiles);
-  collectCompletionSync(rt.state, objectId, out.buf, rt.config);
+  recordCompletion(rt.state, objectId, out.buf, rt.config);
   if (rt.state.facilities.has(objectId) || getRoadSegment(rt.state, objectId) !== undefined) {
     out.facilityMutated = true;
   }
   const completedBld = rt.state.buildings.get(objectId);
   if (completedBld) {
-    const jobs = projectEmployedJobsByStars(
-      completedBld,
-      getBufWorkersByEdu(rt.state, out.buf),
-      getBufHasVocational(rt.state, out.buf, rt.config),
-    );
+    const jobs = projectBufferedEmployedJobs(rt.state, out.buf, completedBld, rt.config);
     rt.knownBuildings.set(objectId, captureTrackedBuildingMeta(rt, completedBld, jobs));
   }
   if (tiles.length === 0) return;
@@ -1387,6 +1246,24 @@ function handleVacatingRemovedEvent(
   rt.knownBuildings.delete(objectId);
 }
 
+/**
+ * 整理后重画消失的段和合成的段。消失的段在状态里已经查不到，
+ * 它的格子从上一帧画出来的列表里取：没画过的段也就不需要重画。
+ */
+function handleLinesTidiedEvent(
+  rt: SessionRuntime,
+  ev: Extract<SimSchedulerEvent, { type: 'lines_tidied' }>,
+  out: { dirtyTiles: number[]; buf: TickSyncBuffers; facilityMutated: boolean },
+): void {
+  recordLinesTidied(ev, out.buf);
+  const removedRoadIds = new Set(ev.roadsRemove);
+  for (const road of rt.cachedStatic?.roadsBase ?? []) {
+    if (removedRoadIds.has(road.id)) out.dirtyTiles.push(...road.tiles);
+  }
+  for (const line of [...ev.roadsUpsert, ...ev.railsUpsert]) out.dirtyTiles.push(...line.tiles);
+  out.facilityMutated = true;
+}
+
 function processSingleTickEvent(
   rt: SessionRuntime,
   ev: SimSchedulerEvent,
@@ -1401,21 +1278,25 @@ function processSingleTickEvent(
     facilityMutated: boolean;
   },
 ): boolean {
-  if (ev.type === 'construction_completed' || ev.type === 'building_completed') {
-    handleCompletedEvent(rt, ev.objectId, simNowMs, out);
-    return false;
+  switch (ev.type) {
+    case 'construction_completed':
+    case 'building_completed':
+      handleCompletedEvent(rt, ev.objectId, simNowMs, out);
+      return false;
+    case 'demolition_finalized':
+      return handleDemolitionFinalizedEvent(rt, ev.objectId, preTick, simNowMs, out);
+    case 'vacating_removed':
+      handleVacatingRemovedEvent(rt, ev.objectId, preTick, out);
+      return false;
+    case 'zone_demolition_finalized':
+      handleZoneDemolitionEvent(rt, ev, preTick, out);
+      return false;
+    case 'lines_tidied':
+      handleLinesTidiedEvent(rt, ev, out);
+      return false;
+    default:
+      return false;
   }
-  if (ev.type === 'demolition_finalized') {
-    return handleDemolitionFinalizedEvent(rt, ev.objectId, preTick, simNowMs, out);
-  }
-  if (ev.type === 'vacating_removed') {
-    handleVacatingRemovedEvent(rt, ev.objectId, preTick, out);
-    return false;
-  }
-  if (ev.type === 'zone_demolition_finalized') {
-    handleZoneDemolitionEvent(rt, ev, preTick, out);
-  }
-  return false;
 }
 
 function hasBuildingVisualChanged(
@@ -1435,7 +1316,7 @@ function hasBuildingVisualChanged(
 
 function hasBuildingPopOrJobsChanged(
   b: SyncBuilding,
-  employedJobs: readonly [number, number, number, number],
+  employedJobs: Readonly<FourTierCounts>,
   prev: TrackedBuildingMeta,
 ): boolean {
   const r = b.residentsByEdu;
@@ -1461,11 +1342,7 @@ function diffSingleHourlyBuilding(
     buf: TickSyncBuffers;
   },
 ): boolean {
-  const employedJobs = projectEmployedJobsByStars(
-    b,
-    getBufWorkersByEdu(rt.state, out.buf),
-    getBufHasVocational(rt.state, out.buf, rt.config),
-  );
+  const employedJobs = projectBufferedEmployedJobs(rt.state, out.buf, b, rt.config);
   const prev = rt.knownBuildings.get(b.id);
   if (!prev) {
     out.dirtyTiles.push(...collectTilesForRect(b));

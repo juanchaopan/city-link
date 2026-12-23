@@ -409,13 +409,14 @@ function resolveRoadGradeLabel(grade: string, elevated: boolean): string {
   return elevated ? '高架高速' : '高速公路';
 }
 
-function resolveSingleRoadDemolishTitle(
-  roadSegmentIds: readonly number[],
+/** 按选中的段数写标题：一条路上选了两段也算两段，只选一段时写道路等级。 */
+function resolveRoadDemolishTitle(
+  sections: NonNullable<DemolishPreview['roadSections']>,
   snapshot: ReadonlyRoadRenderSnapshot | null,
 ): string {
-  if (roadSegmentIds.length > 1) return `已选 ${String(roadSegmentIds.length)} 段路`;
-  const seg = snapshot?.roads.find((r) => r.id === roadSegmentIds[0]);
-  return seg ? resolveRoadGradeLabel(seg.grade, seg.elevated) : '路段';
+  if (sections.length > 1) return `已选 ${String(sections.length)} 段路`;
+  const road = snapshot?.roads.find(({ id }) => id === sections[0]?.roadId);
+  return road ? resolveRoadGradeLabel(road.grade, road.elevated) : '路段';
 }
 
 const BUILDING_TYPE_LABELS: Record<BuildingType, string> = {
@@ -478,7 +479,8 @@ function resolveNonZoneDemolishTitle(
   extraZoneCount: number,
   facilityPreview?: FacilityDemolishPreview | null,
 ): string {
-  const rCount = preview.roadSegmentIds.length;
+  const roadSections = preview.roadSections ?? [];
+  const rCount = roadSections.length;
   const bCount = preview.buildingIds.length;
   const fCount = preview.facilityIds.length;
   const zOnly = bCount === 0 ? extraZoneCount : 0;
@@ -489,7 +491,7 @@ function resolveNonZoneDemolishTitle(
       ? resolveSingleBuildingDemolishTitle(preview.buildingIds[0], snapshot)
       : `已选 ${String(bCount)} 栋楼`;
   }
-  if (rCount > 0) return resolveSingleRoadDemolishTitle(preview.roadSegmentIds, snapshot);
+  if (rCount > 0) return resolveRoadDemolishTitle(roadSections, snapshot);
   return resolveFacilityDemolishTitle(preview.facilityIds, snapshot, facilityPreview);
 }
 

@@ -62,6 +62,7 @@ import {
 } from './building-bubbles';
 import { computeCityDockTopY } from './city-dock';
 import { resolveConnectionStatus, resolveDisplayMoney } from './city-hud';
+import { computeDemolishAnchorTile } from './demolish-anchor';
 import {
   createParkBubbleContent,
   createPublicServiceBubbleContent,
@@ -358,45 +359,6 @@ function computePreviewAnchorScreen(
     return rt.mapView.tileToScreen(Math.round((r.x0 + r.x1) / 2), Math.round((r.y0 + r.y1) / 2));
   }
   return null;
-}
-
-function findDemolishTargetAnchor(
-  preview: NonNullable<ReadonlyBuildStateSnapshot['demolishPreview']>,
-  simSnap: ReadonlyRoadRenderSnapshot,
-  zonePreview?: ReadonlyBuildStateSnapshot['zoneDemolishPreview'],
-): { readonly x: number; readonly y: number } | null {
-  const firstRoadId = preview.roadSegmentIds[0];
-  if (firstRoadId !== undefined) {
-    const road = simSnap.roads.find((r) => r.id === firstRoadId);
-    const midTile = road?.tiles[Math.floor(road.tiles.length / 2)];
-    if (midTile !== undefined) {
-      return { x: tileXOf(midTile, SIM_MAP_SIZE), y: tileYOf(midTile, SIM_MAP_SIZE) };
-    }
-  }
-  const firstBld = simSnap.buildings.find((item) => item.id === preview.buildingIds[0]);
-  if (firstBld) return { x: firstBld.anchorX, y: firstBld.anchorY };
-  const firstFac = simSnap.facilities.find((item) => item.id === preview.facilityIds[0]);
-  if (firstFac) return { x: firstFac.anchorX, y: firstFac.anchorY };
-  const firstZoneTile = zonePreview?.zoneTiles[0];
-  if (firstZoneTile !== undefined) {
-    return { x: tileXOf(firstZoneTile, SIM_MAP_SIZE), y: tileYOf(firstZoneTile, SIM_MAP_SIZE) };
-  }
-  return null;
-}
-
-function computeDemolishAnchorTile(
-  snapshot: ReadonlyBuildStateSnapshot,
-  simSnap: ReadonlyRoadRenderSnapshot,
-): { readonly x: number; readonly y: number } {
-  const fromTarget = snapshot.demolishPreview
-    ? findDemolishTargetAnchor(snapshot.demolishPreview, simSnap, snapshot.zoneDemolishPreview)
-    : null;
-  if (fromTarget) return fromTarget;
-  if (snapshot.demolishRect) {
-    const r = snapshot.demolishRect;
-    return { x: Math.round((r.x0 + r.x1) / 2), y: Math.round((r.y0 + r.y1) / 2) };
-  }
-  return { x: Math.floor(SIM_MAP_SIZE / 2), y: Math.floor(SIM_MAP_SIZE / 2) };
 }
 
 function syncUndoButtonView(rt: BuildHostRuntime, nowMs: number, mode: BuildInteractionMode): void {

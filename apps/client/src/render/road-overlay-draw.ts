@@ -225,17 +225,18 @@ function drawHighlightedBuildings(
   }
 }
 
-function drawHighlightedRoads(
+/** 只高亮选中的几段，同一条路的其余部分不画。 */
+function drawHighlightedRoadSections(
   g: Graphics,
   terrain: TerrainData,
   snapshot: ReadonlyRoadRenderSnapshot,
-  roadIds: ReadonlySet<number>,
+  sections: NonNullable<DemolishPreview['roadSections']>,
 ): void {
-  if (roadIds.size === 0) return;
-  for (const road of snapshot.roads) {
-    if (!roadIds.has(road.id)) continue;
+  for (const { roadId, tiles } of sections) {
+    const road = snapshot.roads.find(({ id }) => id === roadId);
+    if (!road) continue;
     const lift = road.elevated ? ELEVATED_VISUAL_OFFSET_Y : 0;
-    for (const tile of road.tiles) {
+    for (const tile of tiles) {
       const pt = tileCenterToWorld(terrain, tile % MAP_SIZE, Math.floor(tile / MAP_SIZE), lift);
       traceIsoDiamond(g, pt.x, pt.y, 0.96);
       g.fill({ color: OVERLAY_STYLE.dangerRed, alpha: 0.3 });
@@ -285,7 +286,7 @@ function drawExpropriationAndDemolishHighlights(
   if (!snapshot) return;
   drawHighlightedBuildings(g, terrain, snapshot, collectHighlightedBuildingIds(preview));
   if (!preview.demolishPreview) return;
-  drawHighlightedRoads(g, terrain, snapshot, new Set(preview.demolishPreview.roadSegmentIds));
+  drawHighlightedRoadSections(g, terrain, snapshot, preview.demolishPreview.roadSections ?? []);
   drawHighlightedFacilities(g, terrain, snapshot, new Set(preview.demolishPreview.facilityIds));
 }
 
