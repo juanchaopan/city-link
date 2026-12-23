@@ -249,7 +249,10 @@ describe('C4 满意度小卡与九因素跳转', () => {
 
     // 点垃圾 → F2b
     pressButton(findByLabel(screen.view, 'satisfaction-factor-waste') as ButtonContainer);
-    expect(screen.getServiceDataViewState()).toEqual({ mode: 'service', serviceSubMode: 'waste' });
+    expect(screen.getServiceDataViewState()).toMatchObject({
+      mode: 'service',
+      serviceSubMode: 'waste',
+    });
     expect(findByLabel(screen.view, 'service-view-waste-rate-bar')).not.toBeNull();
 
     // 点左上返回 → 回到 C4
@@ -277,8 +280,19 @@ describe('C4 满意度小卡与九因素跳转', () => {
     expect(screen.getServiceDataViewState().mode).toBe('environment');
     pressButton(findByLabel(screen.view, 'service-view-back') as ButtonContainer);
 
-    // 点通勤/税率给出轻提示而不关闭 C4
+    // 点通勤 → F1 交通视图，返回回到 C4
     pressButton(findByLabel(screen.view, 'satisfaction-factor-commute') as ButtonContainer);
+    expect(screen.getServiceDataViewState()).toMatchObject({
+      mode: 'traffic',
+      trafficSubMode: 'all',
+    });
+    expect(findByLabel(screen.view, 'satisfaction-mini-card')).toBeNull();
+    pressButton(findByLabel(screen.view, 'service-view-back') as ButtonContainer);
+    expect(screen.getServiceDataViewState().mode).toBe('none');
+    expect(findByLabel(screen.view, 'satisfaction-mini-card')).not.toBeNull();
+
+    // 点税率给出轻提示而不关闭 C4
+    pressButton(findByLabel(screen.view, 'satisfaction-factor-tax') as ButtonContainer);
     expect(collectTexts(screen.view).join('')).toContain('后续版本开放');
     expect(findByLabel(screen.view, 'satisfaction-mini-card')).not.toBeNull();
 

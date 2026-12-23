@@ -29,7 +29,7 @@ import {
 /** 被拒绝的点击闪多久，闪几下。 */
 const REJECTION_DURATION_MS = 900;
 const REJECTION_BLINKS = 3;
-/** 没完工的线和正在改的原线路画淡一些。 */
+/** 没完工的线、正在改的原线路，以及选中一条线时的其他线，都画淡一些。 */
 const FADED_ALPHA = 0.45;
 
 /** 公交线什么时候画：不画、画出走向、按客流画粗细。 */
@@ -56,6 +56,7 @@ export class TransitLayer {
   /** 地面变淡以后露出来的地下部分。 */
   readonly undergroundView = new Container();
   private readonly terrain: TerrainData;
+  private readonly onSelectionChanged: () => void;
   private readonly busLines = new Graphics();
   private readonly busStops = new Graphics();
   private readonly surfacePreview = new Graphics();
@@ -73,8 +74,10 @@ export class TransitLayer {
   private rejectionAgeMs = 0;
   private isTimeFrozen = false;
 
-  constructor(terrain: TerrainData) {
+  /** `onSelectionChanged` 在选中的线变了以后调用。 */
+  constructor(terrain: TerrainData, onSelectionChanged: () => void) {
     this.terrain = terrain;
+    this.onSelectionChanged = onSelectionChanged;
     this.surfaceView.label = 'city-transit-surface';
     this.undergroundView.label = 'city-transit-underground';
     this.surfaceView.addChild(
@@ -84,6 +87,13 @@ export class TransitLayer {
       this.rejectionMark,
     );
     this.undergroundView.addChild(this.metroLines, this.metroPreview);
+  }
+
+  /** 选中的是不是地铁线；要露出地下才看得见。 */
+  get isMetroLineSelected(): boolean {
+    return this.sources.transitLines.some(
+      ({ id, mode }) => id === this.selectedLineId && mode === 'metro',
+    );
   }
 
   /** 线路、道路或客流换了新的一份时重画。 */
@@ -99,11 +109,12 @@ export class TransitLayer {
     if (!this.refreshSources()) this.redrawLines();
   }
 
-  /** 选中一条线（E9）：不在线路视图里也画出它的走向。 */
+  /** 选中一条线（E9）：不在线路视图里也画出它的走向，其他线变淡。 */
   setSelectedLine(lineId: number | null): void {
     if (this.selectedLineId === lineId) return;
     this.selectedLineId = lineId;
     this.redrawLines();
+    this.onSelectionChanged();
   }
 
   /** 更新虚影；正在改的线画淡，好看清新走向。 */
@@ -205,7 +216,10 @@ export class TransitLayer {
   }
 
   private alphaOf(line: ReadonlyTransitLineItem): number {
-    return line.id === this.editedLineId || line.status === 'constructing' ? FADED_ALPHA : 1;
+    const isOtherSelected = this.selectedLineId !== null && line.id !== this.selectedLineId;
+    const isFaded =
+      isOtherSelected || line.id === this.editedLineId || line.status === 'constructing';
+    return isFaded ? FADED_ALPHA : 1;
   }
 
   private drawBusLine(line: ReadonlyTransitLineItem): void {

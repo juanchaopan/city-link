@@ -26,7 +26,6 @@ import {
 import { createEmptyStateView } from '../state-views';
 import { createText } from '../text';
 import { tokens } from '../tokens';
-import { drawLockIcon } from './build-icons';
 import { computeCityDockTopY } from './city-dock';
 import { resolveDisplayMoney } from './city-hud';
 import { buildFallbackPopulationSummary, createPopulationMiniCard } from './population-card';
@@ -36,17 +35,9 @@ import {
   createSatisfactionMiniCard,
   type SatisfactionFactorTarget,
 } from './satisfaction-card';
-import {
-  drawCommuteClockCarIcon,
-  drawFreightBoxIcon,
-  drawMetroIcon,
-  drawPillarHallIcon,
-  drawTreeIcon,
-  drawUtilitiesTriIcon,
-} from './service-icons';
 import type { ActiveServiceDataViewMode, DataViewEntrySource } from './service-views';
 import type { UiLayoutMetrics } from './types';
-import { drawPeopleIcon, drawSatisfactionFaceGlyph } from './zone-icons';
+import { createViewTrayBody } from './view-tray';
 
 const { color, fontSize, radius, size, space } = tokens;
 
@@ -119,198 +110,6 @@ function createPlaceholderBody(width: number, lines: readonly string[]): Contain
     content.addChild(text);
     y += Math.ceil(text.height) + space.s;
   }
-  return content;
-}
-
-type ViewTrayItemId =
-  | 'traffic'
-  | 'services'
-  | 'utilities'
-  | 'population'
-  | 'satisfaction'
-  | 'environment'
-  | 'freight'
-  | 'metro';
-
-interface ViewTrayItemDef {
-  readonly id: ViewTrayItemId;
-  readonly label: string;
-  readonly unlockLevel: number;
-  readonly implemented: boolean;
-}
-
-const VIEW_TRAY_ITEMS: readonly ViewTrayItemDef[] = [
-  { id: 'traffic', label: '交通', unlockLevel: 1, implemented: false },
-  { id: 'services', label: '公共服务', unlockLevel: 2, implemented: true },
-  { id: 'utilities', label: '水电燃气', unlockLevel: 1, implemented: true },
-  { id: 'population', label: '人口岗位', unlockLevel: 1, implemented: true },
-  { id: 'satisfaction', label: '满意度', unlockLevel: 1, implemented: true },
-  { id: 'environment', label: '环境', unlockLevel: 1, implemented: true },
-  { id: 'freight', label: '货运', unlockLevel: 2, implemented: false },
-  { id: 'metro', label: '地铁', unlockLevel: 6, implemented: false },
-];
-
-function drawViewTrayIcon(g: Graphics, id: ViewTrayItemId, cx: number, cy: number): void {
-  switch (id) {
-    case 'traffic':
-      drawCommuteClockCarIcon(g, cx, cy, 0.95, false);
-      return;
-    case 'services':
-      drawPillarHallIcon(g, cx, cy, 0.95);
-      return;
-    case 'utilities':
-      drawUtilitiesTriIcon(g, cx, cy, 0.92);
-      return;
-    case 'population':
-      drawPeopleIcon(g, cx, cy, 1.0);
-      return;
-    case 'satisfaction':
-      drawSatisfactionFaceGlyph(g, cx, cy, 10, 'good');
-      return;
-    case 'environment':
-      drawTreeIcon(g, cx, cy, 1.0);
-      return;
-    case 'freight':
-      drawFreightBoxIcon(g, cx, cy, 0.95);
-      return;
-    case 'metro':
-      drawMetroIcon(g, cx, cy, 0.95);
-      return;
-  }
-}
-
-function createViewTrayItemButton(params: {
-  readonly def: ViewTrayItemDef;
-  readonly cityLevel: number;
-  readonly width: number;
-  readonly height: number;
-  readonly onPress: () => void;
-}): ButtonContainer {
-  const { def, cityLevel, width, height, onPress } = params;
-  const unlocked = cityLevel >= def.unlockLevel;
-  const activeVisual = unlocked && def.implemented;
-  const visual = new Container();
-  const g = new Graphics()
-    .roundRect(0, 0, width, height, radius.s)
-    .fill(activeVisual ? color.inputBg : color.cardLockedBg)
-    .stroke({
-      color: activeVisual ? color.parchmentBorder : color.cardLockedBorder,
-      width: activeVisual ? 1.8 : 1.2,
-    });
-  if (unlocked) {
-    drawViewTrayIcon(g, def.id, width / 2, 20);
-  } else {
-    drawLockIcon(g, width / 2, 15, 0.85);
-  }
-  visual.addChild(g);
-
-  const txt = createText(
-    def.label,
-    {
-      fill: activeVisual ? color.ink : color.grayText,
-      fontSize: fontSize.xs,
-      fontWeight: 'bold',
-    },
-    false,
-  );
-  txt.anchor.set(0.5, 0.5);
-  txt.position.set(width / 2, unlocked ? 40 : 34);
-  visual.addChild(txt);
-
-  if (!unlocked) {
-    const lvTxt = createText(
-      `Lv${String(def.unlockLevel)}`,
-      { fill: color.grayText, fontSize: fontSize.xs, fontWeight: 'bold' },
-      false,
-    );
-    lvTxt.anchor.set(0.5, 0.5);
-    lvTxt.position.set(width / 2, 48);
-    visual.addChild(lvTxt);
-  }
-
-  const btn = new ButtonContainer(visual);
-  btn.label = `view-tray-${def.id}`;
-  btn.hitArea = new Rectangle(0, 0, width, Math.max(size.minTouch, height));
-  btn.on('pointerdown', (event) => {
-    event.stopPropagation();
-  });
-  btn.onPress.connect(() => {
-    onPress();
-  });
-  return btn;
-}
-
-const VIEW_TRAY_SERVICE_MODES: Partial<Record<ViewTrayItemId, ActiveServiceDataViewMode>> = {
-  services: 'service',
-  utilities: 'utilities',
-  satisfaction: 'satisfaction',
-  environment: 'environment',
-};
-
-function openSelectedViewMode(
-  id: ViewTrayItemId,
-  options: CityOverlayHostOptions | undefined,
-): void {
-  if (!options) return;
-  if (id === 'population') {
-    options.onOpenPopulationView?.('view-tray', 'population');
-    return;
-  }
-  const targetMode = VIEW_TRAY_SERVICE_MODES[id];
-  if (!targetMode) return;
-  options.onOpenServiceDataView?.(targetMode, {
-    ...(targetMode === 'service' ? { serviceSubMode: 'police' } : {}),
-    source: 'view-tray',
-  });
-}
-
-function handleViewTraySelection(
-  def: ViewTrayItemDef,
-  cityLevel: number,
-  stack: OverlayStack,
-  options?: CityOverlayHostOptions,
-): void {
-  if (cityLevel < def.unlockLevel) {
-    options?.onShowToast?.(`Lv${String(def.unlockLevel)} 解锁`);
-    return;
-  }
-  if (!def.implemented) {
-    options?.onShowToast?.(`${def.label}视图将于后续版本开放`);
-    return;
-  }
-  stack.dismissPrimaryOverlay();
-  openSelectedViewMode(def.id, options);
-}
-
-function buildViewTrayBody(
-  width: number,
-  cityLevel: number,
-  stack: OverlayStack,
-  options?: CityOverlayHostOptions,
-): Container {
-  const content = new Container();
-  content.label = 'view-tray-body';
-  const pad = space.m;
-  const gap = space.s;
-  const cols = 4;
-  const itemW = Math.floor((width - pad * 2 - gap * (cols - 1)) / cols);
-  const itemH = 56;
-
-  VIEW_TRAY_ITEMS.forEach((def, idx) => {
-    const col = idx % cols;
-    const row = Math.floor(idx / cols);
-    const btn = createViewTrayItemButton({
-      def,
-      cityLevel,
-      width: itemW,
-      height: itemH,
-      onPress: () => {
-        handleViewTraySelection(def, cityLevel, stack, options);
-      },
-    });
-    btn.position.set(pad + col * (itemW + gap), pad + row * (itemH + gap));
-    content.addChild(btn);
-  });
   return content;
 }
 
@@ -677,24 +476,40 @@ interface MountMiniCardContext {
   readonly options?: CityOverlayHostOptions;
 }
 
-function mountViewOrDefaultMiniCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
-  const { entry, metrics, stack, state, row2BottomY, options } = ctx;
-  const kind = entry.id as Exclude<CityMiniCardKind, 'population' | 'satisfaction'>;
+function mountViewTrayCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
+  const { entry, metrics, stack, state, options } = ctx;
   const meta = (entry.meta ?? {}) as CityOverlayMeta;
   const width = Math.min(344, metrics.width - space.l * 2);
-  if (kind === 'view') {
-    return createMiniCardOverlay({
-      title: '视图',
-      content: buildViewTrayBody(width, state.city.level, stack, options),
-      width,
-      height: 184,
-      anchorEdge: 'bottom',
-      anchorY: computeCityDockTopY(metrics) - space.s,
-      viewportWidth: metrics.width,
-      centerX: meta.anchor?.x,
-      instant: options?.instant,
-    });
-  }
+  return createMiniCardOverlay({
+    title: '视图',
+    content: createViewTrayBody(width, state.city.level, {
+      onOpenDataView: (mode) => {
+        stack.dismissPrimaryOverlay();
+        options?.onOpenServiceDataView?.(mode, { source: 'view-tray' });
+      },
+      onOpenPopulationView: () => {
+        stack.dismissPrimaryOverlay();
+        options?.onOpenPopulationView?.('view-tray', 'population');
+      },
+      onShowToast: (message) => {
+        options?.onShowToast?.(message);
+      },
+    }),
+    width,
+    height: 184,
+    anchorEdge: 'bottom',
+    anchorY: computeCityDockTopY(metrics) - space.s,
+    viewportWidth: metrics.width,
+    centerX: meta.anchor?.x,
+    instant: options?.instant,
+  });
+}
+
+function mountPlaceholderCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
+  const { entry, metrics, state, row2BottomY, options } = ctx;
+  const kind = entry.id as Exclude<CityMiniCardKind, 'population' | 'satisfaction' | 'view'>;
+  const meta = (entry.meta ?? {}) as CityOverlayMeta;
+  const width = Math.min(344, metrics.width - space.l * 2);
   const spec = buildMiniCardSpec(kind, state, row2BottomY, metrics);
   return createMiniCardOverlay({
     title: spec.title,
@@ -746,7 +561,8 @@ function mountSatisfactionCard(ctx: MountMiniCardContext): MiniCardOverlayHandle
 function mountMiniCardForEntry(ctx: MountMiniCardContext): MiniCardOverlayHandle {
   if (ctx.entry.id === 'population') return mountPopulationCard(ctx);
   if (ctx.entry.id === 'satisfaction') return mountSatisfactionCard(ctx);
-  return mountViewOrDefaultMiniCard(ctx);
+  if (ctx.entry.id === 'view') return mountViewTrayCard(ctx);
+  return mountPlaceholderCard(ctx);
 }
 
 function buildFullScreenOverlayForEntry(

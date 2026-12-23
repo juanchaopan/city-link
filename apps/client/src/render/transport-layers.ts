@@ -50,7 +50,9 @@ export class TransportLayers {
   constructor(terrain: TerrainData, roads: Container) {
     this.roads = roads;
     this.groundCover.label = 'city-underground-cover';
-    this.transit = new TransitLayer(terrain);
+    this.transit = new TransitLayer(terrain, () => {
+      this.settleUnderground();
+    });
     this.traffic = new TrafficOverlay(terrain, this.atlas);
     this.vehicles = new VehicleLayer(terrain, this.atlas);
     this.applyUnderground();
@@ -126,7 +128,11 @@ export class TransportLayers {
   }
 
   private showsUnderground(): boolean {
-    return this.dataView === 'metro' || this.preview?.undergroundVisible === true;
+    return (
+      this.dataView === 'metro' ||
+      this.preview?.undergroundVisible === true ||
+      this.transit.isMetroLineSelected
+    );
   }
 
   /** 交通视图里由箭头和线路表示车流，再画车会挡住颜色。 */

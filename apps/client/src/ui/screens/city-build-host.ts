@@ -1,110 +1,59 @@
-import {
-  type CityPopulationSummary,
-  type CitySatisfactionBreakdown,
-  type CityWasteStatus,
-  getNonActiveBuildingsCache,
-  type MissingChannelKind,
-  mulDivFloor,
-  SIM_MAP_SIZE,
-  tileIndexOf,
-  tileXOf,
-  tileYOf,
+/** 主城的建造宿主：连接模拟会话、建造状态机、托盘、建造模式界面、撤销倒数和气泡。 */
+
+import type {
+  CityPopulationSummary,
+  CitySatisfactionBreakdown,
+  CityWasteStatus,
 } from '@city-link/sim';
-import type { TerrainData } from '@city-link/terrain/codec';
-import { Container, Graphics } from 'pixi.js';
+import { Container } from 'pixi.js';
 import {
   type BuildCatalogItem,
   type BuildCategoryId,
   isFacilityPlaceTool,
+  isRailStationTool,
 } from '../../game/build-catalog';
 import {
   type BuildController,
   type BuildInteractionMode,
-  type BuildSyncSink,
   createBuildController,
-  type MapInspectResult,
   type ReadonlyBuildStateSnapshot,
 } from '../../game/build-controller';
 import {
   type CitySimSession,
   createCitySimSession,
-  type FacilityInspectDetail,
-  type ReadonlyFacilityRenderItem,
   type ReadonlyRoadRenderSnapshot,
 } from '../../game/city-sim-bridge';
-import type { CityScreenState, SatisfactionTier } from '../../game/start-flow';
+import type { CityScreenState } from '../../game/start-flow';
 import type { CityMapView } from '../../render/city-map-view';
 import type { MapStrokeEvent, MapTapEvent } from '../../render/map-gesture';
-import { type BubbleOverlayHandle, createBubbleOverlay, type Point2D } from '../overlay';
-import { createText } from '../text';
-import { tokens } from '../tokens';
+import { computePreviewAnchorScreen } from './build-host-anchors';
+import { type InspectBubbleOptions, openInspectBubble } from './build-host-inspect';
 import {
-  type BubbleContentResult,
-  type ConstructionBubbleContentHandle,
-  createConstructionBubbleContent,
-  createDemolishBubbleContent,
-  createFacilityInspectBubbleContent,
-  createIntersectionBubbleContent,
-  createRoadInspectBubbleContent,
-} from './build-bubbles';
+  type BuildHostRuntime,
+  type CityBuildHostOptions,
+  clearActiveBubble,
+  mountAnchoredBubble,
+  resolveSimNowMs,
+  showToastMessage,
+  stepToastFade,
+} from './build-host-runtime';
 import {
-  createBuildModeUi,
-  createUndoCountdownButton,
-  type BuildModeUiHandle,
-  type UndoCountdownHandle,
-} from './build-mode-ui';
-import { type BuildTrayHandle, createBuildTray } from './build-tray';
-import {
-  createEmptyZoneBubbleContent,
-  createFarmBubbleContent,
-  createResidentialBubbleContent,
-  createWorkplaceBubbleContent,
-} from './building-bubbles';
+  absorbHudDelta,
+  stepSimForFrame,
+  syncSimSnapshotToMap,
+  updateConstructionBubble,
+} from './build-host-sim';
+import { createBuildHostGestureHandlers } from './build-host-strokes';
+import { type BuildModeUiHandle, createBuildModeUi } from './build-mode-ui';
+import { createBuildTray } from './build-tray';
 import { computeCityDockTopY } from './city-dock';
 import { resolveConnectionStatus, resolveDisplayMoney } from './city-hud';
 import { computeDemolishAnchorTile } from './demolish-anchor';
-import {
-  createParkBubbleContent,
-  createPublicServiceBubbleContent,
-  createRewardBuildingBubbleContent,
-  createUtilityPlantBubbleContent,
-  createWasteSiteBubbleContent,
-} from './facility-bubbles';
-import type { UiLayoutMetrics } from './types';
+import { createDemolishBubbleContent } from './demolish-bubble';
+import { createUndoCountdownButton, type UndoCountdownHandle } from './undo-countdown';
 import { simSatisfactionTierToUi } from './zone-icons';
 
-const { color, fontSize, space } = tokens;
-
-const TOAST_DURATION_MS = 2_400;
-const PROGRESS_RING_REFRESH_INTERVAL_MS = 500;
-const DEFAULT_SPEEDUP_TOAST = '激励视频将于后续版本开放';
-
-export interface CityBuildHostCallbacks {
-  readonly onModeOrStateChanged: (patch: {
-    readonly mode: BuildInteractionMode;
-    readonly moneyFen?: number;
-    readonly population?: number;
-    readonly satisfactionTier?: SatisfactionTier;
-    readonly hasNewBuildCards: boolean;
-  }) => void;
-  readonly isStandaloneDataViewOpen?: () => boolean;
-  readonly onPressMoney?: () => void;
-  readonly onSpeedUpRequest?: (constructionId: number) => void;
-  readonly onTrafficInspect?: (buildingId: number) => void;
-  readonly onSimSnapshotUpdated?: (snapshot: ReadonlyRoadRenderSnapshot) => void;
-}
-
-export interface CityBuildHostOptions {
-  readonly metrics: UiLayoutMetrics;
-  readonly initialState: CityScreenState;
-  readonly terrain: TerrainData;
-  readonly simSession?: CitySimSession;
-  readonly buildController?: BuildController;
-  readonly syncSink?: BuildSyncSink;
-  readonly frozenSim?: boolean;
-  readonly now?: () => number;
-  readonly callbacks: CityBuildHostCallbacks;
-}
+export type { CityBuildHostCallbacks, CityBuildHostOptions } from './build-host-runtime';
 
 export interface CityBuildHostHandle {
   readonly trayAndModeLayer: Container;
@@ -125,7 +74,7 @@ export interface CityBuildHostHandle {
   handleStrokeEnd(event: MapStrokeEvent): void;
   handleStrokeCancel(): void;
   handleMapTap(event: MapTapEvent): void;
-  openInspectBubbleAtTile(tileIndex: number, options?: { initialHoldProgress?: number }): boolean;
+  openInspectBubbleAtTile(tileIndex: number, options?: InspectBubbleOptions): boolean;
   getPopulationSummary(): CityPopulationSummary;
   getSatisfactionBreakdown(): CitySatisfactionBreakdown;
   getWasteStatus(): CityWasteStatus;
@@ -135,230 +84,6 @@ export interface CityBuildHostHandle {
   onExternalStateUpdate(next: CityScreenState): void;
   tickFrame(deltaMs: number): void;
   destroy(): void;
-}
-
-interface ActiveMapBubble {
-  readonly kind:
-    | 'construction'
-    | 'demolish'
-    | 'road'
-    | 'intersection'
-    | 'facility'
-    | 'building'
-    | 'farm'
-    | 'empty_zone';
-  readonly tileX: number;
-  readonly tileY: number;
-  readonly elevated: boolean;
-  readonly overlay: BubbleOverlayHandle;
-  readonly constructionId?: number;
-  readonly constructionContent?: ConstructionBubbleContentHandle;
-}
-
-interface StrokeDragState {
-  mode: 'none' | 'stroke' | 'handle';
-  handleIdx: number;
-  handleRole: 'start' | 'end' | 'joint';
-  appended: boolean;
-}
-
-interface ToastState {
-  readonly layer: Container;
-  remainingMs: number;
-}
-
-interface BuildHostRuntime {
-  readonly metrics: UiLayoutMetrics;
-  readonly simSession: CitySimSession;
-  buildController: BuildController;
-  readonly syncSink?: BuildSyncSink;
-  readonly callbacks: CityBuildHostCallbacks;
-  readonly frozenSim: boolean;
-  readonly nowFn: () => number;
-  readonly trayAndModeLayer: Container;
-  readonly bubbleLayer: Container;
-  readonly undoLayer: Container;
-  modeUi: BuildModeUiHandle;
-  undoBtn: UndoCountdownHandle;
-  readonly toast: ToastState;
-  readonly strokeDrag: StrokeDragState;
-  cityState: CityScreenState;
-  mapView: CityMapView | null;
-  tray: BuildTrayHandle | null;
-  activeBubble: ActiveMapBubble | null;
-  syncedNonEmptySim: boolean;
-  lastSyncedSimVersion: number;
-  lastProgressRingRefreshMs: number;
-  hadActiveFlashes: boolean;
-  inStepFrame: boolean;
-  lastKnownSimMoney: number;
-  lastKnownSimPopulation: number;
-  lastKnownSimSatisfaction: SatisfactionTier;
-  initialLivePopSynced: boolean;
-  lastUndoVisibleKey: string;
-}
-
-function resolveSimNowMs(rt: BuildHostRuntime): number {
-  return rt.cityState.clockNowMs ?? rt.nowFn() + rt.cityState.serverTimeOffsetMs;
-}
-
-function hasNonEmptySimSnapshot(snap: ReadonlyRoadRenderSnapshot): boolean {
-  return (
-    snap.roads.length > 0 ||
-    snap.facilities.length > 0 ||
-    snap.buildings.length > 0 ||
-    snap.constructions.length > 0 ||
-    snap.clearedForestTiles > 0 ||
-    snap.completionFlashes.length > 0 ||
-    snap.starUpgradeFlashes.length > 0 ||
-    snap.zoneVersion > 1
-  );
-}
-
-function showToastMessage(rt: BuildHostRuntime, message: string): void {
-  for (const child of rt.toast.layer.removeChildren()) child.destroy({ children: true });
-  const text = createText(
-    message,
-    { fill: color.goldBright, fontSize: fontSize.caption, fontWeight: 'bold' },
-    false,
-  );
-  const w = Math.ceil(text.width) + space.xl;
-  const h = 34;
-  const pill = new Container();
-  pill.label = 'build-toast-pill';
-  pill.addChild(
-    new Graphics()
-      .roundRect(0, 0, w, h, h / 2)
-      .fill({ color: color.navyDark, alpha: 0.94 })
-      .stroke({ color: color.gold, width: 1.6 }),
-  );
-  text.anchor.set(0.5, 0.5);
-  text.position.set(w / 2, h / 2);
-  pill.addChild(text);
-  pill.position.set(Math.round((rt.metrics.width - w) / 2), Math.round(rt.metrics.height * 0.22));
-  rt.toast.layer.addChild(pill);
-  rt.toast.remainingMs = TOAST_DURATION_MS;
-}
-
-function clearActiveBubble(rt: BuildHostRuntime): void {
-  rt.mapView?.setSelectedBuilding(null);
-  rt.mapView?.setSelectedFacility(null);
-  rt.mapView?.setHighlightedEmptyZoneTiles(null);
-  if (!rt.activeBubble) return;
-  rt.activeBubble.overlay.destroy();
-  rt.activeBubble = null;
-  rt.bubbleLayer.removeChildren();
-}
-
-function getSafeTopPx(metrics: UiLayoutMetrics): number {
-  return Math.max(metrics.top, metrics.capsuleBottom, metrics.safeAreaTop ?? 0);
-}
-
-function mountAnchoredBubble(
-  rt: BuildHostRuntime,
-  params: {
-    readonly kind: ActiveMapBubble['kind'];
-    readonly tileX: number;
-    readonly tileY: number;
-    readonly elevated?: boolean;
-    readonly content: Container;
-    readonly width: number;
-    readonly height: number;
-    readonly constructionId?: number;
-    readonly constructionContent?: ConstructionBubbleContentHandle;
-  },
-): void {
-  clearActiveBubble(rt);
-  const anchor = rt.mapView
-    ? rt.mapView.tileToScreen(params.tileX, params.tileY, Boolean(params.elevated))
-    : { x: rt.metrics.width / 2, y: rt.metrics.height * 0.5 };
-  const overlay = createBubbleOverlay({
-    content: params.content,
-    width: params.width,
-    height: params.height,
-    anchor,
-    viewport: { width: rt.metrics.width, height: rt.metrics.height },
-    safeTop: getSafeTopPx(rt.metrics),
-    instant: rt.frozenSim,
-    onOutOfView: () => {
-      clearActiveBubble(rt);
-    },
-  });
-  rt.bubbleLayer.addChild(overlay.view);
-  rt.activeBubble = {
-    kind: params.kind,
-    tileX: params.tileX,
-    tileY: params.tileY,
-    elevated: Boolean(params.elevated),
-    overlay,
-    constructionId: params.constructionId,
-    constructionContent: params.constructionContent,
-  };
-}
-
-function computeZoneBrushAnchorScreen(
-  mapView: CityMapView,
-  snapshot: ReadonlyBuildStateSnapshot,
-): Point2D | null {
-  if (!snapshot.zoneBrushRect) return null;
-  const tiles = snapshot.zonePreview?.tiles;
-  if (tiles && tiles.length > 0) {
-    let sx = 0;
-    let sy = 0;
-    for (const tile of tiles) {
-      sx += tile.x;
-      sy += tile.y;
-    }
-    return mapView.tileToScreen(Math.round(sx / tiles.length), Math.round(sy / tiles.length));
-  }
-  const r = snapshot.zoneBrushRect;
-  return mapView.tileToScreen(Math.round((r.x0 + r.x1) / 2), Math.round((r.y0 + r.y1) / 2));
-}
-
-function computeFacilityPreviewAnchor(
-  mapView: CityMapView,
-  snapshot: ReadonlyBuildStateSnapshot,
-): Point2D | null {
-  if (snapshot.facilityPlacePreview?.rect) {
-    const r = snapshot.facilityPlacePreview.rect;
-    return mapView.tileToScreen(
-      r.anchorX + Math.floor((r.width - 1) / 2),
-      r.anchorY + Math.floor((r.depth - 1) / 2),
-    );
-  }
-  if (snapshot.facilityPlaceAnchor) {
-    return mapView.tileToScreen(snapshot.facilityPlaceAnchor.x, snapshot.facilityPlaceAnchor.y);
-  }
-  if (snapshot.facilityBrushRect) {
-    const r = snapshot.facilityBrushRect;
-    return mapView.tileToScreen(Math.round((r.x0 + r.x1) / 2), Math.round((r.y0 + r.y1) / 2));
-  }
-  return null;
-}
-
-function computePreviewAnchorScreen(
-  rt: BuildHostRuntime,
-  snapshot: ReadonlyBuildStateSnapshot,
-): Point2D | null {
-  if (!rt.mapView) return null;
-  if (snapshot.roadPreview && snapshot.roadPreview.pathTiles.length > 0) {
-    const tiles = snapshot.roadPreview.pathTiles;
-    const midTile = tiles[Math.floor(tiles.length / 2)] ?? tiles[0] ?? 0;
-    return rt.mapView.tileToScreen(
-      tileXOf(midTile, SIM_MAP_SIZE),
-      tileYOf(midTile, SIM_MAP_SIZE),
-      snapshot.roadPreview.elevated,
-    );
-  }
-  const zoneAnchor = computeZoneBrushAnchorScreen(rt.mapView, snapshot);
-  if (zoneAnchor) return zoneAnchor;
-  const facAnchor = computeFacilityPreviewAnchor(rt.mapView, snapshot);
-  if (facAnchor) return facAnchor;
-  if (snapshot.clearForestRect) {
-    const r = snapshot.clearForestRect;
-    return rt.mapView.tileToScreen(Math.round((r.x0 + r.x1) / 2), Math.round((r.y0 + r.y1) / 2));
-  }
-  return null;
 }
 
 function syncUndoButtonView(rt: BuildHostRuntime, nowMs: number, mode: BuildInteractionMode): void {
@@ -377,22 +102,26 @@ function syncUndoButtonView(rt: BuildHostRuntime, nowMs: number, mode: BuildInte
   rt.undoBtn.update(undo, bottomY);
 }
 
+/** 只选中了被车站压着的铁轨时不能拆，但要打开气泡写明先拆车站。 */
+function resolveShownDemolishPreview(snapshot: ReadonlyBuildStateSnapshot) {
+  const { mode, isDrawingStroke, demolishPreview } = snapshot;
+  if (mode !== 'demolish' || isDrawingStroke || !demolishPreview) return null;
+  const isBlocked = (demolishPreview.blockingStationIds?.length ?? 0) > 0;
+  return demolishPreview.valid || isBlocked ? demolishPreview : null;
+}
+
 function syncDemolishBubbleFromSnapshot(
   rt: BuildHostRuntime,
   snapshot: ReadonlyBuildStateSnapshot,
   simSnap: ReadonlyRoadRenderSnapshot,
 ): void {
-  if (
-    snapshot.mode !== 'demolish' ||
-    !snapshot.demolishPreview?.valid ||
-    snapshot.isDrawingStroke
-  ) {
+  const preview = resolveShownDemolishPreview(snapshot);
+  if (!preview) {
     if (rt.activeBubble?.kind === 'demolish') clearActiveBubble(rt);
     return;
   }
-  const anchor = computeDemolishAnchorTile(snapshot, simSnap);
   const built = createDemolishBubbleContent(
-    snapshot.demolishPreview,
+    preview,
     simSnap,
     () => {
       const res = rt.buildController.confirmDemolish(resolveSimNowMs(rt));
@@ -403,48 +132,28 @@ function syncDemolishBubbleFromSnapshot(
   );
   mountAnchoredBubble(rt, {
     kind: 'demolish',
-    tileX: anchor.x,
-    tileY: anchor.y,
-    content: built.content,
-    width: built.width,
-    height: built.height,
+    tile: computeDemolishAnchorTile(snapshot, simSnap),
+    built,
   });
 }
 
-function syncSimSnapshotToMap(rt: BuildHostRuntime, simSnap: ReadonlyRoadRenderSnapshot): void {
-  if (!rt.mapView) return;
-  const dirtyChunks = rt.simSession.consumeDirtyChunks();
-  const nonEmpty = hasNonEmptySimSnapshot(simSnap);
-  if (!rt.syncedNonEmptySim && nonEmpty) {
-    rt.syncedNonEmptySim = true;
-    rt.lastSyncedSimVersion = simSnap.version;
-    rt.mapView.setSimSnapshot(simSnap, dirtyChunks.length > 0 ? dirtyChunks : undefined);
-    return;
-  }
-  if (!rt.syncedNonEmptySim) return;
-  if (dirtyChunks.length === 0 && simSnap.version === rt.lastSyncedSimVersion) return;
-  rt.lastSyncedSimVersion = simSnap.version;
-  if (dirtyChunks.length > 0) {
-    rt.mapView.setSimSnapshot(simSnap, dirtyChunks);
-  } else {
-    rt.mapView.refreshRoadOverlay(simSnap);
-  }
-}
-
 function hasAnyBuildPreview(snapshot: ReadonlyBuildStateSnapshot): boolean {
-  const hasFacility =
-    snapshot.facilityPlacePreview !== null ||
-    snapshot.facilityBrushPreview !== null ||
-    snapshot.facilityDemolishPreview !== null ||
-    snapshot.facilityValidHighlightTiles.length > 0;
-  if (hasFacility) return true;
-  return (
-    snapshot.roadPreview !== null ||
-    snapshot.zonePreview !== null ||
-    snapshot.clearForestPreview !== null ||
-    snapshot.demolishPreview !== null ||
-    snapshot.zoneDemolishPreview !== null
-  );
+  if (snapshot.undergroundVisible || snapshot.facilityValidHighlightTiles.length > 0) return true;
+  return [
+    snapshot.roadPreview,
+    snapshot.railPreview,
+    snapshot.railStationPreview,
+    snapshot.transitDraft,
+    snapshot.busPreview,
+    snapshot.metroPreview,
+    snapshot.zonePreview,
+    snapshot.clearForestPreview,
+    snapshot.demolishPreview,
+    snapshot.zoneDemolishPreview,
+    snapshot.facilityPlacePreview,
+    snapshot.facilityBrushPreview,
+    snapshot.facilityDemolishPreview,
+  ].some((preview) => preview !== null);
 }
 
 function syncMapPreviewAndSnapshot(
@@ -457,23 +166,14 @@ function syncMapPreviewAndSnapshot(
   if (!rt.callbacks.isStandaloneDataViewOpen?.()) {
     rt.mapView.setDataView(snapshot.activeDataView.mode, snapshot.activeDataView.serviceSubMode);
   }
-  rt.mapView.setBuildPreview(
-    hasAnyBuildPreview(snapshot)
-      ? {
-          roadPreview: snapshot.roadPreview,
-          handles: snapshot.handles,
-          clearForestRect: snapshot.clearForestRect,
-          clearForestPreview: snapshot.clearForestPreview,
-          demolishPreview: snapshot.demolishPreview,
-          zonePreview: snapshot.zonePreview,
-          zoneDemolishPreview: snapshot.zoneDemolishPreview,
-          facilityPlacePreview: snapshot.facilityPlacePreview,
-          facilityBrushPreview: snapshot.facilityBrushPreview,
-          facilityDemolishPreview: snapshot.facilityDemolishPreview,
-          facilityValidHighlightTiles: snapshot.facilityValidHighlightTiles,
-        }
-      : null,
-  );
+  rt.mapView.setBuildPreview(hasAnyBuildPreview(snapshot) ? snapshot : null);
+}
+
+/** 放设施和火车站时，点亮屏幕里能放的格子。 */
+function syncPlacementHighlight(rt: BuildHostRuntime): void {
+  const { activeTool } = rt.buildController.getSnapshot(resolveSimNowMs(rt));
+  if (!rt.mapView || !(isFacilityPlaceTool(activeTool) || isRailStationTool(activeTool))) return;
+  rt.buildController.setFacilityHighlightViewport(rt.mapView.getVisibleTileBounds());
 }
 
 function handleTrayCardSelected(rt: BuildHostRuntime, item: BuildCatalogItem): void {
@@ -486,18 +186,13 @@ function handleTrayCardSelected(rt: BuildHostRuntime, item: BuildCatalogItem): v
     showToastMessage(rt, `${item.name}正在建设中`);
     return;
   }
-  if (item.activeTool) {
-    const result = rt.buildController.selectTool(item.activeTool);
-    if (!result.ok) {
-      rt.tray?.showLockedTooltip(result.requiredLevel);
-      return;
-    }
-    if (isFacilityPlaceTool(result.tool) && rt.mapView) {
-      rt.buildController.setFacilityHighlightViewport(rt.mapView.getVisibleTileBounds());
-    }
+  if (!item.activeTool) {
+    showToastMessage(rt, `${item.name}将于后续版本开放`);
     return;
   }
-  showToastMessage(rt, `${item.name}将于后续版本开放`);
+  const result = rt.buildController.selectTool(item.activeTool);
+  if (result.ok) syncPlacementHighlight(rt);
+  else rt.tray?.showLockedTooltip(result.requiredLevel);
 }
 
 function ensureTrayInstance(rt: BuildHostRuntime, snapshot: ReadonlyBuildStateSnapshot): void {
@@ -522,44 +217,10 @@ function ensureTrayInstance(rt: BuildHostRuntime, snapshot: ReadonlyBuildStateSn
   rt.trayAndModeLayer.addChild(rt.tray.view);
 }
 
-function collectSimHudDelta(
-  rt: BuildHostRuntime,
-  simSnap: ReadonlyRoadRenderSnapshot,
-): {
-  readonly moneyMutated: boolean;
-  readonly popPatch?: { readonly population: number; readonly satisfactionTier: SatisfactionTier };
-} {
-  const moneyMutated = simSnap.money !== rt.lastKnownSimMoney;
-  rt.lastKnownSimMoney = simSnap.money;
-
-  const nextPop = simSnap.populationSummary.totalPopulation;
-  const nextSat = simSatisfactionTierToUi(simSnap.averageSatisfactionTier);
-  const needsInitialLiveSync =
-    !rt.frozenSim &&
-    !rt.initialLivePopSynced &&
-    simSnap.buildings.length > 0 &&
-    rt.cityState.population === 0;
-  const popOrSatMutated =
-    nextPop !== rt.lastKnownSimPopulation ||
-    nextSat !== rt.lastKnownSimSatisfaction ||
-    needsInitialLiveSync;
-
-  if (popOrSatMutated) {
-    rt.lastKnownSimPopulation = nextPop;
-    rt.lastKnownSimSatisfaction = nextSat;
-    rt.initialLivePopSynced = true;
-  }
-  return {
-    moneyMutated,
-    ...(popOrSatMutated ? { popPatch: { population: nextPop, satisfactionTier: nextSat } } : {}),
-  };
-}
-
 function syncTrayOrModeLayer(
   rt: BuildHostRuntime,
   snapshot: ReadonlyBuildStateSnapshot,
   simSnap: ReadonlyRoadRenderSnapshot,
-  displayMoneyFen: number,
 ): void {
   if (snapshot.mode === 'tray') {
     clearActiveBubble(rt);
@@ -576,9 +237,9 @@ function syncTrayOrModeLayer(
   if (!inBuildOrDemolish) return;
   rt.modeUi.update({
     snapshot,
-    moneyFen: displayMoneyFen,
+    moneyFen: resolveDisplayMoney(rt.cityState),
     disconnected: resolveConnectionStatus(rt.cityState) !== 'online',
-    previewAnchor: computePreviewAnchorScreen(rt, snapshot),
+    previewAnchor: computePreviewAnchorScreen(rt.mapView, snapshot),
     level: simSnap.level,
     demandBars: simSnap.demandBars,
   });
@@ -591,410 +252,18 @@ function syncBuildUiFromController(
   const nowMs = resolveSimNowMs(rt);
   const snapshot = prebuiltSnapshot ?? rt.buildController.getSnapshot(nowMs);
   const simSnap = rt.simSession.getRenderSnapshot(nowMs);
-  const hudDelta = collectSimHudDelta(rt, simSnap);
-  if (hudDelta.moneyMutated || hudDelta.popPatch) {
-    rt.cityState = {
-      ...rt.cityState,
-      ...(hudDelta.moneyMutated
-        ? { money: simSnap.money, displayMoney: simSnap.money, logicalMoney: simSnap.money }
-        : {}),
-      ...(hudDelta.popPatch ?? {}),
-    };
-  }
-  const displayMoneyFen = hudDelta.moneyMutated ? simSnap.money : resolveDisplayMoney(rt.cityState);
+  const hudDelta = absorbHudDelta(rt, simSnap);
 
   syncMapPreviewAndSnapshot(rt, snapshot, simSnap);
-  syncTrayOrModeLayer(rt, snapshot, simSnap, displayMoneyFen);
+  syncTrayOrModeLayer(rt, snapshot, simSnap);
   syncDemolishBubbleFromSnapshot(rt, snapshot, simSnap);
   syncUndoButtonView(rt, nowMs, snapshot.mode);
   rt.callbacks.onModeOrStateChanged({
     mode: snapshot.mode,
-    ...(hudDelta.moneyMutated ? { moneyFen: simSnap.money } : {}),
-    ...(hudDelta.popPatch ?? {}),
+    ...hudDelta,
     hasNewBuildCards: snapshot.hasAnyNewTag,
   });
   rt.callbacks.onSimSnapshotUpdated?.(simSnap);
-}
-
-function openConstructionInspectBubble(
-  rt: BuildHostRuntime,
-  inspect: Extract<MapInspectResult, { kind: 'construction' }>,
-  options?: { initialHoldProgress?: number },
-): true {
-  const contentHandle = createConstructionBubbleContent(
-    inspect,
-    {
-      onSpeedUpRequest: (id) => {
-        if (rt.callbacks.onSpeedUpRequest) {
-          rt.callbacks.onSpeedUpRequest(id);
-        } else {
-          showToastMessage(rt, DEFAULT_SPEEDUP_TOAST);
-        }
-      },
-      onConfirmCancel: (id) => {
-        const res = rt.buildController.cancelConstructionSite(id, resolveSimNowMs(rt));
-        if (res.ok) clearActiveBubble(rt);
-      },
-    },
-    options,
-  );
-  mountAnchoredBubble(rt, {
-    kind: 'construction',
-    tileX: inspect.x,
-    tileY: inspect.y,
-    content: contentHandle.content,
-    width: contentHandle.width,
-    height: contentHandle.height,
-    constructionId: inspect.constructionId,
-    constructionContent: contentHandle,
-  });
-  return true;
-}
-
-function buildFacilityBubbleByDetail(
-  rt: BuildHostRuntime,
-  inspect: Extract<MapInspectResult, { kind: 'facility' }>,
-  detail: FacilityInspectDetail,
-): BubbleContentResult | null {
-  if (detail.kind === 'public_service') {
-    return createPublicServiceBubbleContent(detail, (group, tier) => {
-      const nowMs = resolveSimNowMs(rt);
-      rt.buildController.setPublicServiceBudget(group, tier, nowMs);
-      const refreshed = rt.buildController.inspectTile(inspect.tileIndex, nowMs);
-      if (refreshed?.kind === 'facility') openFacilityInspectBubble(rt, refreshed);
-    });
-  }
-  if (detail.kind === 'utility_plant') return createUtilityPlantBubbleContent(detail);
-  if (detail.kind === 'reward_building') return createRewardBuildingBubbleContent(detail);
-  if (detail.kind === 'park') return createParkBubbleContent(detail);
-  if (detail.kind === 'waste_site') return createWasteSiteBubbleContent(detail);
-  if (
-    inspect.facility.kind === 'transport_facility' &&
-    (inspect.facility.subtype === 'ramp' || inspect.facility.subtype === 'interchange')
-  ) {
-    return createFacilityInspectBubbleContent(inspect, () => {
-      showToastMessage(rt, '车流去向视图将于后续版本开放');
-    });
-  }
-  return null;
-}
-
-function findRenderFacilityItem(
-  rt: BuildHostRuntime,
-  facilityId: number,
-  fallback: Extract<MapInspectResult, { kind: 'facility' }>['facility'],
-): ReadonlyFacilityRenderItem {
-  const simSnap = rt.simSession.getRenderSnapshot(resolveSimNowMs(rt));
-  const found = simSnap.facilities.find((f) => f.id === facilityId);
-  if (found) return found;
-  return {
-    id: fallback.id,
-    kind: fallback.kind,
-    subtype: fallback.subtype,
-    level: fallback.level,
-    anchorX: fallback.anchorX,
-    anchorY: fallback.anchorY,
-    width: fallback.width,
-    depth: fallback.depth,
-    status: fallback.status,
-  };
-}
-
-function openFacilityInspectBubble(
-  rt: BuildHostRuntime,
-  inspect: Extract<MapInspectResult, { kind: 'facility' }>,
-): boolean {
-  const detail = inspect.detail ?? rt.simSession.getFacilityDetail(inspect.facility.id);
-  if (!detail) return false;
-  const built = buildFacilityBubbleByDetail(rt, inspect, detail);
-  if (!built) return false;
-  const fac = inspect.facility;
-  const cx = fac.anchorX + Math.floor((fac.width - 1) / 2);
-  const cy = fac.anchorY + Math.floor((fac.depth - 1) / 2);
-  mountAnchoredBubble(rt, {
-    kind: 'facility',
-    tileX: cx,
-    tileY: cy,
-    content: built.content,
-    width: built.width,
-    height: built.height,
-  });
-  if (detail.kind !== 'generic') {
-    rt.mapView?.setSelectedFacility({
-      facility: findRenderFacilityItem(rt, fac.id, fac),
-      detail,
-    });
-  }
-  return true;
-}
-
-function openMissingChannelTool(
-  rt: BuildHostRuntime,
-  channel: Exclude<MissingChannelKind, null>,
-): void {
-  if (channel === 'neighbor') {
-    showToastMessage(rt, '货运视图将于后续版本开放');
-    return;
-  }
-  clearActiveBubble(rt);
-  if (channel === 'rail') {
-    rt.buildController.openTray('roads');
-    return;
-  }
-  rt.buildController.openTray('hubs');
-}
-
-function openBuildingInspectBubble(
-  rt: BuildHostRuntime,
-  inspect: Extract<MapInspectResult, { kind: 'building' }>,
-): true {
-  const b = inspect.building;
-  const onTrafficInspect = (buildingId: number) => {
-    if (rt.callbacks.onTrafficInspect) {
-      rt.callbacks.onTrafficInspect(buildingId);
-    } else {
-      showToastMessage(rt, '交通路线视图将于后续版本开放');
-    }
-  };
-  const built =
-    b.type === 'residential'
-      ? createResidentialBubbleContent(b, { onTrafficInspect })
-      : createWorkplaceBubbleContent(b, {
-          onTrafficInspect,
-          onOpenChannelTool: (channel) => {
-            openMissingChannelTool(rt, channel);
-          },
-        });
-  const cx = b.anchorX + Math.floor((b.width - 1) / 2);
-  const cy = b.anchorY + Math.floor((b.depth - 1) / 2);
-  mountAnchoredBubble(rt, {
-    kind: 'building',
-    tileX: cx,
-    tileY: cy,
-    content: built.content,
-    width: built.width,
-    height: built.height,
-  });
-  rt.mapView?.setSelectedBuilding(b.id, inspect.tiles);
-  return true;
-}
-
-function openFarmInspectBubble(
-  rt: BuildHostRuntime,
-  inspect: Extract<MapInspectResult, { kind: 'farm' }>,
-): true {
-  const b = inspect.building;
-  const built = createFarmBubbleContent(b);
-  const cx = b.anchorX + Math.floor((b.width - 1) / 2);
-  const cy = b.anchorY + Math.floor((b.depth - 1) / 2);
-  mountAnchoredBubble(rt, {
-    kind: 'farm',
-    tileX: cx,
-    tileY: cy,
-    content: built.content,
-    width: built.width,
-    height: built.height,
-  });
-  rt.mapView?.setSelectedBuilding(b.id, inspect.tiles);
-  return true;
-}
-
-function openEmptyZoneInspectBubble(
-  rt: BuildHostRuntime,
-  inspect: Extract<MapInspectResult, { kind: 'empty_zone' }>,
-): true {
-  const built = createEmptyZoneBubbleContent(inspect.diagnosis);
-  mountAnchoredBubble(rt, {
-    kind: 'empty_zone',
-    tileX: inspect.x,
-    tileY: inspect.y,
-    content: built.content,
-    width: built.width,
-    height: built.height,
-  });
-  rt.mapView?.setHighlightedEmptyZoneTiles(inspect.contiguousTiles);
-  return true;
-}
-
-function openInspectBubbleForResult(
-  rt: BuildHostRuntime,
-  inspect: MapInspectResult,
-  options?: { initialHoldProgress?: number },
-): boolean {
-  if (inspect.kind === 'construction') {
-    return openConstructionInspectBubble(rt, inspect, options);
-  }
-  if (inspect.kind === 'facility') {
-    return openFacilityInspectBubble(rt, inspect);
-  }
-  if (inspect.kind === 'building') {
-    return openBuildingInspectBubble(rt, inspect);
-  }
-  if (inspect.kind === 'farm') {
-    return openFarmInspectBubble(rt, inspect);
-  }
-  if (inspect.kind === 'empty_zone') {
-    return openEmptyZoneInspectBubble(rt, inspect);
-  }
-  if (inspect.kind === 'intersection') {
-    const built = createIntersectionBubbleContent(inspect, (tileIndex) => {
-      const res = rt.buildController.toggleBuiltIntersectionKind(tileIndex, resolveSimNowMs(rt));
-      if (!res.ok) return;
-      const refreshed = rt.buildController.inspectTile(tileIndex, resolveSimNowMs(rt));
-      if (refreshed) openInspectBubbleForResult(rt, refreshed);
-    });
-    mountAnchoredBubble(rt, {
-      kind: 'intersection',
-      tileX: inspect.x,
-      tileY: inspect.y,
-      content: built.content,
-      width: built.width,
-      height: built.height,
-    });
-    return true;
-  }
-  const built = createRoadInspectBubbleContent(inspect, () => {
-    showToastMessage(rt, '车流去向视图将于后续版本开放');
-  });
-  mountAnchoredBubble(rt, {
-    kind: 'road',
-    tileX: inspect.x,
-    tileY: inspect.y,
-    elevated: inspect.road.elevated,
-    content: built.content,
-    width: built.width,
-    height: built.height,
-  });
-  return true;
-}
-
-function shouldAppendFromHandle(
-  snapshot: ReadonlyBuildStateSnapshot,
-  role: 'start' | 'end' | 'joint',
-  tileX: number,
-  tileY: number,
-): boolean {
-  if (role === 'joint' || snapshot.waypoints.length < 2) return false;
-  const endIdx = role === 'start' ? 0 : snapshot.waypoints.length - 1;
-  const prevIdx = role === 'start' ? 1 : snapshot.waypoints.length - 2;
-  const endPt = snapshot.waypoints[endIdx];
-  const prevPt = snapshot.waypoints[prevIdx];
-  if (!endPt || !prevPt) return false;
-
-  const segDx = endPt.x - prevPt.x;
-  const segDy = endPt.y - prevPt.y;
-  const dragDx = tileX - endPt.x;
-  const dragDy = tileY - endPt.y;
-  if (Math.max(Math.abs(dragDx), Math.abs(dragDy)) < 2) return false;
-
-  const cross = Math.abs(segDx * dragDy - segDy * dragDx);
-  const dot = Math.abs(segDx * dragDx + segDy * dragDy);
-  return cross > dot;
-}
-
-function handleHostStrokeStart(rt: BuildHostRuntime, event: MapStrokeEvent): void {
-  const snap = rt.buildController.getSnapshot(resolveSimNowMs(rt));
-  if (snap.mode === 'build' && rt.mapView) {
-    const hitHandle = rt.mapView.hitTestPreviewHandle(event.screenX, event.screenY);
-    if (hitHandle) {
-      rt.strokeDrag.mode = 'handle';
-      rt.strokeDrag.handleIdx = hitHandle.handle.handleIdx;
-      rt.strokeDrag.handleRole = hitHandle.handle.role;
-      rt.strokeDrag.appended = false;
-      return;
-    }
-  }
-  rt.strokeDrag.mode = 'stroke';
-  rt.buildController.beginStroke(event.tileX, event.tileY);
-}
-
-function handleHostStrokeMove(rt: BuildHostRuntime, event: MapStrokeEvent): void {
-  if (rt.strokeDrag.mode === 'handle') {
-    const snap = rt.buildController.getSnapshot(resolveSimNowMs(rt));
-    if (
-      !rt.strokeDrag.appended &&
-      shouldAppendFromHandle(snap, rt.strokeDrag.handleRole, event.tileX, event.tileY)
-    ) {
-      const endpoint = rt.strokeDrag.handleRole === 'start' ? 'start' : 'end';
-      rt.buildController.appendSegmentFromEndpoint(endpoint, event.tileX, event.tileY);
-      const after = rt.buildController.getSnapshot(resolveSimNowMs(rt));
-      rt.strokeDrag.appended = true;
-      rt.strokeDrag.handleIdx = endpoint === 'start' ? 0 : Math.max(0, after.waypoints.length - 1);
-      return;
-    }
-    rt.buildController.dragHandle(rt.strokeDrag.handleIdx, event.tileX, event.tileY);
-    return;
-  }
-  if (rt.strokeDrag.mode === 'stroke') {
-    rt.buildController.updateStroke(event.tileX, event.tileY);
-  }
-}
-
-function handleHostStrokeEnd(rt: BuildHostRuntime): void {
-  if (rt.strokeDrag.mode === 'stroke') {
-    rt.buildController.endStroke();
-  }
-  rt.strokeDrag.mode = 'none';
-  rt.strokeDrag.appended = false;
-}
-
-function isTileInsideFacilityPlacePreview(
-  snapshot: ReadonlyBuildStateSnapshot,
-  tileX: number,
-  tileY: number,
-): boolean {
-  const rect = snapshot.facilityPlacePreview?.rect;
-  if (!rect) return false;
-  return (
-    tileX >= rect.anchorX &&
-    tileX < rect.anchorX + rect.width &&
-    tileY >= rect.anchorY &&
-    tileY < rect.anchorY + rect.depth
-  );
-}
-
-function shouldHostAcceptStroke(rt: BuildHostRuntime, event: MapStrokeEvent): boolean {
-  const snap = rt.buildController.getSnapshot(resolveSimNowMs(rt));
-  if (snap.mode === 'build' && isFacilityPlaceTool(snap.activeTool)) {
-    return isTileInsideFacilityPlacePreview(snap, event.tileX, event.tileY);
-  }
-  return snap.mode === 'build' || snap.mode === 'demolish';
-}
-
-function handleHostMapTap(rt: BuildHostRuntime, event: MapTapEvent): void {
-  const nowMs = resolveSimNowMs(rt);
-  const snap = rt.buildController.getSnapshot(nowMs);
-  if (snap.mode === 'tray') {
-    rt.buildController.closeTray();
-    return;
-  }
-  if (snap.mode === 'build') {
-    const hitInter = rt.mapView?.hitTestPreviewIntersection(event.screenX, event.screenY);
-    if (hitInter) {
-      rt.buildController.togglePreviewIntersectionKind(hitInter.tileIndex);
-      return;
-    }
-    if (isFacilityPlaceTool(snap.activeTool)) {
-      rt.buildController.setFacilityPlacementAnchor(event.tileX, event.tileY);
-      return;
-    }
-    if (snap.activeTool === 'clear_forest') {
-      rt.buildController.beginStroke(event.tileX, event.tileY);
-      rt.buildController.endStroke();
-    }
-    return;
-  }
-  if (snap.mode === 'demolish') {
-    rt.buildController.tapDemolishTile(event.tileX, event.tileY);
-    return;
-  }
-  if (rt.activeBubble) {
-    clearActiveBubble(rt);
-    return;
-  }
-  const tileIdx = tileIndexOf(event.tileX, event.tileY, SIM_MAP_SIZE);
-  const inspect = rt.buildController.inspectTile(tileIdx, nowMs);
-  if (inspect) openInspectBubbleForResult(rt, inspect);
 }
 
 function createHostModeUi(rt: BuildHostRuntime): BuildModeUiHandle {
@@ -1032,207 +301,52 @@ function createHostModeUi(rt: BuildHostRuntime): BuildModeUiHandle {
   });
 }
 
-function refreshBuildModeBarIfOpen(
-  rt: BuildHostRuntime,
-  buildSnap: ReadonlyBuildStateSnapshot,
-  simSnap: ReadonlyRoadRenderSnapshot,
-  moneyMutated: boolean,
-): void {
-  if (buildSnap.mode !== 'build' && buildSnap.mode !== 'demolish') return;
-  const displayMoneyFen = moneyMutated ? simSnap.money : resolveDisplayMoney(rt.cityState);
-  syncTrayOrModeLayer(rt, buildSnap, simSnap, displayMoneyFen);
-}
-
-function applySimHudDeltaToHost(
-  rt: BuildHostRuntime,
-  simSnap: ReadonlyRoadRenderSnapshot,
-  buildSnap: ReadonlyBuildStateSnapshot,
-  hudDelta: ReturnType<typeof collectSimHudDelta>,
-): void {
-  if (!hudDelta.moneyMutated && !hudDelta.popPatch) return;
-  rt.cityState = {
-    ...rt.cityState,
-    ...(hudDelta.moneyMutated
-      ? { money: simSnap.money, displayMoney: simSnap.money, logicalMoney: simSnap.money }
-      : {}),
-    ...(hudDelta.popPatch ?? {}),
-  };
-  rt.callbacks.onModeOrStateChanged({
-    mode: buildSnap.mode,
-    ...(hudDelta.moneyMutated ? { moneyFen: simSnap.money } : {}),
-    ...(hudDelta.popPatch ?? {}),
-    hasNewBuildCards: buildSnap.hasAnyNewTag,
-  });
-}
-
+/** 模拟推进后更新顶栏；资金变了或过了一小时，建造模式的顶栏也跟着刷新。 */
 function emitLiveHudUpdateFromSim(
   rt: BuildHostRuntime,
   simSnap: ReadonlyRoadRenderSnapshot,
-  refreshBuildModeUi = false,
+  hasStepped = false,
 ): void {
-  const hudDelta = collectSimHudDelta(rt, simSnap);
-  const buildSnap = rt.buildController.getSnapshot(simSnap.simNowMs);
-  applySimHudDeltaToHost(rt, simSnap, buildSnap, hudDelta);
-  if (refreshBuildModeUi || hudDelta.moneyMutated) {
-    refreshBuildModeBarIfOpen(rt, buildSnap, simSnap, hudDelta.moneyMutated);
+  const hudDelta = absorbHudDelta(rt, simSnap);
+  const snapshot = rt.buildController.getSnapshot(simSnap.simNowMs);
+  if (Object.keys(hudDelta).length > 0) {
+    rt.callbacks.onModeOrStateChanged({
+      mode: snapshot.mode,
+      ...hudDelta,
+      hasNewBuildCards: snapshot.hasAnyNewTag,
+    });
+  }
+  const isBuildBarOpen = snapshot.mode === 'build' || snapshot.mode === 'demolish';
+  if (isBuildBarOpen && (hasStepped || hudDelta.moneyFen !== undefined)) {
+    syncTrayOrModeLayer(rt, snapshot, simSnap);
   }
   rt.callbacks.onSimSnapshotUpdated?.(simSnap);
 }
 
-function hasActiveProgressBuildings(rt: BuildHostRuntime): boolean {
-  const cache = getNonActiveBuildingsCache(rt.simSession.getState());
-  return cache.autoBuild.length > 0 || cache.vacating.length > 0;
-}
-
-function refreshProgressRingsIfDue(rt: BuildHostRuntime, nowMs: number): void {
-  if (!hasActiveProgressBuildings(rt)) return;
-  if (nowMs - rt.lastProgressRingRefreshMs < PROGRESS_RING_REFRESH_INTERVAL_MS) return;
-  rt.lastProgressRingRefreshMs = nowMs;
-  rt.mapView?.refreshRoadOverlay(rt.simSession.getRenderSnapshot(nowMs));
-}
-
-function applySimStepToMap(
-  rt: BuildHostRuntime,
-  nowMs: number,
-  stepRes: ReturnType<CitySimSession['stepFrame']>,
-  flashJustEnded: boolean,
-): void {
-  const pendingChunks = rt.simSession.consumeDirtyChunks();
-  const dirtyChunks = pendingChunks.length > 0 ? pendingChunks : stepRes.dirtyChunks;
-  const steppedSim = stepRes.tick.hourlyStepsRun > 0 || stepRes.tick.dailyStepsRun > 0;
-  if (dirtyChunks.length > 0) {
-    const simSnap = rt.simSession.getRenderSnapshot(nowMs);
-    rt.lastSyncedSimVersion = simSnap.version;
-    rt.lastProgressRingRefreshMs = nowMs;
-    rt.mapView?.setSimSnapshot(simSnap, dirtyChunks);
-    emitLiveHudUpdateFromSim(rt, simSnap, steppedSim);
-    return;
-  }
-  const needsOverlayRefresh =
-    stepRes.events.length > 0 || stepRes.hasActiveFlashes || flashJustEnded || steppedSim;
-  if (needsOverlayRefresh) {
-    const simSnap = rt.simSession.getRenderSnapshot(nowMs);
-    rt.lastSyncedSimVersion = simSnap.version;
-    rt.lastProgressRingRefreshMs = nowMs;
-    rt.mapView?.refreshRoadOverlay(simSnap);
-    emitLiveHudUpdateFromSim(rt, simSnap, steppedSim);
-    return;
-  }
-  refreshProgressRingsIfDue(rt, nowMs);
-}
-
-function enqueueHourlyAccruals(
-  syncSink: BuildSyncSink,
-  stepRes: ReturnType<CitySimSession['stepFrame']>,
-): boolean {
-  const { hourlyTaxDelta, hourlyMaintenanceDelta } = stepRes;
-  if (hourlyTaxDelta) {
-    if (syncSink.recordLocalTaxAccrual) {
-      syncSink.recordLocalTaxAccrual(hourlyTaxDelta);
-    } else {
-      syncSink.enqueueLocalChanges({
-        moneyDelta: hourlyTaxDelta.moneyDelta,
-        taxReportedByClass: hourlyTaxDelta.taxByClass,
-      });
-    }
-  }
-  if (hourlyMaintenanceDelta) {
-    if (syncSink.recordLocalMaintenanceAccrual) {
-      syncSink.recordLocalMaintenanceAccrual(hourlyMaintenanceDelta);
-    } else {
-      syncSink.enqueueLocalChanges({
-        moneyDelta: hourlyMaintenanceDelta.moneyDelta,
-        expenseReported: hourlyMaintenanceDelta.expenseReported,
-      });
-    }
-  }
-  return Boolean(hourlyTaxDelta ?? hourlyMaintenanceDelta);
-}
-
-function enqueueStepSyncUpdates(
-  rt: BuildHostRuntime,
-  stepRes: ReturnType<CitySimSession['stepFrame']>,
-): void {
-  if (!rt.syncSink) return;
-  const hadAccrual = enqueueHourlyAccruals(rt.syncSink, stepRes);
-  if (stepRes.syncChanges) {
-    rt.syncSink.enqueueLocalChanges({ changes: stepRes.syncChanges });
-  }
-  if (hadAccrual || stepRes.syncChanges) {
-    rt.syncSink.saveManager?.markDirty();
-  }
-}
-
-function stepSimForFrame(rt: BuildHostRuntime, nowMs: number): void {
-  if (rt.frozenSim || !rt.syncedNonEmptySim) return;
-  rt.inStepFrame = true;
-  let stepRes: ReturnType<CitySimSession['stepFrame']>;
-  try {
-    stepRes = rt.simSession.stepFrame(nowMs);
-  } finally {
-    rt.inStepFrame = false;
-  }
-  enqueueStepSyncUpdates(rt, stepRes);
-  if (stepRes.demolitionNotices.length > 0) {
-    const latest = stepRes.demolitionNotices[stepRes.demolitionNotices.length - 1];
-    if (latest) {
-      showToastMessage(rt, latest.message);
-      rt.simSession.dismissNotice(latest.id);
-    }
-  }
-  const flashJustEnded = rt.hadActiveFlashes && !stepRes.hasActiveFlashes;
-  rt.hadActiveFlashes = stepRes.hasActiveFlashes;
-  applySimStepToMap(rt, nowMs, stepRes, flashJustEnded);
-}
-
-function updateActiveConstructionBubble(rt: BuildHostRuntime, nowMs: number): void {
-  const active = rt.activeBubble;
-  if (active?.kind !== 'construction' || active.constructionId === undefined) return;
-  const c = rt.simSession.getState().constructions.get(active.constructionId);
-  if (!c || nowMs >= c.finishAt) {
-    clearActiveBubble(rt);
-    return;
-  }
-  const totalMs = Math.max(1, c.finishAt - c.startedAt);
-  const remainMs = Math.max(0, c.finishAt - nowMs);
-  const progress = Math.min(1, Math.max(0, nowMs - c.startedAt) / totalMs);
-  const estimatedCancelRefund =
-    nowMs <= c.undoUntil ? c.paid : mulDivFloor(c.paid, remainMs, totalMs);
-  active.constructionContent?.updateProgress({
-    progress,
-    remainingMs: remainMs,
-    estimatedCancelRefund,
-  });
-}
-
-function stepToastFade(toast: ToastState, deltaMs: number): void {
-  if (toast.remainingMs <= 0) return;
-  toast.remainingMs = Math.max(0, toast.remainingMs - Math.max(0, deltaMs));
-  if (toast.remainingMs === 0) {
-    for (const child of toast.layer.removeChildren()) child.destroy({ children: true });
-  }
-}
-
 function stepHostFrame(rt: BuildHostRuntime, deltaMs: number): void {
   const nowMs = resolveSimNowMs(rt);
-  stepSimForFrame(rt, nowMs);
+  stepSimForFrame(rt, nowMs, (simSnap, hasStepped) => {
+    emitLiveHudUpdateFromSim(rt, simSnap, hasStepped);
+  });
   syncUndoButtonView(rt, nowMs, rt.buildController.getMode());
-  if (!rt.frozenSim) updateActiveConstructionBubble(rt, nowMs);
+  if (!rt.frozenSim) updateConstructionBubble(rt, nowMs);
   rt.activeBubble?.overlay.step(deltaMs);
-  rt.activeBubble?.constructionContent?.step(deltaMs);
+  rt.activeBubble?.hold?.step(deltaMs);
   stepToastFade(rt.toast, deltaMs);
 }
 
 function createBuildHostLayers() {
-  const trayAndModeLayer = new Container();
-  trayAndModeLayer.label = 'city-build-tray-mode-layer';
-  const bubbleLayer = new Container();
-  bubbleLayer.label = 'city-build-bubble-layer';
-  const undoLayer = new Container();
-  undoLayer.label = 'city-build-undo-layer';
-  const toastLayer = new Container();
-  toastLayer.label = 'city-build-toast-layer';
-  return { trayAndModeLayer, bubbleLayer, undoLayer, toastLayer };
+  const createLayer = (label: string) => {
+    const layer = new Container();
+    layer.label = label;
+    return layer;
+  };
+  return {
+    trayAndModeLayer: createLayer('city-build-tray-mode-layer'),
+    bubbleLayer: createLayer('city-build-bubble-layer'),
+    undoLayer: createLayer('city-build-undo-layer'),
+    toastLayer: createLayer('city-build-toast-layer'),
+  };
 }
 
 function resolveHostSimSession(options: CityBuildHostOptions): CitySimSession {
@@ -1255,7 +369,7 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
   const initialSimSnap = simSession.getRenderSnapshot(
     options.initialState.clockNowMs ?? nowFn() + options.initialState.serverTimeOffsetMs,
   );
-  const { trayAndModeLayer, bubbleLayer, undoLayer, toastLayer } = createBuildHostLayers();
+  const { toastLayer, ...layers } = createBuildHostLayers();
   const rt: BuildHostRuntime = {
     metrics: options.metrics,
     simSession,
@@ -1264,9 +378,7 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
     callbacks: options.callbacks,
     frozenSim: Boolean(options.frozenSim),
     nowFn,
-    trayAndModeLayer,
-    bubbleLayer,
-    undoLayer,
+    ...layers,
     modeUi: null as unknown as BuildModeUiHandle,
     undoBtn: null as unknown as UndoCountdownHandle,
     toast: { layer: toastLayer, remainingMs: 0 },
@@ -1296,12 +408,12 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
     });
   rt.modeUi = createHostModeUi(rt);
   rt.modeUi.view.visible = false;
-  trayAndModeLayer.addChild(rt.modeUi.view);
+  rt.trayAndModeLayer.addChild(rt.modeUi.view);
   rt.undoBtn = createUndoCountdownButton(options.metrics, () => {
     const res = rt.buildController.undoLast(resolveSimNowMs(rt));
     if (!res.ok) showToastMessage(rt, '已超过 10 秒撤销时间');
   });
-  undoLayer.addChild(rt.undoBtn.view, toastLayer);
+  rt.undoLayer.addChild(rt.undoBtn.view, toastLayer);
   return rt;
 }
 
@@ -1328,43 +440,14 @@ function handleExternalStateSync(rt: BuildHostRuntime, next: CityScreenState): v
 function syncCameraAnchors(rt: BuildHostRuntime): void {
   if (!rt.mapView) return;
   if (rt.buildController.getMode() === 'build') {
-    const snap = rt.buildController.getSnapshot(resolveSimNowMs(rt));
-    if (isFacilityPlaceTool(snap.activeTool)) {
-      rt.buildController.setFacilityHighlightViewport(rt.mapView.getVisibleTileBounds());
-    }
-    rt.modeUi.updatePreviewAnchor(computePreviewAnchorScreen(rt, snap));
+    syncPlacementHighlight(rt);
+    const snapshot = rt.buildController.getSnapshot(resolveSimNowMs(rt));
+    rt.modeUi.updatePreviewAnchor(computePreviewAnchorScreen(rt.mapView, snapshot));
   }
-  if (rt.activeBubble) {
-    const pt = rt.mapView.tileToScreen(
-      rt.activeBubble.tileX,
-      rt.activeBubble.tileY,
-      rt.activeBubble.elevated,
-    );
-    rt.activeBubble.overlay.updateAnchor(pt.x, pt.y);
-  }
-}
-
-function createBuildHostGestureHandlers(rt: BuildHostRuntime) {
-  return {
-    shouldAcceptStroke: (event: MapStrokeEvent) => shouldHostAcceptStroke(rt, event),
-    handleStrokeStart: (event: MapStrokeEvent) => {
-      handleHostStrokeStart(rt, event);
-    },
-    handleStrokeMove: (event: MapStrokeEvent) => {
-      handleHostStrokeMove(rt, event);
-    },
-    handleStrokeEnd: () => {
-      handleHostStrokeEnd(rt);
-    },
-    handleStrokeCancel() {
-      rt.strokeDrag.mode = 'none';
-      rt.strokeDrag.appended = false;
-      rt.buildController.cancelActiveStroke();
-    },
-    handleMapTap: (event: MapTapEvent) => {
-      handleHostMapTap(rt, event);
-    },
-  };
+  if (!rt.activeBubble) return;
+  const { tileX, tileY, elevated, overlay } = rt.activeBubble;
+  const pt = rt.mapView.tileToScreen(tileX, tileY, elevated);
+  overlay.updateAnchor(pt.x, pt.y);
 }
 
 function createBuildHostModeHandlers(rt: BuildHostRuntime) {
@@ -1399,26 +482,23 @@ function createBuildHostModeHandlers(rt: BuildHostRuntime) {
 }
 
 function createBuildHostQueryMethods(rt: BuildHostRuntime) {
+  const readSimSnapshot = () => rt.simSession.getRenderSnapshot(resolveSimNowMs(rt));
   return {
-    openInspectBubbleAtTile(tileIndex: number, inspectOptions?: { initialHoldProgress?: number }) {
-      const inspect = rt.buildController.inspectTile(tileIndex, resolveSimNowMs(rt));
-      return inspect ? openInspectBubbleForResult(rt, inspect, inspectOptions) : false;
-    },
-    getPopulationSummary: () =>
-      rt.simSession.getRenderSnapshot(resolveSimNowMs(rt)).populationSummary,
-    getSatisfactionBreakdown: () =>
-      rt.simSession.getRenderSnapshot(resolveSimNowMs(rt)).satisfactionBreakdown,
-    getWasteStatus: () => rt.simSession.getRenderSnapshot(resolveSimNowMs(rt)).wasteStatus,
+    openInspectBubbleAtTile: (tileIndex: number, options?: InspectBubbleOptions) =>
+      openInspectBubble(rt, tileIndex, options),
+    getPopulationSummary: () => readSimSnapshot().populationSummary,
+    getSatisfactionBreakdown: () => readSimSnapshot().satisfactionBreakdown,
+    getWasteStatus: () => readSimSnapshot().wasteStatus,
     showNotice: (message: string) => {
       showToastMessage(rt, message);
     },
     cancelActiveHold: () => {
-      rt.activeBubble?.constructionContent?.cancelHold();
+      rt.activeBubble?.hold?.cancelHold();
     },
   };
 }
 
-/** 创建主城建造协调宿主：桥接模拟会话、建造状态机、托盘、建造模式 UI、撤销倒数与气泡。 */
+/** 创建主城建造宿主。 */
 export function createCityBuildHost(options: CityBuildHostOptions): CityBuildHostHandle {
   const rt = createBuildHostRuntime(options);
   const unsubBuild = rt.buildController.subscribe((snapshot) => {

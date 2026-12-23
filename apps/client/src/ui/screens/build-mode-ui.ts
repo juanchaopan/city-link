@@ -1,15 +1,5 @@
 import type { DensityTier } from '@city-link/protocol';
-import type {
-  ClearForestPreview,
-  FacilityBrushPreview,
-  FacilityTerrainErrorCode,
-  InterchangeTemplateKind,
-  PlaceFacilityErrorCode,
-  PlaceFacilityPreview,
-  RoadPlanErrorCode,
-  RoadPlanPreview,
-  ZoneBrushPreview,
-} from '@city-link/sim';
+import { getTransitLineColorIndex, type InterchangeTemplateKind } from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import {
@@ -21,22 +11,29 @@ import {
   resolveFacilityPlaceToolSpec,
   toolToBrushZoneType,
 } from '../../game/build-catalog';
-import type { ActiveUndoInfo, ReadonlyBuildStateSnapshot } from '../../game/build-controller';
+import type { ReadonlyBuildStateSnapshot } from '../../game/build-controller';
+import { formatTransitLineName } from '../../game/transport-view';
+import { transitLineColorOf } from '../../render/transit-draw';
 import { createOfflineBadge, createTopBarBackButton, resolveTopBarY } from '../components';
-import { formatCardMoney, formatCountdown, formatPopulation, MINUS_SIGN } from '../format';
 import type { Point2D } from '../overlay';
 import { createText } from '../text';
 import { tokens } from '../tokens';
+import { stopPointerDown } from './bubble-parts';
 import { drawBulldozerGlyph, drawCatalogItemGlyph } from './build-icons';
 import {
   createDemandBarsCard,
   createZoneDensityCapRow,
   type DemandBarsCardHandle,
 } from './build-zone-widgets';
-import { computeCityDockTopY } from './city-dock';
 import { createMoneyPill, type MoneyPillHandle } from './city-hud';
-import { createDataViewLegendCapsule } from './service-views';
+import { createDataViewLegend } from './data-view-legend';
+import { formatPriceBubbleModel, type PriceBubbleModel } from './price-bubble-model';
+import { resolveLegendTarget } from './service-views';
+import { drawLineColorDot } from './transport-icons';
 import type { UiLayoutMetrics } from './types';
+
+export { formatPriceBubbleModel } from './price-bubble-model';
+export { createUndoCountdownButton, type UndoCountdownHandle } from './undo-countdown';
 
 const { color, fontSize, radius, size, space } = tokens;
 
@@ -46,20 +43,7 @@ const HUD_PLATE_HEIGHT = 44;
 const OPTION_BAR_HEIGHT = 32;
 const ACTION_CIRCLE_DIAMETER = 56;
 const ACTION_CIRCLE_GAP = 16;
-const UNDO_PILL_WIDTH = 132;
-const UNDO_PILL_HEIGHT = 46;
-const UNDO_PIE_RADIUS = 14;
 const BUBBLE_EDGE_PAD = 10;
-
-export interface PriceBubbleModel {
-  readonly primaryLine: string;
-  readonly detailLine: string | null;
-  readonly expropriatedCount: number;
-  readonly expropriatedPopulation: number;
-  readonly shortfallText: string | null;
-  readonly errorText: string | null;
-  readonly canConfirm: boolean;
-}
 
 export interface BuildModeCallbacks {
   readonly onBack: () => void;
@@ -84,271 +68,6 @@ export interface BuildModeUiHandle {
   }): void;
   updatePreviewAnchor(anchor: Point2D | null): void;
   destroy(): void;
-}
-
-export interface UndoCountdownHandle {
-  readonly view: Container;
-  update(undo: ActiveUndoInfo | null, bottomOffsetY?: number): void;
-  destroy(): void;
-}
-
-const ROAD_ERROR_LABELS: Record<RoadPlanErrorCode, string> = {
-  EMPTY_PATH: '请拖动绘制路线',
-  OUT_OF_BOUNDS: '路线超出城市边界',
-  NON_CONTIGUOUS: '路线不连续',
-  LEVEL_LOCKED: '城市等级不足',
-  SADDLE_TILE: '鞍形地形不可通行',
-  TURN_ON_SLOPE: '坡地不可转向',
-  WATER_LAKE_OR_SEA: '湖泊与海洋不可架桥',
-  BRIDGE_TOO_LONG: '桥梁跨度超过 8 格',
-  TURN_ON_BRIDGE: '桥面不可转向',
-  BRIDGE_ENDS_INVALID: '桥头桥尾须同高平地',
-  INTERSECTION_NOT_FLAT: '路口须位于平地',
-  RAMP_TERRAIN_INVALID: '匝道地形受阻',
-  INTERCHANGE_TERRAIN_INVALID: '立交须位于平整地面',
-  RAIL_CROSSING_INVALID: '铁轨和路要直着穿过',
-  ROAD_ON_RAIL_STATION: '此处有火车站阻挡',
-  ROAD_BUSY: '该路段正在施工或拆除中',
-  NO_CHANGES: '该处已是同等级道路',
-};
-
-function stopDown(target: Container): void {
-  target.on('pointerdown', (event) => {
-    event.stopPropagation();
-  });
-}
-
-function resolveRoadPrimaryLine(preview: RoadPlanPreview): string {
-  const validRampCost = preview.rampCost;
-  const validIcCost = preview.interchangeCost;
-  const maintPart =
-    preview.dailyMaintenanceDelta > 0
-      ? ` · 每天 ${MINUS_SIGN}${formatCardMoney(preview.dailyMaintenanceDelta)}`
-      : '';
-
-  if (preview.isDowngradeOnly) return `不退款${maintPart}`;
-  if (preview.isUpgradeOnly) {
-    return `升级差价 ${formatCardMoney(preview.totalCost)}${maintPart}`;
-  }
-  if (validRampCost > 0) {
-    return `${formatCardMoney(preview.roadCost)} + 匝道 ${formatCardMoney(validRampCost)}`;
-  }
-  if (validIcCost > 0) {
-    return `${formatCardMoney(preview.roadCost)} + 立交 ${formatCardMoney(validIcCost)}`;
-  }
-  return `${formatCardMoney(preview.totalCost)}${maintPart}`;
-}
-
-function resolveRoadDetailLine(preview: RoadPlanPreview): string | null {
-  const parts: string[] = [];
-  if (preview.rampCost > 0 || preview.interchangeCost > 0) {
-    if (preview.dailyMaintenanceDelta > 0) {
-      parts.push(`每天 ${MINUS_SIGN}${formatCardMoney(preview.dailyMaintenanceDelta)}`);
-    }
-  }
-  const hasBridge = preview.bridgeSpans.length > 0;
-  if (hasBridge) {
-    parts.push(`含桥 ${String(preview.bridgeSpans.length)} 处`);
-  }
-  if (preview.forestCost > 0) {
-    parts.push(`清森林 ${formatCardMoney(preview.forestCost)}`);
-  }
-  return parts.length > 0 ? parts.join(' · ') : null;
-}
-
-function formatClearForestBubble(preview: ClearForestPreview): PriceBubbleModel {
-  const shortfallText =
-    !preview.canAfford && preview.shortfall > 0 ? `差 ${formatCardMoney(preview.shortfall)}` : null;
-  const errorText = !preview.valid ? '范围内没有可清除森林' : null;
-  return {
-    primaryLine: `清森林 ${String(preview.tileCount)} 格 · ${formatCardMoney(preview.totalCost)}`,
-    detailLine: preview.durationSec > 0 ? `工期 ${formatCountdown(preview.durationSec)}` : null,
-    expropriatedCount: 0,
-    expropriatedPopulation: 0,
-    shortfallText,
-    errorText,
-    canConfirm: preview.canConfirm,
-  };
-}
-
-function formatZoneBrushBubble(preview: ZoneBrushPreview): PriceBubbleModel {
-  const shortfallText =
-    !preview.canAfford && preview.shortfall > 0 ? `差 ${formatCardMoney(preview.shortfall)}` : null;
-  if (!preview.unlocked) {
-    return {
-      primaryLine: `Lv${String(preview.requiredLevel)} 解锁`,
-      detailLine: null,
-      expropriatedCount: 0,
-      expropriatedPopulation: 0,
-      shortfallText: null,
-      errorText: '当前城市等级未解锁',
-      canConfirm: false,
-    };
-  }
-  if (!preview.valid) {
-    return {
-      primaryLine: '未选中可划区格',
-      detailLine: null,
-      expropriatedCount: 0,
-      expropriatedPopulation: 0,
-      shortfallText: null,
-      errorText: '请贴近道路拖动划区',
-      canConfirm: false,
-    };
-  }
-  const primaryLine =
-    preview.hasDowngradeNoRefund && preview.totalCost === 0
-      ? '不退款'
-      : formatCardMoney(preview.totalCost);
-  const details: string[] = [];
-  if (preview.forestCost > 0) {
-    details.push(`含清森林 ${formatCardMoney(preview.forestCost)}`);
-  }
-  if (preview.slopeTiles.length > 0) {
-    details.push(`坡地 ${String(preview.slopeTiles.length)} 格不长楼`);
-  }
-  return {
-    primaryLine,
-    detailLine: details.length > 0 ? details.join(' · ') : null,
-    expropriatedCount: preview.expropriatedBuildingCount,
-    expropriatedPopulation: preview.expropriatedAffectedCount,
-    shortfallText,
-    errorText: null,
-    canConfirm: preview.canConfirm,
-  };
-}
-
-function formatRoadPlanBubble(p: RoadPlanPreview): PriceBubbleModel {
-  const firstErr = p.errorCodes[0];
-  return {
-    primaryLine: resolveRoadPrimaryLine(p),
-    detailLine: resolveRoadDetailLine(p),
-    expropriatedCount: p.expropriatedBuildingCount,
-    expropriatedPopulation: p.expropriatedPopulation,
-    shortfallText: !p.canAfford && p.shortfall > 0 ? `差 ${formatCardMoney(p.shortfall)}` : null,
-    errorText: !p.valid && firstErr ? ROAD_ERROR_LABELS[firstErr] : null,
-    canConfirm: p.canConfirm,
-  };
-}
-
-const FACILITY_PLACE_ERROR_LABELS: Readonly<Record<PlaceFacilityErrorCode, string>> = {
-  UNKNOWN_FACILITY: '未知设施类型',
-  LEVEL_LOCKED: '城市等级不足',
-  CLIMATE_LOCKED: '本气候不可建造该建筑',
-  REWARD_ALREADY_BUILT: '城里已有该奖励建筑',
-  TERRAIN_INVALID: '此处地形不满足建造条件',
-  BLOCKED_BY_ROAD_OR_RAIL: '此处有道路或铁路阻挡',
-  BLOCKED_BY_FACILITY: '此处已有其他设施',
-  CENTRAL_PARK_NEEDS_EMPTY_LAND: '中央公园须建在纯空地上',
-  SAME_PLANT_AND_LEVEL: '该处已是同种类同级别厂',
-  PLANT_BUSY: '旧厂正在施工或拆除中',
-};
-
-const FACILITY_TERRAIN_ERROR_LABELS: Readonly<Record<FacilityTerrainErrorCode, string>> = {
-  OUT_OF_BOUNDS: '超出城市边界',
-  ON_WATER: '不可建在水面上',
-  NOT_FLAT: '占地须为平地',
-  HEIGHT_MISMATCH: '占地须为同高平地',
-  NEEDS_WATER_ADJACENT: '须紧邻河、湖或海',
-  NEEDS_HILL_OR_SEA: '风电场须位于丘陵或海边',
-  NEEDS_RIVER_OR_LAKE: '须紧邻河或湖',
-  NEEDS_RIVER_LAKE_OR_MOUNTAIN: '须紧邻河、湖或山',
-  NEEDS_MOUNTAIN_TILES: '须包含至少 6 格山地',
-  NEEDS_LAKE: '须紧邻湖泊',
-  NEEDS_SEA_OR_LARGE_LAKE: '须紧邻海或大湖',
-};
-
-function resolveFacilityPlaceError(p: PlaceFacilityPreview): string | null {
-  if (p.valid) return null;
-  if (p.terrainErrorCode) return FACILITY_TERRAIN_ERROR_LABELS[p.terrainErrorCode];
-  return p.errorCode ? FACILITY_PLACE_ERROR_LABELS[p.errorCode] : '此处不可放置';
-}
-
-function resolveFacilityPlacePrimary(p: PlaceFacilityPreview): string {
-  const maint = p.spec?.dailyMaintenance ?? 0;
-  const maintPart = maint > 0 ? ` · 每天 ${MINUS_SIGN}${formatCardMoney(maint)}` : '';
-  if (p.isDowngradeNoRefund) return `不退款${maintPart}`;
-  if (p.mode === 'upgrade_level') return `升级差价 ${formatCardMoney(p.totalCost)}${maintPart}`;
-  return `${formatCardMoney(p.totalCost)}${maintPart}`;
-}
-
-function formatFacilityPlaceBubble(p: PlaceFacilityPreview): PriceBubbleModel {
-  const details: string[] = [];
-  if (p.forestCost > 0) details.push(`含清森林 ${formatCardMoney(p.forestCost)}`);
-  if (p.valid && !p.connectedToRoad) details.push('未连路（建成后需接路生效）');
-  return {
-    primaryLine: resolveFacilityPlacePrimary(p),
-    detailLine: details.length > 0 ? details.join(' · ') : null,
-    expropriatedCount: p.expropriatedBuildingCount,
-    expropriatedPopulation: p.expropriatedAffectedCount,
-    shortfallText: !p.canAfford && p.shortfall > 0 ? `差 ${formatCardMoney(p.shortfall)}` : null,
-    errorText: resolveFacilityPlaceError(p),
-    canConfirm: p.canConfirm,
-  };
-}
-
-function buildInvalidFacilityBrushBubble(p: FacilityBrushPreview): PriceBubbleModel {
-  return {
-    primaryLine: !p.unlocked
-      ? `Lv${String(p.requiredLevel)} 解锁`
-      : p.kind === 'park'
-        ? '未选中可建公园格'
-        : '未选中可建垃圾用地格',
-    detailLine: null,
-    expropriatedCount: 0,
-    expropriatedPopulation: 0,
-    shortfallText: null,
-    errorText: !p.unlocked ? '当前城市等级未解锁' : '请在平坦空地上拖动划区',
-    canConfirm: false,
-  };
-}
-
-function formatFacilityBrushBubble(p: FacilityBrushPreview): PriceBubbleModel {
-  if (!p.unlocked || !p.valid) return buildInvalidFacilityBrushBubble(p);
-  const dailyMaint = p.dailyMaintenance;
-  const maintPart = dailyMaint > 0 ? ` · 每天 ${MINUS_SIGN}${formatCardMoney(dailyMaint)}` : '';
-  const details: string[] = [];
-  if (p.kind === 'waste_site' && p.wasteCapacityDelta > 0) {
-    details.push(`容量 +${formatPopulation(p.wasteCapacityDelta)} 人`);
-  }
-  if (p.forestCost > 0) details.push(`含清森林 ${formatCardMoney(p.forestCost)}`);
-  return {
-    primaryLine: `${formatCardMoney(p.totalCost)}${maintPart}`,
-    detailLine: details.length > 0 ? details.join(' · ') : null,
-    expropriatedCount: p.expropriatedBuildingCount,
-    expropriatedPopulation: p.expropriatedAffectedCount,
-    shortfallText: !p.canAfford && p.shortfall > 0 ? `差 ${formatCardMoney(p.shortfall)}` : null,
-    errorText: null,
-    canConfirm: p.canConfirm,
-  };
-}
-
-function formatFacilityOrForestBubble(
-  snapshot: ReadonlyBuildStateSnapshot,
-): PriceBubbleModel | null {
-  if (snapshot.facilityPlacePreview && snapshot.facilityPlaceAnchor) {
-    return formatFacilityPlaceBubble(snapshot.facilityPlacePreview);
-  }
-  if (snapshot.facilityBrushPreview && snapshot.facilityBrushRect) {
-    return formatFacilityBrushBubble(snapshot.facilityBrushPreview);
-  }
-  if (snapshot.clearForestPreview && snapshot.clearForestRect) {
-    return formatClearForestBubble(snapshot.clearForestPreview);
-  }
-  return null;
-}
-
-/** 按当前建造预览生成价格气泡的结构化文案模型（供 UI 渲染与单测共用）。 */
-export function formatPriceBubbleModel(
-  snapshot: ReadonlyBuildStateSnapshot,
-): PriceBubbleModel | null {
-  if (snapshot.roadPreview && snapshot.roadPreview.pathTiles.length > 0) {
-    return formatRoadPlanBubble(snapshot.roadPreview);
-  }
-  if (snapshot.zonePreview && snapshot.zoneBrushRect) {
-    return formatZoneBrushBubble(snapshot.zonePreview);
-  }
-  return formatFacilityOrForestBubble(snapshot);
 }
 
 /** 计算建造/托盘模式下顶部资金格位置（与 B1 主界面第二行资金格同位）。 */
@@ -398,10 +117,6 @@ function mountBuildModeMoneyRow(params: {
   return { bottomY: pos.bottomY, moneyPill, offlineBadge, moneyX: pos.x, demandCard: null };
 }
 
-function createBuildBackButton(onBack: () => void): ButtonContainer {
-  return createTopBarBackButton('build-mode-back', onBack);
-}
-
 function resolveToolIconCategory(tool: ActiveBuildTool): BuildCategoryId {
   if (isZoneBuildTool(tool)) return 'zones';
   if (isFacilityBrushTool(tool) || tool === 'clear_forest') return 'parks';
@@ -414,14 +129,37 @@ function resolveToolIconCategory(tool: ActiveBuildTool): BuildCategoryId {
   return 'roads';
 }
 
-function createToolNamePill(
-  tool: ActiveBuildTool,
-  label: string,
-  onPress: () => void,
-): ButtonContainer {
+/** 工具名胶囊的内容；画线路时写线路名，前面是这条线的颜色。 */
+interface ToolPillFace {
+  readonly tool: ActiveBuildTool;
+  readonly text: string;
+  readonly lineColor: number | null;
+}
+
+function resolveToolPillFace(snapshot: ReadonlyBuildStateSnapshot): ToolPillFace | null {
+  const { activeTool, activeToolName } = snapshot;
+  if (!activeTool || !activeToolName) return null;
+  const line = snapshot.busPreview ?? snapshot.metroPreview;
+  if (!line) return { tool: activeTool, text: activeToolName, lineColor: null };
+  const { mode, number } = line;
+  const colorIndex = getTransitLineColorIndex(number);
+  return {
+    tool: activeTool,
+    text: formatTransitLineName(line),
+    lineColor: transitLineColorOf({ mode, colorIndex }),
+  };
+}
+
+function drawToolPillIcon(g: Graphics, { tool, lineColor }: ToolPillFace, cy: number): void {
+  if (lineColor !== null) drawLineColorDot(g, 24, cy, lineColor);
+  else if (tool === 'demolish') drawBulldozerGlyph(g, 24, cy);
+  else drawCatalogItemGlyph(g, tool, resolveToolIconCategory(tool), 24, cy);
+}
+
+function createToolNamePill(face: ToolPillFace, onPress: () => void): ButtonContainer {
   const visual = new Container();
   const text = createText(
-    `${label} ▾`,
+    `${face.text} ▾`,
     { fill: color.textPrimary, fontSize: fontSize.title, fontWeight: 'bold' },
     false,
   );
@@ -432,21 +170,15 @@ function createToolNamePill(
     .roundRect(0, 0, pillW, pillH, pillH / 2)
     .fill(color.navySurface)
     .stroke({ color: color.gold, width: 2 });
-  if (tool === 'demolish') {
-    drawBulldozerGlyph(g, 24, pillH / 2);
-  } else {
-    drawCatalogItemGlyph(g, tool, resolveToolIconCategory(tool), 24, pillH / 2);
-  }
-  visual.addChild(g);
-
+  drawToolPillIcon(g, face, pillH / 2);
   text.anchor.set(0, 0.5);
   text.position.set(42, pillH / 2);
-  visual.addChild(text);
+  visual.addChild(g, text);
 
   const btn = new ButtonContainer(visual);
   btn.label = 'build-mode-tool-pill';
   btn.hitArea = new Rectangle(0, -3, pillW, size.minTouch);
-  stopDown(btn);
+  stopPointerDown(btn);
   btn.onPress.connect(() => {
     onPress();
   });
@@ -499,7 +231,7 @@ function createSegmentedToggleStrip<T extends string>(params: {
     btn.label = `build-option-${params.labelPrefix}-${opt.id}`;
     btn.position.set(pad + idx * itemW, 3);
     btn.hitArea = new Rectangle(0, -6, itemW, size.minTouch);
-    stopDown(btn);
+    stopPointerDown(btn);
     btn.onPress.connect(() => {
       params.onSelect(opt.id);
     });
@@ -550,7 +282,7 @@ function createCircleConfirmButton(params: {
   btn.label = params.label;
   btn.enabled = !params.disabled;
   btn.hitArea = new Rectangle(0, 0, ACTION_CIRCLE_DIAMETER, ACTION_CIRCLE_DIAMETER);
-  stopDown(btn);
+  stopPointerDown(btn);
   btn.onPress.connect(() => {
     params.onPress();
   });
@@ -601,7 +333,7 @@ function buildPriceBubbleView(model: PriceBubbleModel): {
   );
   view.eventMode = 'static';
   view.hitArea = new Rectangle(0, 0, width, height);
-  stopDown(view);
+  stopPointerDown(view);
   return { view, width, height };
 }
 
@@ -707,7 +439,15 @@ function buildHeaderStructureKey(
   const densityKey = isZoneBuildTool(snapshot.activeTool)
     ? `${snapshot.zoneDensityCap}:${String(level)}`
     : '';
-  return `${snapshot.activeTool ?? ''}:${snapshot.activeToolName ?? ''}:${String(snapshot.highwayElevated)}:${String(hasInterchanges)}:${snapshot.interchangeTemplate}:${densityKey}:${String(disconnected)}`;
+  return [
+    snapshot.activeTool,
+    resolveToolPillFace(snapshot)?.text,
+    snapshot.highwayElevated,
+    hasInterchanges,
+    snapshot.interchangeTemplate,
+    densityKey,
+    disconnected,
+  ].join(':');
 }
 
 function rebuildHeaderLayer(params: {
@@ -725,16 +465,13 @@ function rebuildHeaderLayer(params: {
   const topY = resolveTopBarY(metrics);
   const leftX = space.s + 2;
 
-  const backBtn = createBuildBackButton(callbacks.onBack);
+  const backBtn = createTopBarBackButton('build-mode-back', callbacks.onBack);
   backBtn.position.set(leftX, topY);
   layer.addChild(backBtn);
 
-  if (snapshot.activeTool && snapshot.activeToolName) {
-    const toolPill = createToolNamePill(
-      snapshot.activeTool,
-      snapshot.activeToolName,
-      callbacks.onPressToolPill,
-    );
+  const pillFace = resolveToolPillFace(snapshot);
+  if (pillFace) {
+    const toolPill = createToolNamePill(pillFace, callbacks.onPressToolPill);
     toolPill.position.set(
       leftX + size.backButton + space.s,
       topY + Math.round((size.backButton - size.topBarHeight) / 2),
@@ -841,6 +578,7 @@ function syncBuildHeader(
   }
 }
 
+/** 选了公共服务等工具会自动打开对应的视图，图例跟着一起出现。 */
 function mountBuildAutoViewLegend(
   layer: Container,
   metrics: UiLayoutMetrics,
@@ -848,11 +586,8 @@ function mountBuildAutoViewLegend(
 ): void {
   const { mode, serviceSubMode } = snapshot.activeDataView;
   if (mode === 'none' || mode === 'population') return;
-  const legend = createDataViewLegendCapsule(mode, serviceSubMode);
-  if (!legend) return;
-  const legendH = mode === 'satisfaction' ? 42 : 34;
-  legend.position.set(space.m, metrics.height - metrics.bottom - legendH - space.m);
-  layer.addChild(legend);
+  const legend = createDataViewLegend(resolveLegendTarget(mode, serviceSubMode, 'all'), metrics);
+  if (legend) layer.addChild(legend);
 }
 
 /** 创建建造模式 UI（顶栏返回/工具名/资金/按需选项条与右侧需求条、价格气泡与底部 ✕/✓）。 */
@@ -893,114 +628,6 @@ export function createBuildModeUi(
     updatePreviewAnchor(anchor) {
       if (!st.currentBubble || !anchor) return;
       placePriceBubble(st.currentBubble, anchor, metrics, st.headerBottomY + 4);
-    },
-    destroy() {
-      view.destroy({ children: true });
-    },
-  };
-}
-
-function drawUndoCountdownPie(g: Graphics, cx: number, cy: number, ratio: number): void {
-  g.clear();
-  g.circle(cx, cy, UNDO_PIE_RADIUS)
-    .fill(color.navyDark)
-    .stroke({ color: color.navyBorder, width: 1.5 });
-  const clamped = Math.max(0, Math.min(1, ratio));
-  if (clamped > 0) {
-    const start = -Math.PI / 2;
-    const end = start + Math.PI * 2 * clamped;
-    g.moveTo(cx, cy)
-      .arc(cx, cy, UNDO_PIE_RADIUS - 1.5, start, end)
-      .lineTo(cx, cy)
-      .fill(color.gold);
-  }
-  g.circle(cx, cy, UNDO_PIE_RADIUS - 4.5)
-    .fill(color.navyDark)
-    .stroke({ color: color.navyBorder, width: 0.8 });
-}
-
-function buildUndoPillVisual(): {
-  readonly visual: Container;
-  readonly pie: Graphics;
-  readonly secText: ReturnType<typeof createText>;
-} {
-  const visual = new Container();
-  visual.addChild(
-    new Graphics()
-      .roundRect(0, 2, UNDO_PILL_WIDTH, UNDO_PILL_HEIGHT, UNDO_PILL_HEIGHT / 2)
-      .fill({ color: color.scrim, alpha: 0.34 })
-      .roundRect(0, 0, UNDO_PILL_WIDTH, UNDO_PILL_HEIGHT, UNDO_PILL_HEIGHT / 2)
-      .fill({ color: color.navy, alpha: 0.96 })
-      .stroke({ color: color.gold, width: 2.2 }),
-  );
-  const pie = new Graphics();
-  const pieCy = UNDO_PILL_HEIGHT / 2;
-  const secText = createText(
-    '10',
-    {
-      fill: color.textPrimary,
-      fontSize: fontSize.caption,
-      fontWeight: 'bold',
-      stroke: { color: color.navyDark, width: 2 },
-    },
-    false,
-  );
-  secText.label = 'build-undo-seconds-text';
-  secText.anchor.set(0.5, 0.5);
-  secText.position.set(26, pieCy);
-  const labelText = createText(
-    '撤销',
-    { fill: color.textPrimary, fontSize: fontSize.title, fontWeight: 'bold' },
-    false,
-  );
-  labelText.anchor.set(0, 0.5);
-  labelText.position.set(54, pieCy);
-  visual.addChild(pie, secText, labelText);
-  return { visual, pie, secText };
-}
-
-/** 创建 D7 底部 10 秒撤销倒数胶囊按钮（退出建造模式后在倒数结束前仍保持显示）。 */
-export function createUndoCountdownButton(
-  metrics: UiLayoutMetrics,
-  onUndo: () => void,
-): UndoCountdownHandle {
-  const view = new Container();
-  view.label = 'build-undo-countdown-root';
-  view.visible = false;
-
-  const { visual, pie, secText } = buildUndoPillVisual();
-  const btn = new ButtonContainer(visual);
-  btn.label = 'build-undo-button';
-  btn.hitArea = new Rectangle(0, 0, UNDO_PILL_WIDTH, Math.max(size.minTouch, UNDO_PILL_HEIGHT));
-  stopDown(btn);
-  btn.onPress.connect(() => {
-    onUndo();
-  });
-  view.addChild(btn);
-
-  const centerX = Math.round((metrics.width - UNDO_PILL_WIDTH) / 2);
-  btn.position.set(centerX, computeCityDockTopY(metrics) - UNDO_PILL_HEIGHT - space.m);
-
-  return {
-    view,
-    update(undo, bottomOffsetY) {
-      if (!undo || undo.remainingMs <= 0) {
-        view.visible = false;
-        return;
-      }
-      view.visible = true;
-      drawUndoCountdownPie(
-        pie,
-        26,
-        UNDO_PILL_HEIGHT / 2,
-        undo.remainingMs / Math.max(1, undo.totalWindowMs),
-      );
-      secText.text = String(Math.max(1, Math.ceil(undo.remainingMs / 1_000)));
-      const y =
-        bottomOffsetY !== undefined
-          ? Math.round(bottomOffsetY)
-          : metrics.height - metrics.bottom - UNDO_PILL_HEIGHT - space.l;
-      btn.position.set(centerX, y);
     },
     destroy() {
       view.destroy({ children: true });

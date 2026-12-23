@@ -1,0 +1,254 @@
+/** 点地图上的东西时打开对应的气泡（D8、E1 到 E12）。 */
+
+import { isRailStationFacility, type MissingChannelKind } from '@city-link/sim';
+import type { MapInspectResult } from '../../game/build-controller';
+import type { FacilityInspectDetail, ReadonlyFacilityRenderItem } from '../../game/city-sim-bridge';
+import { computeFacilityLoadBps } from '../../game/facility-load';
+import {
+  createBuildingFlowRequest,
+  createFacilityFlowRequest,
+  createRoadFlowRequest,
+} from '../../game/traffic-flow-request';
+import {
+  type BubbleContentResult,
+  createConstructionBubbleContent,
+  createFacilityInspectBubbleContent,
+  createIntersectionBubbleContent,
+  createRoadInspectBubbleContent,
+} from './build-bubbles';
+import { resolveRectCenterTile } from './build-host-anchors';
+import {
+  type BuildHostRuntime,
+  clearActiveBubble,
+  mountAnchoredBubble,
+  resolveSimNowMs,
+  showToastMessage,
+} from './build-host-runtime';
+import { openRailStationBubble, openTransportBubble } from './build-host-transport';
+import {
+  createEmptyZoneBubbleContent,
+  createFarmBubbleContent,
+  createResidentialBubbleContent,
+  createWorkplaceBubbleContent,
+} from './building-bubbles';
+import {
+  createParkBubbleContent,
+  createPublicServiceBubbleContent,
+  createRewardBuildingBubbleContent,
+  createUtilityPlantBubbleContent,
+  createWasteSiteBubbleContent,
+} from './facility-bubbles';
+
+const DEFAULT_SPEEDUP_TOAST = '激励视频将于后续版本开放';
+
+/** 效果页让“按住”按钮停在某个进度。 */
+export interface InspectBubbleOptions {
+  readonly initialHoldProgress?: number;
+}
+
+type Inspected<Kind extends MapInspectResult['kind']> = Extract<MapInspectResult, { kind: Kind }>;
+
+function openConstructionBubble(
+  rt: BuildHostRuntime,
+  inspect: Inspected<'construction'>,
+  options?: InspectBubbleOptions,
+): true {
+  const content = createConstructionBubbleContent(
+    inspect,
+    {
+      onSpeedUpRequest: (id) => {
+        if (rt.callbacks.onSpeedUpRequest) rt.callbacks.onSpeedUpRequest(id);
+        else showToastMessage(rt, DEFAULT_SPEEDUP_TOAST);
+      },
+      onConfirmCancel: (id) => {
+        const res = rt.buildController.cancelConstructionSite(id, resolveSimNowMs(rt));
+        if (res.ok) clearActiveBubble(rt);
+      },
+    },
+    options,
+  );
+  mountAnchoredBubble(rt, {
+    kind: 'construction',
+    tile: inspect,
+    built: content,
+    construction: { id: inspect.constructionId, content },
+    hold: content,
+  });
+  return true;
+}
+
+function createHighwayFacilityContent(
+  rt: BuildHostRuntime,
+  inspect: Inspected<'facility'>,
+): BubbleContentResult | null {
+  const { facility } = inspect;
+  if (facility.subtype !== 'ramp' && facility.subtype !== 'interchange') return null;
+  const { transport } = rt.simSession.getRenderSnapshot(resolveSimNowMs(rt));
+  return createFacilityInspectBubbleContent(inspect, {
+    loadRatioBps: computeFacilityLoadBps(transport.getTrafficLoads(), facility),
+    onPressFlow: () => {
+      rt.callbacks.onTrafficInspect?.(createFacilityFlowRequest(facility), inspect.tileIndex);
+    },
+  });
+}
+
+function createFacilityContent(
+  rt: BuildHostRuntime,
+  inspect: Inspected<'facility'>,
+  detail: FacilityInspectDetail,
+): BubbleContentResult | null {
+  switch (detail.kind) {
+    case 'public_service':
+      return createPublicServiceBubbleContent(detail, (group, tier) => {
+        const nowMs = resolveSimNowMs(rt);
+        rt.buildController.setPublicServiceBudget(group, tier, nowMs);
+        const refreshed = rt.buildController.inspectTile(inspect.tileIndex, nowMs);
+        if (refreshed?.kind === 'facility') openFacilityBubble(rt, refreshed);
+      });
+    case 'utility_plant':
+      return createUtilityPlantBubbleContent(detail);
+    case 'reward_building':
+      return createRewardBuildingBubbleContent(detail);
+    case 'park':
+      return createParkBubbleContent(detail);
+    case 'waste_site':
+      return createWasteSiteBubbleContent(detail);
+    case 'generic':
+      return createHighwayFacilityContent(rt, inspect);
+  }
+}
+
+function findRenderFacilityItem(
+  rt: BuildHostRuntime,
+  fallback: Inspected<'facility'>['facility'],
+): ReadonlyFacilityRenderItem {
+  const { facilities } = rt.simSession.getRenderSnapshot(resolveSimNowMs(rt));
+  const found = facilities.find(({ id }) => id === fallback.id);
+  if (found) return found;
+  const { id, kind, subtype, level, anchorX, anchorY, width, depth, status } = fallback;
+  return { id, kind, subtype, level, anchorX, anchorY, width, depth, status };
+}
+
+function openFacilityBubble(rt: BuildHostRuntime, inspect: Inspected<'facility'>): boolean {
+  const { facility } = inspect;
+  const detail = inspect.detail ?? rt.simSession.getFacilityDetail(facility.id);
+  if (!detail) return false;
+  if (detail.kind === 'generic' && isRailStationFacility(facility)) {
+    return openRailStationBubble(rt, inspect, detail);
+  }
+  const built = createFacilityContent(rt, inspect, detail);
+  if (!built) return false;
+  mountAnchoredBubble(rt, { kind: 'facility', tile: resolveRectCenterTile(facility), built });
+  if (detail.kind !== 'generic') {
+    rt.mapView?.setSelectedFacility({ facility: findRenderFacilityItem(rt, facility), detail });
+  }
+  return true;
+}
+
+function openMissingChannelTool(
+  rt: BuildHostRuntime,
+  channel: Exclude<MissingChannelKind, null>,
+): void {
+  if (channel === 'neighbor') {
+    showToastMessage(rt, '货运视图将于后续版本开放');
+    return;
+  }
+  clearActiveBubble(rt);
+  rt.buildController.openTray(channel === 'rail' ? 'roads' : 'hubs');
+}
+
+function openBuildingBubble(rt: BuildHostRuntime, inspect: Inspected<'building'>): true {
+  const { building, tiles } = inspect;
+  const onTrafficInspect = () => {
+    rt.callbacks.onTrafficInspect?.(createBuildingFlowRequest(building, tiles), inspect.tileIndex);
+  };
+  const built =
+    building.type === 'residential'
+      ? createResidentialBubbleContent(building, { onTrafficInspect })
+      : createWorkplaceBubbleContent(building, {
+          onTrafficInspect,
+          onOpenChannelTool: (channel) => {
+            openMissingChannelTool(rt, channel);
+          },
+        });
+  mountAnchoredBubble(rt, { kind: 'building', tile: resolveRectCenterTile(building), built });
+  rt.mapView?.setSelectedBuilding(building.id, tiles);
+  return true;
+}
+
+function openFarmBubble(rt: BuildHostRuntime, { building, tiles }: Inspected<'farm'>): true {
+  mountAnchoredBubble(rt, {
+    kind: 'farm',
+    tile: resolveRectCenterTile(building),
+    built: createFarmBubbleContent(building),
+  });
+  rt.mapView?.setSelectedBuilding(building.id, tiles);
+  return true;
+}
+
+function openEmptyZoneBubble(rt: BuildHostRuntime, inspect: Inspected<'empty_zone'>): true {
+  mountAnchoredBubble(rt, {
+    kind: 'empty_zone',
+    tile: inspect,
+    built: createEmptyZoneBubbleContent(inspect.diagnosis),
+  });
+  rt.mapView?.setHighlightedEmptyZoneTiles(inspect.contiguousTiles);
+  return true;
+}
+
+function openIntersectionBubble(rt: BuildHostRuntime, inspect: Inspected<'intersection'>): true {
+  const built = createIntersectionBubbleContent(inspect, (tileIndex) => {
+    const nowMs = resolveSimNowMs(rt);
+    if (!rt.buildController.toggleBuiltIntersectionKind(tileIndex, nowMs).ok) return;
+    const refreshed = rt.buildController.inspectTile(tileIndex, nowMs);
+    if (refreshed) openBubbleForResult(rt, refreshed);
+  });
+  mountAnchoredBubble(rt, { kind: 'intersection', tile: inspect, built });
+  return true;
+}
+
+function openRoadBubble(rt: BuildHostRuntime, inspect: Inspected<'road'>): true {
+  const { road, tileIndex } = inspect;
+  const built = createRoadInspectBubbleContent(inspect, () => {
+    rt.callbacks.onTrafficInspect?.(createRoadFlowRequest(road, tileIndex), tileIndex);
+  });
+  mountAnchoredBubble(rt, { kind: 'road', tile: inspect, elevated: road.elevated, built });
+  return true;
+}
+
+function openBubbleForResult(
+  rt: BuildHostRuntime,
+  inspect: MapInspectResult,
+  options?: InspectBubbleOptions,
+): boolean {
+  switch (inspect.kind) {
+    case 'construction':
+      return openConstructionBubble(rt, inspect, options);
+    case 'facility':
+      return openFacilityBubble(rt, inspect);
+    case 'building':
+      return openBuildingBubble(rt, inspect);
+    case 'farm':
+      return openFarmBubble(rt, inspect);
+    case 'empty_zone':
+      return openEmptyZoneBubble(rt, inspect);
+    case 'intersection':
+      return openIntersectionBubble(rt, inspect);
+    case 'road':
+      return openRoadBubble(rt, inspect);
+  }
+}
+
+/** 按“工地 > 站和铁路 > 其余”打开这一格的气泡；没有东西可看时返回 false。 */
+export function openInspectBubble(
+  rt: BuildHostRuntime,
+  tileIndex: number,
+  options?: InspectBubbleOptions,
+): boolean {
+  const inspect = rt.buildController.inspectTile(tileIndex, resolveSimNowMs(rt));
+  if (inspect?.kind !== 'construction') {
+    const transport = rt.buildController.inspectTransport(tileIndex);
+    if (transport) return openTransportBubble(rt, transport, options);
+  }
+  return inspect ? openBubbleForResult(rt, inspect, options) : false;
+}

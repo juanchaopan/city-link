@@ -54,7 +54,7 @@ export const SATISFACTION_CARD_FACTOR_ORDER: readonly SatisfactionFactorKey[] = 
 /** 点击 C4 某项因素的跳转目标。 */
 export type SatisfactionFactorTarget =
   | { readonly kind: 'data-view'; readonly view: 'service'; readonly subMode: 'police' | 'waste' }
-  | { readonly kind: 'data-view'; readonly view: 'utilities' | 'environment' }
+  | { readonly kind: 'data-view'; readonly view: 'utilities' | 'environment' | 'traffic' }
   | { readonly kind: 'population-view'; readonly mode: 'unemployed' | 'mall' }
   | { readonly kind: 'coming-soon'; readonly message: string }
   | { readonly kind: 'none' };
@@ -95,30 +95,23 @@ export function buildFallbackSatisfactionBreakdown(
   return { score: 500, tier: simTier, totalPopulation: population, factors, byKey };
 }
 
-/** 按 C4 设计表解析每个因素的点击去向（奖励建筑不可点；通勤/税预留 #33/#34 轻提示）。 */
+const FACTOR_TARGETS: Readonly<Record<SatisfactionFactorKey, SatisfactionFactorTarget>> = {
+  service: { kind: 'data-view', view: 'service', subMode: 'police' },
+  waste: { kind: 'data-view', view: 'service', subMode: 'waste' },
+  utilities: { kind: 'data-view', view: 'utilities' },
+  environment: { kind: 'data-view', view: 'environment' },
+  commute: { kind: 'data-view', view: 'traffic' },
+  jobs: { kind: 'population-view', mode: 'unemployed' },
+  shopping: { kind: 'population-view', mode: 'mall' },
+  tax: { kind: 'coming-soon', message: '资金与税率小卡将于后续版本开放' },
+  reward: { kind: 'none' },
+};
+
+/** 按 C4 设计表解析每个因素的点击去向；奖励建筑不可点，税率只给轻提示。 */
 export function resolveSatisfactionFactorTarget(
   key: SatisfactionFactorKey,
 ): SatisfactionFactorTarget {
-  switch (key) {
-    case 'service':
-      return { kind: 'data-view', view: 'service', subMode: 'police' };
-    case 'waste':
-      return { kind: 'data-view', view: 'service', subMode: 'waste' };
-    case 'utilities':
-      return { kind: 'data-view', view: 'utilities' };
-    case 'environment':
-      return { kind: 'data-view', view: 'environment' };
-    case 'jobs':
-      return { kind: 'population-view', mode: 'unemployed' };
-    case 'shopping':
-      return { kind: 'population-view', mode: 'mall' };
-    case 'commute':
-      return { kind: 'coming-soon', message: '交通视图将于后续版本开放' };
-    case 'tax':
-      return { kind: 'coming-soon', message: '资金与税率小卡将于后续版本开放' };
-    case 'reward':
-      return { kind: 'none' };
-  }
+  return FACTOR_TARGETS[key];
 }
 
 /** 按当前城市等级过滤已解锁的 C4 因素（公共服务与垃圾 Lv2 解锁，对齐 C4.jpg 标注 2）。 */

@@ -9,6 +9,7 @@ import type { ReadonlyBuildStateSnapshot } from '../../game/build-controller';
 import { formatCardMoney, MINUS_SIGN } from '../format';
 import { createText } from '../text';
 import { tokens } from '../tokens';
+import { stopPointerDown } from './bubble-parts';
 import {
   drawBulldozerGlyph,
   drawCatalogItemGlyph,
@@ -62,12 +63,6 @@ export function computeBuildTrayBounds(metrics: UiLayoutMetrics): {
   return { x, y: bottomY - TRAY_HEIGHT, width, height: TRAY_HEIGHT };
 }
 
-function stopPointerDown(target: Container): void {
-  target.on('pointerdown', (event) => {
-    event.stopPropagation();
-  });
-}
-
 function createHelpBadge(
   item: BuildCatalogItem,
   onPressHelp?: (item: BuildCatalogItem) => void,
@@ -90,9 +85,7 @@ function createHelpBadge(
   badge.addChild(glyph);
   badge.eventMode = 'static';
   badge.hitArea = new Rectangle(-6, -6, 28, 28);
-  badge.on('pointerdown', (event) => {
-    event.stopPropagation();
-  });
+  stopPointerDown(badge);
   badge.on('pointerup', (event) => {
     event.stopPropagation();
     onPressHelp?.(item);
@@ -257,6 +250,18 @@ function bindCardTapGesture(
   });
 }
 
+interface CardPalette {
+  /** 现在不能造：没解锁、城里已有，或线路数到了上限。 */
+  readonly isMuted: boolean;
+  readonly background: number;
+}
+
+function resolveCardPalette(item: BuildCatalogItem): CardPalette {
+  if (item.rewardStatus === 'built') return { isMuted: true, background: color.cardBuiltBg };
+  const isMuted = !item.unlocked || item.reachedLineLimit !== undefined;
+  return { isMuted, background: isMuted ? color.cardLockedBg : color.parchment };
+}
+
 function createCatalogCard(
   item: BuildCatalogItem,
   onPress: (item: BuildCatalogItem, cardCenterLocalX: number) => void,
@@ -264,18 +269,12 @@ function createCatalogCard(
 ): Container {
   const card = new Container();
   card.label = `build-card-${item.id}`;
-  const isBuilt = item.rewardStatus === 'built';
-  const isMuted = !item.unlocked || isBuilt;
-  const bgColor = isBuilt
-    ? color.cardBuiltBg
-    : !item.unlocked
-      ? color.cardLockedBg
-      : color.parchment;
+  const { isMuted, background } = resolveCardPalette(item);
   const borderColor = isMuted ? color.cardLockedBorder : color.parchmentBorder;
 
   const frame = new Graphics()
     .roundRect(0, 0, CARD_WIDTH, CARD_HEIGHT, radius.m)
-    .fill(bgColor)
+    .fill(background)
     .stroke({ color: borderColor, width: 1.8 });
   const iconX = Math.round((CARD_WIDTH - CARD_ICON_W) / 2);
   frame
@@ -283,12 +282,12 @@ function createCatalogCard(
     .fill(isMuted ? color.grayLight : color.cardIconSky)
     .stroke({ color: borderColor, width: 1 });
   drawCatalogItemGlyph(frame, item.id, item.category, CARD_WIDTH / 2, 28);
-  if (!item.unlocked) {
+  if (isMuted && item.rewardStatus !== 'built') {
     frame
       .roundRect(iconX, 8, CARD_ICON_W, CARD_ICON_H, radius.s)
       .fill({ color: color.grayLight, alpha: 0.55 });
-    drawLockIcon(frame, CARD_WIDTH / 2, 28, 1.1);
   }
+  if (!item.unlocked) drawLockIcon(frame, CARD_WIDTH / 2, 28, 1.1);
   card.addChild(frame);
 
   const nameText = createText(
@@ -309,6 +308,30 @@ function createCatalogCard(
   return card;
 }
 
+/** 分类栏里的按钮：图案比最小点击区小时，点击区向四周扩大。 */
+function createCategoryRowButton(
+  name: string,
+  visual: Container,
+  width: number,
+  onPress: () => void,
+): ButtonContainer {
+  const btn = new ButtonContainer(visual);
+  btn.label = name;
+  const padX = Math.max(0, Math.ceil((size.minTouch - width) / 2));
+  const padY = Math.max(0, Math.ceil((size.minTouch - CAT_ROW_H) / 2));
+  btn.hitArea = new Rectangle(
+    -padX,
+    -padY,
+    Math.max(width, size.minTouch),
+    Math.max(CAT_ROW_H, size.minTouch),
+  );
+  stopPointerDown(btn);
+  btn.onPress.connect(() => {
+    onPress();
+  });
+  return btn;
+}
+
 function createCategoryButton(params: {
   readonly meta: BuildCategoryMeta;
   readonly width: number;
@@ -317,12 +340,11 @@ function createCategoryButton(params: {
 }): ButtonContainer {
   const { meta, width, selected, onPress } = params;
   const visual = new Container();
-  const h = CAT_ROW_H;
   const g = new Graphics()
-    .roundRect(0, 0, width, h, radius.s)
+    .roundRect(0, 0, width, CAT_ROW_H, radius.s)
     .fill(selected ? color.tabActive : color.navySurface)
     .stroke({ color: selected ? color.goldBright : color.navyBorder, width: selected ? 2 : 1.5 });
-  drawCategoryIcon(g, meta.id, width / 2, h / 2);
+  drawCategoryIcon(g, meta.id, width / 2, CAT_ROW_H / 2);
   visual.addChild(g);
 
   if (meta.hasNew) {
@@ -333,56 +355,26 @@ function createCategoryButton(params: {
     dot.label = `build-tray-cat-dot-${meta.id}`;
     visual.addChild(dot);
   }
-
-  const btn = new ButtonContainer(visual);
-  btn.label = `build-tray-cat-${meta.id}`;
-  const padX = Math.max(0, Math.ceil((size.minTouch - width) / 2));
-  const padY = Math.max(0, Math.ceil((size.minTouch - h) / 2));
-  btn.hitArea = new Rectangle(
-    -padX,
-    -padY,
-    Math.max(width, size.minTouch),
-    Math.max(h, size.minTouch),
-  );
-  stopPointerDown(btn);
-  btn.onPress.connect(() => {
-    onPress();
-  });
-  return btn;
+  return createCategoryRowButton(`build-tray-cat-${meta.id}`, visual, width, onPress);
 }
 
 function createDemolishTrayButton(width: number, onPress: () => void): ButtonContainer {
   const visual = new Container();
-  const h = CAT_ROW_H;
   const g = new Graphics()
-    .roundRect(0, 0, width, h, radius.s)
+    .roundRect(0, 0, width, CAT_ROW_H, radius.s)
     .fill(color.cyanDark)
     .stroke({ color: color.gold, width: 1.8 });
-  drawBulldozerGlyph(g, width / 2, h / 2);
+  drawBulldozerGlyph(g, width / 2, CAT_ROW_H / 2);
   visual.addChild(g);
-
-  const btn = new ButtonContainer(visual);
-  btn.label = 'build-tray-demolish';
-  const padX = Math.max(0, Math.ceil((size.minTouch - width) / 2));
-  const padY = Math.max(0, Math.ceil((size.minTouch - h) / 2));
-  btn.hitArea = new Rectangle(
-    -padX,
-    -padY,
-    Math.max(width, size.minTouch),
-    Math.max(h, size.minTouch),
-  );
-  stopPointerDown(btn);
-  btn.onPress.connect(() => {
-    onPress();
-  });
-  return btn;
+  return createCategoryRowButton('build-tray-demolish', visual, width, onPress);
 }
 
-function createLockedTooltipPill(requiredLevel: number): Container {
+/** 点了造不了的卡片时冒出的小签；没解锁的前面带锁。 */
+function createTooltipPill(message: string, hasLock: boolean): Container {
   const tip = new Container();
   tip.label = 'build-tray-locked-tip';
   const text = createText(
-    `Lv${String(requiredLevel)} 解锁`,
+    message,
     { fill: color.goldBright, fontSize: fontSize.caption, fontWeight: 'bold' },
     false,
   );
@@ -392,11 +384,15 @@ function createLockedTooltipPill(requiredLevel: number): Container {
     .roundRect(0, 0, w, h, radius.s)
     .fill({ color: color.navyDark, alpha: 0.96 })
     .stroke({ color: color.gold, width: 1.8 });
-  drawLockIcon(bg, 16, h / 2 - 1, 0.78);
-  tip.addChild(bg);
-  text.anchor.set(0, 0.5);
-  text.position.set(27, h / 2);
-  tip.addChild(text);
+  if (hasLock) {
+    drawLockIcon(bg, 16, h / 2 - 1, 0.78);
+    text.anchor.set(0, 0.5);
+    text.position.set(27, h / 2);
+  } else {
+    text.anchor.set(0.5, 0.5);
+    text.position.set(w / 2, h / 2);
+  }
+  tip.addChild(bg, text);
   return tip;
 }
 
@@ -459,7 +455,7 @@ function renderTrayCards(params: {
   readonly innerW: number;
   readonly scroll: TrayScrollState;
   readonly callbacks: BuildTrayCallbacks;
-  readonly onLocked: (requiredLevel: number, anchorX: number) => void;
+  readonly onShowTooltip: (message: string, hasLock: boolean, anchorX: number) => void;
   readonly onClearTooltip: () => void;
 }): void {
   const { cardTrack, items, bounds, innerW, scroll, callbacks } = params;
@@ -468,11 +464,13 @@ function renderTrayCards(params: {
     const card = createCatalogCard(
       item,
       (pressedItem, centerLocalX) => {
+        const anchorX = bounds.x + TRAY_PAD_X + centerLocalX + scroll.scrollX;
         if (!pressedItem.unlocked) {
-          params.onLocked(
-            pressedItem.unlockLevel,
-            bounds.x + TRAY_PAD_X + centerLocalX + scroll.scrollX,
-          );
+          params.onShowTooltip(formatUnlockHint(pressedItem.unlockLevel), true, anchorX);
+          return;
+        }
+        if (pressedItem.reachedLineLimit !== undefined) {
+          params.onShowTooltip(`最多 ${String(pressedItem.reachedLineLimit)} 条`, false, anchorX);
           return;
         }
         params.onClearTooltip();
@@ -488,6 +486,10 @@ function renderTrayCards(params: {
   scroll.maxScrollX = Math.max(0, contentW - innerW);
   scroll.scrollX = Math.max(-scroll.maxScrollX, Math.min(0, scroll.scrollX));
   cardTrack.x = Math.round(scroll.scrollX);
+}
+
+function formatUnlockHint(requiredLevel: number): string {
+  return `Lv${String(requiredLevel)} 解锁`;
 }
 
 function renderTrayCategories(
@@ -570,12 +572,12 @@ export function createBuildTray(
   const hideLockedTooltip = () => {
     for (const child of tooltipLayer.removeChildren()) child.destroy({ children: true });
   };
-  const showLockedTooltip = (requiredLevel: number, anchorX?: number) => {
+  const showTooltip = (message: string, hasLock: boolean, anchorX: number) => {
     hideLockedTooltip();
-    const tip = createLockedTooltipPill(requiredLevel);
+    const tip = createTooltipPill(message, hasLock);
     const tipW = Math.ceil(tip.width);
-    const desiredX = (anchorX ?? bounds.x + bounds.width / 2) - tipW / 2;
-    const clampedX = Math.max(bounds.x + 6, Math.min(bounds.x + bounds.width - tipW - 6, desiredX));
+    const maxX = bounds.x + bounds.width - tipW - 6;
+    const clampedX = Math.max(bounds.x + 6, Math.min(maxX, anchorX - tipW / 2));
     tip.position.set(Math.round(clampedX), bounds.y - 36);
     tooltipLayer.addChild(tip);
   };
@@ -595,7 +597,7 @@ export function createBuildTray(
       innerW,
       scroll,
       callbacks,
-      onLocked: showLockedTooltip,
+      onShowTooltip: showTooltip,
       onClearTooltip: hideLockedTooltip,
     });
     renderTrayCategories(catRow, snapshot, innerW, callbacks);
@@ -606,7 +608,9 @@ export function createBuildTray(
     view,
     trayTopY: bounds.y,
     trayBottomY: bounds.y + bounds.height,
-    showLockedTooltip,
+    showLockedTooltip: (requiredLevel, anchorX) => {
+      showTooltip(formatUnlockHint(requiredLevel), true, anchorX ?? bounds.x + bounds.width / 2);
+    },
     hideLockedTooltip,
     update: render,
     destroy() {
