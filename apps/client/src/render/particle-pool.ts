@@ -86,13 +86,13 @@ export class ParticleAtlas {
 
 /** 一个粒子画成什么样。 */
 export interface ParticleLook {
-  readonly shape: ParticleShape;
-  readonly x: number;
-  readonly y: number;
-  readonly angle: number;
-  readonly alpha: number;
-  readonly tint: number;
-  readonly scale: number;
+  shape: ParticleShape;
+  x: number;
+  y: number;
+  angle: number;
+  alpha: number;
+  tint: number;
+  scale: number;
 }
 
 /** 粒子池：数量变化时只增减显示的粒子，不重新创建。 */
@@ -100,6 +100,16 @@ export class ParticlePool {
   readonly view: ParticleContainer;
   private readonly atlas: ParticleAtlas;
   private readonly particles: Particle[] = [];
+  /** 逐个填写时反复使用的一份，几百个箭头每帧更新也不产生垃圾。 */
+  private readonly look: ParticleLook = {
+    shape: 'car',
+    x: 0,
+    y: 0,
+    angle: 0,
+    alpha: 1,
+    tint: 0xffffff,
+    scale: 1,
+  };
 
   constructor(atlas: ParticleAtlas) {
     this.atlas = atlas;
@@ -109,20 +119,16 @@ export class ParticlePool {
     });
   }
 
-  /** 创建过多少个粒子。 */
-  get createdCount(): number {
-    return this.particles.length;
-  }
-
-  /** 正好显示这些粒子。 */
-  show(looks: readonly ParticleLook[]): void {
-    looks.forEach((look, i) => {
-      this.apply(this.particles[i] ?? this.create(), look);
+  /** 每一项正好显示一个粒子；`fill` 要写全 `look` 的每个字段。 */
+  show<TItem>(items: readonly TItem[], fill: (look: ParticleLook, item: TItem) => void): void {
+    items.forEach((item, i) => {
+      fill(this.look, item);
+      this.apply(this.particles[i] ?? this.create());
     });
     const shown = this.view.particleChildren;
-    if (shown.length === looks.length) return;
+    if (shown.length === items.length) return;
     shown.length = 0;
-    shown.push(...this.particles.slice(0, looks.length));
+    shown.push(...this.particles.slice(0, items.length));
     this.view.update();
   }
 
@@ -141,7 +147,8 @@ export class ParticlePool {
     return particle;
   }
 
-  private apply(particle: Particle, look: ParticleLook): void {
+  private apply(particle: Particle): void {
+    const { look } = this;
     particle.texture = this.atlas.textureOf(look.shape);
     particle.x = look.x;
     particle.y = look.y;

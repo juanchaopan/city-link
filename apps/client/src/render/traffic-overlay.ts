@@ -6,7 +6,7 @@ import { Container, Graphics } from 'pixi.js';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import { classifyTrafficLoad, type TrafficLoadLevel } from '../game/traffic-load-levels';
 import type { WorldBounds, WorldPoint } from './map-camera';
-import { type ParticleAtlas, type ParticleLook, ParticlePool } from './particle-pool';
+import { type ParticleAtlas, ParticlePool } from './particle-pool';
 import {
   createRoadLiftLookup,
   samplePath,
@@ -42,6 +42,8 @@ const LOAD_WIDTH = 9;
 const JUNCTION_RADIUS = 6;
 const ARROW_SPACING = 26;
 const ARROW_SCALE = 0.5;
+const ARROW_ALPHA = 0.95;
+const ARROW_COLOR = 0xffffff;
 /** 视野里最多画多少个箭头。 */
 const MAX_ARROWS = 700;
 const FLOW_COLOR = { core: 0xffd147, outline: 0x3c2c08 } as const;
@@ -218,16 +220,14 @@ export class TrafficOverlay {
     const now = this.frozenTimeMs ?? this.timeMs;
     this.jammedLoads.alpha = computeJamAlpha(now);
     const progress = (now % ARROW_LOOP_MS) / ARROW_LOOP_MS;
-    this.arrows.show(
-      this.slots.map(({ from, to, angle }): ParticleLook => ({
-        shape: 'arrow',
-        x: from.x + (to.x - from.x) * progress,
-        y: from.y + (to.y - from.y) * progress,
-        angle,
-        alpha: 0.95,
-        tint: 0xffffff,
-        scale: ARROW_SCALE,
-      })),
-    );
+    this.arrows.show(this.slots, (look, { from, to, angle }) => {
+      look.shape = 'arrow';
+      look.x = from.x + (to.x - from.x) * progress;
+      look.y = from.y + (to.y - from.y) * progress;
+      look.angle = angle;
+      look.alpha = ARROW_ALPHA;
+      look.tint = ARROW_COLOR;
+      look.scale = ARROW_SCALE;
+    });
   }
 }

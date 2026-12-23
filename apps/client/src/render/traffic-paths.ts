@@ -145,14 +145,17 @@ export function isInBounds(bounds: WorldBounds, { x, y }: WorldPoint): boolean {
   return x >= bounds.minX && x <= bounds.maxX && y >= bounds.minY && y <= bounds.maxY;
 }
 
-/** 折线的外框和范围有没有重叠。 */
+/** 折线的外框和范围有没有重叠；拖动地图时每帧对全部车道各算一次，所以不建临时数组。 */
 export function touchesBounds(bounds: WorldBounds, points: readonly WorldPoint[]): boolean {
-  const xs = points.map(({ x }) => x);
-  const ys = points.map(({ y }) => y);
-  return (
-    Math.max(...xs) >= bounds.minX &&
-    Math.min(...xs) <= bounds.maxX &&
-    Math.max(...ys) >= bounds.minY &&
-    Math.min(...ys) <= bounds.maxY
-  );
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const { x, y } of points) {
+    minX = Math.min(minX, x);
+    maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y);
+    maxY = Math.max(maxY, y);
+  }
+  return maxX >= bounds.minX && minX <= bounds.maxX && maxY >= bounds.minY && minY <= bounds.maxY;
 }

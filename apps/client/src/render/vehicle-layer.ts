@@ -111,16 +111,18 @@ export class VehicleLayer {
   }
 
   private redraw(): void {
-    this.pool.show(
-      this.fleet.vehicles.map((vehicle) => ({
-        ...this.fleet.poseOf(vehicle),
-        shape: vehicle.kind,
-        tint:
-          vehicle.kind === 'bus'
-            ? BUS_COLOR
-            : (CAR_COLORS[vehicle.paint % CAR_COLORS.length] ?? CAR_COLORS[0]),
-        scale: VEHICLE_SCALE,
-      })),
-    );
+    this.pool.show(this.fleet.vehicles, (look, vehicle) => {
+      const { x, y, angle, alpha } = this.fleet.poseOf(vehicle);
+      look.shape = vehicle.kind;
+      look.x = x;
+      look.y = y;
+      look.angle = angle;
+      look.alpha = alpha;
+      look.tint =
+        vehicle.kind === 'bus'
+          ? BUS_COLOR
+          : (CAR_COLORS[vehicle.paint % CAR_COLORS.length] ?? CAR_COLORS[0]);
+      look.scale = VEHICLE_SCALE;
+    });
   }
 }
