@@ -1,3 +1,4 @@
+import type { TrafficFlowLine } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Rectangle } from 'pixi.js';
 import type { DataViewMode, ServiceViewSubMode } from '../game/build-catalog';
@@ -35,6 +36,7 @@ import {
   type PopulationOverlayStats,
   type PopulationViewMode,
 } from './population-overlay';
+import { withBakedRailColors } from './rail-draw';
 import {
   buildBakedRoadColorLookup,
   ELEVATED_VISUAL_OFFSET_Y,
@@ -46,13 +48,17 @@ import {
   tileCenterToWorld,
   worldToTileWithElevation,
 } from './road-layer';
+import { collectDangerBuildingIds } from './road-overlay-draw';
 import {
   type SelectedFacilityHighlight,
   ServiceOverlay,
   type ServiceOverlayStats,
 } from './service-overlays';
+import type { TrafficSubMode } from './traffic-overlay';
+import { TransportLayers, type TransportLayerStats } from './transport-layers';
 
 export type { SelectedFacilityHighlight, ServiceOverlayStats } from './service-overlays';
+export type { TrafficSubMode } from './traffic-overlay';
 
 /** 画路/刷子拖入边缘 16 px 区域时的缓慢自动平移速度（逻辑像素/秒）。 */
 const EDGE_AUTO_PAN_SPEED_PX_PER_SEC = 180;
@@ -68,6 +74,7 @@ export interface CityMapRenderStats {
   readonly buildingLayer: BuildingLayerStats;
   readonly populationOverlay: PopulationOverlayStats;
   readonly serviceOverlay: ServiceOverlayStats;
+  readonly transport: TransportLayerStats;
 }
 
 export interface CityMapViewOptions {
@@ -107,8 +114,17 @@ export interface CityMapView {
   setBuildPreview(preview: RoadLayerPreviewInput | null): void;
   setPopulationViewMode(mode: PopulationViewMode): void;
   setPopulationOverlayFrozenTime(timeMs: number | null): void;
+  /** 切换数据视图；`traffic` 画三色负荷，`metro` 露出地下。 */
   setDataView(mode: DataViewMode, serviceSubMode?: ServiceViewSubMode): void;
+  /** 交通视图的分项（F1）；货运分项在外来车流为空时不画线。 */
+  setTrafficSubMode(subMode: TrafficSubMode): void;
+  /** 选中对象的车流线（E5）；传 null 清掉。 */
+  setFlowLines(lines: readonly TrafficFlowLine[] | null): void;
+  /** 选中的公交线（E9），画出它的走向；传 null 取消。 */
+  setSelectedTransitLine(lineId: number | null): void;
   setServiceOverlayFrozenTime(timeMs: number | null): void;
+  /** 箭头、拥堵闪烁、地下显现和路上的车定在某一时刻，截图时用；传 null 恢复走动。 */
+  setTransportFrozenTime(timeMs: number | null): void;
   setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void;
   setSelectedFacility(highlight: SelectedFacilityHighlight | null): void;
   setHighlightedEmptyZoneTiles(tiles: readonly number[] | null): void;
@@ -135,19 +151,6 @@ export interface CityMapView {
   destroy(): void;
 }
 
-function collectDangerBuildingIdsFromPreview(preview: RoadLayerPreviewInput | null): number[] {
-  if (!preview) return [];
-  const ids = new Set<number>();
-  if (preview.roadPreview) {
-    for (const id of preview.roadPreview.expropriatedBuildingIds) ids.add(id);
-  }
-  if (preview.demolishPreview) {
-    for (const id of preview.demolishPreview.buildingIds) ids.add(id);
-    for (const id of preview.demolishPreview.disconnectedBuildingIds) ids.add(id);
-  }
-  return Array.from(ids);
-}
-
 class CityMapViewController implements CityMapView {
   readonly view = new Container();
   readonly camera: MapCamera;
@@ -158,9 +161,11 @@ class CityMapViewController implements CityMapView {
   private readonly buildingLayer: BuildingLayer;
   private readonly populationOverlay: PopulationOverlay;
   private readonly serviceOverlay: ServiceOverlay;
+  private readonly transport: TransportLayers;
   private readonly neighborMap: NeighborGrayMap;
   private readonly hitLayer = new Container();
   private readonly worldContainer = new Container();
+  private readonly groundContainer = new Container();
   private readonly pointerCancelListeners = new Set<(pointerId: number | null) => void>();
   private readonly bakedBuildingColorTable = new Int32Array(MAP_SIZE * MAP_SIZE);
   private readonly detachGestures: () => void;
@@ -181,6 +186,10 @@ class CityMapViewController implements CityMapView {
     this.buildingLayer = new BuildingLayer(options.terrain);
     this.populationOverlay = new PopulationOverlay(options.terrain);
     this.serviceOverlay = new ServiceOverlay(options.terrain);
+    this.transport = new TransportLayers(options.terrain, {
+      ground: this.groundContainer,
+      roads: this.roadLayer.view,
+    });
     this.neighborMap = new NeighborGrayMap({
       ...(options.onTapNeighbor ? { onTapNeighbor: options.onTapNeighbor } : {}),
       ...(options.isOverlayOpen ? { isOverlayOpen: options.isOverlayOpen } : {}),
@@ -198,23 +207,43 @@ class CityMapViewController implements CityMapView {
     this.hitLayer.eventMode = 'static';
     this.hitLayer.hitArea = new Rectangle(0, 0, options.viewport.width, options.viewport.height);
 
-    this.worldContainer.label = 'city-map-world';
-    this.worldContainer.eventMode = 'none';
-    // 2.5D 图层顺序：邻居灰底 → 地形与分区底色 → 道路/桥 → 楼宇与设施 → F4 人口视图 → F2/F3/F5/F6 与设施预览/高亮层
-    this.worldContainer.addChild(
-      this.neighborMap.worldLayer,
-      this.chunkMap.view,
-      this.roadLayer.view,
-      this.buildingLayer.view,
-      this.populationOverlay.view,
-      this.serviceOverlay.view,
-    );
+    this.assembleWorld();
 
     this.neighborMap.badgeLayer.label = 'city-map-neighbor-badges';
-    this.view.addChild(this.hitLayer, this.worldContainer, this.neighborMap.badgeLayer);
+    this.view.addChild(
+      this.hitLayer,
+      this.transport.backdrop,
+      this.worldContainer,
+      this.neighborMap.badgeLayer,
+    );
 
     this.detachGestures = this.bindGestures(options);
     this.syncFrame();
+  }
+
+  /**
+   * 从下往上：地面（邻居灰底 → 地形与分区底色 → 道路/铁轨/桥 → 路上的车 → 楼宇与设施），
+   * 再是地下线路、交通视图、公交线和虚影，最上面是人口视图、服务类视图与设施预览。
+   */
+  private assembleWorld(): void {
+    this.worldContainer.label = 'city-map-world';
+    this.worldContainer.eventMode = 'none';
+    this.groundContainer.label = 'city-map-ground';
+    this.groundContainer.addChild(
+      this.neighborMap.worldLayer,
+      this.chunkMap.view,
+      this.roadLayer.view,
+      this.transport.vehicles.view,
+      this.buildingLayer.view,
+    );
+    this.worldContainer.addChild(
+      this.groundContainer,
+      this.transport.transit.undergroundView,
+      this.transport.traffic.view,
+      this.transport.transit.surfaceView,
+      this.populationOverlay.view,
+      this.serviceOverlay.view,
+    );
   }
 
   private emitGesturePointerCancel(pointerId: number | null): void {
@@ -275,6 +304,7 @@ class CityMapViewController implements CityMapView {
     this.buildingLayer.update(visibleChunks, state.renderMode);
     this.populationOverlay.update(visibleChunks);
     this.serviceOverlay.update(visibleChunks);
+    this.transport.updateView(this.camera);
     this.neighborMap.updateScreenLayout(this.camera);
 
     const nearBorder = isViewportNearBorder(bounds);
@@ -301,6 +331,7 @@ class CityMapViewController implements CityMapView {
     this.buildingLayer.tick(deltaMs);
     this.populationOverlay.tick(deltaMs);
     this.serviceOverlay.tick(deltaMs);
+    this.transport.tick(deltaMs);
     if (moved || this.frameDirty) {
       this.frameDirty = false;
       this.syncFrame();
@@ -331,6 +362,7 @@ class CityMapViewController implements CityMapView {
     this.buildingLayer.refreshOverlay(snapshot);
     this.populationOverlay.setSnapshot(snapshot);
     this.serviceOverlay.setSnapshot(snapshot);
+    this.transport.setSnapshot(snapshot);
   }
 
   setSimSnapshot(
@@ -355,7 +387,7 @@ class CityMapViewController implements CityMapView {
             clearedForestBits: snapshot.clearedForestBits,
             zoneGrid: snapshot.zoneGrid,
             densityGrid: snapshot.densityGrid,
-            getBakedRoadColor: buildBakedRoadColorLookup(snapshot),
+            getBakedRoadColor: withBakedRailColors(snapshot, buildBakedRoadColorLookup(snapshot)),
             getBakedBuildingColor: buildBakedBuildingColorLookup(
               snapshot,
               this.bakedBuildingColorTable,
@@ -367,6 +399,7 @@ class CityMapViewController implements CityMapView {
     this.buildingLayer.setSnapshot(snapshot, dirtyChunks);
     this.populationOverlay.setSnapshot(snapshot);
     this.serviceOverlay.setSnapshot(snapshot);
+    this.transport.setSnapshot(snapshot);
     if (dirtyChunks) {
       for (const chunk of dirtyChunks) {
         this.chunkMap.markChunkDirty(chunk.cx, chunk.cy);
@@ -394,7 +427,7 @@ class CityMapViewController implements CityMapView {
         ? {
             zonePreview: preview.zonePreview ?? null,
             zoneDemolishPreview: preview.zoneDemolishPreview ?? null,
-            extraDangerBuildingIds: collectDangerBuildingIdsFromPreview(preview),
+            extraDangerBuildingIds: [...collectDangerBuildingIds(preview)],
           }
         : null,
     );
@@ -408,6 +441,8 @@ class CityMapViewController implements CityMapView {
           }
         : null,
     );
+    this.transport.setPreview(preview);
+    this.transport.updateView(this.camera);
   }
 
   setPopulationViewMode(mode: PopulationViewMode): void {
@@ -423,15 +458,37 @@ class CityMapViewController implements CityMapView {
   setDataView(mode: DataViewMode, serviceSubMode?: ServiceViewSubMode): void {
     if (this.destroyed) return;
     this.serviceOverlay.setDataView(mode, serviceSubMode);
+    this.transport.setDataView(mode);
+    this.transport.updateView(this.camera);
     if (mode !== 'population' && this.populationOverlay.getMode() !== 'off') {
       this.populationOverlay.setMode('off');
     }
+  }
+
+  setTrafficSubMode(subMode: TrafficSubMode): void {
+    if (this.destroyed) return;
+    this.transport.setTrafficSubMode(subMode);
+  }
+
+  setFlowLines(lines: readonly TrafficFlowLine[] | null): void {
+    if (this.destroyed) return;
+    this.transport.setFlowLines(lines);
+  }
+
+  setSelectedTransitLine(lineId: number | null): void {
+    if (this.destroyed) return;
+    this.transport.transit.setSelectedLine(lineId);
   }
 
   setServiceOverlayFrozenTime(timeMs: number | null): void {
     if (this.destroyed) return;
     this.serviceOverlay.setFrozenTimeMs(timeMs);
     this.buildingLayer.setFrozenTimeMs(timeMs);
+  }
+
+  setTransportFrozenTime(timeMs: number | null): void {
+    if (this.destroyed) return;
+    this.transport.setFrozenTime(timeMs);
   }
 
   setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void {
@@ -550,6 +607,7 @@ class CityMapViewController implements CityMapView {
       buildingLayer: this.buildingLayer.getStats(),
       populationOverlay: this.populationOverlay.getStats(),
       serviceOverlay: this.serviceOverlay.getStats(),
+      transport: this.transport.getStats(),
     };
   }
 
@@ -564,6 +622,7 @@ class CityMapViewController implements CityMapView {
     this.buildingLayer.destroy();
     this.populationOverlay.destroy();
     this.serviceOverlay.destroy();
+    this.transport.destroy();
     this.neighborMap.destroy();
     this.view.destroy({ children: true });
   }
@@ -571,7 +630,7 @@ class CityMapViewController implements CityMapView {
 
 /**
  * 主城 2.5D 交互地图容器：组装无旋转镜头、16×16 分块与 2048×2048 预画图集、
- * 道路/工地/交互虚影层、2.5D 楼宇层、F4 人口岗位覆盖层、邻居灰色画面及统一手势控制器。
+ * 道路/铁轨/工地/交互虚影层、2.5D 楼宇层、线路与交通视图、F4 人口岗位覆盖层、邻居灰色画面及统一手势控制器。
  */
 export function createCityMapView(options: CityMapViewOptions): CityMapView {
   return new CityMapViewController(options);
