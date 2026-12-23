@@ -1,8 +1,8 @@
 /**
  * 交通分配的持久状态：上一次发布的结果，以及当天做到一半的进度。
  *
- * 路段负荷用“路段编号 + 两端的格”作键，和路网图的边下标无关：路网重建后，没变的路段仍能对上自己的负荷。
- * 负荷行和门口车次行一律只读，更新时整组替换，所以导出存档时可以直接共用，不用逐行复制。
+ * 负荷按路网图的边（两个路口或端点之间的一段）存，键是这一段起头的两格和收尾的两格，
+ * 和路段编号无关：路段合并、拆开或换编号以后，没变的部分仍能对上自己的负荷。
  */
 
 /** 地图每边分成几个交通大区。 */
@@ -14,77 +14,103 @@ export const TRAFFIC_ZONE_COUNT = TRAFFIC_ZONES_PER_SIDE * TRAFFIC_ZONES_PER_SID
 /** 大区到大区的表的长度，下标是 `起点大区 × TRAFFIC_ZONE_COUNT + 终点大区`。 */
 export const TRAFFIC_ZONE_PAIR_COUNT = TRAFFIC_ZONE_COUNT * TRAFFIC_ZONE_COUNT;
 
-/** 大区时间表里表示“走不通”的值。 */
+/** 时间和格数里表示“走不通”或“还不知道”的值。 */
 export const UNREACHABLE_ZONE_TIME = 0xffff_ffff;
 
-/** 一条路段（两个路网节点之间）两个方向的负荷（PCU/游戏日）。 */
-export interface SegmentLoad {
-  readonly segmentId: number;
-  /** 两端格索引，`tileA ≤ tileB`。 */
-  readonly tileA: number;
-  readonly tileB: number;
-  /** 从 `tileA` 开往 `tileB` 的负荷。 */
-  readonly forward: number;
-  /** 从 `tileB` 开往 `tileA` 的负荷。 */
-  readonly backward: number;
+/**
+ * 一组路段的键，各列等长，按（层、起头、收尾）升序，不重复。
+ *
+ * `head` 和 `tail` 各由两格合成：`端点格 × 65536 + 往里一格`，较小的一头是 `head`。
+ * 高架可以和地面道路上下重叠，所以还要带上层。
+ */
+export interface LinkKeys {
+  readonly layer: Uint8Array;
+  readonly head: Uint32Array;
+  readonly tail: Uint32Array;
 }
 
-/** 一个路口的负荷（PCU/游戏日）。 */
-export interface IntersectionLoad {
-  readonly tileIndex: number;
-  readonly load: number;
+/** 一组路段两个方向的负荷（PCU/游戏日），和键一一对应。 */
+export interface LinkLoads {
+  readonly keys: LinkKeys;
+  /** 从 `head` 开往 `tail` 的负荷。 */
+  readonly forward: Uint32Array;
+  /** 从 `tail` 开往 `head` 的负荷。 */
+  readonly backward: Uint32Array;
 }
 
-/** 一组负荷：路段按（编号、两端格）升序，路口按格索引升序，都不重复。 */
-export interface TrafficLoads {
-  readonly segments: readonly SegmentLoad[];
-  readonly intersections: readonly IntersectionLoad[];
+/** 有负荷的路口，按格索引升序。 */
+export interface IntersectionLoads {
+  readonly tiles: Uint16Array;
+  readonly loads: Uint32Array;
 }
 
-/** 一栋楼或设施的门口当天的跨区车次。 */
+/** 当天有跨区出行的门口，各列等长，按（对象编号、门口格）升序。 */
 export interface DoorTrips {
   /** 楼或设施的对象编号；外来车流没有对象，记 0。 */
-  readonly objectId: number;
-  readonly doorTile: number;
-  readonly outbound: number;
-  readonly inbound: number;
+  readonly objectId: Uint32Array;
+  readonly doorTile: Uint16Array;
+  /** 从门口开出去的车次。 */
+  readonly outbound: Uint32Array;
+  /** 开到门口的车次。 */
+  readonly inbound: Uint32Array;
+  /** 门口到大区代表节点的通行时间（0.01 游戏分），最后一轮填写。 */
+  readonly accessTime: Uint32Array;
+  /** 门口到大区代表节点的格数，最后一轮填写。 */
+  readonly accessTiles: Uint32Array;
 }
 
-/** 上一次发布的结果，画面、通勤时间和尾气都读这一份。 */
+/** 一栋住宅到一个公司，从门口到门口找出来的路。 */
+export interface DirectCommute {
+  readonly residentialId: number;
+  readonly employerId: number;
+  /** 通行时间（0.01 游戏分）。 */
+  readonly time: number;
+  readonly tiles: number;
+}
+
+/** 上一次发布的结果，画面、坐车时间和尾气都读这一份；整组替换，不就地修改。 */
 export interface TrafficPublication {
-  readonly loads: TrafficLoads;
+  readonly loads: LinkLoads;
+  readonly intersections: IntersectionLoads;
   /** 大区代表节点之间的通行时间（0.01 游戏分），走不通为 `UNREACHABLE_ZONE_TIME`。 */
   readonly zoneTimes: Uint32Array;
+  /** 放上路网的车次。 */
+  readonly routedTrips: number;
   /** 没有路可走的车次。 */
   readonly unroutedTrips: number;
 }
 
 /** 当天做到一半的分配进度。 */
 export interface TrafficDayProgress {
+  /** 从建城起算的第几个游戏日。 */
+  readonly dayIndex: number;
   /** 当天的跨区出行表（车次折算成 PCU）。 */
   zoneTrips: Uint32Array;
-  /** 门口车次，按（对象编号、门口格）升序。 */
-  doorTrips: readonly DoorTrips[];
+  doors: DoorTrips;
   /** 当天已放上路网的负荷。 */
-  placed: TrafficLoads;
+  placed: LinkLoads;
   /**
    * 当前通行时间所依据的负荷。
    *
    * 通行时间每轮做完才更新一次，而区内出行和本轮已做完的大区一直在往 `placed` 里加，
    * 单凭 `placed` 还原不出当前的通行时间；存下依据，轮次中间读档后才能得到和不中断相同的结果。
    */
-  costBasis: TrafficLoads;
+  costBasis: LinkLoads;
   /** 最后一轮逐个大区填出来的时间表，发布时成为 `TrafficPublication.zoneTimes`。 */
-  zoneTimes: Uint32Array;
+  readonly zoneTimes: Uint32Array;
+  /** 和 `zoneTimes` 同一条路的格数，用来算油费。 */
+  readonly zoneTiles: Uint32Array;
+  /** 当天已找过路的区内通勤，按处理的先后排列。 */
+  readonly directCommutes: DirectCommute[];
   /** 已做完的跨区分配轮数。 */
   completedRounds: number;
-  /** 当前这一轮已做完的大区数，做满一轮就归零。 */
+  /** 当前这一轮已做完的大区数。 */
   completedZones: number;
-  /** 区内出行正在做的游戏小时；24 表示当天全部做完。 */
+  /** 正在做的游戏小时；24 表示当天全部做完。 */
   localHour: number;
-  /** 这个小时里最后做完的住宅编号，0 表示还没开始。 */
+  /** 这个小时里最后做完区内出行的住宅编号，0 表示还没开始。 */
   localResidentialId: number;
-  /** 当天没有路可走的车次。 */
+  routedTrips: number;
   unroutedTrips: number;
 }
 
@@ -95,23 +121,33 @@ export interface TrafficState {
   day: TrafficDayProgress | null;
 }
 
-/** 没有任何负荷的负荷组。 */
-export const EMPTY_TRAFFIC_LOADS: TrafficLoads = { segments: [], intersections: [] };
-
-/** 路段负荷的键顺序：路段编号、起端格、末端格。 */
-export function compareSegmentLoads(
-  a: Pick<SegmentLoad, 'segmentId' | 'tileA' | 'tileB'>,
-  b: Pick<SegmentLoad, 'segmentId' | 'tileA' | 'tileB'>,
-): number {
-  return a.segmentId - b.segmentId || a.tileA - b.tileA || a.tileB - b.tileB;
+/** 按键的顺序比较两行。 */
+export function compareLinkKeys(a: LinkKeys, i: number, b: LinkKeys, j: number): number {
+  return (
+    (a.layer[i] ?? 0) - (b.layer[j] ?? 0) ||
+    (a.head[i] ?? 0) - (b.head[j] ?? 0) ||
+    (a.tail[i] ?? 0) - (b.tail[j] ?? 0)
+  );
 }
 
-/** 门口车次的键顺序：对象编号、门口格。 */
-export function compareDoorTrips(
-  a: Pick<DoorTrips, 'objectId' | 'doorTile'>,
-  b: Pick<DoorTrips, 'objectId' | 'doorTile'>,
-): number {
-  return a.objectId - b.objectId || a.doorTile - b.doorTile;
+/** 给一组路段构造全为零的负荷。 */
+export function createZeroLoads(keys: LinkKeys): LinkLoads {
+  const { length } = keys.head;
+  return { keys, forward: new Uint32Array(length), backward: new Uint32Array(length) };
+}
+
+/** 复制负荷；键只读，直接共用。 */
+export function cloneLoads(loads: LinkLoads): LinkLoads {
+  return { keys: loads.keys, forward: loads.forward.slice(), backward: loads.backward.slice() };
+}
+
+/** 没有任何路段的负荷。 */
+export function createEmptyLoads(): LinkLoads {
+  return createZeroLoads({
+    layer: new Uint8Array(0),
+    head: new Uint32Array(0),
+    tail: new Uint32Array(0),
+  });
 }
 
 /** 构造全部走不通的大区时间表。 */
@@ -123,24 +159,36 @@ export function createUnreachableZoneTimes(): Uint32Array {
 export function createEmptyTrafficState(): TrafficState {
   return {
     published: {
-      loads: EMPTY_TRAFFIC_LOADS,
+      loads: createEmptyLoads(),
+      intersections: { tiles: new Uint16Array(0), loads: new Uint32Array(0) },
       zoneTimes: createUnreachableZoneTimes(),
+      routedTrips: 0,
       unroutedTrips: 0,
     },
     day: null,
   };
 }
 
-/** 复制交通状态：可变的进度和数表各复制一份，只读的行共用。 */
-export function cloneTrafficState(src: TrafficState): TrafficState {
+function cloneDay(day: TrafficDayProgress): TrafficDayProgress {
+  const { doors } = day;
   return {
-    published: { ...src.published, zoneTimes: src.published.zoneTimes.slice() },
-    day: src.day
-      ? {
-          ...src.day,
-          zoneTrips: src.day.zoneTrips.slice(),
-          zoneTimes: src.day.zoneTimes.slice(),
-        }
-      : null,
+    ...day,
+    zoneTrips: day.zoneTrips.slice(),
+    doors: {
+      ...doors,
+      outbound: doors.outbound.slice(),
+      inbound: doors.inbound.slice(),
+      accessTime: doors.accessTime.slice(),
+      accessTiles: doors.accessTiles.slice(),
+    },
+    placed: cloneLoads(day.placed),
+    zoneTimes: day.zoneTimes.slice(),
+    zoneTiles: day.zoneTiles.slice(),
+    directCommutes: day.directCommutes.slice(),
   };
+}
+
+/** 复制交通状态：分配途中会改的数表各复制一份，发布的结果和通行时间的依据只读，直接共用。 */
+export function cloneTrafficState(src: TrafficState): TrafficState {
+  return { published: src.published, day: src.day && cloneDay(src.day) };
 }

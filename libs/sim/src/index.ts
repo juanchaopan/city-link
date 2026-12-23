@@ -222,14 +222,36 @@ export {
   UNREACHABLE_ZONE_TIME,
 } from './traffic-state';
 export type {
+  DirectCommute,
   DoorTrips,
-  IntersectionLoad,
-  SegmentLoad,
+  IntersectionLoads,
+  LinkKeys,
+  LinkLoads,
   TrafficDayProgress,
-  TrafficLoads,
   TrafficPublication,
   TrafficState,
 } from './traffic-state';
+export { TrafficAssigner } from './traffic-assigner';
+export { ensureTrafficExhaustFresh } from './traffic-exhaust';
+export type { ExternalTrip } from './traffic-inputs';
+export {
+  getFlowTier,
+  getTrafficLoadView,
+  getTransitUsageView,
+  listHomeCommutes,
+} from './traffic-views';
+export type {
+  FlowTier,
+  HomeCommuteView,
+  TrafficIntersectionView,
+  TrafficLinkView,
+  TrafficLoadView,
+  TransitLineUsage,
+  TransitStopUsage,
+  TransitUsageView,
+} from './traffic-views';
+export { MAX_FLOW_LINES, TrafficFlowQuery } from './traffic-flow-query';
+export type { TrafficFlowLine, TrafficFlowTarget } from './traffic-flow-query';
 export {
   classifyParkVariant,
   classifyWasteSiteVariant,
@@ -632,6 +654,7 @@ export type {
   RoadGraphRebuiltEvent,
   SimSchedulerEvent,
   SimSchedulerOptions,
+  SimSlicedTask,
   SimStepHandler,
   SimTaskContext,
   SimTickResult,

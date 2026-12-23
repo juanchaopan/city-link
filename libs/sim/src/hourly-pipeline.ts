@@ -3,6 +3,7 @@
  *
  * 将每个游戏小时的完整模拟拆为细粒度原子微步注册到 `SimScheduler`（含水电燃气/公共服务覆盖与等待期/
  * 地形环境/动态环境/商场脏缓存、本城市场、小时维护费与找工作 4 档多源最短路拆分），在 4 ms 帧预算内跨帧平滑执行；
+ * 交通分配作为分片任务排在每个小时的微步之后；
  * 同时提供 `runFullHourlyTick` 供单元测试与无界面机器人模拟直接单次运行。
  */
 
@@ -62,6 +63,9 @@ import type { CityMaintenanceBreakdown, ServiceCoverageSummary } from './service
 import { applyVacatingProgress } from './sim-helpers';
 import type { CitySimState } from './sim-state';
 import type { SimTerrainView } from './terrain-view';
+import { TrafficAssigner } from './traffic-assigner';
+import { ensureTrafficExhaustFresh } from './traffic-exhaust';
+import type { ExternalTrip } from './traffic-inputs';
 
 /** 整点微步管道依赖注入项。 */
 export interface HourlySimPipelineDeps {
@@ -70,6 +74,8 @@ export interface HourlySimPipelineDeps {
   readonly climate?: Climate;
   readonly citySeed?: number;
   readonly getExternalMarketInput?: (state: CitySimState) => LocalMarketExternalInput | undefined;
+  /** 当天外来的车：外地客人、出货和过境货运；不提供时没有外来车。 */
+  readonly getExternalTrips?: (state: CitySimState) => readonly ExternalTrip[];
   /** 是否在整点市场步后直接将本小时四类税收计入 `state.money` 与 `state.localNetSinceAck`（默认 true）。 */
   readonly creditHourlyTax?: boolean;
   /** 是否在整点维护步直接从 `state.money` 与 `state.localNetSinceAck` 扣减本小时维护费（默认 false，由接入维护费上报的调用方显式开启）。 */
@@ -150,6 +156,16 @@ function applyHourlyMaintenanceDebit(
   if (deps.debitHourlyMaintenance !== true || totalHourlyMaintenance <= 0) return;
   state.money -= totalHourlyMaintenance;
   state.localNetSinceAck -= totalHourlyMaintenance;
+}
+
+/** 更新环境分；拥堵尾气是其中一种来源，先对到最近一次发布的车流。 */
+function refreshDynamicEnvironment(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  config: BalanceConfig,
+): void {
+  ensureTrafficExhaustFresh(state, config);
+  ensureEnvDynamicFresh(state, terrain, config);
 }
 
 function runGrowthStep(
@@ -308,7 +324,7 @@ export function createHourlySimPipeline(
       ensureEnvTerrainFresh(ctx.state, deps.terrain, cfgOf(ctx));
     }),
     step('hourly_env_dynamic', (ctx) => {
-      ensureEnvDynamicFresh(ctx.state, deps.terrain, cfgOf(ctx));
+      refreshDynamicEnvironment(ctx.state, deps.terrain, cfgOf(ctx));
     }),
     step('hourly_nearby_mall', (ctx) => {
       ensureNearbyMallFresh(ctx.state, cfgOf(ctx));
@@ -339,7 +355,7 @@ export function createHourlySimPipeline(
   ];
 }
 
-/** 将整点微步按顺序注册到 `SimScheduler`。 */
+/** 将整点微步按顺序注册到 `SimScheduler`，再把交通分配注册成跟在后面的分片任务；返回整点微步。 */
 export function registerHourlySimPipeline(
   scheduler: SimScheduler,
   deps: HourlySimPipelineDeps,
@@ -348,6 +364,11 @@ export function registerHourlySimPipeline(
   for (const step of steps) {
     scheduler.registerHourlyStep(step.name, step.run);
   }
+  let assigner: TrafficAssigner | null = null;
+  scheduler.registerHourlyTask('hourly_traffic', ({ state, gameHour, config }, hasTime) => {
+    assigner ??= new TrafficAssigner(deps.config ?? config, deps.getExternalTrips);
+    return assigner.run(state, gameHour, hasTime);
+  });
   return steps;
 }
 
@@ -371,13 +392,13 @@ function runHourlyPreMarketStages(
     resolveCityLevel(state, deps),
   );
   ensureEnvTerrainFresh(state, deps.terrain, cfg);
-  ensureEnvDynamicFresh(state, deps.terrain, cfg);
+  refreshDynamicEnvironment(state, deps.terrain, cfg);
   const nearbyMall = ensureNearbyMallFresh(state, cfg);
   return { utilities, serviceCoverage, nearbyMall };
 }
 
 /**
- * 同步一次性执行完整整点模拟（便于单测与机器人模拟直接观测每步输出）。
+ * 同步一次性执行完整整点模拟，包括这个小时的交通分配（便于单测与机器人模拟直接观测每步输出）。
  */
 export function runFullHourlyTick(
   state: CitySimState,
@@ -426,6 +447,7 @@ export function runFullHourlyTick(
     citySeed,
     config: cfg,
   });
+  new TrafficAssigner(cfg, deps.getExternalTrips).run(state, resolvedHour, () => true);
 
   return {
     gameHour: resolvedHour,

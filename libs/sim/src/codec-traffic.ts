@@ -2,32 +2,32 @@
  * 交通状态段（CTSV 段 14）的二进制编解码。
  *
  * 编码和解码共用同一套范围检查；各行必须按键严格升序，重复或乱序都当作损坏拒绝。
+ * 没有负荷的路段不写，读出来就是零。
  */
 
 import { assertBoundedCount, ByteReader, ByteWriter } from './binary-io';
-import {
-  compareDoorTrips,
-  compareSegmentLoads,
-  TRAFFIC_ZONE_COUNT,
-  TRAFFIC_ZONE_PAIR_COUNT,
-} from './traffic-state';
+import { compareLinkKeys, TRAFFIC_ZONE_COUNT, TRAFFIC_ZONE_PAIR_COUNT } from './traffic-state';
 import type {
+  DirectCommute,
   DoorTrips,
-  IntersectionLoad,
-  SegmentLoad,
+  IntersectionLoads,
+  LinkKeys,
+  LinkLoads,
   TrafficDayProgress,
-  TrafficLoads,
+  TrafficPublication,
   TrafficState,
 } from './traffic-state';
 
-const MAP_TILE_COUNT = 256 * 256;
 const MAX_U32 = 0xffff_ffff;
-const MAX_SEGMENT_LOADS = 65_536;
+const MAX_LINK_LOADS = 65_536;
 const MAX_INTERSECTION_LOADS = 16_384;
 /** 建筑和设施的数量上限之和，再给外来车流的门口留出余量。 */
 const MAX_DOOR_TRIPS = 98_304;
+const MAX_DIRECT_COMMUTES = 524_288;
 const MAX_ASSIGNMENT_ROUNDS = 100;
 const HOURS_PER_DAY = 24;
+
+type NumberColumn = Uint8Array | Uint16Array | Uint32Array;
 
 function assertInt(value: number, max: number, label: string): number {
   if (!Number.isSafeInteger(value) || value < 0 || value > max) {
@@ -36,195 +36,248 @@ function assertInt(value: number, max: number, label: string): number {
   return value;
 }
 
-function assertAscending<T>(
-  rows: readonly T[],
-  compare: (a: T, b: T) => number,
+function writeCounter(writer: ByteWriter, value: number, label: string): void {
+  writer.writeU32(assertInt(value, MAX_U32, label));
+}
+
+function assertAscending(
+  count: number,
+  compare: (previous: number, current: number) => number,
   label: string,
 ): void {
-  for (let i = 1; i < rows.length; i++) {
-    const prev = rows[i - 1];
-    const row = rows[i];
-    if (prev !== undefined && row !== undefined && compare(prev, row) >= 0) {
+  for (let i = 1; i < count; i++) {
+    if (compare(i - 1, i) >= 0) {
       throw new Error(`${label} rows are not in strictly ascending order at ${String(i)}`);
     }
   }
 }
 
-function assertSegmentLoads(rows: readonly SegmentLoad[]): void {
-  for (const row of rows) {
-    if (row.tileA > row.tileB) {
-      throw new Error(`segmentLoad ends out of order: ${String(row.tileA)}, ${String(row.tileB)}`);
+function assertLinkKeys(keys: LinkKeys): void {
+  keys.head.forEach((head, i) => {
+    if (head > (keys.tail[i] ?? 0)) {
+      throw new Error(`linkLoad ends out of order at ${String(i)}`);
     }
-  }
-  assertAscending(rows, compareSegmentLoads, 'segmentLoads');
+  });
+  assertAscending(keys.head.length, (a, b) => compareLinkKeys(keys, a, keys, b), 'linkLoads');
 }
 
-function compareIntersectionLoads(a: IntersectionLoad, b: IntersectionLoad): number {
-  return a.tileIndex - b.tileIndex;
-}
-
-function writeU32Checked(writer: ByteWriter, value: number, label: string): void {
-  writer.writeU32(assertInt(value, MAX_U32, label));
-}
-
-function writeTile(writer: ByteWriter, tile: number, label: string): void {
-  writer.writeU16(assertInt(tile, MAP_TILE_COUNT - 1, label));
-}
-
-function writeLoads(writer: ByteWriter, loads: TrafficLoads): void {
-  assertBoundedCount(loads.segments.length, MAX_SEGMENT_LOADS, 'segmentLoads');
-  assertSegmentLoads(loads.segments);
-  writer.writeU32(loads.segments.length);
-  for (const row of loads.segments) {
-    writeU32Checked(writer, row.segmentId, 'segmentLoad.segmentId');
-    writeTile(writer, row.tileA, 'segmentLoad.tileA');
-    writeTile(writer, row.tileB, 'segmentLoad.tileB');
-    writeU32Checked(writer, row.forward, 'segmentLoad.forward');
-    writeU32Checked(writer, row.backward, 'segmentLoad.backward');
-  }
-  assertBoundedCount(loads.intersections.length, MAX_INTERSECTION_LOADS, 'intersectionLoads');
-  assertAscending(loads.intersections, compareIntersectionLoads, 'intersectionLoads');
-  writer.writeU32(loads.intersections.length);
-  for (const row of loads.intersections) {
-    writeTile(writer, row.tileIndex, 'intersectionLoad.tileIndex');
-    writeU32Checked(writer, row.load, 'intersectionLoad.load');
+function writeColumn(writer: ByteWriter, column: NumberColumn): void {
+  for (const value of column) {
+    if (column instanceof Uint8Array) writer.writeU8(value);
+    else if (column instanceof Uint16Array) writer.writeU16(value);
+    else writer.writeU32(value);
   }
 }
 
-function readLoads(reader: ByteReader): TrafficLoads {
-  const segmentCount = assertBoundedCount(reader.readU32(), MAX_SEGMENT_LOADS, 'segmentLoads');
-  const segments: SegmentLoad[] = [];
-  for (let i = 0; i < segmentCount; i++) {
-    segments.push({
-      segmentId: reader.readU32(),
-      tileA: reader.readU16(),
-      tileB: reader.readU16(),
-      forward: reader.readU32(),
-      backward: reader.readU32(),
-    });
+/** 逐列写出等长的数列。 */
+function writeColumns(writer: ByteWriter, columns: readonly NumberColumn[], label: string): void {
+  const count = columns[0]?.length ?? 0;
+  for (const column of columns) {
+    if (column.length !== count) {
+      throw new Error(`${label} length mismatch: ${String(column.length)} vs ${String(count)}`);
+    }
+    writeColumn(writer, column);
   }
-  assertSegmentLoads(segments);
-  const intersectionCount = assertBoundedCount(
-    reader.readU32(),
-    MAX_INTERSECTION_LOADS,
-    'intersectionLoads',
+}
+
+function readU16Column(reader: ByteReader, count: number): Uint16Array {
+  return Uint16Array.from({ length: count }, () => reader.readU16());
+}
+
+function readU32Column(reader: ByteReader, count: number): Uint32Array {
+  return Uint32Array.from({ length: count }, () => reader.readU32());
+}
+
+function writeLoads(writer: ByteWriter, { keys, forward, backward }: LinkLoads): void {
+  assertLinkKeys(keys);
+  const isLoaded = (_: number, i: number): boolean =>
+    (forward[i] ?? 0) > 0 || (backward[i] ?? 0) > 0;
+  const columns = [
+    keys.layer.filter(isLoaded),
+    keys.head.filter(isLoaded),
+    keys.tail.filter(isLoaded),
+    forward.filter(isLoaded),
+    backward.filter(isLoaded),
+  ];
+  writer.writeU32(assertBoundedCount(columns[0]?.length ?? 0, MAX_LINK_LOADS, 'linkLoads'));
+  writeColumns(writer, columns, 'linkLoads');
+}
+
+function readLoads(reader: ByteReader): LinkLoads {
+  const count = assertBoundedCount(reader.readU32(), MAX_LINK_LOADS, 'linkLoads');
+  const keys = {
+    layer: Uint8Array.from({ length: count }, () => reader.readU8()),
+    head: readU32Column(reader, count),
+    tail: readU32Column(reader, count),
+  };
+  assertLinkKeys(keys);
+  return { keys, forward: readU32Column(reader, count), backward: readU32Column(reader, count) };
+}
+
+function assertIntersectionOrder({ tiles }: IntersectionLoads): void {
+  assertAscending(tiles.length, (a, b) => (tiles[a] ?? 0) - (tiles[b] ?? 0), 'intersectionLoads');
+}
+
+function writeIntersections(writer: ByteWriter, rows: IntersectionLoads): void {
+  assertIntersectionOrder(rows);
+  writer.writeU32(
+    assertBoundedCount(rows.tiles.length, MAX_INTERSECTION_LOADS, 'intersectionLoads'),
   );
-  const intersections: IntersectionLoad[] = [];
-  for (let i = 0; i < intersectionCount; i++) {
-    intersections.push({ tileIndex: reader.readU16(), load: reader.readU32() });
-  }
-  assertAscending(intersections, compareIntersectionLoads, 'intersectionLoads');
-  return { segments, intersections };
+  writeColumns(writer, [rows.tiles, rows.loads], 'intersectionLoads');
+}
+
+function readIntersections(reader: ByteReader): IntersectionLoads {
+  const count = assertBoundedCount(reader.readU32(), MAX_INTERSECTION_LOADS, 'intersectionLoads');
+  const rows = { tiles: readU16Column(reader, count), loads: readU32Column(reader, count) };
+  assertIntersectionOrder(rows);
+  return rows;
 }
 
 function writeZonePairs(writer: ByteWriter, table: Uint32Array, label: string): void {
   if (table.length !== TRAFFIC_ZONE_PAIR_COUNT) {
     throw new Error(`${label} length mismatch: ${String(table.length)}`);
   }
-  for (const value of table) {
-    writer.writeU32(value);
-  }
+  writeColumn(writer, table);
 }
 
 function readZonePairs(reader: ByteReader): Uint32Array {
-  const table = new Uint32Array(TRAFFIC_ZONE_PAIR_COUNT);
-  for (let i = 0; i < TRAFFIC_ZONE_PAIR_COUNT; i++) {
-    table[i] = reader.readU32();
-  }
-  return table;
+  return readU32Column(reader, TRAFFIC_ZONE_PAIR_COUNT);
 }
 
-function writeDoorTrips(writer: ByteWriter, rows: readonly DoorTrips[]): void {
-  assertBoundedCount(rows.length, MAX_DOOR_TRIPS, 'doorTrips');
-  assertAscending(rows, compareDoorTrips, 'doorTrips');
-  writer.writeU32(rows.length);
-  for (const row of rows) {
-    writeU32Checked(writer, row.objectId, 'doorTrips.objectId');
-    writeTile(writer, row.doorTile, 'doorTrips.doorTile');
-    writeU32Checked(writer, row.outbound, 'doorTrips.outbound');
-    writeU32Checked(writer, row.inbound, 'doorTrips.inbound');
-  }
+function assertDoorOrder({ objectId, doorTile }: DoorTrips): void {
+  assertAscending(
+    objectId.length,
+    (a, b) => (objectId[a] ?? 0) - (objectId[b] ?? 0) || (doorTile[a] ?? 0) - (doorTile[b] ?? 0),
+    'doorTrips',
+  );
 }
 
-function readDoorTrips(reader: ByteReader): DoorTrips[] {
+function writeDoors(writer: ByteWriter, doors: DoorTrips): void {
+  assertDoorOrder(doors);
+  writer.writeU32(assertBoundedCount(doors.objectId.length, MAX_DOOR_TRIPS, 'doorTrips'));
+  const { objectId, doorTile, outbound, inbound, accessTime, accessTiles } = doors;
+  writeColumns(
+    writer,
+    [objectId, doorTile, outbound, inbound, accessTime, accessTiles],
+    'doorTrips',
+  );
+}
+
+function readDoors(reader: ByteReader): DoorTrips {
   const count = assertBoundedCount(reader.readU32(), MAX_DOOR_TRIPS, 'doorTrips');
-  const rows: DoorTrips[] = [];
-  for (let i = 0; i < count; i++) {
-    rows.push({
-      objectId: reader.readU32(),
-      doorTile: reader.readU16(),
-      outbound: reader.readU32(),
-      inbound: reader.readU32(),
-    });
-  }
-  assertAscending(rows, compareDoorTrips, 'doorTrips');
-  return rows;
+  const doors = {
+    objectId: readU32Column(reader, count),
+    doorTile: readU16Column(reader, count),
+    outbound: readU32Column(reader, count),
+    inbound: readU32Column(reader, count),
+    accessTime: readU32Column(reader, count),
+    accessTiles: readU32Column(reader, count),
+  };
+  assertDoorOrder(doors);
+  return doors;
 }
 
-function assertDayCounters(
+function writeDirectCommutes(writer: ByteWriter, rows: readonly DirectCommute[]): void {
+  writer.writeU32(assertBoundedCount(rows.length, MAX_DIRECT_COMMUTES, 'directCommutes'));
+  for (const row of rows) {
+    writeCounter(writer, row.residentialId, 'directCommute.residentialId');
+    writeCounter(writer, row.employerId, 'directCommute.employerId');
+    writeCounter(writer, row.time, 'directCommute.time');
+    writeCounter(writer, row.tiles, 'directCommute.tiles');
+  }
+}
+
+function readDirectCommutes(reader: ByteReader): DirectCommute[] {
+  const count = assertBoundedCount(reader.readU32(), MAX_DIRECT_COMMUTES, 'directCommutes');
+  return Array.from({ length: count }, () => ({
+    residentialId: reader.readU32(),
+    employerId: reader.readU32(),
+    time: reader.readU32(),
+    tiles: reader.readU32(),
+  }));
+}
+
+function assertStage(
   day: Pick<TrafficDayProgress, 'completedRounds' | 'completedZones' | 'localHour'>,
 ): void {
   assertInt(day.completedRounds, MAX_ASSIGNMENT_ROUNDS, 'traffic.completedRounds');
-  assertInt(day.completedZones, TRAFFIC_ZONE_COUNT - 1, 'traffic.completedZones');
+  assertInt(day.completedZones, TRAFFIC_ZONE_COUNT, 'traffic.completedZones');
   assertInt(day.localHour, HOURS_PER_DAY, 'traffic.localHour');
 }
 
 function writeDay(writer: ByteWriter, day: TrafficDayProgress): void {
-  assertDayCounters(day);
+  assertStage(day);
   writer.writeU8(day.completedRounds);
   writer.writeU8(day.completedZones);
   writer.writeU8(day.localHour);
-  writeU32Checked(writer, day.localResidentialId, 'traffic.localResidentialId');
-  writeU32Checked(writer, day.unroutedTrips, 'traffic.unroutedTrips');
+  writeCounter(writer, day.dayIndex, 'traffic.dayIndex');
+  writeCounter(writer, day.localResidentialId, 'traffic.localResidentialId');
+  writeCounter(writer, day.routedTrips, 'traffic.routedTrips');
+  writeCounter(writer, day.unroutedTrips, 'traffic.unroutedTrips');
   writeZonePairs(writer, day.zoneTrips, 'traffic.zoneTrips');
-  writeDoorTrips(writer, day.doorTrips);
+  writeDoors(writer, day.doors);
   writeLoads(writer, day.placed);
   writeLoads(writer, day.costBasis);
   writeZonePairs(writer, day.zoneTimes, 'traffic.zoneTimes');
+  writeZonePairs(writer, day.zoneTiles, 'traffic.zoneTiles');
+  writeDirectCommutes(writer, day.directCommutes);
 }
 
 function readDay(reader: ByteReader): TrafficDayProgress {
-  const counters = {
+  const stage = {
     completedRounds: reader.readU8(),
     completedZones: reader.readU8(),
     localHour: reader.readU8(),
   };
-  assertDayCounters(counters);
+  assertStage(stage);
   return {
-    ...counters,
+    ...stage,
+    dayIndex: reader.readU32(),
     localResidentialId: reader.readU32(),
+    routedTrips: reader.readU32(),
     unroutedTrips: reader.readU32(),
     zoneTrips: readZonePairs(reader),
-    doorTrips: readDoorTrips(reader),
+    doors: readDoors(reader),
     placed: readLoads(reader),
     costBasis: readLoads(reader),
     zoneTimes: readZonePairs(reader),
+    zoneTiles: readZonePairs(reader),
+    directCommutes: readDirectCommutes(reader),
+  };
+}
+
+function writePublication(writer: ByteWriter, published: TrafficPublication): void {
+  writeLoads(writer, published.loads);
+  writeIntersections(writer, published.intersections);
+  writeZonePairs(writer, published.zoneTimes, 'traffic.published.zoneTimes');
+  writeCounter(writer, published.routedTrips, 'traffic.published.routedTrips');
+  writeCounter(writer, published.unroutedTrips, 'traffic.published.unroutedTrips');
+}
+
+function readPublication(reader: ByteReader): TrafficPublication {
+  return {
+    loads: readLoads(reader),
+    intersections: readIntersections(reader),
+    zoneTimes: readZonePairs(reader),
+    routedTrips: reader.readU32(),
+    unroutedTrips: reader.readU32(),
   };
 }
 
 /** 编码交通状态段。 */
-export function encodeTrafficSection(traffic: TrafficState): Uint8Array {
-  const writer = new ByteWriter(32 * 1024);
-  const { published, day } = traffic;
-  writeLoads(writer, published.loads);
-  writeZonePairs(writer, published.zoneTimes, 'published.zoneTimes');
-  writeU32Checked(writer, published.unroutedTrips, 'published.unroutedTrips');
-  writer.writeBool(day !== null);
-  if (day) {
-    writeDay(writer, day);
-  }
+export function encodeTrafficSection({ published, day }: TrafficState): Uint8Array {
+  const writer = new ByteWriter();
+  writePublication(writer, published);
+  writer.writeU8(day ? 1 : 0);
+  if (day) writeDay(writer, day);
   return writer.toUint8Array();
 }
 
-/** 解码交通状态段；数量、范围、顺序不对或有多余字节时抛错。 */
+/** 解码交通状态段；尾随字节、越界计数和乱序的行都当作损坏拒绝。 */
 export function decodeTrafficSection(bytes: Uint8Array): TrafficState {
   const reader = new ByteReader(bytes);
-  const published = {
-    loads: readLoads(reader),
-    zoneTimes: readZonePairs(reader),
-    unroutedTrips: reader.readU32(),
-  };
-  const day = reader.readBool() ? readDay(reader) : null;
+  const published = readPublication(reader);
+  const day = reader.readU8() === 0 ? null : readDay(reader);
   if (reader.remaining() !== 0) {
     throw new Error(`Trailing bytes in traffic section: ${String(reader.remaining())} unread`);
   }

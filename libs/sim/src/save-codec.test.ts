@@ -1066,9 +1066,11 @@ describe('save-codec（CTSV 当前版本与旧版本兼容）', () => {
     state.traffic.published = {
       ...state.traffic.published,
       loads: {
-        segments: [{ segmentId: 3, tileA: 10, tileB: 14, forward: 120, backward: 80 }],
-        intersections: [{ tileIndex: 14, load: 200 }],
+        keys: { layer: Uint8Array.of(0), head: Uint32Array.of(10), tail: Uint32Array.of(14) },
+        forward: Uint32Array.of(120),
+        backward: Uint32Array.of(80),
       },
+      intersections: { tiles: Uint16Array.of(14), loads: Uint32Array.of(200) },
       unroutedTrips: 9,
     };
 
