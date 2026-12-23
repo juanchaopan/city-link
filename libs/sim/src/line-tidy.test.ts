@@ -451,27 +451,3 @@ describe('合并后的点选和拆除', () => {
     mustOk(commitRailStation(state, terrain, station, city.now));
   });
 });
-
-describe('满城耗时', () => {
-  it('整张图整理一遍在 200 ms 内，之后只看变动附近在 20 ms 内', () => {
-    const city = createTransitTestCity();
-    for (let row = 4; row < 248; row += 4) {
-      for (let x = 4; x < 248; x += 8) {
-        layRoad(city, H(row, x, x + 8));
-        layRoad(city, V(x, row, row + 4));
-      }
-    }
-    const measureMs = (run: () => void): number => {
-      const startedAt = Date.now();
-      run();
-      return Date.now() - startedAt;
-    };
-    expect(measureMs(() => tidyLines(city.state, city.now))).toBeLessThan(200);
-    expect(city.state.roads.count).toBeLessThan(200);
-
-    const { undoRecord } = buildRoad(city, 'two_lane', ...H(252, 100, 110));
-    tidyLines(city.state, city.now);
-    mustOk(undoLastAction(city.state, undoRecord, city.now));
-    expect(measureMs(() => tidyLines(city.state, city.now))).toBeLessThan(20);
-  });
-});

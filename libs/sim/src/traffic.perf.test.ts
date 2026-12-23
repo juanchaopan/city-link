@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
+import { logInfo, nowMs } from './perf-test-kit';
 import {
   decodeCitySave,
   encodeCitySave,
@@ -33,14 +34,6 @@ const ROAD_ROWS = 50;
 const COLUMN_SPACING = 8;
 const LAST_ROAD_X = 210;
 const LAST_ROAD_Y = 2 + (ROAD_ROWS - 1) * 5;
-
-function nowMs(): number {
-  return (globalThis as unknown as { performance: { now: () => number } }).performance.now();
-}
-
-function logInfo(message: string): void {
-  (globalThis as { console?: { info: (text: string) => void } }).console?.info(message);
-}
 
 /** 约 1,300 个路口的方格路网，加一条公交线和一条地铁线。 */
 function layGrid(city: TransitTestCity): void {
