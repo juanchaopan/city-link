@@ -127,11 +127,13 @@ function splitRail(
   return [{ id: line.id, previous: line }, ...pieceSnapshots];
 }
 
+/** 整条拆的铁轨也留快照：撤销时要按它重画铁轨占的格子。 */
 function demolishRails(ctx: ActionContext, sections: readonly RailSection[]): RailUndoSnapshot[] {
   return planRailCuts(ctx.state, sections).flatMap((cut) => {
     if (cut.pieces.length > 1) return splitRail(ctx, cut);
-    recordDemolition(ctx, cut.line.id);
-    return [];
+    const { line } = cut;
+    recordDemolition(ctx, line.id);
+    return [{ id: line.id, previous: line }];
   });
 }
 
