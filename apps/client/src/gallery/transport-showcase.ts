@@ -1,10 +1,12 @@
-/** 铁路、公交、地铁和交通视图的效果页场景（D1、D9、D11、D13、D14、E3、E5、E9、E12、F1、F8）。 */
+/** 铁路、公交、地铁和交通视图的效果页场景（D1、D9、D11、D13、D14、E3、E5、E9、E12、F1、F8），以及建成后的地图。 */
 
-import { SIM_MAP_SIZE, TERRAIN_SURFACE, tileIndexOf } from '@city-link/sim';
+import { addRoadSegment, SIM_MAP_SIZE, TERRAIN_SURFACE, tileIndexOf } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { ButtonContainer } from '@pixi/ui';
 import type { Container, FederatedPointerEvent } from 'pixi.js';
 import type { ActiveBuildTool } from '../game/build-catalog';
+import { MAX_BAKE_PER_FRAME } from '../render/chunk-atlas';
+import { TOTAL_CHUNKS } from '../render/map-camera';
 import type { TrafficSubMode } from '../render/traffic-overlay';
 import type { CityScreenView } from '../ui/screens/city-screen';
 import type { UiLayoutMetrics } from '../ui/screens/types';
@@ -50,6 +52,10 @@ export const TRANSPORT_GALLERY_SCREENS = [
   'F1-freight',
   'F8',
   'city-traffic',
+  'city-rail-overpass',
+  'city-rail-overpass-far',
+  'city-metro-station',
+  'city-metro-station-far',
 ] as const;
 
 export type TransportGalleryScreenId = (typeof TRANSPORT_GALLERY_SCREENS)[number];
@@ -65,6 +71,8 @@ const HOLD_PROGRESS = 0.5;
 const SLOPE_X = 34;
 /** 地铁按里程算钱，默认的资金不够造。 */
 const METRO_MONEY = 20_000_000;
+/** 拉远到地图换成预画图。 */
+const FAR_ZOOM = 0.5;
 
 /** 两条公交线都停的站。 */
 const SHARED_STOP: TilePoint = [30, MAIN_ROAD_Y];
@@ -94,6 +102,8 @@ const METRO_ROUTES: readonly TileRoute[] = [
     [30, 70],
   ],
 ];
+/** 建成的地铁线中间那一站，在街区里。 */
+const METRO_STATION: TilePoint = [30, 57];
 /** 起点站落在一栋住宅上，要征收。 */
 const METRO_DRAFT: TileRoute = [
   [22, 58],
@@ -106,6 +116,8 @@ const SELF_CROSSING_METRO_DRAFT: TileRoute = [
   [40, 66],
   [32, 58],
 ];
+/** 几处跨线桥的中间。 */
+const OVERPASS_FOCUS: TilePoint = [34, 37];
 
 type SceneBuilder = (metrics: UiLayoutMetrics) => CityScreenView;
 
@@ -130,6 +142,43 @@ function createCityWithStations(metrics: UiLayoutMetrics): TransportCity {
   draftRailStation(city, 'rail_freight_station', FREIGHT_ANCHOR);
   city.commitAndFinish();
   draftRailStation(city, 'rail_passenger_station', PASSENGER_ANCHOR);
+  city.commitAndFinish();
+  return city;
+}
+
+/** 直接修好一段地面高速，两头在同一个八方向上。 */
+function addHighway({ state, session }: TransportCity, from: TilePoint, to: TilePoint): void {
+  const [x0, y0] = from;
+  const [x1, y1] = to;
+  const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0));
+  const tiles = Array.from({ length: steps + 1 }, (_, i) =>
+    tileIndexOf(x0 + Math.sign(x1 - x0) * i, y0 + Math.sign(y1 - y0) * i, SIM_MAP_SIZE),
+  );
+  addRoadSegment(state, { grade: 'highway', elevated: false, tiles });
+  session.notifyStateMutated(undefined, undefined, { refreshDerived: true });
+}
+
+/** 两条铁路跨过三条高速：两处横竖相交，高速一先一后修；一处两条斜线在四格中间相交。 */
+function createOverpassCity(metrics: UiLayoutMetrics): TransportCity {
+  const city = createTransportCity({ metrics });
+  addHighway(city, [31, 38], [31, 46]);
+  draftRail(city, [26, RAIL_Y], [44, RAIL_Y]);
+  city.commitAndFinish();
+  draftRail(city, [33, 28], [41, 36]);
+  city.commitAndFinish();
+  addHighway(city, [38, 38], [38, 46]);
+  addHighway(city, [41, 29], [33, 37]);
+  return city;
+}
+
+/** 一条地铁线已经通车。 */
+function createMetroCity(metrics: UiLayoutMetrics): TransportCity {
+  const city = createTransportCity({ metrics });
+  const route: TileRoute = [
+    [22, 57],
+    [46, 57],
+  ];
+  draftMetroLine(city, route, [METRO_STATION]);
   city.commitAndFinish();
   return city;
 }
@@ -164,6 +213,13 @@ function createSlopeTerrain(): TerrainData {
     );
   }
   return { ...base, heights, surface };
+}
+
+/** 拉远看全城；预画图每帧只画几块，先把整张画完。 */
+function mountFar(city: TransportCity, focus: TilePoint): CityScreenView {
+  const screen = city.mount({ focus, zoom: FAR_ZOOM });
+  for (let baked = 0; baked < TOTAL_CHUNKS; baked += MAX_BAKE_PER_FRAME) screen.tickFrame(0);
+  return screen;
 }
 
 /** 点一下托盘里的卡。 */
@@ -321,6 +377,12 @@ const SCENES: Readonly<Record<TransportGalleryScreenId, SceneBuilder>> = {
   'F1-freight': (metrics) => buildDataView(createBusyCity(metrics), 'traffic', 'freight'),
   F8: (metrics) => buildDataView(createBusyCity(metrics), 'metro'),
   'city-traffic': (metrics) => createBusyCity(metrics).mount({ focus: [34, 56], zoom: 1.2 }),
+  'city-rail-overpass': (metrics) =>
+    createOverpassCity(metrics).mount({ focus: OVERPASS_FOCUS, zoom: 1.1 }),
+  'city-rail-overpass-far': (metrics) => mountFar(createOverpassCity(metrics), OVERPASS_FOCUS),
+  'city-metro-station': (metrics) =>
+    createMetroCity(metrics).mount({ focus: METRO_STATION, zoom: 1.6 }),
+  'city-metro-station-far': (metrics) => mountFar(createMetroCity(metrics), METRO_STATION),
 };
 
 /** 构造一个交通效果页场景。 */

@@ -78,6 +78,10 @@ const GALLERY_SCREENS = [
   'F1-freight',
   'F8',
   'city-traffic',
+  'city-rail-overpass',
+  'city-rail-overpass-far',
+  'city-metro-station',
+  'city-metro-station-far',
 ] as const;
 
 async function open(page: Page, path: string) {
