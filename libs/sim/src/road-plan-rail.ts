@@ -1,11 +1,12 @@
 /** 道路规划遇到已有铁轨时的处理：道口、跨线桥，以及压到铁轨的匝道和立交。 */
 
 import type { RoadGrade } from '@city-link/protocol';
-import { analyzeRoadPlanCrossings } from './rail-crossing';
+import { analyzeRoadPlanCrossings, withOverpassTiles } from './rail-crossing';
 import { getAllRailLayout } from './rail-network';
 import type { RailLayout } from './rail-network';
 import { createRoadOccupancyFromState } from './road-geometry';
 import type { RoadOccupancyLookup } from './road-geometry';
+import { collectHighwayContinuationMatches } from './road-templates';
 import type {
   PlannedInterchangeItem,
   PlannedIntersectionItem,
@@ -25,6 +26,15 @@ export interface RoadRailContext {
   readonly rail: RailLayout;
 }
 
+/** 规划的地面高速沿用旧地面高速的格子。 */
+function collectReusedHighwayTiles(
+  state: CitySimState,
+  pathTiles: readonly number[],
+): ReadonlySet<number> {
+  const matches = collectHighwayContinuationMatches(state, pathTiles, false);
+  return new Set(pathTiles.filter((_, i) => matches[i]?.elevated === false));
+}
+
 /** 检查道路规划路径与已有铁轨的相交，并给出计价用的占位查询。 */
 export function resolveRoadRailContext(
   state: CitySimState,
@@ -38,21 +48,21 @@ export function resolveRoadRailContext(
 ): RoadRailContext {
   const rail = getAllRailLayout(state);
   const existingRoads = createRoadOccupancyFromState(state);
-  if (plan.elevated) return { crossingsValid: true, existingRoads, rail };
+  if (plan.elevated || rail.dirMasks.size === 0) {
+    return { crossingsValid: true, existingRoads, rail };
+  }
+  const { pathTiles } = plan;
+  const isHighway = plan.grade === 'highway';
+  const reused = isHighway ? collectReusedHighwayTiles(state, pathTiles) : new Set<number>();
   const { valid, overpassTiles } = analyzeRoadPlanCrossings(state, terrain, rail, {
-    planTiles: plan.pathTiles,
-    layer: plan.grade === 'highway' ? 'highway' : 'normal',
+    planTiles: pathTiles,
+    layer: isHighway ? 'highway' : 'normal',
     plannedIntersectionTiles: new Set(plan.intersections.flatMap((item) => item.mergedTiles)),
+    isLaid: (tile) => reused.has(tile),
   });
   return {
     crossingsValid: valid,
-    existingRoads:
-      overpassTiles.size === 0
-        ? existingRoads
-        : (tile) => ({
-            ...existingRoads(tile),
-            ...(overpassTiles.has(tile) ? { hasGroundNormal: true } : {}),
-          }),
+    existingRoads: withOverpassTiles(existingRoads, overpassTiles),
     rail,
   };
 }

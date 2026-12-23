@@ -354,7 +354,11 @@ export function previewRailPlan(
   const existing = readExistingRails(state);
   const runTiles = splitUncoveredRuns(pathTiles, existing.usable);
   const combined = buildRailLayout([...existing.all.map((rail) => rail.tiles), ...runTiles]);
-  const crossings = analyzeRailPlanCrossings(state, terrain, pathTiles, combined);
+  const crossings = analyzeRailPlanCrossings(state, terrain, {
+    planTiles: pathTiles,
+    combined,
+    usable: existing.usable,
+  });
   const ctx: RailPlanContext = { state, terrain, config, pathTiles, existing, crossings };
 
   const classified = classifyRailPath(ctx);

@@ -2,11 +2,13 @@
  * 把规划的一笔路分成要新建、要换等级和沿用已有路面的几截，并保证各截和旧路在接口处仍然相通。
  *
  * 路网只认同格相接和笔直对着挨在一起的端点。接口两边笔直相对时各管各的格子；在拐弯处分截、
- * 或接到一条路的中间时，两边共用接口那一格。
+ * 接到一条路的中间，或接口正好斜着跨过铁轨时，两边共用接口那一格。
  */
 
 import type { RoadGrade } from '@city-link/protocol';
 import { stepDir } from './line-path';
+import { crossesDiagonally } from './rail-crossing';
+import { getAllRailLayout } from './rail-network';
 import type { PlannedRoadTile, RoadPlanPreview } from './road-planner';
 import { getRoadSegmentTiles, ROAD_GRADE_CODE } from './sim-state';
 import type { CitySimState } from './sim-state';
@@ -118,6 +120,25 @@ function appendUpgradeTile(
   else runs.push({ kind: 'upgrade', fromGrade, fromElevated, tiles: [tile] });
 }
 
+/**
+ * 新建的一截和沿用的旧路能不能各管各的格子。
+ *
+ * 地面高速在接口处斜着跨过铁轨时不能：新建的一截要带上旧路那一格，路段里才看得到跨过铁轨的
+ * 这一步，核价时才知道桥是它架的。
+ */
+function createJointCheck(
+  state: CitySimState,
+  preview: RoadPlanPreview,
+): (from: number, to: number) => boolean {
+  const railEdges =
+    preview.grade === 'highway' && !preview.elevated
+      ? getAllRailLayout(state).edges
+      : new Set<number>();
+  return (from, to) =>
+    !crossesDiagonally(from, to, railEdges) &&
+    hasRoadStartingToward(state, preview, to, stepDir(from, to));
+}
+
 /** 规划分好的各截。 */
 export interface PlannedSubRuns {
   readonly runs: readonly PlannedSubRun[];
@@ -134,12 +155,10 @@ export function partitionPlannedRoadSubRuns(
   const { tiles } = preview;
   const handling = tiles.map((tile) => classifyTile(tile, overlappedTiles));
   const pathTiles = tiles.map(({ tileIndex }) => tileIndex);
-  /** 新建的一截从第 `from` 格接到沿用的第 `to` 格；对不上旧路的端点时共用那一格。 */
-  const sharedTile = (from: number, to: number): PlannedRoadTile[] => {
-    const tile = pathTiles[to] ?? 0;
-    const inward = stepDir(pathTiles[from] ?? 0, tile);
-    return hasRoadStartingToward(state, preview, tile, inward) ? [] : tiles.slice(to, to + 1);
-  };
+  const meetsEndToEnd = createJointCheck(state, preview);
+  /** 新建的一截从第 `from` 格接到沿用的第 `to` 格；不能各管各的格子时共用那一格。 */
+  const sharedTile = (from: number, to: number): PlannedRoadTile[] =>
+    meetsEndToEnd(pathTiles[from] ?? 0, pathTiles[to] ?? 0) ? [] : tiles.slice(to, to + 1);
   const runs: PlannedSubRun[] = [];
   tiles.forEach((tile, i) => {
     const before = handling[i - 1];

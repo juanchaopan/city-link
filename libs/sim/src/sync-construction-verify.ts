@@ -29,6 +29,8 @@ import {
   computeUtilityUpgradeMinDurationSec,
   isUtilityUpgradeTargetLevelUnlocked,
 } from './sync-facility-verify';
+import { isGroundHighway } from './sync-overpass';
+import type { OverpassLedger } from './sync-overpass';
 import { toRoadShape } from './sync-rail-verify';
 import { computeRoadUpgradeCosts } from './sync-road-verify';
 import type { MutableRoadOccupancy } from './sync-road-verify';
@@ -96,6 +98,7 @@ export interface ConstructionsUpsertContext {
   cityLevel: number;
   terrain: SimTerrainView | undefined;
   occupancy: MutableRoadOccupancy | undefined;
+  overpasses: OverpassLedger;
   windowStart: number;
   serverNow: number;
   adSpeedups: Readonly<Record<number, number>>;
@@ -131,15 +134,38 @@ function doesFacilityOverlapVacating(
   return false;
 }
 
+type RoadSpec = Pick<SyncRoadSegment, 'grade' | 'elevated'>;
+
+/** 一个道路改建工程的全价和差价。 */
+function computeUpgradeWorkCosts(
+  constructionId: number,
+  road: SyncRoadSegment,
+  target: RoadSpec,
+  ctx: ConstructionsUpsertContext,
+): { readonly fullCost: number; readonly deltaCost: number } {
+  return computeRoadUpgradeCosts({
+    road,
+    targetGrade: target.grade,
+    targetElevated: target.elevated,
+    terrain: ctx.terrain,
+    occupancy: ctx.occupancy,
+    crossedRails: isGroundHighway(target)
+      ? ctx.overpasses.listRailsBeforeUpgrade({
+          id: constructionId,
+          isVerified: ctx.constructionsMap.has(constructionId),
+        })
+      : undefined,
+    config: ctx.config,
+  });
+}
+
 function resolveRoadConstructionDurationSec(
-  item: Pick<SyncConstruction, 'kind' | 'toLevel'>,
+  item: Pick<SyncConstruction, 'id' | 'kind' | 'toLevel'>,
   road: SyncRoadSegment,
   ctx: ConstructionsUpsertContext,
 ): number {
-  const target =
-    item.kind === 'upgrade'
-      ? (decodeRoadLevelCode(item.toLevel) ?? { grade: road.grade, elevated: road.elevated })
-      : { grade: road.grade, elevated: road.elevated };
+  const target: RoadSpec =
+    item.kind === 'upgrade' ? (decodeRoadLevelCode(item.toLevel) ?? road) : road;
   const baseSec = computeRoadBaseDurationSec(
     target.grade,
     target.elevated,
@@ -148,14 +174,7 @@ function resolveRoadConstructionDurationSec(
   );
   let roadSec = baseSec;
   if (item.kind === 'upgrade') {
-    const costs = computeRoadUpgradeCosts({
-      road,
-      targetGrade: target.grade,
-      targetElevated: target.elevated,
-      terrain: ctx.terrain,
-      occupancy: ctx.occupancy,
-      config: ctx.config,
-    });
+    const costs = computeUpgradeWorkCosts(item.id, road, target, ctx);
     if (costs.deltaCost > 0 && costs.fullCost > 0) {
       roadSec = Math.max(1, mulDivCeil(baseSec, costs.deltaCost, costs.fullCost));
     }
@@ -539,14 +558,7 @@ function prepareRoadUpgradeConstruction(
     return { accepted: false };
   }
   deleteSettledRoadUpgradesForRoad(ctx.constructionsMap, road);
-  const { deltaCost } = computeRoadUpgradeCosts({
-    road,
-    targetGrade: target.grade,
-    targetElevated: target.elevated,
-    terrain: ctx.terrain,
-    occupancy: ctx.occupancy,
-    config: ctx.config,
-  });
+  const { deltaCost } = computeUpgradeWorkCosts(raw.id, road, target, ctx);
   ctx.roadUpgradeCostFloor.value += deltaCost;
   addCostById(ctx.remainingUpgradeCostByObjectId, road.id, deltaCost);
   return { accepted: true, fromLevel: authoritativeFromLevel };

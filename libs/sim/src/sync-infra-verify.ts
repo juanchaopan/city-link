@@ -11,12 +11,8 @@ import type { BalanceConfig } from './config/types';
 import { isSamePath } from './line-path';
 import { encodeRoadLevelCode } from './road-geometry';
 import { deleteSettledRoadUpgradesForRoad } from './sync-construction-settle';
-import {
-  applyRailChanges,
-  captureRailBaseline,
-  collectStandingRailTiles,
-  computeOverRailExtraCost,
-} from './sync-rail-verify';
+import { OverpassLedger } from './sync-overpass';
+import { applyRailChanges } from './sync-rail-verify';
 import {
   collectNewRoadForestTiles,
   markRemovedRoadForestCleared,
@@ -61,6 +57,7 @@ export interface InfraApplyResult {
   roadsMap: Map<number, SyncRoadSegment>;
   railsMap: Map<number, SyncRailSegment>;
   occupancy: MutableRoadOccupancy | undefined;
+  overpasses: OverpassLedger;
   infraBuildCostFloor: number;
   infraBuildCostById: Map<number, number>;
   /** 每段路或铁轨要清的森林格数。 */
@@ -164,10 +161,9 @@ function settleVerifiedRoadWithPendingUpgrade(
 interface RoadBatchContext {
   readonly occupancy: MutableRoadOccupancy | undefined;
   readonly removedCredits: RemovedRoadTileCreditMap;
+  readonly overpasses: OverpassLedger;
   readonly infraBuildCostById: Map<number, number>;
   readonly infraUncoveredForestById: Map<number, number>;
-  /** 地面高速新跨过已有铁轨时要补的架桥造价。 */
-  readonly priceOverRail: (road: SyncRoadSegment, prev: SyncRoadSegment | undefined) => number;
 }
 
 function processSingleRoadUpsert(
@@ -188,6 +184,7 @@ function processSingleRoadUpsert(
     terrain: params.terrain,
     occupancy: ctx.occupancy,
     removedCredits: ctx.removedCredits,
+    crossedRails: ctx.overpasses.listRailsBefore(road),
     config: params.config,
   });
   if (!verified.accepted) {
@@ -219,43 +216,14 @@ function processSingleRoadUpsert(
       params.requiredForestOut.size - beforeCount,
     );
   }
-  const costFloor = settled.costFloor + ctx.priceOverRail(settled.road, prev);
-  addCostById(ctx.infraBuildCostById, settled.road.id, costFloor);
+  addCostById(ctx.infraBuildCostById, settled.road.id, settled.costFloor);
   params.roadsMap.set(settled.road.id, settled.road);
-  return costFloor;
-}
-
-/** 只有本批改动前后都在的铁轨才由后修的高速架桥；城里没有铁轨时不用统计高速。 */
-function createOverRailPricer(
-  params: InfraApplyParams,
-  standingRailTiles: ReadonlySet<number>,
-): RoadBatchContext['priceOverRail'] {
-  const { terrain, config } = params;
-  if (!terrain || standingRailTiles.size === 0) return () => 0;
-  const paidHighwayTiles = new Set<number>();
-  for (const { grade, elevated, tiles } of params.roadsMap.values()) {
-    if (grade !== 'highway' || elevated) continue;
-    for (const tile of tiles) paidHighwayTiles.add(tile);
-  }
-  return (road, prev) => {
-    const prevTiles = new Set(prev?.tiles);
-    const cost = computeOverRailExtraCost(
-      road,
-      standingRailTiles,
-      (tile) => paidHighwayTiles.has(tile) || prevTiles.has(tile),
-      terrain,
-      config,
-    );
-    for (const tile of road.tiles) paidHighwayTiles.add(tile);
-    return cost;
-  };
+  return settled.costFloor;
 }
 
 function applyRoadChanges(
   params: InfraApplyParams,
-  infraBuildCostById: Map<number, number>,
-  infraUncoveredForestById: Map<number, number>,
-  priceOverRail: RoadBatchContext['priceOverRail'],
+  shared: Omit<RoadBatchContext, 'occupancy' | 'removedCredits'>,
   clips: ClipCollector,
 ): { roadCostFloor: number; occupancy: MutableRoadOccupancy | undefined } {
   const { roadsMap, constructionsMap, changes, terrain } = params;
@@ -276,14 +244,10 @@ function applyRoadChanges(
     changes.roadsUpsert.length > 0 ||
     (terrain !== undefined && changes.constructionsUpsert.length > 0);
   const occupancy = needOccupancy ? new MutableRoadOccupancy(roadsMap.values()) : undefined;
+  const ctx: RoadBatchContext = { ...shared, occupancy, removedCredits };
   let roadCostFloor = 0;
   for (const road of changes.roadsUpsert) {
-    roadCostFloor += processSingleRoadUpsert(
-      road,
-      params,
-      { occupancy, removedCredits, infraBuildCostById, infraUncoveredForestById, priceOverRail },
-      clips,
-    );
+    roadCostFloor += processSingleRoadUpsert(road, params, ctx, clips);
   }
   return { roadCostFloor, occupancy };
 }
@@ -293,24 +257,18 @@ export function applyRoadAndRailChanges(
   params: InfraApplyParams,
   clips: ClipCollector,
 ): InfraApplyResult {
-  const { roadsMap, railsMap, changes } = params;
+  const { roadsMap, railsMap } = params;
   const infraBuildCostById = new Map<number, number>();
   const infraUncoveredForestById = new Map<number, number>();
-  const railBaseline = captureRailBaseline(railsMap.values());
-  const priceOverRail = createOverRailPricer(
-    params,
-    collectStandingRailTiles(railBaseline, railsMap, changes),
-  );
+  const overpasses = new OverpassLedger(params);
   const { roadCostFloor, occupancy } = applyRoadChanges(
     params,
-    infraBuildCostById,
-    infraUncoveredForestById,
-    priceOverRail,
+    { overpasses, infraBuildCostById, infraUncoveredForestById },
     clips,
   );
   const railCostFloor = applyRailChanges(
     params,
-    railBaseline,
+    overpasses,
     { buildCostById: infraBuildCostById, uncoveredForestById: infraUncoveredForestById },
     clips,
   );
@@ -320,6 +278,7 @@ export function applyRoadAndRailChanges(
     roadsMap,
     railsMap,
     occupancy,
+    overpasses,
     infraBuildCostFloor: roadCostFloor + railCostFloor,
     infraBuildCostById,
     infraUncoveredForestById,

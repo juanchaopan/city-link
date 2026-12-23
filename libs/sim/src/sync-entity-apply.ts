@@ -312,19 +312,19 @@ function applyConstructionsAfterBuildings(
     forestTilesPaid: zoneInfo.newlyZonedForestTiles,
     consumed: false,
   };
+  const { occupancy, overpasses, infraUncoveredForestById } = core.infra;
   const upsertCtx: ConstructionsUpsertContext = {
     ...core,
     ...collectUnallocatedCosts(core, zoneInfo, forest, params.config),
+    ...{ occupancy, overpasses, infraUncoveredForestById },
     batchZoneUndoDiff,
     isBaselineRebuild,
     buildingsMap: indexById(buildings),
     vacatingBuildings: buildings.filter((b) => b.status === 'vacating'),
     effectiveClearedForestTiles: forest.effectiveClearedForestTiles,
-    infraUncoveredForestById: core.infra.infraUncoveredForestById,
     lineNewTileCountById: core.lines.newTileCountById,
     cityLevel: params.levelIdx + 1,
     terrain: params.terrain,
-    occupancy: core.infra.occupancy,
     windowStart: params.windowStart,
     serverNow: params.serverNow,
     adSpeedups: params.adSpeedups,

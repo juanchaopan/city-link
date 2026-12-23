@@ -11,6 +11,7 @@ import { encodeZoneType } from './codec-sections';
 import type { BalanceConfig } from './config/types';
 import type { FacilityFootprintRect } from './facility-catalog';
 import { ceilDiv, mulDivFloor } from './fixed-math';
+import { withOverpassTiles } from './rail-crossing';
 import {
   computeRoadTileUnitCost,
   decodeRoadLevelCode,
@@ -19,6 +20,7 @@ import {
   getRoadUnlockLevel,
   resolveRoadTileTerrainKind,
 } from './road-geometry';
+import type { RoadOccupancyLookup } from './road-geometry';
 import {
   computeZoneTileTransitionCost,
   getEffectiveSegmentLength,
@@ -31,6 +33,7 @@ import {
   collectPathClearedForestTiles,
   rollbackClearedForest,
 } from './sync-forest-rollback';
+import { findPaidOverpassTiles, isGroundHighway, listTracksBefore } from './sync-overpass';
 import { computeRailCancelBasis, resolveGroundBaseKind } from './sync-rail-verify';
 import { MutableRoadOccupancy, recordCancelledBuildRoadTileCredits } from './sync-road-verify';
 import type { RemovedRoadTileCreditMap } from './sync-road-verify';
@@ -323,22 +326,38 @@ function computeExistingSameLayerStaticUnitCost(
   return computeRoadTileUnitCost(existingSpec.grade, existingSpec.elevated, oldKind, config);
 }
 
+/** 取消的路经过的各格原有什么路；它自己付过钱的跨铁路桥也算上，比它后修的铁轨不算。 */
+function createCancelledRoadLookup(
+  road: SyncRoadSegment,
+  occupancy: MutableRoadOccupancy | undefined,
+  { railsMap, config }: Pick<ConstructionsCancelContext, 'railsMap' | 'config'>,
+): RoadOccupancyLookup {
+  const lookup = occupancy?.lookup ?? (() => EMPTY_TILE_ROAD_INFO);
+  if (!isGroundHighway(road)) return lookup;
+  const laidTiles = new Set(
+    road.tiles.filter((_, i) => occupancy?.getMaxExistingSameLayerSpec(road, i, config)),
+  );
+  const crossed = listTracksBefore(railsMap.values(), road.id);
+  return withOverpassTiles(
+    lookup,
+    findPaidOverpassTiles(road.tiles, crossed, (tile) => laidTiles.has(tile)),
+  );
+}
+
+/** 取消的路自己的造价，不含清林；它已经从 `roadsMap` 里移除。 */
 function computeRoadOnlyCostFloor(
   road: SyncRoadSegment,
-  roadsMap: ReadonlyMap<number, SyncRoadSegment>,
-  terrain: SimTerrainView | undefined,
-  config: BalanceConfig,
+  ctx: Pick<ConstructionsCancelContext, 'roadsMap' | 'railsMap' | 'terrain' | 'config'>,
 ): number {
+  const { terrain, config } = ctx;
   const flatUnit = computeRoadTileUnitCost(road.grade, road.elevated, 'flat', config);
-  const effectiveLen = getEffectiveSegmentLength(road);
-  const occupancy = buildLocalRoadOccupancy(road.tiles, roadsMap);
-  let sum = Math.max(0, effectiveLen - road.tiles.length) * flatUnit;
-  for (let i = 0; i < road.tiles.length; i++) {
-    const tile = road.tiles[i] ?? 0;
+  const occupancy = buildLocalRoadOccupancy(road.tiles, ctx.roadsMap);
+  const lookup = createCancelledRoadLookup(road, occupancy, ctx);
+  let sum = Math.max(0, getEffectiveSegmentLength(road) - road.tiles.length) * flatUnit;
+  for (const [i, tile] of road.tiles.entries()) {
     const baseKind = terrain ? resolveGroundBaseKind(terrain, tile) : 'flat';
-    const existing = terrain && occupancy ? occupancy.lookup(tile) : EMPTY_TILE_ROAD_INFO;
     const terrainKind = terrain
-      ? resolveRoadTileTerrainKind(baseKind, road.grade, road.elevated, existing)
+      ? resolveRoadTileTerrainKind(baseKind, road.grade, road.elevated, lookup(tile))
       : 'flat';
     const newUnit = computeRoadTileUnitCost(road.grade, road.elevated, terrainKind, config);
     const existingUnit = computeExistingSameLayerStaticUnitCost(
@@ -395,7 +414,7 @@ function cancelRoadBuildConstruction(
   refund: number,
 ): number {
   ctx.roadsMap.delete(prev.objectId);
-  const roadOnlyCostFloor = computeRoadOnlyCostFloor(road, ctx.roadsMap, ctx.terrain, ctx.config);
+  const roadOnlyCostFloor = computeRoadOnlyCostFloor(road, ctx);
   const unrefundedPriorCredit = Math.max(0, roadOnlyCostFloor - prev.paid);
   if (unrefundedPriorCredit > 0) {
     recordCancelledBuildRoadTileCredits(road, unrefundedPriorCredit, ctx.cancelledRoadCredits);
@@ -416,7 +435,7 @@ function cancelRailBuildConstruction(
   ctx.railsMap.delete(prev.objectId);
   const { duplicatedCost, trackCost } = computeRailCancelBasis(
     rail,
-    ctx.railsMap.values(),
+    [...ctx.railsMap.values()],
     ctx.roadsMap.values(),
     ctx.terrain,
     ctx.config,

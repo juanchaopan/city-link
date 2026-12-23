@@ -16,19 +16,25 @@ import { BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { mulDivFloor } from './fixed-math';
 import { sumTileDeltaCost } from './line-billing';
-import { analyzeOverpasses, buildRoadLayer, canCrossStraight } from './rail-crossing';
-import type { RoadLayer } from './rail-crossing';
+import { buildRoadLayer, canCrossStraight } from './rail-crossing';
+import type { CrossedLines, RoadLayer } from './rail-crossing';
 import { buildRailLayout, forEachPathEdge, tileEdgeKey } from './rail-network';
 import type { RailLayout } from './rail-network';
 import { RAIL_UNLOCK_LEVEL } from './rail-planner';
 import {
   classifyRoadPath,
-  computeRoadTileUnitCost,
   EMPTY_TILE_ROAD_INFO,
   getRoadTileTerrainMultBps,
   resolveRoadTileTerrainKind,
 } from './road-geometry';
 import { getEffectiveSegmentLength } from './sync-costs';
+import {
+  collectTrackFootprint,
+  findPaidOverpassTiles,
+  isGroundHighway,
+  listTracksBefore,
+} from './sync-overpass';
+import type { OverpassLedger } from './sync-overpass';
 import { collectNewRoadForestTiles, markRemovedRoadForestCleared } from './sync-road-verify';
 import {
   addCostById,
@@ -58,98 +64,32 @@ export function resolveGroundBaseKind(
     : 'flat';
 }
 
-/** 本批开始时已有的铁轨占着的格子和相邻边。 */
-export interface RailBaseline {
-  readonly tiles: ReadonlySet<number>;
-  readonly edges: ReadonlySet<number>;
-}
-
-/** 记下已有的铁轨；本批取消、退过钱的工程要先从 `rails` 里去掉。 */
-export function captureRailBaseline(rails: Iterable<SyncRailSegment>): RailBaseline {
-  const layer = buildRoadLayer([...rails].map(({ tiles }) => tiles));
-  return { tiles: new Set(layer.dirMasks.keys()), edges: layer.edges };
-}
-
-/** 本批前后都有铁轨的格子；这时才修过来的高速是后修的一方，由它架桥。 */
-export function collectStandingRailTiles(
-  baseline: RailBaseline,
-  railsMap: ReadonlyMap<number, SyncRailSegment>,
-  changes: Pick<SyncChanges, 'railsUpsert' | 'railsRemove'>,
-): Set<number> {
-  const standing = new Set<number>();
-  if (baseline.tiles.size === 0) return standing;
-  const removedIds = new Set(changes.railsRemove);
-  const remaining = [...railsMap.values()].filter(({ id }) => !removedIds.has(id));
-  for (const { tiles } of [...remaining, ...changes.railsUpsert]) {
-    for (const tile of tiles) {
-      if (baseline.tiles.has(tile)) standing.add(tile);
-    }
-  }
-  return standing;
-}
-
-/** 地面高速新跨过已有铁轨时，跨线桥比普通路面多出来的造价；`isPaid` 查一格的高速是否付过钱。 */
-export function computeOverRailExtraCost(
-  road: SyncRoadSegment,
-  standingRailTiles: ReadonlySet<number>,
-  isPaid: (tile: number) => boolean,
-  terrain: SimTerrainView,
-  config: BalanceConfig,
-): number {
-  if (road.grade !== 'highway' || road.elevated) return 0;
-  let extra = 0;
-  for (const tile of new Set(road.tiles)) {
-    if (!standingRailTiles.has(tile) || isPaid(tile)) continue;
-    const baseKind = resolveGroundBaseKind(terrain, tile);
-    const unitCostOver = (hasGroundNormal: boolean): number =>
-      computeRoadTileUnitCost(
-        'highway',
-        false,
-        resolveRoadTileTerrainKind(baseKind, 'highway', false, {
-          ...EMPTY_TILE_ROAD_INFO,
-          hasGroundNormal,
-        }),
-        config,
-      );
-    extra += unitCostOver(true) - unitCostOver(false);
-  }
-  return extra;
-}
-
 interface RailPriceContext {
   readonly terrain: SimTerrainView | undefined;
-  readonly highway: RoadLayer;
-  readonly rail: RailLayout;
+  /** 比这段铁轨先修的地面高速。 */
+  readonly highways: CrossedLines | undefined;
+  /** 这一格原来就有铁轨。 */
+  readonly isLaid: (tile: number) => boolean;
   readonly config: BalanceConfig;
 }
 
-/** 一段铁轨逐格的造价；遇到地面高速的格子按跨线桥计。 */
+/** 一段铁轨逐格的造价；要架跨线桥的格子按桥计。 */
 function createRailTilePricer(
   tiles: readonly number[],
-  ctx: RailPriceContext,
+  { terrain, highways, isLaid, config }: RailPriceContext,
 ): (tile: number) => number {
-  const { terrain, highway, rail, config } = ctx;
   const { buildCost } = config.money.transportInfra.railTrack;
   if (!terrain) return () => buildCost;
-  const overpasses = analyzeOverpasses({
-    planTiles: tiles,
-    rail,
-    road: highway,
-    existingEdges: highway.edges,
-  }).tiles;
+  const overpassTiles = findPaidOverpassTiles(tiles, highways, isLaid);
   return (tile) => {
     const kind = resolveRoadTileTerrainKind(
       resolveGroundBaseKind(terrain, tile),
       'two_lane',
       false,
-      { ...EMPTY_TILE_ROAD_INFO, hasGroundHighway: overpasses.has(tile) },
+      { ...EMPTY_TILE_ROAD_INFO, hasGroundHighway: overpassTiles.has(tile) },
     );
     return mulDivFloor(buildCost, getRoadTileTerrainMultBps(kind, config), BPS_SCALE);
   };
-}
-
-function isGroundHighway(road: SyncRoadSegment): boolean {
-  return road.grade === 'highway' && !road.elevated;
 }
 
 /** 取消一段在建铁轨时要扣的和要保留的部分。 */
@@ -168,37 +108,31 @@ export interface RailCancelBasis {
  */
 export function computeRailCancelBasis(
   rail: SyncRailSegment,
-  others: Iterable<SyncRailSegment>,
+  others: readonly SyncRailSegment[],
   roads: Iterable<SyncRoadSegment>,
   terrain: SimTerrainView | undefined,
   config: BalanceConfig,
 ): RailCancelBasis {
-  const otherTiles = new Set<number>();
-  const otherEdges = new Set<number>();
-  const duplicated = new Set<number>();
+  const laid = collectTrackFootprint(others);
   const ownTiles = new Set(rail.tiles);
-  for (const { tiles } of others) {
-    for (const tile of tiles) otherTiles.add(tile);
-    forEachPathEdge(tiles, (from, to) => otherEdges.add(tileEdgeKey(from, to)));
-    const [only] = tiles;
-    if (tiles.length === 1 && only !== undefined && ownTiles.has(only)) duplicated.add(only);
-  }
+  const singleTiles = others.flatMap(({ tiles }) => (tiles.length === 1 ? tiles : []));
+  const duplicated = new Set(singleTiles.filter((tile) => ownTiles.has(tile)));
   forEachPathEdge(rail.tiles, (from, to) => {
-    if (!otherEdges.has(tileEdgeKey(from, to))) return;
+    if (!laid.edges.has(tileEdgeKey(from, to))) return;
     duplicated.add(from);
     duplicated.add(to);
   });
   const priceOf = createRailTilePricer(rail.tiles, {
     terrain,
-    highway: buildRoadLayer([...roads].filter(isGroundHighway).map(({ tiles }) => tiles)),
-    rail: buildRailLayout([rail.tiles]),
+    highways: listTracksBefore([...roads].filter(isGroundHighway), rail.id),
+    isLaid: (tile) => laid.tiles.has(tile),
     config,
   });
   let duplicatedCost = 0;
   let trackCost = 0;
   for (const tile of ownTiles) {
     if (duplicated.has(tile)) duplicatedCost += priceOf(tile);
-    if (!otherTiles.has(tile)) trackCost += priceOf(tile);
+    if (!laid.tiles.has(tile)) trackCost += priceOf(tile);
   }
   return { duplicatedCost, trackCost };
 }
@@ -230,10 +164,15 @@ interface RailBatchContext {
   readonly combined: RailLayout;
   readonly normalRoads: RoadLayer;
   readonly highways: RoadLayer;
+  /** 查一条铁轨要付桥钱的高速。 */
+  readonly listHighwaysBefore: (railId: number) => CrossedLines | undefined;
   readonly facilityTiles: ReadonlySet<number>;
 }
 
-function createRailBatchContext(params: RailApplyParams, baseline: RailBaseline): RailBatchContext {
+function createRailBatchContext(
+  params: RailApplyParams,
+  overpasses: OverpassLedger,
+): RailBatchContext {
   const { railsMap, roadsMap, objectsMap, changes } = params;
   const ground = [...roadsMap.values()].filter(({ elevated }) => !elevated);
   const upsertIds = new Set(changes.railsUpsert.map(({ id }) => id));
@@ -244,12 +183,13 @@ function createRailBatchContext(params: RailApplyParams, baseline: RailBaseline)
     lines.map(({ tiles }) => tiles);
   return {
     params,
-    paidTiles: new Set(baseline.tiles),
-    paidEdges: new Set(baseline.edges),
+    paidTiles: new Set(overpasses.railBaseline.tiles),
+    paidEdges: new Set(overpasses.railBaseline.edges),
     standing: buildRailLayout(tilesOf([...railsMap.values()])),
     combined: buildRailLayout(tilesOf([...untouched, ...changes.railsUpsert])),
     normalRoads: buildRoadLayer(tilesOf(ground.filter(({ grade }) => grade !== 'highway'))),
     highways: buildRoadLayer(tilesOf(ground.filter(isGroundHighway))),
+    listHighwaysBefore: overpasses.createHighwayQuery(ground),
     facilityTiles: new Set(facilities.flatMap(listRectTiles)),
   };
 }
@@ -340,8 +280,8 @@ function chargeRail(rail: SyncRailSegment, ctx: RailBatchContext): number {
   if (rail.tiles.every((tile) => ctx.paidTiles.has(tile))) return 0;
   const priceOf = createRailTilePricer(rail.tiles, {
     terrain,
-    highway: ctx.highways,
-    rail: ctx.combined,
+    highways: ctx.listHighwaysBefore(rail.id),
+    isLaid: (tile) => ctx.paidTiles.has(tile),
     config,
   });
   return sumTileDeltaCost(rail.tiles, (tile) => {
@@ -355,7 +295,7 @@ function chargeRail(rail: SyncRailSegment, ctx: RailBatchContext): number {
 /** 核对并写入一批铁轨改动，返回造价下限；不合规则的段不写入。造价和清林格数记进两张按编号的表。 */
 export function applyRailChanges(
   params: RailApplyParams,
-  baseline: RailBaseline,
+  overpasses: OverpassLedger,
   out: {
     readonly buildCostById: Map<number, number>;
     readonly uncoveredForestById: Map<number, number>;
@@ -372,7 +312,7 @@ export function applyRailChanges(
     deleteConstructionsForObject(constructionsMap, id);
   }
   if (changes.railsUpsert.length === 0) return 0;
-  const ctx = createRailBatchContext(params, baseline);
+  const ctx = createRailBatchContext(params, overpasses);
   let costFloor = 0;
   for (const rail of changes.railsUpsert) {
     if (!isRailAllowed(rail, ctx)) {
