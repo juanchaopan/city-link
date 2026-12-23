@@ -4,6 +4,8 @@ import type { Container } from 'pixi.js';
 import { createText } from '../text';
 import { tokens } from '../tokens';
 
+export { resolveRoadGradeLabel } from '../../game/transport-view';
+
 /** 气泡内容和它占的尺寸。 */
 export interface BubbleContentResult {
   readonly content: Container;
@@ -25,13 +27,6 @@ export function createBubbleTitle(text: string): ReturnType<typeof createText> {
     { fill: tokens.color.ink, fontSize: tokens.fontSize.title, fontWeight: 'bold' },
     false,
   );
-}
-
-/** 道路等级的显示名。 */
-export function resolveRoadGradeLabel(grade: string, elevated: boolean): string {
-  if (grade === 'two_lane') return '两车道';
-  if (grade === 'four_lane') return '四车道';
-  return elevated ? '高架高速' : '高速公路';
 }
 
 /** 匝道和立交的显示名。 */

@@ -1,6 +1,11 @@
-/** 地图和界面读取的铁路、公交、地铁和交通结果。 */
+/** 地图和界面读取的铁路、公交、地铁和交通结果，以及路、线路和设施的显示名。 */
 
-import type { ObjectStatus, SyncFacilityObject, SyncTransitLine } from '@city-link/protocol';
+import type {
+  ObjectStatus,
+  RoadGrade,
+  SyncFacilityObject,
+  SyncTransitLine,
+} from '@city-link/protocol';
 import {
   type BalanceConfig,
   type CitySimState,
@@ -58,6 +63,13 @@ export interface TransportRenderView {
   readonly lists: TransportLists;
   getTrafficLoads(): TrafficLoadView;
   getTransitUsage(): TransitUsageView;
+}
+
+/** 道路等级的显示名。 */
+export function resolveRoadGradeLabel(grade: RoadGrade, elevated: boolean): string {
+  if (grade === 'two_lane') return '两车道';
+  if (grade === 'four_lane') return '四车道';
+  return elevated ? '高架高速' : '高速公路';
 }
 
 /** 线路的显示名，例如“公交 3 号线”。 */

@@ -12,7 +12,6 @@ import {
   listTransitLines,
   mulDivFloor,
   rebuildRoadGridAndGraph,
-  type RoadSegmentView,
   SIM_MAP_SIZE,
   SIM_TILE_COUNT,
   tileIndexOf,
@@ -25,7 +24,11 @@ import { collectContiguousEmptyZoneTiles } from './build-zone-helpers';
 import { collectTilesForRect } from './city-building-changes';
 import type { CitySimSession } from './city-sim-types';
 import { computeLoadRatioBps } from './traffic-load-levels';
-import { formatTransitLineName, resolveCityFacilityName } from './transport-view';
+import {
+  formatTransitLineName,
+  resolveCityFacilityName,
+  resolveRoadGradeLabel,
+} from './transport-view';
 
 interface TileLocation {
   readonly tileIndex: number;
@@ -37,12 +40,6 @@ function locate(tileIndex: number): TileLocation {
   return { tileIndex, x: tileXOf(tileIndex, SIM_MAP_SIZE), y: tileYOf(tileIndex, SIM_MAP_SIZE) };
 }
 
-function resolveRoadName({ grade, elevated }: RoadSegmentView): string {
-  if (grade === 'two_lane') return '两车道';
-  if (grade === 'four_lane') return '四车道';
-  return elevated ? '高架高速' : '高速公路';
-}
-
 function resolveConstructionTitle(
   session: CitySimSession,
   objectId: number,
@@ -51,7 +48,9 @@ function resolveConstructionTitle(
   const state = session.getState();
   const isUpgrade = kind === 'upgrade';
   const road = getRoadSegment(state, objectId);
-  if (road) return `${resolveRoadName(road)}${isUpgrade ? '换等级' : ''}`;
+  if (road) {
+    return `${resolveRoadGradeLabel(road.grade, road.elevated)}${isUpgrade ? '换等级' : ''}`;
+  }
   if (getRailSegment(state, objectId)) return '铁路线';
   const line = state.transitLines.get(objectId);
   if (line) return `${formatTransitLineName(line)}${isUpgrade ? '改线' : ''}`;
