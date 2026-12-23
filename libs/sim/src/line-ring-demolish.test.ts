@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { cutPath, rotateClosedPath } from './line-path';
 import { listRailSegments, listRoadSegments, upsertRailSegment } from './sim-state';
 import { demolish, undo } from './sync-ops-test-kit';
-import { tileIndexOf } from './terrain-view';
 import { advance, createTransitTestCity, layRoad, traceTiles } from './transit-test-kit';
 import type { Point, TransitTestCity } from './transit-test-kit';
 
@@ -11,7 +10,6 @@ const CROSSING: readonly [Point, Point] = [
   [15, 5],
   [15, 25],
 ];
-const BOX = { rect: { x0: 9, y0: 9, x1: 21, y1: 21 } };
 /** 起头的格子分别在左上角、上边、路口、右边和下边。 */
 const START_INDEXES = [0, 3, 5, 14, 27];
 
