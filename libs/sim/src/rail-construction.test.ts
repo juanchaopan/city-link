@@ -2,7 +2,7 @@ import type { SyncBuilding } from '@city-link/protocol';
 import { describe, expect, it } from 'vitest';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import { commitRailPlan, commitRailStation } from './rail-actions';
-import { findRailComponentAtTile, getRailNetwork, getRailStatus } from './rail-network';
+import { collectDemolishingRailIds, findRailComponentAtTile, getRailNetwork } from './rail-network';
 import { previewRailPlan } from './rail-planner';
 import { previewRailStation } from './rail-station-planner';
 import { cancelConstruction, commitDemolish, commitRoadPlan, undoLastAction } from './road-actions';
@@ -330,17 +330,17 @@ describe('铺轨落盘、撤销、取消和完工', () => {
     expect(result.syncDelta.railsUpsert).toEqual([
       { id: railId, tiles: line([10, 10], [14, 10]), length: 5 },
     ]);
-    expect(getRailStatus(state, railId)).toBe('constructing');
+    expect([...state.pendingRails.keys()]).toEqual([railId]);
     expect(getRailNetwork(state).components).toEqual([]);
 
     const scheduler = new SimScheduler({ nowMs: () => 0 });
     scheduler.tick(state, NOW + 59_999);
-    expect(getRailStatus(state, railId)).toBe('constructing');
+    expect([...state.pendingRails.keys()]).toEqual([railId]);
     const { events } = scheduler.tick(state, NOW + 60_000);
     expect(events).toContainEqual(
       expect.objectContaining({ type: 'construction_completed', objectId: railId }),
     );
-    expect(getRailStatus(state, railId)).toBe('active');
+    expect(state.pendingRails.size).toBe(0);
     expect(getRailNetwork(state).components).toEqual([{ id: railId, railIds: [railId] }]);
     expect(state.constructions.size).toBe(0);
   });
@@ -525,7 +525,7 @@ describe('拆铁轨', () => {
     expect(state.rails.get(1)?.tiles).toEqual(line([10, 10], [40, 10]));
   });
 
-  it('没有交汇点的整段直接拆，不切开；道口上可以只拆铁轨', () => {
+  it('没有交汇点的整段直接拆，不切开，撤销记录里留着原样；道口上可以只拆铁轨', () => {
     const state = makeState();
     addRail(state, 1, [10, 10], [20, 10]);
     const roadId = addRoad(state, 'two_lane', [15, 5], [15, 15]);
@@ -533,11 +533,15 @@ describe('拆铁轨', () => {
     expect(previewDemolish(state, { tiles: [crossing] }).roadSegmentIds).toEqual([roadId]);
     const preview = previewDemolish(state, { railTiles: [crossing] });
     expect(preview.roadSegmentIds).toEqual([]);
-    const result = expectOk(commitDemolish(state, preview, NOW));
-    expect(result.syncDelta.railsRemove).toEqual([]);
-    expect(getRailStatus(state, 1)).toBe('demolishing');
-    expectOk(undoLastAction(state, result.undoRecord, NOW + 1));
-    expect(getRailStatus(state, 1)).toBe('active');
+    const { syncDelta, undoRecord } = expectOk(commitDemolish(state, preview, NOW));
+    const rail = { id: 1, tiles: line([10, 10], [20, 10]), length: 11 };
+    expect(syncDelta.railsRemove).toEqual([]);
+    expect(undoRecord.railSnapshots).toEqual([{ id: 1, previous: rail }]);
+    expect([...collectDemolishingRailIds(state)]).toEqual([1]);
+    const undone = expectOk(undoLastAction(state, undoRecord, NOW + 1));
+    expect(undone.syncDelta.railsUpsert).toEqual([rail]);
+    expect(collectDemolishingRailIds(state).size).toBe(0);
+    expect(listRailSegments(state)).toEqual([rail]);
   });
 
   it('拆除撤销窗口内的铁轨不能原地重铺', () => {

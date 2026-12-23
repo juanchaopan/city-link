@@ -415,8 +415,8 @@ export type {
   UndoSuccess,
 } from './road-actions';
 export type { RailUndoSnapshot, TransitLineUndoSnapshot } from './action-types';
-export { findRailComponentAtTile, getRailNetwork, getRailStatus } from './rail-network';
-export type { RailLayout, RailNetwork, RailNetworkComponent, RailStatus } from './rail-network';
+export { findRailComponentAtTile, getRailNetwork } from './rail-network';
+export type { RailLayout, RailNetwork, RailNetworkComponent } from './rail-network';
 export { previewRailPlan, RAIL_UNLOCK_LEVEL } from './rail-planner';
 export type {
   PlannedRailRun,

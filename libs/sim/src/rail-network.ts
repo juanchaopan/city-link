@@ -10,9 +10,6 @@ import { getAdjacentDir8Bit } from './road-geometry';
 import { listRailSegments } from './sim-state';
 import type { CitySimState } from './sim-state';
 
-/** 铁轨段的施工状态；拆除撤销窗口内的铁轨仍然通车。 */
-export type RailStatus = 'constructing' | 'active' | 'demolishing';
-
 /** 一组铁轨的几何布局。 */
 export interface RailLayout {
   /** 每格上铁轨朝八个方向的连接位（位序见 `ROAD_DIR8_DX`）；有铁轨但没有相邻格时为 0。 */
@@ -106,13 +103,6 @@ export function collectDemolishingRailIds(state: CitySimState): Set<number> {
     if (c.kind === 'demolish' && state.rails.has(c.objectId)) ids.add(c.objectId);
   }
   return ids;
-}
-
-/** 查询铁轨段的施工状态；编号不是铁轨时返回 undefined。 */
-export function getRailStatus(state: CitySimState, railId: number): RailStatus | undefined {
-  if (state.pendingRails.has(railId)) return 'constructing';
-  if (!state.rails.has(railId)) return undefined;
-  return collectDemolishingRailIds(state).has(railId) ? 'demolishing' : 'active';
 }
 
 function findRoot(parents: Map<number, number>, id: number): number {
