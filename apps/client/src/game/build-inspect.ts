@@ -14,6 +14,7 @@ import {
   rebuildRoadGridAndGraph,
   SIM_MAP_SIZE,
   SIM_TILE_COUNT,
+  splitIntoSections,
   tileIndexOf,
   tileXOf,
   tileYOf,
@@ -229,33 +230,24 @@ function inspectTransitStop(rt: BuildRuntime, at: TileLocation): TransportInspec
   return { kind: 'transit_stop', ...at, mode, stopTile, ...facility, lines, dailyRiders };
 }
 
-/** 从点到的格子往两边找到最近的交汇点或端点。 */
-function sliceRailSection(
-  tiles: readonly number[],
-  index: number,
-  junctions: ReadonlySet<number>,
-): number[] {
-  const lastIndex = tiles.length - 1;
-  const isJunction = (i: number): boolean => junctions.has(tiles[i] ?? -1);
-  let start = Math.max(0, index - 1);
-  while (start > 0 && !isJunction(start)) start -= 1;
-  let end = Math.min(lastIndex, index + 1);
-  while (end < lastIndex && !isJunction(end)) end += 1;
-  return tiles.slice(start, end + 1);
-}
-
+/** 交汇点属于好几段，点在交汇点上时取这条铁轨上的第一段。 */
 function inspectRail(rt: BuildRuntime, at: TileLocation): TransportInspectResult | null {
   const state = rt.session.getState();
-  const hasRoad = (state.groundRoadGrid[at.tileIndex] ?? 0) > 0;
-  const rail = getRailSegment(state, state.railGrid[at.tileIndex] ?? 0);
+  const { tileIndex } = at;
+  const hasRoad = (state.groundRoadGrid[tileIndex] ?? 0) > 0;
+  const rail = getRailSegment(state, state.railGrid[tileIndex] ?? 0);
   if (!rail || hasRoad || state.pendingRails.has(rail.id)) return null;
   const { junctionTiles } = getRailNetwork(state).layout;
-  const sectionTiles = sliceRailSection(
-    rail.tiles,
-    rail.tiles.indexOf(at.tileIndex),
-    junctionTiles,
+  const section = splitIntoSections(rail.tiles, (tile) => junctionTiles.has(tile)).find(
+    ({ tiles }) => tiles.includes(tileIndex),
   );
-  return { kind: 'rail', ...at, rail: { ...rail, tiles: [...rail.tiles] }, sectionTiles };
+  if (!section) return null;
+  return {
+    kind: 'rail',
+    ...at,
+    rail: { ...rail, tiles: [...rail.tiles] },
+    sectionTiles: section.tiles,
+  };
 }
 
 /** 查一格上的公交站、地铁站或铁路线段；道口上算点到了路，车站压着的铁轨算点到了车站。 */

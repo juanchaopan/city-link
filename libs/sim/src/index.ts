@@ -415,6 +415,8 @@ export type {
   UndoSuccess,
 } from './road-actions';
 export type { RailUndoSnapshot, TransitLineUndoSnapshot } from './action-types';
+export { splitIntoSections } from './line-sections';
+export type { LineSection } from './line-sections';
 export { findRailComponentAtTile, getRailNetwork } from './rail-network';
 export type { RailLayout, RailNetwork, RailNetworkComponent } from './rail-network';
 export { previewRailPlan, RAIL_UNLOCK_LEVEL } from './rail-planner';

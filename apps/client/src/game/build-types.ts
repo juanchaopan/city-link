@@ -252,7 +252,7 @@ export type TransitTapRejection = {
   | { readonly reason: 'too_many_stops' | 'path_too_long' }
 );
 
-/** 公交或地铁编辑时点一下地图的结果。 */
+/** 公交或地铁编辑时点一下地图的结果；`editing_ended` 是点了空处，已放的站都留着。 */
 export type TransitTapResult =
   | {
       readonly kind:
@@ -268,8 +268,6 @@ export interface TransitDraftView {
   /** 公交是按顺序点的站；地铁是玩家在两端之外加的站。 */
   readonly stops: readonly number[];
   readonly loop: boolean;
-  /** 点空处结束编辑后为 false；再点路面又接着放站。 */
-  readonly isEditing: boolean;
   /** 最近一次被拒绝的点击；下一次操作时清掉。 */
   readonly rejection: TransitTapRejection | null;
 }
@@ -378,7 +376,7 @@ export interface BuildController {
     nowMs?: number,
   ): SetPublicServiceBudgetResult;
   confirmPreview(nowMs: number): BuildConfirmResult;
-  /** 公交线、地铁线编辑时点一格：放站、删站、成环或结束编辑。 */
+  /** 公交线、地铁线编辑时点一格：放站、删站或成环；点空处保留已放的站。 */
   tapTransitTile(tileX: number, tileY: number, nowMs?: number): TransitTapResult;
   /** 带着一条线的全部站进入编辑（E9“改线路”）；确认走 `confirmPreview`。 */
   startTransitLineEdit(lineId: number): StartLineEditResult;

@@ -65,7 +65,6 @@ export interface TransitDraft {
   readonly lineId: number | null;
   stops: number[];
   loop: boolean;
-  isEditing: boolean;
   rejection: TransitTapRejection | null;
 }
 

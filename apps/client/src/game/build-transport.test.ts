@@ -4,6 +4,7 @@ import {
   listTransitLines,
   SIM_MAP_SIZE,
   tileIndexOf,
+  upsertRailSegment,
 } from '@city-link/sim';
 import { describe, expect, it } from 'vitest';
 import { type BuildController, createBuildController } from './build-controller';
@@ -91,6 +92,20 @@ function lastBatch(city: City): BuildSyncBatchInput {
   return batch;
 }
 
+/** 直接放上几条建好的铁轨。 */
+function addRails(city: City, paths: readonly number[][]): void {
+  paths.forEach((tiles, i) => {
+    upsertRailSegment(city.session.getState(), { id: 700 + i, tiles, length: tiles.length });
+  });
+}
+
+/** 点铁轨上的一格，返回选中的一段。 */
+function tapRail({ controller }: City, tile: number): readonly number[] {
+  const rail = controller.inspectTransport(tile);
+  if (rail?.kind !== 'rail') throw new Error('没有点到铁轨');
+  return rail.sectionTiles;
+}
+
 /** 在一条横路上开一条两站的公交线，等它完工。 */
 function openBusLine(city: City): number {
   addRoad(city, 10, 40, ROAD_Y);
@@ -157,19 +172,42 @@ describe('铁路和车站的建造', () => {
     drag(controller, [10, 10], [20, 10]);
     controller.confirmPreview(city.now);
     waitForCompletion(city);
-    const rail = controller.inspectTransport(at(15, 10));
-    if (rail?.kind !== 'rail') throw new Error('没有点到铁轨');
-    expect(rail.sectionTiles).toEqual(rowTiles(10, 20, 10));
+    const sectionTiles = tapRail(city, at(15, 10));
+    expect(sectionTiles).toEqual(rowTiles(10, 20, 10));
     controller.selectTool('demolish');
-    expect(controller.selectDemolishTargets({ railTiles: rail.sectionTiles }).valid).toBe(true);
+    expect(controller.selectDemolishTargets({ railTiles: sectionTiles }).valid).toBe(true);
     expect(controller.confirmDemolish(city.now).ok).toBe(true);
     waitForCompletion(city);
     expect(listRailSegments(city.session.getState())).toHaveLength(0);
   });
+
+  it('两条铁轨交叉时只选中交汇点一侧的一段，点在交汇点上也只选一段', () => {
+    const city = createCity();
+    addRails(city, [columnTiles(15, 5, 15), rowTiles(10, 20, 10)]);
+    expect(tapRail(city, at(12, 10))).toEqual(rowTiles(10, 15, 10));
+    expect(tapRail(city, at(18, 10))).toEqual(rowTiles(15, 20, 10));
+    expect(tapRail(city, at(15, 10))).toEqual(rowTiles(10, 15, 10));
+  });
+
+  it('闭合的一圈从哪一格开始存，不影响点选', () => {
+    const city = createCity();
+    const ring = [
+      ...rowTiles(10, 20, 10),
+      ...columnTiles(20, 11, 20),
+      ...rowTiles(10, 19, 20).reverse(),
+      ...columnTiles(10, 10, 19).reverse(),
+    ];
+    // 岔出去的两条铁轨在东西两边各接出一个交汇点，圈的接头在西北角
+    addRails(city, [ring, rowTiles(20, 25, 15), rowTiles(5, 10, 15)]);
+    const north = tapRail(city, at(15, 10));
+    expect(north).toHaveLength(21);
+    expect(new Set([north[0], north[north.length - 1]])).toEqual(new Set([at(10, 15), at(20, 15)]));
+    expect(tapRail(city, at(10, 12))).toEqual(north);
+  });
 });
 
 describe('公交线的建造', () => {
-  it('点路面放站，点已放的站删掉它，点第一站成环，点空处结束编辑', () => {
+  it('点路面放站，点已放的站删掉它，点第一站成环，点空处保留已放的站', () => {
     const city = createCity();
     addRoad(city, 10, 40, ROAD_Y);
     const { controller } = city;
@@ -184,11 +222,11 @@ describe('公交线的建造', () => {
     expect(controller.tapTransitTile(12, ROAD_Y)).toEqual({ kind: 'loop_closed' });
     expect(controller.getSnapshot().transitDraft?.loop).toBe(true);
     expect(controller.tapTransitTile(12, ROAD_Y)).toEqual({ kind: 'loop_opened' });
+    const placedStops = [at(12, ROAD_Y), at(30, ROAD_Y), at(20, ROAD_Y)];
     expect(controller.tapTransitTile(80, 80)).toEqual({ kind: 'editing_ended' });
-    expect(controller.getSnapshot().transitDraft).toMatchObject({
-      isEditing: false,
-      stops: [at(12, ROAD_Y), at(30, ROAD_Y), at(20, ROAD_Y)],
-    });
+    expect(controller.getSnapshot().transitDraft?.stops).toEqual(placedStops);
+    expect(controller.tapTransitTile(36, ROAD_Y)).toEqual({ kind: 'added' });
+    expect(controller.getSnapshot().transitDraft?.stops).toEqual([...placedStops, at(36, ROAD_Y)]);
   });
 
   it('走不通的站不落下，在上一站提示断链', () => {

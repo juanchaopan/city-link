@@ -34,7 +34,7 @@ export function viewTransitDraft(rt: BuildRuntime): TransitDraftView | null {
 }
 
 function createDraft(mode: TransitDraft['mode'], lineId: number | null): TransitDraft {
-  return { mode, lineId, stops: [], loop: false, isEditing: true, rejection: null };
+  return { mode, lineId, stops: [], loop: false, rejection: null };
 }
 
 function lineIdInput(draft: TransitDraft): { readonly lineId?: number } {
@@ -177,18 +177,16 @@ function tapPlacedBusStop(draft: TransitDraft, tile: number): TransitTapResult {
   return { kind: 'removed' };
 }
 
+/** 点空处时站都留着，再点路面可以接着加站。 */
 function tapBusTile(rt: BuildRuntime, tile: number, nowMs: number): TransitTapResult {
   const draft = (rt.transitDraft ??= createDraft('bus', null));
   draft.rejection = null;
   let result: TransitTapResult;
   if (draft.stops.includes(tile)) {
-    draft.isEditing = true;
     result = tapPlacedBusStop(draft, tile);
   } else if (!hasAnyRoad(rt, tile)) {
-    draft.isEditing = false;
     result = { kind: 'editing_ended' };
   } else {
-    draft.isEditing = true;
     const rejection = checkNewBusStop(rt, draft, tile, nowMs);
     if (rejection) return reject(rt, draft, rejection);
     draft.stops = [...draft.stops, tile];
