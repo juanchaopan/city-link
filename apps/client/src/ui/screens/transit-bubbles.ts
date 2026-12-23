@@ -10,7 +10,15 @@ import { createText } from '../text';
 import { tokens } from '../tokens';
 import { type BubbleContentResult, createBubbleTitle, stopPointerDown } from './bubble-parts';
 import { createHoldButton, type HoldButtonHandle } from './hold-button';
-import { createLineNumberChip, drawBrokenLinkBadge, drawLineColorDot } from './transport-icons';
+import { drawFreightBoxIcon } from './service-icons';
+import {
+  createLineNumberChip,
+  drawBrokenLinkBadge,
+  drawFreightStationIcon,
+  drawLineColorDot,
+  drawPassengerStationIcon,
+  drawTrainIcon,
+} from './transport-icons';
 import { drawPeopleIcon } from './zone-icons';
 
 const { color, fontSize, size, space } = tokens;
@@ -22,6 +30,9 @@ const CHIPS_PER_ROW = 4;
 const CHIP_ROW_STEP = CHIP_HEIGHT + space.s;
 const CARGO_BUBBLE_MIN_WIDTH = 150;
 const CARGO_BUBBLE_HEIGHT = 72;
+/** 气泡左边一列图标的中心，和图标右边文字的起点。 */
+const ICON_CENTER_X = space.m + 9;
+const ICON_TEXT_X = space.m + 26;
 
 export type TransitStopInspectInfo = Extract<TransportInspectResult, { kind: 'transit_stop' }>;
 type StopLineInfo = TransitStopInspectInfo['lines'][number];
@@ -73,20 +84,27 @@ function mountLineChips(
   return Math.ceil(lines.length / CHIPS_PER_ROW) * CHIP_ROW_STEP;
 }
 
-function mountLineInfo(content: Container, { line, name, dailyRiders }: StopLineInfo): void {
-  const icons = new Graphics();
-  drawLineColorDot(icons, space.m + 9, 22, transitLineColorOf(line));
-  const title = createBubbleTitle(name);
-  title.position.set(space.m + 26, 12);
-
-  drawPeopleIcon(icons, space.m + 9, 50);
-  const riders = createText(
-    line.suspended ? '每天' : `每天 ${formatPopulation(dailyRiders)}`,
+/** “每天多少”这一行的文字。 */
+function createAmountText(text: string): ReturnType<typeof createText> {
+  return createText(
+    text,
     { fill: color.brown, fontSize: fontSize.body, fontWeight: 'bold' },
     false,
   );
+}
+
+function mountLineInfo(content: Container, { line, name, dailyRiders }: StopLineInfo): void {
+  const icons = new Graphics();
+  drawLineColorDot(icons, ICON_CENTER_X, 22, transitLineColorOf(line));
+  const title = createBubbleTitle(name);
+  title.position.set(ICON_TEXT_X, 12);
+
+  drawPeopleIcon(icons, ICON_CENTER_X, 50);
+  const riders = createAmountText(
+    line.suspended ? '每天' : `每天 ${formatPopulation(dailyRiders)}`,
+  );
   riders.label = 'transit-line-riders';
-  riders.position.set(space.m + 26, 41);
+  riders.position.set(ICON_TEXT_X, 41);
   content.addChild(icons, title, riders);
   if (!line.suspended) return;
   const badge = new Graphics();
@@ -155,31 +173,34 @@ export function createTransitStopBubbleContent(
   };
 }
 
-/** 铁路线段、货运站和客运站的气泡：名字和每天的量；没连上时带断链图标。 */
-function createCargoBubble(
-  name: string,
-  titleText: string,
-  amountText: string,
-  isLinked: boolean,
-): BubbleContentResult {
-  const content = new Container();
-  content.label = name;
-  const title = createBubbleTitle(titleText);
-  title.position.set(space.l, space.m);
-  const amount = createText(
-    amountText,
-    { fill: color.brown, fontSize: fontSize.body, fontWeight: 'bold' },
-    false,
-  );
-  amount.position.set(space.l, 40);
-  content.addChild(title, amount);
+interface CargoBubbleParams {
+  /** 节点名。 */
+  readonly name: string;
+  readonly title: string;
+  readonly amount: string;
+  /** 没连上时在每天的量后面带断链图标。 */
+  readonly isLinked: boolean;
+  readonly drawIcons: (g: Graphics, x: number, titleY: number, amountY: number) => void;
+}
 
-  let right = space.l + Math.ceil(Math.max(title.width, amount.width));
-  if (!isLinked) {
+/** 铁路线段、货运站和客运站的气泡：两行都是图标加文字，上面是名字，下面是每天的量。 */
+function createCargoBubble(params: CargoBubbleParams): BubbleContentResult {
+  const content = new Container();
+  content.label = params.name;
+  const icons = new Graphics();
+  params.drawIcons(icons, ICON_CENTER_X, 22, 50);
+  const title = createBubbleTitle(params.title);
+  title.position.set(ICON_TEXT_X, 12);
+  const amount = createAmountText(params.amount);
+  amount.position.set(ICON_TEXT_X, 41);
+  content.addChild(icons, title, amount);
+
+  let right = ICON_TEXT_X + Math.ceil(Math.max(title.width, amount.width));
+  if (!params.isLinked) {
     const badge = new Graphics();
     badge.label = 'broken-link-badge';
     drawBrokenLinkBadge(badge, 0, 0);
-    badge.position.set(space.l + Math.ceil(amount.width) + space.l + 4, 50);
+    badge.position.set(ICON_TEXT_X + Math.ceil(amount.width) + space.l + 4, 50);
     content.addChild(badge);
     right = Math.max(right, badge.x + 12);
   }
@@ -192,24 +213,35 @@ function createCargoBubble(
 
 /** 铁路线段：每天经过的列车。 */
 export function createRailBubbleContent(dailyTrains: number): BubbleContentResult {
-  return createCargoBubble(
-    'rail-bubble-content',
-    '铁路',
-    `每天 ${formatPopulation(dailyTrains)} 趟`,
-    true,
-  );
+  return createCargoBubble({
+    name: 'rail-bubble-content',
+    title: '铁路',
+    amount: `每天 ${formatPopulation(dailyTrains)} 趟`,
+    isLinked: true,
+    drawIcons: (g, x, titleY, amountY) => {
+      drawTrainIcon(g, x, titleY, 0.75);
+      drawTrainIcon(g, x, amountY, 0.55);
+    },
+  });
 }
 
 /** 货运站写每天装卸的货，客运站写每天上下车的人。 */
 export function createRailStationBubbleContent(params: {
-  readonly name: string;
+  readonly title: string;
+  readonly isFreight: boolean;
   readonly dailyAmount: number;
   readonly isLinked: boolean;
 }): BubbleContentResult {
-  return createCargoBubble(
-    'rail-station-bubble-content',
-    params.name,
-    `每天 ${formatPopulation(params.dailyAmount)}`,
-    params.isLinked,
-  );
+  const drawStation = params.isFreight ? drawFreightStationIcon : drawPassengerStationIcon;
+  const drawLoad = params.isFreight ? drawFreightBoxIcon : drawPeopleIcon;
+  return createCargoBubble({
+    name: 'rail-station-bubble-content',
+    title: params.title,
+    amount: `每天 ${formatPopulation(params.dailyAmount)}`,
+    isLinked: params.isLinked,
+    drawIcons: (g, x, titleY, amountY) => {
+      drawStation(g, x, titleY, 0.75);
+      drawLoad(g, x, amountY);
+    },
+  });
 }

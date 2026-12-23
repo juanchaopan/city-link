@@ -4,6 +4,7 @@ import { collectTilesForRect } from '../../game/city-building-changes';
 import type { MapInspectResult, TransportInspectResult } from '../../game/build-controller';
 import type { FacilityInspectDetail } from '../../game/city-sim-bridge';
 import { collectLinkedStationTiles } from '../../game/rail-links';
+import { resolveCityFacilityName } from '../../game/transport-view';
 import { resolveRectCenterTile } from './build-host-anchors';
 import {
   type BuildHostRuntime,
@@ -99,7 +100,7 @@ export function openTransportBubble(
 export function openRailStationBubble(
   rt: BuildHostRuntime,
   { facility }: Extract<MapInspectResult, { kind: 'facility' }>,
-  detail: Extract<FacilityInspectDetail, { kind: 'generic' }>,
+  { connected }: Extract<FacilityInspectDetail, { kind: 'generic' }>,
 ): true {
   const isFreight = facility.subtype === 'rail_freight_station';
   const ownTiles = collectTilesForRect(facility);
@@ -107,10 +108,11 @@ export function openRailStationBubble(
     kind: 'facility',
     tile: resolveRectCenterTile(facility),
     built: createRailStationBubbleContent({
-      name: detail.name,
+      title: resolveCityFacilityName(facility, rt.simSession.getConfig()),
+      isFreight,
       dailyAmount: DAILY_EXTERNAL_TRAFFIC,
       // 货运站贴着路就能装卸；客运站要接上邻居的铁路网才有人坐
-      isLinked: isFreight && detail.connected,
+      isLinked: isFreight && connected,
     }),
   });
   rt.mapView?.setHighlightedEmptyZoneTiles(

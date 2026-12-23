@@ -37,7 +37,7 @@ function hasNonEmptySimSnapshot(snap: ReadonlyRoadRenderSnapshot): boolean {
   );
 }
 
-/** 有变化时把模拟快照交给地图；空城第一次有东西以前不交。 */
+/** 有变化时把模拟快照交给地图；空城第一次有东西以前不交，第一次交时整张图都画。 */
 export function syncSimSnapshotToMap(
   rt: BuildHostRuntime,
   simSnap: ReadonlyRoadRenderSnapshot,
@@ -48,7 +48,7 @@ export function syncSimSnapshotToMap(
     if (!hasNonEmptySimSnapshot(simSnap)) return;
     rt.syncedNonEmptySim = true;
     rt.lastSyncedSimVersion = simSnap.version;
-    rt.mapView.setSimSnapshot(simSnap, dirtyChunks.length > 0 ? dirtyChunks : undefined);
+    rt.mapView.setSimSnapshot(simSnap);
     return;
   }
   if (dirtyChunks.length === 0 && simSnap.version === rt.lastSyncedSimVersion) return;
