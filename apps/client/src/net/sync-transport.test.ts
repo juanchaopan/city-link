@@ -148,28 +148,31 @@ describe('拆包时消失的段和替换它们的段不分开', () => {
   const removedIds = idsFrom(1_000, 300);
   const stations = idsFrom(1, 45).map(makeStation);
 
-  // 排在前面的楼占掉第一份的大半，后面的整理结果放不进剩下的地方
-  const buildingsRemove = idsFrom(5_000, 1_000);
+  // 排在前面的设施移除占掉第一份的大半，后面的整理结果放不进剩下的地方
+  const objectsRemove = idsFrom(5_000, 1_000);
 
   it.each(TIDY_CASES)('$name整理结果整组放进同一份', ({ removeKey, upsertKey, merged }) => {
     const parts = split(
-      { buildingsRemove, [removeKey]: removedIds, ...merged, objectsUpsert: stations },
+      { objectsRemove, [removeKey]: removedIds, ...merged, objectsUpsert: stations },
       8_000,
     );
 
     const withRemoved = parts.filter((part) => part[removeKey].length > 0);
-    expect(parts.length).toBeGreaterThan(1);
+    expect(parts[0]?.[removeKey]).toEqual([]);
     expect(withRemoved.map((part) => part[removeKey].length)).toEqual([removedIds.length]);
     expect(withRemoved.map((part) => part[upsertKey].length)).toEqual([1]);
   });
 
-  it('整组单独一份也放不下时照样拆开，一项不丢', () => {
+  it('整组单独一份也放不下时，编号大的新段在前，移除在最后，一项不丢', () => {
     const railsUpsert = idsFrom(1, 30).map((id) => makeRail(id, 100));
     const parts = split({ railsRemove: removedIds, railsUpsert }, 6_000);
 
-    expect(parts.length).toBeGreaterThan(1);
+    const lastUpsert = parts.findLastIndex((part) => part.railsUpsert.length > 0);
+    const firstRemove = parts.findIndex((part) => part.railsRemove.length > 0);
+    expect(lastUpsert).toBeGreaterThan(0);
+    expect(firstRemove).toBeGreaterThanOrEqual(lastUpsert);
     expect(parts.flatMap((part) => part.railsRemove)).toEqual(removedIds);
-    expect(parts.flatMap((part) => part.railsUpsert)).toEqual(railsUpsert);
+    expect(parts.flatMap((part) => part.railsUpsert)).toEqual([...railsUpsert].reverse());
   });
 
   it('线路排在路和站后面，每份不超过协议允许的条数', () => {

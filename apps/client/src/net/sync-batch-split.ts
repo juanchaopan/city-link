@@ -12,57 +12,27 @@ import {
   type SyncSummaryReport,
   type TaxByClass,
 } from '@city-link/protocol';
-import { type ChangeArrayKey, countChangeItems, createEmptySyncChanges } from './sync-changes';
+import { createEmptySyncChanges } from './sync-changes';
+import {
+  estimateItemBytes,
+  exceedsItemLimits,
+  hasChangeItems,
+  MAX_BUILDINGS_PER_PART,
+  packChanges,
+  utf8ByteLength,
+} from './sync-chunk-pack';
+import { allocatePartMoney, type EstimateBuildCost } from './sync-part-cost';
+
+export { utf8ByteLength } from './sync-chunk-pack';
 
 const MAX_BATCH_ID_LENGTH = 64;
 const SAMPLE_SESSION_ID = 's'.repeat(64);
 const WORST_CASE_PART_NUM = 999;
 const WORST_CASE_CREDITS_APPLIED = 9_999_999_999;
 const WORST_CASE_MONEY_MAGNITUDE = 999_999_999_999;
+const WORST_CASE_FOREST_TILES = 65_536;
 const ZERO_TAX: TaxByClass = { residential: 0, commercial: 0, industrial: 0, agricultural: 0 };
 const EMPTY_SUMMARY: SyncSummaryReport = { unmetDemand: {}, throughRouteCongestion: [] };
-
-type CancelArrayKey = 'cancelledIds' | 'clientCancelledBorderConstructionIds';
-
-/** 一个数组字段，以及协议允许每批带的项数。 */
-interface ArraySpec {
-  readonly key: ChangeArrayKey;
-  readonly maxItems: number;
-}
-
-const BUILDING_UPSERT_MAX_ITEMS = 2_000;
-
-/**
- * 分批时写入各数组的顺序，每一组尽量放在同一批里。
- *
- * 路和铁轨整理时，消失的段和替换它们的段要在同一批到达，服务端才能用消失的格子抵扣造价；
- * 线路排在路和站后面，到达时它要停靠的路和站都已经在了。
- */
-const ARRAY_GROUPS: readonly (readonly ArraySpec[])[] = [
-  [{ key: 'buildingsRemove', maxItems: 2_000 }],
-  [{ key: 'transitLinesRemove', maxItems: 48 }],
-  [{ key: 'objectsRemove', maxItems: 1_000 }],
-  [{ key: 'zonePatches', maxItems: 2_048 }],
-  [
-    { key: 'roadsRemove', maxItems: 2_000 },
-    { key: 'roadsUpsert', maxItems: 2_000 },
-  ],
-  [
-    { key: 'railsRemove', maxItems: 2_000 },
-    { key: 'railsUpsert', maxItems: 2_000 },
-  ],
-  [{ key: 'objectsUpsert', maxItems: 1_000 }],
-  [{ key: 'transitLinesUpsert', maxItems: 48 }],
-  [{ key: 'constructionsUpsert', maxItems: 500 }],
-  [{ key: 'buildingsUpsert', maxItems: BUILDING_UPSERT_MAX_ITEMS }],
-];
-
-const ARRAY_SPECS = ARRAY_GROUPS.flat();
-
-const CANCEL_ARRAY_SPECS: readonly { key: CancelArrayKey; maxItems: number }[] = [
-  { key: 'cancelledIds', maxItems: 500 },
-  { key: 'clientCancelledBorderConstructionIds', maxItems: 500 },
-];
 
 /** 待入队的单次逻辑同步草稿（超 256 KB 时自动拆为多个有序分批）。 */
 export interface SyncBatchDraft {
@@ -104,31 +74,6 @@ export interface QueuedSyncBatch {
   readonly immediateOps?: ImmediateOp[];
 }
 
-function isSurrogatePairAt(text: string, idx: number, code: number): boolean {
-  if (code < 0xd800 || code > 0xdbff || idx + 1 >= text.length) return false;
-  const next = text.charCodeAt(idx + 1);
-  return next >= 0xdc00 && next <= 0xdfff;
-}
-
-/** 纯 TypeScript UTF-8 字节长度估算（无 Node Buffer / DOM 依赖，两端与微信一致）。 */
-export function utf8ByteLength(text: string): number {
-  let bytes = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) {
-      bytes += 1;
-    } else if (code < 0x800) {
-      bytes += 2;
-    } else if (isSurrogatePairAt(text, i, code)) {
-      bytes += 4;
-      i += 1;
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
-}
-
 function formatPartBatchId(baseBatchId: string, partIndex: number, partCount: number): string {
   if (partCount <= 1) return baseBatchId.slice(0, MAX_BATCH_ID_LENGTH);
   const suffix = `:p${String(partIndex)}`;
@@ -154,26 +99,16 @@ function estimateBatchRequestBytes(cityId: string, batch: QueuedSyncBatch): numb
   return utf8ByteLength(JSON.stringify(envelope));
 }
 
-function attachTailChangeScalars(changes: SyncChanges, source: SyncChanges): SyncChanges {
-  return {
-    ...changes,
-    clearedForestTiles: source.clearedForestTiles,
-    opLogCount: source.opLogCount,
-    opLogDigest: source.opLogDigest,
-  };
-}
-
 function buildTailBatch(
   draft: SyncBatchDraft,
   changes: SyncChanges,
   baseBatchId: string,
   sentAt: number,
-  options?: { baselineRebuild?: BaselineRebuild; includeChangesScalars?: boolean },
+  options?: { baselineRebuild?: BaselineRebuild; includeOpLog?: boolean },
 ): QueuedSyncBatch {
+  const { opLogCount, opLogDigest } = draft.changes;
   const effectiveChanges =
-    options?.includeChangesScalars === false
-      ? changes
-      : attachTailChangeScalars(changes, draft.changes);
+    options?.includeOpLog === false ? changes : { ...changes, opLogCount, opLogDigest };
   const baselineRebuild =
     options && 'baselineRebuild' in options ? options.baselineRebuild : draft.baselineRebuild;
   return {
@@ -219,107 +154,19 @@ function buildIntermediateBatch(
   };
 }
 
-function hasChunkItems(changes: SyncChanges): boolean {
-  return (
-    ARRAY_SPECS.some(({ key }) => countChangeItems(changes, key) > 0) ||
-    CANCEL_ARRAY_SPECS.some(({ key }) => changes.constructionsCancel[key].length > 0)
-  );
-}
-
-function exceedsProtocolArrayLimits(changes: SyncChanges): boolean {
-  return (
-    ARRAY_SPECS.some(({ key, maxItems }) => countChangeItems(changes, key) > maxItems) ||
-    CANCEL_ARRAY_SPECS.some(
-      ({ key, maxItems }) => changes.constructionsCancel[key].length > maxItems,
-    )
-  );
-}
-
-interface ChunkAccumulator {
-  chunks: SyncChanges[];
-  current: SyncChanges;
-  currentBytes: number;
-  readonly baseBytes: number;
-  readonly maxBytes: number;
-}
-
-function startNextChunk(acc: ChunkAccumulator): void {
-  acc.chunks.push(acc.current);
-  acc.current = createEmptySyncChanges();
-  acc.currentBytes = acc.baseBytes;
-}
-
-function estimateItemBytes(item: unknown): number {
-  return utf8ByteLength(JSON.stringify(item)) + 1;
-}
-
-function appendArrayItems(
-  acc: ChunkAccumulator,
-  items: readonly unknown[],
-  maxItems: number,
-  getTargetArray: (chunk: SyncChanges) => unknown[],
-): void {
-  for (const item of items) {
-    const itemBytes = estimateItemBytes(item);
-    const overBytes = hasChunkItems(acc.current) && acc.currentBytes + itemBytes > acc.maxBytes;
-    if (overBytes || getTargetArray(acc.current).length >= maxItems) startNextChunk(acc);
-    getTargetArray(acc.current).push(item);
-    acc.currentBytes += itemBytes;
-  }
-}
-
-/** 一组数组放不进当前批剩下的地方、但单独一批放得下时，先另起一批，让这一组不被切开。 */
-function reserveChunkForGroup(
-  acc: ChunkAccumulator,
-  source: SyncChanges,
-  group: readonly ArraySpec[],
-): void {
-  if (group.some(({ key }) => countChangeItems(source, key) === 0)) return;
-  if (group.some(({ key, maxItems }) => countChangeItems(source, key) > maxItems)) return;
-  const groupBytes = group
-    .flatMap(({ key }): readonly unknown[] => source[key] ?? [])
-    .reduce<number>((sum, item) => sum + estimateItemBytes(item), 0);
-  const fitsCurrent = acc.currentBytes + groupBytes <= acc.maxBytes;
-  const fitsEmpty = acc.baseBytes + groupBytes <= acc.maxBytes;
-  if (!fitsCurrent && fitsEmpty && hasChunkItems(acc.current)) startNextChunk(acc);
-}
-
-function splitChangesPayload(
-  source: SyncChanges,
-  baseBytes: number,
-  maxBytes: number,
-): SyncChanges[] {
-  const acc: ChunkAccumulator = {
-    chunks: [],
-    current: createEmptySyncChanges(),
-    currentBytes: baseBytes,
-    baseBytes,
-    maxBytes,
-  };
-
-  for (const group of ARRAY_GROUPS) {
-    if (group.length > 1) reserveChunkForGroup(acc, source, group);
-    for (const { key, maxItems } of group) {
-      appendArrayItems(acc, source[key] ?? [], maxItems, (chunk) => (chunk[key] ??= []));
-    }
-  }
-  for (const { key, maxItems } of CANCEL_ARRAY_SPECS) {
-    const items = source.constructionsCancel[key];
-    appendArrayItems(acc, items, maxItems, (chunk) => chunk.constructionsCancel[key]);
-  }
-  if (hasChunkItems(acc.current) || acc.chunks.length === 0) {
-    acc.chunks.push(acc.current);
-  }
-  return acc.chunks;
-}
-
 function estimateWorstIntermediateBytes(
   cityId: string,
   draft: SyncBatchDraft,
   sentAt: number,
   baselineRebuild?: BaselineRebuild,
 ): number {
-  const sample = buildIntermediateBatch(draft, createEmptySyncChanges(), sentAt, baselineRebuild);
+  const emptyChanges: SyncChanges = {
+    ...createEmptySyncChanges(),
+    transitLinesUpsert: [],
+    transitLinesRemove: [],
+    clearedForestTiles: WORST_CASE_FOREST_TILES,
+  };
+  const sample = buildIntermediateBatch(draft, emptyChanges, sentAt, baselineRebuild);
   return estimateBatchRequestBytes(cityId, {
     ...sample,
     moneyDelta: -WORST_CASE_MONEY_MAGNITUDE,
@@ -335,7 +182,7 @@ function packBuildingsForHeadPart(
   const headBuildings: SyncBuilding[] = [];
   let currentBytes = initialBytes;
   for (const building of buildings) {
-    if (headBuildings.length >= BUILDING_UPSERT_MAX_ITEMS) break;
+    if (headBuildings.length >= MAX_BUILDINGS_PER_PART) break;
     const itemBytes = estimateItemBytes(building);
     if (currentBytes + itemBytes > maxBytes) break;
     headBuildings.push(building);
@@ -348,11 +195,11 @@ function splitBaselineRebuildParts(params: {
   cityId: string;
   draft: SyncBatchDraft;
   sentAt: number;
-  changeBaseBytes: number;
+  changeCapacity: number;
   maxBytes: number;
   rebuild: BaselineRebuild;
 }): { headPart: QueuedSyncBatch; overflowChanges: SyncChanges[]; fallbackToCloudSave: boolean } {
-  const { cityId, draft, sentAt, changeBaseBytes, maxBytes, rebuild } = params;
+  const { cityId, draft, sentAt, changeCapacity, maxBytes, rebuild } = params;
   const nonBuildingFull: SyncChanges = { ...rebuild.fullChanges, buildingsUpsert: [] };
   const buildHead = (fullChanges: SyncChanges): QueuedSyncBatch =>
     buildIntermediateBatch(draft, createEmptySyncChanges(), sentAt, {
@@ -366,7 +213,7 @@ function splitBaselineRebuildParts(params: {
     fullChanges: nonBuildingFull,
   });
 
-  if (exceedsProtocolArrayLimits(nonBuildingFull) || headBaseBytes > maxBytes) {
+  if (exceedsItemLimits(nonBuildingFull) || headBaseBytes > maxBytes) {
     return {
       headPart: buildHead(createEmptySyncChanges()),
       overflowChanges: [],
@@ -381,10 +228,9 @@ function splitBaselineRebuildParts(params: {
   );
   const overflowChanges =
     overflowBuildings.length > 0
-      ? splitChangesPayload(
+      ? packChanges(
           { ...createEmptySyncChanges(), buildingsUpsert: overflowBuildings },
-          changeBaseBytes,
-          maxBytes,
+          changeCapacity,
         )
       : [];
   return {
@@ -402,59 +248,24 @@ function appendTailChangePart(params: {
   baseBatchId: string;
   sentAt: number;
   maxBytes: number;
-  includeChangesScalars: boolean;
+  includeOpLog: boolean;
 }): void {
-  const { parts, cityId, draft, lastChunk, baseBatchId, sentAt, maxBytes, includeChangesScalars } =
-    params;
+  const { parts, cityId, draft, lastChunk, baseBatchId, sentAt, maxBytes, includeOpLog } = params;
   const mergedTail = buildTailBatch(draft, lastChunk, 'p'.repeat(MAX_BATCH_ID_LENGTH), sentAt, {
     baselineRebuild: undefined,
-    includeChangesScalars,
+    includeOpLog,
   });
-  if (hasChunkItems(lastChunk) && estimateBatchRequestBytes(cityId, mergedTail) > maxBytes) {
+  if (hasChangeItems(lastChunk) && estimateBatchRequestBytes(cityId, mergedTail) > maxBytes) {
     parts.push(buildIntermediateBatch(draft, lastChunk, sentAt));
     parts.push(
       buildTailBatch(draft, createEmptySyncChanges(), baseBatchId, sentAt, {
         baselineRebuild: undefined,
-        includeChangesScalars,
+        includeOpLog,
       }),
     );
     return;
   }
   parts.push(mergedTail);
-}
-
-function applyPartCostAllocation(
-  parts: QueuedSyncBatch[],
-  draft: SyncBatchDraft,
-  estimateChangesBuildCost?: (changes: SyncChanges) => number,
-): QueuedSyncBatch[] {
-  if (parts.length <= 1 || !estimateChangesBuildCost) return parts;
-
-  let remainingExpense = Math.max(0, draft.expenseReported);
-  let allocatedExpense = 0;
-  const lastIdx = parts.length - 1;
-
-  return parts.map((part, idx) => {
-    if (idx < lastIdx) {
-      if (!hasChunkItems(part.changes)) return part;
-      const estimated = Math.max(0, Math.floor(estimateChangesBuildCost(part.changes)));
-      const partCost = Math.min(remainingExpense, estimated);
-      remainingExpense -= partCost;
-      allocatedExpense += partCost;
-      return {
-        ...part,
-        moneyDelta: -partCost,
-        expenseReported: partCost,
-        taxReportedByClass: { ...ZERO_TAX },
-        xpDelta: 0,
-      };
-    }
-    return {
-      ...part,
-      moneyDelta: draft.moneyDelta + allocatedExpense,
-      expenseReported: draft.expenseReported - allocatedExpense,
-    };
-  });
 }
 
 function canSendAsSingleBatch(
@@ -463,10 +274,8 @@ function canSendAsSingleBatch(
   whole: QueuedSyncBatch,
   maxBytes: number,
 ): boolean {
-  if (exceedsProtocolArrayLimits(draft.changes)) return false;
-  if (draft.baselineRebuild && exceedsProtocolArrayLimits(draft.baselineRebuild.fullChanges)) {
-    return false;
-  }
+  if (exceedsItemLimits(draft.changes)) return false;
+  if (draft.baselineRebuild && exceedsItemLimits(draft.baselineRebuild.fullChanges)) return false;
   return estimateBatchRequestBytes(cityId, whole) <= maxBytes;
 }
 
@@ -490,7 +299,7 @@ function tryBuildCloudFallbackBatch(params: {
         creditsApplied: rebuild.creditsApplied,
         fullChanges: createEmptySyncChanges(),
       },
-      includeChangesScalars: false,
+      includeOpLog: false,
     },
   );
   return estimateBatchRequestBytes(cityId, singleFallback) <= maxBytes ? singleFallback : null;
@@ -502,15 +311,13 @@ function appendChangeChunksToParts(params: {
   draft: SyncBatchDraft;
   overflowChanges: readonly SyncChanges[];
   hasDraftChanges: boolean;
-  changeBaseBytes: number;
+  changeCapacity: number;
   baseBatchId: string;
   sentAt: number;
   maxBytes: number;
 }): void {
-  const { parts, cityId, draft, overflowChanges, hasDraftChanges, changeBaseBytes } = params;
-  const draftChunks = hasDraftChanges
-    ? splitChangesPayload(draft.changes, changeBaseBytes, params.maxBytes)
-    : [];
+  const { parts, cityId, draft, overflowChanges, hasDraftChanges, changeCapacity } = params;
+  const draftChunks = hasDraftChanges ? packChanges(draft.changes, changeCapacity) : [];
   const allChangeChunks = [...overflowChanges, ...draftChunks];
   for (const chunk of allChangeChunks.slice(0, -1)) {
     parts.push(buildIntermediateBatch(draft, chunk, params.sentAt));
@@ -523,7 +330,7 @@ function appendChangeChunksToParts(params: {
     baseBatchId: params.baseBatchId,
     sentAt: params.sentAt,
     maxBytes: params.maxBytes,
-    includeChangesScalars: hasDraftChanges || !draft.baselineRebuild,
+    includeOpLog: hasDraftChanges || !draft.baselineRebuild,
   });
 }
 
@@ -531,9 +338,11 @@ function finalizeSplitParts(
   parts: QueuedSyncBatch[],
   draft: SyncBatchDraft,
   baseBatchId: string,
-  estimateChangesBuildCost?: (changes: SyncChanges) => number,
+  estimateChangesBuildCost?: EstimateBuildCost,
 ): QueuedSyncBatch[] {
-  const allocated = applyPartCostAllocation(parts, draft, estimateChangesBuildCost);
+  const allocated = estimateChangesBuildCost
+    ? allocatePartMoney(parts, draft, estimateChangesBuildCost)
+    : parts;
   const total = allocated.length;
   return allocated.map((part, idx) => ({
     ...part,
@@ -550,7 +359,7 @@ export function splitSyncBatch(params: {
   baseBatchId: string;
   sentAt: number;
   maxRequestBytes?: number;
-  estimateChangesBuildCost?: (changes: SyncChanges) => number;
+  estimateChangesBuildCost?: EstimateBuildCost;
 }): QueuedSyncBatch[] {
   const { cityId, draft, baseBatchId, sentAt, estimateChangesBuildCost } = params;
   const maxBytes = params.maxRequestBytes ?? MAX_SYNC_REQUEST_BYTES;
@@ -561,12 +370,12 @@ export function splitSyncBatch(params: {
   }
 
   const parts: QueuedSyncBatch[] = [];
-  const hasDraftChanges = hasChunkItems(draft.changes);
-  const changeBaseBytes = estimateWorstIntermediateBytes(cityId, draft, sentAt);
+  const hasDraftChanges = hasChangeItems(draft.changes);
+  const changeCapacity = maxBytes - estimateWorstIntermediateBytes(cityId, draft, sentAt);
   let overflowChanges: SyncChanges[] = [];
   if (draft.baselineRebuild) {
     const common = { cityId, draft, sentAt, maxBytes, rebuild: draft.baselineRebuild };
-    const rebuildSplit = splitBaselineRebuildParts({ ...common, changeBaseBytes });
+    const rebuildSplit = splitBaselineRebuildParts({ ...common, changeCapacity });
     if (rebuildSplit.fallbackToCloudSave && !hasDraftChanges) {
       const single = tryBuildCloudFallbackBatch({ ...common, baseBatchId });
       if (single) return [single];
@@ -581,7 +390,7 @@ export function splitSyncBatch(params: {
     draft,
     overflowChanges,
     hasDraftChanges,
-    changeBaseBytes,
+    changeCapacity,
     baseBatchId,
     sentAt,
     maxBytes,
