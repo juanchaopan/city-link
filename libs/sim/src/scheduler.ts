@@ -4,7 +4,8 @@
  * 按优先级调度三类任务：
  * 1. realtime（每帧优先）：整理首尾相接的路和铁轨、工程完工、拆除撤销期满生效、搬空楼到期移除、
  *    脏路网重建、线路改道和暂停；
- * 2. hourly（跨游戏整点入队）：按步分片，超帧预算留待下一帧续跑；
+ * 2. hourly（跨游戏整点入队）：按步分片，超帧预算留待下一帧续跑；一个小时的步骤后面还可以跟
+ *    分片任务，一个任务可以跨很多帧，没做完就挡在下一个小时的步骤前面；
  * 3. daily（按 24 个游戏小时槽位分摊）：在当帧整点队列清空后按剩余预算分片执行。
  *
  * 严禁内部直接读取 Date，帧耗时完全由调用方注入的纯数字时钟回调 `nowMs` 度量。
@@ -58,6 +59,13 @@ import { refreshTransitLines } from './transit-refresh';
 
 /** 默认每帧模拟时间预算（毫秒）。 */
 export const DEFAULT_FRAME_BUDGET_MS = 4;
+
+/**
+ * 分片任务每帧最多用的时间（毫秒）。
+ *
+ * 一个游戏小时有几千帧，慢慢做也来得及；后面还排着步骤时（例如离线补算）不受这个限制。
+ */
+const TASK_SLICE_MS = 1;
 
 /** 工程完工结构化事件（供 UI 提示及后续 #34 站内信消费）。 */
 export interface ConstructionCompletedEvent {
@@ -150,6 +158,13 @@ export interface SimTaskContext {
 /** 实时/整点/全天步骤处理器签名。 */
 export type SimStepHandler = (ctx: SimTaskContext) => void;
 
+/**
+ * 跨帧分片任务：做到 `hasTime` 返回 false 就停下，返回是否已全部做完；没做完时下一帧接着调用。
+ *
+ * 每次调用至少要推进一点，进度要能随存档保存或从头重算。
+ */
+export type SimSlicedTask = (ctx: SimTaskContext, hasTime: () => boolean) => boolean;
+
 /** 构造 SimScheduler 的配置项。 */
 export interface SimSchedulerOptions {
   /** 单调毫秒时钟回调（不直接读取 Date）。 */
@@ -164,8 +179,10 @@ export interface SimSchedulerOptions {
 export interface SimTickResult {
   readonly events: SimSchedulerEvent[];
   readonly realtimeCompleted: boolean;
+  /** 本帧做完的整点步骤数，不含分片任务。 */
   readonly hourlyStepsRun: number;
   readonly dailyStepsRun: number;
+  /** 整点队列里还没做完的步骤和分片任务数。 */
   readonly pendingHourlySteps: number;
   readonly pendingDailySteps: number;
   readonly budgetExhausted: boolean;
@@ -177,9 +194,14 @@ interface RegisteredStep {
   readonly run: SimStepHandler;
 }
 
+interface RegisteredTask {
+  readonly name: string;
+  readonly runSlice: SimSlicedTask;
+}
+
 interface QueuedStep {
   readonly gameHour: number;
-  readonly step: RegisteredStep;
+  readonly step: RegisteredStep | RegisteredTask;
 }
 
 /** 处理到期工程时共用的时刻、配置和累计结果。 */
@@ -596,6 +618,7 @@ export class SimScheduler {
   private readonly config: BalanceConfig;
   private readonly realtimeHandlers: RegisteredStep[] = [];
   private readonly hourlyHandlers: RegisteredStep[] = [];
+  private readonly hourlyTasks: RegisteredTask[] = [];
   private readonly dailySlots: RegisteredStep[][];
   private readonly hourlyQueue: QueuedStep[] = [];
   private readonly dailyQueue: QueuedStep[] = [];
@@ -620,6 +643,11 @@ export class SimScheduler {
     this.hourlyHandlers.push({ name, run });
   }
 
+  /** 注册跨帧分片任务，每个小时排在全部整点步骤之后做一次。 */
+  registerHourlyTask(name: string, runSlice: SimSlicedTask): void {
+    this.hourlyTasks.push({ name, runSlice });
+  }
+
   /** 注册全天 24 小时分摊槽位（`0 <= hourSlot < gameHoursPerDay`）的处理器。 */
   registerDailyStep(hourSlot: number, name: string, run: SimStepHandler): void {
     const hoursPerDay = this.dailySlots.length;
@@ -636,7 +664,7 @@ export class SimScheduler {
     this.hourlyQueue.length = 0;
     this.dailyQueue.length = 0;
     this.completedConstructionIds.clear();
-    this.lastGameHour = gameHourOf(state.simTime, this.config.time.calendar.secPerGameHour);
+    this.startAtHour(gameHourOf(state.simTime, this.config.time.calendar.secPerGameHour));
   }
 
   /** 查询当前待续跑的整点/全天队列深度。 */
@@ -644,26 +672,33 @@ export class SimScheduler {
     return { hourly: this.hourlyQueue.length, daily: this.dailyQueue.length };
   }
 
+  /** 从某个小时开始；这个小时的分片任务可能在存档时还没做完，要补排一次。 */
+  private startAtHour(gameHour: number): void {
+    this.lastGameHour = gameHour;
+    this.enqueueHourly(gameHour, this.hourlyTasks);
+  }
+
+  private enqueueHourly(gameHour: number, steps: readonly QueuedStep['step'][]): void {
+    for (const step of steps) this.hourlyQueue.push({ gameHour, step });
+  }
+
   private enqueueCrossedHours(state: CitySimState, deltaSimSec: number): number {
     const secPerHour = this.config.time.calendar.secPerGameHour;
     const hoursPerDay = this.dailySlots.length;
-    this.lastGameHour ??= gameHourOf(state.simTime, secPerHour);
+    if (this.lastGameHour === null) this.startAtHour(gameHourOf(state.simTime, secPerHour));
     if (deltaSimSec > 0) {
       state.simTime += deltaSimSec;
     }
     const currentHour = gameHourOf(state.simTime, secPerHour);
-    if (currentHour > this.lastGameHour) {
-      for (let h = this.lastGameHour + 1; h <= currentHour; h++) {
-        for (const step of this.hourlyHandlers) {
-          this.hourlyQueue.push({ gameHour: h, step });
-        }
-        const slot = this.dailySlots[h % hoursPerDay] ?? [];
-        for (const step of slot) {
-          this.dailyQueue.push({ gameHour: h, step });
-        }
+    const lastGameHour = this.lastGameHour ?? currentHour;
+    for (let h = lastGameHour + 1; h <= currentHour; h++) {
+      this.enqueueHourly(h, this.hourlyHandlers);
+      this.enqueueHourly(h, this.hourlyTasks);
+      for (const step of this.dailySlots[h % hoursPerDay] ?? []) {
+        this.dailyQueue.push({ gameHour: h, step });
       }
-      this.lastGameHour = currentHour;
     }
+    this.lastGameHour = Math.max(lastGameHour, currentHour);
     return currentHour;
   }
 
@@ -712,22 +747,45 @@ export class SimScheduler {
     }
   }
 
+  /** 做一片分片任务，返回是否已全部做完；后面还排着步骤时可以用完这一帧剩下的时间。 */
+  private runTaskSlice(
+    task: RegisteredTask,
+    ctx: SimTaskContext,
+    frameStartMs: number,
+    hasStepsBehind: boolean,
+  ): boolean {
+    const sliceStartMs = this.nowMs();
+    return task.runSlice(
+      ctx,
+      () =>
+        this.hasFrameTime(frameStartMs) &&
+        (hasStepsBehind || this.nowMs() - sliceStartMs < TASK_SLICE_MS),
+    );
+  }
+
   private drainQueueWithinBudget(
     queue: QueuedStep[],
     frameStartMs: number,
     ctx: SimTaskContext,
   ): { runCount: number; budgetExhausted: boolean } {
     let runCount = 0;
-    while (queue.length > 0) {
+    for (let next = queue[0]; next; next = queue[0]) {
       if (!this.hasFrameTime(frameStartMs)) {
         return { runCount, budgetExhausted: true };
       }
-      const next = queue.shift();
-      if (!next) break;
-      next.step.run({ ...ctx, gameHour: next.gameHour });
-      runCount += 1;
+      const { gameHour, step } = next;
+      const stepCtx = { ...ctx, gameHour };
+      if ('runSlice' in step) {
+        const hasStepsBehind = queue.some((queued) => queued.gameHour > gameHour);
+        if (!this.runTaskSlice(step, stepCtx, frameStartMs, hasStepsBehind)) break;
+        queue.shift();
+      } else {
+        queue.shift();
+        step.run(stepCtx);
+        runCount += 1;
+      }
     }
-    return { runCount, budgetExhausted: false };
+    return { runCount, budgetExhausted: !this.hasFrameTime(frameStartMs) && queue.length > 0 };
   }
 
   /**
