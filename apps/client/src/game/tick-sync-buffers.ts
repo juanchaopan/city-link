@@ -4,6 +4,7 @@ import type {
   SyncFacilityObject,
   SyncRailSegment,
   SyncRoadSegment,
+  SyncTransitLine,
   ZonePatch,
 } from '@city-link/protocol';
 import {
@@ -19,7 +20,7 @@ import {
 } from './city-sim-helpers';
 
 /** 拆除或清退到期的对象种类。 */
-export type ExpiringObjectKind = 'road' | 'facility' | 'building' | 'rail';
+export type ExpiringObjectKind = 'road' | 'facility' | 'building' | 'rail' | 'transit_line';
 
 /** 四档学历或星级各一个数。 */
 export type FourTierCounts = [number, number, number, number];
@@ -35,6 +36,8 @@ export interface TickSyncBuffers {
   readonly objectsRemove: number[];
   readonly buildingsUpsert: SyncBuilding[];
   readonly buildingsRemove: number[];
+  readonly transitLinesUpsert: SyncTransitLine[];
+  readonly transitLinesRemove: number[];
   readonly buildingsUpsertIds: Set<number>;
   readonly buildingsRemoveIds: Set<number>;
   workersByEdu: Map<number, FourTierCounts> | null;
@@ -51,6 +54,8 @@ const TICK_SYNC_ARRAY_KEYS = [
   'objectsRemove',
   'buildingsUpsert',
   'buildingsRemove',
+  'transitLinesUpsert',
+  'transitLinesRemove',
 ] as const;
 
 /** 创建一帧用的空缓冲。 */
@@ -65,6 +70,8 @@ export function createTickSyncBuffers(): TickSyncBuffers {
     objectsRemove: [],
     buildingsUpsert: [],
     buildingsRemove: [],
+    transitLinesUpsert: [],
+    transitLinesRemove: [],
     buildingsUpsertIds: new Set<number>(),
     buildingsRemoveIds: new Set<number>(),
     workersByEdu: null,
@@ -112,13 +119,19 @@ export function pushUniqueBuildingRemove(buf: TickSyncBuffers, id: number): void
   buf.buildingsRemove.push(id);
 }
 
-/** 登记一个完工的对象。 */
-export function recordCompletion(
+/** 登记一条线路的最新样子；同一帧里又有变化时用后一次的。 */
+function pushTransitLineUpsert(buf: TickSyncBuffers, line: SyncTransitLine): void {
+  const copy = { ...line, stops: [...line.stops], path: [...line.path] };
+  const known = buf.transitLinesUpsert.findIndex(({ id }) => id === line.id);
+  if (known >= 0) buf.transitLinesUpsert[known] = copy;
+  else buf.transitLinesUpsert.push(copy);
+}
+
+function recordTrackCompletion(
   state: CitySimState,
   objectId: number,
   buf: TickSyncBuffers,
-  config: BalanceConfig,
-): void {
+): boolean {
   const road = getRoadSegment(state, objectId);
   if (road) {
     buf.roadsUpsert.push({
@@ -128,6 +141,24 @@ export function recordCompletion(
       tiles: [...road.tiles],
       length: road.length,
     });
+    return true;
+  }
+  const rail = state.rails.get(objectId);
+  if (rail) buf.railsUpsert.push({ ...rail, tiles: [...rail.tiles] });
+  return rail !== undefined;
+}
+
+/** 登记一个完工的对象。 */
+export function recordCompletion(
+  state: CitySimState,
+  objectId: number,
+  buf: TickSyncBuffers,
+  config: BalanceConfig,
+): void {
+  if (recordTrackCompletion(state, objectId, buf)) return;
+  const line = state.transitLines.get(objectId);
+  if (line) {
+    pushTransitLineUpsert(buf, line);
     return;
   }
   const fac = state.facilities.get(objectId);
@@ -145,14 +176,18 @@ export function recordDemolitionRemoval(
   objectId: number,
   buf: TickSyncBuffers,
 ): boolean {
-  if (kind === 'road') {
-    buf.roadsRemove.push(objectId);
-    return true;
+  if (kind === 'building') {
+    pushUniqueBuildingRemove(buf, objectId);
+    return false;
   }
-  if (kind === 'facility') buf.objectsRemove.push(objectId);
-  else if (kind === 'building') pushUniqueBuildingRemove(buf, objectId);
-  else buf.railsRemove.push(objectId);
-  return false;
+  const removals = {
+    road: buf.roadsRemove,
+    rail: buf.railsRemove,
+    facility: buf.objectsRemove,
+    transit_line: buf.transitLinesRemove,
+  };
+  removals[kind].push(objectId);
+  return kind === 'road';
 }
 
 /**
@@ -167,6 +202,23 @@ export function recordLinesTidied(
   buf.railsRemove.push(...ev.railsRemove);
   for (const road of ev.roadsUpsert) buf.roadsUpsert.push({ ...road, tiles: [...road.tiles] });
   for (const rail of ev.railsUpsert) buf.railsUpsert.push({ ...rail, tiles: [...rail.tiles] });
+}
+
+/** 登记线路完工、改道、暂停或恢复，以及随之开通和拆掉的地铁站。 */
+export function recordTransitLinesChanged(
+  state: CitySimState,
+  ev: Extract<SimSchedulerEvent, { type: 'transit_lines_changed' }>,
+  buf: TickSyncBuffers,
+): void {
+  for (const id of ev.lineIds) {
+    const line = state.transitLines.get(id);
+    if (line) pushTransitLineUpsert(buf, line);
+  }
+  for (const id of ev.activatedStationIds) {
+    const station = state.facilities.get(id);
+    if (station) buf.objectsUpsert.push({ ...station });
+  }
+  buf.objectsRemove.push(...ev.removedStationIds);
 }
 
 /** 注意：长楼清除已预付森林格绝不写入 `clearedForestTiles`，由服务端按划区清林抵扣核对。 */

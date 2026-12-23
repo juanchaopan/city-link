@@ -1,14 +1,13 @@
-import {
-  type BudgetByService,
-  type CitySyncResult,
-  type ErrorCode,
-  type ImmediateOp,
-  type MaintenanceStatus,
-  MAX_CREDIT_LIST_LIMIT,
-  type PendingCredit,
-  type SyncChanges,
-  type SyncSummaryReport,
-  type TaxByClass,
+import type {
+  BudgetByService,
+  CitySyncResult,
+  ErrorCode,
+  ImmediateOp,
+  MaintenanceStatus,
+  PendingCredit,
+  SyncChanges,
+  SyncSummaryReport,
+  TaxByClass,
 } from '@city-link/protocol';
 import {
   BALANCE_CONFIG_V1,
@@ -22,7 +21,6 @@ import {
   createEmptySyncChanges,
   createSyncQueue,
   type QueuedSyncBatch,
-  splitSyncBatch,
   type SyncBatchDraft,
   type SyncQueue,
 } from '../net/sync-queue';
@@ -35,6 +33,13 @@ import {
   type SaveManager,
 } from './save-manager';
 import { createStore, type Store } from './store';
+import {
+  createBaselineRebuildDraft,
+  EMPTY_SUMMARY,
+  fetchAllUnappliedCredits,
+  sumCreditsAfterBaseline,
+  ZERO_TAX,
+} from './sync-baseline';
 
 export type ConnectionStatus = 'online' | 'offline' | 'maintenance';
 export type UpdatePromptMode = 'none' | 'optional' | 'required';
@@ -158,9 +163,6 @@ export interface SyncController {
   setUpdateRequired(reason: 'client_outdated' | 'config_outdated'): void;
 }
 
-const ZERO_TAX: TaxByClass = { residential: 0, commercial: 0, industrial: 0, agricultural: 0 };
-const EMPTY_SUMMARY: SyncSummaryReport = { unmetDemand: {}, throughRouteCongestion: [] };
-
 interface SyncControllerRuntime {
   readonly options: SyncControllerOptions;
   readonly now: () => number;
@@ -261,6 +263,10 @@ function toSyncClientError(error: unknown): GameClientError {
   return new GameClientError({ kind: 'network', message, cause: error });
 }
 
+function isControllerDisposed(rt: SyncControllerRuntime): boolean {
+  return rt.disposed;
+}
+
 function isRunInvalidated(
   rt: SyncControllerRuntime,
   epoch: number,
@@ -293,25 +299,6 @@ function mergeChanges(partial?: Partial<SyncChanges>): SyncChanges {
     ...base,
     ...partial,
     constructionsCancel: partial.constructionsCancel ?? base.constructionsCancel,
-  };
-}
-
-function buildFullChangesFromSave(save: CitySaveData): SyncChanges {
-  return {
-    zonePatches: save.zonePatches,
-    buildingsUpsert: save.buildings,
-    buildingsRemove: [],
-    roadsUpsert: save.roads,
-    roadsRemove: [],
-    railsUpsert: save.rails,
-    railsRemove: [],
-    objectsUpsert: save.objects,
-    objectsRemove: [],
-    constructionsUpsert: save.constructions,
-    constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
-    clearedForestTiles: save.localState.clearedForestTiles,
-    opLogCount: 0,
-    opLogDigest: 'baseline-rebuild',
   };
 }
 
@@ -481,108 +468,6 @@ function handleFatalSyncError(rt: SyncControllerRuntime, error: GameClientError)
   rt.options.onFatalError?.(error);
 }
 
-async function fetchAllUnappliedCredits(
-  rt: SyncControllerRuntime,
-  afterSeq: number,
-  seedCredits: readonly PendingCredit[],
-): Promise<PendingCredit[]> {
-  const bySeq = new Map<number, PendingCredit>();
-  for (const credit of seedCredits) {
-    if (credit.seq > afterSeq) bySeq.set(credit.seq, credit);
-  }
-
-  let cursor = afterSeq;
-  for (let page = 0; page < 20; page += 1) {
-    const res = await rt.options.client.listCredits({
-      cityId: rt.options.cityId,
-      afterSeq: cursor,
-    });
-    for (const credit of res.credits) {
-      if (credit.seq > afterSeq) bySeq.set(credit.seq, credit);
-    }
-    const last = res.credits[res.credits.length - 1];
-    if (!last || res.credits.length < MAX_CREDIT_LIST_LIMIT || last.seq >= res.latestSeq) {
-      break;
-    }
-    cursor = last.seq;
-  }
-  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
-}
-
-function isControllerDisposed(rt: SyncControllerRuntime): boolean {
-  return rt.disposed;
-}
-
-function sumCreditsAfterBaseline(
-  credits: readonly PendingCredit[],
-  initialSeq: number,
-): { sum: number; maxSeq: number } {
-  let sum = 0;
-  let maxSeq = initialSeq;
-  for (const credit of credits) {
-    sum += credit.amount;
-    if (credit.seq > maxSeq) maxSeq = credit.seq;
-  }
-  return { sum, maxSeq };
-}
-
-function selectBaselineFullChanges(
-  rt: SyncControllerRuntime,
-  save: CitySaveData,
-  saveHash: string,
-  sentAt: number,
-): SyncChanges {
-  const fullChanges = buildFullChangesFromSave(save);
-  const parts = splitSyncBatch({
-    cityId: rt.options.cityId,
-    draft: {
-      configVersion: rt.configVersion,
-      clientSentAt: sentAt,
-      moneyDelta: 0,
-      taxReportedByClass: ZERO_TAX,
-      expenseReported: 0,
-      xpDelta: 0,
-      creditsApplied: rt.creditsApplied,
-      changes: createEmptySyncChanges(),
-      summaryReport: EMPTY_SUMMARY,
-      baselineRebuild: {
-        saveHash,
-        fullChanges,
-        creditsApplied: save.header.creditsApplied,
-      },
-    },
-    baseBatchId: 'baseline_probe',
-    sentAt,
-  });
-  return parts.length === 1 ? fullChanges : createEmptySyncChanges();
-}
-
-function enqueueBaselineRebuildBatch(
-  rt: SyncControllerRuntime,
-  save: CitySaveData,
-  saveHash: string,
-): void {
-  const sentAt = rt.now();
-  const saveCreditsApplied = save.header.creditsApplied;
-  const fullChanges = selectBaselineFullChanges(rt, save, saveHash, sentAt);
-  rt.queue.enqueue({
-    configVersion: rt.configVersion,
-    clientSentAt: sentAt,
-    moneyDelta: 0,
-    taxReportedByClass: ZERO_TAX,
-    expenseReported: 0,
-    xpDelta: 0,
-    creditsApplied: rt.creditsApplied,
-    changes: createEmptySyncChanges(),
-    summaryReport: EMPTY_SUMMARY,
-    baselineRebuild: {
-      saveHash,
-      fullChanges,
-      creditsApplied: saveCreditsApplied,
-    },
-  });
-}
-
 function resolveBaselineInputs(
   rt: SyncControllerRuntime,
   params?: BaselineRebuildParams,
@@ -609,27 +494,32 @@ async function runBaselineRebuild(
   requireRunning = false,
 ): Promise<boolean> {
   if (isControllerDisposed(rt) || rt.rebuilding) return false;
+  const { cityId, client } = rt.options;
   const epoch = rt.lifecycleEpoch;
   rt.rebuilding = true;
   try {
     const inputs = resolveBaselineInputs(rt, params);
-    const downloaded = await rt.saveManager.downloadCloudSave(inputs.fileRef);
+    const { data: save, saveHash } = await rt.saveManager.downloadCloudSave(inputs.fileRef);
     if (isRunInvalidated(rt, epoch, requireRunning)) return false;
 
-    const saveCreditsApplied = downloaded.data.header.creditsApplied;
-    const unapplied = await fetchAllUnappliedCredits(rt, saveCreditsApplied, inputs.seedCredits);
+    const saveSeq = save.header.creditsApplied;
+    const unapplied = await fetchAllUnappliedCredits(client, cityId, saveSeq, inputs.seedCredits);
     if (isRunInvalidated(rt, epoch, requireRunning)) return false;
 
-    const baseMoney = inputs.saveMoney ?? downloaded.data.header.money;
-    const { sum, maxSeq } = sumCreditsAfterBaseline(unapplied, saveCreditsApplied);
+    const baseMoney = inputs.saveMoney ?? save.header.money;
+    const { sum, maxSeq } = sumCreditsAfterBaseline(unapplied, saveSeq);
 
     rt.smoother.setImmediate(baseMoney + sum);
     rt.creditsApplied = maxSeq;
     clearPendingLocalTax(rt);
-    rt.saveManager.saveLocal(downloaded.data);
-    rt.options.onBaselineLoaded?.(downloaded.data);
+    rt.saveManager.saveLocal(save);
+    rt.options.onBaselineLoaded?.(save);
     rt.queue.clear();
-    enqueueBaselineRebuildBatch(rt, downloaded.data, downloaded.saveHash);
+    const { configVersion, creditsApplied } = rt;
+    const sentAt = rt.now();
+    rt.queue.enqueue(
+      createBaselineRebuildDraft({ cityId, configVersion, creditsApplied, sentAt, save, saveHash }),
+    );
     publishSnapshot(rt);
     await rt.queue.flush();
     return !isRunInvalidated(rt, epoch, requireRunning);
