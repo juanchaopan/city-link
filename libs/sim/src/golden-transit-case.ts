@@ -107,6 +107,7 @@ function planScript(
   state: CitySimState,
   terrain: SimTerrainView,
   script: LineScript,
+  nowMs: number,
 ): TransitLinePlan {
   const { mode, waypoints = [], stops, loop = false, lineId } = script;
   const base = { stopTiles: stops.map(toTile), ...(lineId === undefined ? {} : { lineId }) };
@@ -115,6 +116,7 @@ function planScript(
     : previewMetroLine(state, terrain, {
         ...base,
         waypoints: waypoints.map(([x, y]) => ({ x, y })),
+        nowMs,
       });
 }
 
@@ -125,7 +127,7 @@ function buildLine(
   script: LineScript,
   nowMs: number,
 ) {
-  const plan = planScript(state, terrain, script);
+  const plan = planScript(state, terrain, script, nowMs);
   const result = commitTransitLine(state, terrain, plan, nowMs);
   return {
     lineId: result.ok ? result.lineId : 0,

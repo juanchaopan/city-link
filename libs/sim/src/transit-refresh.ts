@@ -38,8 +38,13 @@ function rerouteBusLine(line: SyncTransitLine, network: BusRoadNetwork): SyncTra
     : { ...line, suspended, path };
 }
 
+/** 缺站的地铁线暂停；已经通车的线还要等停靠的站都建好，没通车的走向本来就在等自己的站。 */
 function recheckMetroLine(state: CitySimState, line: SyncTransitLine): SyncTransitLine {
-  const suspended = line.stops.some((stop) => !findMetroStationAtStop(state, stop));
+  const isOpen = line.status !== 'constructing' && line.status !== 'upgrading';
+  const suspended = line.stops.some((stop) => {
+    const station = findMetroStationAtStop(state, stop);
+    return !station || (isOpen && station.status === 'constructing');
+  });
   return suspended === line.suspended ? line : { ...line, suspended };
 }
 

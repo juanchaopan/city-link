@@ -10,7 +10,7 @@ import type {
 } from '@city-link/protocol';
 import type { BalanceConfig } from './config/types';
 import type { FacilityFootprintRect } from './facility-catalog';
-import { clampInt, floorDiv, mulDivCeil } from './fixed-math';
+import { ceilDiv, clampInt, floorDiv, mulDivCeil } from './fixed-math';
 import {
   computeRoadBaseDurationSec,
   decodeRoadLevelCode,
@@ -41,6 +41,7 @@ import {
   resolveLineWorkDuration,
 } from './sync-transit-construction';
 import type { KeptStationWork, LineWorkDuration } from './sync-transit-construction';
+import type { LineApplyResult } from './sync-transit-verify';
 import {
   addCostById,
   computeMinFinishAt,
@@ -93,8 +94,8 @@ export interface ConstructionsUpsertContext {
   infraUncoveredForestById: ReadonlyMap<number, number>;
   facilityUncoveredForestById: ReadonlyMap<number, number>;
   facilityUpgradeMetaById: ReadonlyMap<number, VerifiedFacilityUpgradeMeta>;
-  /** 本批动工的改线要新挖的格数。 */
-  lineNewTileCountById: ReadonlyMap<number, number>;
+  /** 本批动工的线路要新挖的格数和要等的在建站。 */
+  lines: Pick<LineApplyResult, 'newTileCountById' | 'stationWaitById'>;
   cityLevel: number;
   terrain: SimTerrainView | undefined;
   occupancy: MutableRoadOccupancy | undefined;
@@ -228,7 +229,7 @@ function resolveLineDuration(
   const line = ctx.linesMap.get(item.objectId);
   if (!line) return undefined;
   const newTileCount =
-    item.kind === 'build' ? countLineTiles(line) : (ctx.lineNewTileCountById.get(line.id) ?? 0);
+    item.kind === 'build' ? countLineTiles(line) : (ctx.lines.newTileCountById.get(line.id) ?? 0);
   return resolveLineWorkDuration(item, line, newTileCount, ctx);
 }
 
@@ -339,6 +340,44 @@ function getAdSpeedupMs(constructionId: number, ctx: ConstructionsUpsertContext)
   return (ctx.adSpeedups[constructionId] ?? 0) * MS_PER_SEC;
 }
 
+/** 工程最早和最晚的完工时刻。 */
+interface FinishWindow {
+  readonly minAt: number;
+  readonly maxAt: number;
+}
+
+/** 工程自己要花的时间定出的完工时刻；没有工期的当场完工。 */
+function resolveOwnFinishWindow(
+  item: ConstructionShape,
+  startedAt: number,
+  ctx: ConstructionsUpsertContext,
+): FinishWindow {
+  const durationMs = resolveConstructionDurationMs(item, ctx);
+  if (durationMs === 0) return { minAt: startedAt, maxAt: startedAt };
+  const speedupMs = isZoneUndoWindowConstruction(item, ctx) ? 0 : getAdSpeedupMs(item.id, ctx);
+  const maxDurationMs = resolveMaxConstructionDurationMs(item, durationMs, ctx);
+  return {
+    minAt: computeMinFinishAt(startedAt, durationMs, speedupMs),
+    maxAt: startedAt + Math.max(0, maxDurationMs - speedupMs),
+  };
+}
+
+/** 线路工程还不能早于它要等的站建好；工期按整秒算，零头进一。 */
+function resolveFinishWindow(
+  item: ConstructionShape,
+  startedAt: number,
+  ctx: ConstructionsUpsertContext,
+): FinishWindow {
+  const own = resolveOwnFinishWindow(item, startedAt, ctx);
+  const wait = item.kind === 'demolish' ? undefined : ctx.lines.stationWaitById.get(item.objectId);
+  if (!wait) return own;
+  const waitSec = ceilDiv(Math.max(0, wait.latestAt - startedAt), MS_PER_SEC);
+  return {
+    minAt: Math.max(own.minAt, wait.earliestAt),
+    maxAt: Math.max(own.maxAt, startedAt + waitSec * MS_PER_SEC),
+  };
+}
+
 function clampConstructionFinishAt(
   item: ConstructionShape,
   startedAt: number,
@@ -346,18 +385,8 @@ function clampConstructionFinishAt(
   ctx: ConstructionsUpsertContext,
   clips: ClipCollector,
 ): number {
-  const durationMs = resolveConstructionDurationMs(item, ctx);
-  if (durationMs === 0) {
-    if (reportedFinishAt !== startedAt) {
-      clips.add('FINISH_AT_CLAMPED');
-    }
-    return startedAt;
-  }
-  const speedupMs = isZoneUndoWindowConstruction(item, ctx) ? 0 : getAdSpeedupMs(item.id, ctx);
-  const minFinishAt = computeMinFinishAt(startedAt, durationMs, speedupMs);
-  const maxDurationMs = resolveMaxConstructionDurationMs(item, durationMs, ctx);
-  const maxFinishAt = startedAt + Math.max(0, maxDurationMs - speedupMs);
-  const clamped = clampInt(reportedFinishAt, minFinishAt, maxFinishAt);
+  const { minAt, maxAt } = resolveFinishWindow(item, startedAt, ctx);
+  const clamped = clampInt(reportedFinishAt, minAt, maxAt);
   if (clamped !== reportedFinishAt) {
     clips.add('FINISH_AT_CLAMPED');
   }

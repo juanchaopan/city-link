@@ -18,7 +18,7 @@ import { isSamePath } from './line-path';
 import { getMetroStationRect, isSelfCrossing } from './metro-track';
 import { computeRoadBaseDurationSec } from './road-geometry';
 import { isObjectOperational } from './sync-costs';
-import { getPaidTrackCost } from './sync-transit-construction';
+import { getPaidTrackCost, listStationsFundedBy } from './sync-transit-construction';
 import {
   addCostById,
   computeMinFinishAt,
@@ -46,6 +46,13 @@ export interface LineApplyParams {
   readonly config: BalanceConfig;
 }
 
+/** 线路要等的在建站全部建好的时刻；这些站由别的工程出钱。 */
+export interface StationWait {
+  /** 算上看广告缩短的时间。 */
+  readonly earliestAt: number;
+  readonly latestAt: number;
+}
+
 /** 一批线路改动的造价，按线路编号分开。 */
 export interface LineApplyResult {
   readonly costFloor: number;
@@ -53,11 +60,15 @@ export interface LineApplyResult {
   readonly upgradeCostById: Map<number, number>;
   /** 本批动工的改线要新挖的格数。 */
   readonly newTileCountById: Map<number, number>;
+  /** 本批动工的线要等的在建站；改线按新走向算，已核数据里还查不到它。 */
+  readonly stationWaitById: Map<number, StationWait>;
 }
 
+/** 按锚点格查地铁站；线路的 `stops` 记的就是锚点格。 */
+type StationLookup = ReadonlyMap<number, SyncFacilityObject>;
+
 interface LineBatchContext extends LineApplyParams {
-  /** 地铁站的锚点格。 */
-  readonly stationStops: ReadonlySet<number>;
+  readonly stations: StationLookup;
   /** 一格上有没有公交能走的普通道路。 */
   readonly isNormalRoad: (tile: number) => boolean;
   /** 本批刚动工的改线。 */
@@ -65,19 +76,16 @@ interface LineBatchContext extends LineApplyParams {
   readonly buildCostById: Map<number, number>;
   readonly upgradeCostById: Map<number, number>;
   readonly newTileCountById: Map<number, number>;
+  readonly stationWaitById: Map<number, StationWait>;
   readonly clips: ClipCollector;
 }
 
-/** 有地铁站的格子；线路的 `stops` 记的就是站的锚点格。 */
-export function collectStationStops(
-  objectsMap: ReadonlyMap<number, SyncFacilityObject>,
-): Set<number> {
-  const stops = new Set<number>();
-  for (const facility of objectsMap.values()) {
-    if (isMetroStationFacility(facility))
-      stops.add(tileIndexOf(facility.anchorX, facility.anchorY));
-  }
-  return stops;
+function indexStationsByStop(objectsMap: ReadonlyMap<number, SyncFacilityObject>): StationLookup {
+  return new Map(
+    [...objectsMap.values()]
+      .filter(isMetroStationFacility)
+      .map((station) => [tileIndexOf(station.anchorX, station.anchorY), station]),
+  );
 }
 
 /** 查普通道路占的格子；大多数批次没有公交线要核对，第一次查时才统计全城。 */
@@ -102,12 +110,13 @@ function createLineBatchContext(params: LineApplyParams, clips: ClipCollector): 
   );
   return {
     ...params,
-    stationStops: collectStationStops(objectsMap),
+    stations: indexStationsByStop(objectsMap),
     isNormalRoad: createNormalRoadLookup(roadsMap),
     newlyEditedLineIds: new Set(newEdits.map(({ objectId }) => objectId)),
     buildCostById: new Map(),
     upgradeCostById: new Map(),
     newTileCountById: new Map(),
+    stationWaitById: new Map(),
     clips,
   };
 }
@@ -139,7 +148,7 @@ function isMetroTrackValid(
   const passesStops = line.stops.every((stop) =>
     listRectTiles(getMetroStationRect(stop, ctx.config)).some((tile) => pathTiles.has(tile)),
   );
-  const hasStations = line.suspended || line.stops.every((stop) => ctx.stationStops.has(stop));
+  const hasStations = line.suspended || line.stops.every((stop) => ctx.stations.has(stop));
   if (!passesStops || !hasStations) return false;
   if (prev && isSamePath(prev.path, line.path)) return true;
   return hasValidEnds(line) && !isSelfCrossing(line.path, line.loop);
@@ -176,19 +185,54 @@ function isLineAllowed(
   return line.mode === 'bus' ? isBusRouteValid(line, ctx) : isMetroTrackValid(line, prev, ctx);
 }
 
-/** 站都在的地铁线不能报暂停，免得躲维护费。 */
+/** 站都建好了的地铁线不能报暂停，免得躲维护费。 */
 function correctSuspended(line: SyncTransitLine, ctx: LineBatchContext): SyncTransitLine {
   if (line.mode === 'bus' || !line.suspended) return line;
-  if (!line.stops.every((stop) => ctx.stationStops.has(stop))) return line;
+  const isStationReady = (stop: number): boolean => {
+    const station = ctx.stations.get(stop);
+    return station !== undefined && station.status !== 'constructing';
+  };
+  if (!line.stops.every(isStationReady)) return line;
   ctx.clips.add('TRANSIT_LINE_REJECTED');
   return { ...line, suspended: false };
 }
 
-function getSpeedupMs(lineId: number, ctx: LineBatchContext): number {
-  return (ctx.objectSpeedupSec.get(lineId) ?? 0) * MS_PER_SEC;
+function getSpeedupMs(objectId: number, ctx: LineBatchContext): number {
+  return (ctx.objectSpeedupSec.get(objectId) ?? 0) * MS_PER_SEC;
 }
 
-/** 按挖的格数核算动工和完工时刻；公交线不花钱也不挖路，时刻照收。 */
+function listWorksOf(lineId: number, works: Iterable<SyncConstruction>): SyncConstruction[] {
+  return [...works].filter(({ objectId }) => objectId === lineId);
+}
+
+/** 线路自己的工程出钱建的站；它们跟着这个工程一起完工，不用另外等。 */
+function collectOwnStationIds(
+  lineWorks: readonly SyncConstruction[],
+  objectsMap: ReadonlyMap<number, SyncFacilityObject>,
+): Set<number> {
+  return new Set(
+    lineWorks.flatMap((c) => listStationsFundedBy(c.id, objectsMap)).map(({ id }) => id),
+  );
+}
+
+/** 线路要等的在建站；已经通车、因为缺站暂停的线不用等，站建好会自己恢复。 */
+function resolveStationWait(line: SyncTransitLine, ctx: LineBatchContext): StationWait | undefined {
+  if (line.suspended && isObjectOperational(line.status)) return undefined;
+  const building = line.stops
+    .flatMap((stop) => ctx.stations.get(stop) ?? [])
+    .filter(({ status }) => status === 'constructing');
+  if (building.length === 0) return undefined;
+  const works = [...ctx.constructionsMap.values(), ...ctx.changes.constructionsUpsert];
+  const ownIds = collectOwnStationIds(listWorksOf(line.id, works), ctx.objectsMap);
+  const awaited = building.filter(({ id }) => !ownIds.has(id));
+  if (awaited.length === 0) return undefined;
+  return {
+    earliestAt: Math.max(...awaited.map(({ id, finishAt }) => finishAt - getSpeedupMs(id, ctx))),
+    latestAt: Math.max(...awaited.map(({ finishAt }) => finishAt)),
+  };
+}
+
+/** 按挖的格数和要等的站核算动工和完工时刻；公交线不花钱也不挖路，时刻照收。 */
 function resolveLineTimes(
   line: SyncTransitLine,
   prevStartedAt: number | undefined,
@@ -205,13 +249,18 @@ function resolveLineTimes(
   if (line.mode === 'bus') {
     return { startedAt, finishAt: Math.max(line.finishAt, startedAt), isFinished: true };
   }
+  const wait = resolveStationWait(line, ctx);
+  if (wait) ctx.stationWaitById.set(line.id, wait);
   const durationMs =
     computeRoadBaseDurationSec('highway', false, newTileCount, ctx.config) * MS_PER_SEC;
-  const minFinishAt = computeMinFinishAt(startedAt, durationMs, getSpeedupMs(line.id, ctx));
+  const minFinishAt = Math.max(
+    computeMinFinishAt(startedAt, durationMs, getSpeedupMs(line.id, ctx)),
+    wait?.earliestAt ?? 0,
+  );
   if (line.finishAt < minFinishAt) ctx.clips.add('FINISH_AT_CLAMPED');
   return {
     startedAt,
-    finishAt: Math.max(line.finishAt, startedAt + durationMs),
+    finishAt: Math.max(line.finishAt, startedAt + durationMs, wait?.latestAt ?? 0),
     isFinished: ctx.isBaselineRebuild || minFinishAt <= ctx.serverNow,
   };
 }
@@ -246,8 +295,8 @@ function updateUnbuiltLine(
 }
 
 function listPendingEdits(lineId: number, ctx: LineBatchContext): SyncConstruction[] {
-  return [...ctx.constructionsMap.values()]
-    .filter((c) => c.objectId === lineId && c.kind === 'upgrade')
+  return listWorksOf(lineId, ctx.constructionsMap.values())
+    .filter(({ kind }) => kind === 'upgrade')
     .sort((a, b) => a.startedAt - b.startedAt);
 }
 
@@ -381,24 +430,57 @@ export function applyLineChanges(params: LineApplyParams, clips: ClipCollector):
     const line = correctSuspended(reported, ctx);
     params.linesMap.set(line.id, prev ? updateLine(line, prev, ctx) : startNewLine(line, ctx));
   }
-  const { buildCostById, upgradeCostById, newTileCountById } = ctx;
+  const { buildCostById, upgradeCostById, newTileCountById, stationWaitById } = ctx;
   let costFloor = 0;
   for (const cost of [...buildCostById.values(), ...upgradeCostById.values()]) costFloor += cost;
-  return { costFloor, buildCostById, upgradeCostById, newTileCountById };
+  return { costFloor, buildCostById, upgradeCostById, newTileCountById, stationWaitById };
 }
 
-/** 本批全部改动写入以后收尾：缺站的地铁线停运，到了完工时刻的新线开通。 */
+/** 一批改动全部写入以后的已核数据。 */
+export interface SettleLinesContext {
+  readonly objectsMap: ReadonlyMap<number, SyncFacilityObject>;
+  readonly constructionsMap: ReadonlyMap<number, SyncConstruction>;
+  readonly serverNow: number;
+}
+
+/**
+ * 通车的线有没有停靠还在建的站。
+ *
+ * 改线中存的可能是还没核完的新走向：没有工程，或者站由这次改线自己建。它不能靠自己的新站
+ * 算成暂停，否则漏报工程就能躲掉维护费。
+ */
+function isWaitingForStation(
+  line: SyncTransitLine,
+  stops: readonly SyncFacilityObject[],
+  { objectsMap, constructionsMap, serverNow }: SettleLinesContext,
+): boolean {
+  if (line.status === 'constructing') return false;
+  const building = stops.filter(
+    ({ status, finishAt }) => status === 'constructing' && finishAt > serverNow,
+  );
+  if (building.length === 0) return false;
+  const works = listWorksOf(line.id, constructionsMap.values());
+  if (line.status === 'upgrading' && works.length === 0) return false;
+  const ownIds = collectOwnStationIds(works, objectsMap);
+  return building.some(({ id }) => !ownIds.has(id));
+}
+
+/** 本批全部改动写入以后收尾：到了完工时刻的新线开通；地铁线缺站或站还在建时停运，建好就恢复。 */
 export function settleVerifiedLines(
   linesMap: Map<number, SyncTransitLine>,
-  objectsMap: ReadonlyMap<number, SyncFacilityObject>,
-  serverNow: number,
+  ctx: SettleLinesContext,
 ): void {
   if (linesMap.size === 0) return;
-  const stationStops = collectStationStops(objectsMap);
+  const stations = indexStationsByStop(ctx.objectsMap);
   for (const [id, line] of linesMap) {
-    const suspended =
-      line.mode === 'metro' ? line.stops.some((stop) => !stationStops.has(stop)) : line.suspended;
-    const isDone = line.status === 'constructing' && line.finishAt <= serverNow;
-    linesMap.set(id, { ...line, suspended, status: isDone ? 'active' : line.status });
+    const isDone = line.status === 'constructing' && line.finishAt <= ctx.serverNow;
+    const settled: SyncTransitLine = isDone ? { ...line, status: 'active' } : line;
+    if (line.mode === 'bus') {
+      linesMap.set(id, settled);
+      continue;
+    }
+    const stops = line.stops.flatMap((stop) => stations.get(stop) ?? []);
+    const suspended = stops.length < line.stops.length || isWaitingForStation(settled, stops, ctx);
+    linesMap.set(id, { ...settled, suspended });
   }
 }

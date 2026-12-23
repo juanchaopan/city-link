@@ -10,6 +10,7 @@ import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { validateFacilityTerrain } from './facility-catalog';
 import type { FacilityFootprintRect } from './facility-catalog';
+import { ceilDiv } from './fixed-math';
 import {
   doTracksMeetInStation,
   findTrackCrossings,
@@ -46,6 +47,8 @@ export interface MetroLineInput extends LinearPathInput {
   readonly lineId?: number;
   /** 中间要停的站：线上的格子，或已有站的锚点格；两端不用传，走向首尾相同就是环线。 */
   readonly stopTiles: readonly number[];
+  /** 打算动工的时刻（毫秒），用来算在建的站还要多久。 */
+  readonly nowMs: number;
 }
 
 /** 预览里的一座地铁站。 */
@@ -217,11 +220,22 @@ function selectStations(
   return invalidStops;
 }
 
-/** 新挖的格子和新建的站各自的造价、清林、征收和工期；同时动工，取最长的。 */
+/** 沿用的站里最晚建好的还要多少秒，零头进一；都建好了是 0。 */
+function getStationWaitSec({ state, stations }: MetroPlanContext, nowMs: number): number {
+  let waitMs = 0;
+  for (const { facilityId } of stations.values()) {
+    const station = facilityId === undefined ? undefined : state.facilities.get(facilityId);
+    if (station?.status === 'constructing') waitMs = Math.max(waitMs, station.finishAt - nowMs);
+  }
+  return ceilDiv(waitMs, 1_000);
+}
+
+/** 新挖的格子和新建的站各自的造价、清林、征收和工期；同时动工，取最长的，不早于沿用的站建好。 */
 function priceMetroWork(
   ctx: MetroPlanContext,
   newStations: readonly PlannedMetroStation[],
   newTileCount: number,
+  nowMs: number,
 ) {
   const { state, terrain, config } = ctx;
   const sec = config.time.constructionSec;
@@ -237,6 +251,7 @@ function priceMetroWork(
       computeRoadBaseDurationSec('highway', false, newTileCount, config),
       newStations.length > 0 ? sec.metroStation + clearSec : 0,
       targets.expropriatedBuildingIds.length > 0 ? sec.expropriateOrDisconnectVacate : 0,
+      getStationWaitSec(ctx, nowMs),
     ),
   };
 }
@@ -267,7 +282,12 @@ export function previewMetroLine(
   const newStations = stations.filter(({ facilityId }) => facilityId === undefined);
   const dugTiles = new Set(target.existing?.path);
   const newTileCount = new Set(pathTiles.filter((tile) => !dugTiles.has(tile))).size;
-  const { lineCost, stationCost, ...work } = priceMetroWork(ctx, newStations, newTileCount);
+  const { lineCost, stationCost, ...work } = priceMetroWork(
+    ctx,
+    newStations,
+    newTileCount,
+    input.nowMs,
+  );
   const plan = finishTransitPlan(
     state,
     target,

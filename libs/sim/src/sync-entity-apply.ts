@@ -322,7 +322,6 @@ function applyConstructionsAfterBuildings(
     buildingsMap: indexById(buildings),
     vacatingBuildings: buildings.filter((b) => b.status === 'vacating'),
     effectiveClearedForestTiles: forest.effectiveClearedForestTiles,
-    lineNewTileCountById: core.lines.newTileCountById,
     cityLevel: params.levelIdx + 1,
     terrain: params.terrain,
     windowStart: params.windowStart,
@@ -351,15 +350,15 @@ function finalizeAllEntityChanges(
   buildings: SyncBuilding[],
   extraCosts: ReturnType<typeof applyConstructionsAfterBuildings>,
 ): Omit<EntityChangesResult, 'hasAgriTechPark'> {
-  const { infra, objects, constructionsMap, linesMap, upgradeRollbacksMap } = core;
+  const { infra, objects, objectsMap, constructionsMap, linesMap, upgradeRollbacksMap } = core;
   const { config, serverNow, budgetByService } = params;
   pruneOrphanedFacilityUpgradeRollbacks(
     upgradeRollbacksMap,
     constructionsMap,
-    core.objectsMap,
+    objectsMap,
     serverNow,
   );
-  settleVerifiedLines(linesMap, core.objectsMap, serverNow);
+  settleVerifiedLines(linesMap, { objectsMap, constructionsMap, serverNow });
   const transitLines = sortedValuesById(linesMap);
   const buildCostFloor =
     zoneResult.zoningBuildCostFloor +

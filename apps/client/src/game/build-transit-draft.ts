@@ -79,6 +79,7 @@ function alignWaypoints(waypoints: readonly GridPoint[]): GridPoint[] {
   });
 }
 
+/** 工期按现在就动工算；确认时会重算一次，沿用的在建站剩多久以那时为准。 */
 function planMetroStops(
   rt: BuildRuntime,
   draft: TransitDraft,
@@ -87,7 +88,12 @@ function planMetroStops(
   return previewMetroLine(
     rt.session.getState(),
     rt.session.getTerrainView(),
-    { ...lineIdInput(draft), waypoints: alignWaypoints(rt.waypoints), stopTiles },
+    {
+      ...lineIdInput(draft),
+      waypoints: alignWaypoints(rt.waypoints),
+      stopTiles,
+      nowMs: rt.nowMs(),
+    },
     rt.session.getConfig(),
   );
 }

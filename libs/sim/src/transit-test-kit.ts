@@ -74,7 +74,7 @@ export function planBus(
   return previewBusLine(city.state, city.terrain, { loop: false, ...options, stopTiles });
 }
 
-/** 预览一条地铁线。 */
+/** 预览一条现在就动工的地铁线。 */
 export function planMetro(
   city: TransitTestCity,
   points: readonly Point[],
@@ -84,6 +84,7 @@ export function planMetro(
   return previewMetroLine(city.state, city.terrain, {
     waypoints: points.map(([x, y]) => ({ x, y })),
     stopTiles: stops.map(([x, y]) => tileIndexOf(x, y)),
+    nowMs: city.now,
     ...(lineId === undefined ? {} : { lineId }),
   });
 }

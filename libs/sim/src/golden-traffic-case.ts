@@ -31,6 +31,8 @@ const HOURS_PER_DAY = 24;
 const FIRST_HOME_ID = 1_000;
 const FIRST_WORK_ID = 2_000;
 const RELOAD_HOUR = 61;
+/** 线路动工的时刻。 */
+const LINES_START_AT = 1_000;
 
 /** 让这座小城也按大区汇总出行，用大城的算法。 */
 const ZONED_CONFIG: BalanceConfig = {
@@ -117,13 +119,14 @@ function openLines(state: CitySimState, terrain: SimTerrainView, scheduler: SimS
       { x: 148, y: 124 },
     ],
     stopTiles: [],
+    nowMs: LINES_START_AT,
   });
   const bus = previewBusLine(state, terrain, {
     stopTiles: [tileIndexOf(150, 122), tileIndexOf(166, 110)],
     loop: false,
   });
   const plans: readonly TransitLinePlan[] = [metro, bus];
-  for (const plan of plans) commitTransitLine(state, terrain, plan, 1_000);
+  for (const plan of plans) commitTransitLine(state, terrain, plan, LINES_START_AT);
   scheduler.tick(state, 1_000_000);
 }
 
