@@ -12,6 +12,7 @@ function createLane(id: number, options: Partial<TrafficLane> & { length?: numbe
   const { length = 400, ...rest } = options;
   const lane: TrafficLane = {
     key: `lane-${String(id)}`,
+    reverseKey: `lane-${String(id)}-reverse`,
     startTile: id * 10,
     endTile: id * 10 + 1,
     endDx: 1,

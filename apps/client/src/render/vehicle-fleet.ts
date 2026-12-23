@@ -218,12 +218,10 @@ export class VehicleFleet {
     );
   }
 
-  /** 到头后转进下一条车道，不原路掉头；没有路可走时返回 false。 */
+  /** 到头后转进下一条车道，不掉头开回同一段路；没有路可走时返回 false。 */
   private enterNextLane(vehicle: MovingVehicle): boolean {
-    const { endTile, startTile, endDx, endDy } = vehicle.lane;
-    const options = (this.lanesByStart.get(endTile) ?? []).filter(
-      (lane) => lane.endTile !== startTile || lane.endDx !== -endDx || lane.endDy !== -endDy,
-    );
+    const { endTile, reverseKey } = vehicle.lane;
+    const options = (this.lanesByStart.get(endTile) ?? []).filter(({ key }) => key !== reverseKey);
     const next = this.pickLane(options, ({ load }) => load);
     if (!next || !this.hasRoom(next, 0)) return false;
     vehicle.lane = next;

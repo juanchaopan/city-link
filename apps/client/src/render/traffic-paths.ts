@@ -31,6 +31,8 @@ export interface TrafficLinkPath {
 export interface TrafficLane {
   /** 起点格、下一格和终点格连成的名字，重新发布交通结果后还能对上同一条车道。 */
   readonly key: string;
+  /** 同一段路反向车道的名字；反向没有车时，没有车道叫这个名字。 */
+  readonly reverseKey: string;
   readonly startTile: number;
   readonly endTile: number;
   /** 开到终点时最后一步的走向。 */
@@ -92,6 +94,11 @@ function countBusTrips(tiles: Uint16Array, services: readonly BusService[]): num
     .reduce((sum, { dailyTrips }) => sum + dailyTrips, 0);
 }
 
+/** 沿着 `tiles` 开的车道叫什么。 */
+function laneKeyOf(tiles: readonly number[]): string {
+  return [tiles[0], tiles[1], tiles[tiles.length - 1]].join('-');
+}
+
 function createLane(
   tiles: readonly number[],
   points: readonly WorldPoint[],
@@ -102,7 +109,8 @@ function createLane(
   const endTile = tiles[tiles.length - 1] ?? 0;
   const beforeEnd = tiles[tiles.length - 2] ?? endTile;
   return {
-    key: [startTile, tiles[1], endTile].join('-'),
+    key: laneKeyOf(tiles),
+    reverseKey: laneKeyOf([...tiles].reverse()),
     startTile,
     endTile,
     endDx: (endTile % mapSize) - (beforeEnd % mapSize),
@@ -128,7 +136,7 @@ export function buildTrafficLanes(
       ...(backward > 0
         ? [
             createLane(
-              list.reverse(),
+              [...list].reverse(),
               [...points].reverse(),
               { ...shared, load: backward },
               mapSize,
