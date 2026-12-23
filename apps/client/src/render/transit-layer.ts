@@ -6,15 +6,16 @@ import { Container, Graphics } from 'pixi.js';
 import type { TransitTapRejection } from '../game/build-controller';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import type { ReadonlyTransitLineItem, TransitRouteShape } from '../game/transport-view';
-import type { MapRenderMode, WorldPoint } from './map-camera';
-import { createRoadLiftLookup, tileCoordOf, tilesToWorldPath, tileWorldOf } from './path-geometry';
+import type { MapRenderMode } from './map-camera';
+import { createRoadLiftLookup, tilesToWorldPath, tileWorldOf } from './path-geometry';
 import type { RoadLayerPreviewInput } from './road-overlay-draw';
-import { tileCenterToWorld } from './road-projection';
 import {
   drawBrokenLinkIcon,
   drawBusStopSign,
   drawMetroStationDisc,
   drawTransitRibbon,
+  METRO_PATH_LIFT,
+  metroTilesToWorldPath,
   resolveRibbonColor,
 } from './transit-draw';
 import {
@@ -42,14 +43,6 @@ interface LineSources {
 }
 
 const NO_SOURCES: LineSources = { transitLines: [], roads: [], usage: null };
-
-/** 地铁站 2×2 占地的中心。 */
-function metroStationCenter(terrain: TerrainData, anchorTile: number): WorldPoint {
-  const { x, y } = tileCoordOf(anchorTile);
-  const near = tileCenterToWorld(terrain, x, y);
-  const far = tileCenterToWorld(terrain, x + 1, y + 1);
-  return { x: (near.x + far.x) / 2, y: (near.y + far.y) / 2 };
-}
 
 /** 现在载客的走向：改线施工期间还是原来的走向。 */
 function servedShape(line: ReadonlyTransitLineItem): TransitRouteShape {
@@ -227,11 +220,15 @@ export class TransitLayer {
   }
 
   private drawMetroLine(line: ReadonlyTransitLineItem): void {
-    drawTransitRibbon(this.metroLines, tilesToWorldPath(this.terrain, servedShape(line).path), {
-      mode: 'metro',
-      color: resolveRibbonColor(line),
-      alpha: this.alphaOf(line),
-    });
+    drawTransitRibbon(
+      this.metroLines,
+      metroTilesToWorldPath(this.terrain, servedShape(line).path),
+      {
+        mode: 'metro',
+        color: resolveRibbonColor(line),
+        alpha: this.alphaOf(line),
+      },
+    );
   }
 
   /** 站画在全部线上面；几条线合用的站只画一次。 */
@@ -254,7 +251,7 @@ export class TransitLayer {
     const color = resolveRibbonColor(first);
     const isBus = first.mode === 'bus';
     const g = isBus ? this.busStops : this.metroLines;
-    const at = isBus ? tileWorldOf(this.terrain, stop) : metroStationCenter(this.terrain, stop);
+    const at = tileWorldOf(this.terrain, stop, isBus ? 0 : METRO_PATH_LIFT);
     if (isBus) drawBusStopSign(g, at, color);
     else drawMetroStationDisc(g, at, { color, isInterchange: lines.length > 1 });
     if (lines.some(({ suspended }) => suspended)) drawBrokenLinkIcon(g, at);

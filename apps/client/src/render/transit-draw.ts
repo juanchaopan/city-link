@@ -1,9 +1,10 @@
 /** 公交线、地铁线、站牌和站上小图标的画法。 */
 
 import type { FlowTier, TransitMode } from '@city-link/sim';
+import type { TerrainData } from '@city-link/terrain/codec';
 import type { Graphics } from 'pixi.js';
-import type { WorldPoint } from './map-camera';
-import { traceDashedPath, tracePath } from './path-geometry';
+import { TILE_H, type WorldPoint } from './map-camera';
+import { tilesToWorldPath, traceDashedPath, tracePath } from './path-geometry';
 
 /** 十二种线路颜色。 */
 const TRANSIT_LINE_COLORS = [
@@ -30,6 +31,17 @@ const STOP_SIGN_LIFT = 15;
 const STOP_SIGN_SIZE = 12;
 /** 断链图标画在站上方多高。 */
 const BROKEN_LINK_LIFT = 30;
+
+/** 地铁站占 2×2 格，线按锚点格记；画的时候往下移半格，正好穿过占地中心。 */
+export const METRO_PATH_LIFT = -TILE_H / 2;
+
+/** 地铁线的折线，穿过各站占地的中心。 */
+export function metroTilesToWorldPath(
+  terrain: TerrainData,
+  tiles: ArrayLike<number>,
+): WorldPoint[] {
+  return tilesToWorldPath(terrain, tiles, () => METRO_PATH_LIFT);
+}
 
 /** 一条线的颜色；地图、线路牌和气泡共用。 */
 export function transitLineColorOf(line: {

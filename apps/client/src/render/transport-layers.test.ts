@@ -23,6 +23,8 @@ import {
 
 const ROAD_Y = 40;
 const TERRAIN = createZoneShowcaseTerrain();
+/** 地下视图完全显现时，盖住地面的底色有多深。 */
+const FULL_COVER_ALPHA = 1 - UNDERGROUND_GROUND_ALPHA;
 
 function rowTiles(x0: number, x1: number): number[] {
   return Array.from({ length: x1 - x0 + 1 }, (_, i) => tileIndexOf(x0 + i, ROAD_Y, SIM_MAP_SIZE));
@@ -90,11 +92,13 @@ describe('地图上的交通图层', () => {
     map.destroy();
   });
 
-  it('放大到街道时路上有车，拉远到预画图或打开地下视图时没有', () => {
+  it('放大到街道时路上有车，拉远到预画图、打开地下视图或交通视图时没有', () => {
     const map = createView(createSnapshot(800, 800));
     expect(map.getRenderStats().transport.vehicleCount).toBeGreaterThan(0);
-    map.setDataView('metro');
-    expect(map.getRenderStats().transport.vehicleCount).toBe(0);
+    for (const mode of ['metro', 'traffic'] as const) {
+      map.setDataView(mode);
+      expect(map.getRenderStats().transport.vehicleCount).toBe(0);
+    }
     map.setDataView('none');
     expect(map.getRenderStats().transport.vehicleCount).toBeGreaterThan(0);
     const center = tileToWorld(25, ROAD_Y);
@@ -107,27 +111,38 @@ describe('地图上的交通图层', () => {
   });
 
   it('打开地下视图时地面用 300 毫秒淡到 25%，关掉后变回来', () => {
-    const ground = new Container();
-    const layers = new TransportLayers(TERRAIN, { ground, roads: new Container() });
-    expect(layers.transit.undergroundView.visible).toBe(false);
+    const layers = new TransportLayers(TERRAIN, new Container());
+    const { groundCover, transit } = layers;
+    expect(groundCover.visible || transit.undergroundView.visible).toBe(false);
     layers.setDataView('metro');
     layers.tick(UNDERGROUND_REVEAL_MS / 2);
-    expect(ground.alpha).toBeCloseTo((1 + UNDERGROUND_GROUND_ALPHA) / 2);
+    expect(groundCover.alpha).toBeCloseTo(FULL_COVER_ALPHA / 2);
     layers.tick(UNDERGROUND_REVEAL_MS / 2);
-    expect(ground.alpha).toBeCloseTo(UNDERGROUND_GROUND_ALPHA);
-    expect(layers.transit.undergroundView).toMatchObject({ alpha: 1, visible: true });
+    expect(groundCover.alpha).toBeCloseTo(FULL_COVER_ALPHA);
+    expect(transit.undergroundView).toMatchObject({ alpha: 1, visible: true });
     layers.setDataView('none');
     layers.tick(UNDERGROUND_REVEAL_MS);
-    expect(ground.alpha).toBe(1);
+    expect(groundCover.visible).toBe(false);
     layers.destroy();
   });
 
   it('时钟定住时直接显示地下视图显现完的样子', () => {
-    const ground = new Container();
-    const layers = new TransportLayers(TERRAIN, { ground, roads: new Container() });
+    const layers = new TransportLayers(TERRAIN, new Container());
     layers.setFrozenTime(0);
     layers.setDataView('metro');
-    expect(ground.alpha).toBeCloseTo(UNDERGROUND_GROUND_ALPHA);
+    expect(layers.groundCover.alpha).toBeCloseTo(FULL_COVER_ALPHA);
+    layers.destroy();
+  });
+
+  it('看公交客流时道路变淡，离开后恢复', () => {
+    const roads = new Container();
+    const layers = new TransportLayers(TERRAIN, roads);
+    layers.setDataView('traffic');
+    expect(roads.alpha).toBe(1);
+    layers.setTrafficSubMode('transit');
+    expect(roads.alpha).toBeLessThan(1);
+    layers.setDataView('none');
+    expect(roads.alpha).toBe(1);
     layers.destroy();
   });
 
@@ -174,10 +189,7 @@ describe('地图上的交通图层', () => {
     const tiles = rowTiles(10, 40);
     addRoadSegment(session.getState(), { grade: 'two_lane', elevated: false, tiles });
     const controller = createBuildController({ session, nowMs: () => 0 });
-    const layers = new TransportLayers(TERRAIN, {
-      ground: new Container(),
-      roads: new Container(),
-    });
+    const layers = new TransportLayers(TERRAIN, new Container());
     const { surfaceView, undergroundView } = layers.transit;
     const measure = (): [number, number] => {
       layers.setPreview(controller.getSnapshot());

@@ -165,7 +165,6 @@ class CityMapViewController implements CityMapView {
   private readonly neighborMap: NeighborGrayMap;
   private readonly hitLayer = new Container();
   private readonly worldContainer = new Container();
-  private readonly groundContainer = new Container();
   private readonly pointerCancelListeners = new Set<(pointerId: number | null) => void>();
   private readonly bakedBuildingColorTable = new Int32Array(MAP_SIZE * MAP_SIZE);
   private readonly detachGestures: () => void;
@@ -186,10 +185,7 @@ class CityMapViewController implements CityMapView {
     this.buildingLayer = new BuildingLayer(options.terrain);
     this.populationOverlay = new PopulationOverlay(options.terrain);
     this.serviceOverlay = new ServiceOverlay(options.terrain);
-    this.transport = new TransportLayers(options.terrain, {
-      ground: this.groundContainer,
-      roads: this.roadLayer.view,
-    });
+    this.transport = new TransportLayers(options.terrain, this.roadLayer.view);
     this.neighborMap = new NeighborGrayMap({
       ...(options.onTapNeighbor ? { onTapNeighbor: options.onTapNeighbor } : {}),
       ...(options.isOverlayOpen ? { isOverlayOpen: options.isOverlayOpen } : {}),
@@ -210,12 +206,7 @@ class CityMapViewController implements CityMapView {
     this.assembleWorld();
 
     this.neighborMap.badgeLayer.label = 'city-map-neighbor-badges';
-    this.view.addChild(
-      this.hitLayer,
-      this.transport.backdrop,
-      this.worldContainer,
-      this.neighborMap.badgeLayer,
-    );
+    this.view.addChild(this.hitLayer, this.worldContainer, this.neighborMap.badgeLayer);
 
     this.detachGestures = this.bindGestures(options);
     this.syncFrame();
@@ -223,21 +214,18 @@ class CityMapViewController implements CityMapView {
 
   /**
    * 从下往上：地面（邻居灰底 → 地形与分区底色 → 道路/铁轨/桥 → 路上的车 → 楼宇与设施），
-   * 再是地下线路、交通视图、公交线和虚影，最上面是人口视图、服务类视图与设施预览。
+   * 再是地下底色和地下线路、交通视图、公交线和虚影，最上面是人口视图、服务类视图与设施预览。
    */
   private assembleWorld(): void {
     this.worldContainer.label = 'city-map-world';
     this.worldContainer.eventMode = 'none';
-    this.groundContainer.label = 'city-map-ground';
-    this.groundContainer.addChild(
+    this.worldContainer.addChild(
       this.neighborMap.worldLayer,
       this.chunkMap.view,
       this.roadLayer.view,
       this.transport.vehicles.view,
       this.buildingLayer.view,
-    );
-    this.worldContainer.addChild(
-      this.groundContainer,
+      this.transport.groundCover,
       this.transport.transit.undergroundView,
       this.transport.traffic.view,
       this.transport.transit.surfaceView,

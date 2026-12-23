@@ -24,6 +24,8 @@ import {
   drawMetroStationDisc,
   drawProhibitedIcon,
   drawTransitRibbon,
+  METRO_PATH_LIFT,
+  metroTilesToWorldPath,
   transitLineColorOf,
 } from './transit-draw';
 
@@ -36,16 +38,6 @@ const GHOST_COLOR = {
 
 /** 铁路虚影跨过地面高速时抬多高。 */
 const OVERPASS_GHOST_LIFT = 8;
-
-/** 白底彩边的端点把手。 */
-function drawGhostHandles(
-  g: Graphics,
-  terrain: TerrainData,
-  handles: readonly PathPreviewHandle[],
-  color: number,
-): void {
-  drawPreviewHandles(g, terrain, handles, { fill: GHOST_COLOR.white, stroke: color, lift: 0 });
-}
 
 /** 青色虚线的铁路；和路相交处出道口图标，跨高速处抬成桥。 */
 export function drawRailGhost(
@@ -76,7 +68,8 @@ export function drawRailGhost(
   traceDashedPath(g, points, 7, 4);
   g.stroke({ color: GHOST_COLOR.rail, width: 6 });
   for (const tile of preview.levelCrossingTiles) drawCrossingBadge(g, terrain, tile);
-  drawGhostHandles(g, terrain, handles, GHOST_COLOR.rail);
+  const handleStyle = { fill: GHOST_COLOR.white, stroke: GHOST_COLOR.rail, lift: 0 };
+  drawPreviewHandles(g, terrain, handles, handleStyle);
 }
 
 function traceRect(
@@ -112,8 +105,15 @@ function planColorOf({ mode, number }: TransitLinePlan): number {
   return transitLineColorOf({ mode, colorIndex: getTransitLineColorIndex(number) });
 }
 
-function drawInvalidStops(g: Graphics, terrain: TerrainData, plan: TransitLinePlan): void {
-  for (const { tile } of plan.invalidStops) drawProhibitedIcon(g, tileWorldOf(terrain, tile));
+function drawInvalidStops(
+  g: Graphics,
+  terrain: TerrainData,
+  plan: TransitLinePlan,
+  lift = 0,
+): void {
+  for (const { tile } of plan.invalidStops) {
+    drawProhibitedIcon(g, tileWorldOf(terrain, tile, lift));
+  }
 }
 
 /** 沿路画出来的公交线和站牌；走不通的一站上方画断链。 */
@@ -134,7 +134,7 @@ export function drawBusGhost(
   drawInvalidStops(g, terrain, preview);
 }
 
-/** 地下的地铁线、站的占地和圆盘。 */
+/** 地下的地铁线、站的占地和圆盘；两端的站上盖着可以拖的把手。 */
 export function drawMetroGhost(
   g: Graphics,
   terrain: TerrainData,
@@ -148,14 +148,16 @@ export function drawMetroGhost(
     g.stroke({ color: GHOST_COLOR.white, width: 1.4 });
     return center;
   });
-  drawTransitRibbon(g, tilesToWorldPath(terrain, preview.pathTiles), { mode: 'metro', color });
-  drawGhostHandles(g, terrain, handles, color);
+  const points = metroTilesToWorldPath(terrain, preview.pathTiles);
+  drawTransitRibbon(g, points, { mode: 'metro', color });
   preview.stations.forEach(({ facilityId }, i) => {
     const center = centers[i];
     if (!center) return;
     drawMetroStationDisc(g, center, { color, isInterchange: facilityId !== undefined });
   });
-  drawInvalidStops(g, terrain, preview);
+  const handleStyle = { fill: GHOST_COLOR.white, stroke: color, lift: METRO_PATH_LIFT };
+  drawPreviewHandles(g, terrain, handles, handleStyle);
+  drawInvalidStops(g, terrain, preview, METRO_PATH_LIFT);
 }
 
 /** 点击被拒绝时闪的图标：走不通画断链，其他画禁止。 */

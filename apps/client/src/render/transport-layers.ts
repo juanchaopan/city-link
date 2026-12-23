@@ -12,13 +12,13 @@ import { TrafficOverlay, type TrafficSubMode } from './traffic-overlay';
 import { TransitLayer } from './transit-layer';
 import { VehicleLayer } from './vehicle-layer';
 
-/** 看地下时地面留多少透明度，用多久变过去。 */
+/** 看地下时地面还看得见多少，用多久变过去。 */
 export const UNDERGROUND_GROUND_ALPHA = 0.25;
 export const UNDERGROUND_REVEAL_MS = 300;
 /** 看公交客流时地面道路淡到多少。 */
 const TRANSIT_USAGE_ROAD_ALPHA = 0.4;
-/** 地面变淡以后透出来的底色。 */
-const UNDERGROUND_BACKDROP = 0x223444;
+/** 地下的底色。 */
+const UNDERGROUND_COLOR = 0x223444;
 
 export interface TransportLayerStats {
   readonly vehicleCount: number;
@@ -27,29 +27,29 @@ export interface TransportLayerStats {
   readonly undergroundProgress: number;
 }
 
-/** 地图上会被地下视图和客流分项变淡的部分。 */
-export interface DimmableLayers {
-  /** 地形、道路和楼。 */
-  readonly ground: Container;
-  readonly roads: Container;
-}
-
 /** 线路、交通和地下视图的全部图层。 */
 export class TransportLayers {
-  readonly backdrop = new Graphics();
+  /**
+   * 盖在整个地面上的地下底色。
+   *
+   * 地面由许多重叠的分块组成，逐个调透明度会露出接缝和楼的背面；盖一层底色得到同样的深浅，又没有接缝。
+   */
+  readonly groundCover = new Graphics().rect(0, 0, 1, 1).fill({ color: UNDERGROUND_COLOR });
   readonly transit: TransitLayer;
   readonly traffic: TrafficOverlay;
   readonly vehicles: VehicleLayer;
   private readonly atlas = new ParticleAtlas();
-  private readonly dimmable: DimmableLayers;
+  private readonly roads: Container;
   private dataView: DataViewMode = 'none';
   private trafficSubMode: TrafficSubMode = 'all';
   private preview: RoadLayerPreviewInput | null = null;
   private undergroundProgress = 0;
   private isTimeFrozen = false;
 
-  constructor(terrain: TerrainData, dimmable: DimmableLayers) {
-    this.dimmable = dimmable;
+  /** `roads` 是道路层，看公交客流时变淡。 */
+  constructor(terrain: TerrainData, roads: Container) {
+    this.roads = roads;
+    this.groundCover.label = 'city-underground-cover';
     this.transit = new TransitLayer(terrain);
     this.traffic = new TrafficOverlay(terrain, this.atlas);
     this.vehicles = new VehicleLayer(terrain, this.atlas);
@@ -91,15 +91,15 @@ export class TransportLayers {
     this.settleUnderground();
   }
 
-  /** 镜头变化后更新底色大小、箭头和车辆。 */
+  /** 镜头变化后更新底色的范围、箭头和车辆。 */
   updateView(camera: MapCamera): void {
     const { renderMode, zoomTier } = camera.getState();
-    const { width, height } = camera.getViewport();
     const bounds = camera.getViewportWorldBounds();
-    this.backdrop.clear().rect(0, 0, width, height).fill({ color: UNDERGROUND_BACKDROP });
+    this.groundCover.position.set(bounds.minX, bounds.minY);
+    this.groundCover.scale.set(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY);
     this.transit.setRenderMode(renderMode);
     this.traffic.setView(bounds, zoomTier !== 'overview');
-    this.vehicles.setView(bounds, renderMode === 'detailed' && !this.showsUnderground());
+    this.vehicles.setView(bounds, renderMode === 'detailed' && this.showsVehicles());
   }
 
   tick(deltaMs: number): void {
@@ -121,12 +121,17 @@ export class TransportLayers {
     this.transit.destroy();
     this.traffic.destroy();
     this.vehicles.destroy();
-    this.backdrop.destroy();
+    this.groundCover.destroy();
     this.atlas.destroy();
   }
 
   private showsUnderground(): boolean {
     return this.dataView === 'metro' || this.preview?.undergroundVisible === true;
+  }
+
+  /** 交通视图里由箭头和线路表示车流，再画车会挡住颜色。 */
+  private showsVehicles(): boolean {
+    return this.dataView !== 'traffic' && !this.showsUnderground();
   }
 
   private applyMode(): void {
@@ -135,8 +140,8 @@ export class TransportLayers {
     const isDrawingBus = this.preview?.transitDraft?.mode === 'bus';
     this.traffic.setLoadsVisible(isTraffic && this.trafficSubMode === 'all');
     this.transit.setBusLineDisplay(isUsage ? 'usage' : isDrawingBus ? 'routes' : 'hidden');
-    this.dimmable.roads.alpha = isUsage ? TRANSIT_USAGE_ROAD_ALPHA : 1;
-    if (this.isTimeFrozen) this.settleUnderground();
+    this.roads.alpha = isUsage ? TRANSIT_USAGE_ROAD_ALPHA : 1;
+    this.settleUnderground();
   }
 
   private advanceUnderground(deltaMs: number): void {
@@ -150,7 +155,7 @@ export class TransportLayers {
     this.applyUnderground();
   }
 
-  /** 不走动画，直接到显现完的样子。 */
+  /** 时钟定住时不走动画，直接到显现完的样子。 */
   private settleUnderground(): void {
     if (!this.isTimeFrozen) return;
     this.undergroundProgress = this.showsUnderground() ? 1 : 0;
@@ -159,10 +164,10 @@ export class TransportLayers {
 
   private applyUnderground(): void {
     const progress = this.undergroundProgress;
-    this.dimmable.ground.alpha = 1 - progress * (1 - UNDERGROUND_GROUND_ALPHA);
-    this.transit.undergroundView.alpha = progress;
-    this.transit.undergroundView.visible = progress > 0;
-    this.backdrop.alpha = progress;
-    this.backdrop.visible = progress > 0;
+    const { undergroundView } = this.transit;
+    this.groundCover.alpha = progress * (1 - UNDERGROUND_GROUND_ALPHA);
+    this.groundCover.visible = progress > 0;
+    undergroundView.alpha = progress;
+    undergroundView.visible = progress > 0;
   }
 }
