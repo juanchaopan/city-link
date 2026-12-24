@@ -8,6 +8,7 @@ import {
   getCachedBuildingRoadContact,
   getCachedRoadTileGraphLookup,
   i32At,
+  lookupBuildingDenseSlot,
   u16At,
   u32At,
   u8At,
@@ -69,6 +70,50 @@ export function makeDoor(network: TrafficNetwork, tile: number): TrafficDoor {
       };
 }
 
+/** 查楼的门口要用的几张表；楼和路都没变时可以一直用。 */
+interface DoorTables {
+  readonly network: TrafficNetwork;
+  readonly index: BuildingDenseIndex;
+  readonly lookup: ReturnType<typeof getCachedRoadTileGraphLookup>;
+}
+
+/** 取当前的表；要先取路网，它会把改动过的路整理好，另外两张表才对得上。 */
+function getDoorTables(state: CitySimState, config: BalanceConfig): DoorTables {
+  const network = getTrafficNetwork(state, config);
+  return {
+    network,
+    index: getBuildingDenseIndex(state),
+    lookup: getCachedRoadTileGraphLookup(state),
+  };
+}
+
+/** `index` 里第 `slot` 栋楼的门口。 */
+function locateDoor(
+  state: CitySimState,
+  { network, index, lookup }: DoorTables,
+  slot: number,
+): TrafficDoor {
+  const contact = getCachedBuildingRoadContact(state, index, slot, lookup);
+  return makeDoor(network, contact?.roadTile ?? NO_TILE);
+}
+
+/**
+ * 一栋楼的车从哪个路面格进出；楼不存在或没有连着路时返回 undefined。
+ *
+ * 只查这一栋，画面用到哪栋查哪栋，不用等全城的门口都算完。
+ */
+export function findBuildingDoorTile(
+  state: CitySimState,
+  buildingId: number,
+  config: BalanceConfig,
+): number | undefined {
+  const tables = getDoorTables(state, config);
+  const slot = lookupBuildingDenseSlot(tables.index, buildingId);
+  if (slot < 0) return undefined;
+  const { tile } = locateDoor(state, tables, slot);
+  return tile === NO_TILE ? undefined : tile;
+}
+
 const PLACES_CACHE = new WeakMap<BuildingDenseIndex, TrafficPlaces>();
 
 /** 逐步查出当前全城楼的门口；楼和路都没变时复用上次的结果。中途楼或路变了，要丢掉重来。 */
@@ -76,16 +121,14 @@ export function* prepareTrafficPlaces(
   state: CitySimState,
   config: BalanceConfig,
 ): TrafficSteps<TrafficPlaces> {
-  const network = getTrafficNetwork(state, config);
-  const index = getBuildingDenseIndex(state);
+  const tables = getDoorTables(state, config);
+  const { network, index } = tables;
   const cached = PLACES_CACHE.get(index);
   if (cached?.network === network) return cached;
-  const lookup = getCachedRoadTileGraphLookup(state);
   yield;
   const doors: TrafficDoor[] = [];
   yield* forEachInSteps(index.count, (slot) => {
-    const contact = getCachedBuildingRoadContact(state, index, slot, lookup);
-    doors.push(makeDoor(network, contact?.roadTile ?? NO_TILE));
+    doors.push(locateDoor(state, tables, slot));
   });
   const places = { network, index, doors };
   PLACES_CACHE.set(index, places);

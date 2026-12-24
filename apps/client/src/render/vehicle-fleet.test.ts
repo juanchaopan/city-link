@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { WorldBounds } from './map-camera';
 import { measurePath, samplePath } from './path-geometry';
 import type { TrafficLane } from './traffic-paths';
-import { MAX_VEHICLES, SIGNAL_CYCLE_MS, VehicleFleet } from './vehicle-fleet';
+import { SIGNAL_CYCLE_MS, VehicleFleet } from './vehicle-fleet';
 
 const EVERYWHERE: WorldBounds = { minX: -9_999, maxX: 9_999, minY: -9_999, maxY: 9_999 };
 const NO_SIGNALS: ReadonlySet<number> = new Set();
@@ -45,10 +45,10 @@ describe('路上的车', () => {
     const lanes = Array.from({ length: 60 }, (_, i) => createLane(i));
     const fleet = createFleet(lanes);
     fleet.refill();
-    expect(fleet.vehicles).toHaveLength(MAX_VEHICLES);
+    expect(fleet.vehicles).toHaveLength(100);
     advance(fleet, 5_000);
-    expect(fleet.vehicles.length).toBeLessThanOrEqual(MAX_VEHICLES);
-    expect(fleet.vehicles.length).toBeGreaterThan(MAX_VEHICLES / 2);
+    expect(fleet.vehicles.length).toBeLessThanOrEqual(100);
+    expect(fleet.vehicles.length).toBeGreaterThan(50);
   });
 
   it('负荷越低车越少，没有负荷的路上没有车', () => {

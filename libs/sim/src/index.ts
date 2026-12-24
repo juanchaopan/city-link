@@ -234,6 +234,7 @@ export type {
 export { TrafficAssigner } from './traffic-assigner';
 export { ensureTrafficExhaustFresh } from './traffic-exhaust';
 export type { ExternalTrip } from './traffic-inputs';
+export { findBuildingDoorTile } from './traffic-places';
 export {
   getFlowTier,
   getTrafficLoadView,

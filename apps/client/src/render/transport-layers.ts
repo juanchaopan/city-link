@@ -5,6 +5,7 @@ import type { TerrainData } from '@city-link/terrain/codec';
 import { type Container, Graphics } from 'pixi.js';
 import type { DataViewMode } from '../game/build-catalog';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
+import { EntranceArrows } from './entrance-arrows';
 import type { MapCamera, WorldBounds } from './map-camera';
 import { ParticleAtlas } from './particle-pool';
 import type { RoadLayerPreviewInput } from './road-overlay-draw';
@@ -23,6 +24,8 @@ const UNDERGROUND_COLOR = 0x223444;
 export interface TransportLayerStats {
   readonly vehicleCount: number;
   readonly arrowCount: number;
+  /** 楼里的出入口箭头。 */
+  readonly entranceArrowCount: number;
   /** 地下显现了多少，0 到 1。 */
   readonly undergroundProgress: number;
 }
@@ -43,6 +46,7 @@ export class TransportLayers {
   readonly groundCover = new Graphics().rect(0, 0, 1, 1).fill({ color: UNDERGROUND_COLOR });
   readonly transit: TransitLayer;
   readonly traffic: TrafficOverlay;
+  readonly entrances: EntranceArrows;
   readonly vehicles: VehicleLayer;
   private readonly atlas = new ParticleAtlas();
   private readonly roads: Container;
@@ -62,6 +66,7 @@ export class TransportLayers {
       this.refreshVehicleView();
     });
     this.traffic = new TrafficOverlay(terrain, this.atlas);
+    this.entrances = new EntranceArrows(terrain);
     this.vehicles = new VehicleLayer(terrain, this.atlas);
     this.applyUnderground();
   }
@@ -69,6 +74,7 @@ export class TransportLayers {
   setSnapshot(snapshot: ReadonlyRoadRenderSnapshot | null): void {
     this.transit.setSnapshot(snapshot);
     this.traffic.setSnapshot(snapshot);
+    this.entrances.setSnapshot(snapshot);
     this.vehicles.setSnapshot(snapshot);
   }
 
@@ -110,6 +116,7 @@ export class TransportLayers {
     this.groundCover.scale.set(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY);
     this.transit.setRenderMode(renderMode);
     this.traffic.setView(bounds, zoomTier !== 'overview');
+    this.entrances.setView(bounds, zoomTier === 'street' || zoomTier === 'closeup');
     this.refreshVehicleView();
   }
 
@@ -124,6 +131,7 @@ export class TransportLayers {
     return {
       vehicleCount: this.vehicles.vehicleCount,
       arrowCount: this.traffic.arrowCount,
+      entranceArrowCount: this.entrances.arrowCount,
       undergroundProgress: this.undergroundProgress,
     };
   }
@@ -131,6 +139,7 @@ export class TransportLayers {
   destroy(): void {
     this.transit.destroy();
     this.traffic.destroy();
+    this.entrances.destroy();
     this.vehicles.destroy();
     this.groundCover.destroy();
     this.atlas.destroy();
@@ -160,7 +169,9 @@ export class TransportLayers {
     const isTraffic = this.dataView === 'traffic';
     const isUsage = isTraffic && this.trafficSubMode === 'transit';
     const isDrawingBus = this.preview?.transitDraft?.mode === 'bus';
-    this.traffic.setLoadsVisible(isTraffic && this.trafficSubMode === 'all');
+    const showsRoadTraffic = isTraffic && this.trafficSubMode === 'all';
+    this.traffic.setLoadsVisible(showsRoadTraffic);
+    this.entrances.setOpen(showsRoadTraffic);
     this.transit.setBusLineDisplay(isUsage ? 'usage' : isDrawingBus ? 'routes' : 'hidden');
     this.roads.alpha = isUsage ? TRANSIT_USAGE_ROAD_ALPHA : 1;
     this.settleUnderground();

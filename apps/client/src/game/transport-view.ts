@@ -9,6 +9,7 @@ import type {
 import {
   type BalanceConfig,
   type CitySimState,
+  findBuildingDoorTile,
   getOperatingTransitLine,
   getTrafficLoadView,
   getTransitLineColorIndex,
@@ -71,6 +72,8 @@ export interface TransportRenderView {
   readonly lists: TransportLists;
   getTrafficLoads(): TrafficLoadView;
   getTransitUsage(): TransitUsageView;
+  /** 一栋楼的车从哪个路面格进出，和车流分配用的是同一格；没有接上路时返回 undefined。 */
+  findBuildingDoorTile(buildingId: number): number | undefined;
 }
 
 /** 道路等级的显示名。 */
@@ -143,5 +146,6 @@ export function createTransportRenderView(
     lists,
     getTrafficLoads: () => getTrafficLoadView(state, config),
     getTransitUsage: () => getTransitUsageView(state, config),
+    findBuildingDoorTile: (buildingId) => findBuildingDoorTile(state, buildingId, config),
   };
 }

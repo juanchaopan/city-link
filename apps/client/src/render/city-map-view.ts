@@ -114,7 +114,7 @@ export interface CityMapView {
   setBuildPreview(preview: RoadLayerPreviewInput | null): void;
   setPopulationViewMode(mode: PopulationViewMode): void;
   setPopulationOverlayFrozenTime(timeMs: number | null): void;
-  /** 切换数据视图；`traffic` 画三色负荷，`metro` 露出地下。 */
+  /** 切换数据视图；`traffic` 画三色负荷和楼的出入口箭头，`metro` 露出地下。 */
   setDataView(mode: DataViewMode, serviceSubMode?: ServiceViewSubMode): void;
   /** 交通视图的分项（F1）；货运分项在外来车流为空时不画线。 */
   setTrafficSubMode(subMode: TrafficSubMode): void;
@@ -125,6 +125,7 @@ export interface CityMapView {
   setServiceOverlayFrozenTime(timeMs: number | null): void;
   /** 箭头、拥堵闪烁、地下显现和路上的车定在某一时刻，截图时用；传 null 恢复走动。 */
   setTransportFrozenTime(timeMs: number | null): void;
+  /** 被点的楼或农田，描金边；交通视图里还画出这栋楼的出入口箭头。传 null 取消。 */
   setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void;
   setSelectedFacility(highlight: SelectedFacilityHighlight | null): void;
   setHighlightedEmptyZoneTiles(tiles: readonly number[] | null): void;
@@ -214,7 +215,7 @@ class CityMapViewController implements CityMapView {
 
   /**
    * 从下往上：地面（邻居灰底 → 地形与分区底色 → 道路/铁轨/桥 → 路上的车 → 楼宇与设施），
-   * 再是地下底色和地下线路、交通视图、公交线和虚影，最上面是人口视图、服务类视图与设施预览。
+   * 再是地下底色和地下线路、楼的出入口箭头、交通视图、公交线和虚影，最上面是人口视图、服务类视图与设施预览。
    */
   private assembleWorld(): void {
     this.worldContainer.label = 'city-map-world';
@@ -227,6 +228,7 @@ class CityMapViewController implements CityMapView {
       this.buildingLayer.view,
       this.transport.groundCover,
       this.transport.transit.undergroundView,
+      this.transport.entrances.view,
       this.transport.traffic.view,
       this.transport.transit.surfaceView,
       this.populationOverlay.view,
@@ -482,6 +484,7 @@ class CityMapViewController implements CityMapView {
   setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void {
     if (this.destroyed) return;
     this.buildingLayer.setSelectedBuilding(buildingId, tiles);
+    this.transport.entrances.setSelectedBuilding(buildingId);
   }
 
   setSelectedFacility(highlight: SelectedFacilityHighlight | null): void {

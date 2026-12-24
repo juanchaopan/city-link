@@ -28,8 +28,8 @@ const TERRAIN = createZoneShowcaseTerrain();
 /** 地下视图完全显现时，盖住地面的底色有多深。 */
 const FULL_COVER_ALPHA = 1 - UNDERGROUND_GROUND_ALPHA;
 
-function rowTiles(x0: number, x1: number): number[] {
-  return Array.from({ length: x1 - x0 + 1 }, (_, i) => tileIndexOf(x0 + i, ROAD_Y, SIM_MAP_SIZE));
+function rowTiles(x0: number, x1: number, y = ROAD_Y): number[] {
+  return Array.from({ length: x1 - x0 + 1 }, (_, i) => tileIndexOf(x0 + i, y, SIM_MAP_SIZE));
 }
 
 /** 沿着横路开通的一条线，两头各有一站。 */
@@ -65,15 +65,7 @@ function createSnapshot(forward: number, backward: number): ReadonlyRoadRenderSn
     links: [{ ...link, congestionBps: 10_000 }],
     intersections: [],
   };
-  const usage = snapshot.transport.getTransitUsage();
-  return {
-    ...snapshot,
-    transport: {
-      lists: snapshot.transport.lists,
-      getTrafficLoads: () => loads,
-      getTransitUsage: () => usage,
-    },
-  };
+  return { ...snapshot, transport: { ...snapshot.transport, getTrafficLoads: () => loads } };
 }
 
 function withTransitLines(
@@ -224,6 +216,38 @@ describe('地图上的交通图层', () => {
     // 几条线合用一站时，有一条暂停就画
     expect(measureTop(false, true)).toBeLessThan(activeTop - 10);
     expect(measureTop(false, false)).toBe(activeTop);
+    layer.destroy();
+  });
+
+  it.each([
+    { name: '公交', mode: 'bus' },
+    { name: '地铁', mode: 'metro' },
+  ] as const)('$name：改线施工期间线和站都画在原走向上，完工后画新走向', ({ mode }) => {
+    const layer = new TransitLayer(TERRAIN, () => undefined);
+    layer.setBusLineDisplay('routes');
+    const snapshot = createSnapshot(0, 0);
+    /** 线和站两层各自画到哪里。 */
+    const measure = (line: ReadonlyTransitLineItem): number[][] => {
+      layer.setSnapshot(withTransitLines(snapshot, [line]));
+      const { children } = mode === 'bus' ? layer.surfaceView : layer.undergroundView;
+      return children.map((child) => {
+        const { minX, maxX, minY, maxY } = child.getLocalBounds();
+        return [minX, maxX, minY, maxY];
+      });
+    };
+    const oldLine = createLine({ mode });
+    const newPath = rowTiles(20, 60, ROAD_Y + 20);
+    const newShape = { path: newPath, stops: [newPath[0] ?? 0, newPath.at(-1) ?? 0], loop: false };
+    const { loop, stops, path } = oldLine;
+    const before = measure(oldLine);
+    const during = measure({
+      ...oldLine,
+      ...newShape,
+      status: 'upgrading',
+      operating: { loop, stops, path },
+    });
+    expect(during).toEqual(before);
+    expect(measure({ ...oldLine, ...newShape })).not.toEqual(before);
     layer.destroy();
   });
 
