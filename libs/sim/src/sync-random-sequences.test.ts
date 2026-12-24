@@ -32,7 +32,7 @@ import type { VerifiedCityState } from './verified-codec';
 
 /** 每一串很短：花掉不退的钱越攒越多，多退的一笔就看不出来了。 */
 const STEPS = 8;
-const SEEDS_PER_THEME = 20;
+const DEFAULT_SEED_COUNT = 20;
 const { railTrack, metroLine, metroStation } = BALANCE_CONFIG_V1.money.transportInfra;
 
 /** 路和铁轨挤在两行里，才会反复重叠；森林只盖住一部分。 */
@@ -44,6 +44,8 @@ const STATION_SPOTS: readonly Point[] = [
   [32, 40],
 ];
 const WAIT_SECONDS = [0, 0, 0, 0, 1, 3, 9, 30, 400] as const;
+/** 一起动工的几条改建，动工时刻比送到时早多少秒。 */
+const LEAD_SECONDS = [0, 3, 12, 30, 400] as const;
 const ROAD_SPECS = [
   { grade: 'two_lane', elevated: false },
   { grade: 'four_lane', elevated: false },
@@ -164,6 +166,21 @@ const upgradeRoad: Operation = (run) => {
   return { constructionsUpsert: [work] };
 };
 
+/** 几条重叠的路同一批改到同一等级，只有第一条付钱，动工时刻各不相同；有的靠看广告提前完工。 */
+const upgradeTogether: Operation = (run) => {
+  const { target, random, adSpeedups } = run;
+  const toLevel = 2 + random.below(3);
+  const upgrades = target.server.verified.roads
+    .filter(() => random.below(4) > 0)
+    .map(({ id }, i) => {
+      const startedAt = target.city.now - random.pick(LEAD_SECONDS) * 1_000;
+      const paid = i === 0 ? {} : { paid: 0 };
+      return workFor(run, id, { kind: 'upgrade', fromLevel: 1, toLevel, startedAt, ...paid });
+    });
+  for (const { id } of upgrades) if (random.below(2) === 0) adSpeedups[id] = 1_800;
+  return { constructionsUpsert: upgrades };
+};
+
 const finishUpgrade: Operation = ({ target, random }) => {
   const { constructions, roads } = target.server.verified;
   const upgrades = constructions.filter(({ kind }) => kind === 'upgrade');
@@ -244,6 +261,13 @@ const removeSome: Operation = ({ target, random }) => {
   };
 };
 
+/** 开局先修好三条走向相同的两车道。 */
+const layOverlappingRoads: Operation = () => ({
+  roadsUpsert: [100, 101, 102].map((id) =>
+    makeRoad(id, 'two_lane', [LEFT, ROWS[0]], [LEFT + 7, ROWS[0]]),
+  ),
+});
+
 const TRACK_OPERATIONS = [
   ...[layRail, layRoad, renumberRail, renumberRoad, respecRoad, upgradeRoad, finishUpgrade],
   ...[extraWork, cancelSome, cancelSome, cancelSome],
@@ -257,6 +281,8 @@ interface Theme {
   readonly name: string;
   /** 从这个种子起连着取。 */
   readonly firstSeed: number;
+  readonly seedCount?: number;
+  readonly prepare?: Operation;
   readonly operations: readonly Operation[];
 }
 
@@ -268,6 +294,19 @@ const THEMES: readonly Theme[] = [
     name: '全部对象',
     firstSeed: 200_090,
     operations: [...TRACK_OPERATIONS, ...TRANSIT_OPERATIONS, removeSome, removeSome],
+  },
+  {
+    name: '重叠的改建',
+    firstSeed: 300_000,
+    seedCount: 60,
+    prepare: layOverlappingRoads,
+    operations: [
+      upgradeTogether,
+      upgradeTogether,
+      finishUpgrade,
+      finishUpgrade,
+      finishUpgrade,
+    ].concat([renumberRoad, cancelSome, cancelSome]),
   },
 ];
 
@@ -329,8 +368,9 @@ function computeStandingValue(state: VerifiedCityState): number {
 }
 
 /** 跑完一个种子，每一步都检查；返回净额变多的步数。 */
-function checkSeed(seed: number, operations: readonly Operation[]): number {
+function checkSeed(seed: number, { prepare, operations }: Theme): number {
   const run = createRun(seed);
+  if (prepare) report(run.target, prepare(run));
   let refundCount = 0;
   for (let step = 0; step < STEPS; step++) {
     const before = run.target.net;
@@ -347,9 +387,10 @@ function checkSeed(seed: number, operations: readonly Operation[]): number {
 describe('随机组合上报', () => {
   it.each(THEMES)(
     '净额不大于 0，留下来的东西都付过钱（$name）',
-    ({ firstSeed, operations }) => {
+    (theme) => {
+      const { firstSeed, seedCount = DEFAULT_SEED_COUNT } = theme;
       let refundCount = 0;
-      for (let i = 0; i < SEEDS_PER_THEME; i++) refundCount += checkSeed(firstSeed + i, operations);
+      for (let i = 0; i < seedCount; i++) refundCount += checkSeed(firstSeed + i, theme);
       expect(refundCount).toBeGreaterThan(0);
     },
     30_000,

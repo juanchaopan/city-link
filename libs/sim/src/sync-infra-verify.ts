@@ -34,6 +34,7 @@ import { coversSameTiles } from './sync-work-ledger';
 import type { WorkLedgerBook } from './sync-work-ledger';
 import type { SimTerrainView } from './terrain-view';
 import { sumLedgerCost } from './work-ledger';
+import type { WorkLedger } from './work-ledger';
 
 const MAX_ROADS_PER_CITY = 65_536;
 
@@ -136,27 +137,39 @@ interface CompletedRoadCost {
   readonly charges: readonly TileCharge[];
 }
 
+/** 完工时还要补的差价：动工时付过的抵掉，账上记 0 的格子由别的改建付过，不再收。 */
+function computeCompletionCost(
+  { paid }: SyncConstruction,
+  ledger: WorkLedger | undefined,
+  { costFloor, charges }: CompletedRoadCost,
+): number {
+  if (!ledger) return Math.max(0, costFloor - paid);
+  const paidByOthers = charges.reduce(
+    (sum, { tile, amount }) => (ledger.tiles.get(tile)?.amount === 0 ? sum + amount : sum),
+    0,
+  );
+  const ownCost = Math.max(paid, sumLedgerCost(ledger));
+  return Math.max(0, costFloor - paidByOthers - ownCost);
+}
+
 /**
- * 改建完工：动工时付过的钱抵掉差价，由同一笔里别的改建付钱的格子不再收。
+ * 改建完工，返回还要补的差价；修好的格子由别的改建付过钱时，钱跟着修好的路走。
  *
  * 过了撤销窗口，或者走向和付钱时不一样，工程就了结。
  */
 function settleCompletedUpgrade(
   completed: SyncConstruction,
-  { road, costFloor, charges }: CompletedRoadCost,
+  cost: CompletedRoadCost,
   { constructionsMap, ledgers, serverNow }: InfraApplyParams,
 ): number {
+  const { road } = cost;
   const ledger = ledgers.get(completed.id);
+  const unpaidCost = computeCompletionCost(completed, ledger, cost);
+  ledgers.takeSharedPayments(completed.id, road.tiles);
   if (serverNow > completed.undoUntil || !coversSameTiles(ledger, road)) {
     constructionsMap.delete(completed.id);
   }
-  if (!ledger) return Math.max(0, costFloor - completed.paid);
-  const paidByOthers = charges.reduce(
-    (sum, { tile, amount }) => (ledger.tiles.get(tile)?.amount === 0 ? sum + amount : sum),
-    0,
-  );
-  const ownCost = Math.max(completed.paid, sumLedgerCost(ledger));
-  return Math.max(0, costFloor - paidByOthers - ownCost);
+  return unpaidCost;
 }
 
 function recordRoadForest(

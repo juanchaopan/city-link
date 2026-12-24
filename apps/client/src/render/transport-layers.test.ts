@@ -10,11 +10,13 @@ import { Container } from 'pixi.js';
 import { describe, expect, it } from 'vitest';
 import { createBuildController } from '../game/build-controller';
 import { createCitySimSession, type ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
+import type { ReadonlyTransitLineItem } from '../game/transport-view';
 import { createZoneShowcaseTerrain } from '../gallery/zone-showcase';
 import { type CityMapView, createCityMapView } from './city-map-view';
 import { tileToWorld } from './map-camera';
 import { computeJamAlpha, JAM_BLINK_MS } from './traffic-overlay';
 import { buildTrafficLanes, buildTrafficLinkPaths, listBusServices } from './traffic-paths';
+import { TransitLayer } from './transit-layer';
 import {
   TransportLayers,
   UNDERGROUND_GROUND_ALPHA,
@@ -28,6 +30,23 @@ const FULL_COVER_ALPHA = 1 - UNDERGROUND_GROUND_ALPHA;
 
 function rowTiles(x0: number, x1: number): number[] {
   return Array.from({ length: x1 - x0 + 1 }, (_, i) => tileIndexOf(x0 + i, ROAD_Y, SIM_MAP_SIZE));
+}
+
+/** 沿着横路开通的一条线，两头各有一站。 */
+function createLine(overrides: Partial<ReadonlyTransitLineItem> = {}): ReadonlyTransitLineItem {
+  const path = rowTiles(10, 40);
+  return {
+    id: 7,
+    mode: 'bus',
+    number: 1,
+    colorIndex: 0,
+    suspended: false,
+    status: 'active',
+    loop: false,
+    stops: [path[0] ?? 0, path.at(-1) ?? 0],
+    path,
+    ...overrides,
+  };
 }
 
 /** 一条横路，两个方向的负荷由参数定。 */
@@ -57,12 +76,30 @@ function createSnapshot(forward: number, backward: number): ReadonlyRoadRenderSn
   };
 }
 
+function withTransitLines(
+  snapshot: ReadonlyRoadRenderSnapshot,
+  transitLines: readonly ReadonlyTransitLineItem[],
+): ReadonlyRoadRenderSnapshot {
+  const { transport } = snapshot;
+  return {
+    ...snapshot,
+    transport: { ...transport, lists: { ...transport.lists, transitLines } },
+  };
+}
+
 function createView(snapshot: ReadonlyRoadRenderSnapshot): CityMapView {
   const map = createCityMapView({ terrain: TERRAIN, viewport: { width: 390, height: 844 } });
   const center = tileToWorld(25, ROAD_Y);
   map.setCameraInstant(center.x, center.y, 1);
   map.setSimSnapshot(snapshot);
   return map;
+}
+
+/** 画了东西的子图层里最高的一点；空的图层不算。 */
+function topOfDrawn({ children }: Container): number {
+  const drawn = children.map((child) => child.getLocalBounds()).filter(({ height }) => height > 0);
+  if (drawn.length === 0) throw new Error('什么都没画');
+  return Math.min(...drawn.map(({ minY }) => minY));
 }
 
 describe('地图上的交通图层', () => {
@@ -154,20 +191,10 @@ describe('地图上的交通图层', () => {
 
   it('公交车次按最挤一段的人数算，只算在它走过的路上', () => {
     const snapshot = createSnapshot(500, 500);
-    const line = {
-      id: 7,
-      mode: 'bus' as const,
-      number: 1,
-      colorIndex: 0,
-      suspended: false,
-      status: 'active' as const,
-      loop: false,
-      stops: [],
-      path: rowTiles(10, 40),
-    };
+    const line = createLine();
     const { busPassengerCapacity } = BALANCE_CONFIG_V1.traffic.pcuConversion;
     const usage = {
-      lines: [{ lineId: 7, peakSectionRiders: busPassengerCapacity * 2 + 1 }],
+      lines: [{ lineId: line.id, peakSectionRiders: busPassengerCapacity * 2 + 1 }],
     } as unknown as TransitUsageView;
     const countTrips = (path: readonly number[]): number[] =>
       buildTrafficLanes(
@@ -177,6 +204,27 @@ describe('地图上的交通图层', () => {
       ).map(({ busTrips }) => busTrips);
     expect(countTrips(line.path)).toEqual([3, 3]);
     expect(countTrips(rowTiles(10, 20))).toEqual([0, 0]);
+  });
+
+  it.each([
+    { name: '公交', mode: 'bus' },
+    { name: '地铁', mode: 'metro' },
+  ] as const)('$name：线路暂停时站上方画断链图标，恢复后没有', ({ mode }) => {
+    const snapshot = createSnapshot(0, 0);
+    const layer = new TransitLayer(TERRAIN, () => undefined);
+    const measureTop = (...suspended: readonly boolean[]): number => {
+      const lines = suspended.map((isSuspended, i) =>
+        createLine({ id: 7 + i, mode, number: 1 + i, suspended: isSuspended }),
+      );
+      layer.setSnapshot(withTransitLines(snapshot, lines));
+      return topOfDrawn(mode === 'bus' ? layer.surfaceView : layer.undergroundView);
+    };
+    const activeTop = measureTop(false, false);
+    expect(measureTop(true, true)).toBeLessThan(activeTop - 10);
+    // 几条线合用一站时，有一条暂停就画
+    expect(measureTop(false, true)).toBeLessThan(activeTop - 10);
+    expect(measureTop(false, false)).toBe(activeTop);
+    layer.destroy();
   });
 
   it('铁路、公交和地铁的虚影都能画出来，销毁后不再持有内容', () => {

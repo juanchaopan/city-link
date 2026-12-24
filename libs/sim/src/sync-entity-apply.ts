@@ -374,7 +374,7 @@ function finalizeAllEntityChanges(
     configVersion: config.version,
     zonePatches: zoneResult.zonePatches,
     transitLines,
-    workLedgers: core.ledgers.exportRefundable(serverNow),
+    workLedgers: core.ledgers.exportNeeded(serverNow),
     totals: computeNextTotals(
       { ...entities, lines: transitLines, zoneTileCounts, budgetByService, serverNow },
       config,

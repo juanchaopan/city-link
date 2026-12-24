@@ -1,17 +1,18 @@
-/** 服务端一批改动里全部工程的账：记下付的钱、路换层时把钱带走，和还能退钱的账的存取。 */
+/** 服务端一批改动里全部工程的账：记下付的钱、路换层或完工时把钱带走，和还有用的账的存取。 */
 
 import type { SyncConstruction, SyncRoadSegment } from '@city-link/protocol';
 import { MAX_WORK_LEDGER_TILES } from './codec-work-ledgers';
 import type { VerifiedWorkLedger } from './codec-work-ledgers';
 import { decodeRoadLevelCode } from './road-geometry';
+import { isShareableCharge, moveTileCharge } from './shared-charges';
 import { roadLayerTileKey } from './sync-road-verify';
 import { MAP_TILE_COUNT } from './sync-verify-types';
 import {
   createEmptyLedger,
   fromStoredLedger,
-  isRefundable,
   listUnpaidTiles,
   mergeCharges,
+  needsLedger,
   RAIL_LEVEL_CODE,
   sumLedgerCost,
   toStoredLedger,
@@ -23,7 +24,7 @@ export { coversSameTiles, RAIL_LEVEL_CODE } from './work-ledger';
 
 interface IndexedLedger {
   readonly ledger: WorkLedger;
-  /** 从付钱的一方扣走这笔钱。 */
+  /** 从付钱的一方扣走这笔钱；要在从账上拿掉格子以前调用。 */
   readonly withdraw: (amount: number) => void;
 }
 
@@ -51,8 +52,26 @@ class LedgerTileIndex {
   }
 }
 
+/** 一个工程和它的账。 */
+interface WorkEntry {
+  readonly id: number;
+  readonly ledger: WorkLedger;
+}
+
 function levelTileKey(level: number, tile: number): number {
   return level * MAP_TILE_COUNT + tile;
+}
+
+/** 按编号升序插入；很多改建叠在一格上时也只比较几次。 */
+function insertById(entries: WorkEntry[], entry: WorkEntry): void {
+  let low = 0;
+  let high = entries.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if ((entries[middle]?.id ?? 0) < entry.id) low = middle + 1;
+    else high = middle;
+  }
+  entries.splice(low, 0, entry);
 }
 
 /** 一批改动里全部工程的账，和这一批刚付、还没分给工程的钱。 */
@@ -63,8 +82,12 @@ export class WorkLedgerBook {
   private readonly unclaimedUpgrades = new Map<number, WorkLedger>();
   /** 本批动工的改建付了钱、同一笔里别的改建再经过时不用再付的格子。 */
   private readonly paidUpgradeTiles = new Set<number>();
+  /** 每个工程账上造价的总额，第一次用到时才算。 */
+  private readonly ledgerCosts = new Map<number, number>();
   /** 大多数批次没有路换层，第一次用到时才建。 */
   private index: LedgerTileIndex | undefined;
+  /** 每一格由哪些改建付了能共用的钱，按工程编号升序；第一次有共用格子的改建完工时才建。 */
+  private payersByTile: Map<number, WorkEntry[]> | undefined;
   private tileCount = 0;
 
   constructor(
@@ -123,6 +146,19 @@ export class WorkLedgerBook {
     for (const tile of tiles) index.withdrawTile(roadLayerTileKey(grade, elevated, tile), tile);
   }
 
+  /**
+   * 一个改建把 `tiles` 修好了：其中由别的改建付过钱的格子，钱挪到它的账上，和修好的路一起留着。
+   * 有几个改建付过时，挪编号最小的那一个的。
+   */
+  takeSharedPayments(id: number, tiles: Iterable<number>): void {
+    const ledger = this.byWorkId.get(id);
+    if (!ledger) return;
+    const finishedTiles = new Set(tiles);
+    for (const tile of listUnpaidTiles(ledger)) {
+      if (finishedTiles.has(tile)) this.takeSharedTile({ id, ledger }, tile);
+    }
+  }
+
   /** 给新收下的路或铁轨工程记账；全城的账记不下时记成空账并返回 false，这个工程不能算付过钱。 */
   claim({ id, objectId, kind }: Pick<SyncConstruction, 'id' | 'objectId' | 'kind'>): boolean {
     const unclaimed = kind === 'upgrade' ? this.unclaimedUpgrades : this.unclaimedBuilds;
@@ -135,47 +171,90 @@ export class WorkLedgerBook {
     return hasRoom;
   }
 
-  /** 还能退钱的工程的账，按工程编号升序。 */
-  exportRefundable(serverNow: number): VerifiedWorkLedger[] {
+  /** 还有用的账，按工程编号升序。 */
+  exportNeeded(serverNow: number): VerifiedWorkLedger[] {
     return [...this.byWorkId]
       .filter(([id]) => {
         const c = this.constructionsMap.get(id);
-        return c !== undefined && isRefundable(c, serverNow);
+        return c !== undefined && needsLedger(c, serverNow);
       })
       .sort(([a], [b]) => a - b)
       .map(([id, ledger]) => toStoredLedger(id, ledger));
   }
 
-  /** 从别的高速中间穿过的格子每条高速各付各的，不能共用。 */
   private markPaidTiles({ level, tiles }: WorkLedger): void {
-    const isHighway = decodeRoadLevelCode(level)?.grade === 'highway';
-    for (const [tile, { amount, wasHeld }] of tiles) {
-      if (amount > 0 && !(isHighway && wasHeld)) {
-        this.paidUpgradeTiles.add(levelTileKey(level, tile));
+    for (const [tile, charge] of tiles) {
+      if (isShareableCharge(level, charge)) this.paidUpgradeTiles.add(levelTileKey(level, tile));
+    }
+  }
+
+  /** 把一格由别的改建付的钱挪到 `taker` 账上；没有别的改建付过时什么也不做。 */
+  private takeSharedTile(taker: WorkEntry, tile: number): void {
+    const payersByTile = (this.payersByTile ??= this.collectPayers());
+    const payers = payersByTile.get(levelTileKey(taker.ledger.level, tile)) ?? [];
+    const payer = this.shiftPayer(payers, tile);
+    if (!payer) return;
+    const takerCost = this.getLedgerCost(taker);
+    const payerCost = this.getLedgerCost(payer);
+    const amount = moveTileCharge(payer.ledger, taker.ledger, tile);
+    this.ledgerCosts.set(taker.id, takerCost + amount);
+    const money = this.withdrawFromWork(payer.id, payerCost, amount);
+    const work = this.constructionsMap.get(taker.id);
+    if (work) this.constructionsMap.set(taker.id, { ...work, paid: work.paid + money });
+    insertById(payers, taker);
+  }
+
+  /** 取出编号最小的付钱工程；已经了结的，和这一格的钱已经跟着路换层的，一起丢掉。 */
+  private shiftPayer(payers: WorkEntry[], tile: number): WorkEntry | undefined {
+    for (let payer = payers.shift(); payer; payer = payers.shift()) {
+      if (this.constructionsMap.has(payer.id) && payer.ledger.tiles.has(tile)) return payer;
+    }
+    return undefined;
+  }
+
+  private collectPayers(): Map<number, WorkEntry[]> {
+    const payersByTile = new Map<number, WorkEntry[]>();
+    for (const [id, ledger] of this.byWorkId) {
+      if (this.constructionsMap.get(id)?.kind !== 'upgrade') continue;
+      for (const [tile, charge] of ledger.tiles) {
+        if (!isShareableCharge(ledger.level, charge)) continue;
+        const key = levelTileKey(ledger.level, tile);
+        const payers = payersByTile.get(key);
+        if (payers) payers.push({ id, ledger });
+        else payersByTile.set(key, [{ id, ledger }]);
       }
     }
+    return payersByTile;
+  }
+
+  private getLedgerCost({ id, ledger }: WorkEntry): number {
+    const cost = this.ledgerCosts.get(id) ?? sumLedgerCost(ledger);
+    this.ledgerCosts.set(id, cost);
+    return cost;
+  }
+
+  /** 账上少了 `amount`（原来一共 `ledgerCost`），从工程已付的钱里扣走，返回实际扣掉的钱。 */
+  private withdrawFromWork(id: number, ledgerCost: number, amount: number): number {
+    this.ledgerCosts.set(id, ledgerCost - amount);
+    const work = this.constructionsMap.get(id);
+    if (!work) return 0;
+    const paid = withdrawPaid(work.paid, ledgerCost, amount);
+    this.constructionsMap.set(id, { ...work, paid });
+    return work.paid - paid;
   }
 
   private buildIndex(costById: Map<number, number>): LedgerTileIndex {
     const index = new LedgerTileIndex();
-    for (const [id, ledger] of this.byWorkId) index.add(this.indexWork(id, ledger));
+    for (const [id, ledger] of this.byWorkId) {
+      const withdraw = (amount: number): void => {
+        this.withdrawFromWork(id, this.getLedgerCost({ id, ledger }), amount);
+      };
+      index.add({ ledger, withdraw });
+    }
     for (const [objectId, ledger] of this.unclaimedBuilds) {
       index.add(this.indexUnclaimed(objectId, ledger, costById));
     }
     return index;
-  }
-
-  private indexWork(id: number, ledger: WorkLedger): IndexedLedger {
-    let ledgerCost = sumLedgerCost(ledger);
-    const withdraw = (amount: number): void => {
-      const c = this.constructionsMap.get(id);
-      if (c) {
-        const paid = withdrawPaid(c.paid, ledgerCost, amount);
-        this.constructionsMap.set(id, { ...c, paid });
-      }
-      ledgerCost -= amount;
-    };
-    return { ledger, withdraw };
   }
 
   private indexUnclaimed(

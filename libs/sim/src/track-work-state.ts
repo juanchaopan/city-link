@@ -1,4 +1,4 @@
-/** 城市状态里在建路和铁轨的账：动工时记账，路换层时把钱带走，取消前算出能退多少。 */
+/** 城市状态里在建路和铁轨的账：动工时记账，路换层或完工时把钱带走，取消前算出能退多少。 */
 
 import type { SyncConstruction, SyncRoadSegment } from '@city-link/protocol';
 import { decodeRoadGrade } from './codec-sections';
@@ -7,6 +7,7 @@ import { ceilDiv } from './fixed-math';
 import type { KeptTileCharge, KeptTileLayer } from './kept-charges';
 import type { TileCharge } from './line-billing';
 import { computeRoadTileUnitCost, decodeRoadLevelCode, encodeRoadLevelCode } from './road-geometry';
+import { isShareableCharge, moveTileCharge } from './shared-charges';
 import {
   getRailSegment,
   getRoadSegment,
@@ -99,6 +100,47 @@ export function movePaymentsOffLayer(
     const paid = withdrawPaid(work.paid, ledgerCost, takeTiles(ledger, tiles));
     if (paid !== work.paid) upsertConstruction(state, { ...work, paid });
   }
+}
+
+/** 别的换到同一等级的改建和它们的账，按工程编号升序。 */
+function listOtherUpgrades(
+  state: CitySimState,
+  { id, toLevel }: Pick<SyncConstruction, 'id' | 'toLevel'>,
+): { readonly work: SyncConstruction; readonly ledger: WorkLedger }[] {
+  return [...state.workLedgers]
+    .flatMap(([otherId, ledger]) => {
+      const work = state.constructions.get(otherId);
+      const isOther = otherId !== id && ledger.level === toLevel && work?.kind === 'upgrade';
+      return isOther ? [{ work, ledger }] : [];
+    })
+    .sort((a, b) => a.work.id - b.work.id);
+}
+
+/**
+ * 一个改建完工了：它经过的格子由别的改建付过钱时，钱挪到它的账上，和修好的路一起留着。
+ * 有几个改建付过时，挪编号最小的那一个的。
+ */
+export function takeSharedPayments(state: CitySimState, constructionId: number): void {
+  const work = state.constructions.get(constructionId);
+  const ledger = state.workLedgers.get(constructionId);
+  if (!work || !ledger) return;
+  const unpaidTiles = new Set(listUnpaidTiles(ledger));
+  if (unpaidTiles.size === 0) return;
+  let received = 0;
+  for (const payer of listOtherUpgrades(state, work)) {
+    const ledgerCost = sumLedgerCost(payer.ledger);
+    let moved = 0;
+    for (const [tile, charge] of payer.ledger.tiles) {
+      if (!unpaidTiles.has(tile) || !isShareableCharge(ledger.level, charge)) continue;
+      moved += moveTileCharge(payer.ledger, ledger, tile);
+      unpaidTiles.delete(tile);
+    }
+    if (moved === 0) continue;
+    const paid = withdrawPaid(payer.work.paid, ledgerCost, moved);
+    upsertConstruction(state, { ...payer.work, paid });
+    received += payer.work.paid - paid;
+  }
+  if (received > 0) upsertConstruction(state, { ...work, paid: work.paid + received });
 }
 
 function listOtherRoads(state: CitySimState, exceptId: number): StandingRoad[] {
@@ -197,13 +239,9 @@ function readLedger(
 /** 别的改建靠同一笔里另一截付的钱换到同一等级的格子。 */
 function collectSharedTiles(
   state: CitySimState,
-  { id, toLevel }: Pick<SyncConstruction, 'id' | 'toLevel'>,
+  work: Pick<SyncConstruction, 'id' | 'toLevel'>,
 ): Set<number> {
-  const others = [...state.workLedgers].filter(
-    ([otherId, { level }]) =>
-      otherId !== id && level === toLevel && state.constructions.get(otherId)?.kind === 'upgrade',
-  );
-  return new Set(others.flatMap(([, ledger]) => listUnpaidTiles(ledger)));
+  return new Set(listOtherUpgrades(state, work).flatMap(({ ledger }) => listUnpaidTiles(ledger)));
 }
 
 function settleUpgradeWork(

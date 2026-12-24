@@ -29,7 +29,8 @@ export interface LineCharges extends Pick<WorkLedger, 'level' | 'extraCost'> {
   readonly charges: readonly TileCharge[];
 }
 
-const UNPAID_TILE: LedgerTile = { amount: 0, restorable: 0, wasHeld: true };
+/** 工程经过、但没有付钱的格子。 */
+export const UNPAID_TILE: LedgerTile = { amount: 0, restorable: 0, wasHeld: true };
 
 /** 一格都没付过钱的账。 */
 export function createEmptyLedger(level: number): WorkLedger {
@@ -91,12 +92,25 @@ export function toStoredLedger(constructionId: number, ledger: WorkLedger): Veri
   return { constructionId, level, extraCost, charges: [...groups.values()] };
 }
 
-/** 工程还在撤销窗口里或者还没完工，取消时可能退钱；只有这样的工程才留着账。 */
+/** 工程还在撤销窗口里或者还没完工，取消时可能退钱。 */
 export function isRefundable(
   { undoUntil, finishAt }: Pick<SyncConstruction, 'undoUntil' | 'finishAt'>,
   nowMs: number,
 ): boolean {
   return nowMs <= undoUntil || nowMs < finishAt;
+}
+
+/**
+ * 工程的账还有没有用。
+ *
+ * 能退钱时要靠它算退款。改建过了完工时刻、完工却还没报上来时，要靠它认出哪些格子已经由别的改建
+ * 付过钱，所以留到工程了结。
+ */
+export function needsLedger(
+  work: Pick<SyncConstruction, 'kind' | 'undoUntil' | 'finishAt'>,
+  nowMs: number,
+): boolean {
+  return work.kind === 'upgrade' || isRefundable(work, nowMs);
 }
 
 /** 判断改建工程付过钱的格子和路现在的走向是不是一样；没有记账时算一样。 */

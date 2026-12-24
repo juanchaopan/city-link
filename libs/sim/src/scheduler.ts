@@ -54,7 +54,7 @@ import {
 } from './sim-state';
 import type { CitySimState, PendingZoneDemolition } from './sim-state';
 import { isSameRoadLayer } from './sync-road-verify';
-import { movePaymentsOffLayer } from './track-work-state';
+import { movePaymentsOffLayer, takeSharedPayments } from './track-work-state';
 import { completeTransitLine } from './transit-lifecycle';
 import type { TransitLineChange } from './transit-lifecycle';
 import { refreshTransitLines } from './transit-refresh';
@@ -253,6 +253,7 @@ function activateCompletedRoadTarget(state: CitySimState, c: SyncConstruction): 
   const nextSpec = c.kind === 'upgrade' ? decodeRoadLevelCode(c.toLevel) : undefined;
   if (!road || !nextSpec) return setRoadSegmentStatus(state, c.objectId, 'active');
   if (!isSameRoadLayer(road, nextSpec)) movePaymentsOffLayer(state, road, road.tiles);
+  takeSharedPayments(state, c.id);
   return updateRoadSegment(state, road.id, {
     grade: nextSpec.grade,
     elevated: nextSpec.elevated,
