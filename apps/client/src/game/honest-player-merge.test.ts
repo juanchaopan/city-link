@@ -128,3 +128,31 @@ describe('一格上有几条路', () => {
     expect(compareBothEnds(city)).toEqual(agreed(spent));
   });
 });
+
+describe('从旧高速的一头起笔，折返后往另一边岔出去', () => {
+  const BASE: Stroke = ['elevated', [34, 38], [38, 38]];
+  const DOUBLED_BACK: Stroke = ['elevated', [34, 38], [34, 40], [34, 30]];
+
+  it('和分两笔画的价钱一样，起笔那一格不另收', async () => {
+    const oneStroke = await buildOneByOne([BASE, DOUBLED_BACK]);
+    const twoStrokes = await buildOneByOne([
+      BASE,
+      ['elevated', [34, 38], [34, 40]],
+      ['elevated', [34, 38], [34, 30]],
+    ]);
+    const spent = 15 * TILE_COST.elevated;
+    expect(compareBothEnds(oneStroke)).toEqual(agreed(spent));
+    expect(compareBothEnds(twoStrokes)).toEqual(agreed(spent));
+  });
+
+  it('马上全部取消，这一笔的钱全额退回', async () => {
+    const city = await buildOneByOne([BASE]);
+    mustDrawLine(city, DOUBLED_BACK);
+    await city.sync.syncNow();
+    for (const { id } of [...city.session.getState().constructions.values()]) {
+      city.controller.cancelConstructionSite(id, city.now);
+    }
+    await settle(city);
+    expect(compareBothEnds(city)).toEqual(agreed(5 * TILE_COST.elevated));
+  });
+});
