@@ -148,18 +148,18 @@ export function listRestoredForest(
 export interface CancelledUpgradeWork {
   readonly paid: number;
   readonly ledger: WorkLedger;
-  /** 还有别的改建靠这个工程付的钱给这一格换等级。 */
-  readonly isSharedTile: (tile: number) => boolean;
+  /** 还有别的改建在这一格免单。 */
+  readonly isWaivedTile: (tile: number) => boolean;
   /** 已经完工时，路换回原来等级以后每一格上还有什么；还没完工时没有。 */
   readonly occupancyAfterRevert: TrackOccupancy | undefined;
 }
 
 /** 取消道路改建能退的钱：别的改建和已经换好等级的路还在用的部分不退。 */
 export function computeUpgradeRefund(
-  { paid, ledger, isSharedTile, occupancyAfterRevert }: CancelledUpgradeWork,
+  { paid, ledger, isWaivedTile, occupancyAfterRevert }: CancelledUpgradeWork,
   config: BalanceConfig,
 ): number {
-  const ownTiles = new Map([...ledger.tiles].filter(([tile]) => !isSharedTile(tile)));
+  const ownTiles = new Map([...ledger.tiles].filter(([tile]) => !isWaivedTile(tile)));
   const own = { ...ledger, tiles: ownTiles };
   const ledgerCost = sumLedgerCost(ledger);
   const left = withdrawPaid(paid, ledgerCost, ledgerCost - sumLedgerCost(own));

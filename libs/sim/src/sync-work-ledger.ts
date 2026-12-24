@@ -4,13 +4,18 @@ import type { SyncConstruction, SyncRoadSegment } from '@city-link/protocol';
 import { MAX_WORK_LEDGER_TILES } from './codec-work-ledgers';
 import type { VerifiedWorkLedger } from './codec-work-ledgers';
 import { decodeRoadLevelCode } from './road-geometry';
-import { isShareableCharge, moveTileCharge } from './shared-charges';
+import {
+  createWaivedTileLookup,
+  isShareableCharge,
+  levelTileKey,
+  listWaivedTiles,
+  moveTileCharge,
+} from './shared-charges';
+import type { WaivedTileLookup } from './shared-charges';
 import { roadLayerTileKey } from './sync-road-verify';
-import { MAP_TILE_COUNT } from './sync-verify-types';
 import {
   createEmptyLedger,
   fromStoredLedger,
-  listUnpaidTiles,
   mergeCharges,
   needsLedger,
   RAIL_LEVEL_CODE,
@@ -56,10 +61,6 @@ class LedgerTileIndex {
 interface WorkEntry {
   readonly id: number;
   readonly ledger: WorkLedger;
-}
-
-function levelTileKey(level: number, tile: number): number {
-  return level * MAP_TILE_COUNT + tile;
 }
 
 /** 按编号升序插入；很多改建叠在一格上时也只比较几次。 */
@@ -128,16 +129,17 @@ export class WorkLedgerBook {
     return this.paidUpgradeTiles.has(levelTileKey(level, tile));
   }
 
-  /** 拿掉 `cancelledIds` 以后，其余改建靠别人付的钱换等级的格子；返回的函数按等级和格子查。 */
-  createSharedTileLookup(
+  /** 查一格有没有改建免单；取消的工程，和跟着 `deletedObjectIds` 一起消失的工程不算。 */
+  createWaivedTileLookup(
     cancelledIds: ReadonlySet<number>,
-  ): (level: number, tile: number) => boolean {
-    const shared = new Set<number>();
-    for (const [id, ledger] of this.byWorkId) {
-      if (cancelledIds.has(id) || this.constructionsMap.get(id)?.kind !== 'upgrade') continue;
-      for (const tile of listUnpaidTiles(ledger)) shared.add(levelTileKey(ledger.level, tile));
-    }
-    return (level, tile) => shared.has(levelTileKey(level, tile));
+    deletedObjectIds: ReadonlySet<number>,
+  ): WaivedTileLookup {
+    const remaining = [...this.byWorkId].flatMap(([id, ledger]) => {
+      const work = this.constructionsMap.get(id);
+      const isKept = work && !cancelledIds.has(id) && !deletedObjectIds.has(work.objectId);
+      return isKept ? [{ work, ledger }] : [];
+    });
+    return createWaivedTileLookup(remaining);
   }
 
   /**
@@ -159,9 +161,10 @@ export class WorkLedgerBook {
    */
   takeSharedPayments(id: number, tiles: Iterable<number>): void {
     const ledger = this.byWorkId.get(id);
-    if (!ledger) return;
+    const work = this.constructionsMap.get(id);
+    if (!ledger || !work) return;
     const finishedTiles = new Set(tiles);
-    for (const tile of listUnpaidTiles(ledger)) {
+    for (const tile of listWaivedTiles({ work, ledger })) {
       if (finishedTiles.has(tile)) this.takeSharedTile({ id, ledger }, tile);
     }
   }

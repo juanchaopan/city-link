@@ -15,6 +15,7 @@ import { encodeZoneType } from './codec-sections';
 import type { FacilityFootprintRect } from './facility-catalog';
 import { ceilDiv, mulDivFloor } from './fixed-math';
 import { decodeRoadLevelCode, encodeRoadLevelCode, getRoadUnlockLevel } from './road-geometry';
+import type { WaivedTileLookup } from './shared-charges';
 import {
   computeZoneTileTransitionCost,
   getFacilityBuildCost,
@@ -24,12 +25,7 @@ import type { AppliedZoneChanges } from './sync-costs';
 import { collectFacilityClearedForestTiles, rollbackClearedForest } from './sync-forest-rollback';
 import type { StandingMaps } from './sync-standing-tiles';
 import { refundCancelledTrack, refundCancelledUpgrade } from './sync-track-cancel';
-import type {
-  CancelledTrack,
-  RefundOf,
-  SharedTileLookup,
-  TrackCancelContext,
-} from './sync-track-cancel';
+import type { CancelledTrack, RefundOf, TrackCancelContext } from './sync-track-cancel';
 import { cancelLineConstruction, deductRemovedStation } from './sync-transit-construction';
 import type { LineCancelContext } from './sync-transit-construction';
 import { MAP_TILE_COUNT } from './sync-verify-types';
@@ -78,7 +74,8 @@ export interface ConstructionsCancelContext
 interface CancelSurvey {
   /** 按工程编号记下的、已经拿掉的路和铁轨。 */
   readonly tracks: ReadonlyMap<number, CancelledTrack>;
-  readonly isSharedTile: SharedTileLookup;
+  /** 留下来的改建里，有没有靠别人付的钱换等级的格子。 */
+  readonly isWaivedTile: WaivedTileLookup;
 }
 
 function computeCancelRefund(prev: SyncConstruction, ctx: ConstructionsCancelContext): number {
@@ -101,19 +98,19 @@ function canStillUndo(
 function cancelRoadUpgradeConstruction(
   work: SyncConstruction,
   road: SyncRoadSegment,
-  isSharedTile: SharedTileLookup,
+  isWaivedTile: WaivedTileLookup,
   ctx: ConstructionsCancelContext,
   refundOf: RefundOf,
 ): number {
   if (encodeRoadLevelCode(road.grade, road.elevated) !== work.toLevel) {
-    return refundCancelledUpgrade({ work, road, isReverted: false, isSharedTile }, ctx, refundOf);
+    return refundCancelledUpgrade({ work, road, isReverted: false, isWaivedTile }, ctx, refundOf);
   }
   const fromSpec = decodeRoadLevelCode(work.fromLevel);
   if (!canStillUndo(work, ctx) || !fromSpec || ctx.cityLevel < getRoadUnlockLevel(fromSpec.grade)) {
     return 0;
   }
   ctx.standing.changeRoadSpec(road, { ...road, ...fromSpec });
-  return refundCancelledUpgrade({ work, road, isReverted: true, isSharedTile }, ctx, refundOf);
+  return refundCancelledUpgrade({ work, road, isReverted: true, isWaivedTile }, ctx, refundOf);
 }
 
 function doesRectOverlapOtherFacility(
@@ -215,7 +212,7 @@ function cancelFacilityUpgradeConstruction(
 
 function cancelUpgradeConstruction(
   prev: SyncConstruction,
-  isSharedTile: SharedTileLookup,
+  isWaivedTile: WaivedTileLookup,
   ctx: ConstructionsCancelContext,
   refundOf: RefundOf,
 ): number {
@@ -224,7 +221,7 @@ function cancelUpgradeConstruction(
     return cancelFacilityUpgradeConstruction(prev, obj, ctx, refundOf(prev.paid));
   }
   const road = ctx.roadsMap.get(prev.objectId);
-  return road ? cancelRoadUpgradeConstruction(prev, road, isSharedTile, ctx, refundOf) : 0;
+  return road ? cancelRoadUpgradeConstruction(prev, road, isWaivedTile, ctx, refundOf) : 0;
 }
 
 /** 判断工程是否为单独清林。 */
@@ -418,7 +415,7 @@ function cancelBuildConstruction(
 
 function cancelSingleConstruction(
   prev: SyncConstruction,
-  { tracks, isSharedTile }: CancelSurvey,
+  { tracks, isWaivedTile }: CancelSurvey,
   ctx: ConstructionsCancelContext,
 ): number {
   if (prev.kind === 'demolish') return 0;
@@ -426,8 +423,8 @@ function cancelSingleConstruction(
   const line = ctx.linesMap.get(prev.objectId);
   if (line) return cancelLineConstruction(prev, line, ctx, refundOf);
   const track = tracks.get(prev.id);
-  if (track) return refundCancelledTrack(prev, track, ctx, refundOf);
-  if (prev.kind === 'upgrade') return cancelUpgradeConstruction(prev, isSharedTile, ctx, refundOf);
+  if (track) return refundCancelledTrack(prev, track, isWaivedTile, ctx, refundOf);
+  if (prev.kind === 'upgrade') return cancelUpgradeConstruction(prev, isWaivedTile, ctx, refundOf);
   return cancelBuildConstruction(prev, ctx, refundOf(prev.paid));
 }
 
@@ -480,8 +477,8 @@ export function applyConstructionsCancel(
 ): number {
   const works = [...ctx.cancelledIdSet].flatMap((id) => ctx.constructionsMap.get(id) ?? []);
   if (works.length < ctx.cancelledIdSet.size) clips.add('UNKNOWN_CANCELLED_CONSTRUCTION');
-  const isSharedTile = ctx.ledgers.createSharedTileLookup(ctx.cancelledIdSet);
   const tracks = vacateCancelledTiles(works, ctx);
+  const isWaivedTile = ctx.ledgers.createWaivedTileLookup(ctx.cancelledIdSet, ctx.deletedObjectIds);
   const ordered = [
     ...works.filter(({ id }) => tracks.has(id)),
     ...works.filter(({ id }) => !tracks.has(id)),
@@ -490,7 +487,7 @@ export function applyConstructionsCancel(
   for (const { id } of ordered) {
     const work = ctx.constructionsMap.get(id);
     if (!work) continue;
-    validCancelRefund += cancelSingleConstruction(work, { tracks, isSharedTile }, ctx);
+    validCancelRefund += cancelSingleConstruction(work, { tracks, isWaivedTile }, ctx);
     ctx.constructionsMap.delete(id);
   }
   for (const { id, objectId } of ctx.constructionsMap.values()) {

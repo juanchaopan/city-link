@@ -12,6 +12,8 @@ import {
   getRoadTileTerrainMultBps,
   resolveRoadTileTerrainKind,
 } from './road-geometry';
+import { countWaivedAsBuilt } from './shared-charges';
+import type { WaivedTileLookup } from './shared-charges';
 import { getEffectiveSegmentLength } from './sync-costs';
 import { collectClearedForestTiles } from './sync-forest-rollback';
 import type { ForestRollbackContext } from './sync-forest-rollback';
@@ -46,16 +48,14 @@ export type CancelledTrack =
 /** 按剩余工期折算退款。 */
 export type RefundOf = (paid: number) => number;
 
-/** 留下来的改建里，有没有靠别人付的钱给这一格换到 `level` 的。 */
-export type SharedTileLookup = (level: number, tile: number) => boolean;
-
 /** 取消的道路改建。 */
 export interface CancelledRoadUpgrade {
   readonly work: SyncConstruction;
   readonly road: SyncRoadSegment;
   /** 改建已经完工，路已经换回原来的等级。 */
   readonly isReverted: boolean;
-  readonly isSharedTile: SharedTileLookup;
+  /** 留下来的改建里，有没有靠别人付的钱换等级的格子。 */
+  readonly isWaivedTile: WaivedTileLookup;
 }
 
 function createUnitCost(
@@ -94,10 +94,11 @@ function readLedger(
   );
 }
 
-/** 取消新修的路或铁轨，返回退款；它已经从 `standing` 里拿掉。 */
+/** 取消新修的路或铁轨，返回退款；它已经从 `standing` 里拿掉，留下来的改建还靠它免单的格子不退。 */
 export function refundCancelledTrack(
   work: SyncConstruction,
   { kind, line }: CancelledTrack,
+  isWaivedTile: WaivedTileLookup,
   ctx: TrackCancelContext,
   refundOf: RefundOf,
 ): number {
@@ -110,7 +111,7 @@ export function refundCancelledTrack(
     isRecorded: ctx.ledgers.get(work.id) !== undefined,
     clearedForestTiles: collectClearedForestTiles([...line.tiles, ...ledger.tiles.keys()], ctx),
   };
-  const occupancy = ctx.standing.toOccupancy(config);
+  const occupancy = countWaivedAsBuilt(ctx.standing.toOccupancy(config), isWaivedTile);
   const settled = settleCancelledTrack(cancelled, occupancy, config);
   const refund = refundOf(settled.refundableCost);
   if (kind === 'road') {
@@ -124,7 +125,7 @@ export function refundCancelledTrack(
 
 /** 取消道路改建，返回退款。 */
 export function refundCancelledUpgrade(
-  { work, road, isReverted, isSharedTile }: CancelledRoadUpgrade,
+  { work, road, isReverted, isWaivedTile }: CancelledRoadUpgrade,
   ctx: TrackCancelContext,
   refundOf: RefundOf,
 ): number {
@@ -132,7 +133,7 @@ export function refundCancelledUpgrade(
   const cancelled = {
     paid: work.paid,
     ledger: readLedger(work, road, work.toLevel, ctx),
-    isSharedTile: (tile: number) => isSharedTile(work.toLevel, tile),
+    isWaivedTile: (tile: number) => isWaivedTile(work.toLevel, tile),
     occupancyAfterRevert: isReverted ? standing.toOccupancy(config) : undefined,
   };
   return refundOf(computeUpgradeRefund(cancelled, config));

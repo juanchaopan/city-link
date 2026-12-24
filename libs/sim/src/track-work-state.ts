@@ -7,7 +7,14 @@ import { ceilDiv } from './fixed-math';
 import type { KeptTileCharge, KeptTileLayer } from './kept-charges';
 import type { TileCharge } from './line-billing';
 import { computeRoadTileUnitCost, decodeRoadLevelCode, encodeRoadLevelCode } from './road-geometry';
-import { isShareableCharge, moveTileCharge } from './shared-charges';
+import {
+  countWaivedAsBuilt,
+  createWaivedTileLookup,
+  isShareableCharge,
+  listWaivedTiles,
+  moveTileCharge,
+} from './shared-charges';
+import type { LedgeredWork } from './shared-charges';
 import {
   getRailSegment,
   getRoadSegment,
@@ -26,7 +33,6 @@ import {
 import type { TrackOccupancy } from './track-refund';
 import {
   createEmptyLedger,
-  listUnpaidTiles,
   mergeCharges,
   RAIL_LEVEL_CODE,
   sumLedgerCost,
@@ -102,17 +108,21 @@ export function movePaymentsOffLayer(
   }
 }
 
-/** 别的换到同一等级的改建和它们的账，按工程编号升序。 */
-function listOtherUpgrades(
+/** 拿掉一个工程以后还留着的工程和它们的账；同一个对象上的工程跟着对象走，不算。 */
+function listRemainingWorks(
   state: CitySimState,
-  { id, toLevel }: Pick<SyncConstruction, 'id' | 'toLevel'>,
-): { readonly work: SyncConstruction; readonly ledger: WorkLedger }[] {
-  return [...state.workLedgers]
-    .flatMap(([otherId, ledger]) => {
-      const work = state.constructions.get(otherId);
-      const isOther = otherId !== id && ledger.level === toLevel && work?.kind === 'upgrade';
-      return isOther ? [{ work, ledger }] : [];
-    })
+  { id, objectId }: Pick<SyncConstruction, 'id' | 'objectId'>,
+): LedgeredWork[] {
+  return [...state.workLedgers].flatMap(([otherId, ledger]) => {
+    const work = state.constructions.get(otherId);
+    return work && otherId !== id && work.objectId !== objectId ? [{ work, ledger }] : [];
+  });
+}
+
+/** 别的换到同一等级的改建，按工程编号升序。 */
+function listOtherUpgrades(state: CitySimState, upgrade: SyncConstruction): LedgeredWork[] {
+  return listRemainingWorks(state, upgrade)
+    .filter(({ work, ledger }) => work.kind === 'upgrade' && ledger.level === upgrade.toLevel)
     .sort((a, b) => a.work.id - b.work.id);
 }
 
@@ -124,16 +134,16 @@ export function takeSharedPayments(state: CitySimState, constructionId: number):
   const work = state.constructions.get(constructionId);
   const ledger = state.workLedgers.get(constructionId);
   if (!work || !ledger) return;
-  const unpaidTiles = new Set(listUnpaidTiles(ledger));
-  if (unpaidTiles.size === 0) return;
+  const waivedTiles = new Set(listWaivedTiles({ work, ledger }));
+  if (waivedTiles.size === 0) return;
   let received = 0;
   for (const payer of listOtherUpgrades(state, work)) {
     const ledgerCost = sumLedgerCost(payer.ledger);
     let moved = 0;
     for (const [tile, charge] of payer.ledger.tiles) {
-      if (!unpaidTiles.has(tile) || !isShareableCharge(ledger.level, charge)) continue;
+      if (!waivedTiles.has(tile) || !isShareableCharge(ledger.level, charge)) continue;
       moved += moveTileCharge(payer.ledger, ledger, tile);
-      unpaidTiles.delete(tile);
+      waivedTiles.delete(tile);
     }
     if (moved === 0) continue;
     const paid = withdrawPaid(payer.work.paid, ledgerCost, moved);
@@ -236,14 +246,6 @@ function readLedger(
   return estimateLedger(work, line, line.level, () => unitCost, work.startedAt);
 }
 
-/** 别的改建靠同一笔里另一截付的钱换到同一等级的格子。 */
-function collectSharedTiles(
-  state: CitySimState,
-  work: Pick<SyncConstruction, 'id' | 'toLevel'>,
-): Set<number> {
-  return new Set(listOtherUpgrades(state, work).flatMap(({ ledger }) => listUnpaidTiles(ledger)));
-}
-
 function settleUpgradeWork(
   state: CitySimState,
   work: SyncConstruction,
@@ -251,14 +253,14 @@ function settleUpgradeWork(
   config: BalanceConfig,
 ): TrackWorkSettlement {
   const ledger = readLedger(state, work, { ...road, level: work.toLevel }, config);
-  const sharedTiles = collectSharedTiles(state, work);
+  const isWaivedTile = createWaivedTileLookup(listRemainingWorks(state, work));
   const fromSpec = decodeRoadLevelCode(work.fromLevel);
   const reverted =
     fromSpec && road.level === work.toLevel ? [{ ...fromSpec, tiles: road.tiles }] : undefined;
   const cancelled = {
     paid: work.paid,
     ledger,
-    isSharedTile: (tile: number) => sharedTiles.has(tile),
+    isWaivedTile: (tile: number) => isWaivedTile(work.toLevel, tile),
     occupancyAfterRevert:
       reverted && surveyTiles(state, new Set(ledger.tiles.keys()), road.id, config, reverted),
   };
@@ -277,7 +279,10 @@ function settleBuildWork(
 ): TrackWorkSettlement {
   const ledger = readLedger(state, work, line, config);
   const tiles = new Set([...line.tiles, ...ledger.tiles.keys()]);
-  const occupancy = surveyTiles(state, tiles, line.id, config);
+  const occupancy = countWaivedAsBuilt(
+    surveyTiles(state, tiles, line.id, config),
+    createWaivedTileLookup(listRemainingWorks(state, work)),
+  );
   const cancelled = {
     paid: work.paid,
     ledger,

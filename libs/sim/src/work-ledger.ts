@@ -61,15 +61,6 @@ export function sumLedgerCost({ extraCost, tiles }: WorkLedger): number {
   return sum;
 }
 
-/**
- * 账上没有付钱的格子。
- *
- * 一笔里几截改建都经过的格子只由其中一截付钱，在另外几截的账上就是没有付钱的。
- */
-export function listUnpaidTiles({ tiles }: WorkLedger): number[] {
-  return [...tiles].flatMap(([tile, { amount }]) => (amount === 0 ? [tile] : []));
-}
-
 /** 从存档的样子还原一份账。 */
 export function fromStoredLedger({ level, extraCost, charges }: VerifiedWorkLedger): WorkLedger {
   const tiles = new Map<number, LedgerTile>();
