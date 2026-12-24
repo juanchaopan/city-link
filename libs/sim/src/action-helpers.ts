@@ -4,6 +4,7 @@ import type { SyncConstruction } from '@city-link/protocol';
 import { createEmptySyncDelta } from './action-types';
 import type { ActionFailure, BuildingStatusSnapshot, MutableSyncDelta } from './action-types';
 import type { BalanceConfig } from './config/types';
+import { sumCharges } from './line-billing';
 import { collectBuildingJobAssignmentsSnapshot } from './sim-helpers';
 import {
   allocateObjectId,
@@ -14,6 +15,8 @@ import {
 import type { CitySimState } from './sim-state';
 import { hasForestAt } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
+import { recordWorkLedger } from './track-work-state';
+import type { TrackCharges } from './track-work-state';
 
 /** 一次动作内各步骤共用的状态、时刻和累计结果。 */
 export interface ActionContext {
@@ -85,20 +88,19 @@ export function recordConstruction(
   return construction.id;
 }
 
-/** 登记一个新建工程，并记下它清掉的森林，取消时据此恢复。 */
-export function recordBuildConstruction(
+interface BuildWork {
+  readonly objectId: number;
+  readonly toLevel: number;
+  readonly clearedForestTiles: readonly number[];
+  readonly durationSec: number;
+}
+
+function recordBuild(
   ctx: ActionContext,
-  item: {
-    readonly objectId: number;
-    readonly toLevel: number;
-    /** 不含清林费的造价。 */
-    readonly buildCost: number;
-    readonly clearedForestTiles: readonly number[];
-    readonly durationSec: number;
-  },
-): void {
-  const { objectId, toLevel, buildCost, clearedForestTiles, durationSec } = item;
-  const constructionId = recordConstruction(ctx, {
+  { objectId, toLevel, clearedForestTiles, durationSec }: BuildWork,
+  buildCost: number,
+): number {
+  return recordConstruction(ctx, {
     objectId,
     kind: 'build',
     fromLevel: 0,
@@ -106,12 +108,33 @@ export function recordBuildConstruction(
     paid: buildCost + clearedForestTiles.length * ctx.config.money.clearForestPerTile,
     durationSec,
   });
+}
+
+/** 登记一个新建车站、匝道或立交的工程，并记下它清掉的森林，取消时据此恢复。 */
+export function recordBuildConstruction(
+  ctx: ActionContext,
+  work: BuildWork & {
+    /** 不含清林费的造价。 */
+    readonly buildCost: number;
+  },
+): void {
+  const { buildCost, clearedForestTiles } = work;
+  const constructionId = recordBuild(ctx, work, buildCost);
   if (clearedForestTiles.length > 0) {
     ctx.state.roadConstructionForestMeta.set(constructionId, {
       clearedTiles: clearedForestTiles,
       roadOnlyCostFloor: buildCost,
     });
   }
+}
+
+/** 登记一个新修路或铺轨的工程，并给每一格记账，取消时据此退款和恢复森林。 */
+export function recordTrackConstruction(
+  ctx: ActionContext,
+  work: BuildWork,
+  track: TrackCharges,
+): void {
+  recordWorkLedger(ctx.state, recordBuild(ctx, work, sumCharges(track.charges)), track);
 }
 
 /** 清掉指定格子上还在的森林，返回实际清掉的格子。 */

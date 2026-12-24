@@ -21,6 +21,7 @@ import {
   packChanges,
   utf8ByteLength,
 } from './sync-chunk-pack';
+import type { KeptCharge } from './sync-coalesce-batch';
 import { allocatePartMoney, type EstimateBuildCost } from './sync-part-cost';
 
 export { utf8ByteLength } from './sync-chunk-pack';
@@ -52,6 +53,8 @@ export interface SyncBatchDraft {
   immediateOps?: ImmediateOp[];
   /** 本次取消/撤销实际回滚的精确森林格数（仅本地未发队列合并使用，不发往服务端）。 */
   rolledBackForestTiles?: number;
+  /** 本次取消没有退的钱留在哪些格子上（仅本地未发队列合并使用，不发往服务端）。 */
+  keptCharges?: readonly KeptCharge[];
 }
 
 /** 持久化在离线队列中的单个可幂等重发批次。 */
@@ -72,6 +75,8 @@ export interface QueuedSyncBatch {
   readonly saveHeader?: SaveHeader;
   readonly baselineRebuild?: BaselineRebuild;
   readonly immediateOps?: ImmediateOp[];
+  /** 从已经抵消的工程接过来、算在这一批支出里的钱（仅本地合并使用，不发往服务端）。 */
+  readonly carriedCharges?: readonly KeptCharge[];
 }
 
 function formatPartBatchId(baseBatchId: string, partIndex: number, partCount: number): string {

@@ -8,6 +8,7 @@ import type {
   SyncRoadSegment,
 } from '@city-link/protocol';
 import type { BalanceConfig } from './config/types';
+import type { TileCharge } from './line-billing';
 import { isSamePath } from './line-path';
 import { encodeRoadLevelCode } from './road-geometry';
 import { deleteSettledRoadUpgradesForRoad } from './sync-construction-settle';
@@ -32,6 +33,7 @@ import type { ClipCollector } from './sync-verify-types';
 import { coversSameTiles } from './sync-work-ledger';
 import type { WorkLedgerBook } from './sync-work-ledger';
 import type { SimTerrainView } from './terrain-view';
+import { sumLedgerCost } from './work-ledger';
 
 const MAX_ROADS_PER_CITY = 65_536;
 
@@ -127,17 +129,34 @@ interface RoadBatchContext {
   readonly infraUncoveredForestById: Map<number, number>;
 }
 
-/** 改建完工：工程付过的钱抵掉差价；过了撤销窗口，或者走向和付钱时不一样，工程就了结。 */
+/** 完工的路按格子算的造价。 */
+interface CompletedRoadCost {
+  readonly road: SyncRoadSegment;
+  readonly costFloor: number;
+  readonly charges: readonly TileCharge[];
+}
+
+/**
+ * 改建完工：动工时付过的钱抵掉差价，由同一笔里别的改建付钱的格子不再收。
+ *
+ * 过了撤销窗口，或者走向和付钱时不一样，工程就了结。
+ */
 function settleCompletedUpgrade(
   completed: SyncConstruction,
-  road: SyncRoadSegment,
-  costFloor: number,
+  { road, costFloor, charges }: CompletedRoadCost,
   { constructionsMap, ledgers, serverNow }: InfraApplyParams,
 ): number {
-  if (serverNow > completed.undoUntil || !coversSameTiles(ledgers.get(completed.id), road)) {
+  const ledger = ledgers.get(completed.id);
+  if (serverNow > completed.undoUntil || !coversSameTiles(ledger, road)) {
     constructionsMap.delete(completed.id);
   }
-  return Math.max(0, costFloor - completed.paid);
+  if (!ledger) return Math.max(0, costFloor - completed.paid);
+  const paidByOthers = charges.reduce(
+    (sum, { tile, amount }) => (ledger.tiles.get(tile)?.amount === 0 ? sum + amount : sum),
+    0,
+  );
+  const ownCost = Math.max(completed.paid, sumLedgerCost(ledger));
+  return Math.max(0, costFloor - paidByOthers - ownCost);
 }
 
 function recordRoadForest(
@@ -185,7 +204,7 @@ function processSingleRoadUpsert(
   }
   recordRoadForest(road, prev, params, ctx.infraUncoveredForestById);
   roadsMap.set(road.id, road);
-  if (completed) return settleCompletedUpgrade(completed, road, costFloor, params);
+  if (completed) return settleCompletedUpgrade(completed, { road, costFloor, charges }, params);
   addCostById(ctx.infraBuildCostById, road.id, costFloor);
   const level = encodeRoadLevelCode(road.grade, road.elevated);
   ledgers.recordBuild(road.id, { level, extraCost, charges }, ctx.infraBuildCostById);

@@ -394,6 +394,8 @@ export {
   commitClearForest,
   commitDemolish,
   commitRoadPlan,
+  computeRefundableCost,
+  prorateCancelRefund,
   toggleIntersectionKind,
   undoLastAction,
 } from './road-actions';
@@ -406,6 +408,8 @@ export type {
   CommitActionSuccess,
   FacilityStatusSnapshot,
   IntersectionOverrideSnapshot,
+  KeptTileCharge,
+  KeptTileLayer,
   RoadUndoSnapshot,
   SimSyncDelta,
   ToggleIntersectionResult,

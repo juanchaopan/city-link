@@ -115,12 +115,14 @@ function applyBudgetToSafeTail<TBatch extends CoalesceableQueuedBatch>(
   return { queue: next, attached: true };
 }
 
+/** 只剩预算档位要发时，草稿里不再有意义的字段。 */
 const STRIPPED_BUDGET_DRAFT_KEYS = new Set([
   'batchId',
   'saveHeader',
   'baselineRebuild',
   'immediateOps',
   'rolledBackForestTiles',
+  'keptCharges',
 ]);
 
 const EMPTY_MONEY = {

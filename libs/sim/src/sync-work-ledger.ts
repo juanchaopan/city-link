@@ -1,84 +1,25 @@
-/**
- * 工程的账：在建的路和铁轨在每一格上付了多少钱，取消时才知道哪些钱能退。
- *
- * 退款只退这个工程自己付过、并且随取消一起消失的部分。别的线免费盖在同一格上时，那一格的钱就留在
- * 那条线上；它再换到别的层，钱跟着它走，从原来的工程里扣掉。
- */
+/** 服务端一批改动里全部工程的账：记下付的钱、路换层时把钱带走，和还能退钱的账的存取。 */
 
 import type { SyncConstruction, SyncRoadSegment } from '@city-link/protocol';
 import { MAX_WORK_LEDGER_TILES } from './codec-work-ledgers';
-import type { VerifiedWorkCharge, VerifiedWorkLedger } from './codec-work-ledgers';
-import type { TileCharge } from './line-billing';
+import type { VerifiedWorkLedger } from './codec-work-ledgers';
 import { decodeRoadLevelCode } from './road-geometry';
 import { roadLayerTileKey } from './sync-road-verify';
+import { MAP_TILE_COUNT } from './sync-verify-types';
+import {
+  createEmptyLedger,
+  fromStoredLedger,
+  isRefundable,
+  listUnpaidTiles,
+  mergeCharges,
+  RAIL_LEVEL_CODE,
+  sumLedgerCost,
+  toStoredLedger,
+  withdrawPaid,
+} from './work-ledger';
+import type { LineCharges, WorkLedger } from './work-ledger';
 
-/** 铁轨在账里的等级编码。 */
-export const RAIL_LEVEL_CODE = 0;
-
-/** 一格上付的钱。 */
-export type LedgerTile = Omit<TileCharge, 'tile'>;
-
-/** 一个工程的账；同一格付过几次时合成一条。 */
-export interface WorkLedger {
-  /** 道路等级编码，铁轨为 `RAIL_LEVEL_CODE`。 */
-  readonly level: number;
-  /** 上报长度比格数多出来的部分付的钱。 */
-  readonly extraCost: number;
-  readonly tiles: Map<number, LedgerTile>;
-}
-
-/** 一条线在一批里付的造价。 */
-export interface LineCharges extends Pick<WorkLedger, 'level' | 'extraCost'> {
-  readonly charges: readonly TileCharge[];
-}
-
-const UNPAID_TILE: LedgerTile = { amount: 0, restorable: 0, wasHeld: true };
-
-function createEmptyLedger(level: number): WorkLedger {
-  return { level, extraCost: 0, tiles: new Map() };
-}
-
-/** 把新付的钱并进原来的账；等级以新付的为准。 */
-function mergeCharges(known: WorkLedger, { level, extraCost, charges }: LineCharges): WorkLedger {
-  const { tiles } = known;
-  for (const { tile, amount, restorable, wasHeld } of charges) {
-    const paid = tiles.get(tile) ?? UNPAID_TILE;
-    tiles.set(tile, {
-      amount: paid.amount + amount,
-      restorable: Math.max(paid.restorable, restorable),
-      wasHeld: paid.wasHeld && wasHeld,
-    });
-  }
-  return { level, extraCost: known.extraCost + extraCost, tiles };
-}
-
-function fromVerified({ level, extraCost, charges }: VerifiedWorkLedger): WorkLedger {
-  const tiles = new Map<number, LedgerTile>();
-  for (const { tiles: group, ...charge } of charges) {
-    for (const tile of group) tiles.set(tile, charge);
-  }
-  return { level, extraCost, tiles };
-}
-
-function toVerified(constructionId: number, ledger: WorkLedger): VerifiedWorkLedger {
-  const groups = new Map<string, VerifiedWorkCharge & { readonly tiles: number[] }>();
-  for (const [tile, charge] of ledger.tiles) {
-    const key = `${String(charge.amount)}:${String(charge.restorable)}:${String(charge.wasHeld)}`;
-    const group = groups.get(key);
-    if (group) group.tiles.push(tile);
-    else groups.set(key, { ...charge, tiles: [tile] });
-  }
-  const { level, extraCost } = ledger;
-  return { constructionId, level, extraCost, charges: [...groups.values()] };
-}
-
-/** 工程还在撤销窗口里或者还没完工，取消时可能退钱；只有这样的工程才留着账。 */
-export function isRefundable(
-  { undoUntil, finishAt }: Pick<SyncConstruction, 'undoUntil' | 'finishAt'>,
-  serverNow: number,
-): boolean {
-  return serverNow <= undoUntil || serverNow < finishAt;
-}
+export { coversSameTiles, RAIL_LEVEL_CODE } from './work-ledger';
 
 interface IndexedLedger {
   readonly ledger: WorkLedger;
@@ -110,12 +51,18 @@ class LedgerTileIndex {
   }
 }
 
+function levelTileKey(level: number, tile: number): number {
+  return level * MAP_TILE_COUNT + tile;
+}
+
 /** 一批改动里全部工程的账，和这一批刚付、还没分给工程的钱。 */
 export class WorkLedgerBook {
   private readonly constructionsMap: Map<number, SyncConstruction>;
   private readonly byWorkId: Map<number, WorkLedger>;
   private readonly unclaimedBuilds = new Map<number, WorkLedger>();
   private readonly unclaimedUpgrades = new Map<number, WorkLedger>();
+  /** 本批动工的改建付了钱、同一笔里别的改建再经过时不用再付的格子。 */
+  private readonly paidUpgradeTiles = new Set<number>();
   /** 大多数批次没有路换层，第一次用到时才建。 */
   private index: LedgerTileIndex | undefined;
   private tileCount = 0;
@@ -125,7 +72,7 @@ export class WorkLedgerBook {
     constructionsMap: Map<number, SyncConstruction>,
   ) {
     this.constructionsMap = constructionsMap;
-    this.byWorkId = new Map(ledgers.map((item) => [item.constructionId, fromVerified(item)]));
+    this.byWorkId = new Map(ledgers.map((item) => [item.constructionId, fromStoredLedger(item)]));
     for (const { tiles } of this.byWorkId.values()) this.tileCount += tiles.size;
   }
 
@@ -144,6 +91,23 @@ export class WorkLedgerBook {
   /** 记下一条路动工改建要付的差价。 */
   recordUpgrade(roadId: number, line: LineCharges): void {
     this.unclaimedUpgrades.set(roadId, mergeCharges(createEmptyLedger(line.level), line));
+  }
+
+  /** 本批动工的改建里，有没有给这一格付过换到 `level` 的钱、别的改建再经过时不用再付的。 */
+  isUpgradePaid(level: number, tile: number): boolean {
+    return this.paidUpgradeTiles.has(levelTileKey(level, tile));
+  }
+
+  /** 拿掉 `cancelledIds` 以后，其余改建靠别人付的钱换等级的格子；返回的函数按等级和格子查。 */
+  createSharedTileLookup(
+    cancelledIds: ReadonlySet<number>,
+  ): (level: number, tile: number) => boolean {
+    const shared = new Set<number>();
+    for (const [id, ledger] of this.byWorkId) {
+      if (cancelledIds.has(id) || this.constructionsMap.get(id)?.kind !== 'upgrade') continue;
+      for (const tile of listUnpaidTiles(ledger)) shared.add(levelTileKey(ledger.level, tile));
+    }
+    return (level, tile) => shared.has(levelTileKey(level, tile));
   }
 
   /**
@@ -167,6 +131,7 @@ export class WorkLedgerBook {
     const claimed = hasRoom ? ledger : createEmptyLedger(ledger.level);
     this.tileCount += claimed.tiles.size;
     this.byWorkId.set(id, claimed);
+    if (kind === 'upgrade') this.markPaidTiles(claimed);
     return hasRoom;
   }
 
@@ -178,22 +143,39 @@ export class WorkLedgerBook {
         return c !== undefined && isRefundable(c, serverNow);
       })
       .sort(([a], [b]) => a - b)
-      .map(([id, ledger]) => toVerified(id, ledger));
+      .map(([id, ledger]) => toStoredLedger(id, ledger));
+  }
+
+  /** 从别的高速中间穿过的格子每条高速各付各的，不能共用。 */
+  private markPaidTiles({ level, tiles }: WorkLedger): void {
+    const isHighway = decodeRoadLevelCode(level)?.grade === 'highway';
+    for (const [tile, { amount, wasHeld }] of tiles) {
+      if (amount > 0 && !(isHighway && wasHeld)) {
+        this.paidUpgradeTiles.add(levelTileKey(level, tile));
+      }
+    }
   }
 
   private buildIndex(costById: Map<number, number>): LedgerTileIndex {
     const index = new LedgerTileIndex();
-    for (const [id, ledger] of this.byWorkId) {
-      const withdraw = (amount: number): void => {
-        const c = this.constructionsMap.get(id);
-        if (c) this.constructionsMap.set(id, { ...c, paid: Math.max(0, c.paid - amount) });
-      };
-      index.add({ ledger, withdraw });
-    }
+    for (const [id, ledger] of this.byWorkId) index.add(this.indexWork(id, ledger));
     for (const [objectId, ledger] of this.unclaimedBuilds) {
       index.add(this.indexUnclaimed(objectId, ledger, costById));
     }
     return index;
+  }
+
+  private indexWork(id: number, ledger: WorkLedger): IndexedLedger {
+    let ledgerCost = sumLedgerCost(ledger);
+    const withdraw = (amount: number): void => {
+      const c = this.constructionsMap.get(id);
+      if (c) {
+        const paid = withdrawPaid(c.paid, ledgerCost, amount);
+        this.constructionsMap.set(id, { ...c, paid });
+      }
+      ledgerCost -= amount;
+    };
+    return { ledger, withdraw };
   }
 
   private indexUnclaimed(
@@ -206,14 +188,4 @@ export class WorkLedgerBook {
     };
     return { ledger, withdraw };
   }
-}
-
-/** 判断改建工程付过钱的格子和路现在的走向是不是一样；没有记账时算一样。 */
-export function coversSameTiles(
-  ledger: WorkLedger | undefined,
-  road: Pick<SyncRoadSegment, 'tiles'>,
-): boolean {
-  if (!ledger) return true;
-  const tiles = new Set(road.tiles);
-  return tiles.size === ledger.tiles.size && [...tiles].every((tile) => ledger.tiles.has(tile));
 }

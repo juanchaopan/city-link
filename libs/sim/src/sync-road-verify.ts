@@ -10,7 +10,7 @@
 import type { RoadGrade, SyncFacilityObject, SyncRoadSegment } from '@city-link/protocol';
 import type { ClearedForestRun } from './codec-sections';
 import type { BalanceConfig } from './config/types';
-import { chargeTiles, sumCharges } from './line-billing';
+import { chargeTiles, sumCharges, sumFullCost } from './line-billing';
 import type { TileCharge, TilePrice } from './line-billing';
 import { withOverpassTiles } from './rail-crossing';
 import type { CrossedLines } from './rail-crossing';
@@ -688,11 +688,11 @@ export function computeRoadUpgradeCosts(params: {
       isPriorRemoved: false,
       wasHeld: isUpgradeInLayer,
     }));
-    return summarize(road.tiles.length * nextFlat, charges);
+    return summarize(new Set(road.tiles).size * nextFlat, charges);
   }
   const overpassTiles = findPaidOverpassTiles(road.tiles, params.crossedRails, () => false);
   occupancy.removeSegment(road);
-  const classified = classifyRoadPath(
+  const { tiles } = classifyRoadPath(
     {
       tiles: road.tiles,
       ...target,
@@ -701,18 +701,19 @@ export function computeRoadUpgradeCosts(params: {
     },
     config,
   );
-  const charges = classified.tiles.map((ct): TileCharge => ({
-    tile: ct.tileIndex,
-    amount: Math.max(0, ct.unitCost - computeImmutableOldUnitCost(ct, road, terrain, config)),
-    restorable: 0,
-    wasHeld:
-      isUpgradeInLayer || occupancy.getTopSameLayerSpec(target, ct.tileIndex, config) !== undefined,
-  }));
+  const tileIndexes = tiles.map(({ tileIndex }) => tileIndex);
+  const charges = chargeTiles(tileIndexes, (tile, i) => {
+    const ct = tiles[i];
+    return {
+      unitCost: ct?.unitCost ?? 0,
+      prior: ct ? computeImmutableOldUnitCost(ct, road, terrain, config) : 0,
+      isPriorRemoved: false,
+      wasHeld:
+        isUpgradeInLayer || occupancy.getTopSameLayerSpec(target, tile, config) !== undefined,
+    };
+  });
   occupancy.addSegment(road);
-  return summarize(
-    classified.tiles.reduce((sum, { unitCost }) => sum + unitCost, 0),
-    charges,
-  );
+  return summarize(sumFullCost(tiles), charges);
 }
 
 /** 单条 `roadsUpsert` 核验结果。 */

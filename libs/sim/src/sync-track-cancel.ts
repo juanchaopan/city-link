@@ -3,7 +3,7 @@
 import type { SyncConstruction, SyncRailSegment, SyncRoadSegment } from '@city-link/protocol';
 import { BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
-import { ceilDiv, mulDivFloor } from './fixed-math';
+import { mulDivFloor } from './fixed-math';
 import {
   computeRoadTileUnitCost,
   decodeRoadLevelCode,
@@ -13,14 +13,21 @@ import {
   resolveRoadTileTerrainKind,
 } from './road-geometry';
 import { getEffectiveSegmentLength } from './sync-costs';
-import { collectClearedForestTiles, rollbackClearedForest } from './sync-forest-rollback';
+import { collectClearedForestTiles } from './sync-forest-rollback';
 import type { ForestRollbackContext } from './sync-forest-rollback';
 import { resolveGroundBaseKind } from './sync-rail-verify';
-import { isSameRoadLayer, recordCancelledBuildRoadTileCredits } from './sync-road-verify';
+import { recordCancelledBuildRoadTileCredits } from './sync-road-verify';
 import type { RemovedRoadTileCreditMap } from './sync-road-verify';
 import type { StandingTiles } from './sync-standing-tiles';
-import { isRefundable, RAIL_LEVEL_CODE } from './sync-work-ledger';
-import type { WorkLedger, WorkLedgerBook } from './sync-work-ledger';
+import type { WorkLedgerBook } from './sync-work-ledger';
+import {
+  computeUpgradeRefund,
+  estimateLedger,
+  listRestoredForest,
+  settleCancelledTrack,
+} from './track-refund';
+import { RAIL_LEVEL_CODE } from './work-ledger';
+import type { WorkLedger } from './work-ledger';
 
 /** 取消路和铁轨的工程要读写的已核数据。 */
 export interface TrackCancelContext extends ForestRollbackContext {
@@ -39,6 +46,18 @@ export type CancelledTrack =
 /** 按剩余工期折算退款。 */
 export type RefundOf = (paid: number) => number;
 
+/** 留下来的改建里，有没有靠别人付的钱给这一格换到 `level` 的。 */
+export type SharedTileLookup = (level: number, tile: number) => boolean;
+
+/** 取消的道路改建。 */
+export interface CancelledRoadUpgrade {
+  readonly work: SyncConstruction;
+  readonly road: SyncRoadSegment;
+  /** 改建已经完工，路已经换回原来的等级。 */
+  readonly isReverted: boolean;
+  readonly isSharedTile: SharedTileLookup;
+}
+
 function createUnitCost(
   level: number,
   { terrain, config }: Pick<TrackCancelContext, 'terrain' | 'config'>,
@@ -56,42 +75,23 @@ function createUnitCost(
   };
 }
 
-function isSameLayerUpgrade({ kind, fromLevel, toLevel }: SyncConstruction): boolean {
-  const from = decodeRoadLevelCode(fromLevel);
-  const to = decodeRoadLevelCode(toLevel);
-  return kind === 'upgrade' && !!from && !!to && isSameRoadLayer(from, to);
-}
-
-/**
- * 没有记账的工程：付的钱按造价比例摊到现在的每一格上，超出造价的是清林费，不够造价的差额是靠
- * 移除的旧线抵掉的。
- *
- * 能退钱却没有账的，只有存档里还没有账的时候收下的工程。已经不能退钱的工程账已经清掉，
- * 差额无从查起，算没有抵过。
- */
-function estimateLedger(
+/** 工程动工时记下的账；没有时按地形估算。 */
+function readLedger(
   work: SyncConstruction,
   line: SyncRailSegment,
   level: number,
-  ctx: Pick<TrackCancelContext, 'terrain' | 'config' | 'serverNow'>,
+  ctx: TrackCancelContext,
 ): WorkLedger {
-  const unitCostOf = createUnitCost(level, ctx);
-  const costByTile = new Map(line.tiles.map((tile) => [tile, unitCostOf(tile)]));
-  const fullCost = [...costByTile.values()].reduce((sum, cost) => sum + cost, 0);
-  const paidOnTiles = Math.min(work.paid, fullCost);
-  const wasHeld = isSameLayerUpgrade(work);
-  const hasPrior = isRefundable(work, ctx.serverNow);
-  const extraTiles = Math.max(0, getEffectiveSegmentLength(line) - line.tiles.length);
-  return {
-    level,
-    extraCost: Math.min(work.paid - paidOnTiles, extraTiles * unitCostOf(line.tiles[0] ?? 0)),
-    tiles: new Map(
-      [...costByTile].map(([tile, cost]) => {
-        const amount = mulDivFloor(cost, paidOnTiles, Math.max(1, fullCost));
-        return [tile, { amount, restorable: hasPrior ? cost - amount : 0, wasHeld }];
-      }),
-    ),
-  };
+  return (
+    ctx.ledgers.get(work.id) ??
+    estimateLedger(
+      work,
+      { tiles: line.tiles, length: getEffectiveSegmentLength(line) },
+      level,
+      createUnitCost(level, ctx),
+      ctx.serverNow,
+    )
+  );
 }
 
 /** 取消新修的路或铁轨，返回退款；它已经从 `standing` 里拿掉。 */
@@ -101,34 +101,39 @@ export function refundCancelledTrack(
   ctx: TrackCancelContext,
   refundOf: RefundOf,
 ): number {
-  const recorded = ctx.ledgers.get(work.id);
+  const { config, clearedForestSet } = ctx;
   const level = kind === 'road' ? encodeRoadLevelCode(line.grade, line.elevated) : RAIL_LEVEL_CODE;
-  const ledger = recorded ?? estimateLedger(work, line, level, ctx);
-  const settled = ctx.standing.settleLedger(ledger, ctx.config);
-  const perTile = ctx.config.money.clearForestPerTile;
-  const forestTiles = collectClearedForestTiles([...line.tiles, ...ledger.tiles.keys()], ctx);
-  const vacantCount = forestTiles.filter((tile) => !ctx.standing.isOccupied(tile)).length;
-  const forestCost = Math.max(0, work.paid - settled.trackCost);
-  const keptForestCost = recorded ? Math.max(0, forestCost - vacantCount * perTile) : 0;
-  const refund = refundOf(Math.max(0, work.paid - settled.keptCost - keptForestCost));
+  const ledger = readLedger(work, line, level, ctx);
+  const cancelled = {
+    paid: work.paid,
+    ledger,
+    isRecorded: ctx.ledgers.get(work.id) !== undefined,
+    clearedForestTiles: collectClearedForestTiles([...line.tiles, ...ledger.tiles.keys()], ctx),
+  };
+  const occupancy = ctx.standing.toOccupancy(config);
+  const settled = settleCancelledTrack(cancelled, occupancy, config);
+  const refund = refundOf(settled.refundableCost);
   if (kind === 'road') {
     recordCancelledBuildRoadTileCredits(line, settled.restorableCost, ctx.cancelledRoadCredits);
   }
-  const refundedForest = refund - (settled.trackCost - settled.keptCost);
-  if (perTile > 0 && refundedForest > 0) {
-    rollbackClearedForest(forestTiles, ceilDiv(refundedForest, perTile), ctx);
+  for (const tile of listRestoredForest(cancelled, settled, refund, occupancy, config)) {
+    clearedForestSet.delete(tile);
   }
   return refund;
 }
 
-/** 撤销已经完工的道路改建，返回退款；路已经换回原来的等级。 */
-export function refundRevertedUpgrade(
-  work: SyncConstruction,
-  road: SyncRoadSegment,
+/** 取消道路改建，返回退款。 */
+export function refundCancelledUpgrade(
+  { work, road, isReverted, isSharedTile }: CancelledRoadUpgrade,
   ctx: TrackCancelContext,
   refundOf: RefundOf,
 ): number {
-  const ledger = ctx.ledgers.get(work.id) ?? estimateLedger(work, road, work.toLevel, ctx);
-  const { keptCost } = ctx.standing.settleLedger(ledger, ctx.config);
-  return refundOf(Math.max(0, work.paid - keptCost));
+  const { config, standing } = ctx;
+  const cancelled = {
+    paid: work.paid,
+    ledger: readLedger(work, road, work.toLevel, ctx),
+    isSharedTile: (tile: number) => isSharedTile(work.toLevel, tile),
+    occupancyAfterRevert: isReverted ? standing.toOccupancy(config) : undefined,
+  };
+  return refundOf(computeUpgradeRefund(cancelled, config));
 }

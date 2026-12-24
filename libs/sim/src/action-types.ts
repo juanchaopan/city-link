@@ -10,11 +10,14 @@ import type {
   SyncTransitLine,
 } from '@city-link/protocol';
 import type { IntersectionKind, JobAssignmentRow } from './codec-sections';
+import type { KeptTileCharge } from './kept-charges';
 import type { RailPlanErrorCode } from './rail-planner';
 import type { RailStationErrorCode } from './rail-station-planner';
 import type { RoadPlanErrorCode } from './road-planner';
 import type { RoadSegmentView } from './sim-state';
 import type { TransitPlanErrorCode } from './transit-plan';
+
+export type { KeptTileCharge, KeptTileLayer } from './kept-charges';
 
 /** 单次操作产出的同步增量包（字段与 `SyncChanges` 对齐，可直接喂给离线同步队列）。 */
 export interface SimSyncDelta {
@@ -37,6 +40,8 @@ export interface SimSyncDelta {
   readonly clearedForestTiles: number;
   /** 本次撤销/取消实际回滚恢复的森林格数（仅本地未发队列合并使用，不发往服务端）。 */
   readonly rolledBackForestTiles?: number;
+  /** 本次取消没有退的钱留在哪些格子上（仅本地未发队列合并使用，不发往服务端）。 */
+  readonly keptCharges?: readonly KeptTileCharge[];
 }
 
 /** 执行动作过程中逐步填写的同步增量包。 */

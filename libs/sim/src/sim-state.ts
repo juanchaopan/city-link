@@ -46,6 +46,7 @@ import { BALANCE_CONFIG_V1, CONFIG_VERSION } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { createEmptyTrafficState } from './traffic-state';
 import type { TrafficState } from './traffic-state';
+import type { WorkLedger } from './work-ledger';
 
 export {
   createDefaultBudgetByService,
@@ -262,7 +263,7 @@ export interface CreateCitySimStateOptions {
   readonly nextObjectId?: number;
 }
 
-/** 运行时记录建路、铺轨工程实际新清除的森林格与不含清林费的造价下限（用于 D8 取消对称恢复位图，不持久化）。 */
+/** 运行时记录设施、线路工程实际新清除的森林格与不含清林费的造价下限（用于 D8 取消对称恢复位图，不持久化）。 */
 export interface RoadConstructionForestMeta {
   readonly clearedTiles: readonly number[];
   readonly roadOnlyCostFloor: number;
@@ -351,11 +352,17 @@ export interface CitySimState {
   jobAssignments: JobAssignmentRow[];
   readonly facilities: Map<number, SyncFacilityObject>;
   readonly constructions: Map<number, SyncConstruction>;
+  /**
+   * 在建的路、铁轨和道路改建逐格付了多少钱（按 constructionId 索引，随 CTSV v5 段 15 持久化）。
+   *
+   * 几条线交叉的格子由先动工的付钱，事后从线的走向看不出是谁付的，所以动工时记下来。
+   */
+  readonly workLedgers: Map<number, WorkLedger>;
   /** 换等级 / 换种类在建期间的设施替换元数据（按 constructionId 索引，随 CTSV v4 段 12 持久化）。 */
   readonly pendingFacilityUpgrades: Map<number, PendingFacilityUpgrade>;
   /** 独立清森林工程关联的格索引集合（运行时用于撤销/取消恢复位图，不持久化）。 */
   readonly clearForestConstructionTiles: Map<number, readonly number[]>;
-  /** 建路、铺轨工程关联的新清森林格与不含清林费的造价下限（运行时用于 D8 取消对称恢复位图，不持久化）。 */
+  /** 匝道、立交、车站和线路工程关联的新清森林格与不含清林费的造价下限（运行时用于 D8 取消对称恢复位图，不持久化）。 */
   readonly roadConstructionForestMeta: Map<number, RoadConstructionForestMeta>;
   /** 设施建造/升级工程关联的新清森林格与纯设施造价下限（运行时用于 D8 取消对称恢复位图，不持久化）。 */
   readonly facilityConstructionForestMeta: Map<number, FacilityConstructionForestMeta>;
@@ -575,6 +582,7 @@ function createObjectCollections() {
     jobAssignments: [],
     facilities: new Map<number, SyncFacilityObject>(),
     constructions: new Map<number, SyncConstruction>(),
+    workLedgers: new Map<number, WorkLedger>(),
     pendingFacilityUpgrades: new Map<number, PendingFacilityUpgrade>(),
     clearForestConstructionTiles: new Map<number, readonly number[]>(),
     roadConstructionForestMeta: new Map<number, RoadConstructionForestMeta>(),
@@ -1071,6 +1079,7 @@ export function upsertConstruction(state: CitySimState, construction: SyncConstr
 
 /** 移除工程记录。 */
 export function removeConstruction(state: CitySimState, id: number): boolean {
+  state.workLedgers.delete(id);
   state.clearForestConstructionTiles.delete(id);
   state.roadConstructionForestMeta.delete(id);
   state.facilityConstructionForestMeta.delete(id);

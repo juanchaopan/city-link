@@ -1,6 +1,8 @@
 /**
  * 路和铁轨按格子计费：同一层的一格只收一次维护费，已经付过造价的格子只补差价，
  * 所以一条线分几段存、合不合并，造价和维护费都一样。
+ *
+ * 一条线可以闭合或和自己相交；重复经过的格子只付一次造价，工期也只算一次。
  */
 
 const TILE_COUNT = 0x10000;
@@ -60,19 +62,35 @@ export interface TileCharge {
   readonly wasHeld: boolean;
 }
 
-/** 一条线逐格付的差价；抵扣多出来的部分不退，也不能挪给别的格子。 */
+/** 一条线逐格付的差价；抵扣多出来的部分不退，也不能挪给别的格子。这条线付过钱的格子再次经过时不收。 */
 export function chargeTiles(
   tiles: readonly number[],
   priceTile: (tile: number, index: number) => TilePrice,
 ): TileCharge[] {
+  const paidTiles = new Set<number>();
   return tiles.map((tile, index) => {
     const { unitCost, prior, isPriorRemoved, wasHeld } = priceTile(tile, index);
+    if (paidTiles.has(tile)) return { tile, amount: 0, restorable: 0, wasHeld: true };
     const covered = Math.min(unitCost, prior);
+    if (unitCost > covered) paidTiles.add(tile);
     return { tile, amount: unitCost - covered, restorable: isPriorRemoved ? covered : 0, wasHeld };
   });
 }
 
 /** 各格差价的总和。 */
-export function sumCharges(charges: readonly TileCharge[]): number {
+export function sumCharges(charges: readonly Pick<TileCharge, 'amount'>[]): number {
   return charges.reduce((sum, { amount }) => sum + amount, 0);
+}
+
+/** 一条线的全造价：重复经过的格子只算一次。 */
+export function sumFullCost(
+  tiles: readonly { readonly tileIndex: number; readonly unitCost: number }[],
+): number {
+  const costByTile = new Map(tiles.map(({ tileIndex, unitCost }) => [tileIndex, unitCost]));
+  return [...costByTile.values()].reduce((sum, cost) => sum + cost, 0);
+}
+
+/** 算工期用的格数：重复经过的格子只算一次，上报长度比格数多出来的部分照算。 */
+export function countWorkTiles({ tiles, length }: Pick<BilledLine, 'tiles' | 'length'>): number {
+  return new Set(tiles).size + Math.max(0, length - tiles.length);
 }

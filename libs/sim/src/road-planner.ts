@@ -10,6 +10,8 @@ import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import type { TileRectInput } from './demolish-planner';
 import { clampInt, mulDivCeil } from './fixed-math';
+import { sumFullCost } from './line-billing';
+import { splitPathIntoStrokes } from './path-strokes';
 import {
   collectClearanceTargets,
   computeShortfall,
@@ -89,8 +91,11 @@ export type PlannedRoadTileAction = 'new' | 'upgrade' | 'downgrade' | 'unchanged
 /** 预览输出中的逐格虚影状态明细。 */
 export interface PlannedRoadTile extends ClassifiedRoadTile {
   readonly action: PlannedRoadTileAction;
+  /** 这一格要付的造价；路径重复经过已经计过价的格子时为 0。 */
   readonly tileCost: number;
   readonly needsForestClear: boolean;
+  /** 要修的那一层原来就有路；高速从别的高速中间穿过时也算，造价仍要另付。 */
+  readonly isLayerHeld: boolean;
   readonly existingSegmentId?: number;
   readonly existingMatchedSegmentIds?: readonly number[];
   readonly existingGrade?: RoadGrade;
@@ -183,16 +188,27 @@ function resolveSameLayerExisting(
   };
 }
 
+/** 要修的路那一层原来有没有路。 */
+function isLayerHeld(grade: RoadGrade, elevated: boolean, info: TileExistingRoadInfo): boolean {
+  if (grade !== 'highway') return info.hasGroundNormal;
+  return elevated ? info.hasElevatedHighway : info.hasGroundHighway;
+}
+
+/** 一格的规划内容和它带来的每日维护费变化。 */
+interface EvaluatedRoadTile {
+  readonly tile: PlannedRoadTile;
+  readonly maintDelta: number;
+}
+
 function evaluateExistingLayerTile(ctx: {
-  tile: ClassifiedRoadTile;
+  tile: Omit<PlannedRoadTile, 'action' | 'tileCost'>;
   sameLayer: SameLayerExistingRoad;
   terrain: SimTerrainView;
   targetGrade: RoadGrade;
   targetElevated: boolean;
   newMaint: number;
-  needsForestClear: boolean;
   config: BalanceConfig;
-}): { tile: PlannedRoadTile; tileCost: number; maintDelta: number } {
+}): EvaluatedRoadTile {
   const { tile, sameLayer, terrain, targetGrade, targetElevated, config } = ctx;
   const baseKind = tile.isBridge
     ? 'bridge'
@@ -213,14 +229,11 @@ function evaluateExistingLayerTile(ctx: {
     : tile.unitCost > oldCost
       ? 'upgrade'
       : 'downgrade';
-  const tileCost = isSame ? 0 : Math.max(0, tile.unitCost - oldCost);
-  const maintDelta = isSame ? 0 : ctx.newMaint - oldMaint;
   return {
     tile: {
       ...tile,
       action,
-      tileCost,
-      needsForestClear: ctx.needsForestClear,
+      tileCost: isSame ? 0 : Math.max(0, tile.unitCost - oldCost),
       existingSegmentId: sameLayer.segmentId,
       ...(sameLayer.matchedSegmentIds !== undefined
         ? { existingMatchedSegmentIds: sameLayer.matchedSegmentIds }
@@ -228,8 +241,7 @@ function evaluateExistingLayerTile(ctx: {
       existingGrade: sameLayer.grade,
       existingElevated: sameLayer.elevated,
     },
-    tileCost,
-    maintDelta,
+    maintDelta: isSame ? 0 : ctx.newMaint - oldMaint,
   };
 }
 
@@ -264,8 +276,9 @@ function isSegmentBusyForPlan(
 interface EvalAccum {
   tiles: PlannedRoadTile[];
   sharedTilesBySeg: Map<number, Set<number>>;
+  /** 已经算过造价的格子；新修和给旧路换等级是两笔钱，分开记。 */
+  readonly billedTiles: { readonly build: Set<number>; readonly regrade: Set<number> };
   roadCost: number;
-  roadFullCost: number;
   dailyMaintenanceDelta: number;
   hasNew: boolean;
   hasUpgrade: boolean;
@@ -300,66 +313,85 @@ interface PlannedTileEvalContext {
   readonly config: BalanceConfig;
 }
 
-function accumulatePlannedTile(
+/** 规划碰到的旧路段里有没有正在施工、不能动的。 */
+function touchesBusySegment(
+  { state, planLength }: PlannedTileEvalContext,
+  acc: EvalAccum,
+  sameLayer: SameLayerExistingRoad,
+  { tileIndex, action }: PlannedRoadTile,
+): boolean {
+  let isBusy = false;
+  for (const segId of sameLayer.matchedSegmentIds ?? [sameLayer.segmentId]) {
+    const sharedCount = recordSharedTileForSeg(acc.sharedTilesBySeg, segId, tileIndex);
+    if (isSegmentBusyForPlan(state, segId, sharedCount, { planLength, action })) isBusy = true;
+  }
+  return isBusy;
+}
+
+function evaluatePlannedTile(
   tile: ClassifiedRoadTile,
   index: number,
   ctx: PlannedTileEvalContext,
   acc: EvalAccum,
-): void {
+): EvaluatedRoadTile {
+  const { grade, elevated, newMaint, terrain, config } = ctx;
   const info = ctx.existingRoads(tile.tileIndex);
-  const sameLayer = resolveSameLayerExisting(
-    ctx.grade,
-    info,
-    ctx.highwayContinuationMatches[index],
-  );
-  const needsForestClear = hasForestAt(ctx.terrain, ctx.clearedForestBits, tile.tileIndex);
+  const sameLayer = resolveSameLayerExisting(grade, info, ctx.highwayContinuationMatches[index]);
+  const base = {
+    ...tile,
+    needsForestClear: hasForestAt(terrain, ctx.clearedForestBits, tile.tileIndex),
+    isLayerHeld: isLayerHeld(grade, elevated, info),
+  };
   const blockedByPendingUpgrade = isTileReservedByPendingUpgrade(ctx.state, tile.x, tile.y);
-  if (blockedByPendingUpgrade) {
-    acc.hasBusyRoad = true;
-  }
-  acc.roadFullCost += tile.unitCost;
+  if (blockedByPendingUpgrade) acc.hasBusyRoad = true;
 
   if (!sameLayer) {
-    acc.hasNew = true;
-    acc.roadCost += tile.unitCost;
-    acc.dailyMaintenanceDelta += ctx.newMaint;
-    acc.tiles.push({
-      ...tile,
-      ...(blockedByPendingUpgrade ? { valid: false } : {}),
-      action: 'new',
-      tileCost: tile.unitCost,
-      needsForestClear,
-    });
+    return {
+      tile: {
+        ...base,
+        ...(blockedByPendingUpgrade ? { valid: false } : {}),
+        action: 'new',
+        tileCost: tile.unitCost,
+      },
+      maintDelta: newMaint,
+    };
+  }
+  const evaluated = evaluateExistingLayerTile({
+    tile: base,
+    sameLayer,
+    terrain,
+    targetGrade: grade,
+    targetElevated: elevated,
+    newMaint,
+    config,
+  });
+  if (touchesBusySegment(ctx, acc, sameLayer, evaluated.tile)) acc.hasBusyRoad = true;
+  return evaluated;
+}
+
+/** 累计一格；走回头路的，和已经算过造价的格子，不再算造价和维护费。 */
+function accumulatePlannedTile(
+  { tile, maintDelta }: EvaluatedRoadTile,
+  isRetraced: boolean,
+  acc: EvalAccum,
+): void {
+  const { tileIndex, action, tileCost } = tile;
+  const billed = action === 'new' ? acc.billedTiles.build : acc.billedTiles.regrade;
+  if (action === 'unchanged') {
+    acc.tiles.push(tile);
     return;
   }
-
-  const res = evaluateExistingLayerTile({
-    tile,
-    sameLayer,
-    terrain: ctx.terrain,
-    targetGrade: ctx.grade,
-    targetElevated: ctx.elevated,
-    newMaint: ctx.newMaint,
-    needsForestClear,
-    config: ctx.config,
-  });
-  const matchedIds = sameLayer.matchedSegmentIds ?? [sameLayer.segmentId];
-  for (const segId of matchedIds) {
-    const nextShared = recordSharedTileForSeg(acc.sharedTilesBySeg, segId, tile.tileIndex);
-    if (
-      isSegmentBusyForPlan(ctx.state, segId, nextShared, {
-        planLength: ctx.planLength,
-        action: res.tile.action,
-      })
-    ) {
-      acc.hasBusyRoad = true;
-    }
+  if (isRetraced || billed.has(tileIndex)) {
+    acc.tiles.push({ ...tile, tileCost: 0 });
+    return;
   }
-  if (res.tile.action === 'upgrade') acc.hasUpgrade = true;
-  if (res.tile.action === 'downgrade') acc.hasDowngrade = true;
-  acc.roadCost += res.tileCost;
-  acc.dailyMaintenanceDelta += res.maintDelta;
-  acc.tiles.push(res.tile);
+  billed.add(tileIndex);
+  if (action === 'new') acc.hasNew = true;
+  else if (action === 'upgrade') acc.hasUpgrade = true;
+  else acc.hasDowngrade = true;
+  acc.roadCost += tileCost;
+  acc.dailyMaintenanceDelta += maintDelta;
+  acc.tiles.push(tile);
 }
 
 function collectNormalGradeChangeIndex(plannedTiles: readonly PlannedRoadTile[]): {
@@ -429,23 +461,25 @@ function evaluatePlannedRoadTiles(ctx: {
   clearedForestBits: Uint8Array;
   config: BalanceConfig;
 }): EvaluatedRoadTiles {
+  const { classifiedTiles } = ctx;
   const newMaint = getRoadCostConfig(ctx.grade, ctx.elevated, ctx.config).dailyMaintenance;
   const acc: EvalAccum = {
     tiles: [],
     sharedTilesBySeg: new Map<number, Set<number>>(),
+    billedTiles: { build: new Set<number>(), regrade: new Set<number>() },
     roadCost: 0,
-    roadFullCost: 0,
     dailyMaintenanceDelta: 0,
     hasNew: false,
     hasUpgrade: false,
     hasDowngrade: false,
     hasBusyRoad: false,
   };
-  const stepCtx = { ...ctx, planLength: ctx.classifiedTiles.length, newMaint };
-  for (let index = 0; index < ctx.classifiedTiles.length; index++) {
-    const tile = ctx.classifiedTiles[index];
-    if (tile) accumulatePlannedTile(tile, index, stepCtx, acc);
-  }
+  const stepCtx = { ...ctx, planLength: classifiedTiles.length, newMaint };
+  const strokes = splitPathIntoStrokes(classifiedTiles.map(({ tileIndex }) => tileIndex));
+  classifiedTiles.forEach((tile, index) => {
+    const isRetraced = !strokes.some(({ start, end }) => start <= index && index <= end);
+    accumulatePlannedTile(evaluatePlannedTile(tile, index, stepCtx, acc), isRetraced, acc);
+  });
   if (
     ctx.grade !== 'highway' &&
     !acc.hasBusyRoad &&
@@ -454,7 +488,7 @@ function evaluatePlannedRoadTiles(ctx: {
   ) {
     acc.hasBusyRoad = true;
   }
-  return acc;
+  return { ...acc, roadFullCost: sumFullCost(acc.tiles) };
 }
 
 function computeRoadDurationForPlan(
@@ -668,7 +702,7 @@ function assembleRoadPlanPreview(ctx: AssemblePreviewContext): RoadPlanPreview {
     money: ctx.state.money,
     grade: ctx.input.grade,
     elevated: ctx.elevated,
-    tileCount: ctx.pathTiles.length,
+    tileCount: new Set(ctx.pathTiles).size,
     evalRes: ctx.evalRes,
     forestTileCount: extras.clearedForestTiles.length,
     hasExpropriation: extras.expropriatedBuildingIds.length > 0,

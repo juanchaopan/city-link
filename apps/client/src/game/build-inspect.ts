@@ -10,7 +10,6 @@ import {
   getRailSegment,
   getRoadSegment,
   listTransitLines,
-  mulDivFloor,
   rebuildRoadGridAndGraph,
   SIM_MAP_SIZE,
   SIM_TILE_COUNT,
@@ -22,6 +21,7 @@ import {
 import type { BuildRuntime } from './build-runtime';
 import type { MapInspectResult, TransportInspectResult } from './build-types';
 import { collectContiguousEmptyZoneTiles } from './build-zone-helpers';
+import { estimateCancelRefund } from './cancel-refund-preview';
 import { collectTilesForRect } from './city-building-changes';
 import type { CitySimSession } from './city-sim-types';
 import { computeLoadRatioBps } from './traffic-load-levels';
@@ -105,8 +105,6 @@ function inspectConstruction(
   const c = candidates.flatMap((id) => findActiveConstruction(state, id, nowMs) ?? [])[0];
   if (!c) return null;
   const totalMs = Math.max(1, c.finishAt - c.startedAt);
-  const remainingMs = Math.max(0, c.finishAt - nowMs);
-  const canFullUndo = nowMs <= c.undoUntil;
   return {
     kind: 'construction',
     ...at,
@@ -115,13 +113,13 @@ function inspectConstruction(
     constructionKind: c.kind,
     title: resolveConstructionTitle(rt.session, c.objectId, c.kind),
     progress: Math.min(1, Math.max(0, nowMs - c.startedAt) / totalMs),
-    remainingMs,
+    remainingMs: Math.max(0, c.finishAt - nowMs),
     startedAt: c.startedAt,
     finishAt: c.finishAt,
     undoUntil: c.undoUntil,
     paid: c.paid,
-    estimatedCancelRefund: canFullUndo ? c.paid : mulDivFloor(c.paid, remainingMs, totalMs),
-    canFullUndo,
+    estimatedCancelRefund: estimateCancelRefund(rt.session, c, nowMs),
+    canFullUndo: nowMs <= c.undoUntil,
   };
 }
 

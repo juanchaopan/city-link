@@ -6,6 +6,7 @@ import {
   beginPaidAction,
   checkActionFunds,
   recordBuildConstruction,
+  recordTrackConstruction,
 } from './action-helpers';
 import type { ActionContext } from './action-helpers';
 import { createEmptyUndoRecord } from './action-types';
@@ -17,6 +18,7 @@ import type { RailStationPreview } from './rail-station-planner';
 import { allocateObjectId, upsertFacility, upsertRailSegment } from './sim-state';
 import type { CitySimState } from './sim-state';
 import type { SimTerrainView } from './terrain-view';
+import { RAIL_LEVEL_CODE } from './work-ledger';
 
 /** 铺轨成功返回类型。 */
 export interface CommitRailPlanSuccess extends CommitActionSuccess {
@@ -81,22 +83,20 @@ export function commitRailPlan(
 
   const ctx = beginPaidAction(state, preview.totalCost, nowMs, config);
   const createdRailIds: number[] = [];
-  for (const run of preview.runs) {
+  for (const { tiles, charges, clearedForestTiles, durationSec } of preview.runs) {
     const rail: SyncRailSegment = {
       id: allocateObjectId(state),
-      tiles: [...run.tiles],
-      length: run.tiles.length,
+      tiles: [...tiles],
+      length: tiles.length,
     };
     upsertRailSegment(state, rail, true);
     createdRailIds.push(rail.id);
     ctx.syncDelta.railsUpsert.push(rail);
-    recordBuildConstruction(ctx, {
-      objectId: rail.id,
-      toLevel: 1,
-      buildCost: run.buildCost,
-      clearedForestTiles: run.clearedForestTiles,
-      durationSec: run.durationSec,
-    });
+    recordTrackConstruction(
+      ctx,
+      { objectId: rail.id, toLevel: 1, clearedForestTiles, durationSec },
+      { level: RAIL_LEVEL_CODE, charges },
+    );
   }
   const result = finishBuild(ctx, terrain, preview, {
     actionKind: 'rail_plan',

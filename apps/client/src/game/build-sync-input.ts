@@ -1,7 +1,7 @@
 /** 把模拟层一次操作的增量转成同步通道的入参。 */
 
 import type { BudgetByService, SyncChanges, TaxByClass } from '@city-link/protocol';
-import type { SimSyncDelta, ZoneSyncDelta } from '@city-link/sim';
+import type { KeptTileCharge, SimSyncDelta, ZoneSyncDelta } from '@city-link/sim';
 
 /** 可入队的模拟增量联合类型（兼容道路/铁路/线路/清森林/拆除与分区画刷/分区拆除）。 */
 export type AnySimSyncDelta = SimSyncDelta | ZoneSyncDelta;
@@ -15,6 +15,7 @@ export interface BuildSyncBatchInput {
   readonly budgetByService?: BudgetByService;
   readonly flushImmediately?: boolean;
   readonly rolledBackForestTiles?: number;
+  readonly keptCharges?: readonly KeptTileCharge[];
 }
 
 interface BatchInputOptions {
@@ -60,6 +61,17 @@ function toFlushOption(options?: BatchInputOptions): BatchInputOptions {
   return options?.flushImmediately ? { flushImmediately: true } : {};
 }
 
+/** 撤销和取消附带的、只在本地合并队列时用的明细。 */
+function toRollbackDetails({
+  rolledBackForestTiles,
+  keptCharges,
+}: SimSyncDelta): Pick<BuildSyncBatchInput, 'rolledBackForestTiles' | 'keptCharges'> {
+  return {
+    ...(rolledBackForestTiles === undefined ? {} : { rolledBackForestTiles }),
+    ...(keptCharges?.length ? { keptCharges } : {}),
+  };
+}
+
 /** 将 `SimSyncDelta` 或 `ZoneSyncDelta` 转换为 `SyncController.enqueueLocalChanges` 入参。 */
 export function anySimSyncDeltaToBatchInput(
   delta: AnySimSyncDelta,
@@ -87,9 +99,7 @@ export function anySimSyncDeltaToBatchInput(
       ...toCommonChanges(delta),
       clearedForestTiles: delta.clearedForestTiles,
     },
-    ...(delta.rolledBackForestTiles !== undefined
-      ? { rolledBackForestTiles: delta.rolledBackForestTiles }
-      : {}),
+    ...toRollbackDetails(delta),
     ...toFlushOption(options),
   };
 }

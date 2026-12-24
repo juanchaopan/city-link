@@ -1,7 +1,8 @@
 /** 每帧推进模拟，把结果送到地图、顶栏和同步队列。 */
 
-import { getNonActiveBuildingsCache, mulDivFloor } from '@city-link/sim';
+import { getNonActiveBuildingsCache } from '@city-link/sim';
 import type { BuildSyncSink } from '../../game/build-controller';
+import { estimateCancelRefund } from '../../game/cancel-refund-preview';
 import type { CitySimSession, ReadonlyRoadRenderSnapshot } from '../../game/city-sim-bridge';
 import type { SatisfactionTier } from '../../game/start-flow';
 import { type BuildHostRuntime, clearActiveBubble, showToastMessage } from './build-host-runtime';
@@ -215,11 +216,9 @@ export function updateConstructionBubble(rt: BuildHostRuntime, nowMs: number): v
     return;
   }
   const totalMs = Math.max(1, c.finishAt - c.startedAt);
-  const remainingMs = Math.max(0, c.finishAt - nowMs);
   construction.content.updateProgress({
     progress: Math.min(1, Math.max(0, nowMs - c.startedAt) / totalMs),
-    remainingMs,
-    estimatedCancelRefund:
-      nowMs <= c.undoUntil ? c.paid : mulDivFloor(c.paid, remainingMs, totalMs),
+    remainingMs: Math.max(0, c.finishAt - nowMs),
+    estimatedCancelRefund: estimateCancelRefund(rt.simSession, c, nowMs),
   });
 }

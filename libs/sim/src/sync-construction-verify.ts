@@ -11,6 +11,7 @@ import type {
 import type { BalanceConfig } from './config/types';
 import type { FacilityFootprintRect } from './facility-catalog';
 import { ceilDiv, clampInt, mulDivCeil } from './fixed-math';
+import { countWorkTiles, sumCharges } from './line-billing';
 import {
   computeRoadBaseDurationSec,
   decodeRoadLevelCode,
@@ -22,7 +23,7 @@ import {
   isZoneUndoWindowConstruction,
 } from './sync-construction-cancel';
 import { deleteSettledRoadUpgradesForRoad, isSettledRoadUpgrade } from './sync-construction-settle';
-import { getEffectiveSegmentLength, getFacilityConstructionSec } from './sync-costs';
+import { getFacilityConstructionSec } from './sync-costs';
 import type { VerifiedFacilityUpgradeMeta } from './sync-facility-apply';
 import {
   computeBaselineUtilityUpgradeMaxCost,
@@ -139,7 +140,7 @@ function doesFacilityOverlapVacating(
 
 type RoadSpec = Pick<SyncRoadSegment, 'grade' | 'elevated'>;
 
-/** 一个道路改建工程的全价和差价。 */
+/** 一个道路改建工程单独算的全价和差价。 */
 function computeUpgradeWorkCosts(
   constructionId: number,
   road: SyncRoadSegment,
@@ -162,6 +163,21 @@ function computeUpgradeWorkCosts(
   });
 }
 
+/**
+ * 一笔里几截改建都经过的格子只付一次钱：上报的钱不够全部差价时，同一批别的改建付过的格子不再收。
+ */
+function waiveSharedTiles(
+  { toLevel, paid }: Pick<SyncConstruction, 'toLevel' | 'paid'>,
+  costs: RoadUpgradeCosts,
+  ledgers: WorkLedgerBook,
+): RoadUpgradeCosts {
+  if (paid >= costs.deltaCost) return costs;
+  const charges = costs.charges.map((charge) =>
+    ledgers.isUpgradePaid(toLevel, charge.tile) ? { ...charge, amount: 0 } : charge,
+  );
+  return { ...costs, charges, deltaCost: costs.extraCost + sumCharges(charges) };
+}
+
 function resolveRoadConstructionDurationSec(
   item: Pick<SyncConstruction, 'id' | 'kind' | 'toLevel'>,
   road: SyncRoadSegment,
@@ -172,7 +188,7 @@ function resolveRoadConstructionDurationSec(
   const baseSec = computeRoadBaseDurationSec(
     target.grade,
     target.elevated,
-    getEffectiveSegmentLength(road),
+    countWorkTiles(road),
     ctx.config,
   );
   let roadSec = baseSec;
@@ -594,7 +610,8 @@ function prepareRoadUpgradeConstruction(
     return { accepted: false };
   }
   deleteSettledRoadUpgradesForRoad(ctx.constructionsMap, road);
-  const { deltaCost, extraCost, charges } = computeUpgradeWorkCosts(raw.id, road, target, ctx);
+  const fullCosts = computeUpgradeWorkCosts(raw.id, road, target, ctx);
+  const { deltaCost, extraCost, charges } = waiveSharedTiles(raw, fullCosts, ctx.ledgers);
   ctx.roadUpgradeCostFloor.value += deltaCost;
   addCostById(ctx.remainingUpgradeCostByObjectId, road.id, deltaCost);
   ctx.ledgers.recordUpgrade(road.id, { level: raw.toLevel, extraCost, charges });

@@ -8,6 +8,8 @@ import type { SyncRailSegment } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { mulDivFloor } from './fixed-math';
+import { chargeTiles, sumCharges } from './line-billing';
+import { splitPathIntoStrokes } from './path-strokes';
 import {
   collectClearanceTargets,
   computeShortfall,
@@ -17,12 +19,7 @@ import {
 import type { LinearPathInput } from './plan-helpers';
 import { analyzeRailPlanCrossings, isLevelLand, isStraightDirMask } from './rail-crossing';
 import type { RailCrossingAnalysis } from './rail-crossing';
-import {
-  addPathDirMasks,
-  buildRailLayout,
-  collectDemolishingRailIds,
-  tileEdgeKey,
-} from './rail-network';
+import { addPathDirMasks, buildRailLayout, collectDemolishingRailIds } from './rail-network';
 import type { RailLayout } from './rail-network';
 import { isRailStationFacility } from './rail-station-rules';
 import {
@@ -38,6 +35,7 @@ import { isTileReservedByPendingUpgrade, listRailSegments } from './sim-state';
 import type { CitySimState } from './sim-state';
 import { tileXOf, tileYOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
+import type { TrackTileCharge } from './track-work-state';
 
 /** 铁路和火车站的解锁等级。 */
 export const RAIL_UNLOCK_LEVEL = 3;
@@ -59,7 +57,7 @@ export type RailPlanInput = LinearPathInput;
 
 /** 预览里的一格铁轨。 */
 export interface PlannedRailTile extends ClassifiedRoadTile {
-  /** 该格原来没有铁轨时为 true，只有这样的格子收费。 */
+  /** 该格原来没有铁轨、路径也是第一次经过时为 true，只有这样的格子收费。 */
   readonly isNew: boolean;
   readonly tileCost: number;
 }
@@ -68,6 +66,8 @@ export interface PlannedRailTile extends ClassifiedRoadTile {
 export interface PlannedRailRun {
   readonly tiles: readonly number[];
   readonly buildCost: number;
+  /** 每一格付的造价；同一格由先铺的一段付。 */
+  readonly charges: readonly TrackTileCharge[];
   readonly clearedForestTiles: readonly number[];
   readonly forestCost: number;
   readonly durationSec: number;
@@ -119,26 +119,10 @@ function readExistingRails(state: CitySimState): ExistingRails {
 
 /** 把路径拆成要新铺的连续段：两格之间已有铁轨，或路径自己已经铺过的边不再铺。 */
 function splitUncoveredRuns(pathTiles: readonly number[], existing: RailLayout): number[][] {
-  const laid = new Set<number>();
-  const runs: number[][] = [];
-  let current: number[] | undefined;
-  for (let i = 1; i < pathTiles.length; i++) {
-    const from = pathTiles[i - 1] ?? 0;
-    const to = pathTiles[i] ?? 0;
-    const key = tileEdgeKey(from, to);
-    if (existing.edges.has(key) || laid.has(key)) {
-      current = undefined;
-      continue;
-    }
-    laid.add(key);
-    if (current) {
-      current.push(to);
-    } else {
-      current = [from, to];
-      runs.push(current);
-    }
-  }
-  return runs;
+  if (pathTiles.length < 2) return [];
+  return splitPathIntoStrokes(pathTiles, (key) => existing.edges.has(key)).map(({ start, end }) =>
+    pathTiles.slice(start, end + 1),
+  );
 }
 
 /** 车站两头的铁轨可以接着往外直着延长，除此之外新铁轨不能碰设施占地。 */
@@ -216,6 +200,11 @@ function classifyRailPath(ctx: RailPlanContext) {
   );
 }
 
+/** 一格上已经有铁轨，拆除中的也算；它的造价已经付过。 */
+function hasExistingRail({ usable, demolishing }: ExistingRails, tile: number): boolean {
+  return usable.dirMasks.has(tile) || demolishing.dirMasks.has(tile);
+}
+
 function priceRailTiles(
   ctx: RailPlanContext,
   classified: readonly ClassifiedRoadTile[],
@@ -228,7 +217,7 @@ function priceRailTiles(
       getRoadTileTerrainMultBps(tile.terrainKind, ctx.config),
       BPS_SCALE,
     );
-    const isNew = !seen.has(tile.tileIndex) && !ctx.existing.usable.dirMasks.has(tile.tileIndex);
+    const isNew = !seen.has(tile.tileIndex) && !hasExistingRail(ctx.existing, tile.tileIndex);
     seen.add(tile.tileIndex);
     return { ...tile, unitCost, isNew, tileCost: isNew ? unitCost : 0 };
   });
@@ -244,19 +233,22 @@ function planRailRuns(
   const unpaid = new Map(tiles.filter((t) => t.isNew).map((t) => [t.tileIndex, t.tileCost]));
   const attributedForest = new Set<number>();
   return runTiles.map((run) => {
-    let buildCost = 0;
-    for (const tile of run) {
-      buildCost += unpaid.get(tile) ?? 0;
-      unpaid.delete(tile);
-    }
+    const charges = chargeTiles(run, (tile) => ({
+      unitCost: unpaid.get(tile) ?? 0,
+      prior: 0,
+      isPriorRemoved: false,
+      wasHeld: !unpaid.has(tile),
+    }));
+    for (const tile of run) unpaid.delete(tile);
     const targets = collectClearanceTargets(state, terrain, run, []);
     const clearedForestTiles = targets.clearedForestTiles.filter((t) => !attributedForest.has(t));
     for (const tile of clearedForestTiles) attributedForest.add(tile);
-    const trackSec = computeRoadBaseDurationSec('highway', false, run.length, config);
+    const trackSec = computeRoadBaseDurationSec('highway', false, new Set(run).size, config);
     const workSec = trackSec + clearedForestTiles.length * sec.clearForestPerTile;
     return {
       tiles: run,
-      buildCost,
+      buildCost: sumCharges(charges),
+      charges,
       clearedForestTiles,
       forestCost: clearedForestTiles.length * config.money.clearForestPerTile,
       durationSec:

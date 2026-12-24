@@ -3,10 +3,14 @@
  *
  * 路网只认同格相接和笔直对着挨在一起的端点。接口两边笔直相对时各管各的格子；在拐弯处分截、
  * 接到一条路的中间，或接口正好斜着跨过铁轨时，两边共用接口那一格。
+ *
+ * 一笔可以走回头路：走过的一步不再施工，从走过的格子岔出去时另起一截。几截都经过的格子每一截
+ * 都带上，只有第一次经过时付钱。
  */
 
 import type { RoadGrade } from '@city-link/protocol';
 import { stepDir } from './line-path';
+import { splitPathIntoStrokes } from './path-strokes';
 import { crossesDiagonally } from './rail-crossing';
 import { getAllRailLayout } from './rail-network';
 import type { PlannedRoadTile, RoadPlanPreview } from './road-planner';
@@ -105,21 +109,6 @@ function hasRoadStartingToward(
   });
 }
 
-function appendUpgradeTile(
-  runs: PlannedSubRun[],
-  tile: PlannedRoadTile,
-  preview: RoadPlanPreview,
-  continues: boolean,
-): void {
-  const fromGrade = tile.existingGrade ?? preview.grade;
-  const fromElevated = tile.existingElevated ?? preview.elevated;
-  const last = runs[runs.length - 1];
-  const isSameGrade =
-    last?.kind === 'upgrade' && last.fromGrade === fromGrade && last.fromElevated === fromElevated;
-  if (continues && isSameGrade) last.tiles.push(tile);
-  else runs.push({ kind: 'upgrade', fromGrade, fromElevated, tiles: [tile] });
-}
-
 /**
  * 新建的一截和沿用的旧路能不能各管各的格子。
  *
@@ -139,6 +128,12 @@ function createJointCheck(
     hasRoadStartingToward(state, preview, to, stepDir(from, to));
 }
 
+/** 规划里一格的内容和处理方式。 */
+interface HandledTile {
+  readonly tile: PlannedRoadTile;
+  readonly handling: TileHandling;
+}
+
 /** 规划分好的各截。 */
 export interface PlannedSubRuns {
   readonly runs: readonly PlannedSubRun[];
@@ -146,43 +141,106 @@ export interface PlannedSubRuns {
   readonly cornerTiles: readonly PlannedRoadTile[];
 }
 
-/** 按每格的处理方式把规划分成几截；中间隔着沿用的旧路时各成一截。 */
+/** 逐段把规划分成要施工的各截。 */
+class SubRunCollector {
+  readonly runs: PlannedSubRun[] = [];
+  readonly corners: PlannedRoadTile[] = [];
+  private readonly preview: RoadPlanPreview;
+  private readonly meetsEndToEnd: (from: number, to: number) => boolean;
+
+  constructor(state: CitySimState, preview: RoadPlanPreview) {
+    this.preview = preview;
+    this.meetsEndToEnd = createJointCheck(state, preview);
+  }
+
+  /** 中间隔着沿用的旧路时各成一截。 */
+  addStroke(stroke: readonly HandledTile[]): void {
+    const pathTiles = stroke.map(({ tile }) => tile.tileIndex);
+    stroke.forEach(({ tile, handling }, i) => {
+      if (handling === 'build') this.addBuildTile(stroke, i, tile);
+      if (handling !== 'upgrade') return;
+      const before = stroke[i - 1]?.handling;
+      const isBesideBuild = before === 'build' || stroke[i + 1]?.handling === 'build';
+      if (isBesideBuild && turnsAt(pathTiles, i)) this.corners.push(tile);
+      this.addUpgradeTile(tile, before === 'upgrade');
+    });
+  }
+
+  private addUpgradeTile(tile: PlannedRoadTile, continues: boolean): void {
+    const fromGrade = tile.existingGrade ?? this.preview.grade;
+    const fromElevated = tile.existingElevated ?? this.preview.elevated;
+    const last = this.runs[this.runs.length - 1];
+    const isSameSpec =
+      last?.kind === 'upgrade' &&
+      last.fromGrade === fromGrade &&
+      last.fromElevated === fromElevated;
+    if (continues && isSameSpec) last.tiles.push(tile);
+    else this.runs.push({ kind: 'upgrade', fromGrade, fromElevated, tiles: [tile] });
+  }
+
+  private addBuildTile(stroke: readonly HandledTile[], index: number, tile: PlannedRoadTile): void {
+    const before = stroke[index - 1];
+    if (before?.handling !== 'build') {
+      this.runs.push({ kind: 'build', tiles: this.listSharedTile(tile, before) });
+    }
+    const after = this.listSharedTile(tile, stroke[index + 1]);
+    this.runs[this.runs.length - 1]?.tiles.push(tile, ...after);
+  }
+
+  /** 新建的格子接到沿用的旧路时，两边不能各管各的格子就共用旧路那一格。 */
+  private listSharedTile(from: PlannedRoadTile, to: HandledTile | undefined): PlannedRoadTile[] {
+    if (to?.handling !== 'reuse') return [];
+    return this.meetsEndToEnd(from.tileIndex, to.tile.tileIndex) ? [] : [to.tile];
+  }
+}
+
+/**
+ * 让几截新建的高速在共用的格子处首尾相接。
+ *
+ * 高速只有首尾相接才共用路面，从另一截中间穿过要另付造价；同一笔里重复的格子只付一次，
+ * 所以在别的截也经过的格子处断开，两边都带上那一格，造价算在前一边。
+ */
+function joinHighwayRunsEndToEnd(runs: readonly PlannedSubRun[]): PlannedSubRun[] {
+  const runCount = new Map<number, number>();
+  for (const { kind, tiles } of runs) {
+    if (kind !== 'build') continue;
+    for (const tileIndex of new Set(tiles.map((tile) => tile.tileIndex))) {
+      runCount.set(tileIndex, (runCount.get(tileIndex) ?? 0) + 1);
+    }
+  }
+  return runs.flatMap((run): PlannedSubRun[] => {
+    if (run.kind !== 'build') return [run];
+    const pieces: PlannedRoadTile[][] = [[]];
+    run.tiles.forEach((tile, i) => {
+      pieces[pieces.length - 1]?.push(tile);
+      const isInner = i > 0 && i < run.tiles.length - 1;
+      if (isInner && (runCount.get(tile.tileIndex) ?? 0) > 1) {
+        pieces.push([{ ...tile, tileCost: 0, isLayerHeld: true }]);
+      }
+    });
+    return pieces.map((tiles) => ({ kind: 'build', tiles }));
+  });
+}
+
+/** 按每格的处理方式把规划分成几截。 */
 export function partitionPlannedRoadSubRuns(
   state: CitySimState,
   preview: RoadPlanPreview,
   overlappedTiles: OverlappedTilesByElevation,
 ): PlannedSubRuns {
-  const { tiles } = preview;
-  const handling = tiles.map((tile) => classifyTile(tile, overlappedTiles));
-  const pathTiles = tiles.map(({ tileIndex }) => tileIndex);
-  const meetsEndToEnd = createJointCheck(state, preview);
-  /** 新建的一截从第 `from` 格接到沿用的第 `to` 格；不能各管各的格子时共用那一格。 */
-  const sharedTile = (from: number, to: number): PlannedRoadTile[] =>
-    meetsEndToEnd(pathTiles[from] ?? 0, pathTiles[to] ?? 0) ? [] : tiles.slice(to, to + 1);
-  const runs: PlannedSubRun[] = [];
-  tiles.forEach((tile, i) => {
-    const before = handling[i - 1];
-    if (handling[i] === 'upgrade') {
-      appendUpgradeTile(runs, tile, preview, before === 'upgrade');
-      return;
-    }
-    if (handling[i] === 'reuse') return;
-    if (before !== 'build') {
-      runs.push({ kind: 'build', tiles: before === 'reuse' ? sharedTile(i, i - 1) : [] });
-    }
-    const run = runs[runs.length - 1];
-    run?.tiles.push(tile);
-    if (handling[i + 1] === 'reuse') run?.tiles.push(...sharedTile(i, i + 1));
-  });
+  const tiles = preview.tiles.map((tile) => ({
+    tile,
+    handling: classifyTile(tile, overlappedTiles),
+  }));
+  const collector = new SubRunCollector(state, preview);
+  for (const { start, end } of splitPathIntoStrokes(preview.pathTiles)) {
+    collector.addStroke(tiles.slice(start, end + 1));
+  }
+  const runs = collector.runs.filter(
+    (run) => run.kind === 'upgrade' || run.tiles.some((tile) => tile.action !== 'unchanged'),
+  );
   return {
-    runs: runs.filter(
-      (run) => run.kind === 'upgrade' || run.tiles.some((tile) => tile.action !== 'unchanged'),
-    ),
-    cornerTiles: tiles.filter(
-      (_, i) =>
-        handling[i] === 'upgrade' &&
-        turnsAt(pathTiles, i) &&
-        (handling[i - 1] === 'build' || handling[i + 1] === 'build'),
-    ),
+    runs: preview.grade === 'highway' ? joinHighwayRunsEndToEnd(runs) : runs,
+    cornerTiles: collector.corners,
   };
 }

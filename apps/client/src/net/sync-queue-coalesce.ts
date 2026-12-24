@@ -1,4 +1,15 @@
+/** 撤销和取消还没发出去的工程时，直接从离线队列里抵消，不让服务端先收到再退。 */
+
 import type { SaveHeader, SyncChanges, SyncConstruction } from '@city-link/protocol';
+import {
+  countChangeItems,
+  createEmptySyncChanges,
+  ENTITY_ARRAY_KEYS,
+  type EntityArrayKeys,
+  listRemovedIds,
+  listUpsertedIds,
+  omitUpserts,
+} from './sync-changes';
 import {
   areZonePatchTileSetsEqual,
   canSafelyPruneAfterTarget,
@@ -16,15 +27,7 @@ import {
   type TileRange,
 } from './sync-coalesce-batch';
 import { type CoalesceCancelResult, finalizeCoalescedQueue } from './sync-coalesce-finalize';
-import {
-  countChangeItems,
-  createEmptySyncChanges,
-  ENTITY_ARRAY_KEYS,
-  type EntityArrayKeys,
-  listRemovedIds,
-  listUpsertedIds,
-  omitUpserts,
-} from './sync-changes';
+import { moveKeptCharges } from './sync-coalesce-kept';
 
 const DEFAULT_CLEAR_FOREST_PER_TILE = 1_500;
 
@@ -336,12 +339,17 @@ function tryPartialCancelCoalesce<
     return null;
   }
 
-  const targetRemoved = isEmptyBatchIgnoringBudget(nextBatch);
+  const moved = moveKeptCharges(
+    queue.map((batch, idx) => (idx === targetIdx ? nextBatch : batch)),
+    targetIdx,
+    [...(target.carriedCharges ?? []), ...(draft.keptCharges ?? [])],
+    input,
+  );
+  const settled = moved?.[targetIdx];
+  if (!moved || !settled) return null;
+  const targetRemoved = isEmptyBatchIgnoringBudget(settled);
   return finalizeCoalescedQueue({
-    queue: queue.flatMap((batch, idx) => {
-      if (idx !== targetIdx) return [batch];
-      return targetRemoved ? [] : [nextBatch];
-    }),
+    queue: moved.filter((_, idx) => idx !== targetIdx || !targetRemoved),
     startIdx: targetRemoved ? targetIdx : targetIdx + 1,
     removedObjectIds: prunedObjectIds,
     target,

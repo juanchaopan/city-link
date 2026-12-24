@@ -198,6 +198,26 @@ export function canUndoTransitLines(state: CitySimState, undoRecord: UndoRecord)
   );
 }
 
+function isStationShared(
+  state: CitySimState,
+  station: SyncFacilityObject,
+  { objectId }: SyncConstruction,
+): boolean {
+  return isMetroStopUsedByOthers(state, stopTileOf(station), new Set([objectId]));
+}
+
+/** 线路工程出钱建、别的线已经在用的地铁站的造价；取消这个工程时不退。 */
+export function computeSharedStationCost(
+  state: CitySimState,
+  c: SyncConstruction,
+  config: BalanceConfig,
+): number {
+  const shared = listStationsBuiltBy(state, c).filter((station) =>
+    isStationShared(state, station, c),
+  );
+  return shared.length * config.money.transportInfra.metroStation.buildCost;
+}
+
 /**
  * 取消线路工程：新线移除，改线恢复原走向，没有别的线要用的新站一起移除。
  *
@@ -209,10 +229,9 @@ export function revertTransitConstruction(
   syncDelta: MutableSyncDelta,
   config: BalanceConfig,
 ): number {
-  const stationCost = config.money.transportInfra.metroStation.buildCost;
-  let keptCost = 0;
+  const keptCost = computeSharedStationCost(state, c, config);
   for (const station of listStationsBuiltBy(state, c)) {
-    if (!isMetroStopUsedByOthers(state, stopTileOf(station), new Set([c.objectId]))) {
+    if (!isStationShared(state, station, c)) {
       if (removeFacility(state, station.id)) syncDelta.objectsRemove.push(station.id);
       continue;
     }
@@ -223,11 +242,10 @@ export function revertTransitConstruction(
       kind: 'build',
       fromLevel: 0,
       toLevel: 1,
-      paid: stationCost,
+      paid: config.money.transportInfra.metroStation.buildCost,
     };
     upsertConstruction(state, construction);
     syncDelta.constructionsUpsert.push(construction);
-    keptCost += stationCost;
   }
   if (c.kind === 'build') removeUnbuiltLine(state, c.objectId, syncDelta);
   else restoreTransitLine(state, c.objectId, syncDelta);

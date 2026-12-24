@@ -13,6 +13,7 @@ import {
   clearForestListInState,
   recordBuildConstruction,
   recordConstruction,
+  recordTrackConstruction,
 } from './action-helpers';
 import type { ActionContext } from './action-helpers';
 import { createEmptySyncDelta, createEmptyUndoRecord, toSyncRoad } from './action-types';
@@ -28,6 +29,7 @@ import type { IntersectionKind } from './codec-sections';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { mulDivCeil } from './fixed-math';
+import { sumCharges, sumFullCost } from './line-billing';
 import {
   computeRoadBaseDurationSec,
   encodeRoadLevelCode,
@@ -57,6 +59,8 @@ import {
 import type { CitySimState, RoadSegmentView } from './sim-state';
 import { hasForestAt, tileIndexOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
+import { recordWorkLedger } from './track-work-state';
+import type { TrackCharges } from './track-work-state';
 
 export type {
   ActionFailure,
@@ -67,6 +71,8 @@ export type {
   CommitActionSuccess,
   FacilityStatusSnapshot,
   IntersectionOverrideSnapshot,
+  KeptTileCharge,
+  KeptTileLayer,
   RailUndoSnapshot,
   RoadUndoSnapshot,
   SimSyncDelta,
@@ -77,7 +83,12 @@ export type {
   UndoSuccess,
 } from './action-types';
 export { commitDemolish } from './demolish-actions';
-export { cancelConstruction, undoLastAction } from './undo-cancel';
+export {
+  cancelConstruction,
+  computeRefundableCost,
+  prorateCancelRefund,
+  undoLastAction,
+} from './undo-cancel';
 
 function validateRoadPlanCommit(
   state: CitySimState,
@@ -134,6 +145,11 @@ function recordHighwayMatchedTile(
   }
 }
 
+/** 这一格要给旧路换等级。 */
+function isGradeChanged({ action }: PlannedRoadTile): boolean {
+  return action === 'upgrade' || action === 'downgrade';
+}
+
 function collectMatchedUpgradeContext(preview: RoadPlanPreview): MatchedUpgradeContext {
   const isHighway = preview.grade === 'highway';
   const matchedGroundTiles = new Set<number>();
@@ -142,7 +158,7 @@ function collectMatchedUpgradeContext(preview: RoadPlanPreview): MatchedUpgradeC
   const gradeChangedTilesBySegId = new Map<number, Set<number>>();
   for (const tile of preview.tiles) {
     if (tile.existingSegmentId === undefined) continue;
-    const isChanged = tile.action === 'upgrade' || tile.action === 'downgrade';
+    const isChanged = isGradeChanged(tile);
     if (isHighway) {
       recordHighwayMatchedTile(tile, isChanged, matchedTilesBySegId, gradeChangedTilesBySegId);
       continue;
@@ -185,38 +201,61 @@ function findFullMatchedExistingRoadId(
   return affected.length === 1 && affected[0]?.id === onlyId ? onlyId : undefined;
 }
 
-function commitRoadSegmentForPlan(ctx: RoadCommitContext): void {
-  const { state, preview, vacateSec } = ctx;
-  const toLevel = encodeRoadLevelCode(preview.grade, preview.elevated);
-  const matchedId = findFullMatchedExistingRoadId(state, preview);
+/** 一截里每一格要付的造价。 */
+function chargePlannedTiles(
+  { grade, elevated }: RoadPlanPreview,
+  tiles: readonly PlannedRoadTile[],
+): TrackCharges {
+  return {
+    level: encodeRoadLevelCode(grade, elevated),
+    charges: tiles.map(({ tileIndex, tileCost, isLayerHeld }) => ({
+      tile: tileIndex,
+      amount: tileCost,
+      wasHeld: isLayerHeld,
+    })),
+  };
+}
 
-  if (matchedId !== undefined) {
-    const prev = getRoadSegment(state, matchedId);
-    if (!prev) return;
-    const roadForestTiles = collectSubRunClearedForestTiles(
-      preview.tiles,
-      ctx.attributedForestTiles,
-    );
-    const roadForestCost = roadForestTiles.length * ctx.config.money.clearForestPerTile;
-    const roadForestSec =
-      roadForestTiles.length * ctx.config.time.constructionSec.clearForestPerTile;
-    const rawRoadSec = preview.roadDurationSec + roadForestSec;
-    ctx.roadSnapshots.push({ id: matchedId, existed: true, previous: prev });
-    setRoadSegmentStatus(state, matchedId, 'upgrading');
-    recordConstruction(ctx, {
-      objectId: matchedId,
-      kind: 'upgrade',
-      fromLevel: encodeRoadLevelCode(prev.grade, prev.elevated),
-      toLevel,
-      paid: preview.roadCost + roadForestCost,
-      durationSec:
-        preview.expropriatedBuildingIds.length > 0 ? Math.max(rawRoadSec, vacateSec) : rawRoadSec,
-    });
-    ctx.syncDelta.roadsUpsert.push(toSyncRoad(prev));
+/** 登记一条路换等级的工程并记账；`forestCost` 是沿线还要付的清林费。 */
+function recordUpgradeConstruction(
+  ctx: RoadCommitContext,
+  road: Pick<RoadSegmentView, 'id' | 'grade' | 'elevated'>,
+  track: TrackCharges,
+  { forestCost, durationSec }: { readonly forestCost: number; readonly durationSec: number },
+): void {
+  const constructionId = recordConstruction(ctx, {
+    objectId: road.id,
+    kind: 'upgrade',
+    fromLevel: encodeRoadLevelCode(road.grade, road.elevated),
+    toLevel: track.level,
+    paid: sumCharges(track.charges) + forestCost,
+    durationSec,
+  });
+  recordWorkLedger(ctx.state, constructionId, track);
+}
+
+function commitRoadSegmentForPlan(ctx: RoadCommitContext): void {
+  const { state, preview, vacateSec, config } = ctx;
+  const matchedId = findFullMatchedExistingRoadId(state, preview);
+  const prev = matchedId === undefined ? undefined : getRoadSegment(state, matchedId);
+  if (!prev) {
+    commitSplitRoadSubPlans(ctx);
     return;
   }
-
-  commitSplitRoadSubPlans(ctx, toLevel);
+  const forestCount = collectSubRunClearedForestTiles(
+    preview.tiles,
+    ctx.attributedForestTiles,
+  ).length;
+  const workSec =
+    preview.roadDurationSec + forestCount * config.time.constructionSec.clearForestPerTile;
+  ctx.roadSnapshots.push({ id: prev.id, existed: true, previous: prev });
+  setRoadSegmentStatus(state, prev.id, 'upgrading');
+  recordUpgradeConstruction(ctx, prev, chargePlannedTiles(preview, preview.tiles), {
+    forestCost: forestCount * config.money.clearForestPerTile,
+    durationSec:
+      preview.expropriatedBuildingIds.length > 0 ? Math.max(workSec, vacateSec) : workSec,
+  });
+  ctx.syncDelta.roadsUpsert.push(toSyncRoad(prev));
 }
 
 function shouldSplitOverlappedNormalSegment(
@@ -236,9 +275,7 @@ function shouldSplitOverlappedNormalSegment(
     preview.pathTiles.length === 1 ||
     isSegmentCollinearWithPlanAtTile(segTiles, preview.pathTiles, firstShared, (idx) => {
       const planned = preview.tiles[idx];
-      return (
-        planned !== undefined && (planned.action === 'upgrade' || planned.action === 'downgrade')
-      );
+      return planned !== undefined && isGradeChanged(planned);
     })
   );
 }
@@ -356,17 +393,15 @@ function splitAndTrimGradeChangedSegments(ctx: RoadCommitContext): OverlappedTil
   return { ground: overlappedGroundTiles, elevated: overlappedElevatedTiles };
 }
 
-function hasExpropriatedBuildingOnTiles(
-  state: CitySimState,
+/** 这一截压着要征收的楼时，工期不短于搬空时间。 */
+function withVacateTime(
+  { state, preview, vacateSec }: RoadCommitContext,
   tiles: readonly number[],
-  expropriatedSet: ReadonlySet<number>,
-): boolean {
-  if (expropriatedSet.size === 0) return false;
-  for (const tile of tiles) {
-    const bId = state.buildingGrid[tile] ?? 0;
-    if (bId > 0 && expropriatedSet.has(bId)) return true;
-  }
-  return false;
+  workSec: number,
+): number {
+  const expropriatedIds = new Set(preview.expropriatedBuildingIds);
+  const isVacating = tiles.some((tile) => expropriatedIds.has(state.buildingGrid[tile] ?? 0));
+  return isVacating ? Math.max(workSec, vacateSec) : workSec;
 }
 
 function collectSubRunClearedForestTiles(
@@ -389,76 +424,85 @@ function createPlannedRoadSegment(ctx: RoadCommitContext, piece: RoadPieceSpec):
   return id;
 }
 
+/** 一截的基准工期；重复经过的格子只算一次。 */
+function computeRunBaseSec(
+  { preview, config }: RoadCommitContext,
+  tiles: readonly number[],
+): number {
+  const { grade, elevated } = preview;
+  return computeRoadBaseDurationSec(grade, elevated, new Set(tiles).size, config);
+}
+
+/** 每一格换等级的差价；经过几次的格子只有第一次经过时带着造价。 */
+function mapRegradeCosts({ tiles }: RoadPlanPreview): ReadonlyMap<number, number> {
+  const costByTile = new Map<number, number>();
+  for (const tile of tiles) {
+    if (!isGradeChanged(tile)) continue;
+    const { tileIndex, tileCost } = tile;
+    costByTile.set(tileIndex, Math.max(costByTile.get(tileIndex) ?? 0, tileCost));
+  }
+  return costByTile;
+}
+
+/** 一截改建的工期：按差价占全造价的比例折算；由别的截付钱的格子照样要施工，也算在差价里。 */
+function computeUpgradeRunSec(
+  ctx: RoadCommitContext,
+  tiles: readonly PlannedRoadTile[],
+  regradeCosts: ReadonlyMap<number, number>,
+): number {
+  const tileIndices = new Set(tiles.map(({ tileIndex }) => tileIndex));
+  const baseSec = computeRunBaseSec(ctx, [...tileIndices]);
+  const fullCost = sumFullCost(tiles);
+  const deltaCost = [...tileIndices].reduce((sum, tile) => sum + (regradeCosts.get(tile) ?? 0), 0);
+  if (deltaCost <= 0 || fullCost <= 0) return baseSec;
+  return Math.max(1, mulDivCeil(baseSec, deltaCost, fullCost));
+}
+
 function commitUpgradeSubRun(
   ctx: RoadCommitContext,
-  sub: Extract<PlannedSubRun, { kind: 'upgrade' }>,
-  toLevel: number,
-  expropriatedSet: ReadonlySet<number>,
+  { fromGrade: grade, fromElevated: elevated, tiles }: Extract<PlannedSubRun, { kind: 'upgrade' }>,
+  regradeCosts: ReadonlyMap<number, number>,
 ): void {
-  const { state, preview, vacateSec, config } = ctx;
-  const tileIndices = sub.tiles.map((t) => t.tileIndex);
-  let deltaCost = 0;
-  let fullCost = 0;
-  for (const t of sub.tiles) {
-    deltaCost += t.tileCost;
-    fullCost += t.unitCost;
-  }
-  const baseSec = computeRoadBaseDurationSec(
-    preview.grade,
-    preview.elevated,
-    tileIndices.length,
-    config,
-  );
-  const rawSec =
-    deltaCost > 0 && fullCost > 0 ? Math.max(1, mulDivCeil(baseSec, deltaCost, fullCost)) : baseSec;
-  const roadId = createPlannedRoadSegment(ctx, {
-    grade: sub.fromGrade,
-    elevated: sub.fromElevated,
+  const tileIndices = tiles.map((t) => t.tileIndex);
+  const id = createPlannedRoadSegment(ctx, {
+    grade,
+    elevated,
     tiles: tileIndices,
     status: 'upgrading',
   });
-  recordConstruction(ctx, {
-    objectId: roadId,
-    kind: 'upgrade',
-    fromLevel: encodeRoadLevelCode(sub.fromGrade, sub.fromElevated),
-    toLevel,
-    paid: deltaCost,
-    durationSec: hasExpropriatedBuildingOnTiles(state, tileIndices, expropriatedSet)
-      ? Math.max(rawSec, vacateSec)
-      : rawSec,
+  recordUpgradeConstruction(ctx, { id, grade, elevated }, chargePlannedTiles(ctx.preview, tiles), {
+    forestCost: 0,
+    durationSec: withVacateTime(ctx, tileIndices, computeUpgradeRunSec(ctx, tiles, regradeCosts)),
   });
 }
 
 function commitBuildSubRun(
   ctx: RoadCommitContext,
-  sub: Extract<PlannedSubRun, { kind: 'build' }>,
-  toLevel: number,
-  expropriatedSet: ReadonlySet<number>,
+  { tiles }: Extract<PlannedSubRun, { kind: 'build' }>,
 ): void {
-  const { state, preview, vacateSec, config } = ctx;
-  const tileIndices = sub.tiles.map((t) => t.tileIndex);
-  const clearedForestTiles = collectSubRunClearedForestTiles(sub.tiles, ctx.attributedForestTiles);
-  const rawSec =
-    computeRoadBaseDurationSec(preview.grade, preview.elevated, tileIndices.length, config) +
+  const { preview, config } = ctx;
+  const { grade, elevated } = preview;
+  const tileIndices = tiles.map((t) => t.tileIndex);
+  const track = chargePlannedTiles(preview, tiles);
+  const clearedForestTiles = collectSubRunClearedForestTiles(tiles, ctx.attributedForestTiles);
+  const workSec =
+    computeRunBaseSec(ctx, tileIndices) +
     clearedForestTiles.length * config.time.constructionSec.clearForestPerTile;
-  const roadId = createPlannedRoadSegment(ctx, {
-    grade: preview.grade,
-    elevated: preview.elevated,
+  const objectId = createPlannedRoadSegment(ctx, {
+    grade,
+    elevated,
     tiles: tileIndices,
     status: 'constructing',
   });
-  recordBuildConstruction(ctx, {
-    objectId: roadId,
-    toLevel,
-    buildCost: sub.tiles.reduce((sum, tile) => sum + tile.tileCost, 0),
-    clearedForestTiles,
-    durationSec: hasExpropriatedBuildingOnTiles(state, tileIndices, expropriatedSet)
-      ? Math.max(rawSec, vacateSec)
-      : rawSec,
-  });
+  const durationSec = withVacateTime(ctx, tileIndices, workSec);
+  recordTrackConstruction(
+    ctx,
+    { objectId, toLevel: track.level, clearedForestTiles, durationSec },
+    track,
+  );
 }
 
-function commitSplitRoadSubPlans(ctx: RoadCommitContext, toLevel: number): void {
+function commitSplitRoadSubPlans(ctx: RoadCommitContext): void {
   const { state, preview } = ctx;
   const overlappedTiles = splitAndTrimGradeChangedSegments(ctx);
   const { runs, cornerTiles } = partitionPlannedRoadSubRuns(state, preview, overlappedTiles);
@@ -471,13 +515,10 @@ function commitSplitRoadSubPlans(ctx: RoadCommitContext, toLevel: number): void 
       status: 'active',
     });
   }
-  const expropriatedSet = new Set<number>(preview.expropriatedBuildingIds);
+  const regradeCosts = mapRegradeCosts(preview);
   for (const sub of runs) {
-    if (sub.kind === 'upgrade') {
-      commitUpgradeSubRun(ctx, sub, toLevel, expropriatedSet);
-    } else {
-      commitBuildSubRun(ctx, sub, toLevel, expropriatedSet);
-    }
+    if (sub.kind === 'upgrade') commitUpgradeSubRun(ctx, sub, regradeCosts);
+    else commitBuildSubRun(ctx, sub);
   }
 }
 

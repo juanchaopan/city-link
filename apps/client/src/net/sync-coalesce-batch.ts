@@ -21,6 +21,13 @@ import {
 
 const MAP_GRID_SIZE = 256;
 
+/** 取消工程时，因为别的线还在用而没有退的一格钱；清林费算在 `forest` 层。 */
+export interface KeptCharge {
+  readonly tile: number;
+  readonly amount: number;
+  readonly layer: 'normal_road' | 'ground_highway' | 'elevated_highway' | 'rail' | 'forest';
+}
+
 /** 批次和草稿共有的内容（避免与 `sync-queue.ts` 形成循环依赖）。 */
 interface CoalesceablePayload {
   readonly moneyDelta: number;
@@ -38,12 +45,16 @@ interface CoalesceablePayload {
 export interface CoalesceableQueuedBatch extends CoalesceablePayload {
   readonly batchId: string;
   readonly partCount: number;
+  /** 从已经抵消的工程接过来的钱，已经算在这一批的支出里。 */
+  readonly carriedCharges?: readonly KeptCharge[];
 }
 
 /** 供离线队列取消合并逻辑消费的最小入队草稿结构。 */
 export interface CoalesceableBatchDraft extends CoalesceablePayload {
   /** 本次取消/撤销实际回滚的精确森林格数（由模拟层按真实地形造价计算）。 */
   readonly rolledBackForestTiles?: number;
+  /** 本次取消没有退的钱留在哪些格子上。 */
+  readonly keptCharges?: readonly KeptCharge[];
 }
 
 /** 哪些批次已经发出或正在发，不能再动。 */
@@ -191,7 +202,11 @@ export function isCoalesceableCancelDraft(draft: CoalesceableBatchDraft): boolea
   return draft.changes.clearedForestTiles === 0 && draft.changes.constructionsUpsert.length === 0;
 }
 
-function isSingleUnsentBatch(batch: CoalesceableQueuedBatch, progress: SendProgress): boolean {
+/** 批次没有拆开，也还没有发出过，内容可以改。 */
+export function isSingleUnsentBatch(
+  batch: CoalesceableQueuedBatch,
+  progress: SendProgress,
+): boolean {
   return (
     batch.partCount === 1 &&
     batch.batchId !== progress.inFlightBatchId &&

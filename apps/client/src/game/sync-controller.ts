@@ -15,6 +15,7 @@ import {
   CONFIG_VERSION,
   createInitialCitySave,
   estimateChangesBuildCostFloor,
+  type KeptTileCharge,
 } from '@city-link/sim';
 import { type GameClient, GameClientError } from '../net/game-client';
 import {
@@ -77,6 +78,8 @@ export interface LocalSyncInput {
   readonly flushImmediately?: boolean;
   /** 本次取消/撤销实际回滚的精确森林格数（仅本地未发队列合并使用，不发往服务端）。 */
   readonly rolledBackForestTiles?: number;
+  /** 本次取消没有退的钱留在哪些格子上（仅本地未发队列合并使用，不发往服务端）。 */
+  readonly keptCharges?: readonly KeptTileCharge[];
 }
 
 export interface BaselineRebuildParams {
@@ -334,6 +337,17 @@ function resolveBudgetForDraft(
   return input.budgetByService ?? rt.pendingBudgetByService ?? rt.options.getBudgetByService?.();
 }
 
+/** 只在本地合并未发队列时用的字段。 */
+function pickRollbackDetails({
+  rolledBackForestTiles,
+  keptCharges,
+}: LocalSyncInput): Pick<SyncBatchDraft, 'rolledBackForestTiles' | 'keptCharges'> {
+  return {
+    ...(rolledBackForestTiles === undefined ? {} : { rolledBackForestTiles }),
+    ...(keptCharges ? { keptCharges } : {}),
+  };
+}
+
 function buildDraftFromInput(rt: SyncControllerRuntime, input: LocalSyncInput): SyncBatchDraft {
   const saveHeader = rt.saveManager.getPendingSaveHeader();
   const budgetByService = resolveBudgetForDraft(rt, input);
@@ -342,9 +356,7 @@ function buildDraftFromInput(rt: SyncControllerRuntime, input: LocalSyncInput): 
     ...(budgetByService ? { budgetByService: { ...budgetByService } } : {}),
     ...(saveHeader ? { saveHeader } : {}),
     ...(input.immediateOps ? { immediateOps: input.immediateOps } : {}),
-    ...(input.rolledBackForestTiles !== undefined
-      ? { rolledBackForestTiles: input.rolledBackForestTiles }
-      : {}),
+    ...pickRollbackDetails(input),
   };
   return {
     ...optionalFields,
