@@ -19,9 +19,11 @@ import {
 import type { AppliedZoneChanges, BudgetByService } from './sync-costs';
 import { addClearedForestRunsToSet } from './sync-road-verify';
 import type { RemovedRoadTileCreditMap } from './sync-road-verify';
+import { StandingTiles } from './sync-standing-tiles';
 import type { KeptStationWork } from './sync-transit-construction';
 import { indexById, MAP_TILE_COUNT } from './sync-verify-types';
 import type { ClipCollector } from './sync-verify-types';
+import { WorkLedgerBook } from './sync-work-ledger';
 import type { SimTerrainView } from './terrain-view';
 import type {
   VerifiedCityState,
@@ -56,6 +58,8 @@ export interface InitialEntityMaps {
   railsMap: Map<number, SyncRailSegment>;
   linesMap: Map<number, SyncTransitLine>;
   constructionsMap: Map<number, SyncConstruction>;
+  /** 在建的路和铁轨逐格付过的钱。 */
+  ledgers: WorkLedgerBook;
   zoneUndoWindowsMap: Map<number, VerifiedZoneUndoWindow>;
   upgradeRollbacksMap: Map<number, VerifiedFacilityUpgradeRollback>;
   consumedUndoTiles: Set<number>;
@@ -147,12 +151,14 @@ export function computeZoneDiffRuns(
 function buildBaseEntityMaps(baseState: VerifiedCityState) {
   const clearedForestSet = new Set<number>();
   addClearedForestRunsToSet(baseState.clearedForestRuns, clearedForestSet);
+  const constructionsMap = indexById(baseState.constructions);
   return {
     objectsMap: indexById(baseState.objects),
     roadsMap: indexById(baseState.roads),
     railsMap: indexById(baseState.rails),
     linesMap: indexById(baseState.transitLines ?? []),
-    constructionsMap: indexById(baseState.constructions),
+    constructionsMap,
+    ledgers: new WorkLedgerBook(baseState.workLedgers ?? [], constructionsMap),
     zoneUndoWindowsMap: indexZoneUndoWindows(baseState.zoneUndoWindows),
     upgradeRollbacksMap: indexFacilityUpgradeRollbacks(baseState.facilityUpgradeRollbacks),
     clearedForestSet,
@@ -184,6 +190,8 @@ export function initEntityMapsAndCancel(
     {
       ...base,
       ...cancelResults,
+      standing: new StandingTiles(base),
+      deletedObjectIds: new Set(),
       removedObjectIds: new Set(objectsRemove),
       cityLevel: params.levelIdx + 1,
       serverNow: params.serverNow,

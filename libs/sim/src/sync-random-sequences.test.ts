@@ -1,0 +1,357 @@
+/**
+ * 用固定种子随机组合各种上报，客户端每次都声称赚了很多钱。不管怎么组合，服务端认下的净额不能大于 0，
+ * 留在城里的东西也不能比付过的钱更值钱。
+ */
+
+import type {
+  SyncChanges,
+  SyncConstruction,
+  SyncRailSegment,
+  SyncRoadSegment,
+} from '@city-link/protocol';
+import { describe, expect, it } from 'vitest';
+import { BALANCE_CONFIG_V1 } from './config/balance-v1';
+import { computeRoadTileUnitCost } from './road-geometry';
+import {
+  cancelIds,
+  createTamperedCity,
+  makeFreeBus,
+  makeMetro,
+  makeRail,
+  makeRoad,
+  makeStation,
+  makeWork,
+  rebuildFromSave,
+  report,
+  wait,
+} from './sync-tamper-test-kit';
+import type { TamperedCity } from './sync-tamper-test-kit';
+import { TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
+import type { Point } from './transit-test-kit';
+import type { VerifiedCityState } from './verified-codec';
+
+/** 每一串很短：花掉不退的钱越攒越多，多退的一笔就看不出来了。 */
+const STEPS = 8;
+const SEEDS_PER_THEME = 20;
+const { railTrack, metroLine, metroStation } = BALANCE_CONFIG_V1.money.transportInfra;
+
+/** 路和铁轨挤在两行里，才会反复重叠；森林只盖住一部分。 */
+const LEFT = 10;
+const ROWS = [20, 21] as const;
+const STATION_SPOTS: readonly Point[] = [
+  [20, 40],
+  [26, 40],
+  [32, 40],
+];
+const WAIT_SECONDS = [0, 0, 0, 0, 1, 3, 9, 30, 400] as const;
+const ROAD_SPECS = [
+  { grade: 'two_lane', elevated: false },
+  { grade: 'four_lane', elevated: false },
+  { grade: 'highway', elevated: false },
+  { grade: 'highway', elevated: true },
+] as const;
+
+/** xorshift32 整数发生器。 */
+class SeededRandom {
+  private state: number;
+
+  constructor(seed: number) {
+    this.state = Math.imul(seed + 1, 0x9e3779b1) | 1;
+  }
+
+  /** 0 到 `bound - 1` 的整数。 */
+  below(bound: number): number {
+    this.state ^= this.state << 13;
+    this.state ^= this.state >>> 17;
+    this.state ^= this.state << 5;
+    return (this.state >>> 0) % bound;
+  }
+
+  pick<T>(items: readonly T[]): T {
+    const item = items[this.below(items.length)];
+    if (item === undefined) throw new Error('没有可选的');
+    return item;
+  }
+}
+
+interface Run {
+  readonly target: TamperedCity;
+  readonly random: SeededRandom;
+  readonly adSpeedups: Record<number, number>;
+  nextId: number;
+  lastChanges: Partial<SyncChanges>;
+}
+
+function createRun(seed: number): Run {
+  const target = createTamperedCity();
+  const { surface } = target.city.terrain;
+  for (let x = LEFT; x < LEFT + 4; x++) surface[tileIndexOf(x, ROWS[0])] = TERRAIN_SURFACE.FOREST;
+  const random = new SeededRandom(seed);
+  return { target, random, adSpeedups: {}, nextId: 1_000, lastChanges: {} };
+}
+
+function randomSpan({ random }: Run): readonly [Point, Point] {
+  const y = random.pick(ROWS);
+  const from = LEFT + random.below(6);
+  return [
+    [from, y],
+    [from + random.below(8), y],
+  ];
+}
+
+/** 多半是没用过的编号；偶尔撞上已有的，不管是哪一种对象。 */
+function pickId({ target, random }: Run): number {
+  const { roads, rails, objects } = target.server.verified;
+  const all = [...roads, ...rails, ...objects];
+  if (all.length > 0 && random.below(6) === 0) return random.pick(all).id;
+  return 100 + random.below(50);
+}
+
+/** 走向原样留着，或者只剩开头几格。 */
+function maybeShrink<T extends SyncRailSegment>({ random }: Run, line: T): T {
+  if (random.below(2) === 0) return line;
+  const tiles = line.tiles.slice(0, 1 + random.below(line.tiles.length));
+  return { ...line, tiles, length: tiles.length };
+}
+
+function workFor(run: Run, objectId: number, extra: Partial<SyncConstruction> = {}) {
+  run.nextId += 1;
+  const paid = run.random.below(5) === 0 ? { paid: run.random.below(200_000) } : {};
+  return makeWork(run.target, run.nextId, objectId, { ...paid, ...extra });
+}
+
+type Operation = (run: Run) => Partial<SyncChanges>;
+
+const layRail: Operation = (run) => {
+  const rail = makeRail(pickId(run), ...randomSpan(run));
+  return { railsUpsert: [rail], constructionsUpsert: [workFor(run, rail.id)] };
+};
+
+const layRoad: Operation = (run) => {
+  const { grade, elevated } = run.random.pick(ROAD_SPECS);
+  const road = { ...makeRoad(pickId(run), grade, ...randomSpan(run)), elevated };
+  return { roadsUpsert: [road], constructionsUpsert: [workFor(run, road.id)] };
+};
+
+/** 同样的格子另报一个编号，原来的编号留着或者缩短。 */
+const renumberRail: Operation = (run) => {
+  const { rails } = run.target.server.verified;
+  if (rails.length === 0) return {};
+  const rail = run.random.pick(rails);
+  return { railsUpsert: [{ ...rail, id: pickId(run) }, maybeShrink(run, rail)] };
+};
+
+const renumberRoad: Operation = (run) => {
+  const { roads } = run.target.server.verified;
+  if (roads.length === 0) return {};
+  const road = run.random.pick(roads);
+  return { roadsUpsert: [{ ...road, id: pickId(run) }, maybeShrink(run, road)] };
+};
+
+const respecRoad: Operation = (run) => {
+  const { roads } = run.target.server.verified;
+  if (roads.length === 0) return {};
+  const road: SyncRoadSegment = { ...run.random.pick(roads), ...run.random.pick(ROAD_SPECS) };
+  return { roadsUpsert: [maybeShrink(run, road)] };
+};
+
+const upgradeRoad: Operation = (run) => {
+  const { roads } = run.target.server.verified;
+  if (roads.length === 0) return {};
+  const toLevel = 1 + run.random.below(4);
+  const work = workFor(run, run.random.pick(roads).id, { kind: 'upgrade', fromLevel: 1, toLevel });
+  run.adSpeedups[work.id] = 1_800;
+  return { constructionsUpsert: [work] };
+};
+
+const finishUpgrade: Operation = ({ target, random }) => {
+  const { constructions, roads } = target.server.verified;
+  const upgrades = constructions.filter(({ kind }) => kind === 'upgrade');
+  if (upgrades.length === 0) return {};
+  const { objectId, toLevel } = random.pick(upgrades);
+  const road = roads.find(({ id }) => id === objectId);
+  return road ? { roadsUpsert: [{ ...road, ...ROAD_SPECS[toLevel - 1] }] } : {};
+};
+
+const extraWork: Operation = (run) => {
+  const { roads, rails, objects } = run.target.server.verified;
+  const all = [...roads, ...rails, ...objects];
+  return all.length > 0 ? { constructionsUpsert: [workFor(run, run.random.pick(all).id)] } : {};
+};
+
+/** 站、线路和工程的编号排在一起，服务端才会认成一个工程出的钱。 */
+const openMetro: Operation = (run) => {
+  const { target, random } = run;
+  const base = 500 + 10 * random.below(2);
+  const stations = STATION_SPOTS.map((spot, i) => makeStation(target, base + i, spot));
+  const ends: readonly Point[] = [
+    [20, 40],
+    [32, 40],
+  ];
+  const line = makeMetro(target, base + 5, ends, STATION_SPOTS);
+  const works = [makeWork(target, base + 3, line.id)];
+  if (random.below(2) === 0) works.unshift(workFor(run, base + random.below(3), { paid: 0 }));
+  run.adSpeedups[base + 3] = 7_200;
+  return { objectsUpsert: stations, transitLinesUpsert: [line], constructionsUpsert: works };
+};
+
+const editMetro: Operation = (run) => {
+  const { target, random } = run;
+  const lines = (target.server.verified.transitLines ?? []).filter(({ mode }) => mode === 'metro');
+  if (lines.length === 0) return {};
+  const { id } = random.pick(lines);
+  const points: readonly Point[] = [
+    [20, 40],
+    [32, 40],
+    [32, 40 + random.below(30)],
+  ];
+  const status = random.pick(['upgrading', 'active'] as const);
+  const line = { ...makeMetro(target, id, points, STATION_SPOTS), status };
+  const work = workFor(run, id, { kind: 'upgrade', fromLevel: 1 });
+  return {
+    transitLinesUpsert: [line],
+    constructionsUpsert: random.below(3) === 0 ? [] : [work],
+  };
+};
+
+/** 建一座站，再开一条编号挨着它的免费公交线。 */
+const buildStation: Operation = (run) => {
+  const { target, random } = run;
+  const id = 500 + random.below(6);
+  const bus = makeFreeBus(target, id + random.below(4), 1 + random.below(9));
+  return {
+    objectsUpsert: [makeStation(target, id, random.pick(STATION_SPOTS))],
+    transitLinesUpsert: [bus],
+    constructionsUpsert: [workFor(run, id), makeWork(target, id + 1, bus.id)],
+  };
+};
+
+const cancelSome: Operation = ({ target, random }) => {
+  const ids = target.server.verified.constructions.map(({ id }) => id);
+  const picked = ids.filter(() => random.below(2) === 0);
+  return cancelIds(...(random.below(2) === 0 ? picked.reverse() : picked));
+};
+
+const removeSome: Operation = ({ target, random }) => {
+  const { roads, rails, objects, transitLines = [] } = target.server.verified;
+  const pickIds = (items: readonly { readonly id: number }[]): number[] =>
+    items.filter(() => random.below(4) === 0).map(({ id }) => id);
+  return {
+    roadsRemove: pickIds(roads),
+    railsRemove: pickIds(rails),
+    objectsRemove: pickIds(objects),
+    transitLinesRemove: pickIds(transitLines),
+  };
+};
+
+const TRACK_OPERATIONS = [
+  ...[layRail, layRoad, renumberRail, renumberRoad, respecRoad, upgradeRoad, finishUpgrade],
+  ...[extraWork, cancelSome, cancelSome, cancelSome],
+];
+const TRANSIT_OPERATIONS = [
+  ...[openMetro, editMetro, editMetro, buildStation, buildStation, extraWork],
+  ...[cancelSome, cancelSome, cancelSome],
+];
+
+interface Theme {
+  readonly name: string;
+  /** 从这个种子起连着取。 */
+  readonly firstSeed: number;
+  readonly operations: readonly Operation[];
+}
+
+/** 只混一类操作时，更容易凑出前后有关联的几步。 */
+const THEMES: readonly Theme[] = [
+  { name: '道路和铁轨', firstSeed: 79, operations: TRACK_OPERATIONS },
+  { name: '线路和车站', firstSeed: 100_233, operations: TRANSIT_OPERATIONS },
+  {
+    name: '全部对象',
+    firstSeed: 200_090,
+    operations: [...TRACK_OPERATIONS, ...TRANSIT_OPERATIONS, removeSome, removeSome],
+  },
+];
+
+const LIST_FIELDS = [
+  ...(['roadsUpsert', 'railsUpsert', 'objectsUpsert', 'transitLinesUpsert'] as const),
+  ...(['roadsRemove', 'railsRemove', 'objectsRemove', 'transitLinesRemove'] as const),
+  'constructionsUpsert',
+] as const;
+
+function mergeChanges(parts: readonly Partial<SyncChanges>[]): Partial<SyncChanges> {
+  const lists = LIST_FIELDS.map((field) => [
+    field,
+    parts.flatMap((part): readonly unknown[] => part[field] ?? []),
+  ]);
+  const cancelledIds = parts.flatMap((part) => part.constructionsCancel?.cancelledIds ?? []);
+  return { ...(Object.fromEntries(lists) as Partial<SyncChanges>), ...cancelIds(...cancelledIds) };
+}
+
+/** 做一步：多半是一两种操作合成一批，也会重发上一批、拆成几份发送，或者用存档重建。 */
+function runStep(run: Run, operations: readonly Operation[]): void {
+  const { target, random, adSpeedups } = run;
+  wait(target, random.pick(WAIT_SECONDS));
+  const roll = random.below(20);
+  if (roll === 0) {
+    rebuildFromSave(target);
+    return;
+  }
+  if (roll <= 2) {
+    report(target, run.lastChanges, { adSpeedups });
+    return;
+  }
+  const parts = Array.from({ length: 1 + random.below(2) }, () => random.pick(operations)(run));
+  run.lastChanges = mergeChanges(parts);
+  if (roll <= 5) {
+    parts.forEach((part, i) => {
+      report(target, part, { adSpeedups, partsLeft: parts.length - 1 - i });
+    });
+    return;
+  }
+  report(target, run.lastChanges, { adSpeedups });
+}
+
+/** 留在城里的东西最少值多少钱；一格上几层路只按最贵的一层算，地形加价和清林费不算。 */
+function computeStandingValue(state: VerifiedCityState): number {
+  const roadCosts = new Map<number, number>();
+  for (const { grade, elevated, tiles } of state.roads) {
+    const cost = computeRoadTileUnitCost(grade, elevated, 'flat', BALANCE_CONFIG_V1);
+    for (const tile of tiles) roadCosts.set(tile, Math.max(roadCosts.get(tile) ?? 0, cost));
+  }
+  const railTiles = new Set(state.rails.flatMap(({ tiles }) => tiles));
+  const metroLines = (state.transitLines ?? []).filter(({ mode }) => mode === 'metro');
+  const metroTiles = metroLines.reduce((sum, { path }) => sum + new Set(path).size, 0);
+  return (
+    [...roadCosts.values()].reduce((sum, cost) => sum + cost, 0) +
+    railTiles.size * railTrack.buildCost +
+    metroTiles * metroLine.buildCost +
+    state.objects.length * metroStation.buildCost
+  );
+}
+
+/** 跑完一个种子，每一步都检查；返回净额变多的步数。 */
+function checkSeed(seed: number, operations: readonly Operation[]): number {
+  const run = createRun(seed);
+  let refundCount = 0;
+  for (let step = 0; step < STEPS; step++) {
+    const before = run.target.net;
+    runStep(run, operations);
+    const { net, server } = run.target;
+    if (net > before) refundCount += 1;
+    const label = `种子 ${String(seed)} 第 ${String(step)} 步`;
+    expect(net, label).toBeLessThanOrEqual(0);
+    expect(computeStandingValue(server.verified), label).toBeLessThanOrEqual(-net);
+  }
+  return refundCount;
+}
+
+describe('随机组合上报', () => {
+  it.each(THEMES)(
+    '净额不大于 0，留下来的东西都付过钱（$name）',
+    ({ firstSeed, operations }) => {
+      let refundCount = 0;
+      for (let i = 0; i < SEEDS_PER_THEME; i++) refundCount += checkSeed(firstSeed + i, operations);
+      expect(refundCount).toBeGreaterThan(0);
+    },
+    30_000,
+  );
+});

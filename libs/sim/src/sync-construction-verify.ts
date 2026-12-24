@@ -10,7 +10,7 @@ import type {
 } from '@city-link/protocol';
 import type { BalanceConfig } from './config/types';
 import type { FacilityFootprintRect } from './facility-catalog';
-import { ceilDiv, clampInt, floorDiv, mulDivCeil } from './fixed-math';
+import { ceilDiv, clampInt, mulDivCeil } from './fixed-math';
 import {
   computeRoadBaseDurationSec,
   decodeRoadLevelCode,
@@ -33,10 +33,10 @@ import { isGroundHighway } from './sync-overpass';
 import type { OverpassLedger } from './sync-overpass';
 import { toRoadShape } from './sync-rail-verify';
 import { computeRoadUpgradeCosts } from './sync-road-verify';
-import type { MutableRoadOccupancy } from './sync-road-verify';
+import type { MutableRoadOccupancy, RoadUpgradeCosts } from './sync-road-verify';
 import {
   countLineTiles,
-  getPaidTrackCost,
+  countPaidTrackTiles,
   listStationsFundedBy,
   resolveLineWorkDuration,
 } from './sync-transit-construction';
@@ -49,6 +49,7 @@ import {
   resolveVerifiedStartedAt,
 } from './sync-verify-types';
 import type { ClipCollector } from './sync-verify-types';
+import type { WorkLedgerBook } from './sync-work-ledger';
 import type { SimTerrainView } from './terrain-view';
 import type {
   VerifiedFacilityUpgradeRollback,
@@ -70,6 +71,7 @@ export interface BatchZoneUndoDiff {
 /** 核对一批工程所需的城市状态和还没分出去的造价。 */
 export interface ConstructionsUpsertContext {
   constructionsMap: Map<number, SyncConstruction>;
+  ledgers: WorkLedgerBook;
   zoneUndoWindowsMap: Map<number, VerifiedZoneUndoWindow>;
   upgradeRollbacksMap: Map<number, VerifiedFacilityUpgradeRollback>;
   batchZoneUndoDiff: BatchZoneUndoDiff;
@@ -143,7 +145,7 @@ function computeUpgradeWorkCosts(
   road: SyncRoadSegment,
   target: RoadSpec,
   ctx: ConstructionsUpsertContext,
-): { readonly fullCost: number; readonly deltaCost: number } {
+): RoadUpgradeCosts {
   return computeRoadUpgradeCosts({
     road,
     targetGrade: target.grade,
@@ -407,10 +409,7 @@ function clampLineWorkFinishAt(
   const newTileCount =
     prev.kind === 'build'
       ? countLineTiles(line)
-      : floorDiv(
-          getPaidTrackCost(prev, ctx.objectsMap, ctx.config),
-          ctx.config.money.transportInfra.metroLine.buildCost,
-        );
+      : countPaidTrackTiles(prev, ctx.objectsMap, ctx.config);
   const { minSec } = resolveLineWorkDuration(prev, line, newTileCount, ctx);
   const minFinishAt = computeMinFinishAt(
     prev.startedAt,
@@ -514,6 +513,19 @@ function allocateLineConstructionPaid(
   return paid;
 }
 
+function allocateObjectConstructionPaid(
+  raw: SyncConstruction,
+  ctx: ConstructionsUpsertContext,
+): number {
+  if (hasRoadOrRail(raw.objectId, ctx) && !ctx.ledgers.claim(raw)) return 0;
+  if (raw.kind !== 'upgrade') return allocateBuildConstructionPaid(raw, ctx);
+  let paid = consumeFromCostMap(ctx.remainingUpgradeCostByObjectId, raw.objectId, raw.paid);
+  if (paid < raw.paid && ctx.objectsMap.has(raw.objectId)) {
+    paid += consumeBuildForestCostForObject(raw.objectId, raw.paid - paid, ctx);
+  }
+  return paid;
+}
+
 function allocateConstructionPaid(
   raw: SyncConstruction,
   ctx: ConstructionsUpsertContext,
@@ -527,16 +539,11 @@ function allocateConstructionPaid(
     ctx.remainingIndependentClearForestCost.value -= paid;
   } else if (ctx.linesMap.has(raw.objectId)) {
     paid = allocateLineConstructionPaid(raw, ctx);
-  } else if (raw.kind === 'upgrade') {
-    paid = consumeFromCostMap(ctx.remainingUpgradeCostByObjectId, raw.objectId, raw.paid);
-    if (paid < raw.paid && ctx.objectsMap.has(raw.objectId)) {
-      paid += consumeBuildForestCostForObject(raw.objectId, raw.paid - paid, ctx);
-    }
   } else if (isZoneUndoWindowConstruction(raw, ctx)) {
     paid = Math.min(raw.paid, ctx.remainingZoneBuildCost.value);
     ctx.remainingZoneBuildCost.value -= paid;
   } else {
-    paid = allocateBuildConstructionPaid(raw, ctx);
+    paid = allocateObjectConstructionPaid(raw, ctx);
   }
   if (paid !== raw.paid) {
     clips.add('CONSTRUCTION_PAID_CLAMPED');
@@ -587,9 +594,10 @@ function prepareRoadUpgradeConstruction(
     return { accepted: false };
   }
   deleteSettledRoadUpgradesForRoad(ctx.constructionsMap, road);
-  const { deltaCost } = computeUpgradeWorkCosts(raw.id, road, target, ctx);
+  const { deltaCost, extraCost, charges } = computeUpgradeWorkCosts(raw.id, road, target, ctx);
   ctx.roadUpgradeCostFloor.value += deltaCost;
   addCostById(ctx.remainingUpgradeCostByObjectId, road.id, deltaCost);
+  ctx.ledgers.recordUpgrade(road.id, { level: raw.toLevel, extraCost, charges });
   return { accepted: true, fromLevel: authoritativeFromLevel };
 }
 
@@ -668,7 +676,7 @@ function recordFacilityUpgradeRollback(
   });
 }
 
-/** 取消线路后继续建的站另立工程：造价早就付过，时刻接着原来的算。 */
+/** 取消线路后继续建的站另立工程：钱是从原工程扣下来的，时刻接着原来的算。 */
 function insertKeptStationWork(raw: SyncConstruction, ctx: ConstructionsUpsertContext): boolean {
   const work = ctx.keptStationWork.get(raw.objectId);
   if (!work || raw.kind !== 'build' || !ctx.objectsMap.has(raw.objectId)) return false;

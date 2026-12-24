@@ -82,15 +82,23 @@ export function addCostById(map: Map<number, number>, id: number, amount: number
   }
 }
 
+/** 对象没有了，指向它们的工程一起了结；全部工程只扫一遍，一批移除很多对象时也不会变慢。 */
+export function deleteConstructionsForObjects(
+  constructionsMap: Map<number, SyncConstruction>,
+  objectIds: Iterable<number>,
+): void {
+  const deletedIds = new Set(objectIds);
+  if (deletedIds.size === 0) return;
+  for (const { id, objectId } of constructionsMap.values()) {
+    if (deletedIds.has(objectId)) constructionsMap.delete(id);
+  }
+}
+
 export function deleteConstructionsForObject(
   constructionsMap: Map<number, SyncConstruction>,
   objectId: number,
 ): void {
-  for (const [id, item] of constructionsMap.entries()) {
-    if (item.objectId === objectId) {
-      constructionsMap.delete(id);
-    }
-  }
+  deleteConstructionsForObjects(constructionsMap, [objectId]);
 }
 
 /** 开工时刻沿用已核的；没有已核的就把上报值夹进本次同步的时间窗。 */

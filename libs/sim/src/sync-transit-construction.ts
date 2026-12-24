@@ -14,8 +14,8 @@ import type { BalanceConfig } from './config/types';
 import { ceilDiv, floorDiv } from './fixed-math';
 import { computeRoadBaseDurationSec } from './road-geometry';
 import { collectFacilityClearedForestTiles, rollbackClearedForest } from './sync-forest-rollback';
-import type { ForestOccupants } from './sync-forest-rollback';
-import type { SimTerrainView } from './terrain-view';
+import type { ForestRollbackContext } from './sync-forest-rollback';
+import type { StandingTiles } from './sync-standing-tiles';
 import { isMetroStationFacility } from './transit-lines';
 
 type ObjectLookup = ReadonlyMap<number, SyncFacilityObject>;
@@ -38,33 +38,33 @@ export function countLineTiles(line: Pick<SyncTransitLine, 'path'>): number {
   return new Set(line.path).size;
 }
 
-/** 工程里挖线路付掉的钱：去掉建站的钱和零头里的清林费。 */
-export function getPaidTrackCost(
+/** 工程付过钱的新挖格数：去掉建站的钱和零头里的清林费。 */
+export function countPaidTrackTiles(
   c: SyncConstruction,
   objectsMap: ObjectLookup,
   config: BalanceConfig,
 ): number {
   const { metroLine, metroStation } = config.money.transportInfra;
   const stationCost = listStationsFundedBy(c.id, objectsMap).length * metroStation.buildCost;
-  const rest = Math.max(0, c.paid - stationCost);
-  return floorDiv(rest, metroLine.buildCost) * metroLine.buildCost;
+  return floorDiv(Math.max(0, c.paid - stationCost), metroLine.buildCost);
 }
 
-/** 工程取消后，因为别的线在用而继续建的站；它另立工程时沿用原来的造价和时刻。 */
+/** 工程取消后，因为别的线在用而继续建的站；它另立工程时沿用原来的时刻，带走原工程没退的钱。 */
 export type KeptStationWork = Pick<
   SyncConstruction,
   'paid' | 'startedAt' | 'finishAt' | 'undoUntil'
 >;
 
 /** 取消线路工程要读写的已核数据。 */
-export interface LineCancelContext extends ForestOccupants {
+export interface LineCancelContext extends ForestRollbackContext {
+  readonly standing: StandingTiles;
   readonly linesMap: Map<number, SyncTransitLine>;
-  readonly objectsMap: Map<number, SyncFacilityObject>;
+  readonly objectsMap: ObjectLookup;
   readonly constructionsMap: ReadonlyMap<number, SyncConstruction>;
   readonly removedObjectIds: ReadonlySet<number>;
   readonly keptStationWork: Map<number, KeptStationWork>;
-  readonly clearedForestSet: Set<number>;
-  readonly terrain: SimTerrainView | undefined;
+  /** 随取消消失的对象。 */
+  readonly deletedObjectIds: Set<number>;
   readonly config: BalanceConfig;
 }
 
@@ -76,8 +76,31 @@ function hasOtherLineUpgrade(c: SyncConstruction, ctx: LineCancelContext): boole
 
 /** 新线移除；改线回到原来的走向，还有别的改线工程没了结时仍算改线中。 */
 function restoreLine(c: SyncConstruction, line: SyncTransitLine, ctx: LineCancelContext): void {
-  if (c.kind === 'build') ctx.linesMap.delete(line.id);
-  else if (!hasOtherLineUpgrade(c, ctx)) ctx.linesMap.set(line.id, { ...line, status: 'active' });
+  if (c.kind === 'build') {
+    ctx.linesMap.delete(line.id);
+    ctx.deletedObjectIds.add(line.id);
+  } else if (!hasOtherLineUpgrade(c, ctx)) {
+    ctx.linesMap.set(line.id, { ...line, status: 'active' });
+  }
+}
+
+/** 从工程的已付金额里逐座扣下留着的站的造价，返回一共扣了多少；还在建的站带着扣下的钱另立工程。 */
+function withholdKeptStations(
+  c: SyncConstruction,
+  kept: readonly SyncFacilityObject[],
+  ctx: LineCancelContext,
+): number {
+  const { buildCost } = ctx.config.money.transportInfra.metroStation;
+  const { startedAt, finishAt, undoUntil } = c;
+  let withheld = 0;
+  for (const { id, status } of kept) {
+    const paid = Math.min(buildCost, c.paid - withheld);
+    withheld += paid;
+    if (status === 'constructing') {
+      ctx.keptStationWork.set(id, { paid, startedAt, finishAt, undoUntil });
+    }
+  }
+  return withheld;
 }
 
 /**
@@ -94,26 +117,19 @@ export function cancelLineConstruction(
   if (c.kind === 'upgrade' && line.status !== 'upgrading') return 0;
   const { metroLine, metroStation } = ctx.config.money.transportInfra;
   const stations = listStationsFundedBy(c.id, ctx.objectsMap);
-  const buildOnlyCost =
-    stations.length * metroStation.buildCost +
-    (c.kind === 'build' && line.mode === 'metro'
-      ? countLineTiles(line) * metroLine.buildCost
-      : getPaidTrackCost(c, ctx.objectsMap, ctx.config));
+  const trackTiles =
+    c.kind === 'build' && line.mode === 'metro'
+      ? countLineTiles(line)
+      : countPaidTrackTiles(c, ctx.objectsMap, ctx.config);
+  const buildOnlyCost = stations.length * metroStation.buildCost + trackTiles * metroLine.buildCost;
   const removed = stations.filter(({ id }) => ctx.removedObjectIds.has(id));
   const kept = stations.filter(({ id }) => !ctx.removedObjectIds.has(id));
-  const keptCost = Math.min(c.paid, kept.length * metroStation.buildCost);
+  const keptCost = withholdKeptStations(c, kept, ctx);
   const refund = refundOf(c.paid - keptCost);
 
-  for (const { id } of removed) ctx.objectsMap.delete(id);
-  for (const { id, status } of kept) {
-    if (status !== 'constructing') continue;
-    const { startedAt, finishAt, undoUntil } = c;
-    ctx.keptStationWork.set(id, {
-      paid: metroStation.buildCost,
-      startedAt,
-      finishAt,
-      undoUntil,
-    });
+  for (const station of removed) {
+    ctx.standing.removeObject(station);
+    ctx.deletedObjectIds.add(station.id);
   }
   restoreLine(c, line, ctx);
 
@@ -121,41 +137,52 @@ export function cancelLineConstruction(
   const refundedForest = refund + keptCost - buildOnlyCost;
   if (perTile > 0 && refundedForest > 0) {
     rollbackClearedForest(
-      removed.flatMap((station) =>
-        collectFacilityClearedForestTiles(station, ctx.clearedForestSet, ctx.terrain),
-      ),
-      ctx,
+      removed.flatMap((station) => collectFacilityClearedForestTiles(station, ctx)),
       ceilDiv(refundedForest, perTile),
-      ctx.clearedForestSet,
+      ctx,
     );
   }
   return refund;
 }
 
+/** 移除地铁站时要改的线路工程。 */
+export interface StationRemovalContext {
+  readonly constructionsMap: Map<number, SyncConstruction>;
+  readonly linesMap: ReadonlyMap<number, SyncTransitLine>;
+  /** 移除之前的设施。 */
+  readonly objectsMap: ObjectLookup;
+  readonly config: BalanceConfig;
+}
+
 /**
- * 没有取消工程却移除了它出钱建的站：这座站和编号在它前面的站以后都找不回来了，
- * 先从工程的已付金额里扣掉，免得再取消时把已经拿走的站也退成钱。
+ * 移除一座站之前，先从算它出钱的每个线路工程里扣掉它的造价。
+ *
+ * 编号断开以后，这座站和编号在它前面的站都找不回来了，所以一起扣掉，免得再取消时把已经拿走的
+ * 和还留着的站都退成钱。工程和站的编号上报时可能相同，所以要一直查到编号断开的地方。
  */
-export function deductRemovedStations(
-  constructionsMap: Map<number, SyncConstruction>,
-  linesMap: ReadonlyMap<number, SyncTransitLine>,
-  objectsMap: ObjectLookup,
-  objectsRemove: readonly number[],
-  config: BalanceConfig,
-): void {
+export function deductRemovedStation(removedId: number, ctx: StationRemovalContext): void {
+  const { constructionsMap, linesMap, objectsMap, config } = ctx;
   const { buildCost } = config.money.transportInfra.metroStation;
-  const remaining = new Map(objectsMap);
-  const isStation = (id: number): boolean => remaining.get(id)?.kind === 'metro_station';
-  for (const removedId of objectsRemove) {
-    if (!isStation(removedId)) continue;
-    let nextId = removedId + 1;
-    while (isStation(nextId)) nextId += 1;
-    const c = constructionsMap.get(nextId);
+  const lost = listStationsFundedBy(removedId + 1, objectsMap).length * buildCost;
+  if (lost === 0) return;
+  for (let id = removedId + 1; ; id++) {
+    const c = constructionsMap.get(id);
     if (c && linesMap.has(c.objectId)) {
-      const lost = listStationsFundedBy(removedId + 1, remaining).length * buildCost;
-      constructionsMap.set(c.id, { ...c, paid: Math.max(0, c.paid - lost) });
+      constructionsMap.set(id, { ...c, paid: Math.max(0, c.paid - lost) });
     }
-    remaining.delete(removedId);
+    if (objectsMap.get(id)?.kind !== 'metro_station') return;
+  }
+}
+
+/** 没有取消工程却移除了它出钱建的站：逐座从工程的已付金额里扣掉。 */
+export function deductRemovedStations(
+  objectsRemove: readonly number[],
+  ctx: StationRemovalContext,
+): void {
+  const objectsMap = new Map(ctx.objectsMap);
+  for (const removedId of objectsRemove) {
+    deductRemovedStation(removedId, { ...ctx, objectsMap });
+    objectsMap.delete(removedId);
   }
 }
 

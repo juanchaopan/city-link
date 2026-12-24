@@ -16,24 +16,20 @@ import type { CrossedLines } from './rail-crossing';
 import { forEachPathEdge, tileEdgeKey } from './rail-network';
 import { encodeRoadLevelCode } from './road-geometry';
 
-interface TrackLine {
-  readonly id: number;
-  readonly tiles: readonly number[];
-}
-
 /** 判断是不是地面高速；只有它和铁轨相交时要架跨线桥。 */
 export function isGroundHighway(road: Pick<SyncRoadSegment, 'grade' | 'elevated'>): boolean {
   return road.grade === 'highway' && !road.elevated;
 }
 
 /** 一些线占着的格子和相邻边。 */
-export interface TrackFootprint {
+interface TrackFootprint {
   readonly tiles: ReadonlySet<number>;
   readonly edges: ReadonlySet<number>;
 }
 
-/** 收集一些线占着的格子和相邻边。 */
-export function collectTrackFootprint(lines: Iterable<TrackLine>): TrackFootprint {
+function collectTrackFootprint(
+  lines: Iterable<{ readonly tiles: readonly number[] }>,
+): TrackFootprint {
   const footprint = { tiles: new Set<number>(), edges: new Set<number>() };
   for (const { tiles } of lines) {
     for (const tile of tiles) footprint.tiles.add(tile);
@@ -83,18 +79,6 @@ class TrackOrders {
       hasEdge: (edgeKey) => (this.edges.get(edgeKey) ?? order) < order,
     };
   }
-}
-
-/** 直接按编号比先后：`lines` 里编号比 `order` 小的部分。 */
-export function listTracksBefore(
-  lines: Iterable<TrackLine>,
-  order: number,
-): CrossedLines | undefined {
-  const orders = new TrackOrders();
-  for (const { id, tiles } of lines) {
-    if (id < order) orders.addLine(tiles, id);
-  }
-  return orders.listBefore(order);
 }
 
 /** 一条线要付钱的跨线桥：架在这次新修的格子上的那些。 */

@@ -2,14 +2,14 @@
  * 服务端核对公交线和地铁线：等级、条数、编号、走向和停靠的站，以及挖新格子的造价和完工时刻。
  *
  * 改线完工前，已核数据里一直是原来的走向，新走向等完工上报时再收下；这样取消改线不用另存原样，
- * 维护费也自然按还在运营的走向算。改线的钱在动工时按新走向比原走向多出来的格子收。
+ * 维护费也自然按还在运营的走向算。改线的钱在动工时按新走向比原走向多出来的格子收；新走向一收下，
+ * 工程付过的钱就用掉了，不能再退。
  */
 
 import type {
   SyncChanges,
   SyncConstruction,
   SyncFacilityObject,
-  SyncRailSegment,
   SyncRoadSegment,
   SyncTransitLine,
 } from '@city-link/protocol';
@@ -18,7 +18,7 @@ import { isSamePath } from './line-path';
 import { getMetroStationRect, isSelfCrossing } from './metro-track';
 import { computeRoadBaseDurationSec } from './road-geometry';
 import { isObjectOperational } from './sync-costs';
-import { getPaidTrackCost, listStationsFundedBy } from './sync-transit-construction';
+import { countPaidTrackTiles, listStationsFundedBy } from './sync-transit-construction';
 import {
   addCostById,
   computeMinFinishAt,
@@ -30,17 +30,17 @@ import type { ClipCollector } from './sync-verify-types';
 import { tileIndexOf } from './terrain-view';
 import { isMetroStationFacility, listRectTiles, TRANSIT_MODE_RULES } from './transit-lines';
 
-/** 核对一批线路改动所需的城市状态；道路、铁轨和设施都是本批改动生效以后的。 */
+/** 核对一批线路改动所需的城市状态；道路和设施都是本批改动生效以后的。 */
 export interface LineApplyParams {
   readonly linesMap: Map<number, SyncTransitLine>;
   readonly roadsMap: ReadonlyMap<number, SyncRoadSegment>;
-  readonly railsMap: ReadonlyMap<number, SyncRailSegment>;
   readonly objectsMap: ReadonlyMap<number, SyncFacilityObject>;
   readonly constructionsMap: Map<number, SyncConstruction>;
   readonly changes: SyncChanges;
   readonly cityLevel: number;
   readonly windowStart: number;
   readonly serverNow: number;
+  readonly adSpeedups: Readonly<Record<number, number>>;
   readonly objectSpeedupSec: ReadonlyMap<number, number>;
   readonly isBaselineRebuild: boolean;
   readonly config: BalanceConfig;
@@ -53,7 +53,7 @@ export interface StationWait {
   readonly latestAt: number;
 }
 
-/** 一批线路改动的造价，按线路编号分开。 */
+/** 一批线路改动的造价；按线路编号分开的部分还没用在走向上，等着分给工程。 */
 export interface LineApplyResult {
   readonly costFloor: number;
   readonly buildCostById: Map<number, number>;
@@ -75,6 +75,8 @@ interface LineBatchContext extends LineApplyParams {
   readonly newlyEditedLineIds: ReadonlySet<number>;
   readonly buildCostById: Map<number, number>;
   readonly upgradeCostById: Map<number, number>;
+  /** 已经用在新走向上的改线造价，工程分不到。 */
+  readonly spentEditCost: { value: number };
   readonly newTileCountById: Map<number, number>;
   readonly stationWaitById: Map<number, StationWait>;
   readonly clips: ClipCollector;
@@ -115,6 +117,7 @@ function createLineBatchContext(params: LineApplyParams, clips: ClipCollector): 
     newlyEditedLineIds: new Set(newEdits.map(({ objectId }) => objectId)),
     buildCostById: new Map(),
     upgradeCostById: new Map(),
+    spentEditCost: { value: 0 },
     newTileCountById: new Map(),
     stationWaitById: new Map(),
     clips,
@@ -154,23 +157,15 @@ function isMetroTrackValid(
   return hasValidEnds(line) && !isSelfCrossing(line.path, line.loop);
 }
 
-/** 新线的等级、条数和编号；编号和别的路、铁轨或设施重了会让工程认错对象，也不收。 */
+/** 新线的等级、条数和线路号。 */
 function canAddLine(line: SyncTransitLine, ctx: LineBatchContext): boolean {
   const { unlockLevel, maxLines } = TRANSIT_MODE_RULES[line.mode];
   const sameMode = [...ctx.linesMap.values()].filter(({ mode }) => mode === line.mode);
   return (
     ctx.cityLevel >= unlockLevel &&
     sameMode.length < maxLines &&
-    sameMode.every((other) => other.number !== line.number) &&
-    !isIdTaken(line.id, ctx)
+    sameMode.every((other) => other.number !== line.number)
   );
-}
-
-function isIdTaken(
-  id: number,
-  { objectsMap, roadsMap, railsMap }: Pick<LineApplyParams, 'objectsMap' | 'roadsMap' | 'railsMap'>,
-): boolean {
-  return objectsMap.has(id) || roadsMap.has(id) || railsMap.has(id);
 }
 
 function isLineAllowed(
@@ -199,6 +194,10 @@ function correctSuspended(line: SyncTransitLine, ctx: LineBatchContext): SyncTra
 
 function getSpeedupMs(objectId: number, ctx: LineBatchContext): number {
   return (ctx.objectSpeedupSec.get(objectId) ?? 0) * MS_PER_SEC;
+}
+
+function getTrackDurationMs(tileCount: number, config: BalanceConfig): number {
+  return computeRoadBaseDurationSec('highway', false, tileCount, config) * MS_PER_SEC;
 }
 
 function listWorksOf(lineId: number, works: Iterable<SyncConstruction>): SyncConstruction[] {
@@ -251,8 +250,7 @@ function resolveLineTimes(
   }
   const wait = resolveStationWait(line, ctx);
   if (wait) ctx.stationWaitById.set(line.id, wait);
-  const durationMs =
-    computeRoadBaseDurationSec('highway', false, newTileCount, ctx.config) * MS_PER_SEC;
+  const durationMs = getTrackDurationMs(newTileCount, ctx.config);
   const minFinishAt = Math.max(
     computeMinFinishAt(startedAt, durationMs, getSpeedupMs(line.id, ctx)),
     wait?.earliestAt ?? 0,
@@ -294,26 +292,33 @@ function updateUnbuiltLine(
   return { ...prev, stops: line.stops, suspended: line.suspended };
 }
 
+/** 一条线还没了结的改线工程，先动工的在前。 */
 function listPendingEdits(lineId: number, ctx: LineBatchContext): SyncConstruction[] {
   return listWorksOf(lineId, ctx.constructionsMap.values())
     .filter(({ kind }) => kind === 'upgrade')
     .sort((a, b) => a.startedAt - b.startedAt);
 }
 
-/** 改线比原走向多挖的格子里，还没有付过钱的部分。 */
-function chargeEdit(
-  line: SyncTransitLine,
-  prev: SyncTransitLine,
+/** 新挖的格子里，改线工程还没有付过钱的格数。 */
+function countUnpaidTiles(
   newTileCount: number,
+  pendingEdits: readonly SyncConstruction[],
   ctx: LineBatchContext,
-): void {
-  const paid = listPendingEdits(prev.id, ctx).reduce(
-    (sum, c) => sum + getPaidTrackCost(c, ctx.objectsMap, ctx.config),
+): number {
+  const paidTiles = pendingEdits.reduce(
+    (sum, c) => sum + countPaidTrackTiles(c, ctx.objectsMap, ctx.config),
     0,
   );
-  const cost = Math.max(0, priceTiles(line, newTileCount, ctx) - paid);
-  addCostById(ctx.upgradeCostById, prev.id, cost);
-  ctx.newTileCountById.set(prev.id, newTileCount);
+  return Math.max(0, newTileCount - paidTiles);
+}
+
+/** 收下新走向：这次补的钱和改线工程付过的钱都用掉了，过了撤销窗口的工程一起删掉。 */
+function spendEdits(cost: number, lineId: number, ctx: LineBatchContext): void {
+  ctx.spentEditCost.value += cost;
+  for (const c of listPendingEdits(lineId, ctx)) {
+    if (ctx.serverNow > c.undoUntil) ctx.constructionsMap.delete(c.id);
+    else ctx.constructionsMap.set(c.id, { ...c, paid: 0 });
+  }
 }
 
 /**
@@ -330,9 +335,51 @@ function startEdit(
   if (prev.status === 'upgrading' && !hasNewWork) return prev;
   const newTileCount = countNewTiles(line, prev);
   const { startedAt, finishAt } = resolveLineTimes(line, undefined, newTileCount, ctx);
-  chargeEdit(line, prev, newTileCount, ctx);
-  const route = hasNewWork ? prev : line;
-  return { ...route, status: 'upgrading', startedAt, finishAt };
+  const unpaidTiles = countUnpaidTiles(newTileCount, listPendingEdits(prev.id, ctx), ctx);
+  const cost = priceTiles(line, unpaidTiles, ctx);
+  ctx.newTileCountById.set(prev.id, newTileCount);
+  if (hasNewWork) {
+    addCostById(ctx.upgradeCostById, prev.id, cost);
+    return { ...prev, status: 'upgrading', startedAt, finishAt };
+  }
+  spendEdits(cost, prev.id, ctx);
+  return { ...line, status: 'upgrading', startedAt, finishAt };
+}
+
+/** 换上新走向时还差多少格没付钱，以及从什么时候起挖多少格。 */
+interface EditProgress {
+  readonly unpaidTiles: number;
+  /** 改线工程已经付清新走向；它最后一次动工的时刻接着用。 */
+  readonly paidUpSince: number | undefined;
+  readonly diggingTiles: number;
+  /** 每个改线工程各自挖完付过钱的格子，全部挖完的时刻。 */
+  readonly readyAt: number;
+}
+
+function getEditReadyAt(
+  c: SyncConstruction,
+  { objectsMap, adSpeedups, config }: LineBatchContext,
+): number {
+  const speedupSec = Object.hasOwn(adSpeedups, c.id) ? (adSpeedups[c.id] ?? 0) : 0;
+  const durationMs = getTrackDurationMs(countPaidTrackTiles(c, objectsMap, config), config);
+  return computeMinFinishAt(c.startedAt, durationMs, speedupSec * MS_PER_SEC);
+}
+
+/** 比工程付过钱的格子多挖的部分从这次上报起动工，不能沿用原来工程的动工时刻。 */
+function resolveEditProgress(
+  newTileCount: number,
+  prev: SyncTransitLine,
+  ctx: LineBatchContext,
+): EditProgress {
+  const pendingEdits = prev.status === 'upgrading' ? listPendingEdits(prev.id, ctx) : [];
+  const lastEdit = pendingEdits.at(-1);
+  const unpaidTiles = countUnpaidTiles(newTileCount, pendingEdits, ctx);
+  const readyAt = Math.max(0, ...pendingEdits.map((c) => getEditReadyAt(c, ctx)));
+  if (!lastEdit || unpaidTiles > 0) {
+    return { unpaidTiles, paidUpSince: undefined, diggingTiles: unpaidTiles, readyAt };
+  }
+  const diggingTiles = countPaidTrackTiles(lastEdit, ctx.objectsMap, ctx.config);
+  return { unpaidTiles, paidUpSince: lastEdit.startedAt, diggingTiles, readyAt };
 }
 
 /** 换上新走向：改线完工，或者整个改线都发生在两次同步之间。 */
@@ -342,22 +389,28 @@ function finishEdit(
   ctx: LineBatchContext,
 ): SyncTransitLine {
   const newTileCount = countNewTiles(line, prev);
-  const isPending = prev.status === 'upgrading';
-  const pendingEdits = listPendingEdits(prev.id, ctx);
-  const inheritedStart = isPending ? (pendingEdits[0]?.startedAt ?? prev.startedAt) : undefined;
-  const times = resolveLineTimes(line, inheritedStart, newTileCount, ctx);
-  const { startedAt, finishAt } = times;
-  if (!times.isFinished) {
-    ctx.clips.add('PREMATURE_COMPLETION');
-    if (isPending) return prev;
-    chargeEdit(line, prev, newTileCount, ctx);
-    return { ...line, status: 'upgrading', startedAt, finishAt };
-  }
-  chargeEdit(line, prev, newTileCount, ctx);
-  for (const c of pendingEdits) {
-    if (ctx.serverNow > c.undoUntil) ctx.constructionsMap.delete(c.id);
-  }
-  return { ...line, startedAt, finishAt };
+  const progress = resolveEditProgress(newTileCount, prev, ctx);
+  const { unpaidTiles, paidUpSince, diggingTiles, readyAt } = progress;
+  const { startedAt, finishAt, isFinished } = resolveLineTimes(
+    line,
+    paidUpSince,
+    diggingTiles,
+    ctx,
+  );
+  const isDone = ctx.isBaselineRebuild || (isFinished && readyAt <= ctx.serverNow);
+  if (!isDone) ctx.clips.add('PREMATURE_COMPLETION');
+  if (!isDone && paidUpSince !== undefined) return prev;
+  ctx.newTileCountById.set(prev.id, newTileCount);
+  spendEdits(priceTiles(line, unpaidTiles, ctx), prev.id, ctx);
+  if (isDone) return { ...line, startedAt, finishAt };
+  return { ...line, status: 'upgrading', startedAt, finishAt: Math.max(finishAt, readyAt) };
+}
+
+/** 新走向已经收下、钱也用掉了，只差挖完。 */
+function isStillDigging(prev: SyncTransitLine, ctx: LineBatchContext): boolean {
+  if (prev.status !== 'upgrading' || prev.mode !== 'metro') return false;
+  const hasUnspentEdit = listPendingEdits(prev.id, ctx).some(({ paid }) => paid > 0);
+  return !hasUnspentEdit && prev.finishAt - getSpeedupMs(prev.id, ctx) > ctx.serverNow;
 }
 
 /** 走向没变：只更新停靠的站、暂停和拆除状态。 */
@@ -366,13 +419,7 @@ function updateSameRoute(
   prev: SyncTransitLine,
   ctx: LineBatchContext,
 ): SyncTransitLine {
-  const isStoredNewRoute =
-    prev.status === 'upgrading' && listPendingEdits(prev.id, ctx).length === 0;
-  if (
-    isStoredNewRoute &&
-    prev.mode === 'metro' &&
-    prev.finishAt - getSpeedupMs(prev.id, ctx) > ctx.serverNow
-  ) {
+  if (isStillDigging(prev, ctx)) {
     ctx.clips.add('PREMATURE_COMPLETION');
     return prev;
   }
@@ -408,19 +455,12 @@ function updateLine(
   return finishEdit(line, base, ctx);
 }
 
-function removeLines(ctx: LineBatchContext): void {
-  const takenIds = [...ctx.linesMap.keys()].filter((id) => isIdTaken(id, ctx));
-  if (takenIds.length > 0) ctx.clips.add('TRANSIT_LINE_REJECTED');
-  for (const id of takenIds) ctx.linesMap.delete(id);
-  for (const id of ctx.changes.transitLinesRemove ?? []) {
-    if (ctx.linesMap.delete(id)) deleteConstructionsForObject(ctx.constructionsMap, id);
-  }
-}
-
 /** 核对并写入一批线路改动；旧版客户端没有线路字段时，已核线路保持不变。 */
 export function applyLineChanges(params: LineApplyParams, clips: ClipCollector): LineApplyResult {
   const ctx = createLineBatchContext(params, clips);
-  removeLines(ctx);
+  for (const id of params.changes.transitLinesRemove ?? []) {
+    if (ctx.linesMap.delete(id)) deleteConstructionsForObject(ctx.constructionsMap, id);
+  }
   for (const reported of params.changes.transitLinesUpsert ?? []) {
     const prev = params.linesMap.get(reported.id);
     if (!isLineAllowed(reported, prev, ctx)) {
@@ -431,7 +471,7 @@ export function applyLineChanges(params: LineApplyParams, clips: ClipCollector):
     params.linesMap.set(line.id, prev ? updateLine(line, prev, ctx) : startNewLine(line, ctx));
   }
   const { buildCostById, upgradeCostById, newTileCountById, stationWaitById } = ctx;
-  let costFloor = 0;
+  let costFloor = ctx.spentEditCost.value;
   for (const cost of [...buildCostById.values(), ...upgradeCostById.values()]) costFloor += cost;
   return { costFloor, buildCostById, upgradeCostById, newTileCountById, stationWaitById };
 }

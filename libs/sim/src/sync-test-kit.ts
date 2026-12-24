@@ -69,14 +69,27 @@ export function makeChanges(changes: Partial<SyncChanges> = {}): SyncChanges {
   };
 }
 
-function makeRequest(changes: SyncChanges, moneyDelta: number, sentAt: number): CitySyncRequest {
+/** 核对一批改动时可以另外指定的条件。 */
+export interface VerifyOptions {
+  /** 这一批客户端资金的变化，支出为负。 */
+  readonly moneyDelta?: number;
+  readonly adSpeedups?: Readonly<Record<number, number>>;
+  /** 后面还有几份没发；在线时间和维护费只在最后一份里算。 */
+  readonly partsLeft?: number;
+}
+
+function makeRequest(
+  changes: SyncChanges,
+  sentAt: number,
+  { moneyDelta = 0, partsLeft = 0 }: VerifyOptions,
+): CitySyncRequest {
   return {
     protocolVersion: 8,
     action: 'city.sync',
     cityId: 'p1_1',
     batchId: 'batch-1',
     partIndex: 1,
-    partCount: 1,
+    partCount: 1 + partsLeft,
     sessionId: 'sess-1',
     syncSeq: 0,
     configVersion: 1,
@@ -91,24 +104,18 @@ function makeRequest(changes: SyncChanges, moneyDelta: number, sentAt: number): 
   };
 }
 
-/** 核对一批改动时可以另外指定的条件。 */
-export interface VerifyOptions {
-  /** 这一批客户端资金的变化，支出为负。 */
-  readonly moneyDelta?: number;
-  readonly adSpeedups?: Readonly<Record<number, number>>;
-}
-
 /** 服务端核对一批改动，不改动 `server`。 */
 export function verifyChanges(
   city: TransitTestCity,
   server: Pick<ServerCity, 'verified' | 'money' | 'lastSyncAt'>,
   changes: Partial<SyncChanges>,
-  { moneyDelta = 0, adSpeedups }: VerifyOptions = {},
+  options: VerifyOptions = {},
 ): VerifySyncBatchResult {
+  const { adSpeedups } = options;
   return verifySyncBatch({
     verifiedState: server.verified,
     cityMeta: makeCityMeta(city.state.level, server.money, server.lastSyncAt),
-    request: makeRequest(makeChanges(changes), moneyDelta, city.now),
+    request: makeRequest(makeChanges(changes), city.now, options),
     serverNow: city.now,
     newlyAppliedCredits: [],
     terrain: city.terrain,
@@ -116,26 +123,32 @@ export function verifyChanges(
   });
 }
 
-/** 用城市当前的完整存档重建服务端数据。 */
-export function rebuildVerified(city: TransitTestCity): VerifiedCityState {
-  const save = exportCitySave(city.state);
+/** 按存档里的全部内容重建服务端数据；内容有被纠正的地方也照样返回。 */
+export function rebuildFromChanges(
+  { state, terrain, now }: TransitTestCity,
+  fullChanges: SyncChanges,
+  saveMoney: number,
+) {
   const result = verifyBaselineRebuild({
-    rebuild: {
-      saveHash: SAVE_HASH,
-      fullChanges: buildBaselineChangesFromSave(save),
-      creditsApplied: 1,
-    },
+    rebuild: { saveHash: SAVE_HASH, fullChanges, creditsApplied: 1 },
     expectedSaveHash: SAVE_HASH,
-    saveMoney: city.state.money,
-    cityMeta: makeCityMeta(city.state.level, city.state.money, city.now),
+    saveMoney,
+    cityMeta: makeCityMeta(state.level, saveMoney, now),
     unappliedCredits: [],
     nextSyncSeq: 1,
-    serverNow: city.now,
-    terrain: city.terrain,
+    serverNow: now,
+    terrain,
   });
   if (!result.ok) throw new Error(result.reason);
-  if (result.audit.clipped) throw new Error(result.audit.reasons.join(','));
-  return result.verifiedState;
+  return result;
+}
+
+/** 用城市当前的完整存档重建服务端数据。 */
+export function rebuildVerified(city: TransitTestCity): VerifiedCityState {
+  const changes = buildBaselineChangesFromSave(exportCitySave(city.state));
+  const { audit, verifiedState } = rebuildFromChanges(city, changes, city.state.money);
+  if (audit.clipped) throw new Error(audit.reasons.join(','));
+  return verifiedState;
 }
 
 /** 从城市现在的样子开始同步。 */

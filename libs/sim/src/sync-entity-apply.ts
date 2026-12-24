@@ -9,6 +9,7 @@ import type {
   SyncRoadSegment,
   SyncTransitLine,
 } from '@city-link/protocol';
+import type { VerifiedWorkLedger } from './codec-work-ledgers';
 import type { BalanceConfig } from './config/types';
 import { clampInt } from './fixed-math';
 import { applyBuildingChanges } from './sync-building-apply';
@@ -33,6 +34,7 @@ import type { FacilityApplyResult } from './sync-facility-apply';
 import { applyRoadAndRailChanges } from './sync-infra-verify';
 import type { InfraApplyResult } from './sync-infra-verify';
 import { computeNextTotals } from './sync-next-totals';
+import { dropReusedIds } from './sync-object-ids';
 import { toRoadShape } from './sync-rail-verify';
 import {
   collectPreExistingCoveredTiles,
@@ -60,13 +62,13 @@ export interface EntityChangesResult {
 /** 新的已核数据里这一批会变的部分；港口和销路上限由别的流程维护，原样带过去。 */
 type NextVerifiedParts = Omit<
   VerifiedCityState,
-  'verifiedVersion' | 'syncSeq' | 'ports' | 'saleCaps' | 'transitLines'
-> & { transitLines: SyncTransitLine[] };
+  'verifiedVersion' | 'syncSeq' | 'ports' | 'saleCaps' | 'transitLines' | 'workLedgers'
+> & { transitLines: SyncTransitLine[]; workLedgers: VerifiedWorkLedger[] };
 
 function buildNextVerifiedSnapshot(
   baseState: VerifiedCityState,
   nextSyncSeq: number,
-  { transitLines, ...parts }: NextVerifiedParts,
+  { transitLines, workLedgers, ...parts }: NextVerifiedParts,
 ): VerifiedCityState {
   return {
     ...parts,
@@ -78,6 +80,7 @@ function buildNextVerifiedSnapshot(
       latestRegionGameDate: baseState.saleCaps.latestRegionGameDate,
     },
     ...(transitLines.length > 0 ? { transitLines } : {}),
+    ...(workLedgers.length > 0 ? { workLedgers } : {}),
   };
 }
 
@@ -146,11 +149,11 @@ function applyInfraFacilitiesAndLines(
 ): CoreEntityApplyResult {
   const { changes, config, terrain, serverNow, windowStart, adSpeedups, levelIdx } = params;
   const init = initEntityMapsAndCancel(params, zoneResult, clips);
-  const { objectsMap, roadsMap, railsMap, linesMap, constructionsMap } = init;
+  const { objectsMap, roadsMap, railsMap, linesMap, constructionsMap, ledgers } = init;
   const forest = prepareForestTracking(terrain, init);
   const shared = {
-    ...{ changes, config, serverNow, windowStart, cityLevel: levelIdx + 1 },
-    ...{ objectsMap, roadsMap, railsMap, linesMap, constructionsMap },
+    ...{ changes, config, serverNow, windowStart, adSpeedups, cityLevel: levelIdx + 1 },
+    ...{ objectsMap, roadsMap, railsMap, linesMap, constructionsMap, ledgers },
     isBaselineRebuild: params.isBaselineRebuild ?? false,
     objectSpeedupSec: collectDedupedObjectSpeedupSec(
       constructionsMap,
@@ -161,16 +164,10 @@ function applyInfraFacilitiesAndLines(
     ),
   };
   const infra = applyRoadAndRailChanges(
-    {
-      ...shared,
-      ...forest,
-      terrain,
-      adSpeedups,
-      initialRemovedRoadCredits: init.cancelledRoadCredits,
-    },
+    { ...shared, ...forest, terrain, initialRemovedRoadCredits: init.cancelledRoadCredits },
     clips,
   );
-  deductRemovedStations(constructionsMap, linesMap, objectsMap, changes.objectsRemove, config);
+  deductRemovedStations(changes.objectsRemove, shared);
   const facilities = applyFacilityChanges(
     {
       ...shared,
@@ -377,6 +374,7 @@ function finalizeAllEntityChanges(
     configVersion: config.version,
     zonePatches: zoneResult.zonePatches,
     transitLines,
+    workLedgers: core.ledgers.exportRefundable(serverNow),
     totals: computeNextTotals(
       { ...entities, lines: transitLines, zoneTileCounts, budgetByService, serverNow },
       config,
@@ -461,14 +459,18 @@ function applyVerifiedBuildings(
 
 /** 核对并写入一批改动。 */
 export function applyAllEntityChanges(
-  params: EntityChangesParams,
+  reported: EntityChangesParams,
   clips: ClipCollector,
 ): EntityChangesResult {
-  const { baseState, changes, config } = params;
+  const { baseState, config } = reported;
+  const params: EntityChangesParams = {
+    ...reported,
+    changes: dropReusedIds(reported.changes, baseState, clips),
+  };
   const zoneResult = applyZonePatches(
     baseState.zonePatches,
     sanitizeIncomingZonePatches(
-      changes.zonePatches,
+      params.changes.zonePatches,
       { levelIdx: params.levelIdx, terrain: params.terrain },
       clips,
     ),

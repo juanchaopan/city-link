@@ -1,75 +1,40 @@
-/** 服务端核对取消和撤销工程：按时刻核算退款，把工程对象、清掉的森林和划区恢复到开工前。 */
+/**
+ * 服务端核对取消和撤销工程：按时刻核算退款，把工程对象、清掉的森林和划区恢复到开工前。
+ *
+ * 退款不超过这个工程自己付过、并且随取消一起消失的部分。对象随取消消失以后，指向它的其他工程
+ * 一起了结，不能再退。
+ */
 
 import type {
   SyncConstruction,
   SyncFacilityObject,
   SyncRailSegment,
   SyncRoadSegment,
-  SyncTransitLine,
 } from '@city-link/protocol';
 import { encodeZoneType } from './codec-sections';
-import type { BalanceConfig } from './config/types';
 import type { FacilityFootprintRect } from './facility-catalog';
 import { ceilDiv, mulDivFloor } from './fixed-math';
-import { withOverpassTiles } from './rail-crossing';
-import {
-  computeRoadTileUnitCost,
-  decodeRoadLevelCode,
-  EMPTY_TILE_ROAD_INFO,
-  encodeRoadLevelCode,
-  getRoadUnlockLevel,
-  resolveRoadTileTerrainKind,
-} from './road-geometry';
-import type { RoadOccupancyLookup } from './road-geometry';
+import { decodeRoadLevelCode, encodeRoadLevelCode, getRoadUnlockLevel } from './road-geometry';
 import {
   computeZoneTileTransitionCost,
-  getEffectiveSegmentLength,
   getFacilityBuildCost,
   isObjectOperational,
 } from './sync-costs';
 import type { AppliedZoneChanges } from './sync-costs';
-import {
-  collectFacilityClearedForestTiles,
-  collectPathClearedForestTiles,
-  rollbackClearedForest,
-} from './sync-forest-rollback';
-import { findPaidOverpassTiles, isGroundHighway, listTracksBefore } from './sync-overpass';
-import { computeRailCancelBasis, resolveGroundBaseKind } from './sync-rail-verify';
-import { MutableRoadOccupancy, recordCancelledBuildRoadTileCredits } from './sync-road-verify';
-import type { RemovedRoadTileCreditMap } from './sync-road-verify';
-import { cancelLineConstruction } from './sync-transit-construction';
-import type { KeptStationWork } from './sync-transit-construction';
+import { collectFacilityClearedForestTiles, rollbackClearedForest } from './sync-forest-rollback';
+import type { StandingMaps } from './sync-standing-tiles';
+import { refundCancelledTrack, refundRevertedUpgrade } from './sync-track-cancel';
+import type { CancelledTrack, RefundOf, TrackCancelContext } from './sync-track-cancel';
+import { cancelLineConstruction, deductRemovedStation } from './sync-transit-construction';
+import type { LineCancelContext } from './sync-transit-construction';
 import { MAP_TILE_COUNT } from './sync-verify-types';
 import type { ClipCollector } from './sync-verify-types';
 import { isTerrainSurfaceForest } from './terrain-view';
-import type { SimTerrainView } from './terrain-view';
 import type {
   VerifiedFacilityUpgradeRollback,
   VerifiedZoneUndoRun,
   VerifiedZoneUndoWindow,
 } from './verified-codec';
-
-function computeCancelRefund(
-  prev: SyncConstruction,
-  serverNow: number,
-  serverCancelledIds?: ReadonlySet<number>,
-): number {
-  if (prev.kind === 'demolish') {
-    return 0;
-  }
-  if (serverCancelledIds?.has(prev.id)) {
-    return prev.paid;
-  }
-  if (serverNow <= prev.undoUntil) {
-    return prev.paid;
-  }
-  if (prev.finishAt <= prev.startedAt || serverNow >= prev.finishAt) {
-    return 0;
-  }
-  const totalMs = prev.finishAt - prev.startedAt;
-  const remainingMs = prev.finishAt - serverNow;
-  return mulDivFloor(prev.paid, Math.min(remainingMs, totalMs), totalMs);
-}
 
 const BRUSH_ZONE_CODES: ReadonlySet<number> = new Set([
   encodeZoneType('residential'),
@@ -85,57 +50,57 @@ export interface RolledBackMaxDensity {
 }
 
 /** 取消工程要读写的已核数据。 */
-export interface ConstructionsCancelContext {
-  constructionsMap: Map<number, SyncConstruction>;
-  zoneUndoWindowsMap: Map<number, VerifiedZoneUndoWindow>;
-  upgradeRollbacksMap: Map<number, VerifiedFacilityUpgradeRollback>;
-  objectsMap: Map<number, SyncFacilityObject>;
-  roadsMap: Map<number, SyncRoadSegment>;
-  railsMap: Map<number, SyncRailSegment>;
-  linesMap: Map<number, SyncTransitLine>;
-  cancelledIdSet: ReadonlySet<number>;
-  /** 同批上报移除的设施。 */
-  removedObjectIds: ReadonlySet<number>;
-  keptStationWork: Map<number, KeptStationWork>;
-  cityLevel: number;
-  serverNow: number;
-  serverCancelledIds: ReadonlySet<number> | undefined;
-  terrain: SimTerrainView | undefined;
-  clearedForestSet: Set<number>;
-  paidForestCredit: { value: number };
-  cancelledRoadCredits: RemovedRoadTileCreditMap;
-  zoneResult: AppliedZoneChanges;
-  consumedUndoTiles: Set<number>;
-  rolledBackCreatedZoneByTile: Map<number, number>;
-  rolledBackMaxDensityByTile: Map<number, RolledBackMaxDensity>;
-  waivedRezoneCost: { value: number };
-  config: BalanceConfig;
+export interface ConstructionsCancelContext
+  extends TrackCancelContext, LineCancelContext, StandingMaps {
+  /** 拿掉和替换路、铁轨、设施都经过它，每一格上还剩什么才对得上。 */
+  readonly standing: TrackCancelContext['standing'];
+  readonly objectsMap: Map<number, SyncFacilityObject>;
+  readonly constructionsMap: Map<number, SyncConstruction>;
+  readonly zoneUndoWindowsMap: Map<number, VerifiedZoneUndoWindow>;
+  readonly upgradeRollbacksMap: Map<number, VerifiedFacilityUpgradeRollback>;
+  readonly cancelledIdSet: ReadonlySet<number>;
+  readonly cityLevel: number;
+  readonly serverCancelledIds: ReadonlySet<number> | undefined;
+  readonly paidForestCredit: { value: number };
+  readonly zoneResult: AppliedZoneChanges;
+  readonly consumedUndoTiles: Set<number>;
+  readonly rolledBackCreatedZoneByTile: Map<number, number>;
+  readonly rolledBackMaxDensityByTile: Map<number, RolledBackMaxDensity>;
+  readonly waivedRezoneCost: { value: number };
+}
+
+function computeCancelRefund(prev: SyncConstruction, ctx: ConstructionsCancelContext): number {
+  const { serverNow } = ctx;
+  if (canStillUndo(prev, ctx)) return prev.paid;
+  if (prev.finishAt <= prev.startedAt || serverNow >= prev.finishAt) return 0;
+  const totalMs = prev.finishAt - prev.startedAt;
+  const remainingMs = prev.finishAt - serverNow;
+  return mulDivFloor(prev.paid, Math.min(remainingMs, totalMs), totalMs);
+}
+
+/** 还在撤销窗口里，或者由服务端取消：不管完没完工都能退回原样、全额退款。 */
+function canStillUndo(
+  { id, undoUntil }: Pick<SyncConstruction, 'id' | 'undoUntil'>,
+  { serverNow, serverCancelledIds }: ConstructionsCancelContext,
+): boolean {
+  return serverNow <= undoUntil || (serverCancelledIds?.has(id) ?? false);
 }
 
 function cancelRoadUpgradeConstruction(
   prev: SyncConstruction,
   road: SyncRoadSegment,
   ctx: ConstructionsCancelContext,
-  refund: number,
+  refundOf: RefundOf,
 ): number {
-  const currentLevel = encodeRoadLevelCode(road.grade, road.elevated);
-  if (currentLevel !== prev.toLevel) {
-    return refund;
-  }
-  const isServerCancelled = ctx.serverCancelledIds?.has(prev.id) ?? false;
-  if (ctx.serverNow > prev.undoUntil && !isServerCancelled) {
-    return 0;
+  if (encodeRoadLevelCode(road.grade, road.elevated) !== prev.toLevel) {
+    return refundOf(prev.paid);
   }
   const fromSpec = decodeRoadLevelCode(prev.fromLevel);
-  if (!fromSpec || ctx.cityLevel < getRoadUnlockLevel(fromSpec.grade)) {
+  if (!canStillUndo(prev, ctx) || !fromSpec || ctx.cityLevel < getRoadUnlockLevel(fromSpec.grade)) {
     return 0;
   }
-  ctx.roadsMap.set(prev.objectId, {
-    ...road,
-    grade: fromSpec.grade,
-    elevated: fromSpec.elevated,
-  });
-  return refund;
+  ctx.standing.changeRoadSpec(road, { ...road, ...fromSpec });
+  return refundRevertedUpgrade(prev, road, ctx, refundOf);
 }
 
 function doesRectOverlapOtherFacility(
@@ -160,7 +125,7 @@ function computeUpgradeMaxForestRollback(
   refund: number,
   ctx: ConstructionsCancelContext,
 ): number {
-  if (ctx.serverNow <= prev.undoUntil || (ctx.serverCancelledIds?.has(prev.id) ?? false)) {
+  if (canStillUndo(prev, ctx)) {
     return tileCount;
   }
   const perTile = ctx.config.money.clearForestPerTile;
@@ -184,7 +149,7 @@ function rollbackUpgradeClearedForestTiles(
     refund,
     ctx,
   );
-  rollbackClearedForest(rollback.clearedForestTiles, ctx, maxRollback, ctx.clearedForestSet);
+  rollbackClearedForest(rollback.clearedForestTiles, maxRollback, ctx);
 }
 
 function canRollbackCompletedPlantUpgrade(
@@ -195,8 +160,7 @@ function canRollbackCompletedPlantUpgrade(
 ): rollback is VerifiedFacilityUpgradeRollback {
   if (rollback?.facilityId !== obj.id) return false;
   if (obj.status !== 'active' || obj.kind !== 'utility_plant') return false;
-  const isServerCancelled = ctx.serverCancelledIds?.has(prev.id) ?? false;
-  if (ctx.serverNow > prev.undoUntil && !isServerCancelled) return false;
+  if (!canStillUndo(prev, ctx)) return false;
   if (obj.level !== prev.toLevel) return false;
   return !doesRectOverlapOtherFacility(ctx.objectsMap, obj.id, {
     anchorX: rollback.fromAnchorX,
@@ -222,7 +186,7 @@ function cancelFacilityUpgradeConstruction(
   if (!canRollbackCompletedPlantUpgrade(prev, obj, rollback, ctx)) {
     return 0;
   }
-  ctx.objectsMap.set(prev.objectId, {
+  ctx.standing.replaceObject(obj, {
     ...obj,
     status: 'active',
     subtype: rollback.fromSubtype,
@@ -239,17 +203,14 @@ function cancelFacilityUpgradeConstruction(
 function cancelUpgradeConstruction(
   prev: SyncConstruction,
   ctx: ConstructionsCancelContext,
-  refund: number,
+  refundOf: RefundOf,
 ): number {
   const obj = ctx.objectsMap.get(prev.objectId);
   if (obj) {
-    return cancelFacilityUpgradeConstruction(prev, obj, ctx, refund);
+    return cancelFacilityUpgradeConstruction(prev, obj, ctx, refundOf(prev.paid));
   }
   const road = ctx.roadsMap.get(prev.objectId);
-  if (road) {
-    return cancelRoadUpgradeConstruction(prev, road, ctx, refund);
-  }
-  return 0;
+  return road ? cancelRoadUpgradeConstruction(prev, road, ctx, refundOf) : 0;
 }
 
 /** 判断工程是否为单独清林。 */
@@ -291,165 +252,35 @@ function cancelClearForestConstruction(ctx: ConstructionsCancelContext, refund: 
   return effectiveRefund;
 }
 
-function buildLocalRoadOccupancy(
-  tiles: readonly number[],
-  roadsMap: ReadonlyMap<number, SyncRoadSegment>,
-): MutableRoadOccupancy | undefined {
-  if (roadsMap.size === 0 || tiles.length === 0) {
-    return undefined;
-  }
-  const tileSet = new Set<number>(tiles);
-  const overlapping: SyncRoadSegment[] = [];
-  for (const other of roadsMap.values()) {
-    if (other.tiles.some((t) => tileSet.has(t))) {
-      overlapping.push(other);
-    }
-  }
-  return overlapping.length > 0 ? new MutableRoadOccupancy(overlapping) : undefined;
+/** 取消新建工程会不会拿掉这座设施；已经启用的只有服务端能取消。 */
+function isFacilityRemovable(
+  { id }: Pick<SyncConstruction, 'id'>,
+  { status }: SyncFacilityObject,
+  { serverCancelledIds }: ConstructionsCancelContext,
+): boolean {
+  return !isObjectOperational(status) || (serverCancelledIds?.has(id) ?? false);
 }
 
-function computeExistingSameLayerStaticUnitCost(
-  occupancy: MutableRoadOccupancy | undefined,
-  road: SyncRoadSegment,
-  tileIdx: number,
-  baseKind: 'flat' | 'slope' | 'bridge',
-  config: BalanceConfig,
-): number {
-  const existingSpec = occupancy?.getMaxExistingSameLayerSpec(road, tileIdx, config);
-  if (!existingSpec) return 0;
-  const oldKind = resolveRoadTileTerrainKind(
-    baseKind,
-    existingSpec.grade,
-    existingSpec.elevated,
-    EMPTY_TILE_ROAD_INFO,
-  );
-  return computeRoadTileUnitCost(existingSpec.grade, existingSpec.elevated, oldKind, config);
-}
-
-/** 取消的路经过的各格原有什么路；它自己付过钱的跨铁路桥也算上，比它后修的铁轨不算。 */
-function createCancelledRoadLookup(
-  road: SyncRoadSegment,
-  occupancy: MutableRoadOccupancy | undefined,
-  { railsMap, config }: Pick<ConstructionsCancelContext, 'railsMap' | 'config'>,
-): RoadOccupancyLookup {
-  const lookup = occupancy?.lookup ?? (() => EMPTY_TILE_ROAD_INFO);
-  if (!isGroundHighway(road)) return lookup;
-  const laidTiles = new Set(
-    road.tiles.filter((_, i) => occupancy?.getMaxExistingSameLayerSpec(road, i, config)),
-  );
-  const crossed = listTracksBefore(railsMap.values(), road.id);
-  return withOverpassTiles(
-    lookup,
-    findPaidOverpassTiles(road.tiles, crossed, (tile) => laidTiles.has(tile)),
-  );
-}
-
-/** 取消的路自己的造价，不含清林；它已经从 `roadsMap` 里移除。 */
-function computeRoadOnlyCostFloor(
-  road: SyncRoadSegment,
-  ctx: Pick<ConstructionsCancelContext, 'roadsMap' | 'railsMap' | 'terrain' | 'config'>,
-): number {
-  const { terrain, config } = ctx;
-  const flatUnit = computeRoadTileUnitCost(road.grade, road.elevated, 'flat', config);
-  const occupancy = buildLocalRoadOccupancy(road.tiles, ctx.roadsMap);
-  const lookup = createCancelledRoadLookup(road, occupancy, ctx);
-  let sum = Math.max(0, getEffectiveSegmentLength(road) - road.tiles.length) * flatUnit;
-  for (const [i, tile] of road.tiles.entries()) {
-    const baseKind = terrain ? resolveGroundBaseKind(terrain, tile) : 'flat';
-    const terrainKind = terrain
-      ? resolveRoadTileTerrainKind(baseKind, road.grade, road.elevated, lookup(tile))
-      : 'flat';
-    const newUnit = computeRoadTileUnitCost(road.grade, road.elevated, terrainKind, config);
-    const existingUnit = computeExistingSameLayerStaticUnitCost(
-      occupancy,
-      road,
-      i,
-      baseKind,
-      config,
-    );
-    sum += Math.max(0, newUnit - existingUnit);
-  }
-  return sum;
-}
-
-/** 退款超出工程本身造价的部分是清林费，按这部分折算要恢复的森林格数。 */
-function rollbackRefundedForest(
-  candidates: readonly number[],
-  refundedForestCost: number,
-  ctx: ConstructionsCancelContext,
-): void {
-  const perTile = ctx.config.money.clearForestPerTile;
-  if (refundedForestCost <= 0 || perTile <= 0) return;
-  rollbackClearedForest(
-    candidates,
-    ctx,
-    ceilDiv(refundedForestCost, perTile),
-    ctx.clearedForestSet,
-  );
-}
-
+/** 取消新建的设施；退款超出造价的部分是清林费，按这部分折算要恢复的森林格数。 */
 function cancelFacilityBuildConstruction(
   prev: SyncConstruction,
   obj: SyncFacilityObject,
   ctx: ConstructionsCancelContext,
   refund: number,
 ): number {
-  const isServerCancelled = ctx.serverCancelledIds?.has(prev.id) ?? false;
-  if (isObjectOperational(obj.status) && !isServerCancelled) {
-    return 0;
+  if (!isFacilityRemovable(prev, obj, ctx)) return 0;
+  deductRemovedStation(obj.id, ctx);
+  ctx.standing.removeObject(obj);
+  ctx.deletedObjectIds.add(obj.id);
+  const perTile = ctx.config.money.clearForestPerTile;
+  const refundedForest = refund - getFacilityBuildCost(obj, ctx.config);
+  if (perTile > 0 && refundedForest > 0) {
+    rollbackClearedForest(
+      collectFacilityClearedForestTiles(obj, ctx),
+      ceilDiv(refundedForest, perTile),
+      ctx,
+    );
   }
-  ctx.objectsMap.delete(prev.objectId);
-  rollbackRefundedForest(
-    collectFacilityClearedForestTiles(obj, ctx.clearedForestSet, ctx.terrain),
-    refund - getFacilityBuildCost(obj, ctx.config),
-    ctx,
-  );
-  return refund;
-}
-
-function cancelRoadBuildConstruction(
-  prev: SyncConstruction,
-  road: SyncRoadSegment,
-  ctx: ConstructionsCancelContext,
-  refund: number,
-): number {
-  ctx.roadsMap.delete(prev.objectId);
-  const roadOnlyCostFloor = computeRoadOnlyCostFloor(road, ctx);
-  const unrefundedPriorCredit = Math.max(0, roadOnlyCostFloor - prev.paid);
-  if (unrefundedPriorCredit > 0) {
-    recordCancelledBuildRoadTileCredits(road, unrefundedPriorCredit, ctx.cancelledRoadCredits);
-  }
-  rollbackRefundedForest(
-    collectPathClearedForestTiles(road.tiles, ctx.clearedForestSet, ctx.terrain),
-    refund - roadOnlyCostFloor,
-    ctx,
-  );
-  return refund;
-}
-
-function cancelRailBuildConstruction(
-  prev: SyncConstruction,
-  rail: SyncRailSegment,
-  ctx: ConstructionsCancelContext,
-): number {
-  ctx.railsMap.delete(prev.objectId);
-  const { duplicatedCost, trackCost } = computeRailCancelBasis(
-    rail,
-    [...ctx.railsMap.values()],
-    ctx.roadsMap.values(),
-    ctx.terrain,
-    ctx.config,
-  );
-  const refund = computeCancelRefund(
-    { ...prev, paid: Math.max(0, prev.paid - duplicatedCost) },
-    ctx.serverNow,
-    ctx.serverCancelledIds,
-  );
-  rollbackRefundedForest(
-    collectPathClearedForestTiles(rail.tiles, ctx.clearedForestSet, ctx.terrain),
-    refund - trackCost,
-    ctx,
-  );
   return refund;
 }
 
@@ -534,9 +365,7 @@ function cancelZoneUndoConstruction(
 ): number {
   const win = ctx.zoneUndoWindowsMap.get(prev.id);
   ctx.zoneUndoWindowsMap.delete(prev.id);
-  if (!win) return 0;
-  const isServerCancelled = ctx.serverCancelledIds?.has(prev.id) ?? false;
-  if (ctx.serverNow > win.undoUntil && !isServerCancelled) return 0;
+  if (!win || !canStillUndo({ id: prev.id, undoUntil: win.undoUntil }, ctx)) return 0;
   const acc = { waiver: 0, origZoneCost: 0, forestTiles: 0 };
   for (const run of win.runs) {
     accumulateZoneUndoRunRollback(run, ctx, acc);
@@ -549,69 +378,107 @@ function cancelZoneUndoConstruction(
   return Math.min(win.paid, acc.origZoneCost + refundedForestTiles * perTile);
 }
 
+/** 工程新建的设施；工程不是建设施时没有。 */
+function findBuiltFacility(
+  work: SyncConstruction,
+  { objectsMap, linesMap, zoneUndoWindowsMap }: ConstructionsCancelContext,
+): SyncFacilityObject | undefined {
+  const isBuildWork = work.kind === 'build' && !isClearForestConstruction(work);
+  if (!isBuildWork || linesMap.has(work.objectId) || zoneUndoWindowsMap.has(work.id)) {
+    return undefined;
+  }
+  return objectsMap.get(work.objectId);
+}
+
 function cancelBuildConstruction(
   prev: SyncConstruction,
   ctx: ConstructionsCancelContext,
   refund: number,
 ): number {
-  if (isClearForestConstruction(prev)) {
-    return cancelClearForestConstruction(ctx, refund);
-  }
-  if (ctx.zoneUndoWindowsMap.has(prev.id)) {
-    return cancelZoneUndoConstruction(prev, ctx);
-  }
-  const obj = ctx.objectsMap.get(prev.objectId);
-  if (obj) {
-    return cancelFacilityBuildConstruction(prev, obj, ctx, refund);
-  }
-  const road = ctx.roadsMap.get(prev.objectId);
-  if (road) {
-    return cancelRoadBuildConstruction(prev, road, ctx, refund);
-  }
-  const rail = ctx.railsMap.get(prev.objectId);
-  if (rail) {
-    return cancelRailBuildConstruction(prev, rail, ctx);
-  }
-  if (isZoneUndoWindowConstruction(prev, ctx)) {
-    return cancelZoneUndoConstruction(prev, ctx);
-  }
-  return 0;
+  if (isClearForestConstruction(prev)) return cancelClearForestConstruction(ctx, refund);
+  const obj = findBuiltFacility(prev, ctx);
+  return obj
+    ? cancelFacilityBuildConstruction(prev, obj, ctx, refund)
+    : cancelZoneUndoConstruction(prev, ctx);
 }
 
-function applySingleConstructionCancel(
+function cancelSingleConstruction(
   prev: SyncConstruction,
+  track: CancelledTrack | undefined,
   ctx: ConstructionsCancelContext,
 ): number {
-  if (prev.kind === 'demolish') {
-    return 0;
-  }
-  const refundOf = (paid: number): number =>
-    computeCancelRefund({ ...prev, paid }, ctx.serverNow, ctx.serverCancelledIds);
+  if (prev.kind === 'demolish') return 0;
+  const refundOf = (paid: number): number => computeCancelRefund({ ...prev, paid }, ctx);
   const line = ctx.linesMap.get(prev.objectId);
-  if (line) {
-    return cancelLineConstruction(prev, line, ctx, refundOf);
-  }
-  const refund = refundOf(prev.paid);
-  if (prev.kind === 'upgrade') {
-    return cancelUpgradeConstruction(prev, ctx, refund);
-  }
-  return cancelBuildConstruction(prev, ctx, refund);
+  if (line) return cancelLineConstruction(prev, line, ctx, refundOf);
+  if (track) return refundCancelledTrack(prev, track, ctx, refundOf);
+  if (prev.kind === 'upgrade') return cancelUpgradeConstruction(prev, ctx, refundOf);
+  return cancelBuildConstruction(prev, ctx, refundOf(prev.paid));
 }
 
-/** 逐个取消上报的工程，返回一共可以退的钱。 */
+/** 工程新修的路或铁轨；工程不是修路铺轨时没有。 */
+function findBuiltTrack(
+  { id, objectId, ...work }: SyncConstruction,
+  ctx: ConstructionsCancelContext,
+): CancelledTrack | undefined {
+  const isTrackWork = work.kind === 'build' && !isClearForestConstruction(work);
+  const belongsToOther =
+    ctx.zoneUndoWindowsMap.has(id) || ctx.objectsMap.has(objectId) || ctx.linesMap.has(objectId);
+  if (!isTrackWork || belongsToOther) return undefined;
+  const road = ctx.roadsMap.get(objectId);
+  if (road) return { kind: 'road', line: road };
+  const rail = ctx.railsMap.get(objectId);
+  return rail && { kind: 'rail', line: rail };
+}
+
+/**
+ * 空出全部要取消的路、铁轨和设施占的格子，返回按工程编号记下的路和铁轨；同一条线有几个工程时
+ * 只记第一个。
+ */
+function vacateCancelledTiles(
+  works: readonly SyncConstruction[],
+  ctx: ConstructionsCancelContext,
+): Map<number, CancelledTrack> {
+  const tracks = new Map<number, CancelledTrack>();
+  for (const work of works) {
+    const facility = findBuiltFacility(work, ctx);
+    if (facility && isFacilityRemovable(work, facility, ctx)) ctx.standing.vacateObject(facility);
+    const track = findBuiltTrack(work, ctx);
+    if (!track) continue;
+    if (track.kind === 'road') ctx.standing.removeRoad(track.line);
+    else ctx.standing.removeRail(track.line);
+    ctx.deletedObjectIds.add(track.line.id);
+    tracks.set(work.id, track);
+  }
+  return tracks;
+}
+
+/**
+ * 取消上报的工程，返回一共可以退的钱。
+ *
+ * 一起取消的几段路和设施共用的格子都会空出来，不能互相当成还占着，所以先空出格子再逐个退款。
+ * 路和铁轨先退：它们的清林费按还没恢复的森林格核对，设施只恢复剩下的格子。
+ */
 export function applyConstructionsCancel(
   ctx: ConstructionsCancelContext,
   clips: ClipCollector,
 ): number {
+  const works = [...ctx.cancelledIdSet].flatMap((id) => ctx.constructionsMap.get(id) ?? []);
+  if (works.length < ctx.cancelledIdSet.size) clips.add('UNKNOWN_CANCELLED_CONSTRUCTION');
+  const tracks = vacateCancelledTiles(works, ctx);
+  const ordered = [
+    ...works.filter(({ id }) => tracks.has(id)),
+    ...works.filter(({ id }) => !tracks.has(id)),
+  ];
   let validCancelRefund = 0;
-  for (const cancelId of ctx.cancelledIdSet) {
-    const prev = ctx.constructionsMap.get(cancelId);
-    if (!prev) {
-      clips.add('UNKNOWN_CANCELLED_CONSTRUCTION');
-      continue;
-    }
-    validCancelRefund += applySingleConstructionCancel(prev, ctx);
-    ctx.constructionsMap.delete(cancelId);
+  for (const { id } of ordered) {
+    const work = ctx.constructionsMap.get(id);
+    if (!work) continue;
+    validCancelRefund += cancelSingleConstruction(work, tracks.get(id), ctx);
+    ctx.constructionsMap.delete(id);
+  }
+  for (const { id, objectId } of ctx.constructionsMap.values()) {
+    if (ctx.deletedObjectIds.has(objectId)) ctx.constructionsMap.delete(id);
   }
   return validCancelRefund;
 }

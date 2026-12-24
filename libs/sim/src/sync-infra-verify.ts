@@ -15,6 +15,7 @@ import { OverpassLedger } from './sync-overpass';
 import { applyRailChanges } from './sync-rail-verify';
 import {
   collectNewRoadForestTiles,
+  isSameRoadLayer,
   markRemovedRoadForestCleared,
   MutableRoadOccupancy,
   recordRemovedRoadTileCredits,
@@ -23,11 +24,13 @@ import {
 import type { RemovedRoadTileCreditMap } from './sync-road-verify';
 import {
   addCostById,
-  deleteConstructionsForObject,
+  deleteConstructionsForObjects,
   MS_PER_SEC,
   sortedValuesById,
 } from './sync-verify-types';
 import type { ClipCollector } from './sync-verify-types';
+import { coversSameTiles } from './sync-work-ledger';
+import type { WorkLedgerBook } from './sync-work-ledger';
 import type { SimTerrainView } from './terrain-view';
 
 const MAX_ROADS_PER_CITY = 65_536;
@@ -38,6 +41,7 @@ export interface InfraApplyParams {
   railsMap: Map<number, SyncRailSegment>;
   objectsMap: ReadonlyMap<number, SyncFacilityObject>;
   constructionsMap: Map<number, SyncConstruction>;
+  ledgers: WorkLedgerBook;
   changes: SyncChanges;
   cityLevel: number;
   serverNow: number;
@@ -89,72 +93,29 @@ function findPendingRoadUpgradeConstruction(
   return matched;
 }
 
-function resolveRoadUpgradeCompletion(
-  params: {
-    verifiedRoad: SyncRoadSegment;
-    rawCostFloor: number;
-    prev: SyncRoadSegment;
-    activeUpgrade: SyncConstruction;
-    serverNow: number;
-    adSpeedups: Readonly<Record<number, number>>;
-  },
-  clips: ClipCollector,
-): { road: SyncRoadSegment; costFloor: number; completed: boolean } {
-  const speedupSec = Object.hasOwn(params.adSpeedups, params.activeUpgrade.id)
-    ? (params.adSpeedups[params.activeUpgrade.id] ?? 0)
-    : 0;
-  const minFinishAt = Math.max(
-    params.activeUpgrade.startedAt,
-    params.activeUpgrade.finishAt - speedupSec * MS_PER_SEC,
-  );
-  if (minFinishAt > params.serverNow) {
-    clips.add('PREMATURE_COMPLETION');
-    return {
-      road: { ...params.verifiedRoad, grade: params.prev.grade, elevated: params.prev.elevated },
-      costFloor: 0,
-      completed: false,
-    };
-  }
-  return {
-    road: params.verifiedRoad,
-    costFloor: Math.max(0, params.rawCostFloor - params.activeUpgrade.paid),
-    completed: true,
-  };
+function isRoadUpgradeDone(
+  { id, startedAt, finishAt }: SyncConstruction,
+  { serverNow, adSpeedups }: Pick<InfraApplyParams, 'serverNow' | 'adSpeedups'>,
+): boolean {
+  const speedupSec = Object.hasOwn(adSpeedups, id) ? (adSpeedups[id] ?? 0) : 0;
+  return Math.max(startedAt, finishAt - speedupSec * MS_PER_SEC) <= serverNow;
 }
 
-function settleVerifiedRoadWithPendingUpgrade(
-  params: InfraApplyParams,
-  verified: { road: SyncRoadSegment; costFloor: number },
+/** 上报的路，和这次上报完成的改建工程；工程还没到完工时刻时，路按原来的等级核对。 */
+function resolveReportedRoad(
+  reported: SyncRoadSegment,
   prev: SyncRoadSegment | undefined,
-  occupancy: MutableRoadOccupancy | undefined,
+  params: InfraApplyParams,
   clips: ClipCollector,
-): { road: SyncRoadSegment; costFloor: number } {
-  const activeUpgrade = prev
-    ? findPendingRoadUpgradeConstruction(params.constructionsMap, verified.road, prev)
-    : undefined;
-  if (!prev || !activeUpgrade) {
-    return verified;
+): { readonly road: SyncRoadSegment; readonly completed: SyncConstruction | undefined } {
+  const upgrade =
+    prev && findPendingRoadUpgradeConstruction(params.constructionsMap, reported, prev);
+  if (!prev || !upgrade || isRoadUpgradeDone(upgrade, params)) {
+    return { road: reported, completed: upgrade };
   }
-  const outcome = resolveRoadUpgradeCompletion(
-    {
-      verifiedRoad: verified.road,
-      rawCostFloor: verified.costFloor,
-      prev,
-      activeUpgrade,
-      serverNow: params.serverNow,
-      adSpeedups: params.adSpeedups,
-    },
-    clips,
-  );
-  if (outcome.completed) {
-    if (params.serverNow > activeUpgrade.undoUntil) {
-      params.constructionsMap.delete(activeUpgrade.id);
-    }
-  } else if (occupancy) {
-    occupancy.removeSegment(verified.road);
-    occupancy.addSegment(outcome.road);
-  }
-  return { road: outcome.road, costFloor: outcome.costFloor };
+  clips.add('PREMATURE_COMPLETION');
+  const { grade, elevated } = prev;
+  return { road: { ...reported, grade, elevated }, completed: undefined };
 }
 
 /** 本批道路逐段核对时共用的数据。 */
@@ -166,59 +127,93 @@ interface RoadBatchContext {
   readonly infraUncoveredForestById: Map<number, number>;
 }
 
-function processSingleRoadUpsert(
+/** 改建完工：工程付过的钱抵掉差价；过了撤销窗口，或者走向和付钱时不一样，工程就了结。 */
+function settleCompletedUpgrade(
+  completed: SyncConstruction,
   road: SyncRoadSegment,
+  costFloor: number,
+  { constructionsMap, ledgers, serverNow }: InfraApplyParams,
+): number {
+  if (serverNow > completed.undoUntil || !coversSameTiles(ledgers.get(completed.id), road)) {
+    constructionsMap.delete(completed.id);
+  }
+  return Math.max(0, costFloor - completed.paid);
+}
+
+function recordRoadForest(
+  road: SyncRoadSegment,
+  prev: SyncRoadSegment | undefined,
+  { terrain, preExistingCovered, requiredForestOut }: InfraApplyParams,
+  uncoveredForestById: Map<number, number>,
+): void {
+  if (!terrain || !preExistingCovered || !requiredForestOut) return;
+  const countBefore = requiredForestOut.size;
+  collectNewRoadForestTiles(road, prev, preExistingCovered, terrain, requiredForestOut);
+  addCostById(uncoveredForestById, road.id, requiredForestOut.size - countBefore);
+}
+
+/** 核对并写入一条路，返回造价下限；不合规则时返回 undefined。 */
+function processSingleRoadUpsert(
+  reported: SyncRoadSegment,
   params: InfraApplyParams,
   ctx: RoadBatchContext,
   clips: ClipCollector,
-): number {
-  const prev = params.roadsMap.get(road.id);
-  if (!prev && params.roadsMap.size >= MAX_ROADS_PER_CITY) {
-    clips.add('ROAD_REJECTED');
-    return 0;
-  }
+): number | undefined {
+  const { roadsMap, constructionsMap, ledgers } = params;
+  const prev = roadsMap.get(reported.id);
+  if (!prev && roadsMap.size >= MAX_ROADS_PER_CITY) return undefined;
+  const { road: resolved, completed } = resolveReportedRoad(reported, prev, params, clips);
   const verified = verifySingleRoadUpsert({
-    road,
+    road: resolved,
     prev,
     cityLevel: params.cityLevel,
     terrain: params.terrain,
     occupancy: ctx.occupancy,
     removedCredits: ctx.removedCredits,
-    crossedRails: ctx.overpasses.listRailsBefore(road),
+    crossedRails: ctx.overpasses.listRailsBefore(resolved),
     config: params.config,
   });
-  if (!verified.accepted) {
-    clips.add('ROAD_REJECTED');
-    return 0;
+  if (!verified.accepted) return undefined;
+  const { road, costFloor, extraCost, charges } = verified;
+  if (prev && isRoadGeometryOrSpecChanged(prev, road)) {
+    deleteSettledRoadUpgradesForRoad(constructionsMap, prev);
   }
-  if (prev && isRoadGeometryOrSpecChanged(prev, verified.road)) {
-    deleteSettledRoadUpgradesForRoad(params.constructionsMap, prev);
+  if (prev && !isSameRoadLayer(prev, road)) {
+    const nextTiles = new Set(road.tiles);
+    const movedTiles = prev.tiles.filter((tile) => nextTiles.has(tile));
+    ledgers.moveOffLayer(prev, movedTiles, ctx.infraBuildCostById);
   }
-  const settled = settleVerifiedRoadWithPendingUpgrade(
-    params,
-    verified,
-    prev,
-    ctx.occupancy,
-    clips,
-  );
-  if (params.terrain && params.preExistingCovered && params.requiredForestOut) {
-    const beforeCount = params.requiredForestOut.size;
-    collectNewRoadForestTiles(
-      settled.road,
-      prev,
-      params.preExistingCovered,
-      params.terrain,
-      params.requiredForestOut,
-    );
-    addCostById(
-      ctx.infraUncoveredForestById,
-      settled.road.id,
-      params.requiredForestOut.size - beforeCount,
-    );
+  recordRoadForest(road, prev, params, ctx.infraUncoveredForestById);
+  roadsMap.set(road.id, road);
+  if (completed) return settleCompletedUpgrade(completed, road, costFloor, params);
+  addCostById(ctx.infraBuildCostById, road.id, costFloor);
+  const level = encodeRoadLevelCode(road.grade, road.elevated);
+  ledgers.recordBuild(road.id, { level, extraCost, charges }, ctx.infraBuildCostById);
+  return costFloor;
+}
+
+/** 拆掉本批移除的路，返回可以抵给新路的旧格子。 */
+function removeRoads({
+  roadsMap,
+  constructionsMap,
+  changes,
+  terrain,
+  clearedForestSet,
+  initialRemovedRoadCredits,
+}: InfraApplyParams): RemovedRoadTileCreditMap {
+  const removedCredits: RemovedRoadTileCreditMap = new Map();
+  for (const [key, specs] of initialRemovedRoadCredits) {
+    removedCredits.set(key, [...specs]);
   }
-  addCostById(ctx.infraBuildCostById, settled.road.id, settled.costFloor);
-  params.roadsMap.set(settled.road.id, settled.road);
-  return settled.costFloor;
+  for (const id of changes.roadsRemove) {
+    const removed = roadsMap.get(id);
+    if (!removed) continue;
+    recordRemovedRoadTileCredits(removed, removedCredits);
+    markRemovedRoadForestCleared(removed, terrain, clearedForestSet);
+    roadsMap.delete(id);
+  }
+  deleteConstructionsForObjects(constructionsMap, changes.roadsRemove);
+  return removedCredits;
 }
 
 function applyRoadChanges(
@@ -226,20 +221,8 @@ function applyRoadChanges(
   shared: Omit<RoadBatchContext, 'occupancy' | 'removedCredits'>,
   clips: ClipCollector,
 ): { roadCostFloor: number; occupancy: MutableRoadOccupancy | undefined } {
-  const { roadsMap, constructionsMap, changes, terrain } = params;
-  const removedCredits: RemovedRoadTileCreditMap = new Map();
-  for (const [key, specs] of params.initialRemovedRoadCredits) {
-    removedCredits.set(key, [...specs]);
-  }
-  for (const id of changes.roadsRemove) {
-    const removed = roadsMap.get(id);
-    if (removed) {
-      recordRemovedRoadTileCredits(removed, removedCredits);
-      markRemovedRoadForestCleared(removed, terrain, params.clearedForestSet);
-    }
-    roadsMap.delete(id);
-    deleteConstructionsForObject(constructionsMap, id);
-  }
+  const { roadsMap, changes, terrain } = params;
+  const removedCredits = removeRoads(params);
   const needOccupancy =
     changes.roadsUpsert.length > 0 ||
     (terrain !== undefined && changes.constructionsUpsert.length > 0);
@@ -247,7 +230,9 @@ function applyRoadChanges(
   const ctx: RoadBatchContext = { ...shared, occupancy, removedCredits };
   let roadCostFloor = 0;
   for (const road of changes.roadsUpsert) {
-    roadCostFloor += processSingleRoadUpsert(road, params, ctx, clips);
+    const costFloor = processSingleRoadUpsert(road, params, ctx, clips);
+    if (costFloor === undefined) clips.add('ROAD_REJECTED');
+    roadCostFloor += costFloor ?? 0;
   }
   return { roadCostFloor, occupancy };
 }

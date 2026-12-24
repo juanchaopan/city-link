@@ -44,15 +44,35 @@ export class LineMaintenanceSum {
 export interface TilePrice {
   readonly unitCost: number;
   readonly prior: number;
+  /** 抵掉的部分来自同一批移除的旧线。 */
+  readonly isPriorRemoved: boolean;
+  /** 这一格同一层原来就有还在的线。 */
+  readonly wasHeld: boolean;
 }
 
-/** 一条线逐格补差价的总和；抵扣多出来的部分不退，也不能挪给别的格子。 */
-export function sumTileDeltaCost(
+/** 一条线在一格上付的差价。 */
+export interface TileCharge {
+  readonly tile: number;
+  readonly amount: number;
+  /** 靠同一批移除的旧线抵掉的造价；取消这条线时，这部分留给恢复回来的旧线。 */
+  readonly restorable: number;
+  /** 付钱时这一格同一层已经有别的线，这笔钱是在那条线的造价以外另付的。 */
+  readonly wasHeld: boolean;
+}
+
+/** 一条线逐格付的差价；抵扣多出来的部分不退，也不能挪给别的格子。 */
+export function chargeTiles(
   tiles: readonly number[],
   priceTile: (tile: number, index: number) => TilePrice,
-): number {
-  return tiles.reduce((sum, tile, index) => {
-    const { unitCost, prior } = priceTile(tile, index);
-    return sum + Math.max(0, unitCost - prior);
-  }, 0);
+): TileCharge[] {
+  return tiles.map((tile, index) => {
+    const { unitCost, prior, isPriorRemoved, wasHeld } = priceTile(tile, index);
+    const covered = Math.min(unitCost, prior);
+    return { tile, amount: unitCost - covered, restorable: isPriorRemoved ? covered : 0, wasHeld };
+  });
+}
+
+/** 各格差价的总和。 */
+export function sumCharges(charges: readonly TileCharge[]): number {
+  return charges.reduce((sum, { amount }) => sum + amount, 0);
 }

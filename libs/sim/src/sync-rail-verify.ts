@@ -15,7 +15,8 @@ import type {
 import { BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { mulDivFloor } from './fixed-math';
-import { sumTileDeltaCost } from './line-billing';
+import { chargeTiles, sumCharges } from './line-billing';
+import type { TileCharge } from './line-billing';
 import { buildRoadLayer, canCrossStraight } from './rail-crossing';
 import type { CrossedLines, RoadLayer } from './rail-crossing';
 import { buildRailLayout, forEachPathEdge, tileEdgeKey } from './rail-network';
@@ -28,25 +29,20 @@ import {
   resolveRoadTileTerrainKind,
 } from './road-geometry';
 import { getEffectiveSegmentLength } from './sync-costs';
-import {
-  collectTrackFootprint,
-  findPaidOverpassTiles,
-  isGroundHighway,
-  listTracksBefore,
-} from './sync-overpass';
+import { findPaidOverpassTiles, isGroundHighway } from './sync-overpass';
 import type { OverpassLedger } from './sync-overpass';
 import { collectNewRoadForestTiles, markRemovedRoadForestCleared } from './sync-road-verify';
-import {
-  addCostById,
-  deleteConstructionsForObject,
-  MAP_GRID_SIZE,
-  type ClipCollector,
-} from './sync-verify-types';
+import { addCostById, deleteConstructionsForObjects, MAP_GRID_SIZE } from './sync-verify-types';
+import type { ClipCollector } from './sync-verify-types';
+import { RAIL_LEVEL_CODE } from './sync-work-ledger';
+import type { WorkLedgerBook } from './sync-work-ledger';
 import { isRiverAt, isSlopeTile, isWaterAt, tileXOf, tileYOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
 import { listRectTiles } from './transit-lines';
 
 const MAX_RAILS_PER_CITY = 65_536;
+/** 全城铁轨的格数加起来的上限，重叠的重复算；每批都要扫一遍全城的铁轨。 */
+const MAX_RAIL_TILES_PER_CITY = 262_144;
 
 /** 铁轨占的格子和工期都按地面高速的算法处理，借用道路的清林和工期规则时换成这个样子。 */
 export function toRoadShape(rail: SyncRailSegment): SyncRoadSegment {
@@ -92,51 +88,6 @@ function createRailTilePricer(
   };
 }
 
-/** 取消一段在建铁轨时要扣的和要保留的部分。 */
-export interface RailCancelBasis {
-  /** 又被别的铁轨整段盖住的格子原来的造价；铁轨还在，这部分不退。 */
-  readonly duplicatedCost: number;
-  /** 这一段自己的铺轨造价，不含清林。 */
-  readonly trackCost: number;
-}
-
-/**
- * 核算取消在建铁轨的退款基数。
- *
- * 正常铺轨不会重复铺两格之间的同一段，所以和别的铁轨共用一条边、或被单独一格的铁轨盖住，
- * 只可能是换编号重报过；交汇点共用一格是正常的，不扣。
- */
-export function computeRailCancelBasis(
-  rail: SyncRailSegment,
-  others: readonly SyncRailSegment[],
-  roads: Iterable<SyncRoadSegment>,
-  terrain: SimTerrainView | undefined,
-  config: BalanceConfig,
-): RailCancelBasis {
-  const laid = collectTrackFootprint(others);
-  const ownTiles = new Set(rail.tiles);
-  const singleTiles = others.flatMap(({ tiles }) => (tiles.length === 1 ? tiles : []));
-  const duplicated = new Set(singleTiles.filter((tile) => ownTiles.has(tile)));
-  forEachPathEdge(rail.tiles, (from, to) => {
-    if (!laid.edges.has(tileEdgeKey(from, to))) return;
-    duplicated.add(from);
-    duplicated.add(to);
-  });
-  const priceOf = createRailTilePricer(rail.tiles, {
-    terrain,
-    highways: listTracksBefore([...roads].filter(isGroundHighway), rail.id),
-    isLaid: (tile) => laid.tiles.has(tile),
-    config,
-  });
-  let duplicatedCost = 0;
-  let trackCost = 0;
-  for (const tile of ownTiles) {
-    if (duplicated.has(tile)) duplicatedCost += priceOf(tile);
-    if (!laid.tiles.has(tile)) trackCost += priceOf(tile);
-  }
-  return { duplicatedCost, trackCost };
-}
-
 /** 核对一批铁轨改动所需的城市状态。 */
 export interface RailApplyParams {
   readonly railsMap: Map<number, SyncRailSegment>;
@@ -144,6 +95,7 @@ export interface RailApplyParams {
   readonly roadsMap: ReadonlyMap<number, SyncRoadSegment>;
   readonly objectsMap: ReadonlyMap<number, SyncFacilityObject>;
   readonly constructionsMap: Map<number, SyncConstruction>;
+  readonly ledgers: WorkLedgerBook;
   readonly changes: SyncChanges;
   readonly cityLevel: number;
   readonly terrain: SimTerrainView | undefined;
@@ -158,6 +110,8 @@ interface RailBatchContext {
   /** 已经付过钱的格子和相邻边，随本批接受的铁轨增加。 */
   readonly paidTiles: Set<number>;
   readonly paidEdges: Set<number>;
+  /** 全城铁轨现在的格数。 */
+  readonly tileCount: { value: number };
   /** 移除旧段以后仍在的铁轨。 */
   readonly standing: RailLayout;
   /** 本批全部改动生效以后的铁轨。 */
@@ -174,9 +128,10 @@ function createRailBatchContext(
   overpasses: OverpassLedger,
 ): RailBatchContext {
   const { railsMap, roadsMap, objectsMap, changes } = params;
+  const rails = [...railsMap.values()];
   const ground = [...roadsMap.values()].filter(({ elevated }) => !elevated);
   const upsertIds = new Set(changes.railsUpsert.map(({ id }) => id));
-  const untouched = [...railsMap.values()].filter(({ id }) => !upsertIds.has(id));
+  const untouched = rails.filter(({ id }) => !upsertIds.has(id));
   const removedObjectIds = new Set(changes.objectsRemove);
   const facilities = [...objectsMap.values()].filter(({ id }) => !removedObjectIds.has(id));
   const tilesOf = (lines: readonly { readonly tiles: number[] }[]): number[][] =>
@@ -185,7 +140,8 @@ function createRailBatchContext(
     params,
     paidTiles: new Set(overpasses.railBaseline.tiles),
     paidEdges: new Set(overpasses.railBaseline.edges),
-    standing: buildRailLayout(tilesOf([...railsMap.values()])),
+    tileCount: { value: rails.reduce((sum, { tiles }) => sum + tiles.length, 0) },
+    standing: buildRailLayout(tilesOf(rails)),
     combined: buildRailLayout(tilesOf([...untouched, ...changes.railsUpsert])),
     normalRoads: buildRoadLayer(tilesOf(ground.filter(({ grade }) => grade !== 'highway'))),
     highways: buildRoadLayer(tilesOf(ground.filter(isGroundHighway))),
@@ -251,12 +207,20 @@ function isTerrainPassable(tiles: readonly number[], ctx: RailBatchContext): boo
   ).valid;
 }
 
+/** 全城还放不放得下这一段：段数和格数都有上限。 */
+function hasRoomFor(rail: SyncRailSegment, ctx: RailBatchContext): boolean {
+  const { railsMap } = ctx.params;
+  const prev = railsMap.get(rail.id);
+  if (!prev && railsMap.size >= MAX_RAILS_PER_CITY) return false;
+  const addedTiles = rail.tiles.length - (prev?.tiles.length ?? 0);
+  return addedTiles <= 0 || ctx.tileCount.value + addedTiles <= MAX_RAIL_TILES_PER_CITY;
+}
+
 function isRailAllowed(rail: SyncRailSegment, ctx: RailBatchContext): boolean {
-  const { railsMap, cityLevel } = ctx.params;
-  if (!railsMap.has(rail.id) && railsMap.size >= MAX_RAILS_PER_CITY) return false;
+  if (!hasRoomFor(rail, ctx)) return false;
   if (isAlreadyLaid(rail.tiles, ctx)) return true;
   return (
-    cityLevel >= RAIL_UNLOCK_LEVEL &&
+    ctx.params.cityLevel >= RAIL_UNLOCK_LEVEL &&
     isContinuousPath(rail.tiles) &&
     rail.tiles.every((tile) => ctx.paidTiles.has(tile) || canLayTile(tile, ctx)) &&
     isTerrainPassable(rail.tiles, ctx)
@@ -275,67 +239,76 @@ function computeExtraLengthCost(
   return added * config.money.transportInfra.railTrack.buildCost;
 }
 
-function chargeRail(rail: SyncRailSegment, ctx: RailBatchContext): number {
+function chargeRail(rail: SyncRailSegment, ctx: RailBatchContext): TileCharge[] {
   const { terrain, config } = ctx.params;
-  if (rail.tiles.every((tile) => ctx.paidTiles.has(tile))) return 0;
+  if (rail.tiles.every((tile) => ctx.paidTiles.has(tile))) return [];
   const priceOf = createRailTilePricer(rail.tiles, {
     terrain,
     highways: ctx.listHighwaysBefore(rail.id),
     isLaid: (tile) => ctx.paidTiles.has(tile),
     config,
   });
-  return sumTileDeltaCost(rail.tiles, (tile) => {
+  return chargeTiles(rail.tiles, (tile) => {
     const unitCost = priceOf(tile);
-    const prior = ctx.paidTiles.has(tile) ? unitCost : 0;
+    const wasHeld = ctx.paidTiles.has(tile);
     ctx.paidTiles.add(tile);
-    return { unitCost, prior };
+    return { unitCost, prior: wasHeld ? unitCost : 0, isPriorRemoved: false, wasHeld };
   });
 }
 
-/** 核对并写入一批铁轨改动，返回造价下限；不合规则的段不写入。造价和清林格数记进两张按编号的表。 */
+/** 核对通过的一段铁轨：收钱、记清林，写进城市。返回造价。 */
+function acceptRail(rail: SyncRailSegment, ctx: RailBatchContext, out: RailApplyOutput): number {
+  const { railsMap, ledgers, terrain, preExistingCovered, requiredForestOut, config } = ctx.params;
+  const prev = railsMap.get(rail.id);
+  const charges = chargeRail(rail, ctx);
+  const extraCost = computeExtraLengthCost(rail, prev, config);
+  const cost = sumCharges(charges) + extraCost;
+  forEachPathEdge(rail.tiles, (from, to) => ctx.paidEdges.add(tileEdgeKey(from, to)));
+  if (terrain && preExistingCovered && requiredForestOut) {
+    const countBefore = requiredForestOut.size;
+    collectNewRoadForestTiles(
+      toRoadShape(rail),
+      prev && toRoadShape(prev),
+      preExistingCovered,
+      terrain,
+      requiredForestOut,
+    );
+    addCostById(out.uncoveredForestById, rail.id, requiredForestOut.size - countBefore);
+  }
+  addCostById(out.buildCostById, rail.id, cost);
+  ledgers.recordBuild(rail.id, { level: RAIL_LEVEL_CODE, extraCost, charges }, out.buildCostById);
+  ctx.tileCount.value += rail.tiles.length - (prev?.tiles.length ?? 0);
+  railsMap.set(rail.id, { ...rail, length: getEffectiveSegmentLength(rail) });
+  return cost;
+}
+
+/** 按铁轨编号记下的造价和要清的森林格数。 */
+export interface RailApplyOutput {
+  readonly buildCostById: Map<number, number>;
+  readonly uncoveredForestById: Map<number, number>;
+}
+
+/** 核对并写入一批铁轨改动，返回造价下限；不合规则的段不写入。造价和清林格数记进 `out`。 */
 export function applyRailChanges(
   params: RailApplyParams,
   overpasses: OverpassLedger,
-  out: {
-    readonly buildCostById: Map<number, number>;
-    readonly uncoveredForestById: Map<number, number>;
-  },
+  out: RailApplyOutput,
   clips: ClipCollector,
 ): number {
-  const { railsMap, constructionsMap, changes, terrain, requiredForestOut } = params;
+  const { railsMap, constructionsMap, changes, terrain } = params;
   for (const id of changes.railsRemove) {
     const removed = railsMap.get(id);
-    if (removed) {
-      markRemovedRoadForestCleared(toRoadShape(removed), terrain, params.clearedForestSet);
-    }
+    if (!removed) continue;
+    markRemovedRoadForestCleared(toRoadShape(removed), terrain, params.clearedForestSet);
     railsMap.delete(id);
-    deleteConstructionsForObject(constructionsMap, id);
   }
+  deleteConstructionsForObjects(constructionsMap, changes.railsRemove);
   if (changes.railsUpsert.length === 0) return 0;
   const ctx = createRailBatchContext(params, overpasses);
   let costFloor = 0;
   for (const rail of changes.railsUpsert) {
-    if (!isRailAllowed(rail, ctx)) {
-      clips.add('RAIL_REJECTED');
-      continue;
-    }
-    const prev = railsMap.get(rail.id);
-    const cost = chargeRail(rail, ctx) + computeExtraLengthCost(rail, prev, params.config);
-    forEachPathEdge(rail.tiles, (from, to) => ctx.paidEdges.add(tileEdgeKey(from, to)));
-    if (terrain && params.preExistingCovered && requiredForestOut) {
-      const countBefore = requiredForestOut.size;
-      collectNewRoadForestTiles(
-        toRoadShape(rail),
-        prev && toRoadShape(prev),
-        params.preExistingCovered,
-        terrain,
-        requiredForestOut,
-      );
-      addCostById(out.uncoveredForestById, rail.id, requiredForestOut.size - countBefore);
-    }
-    addCostById(out.buildCostById, rail.id, cost);
-    costFloor += cost;
-    railsMap.set(rail.id, { ...rail, length: getEffectiveSegmentLength(rail) });
+    if (isRailAllowed(rail, ctx)) costFloor += acceptRail(rail, ctx, out);
+    else clips.add('RAIL_REJECTED');
   }
   return costFloor;
 }
