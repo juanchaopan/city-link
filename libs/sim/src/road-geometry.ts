@@ -474,6 +474,7 @@ export function isSegmentCollinearWithPlanAtTile(
 /**
  * 判断高速路径在 `index` 处是否属于同高程既有高速的续接或共线重合格：
  * 单格规划、端点对端点续接（允许 90°/45° 拐弯）或前后邻接方向与既有同高程位掩码共线。
+ * 走到这一格又原路返回的，这一格也是端点。
  */
 export function isSameElevationHighwayContinuationAtTile(
   tiles: readonly number[],
@@ -482,7 +483,8 @@ export function isSameElevationHighwayContinuationAtTile(
   existingDirMask: number,
 ): boolean {
   if (tiles.length <= 1) return true;
-  const isPlanEndpoint = index === 0 || index === tiles.length - 1;
+  const isPlanEndpoint =
+    index === 0 || index === tiles.length - 1 || tiles[index - 1] === tiles[index + 1];
   if (isPlanEndpoint && hasExistingEndpoint) return true;
   return isPlanTileCollinearWithDirMask(tiles, index, existingDirMask);
 }

@@ -62,17 +62,21 @@ export interface TileCharge {
   readonly wasHeld: boolean;
 }
 
-/** 一条线逐格付的差价；抵扣多出来的部分不退，也不能挪给别的格子。这条线付过钱的格子再次经过时不收。 */
+/**
+ * 一条线逐格付的差价；抵扣多出来的部分不退，也不能挪给别的格子。
+ *
+ * 这条线付过钱的格子，和用移除的旧线抵过的格子，再次经过时免费，别的旧线留着抵给别的新线。
+ */
 export function chargeTiles(
   tiles: readonly number[],
   priceTile: (tile: number, index: number) => TilePrice,
 ): TileCharge[] {
   const paidTiles = new Set<number>();
   return tiles.map((tile, index) => {
-    const { unitCost, prior, isPriorRemoved, wasHeld } = priceTile(tile, index);
     if (paidTiles.has(tile)) return { tile, amount: 0, restorable: 0, wasHeld: true };
+    const { unitCost, prior, isPriorRemoved, wasHeld } = priceTile(tile, index);
     const covered = Math.min(unitCost, prior);
-    if (unitCost > covered) paidTiles.add(tile);
+    if (unitCost > covered || isPriorRemoved) paidTiles.add(tile);
     return { tile, amount: unitCost - covered, restorable: isPriorRemoved ? covered : 0, wasHeld };
   });
 }

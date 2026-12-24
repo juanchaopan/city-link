@@ -199,6 +199,7 @@ class SubRunCollector {
  *
  * 高速只有首尾相接才共用路面，从另一截中间穿过要另付造价；同一笔里重复的格子只付一次，
  * 所以在别的截也经过的格子处断开，两边都带上那一格，造价算在前一边。
+ * 绕回来和自己相交的一截断开以后，断出来的几段又会共用格子，所以要接着断，直到只在两头共用。
  */
 function joinHighwayRunsEndToEnd(runs: readonly PlannedSubRun[]): PlannedSubRun[] {
   const runCount = new Map<number, number>();
@@ -208,7 +209,7 @@ function joinHighwayRunsEndToEnd(runs: readonly PlannedSubRun[]): PlannedSubRun[
       runCount.set(tileIndex, (runCount.get(tileIndex) ?? 0) + 1);
     }
   }
-  return runs.flatMap((run): PlannedSubRun[] => {
+  const joined = runs.flatMap((run): PlannedSubRun[] => {
     if (run.kind !== 'build') return [run];
     const pieces: PlannedRoadTile[][] = [[]];
     run.tiles.forEach((tile, i) => {
@@ -220,6 +221,7 @@ function joinHighwayRunsEndToEnd(runs: readonly PlannedSubRun[]): PlannedSubRun[
     });
     return pieces.map((tiles) => ({ kind: 'build', tiles }));
   });
+  return joined.length === runs.length ? joined : joinHighwayRunsEndToEnd(joined);
 }
 
 /** 按每格的处理方式把规划分成几截。 */

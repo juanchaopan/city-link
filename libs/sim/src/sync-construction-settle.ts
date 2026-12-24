@@ -9,6 +9,7 @@ import type {
 } from '@city-link/protocol';
 import { encodeRoadLevelCode } from './road-geometry';
 import { isZoneUndoWindowConstruction } from './sync-construction-cancel';
+import type { HeldUpgrades } from './sync-held-upgrades';
 import { listStationsFundedBy } from './sync-transit-construction';
 import { addCostById } from './sync-verify-types';
 import type { VerifiedFacilityUpgradeRollback } from './verified-codec';
@@ -46,7 +47,7 @@ function isSettledLineWork(
   );
 }
 
-/** 删掉已经完工、撤销窗口也过了的工程。 */
+/** 删掉已经完工、撤销窗口也过了的工程；`held` 里还没到完工时刻的改建留着。 */
 export function pruneExpiredSettledConstructions(
   constructionsMap: Map<number, SyncConstruction>,
   entityMaps: {
@@ -55,11 +56,13 @@ export function pruneExpiredSettledConstructions(
     railsMap: ReadonlyMap<number, SyncRailSegment>;
     linesMap: ReadonlyMap<number, SyncTransitLine>;
   },
+  held: HeldUpgrades,
   serverNow: number,
 ): void {
   for (const [id, c] of constructionsMap.entries()) {
     if (
       serverNow > c.undoUntil &&
+      !held.has(id) &&
       (isSettledRoadUpgrade(c, entityMaps.roadsMap) ||
         isSettledFacilityUpgrade(c, entityMaps.objectsMap) ||
         isSettledLineWork(c, entityMaps.linesMap) ||
@@ -70,17 +73,16 @@ export function pruneExpiredSettledConstructions(
   }
 }
 
-/** 删掉一段路上已经体现在等级里的改建工程。 */
-export function deleteSettledRoadUpgradesForRoad(
-  constructionsMap: Map<number, SyncConstruction>,
-  prev: SyncRoadSegment,
-): void {
-  const prevLevel = encodeRoadLevelCode(prev.grade, prev.elevated);
-  for (const [id, c] of constructionsMap.entries()) {
-    if (c.objectId === prev.id && c.kind === 'upgrade' && c.toLevel === prevLevel) {
-      constructionsMap.delete(id);
-    }
-  }
+/** 一段路上已经体现在等级里的改建工程。 */
+export function listSettledRoadUpgrades(
+  constructionsMap: ReadonlyMap<number, SyncConstruction>,
+  road: SyncRoadSegment,
+): SyncConstruction[] {
+  const level = encodeRoadLevelCode(road.grade, road.elevated);
+  return [...constructionsMap.values()].filter(
+    ({ objectId, kind, toLevel }) =>
+      objectId === road.id && kind === 'upgrade' && toLevel === level,
+  );
 }
 
 /** 删掉找不到对应工程或设施的升级回滚记录；升级已经完工、过了撤销窗口的，连同工程一起删掉。 */

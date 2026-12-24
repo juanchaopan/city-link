@@ -18,6 +18,7 @@ import {
   classifyRoadPath,
   computeRoadTileUnitCost,
   EMPTY_TILE_ROAD_INFO,
+  encodeRoadLevelCode,
   getRoadUnlockLevel,
   isSameElevationHighwayContinuationAtTile,
   resolveRoadTileTerrainKind,
@@ -296,6 +297,10 @@ export function isSameRoadLayer(a: RoadSpec, b: RoadSpec): boolean {
   return roadLayerTileKey(a.grade, a.elevated, 0) === roadLayerTileKey(b.grade, b.elevated, 0);
 }
 
+function isSameRoadSpec(a: RoadSpec, b: RoadSpec): boolean {
+  return a.grade === b.grade && a.elevated === b.elevated;
+}
+
 function pushRemovedTileCredit(
   credits: RemovedRoadTileCreditMap,
   key: number,
@@ -307,6 +312,16 @@ function pushRemovedTileCredit(
   } else {
     credits.set(key, [spec]);
   }
+}
+
+/** 本批移除的旧路里，这一格有没有和 `spec` 同样等级、还没抵给别的新路的。 */
+export function hasRemovedRoad(
+  credits: RemovedRoadTileCreditMap,
+  spec: RoadSpec,
+  tile: number,
+): boolean {
+  const bucket = credits.get(roadLayerTileKey(spec.grade, spec.elevated, tile)) ?? [];
+  return bucket.some((removed) => !removed.creditBudget && isSameRoadSpec(removed, spec));
 }
 
 /** 记录本批 `roadsRemove` 中原已核路段各格的历史规格，供拆分和合并旧段时逐次抵扣；两次经过同一格的旧段留两张。 */
@@ -377,6 +392,8 @@ export function isRoadUpsertLevelAllowed(
 interface CreditCandidateRank {
   readonly effectiveCredit: number;
   readonly isUnlimited: boolean;
+  /** 抵得一样多时先用等级低的旧路，等级高的留给更贵的新路。 */
+  readonly level: number;
   readonly rawOldUnitCost: number;
   readonly remainingBudget: number;
 }
@@ -391,6 +408,7 @@ function rankRemovedCreditCandidate(
   return {
     effectiveCredit,
     isUnlimited: spec.creditBudget === undefined,
+    level: encodeRoadLevelCode(spec.grade, spec.elevated),
     rawOldUnitCost,
     remainingBudget: spec.creditBudget ? Math.max(0, spec.creditBudget.value) : 0,
   };
@@ -403,9 +421,7 @@ function isBetterRemovedCreditRank(cand: CreditCandidateRank, best: CreditCandid
   if (cand.isUnlimited !== best.isUnlimited) {
     return cand.isUnlimited;
   }
-  if (cand.rawOldUnitCost !== best.rawOldUnitCost) {
-    return cand.rawOldUnitCost < best.rawOldUnitCost;
-  }
+  if (cand.level !== best.level) return cand.level < best.level;
   return cand.remainingBudget > best.remainingBudget;
 }
 
@@ -518,10 +534,6 @@ interface RoadDeltaCostParams {
   readonly occupancy: MutableRoadOccupancy | undefined;
   readonly removedCredits: RemovedRoadTileCreditMap | undefined;
   readonly config: BalanceConfig;
-}
-
-function isSameRoadSpec(a: RoadSpec, b: RoadSpec): boolean {
-  return a.grade === b.grade && a.elevated === b.elevated;
 }
 
 /** 查一格同一层原来有没有还在的路，这条路自己原来的格子也算。 */
@@ -654,6 +666,22 @@ export interface RoadUpgradeCosts {
   /** 上报长度比格数多出来的部分要补的差价。 */
   readonly extraCost: number;
   readonly charges: readonly TileCharge[];
+  /** 别的路已经修到这个等级的格子。 */
+  readonly laidTiles: ReadonlySet<number>;
+}
+
+/** 一条路经过的格子里，别的路已经修到同样等级的。 */
+function listTilesLaidByOthers(
+  road: SyncRoadSegment,
+  occupancy: MutableRoadOccupancy,
+  config: BalanceConfig,
+): ReadonlySet<number> {
+  const level = encodeRoadLevelCode(road.grade, road.elevated);
+  const laidTiles = road.tiles.filter((_, i) => {
+    const other = occupancy.getMaxExistingSameLayerSpec(road, i, config);
+    return other !== undefined && encodeRoadLevelCode(other.grade, other.elevated) >= level;
+  });
+  return new Set(laidTiles);
 }
 
 /** 计算既有路段升级至目标规格的全造价与差价（历史旧单价严格按不可变地形核算）。 */
@@ -675,20 +703,21 @@ export function computeRoadUpgradeCosts(params: {
   const extraLen = Math.max(0, getEffectiveSegmentLength(road) - road.tiles.length);
   const extraCost = extraLen * Math.max(0, nextFlat - flatCostOf(road));
   const isUpgradeInLayer = isSameRoadLayer(road, target);
-  const summarize = (fullTilesCost: number, charges: readonly TileCharge[]): RoadUpgradeCosts => ({
+  const summarize = (
+    fullTilesCost: number,
+    charges: readonly TileCharge[],
+    laidTiles: ReadonlySet<number>,
+  ): RoadUpgradeCosts => ({
     fullCost: extraLen * nextFlat + fullTilesCost,
     deltaCost: extraCost + sumCharges(charges),
     extraCost,
     charges,
+    laidTiles,
   });
   if (!terrain || !occupancy) {
-    const charges = chargeTiles(road.tiles, () => ({
-      unitCost: nextFlat,
-      prior: flatCostOf(road),
-      isPriorRemoved: false,
-      wasHeld: isUpgradeInLayer,
-    }));
-    return summarize(new Set(road.tiles).size * nextFlat, charges);
+    const price = { unitCost: nextFlat, prior: flatCostOf(road), isPriorRemoved: false };
+    const charges = chargeTiles(road.tiles, () => ({ ...price, wasHeld: isUpgradeInLayer }));
+    return summarize(new Set(road.tiles).size * nextFlat, charges, new Set());
   }
   const overpassTiles = findPaidOverpassTiles(road.tiles, params.crossedRails, () => false);
   occupancy.removeSegment(road);
@@ -712,8 +741,9 @@ export function computeRoadUpgradeCosts(params: {
         isUpgradeInLayer || occupancy.getTopSameLayerSpec(target, tile, config) !== undefined,
     };
   });
+  const laidTiles = listTilesLaidByOthers({ ...road, ...target }, occupancy, config);
   occupancy.addSegment(road);
-  return summarize(sumFullCost(tiles), charges);
+  return summarize(sumFullCost(tiles), charges, laidTiles);
 }
 
 /** 单条 `roadsUpsert` 核验结果。 */

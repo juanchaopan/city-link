@@ -190,6 +190,82 @@ const finishUpgrade: Operation = ({ target, random }) => {
   return road ? { roadsUpsert: [{ ...road, ...ROAD_SPECS[toLevel - 1] }] } : {};
 };
 
+/** 两行之间绕一圈的闭环，绕行方向和起点随意。 */
+const layLoop: Operation = (run) => {
+  const { random } = run;
+  const from = LEFT + random.below(4);
+  const to = from + 2 + random.below(4);
+  const corners: Point[] = [
+    [from, ROWS[0]],
+    [to, ROWS[0]],
+    [to, ROWS[1]],
+    [from, ROWS[1]],
+  ];
+  if (random.below(2) === 0) corners.reverse();
+  const first = random.below(corners.length);
+  const path = [...corners.slice(first), ...corners.slice(0, first + 1)];
+  const id = pickId(run);
+  if (random.below(3) === 0) {
+    return { railsUpsert: [makeRail(id, ...path)], constructionsUpsert: [workFor(run, id)] };
+  }
+  const { grade, elevated } = random.pick(ROAD_SPECS);
+  const road = { ...makeRoad(id, grade, ...path), elevated };
+  return { roadsUpsert: [road], constructionsUpsert: [workFor(run, id)] };
+};
+
+/** 闭环换一格起头，有时顺便换编号或等级。 */
+const rotateLoop: Operation = (run) => {
+  const { random, target } = run;
+  const loops = target.server.verified.roads.filter(
+    ({ tiles }) => tiles.length > 3 && tiles[0] === tiles.at(-1),
+  );
+  if (loops.length === 0) return layLoop(run);
+  const loop = random.pick(loops);
+  const ring = loop.tiles.slice(1);
+  const first = random.below(ring.length);
+  const tiles = [...ring.slice(first), ...ring.slice(0, first + 1)];
+  const spec = random.below(3) === 0 ? random.pick(ROAD_SPECS) : {};
+  if (random.below(2) === 0) return { roadsUpsert: [{ ...loop, ...spec, tiles }] };
+  return { roadsRemove: [loop.id], roadsUpsert: [{ ...loop, ...spec, tiles, id: pickId(run) }] };
+};
+
+/** 动工几条改建，不等到完工时刻。 */
+const upgradeSlowly: Operation = (run) => {
+  const { roads } = run.target.server.verified;
+  const toLevel = 2 + run.random.below(3);
+  return {
+    constructionsUpsert: roads
+      .filter(() => run.random.below(3) > 0)
+      .map(({ id }) => workFor(run, id, { kind: 'upgrade', fromLevel: 1, toLevel })),
+  };
+};
+
+/** 接起来的两段格子；接不上时原样返回第一段。 */
+function joinTiles(a: SyncRoadSegment, b: SyncRoadSegment): number[] {
+  if (a.tiles.at(-1) === b.tiles[0]) return [...a.tiles, ...b.tiles.slice(1)];
+  if (a.tiles[0] === b.tiles.at(-1)) return [...b.tiles, ...a.tiles.slice(1)];
+  const last = a.tiles.at(-1) ?? 0;
+  return b.tiles[0] === last + 1 ? [...a.tiles, ...b.tiles] : a.tiles;
+}
+
+/** 两条路合成一条：编号留用其中一个或者换新的，等级照其中一条或者照正在改建的等级报。 */
+const mergeRoads: Operation = (run) => {
+  const { random, target } = run;
+  const { roads, constructions } = target.server.verified;
+  if (roads.length < 2) return {};
+  const [a, b] = [random.pick(roads), random.pick(roads)];
+  if (a.id === b.id) return {};
+  const tiles = joinTiles(a, b);
+  const work = constructions.find(({ kind, objectId }) => kind === 'upgrade' && objectId === a.id);
+  const spec = (random.below(3) > 0 ? ROAD_SPECS[(work?.toLevel ?? 0) - 1] : undefined) ?? b;
+  const { grade, elevated } = spec;
+  const id = random.pick([a.id, b.id, pickId(run)]);
+  return {
+    roadsUpsert: [{ id, grade, elevated, tiles, length: tiles.length }],
+    roadsRemove: [a.id, b.id].filter((item) => item !== id || random.below(4) === 0),
+  };
+};
+
 const extraWork: Operation = (run) => {
   const { roads, rails, objects } = run.target.server.verified;
   const all = [...roads, ...rails, ...objects];
@@ -268,6 +344,18 @@ const layOverlappingRoads: Operation = () => ({
   ),
 });
 
+/** 开局先修好首尾相接的几段路，等级不全相同。 */
+const layJoinedRoads: Operation = () => ({
+  roadsUpsert: [0, 1, 2].map((i) =>
+    makeRoad(
+      100 + i,
+      i === 2 ? 'four_lane' : 'two_lane',
+      [LEFT + 3 * i, ROWS[0]],
+      [LEFT + 3 * i + 3, ROWS[0]],
+    ),
+  ),
+});
+
 const TRACK_OPERATIONS = [
   ...[layRail, layRoad, renumberRail, renumberRoad, respecRoad, upgradeRoad, finishUpgrade],
   ...[extraWork, cancelSome, cancelSome, cancelSome],
@@ -307,6 +395,25 @@ const THEMES: readonly Theme[] = [
       finishUpgrade,
       finishUpgrade,
     ].concat([renumberRoad, cancelSome, cancelSome]),
+  },
+  {
+    name: '改建后合并',
+    firstSeed: 400_000,
+    seedCount: 60,
+    prepare: layJoinedRoads,
+    operations: [
+      ...[upgradeSlowly, upgradeSlowly, finishUpgrade, finishUpgrade, finishUpgrade],
+      ...[mergeRoads, mergeRoads, mergeRoads, layRoad, respecRoad, cancelSome, cancelSome],
+    ],
+  },
+  {
+    name: '闭环',
+    firstSeed: 500_000,
+    seedCount: 60,
+    operations: [
+      ...[layLoop, layLoop, rotateLoop, rotateLoop, rotateLoop, upgradeSlowly],
+      ...[finishUpgrade, renumberRoad, renumberRail, mergeRoads, cancelSome, cancelSome],
+    ],
   },
 ];
 

@@ -154,6 +154,7 @@ function applyInfraFacilitiesAndLines(
   const shared = {
     ...{ changes, config, serverNow, windowStart, adSpeedups, cityLevel: levelIdx + 1 },
     ...{ objectsMap, roadsMap, railsMap, linesMap, constructionsMap, ledgers },
+    heldUpgrades: init.heldUpgrades,
     isBaselineRebuild: params.isBaselineRebuild ?? false,
     objectSpeedupSec: collectDedupedObjectSpeedupSec(
       constructionsMap,
@@ -356,6 +357,7 @@ function finalizeAllEntityChanges(
     serverNow,
   );
   settleVerifiedLines(linesMap, { objectsMap, constructionsMap, serverNow });
+  core.heldUpgrades.restoreOriginals();
   const transitLines = sortedValuesById(linesMap);
   const buildCostFloor =
     zoneResult.zoningBuildCostFloor +
@@ -366,7 +368,7 @@ function finalizeAllEntityChanges(
     extraCosts.clearForestCostFloor;
   const { zoneTileCounts } = zoneResult;
   const entities = {
-    ...{ buildings, objects, roads: infra.roads, rails: infra.rails },
+    ...{ buildings, objects, roads: sortedValuesById(infra.roadsMap), rails: infra.rails },
     constructions: sortedValuesById(constructionsMap),
   };
   const nextVerifiedState = buildNextVerifiedSnapshot(params.baseState, params.nextSyncSeq, {

@@ -103,6 +103,13 @@ export class WorkLedgerBook {
     return this.byWorkId.get(constructionId);
   }
 
+  /** 工程留着，但再也不能退钱：付过的钱清零，账也不用再记。 */
+  forfeit(constructionId: number): void {
+    this.byWorkId.delete(constructionId);
+    const work = this.constructionsMap.get(constructionId);
+    if (work) this.constructionsMap.set(constructionId, { ...work, paid: 0 });
+  }
+
   /** 记下一条线付的造价；`costById` 是等着分给工程的钱。 */
   recordBuild(objectId: number, line: LineCharges, costById: Map<number, number>): void {
     const known = this.unclaimedBuilds.get(objectId) ?? createEmptyLedger(line.level);
@@ -183,8 +190,8 @@ export class WorkLedgerBook {
   }
 
   private markPaidTiles({ level, tiles }: WorkLedger): void {
-    for (const [tile, charge] of tiles) {
-      if (isShareableCharge(level, charge)) this.paidUpgradeTiles.add(levelTileKey(level, tile));
+    for (const [tile, { amount }] of tiles) {
+      if (amount > 0) this.paidUpgradeTiles.add(levelTileKey(level, tile));
     }
   }
 

@@ -8,14 +8,18 @@ import type {
   SyncRoadSegment,
 } from '@city-link/protocol';
 import type { BalanceConfig } from './config/types';
+import { sumCharges } from './line-billing';
 import type { TileCharge } from './line-billing';
 import { isSamePath } from './line-path';
 import { encodeRoadLevelCode } from './road-geometry';
-import { deleteSettledRoadUpgradesForRoad } from './sync-construction-settle';
+import { listSettledRoadUpgrades } from './sync-construction-settle';
+import { isWorkDue } from './sync-held-upgrades';
+import type { HeldUpgrades } from './sync-held-upgrades';
 import { OverpassLedger } from './sync-overpass';
 import { applyRailChanges } from './sync-rail-verify';
 import {
   collectNewRoadForestTiles,
+  hasRemovedRoad,
   isSameRoadLayer,
   markRemovedRoadForestCleared,
   MutableRoadOccupancy,
@@ -23,17 +27,11 @@ import {
   verifySingleRoadUpsert,
 } from './sync-road-verify';
 import type { RemovedRoadTileCreditMap } from './sync-road-verify';
-import {
-  addCostById,
-  deleteConstructionsForObjects,
-  MS_PER_SEC,
-  sortedValuesById,
-} from './sync-verify-types';
+import { addCostById, deleteConstructionsForObjects, sortedValuesById } from './sync-verify-types';
 import type { ClipCollector } from './sync-verify-types';
 import { coversSameTiles } from './sync-work-ledger';
 import type { WorkLedgerBook } from './sync-work-ledger';
 import type { SimTerrainView } from './terrain-view';
-import { sumLedgerCost } from './work-ledger';
 import type { WorkLedger } from './work-ledger';
 
 const MAX_ROADS_PER_CITY = 65_536;
@@ -44,6 +42,7 @@ export interface InfraApplyParams {
   railsMap: Map<number, SyncRailSegment>;
   objectsMap: ReadonlyMap<number, SyncFacilityObject>;
   constructionsMap: Map<number, SyncConstruction>;
+  heldUpgrades: HeldUpgrades;
   ledgers: WorkLedgerBook;
   changes: SyncChanges;
   cityLevel: number;
@@ -59,7 +58,6 @@ export interface InfraApplyParams {
 
 /** 一批道路和铁轨改动核对后的结果。 */
 export interface InfraApplyResult {
-  roads: SyncRoadSegment[];
   rails: SyncRailSegment[];
   roadsMap: Map<number, SyncRoadSegment>;
   railsMap: Map<number, SyncRailSegment>;
@@ -96,31 +94,6 @@ function findPendingRoadUpgradeConstruction(
   return matched;
 }
 
-function isRoadUpgradeDone(
-  { id, startedAt, finishAt }: SyncConstruction,
-  { serverNow, adSpeedups }: Pick<InfraApplyParams, 'serverNow' | 'adSpeedups'>,
-): boolean {
-  const speedupSec = Object.hasOwn(adSpeedups, id) ? (adSpeedups[id] ?? 0) : 0;
-  return Math.max(startedAt, finishAt - speedupSec * MS_PER_SEC) <= serverNow;
-}
-
-/** 上报的路，和这次上报完成的改建工程；工程还没到完工时刻时，路按原来的等级核对。 */
-function resolveReportedRoad(
-  reported: SyncRoadSegment,
-  prev: SyncRoadSegment | undefined,
-  params: InfraApplyParams,
-  clips: ClipCollector,
-): { readonly road: SyncRoadSegment; readonly completed: SyncConstruction | undefined } {
-  const upgrade =
-    prev && findPendingRoadUpgradeConstruction(params.constructionsMap, reported, prev);
-  if (!prev || !upgrade || isRoadUpgradeDone(upgrade, params)) {
-    return { road: reported, completed: upgrade };
-  }
-  clips.add('PREMATURE_COMPLETION');
-  const { grade, elevated } = prev;
-  return { road: { ...reported, grade, elevated }, completed: undefined };
-}
-
 /** 本批道路逐段核对时共用的数据。 */
 interface RoadBatchContext {
   readonly occupancy: MutableRoadOccupancy | undefined;
@@ -130,26 +103,73 @@ interface RoadBatchContext {
   readonly infraUncoveredForestById: Map<number, number>;
 }
 
+/** 除了原来就有的格子，这条路经过的都是同样等级的旧路：只是首尾相接合成了一条，没有接长。 */
+function coversOnlyLaidTiles(
+  road: SyncRoadSegment,
+  prev: SyncRoadSegment,
+  removedCredits: RemovedRoadTileCreditMap,
+): boolean {
+  const prevTiles = new Set(prev.tiles);
+  return road.tiles.every(
+    (tile) => prevTiles.has(tile) || hasRemovedRoad(removedCredits, road, tile),
+  );
+}
+
+/**
+ * 上报的路，和这次上报完成的改建工程。
+ *
+ * 工程还没到完工时刻时记下来等着；还顺便接长的，路按原来的等级核对。
+ */
+function resolveReportedRoad(
+  reported: SyncRoadSegment,
+  prev: SyncRoadSegment | undefined,
+  params: InfraApplyParams,
+  { removedCredits }: RoadBatchContext,
+  clips: ClipCollector,
+): { readonly road: SyncRoadSegment; readonly completed: SyncConstruction | undefined } {
+  const upgrade =
+    prev && findPendingRoadUpgradeConstruction(params.constructionsMap, reported, prev);
+  if (!prev || !upgrade || isWorkDue(upgrade, params)) {
+    return { road: reported, completed: upgrade };
+  }
+  clips.add('PREMATURE_COMPLETION');
+  if (coversOnlyLaidTiles(reported, prev, removedCredits)) {
+    params.heldUpgrades.hold(upgrade.id, prev);
+    return { road: reported, completed: upgrade };
+  }
+  const { grade, elevated } = prev;
+  return { road: { ...reported, grade, elevated }, completed: undefined };
+}
+
 /** 完工的路按格子算的造价。 */
 interface CompletedRoadCost {
   readonly road: SyncRoadSegment;
   readonly costFloor: number;
+  readonly extraCost: number;
   readonly charges: readonly TileCharge[];
 }
 
-/** 完工时还要补的差价：动工时付过的抵掉，账上记 0 的格子由别的改建付过，不再收。 */
+/** 完工时还要补的差价：账上有的格子动工时已经付过，或者由别的改建付过，都不再收。 */
 function computeCompletionCost(
   { paid }: SyncConstruction,
   ledger: WorkLedger | undefined,
-  { costFloor, charges }: CompletedRoadCost,
+  { costFloor, charges, extraCost }: CompletedRoadCost,
 ): number {
   if (!ledger) return Math.max(0, costFloor - paid);
-  const paidByOthers = charges.reduce(
-    (sum, { tile, amount }) => (ledger.tiles.get(tile)?.amount === 0 ? sum + amount : sum),
-    0,
-  );
-  const ownCost = Math.max(paid, sumLedgerCost(ledger));
-  return Math.max(0, costFloor - paidByOthers - ownCost);
+  const unpaidCharges = charges.filter(({ tile }) => !ledger.tiles.has(tile));
+  return sumCharges(unpaidCharges) + Math.max(0, extraCost - ledger.extraCost);
+}
+
+/**
+ * 走向变了的改建不能再退钱。往贵的等级改、还没到完工时刻的留着接着等；其余的就此了结，
+ * 往便宜的等级改时，变了走向的路不能再按原来的等级留着。
+ */
+function closeCompletedUpgrade(
+  id: number,
+  { constructionsMap, heldUpgrades, ledgers }: InfraApplyParams,
+): void {
+  if (heldUpgrades.isRaising(id)) ledgers.forfeit(id);
+  else constructionsMap.delete(id);
 }
 
 /**
@@ -160,16 +180,32 @@ function computeCompletionCost(
 function settleCompletedUpgrade(
   completed: SyncConstruction,
   cost: CompletedRoadCost,
-  { constructionsMap, ledgers, serverNow }: InfraApplyParams,
+  params: InfraApplyParams,
 ): number {
+  const { constructionsMap, heldUpgrades, ledgers, serverNow } = params;
   const { road } = cost;
   const ledger = ledgers.get(completed.id);
   const unpaidCost = computeCompletionCost(completed, ledger, cost);
   ledgers.takeSharedPayments(completed.id, road.tiles);
-  if (serverNow > completed.undoUntil || !coversSameTiles(ledger, road)) {
+  if (!coversSameTiles(ledger, road)) {
+    closeCompletedUpgrade(completed.id, params);
+  } else if (serverNow > completed.undoUntil && !heldUpgrades.has(completed.id)) {
     constructionsMap.delete(completed.id);
   }
   return unpaidCost;
+}
+
+/** 走向或等级变了，已经完工的改建不能再撤销。 */
+function retireSettledUpgrades(
+  prev: SyncRoadSegment,
+  road: SyncRoadSegment,
+  params: InfraApplyParams,
+): void {
+  const isSameLevel = prev.grade === road.grade && prev.elevated === road.elevated;
+  for (const { id } of listSettledRoadUpgrades(params.constructionsMap, prev)) {
+    if (isSameLevel) closeCompletedUpgrade(id, params);
+    else params.constructionsMap.delete(id);
+  }
 }
 
 function recordRoadForest(
@@ -191,10 +227,10 @@ function processSingleRoadUpsert(
   ctx: RoadBatchContext,
   clips: ClipCollector,
 ): number | undefined {
-  const { roadsMap, constructionsMap, ledgers } = params;
+  const { roadsMap, ledgers } = params;
   const prev = roadsMap.get(reported.id);
   if (!prev && roadsMap.size >= MAX_ROADS_PER_CITY) return undefined;
-  const { road: resolved, completed } = resolveReportedRoad(reported, prev, params, clips);
+  const { road: resolved, completed } = resolveReportedRoad(reported, prev, params, ctx, clips);
   const verified = verifySingleRoadUpsert({
     road: resolved,
     prev,
@@ -207,9 +243,7 @@ function processSingleRoadUpsert(
   });
   if (!verified.accepted) return undefined;
   const { road, costFloor, extraCost, charges } = verified;
-  if (prev && isRoadGeometryOrSpecChanged(prev, road)) {
-    deleteSettledRoadUpgradesForRoad(constructionsMap, prev);
-  }
+  if (prev && isRoadGeometryOrSpecChanged(prev, road)) retireSettledUpgrades(prev, road, params);
   if (prev && !isSameRoadLayer(prev, road)) {
     const nextTiles = new Set(road.tiles);
     const movedTiles = prev.tiles.filter((tile) => nextTiles.has(tile));
@@ -217,7 +251,9 @@ function processSingleRoadUpsert(
   }
   recordRoadForest(road, prev, params, ctx.infraUncoveredForestById);
   roadsMap.set(road.id, road);
-  if (completed) return settleCompletedUpgrade(completed, { road, costFloor, charges }, params);
+  if (completed) {
+    return settleCompletedUpgrade(completed, { road, costFloor, extraCost, charges }, params);
+  }
   addCostById(ctx.infraBuildCostById, road.id, costFloor);
   const level = encodeRoadLevelCode(road.grade, road.elevated);
   ledgers.recordBuild(road.id, { level, extraCost, charges }, ctx.infraBuildCostById);
@@ -290,7 +326,6 @@ export function applyRoadAndRailChanges(
     clips,
   );
   return {
-    roads: sortedValuesById(roadsMap),
     rails: sortedValuesById(railsMap),
     roadsMap,
     railsMap,

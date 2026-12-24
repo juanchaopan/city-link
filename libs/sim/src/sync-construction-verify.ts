@@ -22,7 +22,7 @@ import {
   isClearForestConstruction,
   isZoneUndoWindowConstruction,
 } from './sync-construction-cancel';
-import { deleteSettledRoadUpgradesForRoad, isSettledRoadUpgrade } from './sync-construction-settle';
+import { isSettledRoadUpgrade, listSettledRoadUpgrades } from './sync-construction-settle';
 import { getFacilityConstructionSec } from './sync-costs';
 import type { VerifiedFacilityUpgradeMeta } from './sync-facility-apply';
 import {
@@ -164,7 +164,8 @@ function computeUpgradeWorkCosts(
 }
 
 /**
- * 一笔里几截改建都经过的格子只付一次钱：上报的钱不够全部差价时，同一批别的改建付过的格子不再收。
+ * 几条路都经过的格子换等级只付一次钱：上报的钱不够全部差价时，别的路已经修到这个等级的格子，
+ * 和同一批别的改建付过的格子不再收。
  */
 function waiveSharedTiles(
   { toLevel, paid }: Pick<SyncConstruction, 'toLevel' | 'paid'>,
@@ -173,7 +174,9 @@ function waiveSharedTiles(
 ): RoadUpgradeCosts {
   if (paid >= costs.deltaCost) return costs;
   const charges = costs.charges.map((charge) =>
-    ledgers.isUpgradePaid(toLevel, charge.tile) ? { ...charge, amount: 0 } : charge,
+    costs.laidTiles.has(charge.tile) || ledgers.isUpgradePaid(toLevel, charge.tile)
+      ? { ...charge, amount: 0 }
+      : charge,
   );
   return { ...costs, charges, deltaCost: costs.extraCost + sumCharges(charges) };
 }
@@ -609,7 +612,9 @@ function prepareRoadUpgradeConstruction(
   ) {
     return { accepted: false };
   }
-  deleteSettledRoadUpgradesForRoad(ctx.constructionsMap, road);
+  for (const { id } of listSettledRoadUpgrades(ctx.constructionsMap, road)) {
+    ctx.constructionsMap.delete(id);
+  }
   const fullCosts = computeUpgradeWorkCosts(raw.id, road, target, ctx);
   const { deltaCost, extraCost, charges } = waiveSharedTiles(raw, fullCosts, ctx.ledgers);
   ctx.roadUpgradeCostFloor.value += deltaCost;

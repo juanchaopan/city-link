@@ -17,6 +17,7 @@ import {
   pruneOrphanedFacilityUpgradeRollbacks,
 } from './sync-construction-settle';
 import type { AppliedZoneChanges, BudgetByService } from './sync-costs';
+import { HeldUpgrades } from './sync-held-upgrades';
 import { addClearedForestRunsToSet } from './sync-road-verify';
 import type { RemovedRoadTileCreditMap } from './sync-road-verify';
 import { StandingTiles } from './sync-standing-tiles';
@@ -58,6 +59,7 @@ export interface InitialEntityMaps {
   railsMap: Map<number, SyncRailSegment>;
   linesMap: Map<number, SyncTransitLine>;
   constructionsMap: Map<number, SyncConstruction>;
+  heldUpgrades: HeldUpgrades;
   /** 在建的路和铁轨逐格付过的钱。 */
   ledgers: WorkLedgerBook;
   zoneUndoWindowsMap: Map<number, VerifiedZoneUndoWindow>;
@@ -148,16 +150,18 @@ export function computeZoneDiffRuns(
   return runs;
 }
 
-function buildBaseEntityMaps(baseState: VerifiedCityState) {
+function buildBaseEntityMaps({ baseState, serverNow, adSpeedups }: EntityChangesParams) {
   const clearedForestSet = new Set<number>();
   addClearedForestRunsToSet(baseState.clearedForestRuns, clearedForestSet);
   const constructionsMap = indexById(baseState.constructions);
+  const roadsMap = indexById(baseState.roads);
   return {
     objectsMap: indexById(baseState.objects),
-    roadsMap: indexById(baseState.roads),
+    roadsMap,
     railsMap: indexById(baseState.rails),
     linesMap: indexById(baseState.transitLines ?? []),
     constructionsMap,
+    heldUpgrades: new HeldUpgrades(roadsMap, constructionsMap, { serverNow, adSpeedups }),
     ledgers: new WorkLedgerBook(baseState.workLedgers ?? [], constructionsMap),
     zoneUndoWindowsMap: indexZoneUndoWindows(baseState.zoneUndoWindows),
     upgradeRollbacksMap: indexFacilityUpgradeRollbacks(baseState.facilityUpgradeRollbacks),
@@ -172,7 +176,7 @@ export function initEntityMapsAndCancel(
   zoneResult: AppliedZoneChanges,
   clips: ClipCollector,
 ): InitialEntityMaps {
-  const base = buildBaseEntityMaps(params.baseState);
+  const base = buildBaseEntityMaps(params);
   const { objectsRemove, constructionsCancel } = params.changes;
   const waivedRezoneCost = { value: 0 };
   const cancelResults = {
@@ -203,7 +207,12 @@ export function initEntityMapsAndCancel(
     },
     clips,
   );
-  pruneExpiredSettledConstructions(base.constructionsMap, base, params.serverNow);
+  pruneExpiredSettledConstructions(
+    base.constructionsMap,
+    base,
+    base.heldUpgrades,
+    params.serverNow,
+  );
   pruneExpiredZoneUndoWindows(base.zoneUndoWindowsMap, params.serverNow);
   pruneOrphanedFacilityUpgradeRollbacks(
     base.upgradeRollbacksMap,
