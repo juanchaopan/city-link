@@ -3,8 +3,14 @@
 import { gapBeforeTakenBend } from './bend-sharing';
 import { ringGapBehind, type RingProgress } from './ring-following';
 import type { StreetLane, StreetMovement, StreetVehicle } from './street-types';
-import { sampleTrack, type TrackPose } from './track-path';
-import { placeOnAxles } from './vehicle-body';
+import {
+  createPose,
+  type PoseBuffer,
+  sampleTrackInto,
+  type TrackPose,
+  wrapAngle,
+} from './track-path';
+import { axleOffsetOf, placeOnAxles } from './vehicle-body';
 import {
   ACCELERATION,
   CLEAR_MARGIN,
@@ -14,6 +20,10 @@ import {
   STOP_LINE_GAP,
 } from './vehicle-spec';
 import { targetSpeed } from './vehicle-speed';
+
+/** 一辆车前后各取一点时反复填写的两份，只在一次计算里有效。 */
+const frontPoint = createPose();
+const rearPoint = createPose();
 
 export function removeFrom<T>(list: T[], item: T): void {
   const index = list.indexOf(item);
@@ -41,20 +51,39 @@ export function positionOnMovement(vehicle: StreetVehicle, movement: StreetMovem
 }
 
 /** 走法上的一点；两头接着来的车道和去的车道。 */
-function sampleRoute({ from, path, to }: StreetMovement, at: number): TrackPose {
-  if (at < 0) return sampleTrack(from.path, from.path.length + at);
-  return at > path.length ? sampleTrack(to.path, at - path.length) : sampleTrack(path, at);
+function sampleRoute({ from, path, to }: StreetMovement, at: number, out: PoseBuffer): void {
+  if (at < 0) sampleTrackInto(from.path, from.path.length + at, out);
+  else if (at > path.length) sampleTrackInto(to.path, at - path.length, out);
+  else sampleTrackInto(path, at, out);
 }
 
 /** 车要走的线上离车身中心 `offset` 远的一点。 */
-function sampleAhead(vehicle: StreetVehicle, offset: number): TrackPose {
+function sampleAhead(vehicle: StreetVehicle, offset: number, out: PoseBuffer): void {
   const { movement, lane, at } = vehicle;
-  if (!movement) return sampleTrack(lane.path, at + offset);
-  return sampleRoute(movement, positionOnMovement(vehicle, movement) + offset);
+  if (movement) sampleRoute(movement, positionOnMovement(vehicle, movement) + offset, out);
+  else sampleTrackInto(lane.path, at + offset, out);
 }
 
+/** 把车身的位置和朝向填进 `out`。 */
+export function placeVehicle(vehicle: StreetVehicle, out: PoseBuffer): void {
+  const axle = axleOffsetOf(vehicle.halfLength);
+  sampleAhead(vehicle, axle, frontPoint);
+  sampleAhead(vehicle, -axle, rearPoint);
+  placeOnAxles(frontPoint, rearPoint, out);
+}
+
+/** 车身的位置和朝向，每次返回新的一份，可以留着。 */
 export function poseOfVehicle(vehicle: StreetVehicle): TrackPose {
-  return placeOnAxles(vehicle.halfLength, (offset) => sampleAhead(vehicle, offset));
+  const pose = createPose();
+  placeVehicle(vehicle, pose);
+  return pose;
+}
+
+/** 车头和车尾所在的两处，线的朝向差多少弧度。 */
+function measureBend(vehicle: StreetVehicle): number {
+  sampleAhead(vehicle, vehicle.halfLength, frontPoint);
+  sampleAhead(vehicle, -vehicle.halfLength, rearPoint);
+  return Math.abs(wrapAngle(frontPoint.angle - rearPoint.angle));
 }
 
 /** 环岛里的一辆车开到了哪里；别的路口没有。 */
@@ -84,10 +113,12 @@ function isStillAhead(vehicle: StreetVehicle, other: StreetVehicle): boolean {
 function gapToLine(vehicle: StreetVehicle): number {
   const { lane, at, halfLength, phase } = vehicle;
   const { length } = lane.path;
+  const { end } = lane.run;
   const front = at + halfLength;
   const toStop = length - STOP_LINE_GAP[lane.slot] - front;
   let gap = phase === 'entering' ? Number.POSITIVE_INFINITY : toStop;
-  for (const other of lane.run.end?.inside ?? []) {
+  if (!end) return gap;
+  for (const other of end.inside) {
     const { movement } = other;
     if (movement?.from !== lane || other.phase === 'entering') continue;
     if (!isStillAhead(vehicle, other)) continue;
@@ -180,7 +211,7 @@ function advancePhase(vehicle: StreetVehicle): boolean {
 export function moveVehicle(vehicle: StreetVehicle, deltaMs: number): boolean {
   const seconds = deltaMs / 1_000;
   const gap = Math.max(0, findGap(vehicle));
-  const target = targetSpeed(vehicle, (offset) => sampleAhead(vehicle, offset));
+  const target = targetSpeed(vehicle, measureBend(vehicle));
   const wanted = Math.min(vehicle.speed + ACCELERATION * seconds, target);
   vehicle.speed = Math.min(wanted, gap / HEADWAY);
   vehicle.at += vehicle.speed * seconds;

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { WorldBounds } from './map-camera';
 import { type Point, ROAD_SHAPES, sketch, snapshotRoads, star } from './road-test-kit';
 import { lightColorAt } from './signal-cycle';
 import {
@@ -15,7 +16,7 @@ import {
 } from './street-test-kit';
 import type { StreetNetwork, StreetVehicle } from './street-types';
 import { type TrackPose, wrapAngle } from './track-path';
-import type { VehicleFleet } from './vehicle-fleet';
+import type { VehicleFleet, VehicleSprite } from './vehicle-fleet';
 import { poseOfVehicle } from './vehicle-motion';
 import { CRUISE_SPEED } from './vehicle-spec';
 
@@ -24,9 +25,16 @@ const MINUTE = 60_000;
 /** 一步里最多开多远、转多少弧度，超过就是跳动。 */
 const MAX_STEP_LENGTH = (CRUISE_SPEED.car * STEP_MS * 1.1) / 1_000;
 const MAX_STEP_ANGLE = 0.45;
+/** 街区的一角，和看得见整个街区的范围。 */
+const CORNER: WorldBounds = { minX: -200, maxX: 0, minY: 640, maxY: 900 };
+const WHOLE_GRID: WorldBounds = { minX: -9e3, maxX: 9e3, minY: -9e3, maxY: 9e3 };
 
 const busyStreets = (snapshot: Parameters<typeof buildStreets>[0]): StreetNetwork =>
   buildStreets(snapshot, { services: BUSY_BUSES });
+
+/** 这一刻的画面；车队会反复填写同一份，所以抄下来才能和之后的比。 */
+const copySprites = (fleet: VehicleFleet): VehicleSprite[] =>
+  fleet.listSprites().map((sprite) => ({ ...sprite }));
 
 interface Footprint extends TrackPose {
   /** 车头过停车线多远，没过时是负数；已经在路口里的是无穷远。 */
@@ -160,16 +168,70 @@ describe('路上有多少车', () => {
 
   it('视野移走以后，外面的车全部回收，只在视野里补车', () => {
     const fleet = createFleet(busyStreets(snapshotGrid(6, 4)));
-    const corner = { minX: -200, maxX: 0, minY: 640, maxY: 900 };
-    fleet.setBounds(corner);
+    fleet.setBounds(CORNER);
     fleet.step(2_000);
     expect(fleet.vehicles.length).toBeGreaterThan(0);
     for (const { x, y } of fleet.listSprites()) {
-      expect(x).toBeGreaterThanOrEqual(corner.minX - 32);
-      expect(x).toBeLessThanOrEqual(corner.maxX + 32);
-      expect(y).toBeGreaterThanOrEqual(corner.minY - 32);
-      expect(y).toBeLessThanOrEqual(corner.maxY + 32);
+      expect(x).toBeGreaterThanOrEqual(CORNER.minX - 32);
+      expect(x).toBeLessThanOrEqual(CORNER.maxX + 32);
+      expect(y).toBeGreaterThanOrEqual(CORNER.minY - 32);
+      expect(y).toBeLessThanOrEqual(CORNER.maxY + 32);
     }
+  });
+});
+
+describe('每帧要画的车', () => {
+  /** 画面和路上的车一辆对一辆，位置、种类和颜色都是这一刻的。 */
+  function expectSpritesMatch(fleet: VehicleFleet): void {
+    const drawn = fleet.listSprites().map(({ kind, paint, x, y, angle }) => {
+      return { kind, paint, x, y, angle };
+    });
+    const expected = fleet.vehicles.map((vehicle) => {
+      return { kind: vehicle.kind, paint: vehicle.paint, ...poseOfVehicle(vehicle) };
+    });
+    expect(drawn).toEqual(expected);
+  }
+
+  it('车数变少又变多，每一帧都正好是路上的车，不留上一帧的', () => {
+    const fleet = createFleet(busyStreets(snapshotGrid(6, 4)));
+    drive(fleet, 2_000, () => {
+      expectSpritesMatch(fleet);
+    });
+    const full = fleet.listSprites().length;
+    fleet.setBounds(CORNER);
+    expectSpritesMatch(fleet);
+    const few = fleet.listSprites().length;
+    expect(few).toBeGreaterThan(0);
+    expect(few).toBeLessThan(full / 2);
+    fleet.setBounds(WHOLE_GRID);
+    drive(fleet, 5_000, () => {
+      expectSpritesMatch(fleet);
+    });
+    expect(fleet.listSprites().length).toBeGreaterThan(few * 2);
+  });
+
+  it('路拆掉以后，淡出的车停在原来的位置，越来越淡', () => {
+    const fleet = createFleet(busyStreets(snapshotGrid(4, 4)));
+    fleet.step(5_000);
+    const places = fleet.vehicles.map(poseOfVehicle);
+    fleet.setNetwork(busyStreets(snapshotRoads([], CENTER)));
+    for (const alpha of [1, 2 / 3, 1 / 3]) {
+      const sprites = copySprites(fleet);
+      expect(sprites.map(({ x, y, angle }) => ({ x, y, angle }))).toEqual(places);
+      for (const sprite of sprites) expect(sprite.alpha).toBeCloseTo(alpha);
+      fleet.step(100);
+    }
+    expect(fleet.listSprites()).toEqual([]);
+  });
+
+  it('车数不变时，反复填写同一批对象', () => {
+    const fleet = createFleet(busyStreets(snapshotGrid(4, 4)));
+    const before = [...fleet.listSprites()];
+    fleet.step(STEP_MS);
+    const after = fleet.listSprites();
+    expect(after).toHaveLength(before.length);
+    expect(after.every((sprite, i) => sprite === before[i])).toBe(true);
+    expect(new Set(after).size).toBe(after.length);
   });
 });
 
@@ -188,7 +250,7 @@ describe('车队的时钟', () => {
   it('时钟不走时，车和灯都不动', () => {
     const fleet = createFleet(busyStreets(snapshotGrid(4, 4)));
     fleet.step(5_000);
-    const sprites = fleet.listSprites();
+    const sprites = copySprites(fleet);
     fleet.step(0);
     expect(fleet.listSprites()).toEqual(sprites);
     expect(fleet.timeMs).toBe(5_000);

@@ -4,10 +4,10 @@ import { commitWaiting, findLaneHead, requestGrant, revokeOnRed } from './crossi
 import type { WorldBounds } from './map-camera';
 import { EMPTY_NETWORK } from './street-network';
 import type { StreetNetwork, StreetRun, StreetVehicle } from './street-types';
-import type { TrackPose } from './track-path';
+import { createPose, type PoseBuffer, type TrackPose } from './track-path';
 import { expandBounds, isInBounds } from './traffic-paths';
 import { holdChangedCrossings, migrateVehicles } from './vehicle-migration';
-import { detachVehicle, moveVehicle, poseOfVehicle } from './vehicle-motion';
+import { detachVehicle, moveVehicle, placeVehicle } from './vehicle-motion';
 import { avoidBlockedExit, pickNextRun, type Random, refreshRoute } from './vehicle-routes';
 import { countVehiclesForRuns, spawnVehicle } from './vehicle-spawning';
 import type { VehicleKind } from './vehicle-spec';
@@ -42,6 +42,13 @@ export interface VehicleSprite extends TrackPose {
   readonly alpha: number;
 }
 
+/** 车队自己留着、每帧重新填写的一份。 */
+interface SpriteBuffer extends PoseBuffer {
+  kind: VehicleKind;
+  paint: number;
+  alpha: number;
+}
+
 /** 脚下的路已经变了的车，停在原地淡出，不再占路。 */
 interface FadingVehicle {
   readonly vehicle: StreetVehicle;
@@ -60,11 +67,33 @@ function createSeededRandom(seed: number): Random {
   };
 }
 
+/** 正在开的车有多不透明：刚出现时渐显，要消失时渐隐。 */
+function alphaOf({ ageMs, vanishMs }: StreetVehicle): number {
+  const fadeOut = (vanishMs ?? FADE_OUT_MS) / FADE_OUT_MS;
+  return Math.max(0, Math.min(1, ageMs / FADE_IN_MS, fadeOut));
+}
+
+/** 记下在停车线后面等了多久；开起来就从头算。 */
+function trackWaiting(vehicle: StreetVehicle, deltaMs: number): void {
+  const isWaiting = vehicle.speed < STANDING_SPEED && vehicle.lane.vehicles[0] === vehicle;
+  vehicle.waitedMs = isWaiting ? vehicle.waitedMs + deltaMs : 0;
+}
+
+/** 开到了路的尽头，或者一直走不了。 */
+function isStranded({ lane, at, halfLength, nextRun, waitedMs }: StreetVehicle): boolean {
+  const isAtEnd = nextRun === null && lane.path.length - at - halfLength < DEAD_END_REACH;
+  return isAtEnd || waitedMs >= STUCK_MS;
+}
+
 /** 车队；只算位置，不碰画面。 */
 export class VehicleFleet {
   private random = createSeededRandom(RANDOM_SEED);
   private readonly moving: StreetVehicle[] = [];
   private fading: FadingVehicle[] = [];
+  /** 每辆要画的车一份，车数不变时每帧只重新填写。 */
+  private readonly sprites: SpriteBuffer[] = [];
+  /** 核对车在不在视野里时反复填写的位置。 */
+  private readonly place = createPose();
   private network = EMPTY_NETWORK;
   private bounds: WorldBounds | null = null;
   private visibleRuns: readonly StreetRun[] = [];
@@ -125,19 +154,33 @@ export class VehicleFleet {
     for (const vehicle of this.moving) vehicle.ageMs = FADE_IN_MS;
   }
 
-  /** 要画的全部车，包括正在淡出的。 */
-  listSprites(): VehicleSprite[] {
-    return [
-      ...this.moving.map((vehicle) => {
-        const { kind, paint, ageMs, vanishMs } = vehicle;
-        const fadeOut = (vanishMs ?? FADE_OUT_MS) / FADE_OUT_MS;
-        const alpha = Math.max(0, Math.min(1, ageMs / FADE_IN_MS, fadeOut));
-        return { kind, paint, ...poseOfVehicle(vehicle), alpha };
-      }),
-      ...this.fading.map(({ vehicle: { kind, paint }, pose, leftMs }) => {
-        return { kind, paint, ...pose, alpha: Math.max(0, leftMs / FADE_OUT_MS) };
-      }),
-    ];
+  /** 要画的全部车，包括正在淡出的。每次返回同一个数组，内容到下一次调用为止有效。 */
+  listSprites(): readonly VehicleSprite[] {
+    let count = 0;
+    for (const vehicle of this.moving) {
+      const sprite = this.openSprite(count, vehicle);
+      placeVehicle(vehicle, sprite);
+      sprite.alpha = alphaOf(vehicle);
+      count += 1;
+    }
+    for (const { vehicle, pose, leftMs } of this.fading) {
+      const sprite = this.openSprite(count, vehicle);
+      sprite.x = pose.x;
+      sprite.y = pose.y;
+      sprite.angle = pose.angle;
+      sprite.alpha = Math.max(0, leftMs / FADE_OUT_MS);
+      count += 1;
+    }
+    this.sprites.length = count;
+    return this.sprites;
+  }
+
+  /** 取第 `index` 份来画 `vehicle`；位置和透明度由调用方填写。 */
+  private openSprite(index: number, { kind, paint }: StreetVehicle): SpriteBuffer {
+    const sprite = (this.sprites[index] ??= { ...createPose(), kind, paint, alpha: 0 });
+    sprite.kind = kind;
+    sprite.paint = paint;
+    return sprite;
   }
 
   private advance(deltaMs: number): void {
@@ -175,15 +218,12 @@ export class VehicleFleet {
 
   /** 没有路可走、一直走不了，或者比该有的多出来的车淡出。 */
   private retire(deltaMs: number): void {
-    const staying = this.moving.filter(({ vanishMs }) => vanishMs === null);
-    let surplus = staying.length - this.targetCount;
-    for (const vehicle of staying) {
-      if (vehicle.phase !== 'road') continue;
-      const { lane, at, halfLength, nextRun, speed } = vehicle;
-      const isWaiting = speed < STANDING_SPEED && lane.vehicles[0] === vehicle;
-      vehicle.waitedMs = isWaiting ? vehicle.waitedMs + deltaMs : 0;
-      const isAtEnd = nextRun === null && lane.path.length - at - halfLength < DEAD_END_REACH;
-      if (surplus <= 0 && !isAtEnd && vehicle.waitedMs < STUCK_MS) continue;
+    let surplus = -this.targetCount;
+    for (const { vanishMs } of this.moving) if (vanishMs === null) surplus += 1;
+    for (const vehicle of this.moving) {
+      if (vehicle.vanishMs !== null || vehicle.phase !== 'road') continue;
+      trackWaiting(vehicle, deltaMs);
+      if (surplus <= 0 && !isStranded(vehicle)) continue;
       surplus -= 1;
       vehicle.vanishMs = FADE_OUT_MS;
     }
@@ -212,25 +252,30 @@ export class VehicleFleet {
     this.targetCount = countVehiclesForRuns(this.visibleRuns);
   }
 
+  /** 留下的车在原来的数组里往前挪，次序不变；每一步都要核对一遍，所以不另建数组。 */
   private keep(shouldKeep: (vehicle: StreetVehicle) => boolean): void {
-    const kept: StreetVehicle[] = [];
-    for (const vehicle of this.moving) {
-      if (shouldKeep(vehicle)) kept.push(vehicle);
-      else detachVehicle(vehicle);
+    const { moving } = this;
+    let count = 0;
+    for (const vehicle of moving) {
+      if (shouldKeep(vehicle)) {
+        moving[count] = vehicle;
+        count += 1;
+      } else {
+        detachVehicle(vehicle);
+      }
     }
-    if (kept.length === this.moving.length) return;
-    this.moving.length = 0;
-    this.moving.push(...kept);
+    moving.length = count;
   }
 
   /** 收掉淡出完的和开出视野的车。 */
   private recycle(): void {
-    const { bounds } = this;
+    const { bounds, place } = this;
     if (!bounds) return;
     const area = expandBounds(bounds, RECYCLE_MARGIN);
     this.keep((vehicle) => {
-      const isShown = vehicle.vanishMs === null || vehicle.vanishMs > 0;
-      return isShown && isInBounds(area, poseOfVehicle(vehicle));
+      if (vehicle.vanishMs !== null && vehicle.vanishMs <= 0) return false;
+      placeVehicle(vehicle, place);
+      return isInBounds(area, place);
     });
   }
 

@@ -1,7 +1,7 @@
 /** 车身怎么摆在线上、画多宽、两辆车碰没碰上。 */
 
 import { TILE_H, TILE_W, type WorldPoint } from './map-camera';
-import type { TrackPose } from './track-path';
+import type { PoseBuffer, TrackPose } from './track-path';
 import { AXLE_SHARE, FOOTPRINT_WIDTH, VEHICLE_WIDTH } from './vehicle-spec';
 
 /** 路面上一平方格在画面上的面积。 */
@@ -17,18 +17,16 @@ export function vehicleWidthAt(angle: number): number {
   return Math.min(VEHICLE_WIDTH, FOOTPRINT_WIDTH * TILE_AREA * tilesPerPixel(angle));
 }
 
-/** 前后轮都压在线上时的车身；转弯时车尾不会甩到旁边的车道上。`pointAt` 取离车身中心多远处的点。 */
-export function placeOnAxles(
-  halfLength: number,
-  pointAt: (offset: number) => WorldPoint,
-): TrackPose {
-  const front = pointAt(halfLength * AXLE_SHARE);
-  const rear = pointAt(-halfLength * AXLE_SHARE);
-  return {
-    x: (front.x + rear.x) / 2,
-    y: (front.y + rear.y) / 2,
-    angle: Math.atan2(front.y - rear.y, front.x - rear.x),
-  };
+/** 前后轮各离车身中心多远。 */
+export function axleOffsetOf(halfLength: number): number {
+  return halfLength * AXLE_SHARE;
+}
+
+/** 前后轮都压在线上时的车身，填进 `out`；转弯时车尾不会甩到旁边的车道上。 */
+export function placeOnAxles(front: WorldPoint, rear: WorldPoint, out: PoseBuffer): void {
+  out.x = (front.x + rear.x) / 2;
+  out.y = (front.y + rear.y) / 2;
+  out.angle = Math.atan2(front.y - rear.y, front.x - rear.x);
 }
 
 /** 一辆车占的长方形。 */

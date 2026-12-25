@@ -8,6 +8,13 @@ export interface TrackPose extends WorldPoint {
   readonly angle: number;
 }
 
+/** 由调用方留着反复填写的位置和朝向；每帧要算几百次，不能每次都新建。 */
+export interface PoseBuffer {
+  x: number;
+  y: number;
+  angle: number;
+}
+
 /** 量好长度的线，朝向在相邻两点之间平滑过渡。 */
 export interface TrackPath extends MeasuredPath {
   readonly angles: readonly number[];
@@ -21,6 +28,10 @@ const HANDLE_SHARE = 0.6;
 const PARALLEL_HANDLE_SHARE = 0.45;
 const PARALLEL_LIMIT = 0.05;
 const EPSILON = 1e-6;
+
+export function createPose(): PoseBuffer {
+  return { x: 0, y: 0, angle: 0 };
+}
 
 /** 把角度差收到正负半圈以内。 */
 export function wrapAngle(angle: number): number {
@@ -71,8 +82,8 @@ function findSegment({ distances }: TrackPath, distance: number): number {
   return low;
 }
 
-/** 取离起点 `distance` 的位置和朝向；超出两头时顺着头尾的朝向延长。 */
-export function sampleTrack(path: TrackPath, distance: number): TrackPose {
+/** 把离起点 `distance` 的位置和朝向填进 `out`；超出两头时顺着头尾的朝向延长。 */
+export function sampleTrackInto(path: TrackPath, distance: number, out: PoseBuffer): void {
   const { points, distances, angles, length } = path;
   const inside = Math.min(length, Math.max(0, distance));
   const index = findSegment(path, inside);
@@ -84,11 +95,16 @@ export function sampleTrack(path: TrackPath, distance: number): TrackPose {
   const startAngle = angles[index - 1] ?? 0;
   const angle = startAngle + wrapAngle((angles[index] ?? startAngle) - startAngle) * t;
   const beyond = distance - inside;
-  return {
-    x: from.x + (to.x - from.x) * t + Math.cos(angle) * beyond,
-    y: from.y + (to.y - from.y) * t + Math.sin(angle) * beyond,
-    angle,
-  };
+  out.x = from.x + (to.x - from.x) * t + Math.cos(angle) * beyond;
+  out.y = from.y + (to.y - from.y) * t + Math.sin(angle) * beyond;
+  out.angle = angle;
+}
+
+/** 取离起点 `distance` 的位置和朝向，每次返回新的一份。 */
+export function sampleTrack(path: TrackPath, distance: number): TrackPose {
+  const pose = createPose();
+  sampleTrackInto(path, distance, pose);
+  return pose;
 }
 
 /** 两头的控制点各离端点多远：朝两条切线的交点走一段；切线平行或交点在背后时按两头的距离算。 */

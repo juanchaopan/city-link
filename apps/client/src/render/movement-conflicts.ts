@@ -2,8 +2,14 @@
 
 import type { WorldPoint } from './map-camera';
 import type { MovementConflict } from './street-types';
-import { sampleTrack, type TrackPath } from './track-path';
-import { bodiesOverlap, placeOnAxles, type VehicleBody, vehicleWidthAt } from './vehicle-body';
+import { createPose, sampleTrack, type TrackPath } from './track-path';
+import {
+  axleOffsetOf,
+  bodiesOverlap,
+  placeOnAxles,
+  type VehicleBody,
+  vehicleWidthAt,
+} from './vehicle-body';
 import { VEHICLE_LENGTH, type VehicleKind } from './vehicle-spec';
 
 /** 每隔这么远放一辆，车身长宽各放大一点补上两次之间的误差。 */
@@ -26,10 +32,12 @@ interface ShapedPath {
 /** 从车头刚过停车线，到车尾离开路口。 */
 function placeBodies(path: TrackPath, kind: VehicleKind): readonly SampledBody[] {
   const reach = VEHICLE_LENGTH[kind] / 2;
+  const axle = axleOffsetOf(reach);
   const count = Math.ceil((path.length + 2 * reach) / SAMPLE_STEP);
   return Array.from({ length: count + 1 }, (_, i) => {
     const at = -reach + i * SAMPLE_STEP;
-    const pose = placeOnAxles(reach, (offset) => sampleTrack(path, at + offset));
+    const pose = createPose();
+    placeOnAxles(sampleTrack(path, at + axle), sampleTrack(path, at - axle), pose);
     const width = vehicleWidthAt(pose.angle) + WIDTH_MARGIN;
     return { at, pose, length: VEHICLE_LENGTH[kind] + LENGTH_MARGIN, width };
   });

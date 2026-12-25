@@ -17,15 +17,18 @@ function isTakenByNeighbor(lane: StreetLane, index: number): boolean {
   });
 }
 
-/** 离前面被占着的弯还有多远；没有时是无穷远。 */
+/** 离前面被占着的弯还有多远；没有时是无穷远。每辆车每一步都要算，所以不建数组。 */
 export function gapBeforeTakenBend({ lane, at, halfLength }: StreetVehicle): number {
-  if (lane.run.lanes.length < 2) return Number.POSITIVE_INFINITY;
+  let nearest = Number.POSITIVE_INFINITY;
+  if (lane.run.lanes.length < 2) return nearest;
   const front = at + halfLength;
-  const gaps = lane.bends.flatMap(([start], index) => {
+  let index = 0;
+  for (const [start] of lane.bends) {
     const gap = start - BEND_MARGIN - front;
-    return gap >= 0 && isTakenByNeighbor(lane, index) ? [gap] : [];
-  });
-  return Math.min(Number.POSITIVE_INFINITY, ...gaps);
+    if (gap >= 0 && gap < nearest && isTakenByNeighbor(lane, index)) nearest = gap;
+    index += 1;
+  }
+  return nearest;
 }
 
 /** 车放在 `at` 处会不会压到弯；新出现的车都避开。 */
