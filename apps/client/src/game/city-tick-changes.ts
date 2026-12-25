@@ -12,7 +12,6 @@ import {
   type FacilityDemolishImpact,
   getNonActiveBuildingsCache,
   getRoadSegment,
-  isIntersectionConversion,
   isMetroStationFacility,
   type SimSchedulerEvent,
   type SimTerrainView,
@@ -69,7 +68,7 @@ interface ExpiringTargetInfo {
 export interface PreTickExpiringSnapshot {
   readonly targets: ReadonlyMap<number, ExpiringTargetInfo>;
   readonly vacatingBuildingIds: ReadonlySet<number>;
-  /** 按工程编号记下的、到期的换路口工程占的格子。 */
+  /** 按工程编号记下的、到期后让路口换类型的工程占的格子。 */
   readonly conversionTiles: ReadonlyMap<number, readonly number[]>;
 }
 
@@ -138,12 +137,18 @@ function inspectExpiringObject(
   };
 }
 
+/**
+ * 到期后让路口换类型的工程：建成后换路口，和修路时选的环岛的清林。
+ *
+ * 修路工程也在路口记录里，但它完工时要上报的是路，所以有对象的工程不算。
+ */
 function snapshotDueConversions(state: CitySimState, simNowMs: number): Map<number, number[]> {
   const tilesById = new Map<number, number[]>();
-  for (const c of state.constructions.values()) {
-    if (c.finishAt <= simNowMs && isIntersectionConversion(c)) {
-      tilesById.set(c.id, collectIntersectionWorkTiles(state, c.id));
-    }
+  if (state.intersectionWorks.size === 0) return tilesById;
+  for (const { id, objectId, finishAt } of state.constructions.values()) {
+    if (finishAt > simNowMs || classifyExpiringObject(state, objectId)) continue;
+    const tiles = collectIntersectionWorkTiles(state, id);
+    if (tiles.length > 0) tilesById.set(id, tiles);
   }
   return tilesById;
 }

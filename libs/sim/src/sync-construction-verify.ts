@@ -348,22 +348,24 @@ function hasRoadOrRail(objectId: number, ctx: ConstructionsUpsertContext): boole
 
 /**
  * 清林最多可以等多久才开始：修路时选的环岛，占地里的林接在同时动工的路和别的环岛后面清，
- * 所以最多等它们一个接一个做完。
+ * 所以最多等它们一个接一个做完。没有同时动工的路就是单独清林，马上开始。
  *
  * 重建基线时那些工程可能已经完工、不在存档里了，等了多久以存档为准。
  */
 function resolveMaxClearingWaitMs(
   { id }: Pick<SyncConstruction, 'id'>,
   startedAt: number,
-  { constructionsMap, isBaselineRebuild }: ConstructionsUpsertContext,
+  { constructionsMap, roadsMap, isBaselineRebuild }: ConstructionsUpsertContext,
 ): number {
   if (isBaselineRebuild) return Number.MAX_SAFE_INTEGER;
-  let waitMs = 0;
-  for (const work of constructionsMap.values()) {
-    if (work.id === id || work.startedAt !== startedAt || work.kind === 'demolish') continue;
-    waitMs += work.finishAt - work.startedAt;
-  }
-  return waitMs;
+  const works = [...constructionsMap.values()].filter(
+    (work) => work.id !== id && work.startedAt === startedAt && work.kind !== 'demolish',
+  );
+  const hasRoadWork = works.some(
+    (work) => roadsMap.has(work.objectId) && !isClearForestConstruction(work),
+  );
+  if (!hasRoadWork) return 0;
+  return works.reduce((waitMs, work) => waitMs + work.finishAt - work.startedAt, 0);
 }
 
 function resolveMaxConstructionDurationMs(

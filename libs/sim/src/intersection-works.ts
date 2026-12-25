@@ -2,6 +2,7 @@
  * 路口类型是由哪个工程定下的。
  *
  * 建成后换路口，和修路时选环岛，都在工程上留一条记录；撤销或取消工程时据此恢复路口原来的类型。
+ * 修路时选的环岛占地里有林要清的，清林工程接在修路工程后面也记一条：清完才建成环岛。
  */
 
 import type { SyncConstruction } from '@city-link/protocol';
@@ -58,13 +59,18 @@ export function listTilesOfIntersectionWork(
     .map(({ tileIndex }) => tileIndex);
 }
 
-/** 撤销或取消这个工程以后会变回红绿灯的环岛；后面还有别的工程定过类型的路口不算。 */
+/**
+ * 撤销或取消这个工程以后会变回红绿灯的环岛；后面还有别的工程定过类型的路口不算。
+ *
+ * 清林工程只是等着环岛建成，没有另外定类型，所以跳过它们的记录。
+ */
 export function listAbandonedRoundabouts(
   works: IntersectionWorks,
   constructionId: number,
+  isClearing: (constructionId: number) => boolean,
 ): number[] {
   return [...works.values()]
-    .flatMap((chain) => chain.slice(-1))
+    .flatMap((chain) => chain.filter((work) => !isClearing(work.constructionId)).slice(-1))
     .filter(
       (last) =>
         last.constructionId === constructionId &&
@@ -84,15 +90,38 @@ function replaceChain(
 }
 
 /**
- * 工程了结，它定下的类型不会再退回去，去掉它的记录；路口类型不变。
+ * 工程了结，它定下的类型不会再退回去，去掉它的记录；路口类型不变。返回有没有去掉记录。
  *
  * 更早的记录一起去掉：就算那些工程还没完工，取消它们也不该改掉后来定下的类型。
  */
-export function dropIntersectionWorks(works: IntersectionWorks, constructionId: number): void {
+export function dropIntersectionWorks(works: IntersectionWorks, constructionId: number): boolean {
+  let hasDropped = false;
   for (const [tileIndex, chain] of works) {
     const index = chain.findIndex((work) => work.constructionId === constructionId);
-    if (index >= 0) replaceChain(works, tileIndex, chain.slice(index + 1));
+    if (index < 0) continue;
+    replaceChain(works, tileIndex, chain.slice(index + 1));
+    hasDropped = true;
   }
+  return hasDropped;
+}
+
+/**
+ * 去掉一个路口从 `start` 到 `end`（不含）的记录，后面那条的原类型接成 `fromKind`。
+ *
+ * 后面没有记录时，返回类型要恢复的路口；有的话路口保持它们定下的类型。
+ */
+function cutChain(
+  works: IntersectionWorks,
+  chain: readonly IntersectionWork[],
+  { tileIndex, fromKind }: Pick<IntersectionWork, 'tileIndex' | 'fromKind'>,
+  { start, end }: { readonly start: number; readonly end: number },
+): RevertedIntersection[] {
+  const [next, ...later] = chain.slice(end);
+  replaceChain(works, tileIndex, [
+    ...chain.slice(0, start),
+    ...(next ? [{ ...next, fromKind }, ...later] : []),
+  ]);
+  return next ? [] : [{ tileIndex, kind: fromKind }];
 }
 
 /**
@@ -104,18 +133,32 @@ export function takeRevertedIntersections(
   works: IntersectionWorks,
   constructionId: number,
 ): RevertedIntersection[] {
-  const reverted: RevertedIntersection[] = [];
-  for (const [tileIndex, chain] of works) {
-    const index = chain.findIndex((work) => work.constructionId === constructionId);
-    const removed = chain[index];
-    if (!removed) continue;
-    const [next, ...later] = chain.slice(index + 1);
-    const { fromKind } = removed;
-    if (!next) reverted.push({ tileIndex, kind: fromKind });
-    replaceChain(works, tileIndex, [
-      ...chain.slice(0, index),
-      ...(next ? [{ ...next, fromKind }, ...later] : []),
-    ]);
-  }
-  return reverted;
+  return [...works.values()].flatMap((chain) => {
+    const start = chain.findIndex((work) => work.constructionId === constructionId);
+    const removed = chain[start];
+    return removed ? cutChain(works, chain, removed, { start, end: start + 1 }) : [];
+  });
+}
+
+/**
+ * 修路时选的环岛不建了：去掉它的清林工程和定下它的修路工程的记录，返回要变回红绿灯的路口。
+ *
+ * 修路时选的环岛原来都是红绿灯，定下它的记录就是清林前面连着的那几条换成环岛的。
+ */
+export function takeAbandonedRoundabouts(
+  works: IntersectionWorks,
+  clearingId: number,
+): RevertedIntersection[] {
+  return [...works.values()].flatMap((chain) => {
+    const index = chain.findIndex((work) => work.constructionId === clearingId);
+    const clearing = chain[index];
+    if (!clearing) return [];
+    const earlierKinds = chain.slice(0, index).map(({ toKind }) => toKind);
+    return cutChain(
+      works,
+      chain,
+      { ...clearing, fromKind: 'signal' },
+      { start: earlierKinds.lastIndexOf('signal') + 1, end: index + 1 },
+    );
+  });
 }

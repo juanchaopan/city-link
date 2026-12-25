@@ -5,6 +5,7 @@
  * 各处判断能不能修路、放设施、设站和长楼，都用这里的查询。
  */
 
+import type { IntersectionWork } from './intersection-works';
 import { getIntersectionAtTile, markRoadDerivedDirty, SIM_MAP_SIZE } from './sim-state';
 import type { CitySimState } from './sim-state';
 import { tileIndexOf, tileXOf, tileYOf } from './terrain-view';
@@ -17,18 +18,28 @@ const ROUNDABOUT_SPAN = 2 * ROUNDABOUT_RADIUS + 1;
 /** 环岛占地的格数。 */
 export const ROUNDABOUT_TILE_COUNT = ROUNDABOUT_SPAN * ROUNDABOUT_SPAN;
 
-/** 正在换成环岛、还没完工的路口。 */
-function isBecomingRoundabout({ intersectionWorks }: CitySimState, tile: number): boolean {
-  if (intersectionWorks.size === 0) return false;
+/** 最后定下一个路口类型的工程记录。 */
+function getLastWork(
+  { intersectionWorks }: CitySimState,
+  tile: number,
+): IntersectionWork | undefined {
+  if (intersectionWorks.size === 0) return undefined;
   const chain = intersectionWorks.get(tile);
-  return chain?.[chain.length - 1]?.toKind === 'roundabout';
+  return chain?.[chain.length - 1];
 }
 
-/** 指定格是不是一个占住占地的环岛的中心；所有占地查询都从这里读。 */
+/** 指定格是不是一个占住占地的环岛的中心；正在换成环岛、还没完工的也算。 */
 export function isRoundaboutCenter(state: CitySimState, tile: number): boolean {
   return (
-    state.intersectionOverrides.get(tile) === 'roundabout' || isBecomingRoundabout(state, tile)
+    state.intersectionOverrides.get(tile) === 'roundabout' ||
+    getLastWork(state, tile)?.toKind === 'roundabout'
   );
+}
+
+/** 环岛刚换回红绿灯、还能撤销的路口。 */
+function isRestorableRoundabout(state: CitySimState, tile: number): boolean {
+  const last = getLastWork(state, tile);
+  return last?.fromKind === 'roundabout' && last.toKind === 'signal';
 }
 
 /** 已经建成的环岛的中心格，升序；按最近一次重建的路网图算，还在等楼搬空的不算。 */
@@ -69,11 +80,15 @@ export function listRoundaboutsNear(state: CitySimState, tile: number, radius: n
 }
 
 /**
- * 占着指定格的环岛的中心；占地互不重叠，最多只有一个。
+ * 占地盖住指定格、又符合条件的第一个中心格。
  *
  * 长楼选址会对全城每格查一次，所以直接按坐标找，不为每格建数组。
  */
-export function findRoundaboutCovering(state: CitySimState, tile: number): number | undefined {
+function findCenterAround(
+  state: CitySimState,
+  tile: number,
+  isCenter: (state: CitySimState, center: number) => boolean,
+): number | undefined {
   if (hasNoRoundabouts(state)) return undefined;
   const x = tileXOf(tile);
   const y = tileYOf(tile);
@@ -83,10 +98,29 @@ export function findRoundaboutCovering(state: CitySimState, tile: number): numbe
   for (let cy = Math.max(0, y - ROUNDABOUT_RADIUS); cy <= lastY; cy++) {
     for (let cx = Math.max(0, x - ROUNDABOUT_RADIUS); cx <= lastX; cx++) {
       const center = tileIndexOf(cx, cy);
-      if (isRoundaboutCenter(state, center)) return center;
+      if (isCenter(state, center)) return center;
     }
   }
   return undefined;
+}
+
+/** 占着指定格的环岛的中心；占地互不重叠，最多只有一个。 */
+export function findRoundaboutCovering(state: CitySimState, tile: number): number | undefined {
+  return findCenterAround(state, tile, isRoundaboutCenter);
+}
+
+function isHoldingGrowth(state: CitySimState, center: number): boolean {
+  return isRoundaboutCenter(state, center) || isRestorableRoundabout(state, center);
+}
+
+/**
+ * 指定格要给环岛留着，不长楼。
+ *
+ * 比 `findRoundaboutCovering` 多算刚换回红绿灯、还能撤销的：楼是自己长出来的，不能让它挡住撤销；
+ * 玩家自己要在上面修路、放设施不受限制。
+ */
+export function isHeldForRoundabout(state: CitySimState, tile: number): boolean {
+  return findCenterAround(state, tile, isHoldingGrowth) !== undefined;
 }
 
 /** 这些格里有没有被环岛占着的。 */

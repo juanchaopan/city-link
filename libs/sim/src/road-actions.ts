@@ -39,6 +39,7 @@ import type { ClearForestPreview, PlannedRoadTile, RoadPlanPreview } from './roa
 import { extractUncoveredTileRuns, partitionPlannedRoadSubRuns } from './road-sub-runs';
 import type { OverlappedTilesByElevation, PlannedSubRun } from './road-sub-runs';
 import { commitPlannedRoundaboutForest } from './roundabout-forest';
+import type { PlannedRoundaboutForest } from './roundabout-forest';
 import { listPlannedRoundabouts } from './roundabout-forest-plan';
 import {
   addRoadSegment,
@@ -590,29 +591,59 @@ function commitSinglePlannedFacility(ctx: RoadCommitContext, item: PlannedFacili
   });
 }
 
-/** 这次修路里经过指定格的工程。 */
-function listWorksThroughTile(
+/** 这次修路里经过这些格子中任何一格的工程。 */
+function listWorksThroughTiles(
   { state, createdConstructionIds }: RoadCommitContext,
-  tileIndex: number,
+  tiles: ReadonlySet<number>,
 ): number[] {
   return createdConstructionIds.filter((id) => {
     const roadId = state.constructions.get(id)?.objectId ?? 0;
-    return getRoadSegment(state, roadId)?.tiles.includes(tileIndex);
+    return getRoadSegment(state, roadId)?.tiles.some((tile) => tiles.has(tile));
   });
 }
 
+/** 这次画的路径上，紧挨着指定格的前后各一格。 */
+function listPathNeighbors({ pathTiles }: RoadPlanPreview, tileIndex: number): Set<number> {
+  const neighbors = pathTiles.filter(
+    (_, index) => pathTiles[index - 1] === tileIndex || pathTiles[index + 1] === tileIndex,
+  );
+  return new Set(neighbors);
+}
+
 /**
- * 按预览定下环岛，确认时就生效；红绿灯不用记录，已经有的环岛保持原样。
+ * 这次修路里接进一个路口的工程。
  *
- * 类型记在经过路口的工程上：这些工程都撤销或取消了，路口才变回原来的类型。
+ * 新路和它沿用的旧路笔直相接时，路口那一格算在旧路里，没有工程经过它；这时取修到路口旁边的工程，
+ * 有新建的只取新建的：路口是新路接出来的，换等级的旧路取消了路口也还在。
  */
-function applyPlannedRoundabouts(ctx: RoadCommitContext): void {
+function listWorksOfJunction(ctx: RoadCommitContext, center: number): number[] {
+  const through = listWorksThroughTiles(ctx, new Set([center]));
+  if (through.length > 0) return through;
+  const touching = listWorksThroughTiles(ctx, listPathNeighbors(ctx.preview, center));
+  const builds = touching.filter((id) => ctx.state.constructions.get(id)?.kind === 'build');
+  return builds.length > 0 ? builds : touching;
+}
+
+/**
+ * 按预览定下环岛；红绿灯不用记录，已经有的环岛保持原样。
+ *
+ * 类型记在接进路口的工程上：这些工程都撤销或取消了，路口才变回原来的类型。占地里有林要清的，
+ * 清林工程记在最后，清完才变成环岛；没有的确认时就生效。
+ */
+function applyPlannedRoundabouts(
+  ctx: RoadCommitContext,
+  clearingIds: PlannedRoundaboutForest['clearingIds'],
+): void {
   const { state, preview } = ctx;
   for (const tileIndex of listPlannedRoundabouts(state, preview.intersections)) {
-    for (const constructionId of listWorksThroughTile(ctx, tileIndex)) {
+    const roadWorkIds = listWorksOfJunction(ctx, tileIndex);
+    const clearingId = clearingIds.get(tileIndex);
+    const workIds = clearingId === undefined ? roadWorkIds : [...roadWorkIds, clearingId];
+    for (const constructionId of workIds) {
       recordIntersectionWork(state, { constructionId, tileIndex, toKind: 'roundabout' });
-      completeIntersectionWork(state, constructionId);
     }
+    if (clearingId !== undefined) continue;
+    for (const constructionId of roadWorkIds) completeIntersectionWork(state, constructionId);
   }
 }
 
@@ -644,8 +675,14 @@ export function commitRoadPlan(
   commitRoadSegmentForPlan(ctx);
   for (const item of collectPlannedFacilitySpecs(preview)) commitSinglePlannedFacility(ctx, item);
   const { clearedForestTiles, buildingSnapshots } = applyClearance(ctx, terrain, preview);
-  const roundaboutTiles = commitPlannedRoundaboutForest(ctx, terrain, preview.intersections);
-  applyPlannedRoundabouts(ctx);
+  const roundaboutForest = commitPlannedRoundaboutForest(
+    ctx,
+    terrain,
+    preview.intersections,
+    preview.roadDurationSec +
+      preview.clearedForestTiles.length * config.time.constructionSec.clearForestPerTile,
+  );
+  applyPlannedRoundabouts(ctx, roundaboutForest.clearingIds);
   markRoadDerivedDirty(state);
 
   return {
@@ -664,7 +701,7 @@ export function commitRoadPlan(
       roadSnapshots: ctx.roadSnapshots,
       facilitySnapshots: ctx.facilitySnapshots,
       buildingSnapshots,
-      clearedForestTiles: [...clearedForestTiles, ...roundaboutTiles],
+      clearedForestTiles: [...clearedForestTiles, ...roundaboutForest.clearedTiles],
     },
     syncDelta: ctx.syncDelta,
   };

@@ -61,6 +61,7 @@ import {
   upsertFacility,
 } from './sim-state';
 import type { CitySimState, PendingZoneDemolition } from './sim-state';
+import { isClearForestConstruction } from './sync-construction-cancel';
 import { isSameRoadLayer } from './sync-road-verify';
 import type { SimTerrainView } from './terrain-view';
 import { movePaymentsOffLayer, takeSharedPayments } from './track-work-state';
@@ -250,10 +251,6 @@ function gameHourOf(simTimeSec: number, secPerGameHour: number): number {
   return Math.trunc(simTimeSec / secPerGameHour);
 }
 
-function isClearForestConstruction(c: SyncConstruction): boolean {
-  return c.kind === 'build' && c.fromLevel === 0 && c.toLevel === 0;
-}
-
 /** 工程对象还在建或在换等级。 */
 function isTargetUnderWork(state: CitySimState, objectId: number): boolean {
   if (state.pendingRails.has(objectId)) return true;
@@ -348,6 +345,13 @@ function activateCompletedFacilityOrBuilding(
   return false;
 }
 
+/** 清林工程完工：森林在开工时就清掉了，修路时选的环岛等着它的，这时建成。 */
+function activateCompletedClearing(state: CitySimState, c: SyncConstruction): boolean {
+  if (!isClearForestConstruction(c)) return false;
+  completeIntersectionWork(state, c.id);
+  return true;
+}
+
 /** 换路口的工程完工：路口换成新类型，换成环岛的清掉占地里的森林。 */
 function activateCompletedConversion(
   state: CitySimState,
@@ -369,7 +373,7 @@ function activateCompletedTarget(
   }
   ctx.completedConstructionIds.add(c.id);
   return (
-    isClearForestConstruction(c) ||
+    activateCompletedClearing(state, c) ||
     completeRailSegment(state, c.objectId) ||
     activateCompletedTransitLine(state, c, ctx) ||
     activateCompletedRoadTarget(state, c) ||

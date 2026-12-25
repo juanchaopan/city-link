@@ -14,7 +14,7 @@ import { prorateCancelRefund } from './cancel-refund';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { ceilDiv } from './fixed-math';
-import { revertIntersectionWork } from './intersection-work-state';
+import { canRevertIntersectionWork, revertIntersectionWork } from './intersection-work-state';
 import { isIntersectionConversion } from './intersection-works';
 import { decodeRoadLevelCode } from './road-geometry';
 import { listLinkedClearings } from './roundabout-forest';
@@ -117,12 +117,14 @@ function restoreFacilityAndBuildingSnapshots(
 }
 
 /**
- * 工程和切出来的道路、铁轨段都还在，新建的地铁站也没被别的线用上，才能撤销；
- * 后来的拆除或换等级可能已经把同一截再切开。
+ * 工程和切出来的道路、铁轨段都还在，新建的地铁站也没被别的线用上，要变回环岛的路口也还放得下，
+ * 才能撤销；后来的拆除或换等级可能已经把同一截再切开，后来修的东西可能占了环岛的地。
  */
 function isUndoApplicable(state: CitySimState, undoRecord: UndoRecord): boolean {
   return (
-    undoRecord.createdConstructionIds.every((id) => state.constructions.has(id)) &&
+    undoRecord.createdConstructionIds.every(
+      (id) => state.constructions.has(id) && canRevertIntersectionWork(state, id),
+    ) &&
     undoRecord.roadSnapshots.every(
       ({ id, existed }) => existed || getRoadSegment(state, id) !== undefined,
     ) &&
@@ -402,6 +404,12 @@ export function computeRefundableCost(
   return settleTrackWork(state, c, config)?.refundableCost ?? c.paid;
 }
 
+/** 工程已经完工又过了撤销窗口，或者要变回环岛的路口已经放不下环岛。 */
+function isPastCancelling(state: CitySimState, c: SyncConstruction, nowMs: number): boolean {
+  const isSettled = nowMs > c.undoUntil && nowMs >= c.finishAt;
+  return isSettled || !canRevertIntersectionWork(state, c.id);
+}
+
 /**
  * 取消在建或换等级中的工程：10 秒内全额退，超过 10 秒按剩余工期比例向下取整退还。
  *
@@ -418,7 +426,7 @@ export function cancelConstruction(
   const c = state.constructions.get(constructionId);
   if (!c) return { ok: false, errorCode: 'CONSTRUCTION_NOT_FOUND' };
   if (c.kind === 'demolish') return { ok: false, errorCode: 'CANNOT_CANCEL_DEMOLISH' };
-  if (nowMs > c.undoUntil && nowMs >= c.finishAt) {
+  if (isPastCancelling(state, c, nowMs)) {
     return { ok: false, errorCode: 'CONSTRUCTION_ALREADY_FINISHED' };
   }
 

@@ -1,7 +1,7 @@
 /** 一个路口的 5×5 占地能不能放环岛，放不下的原因，以及要先搬走的楼。 */
 
 import type { FacilityFootprintRect } from './facility-catalog';
-import { countRoadLegs, isDiagonalCrossTile } from './road-dir-map';
+import { buildNormalRoadDirMap, countRoadLegs, isDiagonalCrossTile } from './road-dir-map';
 import type { RoadDirMap } from './road-dir-map';
 import { getAdjacentDir8Bit } from './road-geometry';
 import {
@@ -44,10 +44,9 @@ export interface JunctionTiles {
   readonly mergedTiles: readonly number[];
 }
 
-/** 判断占地要看的城市和这次一起规划的东西。 */
-export interface RoundaboutSiteContext {
+/** 判断占地上有没有别的东西要看的城市，和这次一起规划的东西。 */
+interface SiteOccupancyContext {
   readonly state: CitySimState;
-  readonly terrain: SimTerrainView;
   /** 已有的和这次规划的地面普通路。 */
   readonly dirMap: RoadDirMap;
   /** 高速和高架占的格子。 */
@@ -58,6 +57,11 @@ export interface RoundaboutSiteContext {
   readonly plannedFacilities: readonly FacilityFootprintRect[];
   /** 这次规划里已经选成环岛的路口。 */
   readonly claimedCenters: ReadonlySet<number>;
+}
+
+/** 判断占地要看的全部内容，含地形。 */
+export interface RoundaboutSiteContext extends SiteOccupancyContext {
+  readonly terrain: SimTerrainView;
 }
 
 /** 收集全部高速和高架占的格子。 */
@@ -156,7 +160,7 @@ function classifyFacilityAt(state: CitySimState, tile: number): 'road' | 'buildi
 }
 
 function hasOtherRoad(
-  { state, dirMap, highwayTiles, plannedFacilities }: RoundaboutSiteContext,
+  { state, dirMap, highwayTiles, plannedFacilities }: SiteOccupancyContext,
   { tileIndex, mergedTiles }: JunctionTiles,
   tiles: readonly number[],
 ): boolean {
@@ -172,7 +176,7 @@ function hasOtherRoad(
 }
 
 function overlapsRoundabout(
-  { state, claimedCenters }: RoundaboutSiteContext,
+  { state, claimedCenters }: SiteOccupancyContext,
   { tileIndex, mergedTiles }: JunctionTiles,
 ): boolean {
   return listSquareTiles(tileIndex, ROUNDABOUT_RADIUS * 2).some(
@@ -186,18 +190,20 @@ function isPlainDiagonalCross(dirMap: RoadDirMap, mergedTiles: readonly number[]
   return mergedTiles.length <= 2 && mergedTiles.every((tile) => isDiagonalCrossTile(dirMap, tile));
 }
 
-function findSiteReason(
-  ctx: RoundaboutSiteContext,
+type SiteCheck = readonly [reason: RoundaboutSiteReason, failed: boolean];
+
+function findFailedReason(checks: readonly SiteCheck[]): RoundaboutSiteReason | undefined {
+  return checks.find(([, failed]) => failed)?.[0];
+}
+
+/** 占地上放不下的东西；楼和农田可以搬走，不算在内。 */
+function findOccupancyReason(
+  ctx: SiteOccupancyContext,
   junction: JunctionTiles,
+  tiles: readonly number[],
 ): RoundaboutSiteReason | undefined {
-  const { state, terrain, dirMap, busStopTiles } = ctx;
-  const { tileIndex, mergedTiles } = junction;
-  if (isNearMapEdge(tileIndex, terrain.size)) return 'NEAR_MAP_EDGE';
-  const tiles = listRoundaboutTiles(tileIndex);
-  const isOffCenter = isPlainDiagonalCross(dirMap, mergedTiles);
-  const checks: readonly (readonly [RoundaboutSiteReason, boolean])[] = [
-    ['NOT_FLAT', isUneven(terrain, tiles)],
-    ['HAS_WATER', tiles.some((tile) => isWaterAt(terrain, tile))],
+  const { state, busStopTiles } = ctx;
+  return findFailedReason([
     ['HAS_OTHER_ROAD', hasOtherRoad(ctx, junction, tiles)],
     ['HAS_RAIL', tiles.some((tile) => (state.railGrid[tile] ?? 0) !== 0)],
     [
@@ -207,10 +213,29 @@ function findSiteReason(
       ),
     ],
     ['OVERLAPS_ROUNDABOUT', overlapsRoundabout(ctx, junction)],
-    ['JUNCTIONS_TOO_CLOSE', mergedTiles.length > 1 && !isOffCenter],
-    ['OFF_TILE_CENTER', isOffCenter],
-  ];
-  return checks.find(([, failed]) => failed)?.[0];
+  ]);
+}
+
+function findSiteReason(
+  ctx: RoundaboutSiteContext,
+  junction: JunctionTiles,
+): RoundaboutSiteReason | undefined {
+  const { terrain, dirMap } = ctx;
+  const { tileIndex, mergedTiles } = junction;
+  if (isNearMapEdge(tileIndex, terrain.size)) return 'NEAR_MAP_EDGE';
+  const tiles = listRoundaboutTiles(tileIndex);
+  const isOffCenter = isPlainDiagonalCross(dirMap, mergedTiles);
+  return (
+    findFailedReason([
+      ['NOT_FLAT', isUneven(terrain, tiles)],
+      ['HAS_WATER', tiles.some((tile) => isWaterAt(terrain, tile))],
+    ]) ??
+    findOccupancyReason(ctx, junction, tiles) ??
+    findFailedReason([
+      ['JUNCTIONS_TOO_CLOSE', mergedTiles.length > 1 && !isOffCenter],
+      ['OFF_TILE_CENTER', isOffCenter],
+    ])
+  );
 }
 
 /** 判断一个路口的占地能不能放环岛；已经是环岛的路口不和自己冲突。 */
@@ -221,4 +246,19 @@ export function checkRoundaboutSite(
   const reason = findSiteReason(ctx, junction);
   if (reason) return { valid: false, reason, buildingIds: [] };
   return { valid: true, buildingIds: listRoundaboutBuildings(ctx.state, junction.tileIndex) };
+}
+
+/** 刚拆掉环岛的占地还能不能直接放回去：没有修上别的东西，也没有楼；地形没变过，不用再看。 */
+export function hasRoomForRoundabout(state: CitySimState, center: number): boolean {
+  if (listRoundaboutBuildings(state, center).length > 0) return false;
+  const ctx: SiteOccupancyContext = {
+    state,
+    dirMap: buildNormalRoadDirMap(state),
+    highwayTiles: collectHighwayTiles(state),
+    busStopTiles: collectBusStopTiles(state),
+    plannedFacilities: [],
+    claimedCenters: new Set(),
+  };
+  const junction: JunctionTiles = { tileIndex: center, mergedTiles: [center] };
+  return findOccupancyReason(ctx, junction, listRoundaboutTiles(center)) === undefined;
 }

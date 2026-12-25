@@ -1,6 +1,6 @@
 /** 长新楼和空分区诊断共用的空格判断，两边对“这格还能不能长楼”的回答始终一致。 */
 
-import { findRoundaboutCovering } from './roundabout-footprint';
+import { isHeldForRoundabout } from './roundabout-footprint';
 import { isTileReservedByPendingUpgrade } from './sim-state';
 import type { CitySimState } from './sim-state';
 
@@ -17,6 +17,6 @@ export function isTileOpenForGrowth(state: CitySimState, tile: number): boolean 
     isGridEmptyAt(state.facilityGrid, tile) &&
     isGridEmptyAt(state.railGrid, tile) &&
     !isTileReservedByPendingUpgrade(state, tile & 255, tile >> 8) &&
-    findRoundaboutCovering(state, tile) === undefined
+    !isHeldForRoundabout(state, tile)
   );
 }

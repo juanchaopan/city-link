@@ -265,13 +265,13 @@ export interface CreateCitySimStateOptions {
   readonly nextObjectId?: number;
 }
 
-/** 运行时记录设施、线路工程实际新清除的森林格与不含清林费的造价下限（用于 D8 取消对称恢复位图，不持久化）。 */
+/** 设施、线路工程实际新清除的森林格与不含清林费的造价下限（用于 D8 取消对称恢复位图）。 */
 export interface RoadConstructionForestMeta {
   readonly clearedTiles: readonly number[];
   readonly roadOnlyCostFloor: number;
 }
 
-/** 运行时记录设施工程实际新清除的森林格与纯设施造价下限（用于 D8 取消对称恢复位图，不持久化）。 */
+/** 设施工程实际新清除的森林格与纯设施造价下限（用于 D8 取消对称恢复位图）。 */
 export interface FacilityConstructionForestMeta {
   readonly clearedTiles: readonly number[];
   readonly facilityOnlyCostFloor: number;
@@ -364,13 +364,13 @@ export interface CitySimState {
   readonly workLedgers: Map<number, WorkLedger>;
   /** 换等级 / 换种类在建期间的设施替换元数据（按 constructionId 索引，随 CTSV v4 段 12 持久化）。 */
   readonly pendingFacilityUpgrades: Map<number, PendingFacilityUpgrade>;
-  /** 独立清森林工程关联的格索引集合（运行时用于撤销/取消恢复位图，不持久化）。 */
+  /** 清林工程和换环岛工程清掉的格子（按 constructionId 索引，随 CTSV v5 段 17 持久化），撤销和取消时据此恢复位图。 */
   readonly clearForestConstructionTiles: Map<number, readonly number[]>;
-  /** 匝道、立交、车站和线路工程关联的新清森林格与不含清林费的造价下限（运行时用于 D8 取消对称恢复位图，不持久化）。 */
+  /** 匝道、立交、车站和线路工程关联的新清森林格与不含清林费的造价下限（用于 D8 取消对称恢复位图，随 CTSV v5 段 17 持久化）。 */
   readonly roadConstructionForestMeta: Map<number, RoadConstructionForestMeta>;
-  /** 设施建造/升级工程关联的新清森林格与纯设施造价下限（运行时用于 D8 取消对称恢复位图，不持久化）。 */
+  /** 设施建造/升级工程关联的新清森林格与纯设施造价下限（用于 D8 取消对称恢复位图，随 CTSV v5 段 17 持久化）。 */
   readonly facilityConstructionForestMeta: Map<number, FacilityConstructionForestMeta>;
-  /** 推土机 10 秒撤销期内的待落地“分区 + 楼”拆除批次（运行时维护，不持久化）。 */
+  /** 推土机 10 秒撤销期内的待落地“分区 + 楼”拆除批次（随 CTSV v3 持久化）。 */
   readonly pendingZoneDemolitions: Map<number, PendingZoneDemolition>;
   zonePatches: ZonePatch[];
 
@@ -1082,16 +1082,19 @@ export function upsertConstruction(state: CitySimState, construction: SyncConstr
   advanceObjectIdPast(state, construction.id);
 }
 
-/** 移除工程记录，连同按工程编号附带的账目、森林和路口类型记录。 */
+/**
+ * 移除工程记录，连同按工程编号附带的账目、森林和路口类型记录。
+ *
+ * 给换厂工程和还能撤销的环岛留着的格子跟着放开，长楼候选格要重新找。
+ */
 export function removeConstruction(state: CitySimState, id: number): boolean {
   state.workLedgers.delete(id);
   state.clearForestConstructionTiles.delete(id);
   state.roadConstructionForestMeta.delete(id);
   state.facilityConstructionForestMeta.delete(id);
-  dropIntersectionWorks(state.intersectionWorks, id);
-  if (state.pendingFacilityUpgrades.delete(id)) {
-    state.zoneCandidatesDirty = true;
-  }
+  const hasReleasedJunction = dropIntersectionWorks(state.intersectionWorks, id);
+  const hasReleasedPlant = state.pendingFacilityUpgrades.delete(id);
+  if (hasReleasedJunction || hasReleasedPlant) state.zoneCandidatesDirty = true;
   return state.constructions.delete(id);
 }
 

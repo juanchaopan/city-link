@@ -15,7 +15,11 @@ import { completeIntersectionWork, recordIntersectionWork } from './intersection
 import { sumPopulationByIds } from './plan-helpers';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import { previewRoundaboutSite } from './road-intersections';
-import { isRoundaboutCenter, listRoundaboutTiles } from './roundabout-footprint';
+import {
+  isRoundaboutCenter,
+  listRoundaboutBuildings,
+  listRoundaboutTiles,
+} from './roundabout-footprint';
 import { clearConvertedForest } from './roundabout-forest';
 import type { RoundaboutSite } from './roundabout-site';
 import { getIntersectionAtTile } from './sim-state';
@@ -47,7 +51,21 @@ export function getIntersectionConversionCost(
   return (nextKind === 'roundabout' ? roundaboutConversion : signalConversion).buildCost;
 }
 
-/** 环岛还没换好、楼也还在搬的时候不能再换；放不下的原因排在钱不够前面。 */
+/**
+ * 红绿灯正等着变成环岛，或者占地上还有楼在搬，这时不能换。
+ *
+ * 取消换环岛以后，已经在搬的楼照样搬走，搬完才能再换。
+ */
+function isSignalBusy(state: CitySimState, center: number): boolean {
+  return (
+    isRoundaboutCenter(state, center) ||
+    listRoundaboutBuildings(state, center).some(
+      (id) => state.buildings.get(id)?.status === 'vacating',
+    )
+  );
+}
+
+/** 路口正忙排在最前面，放不下的原因排在钱不够前面。 */
 function findConversionFailure(
   state: CitySimState,
   site: RoundaboutSite | undefined,
@@ -74,7 +92,7 @@ export function previewIntersectionConversion(
 
   const { tileIndex: center, kind: currentKind } = junction;
   const nextKind = currentKind === 'roundabout' ? 'signal' : 'roundabout';
-  const isBusy = currentKind === 'signal' && isRoundaboutCenter(state, center);
+  const isBusy = currentKind === 'signal' && isSignalBusy(state, center);
   const site =
     nextKind === 'roundabout' ? previewRoundaboutSite(state, terrain, center) : undefined;
   const cost = getIntersectionConversionCost(nextKind, config);
