@@ -35,6 +35,7 @@ export type TransitStopErrorCode =
   | 'NOT_STRAIGHT_ROAD'
   | 'NOT_ON_LINE'
   | 'NOT_FLAT'
+  | 'BLOCKED_BY_ROUNDABOUT'
   | 'BLOCKED_BY_ROAD'
   | 'BLOCKED_BY_RAIL'
   | 'BLOCKED_BY_FACILITY';

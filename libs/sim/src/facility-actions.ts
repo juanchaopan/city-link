@@ -38,6 +38,7 @@ import { ceilDiv, clampInt, mulDivCeil, mulDivFloor } from './fixed-math';
 import { countBuildingPopulation } from './road-geometry';
 import type { BuildingStatusSnapshot } from './road-actions';
 import type { TileRectInput } from './road-planner';
+import { findRoundaboutCovering, hasRoundaboutOnTiles } from './roundabout-footprint';
 import {
   collectBuildingJobAssignmentsSnapshot,
   computeBuildingUtilityUsage,
@@ -70,6 +71,7 @@ import type { CitySimState } from './sim-state';
 import { getFacilityBuildCost, isObjectOperational } from './sync-costs';
 import { getTileCorners, hasForestAt, isFlatTile, isWaterAt, tileIndexOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
+import { listRectTiles } from './transit-lines';
 import { countBuildingAffectedPeople } from './zone-actions';
 
 const MAX_FACILITY_BRUSH_DIM = 64;
@@ -96,6 +98,7 @@ export type PlaceFacilityErrorCode =
   | 'CLIMATE_LOCKED'
   | 'REWARD_ALREADY_BUILT'
   | 'TERRAIN_INVALID'
+  | 'BLOCKED_BY_ROUNDABOUT'
   | 'BLOCKED_BY_ROAD_OR_RAIL'
   | 'BLOCKED_BY_FACILITY'
   | 'CENTRAL_PARK_NEEDS_EMPTY_LAND'
@@ -602,6 +605,19 @@ function checkPlaceSpecPrerequisites(
   return { ok: true, spec, rect };
 }
 
+/** 环岛放在路和空地要求之前判断：它的路也在占地里，先说环岛，玩家才知道换成红绿灯就能放。 */
+function findPlaceObstacle(
+  state: CitySimState,
+  spec: FacilitySpec,
+  rect: FacilityFootprintRect,
+): PlaceFacilityErrorCode | undefined {
+  if (hasRoundaboutOnTiles(state, listRectTiles(rect))) return 'BLOCKED_BY_ROUNDABOUT';
+  if (!spec.allowExpropriate && !hasCentralParkEmptyLand(state, rect)) {
+    return 'CENTRAL_PARK_NEEDS_EMPTY_LAND';
+  }
+  return hasRoadOrRailInRect(state, rect) ? 'BLOCKED_BY_ROAD_OR_RAIL' : undefined;
+}
+
 function buildValidPlacePreview(
   state: CitySimState,
   terrain: SimTerrainView,
@@ -671,12 +687,8 @@ export function previewPlaceFacility(
     });
   }
   ensureRoadGraphFresh(state, config);
-  if (!spec.allowExpropriate && !hasCentralParkEmptyLand(state, rect)) {
-    return makeInvalidPlacePreview('CENTRAL_PARK_NEEDS_EMPTY_LAND', { spec, rect });
-  }
-  if (hasRoadOrRailInRect(state, rect)) {
-    return makeInvalidPlacePreview('BLOCKED_BY_ROAD_OR_RAIL', { spec, rect });
-  }
+  const obstacle = findPlaceObstacle(state, spec, rect);
+  if (obstacle) return makeInvalidPlacePreview(obstacle, { spec, rect });
   const overlap = resolveFacilityOverlap(state, spec, rect, config);
   if (!overlap.ok) {
     return makeInvalidPlacePreview(overlap.errorCode, { spec, rect });
@@ -996,7 +1008,7 @@ function isTileBlockedByInfraOrFacility(state: CitySimState, idx: number): boole
   const hasRoad =
     (state.groundRoadGrid[idx] ?? 0) !== 0 || (state.elevatedRoadGrid[idx] ?? 0) !== 0;
   const hasRailOrFac = (state.railGrid[idx] ?? 0) !== 0 || (state.facilityGrid[idx] ?? 0) !== 0;
-  return hasRoad || hasRailOrFac;
+  return hasRoad || hasRailOrFac || findRoundaboutCovering(state, idx) !== undefined;
 }
 
 function isBrushTileValid(
@@ -1170,7 +1182,7 @@ function summarizeBrushRectangles(
   };
 }
 
-/** 预览公园（Lv4）与垃圾处理用地（Lv2）矩形刷子，自动过滤水面、道路、非平地与已有设施。 */
+/** 预览公园（Lv4）与垃圾处理用地（Lv2）矩形刷子，自动过滤水面、道路、环岛占地、非平地与已有设施。 */
 export function previewFacilityBrush(
   state: CitySimState,
   terrain: SimTerrainView,

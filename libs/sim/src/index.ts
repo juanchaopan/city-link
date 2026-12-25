@@ -362,21 +362,30 @@ export type {
   SnappedPolylineResult,
   TileExistingRoadInfo,
 } from './road-geometry';
-export {
-  analyzePlannedIntersections,
-  chebyshevTileDistance,
-  detectAutoInterchanges,
-  detectAutoRamps,
-} from './road-templates';
+export { chebyshevTileDistance, detectAutoInterchanges, detectAutoRamps } from './road-templates';
 export type {
   InterchangeTemplateKind,
   PlannedInterchangeItem,
-  PlannedIntersectionAnalysis,
-  PlannedIntersectionItem,
   PlannedRampItem,
   RampTemplateKind,
   TemplateErrorCode,
 } from './road-templates';
+export { analyzePlannedIntersections, previewRoundaboutSite } from './road-intersections';
+export type {
+  IntersectionAnalysisOptions,
+  IntersectionErrorCode,
+  PlannedIntersectionAnalysis,
+  PlannedIntersectionItem,
+} from './road-intersections';
+export type { RoundaboutSite, RoundaboutSiteReason } from './roundabout-site';
+export {
+  findRoundaboutCovering,
+  hasRoundaboutOnTiles,
+  isRoundaboutCenter,
+  listRoundaboutBuildings,
+  listRoundaboutTiles,
+  ROUNDABOUT_RADIUS,
+} from './roundabout-footprint';
 export { previewClearForest, previewDemolish, previewRoadPlan } from './road-planner';
 export type {
   ClearForestPreview,

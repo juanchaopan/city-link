@@ -27,6 +27,7 @@ import type { LinearPathInput } from './plan-helpers';
 import { buildRailLayout } from './rail-network';
 import type { RailLayout } from './rail-network';
 import { computeRoadBaseDurationSec } from './road-geometry';
+import { hasRoundaboutOnTiles } from './roundabout-footprint';
 import { ensureRoadGraphFresh } from './sim-helpers';
 import { isTileReservedByPendingUpgrade } from './sim-state';
 import type { CitySimState } from './sim-state';
@@ -101,28 +102,34 @@ function touchesPath(ctx: MetroPlanContext, tiles: readonly number[]): boolean {
   return tiles.some((tile) => ctx.layout.dirMasks.has(tile));
 }
 
+/** 挡在站的占地上的东西：环岛、道路、铁轨、设施或这次规划里已选的站。 */
+function findStationBlocker(
+  { state, stations }: MetroPlanContext,
+  tiles: readonly number[],
+): TransitStopErrorCode | undefined {
+  const planned = new Set([...stations.values()].flatMap((s) => listRectTiles(s.rect)));
+  const isOccupied = (grid: Uint32Array): boolean => tiles.some((tile) => grid[tile] !== 0);
+  const hasReservedTile = tiles.some(
+    (tile) =>
+      planned.has(tile) || isTileReservedByPendingUpgrade(state, tileXOf(tile), tileYOf(tile)),
+  );
+  const checks: readonly (readonly [TransitStopErrorCode, boolean])[] = [
+    ['BLOCKED_BY_ROUNDABOUT', hasRoundaboutOnTiles(state, tiles)],
+    ['BLOCKED_BY_ROAD', isOccupied(state.groundRoadGrid) || isOccupied(state.elevatedRoadGrid)],
+    ['BLOCKED_BY_RAIL', isOccupied(state.railGrid)],
+    ['BLOCKED_BY_FACILITY', isOccupied(state.facilityGrid) || hasReservedTile],
+  ];
+  return checks.find(([, blocked]) => blocked)?.[0];
+}
+
 function checkNewStation(
   ctx: MetroPlanContext,
   anchorTile: number,
 ): TransitStopErrorCode | undefined {
-  const { state, terrain, config } = ctx;
-  const rect = getMetroStationRect(anchorTile, config);
-  if (!validateFacilityTerrain(terrain, rect, 'flat_land', config).ok) return 'NOT_FLAT';
+  const rect = getMetroStationRect(anchorTile, ctx.config);
+  if (!validateFacilityTerrain(ctx.terrain, rect, 'flat_land', ctx.config).ok) return 'NOT_FLAT';
   const tiles = listRectTiles(rect);
-  if (!touchesPath(ctx, tiles)) return 'NOT_ON_LINE';
-  const planned = new Set([...ctx.stations.values()].flatMap((s) => listRectTiles(s.rect)));
-  const isOccupied = (grid: Uint32Array): boolean => tiles.some((tile) => grid[tile] !== 0);
-  if (isOccupied(state.groundRoadGrid) || isOccupied(state.elevatedRoadGrid)) {
-    return 'BLOCKED_BY_ROAD';
-  }
-  if (isOccupied(state.railGrid)) return 'BLOCKED_BY_RAIL';
-  const blocked =
-    isOccupied(state.facilityGrid) ||
-    tiles.some(
-      (tile) =>
-        planned.has(tile) || isTileReservedByPendingUpgrade(state, tileXOf(tile), tileYOf(tile)),
-    );
-  return blocked ? 'BLOCKED_BY_FACILITY' : undefined;
+  return touchesPath(ctx, tiles) ? findStationBlocker(ctx, tiles) : 'NOT_ON_LINE';
 }
 
 function addStation(

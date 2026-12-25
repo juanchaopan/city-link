@@ -2,7 +2,7 @@
  * 跨引擎确定性金标准测试套件（Node V8 / Chromium / WebKit 共用）。
  *
  * 在固定 256×256 合成地形上串联运行八方向画路、坡/切坡/桥/跨线桥、斜路交叉、隔 1 格路口合并、
- * 自动匝道、双模板立交、换等级、清森林、压楼征收、10 秒撤销/取消/拆除、划区/重刷/征收、
+ * 环岛默认与切换、自动匝道、双模板立交、换等级、清森林、压楼征收、10 秒撤销/取消/拆除、划区/重刷/征收、
  * 确定性长新楼、人口学历就业与本城市场、公共服务与水电、调度器完工与 CTSV 读档重建路网图，
  * 再加上 `golden-scenario-cases` 里的独立场景，逐项与总计输出纯 TS SHA-256 摘要，验证跨引擎逐位一致。
  */
@@ -243,11 +243,20 @@ function runCase2IntersectionsMergeAndToggle(
   const cross2 = buildFourLane(linePts(18, 45, 18, 55), 12_000);
   buildFourLane(linePts(10, 60, 14, 64), 13_000);
   const diagB = buildFourLane(linePts(11, 64, 15, 60), 14_000);
+  buildFourLane(linePts(36, 60, 44, 60), 15_000);
+  buildFourLane(linePts(40, 56, 40, 64), 16_000);
+  buildFourLane(linePts(44, 70, 52, 70), 17_000);
+  buildFourLane(linePts(48, 66, 48, 74), 18_000);
+  const fifthLeg = buildFourLane(linePts(48, 70, 52, 74), 19_000);
 
   scheduler.tick(state, 100_000);
+  const kindAt = (x: number, y: number) => getIntersectionAtTile(state, tileIndexOf(x, y))?.kind;
   const mergedInter = getIntersectionAtTile(state, tileIndexOf(16, 50));
   const mergedInter2 = getIntersectionAtTile(state, tileIndexOf(18, 50));
-  const toggleRes = toggleIntersectionKind(state, tileIndexOf(12, 62), 101_000);
+  const toggle = (x: number, y: number) =>
+    toggleIntersectionKind(state, terrain, tileIndexOf(x, y), 101_000);
+  const cornerCrossToggle = toggle(12, 62);
+  const crossToggle = toggle(40, 60);
   rebuildRoadGridAndGraph(state);
 
   return {
@@ -256,10 +265,12 @@ function runCase2IntersectionsMergeAndToggle(
       cross2Intersections: cross2.intersections,
       cross2MergeMap: cross2.intersectionMergeMap,
       diagBIntersections: diagB.intersections,
+      fifthLegIntersections: fifthLeg.intersections,
       mergedSameId: mergedInter?.id === mergedInter2?.id,
       mergedLegs: mergedInter?.legCount,
-      toggleOk: toggleRes.ok,
-      toggledKind: toggleRes.ok ? toggleRes.nextKind : null,
+      cornerCrossToggle,
+      crossToggle,
+      kinds: [kindAt(12, 62), kindAt(40, 60), kindAt(48, 70)],
       money: state.money,
     }),
   };

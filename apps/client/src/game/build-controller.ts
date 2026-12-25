@@ -347,7 +347,13 @@ function toggleBuiltIntersection(
   nowMs: number,
 ): ToggleIntersectionResult {
   const { session } = rt;
-  const result = toggleIntersectionKind(session.getState(), tileIndex, nowMs, session.getConfig());
+  const result = toggleIntersectionKind(
+    session.getState(),
+    session.getTerrainView(),
+    tileIndex,
+    nowMs,
+    session.getConfig(),
+  );
   if (!result.ok) return result;
   finalizeMutation(rt, [result.tileIndex], nowMs);
   dispatchSyncDelta(rt, result.syncDelta);

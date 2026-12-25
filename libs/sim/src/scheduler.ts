@@ -28,6 +28,7 @@ import {
   hasNormalRoadAdjacentToRect,
 } from './road-geometry';
 import { rebuildRoadGridAndGraph } from './road-graph';
+import { refreshWaitingRoundabouts } from './roundabout-footprint';
 import {
   applyVacatingProgress,
   clearVacatingBaseline,
@@ -153,6 +154,13 @@ export type SimSchedulerEvent =
   | RoadGraphRebuiltEvent
   | TransitLinesChangedEvent
   | LinesTidiedEvent;
+
+/** 会让楼从地图上消失的事件；等搬空的环岛只在出现这些事件的那一帧检查。 */
+const BUILDING_REMOVAL_EVENTS: ReadonlySet<SimSchedulerEvent['type']> = new Set([
+  'demolition_finalized',
+  'vacating_removed',
+  'zone_demolition_finalized',
+]);
 
 /** 分片任务执行上下文。 */
 export interface SimTaskContext {
@@ -731,6 +739,9 @@ export class SimScheduler {
     processDueVacatingObjects(state, simNowMs, config, events);
     for (const handler of this.realtimeHandlers) {
       handler.run(ctx);
+    }
+    if (events.some((event) => BUILDING_REMOVAL_EVENTS.has(event.type))) {
+      refreshWaitingRoundabouts(state);
     }
     if (state.roadGraphDirty) {
       const graph = rebuildRoadGridAndGraph(state, config);

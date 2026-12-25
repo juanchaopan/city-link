@@ -38,9 +38,14 @@ import type {
   RoadPathErrorCode,
   TileExistingRoadInfo,
 } from './road-geometry';
-import { rejectHighwayFacilitiesOnRail, resolveRoadRailContext } from './road-plan-rail';
+import { analyzePlannedIntersections } from './road-intersections';
+import type {
+  IntersectionErrorCode,
+  PlannedIntersectionAnalysis,
+  PlannedIntersectionItem,
+} from './road-intersections';
+import { rejectBlockedHighwayFacilities, resolveRoadRailContext } from './road-plan-rail';
 import {
-  analyzePlannedIntersections,
   collectHighwayContinuationMatches,
   detectAutoInterchanges,
   detectAutoRamps,
@@ -49,11 +54,11 @@ import type {
   HighwayContinuationMatch,
   InterchangeTemplateKind,
   PlannedInterchangeItem,
-  PlannedIntersectionItem,
   PlannedRampItem,
   RampTemplateKind,
   TemplateErrorCode,
 } from './road-templates';
+import { hasRoundaboutOnTiles } from './roundabout-footprint';
 import {
   getRoadSegment,
   getRoadSegmentTiles,
@@ -79,6 +84,7 @@ export type { InterchangeTemplateKind, RampTemplateKind };
 export type RoadPlanErrorCode =
   | RoadPathErrorCode
   | TemplateErrorCode
+  | IntersectionErrorCode
   | 'LEVEL_LOCKED'
   | 'ROAD_BUSY'
   | 'NO_CHANGES'
@@ -128,6 +134,7 @@ export interface RoadPlanPreview {
   readonly ramps: readonly PlannedRampItem[];
   readonly interchanges: readonly PlannedInterchangeItem[];
   readonly clearedForestTiles: readonly number[];
+  /** 路面、匝道、立交和新环岛占地上要搬走的楼，升序。 */
   readonly expropriatedBuildingIds: readonly number[];
   readonly expropriatedBuildingCount: number;
   readonly expropriatedPopulation: number;
@@ -506,7 +513,56 @@ function computeRoadDurationForPlan(
   return baseSec;
 }
 
-const EMPTY_HIGHWAY_MATCHES: readonly (HighwayContinuationMatch | undefined)[] = [];
+/** 规划路径里和高速有关的部分：续接哪条旧高速，附带哪些匝道和立交。 */
+interface PlannedHighwayWork {
+  readonly continuationMatches: readonly (HighwayContinuationMatch | undefined)[];
+  readonly ramps: PlannedRampItem[];
+  readonly interchanges: PlannedInterchangeItem[];
+}
+
+function planHighwayWork(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  { grade, interchangeTemplate }: RoadPlanInput,
+  { elevated, pathTiles }: { readonly elevated: boolean; readonly pathTiles: readonly number[] },
+  config: BalanceConfig,
+): PlannedHighwayWork {
+  const continuationMatches =
+    grade === 'highway' ? collectHighwayContinuationMatches(state, pathTiles, elevated) : [];
+  const facilities = rejectBlockedHighwayFacilities(state, {
+    ramps: detectAutoRamps(state, terrain, grade, pathTiles, config),
+    interchanges: detectAutoInterchanges(state, terrain, grade, pathTiles, {
+      elevated,
+      ...(interchangeTemplate !== undefined ? { template: interchangeTemplate } : {}),
+      config,
+      continuationMatches,
+    }),
+  });
+  return { continuationMatches, ...facilities };
+}
+
+/** 普通路按新路网判断路口和环岛占地；高速和高架一律不能进环岛占地。 */
+function planIntersections(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  { grade, intersectionOverrides = {} }: RoadPlanInput,
+  pathTiles: readonly number[],
+  ramps: readonly PlannedRampItem[],
+): PlannedIntersectionAnalysis {
+  if (grade !== 'highway' && pathTiles.length > 0) {
+    return analyzePlannedIntersections(state, terrain, pathTiles, {
+      kindOverrides: intersectionOverrides,
+      plannedFacilities: ramps.filter(({ status }) => status === 'valid'),
+    });
+  }
+  const isBlocked = hasRoundaboutOnTiles(state, pathTiles);
+  return {
+    valid: !isBlocked,
+    intersections: [],
+    mergeMap: {},
+    errorCodes: isBlocked ? ['BLOCKED_BY_ROUNDABOUT'] : [],
+  };
+}
 
 /**
  * 预览道路新建、原处换等级、自动清森林、自动匝道/立交、新路口与压楼征收，以及穿过铁轨的道口和跨线桥。
@@ -520,26 +576,24 @@ export function previewRoadPlan(
   const { grade } = input;
   const elevated = grade === 'highway' && Boolean(input.elevated);
   const pathTiles = resolvePlannedPathTiles(input, terrain.size);
-  const interAnalysis =
-    grade !== 'highway' && pathTiles.length > 0
-      ? analyzePlannedIntersections(state, terrain, pathTiles, input.intersectionOverrides)
-      : { valid: true, intersections: [], mergeMap: {}, errorCodes: [] };
-  const { intersections } = interAnalysis;
-  const railContext = resolveRoadRailContext(state, terrain, {
+  const { continuationMatches, ramps, interchanges } = planHighwayWork(
+    state,
+    terrain,
+    input,
+    { elevated, pathTiles },
+    config,
+  );
+  const interAnalysis = planIntersections(state, terrain, input, pathTiles, ramps);
+  const { crossingsValid, existingRoads } = resolveRoadRailContext(state, terrain, {
     grade,
     elevated,
     pathTiles,
-    intersections,
+    intersections: interAnalysis.intersections,
   });
-  const { existingRoads, rail } = railContext;
   const classified = classifyRoadPath(
     { tiles: pathTiles, grade, elevated, terrain, existingRoads },
     config,
   );
-  const continuationMatches =
-    grade === 'highway'
-      ? collectHighwayContinuationMatches(state, pathTiles, elevated)
-      : EMPTY_HIGHWAY_MATCHES;
   const evalRes = evaluatePlannedRoadTiles({
     state,
     classifiedTiles: classified.tiles,
@@ -551,20 +605,11 @@ export function previewRoadPlan(
     clearedForestBits: state.clearedForestBits,
     config,
   });
-  const facilities = rejectHighwayFacilitiesOnRail(rail, terrain.size, {
-    ramps: detectAutoRamps(state, terrain, grade, pathTiles, config),
-    interchanges: detectAutoInterchanges(state, terrain, grade, pathTiles, {
-      elevated,
-      ...(input.interchangeTemplate !== undefined ? { template: input.interchangeTemplate } : {}),
-      config,
-      continuationMatches,
-    }),
-  });
   const plan = { state, terrain, input, elevated, pathTiles, config };
-  const { crossingsValid } = railContext;
   return assembleRoadPlanPreview({
     ...plan,
-    ...facilities,
+    ramps,
+    interchanges,
     classified,
     evalRes,
     interAnalysis,
@@ -655,7 +700,7 @@ interface AssemblePreviewContext {
   readonly pathTiles: number[];
   readonly classified: ReturnType<typeof classifyRoadPath>;
   readonly evalRes: EvaluatedRoadTiles;
-  readonly interAnalysis: ReturnType<typeof analyzePlannedIntersections>;
+  readonly interAnalysis: PlannedIntersectionAnalysis;
   readonly crossingsValid: boolean;
   readonly ramps: PlannedRampItem[];
   readonly interchanges: PlannedInterchangeItem[];
@@ -691,11 +736,28 @@ function collectPlanErrors(
   return Array.from(errors);
 }
 
-function assembleRoadPlanPreview(ctx: AssemblePreviewContext): RoadPlanPreview {
-  const extras = collectClearanceTargets(ctx.state, ctx.terrain, ctx.pathTiles, [
-    ...ctx.ramps,
-    ...ctx.interchanges,
+/** 路面、匝道、立交上要清的森林和要征收的楼，再加上新环岛占地上的楼。 */
+function collectPlanClearance(
+  ctx: AssemblePreviewContext,
+): ReturnType<typeof collectClearanceTargets> {
+  const { clearedForestTiles, expropriatedBuildingIds } = collectClearanceTargets(
+    ctx.state,
+    ctx.terrain,
+    ctx.pathTiles,
+    [...ctx.ramps, ...ctx.interchanges],
+  );
+  const buildingIds = new Set([
+    ...expropriatedBuildingIds,
+    ...ctx.interAnalysis.intersections.flatMap((item) => item.expropriatedBuildingIds),
   ]);
+  return {
+    clearedForestTiles,
+    expropriatedBuildingIds: [...buildingIds].sort((a, b) => a - b),
+  };
+}
+
+function assembleRoadPlanPreview(ctx: AssemblePreviewContext): RoadPlanPreview {
+  const extras = collectPlanClearance(ctx);
   const errorCodes = collectPlanErrors(ctx, extras.clearedForestTiles.length);
   const facTotals = sumFacilityPreviewTotals(ctx.ramps, ctx.interchanges);
   const fin = computePreviewFinanceAndTiming({

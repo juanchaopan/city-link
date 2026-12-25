@@ -25,7 +25,6 @@ import type {
   RoadUndoSnapshot,
   ToggleIntersectionResult,
 } from './action-types';
-import type { IntersectionKind } from './codec-sections';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { mulDivCeil } from './fixed-math';
@@ -38,9 +37,11 @@ import {
   summarizeSegmentTileOverlap,
 } from './road-geometry';
 import { rebuildRoadGridAndGraph } from './road-graph';
+import { previewRoundaboutSite } from './road-intersections';
 import type { ClearForestPreview, PlannedRoadTile, RoadPlanPreview } from './road-planner';
 import { extractUncoveredTileRuns, partitionPlannedRoadSubRuns } from './road-sub-runs';
 import type { OverlappedTilesByElevation, PlannedSubRun } from './road-sub-runs';
+import { isRoundaboutCenter } from './roundabout-footprint';
 import {
   addRoadSegment,
   allocateObjectId,
@@ -599,42 +600,36 @@ function commitSinglePlannedFacility(ctx: RoadCommitContext, item: PlannedFacili
   });
 }
 
-function clearMergedIntersectionOverrides(
-  state: CitySimState,
-  tiles: readonly number[],
-  snapshots: IntersectionOverrideSnapshot[],
-): void {
-  for (const tile of tiles) {
-    const prev = getIntersectionOverride(state, tile);
-    if (prev !== undefined) {
-      snapshots.push({ tileIndex: tile, previousKind: prev });
-      clearIntersectionOverride(state, tile);
-    }
-  }
+/** 记下这一格原来的路口类型，撤销时恢复。 */
+function snapshotOverride(state: CitySimState, tileIndex: number): IntersectionOverrideSnapshot {
+  const previousKind = getIntersectionOverride(state, tileIndex);
+  return { tileIndex, ...(previousKind !== undefined ? { previousKind } : {}) };
 }
 
-function applyPlannedIntersectionOverrides(
+/** 按预览写入每个路口的类型：环岛记在中心格上，红绿灯不用记录。 */
+function applyPlannedIntersectionKinds(
   state: CitySimState,
   intersections: RoadPlanPreview['intersections'],
 ): IntersectionOverrideSnapshot[] {
   const snapshots: IntersectionOverrideSnapshot[] = [];
-  for (const inter of intersections) {
-    if (inter.kind === inter.defaultKind) {
-      clearMergedIntersectionOverrides(state, inter.mergedTiles, snapshots);
+  for (const { kind, tileIndex, mergedTiles } of intersections) {
+    if (kind === 'roundabout') {
+      if (isRoundaboutCenter(state, tileIndex)) continue;
+      snapshots.push(snapshotOverride(state, tileIndex));
+      setIntersectionOverride(state, tileIndex, kind);
       continue;
     }
-    const prev = getIntersectionOverride(state, inter.tileIndex);
-    snapshots.push({
-      tileIndex: inter.tileIndex,
-      ...(prev !== undefined ? { previousKind: prev } : {}),
-    });
-    setIntersectionOverride(state, inter.tileIndex, inter.kind);
+    for (const tile of mergedTiles) {
+      if (getIntersectionOverride(state, tile) === undefined) continue;
+      snapshots.push(snapshotOverride(state, tile));
+      clearIntersectionOverride(state, tile);
+    }
   }
   return snapshots;
 }
 
 /**
- * 执行道路规划预览：扣款、落盘路段/匝道/立交/清森林/征收楼/路口覆写并生成 10 秒撤销记录。
+ * 执行道路规划预览：扣款、落盘路段/匝道/立交/清森林/征收楼/路口类型并生成 10 秒撤销记录。
  */
 export function commitRoadPlan(
   state: CitySimState,
@@ -661,7 +656,7 @@ export function commitRoadPlan(
   commitRoadSegmentForPlan(ctx);
   for (const item of collectPlannedFacilitySpecs(preview)) commitSinglePlannedFacility(ctx, item);
   const clearance = applyClearance(ctx, terrain, preview);
-  const intersectionSnapshots = applyPlannedIntersectionOverrides(state, preview.intersections);
+  const intersectionSnapshots = applyPlannedIntersectionKinds(state, preview.intersections);
   markRoadDerivedDirty(state);
 
   return {
@@ -734,11 +729,23 @@ export function commitClearForest(
   };
 }
 
+/** 占地放得下环岛，也没有要先搬走的楼。 */
+function canBecomeRoundabout(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  tileIndex: number,
+): boolean {
+  const site = previewRoundaboutSite(state, terrain, tileIndex);
+  return site?.valid === true && site.buildingIds.length === 0;
+}
+
 /**
- * E8 建成后路口红绿灯/环岛切换：收费四车道单格造价（¥100），即时生效并标脏路网图。
+ * E8 建成后路口红绿灯/环岛切换：收费四车道单格造价（¥100），即时生效并标脏路网图；
+ * 占地放不下或还有楼时不能换成环岛。
  */
 export function toggleIntersectionKind(
   state: CitySimState,
+  terrain: SimTerrainView,
   tileIndex: number,
   nowMs: number,
   config: BalanceConfig = BALANCE_CONFIG_V1,
@@ -749,12 +756,16 @@ export function toggleIntersectionKind(
   const inter = getIntersectionAtTile(state, tileIndex);
   if (!inter) return { ok: false, errorCode: 'INTERSECTION_NOT_FOUND' };
 
+  const isRoundabout = isRoundaboutCenter(state, inter.tileIndex);
+  if (!isRoundabout && !canBecomeRoundabout(state, terrain, inter.tileIndex)) {
+    return { ok: false, errorCode: 'INVALID_PLAN' };
+  }
   const cost = config.money.transportInfra.fourLaneRoad.buildCost;
   const err = checkActionFunds(state, cost);
   if (err) return err;
 
   state.money -= cost;
-  const nextKind: IntersectionKind = inter.kind === 'signal' ? 'roundabout' : 'signal';
+  const nextKind = isRoundabout ? 'signal' : 'roundabout';
   setIntersectionOverride(state, inter.tileIndex, nextKind);
 
   const syncDelta = createEmptySyncDelta();

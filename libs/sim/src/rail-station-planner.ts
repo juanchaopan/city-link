@@ -14,6 +14,7 @@ import { RAIL_UNLOCK_LEVEL } from './rail-planner';
 import type { RailStationKind } from './rail-station-rules';
 import { findStationTrack, listLengthwiseRows } from './rail-station-track';
 import type { StationTrackLayouts } from './rail-station-track';
+import { hasRoundaboutOnTiles } from './roundabout-footprint';
 import { ensureRoadGraphFresh, isFacilityConnectedToRoad } from './sim-helpers';
 import { isTileReservedByPendingUpgrade } from './sim-state';
 import type { CitySimState } from './sim-state';
@@ -24,6 +25,7 @@ import type { SimTerrainView } from './terrain-view';
 export type RailStationErrorCode =
   | 'LEVEL_LOCKED'
   | 'TERRAIN_INVALID'
+  | 'BLOCKED_BY_ROUNDABOUT'
   | 'BLOCKED_BY_ROAD'
   | 'BLOCKED_BY_FACILITY'
   | 'NEEDS_STRAIGHT_RAIL';
@@ -119,6 +121,7 @@ function collectStationErrors(
   const results: readonly (readonly [RailStationErrorCode, boolean])[] = [
     ['LEVEL_LOCKED', state.level < RAIL_UNLOCK_LEVEL],
     ['TERRAIN_INVALID', !checks.terrainOk],
+    ['BLOCKED_BY_ROUNDABOUT', hasRoundaboutOnTiles(state, tiles)],
     ['BLOCKED_BY_ROAD', hasRoad],
     ['BLOCKED_BY_FACILITY', hasFacility],
     ['NEEDS_STRAIGHT_RAIL', !checks.hasTrack],

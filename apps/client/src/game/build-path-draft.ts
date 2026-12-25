@@ -165,18 +165,13 @@ export function appendPathSegment(
   return publishPath(rt);
 }
 
-/** 在道路虚影上把一个路口换成红绿灯或环岛。 */
+/** 在道路虚影上把一个路口换成红绿灯或环岛；类型不由这次修路决定或放不下环岛时不换，返回 null。 */
 export function togglePreviewIntersection(
   rt: BuildRuntime,
   tileIndex: number,
 ): IntersectionKind | null {
-  const preview = rt.roadPreview;
-  if (!preview) return null;
-  const canonical = preview.intersectionMergeMap[tileIndex] ?? tileIndex;
-  const item = preview.intersections.find(
-    (inter) => inter.tileIndex === canonical || inter.mergedTiles.includes(tileIndex),
-  );
-  if (!item) return null;
+  const item = rt.roadPreview?.intersections.find((inter) => inter.mergedTiles.includes(tileIndex));
+  if (!item?.isKindChoosable || !item.roundaboutSite.valid) return null;
   const nextKind: IntersectionKind = item.kind === 'signal' ? 'roundabout' : 'signal';
   rt.previewIntersectionOverrides[item.tileIndex] = nextKind;
   publishPath(rt);
