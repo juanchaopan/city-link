@@ -108,7 +108,7 @@ city 的字段：
 | 对象 | 主要字段 | 说明 |
 |---|---|---|
 | road_segment | id、grade、tiles、elevated | 两车道、四车道、高速公路；首尾相接、同等级的几段合成一条 |
-| junction | id、tiles、kind、legs | kind：红绿灯、环岛、立交模板、匝道、跨线桥；匝道在普通路拉到高速公路边上时自动生成，可以接在本城的高速或高架上，也可以接在邻居修到边界的高速线头上 |
+| junction | id、tiles、kind、legs | kind：红绿灯、环岛、立交模板、匝道、跨线桥；环岛占以路口为中心的 5×5 格，占地由路口算出来，不另外存；匝道在普通路拉到高速公路边上时自动生成，可以接在本城的高速或高架上，也可以接在邻居修到边界的高速线头上 |
 | rail_segment | id、tiles | 铁路线；首尾相接的几段合成一条 |
 | building | 见下表 | 住宅、商业、工业 |
 | farm | id、category、variant、stars、growth | 一片农田，占地和楼一样按尺寸表长；category 见 catalog 第 6 节；星级上限 2，有农业科技园时能到三星的类别 3 |
@@ -120,7 +120,7 @@ city 的字段：
 | metro_station | id | 地铁站占格子；哪些线用它从 transit_line.stops 查 |
 | transport_facility | id、kind、level、rail_segment_id、border_port_ref | kind：铁路货运站、铁路客运站、内河码头、机场、国际港；机场 level 1 是国内、2 是国际；接邻居铁路线头的货运站可以没有 rail_segment_id，只记 border_port_ref；码头要挨着能通航的河段 |
 | reward_building | id、kind | 每种一座；kind 和作用、副作用、占地、条件都查配置表 |
-| construction | id、object_id、kind、from_level、to_level、paid、started_at、finish_at、undo_until、border_port_ref | kind：新造、换等级、拆除。started_at 由手机按“服务端时间偏移 + 单调时钟”记下并上报，服务端把它夹在上次同步时刻和这次收到时刻之间作为认定的开工时刻；当场确认的操作，开工就是服务端收到的时刻。造在楼上时工程和征收搬空同时开始，finish_at = 开工 + max(工期, 搬空时长)；paid 含落在森林格上的清森林费用。undo_until 是确认后 10 秒；升级时旧对象照常用到 finish_at；看视频加速要等广告确认、服务端执行后才改 finish_at（第 10 节激励视频第 3 步），搬空一起完成；撤销和取消的退款冲减支出；border_port_ref 不为空表示这是在接邻居的线头，整套方案开工时已报服务端 |
+| construction | id、object_id、kind、from_level、to_level、paid、started_at、finish_at、undo_until、border_port_ref | kind：新造、换等级、拆除。换路口是换等级，from_level 和 to_level 都是 0，存档另记路口的格子、原来的种类和要换成的种类。started_at 由手机按“服务端时间偏移 + 单调时钟”记下并上报，服务端把它夹在上次同步时刻和这次收到时刻之间作为认定的开工时刻；当场确认的操作，开工就是服务端收到的时刻。造在楼上时工程和征收搬空同时开始，finish_at = 开工 + max(工期, 搬空时长)；paid 含落在森林格上的清森林费用。undo_until 是确认后 10 秒；升级时旧对象照常用到 finish_at；看视频加速要等广告确认、服务端执行后才改 finish_at（第 10 节激励视频第 3 步），搬空一起完成；撤销和取消的退款冲减支出；border_port_ref 不为空表示这是在接邻居的线头，整套方案开工时已报服务端 |
 
 - 拆除：确认后记一条 kind 是拆除的 construction，对象进入“拆除中”，undo_until 是确认后 10 秒；拆除本身不另算工期。这 10 秒里它在模拟里照旧存在、照旧起作用（住户、员工、覆盖都不变），它占的分区格也留着；撤销就是改回在用，过了 undo_until 才真正移除。
 
@@ -445,4 +445,4 @@ building 的字段：
 | sync_audit | `city_id_game_date` | |
 | ops_switch | `key` | |
 
-Last changed: #33 (2026-12-22)
+Last changed: #74 (2026-12-24)
