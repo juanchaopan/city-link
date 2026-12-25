@@ -3,6 +3,7 @@
 import type { IntersectionKind } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { PathPreviewHandle } from '../game/build-controller';
+import { JUNCTION_BADGE_LIFT, listBadgedJunctions } from './junction-overlay';
 import type { MapCamera } from './map-camera';
 import type { RoadLayerPreviewInput } from './road-overlay-draw';
 import { ELEVATED_VISUAL_OFFSET_Y, tileCenterToWorld } from './road-projection';
@@ -44,9 +45,9 @@ export function listIntersectionMarkers(
   terrain: TerrainData,
   camera: MapCamera,
 ): PreviewIntersectionScreenMarker[] {
-  return (preview?.roadPreview?.intersections ?? []).map(({ tileIndex, kind, valid, x, y }) => {
-    const world = tileCenterToWorld(terrain, x, y, 0);
-    const screen = camera.worldToScreen(world.x, world.y - 10);
+  return listBadgedJunctions(preview).map(({ tileIndex, kind, valid, x, y }) => {
+    const world = tileCenterToWorld(terrain, x, y, JUNCTION_BADGE_LIFT);
+    const screen = camera.worldToScreen(world.x, world.y);
     return { tileIndex, kind, valid, screenX: screen.x, screenY: screen.y };
   });
 }

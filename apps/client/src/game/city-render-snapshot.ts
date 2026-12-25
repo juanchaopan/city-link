@@ -23,6 +23,8 @@ import {
   getRoadSegmentTiles,
   INTERSECTION_KIND_CODE,
   type IntersectionKind,
+  isIntersectionConversion,
+  listTilesOfIntersectionWork,
   normalizePublicServiceSubtype,
   type ParkClusterInfo,
   type ParkVariant,
@@ -115,7 +117,18 @@ export interface SnapshotSource {
   cachedSnapshotSimNowMs: number;
 }
 
+/** 换路口的工程在哪个路口施工。 */
+function locateConversion(
+  state: CitySimState,
+  c: SyncConstruction,
+): Pick<ReadonlyConstructionProgress, 'junctionTile'> {
+  if (!isIntersectionConversion(c)) return {};
+  const [junctionTile] = listTilesOfIntersectionWork(state.intersectionWorks, c.id);
+  return junctionTile === undefined ? {} : { junctionTile };
+}
+
 function buildConstructionProgress(
+  state: CitySimState,
   c: SyncConstruction,
   simNowMs: number,
 ): ReadonlyConstructionProgress {
@@ -133,6 +146,7 @@ function buildConstructionProgress(
     paid: c.paid,
     progress: Math.min(1, elapsedMs / totalMs),
     remainingMs: Math.max(0, c.finishAt - simNowMs),
+    ...locateConversion(state, c),
   };
 }
 
@@ -393,7 +407,7 @@ function collectSnapshotConstructions(
   const constructions: ReadonlyConstructionProgress[] = [];
   const byObjectId = new Map<number, ReadonlyConstructionProgress>();
   for (const c of state.constructions.values()) {
-    const item = buildConstructionProgress(c, simNowMs);
+    const item = buildConstructionProgress(state, c, simNowMs);
     constructions.push(item);
     byObjectId.set(c.objectId, item);
   }

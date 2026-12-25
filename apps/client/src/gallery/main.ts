@@ -29,6 +29,11 @@ import {
   type GalleryScreenId,
 } from './fixtures';
 import {
+  buildJunctionGalleryShowcase,
+  JUNCTION_GALLERY_SCREENS,
+  type JunctionGalleryScreenId,
+} from './junction-showcase';
+import {
   buildServiceGalleryShowcase,
   SERVICE_GALLERY_SCREENS,
   type ServiceGalleryScreenId,
@@ -58,12 +63,14 @@ type AnyGalleryScreenId =
   | BuildGalleryScreenId
   | ZoneGalleryScreenId
   | ServiceGalleryScreenId
-  | TransportGalleryScreenId;
+  | TransportGalleryScreenId
+  | JunctionGalleryScreenId;
 
 const BUILD_SCREEN_SET = new Set<string>(BUILD_GALLERY_SCREENS);
 const ZONE_SCREEN_SET = new Set<string>(ZONE_GALLERY_SCREENS);
 const SERVICE_SCREEN_SET = new Set<string>(SERVICE_GALLERY_SCREENS);
 const TRANSPORT_SCREEN_SET = new Set<string>(TRANSPORT_GALLERY_SCREENS);
+const JUNCTION_SCREEN_SET = new Set<string>(JUNCTION_GALLERY_SCREENS);
 
 const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   'L1',
@@ -87,6 +94,7 @@ const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   ...ZONE_GALLERY_SCREENS,
   ...SERVICE_GALLERY_SCREENS,
   ...TRANSPORT_GALLERY_SCREENS,
+  ...JUNCTION_GALLERY_SCREENS,
 ]);
 
 const SWATCH_COLORS: readonly number[] = [
@@ -248,6 +256,9 @@ function buildSelfContainedShowcase(
   }
   if (TRANSPORT_SCREEN_SET.has(screenId)) {
     return buildTransportGalleryShowcase(screenId as TransportGalleryScreenId, metrics);
+  }
+  if (JUNCTION_SCREEN_SET.has(screenId)) {
+    return buildJunctionGalleryShowcase(screenId as JunctionGalleryScreenId, metrics);
   }
   return null;
 }

@@ -39,18 +39,25 @@ const GHOST_COLOR = {
 /** 铁路虚影跨过地面高速时抬多高。 */
 const OVERPASS_GHOST_LIFT = 8;
 
-/** 青色虚线的铁路；和路相交处出道口图标，跨高速处抬成桥。 */
+/** 铁路虚影上可以拖的把手，和被环岛占着、不能铺的格子。 */
+export interface RailGhostMarks {
+  readonly handles: readonly PathPreviewHandle[];
+  readonly blockedTiles: ReadonlySet<number>;
+}
+
+/** 青色虚线的铁路；和路相交处出道口图标，跨高速处抬成桥，环岛占着的格盖成灰的。 */
 export function drawRailGhost(
   g: Graphics,
   terrain: TerrainData,
   preview: RailPlanPreview,
-  handles: readonly PathPreviewHandle[],
+  { handles, blockedTiles }: RailGhostMarks,
 ): void {
   const overpassTiles = new Set(
     preview.tiles.filter(({ isOverpass }) => isOverpass).map(({ tileIndex }) => tileIndex),
   );
   const liftOf = (tile: number): number => (overpassTiles.has(tile) ? OVERPASS_GHOST_LIFT : 0);
   for (const { tileIndex, valid } of preview.tiles) {
+    if (blockedTiles.has(tileIndex)) continue;
     const ground = tileWorldOf(terrain, tileIndex);
     if (!valid) {
       drawInvalidTileCross(g, ground);
@@ -67,6 +74,7 @@ export function drawRailGhost(
   g.stroke({ color: GHOST_COLOR.rail, width: 6, alpha: 0.55, cap: 'round', join: 'round' });
   traceDashedPath(g, points, 7, 4);
   g.stroke({ color: GHOST_COLOR.rail, width: 6 });
+  for (const tile of blockedTiles) drawInvalidTileCross(g, tileWorldOf(terrain, tile));
   for (const tile of preview.levelCrossingTiles) drawCrossingBadge(g, terrain, tile);
   const handleStyle = { fill: GHOST_COLOR.white, stroke: GHOST_COLOR.rail, lift: 0 };
   drawPreviewHandles(g, terrain, handles, handleStyle);
@@ -116,15 +124,14 @@ function drawInvalidStops(
   }
 }
 
-/** 沿路画出来的公交线和站牌；走不通的一站上方画断链。 */
+/** 公交线和站牌，`points` 是线沿路面走的折线；走不通的一站上方画断链。 */
 export function drawBusGhost(
   g: Graphics,
   terrain: TerrainData,
   preview: BusLinePreview,
-  liftOf: (tile: number) => number,
+  points: readonly WorldPoint[],
 ): void {
   const color = planColorOf(preview);
-  const points = tilesToWorldPath(terrain, preview.pathTiles, liftOf);
   drawTransitRibbon(g, points, { mode: 'bus', color });
   for (const stop of preview.stops) drawBusStopSign(g, tileWorldOf(terrain, stop), color);
   for (const leg of preview.brokenLegs) {

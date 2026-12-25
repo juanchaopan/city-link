@@ -5,13 +5,14 @@ import {
   type CitySimState,
   findConstructionByObjectId,
   findMetroStationCovering,
+  findRoundaboutCovering,
   getIntersectionAtTile,
-  getIntersectionConversionCost,
   getRailNetwork,
   getRailSegment,
   getRoadSegment,
   isIntersectionConversion,
   listTransitLines,
+  previewIntersectionConversion,
   rebuildRoadGridAndGraph,
   SIM_MAP_SIZE,
   SIM_TILE_COUNT,
@@ -32,6 +33,9 @@ import {
   resolveCityFacilityName,
   resolveRoadGradeLabel,
 } from './transport-view';
+
+/** 环道和绿岛盖住中心四周这么多格。 */
+const RING_REACH_TILES = 1;
 
 interface TileLocation {
   readonly tileIndex: number;
@@ -76,14 +80,19 @@ function findActiveConstruction(
   return c && isOngoing(c, nowMs) ? c : undefined;
 }
 
-/** 这一格的路口正在换类型的工程；工程不指向任何对象，从路口的记录里找。 */
+/**
+ * 这一格所在的路口正在换类型的工程；工程不指向任何对象，从路口的记录里找。
+ *
+ * 还没换好的路口仍是红绿灯，占地上别的格子照常点到楼和分区。
+ */
 function findActiveConversion(
-  { intersectionWorks, constructions }: CitySimState,
+  state: CitySimState,
   tileIndex: number,
   nowMs: number,
 ): SyncConstruction | undefined {
-  const last = intersectionWorks.get(tileIndex)?.at(-1);
-  const c = last && constructions.get(last.constructionId);
+  const center = getIntersectionAtTile(state, tileIndex)?.tileIndex ?? tileIndex;
+  const last = state.intersectionWorks.get(center)?.at(-1);
+  const c = last && state.constructions.get(last.constructionId);
   return c && isIntersectionConversion(c) && isOngoing(c, nowMs) ? c : undefined;
 }
 
@@ -167,14 +176,37 @@ function inspectBuilding(
   return { kind, ...at, building, tiles: collectTilesForRect(building) };
 }
 
+/** 占地里的一格是不是环岛本身：环道和绿岛盖住的格，和直着通向中心的路。 */
+function isPartOfRoundabout(state: CitySimState, center: number, tileIndex: number): boolean {
+  const from = locate(center);
+  const to = locate(tileIndex);
+  const distance = Math.max(Math.abs(to.x - from.x), Math.abs(to.y - from.y));
+  return distance <= RING_REACH_TILES || (state.groundRoadGrid[tileIndex] ?? 0) > 0;
+}
+
+/** 点一格选中的是哪个路口，返回它的中心格。 */
+function findJunctionCenter(state: CitySimState, tileIndex: number): number | undefined {
+  const junction = getIntersectionAtTile(state, tileIndex);
+  if (junction) return junction.tileIndex;
+  const center = findRoundaboutCovering(state, tileIndex);
+  if (center === undefined || getIntersectionAtTile(state, center)?.kind !== 'roundabout') {
+    return undefined;
+  }
+  return isPartOfRoundabout(state, center, tileIndex) ? center : undefined;
+}
+
 function inspectIntersection(rt: BuildRuntime, at: TileLocation): MapInspectResult | null {
-  const state = rt.session.getState();
-  const intersection = getIntersectionAtTile(state, at.tileIndex);
-  if (!intersection) return null;
-  const nextKind = intersection.kind === 'roundabout' ? 'signal' : 'roundabout';
-  const toggleCost = getIntersectionConversionCost(nextKind, rt.session.getConfig());
-  const canAffordToggle = state.money >= toggleCost;
-  return { kind: 'intersection', ...at, intersection, toggleCost, canAffordToggle };
+  const { session } = rt;
+  const state = session.getState();
+  const center = findJunctionCenter(state, at.tileIndex);
+  if (center === undefined) return null;
+  const conversion = previewIntersectionConversion(
+    state,
+    session.getTerrainView(),
+    center,
+    session.getConfig(),
+  );
+  return conversion ? { kind: 'intersection', ...locate(center), conversion } : null;
 }
 
 function readRoadLoadBps(rt: BuildRuntime, tile: number): number {

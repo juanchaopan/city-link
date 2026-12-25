@@ -11,8 +11,8 @@ import {
   measurePath,
   offsetPath,
   resolveLinkLift,
-  tilesToWorldPath,
 } from './path-geometry';
+import { NO_RINGS, type RingCenters, tilesToRoadPath } from './ring-routing';
 
 /** 车道离路中线多远；靠右行驶。 */
 const LANE_OFFSET = 3;
@@ -48,18 +48,19 @@ export interface BusService {
   readonly dailyTrips: number;
 }
 
-/** 按路段算出折线和三色分档。 */
+/** 按路段算出折线和三色分档；给了环岛时，接着环岛的路段到环道为止。 */
 export function buildTrafficLinkPaths(
   terrain: TerrainData,
   roads: readonly TransportRoad[],
   links: TrafficLoadView['links'],
+  rings: RingCenters = NO_RINGS,
 ): TrafficLinkPath[] {
   const liftOf = createRoadLiftLookup(roads);
   return links.map(({ tiles, forward, backward, capacity }) => {
     const lift = resolveLinkLift(tiles, liftOf);
     return {
       tiles,
-      points: tilesToWorldPath(terrain, tiles, () => lift),
+      points: tilesToRoadPath(terrain, tiles, () => lift, rings),
       level: classifyTrafficLoad(forward + backward, capacity),
       forward,
       backward,

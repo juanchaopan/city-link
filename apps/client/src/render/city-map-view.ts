@@ -1,4 +1,4 @@
-import type { TrafficFlowLine } from '@city-link/sim';
+import type { IntersectionConversionPreview, TrafficFlowLine } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Rectangle } from 'pixi.js';
 import type { DataViewMode, ServiceViewSubMode } from '../game/build-catalog';
@@ -61,6 +61,8 @@ class CityMapViewController implements CityMapView {
   private readonly bakedBuildingColorTable = new Int32Array(MAP_SIZE * MAP_SIZE);
   private readonly detachGestures: () => void;
   private edgePanDir: { dirX: -1 | 0 | 1; dirY: -1 | 0 | 1 } = { dirX: 0, dirY: 0 };
+  private buildPreview: RoadLayerPreviewInput | null = null;
+  private selectedJunction: IntersectionConversionPreview | null = null;
   private destroyed = false;
   private wasNearBorder = false;
   private frameDirty = false;
@@ -107,7 +109,8 @@ class CityMapViewController implements CityMapView {
 
   /**
    * 从下往上：地面（邻居灰底 → 地形与分区底色 → 道路/铁轨/桥 → 路上的车 → 红绿灯、楼宇与设施），
-   * 再是地下底色和地下线路、楼的出入口箭头、交通视图、公交线和虚影，最上面是人口视图、服务类视图与设施预览。
+   * 再是地下底色和地下线路、楼的出入口箭头、交通视图、公交线和虚影、修路时的路口图标，
+   * 最上面是人口视图、服务类视图与设施预览。
    */
   private assembleWorld(): void {
     this.worldContainer.label = 'city-map-world';
@@ -123,6 +126,7 @@ class CityMapViewController implements CityMapView {
       this.transport.entrances.view,
       this.transport.traffic.view,
       this.transport.transit.surfaceView,
+      this.roadLayer.junctionBadges,
       this.populationOverlay.view,
       this.serviceOverlay.view,
     );
@@ -303,16 +307,9 @@ class CityMapViewController implements CityMapView {
 
   setBuildPreview(preview: RoadLayerPreviewInput | null): void {
     if (this.destroyed) return;
+    this.buildPreview = preview;
     this.roadLayer.setPreview(preview);
-    this.buildingLayer.setBuildPreview(
-      preview
-        ? {
-            zonePreview: preview.zonePreview ?? null,
-            zoneDemolishPreview: preview.zoneDemolishPreview ?? null,
-            extraDangerBuildingIds: [...collectDangerBuildingIds(preview)],
-          }
-        : null,
-    );
+    this.syncBuildingPreview();
     this.serviceOverlay.setBuildPreview(
       preview
         ? {
@@ -325,6 +322,26 @@ class CityMapViewController implements CityMapView {
     );
     this.transport.setPreview(preview);
     this.transport.updateView(this.camera);
+  }
+
+  setSelectedJunction(conversion: IntersectionConversionPreview | null): void {
+    if (this.destroyed) return;
+    this.selectedJunction = conversion;
+    this.roadLayer.setSelectedJunction(conversion);
+    this.syncBuildingPreview();
+  }
+
+  /** 描红的楼来自两处：正在画的预览，和选中的路口换成环岛要拆的。 */
+  private syncBuildingPreview(): void {
+    const preview = this.buildPreview;
+    this.buildingLayer.setBuildPreview({
+      zonePreview: preview?.zonePreview ?? null,
+      zoneDemolishPreview: preview?.zoneDemolishPreview ?? null,
+      extraDangerBuildingIds: [
+        ...(preview ? collectDangerBuildingIds(preview) : []),
+        ...(this.selectedJunction?.expropriatedBuildingIds ?? []),
+      ],
+    });
   }
 
   setPopulationViewMode(mode: PopulationViewMode): void {

@@ -71,6 +71,8 @@ export interface ReadonlyConstructionProgress {
   readonly paid: number;
   readonly progress: number;
   readonly remainingMs: number;
+  /** 换路口的工程不指向任何对象，用路口的中心格说明在哪里施工。 */
+  readonly junctionTile?: number;
 }
 
 /** 面向渲染与 UI 的只读道路段项。 */

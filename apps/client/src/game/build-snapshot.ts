@@ -12,7 +12,7 @@ import {
   collectValidFacilityTerrainTiles,
   type TileViewportBounds,
 } from './build-facility-helpers';
-import { buildPathHandles } from './build-path-draft';
+import { buildPathHandles, listRoundaboutBlockedTiles } from './build-path-draft';
 import type { BuildRuntime, CatalogCache, StoredUndoEntry } from './build-runtime';
 import { viewTransitDraft } from './build-transit-draft';
 import type { ActiveUndoInfo, ReadonlyBuildStateSnapshot } from './build-types';
@@ -142,6 +142,7 @@ export function buildStateSnapshot(rt: BuildRuntime, nowMs: number): ReadonlyBui
     handles: buildPathHandles(rt),
     roadPreview: rt.roadPreview,
     railPreview: rt.railPreview,
+    roundaboutBlockedTiles: listRoundaboutBlockedTiles(rt),
     railStationPreview: rt.railStationPreview,
     busPreview: rt.busPreview,
     metroPreview: rt.metroPreview,

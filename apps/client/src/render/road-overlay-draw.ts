@@ -7,7 +7,6 @@ import type {
   MetroLinePreview,
   PlaceFacilityPreview,
   PlannedInterchangeItem,
-  PlannedIntersectionItem,
   PlannedRampItem,
   RailPlanPreview,
   RailStationPreview,
@@ -19,7 +18,11 @@ import type {
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { Graphics } from 'pixi.js';
 import type { PathPreviewHandle, TransitDraftView } from '../game/build-controller';
-import type { CompletionFlashItem, ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
+import type {
+  CompletionFlashItem,
+  ReadonlyConstructionProgress,
+  ReadonlyRoadRenderSnapshot,
+} from '../game/city-sim-bridge';
 import type { WorldPoint } from './map-camera';
 import { tileWorldOf } from './path-geometry';
 import {
@@ -37,11 +40,6 @@ const OVERLAY_STYLE = {
   invalidCross: 0xd2473a,
   handleFill: 0x4592ee,
   handleStroke: 0xffffff,
-  badgeBg: 0x13303d,
-  badgeStroke: 0xe9c46a,
-  signalDotRed: 0xe74c3c,
-  signalDotGreen: 0x3fa75a,
-  roundaboutGreen: 0x57a65b,
   goldGlow: 0xffd94a,
   goldStroke: 0xe9c46a,
   dangerRed: 0xd2473a,
@@ -51,7 +49,6 @@ const OVERLAY_STYLE = {
 } as const;
 
 const HANDLE_WORLD_RADIUS = 8;
-const INTERSECTION_BADGE_RADIUS = 7.5;
 /** 进度环画在工地中心上方多高。 */
 const PROGRESS_RING_LIFT = 10;
 
@@ -62,6 +59,8 @@ export interface RoadLayerPreviewInput {
   readonly clearForestRect: TileRectInput | null;
   readonly clearForestPreview: ClearForestPreview | null;
   readonly demolishPreview: DemolishPreview | null;
+  /** 正在画的路或铁路上被环岛占着的格子，虚影变灰。 */
+  readonly roundaboutBlockedTiles?: readonly number[];
   readonly zonePreview?: ZoneBrushPreview | null;
   readonly zoneDemolishPreview?: ZoneOrBuildingDemolishPreview | null;
   readonly facilityPlacePreview?: PlaceFacilityPreview | null;
@@ -88,11 +87,16 @@ export function drawInvalidTileCross(g: Graphics, pt: WorldPoint): void {
 }
 
 /** 绘制道路预览虚影（青绿有效 / 灰红非法）。 */
-function drawRoadPreviewTiles(g: Graphics, terrain: TerrainData, preview: RoadPlanPreview): void {
+function drawRoadPreviewTiles(
+  g: Graphics,
+  terrain: TerrainData,
+  preview: RoadPlanPreview,
+  blockedTiles: ReadonlySet<number>,
+): void {
   const lift = preview.elevated ? ELEVATED_VISUAL_OFFSET_Y : 0;
   for (const tile of preview.tiles) {
     const pt = tileCenterToWorld(terrain, tile.x, tile.y, lift);
-    if (!tile.valid) {
+    if (!tile.valid || blockedTiles.has(tile.tileIndex)) {
       drawInvalidTileCross(g, pt);
       continue;
     }
@@ -167,37 +171,6 @@ function drawPlannedInterchanges(
     for (const [ox, oy] of loops) {
       g.circle(center.x + ox, center.y + oy, Math.max(5, ry * 0.25));
       g.stroke({ color: OVERLAY_STYLE.goldStroke, width: 1.8 });
-    }
-  }
-}
-
-/** 绘制新路口推荐图标圆标（红绿灯 / 环岛，D3）。 */
-function drawPlannedIntersectionBadges(
-  g: Graphics,
-  terrain: TerrainData,
-  intersections: readonly PlannedIntersectionItem[],
-): void {
-  for (const inter of intersections) {
-    const pt = tileCenterToWorld(terrain, inter.x, inter.y, 0);
-    const badgeY = pt.y - 10;
-    g.circle(pt.x, badgeY, INTERSECTION_BADGE_RADIUS);
-    g.fill({ color: inter.valid ? OVERLAY_STYLE.badgeBg : OVERLAY_STYLE.invalidFill, alpha: 0.92 });
-    g.stroke({
-      color: inter.valid ? OVERLAY_STYLE.badgeStroke : OVERLAY_STYLE.invalidCross,
-      width: 1.6,
-    });
-
-    if (!inter.valid) {
-      g.moveTo(pt.x - 3, badgeY - 3).lineTo(pt.x + 3, badgeY + 3);
-      g.moveTo(pt.x + 3, badgeY - 3).lineTo(pt.x - 3, badgeY + 3);
-      g.stroke({ color: OVERLAY_STYLE.invalidCross, width: 1.6 });
-    } else if (inter.kind === 'roundabout') {
-      g.circle(pt.x, badgeY, 3.6);
-      g.fill({ color: OVERLAY_STYLE.roundaboutGreen });
-      g.stroke({ color: OVERLAY_STYLE.validStroke, width: 1.2 });
-    } else {
-      g.circle(pt.x - 2, badgeY, 1.6).fill({ color: OVERLAY_STYLE.signalDotRed });
-      g.circle(pt.x + 2, badgeY, 1.6).fill({ color: OVERLAY_STYLE.signalDotGreen });
     }
   }
 }
@@ -328,18 +301,18 @@ function drawClearForestOverlay(
   }
 }
 
-/** 铁轨和线路的工地中心：走向正中间的那一格。 */
-function resolveTrackCenterWorld(
+/** 按格子定位的工地的中心：换路口在路口上，铁轨和线路在走向正中间的那一格。 */
+function resolveTileWorkCenterWorld(
   terrain: TerrainData,
   snapshot: ReadonlyRoadRenderSnapshot,
-  objectId: number,
+  { objectId, junctionTile }: ReadonlyConstructionProgress,
 ): WorldPoint | null {
   const { rails, transitLines } = snapshot.transport.lists;
   const tiles =
     rails.find(({ id }) => id === objectId)?.tiles ??
     transitLines.find(({ id }) => id === objectId)?.path;
-  const middle = tiles?.[Math.floor(tiles.length / 2)];
-  return middle === undefined ? null : tileWorldOf(terrain, middle);
+  const center = junctionTile ?? tiles?.[Math.floor(tiles.length / 2)];
+  return center === undefined ? null : tileWorldOf(terrain, center);
 }
 
 /** 绘制在建工地动态进度环与 400 ms 完工金色脉动闪光。 */
@@ -349,14 +322,17 @@ function drawActiveConstructionsAndFlashes(
   snapshot: ReadonlyRoadRenderSnapshot | null,
 ): void {
   if (!snapshot) return;
-  if (snapshot.constructions.length > 0) {
+  // 没有楼要搬的换路口工期是 0，记录留到下一次推进才清掉，这段时间不算工地
+  const works = snapshot.constructions.filter(
+    ({ kind, remainingMs }) => kind !== 'demolish' && remainingMs > 0,
+  );
+  if (works.length > 0) {
     const roadsById = new Map(snapshot.roads.map((r) => [r.id, r]));
     const facsById = new Map(snapshot.facilities.map((f) => [f.id, f]));
-    for (const c of snapshot.constructions) {
-      if (c.kind === 'demolish') continue;
+    for (const c of works) {
       const center =
         resolveConstructionCenterWorld(terrain, c, roadsById, facsById) ??
-        resolveTrackCenterWorld(terrain, snapshot, c.objectId);
+        resolveTileWorkCenterWorld(terrain, snapshot, c);
       if (center) drawProgressRing(g, center.x, center.y - PROGRESS_RING_LIFT, c.progress);
     }
   }
@@ -379,7 +355,7 @@ function drawCompletionFlashes(
   }
 }
 
-/** 统一重绘动态叠层（工地进度环、完工闪光、道路虚影、把手、路口标、匝道/立交、清森林与征收/拆除高亮）。 */
+/** 统一重绘动态叠层（工地进度环、完工闪光、道路虚影、把手、匝道/立交、清森林与征收/拆除高亮）。 */
 export function redrawRoadOverlay(
   g: Graphics,
   terrain: TerrainData,
@@ -391,10 +367,10 @@ export function redrawRoadOverlay(
   if (!preview) return;
 
   if (preview.roadPreview) {
-    drawRoadPreviewTiles(g, terrain, preview.roadPreview);
+    const blockedTiles = new Set(preview.roundaboutBlockedTiles);
+    drawRoadPreviewTiles(g, terrain, preview.roadPreview, blockedTiles);
     drawPlannedRamps(g, terrain, preview.roadPreview.ramps);
     drawPlannedInterchanges(g, terrain, preview.roadPreview.interchanges);
-    drawPlannedIntersectionBadges(g, terrain, preview.roadPreview.intersections);
     drawPreviewHandles(g, terrain, preview.handles, {
       fill: OVERLAY_STYLE.handleFill,
       stroke: OVERLAY_STYLE.handleStroke,

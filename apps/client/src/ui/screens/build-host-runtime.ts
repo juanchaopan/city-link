@@ -164,6 +164,7 @@ export function stepToastFade(toast: ToastState, deltaMs: number): void {
 export function clearActiveBubble(rt: BuildHostRuntime): void {
   rt.mapView?.setSelectedBuilding(null);
   rt.mapView?.setSelectedFacility(null);
+  rt.mapView?.setSelectedJunction(null);
   rt.mapView?.setHighlightedEmptyZoneTiles(null);
   rt.mapView?.setSelectedTransitLine(null);
   if (!rt.activeBubble) return;

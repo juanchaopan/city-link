@@ -27,7 +27,11 @@ import type { CityScreenState } from '../../game/start-flow';
 import type { CityMapView } from '../../render/city-map-view';
 import type { MapStrokeEvent, MapTapEvent } from '../../render/map-gesture';
 import { computePreviewAnchorScreen } from './build-host-anchors';
-import { type InspectBubbleOptions, openInspectBubble } from './build-host-inspect';
+import {
+  type InspectBubbleOptions,
+  openInspectBubble,
+  refreshBubbleAfterUndo,
+} from './build-host-inspect';
 import {
   type BuildHostRuntime,
   type CityBuildHostOptions,
@@ -363,6 +367,11 @@ function resolveHostSimSession(options: CityBuildHostOptions): CitySimSession {
   });
 }
 
+function undoLastAction(rt: BuildHostRuntime): void {
+  if (rt.buildController.undoLast(resolveSimNowMs(rt)).ok) refreshBubbleAfterUndo(rt);
+  else showToastMessage(rt, '已超过 10 秒撤销时间');
+}
+
 function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime {
   const nowFn = options.now ?? (() => Date.now());
   const simSession = resolveHostSimSession(options);
@@ -410,8 +419,7 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
   rt.modeUi.view.visible = false;
   rt.trayAndModeLayer.addChild(rt.modeUi.view);
   rt.undoBtn = createUndoCountdownButton(options.metrics, () => {
-    const res = rt.buildController.undoLast(resolveSimNowMs(rt));
-    if (!res.ok) showToastMessage(rt, '已超过 10 秒撤销时间');
+    undoLastAction(rt);
   });
   rt.undoLayer.addChild(rt.undoBtn.view, toastLayer);
   return rt;

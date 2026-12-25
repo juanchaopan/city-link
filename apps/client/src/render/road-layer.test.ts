@@ -219,7 +219,13 @@ describe('road-layer 2.5D 等距投影反查、分块道路绘制与交互虚影
     roadLayer.setSnapshot(snapshotRoads(star([0, 2, 4, 6]), [64, 64]));
     const everywhere = { minX: -5000, maxX: 5000, minY: -500, maxY: 5000 };
     roadLayer.update(computeVisibleChunks(everywhere, 0), 'detailed');
-    const layers = roadLayer.view.children[0]?.children ?? [];
+    // 环岛的占地铺在路的下面，工地和虚影画在路的上面
+    expect(roadLayer.view.children.map(({ label }) => label)).toEqual([
+      'city-junction-footprint',
+      'city-road-built-chunks',
+      'city-road-overlay',
+    ]);
+    const layers = roadLayer.view.children[1]?.children ?? [];
     expect(layers.map(({ label }) => label)).toEqual([
       'city-road-faces',
       'city-road-walk',

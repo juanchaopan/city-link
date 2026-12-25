@@ -21,7 +21,6 @@ import {
   createConstructionBubbleContent,
   createDemolishBubbleContent,
   createFacilityInspectBubbleContent,
-  createIntersectionBubbleContent,
   createRoadInspectBubbleContent,
   formatSpeedUpLabel,
   resolveDemolishBubbleTitle,
@@ -465,7 +464,7 @@ describe('建造托盘、建造模式 UI、10 秒撤销与地图气泡', () => {
     bubble.destroy();
   });
 
-  it('E3/E8 气泡展示路段车道与路口付费切换', () => {
+  it('E3 气泡展示路段车道', () => {
     const terrain = makeTestTerrain();
     const session = createCitySimSession({ terrain, level: 4, money: 5_000_000 });
     const controller = createBuildController({ session, nowMs: () => BASE_TIME });
@@ -473,76 +472,15 @@ describe('建造托盘、建造模式 UI、10 秒撤销与地图气泡', () => {
     controller.selectTool('two_lane');
     controller.beginStroke(10, 50);
     controller.updateStroke(20, 50);
-    controller.endStroke();
-    controller.confirmPreview(BASE_TIME - 60_000);
-
-    controller.beginStroke(15, 45);
-    controller.updateStroke(15, 55);
     controller.endStroke();
     controller.confirmPreview(BASE_TIME - 60_000);
     session.stepFrame(BASE_TIME);
 
     const roadInspect = controller.inspectTile(tileIndexOf(12, 50, SIM_MAP_SIZE), BASE_TIME);
-    expect(roadInspect?.kind).toBe('road');
-    if (roadInspect?.kind === 'road') {
-      const roadBubble = createRoadInspectBubbleContent(roadInspect);
-      expect(collectTexts(roadBubble.content)).toContain('两车道 · 2 车道');
-      roadBubble.content.destroy({ children: true });
-    }
-
-    const interIdx = tileIndexOf(15, 50, SIM_MAP_SIZE);
-    const interInspect = controller.inspectTile(interIdx, BASE_TIME);
-    expect(interInspect?.kind).toBe('intersection');
-    if (interInspect?.kind !== 'intersection') return;
-
-    const onToggle = vi.fn((idx: number) => {
-      controller.toggleBuiltIntersectionKind(idx, BASE_TIME);
-    });
-    const interBubble = createIntersectionBubbleContent(interInspect, onToggle);
-    const toggleBtn = findByLabel(
-      interBubble.content,
-      'intersection-toggle-button',
-    ) as ButtonContainer | null;
-    expect(toggleBtn?.enabled).toBe(true);
-    pressButton(toggleBtn);
-    expect(onToggle).toHaveBeenCalledWith(interIdx);
-    expect(controller.inspectTile(interIdx, BASE_TIME)).toMatchObject({
-      kind: 'intersection',
-      intersection: { kind: 'roundabout' },
-    });
-    interBubble.content.destroy({ children: true });
-  });
-
-  it('E8 路口气泡在资金不足时按钮置灰且点击不触发切换', () => {
-    const terrain = makeTestTerrain();
-    const session = createCitySimSession({ terrain, level: 4, money: 5_000_000 });
-    const controller = createBuildController({ session, nowMs: () => BASE_TIME });
-    controller.selectTool('two_lane');
-    controller.beginStroke(10, 50);
-    controller.updateStroke(20, 50);
-    controller.endStroke();
-    controller.confirmPreview(BASE_TIME - 60_000);
-    controller.beginStroke(15, 45);
-    controller.updateStroke(15, 55);
-    controller.endStroke();
-    controller.confirmPreview(BASE_TIME - 60_000);
-    session.stepFrame(BASE_TIME);
-
-    session.syncMeta({ money: 1_000 });
-    const poorInter = controller.inspectTile(tileIndexOf(15, 50, SIM_MAP_SIZE), BASE_TIME);
-    expect(poorInter?.kind).toBe('intersection');
-    if (poorInter?.kind !== 'intersection') return;
-
-    const poorToggle = vi.fn();
-    const poorBubble = createIntersectionBubbleContent(poorInter, poorToggle);
-    const btn = findByLabel(
-      poorBubble.content,
-      'intersection-toggle-button',
-    ) as ButtonContainer | null;
-    expect(btn?.enabled).toBe(false);
-    pressButton(btn);
-    expect(poorToggle).not.toHaveBeenCalled();
-    poorBubble.content.destroy({ children: true });
+    if (roadInspect?.kind !== 'road') throw new Error('这一格应该是路');
+    const roadBubble = createRoadInspectBubbleContent(roadInspect);
+    expect(collectTexts(roadBubble.content)).toContain('两车道 · 2 车道');
+    roadBubble.content.destroy({ children: true });
   });
 
   it('D9 拆除气泡展示失路楼与人口并按一下确认拆除进入 10 秒可撤销态', () => {

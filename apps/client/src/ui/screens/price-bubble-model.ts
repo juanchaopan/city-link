@@ -17,6 +17,7 @@ import type {
 } from '@city-link/sim';
 import type { ReadonlyBuildStateSnapshot } from '../../game/build-controller';
 import { formatCardMoney, formatCountdown, formatPopulation, MINUS_SIGN } from '../format';
+import { ROUNDABOUT_ERROR_LABEL } from './roundabout-text';
 import { formatTransitPlanBubble } from './transit-price-bubble';
 
 export interface PriceBubbleModel {
@@ -28,8 +29,6 @@ export interface PriceBubbleModel {
   readonly errorText: string | null;
   readonly canConfirm: boolean;
 }
-
-const ROUNDABOUT_ERROR_LABEL = '此处是环岛，先换成红绿灯';
 
 const PATH_ERROR_LABELS: Record<RoadPathErrorCode, string> = {
   EMPTY_PATH: '请拖动绘制路线',

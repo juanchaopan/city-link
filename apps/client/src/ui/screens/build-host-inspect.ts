@@ -1,6 +1,11 @@
 /** 点地图上的东西时打开对应的气泡（D8、E1 到 E12）。 */
 
-import { isRailStationFacility, type MissingChannelKind } from '@city-link/sim';
+import {
+  isRailStationFacility,
+  type MissingChannelKind,
+  SIM_MAP_SIZE,
+  tileIndexOf,
+} from '@city-link/sim';
 import type { MapInspectResult } from '../../game/build-controller';
 import type { FacilityInspectDetail, ReadonlyFacilityRenderItem } from '../../game/city-sim-bridge';
 import { computeFacilityLoadBps } from '../../game/facility-load';
@@ -13,7 +18,6 @@ import {
   type BubbleContentResult,
   createConstructionBubbleContent,
   createFacilityInspectBubbleContent,
-  createIntersectionBubbleContent,
   createRoadInspectBubbleContent,
 } from './build-bubbles';
 import { resolveRectCenterTile } from './build-host-anchors';
@@ -38,6 +42,7 @@ import {
   createUtilityPlantBubbleContent,
   createWasteSiteBubbleContent,
 } from './facility-bubbles';
+import { createIntersectionBubbleContent } from './intersection-bubble';
 
 const DEFAULT_SPEEDUP_TOAST = '激励视频将于后续版本开放';
 
@@ -196,15 +201,31 @@ function openEmptyZoneBubble(rt: BuildHostRuntime, inspect: Inspected<'empty_zon
   return true;
 }
 
+/** 按下时规则会重新判断能不能换，成不成都按这一刻的样子重开气泡。 */
 function openIntersectionBubble(rt: BuildHostRuntime, inspect: Inspected<'intersection'>): true {
-  const built = createIntersectionBubbleContent(inspect, (tileIndex) => {
-    const nowMs = resolveSimNowMs(rt);
-    if (!rt.buildController.toggleBuiltIntersectionKind(tileIndex, nowMs).ok) return;
-    const refreshed = rt.buildController.inspectTile(tileIndex, nowMs);
-    if (refreshed) openBubbleForResult(rt, refreshed);
+  const { conversion, tileIndex } = inspect;
+  const built = createIntersectionBubbleContent(conversion, () => {
+    rt.buildController.toggleBuiltIntersectionKind(tileIndex, resolveSimNowMs(rt));
+    reopenJunctionBubble(rt, tileIndex);
   });
   mountAnchoredBubble(rt, { kind: 'intersection', tile: inspect, built });
+  rt.mapView?.setSelectedJunction(conversion);
   return true;
+}
+
+/** 重新看一个路口：开工了就是工地的气泡，路口没了就关掉。 */
+function reopenJunctionBubble(rt: BuildHostRuntime, tileIndex: number): void {
+  const inspect = rt.buildController.inspectTile(tileIndex, resolveSimNowMs(rt));
+  if (inspect?.kind === 'intersection') openIntersectionBubble(rt, inspect);
+  else if (inspect?.kind === 'construction') openConstructionBubble(rt, inspect);
+  else clearActiveBubble(rt);
+}
+
+/** 撤销以后，开着的路口或工地气泡跟着变回撤销以前的样子。 */
+export function refreshBubbleAfterUndo(rt: BuildHostRuntime): void {
+  const { activeBubble } = rt;
+  if (activeBubble?.kind !== 'intersection' && activeBubble?.kind !== 'construction') return;
+  reopenJunctionBubble(rt, tileIndexOf(activeBubble.tileX, activeBubble.tileY, SIM_MAP_SIZE));
 }
 
 function openRoadBubble(rt: BuildHostRuntime, inspect: Inspected<'road'>): true {

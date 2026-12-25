@@ -7,6 +7,7 @@ import type {
   TransitPlanErrorCode,
 } from '@city-link/sim';
 import { formatCardMoney, MINUS_SIGN } from '../format';
+import { ROUNDABOUT_ERROR_LABEL } from './roundabout-text';
 
 export interface TransitPlanBubbleText {
   readonly primaryLine: string;
@@ -50,6 +51,21 @@ function formatMaintenanceDelta(deltaFen: number): string | null {
   return `每天 ${sign}${formatCardMoney(Math.abs(deltaFen))}`;
 }
 
+function resolveErrorText({
+  mode,
+  valid,
+  errorCodes: [error],
+  invalidStops,
+}: BusLinePreview | MetroLinePreview): string | null {
+  if (valid || !error) return null;
+  const isOnRoundabout = invalidStops.some(
+    ({ errorCode }) => errorCode === 'BLOCKED_BY_ROUNDABOUT',
+  );
+  return error === 'STOP_INVALID' && isOnRoundabout
+    ? ROUNDABOUT_ERROR_LABEL
+    : ERROR_LABELS[mode][error];
+}
+
 /** 公交线不要造价，只写维护费和站数；地铁先写造价，站数写在第二行。 */
 export function formatTransitPlanBubble(
   preview: BusLinePreview | MetroLinePreview,
@@ -58,12 +74,11 @@ export function formatTransitPlanBubble(
   const maintenance = formatMaintenanceDelta(preview.dailyMaintenanceDelta);
   const isBus = preview.mode === 'bus';
   const parts = isBus ? [maintenance, stops] : [formatCardMoney(preview.totalCost), maintenance];
-  const [error] = preview.errorCodes;
   return {
     primaryLine: parts.filter((part) => part !== null).join(' · '),
     detailLine: isBus ? null : stops,
     shortfallText: preview.canAfford ? null : `差 ${formatCardMoney(preview.shortfall)}`,
-    errorText: !preview.valid && error ? ERROR_LABELS[preview.mode][error] : null,
+    errorText: resolveErrorText(preview),
     canConfirm: preview.canConfirm,
   };
 }

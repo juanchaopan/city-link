@@ -48,13 +48,16 @@ function kindOfCenter(controller: BuildController): string | undefined {
 describe('在道路虚影上换路口类型', () => {
   it('放得下时在环岛和红绿灯之间来回换', () => {
     const controller = drawRoadSouthTo(50);
-    expect(controller.togglePreviewIntersectionKind(CENTER_TILE)).toBe('roundabout');
-    expect(kindOfCenter(controller)).toBe('roundabout');
-    expect(controller.togglePreviewIntersectionKind(CENTER_TILE)).toBe('signal');
-    expect(kindOfCenter(controller)).toBe('signal');
+    for (const nextKind of ['roundabout', 'signal']) {
+      expect(controller.togglePreviewIntersectionKind(CENTER_TILE)).toEqual({
+        kind: 'changed',
+        nextKind,
+      });
+      expect(kindOfCenter(controller)).toBe(nextKind);
+    }
   });
 
-  it('占地放不下环岛时点了不换', () => {
+  it('占地放不下环岛时点了不换，给出原因', () => {
     const controller = drawRoadSouthTo(50, (state) => {
       upsertFacility(state, {
         id: 900,
@@ -70,7 +73,10 @@ describe('在道路虚影上换路口类型', () => {
         finishAt: 0,
       });
     });
-    expect(controller.togglePreviewIntersectionKind(CENTER_TILE)).toBeNull();
+    expect(controller.togglePreviewIntersectionKind(CENTER_TILE)).toEqual({
+      kind: 'blocked',
+      siteReason: 'HAS_PUBLIC_BUILDING',
+    });
     expect(kindOfCenter(controller)).toBe('signal');
   });
 
@@ -83,11 +89,14 @@ describe('在道路虚影上换路口类型', () => {
       });
       setIntersectionOverride(state, CENTER_TILE, 'roundabout');
     });
-    expect(controller.togglePreviewIntersectionKind(CENTER_TILE)).toBeNull();
+    expect(controller.togglePreviewIntersectionKind(CENTER_TILE)).toEqual({ kind: 'ignored' });
     expect(kindOfCenter(controller)).toBe('roundabout');
   });
 
   it('不在路口上的格子没有反应', () => {
-    expect(drawRoadSouthTo(50).togglePreviewIntersectionKind(tileIndexOf(40, 35))).toBeNull();
+    const controller = drawRoadSouthTo(50);
+    expect(controller.togglePreviewIntersectionKind(tileIndexOf(40, 35))).toEqual({
+      kind: 'ignored',
+    });
   });
 });

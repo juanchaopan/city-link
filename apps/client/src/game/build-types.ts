@@ -25,8 +25,8 @@ import type {
   FacilityUndoRecord,
   GridPoint,
   InterchangeTemplateKind,
+  IntersectionConversionPreview,
   IntersectionKind,
-  IntersectionView,
   MetroLinePreview,
   PlaceFacilityPreview,
   PublicServiceBudgetGroup,
@@ -34,6 +34,7 @@ import type {
   RailStationPreview,
   RoadPlanPreview,
   RoadSegmentView,
+  RoundaboutSiteReason,
   SetPublicServiceBudgetResult,
   TileRectInput,
   ToggleIntersectionResult,
@@ -101,6 +102,14 @@ export type SelectToolResult =
 export type SetZoneDensityResult =
   | { readonly ok: true; readonly locked: false; readonly densityCap: DensityTier }
   | { readonly ok: false; readonly locked: true; readonly unlockLevel: number };
+
+/** 点道路虚影上路口图标的结果（D3）。 */
+export type TogglePreviewIntersectionResult =
+  | { readonly kind: 'changed'; readonly nextKind: IntersectionKind }
+  /** 放不下环岛，还是红绿灯。 */
+  | { readonly kind: 'blocked'; readonly siteReason: RoundaboutSiteReason }
+  /** 点到的不是路口，或者它的类型不由这次修路决定。 */
+  | { readonly kind: 'ignored' };
 
 interface ConfirmedAction {
   readonly ok: true;
@@ -193,11 +202,11 @@ export type MapInspectResult =
     })
   | (InspectedBuilding & { readonly kind: 'building' })
   | (InspectedBuilding & { readonly kind: 'farm' })
+  /** 点路口或环岛的哪一格，位置都是路口的中心格。 */
   | (InspectedTile & {
       readonly kind: 'intersection';
-      readonly intersection: IntersectionView;
-      readonly toggleCost: number;
-      readonly canAffordToggle: boolean;
+      /** 换成另一种路口的价格、占地、要拆的楼和不能换的原因。 */
+      readonly conversion: IntersectionConversionPreview;
     })
   | (InspectedTile & {
       readonly kind: 'road';
@@ -309,6 +318,8 @@ export interface ReadonlyBuildStateSnapshot {
   readonly handles: readonly PathPreviewHandle[];
   readonly roadPreview: RoadPlanPreview | null;
   readonly railPreview: RailPlanPreview | null;
+  /** 正在画的路或铁路上，因为穿过环岛占地而不能修的格子。 */
+  readonly roundaboutBlockedTiles: readonly number[];
   readonly railStationPreview: RailStationPreview | null;
   readonly busPreview: BusLinePreview | null;
   readonly metroPreview: MetroLinePreview | null;
@@ -365,7 +376,8 @@ export interface BuildController {
   ): PathPreview | null;
   setHighwayElevated(elevated: boolean): RoadPlanPreview | null;
   setInterchangeTemplate(template: InterchangeTemplateKind): RoadPlanPreview | null;
-  togglePreviewIntersectionKind(tileIndex: number): IntersectionKind | null;
+  /** 点道路虚影上的路口图标：在红绿灯和环岛之间换，确认以前不要钱。 */
+  togglePreviewIntersectionKind(tileIndex: number): TogglePreviewIntersectionResult;
   setFacilityPlacementAnchor(tileX: number, tileY: number): PlaceFacilityPreview | null;
   /** 把货运站或客运站放到指定格子，方向跟着铁轨走。 */
   setRailStationAnchor(tileX: number, tileY: number): RailStationPreview | null;
@@ -394,6 +406,7 @@ export interface BuildController {
   inspectTile(tileIndex: number, nowMs: number): MapInspectResult | null;
   /** 点到的公交站、地铁站或铁路线段；没有时返回 null，再按 `inspectTile` 处理。 */
   inspectTransport(tileIndex: number): TransportInspectResult | null;
+  /** 付钱换掉建好的路口（E8），按下时重新判断能不能换。 */
   toggleBuiltIntersectionKind(tileIndex: number, nowMs: number): ToggleIntersectionResult;
   refreshPreview(): void;
 }

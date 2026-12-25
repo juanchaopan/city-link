@@ -1,4 +1,4 @@
-import type { TrafficFlowLine } from '@city-link/sim';
+import type { IntersectionConversionPreview, TrafficFlowLine } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { Container } from 'pixi.js';
 import type { DataViewMode, ServiceViewSubMode } from '../game/build-catalog';
@@ -97,6 +97,8 @@ export interface CityMapView {
   /** 被点的楼或农田，描金边；交通视图里还画出这栋楼的出入口箭头。传 null 取消。 */
   setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void;
   setSelectedFacility(highlight: SelectedFacilityHighlight | null): void;
+  /** 被点的路口（E8）：亮出换成环岛要占的地，要拆的楼描红。传 null 取消。 */
+  setSelectedJunction(conversion: IntersectionConversionPreview | null): void;
   setHighlightedEmptyZoneTiles(tiles: readonly number[] | null): void;
   getVisibleTileBounds(): TileViewportBounds;
   screenToTile(screenX: number, screenY: number): TilePoint;

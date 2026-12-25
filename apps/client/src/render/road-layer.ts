@@ -1,8 +1,15 @@
+import type { IntersectionConversionPreview } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Graphics } from 'pixi.js';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import type { ChunkCoord } from './chunk-atlas';
 import { ChunkedGraphics } from './chunked-graphics';
+import {
+  drawJunctionBadges,
+  drawJunctionFootprints,
+  listBadgedJunctions,
+  listJunctionFootprints,
+} from './junction-overlay';
 import { CHUNKS_PER_AXIS, type MapCamera, type MapRenderMode, TOTAL_CHUNKS } from './map-camera';
 import type { RoadPlan } from './road-approach';
 import { drawUpperChunk, indexRoadChunks, type RoadChunkIndex } from './road-chunk-index';
@@ -55,6 +62,8 @@ const NO_CHUNKS: ReadonlySet<number> = new Set();
  */
 export class RoadLayer {
   readonly view = new Container();
+  /** 修路时的路口图标；要点得到，由地图画在楼的上面。 */
+  readonly junctionBadges = new Graphics();
   private readonly terrain: TerrainData;
   private readonly builtLayer = new Container();
   private readonly surfaceLayers = ROAD_SURFACE_LAYERS.map((name) => ({
@@ -62,12 +71,14 @@ export class RoadLayer {
     graphics: new ChunkedGraphics(`city-road-${name}`),
   }));
   private readonly upperLayer = new ChunkedGraphics('city-road-upper');
+  private readonly footprintGraphics = new Graphics();
   private readonly overlayGraphics = new Graphics();
   private readonly dirtyChunks = new Set<number>();
   private readonly visibilityMask = new Uint8Array(TOTAL_CHUNKS);
   private readonly tracker: RoadPlanTracker;
   private snapshot: ReadonlyRoadRenderSnapshot | null = null;
   private preview: RoadLayerPreviewInput | null = null;
+  private selectedJunction: IntersectionConversionPreview | null = null;
   private index: RoadChunkIndex = indexRoadChunks(null);
   private visibleChunkGraphicsCount = 0;
   private overlayDirty = false;
@@ -78,9 +89,11 @@ export class RoadLayer {
     this.tracker = new RoadPlanTracker(terrain);
     this.view.label = 'city-road-layer';
     this.builtLayer.label = 'city-road-built-chunks';
+    this.footprintGraphics.label = 'city-junction-footprint';
     this.overlayGraphics.label = 'city-road-overlay';
+    this.junctionBadges.label = 'city-junction-badges';
     this.builtLayer.addChild(...this.listLayers().map(({ view }) => view));
-    this.view.addChild(this.builtLayer, this.overlayGraphics);
+    this.view.addChild(this.footprintGraphics, this.builtLayer, this.overlayGraphics);
   }
 
   private listLayers(): ChunkedGraphics[] {
@@ -132,12 +145,29 @@ export class RoadLayer {
     for (const idx of this.index.byChunk.keys()) this.dirtyChunks.add(idx);
   }
 
-  /** 更新建造/拆除交互预览（虚影、把手、新路口图标、匝道/立交、清森林与征收高亮）。 */
+  /** 更新建造/拆除交互预览（虚影、把手、路口图标和占地、匝道/立交、清森林与征收高亮）。 */
   setPreview(preview: RoadLayerPreviewInput | null): void {
     if (this.destroyed) return;
     this.preview = preview;
+    this.redrawJunctionHints();
     this.overlayDirty = true;
     this.redrawOverlayIfNeeded();
+  }
+
+  /** 选中一个路口（E8），亮出换成环岛要占的地；传 null 取消。 */
+  setSelectedJunction(conversion: IntersectionConversionPreview | null): void {
+    if (this.destroyed || this.selectedJunction === conversion) return;
+    this.selectedJunction = conversion;
+    this.redrawJunctionHints();
+  }
+
+  private redrawJunctionHints(): void {
+    this.footprintGraphics.clear();
+    this.junctionBadges.clear();
+    const plan = this.preview?.roadPreview ?? null;
+    const footprints = listJunctionFootprints(plan, this.selectedJunction);
+    drawJunctionFootprints(this.footprintGraphics, this.terrain, footprints);
+    drawJunctionBadges(this.junctionBadges, this.terrain, listBadgedJunctions(this.preview));
   }
 
   /** 标脏指定 16×16 分块，等待可见时按需重绘。 */
@@ -247,7 +277,7 @@ export class RoadLayer {
     this.destroyed = true;
     for (const layer of this.listLayers()) layer.destroy();
     this.dirtyChunks.clear();
-    this.overlayGraphics.destroy();
+    this.junctionBadges.destroy();
     this.view.destroy({ children: true });
   }
 }

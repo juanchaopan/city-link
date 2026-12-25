@@ -1,9 +1,9 @@
-/** 造价气泡指向虚影的哪一格。 */
+/** 造价气泡指向虚影的哪一格，又要让开哪些路口图标。 */
 
 import { type FacilityFootprintRect, SIM_MAP_SIZE, tileXOf, tileYOf } from '@city-link/sim';
 import type { ReadonlyBuildStateSnapshot } from '../../game/build-controller';
 import type { CityMapView } from '../../render/city-map-view';
-import type { Point2D } from '../overlay';
+import type { PreviewAnchor } from './price-bubble-view';
 
 interface AnchorTile {
   readonly x: number;
@@ -61,16 +61,20 @@ function findFacilityAnchor(snapshot: ReadonlyBuildStateSnapshot): AnchorTile | 
   return snapshot.facilityBrushRect ? resolveBrushCenter(snapshot.facilityBrushRect) : null;
 }
 
-/** 造价气泡指向的屏幕位置；没有虚影时为 null。 */
+/** 造价气泡指向的屏幕位置，和要让开的路口图标；没有虚影时为 null。 */
 export function computePreviewAnchorScreen(
   mapView: CityMapView | null,
   snapshot: ReadonlyBuildStateSnapshot,
-): Point2D | null {
+): PreviewAnchor | null {
   if (!mapView) return null;
   const tile =
     findPathAnchor(snapshot) ??
     findZoneAnchor(snapshot) ??
     findFacilityAnchor(snapshot) ??
     (snapshot.clearForestRect ? resolveBrushCenter(snapshot.clearForestRect) : null);
-  return tile ? mapView.tileToScreen(tile.x, tile.y, tile.elevated) : null;
+  if (!tile) return null;
+  const keepClear = mapView
+    .getPreviewIntersectionScreenMarkers()
+    .map(({ screenX, screenY }) => ({ x: screenX, y: screenY }));
+  return { ...mapView.tileToScreen(tile.x, tile.y, tile.elevated), keepClear };
 }
