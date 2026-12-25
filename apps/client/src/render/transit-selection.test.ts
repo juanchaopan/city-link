@@ -12,6 +12,7 @@ import {
 import { createZoneShowcaseTerrain } from '../gallery/zone-showcase';
 import type { UiLayoutMetrics } from '../ui/screens/types';
 import { MapCamera, tileToWorld } from './map-camera';
+import { planSnapshot } from './road-test-kit';
 import { TransitLayer } from './transit-layer';
 import { TransportLayers } from './transport-layers';
 
@@ -50,6 +51,13 @@ function lineIdsOf(city: TransportCity, mode: 'bus' | 'metro'): number[] {
     .map(({ id }) => id);
 }
 
+function createLayers(city: TransportCity): TransportLayers {
+  const layers = new TransportLayers(TERRAIN, new Container());
+  const snapshot = city.session.getRenderSnapshot();
+  layers.setSnapshot(snapshot, planSnapshot(snapshot, TERRAIN));
+  return layers;
+}
+
 /** 对着主干道的街道档镜头。 */
 function createStreetCamera(): MapCamera {
   const camera = new MapCamera({ width: METRICS.width, height: METRICS.height });
@@ -61,9 +69,8 @@ function createStreetCamera(): MapCamera {
 describe('选中一条线', () => {
   it('地铁线被选中时露出地下，取消或换成公交线时盖回去', () => {
     const city = createCityWithLines();
-    const layers = new TransportLayers(TERRAIN, new Container());
+    const layers = createLayers(city);
     layers.setFrozenTime(0);
-    layers.setSnapshot(city.session.getRenderSnapshot());
     const [busId] = lineIdsOf(city, 'bus');
     const [metroId] = lineIdsOf(city, 'metro');
     expect(layers.groundCover.visible).toBe(false);
@@ -78,8 +85,7 @@ describe('选中一条线', () => {
     const city = createCityWithLines();
     runTraffic(city);
     const [metroId] = lineIdsOf(city, 'metro');
-    const layers = new TransportLayers(TERRAIN, new Container());
-    layers.setSnapshot(city.session.getRenderSnapshot());
+    const layers = createLayers(city);
     layers.updateView(createStreetCamera());
     expect(layers.getStats().vehicleCount).toBeGreaterThan(0);
     expect(layers.vehicles.view.visible).toBe(true);

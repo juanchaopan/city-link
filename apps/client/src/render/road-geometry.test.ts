@@ -28,7 +28,7 @@ import {
   star,
   tileAt,
 } from './road-test-kit';
-import { listIslandTrees, traceRingRoute, traceRoundaboutFootprint } from './roundabout-geometry';
+import { listIslandTrees, traceRingArc, traceRoundaboutFootprint } from './roundabout-geometry';
 import { createPoleLocator } from './signal-pole';
 
 const CENTER: Point = [64, 64];
@@ -269,8 +269,6 @@ describe('环岛', () => {
   if (!shape) throw new Error('缺少八岔环岛');
   const center = planShape(shape, CENTER).network.nodes.get(tileAt(...CENTER));
   if (!center) throw new Error('缺少环岛中心');
-  const [east, , south] = center.legs;
-  if (!east || !south) throw new Error('缺少进路');
 
   it('占地是以路口为中心的 5×5 格', () => {
     const footprint = traceRoundaboutFootprint(center);
@@ -295,20 +293,19 @@ describe('环岛', () => {
     }
   });
 
-  it('沿环道中线逆时针绕，从同一条路出去要绕一整圈', () => {
-    const sweepOf = (route: SurfacePolygon): number =>
-      route.slice(1).reduce((sum, p, i) => {
-        const q = route[i] ?? p;
-        const cross = (q.x - center.x) * (p.y - center.y) - (q.y - center.y) * (p.x - center.x);
-        return sum + Math.asin(cross / RING_SPEC.laneRadius ** 2);
-      }, 0);
-    for (const { x, y } of traceRingRoute(south, east)) {
+  it('沿环道中线逆时针绕过给定的角度', () => {
+    const sweep = (Math.PI * 3) / 2;
+    const arc = traceRingArc(center, Math.PI / 2, sweep);
+    const turned = arc.slice(1).reduce((sum, p, i) => {
+      const q = arc[i] ?? p;
+      const cross = (q.x - center.x) * (p.y - center.y) - (q.y - center.y) * (p.x - center.x);
+      return sum + Math.asin(cross / RING_SPEC.laneRadius ** 2);
+    }, 0);
+    // 平面的 y 朝下，角度变小在画面上就是逆时针
+    expect(turned).toBeCloseTo(-sweep);
+    for (const { x, y } of arc) {
       expect(Math.hypot(x - center.x, y - center.y)).toBeCloseTo(RING_SPEC.laneRadius);
     }
-    // 平面的 y 朝下，角度变小在画面上就是逆时针
-    expect(sweepOf(traceRingRoute(south, east))).toBeCloseTo(-Math.PI / 2);
-    expect(sweepOf(traceRingRoute(east, south))).toBeCloseTo((-Math.PI * 3) / 2);
-    expect(sweepOf(traceRingRoute(east, east))).toBeCloseTo(-Math.PI * 2);
   });
 });
 

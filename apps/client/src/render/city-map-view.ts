@@ -10,6 +10,7 @@ import { ChunkAtlasMap, computeVisibleChunks } from './chunk-atlas';
 import type { CityMapRenderStats, CityMapView, CityMapViewOptions } from './city-map-types';
 import {
   CHUNK_TILES,
+  CHUNKS_PER_AXIS,
   isViewportNearBorder,
   MAP_SIZE,
   MapCamera,
@@ -30,6 +31,7 @@ import {
 } from './road-layer';
 import { collectDangerBuildingIds } from './road-overlay-draw';
 import { type SelectedFacilityHighlight, ServiceOverlay } from './service-overlays';
+import { listChunksAround } from './signal-lamps';
 import { buildTerrainOverlay } from './terrain-overlay';
 import type { TrafficSubMode } from './traffic-overlay';
 import { TransportLayers } from './transport-layers';
@@ -76,6 +78,7 @@ class CityMapViewController implements CityMapView {
     this.populationOverlay = new PopulationOverlay(options.terrain);
     this.serviceOverlay = new ServiceOverlay(options.terrain);
     this.transport = new TransportLayers(options.terrain, this.roadLayer.view);
+    this.buildingLayer.setStreetProps(this.transport.lamps);
     this.neighborMap = new NeighborGrayMap({
       ...(options.onTapNeighbor ? { onTapNeighbor: options.onTapNeighbor } : {}),
       ...(options.isOverlayOpen ? { isOverlayOpen: options.isOverlayOpen } : {}),
@@ -103,7 +106,7 @@ class CityMapViewController implements CityMapView {
   }
 
   /**
-   * 从下往上：地面（邻居灰底 → 地形与分区底色 → 道路/铁轨/桥 → 路上的车 → 楼宇与设施），
+   * 从下往上：地面（邻居灰底 → 地形与分区底色 → 道路/铁轨/桥 → 路上的车 → 红绿灯、楼宇与设施），
    * 再是地下底色和地下线路、楼的出入口箭头、交通视图、公交线和虚影，最上面是人口视图、服务类视图与设施预览。
    */
   private assembleWorld(): void {
@@ -241,7 +244,7 @@ class CityMapViewController implements CityMapView {
     this.buildingLayer.refreshOverlay(snapshot);
     this.populationOverlay.setSnapshot(snapshot);
     this.serviceOverlay.setSnapshot(snapshot);
-    this.transport.setSnapshot(snapshot);
+    this.transport.setSnapshot(snapshot, this.roadLayer.getRoadPlan());
   }
 
   setSimSnapshot(
@@ -263,11 +266,12 @@ class CityMapViewController implements CityMapView {
     this.chunkMap.setOverlay(
       snapshot ? buildTerrainOverlay(snapshot, this.bakedBuildingColorTable) : null,
     );
-    this.roadLayer.setSnapshot(snapshot, dirtyChunks);
+    const changedRoadChunks = this.roadLayer.setSnapshot(snapshot, dirtyChunks);
     this.buildingLayer.setSnapshot(snapshot, dirtyChunks);
+    this.markLampsDirty(changedRoadChunks);
     this.populationOverlay.setSnapshot(snapshot);
     this.serviceOverlay.setSnapshot(snapshot);
-    this.transport.setSnapshot(snapshot);
+    this.transport.setSnapshot(snapshot, this.roadLayer.getRoadPlan());
     if (dirtyChunks) {
       for (const chunk of dirtyChunks) {
         this.chunkMap.markChunkDirty(chunk.cx, chunk.cy);
@@ -284,6 +288,16 @@ class CityMapViewController implements CityMapView {
       this.syncFrame();
     } else {
       this.frameDirty = true;
+    }
+  }
+
+  /** 路变了的分块和四周的灯杆跟着重画。 */
+  private markLampsDirty(changedRoadChunks: ReadonlySet<number>): void {
+    for (const chunkIdx of new Set([...changedRoadChunks].flatMap(listChunksAround))) {
+      this.buildingLayer.markChunkDirty(
+        chunkIdx % CHUNKS_PER_AXIS,
+        Math.floor(chunkIdx / CHUNKS_PER_AXIS),
+      );
     }
   }
 

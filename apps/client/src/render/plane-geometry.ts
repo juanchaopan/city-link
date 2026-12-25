@@ -113,6 +113,13 @@ export function sampleSurfacePath(path: SurfacePath, distance: number): SurfaceS
   };
 }
 
+/** 取离起点 `distance` 的位置；正好在拐点上时方向取前后两段的平均，沿路平移的线才接得上。 */
+export function sampleSurfaceBend(path: SurfacePath, distance: number): SurfaceSample {
+  const before = sampleSurfacePath(path, distance - EPSILON);
+  const after = sampleSurfacePath(path, distance + EPSILON);
+  return { point: before.point, direction: averageDirection(before, after) };
+}
+
 /** 沿路铺一条带子，两边离路中心 `lateral` 指定的距离，右边为正。 */
 export function buildStrip(
   path: SurfacePath,
@@ -122,12 +129,7 @@ export function buildStrip(
   const inner = path.distances.filter((at) => at > from + EPSILON && at < to - EPSILON);
   const samples = [
     sampleSurfacePath(path, from),
-    ...inner.map((at) => {
-      const before = sampleSurfacePath(path, at - EPSILON);
-      const after = sampleSurfacePath(path, at + EPSILON);
-      // 拐点上取前后两段的平均方向，带子两边才接得上
-      return { point: before.point, direction: averageDirection(before, after) };
-    }),
+    ...inner.map((at) => sampleSurfaceBend(path, at)),
     sampleSurfacePath(path, to),
   ];
   const edge = (lateral: number): SurfacePoint[] =>

@@ -1,6 +1,6 @@
 import { Container, Graphics } from 'pixi.js';
 
-/** 一个图层，每个分块一个 Graphics，有内容的分块才创建。 */
+/** 一个图层，每个分块一个 Graphics，有内容的分块才创建；按分块编号从远到近叠放。 */
 export class ChunkedGraphics {
   readonly view = new Container();
   private readonly byChunk = new Map<number, Graphics>();
@@ -23,8 +23,9 @@ export class ChunkedGraphics {
       this.byChunk.delete(chunkIdx);
       g.destroy();
     } else if (!existing) {
+      const below = [...this.chunks].filter((other) => other < chunkIdx).length;
       this.byChunk.set(chunkIdx, g);
-      this.view.addChild(g);
+      this.view.addChildAt(g, below);
     }
   }
 

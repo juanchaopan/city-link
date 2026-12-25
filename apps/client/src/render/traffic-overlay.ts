@@ -6,7 +6,8 @@ import { Container, Graphics } from 'pixi.js';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import { classifyTrafficLoad, type TrafficLoadLevel } from '../game/traffic-load-levels';
 import type { WorldBounds, WorldPoint } from './map-camera';
-import { type ParticleAtlas, ParticlePool } from './particle-pool';
+import type { ParticleAtlas } from './particle-atlas';
+import { ParticlePool } from './particle-pool';
 import {
   createRoadLiftLookup,
   samplePath,
@@ -18,6 +19,7 @@ import {
   buildTrafficLanes,
   buildTrafficLinkPaths,
   isInBounds,
+  measureBounds,
   touchesBounds,
   type TrafficLane,
 } from './traffic-paths';
@@ -67,7 +69,7 @@ export function computeJamAlpha(timeMs: number): number {
 function listArrowSlots(lanes: readonly TrafficLane[], bounds: WorldBounds): ArrowSlot[] {
   const slots: ArrowSlot[] = [];
   for (const { path } of lanes) {
-    if (!touchesBounds(bounds, path.points)) continue;
+    if (!touchesBounds(bounds, measureBounds(path.points))) continue;
     for (let at = 0; at + ARROW_SPACING <= path.length; at += ARROW_SPACING) {
       const from = samplePath(path, at);
       if (!isInBounds(bounds, from)) continue;
@@ -184,7 +186,7 @@ export class TrafficOverlay {
     this.drawnSources = sources;
     this.calmLoads.clear();
     this.jammedLoads.clear();
-    const links = buildTrafficLinkPaths(this.terrain, roads, loads);
+    const links = buildTrafficLinkPaths(this.terrain, roads, loads.links);
     for (const level of ['smooth', 'busy', 'jammed'] as const) {
       const g = level === 'jammed' ? this.jammedLoads : this.calmLoads;
       const matching = links.filter((link) => link.level === level);
@@ -205,7 +207,7 @@ export class TrafficOverlay {
         color: TRAFFIC_LEVEL_COLOR[level],
       });
     }
-    this.lanes = buildTrafficLanes(links, [], this.terrain.header.mapSize);
+    this.lanes = buildTrafficLanes(links);
     this.refreshSlots();
   }
 
@@ -228,7 +230,8 @@ export class TrafficOverlay {
       look.angle = angle;
       look.alpha = ARROW_ALPHA;
       look.tint = ARROW_COLOR;
-      look.scale = ARROW_SCALE;
+      look.scaleX = ARROW_SCALE;
+      look.scaleY = ARROW_SCALE;
     });
   }
 }

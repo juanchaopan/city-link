@@ -1,4 +1,4 @@
-/** 把线路、交通视图、路上的车和地下视图合成一组，由地图统一驱动。 */
+/** 把线路、交通视图、路上的车、红绿灯和地下视图合成一组，由地图统一驱动。 */
 
 import type { TrafficFlowLine } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
@@ -7,8 +7,10 @@ import type { DataViewMode } from '../game/build-catalog';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import { EntranceArrows } from './entrance-arrows';
 import type { MapCamera, WorldBounds } from './map-camera';
-import { ParticleAtlas } from './particle-pool';
+import { ParticleAtlas } from './particle-atlas';
+import type { RoadPlan } from './road-approach';
 import type { RoadLayerPreviewInput } from './road-overlay-draw';
+import { SignalLamps } from './signal-lamps';
 import { TrafficOverlay, type TrafficSubMode } from './traffic-overlay';
 import { TransitLayer } from './transit-layer';
 import { VehicleLayer } from './vehicle-layer';
@@ -48,6 +50,8 @@ export class TransportLayers {
   readonly traffic: TrafficOverlay;
   readonly entrances: EntranceArrows;
   readonly vehicles: VehicleLayer;
+  /** 和车共用时钟，由楼的图层画出来。 */
+  readonly lamps = new SignalLamps();
   private readonly atlas = new ParticleAtlas();
   private readonly roads: Container;
   private dataView: DataViewMode = 'none';
@@ -71,11 +75,14 @@ export class TransportLayers {
     this.applyUnderground();
   }
 
-  setSnapshot(snapshot: ReadonlyRoadRenderSnapshot | null): void {
+  /** `plan` 是由同一份快照算出的普通路几何。 */
+  setSnapshot(snapshot: ReadonlyRoadRenderSnapshot | null, plan: RoadPlan): void {
     this.transit.setSnapshot(snapshot);
     this.traffic.setSnapshot(snapshot);
     this.entrances.setSnapshot(snapshot);
-    this.vehicles.setSnapshot(snapshot);
+    this.vehicles.setSnapshot(snapshot, plan);
+    this.lamps.setPlan(plan);
+    this.syncLampClock();
   }
 
   setPreview(preview: RoadLayerPreviewInput | null): void {
@@ -104,6 +111,7 @@ export class TransportLayers {
     this.transit.setTimeFrozen(this.isTimeFrozen);
     this.traffic.setFrozenTime(timeMs);
     this.vehicles.setFrozenTime(timeMs);
+    this.syncLampClock();
     this.settleUnderground();
   }
 
@@ -124,6 +132,7 @@ export class TransportLayers {
     this.transit.tick(deltaMs);
     this.traffic.tick(deltaMs);
     this.vehicles.tick(deltaMs);
+    this.syncLampClock();
     this.advanceUnderground(deltaMs);
   }
 
@@ -141,8 +150,14 @@ export class TransportLayers {
     this.traffic.destroy();
     this.entrances.destroy();
     this.vehicles.destroy();
+    this.lamps.destroy();
     this.groundCover.destroy();
     this.atlas.destroy();
+  }
+
+  /** 灯和车看同一个钟，车停下来时灯也停。 */
+  private syncLampClock(): void {
+    this.lamps.setTime(this.vehicles.timeMs);
   }
 
   private showsUnderground(): boolean {

@@ -1,4 +1,4 @@
-/** 环岛的几何：环道、喇叭口、绿岛、沿环道绕行的路线和占地的轮廓。 */
+/** 环岛的几何：环道、喇叭口、绿岛、沿环道绕行的弧线和占地的轮廓。 */
 
 import {
   offsetPoint,
@@ -81,19 +81,11 @@ export function listIslandTrees(center: SurfacePoint): SurfacePoint[] {
   ).sort((a, b) => a.x + a.y - (b.x + b.y));
 }
 
-/**
- * 沿环道中线从一条进路的方向绕到另一条的方向。
- *
- * 车靠右走，在画面上逆时针绕；从同一条路出去时绕一整圈。
- */
-export function traceRingRoute(entry: RoadLeg, exit: RoadLeg): SurfacePoint[] {
-  const start = Math.atan2(entry.unit.y, entry.unit.x);
-  const end = Math.atan2(exit.unit.y, exit.unit.x);
-  const isLoop = entry.direction === exit.direction;
-  const sweep = isLoop ? FULL_TURN : (start - end + FULL_TURN) % FULL_TURN;
+/** 从 `start` 这个角度沿环道中线逆时针绕过 `sweep`；平面的 y 朝下，角度变小在画面上就是逆时针。 */
+export function traceRingArc(center: SurfacePoint, start: number, sweep: number): SurfacePoint[] {
   const segments = Math.max(1, Math.ceil((sweep / FULL_TURN) * CIRCLE_SEGMENTS));
   return Array.from({ length: segments + 1 }, (_, i) =>
-    pointAtAngle(entry.from, RING_SPEC.laneRadius, start - (sweep * i) / segments),
+    pointAtAngle(center, RING_SPEC.laneRadius, start - (sweep * i) / segments),
   );
 }
 
