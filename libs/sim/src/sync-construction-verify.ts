@@ -25,6 +25,11 @@ import {
 import { allocateConstructionPaid, hasRoadOrRail } from './sync-construction-paid';
 import type { ConstructionPaidContext } from './sync-construction-paid';
 import { isSettledRoadUpgrade, listSettledRoadUpgrades } from './sync-construction-settle';
+import {
+  getAdSpeedupMs,
+  resolveClearingMs,
+  resolveMaxClearingMs,
+} from './sync-construction-timing';
 import { getFacilityConstructionSec } from './sync-costs';
 import type { VerifiedFacilityUpgradeMeta } from './sync-facility-apply';
 import {
@@ -249,16 +254,6 @@ function resolveLineDuration(
   return resolveLineWorkDuration(item, line, newTileCount, ctx);
 }
 
-/** 清林工程付的钱够清几格，就要清多久。 */
-function resolveClearingMs(
-  { paid }: Pick<SyncConstruction, 'paid'>,
-  { money, time }: BalanceConfig,
-): number {
-  const perTileCost = money.clearForestPerTile;
-  const tiles = perTileCost > 0 ? Math.floor(paid / perTileCost) : 0;
-  return tiles * time.constructionSec.clearForestPerTile * MS_PER_SEC;
-}
-
 function resolveConstructionDurationMs(
   item: ConstructionShape,
   ctx: ConstructionsUpsertContext,
@@ -329,37 +324,13 @@ function resolveFacilityMaxDurationMs(
   return maxMs;
 }
 
-/**
- * 清林最多可以等多久才开始：修路时选的环岛，占地里的林接在同时动工的路和别的环岛后面清，
- * 所以最多等它们一个接一个做完。没有同时动工的路就是单独清林，马上开始。
- *
- * 重建基线时那些工程可能已经完工、不在存档里了，等了多久以存档为准。
- */
-function resolveMaxClearingWaitMs(
-  { id }: Pick<SyncConstruction, 'id'>,
-  startedAt: number,
-  { constructionsMap, roadsMap, isBaselineRebuild }: ConstructionsUpsertContext,
-): number {
-  if (isBaselineRebuild) return Number.MAX_SAFE_INTEGER;
-  const works = [...constructionsMap.values()].filter(
-    (work) => work.id !== id && work.startedAt === startedAt && work.kind !== 'demolish',
-  );
-  const hasRoadWork = works.some(
-    (work) => roadsMap.has(work.objectId) && !isClearForestConstruction(work),
-  );
-  if (!hasRoadWork) return 0;
-  return works.reduce((waitMs, work) => waitMs + work.finishAt - work.startedAt, 0);
-}
-
 function resolveMaxConstructionDurationMs(
   item: ConstructionShape,
   startedAt: number,
   durationMs: number,
   ctx: ConstructionsUpsertContext,
 ): number {
-  if (isClearForestConstruction(item)) {
-    return durationMs + resolveMaxClearingWaitMs(item, startedAt, ctx);
-  }
+  if (isClearForestConstruction(item)) return resolveMaxClearingMs(item, startedAt, ctx);
   const lineWork = resolveLineDuration(item, ctx);
   if (lineWork) return lineWork.maxSec * MS_PER_SEC;
   if (item.kind === 'build' && hasRoadOrRail(item.objectId, ctx)) {
@@ -373,12 +344,6 @@ function resolveMaxConstructionDurationMs(
     return resolveFacilityMaxDurationMs(item, obj, durationMs, ctx);
   }
   return durationMs;
-}
-
-/** 这个工程看广告一共缩短了多久。 */
-function getAdSpeedupMs(constructionId: number, ctx: ConstructionsUpsertContext): number {
-  if (!Object.hasOwn(ctx.adSpeedups, constructionId)) return 0;
-  return (ctx.adSpeedups[constructionId] ?? 0) * MS_PER_SEC;
 }
 
 /** 工程最早和最晚的完工时刻。 */
@@ -399,7 +364,9 @@ function resolveOwnFinishWindow(
   }
   const durationMs = resolveConstructionDurationMs(item, ctx);
   if (durationMs === 0) return { minAt: startedAt, maxAt: startedAt };
-  const speedupMs = isZoneUndoWindowConstruction(item, ctx) ? 0 : getAdSpeedupMs(item.id, ctx);
+  const speedupMs = isZoneUndoWindowConstruction(item, ctx)
+    ? 0
+    : getAdSpeedupMs(item.id, ctx.adSpeedups);
   const maxDurationMs = resolveMaxConstructionDurationMs(item, startedAt, durationMs, ctx);
   return {
     minAt: computeMinFinishAt(startedAt, durationMs, speedupMs),
@@ -448,7 +415,7 @@ function clampVerifiedFinishAt(
   const minFinishAt = computeMinFinishAt(
     prev.startedAt,
     minDurationMs,
-    getAdSpeedupMs(prev.id, ctx),
+    getAdSpeedupMs(prev.id, ctx.adSpeedups),
   );
   return clampInt(reportedFinishAt, Math.min(prev.finishAt, minFinishAt), prev.finishAt);
 }
