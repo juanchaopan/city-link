@@ -10,7 +10,6 @@ import { ChunkAtlasMap, computeVisibleChunks } from './chunk-atlas';
 import type { CityMapRenderStats, CityMapView, CityMapViewOptions } from './city-map-types';
 import {
   CHUNK_TILES,
-  CHUNKS_PER_AXIS,
   isViewportNearBorder,
   MAP_SIZE,
   MapCamera,
@@ -31,7 +30,6 @@ import {
 } from './road-layer';
 import { collectDangerBuildingIds } from './road-overlay-draw';
 import { type SelectedFacilityHighlight, ServiceOverlay } from './service-overlays';
-import { listChunksAround } from './signal-lamps';
 import { buildTerrainOverlay } from './terrain-overlay';
 import type { TrafficSubMode } from './traffic-overlay';
 import { TransportLayers } from './transport-layers';
@@ -270,9 +268,8 @@ class CityMapViewController implements CityMapView {
     this.chunkMap.setOverlay(
       snapshot ? buildTerrainOverlay(snapshot, this.bakedBuildingColorTable) : null,
     );
-    const changedRoadChunks = this.roadLayer.setSnapshot(snapshot, dirtyChunks);
+    this.roadLayer.setSnapshot(snapshot, dirtyChunks);
     this.buildingLayer.setSnapshot(snapshot, dirtyChunks);
-    this.markLampsDirty(changedRoadChunks);
     this.populationOverlay.setSnapshot(snapshot);
     this.serviceOverlay.setSnapshot(snapshot);
     this.transport.setSnapshot(snapshot, this.roadLayer.getRoadPlan());
@@ -292,16 +289,6 @@ class CityMapViewController implements CityMapView {
       this.syncFrame();
     } else {
       this.frameDirty = true;
-    }
-  }
-
-  /** 路变了的分块和四周的灯杆跟着重画。 */
-  private markLampsDirty(changedRoadChunks: ReadonlySet<number>): void {
-    for (const chunkIdx of new Set([...changedRoadChunks].flatMap(listChunksAround))) {
-      this.buildingLayer.markChunkDirty(
-        chunkIdx % CHUNKS_PER_AXIS,
-        Math.floor(chunkIdx / CHUNKS_PER_AXIS),
-      );
     }
   }
 

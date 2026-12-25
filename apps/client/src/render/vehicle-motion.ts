@@ -27,10 +27,10 @@ export function isUsableLane({ path, slot }: StreetLane, halfLength: number): bo
 
 /** 车道上的车和要开过来的车都停下来排紧以后，还剩多长。 */
 export function measureRoom({ path, slot, vehicles, inbound }: StreetLane): number {
-  return [...vehicles, ...inbound].reduce(
-    (room, { halfLength }) => room - 2 * halfLength - MIN_GAP,
-    path.length - STOP_LINE_GAP[slot],
-  );
+  let room = path.length - STOP_LINE_GAP[slot];
+  for (const { halfLength } of vehicles) room -= 2 * halfLength + MIN_GAP;
+  for (const { halfLength } of inbound) room -= 2 * halfLength + MIN_GAP;
+  return room;
 }
 
 /** 车身中心沿走法开到哪里；还没到停车线时是负数，出了路口接着往后数。 */
@@ -76,7 +76,7 @@ function isStillAhead(vehicle: StreetVehicle, other: StreetVehicle): boolean {
   const own = vehicle.movement;
   const ahead = other.movement;
   if (!own || !ahead || own === ahead) return true;
-  const conflict = own.from.run.end?.conflictBetween(own, ahead);
+  const conflict = own.crossing.conflictBetween(own, ahead);
   return conflict ? positionOnMovement(other, ahead) <= conflict.otherEnd : false;
 }
 
@@ -134,12 +134,12 @@ function gapBehind(vehicle: StreetVehicle, own: StreetMovement, other: StreetVeh
 /** 放行以后在路口里最远还能开多远。 */
 function gapInCrossing(vehicle: StreetVehicle, movement: StreetMovement): number {
   const front = positionOnMovement(vehicle, movement) + vehicle.halfLength;
-  const { to, path, pocketFront } = movement;
+  const { crossing, to, path, pocketFront } = movement;
   const last = to.vehicles[to.vehicles.length - 1];
   let gap = Number.POSITIVE_INFINITY;
   if (last) gap = path.length + last.at - last.halfLength - MIN_GAP - front;
   if (!vehicle.isCommitted && pocketFront !== null) gap = Math.min(gap, pocketFront - front);
-  for (const other of movement.from.run.end?.inside ?? []) {
+  for (const other of crossing.inside) {
     gap = Math.min(gap, gapBehind(vehicle, movement, other));
   }
   return gap;
@@ -156,7 +156,7 @@ function findGap(vehicle: StreetVehicle): number {
 function advancePhase(vehicle: StreetVehicle): boolean {
   const { movement } = vehicle;
   if (!movement) return false;
-  const { from, to, path } = movement;
+  const { crossing, from, to, path } = movement;
   if (vehicle.phase === 'entering' && vehicle.at >= from.path.length) {
     vehicle.at -= from.path.length;
     vehicle.phase = 'crossing';
@@ -170,7 +170,7 @@ function advancePhase(vehicle: StreetVehicle): boolean {
     to.vehicles.push(vehicle);
   }
   if (vehicle.phase !== 'clearing' || vehicle.at < vehicle.halfLength + CLEAR_MARGIN) return false;
-  removeFrom(from.run.end?.inside ?? [], vehicle);
+  removeFrom(crossing.inside, vehicle);
   vehicle.phase = 'road';
   vehicle.movement = null;
   return true;
@@ -199,5 +199,5 @@ export function detachVehicle(vehicle: StreetVehicle): void {
   removeFrom(lane.vehicles, vehicle);
   if (!movement) return;
   removeFrom(movement.to.inbound, vehicle);
-  removeFrom(movement.from.run.end?.inside ?? [], vehicle);
+  removeFrom(movement.crossing.inside, vehicle);
 }

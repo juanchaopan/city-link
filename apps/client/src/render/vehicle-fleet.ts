@@ -204,10 +204,11 @@ export class VehicleFleet {
     for (const vehicle of kept) refreshRoute(vehicle, network.runsByKey, this.random);
   }
 
+  /** 负荷读到时才算，所以先看在不在视野里。 */
   private refreshVisibleRuns(): void {
     const { bounds } = this;
     this.visibleRuns = bounds
-      ? this.network.runs.filter((run) => run.traffic.load > 0 && touchesBounds(bounds, run.bounds))
+      ? this.network.runs.filter((run) => touchesBounds(bounds, run.bounds) && run.traffic.load > 0)
       : [];
     this.targetCount = countVehiclesForRuns(this.visibleRuns);
   }

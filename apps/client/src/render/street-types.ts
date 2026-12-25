@@ -11,7 +11,7 @@ export type LaneSlot = 'outer' | 'inner';
 /** 在路口往哪边走。 */
 export type Turn = 'straight' | 'right' | 'left';
 
-/** 一条路上有多少车；交通结果重新发布时原地更新，路的形状不用重算。 */
+/** 一条路上有多少车。 */
 export interface RunTraffic {
   readonly load: number;
   readonly capacity: number;
@@ -26,7 +26,8 @@ export interface StreetRun {
   readonly reverseKey: string;
   /** 依次经过的点；高速和匝道上没有。 */
   readonly nodeKeys: readonly number[];
-  traffic: RunTraffic;
+  /** 按最新的交通结果读；重新发布时路还是同一条，不用重算形状。 */
+  readonly traffic: RunTraffic;
   /** 大约多长（世界像素），分配车数用。 */
   readonly size: number;
   readonly bounds: WorldBounds;
@@ -70,6 +71,7 @@ export interface RingSpan {
 
 /** 从一条车道穿过路口，到另一条车道。 */
 export interface StreetMovement {
+  readonly crossing: StreetCrossing;
   readonly from: StreetLane;
   readonly to: StreetLane;
   readonly turn: Turn;
@@ -138,11 +140,11 @@ export interface StreetVehicle {
   vanishMs: number | null;
 }
 
-/** 全部路和路口。 */
+/** 全部路和路口；道路变了就换新的一份，没变的路和路口在新旧两份里是同一个对象。 */
 export interface StreetNetwork {
   readonly runs: readonly StreetRun[];
   readonly runsByKey: ReadonlyMap<string, StreetRun>;
   readonly crossings: ReadonlyMap<string, StreetCrossing>;
-  /** 从一个点开到相邻一点的是哪条路。 */
+  /** 最新的路网里，从一个点开到相邻一点的是哪条路。 */
   findRunAt(fromNode: number, toNode: number): StreetRun | undefined;
 }

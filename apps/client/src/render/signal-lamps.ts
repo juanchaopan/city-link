@@ -10,6 +10,19 @@ import { type ApproachSignal, listSignalLegs, planSignalCycle } from './signal-c
 import { createPoleLocator } from './signal-pole';
 import { createSignalPost, drawSignalPost, type SignalPost } from './signal-post';
 
+/** 每条进路的灯杆；路没变时进路还是同一个对象，灯杆也就不用重算。 */
+type KnownPosts = WeakMap<RoadApproach, SignalPost | null>;
+
+/** 一个分块里的灯杆。 */
+interface ChunkLamps {
+  readonly plan: RoadPlan | null;
+  /** 灯杆的全部内容；两次相同，画出来就一样。 */
+  readonly look: string;
+  readonly props: readonly StreetProp[];
+}
+
+const NO_LAMPS: ChunkLamps = { plan: null, look: '[]', props: [] };
+
 /** 一个分块连同四周一圈分块；灯杆可能立在路口隔壁的分块里。 */
 export function listChunksAround(chunkIdx: number): number[] {
   const cx = chunkIdx % CHUNKS_PER_AXIS;
@@ -26,11 +39,13 @@ export function listChunksAround(chunkIdx: number): number[] {
 const chunkOfPost = ({ base }: SignalPost): number =>
   chunkIndexOfTile(Math.round(base.y) * MAP_SIZE + Math.round(base.x));
 
-/** 算一份路网里每条进路的灯杆，算过的留着。 */
-export function createPostFinder(plan: RoadPlan): (approach: RoadApproach) => SignalPost | null {
+/** 算一份路网里每条进路的灯杆，算过的留在 `posts` 里。 */
+export function createPostFinder(
+  plan: RoadPlan,
+  posts: KnownPosts = new WeakMap(),
+): (approach: RoadApproach) => SignalPost | null {
   const locatePole = createPoleLocator(plan);
   const cycles = new Map<RoadJunction, ReadonlyMap<RoadLeg, ApproachSignal>>();
-  const posts = new Map<RoadApproach, SignalPost | null>();
   const signalOf = ({ junction, leg }: RoadApproach): ApproachSignal | undefined => {
     const cycle = cycles.get(junction) ?? planSignalCycle(listSignalLegs(plan, junction));
     cycles.set(junction, cycle);
@@ -61,6 +76,8 @@ function groupApproachesByChunk({ approaches }: RoadPlan): Map<number, RoadAppro
 /** 红绿灯图层的内容；画在楼的图层里，这里只管灯在哪里、亮什么颜色。 */
 export class SignalLamps implements StreetPropSource {
   private readonly textures = new LampTextures();
+  private readonly posts: KnownPosts = new WeakMap();
+  private readonly lampsByChunk = new Map<number, ChunkLamps>();
   private plan: RoadPlan | null = null;
   private approachesByChunk = new Map<number, RoadApproach[]>();
   private findPost: ReturnType<typeof createPostFinder> = () => null;
@@ -69,28 +86,44 @@ export class SignalLamps implements StreetPropSource {
     if (plan === this.plan) return;
     this.plan = plan;
     this.approachesByChunk = groupApproachesByChunk(plan);
-    this.findPost = createPostFinder(plan);
+    this.findPost = createPostFinder(plan, this.posts);
   }
 
   setTime(timeMs: number): void {
     this.textures.setTime(timeMs);
   }
 
-  listProps(chunkIdx: number): StreetProp[] {
-    return listChunksAround(chunkIdx)
-      .flatMap((around) => this.approachesByChunk.get(around) ?? [])
-      .flatMap((approach) => this.findPost(approach) ?? [])
-      .filter((post) => chunkOfPost(post) === chunkIdx)
-      .map((post) => ({
-        x: post.base.x,
-        y: post.base.y,
-        draw: (g) => {
-          drawSignalPost(g, post, (light) => this.textures.textureOf(light));
-        },
-      }));
+  /** 路变了但这一块的灯杆没变样时，返回的还是原来那个数组。 */
+  listProps(chunkIdx: number): readonly StreetProp[] {
+    const { plan } = this;
+    const known = this.lampsByChunk.get(chunkIdx) ?? NO_LAMPS;
+    if (known.plan === plan) return known.props;
+    const posts = this.listPosts(chunkIdx);
+    const look = JSON.stringify(posts);
+    const props = look === known.look ? known.props : posts.map((post) => this.createProp(post));
+    this.lampsByChunk.set(chunkIdx, { plan, look, props });
+    return props;
   }
 
   destroy(): void {
     this.textures.destroy();
+  }
+
+  private listPosts(chunkIdx: number): SignalPost[] {
+    return listChunksAround(chunkIdx)
+      .flatMap((around) => this.approachesByChunk.get(around) ?? [])
+      .flatMap((approach) => this.findPost(approach) ?? [])
+      .filter((post) => chunkOfPost(post) === chunkIdx)
+      .sort((a, b) => a.base.y - b.base.y || a.base.x - b.base.x);
+  }
+
+  private createProp(post: SignalPost): StreetProp {
+    return {
+      x: post.base.x,
+      y: post.base.y,
+      draw: (g) => {
+        drawSignalPost(g, post, (light) => this.textures.textureOf(light));
+      },
+    };
   }
 }

@@ -22,6 +22,7 @@ function isSamePoint(a: WorldPoint, b: WorldPoint | undefined): boolean {
 }
 
 function isSamePath(a: TrackPath, b: TrackPath): boolean {
+  if (a === b) return true;
   return (
     a.points.length === b.points.length &&
     a.points.every((point, i) => isSamePoint(point, b.points[i]))
@@ -36,9 +37,9 @@ function findSameLane(network: StreetNetwork, { run, slot, path }: StreetLane): 
 function findSameMovement(network: StreetNetwork, movement: StreetMovement): StreetMovement | null {
   const from = findSameLane(network, movement.from);
   const to = findSameLane(network, movement.to);
-  if (!from || !to) return null;
-  const crossing = from.run.end;
-  if (!crossing?.exitsOf(from.run).some(({ run }) => run === to.run)) return null;
+  const crossing = network.crossings.get(movement.crossing.key);
+  if (!from || !to || !crossing || from.run.end !== crossing) return null;
+  if (!crossing.exitsOf(from.run).some(({ run }) => run === to.run)) return null;
   const same = crossing.movementBetween(from, to);
   return isSamePath(same.path, movement.path) ? same : null;
 }
@@ -101,7 +102,7 @@ function moveInCrossing(
   vehicle.lane = vehicle.phase === 'entering' ? same.from : same.to;
   if (vehicle.phase !== 'crossing') vehicle.lane.vehicles.push(vehicle);
   if (vehicle.phase !== 'clearing') same.to.inbound.push(vehicle);
-  same.from.run.end?.inside.push(vehicle);
+  same.crossing.inside.push(vehicle);
   return true;
 }
 
@@ -117,9 +118,9 @@ function moveOnRoad(network: StreetNetwork, vehicle: StreetVehicle, pose: TrackP
 }
 
 /** 前后挨得太近时，后面的一辆留不下。 */
-function dropCrowded(network: StreetNetwork): Set<StreetVehicle> {
+function dropCrowded(lanes: Iterable<StreetLane>): Set<StreetVehicle> {
   const crowded = new Set<StreetVehicle>();
-  for (const { vehicles } of network.runs.flatMap(({ lanes }) => lanes)) {
+  for (const { vehicles } of lanes) {
     vehicles.sort((a, b) => b.at - a.at);
     vehicles.forEach((vehicle, i) => {
       const ahead = vehicles[i - 1];
@@ -140,20 +141,26 @@ export interface LostVehicle {
   readonly crossingKey: string | undefined;
 }
 
-/** 把车都挪到新路网上，返回留不下的车；它们不再占任何车道和路口。 */
+/**
+ * 把车都挪到新路网上，返回留不下的车；它们不再占任何车道和路口。
+ *
+ * 新旧两份路网共用没变的路和路口，所以先把车全部拿下来，再一辆辆放回去。
+ */
 export function migrateVehicles(
   vehicles: readonly StreetVehicle[],
   network: StreetNetwork,
 ): LostVehicle[] {
+  for (const vehicle of vehicles) detachVehicle(vehicle);
   const moved = vehicles.map((vehicle) => {
     const { movement } = vehicle;
     const pose = poseOfVehicle(vehicle);
     const isPlaced = movement
       ? moveInCrossing(network, vehicle, movement)
       : moveOnRoad(network, vehicle, pose);
-    return { vehicle, pose, isPlaced, crossingKey: movement?.from.run.end?.key };
+    return { vehicle, pose, isPlaced, crossingKey: movement?.crossing.key };
   });
-  const crowded = dropCrowded(network);
+  const lanes = moved.flatMap(({ vehicle, isPlaced }) => (isPlaced ? [vehicle.lane] : []));
+  const crowded = dropCrowded(new Set(lanes));
   return moved.filter(({ vehicle, isPlaced }) => !isPlaced || crowded.has(vehicle));
 }
 

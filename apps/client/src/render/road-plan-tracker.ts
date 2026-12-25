@@ -8,9 +8,15 @@ import type {
 } from '../game/city-sim-bridge';
 import { MAP_SIZE } from './map-camera';
 import { sampleSurfacePath } from './plane-geometry';
-import { planRoads, type RoadApproach, type RoadPlan } from './road-approach';
+import { type RoadApproach, type RoadPlan, RoadPlanner } from './road-approach';
 import type { RoadEndpointLink } from './road-endpoint-links';
-import { isNormalRoad, type RoadLeg, type RoadNode, type RoadSurfaceLevel } from './road-network';
+import {
+  isNormalRoad,
+  listNodeKeysOfChunk,
+  type RoadLeg,
+  type RoadNode,
+  type RoadSurfaceLevel,
+} from './road-network';
 import { chunkIndexOfTile, isTerrainRiverTile, tileElevationPx } from './road-projection';
 import { BRIDGE_LIFT } from './road-spec';
 
@@ -32,13 +38,7 @@ export interface RoadChunk {
   readonly works: readonly RoadWork[];
 }
 
-interface MutableRoadChunk {
-  readonly nodes: RoadNode[];
-  readonly works: RoadWork[];
-}
-
 const EMPTY_SOURCE: RoadPlanSource = { roads: [], intersections: [] };
-const EMPTY_CHUNK: RoadChunk = { nodes: [], works: [] };
 /** 对比位置时精确到万分之一格，比一个屏幕像素小得多。 */
 const COMPARE_SCALE = 10_000;
 const HASH_SEED = 0x811c9dc5;
@@ -65,7 +65,7 @@ function isSameSource(a: RoadPlanSource, b: RoadPlanSource): boolean {
   });
 }
 
-/** 全城的格子都要对比一遍，用整数混合，不拼字符串。 */
+/** 用整数混合，不拼字符串。 */
 function mix(hash: number, value: number): number {
   const mixed = Math.imul(hash ^ value, HASH_PRIME);
   return mixed ^ (mixed >>> 15);
@@ -89,8 +89,10 @@ function hashLeg(hash: number, leg: RoadLeg, plan: RoadPlan): number {
     (to.isBridge ? 2 : 0) |
     (plan.network.innerLegs.has(leg) ? 4 : 0);
   let mixed = mix(mix(mix(hash, flags), to.key), Math.round(to.z));
-  // 下一格是断头还是弯道，决定喇叭口开不开、转角的圆角多大
-  for (const { direction } of leg.from.junction ? to.legs : []) mixed = mix(mixed, direction);
+  // 下一格是断头还是弯道、往哪边弯、弯过去多宽，决定喇叭口开不开、转角的圆角什么样
+  for (const next of leg.from.junction ? to.legs : []) {
+    mixed = mix(mixed, next.direction * 2 + (next.kind === 'four_lane' ? 1 : 0));
+  }
   mixed = mixLength(mixed, plan.markStarts.get(leg) ?? 0);
   const approach = plan.approaches.get(leg);
   return approach ? hashApproach(mixed, approach) : mixed;
@@ -120,32 +122,43 @@ function collectWorkStatus(roads: readonly ReadonlyRoadRenderItem[]): Map<number
   return statusByTile;
 }
 
+/** 格角上的点的编号接在格子后面，减去全图格数就是它左上方的格。 */
+const chunkOfNodeKey = (key: number): number => chunkIndexOfTile(key % (MAP_SIZE * MAP_SIZE));
+
 /**
  * 改一条路会挪动远处路口的停车线、改变合并路口的连接段，也会从邻块伸过来，
- * 所以按每一格画出来的样子前后对比，不按改动的格子猜影响范围。
+ * 所以把几何重算过的那一片按每一格画出来的样子前后对比，不按改动的格子猜。
  */
 export class RoadPlanTracker {
-  private readonly terrain: TerrainData;
+  private readonly planner: RoadPlanner;
   private source: RoadPlanSource = EMPTY_SOURCE;
-  private currentPlan: RoadPlan;
-  private looks = new Map<number, number>();
-  private chunks = new Map<number, MutableRoadChunk>();
+  private statusByTile: ReadonlyMap<number, ObjectStatus> = new Map();
+  private readonly looks = new Map<number, number>();
 
   constructor(terrain: TerrainData) {
-    this.terrain = terrain;
-    this.currentPlan = this.createPlan(EMPTY_SOURCE, new Map());
+    this.planner = new RoadPlanner((tile): RoadSurfaceLevel => {
+      const isBridge = isTerrainRiverTile(terrain, tile);
+      const ground = tileElevationPx(terrain, tile % MAP_SIZE, Math.floor(tile / MAP_SIZE));
+      return { z: ground + (isBridge ? BRIDGE_LIFT : 0), isBridge };
+    });
   }
 
   get plan(): RoadPlan {
-    return this.currentPlan;
+    return this.planner.plan;
   }
 
   chunkAt(chunkIdx: number): RoadChunk {
-    return this.chunks.get(chunkIdx) ?? EMPTY_CHUNK;
+    const nodes = this.listNodes(chunkIdx);
+    const works = nodes.flatMap((node) => {
+      const status = this.statusByTile.get(node.key);
+      return status ? [{ node, status }] : [];
+    });
+    return { nodes, works };
   }
 
+  /** 有普通路的分块。 */
   listChunks(): Iterable<number> {
-    return this.chunks.keys();
+    return new Set(Array.from(this.plan.network.nodes.keys(), chunkOfNodeKey));
   }
 
   /** 换上新快照，返回要重画的分块。 */
@@ -156,45 +169,39 @@ export class RoadPlanTracker {
     const next = source ?? EMPTY_SOURCE;
     if (isSameSource(this.source, next)) return new Set();
     this.source = next;
-    this.currentPlan = this.createPlan(next, endpointLinks);
-    return this.rebuildChunks(collectWorkStatus(next.roads));
+    const { plan: previous } = this;
+    const { roads, intersections } = next;
+    const plan = this.planner.update({ roads, intersections, endpointLinks });
+    const keys = plan === previous ? [] : this.listRecomputedKeys(plan);
+    const statusByTile = collectWorkStatus(roads);
+    const worked = [...this.statusByTile.keys(), ...statusByTile.keys()];
+    this.statusByTile = statusByTile;
+    return this.compareLooks([...keys, ...worked]);
   }
 
-  private createPlan(
-    { roads, intersections }: RoadPlanSource,
-    endpointLinks: ReadonlyMap<number, readonly RoadEndpointLink[]>,
-  ): RoadPlan {
-    const levelOf = (tile: number): RoadSurfaceLevel => this.findLevel(tile);
-    return planRoads({ roads, intersections, endpointLinks, levelOf });
+  private listNodes(chunkIdx: number): RoadNode[] {
+    const { nodes } = this.plan.network;
+    return listNodeKeysOfChunk(chunkIdx).flatMap((key) => nodes.get(key) ?? []);
   }
 
-  private findLevel(tile: number): RoadSurfaceLevel {
-    const isBridge = isTerrainRiverTile(this.terrain, tile);
-    const ground = tileElevationPx(this.terrain, tile % MAP_SIZE, Math.floor(tile / MAP_SIZE));
-    return { z: ground + (isBridge ? BRIDGE_LIFT : 0), isBridge };
+  private listRecomputedKeys({ revision, chunkRevisions }: RoadPlan): number[] {
+    return chunkRevisions.flatMap((changedAt, chunkIdx) =>
+      changedAt === revision ? listNodeKeysOfChunk(chunkIdx) : [],
+    );
   }
 
-  private rebuildChunks(statusByTile: ReadonlyMap<number, ObjectStatus>): Set<number> {
-    const looks = new Map<number, number>();
-    const chunks = new Map<number, MutableRoadChunk>();
+  /** 这些点里和上次画的不一样的，在哪些分块。 */
+  private compareLooks(keys: readonly number[]): Set<number> {
+    const { plan, looks } = this;
     const changed = new Set<number>();
-    for (const [key, node] of this.currentPlan.network.nodes) {
-      const chunkIdx = chunkIndexOfTile(node.tile);
-      const chunk = chunks.get(chunkIdx) ?? { nodes: [], works: [] };
-      chunks.set(chunkIdx, chunk);
-      chunk.nodes.push(node);
-      const status = statusByTile.get(key) ?? 'active';
-      if (status !== 'active') chunk.works.push({ node, status });
-      const look = hashNode(node, this.currentPlan, status);
-      looks.set(key, look);
-      if (this.looks.get(key) !== look) changed.add(chunkIdx);
+    for (const key of keys) {
+      const node = plan.network.nodes.get(key);
+      const look = node && hashNode(node, plan, this.statusByTile.get(key) ?? 'active');
+      if (looks.get(key) === look) continue;
+      if (look === undefined) looks.delete(key);
+      else looks.set(key, look);
+      changed.add(chunkOfNodeKey(key));
     }
-    for (const key of this.looks.keys()) {
-      // 格角上的点的编号接在格子后面，减去全图格数就是它左上方的格
-      if (!looks.has(key)) changed.add(chunkIndexOfTile(key % (MAP_SIZE * MAP_SIZE)));
-    }
-    this.looks = looks;
-    this.chunks = chunks;
     return changed;
   }
 }

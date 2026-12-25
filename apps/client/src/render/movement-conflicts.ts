@@ -17,6 +17,12 @@ interface SampledBody extends VehicleBody {
   readonly at: number;
 }
 
+/** 一条走线，和它是哪一种形状。 */
+interface ShapedPath {
+  readonly origin: WorldPoint;
+  readonly shapeId: number;
+}
+
 /** 从车头刚过停车线，到车尾离开路口。 */
 function placeBodies(path: TrackPath, kind: VehicleKind): readonly SampledBody[] {
   const reach = VEHICLE_LENGTH[kind] / 2;
@@ -29,28 +35,46 @@ function placeBodies(path: TrackPath, kind: VehicleKind): readonly SampledBody[]
   });
 }
 
-/** 走线的形状：每个点相对 `origin` 的位置。 */
-function describeShape({ points }: TrackPath, origin: WorldPoint): string {
-  const round = (value: number): string => String(Math.round(value * SHAPE_PRECISION));
-  return points.map(({ x, y }) => `${round(x - origin.x)},${round(y - origin.y)}`).join(' ');
+/** 从 `origin` 到 `point` 有多远，写成认形状用的文字。 */
+function describeOffset(origin: WorldPoint, point: WorldPoint): string {
+  const dx = Math.round((point.x - origin.x) * SHAPE_PRECISION);
+  const dy = Math.round((point.y - origin.y) * SHAPE_PRECISION);
+  return `${String(dx)},${String(dy)}`;
 }
 
-/** 碰不碰按最长的车算。城里的路口大多一个样，形状相同的两条走法只比一次。 */
+/** 碰不碰按最长的车算。城里的路口大多一个样，形状和相对位置都相同的两条走法只比一次。 */
 export class ConflictFinder {
   private readonly found = new Map<string, MovementConflict | null>();
+  private readonly shapeIds = new Map<string, number>();
+  private readonly shaped = new WeakMap<TrackPath, ShapedPath>();
   private readonly bodies: Readonly<
     Record<VehicleKind, WeakMap<TrackPath, readonly SampledBody[]>>
   > = { car: new WeakMap(), bus: new WeakMap() };
 
   /** 两条走法不碰时返回 null。 */
   find(own: TrackPath, other: TrackPath): MovementConflict | null {
-    const origin = sampleTrack(own, 0);
-    const shape = `${describeShape(own, origin)}|${describeShape(other, origin)}`;
-    const known = this.found.get(shape);
+    const a = this.shapeOf(own);
+    const b = this.shapeOf(other);
+    const offset = describeOffset(a.origin, b.origin);
+    const key = `${String(a.shapeId)}|${String(b.shapeId)}|${offset}`;
+    const known = this.found.get(key);
     if (known !== undefined) return known;
     const conflict = this.compare(own, other);
-    this.found.set(shape, conflict);
+    this.found.set(key, conflict);
     return conflict;
+  }
+
+  /** 每条走线只描述一次形状，之后按编号认。 */
+  private shapeOf(path: TrackPath): ShapedPath {
+    const known = this.shaped.get(path);
+    if (known) return known;
+    const origin = sampleTrack(path, 0);
+    const outline = path.points.map((point) => describeOffset(origin, point)).join(' ');
+    const shapeId = this.shapeIds.get(outline) ?? this.shapeIds.size;
+    this.shapeIds.set(outline, shapeId);
+    const shaped: ShapedPath = { origin, shapeId };
+    this.shaped.set(path, shaped);
+    return shaped;
   }
 
   private compare(own: TrackPath, other: TrackPath): MovementConflict | null {

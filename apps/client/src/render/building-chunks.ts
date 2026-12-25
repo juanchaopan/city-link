@@ -25,6 +25,7 @@ export interface StreetProp {
 }
 
 export interface StreetPropSource {
+  /** 画出来不会变样时返回同一个数组，那一块就不用重画。 */
   listProps(chunkIdx: number): readonly StreetProp[];
 }
 
@@ -49,7 +50,7 @@ export interface BuildingIndex {
   readonly facilityCount: number;
 }
 
-const NO_PROPS: StreetPropSource = { listProps: () => [] };
+const NO_PROPS: readonly StreetProp[] = [];
 
 const compareDepth = ({ item: a }: ChunkDrawEntry, { item: b }: ChunkDrawEntry): number =>
   a.anchorX + a.anchorY - b.anchorX - b.anchorY || a.id - b.id;
@@ -85,13 +86,15 @@ function drawFacility(g: Graphics, terrain: TerrainData, fac: ReadonlyFacilityRe
   else drawDetailedFacility(g, terrain, fac);
 }
 
-/** 全部楼的分块；看得见的脏块才重画。 */
+/** 全部楼的分块；看得见的脏块，和灯杆变了样的块才重画。 */
 export class BuildingChunks {
   private readonly terrain: TerrainData;
   private readonly graphics = new ChunkedGraphics('city-building-built-chunks');
   private readonly dirtyChunks = new Set<number>();
+  /** 每个分块上次画的是哪些灯杆。 */
+  private readonly drawnProps = new Map<number, readonly StreetProp[]>();
   private index: BuildingIndex = indexBuildings(null);
-  private props = NO_PROPS;
+  private props: StreetPropSource = { listProps: () => NO_PROPS };
   private visibleCount = 0;
 
   constructor(terrain: TerrainData) {
@@ -137,7 +140,9 @@ export class BuildingChunks {
     this.view.visible = true;
     const visible = new Set(visibleChunks.map(({ index }) => index));
     for (const chunkIdx of visible) {
-      if (this.dirtyChunks.delete(chunkIdx)) this.redraw(chunkIdx);
+      const props = this.props.listProps(chunkIdx);
+      const hasNewProps = props !== (this.drawnProps.get(chunkIdx) ?? NO_PROPS);
+      if (this.dirtyChunks.delete(chunkIdx) || hasNewProps) this.redraw(chunkIdx, props);
     }
     this.graphics.showOnly((chunkIdx) => visible.has(chunkIdx));
     this.visibleCount = [...this.graphics.chunks].filter((idx) => visible.has(idx)).length;
@@ -148,9 +153,10 @@ export class BuildingChunks {
     this.graphics.destroy();
   }
 
-  private redraw(chunkIdx: number): void {
+  private redraw(chunkIdx: number, props: readonly StreetProp[]): void {
+    this.drawnProps.set(chunkIdx, props);
     this.graphics.redraw(chunkIdx, (g) => {
-      let waiting = [...this.props.listProps(chunkIdx)].sort((a, b) => a.x + a.y - b.x - b.y);
+      let waiting = [...props].sort((a, b) => a.x + a.y - b.x - b.y);
       for (const entry of this.index.byChunk.get(chunkIdx) ?? []) {
         for (const prop of waiting) if (isBehind(prop, entry.item)) prop.draw(g);
         waiting = waiting.filter((prop) => !isBehind(prop, entry.item));

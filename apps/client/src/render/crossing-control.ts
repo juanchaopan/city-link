@@ -42,7 +42,6 @@ const TOP_RANK = 4;
 /** 一次放行请求。 */
 interface Request {
   readonly vehicle: StreetVehicle;
-  readonly crossing: StreetCrossing;
   readonly movement: StreetMovement;
 }
 
@@ -71,7 +70,8 @@ function hasWaitingAhead({ inside }: StreetCrossing, lane: StreetLane): boolean 
 }
 
 /** 路口里还有会碰上的车；`reach` 是车头只开到这么远。同一条车道出来的车一前一后跟着走，不算。 */
-function isHindered({ vehicle, crossing, movement }: Request, reach: number): boolean {
+function isHindered({ vehicle, movement }: Request, reach: number): boolean {
+  const { crossing } = movement;
   return crossing.inside.some((other) => {
     const path = other.movement;
     if (other === vehicle || !path || path.from === movement.from) return false;
@@ -94,11 +94,12 @@ function isSweepBlocked({ from, turn }: StreetMovement): boolean {
 }
 
 /** 别的进路上的这辆车快到停车线了，而且会先走。 */
-function goesFirst(head: StreetVehicle, { vehicle, crossing, movement }: Request): boolean {
+function goesFirst(head: StreetVehicle, { vehicle, movement }: Request): boolean {
   const { lane, at, halfLength } = head;
   if (head.blockedMs > 0 || lane.path.length - at - halfLength > YIELD_REACH) return false;
   const target = findTargetLane(head);
   if (!target) return false;
+  const { crossing } = movement;
   const path = crossing.movementBetween(lane, target);
   return (
     isSameStage(path, movement) &&
@@ -108,21 +109,21 @@ function goesFirst(head: StreetVehicle, { vehicle, crossing, movement }: Request
 }
 
 function mustYield(request: Request): boolean {
-  const { crossing, movement } = request;
-  return crossing.inboundRuns
-    .flatMap(({ lanes }) => lanes)
-    .some((lane) => {
-      if (lane === movement.from || hasWaitingAhead(crossing, lane)) return false;
+  const { crossing, from } = request.movement;
+  return crossing.inboundRuns.some(({ lanes }) =>
+    lanes.some((lane) => {
+      if (lane === from || hasWaitingAhead(crossing, lane)) return false;
       const head = findLaneHead(lane);
       return head !== undefined && goesFirst(head, request);
-    });
+    }),
+  );
 }
 
 /** 环内的车先走：并进去以后前后都隔得开才进。 */
-function canJoinRing({ vehicle, crossing, movement }: Request): boolean {
+function canJoinRing({ vehicle, movement }: Request): boolean {
   const own = ringProgressOf(vehicle, movement);
   if (!own) return false;
-  return crossing.inside.every((other) => {
+  return movement.crossing.inside.every((other) => {
     const placed = other.movement && ringProgressOf(other, other.movement);
     if (!placed) return true;
     return ringGapBehind(own, placed) >= MIN_GAP && ringGapBehind(placed, own) >= RING_ENTRY_MARGIN;
@@ -141,9 +142,9 @@ function canWaitInside(request: Request): boolean {
 
 /** 现在能直接开过去、开到中间等，还是不能进。 */
 function decide(request: Request): 'go' | 'wait-inside' | 'stay' {
-  const { crossing, movement } = request;
+  const { movement } = request;
   if (isSweepBlocked(movement)) return 'stay';
-  if (crossing.control === 'ring') return canJoinRing(request) ? 'go' : 'stay';
+  if (movement.ring) return canJoinRing(request) ? 'go' : 'stay';
   if (!isHindered(request, Number.POSITIVE_INFINITY) && !mustYield(request)) return 'go';
   return canWaitInside(request) ? 'wait-inside' : 'stay';
 }
@@ -171,7 +172,7 @@ export function requestGrant(vehicle: StreetVehicle, timeMs: number, deltaMs: nu
   if (!canPassLight(movement, vehicle, toLine, timeMs) || hasWaitingAhead(crossing, lane)) return;
   const hasRoom = measureRoom(target) >= 2 * halfLength;
   vehicle.blockedMs = hasRoom ? 0 : vehicle.blockedMs + deltaMs;
-  const decision = hasRoom ? decide({ vehicle, crossing, movement }) : 'stay';
+  const decision = hasRoom ? decide({ vehicle, movement }) : 'stay';
   if (decision === 'stay') return;
   vehicle.phase = 'entering';
   vehicle.movement = movement;
@@ -186,7 +187,7 @@ export function revokeOnRed(vehicle: StreetVehicle, timeMs: number): void {
   const { movement, lane, phase, at, halfLength } = vehicle;
   if (phase !== 'entering' || !movement?.light || at + halfLength >= lane.path.length) return;
   if (lightColorAt(movement.light, timeMs) === 'green') return;
-  removeFrom(movement.from.run.end?.inside ?? [], vehicle);
+  removeFrom(movement.crossing.inside, vehicle);
   removeFrom(movement.to.inbound, vehicle);
   vehicle.phase = 'road';
   vehicle.movement = null;
@@ -196,9 +197,8 @@ export function revokeOnRed(vehicle: StreetVehicle, timeMs: number): void {
 /** 在路口中间等左转的车，对面空了或变灯以后开过去。 */
 export function commitWaiting(vehicle: StreetVehicle, timeMs: number): void {
   const { movement, isCommitted } = vehicle;
-  const crossing = movement?.from.run.end;
-  if (isCommitted || !movement || !crossing) return;
-  const request: Request = { vehicle, crossing, movement };
+  if (isCommitted || !movement) return;
+  const request: Request = { vehicle, movement };
   const isGreen = movement.light !== null && lightColorAt(movement.light, timeMs) === 'green';
   if (isHindered(request, Number.POSITIVE_INFINITY) || (isGreen && mustYield(request))) return;
   vehicle.isCommitted = true;

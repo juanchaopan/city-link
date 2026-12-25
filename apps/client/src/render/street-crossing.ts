@@ -12,6 +12,7 @@ import {
   turnBetweenLanes,
   turnBetweenLegs,
 } from './street-movements';
+import type { RunPort } from './street-runs';
 import type {
   CrossingControl,
   MovementConflict,
@@ -26,12 +27,12 @@ import type {
 } from './street-types';
 import type { TrackPath } from './track-path';
 
-/** 一条路和它在路口的那条腿；腿从路口往外指，高速和匝道没有腿。 */
-type RunLegs = ReadonlyMap<StreetRun, RoadLeg | null>;
+/** 每条路接在路口的哪里。 */
+type RunPorts = ReadonlyMap<StreetRun, RunPort>;
 
 export interface CrossingRuns {
-  readonly inbound: RunLegs;
-  readonly outbound: RunLegs;
+  readonly inbound: RunPorts;
+  readonly outbound: RunPorts;
   /** 全城的路口共用一个。 */
   readonly finder: ConflictFinder;
 }
@@ -47,6 +48,13 @@ export function pickLaneFor(run: StreetRun, next: StreetRun | null): StreetLane 
   if (!inner || !next || !run.end || run.end.control === 'open') return outer;
   const exit = run.end.exitsOf(run).find((option) => option.run === next);
   return exit?.turn === 'left' ? inner : outer;
+}
+
+/** 按车道的走向判断往哪边转。 */
+function turnBetweenRuns(from: StreetRun, to: StreetRun): Turn | null {
+  const [fromLane] = from.lanes;
+  const [toLane] = to.lanes;
+  return fromLane && toLane ? turnBetweenLanes(fromLane, toLane) : null;
 }
 
 /** 一条走法的形状，由各种路口自己给出。 */
@@ -124,6 +132,7 @@ abstract class BaseCrossing implements StreetCrossing {
     const { canWaitInside, path, light, ring } = this.shapeOf(from, to, turn);
     const findPocket = createLazy(() => (canWaitInside ? this.findPocket(movement) : null));
     const movement: StreetMovement = {
+      crossing: this,
       from,
       to,
       turn,
@@ -165,9 +174,7 @@ export class JointCrossing extends BaseCrossing {
   readonly control = 'open';
 
   protected turnTo(from: StreetRun, to: StreetRun): Turn | null {
-    const [fromLane] = from.lanes;
-    const [toLane] = to.lanes;
-    return fromLane && toLane ? turnBetweenLanes(fromLane, toLane) : null;
+    return turnBetweenRuns(from, to);
   }
 
   protected shapeOf(from: StreetLane, to: StreetLane): MovementShape {
@@ -175,7 +182,7 @@ export class JointCrossing extends BaseCrossing {
   }
 }
 
-/** 红绿灯路口；合并的大路口整个是一个。 */
+/** 红绿灯路口；合并的大路口整个是一个。匝道也可以直接接在上面，从匝道来的车没有灯，等路口里空了再走。 */
 export class SignalCrossing extends BaseCrossing {
   readonly control = 'signal';
   private readonly network: RoadNetwork;
@@ -200,16 +207,18 @@ export class SignalCrossing extends BaseCrossing {
   }
 
   protected turnTo(from: StreetRun, to: StreetRun): Turn | null {
-    const entry = this.runs.inbound.get(from);
-    const exit = this.runs.outbound.get(to);
-    return entry && exit && this.findRoute(from, to) ? turnBetweenLegs(entry, exit) : null;
+    if (!this.findRoute(from, to)) return null;
+    const entry = this.runs.inbound.get(from)?.leg;
+    const exit = this.runs.outbound.get(to)?.leg;
+    return entry && exit ? turnBetweenLegs(entry, exit) : turnBetweenRuns(from, to);
   }
 
   protected shapeOf(from: StreetLane, to: StreetLane, turn: Turn): MovementShape {
     const route = this.findRoute(from.run, to.run) ?? [];
     const path = traceCrossing(from, to, route);
-    const entry = this.runs.inbound.get(from.run);
-    const signal = entry && this.signals.get(entry);
+    const entry = this.runs.inbound.get(from.run)?.leg;
+    if (!entry) return { path, light: null, ring: null, canWaitInside: false };
+    const signal = this.signals.get(entry);
     if (!signal) throw new Error('进路没有排进红绿灯的周期');
     if (turn === 'left' && signal.left) {
       return { path, light: signal.left, ring: null, canWaitInside: false };
@@ -221,9 +230,9 @@ export class SignalCrossing extends BaseCrossing {
 
   /** 路口里依次经过的连接段；走不通时是 null。 */
   private findRoute(from: StreetRun, to: StreetRun): readonly RoadLeg[] | null {
-    const entry = this.runs.inbound.get(from);
-    const exit = this.runs.outbound.get(to);
-    return entry && exit ? findInnerRoute(this.network, entry.from, exit.from) : null;
+    const entry = this.runs.inbound.get(from)?.node;
+    const exit = this.runs.outbound.get(to)?.node;
+    return entry && exit ? findInnerRoute(this.network, entry, exit) : null;
   }
 }
 
@@ -242,14 +251,14 @@ export class RingCrossing extends BaseCrossing {
   }
 
   protected turnTo(from: StreetRun, to: StreetRun): Turn | null {
-    const entry = this.runs.inbound.get(from);
-    const exit = this.runs.outbound.get(to);
+    const entry = this.runs.inbound.get(from)?.leg;
+    const exit = this.runs.outbound.get(to)?.leg;
     return entry && exit ? turnBetweenLegs(entry, exit) : null;
   }
 
   protected shapeOf(from: StreetLane, to: StreetLane): MovementShape {
-    const entry = this.runs.inbound.get(from.run);
-    const exit = this.runs.outbound.get(to.run);
+    const entry = this.runs.inbound.get(from.run)?.leg;
+    const exit = this.runs.outbound.get(to.run)?.leg;
     if (!entry || !exit) throw new Error('环岛只接普通路');
     const { path, span } = traceRingCrossing(this.ring, [from, entry], [to, exit]);
     return { path, light: null, ring: span, canWaitInside: false };

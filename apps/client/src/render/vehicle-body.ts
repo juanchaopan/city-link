@@ -38,21 +38,26 @@ export interface VehicleBody {
   readonly width: number;
 }
 
-/** 两个长方形在 `axis` 方向上有没有空隙。 */
-function hasGapAlong(axis: number, a: VehicleBody, b: VehicleBody): boolean {
-  const distance = Math.abs(
-    (b.pose.x - a.pose.x) * Math.cos(axis) + (b.pose.y - a.pose.y) * Math.sin(axis),
-  );
-  const reachOf = ({ pose, length, width }: VehicleBody): number =>
-    (Math.abs(Math.cos(axis - pose.angle)) * length +
-      Math.abs(Math.sin(axis - pose.angle)) * width) /
-    2;
-  return distance >= reachOf(a) + reachOf(b);
-}
-
+/**
+ * 两个长方形碰没碰上：在四条边的方向上都没有空隙才算。
+ *
+ * 比对两条走法时要算几千次，所以只用数字，不建数组。
+ */
 export function bodiesOverlap(a: VehicleBody, b: VehicleBody): boolean {
+  const dx = b.pose.x - a.pose.x;
+  const dy = b.pose.y - a.pose.y;
   const reach = (a.length + b.length + a.width + b.width) / 2;
-  if (Math.hypot(b.pose.x - a.pose.x, b.pose.y - a.pose.y) >= reach) return false;
-  const axes = [a, b].flatMap(({ pose: { angle } }) => [angle, angle + Math.PI / 2]);
-  return !axes.some((axis) => hasGapAlong(axis, a, b));
+  if (dx * dx + dy * dy >= reach * reach) return false;
+  const cosA = Math.cos(a.pose.angle);
+  const sinA = Math.sin(a.pose.angle);
+  const cosB = Math.cos(b.pose.angle);
+  const sinB = Math.sin(b.pose.angle);
+  const alike = Math.abs(cosA * cosB + sinA * sinB);
+  const across = Math.abs(cosA * sinB - sinA * cosB);
+  return (
+    2 * Math.abs(dx * cosA + dy * sinA) < a.length + b.length * alike + b.width * across &&
+    2 * Math.abs(dy * cosA - dx * sinA) < a.width + b.length * across + b.width * alike &&
+    2 * Math.abs(dx * cosB + dy * sinB) < b.length + a.length * alike + a.width * across &&
+    2 * Math.abs(dy * cosB - dx * sinB) < b.width + a.length * across + a.width * alike
+  );
 }

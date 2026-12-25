@@ -14,7 +14,7 @@ import { BEND_REACH } from './road-spec';
 const CURVE_STEPS = 6;
 const STRAIGHT_STEPS = 4;
 /** 从路口出去只看这么远；停车线退得再远也不超过这个数的一半。 */
-const ROUTE_REACH = 6;
+export const ROUTE_REACH = 6;
 
 /** 沿一条腿走 `distance` 的路中心点。 */
 export function pointAlong(leg: RoadLeg, distance: number): SurfacePoint {

@@ -48,19 +48,30 @@ export interface BusService {
   readonly dailyTrips: number;
 }
 
-/** 按路段算出折线和三色分档；给了环岛时，接着环岛的路段到环道为止。 */
+/**
+ * 按路段算出折线和三色分档；给了环岛时，接着环岛的路段到环道为止。
+ *
+ * 折线读到时才算：普通路上的车不沿着它开，全城的路段大多用不上。
+ */
 export function buildTrafficLinkPaths(
   terrain: TerrainData,
   roads: readonly TransportRoad[],
   links: TrafficLoadView['links'],
   rings: RingCenters = NO_RINGS,
 ): TrafficLinkPath[] {
-  const liftOf = createRoadLiftLookup(roads);
-  return links.map(({ tiles, forward, backward, capacity }) => {
+  let liftOf: ((tile: number) => number) | null = null;
+  const tracePoints = (tiles: Uint16Array): readonly WorldPoint[] => {
+    liftOf ??= createRoadLiftLookup(roads);
     const lift = resolveLinkLift(tiles, liftOf);
+    return tilesToRoadPath(terrain, tiles, () => lift, rings);
+  };
+  return links.map(({ tiles, forward, backward, capacity }) => {
+    let points: readonly WorldPoint[] | null = null;
     return {
       tiles,
-      points: tilesToRoadPath(terrain, tiles, () => lift, rings),
+      get points() {
+        return (points ??= tracePoints(tiles));
+      },
       level: classifyTrafficLoad(forward + backward, capacity),
       forward,
       backward,

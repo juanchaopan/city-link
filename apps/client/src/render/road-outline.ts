@@ -1,5 +1,6 @@
 /** 每一格路面的轮廓。人行道、路缘和车道用同一个形状，只是半宽不同，所以转角总是一起转。 */
 
+import { traceEdgeFillet } from './edge-fillet';
 import {
   offsetPoint,
   type PlaneVector,
@@ -10,8 +11,10 @@ import {
 import { edgeMeetingDistance } from './road-approach';
 import { isStraightThrough } from './road-center-line';
 import {
+  findOnward,
   isRoundabout,
   levelAlong,
+  reverseOf,
   type RoadLeg,
   type RoadNode,
   turnStepsBetween,
@@ -43,12 +46,19 @@ interface Corner {
   readonly points: readonly SurfacePoint[];
   readonly reachOnLeg: number;
   readonly reachOnNext: number;
+  /** 圆角落在下一格的弯道里时另补的几块；这时轮廓在两条腿的接缝处就收口。 */
+  readonly patches: readonly SurfacePolygon[];
 }
+
+/** 一条腿的哪条边线：往外看右边是 1，左边是 -1。 */
+type Side = 1 | -1;
 
 /** 沿腿走 `along`、往右手边偏 `lateral` 的点，高度跟着路面。 */
 export function edgePoint(leg: RoadLeg, along: number, lateral: number): SurfacePoint {
   return { ...offsetPoint(leg.from, leg.unit, along, lateral), z: levelAlong(leg, along) };
 }
+
+const seamOf = (leg: RoadLeg): number => leg.length / 2 + SEAM_OVERLAP;
 
 /** 两条腿正对着：同宽时边线直着过去，不同宽时斜着收放。 */
 function traceStraightEdge(leg: RoadLeg, next: RoadLeg, a: number, b: number): Corner {
@@ -56,19 +66,23 @@ function traceStraightEdge(leg: RoadLeg, next: RoadLeg, a: number, b: number): C
     a === b
       ? [edgePoint(leg, 0, a)]
       : [edgePoint(leg, TAPER_REACH, a), edgePoint(next, TAPER_REACH, -b)];
-  return { points, reachOnLeg: 0, reachOnNext: 0 };
+  return { points, reachOnLeg: 0, reachOnNext: 0, patches: [] };
 }
 
-function endsAtBend({ to }: RoadLeg): boolean {
-  const [a, b] = to.legs;
-  return to.legs.length === 2 && a !== undefined && b !== undefined && !isStraightThrough(a, b);
+/** 下一格是弯道时，弯过去的那条腿。 */
+function findBend(leg: RoadLeg): RoadLeg | null {
+  const onward = findOnward(leg);
+  return onward && !isStraightThrough(reverseOf(leg), onward) ? onward : null;
 }
 
-/** 圆角在一条腿上伸到多远；下一格就转弯时圆角收小，不直着伸出弯道。 */
+/** 一条腿直着走到多远。 */
+const straightReachOf = (leg: RoadLeg): number =>
+  findBend(leg) ? leg.length - BEND_REACH : Number.POSITIVE_INFINITY;
+
+/** 圆角在一条腿上伸到多远。 */
 function findFilletReach(leg: RoadLeg, meeting: number): number {
   if (leg.from.legs.length === 2) return Math.max(BEND_REACH, meeting + BEND_INNER_FILLET);
-  const reach = meeting + CORNER_FILLET;
-  return endsAtBend(leg) ? Math.max(meeting, Math.min(reach, leg.length - BEND_REACH)) : reach;
+  return meeting + CORNER_FILLET;
 }
 
 /** 两条腿夹在里面的圆角，或者弯道外侧的大圆角。 */
@@ -83,7 +97,60 @@ function traceFillet(leg: RoadLeg, next: RoadLeg, a: number, b: number): Corner 
     edgePoint(next, reachOnNext, -b),
     CURVE_STEPS,
   );
-  return { points, reachOnLeg, reachOnNext };
+  return { points, reachOnLeg, reachOnNext, patches: [] };
+}
+
+/** 一条边线从路口往外，跟着下一格的弯道拐过去。 */
+function traceEdgeAhead(leg: RoadLeg, side: Side, width: LayerWidth): SurfacePoint[] {
+  const lateral = side * width.halfWidthOf(leg.kind);
+  const start = edgePoint(leg, 0, lateral);
+  const onward = findBend(leg);
+  if (!onward) return [start, edgePoint(leg, 2 * leg.length, lateral)];
+  const back = reverseOf(leg);
+  const bend =
+    side === 1
+      ? [...traceCorner(onward, back, width).points].reverse()
+      : traceCorner(back, onward, width).points;
+  return [start, ...bend, edgePoint(onward, onward.length, side * width.halfWidthOf(onward.kind))];
+}
+
+/** 两条腿在接缝处的横切线相交的地方；夹角 45° 时总在其中一条路的路面上。 */
+function findSeamCorner(leg: RoadLeg, next: RoadLeg): SurfacePoint {
+  const angle = turnStepsBetween(leg, next) * STEP_ANGLE;
+  const seam = seamOf(leg);
+  return edgePoint(leg, seam, (seamOf(next) - seam * Math.cos(angle)) / Math.sin(angle));
+}
+
+/** 一条腿朝着转角的半边，从路口画到弯道之前。 */
+function buildInnerHalf(leg: RoadLeg, side: Side, { halfWidthOf }: LayerWidth): SurfacePolygon {
+  const lateral = side * halfWidthOf(leg.kind);
+  const end = Math.min(leg.length, straightReachOf(leg));
+  return [
+    leg.from,
+    edgePoint(leg, end, 0),
+    edgePoint(leg, end, lateral),
+    edgePoint(leg, 0, lateral),
+  ];
+}
+
+/**
+ * 圆角伸到了下一格的弯道里：沿两条弯过去的边线找交点，在那里补一块圆角。
+ *
+ * 两条边线一直不相交时，两条路已经并在一起，中间没有要补的角。
+ */
+function traceBentFillet(leg: RoadLeg, next: RoadLeg, width: LayerWidth): Corner {
+  const curve = traceEdgeFillet(
+    traceEdgeAhead(leg, 1, width),
+    traceEdgeAhead(next, -1, width),
+    CORNER_FILLET,
+  );
+  const halves = [buildInnerHalf(leg, 1, width), buildInnerHalf(next, -1, width)];
+  return {
+    points: [findSeamCorner(leg, next)],
+    reachOnLeg: 0,
+    reachOnNext: 0,
+    patches: curve ? [...halves, [leg.from, ...curve]] : halves,
+  };
 }
 
 /** 路口外侧空着的大角，绕着中心转过去。 */
@@ -97,38 +164,51 @@ function traceOuterArc(leg: RoadLeg, next: RoadLeg, a: number, b: number): Corne
     const toward: PlaneVector = { x: Math.cos(angle), y: Math.sin(angle) };
     return offsetPoint(leg.from, toward, a + (b - a) * t);
   });
-  return { points, reachOnLeg: 0, reachOnNext: 0 };
+  return { points, reachOnLeg: 0, reachOnNext: 0, patches: [] };
 }
 
-function traceCorner(leg: RoadLeg, next: RoadLeg, { halfWidthOf }: LayerWidth): Corner {
-  const [a, b] = [halfWidthOf(leg.kind), halfWidthOf(next.kind)];
+function traceCorner(leg: RoadLeg, next: RoadLeg, width: LayerWidth): Corner {
+  const [a, b] = [width.halfWidthOf(leg.kind), width.halfWidthOf(next.kind)];
   const steps = turnStepsBetween(leg, next);
   if (steps === HALF_TURN_STEPS) return traceStraightEdge(leg, next, a, b);
-  const isWideBend = leg.from.legs.length === 2 && steps < SHARP_OUTER_STEPS;
-  return steps < HALF_TURN_STEPS || isWideBend
-    ? traceFillet(leg, next, a, b)
-    : traceOuterArc(leg, next, a, b);
+  const isBend = leg.from.legs.length === 2;
+  if (steps > HALF_TURN_STEPS && (!isBend || steps >= SHARP_OUTER_STEPS)) {
+    return traceOuterArc(leg, next, a, b);
+  }
+  const corner = traceFillet(leg, next, a, b);
+  const isClear =
+    corner.reachOnLeg <= straightReachOf(leg) && corner.reachOnNext <= straightReachOf(next);
+  return isBend || isClear ? corner : traceBentFillet(leg, next, width);
 }
 
-function buildConnectedOutline(legs: readonly RoadLeg[], width: LayerWidth): SurfacePolygon {
-  const corners = legs.map((leg, i) => traceCorner(leg, legs[(i + 1) % legs.length] ?? leg, width));
-  return legs.flatMap((leg, i) => {
-    const previous = corners[(i + legs.length - 1) % legs.length];
-    const next = corners[i];
-    const half = width.halfWidthOf(leg.kind);
-    const seam = leg.length / 2 + SEAM_OVERLAP;
-    return [
-      edgePoint(leg, Math.max(seam, previous?.reachOnNext ?? 0), -half),
-      edgePoint(leg, Math.max(seam, next?.reachOnLeg ?? 0), half),
-      ...(next?.points ?? []),
-    ];
+/** 一条腿的一侧在接缝处的顶点；转角自己收口时不要。 */
+function traceSeamPoints(
+  leg: RoadLeg,
+  lateral: number,
+  reach: number,
+  { patches }: Corner,
+): SurfacePoint[] {
+  return patches.length > 0 ? [] : [edgePoint(leg, Math.max(seamOf(leg), reach), lateral)];
+}
+
+/** 一圈腿围成的轮廓，后面跟着伸进下一格弯道的转角。 */
+function buildConnectedOutlines(legs: readonly RoadLeg[], width: LayerWidth): SurfacePolygon[] {
+  const corners = legs.map((leg, i) => {
+    const next = legs[(i + 1) % legs.length] ?? leg;
+    return { leg, next, corner: traceCorner(leg, next, width) };
   });
+  const outline = corners.flatMap(({ leg, next, corner }) => [
+    ...traceSeamPoints(leg, width.halfWidthOf(leg.kind), corner.reachOnLeg, corner),
+    ...corner.points,
+    ...traceSeamPoints(next, -width.halfWidthOf(next.kind), corner.reachOnNext, corner),
+  ]);
+  return [outline, ...corners.flatMap(({ corner }) => corner.patches)];
 }
 
 /** 断头：路面多伸出半个路宽，平着收口，人行道因此包住路头。 */
 function buildDeadEndOutline(leg: RoadLeg, { halfWidthOf }: LayerWidth): SurfacePolygon {
   const half = halfWidthOf(leg.kind);
-  const seam = leg.length / 2 + SEAM_OVERLAP;
+  const seam = seamOf(leg);
   return [
     edgePoint(leg, seam, -half),
     edgePoint(leg, seam, half),
@@ -156,5 +236,5 @@ export function buildNodeOutlines(node: RoadNode, width: LayerWidth): SurfacePol
   const [first, second] = node.legs;
   if (!first) return [buildLoneTileOutline(node, width)];
   if (!second) return [buildDeadEndOutline(first, width)];
-  return [buildConnectedOutline(node.legs, width)];
+  return buildConnectedOutlines(node.legs, width);
 }

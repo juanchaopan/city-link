@@ -52,8 +52,6 @@ export interface RoadLayerStats {
   readonly flashCount: number;
 }
 
-const NO_CHUNKS: ReadonlySet<number> = new Set();
-
 /**
  * 256×256 道路、铁轨、道口、坡/桥/跨线桥、路口、匝道/立交、工地与建造虚影渲染层。
  *
@@ -116,28 +114,28 @@ export class RoadLayer {
   /**
    * 更新只读模拟快照，标脏涉及分块与动态叠层；显式空数组 `[]` 仅刷新动态叠层。
    *
-   * 普通路画出来的样子变了的分块不用传进来，由这里对比找出并返回，立在路边的灯杆跟着重画。
+   * 普通路画出来的样子变了的分块不用传进来，由这里对比找出。
    */
   setSnapshot(
     snapshot: ReadonlyRoadRenderSnapshot | null,
     dirtyChunks?: readonly { cx: number; cy: number }[],
-  ): ReadonlySet<number> {
-    if (this.destroyed) return NO_CHUNKS;
+  ): void {
+    if (this.destroyed) return;
     if (dirtyChunks?.length === 0) {
       this.refreshOverlay(snapshot);
-      return NO_CHUNKS;
+      return;
     }
     if (!dirtyChunks) this.markAllDirty();
     this.snapshot = snapshot;
     this.index = indexRoadChunks(snapshot);
-    const changedChunks = this.tracker.sync(snapshot, this.index.endpointLinks);
-    for (const idx of changedChunks) this.dirtyChunks.add(idx);
+    for (const idx of this.tracker.sync(snapshot, this.index.endpointLinks)) {
+      this.dirtyChunks.add(idx);
+    }
     if (dirtyChunks) for (const { cx, cy } of dirtyChunks) this.markChunkDirty(cx, cy);
     else this.markAllDirty();
 
     this.overlayDirty = true;
     this.redrawOverlayIfNeeded();
-    return changedChunks;
   }
 
   private markAllDirty(): void {
