@@ -244,15 +244,22 @@ function handleCompleted(target: TickChangeTarget, objectId: number, ctx: TickEv
   flashCompletedTiles(target, objectId, collectObjectTiles(state, objectId), ctx);
 }
 
-/** 换好的路口只存在本地存档里，没有对象要上报。 */
+/**
+ * 换好的路口只存在本地存档里，没有对象要上报。换成环岛时占地里的树清掉、多出绿岛，
+ * 所以整块占地重画，环境也要重算。
+ */
 function handleConstructionCompleted(
   target: TickChangeTarget,
   { constructionId, objectId }: TickEvent<'construction_completed'>,
   ctx: TickEventContext,
 ): void {
   const convertedTiles = ctx.preTick.conversionTiles.get(constructionId);
-  if (convertedTiles) flashCompletedTiles(target, objectId, convertedTiles, ctx);
-  else handleCompleted(target, objectId, ctx);
+  if (convertedTiles) {
+    ctx.derivedFieldsStale = true;
+    flashCompletedTiles(target, objectId, convertedTiles, ctx);
+  } else {
+    handleCompleted(target, objectId, ctx);
+  }
 }
 
 function handleBuildingRemoved(
@@ -357,6 +364,8 @@ function handleTickEvent(
     case 'transit_lines_changed':
       handleTransitLinesChanged(target, ev, ctx);
       break;
+    // 还没完工的路口一直是红绿灯，取消时地面不变；退的钱由 `listConversionCancelInputs` 上报
+    case 'conversion_cancelled':
     case 'road_graph_rebuilt':
       break;
   }
@@ -397,7 +406,7 @@ export function applyTickEvents(
   }
 }
 
-/** 设施或道路变化后，立即重算服务覆盖、水电和环境。 */
+/** 设施、道路或路口变化后，立即重算服务覆盖、水电和环境。 */
 export function refreshFacilityDerivedFields(
   state: CitySimState,
   terrain: SimTerrainView,

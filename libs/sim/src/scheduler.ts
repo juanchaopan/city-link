@@ -25,6 +25,7 @@ import {
   dropVanishedIntersectionWorks,
   hasPendingIntersectionWork,
 } from './intersection-work-state';
+import type { CancelledConversion } from './intersection-work-state';
 import { tidyLines } from './line-tidy';
 import type { LineTidyChange } from './line-tidy';
 import {
@@ -34,6 +35,7 @@ import {
 } from './road-geometry';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import { refreshWaitingRoundabouts } from './roundabout-footprint';
+import { clearConvertedForest } from './roundabout-forest';
 import {
   applyVacatingProgress,
   clearVacatingBaseline,
@@ -60,6 +62,7 @@ import {
 } from './sim-state';
 import type { CitySimState, PendingZoneDemolition } from './sim-state';
 import { isSameRoadLayer } from './sync-road-verify';
+import type { SimTerrainView } from './terrain-view';
 import { movePaymentsOffLayer, takeSharedPayments } from './track-work-state';
 import { completeTransitLine } from './transit-lifecycle';
 import type { TransitLineChange } from './transit-lifecycle';
@@ -149,6 +152,11 @@ export interface LinesTidiedEvent extends LineTidyChange {
   readonly type: 'lines_tidied';
 }
 
+/** 路拆到不足 3 条、路口消失，没完工的换路口工程跟着取消；退的钱已经加进资金。 */
+export interface ConversionCancelledEvent extends CancelledConversion {
+  readonly type: 'conversion_cancelled';
+}
+
 /** 调度器产出的结构化事件联合类型。 */
 export type SimSchedulerEvent =
   | ConstructionCompletedEvent
@@ -158,7 +166,8 @@ export type SimSchedulerEvent =
   | ZoneDemolitionFinalizedEvent
   | RoadGraphRebuiltEvent
   | TransitLinesChangedEvent
-  | LinesTidiedEvent;
+  | LinesTidiedEvent
+  | ConversionCancelledEvent;
 
 /** 会让楼从地图上消失的事件；等搬空的环岛只在出现这些事件的那一帧检查。 */
 const BUILDING_REMOVAL_EVENTS: ReadonlySet<SimSchedulerEvent['type']> = new Set([
@@ -190,6 +199,8 @@ export type SimSlicedTask = (ctx: SimTaskContext, hasTime: () => boolean) => boo
 export interface SimSchedulerOptions {
   /** 单调毫秒时钟回调（不直接读取 Date）。 */
   readonly nowMs: () => number;
+  /** 城市的地形，换成环岛时按它清掉占地里的森林；没有地形的城市当作没有森林。 */
+  readonly terrain?: SimTerrainView;
   /** 单帧模拟预算（毫秒，默认 4 ms）。 */
   readonly frameBudgetMs?: number;
   /** 数值配置（默认 BALANCE_CONFIG_V1）。 */
@@ -225,10 +236,11 @@ interface QueuedStep {
   readonly step: RegisteredStep | RegisteredTask;
 }
 
-/** 处理到期工程时共用的时刻、配置和累计结果。 */
+/** 处理到期工程时共用的时刻、配置、地形和累计结果。 */
 interface ConstructionPassContext {
   readonly simNowMs: number;
   readonly config: BalanceConfig;
+  readonly terrain: SimTerrainView | undefined;
   readonly events: SimSchedulerEvent[];
   readonly completedConstructionIds: Set<number>;
 }
@@ -336,6 +348,17 @@ function activateCompletedFacilityOrBuilding(
   return false;
 }
 
+/** 换路口的工程完工：路口换成新类型，换成环岛的清掉占地里的森林。 */
+function activateCompletedConversion(
+  state: CitySimState,
+  { id }: SyncConstruction,
+  { terrain }: ConstructionPassContext,
+): boolean {
+  if (!completeIntersectionWork(state, id)) return false;
+  if (terrain) clearConvertedForest(state, terrain, id);
+  return true;
+}
+
 function activateCompletedTarget(
   state: CitySimState,
   c: SyncConstruction,
@@ -351,7 +374,7 @@ function activateCompletedTarget(
     activateCompletedTransitLine(state, c, ctx) ||
     activateCompletedRoadTarget(state, c) ||
     activateCompletedFacilityOrBuilding(state, c, ctx.simNowMs) ||
-    completeIntersectionWork(state, c.id)
+    activateCompletedConversion(state, c, ctx)
   );
 }
 
@@ -637,6 +660,7 @@ function processDueZoneDemolitions(
 /** 分片帧预算模拟调度器。 */
 export class SimScheduler {
   private readonly nowMs: () => number;
+  private readonly terrain: SimTerrainView | undefined;
   private readonly frameBudgetMs: number;
   private readonly config: BalanceConfig;
   private readonly realtimeHandlers: RegisteredStep[] = [];
@@ -650,6 +674,7 @@ export class SimScheduler {
 
   constructor(options: SimSchedulerOptions) {
     this.nowMs = options.nowMs;
+    this.terrain = options.terrain;
     this.frameBudgetMs = options.frameBudgetMs ?? DEFAULT_FRAME_BUDGET_MS;
     this.config = options.config ?? BALANCE_CONFIG_V1;
     const hoursPerDay = this.config.time.calendar.gameHoursPerDay;
@@ -730,27 +755,8 @@ export class SimScheduler {
     return this.nowMs() - frameStartMs < limitMs;
   }
 
-  /**
-   * 整理放在工程完工之前：一条路这一帧完工，下一帧才和邻居合成一条，
-   * 所以完工事件里的编号在这一帧里都还查得到。
-   */
-  private runRealtimePhase(ctx: SimTaskContext, frameStartMs: number): void {
-    const { state, simNowMs, config, events } = ctx;
-    const tidied = tidyLines(state, simNowMs);
-    if (tidied) events.push({ type: 'lines_tidied', ...tidied });
-    processDueConstructions(state, {
-      simNowMs,
-      config,
-      events,
-      completedConstructionIds: this.completedConstructionIds,
-    });
-    processDueZoneDemolitions(state, simNowMs, events);
-    processDueBuildingGrowthAndRebuild(state, simNowMs, config, events);
-    applyVacatingProgress(state, simNowMs, config);
-    processDueVacatingObjects(state, simNowMs, config, events);
-    for (const handler of this.realtimeHandlers) {
-      handler.run(ctx);
-    }
+  /** 按拆楼和改路后的样子更新路网，再了结已经消失的路口。 */
+  private refreshRoadNetwork({ state, simNowMs, config, events }: SimTaskContext): void {
     if (events.some((event) => BUILDING_REMOVAL_EVENTS.has(event.type))) {
       refreshWaitingRoundabouts(state);
     }
@@ -763,7 +769,34 @@ export class SimScheduler {
         componentCount: graph.componentCount,
       });
     }
-    dropVanishedIntersectionWorks(state);
+    for (const cancelled of dropVanishedIntersectionWorks(state, simNowMs)) {
+      events.push({ type: 'conversion_cancelled', ...cancelled });
+    }
+  }
+
+  /**
+   * 整理放在工程完工之前：一条路这一帧完工，下一帧才和邻居合成一条，
+   * 所以完工事件里的编号在这一帧里都还查得到。
+   */
+  private runRealtimePhase(ctx: SimTaskContext, frameStartMs: number): void {
+    const { state, simNowMs, config, events } = ctx;
+    const tidied = tidyLines(state, simNowMs);
+    if (tidied) events.push({ type: 'lines_tidied', ...tidied });
+    processDueConstructions(state, {
+      simNowMs,
+      config,
+      terrain: this.terrain,
+      events,
+      completedConstructionIds: this.completedConstructionIds,
+    });
+    processDueZoneDemolitions(state, simNowMs, events);
+    processDueBuildingGrowthAndRebuild(state, simNowMs, config, events);
+    applyVacatingProgress(state, simNowMs, config);
+    processDueVacatingObjects(state, simNowMs, config, events);
+    for (const handler of this.realtimeHandlers) {
+      handler.run(ctx);
+    }
+    this.refreshRoadNetwork(ctx);
     const lineIds = refreshTransitLines(state, config, () => this.hasFrameTime(frameStartMs));
     if (lineIds.length > 0) {
       events.push({

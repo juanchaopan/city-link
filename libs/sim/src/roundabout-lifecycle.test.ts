@@ -16,7 +16,7 @@ import {
 } from './roundabout-test-kit';
 import { findRoundaboutCovering } from './roundabout-footprint';
 import { upsertBuilding } from './sim-state';
-import { TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
+import { tileIndexOf } from './terrain-view';
 import { advance, createTransitTestCity, layRoad } from './transit-test-kit';
 import type { Point, TransitTestCity } from './transit-test-kit';
 
@@ -149,22 +149,5 @@ describe('占地上有楼的环岛', () => {
     });
     expect(kindAt(city, CENTER)).toBe('signal');
     expect(findRoundaboutCovering(city.state, CENTER_TILE)).toBeUndefined();
-  });
-});
-
-describe('占地上的森林', () => {
-  it('不收钱，也不记成清过的森林', () => {
-    const city = createCrossCity();
-    const bare = planRoad(city, FIFTH_LEG);
-    city.terrain.surface[tileIndexOf(42, 42)] = TERRAIN_SURFACE.FOREST;
-    const plan = planRoad(city, FIFTH_LEG);
-    expect(plan).toMatchObject({
-      totalCost: bare.totalCost,
-      forestCost: 0,
-      clearedForestTiles: [],
-    });
-    expect(plan.intersections[0]?.kind).toBe('roundabout');
-    startRoad(city, plan);
-    expect(city.state.clearedForestTiles).toBe(0);
   });
 });

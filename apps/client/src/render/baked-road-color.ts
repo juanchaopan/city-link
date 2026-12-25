@@ -47,8 +47,6 @@ export function buildBakedRoadColorLookup(
 export interface RoundaboutCover {
   /** 每个环岛中心格和它占的 25 格。 */
   readonly footprints: ReadonlyMap<number, readonly number[]>;
-  /** 被环岛占着、不画树的格子。 */
-  readonly clearedTiles: ReadonlySet<number>;
   /** 预画图上整格涂满的颜色：中间一格是绿岛，外面一圈是环道。 */
   readonly bakedColors: ReadonlyMap<number, number>;
 }
@@ -73,7 +71,7 @@ export function buildRoundaboutCover(
     }
     bakedColors.set(center, ROAD_COLOR.island);
   }
-  return { footprints, clearedTiles: new Set([...footprints.values()].flat()), bakedColors };
+  return { footprints, bakedColors };
 }
 
 /** 新出现和消失的环岛占的格子，这些格子的地面要重画。 */

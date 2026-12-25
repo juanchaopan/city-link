@@ -38,7 +38,8 @@ import {
 import type { ClearForestPreview, PlannedRoadTile, RoadPlanPreview } from './road-planner';
 import { extractUncoveredTileRuns, partitionPlannedRoadSubRuns } from './road-sub-runs';
 import type { OverlappedTilesByElevation, PlannedSubRun } from './road-sub-runs';
-import { isRoundaboutCenter } from './roundabout-footprint';
+import { commitPlannedRoundaboutForest } from './roundabout-forest';
+import { listPlannedRoundabouts } from './roundabout-forest-plan';
 import {
   addRoadSegment,
   allocateObjectId,
@@ -75,14 +76,10 @@ export type {
   UndoResult,
   UndoSuccess,
 } from './action-types';
+export { prorateCancelRefund } from './cancel-refund';
 export { commitDemolish } from './demolish-actions';
 export { toggleIntersectionKind } from './intersection-actions';
-export {
-  cancelConstruction,
-  computeRefundableCost,
-  prorateCancelRefund,
-  undoLastAction,
-} from './undo-cancel';
+export { cancelConstruction, computeRefundableCost, undoLastAction } from './undo-cancel';
 
 function validateRoadPlanCommit(
   state: CitySimState,
@@ -611,10 +608,9 @@ function listWorksThroughTile(
  */
 function applyPlannedRoundabouts(ctx: RoadCommitContext): void {
   const { state, preview } = ctx;
-  for (const { kind, tileIndex } of preview.intersections) {
-    if (kind !== 'roundabout' || isRoundaboutCenter(state, tileIndex)) continue;
+  for (const tileIndex of listPlannedRoundabouts(state, preview.intersections)) {
     for (const constructionId of listWorksThroughTile(ctx, tileIndex)) {
-      recordIntersectionWork(state, { constructionId, tileIndex, toKind: kind });
+      recordIntersectionWork(state, { constructionId, tileIndex, toKind: 'roundabout' });
       completeIntersectionWork(state, constructionId);
     }
   }
@@ -647,7 +643,8 @@ export function commitRoadPlan(
   };
   commitRoadSegmentForPlan(ctx);
   for (const item of collectPlannedFacilitySpecs(preview)) commitSinglePlannedFacility(ctx, item);
-  const clearance = applyClearance(ctx, terrain, preview);
+  const { clearedForestTiles, buildingSnapshots } = applyClearance(ctx, terrain, preview);
+  const roundaboutTiles = commitPlannedRoundaboutForest(ctx, terrain, preview.intersections);
   applyPlannedRoundabouts(ctx);
   markRoadDerivedDirty(state);
 
@@ -666,7 +663,8 @@ export function commitRoadPlan(
       ),
       roadSnapshots: ctx.roadSnapshots,
       facilitySnapshots: ctx.facilitySnapshots,
-      ...clearance,
+      buildingSnapshots,
+      clearedForestTiles: [...clearedForestTiles, ...roundaboutTiles],
     },
     syncDelta: ctx.syncDelta,
   };

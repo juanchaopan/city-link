@@ -378,6 +378,7 @@ export type {
   PlannedIntersectionItem,
 } from './road-intersections';
 export type { RoundaboutSite, RoundaboutSiteReason } from './roundabout-site';
+export { listLinkedClearings } from './roundabout-forest';
 export {
   findRoundaboutCovering,
   hasRoundaboutOnTiles,
@@ -673,6 +674,7 @@ export { DEFAULT_FRAME_BUDGET_MS, SimScheduler } from './scheduler';
 export type {
   BuildingCompletedEvent,
   ConstructionCompletedEvent,
+  ConversionCancelledEvent,
   DemolitionFinalizedEvent,
   RoadGraphRebuiltEvent,
   SimSchedulerEvent,

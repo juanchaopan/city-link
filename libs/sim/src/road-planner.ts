@@ -59,6 +59,7 @@ import type {
   TemplateErrorCode,
 } from './road-templates';
 import { hasRoundaboutOnTiles } from './roundabout-footprint';
+import { listPayableRoundaboutForest } from './roundabout-forest-plan';
 import {
   getRoadSegment,
   getRoadSegmentTiles,
@@ -133,6 +134,7 @@ export interface RoadPlanPreview {
   readonly intersectionMergeMap: Readonly<Record<number, number>>;
   readonly ramps: readonly PlannedRampItem[];
   readonly interchanges: readonly PlannedInterchangeItem[];
+  /** 路面、匝道和立交压到的森林；新环岛占地里的只算进 `forestCost` 和工期。 */
   readonly clearedForestTiles: readonly number[];
   /** 路面、匝道、立交和新环岛占地上要搬走的楼，升序。 */
   readonly expropriatedBuildingIds: readonly number[];
@@ -736,29 +738,42 @@ function collectPlanErrors(
   return Array.from(errors);
 }
 
-/** 路面、匝道、立交上要清的森林和要征收的楼，再加上新环岛占地上的楼。 */
-function collectPlanClearance(
-  ctx: AssemblePreviewContext,
-): ReturnType<typeof collectClearanceTargets> {
+/** 要清的森林和要搬走的楼；新环岛占地里的森林单独列，已经算在路上的不重复。 */
+interface PlanClearance {
+  readonly clearedForestTiles: readonly number[];
+  readonly roundaboutForestTiles: readonly number[];
+  readonly expropriatedBuildingIds: readonly number[];
+}
+
+function collectPlanClearance(ctx: AssemblePreviewContext): PlanClearance {
+  const { state, terrain, interAnalysis } = ctx;
   const { clearedForestTiles, expropriatedBuildingIds } = collectClearanceTargets(
-    ctx.state,
-    ctx.terrain,
+    state,
+    terrain,
     ctx.pathTiles,
     [...ctx.ramps, ...ctx.interchanges],
   );
+  const { intersections } = interAnalysis;
   const buildingIds = new Set([
     ...expropriatedBuildingIds,
-    ...ctx.interAnalysis.intersections.flatMap((item) => item.expropriatedBuildingIds),
+    ...intersections.flatMap((item) => item.expropriatedBuildingIds),
   ]);
   return {
     clearedForestTiles,
+    roundaboutForestTiles: listPayableRoundaboutForest(
+      state,
+      terrain,
+      intersections,
+      clearedForestTiles,
+    ),
     expropriatedBuildingIds: [...buildingIds].sort((a, b) => a - b),
   };
 }
 
 function assembleRoadPlanPreview(ctx: AssemblePreviewContext): RoadPlanPreview {
-  const extras = collectPlanClearance(ctx);
-  const errorCodes = collectPlanErrors(ctx, extras.clearedForestTiles.length);
+  const { clearedForestTiles, roundaboutForestTiles, expropriatedBuildingIds } =
+    collectPlanClearance(ctx);
+  const errorCodes = collectPlanErrors(ctx, clearedForestTiles.length);
   const facTotals = sumFacilityPreviewTotals(ctx.ramps, ctx.interchanges);
   const fin = computePreviewFinanceAndTiming({
     money: ctx.state.money,
@@ -766,8 +781,8 @@ function assembleRoadPlanPreview(ctx: AssemblePreviewContext): RoadPlanPreview {
     elevated: ctx.elevated,
     tileCount: new Set(ctx.pathTiles).size,
     evalRes: ctx.evalRes,
-    forestTileCount: extras.clearedForestTiles.length,
-    hasExpropriation: extras.expropriatedBuildingIds.length > 0,
+    forestTileCount: clearedForestTiles.length + roundaboutForestTiles.length,
+    hasExpropriation: expropriatedBuildingIds.length > 0,
     facTotals,
     config: ctx.config,
   });
@@ -786,10 +801,10 @@ function assembleRoadPlanPreview(ctx: AssemblePreviewContext): RoadPlanPreview {
     intersectionMergeMap: ctx.interAnalysis.mergeMap,
     ramps: ctx.ramps,
     interchanges: ctx.interchanges,
-    clearedForestTiles: extras.clearedForestTiles,
-    expropriatedBuildingIds: extras.expropriatedBuildingIds,
-    expropriatedBuildingCount: extras.expropriatedBuildingIds.length,
-    expropriatedPopulation: sumPopulationByIds(ctx.state, extras.expropriatedBuildingIds),
+    clearedForestTiles,
+    expropriatedBuildingIds,
+    expropriatedBuildingCount: expropriatedBuildingIds.length,
+    expropriatedPopulation: sumPopulationByIds(ctx.state, expropriatedBuildingIds),
     isUpgradeOnly: !ctx.evalRes.hasNew && ctx.evalRes.hasUpgrade && !ctx.evalRes.hasDowngrade,
     isDowngradeOnly: !ctx.evalRes.hasNew && !ctx.evalRes.hasUpgrade && ctx.evalRes.hasDowngrade,
     roadCost: ctx.evalRes.roadCost,

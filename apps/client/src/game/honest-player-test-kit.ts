@@ -3,6 +3,7 @@
 import {
   type CitySyncResult,
   PROTOCOL_VERSION,
+  type SyncBuilding,
   type SyncConstruction,
   type SyncFacilityObject,
 } from '@city-link/protocol';
@@ -23,6 +24,7 @@ import type { ActiveBuildTool } from './build-catalog';
 import { type BuildController, createBuildController } from './build-controller';
 import type { BuildConfirmResult } from './build-types';
 import { type CitySimSession, createCitySimSession } from './city-sim-bridge';
+import { listConversionCancelInputs } from './step-sync-input';
 import { createSyncController, type SyncController } from './sync-controller';
 
 /** 格坐标。 */
@@ -71,6 +73,29 @@ export function rectTiles([x0, y0]: Point, [x1, y1]: Point): number[] {
     for (let x = x0; x <= x1; x++) tiles.push(tileIndexOf(x, y, SIM_MAP_SIZE));
   }
   return tiles;
+}
+
+/** 一栋住了 24 人的 2×2 低密度住宅。 */
+export function makeHouse(id: number, [anchorX, anchorY]: Point): SyncBuilding {
+  return {
+    id,
+    type: 'residential',
+    anchorX,
+    anchorY,
+    width: 2,
+    depth: 2,
+    doorRoadId: 0,
+    category: 'res_low',
+    variant: 1,
+    styleSeed: 1,
+    growthCount: 1,
+    density: 'low',
+    stars: 1,
+    residentsByEdu: [24, 0, 0, 0],
+    jobsByStars: [0, 0, 0, 0],
+    status: 'active',
+    statusSince: 0,
+  };
 }
 
 /** 服务端手里的城市，和它因为钱截断过的原因。 */
@@ -195,12 +220,13 @@ export function createHonestCity(terrain: SimTerrainView = createForestTerrain()
   return city;
 }
 
-/** 过一段时间：推进一帧，把完工和拆除的结果交给同步队列。 */
+/** 过一段时间：推进一帧，把取消的换路口工程、完工和拆除的结果依次交给同步队列。 */
 export function pass(city: HonestCity, seconds: number): void {
   city.now += seconds * 1_000;
   // 一帧里完工和拆除，下一帧才整理首尾相接的线
   for (let frame = 0; frame < 2; frame++) {
-    const { syncChanges } = city.session.stepFrame(city.now);
+    const { events, syncChanges } = city.session.stepFrame(city.now);
+    for (const input of listConversionCancelInputs(events)) city.sync.enqueueLocalChanges(input);
     if (syncChanges) city.sync.enqueueLocalChanges({ changes: syncChanges });
   }
 }

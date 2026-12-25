@@ -58,6 +58,22 @@ export function listTilesOfIntersectionWork(
     .map(({ tileIndex }) => tileIndex);
 }
 
+/** 撤销或取消这个工程以后会变回红绿灯的环岛；后面还有别的工程定过类型的路口不算。 */
+export function listAbandonedRoundabouts(
+  works: IntersectionWorks,
+  constructionId: number,
+): number[] {
+  return [...works.values()]
+    .flatMap((chain) => chain.slice(-1))
+    .filter(
+      (last) =>
+        last.constructionId === constructionId &&
+        last.toKind === 'roundabout' &&
+        last.fromKind === 'signal',
+    )
+    .map(({ tileIndex }) => tileIndex);
+}
+
 function replaceChain(
   works: IntersectionWorks,
   tileIndex: number,

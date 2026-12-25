@@ -101,17 +101,24 @@ function planCommit(rt: BuildRuntime, nowMs: number): PendingCommit | null {
   return planTransitCommit(rt, state, nowMs);
 }
 
-/** 完成一次由 `UndoRecord` 撤销的操作：记下撤销、清草稿、重画并上报。 */
+/**
+ * 完成一次由 `UndoRecord` 撤销的操作：记下撤销、清草稿、重画并上报。
+ *
+ * 路口可能当场换好，绿岛的树算进环境分，所以换路口后马上重算环境。
+ */
 export function finishCommittedAction(
   rt: BuildRuntime,
   result: CommitActionSuccess,
   dirtyTiles: readonly number[],
   nowMs: number,
 ): void {
-  rt.activeUndo = { kind: 'action', record: result.undoRecord };
+  const { undoRecord, syncDelta } = result;
+  rt.activeUndo = { kind: 'action', record: undoRecord };
   clearDraftState(rt);
-  finalizeMutation(rt, dirtyTiles, nowMs);
-  dispatchSyncDelta(rt, result.syncDelta);
+  finalizeMutation(rt, dirtyTiles, nowMs, {
+    refreshDerived: undoRecord.actionKind === 'intersection',
+  });
+  dispatchSyncDelta(rt, syncDelta);
 }
 
 function confirmZoneBrush(rt: BuildRuntime, nowMs: number): BuildConfirmResult | null {

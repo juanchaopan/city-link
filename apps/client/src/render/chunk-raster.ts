@@ -105,7 +105,7 @@ function isBitCleared(bits: Uint8Array | undefined, tileIndex: number): boolean 
   return ((bits[tileIndex >> 3] ?? 0) & (1 << (tileIndex & 7))) !== 0;
 }
 
-/** 清掉的森林和被环岛占着的森林都按空地画；占着的只是不画，环岛拆掉以后树还在。 */
+/** 清掉的森林按空地画。 */
 function resolveEffectiveSurfaceByte(
   rawSurface: number,
   tileIndex: number,
@@ -114,10 +114,7 @@ function resolveEffectiveSurfaceByte(
   if (!isSurfaceForest(rawSurface) || decodeSurfaceWater(rawSurface) !== WATER_NONE) {
     return rawSurface;
   }
-  const isHidden =
-    isBitCleared(overlay?.clearedForestBits, tileIndex) ||
-    overlay?.roundabouts?.clearedTiles.has(tileIndex);
-  return isHidden
+  return isBitCleared(overlay?.clearedForestBits, tileIndex)
     ? encodeSurfaceByte(WATER_NONE, false, decodeSurfaceMineral(rawSurface))
     : rawSurface;
 }

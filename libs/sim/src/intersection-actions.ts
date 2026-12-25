@@ -16,6 +16,7 @@ import { sumPopulationByIds } from './plan-helpers';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import { previewRoundaboutSite } from './road-intersections';
 import { isRoundaboutCenter, listRoundaboutTiles } from './roundabout-footprint';
+import { clearConvertedForest } from './roundabout-forest';
 import type { RoundaboutSite } from './roundabout-site';
 import { getIntersectionAtTile } from './sim-state';
 import type { CitySimState } from './sim-state';
@@ -91,10 +92,23 @@ export function previewIntersectionConversion(
   };
 }
 
+/** 让换法当场生效并清掉环岛占地里的森林，清掉的格子记在工程上，撤销和取消时据此恢复。 */
+function finishConversionNow(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  constructionId: number,
+): number[] {
+  completeIntersectionWork(state, constructionId);
+  const cleared = clearConvertedForest(state, terrain, constructionId);
+  if (cleared.length > 0) state.clearForestConstructionTiles.set(constructionId, cleared);
+  return cleared;
+}
+
 /**
  * 换路口：扣款并开工。占地上没有楼时马上换好；有楼时工期就是楼搬空的时间，完工前仍是红绿灯。
  *
- * 占地里的森林不收钱，也不记成清掉，环岛在的时候当作被盖住。
+ * 换成环岛时清掉占地里的森林：马上换好的当场清，要等楼搬空的在完工时由调度器清。
+ * 换环岛的价格已经包含清林，所以不计进同步增量的清林格数，服务端按换法的个数抵扣。
  */
 export function toggleIntersectionKind(
   state: CitySimState,
@@ -121,7 +135,7 @@ export function toggleIntersectionKind(
     durationSec,
   });
   recordIntersectionWork(state, { constructionId, tileIndex: center, toKind: nextKind });
-  if (isImmediate) completeIntersectionWork(state, constructionId);
+  const clearedForestTiles = isImmediate ? finishConversionNow(state, terrain, constructionId) : [];
 
   const { createdConstructionIds, syncDelta, undoUntil } = ctx;
   const timing = { startedAt: nowMs, undoUntil, paid: cost };
@@ -134,6 +148,7 @@ export function toggleIntersectionKind(
     undoRecord: {
       ...createEmptyUndoRecord(batchId, 'intersection', timing, createdConstructionIds),
       buildingSnapshots,
+      clearedForestTiles,
     },
     syncDelta,
     tileIndex: center,

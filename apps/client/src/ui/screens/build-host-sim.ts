@@ -5,6 +5,7 @@ import type { BuildSyncSink } from '../../game/build-controller';
 import { estimateCancelRefund } from '../../game/cancel-refund-preview';
 import type { CitySimSession, ReadonlyRoadRenderSnapshot } from '../../game/city-sim-bridge';
 import type { SatisfactionTier } from '../../game/start-flow';
+import { listConversionCancelInputs } from '../../game/step-sync-input';
 import { type BuildHostRuntime, clearActiveBubble, showToastMessage } from './build-host-runtime';
 import { simSatisfactionTierToUi } from './zone-icons';
 
@@ -127,10 +128,12 @@ function enqueueHourlyAccruals(syncSink: BuildSyncSink, stepRes: SimStepResult):
 function enqueueStepSyncUpdates(rt: BuildHostRuntime, stepRes: SimStepResult): void {
   if (!rt.syncSink) return;
   const hadAccrual = enqueueHourlyAccruals(rt.syncSink, stepRes);
+  const cancelInputs = listConversionCancelInputs(stepRes.events);
+  for (const input of cancelInputs) rt.syncSink.enqueueLocalChanges(input);
   if (stepRes.syncChanges) {
     rt.syncSink.enqueueLocalChanges({ changes: stepRes.syncChanges });
   }
-  if (hadAccrual || stepRes.syncChanges) {
+  if (hadAccrual || cancelInputs.length > 0 || stepRes.syncChanges) {
     rt.syncSink.saveManager?.markDirty();
   }
 }

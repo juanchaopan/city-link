@@ -181,15 +181,6 @@ describe('占地上没有楼时换路口', () => {
     expect(kindAt(city, CENTER)).toBe('signal');
     expect(city.state.money).toBe(money);
   });
-
-  it('占地里的森林不收钱，也不记成清过', () => {
-    const city = createCrossCity();
-    city.terrain.surface[CORNER_TILE] = TERRAIN_SURFACE.FOREST;
-    const { money } = city.state;
-    mustToggle(city);
-    expect(city.state.money).toBe(money - ROUNDABOUT_PRICE);
-    expect(city.state.clearedForestTiles).toBe(0);
-  });
 });
 
 describe('占地上有楼时换环岛', () => {
@@ -346,28 +337,49 @@ describe('换路口期间拆路', () => {
     expect(kindAt(city, CENTER)).toBe('roundabout');
   });
 
-  it('不足三条路时工程了结，不退钱，占地放开，也不能再撤销和取消', () => {
-    const { city, conversion } = createConvertingCity();
-    const { money } = city.state;
+  it('不足三条路时按取消处理：退剩余工期的钱，占地放开，楼照样搬走，只退一次', () => {
+    const { city, money, conversion } = createConvertingCity();
+    const constructionId = conversionIdOf(conversion);
     demolishRoadAt(city, NORTH_SOUTH_TILE);
-    advance(city, 11);
+    // 剩 109 秒，退 545 元
+    expect(advance(city, 11)).toContainEqual({
+      type: 'conversion_cancelled',
+      constructionId,
+      refunded: 54_500,
+    });
+    const moneyAfterRefund = money - ROUNDABOUT_PRICE + 54_500;
+    expect(city.state.money).toBe(moneyAfterRefund);
     expect(kindAt(city, CENTER)).toBeUndefined();
-    expect(city.state.constructions.has(conversionIdOf(conversion))).toBe(false);
+    expect(city.state.constructions.has(constructionId)).toBe(false);
     expect(city.state.intersectionWorks.size).toBe(0);
     expect(findRoundaboutCovering(city.state, CORNER_TILE)).toBeUndefined();
-    expect(cancelConstruction(city.state, conversionIdOf(conversion), city.now).ok).toBe(false);
-    expect(city.state.money).toBe(money);
+    expect(cancelConstruction(city.state, constructionId, city.now).ok).toBe(false);
+    expect(undoLastAction(city.state, conversion.undoRecord, city.now).ok).toBe(false);
+
     advance(city, VACATE_SEC);
+    expect(city.state.money).toBe(moneyAfterRefund);
+    expect(city.state.buildings.has(HOUSE_ID)).toBe(false);
     expect(city.state.intersectionOverrides.size).toBe(0);
   });
 
+  it('当场换好的环岛，拆路后不退钱', () => {
+    const city = createCrossCity();
+    mustToggle(city);
+    const { money } = city.state;
+    demolishRoadAt(city, NORTH_SOUTH_TILE);
+    expect(advance(city, 11).map(({ type }) => type)).not.toContain('conversion_cancelled');
+    expect(kindAt(city, CENTER)).toBeUndefined();
+    expect(city.state.money).toBe(money);
+  });
+
   it('撤销拆路以后工程继续', () => {
-    const { city } = createConvertingCity();
+    const { city, money } = createConvertingCity();
     const { undoRecord } = demolishRoadAt(city, NORTH_SOUTH_TILE);
     advance(city, 5);
     expect(undoLastAction(city.state, undoRecord, city.now).ok).toBe(true);
     advance(city, VACATE_SEC - 5);
     expect(kindAt(city, CENTER)).toBe('roundabout');
+    expect(city.state.money).toBe(money - ROUNDABOUT_PRICE);
   });
 });
 

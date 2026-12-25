@@ -12,6 +12,11 @@ import { tileIndexOf, tileXOf, tileYOf } from './terrain-view';
 /** 从中心格到占地边上的格数。 */
 export const ROUNDABOUT_RADIUS = 2;
 
+const ROUNDABOUT_SPAN = 2 * ROUNDABOUT_RADIUS + 1;
+
+/** 环岛占地的格数。 */
+export const ROUNDABOUT_TILE_COUNT = ROUNDABOUT_SPAN * ROUNDABOUT_SPAN;
+
 /** 正在换成环岛、还没完工的路口。 */
 function isBecomingRoundabout({ intersectionWorks }: CitySimState, tile: number): boolean {
   if (intersectionWorks.size === 0) return false;
@@ -24,6 +29,14 @@ export function isRoundaboutCenter(state: CitySimState, tile: number): boolean {
   return (
     state.intersectionOverrides.get(tile) === 'roundabout' || isBecomingRoundabout(state, tile)
   );
+}
+
+/** 已经建成的环岛的中心格，升序；按最近一次重建的路网图算，还在等楼搬空的不算。 */
+export function listBuiltRoundabouts(state: CitySimState): number[] {
+  if (state.intersectionOverrides.size === 0) return [];
+  return [...state.intersectionOverrides.keys()]
+    .filter((center) => getIntersectionAtTile(state, center)?.kind === 'roundabout')
+    .sort((a, b) => a - b);
 }
 
 function hasNoRoundabouts({ intersectionOverrides, intersectionWorks }: CitySimState): boolean {

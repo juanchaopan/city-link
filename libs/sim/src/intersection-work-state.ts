@@ -1,5 +1,6 @@
 /** 工程完工、撤销、取消和路口消失时，路口类型和占地怎么跟着变。 */
 
+import { prorateCancelRefund } from './cancel-refund';
 import type { IntersectionKind } from './codec-sections';
 import {
   addIntersectionWork,
@@ -16,6 +17,12 @@ import {
   setIntersectionOverride,
 } from './sim-state';
 import type { CitySimState } from './sim-state';
+
+/** 路口消失时跟着取消的换路口工程，和退回来的钱。 */
+export interface CancelledConversion {
+  readonly constructionId: number;
+  readonly refunded: number;
+}
 
 function readKind({ intersectionOverrides }: CitySimState, tileIndex: number): IntersectionKind {
   return intersectionOverrides.get(tileIndex) ?? 'signal';
@@ -68,33 +75,43 @@ export function revertIntersectionWork(state: CitySimState, constructionId: numb
   if (reverted.length > 0) markRoadDerivedDirty(state);
 }
 
-/** 了结一个已经消失的路口：去掉记录，换路口的工程也一起去掉。 */
-function dropVanishedWorks(state: CitySimState, tileIndex: number): void {
+/** 了结一个已经消失的路口：去掉记录和换路口的工程，还没完工的按剩余工期退钱。 */
+function dropVanishedWorks(
+  state: CitySimState,
+  tileIndex: number,
+  nowMs: number,
+): CancelledConversion[] {
   const chain = state.intersectionWorks.get(tileIndex) ?? [];
   state.intersectionWorks.delete(tileIndex);
-  for (const { constructionId } of chain) {
-    const construction = state.constructions.get(constructionId);
-    if (construction && isIntersectionConversion(construction)) {
-      removeConstruction(state, constructionId);
-    }
-  }
   state.zoneCandidatesDirty = true;
+  return chain.flatMap(({ constructionId }) => {
+    const conversion = state.constructions.get(constructionId);
+    if (!conversion || !isIntersectionConversion(conversion)) return [];
+    removeConstruction(state, constructionId);
+    if (nowMs >= conversion.finishAt) return [];
+    const refunded = prorateCancelRefund(conversion, conversion.paid, nowMs);
+    state.money += refunded;
+    return [{ constructionId, refunded }];
+  });
 }
 
 /**
- * 拆路以后剩下不到 3 条路，路口已经消失：换路口的工程一起了结，不退钱，也不再占地。
+ * 拆路以后剩下不到 3 条路，路口已经消失：换路口的工程按取消处理，也不再占地；返回取消了哪些。
  *
  * 每帧在路网图重建以后调用。定成环岛的路口由重建时清理，这里等它清掉再了结；
  * 在建的路也算接着路口，所以查不到路口时还要数一遍路。
  */
-export function dropVanishedIntersectionWorks(state: CitySimState): void {
+export function dropVanishedIntersectionWorks(
+  state: CitySimState,
+  nowMs: number,
+): CancelledConversion[] {
   const { intersectionOverrides, intersectionWorks } = state;
   const missing = [...intersectionWorks.keys()].filter(
     (tile) => !intersectionOverrides.has(tile) && !getIntersectionAtTile(state, tile),
   );
-  if (missing.length === 0) return;
+  if (missing.length === 0) return [];
   const dirMap = buildNormalRoadDirMap(state);
-  for (const tile of missing) {
-    if (countRoadLegs(dirMap.get(tile) ?? 0) < JUNCTION_MIN_LEGS) dropVanishedWorks(state, tile);
-  }
+  return missing
+    .filter((tile) => countRoadLegs(dirMap.get(tile) ?? 0) < JUNCTION_MIN_LEGS)
+    .flatMap((tile) => dropVanishedWorks(state, tile, nowMs));
 }

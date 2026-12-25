@@ -10,12 +10,14 @@ import type {
   UndoRecord,
   UndoResult,
 } from './action-types';
+import { prorateCancelRefund } from './cancel-refund';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
-import { ceilDiv, mulDivFloor } from './fixed-math';
+import { ceilDiv } from './fixed-math';
 import { revertIntersectionWork } from './intersection-work-state';
 import { isIntersectionConversion } from './intersection-works';
 import { decodeRoadLevelCode } from './road-geometry';
+import { listLinkedClearings } from './roundabout-forest';
 import { restoreBuildingUndoSnapshots } from './sim-helpers';
 import {
   addRoadSegment,
@@ -160,7 +162,9 @@ export function undoLastAction(
   restoreRailSnapshots(state, undoRecord.railSnapshots, syncDelta);
   restoreTransitLineSnapshots(state, undoRecord.transitLineSnapshots, syncDelta);
   restoreFacilityAndBuildingSnapshots(state, undoRecord, syncDelta);
-  syncDelta.rolledBackForestTiles = restoreForestTiles(state, undoRecord.clearedForestTiles);
+  const restoredTiles = restoreForestTiles(state, undoRecord.clearedForestTiles);
+  // 换环岛清的林没有计进上报的清林格数，恢复时也不从里面减
+  syncDelta.rolledBackForestTiles = undoRecord.actionKind === 'intersection' ? 0 : restoredTiles;
   markRoadDerivedDirty(state);
   return { ok: true, refunded: undoRecord.paid, syncDelta };
 }
@@ -343,8 +347,11 @@ function revertCancelledTarget(
   syncDelta: MutableSyncDelta,
   config: BalanceConfig,
 ): number {
-  // 换路口没有自己的对象，付的钱全部按剩余工期退
-  if (isIntersectionConversion(c)) return refundOf(c.paid);
+  if (isIntersectionConversion(c)) {
+    // 换路口没有自己的对象，付的钱全部按剩余工期退；清掉的林没有上报过，不算进恢复的格数
+    restoreForestTiles(state, state.clearForestConstructionTiles.get(c.id) ?? []);
+    return refundOf(c.paid);
+  }
   if (state.transitLines.has(c.objectId)) {
     return revertTransitTarget(state, c, refundOf, syncDelta, config);
   }
@@ -361,18 +368,28 @@ function revertCancelledTarget(
   return refunded;
 }
 
-/** 一笔能退的钱在 `nowMs` 取消时实际退多少：撤销窗口内全额，之后按剩余工期比例向下取整。 */
-export function prorateCancelRefund(
-  { startedAt, finishAt, undoUntil }: SyncConstruction,
-  refundableCost: number,
+/** 取消跟着修路一起消失的环岛的清林工程，返回退款额；已经清完的不退，森林也不恢复。 */
+function cancelLinkedClearing(
+  state: CitySimState,
+  work: SyncConstruction,
   nowMs: number,
+  syncDelta: MutableSyncDelta,
+  config: BalanceConfig,
 ): number {
-  if (nowMs <= undoUntil) return refundableCost;
-  const totalMs = Math.max(1, finishAt - startedAt);
-  return mulDivFloor(refundableCost, Math.max(0, finishAt - nowMs), totalMs);
+  const refunded = prorateCancelRefund(work, work.paid, nowMs);
+  if (refunded <= 0) return 0;
+  const restored = rollbackIndependentClearForestTiles(state, work.id, refunded, config);
+  syncDelta.rolledBackForestTiles = (syncDelta.rolledBackForestTiles ?? 0) + restored;
+  syncDelta.cancelledConstructionIds.push(work.id);
+  removeConstruction(state, work.id);
+  return refunded;
 }
 
-/** 取消这个工程能退的钱，还没按剩余工期折算；别的线还在用的部分不算在内。 */
+/**
+ * 取消这个工程能退的钱，还没按剩余工期折算；别的线还在用的部分不算在内。
+ *
+ * 一起取消的环岛清林工程（见 `listLinkedClearings`）有自己的工期，要另外折算。
+ */
 export function computeRefundableCost(
   state: CitySimState,
   c: SyncConstruction,
@@ -389,7 +406,8 @@ export function computeRefundableCost(
  * 取消在建或换等级中的工程：10 秒内全额退，超过 10 秒按剩余工期比例向下取整退还。
  *
  * 别的线还在用的格子、地铁站和清过的林不退；地铁线建的站已经有别的线要用时，站继续建。
- * 工程定下过路口类型的，路口变回原来的类型；已经在搬的楼照样搬走。
+ * 工程定下过路口类型的，路口变回原来的类型；已经在搬的楼照样搬走。环岛跟着消失时，它占地的
+ * 清林工程一起取消，按自己的剩余工期退。
  */
 export function cancelConstruction(
   state: CitySimState,
@@ -406,12 +424,16 @@ export function cancelConstruction(
 
   const syncDelta = createEmptySyncDelta();
   const refundOf: RefundOf = (paid) => prorateCancelRefund(c, paid, nowMs);
-  const refunded = revertCancelledTarget(state, c, refundOf, syncDelta, config);
-  state.money += refunded;
-  syncDelta.moneyDelta = refunded;
+  const linkedClearings = listLinkedClearings(state, c);
+  let refunded = revertCancelledTarget(state, c, refundOf, syncDelta, config);
   syncDelta.cancelledConstructionIds.push(c.id);
   revertIntersectionWork(state, c.id);
   removeConstruction(state, c.id);
+  for (const work of linkedClearings) {
+    refunded += cancelLinkedClearing(state, work, nowMs, syncDelta, config);
+  }
+  state.money += refunded;
+  syncDelta.moneyDelta = refunded;
 
   return {
     ok: true,

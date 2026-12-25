@@ -55,14 +55,16 @@ function collectClearanceTiles(
   return [...plan.clearedForestTiles, ...collectBuildingTiles(state, plan.expropriatedBuildingIds)];
 }
 
-/** 修路涉及的格子，含匝道和立交。 */
+/** 修路涉及的格子，含匝道、立交和环岛的整块占地；占地里的树在确认时就清掉。 */
 export function collectRoadPlanTiles(state: CitySimState, plan: RoadPlanPreview): number[] {
   const structures = [...plan.ramps, ...plan.interchanges].filter(
     ({ status }) => status === 'valid',
   );
+  const roundabouts = plan.intersections.filter(({ kind }) => kind === 'roundabout');
   return [
     ...plan.pathTiles,
     ...structures.flatMap((rect) => collectTilesForRect(rect)),
+    ...roundabouts.flatMap(({ tileIndex }) => listRoundaboutTiles(tileIndex)),
     ...collectClearanceTiles(state, plan),
   ];
 }
