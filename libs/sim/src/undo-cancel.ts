@@ -13,11 +13,12 @@ import type {
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { ceilDiv, mulDivFloor } from './fixed-math';
+import { revertIntersectionWork } from './intersection-work-state';
+import { isIntersectionConversion } from './intersection-works';
 import { decodeRoadLevelCode } from './road-geometry';
 import { restoreBuildingUndoSnapshots } from './sim-helpers';
 import {
   addRoadSegment,
-  clearIntersectionOverride,
   getRailSegment,
   getRoadSegment,
   getRoadSegmentTiles,
@@ -29,7 +30,6 @@ import {
   removeRailSegment,
   removeRoadSegment,
   setForestCleared,
-  setIntersectionOverride,
   setRoadSegmentStatus,
   updateRoadSegment,
   upsertFacility,
@@ -151,6 +151,7 @@ export function undoLastAction(
   syncDelta.moneyDelta = undoRecord.paid;
 
   for (const cId of undoRecord.createdConstructionIds) {
+    revertIntersectionWork(state, cId);
     if (removeConstruction(state, cId)) {
       syncDelta.cancelledConstructionIds.push(cId);
     }
@@ -160,13 +161,6 @@ export function undoLastAction(
   restoreTransitLineSnapshots(state, undoRecord.transitLineSnapshots, syncDelta);
   restoreFacilityAndBuildingSnapshots(state, undoRecord, syncDelta);
   syncDelta.rolledBackForestTiles = restoreForestTiles(state, undoRecord.clearedForestTiles);
-  for (const snap of undoRecord.intersectionSnapshots) {
-    if (snap.previousKind !== undefined) {
-      setIntersectionOverride(state, snap.tileIndex, snap.previousKind);
-    } else {
-      clearIntersectionOverride(state, snap.tileIndex);
-    }
-  }
   markRoadDerivedDirty(state);
   return { ok: true, refunded: undoRecord.paid, syncDelta };
 }
@@ -349,6 +343,8 @@ function revertCancelledTarget(
   syncDelta: MutableSyncDelta,
   config: BalanceConfig,
 ): number {
+  // 换路口没有自己的对象，付的钱全部按剩余工期退
+  if (isIntersectionConversion(c)) return refundOf(c.paid);
   if (state.transitLines.has(c.objectId)) {
     return revertTransitTarget(state, c, refundOf, syncDelta, config);
   }
@@ -393,6 +389,7 @@ export function computeRefundableCost(
  * 取消在建或换等级中的工程：10 秒内全额退，超过 10 秒按剩余工期比例向下取整退还。
  *
  * 别的线还在用的格子、地铁站和清过的林不退；地铁线建的站已经有别的线要用时，站继续建。
+ * 工程定下过路口类型的，路口变回原来的类型；已经在搬的楼照样搬走。
  */
 export function cancelConstruction(
   state: CitySimState,
@@ -413,6 +410,7 @@ export function cancelConstruction(
   state.money += refunded;
   syncDelta.moneyDelta = refunded;
   syncDelta.cancelledConstructionIds.push(c.id);
+  revertIntersectionWork(state, c.id);
   removeConstruction(state, c.id);
 
   return {

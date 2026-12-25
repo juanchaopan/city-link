@@ -14,6 +14,7 @@ import type {
 import { encodeZoneType } from './codec-sections';
 import type { FacilityFootprintRect } from './facility-catalog';
 import { ceilDiv, mulDivFloor } from './fixed-math';
+import { isIntersectionConversion } from './intersection-works';
 import { decodeRoadLevelCode, encodeRoadLevelCode, getRoadUnlockLevel } from './road-geometry';
 import type { WaivedTileLookup } from './shared-charges';
 import {
@@ -210,12 +211,14 @@ function cancelFacilityUpgradeConstruction(
   return refund;
 }
 
+/** 取消换等级；换路口没有自己的对象，付的钱全部按时刻退。 */
 function cancelUpgradeConstruction(
   prev: SyncConstruction,
   isWaivedTile: WaivedTileLookup,
   ctx: ConstructionsCancelContext,
   refundOf: RefundOf,
 ): number {
+  if (isIntersectionConversion(prev)) return refundOf(prev.paid);
   const obj = ctx.objectsMap.get(prev.objectId);
   if (obj) {
     return cancelFacilityUpgradeConstruction(prev, obj, ctx, refundOf(prev.paid));

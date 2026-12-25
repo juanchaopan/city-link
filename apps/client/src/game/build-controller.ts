@@ -37,7 +37,7 @@ import {
   toolToFacilityBrushKind,
   toolToNewTag,
 } from './build-catalog';
-import { confirmBuildDraft } from './build-confirm';
+import { confirmBuildDraft, finishCommittedAction } from './build-confirm';
 import {
   beginDemolishStroke,
   confirmDemolish,
@@ -48,6 +48,7 @@ import {
   tapDemolishTile,
   updateDemolishStroke,
 } from './build-demolish';
+import { collectUndoTiles } from './build-dirty-tiles';
 import type { TileViewportBounds } from './build-facility-helpers';
 import { inspectTile, inspectTransport } from './build-inspect';
 import {
@@ -64,8 +65,6 @@ import {
   clampCoord,
   clearDraftState,
   createEmptyDraft,
-  dispatchSyncDelta,
-  finalizeMutation,
   markSaveDirty,
 } from './build-runtime';
 import {
@@ -347,16 +346,11 @@ function toggleBuiltIntersection(
   nowMs: number,
 ): ToggleIntersectionResult {
   const { session } = rt;
-  const result = toggleIntersectionKind(
-    session.getState(),
-    session.getTerrainView(),
-    tileIndex,
-    nowMs,
-    session.getConfig(),
-  );
+  const state = session.getState();
+  const terrain = session.getTerrainView();
+  const result = toggleIntersectionKind(state, terrain, tileIndex, nowMs, session.getConfig());
   if (!result.ok) return result;
-  finalizeMutation(rt, [result.tileIndex], nowMs);
-  dispatchSyncDelta(rt, result.syncDelta);
+  finishCommittedAction(rt, result, collectUndoTiles(state, result.undoRecord), nowMs);
   return result;
 }
 

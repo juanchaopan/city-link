@@ -4,8 +4,9 @@
  * 布局：48 字节固定头 + 按段头（u8 sectionId + u32 byteLength）封装的对象与手机本地状态段，
  * 整体经 fflate 确定性 gzipSync 压缩。saveHash 对压缩后的字节流计算纯 TS SHA-256。
  *
- * 存档仅持久化对象层、建筑运行态、就业分配、服务状态、公交和地铁线、交通状态、工程的账与路口覆写/已清森林集合，
- * 绝不存储派生格子层或路网图；读档时由 `loadCitySaveIntoState` / `restoreCitySimState` 重建全部派生网格与 `RoadGraph`。
+ * 存档仅持久化对象层、建筑运行态、就业分配、服务状态、公交和地铁线、交通状态、工程的账、
+ * 定下路口类型的工程与路口覆写/已清森林集合，绝不存储派生格子层或路网图；
+ * 读档时由 `loadCitySaveIntoState` / `restoreCitySimState` 重建全部派生网格与 `RoadGraph`。
  */
 
 import type {
@@ -33,6 +34,7 @@ import {
   writeMagic4,
   writeSection,
 } from './binary-io';
+import { decodeIntersectionWorks, encodeIntersectionWorks } from './codec-intersection-works';
 import {
   cloneServiceGraceMap,
   createDefaultBudgetByService,
@@ -81,6 +83,8 @@ import type { VerifiedWorkLedger } from './codec-work-ledgers';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { crc32, sha256Hex } from './crypto';
+import { addIntersectionWork, listIntersectionWorks } from './intersection-works';
+import type { IntersectionWork } from './intersection-works';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import { exportVacatingBaselines, restoreVacatingBaselines } from './sim-helpers';
 import {
@@ -166,6 +170,8 @@ const SECTION_TRANSIT_LINES = 13;
 const SECTION_TRAFFIC = 14;
 /** 没有在建的路和铁轨时不写这一段。 */
 const SECTION_WORK_LEDGERS = 15;
+/** 没有工程定下路口类型时不写这一段。 */
+const SECTION_INTERSECTION_WORKS = 16;
 
 /** 完整存档 48 字节固定头包含的业务元信息。 */
 export interface CitySaveHeader {
@@ -240,6 +246,12 @@ export interface CitySaveData {
    * 几条线共用一格时，事后看不出是谁付的钱，所以要存；没有记账的工程取消时按平地造价估算。
    */
   workLedgers?: VerifiedWorkLedger[];
+  /**
+   * CTSV v5 哪些工程定下了路口类型，按路口格升序，同一个路口的按先后排列（可选）。
+   *
+   * 工程本身不带路口格子和类型，读档后完工和取消都要靠这里。
+   */
+  intersectionWorks?: IntersectionWork[];
 }
 
 /** 新建初始存档的可选参数。 */
@@ -610,6 +622,13 @@ function writeVersion5Sections(writer: ByteWriter, save: CitySaveData): void {
   if (save.workLedgers && save.workLedgers.length > 0) {
     writeSection(writer, SECTION_WORK_LEDGERS, encodeWorkLedgers(save.workLedgers));
   }
+  if (save.intersectionWorks && save.intersectionWorks.length > 0) {
+    writeSection(
+      writer,
+      SECTION_INTERSECTION_WORKS,
+      encodeIntersectionWorks(save.intersectionWorks),
+    );
+  }
 }
 
 function buildSavePayload(save: CitySaveData): Uint8Array {
@@ -763,6 +782,18 @@ function decodeOptionalVersionedSections(
   };
 }
 
+/** 解码只在有在建工程时才写的两段。 */
+function decodeWorkSections(
+  sections: Map<number, Uint8Array>,
+): Pick<CitySaveData, 'workLedgers' | 'intersectionWorks'> {
+  const ledgerBytes = sections.get(SECTION_WORK_LEDGERS);
+  const intersectionBytes = sections.get(SECTION_INTERSECTION_WORKS);
+  return {
+    ...(ledgerBytes ? { workLedgers: decodeWorkLedgers(ledgerBytes) } : {}),
+    ...(intersectionBytes ? { intersectionWorks: decodeIntersectionWorks(intersectionBytes) } : {}),
+  };
+}
+
 /** 解压并校验 CTSV v1 到 v5 完整存档，对魔数、版本、长度、CRC32 与解压上限做严格检查。 */
 export function decodeCitySave(bytes: Uint8Array): CitySaveData {
   const raw = decompressGzipBounded(
@@ -788,7 +819,6 @@ export function decodeCitySave(bytes: Uint8Array): CitySaveData {
 
   const sections = readSections(payload);
   const versioned = decodeOptionalVersionedSections(sections, header.schemaVersion);
-  const ledgerBytes = sections.get(SECTION_WORK_LEDGERS);
   return {
     header,
     zonePatches: decodeZonePatchesSection(requireSection(sections, SECTION_ZONES)),
@@ -808,7 +838,7 @@ export function decodeCitySave(bytes: Uint8Array): CitySaveData {
     transitLines: versioned.transit.lines,
     transitLineOriginals: versioned.transit.originals,
     traffic: versioned.traffic,
-    ...(ledgerBytes ? { workLedgers: decodeWorkLedgers(ledgerBytes) } : {}),
+    ...decodeWorkSections(sections),
   };
 }
 
@@ -868,12 +898,13 @@ function exportSortedWorkLedgers(state: CitySimState): VerifiedWorkLedger[] {
 
 /**
  * 将内存模拟状态导出为 CTSV v5 存档对象（仅含对象层、运行态、就业分配、服务状态、线路、交通状态、
- * 工程的账、路口覆写与已清森林 RLE，不含派生网格与路网图）。
+ * 工程的账、定下路口类型的工程、路口覆写与已清森林 RLE，不含派生网格与路网图）。
  */
 export function exportCitySave(state: CitySimState): CitySaveData {
   const pendingZoneDemolitions = exportSortedPendingZoneDemolitions(state);
   const vacatingBaselines = exportVacatingBaselines(state);
   const workLedgers = exportSortedWorkLedgers(state);
+  const intersectionWorks = listIntersectionWorks(state.intersectionWorks);
 
   return {
     header: {
@@ -921,6 +952,7 @@ export function exportCitySave(state: CitySimState): CitySaveData {
     transitLineOriginals: sortById(state.transitLineOriginals.values()).map(cloneTransitLine),
     traffic: cloneTrafficState(state.traffic),
     ...(workLedgers.length > 0 ? { workLedgers } : {}),
+    ...(intersectionWorks.length > 0 ? { intersectionWorks } : {}),
   };
 }
 
@@ -1007,6 +1039,7 @@ function loadSaveRuntimeAndJobs(state: CitySimState, save: CitySaveData): void {
     .map((row) => ({ ...row }));
 }
 
+/** 载入工程，以及账和路口记录；工程已经不在的记录略去。 */
 function loadSaveConstructions(state: CitySimState, save: CitySaveData): void {
   for (const construction of save.constructions) {
     upsertConstruction(state, construction);
@@ -1014,6 +1047,10 @@ function loadSaveConstructions(state: CitySimState, save: CitySaveData): void {
   for (const ledger of save.workLedgers ?? []) {
     if (!state.constructions.has(ledger.constructionId)) continue;
     state.workLedgers.set(ledger.constructionId, fromStoredLedger(ledger));
+  }
+  for (const work of save.intersectionWorks ?? []) {
+    if (!state.constructions.has(work.constructionId)) continue;
+    addIntersectionWork(state.intersectionWorks, { ...work });
   }
 }
 
@@ -1075,7 +1112,8 @@ function loadSaveServiceState(
 }
 
 /**
- * 将完整存档载入定长列式 `CitySimState`，自动恢复已清森林位图、服务状态、线路、交通状态、工程的账、路口覆写并全量重建派生网格层与路网图。
+ * 将完整存档载入定长列式 `CitySimState`，自动恢复已清森林位图、服务状态、线路、交通状态、工程的账、
+ * 定下路口类型的工程、路口覆写并全量重建派生网格层与路网图。
  */
 export function loadCitySaveIntoState(
   save: CitySaveData,

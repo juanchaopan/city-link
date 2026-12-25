@@ -386,6 +386,13 @@ export {
   listRoundaboutTiles,
   ROUNDABOUT_RADIUS,
 } from './roundabout-footprint';
+export {
+  getIntersectionConversionCost,
+  previewIntersectionConversion,
+} from './intersection-actions';
+export type { IntersectionConversionPreview } from './intersection-actions';
+export { isIntersectionConversion, listTilesOfIntersectionWork } from './intersection-works';
+export type { IntersectionWork, IntersectionWorks } from './intersection-works';
 export { previewClearForest, previewDemolish, previewRoadPlan } from './road-planner';
 export type {
   ClearForestPreview,
@@ -417,7 +424,6 @@ export type {
   CommitActionResult,
   CommitActionSuccess,
   FacilityStatusSnapshot,
-  IntersectionOverrideSnapshot,
   KeptTileCharge,
   KeptTileLayer,
   RoadUndoSnapshot,

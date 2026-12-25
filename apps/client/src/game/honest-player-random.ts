@@ -54,6 +54,23 @@ const demolishMetro: Operation = ({ city, random }) => {
   return `拆线 ${String(id)} ${String(city.controller.demolishTransitLine(id, city.now).ok)}`;
 };
 
+/** 横竖各三条、隔得开的两车道，交叉的地方放得下环岛。 */
+const drawCrossingRoad: Operation = (run) => {
+  const offset = 4 + 8 * run.random.below(3);
+  const isVertical = run.random.below(2) === 0;
+  const toMapPoint = (along: number): Point =>
+    isVertical ? [AREA.left + offset, AREA.top + along] : [AREA.left + along, AREA.top + offset];
+  return drawTrack(run, 'two_lane', [toMapPoint(0), toMapPoint(AREA.size)]);
+};
+
+const convertJunction: Operation = ({ city, random }) => {
+  const junctions = [...city.session.getState().intersections.tileToSlot.keys()];
+  if (junctions.length === 0) return '没有路口可换';
+  const tile = random.pick(junctions);
+  const result = city.controller.toggleBuiltIntersectionKind(tile, city.now);
+  return `换路口 ${String(tile)} ${result.ok ? result.nextKind : result.errorCode}`;
+};
+
 /** 服务端从收到时算起工期，所以断网时只过几秒，不让断网时动工的工程先完工。 */
 const wait: Operation = ({ city, random, isOnline }) => {
   const seconds = random.pick(isOnline ? [1, 3, 12, 60, LONG_WAIT_SEC] : [1, 2, 3]);
@@ -68,11 +85,16 @@ const toggleNetwork: Operation = (run) => {
 
 const REGRET: readonly Operation[] = [undo, cancel, cancel, cancel, wait, wait, toggleNetwork];
 const TRACKS: readonly Operation[] = [drawRoad, drawRoad, drawRail, upgradeRoad, demolish];
+const JUNCTIONS: readonly Operation[] = [
+  ...[drawCrossingRoad, drawCrossingRoad, drawCrossingRoad],
+  ...[convertJunction, convertJunction, convertJunction, convertJunction],
+];
 
 /** 每一类序列里会做的事，出现几次就有几份机会。 */
 export const THEMES = {
   路和铁轨: [...TRACKS, drawRoad, drawRail, ...REGRET],
   地铁: [drawMetro, drawMetro, editMetro, editMetro, demolishMetro, ...REGRET],
+  路口: [...JUNCTIONS, demolish, undo, wait, ...REGRET],
   全部: [...TRACKS, drawMetro, editMetro, demolishMetro, ...REGRET],
 } as const satisfies Record<string, readonly Operation[]>;
 

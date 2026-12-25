@@ -94,6 +94,8 @@ export const BALANCE_CONFIG_V1: BalanceConfig = deepFreeze({
       highwayGround: cm(35_000, 4_800),
       highwayElevated: cm(85_000, 9_600),
       ramp: cm(60_000, 6_000),
+      roundaboutConversion: cm(60_000, 0),
+      signalConversion: cm(10_000, 0),
       interchange: cm(4_500_000, 360_000),
       railTrack: cm(22_000, 2_000),
       railFreightStation: cm(1_500_000, 144_000),

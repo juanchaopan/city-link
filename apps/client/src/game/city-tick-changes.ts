@@ -12,10 +12,12 @@ import {
   type FacilityDemolishImpact,
   getNonActiveBuildingsCache,
   getRoadSegment,
+  isIntersectionConversion,
   isMetroStationFacility,
   type SimSchedulerEvent,
   type SimTerrainView,
 } from '@city-link/sim';
+import { collectIntersectionWorkTiles } from './build-dirty-tiles';
 import {
   type BuildingChanges,
   type BuildingChangeTarget,
@@ -63,10 +65,12 @@ interface ExpiringTargetInfo {
   readonly facilityImpact?: FacilityDemolishImpact;
 }
 
-/** 推进之前就要到期消失的对象；推进以后在状态里查不到它们。 */
+/** 推进之前就要到期消失的对象和路口记录；推进以后在状态里查不到它们。 */
 export interface PreTickExpiringSnapshot {
   readonly targets: ReadonlyMap<number, ExpiringTargetInfo>;
   readonly vacatingBuildingIds: ReadonlySet<number>;
+  /** 按工程编号记下的、到期的换路口工程占的格子。 */
+  readonly conversionTiles: ReadonlyMap<number, readonly number[]>;
 }
 
 /** 一帧累计的改动。 */
@@ -134,6 +138,16 @@ function inspectExpiringObject(
   };
 }
 
+function snapshotDueConversions(state: CitySimState, simNowMs: number): Map<number, number[]> {
+  const tilesById = new Map<number, number[]>();
+  for (const c of state.constructions.values()) {
+    if (c.finishAt <= simNowMs && isIntersectionConversion(c)) {
+      tilesById.set(c.id, collectIntersectionWorkTiles(state, c.id));
+    }
+  }
+  return tilesById;
+}
+
 /** 推进之前记下这一帧会到期消失的对象和它们的格子。 */
 export function snapshotExpiringTargets(
   state: CitySimState,
@@ -158,7 +172,11 @@ export function snapshotExpiringTargets(
   for (const b of vacating) {
     if (b.statusSince + vacateMs <= simNowMs) addBuilding(b);
   }
-  return { targets, vacatingBuildingIds: new Set(vacating.map(({ id }) => id)) };
+  return {
+    targets,
+    vacatingBuildingIds: new Set(vacating.map(({ id }) => id)),
+    conversionTiles: snapshotDueConversions(state, simNowMs),
+  };
 }
 
 function formatFacilityDemolishNoticeMessage(
@@ -198,10 +216,23 @@ function pushDemolitionNotice(
   target.noticeStore.set([...target.noticeStore.get(), item].slice(-MAX_NOTICES));
 }
 
+function flashCompletedTiles(
+  target: TickChangeTarget,
+  objectId: number,
+  tiles: readonly number[],
+  ctx: TickEventContext,
+): void {
+  ctx.dirtyTiles.push(...tiles);
+  ctx.newFlashes.push(
+    ...startFlash(target.flashes, objectId, tiles, {
+      startedAtMs: ctx.simNowMs,
+      durationMs: COMPLETION_FLASH_DURATION_MS,
+    }),
+  );
+}
+
 function handleCompleted(target: TickChangeTarget, objectId: number, ctx: TickEventContext): void {
   const { state, config } = target;
-  const tiles = collectObjectTiles(state, objectId);
-  ctx.dirtyTiles.push(...tiles);
   recordCompletion(state, objectId, ctx.buf, config);
   if (state.facilities.has(objectId) || getRoadSegment(state, objectId)) {
     ctx.derivedFieldsStale = true;
@@ -210,12 +241,18 @@ function handleCompleted(target: TickChangeTarget, objectId: number, ctx: TickEv
   if (building) {
     trackBuilding(target, building, projectBufferedEmployedJobs(state, ctx.buf, building, config));
   }
-  ctx.newFlashes.push(
-    ...startFlash(target.flashes, objectId, tiles, {
-      startedAtMs: ctx.simNowMs,
-      durationMs: COMPLETION_FLASH_DURATION_MS,
-    }),
-  );
+  flashCompletedTiles(target, objectId, collectObjectTiles(state, objectId), ctx);
+}
+
+/** 换好的路口只存在本地存档里，没有对象要上报。 */
+function handleConstructionCompleted(
+  target: TickChangeTarget,
+  { constructionId, objectId }: TickEvent<'construction_completed'>,
+  ctx: TickEventContext,
+): void {
+  const convertedTiles = ctx.preTick.conversionTiles.get(constructionId);
+  if (convertedTiles) flashCompletedTiles(target, objectId, convertedTiles, ctx);
+  else handleCompleted(target, objectId, ctx);
 }
 
 function handleBuildingRemoved(
@@ -300,6 +337,8 @@ function handleTickEvent(
 ): void {
   switch (ev.type) {
     case 'construction_completed':
+      handleConstructionCompleted(target, ev, ctx);
+      break;
     case 'building_completed':
       handleCompleted(target, ev.objectId, ctx);
       break;

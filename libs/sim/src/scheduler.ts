@@ -3,7 +3,7 @@
  *
  * 按优先级调度三类任务：
  * 1. realtime（每帧优先）：整理首尾相接的路和铁轨、工程完工、拆除撤销期满生效、搬空楼到期移除、
- *    脏路网重建、线路改道和暂停；
+ *    脏路网重建、消失的路口了结、线路改道和暂停；
  * 2. hourly（跨游戏整点入队）：按步分片，超帧预算留待下一帧续跑；一个小时的步骤后面还可以跟
  *    分片任务，一个任务可以跨很多帧，没做完就挡在下一个小时的步骤前面；
  * 3. daily（按 24 个游戏小时槽位分摊）：在当帧整点队列清空后按剩余预算分片执行。
@@ -20,6 +20,11 @@ import type {
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { estimateFacilityDemolishImpact } from './facility-actions';
+import {
+  completeIntersectionWork,
+  dropVanishedIntersectionWorks,
+  hasPendingIntersectionWork,
+} from './intersection-work-state';
 import { tidyLines } from './line-tidy';
 import type { LineTidyChange } from './line-tidy';
 import {
@@ -237,23 +242,28 @@ function isClearForestConstruction(c: SyncConstruction): boolean {
   return c.kind === 'build' && c.fromLevel === 0 && c.toLevel === 0;
 }
 
+/** 工程对象还在建或在换等级。 */
+function isTargetUnderWork(state: CitySimState, objectId: number): boolean {
+  if (state.pendingRails.has(objectId)) return true;
+  const target =
+    getRoadSegment(state, objectId) ??
+    state.facilities.get(objectId) ??
+    state.buildings.get(objectId) ??
+    state.transitLines.get(objectId);
+  return target?.status === 'constructing' || target?.status === 'upgrading';
+}
+
 function needsCompletionActivation(
   state: CitySimState,
   c: SyncConstruction,
   completedConstructionIds: ReadonlySet<number>,
 ): boolean {
-  if (completedConstructionIds.has(c.id)) {
-    return false;
-  }
-  if (isClearForestConstruction(c) || state.pendingRails.has(c.objectId)) {
-    return true;
-  }
-  const target =
-    getRoadSegment(state, c.objectId) ??
-    state.facilities.get(c.objectId) ??
-    state.buildings.get(c.objectId) ??
-    state.transitLines.get(c.objectId);
-  return target?.status === 'constructing' || target?.status === 'upgrading';
+  if (completedConstructionIds.has(c.id)) return false;
+  return (
+    isClearForestConstruction(c) ||
+    isTargetUnderWork(state, c.objectId) ||
+    hasPendingIntersectionWork(state, c.id)
+  );
 }
 
 function activateCompletedRoadTarget(state: CitySimState, c: SyncConstruction): boolean {
@@ -340,7 +350,8 @@ function activateCompletedTarget(
     completeRailSegment(state, c.objectId) ||
     activateCompletedTransitLine(state, c, ctx) ||
     activateCompletedRoadTarget(state, c) ||
-    activateCompletedFacilityOrBuilding(state, c, ctx.simNowMs)
+    activateCompletedFacilityOrBuilding(state, c, ctx.simNowMs) ||
+    completeIntersectionWork(state, c.id)
   );
 }
 
@@ -752,6 +763,7 @@ export class SimScheduler {
         componentCount: graph.componentCount,
       });
     }
+    dropVanishedIntersectionWorks(state);
     const lineIds = refreshTransitLines(state, config, () => this.hasFrameTime(frameStartMs));
     if (lineIds.length > 0) {
       events.push({

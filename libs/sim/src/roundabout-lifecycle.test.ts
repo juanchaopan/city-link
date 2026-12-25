@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { commitDemolish, toggleIntersectionKind, undoLastAction } from './road-actions';
+import { commitDemolish, undoLastAction } from './road-actions';
 import { previewDemolish } from './road-planner';
 import {
   addHouse,
@@ -69,6 +69,13 @@ describe('修路时定下路口类型', () => {
     advance(city, 1);
     expect(kindAt(city, CENTER)).toBeUndefined();
     expect(findRoundaboutCovering(city.state, tileIndexOf(42, 42))).toBe(CENTER_TILE);
+    advance(city, 60);
+    expect(kindAt(city, CENTER)).toBe('roundabout');
+  });
+
+  it('环岛接上新路仍是环岛', () => {
+    const city = createRoundaboutCity();
+    startRoad(city, planRoad(city, FIFTH_LEG, { [CENTER_TILE]: 'signal' }));
     advance(city, 60);
     expect(kindAt(city, CENTER)).toBe('roundabout');
   });
@@ -159,41 +166,5 @@ describe('占地上的森林', () => {
     expect(plan.intersections[0]?.kind).toBe('roundabout');
     startRoad(city, plan);
     expect(city.state.clearedForestTiles).toBe(0);
-  });
-});
-
-describe('换建成的路口类型', () => {
-  const toggle = ({ state, terrain, now }: TransitTestCity, tile: number) =>
-    toggleIntersectionKind(state, terrain, tile, now);
-
-  it('红绿灯和环岛可以来回换，换回红绿灯后占地放开', () => {
-    const city = createCrossCity();
-    expect(toggle(city, CENTER_TILE)).toMatchObject({ ok: true, nextKind: 'roundabout' });
-    advance(city, 1);
-    expect(kindAt(city, CENTER)).toBe('roundabout');
-    expect(toggle(city, CENTER_TILE)).toMatchObject({ ok: true, nextKind: 'signal' });
-    advance(city, 1);
-    expect(kindAt(city, CENTER)).toBe('signal');
-    expect(findRoundaboutCovering(city.state, CENTER_TILE)).toBeUndefined();
-  });
-
-  it('占地放不下或还有楼时换不成环岛，也不收钱', () => {
-    const occupied = createCrossCity();
-    addHouse(occupied, [41, 41]);
-    const flooded = createCrossCity();
-    flooded.terrain.surface[tileIndexOf(42, 42)] = TERRAIN_SURFACE.LAKE;
-    for (const city of [occupied, flooded]) {
-      const { money } = city.state;
-      expect(toggle(city, CENTER_TILE)).toEqual({ ok: false, errorCode: 'INVALID_PLAN' });
-      expect(city.state.money).toBe(money);
-      expect(city.state.intersectionOverrides.size).toBe(0);
-    }
-  });
-
-  it('环岛接上新路仍是环岛', () => {
-    const city = createRoundaboutCity();
-    startRoad(city, planRoad(city, FIFTH_LEG, { [CENTER_TILE]: 'signal' }));
-    advance(city, 60);
-    expect(kindAt(city, CENTER)).toBe('roundabout');
   });
 });

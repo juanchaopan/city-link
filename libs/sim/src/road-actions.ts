@@ -1,5 +1,5 @@
 /**
- * 道路建造、换等级、清森林与路口切换执行器；拆除、撤销和取消由同名入口一并导出。
+ * 道路建造、换等级与清森林执行器；换路口、拆除、撤销和取消由同名入口一并导出。
  *
  * 严格纯函数变更 `CitySimState`，不直接读取系统时钟，所有时间戳由调用方传入；
  * 同步产出可直接写入离线同步队列的 `SimSyncDelta`。
@@ -16,18 +16,17 @@ import {
   recordTrackConstruction,
 } from './action-helpers';
 import type { ActionContext } from './action-helpers';
-import { createEmptySyncDelta, createEmptyUndoRecord, toSyncRoad } from './action-types';
+import { createEmptyUndoRecord, toSyncRoad } from './action-types';
 import type {
   ActionFailure,
   CommitActionResult,
   FacilityStatusSnapshot,
-  IntersectionOverrideSnapshot,
   RoadUndoSnapshot,
-  ToggleIntersectionResult,
 } from './action-types';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { mulDivCeil } from './fixed-math';
+import { completeIntersectionWork, recordIntersectionWork } from './intersection-work-state';
 import { sumCharges, sumFullCost } from './line-billing';
 import {
   computeRoadBaseDurationSec,
@@ -36,8 +35,6 @@ import {
   isSegmentCollinearWithPlanAtTile,
   summarizeSegmentTileOverlap,
 } from './road-geometry';
-import { rebuildRoadGridAndGraph } from './road-graph';
-import { previewRoundaboutSite } from './road-intersections';
 import type { ClearForestPreview, PlannedRoadTile, RoadPlanPreview } from './road-planner';
 import { extractUncoveredTileRuns, partitionPlannedRoadSubRuns } from './road-sub-runs';
 import type { OverlappedTilesByElevation, PlannedSubRun } from './road-sub-runs';
@@ -45,15 +42,11 @@ import { isRoundaboutCenter } from './roundabout-footprint';
 import {
   addRoadSegment,
   allocateObjectId,
-  clearIntersectionOverride,
-  getIntersectionAtTile,
-  getIntersectionOverride,
   getRoadSegment,
   getRoadSegmentTiles,
   markRoadDerivedDirty,
   removeRoadSegment,
   ROAD_GRADE_CODE,
-  setIntersectionOverride,
   setRoadSegmentStatus,
   upsertFacility,
 } from './sim-state';
@@ -71,7 +64,6 @@ export type {
   CommitActionResult,
   CommitActionSuccess,
   FacilityStatusSnapshot,
-  IntersectionOverrideSnapshot,
   KeptTileCharge,
   KeptTileLayer,
   RailUndoSnapshot,
@@ -84,6 +76,7 @@ export type {
   UndoSuccess,
 } from './action-types';
 export { commitDemolish } from './demolish-actions';
+export { toggleIntersectionKind } from './intersection-actions';
 export {
   cancelConstruction,
   computeRefundableCost,
@@ -600,32 +593,31 @@ function commitSinglePlannedFacility(ctx: RoadCommitContext, item: PlannedFacili
   });
 }
 
-/** 记下这一格原来的路口类型，撤销时恢复。 */
-function snapshotOverride(state: CitySimState, tileIndex: number): IntersectionOverrideSnapshot {
-  const previousKind = getIntersectionOverride(state, tileIndex);
-  return { tileIndex, ...(previousKind !== undefined ? { previousKind } : {}) };
+/** 这次修路里经过指定格的工程。 */
+function listWorksThroughTile(
+  { state, createdConstructionIds }: RoadCommitContext,
+  tileIndex: number,
+): number[] {
+  return createdConstructionIds.filter((id) => {
+    const roadId = state.constructions.get(id)?.objectId ?? 0;
+    return getRoadSegment(state, roadId)?.tiles.includes(tileIndex);
+  });
 }
 
-/** 按预览写入每个路口的类型：环岛记在中心格上，红绿灯不用记录。 */
-function applyPlannedIntersectionKinds(
-  state: CitySimState,
-  intersections: RoadPlanPreview['intersections'],
-): IntersectionOverrideSnapshot[] {
-  const snapshots: IntersectionOverrideSnapshot[] = [];
-  for (const { kind, tileIndex, mergedTiles } of intersections) {
-    if (kind === 'roundabout') {
-      if (isRoundaboutCenter(state, tileIndex)) continue;
-      snapshots.push(snapshotOverride(state, tileIndex));
-      setIntersectionOverride(state, tileIndex, kind);
-      continue;
-    }
-    for (const tile of mergedTiles) {
-      if (getIntersectionOverride(state, tile) === undefined) continue;
-      snapshots.push(snapshotOverride(state, tile));
-      clearIntersectionOverride(state, tile);
+/**
+ * 按预览定下环岛，确认时就生效；红绿灯不用记录，已经有的环岛保持原样。
+ *
+ * 类型记在经过路口的工程上：这些工程都撤销或取消了，路口才变回原来的类型。
+ */
+function applyPlannedRoundabouts(ctx: RoadCommitContext): void {
+  const { state, preview } = ctx;
+  for (const { kind, tileIndex } of preview.intersections) {
+    if (kind !== 'roundabout' || isRoundaboutCenter(state, tileIndex)) continue;
+    for (const constructionId of listWorksThroughTile(ctx, tileIndex)) {
+      recordIntersectionWork(state, { constructionId, tileIndex, toKind: kind });
+      completeIntersectionWork(state, constructionId);
     }
   }
-  return snapshots;
 }
 
 /**
@@ -656,7 +648,7 @@ export function commitRoadPlan(
   commitRoadSegmentForPlan(ctx);
   for (const item of collectPlannedFacilitySpecs(preview)) commitSinglePlannedFacility(ctx, item);
   const clearance = applyClearance(ctx, terrain, preview);
-  const intersectionSnapshots = applyPlannedIntersectionKinds(state, preview.intersections);
+  applyPlannedRoundabouts(ctx);
   markRoadDerivedDirty(state);
 
   return {
@@ -675,7 +667,6 @@ export function commitRoadPlan(
       roadSnapshots: ctx.roadSnapshots,
       facilitySnapshots: ctx.facilitySnapshots,
       ...clearance,
-      intersectionSnapshots,
     },
     syncDelta: ctx.syncDelta,
   };
@@ -726,59 +717,5 @@ export function commitClearForest(
       clearedForestTiles: cleared,
     },
     syncDelta: ctx.syncDelta,
-  };
-}
-
-/** 占地放得下环岛，也没有要先搬走的楼。 */
-function canBecomeRoundabout(
-  state: CitySimState,
-  terrain: SimTerrainView,
-  tileIndex: number,
-): boolean {
-  const site = previewRoundaboutSite(state, terrain, tileIndex);
-  return site?.valid === true && site.buildingIds.length === 0;
-}
-
-/**
- * E8 建成后路口红绿灯/环岛切换：收费四车道单格造价（¥100），即时生效并标脏路网图；
- * 占地放不下或还有楼时不能换成环岛。
- */
-export function toggleIntersectionKind(
-  state: CitySimState,
-  terrain: SimTerrainView,
-  tileIndex: number,
-  nowMs: number,
-  config: BalanceConfig = BALANCE_CONFIG_V1,
-): ToggleIntersectionResult {
-  if (state.roadGraphDirty) {
-    rebuildRoadGridAndGraph(state, config);
-  }
-  const inter = getIntersectionAtTile(state, tileIndex);
-  if (!inter) return { ok: false, errorCode: 'INTERSECTION_NOT_FOUND' };
-
-  const isRoundabout = isRoundaboutCenter(state, inter.tileIndex);
-  if (!isRoundabout && !canBecomeRoundabout(state, terrain, inter.tileIndex)) {
-    return { ok: false, errorCode: 'INVALID_PLAN' };
-  }
-  const cost = config.money.transportInfra.fourLaneRoad.buildCost;
-  const err = checkActionFunds(state, cost);
-  if (err) return err;
-
-  state.money -= cost;
-  const nextKind = isRoundabout ? 'signal' : 'roundabout';
-  setIntersectionOverride(state, inter.tileIndex, nextKind);
-
-  const syncDelta = createEmptySyncDelta();
-  syncDelta.moneyDelta = -cost;
-  syncDelta.expenseReported = cost;
-
-  return {
-    ok: true,
-    tileIndex: inter.tileIndex,
-    previousKind: inter.kind,
-    nextKind,
-    cost,
-    changedAt: nowMs,
-    syncDelta,
   };
 }

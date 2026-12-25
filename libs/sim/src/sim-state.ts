@@ -44,6 +44,8 @@ import type {
 } from './codec-sections';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
+import { dropIntersectionWorks } from './intersection-works';
+import type { IntersectionWorks } from './intersection-works';
 import { createEmptyTrafficState } from './traffic-state';
 import type { TrafficState } from './traffic-state';
 import type { WorkLedger } from './work-ledger';
@@ -337,6 +339,8 @@ export interface CitySimState {
   readonly roads: RoadSegmentColumns;
   readonly intersections: IntersectionColumns;
   readonly intersectionOverrides: Map<number, IntersectionKind>;
+  /** 还没了结的工程各自定下了哪些路口的类型（按路口中心格索引，随 CTSV v5 段 16 持久化）。 */
+  readonly intersectionWorks: IntersectionWorks;
   /** 已完工的铁路段（含拆除撤销期内的）；维护费、噪音和铁路通道只看这里。 */
   readonly rails: Map<number, SyncRailSegment>;
   /** 在建的铁路段，完工后移进 `rails`；存档里两者合在一起，读档时按工程记录分开。 */
@@ -572,6 +576,7 @@ function createObjectCollections() {
     roads: createRoadSegmentColumns(),
     intersections: createIntersectionColumns(),
     intersectionOverrides: new Map<number, IntersectionKind>(),
+    intersectionWorks: new Map() as IntersectionWorks,
     rails: new Map<number, SyncRailSegment>(),
     pendingRails: new Map<number, SyncRailSegment>(),
     transitLines: new Map<number, SyncTransitLine>(),
@@ -1077,12 +1082,13 @@ export function upsertConstruction(state: CitySimState, construction: SyncConstr
   advanceObjectIdPast(state, construction.id);
 }
 
-/** 移除工程记录。 */
+/** 移除工程记录，连同按工程编号附带的账目、森林和路口类型记录。 */
 export function removeConstruction(state: CitySimState, id: number): boolean {
   state.workLedgers.delete(id);
   state.clearForestConstructionTiles.delete(id);
   state.roadConstructionForestMeta.delete(id);
   state.facilityConstructionForestMeta.delete(id);
+  dropIntersectionWorks(state.intersectionWorks, id);
   if (state.pendingFacilityUpgrades.delete(id)) {
     state.zoneCandidatesDirty = true;
   }

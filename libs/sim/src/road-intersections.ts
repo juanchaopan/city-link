@@ -12,6 +12,7 @@ import {
   countRoadLegs,
   hasDiagonalCrossAt,
   isDiagonalCrossTile,
+  JUNCTION_MIN_LEGS,
 } from './road-dir-map';
 import type { RoadDirMap } from './road-dir-map';
 import { mergeConnectedIntersectionTiles, ROAD_DIR8_DX, ROAD_DIR8_DY } from './road-graph';
@@ -30,9 +31,6 @@ import type { SimTerrainView } from './terrain-view';
 
 /** 接了这么多条路的新路口，放得下环岛、占地上也没有楼时默认是环岛。 */
 const ROUNDABOUT_DEFAULT_LEGS = 5;
-
-/** 接了这么多条路才算路口。 */
-const JUNCTION_MIN_LEGS = 3;
 
 /** 路口不能修的原因。 */
 export type IntersectionErrorCode = 'INTERSECTION_NOT_FLAT' | 'BLOCKED_BY_ROUNDABOUT';

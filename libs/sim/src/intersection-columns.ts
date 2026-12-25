@@ -1,7 +1,7 @@
 /** 把路网图识别出的地面路口写进路口列：编号、红绿灯还是环岛、接了几条路和容量。 */
 
 import type { BalanceConfig } from './config/types';
-import { isRoundaboutCenter, listRoundaboutBuildings } from './roundabout-footprint';
+import { listRoundaboutBuildings } from './roundabout-footprint';
 import { INTERSECTION_KIND_CODE, ROAD_GRADE_CODE } from './sim-state';
 import type { CitySimState } from './sim-state';
 
@@ -16,13 +16,17 @@ export interface GroundJunction {
   readonly maxGradeCode: number;
 }
 
-/** 玩家选了环岛、路口只占一格、占地上的楼也都搬空了，才是环岛；其余都是红绿灯。 */
+/**
+ * 定下的类型是环岛、路口只占一格、占地上的楼也都搬空了，才是环岛；其余都是红绿灯。
+ *
+ * 换法还没完工时类型没有定下，路口照常是红绿灯。
+ */
 function resolveKindCode(state: CitySimState, { tiles, isDiagonalCross }: GroundJunction): number {
   const center = tiles[0] ?? 0;
   const isRoundabout =
     tiles.length === 1 &&
     !isDiagonalCross &&
-    isRoundaboutCenter(state, center) &&
+    state.intersectionOverrides.get(center) === 'roundabout' &&
     listRoundaboutBuildings(state, center).length === 0;
   return isRoundabout ? INTERSECTION_KIND_CODE.ROUNDABOUT : INTERSECTION_KIND_CODE.SIGNAL;
 }

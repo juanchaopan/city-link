@@ -1,7 +1,7 @@
 /**
  * 环岛占住的 5×5 格。
  *
- * 玩家选定的环岛从确认那一刻起就占住这些格，占地上的楼搬空以前也一样；
+ * 玩家选定的环岛从确认那一刻起就占住这些格，占地上的楼搬空以前、换法完工以前也一样；
  * 各处判断能不能修路、放设施、设站和长楼，都用这里的查询。
  */
 
@@ -12,13 +12,22 @@ import { tileIndexOf, tileXOf, tileYOf } from './terrain-view';
 /** 从中心格到占地边上的格数。 */
 export const ROUNDABOUT_RADIUS = 2;
 
-/** 指定格是不是一个占住占地的环岛的中心；所有占地查询都从这里读。 */
-export function isRoundaboutCenter(state: CitySimState, tile: number): boolean {
-  return state.intersectionOverrides.get(tile) === 'roundabout';
+/** 正在换成环岛、还没完工的路口。 */
+function isBecomingRoundabout({ intersectionWorks }: CitySimState, tile: number): boolean {
+  if (intersectionWorks.size === 0) return false;
+  const chain = intersectionWorks.get(tile);
+  return chain?.[chain.length - 1]?.toKind === 'roundabout';
 }
 
-function hasNoRoundabouts(state: CitySimState): boolean {
-  return state.intersectionOverrides.size === 0;
+/** 指定格是不是一个占住占地的环岛的中心；所有占地查询都从这里读。 */
+export function isRoundaboutCenter(state: CitySimState, tile: number): boolean {
+  return (
+    state.intersectionOverrides.get(tile) === 'roundabout' || isBecomingRoundabout(state, tile)
+  );
+}
+
+function hasNoRoundabouts({ intersectionOverrides, intersectionWorks }: CitySimState): boolean {
+  return intersectionOverrides.size === 0 && intersectionWorks.size === 0;
 }
 
 /** 以一格为中心、`radius` 格以内的格子，按行排列，超出城市的略去。 */
@@ -83,11 +92,11 @@ export function listRoundaboutBuildings(state: CitySimState, center: number): nu
   return [...ids].sort((a, b) => a - b);
 }
 
-/** 有楼拆掉以后调用：等着搬空的环岛占地上没有楼了，就标脏路网图，重建时从红绿灯变成环岛。 */
+/** 有楼拆掉以后调用：定下的环岛占地上没有楼了，就标脏路网图，重建时从红绿灯变成环岛。 */
 export function refreshWaitingRoundabouts(state: CitySimState): void {
-  for (const center of state.intersectionOverrides.keys()) {
+  for (const [center, kind] of state.intersectionOverrides) {
     const isWaiting =
-      isRoundaboutCenter(state, center) && getIntersectionAtTile(state, center)?.kind === 'signal';
+      kind === 'roundabout' && getIntersectionAtTile(state, center)?.kind === 'signal';
     if (isWaiting && listRoundaboutBuildings(state, center).length === 0) {
       markRoadDerivedDirty(state);
       return;

@@ -33,6 +33,7 @@ import { applyFacilityChanges } from './sync-facility-apply';
 import type { FacilityApplyResult } from './sync-facility-apply';
 import { applyRoadAndRailChanges } from './sync-infra-verify';
 import type { InfraApplyResult } from './sync-infra-verify';
+import { pruneFinishedIntersectionConversions } from './sync-intersection-verify';
 import { computeNextTotals } from './sync-next-totals';
 import { dropReusedIds } from './sync-object-ids';
 import { toRoadShape } from './sync-rail-verify';
@@ -267,7 +268,7 @@ interface BatchZoneInfo {
   readonly newlyZonedForestTiles: number;
 }
 
-/** 各对象和森林这一批花掉的钱，等着分到上报的工程里。 */
+/** 各对象和森林这一批花掉的钱，等着分到上报的工程里；还有核对工程时才算得出的造价下限。 */
 function collectUnallocatedCosts(
   { infra, lines, ...core }: CoreEntityApplyResult,
   { zoneResult }: BatchZoneInfo,
@@ -293,7 +294,16 @@ function collectUnallocatedCosts(
     remainingIndependentClearForestCost: { value: forest.extraPaidForestTiles * perForestTile },
     remainingZoneBuildCost: { value: Math.max(0, zoneResult.zoningBuildCostFloor) },
     roadUpgradeCostFloor: { value: 0 },
+    intersectionCostFloor: { value: 0 },
   };
+}
+
+/** 核对工程以后才知道的造价下限和已付清林费。 */
+interface ConstructionCosts {
+  readonly clearForestCostFloor: number;
+  readonly roadUpgradeCostFloor: number;
+  readonly intersectionCostFloor: number;
+  readonly nextPaidForestCredit: number;
 }
 
 function applyConstructionsAfterBuildings(
@@ -302,7 +312,7 @@ function applyConstructionsAfterBuildings(
   buildings: readonly SyncBuilding[],
   zoneInfo: BatchZoneInfo,
   clips: ClipCollector,
-): { clearForestCostFloor: number; roadUpgradeCostFloor: number; nextPaidForestCredit: number } {
+): ConstructionCosts {
   const forest = reconcileForestClearing(params, core);
   const isBaselineRebuild = params.isBaselineRebuild ?? false;
   const batchZoneUndoDiff: BatchZoneUndoDiff = {
@@ -331,6 +341,7 @@ function applyConstructionsAfterBuildings(
   return {
     clearForestCostFloor: forest.clearForestCostFloor,
     roadUpgradeCostFloor: upsertCtx.roadUpgradeCostFloor.value,
+    intersectionCostFloor: upsertCtx.intersectionCostFloor.value,
     nextPaidForestCredit: forest.nextPaidForestCredit,
   };
 }
@@ -346,7 +357,7 @@ function finalizeAllEntityChanges(
   core: CoreEntityApplyResult,
   zoneResult: AppliedZoneChanges,
   buildings: SyncBuilding[],
-  extraCosts: ReturnType<typeof applyConstructionsAfterBuildings>,
+  extraCosts: ConstructionCosts,
 ): Omit<EntityChangesResult, 'hasAgriTechPark'> {
   const { infra, objects, objectsMap, constructionsMap, linesMap, upgradeRollbacksMap } = core;
   const { config, serverNow, budgetByService } = params;
@@ -356,6 +367,7 @@ function finalizeAllEntityChanges(
     objectsMap,
     serverNow,
   );
+  pruneFinishedIntersectionConversions(constructionsMap, serverNow);
   settleVerifiedLines(linesMap, { objectsMap, constructionsMap, serverNow });
   core.heldUpgrades.restoreOriginals();
   const transitLines = sortedValuesById(linesMap);
@@ -365,6 +377,7 @@ function finalizeAllEntityChanges(
     core.facilityBuildCostFloor +
     core.lines.costFloor +
     extraCosts.roadUpgradeCostFloor +
+    extraCosts.intersectionCostFloor +
     extraCosts.clearForestCostFloor;
   const { zoneTileCounts } = zoneResult;
   const entities = {

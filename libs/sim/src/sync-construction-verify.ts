@@ -11,6 +11,7 @@ import type {
 import type { BalanceConfig } from './config/types';
 import type { FacilityFootprintRect } from './facility-catalog';
 import { ceilDiv, clampInt, mulDivCeil } from './fixed-math';
+import { isIntersectionConversion } from './intersection-works';
 import { countWorkTiles, sumCharges } from './line-billing';
 import {
   computeRoadBaseDurationSec,
@@ -30,6 +31,10 @@ import {
   computeUtilityUpgradeMinDurationSec,
   isUtilityUpgradeTargetLevelUnlocked,
 } from './sync-facility-verify';
+import {
+  getMaxIntersectionConversionMs,
+  isValidIntersectionConversion,
+} from './sync-intersection-verify';
 import { isGroundHighway } from './sync-overpass';
 import type { OverpassLedger } from './sync-overpass';
 import { toRoadShape } from './sync-rail-verify';
@@ -93,6 +98,8 @@ export interface ConstructionsUpsertContext {
   remainingIndependentClearForestCost: { value: number };
   remainingZoneBuildCost: { value: number };
   roadUpgradeCostFloor: { value: number };
+  /** 本批换路口一共至少要花的钱。 */
+  intersectionCostFloor: { value: number };
   effectiveClearedForestTiles: number;
   infraUncoveredForestById: ReadonlyMap<number, number>;
   facilityUncoveredForestById: ReadonlyMap<number, number>;
@@ -373,6 +380,10 @@ function resolveOwnFinishWindow(
   startedAt: number,
   ctx: ConstructionsUpsertContext,
 ): FinishWindow {
+  if (isIntersectionConversion(item)) {
+    const maxMs = getMaxIntersectionConversionMs(item.paid, ctx.config);
+    return { minAt: startedAt, maxAt: startedAt + maxMs };
+  }
   const durationMs = resolveConstructionDurationMs(item, ctx);
   if (durationMs === 0) return { minAt: startedAt, maxAt: startedAt };
   const speedupMs = isZoneUndoWindowConstruction(item, ctx) ? 0 : getAdSpeedupMs(item.id, ctx);
@@ -553,6 +564,9 @@ function allocateConstructionPaid(
   let paid: number;
   if (raw.kind === 'demolish') {
     paid = 0;
+  } else if (isIntersectionConversion(raw)) {
+    paid = raw.paid;
+    ctx.intersectionCostFloor.value += paid;
   } else if (isClearForestConstruction(raw)) {
     paid = Math.min(raw.paid, ctx.remainingIndependentClearForestCost.value);
     ctx.remainingIndependentClearForestCost.value -= paid;
@@ -712,9 +726,13 @@ function normalizeNewConstruction(
   raw: SyncConstruction,
   ctx: ConstructionsUpsertContext,
 ): SyncConstruction | undefined {
-  if (!hasConstructionTarget(raw, ctx) || ctx.constructionsMap.size >= MAX_CONSTRUCTIONS_PER_CITY) {
-    return undefined;
+  if (ctx.constructionsMap.size >= MAX_CONSTRUCTIONS_PER_CITY) return undefined;
+  if (isIntersectionConversion(raw)) {
+    const { roadsMap, railsMap, objectsMap, linesMap, buildingsMap, config } = ctx;
+    const entityMaps = [roadsMap, railsMap, objectsMap, linesMap, buildingsMap];
+    return isValidIntersectionConversion(raw, entityMaps, config) ? raw : undefined;
   }
+  if (!hasConstructionTarget(raw, ctx)) return undefined;
   if (ctx.linesMap.has(raw.objectId)) return raw;
   const roadUpgrade = prepareRoadUpgradeConstruction(raw, ctx);
   if (!roadUpgrade.accepted) return undefined;
