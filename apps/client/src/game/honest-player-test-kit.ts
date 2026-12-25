@@ -18,6 +18,7 @@ import {
   type SyncClipReason,
   TERRAIN_SURFACE,
   tileIndexOf,
+  upsertConstruction,
   type VerifiedCityState,
   verifySyncBatch,
 } from '@city-link/sim';
@@ -107,6 +108,8 @@ interface HonestServer {
   money: number;
   syncSeq: number;
   lastSyncAt: number;
+  /** 按工程编号记下的广告一共加速了多少秒。 */
+  readonly adSpeedups: Record<number, number>;
   readonly moneyClips: Set<SyncClipReason>;
 }
 
@@ -148,6 +151,7 @@ function acceptBatch(server: HonestServer, input: SyncCityInput, now: number): C
     request: { action: 'city.sync', protocolVersion: PROTOCOL_VERSION, ...input },
     serverNow: now,
     newlyAppliedCredits: [],
+    adSpeedupsByConstructionId: server.adSpeedups,
     terrain: server.terrain,
     config: CONFIG,
   });
@@ -209,6 +213,7 @@ export function createHonestCity(terrain: SimTerrainView = createForestTerrain()
     money: START_MONEY,
     syncSeq: 0,
     lastSyncAt: START_MS,
+    adSpeedups: {},
     moneyClips: new Set(),
   };
   const getNow = (): number => city.now;
@@ -244,6 +249,20 @@ export function pass(city: HonestCity, seconds: number): void {
     for (const input of listConversionCancelInputs(events)) city.sync.enqueueLocalChanges(input);
     if (syncChanges) city.sync.enqueueLocalChanges({ changes: syncChanges });
   }
+}
+
+/** 看一次广告给还没完工的工程加速：服务端先记下加速，客户端再上报新的完工时刻。 */
+export function watchAd({ session, sync, server, now }: HonestCity, constructionId: number): void {
+  const state = session.getState();
+  const work = state.constructions.get(constructionId);
+  if (!work || work.finishAt <= now) throw new Error(`工程 ${String(constructionId)} 不能加速`);
+  const { videoSpeedUpReductionSec } = CONFIG.time.operation;
+  server.adSpeedups[constructionId] =
+    (server.adSpeedups[constructionId] ?? 0) + videoSpeedUpReductionSec;
+  const finishAt = Math.max(now, work.finishAt - videoSpeedUpReductionSec * 1_000);
+  const sooner = { ...work, finishAt };
+  upsertConstruction(state, sooner);
+  sync.enqueueLocalChanges({ changes: { constructionsUpsert: [sooner] } });
 }
 
 /** 沿折线画一笔并确认；不能修时丢掉草稿。 */
