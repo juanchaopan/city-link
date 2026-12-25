@@ -221,15 +221,18 @@ function computeNextPaidForestCredit(params: {
   return clampInt(params.prevCredit - params.creditUsed + params.extraPaidForest, 0, maxCredit);
 }
 
-/** 这一批清了多少森林：上报并收费的格数、归到各工程的格数，和剩下的已付额度。 */
+/** 这一批清了多少森林：上报并收费的格数、其中最多几格算单独清林，和剩下的已付额度。 */
 interface ForestClearing {
   readonly effectiveClearedForestTiles: number;
-  readonly buildPaidForestTiles: number;
-  readonly extraPaidForestTiles: number;
+  readonly maxIndependentClearedTiles: number;
   readonly clearForestCostFloor: number;
   readonly nextPaidForestCredit: number;
 }
 
+/**
+ * 这一批压到的森林先由已付额度抵，抵不完的才必须由这一批付；付过的里面，多出必付的部分都可以是
+ * 单独清林。
+ */
 function reconcileForestClearing(
   params: EntityChangesParams,
   core: CoreEntityApplyResult,
@@ -246,7 +249,6 @@ function reconcileForestClearing(
   const creditUsed = params.isBaselineRebuild
     ? 0
     : Math.min(prevPaidForestCredit, uncoveredCount - paidForUncovered);
-  const extraPaidForestTiles = Math.max(0, effectiveClearedForestTiles - uncoveredCount);
   if (core.uncoveredForestTiles) {
     for (const tile of core.uncoveredForestTiles) {
       core.clearedForestSet.add(tile);
@@ -256,15 +258,14 @@ function reconcileForestClearing(
     isBaselineRebuild: params.isBaselineRebuild ?? false,
     prevCredit: core.paidForestCredit.value,
     creditUsed,
-    extraPaidForest: extraPaidForestTiles,
+    extraPaidForest: effectiveClearedForestTiles - paidForUncovered,
     clearedForestCount: core.clearedForestSet.size,
     conversionCredit: sumConversionForestCredit(core.constructionsMap, params.config),
     terrain: params.terrain,
   });
   return {
     effectiveClearedForestTiles,
-    buildPaidForestTiles: paidForUncovered,
-    extraPaidForestTiles,
+    maxIndependentClearedTiles: Math.max(0, effectiveClearedForestTiles - requiredForestTiles),
     clearForestCostFloor: effectiveClearedForestTiles * params.config.money.clearForestPerTile,
     nextPaidForestCredit,
   };
@@ -307,12 +308,14 @@ function collectUnallocatedCosts(
       core.facilityUpgradeCostById,
       lines.upgradeCostById,
     ),
-    remainingBuildForestCost: { value: forest.buildPaidForestTiles * perForestTile },
+    remainingForestCost: { value: forest.clearForestCostFloor },
     remainingBuildForestCostById: mergeCostMaps(
       buildForestCostMap(infra.infraUncoveredForestById, perForestTile),
       buildForestCostMap(core.facilityUncoveredForestById, perForestTile),
     ),
-    remainingIndependentClearForestCost: { value: forest.extraPaidForestTiles * perForestTile },
+    remainingIndependentClearForestCost: {
+      value: forest.maxIndependentClearedTiles * perForestTile,
+    },
     remainingZoneBuildCost: { value: Math.max(0, zoneResult.zoningBuildCostFloor) },
     roadUpgradeCostFloor: { value: 0 },
     intersectionCostFloor: { value: 0 },
@@ -331,8 +334,7 @@ interface ConstructionOutcome {
 /** 换路口不清林也不占对象，核对它时还不用知道这一批清了多少森林。 */
 const NO_FOREST_CLEARING: ForestClearing = {
   effectiveClearedForestTiles: 0,
-  buildPaidForestTiles: 0,
-  extraPaidForestTiles: 0,
+  maxIndependentClearedTiles: 0,
   clearForestCostFloor: 0,
   nextPaidForestCredit: 0,
 };

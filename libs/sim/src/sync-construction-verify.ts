@@ -4,7 +4,6 @@ import type {
   SyncBuilding,
   SyncConstruction,
   SyncFacilityObject,
-  SyncRailSegment,
   SyncRoadSegment,
   SyncTransitLine,
 } from '@city-link/protocol';
@@ -23,6 +22,8 @@ import {
   isClearForestConstruction,
   isZoneUndoWindowConstruction,
 } from './sync-construction-cancel';
+import { allocateConstructionPaid, hasRoadOrRail } from './sync-construction-paid';
+import type { ConstructionPaidContext } from './sync-construction-paid';
 import { isSettledRoadUpgrade, listSettledRoadUpgrades } from './sync-construction-settle';
 import { getFacilityConstructionSec } from './sync-costs';
 import type { VerifiedFacilityUpgradeMeta } from './sync-facility-apply';
@@ -43,7 +44,6 @@ import type { MutableRoadOccupancy, RoadUpgradeCosts } from './sync-road-verify'
 import {
   countLineTiles,
   countPaidTrackTiles,
-  listStationsFundedBy,
   resolveLineWorkDuration,
 } from './sync-transit-construction';
 import type { KeptStationWork, LineWorkDuration } from './sync-transit-construction';
@@ -76,31 +76,18 @@ export interface BatchZoneUndoDiff {
 }
 
 /** 核对一批工程所需的城市状态和还没分出去的造价。 */
-export interface ConstructionsUpsertContext {
+export interface ConstructionsUpsertContext extends ConstructionPaidContext {
   constructionsMap: Map<number, SyncConstruction>;
-  ledgers: WorkLedgerBook;
   zoneUndoWindowsMap: Map<number, VerifiedZoneUndoWindow>;
   upgradeRollbacksMap: Map<number, VerifiedFacilityUpgradeRollback>;
   batchZoneUndoDiff: BatchZoneUndoDiff;
   isBaselineRebuild: boolean;
-  objectsMap: Map<number, SyncFacilityObject>;
-  roadsMap: Map<number, SyncRoadSegment>;
-  railsMap: Map<number, SyncRailSegment>;
-  linesMap: ReadonlyMap<number, SyncTransitLine>;
   buildingsMap: Map<number, SyncBuilding>;
   vacatingBuildings: readonly SyncBuilding[];
   cancelledIdSet: ReadonlySet<number>;
   /** 线路工程取消后继续建的站，造价和时刻沿用原来的工程。 */
   keptStationWork: Map<number, KeptStationWork>;
-  remainingBuildCostByObjectId: Map<number, number>;
-  remainingUpgradeCostByObjectId: Map<number, number>;
-  remainingBuildForestCost: { value: number };
-  remainingBuildForestCostById: Map<number, number>;
-  remainingIndependentClearForestCost: { value: number };
-  remainingZoneBuildCost: { value: number };
   roadUpgradeCostFloor: { value: number };
-  /** 本批换路口一共至少要花的钱。 */
-  intersectionCostFloor: { value: number };
   effectiveClearedForestTiles: number;
   infraUncoveredForestById: ReadonlyMap<number, number>;
   facilityUncoveredForestById: ReadonlyMap<number, number>;
@@ -342,10 +329,6 @@ function resolveFacilityMaxDurationMs(
   return maxMs;
 }
 
-function hasRoadOrRail(objectId: number, ctx: ConstructionsUpsertContext): boolean {
-  return ctx.roadsMap.has(objectId) || ctx.railsMap.has(objectId);
-}
-
 /**
  * 清林最多可以等多久才开始：修路时选的环岛，占地里的林接在同时动工的路和别的环岛后面清，
  * 所以最多等它们一个接一个做完。没有同时动工的路就是单独清林，马上开始。
@@ -548,95 +531,6 @@ function hasConstructionTarget(raw: SyncConstruction, ctx: ConstructionsUpsertCo
     return true;
   }
   return isZoneUndoWindowConstruction(raw, ctx) && canAcceptZoneUndoWindowConstruction(ctx);
-}
-
-function consumeFromCostMap(map: Map<number, number>, id: number, requested: number): number {
-  const avail = map.get(id) ?? 0;
-  const taken = Math.min(requested, avail);
-  map.set(id, avail - taken);
-  return taken;
-}
-
-function consumeBuildForestCostForObject(
-  objectId: number,
-  needed: number,
-  ctx: ConstructionsUpsertContext,
-): number {
-  if (needed <= 0) return 0;
-  const ownAvail = ctx.remainingBuildForestCostById.get(objectId) ?? 0;
-  const fromForest = Math.min(needed, ctx.remainingBuildForestCost.value, ownAvail);
-  if (fromForest > 0) {
-    ctx.remainingBuildForestCostById.set(objectId, ownAvail - fromForest);
-    ctx.remainingBuildForestCost.value -= fromForest;
-  }
-  return fromForest;
-}
-
-function allocateBuildConstructionPaid(
-  raw: SyncConstruction,
-  ctx: ConstructionsUpsertContext,
-): number {
-  let paid = consumeFromCostMap(ctx.remainingBuildCostByObjectId, raw.objectId, raw.paid);
-  if (paid < raw.paid && (hasRoadOrRail(raw.objectId, ctx) || ctx.objectsMap.has(raw.objectId))) {
-    paid += consumeBuildForestCostForObject(raw.objectId, raw.paid - paid, ctx);
-  }
-  return paid;
-}
-
-/** 线路工程的钱：先算挖线路的，再算它出钱建的每座站和站占地上的清林费。 */
-function allocateLineConstructionPaid(
-  raw: SyncConstruction,
-  ctx: ConstructionsUpsertContext,
-): number {
-  const trackCosts =
-    raw.kind === 'upgrade' ? ctx.remainingUpgradeCostByObjectId : ctx.remainingBuildCostByObjectId;
-  let paid = consumeFromCostMap(trackCosts, raw.objectId, raw.paid);
-  for (const { id } of listStationsFundedBy(raw.id, ctx.objectsMap)) {
-    paid += consumeFromCostMap(ctx.remainingBuildCostByObjectId, id, raw.paid - paid);
-    paid += consumeBuildForestCostForObject(id, raw.paid - paid, ctx);
-  }
-  return paid;
-}
-
-function allocateObjectConstructionPaid(
-  raw: SyncConstruction,
-  ctx: ConstructionsUpsertContext,
-): number {
-  if (hasRoadOrRail(raw.objectId, ctx) && !ctx.ledgers.claim(raw)) return 0;
-  if (raw.kind !== 'upgrade') return allocateBuildConstructionPaid(raw, ctx);
-  let paid = consumeFromCostMap(ctx.remainingUpgradeCostByObjectId, raw.objectId, raw.paid);
-  if (paid < raw.paid && ctx.objectsMap.has(raw.objectId)) {
-    paid += consumeBuildForestCostForObject(raw.objectId, raw.paid - paid, ctx);
-  }
-  return paid;
-}
-
-function allocateConstructionPaid(
-  raw: SyncConstruction,
-  ctx: ConstructionsUpsertContext,
-  clips: ClipCollector,
-): number {
-  let paid: number;
-  if (raw.kind === 'demolish') {
-    paid = 0;
-  } else if (isIntersectionConversion(raw)) {
-    paid = raw.paid;
-    ctx.intersectionCostFloor.value += paid;
-  } else if (isClearForestConstruction(raw)) {
-    paid = Math.min(raw.paid, ctx.remainingIndependentClearForestCost.value);
-    ctx.remainingIndependentClearForestCost.value -= paid;
-  } else if (ctx.linesMap.has(raw.objectId)) {
-    paid = allocateLineConstructionPaid(raw, ctx);
-  } else if (isZoneUndoWindowConstruction(raw, ctx)) {
-    paid = Math.min(raw.paid, ctx.remainingZoneBuildCost.value);
-    ctx.remainingZoneBuildCost.value -= paid;
-  } else {
-    paid = allocateObjectConstructionPaid(raw, ctx);
-  }
-  if (paid !== raw.paid) {
-    clips.add('CONSTRUCTION_PAID_CLAMPED');
-  }
-  return paid;
 }
 
 function hasPendingRoadUpgrade(
