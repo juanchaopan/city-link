@@ -44,21 +44,23 @@ export function countWaivedZoneForestTiles(
   return Math.min(waivableTiles, ceilDiv(shortfall, clearForestPerTile));
 }
 
-/** 从额度里扣掉抵用的格数；这一批的划区撤销时，抵掉的格子也不退清林费。 */
+/**
+ * 从额度里扣掉抵用的格数；抵掉的格子也从这一批开的撤销窗口 `openedWindowId` 里减去，
+ * 撤销划区时不退它们的清林费。
+ */
 export function settleWaivedZoneForest(
   state: VerifiedCityState,
-  previousWindows: VerifiedCityState['zoneUndoWindows'],
+  openedWindowId: number | undefined,
   waivedTiles: number,
 ): VerifiedCityState {
   if (waivedTiles === 0) return state;
-  const previousIds = new Set(previousWindows.map(({ constructionId }) => constructionId));
   return {
     ...state,
     paidForestCredit: state.paidForestCredit - waivedTiles,
     zoneUndoWindows: state.zoneUndoWindows.map((window) =>
-      previousIds.has(window.constructionId)
-        ? window
-        : { ...window, forestTilesPaid: Math.max(0, window.forestTilesPaid - waivedTiles) },
+      window.constructionId === openedWindowId
+        ? { ...window, forestTilesPaid: Math.max(0, window.forestTilesPaid - waivedTiles) }
+        : window,
     ),
   };
 }

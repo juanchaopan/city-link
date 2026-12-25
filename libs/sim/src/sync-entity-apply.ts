@@ -65,6 +65,8 @@ export interface EntityChangesResult {
   hasAgriTechPark: boolean;
   /** 这一批新划的分区里，最多有几格的清林费可以由换环岛的额度抵掉。 */
   waivableZoneForestTiles: number;
+  /** 这一批开的划区撤销窗口的编号；没有开时没有。 */
+  openedZoneUndoWindowId: number | undefined;
 }
 
 /** 新的已核数据里这一批会变的部分；港口和销路上限由别的流程维护，原样带过去。 */
@@ -317,12 +319,13 @@ function collectUnallocatedCosts(
   };
 }
 
-/** 核对工程以后才知道的造价下限和已付清林费。 */
-interface ConstructionCosts {
+/** 核对工程以后才知道的造价下限、已付清林费和这一批开的划区撤销窗口。 */
+interface ConstructionOutcome {
   readonly clearForestCostFloor: number;
   readonly roadUpgradeCostFloor: number;
   readonly intersectionCostFloor: number;
   readonly nextPaidForestCredit: number;
+  readonly openedZoneUndoWindowId: number | undefined;
 }
 
 /** 换路口不清林也不占对象，核对它时还不用知道这一批清了多少森林。 */
@@ -388,12 +391,12 @@ function applyConstructionsAfterBuildings(
   buildings: readonly SyncBuilding[],
   zoneInfo: BatchZoneInfo,
   clips: ClipCollector,
-): ConstructionCosts {
+): ConstructionOutcome {
   const isBaselineRebuild = params.isBaselineRebuild ?? false;
   const batchZoneUndoDiff: BatchZoneUndoDiff = {
     runs: isBaselineRebuild ? [] : computeZoneDiffRuns(zoneInfo.zoneResult, core.consumedUndoTiles),
     forestTilesPaid: zoneInfo.newlyZonedForestTiles,
-    consumed: false,
+    openedWindowId: undefined,
   };
   const { occupancy, overpasses, infraUncoveredForestById } = core.infra;
   const createContext = (forest: ForestClearing): ConstructionsUpsertContext => ({
@@ -425,6 +428,7 @@ function applyConstructionsAfterBuildings(
     roadUpgradeCostFloor: upsertCtx.roadUpgradeCostFloor.value,
     intersectionCostFloor,
     nextPaidForestCredit: forest.nextPaidForestCredit,
+    openedZoneUndoWindowId: batchZoneUndoDiff.openedWindowId,
   };
 }
 
@@ -439,7 +443,7 @@ function finalizeAllEntityChanges(
   core: CoreEntityApplyResult,
   zoneResult: AppliedZoneChanges,
   buildings: SyncBuilding[],
-  extraCosts: ConstructionCosts,
+  outcome: ConstructionOutcome,
 ): Pick<EntityChangesResult, 'nextVerifiedState' | 'buildCostFloor' | 'validCancelRefund'> {
   const { infra, objects, objectsMap, constructionsMap, linesMap, upgradeRollbacksMap } = core;
   const { config, serverNow, budgetByService } = params;
@@ -458,9 +462,9 @@ function finalizeAllEntityChanges(
     infra.infraBuildCostFloor +
     core.facilityBuildCostFloor +
     core.lines.costFloor +
-    extraCosts.roadUpgradeCostFloor +
-    extraCosts.intersectionCostFloor +
-    extraCosts.clearForestCostFloor;
+    outcome.roadUpgradeCostFloor +
+    outcome.intersectionCostFloor +
+    outcome.clearForestCostFloor;
   const { zoneTileCounts } = zoneResult;
   const entities = {
     ...{ buildings, objects, roads: sortedValuesById(infra.roadsMap), rails: infra.rails },
@@ -477,7 +481,7 @@ function finalizeAllEntityChanges(
       config,
     ),
     clearedForestRuns: encodeTileSetToClearedForestRuns(core.clearedForestSet),
-    paidForestCredit: extraCosts.nextPaidForestCredit,
+    paidForestCredit: outcome.nextPaidForestCredit,
     zoneUndoWindows: sortedByConstructionId(core.zoneUndoWindowsMap),
     facilityUpgradeRollbacks: sortedByConstructionId(upgradeRollbacksMap),
   });
@@ -565,7 +569,7 @@ export function applyAllEntityChanges(
   }
   const newlyZonedForestTiles = prepayZoneForest(params, zoneResult, core);
   const { buildings, hasAgriTechPark } = applyVerifiedBuildings(params, core, zoneResult, clips);
-  const extraCosts = applyConstructionsAfterBuildings(
+  const outcome = applyConstructionsAfterBuildings(
     params,
     core,
     buildings,
@@ -574,13 +578,14 @@ export function applyAllEntityChanges(
   );
   const { clearedForestSet } = core;
   const { zoneGrid } = zoneResult;
-  const paidForestCredit = extraCosts.nextPaidForestCredit;
+  const { nextPaidForestCredit: paidForestCredit, openedZoneUndoWindowId } = outcome;
   return {
-    ...finalizeAllEntityChanges(params, core, zoneResult, buildings, extraCosts),
+    ...finalizeAllEntityChanges(params, core, zoneResult, buildings, outcome),
     hasAgriTechPark,
     waivableZoneForestTiles: countWaivableZoneForestTiles(
       { newlyZonedForestTiles, paidForestCredit, zoneGrid, clearedForestSet },
       terrain,
     ),
+    openedZoneUndoWindowId,
   };
 }

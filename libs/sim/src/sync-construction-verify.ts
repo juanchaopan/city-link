@@ -71,7 +71,8 @@ const MAX_FACILITY_UPGRADE_ROLLBACKS = 1_024;
 export interface BatchZoneUndoDiff {
   readonly runs: VerifiedZoneUndoRun[];
   readonly forestTilesPaid: number;
-  consumed: boolean;
+  /** 这一批开的撤销窗口的编号；一批最多开一个，还没开时没有。 */
+  openedWindowId: number | undefined;
 }
 
 /** 核对一批工程所需的城市状态和还没分出去的造价。 */
@@ -261,16 +262,22 @@ function resolveLineDuration(
   return resolveLineWorkDuration(item, line, newTileCount, ctx);
 }
 
+/** 清林工程付的钱够清几格，就要清多久。 */
+function resolveClearingMs(
+  { paid }: Pick<SyncConstruction, 'paid'>,
+  { money, time }: BalanceConfig,
+): number {
+  const perTileCost = money.clearForestPerTile;
+  const tiles = perTileCost > 0 ? Math.floor(paid / perTileCost) : 0;
+  return tiles * time.constructionSec.clearForestPerTile * MS_PER_SEC;
+}
+
 function resolveConstructionDurationMs(
   item: ConstructionShape,
   ctx: ConstructionsUpsertContext,
 ): number {
   if (item.kind === 'demolish') return 0;
-  if (isClearForestConstruction(item)) {
-    const perTileCost = ctx.config.money.clearForestPerTile;
-    const tiles = perTileCost > 0 ? Math.floor(item.paid / perTileCost) : 0;
-    return tiles * ctx.config.time.constructionSec.clearForestPerTile * MS_PER_SEC;
-  }
+  if (isClearForestConstruction(item)) return resolveClearingMs(item, ctx.config);
   const lineWork = resolveLineDuration(item, ctx);
   if (lineWork) return lineWork.minSec * MS_PER_SEC;
   const obj = ctx.objectsMap.get(item.objectId);
@@ -339,13 +346,34 @@ function hasRoadOrRail(objectId: number, ctx: ConstructionsUpsertContext): boole
   return ctx.roadsMap.has(objectId) || ctx.railsMap.has(objectId);
 }
 
+/**
+ * 清林最多可以等多久才开始：修路时选的环岛，占地里的林接在同时动工的路和别的环岛后面清，
+ * 所以最多等它们一个接一个做完。
+ *
+ * 重建基线时那些工程可能已经完工、不在存档里了，等了多久以存档为准。
+ */
+function resolveMaxClearingWaitMs(
+  { id }: Pick<SyncConstruction, 'id'>,
+  startedAt: number,
+  { constructionsMap, isBaselineRebuild }: ConstructionsUpsertContext,
+): number {
+  if (isBaselineRebuild) return Number.MAX_SAFE_INTEGER;
+  let waitMs = 0;
+  for (const work of constructionsMap.values()) {
+    if (work.id === id || work.startedAt !== startedAt || work.kind === 'demolish') continue;
+    waitMs += work.finishAt - work.startedAt;
+  }
+  return waitMs;
+}
+
 function resolveMaxConstructionDurationMs(
   item: ConstructionShape,
+  startedAt: number,
   durationMs: number,
   ctx: ConstructionsUpsertContext,
 ): number {
   if (isClearForestConstruction(item)) {
-    return durationMs;
+    return durationMs + resolveMaxClearingWaitMs(item, startedAt, ctx);
   }
   const lineWork = resolveLineDuration(item, ctx);
   if (lineWork) return lineWork.maxSec * MS_PER_SEC;
@@ -387,7 +415,7 @@ function resolveOwnFinishWindow(
   const durationMs = resolveConstructionDurationMs(item, ctx);
   if (durationMs === 0) return { minAt: startedAt, maxAt: startedAt };
   const speedupMs = isZoneUndoWindowConstruction(item, ctx) ? 0 : getAdSpeedupMs(item.id, ctx);
-  const maxDurationMs = resolveMaxConstructionDurationMs(item, durationMs, ctx);
+  const maxDurationMs = resolveMaxConstructionDurationMs(item, startedAt, durationMs, ctx);
   return {
     minAt: computeMinFinishAt(startedAt, durationMs, speedupMs),
     maxAt: startedAt + Math.max(0, maxDurationMs - speedupMs),
@@ -425,28 +453,54 @@ function clampConstructionFinishAt(
   return clamped;
 }
 
-/**
- * 已核的线路工程只能靠看广告提前完工。
- *
- * 动工以后，原走向已经不在手里，改线新挖了多少格从已付的挖线路钱倒推。
- */
-function clampLineWorkFinishAt(
+/** 已核的工程只能靠看广告提前完工，不能早于自己的最短工期 `minDurationMs`。 */
+function clampVerifiedFinishAt(
+  prev: SyncConstruction,
+  minDurationMs: number,
+  reportedFinishAt: number,
+  ctx: ConstructionsUpsertContext,
+): number {
+  const minFinishAt = computeMinFinishAt(
+    prev.startedAt,
+    minDurationMs,
+    getAdSpeedupMs(prev.id, ctx),
+  );
+  return clampInt(reportedFinishAt, Math.min(prev.finishAt, minFinishAt), prev.finishAt);
+}
+
+/** 线路动工以后，原走向已经不在手里，改线新挖了多少格从已付的挖线路钱倒推。 */
+function resolveVerifiedLineMs(
   prev: SyncConstruction,
   line: SyncTransitLine,
-  reportedFinishAt: number,
   ctx: ConstructionsUpsertContext,
 ): number {
   const newTileCount =
     prev.kind === 'build'
       ? countLineTiles(line)
       : countPaidTrackTiles(prev, ctx.objectsMap, ctx.config);
-  const { minSec } = resolveLineWorkDuration(prev, line, newTileCount, ctx);
-  const minFinishAt = computeMinFinishAt(
-    prev.startedAt,
-    minSec * MS_PER_SEC,
-    getAdSpeedupMs(prev.id, ctx),
-  );
-  return clampInt(reportedFinishAt, Math.min(prev.finishAt, minFinishAt), prev.finishAt);
+  return resolveLineWorkDuration(prev, line, newTileCount, ctx).minSec * MS_PER_SEC;
+}
+
+/** 已核工程的新完工时刻；清林接在哪些工程后面在收下时已经定了，那些工程了结以后不重算。 */
+function resolveUpdatedFinishAt(
+  prev: SyncConstruction,
+  reportedFinishAt: number,
+  ctx: ConstructionsUpsertContext,
+  clips: ClipCollector,
+): number {
+  const line = ctx.linesMap.get(prev.objectId);
+  if (line) {
+    return clampVerifiedFinishAt(
+      prev,
+      resolveVerifiedLineMs(prev, line, ctx),
+      reportedFinishAt,
+      ctx,
+    );
+  }
+  if (isClearForestConstruction(prev)) {
+    return clampVerifiedFinishAt(prev, resolveClearingMs(prev, ctx.config), reportedFinishAt, ctx);
+  }
+  return clampConstructionFinishAt(prev, prev.startedAt, reportedFinishAt, ctx, clips);
 }
 
 function updateExistingConstruction(
@@ -458,11 +512,10 @@ function updateExistingConstruction(
   if (isSettledRoadUpgrade(prev, ctx.roadsMap)) {
     return;
   }
-  const line = ctx.linesMap.get(prev.objectId);
-  const clampedFinishAt = line
-    ? clampLineWorkFinishAt(prev, line, raw.finishAt, ctx)
-    : clampConstructionFinishAt(prev, prev.startedAt, raw.finishAt, ctx, clips);
-  const nextFinishAt = Math.min(prev.finishAt, clampedFinishAt);
+  const nextFinishAt = Math.min(
+    prev.finishAt,
+    resolveUpdatedFinishAt(prev, raw.finishAt, ctx, clips),
+  );
   if (nextFinishAt !== raw.finishAt) {
     clips.add('FINISH_AT_CLAMPED');
   }
@@ -472,7 +525,7 @@ function updateExistingConstruction(
 function canAcceptZoneUndoWindowConstruction(ctx: ConstructionsUpsertContext): boolean {
   return (
     !ctx.isBaselineRebuild &&
-    !ctx.batchZoneUndoDiff.consumed &&
+    ctx.batchZoneUndoDiff.openedWindowId === undefined &&
     ctx.batchZoneUndoDiff.runs.length > 0 &&
     ctx.zoneUndoWindowsMap.size < MAX_ZONE_UNDO_WINDOWS
   );
@@ -689,7 +742,7 @@ function recordVerifiedZoneUndoWindow(
     forestTilesPaid: ctx.batchZoneUndoDiff.forestTilesPaid,
     runs: ctx.batchZoneUndoDiff.runs,
   });
-  ctx.batchZoneUndoDiff.consumed = true;
+  ctx.batchZoneUndoDiff.openedWindowId = normalized.id;
 }
 
 function recordFacilityUpgradeRollback(

@@ -341,7 +341,7 @@ function evaluateBatchFinancials(
   return {
     nextVerifiedState: settleWaivedZoneForest(
       entityRes.nextVerifiedState,
-      input.verifiedState.zoneUndoWindows,
+      entityRes.openedZoneUndoWindowId,
       fin.waivedZoneForestTiles,
     ),
     isOfflineGap,
