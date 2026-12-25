@@ -3,6 +3,7 @@ import { Graphics } from 'pixi.js';
 import type { BuildCategoryId } from '../../game/build-catalog';
 import { tokens } from '../tokens';
 import {
+  drawMetroIcon,
   drawPillarHallIcon,
   drawRecycleIcon,
   drawSolarPanelIcon,
@@ -10,6 +11,12 @@ import {
   drawUtilitiesTriIcon,
   drawWindTurbineIcon,
 } from './service-icons';
+import {
+  drawBusIcon,
+  drawFreightStationIcon,
+  drawPassengerStationIcon,
+  drawTrainIcon,
+} from './transport-icons';
 import {
   drawServiceIcon,
   drawUtilityIcon,
@@ -58,18 +65,6 @@ function drawHighwayGlyph(g: Graphics, cx: number, cy: number): void {
   g.moveTo(cx, cy - 11)
     .lineTo(cx, cy + 11)
     .stroke({ color: color.warningAmber, width: 2 });
-}
-
-function drawRailGlyph(g: Graphics, cx: number, cy: number): void {
-  g.roundRect(cx - 9, cy - 11, 18, 17, 5).fill(color.refreshBlue);
-  g.roundRect(cx - 6, cy - 8, 12, 7, 2).fill(color.skyMid);
-  g.circle(cx - 4, cy + 2, 1.8).fill(color.goldBright);
-  g.circle(cx + 4, cy + 2, 1.8).fill(color.goldBright);
-  g.moveTo(cx - 8, cy + 8)
-    .lineTo(cx - 12, cy + 13)
-    .moveTo(cx + 8, cy + 8)
-    .lineTo(cx + 12, cy + 13)
-    .stroke({ color: color.roadAsphalt, width: 2 });
 }
 
 function drawClearForestGlyph(g: Graphics, cx: number, cy: number): void {
@@ -157,6 +152,16 @@ const DIRECT_ITEM_GLYPHS: Readonly<Record<string, (g: Graphics, cx: number, cy: 
     two_lane: drawTwoLaneGlyph,
     four_lane: drawFourLaneGlyph,
     highway: drawHighwayGlyph,
+    rail_track: drawTrainIcon,
+    rail_freight_station: drawFreightStationIcon,
+    rail_passenger_station: drawPassengerStationIcon,
+    bus_line: (g, cx, cy) => {
+      drawBusIcon(g, cx, cy, 1.25);
+    },
+    metro_line: (g, cx, cy) => {
+      g.circle(cx, cy, 12).fill(color.textPrimary);
+      drawMetroIcon(g, cx, cy + 0.5);
+    },
     clear_forest: drawClearForestGlyph,
     park: (g, cx, cy) => {
       drawTreeIcon(g, cx, cy, 1.15);
@@ -190,10 +195,6 @@ export function drawCatalogItemGlyph(
     return;
   }
   if (drawUtilityItemGlyph(g, itemId, cx, cy)) return;
-  if (itemId.startsWith('rail_')) {
-    drawRailGlyph(g, cx, cy);
-    return;
-  }
   drawCategoryIcon(g, category, cx, cy);
 }
 

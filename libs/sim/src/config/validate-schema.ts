@@ -35,6 +35,7 @@ import {
   type IntBounds,
   type IntFieldSpec,
 } from './validate-helpers';
+import { validateTrafficGroup } from './validate-traffic';
 
 const BPS_BOUNDS: IntBounds = [0, 10_000];
 const WIDE_BPS_BOUNDS: IntBounds = [0, 100_000];
@@ -138,16 +139,6 @@ const TRANSPORT_FOOTPRINT_KEYS = [
   'domesticAirport',
   'internationalAirport',
   'internationalPort',
-] as const;
-
-const ROAD_SEGMENT_KEYS = ['twoLane', 'fourLane', 'highway', 'ramp'] as const;
-
-const INTERSECTION_KEYS = [
-  'twoLaneSignal',
-  'fourLaneSignal',
-  'roundabout',
-  'rampJunction',
-  'interchange',
 ] as const;
 
 const EDUCATION_RATE_KEYS = ['elementary', 'middle', 'middleWithLibrary', 'university'] as const;
@@ -1116,149 +1107,6 @@ function validateDemandGroup(root: Record<string, unknown>, collector: Validatio
     collector,
   );
   checkDemandVisitors(demand, collector);
-}
-
-function checkTrafficRoadsAndIntersections(
-  traffic: Record<string, unknown>,
-  collector: ValidationCollector,
-): void {
-  checkKeyedObjects(
-    getOwn(traffic, 'roadSegments'),
-    ROAD_SEGMENT_KEYS,
-    'traffic.roadSegments',
-    (item, itemPath, col) => {
-      const rec = asRecord(item, itemPath, col);
-      if (rec) {
-        checkIntFields(
-          rec,
-          [
-            ['lanes', 1, 16],
-            ['laneDailyCapacityPcu', 1, 100_000],
-            ['baseTravelTimeCentiMinPerTile', 1, 10_000],
-          ],
-          itemPath,
-          col,
-        );
-      }
-    },
-    collector,
-  );
-  checkKeyedObjects(
-    getOwn(traffic, 'intersections'),
-    INTERSECTION_KEYS,
-    'traffic.intersections',
-    (item, itemPath, col) => {
-      const rec = asRecord(item, itemPath, col);
-      if (rec) {
-        checkIntFields(
-          rec,
-          [
-            ['baseCapacityPcu', 1, 1_000_000],
-            ['baseDelayCentiMin', 0, 10_000],
-          ],
-          itemPath,
-          col,
-        );
-      }
-    },
-    collector,
-  );
-}
-
-function checkTrafficRoadsAndTransit(
-  traffic: Record<string, unknown>,
-  collector: ValidationCollector,
-): void {
-  checkTrafficRoadsAndIntersections(traffic, collector);
-  const transit = checkSubRecord(traffic, 'transit', 'traffic', collector);
-  if (!transit) {
-    return;
-  }
-  checkIntFields(
-    transit,
-    [
-      ['busWalkRadiusTiles', 1, 128],
-      ['metroWalkRadiusTiles', 1, 128],
-      ['walkTimeCentiMinPerTile', 0, 10_000],
-      ['busWaitTimeCentiMin', 0, 10_000],
-      ['metroWaitTimeCentiMin', 0, 10_000],
-      ['transferPenaltyCentiMin', 0, 10_000],
-      ['metroTravelTimeCentiMinPerTile', 1, 10_000],
-      ['dailyModeShareStepBps', 1, 10_000],
-    ],
-    'traffic.transit',
-    collector,
-  );
-  const vCost = checkSubRecord(transit, 'virtualCost', 'traffic.transit', collector);
-  if (vCost) {
-    checkUniformIntRecord(
-      vCost,
-      ['fuelPerTile', 'busFare', 'metroFare'],
-      [0, 10_000],
-      'traffic.transit.virtualCost',
-      collector,
-    );
-    checkDensityValues(
-      getOwn(vCost, 'parkingFeeByDensity'),
-      'traffic.transit.virtualCost.parkingFeeByDensity',
-      [0, 10_000],
-      collector,
-    );
-  }
-  checkIntTuple(
-    getOwn(transit, 'costToTimeByIncomeStarBps'),
-    4,
-    WIDE_BPS_BOUNDS,
-    'traffic.transit.costToTimeByIncomeStarBps',
-    collector,
-  );
-}
-
-function validateTrafficGroup(root: Record<string, unknown>, collector: ValidationCollector): void {
-  const traffic = checkSubRecord(root, 'traffic', '', collector);
-  if (!traffic) {
-    return;
-  }
-  checkIntFields(
-    traffic,
-    [
-      ['trafficZoneSize', 1, 256],
-      ['dailyAssignmentIterations', 1, 100],
-    ],
-    'traffic',
-    collector,
-  );
-  const pcu = checkSubRecord(traffic, 'pcuConversion', 'traffic', collector);
-  if (pcu) {
-    checkIntFields(
-      pcu,
-      [
-        ['commuteCarTripsPerWorker', 1, 100],
-        ['visitorsPerCarTrip', 1, 100],
-        ['cargoUnitsPerTruck', 1, 1_000],
-        ['truckPcu', 1, 100],
-        ['busPassengerCapacity', 1, 1_000],
-        ['busPcu', 1, 100],
-      ],
-      'traffic.pcuConversion',
-      collector,
-    );
-    checkIntTuple(
-      getOwn(pcu, 'shoppingCarTripsPerResidentByStarBps'),
-      4,
-      WIDE_BPS_BOUNDS,
-      'traffic.pcuConversion.shoppingCarTripsPerResidentByStarBps',
-      collector,
-    );
-  }
-  checkUniformIntRecord(
-    getOwn(traffic, 'congestion'),
-    ['minBps', 'maxBps', 'loadSquareFactorBps', 'clientTransitMinBps', 'clientTransitMaxBps'],
-    [1, 500_000],
-    'traffic.congestion',
-    collector,
-  );
-  checkTrafficRoadsAndTransit(traffic, collector);
 }
 
 function validateTimeGroup(root: Record<string, unknown>, collector: ValidationCollector): void {

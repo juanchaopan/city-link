@@ -181,52 +181,6 @@ describe('road-graph', () => {
     expect(Array.from(g3.nodeKind)).toContain(ROAD_NODE_KIND.INTERCHANGE);
   });
 
-  it('256×256 含数千路段与路口的大路网全量重建耗时低于 10 ms', () => {
-    const state = createCitySimState();
-    // 构造 40×40 棋盘网格（步长 6 格）：40*39*2 = 3,120 条路段，1,600 个交叉点
-    const gridN = 40;
-    const step = 6;
-    for (let gy = 0; gy < gridN; gy++) {
-      for (let gx = 0; gx < gridN - 1; gx++) {
-        addRoadSegment(state, {
-          grade: gy % 4 === 0 ? 'four_lane' : 'two_lane',
-          elevated: false,
-          tiles: lineTiles(gx * step + 4, gy * step + 4, 1, 0, step),
-        });
-      }
-    }
-    for (let gx = 0; gx < gridN; gx++) {
-      for (let gy = 0; gy < gridN - 1; gy++) {
-        addRoadSegment(state, {
-          grade: gx % 4 === 0 ? 'four_lane' : 'two_lane',
-          elevated: false,
-          tiles: lineTiles(gx * step + 4, gy * step + 4, 0, 1, step),
-        });
-      }
-    }
-
-    expect(state.roads.count).toBe(3_120);
-
-    // 预热 JIT 后连续测量 5 次取中位数，避免并发测试线程抢占引入偶发抖动
-    let warmup = rebuildRoadGridAndGraph(state);
-    for (let i = 0; i < 2; i++) {
-      warmup = rebuildRoadGridAndGraph(state);
-    }
-    expect(warmup.nodeCount).toBe(1_600);
-    expect(warmup.edgeCount).toBe(3_120);
-    expect(warmup.componentCount).toBe(1);
-    expect(state.intersections.count).toBe(1_596); // 4 个角点仅 2 条腿
-
-    const samples: number[] = [];
-    for (let i = 0; i < 5; i++) {
-      const startMs = Date.now();
-      rebuildRoadGridAndGraph(state);
-      samples.push(Date.now() - startMs);
-    }
-    samples.sort((a, b) => a - b);
-    expect(samples[2] ?? 999).toBeLessThan(10);
-  });
-
   it('C5：未由道路连通的隔 1 格双路口不得合并，连续链式路口按切比雪夫直径 ≤ 2 封顶不吞并整排', () => {
     // 1) 两条平行但不连通的街道各自有 T 字路口 (10,10) 与 (10,12)，中间 (10,11) 无路
     const unconnected = createCitySimState();

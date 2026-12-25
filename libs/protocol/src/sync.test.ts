@@ -805,17 +805,15 @@ describe('同步与入账协议 v4（sync.ts）', () => {
     ).toBe(false);
   });
 
-  it('协议 v7 city.sync 支持可选 budgetByService 字段，兼容省略该字段的 v6 请求并拒绝 v5', () => {
-    expect(PROTOCOL_VERSION).toBe(7);
-    expect(MIN_PROTOCOL_VERSION).toBe(6);
+  it('city.sync 支持可选 budgetByService 字段，并接受上一版协议省略该字段的请求', () => {
     expect(policyTierSchema.options).toEqual(['low', 'normal', 'high']);
 
-    // v6 省略 budgetByService 向后兼容
-    const v6Req = buildCitySyncRequest({ protocolVersion: 6 });
-    expect(v6Req.budgetByService).toBeUndefined();
-    expect(citySyncRequestSchema.parse(v6Req)).toEqual(v6Req);
+    // 省略 budgetByService 表示预算不变
+    const withoutBudget = buildCitySyncRequest({ protocolVersion: MIN_PROTOCOL_VERSION });
+    expect(withoutBudget.budgetByService).toBeUndefined();
+    expect(citySyncRequestSchema.parse(withoutBudget)).toEqual(withoutBudget);
 
-    // v7 携带四类公共服务预算
+    // 携带四类公共服务预算
     const budget = {
       police: 'high' as const,
       fire: 'low' as const,
@@ -823,11 +821,8 @@ describe('同步与入账协议 v4（sync.ts）', () => {
       school: 'high' as const,
     };
     expect(budgetByServiceSchema.parse(budget)).toEqual(budget);
-    const v7Req = buildCitySyncRequest({ protocolVersion: 7, budgetByService: budget });
-    expect(citySyncRequestSchema.parse(v7Req)).toEqual(v7Req);
-
-    // 旧版 v5 低于最低兼容版本
-    expect(5).toBeLessThan(MIN_PROTOCOL_VERSION);
+    const withBudget = buildCitySyncRequest({ budgetByService: budget });
+    expect(citySyncRequestSchema.parse(withBudget)).toEqual(withBudget);
 
     // 非法预算档位或缺少字段均被拒绝
     expect(budgetByServiceSchema.safeParse({ ...budget, police: 'very_high' }).success).toBe(false);
@@ -838,7 +833,6 @@ describe('同步与入账协议 v4（sync.ts）', () => {
     expect(
       citySyncRequestSchema.safeParse(
         buildCitySyncRequest({
-          protocolVersion: 7,
           budgetByService: { ...budget, school: 'invalid' as 'low' },
         }),
       ).success,

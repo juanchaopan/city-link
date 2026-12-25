@@ -2,6 +2,7 @@ import {
   cityCreateResultSchema,
   citySyncResultSchema,
   enterResultSchema,
+  MIN_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
   REQUIRED_PRIVACY_VERSION,
   slotPreviewResultSchema,
@@ -174,11 +175,11 @@ async function createCity(server: MemoryServer, openid: string, name: string) {
   return { playerId, cityId: created.city.cityId, slotId, sessionId: created.sessionId };
 }
 
-describe('city.sync 设施气候地形核验、协议 v7 budgetByService 持久化与 city_summary 联动（#32）', () => {
-  it('协议 v7 budgetByService 原子持久化并作用于下次同步与离线维护费；协议 v6 缺省沿用旧预算', async () => {
+describe('city.sync 设施气候地形核验、budgetByService 持久化与 city_summary 联动（#32）', () => {
+  it('budgetByService 原子持久化并作用于下次同步与离线维护费；上一版协议缺省时沿用已存预算', async () => {
     let nowMs = 1_700_000_000_000;
     const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
-    const openid = 'openid-budget-v7';
+    const openid = 'openid-budget';
     const c = await createCity(server, openid, '预算城');
 
     const cityDoc = mustPresent(server.database.cities.get(c.cityId), 'city');
@@ -193,14 +194,14 @@ describe('city.sync 设施气候地形核验、协议 v7 budgetByService 持久�
       school: 'high',
     };
 
-    // 第 1 次同步（v7）：铺贴路派出所 + 住宅（16 人）并将警察预算设为 high（130%）
+    // 第 1 次同步：铺贴路派出所 + 住宅（16 人）并将警察预算设为 high（130%）
     nowMs += 60_000;
     const sync1 = await server.call(
       makeSyncReq(
         {
           cityId: c.cityId,
           sessionId: c.sessionId,
-          batchId: 'b-v7-budget-1',
+          batchId: 'b-budget-1',
           syncSeq: 0,
           clientSentAt: nowMs,
         },
@@ -293,17 +294,17 @@ describe('city.sync 设施气候地形核验、协议 v7 budgetByService 持久�
     );
     expect(vf1.totals.hourlyMaintenanceFloor).toBe(expectedHighHourly);
 
-    // 第 2 次同步（协议 v6，省略 budgetByService）：沿用已持久化 highBudget
+    // 第 2 次同步（最低兼容协议版本，省略 budgetByService）：沿用已持久化 highBudget
     nowMs += 60_000;
     const sync2 = await server.call(
       makeSyncReq(
         {
           cityId: c.cityId,
           sessionId: c.sessionId,
-          batchId: 'b-v6-compat-2',
+          batchId: 'b-previous-protocol-2',
           syncSeq: 1,
           clientSentAt: nowMs,
-          protocolVersion: 6,
+          protocolVersion: MIN_PROTOCOL_VERSION,
         },
         {
           moneyDelta: -expectedHighHourly,
@@ -316,7 +317,7 @@ describe('city.sync 设施气候地形核验、协议 v7 budgetByService 持久�
     const after2 = mustPresent(server.database.cities.get(c.cityId), 'cityAfter2');
     expect(after2.budget_by_service).toEqual(highBudget);
 
-    // 第 3 次同步（跨 20 分钟离线门槛，v7 切到 low 档预算）：
+    // 第 3 次同步（跨 20 分钟离线门槛，切到 low 档预算）：
     // 离线账单严格按离开时的 high 档预算核算（不得被重连上报的新 low 预算追溯降费），
     // 新 low 档预算持久化后仅作用于本次同步后的在线阶段与后续同步。
     const lowBudget: BudgetByService = {
@@ -331,7 +332,7 @@ describe('city.sync 设施气候地形核验、协议 v7 budgetByService 持久�
         {
           cityId: c.cityId,
           sessionId: c.sessionId,
-          batchId: 'b-v7-offline-low',
+          batchId: 'b-offline-low',
           syncSeq: 2,
           clientSentAt: nowMs,
         },
@@ -372,7 +373,7 @@ describe('city.sync 设施气候地形核验、协议 v7 budgetByService 持久�
         {
           cityId: c.cityId,
           sessionId: c.sessionId,
-          batchId: 'b-v7-offline-after-low',
+          batchId: 'b-offline-after-low',
           syncSeq: 3,
           clientSentAt: nowMs,
         },

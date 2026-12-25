@@ -145,6 +145,7 @@ export {
   BUILDING_SERVICE_FLAG,
   CLEARED_FOREST_BITS_BYTES,
   clearIntersectionOverride,
+  completeRailSegment,
   createCitySimState,
   createDefaultBuildingRuntime,
   createDefaultTaxRateByClass,
@@ -154,12 +155,14 @@ export {
   findConstructionByObjectId,
   getIntersectionAtTile,
   getIntersectionOverride,
+  getRailSegment,
   getRoadSegment,
   getRoadSegmentTiles,
   INTERSECTION_KIND_CODE,
   isForestCleared,
   isTileReservedByPendingUpgrade,
   isZoneForestPaid,
+  listRailSegments,
   listRoadSegments,
   markBuildingMetaDirty,
   markSeenNewTag,
@@ -173,6 +176,7 @@ export {
   removeFacility,
   removeRailSegment,
   removeRoadSegment,
+  removeTransitLine,
   ROAD_EDGE_GRADE_RAMP,
   ROAD_GRADE_CODE,
   ROAD_LAYER_KIND,
@@ -191,6 +195,7 @@ export {
   upsertConstruction,
   upsertFacility,
   upsertRailSegment,
+  upsertTransitLine,
 } from './sim-state';
 export type {
   AddRoadSegmentInput,
@@ -208,6 +213,47 @@ export type {
   SavedVacatingBaseline,
   UpdateRoadSegmentPatch,
 } from './sim-state';
+export {
+  cloneTrafficState,
+  createEmptyTrafficState,
+  TRAFFIC_ZONE_COUNT,
+  TRAFFIC_ZONE_PAIR_COUNT,
+  TRAFFIC_ZONES_PER_SIDE,
+  UNREACHABLE_ZONE_TIME,
+} from './traffic-state';
+export type {
+  DirectCommute,
+  DoorTrips,
+  IntersectionLoads,
+  LinkKeys,
+  LinkLoads,
+  TrafficDayProgress,
+  TrafficPublication,
+  TrafficState,
+} from './traffic-state';
+export { TrafficAssigner } from './traffic-assigner';
+export { ensureTrafficExhaustFresh } from './traffic-exhaust';
+export type { ExternalTrip } from './traffic-inputs';
+export { findBuildingDoorTile } from './traffic-places';
+export {
+  getFlowTier,
+  getTrafficLoadView,
+  getTransitUsageView,
+  listHomeCommutes,
+} from './traffic-views';
+export type {
+  FlowTier,
+  HomeCommuteView,
+  TrafficIntersectionView,
+  TrafficLinkView,
+  TrafficLoadView,
+  TransitLineUsage,
+  TransitStopUsage,
+  TransitUsageView,
+} from './traffic-views';
+export { MAX_FLOW_LINES, TrafficFlowQuery } from './traffic-flow-query';
+export type { TrafficFlowLine } from './traffic-flow-query';
+export type { TrafficFlowTarget } from './traffic-road-selection';
 export {
   classifyParkVariant,
   classifyWasteSiteVariant,
@@ -343,11 +389,14 @@ export type {
   RoadPlanPreview,
   TileRectInput,
 } from './road-planner';
+export type { RailSection } from './demolish-planner';
 export {
   cancelConstruction,
   commitClearForest,
   commitDemolish,
   commitRoadPlan,
+  computeRefundableCost,
+  prorateCancelRefund,
   toggleIntersectionKind,
   undoLastAction,
 } from './road-actions';
@@ -360,6 +409,8 @@ export type {
   CommitActionSuccess,
   FacilityStatusSnapshot,
   IntersectionOverrideSnapshot,
+  KeptTileCharge,
+  KeptTileLayer,
   RoadUndoSnapshot,
   SimSyncDelta,
   ToggleIntersectionResult,
@@ -368,6 +419,60 @@ export type {
   UndoResult,
   UndoSuccess,
 } from './road-actions';
+export type { RailUndoSnapshot, TransitLineUndoSnapshot } from './action-types';
+export { splitIntoSections } from './line-sections';
+export type { LineSection } from './line-sections';
+export { findRailComponentAtTile, getRailNetwork } from './rail-network';
+export type { RailLayout, RailNetwork, RailNetworkComponent } from './rail-network';
+export { previewRailPlan, RAIL_UNLOCK_LEVEL } from './rail-planner';
+export type {
+  PlannedRailRun,
+  PlannedRailTile,
+  RailPlanErrorCode,
+  RailPlanInput,
+  RailPlanPreview,
+} from './rail-planner';
+export { previewRailStation } from './rail-station-planner';
+export type {
+  RailStationErrorCode,
+  RailStationInput,
+  RailStationPreview,
+} from './rail-station-planner';
+export { findRailStationsOnTiles, isRailStationFacility } from './rail-station-rules';
+export type { RailStationKind } from './rail-station-rules';
+export { commitRailPlan, commitRailStation } from './rail-actions';
+export type {
+  CommitRailPlanResult,
+  CommitRailPlanSuccess,
+  CommitRailStationResult,
+} from './rail-actions';
+export {
+  computeTransitMaintenance,
+  findMetroStationAtStop,
+  findMetroStationCovering,
+  getNextTransitLineNumber,
+  getOperatingTransitLine,
+  getTransitLineColorIndex,
+  isMetroStationFacility,
+  listOperatingTransitLines,
+  listTransitLines,
+  TRANSIT_LINE_COLOR_COUNT,
+  TRANSIT_MODE_RULES,
+} from './transit-lines';
+export type { TransitLineShape, TransitMaintenance, TransitMode } from './transit-lines';
+export type {
+  InvalidTransitStop,
+  TransitLinePlan,
+  TransitPlanErrorCode,
+  TransitStopErrorCode,
+} from './transit-plan';
+export { previewBusLine } from './bus-line-planner';
+export type { BusLineInput, BusLinePreview } from './bus-line-planner';
+export { previewMetroLine } from './metro-line-planner';
+export type { MetroLineInput, MetroLinePreview, PlannedMetroStation } from './metro-line-planner';
+export { commitTransitLine } from './transit-actions';
+export type { CommitTransitLineResult, CommitTransitLineSuccess } from './transit-actions';
+export type { TransitLineChange } from './transit-lifecycle';
 export {
   applyZoneBrush,
   applyZoneOrBuildingDemolish,
@@ -546,11 +651,8 @@ export type {
   HourlySimPipelineDeps,
   HourlySimStepDefinition,
 } from './hourly-pipeline';
-export {
-  createGoldenTestTerrain,
-  EXPECTED_SIM_GOLDEN_HASH,
-  runSimGoldenSuite,
-} from './golden-suite';
+export { EXPECTED_SIM_GOLDEN_HASH } from './golden-expected';
+export { createGoldenTestTerrain, runSimGoldenSuite } from './golden-suite';
 export type { GoldenCaseResult, SimGoldenSuiteResult } from './golden-suite';
 export { DEFAULT_FRAME_BUDGET_MS, SimScheduler } from './scheduler';
 export type {
@@ -560,9 +662,11 @@ export type {
   RoadGraphRebuiltEvent,
   SimSchedulerEvent,
   SimSchedulerOptions,
+  SimSlicedTask,
   SimStepHandler,
   SimTaskContext,
   SimTickResult,
+  TransitLinesChangedEvent,
   VacatingRemovedEvent,
   ZoneDemolitionFinalizedEvent,
 } from './scheduler';

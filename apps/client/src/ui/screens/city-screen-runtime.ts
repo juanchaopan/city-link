@@ -1,0 +1,155 @@
+/** 主界面各部分共用的状态、图层和只读汇总。 */
+
+import type {
+  CityPopulationSummary,
+  CitySatisfactionBreakdown,
+  CityWasteStatus,
+} from '@city-link/sim';
+import { Container, Graphics } from 'pixi.js';
+import type { ServiceViewSubMode } from '../../game/build-catalog';
+import { computeGameClock, type GameClockSnapshot } from '../../game/game-clock';
+import type { CityScreenState } from '../../game/start-flow';
+import type { CityMapView } from '../../render/city-map-view';
+import type { PopulationViewMode } from '../../render/population-overlay';
+import type { TrafficSubMode } from '../../render/traffic-overlay';
+import type { OverlayStack } from '../overlay';
+import { tokens } from '../tokens';
+import type { CityBuildHostHandle } from './city-build-host';
+import type { CityHudHandle } from './city-hud';
+import { buildFallbackPopulationSummary } from './population-card';
+import type { PopulationViewEntrySource, PopulationViewHandle } from './population-view';
+import { buildFallbackSatisfactionBreakdown } from './satisfaction-card';
+import type {
+  ActiveServiceDataViewMode,
+  DataViewEntrySource,
+  ServiceViewHandle,
+} from './service-views';
+import type { TrafficFlowController } from './traffic-flow-view';
+import type { UiLayoutMetrics } from './types';
+
+export interface CityScreenLayers {
+  readonly view: Container;
+  readonly backdrop: Graphics;
+  readonly mapLayer: Container;
+  readonly hudLayer: Container;
+  readonly populationViewLayer: Container;
+  readonly serviceViewLayer: Container;
+  readonly trafficFlowLayer: Container;
+}
+
+export interface CityScreenRuntime {
+  state: CityScreenState;
+  clock: GameClockSnapshot;
+  hud: CityHudHandle;
+  mapView: CityMapView | null;
+  buildHost: CityBuildHostHandle | null;
+  populationViewMode: PopulationViewMode;
+  populationViewSource: PopulationViewEntrySource;
+  populationViewUi: PopulationViewHandle | null;
+  serviceViewMode: ActiveServiceDataViewMode | 'none';
+  serviceViewSubMode: ServiceViewSubMode;
+  trafficSubMode: TrafficSubMode;
+  serviceViewSource: DataViewEntrySource;
+  serviceViewUi: ServiceViewHandle | null;
+  /** 车流去向（E5），盖在主界面和数据视图上面。 */
+  trafficFlow: TrafficFlowController;
+  trayFocusActive: boolean;
+  clockAccumMs: number;
+  lastC3SummaryKey: string;
+  lastC4SummaryKey: string;
+}
+
+/** 数据视图和车流去向的控制器都要用到的东西。 */
+export interface DataViewDeps {
+  readonly rt: CityScreenRuntime;
+  readonly metrics: UiLayoutMetrics;
+  readonly layers: CityScreenLayers;
+  readonly overlayStack: OverlayStack;
+}
+
+const FALLBACK_WASTE_STATUS: CityWasteStatus = {
+  totalPopulation: 0,
+  totalCapacity: 0,
+  handledPopulation: 0,
+  unhandledPopulation: 0,
+  shortfallBps: 0,
+  handlingRateBps: 10_000,
+  connectedTileCount: 0,
+  totalTileCount: 0,
+  clusters: [],
+};
+
+export function readCityPopulationSummary(rt: CityScreenRuntime): CityPopulationSummary {
+  if (rt.buildHost) return rt.buildHost.getPopulationSummary();
+  return buildFallbackPopulationSummary(rt.state.city.level, rt.state.population);
+}
+
+export function readCitySatisfactionBreakdown(rt: CityScreenRuntime): CitySatisfactionBreakdown {
+  if (rt.buildHost) return rt.buildHost.getSatisfactionBreakdown();
+  return buildFallbackSatisfactionBreakdown(rt.state.satisfactionTier, rt.state.population);
+}
+
+export function readCityWasteStatus(rt: CityScreenRuntime): CityWasteStatus {
+  if (rt.buildHost) return rt.buildHost.getWasteStatus();
+  return FALLBACK_WASTE_STATUS;
+}
+
+export function isAnyStandaloneViewOpen(rt: CityScreenRuntime): boolean {
+  return (
+    rt.populationViewMode !== 'off' || rt.serviceViewMode !== 'none' || rt.trafficFlow.isOpen()
+  );
+}
+
+export function computeCurrentClock(
+  state: CityScreenState,
+  nowFn?: () => number,
+): GameClockSnapshot {
+  const nowMs = state.clockNowMs ?? nowFn?.() ?? Date.now();
+  return computeGameClock(nowMs + state.serverTimeOffsetMs, state.city.clockOrigin);
+}
+
+/** 顶栏、地图、建造宿主和车流去向由主界面随后装上。 */
+export function createCityScreenRuntime(
+  initialState: CityScreenState,
+  nowFn?: () => number,
+): CityScreenRuntime {
+  return {
+    state: initialState,
+    clock: computeCurrentClock(initialState, nowFn),
+    hud: null as unknown as CityHudHandle,
+    mapView: null,
+    buildHost: null,
+    populationViewMode: 'off',
+    populationViewSource: 'map',
+    populationViewUi: null,
+    serviceViewMode: 'none',
+    serviceViewSubMode: 'police',
+    trafficSubMode: 'all',
+    serviceViewSource: 'map',
+    serviceViewUi: null,
+    trafficFlow: null as unknown as TrafficFlowController,
+    trayFocusActive: false,
+    clockAccumMs: 0,
+    lastC3SummaryKey: '',
+    lastC4SummaryKey: '',
+  };
+}
+
+export function createCityScreenLayers(metrics: UiLayoutMetrics): CityScreenLayers {
+  const createLayer = (label: string) => {
+    const layer = new Container();
+    layer.label = label;
+    return layer;
+  };
+  return {
+    view: createLayer('city-screen-root'),
+    backdrop: new Graphics()
+      .rect(0, 0, metrics.width, metrics.height)
+      .fill(tokens.color.mapBackdrop),
+    mapLayer: createLayer('city-map-layer'),
+    hudLayer: createLayer('city-hud-layer'),
+    populationViewLayer: createLayer('city-population-view-layer'),
+    serviceViewLayer: createLayer('city-service-view-layer'),
+    trafficFlowLayer: createLayer('city-traffic-flow-layer'),
+  };
+}

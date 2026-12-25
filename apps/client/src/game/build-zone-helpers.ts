@@ -1,28 +1,14 @@
-import type {
-  BudgetByService,
-  SyncBuilding,
-  SyncChanges,
-  SyncConstruction,
-  SyncFacilityObject,
-  SyncRoadSegment,
-  TaxByClass,
-  ZonePatch,
-} from '@city-link/protocol';
 import {
-  type ActionFailure,
   type CitySimState,
   type DemolishPreview,
-  type SimSyncDelta,
   SIM_MAP_SIZE,
   SIM_TILE_COUNT,
   tileIndexOf,
   tileXOf,
   tileYOf,
-  type ZoneActionFailure,
   type ZoneOrBuildingDemolishPreview,
-  type ZoneSyncDelta,
 } from '@city-link/sim';
-import { collectTilesForRect } from './city-sim-bridge';
+import { collectTilesForRect } from './city-building-changes';
 
 const MAX_CONTIGUOUS_EMPTY_ZONE_TILES = 1_024;
 const ORTHO_DIRS: readonly (readonly [number, number])[] = [
@@ -31,134 +17,6 @@ const ORTHO_DIRS: readonly (readonly [number, number])[] = [
   [0, 1],
   [0, -1],
 ];
-
-/** 可入队的模拟增量联合类型（兼容道路/清森林/拆除与分区画刷/分区拆除）。 */
-export type AnySimSyncDelta = SimSyncDelta | ZoneSyncDelta;
-
-/** 与 `SyncController` 结构兼容的增量同步通道入参。 */
-export interface BuildSyncBatchInput {
-  readonly moneyDelta?: number;
-  readonly taxReportedByClass?: TaxByClass;
-  readonly expenseReported?: number;
-  readonly changes?: Partial<SyncChanges>;
-  readonly budgetByService?: BudgetByService;
-  readonly flushImmediately?: boolean;
-  readonly rolledBackForestTiles?: number;
-}
-
-function isZoneSyncDelta(delta: AnySimSyncDelta): delta is ZoneSyncDelta {
-  return 'zonePatches' in delta;
-}
-
-/** 将 `SimSyncDelta` 或 `ZoneSyncDelta` 转换为 `SyncController.enqueueLocalChanges` 入参。 */
-export function anySimSyncDeltaToBatchInput(
-  delta: AnySimSyncDelta,
-  options?: { readonly flushImmediately?: boolean },
-): BuildSyncBatchInput {
-  if (isZoneSyncDelta(delta)) {
-    return {
-      moneyDelta: delta.moneyDelta,
-      expenseReported: delta.expenseReported,
-      changes: {
-        zonePatches: delta.zonePatches,
-        buildingsUpsert: delta.buildingsUpsert,
-        buildingsRemove: delta.buildingsRemove,
-        constructionsUpsert: delta.constructionsUpsert,
-        constructionsCancel: {
-          cancelledIds: delta.cancelledConstructionIds,
-          clientCancelledBorderConstructionIds: [],
-        },
-        // 划区预付清森林费由服务端根据 zonePatches 核对，绝不重复上报 clearedForestTiles。
-        clearedForestTiles: 0,
-      },
-      ...(options?.flushImmediately ? { flushImmediately: true } : {}),
-    };
-  }
-  return {
-    moneyDelta: delta.moneyDelta,
-    expenseReported: delta.expenseReported,
-    changes: {
-      roadsUpsert: delta.roadsUpsert,
-      roadsRemove: delta.roadsRemove,
-      objectsUpsert: delta.objectsUpsert,
-      objectsRemove: delta.objectsRemove,
-      buildingsUpsert: delta.buildingsUpsert,
-      buildingsRemove: delta.buildingsRemove,
-      constructionsUpsert: delta.constructionsUpsert,
-      constructionsCancel: {
-        cancelledIds: delta.cancelledConstructionIds,
-        clientCancelledBorderConstructionIds: [],
-      },
-      clearedForestTiles: delta.clearedForestTiles,
-    },
-    ...(delta.rolledBackForestTiles !== undefined
-      ? { rolledBackForestTiles: delta.rolledBackForestTiles }
-      : {}),
-    ...(options?.flushImmediately ? { flushImmediately: true } : {}),
-  };
-}
-
-/** 合并道路/设施拆除增量与分区/楼宇拆除增量为单一同步入参。 */
-export function mergeDemolishSyncBatchInput(
-  roadDelta: SimSyncDelta,
-  zoneDelta: ZoneSyncDelta,
-  options?: { readonly flushImmediately?: boolean },
-): BuildSyncBatchInput {
-  const buildingsUpsert: SyncBuilding[] = [
-    ...roadDelta.buildingsUpsert,
-    ...zoneDelta.buildingsUpsert,
-  ];
-  const constructionsUpsert: SyncConstruction[] = [
-    ...roadDelta.constructionsUpsert,
-    ...zoneDelta.constructionsUpsert,
-  ];
-  const cancelledIds: number[] = [
-    ...roadDelta.cancelledConstructionIds,
-    ...zoneDelta.cancelledConstructionIds,
-  ];
-  const roadsUpsert: SyncRoadSegment[] = [...roadDelta.roadsUpsert];
-  const objectsUpsert: SyncFacilityObject[] = [...roadDelta.objectsUpsert];
-  const zonePatches: ZonePatch[] = [...zoneDelta.zonePatches];
-  return {
-    moneyDelta: roadDelta.moneyDelta + zoneDelta.moneyDelta,
-    expenseReported: roadDelta.expenseReported + zoneDelta.expenseReported,
-    changes: {
-      zonePatches,
-      roadsUpsert,
-      roadsRemove: roadDelta.roadsRemove,
-      objectsUpsert,
-      objectsRemove: roadDelta.objectsRemove,
-      buildingsUpsert,
-      buildingsRemove: [...roadDelta.buildingsRemove, ...zoneDelta.buildingsRemove],
-      constructionsUpsert,
-      constructionsCancel: { cancelledIds, clientCancelledBorderConstructionIds: [] },
-      clearedForestTiles: roadDelta.clearedForestTiles,
-    },
-    ...(options?.flushImmediately ? { flushImmediately: true } : {}),
-  };
-}
-
-/** 将 `ZoneActionFailure` 归一化为控制器对外统一的 `ActionFailure`。 */
-export function mapZoneFailureToActionFailure(failure: ZoneActionFailure): ActionFailure {
-  if (failure.errorCode === 'LEVEL_LOCKED') {
-    return { ok: false, errorCode: 'LEVEL_LOCKED' };
-  }
-  if (failure.errorCode === 'INSUFFICIENT_FUNDS') {
-    return {
-      ok: false,
-      errorCode: 'INSUFFICIENT_FUNDS',
-      requiredMoney: failure.requiredMoney,
-      shortfall: failure.shortfall,
-    };
-  }
-  if (failure.errorCode === 'UNDO_EXPIRED') {
-    return { ok: false, errorCode: 'UNDO_EXPIRED' };
-  }
-  if (failure.errorCode === 'UNDO_NOT_APPLICABLE') {
-    return { ok: false, errorCode: 'UNDO_NOT_APPLICABLE' };
-  }
-  return { ok: false, errorCode: 'INVALID_PLAN' };
-}
 
 /** 收集基础格集与关联楼宇占地涉及的全部标脏格索引。 */
 export function collectZoneAndBuildingDirtyTiles(

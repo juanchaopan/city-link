@@ -9,6 +9,7 @@ import type { IntersectionKind } from './codec-sections';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { clampInt } from './fixed-math';
+import { splitPathIntoStrokes } from './path-strokes';
 import {
   getAdjacentDir8Bit,
   isPlanTileCollinearWithDirMask,
@@ -835,20 +836,30 @@ function resolveHighwayTileContinuationMatch(
     : undefined;
 }
 
+/**
+ * 走回头路的一笔会分成几段存，所以每一段的两头各自算端点，和一段一段分开画的结果一样；
+ * 重走的格子沿用第一遍经过时的结果。
+ */
 function buildHighwayContinuationMatches(
   plannedTiles: readonly number[],
   targetElevated: boolean,
   hwMap: Map<number, HighwayTileLayerMeta>,
 ): (HighwayContinuationMatch | undefined)[] {
-  const result = new Array<HighwayContinuationMatch | undefined>(plannedTiles.length);
-  if (hwMap.size === 0) return result;
-  for (let i = 0; i < plannedTiles.length; i++) {
-    const t = plannedTiles[i] ?? -1;
-    const entry = hwMap.get(t);
-    if (!entry) continue;
-    result[i] = resolveHighwayTileContinuationMatch(plannedTiles, i, targetElevated, entry);
+  const matchByIndex = new Map<number, HighwayContinuationMatch | undefined>();
+  const matchByTile = new Map<number, HighwayContinuationMatch>();
+  for (const { start, end } of splitPathIntoStrokes(plannedTiles)) {
+    const strokeTiles = plannedTiles.slice(start, end + 1);
+    strokeTiles.forEach((tile, i) => {
+      const entry = hwMap.get(tile);
+      const match =
+        entry && resolveHighwayTileContinuationMatch(strokeTiles, i, targetElevated, entry);
+      matchByIndex.set(start + i, match);
+      if (match) matchByTile.set(tile, match);
+    });
   }
-  return result;
+  return plannedTiles.map((tile, i) =>
+    matchByIndex.has(i) ? matchByIndex.get(i) : matchByTile.get(tile),
+  );
 }
 
 /**

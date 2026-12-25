@@ -94,6 +94,10 @@ export {
   MAX_CREDIT_LIST_LIMIT,
   MAX_SYNC_REQUEST_BYTES,
   MAX_SYNC_RESPONSE_BYTES,
+  MAX_TRANSIT_LINE_NUMBER,
+  MAX_TRANSIT_LINES_PER_BATCH,
+  MAX_TRANSIT_PATH_TILES,
+  MAX_TRANSIT_STOPS_PER_LINE,
   objectStatusSchema,
   offlineClaimSummarySchema,
   policyTierSchema,
@@ -108,8 +112,10 @@ export {
   syncRailSegmentSchema,
   syncRoadSegmentSchema,
   syncSummaryReportSchema,
+  syncTransitLineSchema,
   taxByClassSchema,
   throughRouteCongestionItemSchema,
+  transitModeSchema,
   zonePatchSchema,
   zoneTypeSchema,
   type AdGrantPurpose,
@@ -145,15 +151,17 @@ export {
   type SyncRailSegment,
   type SyncRoadSegment,
   type SyncSummaryReport,
+  type SyncTransitLine,
   type TaxByClass,
   type ThroughRouteCongestionItem,
+  type TransitMode,
   type ZonePatch,
   type ZoneType,
 } from './sync';
 
 /** 当前协议版本。服务端兼容当前和上一版，更旧的客户端要提示更新。 */
-export const PROTOCOL_VERSION = 7;
-export const MIN_PROTOCOL_VERSION = 6;
+export const PROTOCOL_VERSION = 8;
+export const MIN_PROTOCOL_VERSION = 7;
 
 /** 当前生效的隐私保护指引版本，条款更新时递增。 */
 export const REQUIRED_PRIVACY_VERSION = 1;

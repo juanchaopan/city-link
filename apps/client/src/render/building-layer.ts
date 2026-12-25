@@ -33,10 +33,17 @@ import {
   packBakedFacilityColor,
 } from './facility-draw';
 import { CHUNKS_PER_AXIS, MAP_SIZE, type MapRenderMode, TOTAL_CHUNKS } from './map-camera';
+import { drawStation, isStationFacility, packBakedStationColor } from './station-draw';
 
 export { computeBuildingFootprintQuad } from './building-draw';
 
 const BAKED_TABLE_LEN = MAP_SIZE * MAP_SIZE;
+
+/** 预画图里一座设施的颜色；不归楼宇层画的返回 -1。 */
+function resolveBakedFacilityColor(fac: ReadonlyFacilityRenderItem): number {
+  if (!isBuildingLayerFacility(fac)) return -1;
+  return isStationFacility(fac) ? packBakedStationColor(fac) : packBakedFacilityColor(fac);
+}
 
 /** 构造预画分块图集 O(1) 楼宇与设施 2.5D 轮廓查找回调（定长 Int32Array，零每帧分配）。 */
 export function buildBakedBuildingColorLookup(
@@ -54,8 +61,7 @@ export function buildBakedBuildingColorLookup(
     table.fill(-1);
   }
   for (const fac of snapshot.facilities) {
-    if (!isBuildingLayerFacility(fac)) continue;
-    const packed = packBakedFacilityColor(fac);
+    const packed = resolveBakedFacilityColor(fac);
     if (packed >= 0) fillBakedRectFootprint(table, fac, packed);
   }
   return (tileIndex) => table[tileIndex] ?? -1;
@@ -156,6 +162,12 @@ function indexBuildings(snapshot: ReadonlyRoadRenderSnapshot | null): IndexedBui
     list.sort((a, b) => a.depthKey - b.depthKey || a.id - b.id);
   }
   return { byChunk, byId, nonActive, facilityCount };
+}
+
+/** 画一座设施；车站没完工时和其他设施一样画工地底板。 */
+function drawFacility(g: Graphics, terrain: TerrainData, fac: ReadonlyFacilityRenderItem): void {
+  if (isStationFacility(fac) && fac.status !== 'constructing') drawStation(g, terrain, fac);
+  else drawDetailedFacility(g, terrain, fac);
 }
 
 /**
@@ -521,7 +533,7 @@ export class BuildingLayer {
       if (entry.kind === 'building') {
         drawDetailedBuilding(g, this.terrain, entry.item, climate);
       } else {
-        drawDetailedFacility(g, this.terrain, entry.item);
+        drawFacility(g, this.terrain, entry.item);
       }
     }
   }

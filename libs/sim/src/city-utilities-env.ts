@@ -53,6 +53,7 @@ import type { CitySimState } from './sim-state';
 import { findRewardBuilding, isObjectOperational } from './sync-costs';
 import { hasForestAt, isWaterSurface } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
+import { collectMetroUndergroundTiles } from './transit-lines';
 
 const MIN_INT16 = -32_768;
 const MAX_INT16 = 32_767;
@@ -187,6 +188,8 @@ interface CityEnvUtilitiesCache {
   terrainRef: SimTerrainView | null;
   terrainBuilt: boolean;
   lastEnvAvgVersion: number;
+  /** 动态环境层算进去的是哪一版线路；地铁线变了要重算。 */
+  lastTransitLinesVersion: number;
   lastUtilitiesSummary: UtilitiesSummary | null;
   lastNearbyMallSummary: NearbyMallSummary | null;
   plantUsageById: Map<number, UtilityPlantUsageInfo>;
@@ -203,6 +206,7 @@ function getOrCreateEnvUtilitiesCache(state: CitySimState): CityEnvUtilitiesCach
       terrainRef: null,
       terrainBuilt: false,
       lastEnvAvgVersion: -1,
+      lastTransitLinesVersion: -1,
       lastUtilitiesSummary: null,
       lastNearbyMallSummary: null,
       plantUsageById: new Map<number, UtilityPlantUsageInfo>(),
@@ -1228,6 +1232,14 @@ function applyTransportFacilityNoise(state: CitySimState, config: BalanceConfig)
   }
 }
 
+/** 地铁线只影响正上方的格子，不向外扩散。 */
+function applyMetroLineNoise(state: CitySimState, config: BalanceConfig): void {
+  const { centerScore } = config.growth.environment.sources.metroUnderground;
+  for (const tile of collectMetroUndergroundTiles(state)) {
+    ENV_NOISE_ACCUM[tile] = i32At(ENV_NOISE_ACCUM, tile) + centerScore;
+  }
+}
+
 function resolveRewardNoiseSource(
   subtype: string,
   config: BalanceConfig,
@@ -1243,6 +1255,7 @@ function applyNoiseChannel(state: CitySimState, config: BalanceConfig): void {
   ENV_NOISE_ACCUM.fill(0);
   applyHighwayAndRailNoise(state, config);
   applyTransportFacilityNoise(state, config);
+  applyMetroLineNoise(state, config);
 
   for (const fac of getConnectedRewardBuildings(state, config)) {
     const src = resolveRewardNoiseSource(fac.subtype, config);
@@ -1367,6 +1380,7 @@ function rebuildEnvDynamicLayer(
     envGrid[i] = clampInt(g + n + p + e + citywideBonus, MIN_INT16, MAX_INT16);
   }
   updateBuildingEnvAverages(state);
+  cache.lastTransitLinesVersion = state.transitLinesVersion;
   state.envDynamicDirty = false;
   state.zoneCandidatesDirty = true;
 }
@@ -1383,7 +1397,7 @@ export function ensureEnvTerrainFresh(
   }
 }
 
-/** 仅在污染/噪音/绿化/设施源变化时叠加四通道动态环境层并刷新建筑 `envAvg`（稳态 O(1)）。 */
+/** 仅在污染/噪音/绿化/设施源或线路变化时叠加四通道动态环境层并刷新建筑 `envAvg`（稳态 O(1)）。 */
 export function ensureEnvDynamicFresh(
   state: CitySimState,
   terrain: SimTerrainView,
@@ -1391,7 +1405,8 @@ export function ensureEnvDynamicFresh(
 ): void {
   ensureEnvTerrainFresh(state, terrain, config);
   const cache = getOrCreateEnvUtilitiesCache(state);
-  if (state.envDynamicDirty || state.roadGraphDirty) {
+  const linesChanged = cache.lastTransitLinesVersion !== state.transitLinesVersion;
+  if (state.envDynamicDirty || state.roadGraphDirty || linesChanged) {
     rebuildEnvDynamicLayer(state, terrain, config);
     return;
   }

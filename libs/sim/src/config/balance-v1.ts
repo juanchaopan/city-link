@@ -462,7 +462,8 @@ export const BALANCE_CONFIG_V1: BalanceConfig = deepFreeze({
   },
 
   traffic: {
-    trafficZoneSize: 16,
+    trafficZoneSize: 32,
+    doorToDoorMaxOrigins: 512,
     dailyAssignmentIterations: 3,
     pcuConversion: {
       commuteCarTripsPerWorker: 2,
@@ -472,6 +473,11 @@ export const BALANCE_CONFIG_V1: BalanceConfig = deepFreeze({
       truckPcu: 2,
       busPassengerCapacity: 40,
       busPcu: 10,
+    },
+    rewardBuildingDailyTrips: {
+      stadium: 800,
+      university: 1_200,
+      convention_center: 2_400,
     },
     congestion: {
       minBps: 10_000,

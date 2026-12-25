@@ -8306,7 +8306,7 @@ describe('道路地形与等级解锁校验（#30）', () => {
     now += 3_000_000;
     scheduler.tick(sim, now);
 
-    // 1) P 字形高架同时局部升级拆段 segA 与 segB：合计实付 675,000，同步零纠偏
+    // 1) P 字形高架同时局部升级拆段 segA 与 segB：合计实付 625,000，同步零纠偏
     now += 2_000;
     const pPlan = previewRoadPlan(sim, terrain, {
       grade: 'highway',
@@ -8320,8 +8320,8 @@ describe('道路地形与等级解锁校验（#30）', () => {
       ],
     });
     expect(pPlan.valid).toBe(true);
-    expect(pPlan.roadCost).toBe(675_000);
-    expect(pPlan.totalCost).toBe(675_000);
+    expect(pPlan.roadCost).toBe(625_000);
+    expect(pPlan.totalCost).toBe(625_000);
 
     const pCommit = commitRoadPlan(sim, terrain, pPlan, now);
     if (!pCommit.ok) throw new Error('P-shape commit failed');
