@@ -44,13 +44,16 @@ function failUndo(rt: BuildRuntime, failure: ActionFailure, nowMs: number): Acti
   return failure;
 }
 
+/** 撤销换路口时绿岛的树跟着没了，环境马上重算。 */
 function undoAction(rt: BuildRuntime, record: UndoRecord, nowMs: number): BuildUndoResult {
   const state = rt.session.getState();
   const dirtyTiles = collectUndoTiles(state, record);
   const result = undoLastAction(state, record, nowMs);
   if (!result.ok) return failUndo(rt, result, nowMs);
   rt.activeUndo = null;
-  finalizeMutation(rt, dirtyTiles, nowMs);
+  finalizeMutation(rt, dirtyTiles, nowMs, {
+    refreshDerived: record.actionKind === 'intersection',
+  });
   dispatchSyncDelta(rt, result.syncDelta, FLUSH);
   return result;
 }

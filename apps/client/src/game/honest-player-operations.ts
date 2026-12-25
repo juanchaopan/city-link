@@ -5,6 +5,7 @@ import {
   isForestCleared,
   listRailSegments,
   listRoadSegments,
+  listRoundaboutTiles,
   SIM_MAP_SIZE,
   tileXOf,
   tileYOf,
@@ -117,11 +118,18 @@ function hasOverlappingRamps(state: CitySimState): boolean {
   return ramps.some((a, i) => ramps.slice(i + 1).some((b) => doRectsOverlap(a, b)));
 }
 
+/** 路口周围放得下环岛的格子；换环岛清出来的空地都在这里面。 */
+function collectJunctionSurroundings({ intersections }: CitySimState): Set<number> {
+  return new Set([...intersections.tileToSlot.keys()].flatMap(listRoundaboutTiles));
+}
+
 function hasVacatedForest(state: CitySimState): boolean {
   const lines = listLayeredLines(state);
+  const surroundings = collectJunctionSurroundings(state);
   return FOREST.some(
     (tile) =>
       isForestCleared(state, tile) &&
+      !surroundings.has(tile) &&
       (state.facilityGrid[tile] ?? 0) === 0 &&
       !lines.some(({ tiles }) => tiles.has(tile)),
   );
@@ -130,7 +138,7 @@ function hasVacatedForest(state: CitySimState): boolean {
 /**
  * 城市到了两端接下来会对不上的状态，序列就到此为止：
  * - 立交和匝道占地重叠，服务端不收后一个。
- * - 清过的林地空了出来，再修再撤销时，两端恢复的不是同一格。
+ * - 路口周围以外清过的林地空了出来，再修再撤销时，两端恢复的不是同一格。
  */
 export function isBeyondScope({ session }: HonestCity): boolean {
   const state = session.getState();

@@ -24,6 +24,7 @@ import type { JobAssignmentRow } from './codec-sections';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { clampInt } from './fixed-math';
+import { isTileOpenForGrowth } from './open-tile';
 import { collectOperationalNormalRoadTiles, countBuildingPopulation } from './road-geometry';
 import type { TileRectInput } from './road-planner';
 import {
@@ -505,6 +506,7 @@ function createBrushScanAccum(): BrushScanAccum {
   };
 }
 
+/** 环岛占地不在内：那里照样能划区，只是占着的时候不长楼。 */
 function isTileBlockedByInfra(
   state: CitySimState,
   roadInfraMask: Uint8Array,
@@ -1249,24 +1251,6 @@ function makeNonEmptyDiagnosis(
   };
 }
 
-function isTileFreeOfRoadOrInfra(state: CitySimState, tileIndex: number): boolean {
-  return (
-    (state.groundRoadGrid[tileIndex] ?? 0) === 0 &&
-    (state.elevatedRoadGrid[tileIndex] ?? 0) === 0 &&
-    (state.facilityGrid[tileIndex] ?? 0) === 0 &&
-    (state.railGrid[tileIndex] ?? 0) === 0 &&
-    !isTileReservedByPendingUpgrade(state, tileIndex & 255, tileIndex >> 8)
-  );
-}
-
-function isEmptyBrushZoneTile(state: CitySimState, tileIndex: number, zone: ZoneType): boolean {
-  return (
-    isBrushZoneType(zone) &&
-    (state.buildingGrid[tileIndex] ?? 0) === 0 &&
-    isTileFreeOfRoadOrInfra(state, tileIndex)
-  );
-}
-
 function collectEmptyZoneReasons(flags: {
   onSlope: boolean;
   missingRoad: boolean;
@@ -1340,7 +1324,7 @@ export function diagnoseEmptyZoneTile(
   }
   const zone = decodeZoneType(state.zoneGrid[tileIndex] ?? 0);
   const densityCap = decodeDensityTier(state.densityGrid[tileIndex] ?? 0);
-  if (!isEmptyBrushZoneTile(state, tileIndex, zone) || !isBrushZoneType(zone)) {
+  if (!isBrushZoneType(zone) || !isTileOpenForGrowth(state, tileIndex)) {
     return makeNonEmptyDiagnosis(tileIndex, zone, densityCap);
   }
   if (state.utilitiesDirty) {

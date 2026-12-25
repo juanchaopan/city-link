@@ -1,15 +1,18 @@
 /** 点地图时查出点到了什么：工地、设施、楼、路口、路段、空分区，以及铁路线段和公交站、地铁站。 */
 
-import type { ConstructionKind, SyncConstruction, SyncFacilityObject } from '@city-link/protocol';
+import type { SyncConstruction, SyncFacilityObject } from '@city-link/protocol';
 import {
   type CitySimState,
   findConstructionByObjectId,
   findMetroStationCovering,
+  findRoundaboutCovering,
   getIntersectionAtTile,
   getRailNetwork,
   getRailSegment,
   getRoadSegment,
+  isIntersectionConversion,
   listTransitLines,
+  previewIntersectionConversion,
   rebuildRoadGridAndGraph,
   SIM_MAP_SIZE,
   SIM_TILE_COUNT,
@@ -31,6 +34,9 @@ import {
   resolveRoadGradeLabel,
 } from './transport-view';
 
+/** 环道和绿岛盖住中心四周这么多格。 */
+const RING_REACH_TILES = 1;
+
 interface TileLocation {
   readonly tileIndex: number;
   readonly x: number;
@@ -41,12 +47,11 @@ function locate(tileIndex: number): TileLocation {
   return { tileIndex, x: tileXOf(tileIndex, SIM_MAP_SIZE), y: tileYOf(tileIndex, SIM_MAP_SIZE) };
 }
 
-function resolveConstructionTitle(
-  session: CitySimSession,
-  objectId: number,
-  kind: ConstructionKind,
-): string {
+function resolveConstructionTitle(session: CitySimSession, construction: SyncConstruction): string {
+  // 换回红绿灯当场完工，还在施工的只有换环岛
+  if (isIntersectionConversion(construction)) return '路口换环岛';
   const state = session.getState();
+  const { objectId, kind } = construction;
   const isUpgrade = kind === 'upgrade';
   const road = getRoadSegment(state, objectId);
   if (road) {
@@ -61,6 +66,10 @@ function resolveConstructionTitle(
   return `${name}${isUpgrade ? '升级' : ''}`;
 }
 
+function isOngoing({ kind, finishAt }: SyncConstruction, nowMs: number): boolean {
+  return kind !== 'demolish' && nowMs < finishAt;
+}
+
 function findActiveConstruction(
   state: CitySimState,
   objectId: number,
@@ -68,7 +77,23 @@ function findActiveConstruction(
 ): SyncConstruction | undefined {
   if (objectId <= 0) return undefined;
   const c = findConstructionByObjectId(state, objectId);
-  return c && c.kind !== 'demolish' && nowMs < c.finishAt ? c : undefined;
+  return c && isOngoing(c, nowMs) ? c : undefined;
+}
+
+/**
+ * 这一格所在的路口正在换类型的工程；工程不指向任何对象，从路口的记录里找。
+ *
+ * 还没换好的路口仍是红绿灯，占地上别的格子照常点到楼和分区。
+ */
+function findActiveConversion(
+  state: CitySimState,
+  tileIndex: number,
+  nowMs: number,
+): SyncConstruction | undefined {
+  const center = getIntersectionAtTile(state, tileIndex)?.tileIndex ?? tileIndex;
+  const last = state.intersectionWorks.get(center)?.at(-1);
+  const c = last && state.constructions.get(last.constructionId);
+  return c && isIntersectionConversion(c) && isOngoing(c, nowMs) ? c : undefined;
 }
 
 /** 在这一格停站的线路；公交按路面格，地铁按占着这一格的站。 */
@@ -84,13 +109,11 @@ function findStopAtTile(state: CitySimState, tileIndex: number) {
   return { station, mode, stopTile, lineIds } as const;
 }
 
-function inspectConstruction(
-  rt: BuildRuntime,
-  at: TileLocation,
+function findConstructionAtTile(
+  state: CitySimState,
+  tileIndex: number,
   nowMs: number,
-): MapInspectResult | null {
-  const state = rt.session.getState();
-  const { tileIndex } = at;
+): SyncConstruction | undefined {
   const stationId = state.facilityGrid[tileIndex] ?? 0;
   const station = state.facilities.get(stationId);
   const candidates = [
@@ -102,7 +125,16 @@ function inspectConstruction(
     state.railGrid[tileIndex] ?? 0,
     state.buildingGrid[tileIndex] ?? 0,
   ];
-  const c = candidates.flatMap((id) => findActiveConstruction(state, id, nowMs) ?? [])[0];
+  const [construction] = candidates.flatMap((id) => findActiveConstruction(state, id, nowMs) ?? []);
+  return construction ?? findActiveConversion(state, tileIndex, nowMs);
+}
+
+function inspectConstruction(
+  rt: BuildRuntime,
+  at: TileLocation,
+  nowMs: number,
+): MapInspectResult | null {
+  const c = findConstructionAtTile(rt.session.getState(), at.tileIndex, nowMs);
   if (!c) return null;
   const totalMs = Math.max(1, c.finishAt - c.startedAt);
   return {
@@ -111,7 +143,7 @@ function inspectConstruction(
     constructionId: c.id,
     objectId: c.objectId,
     constructionKind: c.kind,
-    title: resolveConstructionTitle(rt.session, c.objectId, c.kind),
+    title: resolveConstructionTitle(rt.session, c),
     progress: Math.min(1, Math.max(0, nowMs - c.startedAt) / totalMs),
     remainingMs: Math.max(0, c.finishAt - nowMs),
     startedAt: c.startedAt,
@@ -144,13 +176,37 @@ function inspectBuilding(
   return { kind, ...at, building, tiles: collectTilesForRect(building) };
 }
 
+/** 占地里的一格是不是环岛本身：环道和绿岛盖住的格，和直着通向中心的路。 */
+function isPartOfRoundabout(state: CitySimState, center: number, tileIndex: number): boolean {
+  const from = locate(center);
+  const to = locate(tileIndex);
+  const distance = Math.max(Math.abs(to.x - from.x), Math.abs(to.y - from.y));
+  return distance <= RING_REACH_TILES || (state.groundRoadGrid[tileIndex] ?? 0) > 0;
+}
+
+/** 点一格选中的是哪个路口，返回它的中心格。 */
+function findJunctionCenter(state: CitySimState, tileIndex: number): number | undefined {
+  const junction = getIntersectionAtTile(state, tileIndex);
+  if (junction) return junction.tileIndex;
+  const center = findRoundaboutCovering(state, tileIndex);
+  if (center === undefined || getIntersectionAtTile(state, center)?.kind !== 'roundabout') {
+    return undefined;
+  }
+  return isPartOfRoundabout(state, center, tileIndex) ? center : undefined;
+}
+
 function inspectIntersection(rt: BuildRuntime, at: TileLocation): MapInspectResult | null {
-  const state = rt.session.getState();
-  const intersection = getIntersectionAtTile(state, at.tileIndex);
-  if (!intersection) return null;
-  const toggleCost = rt.session.getConfig().money.transportInfra.fourLaneRoad.buildCost;
-  const canAffordToggle = state.money >= toggleCost;
-  return { kind: 'intersection', ...at, intersection, toggleCost, canAffordToggle };
+  const { session } = rt;
+  const state = session.getState();
+  const center = findJunctionCenter(state, at.tileIndex);
+  if (center === undefined) return null;
+  const conversion = previewIntersectionConversion(
+    state,
+    session.getTerrainView(),
+    center,
+    session.getConfig(),
+  );
+  return conversion ? { kind: 'intersection', ...locate(center), conversion } : null;
 }
 
 function readRoadLoadBps(rt: BuildRuntime, tile: number): number {

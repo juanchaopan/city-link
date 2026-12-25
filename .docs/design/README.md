@@ -14,6 +14,7 @@
 | `sync-and-verify.md` | 同步和校验框架（#29）：N2/N3 交互、协议 v4 与 MAINTENANCE 错误码、CTSV/CTVF 二进制格式、15 步盖章同步与并发细化、客户端离线队列与双份存档 | 已确认（#29） |
 | `main-ui-and-map.md` | 主界面和地图（#28）：B1/B1a/S1/S4/G4 界面框架、16×16 分块与 2048×2048 预画图集、四档缩放与手势、协议 v5 city.neighbors 与 city_snapshot | 已确认（#28） |
 | `roads-and-construction.md` | 道路和建造（#30）：D1–D15/E3/E8 建造交互、libs/sim 列式状态与 4 ms 调度器、八方向道路/坡/桥/跨线桥/路口/匝道/立交/清森林/10 秒撤销与拆除、CTSV v2、服务端地形校验与跨引擎金标准 | 已确认（#30） |
+| `junctions.md` | 路口、红绿灯和环岛（#74）：普通道路和路口的画法与尺寸、灯杆、信号周期、车怎么过路口、环岛 5×5 占地、换法的价格、工期、撤销和取消 | 已确认（#74） |
 | `zones-buildings-population.md` | 分区、楼和人（#31）：D5/E1/E2/E6/E12/C3/F4 交互、四类分区与征收、确定性长楼与升降星密度、人口学历就业与本城市场、协议 v6 与 CTSV v3、服务端五项核楼 | 已确认（#31） |
 | `services-utilities-satisfaction.md` | 公共服务、水电燃气、满意度和奖励建筑（#32）：D2/D6/D15/C4/E4/E7/E11/E12/F2/F3/F5/F6 交互、五种公共服务圆覆盖与预算、水电燃气分片供应与换厂、垃圾全城处理、四通道环境场与八项在线等待期、五档满意度与 30 座奖励建筑、协议 v7 与 CTSV v4、服务端核设施 | 已确认（#32） |
 | `traffic-rail-transit.md` | 交通、铁路、公交和地铁（#33）：D11/D13/D14/E5/E9/E12/F1/F8 交互、64 个大区三轮分配与区内出行、铁路和车站、公交地铁线路与坐车比例、协议 v8 与 CTSV v5、服务端核线路 | 已确认（#33） |
@@ -24,6 +25,7 @@
 | `glossary.md` | 业务与代码术语表 | 与设计稿同步维护 |
 | `open-questions.md` | 未决问题清单（Q-001 至 Q-016） | 各阶段更新 |
 | `ui-screens/` | 110 张界面效果图，按页面编号命名 | 由 `ui-mock/` 生成 |
+| `junction-screens/` | 城市整体、道路、路口、红绿灯和环岛的效果图 | 由分支 `scratch/74-junction-signals` 的原型生成 |
 | `ui-mock/` | 效果图的生成代码，改图改这里再重出 | 见目录里的 README |
 | `canvas/` | 开工设计画布的源文件：页面清单、字段、状态、数据 | 见目录里的 README |
 
@@ -114,7 +116,7 @@
 | E5 | 车流去向（下钻一层） | `ui-screens/E5.jpg` |
 | E6 | 点农田 | `ui-screens/E6.jpg` |
 | E7 | 点水厂、电厂、燃气厂 | `ui-screens/E7.jpg` |
-| E8 | 点路口 | `ui-screens/E8.jpg` |
+| E8 | 点路口 | `ui-screens/E8.jpg`，四种状态见 `junction-screens/ui.png` |
 | E9 | 点公交站或地铁站 | `ui-screens/E9.jpg` |
 | E10 | 点码头、机场、国际港 | `ui-screens/E10.jpg` |
 | E11 | 点奖励建筑 | `ui-screens/E11.jpg` |
@@ -215,13 +217,13 @@
 
 ## 需求覆盖表
 
-每条需求对应的设计章节和页面。GD 是 `game-design.md`，DM 是 `data-model.md`，CT 是 `catalog.md`，UI 是 `ui-map.md`，SI 是 `sim-impl.md`，SV 是 `server-impl.md`。
+每条需求对应的设计章节和页面。GD 是 `game-design.md`，DM 是 `data-model.md`，CT 是 `catalog.md`，UI 是 `ui-map.md`，SI 是 `sim-impl.md`，SV 是 `server-impl.md`，JN 是 `junctions.md`。
 
 | 需求 | 名称 | 设计章节 | 页面 |
 |---|---|---|---|
 | REQ-001 | 新手引导和十分钟升到 2 级 | GD 3；UI 3 | A3、A3b、A3c、B1a、B5 |
 | REQ-002 | 微信登录、云存档和两台设备 | GD 12“两台设备”“存档”；DM 3、5、6；SV 1；UI 4 | L1、L2、N1 |
-| REQ-003 | 八方向道路规划和拆除 | GD 4“拆除”、5“道路”；SI 2；UI 6 | D3、D4、D7、D9、D9b、E3、E8 |
+| REQ-003 | 八方向道路规划和拆除 | GD 4“拆除”、5“道路”；JN；SI 2；UI 6 | D3、D4、D7、D9、D9b、E3、E8 |
 | REQ-004 | 分区、楼的生长和星级 | GD 4“征收”、6；CT 2 到 6；SI 3、4；UI 6 | D5、E1、E2、E6、F4 |
 | REQ-005 | 车流、拥堵和通勤 | GD 5“车流”、15；SI 5；UI 8 | E3、E5、E8、F1 |
 | REQ-006 | 城市经济、税和资金为负 | GD 10；DM 10；UI 5 | C1、C1a、C1b、C2、C2a、C2b |
@@ -253,7 +255,7 @@
 | REQ-032 | 内购、抽卡和强制广告（以后） | 第一版不做 | 无 |
 | REQ-033 | 开放地区时生成地形 | GD 2“河网”“地形由服务端生成”“每个位置的地形”、15；SI 1；DM 2 | A1 |
 | REQ-034 | 地形影响造价和产业 | GD 2、4“坡和森林”、6、8；CT 5 到 7 | D15 |
-| REQ-035 | 道路分级、高速公路和铁路 | GD 4“换等级”、5“道路”“铁路”；UI 6 | D1、D4、D11、D12 |
+| REQ-035 | 道路分级、高速公路和铁路 | GD 4“换等级”、5“道路”“铁路”；JN 1、2；UI 6 | D1、D4、D11、D12 |
 | REQ-036 | 内河码头和水运 | GD 2“河网”、9“运输方式” | E10、F7 |
 | REQ-037 | 海港和跨群海运（已废弃） | 被 GD 9“运输方式”的国际港替代 | 无 |
 | REQ-038 | 国际港和外国市场 | GD 9“出地区”“运输方式” | E10 |
@@ -268,4 +270,4 @@
 | REQ-047 | 破产保护 | GD 10“资金为负” | B4、C1b |
 | REQ-048 | 内测世界和机器人城市 | GD 15“内测的规模和机器人”；DM 11；SV 8 | 无 |
 
-Last changed: #33 (2026-12-22)
+Last changed: #74 (2026-12-24)

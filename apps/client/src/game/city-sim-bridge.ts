@@ -335,6 +335,7 @@ function attachSessionScheduler(rt: SessionRuntime, options: CitySimSessionOptio
   };
   const scheduler = new SimScheduler({
     nowMs: nowMsFn,
+    terrain: rt.terrain,
     frameBudgetMs: options.frameBudgetMs ?? DEFAULT_FRAME_BUDGET_MS,
     config: rt.config,
   });

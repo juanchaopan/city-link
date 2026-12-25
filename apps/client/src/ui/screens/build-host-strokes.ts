@@ -2,7 +2,11 @@
 
 import { SIM_MAP_SIZE, tileIndexOf } from '@city-link/sim';
 import { isFacilityPlaceTool, isRailStationTool } from '../../game/build-catalog';
-import type { ReadonlyBuildStateSnapshot, TransitTapResult } from '../../game/build-controller';
+import type {
+  ReadonlyBuildStateSnapshot,
+  TransitTapRejection,
+  TransitTapResult,
+} from '../../game/build-controller';
 import type { MapStrokeEvent, MapTapEvent } from '../../render/map-gesture';
 import { openInspectBubble } from './build-host-inspect';
 import {
@@ -11,12 +15,7 @@ import {
   resolveSimNowMs,
   showToastMessage,
 } from './build-host-runtime';
-
-/** 图标说不清的两种拒绝另外写一句话。 */
-const TAP_REJECTION_TOASTS: Readonly<Record<string, string>> = {
-  too_many_stops: '这条线的站已经放满',
-  path_too_long: '这条线太长了',
-};
+import { ROUNDABOUT_ERROR_LABEL, ROUNDABOUT_SITE_LABELS } from './roundabout-text';
 
 function shouldAppendFromHandle(
   snapshot: ReadonlyBuildStateSnapshot,
@@ -108,10 +107,30 @@ function shouldAcceptStroke(rt: BuildHostRuntime, event: MapStrokeEvent): boolea
   return true;
 }
 
+/** 图标说不清的几种拒绝另外写一句话。 */
+function resolveRejectionToast(rejection: TransitTapRejection): string | null {
+  switch (rejection.reason) {
+    case 'too_many_stops':
+      return '这条线的站已经放满';
+    case 'path_too_long':
+      return '这条线太长了';
+    case 'invalid_stop':
+      return rejection.stopErrorCode === 'BLOCKED_BY_ROUNDABOUT' ? ROUNDABOUT_ERROR_LABEL : null;
+    case 'no_route':
+      return null;
+  }
+}
+
 function notifyTapRejection(rt: BuildHostRuntime, result: TransitTapResult): void {
-  const message =
-    result.kind === 'rejected' ? TAP_REJECTION_TOASTS[result.rejection.reason] : undefined;
+  if (result.kind !== 'rejected') return;
+  const message = resolveRejectionToast(result.rejection);
   if (message) showToastMessage(rt, message);
+}
+
+/** 点了修路预览里的路口图标：换另一种；环岛放不下时写原因。 */
+function tapPreviewJunction(rt: BuildHostRuntime, tileIndex: number): void {
+  const result = rt.buildController.togglePreviewIntersectionKind(tileIndex);
+  if (result.kind === 'blocked') showToastMessage(rt, ROUNDABOUT_SITE_LABELS[result.siteReason]);
 }
 
 function tapInBuildMode(rt: BuildHostRuntime, event: MapTapEvent): void {
@@ -120,7 +139,7 @@ function tapInBuildMode(rt: BuildHostRuntime, event: MapTapEvent): void {
   const { activeTool } = readSnapshot(rt);
   const hitInter = rt.mapView?.hitTestPreviewIntersection(event.screenX, event.screenY);
   if (hitInter) {
-    buildController.togglePreviewIntersectionKind(hitInter.tileIndex);
+    tapPreviewJunction(rt, hitInter.tileIndex);
   } else if (activeTool === 'bus_line' || activeTool === 'metro_line') {
     notifyTapRejection(rt, buildController.tapTransitTile(tileX, tileY, resolveSimNowMs(rt)));
   } else if (isRailStationTool(activeTool)) {

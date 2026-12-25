@@ -14,6 +14,7 @@ import type { KeptTileCharge } from './kept-charges';
 import type { RailPlanErrorCode } from './rail-planner';
 import type { RailStationErrorCode } from './rail-station-planner';
 import type { RoadPlanErrorCode } from './road-planner';
+import type { RoundaboutSiteReason } from './roundabout-site';
 import type { RoadSegmentView } from './sim-state';
 import type { TransitPlanErrorCode } from './transit-plan';
 
@@ -90,17 +91,17 @@ export interface FacilityStatusSnapshot {
   readonly previousStatus?: ObjectStatus;
 }
 
-/** 路口覆写撤销快照。 */
-export interface IntersectionOverrideSnapshot {
-  readonly tileIndex: number;
-  readonly previousKind?: IntersectionKind;
-}
-
-/** 可在 10 秒窗口内 100% 恢复的完整撤销记录。 */
+/** 可在 10 秒窗口内 100% 恢复的完整撤销记录；路口原来的类型记在城市状态的 `intersectionWorks` 里。 */
 export interface UndoRecord {
   readonly batchId: number;
   readonly actionKind:
-    'road_plan' | 'rail_plan' | 'rail_station' | 'transit_line' | 'clear_forest' | 'demolish';
+    | 'road_plan'
+    | 'rail_plan'
+    | 'rail_station'
+    | 'transit_line'
+    | 'clear_forest'
+    | 'intersection'
+    | 'demolish';
   readonly startedAt: number;
   readonly undoUntil: number;
   readonly paid: number;
@@ -111,7 +112,6 @@ export interface UndoRecord {
   readonly facilitySnapshots: readonly FacilityStatusSnapshot[];
   readonly buildingSnapshots: readonly BuildingStatusSnapshot[];
   readonly clearedForestTiles: readonly number[];
-  readonly intersectionSnapshots: readonly IntersectionOverrideSnapshot[];
 }
 
 /** 执行动作失败返回类型。 */
@@ -126,12 +126,16 @@ export interface ActionFailure {
     | 'CONSTRUCTION_NOT_FOUND'
     | 'CANNOT_CANCEL_DEMOLISH'
     | 'CONSTRUCTION_ALREADY_FINISHED'
-    | 'INTERSECTION_NOT_FOUND';
+    | 'INTERSECTION_NOT_FOUND'
+    | 'INTERSECTION_BUSY'
+    | 'ROUNDABOUT_BLOCKED';
   readonly requiredMoney?: number;
   readonly shortfall?: number;
   readonly planErrorCodes?: readonly (
     RoadPlanErrorCode | RailPlanErrorCode | RailStationErrorCode | TransitPlanErrorCode
   )[];
+  /** `ROUNDABOUT_BLOCKED` 时放不下环岛的原因。 */
+  readonly siteReason?: RoundaboutSiteReason;
 }
 
 /** 提交建造/清森林/拆除成功返回类型。 */
@@ -168,15 +172,15 @@ export interface CancelConstructionSuccess {
 
 export type CancelConstructionResult = CancelConstructionSuccess | ActionFailure;
 
-/** E8 建成后路口切换成功返回类型。 */
-export interface ToggleIntersectionSuccess {
-  readonly ok: true;
+/** E8 换路口开工成功返回类型。 */
+export interface ToggleIntersectionSuccess extends CommitActionSuccess {
+  /** 路口的中心格。 */
   readonly tileIndex: number;
   readonly previousKind: IntersectionKind;
   readonly nextKind: IntersectionKind;
   readonly cost: number;
-  readonly changedAt: number;
-  readonly syncDelta: SimSyncDelta;
+  /** 换好的时刻；占地上没有楼时就是开工的时刻。 */
+  readonly finishAt: number;
 }
 
 export type ToggleIntersectionResult = ToggleIntersectionSuccess | ActionFailure;
@@ -222,7 +226,6 @@ export function createEmptyUndoRecord(
     facilitySnapshots: [],
     buildingSnapshots: [],
     clearedForestTiles: [],
-    intersectionSnapshots: [],
   };
 }
 

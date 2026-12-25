@@ -12,6 +12,7 @@ import type {
 import type { VerifiedWorkLedger } from './codec-work-ledgers';
 import type { BalanceConfig } from './config/types';
 import { clampInt } from './fixed-math';
+import { isIntersectionConversion } from './intersection-works';
 import { applyBuildingChanges } from './sync-building-apply';
 import {
   countBrushZoneForestTiles,
@@ -33,6 +34,10 @@ import { applyFacilityChanges } from './sync-facility-apply';
 import type { FacilityApplyResult } from './sync-facility-apply';
 import { applyRoadAndRailChanges } from './sync-infra-verify';
 import type { InfraApplyResult } from './sync-infra-verify';
+import {
+  pruneFinishedIntersectionConversions,
+  sumConversionForestCredit,
+} from './sync-intersection-verify';
 import { computeNextTotals } from './sync-next-totals';
 import { dropReusedIds } from './sync-object-ids';
 import { toRoadShape } from './sync-rail-verify';
@@ -47,6 +52,7 @@ import { applyLineChanges, settleVerifiedLines } from './sync-transit-verify';
 import type { LineApplyResult } from './sync-transit-verify';
 import { indexById, MAP_TILE_COUNT, sortedValuesById } from './sync-verify-types';
 import type { ClipCollector } from './sync-verify-types';
+import { countWaivableZoneForestTiles } from './sync-zone-forest-waiver';
 import type { SimTerrainView } from './terrain-view';
 import { VERIFIED_DATA_VERSION } from './verified-codec';
 import type { VerifiedCityState } from './verified-codec';
@@ -57,6 +63,10 @@ export interface EntityChangesResult {
   buildCostFloor: number;
   validCancelRefund: number;
   hasAgriTechPark: boolean;
+  /** 这一批新划的分区里，最多有几格的清林费可以由换环岛的额度抵掉。 */
+  waivableZoneForestTiles: number;
+  /** 这一批开的划区撤销窗口的编号；没有开时没有。 */
+  openedZoneUndoWindowId: number | undefined;
 }
 
 /** 新的已核数据里这一批会变的部分；港口和销路上限由别的流程维护，原样带过去。 */
@@ -185,34 +195,48 @@ function applyInfraFacilitiesAndLines(
   return { ...init, ...facilities, infra, lines, uncoveredForestTiles: forest.requiredForestOut };
 }
 
+/**
+ * 这一批以后还剩多少已付清林额度，不超过还没清的森林格数。
+ *
+ * 在建的换环岛工程取消时要收回整块占地的额度，所以上限里另外留出这部分，不然没用过额度的玩家
+ * 也会被少退钱。
+ */
 function computeNextPaidForestCredit(params: {
   isBaselineRebuild: boolean;
   prevCredit: number;
   creditUsed: number;
   extraPaidForest: number;
   clearedForestCount: number;
+  conversionCredit: number;
   terrain: SimTerrainView | undefined;
 }): number {
-  const maxCredit =
+  const remainingForest =
     params.terrain !== undefined
       ? Math.max(0, countTerrainForestTiles(params.terrain) - params.clearedForestCount)
       : MAP_TILE_COUNT;
+  const maxCredit = Math.min(MAP_TILE_COUNT, remainingForest + params.conversionCredit);
   if (params.isBaselineRebuild) {
     return clampInt(params.prevCredit, 0, maxCredit);
   }
   return clampInt(params.prevCredit - params.creditUsed + params.extraPaidForest, 0, maxCredit);
 }
 
+/** 这一批清了多少森林：上报并收费的格数、其中最多几格算单独清林，和剩下的已付额度。 */
+interface ForestClearing {
+  readonly effectiveClearedForestTiles: number;
+  readonly maxIndependentClearedTiles: number;
+  readonly clearForestCostFloor: number;
+  readonly nextPaidForestCredit: number;
+}
+
+/**
+ * 这一批压到的森林先由已付额度抵，抵不完的才必须由这一批付；付过的里面，多出必付的部分都可以是
+ * 单独清林。
+ */
 function reconcileForestClearing(
   params: EntityChangesParams,
   core: CoreEntityApplyResult,
-): {
-  effectiveClearedForestTiles: number;
-  buildPaidForestTiles: number;
-  extraPaidForestTiles: number;
-  clearForestCostFloor: number;
-  nextPaidForestCredit: number;
-} {
+): ForestClearing {
   const uncoveredCount = core.uncoveredForestTiles?.size ?? 0;
   const prevPaidForestCredit = params.isBaselineRebuild ? 0 : core.paidForestCredit.value;
   const requiredForestTiles = Math.max(0, uncoveredCount - prevPaidForestCredit);
@@ -225,7 +249,6 @@ function reconcileForestClearing(
   const creditUsed = params.isBaselineRebuild
     ? 0
     : Math.min(prevPaidForestCredit, uncoveredCount - paidForUncovered);
-  const extraPaidForestTiles = Math.max(0, effectiveClearedForestTiles - uncoveredCount);
   if (core.uncoveredForestTiles) {
     for (const tile of core.uncoveredForestTiles) {
       core.clearedForestSet.add(tile);
@@ -235,14 +258,14 @@ function reconcileForestClearing(
     isBaselineRebuild: params.isBaselineRebuild ?? false,
     prevCredit: core.paidForestCredit.value,
     creditUsed,
-    extraPaidForest: extraPaidForestTiles,
+    extraPaidForest: effectiveClearedForestTiles - paidForUncovered,
     clearedForestCount: core.clearedForestSet.size,
+    conversionCredit: sumConversionForestCredit(core.constructionsMap, params.config),
     terrain: params.terrain,
   });
   return {
     effectiveClearedForestTiles,
-    buildPaidForestTiles: paidForUncovered,
-    extraPaidForestTiles,
+    maxIndependentClearedTiles: Math.max(0, effectiveClearedForestTiles - requiredForestTiles),
     clearForestCostFloor: effectiveClearedForestTiles * params.config.money.clearForestPerTile,
     nextPaidForestCredit,
   };
@@ -267,11 +290,11 @@ interface BatchZoneInfo {
   readonly newlyZonedForestTiles: number;
 }
 
-/** 各对象和森林这一批花掉的钱，等着分到上报的工程里。 */
+/** 各对象和森林这一批花掉的钱，等着分到上报的工程里；还有核对工程时才算得出的造价下限。 */
 function collectUnallocatedCosts(
   { infra, lines, ...core }: CoreEntityApplyResult,
   { zoneResult }: BatchZoneInfo,
-  forest: ReturnType<typeof reconcileForestClearing>,
+  forest: ForestClearing,
   config: BalanceConfig,
 ) {
   const perForestTile = config.money.clearForestPerTile;
@@ -285,15 +308,83 @@ function collectUnallocatedCosts(
       core.facilityUpgradeCostById,
       lines.upgradeCostById,
     ),
-    remainingBuildForestCost: { value: forest.buildPaidForestTiles * perForestTile },
+    remainingForestCost: { value: forest.clearForestCostFloor },
     remainingBuildForestCostById: mergeCostMaps(
       buildForestCostMap(infra.infraUncoveredForestById, perForestTile),
       buildForestCostMap(core.facilityUncoveredForestById, perForestTile),
     ),
-    remainingIndependentClearForestCost: { value: forest.extraPaidForestTiles * perForestTile },
+    remainingIndependentClearForestCost: {
+      value: forest.maxIndependentClearedTiles * perForestTile,
+    },
     remainingZoneBuildCost: { value: Math.max(0, zoneResult.zoningBuildCostFloor) },
     roadUpgradeCostFloor: { value: 0 },
+    intersectionCostFloor: { value: 0 },
   };
+}
+
+/** 核对工程以后才知道的造价下限、已付清林费和这一批开的划区撤销窗口。 */
+interface ConstructionOutcome {
+  readonly clearForestCostFloor: number;
+  readonly roadUpgradeCostFloor: number;
+  readonly intersectionCostFloor: number;
+  readonly nextPaidForestCredit: number;
+  readonly openedZoneUndoWindowId: number | undefined;
+}
+
+/** 换路口不清林也不占对象，核对它时还不用知道这一批清了多少森林。 */
+const NO_FOREST_CLEARING: ForestClearing = {
+  effectiveClearedForestTiles: 0,
+  maxIndependentClearedTiles: 0,
+  clearForestCostFloor: 0,
+  nextPaidForestCredit: 0,
+};
+
+/**
+ * 核对这一批的换路口工程，返回造价下限，并把换环岛带来的清林额度记进已付额度。
+ *
+ * 要在清林对账以前做：玩家可能在同一批里先换环岛、换回来，再在清掉森林的格子上动工。
+ */
+function applyIntersectionConversions(
+  params: EntityChangesParams,
+  core: CoreEntityApplyResult,
+  createContext: (forest: ForestClearing) => ConstructionsUpsertContext,
+  clips: ClipCollector,
+): number {
+  const { changes, config } = params;
+  const creditBefore = sumConversionForestCredit(core.constructionsMap, config);
+  const ctx = createContext(NO_FOREST_CLEARING);
+  applyConstructionsUpsert(
+    changes.constructionsUpsert.filter(isIntersectionConversion),
+    ctx,
+    clips,
+  );
+  if (!params.isBaselineRebuild) {
+    const creditAfter = sumConversionForestCredit(core.constructionsMap, config);
+    core.paidForestCredit.value += creditAfter - creditBefore;
+  }
+  return ctx.intersectionCostFloor.value;
+}
+
+/**
+ * 重建基线时分区取自完整存档：每个仍有森林的刷子分区格都已在划区时付过清森林费，
+ * 在建的换环岛工程也各付过一整块占地的清林费，已付清林费至少等于这些格数
+ * （本批长楼清掉的森林格除外）。
+ */
+function restoreBaselineForestCredit(
+  params: EntityChangesParams,
+  zoneResult: AppliedZoneChanges,
+  core: CoreEntityApplyResult,
+): void {
+  if (!params.terrain || !params.isBaselineRebuild) return;
+  const zonedForestTiles = countBrushZoneForestTiles(
+    zoneResult.zoneGrid,
+    params.terrain,
+    (tile) => core.clearedForestSet.has(tile) || (core.uncoveredForestTiles?.has(tile) ?? false),
+  );
+  core.paidForestCredit.value = Math.max(
+    core.paidForestCredit.value,
+    zonedForestTiles + sumConversionForestCredit(core.constructionsMap, params.config),
+  );
 }
 
 function applyConstructionsAfterBuildings(
@@ -302,16 +393,15 @@ function applyConstructionsAfterBuildings(
   buildings: readonly SyncBuilding[],
   zoneInfo: BatchZoneInfo,
   clips: ClipCollector,
-): { clearForestCostFloor: number; roadUpgradeCostFloor: number; nextPaidForestCredit: number } {
-  const forest = reconcileForestClearing(params, core);
+): ConstructionOutcome {
   const isBaselineRebuild = params.isBaselineRebuild ?? false;
   const batchZoneUndoDiff: BatchZoneUndoDiff = {
     runs: isBaselineRebuild ? [] : computeZoneDiffRuns(zoneInfo.zoneResult, core.consumedUndoTiles),
     forestTilesPaid: zoneInfo.newlyZonedForestTiles,
-    consumed: false,
+    openedWindowId: undefined,
   };
   const { occupancy, overpasses, infraUncoveredForestById } = core.infra;
-  const upsertCtx: ConstructionsUpsertContext = {
+  const createContext = (forest: ForestClearing): ConstructionsUpsertContext => ({
     ...core,
     ...collectUnallocatedCosts(core, zoneInfo, forest, params.config),
     ...{ occupancy, overpasses, infraUncoveredForestById },
@@ -326,12 +416,21 @@ function applyConstructionsAfterBuildings(
     serverNow: params.serverNow,
     adSpeedups: params.adSpeedups,
     config: params.config,
-  };
-  applyConstructionsUpsert(params.changes.constructionsUpsert, upsertCtx, clips);
+  });
+  const intersectionCostFloor = applyIntersectionConversions(params, core, createContext, clips);
+  restoreBaselineForestCredit(params, zoneInfo.zoneResult, core);
+  const forest = reconcileForestClearing(params, core);
+  const upsertCtx = createContext(forest);
+  const works = params.changes.constructionsUpsert.filter(
+    (work) => !isIntersectionConversion(work),
+  );
+  applyConstructionsUpsert(works, upsertCtx, clips);
   return {
     clearForestCostFloor: forest.clearForestCostFloor,
     roadUpgradeCostFloor: upsertCtx.roadUpgradeCostFloor.value,
+    intersectionCostFloor,
     nextPaidForestCredit: forest.nextPaidForestCredit,
+    openedZoneUndoWindowId: batchZoneUndoDiff.openedWindowId,
   };
 }
 
@@ -346,8 +445,8 @@ function finalizeAllEntityChanges(
   core: CoreEntityApplyResult,
   zoneResult: AppliedZoneChanges,
   buildings: SyncBuilding[],
-  extraCosts: ReturnType<typeof applyConstructionsAfterBuildings>,
-): Omit<EntityChangesResult, 'hasAgriTechPark'> {
+  outcome: ConstructionOutcome,
+): Pick<EntityChangesResult, 'nextVerifiedState' | 'buildCostFloor' | 'validCancelRefund'> {
   const { infra, objects, objectsMap, constructionsMap, linesMap, upgradeRollbacksMap } = core;
   const { config, serverNow, budgetByService } = params;
   pruneOrphanedFacilityUpgradeRollbacks(
@@ -356,6 +455,7 @@ function finalizeAllEntityChanges(
     objectsMap,
     serverNow,
   );
+  pruneFinishedIntersectionConversions(constructionsMap, serverNow);
   settleVerifiedLines(linesMap, { objectsMap, constructionsMap, serverNow });
   core.heldUpgrades.restoreOriginals();
   const transitLines = sortedValuesById(linesMap);
@@ -364,8 +464,9 @@ function finalizeAllEntityChanges(
     infra.infraBuildCostFloor +
     core.facilityBuildCostFloor +
     core.lines.costFloor +
-    extraCosts.roadUpgradeCostFloor +
-    extraCosts.clearForestCostFloor;
+    outcome.roadUpgradeCostFloor +
+    outcome.intersectionCostFloor +
+    outcome.clearForestCostFloor;
   const { zoneTileCounts } = zoneResult;
   const entities = {
     ...{ buildings, objects, roads: sortedValuesById(infra.roadsMap), rails: infra.rails },
@@ -382,7 +483,7 @@ function finalizeAllEntityChanges(
       config,
     ),
     clearedForestRuns: encodeTileSetToClearedForestRuns(core.clearedForestSet),
-    paidForestCredit: extraCosts.nextPaidForestCredit,
+    paidForestCredit: outcome.nextPaidForestCredit,
     zoneUndoWindows: sortedByConstructionId(core.zoneUndoWindowsMap),
     facilityUpgradeRollbacks: sortedByConstructionId(upgradeRollbacksMap),
   });
@@ -405,24 +506,6 @@ function prepayZoneForest(
   zoneResult.zoningBuildCostFloor += tiles * params.config.money.clearForestPerTile;
   core.paidForestCredit.value += tiles;
   return tiles;
-}
-
-/**
- * 重建基线时分区取自完整存档：每个仍有森林的刷子分区格都已在划区时付过清森林费，
- * 已付清林费至少等于这些格数（本批长楼清掉的森林格除外）。
- */
-function restoreBaselineZoneForestCredit(
-  params: EntityChangesParams,
-  zoneResult: AppliedZoneChanges,
-  core: CoreEntityApplyResult,
-): void {
-  if (!params.terrain || !params.isBaselineRebuild) return;
-  const zonedForestTiles = countBrushZoneForestTiles(
-    zoneResult.zoneGrid,
-    params.terrain,
-    (tile) => core.clearedForestSet.has(tile) || (core.uncoveredForestTiles?.has(tile) ?? false),
-  );
-  core.paidForestCredit.value = Math.max(core.paidForestCredit.value, zonedForestTiles);
 }
 
 function applyVerifiedBuildings(
@@ -464,7 +547,7 @@ export function applyAllEntityChanges(
   reported: EntityChangesParams,
   clips: ClipCollector,
 ): EntityChangesResult {
-  const { baseState, config } = reported;
+  const { baseState, config, terrain } = reported;
   const params: EntityChangesParams = {
     ...reported,
     changes: dropReusedIds(reported.changes, baseState, clips),
@@ -473,7 +556,7 @@ export function applyAllEntityChanges(
     baseState.zonePatches,
     sanitizeIncomingZonePatches(
       params.changes.zonePatches,
-      { levelIdx: params.levelIdx, terrain: params.terrain },
+      { levelIdx: params.levelIdx, terrain },
       clips,
     ),
     config,
@@ -488,16 +571,23 @@ export function applyAllEntityChanges(
   }
   const newlyZonedForestTiles = prepayZoneForest(params, zoneResult, core);
   const { buildings, hasAgriTechPark } = applyVerifiedBuildings(params, core, zoneResult, clips);
-  restoreBaselineZoneForestCredit(params, zoneResult, core);
-  const extraCosts = applyConstructionsAfterBuildings(
+  const outcome = applyConstructionsAfterBuildings(
     params,
     core,
     buildings,
     { zoneResult, newlyZonedForestTiles },
     clips,
   );
+  const { clearedForestSet } = core;
+  const { zoneGrid } = zoneResult;
+  const { nextPaidForestCredit: paidForestCredit, openedZoneUndoWindowId } = outcome;
   return {
-    ...finalizeAllEntityChanges(params, core, zoneResult, buildings, extraCosts),
+    ...finalizeAllEntityChanges(params, core, zoneResult, buildings, outcome),
     hasAgriTechPark,
+    waivableZoneForestTiles: countWaivableZoneForestTiles(
+      { newlyZonedForestTiles, paidForestCredit, zoneGrid, clearedForestSet },
+      terrain,
+    ),
+    openedZoneUndoWindowId,
   };
 }

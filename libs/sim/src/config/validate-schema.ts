@@ -66,6 +66,8 @@ const TRANSPORT_INFRA_KEYS = [
   'highwayGround',
   'highwayElevated',
   'ramp',
+  'roundaboutConversion',
+  'signalConversion',
   'interchange',
   'railTrack',
   'railFreightStation',

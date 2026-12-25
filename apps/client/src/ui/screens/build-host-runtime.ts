@@ -11,6 +11,7 @@ import type { CitySimSession, ReadonlyRoadRenderSnapshot } from '../../game/city
 import type { CityScreenState, SatisfactionTier } from '../../game/start-flow';
 import type { TrafficFlowRequest } from '../../game/traffic-flow-request';
 import type { CityMapView } from '../../render/city-map-view';
+import { TILE_H } from '../../render/map-camera';
 import { type BubbleOverlayHandle, createBubbleOverlay } from '../overlay';
 import { createText } from '../text';
 import { tokens } from '../tokens';
@@ -164,6 +165,7 @@ export function stepToastFade(toast: ToastState, deltaMs: number): void {
 export function clearActiveBubble(rt: BuildHostRuntime): void {
   rt.mapView?.setSelectedBuilding(null);
   rt.mapView?.setSelectedFacility(null);
+  rt.mapView?.setSelectedJunction(null);
   rt.mapView?.setHighlightedEmptyZoneTiles(null);
   rt.mapView?.setSelectedTransitLine(null);
   if (!rt.activeBubble) return;
@@ -180,6 +182,8 @@ interface AnchoredBubbleParams {
   readonly kind: MapBubbleKind;
   readonly tile: { readonly x: number; readonly y: number };
   readonly elevated?: boolean;
+  /** 从 `tile` 的中心往四边各多少格不能被气泡挡住。 */
+  readonly reachTiles?: number;
   readonly built: {
     readonly content: Container;
     readonly width: number;
@@ -192,7 +196,7 @@ interface AnchoredBubbleParams {
 /** 关掉原来的气泡，在一格上打开新的；地图高亮要在这之后设置。 */
 export function mountAnchoredBubble(rt: BuildHostRuntime, params: AnchoredBubbleParams): void {
   clearActiveBubble(rt);
-  const { kind, tile, elevated = false, built, construction, hold } = params;
+  const { kind, tile, elevated = false, reachTiles = 0, built, construction, hold } = params;
   const anchor = rt.mapView
     ? rt.mapView.tileToScreen(tile.x, tile.y, elevated)
     : { x: rt.metrics.width / 2, y: rt.metrics.height * 0.5 };
@@ -203,6 +207,8 @@ export function mountAnchoredBubble(rt: BuildHostRuntime, params: AnchoredBubble
     anchor,
     viewport: { width: rt.metrics.width, height: rt.metrics.height },
     safeTop: getSafeTopPx(rt.metrics),
+    // 正方形占地画成菱形，顶角和底角离中心正好是“半边长 × 一格的高”
+    clearance: () => reachTiles * TILE_H * (rt.mapView?.camera.getState().zoom ?? 1),
     instant: rt.frozenSim,
     onOutOfView: () => {
       clearActiveBubble(rt);

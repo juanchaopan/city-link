@@ -71,6 +71,8 @@ export interface ReadonlyConstructionProgress {
   readonly paid: number;
   readonly progress: number;
   readonly remainingMs: number;
+  /** 换路口的工程不指向任何对象，用路口的中心格说明在哪里施工。 */
+  readonly junctionTile?: number;
 }
 
 /** 面向渲染与 UI 的只读道路段项。 */
@@ -88,6 +90,8 @@ export interface ReadonlyRoadRenderItem {
 export interface ReadonlyIntersectionRenderItem {
   readonly id: number;
   readonly tileIndex: number;
+  /** 属于这个路口的全部格子，合并的大路口有好几格。 */
+  readonly tiles: readonly number[];
   readonly x: number;
   readonly y: number;
   readonly kind: IntersectionKind;

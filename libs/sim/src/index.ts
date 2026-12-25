@@ -330,7 +330,7 @@ export type {
   UndoFacilityActionResult,
   UndoFacilityActionSuccess,
 } from './facility-actions';
-export { rebuildRoadGridAndGraph } from './road-graph';
+export { JUNCTION_MIN_LEGS, rebuildRoadGridAndGraph } from './road-graph';
 export {
   buildSnappedPolyline,
   classifyRoadPath,
@@ -362,21 +362,38 @@ export type {
   SnappedPolylineResult,
   TileExistingRoadInfo,
 } from './road-geometry';
-export {
-  analyzePlannedIntersections,
-  chebyshevTileDistance,
-  detectAutoInterchanges,
-  detectAutoRamps,
-} from './road-templates';
+export { chebyshevTileDistance, detectAutoInterchanges, detectAutoRamps } from './road-templates';
 export type {
   InterchangeTemplateKind,
   PlannedInterchangeItem,
-  PlannedIntersectionAnalysis,
-  PlannedIntersectionItem,
   PlannedRampItem,
   RampTemplateKind,
   TemplateErrorCode,
 } from './road-templates';
+export { analyzePlannedIntersections, previewRoundaboutSite } from './road-intersections';
+export type {
+  IntersectionAnalysisOptions,
+  IntersectionErrorCode,
+  PlannedIntersectionAnalysis,
+  PlannedIntersectionItem,
+} from './road-intersections';
+export type { RoundaboutSite, RoundaboutSiteReason } from './roundabout-site';
+export { listLinkedClearings } from './roundabout-forest';
+export {
+  findRoundaboutCovering,
+  hasRoundaboutOnTiles,
+  isRoundaboutCenter,
+  listRoundaboutBuildings,
+  listRoundaboutTiles,
+  ROUNDABOUT_RADIUS,
+} from './roundabout-footprint';
+export {
+  getIntersectionConversionCost,
+  previewIntersectionConversion,
+} from './intersection-actions';
+export type { IntersectionConversionPreview } from './intersection-actions';
+export { isIntersectionConversion, listTilesOfIntersectionWork } from './intersection-works';
+export type { IntersectionWork, IntersectionWorks } from './intersection-works';
 export { previewClearForest, previewDemolish, previewRoadPlan } from './road-planner';
 export type {
   ClearForestPreview,
@@ -408,7 +425,6 @@ export type {
   CommitActionResult,
   CommitActionSuccess,
   FacilityStatusSnapshot,
-  IntersectionOverrideSnapshot,
   KeptTileCharge,
   KeptTileLayer,
   RoadUndoSnapshot,
@@ -658,6 +674,7 @@ export { DEFAULT_FRAME_BUDGET_MS, SimScheduler } from './scheduler';
 export type {
   BuildingCompletedEvent,
   ConstructionCompletedEvent,
+  ConversionCancelledEvent,
   DemolitionFinalizedEvent,
   RoadGraphRebuiltEvent,
   SimSchedulerEvent,

@@ -1,6 +1,7 @@
 /** 沿格子画线的草稿：道路、铁路和地铁共用同一套拖动、把手和续画。 */
 
 import {
+  findRoundaboutCovering,
   type GridPoint,
   type IntersectionKind,
   previewRailPlan,
@@ -13,7 +14,11 @@ import {
 import { isPathBuildTool, isRoadBuildTool } from './build-catalog';
 import { type BuildRuntime, clampCoord } from './build-runtime';
 import { recomputeMetroPreview, startMetroDraft } from './build-transit-draft';
-import type { PathPreview, PathPreviewHandle } from './build-types';
+import type {
+  PathPreview,
+  PathPreviewHandle,
+  TogglePreviewIntersectionResult,
+} from './build-types';
 
 /** 松手以后折线每个拐点上的把手。 */
 export function buildPathHandles(rt: BuildRuntime): PathPreviewHandle[] {
@@ -69,6 +74,19 @@ export function recomputePathPreview(rt: BuildRuntime): PathPreview | null {
   if (rt.activeTool === 'rail_track') return recomputeRailPreview(rt);
   if (rt.activeTool === 'metro_line') return recomputeMetroPreview(rt);
   return recomputeRoadPreview(rt);
+}
+
+/** 正在画的路或铁路穿过环岛占地时，落在占地里的格子；可以修时为空。 */
+export function listRoundaboutBlockedTiles({
+  roadPreview,
+  railPreview,
+  session,
+}: BuildRuntime): number[] {
+  const plan = roadPreview ?? railPreview;
+  const isBlocked = plan?.errorCodes.some((code) => code === 'BLOCKED_BY_ROUNDABOUT');
+  if (!plan || !isBlocked) return [];
+  const state = session.getState();
+  return plan.pathTiles.filter((tile) => findRoundaboutCovering(state, tile) !== undefined);
 }
 
 function getCurrentPreview(rt: BuildRuntime): PathPreview | null {
@@ -165,20 +183,17 @@ export function appendPathSegment(
   return publishPath(rt);
 }
 
-/** 在道路虚影上把一个路口换成红绿灯或环岛。 */
+/** 在道路虚影上把一个路口换成另一种；放不下环岛时不换，给出原因。 */
 export function togglePreviewIntersection(
   rt: BuildRuntime,
   tileIndex: number,
-): IntersectionKind | null {
-  const preview = rt.roadPreview;
-  if (!preview) return null;
-  const canonical = preview.intersectionMergeMap[tileIndex] ?? tileIndex;
-  const item = preview.intersections.find(
-    (inter) => inter.tileIndex === canonical || inter.mergedTiles.includes(tileIndex),
-  );
-  if (!item) return null;
+): TogglePreviewIntersectionResult {
+  const item = rt.roadPreview?.intersections.find((inter) => inter.mergedTiles.includes(tileIndex));
+  if (!item?.isKindChoosable) return { kind: 'ignored' };
+  const { reason } = item.roundaboutSite;
+  if (reason) return { kind: 'blocked', siteReason: reason };
   const nextKind: IntersectionKind = item.kind === 'signal' ? 'roundabout' : 'signal';
   rt.previewIntersectionOverrides[item.tileIndex] = nextKind;
   publishPath(rt);
-  return nextKind;
+  return { kind: 'changed', nextKind };
 }

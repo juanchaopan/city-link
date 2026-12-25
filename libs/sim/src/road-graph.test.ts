@@ -52,7 +52,8 @@ describe('road-graph', () => {
     expect(graph.adjOffset).toEqual(new Uint32Array([0]));
   });
 
-  it('自动识别 4 腿红绿灯路口与 5 腿环岛，支持用户覆写且精确计算 CSR 与容量', () => {
+  it('没有记录的路口不管几条路都是红绿灯，记成环岛的才是环岛，并精确计算 CSR 与容量', () => {
+    const { fourLaneSignal, roundabout } = BALANCE_CONFIG_V1.traffic.intersections;
     const state = createCitySimState();
     // 十字路口中心 (10, 10)
     const ew = addRoadSegment(state, {
@@ -73,7 +74,7 @@ describe('road-graph', () => {
       kind: 'signal',
       userOverride: false,
       legCount: 4,
-      capacityPcu: BALANCE_CONFIG_V1.traffic.intersections.fourLaneSignal.baseCapacityPcu,
+      capacityPcu: fourLaneSignal.baseCapacityPcu,
     });
     expect(state.intersectionGrid[center]).toBe(inter1?.id);
 
@@ -86,7 +87,7 @@ describe('road-graph', () => {
 
     expectSymmetricCsr(g1);
 
-    // 接入第 5 条 45° 斜腿 -> 默认变为环岛
+    // 接入第 5 条 45° 斜腿，重建时不按腿数推断成环岛
     addRoadSegment(state, {
       grade: 'two_lane',
       elevated: false,
@@ -95,16 +96,16 @@ describe('road-graph', () => {
     rebuildRoadGridAndGraph(state);
     expect(getIntersectionAtTile(state, center)).toMatchObject({
       legCount: 5,
-      kind: 'roundabout',
-      capacityPcu: BALANCE_CONFIG_V1.traffic.intersections.roundabout.baseCapacityPcu,
+      kind: 'signal',
+      capacityPcu: fourLaneSignal.baseCapacityPcu,
     });
 
-    // 用户覆写回红绿灯
-    setIntersectionOverride(state, center, 'signal');
+    setIntersectionOverride(state, center, 'roundabout');
     rebuildRoadGridAndGraph(state);
     expect(getIntersectionAtTile(state, center)).toMatchObject({
-      kind: 'signal',
+      kind: 'roundabout',
       userOverride: true,
+      capacityPcu: roundabout.baseCapacityPcu,
     });
   });
 

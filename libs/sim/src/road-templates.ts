@@ -1,11 +1,10 @@
 /**
- * 道路路口识别与合并、自动匝道（4 种模板）与自动立交（喇叭/苜蓿叶双模板）。
+ * 道路自动匝道（4 种模板）与自动立交（喇叭/苜蓿叶双模板）。
  *
  * 全部采用纯整数几何与确定性遍历，供 `road-planner` 预览与客户端虚影渲染共用。
  */
 
 import type { RoadGrade } from '@city-link/protocol';
-import type { IntersectionKind } from './codec-sections';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { clampInt } from './fixed-math';
@@ -15,13 +14,7 @@ import {
   isPlanTileCollinearWithDirMask,
   isSameElevationHighwayContinuationAtTile,
 } from './road-geometry';
-import {
-  mergeConnectedIntersectionTiles,
-  ROAD_DIR8_BIT_SE,
-  ROAD_DIR8_BIT_SW,
-  ROAD_DIR8_DX,
-  ROAD_DIR8_DY,
-} from './road-graph';
+import { ROAD_DIR8_DX, ROAD_DIR8_DY } from './road-graph';
 import {
   getRoadSegmentTiles,
   isTileReservedByPendingUpgrade,
@@ -36,8 +29,6 @@ import {
   isInTerrainBounds,
   isWaterAt,
   tileIndexOf,
-  tileXOf,
-  tileYOf,
 } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
 
@@ -48,39 +39,15 @@ export type RampTemplateKind =
 /** 两种自动立交固定模板类型（D12）。 */
 export type InterchangeTemplateKind = 'trumpet' | 'cloverleaf';
 
-/** 路口与模板判定错误码。 */
+/** 匝道和立交放不下的原因。 */
 export type TemplateErrorCode =
-  'INTERSECTION_NOT_FLAT' | 'RAMP_TERRAIN_INVALID' | 'INTERCHANGE_TERRAIN_INVALID';
-
-/** 预览期识别到的单个路口（含隔 1 格合并结果）。 */
-export interface PlannedIntersectionItem {
-  readonly tileIndex: number;
-  readonly x: number;
-  readonly y: number;
-  readonly mergedTiles: number[];
-  readonly legCount: number;
-  readonly defaultKind: IntersectionKind;
-  readonly kind: IntersectionKind;
-  readonly isNew: boolean;
-  readonly snappedFromDiagonalCross: boolean;
-  readonly valid: boolean;
-  readonly errorCode?: 'INTERSECTION_NOT_FLAT';
-}
-
-/** 路口分析与合并结果。 */
-export interface PlannedIntersectionAnalysis {
-  readonly valid: boolean;
-  readonly intersections: PlannedIntersectionItem[];
-  /** 合并映射：每个成员格索引 -> 合并后大路口规范格索引。 */
-  readonly mergeMap: Record<number, number>;
-  readonly errorCodes: TemplateErrorCode[];
-}
+  'RAMP_TERRAIN_INVALID' | 'INTERCHANGE_TERRAIN_INVALID' | 'BLOCKED_BY_ROUNDABOUT';
 
 /** 预览期自动匹配的匝道项。 */
 export interface PlannedRampItem {
   readonly template: RampTemplateKind;
   readonly status: 'valid' | 'invalid';
-  readonly errorCode?: 'RAMP_TERRAIN_INVALID';
+  readonly errorCode?: Exclude<TemplateErrorCode, 'INTERCHANGE_TERRAIN_INVALID'>;
   readonly roadEndpointTile: number;
   readonly highwayTile: number;
   readonly highwayElevated: boolean;
@@ -98,7 +65,7 @@ export interface PlannedRampItem {
 export interface PlannedInterchangeItem {
   readonly template: InterchangeTemplateKind;
   readonly status: 'valid' | 'invalid';
-  readonly errorCode?: 'INTERCHANGE_TERRAIN_INVALID';
+  readonly errorCode?: Exclude<TemplateErrorCode, 'RAMP_TERRAIN_INVALID'>;
   readonly centerTile: number;
   readonly anchorX: number;
   readonly anchorY: number;
@@ -108,270 +75,6 @@ export interface PlannedInterchangeItem {
   readonly dailyMaintenance: number;
   readonly durationSec: number;
   readonly expropriatedBuildingIds: number[];
-}
-
-function popcount8(mask: number): number {
-  let count = 0;
-  let m = mask & 0xff;
-  while (m !== 0) {
-    m &= m - 1;
-    count += 1;
-  }
-  return count;
-}
-
-function addPathToDirMask(dirMap: Map<number, number>, tiles: ArrayLike<number>): void {
-  for (let i = 0; i + 1 < tiles.length; i++) {
-    const a = tiles[i] ?? -1;
-    const b = tiles[i + 1] ?? -1;
-    const ab = getAdjacentDir8Bit(a, b);
-    if (ab === 0) continue;
-    const ba = getAdjacentDir8Bit(b, a);
-    dirMap.set(a, (dirMap.get(a) ?? 0) | ab);
-    dirMap.set(b, (dirMap.get(b) ?? 0) | ba);
-  }
-}
-
-function collectExistingNormalDirMap(state: CitySimState): Map<number, number> {
-  const dirMap = new Map<number, number>();
-  const { roads } = state;
-  for (let slot = 0; slot < roads.count; slot++) {
-    if ((roads.grade[slot] ?? 0) === ROAD_GRADE_CODE.HIGHWAY) continue;
-    if ((roads.elevated[slot] ?? 0) !== 0) continue;
-    addPathToDirMask(dirMap, getRoadSegmentTiles(state, slot));
-  }
-  return dirMap;
-}
-
-function touchesPlannedQuad(tile: number, plannedTileSet: ReadonlySet<number>): boolean {
-  const bottomLeft = tile + SIM_MAP_SIZE;
-  return (
-    plannedTileSet.has(tile) ||
-    plannedTileSet.has(tile + 1) ||
-    plannedTileSet.has(bottomLeft) ||
-    plannedTileSet.has(bottomLeft + 1)
-  );
-}
-
-function detectDiagonalCrossTiles(
-  combinedDirMap: Map<number, number>,
-  plannedTileSet: ReadonlySet<number>,
-): Set<number> {
-  const diagTiles = new Set<number>();
-  for (const [tile, mask] of combinedDirMap) {
-    if ((mask & ROAD_DIR8_BIT_SE) === 0) continue;
-    const x = tile & 255;
-    const y = tile >> 8;
-    if (x >= SIM_MAP_SIZE - 1 || y >= SIM_MAP_SIZE - 1) continue;
-    const right = tile + 1;
-    if (((combinedDirMap.get(right) ?? 0) & ROAD_DIR8_BIT_SW) === 0) continue;
-    if (touchesPlannedQuad(tile, plannedTileSet)) {
-      diagTiles.add(tile);
-      diagTiles.add(right);
-    }
-  }
-  return diagTiles;
-}
-
-function findIntersectionCandidates(
-  combinedDirMap: Map<number, number>,
-  diagCrossTiles: ReadonlySet<number>,
-): number[] {
-  const candidates: number[] = [];
-  for (const [tile, mask] of combinedDirMap) {
-    const legs = popcount8(mask);
-    if (legs >= 3 || diagCrossTiles.has(tile)) {
-      candidates.push(tile);
-    }
-  }
-  candidates.sort((a, b) => a - b);
-  return candidates;
-}
-
-function ufFindLocal(parent: Int32Array, idx: number): number {
-  let root = idx;
-  while ((parent[root] ?? root) !== root) {
-    root = parent[root] ?? root;
-  }
-  let curr = idx;
-  while (curr !== root) {
-    const next = parent[curr] ?? root;
-    parent[curr] = root;
-    curr = next;
-  }
-  return root;
-}
-
-function mergeCandidatesWithinChebyshev2(
-  candidates: readonly number[],
-  combinedDirMap: Map<number, number>,
-): Map<number, number[]> {
-  const tileToIdx = new Map<number, number>();
-  const { parent } = mergeConnectedIntersectionTiles(candidates, {
-    setIdx: (tile, idx) => {
-      tileToIdx.set(tile, idx);
-    },
-    getIdx: (tile) => tileToIdx.get(tile) ?? -1,
-    dirMaskOf: (tile) => combinedDirMap.get(tile) ?? 0,
-  });
-  const groups = new Map<number, number[]>();
-  for (let i = 0; i < candidates.length; i++) {
-    const root = ufFindLocal(parent, i);
-    const list = groups.get(root);
-    const tile = candidates[i] ?? 0;
-    if (list) list.push(tile);
-    else groups.set(root, [tile]);
-  }
-  return groups;
-}
-
-function isStepInternalToGroup(
-  tile: number,
-  dirIdx: number,
-  groupSet: ReadonlySet<number>,
-): boolean {
-  const dx = ROAD_DIR8_DX[dirIdx] ?? 0;
-  const dy = ROAD_DIR8_DY[dirIdx] ?? 0;
-  const x = tile & 255;
-  const y = tile >> 8;
-  for (let step = 1; step <= 2; step++) {
-    const nx = x + dx * step;
-    const ny = y + dy * step;
-    if (nx < 0 || ny < 0 || nx >= SIM_MAP_SIZE || ny >= SIM_MAP_SIZE) return false;
-    if (groupSet.has(ny * SIM_MAP_SIZE + nx)) return true;
-  }
-  return false;
-}
-
-function computeGroupLegCount(
-  groupTiles: readonly number[],
-  combinedDirMap: Map<number, number>,
-  diagCrossTiles: ReadonlySet<number>,
-): number {
-  if (groupTiles.length === 1) {
-    const only = groupTiles[0] ?? 0;
-    const legs = popcount8(combinedDirMap.get(only) ?? 0);
-    return diagCrossTiles.has(only) ? Math.max(4, legs) : legs;
-  }
-  const groupSet = new Set(groupTiles);
-  let external = 0;
-  for (const tile of groupTiles) {
-    const mask = combinedDirMap.get(tile) ?? 0;
-    for (let d = 0; d < 8; d++) {
-      if ((mask & (1 << d)) === 0) continue;
-      if (!isStepInternalToGroup(tile, d, groupSet)) external += 1;
-    }
-  }
-  return external;
-}
-
-function isFlatLandTile(terrain: SimTerrainView, tileIndex: number): boolean {
-  if (tileIndex < 0 || tileIndex >= terrain.surface.length) return false;
-  if (isWaterAt(terrain, tileIndex)) return false;
-  return isFlatTile(terrain, tileXOf(tileIndex, terrain.size), tileYOf(tileIndex, terrain.size));
-}
-
-function resolveGroupKindOverride(
-  groupTiles: readonly number[],
-  state: CitySimState,
-  previewOverrides?: Readonly<Record<number, IntersectionKind>>,
-): IntersectionKind | undefined {
-  for (const t of groupTiles) {
-    const ov = previewOverrides?.[t];
-    if (ov !== undefined) return ov;
-  }
-  for (const t of groupTiles) {
-    const existingOv = state.intersectionOverrides.get(t);
-    if (existingOv !== undefined) return existingOv;
-  }
-  return undefined;
-}
-
-/**
- * 分析普通道路规划产生的新路口、斜路交叉吸附与隔 1 格路口合并（切比雪夫距离 ≤ 2）。
- */
-export function analyzePlannedIntersections(
-  state: CitySimState,
-  terrain: SimTerrainView,
-  plannedTiles: readonly number[],
-  previewOverrides?: Readonly<Record<number, IntersectionKind>>,
-): PlannedIntersectionAnalysis {
-  const existingDirMap = collectExistingNormalDirMap(state);
-  const combinedDirMap = new Map(existingDirMap);
-  addPathToDirMask(combinedDirMap, plannedTiles);
-
-  const plannedTileSet = new Set(plannedTiles);
-  const diagCrossTiles = detectDiagonalCrossTiles(combinedDirMap, plannedTileSet);
-  const candidates = findIntersectionCandidates(combinedDirMap, diagCrossTiles);
-  const groups = mergeCandidatesWithinChebyshev2(candidates, combinedDirMap);
-
-  const mergeMap: Record<number, number> = {};
-  const intersections: PlannedIntersectionItem[] = [];
-  const errors = new Set<TemplateErrorCode>();
-
-  for (const groupTiles of groups.values()) {
-    const canonical = groupTiles[0] ?? 0;
-    for (const t of groupTiles) {
-      mergeMap[t] = canonical;
-    }
-    const touchesPlan = groupTiles.some((t) => plannedTileSet.has(t) || diagCrossTiles.has(t));
-    if (!touchesPlan) continue;
-
-    const item = buildPlannedIntersectionItem({
-      groupTiles,
-      canonical,
-      existingDirMap,
-      combinedDirMap,
-      diagCrossTiles,
-      state,
-      terrain,
-      previewOverrides,
-    });
-    if (!item.valid) errors.add('INTERSECTION_NOT_FLAT');
-    intersections.push(item);
-  }
-
-  intersections.sort((a, b) => a.tileIndex - b.tileIndex);
-  return {
-    valid: errors.size === 0,
-    intersections,
-    mergeMap,
-    errorCodes: Array.from(errors),
-  };
-}
-
-function buildPlannedIntersectionItem(ctx: {
-  groupTiles: readonly number[];
-  canonical: number;
-  existingDirMap: Map<number, number>;
-  combinedDirMap: Map<number, number>;
-  diagCrossTiles: ReadonlySet<number>;
-  state: CitySimState;
-  terrain: SimTerrainView;
-  previewOverrides?: Readonly<Record<number, IntersectionKind>>;
-}): PlannedIntersectionItem {
-  const { groupTiles, canonical, existingDirMap, combinedDirMap, diagCrossTiles, state, terrain } =
-    ctx;
-  const legCount = computeGroupLegCount(groupTiles, combinedDirMap, diagCrossTiles);
-  const defaultKind: IntersectionKind = legCount >= 5 ? 'roundabout' : 'signal';
-  const kind = resolveGroupKindOverride(groupTiles, state, ctx.previewOverrides) ?? defaultKind;
-  const snappedFromDiagonalCross = groupTiles.some((t) => diagCrossTiles.has(t));
-  const isNew = groupTiles.some((t) => popcount8(existingDirMap.get(t) ?? 0) < 3);
-  const allFlat = groupTiles.every((t) => isFlatLandTile(terrain, t));
-
-  return {
-    tileIndex: canonical,
-    x: tileXOf(canonical, terrain.size),
-    y: tileYOf(canonical, terrain.size),
-    mergedTiles: [...groupTiles],
-    legCount,
-    defaultKind,
-    kind,
-    isNew,
-    snappedFromDiagonalCross,
-    valid: allFlat,
-    ...(!allFlat ? { errorCode: 'INTERSECTION_NOT_FLAT' as const } : {}),
-  };
 }
 
 interface HighwayLayerSegmentMeta {

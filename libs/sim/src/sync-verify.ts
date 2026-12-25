@@ -32,6 +32,7 @@ import {
 } from './sync-money-verify';
 import { ClipCollector, MS_PER_SEC } from './sync-verify-types';
 import type { SyncAuditClip } from './sync-verify-types';
+import { countWaivedZoneForestTiles, settleWaivedZoneForest } from './sync-zone-forest-waiver';
 import type { SimTerrainView } from './terrain-view';
 import { createEmptyVerifiedState } from './verified-codec';
 import type { VerifiedCityState, VerifiedPort, VerifiedSaleCaps } from './verified-codec';
@@ -190,47 +191,53 @@ function computeOnlineWindow(
   return { isOfflineGap, onlineHoursMilli };
 }
 
+/** 一批改动的支出下限、资金变化上限和要纠正的差额。 */
+interface MoneyVerdict {
+  readonly minExpense: number;
+  readonly expectedMaxMoneyDelta: number;
+  readonly newlyAppliedCreditsTotal: number;
+  readonly adjustDelta: number;
+  /** 新划分区里由换环岛的额度抵掉清林费的格数。 */
+  readonly waivedZoneForestTiles: number;
+}
+
 function evaluateMoneyAndExpense(
-  params: {
-    prevHourlyMaintenanceFloor: number;
-    nextState: VerifiedCityState;
-    request: CitySyncRequest;
-    newlyAppliedCredits: readonly PendingCredit[];
-    buildCostFloor: number;
-    validCancelRefund: number;
-    cappedTotalTax: number;
-    onlineHoursMilli: number;
-  },
+  { verifiedState, request, newlyAppliedCredits }: VerifySyncBatchInput,
+  entityRes: EntityChangesResult,
+  ctx: { cappedTotalTax: number; onlineHoursMilli: number; config: BalanceConfig },
   clips: ClipCollector,
-): {
-  minExpense: number;
-  expectedMaxMoneyDelta: number;
-  newlyAppliedCreditsTotal: number;
-  adjustDelta: number;
-} {
+): MoneyVerdict {
+  const { cappedTotalTax, onlineHoursMilli, config } = ctx;
   const hourlyMaint = Math.min(
-    params.prevHourlyMaintenanceFloor,
-    params.nextState.totals.hourlyMaintenanceFloor,
+    verifiedState.totals.hourlyMaintenanceFloor,
+    entityRes.nextVerifiedState.totals.hourlyMaintenanceFloor,
   );
-  const onlineMaintFloor = mulDivFloor(hourlyMaint, params.onlineHoursMilli, 1_000);
-  const netMinExpense = onlineMaintFloor + params.buildCostFloor - params.validCancelRefund;
-  if (params.request.expenseReported < Math.max(0, netMinExpense)) {
+  const onlineMaintFloor = mulDivFloor(hourlyMaint, onlineHoursMilli, 1_000);
+  const fullExpense = onlineMaintFloor + entityRes.buildCostFloor - entityRes.validCancelRefund;
+  const waivedZoneForestTiles = countWaivedZoneForestTiles(
+    Math.max(
+      fullExpense - request.expenseReported,
+      request.moneyDelta - (cappedTotalTax - fullExpense),
+    ),
+    entityRes.waivableZoneForestTiles,
+    config,
+  );
+  const minExpense = fullExpense - waivedZoneForestTiles * config.money.clearForestPerTile;
+  if (request.expenseReported < Math.max(0, minExpense)) {
     clips.add('EXPENSE_UNDERREPORTED');
   }
-  const newlyAppliedCreditsTotal = sumCreditsAmount(params.newlyAppliedCredits);
-  const expectedMaxMoneyDelta = params.cappedTotalTax - netMinExpense;
+  const expectedMaxMoneyDelta = cappedTotalTax - minExpense;
   const adjustDelta =
-    params.request.moneyDelta > expectedMaxMoneyDelta
-      ? expectedMaxMoneyDelta - params.request.moneyDelta
-      : 0;
+    request.moneyDelta > expectedMaxMoneyDelta ? expectedMaxMoneyDelta - request.moneyDelta : 0;
   if (adjustDelta < 0) {
     clips.add('MONEY_DELTA_CAPPED');
   }
   return {
-    minExpense: netMinExpense,
+    minExpense,
     expectedMaxMoneyDelta,
-    newlyAppliedCreditsTotal,
+    newlyAppliedCreditsTotal: sumCreditsAmount(newlyAppliedCredits),
     adjustDelta,
+    waivedZoneForestTiles,
   };
 }
 
@@ -265,34 +272,26 @@ function computeWindowMaxTaxByClass(
   };
 }
 
+/** 税收和资金的核对结果。 */
+interface TaxAndMoneyVerdict extends MoneyVerdict {
+  readonly maxTaxByClass: TaxByClass;
+  readonly cappedTaxByClass: TaxByClass;
+  readonly cappedTotalTax: number;
+  readonly clippedTax: number;
+}
+
 function evaluateTaxAndMoney(
   input: VerifySyncBatchInput,
   entityRes: EntityChangesResult,
   ctx: { levelIdx: number; onlineHoursMilli: number; config: BalanceConfig },
   clips: ClipCollector,
-): {
-  maxTaxByClass: TaxByClass;
-  cappedTaxByClass: TaxByClass;
-  cappedTotalTax: number;
-  clippedTax: number;
-  minExpense: number;
-  expectedMaxMoneyDelta: number;
-  newlyAppliedCreditsTotal: number;
-  adjustDelta: number;
-} {
+): TaxAndMoneyVerdict {
   const maxTaxByClass = computeWindowMaxTaxByClass(input, entityRes, ctx);
   const taxRes = capReportedTax(input.request.taxReportedByClass, maxTaxByClass, clips);
   const moneyRes = evaluateMoneyAndExpense(
-    {
-      prevHourlyMaintenanceFloor: input.verifiedState.totals.hourlyMaintenanceFloor,
-      nextState: entityRes.nextVerifiedState,
-      request: input.request,
-      newlyAppliedCredits: input.newlyAppliedCredits,
-      buildCostFloor: entityRes.buildCostFloor,
-      validCancelRefund: entityRes.validCancelRefund,
-      cappedTotalTax: taxRes.cappedTotal,
-      onlineHoursMilli: ctx.onlineHoursMilli,
-    },
+    input,
+    entityRes,
+    { ...ctx, cappedTotalTax: taxRes.cappedTotal },
     clips,
   );
   return {
@@ -338,8 +337,13 @@ function evaluateBatchFinancials(
     onlineHoursMilli,
     config,
   });
+
   return {
-    nextVerifiedState: entityRes.nextVerifiedState,
+    nextVerifiedState: settleWaivedZoneForest(
+      entityRes.nextVerifiedState,
+      entityRes.openedZoneUndoWindowId,
+      fin.waivedZoneForestTiles,
+    ),
     isOfflineGap,
     onlineHoursMilli,
     maxTaxByClass: fin.maxTaxByClass,

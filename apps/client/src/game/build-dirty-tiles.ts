@@ -5,6 +5,8 @@ import {
   type DemolishPreview,
   getRailSegment,
   getRoadSegment,
+  listRoundaboutTiles,
+  listTilesOfIntersectionWork,
   type RailPlanPreview,
   type RailStationPreview,
   type RoadPlanPreview,
@@ -32,6 +34,16 @@ function getTrackTiles(state: CitySimState, id: number): readonly number[] {
   return (getRoadSegment(state, id) ?? getRailSegment(state, id))?.tiles ?? [];
 }
 
+/** 一个工程改动的路口的格子；路口换类型时环岛的整块占地都要重画。 */
+export function collectIntersectionWorkTiles(
+  { intersectionWorks }: CitySimState,
+  constructionId: number,
+): number[] {
+  return listTilesOfIntersectionWork(intersectionWorks, constructionId).flatMap((tile) =>
+    listRoundaboutTiles(tile),
+  );
+}
+
 /** 清掉的森林和征收的楼。 */
 function collectClearanceTiles(
   state: CitySimState,
@@ -43,14 +55,16 @@ function collectClearanceTiles(
   return [...plan.clearedForestTiles, ...collectBuildingTiles(state, plan.expropriatedBuildingIds)];
 }
 
-/** 修路涉及的格子，含匝道和立交。 */
+/** 修路涉及的格子，含匝道、立交和环岛的整块占地；占地里的树在确认时就清掉。 */
 export function collectRoadPlanTiles(state: CitySimState, plan: RoadPlanPreview): number[] {
   const structures = [...plan.ramps, ...plan.interchanges].filter(
     ({ status }) => status === 'valid',
   );
+  const roundabouts = plan.intersections.filter(({ kind }) => kind === 'roundabout');
   return [
     ...plan.pathTiles,
     ...structures.flatMap((rect) => collectTilesForRect(rect)),
+    ...roundabouts.flatMap(({ tileIndex }) => listRoundaboutTiles(tileIndex)),
     ...collectClearanceTiles(state, plan),
   ];
 }
@@ -84,7 +98,11 @@ export function collectDemolishTiles(state: CitySimState, preview: DemolishPrevi
   ];
 }
 
-/** 撤销涉及的格子；要在撤销之前收集，新建的对象撤销以后就查不到了。 */
+/**
+ * 一次操作留下的撤销记录涉及的格子。
+ *
+ * 撤销时要在撤销之前收集，新建的对象和工程撤销以后就查不到了。
+ */
 export function collectUndoTiles(state: CitySimState, undo: UndoRecord): number[] {
   const facilityIds = undo.facilitySnapshots.map(({ id }) => id);
   const buildingIds = undo.buildingSnapshots.map(({ id }) => id);
@@ -96,7 +114,7 @@ export function collectUndoTiles(state: CitySimState, undo: UndoRecord): number[
     ]),
     ...collectFacilityTiles(state, facilityIds),
     ...collectBuildingTiles(state, buildingIds),
-    ...undo.intersectionSnapshots.map(({ tileIndex }) => tileIndex),
+    ...undo.createdConstructionIds.flatMap((id) => collectIntersectionWorkTiles(state, id)),
   ];
 }
 
@@ -143,5 +161,6 @@ export function collectConstructionTiles(state: CitySimState, constructionId: nu
     ...collectFacilityTiles(state, [objectId, ...stationIds]),
     ...collectConstructionForest(state, constructionId),
     ...collectPendingUpgradeTiles(state, constructionId),
+    ...collectIntersectionWorkTiles(state, constructionId),
   ];
 }

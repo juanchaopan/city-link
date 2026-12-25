@@ -5,7 +5,6 @@ import {
   commitClearForest,
   commitDemolish,
   commitRoadPlan,
-  toggleIntersectionKind,
   undoLastAction,
 } from './road-actions';
 import { buildSnappedPolyline, snapToEightDirections } from './road-geometry';
@@ -16,7 +15,6 @@ import { SimScheduler } from './scheduler';
 import {
   addRoadSegment,
   createCitySimState,
-  getIntersectionAtTile,
   getRoadSegment,
   isForestCleared,
   listRoadSegments,
@@ -233,7 +231,7 @@ describe('road-planner & road-actions', () => {
     expect(state.buildings.get(301)?.statusSince).toBe(10_000);
   });
 
-  it('10 秒撤销边界（9.9s 通过 / 10.1s 拒绝）与工地按比例取消退款及 E8 路口切换', () => {
+  it('10 秒撤销边界（9.9s 通过 / 10.1s 拒绝）与工地按比例取消退款', () => {
     const terrain = createFlatTerrain();
     const state = createCitySimState({ level: 4, money: 500_000 });
     const plan = previewRoadPlan(state, terrain, {
@@ -270,39 +268,6 @@ describe('road-planner & road-actions', () => {
     }
     expect(state.money).toBe(480_000);
     expect(state.roads.count).toBe(0);
-
-    // E8 建成后切换路口红绿灯 <-> 环岛（收费 ¥100 = 10,000 分）
-    addRoadSegment(state, {
-      grade: 'two_lane',
-      elevated: false,
-      tiles: snapToEightDirections(10, 30, 14, 30).tiles,
-    });
-    addRoadSegment(state, {
-      grade: 'two_lane',
-      elevated: false,
-      tiles: snapToEightDirections(12, 28, 12, 32).tiles,
-    });
-    rebuildRoadGridAndGraph(state);
-    const center = tileIndexOf(12, 30);
-    expect(getIntersectionAtTile(state, center)?.kind).toBe('signal');
-
-    const t1 = toggleIntersectionKind(state, center, 50_000);
-    expect(t1.ok).toBe(true);
-    if (t1.ok) {
-      expect(t1.nextKind).toBe('roundabout');
-      expect(t1.cost).toBe(10_000);
-    }
-    expect(state.money).toBe(470_000);
-    expect(state.roadGraphDirty).toBe(true);
-
-    // 资金不足时 E8 拒绝
-    state.money = 5_000;
-    expect(toggleIntersectionKind(state, center, 51_000)).toEqual({
-      ok: false,
-      errorCode: 'INSUFFICIENT_FUNDS',
-      requiredMoney: 10_000,
-      shortfall: 5_000,
-    });
   });
 
   it('拆除免费且负资金可用，精确识别失路楼（忽略高速），10 秒内恢复，到期后失路楼 120 秒搬空移除', () => {
@@ -536,7 +501,7 @@ describe('road-planner & road-actions', () => {
     expect(getRoadSegment(state, baseId)?.tiles).toHaveLength(6);
   });
 
-  it('C4 & C11 & C12：高速端点续修不重复计费；多工程批次单删后拒绝整批撤销防双退；D3 切回默认路口类型清理旧覆写', () => {
+  it('C4 & C11 & C12：高速端点续修不重复计费；多工程批次单删后拒绝整批撤销防双退；接上新路和撤销都不动已有环岛的记录', () => {
     const terrain = createFlatTerrain();
     const state = createCitySimState({ level: 8, money: 10_000_000 });
     const scheduler = new SimScheduler({ nowMs: () => 0 });
@@ -584,7 +549,7 @@ describe('road-planner & road-actions', () => {
     });
     expect(state.money).toBeLessThan(moneyBefore);
 
-    // C12：已有路口覆写为 roundabout，在 D3 预览切回默认 signal 后删除旧覆写
+    // C12：已有环岛接上新路时，预览里点选红绿灯不起作用，开工和撤销后记录都还在
     addRoadSegment(state, {
       grade: 'two_lane',
       elevated: false,
@@ -597,7 +562,7 @@ describe('road-planner & road-actions', () => {
     });
     const jTile = tileIndexOf(33, 30);
     setIntersectionOverride(state, jTile, 'roundabout');
-    const d3Revert = previewRoadPlan(state, terrain, {
+    const fourthLeg = previewRoadPlan(state, terrain, {
       grade: 'two_lane',
       waypoints: [
         { x: 33, y: 30 },
@@ -605,13 +570,12 @@ describe('road-planner & road-actions', () => {
       ],
       intersectionOverrides: { [jTile]: 'signal' },
     });
-    const cRevert = commitRoadPlan(state, terrain, d3Revert, 50_000);
-    expect(cRevert.ok).toBe(true);
-    expect(state.intersectionOverrides.has(jTile)).toBe(false);
-    if (cRevert.ok) {
-      undoLastAction(state, cRevert.undoRecord, 52_000);
-      expect(state.intersectionOverrides.get(jTile)).toBe('roundabout');
-    }
+    const cFourthLeg = commitRoadPlan(state, terrain, fourthLeg, 50_000);
+    expect(cFourthLeg.ok).toBe(true);
+    if (!cFourthLeg.ok) return;
+    expect(state.intersectionOverrides.get(jTile)).toBe('roundabout');
+    expect(undoLastAction(state, cFourthLeg.undoRecord, 52_000).ok).toBe(true);
+    expect(state.intersectionOverrides.get(jTile)).toBe('roundabout');
   });
 
   it('两车道与四车道混合升级延伸干净拆分子段且撤销完整恢复', () => {

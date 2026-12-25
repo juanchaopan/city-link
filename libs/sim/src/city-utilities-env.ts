@@ -12,6 +12,7 @@ import { integerSqrt } from './config/validate-helpers';
 import { getUtilityResourceCategory, normalizeUtilityPlantSubtype } from './facility-catalog';
 import type { UtilityPlantKey, UtilityResourceCategory } from './facility-catalog';
 import { clampInt, floorDiv, mulDivFloor } from './fixed-math';
+import { listBuiltRoundabouts } from './roundabout-footprint';
 import { analyzeParkClusters, analyzeWasteClusters, computeWasteStatus } from './service-coverage';
 import {
   applyBuildingServiceFlagGroup,
@@ -187,6 +188,8 @@ interface CityEnvUtilitiesCache {
   readonly terrainBaseGrid: Int32Array;
   terrainRef: SimTerrainView | null;
   terrainBuilt: boolean;
+  /** 静态基线里算了哪些环岛的绿岛，按中心格升序；和当前建成的不一样时要重算。 */
+  roundaboutCenters: readonly number[];
   lastEnvAvgVersion: number;
   /** 动态环境层算进去的是哪一版线路；地铁线变了要重算。 */
   lastTransitLinesVersion: number;
@@ -205,6 +208,7 @@ function getOrCreateEnvUtilitiesCache(state: CitySimState): CityEnvUtilitiesCach
       terrainBaseGrid: new Int32Array(SIM_TILE_COUNT),
       terrainRef: null,
       terrainBuilt: false,
+      roundaboutCenters: [],
       lastEnvAvgVersion: -1,
       lastTransitLinesVersion: -1,
       lastUtilitiesSummary: null,
@@ -906,9 +910,23 @@ function addMultiSourceLinearBfsBonus(
   }
 }
 
+function seedTilesIntoBfs(tiles: readonly number[], tail: number): number {
+  let nextTail = tail;
+  for (const idx of tiles) {
+    if (idx >= 0 && idx < SIM_TILE_COUNT && i16At(BFS_DIST, idx) === -1) {
+      BFS_DIST[idx] = 0;
+      BFS_QUEUE[nextTail] = idx;
+      nextTail += 1;
+    }
+  }
+  return nextTail;
+}
+
+/** 水边和森林的绿化分；建成的环岛中间有绿岛，中心格算一格森林。 */
 function applyWaterAndForestEnv(
   state: CitySimState,
   terrain: SimTerrainView,
+  roundaboutCenters: readonly number[],
   target: Int32Array,
   config: BalanceConfig,
 ): void {
@@ -934,19 +952,8 @@ function applyWaterAndForestEnv(
       fTail += 1;
     }
   }
+  fTail = seedTilesIntoBfs(roundaboutCenters, fTail);
   addMultiSourceLinearBfsBonus(fTail, forest.radius, forest.centerScore, target);
-}
-
-function seedTilesIntoBfs(tiles: readonly number[], tail: number): number {
-  let nextTail = tail;
-  for (const idx of tiles) {
-    if (idx >= 0 && idx < SIM_TILE_COUNT && i16At(BFS_DIST, idx) === -1) {
-      BFS_DIST[idx] = 0;
-      BFS_QUEUE[nextTail] = idx;
-      nextTail += 1;
-    }
-  }
-  return nextTail;
 }
 
 function applyConnectedParkGreenEnv(
@@ -1328,16 +1335,19 @@ function updateBuildingEnvAverages(state: CitySimState): void {
   getOrCreateEnvUtilitiesCache(state).lastEnvAvgVersion = index.version;
 }
 
+/** 重算水边、森林和绿岛的静态基线；`roundaboutCenters` 是按最新路网图列出的建成环岛。 */
 function rebuildEnvTerrainBaseline(
   state: CitySimState,
   terrain: SimTerrainView,
+  roundaboutCenters: readonly number[],
   config: BalanceConfig,
 ): void {
   const cache = getOrCreateEnvUtilitiesCache(state);
   cache.terrainBaseGrid.fill(0);
-  applyWaterAndForestEnv(state, terrain, cache.terrainBaseGrid, config);
+  applyWaterAndForestEnv(state, terrain, roundaboutCenters, cache.terrainBaseGrid, config);
   cache.terrainRef = terrain;
   cache.terrainBuilt = true;
+  cache.roundaboutCenters = roundaboutCenters;
   state.envTerrainDirty = false;
   state.envDynamicDirty = true;
 }
@@ -1385,28 +1395,40 @@ function rebuildEnvDynamicLayer(
   state.zoneCandidatesDirty = true;
 }
 
-/** 仅在地形首次绑定或森林位图变化时重算水边+森林静态基线场（稳态 O(1)）。 */
+/** 仅在地形首次绑定、森林位图或建成的环岛变化时重算水边+森林静态基线场（稳态只比较环岛）。 */
 export function ensureEnvTerrainFresh(
   state: CitySimState,
   terrain: SimTerrainView,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): void {
+  ensureRoadGraphFresh(state, config);
   const cache = getOrCreateEnvUtilitiesCache(state);
-  if (state.envTerrainDirty || !cache.terrainBuilt || cache.terrainRef !== terrain) {
-    rebuildEnvTerrainBaseline(state, terrain, config);
+  const centers = listBuiltRoundabouts(state);
+  const hasSameRoundabouts =
+    centers.length === cache.roundaboutCenters.length &&
+    centers.every((center, index) => center === cache.roundaboutCenters[index]);
+  if (
+    state.envTerrainDirty ||
+    !cache.terrainBuilt ||
+    cache.terrainRef !== terrain ||
+    !hasSameRoundabouts
+  ) {
+    rebuildEnvTerrainBaseline(state, terrain, centers, config);
   }
 }
 
-/** 仅在污染/噪音/绿化/设施源或线路变化时叠加四通道动态环境层并刷新建筑 `envAvg`（稳态 O(1)）。 */
+/** 仅在污染/噪音/绿化/设施源或线路变化时叠加四通道动态环境层并刷新建筑 `envAvg`（稳态不重算）。 */
 export function ensureEnvDynamicFresh(
   state: CitySimState,
   terrain: SimTerrainView,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): void {
+  // 重算静态基线会先更新路网图、清掉它的脏标记，所以要提前记下路网有没有变
+  const roadsChanged = state.roadGraphDirty;
   ensureEnvTerrainFresh(state, terrain, config);
   const cache = getOrCreateEnvUtilitiesCache(state);
   const linesChanged = cache.lastTransitLinesVersion !== state.transitLinesVersion;
-  if (state.envDynamicDirty || state.roadGraphDirty || linesChanged) {
+  if (state.envDynamicDirty || roadsChanged || linesChanged) {
     rebuildEnvDynamicLayer(state, terrain, config);
     return;
   }
@@ -1427,7 +1449,8 @@ export function recomputeEnvironmentField(
   if (exhaustSources !== undefined) {
     getOrCreateEnvUtilitiesCache(state).exhaustSources = exhaustSources;
   }
-  rebuildEnvTerrainBaseline(state, terrain, config);
+  ensureRoadGraphFresh(state, config);
+  rebuildEnvTerrainBaseline(state, terrain, listBuiltRoundabouts(state), config);
   rebuildEnvDynamicLayer(state, terrain, config);
 }
 

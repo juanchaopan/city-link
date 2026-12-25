@@ -13,7 +13,6 @@ import {
   resolveRoadGradeLabel,
   stopPointerDown,
 } from './bubble-parts';
-import { drawIntersectionGlyph } from './build-icons';
 import { createHoldButton, HOLD_CONFIRM_DURATION_MS, type HoldButtonHandle } from './hold-button';
 import { createTrafficRouteButton } from './zone-icons';
 
@@ -32,7 +31,6 @@ const BPS_SCALE = 10_000;
 export type ConstructionInspectInfo = Extract<MapInspectResult, { kind: 'construction' }>;
 export type FacilityInspectInfo = Extract<MapInspectResult, { kind: 'facility' }>;
 export type RoadInspectInfo = Extract<MapInspectResult, { kind: 'road' }>;
-export type IntersectionInspectInfo = Extract<MapInspectResult, { kind: 'intersection' }>;
 
 export interface ConstructionBubbleCallbacks {
   readonly onSpeedUpRequest?: (constructionId: number) => void;
@@ -329,42 +327,4 @@ export function createFacilityInspectBubbleContent(
     loadRatioBps: options.loadRatioBps ?? 0,
     onPressFlow: options.onPressFlow,
   });
-}
-
-/** 创建 E8 路口检查气泡内容：当前红绿灯/环岛状态 + 付费切换按钮（资金不足置灰）。 */
-export function createIntersectionBubbleContent(
-  info: IntersectionInspectInfo,
-  onToggle: (tileIndex: number) => void,
-): BubbleContentResult {
-  const width = 216;
-  const height = 104;
-  const content = new Container();
-  content.label = 'intersection-bubble-content';
-
-  const isSignal = info.intersection.kind === 'signal';
-  const currentName = isSignal ? '红绿灯' : '环岛';
-  const targetName = isSignal ? '环岛' : '红绿灯';
-
-  const icon = new Graphics();
-  drawIntersectionGlyph(icon, 22, 24, info.intersection.kind);
-  const title = createBubbleTitle(currentName);
-  title.position.set(38, 14);
-
-  const toggleBtn = createActionButton({
-    label: `换成 ${targetName} · ${formatCardMoney(info.toggleCost)}`,
-    variant: 'cyan',
-    width: width - space.m * 2,
-    height: size.minTouch,
-    fontSize: fontSize.caption,
-    disabled: !info.canAffordToggle,
-    onPress: () => {
-      onToggle(info.tileIndex);
-    },
-  });
-  toggleBtn.label = 'intersection-toggle-button';
-  toggleBtn.position.set(space.m, 48);
-  stopPointerDown(toggleBtn);
-  content.addChild(icon, title, toggleBtn);
-
-  return { content, width, height };
 }

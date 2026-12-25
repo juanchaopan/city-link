@@ -3,6 +3,7 @@
 import {
   type CitySyncResult,
   PROTOCOL_VERSION,
+  type SyncBuilding,
   type SyncConstruction,
   type SyncFacilityObject,
 } from '@city-link/protocol';
@@ -10,11 +11,14 @@ import {
   BALANCE_CONFIG_V1,
   type BalanceConfig,
   createEmptyVerifiedState,
+  decodeCitySave,
+  encodeCitySave,
   SIM_MAP_SIZE,
   type SimTerrainView,
   type SyncClipReason,
   TERRAIN_SURFACE,
   tileIndexOf,
+  upsertConstruction,
   type VerifiedCityState,
   verifySyncBatch,
 } from '@city-link/sim';
@@ -23,6 +27,7 @@ import type { ActiveBuildTool } from './build-catalog';
 import { type BuildController, createBuildController } from './build-controller';
 import type { BuildConfirmResult } from './build-types';
 import { type CitySimSession, createCitySimSession } from './city-sim-bridge';
+import { listConversionCancelInputs } from './step-sync-input';
 import { createSyncController, type SyncController } from './sync-controller';
 
 /** 格坐标。 */
@@ -73,6 +78,29 @@ export function rectTiles([x0, y0]: Point, [x1, y1]: Point): number[] {
   return tiles;
 }
 
+/** 一栋住了 24 人的 2×2 低密度住宅；占地是低密度住宅区时服务端才收。 */
+export function makeHouse(id: number, [anchorX, anchorY]: Point): SyncBuilding {
+  return {
+    id,
+    type: 'residential',
+    anchorX,
+    anchorY,
+    width: 2,
+    depth: 2,
+    doorRoadId: 0,
+    category: 'residential',
+    variant: 1,
+    styleSeed: 1,
+    growthCount: 1,
+    density: 'low',
+    stars: 1,
+    residentsByEdu: [24, 0, 0, 0],
+    jobsByStars: [0, 0, 0, 0],
+    status: 'active',
+    statusSince: 0,
+  };
+}
+
 /** 服务端手里的城市，和它因为钱截断过的原因。 */
 interface HonestServer {
   readonly terrain: SimTerrainView;
@@ -80,13 +108,16 @@ interface HonestServer {
   money: number;
   syncSeq: number;
   lastSyncAt: number;
+  /** 按工程编号记下的广告一共加速了多少秒。 */
+  readonly adSpeedups: Record<number, number>;
   readonly moneyClips: Set<SyncClipReason>;
 }
 
 /** 一个正常玩家的城市，从空城开始。 */
 export interface HonestCity {
   readonly session: CitySimSession;
-  readonly controller: BuildController;
+  /** 重开游戏时换一个新的。 */
+  controller: BuildController;
   readonly sync: SyncController;
   readonly server: HonestServer;
   now: number;
@@ -120,6 +151,7 @@ function acceptBatch(server: HonestServer, input: SyncCityInput, now: number): C
     request: { action: 'city.sync', protocolVersion: PROTOCOL_VERSION, ...input },
     serverNow: now,
     newlyAppliedCredits: [],
+    adSpeedupsByConstructionId: server.adSpeedups,
     terrain: server.terrain,
     config: CONFIG,
   });
@@ -181,6 +213,7 @@ export function createHonestCity(terrain: SimTerrainView = createForestTerrain()
     money: START_MONEY,
     syncSeq: 0,
     lastSyncAt: START_MS,
+    adSpeedups: {},
     moneyClips: new Set(),
   };
   const getNow = (): number => city.now;
@@ -195,14 +228,41 @@ export function createHonestCity(terrain: SimTerrainView = createForestTerrain()
   return city;
 }
 
-/** 过一段时间：推进一帧，把完工和拆除的结果交给同步队列。 */
+/** 存档后重新打开游戏：城市从存档的字节读回来，撤销记录不在存档里；还没同步的改动照样留着。 */
+export function reopen(city: HonestCity): void {
+  const { session, sync } = city;
+  const { bytes } = encodeCitySave(session.exportSave());
+  session.loadSave(decodeCitySave(bytes), { level: CITY_LEVEL });
+  city.controller = createBuildController({
+    session,
+    syncController: sync,
+    nowMs: () => city.now,
+  });
+}
+
+/** 过一段时间：推进一帧，把取消的换路口工程、完工和拆除的结果依次交给同步队列。 */
 export function pass(city: HonestCity, seconds: number): void {
   city.now += seconds * 1_000;
   // 一帧里完工和拆除，下一帧才整理首尾相接的线
   for (let frame = 0; frame < 2; frame++) {
-    const { syncChanges } = city.session.stepFrame(city.now);
+    const { events, syncChanges } = city.session.stepFrame(city.now);
+    for (const input of listConversionCancelInputs(events)) city.sync.enqueueLocalChanges(input);
     if (syncChanges) city.sync.enqueueLocalChanges({ changes: syncChanges });
   }
+}
+
+/** 看一次广告给还没完工的工程加速：服务端先记下加速，客户端再上报新的完工时刻。 */
+export function watchAd({ session, sync, server, now }: HonestCity, constructionId: number): void {
+  const state = session.getState();
+  const work = state.constructions.get(constructionId);
+  if (!work || work.finishAt <= now) throw new Error(`工程 ${String(constructionId)} 不能加速`);
+  const { videoSpeedUpReductionSec } = CONFIG.time.operation;
+  server.adSpeedups[constructionId] =
+    (server.adSpeedups[constructionId] ?? 0) + videoSpeedUpReductionSec;
+  const finishAt = Math.max(now, work.finishAt - videoSpeedUpReductionSec * 1_000);
+  const sooner = { ...work, finishAt };
+  upsertConstruction(state, sooner);
+  sync.enqueueLocalChanges({ changes: { constructionsUpsert: [sooner] } });
 }
 
 /** 沿折线画一笔并确认；不能修时丢掉草稿。 */

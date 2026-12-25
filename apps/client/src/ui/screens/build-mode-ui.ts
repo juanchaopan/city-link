@@ -15,7 +15,6 @@ import type { ReadonlyBuildStateSnapshot } from '../../game/build-controller';
 import { formatTransitLineName } from '../../game/transport-view';
 import { transitLineColorOf } from '../../render/transit-draw';
 import { createOfflineBadge, createTopBarBackButton, resolveTopBarY } from '../components';
-import type { Point2D } from '../overlay';
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import { stopPointerDown } from './bubble-parts';
@@ -27,7 +26,13 @@ import {
 } from './build-zone-widgets';
 import { createMoneyPill, type MoneyPillHandle } from './city-hud';
 import { createDataViewLegend } from './data-view-legend';
-import { formatPriceBubbleModel, type PriceBubbleModel } from './price-bubble-model';
+import { formatPriceBubbleModel } from './price-bubble-model';
+import {
+  buildPriceBubbleView,
+  computePriceBubblePosition,
+  type PreviewAnchor,
+  type PriceBubbleView,
+} from './price-bubble-view';
 import { resolveLegendTarget } from './service-views';
 import { drawLineColorDot } from './transport-icons';
 import type { UiLayoutMetrics } from './types';
@@ -35,7 +40,7 @@ import type { UiLayoutMetrics } from './types';
 export { formatPriceBubbleModel } from './price-bubble-model';
 export { createUndoCountdownButton, type UndoCountdownHandle } from './undo-countdown';
 
-const { color, fontSize, radius, size, space } = tokens;
+const { color, fontSize, size, space } = tokens;
 
 const ROW2_PILL_HEIGHT = 28;
 const HUD_BADGE_OFFSET_X = 42;
@@ -43,7 +48,8 @@ const HUD_PLATE_HEIGHT = 44;
 const OPTION_BAR_HEIGHT = 32;
 const ACTION_CIRCLE_DIAMETER = 56;
 const ACTION_CIRCLE_GAP = 16;
-const BUBBLE_EDGE_PAD = 10;
+/** 价格气泡离底部的 ✕/✓ 按钮多远。 */
+const ACTION_RESERVE = ACTION_CIRCLE_DIAMETER + 36;
 
 export interface BuildModeCallbacks {
   readonly onBack: () => void;
@@ -62,11 +68,11 @@ export interface BuildModeUiHandle {
     readonly snapshot: ReadonlyBuildStateSnapshot;
     readonly moneyFen: number;
     readonly disconnected: boolean;
-    readonly previewAnchor: Point2D | null;
+    readonly previewAnchor: PreviewAnchor | null;
     readonly level?: number;
     readonly demandBars?: readonly [number, number, number, number];
   }): void;
-  updatePreviewAnchor(anchor: Point2D | null): void;
+  updatePreviewAnchor(anchor: PreviewAnchor | null): void;
   destroy(): void;
 }
 
@@ -289,69 +295,6 @@ function createCircleConfirmButton(params: {
   return btn;
 }
 
-function buildPriceBubbleView(model: PriceBubbleModel): {
-  readonly view: Container;
-  readonly width: number;
-  readonly height: number;
-} {
-  const view = new Container();
-  view.label = 'build-price-bubble';
-  const content = new Container();
-  let cursorY = 8;
-  let maxTextW = 0;
-
-  const pushLine = (str: string, fillColor: number, fSize: number) => {
-    const t = createText(str, { fill: fillColor, fontSize: fSize, fontWeight: 'bold' }, false);
-    t.position.set(12, cursorY);
-    content.addChild(t);
-    maxTextW = Math.max(maxTextW, Math.ceil(t.width));
-    cursorY += Math.ceil(t.height) + 4;
-  };
-
-  pushLine(model.primaryLine, color.goldBright, fontSize.body);
-  if (model.detailLine) pushLine(model.detailLine, color.textSecondary, fontSize.xs);
-  if (model.expropriatedCount > 0) {
-    pushLine(
-      `🏠 ×${String(model.expropriatedCount)}  👥 ${String(model.expropriatedPopulation)}`,
-      color.dangerLight,
-      fontSize.xs,
-    );
-  }
-  if (model.shortfallText) pushLine(model.shortfallText, color.dangerLight, fontSize.caption);
-  if (model.errorText) pushLine(model.errorText, color.dangerLight, fontSize.xs);
-
-  const width = Math.max(136, maxTextW + 24);
-  const height = cursorY + 4;
-  view.addChild(
-    new Graphics()
-      .roundRect(0, 2, width, height, radius.m)
-      .fill({ color: color.scrim, alpha: 0.3 })
-      .roundRect(0, 0, width, height, radius.m)
-      .fill({ color: color.navyDark, alpha: 0.95 })
-      .stroke({ color: model.canConfirm ? color.gold : color.danger, width: 1.8 }),
-    content,
-  );
-  view.eventMode = 'static';
-  view.hitArea = new Rectangle(0, 0, width, height);
-  stopPointerDown(view);
-  return { view, width, height };
-}
-
-function placePriceBubble(
-  bubble: { readonly view: Container; readonly width: number; readonly height: number },
-  anchor: Point2D,
-  metrics: UiLayoutMetrics,
-  safeTopY: number,
-): void {
-  const maxX = Math.max(BUBBLE_EDGE_PAD, metrics.width - bubble.width - BUBBLE_EDGE_PAD);
-  const x = Math.max(BUBBLE_EDGE_PAD, Math.min(maxX, Math.round(anchor.x - bubble.width / 2)));
-  const actionBottomReserve = metrics.bottom + ACTION_CIRCLE_DIAMETER + 36;
-  const maxY = Math.max(safeTopY, metrics.height - actionBottomReserve - bubble.height);
-  const aboveY = Math.round(anchor.y - bubble.height - 26);
-  const y = aboveY >= safeTopY ? Math.min(aboveY, maxY) : Math.min(Math.round(anchor.y + 24), maxY);
-  bubble.view.position.set(x, Math.max(safeTopY, y));
-}
-
 function mountHighwayOptionStrips(params: {
   readonly layer: Container;
   readonly metrics: UiLayoutMetrics;
@@ -536,11 +479,7 @@ function mountPreviewConfirmActions(
 }
 
 interface BuildModeUiState {
-  currentBubble: {
-    readonly view: Container;
-    readonly width: number;
-    readonly height: number;
-  } | null;
+  currentBubble: PriceBubbleView | null;
   headerState: HeaderBuildResult | null;
   lastHeaderKey: string;
   headerBottomY: number;
@@ -590,6 +529,21 @@ function mountBuildAutoViewLegend(
   if (legend) layer.addChild(legend);
 }
 
+/** 把价格气泡放在顶栏和底部按钮之间。 */
+function placePriceBubble(
+  bubble: PriceBubbleView,
+  anchor: PreviewAnchor,
+  metrics: UiLayoutMetrics,
+  headerBottomY: number,
+): void {
+  const { x, y } = computePriceBubblePosition(bubble, anchor, {
+    width: metrics.width,
+    top: headerBottomY + 4,
+    bottom: metrics.height - metrics.bottom - ACTION_RESERVE,
+  });
+  bubble.view.position.set(x, y);
+}
+
 /** 创建建造模式 UI（顶栏返回/工具名/资金/按需选项条与右侧需求条、价格气泡与底部 ✕/✓）。 */
 export function createBuildModeUi(
   metrics: UiLayoutMetrics,
@@ -621,13 +575,13 @@ export function createBuildModeUi(
       const bubble = buildPriceBubbleView(model);
       st.currentBubble = bubble;
       const anchor = params.previewAnchor ?? { x: metrics.width / 2, y: metrics.height * 0.56 };
-      placePriceBubble(bubble, anchor, metrics, st.headerBottomY + 4);
+      placePriceBubble(bubble, anchor, metrics, st.headerBottomY);
       previewLayer.addChild(bubble.view);
       mountPreviewConfirmActions(previewLayer, metrics, model.canConfirm, callbacks);
     },
     updatePreviewAnchor(anchor) {
       if (!st.currentBubble || !anchor) return;
-      placePriceBubble(st.currentBubble, anchor, metrics, st.headerBottomY + 4);
+      placePriceBubble(st.currentBubble, anchor, metrics, st.headerBottomY);
     },
     destroy() {
       view.destroy({ children: true });

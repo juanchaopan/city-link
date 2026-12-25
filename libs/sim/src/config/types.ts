@@ -147,6 +147,10 @@ export interface TransportInfraCostConfig {
   readonly highwayGround: CostAndMaintenance;
   readonly highwayElevated: CostAndMaintenance;
   readonly ramp: CostAndMaintenance;
+  /** 把建成的路口从红绿灯换成环岛（每个）。 */
+  readonly roundaboutConversion: CostAndMaintenance;
+  /** 把环岛换回红绿灯（每个）。 */
+  readonly signalConversion: CostAndMaintenance;
   readonly interchange: CostAndMaintenance;
   readonly railTrack: CostAndMaintenance;
   readonly railFreightStation: CostAndMaintenance;

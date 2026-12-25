@@ -1,4 +1,4 @@
-/** 把路段的负荷换成地图上一条条有方向的车道；车流箭头和路上的车都沿着它走。 */
+/** 把路段的负荷换成地图上一条条有方向的车道；车流箭头，以及高速和匝道上的车都沿着它走。 */
 
 import type { TrafficLoadView, TransitUsageView } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
@@ -11,8 +11,8 @@ import {
   measurePath,
   offsetPath,
   resolveLinkLift,
-  tilesToWorldPath,
 } from './path-geometry';
+import { NO_RINGS, type RingCenters, tilesToRoadPath } from './ring-routing';
 
 /** 车道离路中线多远；靠右行驶。 */
 const LANE_OFFSET = 3;
@@ -35,16 +35,11 @@ export interface TrafficLane {
   readonly reverseKey: string;
   readonly startTile: number;
   readonly endTile: number;
-  /** 开到终点时最后一步的走向。 */
-  readonly endDx: number;
-  readonly endDy: number;
   readonly path: MeasuredPath;
   /** 这个方向的负荷（PCU/天）。 */
   readonly load: number;
   /** 这个方向分到的容量。 */
   readonly capacity: number;
-  /** 每天开过的公交车次。 */
-  readonly busTrips: number;
 }
 
 /** 每条在运营的公交线：走过的格子和每天的车次。 */
@@ -53,18 +48,30 @@ export interface BusService {
   readonly dailyTrips: number;
 }
 
-/** 按路段算出折线和三色分档。 */
+/**
+ * 按路段算出折线和三色分档；给了环岛时，接着环岛的路段到环道为止。
+ *
+ * 折线读到时才算：普通路上的车不沿着它开，全城的路段大多用不上。
+ */
 export function buildTrafficLinkPaths(
   terrain: TerrainData,
   roads: readonly TransportRoad[],
-  { links }: TrafficLoadView,
+  links: TrafficLoadView['links'],
+  rings: RingCenters = NO_RINGS,
 ): TrafficLinkPath[] {
-  const liftOf = createRoadLiftLookup(roads);
-  return links.map(({ tiles, forward, backward, capacity }) => {
+  let liftOf: ((tile: number) => number) | null = null;
+  const tracePoints = (tiles: Uint16Array): readonly WorldPoint[] => {
+    liftOf ??= createRoadLiftLookup(roads);
     const lift = resolveLinkLift(tiles, liftOf);
+    return tilesToRoadPath(terrain, tiles, () => lift, rings);
+  };
+  return links.map(({ tiles, forward, backward, capacity }) => {
+    let points: readonly WorldPoint[] | null = null;
     return {
       tiles,
-      points: tilesToWorldPath(terrain, tiles, () => lift),
+      get points() {
+        return (points ??= tracePoints(tiles));
+      },
       level: classifyTrafficLoad(forward + backward, capacity),
       forward,
       backward,
@@ -88,7 +95,8 @@ export function listBusServices(
   });
 }
 
-function countBusTrips(tiles: Uint16Array, services: readonly BusService[]): number {
+/** 一段路上每天开过的公交车次；整段都在线路上的才算。 */
+export function countBusTrips(tiles: readonly number[], services: readonly BusService[]): number {
   return services
     .filter((service) => tiles.every((tile) => service.tiles.has(tile)))
     .reduce((sum, { dailyTrips }) => sum + dailyTrips, 0);
@@ -102,46 +110,28 @@ function laneKeyOf(tiles: readonly number[]): string {
 function createLane(
   tiles: readonly number[],
   points: readonly WorldPoint[],
-  traffic: Pick<TrafficLane, 'load' | 'capacity' | 'busTrips'>,
-  mapSize: number,
+  traffic: Pick<TrafficLane, 'load' | 'capacity'>,
 ): TrafficLane {
-  const startTile = tiles[0] ?? 0;
-  const endTile = tiles[tiles.length - 1] ?? 0;
-  const beforeEnd = tiles[tiles.length - 2] ?? endTile;
   return {
     key: laneKeyOf(tiles),
     reverseKey: laneKeyOf([...tiles].reverse()),
-    startTile,
-    endTile,
-    endDx: (endTile % mapSize) - (beforeEnd % mapSize),
-    endDy: Math.floor(endTile / mapSize) - Math.floor(beforeEnd / mapSize),
+    startTile: tiles[0] ?? 0,
+    endTile: tiles[tiles.length - 1] ?? 0,
     path: measurePath(offsetPath(points, LANE_OFFSET)),
     ...traffic,
   };
 }
 
 /** 有车开的方向各出一条车道。 */
-export function buildTrafficLanes(
-  links: readonly TrafficLinkPath[],
-  services: readonly BusService[],
-  mapSize: number,
-): TrafficLane[] {
-  return links.flatMap(({ tiles, points, forward, backward, capacity }) => {
+export function buildTrafficLanes(links: readonly TrafficLinkPath[]): TrafficLane[] {
+  return links.flatMap(({ tiles, points, forward, backward, capacity: total }) => {
     if (tiles.length < 2) return [];
-    // 来回各开一趟，两个方向的车次相同
-    const shared = { capacity: capacity / 2, busTrips: countBusTrips(tiles, services) };
+    const capacity = total / 2;
     const list = Array.from(tiles);
     return [
-      ...(forward > 0 ? [createLane(list, points, { ...shared, load: forward }, mapSize)] : []),
+      ...(forward > 0 ? [createLane(list, points, { load: forward, capacity })] : []),
       ...(backward > 0
-        ? [
-            createLane(
-              [...list].reverse(),
-              [...points].reverse(),
-              { ...shared, load: backward },
-              mapSize,
-            ),
-          ]
+        ? [createLane([...list].reverse(), [...points].reverse(), { load: backward, capacity })]
         : []),
     ];
   });
@@ -152,8 +142,8 @@ export function isInBounds(bounds: WorldBounds, { x, y }: WorldPoint): boolean {
   return x >= bounds.minX && x <= bounds.maxX && y >= bounds.minY && y <= bounds.maxY;
 }
 
-/** 折线的外框和范围有没有重叠；拖动地图时每帧对全部车道各算一次，所以不建临时数组。 */
-export function touchesBounds(bounds: WorldBounds, points: readonly WorldPoint[]): boolean {
+/** 一串点的外框。 */
+export function measureBounds(points: Iterable<WorldPoint>): WorldBounds {
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
@@ -164,5 +154,20 @@ export function touchesBounds(bounds: WorldBounds, points: readonly WorldPoint[]
     minY = Math.min(minY, y);
     maxY = Math.max(maxY, y);
   }
-  return maxX >= bounds.minX && minX <= bounds.maxX && maxY >= bounds.minY && minY <= bounds.maxY;
+  return { minX, maxX, minY, maxY };
+}
+
+/** 两个范围有没有重叠。 */
+export function touchesBounds(a: WorldBounds, b: WorldBounds): boolean {
+  return a.maxX >= b.minX && a.minX <= b.maxX && a.maxY >= b.minY && a.minY <= b.maxY;
+}
+
+/** 范围往四面各放大一圈。 */
+export function expandBounds(bounds: WorldBounds, margin: number): WorldBounds {
+  return {
+    minX: bounds.minX - margin,
+    maxX: bounds.maxX + margin,
+    minY: bounds.minY - margin,
+    maxY: bounds.maxY + margin,
+  };
 }

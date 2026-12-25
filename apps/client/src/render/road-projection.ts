@@ -1,6 +1,4 @@
-import type { RoadGrade } from '@city-link/protocol';
 import { decodeSurfaceWater, type TerrainData, WATER_RIVER } from '@city-link/terrain/codec';
-import type { ReadonlyRoadRenderItem, ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import {
   CHUNK_TILES,
   CHUNKS_PER_AXIS,
@@ -15,16 +13,6 @@ import {
 
 /** 高架高速公路相对地面的视觉抬升像素高度。 */
 export const ELEVATED_VISUAL_OFFSET_Y = 14;
-
-/** 预画档（全城/街区）各道路等级快速着色 RGB 表。 */
-export const BAKED_ROAD_COLOR = {
-  twoLane: 0x56606b,
-  fourLane: 0x434d57,
-  highwayGround: 0x353f48,
-  highwayElevated: 0x4b5c6b,
-  constructing: 0xd9b24c,
-  demolishing: 0xc94a3e,
-} as const;
 
 /** 单个地块的四角高程与平均高度信息。 */
 export interface TileHeightInfo {
@@ -68,6 +56,11 @@ export function sampleTileHeightInfo(terrain: TerrainData, tx: number, ty: numbe
   };
 }
 
+/** 一格地面高出海平面多少世界像素，取整后和地形图上的菱形对齐。 */
+export function tileElevationPx(terrain: TerrainData, tx: number, ty: number): number {
+  return Math.round(sampleTileHeightInfo(terrain, tx, ty).avgH * ELEV_STEP);
+}
+
 /** 将整数格坐标投影到与 `chunk-atlas` / `terrain-raster` 精确对齐的地块中心世界坐标。 */
 export function tileCenterToWorld(
   terrain: TerrainData,
@@ -75,11 +68,9 @@ export function tileCenterToWorld(
   ty: number,
   extraLiftPx = 0,
 ): WorldPoint {
-  const info = sampleTileHeightInfo(terrain, tx, ty);
-  const elevPx = Math.round(info.avgH * ELEV_STEP);
   return {
     x: (tx - ty) * (TILE_W / 2),
-    y: (tx + ty) * (TILE_H / 2) + TILE_H / 2 - elevPx - extraLiftPx,
+    y: (tx + ty) * (TILE_H / 2) + TILE_H / 2 - tileElevationPx(terrain, tx, ty) - extraLiftPx,
   };
 }
 
@@ -185,39 +176,4 @@ export function chunkIndexOfTile(tileIndex: number): number {
 export function isTerrainRiverTile(terrain: TerrainData, tileIndex: number): boolean {
   const raw = terrain.surface[tileIndex] ?? 0;
   return decodeSurfaceWater(raw) === WATER_RIVER;
-}
-
-/** 根据已建道路快照构造 O(1) 预画图集道路颜色查询表（供 `ChunkAtlasMap` 使用）。 */
-export function buildBakedRoadColorLookup(
-  snapshot: ReadonlyRoadRenderSnapshot | null,
-): (tileIndex: number) => number {
-  if (!snapshot || snapshot.roads.length === 0) {
-    return () => -1;
-  }
-  const byTile = new Map<number, number>();
-  for (const road of snapshot.roads) {
-    const rgb = resolveBakedRoadRgb(road);
-    for (const tile of road.tiles) {
-      const existing = byTile.get(tile);
-      if (existing === undefined || road.elevated || road.grade === 'highway') {
-        byTile.set(tile, rgb);
-      }
-    }
-  }
-  return (tileIndex) => byTile.get(tileIndex) ?? -1;
-}
-
-function resolveBakedRoadRgb(road: ReadonlyRoadRenderItem): number {
-  if (road.status === 'demolishing') return BAKED_ROAD_COLOR.demolishing;
-  if (road.status === 'constructing' || road.status === 'upgrading') {
-    return BAKED_ROAD_COLOR.constructing;
-  }
-  return resolveRoadGradeBakedRgb(road.grade, road.elevated);
-}
-
-function resolveRoadGradeBakedRgb(grade: RoadGrade, elevated: boolean): number {
-  if (grade === 'highway') {
-    return elevated ? BAKED_ROAD_COLOR.highwayElevated : BAKED_ROAD_COLOR.highwayGround;
-  }
-  return grade === 'four_lane' ? BAKED_ROAD_COLOR.fourLane : BAKED_ROAD_COLOR.twoLane;
 }

@@ -101,7 +101,8 @@ export function startLine(city: TransitTestCity, plan: TransitLinePlan): CommitT
 /** 往后推进若干秒并跑一帧，返回这一帧的事件。 */
 export function advance(city: TransitTestCity, seconds: number): SimSchedulerEvent[] {
   city.now += seconds * 1_000;
-  return new SimScheduler({ nowMs: () => 0 }).tick(city.state, city.now).events;
+  const scheduler = new SimScheduler({ nowMs: () => 0, terrain: city.terrain });
+  return scheduler.tick(city.state, city.now).events;
 }
 
 /** 动工并等到完工、过了撤销窗口，返回线路编号。 */

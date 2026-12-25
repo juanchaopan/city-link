@@ -14,6 +14,7 @@ import type {
 import { encodeZoneType } from './codec-sections';
 import type { FacilityFootprintRect } from './facility-catalog';
 import { ceilDiv, mulDivFloor } from './fixed-math';
+import { isIntersectionConversion } from './intersection-works';
 import { decodeRoadLevelCode, encodeRoadLevelCode, getRoadUnlockLevel } from './road-geometry';
 import type { WaivedTileLookup } from './shared-charges';
 import {
@@ -23,6 +24,7 @@ import {
 } from './sync-costs';
 import type { AppliedZoneChanges } from './sync-costs';
 import { collectFacilityClearedForestTiles, rollbackClearedForest } from './sync-forest-rollback';
+import { cancelIntersectionConversion } from './sync-intersection-verify';
 import type { StandingMaps } from './sync-standing-tiles';
 import { refundCancelledTrack, refundCancelledUpgrade } from './sync-track-cancel';
 import type { CancelledTrack, RefundOf, TrackCancelContext } from './sync-track-cancel';
@@ -210,12 +212,21 @@ function cancelFacilityUpgradeConstruction(
   return refund;
 }
 
+/** 取消换等级；换路口没有自己的对象，按时刻退，换环岛的还要收回清林额度。 */
 function cancelUpgradeConstruction(
   prev: SyncConstruction,
   isWaivedTile: WaivedTileLookup,
   ctx: ConstructionsCancelContext,
   refundOf: RefundOf,
 ): number {
+  if (isIntersectionConversion(prev)) {
+    return cancelIntersectionConversion(
+      prev,
+      refundOf(prev.paid),
+      ctx.paidForestCredit,
+      ctx.config,
+    );
+  }
   const obj = ctx.objectsMap.get(prev.objectId);
   if (obj) {
     return cancelFacilityUpgradeConstruction(prev, obj, ctx, refundOf(prev.paid));

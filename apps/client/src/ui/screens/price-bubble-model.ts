@@ -17,6 +17,7 @@ import type {
 } from '@city-link/sim';
 import type { ReadonlyBuildStateSnapshot } from '../../game/build-controller';
 import { formatCardMoney, formatCountdown, formatPopulation, MINUS_SIGN } from '../format';
+import { ROUNDABOUT_ERROR_LABEL } from './roundabout-text';
 import { formatTransitPlanBubble } from './transit-price-bubble';
 
 export interface PriceBubbleModel {
@@ -45,6 +46,7 @@ const ROAD_ERROR_LABELS: Record<RoadPlanErrorCode, string> = {
   ...PATH_ERROR_LABELS,
   LEVEL_LOCKED: '城市等级不足',
   INTERSECTION_NOT_FLAT: '路口须位于平地',
+  BLOCKED_BY_ROUNDABOUT: ROUNDABOUT_ERROR_LABEL,
   RAMP_TERRAIN_INVALID: '匝道地形受阻',
   INTERCHANGE_TERRAIN_INVALID: '立交须位于平整地面',
   RAIL_CROSSING_INVALID: '铁轨和路要直着穿过',
@@ -60,6 +62,7 @@ const RAIL_ERROR_LABELS: Record<RailPlanErrorCode, string> = {
   RAIL_TOO_SHORT: '铁路至少要 2 格',
   NO_CHANGES: '该处已有铁轨',
   RAIL_BUSY: '该段铁轨正在施工或拆除中',
+  BLOCKED_BY_ROUNDABOUT: ROUNDABOUT_ERROR_LABEL,
   RAIL_ON_FACILITY: '此处已有其他设施',
   RAIL_CROSSING_INVALID: '铁轨和路要直着穿过',
   JUNCTION_NOT_FLAT: '铁轨交汇处须位于平地',
@@ -68,6 +71,7 @@ const RAIL_ERROR_LABELS: Record<RailPlanErrorCode, string> = {
 const RAIL_STATION_ERROR_LABELS: Record<RailStationErrorCode, string> = {
   LEVEL_LOCKED: '城市等级不足',
   TERRAIN_INVALID: '占地须为平地',
+  BLOCKED_BY_ROUNDABOUT: ROUNDABOUT_ERROR_LABEL,
   BLOCKED_BY_ROAD: '此处有道路阻挡',
   BLOCKED_BY_FACILITY: '此处已有其他设施',
   NEEDS_STRAIGHT_RAIL: '须压在 4 格笔直的铁轨上',
@@ -79,6 +83,7 @@ const FACILITY_PLACE_ERROR_LABELS: Readonly<Record<PlaceFacilityErrorCode, strin
   CLIMATE_LOCKED: '本气候不可建造该建筑',
   REWARD_ALREADY_BUILT: '城里已有该奖励建筑',
   TERRAIN_INVALID: '此处地形不满足建造条件',
+  BLOCKED_BY_ROUNDABOUT: ROUNDABOUT_ERROR_LABEL,
   BLOCKED_BY_ROAD_OR_RAIL: '此处有道路或铁路阻挡',
   BLOCKED_BY_FACILITY: '此处已有其他设施',
   CENTRAL_PARK_NEEDS_EMPTY_LAND: '中央公园须建在纯空地上',

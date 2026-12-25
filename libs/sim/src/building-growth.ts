@@ -30,6 +30,7 @@ import {
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig, LotDimensionRange } from './config/types';
 import { ceilDiv, clampInt, floorDiv, mulDivFloor } from './fixed-math';
+import { isTileOpenForGrowth } from './open-tile';
 import {
   apportionLargestRemainder,
   atZero,
@@ -59,7 +60,6 @@ import type { BuildingDenseIndex } from './sim-helpers';
 import {
   allocateObjectId,
   getRoadSegmentTiles,
-  isTileReservedByPendingUpgrade,
   markBuildingDerivedDirty,
   setForestCleared,
   setZoneForestPaid,
@@ -135,17 +135,6 @@ function densityIndex(d: DensityTier): number {
   return 2;
 }
 
-function isTileEmptyOfInfra(state: CitySimState, tile: number): boolean {
-  return (
-    u32At(state.buildingGrid, tile) === 0 &&
-    u32At(state.groundRoadGrid, tile) === 0 &&
-    u32At(state.elevatedRoadGrid, tile) === 0 &&
-    u32At(state.facilityGrid, tile) === 0 &&
-    u32At(state.railGrid, tile) === 0 &&
-    !isTileReservedByPendingUpgrade(state, tile & 255, tile >> 8)
-  );
-}
-
 interface CachedEmployerDemandTotals {
   readonly buildingsVersion: number;
   readonly statusVersion: number;
@@ -204,7 +193,7 @@ function countOpenBuildableAgriTiles(state: CitySimState, terrain: SimTerrainVie
   let count = 0;
   for (let tile = 0; tile < SIM_TILE_COUNT; tile++) {
     const zCode = u8At(state.zoneGrid, tile);
-    if ((zCode !== 0 && zCode !== agrCode) || !isTileEmptyOfInfra(state, tile)) continue;
+    if ((zCode !== 0 && zCode !== agrCode) || !isTileOpenForGrowth(state, tile)) continue;
     if (
       isWaterSurface(u8At(terrain.surface, tile)) ||
       isSaddleTile(terrain, tile & 255, tile >> 8)
@@ -612,7 +601,7 @@ function isSingleLotTileEligible(
   const { x, y, zCode, isAgr, targetHeight } = check;
   if (x < 0 || y < 0 || x >= SIM_MAP_SIZE || y >= SIM_MAP_SIZE) return false;
   const idx = (y << 8) | x;
-  if (u8At(state.zoneGrid, idx) !== zCode || !isTileEmptyOfInfra(state, idx)) return false;
+  if (u8At(state.zoneGrid, idx) !== zCode || !isTileOpenForGrowth(state, idx)) return false;
   return isTerrainEligibleForLot(terrain, x, y, isAgr, targetHeight);
 }
 
@@ -1322,7 +1311,7 @@ function resolveCandidateBrushZone(
   tile: number,
 ): BrushZoneType | undefined {
   const zone = decodeBrushZoneCode(u8At(state.zoneGrid, tile));
-  if (!zone || !isTileEmptyOfInfra(state, tile) || u8At(state.waterMask, tile) === 0) {
+  if (!zone || !isTileOpenForGrowth(state, tile) || u8At(state.waterMask, tile) === 0) {
     return undefined;
   }
   if (zone !== 'agricultural' && u8At(state.powerMask, tile) === 0) return undefined;

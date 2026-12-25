@@ -1,0 +1,124 @@
+import type { IntersectionConversionPreview, TrafficFlowLine } from '@city-link/sim';
+import type { TerrainData } from '@city-link/terrain/codec';
+import type { Container } from 'pixi.js';
+import type { DataViewMode, ServiceViewSubMode } from '../game/build-catalog';
+import type { TileViewportBounds } from '../game/build-facility-helpers';
+import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
+import type { NeighborMapEntry } from '../game/neighbor-loader';
+import type { Viewport, WheelZoomEvent } from '../platform/types';
+import type { BuildingLayerStats } from './building-layer';
+import type {
+  MapCamera,
+  MapCameraState,
+  MapRenderMode,
+  ScreenPoint,
+  TilePoint,
+  ZoomTier,
+} from './map-camera';
+import type {
+  MapEdgeAutoPanEvent,
+  MapPanStartEvent,
+  MapStrokeEvent,
+  MapTapEvent,
+} from './map-gesture';
+import type { PopulationOverlayStats, PopulationViewMode } from './population-overlay';
+import type {
+  PreviewHandleScreenMarker,
+  PreviewIntersectionScreenMarker,
+  RoadLayerPreviewInput,
+  RoadLayerStats,
+} from './road-layer';
+import type { SelectedFacilityHighlight, ServiceOverlayStats } from './service-overlays';
+import type { TrafficSubMode } from './traffic-overlay';
+import type { TransportLayerStats } from './transport-layers';
+
+export interface CityMapRenderStats {
+  readonly renderMode: MapRenderMode;
+  readonly visibleChunkCount: number;
+  readonly atlasWidth: number;
+  readonly atlasHeight: number;
+  readonly zoom: number;
+  readonly zoomTier: ZoomTier;
+  readonly roadLayer: RoadLayerStats;
+  readonly buildingLayer: BuildingLayerStats;
+  readonly populationOverlay: PopulationOverlayStats;
+  readonly serviceOverlay: ServiceOverlayStats;
+  readonly transport: TransportLayerStats;
+}
+
+export interface CityMapViewOptions {
+  readonly terrain: TerrainData;
+  readonly viewport: Pick<Viewport, 'width' | 'height'>;
+  readonly isOverlayOpen?: () => boolean;
+  readonly isInteractionDisabled?: () => boolean;
+  readonly isBuildStrokeMode?: () => boolean;
+  readonly onDismissOverlay?: () => void;
+  readonly onTapMap?: (event: MapTapEvent) => void;
+  readonly onPanStart?: (event: MapPanStartEvent) => void;
+  readonly onPanEnd?: () => void;
+  readonly shouldAcceptStroke?: (event: MapStrokeEvent) => boolean;
+  readonly onStrokeStart?: (event: MapStrokeEvent) => void;
+  readonly onStrokeMove?: (event: MapStrokeEvent) => void;
+  readonly onStrokeEnd?: (event: MapStrokeEvent) => void;
+  readonly onStrokeCancel?: () => void;
+  readonly onEdgeAutoPan?: (event: MapEdgeAutoPanEvent) => void;
+  readonly onTapNeighbor?: (entry: NeighborMapEntry, anchorScreenPos: ScreenPoint) => void;
+  readonly onNearBorder?: () => void;
+  readonly onCameraChange?: (state: MapCameraState) => void;
+  readonly subscribeWheelZoom?: (listener: (event: WheelZoomEvent) => void) => () => void;
+  readonly now?: () => number;
+}
+
+export interface CityMapView {
+  readonly view: Container;
+  readonly camera: MapCamera;
+  update(deltaMs: number): void;
+  resize(width: number, height: number): void;
+  setNeighbors(entries: readonly NeighborMapEntry[]): void;
+  setSimSnapshot(
+    snapshot: ReadonlyRoadRenderSnapshot | null,
+    dirtyChunks?: readonly { cx: number; cy: number }[],
+  ): void;
+  refreshRoadOverlay(snapshot: ReadonlyRoadRenderSnapshot | null): void;
+  setBuildPreview(preview: RoadLayerPreviewInput | null): void;
+  setPopulationViewMode(mode: PopulationViewMode): void;
+  setPopulationOverlayFrozenTime(timeMs: number | null): void;
+  /** 切换数据视图；`traffic` 画三色负荷和楼的出入口箭头，`metro` 露出地下。 */
+  setDataView(mode: DataViewMode, serviceSubMode?: ServiceViewSubMode): void;
+  /** 交通视图的分项（F1）；货运分项在外来车流为空时不画线。 */
+  setTrafficSubMode(subMode: TrafficSubMode): void;
+  /** 选中对象的车流线（E5）；传 null 清掉。 */
+  setFlowLines(lines: readonly TrafficFlowLine[] | null): void;
+  /** 选中的公交线（E9），画出它的走向；传 null 取消。 */
+  setSelectedTransitLine(lineId: number | null): void;
+  setServiceOverlayFrozenTime(timeMs: number | null): void;
+  /** 箭头、拥堵闪烁、地下显现和路上的车定在某一时刻，截图时用；传 null 恢复走动。 */
+  setTransportFrozenTime(timeMs: number | null): void;
+  /** 被点的楼或农田，描金边；交通视图里还画出这栋楼的出入口箭头。传 null 取消。 */
+  setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void;
+  setSelectedFacility(highlight: SelectedFacilityHighlight | null): void;
+  /** 被点的路口（E8）：亮出换成环岛要占的地，要拆的楼描红。传 null 取消。 */
+  setSelectedJunction(conversion: IntersectionConversionPreview | null): void;
+  setHighlightedEmptyZoneTiles(tiles: readonly number[] | null): void;
+  getVisibleTileBounds(): TileViewportBounds;
+  screenToTile(screenX: number, screenY: number): TilePoint;
+  tileToScreen(tileX: number, tileY: number, elevated?: boolean): ScreenPoint;
+  getPreviewHandleScreenMarkers(): PreviewHandleScreenMarker[];
+  hitTestPreviewHandle(
+    screenX: number,
+    screenY: number,
+    hitRadiusPx?: number,
+  ): PreviewHandleScreenMarker | null;
+  getPreviewIntersectionScreenMarkers(): PreviewIntersectionScreenMarker[];
+  hitTestPreviewIntersection(
+    screenX: number,
+    screenY: number,
+    hitRadiusPx?: number,
+  ): PreviewIntersectionScreenMarker | null;
+  markChunkDirty(cx: number, cy: number): void;
+  cancelPointer(pointerId: number | null): void;
+  flyToOverview(): void;
+  setCameraInstant(wx: number, wy: number, zoom: number): void;
+  getRenderStats(): CityMapRenderStats;
+  destroy(): void;
+}

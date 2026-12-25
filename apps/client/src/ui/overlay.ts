@@ -74,6 +74,8 @@ export interface BubbleOverlayOptions {
   readonly anchor: Point2D;
   readonly viewport: Size2D;
   readonly safeTop: number;
+  /** 锚点上下各多少像素不能被挡；每次定位时重新问，地图缩放后跟着变。 */
+  readonly clearance?: () => number;
   readonly instant?: boolean;
   readonly onOutOfView?: () => void;
 }
@@ -129,6 +131,7 @@ function clamp(value: number, min: number, max: number): number {
 /**
  * 纯函数计算气泡在屏幕上的最终位置：
  * 默认位于锚点上方且尖角朝下；靠近顶部安全区时自动翻转至锚点下方且尖角朝上；
+ * 尖角离锚点至少 `clearance`，锚点四周的东西露在外面；
  * 水平夹在 [8, width - cardW - 8]；锚点离开视口矩形时返回 outOfView: true。
  */
 export function computeBubblePosition(
@@ -136,6 +139,7 @@ export function computeBubblePosition(
   cardSize: Size2D,
   viewport: Size2D,
   safeTop: number,
+  clearance = 0,
 ): BubblePlacement {
   const outOfView =
     anchor.x < 0 || anchor.x > viewport.width || anchor.y < 0 || anchor.y > viewport.height;
@@ -145,9 +149,10 @@ export function computeBubblePosition(
   const minY = safeTop + BUBBLE_EDGE_MARGIN;
   const maxY = Math.max(minY, viewport.height - cardSize.height - BUBBLE_EDGE_MARGIN);
 
-  const aboveY = Math.round(anchor.y - BUBBLE_ANCHOR_GAP - BUBBLE_ARROW_SIZE - cardSize.height);
+  const offset = clearance + BUBBLE_ANCHOR_GAP + BUBBLE_ARROW_SIZE;
+  const aboveY = Math.round(anchor.y - offset - cardSize.height);
   const flipBelow = aboveY < minY;
-  const rawY = flipBelow ? Math.round(anchor.y + BUBBLE_ANCHOR_GAP + BUBBLE_ARROW_SIZE) : aboveY;
+  const rawY = flipBelow ? Math.round(anchor.y + offset) : aboveY;
   const y = Math.round(clamp(rawY, minY, maxY));
 
   const maxArrowX = Math.max(BUBBLE_ARROW_MARGIN, cardSize.width - BUBBLE_ARROW_MARGIN);
@@ -332,7 +337,7 @@ function drawBubbleFrame(
 
 /** 创建羊皮纸指向气泡浮层，支持实时更新锚点、近顶自动翻转与出屏自动隐藏回调。 */
 export function createBubbleOverlay(options: BubbleOverlayOptions): BubbleOverlayHandle {
-  const { width, height, viewport, safeTop, onOutOfView } = options;
+  const { width, height, viewport, safeTop, clearance, onOutOfView } = options;
   const view = new Container();
   view.label = 'bubble-overlay';
 
@@ -354,6 +359,7 @@ export function createBubbleOverlay(options: BubbleOverlayOptions): BubbleOverla
       { width, height },
       viewport,
       safeTop,
+      clearance?.(),
     );
     outOfView = placement.outOfView;
     if (placement.outOfView) {

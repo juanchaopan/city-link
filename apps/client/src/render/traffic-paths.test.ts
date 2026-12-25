@@ -1,73 +1,73 @@
-import { SIM_MAP_SIZE, tileIndexOf } from '@city-link/sim';
+import {
+  BALANCE_CONFIG_V1,
+  SIM_MAP_SIZE,
+  tileIndexOf,
+  type TransitUsageView,
+} from '@city-link/sim';
 import { describe, expect, it } from 'vitest';
-import type { WorldBounds } from './map-camera';
-import { buildTrafficLanes, type TrafficLinkPath } from './traffic-paths';
-import { VehicleFleet } from './vehicle-fleet';
+import type { ReadonlyTransitLineItem } from '../game/transport-view';
+import {
+  buildTrafficLanes,
+  countBusTrips,
+  listBusServices,
+  type TrafficLane,
+  type TrafficLinkPath,
+} from './traffic-paths';
 
-const EVERYWHERE: WorldBounds = { minX: -9_999, maxX: 9_999, minY: -9_999, maxY: 9_999 };
+function rowTiles(x0: number, x1: number): number[] {
+  return Array.from({ length: x1 - x0 + 1 }, (_, i) => tileIndexOf(x0 + i, 10, SIM_MAP_SIZE));
+}
 
-type Point = readonly [x: number, y: number];
-
-/** 一段两个方向都有车的路，画面坐标取格坐标的 20 倍。 */
-function createLink(route: readonly Point[]): TrafficLinkPath {
+/** 从左到右的一段路，画面坐标取格坐标的 20 倍。 */
+function createLink(forward: number, backward: number): TrafficLinkPath {
   return {
-    tiles: Uint16Array.from(route.map(([x, y]) => tileIndexOf(x, y, SIM_MAP_SIZE))),
-    points: route.map(([x, y]) => ({ x: x * 20, y: y * 20 })),
+    tiles: Uint16Array.from(rowTiles(10, 20)),
+    points: Array.from({ length: 11 }, (_, i) => ({ x: (10 + i) * 20, y: 200 })),
     level: 'smooth',
-    forward: 500,
-    backward: 500,
+    forward,
+    backward,
     capacity: 1_000,
   };
 }
 
-function row(x0: number, x1: number, y: number): Point[] {
-  return Array.from({ length: x1 - x0 + 1 }, (_, i) => [x0 + i, y]);
+function createLanePair(): readonly [out: TrafficLane, back: TrafficLane] {
+  const [out, back] = buildTrafficLanes([createLink(300, 200)]);
+  if (!out || !back) throw new Error('应该有两条车道');
+  return [out, back];
 }
 
-function column(x: number, y0: number, y1: number): Point[] {
-  return Array.from({ length: y1 - y0 + 1 }, (_, i) => [x, y0 + i]);
-}
-
-/** 开一分钟，记下每辆车换车道时从哪条开到哪条。 */
-function recordTurns(links: readonly TrafficLinkPath[]): (readonly [string, string])[] {
-  const fleet = new VehicleFleet();
-  fleet.setNetwork(buildTrafficLanes(links, [], SIM_MAP_SIZE), new Set());
-  fleet.setBounds(EVERYWHERE);
-  fleet.refill();
-  const turns: (readonly [string, string])[] = [];
-  for (let elapsed = 0; elapsed < 60_000; elapsed += 50) {
-    const before = new Map(fleet.vehicles.map((vehicle) => [vehicle, vehicle.lane.key]));
-    fleet.step(50);
-    for (const vehicle of fleet.vehicles) {
-      const from = before.get(vehicle);
-      if (from !== undefined && from !== vehicle.lane.key) turns.push([from, vehicle.lane.key]);
-    }
-  }
-  return turns;
-}
-
-describe('车开到一段路的尽头', () => {
-  /** 先往东、再往南的弯路：两头走向不同。 */
-  const bend = createLink([...row(10, 20, 10), ...column(20, 11, 20)]);
-
-  it('弯路的尽头没有别的路时，车不掉头', () => {
-    expect(recordTurns([bend])).toEqual([]);
+describe('高速和匝道上的车道', () => {
+  it('两个方向各一条，名字和两头互相对得上', () => {
+    const [out, back] = createLanePair();
+    expect(out).toMatchObject({ load: 300, capacity: 500, reverseKey: back.key });
+    expect(back).toMatchObject({ load: 200, capacity: 500, reverseKey: out.key });
+    expect([out.startTile, out.endTile]).toEqual([back.endTile, back.startTile]);
   });
 
-  it('弯路接着别的路时，车都开进别的路', () => {
-    const next = createLink(column(20, 20, 30));
-    const [bendOut, bendBack] = buildTrafficLanes([bend], [], SIM_MAP_SIZE);
-    const turns = recordTurns([bend, next]);
-    expect(turns.length).toBeGreaterThan(0);
-    expect(turns).not.toContainEqual([bendOut?.key, bendBack?.key]);
-    expect(turns).not.toContainEqual([bendBack?.key, bendOut?.key]);
+  it('靠右行驶：画面的 y 朝下，往右开的在下面', () => {
+    const [out, back] = createLanePair();
+    expect(out.path.points[0]?.y).toBeGreaterThan(200);
+    expect(back.path.points[0]?.y).toBeLessThan(200);
   });
 
-  it('同样两个路口之间有另一条路时，可以从那条路开回去', () => {
-    const detour = createLink([[10, 10], ...column(9, 11, 19), ...row(10, 19, 20), [20, 20]]);
-    const detourKeys = new Set(buildTrafficLanes([detour], [], SIM_MAP_SIZE).map(({ key }) => key));
-    const turns = recordTurns([bend, detour]);
-    expect(turns.length).toBeGreaterThan(0);
-    expect(turns.every(([from, to]) => detourKeys.has(from) !== detourKeys.has(to))).toBe(true);
+  it('没有车的方向不出车道', () => {
+    const lanes = buildTrafficLanes([createLink(300, 0)]);
+    expect(lanes.map(({ load }) => load)).toEqual([300]);
+  });
+});
+
+describe('公交车次', () => {
+  it('按最挤一段的人数算，只算在整段都走过的路上', () => {
+    const { busPassengerCapacity } = BALANCE_CONFIG_V1.traffic.pcuConversion;
+    const usage = {
+      lines: [{ lineId: 7, peakSectionRiders: busPassengerCapacity * 2 + 1 }],
+    } as unknown as TransitUsageView;
+    const countTrips = (mode: 'bus' | 'metro', path: readonly number[]): number => {
+      const line = { id: 7, mode, path } as unknown as ReadonlyTransitLineItem;
+      return countBusTrips(rowTiles(10, 40), listBusServices([line], usage, busPassengerCapacity));
+    };
+    expect(countTrips('bus', rowTiles(10, 40))).toBe(3);
+    expect(countTrips('bus', rowTiles(10, 20))).toBe(0);
+    expect(countTrips('metro', rowTiles(10, 40))).toBe(0);
   });
 });

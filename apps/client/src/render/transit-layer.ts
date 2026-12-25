@@ -4,14 +4,18 @@ import type { FlowTier, TransitUsageView } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Graphics } from 'pixi.js';
 import type { TransitTapRejection } from '../game/build-controller';
-import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
+import type {
+  ReadonlyIntersectionRenderItem,
+  ReadonlyRoadRenderSnapshot,
+} from '../game/city-sim-bridge';
 import type {
   ReadonlyTransitLineItem,
   TransitRouteShape,
   TransportRoad,
 } from '../game/transport-view';
-import type { MapRenderMode } from './map-camera';
-import { createRoadLiftLookup, tilesToWorldPath, tileWorldOf } from './path-geometry';
+import type { MapRenderMode, WorldPoint } from './map-camera';
+import { createRoadLiftLookup, tileWorldOf } from './path-geometry';
+import { collectRingCenters, NO_RINGS, type RingCenters, tilesToRoadPath } from './ring-routing';
 import type { RoadLayerPreviewInput } from './road-overlay-draw';
 import {
   drawBrokenLinkIcon,
@@ -39,14 +43,19 @@ const FADED_ALPHA = 0.45;
 /** 公交线什么时候画：不画、画出走向、按客流画粗细。 */
 export type BusLineDisplay = 'hidden' | 'routes' | 'usage';
 
-/** 画线用到的数据；三份都还是同一个对象时不用重画。 */
+/** 画线用到的数据；每一份都还是同一个对象时不用重画。 */
 interface LineSources {
   readonly transitLines: readonly ReadonlyTransitLineItem[];
   readonly roads: readonly TransportRoad[];
+  readonly intersections: readonly ReadonlyIntersectionRenderItem[];
   readonly usage: TransitUsageView | null;
 }
 
-const NO_SOURCES: LineSources = { transitLines: [], roads: [], usage: null };
+const NO_SOURCES: LineSources = { transitLines: [], roads: [], intersections: [], usage: null };
+
+function areSameSources(a: LineSources, b: LineSources): boolean {
+  return (Object.keys(a) as (keyof LineSources)[]).every((key) => a[key] === b[key]);
+}
 
 /** 现在载客的走向：改线施工期间还是原来的走向。 */
 function servedShape(line: ReadonlyTransitLineItem): TransitRouteShape {
@@ -70,6 +79,7 @@ export class TransitLayer {
   private snapshot: ReadonlyRoadRenderSnapshot | null = null;
   private sources = NO_SOURCES;
   private liftOf: (tile: number) => number = () => 0;
+  private rings: RingCenters = NO_RINGS;
   private usageTiers: ReadonlyMap<number, FlowTier> = new Map();
   private busDisplay: BusLineDisplay = 'hidden';
   private selectedLineId: number | null = null;
@@ -100,7 +110,7 @@ export class TransitLayer {
     );
   }
 
-  /** 线路、道路或客流换了新的一份时重画。 */
+  /** 线路、道路、路口或客流换了新的一份时重画。 */
   setSnapshot(snapshot: ReadonlyRoadRenderSnapshot | null): void {
     this.snapshot = snapshot;
     this.refreshSources();
@@ -156,11 +166,12 @@ export class TransitLayer {
 
   private readSources(): LineSources {
     if (!this.snapshot) return NO_SOURCES;
-    const { transport } = this.snapshot;
+    const { transport, intersections } = this.snapshot;
     const { roads, transitLines } = transport.lists;
     return {
       roads,
       transitLines,
+      intersections,
       usage: this.busDisplay === 'usage' ? transport.getTransitUsage() : null,
     };
   }
@@ -169,19 +180,18 @@ export class TransitLayer {
   private refreshSources(): boolean {
     const previous = this.sources;
     const next = this.readSources();
-    const isRoadsChanged = next.roads !== previous.roads;
-    if (
-      !isRoadsChanged &&
-      next.transitLines === previous.transitLines &&
-      next.usage === previous.usage
-    ) {
-      return false;
-    }
+    if (areSameSources(previous, next)) return false;
     this.sources = next;
-    if (isRoadsChanged) this.liftOf = createRoadLiftLookup(next.roads);
+    if (next.roads !== previous.roads) this.liftOf = createRoadLiftLookup(next.roads);
+    this.rings = collectRingCenters(next.intersections);
     this.usageTiers = new Map(next.usage?.lines.map(({ lineId, tier }) => [lineId, tier]));
     this.redrawLines();
     return true;
+  }
+
+  /** 公交沿路面走，经过环岛时绕着环道。 */
+  private traceBusPath(tiles: ArrayLike<number>): WorldPoint[] {
+    return tilesToRoadPath(this.terrain, tiles, this.liftOf, this.rings);
   }
 
   private drawPreviews(preview: RoadLayerPreviewInput | null): void {
@@ -190,9 +200,14 @@ export class TransitLayer {
     if (!preview) return;
     const { railPreview, railStationPreview, busPreview, metroPreview, handles } = preview;
     const g = this.surfacePreview;
-    if (railPreview) drawRailGhost(g, this.terrain, railPreview, handles);
+    if (railPreview) {
+      const blockedTiles = new Set(preview.roundaboutBlockedTiles);
+      drawRailGhost(g, this.terrain, railPreview, { handles, blockedTiles });
+    }
     if (railStationPreview) drawRailStationGhost(g, this.terrain, railStationPreview);
-    if (busPreview) drawBusGhost(g, this.terrain, busPreview, this.liftOf);
+    if (busPreview) {
+      drawBusGhost(g, this.terrain, busPreview, this.traceBusPath(busPreview.pathTiles));
+    }
     if (metroPreview) drawMetroGhost(this.metroPreview, this.terrain, metroPreview, handles);
   }
 
@@ -229,8 +244,7 @@ export class TransitLayer {
 
   private drawBusLine(line: ReadonlyTransitLineItem): void {
     if (this.busDisplay === 'hidden' && line.id !== this.selectedLineId) return;
-    const points = tilesToWorldPath(this.terrain, servedShape(line).path, this.liftOf);
-    drawTransitRibbon(this.busLines, points, {
+    drawTransitRibbon(this.busLines, this.traceBusPath(servedShape(line).path), {
       mode: 'bus',
       color: resolveRibbonColor(line),
       alpha: this.alphaOf(line),

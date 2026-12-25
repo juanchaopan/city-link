@@ -1,11 +1,4 @@
-import {
-  addRoadSegment,
-  BALANCE_CONFIG_V1,
-  SIM_MAP_SIZE,
-  tileIndexOf,
-  type TrafficLoadView,
-  type TransitUsageView,
-} from '@city-link/sim';
+import { addRoadSegment, SIM_MAP_SIZE, tileIndexOf, type TrafficLoadView } from '@city-link/sim';
 import { Container } from 'pixi.js';
 import { describe, expect, it } from 'vitest';
 import { createBuildController } from '../game/build-controller';
@@ -15,7 +8,6 @@ import { createZoneShowcaseTerrain } from '../gallery/zone-showcase';
 import { type CityMapView, createCityMapView } from './city-map-view';
 import { tileToWorld } from './map-camera';
 import { computeJamAlpha, JAM_BLINK_MS } from './traffic-overlay';
-import { buildTrafficLanes, buildTrafficLinkPaths, listBusServices } from './traffic-paths';
 import { TransitLayer } from './transit-layer';
 import {
   TransportLayers,
@@ -179,23 +171,6 @@ describe('地图上的交通图层', () => {
     expect(computeJamAlpha(0)).toBe(1);
     expect(computeJamAlpha(JAM_BLINK_MS / 2)).toBeCloseTo(0.45);
     expect(computeJamAlpha(JAM_BLINK_MS)).toBe(1);
-  });
-
-  it('公交车次按最挤一段的人数算，只算在它走过的路上', () => {
-    const snapshot = createSnapshot(500, 500);
-    const line = createLine();
-    const { busPassengerCapacity } = BALANCE_CONFIG_V1.traffic.pcuConversion;
-    const usage = {
-      lines: [{ lineId: line.id, peakSectionRiders: busPassengerCapacity * 2 + 1 }],
-    } as unknown as TransitUsageView;
-    const countTrips = (path: readonly number[]): number[] =>
-      buildTrafficLanes(
-        buildTrafficLinkPaths(TERRAIN, snapshot.roads, snapshot.transport.getTrafficLoads()),
-        listBusServices([{ ...line, path }], usage, busPassengerCapacity),
-        SIM_MAP_SIZE,
-      ).map(({ busTrips }) => busTrips);
-    expect(countTrips(line.path)).toEqual([3, 3]);
-    expect(countTrips(rowTiles(10, 20))).toEqual([0, 0]);
   });
 
   it.each([

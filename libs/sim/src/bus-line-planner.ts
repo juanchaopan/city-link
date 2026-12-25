@@ -7,6 +7,7 @@ import type { BalanceConfig } from './config/types';
 import { isLevelLand, isStraightDirMask } from './rail-crossing';
 import { createRoadOccupancyFromState } from './road-geometry';
 import type { RoadOccupancyLookup } from './road-geometry';
+import { findRoundaboutCovering } from './roundabout-footprint';
 import { i32At, u32At, u8At } from './sim-helpers';
 import { getRoadSegment } from './sim-state';
 import type { CitySimState } from './sim-state';
@@ -48,6 +49,7 @@ function checkBusStop(ctx: BusStopContext, tile: number): TransitStopErrorCode |
   if (i32At(network.component, tile) === 0 || segment?.status === 'demolishing') {
     return 'NOT_ON_ROAD';
   }
+  if (findRoundaboutCovering(state, tile) !== undefined) return 'BLOCKED_BY_ROUNDABOUT';
   const inIntersection = u32At(network.intersectionGrid, tile) !== 0;
   if (inIntersection || !isStraightRoadMask(u8At(network.dirMask, tile))) {
     return 'NOT_STRAIGHT_ROAD';

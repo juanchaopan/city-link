@@ -7,11 +7,10 @@
  */
 
 import type { SyncFacilityObject } from '@city-link/protocol';
-import { encodeIntersectionKind } from './codec-sections';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig, RoadSegmentSpec } from './config/types';
+import { resetIntersectionColumns, writeIntersection } from './intersection-columns';
 import {
-  INTERSECTION_KIND_CODE,
   OBJECT_STATUS_CODE,
   ROAD_EDGE_GRADE_RAMP,
   ROAD_GRADE_CODE,
@@ -26,6 +25,9 @@ const LAYER_COUNT = 3;
 const TOTAL_LAYER_TILES = LAYER_COUNT * SIM_TILE_COUNT;
 const INITIAL_EDGE_BUF = 8_192;
 const INITIAL_NODE_BUF = 4_096;
+
+/** 接了这么多条路才算路口。 */
+export const JUNCTION_MIN_LEGS = 3;
 
 export const ROAD_DIR8_BIT_BY_DELTA = new Uint8Array([
   1 << 0,
@@ -578,20 +580,6 @@ function markFacilityContactEndpoints(
   }
 }
 
-function resolveIntersectionCapacity(
-  kindCode: number,
-  maxGradeCode: number,
-  config: BalanceConfig,
-): number {
-  const specs = config.traffic.intersections;
-  if (kindCode === INTERSECTION_KIND_CODE.ROUNDABOUT) {
-    return specs.roundabout.baseCapacityPcu;
-  }
-  return maxGradeCode >= ROAD_GRADE_CODE.FOUR_LANE
-    ? specs.fourLaneSignal.baseCapacityPcu
-    : specs.twoLaneSignal.baseCapacityPcu;
-}
-
 function markDiagonalCrossings(scratch: TopologyScratch): void {
   for (let i = 0; i < scratch.touchedCount; i++) {
     const key = u32(scratch.touchedKeys, i);
@@ -606,93 +594,9 @@ function markDiagonalCrossings(scratch: TopologyScratch): void {
   }
 }
 
-function writeIntersectionSlot(
-  state: CitySimState,
-  canonicalTile: number,
-  override: 'signal' | 'roundabout' | undefined,
-  meta: { legs: number; maxGradeCode: number },
-  config: BalanceConfig,
-): { slot: number; id: number } | undefined {
-  const { intersections } = state;
-  if (intersections.count >= intersections.capacity) return undefined;
-
-  const slot = intersections.count;
-  const id = slot + 1;
-  const kindCode =
-    override !== undefined
-      ? encodeIntersectionKind(override)
-      : meta.legs >= 5
-        ? INTERSECTION_KIND_CODE.ROUNDABOUT
-        : INTERSECTION_KIND_CODE.SIGNAL;
-
-  intersections.id[slot] = id;
-  intersections.tileIndex[slot] = canonicalTile;
-  intersections.kind[slot] = kindCode;
-  intersections.userOverride[slot] = override !== undefined ? 1 : 0;
-  intersections.legCount[slot] = Math.min(255, meta.legs);
-  intersections.capacityPcu[slot] = resolveIntersectionCapacity(
-    kindCode,
-    meta.maxGradeCode,
-    config,
-  );
-  intersections.count = slot + 1;
-  intersections.idToSlot.set(id, slot);
-  return { slot, id };
-}
-
-function recordSingleIntersectionColumn(
-  state: CitySimState,
-  tile: number,
-  legs: number,
-  maxGradeCode: number,
-  config: BalanceConfig,
-): void {
-  const res = writeIntersectionSlot(
-    state,
-    tile,
-    state.intersectionOverrides.get(tile),
-    { legs, maxGradeCode },
-    config,
-  );
-  if (!res) return;
-  state.intersections.tileToSlot.set(tile, res.slot);
-  state.intersectionGrid[tile] = res.id;
-}
-
-function recordIntersectionColumn(
-  state: CitySimState,
-  tiles: readonly number[],
-  legs: number,
-  maxGradeCode: number,
-  config: BalanceConfig,
-): void {
-  const res = writeIntersectionSlot(
-    state,
-    tiles[0] ?? 0,
-    findGroupIntersectionOverride(state, tiles),
-    { legs, maxGradeCode },
-    config,
-  );
-  if (!res) return;
-  for (const tile of tiles) {
-    state.intersections.tileToSlot.set(tile, res.slot);
-    state.intersectionGrid[tile] = res.id;
-  }
-}
-
-function findGroupIntersectionOverride(
-  state: CitySimState,
-  tiles: readonly number[],
-): 'signal' | 'roundabout' | undefined {
-  for (const tile of tiles) {
-    const ov = state.intersectionOverrides.get(tile);
-    if (ov !== undefined) return ov;
-  }
-  return undefined;
-}
-
-function collectConstructingNormalRoadTiles(state: CitySimState): Set<number> {
-  const tiles = new Set<number>();
+/** 在建的地面普通路每一格通往哪几个方向；它们还没有通车，不在路网图里。 */
+function collectConstructingDirMasks(state: CitySimState): Map<number, number> {
+  const masks = new Map<number, number>();
   const { roads } = state;
   const pool = roads.tilePool;
   for (let slot = 0; slot < roads.count; slot++) {
@@ -704,30 +608,32 @@ function collectConstructingNormalRoadTiles(state: CitySimState): Set<number> {
     }
     const off = u32(roads.tileOffset, slot);
     const cnt = u16(roads.tileCount, slot);
-    for (let i = 0; i < cnt; i++) {
-      tiles.add(u16(pool, off + i));
+    for (let i = 0; i + 1 < cnt; i++) {
+      const cur = u16(pool, off + i);
+      const next = u16(pool, off + i + 1);
+      masks.set(cur, (masks.get(cur) ?? 0) | stepDirBit(cur, next));
+      masks.set(next, (masks.get(next) ?? 0) | stepDirBit(next, cur));
     }
   }
-  return tiles;
+  return masks;
 }
 
+/** 剩下不到 3 条路的路口已经消失，清掉它的类型记录；在建的路也算，免得路口修好前就丢了选择。 */
 function pruneStaleIntersectionOverrides(state: CitySimState, scratch: TopologyScratch): void {
-  if (state.intersectionOverrides.size === 0) return;
-  let constructingTiles: Set<number> | undefined;
+  let constructingMasks: Map<number, number> | undefined;
   for (const tile of state.intersectionOverrides.keys()) {
-    if (u8(scratch.diagCrossMark, tile) !== 0) continue;
-    if (u8(POPCOUNT_U8, u8(scratch.dirMask, tile)) >= 3) continue;
-    constructingTiles ??= collectConstructingNormalRoadTiles(state);
-    if (!constructingTiles.has(tile)) {
-      state.intersectionOverrides.delete(tile);
-    }
+    const mask = u8(scratch.dirMask, tile);
+    if (u8(POPCOUNT_U8, mask) >= JUNCTION_MIN_LEGS) continue;
+    constructingMasks ??= collectConstructingDirMasks(state);
+    const legs = u8(POPCOUNT_U8, mask | (constructingMasks.get(tile) ?? 0));
+    if (legs < JUNCTION_MIN_LEGS) state.intersectionOverrides.delete(tile);
   }
 }
 
 function isGroundIntersectionKey(scratch: TopologyScratch, key: number): boolean {
   if (key >= SIM_TILE_COUNT) return false;
   if (u8(scratch.diagCrossMark, key) !== 0) return true;
-  return u8(POPCOUNT_U8, u8(scratch.dirMask, key)) >= 3;
+  return u8(POPCOUNT_U8, u8(scratch.dirMask, key)) >= JUNCTION_MIN_LEGS;
 }
 
 function collectSortedJunctionKeys(scratch: TopologyScratch): Uint32Array {
@@ -736,7 +642,7 @@ function collectSortedJunctionKeys(scratch: TopologyScratch): Uint32Array {
     const key = u32(scratch.touchedKeys, i);
     const legs = u8(POPCOUNT_U8, u8(scratch.dirMask, key));
     const isEnd = u8(scratch.endpointFlag, key) !== 0;
-    if (isEnd || legs >= 3 || isGroundIntersectionKey(scratch, key)) {
+    if (isEnd || legs >= JUNCTION_MIN_LEGS || isGroundIntersectionKey(scratch, key)) {
       scratch.junctionKeys[junctionCount] = key;
       junctionCount += 1;
     }
@@ -943,17 +849,18 @@ function isInternalGroupLeg(
   return false;
 }
 
+function countSingleTileLegs(tile: number, scratch: TopologyScratch): number {
+  const legs = u8(POPCOUNT_U8, u8(scratch.dirMask, tile));
+  return u8(scratch.diagCrossMark, tile) !== 0 ? Math.max(4, legs) : legs;
+}
+
 function countMergedGroupExternalLegs(
   tiles: readonly number[],
   groupRoot: number,
   parent: Int32Array,
   scratch: TopologyScratch,
 ): number {
-  if (tiles.length === 1) {
-    const only = tiles[0] ?? 0;
-    const legs = u8(POPCOUNT_U8, u8(scratch.dirMask, only));
-    return u8(scratch.diagCrossMark, only) !== 0 ? Math.max(4, legs) : legs;
-  }
+  if (tiles.length === 1) return countSingleTileLegs(tiles[0] ?? 0, scratch);
   let external = 0;
   for (const tile of tiles) {
     const mask = u8(scratch.dirMask, tile);
@@ -967,23 +874,28 @@ function countMergedGroupExternalLegs(
   return external;
 }
 
-function buildUnmergedGroundIntersections(
+/** 给一个路口建节点，并写进路口列。 */
+function addGroundIntersection(
   state: CitySimState,
-  interTiles: readonly number[],
+  tiles: readonly number[],
+  legCount: number,
   scratch: TopologyScratch,
   config: BalanceConfig,
 ): void {
-  for (const tile of interTiles) {
-    scratch.tileToNode[tile] = pushNode(
-      scratch,
-      tile,
-      ROAD_NODE_KIND.INTERSECTION,
-      ROAD_LAYER_KIND.GROUND_NORMAL,
-    );
-    const rawLegs = u8(POPCOUNT_U8, u8(scratch.dirMask, tile));
-    const legs = u8(scratch.diagCrossMark, tile) !== 0 ? Math.max(4, rawLegs) : rawLegs;
-    recordSingleIntersectionColumn(state, tile, legs, u8(scratch.tileMaxGrade, tile), config);
+  const nodeIdx = pushNode(
+    scratch,
+    tiles[0] ?? 0,
+    ROAD_NODE_KIND.INTERSECTION,
+    ROAD_LAYER_KIND.GROUND_NORMAL,
+  );
+  let maxGradeCode = 0;
+  let isDiagonalCross = false;
+  for (const tile of tiles) {
+    scratch.tileToNode[tile] = nodeIdx;
+    maxGradeCode = Math.max(maxGradeCode, u8(scratch.tileMaxGrade, tile));
+    if (u8(scratch.diagCrossMark, tile) !== 0) isDiagonalCross = true;
   }
+  writeIntersection(state, { tiles, isDiagonalCross, legCount, maxGradeCode }, config);
 }
 
 function groupMergedIntersectionTiles(
@@ -1010,27 +922,14 @@ function buildMergedGroundIntersections(
   if (interTiles.length === 0) return;
   const { parent, anyMerged } = unionNearbyIntersectionTiles(interTiles, scratch);
   if (!anyMerged) {
-    buildUnmergedGroundIntersections(state, interTiles, scratch, config);
+    for (const tile of interTiles) {
+      addGroundIntersection(state, [tile], countSingleTileLegs(tile, scratch), scratch, config);
+    }
     return;
   }
-
-  const groups = groupMergedIntersectionTiles(interTiles, parent);
-  for (const [root, tiles] of groups) {
-    const canonicalTile = tiles[0] ?? 0;
-    const nodeIdx = pushNode(
-      scratch,
-      canonicalTile,
-      ROAD_NODE_KIND.INTERSECTION,
-      ROAD_LAYER_KIND.GROUND_NORMAL,
-    );
-    let maxGrade = 0;
-    for (const tile of tiles) {
-      scratch.tileToNode[tile] = nodeIdx;
-      const g = u8(scratch.tileMaxGrade, tile);
-      if (g > maxGrade) maxGrade = g;
-    }
+  for (const [root, tiles] of groupMergedIntersectionTiles(interTiles, parent)) {
     const legs = countMergedGroupExternalLegs(tiles, root, parent, scratch);
-    recordIntersectionColumn(state, tiles, legs, maxGrade, config);
+    addGroundIntersection(state, tiles, legs, scratch, config);
   }
 }
 
@@ -1039,10 +938,7 @@ function buildNodesAndIntersections(
   scratch: TopologyScratch,
   config: BalanceConfig,
 ): void {
-  state.intersections.count = 0;
-  state.intersections.idToSlot.clear();
-  state.intersections.tileToSlot.clear();
-
+  resetIntersectionColumns(state);
   markDiagonalCrossings(scratch);
   pruneStaleIntersectionOverrides(state, scratch);
   const orderedJunctions = collectSortedJunctionKeys(scratch);

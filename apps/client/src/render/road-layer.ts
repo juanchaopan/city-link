@@ -1,44 +1,40 @@
-import type { IntersectionKind } from '@city-link/sim';
+import type { IntersectionConversionPreview } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Graphics } from 'pixi.js';
-import type { PathPreviewHandle } from '../game/build-controller';
-import type {
-  ReadonlyFacilityRenderItem,
-  ReadonlyIntersectionRenderItem,
-  ReadonlyRoadRenderItem,
-  ReadonlyRoadRenderSnapshot,
-} from '../game/city-sim-bridge';
-import type { RailCrossingSite } from '../game/rail-crossing-sites';
-import type { ReadonlyRailRenderItem } from '../game/transport-view';
-import type { ChunkCoord } from './chunk-atlas';
+import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
+import type { ChunkCoord, ChunkReach, ScreenTest } from './chunk-bounds';
+import { ChunkedGraphics } from './chunked-graphics';
 import {
-  CHUNK_TILES,
-  CHUNKS_PER_AXIS,
-  type MapCamera,
-  type MapRenderMode,
-  type ScreenPoint,
-  TOTAL_CHUNKS,
-} from './map-camera';
-import {
-  drawRailCrossing,
-  drawRailInChunk,
-  indexRailWorks,
-  type RailWorkStatus,
-} from './rail-draw';
-import {
-  type AbuttingRoadEndpointLink,
-  buildAbuttingRoadEndpointMap,
-  drawBuiltFacility,
-  drawBuiltIntersection,
-  drawBuiltRoadSegmentInChunk,
-} from './road-draw-built';
+  drawJunctionBadges,
+  drawJunctionFootprints,
+  listBadgedJunctions,
+  listJunctionFootprints,
+} from './junction-overlay';
+import { CHUNKS_PER_AXIS, type MapCamera, type MapRenderMode } from './map-camera';
+import type { RoadPlan } from './road-approach';
+import { drawUpperChunk, indexRoadChunks, type RoadChunkIndex } from './road-chunk-index';
+import { drawRoadWorkTile } from './road-draw-built';
 import { redrawRoadOverlay, type RoadLayerPreviewInput } from './road-overlay-draw';
-import { chunkIndexOfTile, ELEVATED_VISUAL_OFFSET_Y, tileCenterToWorld } from './road-projection';
+import { RoadPlanTracker } from './road-plan-tracker';
+import {
+  DEFAULT_MARKER_HIT_RADIUS_PX,
+  findNearestMarker,
+  listHandleMarkers,
+  listIntersectionMarkers,
+  type PreviewHandleScreenMarker,
+  type PreviewIntersectionScreenMarker,
+} from './road-preview-markers';
+import { ELEVATED_VISUAL_OFFSET_Y } from './road-projection';
+import { ROAD_SECTION } from './road-spec';
+import { drawRoadSurface, ROAD_SURFACE_LAYERS, surfaceToWorld } from './road-surface-draw';
 
+export { BAKED_ROAD_COLOR, buildBakedRoadColorLookup } from './baked-road-color';
 export type { RoadLayerPreviewInput } from './road-overlay-draw';
+export type {
+  PreviewHandleScreenMarker,
+  PreviewIntersectionScreenMarker,
+} from './road-preview-markers';
 export {
-  BAKED_ROAD_COLOR,
-  buildBakedRoadColorLookup,
   chunkIndexOfTile,
   ELEVATED_VISUAL_OFFSET_Y,
   isTerrainRiverTile,
@@ -48,23 +44,12 @@ export {
   worldToTileWithElevation,
 } from './road-projection';
 
-const DEFAULT_MARKER_HIT_RADIUS_PX = 22;
-
-/** 端点把手的屏幕坐标命中项（D3、D11、D14）。 */
-export interface PreviewHandleScreenMarker {
-  readonly handle: PathPreviewHandle;
-  readonly screenX: number;
-  readonly screenY: number;
-}
-
-/** 预览期新路口图标的屏幕坐标命中项（D3）。 */
-export interface PreviewIntersectionScreenMarker {
-  readonly tileIndex: number;
-  readonly kind: IntersectionKind;
-  readonly valid: boolean;
-  readonly screenX: number;
-  readonly screenY: number;
-}
+/** 环岛和它外面的人行道最多伸出两格，高架最高。 */
+export const ROAD_REACH: ChunkReach = {
+  tilesBefore: 2,
+  tilesAfter: 2,
+  rise: ELEVATED_VISUAL_OFFSET_Y,
+};
 
 /** 道路渲染层统计（用于性能回归与单测校验）。 */
 export interface RoadLayerStats {
@@ -75,212 +60,56 @@ export interface RoadLayerStats {
   readonly flashCount: number;
 }
 
-interface ChunkRoadBucket {
-  readonly tiles: Set<number>;
-  readonly roads: ReadonlyRoadRenderItem[];
-  readonly rails: ReadonlyRailRenderItem[];
-  readonly railCrossings: RailCrossingSite[];
-  readonly intersections: ReadonlyIntersectionRenderItem[];
-  readonly facilities: ReadonlyFacilityRenderItem[];
-}
-
-interface IndexedSnapshotBuckets {
-  readonly byChunk: Map<number, ChunkRoadBucket>;
-  readonly groundNormalSet: Set<number>;
-  readonly groundHighwaySet: Set<number>;
-  readonly abuttingLinksByRoadId: ReadonlyMap<number, readonly AbuttingRoadEndpointLink[]>;
-  readonly railWorks: ReadonlyMap<number, RailWorkStatus>;
-}
-
-function getOrCreateBucket(map: Map<number, ChunkRoadBucket>, chunkIdx: number): ChunkRoadBucket {
-  const existing = map.get(chunkIdx);
-  if (existing) return existing;
-  const created: ChunkRoadBucket = {
-    tiles: new Set<number>(),
-    roads: [],
-    rails: [],
-    railCrossings: [],
-    intersections: [],
-    facilities: [],
-  };
-  map.set(chunkIdx, created);
-  return created;
-}
-
-function indexRoadIntoChunks(
-  road: ReadonlyRoadRenderItem,
-  byChunk: Map<number, ChunkRoadBucket>,
-  groundNormalSet: Set<number>,
-  groundHighwaySet: Set<number>,
-): void {
-  const touchedChunks = new Set<number>();
-  for (const tile of road.tiles) {
-    if (!road.elevated) {
-      if (road.grade === 'highway') groundHighwaySet.add(tile);
-      else groundNormalSet.add(tile);
-    }
-    const cIdx = chunkIndexOfTile(tile);
-    touchedChunks.add(cIdx);
-    getOrCreateBucket(byChunk, cIdx).tiles.add(tile);
-  }
-  for (const cIdx of touchedChunks) {
-    getOrCreateBucket(byChunk, cIdx).roads.push(road);
-  }
-}
-
-function indexRailsIntoChunks(
-  { rails, railCrossings }: ReadonlyRoadRenderSnapshot['transport']['lists'],
-  byChunk: Map<number, ChunkRoadBucket>,
-): void {
-  for (const rail of rails) {
-    for (const cIdx of new Set(rail.tiles.map(chunkIndexOfTile))) {
-      getOrCreateBucket(byChunk, cIdx).rails.push(rail);
-    }
-  }
-  for (const site of railCrossings) {
-    const cIdx =
-      Math.floor(site.y / CHUNK_TILES) * CHUNKS_PER_AXIS + Math.floor(site.x / CHUNK_TILES);
-    getOrCreateBucket(byChunk, cIdx).railCrossings.push(site);
-  }
-}
-
-function isRoadLayerFacility(fac: ReadonlyFacilityRenderItem): boolean {
-  return (
-    fac.kind === 'transport_facility' && (fac.subtype === 'ramp' || fac.subtype === 'interchange')
-  );
-}
-
-function indexRoadFacilitiesIntoChunks(
-  facilities: readonly ReadonlyFacilityRenderItem[],
-  byChunk: Map<number, ChunkRoadBucket>,
-): void {
-  for (const fac of facilities) {
-    if (!isRoadLayerFacility(fac)) continue;
-    const cx = Math.floor((fac.anchorX + Math.floor(fac.width / 2)) / CHUNK_TILES);
-    const cy = Math.floor((fac.anchorY + Math.floor(fac.depth / 2)) / CHUNK_TILES);
-    if (cx >= 0 && cx < CHUNKS_PER_AXIS && cy >= 0 && cy < CHUNKS_PER_AXIS) {
-      getOrCreateBucket(byChunk, cy * CHUNKS_PER_AXIS + cx).facilities.push(fac);
-    }
-  }
-}
-
-function indexSnapshotByChunk(snapshot: ReadonlyRoadRenderSnapshot | null): IndexedSnapshotBuckets {
-  const byChunk = new Map<number, ChunkRoadBucket>();
-  const groundNormalSet = new Set<number>();
-  const groundHighwaySet = new Set<number>();
-  if (!snapshot) {
-    return {
-      byChunk,
-      groundNormalSet,
-      groundHighwaySet,
-      abuttingLinksByRoadId: new Map(),
-      railWorks: new Map(),
-    };
-  }
-
-  for (const road of snapshot.roads) {
-    indexRoadIntoChunks(road, byChunk, groundNormalSet, groundHighwaySet);
-  }
-  indexRailsIntoChunks(snapshot.transport.lists, byChunk);
-  const abuttingLinksByRoadId = buildAbuttingRoadEndpointMap(snapshot.roads);
-  for (const inter of snapshot.intersections) {
-    const cIdx = chunkIndexOfTile(inter.tileIndex);
-    getOrCreateBucket(byChunk, cIdx).intersections.push(inter);
-  }
-  indexRoadFacilitiesIntoChunks(snapshot.facilities, byChunk);
-  const railWorks = indexRailWorks(snapshot);
-  return { byChunk, groundNormalSet, groundHighwaySet, abuttingLinksByRoadId, railWorks };
-}
-
-function drawChunkRoads(
-  g: Graphics,
-  terrain: TerrainData,
-  bucket: ChunkRoadBucket,
-  indexed: IndexedSnapshotBuckets,
-  elevated: boolean,
-): void {
-  const { groundNormalSet, groundHighwaySet, abuttingLinksByRoadId } = indexed;
-  const layerOf = ({ grade }: ReadonlyRoadRenderItem): number => (grade === 'highway' ? 1 : 0);
-  const roads = bucket.roads
-    .filter((road) => road.elevated === elevated)
-    .sort((a, b) => layerOf(a) - layerOf(b));
-  for (const road of roads) {
-    drawBuiltRoadSegmentInChunk({
-      g,
-      terrain,
-      road,
-      chunkTiles: bucket.tiles,
-      groundNormalSet,
-      groundHighwaySet,
-      abuttingLinks: abuttingLinksByRoadId.get(road.id),
-    });
-  }
-}
-
-/** 从下往上画：地面普通路、地面高速、铁轨、道口和跨线桥、路口、高架高速、匝道和立交。 */
-function drawChunkBucket(
-  g: Graphics,
-  terrain: TerrainData,
-  chunkIdx: number,
-  bucket: ChunkRoadBucket,
-  indexed: IndexedSnapshotBuckets,
-): void {
-  g.clear();
-  drawChunkRoads(g, terrain, bucket, indexed, false);
-  for (const rail of bucket.rails) {
-    drawRailInChunk(g, terrain, rail, chunkIdx, indexed.railWorks.get(rail.id));
-  }
-  for (const site of bucket.railCrossings) drawRailCrossing(g, terrain, site);
-  for (const inter of bucket.intersections) drawBuiltIntersection(g, terrain, inter);
-  drawChunkRoads(g, terrain, bucket, indexed, true);
-  for (const fac of bucket.facilities) drawBuiltFacility(g, terrain, fac);
-}
-
-/** 找出离触点最近、又在命中半径以内的标记。 */
-function findNearestMarker<T extends { readonly screenX: number; readonly screenY: number }>(
-  markers: readonly T[],
-  screenX: number,
-  screenY: number,
-  hitRadiusPx: number,
-): T | null {
-  let best: T | null = null;
-  let bestDist = hitRadiusPx;
-  for (const marker of markers) {
-    const dist = Math.hypot(screenX - marker.screenX, screenY - marker.screenY);
-    if (dist <= bestDist) {
-      bestDist = dist;
-      best = marker;
-    }
-  }
-  return best;
-}
-
 /**
  * 256×256 道路、铁轨、道口、坡/桥/跨线桥、路口、匝道/立交、工地与建造虚影渲染层。
  *
- * 严格按 16×16 分块延迟创建 `Graphics`（零逐格 Sprite），只读 `game` 状态快照，绝不修改 `game` 状态。
+ * 路面按人行道、路缘、车道、标线一层层叠，每层再按 16×16 分块延迟创建 `Graphics`，
+ * 这样隔壁分块的人行道也不会盖住这边的车道。只读 `game` 状态快照，绝不修改 `game` 状态。
  */
 export class RoadLayer {
   readonly view = new Container();
+  /** 修路时的路口图标；要点得到，由地图画在楼的上面。 */
+  readonly junctionBadges = new Graphics();
   private readonly terrain: TerrainData;
-  private readonly builtChunkLayer = new Container();
+  private readonly builtLayer = new Container();
+  private readonly surfaceLayers = ROAD_SURFACE_LAYERS.map((name) => ({
+    name,
+    graphics: new ChunkedGraphics(`city-road-${name}`),
+  }));
+  private readonly upperLayer = new ChunkedGraphics('city-road-upper');
+  private readonly footprintGraphics = new Graphics();
   private readonly overlayGraphics = new Graphics();
-  private readonly chunkGraphics = new Map<number, Graphics>();
   private readonly dirtyChunks = new Set<number>();
-  private readonly visibilityMask = new Uint8Array(TOTAL_CHUNKS);
+  private readonly tracker: RoadPlanTracker;
   private snapshot: ReadonlyRoadRenderSnapshot | null = null;
   private preview: RoadLayerPreviewInput | null = null;
-  private indexed: IndexedSnapshotBuckets = indexSnapshotByChunk(null);
+  private selectedJunction: IntersectionConversionPreview | null = null;
+  private index: RoadChunkIndex = indexRoadChunks(null);
+  /** 屏幕外面挨着的分块，趁空先画好。 */
+  private upcoming: readonly number[] = [];
   private visibleChunkGraphicsCount = 0;
   private overlayDirty = false;
   private destroyed = false;
 
   constructor(terrain: TerrainData) {
     this.terrain = terrain;
+    this.tracker = new RoadPlanTracker(terrain);
     this.view.label = 'city-road-layer';
-    this.builtChunkLayer.label = 'city-road-built-chunks';
+    this.builtLayer.label = 'city-road-built-chunks';
+    this.footprintGraphics.label = 'city-junction-footprint';
     this.overlayGraphics.label = 'city-road-overlay';
-    this.view.addChild(this.builtChunkLayer, this.overlayGraphics);
+    this.junctionBadges.label = 'city-junction-badges';
+    this.builtLayer.addChild(...this.listLayers().map(({ view }) => view));
+    this.view.addChild(this.footprintGraphics, this.builtLayer, this.overlayGraphics);
+  }
+
+  private listLayers(): ChunkedGraphics[] {
+    return [...this.surfaceLayers.map(({ graphics }) => graphics), this.upperLayer];
+  }
+
+  /** 普通路和路口的几何：每条进路的停车线、车道和环岛的位置。 */
+  getRoadPlan(): RoadPlan {
+    return this.tracker.plan;
   }
 
   /** 仅刷新动态叠层（工地进度、完工闪光等），不重建分块索引也不标脏分块。 */
@@ -291,7 +120,11 @@ export class RoadLayer {
     this.redrawOverlayIfNeeded();
   }
 
-  /** 更新只读模拟快照，标脏涉及分块与动态叠层；显式空数组 `[]` 仅刷新动态叠层。 */
+  /**
+   * 更新只读模拟快照，标脏涉及分块与动态叠层；显式空数组 `[]` 仅刷新动态叠层。
+   *
+   * 普通路画出来的样子变了的分块不用传进来，由这里对比找出。
+   */
   setSnapshot(
     snapshot: ReadonlyRoadRenderSnapshot | null,
     dirtyChunks?: readonly { cx: number; cy: number }[],
@@ -301,29 +134,47 @@ export class RoadLayer {
       this.refreshOverlay(snapshot);
       return;
     }
-    const prevChunkKeys = new Set(this.indexed.byChunk.keys());
+    if (!dirtyChunks) this.markAllDirty();
     this.snapshot = snapshot;
-    this.indexed = indexSnapshotByChunk(snapshot);
-
-    if (dirtyChunks && dirtyChunks.length > 0) {
-      for (const c of dirtyChunks) {
-        this.markChunkDirty(c.cx, c.cy);
-      }
-    } else {
-      for (const key of prevChunkKeys) this.dirtyChunks.add(key);
-      for (const key of this.indexed.byChunk.keys()) this.dirtyChunks.add(key);
+    this.index = indexRoadChunks(snapshot);
+    for (const idx of this.tracker.sync(snapshot, this.index.endpointLinks)) {
+      this.dirtyChunks.add(idx);
     }
+    if (dirtyChunks) for (const { cx, cy } of dirtyChunks) this.markChunkDirty(cx, cy);
+    else this.markAllDirty();
 
     this.overlayDirty = true;
     this.redrawOverlayIfNeeded();
   }
 
-  /** 更新建造/拆除交互预览（虚影、把手、新路口图标、匝道/立交、清森林与征收高亮）。 */
+  private markAllDirty(): void {
+    for (const idx of this.tracker.listChunks()) this.dirtyChunks.add(idx);
+    for (const idx of this.index.byChunk.keys()) this.dirtyChunks.add(idx);
+  }
+
+  /** 更新建造/拆除交互预览（虚影、把手、路口图标和占地、匝道/立交、清森林与征收高亮）。 */
   setPreview(preview: RoadLayerPreviewInput | null): void {
     if (this.destroyed) return;
     this.preview = preview;
+    this.redrawJunctionHints();
     this.overlayDirty = true;
     this.redrawOverlayIfNeeded();
+  }
+
+  /** 选中一个路口（E8），亮出换成环岛要占的地；传 null 取消。 */
+  setSelectedJunction(conversion: IntersectionConversionPreview | null): void {
+    if (this.destroyed || this.selectedJunction === conversion) return;
+    this.selectedJunction = conversion;
+    this.redrawJunctionHints();
+  }
+
+  private redrawJunctionHints(): void {
+    this.footprintGraphics.clear();
+    this.junctionBadges.clear();
+    const plan = this.preview?.roadPreview ?? null;
+    const footprints = listJunctionFootprints(plan, this.selectedJunction);
+    drawJunctionFootprints(this.footprintGraphics, this.terrain, footprints);
+    drawJunctionBadges(this.junctionBadges, this.terrain, listBadgedJunctions(this.preview));
   }
 
   /** 标脏指定 16×16 分块，等待可见时按需重绘。 */
@@ -333,33 +184,47 @@ export class RoadLayer {
     this.dirtyChunks.add(cy * CHUNKS_PER_AXIS + cx);
   }
 
-  /** 根据可见分块与渲染模式更新分块可见性并按需重绘脏块。 */
-  update(visibleChunks: readonly ChunkCoord[], renderMode: MapRenderMode): void {
+  /** 画好并显示落在屏幕上的分块；附近的其余分块留给 `prepareNext`。 */
+  update(
+    nearbyChunks: readonly ChunkCoord[],
+    renderMode: MapRenderMode,
+    isOnScreen: ScreenTest = () => true,
+  ): void {
     if (this.destroyed) return;
     this.redrawOverlayIfNeeded();
 
-    if (renderMode === 'baked') {
-      this.builtChunkLayer.visible = false;
+    this.builtLayer.visible = renderMode !== 'baked';
+    if (!this.builtLayer.visible) {
       this.visibleChunkGraphicsCount = 0;
+      this.upcoming = [];
       return;
     }
 
-    this.builtChunkLayer.visible = true;
-    this.visibilityMask.fill(0);
-    for (const chunk of visibleChunks) {
-      this.visibilityMask[chunk.index] = 1;
-      if (this.dirtyChunks.has(chunk.index)) {
-        this.rebuildChunkGraphics(chunk.index);
-      }
+    const shown = new Set<number>();
+    const upcoming: number[] = [];
+    for (const { index } of nearbyChunks) {
+      if (this.hasInterchange(index) || isOnScreen(index, ROAD_REACH)) shown.add(index);
+      else upcoming.push(index);
     }
+    for (const chunkIdx of shown) this.refreshChunk(chunkIdx);
+    this.upcoming = upcoming;
+    const isShown = (idx: number): boolean => shown.has(idx);
+    for (const layer of this.listLayers()) layer.showOnly(isShown);
+    this.visibleChunkGraphicsCount = [...this.collectActiveChunks()].filter(isShown).length;
+  }
 
-    let visibleCount = 0;
-    for (const [idx, g] of this.chunkGraphics) {
-      const isVis = this.visibilityMask[idx] === 1;
-      g.visible = isVis;
-      if (isVis) visibleCount += 1;
-    }
-    this.visibleChunkGraphicsCount = visibleCount;
+  /** 画好屏幕外的一个分块，返回有没有画；每帧画一块，拖动地图时就不用一次画很多。 */
+  prepareNext(): boolean {
+    return !this.destroyed && this.upcoming.some((chunkIdx) => this.refreshChunk(chunkIdx));
+  }
+
+  /** 匝道和立交按中心归分块，四面都可能伸出比 `ROAD_REACH` 更远。 */
+  private hasInterchange(chunkIdx: number): boolean {
+    return (this.index.byChunk.get(chunkIdx)?.facilities.length ?? 0) > 0;
+  }
+
+  private collectActiveChunks(): Set<number> {
+    return new Set(this.listLayers().flatMap(({ chunks }) => [...chunks]));
   }
 
   private redrawOverlayIfNeeded(): void {
@@ -368,37 +233,29 @@ export class RoadLayer {
     redrawRoadOverlay(this.overlayGraphics, this.terrain, this.snapshot, this.preview);
   }
 
-  private rebuildChunkGraphics(chunkIdx: number): void {
-    this.dirtyChunks.delete(chunkIdx);
-    const bucket = this.indexed.byChunk.get(chunkIdx);
-    const existing = this.chunkGraphics.get(chunkIdx);
-
-    if (!bucket) {
-      if (existing) {
-        existing.removeFromParent();
-        existing.destroy();
-        this.chunkGraphics.delete(chunkIdx);
-      }
-      return;
+  /** 脏的分块重画，返回有没有画。 */
+  private refreshChunk(chunkIdx: number): boolean {
+    if (!this.dirtyChunks.delete(chunkIdx)) return false;
+    const { nodes, works } = this.tracker.chunkAt(chunkIdx);
+    for (const { name, graphics } of this.surfaceLayers) {
+      graphics.redraw(chunkIdx, (g) => {
+        drawRoadSurface(g, name, nodes, this.tracker.plan);
+        if (name !== 'marks') return;
+        for (const { node, status } of works) {
+          const scale = ROAD_SECTION[node.kind].walkHalf * 2;
+          drawRoadWorkTile(g, surfaceToWorld(node), status, scale);
+        }
+      });
     }
-
-    const g = existing ?? new Graphics();
-    if (!existing) {
-      this.chunkGraphics.set(chunkIdx, g);
-      this.builtChunkLayer.addChild(g);
-    }
-    drawChunkBucket(g, this.terrain, chunkIdx, bucket, this.indexed);
+    this.upperLayer.redraw(chunkIdx, (g) => {
+      drawUpperChunk(g, this.terrain, chunkIdx, this.index);
+    });
+    return true;
   }
 
   /** 计算当前预览虚影端点把手的屏幕坐标列表（供 UI 叠加与命中测试）。 */
   getPreviewHandleScreenMarkers(camera: MapCamera): PreviewHandleScreenMarker[] {
-    if (!this.preview) return [];
-    const lift = this.preview.roadPreview?.elevated ? ELEVATED_VISUAL_OFFSET_Y : 0;
-    return this.preview.handles.map((handle) => {
-      const world = tileCenterToWorld(this.terrain, handle.x, handle.y, lift);
-      const screen = camera.worldToScreen(world.x, world.y);
-      return { handle, screenX: screen.x, screenY: screen.y };
-    });
+    return listHandleMarkers(this.preview, this.terrain, camera);
   }
 
   /** 命中测试：判断屏幕坐标是否点中某个端点把手。 */
@@ -414,19 +271,7 @@ export class RoadLayer {
 
   /** 计算当前预览期新路口推荐图标的屏幕坐标列表（D3 免费红绿灯↔环岛切换）。 */
   getPreviewIntersectionScreenMarkers(camera: MapCamera): PreviewIntersectionScreenMarker[] {
-    const intersections = this.preview?.roadPreview?.intersections;
-    if (!intersections || intersections.length === 0) return [];
-    return intersections.map((inter) => {
-      const world = tileCenterToWorld(this.terrain, inter.x, inter.y, 0);
-      const screen: ScreenPoint = camera.worldToScreen(world.x, world.y - 10);
-      return {
-        tileIndex: inter.tileIndex,
-        kind: inter.kind,
-        valid: inter.valid,
-        screenX: screen.x,
-        screenY: screen.y,
-      };
-    });
+    return listIntersectionMarkers(this.preview, this.terrain, camera);
   }
 
   /** 命中测试：判断屏幕坐标是否点中某个预览期新路口图标（D3）。 */
@@ -442,7 +287,7 @@ export class RoadLayer {
 
   getStats(): RoadLayerStats {
     return {
-      activeChunkGraphicsCount: this.chunkGraphics.size,
+      activeChunkGraphicsCount: this.collectActiveChunks().size,
       visibleChunkGraphicsCount: this.visibleChunkGraphicsCount,
       dirtyChunkCount: this.dirtyChunks.size,
       hasPreview: Boolean(
@@ -458,12 +303,9 @@ export class RoadLayer {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    for (const g of this.chunkGraphics.values()) {
-      g.destroy();
-    }
-    this.chunkGraphics.clear();
+    for (const layer of this.listLayers()) layer.destroy();
     this.dirtyChunks.clear();
-    this.overlayGraphics.destroy();
+    this.junctionBadges.destroy();
     this.view.destroy({ children: true });
   }
 }

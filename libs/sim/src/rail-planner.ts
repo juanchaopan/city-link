@@ -30,6 +30,7 @@ import {
   getRoadTileTerrainMultBps,
 } from './road-geometry';
 import type { BridgeSpanInfo, ClassifiedRoadTile, RoadPathErrorCode } from './road-geometry';
+import { hasRoundaboutOnTiles } from './roundabout-footprint';
 import { ensureRoadGraphFresh } from './sim-helpers';
 import { isTileReservedByPendingUpgrade, listRailSegments } from './sim-state';
 import type { CitySimState } from './sim-state';
@@ -48,6 +49,7 @@ export type RailPlanErrorCode =
   | 'RAIL_TOO_SHORT'
   | 'NO_CHANGES'
   | 'RAIL_BUSY'
+  | 'BLOCKED_BY_ROUNDABOUT'
   | 'RAIL_ON_FACILITY'
   | 'RAIL_CROSSING_INVALID'
   | 'JUNCTION_NOT_FLAT';
@@ -281,6 +283,7 @@ function collectRailPlanErrors(
     ['RAIL_TOO_SHORT', pathTiles.length === 1],
     ['NO_CHANGES', pathTiles.length > 1 && runTiles.length === 0],
     ['RAIL_BUSY', [...added.edges].some((edge) => existing.demolishing.edges.has(edge))],
+    ['BLOCKED_BY_ROUNDABOUT', hasRoundaboutOnTiles(state, addedMasks.keys())],
     ['RAIL_ON_FACILITY', touchesFacility(state, terrain, addedMasks, existing.usable)],
     ['RAIL_CROSSING_INVALID', !crossings.valid],
     ['JUNCTION_NOT_FLAT', hasUnevenJunction(terrain, junctionTiles, combined)],

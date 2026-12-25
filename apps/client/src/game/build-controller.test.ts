@@ -361,7 +361,10 @@ describe('build-controller 建造、清森林、拆除、撤销与检查状态�
     expect(previewInter?.kind).toBe('signal');
 
     // D3 确认前免费切换为环岛。
-    expect(ctrl.togglePreviewIntersectionKind(crossTile)).toBe('roundabout');
+    expect(ctrl.togglePreviewIntersectionKind(crossTile)).toEqual({
+      kind: 'changed',
+      nextKind: 'roundabout',
+    });
     expect(ctrl.confirmPreview(1_000).ok).toBe(true);
 
     // 施工期间点击交叉格：优先级 工地 > 路口。
@@ -373,8 +376,7 @@ describe('build-controller 建造、清森林、拆除、撤销与检查状态�
     const afterDone = ctrl.inspectTile(crossTile, 7_000);
     expect(afterDone).toMatchObject({
       kind: 'intersection',
-      toggleCost: 10_000,
-      intersection: { kind: 'roundabout' },
+      conversion: { currentKind: 'roundabout', nextKind: 'signal', cost: 10_000 },
     });
 
     const moneyBefore = session.getState().money;
