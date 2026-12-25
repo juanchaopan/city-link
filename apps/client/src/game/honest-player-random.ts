@@ -1,7 +1,13 @@
 /** 正常玩家随便修、随便反悔的随机序列，每一步都马上同步；同一个种子每次都一样。 */
 
-import type { SyncBuilding } from '@city-link/protocol';
-import { listTransitLines, tileIndexOf, upsertBuilding } from '@city-link/sim';
+import {
+  allocateObjectId,
+  getIntersectionAtTile,
+  listTransitLines,
+  setForestCleared,
+  tileIndexOf,
+  upsertBuilding,
+} from '@city-link/sim';
 import {
   AREA,
   cancel,
@@ -25,17 +31,32 @@ import {
 import {
   createForestTerrain,
   createHonestCity,
+  draw,
   type HonestCity,
   makeHouse,
   mustDraw,
   pass,
   type Point,
   rectTiles,
+  reopen,
 } from './honest-player-test-kit';
 
 const STEPS = 24;
-/** 测试直接放进城里的住宅从这个编号起，不和游戏分配的编号重复。 */
-const FIRST_HOUSE_ID = 90_000;
+/** 刚好过了撤销时间。 */
+const AFTER_UNDO_SEC = 11;
+/** 路朝哪边伸出去。 */
+const STRAIGHT: readonly Point[] = [
+  [1, 0],
+  [0, 1],
+  [-1, 0],
+  [0, -1],
+];
+const DIAGONAL: readonly Point[] = [
+  [1, 1],
+  [-1, -1],
+  [1, -1],
+  [-1, 1],
+];
 
 /** 地铁线都从同一片地方过，站容易共用。 */
 const drawMetro: Operation = (run) => {
@@ -82,10 +103,9 @@ function layCrossings(city: HonestCity): void {
   pass(city, LONG_WAIT_SEC);
 }
 
-/** 修一条交叉的路；新路口有时先点成环岛再确认。 */
-const drawCrossingRoad: Operation = ({ city, random }) => {
+/** 画一条两车道；新路口有时先换一种再确认。 */
+function drawWithPicks({ city, random }: Run, start: Point, end: Point): string {
   const { controller, now } = city;
-  const [start, end] = getCrossingPath(random.below(2) === 0, random.below(3));
   controller.selectTool('two_lane');
   controller.beginStroke(...start);
   controller.updateStroke(...end);
@@ -97,13 +117,42 @@ const drawCrossingRoad: Operation = ({ city, random }) => {
   );
   const { ok } = controller.confirmPreview(now);
   if (!ok) controller.discardPreview();
-  return `路 ${start.join()} 到 ${end.join()} 选了 ${String(picked.length)} 个路口 ${String(ok)}`;
-};
+  return `路 ${start.join()} 到 ${end.join()} 换了 ${String(picked.length)} 个路口 ${String(ok)}`;
+}
+
+/** 修一条交叉的路。 */
+const drawCrossingRoad: Operation = (run) =>
+  drawWithPicks(run, ...getCrossingPath(run.random.below(2) === 0, run.random.below(3)));
 
 function pickJunction({ city, random }: Run): Point | undefined {
   const junctions = [...city.session.getState().intersections.tileToSlot.keys()];
   return junctions.length === 0 ? undefined : toPoint(random.pick(junctions));
 }
+
+/** 从外面画向一个路口再过去几格：对面已经有路时，就在旧路上多画了几格。 */
+const drawThroughJunction: Operation = (run) => {
+  const junction = pickJunction(run);
+  if (!junction) return '没有路口可穿过';
+  const [x, y] = junction;
+  const [dx, dy] = run.random.pick([...STRAIGHT, ...DIAGONAL]);
+  const beyond = run.random.below(5);
+  const start: Point = [x - 6 * dx, y - 6 * dy];
+  return `穿过 ${drawWithPicks(run, start, [x + beyond * dx, y + beyond * dy])}`;
+};
+
+/** 只拆一个路口的一条腿，以后还能从这边再接上。 */
+const demolishJunctionLeg: Operation = (run) => {
+  const junction = pickJunction(run);
+  if (!junction) return '没有路口可拆';
+  const [x, y] = junction;
+  const [dx, dy] = run.random.pick(STRAIGHT);
+  const { controller, now } = run.city;
+  controller.selectTool('demolish');
+  controller.selectDemolishRect({ x0: x + dx, y0: y + dy, x1: x + 7 * dx, y1: y + 7 * dy });
+  const { ok } = controller.confirmDemolish(now);
+  if (!ok) controller.discardPreview();
+  return `拆路口 ${junction.join()} 朝 ${String(dx)},${String(dy)} 的腿 ${String(ok)}`;
+};
 
 const convertJunction: Operation = (run) => {
   const junction = pickJunction(run);
@@ -118,23 +167,49 @@ const drawFromJunctionCorner: Operation = (run) => {
   const junction = pickJunction(run);
   if (!junction) return '没有路口';
   const [x, y] = junction;
-  const [dx, dy] = [run.random.pick([-1, 1]), run.random.pick([-1, 1])];
+  const [dx, dy] = run.random.pick(DIAGONAL);
   const corner: Point = [x + 2 * dx, y + 2 * dy];
   return `角上 ${drawTrack(run, 'two_lane', [corner, [corner[0] + 2 * dx, corner[1]]])}`;
 };
 
-/** 路口一角的空地上长出一栋住宅，换环岛时要等它搬空。 */
+/**
+ * 在红绿灯一角划一块住宅区，过了撤销时间长出一栋住宅，换环岛和修路时要等它搬空。
+ *
+ * 断网时只能过几秒，附近还在施工时占地可能留给环岛，这两种情况都长不出楼。
+ */
 const growHouse: Operation = (run) => {
   const junction = pickJunction(run);
   if (!junction) return '没有路口';
-  const state = run.city.session.getState();
+  const { city, isOnline } = run;
+  const state = city.session.getState();
+  const isBusy = [...state.constructions.values()].some(({ finishAt }) => city.now < finishAt);
+  const isSignal = getIntersectionAtTile(state, tileIndexOf(...junction))?.kind === 'signal';
+  if (!isOnline || isBusy || !isSignal) return '长不出楼';
   const [x, y] = junction;
-  const tiles = rectTiles([x + 1, y + 1], [x + 2, y + 2]);
-  const grids = [state.groundRoadGrid, state.facilityGrid, state.railGrid, state.buildingGrid];
-  if (tiles.some((tile) => grids.some((grid) => (grid[tile] ?? 0) !== 0))) return '没有空地';
-  const house: SyncBuilding = makeHouse(FIRST_HOUSE_ID + state.buildings.size, [x + 1, y + 1]);
+  const [anchor, end]: [Point, Point] = [
+    [x + 1, y + 1],
+    [x + 2, y + 2],
+  ];
+  if (!draw(city, 'zone_residential', [anchor, end]).ok) return '不能划区';
+  pass(city, AFTER_UNDO_SEC);
+  const house = makeHouse(allocateObjectId(state), anchor);
+  for (const tile of rectTiles(anchor, end)) setForestCleared(state, tile);
   upsertBuilding(state, house);
-  return `住宅 ${String(x + 1)},${String(y + 1)}`;
+  city.sync.enqueueLocalChanges({ changes: { buildingsUpsert: [house] } });
+  return `住宅 ${anchor.join()}`;
+};
+
+/** 换一个路口，几秒内撤销；换成环岛和换回红绿灯都有。 */
+const convertAndUndo: Operation = (run) => {
+  const converted = convertJunction(run);
+  pass(run.city, run.random.below(4));
+  return `${converted} ${undo(run)}`;
+};
+
+/** 重新打开游戏，再取消一个工程。 */
+const reopenAndCancel: Operation = (run) => {
+  reopen(run.city);
+  return `重开 ${cancel(run)}`;
 };
 
 /** 服务端从收到时算起工期，所以断网时只过几秒，不让断网时动工的工程先完工。 */
@@ -149,11 +224,17 @@ const toggleNetwork: Operation = (run) => {
   return run.isOnline ? '联网' : '断网';
 };
 
-const REGRET: readonly Operation[] = [undo, cancel, cancel, cancel, wait, wait, toggleNetwork];
+/** 会退钱的事。 */
+const REFUNDS: ReadonlySet<Operation> = new Set([undo, cancel, reopenAndCancel, convertAndUndo]);
+const REGRET: readonly Operation[] = [
+  ...[undo, cancel, cancel, cancel, reopenAndCancel],
+  ...[wait, wait, toggleNetwork],
+];
 const TRACKS: readonly Operation[] = [drawRoad, drawRoad, drawRail, upgradeRoad, demolish];
 const JUNCTIONS: readonly Operation[] = [
   ...[drawCrossingRoad, drawCrossingRoad, drawCrossingRoad],
-  ...[convertJunction, convertJunction, convertJunction, convertJunction],
+  ...[drawThroughJunction, drawThroughJunction, demolishJunctionLeg, demolishJunctionLeg],
+  ...[convertJunction, convertJunction, convertJunction, convertJunction, convertAndUndo],
   ...[drawFromJunctionCorner, drawFromJunctionCorner, growHouse, growHouse],
 ];
 
@@ -181,8 +262,7 @@ async function runStep(run: Run, operations: readonly Operation[]): Promise<stri
   const pendingBefore = sync.getStatus().pendingBatchCount;
   const done = operation(run);
   const isReconnected = operation === toggleNetwork && run.isOnline;
-  const isRefund = operation === undo || operation === cancel;
-  const mustReport = isRefund && sync.getStatus().pendingBatchCount > pendingBefore;
+  const mustReport = REFUNDS.has(operation) && sync.getStatus().pendingBatchCount > pendingBefore;
   if (isReconnected || (mustReport && !run.isOnline)) await catchUp(run);
   else if (run.isOnline) await sync.syncNow();
   return done;

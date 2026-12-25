@@ -24,6 +24,8 @@ import {
   mustDraw,
   pass,
   type Point,
+  rectTiles,
+  reopen,
 } from './honest-player-test-kit';
 
 /** 两种换法的价格，单位是分。 */
@@ -40,6 +42,10 @@ const FOOTPRINT = listRoundaboutTiles(CENTER_TILE);
 /** 占地里不在十字路上的格子。 */
 const OFF_ROAD_TILE_COUNT = 16;
 const HOUSE = makeHouse(9_000, [41, 41]);
+const EAST_WEST: readonly [Point, Point] = [
+  [30, 40],
+  [50, 40],
+];
 const NORTH_SOUTH: readonly [Point, Point] = [
   [40, 30],
   [40, 50],
@@ -49,14 +55,16 @@ const CORNER_ROAD: readonly [Point, Point] = [
   [42, 38],
   [50, 38],
 ];
+/** 离路口很远的一小片森林。 */
+const FAR_WOOD: readonly [Point, Point] = [
+  [60, 60],
+  [61, 61],
+];
 
 /** 修好一个十字路口并同步，返回修路花的钱；`forest` 里的格子是森林。 */
 async function createCrossCity(forest: readonly number[] = []) {
   const city = createHonestCity(createForestTerrain(forest));
-  mustDraw(city, 'two_lane', [
-    [30, 40],
-    [50, 40],
-  ]);
+  mustDraw(city, 'two_lane', EAST_WEST);
   mustDraw(city, 'two_lane', NORTH_SOUTH);
   pass(city, 60);
   await city.sync.syncNow();
@@ -121,6 +129,22 @@ describe('占地上没有楼', () => {
     await city.sync.syncNow();
     expect(kindOf(city)).toBe('signal');
     expect(compareBothEnds(city)).toEqual(agreed(roadCost));
+  });
+
+  it.each([true, false])('换回红绿灯以后撤销，又是环岛，换回时已经同步：%s', async (isSynced) => {
+    const { city, roadCost } = await createCrossCity(FOOTPRINT);
+    convert(city);
+    await city.sync.syncNow();
+    pass(city, 20);
+    convert(city);
+    if (isSynced) await city.sync.syncNow();
+    pass(city, 5);
+    expect(kindOf(city)).toBe('signal');
+    expect(city.controller.undoLast(city.now)).toMatchObject({ refunded: SIGNAL_PRICE });
+    await city.sync.syncNow();
+    expect(kindOf(city)).toBe('roundabout');
+    expect(countCleared(city)).toBe(FOOTPRINT.length);
+    expect(compareBothEnds(city)).toEqual(agreed(roadCost + ROUNDABOUT_PRICE));
   });
 
   it('断网时换来换去又修了路，联网后一次补发', async () => {
@@ -278,6 +302,7 @@ describe('占地里有森林', () => {
       expect(spent).toBeGreaterThan(ROUNDABOUT_PRICE + SIGNAL_PRICE);
       expect(compareBothEnds(bare.city)).toEqual(agreed(bare.roadCost + spent));
       expect(compareBothEnds(wooded.city)).toEqual(agreed(wooded.roadCost + spent));
+      expect(wooded.city.server.verified.buildings.map(({ id }) => id)).toEqual([HOUSE.id]);
       expect(countCleared(wooded.city)).toBe(FOOTPRINT.length);
     },
   );
@@ -297,21 +322,32 @@ describe('占地里有森林', () => {
     await city.sync.syncNow();
     expect(compareBothEnds(city)).toEqual(agreed(roadCost + 9 * ROAD_TILE_PRICE + CLEARING_PRICE));
   });
+
+  it('在清过的角上修路，同一批里又清了别处的林，撤销清林全额退钱', async () => {
+    const { city, roadCost } = await createCrossCity([...FOOTPRINT, ...rectTiles(...FAR_WOOD)]);
+    convert(city);
+    pass(city, 20);
+    convert(city);
+    pass(city, 20);
+    await city.sync.syncNow();
+    mustDraw(city, 'two_lane', CORNER_ROAD);
+    mustDraw(city, 'clear_forest', FAR_WOOD);
+    await city.sync.syncNow();
+    const spent = roadCost + ROUNDABOUT_PRICE + SIGNAL_PRICE + 9 * ROAD_TILE_PRICE;
+    expect(compareBothEnds(city)).toEqual(agreed(spent + 4 * CLEARING_PRICE));
+    pass(city, 5);
+    expect(city.controller.undoLast(city.now)).toMatchObject({ refunded: 4 * CLEARING_PRICE });
+    await city.sync.syncNow();
+    expect(compareBothEnds(city)).toEqual(agreed(spent));
+  });
 });
 
-/** 只有东西向的路，南北向的画好了还没确认，路口点成了环岛。 */
-async function draftRoundaboutRoad() {
-  const city = createHonestCity(createForestTerrain(FOOTPRINT));
-  mustDraw(city, 'two_lane', [
-    [30, 40],
-    [50, 40],
-  ]);
-  pass(city, 60);
-  await city.sync.syncNow();
+/** 画一条路但先不确认，新路口点成了环岛；返回点以前和以后的预览。 */
+function draftWithRoundabout(city: HonestCity, [start, end]: readonly [Point, Point]) {
   const { controller } = city;
   controller.selectTool('two_lane');
-  controller.beginStroke(...NORTH_SOUTH[0]);
-  controller.updateStroke(...NORTH_SOUTH[1]);
+  controller.beginStroke(...start);
+  controller.updateStroke(...end);
   controller.endStroke();
   const readPlan = () => {
     const plan = controller.getSnapshot(city.now).roadPreview;
@@ -320,7 +356,16 @@ async function draftRoundaboutRoad() {
   };
   const signal = readPlan();
   expect(controller.togglePreviewIntersectionKind(CENTER_TILE).kind).toBe('changed');
-  return { city, spentBefore: clientSpent(city), signal, roundabout: readPlan() };
+  return { signal, roundabout: readPlan() };
+}
+
+/** 只有东西向的路，南北向的画好了还没确认，路口点成了环岛。 */
+async function draftRoundaboutRoad() {
+  const city = createHonestCity(createForestTerrain(FOOTPRINT));
+  mustDraw(city, 'two_lane', EAST_WEST);
+  pass(city, 60);
+  await city.sync.syncNow();
+  return { city, spentBefore: clientSpent(city), ...draftWithRoundabout(city, NORTH_SOUTH) };
 }
 
 /** 从工地气泡里取消修路，到账的钱和气泡上写的一样。 */
@@ -341,6 +386,15 @@ describe('修路时选环岛', () => {
     );
     city.controller.togglePreviewIntersectionKind(CENTER_TILE);
     expect(city.controller.getSnapshot(city.now).roadPreview?.totalCost).toBe(signal.totalCost);
+  });
+
+  it('到预览写的工期才变成环岛', async () => {
+    const { city, roundabout } = await draftRoundaboutRoad();
+    city.controller.confirmPreview(city.now);
+    pass(city, roundabout.buildDurationSec - 1);
+    expect(kindOf(city)).toBe('signal');
+    pass(city, 1);
+    expect(kindOf(city)).toBe('roundabout');
   });
 
   it.each([
@@ -369,21 +423,46 @@ describe('修路时选环岛', () => {
     },
   );
 
-  it('过了 10 秒再取消，路和清林各按自己的剩余工期退钱，两端一致', async () => {
-    const { city, spentBefore } = await draftRoundaboutRoad();
+  it('过了 10 秒再取消，路和清林各按自己的剩余工期退钱；取消前重开游戏，钱和森林都一样', async () => {
+    const cancelAfter12Sec = async (isReopened: boolean) => {
+      const { city, spentBefore, signal, roundabout } = await draftRoundaboutRoad();
+      city.controller.confirmPreview(city.now);
+      await city.sync.syncNow();
+      pass(city, 12);
+      if (isReopened) reopen(city);
+      cancelRoadFromBubble(city);
+      const cleared = FOOTPRINT.filter((tile) => isForestCleared(city.session.getState(), tile));
+      await city.sync.syncNow();
+      const keep = (paid: number, durationSec: number): number =>
+        paid - Math.floor((paid * (durationSec - 12)) / durationSec);
+      // 清林接在路后面，它的工期从动工一直算到全部做完
+      const clearingKept = keep(OFF_ROAD_TILE_COUNT * CLEARING_PRICE, roundabout.buildDurationSec);
+      const spent = spentBefore + keep(signal.totalCost, signal.buildDurationSec) + clearingKept;
+      expect(compareBothEnds(city)).toEqual(agreed(spent));
+      pass(city, 300);
+      await city.sync.syncNow();
+      expect(compareBothEnds(city)).toEqual(agreed(spent));
+      return cleared;
+    };
+    const cleared = await cancelAfter12Sec(false);
+    expect(cleared.length).toBeLessThan(FOOTPRINT.length);
+    expect(await cancelAfter12Sec(true)).toEqual(cleared);
+  });
+
+  it('两条断头路相接的地方，从对面画过去再沿旧路多画几格，完工后是环岛', async () => {
+    const city = createHonestCity(createForestTerrain(FOOTPRINT));
+    mustDraw(city, 'two_lane', [EAST_WEST[0], CENTER]);
+    mustDraw(city, 'two_lane', [NORTH_SOUTH[0], CENTER]);
+    pass(city, 60);
+    await city.sync.syncNow();
+    const spentBefore = clientSpent(city);
+    const { roundabout } = draftWithRoundabout(city, [NORTH_SOUTH[1], [40, 36]]);
     city.controller.confirmPreview(city.now);
     await city.sync.syncNow();
-    pass(city, 12);
-    cancelRoadFromBubble(city);
-    // 路不管清林：16 格清林一共 48 秒，还剩 36 秒，退四分之三
-    const clearingKept = (OFF_ROAD_TILE_COUNT * CLEARING_PRICE) / 4;
-    expect(clientSpent(city)).toBeGreaterThan(spentBefore + clearingKept);
+    pass(city, roundabout.buildDurationSec);
     await city.sync.syncNow();
-    const spent = clientSpent(city);
-    expect(compareBothEnds(city)).toEqual(agreed(spent));
-    pass(city, 300);
-    await city.sync.syncNow();
-    expect(compareBothEnds(city)).toEqual(agreed(spent));
+    expect(kindOf(city)).toBe('roundabout');
+    expect(compareBothEnds(city)).toEqual(agreed(spentBefore + roundabout.totalCost));
   });
 });
 

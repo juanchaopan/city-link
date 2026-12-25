@@ -11,6 +11,8 @@ import {
   BALANCE_CONFIG_V1,
   type BalanceConfig,
   createEmptyVerifiedState,
+  decodeCitySave,
+  encodeCitySave,
   SIM_MAP_SIZE,
   type SimTerrainView,
   type SyncClipReason,
@@ -75,7 +77,7 @@ export function rectTiles([x0, y0]: Point, [x1, y1]: Point): number[] {
   return tiles;
 }
 
-/** 一栋住了 24 人的 2×2 低密度住宅。 */
+/** 一栋住了 24 人的 2×2 低密度住宅；占地是低密度住宅区时服务端才收。 */
 export function makeHouse(id: number, [anchorX, anchorY]: Point): SyncBuilding {
   return {
     id,
@@ -85,7 +87,7 @@ export function makeHouse(id: number, [anchorX, anchorY]: Point): SyncBuilding {
     width: 2,
     depth: 2,
     doorRoadId: 0,
-    category: 'res_low',
+    category: 'residential',
     variant: 1,
     styleSeed: 1,
     growthCount: 1,
@@ -111,7 +113,8 @@ interface HonestServer {
 /** 一个正常玩家的城市，从空城开始。 */
 export interface HonestCity {
   readonly session: CitySimSession;
-  readonly controller: BuildController;
+  /** 重开游戏时换一个新的。 */
+  controller: BuildController;
   readonly sync: SyncController;
   readonly server: HonestServer;
   now: number;
@@ -218,6 +221,18 @@ export function createHonestCity(terrain: SimTerrainView = createForestTerrain()
     now: START_MS,
   };
   return city;
+}
+
+/** 存档后重新打开游戏：城市从存档的字节读回来，撤销记录不在存档里；还没同步的改动照样留着。 */
+export function reopen(city: HonestCity): void {
+  const { session, sync } = city;
+  const { bytes } = encodeCitySave(session.exportSave());
+  session.loadSave(decodeCitySave(bytes), { level: CITY_LEVEL });
+  city.controller = createBuildController({
+    session,
+    syncController: sync,
+    nowMs: () => city.now,
+  });
 }
 
 /** 过一段时间：推进一帧，把取消的换路口工程、完工和拆除的结果依次交给同步队列。 */
