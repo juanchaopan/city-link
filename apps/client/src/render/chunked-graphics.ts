@@ -13,10 +13,10 @@ export class ChunkedGraphics {
     return this.byChunk.keys();
   }
 
-  /** 重画一个分块；什么都没画出来时释放它的 Graphics。 */
+  /** 重画一个分块；新建的要等 `showOnly` 才显示，什么都没画出来时释放它的 Graphics。 */
   redraw(chunkIdx: number, draw: (g: Graphics) => void): void {
     const existing = this.byChunk.get(chunkIdx);
-    const g = existing ?? new Graphics();
+    const g = existing ?? new Graphics({ visible: false });
     g.clear();
     draw(g);
     if (g.context.instructions.length === 0) {

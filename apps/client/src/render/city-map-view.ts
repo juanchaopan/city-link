@@ -6,7 +6,8 @@ import type { TileViewportBounds } from '../game/build-facility-helpers';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import type { NeighborMapEntry } from '../game/neighbor-loader';
 import { BuildingLayer } from './building-layer';
-import { ChunkAtlasMap, computeVisibleChunks } from './chunk-atlas';
+import { ChunkAtlasMap } from './chunk-atlas';
+import { computeVisibleChunks, createScreenTest } from './chunk-bounds';
 import type { CityMapRenderStats, CityMapView, CityMapViewOptions } from './city-map-types';
 import {
   CHUNK_TILES,
@@ -182,12 +183,13 @@ class CityMapViewController implements CityMapView {
     );
 
     const bounds = this.camera.getViewportWorldBounds();
-    const visibleChunks = computeVisibleChunks(bounds, 1);
+    const nearbyChunks = computeVisibleChunks(bounds, 1);
+    const isOnScreen = createScreenTest(bounds);
     this.chunkMap.update(bounds, state.renderMode);
-    this.roadLayer.update(visibleChunks, state.renderMode);
-    this.buildingLayer.update(visibleChunks, state.renderMode);
-    this.populationOverlay.update(visibleChunks);
-    this.serviceOverlay.update(visibleChunks);
+    this.roadLayer.update(nearbyChunks, state.renderMode, isOnScreen);
+    this.buildingLayer.update(nearbyChunks, state.renderMode, isOnScreen);
+    this.populationOverlay.update(nearbyChunks);
+    this.serviceOverlay.update(nearbyChunks);
     this.transport.updateView(this.camera);
     this.neighborMap.updateScreenLayout(this.camera);
 
@@ -198,6 +200,11 @@ class CityMapViewController implements CityMapView {
     } else if (!nearBorder) {
       this.wasNearBorder = false;
     }
+  }
+
+  /** 每帧在屏幕外画好一个分块，拖动地图时露出来的多半已经画好了。 */
+  private prepareNearbyChunk(): void {
+    if (!this.roadLayer.prepareNext()) this.buildingLayer.prepareNext();
   }
 
   private applyEdgeAutoPan(deltaMs: number): boolean {
@@ -216,6 +223,7 @@ class CityMapViewController implements CityMapView {
     this.populationOverlay.tick(deltaMs);
     this.serviceOverlay.tick(deltaMs);
     this.transport.tick(deltaMs);
+    this.prepareNearbyChunk();
     if (moved || this.frameDirty) {
       this.frameDirty = false;
       this.syncFrame();

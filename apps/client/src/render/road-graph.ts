@@ -1,6 +1,6 @@
 /** 随道路变化原地更新的图：只重接变了的格子和它们的邻格，别处的点和腿还是原来的对象。 */
 
-import { MAP_SIZE } from './map-camera';
+import { MAP_SIZE, TOTAL_CHUNKS } from './map-camera';
 import type { PlaneVector } from './plane-geometry';
 import {
   cornerNodeKey,
@@ -13,6 +13,7 @@ import {
   type RoadNode,
   type RoadSurfaceLevel,
 } from './road-network';
+import { chunkIndexOfTile } from './road-projection';
 import type { RoadKind } from './road-spec';
 import {
   createRoadTileCodes,
@@ -29,14 +30,6 @@ interface GraphNode extends Omit<RoadNode, 'kind' | 'legs' | 'junction'> {
   junction: RoadJunction | null;
 }
 
-/** 一次更新动了哪里。 */
-export interface RoadGraphChange {
-  /** 点、腿或路口归组可能变了的格。 */
-  readonly tiles: Iterable<number>;
-  /** 不再存在的腿。 */
-  readonly droppedLegs: readonly RoadLeg[];
-}
-
 const TILE_COUNT = MAP_SIZE * MAP_SIZE;
 const DIAGONAL = Math.SQRT1_2;
 const EAST: PlaneVector = { x: 1, y: 0 };
@@ -50,7 +43,7 @@ const UNITS: readonly PlaneVector[] = [
   { x: 0, y: -1 },
   { x: DIAGONAL, y: -DIAGONAL },
 ];
-const DIRECTIONS: readonly number[] = DIRECTION_STEPS.map((_, direction) => direction);
+const DIRECTION_COUNT = DIRECTION_STEPS.length;
 const SOUTH_EAST = 1;
 const SOUTH_WEST = 3;
 const NORTH_WEST = 5;
@@ -95,9 +88,36 @@ function collectInnerLegs(junctions: readonly RoadJunction[]): Set<RoadLeg> {
   return inner;
 }
 
+/** 前后不一样的格子，连同邻格：邻格的腿和格角跟着变。前后都没有路的格子不算。 */
+function listTouchedTiles(before: RoadTileCodes, after: RoadTileCodes): number[] {
+  const isNear = new Uint8Array(TILE_COUNT);
+  for (let tile = 0; tile < TILE_COUNT; tile += 1) {
+    if (before[tile] === after[tile]) continue;
+    isNear[tile] = 1;
+    for (const step of DIRECTION_STEPS) isNear[tile + step] = 1;
+  }
+  const touched: number[] = [];
+  for (let tile = 0; tile < TILE_COUNT; tile += 1) {
+    if (isNear[tile] === 1 && (before[tile] !== 0 || after[tile] !== 0)) touched.push(tile);
+  }
+  return touched;
+}
+
+/** 从 `from` 走到 `to` 的腿；和原来的一样时还是原来的对象，按腿记着的东西就还有效。 */
+function linkLeg(from: GraphNode, to: GraphNode, direction: number, kind: RoadKind): RoadLeg {
+  for (const leg of from.legs) {
+    if (leg.direction === direction && leg.to === to && leg.kind === kind) return leg;
+  }
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const length = Math.sqrt(dx * dx + dy * dy);
+  return { from, to, direction, unit: UNITS[direction] ?? EAST, length, kind };
+}
+
 export class RoadGraph {
   private readonly levelOf: (tile: number) => RoadSurfaceLevel;
   private readonly nodes = new Map<number, GraphNode>();
+  private readonly nodesByChunk = Array.from({ length: TOTAL_CHUNKS }, (): GraphNode[] => []);
   private codes = createRoadTileCodes();
   private junctions: readonly RoadJunction[] = [];
   private innerLegs: ReadonlySet<RoadLeg> = new Set();
@@ -108,117 +128,101 @@ export class RoadGraph {
 
   /** 点的表会接着原地更新，路口和连接段的表每次是新的。 */
   get network(): RoadNetwork {
-    return { nodes: this.nodes, junctions: this.junctions, innerLegs: this.innerLegs };
+    const { nodes, nodesByChunk, junctions, innerLegs } = this;
+    return { nodes, nodesByChunk, junctions, innerLegs };
   }
 
-  update(input: Omit<RoadNetworkInput, 'levelOf'>): RoadGraphChange {
-    const touched = this.replaceCodes(encodeRoadTiles(input));
-    const droppedLegs: RoadLeg[] = [];
+  /** 换上新的路，返回点、腿或路口归组可能变了的格。 */
+  update(input: Omit<RoadNetworkInput, 'levelOf'>): readonly number[] {
+    const codes = encodeRoadTiles(input);
+    const touched = listTouchedTiles(this.codes, codes);
+    this.codes = codes;
+    this.placeNodes(touched);
     for (const tile of touched) {
-      this.placeNode(tile, roadKindAt(this.codes, tile), droppedLegs);
-      this.placeNode(cornerNodeKey(tile), this.findCornerKind(tile), droppedLegs);
-    }
-    for (const tile of touched) {
-      this.relinkTile(tile, droppedLegs);
-      this.relinkCorner(tile, droppedLegs);
+      const node = this.nodes.get(tile);
+      if (node) node.legs = this.linkFromTile(node);
+      const corner = this.nodes.get(cornerNodeKey(tile));
+      if (corner) corner.legs = this.linkFromCorner(corner);
     }
     const regrouped = this.assignJunctions(input.intersections);
     this.innerLegs = collectInnerLegs(this.junctions);
-    return { tiles: new Set([...touched, ...regrouped.map(({ tile }) => tile)]), droppedLegs };
+    return [...touched, ...regrouped.map(({ tile }) => tile)];
   }
 
-  /** 换上新的路，返回变了的格子，连同邻格：邻格的腿和格角跟着变。 */
-  private replaceCodes(codes: RoadTileCodes): Set<number> {
-    const touched = new Set<number>();
-    for (let tile = 0; tile < TILE_COUNT; tile += 1) {
-      if (codes[tile] === this.codes[tile]) continue;
-      touched.add(tile);
-      for (const step of DIRECTION_STEPS) {
-        const neighbor = tile + step;
-        if (neighbor >= 0 && neighbor < TILE_COUNT) touched.add(neighbor);
-      }
+  private placeNodes(tiles: readonly number[]): void {
+    const changedChunks = new Set<number>();
+    for (const tile of tiles) {
+      const isTileChanged = this.placeNode(tile, roadKindAt(this.codes, tile));
+      const isCornerChanged = this.placeNode(cornerNodeKey(tile), this.findCornerKind(tile));
+      if (isTileChanged || isCornerChanged) changedChunks.add(chunkIndexOfTile(tile));
     }
-    this.codes = codes;
-    return touched;
+    for (const chunk of changedChunks) {
+      const nodes = this.nodesByChunk[chunk]?.filter((node) => this.nodes.get(node.key) === node);
+      this.nodesByChunk[chunk] = (nodes ?? []).sort((a, b) => a.key - b.key);
+    }
   }
 
   /** 两条斜路在 `tile` 右下方的格角交叉时，较宽的那条是哪种路；没有交叉时为 null。 */
   private findCornerKind(tile: number): RoadKind | null {
     const down = stepKindAt(this.codes, tile, SOUTH_EAST);
-    const up = stepKindAt(this.codes, tile + 1, SOUTH_WEST);
+    const up = down && stepKindAt(this.codes, tile + 1, SOUTH_WEST);
     return down && up && widest(down, up);
   }
 
-  /** 按 `kind` 留下、新建或拿掉一个点。 */
-  private placeNode(key: number, kind: RoadKind | null, droppedLegs: RoadLeg[]): void {
+  /** 按 `kind` 留下、新建或拿掉一个点；返回有没有多出或少掉一个点。 */
+  private placeNode(key: number, kind: RoadKind | null): boolean {
+    if (!kind) return this.nodes.delete(key);
     const existing = this.nodes.get(key);
-    if (!kind) {
-      if (existing) droppedLegs.push(...existing.legs);
-      this.nodes.delete(key);
-    } else if (existing) {
+    if (existing) {
       existing.kind = kind;
-    } else {
-      this.nodes.set(key, this.createNode(key, kind));
+      return false;
     }
+    const node = this.createNode(key, kind);
+    this.nodes.set(key, node);
+    this.nodesByChunk[chunkIndexOfTile(node.tile)]?.push(node);
+    return true;
   }
 
   private createNode(key: number, kind: RoadKind): GraphNode {
     const tile = key % TILE_COUNT;
     const x = tile % MAP_SIZE;
     const y = (tile - x) / MAP_SIZE;
-    const base = { key, tile, kind, legs: [], junction: null };
-    if (key === tile) return { ...base, x, y, ...this.levelOf(tile) };
-    const z = (this.levelOf(tile).z + this.levelOf(tile + stepOf(SOUTH_EAST)).z) / 2;
-    return { ...base, x: x + 0.5, y: y + 0.5, z, isBridge: false };
+    const { z, isBridge } = this.levelOf(tile);
+    if (key === tile) return { key, tile, kind, legs: [], junction: null, x, y, z, isBridge };
+    const middle = (z + this.levelOf(tile + stepOf(SOUTH_EAST)).z) / 2;
+    const at = { x: x + 0.5, y: y + 0.5, z: middle };
+    return { key, tile, kind, legs: [], junction: null, ...at, isBridge: false };
   }
 
-  private relinkTile(tile: number, droppedLegs: RoadLeg[]): void {
-    const node = this.nodes.get(tile);
-    if (!node) return;
-    this.relink(node, droppedLegs, (direction) => {
-      const kind = stepKindAt(this.codes, tile, direction);
-      if (!kind) return null;
-      const corner = CORNER_STEPS.get(direction);
-      const crossing =
-        corner === undefined ? undefined : this.nodes.get(cornerNodeKey(tile + corner));
-      const to = crossing ?? this.nodes.get(tile + stepOf(direction));
-      return to ? { to, kind } : null;
-    });
+  /** 从一格出去的腿；斜着走碰到有点的格角时，到格角为止。 */
+  private linkFromTile(from: GraphNode): RoadLeg[] {
+    const legs: RoadLeg[] = [];
+    for (let direction = 0; direction < DIRECTION_COUNT; direction += 1) {
+      const kind = stepKindAt(this.codes, from.tile, direction);
+      if (!kind) continue;
+      const to =
+        this.findCornerOn(from.tile, direction) ?? this.nodes.get(from.tile + stepOf(direction));
+      if (to) legs.push(linkLeg(from, to, direction, kind));
+    }
+    return legs;
   }
 
-  private relinkCorner(tile: number, droppedLegs: RoadLeg[]): void {
-    const node = this.nodes.get(cornerNodeKey(tile));
-    if (!node) return;
-    this.relink(node, droppedLegs, (direction) => {
-      const corner = CORNER_STEPS.get(direction);
-      if (corner === undefined) return null;
+  /** 从一格斜着走，路上经过的格角。 */
+  private findCornerOn(tile: number, direction: number): GraphNode | undefined {
+    const corner = CORNER_STEPS.get(direction);
+    return corner === undefined ? undefined : this.nodes.get(cornerNodeKey(tile + corner));
+  }
+
+  private linkFromCorner(from: GraphNode): RoadLeg[] {
+    const legs: RoadLeg[] = [];
+    for (const [direction, corner] of CORNER_STEPS) {
       // 从对面那一格往这个方向走，正好经过这个格角
-      const start = tile - corner;
+      const start = from.tile - corner;
       const kind = stepKindAt(this.codes, start, direction);
       const to = this.nodes.get(start + stepOf(direction));
-      return kind && to ? { to, kind } : null;
-    });
-  }
-
-  /** 重接一个点的腿；没变的腿还是原来的对象，按腿记着的东西就还有效。 */
-  private relink(
-    node: GraphNode,
-    droppedLegs: RoadLeg[],
-    findEnd: (direction: number) => { readonly to: GraphNode; readonly kind: RoadKind } | null,
-  ): void {
-    const previous = node.legs;
-    node.legs = DIRECTIONS.flatMap((direction) => {
-      const end = findEnd(direction);
-      if (!end) return [];
-      const { to, kind } = end;
-      const same = previous.find(
-        (leg) => leg.direction === direction && leg.to === to && leg.kind === kind,
-      );
-      if (same) return [same];
-      const length = Math.hypot(to.x - node.x, to.y - node.y);
-      return [{ from: node, to, direction, unit: UNITS[direction] ?? EAST, length, kind }];
-    });
-    for (const leg of previous) if (!node.legs.includes(leg)) droppedLegs.push(leg);
+      if (kind && to) legs.push(linkLeg(from, to, direction, kind));
+    }
+    return legs;
   }
 
   /** 城里登记的路口格对应的点：接了 3 条以上路的格，和两格之间的格角。 */
@@ -253,9 +257,8 @@ export class RoadGraph {
       add({ tileIndex, kind }, this.findJunctionNodes(tiles));
     }
     for (const node of this.nodes.values()) {
-      if (assigned.has(node)) continue;
       if (node.legs.length >= JUNCTION_MIN_LEGS) {
-        add({ tileIndex: node.tile, kind: 'signal' }, [node]);
+        if (!assigned.has(node)) add({ tileIndex: node.tile, kind: 'signal' }, [node]);
       } else if (node.junction) {
         node.junction = null;
         changed.push(node);

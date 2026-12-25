@@ -16,13 +16,20 @@ import { surfaceToWorld } from './road-surface-draw';
 import type { LaneSlot, LaneTrace } from './street-types';
 import { createTrackPath } from './track-path';
 
-/** 一条有方向的路；两头各让出一截给路口或接头。 */
+/** 一条有方向的路依次走过的腿。 */
 export interface RoadRunShape {
   readonly legs: readonly RoadLeg[];
   readonly first: RoadLeg;
   readonly last: RoadLeg;
-  readonly startTrim: number;
-  readonly endTrim: number;
+  /** 起点和终点是不是接头。 */
+  readonly startsAtJoint: boolean;
+  readonly endsAtJoint: boolean;
+}
+
+/** 两头各让多长给路口或接头。 */
+export interface RunTrims {
+  readonly start: number;
+  readonly end: number;
 }
 
 /** 接头两边各让出这么长（格），车在里面顺着曲线换到下一条路的车道上。 */
@@ -52,13 +59,15 @@ function changesKind({ legs: [a, b] }: RoadNode): boolean {
   return a !== undefined && b !== undefined && a.kind !== b.kind;
 }
 
-/** 从几格出发，找出经过它们的全部有方向的路。 */
+/** 从几格出发，找出经过它们的全部有方向的路；一段路总是两个方向一起找。 */
 class RunTracer {
   readonly shapes: RoadRunShape[] = [];
   private readonly plan: RoadPlan;
   private readonly portTiles: ReadonlySet<number>;
   private readonly joints = new Map<RoadNode, boolean>();
-  private readonly traced = new Set<RoadLeg>();
+  /** 找过的路从哪条腿出发，和中间经过哪些点。 */
+  private readonly starts = new Set<RoadLeg>();
+  private readonly passedKeys = new Set<number>();
 
   constructor(plan: RoadPlan, portTiles: ReadonlySet<number>) {
     this.plan = plan;
@@ -66,30 +75,24 @@ class RunTracer {
   }
 
   traceThrough(node: RoadNode): void {
+    if (this.passedKeys.has(node.key)) return;
     if (this.isEnd(node)) {
-      for (const leg of node.legs) {
-        this.traceFrom(leg);
-        this.traceFrom(reverseOf(this.collectLegs(leg).last));
-      }
+      for (const leg of node.legs) this.traceBothWays(leg);
       return;
     }
-    const [a, b] = node.legs;
-    if (!a || !b) return;
-    if (!this.traced.has(a)) this.traceInto(node, b);
-    if (!this.traced.has(b)) this.traceInto(node, a);
+    const [, back] = node.legs;
+    if (back) this.traceBothWays(this.findStart(node, back));
   }
 
-  /** 顺着 `back` 倒回去找到起点，再从起点走过 `node`。 */
-  private traceInto(node: RoadNode, back: RoadLeg): void {
-    const { legs, last } = this.collectLegs(back);
-    if (this.isEnd(last.to)) {
-      this.traceFrom(reverseOf(last));
-      return;
-    }
+  /** 顺着 `back` 倒回去，找到经过 `node` 的路从哪条腿出发。 */
+  private findStart(node: RoadNode, back: RoadLeg): RoadLeg {
+    const legs = this.collectLegs(back);
+    const last = legs[legs.length - 1] ?? back;
+    if (this.isEnd(last.to)) return reverseOf(last);
     // 首尾相接、中间没有路口的一圈，在编号最小的一格上设接头
     const start = legs.reduce((least, { to }) => (to.key < least.key ? to : least), node);
     this.joints.set(start, true);
-    for (const leg of start.legs) this.traceFrom(leg);
+    return start.legs[0] ?? back;
   }
 
   /** 接头：接匝道的格子，和两车道变四车道的格子；停车线压到的几格不设。 */
@@ -99,7 +102,8 @@ class RunTracer {
     const isWanted =
       !node.junction &&
       (this.portTiles.has(node.key) || (node.legs.length === 2 && changesKind(node)));
-    const isJoint = isWanted && !node.legs.some((leg) => isUnderStopLine(this.plan, leg));
+    if (!isWanted) return false;
+    const isJoint = !node.legs.some((leg) => isUnderStopLine(this.plan, leg));
     this.joints.set(node, isJoint);
     return isJoint;
   }
@@ -108,35 +112,32 @@ class RunTracer {
     return node.legs.length !== 2 || this.isJoint(node);
   }
 
-  private collectLegs(first: RoadLeg): Pick<RoadRunShape, 'legs' | 'last'> {
+  private collectLegs(first: RoadLeg): RoadLeg[] {
     const legs = [first];
-    let last = first;
     let onward = this.isEnd(first.to) ? undefined : findOnward(first);
     while (onward && onward !== first) {
-      last = onward;
-      legs.push(last);
-      onward = this.isEnd(last.to) ? undefined : findOnward(last);
+      legs.push(onward);
+      onward = this.isEnd(onward.to) ? undefined : findOnward(onward);
     }
-    return { legs, last };
+    return legs;
   }
 
-  private traceFrom(first: RoadLeg): void {
-    if (this.traced.has(first) || this.plan.network.innerLegs.has(first)) return;
-    const { legs, last } = this.collectLegs(first);
-    for (const leg of legs) this.traced.add(leg);
-    const startTrim = this.resolveTrim(first);
-    const endTrim = this.resolveTrim(reverseOf(last));
-    if (startTrim === null || endTrim === null) return;
-    const length = legs.reduce((sum, leg) => sum + leg.length, 0);
-    if (length > startTrim + endTrim) {
-      this.shapes.push({ legs, first, last, startTrim, endTrim });
-    }
+  /** `first` 从路的一头出发，走到另一头再走回来；路口里的连接段不算路。 */
+  private traceBothWays(first: RoadLeg): void {
+    if (this.starts.has(first) || this.plan.network.innerLegs.has(first)) return;
+    const back = reverseOf(this.traceFrom(first));
+    if (!this.starts.has(back)) this.traceFrom(back);
   }
 
-  /** 从 `leg` 的起点出去的路，在起点让出多长；停车线放不下的断头路没有车。 */
-  private resolveTrim(leg: RoadLeg): number | null {
-    if (leg.from.junction) return this.plan.approaches.get(leg)?.stop ?? null;
-    return this.isJoint(leg.from) ? JOINT_HALF : 0;
+  /** 从一头走到另一头，返回最后一条腿。 */
+  private traceFrom(first: RoadLeg): RoadLeg {
+    const legs = this.collectLegs(first);
+    const last = legs[legs.length - 1] ?? first;
+    this.starts.add(first);
+    for (const { to } of legs) if (to !== last.to) this.passedKeys.add(to.key);
+    const startsAtJoint = this.isJoint(first.from);
+    this.shapes.push({ legs, first, last, startsAtJoint, endsAtJoint: this.isJoint(last.to) });
+    return last;
   }
 }
 
@@ -149,6 +150,24 @@ export function traceRunsThrough(
   const tracer = new RunTracer(plan, portTiles);
   for (const node of nodes) tracer.traceThrough(node);
   return tracer.shapes;
+}
+
+/** 从 `leg` 的起点出去的路，在起点让出多长；停车线放不下时为 null。 */
+function resolveTrim({ approaches }: RoadPlan, leg: RoadLeg, isJoint: boolean): number | null {
+  if (leg.from.junction) return approaches.get(leg)?.stop ?? null;
+  return isJoint ? JOINT_HALF : 0;
+}
+
+/** 两头各让多长；让完不剩路的，车开不了，返回 null。 */
+export function resolveRunTrims(
+  plan: RoadPlan,
+  { legs, first, last, startsAtJoint, endsAtJoint }: RoadRunShape,
+): RunTrims | null {
+  const start = resolveTrim(plan, first, startsAtJoint);
+  const end = resolveTrim(plan, reverseOf(last), endsAtJoint);
+  if (start === null || end === null) return null;
+  const length = legs.reduce((sum, leg) => sum + leg.length, 0);
+  return length > start + end ? { start, end } : null;
 }
 
 /** 整条都是四车道才分外侧和内侧，不然按一条车道开。 */
@@ -197,10 +216,13 @@ function laneCenter({ kind }: RoadLeg, slot: LaneSlot): number {
 const smooth = (t: number): number => t * t * (3 - 2 * t);
 
 /** 车道的走线，从起点让出来的地方画到终点让出来的地方。 */
-export function traceRunLane(shape: RoadRunShape, slot: LaneSlot): LaneTrace {
+export function traceRunLane(
+  shape: RoadRunShape,
+  { start: from, end }: RunTrims,
+  slot: LaneSlot,
+): LaneTrace {
   const { path, changes, bends } = traceCenter(shape);
-  const from = shape.startTrim;
-  const to = Math.max(from, path.length - shape.endTrim);
+  const to = Math.max(from, path.length - end);
   const lateralAt = (at: number): number =>
     changes.reduce(
       (lateral, change) => {
@@ -225,6 +247,6 @@ export function traceRunLane(shape: RoadRunShape, slot: LaneSlot): LaneTrace {
   };
   return {
     path: createTrackPath(points),
-    bends: bends.map(([start, end]) => [measureTo(start), measureTo(end)]),
+    bends: bends.map(([start, stop]) => [measureTo(start), measureTo(stop)]),
   };
 }

@@ -25,7 +25,7 @@ import {
   drawZoneDemolishPreviewOverlay,
   fillBakedRectFootprint,
 } from './building-draw';
-import type { ChunkCoord } from './chunk-atlas';
+import type { ChunkCoord, ScreenTest } from './chunk-bounds';
 import {
   computeDisconnectBlinkAlpha,
   drawDisconnectedFacilityWarnings,
@@ -297,16 +297,27 @@ export class BuildingLayer {
     }
   }
 
-  /** 按可见分块与渲染模式裁剪分块并按需重绘脏块。 */
-  update(visibleChunks: readonly ChunkCoord[], renderMode: MapRenderMode): void {
+  /**
+   * 覆盖层画附近全部分块的；楼只画好并显示落在屏幕上的分块，其余的留给 `prepareNext`。
+   */
+  update(
+    nearbyChunks: readonly ChunkCoord[],
+    renderMode: MapRenderMode,
+    isOnScreen?: ScreenTest,
+  ): void {
     if (this.destroyed) return;
-    if (this.updateVisibilityMask(visibleChunks)) {
+    if (this.updateVisibilityMask(nearbyChunks)) {
       this.markOverlaysDirtyOnVisChange();
     }
     this.redrawOverlayIfNeeded();
     this.redrawDisconnectWarnIfNeeded();
     if (renderMode === 'baked') this.builtChunks.hide();
-    else this.builtChunks.show(visibleChunks);
+    else this.builtChunks.show(nearbyChunks, isOnScreen);
+  }
+
+  /** 画好屏幕外的一个分块，返回有没有画。 */
+  prepareNext(): boolean {
+    return !this.destroyed && this.builtChunks.prepareNext();
   }
 
   private redrawDisconnectWarnIfNeeded(): void {

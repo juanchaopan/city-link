@@ -5,7 +5,7 @@ import type {
   ReadonlyIntersectionRenderItem,
   ReadonlyRoadRenderItem,
 } from '../game/city-sim-bridge';
-import { CHUNK_TILES, CHUNKS_PER_AXIS, MAP_SIZE } from './map-camera';
+import { MAP_SIZE } from './map-camera';
 import type { PlaneVector, SurfacePoint } from './plane-geometry';
 import type { RoadEndpointLink } from './road-endpoint-links';
 import type { RoadKind } from './road-spec';
@@ -43,6 +43,8 @@ export interface RoadJunction {
 
 export interface RoadNetwork {
   readonly nodes: ReadonlyMap<number, RoadNode>;
+  /** 每个分块里的点，按编号升序。 */
+  readonly nodesByChunk: readonly (readonly RoadNode[])[];
   readonly junctions: readonly RoadJunction[];
   /** 合并路口中间的连接段，两头的腿都在里面。 */
   readonly innerLegs: ReadonlySet<RoadLeg>;
@@ -91,15 +93,16 @@ export function findStraightOn({ from, direction }: RoadLeg): RoadLeg | undefine
 /** 同一段路从另一头看的那条腿。 */
 export function reverseOf(leg: RoadLeg): RoadLeg {
   const back = (leg.direction + HALF_TURN) % DIRECTION_COUNT;
-  return leg.to.legs.find(({ direction }) => direction === back) ?? leg;
+  for (const other of leg.to.legs) if (other.direction === back) return other;
+  return leg;
 }
 
 /** 从一条腿走到弯道或直路的一格后，接着往前的那条腿；到了路口或断头时没有。 */
 export function findOnward(leg: RoadLeg): RoadLeg | undefined {
   const { legs, junction } = leg.to;
   if (junction || legs.length !== 2) return undefined;
-  const back = reverseOf(leg);
-  return legs.find((other) => other !== back);
+  const [a, b] = legs;
+  return a?.direction === (leg.direction + HALF_TURN) % DIRECTION_COUNT ? b : a;
 }
 
 /** 沿腿走 `distance` 处的路面高度。 */
@@ -114,15 +117,4 @@ export function isRoundabout({ junction }: RoadNode): boolean {
 /** 格角上的点的编号，`tile` 是格角左上方的格。 */
 export function cornerNodeKey(tile: number): number {
   return CORNER_KEY_BASE + tile;
-}
-
-/** 一个分块里可能有的全部点的编号，升序。 */
-export function listNodeKeysOfChunk(chunkIdx: number): number[] {
-  const firstX = (chunkIdx % CHUNKS_PER_AXIS) * CHUNK_TILES;
-  const firstY = Math.floor(chunkIdx / CHUNKS_PER_AXIS) * CHUNK_TILES;
-  const tiles = Array.from(
-    { length: CHUNK_TILES * CHUNK_TILES },
-    (_, i) => (firstY + Math.floor(i / CHUNK_TILES)) * MAP_SIZE + firstX + (i % CHUNK_TILES),
-  );
-  return [...tiles, ...tiles.map(cornerNodeKey)];
 }

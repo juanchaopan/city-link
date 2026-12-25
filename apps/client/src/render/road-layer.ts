@@ -2,7 +2,7 @@ import type { IntersectionConversionPreview } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Graphics } from 'pixi.js';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
-import type { ChunkCoord } from './chunk-atlas';
+import type { ChunkCoord, ChunkReach, ScreenTest } from './chunk-bounds';
 import { ChunkedGraphics } from './chunked-graphics';
 import {
   drawJunctionBadges,
@@ -10,7 +10,7 @@ import {
   listBadgedJunctions,
   listJunctionFootprints,
 } from './junction-overlay';
-import { CHUNKS_PER_AXIS, type MapCamera, type MapRenderMode, TOTAL_CHUNKS } from './map-camera';
+import { CHUNKS_PER_AXIS, type MapCamera, type MapRenderMode } from './map-camera';
 import type { RoadPlan } from './road-approach';
 import { drawUpperChunk, indexRoadChunks, type RoadChunkIndex } from './road-chunk-index';
 import { drawRoadWorkTile } from './road-draw-built';
@@ -24,6 +24,7 @@ import {
   type PreviewHandleScreenMarker,
   type PreviewIntersectionScreenMarker,
 } from './road-preview-markers';
+import { ELEVATED_VISUAL_OFFSET_Y } from './road-projection';
 import { ROAD_SECTION } from './road-spec';
 import { drawRoadSurface, ROAD_SURFACE_LAYERS, surfaceToWorld } from './road-surface-draw';
 
@@ -42,6 +43,13 @@ export {
   tileCenterToWorld,
   worldToTileWithElevation,
 } from './road-projection';
+
+/** 环岛和它外面的人行道最多伸出两格，高架最高。 */
+export const ROAD_REACH: ChunkReach = {
+  tilesBefore: 2,
+  tilesAfter: 2,
+  rise: ELEVATED_VISUAL_OFFSET_Y,
+};
 
 /** 道路渲染层统计（用于性能回归与单测校验）。 */
 export interface RoadLayerStats {
@@ -72,12 +80,13 @@ export class RoadLayer {
   private readonly footprintGraphics = new Graphics();
   private readonly overlayGraphics = new Graphics();
   private readonly dirtyChunks = new Set<number>();
-  private readonly visibilityMask = new Uint8Array(TOTAL_CHUNKS);
   private readonly tracker: RoadPlanTracker;
   private snapshot: ReadonlyRoadRenderSnapshot | null = null;
   private preview: RoadLayerPreviewInput | null = null;
   private selectedJunction: IntersectionConversionPreview | null = null;
   private index: RoadChunkIndex = indexRoadChunks(null);
+  /** 屏幕外面挨着的分块，趁空先画好。 */
+  private upcoming: readonly number[] = [];
   private visibleChunkGraphicsCount = 0;
   private overlayDirty = false;
   private destroyed = false;
@@ -175,25 +184,43 @@ export class RoadLayer {
     this.dirtyChunks.add(cy * CHUNKS_PER_AXIS + cx);
   }
 
-  /** 根据可见分块与渲染模式更新分块可见性并按需重绘脏块。 */
-  update(visibleChunks: readonly ChunkCoord[], renderMode: MapRenderMode): void {
+  /** 画好并显示落在屏幕上的分块；附近的其余分块留给 `prepareNext`。 */
+  update(
+    nearbyChunks: readonly ChunkCoord[],
+    renderMode: MapRenderMode,
+    isOnScreen: ScreenTest = () => true,
+  ): void {
     if (this.destroyed) return;
     this.redrawOverlayIfNeeded();
 
     this.builtLayer.visible = renderMode !== 'baked';
     if (!this.builtLayer.visible) {
       this.visibleChunkGraphicsCount = 0;
+      this.upcoming = [];
       return;
     }
 
-    this.visibilityMask.fill(0);
-    for (const { index } of visibleChunks) {
-      this.visibilityMask[index] = 1;
-      if (this.dirtyChunks.delete(index)) this.rebuildChunk(index);
+    const shown = new Set<number>();
+    const upcoming: number[] = [];
+    for (const { index } of nearbyChunks) {
+      if (this.hasInterchange(index) || isOnScreen(index, ROAD_REACH)) shown.add(index);
+      else upcoming.push(index);
     }
-    const isVisible = (idx: number): boolean => this.visibilityMask[idx] === 1;
-    for (const layer of this.listLayers()) layer.showOnly(isVisible);
-    this.visibleChunkGraphicsCount = [...this.collectActiveChunks()].filter(isVisible).length;
+    for (const chunkIdx of shown) this.refreshChunk(chunkIdx);
+    this.upcoming = upcoming;
+    const isShown = (idx: number): boolean => shown.has(idx);
+    for (const layer of this.listLayers()) layer.showOnly(isShown);
+    this.visibleChunkGraphicsCount = [...this.collectActiveChunks()].filter(isShown).length;
+  }
+
+  /** 画好屏幕外的一个分块，返回有没有画；每帧画一块，拖动地图时就不用一次画很多。 */
+  prepareNext(): boolean {
+    return !this.destroyed && this.upcoming.some((chunkIdx) => this.refreshChunk(chunkIdx));
+  }
+
+  /** 匝道和立交按中心归分块，四面都可能伸出比 `ROAD_REACH` 更远。 */
+  private hasInterchange(chunkIdx: number): boolean {
+    return (this.index.byChunk.get(chunkIdx)?.facilities.length ?? 0) > 0;
   }
 
   private collectActiveChunks(): Set<number> {
@@ -206,7 +233,9 @@ export class RoadLayer {
     redrawRoadOverlay(this.overlayGraphics, this.terrain, this.snapshot, this.preview);
   }
 
-  private rebuildChunk(chunkIdx: number): void {
+  /** 脏的分块重画，返回有没有画。 */
+  private refreshChunk(chunkIdx: number): boolean {
+    if (!this.dirtyChunks.delete(chunkIdx)) return false;
     const { nodes, works } = this.tracker.chunkAt(chunkIdx);
     for (const { name, graphics } of this.surfaceLayers) {
       graphics.redraw(chunkIdx, (g) => {
@@ -221,6 +250,7 @@ export class RoadLayer {
     this.upperLayer.redraw(chunkIdx, (g) => {
       drawUpperChunk(g, this.terrain, chunkIdx, this.index);
     });
+    return true;
   }
 
   /** 计算当前预览虚影端点把手的屏幕坐标列表（供 UI 叠加与命中测试）。 */

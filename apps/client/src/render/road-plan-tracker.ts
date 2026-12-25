@@ -10,13 +10,7 @@ import { MAP_SIZE } from './map-camera';
 import { sampleSurfacePath } from './plane-geometry';
 import { type RoadApproach, type RoadPlan, RoadPlanner } from './road-approach';
 import type { RoadEndpointLink } from './road-endpoint-links';
-import {
-  isNormalRoad,
-  listNodeKeysOfChunk,
-  type RoadLeg,
-  type RoadNode,
-  type RoadSurfaceLevel,
-} from './road-network';
+import { isNormalRoad, type RoadLeg, type RoadNode, type RoadSurfaceLevel } from './road-network';
 import { chunkIndexOfTile, isTerrainRiverTile, tileElevationPx } from './road-projection';
 import { BRIDGE_LIFT } from './road-spec';
 
@@ -98,14 +92,13 @@ function hashLeg(hash: number, leg: RoadLeg, plan: RoadPlan): number {
   return approach ? hashApproach(mixed, approach) : mixed;
 }
 
-/** 画一格时用到的全部内容；两次相同，画出来就一样。 */
-function hashNode(node: RoadNode, plan: RoadPlan, status: ObjectStatus): number {
-  const { kind, junction, legs } = node;
+function hashNode(hash: number, node: RoadNode, plan: RoadPlan, status: ObjectStatus): number {
+  const { key, kind, junction, legs } = node;
   const flags =
     (kind === 'four_lane' ? 1 : 0) |
     ((junction ? JUNCTION_CODE[junction.kind] : 0) << 1) |
     (STATUS_CODE[status] << 3);
-  return legs.reduce((mixed, leg) => hashLeg(mixed, leg, plan), mix(HASH_SEED, flags));
+  return legs.reduce((mixed, leg) => hashLeg(mixed, leg, plan), mix(mix(hash, key), flags));
 }
 
 /** 有工程的格子；和正常通车的路共用的格子按正常的画。 */
@@ -122,18 +115,16 @@ function collectWorkStatus(roads: readonly ReadonlyRoadRenderItem[]): Map<number
   return statusByTile;
 }
 
-/** 格角上的点的编号接在格子后面，减去全图格数就是它左上方的格。 */
-const chunkOfNodeKey = (key: number): number => chunkIndexOfTile(key % (MAP_SIZE * MAP_SIZE));
-
 /**
  * 改一条路会挪动远处路口的停车线、改变合并路口的连接段，也会从邻块伸过来，
- * 所以把几何重算过的那一片按每一格画出来的样子前后对比，不按改动的格子猜。
+ * 所以把可能变了的分块按画出来的样子前后对比，不按改动的格子猜。
  */
 export class RoadPlanTracker {
   private readonly planner: RoadPlanner;
   private source: RoadPlanSource = EMPTY_SOURCE;
   private statusByTile: ReadonlyMap<number, ObjectStatus> = new Map();
-  private readonly looks = new Map<number, number>();
+  /** 每个画过的分块上次画成什么样。 */
+  private readonly drawnLooks = new Map<number, number>();
 
   constructor(terrain: TerrainData) {
     this.planner = new RoadPlanner((tile): RoadSurfaceLevel => {
@@ -147,8 +138,10 @@ export class RoadPlanTracker {
     return this.planner.plan;
   }
 
+  /** 取一个分块来画，并记下这一次的样子。 */
   chunkAt(chunkIdx: number): RoadChunk {
     const nodes = this.listNodes(chunkIdx);
+    this.drawnLooks.set(chunkIdx, this.hashChunk(nodes));
     const works = nodes.flatMap((node) => {
       const status = this.statusByTile.get(node.key);
       return status ? [{ node, status }] : [];
@@ -158,7 +151,9 @@ export class RoadPlanTracker {
 
   /** 有普通路的分块。 */
   listChunks(): Iterable<number> {
-    return new Set(Array.from(this.plan.network.nodes.keys(), chunkOfNodeKey));
+    return this.plan.network.nodesByChunk.flatMap((nodes, chunk) =>
+      nodes.length > 0 ? [chunk] : [],
+    );
   }
 
   /** 换上新快照，返回要重画的分块。 */
@@ -172,36 +167,36 @@ export class RoadPlanTracker {
     const { plan: previous } = this;
     const { roads, intersections } = next;
     const plan = this.planner.update({ roads, intersections, endpointLinks });
-    const keys = plan === previous ? [] : this.listRecomputedKeys(plan);
     const statusByTile = collectWorkStatus(roads);
     const worked = [...this.statusByTile.keys(), ...statusByTile.keys()];
     this.statusByTile = statusByTile;
-    return this.compareLooks([...keys, ...worked]);
+    const changed = plan === previous ? [] : this.listChangedChunks(plan);
+    const candidates = new Set([...changed, ...worked.map(chunkIndexOfTile)]);
+    return new Set([...candidates].filter((chunk) => this.needsRedraw(chunk)));
   }
 
-  private listNodes(chunkIdx: number): RoadNode[] {
-    const { nodes } = this.plan.network;
-    return listNodeKeysOfChunk(chunkIdx).flatMap((key) => nodes.get(key) ?? []);
+  private listNodes(chunkIdx: number): readonly RoadNode[] {
+    return this.plan.network.nodesByChunk[chunkIdx] ?? [];
   }
 
-  private listRecomputedKeys({ revision, chunkRevisions }: RoadPlan): number[] {
-    return chunkRevisions.flatMap((changedAt, chunkIdx) =>
-      changedAt === revision ? listNodeKeysOfChunk(chunkIdx) : [],
+  private listChangedChunks({ revision, chunkRevisions }: RoadPlan): number[] {
+    return chunkRevisions.flatMap((changedAt, chunk) => (changedAt === revision ? [chunk] : []));
+  }
+
+  /** 和上次画的不一样；没画过的分块有路就要画。 */
+  private needsRedraw(chunkIdx: number): boolean {
+    const nodes = this.listNodes(chunkIdx);
+    const drawn = this.drawnLooks.get(chunkIdx);
+    if (nodes.length === 0) return this.drawnLooks.delete(chunkIdx);
+    return drawn === undefined || drawn !== this.hashChunk(nodes);
+  }
+
+  /** 画一个分块时用到的全部内容；两次相同，画出来就一样。 */
+  private hashChunk(nodes: readonly RoadNode[]): number {
+    return nodes.reduce(
+      (mixed, node) =>
+        hashNode(mixed, node, this.plan, this.statusByTile.get(node.key) ?? 'active'),
+      HASH_SEED,
     );
-  }
-
-  /** 这些点里和上次画的不一样的，在哪些分块。 */
-  private compareLooks(keys: readonly number[]): Set<number> {
-    const { plan, looks } = this;
-    const changed = new Set<number>();
-    for (const key of keys) {
-      const node = plan.network.nodes.get(key);
-      const look = node && hashNode(node, plan, this.statusByTile.get(key) ?? 'active');
-      if (looks.get(key) === look) continue;
-      if (look === undefined) looks.delete(key);
-      else looks.set(key, look);
-      changed.add(chunkOfNodeKey(key));
-    }
-    return changed;
   }
 }

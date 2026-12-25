@@ -1,17 +1,18 @@
 /** 每条进路的斑马线和停车线在哪里，以及它们让出来以后车道线从哪里开始。 */
 
-import { MAP_SIZE, TOTAL_CHUNKS } from './map-camera';
+import { ComputedMap } from './computed-map';
+import { CHUNK_TILES, CHUNKS_PER_AXIS, MAP_SIZE, TOTAL_CHUNKS } from './map-camera';
 import type { PathRange, SurfacePath } from './plane-geometry';
-import { type RoadRoute, traceRoute } from './road-center-line';
+import { type RoadRoute, ROUTE_REACH, traceRoute } from './road-center-line';
 import { RoadGraph } from './road-graph';
 import {
+  findOnward,
   isRoundabout,
-  listNodeKeysOfChunk,
+  reverseOf,
   type RoadJunction,
   type RoadLeg,
   type RoadNetwork,
   type RoadNetworkInput,
-  type RoadNode,
   type RoadSurfaceLevel,
   turnStepsBetween,
 } from './road-network';
@@ -41,7 +42,7 @@ export interface RoadApproach {
   readonly end: number;
 }
 
-/** 普通路的图，加上每条进路和车道线让出来的部分。 */
+/** 普通路的图，加上每条进路和车道线让出来的部分；后两样查到哪条腿才算哪条。 */
 export interface RoadPlan {
   readonly network: RoadNetwork;
   /** 按从路口出去的腿索引；连接段没有进路。 */
@@ -54,7 +55,7 @@ export interface RoadPlan {
   readonly markStarts: ReadonlyMap<RoadLeg, number>;
   /** 第几次改动后的结果；每改一次加一。 */
   readonly revision: number;
-  /** 每个分块里的路最近在第几次改动时重算过；没重算的分块里什么都没变。 */
+  /** 每个分块里的路最近在第几次改动时可能变过；之后没变过的分块里，算过的都还有效。 */
   readonly chunkRevisions: readonly number[];
 }
 
@@ -124,67 +125,112 @@ function resolveApproach(
   junction: RoadJunction,
   leg: RoadLeg,
   { route, start }: RoutedLeg,
-  routed: ReadonlyMap<RoadLeg, RoutedLeg>,
-): RoadApproach | null {
-  const { path, farJunctionLeg, isDeadEnd } = route;
+  far: RoutedLeg | undefined,
+): RoadApproach | undefined {
+  const { path, isDeadEnd } = route;
   const end = resolveEnd(leg, route);
   let stop = start + STOP_OFFSET;
   if (isDeadEnd && stop > end - DEAD_END_MARGIN) {
-    if (junction.kind === 'roundabout') return null;
+    if (junction.kind === 'roundabout') return undefined;
     stop = end - DEAD_END_MARGIN;
   }
-  const far = farJunctionLeg && routed.get(farJunctionLeg);
   if (far && stop + far.start + STOP_OFFSET > path.length) stop = path.length / 2;
   const hasCrossing = start + STOP_OFFSET <= stop + EPSILON;
   const crossing: PathRange | null = hasCrossing ? [start, start + CROSSING_WIDTH] : null;
   return { junction, leg, path, crossing, stop, end };
 }
 
-/** 停车线可能退到后面几格里，沿路列出每一格的车道线从多远开始。 */
-function listMarkStarts(
-  leg: RoadLeg,
-  { spans }: RoadRoute,
-  markStart: number,
-): (readonly [RoadLeg, number])[] {
-  const cleared: (readonly [RoadLeg, number])[] = [[leg, markStart]];
-  for (const { entry, range } of spans) {
-    if (markStart <= range[0]) break;
-    cleared.push([entry, markStart - range[0]]);
+/** 顺着 `leg` 走到前面最近的路口，返回从那个路口朝这边来的腿；太远或者没有路口时没有。 */
+function findExitAhead(leg: RoadLeg): RoadLeg | undefined {
+  let last = leg;
+  let distance = leg.length;
+  let onward = findOnward(leg);
+  while (onward && distance <= ROUTE_REACH) {
+    last = onward;
+    distance += last.length;
+    onward = findOnward(last);
   }
-  return cleared;
+  return last.to.junction ? reverseOf(last) : undefined;
 }
 
-/** 这些格往四周 `CHANGE_REACH` 格以内的分块。 */
-function listChunksNear(tiles: Iterable<number>): number[] {
-  const isNear = new Array<boolean>(TOTAL_CHUNKS).fill(false);
-  const offsets = [-CHANGE_REACH, 0, CHANGE_REACH];
-  const corners = offsets.flatMap((dx) => offsets.map((dy) => ({ dx, dy })));
+/** 一个分块里变了的格子占的范围。 */
+interface TileBox {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+const chunkAxisOf = (at: number): number =>
+  Math.min(CHUNKS_PER_AXIS - 1, Math.max(0, Math.floor(at / CHUNK_TILES)));
+
+/** 这些格往四周 `CHANGE_REACH` 格以内的分块，按编号升序。 */
+function listChunksNear(tiles: readonly number[]): number[] {
+  const boxes = new Map<number, TileBox>();
   for (const tile of tiles) {
-    const tileX = tile % MAP_SIZE;
-    const tileY = Math.floor(tile / MAP_SIZE);
-    for (const { dx, dy } of corners) {
-      const x = tileX + dx;
-      const y = tileY + dy;
-      const isInside = x >= 0 && y >= 0 && x < MAP_SIZE && y < MAP_SIZE;
-      if (isInside) isNear[chunkIndexOfTile(y * MAP_SIZE + x)] = true;
-    }
+    const x = tile % MAP_SIZE;
+    const y = (tile - x) / MAP_SIZE;
+    const chunk = chunkIndexOfTile(tile);
+    const box = boxes.get(chunk) ?? { minX: x, maxX: x, minY: y, maxY: y };
+    boxes.set(chunk, box);
+    box.minX = Math.min(box.minX, x);
+    box.maxX = Math.max(box.maxX, x);
+    box.minY = Math.min(box.minY, y);
+    box.maxY = Math.max(box.maxY, y);
   }
-  return isNear.flatMap((near, chunk) => (near ? [chunk] : []));
+  const near = new Set<number>();
+  for (const { minX, maxX, minY, maxY } of boxes.values()) {
+    for (let cy = chunkAxisOf(minY - CHANGE_REACH); cy <= chunkAxisOf(maxY + CHANGE_REACH); cy += 1)
+      for (
+        let cx = chunkAxisOf(minX - CHANGE_REACH);
+        cx <= chunkAxisOf(maxX + CHANGE_REACH);
+        cx += 1
+      )
+        near.add(cy * CHUNKS_PER_AXIS + cx);
+  }
+  return [...near].sort((a, b) => a - b);
+}
+
+/** 按腿记住算过的结果，腿所在的分块变过以后重算。 */
+class LegMemo<T> {
+  private readonly known = new WeakMap<RoadLeg, { readonly value: T; readonly revision: number }>();
+  private readonly chunkRevisions: readonly number[];
+  private readonly compute: (leg: RoadLeg) => T;
+
+  constructor(chunkRevisions: readonly number[], compute: (leg: RoadLeg) => T) {
+    this.chunkRevisions = chunkRevisions;
+    this.compute = compute;
+  }
+
+  get(leg: RoadLeg): T {
+    const revision = this.chunkRevisions[chunkIndexOfTile(leg.from.tile)] ?? 0;
+    const known = this.known.get(leg);
+    if (known?.revision === revision) return known.value;
+    const value = this.compute(leg);
+    this.known.set(leg, { value, revision });
+    return value;
+  }
 }
 
 /**
- * 随道路变化更新普通路的几何，只重算变了的一片。
+ * 随道路变化更新普通路的几何：图马上改好，进路和车道线等用到时才算，算过的留到附近的路变了为止。
  *
  * 每次更新给出新的 `plan`，没变的点、腿和进路还是原来的对象。
  */
 export class RoadPlanner {
   private readonly graph: RoadGraph;
-  private readonly routed = new Map<RoadLeg, RoutedLeg>();
-  private readonly approaches = new Map<RoadLeg, RoadApproach>();
-  private readonly markStarts = new Map<RoadLeg, number>();
-  /** 每条进路让开了哪些格的车道线，重算时先收回。 */
-  private readonly cleared = new Map<RoadLeg, readonly RoadLeg[]>();
   private readonly chunkRevisions = new Array<number>(TOTAL_CHUNKS).fill(0);
+  private readonly routed = new LegMemo(this.chunkRevisions, (leg) => this.routeExit(leg));
+  private readonly resolved = new LegMemo(this.chunkRevisions, (leg) => this.resolveExit(leg));
+  private readonly marked = new LegMemo(this.chunkRevisions, (leg) => this.findMarkStart(leg));
+  private readonly approaches = new ComputedMap(
+    (leg: RoadLeg) => this.resolved.get(leg),
+    () => this.listLegs(),
+  );
+  private readonly markStarts = new ComputedMap(
+    (leg: RoadLeg) => this.marked.get(leg),
+    () => this.listLegs(),
+  );
   private revision = 0;
   private current: RoadPlan;
 
@@ -199,16 +245,10 @@ export class RoadPlanner {
 
   /** 按最新的道路更新；普通路没变时还是原来的 `plan`。 */
   update(input: Omit<RoadNetworkInput, 'levelOf'>): RoadPlan {
-    const { tiles, droppedLegs } = this.graph.update(input);
-    const chunks = listChunksNear(tiles);
+    const chunks = listChunksNear(this.graph.update(input));
     if (chunks.length === 0) return this.current;
     this.revision += 1;
     for (const chunk of chunks) this.chunkRevisions[chunk] = this.revision;
-    for (const leg of droppedLegs) this.forget(leg);
-    const { nodes } = this.graph.network;
-    this.resolve(
-      chunks.flatMap((chunk) => listNodeKeysOfChunk(chunk).flatMap((key) => nodes.get(key) ?? [])),
-    );
     this.current = this.publish();
     return this.current;
   }
@@ -218,43 +258,42 @@ export class RoadPlanner {
     return { network: this.graph.network, approaches, markStarts, revision, chunkRevisions };
   }
 
-  private forget(leg: RoadLeg): void {
-    for (const entry of this.cleared.get(leg) ?? []) this.markStarts.delete(entry);
-    this.cleared.delete(leg);
-    this.routed.delete(leg);
-    this.approaches.delete(leg);
+  private listLegs(): RoadLeg[] {
+    return [...this.current.network.nodes.values()].flatMap(({ legs }) => legs);
   }
 
-  private resolve(nodes: readonly RoadNode[]): void {
-    const { innerLegs } = this.graph.network;
-    const exits: RoadLeg[] = [];
-    for (const { legs, junction } of nodes) {
-      for (const leg of legs) {
-        this.forget(leg);
-        if (junction && !innerLegs.has(leg)) exits.push(leg);
-      }
-    }
-    for (const leg of exits) {
-      const route = traceRoute(leg);
-      this.routed.set(leg, { route, start: findCrossingStart(leg, route) });
-    }
-    for (const leg of exits) this.resolveExit(leg);
+  /** 从路口出去的腿才有路线，连接段没有。 */
+  private routeExit(leg: RoadLeg): RoutedLeg | undefined {
+    if (!leg.from.junction || this.current.network.innerLegs.has(leg)) return undefined;
+    const route = traceRoute(leg);
+    return { route, start: findCrossingStart(leg, route) };
   }
 
-  private resolveExit(leg: RoadLeg): void {
-    const routedLeg = this.routed.get(leg);
+  private resolveExit(leg: RoadLeg): RoadApproach | undefined {
     const { junction } = leg.from;
-    if (!routedLeg || !junction) return;
-    const approach = resolveApproach(junction, leg, routedLeg, this.routed);
-    if (approach) this.approaches.set(leg, approach);
+    const routed = this.routed.get(leg);
+    if (!junction || !routed) return undefined;
+    const { farJunctionLeg } = routed.route;
+    const far = farJunctionLeg ? this.routed.get(farJunctionLeg) : undefined;
+    return resolveApproach(junction, leg, routed, far);
+  }
+
+  /** 从路口出去的腿自己让开；停车线可能退到后面几格里，那几格也让开。 */
+  private findMarkStart(leg: RoadLeg): number | undefined {
+    if (leg.from.junction) return this.measureClearance(leg);
+    const exit = findExitAhead(leg);
+    const clearance = exit && this.measureClearance(exit);
+    if (!exit || clearance === undefined) return undefined;
+    const span = this.routed.get(exit)?.route.spans.find(({ entry }) => entry === leg);
+    return span && clearance > span.range[0] ? clearance - span.range[0] : undefined;
+  }
+
+  /** 从路口中心往外多远以内没有车道线。 */
+  private measureClearance(exit: RoadLeg): number | undefined {
+    if (!this.routed.get(exit)) return undefined;
+    const approach = this.approaches.get(exit);
     // 太短的断头路整条都在环岛里面，上面什么线都不画
-    const markStart = approach ? approach.stop + MARK_GAP : Number.POSITIVE_INFINITY;
-    const cleared = listMarkStarts(leg, routedLeg.route, markStart);
-    for (const [entry, start] of cleared) this.markStarts.set(entry, start);
-    this.cleared.set(
-      leg,
-      cleared.map(([entry]) => entry),
-    );
+    return approach ? approach.stop + MARK_GAP : Number.POSITIVE_INFINITY;
   }
 }
 

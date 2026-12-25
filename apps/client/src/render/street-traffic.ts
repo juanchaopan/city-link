@@ -24,22 +24,26 @@ function tileAcross({ to, direction }: RoadLeg): number {
 /** 从一格往一个方向走的一步。 */
 const stepOf = (tile: number, direction: number): number => tile * DIRECTION_COUNT + direction;
 
-/** 路段依次走过的每一步；有不是走到邻格的，返回 null。 */
-function listSteps(tiles: Uint16Array): number[] | null {
-  const steps: number[] = [];
-  for (let i = 1; i < tiles.length; i += 1) {
-    const from = tiles[i - 1] ?? 0;
-    const direction = DIRECTION_STEPS.indexOf((tiles[i] ?? 0) - from);
-    if (direction < 0) return null;
-    steps.push(stepOf(from, direction));
-  }
-  return steps;
+/** 路段走到第 `i` 格的那一步；不是从邻格走过来的，返回 -1。 */
+function stepInto(tiles: Uint16Array, i: number): number {
+  const from = tiles[i - 1] ?? 0;
+  const direction = DIRECTION_STEPS.indexOf((tiles[i] ?? 0) - from);
+  return direction < 0 ? -1 : stepOf(from, direction);
 }
 
 function reverseStep(step: number): number {
   const direction = step % DIRECTION_COUNT;
   const tile = (step - direction) / DIRECTION_COUNT + (DIRECTION_STEPS[direction] ?? 0);
   return stepOf(tile, (direction + DIRECTION_COUNT / 2) % DIRECTION_COUNT);
+}
+
+/** 这一步走的是不是普通路。 */
+function isOnRoad({ network: { nodes } }: RoadPlan, step: number): boolean {
+  const direction = step % DIRECTION_COUNT;
+  const node = nodes.get((step - direction) / DIRECTION_COUNT);
+  if (!node) return false;
+  for (const leg of node.legs) if (leg.direction === direction) return true;
+  return false;
 }
 
 /** 最新一份交通结果，分成普通路上的每一步，和高速、匝道的车道。 */
@@ -55,28 +59,14 @@ export class StreetTraffic {
   private freeByKey: ReadonlyMap<string, TrafficLane> = new Map();
 
   /** 每一步都在普通路上的路段归普通路；同一步有两段时，后面的是上层的高架。 */
-  update(
-    { network: { nodes } }: RoadPlan,
-    links: readonly TrafficLinkPath[],
-    services: readonly BusService[],
-  ): void {
+  update(plan: RoadPlan, links: readonly TrafficLinkPath[], services: readonly BusService[]): void {
     this.version += 1;
     this.links = links;
     this.services = services;
     this.linkOfStep.fill(0);
-    const isRoadStep = (step: number): boolean => {
-      if (this.linkOfStep[step] !== 0) return false;
-      const direction = step % DIRECTION_COUNT;
-      const legs = nodes.get((step - direction) / DIRECTION_COUNT)?.legs;
-      return legs?.some((leg) => leg.direction === direction) ?? false;
-    };
     const freeLinks = links.filter(({ tiles }, i) => {
-      const steps = listSteps(tiles);
-      if (!steps?.every(isRoadStep)) return true;
-      for (const step of steps) {
-        this.linkOfStep[step] = i + 1;
-        this.linkOfStep[reverseStep(step)] = -(i + 1);
-      }
+      if (!this.isFreeOnRoad(plan, tiles)) return true;
+      this.claimSteps(tiles, i + 1);
       return false;
     });
     this.freeLanes = buildTrafficLanes(freeLinks);
@@ -105,5 +95,22 @@ export class StreetTraffic {
       .filter((node): node is RoadNode => node !== undefined && node.key === node.tile)
       .map(({ tile }) => tile);
     return { load, capacity, busTrips: countBusTrips(tiles, this.services) };
+  }
+
+  /** 每一步都走在普通路上，而且还没有归给别的路段。 */
+  private isFreeOnRoad(plan: RoadPlan, tiles: Uint16Array): boolean {
+    for (let i = 1; i < tiles.length; i += 1) {
+      const step = stepInto(tiles, i);
+      if (step < 0 || this.linkOfStep[step] !== 0 || !isOnRoad(plan, step)) return false;
+    }
+    return true;
+  }
+
+  private claimSteps(tiles: Uint16Array, index: number): void {
+    for (let i = 1; i < tiles.length; i += 1) {
+      const step = stepInto(tiles, i);
+      this.linkOfStep[step] = index;
+      this.linkOfStep[reverseStep(step)] = -index;
+    }
   }
 }

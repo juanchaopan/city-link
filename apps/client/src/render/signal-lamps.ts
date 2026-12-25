@@ -15,13 +15,14 @@ type KnownPosts = WeakMap<RoadApproach, SignalPost | null>;
 
 /** 一个分块里的灯杆。 */
 interface ChunkLamps {
-  readonly plan: RoadPlan | null;
+  /** 按第几次改动后的路算的。 */
+  readonly revision: number;
   /** 灯杆的全部内容；两次相同，画出来就一样。 */
   readonly look: string;
   readonly props: readonly StreetProp[];
 }
 
-const NO_LAMPS: ChunkLamps = { plan: null, look: '[]', props: [] };
+const NO_LAMPS: ChunkLamps = { revision: 0, look: '[]', props: [] };
 
 /** 一个分块连同四周一圈分块；灯杆可能立在路口隔壁的分块里。 */
 export function listChunksAround(chunkIdx: number): number[] {
@@ -62,15 +63,11 @@ export function createPostFinder(
   };
 }
 
-function groupApproachesByChunk({ approaches }: RoadPlan): Map<number, RoadApproach[]> {
-  const byChunk = new Map<number, RoadApproach[]>();
-  for (const [leg, approach] of approaches) {
-    const chunkIdx = chunkIndexOfTile(leg.from.tile);
-    const list = byChunk.get(chunkIdx) ?? [];
-    byChunk.set(chunkIdx, list);
-    list.push(approach);
-  }
-  return byChunk;
+/** 从一个分块里的路口出去的进路。 */
+function listApproachesIn({ network, approaches }: RoadPlan, chunkIdx: number): RoadApproach[] {
+  return (network.nodesByChunk[chunkIdx] ?? [])
+    .filter(({ junction }) => junction)
+    .flatMap(({ legs }) => legs.flatMap((leg) => approaches.get(leg) ?? []));
 }
 
 /** 红绿灯图层的内容；画在楼的图层里，这里只管灯在哪里、亮什么颜色。 */
@@ -79,13 +76,11 @@ export class SignalLamps implements StreetPropSource {
   private readonly posts: KnownPosts = new WeakMap();
   private readonly lampsByChunk = new Map<number, ChunkLamps>();
   private plan: RoadPlan | null = null;
-  private approachesByChunk = new Map<number, RoadApproach[]>();
   private findPost: ReturnType<typeof createPostFinder> = () => null;
 
   setPlan(plan: RoadPlan): void {
     if (plan === this.plan) return;
     this.plan = plan;
-    this.approachesByChunk = groupApproachesByChunk(plan);
     this.findPost = createPostFinder(plan, this.posts);
   }
 
@@ -97,11 +92,14 @@ export class SignalLamps implements StreetPropSource {
   listProps(chunkIdx: number): readonly StreetProp[] {
     const { plan } = this;
     const known = this.lampsByChunk.get(chunkIdx) ?? NO_LAMPS;
-    if (known.plan === plan) return known.props;
-    const posts = this.listPosts(chunkIdx);
+    if (!plan) return known.props;
+    const chunks = listChunksAround(chunkIdx);
+    const changedAt = Math.max(...chunks.map((chunk) => plan.chunkRevisions[chunk] ?? 0));
+    if (changedAt <= known.revision) return known.props;
+    const posts = this.listPosts(plan, chunks, chunkIdx);
     const look = JSON.stringify(posts);
     const props = look === known.look ? known.props : posts.map((post) => this.createProp(post));
-    this.lampsByChunk.set(chunkIdx, { plan, look, props });
+    this.lampsByChunk.set(chunkIdx, { revision: plan.revision, look, props });
     return props;
   }
 
@@ -109,9 +107,10 @@ export class SignalLamps implements StreetPropSource {
     this.textures.destroy();
   }
 
-  private listPosts(chunkIdx: number): SignalPost[] {
-    return listChunksAround(chunkIdx)
-      .flatMap((around) => this.approachesByChunk.get(around) ?? [])
+  /** 立在 `chunkIdx` 里的灯杆，它们的路口在 `chunks` 里。 */
+  private listPosts(plan: RoadPlan, chunks: readonly number[], chunkIdx: number): SignalPost[] {
+    return chunks
+      .flatMap((chunk) => listApproachesIn(plan, chunk))
       .flatMap((approach) => this.findPost(approach) ?? [])
       .filter((post) => chunkOfPost(post) === chunkIdx)
       .sort((a, b) => a.base.y - b.base.y || a.base.x - b.base.x);

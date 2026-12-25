@@ -140,11 +140,21 @@ export interface StreetVehicle {
   vanishMs: number | null;
 }
 
-/** 全部路和路口；道路变了就换新的一份，没变的路和路口在新旧两份里是同一个对象。 */
+/**
+ * 全部路和路口；道路变了就换新的一份，没变的路和路口在新旧两份里是同一个对象。
+ *
+ * 路口和每条路的细节都在用到时才算：车只在视野里开，用得到的是一小片。
+ */
 export interface StreetNetwork {
   readonly runs: readonly StreetRun[];
   readonly runsByKey: ReadonlyMap<string, StreetRun>;
   readonly crossings: ReadonlyMap<string, StreetCrossing>;
+  /** 和上一份路网比，接着的路变过的路口。 */
+  readonly changedCrossingKeys: Iterable<string>;
+  /** 已经有车用到过的路口；别的都还是空的。 */
+  listUsedCrossings(): Iterable<StreetCrossing>;
+  /** 外框碰到 `bounds` 的路，次序和 `runs` 一样。 */
+  listRunsIn(bounds: WorldBounds): readonly StreetRun[];
   /** 最新的路网里，从一个点开到相邻一点的是哪条路。 */
   findRunAt(fromNode: number, toNode: number): StreetRun | undefined;
 }

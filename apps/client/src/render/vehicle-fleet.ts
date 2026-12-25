@@ -5,7 +5,7 @@ import type { WorldBounds } from './map-camera';
 import { EMPTY_NETWORK } from './street-network';
 import type { StreetNetwork, StreetRun, StreetVehicle } from './street-types';
 import type { TrackPose } from './track-path';
-import { expandBounds, isInBounds, touchesBounds } from './traffic-paths';
+import { expandBounds, isInBounds } from './traffic-paths';
 import { holdChangedCrossings, migrateVehicles } from './vehicle-migration';
 import { detachVehicle, moveVehicle, poseOfVehicle } from './vehicle-motion';
 import { avoidBlockedExit, pickNextRun, type Random, refreshRoute } from './vehicle-routes';
@@ -118,7 +118,7 @@ export class VehicleFleet {
   refill(): void {
     this.keep(() => false);
     this.fading = [];
-    for (const crossing of this.network.crossings.values()) {
+    for (const crossing of this.network.listUsedCrossings()) {
       crossing.opensAtMs = Number.NEGATIVE_INFINITY;
     }
     this.spawn(this.targetCount * REFILL_TRIES);
@@ -204,11 +204,10 @@ export class VehicleFleet {
     for (const vehicle of kept) refreshRoute(vehicle, network.runsByKey, this.random);
   }
 
-  /** 负荷读到时才算，所以先看在不在视野里。 */
   private refreshVisibleRuns(): void {
     const { bounds } = this;
     this.visibleRuns = bounds
-      ? this.network.runs.filter((run) => touchesBounds(bounds, run.bounds) && run.traffic.load > 0)
+      ? this.network.listRunsIn(bounds).filter(({ traffic }) => traffic.load > 0)
       : [];
     this.targetCount = countVehiclesForRuns(this.visibleRuns);
   }

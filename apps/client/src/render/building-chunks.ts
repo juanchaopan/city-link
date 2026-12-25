@@ -8,7 +8,7 @@ import type {
   ReadonlyRoadRenderSnapshot,
 } from '../game/city-sim-bridge';
 import { chunkIndexOfBuilding, drawDetailedBuilding } from './building-draw';
-import type { ChunkCoord } from './chunk-atlas';
+import type { ChunkCoord, ChunkReach, ScreenTest } from './chunk-bounds';
 import { ChunkedGraphics } from './chunked-graphics';
 import {
   chunkIndexOfFacility,
@@ -50,6 +50,8 @@ export interface BuildingIndex {
   readonly facilityCount: number;
 }
 
+/** 楼按左上角的格子归分块，只往东、往南伸出去；高度算上屋顶的烟囱和尖塔。 */
+export const BUILDING_REACH: ChunkReach = { tilesBefore: 0, tilesAfter: 3, rise: 84 };
 const NO_PROPS: readonly StreetProp[] = [];
 
 const compareDepth = ({ item: a }: ChunkDrawEntry, { item: b }: ChunkDrawEntry): number =>
@@ -80,13 +82,17 @@ function isBehind({ x, y }: StreetProp, { anchorX, anchorY, width, depth }: Foot
   return x < anchorX + width - 0.5 && y < anchorY + depth - 0.5;
 }
 
+/** 占地大到可能伸出分块比 `BUILDING_REACH` 还远，屏幕判断照看不到。 */
+const isWide = ({ item: { width, depth } }: ChunkDrawEntry): boolean =>
+  Math.max(width, depth) - 1 > BUILDING_REACH.tilesAfter;
+
 /** 画一座设施；车站没完工时和其他设施一样画工地底板。 */
 function drawFacility(g: Graphics, terrain: TerrainData, fac: ReadonlyFacilityRenderItem): void {
   if (isStationFacility(fac) && fac.status !== 'constructing') drawStation(g, terrain, fac);
   else drawDetailedFacility(g, terrain, fac);
 }
 
-/** 全部楼的分块；看得见的脏块，和灯杆变了样的块才重画。 */
+/** 全部楼的分块；脏块和灯杆变了样的块，露出来时才重画。 */
 export class BuildingChunks {
   private readonly terrain: TerrainData;
   private readonly graphics = new ChunkedGraphics('city-building-built-chunks');
@@ -95,6 +101,8 @@ export class BuildingChunks {
   private readonly drawnProps = new Map<number, readonly StreetProp[]>();
   private index: BuildingIndex = indexBuildings(null);
   private props: StreetPropSource = { listProps: () => NO_PROPS };
+  /** 屏幕外面挨着的分块，趁空先画好。 */
+  private upcoming: readonly number[] = [];
   private visibleCount = 0;
 
   constructor(terrain: TerrainData) {
@@ -134,23 +142,42 @@ export class BuildingChunks {
   hide(): void {
     this.view.visible = false;
     this.visibleCount = 0;
+    this.upcoming = [];
   }
 
-  show(visibleChunks: readonly ChunkCoord[]): void {
+  /** 画好并显示落在屏幕上的分块，其余的留给 `prepareNext`。 */
+  show(nearbyChunks: readonly ChunkCoord[], isOnScreen: ScreenTest = () => true): void {
     this.view.visible = true;
-    const visible = new Set(visibleChunks.map(({ index }) => index));
-    for (const chunkIdx of visible) {
-      const props = this.props.listProps(chunkIdx);
-      const hasNewProps = props !== (this.drawnProps.get(chunkIdx) ?? NO_PROPS);
-      if (this.dirtyChunks.delete(chunkIdx) || hasNewProps) this.redraw(chunkIdx, props);
+    const shown = new Set<number>();
+    const upcoming: number[] = [];
+    for (const { index } of nearbyChunks) {
+      const hasWide = this.index.byChunk.get(index)?.some(isWide);
+      if (hasWide || isOnScreen(index, BUILDING_REACH)) shown.add(index);
+      else upcoming.push(index);
     }
-    this.graphics.showOnly((chunkIdx) => visible.has(chunkIdx));
-    this.visibleCount = [...this.graphics.chunks].filter((idx) => visible.has(idx)).length;
+    for (const chunkIdx of shown) this.refresh(chunkIdx);
+    this.upcoming = upcoming;
+    this.graphics.showOnly((chunkIdx) => shown.has(chunkIdx));
+    this.visibleCount = [...this.graphics.chunks].filter((idx) => shown.has(idx)).length;
+  }
+
+  /** 画好屏幕外的一个分块，返回有没有画。 */
+  prepareNext(): boolean {
+    return this.upcoming.some((chunkIdx) => this.refresh(chunkIdx));
   }
 
   destroy(): void {
     this.dirtyChunks.clear();
     this.graphics.destroy();
+  }
+
+  /** 变了样的分块重画，返回有没有画。 */
+  private refresh(chunkIdx: number): boolean {
+    const props = this.props.listProps(chunkIdx);
+    const hasNewProps = props !== (this.drawnProps.get(chunkIdx) ?? NO_PROPS);
+    if (!this.dirtyChunks.delete(chunkIdx) && !hasNewProps) return false;
+    this.redraw(chunkIdx, props);
+    return true;
   }
 
   private redraw(chunkIdx: number, props: readonly StreetProp[]): void {

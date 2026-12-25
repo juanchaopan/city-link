@@ -9,6 +9,7 @@ import {
   type SurfacePolygon,
 } from './plane-geometry';
 import type { RoadApproach, RoadPlan } from './road-approach';
+import { isStraightThrough } from './road-center-line';
 import { cornerNodeKey, type RoadNode } from './road-network';
 import { buildNodeOutlines } from './road-outline';
 import { RING_SPEC, ROAD_SECTION } from './road-spec';
@@ -37,35 +38,43 @@ const RETREAT_STEP = 0.04;
 const RETREAT_LIMIT = 1.4;
 /** 路口的车道最远伸到这么多格外。 */
 const NEARBY_TILES = 2;
+/** 直着穿过一格的路，车道离这一格的中心不超过这么远：斜着走半格，再加半个路宽。 */
+const STRAIGHT_REACH = 1;
 
 const DECK_WIDTH = {
   halfWidthOf: (kind: RoadNode['kind']) => ROAD_SECTION[kind].deckHalf,
   ringHalfWidth: RING_SPEC.deckHalf,
 };
 
-/** 查一点离最近的车道有多远；每格的轮廓只算一次。 */
-function createDeckProbe({ network }: RoadPlan): (point: PlaneVector) => number {
+/** 一格的车道会不会伸到这一点；直路的够不到时，轮廓就不用算。 */
+function mayReach({ x, y, legs: [a, b, ...others] }: RoadNode, point: PlaneVector): boolean {
+  const isStraight = a && b && others.length === 0 && isStraightThrough(a, b);
+  return !isStraight || Math.hypot(point.x - x, point.y - y) < STRAIGHT_REACH + DECK_CLEARANCE;
+}
+
+/** 查一点是不是压着车道，或者离车道太近；每格的轮廓只算一次。 */
+function createDeckProbe({ network }: RoadPlan): (point: PlaneVector) => boolean {
   const outlines = new Map<RoadNode, readonly SurfacePolygon[]>();
   const outlinesOf = (node: RoadNode): readonly SurfacePolygon[] => {
     const known = outlines.get(node) ?? buildNodeOutlines(node, DECK_WIDTH);
     outlines.set(node, known);
     return known;
   };
+  const isNearNode = (key: number, point: PlaneVector): boolean => {
+    const node = network.nodes.get(key);
+    if (!node || !mayReach(node, point)) return false;
+    return outlinesOf(node).some((polygon) => distanceToPolygon(point, polygon) < DECK_CLEARANCE);
+  };
   return (point) => {
     const x = Math.round(point.x);
     const y = Math.round(point.y);
-    let nearest = Number.POSITIVE_INFINITY;
     for (let ty = y - NEARBY_TILES; ty <= y + NEARBY_TILES; ty += 1) {
       for (let tx = x - NEARBY_TILES; tx <= x + NEARBY_TILES; tx += 1) {
         const tile = ty * MAP_SIZE + tx;
-        for (const key of [tile, cornerNodeKey(tile)]) {
-          const node = network.nodes.get(key);
-          const polygons = node ? outlinesOf(node) : [];
-          nearest = polygons.reduce((d, p) => Math.min(d, distanceToPolygon(point, p)), nearest);
-        }
+        if (isNearNode(tile, point) || isNearNode(cornerNodeKey(tile), point)) return true;
       }
     }
-    return nearest;
+    return false;
   };
 }
 
@@ -92,14 +101,14 @@ function standAt({ path }: RoadApproach, along: number, reach: number): SignalPo
  * 环岛没有红绿灯，返回 null；四周都是车道、哪里都站不下时也是 null。
  */
 export function createPoleLocator(plan: RoadPlan): (approach: RoadApproach) => SignalPole | null {
-  const distanceToDeck = createDeckProbe(plan);
+  const isNearDeck = createDeckProbe(plan);
   return (approach) => {
     if (approach.junction.kind === 'roundabout') return null;
     const nearest = approach.stop + POLE_GAP;
     for (let retreat = 0; retreat <= RETREAT_LIMIT; retreat += RETREAT_STEP) {
       for (const lateral of listLaterals(approach)) {
         const pole = standAt(approach, nearest + retreat, lateral);
-        if (distanceToDeck(pole.base) >= DECK_CLEARANCE) return pole;
+        if (!isNearDeck(pole.base)) return pole;
       }
     }
     return null;

@@ -170,10 +170,14 @@ export function holdChangedCrossings(
   next: StreetNetwork,
   { lost, untilMs }: { readonly lost: readonly LostVehicle[]; readonly untilMs: number },
 ): void {
-  const emptied = new Set(lost.map(({ crossingKey }) => crossingKey));
-  for (const crossing of next.crossings.values()) {
-    const before = previous.crossings.get(crossing.key);
-    const isSame = before?.signature === crossing.signature && !emptied.has(crossing.key);
+  const emptied = new Set(lost.flatMap(({ crossingKey }) => crossingKey ?? []));
+  for (const key of new Set([...next.changedCrossingKeys, ...emptied])) {
+    const before = previous.crossings.get(key);
+    // 没有车要等，也没有放行的时刻要接过来
+    if (!before && lost.length === 0) continue;
+    const crossing = next.crossings.get(key);
+    if (!crossing) continue;
+    const isSame = before?.signature === crossing.signature && !emptied.has(key);
     if (isSame) crossing.opensAtMs = before.opensAtMs;
     else if (lost.length > 0) crossing.opensAtMs = untilMs;
   }
