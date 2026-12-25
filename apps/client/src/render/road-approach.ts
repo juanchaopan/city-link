@@ -3,12 +3,10 @@
 import { ComputedMap } from './computed-map';
 import { CHUNK_TILES, CHUNKS_PER_AXIS, MAP_SIZE, TOTAL_CHUNKS } from './map-camera';
 import type { PathRange, SurfacePath } from './plane-geometry';
-import { type RoadRoute, ROUTE_REACH, traceRoute } from './road-center-line';
+import { findJunctionAhead, type RoadRoute, traceRoute } from './road-center-line';
 import { RoadGraph } from './road-graph';
 import {
-  findOnward,
   isRoundabout,
-  reverseOf,
   type RoadJunction,
   type RoadLeg,
   type RoadNetwork,
@@ -140,19 +138,6 @@ function resolveApproach(
   return { junction, leg, path, crossing, stop, end };
 }
 
-/** 顺着 `leg` 走到前面最近的路口，返回从那个路口朝这边来的腿；太远或者没有路口时没有。 */
-function findExitAhead(leg: RoadLeg): RoadLeg | undefined {
-  let last = leg;
-  let distance = leg.length;
-  let onward = findOnward(leg);
-  while (onward && distance <= ROUTE_REACH) {
-    last = onward;
-    distance += last.length;
-    onward = findOnward(last);
-  }
-  return last.to.junction ? reverseOf(last) : undefined;
-}
-
 /** 一个分块里变了的格子占的范围。 */
 interface TileBox {
   minX: number;
@@ -281,7 +266,7 @@ export class RoadPlanner {
   /** 从路口出去的腿自己让开；停车线可能退到后面几格里，那几格也让开。 */
   private findMarkStart(leg: RoadLeg): number | undefined {
     if (leg.from.junction) return this.measureClearance(leg);
-    const exit = findExitAhead(leg);
+    const exit = findJunctionAhead(leg)?.exit;
     const clearance = exit && this.measureClearance(exit);
     if (!exit || clearance === undefined) return undefined;
     const span = this.routed.get(exit)?.route.spans.find(({ entry }) => entry === leg);

@@ -1,6 +1,7 @@
 /** 建造预览旁边的价格气泡：画出来，并找一个不挡住路口图标的位置。 */
 
 import { Container, Graphics, Rectangle } from 'pixi.js';
+import { DEFAULT_MARKER_HIT_RADIUS_PX } from '../../render/road-preview-markers';
 import type { Point2D } from '../overlay';
 import { createText } from '../text';
 import { tokens } from '../tokens';
@@ -12,8 +13,8 @@ const { color, fontSize, radius } = tokens;
 const BUBBLE_EDGE_PAD = 10;
 const GAP_ABOVE = 26;
 const GAP_BELOW = 24;
-/** 路口图标四周要留出来的半径，和点中图标的范围一样大。 */
-const KEEP_CLEAR_RADIUS = 22;
+/** 路口图标四周要留出来的半径：能点中图标的地方都不挡。 */
+const KEEP_CLEAR_RADIUS = DEFAULT_MARKER_HIT_RADIUS_PX;
 
 export interface PriceBubbleView {
   readonly view: Container;

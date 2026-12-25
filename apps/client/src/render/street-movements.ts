@@ -4,7 +4,7 @@ import type { WorldPoint } from './map-camera';
 import { offsetPoint } from './plane-geometry';
 import { pointAlong } from './road-center-line';
 import type { RoadLeg, RoadNetwork, RoadNode } from './road-network';
-import { ROAD_SECTION } from './road-spec';
+import { laneCenter } from './road-runs';
 import { surfaceToWorld } from './road-surface-draw';
 import { traceRingArc } from './roundabout-geometry';
 import type { LaneSlot, RingSpan, StreetLane, Turn } from './street-types';
@@ -75,8 +75,7 @@ export function findInnerRoute(
 
 /** 连接段中点上、这条车道该在的位置。 */
 function innerPose(leg: RoadLeg, slot: LaneSlot): TrackPose {
-  const [outer = 0, inner = outer] = ROAD_SECTION[leg.kind].laneCenters;
-  const lateral = slot === 'inner' ? inner : outer;
+  const lateral = laneCenter(leg, slot);
   const at = (along: number): WorldPoint =>
     surfaceToWorld(offsetPoint(pointAlong(leg, along), leg.unit, 0, lateral));
   const middle = leg.length / 2;

@@ -9,8 +9,13 @@ import {
   type SurfacePoint,
 } from './plane-geometry';
 import type { RoadPlan } from './road-approach';
-import { isStraightThrough, ROUTE_REACH, traceThroughNode } from './road-center-line';
-import { findOnward, levelAlong, reverseOf, type RoadLeg, type RoadNode } from './road-network';
+import {
+  findJunctionAhead,
+  isStraightThrough,
+  pointAlong,
+  traceThroughNode,
+} from './road-center-line';
+import { findOnward, reverseOf, type RoadLeg, type RoadNode } from './road-network';
 import { BEND_REACH, ROAD_SECTION } from './road-spec';
 import { surfaceToWorld } from './road-surface-draw';
 import type { LaneSlot, LaneTrace } from './street-types';
@@ -43,16 +48,10 @@ const EPSILON = 1e-6;
 
 /** 顺着 `first` 走到路口，路口的停车线压不压到出发的那一格。 */
 function isUnderStopLine({ approaches }: RoadPlan, first: RoadLeg): boolean {
-  let leg = first;
-  let distance = leg.length;
-  let onward = findOnward(leg);
-  while (onward && distance < ROUTE_REACH) {
-    leg = onward;
-    distance += leg.length;
-    onward = findOnward(leg);
-  }
-  const stop = leg.to.junction && approaches.get(reverseOf(leg))?.stop;
-  return typeof stop === 'number' && distance <= stop + JOINT_HALF + JOINT_CLEARANCE;
+  const ahead = findJunctionAhead(first);
+  const approach = ahead && approaches.get(ahead.exit);
+  if (!approach) return false;
+  return ahead.distance <= approach.stop + JOINT_HALF + JOINT_CLEARANCE;
 }
 
 function changesKind({ legs: [a, b] }: RoadNode): boolean {
@@ -185,11 +184,7 @@ interface RunCenter {
 }
 
 function traceCenter({ legs, first, last }: RoadRunShape): RunCenter {
-  const middle = offsetPoint(first.from, first.unit, first.length / 2);
-  const points: SurfacePoint[] = [
-    first.from,
-    { ...middle, z: levelAlong(first, first.length / 2) },
-  ];
+  const points: SurfacePoint[] = [first.from, pointAlong(first, first.length / 2)];
   const changes: { at: number; to: RoadLeg }[] = [];
   const bends: PathRange[] = [];
   let length = first.length / 2;
@@ -208,7 +203,8 @@ function traceCenter({ legs, first, last }: RoadRunShape): RunCenter {
   return { path: measureSurfacePath(points), changes, bends };
 }
 
-function laneCenter({ kind }: RoadLeg, slot: LaneSlot): number {
+/** 车道中心离路中心多远；两车道的路不分内外侧。 */
+export function laneCenter({ kind }: RoadLeg, slot: LaneSlot): number {
   const [outer = 0, inner = outer] = ROAD_SECTION[kind].laneCenters;
   return slot === 'outer' ? outer : inner;
 }

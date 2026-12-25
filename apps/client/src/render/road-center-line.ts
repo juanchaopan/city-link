@@ -13,8 +13,8 @@ import { BEND_REACH } from './road-spec';
 
 const CURVE_STEPS = 6;
 const STRAIGHT_STEPS = 4;
-/** 从路口出去只看这么远；停车线退得再远也不超过这个数的一半。 */
-export const ROUTE_REACH = 6;
+/** 顺着路找路口只看这么远；停车线退得再远也不超过这个数的一半。 */
+const ROUTE_REACH = 6;
 
 /** 沿一条腿走 `distance` 的路中心点。 */
 export function pointAlong(leg: RoadLeg, distance: number): SurfacePoint {
@@ -37,6 +37,27 @@ export function traceThroughNode(entry: RoadLeg, exit: RoadLeg): SurfacePoint[] 
     CURVE_STEPS,
   );
   return [start, ...curve, end];
+}
+
+/** 前面最近的路口。 */
+export interface JunctionAhead {
+  /** 从那个路口朝这边来的腿。 */
+  readonly exit: RoadLeg;
+  /** 从出发的那一格到路口，各条腿加起来多长。 */
+  readonly distance: number;
+}
+
+/** 顺着 `first` 走到前面最近的路口；太远或者没有路口时没有。 */
+export function findJunctionAhead(first: RoadLeg): JunctionAhead | undefined {
+  let last = first;
+  let distance = first.length;
+  let onward = findOnward(first);
+  while (onward && distance <= ROUTE_REACH) {
+    last = onward;
+    distance += last.length;
+    onward = findOnward(last);
+  }
+  return last.to.junction ? { exit: reverseOf(last), distance } : undefined;
 }
 
 /** 路线经过的一格：从 `entry` 的中点进来，在路线上占哪一段。 */
