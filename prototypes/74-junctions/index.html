@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>路口原型</title>
+<style>
+  body {
+    margin: 0;
+    padding: 8px;
+    display: grid;
+    gap: 8px;
+    width: max-content;
+    background: #20303c;
+    font: 700 15px 'Microsoft YaHei';
+  }
+  section {
+    position: relative;
+  }
+  canvas {
+    display: block;
+  }
+  b {
+    position: absolute;
+    left: 8px;
+    top: 6px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    color: #fff;
+    background: #20303ccc;
+  }
+  .bubble {
+    position: absolute;
+    left: 50%;
+    top: 40px;
+    width: 216px;
+    padding: 10px;
+    transform: translateX(-50%);
+    border: 2px solid #c9a35c;
+    border-radius: 12px;
+    color: #1f2a30;
+    background: #fdf3dc;
+  }
+  .bubble p {
+    margin: 8px 0 2px;
+    font-size: 13px;
+  }
+  .cost {
+    color: #b8372b;
+  }
+  .reason {
+    color: #7a5a2c;
+  }
+  .button {
+    margin-top: 8px;
+    padding: 8px;
+    border: 2px solid #12303d;
+    border-radius: 10px;
+    text-align: center;
+    color: #fff;
+    background: #247f96;
+  }
+  .disabled {
+    border-color: #777;
+    background: #9a9a94;
+  }
+</style>
+<script type="module">
+  import { render } from './scenes.js';
+  render(new URLSearchParams(location.search).get('page') ?? 'shapes');
+</script>
