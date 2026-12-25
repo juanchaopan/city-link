@@ -159,11 +159,3 @@ export function planRoads(input: RoadNetworkInput): RoadPlan {
   }
   return { network, approaches, markStarts };
 }
-
-/** 一个路口的全部进路，按点和方向的顺序。 */
-export function listApproaches(plan: RoadPlan, { nodes }: RoadJunction): RoadApproach[] {
-  return nodes
-    .flatMap(({ legs }) => legs)
-    .map((leg) => plan.approaches.get(leg))
-    .filter((approach) => approach !== undefined);
-}

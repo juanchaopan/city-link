@@ -56,7 +56,7 @@ function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
-export function lerpPoint(a: SurfacePoint, b: SurfacePoint, t: number): SurfacePoint {
+function lerpPoint(a: SurfacePoint, b: SurfacePoint, t: number): SurfacePoint {
   return { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t), z: lerp(a.z, b.z, t) };
 }
 
@@ -155,7 +155,7 @@ export function isInsidePolygon({ x, y }: PlaneVector, polygon: SurfacePolygon):
 }
 
 /** 点到线段的距离。 */
-export function distanceToSegment(p: PlaneVector, a: PlaneVector, b: PlaneVector): number {
+function distanceToSegment(p: PlaneVector, a: PlaneVector, b: PlaneVector): number {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   const lengthSquared = dx * dx + dy * dy;
