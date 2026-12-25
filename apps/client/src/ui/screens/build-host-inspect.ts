@@ -1,10 +1,15 @@
 /** 点地图上的东西时打开对应的气泡（D8、E1 到 E12）。 */
 
 import {
+  isIntersectionConversion,
   isRailStationFacility,
+  listTilesOfIntersectionWork,
   type MissingChannelKind,
+  ROUNDABOUT_RADIUS,
   SIM_MAP_SIZE,
   tileIndexOf,
+  tileXOf,
+  tileYOf,
 } from '@city-link/sim';
 import type { MapInspectResult } from '../../game/build-controller';
 import type { FacilityInspectDetail, ReadonlyFacilityRenderItem } from '../../game/city-sim-bridge';
@@ -45,6 +50,8 @@ import {
 import { createIntersectionBubbleContent } from './intersection-bubble';
 
 const DEFAULT_SPEEDUP_TOAST = '激励视频将于后续版本开放';
+/** 路口中心格的中心到环岛占地的边。 */
+const ROUNDABOUT_REACH_TILES = ROUNDABOUT_RADIUS + 0.5;
 
 /** 效果页让“按住”按钮停在某个进度。 */
 export interface InspectBubbleOptions {
@@ -52,6 +59,21 @@ export interface InspectBubbleOptions {
 }
 
 type Inspected<Kind extends MapInspectResult['kind']> = Extract<MapInspectResult, { kind: Kind }>;
+
+/** 工地气泡指向哪里：换路口的指向路口中心，环岛的占地整块露出来。 */
+function locateConstruction(rt: BuildHostRuntime, inspect: Inspected<'construction'>) {
+  const { constructions, intersectionWorks } = rt.simSession.getState();
+  const construction = constructions.get(inspect.constructionId);
+  if (!construction || !isIntersectionConversion(construction)) return { tile: inspect };
+  const [center = inspect.tileIndex] = listTilesOfIntersectionWork(
+    intersectionWorks,
+    construction.id,
+  );
+  return {
+    tile: { x: tileXOf(center, SIM_MAP_SIZE), y: tileYOf(center, SIM_MAP_SIZE) },
+    reachTiles: ROUNDABOUT_REACH_TILES,
+  };
+}
 
 function openConstructionBubble(
   rt: BuildHostRuntime,
@@ -74,7 +96,7 @@ function openConstructionBubble(
   );
   mountAnchoredBubble(rt, {
     kind: 'construction',
-    tile: inspect,
+    ...locateConstruction(rt, inspect),
     built: content,
     construction: { id: inspect.constructionId, content },
     hold: content,
@@ -208,7 +230,12 @@ function openIntersectionBubble(rt: BuildHostRuntime, inspect: Inspected<'inters
     rt.buildController.toggleBuiltIntersectionKind(tileIndex, resolveSimNowMs(rt));
     reopenJunctionBubble(rt, tileIndex);
   });
-  mountAnchoredBubble(rt, { kind: 'intersection', tile: inspect, built });
+  mountAnchoredBubble(rt, {
+    kind: 'intersection',
+    tile: inspect,
+    reachTiles: ROUNDABOUT_REACH_TILES,
+    built,
+  });
   rt.mapView?.setSelectedJunction(conversion);
   return true;
 }
