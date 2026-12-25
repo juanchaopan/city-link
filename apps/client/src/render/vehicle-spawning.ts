@@ -11,7 +11,7 @@ import { pickNextRun, pickWeighted, type Random } from './vehicle-routes';
 import { MIN_GAP, VEHICLE_LENGTH, type VehicleKind } from './vehicle-spec';
 
 /** 全城同时最多画多少辆。 */
-export const MAX_VEHICLES = 100;
+const MAX_VEHICLES = 100;
 /** 装满的车道上平均隔多远一辆（世界像素）。 */
 const FULL_LANE_SPACING = 40;
 /** 新出现的车前后至少空出多远。 */

@@ -1,7 +1,7 @@
 import { createMemoryServer } from '@city-link/server/memory';
 import { runSimGoldenSuite, type SimGoldenSuiteResult } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
-import { Container, Graphics } from 'pixi.js';
+import { Container, Graphics, Sprite } from 'pixi.js';
 import { createStore } from '../game/store';
 import { createWebPlatform } from '../platform/web';
 import { createStage } from '../render/stage';
@@ -33,6 +33,8 @@ import {
   JUNCTION_GALLERY_SCREENS,
   type JunctionGalleryScreenId,
 } from './junction-showcase';
+import { ROAD_GALLERY_SCREENS, type RoadGalleryScreenId } from './road-sheets';
+import { buildRoadSheetShowcase, type CaptureView } from './road-showcase';
 import {
   buildServiceGalleryShowcase,
   SERVICE_GALLERY_SCREENS,
@@ -64,13 +66,15 @@ type AnyGalleryScreenId =
   | ZoneGalleryScreenId
   | ServiceGalleryScreenId
   | TransportGalleryScreenId
-  | JunctionGalleryScreenId;
+  | JunctionGalleryScreenId
+  | RoadGalleryScreenId;
 
 const BUILD_SCREEN_SET = new Set<string>(BUILD_GALLERY_SCREENS);
 const ZONE_SCREEN_SET = new Set<string>(ZONE_GALLERY_SCREENS);
 const SERVICE_SCREEN_SET = new Set<string>(SERVICE_GALLERY_SCREENS);
 const TRANSPORT_SCREEN_SET = new Set<string>(TRANSPORT_GALLERY_SCREENS);
 const JUNCTION_SCREEN_SET = new Set<string>(JUNCTION_GALLERY_SCREENS);
+const ROAD_SCREEN_SET = new Set<string>(ROAD_GALLERY_SCREENS);
 
 const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   'L1',
@@ -95,6 +99,7 @@ const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   ...SERVICE_GALLERY_SCREENS,
   ...TRANSPORT_GALLERY_SCREENS,
   ...JUNCTION_GALLERY_SCREENS,
+  ...ROAD_GALLERY_SCREENS,
 ]);
 
 const SWATCH_COLORS: readonly number[] = [
@@ -245,6 +250,7 @@ function buildOverviewPage(metrics: UiLayoutMetrics, terrain: TerrainData): Cont
 function buildSelfContainedShowcase(
   screenId: AnyGalleryScreenId,
   metrics: UiLayoutMetrics,
+  capture: CaptureView,
 ): Container | null {
   if (screenId === 'S1') return buildS1EmptyStatesShowcase(metrics);
   if (screenId === 'S4') return buildS4AsyncStatesShowcase(metrics);
@@ -259,6 +265,9 @@ function buildSelfContainedShowcase(
   }
   if (JUNCTION_SCREEN_SET.has(screenId)) {
     return buildJunctionGalleryShowcase(screenId as JunctionGalleryScreenId, metrics);
+  }
+  if (ROAD_SCREEN_SET.has(screenId)) {
+    return buildRoadSheetShowcase(screenId as RoadGalleryScreenId, metrics, capture);
   }
   return null;
 }
@@ -287,12 +296,14 @@ if (!canvas) throw new Error('页面里没有 #game 画布');
 
 const platform = createWebPlatform(canvas, () => Promise.reject(new Error('效果页不访问服务端')));
 const app = await createStage(platform, tokens.color.navy);
-const { width, height } = platform.viewport();
+const { width, height, resolution } = platform.viewport();
 const metrics: UiLayoutMetrics = { width, height, ...platform.safeInsets() };
 const screenParam = parseScreenParam();
+const captureView: CaptureView = (target, frame) =>
+  new Sprite(app.renderer.generateTexture({ target, frame, resolution }));
 
 app.stage.addChild(
-  (screenParam && buildSelfContainedShowcase(screenParam, metrics)) ??
+  (screenParam && buildSelfContainedShowcase(screenParam, metrics, captureView)) ??
     (await buildTerrainShowcase(screenParam, metrics)),
 );
 

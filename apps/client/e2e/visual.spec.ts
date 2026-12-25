@@ -82,6 +82,23 @@ const GALLERY_SCREENS = [
   'city-rail-overpass-far',
   'city-metro-station',
   'city-metro-station-far',
+  'D3-roundabout',
+  'D3-roundabout-unfit',
+  'D3-on-roundabout',
+  'D7-junction',
+  'D8-junction',
+  'E8-buildings',
+  'E8-unfit',
+  'E8-roundabout',
+  'E8-no-money',
+  'F1-roundabout',
+  'F1-roundabout-bus',
+  'road-shapes-1',
+  'road-shapes-2',
+  'road-detail',
+  'road-cycle',
+  'road-slope',
+  'road-zoom',
 ] as const;
 
 async function open(page: Page, path: string) {

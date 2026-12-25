@@ -19,7 +19,7 @@ import { VehicleFleet } from './vehicle-fleet';
 import { poseOfVehicle } from './vehicle-motion';
 import { STOP_LINE_GAP, VEHICLE_LENGTH } from './vehicle-spec';
 
-export const EVERYWHERE: WorldBounds = { minX: -9e3, maxX: 9e3, minY: -9e3, maxY: 9e3 };
+const EVERYWHERE: WorldBounds = { minX: -9e3, maxX: 9e3, minY: -9e3, maxY: 9e3 };
 export const STEP_MS = 50;
 export const CENTER: Point = [40, 40];
 /** 每个方向的容量；默认派满。 */

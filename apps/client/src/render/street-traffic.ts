@@ -13,7 +13,6 @@ import {
   type TrafficLinkPath,
 } from './traffic-paths';
 
-export const NO_TRAFFIC: RunTraffic = { load: 0, capacity: 0, busTrips: 0 };
 const DIRECTION_COUNT = DIRECTION_STEPS.length;
 
 /** 从一格走一条腿到的格；中间隔着格角上的路口时，是对面的那一格。 */
@@ -85,7 +84,7 @@ export class StreetTraffic {
   }
 
   measureFreeLane(key: string): RunTraffic {
-    const { load, capacity } = this.freeByKey.get(key) ?? NO_TRAFFIC;
+    const { load = 0, capacity = 0 } = this.freeByKey.get(key) ?? {};
     return { load, capacity, busTrips: 0 };
   }
 

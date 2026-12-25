@@ -18,7 +18,7 @@ const BOX_RADIUS = 0.34;
 const MIN_ARM = 0.16;
 /** 灯头正面朝着画面的程度，不到这么多就只看得见背面。 */
 const FACING_LIMIT = 0.1;
-export const LAMP_COLOR = { pole: 0x3c5a70, box: 0x2f3238 } as const;
+const LAMP_COLOR = { pole: 0x3c5a70, box: 0x2f3238 } as const;
 
 /** 一个灯头。 */
 export interface SignalHead {
