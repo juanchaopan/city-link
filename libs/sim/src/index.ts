@@ -330,7 +330,7 @@ export type {
   UndoFacilityActionResult,
   UndoFacilityActionSuccess,
 } from './facility-actions';
-export { rebuildRoadGridAndGraph } from './road-graph';
+export { JUNCTION_MIN_LEGS, rebuildRoadGridAndGraph } from './road-graph';
 export {
   buildSnappedPolyline,
   classifyRoadPath,

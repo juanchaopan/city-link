@@ -8,7 +8,8 @@ import {
   takeRevertedIntersections,
 } from './intersection-works';
 import type { IntersectionWork } from './intersection-works';
-import { buildNormalRoadDirMap, countRoadLegs, JUNCTION_MIN_LEGS } from './road-dir-map';
+import { buildNormalRoadDirMap, countRoadLegs } from './road-dir-map';
+import { JUNCTION_MIN_LEGS } from './road-graph';
 import {
   clearIntersectionOverride,
   getIntersectionAtTile,

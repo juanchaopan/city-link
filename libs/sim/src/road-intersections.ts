@@ -12,10 +12,14 @@ import {
   countRoadLegs,
   hasDiagonalCrossAt,
   isDiagonalCrossTile,
-  JUNCTION_MIN_LEGS,
 } from './road-dir-map';
 import type { RoadDirMap } from './road-dir-map';
-import { mergeConnectedIntersectionTiles, ROAD_DIR8_DX, ROAD_DIR8_DY } from './road-graph';
+import {
+  JUNCTION_MIN_LEGS,
+  mergeConnectedIntersectionTiles,
+  ROAD_DIR8_DX,
+  ROAD_DIR8_DY,
+} from './road-graph';
 import { isRoundaboutCenter } from './roundabout-footprint';
 import {
   checkRoundaboutSite,

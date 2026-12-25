@@ -27,7 +27,7 @@ const INITIAL_EDGE_BUF = 8_192;
 const INITIAL_NODE_BUF = 4_096;
 
 /** 接了这么多条路才算路口。 */
-const JUNCTION_MIN_LEGS = 3;
+export const JUNCTION_MIN_LEGS = 3;
 
 export const ROAD_DIR8_BIT_BY_DELTA = new Uint8Array([
   1 << 0,

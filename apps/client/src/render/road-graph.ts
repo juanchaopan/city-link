@@ -1,5 +1,6 @@
 /** 随道路变化原地更新的图：只重接变了的格子和它们的邻格，别处的点和腿还是原来的对象。 */
 
+import { JUNCTION_MIN_LEGS } from '@city-link/sim';
 import { MAP_SIZE, TOTAL_CHUNKS } from './map-camera';
 import type { PlaneVector } from './plane-geometry';
 import {
@@ -55,8 +56,6 @@ const CORNER_STEPS: ReadonlyMap<number, number> = new Map([
   [NORTH_WEST, -MAP_SIZE - 1],
   [NORTH_EAST, -MAP_SIZE],
 ]);
-/** 这么多条腿才是路口。 */
-const JUNCTION_MIN_LEGS = 3;
 
 const stepOf = (direction: number): number => DIRECTION_STEPS[direction] ?? 0;
 const widest = (a: RoadKind, b: RoadKind): RoadKind => (a === 'four_lane' ? a : b);

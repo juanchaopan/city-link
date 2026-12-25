@@ -9,9 +9,6 @@ import { tileIndexOf, tileXOf, tileYOf } from './terrain-view';
 /** 格索引到八方向位掩码；没有路的格子不在里面。 */
 export type RoadDirMap = Map<number, number>;
 
-/** 接了这么多条路才算路口。 */
-export const JUNCTION_MIN_LEGS = 3;
-
 /** 一格接了几条路。 */
 export function countRoadLegs(mask: number): number {
   let count = 0;
