@@ -155,6 +155,7 @@ export function undoLastAction(
   syncDelta.moneyDelta = undoRecord.paid;
 
   for (const cId of undoRecord.createdConstructionIds) {
+    restoreConvertedForest(state, cId);
     revertIntersectionWork(state, cId);
     if (removeConstruction(state, cId)) {
       syncDelta.cancelledConstructionIds.push(cId);
@@ -164,9 +165,7 @@ export function undoLastAction(
   restoreRailSnapshots(state, undoRecord.railSnapshots, syncDelta);
   restoreTransitLineSnapshots(state, undoRecord.transitLineSnapshots, syncDelta);
   restoreFacilityAndBuildingSnapshots(state, undoRecord, syncDelta);
-  const restoredTiles = restoreForestTiles(state, undoRecord.clearedForestTiles);
-  // 换环岛清的林没有计进上报的清林格数，恢复时也不从里面减
-  syncDelta.rolledBackForestTiles = undoRecord.actionKind === 'intersection' ? 0 : restoredTiles;
+  syncDelta.rolledBackForestTiles = restoreForestTiles(state, undoRecord.clearedForestTiles);
   markRoadDerivedDirty(state);
   return { ok: true, refunded: undoRecord.paid, syncDelta };
 }
@@ -174,6 +173,17 @@ export function undoLastAction(
 /** 把这些格子恢复成森林，返回实际恢复的格数。 */
 function restoreForestTiles(state: CitySimState, tiles: readonly number[]): number {
   return tiles.filter((tile) => setForestCleared(state, tile, false)).length;
+}
+
+/**
+ * 撤销或取消换环岛时，恢复它完工时清掉的森林；别的工程不管。在工程记录去掉以前调用。
+ *
+ * 换环岛清的林没有计进上报的清林格数，所以恢复了几格也不用上报。
+ */
+function restoreConvertedForest(state: CitySimState, constructionId: number): void {
+  const work = state.constructions.get(constructionId);
+  if (!work || !isIntersectionConversion(work)) return;
+  restoreForestTiles(state, state.clearForestConstructionTiles.get(constructionId) ?? []);
 }
 
 function collectOccupiedTiles(state: CitySimState, candidateSet: ReadonlySet<number>): Set<number> {
@@ -350,8 +360,8 @@ function revertCancelledTarget(
   config: BalanceConfig,
 ): number {
   if (isIntersectionConversion(c)) {
-    // 换路口没有自己的对象，付的钱全部按剩余工期退；清掉的林没有上报过，不算进恢复的格数
-    restoreForestTiles(state, state.clearForestConstructionTiles.get(c.id) ?? []);
+    // 换路口没有自己的对象，付的钱全部按剩余工期退
+    restoreConvertedForest(state, c.id);
     return refundOf(c.paid);
   }
   if (state.transitLines.has(c.objectId)) {

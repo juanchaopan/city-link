@@ -36,7 +36,9 @@ function clearRoundaboutForest(
 }
 
 /**
- * 换路口的工程完工，换成环岛的清掉占地里的森林，返回清掉的格子；在工程记录去掉以前调用。
+ * 换路口的工程完工，换成环岛的清掉占地里的森林；在工程记录去掉以前调用。
+ *
+ * 清掉的格子记在工程上，撤销和取消时据此恢复，工程记录去掉时一起去掉。
  *
  * 只由换法触发：造价里包含的清林只有这一次。修路定下的环岛在确认时已经清过，那条路取消时退了
  * 清林费、恢复成森林的格子，不能再白清一次。
@@ -45,10 +47,11 @@ export function clearConvertedForest(
   state: CitySimState,
   terrain: SimTerrainView,
   constructionId: number,
-): number[] {
-  return listTilesOfIntersectionWork(state.intersectionWorks, constructionId)
+): void {
+  const cleared = listTilesOfIntersectionWork(state.intersectionWorks, constructionId)
     .filter((center) => state.intersectionOverrides.get(center) === 'roundabout')
     .flatMap((center) => clearRoundaboutForest(state, terrain, center));
+  if (cleared.length > 0) state.clearForestConstructionTiles.set(constructionId, cleared);
 }
 
 /** 这次动工已经登记的工程里，最晚完工的要多少秒。 */
