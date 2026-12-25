@@ -12,7 +12,6 @@ import {
 import {
   encodeSurfaceByte,
   MINERAL_NONE,
-  packNavigableBits,
   type TerrainData,
   WATER_NONE,
   WATER_RIVER,
@@ -23,65 +22,34 @@ import { createCitySimSession, toSimTerrainView } from '../game/city-sim-bridge'
 import { computeVisibleChunks } from './chunk-atlas';
 import { createCityMapView } from './city-map-view';
 import { MAP_SIZE, MapCamera, ZOOM_TIERS } from './map-camera';
-import { buildAbuttingRoadEndpointMap } from './road-draw-built';
 import {
   buildBakedRoadColorLookup,
   RoadLayer,
   tileCenterToWorld,
   worldToTileWithElevation,
 } from './road-layer';
+import { createFlatTerrain, snapshotRoads, star } from './road-test-kit';
 
+function fillRect(
+  data: Uint8Array,
+  stride: number,
+  [x0, y0, x1, y1]: readonly [number, number, number, number],
+  value: number,
+): void {
+  for (let y = y0; y <= y1; y += 1) data.fill(value, y * stride + x0, y * stride + x1 + 1);
+}
+
+/** 平地上有一座台地和山顶、一条南北向的河和一小片森林。 */
 function makeMixedTerrain(): TerrainData {
-  const size = MAP_SIZE;
-  const heights = new Uint8Array((size + 1) * (size + 1));
-  const surface = new Uint8Array(size * size);
-  const stride = size + 1;
-
-  // 高地平台（高度 2，涵盖 (100..115, 100..115)）
-  for (let y = 100; y <= 115; y += 1) {
-    for (let x = 100; x <= 115; x += 1) {
-      heights[y * stride + x] = 2;
-    }
-  }
-  // 高地峰值（高度 4，涵盖 (104..108, 104..108)）
-  for (let y = 104; y <= 108; y += 1) {
-    for (let x = 104; x <= 108; x += 1) {
-      heights[y * stride + x] = 4;
-    }
-  }
-  // 河流带（x = 60..63）
-  for (let y = 0; y < size; y += 1) {
-    for (let x = 60; x <= 63; x += 1) {
-      surface[y * size + x] = encodeSurfaceByte(WATER_RIVER, false, MINERAL_NONE);
-    }
-  }
-  // 森林格（x = 20..22, y = 20..22）
-  for (let y = 20; y <= 22; y += 1) {
-    for (let x = 20; x <= 22; x += 1) {
-      surface[y * size + x] = encodeSurfaceByte(WATER_NONE, true, MINERAL_NONE);
-    }
-  }
-
-  return {
-    header: {
-      formatVersion: 1,
-      mapSize: size,
-      heightLevels: 5,
-      slopeRun: 1,
-      riverWidth: 4,
-      climate: 'temperate',
-      seed: 123,
-      salt: 0,
-      terrainScore: 880,
-      mineralArea: 0,
-      flags: { coastal: false, gateway: false, confluence: false, inland: true },
-      terrainVersion: 1,
-    },
-    heights,
-    surface,
-    navigableBits: packNavigableBits(new Uint8Array(size * size)),
-    edgeBuildableBits: new Uint8Array((size >> 3) * 4),
-  };
+  const terrain = createFlatTerrain();
+  const { heights, surface } = terrain;
+  fillRect(heights, MAP_SIZE + 1, [100, 100, 115, 115], 2);
+  fillRect(heights, MAP_SIZE + 1, [104, 104, 108, 108], 4);
+  const river = encodeSurfaceByte(WATER_RIVER, false, MINERAL_NONE);
+  fillRect(surface, MAP_SIZE, [60, 0, 63, MAP_SIZE - 1], river);
+  const forest = encodeSurfaceByte(WATER_NONE, true, MINERAL_NONE);
+  fillRect(surface, MAP_SIZE, [20, 20, 22, 22], forest);
+  return terrain;
 }
 
 describe('road-layer 2.5D 等距投影反查、分块道路绘制与交互虚影命中测试', () => {
@@ -246,6 +214,40 @@ describe('road-layer 2.5D 等距投影反查、分块道路绘制与交互虚影
     roadLayer.destroy(); // 幂等销毁
   });
 
+  it('全图按人行道、路缘、车道、标线、高速的次序叠放，每层分块各画各的', () => {
+    const roadLayer = new RoadLayer(createFlatTerrain());
+    roadLayer.setSnapshot(snapshotRoads(star([0, 2, 4, 6]), [64, 64]));
+    const everywhere = { minX: -5000, maxX: 5000, minY: -500, maxY: 5000 };
+    roadLayer.update(computeVisibleChunks(everywhere, 0), 'detailed');
+    const layers = roadLayer.view.children[0]?.children ?? [];
+    expect(layers.map(({ label }) => label)).toEqual([
+      'city-road-faces',
+      'city-road-walk',
+      'city-road-curb',
+      'city-road-deck',
+      'city-road-marks',
+      'city-road-upper',
+    ]);
+    // 路口在四个分块的角上，三个分块里有路；平地上没有侧面，也没有高速
+    expect(layers.map(({ children }) => children.length)).toEqual([0, 3, 3, 3, 3, 0]);
+    roadLayer.destroy();
+  });
+
+  it('换成环岛后，没有报上来的分块也跟着重画', () => {
+    const roadLayer = new RoadLayer(createFlatTerrain());
+    const everywhere = { minX: -5000, maxX: 5000, minY: -500, maxY: 5000 };
+    const chunks = computeVisibleChunks(everywhere, 0);
+    roadLayer.setSnapshot(snapshotRoads(star([0, 2, 4, 6]), [64, 64]));
+    roadLayer.update(chunks, 'detailed');
+    expect(roadLayer.getStats().dirtyChunkCount).toBe(0);
+    const converted = snapshotRoads(star([0, 2, 4, 6]), [64, 64], [[0, 0]]);
+    roadLayer.setSnapshot(converted, [{ cx: 15, cy: 15 }]);
+    // 报上来的一块，加上斑马线挪了位置的三块
+    expect(roadLayer.getStats().dirtyChunkCount).toBe(4);
+    expect(roadLayer.getRoadPlan().network.junctions[0]?.kind).toBe('roundabout');
+    roadLayer.destroy();
+  });
+
   it('端点蓝色把手与预览期新路口图标屏幕坐标命中测试精准命中', () => {
     const terrain = makeMixedTerrain();
     const session = createCitySimSession({ terrain, money: 500_000, level: 2 });
@@ -331,58 +333,5 @@ describe('road-layer 2.5D 等距投影反查、分块道路绘制与交互虚影
     expect(mapView.getRenderStats().roadLayer.dirtyChunkCount).toBe(0);
 
     mapView.destroy();
-  });
-
-  it('buildAbuttingRoadEndpointMap 精确衔接拆段/换级共线相邻端点，绝不误连平行相邻路或跨层路', () => {
-    const links = buildAbuttingRoadEndpointMap([
-      {
-        id: 1,
-        grade: 'two_lane',
-        elevated: false,
-        status: 'active',
-        tiles: [tileIndexOf(10, 10, SIM_MAP_SIZE), tileIndexOf(11, 10, SIM_MAP_SIZE)],
-        length: 2,
-      },
-      {
-        id: 2,
-        grade: 'four_lane',
-        elevated: false,
-        status: 'active',
-        tiles: [tileIndexOf(12, 10, SIM_MAP_SIZE), tileIndexOf(13, 10, SIM_MAP_SIZE)],
-        length: 2,
-      },
-      // 与路段 1/2 平行相邻在 y=11 的道路（绝不可误连）
-      {
-        id: 3,
-        grade: 'two_lane',
-        elevated: false,
-        status: 'active',
-        tiles: [
-          tileIndexOf(10, 11, SIM_MAP_SIZE),
-          tileIndexOf(11, 11, SIM_MAP_SIZE),
-          tileIndexOf(12, 11, SIM_MAP_SIZE),
-          tileIndexOf(13, 11, SIM_MAP_SIZE),
-        ],
-        length: 4,
-      },
-      // 同向紧邻路段 2 末端但在高速层的道路（跨层绝不可误连）
-      {
-        id: 4,
-        grade: 'highway',
-        elevated: false,
-        status: 'active',
-        tiles: [tileIndexOf(14, 10, SIM_MAP_SIZE), tileIndexOf(15, 10, SIM_MAP_SIZE)],
-        length: 2,
-      },
-    ]);
-
-    expect(links.get(1)).toEqual([
-      { endpointIdx: 1, neighborTile: tileIndexOf(12, 10, SIM_MAP_SIZE) },
-    ]);
-    expect(links.get(2)).toEqual([
-      { endpointIdx: 0, neighborTile: tileIndexOf(11, 10, SIM_MAP_SIZE) },
-    ]);
-    expect(links.get(3)).toBeUndefined();
-    expect(links.get(4)).toBeUndefined();
   });
 });

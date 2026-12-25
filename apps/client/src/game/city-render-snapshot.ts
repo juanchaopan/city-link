@@ -154,28 +154,40 @@ function buildRoadItemsBase(state: CitySimState): ReadonlyRoadRenderItem[] {
   return items;
 }
 
+/** 按路口归好它的全部格子，每个路口内按编号升序。 */
+function groupIntersectionTiles({
+  count,
+  tileToSlot,
+}: CitySimState['intersections']): readonly (readonly number[])[] {
+  const groups = Array.from({ length: count }, (): number[] => []);
+  for (const [tile, slot] of tileToSlot) groups[slot]?.push(tile);
+  for (const tiles of groups) tiles.sort((a, b) => a - b);
+  return groups;
+}
+
 function buildIntersectionItems(state: CitySimState): ReadonlyIntersectionRenderItem[] {
   const { intersections } = state;
-  const items: ReadonlyIntersectionRenderItem[] = [];
-  for (let slot = 0; slot < intersections.count; slot += 1) {
-    const tileIndex = intersections.tileIndex[slot] ?? 0;
-    const kind: IntersectionKind =
-      (intersections.kind[slot] ?? 0) === INTERSECTION_KIND_CODE.ROUNDABOUT
-        ? 'roundabout'
-        : 'signal';
-    items.push({
-      id: intersections.id[slot] ?? 0,
-      tileIndex,
-      x: tileXOf(tileIndex, SIM_MAP_SIZE),
-      y: tileYOf(tileIndex, SIM_MAP_SIZE),
-      kind,
-      userOverride: (intersections.userOverride[slot] ?? 0) !== 0,
-      legCount: intersections.legCount[slot] ?? 0,
-      capacityPcu: intersections.capacityPcu[slot] ?? 0,
-    });
-  }
-  items.sort((a, b) => a.tileIndex - b.tileIndex);
-  return items;
+  const items = groupIntersectionTiles(intersections).map(
+    (tiles, slot): ReadonlyIntersectionRenderItem => {
+      const tileIndex = intersections.tileIndex[slot] ?? 0;
+      const kind: IntersectionKind =
+        (intersections.kind[slot] ?? 0) === INTERSECTION_KIND_CODE.ROUNDABOUT
+          ? 'roundabout'
+          : 'signal';
+      return {
+        id: intersections.id[slot] ?? 0,
+        tileIndex,
+        tiles,
+        x: tileXOf(tileIndex, SIM_MAP_SIZE),
+        y: tileYOf(tileIndex, SIM_MAP_SIZE),
+        kind,
+        userOverride: (intersections.userOverride[slot] ?? 0) !== 0,
+        legCount: intersections.legCount[slot] ?? 0,
+        capacityPcu: intersections.capacityPcu[slot] ?? 0,
+      };
+    },
+  );
+  return items.sort((a, b) => a.tileIndex - b.tileIndex);
 }
 
 interface FacilityExtrasContext {

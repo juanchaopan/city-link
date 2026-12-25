@@ -88,6 +88,8 @@ export interface ReadonlyRoadRenderItem {
 export interface ReadonlyIntersectionRenderItem {
   readonly id: number;
   readonly tileIndex: number;
+  /** 属于这个路口的全部格子，合并的大路口有好几格。 */
+  readonly tiles: readonly number[];
   readonly x: number;
   readonly y: number;
   readonly kind: IntersectionKind;
