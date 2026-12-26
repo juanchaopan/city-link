@@ -1606,6 +1606,296 @@ describe('city.sync 税率市政厅核验、经验上下限、破产保护全状
     expect(serverB.database.cities.get(cityB.cityId)?.end_reason).toBe('bankrupt');
   });
 
+  it('安全回归：破产保护下低余额 baselineRebuild 不得回退 credits_applied 以便两步重复核销旧入账洗白破产', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+    const a = await createPlayerCity(server, 'openid-bp-credits-rollback', '防回退破产城');
+    const redline = getBankruptcyRedline(1);
+    const cityDoc = mustGet(server.database.cities.get(a.cityId), 'cityDoc');
+    const staleHash = 'f'.repeat(64);
+
+    // seq=2 是一笔已核销并花光的 1_000_000 入账；旧存档 save_money 等于当前负余额但 save_credits_applied=1 < 2
+    await server.app.trade.grantCredit({
+      cityId: a.cityId,
+      source: 'ad_money',
+      sourceId: 'spent-credit-seq-2',
+      amount: 1_000_000,
+      gameDate: 1,
+      nowMs,
+    });
+    cityDoc.sync_seq = 5;
+    cityDoc.save_seq = 1;
+    cityDoc.save_hash = staleHash;
+    cityDoc.save_money = redline - 10_000;
+    cityDoc.save_credits_applied = 1;
+    cityDoc.credits_applied = 2;
+    cityDoc.money = redline - 10_000;
+    cityDoc.bankrupt_since = nowMs - 3_600_000;
+    cityDoc.bankrupt_deadline = nowMs + 11 * 3_600_000;
+    cityDoc.bankrupt_online_left = null;
+    cityDoc.last_sync_at = nowMs;
+
+    // 第 1 步：用 save_money === city.money 的旧存档发起 baselineRebuild（nextMoney === rawMoney），绝不得把 credits_applied 回退到 1
+    nowMs += 60_000;
+    const step1 = await server.call(
+      makeSyncReq(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'batch-rollback-step1',
+          syncSeq: 1,
+          clientSentAt: nowMs,
+        },
+        {
+          creditsApplied: 1,
+          baselineRebuild: {
+            saveHash: staleHash,
+            creditsApplied: 1,
+            fullChanges: emptyChanges(),
+          },
+        },
+      ),
+      'openid-bp-credits-rollback',
+    );
+    expect(step1.ok).toBe(true);
+    const afterStep1 = mustGet(server.database.cities.get(a.cityId), 'afterStep1');
+    expect(afterStep1.credits_applied).toBe(2);
+    expect(afterStep1.money).toBe(redline - 10_000);
+    expect(afterStep1.bankrupt_since).not.toBeNull();
+
+    // 第 2 步：普通 sync 上报 creditsApplied=2，不得重复核销 seq=2 洗白破产
+    nowMs += 60_000;
+    const step2 = await server.call(
+      makeSyncReq(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'batch-rollback-step2',
+          syncSeq: 6,
+          clientSentAt: nowMs,
+        },
+        { creditsApplied: 2 },
+      ),
+      'openid-bp-credits-rollback',
+    );
+    expect(step2.ok).toBe(true);
+    if (!step2.ok) return;
+    const data2 = citySyncResultSchema.parse(step2.data);
+    expect(data2.bankruptSince).not.toBeNull();
+    const afterStep2 = mustGet(server.database.cities.get(a.cityId), 'afterStep2');
+    expect(afterStep2.money).toBe(redline - 10_000);
+    expect(afterStep2.credits_applied).toBe(2);
+  });
+
+  it('安全回归：破产保护路径 A——24 分钟缓冲内连续发不同 batchId 的 part 1/2 照常扣减直至破产结束', async () => {
+    const redline = getBankruptcyRedline(1);
+    const bufferSec = BALANCE_CONFIG_V1.time.bankruptcyOfflineOnlineBufferSec;
+
+    let nowA = 1_700_200_000_000;
+    const serverA = createMemoryServer({ now: () => nowA });
+    const cityA = await createPlayerCity(serverA, 'openid-bp-part-path-a', '路径A城');
+    const docA = mustGet(serverA.database.cities.get(cityA.cityId), 'docA');
+    docA.credits_applied = 1;
+    docA.money = redline - 5_000;
+    docA.bankrupt_since = nowA - 15 * 3_600_000;
+    docA.bankrupt_deadline = nowA - 3 * 3_600_000;
+    docA.bankrupt_online_left = bufferSec;
+    docA.last_sync_at = nowA;
+
+    // 连续在 T0+300s、T0+601s、T0+700s、T0+1200s 发送 part 1/2：不得在 600s 后落入离线间隔冻结缓冲
+    const pathASteps = [
+      { deltaSec: 300, expectedLeft: 1140 },
+      { deltaSec: 301, expectedLeft: 839 },
+      { deltaSec: 99, expectedLeft: 740 },
+      { deltaSec: 500, expectedLeft: 240 },
+    ];
+    for (let i = 0; i < pathASteps.length; i += 1) {
+      const step = mustGet(pathASteps[i], `pathAStep-${String(i)}`);
+      nowA += step.deltaSec * 1_000;
+      const res = await serverA.call(
+        makeSyncReq(
+          {
+            cityId: cityA.cityId,
+            sessionId: cityA.sessionId,
+            batchId: `batch-path-a-${String(i + 1)}`,
+            syncSeq: i,
+            clientSentAt: nowA,
+          },
+          { partIndex: 1, partCount: 2 },
+        ),
+        'openid-bp-part-path-a',
+      );
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(citySyncResultSchema.parse(res.data).bankruptOnlineLeftSec).toBe(step.expectedLeft);
+    }
+
+    nowA += 240_000;
+    const pathAEnd = await serverA.call(
+      makeSyncReq(
+        {
+          cityId: cityA.cityId,
+          sessionId: cityA.sessionId,
+          batchId: 'batch-path-a-end',
+          syncSeq: pathASteps.length,
+          clientSentAt: nowA,
+        },
+        { partIndex: 1, partCount: 2 },
+      ),
+      'openid-bp-part-path-a',
+    );
+    expect(pathAEnd).toMatchObject({ ok: false, code: 'CITY_ENDED' });
+    expect(serverA.database.cities.get(cityA.cityId)?.status).toBe('ending');
+    expect(serverA.database.cities.get(cityA.cityId)?.end_reason).toBe('bankrupt');
+    expect(serverA.database.jobs.has(`city_end_${cityA.cityId}`)).toBe(true);
+  });
+
+  it('安全回归：破产保护路径 B——12h 到期后跨离线间隔持续发 part 1/2 立即转入缓冲并扣光破产结束', async () => {
+    const redline = getBankruptcyRedline(1);
+    const bufferSec = BALANCE_CONFIG_V1.time.bankruptcyOfflineOnlineBufferSec;
+
+    let nowB = 1_700_300_000_000;
+    const serverB = createMemoryServer({ now: () => nowB });
+    const cityB = await createPlayerCity(serverB, 'openid-bp-part-path-b', '路径B城');
+    const docB = mustGet(serverB.database.cities.get(cityB.cityId), 'docB');
+    docB.credits_applied = 1;
+    docB.money = redline - 5_000;
+    docB.bankrupt_since = nowB;
+    docB.bankrupt_deadline = nowB + BALANCE_CONFIG_V1.time.bankruptcyProtectionSec * 1_000;
+    docB.bankrupt_online_left = null;
+    docB.last_sync_at = nowB + 11 * 3_600_000 + 55 * 60_000;
+
+    // 12h06m 时距 last_sync_at 为 11 分钟（isOfflineGap=true），首包 part 1/2 立即转入 24 分钟缓冲
+    nowB += 12 * 3_600_000 + 6 * 60_000;
+    const pathBEnter = await serverB.call(
+      makeSyncReq(
+        {
+          cityId: cityB.cityId,
+          sessionId: cityB.sessionId,
+          batchId: 'batch-path-b-enter',
+          syncSeq: 0,
+          clientSentAt: nowB,
+        },
+        { partIndex: 1, partCount: 2 },
+      ),
+      'openid-bp-part-path-b',
+    );
+    expect(pathBEnter.ok).toBe(true);
+    if (!pathBEnter.ok) return;
+    expect(citySyncResultSchema.parse(pathBEnter.data).bankruptOnlineLeftSec).toBe(bufferSec);
+
+    const pathBSteps = [
+      { deltaSec: 400, expectedLeft: 1040 },
+      { deltaSec: 500, expectedLeft: 540 },
+      { deltaSec: 500, expectedLeft: 40 },
+    ];
+    for (let i = 0; i < pathBSteps.length; i += 1) {
+      const step = mustGet(pathBSteps[i], `pathBStep-${String(i)}`);
+      nowB += step.deltaSec * 1_000;
+      const res = await serverB.call(
+        makeSyncReq(
+          {
+            cityId: cityB.cityId,
+            sessionId: cityB.sessionId,
+            batchId: `batch-path-b-${String(i + 1)}`,
+            syncSeq: i + 1,
+            clientSentAt: nowB,
+          },
+          { partIndex: 1, partCount: 2 },
+        ),
+        'openid-bp-part-path-b',
+      );
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(citySyncResultSchema.parse(res.data).bankruptOnlineLeftSec).toBe(step.expectedLeft);
+    }
+
+    nowB += 40_000;
+    const pathBEnd = await serverB.call(
+      makeSyncReq(
+        {
+          cityId: cityB.cityId,
+          sessionId: cityB.sessionId,
+          batchId: 'batch-path-b-end',
+          syncSeq: pathBSteps.length + 1,
+          clientSentAt: nowB,
+        },
+        { partIndex: 1, partCount: 2 },
+      ),
+      'openid-bp-part-path-b',
+    );
+    expect(pathBEnd).toMatchObject({ ok: false, code: 'CITY_ENDED' });
+    expect(serverB.database.cities.get(cityB.cityId)?.status).toBe('ending');
+    expect(serverB.database.cities.get(cityB.cityId)?.end_reason).toBe('bankrupt');
+    expect(serverB.database.jobs.has(`city_end_${cityB.cityId}`)).toBe(true);
+  });
+
+  it('正确性回归：破产保护离线 15 小时后合法 2-part 分批恢复仍正常发放离线收益卡片且仅扣 1 秒缓冲', async () => {
+    const redline = getBankruptcyRedline(1);
+    const bufferSec = BALANCE_CONFIG_V1.time.bankruptcyOfflineOnlineBufferSec;
+
+    let nowC = 1_700_400_000_000;
+    const serverC = createMemoryServer({ now: () => nowC });
+    const cityC = await createPlayerCity(serverC, 'openid-bp-part-legit', '合法分批城');
+    const docC = mustGet(serverC.database.cities.get(cityC.cityId), 'docC');
+    docC.credits_applied = 1;
+    docC.money = redline - 5_000;
+    docC.bankrupt_since = nowC;
+    docC.bankrupt_deadline = nowC + BALANCE_CONFIG_V1.time.bankruptcyProtectionSec * 1_000;
+    docC.bankrupt_online_left = null;
+    docC.last_sync_at = nowC;
+    docC.verified_hours_milli = 20_000;
+    docC.verified_tax_by_class = {
+      residential: 2_000,
+      commercial: 0,
+      industrial: 0,
+      agricultural: 0,
+    };
+
+    nowC += 15 * 3_600_000;
+    const legitP1 = await serverC.call(
+      makeSyncReq(
+        {
+          cityId: cityC.cityId,
+          sessionId: cityC.sessionId,
+          batchId: 'batch-legit-p1',
+          syncSeq: 0,
+          clientSentAt: nowC,
+        },
+        { partIndex: 1, partCount: 2 },
+      ),
+      'openid-bp-part-legit',
+    );
+    expect(legitP1.ok).toBe(true);
+    if (!legitP1.ok) return;
+    const parsedP1 = citySyncResultSchema.parse(legitP1.data);
+    expect(parsedP1.bankruptOnlineLeftSec).toBe(bufferSec);
+    expect(parsedP1.offlineClaim).toBeUndefined();
+
+    nowC += 1_000;
+    const legitP2 = await serverC.call(
+      makeSyncReq(
+        {
+          cityId: cityC.cityId,
+          sessionId: cityC.sessionId,
+          batchId: 'batch-legit-p2',
+          syncSeq: 1,
+          clientSentAt: nowC,
+        },
+        { partIndex: 2, partCount: 2 },
+      ),
+      'openid-bp-part-legit',
+    );
+    expect(legitP2.ok).toBe(true);
+    if (!legitP2.ok) return;
+    const parsedP2 = citySyncResultSchema.parse(legitP2.data);
+    expect(parsedP2.bankruptOnlineLeftSec).toBe(bufferSec - 1);
+    expect(parsedP2.offlineClaim).toBeDefined();
+    expect(
+      serverC.database.cities.get(cityC.cityId)?.last_batch_result?.intermediateStampedAt,
+    ).toBeUndefined();
+  });
+
   it('正确性回归：跨城重复领旧城已领奖励返回旧城 credit.cityId，且已盖章待结束城市拦截 level.up 与 mail.claimReward', async () => {
     const nowMs = 1_700_000_000_000;
     const server = createMemoryServer({ now: () => nowMs });

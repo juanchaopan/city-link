@@ -443,7 +443,7 @@ function toBaselineComputedBatch(
   const nextMoney = clampBankruptMoney ? Math.min(rawMoney, maxAllowedBankruptMoney) : rawMoney;
   const adjustDelta = nextMoney - rawMoney;
   const nextCreditsApplied =
-    nextMoney < rawMoney
+    city.bankrupt_since !== null
       ? Math.max(rebuildRes.creditsApplied, city.credits_applied)
       : rebuildRes.creditsApplied;
   return {
@@ -799,69 +799,8 @@ async function recheckVerifiedPortsIfNeeded(params: {
   return inspectPortRecheckOutcome(pairMap, portsToRecheck, params.serverNow);
 }
 
-function makeIntermediateBankruptcyResult(
-  city: CityDoc,
-  redline: number,
-  onlineLeft: number | null,
-  inProtection: boolean,
-  expired: boolean,
-): BankruptcyTransitionResult {
-  return {
-    redline,
-    inProtection,
-    bankruptSince: city.bankrupt_since,
-    bankruptDeadline: city.bankrupt_deadline,
-    bankruptOnlineLeftSec: onlineLeft,
-    shouldEndCity: expired,
-    event: expired ? 'expired' : 'none',
-  };
-}
-
-function checkIntermediateBankruptcyExpired(
-  onlineLeft: number | null,
-  serverNow: number,
-  deadline: number,
-  elapsedSec: number,
-): { expired: boolean; nextOnlineLeft: number | null } {
-  if (onlineLeft === null && serverNow >= deadline) {
-    return { expired: true, nextOnlineLeft: null };
-  }
-  if (onlineLeft !== null && elapsedSec >= onlineLeft) {
-    return { expired: true, nextOnlineLeft: 0 };
-  }
-  return { expired: false, nextOnlineLeft: onlineLeft };
-}
-
-function evaluateIntermediatePartBankruptcy(
-  city: CityDoc,
-  player: PlayerDoc,
-  nextMoney: number,
-  serverNow: number,
-): BankruptcyTransitionResult {
-  const redline = getBankruptcyRedline(city.level);
-  const deadline = city.bankrupt_deadline;
-  const onlineLeft = city.bankrupt_online_left ?? null;
-  if (city.bankrupt_since === null || deadline === null) {
-    return makeIntermediateBankruptcyResult(city, redline, onlineLeft, false, false);
-  }
-  if (nextMoney > redline) {
-    return makeIntermediateBankruptcyResult(city, redline, onlineLeft, true, false);
-  }
-  const { elapsedSec, isOfflineGap } = computeIsOfflineGap(
-    city.last_sync_at,
-    serverNow,
-    player.kind,
-  );
-  if (isOfflineGap) {
-    return makeIntermediateBankruptcyResult(city, redline, onlineLeft, true, false);
-  }
-  const { expired, nextOnlineLeft } = checkIntermediateBankruptcyExpired(
-    onlineLeft,
-    serverNow,
-    deadline,
-    elapsedSec,
-  );
-  return makeIntermediateBankruptcyResult(city, redline, nextOnlineLeft, true, expired);
+function resolveBankruptcyClockRef(city: CityDoc): number {
+  return Math.max(city.last_sync_at, city.last_batch_result?.intermediateStampedAt ?? 0);
 }
 
 function evaluateCityBankruptcy(
@@ -871,18 +810,27 @@ function evaluateCityBankruptcy(
   batch: ComputedSyncBatch,
   serverNow: number,
 ): BankruptcyTransitionResult {
-  if (request.partIndex < request.partCount) {
-    return evaluateIntermediatePartBankruptcy(city, player, batch.nextMoney, serverNow);
+  const isIntermediatePart = request.partIndex < request.partCount;
+  const redline = getBankruptcyRedline(city.level);
+  if (isIntermediatePart && city.bankrupt_since !== null && batch.nextMoney > redline) {
+    return {
+      redline,
+      inProtection: true,
+      bankruptSince: city.bankrupt_since,
+      bankruptDeadline: city.bankrupt_deadline,
+      bankruptOnlineLeftSec: city.bankrupt_online_left ?? null,
+      shouldEndCity: false,
+      event: 'none',
+    };
   }
-  const elapsedOnlineSec = batch.isOfflineGap
-    ? 0
-    : Math.max(0, Math.floor((serverNow - city.last_sync_at) / 1_000));
+  const clockRef = resolveBankruptcyClockRef(city);
+  const { elapsedSec, isOfflineGap } = computeIsOfflineGap(clockRef, serverNow, player.kind);
   return evaluateBankruptcyTransition({
     level: city.level,
     money: batch.nextMoney,
     nowMs: serverNow,
-    elapsedOnlineSec,
-    isOfflineGap: batch.isOfflineGap,
+    elapsedOnlineSec: isOfflineGap ? 0 : elapsedSec,
+    isOfflineGap,
     bankruptSince: city.bankrupt_since,
     bankruptDeadline: city.bankrupt_deadline,
     bankruptOnlineLeftSec: city.bankrupt_online_left ?? null,
@@ -1141,6 +1089,7 @@ function buildStampLastBatchResult(
   nextSyncSeq: number,
   plan: SyncPlan,
   hasCancelledToClear: boolean,
+  intermediateStampedAt?: number,
 ): LastBatchResult {
   const hasExternalWrites =
     plan.offlineClaimDraft !== null ||
@@ -1161,6 +1110,7 @@ function buildStampLastBatchResult(
     cityEndReason: plan.cityEndReason,
     immediateOps: plan.plannedImmediateOps,
     postCommitDone: !hasExternalWrites,
+    ...(intermediateStampedAt !== undefined ? { intermediateStampedAt } : {}),
   };
 }
 
@@ -1469,7 +1419,14 @@ async function stampAndCommitSync(params: {
   const nextSyncSeq = city.sync_seq + 1;
   const cancelledIds =
     input.request.changes.constructionsCancel.clientCancelledBorderConstructionIds;
-  const lastBatchResult = buildStampLastBatchResult(nextSyncSeq, plan, cancelledIds.length > 0);
+  const intermediateStampedAt =
+    input.request.partIndex < input.request.partCount ? serverNow : undefined;
+  const lastBatchResult = buildStampLastBatchResult(
+    nextSyncSeq,
+    plan,
+    cancelledIds.length > 0,
+    intermediateStampedAt,
+  );
   const { stamped, uploadedFileId } = await uploadAndStampCity({
     deps,
     city,
