@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   adGrantPurposeSchema,
   baselineRebuildSchema,
+  borderPortActiveHeadSchema,
+  borderPortHeadSchema,
   budgetByServiceSchema,
   cityInboxSchema,
   citySyncRequestSchema,
@@ -324,7 +326,21 @@ describe('同步与入账协议 v4（sync.ts）', () => {
     expect(baselineRebuildSchema.parse(rebuild)).toEqual(rebuild);
     expect(baselineRebuildSchema.safeParse({ ...rebuild, saveHash: 'bad' }).success).toBe(false);
 
-    const op = {
+    expect(borderPortHeadSchema.options).toEqual([
+      'highway',
+      'rail',
+      'ramp',
+      'freight_station',
+      'none',
+    ]);
+    expect(borderPortActiveHeadSchema.options).toEqual([
+      'highway',
+      'rail',
+      'ramp',
+      'freight_station',
+    ]);
+
+    const v9Op = {
       opId: 'op_1',
       type: 'build_border' as const,
       pairId: 'c_1_1_1_c_1_1_2',
@@ -334,7 +350,11 @@ describe('同步与入账协议 v4（sync.ts）', () => {
       schemeCost: 120_000,
       schemeFinishAt: 1_700_000_120_000,
     };
+    const op = { ...v9Op, head: 'highway' as const };
     expect(immediateOpSchema.parse(op)).toEqual(op);
+    // 兼容省略 head 的 v9 请求
+    expect(immediateOpSchema.parse(v9Op)).toEqual(v9Op);
+    expect(immediateOpSchema.safeParse({ ...op, head: 'none' }).success).toBe(false);
     expect(immediateOpSchema.safeParse({ ...op, cell: 256 }).success).toBe(false);
 
     const reasons = [
@@ -346,6 +366,9 @@ describe('同步与入账协议 v4（sync.ts）', () => {
       'COOLDOWN',
       'ALREADY_EXISTS',
       'OFFLINE_REQUIRED',
+      'EMPTY_SLOT',
+      'QUEUED_CANNOT_CONNECT',
+      'LEVEL_REQUIRED',
     ] as const;
     expect(immediateOpReasonCodeSchema.options).toEqual(reasons);
     for (const reasonCode of reasons) {
@@ -359,6 +382,23 @@ describe('同步与入账协议 v4（sync.ts）', () => {
       };
       expect(immediateOpResultSchema.parse(result)).toEqual(result);
     }
+
+    const v10OpResult = {
+      opId: 'op_2',
+      type: 'connect_border' as const,
+      pairId: 'c_1_1_1_c_1_1_2',
+      kind: 'rail' as const,
+      status: 'accepted' as const,
+      freezesDeadline: true,
+      cancelledRefund: 50_000,
+    };
+    expect(immediateOpResultSchema.parse(v10OpResult)).toEqual(v10OpResult);
+    expect(immediateOpResultSchema.safeParse({ ...v10OpResult, cancelledRefund: -1 }).success).toBe(
+      false,
+    );
+    expect(
+      immediateOpResultSchema.safeParse({ ...v10OpResult, cancelledRefund: 12.5 }).success,
+    ).toBe(false);
   });
 
   it('校验 cityInbox、offlineClaim、regionResult 与 executedAdResult 结构', () => {

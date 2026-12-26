@@ -249,19 +249,23 @@ async function handleSlotAction(
   return result;
 }
 
+type CityScopedRequest = Extract<
+  GameRequest,
+  {
+    action:
+      | 'city.create'
+      | 'session.resume'
+      | 'city.sync'
+      | 'credit.list'
+      | 'city.neighbors'
+      | 'level.up'
+      | 'border.list'
+      | 'border.checkEdge';
+  }
+>;
+
 async function handleCityScopedAction(
-  request: Extract<
-    GameRequest,
-    {
-      action:
-        | 'city.create'
-        | 'session.resume'
-        | 'city.sync'
-        | 'credit.list'
-        | 'city.neighbors'
-        | 'level.up';
-    }
-  >,
+  request: CityScopedRequest,
   caller: Caller,
   services: Services,
   maintenance: MaintenanceStatus,
@@ -307,11 +311,17 @@ async function handleCityScopedAction(
         cityId: request.cityId,
         sessionId: request.sessionId,
       });
+    case 'border.list':
+    case 'border.checkEdge':
+      throw new AppError('NOT_FOUND', '接口暂未启用');
   }
 }
 
 async function handleMailAction(
-  request: Extract<GameRequest, { action: 'mail.list' | 'mail.markRead' | 'mail.claimReward' }>,
+  request: Extract<
+    GameRequest,
+    { action: 'mail.list' | 'mail.markRead' | 'mail.claimReward' | 'notify.subscribe' }
+  >,
   caller: Caller,
   services: Services,
 ): Promise<unknown> {
@@ -329,6 +339,8 @@ async function handleMailAction(
         player,
         mailId: request.mailId,
       });
+    case 'notify.subscribe':
+      throw new AppError('NOT_FOUND', '接口暂未启用');
   }
 }
 
@@ -349,6 +361,7 @@ async function routeAuthenticatedAction(
     case 'mail.list':
     case 'mail.markRead':
     case 'mail.claimReward':
+    case 'notify.subscribe':
       return handleMailAction(request, caller, services);
     default:
       return handleCityScopedAction(request, caller, services, maintenance);

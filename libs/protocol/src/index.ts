@@ -16,12 +16,18 @@ import {
   type PendingCredit,
 } from './base';
 import {
+  borderCheckEdgeRequestSchema,
+  borderListRequestSchema,
+  runningPortRefSchema,
+} from './border';
+import {
   levelUpRequestSchema,
   mailClaimRewardRequestSchema,
   mailListRequestSchema,
   mailMarkReadRequestSchema,
 } from './level-mail';
 import { cityNeighborsRequestSchema } from './neighbors';
+import { notifySubscribeRequestSchema } from './notify';
 import { citySyncRequestSchema, creditListRequestSchema, taxRateByClassSchema } from './sync';
 
 export {
@@ -38,6 +44,37 @@ export {
   type MaintenanceStatus,
   type PendingCredit,
 };
+
+export {
+  borderCellRangeSchema,
+  borderCheckEdgeBlockReasonSchema,
+  borderCheckEdgeRequestSchema,
+  borderCheckEdgeResultSchema,
+  borderListRequestSchema,
+  borderListResultSchema,
+  borderPairViewSchema,
+  borderPortSideViewSchema,
+  borderPortStateSchema,
+  borderPortViewSchema,
+  borderPortWaitingReasonSchema,
+  borderSideSchema,
+  MAX_BORDER_CELL_RANGES,
+  MAX_BORDER_PAIRS,
+  runningPortRefSchema,
+  type BorderCellRange,
+  type BorderCheckEdgeBlockReason,
+  type BorderCheckEdgeRequest,
+  type BorderCheckEdgeResult,
+  type BorderListRequest,
+  type BorderListResult,
+  type BorderPairView,
+  type BorderPortSideView,
+  type BorderPortState,
+  type BorderPortView,
+  type BorderPortWaitingReason,
+  type BorderSide,
+  type RunningPortRef,
+} from './border';
 
 export {
   levelUpRequestSchema,
@@ -111,8 +148,22 @@ export {
 } from './name';
 
 export {
+  MAX_NOTIFY_SUBSCRIBE_TEMPLATES,
+  notifyQuotasSchema,
+  notifySubscribeRequestSchema,
+  notifySubscribeResultSchema,
+  notifyTemplateSchema,
+  type NotifyQuotas,
+  type NotifySubscribeRequest,
+  type NotifySubscribeResult,
+  type NotifyTemplate,
+} from './notify';
+
+export {
   adGrantPurposeSchema,
   baselineRebuildSchema,
+  borderPortActiveHeadSchema,
+  borderPortHeadSchema,
   borderPortKindSchema,
   budgetByServiceSchema,
   buildingTypeSchema,
@@ -161,6 +212,8 @@ export {
   zoneTypeSchema,
   type AdGrantPurpose,
   type BaselineRebuild,
+  type BorderPortActiveHead,
+  type BorderPortHead,
   type BorderPortKind,
   type BudgetByService,
   type BuildingType,
@@ -202,8 +255,8 @@ export {
 } from './sync';
 
 /** 当前协议版本。服务端兼容当前和上一版，更旧的客户端要提示更新。 */
-export const PROTOCOL_VERSION = 9;
-export const MIN_PROTOCOL_VERSION = 8;
+export const PROTOCOL_VERSION = 10;
+export const MIN_PROTOCOL_VERSION = 9;
 
 /** 当前生效的隐私保护指引版本，条款更新时递增。 */
 export const REQUIRED_PRIVACY_VERSION = 1;
@@ -280,6 +333,8 @@ export const activeCityBootstrapSchema = z.object({
   bankruptDeadline: z.number().int().nonnegative().nullable().optional(),
   bankruptOnlineLeftSec: z.number().int().nonnegative().nullable().optional(),
   mailVersion: z.number().int().nonnegative().optional(),
+  portsVersion: z.number().int().nonnegative().optional(),
+  runningPort: runningPortRefSchema.nullable().optional(),
 });
 export type ActiveCityBootstrap = z.infer<typeof activeCityBootstrapSchema>;
 
@@ -490,6 +545,9 @@ export const gameRequestSchema = z.discriminatedUnion('action', [
   mailListRequestSchema,
   mailMarkReadRequestSchema,
   mailClaimRewardRequestSchema,
+  borderListRequestSchema,
+  borderCheckEdgeRequestSchema,
+  notifySubscribeRequestSchema,
 ]);
 export type GameRequest = z.infer<typeof gameRequestSchema>;
 
