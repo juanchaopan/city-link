@@ -159,6 +159,12 @@ export interface CityMaintenanceBreakdown {
   readonly dailyParks: number;
   readonly dailyWaste: number;
   readonly dailyTransport: number;
+  /** 交通设施里归属道路类的日维护费（匝道、立交）。 */
+  readonly dailyRoadTransport: number;
+  /** 交通设施里归属铁路类的日维护费（货运站、客运站）。 */
+  readonly dailyRailTransport: number;
+  /** 交通设施里归属公交地铁与枢纽类的日维护费（地铁站、公交站、码头、机场、国际港）。 */
+  readonly dailyTransitTransport: number;
   readonly dailyRegularBeforeDiscount: number;
   readonly dailyRegularAfterDiscount: number;
   readonly dailyRewards: number;
@@ -1028,34 +1034,66 @@ function buildPublicServiceMaintenanceDetails(
   return { details, totalDaily };
 }
 
-function sumNonPublicFacilityDailyMaintenance(
-  state: CitySimState,
-  config: BalanceConfig,
-): {
+const ROAD_TRANSPORT_SUBTYPES = new Set(['ramp', 'interchange']);
+const RAIL_TRANSPORT_SUBTYPES = new Set([
+  'railFreightStation',
+  'rail_freight_station',
+  'railPassengerStation',
+  'rail_passenger_station',
+]);
+
+interface NonPublicMaintSums {
   dailyUtilities: number;
   dailyParks: number;
   dailyWaste: number;
-  dailyTransport: number;
+  dailyRoadTransport: number;
+  dailyRailTransport: number;
+  dailyTransitTransport: number;
   dailyRewards: number;
-} {
-  let dailyUtilities = 0;
-  let dailyParks = 0;
-  let dailyWaste = 0;
-  let dailyTransport = 0;
-  let dailyRewards = 0;
+}
+
+function accumulateNonPublicFacility(
+  fac: SyncFacilityObject,
+  daily: number,
+  sums: NonPublicMaintSums,
+): void {
+  if (fac.kind === 'utility_plant') sums.dailyUtilities += daily;
+  else if (fac.kind === 'park') sums.dailyParks += daily;
+  else if (fac.kind === 'waste_site') sums.dailyWaste += daily;
+  else if (fac.kind === 'reward_building') sums.dailyRewards += daily;
+  else if (ROAD_TRANSPORT_SUBTYPES.has(fac.subtype)) sums.dailyRoadTransport += daily;
+  else if (RAIL_TRANSPORT_SUBTYPES.has(fac.subtype)) sums.dailyRailTransport += daily;
+  else sums.dailyTransitTransport += daily;
+}
+
+function sumNonPublicFacilityDailyMaintenance(
+  state: CitySimState,
+  config: BalanceConfig,
+): NonPublicMaintSums & { dailyTransport: number } {
+  const sums: NonPublicMaintSums = {
+    dailyUtilities: 0,
+    dailyParks: 0,
+    dailyWaste: 0,
+    dailyRoadTransport: 0,
+    dailyRailTransport: 0,
+    dailyTransitTransport: 0,
+    dailyRewards: 0,
+  };
   const idleStationIds = collectIdleMetroStationIds(state);
 
   for (const fac of state.facilities.values()) {
     if (!isObjectOperational(fac.status) || fac.kind === 'public_service') continue;
     if (idleStationIds.has(fac.id)) continue;
-    const daily = getFacilityDailyMaintenance(fac, state.budgetByService, config);
-    if (fac.kind === 'utility_plant') dailyUtilities += daily;
-    else if (fac.kind === 'park') dailyParks += daily;
-    else if (fac.kind === 'waste_site') dailyWaste += daily;
-    else if (fac.kind === 'reward_building') dailyRewards += daily;
-    else dailyTransport += daily;
+    accumulateNonPublicFacility(
+      fac,
+      getFacilityDailyMaintenance(fac, state.budgetByService, config),
+      sums,
+    );
   }
-  return { dailyUtilities, dailyParks, dailyWaste, dailyTransport, dailyRewards };
+  return {
+    ...sums,
+    dailyTransport: sums.dailyRoadTransport + sums.dailyRailTransport + sums.dailyTransitTransport,
+  };
 }
 
 function getCivicDiscountBps(state: CitySimState, config: BalanceConfig): number {
@@ -1112,6 +1150,9 @@ export function computeCityMaintenanceBreakdown(
     dailyParks: nonPub.dailyParks,
     dailyWaste: nonPub.dailyWaste,
     dailyTransport: nonPub.dailyTransport,
+    dailyRoadTransport: nonPub.dailyRoadTransport,
+    dailyRailTransport: nonPub.dailyRailTransport,
+    dailyTransitTransport: nonPub.dailyTransitTransport,
     dailyRegularBeforeDiscount,
     dailyRegularAfterDiscount,
     dailyRewards: nonPub.dailyRewards,

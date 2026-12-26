@@ -17,6 +17,9 @@ import type {
   SyncTransitLine,
   ZonePatch,
 } from '@city-link/protocol';
+import { createEmptyXpLevelAt } from './codec-economy';
+import type { HourlyLedgerEntry } from './codec-economy';
+import type { LocalMailItem } from './codec-local-mail';
 import {
   createDefaultBudgetByService,
   createDefaultServiceGrace,
@@ -260,6 +263,7 @@ export interface CreateCitySimStateOptions {
   readonly money?: number;
   readonly level?: number;
   readonly xp?: number;
+  readonly xpTotal?: number;
   readonly creditsApplied?: number;
   readonly flags?: number;
   readonly nextObjectId?: number;
@@ -319,6 +323,19 @@ export interface CitySimState {
   money: number;
   level: number;
   xp: number;
+  xpTotal: number;
+  /** 1–10 级经验首次达标时刻表（固定长度 10，0 表示未达标）。 */
+  xpLevelAt: number[];
+  /** 进入破产保护时刻（毫秒，未进入时为 null）。 */
+  bankruptSince: number | null;
+  /** 破产保护 12 小时到期时刻（毫秒，未进入时为 null）。 */
+  bankruptDeadline: number | null;
+  /** 离线跨过破产到期后剩余的在线缓冲秒数（null 表示未进入在线缓冲）。 */
+  bankruptOnlineLeftSec: number | null;
+  /** 最近最多 24 个游戏小时的收支环形账本（随 CTSV v6 段 18 持久化）。 */
+  recentHourlyLedger: HourlyLedgerEntry[];
+  /** 仅存手机的本城通知信（最多 64 条，随 CTSV v6 段 19 持久化）。 */
+  localMails: LocalMailItem[];
   creditsApplied: number;
   flags: number;
   localNetSinceAck: number;
@@ -602,6 +619,13 @@ export function createCitySimState(options: CreateCitySimStateOptions = {}): Cit
   const header = resolveInitialHeader(options);
   return {
     ...header,
+    xpTotal: options.xpTotal ?? header.xp,
+    xpLevelAt: createEmptyXpLevelAt(),
+    bankruptSince: null,
+    bankruptDeadline: null,
+    bankruptOnlineLeftSec: null,
+    recentHourlyLedger: [],
+    localMails: [],
     localNetSinceAck: 0,
     tutorialStep: 0,
     firstTaxReported: false,

@@ -76,6 +76,82 @@ export {
   mulDivFloor,
 } from './fixed-math';
 export {
+  createDefaultEconomyProgress,
+  createEmptyXpLevelAt,
+  decodeEconomyProgressSection,
+  encodeEconomyProgressSection,
+  MAX_HOURLY_LEDGER_ENTRIES,
+  XP_LEVEL_MILESTONE_COUNT,
+} from './codec-economy';
+export type { EconomyProgressSectionData, HourlyLedgerEntry } from './codec-economy';
+export {
+  decodeLocalMailSection,
+  encodeLocalMailSection,
+  MAX_LOCAL_MAILS,
+} from './codec-local-mail';
+export type { LocalMailItem, LocalMailKind } from './codec-local-mail';
+export {
+  applyOfflineRedlineFloor,
+  canAffordCityAction,
+  evaluateBankruptcyTransition,
+  getBankruptcyRedline,
+} from './bankruptcy';
+export type {
+  BankruptcyTransitionEvent,
+  BankruptcyTransitionInput,
+  BankruptcyTransitionResult,
+} from './bankruptcy';
+export {
+  addLocalMail,
+  appendHourlyLedgerEntry,
+  areTaxRatesUniform,
+  buildHourlyLedgerEntry,
+  buildMaintenanceCategoriesFromBreakdown,
+  classifyFacilityMaintenanceCategory,
+  computeBuildingHourlyTaxContributions,
+  computeDailyTollCap,
+  computeMaintenanceByCategory,
+  getHourlyLedgerEntryExpense,
+  getHourlyLedgerEntryIncome,
+  getHourlyLedgerEntryNet,
+  hasActiveCityHall,
+  listMaintenanceObjectContributions,
+  MAINTENANCE_CATEGORIES,
+  normalizeTaxRateByClass,
+  pruneExpiredLocalMails,
+  setTaxRateByClass,
+  summarizeHourlyLedger,
+} from './economy';
+export type {
+  BuildingTaxContribution,
+  CityMaintenanceCategoryReport,
+  HourlyLedgerSummary,
+  MaintenanceCategory,
+  MaintenanceCategoryBreakdown,
+  MaintenanceObjectContribution,
+} from './economy';
+export {
+  canCityLevelUp,
+  capDisplayXp,
+  computeEligibleXpMoney,
+  computeHourlyXpGain,
+  getStarCapForCity,
+  getUnlockRequirement,
+  LEVEL_UNLOCK_CATALOG,
+  listUnlocksAtLevel,
+  updateXpLevelMilestones,
+} from './level-unlocks';
+export type {
+  HourlyXpGain,
+  HourlyXpGainInput,
+  LevelUnlockItem,
+  LevelUnlockKind,
+  ListUnlocksOptions,
+  SatisfactionTierInput,
+  SatisfactionTierName,
+  XpMoneySource,
+} from './level-unlocks';
+export {
   computeSaveHash,
   createInitialCitySave,
   decodeCitySave,
@@ -738,6 +814,7 @@ export type {
   FacilityVerifyClipReason,
   FacilityVerifyContext,
 } from './sync-facility-verify';
+export { verifyXpDelta } from './sync-money-verify';
 export {
   buildBaselineChangesFromSave,
   calculateOfflineClaim,

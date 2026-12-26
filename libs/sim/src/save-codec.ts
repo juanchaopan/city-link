@@ -1,12 +1,12 @@
 /**
- * 完整城市存档二进制编解码器（CTSV v5，向后兼容读取 v1 到 v4）。
+ * 完整城市存档二进制编解码器（CTSV v6，向后兼容读取 v1 到 v5）。
  *
  * 布局：48 字节固定头 + 按段头（u8 sectionId + u32 byteLength）封装的对象与手机本地状态段，
  * 整体经 fflate 确定性 gzipSync 压缩。saveHash 对压缩后的字节流计算纯 TS SHA-256。
  *
  * 存档仅持久化对象层、建筑运行态、就业分配、服务状态、公交和地铁线、交通状态、工程的账、
- * 定下路口类型的工程、工程清掉的森林与路口覆写/已清森林集合，绝不存储派生格子层或路网图；
- * 读档时由 `loadCitySaveIntoState` / `restoreCitySimState` 重建全部派生网格与 `RoadGraph`。
+ * 定下路口类型的工程、工程清掉的森林、经济进度与 24h 账本、本城本地通知信与路口覆写/已清森林集合，
+ * 绝不存储派生格子层或路网图；读档时由 `loadCitySaveIntoState` / `restoreCitySimState` 重建全部派生网格与 `RoadGraph`。
  */
 
 import type {
@@ -36,7 +36,16 @@ import {
 } from './binary-io';
 import { decodeConstructionForests, encodeConstructionForests } from './codec-construction-forest';
 import type { ConstructionForest } from './codec-construction-forest';
+import {
+  createDefaultEconomyProgress,
+  decodeEconomyProgressSection,
+  encodeEconomyProgressSection,
+  XP_LEVEL_MILESTONE_COUNT,
+} from './codec-economy';
+import type { EconomyProgressSectionData } from './codec-economy';
 import { decodeIntersectionWorks, encodeIntersectionWorks } from './codec-intersection-works';
+import { decodeLocalMailSection, encodeLocalMailSection } from './codec-local-mail';
+import type { LocalMailItem } from './codec-local-mail';
 import {
   cloneServiceGraceMap,
   createDefaultBudgetByService,
@@ -135,12 +144,14 @@ export type {
   ServiceStateSectionData,
   TaxRateByClass,
 } from './codec-sections';
+export type { EconomyProgressSectionData, HourlyLedgerEntry } from './codec-economy';
+export type { LocalMailItem, LocalMailKind } from './codec-local-mail';
 export type { TaxHighDays } from './sim-state';
 
-/** 当前完整存档格式版本号（CTSV v5）。 */
-export const SAVE_SCHEMA_VERSION = 5;
+/** 当前完整存档格式版本号（CTSV v6）。 */
+export const SAVE_SCHEMA_VERSION = 6;
 
-/** 解码器支持的最低存档格式版本号（兼容 CTSV v1 到 v4）。 */
+/** 解码器支持的最低存档格式版本号（兼容 CTSV v1 到 v5）。 */
 export const MIN_SUPPORTED_SAVE_SCHEMA_VERSION = 1;
 
 /** CTSV 固定二进制头部字节数。 */
@@ -177,6 +188,10 @@ const SECTION_WORK_LEDGERS = 15;
 const SECTION_INTERSECTION_WORKS = 16;
 /** 没有在建工程清过森林时不写这一段。 */
 const SECTION_CONSTRUCTION_FORESTS = 17;
+/** CTSV v6 经济进度、经验里程碑、破产本地计时与 24h 环形账本段。 */
+const SECTION_ECONOMY_PROGRESS = 18;
+/** CTSV v6 仅存手机的本城本地通知信段。 */
+const SECTION_LOCAL_MAIL = 19;
 
 /** 完整存档 48 字节固定头包含的业务元信息。 */
 export interface CitySaveHeader {
@@ -264,6 +279,10 @@ export interface CitySaveData {
    * 路和铁轨压到的森林不在这里，由它们的账认出。
    */
   constructionForests?: ConstructionForest[];
+  /** CTSV v6 经济进度、经验里程碑、破产本地计时与 24h 环形账本（可选，读 v1–v5 自动补默认空值）。 */
+  economyProgress?: EconomyProgressSectionData;
+  /** CTSV v6 仅存手机的本城通知信（可选，读 v1–v5 自动补空数组）。 */
+  localMails?: LocalMailItem[];
 }
 
 /** 新建初始存档的可选参数。 */
@@ -323,6 +342,8 @@ export function createInitialCitySave(options: InitialCitySaveOptions = {}): Cit
     transitLines: [],
     transitLineOriginals: [],
     traffic: createEmptyTrafficState(),
+    economyProgress: createDefaultEconomyProgress(),
+    localMails: [],
   };
 }
 
@@ -654,6 +675,16 @@ function writeVersion5Sections(writer: ByteWriter, save: CitySaveData): void {
   writeWorkSections(writer, save);
 }
 
+/** 写入 CTSV v6 才有的各段。 */
+function writeVersion6Sections(writer: ByteWriter, save: CitySaveData): void {
+  writeSection(
+    writer,
+    SECTION_ECONOMY_PROGRESS,
+    encodeEconomyProgressSection(save.economyProgress ?? createDefaultEconomyProgress()),
+  );
+  writeSection(writer, SECTION_LOCAL_MAIL, encodeLocalMailSection(save.localMails ?? []));
+}
+
 function buildSavePayload(save: CitySaveData): Uint8Array {
   const writer = new ByteWriter(512);
   writeSection(writer, SECTION_ZONES, encodeZonePatchesSection(save.zonePatches));
@@ -689,6 +720,7 @@ function buildSavePayload(save: CitySaveData): Uint8Array {
     }),
   );
   writeVersion5Sections(writer, save);
+  writeVersion6Sections(writer, save);
   return writer.toUint8Array();
 }
 
@@ -786,6 +818,8 @@ function decodeOptionalVersionedSections(
   serviceState?: ServiceStateSectionData;
   transit: TransitLinesSectionData;
   traffic: TrafficState;
+  economyProgress: EconomyProgressSectionData;
+  localMails: LocalMailItem[];
 } {
   const interBytes = readVersionedSection(sections, SECTION_INTERSECTIONS, schemaVersion, 2);
   const forestBytes = readVersionedSection(sections, SECTION_CLEARED_FOREST, schemaVersion, 2);
@@ -794,6 +828,8 @@ function decodeOptionalVersionedSections(
   const serviceBytes = readVersionedSection(sections, SECTION_SERVICE_STATE, schemaVersion, 4);
   const transitBytes = readVersionedSection(sections, SECTION_TRANSIT_LINES, schemaVersion, 5);
   const trafficBytes = readVersionedSection(sections, SECTION_TRAFFIC, schemaVersion, 5);
+  const economyBytes = readVersionedSection(sections, SECTION_ECONOMY_PROGRESS, schemaVersion, 6);
+  const localMailBytes = readVersionedSection(sections, SECTION_LOCAL_MAIL, schemaVersion, 6);
   return {
     intersections: interBytes ? decodeIntersectionsSection(interBytes) : [],
     clearedForestRuns: forestBytes ? decodeClearedForestSection(forestBytes) : [],
@@ -802,6 +838,10 @@ function decodeOptionalVersionedSections(
     ...(serviceBytes ? { serviceState: decodeServiceStateSection(serviceBytes) } : {}),
     transit: transitBytes ? decodeTransitLinesSection(transitBytes) : { lines: [], originals: [] },
     traffic: trafficBytes ? decodeTrafficSection(trafficBytes) : createEmptyTrafficState(),
+    economyProgress: economyBytes
+      ? decodeEconomyProgressSection(economyBytes)
+      : createDefaultEconomyProgress(),
+    localMails: localMailBytes ? decodeLocalMailSection(localMailBytes) : [],
   };
 }
 
@@ -863,6 +903,8 @@ export function decodeCitySave(bytes: Uint8Array): CitySaveData {
     transitLines: versioned.transit.lines,
     transitLineOriginals: versioned.transit.originals,
     traffic: versioned.traffic,
+    economyProgress: versioned.economyProgress,
+    localMails: versioned.localMails,
     ...decodeWorkSections(sections),
   };
 }
@@ -935,9 +977,22 @@ function exportWorkRecords(
   };
 }
 
+function exportEconomyProgress(state: CitySimState): EconomyProgressSectionData {
+  return {
+    xp: state.xp,
+    xpTotal: state.xpTotal,
+    xpLevelAt: Array.from({ length: XP_LEVEL_MILESTONE_COUNT }, (_, i) => state.xpLevelAt[i] ?? 0),
+    bankruptSince: state.bankruptSince,
+    bankruptDeadline: state.bankruptDeadline,
+    bankruptOnlineLeftSec: state.bankruptOnlineLeftSec,
+    recentHourlyLedger: state.recentHourlyLedger.map((entry) => ({ ...entry })),
+  };
+}
+
 /**
- * 将内存模拟状态导出为 CTSV v5 存档对象（仅含对象层、运行态、就业分配、服务状态、线路、交通状态、
- * 工程的账、定下路口类型的工程、工程清掉的森林、路口覆写与已清森林 RLE，不含派生网格与路网图）。
+ * 将内存模拟状态导出为 CTSV v6 存档对象（仅含对象层、运行态、就业分配、服务状态、线路、交通状态、
+ * 工程的账、定下路口类型的工程、工程清掉的森林、经济进度与 24h 账本、本城通知信、路口覆写与已清森林 RLE，
+ * 不含派生网格与路网图）。
  */
 export function exportCitySave(state: CitySimState): CitySaveData {
   const pendingZoneDemolitions = exportSortedPendingZoneDemolitions(state);
@@ -988,11 +1043,13 @@ export function exportCitySave(state: CitySimState): CitySaveData {
     transitLines: sortById(state.transitLines.values()).map(cloneTransitLine),
     transitLineOriginals: sortById(state.transitLineOriginals.values()).map(cloneTransitLine),
     traffic: cloneTrafficState(state.traffic),
+    economyProgress: exportEconomyProgress(state),
+    localMails: state.localMails.map((mail) => ({ ...mail })),
     ...exportWorkRecords(state),
   };
 }
 
-/** `exportCitySave` 的语义别名：捕获当前城市模拟状态为 CTSV v5 存档快照。 */
+/** `exportCitySave` 的语义别名：捕获当前城市模拟状态为 CTSV v6 存档快照。 */
 export const snapshotCitySimState = exportCitySave;
 
 function deriveLinearStatusMap(
@@ -1150,9 +1207,24 @@ function loadSaveServiceState(
   }
 }
 
+function loadSaveEconomyAndLocalMail(state: CitySimState, save: CitySaveData): void {
+  const econ = save.economyProgress ?? createDefaultEconomyProgress();
+  state.xp = econ.xp;
+  state.xpTotal = econ.xpTotal;
+  state.xpLevelAt = Array.from(
+    { length: XP_LEVEL_MILESTONE_COUNT },
+    (_, i) => econ.xpLevelAt[i] ?? 0,
+  );
+  state.bankruptSince = econ.bankruptSince;
+  state.bankruptDeadline = econ.bankruptDeadline;
+  state.bankruptOnlineLeftSec = econ.bankruptOnlineLeftSec;
+  state.recentHourlyLedger = econ.recentHourlyLedger.map((entry) => ({ ...entry }));
+  state.localMails = (save.localMails ?? []).map((mail) => ({ ...mail }));
+}
+
 /**
  * 将完整存档载入定长列式 `CitySimState`，自动恢复已清森林位图、服务状态、线路、交通状态、工程的账、
- * 定下路口类型的工程、工程清掉的森林、路口覆写并全量重建派生网格层与路网图。
+ * 定下路口类型的工程、工程清掉的森林、经济进度与 24h 账本、本城通知信、路口覆写并全量重建派生网格层与路网图。
  */
 export function loadCitySaveIntoState(
   save: CitySaveData,
@@ -1171,6 +1243,7 @@ export function loadCitySaveIntoState(
   });
 
   loadSaveLocalState(state, save);
+  loadSaveEconomyAndLocalMail(state, save);
   loadSaveConstructions(state, save);
   loadSaveObjects(state, save);
   loadSaveTransitAndTraffic(state, save);
@@ -1196,5 +1269,5 @@ export function loadCitySaveIntoState(
   return state;
 }
 
-/** `loadCitySaveIntoState` 的语义别名：从 CTSV v1 到 v5 存档还原城市模拟状态并重建派生网格与路网图。 */
+/** `loadCitySaveIntoState` 的语义别名：从 CTSV v1 到 v6 存档还原城市模拟状态并重建派生网格与路网图。 */
 export const restoreCitySimState = loadCitySaveIntoState;

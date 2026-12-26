@@ -8806,4 +8806,200 @@ describe('道路地形与等级解锁校验（#30）', () => {
       }
     }
   });
+
+  it('无 active 市政厅时拦截分税请求并记 TAX_SPLIT_LOCKED，建成市政厅后放行四类分税', () => {
+    const serverNow = BASE_TIME + 2 * MINUTE_MS;
+    const state = createEmptyVerifiedState();
+    state.buildings = [makeResBuilding({ id: 1, residentsByEdu: [16, 0, 0, 0] })];
+    state.totals.totalPopulation = 16;
+
+    // 1. 无市政厅时上报四类不一致税率 -> 统一按 residential('low') 生效并记 TAX_SPLIT_LOCKED
+    const resLocked = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta({
+        level: 2,
+        taxByClass: {
+          residential: 'low',
+          commercial: 'low',
+          industrial: 'low',
+          agricultural: 'low',
+        },
+      }),
+      request: makeSyncRequest({
+        protocolVersion: 9,
+        taxByClass: {
+          residential: 'low',
+          commercial: 'high',
+          industrial: 'high',
+          agricultural: 'normal',
+        },
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+    expect(resLocked.effectiveTaxByClass).toEqual({
+      residential: 'low',
+      commercial: 'low',
+      industrial: 'low',
+      agricultural: 'low',
+    });
+    expect(resLocked.audit.reasons).toContain('TAX_SPLIT_LOCKED');
+
+    // 2. 拥有 active 市政厅后放行四类分开调税
+    const stateWithHall = createEmptyVerifiedState();
+    stateWithHall.objects = [
+      makeFacility({
+        id: 80,
+        kind: 'reward_building',
+        subtype: 'city_hall',
+        anchorX: 10,
+        anchorY: 10,
+        width: 3,
+        depth: 3,
+        status: 'active',
+        startedAt: 0,
+        finishAt: 0,
+      }),
+    ];
+    const resAllowed = verifySyncBatch({
+      verifiedState: stateWithHall,
+      cityMeta: makeCityMeta({ level: 2 }),
+      request: makeSyncRequest({
+        protocolVersion: 9,
+        taxByClass: {
+          residential: 'low',
+          commercial: 'high',
+          industrial: 'normal',
+          agricultural: 'high',
+        },
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+    expect(resAllowed.effectiveTaxByClass).toEqual({
+      residential: 'low',
+      commercial: 'high',
+      industrial: 'normal',
+      agricultural: 'high',
+    });
+    expect(resAllowed.audit.reasons).not.toContain('TAX_SPLIT_LOCKED');
+  });
+
+  it('起止资金均为负时经验人口项上限归零，且升级奖励与其翻倍不计入经验上限', () => {
+    const serverNow = BASE_TIME + 2 * MINUTE_MS;
+    const state = createEmptyVerifiedState();
+    state.buildings = [makeResBuilding({ id: 1, residentsByEdu: [100, 0, 0, 0] })];
+    state.totals.totalPopulation = 100;
+
+    const credits: PendingCredit[] = [
+      {
+        id: 'level_reward:p1_2',
+        seq: 2,
+        source: 'level_reward',
+        sourceId: 'p1_2',
+        amount: 1_500_000,
+        gameDate: 1,
+        createdAt: BASE_TIME,
+      },
+      {
+        id: 'level_reward_double:p1_2',
+        seq: 3,
+        source: 'level_reward_double',
+        sourceId: 'p1_2',
+        amount: 1_500_000,
+        gameDate: 1,
+        createdAt: BASE_TIME + 5_000,
+      },
+      {
+        id: 'toll:p1_1_1',
+        seq: 4,
+        source: 'toll',
+        sourceId: 'p1_1_1',
+        amount: 1_000_000, // 仅过路费算经验：1_000_000 * 30 / 1_000_000 = 30
+        gameDate: 1,
+        createdAt: BASE_TIME + 10_000,
+      },
+    ];
+
+    // 起始 -10,000,000，加 4,000,000 入账后仍为 -6,000,000（起止均为负）-> 人口项上限必须为 0
+    const resNeg = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta({ level: 2, money: -10_000_000 }),
+      request: makeSyncRequest({ protocolVersion: 9, xpDelta: 999, creditsApplied: 4 }),
+      serverNow,
+      newlyAppliedCredits: credits,
+    });
+    expect(resNeg.nextMoney).toBe(-6_000_000);
+    expect(resNeg.maxXpDelta).toBe(30);
+    expect(resNeg.verifiedXpDelta).toBe(30);
+    expect(resNeg.audit.reasons).toContain('XP_DELTA_CAPPED');
+  });
+
+  it('已核连路市政服务中心使常规维护费下限打 8 折，自身奖励建筑维护费不打折', () => {
+    const serverNow = BASE_TIME + 24 * MINUTE_MS; // 离线门槛超过？用 2 分钟在线测
+    const onlineNow = BASE_TIME + 2 * MINUTE_MS;
+    const road: SyncRoadSegment = {
+      id: 1,
+      grade: 'four_lane',
+      elevated: false,
+      tiles: Array.from({ length: 10 }, (_, i) => tileIndexOf(10 + i, 20)),
+      length: 10,
+    };
+    const waterPlant = makeFacility({
+      id: 2,
+      kind: 'utility_plant',
+      subtype: 'waterPlant',
+      level: 2,
+      anchorX: 10,
+      anchorY: 21,
+      width: 3,
+      depth: 3,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    const civic = makeFacility({
+      id: 3,
+      kind: 'reward_building',
+      subtype: 'civic_service_center',
+      level: 1,
+      anchorX: 14,
+      anchorY: 21,
+      width: 4,
+      depth: 4,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+
+    const baseState = createEmptyVerifiedState();
+    baseState.roads = [road];
+    baseState.objects = [waterPlant];
+    baseState.totals.hourlyMaintenanceFloor = 1_000_000;
+    const withCivicState = createEmptyVerifiedState();
+    withCivicState.roads = [road];
+    withCivicState.objects = [waterPlant, civic];
+    withCivicState.totals.hourlyMaintenanceFloor = 1_000_000;
+
+    const resNoCivic = verifySyncBatch({
+      verifiedState: baseState,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({ clientSentAt: onlineNow }),
+      serverNow: onlineNow,
+      newlyAppliedCredits: [],
+    });
+    const resWithCivic = verifySyncBatch({
+      verifiedState: withCivicState,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({ clientSentAt: onlineNow }),
+      serverNow: onlineNow,
+      newlyAppliedCredits: [],
+    });
+
+    // 10 格四车道 12,000 + 2 级水厂 156,000 = 168,000/日 -> 无市政服务中心 7,000/小时
+    expect(resNoCivic.nextVerifiedState.totals.hourlyMaintenanceFloor).toBe(7_000);
+    // 有市政服务中心：常规 168,000 * 0.8 = 134,400 + 奖励 3,600,000 = 3,734,400/日 -> 155,600/小时
+    expect(resWithCivic.nextVerifiedState.totals.hourlyMaintenanceFloor).toBe(155_600);
+    expect(serverNow).toBeGreaterThan(onlineNow);
+  });
 });

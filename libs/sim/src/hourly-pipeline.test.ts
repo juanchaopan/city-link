@@ -164,4 +164,84 @@ describe('hourly-pipeline', () => {
       BALANCE_CONFIG_V1.growth.satisfaction.newServiceGraceGameHours - 1,
     );
   });
+
+  it('整点流程按顺序写入 24h 环形账本并累加经验与里程碑', () => {
+    const terrain = makeFlatTerrain();
+    const state = createCitySimState({ level: 1, money: 5_000_000 });
+    addRoadSegment(state, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: makeRoadTiles(10, 20, 20),
+    });
+    upsertFacility(state, makeUtilityPlant(2, 'waterPlant', 10, 21));
+    upsertFacility(state, makeUtilityPlant(3, 'thermalPowerPlant', 13, 21));
+    rebuildRoadGridAndGraph(state);
+    upsertBuilding(state, {
+      id: 10,
+      type: 'residential',
+      anchorX: 10,
+      anchorY: 18,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [400, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    upsertBuilding(state, {
+      id: 11,
+      type: 'industrial',
+      anchorX: 14,
+      anchorY: 18,
+      width: 2,
+      depth: 2,
+      doorRoadId: 1,
+      category: 'mineral',
+      variant: 0,
+      styleSeed: 2,
+      growthCount: 1,
+      density: 'low',
+      stars: 1,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [400, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    state.jobAssignments = [
+      {
+        residentialId: 10,
+        employerId: 11,
+        edu: 0,
+        count: 400,
+        transitRatioBps: 0,
+        commuteMinutes: 5,
+      },
+    ];
+
+    for (let h = 1; h <= 26; h++) {
+      const tick = runFullHourlyTick(
+        state,
+        h * 60_000,
+        { terrain, debitHourlyMaintenance: true },
+        h,
+      );
+      expect(tick.ledgerEntry).not.toBeNull();
+      expect(tick.xpGain.totalXp).toBeGreaterThan(0);
+    }
+
+    expect(state.recentHourlyLedger).toHaveLength(24);
+    expect(state.recentHourlyLedger[0]?.gameHour).toBe(3);
+    expect(state.recentHourlyLedger[23]?.gameHour).toBe(26);
+    expect(state.xpTotal).toBeGreaterThanOrEqual(110);
+    expect(state.xp).toBeGreaterThanOrEqual(110);
+    expect(state.xpLevelAt[1]).toBeGreaterThan(0);
+  });
 });

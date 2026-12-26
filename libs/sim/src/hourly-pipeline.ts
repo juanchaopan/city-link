@@ -21,8 +21,16 @@ import {
   ensureUtilitiesFresh,
 } from './city-utilities-env';
 import type { NearbyMallSummary, UtilitiesSummary } from './city-utilities-env';
+import type { HourlyLedgerEntry } from './codec-economy';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
+import {
+  appendHourlyLedgerEntry,
+  buildHourlyLedgerEntry,
+  buildMaintenanceCategoriesFromBreakdown,
+} from './economy';
+import { capDisplayXp, computeHourlyXpGain, updateXpLevelMilestones } from './level-unlocks';
+import type { HourlyXpGain } from './level-unlocks';
 import {
   beginHourlyLocalMarketPhase,
   computeLocalMarket,
@@ -53,6 +61,7 @@ import type {
 } from './population-sim';
 import {
   advanceServiceGraceOnlineHour,
+  getCityAverageSatisfaction,
   recomputeResidentialSatisfaction,
   recomputeResidentialSatisfactionSlice,
 } from './satisfaction-sim';
@@ -80,6 +89,12 @@ export interface HourlySimPipelineDeps {
   readonly creditHourlyTax?: boolean;
   /** 是否在整点维护步直接从 `state.money` 与 `state.localNetSinceAck` 扣减本小时维护费（默认 false，由接入维护费上报的调用方显式开启）。 */
   readonly debitHourlyMaintenance?: boolean;
+  /** 是否将本小时收支写入 `state.recentHourlyLedger`（默认 true）。 */
+  readonly recordHourlyLedger?: boolean;
+  /** 是否在整点步末按本小时人口满意度与符合条件税收推进经验（默认 true）。 */
+  readonly creditHourlyXp?: boolean;
+  /** 本小时过路费入账查询（#36 接入前默认 0）。 */
+  readonly getHourlyToll?: (state: CitySimState) => number;
   /** 是否处于离线补算模式（为 true 时跳过八项服务在线等待期倒计时，默认 false）。 */
   readonly isOffline?: boolean | ((state: CitySimState) => boolean);
   /** 整点市场步结算完成后的只读回调（供客户端追踪本小时四类税收增量与同步上报）。 */
@@ -111,6 +126,8 @@ export interface FullHourlyTickResult {
   readonly growth: BuildingGrowthResult;
   readonly jobSwitch: DailyJobSwitchSummary;
   readonly dailyEval: DailyBuildingEvalResult;
+  readonly ledgerEntry: HourlyLedgerEntry | null;
+  readonly xpGain: HourlyXpGain;
 }
 
 function resolveCityLevel(state: CitySimState, deps: HourlySimPipelineDeps): number {
@@ -158,6 +175,62 @@ function applyHourlyMaintenanceDebit(
   state.localNetSinceAck -= totalHourlyMaintenance;
 }
 
+function recordHourlyLedgerIfEnabled(
+  state: CitySimState,
+  gameHour: number,
+  market: HourlyLocalMarketTaxSummary,
+  maintenance: CityMaintenanceBreakdown,
+  deps: HourlySimPipelineDeps,
+): HourlyLedgerEntry | null {
+  if (deps.recordHourlyLedger === false) return null;
+  const toll = Math.max(0, deps.getHourlyToll?.(state) ?? 0);
+  const categories = buildMaintenanceCategoriesFromBreakdown(maintenance);
+  const entry = buildHourlyLedgerEntry({
+    gameHour,
+    hourlyTaxByClass: market.hourlyTaxByClass,
+    toll,
+    hourlyMaintenance: categories.hourly,
+    endMoney: state.money,
+  });
+  appendHourlyLedgerEntry(state.recentHourlyLedger, entry);
+  return entry;
+}
+
+function applyHourlyXpGain(
+  state: CitySimState,
+  params: {
+    cityLevel: number;
+    simNowMs: number;
+    eligibleIncomeCents: number;
+    config: BalanceConfig;
+  },
+  deps: HourlySimPipelineDeps,
+): HourlyXpGain {
+  if (deps.creditHourlyXp === false) {
+    return { popXp: 0, moneyXp: 0, totalXp: 0 };
+  }
+  const avgSat = getCityAverageSatisfaction(state, params.config);
+  const gain = computeHourlyXpGain({
+    population: avgSat.totalPopulation,
+    satisfactionTier: avgSat.tier,
+    money: state.money,
+    eligibleIncomeCents: params.eligibleIncomeCents,
+    config: params.config,
+  });
+  state.xpTotal += gain.totalXp;
+  state.xp = capDisplayXp(state.xpTotal, params.cityLevel, params.config);
+  const milestones = updateXpLevelMilestones(
+    state.xpLevelAt,
+    state.xpTotal,
+    params.simNowMs,
+    params.config,
+  );
+  for (let i = 0; i < milestones.length; i++) {
+    state.xpLevelAt[i] = milestones[i] ?? 0;
+  }
+  return gain;
+}
+
 /** 更新环境分；拥堵尾气是其中一种来源，先对到最近一次发布的车流。 */
 function refreshDynamicEnvironment(
   state: CitySimState,
@@ -199,6 +272,7 @@ function runDailyEvalStep(
   ctx: SimTaskContext,
   deps: HourlySimPipelineDeps,
   citySeed: number,
+  lastEligibleIncomeRef: { value: number },
 ): void {
   const cfg = deps.config ?? ctx.config;
   const cityLevel = resolveCityLevel(ctx.state, deps);
@@ -212,11 +286,19 @@ function runDailyEvalStep(
     citySeed,
     config: cfg,
   });
+  const eligibleIncomeCents = lastEligibleIncomeRef.value;
+  lastEligibleIncomeRef.value = 0;
+  applyHourlyXpGain(
+    ctx.state,
+    { cityLevel, simNowMs: ctx.simNowMs, eligibleIncomeCents, config: cfg },
+    deps,
+  );
 }
 
 function createLocalMarketMicroSteps(
   deps: HourlySimPipelineDeps,
   cfgOf: (ctx: SimTaskContext) => BalanceConfig,
+  lastEligibleIncomeRef: { value: number },
 ): HourlySimStepDefinition[] {
   let activeMarket: HourlyLocalMarketSession | null = null;
   return [
@@ -235,6 +317,7 @@ function createLocalMarketMicroSteps(
       run: (ctx) => {
         if (activeMarket?.state !== ctx.state) {
           activeMarket = null;
+          lastEligibleIncomeRef.value = 0;
           return;
         }
         const market = finishHourlyLocalMarketPhase(activeMarket);
@@ -244,6 +327,16 @@ function createLocalMarketMicroSteps(
         const maintenance = computeCityMaintenanceBreakdown(ctx.state, cfgOf(ctx));
         applyHourlyMaintenanceDebit(ctx.state, maintenance.totalHourlyMaintenance, deps);
         deps.onHourlyMaintenanceComputed?.(maintenance);
+        const entry = recordHourlyLedgerIfEnabled(
+          ctx.state,
+          ctx.gameHour,
+          market,
+          maintenance,
+          deps,
+        );
+        const toll = entry ? entry.toll : Math.max(0, deps.getHourlyToll?.(ctx.state) ?? 0);
+        lastEligibleIncomeRef.value =
+          (deps.creditHourlyTax === false ? 0 : market.totalHourlyTax) + toll;
       },
     },
   ];
@@ -295,9 +388,41 @@ function createJobMatchingMicroSteps(
   ];
 }
 
+function createPostMarketMicroSteps(
+  deps: HourlySimPipelineDeps,
+  cfgOf: (ctx: SimTaskContext) => BalanceConfig,
+  opts: { climate: Climate; citySeed: number; lastEligibleIncomeRef: { value: number } },
+): HourlySimStepDefinition[] {
+  const step = (name: string, run: SimStepHandler): HourlySimStepDefinition => ({ name, run });
+  return [
+    step('hourly_move_in_out', (ctx) => {
+      stepPopulationMoveInOut(ctx.state, resolveCityLevel(ctx.state, deps), cfgOf(ctx));
+    }),
+    step('hourly_education', (ctx) => {
+      stepEducationAdvance(ctx.state, cfgOf(ctx));
+    }),
+    ...createJobMatchingMicroSteps(cfgOf),
+    step('hourly_satisfaction_0', (ctx) => {
+      recomputeResidentialSatisfactionSlice(ctx.state, 0, 2, cfgOf(ctx));
+    }),
+    step('hourly_satisfaction_1', (ctx) => {
+      recomputeResidentialSatisfactionSlice(ctx.state, 1, 2, cfgOf(ctx));
+    }),
+    step('hourly_growth', (ctx) => {
+      runGrowthStep(ctx, deps, opts.climate, opts.citySeed);
+    }),
+    step('hourly_job_switch', (ctx) => {
+      runJobSwitchStep(ctx, deps);
+    }),
+    step('hourly_daily_eval', (ctx) => {
+      runDailyEvalStep(ctx, deps, opts.citySeed, opts.lastEligibleIncomeRef);
+    }),
+  ];
+}
+
 /**
  * 构造细粒度原子整点微步数组（水电燃气 → 公共服务覆盖与等待期 → 地形环境 → 动态环境 → 就近商场 →
- * 本城市场与税收 → 小时维护费 → 搬进搬出 → 升学 → 找工作分档最短路与分配 → 满意度 → 需求与长楼 → 轮转换岗与升降判定）。
+ * 本城市场与税收 → 小时维护费与账本 → 搬进搬出 → 升学 → 找工作分档最短路与分配 → 满意度 → 需求与长楼 → 轮转换岗与升降判定 → 小时经验）。
  */
 export function createHourlySimPipeline(
   deps: HourlySimPipelineDeps,
@@ -306,6 +431,7 @@ export function createHourlySimPipeline(
   const citySeed = deps.citySeed ?? 1;
   const cfgOf = (ctx: SimTaskContext): BalanceConfig => deps.config ?? ctx.config;
   const step = (name: string, run: SimStepHandler): HourlySimStepDefinition => ({ name, run });
+  const lastEligibleIncomeRef = { value: 0 };
 
   return [
     step('hourly_utilities', (ctx) => {
@@ -329,29 +455,8 @@ export function createHourlySimPipeline(
     step('hourly_nearby_mall', (ctx) => {
       ensureNearbyMallFresh(ctx.state, cfgOf(ctx));
     }),
-    ...createLocalMarketMicroSteps(deps, cfgOf),
-    step('hourly_move_in_out', (ctx) => {
-      stepPopulationMoveInOut(ctx.state, resolveCityLevel(ctx.state, deps), cfgOf(ctx));
-    }),
-    step('hourly_education', (ctx) => {
-      stepEducationAdvance(ctx.state, cfgOf(ctx));
-    }),
-    ...createJobMatchingMicroSteps(cfgOf),
-    step('hourly_satisfaction_0', (ctx) => {
-      recomputeResidentialSatisfactionSlice(ctx.state, 0, 2, cfgOf(ctx));
-    }),
-    step('hourly_satisfaction_1', (ctx) => {
-      recomputeResidentialSatisfactionSlice(ctx.state, 1, 2, cfgOf(ctx));
-    }),
-    step('hourly_growth', (ctx) => {
-      runGrowthStep(ctx, deps, climate, citySeed);
-    }),
-    step('hourly_job_switch', (ctx) => {
-      runJobSwitchStep(ctx, deps);
-    }),
-    step('hourly_daily_eval', (ctx) => {
-      runDailyEvalStep(ctx, deps, citySeed);
-    }),
+    ...createLocalMarketMicroSteps(deps, cfgOf, lastEligibleIncomeRef),
+    ...createPostMarketMicroSteps(deps, cfgOf, { climate, citySeed, lastEligibleIncomeRef }),
   ];
 }
 
@@ -397,6 +502,68 @@ function runHourlyPreMarketStages(
   return { utilities, serviceCoverage, nearbyMall };
 }
 
+function runHourlyMarketAndMaintStages(
+  state: CitySimState,
+  simNowMs: number,
+  resolvedHour: number,
+  deps: HourlySimPipelineDeps,
+  cfg: BalanceConfig,
+): {
+  readonly market: LocalMarketResult;
+  readonly maintenance: CityMaintenanceBreakdown;
+  readonly ledgerEntry: HourlyLedgerEntry | null;
+  readonly eligibleIncomeCents: number;
+} {
+  const market = computeLocalMarket(state, cfg, resolveExternalInput(state, simNowMs, deps));
+  applyHourlyTaxCredit(state, market.totalHourlyTax, deps);
+  deps.onHourlyMarketComputed?.(market);
+
+  const maintenance = computeCityMaintenanceBreakdown(state, cfg);
+  applyHourlyMaintenanceDebit(state, maintenance.totalHourlyMaintenance, deps);
+  deps.onHourlyMaintenanceComputed?.(maintenance);
+
+  const ledgerEntry = recordHourlyLedgerIfEnabled(state, resolvedHour, market, maintenance, deps);
+  const hourlyToll = ledgerEntry ? ledgerEntry.toll : Math.max(0, deps.getHourlyToll?.(state) ?? 0);
+  const eligibleIncomeCents =
+    (deps.creditHourlyTax === false ? 0 : market.totalHourlyTax) + hourlyToll;
+  return { market, maintenance, ledgerEntry, eligibleIncomeCents };
+}
+
+function runHourlyGrowthAndEvalStages(
+  state: CitySimState,
+  params: {
+    deps: HourlySimPipelineDeps;
+    cityLevel: number;
+    climate: Climate;
+    hourSlot: number;
+    simNowMs: number;
+    citySeed: number;
+    config: BalanceConfig;
+  },
+) {
+  const { deps, cityLevel, climate, hourSlot, simNowMs, citySeed, config } = params;
+  state.simHourCount += 1;
+  const demandBars = computeDemandBars(state, deps.terrain, cityLevel, config);
+  const growth = stepBuildingGrowth(state, {
+    terrain: deps.terrain,
+    cityLevel,
+    climate,
+    simNowMs,
+    citySeed,
+    config,
+  });
+  const jobSwitch = stepDailyJobSwitch(state, hourSlot, config);
+  const dailyEval = stepDailyBuildingEvaluation(state, {
+    terrain: deps.terrain,
+    cityLevel,
+    hourSlot,
+    simNowMs,
+    citySeed,
+    config,
+  });
+  return { demandBars, growth, jobSwitch, dailyEval };
+}
+
 /**
  * 同步一次性执行完整整点模拟，包括这个小时的交通分配（便于单测与机器人模拟直接观测每步输出）。
  */
@@ -415,52 +582,38 @@ export function runFullHourlyTick(
   const hourSlot = ((resolvedHour % hoursPerDay) + hoursPerDay) % hoursPerDay;
 
   const pre = runHourlyPreMarketStages(state, simNowMs, deps, cfg);
-  const market = computeLocalMarket(state, cfg, resolveExternalInput(state, simNowMs, deps));
-  applyHourlyTaxCredit(state, market.totalHourlyTax, deps);
-  deps.onHourlyMarketComputed?.(market);
-
-  const maintenance = computeCityMaintenanceBreakdown(state, cfg);
-  applyHourlyMaintenanceDebit(state, maintenance.totalHourlyMaintenance, deps);
-  deps.onHourlyMaintenanceComputed?.(maintenance);
-
+  const fin = runHourlyMarketAndMaintStages(state, simNowMs, resolvedHour, deps, cfg);
   const moveInOut = stepPopulationMoveInOut(state, cityLevel, cfg);
   const education = stepEducationAdvance(state, cfg);
   const jobMatching = stepJobMatching(state, cfg);
   const satisfaction = recomputeResidentialSatisfaction(state, cfg);
-
-  state.simHourCount += 1;
-  const demandBars = computeDemandBars(state, deps.terrain, cityLevel, cfg);
-  const growth = stepBuildingGrowth(state, {
-    terrain: deps.terrain,
+  const tail = runHourlyGrowthAndEvalStages(state, {
+    deps,
     cityLevel,
     climate,
-    simNowMs,
-    citySeed,
-    config: cfg,
-  });
-  const jobSwitch = stepDailyJobSwitch(state, hourSlot, cfg);
-  const dailyEval = stepDailyBuildingEvaluation(state, {
-    terrain: deps.terrain,
-    cityLevel,
     hourSlot,
     simNowMs,
     citySeed,
     config: cfg,
   });
+  const xpGain = applyHourlyXpGain(
+    state,
+    { cityLevel, simNowMs, eligibleIncomeCents: fin.eligibleIncomeCents, config: cfg },
+    deps,
+  );
   new TrafficAssigner(cfg, deps.getExternalTrips).run(state, resolvedHour, () => true);
 
   return {
     gameHour: resolvedHour,
     ...pre,
-    market,
-    maintenance,
+    market: fin.market,
+    maintenance: fin.maintenance,
     moveInOut,
     education,
     jobMatching,
     satisfaction,
-    demandBars,
-    growth,
-    jobSwitch,
-    dailyEval,
+    ...tail,
+    ledgerEntry: fin.ledgerEntry,
+    xpGain,
   };
 }
