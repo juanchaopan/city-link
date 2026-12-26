@@ -89,9 +89,10 @@ export interface PreTickExpiringSnapshot {
   readonly conversionTiles: ReadonlyMap<number, readonly number[]>;
   /** 按工程编号记下的长工期（>10 分钟）待完工工程信息。 */
   readonly longBuildsByConstructionId: ReadonlyMap<number, LongBuildMailInfo>;
-  /** 按对象编号记下的长工期（>10 分钟）待完工工程信息（兼容 building_completed）。 */
-  readonly longBuildsByObjectId: ReadonlyMap<number, LongBuildMailInfo>;
 }
+
+const EMPTY_CONVERSION_TILES: ReadonlyMap<number, readonly number[]> = new Map();
+const EMPTY_LONG_BUILDS: ReadonlyMap<number, LongBuildMailInfo> = new Map();
 
 /** 一帧累计的改动。 */
 export interface TickChanges extends BuildingChanges {
@@ -156,22 +157,6 @@ function inspectExpiringObject(
         }
       : {}),
   };
-}
-
-/**
- * 到期后让路口换类型的工程：建成后换路口，和修路时选的环岛的清林。
- *
- * 修路工程也在路口记录里，但它完工时要上报的是路，所以有对象的工程不算。
- */
-function snapshotDueConversions(state: CitySimState, simNowMs: number): Map<number, number[]> {
-  const tilesById = new Map<number, number[]>();
-  if (state.intersectionWorks.size === 0) return tilesById;
-  for (const { id, objectId, finishAt } of state.constructions.values()) {
-    if (finishAt > simNowMs || classifyExpiringObject(state, objectId)) continue;
-    const tiles = collectIntersectionWorkTiles(state, id);
-    if (tiles.length > 0) tilesById.set(id, tiles);
-  }
-  return tilesById;
 }
 
 function pickMidTileCoord(
@@ -271,42 +256,81 @@ function resolveLongBuildInfo(
   };
 }
 
-function snapshotDueLongBuilds(
-  state: CitySimState,
-  simNowMs: number,
-  conversionTiles: ReadonlyMap<number, readonly number[]>,
-  config: BalanceConfig,
-): {
-  readonly byConstructionId: Map<number, LongBuildMailInfo>;
-  readonly byObjectId: Map<number, LongBuildMailInfo>;
-} {
-  const byConstructionId = new Map<number, LongBuildMailInfo>();
-  const byObjectId = new Map<number, LongBuildMailInfo>();
-  for (const c of state.constructions.values()) {
-    if (c.kind === 'demolish' || c.finishAt > simNowMs) continue;
-    if (c.finishAt - c.startedAt <= LONG_BUILD_MAIL_THRESHOLD_MS) continue;
-    const info = resolveLongBuildInfo(state, c.id, c.objectId, conversionTiles, config);
-    byConstructionId.set(c.id, info);
-    byObjectId.set(c.objectId, info);
-  }
-  return { byConstructionId, byObjectId };
+interface ConstructionPreTickAcc {
+  readonly targets: Map<number, ExpiringTargetInfo>;
+  readonly hasIntersectionWorks: boolean;
+  conversionTiles: Map<number, number[]> | null;
+  longBuildsByConstructionId: Map<number, LongBuildMailInfo> | null;
 }
 
-/** 推进之前记下这一帧会到期消失的对象和它们的格子。 */
+function inspectDueNonDemolishConstruction(
+  state: CitySimState,
+  c: {
+    readonly id: number;
+    readonly objectId: number;
+    readonly startedAt: number;
+    readonly finishAt: number;
+  },
+  config: BalanceConfig,
+  acc: ConstructionPreTickAcc,
+): void {
+  if (acc.hasIntersectionWorks && !classifyExpiringObject(state, c.objectId)) {
+    const tiles = collectIntersectionWorkTiles(state, c.id);
+    if (tiles.length > 0) {
+      acc.conversionTiles ??= new Map<number, number[]>();
+      acc.conversionTiles.set(c.id, tiles);
+    }
+  }
+  if (c.finishAt - c.startedAt > LONG_BUILD_MAIL_THRESHOLD_MS) {
+    acc.longBuildsByConstructionId ??= new Map<number, LongBuildMailInfo>();
+    acc.longBuildsByConstructionId.set(
+      c.id,
+      resolveLongBuildInfo(
+        state,
+        c.id,
+        c.objectId,
+        acc.conversionTiles ?? EMPTY_CONVERSION_TILES,
+        config,
+      ),
+    );
+  }
+}
+
+function scanDueConstructions(
+  state: CitySimState,
+  simNowMs: number,
+  config: BalanceConfig,
+): ConstructionPreTickAcc {
+  const acc: ConstructionPreTickAcc = {
+    targets: new Map<number, ExpiringTargetInfo>(),
+    hasIntersectionWorks: state.intersectionWorks.size > 0,
+    conversionTiles: null,
+    longBuildsByConstructionId: null,
+  };
+  for (const c of state.constructions.values()) {
+    if (c.kind === 'demolish') {
+      if (c.undoUntil >= simNowMs) continue;
+      const info = inspectExpiringObject(state, c.objectId, config);
+      if (info) acc.targets.set(c.objectId, info);
+      continue;
+    }
+    if (c.finishAt <= simNowMs) {
+      inspectDueNonDemolishConstruction(state, c, config, acc);
+    }
+  }
+  return acc;
+}
+
+/** 推进之前记下这一帧会到期消失的对象、换路口工程与长工期完工工程。 */
 export function snapshotExpiringTargets(
   state: CitySimState,
   simNowMs: number,
   config: BalanceConfig,
 ): PreTickExpiringSnapshot {
-  const targets = new Map<number, ExpiringTargetInfo>();
+  const acc = scanDueConstructions(state, simNowMs, config);
   const addBuilding = (b: SyncBuilding | undefined): void => {
-    if (b) targets.set(b.id, { kind: 'building', tiles: collectTilesForRect(b) });
+    if (b) acc.targets.set(b.id, { kind: 'building', tiles: collectTilesForRect(b) });
   };
-  for (const c of state.constructions.values()) {
-    if (c.kind !== 'demolish' || c.undoUntil >= simNowMs) continue;
-    const info = inspectExpiringObject(state, c.objectId, config);
-    if (info) targets.set(c.objectId, info);
-  }
   for (const pending of state.pendingZoneDemolitions.values()) {
     if (pending.undoUntil >= simNowMs) continue;
     for (const id of pending.buildingIds) addBuilding(state.buildings.get(id));
@@ -316,14 +340,11 @@ export function snapshotExpiringTargets(
   for (const b of vacating) {
     if (b.statusSince + vacateMs <= simNowMs) addBuilding(b);
   }
-  const conversionTiles = snapshotDueConversions(state, simNowMs);
-  const longBuilds = snapshotDueLongBuilds(state, simNowMs, conversionTiles, config);
   return {
-    targets,
+    targets: acc.targets,
     vacatingBuildingIds: new Set(vacating.map(({ id }) => id)),
-    conversionTiles,
-    longBuildsByConstructionId: longBuilds.byConstructionId,
-    longBuildsByObjectId: longBuilds.byObjectId,
+    conversionTiles: acc.conversionTiles ?? EMPTY_CONVERSION_TILES,
+    longBuildsByConstructionId: acc.longBuildsByConstructionId ?? EMPTY_LONG_BUILDS,
   };
 }
 
@@ -518,11 +539,6 @@ function handleTickEvent(
       handleConstructionCompleted(target, ev, ctx);
       break;
     case 'building_completed':
-      maybeRecordLongBuildMail(
-        target.state,
-        ctx.preTick.longBuildsByObjectId.get(ev.objectId),
-        ctx.simNowMs,
-      );
       handleCompleted(target, ev.objectId, ctx);
       break;
     case 'demolition_finalized':

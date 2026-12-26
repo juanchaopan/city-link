@@ -40,7 +40,7 @@ import { createEmptyStateView } from '../state-views';
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import { computeCityDockTopY } from './city-dock';
-import { resolveConnectionStatus, resolveDisplayMoney } from './city-hud';
+import { resolveBadgeCanLevelUp, resolveConnectionStatus, resolveDisplayMoney } from './city-hud';
 import { createEconomyMiniCard } from './economy-card';
 import { createLevelMiniCard } from './level-card';
 import { createMailScreenContent, type MailScreenHandle, type MailTabId } from './mail-screen';
@@ -203,8 +203,7 @@ function buildFallbackLevelViewModel(state: CityScreenState): LevelViewModel {
   const level = state.city.level;
   const isMaxLevel = level >= 10;
   const nextThreshold = state.xpForNextLevel;
-  const canLevelUp =
-    !isMaxLevel && (state.canLevelUp ?? (nextThreshold > 0 && state.city.xp >= nextThreshold));
+  const canLevelUp = resolveBadgeCanLevelUp(state);
   return {
     level,
     xp: state.city.xp,

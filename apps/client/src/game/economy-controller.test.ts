@@ -82,7 +82,8 @@ describe('EconomyController 经济、税率、24h 账本、负资禁造与破产
     const markDirty = vi.fn();
     const econ = createEconomyController({
       session,
-      syncController: { recordTaxByClassChange, saveManager: { markDirty } },
+      syncController: { recordTaxByClassChange },
+      saveManager: { markDirty },
       now: () => BASE_TIME,
     });
 
@@ -103,7 +104,19 @@ describe('EconomyController 经济、税率、24h 账本、负资禁造与破产
       agricultural: 'high',
     });
     expect(recordTaxByClassChange).toHaveBeenCalledTimes(1);
-    expect(markDirty).toHaveBeenCalledTimes(1);
+    expect(markDirty).not.toHaveBeenCalled();
+
+    // 无 syncController 时回退调用 saveManager.markDirty 一次
+    const fallbackMarkDirty = vi.fn();
+    const econWithoutSync = createEconomyController({
+      session,
+      saveManager: { markDirty: fallbackMarkDirty },
+      now: () => BASE_TIME,
+    });
+    expect(econWithoutSync.setTaxTier('all', 'normal').changed).toBe(true);
+    expect(fallbackMarkDirty).toHaveBeenCalledTimes(1);
+    expect(econ.setTaxTier('commercial', 'high').changed).toBe(true);
+    expect(recordTaxByClassChange).toHaveBeenCalledTimes(2);
 
     // 放入在建市政厅（constructing）：依然不能分税
     placeStraightRoad(session, 20, 18, 26);
@@ -155,7 +168,7 @@ describe('EconomyController 经济、税率、24h 账本、负资禁造与破产
     const noop = econ.setTaxTier('industrial', 'high');
     expect(noop.changed).toBe(false);
     expect(noop.affectedClasses).toEqual([]);
-    expect(recordTaxByClassChange).toHaveBeenCalledTimes(3);
+    expect(recordTaxByClassChange).toHaveBeenCalledTimes(4);
   });
 
   it('C1/C1a/C1b 24h 账本汇总、过小项合并为“其他”、过路费上限与 C2/C2a/C2b 地图着色查询', () => {
@@ -294,9 +307,20 @@ describe('EconomyController 经济、税率、24h 账本、负资禁造与破产
     const resOverlay = econ.getEconomyOverlayData('residentialTax');
     expect(resOverlay.kind).toBe('income_tax');
     expect(resOverlay.buildings).toHaveLength(1);
-    expect(resOverlay.buildings[0]).toMatchObject({ buildingId: 301, intensityBps: 10_000 });
-    expect(resOverlay.buildings[0]?.tiles).toHaveLength(4);
+    expect(resOverlay.buildings[0]).toMatchObject({
+      buildingId: 301,
+      anchorX: 10,
+      anchorY: 11,
+      width: 2,
+      depth: 2,
+      intensityBps: 10_000,
+    });
     expect(resOverlay.emptyMessage).toBeNull();
+    // 未发生相关状态变更时复用同一缓存对象引用
+    expect(econ.getEconomyOverlayData('residentialTax')).toBe(resOverlay);
+    // 调税后缓存失效并重建
+    econ.setTaxTier('all', 'high');
+    expect(econ.getEconomyOverlayData('residentialTax')).not.toBe(resOverlay);
 
     const roadOverlay = econ.getEconomyOverlayData('roads');
     expect(roadOverlay.kind).toBe('maintenance');
@@ -435,6 +459,11 @@ describe('EconomyController 经济、税率、24h 账本、负资禁造与破产
     expect(vm12h.inBankruptcyProtection).toBe(true);
     expect(vm12h.bankruptcyMode).toBe('protection_12h');
     expect(vm12h.bankruptcyRemainingMs).toBe(43_200_000 - 10_000);
+    expect(econ.getHudSnapshot(BASE_TIME + 120_000 + 10_000)).toEqual({
+      displayMoney: vm12h.displayMoney,
+      inBankruptcyProtection: true,
+      bankruptcyRemainingSec: 43_190,
+    });
 
     // 正好停在红线（money === redline）不得解除破产保护
     session.setMoney(redline);

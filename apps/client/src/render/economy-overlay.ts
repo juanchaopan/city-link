@@ -19,6 +19,8 @@ const FEEDBACK_UP_COLOR = 0x3fa75a;
 const FEEDBACK_DOWN_COLOR = 0xd2473a;
 const FEEDBACK_NEUTRAL_COLOR = 0xe9c46a;
 const FEEDBACK_STROKE_COLOR = 0x2a1d0c;
+const FEEDBACK_BASE_LIFT_PX = 12;
+const FEEDBACK_TRAVEL_PX = 18;
 const MAX_FEEDBACK_BUILDINGS = 48;
 
 export interface EconomyOverlayStats {
@@ -46,13 +48,7 @@ function resolveGoldAlpha(intensityBps: number): number {
   return 0.5;
 }
 
-function drawTaxFeedbackGlyph(
-  g: Graphics,
-  cx: number,
-  cy: number,
-  tier: PolicyTier,
-  alpha: number,
-): void {
+function drawTaxFeedbackGlyph(g: Graphics, cx: number, cy: number, tier: PolicyTier): void {
   const r = 7;
   const fill =
     tier === 'low'
@@ -60,16 +56,14 @@ function drawTaxFeedbackGlyph(
       : tier === 'high'
         ? FEEDBACK_DOWN_COLOR
         : FEEDBACK_NEUTRAL_COLOR;
-  g.circle(cx, cy, r)
-    .fill({ color: fill, alpha })
-    .stroke({ color: FEEDBACK_STROKE_COLOR, width: 1.2, alpha });
+  g.circle(cx, cy, r).fill({ color: fill }).stroke({ color: FEEDBACK_STROKE_COLOR, width: 1.2 });
 
   if (tier === 'low') {
-    g.poly([cx, cy - 4, cx + 4, cy + 2.5, cx - 4, cy + 2.5]).fill({ color: 0xffffff, alpha });
+    g.poly([cx, cy - 4, cx + 4, cy + 2.5, cx - 4, cy + 2.5]).fill({ color: 0xffffff });
   } else if (tier === 'high') {
-    g.poly([cx, cy + 4, cx + 4, cy - 2.5, cx - 4, cy - 2.5]).fill({ color: 0xffffff, alpha });
+    g.poly([cx, cy + 4, cx + 4, cy - 2.5, cx - 4, cy - 2.5]).fill({ color: 0xffffff });
   } else {
-    g.roundRect(cx - 3.5, cy - 1.2, 7, 2.4, 1).fill({ color: 0x2a1d0c, alpha });
+    g.roundRect(cx - 3.5, cy - 1.2, 7, 2.4, 1).fill({ color: 0x2a1d0c });
   }
 }
 
@@ -98,23 +92,25 @@ export class EconomyOverlay {
   }
 
   setOverlayData(data: EconomyOverlayData | null): void {
-    if (this.destroyed) return;
+    if (this.destroyed || this.overlayData === data) return;
     this.overlayData = data;
     this.redrawHighlight();
   }
 
   setSnapshot(snapshot: ReadonlyRoadRenderSnapshot | null): void {
-    if (this.destroyed) return;
+    if (this.destroyed || this.snapshot === snapshot) return;
     this.snapshot = snapshot;
-    if (this.feedback) this.redrawFeedback();
+    if (this.feedback) {
+      this.redrawFeedbackGlyphs();
+      this.applyFeedbackTransform();
+    }
   }
 
   setFrozenTimeMs(timeMs: number | null): void {
     if (this.destroyed) return;
     this.frozenTimeMs = timeMs;
     if (timeMs !== null && this.feedback) {
-      this.feedback = null;
-      this.feedbackGraphics.clear();
+      this.clearFeedback();
     }
   }
 
@@ -126,18 +122,18 @@ export class EconomyOverlay {
       tier,
       elapsedMs: 0,
     };
-    this.redrawFeedback();
+    this.redrawFeedbackGlyphs();
+    this.applyFeedbackTransform();
   }
 
   tick(deltaMs: number): void {
     if (this.destroyed || this.frozenTimeMs !== null || !this.feedback || deltaMs <= 0) return;
     this.feedback.elapsedMs += deltaMs;
     if (this.feedback.elapsedMs >= TAX_FEEDBACK_DURATION_MS) {
-      this.feedback = null;
-      this.feedbackGraphics.clear();
+      this.clearFeedback();
       return;
     }
-    this.redrawFeedback();
+    this.applyFeedbackTransform();
   }
 
   private redrawHighlight(): void {
@@ -174,17 +170,28 @@ export class EconomyOverlay {
     }
   }
 
-  private redrawFeedback(): void {
+  private clearFeedback(): void {
+    this.feedback = null;
+    this.feedbackGraphics.clear();
+    this.feedbackGraphics.y = 0;
+    this.feedbackGraphics.alpha = 1;
+  }
+
+  private applyFeedbackTransform(): void {
+    const fb = this.feedback;
+    if (!fb) return;
+    const progress = Math.max(0, Math.min(1, fb.elapsedMs / TAX_FEEDBACK_DURATION_MS));
+    this.feedbackGraphics.y = -progress * FEEDBACK_TRAVEL_PX;
+    this.feedbackGraphics.alpha = 1 - progress * 0.85;
+  }
+
+  private redrawFeedbackGlyphs(): void {
     this.feedbackGraphics.clear();
     const fb = this.feedback;
     const snap = this.snapshot;
     if (!fb || !snap) return;
 
-    const progress = Math.max(0, Math.min(1, fb.elapsedMs / TAX_FEEDBACK_DURATION_MS));
-    const liftPx = 12 + progress * 18;
-    const alpha = 1 - progress * 0.85;
     let drawn = 0;
-
     for (const b of snap.buildings) {
       if (b.status !== 'active' || !fb.classes.has(b.type)) continue;
       const center = tileCenterToWorld(
@@ -192,7 +199,12 @@ export class EconomyOverlay {
         b.anchorX + b.width / 2,
         b.anchorY + b.depth / 2,
       );
-      drawTaxFeedbackGlyph(this.feedbackGraphics, center.x, center.y - liftPx, fb.tier, alpha);
+      drawTaxFeedbackGlyph(
+        this.feedbackGraphics,
+        center.x,
+        center.y - FEEDBACK_BASE_LIFT_PX,
+        fb.tier,
+      );
       drawn += 1;
       if (drawn >= MAX_FEEDBACK_BUILDINGS) break;
     }
@@ -212,6 +224,7 @@ export class EconomyOverlay {
     if (this.destroyed) return;
     this.destroyed = true;
     this.overlayData = null;
+    this.snapshot = null;
     this.feedback = null;
     this.view.destroy({ children: true });
   }

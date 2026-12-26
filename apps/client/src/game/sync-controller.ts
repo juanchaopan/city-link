@@ -18,7 +18,7 @@ import {
   estimateChangesBuildCostFloor,
   type KeptTileCharge,
 } from '@city-link/sim';
-import { type GameClient, GameClientError } from '../net/game-client';
+import { type GameClient, type GameClientError, toGameClientError } from '../net/game-client';
 import {
   createEmptySyncChanges,
   createSyncQueue,
@@ -268,12 +268,6 @@ function publishSnapshot(rt: SyncControllerRuntime): void {
   rt.store.set(next);
 }
 
-function toSyncClientError(error: unknown): GameClientError {
-  if (error instanceof GameClientError) return error;
-  const message = error instanceof Error ? error.message : '同步请求失败';
-  return new GameClientError({ kind: 'network', message, cause: error });
-}
-
 function isControllerDisposed(rt: SyncControllerRuntime): boolean {
   return rt.disposed;
 }
@@ -509,7 +503,7 @@ function resolveBaselineInputs(
 }
 
 function routeRebuildError(rt: SyncControllerRuntime, rawError: unknown): void {
-  const clientError = toSyncClientError(rawError);
+  const clientError = toGameClientError(rawError, '同步请求失败');
   if (!clientError.retryable) {
     handleFatalSyncError(rt, clientError);
   } else {

@@ -212,7 +212,8 @@ interface LevelBadgeHandle {
   setGlowProgress(phase01: number | null): void;
 }
 
-function resolveBadgeCanLevelUp(state: CityScreenState): boolean {
+/** 判定城市是否可升级（10 级满级返回 false，优先采用显式 canLevelUp，回退至 xp 阈值比较）。 */
+export function resolveBadgeCanLevelUp(state: CityScreenState): boolean {
   if (state.city.level >= 10) return false;
   if (state.canLevelUp !== undefined) return state.canLevelUp;
   return state.xpForNextLevel > 0 && state.city.xp >= state.xpForNextLevel;

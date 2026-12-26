@@ -2,14 +2,12 @@
 
 import type { BudgetByService, DensityTier, PolicyTier } from '@city-link/protocol';
 import {
-  canAffordCityAction,
   type DemolishSelectionInput,
   getFacilitySpec,
   getRoadUnlockLevel,
   getZoneBrushUnlockLevel,
   type InterchangeTemplateKind,
   markSeenNewTag,
-  previewIntersectionConversion,
   type PublicServiceBudgetGroup,
   RAIL_UNLOCK_LEVEL,
   type SetPublicServiceBudgetResult,
@@ -349,18 +347,13 @@ function toggleBuiltIntersection(
 ): ToggleIntersectionResult {
   const { session } = rt;
   const state = session.getState();
-  const terrain = session.getTerrainView();
-  const config = session.getConfig();
-  const preview = previewIntersectionConversion(state, terrain, tileIndex, config);
-  if (preview && !canAffordCityAction(state.money, preview.cost)) {
-    return {
-      ok: false,
-      errorCode: 'INSUFFICIENT_FUNDS',
-      requiredMoney: preview.cost,
-      shortfall: preview.cost - state.money,
-    };
-  }
-  const result = toggleIntersectionKind(state, terrain, tileIndex, nowMs, config);
+  const result = toggleIntersectionKind(
+    state,
+    session.getTerrainView(),
+    tileIndex,
+    nowMs,
+    session.getConfig(),
+  );
   if (!result.ok) return result;
   finishCommittedAction(rt, result, collectUndoTiles(state, result.undoRecord), nowMs);
   return result;

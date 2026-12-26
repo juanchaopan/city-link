@@ -9,9 +9,9 @@
 import type { BuildingType, PolicyTier, TaxByClass, TaxRateByClass } from '@city-link/protocol';
 import {
   canAffordCityAction,
+  type CitySimState,
   computeBuildingHourlyTaxContributions,
   computeDailyTollCap,
-  evaluateBankruptcyTransition,
   getBankruptcyRedline,
   getHourlyLedgerEntryExpense,
   getHourlyLedgerEntryIncome,
@@ -24,7 +24,6 @@ import {
   setTaxRateByClass,
   summarizeHourlyLedger,
 } from '@city-link/sim';
-import { collectTilesForRect } from './city-building-changes';
 import type { CitySimSession } from './city-sim-types';
 import { collectObjectTiles } from './city-tick-changes';
 
@@ -118,6 +117,13 @@ export interface EconomyViewModel {
   readonly dailyTollCap: number;
 }
 
+/** 顶栏每秒刷新消费的轻量资金与破产保护状态。 */
+export interface EconomyHudSnapshot {
+  readonly displayMoney: number;
+  readonly inBankruptcyProtection: boolean;
+  readonly bankruptcyRemainingSec: number;
+}
+
 /** C2 税收着色单栋楼数据。 */
 export interface EconomyOverlayBuildingItem {
   readonly buildingId: number;
@@ -126,7 +132,6 @@ export interface EconomyOverlayBuildingItem {
   readonly anchorY: number;
   readonly width: number;
   readonly depth: number;
-  readonly tiles: readonly number[];
   readonly hourlyAmount: number;
   readonly shareBps: number;
   readonly intensityBps: number;
@@ -170,7 +175,6 @@ export interface PerSecondMoneyDisplayOptions {
 
 export interface EconomySyncSink {
   recordTaxByClassChange?(taxByClass: TaxRateByClass): void;
-  readonly saveManager?: { markDirty(): void };
 }
 
 export interface EconomyControllerOptions {
@@ -184,10 +188,10 @@ export interface EconomyControllerOptions {
 
 export interface EconomyController {
   getEconomyViewModel(nowMs?: number): EconomyViewModel;
+  getHudSnapshot(nowMs?: number): EconomyHudSnapshot;
   getEconomyOverlayData(category: EconomyOverlayCategory): EconomyOverlayData;
   setTaxTier(scope: TaxTierScope, tier: PolicyTier): SetTaxTierResult;
   canAffordAction(cost: number): boolean;
-  stepDisplayMoney(nowMs: number): number;
   snapDisplayMoney(): number;
   getDisplayMoney(nowMs?: number): number;
 }
@@ -311,6 +315,30 @@ function buildSegmentedBar<K extends string>(
   return major;
 }
 
+function resolveBankruptcyRemainingMs(state: CitySimState, nowMs: number): number {
+  if (state.bankruptOnlineLeftSec !== null) {
+    return Math.max(0, state.bankruptOnlineLeftSec * 1_000);
+  }
+  return Math.max(0, (state.bankruptDeadline ?? nowMs) - nowMs);
+}
+
+function buildEconomyHudSnapshot(
+  session: CitySimSession,
+  display: PerSecondMoneyDisplay,
+  nowMs: number,
+): EconomyHudSnapshot {
+  const state = session.getState();
+  const displayMoney = display.syncTarget(state.money, nowMs);
+  const inBankruptcyProtection = state.bankruptSince !== null && state.bankruptDeadline !== null;
+  return {
+    displayMoney,
+    inBankruptcyProtection,
+    bankruptcyRemainingSec: inBankruptcyProtection
+      ? Math.ceil(resolveBankruptcyRemainingMs(state, nowMs) / 1_000)
+      : 0,
+  };
+}
+
 function resolveBankruptcyView(
   session: CitySimSession,
   nowMs: number,
@@ -339,25 +367,14 @@ function resolveBankruptcyView(
       bankruptcyRemainingMs: 0,
     };
   }
-  if (state.bankruptOnlineLeftSec !== null) {
-    return {
-      redline,
-      inBankruptcyProtection: true,
-      bankruptcyMode: 'online_grace',
-      bankruptSince: state.bankruptSince,
-      bankruptDeadline: state.bankruptDeadline,
-      bankruptOnlineLeftSec: state.bankruptOnlineLeftSec,
-      bankruptcyRemainingMs: Math.max(0, state.bankruptOnlineLeftSec * 1_000),
-    };
-  }
   return {
     redline,
     inBankruptcyProtection: true,
-    bankruptcyMode: 'protection_12h',
+    bankruptcyMode: state.bankruptOnlineLeftSec !== null ? 'online_grace' : 'protection_12h',
     bankruptSince: state.bankruptSince,
     bankruptDeadline: state.bankruptDeadline,
-    bankruptOnlineLeftSec: null,
-    bankruptcyRemainingMs: Math.max(0, (state.bankruptDeadline ?? nowMs) - nowMs),
+    bankruptOnlineLeftSec: state.bankruptOnlineLeftSec,
+    bankruptcyRemainingMs: resolveBankruptcyRemainingMs(state, nowMs),
   };
 }
 
@@ -479,7 +496,6 @@ function buildIncomeTaxOverlay(
       anchorY: b.anchorY,
       width: b.width,
       depth: b.depth,
-      tiles: collectTilesForRect(b),
       hourlyAmount: item.hourlyTax,
       shareBps:
         totalHourlyAmount > 0 ? mulDivFloor(item.hourlyTax, BPS_FULL, totalHourlyAmount) : 0,
@@ -558,6 +574,36 @@ function buildEconomyOverlay(
   return buildMaintenanceOverlay(session, category as MaintenanceCategory);
 }
 
+function buildOverlayCacheKey(state: CitySimState, category: EconomyOverlayCategory): string {
+  const t = state.taxByClass;
+  const b = state.budgetByService;
+  return [
+    category,
+    state.level,
+    state.simHourCount,
+    state.buildingsVersion,
+    state.buildingStatusVersion,
+    state.buildingMetaVersion,
+    state.facilitiesVersion,
+    state.jobAssignmentsVersion,
+    state.jobAssignments.length,
+    state.localMarketSnapshot.buildingEffectiveStarBps.size,
+    state.roads.count,
+    state.roads.tilePoolUsed,
+    state.railsVersion,
+    state.transitLinesVersion,
+    state.constructions.size,
+    t.residential,
+    t.commercial,
+    t.industrial,
+    t.agricultural,
+    b.police,
+    b.fire,
+    b.hospital,
+    b.school,
+  ].join('|');
+}
+
 function applyTaxTierChange(
   options: EconomyControllerOptions,
   scope: TaxTierScope,
@@ -577,9 +623,11 @@ function applyTaxTierChange(
   const affectedClasses = TAX_CLASSES.filter((cls) => before[cls] !== effective[cls]);
   const changed = affectedClasses.length > 0;
   if (changed) {
-    syncController?.recordTaxByClassChange?.(effective);
-    syncController?.saveManager?.markDirty();
-    saveManager?.markDirty();
+    if (syncController?.recordTaxByClassChange) {
+      syncController.recordTaxByClassChange(effective);
+    } else {
+      saveManager?.markDirty();
+    }
     session.notifyStateMutated();
   }
   return { changed, effectiveTaxByClass: effective, affectedClasses, splitUnlocked };
@@ -592,13 +640,27 @@ export function createEconomyController(options: EconomyControllerOptions): Econ
     stepMs: options.displayStepMs,
     smoothSteps: options.displaySmoothSteps,
   });
+  let overlayCache: {
+    readonly state: CitySimState;
+    readonly key: string;
+    readonly data: EconomyOverlayData;
+  } | null = null;
 
   return {
     getEconomyViewModel: (nowMs) => buildEconomyViewModel(options.session, display, nowMs ?? now()),
-    getEconomyOverlayData: (category) => buildEconomyOverlay(options.session, category),
+    getHudSnapshot: (nowMs) => buildEconomyHudSnapshot(options.session, display, nowMs ?? now()),
+    getEconomyOverlayData(category) {
+      const state = options.session.getState();
+      const key = buildOverlayCacheKey(state, category);
+      if (overlayCache?.state === state && overlayCache.key === key) {
+        return overlayCache.data;
+      }
+      const data = buildEconomyOverlay(options.session, category);
+      overlayCache = { state, key, data };
+      return data;
+    },
     setTaxTier: (scope, tier) => applyTaxTierChange(options, scope, tier),
     canAffordAction: (cost) => canAffordCityAction(options.session.getState().money, cost),
-    stepDisplayMoney: (nowMs) => display.syncTarget(options.session.getState().money, nowMs),
     snapDisplayMoney: () => display.snap(options.session.getState().money),
     getDisplayMoney: (nowMs) =>
       nowMs === undefined
@@ -606,5 +668,3 @@ export function createEconomyController(options: EconomyControllerOptions): Econ
         : display.syncTarget(options.session.getState().money, nowMs),
   };
 }
-
-export { evaluateBankruptcyTransition };

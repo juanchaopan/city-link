@@ -2,11 +2,10 @@
 
 import type { PolicyTier } from '@city-link/protocol';
 import type { LevelUnlockItem } from '@city-link/sim';
-import {
-  createEconomyController,
-  type EconomyOverlayCategory,
-  type EconomyViewModel,
-  type TaxTierScope,
+import type {
+  EconomyOverlayCategory,
+  EconomyViewModel,
+  TaxTierScope,
 } from '../../game/economy-controller';
 import type { LevelViewModel, RequestLevelUpSuccess } from '../../game/level-controller';
 import type {
@@ -16,7 +15,7 @@ import type {
 } from '../../game/mail-controller';
 import type { OverlayStack } from '../overlay';
 import type { EconomyViewController } from './city-data-views';
-import { resolveConnectionStatus } from './city-hud';
+import { resolveBadgeCanLevelUp, resolveConnectionStatus } from './city-hud';
 import type { CityOverlayHost, CityOverlayHostOptions } from './city-overlays';
 import type { CityScreenLayers, CityScreenRuntime } from './city-screen-runtime';
 import { createLevelUpRitual, type LevelUpRitualHandle } from './level-up-ritual';
@@ -57,7 +56,6 @@ export interface CityFeatureBindingDeps {
     | 'getEconomyController'
     | 'getLevelController'
     | 'getMailController'
-    | 'getBuildSyncSink'
     | 'frozenSim'
     | 'now'
   >;
@@ -82,23 +80,12 @@ function pickController<T>(
   return direct ?? getter?.() ?? null;
 }
 
-/** 初始化主城关联的经济、等级与站内信控制器（若仅注入 simSession 则自动构造只读/调税经济控制器）。 */
+/** 将外部注入的经济、等级与站内信控制器挂载到运行时（缺省经济控制器在 buildHost 挂载后回退创建）。 */
 export function attachFeatureControllersToRuntime(deps: CityFeatureBindingDeps): void {
   const { rt, actions } = deps;
   rt.levelController = pickController(actions.levelController, actions.getLevelController);
   rt.mailController = pickController(actions.mailController, actions.getMailController);
-  const injectedEconomy = pickController(actions.economyController, actions.getEconomyController);
-  if (injectedEconomy) {
-    rt.economyController = injectedEconomy;
-    return;
-  }
-  const simSession = rt.buildHost?.simSession;
-  if (!simSession) return;
-  rt.economyController = createEconomyController({
-    session: simSession,
-    syncController: actions.getBuildSyncSink?.(),
-    now: () => resolveNowMs(deps),
-  });
+  rt.economyController = pickController(actions.economyController, actions.getEconomyController);
 }
 
 function closeRitualIfOpen(rt: CityScreenRuntime, layers: CityScreenLayers): void {
@@ -290,14 +277,10 @@ export function createCityFeatureBindings(deps: CityFeatureBindingDeps): CityFea
     }
   });
 
-  const canBadgeLevelUpNow = (): boolean => {
-    if (rt.levelController) return rt.levelController.getLevelViewModel().canLevelUp;
-    if (rt.state.city.level >= 10) return false;
-    return (
-      rt.state.canLevelUp ??
-      (rt.state.xpForNextLevel > 0 && rt.state.city.xp >= rt.state.xpForNextLevel)
-    );
-  };
+  const canBadgeLevelUpNow = (): boolean =>
+    rt.levelController
+      ? rt.levelController.getLevelViewModel().canLevelUp
+      : resolveBadgeCanLevelUp(rt.state);
 
   return {
     overlayCallbacks: buildOverlayCallbacks(deps),
@@ -320,12 +303,9 @@ export function createCityFeatureBindings(deps: CityFeatureBindingDeps): CityFea
     },
     stepSecondTick(nowMs) {
       if (!rt.economyController) return;
-      const vm = rt.economyController.getEconomyViewModel(nowMs);
-      rt.hud.updateMoney(vm.displayMoney);
-      rt.hud.updateBankruptcy(
-        vm.inBankruptcyProtection,
-        Math.ceil(vm.bankruptcyRemainingMs / 1_000),
-      );
+      const hud = rt.economyController.getHudSnapshot(nowMs);
+      rt.hud.updateMoney(hud.displayMoney);
+      rt.hud.updateBankruptcy(hud.inBankruptcyProtection, hud.bankruptcyRemainingSec);
     },
     stepFrame(deltaMs) {
       rt.hud.step(deltaMs);

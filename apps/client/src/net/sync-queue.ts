@@ -6,8 +6,14 @@ import type {
   TaxRateByClass,
 } from '@city-link/protocol';
 import type { KeyValueStorage } from '../platform/types';
-import { type GameClient, GameClientError, type SyncCityInput } from './game-client';
+import {
+  type GameClient,
+  type GameClientError,
+  type SyncCityInput,
+  toGameClientError,
+} from './game-client';
 import { type QueuedSyncBatch, splitSyncBatch, type SyncBatchDraft } from './sync-batch-split';
+import { applyPoliciesToSafeTail } from './sync-coalesce-finalize';
 import { coalesceCancelDraftWithQueue } from './sync-queue-coalesce';
 
 export {
@@ -128,12 +134,6 @@ function persistQueue(
     return;
   }
   storage.set(storageKey, JSON.stringify(queue));
-}
-
-function toClientError(error: unknown): GameClientError {
-  if (error instanceof GameClientError) return error;
-  const message = error instanceof Error ? error.message : '网络请求失败';
-  return new GameClientError({ kind: 'network', message, cause: error });
 }
 
 function buildSyncInput(
@@ -268,78 +268,6 @@ function isBatchSafeForTaxAttach(rt: SyncQueueRuntime, batch: QueuedSyncBatch): 
   );
 }
 
-function findLastSafeTaxBatchIndex(rt: SyncQueueRuntime): number {
-  for (let i = rt.queue.length - 1; i >= 0; i -= 1) {
-    const batch = rt.queue[i];
-    if (batch && isBatchSafeForTaxAttach(rt, batch)) return i;
-  }
-  return -1;
-}
-
-function hasTrailingPolicyAfter(
-  queue: readonly QueuedSyncBatch[],
-  tailIdx: number,
-  policy: { readonly budgetByService?: BudgetByService; readonly taxByClass?: TaxRateByClass },
-): boolean {
-  for (let j = tailIdx + 1; j < queue.length; j += 1) {
-    const item = queue[j];
-    if (policy.budgetByService && item?.budgetByService) return true;
-    if (policy.taxByClass && item?.taxByClass) return true;
-  }
-  return false;
-}
-
-interface SyncQueuePolicyFields {
-  readonly budgetByService?: BudgetByService;
-  readonly taxByClass?: TaxRateByClass;
-}
-
-function pickPolicyOverride<T extends object>(
-  incoming: T | undefined,
-  existing: T | undefined,
-  forceApply: boolean,
-): T | undefined {
-  if (!incoming) return undefined;
-  return forceApply || existing !== undefined ? { ...incoming } : undefined;
-}
-
-function patchBatchWithPolicy(
-  batch: QueuedSyncBatch,
-  policy: SyncQueuePolicyFields,
-  forceApply: boolean,
-): QueuedSyncBatch {
-  const budgetByService = pickPolicyOverride(
-    policy.budgetByService,
-    batch.budgetByService,
-    forceApply,
-  );
-  const taxByClass = pickPolicyOverride(policy.taxByClass, batch.taxByClass, forceApply);
-  if (!budgetByService && !taxByClass) return batch;
-  return {
-    ...batch,
-    ...(budgetByService ? { budgetByService } : {}),
-    ...(taxByClass ? { taxByClass } : {}),
-  };
-}
-
-function applyPoliciesToQueueTail(
-  rt: SyncQueueRuntime,
-  nextQueue: QueuedSyncBatch[],
-  tailIdx: number,
-  policy: SyncQueuePolicyFields,
-): void {
-  for (let i = 0; i < tailIdx; i += 1) {
-    const b = nextQueue[i];
-    if (b && isBatchSafeForTaxAttach(rt, b)) {
-      nextQueue[i] = patchBatchWithPolicy(b, policy, false);
-    }
-  }
-  const tail = nextQueue[tailIdx];
-  if (tail) {
-    nextQueue[tailIdx] = patchBatchWithPolicy(tail, policy, true);
-  }
-}
-
 function mergeTaxIntoBatch(
   target: QueuedSyncBatch,
   tax: {
@@ -375,18 +303,20 @@ function attachTaxToHeadBatchInRuntime(
   },
 ): boolean {
   if (rt.disposed || rt.queue.length === 0) return false;
-  const headIdx = rt.queue.findIndex((batch) => isBatchSafeForTaxAttach(rt, batch));
-  const tailIdx = findLastSafeTaxBatchIndex(rt);
-  if (headIdx < 0 || tailIdx < 0 || hasTrailingPolicyAfter(rt.queue, tailIdx, tax)) return false;
-
-  const headTarget = rt.queue[headIdx];
+  const isSafe = (batch: QueuedSyncBatch): boolean => isBatchSafeForTaxAttach(rt, batch);
+  const headIdx = rt.queue.findIndex(isSafe);
+  const headTarget = headIdx >= 0 ? rt.queue[headIdx] : undefined;
   if (!headTarget) return false;
+
   const nextQueue = rt.queue.slice();
   nextQueue[headIdx] = mergeTaxIntoBatch(headTarget, tax);
   if (tax.budgetByService || tax.taxByClass) {
-    applyPoliciesToQueueTail(rt, nextQueue, tailIdx, tax);
+    const applied = applyPoliciesToSafeTail(nextQueue, tax, isSafe);
+    if (!applied.attached) return false;
+    rt.queue = applied.queue;
+  } else {
+    rt.queue = nextQueue;
   }
-  rt.queue = nextQueue;
   persistQueue(rt.options.storage, rt.storageKey, rt.queue);
   return true;
 }
@@ -410,7 +340,7 @@ async function drainSyncQueue(rt: SyncQueueRuntime, onTriggerFlush: () => void):
       rt.inFlightBatchId = null;
       if (isQueueDisposed(rt)) return;
       if (rt.generation !== batchGeneration) continue;
-      handleQueueDispatchError(rt, toClientError(rawError), head, onTriggerFlush);
+      handleQueueDispatchError(rt, toGameClientError(rawError), head, onTriggerFlush);
       return;
     }
   }

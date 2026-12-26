@@ -21,7 +21,7 @@ export interface CoalesceCancelResult<
   readonly remainingDraft: TDraft | null;
 }
 
-interface PolicyFields {
+export interface SyncPolicyFields {
   readonly budgetByService?: BudgetByService;
   readonly taxByClass?: TaxRateByClass;
 }
@@ -126,11 +126,11 @@ function pickLatestPolicy<T extends object>(params: {
 }
 
 function resolvePoliciesToPreserve<TBatch extends CoalesceableQueuedBatch>(params: {
-  readonly draft: PolicyFields;
-  readonly target: PolicyFields;
+  readonly draft: SyncPolicyFields;
+  readonly target: SyncPolicyFields;
   readonly targetRemoved: boolean;
   readonly stripped: StripCompletionResult<TBatch>;
-}): PolicyFields {
+}): SyncPolicyFields {
   const budgetByService = pickLatestPolicy({
     draftValue: params.draft.budgetByService,
     targetValue: params.target.budgetByService,
@@ -162,9 +162,9 @@ function shouldPatchPolicyField(
   return forceApply || existing !== undefined;
 }
 
-function patchBatchPolicies<TBatch extends CoalesceableQueuedBatch>(
+function patchBatchPolicies<TBatch extends SyncPolicyFields>(
   batch: TBatch,
-  policies: PolicyFields,
+  policies: SyncPolicyFields,
   isTail: boolean,
   isSafe: boolean,
 ): TBatch {
@@ -184,12 +184,13 @@ function patchBatchPolicies<TBatch extends CoalesceableQueuedBatch>(
   };
 }
 
-function applyPoliciesToSafeTail<TBatch extends CoalesceableQueuedBatch>(
+/** 将最新的预算/税率档位挂载到队列最后一个可改批次，并覆盖其前方已携带对应字段的可改批次。 */
+export function applyPoliciesToSafeTail<TBatch extends SyncPolicyFields>(
   queue: TBatch[],
-  policies: PolicyFields,
-  progress: SendProgress,
+  policies: SyncPolicyFields,
+  isSafeBatch: (batch: TBatch) => boolean,
 ): { readonly queue: TBatch[]; readonly attached: boolean } {
-  const safeFlags = queue.map((batch) => isSafeBudgetTargetBatch(batch, progress));
+  const safeFlags = queue.map(isSafeBatch);
   const tailIdx = safeFlags.lastIndexOf(true);
   const blockedByTrailing =
     tailIdx < 0 ||
@@ -228,7 +229,7 @@ const EMPTY_MONEY = {
 
 function buildPolicyOnlyRemainingDraft<TDraft extends CoalesceableBatchDraft>(
   draft: TDraft,
-  policies: PolicyFields,
+  policies: SyncPolicyFields,
 ): TDraft {
   const cleaned = Object.fromEntries(
     Object.entries(draft).filter(([key]) => !STRIPPED_BUDGET_DRAFT_KEYS.has(key)),
@@ -261,12 +262,14 @@ function preservePolicies<
 >(
   input: FinalizeInput<TBatch, TDraft>,
   queue: TBatch[],
-  policies: PolicyFields,
+  policies: SyncPolicyFields,
 ): { readonly queue: TBatch[]; readonly remainingDraft: TDraft | null } {
   if (!policies.budgetByService && !policies.taxByClass) {
     return { queue, remainingDraft: null };
   }
-  const applied = applyPoliciesToSafeTail(queue, policies, input.progress);
+  const applied = applyPoliciesToSafeTail(queue, policies, (batch) =>
+    isSafeBudgetTargetBatch(batch, input.progress),
+  );
   if (applied.attached) return { queue: applied.queue, remainingDraft: null };
   if (!input.targetRemoved) {
     return { queue, remainingDraft: buildPolicyOnlyRemainingDraft(input.draft, policies) };

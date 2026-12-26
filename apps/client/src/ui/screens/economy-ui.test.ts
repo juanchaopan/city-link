@@ -403,16 +403,27 @@ describe('顶栏资金状态、C1/C1a/C1b 经济小卡、C2/C2a/C2b 地图着色
     const overlay = new EconomyOverlay(terrain);
     expect(overlay.view.children).toHaveLength(2);
     overlay.setSnapshot(session.getRenderSnapshot(BASE_TIME));
-    overlay.setOverlayData(econCtrl.getEconomyOverlayData('residentialTax'));
+    const overlayData = econCtrl.getEconomyOverlayData('residentialTax');
+    overlay.setOverlayData(overlayData);
+    // 相同引用短路，不重复清屏重绘
+    overlay.setOverlayData(overlayData);
     expect(overlay.getStats()).toMatchObject({
       activeCategory: 'residentialTax',
       highlightedBuildingCount: 1,
     });
 
+    const feedbackLayer = overlay.view.children[1];
     overlay.triggerTaxFeedback(['residential'], 'high');
     expect(overlay.getStats().activeTaxFeedbackCount).toBe(1);
-    overlay.tick(950);
+    expect(feedbackLayer?.y).toBe(0);
+    expect(feedbackLayer?.alpha).toBe(1);
+    overlay.tick(450);
+    expect(feedbackLayer?.y).toBeLessThan(0);
+    expect(feedbackLayer?.alpha).toBeLessThan(1);
+    overlay.tick(500);
     expect(overlay.getStats().activeTaxFeedbackCount).toBe(0);
+    expect(feedbackLayer?.y).toBe(0);
+    expect(feedbackLayer?.alpha).toBe(1);
 
     // 冻结模式关闭调税浮动动画
     overlay.setFrozenTimeMs(0);

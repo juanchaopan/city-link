@@ -2,14 +2,15 @@
 
 import {
   addLocalMail,
+  BALANCE_CONFIG_V1,
   type CitySimState,
   type LocalMailItem,
   pruneExpiredLocalMails,
   SIM_MAP_SIZE,
 } from '@city-link/sim';
 
-/** 本城本地通知信默认保留时长（30 天）。 */
-export const LOCAL_MAIL_RETENTION_MS = 30 * 86_400_000;
+/** 本城本地通知信默认保留时长（由数值配置 `retentionDays.mail` 派生）。 */
+export const LOCAL_MAIL_RETENTION_MS = BALANCE_CONFIG_V1.time.retentionDays.mail * 86_400_000;
 
 /** 触发完工本地通知信的最小工期阈值（严格大于 10 分钟，单位：毫秒）。 */
 export const LONG_BUILD_MAIL_THRESHOLD_MS = 10 * 60 * 1_000;

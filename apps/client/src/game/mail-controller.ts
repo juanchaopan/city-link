@@ -13,7 +13,7 @@ import {
   type PendingCredit,
 } from '@city-link/protocol';
 import type { LocalMailItem, LocalMailKind } from '@city-link/sim';
-import { type GameClient, GameClientError } from '../net/game-client';
+import { type GameClient, type GameClientError, toGameClientError } from '../net/game-client';
 import type { CitySimSession } from './city-sim-types';
 import { markLocalMailReadInState, pruneStateLocalMails } from './local-mail-helper';
 import { createStore, type Store } from './store';
@@ -139,12 +139,6 @@ const SERVER_NOTICE_FALLBACK_TITLES: Readonly<Partial<Record<MailKind, string>>>
   protection_ending: '新手保护期即将结束',
   announcement: '系统公告',
 };
-
-function toClientError(error: unknown): GameClientError {
-  if (error instanceof GameClientError) return error;
-  const message = error instanceof Error ? error.message : '站内信请求失败';
-  return new GameClientError({ kind: 'network', message, cause: error });
-}
 
 function readPayloadString(payload: MailPayload, key: string): string | undefined {
   const val = payload[key];
@@ -306,7 +300,7 @@ async function runRefreshMails(rt: MailRuntime, nowMs?: number): Promise<void> {
     })
     .catch((rawError: unknown) => {
       if (rt.disposed) return;
-      const err = toClientError(rawError);
+      const err = toGameClientError(rawError, '站内信请求失败');
       if (err.kind === 'network' || err.kind === 'timeout') {
         rt.isOffline = true;
       }
@@ -360,7 +354,7 @@ async function runMarkNoticeRead(rt: MailRuntime, mailId: string): Promise<MarkN
     publishMailView(rt, res.serverTime);
     return { ok: true, source: 'server', updated: updatedSet.has(mailId) };
   } catch (rawError) {
-    return { ok: false, reason: 'error', error: toClientError(rawError) };
+    return { ok: false, reason: 'error', error: toGameClientError(rawError, '站内信请求失败') };
   }
 }
 
@@ -402,7 +396,7 @@ async function runClaimLevelReward(
       mailVersion: res.mailVersion,
     };
   } catch (rawError) {
-    const error = toClientError(rawError);
+    const error = toGameClientError(rawError, '站内信请求失败');
     return { ok: false, reason: 'error', message: error.message, error };
   } finally {
     rt.claimingIds.delete(mailId);

@@ -297,27 +297,33 @@ function closeEconomyView(deps: DataViewDeps, returnToC1: boolean): void {
   }
 }
 
-function refreshEconomyViewUi(rt: CityScreenRuntime): void {
-  if (!rt.economyViewCategory) return;
-  const data =
-    rt.economyController?.getEconomyOverlayData(rt.economyViewCategory) ??
-    buildFallbackEconomyOverlayData(rt.economyViewCategory);
-  rt.mapView?.setEconomyOverlay(data);
-  rt.economyViewUi?.update(data);
-}
-
 function createEconomyViewController(
   deps: DataViewDeps,
   closeOthers: () => void,
 ): EconomyViewController {
   const { rt, metrics, layers } = deps;
+  let lastOverlayData: EconomyOverlayData | null = null;
   const close = (returnToC1 = false) => {
+    lastOverlayData = null;
     closeEconomyView(deps, returnToC1);
+  };
+  const refresh = () => {
+    if (!rt.economyViewCategory) return;
+    const data =
+      rt.economyController?.getEconomyOverlayData(rt.economyViewCategory) ??
+      (lastOverlayData?.category === rt.economyViewCategory
+        ? lastOverlayData
+        : buildFallbackEconomyOverlayData(rt.economyViewCategory));
+    if (data === lastOverlayData) return;
+    lastOverlayData = data;
+    rt.mapView?.setEconomyOverlay(data);
+    rt.economyViewUi?.update(data);
   };
   return {
     open(category) {
       closeOthers();
       dismissOverlaysForDataView(deps);
+      lastOverlayData = null;
       rt.economyViewCategory = category;
       layers.hudLayer.visible = false;
       if (category === 'toll') {
@@ -331,12 +337,10 @@ function createEconomyViewController(
         });
         layers.economyViewLayer.addChild(rt.economyViewUi.view);
       }
-      refreshEconomyViewUi(rt);
+      refresh();
     },
     close,
-    refresh: () => {
-      refreshEconomyViewUi(rt);
-    },
+    refresh,
   };
 }
 

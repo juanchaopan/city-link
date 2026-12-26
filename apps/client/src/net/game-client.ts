@@ -126,6 +126,16 @@ function resolveDefaultRetryable(kind: GameClientErrorKind, code?: ErrorCode): b
   return false;
 }
 
+/** 将未知异常归一化为结构化的 `GameClientError`。 */
+export function toGameClientError(
+  error: unknown,
+  fallbackMessage = '网络请求失败',
+): GameClientError {
+  if (error instanceof GameClientError) return error;
+  const message = error instanceof Error ? error.message : fallbackMessage;
+  return new GameClientError({ kind: 'network', message, cause: error });
+}
+
 function formatServerMessage(code: ErrorCode, requestId: string): string {
   return `${code} (${requestId})`;
 }
@@ -141,9 +151,7 @@ async function withTimeout<T>(task: Promise<T>, timeoutMs: number): Promise<T> {
   try {
     return await Promise.race([task, timeoutPromise]);
   } catch (error) {
-    if (error instanceof GameClientError) throw error;
-    const message = error instanceof Error ? error.message : '网络请求失败';
-    throw new GameClientError({ kind: 'network', message, cause: error });
+    throw toGameClientError(error);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }

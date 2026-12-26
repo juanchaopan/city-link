@@ -16,12 +16,14 @@ import {
   markSeenNewTag,
   updateXpLevelMilestones,
 } from '@city-link/sim';
-import { type GameClient, GameClientError } from '../net/game-client';
-import { type BuildCategoryId, buildCatalogSnapshot } from './build-catalog';
+import { type GameClient, type GameClientError, toGameClientError } from '../net/game-client';
+import {
+  type BuildCatalogItem,
+  type BuildCategoryId,
+  buildCatalogSnapshot,
+  CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL,
+} from './build-catalog';
 import type { CitySimSession } from './city-sim-types';
-
-/** 托盘“新”标签从 3 级解锁条目起启用（1–2 级由新手引导承载）。 */
-export const NEW_TAG_MIN_UNLOCK_LEVEL = 3;
 
 /** 城市四类分区当前最高星级上限。 */
 export interface CityStarCaps {
@@ -112,12 +114,6 @@ function normalizeTargetId(targetId: string): string {
   return targetId.startsWith('reward:') ? targetId.slice('reward:'.length) : targetId;
 }
 
-function toClientError(error: unknown): GameClientError {
-  if (error instanceof GameClientError) return error;
-  const message = error instanceof Error ? error.message : '升级失败，请稍后重试';
-  return new GameClientError({ kind: 'network', message, cause: error });
-}
-
 function isUnlockAvailableInCity(
   item: LevelUnlockItem,
   climate: string,
@@ -128,56 +124,42 @@ function isUnlockAvailableInCity(
   return true;
 }
 
-function buildUnlockStateFromCatalog(params: {
+function buildItemUnlockState(params: {
   readonly rawTargetId: string;
-  readonly catalogItem: {
-    readonly newTag: string;
-    readonly name: string;
-    readonly unlockLevel: number;
-  };
+  readonly canonicalId: string;
+  readonly name: string;
+  readonly requiredLevel: number;
+  readonly extraSeenKey?: string;
   readonly unlockDef: LevelUnlockItem | undefined;
   readonly level: number;
   readonly seenNewTags: ReadonlySet<string>;
   readonly climate: string;
   readonly coastal: boolean;
 }): ItemUnlockState {
-  const { rawTargetId, catalogItem, unlockDef, level, seenNewTags, climate, coastal } = params;
+  const {
+    rawTargetId,
+    canonicalId,
+    name,
+    requiredLevel,
+    extraSeenKey,
+    unlockDef,
+    level,
+    seenNewTags,
+    climate,
+    coastal,
+  } = params;
   const availableInCity = unlockDef ? isUnlockAvailableInCity(unlockDef, climate, coastal) : true;
-  const unlocked = availableInCity && level >= catalogItem.unlockLevel;
+  const unlocked = availableInCity && level >= requiredLevel;
   const seen =
-    seenNewTags.has(catalogItem.newTag) || (unlockDef ? seenNewTags.has(unlockDef.id) : false);
+    seenNewTags.has(canonicalId) || (extraSeenKey !== undefined && seenNewTags.has(extraSeenKey));
   return {
     targetId: rawTargetId,
-    canonicalId: catalogItem.newTag,
-    name: catalogItem.name,
-    requiredLevel: catalogItem.unlockLevel,
+    canonicalId,
+    name,
+    requiredLevel,
     unlocked,
     availableInCity,
-    isNew: unlocked && catalogItem.unlockLevel >= NEW_TAG_MIN_UNLOCK_LEVEL && !seen,
-  };
-}
-
-function buildUnlockStateFromDef(params: {
-  readonly rawTargetId: string;
-  readonly normalized: string;
-  readonly unlockDef: LevelUnlockItem;
-  readonly level: number;
-  readonly seenNewTags: ReadonlySet<string>;
-  readonly climate: string;
-  readonly coastal: boolean;
-}): ItemUnlockState {
-  const { rawTargetId, normalized, unlockDef, level, seenNewTags, climate, coastal } = params;
-  const availableInCity = isUnlockAvailableInCity(unlockDef, climate, coastal);
-  const unlocked = availableInCity && level >= unlockDef.unlockLevel;
-  const seen = seenNewTags.has(unlockDef.id) || seenNewTags.has(normalized);
-  return {
-    targetId: rawTargetId,
-    canonicalId: unlockDef.id,
-    name: unlockDef.name,
-    requiredLevel: unlockDef.unlockLevel,
-    unlocked,
-    availableInCity,
-    isNew: unlocked && unlockDef.unlockLevel >= NEW_TAG_MIN_UNLOCK_LEVEL && !seen,
+    isNew: unlocked && requiredLevel >= CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL && !seen,
   };
 }
 
@@ -195,9 +177,12 @@ function resolveItemUnlockState(
   const unlockDef = getUnlockRequirement(normalized);
 
   if (catalogItem) {
-    return buildUnlockStateFromCatalog({
+    return buildItemUnlockState({
       rawTargetId,
-      catalogItem,
+      canonicalId: catalogItem.newTag,
+      name: catalogItem.name,
+      requiredLevel: catalogItem.unlockLevel,
+      extraSeenKey: unlockDef?.id,
       unlockDef,
       level: state.level,
       seenNewTags: state.seenNewTags,
@@ -206,9 +191,12 @@ function resolveItemUnlockState(
     });
   }
   if (unlockDef) {
-    return buildUnlockStateFromDef({
+    return buildItemUnlockState({
       rawTargetId,
-      normalized,
+      canonicalId: unlockDef.id,
+      name: unlockDef.name,
+      requiredLevel: unlockDef.unlockLevel,
+      extraSeenKey: normalized,
       unlockDef,
       level: state.level,
       seenNewTags: state.seenNewTags,
@@ -227,15 +215,17 @@ function resolveItemUnlockState(
   };
 }
 
-function isCatalogItemUnseenAtLevel(params: {
-  readonly item: { readonly id: string; readonly unlockLevel: number; readonly isNew: boolean };
-  readonly level: number;
+function isCatalogItemUnseen(params: {
+  readonly item: Pick<BuildCatalogItem, 'id' | 'newTag' | 'unlockLevel' | 'unlocked'>;
   readonly climate: string;
   readonly coastal: boolean;
   readonly seenNewTags: ReadonlySet<string>;
+  readonly exactLevel?: number;
 }): boolean {
-  const { item, level, climate, coastal, seenNewTags } = params;
-  if (item.unlockLevel !== level || !item.isNew) return false;
+  const { item, climate, coastal, seenNewTags, exactLevel } = params;
+  if (exactLevel !== undefined && item.unlockLevel !== exactLevel) return false;
+  if (!item.unlocked || item.unlockLevel < CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL) return false;
+  if (seenNewTags.has(item.newTag)) return false;
   const unlockDef = getUnlockRequirement(item.id);
   if (!unlockDef) return true;
   return isUnlockAvailableInCity(unlockDef, climate, coastal) && !seenNewTags.has(unlockDef.id);
@@ -246,7 +236,7 @@ function collectNewUnseenTagsAtLevel(
   level: number,
   coastal: boolean,
 ): readonly string[] {
-  if (level < NEW_TAG_MIN_UNLOCK_LEVEL) return [];
+  if (level < CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL) return [];
   const { session } = options;
   const state = session.getState();
   const climate = session.getClimate();
@@ -256,7 +246,13 @@ function collectNewUnseenTagsAtLevel(
 
   for (const item of catalog.items) {
     if (
-      !isCatalogItemUnseenAtLevel({ item, level, climate, coastal, seenNewTags: state.seenNewTags })
+      !isCatalogItemUnseen({
+        item,
+        climate,
+        coastal,
+        seenNewTags: state.seenNewTags,
+        exactLevel: level,
+      })
     ) {
       continue;
     }
@@ -315,9 +311,9 @@ function buildLevelViewModel(
 
 function checkUpgradePreconditions(
   options: LevelControllerOptions,
+  ctx: LevelContext,
   isUpgrading: boolean,
-): RequestLevelUpFailure | null {
-  const ctx = options.getContext();
+): { readonly ok: true; readonly sessionId: string } | RequestLevelUpFailure {
   if (!ctx.isOnline || ctx.sessionId === null) {
     return { ok: false, reason: 'offline', message: '需联网才能升级' };
   }
@@ -328,7 +324,7 @@ function checkUpgradePreconditions(
   if (!canCityLevelUp(state.level, state.xpTotal, options.session.getConfig())) {
     return { ok: false, reason: 'not_eligible', message: '当前经验未达到升级条件' };
   }
-  return null;
+  return { ok: true, sessionId: ctx.sessionId };
 }
 
 function applyLevelUpResultToSession(
@@ -378,21 +374,21 @@ async function runLevelUpRequest(
   options: LevelControllerOptions,
   stateRef: { isUpgrading: boolean },
 ): Promise<RequestLevelUpOutcome> {
-  const preError = checkUpgradePreconditions(options, stateRef.isUpgrading);
-  if (preError) return preError;
-
   const ctx = options.getContext();
-  if (ctx.sessionId === null) {
-    return { ok: false, reason: 'offline', message: '需联网才能升级' };
-  }
+  const check = checkUpgradePreconditions(options, ctx, stateRef.isUpgrading);
+  if (!check.ok) return check;
+
   stateRef.isUpgrading = true;
   try {
-    const result = await options.client.levelUp({ cityId: ctx.cityId, sessionId: ctx.sessionId });
+    const result = await options.client.levelUp({
+      cityId: ctx.cityId,
+      sessionId: check.sessionId,
+    });
     const outcome = applyLevelUpResultToSession(options, result, ctx.coastal !== false);
     options.onLevelUpSuccess?.(outcome);
     return outcome;
   } catch (rawError) {
-    const error = toClientError(rawError);
+    const error = toGameClientError(rawError, '升级失败，请稍后重试');
     return { ok: false, reason: 'error', message: error.message, error };
   } finally {
     stateRef.isUpgrading = false;
@@ -414,27 +410,6 @@ function markNewTagSeenForOptions(options: LevelControllerOptions, targetId: str
   return changed;
 }
 
-function isCatalogItemUnseenNew(
-  options: LevelControllerOptions,
-  item: {
-    readonly id: string;
-    readonly newTag: string;
-    readonly unlockLevel: number;
-    readonly unlocked: boolean;
-  },
-): boolean {
-  if (!item.unlocked || item.unlockLevel < NEW_TAG_MIN_UNLOCK_LEVEL) return false;
-  const state = options.session.getState();
-  if (state.seenNewTags.has(item.newTag)) return false;
-  const unlockDef = getUnlockRequirement(item.id);
-  if (!unlockDef) return true;
-  const coastal = options.getContext().coastal !== false;
-  return (
-    isUnlockAvailableInCity(unlockDef, options.session.getClimate(), coastal) &&
-    !state.seenNewTags.has(unlockDef.id)
-  );
-}
-
 /** 创建城市等级、联网升级与十级解锁控制器。 */
 export function createLevelController(options: LevelControllerOptions): LevelController {
   const stateRef = { isUpgrading: false };
@@ -445,6 +420,14 @@ export function createLevelController(options: LevelControllerOptions): LevelCon
       options.session.getConfig(),
       options.now?.() ?? 0,
     );
+  const hasUnseenInItems = (items: readonly BuildCatalogItem[]): boolean => {
+    const state = options.session.getState();
+    const climate = options.session.getClimate();
+    const coastal = options.getContext().coastal !== false;
+    return items.some((item) =>
+      isCatalogItemUnseen({ item, climate, coastal, seenNewTags: state.seenNewTags }),
+    );
+  };
 
   return {
     getLevelViewModel: () => buildLevelViewModel(options, stateRef.isUpgrading),
@@ -452,8 +435,7 @@ export function createLevelController(options: LevelControllerOptions): LevelCon
     getItemUnlockState: (targetId) => resolveItemUnlockState(options, targetId),
     markItemNewTagSeen: (targetId) => markNewTagSeenForOptions(options, targetId),
     hasCategoryUnseenNewTag: (category) =>
-      readCatalog().itemsByCategory[category].some((item) => isCatalogItemUnseenNew(options, item)),
-    hasAnyUnseenNewTag: () =>
-      readCatalog().items.some((item) => isCatalogItemUnseenNew(options, item)),
+      hasUnseenInItems(readCatalog().itemsByCategory[category]),
+    hasAnyUnseenNewTag: () => hasUnseenInItems(readCatalog().items),
   };
 }
