@@ -910,5 +910,34 @@ describe('云开发 city 仓储', () => {
 
     expect(await repo.incrementCityMailVersion('p1_1')).toBe(2);
     expect(await repo.incrementCityMailVersion('missing')).toBe(0);
+
+    // 盖章破产 postCommitDone=false 窗口（status 仍为 active 但 last_batch_result.cityEndReason='bankrupt'）拦截升级返回 city_ended
+    getTable('city').set('p1_3', {
+      _id: 'p1_3',
+      ...tx.city,
+      id: 'p1_3',
+      status: 'active',
+      xp_total: 1_000_000,
+      last_batch_result: {
+        syncSeq: 1,
+        adjustDelta: 0,
+        gameDate: 1,
+        offlineClaimDraft: null,
+        cityEndReason: 'bankrupt',
+        immediateOps: [],
+        postCommitDone: false,
+      },
+    });
+    expect(
+      await repo.upgradeCityLevelTransaction({
+        cityId: 'p1_3',
+        playerId: 'p1',
+        expectedLevel: 1,
+        expectedSessionId: 'sess-1',
+        rewardMoney: 1_500_000,
+        rewardMailId: 'level_reward_p1_2',
+        nowMs: 4_000,
+      }),
+    ).toEqual({ status: 'city_ended' });
   });
 });

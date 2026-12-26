@@ -227,17 +227,36 @@ export function verifyXpDelta(
   };
 }
 
+function normalizeWindowTaxToBase(
+  amount: number,
+  mults: BalanceConfig['money']['taxRateMultipliersBps'],
+  tier: PolicyTier,
+  prevTier?: PolicyTier,
+): number {
+  const windowMaxBps = prevTier ? Math.max(mults[prevTier], mults[tier]) : mults[tier];
+  return mulDivFloor(amount, BPS_SCALE, windowMaxBps);
+}
+
 /** 按半衰期更新四类税收的滑动平均，用于离线收益。 */
 export function updateTaxEma(params: {
   prevTaxByClass: TaxByClass;
   prevHoursMilli: number;
   cappedTaxByClass: TaxByClass;
   taxByClass: TaxRateByClass;
+  /** 同步窗口起始时的四类税率档位；每类反归一化取起止窗口最高档位倍率，防止降税窗口放大正常税基。 */
+  prevTaxRateByClass?: TaxRateByClass;
   onlineHoursMilli: number;
   config: BalanceConfig;
 }): { nextVerifiedTaxByClass: TaxByClass; nextVerifiedHoursMilli: number } {
-  const { prevTaxByClass, prevHoursMilli, cappedTaxByClass, taxByClass, onlineHoursMilli, config } =
-    params;
+  const {
+    prevTaxByClass,
+    prevHoursMilli,
+    cappedTaxByClass,
+    taxByClass,
+    prevTaxRateByClass,
+    onlineHoursMilli,
+    config,
+  } = params;
   if (onlineHoursMilli === 0) {
     return {
       nextVerifiedTaxByClass: { ...prevTaxByClass },
@@ -246,23 +265,21 @@ export function updateTaxEma(params: {
   }
   const halfLife = config.money.taxEmaHalfLifeGameHours;
   const mults = config.money.taxRateMultipliersBps;
-  const normalize = (amount: number, tier: PolicyTier): number =>
-    mulDivFloor(amount, BPS_SCALE, mults[tier]);
+  const updateOne = (key: keyof TaxByClass): number =>
+    decayByHalfLife(prevTaxByClass[key], onlineHoursMilli, halfLife) +
+    normalizeWindowTaxToBase(
+      cappedTaxByClass[key],
+      mults,
+      taxByClass[key],
+      prevTaxRateByClass?.[key],
+    );
 
   return {
     nextVerifiedTaxByClass: {
-      residential:
-        decayByHalfLife(prevTaxByClass.residential, onlineHoursMilli, halfLife) +
-        normalize(cappedTaxByClass.residential, taxByClass.residential),
-      commercial:
-        decayByHalfLife(prevTaxByClass.commercial, onlineHoursMilli, halfLife) +
-        normalize(cappedTaxByClass.commercial, taxByClass.commercial),
-      industrial:
-        decayByHalfLife(prevTaxByClass.industrial, onlineHoursMilli, halfLife) +
-        normalize(cappedTaxByClass.industrial, taxByClass.industrial),
-      agricultural:
-        decayByHalfLife(prevTaxByClass.agricultural, onlineHoursMilli, halfLife) +
-        normalize(cappedTaxByClass.agricultural, taxByClass.agricultural),
+      residential: updateOne('residential'),
+      commercial: updateOne('commercial'),
+      industrial: updateOne('industrial'),
+      agricultural: updateOne('agricultural'),
     },
     nextVerifiedHoursMilli:
       decayByHalfLife(prevHoursMilli, onlineHoursMilli, halfLife) + onlineHoursMilli,

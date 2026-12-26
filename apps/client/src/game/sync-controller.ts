@@ -756,6 +756,7 @@ function applyExternalCreditInRuntime(
   smooth = true,
 ): number {
   if (isControllerDisposed(rt)) return 0;
+  if (credit.cityId !== undefined && credit.cityId !== rt.options.cityId) return 0;
   const added = applyOrderedCredits(rt, [credit], smooth);
   if (added !== 0) {
     rt.saveManager.markDirty();

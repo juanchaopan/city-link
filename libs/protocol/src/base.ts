@@ -38,6 +38,7 @@ export type CreditSource = z.infer<typeof creditSourceSchema>;
 /** 尚未计入本地资金的入账记录，新建城包含 seq=1 的开局资金。 */
 export const pendingCreditSchema = z.object({
   id: z.string().min(1),
+  cityId: z.string().min(1).optional(),
   seq: z.number().int().positive(),
   source: creditSourceSchema,
   sourceId: z.string().min(1),

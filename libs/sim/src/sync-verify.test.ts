@@ -9070,4 +9070,131 @@ describe('道路地形与等级解锁校验（#30）', () => {
     expect(v8Res.effectiveTaxByClass).toEqual(unifiedHigh);
     expect(v8Res.audit.reasons).not.toContain('TAX_SPLIT_LOCKED');
   });
+
+  it('调税窗口 high→low / normal→low 反归一化按窗口最高倍率计，绝不把 verifiedTaxByClass 虚增到 166.7%', () => {
+    const onlineNow = BASE_TIME + 2 * MINUTE_MS;
+    const state = createEmptyVerifiedState();
+    state.zonePatches = makeRectZonePatches({
+      x: 50,
+      y: 50,
+      width: 10,
+      depth: 4,
+      zone: 'agricultural',
+    });
+    state.buildings = [
+      makeResBuilding({
+        id: 1,
+        type: 'residential',
+        category: 'residential',
+        residentsByEdu: [400, 0, 0, 0],
+        jobsByStars: [0, 0, 0, 0],
+      }),
+      makeResBuilding({
+        id: 2,
+        type: 'commercial',
+        anchorX: 14,
+        anchorY: 10,
+        category: 'daily_goods',
+        residentsByEdu: [0, 0, 0, 0],
+        jobsByStars: [200, 0, 0, 0],
+      }),
+      makeResBuilding({
+        id: 3,
+        type: 'industrial',
+        anchorX: 18,
+        anchorY: 10,
+        category: 'mineral',
+        residentsByEdu: [0, 0, 0, 0],
+        jobsByStars: [200, 0, 0, 0],
+      }),
+    ];
+    state.totals.totalPopulation = 400;
+    state.totals.commercialJobsByStars = [200, 0, 0, 0];
+    state.totals.industrialJobsByStars = [200, 0, 0, 0];
+    state.totals.agriculturalTiles = 40;
+
+    const allHigh = {
+      residential: 'high' as const,
+      commercial: 'high' as const,
+      industrial: 'high' as const,
+      agricultural: 'high' as const,
+    };
+    const allNormal = {
+      residential: 'normal' as const,
+      commercial: 'normal' as const,
+      industrial: 'normal' as const,
+      agricultural: 'normal' as const,
+    };
+    const allLow = {
+      residential: 'low' as const,
+      commercial: 'low' as const,
+      industrial: 'low' as const,
+      agricultural: 'low' as const,
+    };
+
+    // 基准：全程正常税率上报满额税
+    const hugeTax = {
+      residential: 99_999_999,
+      commercial: 99_999_999,
+      industrial: 99_999_999,
+      agricultural: 99_999_999,
+    };
+    const normalRes = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta({ level: 2, taxByClass: allNormal }),
+      request: makeSyncRequest({
+        clientSentAt: onlineNow,
+        taxByClass: allNormal,
+        taxReportedByClass: hugeTax,
+      }),
+      serverNow: onlineNow,
+      newlyAppliedCredits: [],
+    });
+
+    // 攻击场景 1：窗口起初 high，本批降到 low，同时上报按 high 放行的满额税
+    const highToLowRes = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta({ level: 2, taxByClass: allHigh }),
+      request: makeSyncRequest({
+        clientSentAt: onlineNow,
+        taxByClass: allLow,
+        taxReportedByClass: hugeTax,
+      }),
+      serverNow: onlineNow,
+      newlyAppliedCredits: [],
+    });
+    expect(highToLowRes.effectiveTaxByClass).toEqual(allLow);
+    expect(highToLowRes.cappedTaxByClass.residential).toBeGreaterThan(
+      normalRes.cappedTaxByClass.residential,
+    );
+    // 反归一化按 max(12500, 7500) = 12500，不得超出正常税率上限（绝不会出现 166.7% 虚增）
+    for (const cls of ['residential', 'commercial', 'industrial', 'agricultural'] as const) {
+      expect(highToLowRes.cappedTaxByClass[cls]).toBeGreaterThan(0);
+      expect(highToLowRes.nextVerifiedTaxByClass[cls]).toBeLessThanOrEqual(
+        normalRes.nextVerifiedTaxByClass[cls],
+      );
+      expect(highToLowRes.nextVerifiedTaxByClass[cls]).toBe(
+        Math.floor((highToLowRes.cappedTaxByClass[cls] * 10_000) / 12_500),
+      );
+    }
+
+    // 攻击场景 2：窗口起初 normal，本批降到 low，反归一化按 max(10000, 7500) = 10000（绝不出现 133.3% 虚增）
+    const normalToLowRes = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta({ level: 2, taxByClass: allNormal }),
+      request: makeSyncRequest({
+        clientSentAt: onlineNow,
+        taxByClass: allLow,
+        taxReportedByClass: hugeTax,
+      }),
+      serverNow: onlineNow,
+      newlyAppliedCredits: [],
+    });
+    for (const cls of ['residential', 'commercial', 'industrial', 'agricultural'] as const) {
+      expect(normalToLowRes.cappedTaxByClass[cls]).toBeGreaterThan(0);
+      expect(normalToLowRes.nextVerifiedTaxByClass[cls]).toBe(
+        normalRes.nextVerifiedTaxByClass[cls],
+      );
+    }
+  });
 });

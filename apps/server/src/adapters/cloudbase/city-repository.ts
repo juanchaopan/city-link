@@ -19,7 +19,7 @@ import type {
   UpgradeCityLevelTxResult,
 } from '../../modules/city/repository/city-repository';
 import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
-import { AppError, type ServerMailDoc } from '../../modules/shared';
+import { AppError, isCityEndedOrEnding, type ServerMailDoc } from '../../modules/shared';
 import type { RewardDoc } from '../../modules/trade/repository/trade-repository';
 import type { SlotDoc, WorldBorderPairView } from '../../modules/world/repository/world-repository';
 import {
@@ -346,7 +346,7 @@ function checkCloudbaseUpgradeCity(
   input: UpgradeCityLevelTxInput,
 ): Exclude<UpgradeCityLevelTxResult, { status: 'upgraded' }> | null {
   if (stored?.player_id !== input.playerId) return { status: 'not_found' };
-  if (stored.status !== 'active') return { status: 'city_ended' };
+  if (isCityEndedOrEnding(stored)) return { status: 'city_ended' };
   if (stored.session_id !== input.expectedSessionId) return { status: 'session_expired' };
   if (stored.level !== input.expectedLevel) return { status: 'level_conflict' };
   if (!canCityLevelUp(stored.level, stored.xp_total)) return { status: 'not_eligible' };

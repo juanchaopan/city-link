@@ -3,6 +3,7 @@ import type { CityDoc, CityInboxDoc } from '../../modules/city/repository/city-r
 import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
 import {
   AppError,
+  isCityEndedOrEnding,
   normalizeMailCategory,
   normalizeMailKind,
   type ServerMailDoc,
@@ -309,7 +310,7 @@ async function resolveActiveCityInboxInTx(
   const cityId = player?.city_id ?? null;
   if (!cityId) return { activeCityId: null, activeInbox: null };
   const city = await getDocOrNull<StoredDoc<CityDoc>>(tx.collection('city').doc(cityId));
-  if (city?.status !== 'active') return { activeCityId: null, activeInbox: null };
+  if (isCityEndedOrEnding(city)) return { activeCityId: null, activeInbox: null };
   const activeInbox = await getDocOrNull<StoredDoc<CityInboxDoc>>(
     tx.collection('city_inbox').doc(cityId),
   );
@@ -368,6 +369,15 @@ function buildResolvedMailTimestamps(mail: StoredMailRecord, input: ClaimLevelRe
   };
 }
 
+function resolveUnclaimedMailVersion(
+  activeInbox: StoredDoc<CityInboxDoc> | null,
+  mailVersionBumped: boolean,
+  nextMailVersion: number,
+): number {
+  if (!activeInbox) return 0;
+  return mailVersionBumped ? nextMailVersion : activeInbox.mail_version;
+}
+
 async function claimUnclaimedRewardInTx(params: {
   tx: CloudbaseTransaction;
   input: ClaimLevelRewardTxInput;
@@ -387,28 +397,34 @@ async function claimUnclaimedRewardInTx(params: {
     nowMs: input.nowMs,
     inboxExtraData: activeInbox ? { mail_version: nextMailVersion } : undefined,
   });
-  if (!creditRes.created && activeInbox && mail.resolved_at === null) {
+  const mailUnresolved = mail.resolved_at === null;
+  if (!creditRes.created && activeInbox && mailUnresolved) {
     await tx
       .collection('city_inbox')
       .doc(activeCityId)
       .update({ data: { mail_version: nextMailVersion } });
   }
+  const creditedCityId = creditRes.created ? activeCityId : creditRes.credit.city_id;
   const mailPatch = buildResolvedMailTimestamps(mail, input);
   await tx
     .collection('reward')
     .doc(input.mailId)
-    .update({ data: { claimed_at: input.nowMs, credited_city_id: activeCityId } });
+    .update({ data: { claimed_at: input.nowMs, credited_city_id: creditedCityId } });
   await tx.collection('mail').doc(input.mailId).update({ data: mailPatch });
   return {
     alreadyClaimed: !creditRes.created,
     reward: {
       ...fromStoredDoc(reward),
       claimed_at: input.nowMs,
-      credited_city_id: activeCityId,
+      credited_city_id: creditedCityId,
     },
     credit: creditRes.credit,
     mail: toServerMailDoc({ ...mail, ...mailPatch }),
-    mailVersion: activeInbox ? nextMailVersion : 0,
+    mailVersion: resolveUnclaimedMailVersion(
+      activeInbox,
+      creditRes.created || mailUnresolved,
+      nextMailVersion,
+    ),
   };
 }
 
@@ -431,7 +447,7 @@ async function runClaimLevelRewardInTx(
     return resolveAlreadyClaimedInTx({ tx, input, reward, mail, activeCityId, activeInbox });
   }
   if (!activeCityId) {
-    throw new AppError('CITY_ENDED', '当前没有在用城市，无法领取奖励');
+    throw new AppError('CITY_ENDED', '城市已结束');
   }
   return claimUnclaimedRewardInTx({ tx, input, reward, mail, activeCityId, activeInbox });
 }

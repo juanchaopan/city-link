@@ -380,6 +380,55 @@ function assembleSyncBatchResult(params: {
   };
 }
 
+function verifyBatchXpAndEma(params: {
+  input: VerifySyncBatchInput;
+  entityRes: EntityChangesResult;
+  fin: TaxAndMoneyVerdict;
+  nextMoney: number;
+  onlineHoursMilli: number;
+  effectiveTaxByClass: TaxRateByClass;
+  levelIdx: number;
+  config: BalanceConfig;
+  clips: ClipCollector;
+}) {
+  const {
+    input,
+    entityRes,
+    fin,
+    nextMoney,
+    onlineHoursMilli,
+    effectiveTaxByClass,
+    levelIdx,
+    config,
+    clips,
+  } = params;
+  const { cityMeta, request } = input;
+  const xpRes = verifyXpDelta(
+    {
+      reportedXpDelta: request.xpDelta,
+      totalPopulation: entityRes.nextVerifiedState.totals.totalPopulation,
+      cityMoney: cityMeta.money,
+      nextMoney,
+      onlineHoursMilli,
+      cappedTotalTax: fin.cappedTotalTax,
+      newlyAppliedCredits: input.newlyAppliedCredits,
+      levelIdx,
+      config,
+    },
+    clips,
+  );
+  const emaRes = updateTaxEma({
+    prevTaxByClass: cityMeta.verifiedTaxByClass,
+    prevHoursMilli: cityMeta.verifiedHoursMilli,
+    cappedTaxByClass: fin.cappedTaxByClass,
+    taxByClass: effectiveTaxByClass,
+    prevTaxRateByClass: cityMeta.taxByClass,
+    onlineHoursMilli,
+    config,
+  });
+  return { xpRes, emaRes };
+}
+
 function evaluateBatchFinancials(
   input: VerifySyncBatchInput,
   entityRes: EntityChangesResult,
@@ -406,27 +455,16 @@ function evaluateBatchFinancials(
   );
   const nextMoney =
     cityMeta.money + fin.newlyAppliedCreditsTotal + request.moneyDelta + fin.adjustDelta;
-  const xpRes = verifyXpDelta(
-    {
-      reportedXpDelta: request.xpDelta,
-      totalPopulation: entityRes.nextVerifiedState.totals.totalPopulation,
-      cityMoney: cityMeta.money,
-      nextMoney,
-      onlineHoursMilli,
-      cappedTotalTax: fin.cappedTotalTax,
-      newlyAppliedCredits: input.newlyAppliedCredits,
-      levelIdx,
-      config,
-    },
-    clips,
-  );
-  const emaRes = updateTaxEma({
-    prevTaxByClass: cityMeta.verifiedTaxByClass,
-    prevHoursMilli: cityMeta.verifiedHoursMilli,
-    cappedTaxByClass: fin.cappedTaxByClass,
-    taxByClass: effectiveTaxByClass,
+  const { xpRes, emaRes } = verifyBatchXpAndEma({
+    input,
+    entityRes,
+    fin,
+    nextMoney,
     onlineHoursMilli,
+    effectiveTaxByClass,
+    levelIdx,
     config,
+    clips,
   });
   return assembleSyncBatchResult({
     entityRes,

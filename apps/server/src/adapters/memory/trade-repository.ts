@@ -1,6 +1,7 @@
 import type { MailPayload } from '@city-link/protocol';
 import {
   AppError,
+  isCityEndedOrEnding,
   normalizeMailCategory,
   normalizeMailKind,
   type ServerMailDoc,
@@ -226,7 +227,7 @@ function resolveActiveCityInboxInMemory(db: MemoryDatabase, playerId: string) {
   const player = db.players.get(playerId);
   const cityId = player?.city_id ?? null;
   const city = cityId ? db.cities.get(cityId) : undefined;
-  const activeCityId = city?.status === 'active' ? city.id : null;
+  const activeCityId = city && !isCityEndedOrEnding(city) ? city.id : null;
   const inbox = activeCityId ? db.cityInboxes.get(activeCityId) : undefined;
   return { activeCityId, inbox };
 }
@@ -258,6 +259,12 @@ function finalizeClaimedRewardInMemory(
   };
 }
 
+function markMemoryMailResolved(mail: StoredMemoryMailDoc, input: ClaimLevelRewardTxInput): void {
+  mail.resolved_at = mail.resolved_at ?? input.nowMs;
+  mail.read_at = mail.read_at ?? input.nowMs;
+  mail.expires_at = mail.expires_at ?? input.mailExpiresAt;
+}
+
 function claimUnclaimedRewardInMemory(
   db: MemoryDatabase,
   input: ClaimLevelRewardTxInput,
@@ -266,7 +273,7 @@ function claimUnclaimedRewardInMemory(
 ): ClaimLevelRewardTxResult {
   const { activeCityId, inbox } = resolveActiveCityInboxInMemory(db, input.playerId);
   if (!activeCityId) {
-    throw new AppError('CITY_ENDED', '当前没有在用城市，无法领取奖励');
+    throw new AppError('CITY_ENDED', '城市已结束');
   }
 
   const creditRes = insertCreditIfAbsentInMemory(db, {
@@ -281,10 +288,8 @@ function claimUnclaimedRewardInMemory(
     inbox.mail_version += 1;
   }
   reward.claimed_at = input.nowMs;
-  reward.credited_city_id = activeCityId;
-  mail.resolved_at = mail.resolved_at ?? input.nowMs;
-  mail.read_at = mail.read_at ?? input.nowMs;
-  mail.expires_at = mail.expires_at ?? input.mailExpiresAt;
+  reward.credited_city_id = creditRes.created ? activeCityId : creditRes.credit.city_id;
+  markMemoryMailResolved(mail, input);
   return {
     alreadyClaimed: !creditRes.created,
     reward: cloneRecord(reward),

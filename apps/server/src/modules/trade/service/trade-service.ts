@@ -87,6 +87,7 @@ const FREE_GRANT_LIMITS_BY_PURPOSE: Readonly<Record<Exclude<AdGrantPurpose, 'end
 export function toPendingCredit(doc: CreditDoc): PendingCredit {
   return {
     id: doc.id,
+    cityId: doc.city_id,
     seq: doc.seq,
     source: doc.source,
     sourceId: doc.source_id,

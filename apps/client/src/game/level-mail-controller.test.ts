@@ -1488,4 +1488,151 @@ describe('经济/等级/站内信正确性回归测试', () => {
     expect(portCard?.isNew).toBe(true);
     expect(coastal.categories.find((c) => c.id === 'hubs')?.hasNew).toBe(true);
   });
+
+  it('正确性回归：跨城重复领旧城已领奖励时仅同步站内信为已领取，不污染新城资金与 creditsApplied', async () => {
+    // 1. 直接验证 MailController（带 cityId）隔离旧城 credit
+    const directSession = createCitySimSession({
+      terrain: makeFlatTerrain(),
+      money: 3_500_000,
+      level: 1,
+    });
+    directSession.getState().creditsApplied = 1;
+    const pendingMail: MailItem = {
+      id: 'level_reward_p1_2',
+      category: 'pending',
+      kind: 'level_reward',
+      payload: { level: 2, money: 1_500_000 },
+      createdAt: BASE_TIME - 60_000,
+      readAt: null,
+      resolvedAt: null,
+      expiresAt: null,
+      rewardClaimed: false,
+    };
+    const resolvedMail: MailItem = {
+      ...pendingMail,
+      readAt: BASE_TIME,
+      resolvedAt: BASE_TIME,
+      rewardClaimed: true,
+    };
+    const oldCityCredit = {
+      id: 'level_reward:level_reward_p1_2',
+      cityId: 'p1_1',
+      seq: 2,
+      source: 'level_reward' as const,
+      sourceId: 'level_reward_p1_2',
+      amount: 1_500_000,
+      gameDate: 1,
+      createdAt: BASE_TIME - 30_000,
+    };
+    const directMailCtrl = createMailController({
+      session: directSession,
+      cityId: 'p1_2',
+      client: {
+        listMails: vi.fn(() =>
+          Promise.resolve({
+            serverTime: BASE_TIME,
+            items: [pendingMail],
+            pendingCount: 1,
+            unreadNoticeCount: 0,
+            mailVersion: 1,
+          }),
+        ),
+        markMailsRead: vi.fn(),
+        claimMailReward: vi.fn(() =>
+          Promise.resolve({
+            serverTime: BASE_TIME,
+            alreadyClaimed: true,
+            credit: oldCityCredit,
+            mail: resolvedMail,
+            mailVersion: 1,
+          }),
+        ),
+      },
+      getIsOnline: () => true,
+      now: () => BASE_TIME,
+    });
+    await directMailCtrl.openMailbox();
+    const directOutcome = await directMailCtrl.claimLevelReward('level_reward_p1_2');
+    expect(directOutcome.ok).toBe(true);
+    if (!directOutcome.ok) return;
+    expect(directOutcome.alreadyClaimed).toBe(true);
+    expect(directOutcome.appliedAmount).toBe(0);
+    expect(directSession.getState().money).toBe(3_500_000);
+    expect(directSession.getState().creditsApplied).toBe(1);
+    expect(directMailCtrl.getMailViewModel().pendingItems[0]?.isClaimed).toBe(true);
+    expect(directMailCtrl.getMailViewModel().pendingCount).toBe(0);
+    directMailCtrl.dispose();
+
+    // 2. 经 StartFlow + SyncController 完整链路验证 applyMailCreditViaSync 同样不改新城资金与 creditsApplied
+    const newCity = makeBootstrapCity({ cityId: 'p1_2', money: 3_500_000, creditsApplied: 1 });
+    const callGame = vi.fn((req: { action: string }) => {
+      if (req.action === 'enter') {
+        return Promise.resolve(makeEnterEnvelope(newCity, 'sess-cross-claim'));
+      }
+      if (req.action === 'mail.list') {
+        return Promise.resolve({
+          ok: true,
+          requestId: 'r-mail-list',
+          data: {
+            serverTime: BASE_TIME,
+            items: [pendingMail],
+            pendingCount: 1,
+            unreadNoticeCount: 0,
+            mailVersion: 1,
+          },
+        });
+      }
+      if (req.action === 'mail.claimReward') {
+        return Promise.resolve({
+          ok: true,
+          requestId: 'r-mail-claim',
+          data: {
+            serverTime: BASE_TIME,
+            alreadyClaimed: true,
+            credit: oldCityCredit,
+            mail: resolvedMail,
+            mailVersion: 1,
+          },
+        });
+      }
+      throw new Error(`unexpected action: ${req.action}`);
+    });
+    const client = createGameClient({
+      callGame,
+      downloadTerrain: vi.fn(() => Promise.resolve(makeEncodedTerrainBytes(true))),
+    });
+    const flow = createStartFlow({
+      client,
+      storage: createMemoryKv(),
+      now: () => BASE_TIME,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+    await flow.start();
+
+    const mailCtrl = flow.getMailController();
+    const syncCtrl = flow.getSyncController();
+    const sim = flow.getCitySimSession();
+    expect(mailCtrl).not.toBeNull();
+    expect(syncCtrl).not.toBeNull();
+    expect(sim).not.toBeNull();
+    if (!mailCtrl || !syncCtrl || !sim) return;
+
+    await mailCtrl.openMailbox();
+    const flowOutcome = await mailCtrl.claimLevelReward('level_reward_p1_2');
+    expect(flowOutcome.ok).toBe(true);
+    if (!flowOutcome.ok) return;
+    expect(flowOutcome.appliedAmount).toBe(0);
+    expect(syncCtrl.getStatus().money).toBe(3_500_000);
+    expect(syncCtrl.getStatus().creditsApplied).toBe(1);
+    expect(sim.getState().money).toBe(3_500_000);
+    expect(sim.getState().creditsApplied).toBe(1);
+    expect(mailCtrl.getMailViewModel().pendingItems[0]?.isClaimed).toBe(true);
+
+    // 直接通过 syncController.applyExternalCredit 传入他城 credit 同样必须忽略
+    expect(syncCtrl.applyExternalCredit(oldCityCredit, true)).toBe(0);
+    expect(syncCtrl.getStatus().money).toBe(3_500_000);
+    expect(syncCtrl.getStatus().creditsApplied).toBe(1);
+    flow.dispose();
+  });
 });

@@ -100,6 +100,8 @@ export interface MailControllerOptions {
   readonly session: CitySimSession;
   readonly client: Pick<GameClient, 'listMails' | 'markMailsRead' | 'claimMailReward'>;
   readonly getIsOnline: () => boolean;
+  /** 当前在用城市 ID；用于隔离跨城已领旧城入账记录，避免污染本城资金与 `creditsApplied`。 */
+  readonly cityId?: string;
   /** 将领奖返回的 `PendingCredit` 经既有入账序号流程安全计入本地资金，返回实际新增金额（0 表示已计入）。 */
   readonly applyCredit?: (credit: PendingCredit) => number;
   readonly saveManager?: { markDirty(): void };
@@ -446,14 +448,23 @@ async function runMarkNoticeRead(rt: MailRuntime, mailId: string): Promise<MarkN
   }
 }
 
+function isCreditForCurrentCity(credit: PendingCredit, currentCityId: string | undefined): boolean {
+  return (
+    credit.cityId === undefined || currentCityId === undefined || credit.cityId === currentCityId
+  );
+}
+
 function applyClaimRewardSuccess(
   rt: MailRuntime,
   mailId: string,
   res: Awaited<ReturnType<GameClient['claimMailReward']>>,
 ): ClaimLevelRewardOutcome {
-  const appliedAmount = rt.options.applyCredit
-    ? rt.options.applyCredit(res.credit)
-    : applyCreditDefault(rt, res.credit);
+  let appliedAmount = 0;
+  if (isCreditForCurrentCity(res.credit, rt.options.cityId)) {
+    appliedAmount = rt.options.applyCredit
+      ? rt.options.applyCredit(res.credit)
+      : applyCreditDefault(rt, res.credit);
+  }
   if (appliedAmount > 0) {
     rt.options.saveManager?.markDirty();
   }

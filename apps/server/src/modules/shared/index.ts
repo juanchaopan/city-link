@@ -6,6 +6,7 @@ export {
   deriveCitySeed,
   deriveCountrySeed,
   isAppError,
+  isCityEndedOrEnding,
   makeOrderedPairId,
   type IdGenerator,
 } from './app-error';

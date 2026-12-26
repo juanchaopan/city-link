@@ -290,6 +290,15 @@ describe('协议 v9 等级升级、四类税率与站内信契约', () => {
       mailVersion: 2,
     };
     expect(mailClaimRewardResultSchema.parse(res)).toEqual(res);
+    const resWithCityId = {
+      ...res,
+      credit: { ...res.credit, cityId: 'p_1_1' },
+    };
+    expect(mailClaimRewardResultSchema.parse(resWithCityId)).toEqual(resWithCityId);
+    expect(
+      mailClaimRewardResultSchema.safeParse({ ...res, credit: { ...res.credit, cityId: '' } })
+        .success,
+    ).toBe(false);
     expect(mailClaimRewardResultSchema.parse({ ...res, alreadyClaimed: true })).toEqual({
       ...res,
       alreadyClaimed: true,

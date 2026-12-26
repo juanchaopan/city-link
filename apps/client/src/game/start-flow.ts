@@ -209,7 +209,11 @@ function applyMailCreditViaSync(
   syncController: SyncController,
   session: CitySimSession,
   credit: PendingCredit,
+  currentCityId: string,
 ): number {
+  if (credit.cityId !== undefined && credit.cityId !== currentCityId) {
+    return 0;
+  }
   const added = syncController.applyExternalCredit(credit, true);
   if (added > 0) {
     const snap = syncController.getStatus();
@@ -296,6 +300,7 @@ function attachCityMailController(
   const mail = createMailController({
     session,
     client: rt.client,
+    cityId: city.cityId,
     saveManager: syncController?.saveManager,
     now: () => serverNow(rt),
     getIsOnline: () => isCityOnline(rt, city.cityId),
@@ -305,7 +310,7 @@ function attachCityMailController(
     ...(syncController
       ? {
           applyCredit: (credit: PendingCredit) =>
-            applyMailCreditViaSync(syncController, session, credit),
+            applyMailCreditViaSync(syncController, session, credit, city.cityId),
         }
       : {}),
   });

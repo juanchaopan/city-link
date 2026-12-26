@@ -1,7 +1,7 @@
 import type { LevelUpResult } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, canCityLevelUp } from '@city-link/sim';
 import type { PlayerDoc } from '../../identity';
-import { AppError } from '../../shared';
+import { AppError, isCityEndedOrEnding } from '../../shared';
 import type {
   CityDoc,
   CityRepository,
@@ -27,7 +27,7 @@ function assertCityReadyForLevelUp(city: CityDoc | null, input: LevelUpInput): C
   if (city?.player_id !== input.player.id) {
     throw new AppError('NOT_FOUND', '城市不存在');
   }
-  if (city.status !== 'active') {
+  if (isCityEndedOrEnding(city)) {
     throw new AppError('CITY_ENDED', '城市已结束');
   }
   if (city.session_id !== input.sessionId) {

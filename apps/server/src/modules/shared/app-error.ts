@@ -25,6 +25,20 @@ export function isAppError(error: unknown): error is AppError {
   return error instanceof AppError;
 }
 
+/** 判断城市是否已结束或已盖章待结束（涵盖 `status !== 'active'` 与 `last_batch_result.cityEndReason != null` 窗口）。 */
+export function isCityEndedOrEnding(
+  city:
+    | {
+        readonly status: string;
+        readonly last_batch_result?: { readonly cityEndReason?: string | null } | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!city) return true;
+  return city.status !== 'active' || city.last_batch_result?.cityEndReason != null;
+}
+
 /** 计算给定时间戳对应的北京时间自然日编号（显式按 UTC+8 计算，不依赖容器本地时区）。 */
 export function beijingCalendarDay(timestampMs: number): number {
   return Math.floor((timestampMs + BEIJING_OFFSET_MS) / DAY_MS);

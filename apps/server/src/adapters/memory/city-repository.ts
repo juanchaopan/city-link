@@ -23,6 +23,7 @@ import type {
   UpgradeCityLevelTxInput,
   UpgradeCityLevelTxResult,
 } from '../../modules/city/repository/city-repository';
+import { isCityEndedOrEnding } from '../../modules/shared';
 import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
 
 function isMemorySlotUnavailable(
@@ -356,7 +357,7 @@ function checkUpgradeCityPreconditions(
   input: UpgradeCityLevelTxInput,
 ): Exclude<UpgradeCityLevelTxResult, { status: 'upgraded' }> | null {
   if (city?.player_id !== input.playerId) return { status: 'not_found' };
-  if (city.status !== 'active') return { status: 'city_ended' };
+  if (isCityEndedOrEnding(city)) return { status: 'city_ended' };
   if (city.session_id !== input.expectedSessionId) return { status: 'session_expired' };
   if (city.level !== input.expectedLevel) return { status: 'level_conflict' };
   if (!canCityLevelUp(city.level, city.xp_total)) return { status: 'not_eligible' };

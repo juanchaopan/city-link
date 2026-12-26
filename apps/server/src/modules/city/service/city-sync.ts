@@ -403,26 +403,57 @@ interface BaselineRebuildBatchParams {
   serverNow: number;
 }
 
+function computeIsOfflineGap(
+  lastSyncAt: number,
+  serverNow: number,
+  playerKind: PlayerDoc['kind'],
+): { elapsedSec: number; isOfflineGap: boolean } {
+  const offlineThresholdSec =
+    playerKind === 'bot'
+      ? BALANCE_CONFIG_V1.time.offlineThresholdBotSec
+      : BALANCE_CONFIG_V1.time.offlineThresholdHumanSec;
+  const elapsedSec = Math.max(0, Math.floor((serverNow - lastSyncAt) / 1_000));
+  return { elapsedSec, isOfflineGap: elapsedSec > offlineThresholdSec };
+}
+
+function sumCreditsAfterSeq(credits: readonly PendingCredit[], afterSeq: number): number {
+  let total = 0;
+  for (const credit of credits) {
+    if (credit.seq > afterSeq) {
+      total += credit.amount;
+    }
+  }
+  return total;
+}
+
 function toBaselineComputedBatch(
   city: CityDoc,
   player: PlayerDoc,
   rebuildRes: Extract<ReturnType<typeof verifyBaselineRebuild>, { ok: true }>,
+  unappliedCredits: readonly PendingCredit[],
   serverNow: number,
 ): ComputedSyncBatch {
-  const offlineThresholdSec =
-    player.kind === 'bot'
-      ? BALANCE_CONFIG_V1.time.offlineThresholdBotSec
-      : BALANCE_CONFIG_V1.time.offlineThresholdHumanSec;
-  const isOfflineGap =
-    Math.floor(Math.max(0, serverNow - city.last_sync_at) / 1_000) > offlineThresholdSec;
+  const { isOfflineGap } = computeIsOfflineGap(city.last_sync_at, serverNow, player.kind);
+  const rawMoney = rebuildRes.expectedMoneyAfterCredits;
+  const maxAllowedBankruptMoney =
+    city.money + sumCreditsAfterSeq(unappliedCredits, city.credits_applied);
+  const clampBankruptMoney =
+    city.bankrupt_since !== null &&
+    (city.save_seq < city.sync_seq || rawMoney > maxAllowedBankruptMoney);
+  const nextMoney = clampBankruptMoney ? Math.min(rawMoney, maxAllowedBankruptMoney) : rawMoney;
+  const adjustDelta = nextMoney - rawMoney;
+  const nextCreditsApplied =
+    nextMoney < rawMoney
+      ? Math.max(rebuildRes.creditsApplied, city.credits_applied)
+      : rebuildRes.creditsApplied;
   return {
     nextVerifiedState: rebuildRes.verifiedState,
-    adjustDelta: 0,
-    nextMoney: rebuildRes.expectedMoneyAfterCredits,
+    adjustDelta,
+    nextMoney,
     nextXp: capDisplayXp(city.xp_total, city.level),
     nextXpTotal: city.xp_total,
     nextXpLevelAt: updateXpLevelMilestones(city.xp_level_at ?? [], city.xp_total, serverNow),
-    nextCreditsApplied: rebuildRes.creditsApplied,
+    nextCreditsApplied,
     nextVerifiedTaxByClass: city.verified_tax_by_class,
     nextVerifiedHoursMilli: city.verified_hours_milli,
     effectiveTaxByClass: { ...city.tax_by_class },
@@ -477,7 +508,13 @@ async function computeBaselineRebuildBatch(
   if (!rebuildRes.ok) {
     throw new AppError('BAD_REQUEST', rebuildRes.reason);
   }
-  return toBaselineComputedBatch(city, params.player, rebuildRes, serverNow);
+  return toBaselineComputedBatch(
+    city,
+    params.player,
+    rebuildRes,
+    creditsCtx.unappliedCredits,
+    serverNow,
+  );
 }
 
 interface BatchVerificationParams {
@@ -762,27 +799,84 @@ async function recheckVerifiedPortsIfNeeded(params: {
   return inspectPortRecheckOutcome(pairMap, portsToRecheck, params.serverNow);
 }
 
+function makeIntermediateBankruptcyResult(
+  city: CityDoc,
+  redline: number,
+  onlineLeft: number | null,
+  inProtection: boolean,
+  expired: boolean,
+): BankruptcyTransitionResult {
+  return {
+    redline,
+    inProtection,
+    bankruptSince: city.bankrupt_since,
+    bankruptDeadline: city.bankrupt_deadline,
+    bankruptOnlineLeftSec: onlineLeft,
+    shouldEndCity: expired,
+    event: expired ? 'expired' : 'none',
+  };
+}
+
+function checkIntermediateBankruptcyExpired(
+  onlineLeft: number | null,
+  serverNow: number,
+  deadline: number,
+  elapsedSec: number,
+): { expired: boolean; nextOnlineLeft: number | null } {
+  if (onlineLeft === null && serverNow >= deadline) {
+    return { expired: true, nextOnlineLeft: null };
+  }
+  if (onlineLeft !== null && elapsedSec >= onlineLeft) {
+    return { expired: true, nextOnlineLeft: 0 };
+  }
+  return { expired: false, nextOnlineLeft: onlineLeft };
+}
+
+function evaluateIntermediatePartBankruptcy(
+  city: CityDoc,
+  player: PlayerDoc,
+  nextMoney: number,
+  serverNow: number,
+): BankruptcyTransitionResult {
+  const redline = getBankruptcyRedline(city.level);
+  const deadline = city.bankrupt_deadline;
+  const onlineLeft = city.bankrupt_online_left ?? null;
+  if (city.bankrupt_since === null || deadline === null) {
+    return makeIntermediateBankruptcyResult(city, redline, onlineLeft, false, false);
+  }
+  if (nextMoney > redline) {
+    return makeIntermediateBankruptcyResult(city, redline, onlineLeft, true, false);
+  }
+  const { elapsedSec, isOfflineGap } = computeIsOfflineGap(
+    city.last_sync_at,
+    serverNow,
+    player.kind,
+  );
+  if (isOfflineGap) {
+    return makeIntermediateBankruptcyResult(city, redline, onlineLeft, true, false);
+  }
+  const { expired, nextOnlineLeft } = checkIntermediateBankruptcyExpired(
+    onlineLeft,
+    serverNow,
+    deadline,
+    elapsedSec,
+  );
+  return makeIntermediateBankruptcyResult(city, redline, nextOnlineLeft, true, expired);
+}
+
 function evaluateCityBankruptcy(
   city: CityDoc,
+  player: PlayerDoc,
   request: CitySyncRequest,
   batch: ComputedSyncBatch,
   serverNow: number,
 ): BankruptcyTransitionResult {
   if (request.partIndex < request.partCount) {
-    return {
-      redline: getBankruptcyRedline(city.level),
-      inProtection: city.bankrupt_since !== null && city.bankrupt_deadline !== null,
-      bankruptSince: city.bankrupt_since,
-      bankruptDeadline: city.bankrupt_deadline,
-      bankruptOnlineLeftSec: city.bankrupt_online_left ?? null,
-      shouldEndCity: false,
-      event: 'none',
-    };
+    return evaluateIntermediatePartBankruptcy(city, player, batch.nextMoney, serverNow);
   }
-  const elapsedOnlineSec =
-    batch.isOfflineGap || request.baselineRebuild !== undefined
-      ? 0
-      : Math.max(0, Math.floor((serverNow - city.last_sync_at) / 1_000));
+  const elapsedOnlineSec = batch.isOfflineGap
+    ? 0
+    : Math.max(0, Math.floor((serverNow - city.last_sync_at) / 1_000));
   return evaluateBankruptcyTransition({
     level: city.level,
     money: batch.nextMoney,
@@ -888,7 +982,7 @@ function assembleSyncPlan(params: AssembleSyncPlanParams): SyncPlan {
   const { base, batch, effectiveBudgetByService, gameDate, prevGameDate, plannedImmediateOps } =
     params;
   const { city, player, request, inbox, prevVerified, serverNow } = base;
-  const bankruptcy = evaluateCityBankruptcy(city, request, batch, serverNow);
+  const bankruptcy = evaluateCityBankruptcy(city, player, request, batch, serverNow);
   const cityEndReason = detectCityEndReason(
     bankruptcy.shouldEndCity,
     params.portRecheck.portExpired,
