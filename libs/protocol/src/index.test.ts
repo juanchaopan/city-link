@@ -145,27 +145,27 @@ function buildSlotPreviewResult(): SlotPreviewResult {
   };
 }
 
-describe('游戏协议 v8', () => {
-  it('协议版本为 8、最低兼容版本为 7、隐私版本为 1', () => {
-    expect(PROTOCOL_VERSION).toBe(8);
-    expect(MIN_PROTOCOL_VERSION).toBe(7);
+describe('游戏协议 v9', () => {
+  it('协议版本为 9、最低兼容版本为 8、隐私版本为 1', () => {
+    expect(PROTOCOL_VERSION).toBe(9);
+    expect(MIN_PROTOCOL_VERSION).toBe(8);
     expect(REQUIRED_PRIVACY_VERSION).toBe(1);
     expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(MIN_PROTOCOL_VERSION);
 
-    const legacyV7Ping = { action: 'ping', protocolVersion: 7 };
-    const legacyV7Enter = { action: 'enter', protocolVersion: 7 };
-    const legacyV7CreditList = {
+    const legacyV8Ping = { action: 'ping', protocolVersion: 8 };
+    const legacyV8Enter = { action: 'enter', protocolVersion: 8 };
+    const legacyV8CreditList = {
       action: 'credit.list',
-      protocolVersion: 7,
+      protocolVersion: 8,
       cityId: 'p_1_1',
       afterSeq: 0,
     };
-    expect(gameRequestSchema.parse(legacyV7Ping)).toEqual(legacyV7Ping);
-    expect(gameRequestSchema.parse(legacyV7Enter)).toEqual(legacyV7Enter);
-    expect(gameRequestSchema.parse(legacyV7CreditList)).toEqual(legacyV7CreditList);
+    expect(gameRequestSchema.parse(legacyV8Ping)).toEqual(legacyV8Ping);
+    expect(gameRequestSchema.parse(legacyV8Enter)).toEqual(legacyV8Enter);
+    expect(gameRequestSchema.parse(legacyV8CreditList)).toEqual(legacyV8CreditList);
 
-    const outdatedV6Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 6 });
-    expect(outdatedV6Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
+    const outdatedV7Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 7 });
+    expect(outdatedV7Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
     expect(requestEnvelopeSchema.safeParse({ action: 'ping', protocolVersion: -1 }).success).toBe(
       false,
     );
@@ -214,7 +214,7 @@ describe('游戏协议 v8', () => {
     }
   });
 
-  it('校验 10 个动作的合法请求', () => {
+  it('校验 14 个动作的合法请求', () => {
     const validRequests = [
       { protocolVersion: PROTOCOL_VERSION, action: 'ping' },
       { protocolVersion: PROTOCOL_VERSION, action: 'enter' },
@@ -280,6 +280,26 @@ describe('游戏协议 v8', () => {
         protocolVersion: PROTOCOL_VERSION,
         action: 'city.neighbors',
         cityId: 'p_1_1',
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'level.up',
+        cityId: 'p_1_1',
+        sessionId: 'sess_1',
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'mail.list',
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'mail.markRead',
+        mailIds: ['mail_1'],
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'mail.claimReward',
+        mailId: 'level_reward_p_1_2',
       },
     ];
 
@@ -431,6 +451,40 @@ describe('游戏协议 v8', () => {
       }),
     };
     expect(enterResultSchema.parse(activeEnterV4)).toEqual(activeEnterV4);
+    const activeEnterV9 = {
+      ...activeEnterV4,
+      city: buildCityBootstrap({
+        xpTotal: 1_250,
+        taxByClass: {
+          residential: 'normal',
+          commercial: 'high',
+          industrial: 'low',
+          agricultural: 'normal',
+        },
+        bankruptSince: 1_700_000_000_000,
+        bankruptDeadline: 1_700_043_200_000,
+        bankruptOnlineLeftSec: 1_440,
+        mailVersion: 7,
+      }),
+    };
+    expect(enterResultSchema.parse(activeEnterV9)).toEqual(activeEnterV9);
+    expect(
+      activeCityBootstrapSchema.parse(
+        buildCityBootstrap({
+          bankruptSince: null,
+          bankruptDeadline: null,
+          bankruptOnlineLeftSec: null,
+        }),
+      ),
+    ).toMatchObject({
+      bankruptSince: null,
+      bankruptDeadline: null,
+      bankruptOnlineLeftSec: null,
+    });
+    expect(
+      activeCityBootstrapSchema.safeParse(buildCityBootstrap({ bankruptOnlineLeftSec: -1 }))
+        .success,
+    ).toBe(false);
     expect(
       activeCityBootstrapSchema.safeParse(buildCityBootstrap({ saveHash: 'invalid_hash' })).success,
     ).toBe(false);

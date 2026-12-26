@@ -71,8 +71,11 @@ export interface BuildModeUiHandle {
     readonly previewAnchor: PreviewAnchor | null;
     readonly level?: number;
     readonly demandBars?: readonly [number, number, number, number];
+    readonly inBankruptcyProtection?: boolean;
+    readonly bankruptcyRemainingSec?: number;
   }): void;
   updatePreviewAnchor(anchor: PreviewAnchor | null): void;
+  updateBankruptcy(inProtection: boolean, remainingSec: number): void;
   destroy(): void;
 }
 
@@ -105,10 +108,15 @@ function mountBuildModeMoneyRow(params: {
   readonly metrics: UiLayoutMetrics;
   readonly moneyFen: number;
   readonly disconnected: boolean;
+  readonly inBankruptcyProtection?: boolean;
+  readonly bankruptcyRemainingSec?: number;
   readonly onPress?: () => void;
 }): HeaderBuildResult {
   const pos = computeBuildMoneyPosition(params.metrics);
-  const moneyPill = createMoneyPill(params.moneyFen, false, params.onPress);
+  const moneyPill = createMoneyPill(params.moneyFen, false, params.onPress, {
+    inProtection: Boolean(params.inBankruptcyProtection),
+    remainingSec: params.bankruptcyRemainingSec ?? 0,
+  });
   moneyPill.view.label = 'build-money-pill';
   moneyPill.view.position.set(pos.x, pos.y);
   params.layer.addChild(moneyPill.view);
@@ -401,6 +409,8 @@ function rebuildHeaderLayer(params: {
   readonly level: number;
   readonly demandBars: readonly [number, number, number, number];
   readonly disconnected: boolean;
+  readonly inBankruptcyProtection?: boolean;
+  readonly bankruptcyRemainingSec?: number;
   readonly callbacks: BuildModeCallbacks;
 }): HeaderBuildResult {
   const { layer, metrics, snapshot, callbacks } = params;
@@ -427,6 +437,8 @@ function rebuildHeaderLayer(params: {
     metrics,
     moneyFen: params.moneyFen,
     disconnected: params.disconnected,
+    inBankruptcyProtection: params.inBankruptcyProtection,
+    bankruptcyRemainingSec: params.bankruptcyRemainingSec,
     onPress: callbacks.onPressMoney,
   });
 
@@ -505,12 +517,18 @@ function syncBuildHeader(
       level,
       demandBars,
       disconnected: params.disconnected,
+      inBankruptcyProtection: params.inBankruptcyProtection,
+      bankruptcyRemainingSec: params.bankruptcyRemainingSec,
       callbacks,
     });
     st.headerBottomY = st.headerState.bottomY;
     return;
   }
   st.headerState.moneyPill.update(params.moneyFen);
+  st.headerState.moneyPill.updateBankruptcy(
+    Boolean(params.inBankruptcyProtection),
+    params.bankruptcyRemainingSec ?? 0,
+  );
   st.headerState.demandCard?.update(demandBars);
   if (st.headerState.offlineBadge) {
     st.headerState.offlineBadge.x = st.headerState.moneyX + st.headerState.moneyPill.getWidth() + 6;
@@ -582,6 +600,9 @@ export function createBuildModeUi(
     updatePreviewAnchor(anchor) {
       if (!st.currentBubble || !anchor) return;
       placePriceBubble(st.currentBubble, anchor, metrics, st.headerBottomY);
+    },
+    updateBankruptcy(inProtection, remainingSec) {
+      st.headerState?.moneyPill.updateBankruptcy(inProtection, remainingSec);
     },
     destroy() {
       view.destroy({ children: true });

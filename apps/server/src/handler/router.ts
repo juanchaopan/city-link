@@ -252,7 +252,15 @@ async function handleSlotAction(
 async function handleCityScopedAction(
   request: Extract<
     GameRequest,
-    { action: 'city.create' | 'session.resume' | 'city.sync' | 'credit.list' | 'city.neighbors' }
+    {
+      action:
+        | 'city.create'
+        | 'session.resume'
+        | 'city.sync'
+        | 'credit.list'
+        | 'city.neighbors'
+        | 'level.up';
+    }
   >,
   caller: Caller,
   services: Services,
@@ -293,6 +301,34 @@ async function handleCityScopedAction(
       const result = await services.city.getCityNeighbors(player, request);
       return capCityNeighborsResponseSize(result, caller);
     }
+    case 'level.up':
+      return services.city.levelUp({
+        player,
+        cityId: request.cityId,
+        sessionId: request.sessionId,
+      });
+  }
+}
+
+async function handleMailAction(
+  request: Extract<GameRequest, { action: 'mail.list' | 'mail.markRead' | 'mail.claimReward' }>,
+  caller: Caller,
+  services: Services,
+): Promise<unknown> {
+  const player = await services.identity.requireExistingPlayer(caller.openid);
+  switch (request.action) {
+    case 'mail.list':
+      return services.ops.listMails(player, {
+        category: request.category,
+        limit: request.limit,
+      });
+    case 'mail.markRead':
+      return services.ops.markMailsRead(player, request.mailIds);
+    case 'mail.claimReward':
+      return services.trade.claimLevelReward({
+        player,
+        mailId: request.mailId,
+      });
   }
 }
 
@@ -310,11 +346,11 @@ async function routeAuthenticatedAction(
     case 'slot.preview':
     case 'slot.select':
       return handleSlotAction(request, caller.openid, services);
-    case 'city.create':
-    case 'session.resume':
-    case 'city.sync':
-    case 'credit.list':
-    case 'city.neighbors':
+    case 'mail.list':
+    case 'mail.markRead':
+    case 'mail.claimReward':
+      return handleMailAction(request, caller, services);
+    default:
       return handleCityScopedAction(request, caller, services, maintenance);
   }
 }

@@ -13,6 +13,7 @@ import {
 } from '@city-link/sim';
 import type { MapInspectResult } from '../../game/build-controller';
 import type { FacilityInspectDetail, ReadonlyFacilityRenderItem } from '../../game/city-sim-bridge';
+import type { EconomyOverlayData, EconomyOverlayObjectItem } from '../../game/economy-controller';
 import { computeFacilityLoadBps } from '../../game/facility-load';
 import {
   createBuildingFlowRequest,
@@ -299,4 +300,76 @@ export function openInspectBubble(
     if (transport) return openTransportBubble(rt, transport, options);
   }
   return inspect ? openBubbleForResult(rt, inspect, options) : false;
+}
+
+function tryOpenMatchedTransportBubble(
+  rt: BuildHostRuntime,
+  tileIndex: number,
+  matched: readonly EconomyOverlayObjectItem[],
+): boolean {
+  const hasRail = matched.some((item) => item.objectType === 'rail');
+  const hasTransit = matched.some((item) => item.objectType === 'transit_line');
+  if (!hasRail && !hasTransit) return false;
+  const transport = rt.buildController.inspectTransport(tileIndex);
+  if (!transport) return false;
+  const matches =
+    (transport.kind === 'rail' && hasRail) || (transport.kind === 'transit_stop' && hasTransit);
+  return matches ? openTransportBubble(rt, transport) : false;
+}
+
+function isInspectMatchingMaintenance(
+  inspect: MapInspectResult,
+  matched: readonly EconomyOverlayObjectItem[],
+): boolean {
+  if (inspect.kind === 'facility') {
+    return matched.some(
+      (item) => item.objectType === 'facility' && item.objectId === inspect.facility.id,
+    );
+  }
+  if (inspect.kind === 'road' || inspect.kind === 'intersection') {
+    return matched.some((item) => item.objectType === 'road');
+  }
+  if (inspect.kind === 'construction') {
+    return matched.some((item) => item.objectId === inspect.objectId);
+  }
+  return false;
+}
+
+function openMatchedMaintenanceBubble(
+  rt: BuildHostRuntime,
+  tileIndex: number,
+  matched: readonly EconomyOverlayObjectItem[],
+): boolean {
+  if (tryOpenMatchedTransportBubble(rt, tileIndex, matched)) return true;
+  const inspect = rt.buildController.inspectTile(tileIndex, resolveSimNowMs(rt));
+  if (!inspect || !isInspectMatchingMaintenance(inspect, matched)) return false;
+  return openBubbleForResult(rt, inspect);
+}
+
+/** C2/C2a/C2b 经济着色视图下点地图：仅点中当前着色目标建筑/对象时打开气泡，点空地与非目标不响应。 */
+export function openEconomyInspectBubble(
+  rt: BuildHostRuntime,
+  tileIndex: number,
+  overlayData: EconomyOverlayData,
+): boolean {
+  if (overlayData.kind === 'toll') return false;
+  if (overlayData.kind === 'income_tax') {
+    const x = tileXOf(tileIndex, SIM_MAP_SIZE);
+    const y = tileYOf(tileIndex, SIM_MAP_SIZE);
+    const hitBuilding = overlayData.buildings.find(
+      (b) => x >= b.anchorX && x < b.anchorX + b.width && y >= b.anchorY && y < b.anchorY + b.depth,
+    );
+    if (!hitBuilding) return false;
+    const inspect = rt.buildController.inspectTile(tileIndex, resolveSimNowMs(rt));
+    if (
+      (inspect?.kind === 'building' || inspect?.kind === 'farm') &&
+      inspect.building.id === hitBuilding.buildingId
+    ) {
+      return openBubbleForResult(rt, inspect);
+    }
+    return false;
+  }
+  const matched = overlayData.objects.filter((item) => item.tiles.includes(tileIndex));
+  if (matched.length === 0) return false;
+  return openMatchedMaintenanceBubble(rt, tileIndex, matched);
 }

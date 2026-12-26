@@ -1,3 +1,10 @@
+import {
+  canCityLevelUp,
+  capDisplayXp,
+  createEmptyXpLevelAt,
+  updateXpLevelMilestones,
+  XP_LEVEL_MILESTONE_COUNT,
+} from '@city-link/sim';
 import type {
   ApplyBorderPairMutationTxInput,
   ApplyBorderPairMutationTxResult,
@@ -13,7 +20,10 @@ import type {
   RunningPortRef,
   StampCitySyncInput,
   SyncAuditDelta,
+  UpgradeCityLevelTxInput,
+  UpgradeCityLevelTxResult,
 } from '../../modules/city/repository/city-repository';
+import { isCityEndedOrEnding } from '../../modules/shared';
 import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
 
 function isMemorySlotUnavailable(
@@ -327,9 +337,128 @@ function beginCityEndInMemory(
   return true;
 }
 
+function cloneCityDoc(city: CityDoc): CityDoc {
+  const cloned = cloneRecord(city);
+  cloned.xp_level_at =
+    Array.isArray(cloned.xp_level_at) && cloned.xp_level_at.length === XP_LEVEL_MILESTONE_COUNT
+      ? cloned.xp_level_at
+      : createEmptyXpLevelAt();
+  cloned.bankrupt_online_left = cloned.bankrupt_online_left ?? null;
+  return cloned;
+}
+
 function cloneFromMap<T>(map: ReadonlyMap<string, T>, id: string): T | null {
   const found = map.get(id);
   return found !== undefined ? cloneRecord(found) : null;
+}
+
+function checkUpgradeCityPreconditions(
+  city: CityDoc | undefined,
+  input: UpgradeCityLevelTxInput,
+): Exclude<UpgradeCityLevelTxResult, { status: 'upgraded' }> | null {
+  if (city?.player_id !== input.playerId) return { status: 'not_found' };
+  if (isCityEndedOrEnding(city)) return { status: 'city_ended' };
+  if (city.session_id !== input.expectedSessionId) return { status: 'session_expired' };
+  if (city.level !== input.expectedLevel) return { status: 'level_conflict' };
+  if (!canCityLevelUp(city.level, city.xp_total)) return { status: 'not_eligible' };
+  return null;
+}
+
+function grantLevelRewardInMemoryTx(
+  db: MemoryDatabase,
+  input: UpgradeCityLevelTxInput,
+  nextLevel: number,
+): number {
+  if (!db.rewards.has(input.rewardMailId)) {
+    db.rewards.set(input.rewardMailId, {
+      id: input.rewardMailId,
+      mail_id: input.rewardMailId,
+      player_id: input.playerId,
+      city_id: input.cityId,
+      credited_city_id: null,
+      level: nextLevel,
+      money: input.rewardMoney,
+      claimed_at: null,
+      doubled: false,
+      created_at: input.nowMs,
+    });
+  }
+  if (!db.mails.has(input.rewardMailId)) {
+    db.mails.set(input.rewardMailId, {
+      id: input.rewardMailId,
+      player_id: input.playerId,
+      city_id: input.cityId,
+      category: 'pending',
+      kind: 'level_reward',
+      payload: { level: nextLevel, money: input.rewardMoney },
+      created_at: input.nowMs,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    });
+  }
+  const inbox = db.cityInboxes.get(input.cityId);
+  if (!inbox) return 0;
+  inbox.mail_version += 1;
+  return inbox.mail_version;
+}
+
+function upgradeCityLevelInMemory(
+  db: MemoryDatabase,
+  input: UpgradeCityLevelTxInput,
+): UpgradeCityLevelTxResult {
+  const city = db.cities.get(input.cityId);
+  const failed = checkUpgradeCityPreconditions(city, input);
+  if (failed || !city) return failed ?? { status: 'not_found' };
+
+  const player = db.players.get(input.playerId);
+  if (!player) return { status: 'not_found' };
+
+  const nextLevel = city.level + 1;
+  const nextSyncSeq = city.sync_seq + 1;
+  const nextXp = capDisplayXp(city.xp_total, nextLevel);
+  const nextXpLevelAt = updateXpLevelMilestones(city.xp_level_at ?? [], city.xp_total, input.nowMs);
+  city.level = nextLevel;
+  city.sync_seq = nextSyncSeq;
+  city.xp = nextXp;
+  city.xp_level_at = nextXpLevelAt;
+
+  const rewarded = Array.isArray(player.levels_rewarded) ? player.levels_rewarded : [];
+  if (rewarded.includes(nextLevel)) {
+    const inbox = db.cityInboxes.get(input.cityId);
+    return {
+      status: 'upgraded',
+      level: nextLevel,
+      syncSeq: nextSyncSeq,
+      xp: nextXp,
+      xpTotal: city.xp_total,
+      rewardGranted: false,
+      rewardMoney: 0,
+      rewardMailId: null,
+      mailVersion: inbox?.mail_version ?? 0,
+    };
+  }
+
+  player.levels_rewarded = [...rewarded, nextLevel];
+  const mailVersion = grantLevelRewardInMemoryTx(db, input, nextLevel);
+  return {
+    status: 'upgraded',
+    level: nextLevel,
+    syncSeq: nextSyncSeq,
+    xp: nextXp,
+    xpTotal: city.xp_total,
+    rewardGranted: true,
+    rewardMoney: input.rewardMoney,
+    rewardMailId: input.rewardMailId,
+    mailVersion,
+  };
+}
+
+function incrementCityMailVersionInMemory(db: MemoryDatabase, cityId: string): number {
+  const inbox = db.cityInboxes.get(cityId);
+  if (!inbox) return 0;
+  inbox.mail_version += 1;
+  return inbox.mail_version;
 }
 
 function markPostCommitDoneInMemory(
@@ -354,7 +483,7 @@ function updateCitySessionIfActiveInMemory(
   if (city?.status !== 'active') return null;
   city.session_id = sessionId;
   city.session_at = sessionAt;
-  return cloneRecord(city);
+  return cloneCityDoc(city);
 }
 
 function updateCitySessionAtInMemory(db: MemoryDatabase, cityId: string, sessionAt: number): void {
@@ -367,13 +496,13 @@ function listCitiesByIdsInMemory(db: MemoryDatabase, cityIds: readonly string[])
   return cityIds
     .map((id) => db.cities.get(id))
     .filter((c): c is CityDoc => c !== undefined)
-    .map(cloneRecord);
+    .map(cloneCityDoc);
 }
 
 function listCitiesByPlayerInMemory(db: MemoryDatabase, playerId: string): CityDoc[] {
   return Array.from(db.cities.values())
     .filter((c) => c.player_id === playerId)
-    .map(cloneRecord);
+    .map(cloneCityDoc);
 }
 
 function listBorderPairsByCityInMemory(db: MemoryDatabase, cityId: string) {
@@ -419,7 +548,10 @@ export function createMemoryCityRepository(
 ): CityRepository {
   return {
     createCityTransaction: (input) => Promise.resolve(runCreateCityTxInMemory(db, input)),
-    findCityById: (cityId) => Promise.resolve(cloneFromMap(db.cities, cityId)),
+    findCityById: (cityId) => {
+      const found = db.cities.get(cityId);
+      return Promise.resolve(found ? cloneCityDoc(found) : null);
+    },
     findCitiesByIds: (cityIds) => Promise.resolve(listCitiesByIdsInMemory(db, cityIds)),
     listCitiesByPlayer: (playerId) => Promise.resolve(listCitiesByPlayerInMemory(db, playerId)),
     updateCitySessionIfActive: (cityId, sessionId, sessionAt) =>
@@ -458,5 +590,8 @@ export function createMemoryCityRepository(
     },
     beginCityEndTransaction: (cityId, reason, nowMs) =>
       Promise.resolve(beginCityEndInMemory(db, cityId, reason, nowMs)),
+    upgradeCityLevelTransaction: (input) => Promise.resolve(upgradeCityLevelInMemory(db, input)),
+    incrementCityMailVersion: (cityId) =>
+      Promise.resolve(incrementCityMailVersionInMemory(db, cityId)),
   };
 }

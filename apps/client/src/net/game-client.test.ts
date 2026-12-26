@@ -6,7 +6,12 @@ import {
   type SlotPreviewResult,
 } from '@city-link/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createGameClient, GameClientError, REQUEST_TIMEOUT_MS } from './game-client';
+import {
+  createGameClient,
+  formatUserFacingError,
+  GameClientError,
+  REQUEST_TIMEOUT_MS,
+} from './game-client';
 
 function makeCityBootstrap(): ActiveCityBootstrap {
   return {
@@ -553,5 +558,393 @@ describe('游戏接口客户端', () => {
       requestId: 'nb-bad-2',
       retryable: false,
     });
+  });
+
+  it('levelUp 校验请求与响应（有奖/无奖、服务端拒绝、非法 schema 拒绝）', async () => {
+    const grantedRes = {
+      serverTime: 1_700_000_500_000,
+      level: 2,
+      xp: 120,
+      xpTotal: 120,
+      rewardGranted: true,
+      rewardMoney: 500_000,
+      rewardMailId: 'level_reward_p1_2',
+      mailVersion: 1,
+    };
+    const noRewardRes = {
+      serverTime: 1_700_000_600_000,
+      level: 3,
+      xp: 350,
+      xpTotal: 350,
+      rewardGranted: false,
+      rewardMoney: 0,
+      rewardMailId: null,
+      mailVersion: 1,
+    };
+    const callGame = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, data: grantedRes, requestId: 'lv-1' })
+      .mockResolvedValueOnce({ ok: true, data: noRewardRes, requestId: 'lv-2' })
+      .mockResolvedValueOnce({ ok: false, code: 'BAD_REQUEST', requestId: 'lv-err' })
+      // rewardGranted=false 却带非零 rewardMoney，违反 schema refine
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { ...noRewardRes, rewardMoney: 100 },
+        requestId: 'lv-bad',
+      });
+
+    const client = createGameClient({ callGame });
+    await expect(client.levelUp({ cityId: 'p1_1', sessionId: 'sess-1' })).resolves.toEqual(
+      grantedRes,
+    );
+    expect(callGame).toHaveBeenNthCalledWith(1, {
+      action: 'level.up',
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: 'p1_1',
+      sessionId: 'sess-1',
+    });
+    await expect(client.levelUp({ cityId: 'p1_2', sessionId: 'sess-2' })).resolves.toEqual(
+      noRewardRes,
+    );
+    await expect(client.levelUp({ cityId: 'p1_1', sessionId: 'sess-1' })).rejects.toMatchObject({
+      kind: 'server',
+      code: 'BAD_REQUEST',
+      requestId: 'lv-err',
+      retryable: false,
+    });
+    await expect(client.levelUp({ cityId: 'p1_1', sessionId: 'sess-1' })).rejects.toMatchObject({
+      kind: 'protocol',
+      requestId: 'lv-bad',
+      retryable: false,
+    });
+  });
+
+  it('listMails / markMailsRead / claimMailReward 校验协议与错误处理', async () => {
+    const rewardMail = {
+      id: 'level_reward_p1_2',
+      category: 'pending' as const,
+      kind: 'level_reward' as const,
+      payload: { level: 2, money: 500_000 },
+      createdAt: 1_700_000_500_000,
+      readAt: null,
+      resolvedAt: null,
+      expiresAt: null,
+      rewardClaimed: false,
+    };
+    const listRes = {
+      serverTime: 1_700_000_510_000,
+      items: [rewardMail],
+      pendingCount: 1,
+      unreadNoticeCount: 0,
+      mailVersion: 2,
+    };
+    const markReadRes = {
+      serverTime: 1_700_000_520_000,
+      updatedIds: ['notice-1'],
+      mailVersion: 3,
+    };
+    const claimRes = {
+      serverTime: 1_700_000_530_000,
+      alreadyClaimed: false,
+      credit: {
+        id: 'level_reward:level_reward_p1_2',
+        seq: 2,
+        source: 'level_reward' as const,
+        sourceId: 'level_reward_p1_2',
+        amount: 500_000,
+        gameDate: 1,
+        createdAt: 1_700_000_530_000,
+      },
+      mail: {
+        ...rewardMail,
+        readAt: 1_700_000_530_000,
+        resolvedAt: 1_700_000_530_000,
+        expiresAt: 1_700_000_530_000 + 30 * 86_400_000,
+        rewardClaimed: true,
+      },
+      mailVersion: 4,
+    };
+
+    const callGame = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, data: listRes, requestId: 'ml-1' })
+      .mockResolvedValueOnce({ ok: true, data: markReadRes, requestId: 'mr-1' })
+      .mockResolvedValueOnce({ ok: true, data: claimRes, requestId: 'mc-1' })
+      .mockResolvedValueOnce({ ok: false, code: 'NOT_FOUND', requestId: 'mc-404' })
+      // category='pending' 却返回 kind='announcement'，违反 mailItemSchema refine
+      .mockResolvedValueOnce({
+        ok: true,
+        data: {
+          ...listRes,
+          items: [{ ...rewardMail, kind: 'announcement' }],
+        },
+        requestId: 'ml-bad',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { serverTime: 1_700_000_540_000, mailVersion: 4 },
+        requestId: 'mr-bad',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { ...claimRes, credit: { ...claimRes.credit, seq: 0 } },
+        requestId: 'mc-bad',
+      });
+
+    const client = createGameClient({ callGame });
+    await expect(client.listMails({ category: 'pending', limit: 20 })).resolves.toEqual(listRes);
+    expect(callGame).toHaveBeenNthCalledWith(1, {
+      action: 'mail.list',
+      protocolVersion: PROTOCOL_VERSION,
+      category: 'pending',
+      limit: 20,
+    });
+
+    await expect(client.markMailsRead({ mailIds: ['notice-1'] })).resolves.toEqual(markReadRes);
+    expect(callGame).toHaveBeenNthCalledWith(2, {
+      action: 'mail.markRead',
+      protocolVersion: PROTOCOL_VERSION,
+      mailIds: ['notice-1'],
+    });
+
+    await expect(client.claimMailReward({ mailId: 'level_reward_p1_2' })).resolves.toEqual(
+      claimRes,
+    );
+    expect(callGame).toHaveBeenNthCalledWith(3, {
+      action: 'mail.claimReward',
+      protocolVersion: PROTOCOL_VERSION,
+      mailId: 'level_reward_p1_2',
+    });
+
+    await expect(client.claimMailReward({ mailId: 'missing' })).rejects.toMatchObject({
+      kind: 'server',
+      code: 'NOT_FOUND',
+      requestId: 'mc-404',
+    });
+    await expect(client.listMails()).rejects.toMatchObject({
+      kind: 'protocol',
+      requestId: 'ml-bad',
+    });
+    await expect(client.markMailsRead({ mailIds: ['notice-1'] })).rejects.toMatchObject({
+      kind: 'protocol',
+      requestId: 'mr-bad',
+    });
+    await expect(client.claimMailReward({ mailId: 'level_reward_p1_2' })).rejects.toMatchObject({
+      kind: 'protocol',
+      requestId: 'mc-bad',
+    });
+  });
+
+  it('enter / city.create / session.resume / city.sync 完整透传协议 v9 经济、破产与站内信字段', async () => {
+    const v9Bootstrap = {
+      ...makeCityBootstrap(),
+      level: 3,
+      xp: 310,
+      xpTotal: 320,
+      taxByClass: {
+        residential: 'low' as const,
+        commercial: 'normal' as const,
+        industrial: 'high' as const,
+        agricultural: 'normal' as const,
+      },
+      bankruptSince: 1_700_000_000_000,
+      bankruptDeadline: 1_700_043_200_000,
+      bankruptOnlineLeftSec: 1_440,
+      mailVersion: 5,
+    };
+    const syncRes = {
+      serverTime: 1_700_000_120_000,
+      syncSeq: 2,
+      adjustDelta: 0,
+      adjustPending: 0,
+      cityInbox: {
+        creditSeq: 1,
+        portsVersion: 0,
+        mailVersion: 6,
+        adjustFlag: false,
+        tollPending: 0,
+      },
+      newCredits: [],
+      adResults: [],
+      freeGrantRemaining: {},
+      gameDate: 2,
+      immediateOpResults: [],
+      syncIntervalSec: 120,
+      level: 3,
+      xp: 315,
+      xpTotal: 325,
+      taxByClass: v9Bootstrap.taxByClass,
+      bankruptSince: 1_700_000_000_000,
+      bankruptDeadline: 1_700_043_200_000,
+      bankruptOnlineLeftSec: 1_320,
+    };
+    const callGame = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { ...makeEnterResult(), state: 'active_city', sessionId: 's-1', city: v9Bootstrap },
+        requestId: 'ent-v9',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        data: {
+          serverTime: 1_700_000_050_000,
+          sessionId: 's-2',
+          alreadyCreated: false,
+          usedDefaultName: false,
+          city: v9Bootstrap,
+        },
+        requestId: 'cre-v9',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        data: {
+          serverTime: 1_700_000_080_000,
+          sessionId: 's-3',
+          city: v9Bootstrap,
+        },
+        requestId: 'res-v9',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        data: syncRes,
+        requestId: 'syn-v9',
+      });
+
+    const client = createGameClient({ callGame });
+    const entered = await client.enter();
+    expect(entered.city).toMatchObject({
+      xpTotal: 320,
+      taxByClass: v9Bootstrap.taxByClass,
+      bankruptSince: 1_700_000_000_000,
+      bankruptDeadline: 1_700_043_200_000,
+      bankruptOnlineLeftSec: 1_440,
+      mailVersion: 5,
+    });
+
+    const created = await client.createCity('c_1_1_1', '青川市');
+    expect(created.city.mailVersion).toBe(5);
+    expect(created.city.taxByClass).toEqual(v9Bootstrap.taxByClass);
+
+    const resumed = await client.resumeSession({ cityId: 'p1_1', forceTakeover: true });
+    expect(resumed.city?.bankruptOnlineLeftSec).toBe(1_440);
+
+    const synced = await client.syncCity({
+      cityId: 'p1_1',
+      batchId: 'b-v9',
+      partIndex: 1,
+      partCount: 1,
+      sessionId: 's-3',
+      syncSeq: 1,
+      configVersion: 1,
+      clientSentAt: 1_700_000_100_000,
+      moneyDelta: 0,
+      taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+      expenseReported: 0,
+      xpDelta: 5,
+      creditsApplied: 1,
+      taxByClass: v9Bootstrap.taxByClass,
+      changes: {
+        zonePatches: [],
+        buildingsUpsert: [],
+        buildingsRemove: [],
+        roadsUpsert: [],
+        roadsRemove: [],
+        railsUpsert: [],
+        railsRemove: [],
+        objectsUpsert: [],
+        objectsRemove: [],
+        constructionsUpsert: [],
+        constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
+        clearedForestTiles: 0,
+        opLogCount: 0,
+        opLogDigest: '0'.repeat(64),
+      },
+      summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
+    });
+    expect(callGame).toHaveBeenNthCalledWith(
+      4,
+      expect.objectContaining({
+        action: 'city.sync',
+        taxByClass: v9Bootstrap.taxByClass,
+      }),
+    );
+    expect(synced).toMatchObject({
+      level: 3,
+      xp: 315,
+      xpTotal: 325,
+      taxByClass: v9Bootstrap.taxByClass,
+      bankruptOnlineLeftSec: 1_320,
+    });
+    expect(synced.cityInbox.mailVersion).toBe(6);
+  });
+
+  it('formatUserFacingError 将服务端与网络错误映射为简体中文且不裸露错误码或 requestId', () => {
+    const maint = new GameClientError({
+      kind: 'server',
+      code: 'MAINTENANCE',
+      requestId: 'req-m1',
+      message: 'MAINTENANCE (req-m1)',
+    });
+    expect(formatUserFacingError(maint)).toBe('服务器维护中，请稍后再试');
+    expect(formatUserFacingError(maint)).not.toContain('req-m1');
+
+    const maintUntil = new GameClientError({
+      kind: 'server',
+      code: 'MAINTENANCE',
+      maintenanceUntil: '18:30',
+      requestId: 'req-m2',
+      message: 'MAINTENANCE (req-m2)',
+    });
+    expect(formatUserFacingError(maintUntil)).toContain('18:30');
+    expect(formatUserFacingError(maintUntil)).not.toContain('MAINTENANCE');
+
+    expect(
+      formatUserFacingError(
+        new GameClientError({
+          kind: 'server',
+          code: 'SESSION_EXPIRED',
+          requestId: 'req-s1',
+          message: 'SESSION_EXPIRED (req-s1)',
+        }),
+      ),
+    ).toBe('已在另一台设备上打开');
+    expect(
+      formatUserFacingError(
+        new GameClientError({
+          kind: 'server',
+          code: 'CITY_ENDED',
+          requestId: 'req-c1',
+          message: 'CITY_ENDED (req-c1)',
+        }),
+      ),
+    ).toBe('城市已结束');
+    expect(
+      formatUserFacingError(
+        new GameClientError({
+          kind: 'server',
+          code: 'RATE_LIMITED',
+          requestId: 'req-r1',
+          message: 'RATE_LIMITED (req-r1)',
+        }),
+      ),
+    ).toBe('操作太频繁，请稍后再试');
+    expect(
+      formatUserFacingError(new GameClientError({ kind: 'timeout', message: 'timeout' })),
+    ).toBe('网络连接不稳定，请稍后重试');
+    expect(
+      formatUserFacingError(new GameClientError({ kind: 'network', message: 'net err' })),
+    ).toBe('网络连接不稳定，请稍后重试');
+    expect(
+      formatUserFacingError(
+        new GameClientError({
+          kind: 'server',
+          code: 'BAD_REQUEST',
+          requestId: 'req-b1',
+          message: 'BAD_REQUEST (req-b1)',
+        }),
+        '自定义兜底提示',
+      ),
+    ).toBe('自定义兜底提示');
   });
 });

@@ -50,7 +50,7 @@ const MIN_INT16 = -32_768;
 const MAX_INT16 = 32_767;
 const MAX_BPS = 10_000;
 
-export type { BudgetByService, PolicyTier } from '@city-link/protocol';
+export type { BudgetByService, PolicyTier, TaxRateByClass } from '@city-link/protocol';
 
 /** 八项新解锁服务与就近商场的在线等待期固定序列化顺序（CTSV v4 段 12）。 */
 export const SERVICE_GRACE_KEYS = [
@@ -112,14 +112,6 @@ export interface ServiceStateSectionData {
   budgetByService: BudgetByService;
   serviceGrace: ServiceGraceMap;
   pendingFacilityUpgrades: PendingFacilityUpgrade[];
-}
-
-/** 四类分区各自独立的税率档位。 */
-export interface TaxRateByClass {
-  residential: PolicyTier;
-  commercial: PolicyTier;
-  industrial: PolicyTier;
-  agricultural: PolicyTier;
 }
 
 /** 持久化在 CTSV v3 的单栋建筑扩展运行态（段 10，每条定长 30 字节）。 */

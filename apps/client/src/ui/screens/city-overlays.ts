@@ -1,17 +1,30 @@
+import type { PolicyTier } from '@city-link/protocol';
 import type {
   CityPopulationSummary,
   CitySatisfactionBreakdown,
+  LevelUnlockItem,
   SatisfactionFactorKey,
 } from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import type { ServiceViewSubMode } from '../../game/build-catalog';
+import type {
+  EconomyOverlayCategory,
+  EconomyViewModel,
+  TaxTierScope,
+} from '../../game/economy-controller';
 import type { GameClockSnapshot } from '../../game/game-clock';
+import type { LevelViewModel } from '../../game/level-controller';
+import type {
+  MailViewModel,
+  NoticeMailViewItem,
+  PendingMailViewItem,
+} from '../../game/mail-controller';
 import type { NeighborMapEntry } from '../../game/neighbor-loader';
 import type { CityScreenState } from '../../game/start-flow';
 import { resolveAvatarLabel } from '../../render/neighbor-gray-map';
 import { createActionButton } from '../components';
-import { formatCardMoney, formatGameDateLabel } from '../format';
+import { formatGameDateLabel } from '../format';
 import {
   type BubbleOverlayHandle,
   createBubbleOverlay,
@@ -27,7 +40,10 @@ import { createEmptyStateView } from '../state-views';
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import { computeCityDockTopY } from './city-dock';
-import { resolveDisplayMoney } from './city-hud';
+import { resolveBadgeCanLevelUp, resolveConnectionStatus, resolveDisplayMoney } from './city-hud';
+import { createEconomyMiniCard } from './economy-card';
+import { createLevelMiniCard } from './level-card';
+import { createMailScreenContent, type MailScreenHandle, type MailTabId } from './mail-screen';
 import { buildFallbackPopulationSummary, createPopulationMiniCard } from './population-card';
 import type { PopulationViewEntrySource } from './population-view';
 import {
@@ -54,6 +70,22 @@ export interface CityOverlayMeta {
 export interface CityOverlayHostOptions {
   readonly getPopulationSummary?: () => CityPopulationSummary;
   readonly getSatisfactionBreakdown?: () => CitySatisfactionBreakdown;
+  readonly getEconomyViewModel?: () => EconomyViewModel | undefined;
+  readonly getLevelViewModel?: () => LevelViewModel | undefined;
+  readonly getMailViewModel?: () => MailViewModel | undefined;
+  readonly getNowMs?: () => number;
+  readonly onOpenEconomyOverlay?: (category: EconomyOverlayCategory) => void;
+  readonly onSetTaxTier?: (scope: TaxTierScope, tier: PolicyTier) => void;
+  readonly onPressWatchVideoMoney?: () => void;
+  readonly onRequestLevelUp?: () => void;
+  readonly onPressUnlockHelp?: (item: LevelUnlockItem) => void;
+  readonly onPressNewCity?: () => void;
+  readonly onClaimMailReward?: (mailId: string) => void;
+  readonly onPressDoubleMailReward?: (mailId: string) => void;
+  readonly onPressBorderStubMail?: (item: PendingMailViewItem) => void;
+  readonly onRespondFriendRequest?: (item: PendingMailViewItem, accept: boolean) => void;
+  readonly onPressNoticeMail?: (item: NoticeMailViewItem) => void;
+  readonly onRetryMails?: () => void;
   readonly onOpenPopulationView?: (
     source: PopulationViewEntrySource,
     mode?: 'population' | 'unemployed' | 'mall',
@@ -77,6 +109,8 @@ export interface CityOverlayHost {
   readonly primaryLayer: Container;
   readonly fullScreenLayer: Container;
   syncFromStack(state: CityScreenState, clock: GameClockSnapshot, row2BottomY: number): void;
+  refreshActiveMail(vm: MailViewModel, nowMs?: number): void;
+  setActiveMailTab(tab: MailTabId): void;
   updateWorldBubbleAnchor(screenX: number, screenY: number): void;
   step(deltaMs: number): void;
   destroy(): void;
@@ -113,49 +147,103 @@ function createPlaceholderBody(width: number, lines: readonly string[]): Contain
   return content;
 }
 
-function buildTopMiniCardSpec(
-  kind: 'level' | 'money',
-  state: CityScreenState,
-  anchorY: number,
-): MiniCardSpec {
-  const specs: Record<typeof kind, { title: string; lines: readonly string[] }> = {
-    level: {
-      title: `城市等级 · Lv${String(state.city.level)}`,
-      lines: [
-        state.xpForNextLevel > 0
-          ? `经验进度：${String(state.city.xp)} / ${String(state.xpForNextLevel)}`
-          : '当前已达满级',
-        '详细解锁清单与升级预览将在经济与等级面板中接入',
-      ],
+function buildFallbackEconomyViewModel(state: CityScreenState): EconomyViewModel {
+  const money = resolveDisplayMoney(state);
+  const inProt = Boolean(state.inBankruptcyProtection);
+  return {
+    money,
+    displayMoney: money,
+    isNegativeMoney: money < 0,
+    redline: -300_000,
+    inBankruptcyProtection: inProt,
+    bankruptcyMode: inProt ? 'protection_12h' : 'none',
+    bankruptSince: null,
+    bankruptDeadline: null,
+    bankruptOnlineLeftSec: null,
+    bankruptcyRemainingMs: (state.bankruptcyRemainingSec ?? 0) * 1_000,
+    hourlyNetIncome: state.netIncomeNegative ? -10_000 : 0,
+    total24hIncome: 0,
+    total24hExpense: 0,
+    total24hNet: 0,
+    hasChartData: false,
+    hourlyHistory: [],
+    incomeSegments: [],
+    expenseSegments: [],
+    incomeBreakdown: {
+      residentialTax: 0,
+      commercialTax: 0,
+      industrialTax: 0,
+      agriculturalTax: 0,
+      toll: 0,
     },
-    money: {
-      title: '城市资金',
-      lines: [
-        `当前可用：${formatCardMoney(resolveDisplayMoney(state))}`,
-        '收支明细、24 小时曲线与税率调节将在后续工单接入',
-      ],
+    expenseBreakdown: {
+      roads: 0,
+      rail: 0,
+      transit: 0,
+      utilities: 0,
+      publicServices: 0,
+      wasteAndPark: 0,
+      rewardBuildings: 0,
     },
+    hasActiveCityHall: false,
+    taxByClass: {
+      residential: 'normal',
+      commercial: 'normal',
+      industrial: 'normal',
+      agricultural: 'normal',
+    },
+    unifiedTaxTier: 'normal',
+    isLevel1EmptyView: state.city.level === 1,
+    visibleTaxClasses: [],
+    dailyTollCap: 0,
   };
-  return { ...specs[kind], anchorEdge: 'top', anchorY, height: 124 };
 }
 
-function buildMiniCardSpec(
-  kind: Exclude<CityMiniCardKind, 'population' | 'satisfaction' | 'view'>,
-  state: CityScreenState,
-  row2BottomY: number,
-  metrics: UiLayoutMetrics,
-): MiniCardSpec {
-  if (kind === 'build') {
-    const anchorY = computeCityDockTopY(metrics) - space.s;
-    return {
-      title: '建造托盘',
-      anchorEdge: 'bottom',
-      anchorY,
-      height: 128,
-      lines: ['道路、分区与公共设施建造托盘', '具体建造工具将在建造系统工单接入'],
-    };
-  }
-  return buildTopMiniCardSpec(kind, state, row2BottomY + space.s);
+function buildFallbackLevelViewModel(state: CityScreenState): LevelViewModel {
+  const level = state.city.level;
+  const isMaxLevel = level >= 10;
+  const nextThreshold = state.xpForNextLevel;
+  const canLevelUp = resolveBadgeCanLevelUp(state);
+  return {
+    level,
+    xp: state.city.xp,
+    xpTotal: state.city.xp,
+    currentLevelThreshold: 0,
+    nextLevelThreshold: nextThreshold,
+    displayXpCap: nextThreshold,
+    canLevelUp,
+    isMaxLevel,
+    isOnline: resolveConnectionStatus(state) === 'online',
+    isUpgrading: false,
+    nextUnlocks: [],
+    currentLevelUnlocks: [],
+    starCaps: { residential: 1, commercial: 1, industrial: 1, agricultural: 1 },
+  };
+}
+
+function buildFallbackMailViewModel(state: CityScreenState): MailViewModel {
+  return {
+    pendingItems: [],
+    noticeItems: [],
+    pendingCount: state.pendingMailCount,
+    unreadNoticeCount: 0,
+    isLoading: false,
+    claimingMailIds: [],
+    isOffline: resolveConnectionStatus(state) !== 'online',
+    mailVersion: 0,
+    errorMessage: null,
+  };
+}
+
+function buildMiniCardSpec(_kind: 'build', metrics: UiLayoutMetrics): MiniCardSpec {
+  const anchorY = computeCityDockTopY(metrics) - space.s;
+  return {
+    title: '建造托盘',
+    anchorEdge: 'bottom',
+    anchorY,
+    height: 128,
+    lines: ['道路、分区与公共设施建造托盘', '具体建造工具将在建造系统工单接入'],
+  };
 }
 
 function populateNeighborHeader(
@@ -230,87 +318,37 @@ function buildNeighborBubbleContent(
   return { content, height: 106 };
 }
 
-function createMailTabButton(params: {
-  readonly id: 'pending' | 'notice';
-  readonly label: string;
-  readonly width: number;
-  readonly height: number;
-  readonly selected: boolean;
-  readonly onSelect: () => void;
-}): ButtonContainer {
-  const visual = new Container();
-  visual.addChild(
-    new Graphics()
-      .roundRect(0, 0, params.width, params.height, radius.s)
-      .fill(params.selected ? color.tabActive : color.tabInactive)
-      .stroke({ color: params.selected ? color.goldBright : color.navyBorder, width: 1.5 }),
-  );
-  const label = createText(
-    params.label,
+function buildMailFullScreenContent(
+  metrics: UiLayoutMetrics,
+  state: CityScreenState,
+  options?: CityOverlayHostOptions,
+): MailScreenHandle {
+  const vm = options?.getMailViewModel?.() ?? buildFallbackMailViewModel(state);
+  return createMailScreenContent(
+    metrics,
+    vm,
     {
-      fill: params.selected ? color.ink : color.textSecondary,
-      fontSize: fontSize.button,
-      fontWeight: 'bold',
+      onClaimReward: (mailId) => {
+        options?.onClaimMailReward?.(mailId);
+      },
+      onPressDoubleReward: (mailId) => {
+        options?.onPressDoubleMailReward?.(mailId);
+      },
+      onPressBorderStub: (item) => {
+        options?.onPressBorderStubMail?.(item);
+      },
+      onRespondFriendRequest: (item, accept) => {
+        options?.onRespondFriendRequest?.(item, accept);
+      },
+      onPressNotice: (item) => {
+        options?.onPressNoticeMail?.(item);
+      },
+      onRetry: () => {
+        options?.onRetryMails?.();
+      },
     },
-    false,
+    options?.getNowMs?.(),
   );
-  label.anchor.set(0.5, 0.5);
-  label.position.set(params.width / 2, params.height / 2);
-  visual.addChild(label);
-
-  const btn = new ButtonContainer(visual);
-  btn.label = `mail-tab-${params.id}`;
-  btn.hitArea = new Rectangle(0, 0, params.width, size.minTouch);
-  btn.onPress.connect(() => {
-    params.onSelect();
-  });
-  return btn;
-}
-
-function buildMailFullScreenContent(metrics: UiLayoutMetrics): Container {
-  const content = new Container();
-  content.label = 'mail-fullscreen-content';
-  const pad = space.m;
-  const innerW = metrics.width - pad * 2;
-  const tabW = Math.floor((innerW - space.s) / 2);
-  const tabH = 40;
-
-  let activeTab: 'pending' | 'notice' = 'pending';
-  const tabRow = new Container();
-  const bodySlot = new Container();
-  bodySlot.position.set(pad, tabH + space.m);
-  content.addChild(tabRow, bodySlot);
-
-  const render = () => {
-    for (const child of tabRow.removeChildren()) child.destroy({ children: true });
-    for (const child of bodySlot.removeChildren()) child.destroy({ children: true });
-
-    const items: readonly { id: 'pending' | 'notice'; label: string }[] = [
-      { id: 'pending', label: '待处理' },
-      { id: 'notice', label: '通知' },
-    ];
-    items.forEach((tab, idx) => {
-      const btn = createMailTabButton({
-        id: tab.id,
-        label: tab.label,
-        width: tabW,
-        height: tabH,
-        selected: tab.id === activeTab,
-        onSelect: () => {
-          if (activeTab === tab.id) return;
-          activeTab = tab.id;
-          render();
-        },
-      });
-      btn.position.set(pad + idx * (tabW + space.s), 0);
-      tabRow.addChild(btn);
-    });
-
-    bodySlot.addChild(createEmptyStateView({ kind: 'empty_mail', width: innerW, height: 168 }));
-  };
-
-  render();
-  return content;
 }
 
 function buildMyCitiesFullScreenContent(
@@ -506,11 +544,10 @@ function mountViewTrayCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
 }
 
 function mountPlaceholderCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
-  const { entry, metrics, state, row2BottomY, options } = ctx;
-  const kind = entry.id as Exclude<CityMiniCardKind, 'population' | 'satisfaction' | 'view'>;
+  const { entry, metrics, options } = ctx;
   const meta = (entry.meta ?? {}) as CityOverlayMeta;
   const width = Math.min(344, metrics.width - space.l * 2);
-  const spec = buildMiniCardSpec(kind, state, row2BottomY, metrics);
+  const spec = buildMiniCardSpec('build', metrics);
   return createMiniCardOverlay({
     title: spec.title,
     content: createPlaceholderBody(width, spec.lines),
@@ -524,6 +561,55 @@ function mountPlaceholderCard(ctx: MountMiniCardContext): MiniCardOverlayHandle 
   });
 }
 
+function resolveTopCardAnchorY(ctx: MountMiniCardContext): number {
+  const inBankruptcy =
+    ctx.state.inBankruptcyProtection === true ||
+    Boolean(ctx.options?.getEconomyViewModel?.()?.inBankruptcyProtection);
+  return ctx.row2BottomY + space.s + (inBankruptcy ? 16 : 0);
+}
+
+function mountEconomyCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
+  const opts = ctx.options;
+  const vm = opts?.getEconomyViewModel?.() ?? buildFallbackEconomyViewModel(ctx.state);
+  return createEconomyMiniCard({
+    viewModel: vm,
+    cityLevel: ctx.state.city.level,
+    isOnline: resolveConnectionStatus(ctx.state) === 'online',
+    anchorY: resolveTopCardAnchorY(ctx),
+    viewportWidth: ctx.metrics.width,
+    instant: opts?.instant,
+    onOpenOverlay: (category) => {
+      opts?.onOpenEconomyOverlay?.(category);
+    },
+    onSetTaxTier: (scope, tier) => {
+      opts?.onSetTaxTier?.(scope, tier);
+    },
+    onPressWatchVideo: () => {
+      opts?.onPressWatchVideoMoney?.();
+    },
+  });
+}
+
+function mountLevelCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
+  const opts = ctx.options;
+  const vm = opts?.getLevelViewModel?.() ?? buildFallbackLevelViewModel(ctx.state);
+  return createLevelMiniCard({
+    viewModel: vm,
+    anchorY: resolveTopCardAnchorY(ctx),
+    viewportWidth: ctx.metrics.width,
+    instant: opts?.instant,
+    onRequestLevelUp: () => {
+      opts?.onRequestLevelUp?.();
+    },
+    onPressHelp: (item) => {
+      opts?.onPressUnlockHelp?.(item);
+    },
+    onPressNewCity: () => {
+      opts?.onPressNewCity?.();
+    },
+  });
+}
+
 function mountPopulationCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
   const opts = ctx.options;
   const summary =
@@ -531,7 +617,7 @@ function mountPopulationCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
     buildFallbackPopulationSummary(ctx.state.city.level, ctx.state.population);
   return createPopulationMiniCard({
     summary,
-    anchorY: ctx.row2BottomY + space.s,
+    anchorY: resolveTopCardAnchorY(ctx),
     viewportWidth: ctx.metrics.width,
     instant: opts?.instant,
     onViewMap: () => {
@@ -549,7 +635,7 @@ function mountSatisfactionCard(ctx: MountMiniCardContext): MiniCardOverlayHandle
   return createSatisfactionMiniCard({
     breakdown,
     cityLevel: ctx.state.city.level,
-    anchorY: ctx.row2BottomY + space.s,
+    anchorY: resolveTopCardAnchorY(ctx),
     viewportWidth: ctx.metrics.width,
     instant: opts?.instant,
     onSelectFactor: (key, target) => {
@@ -559,44 +645,61 @@ function mountSatisfactionCard(ctx: MountMiniCardContext): MiniCardOverlayHandle
 }
 
 function mountMiniCardForEntry(ctx: MountMiniCardContext): MiniCardOverlayHandle {
+  if (ctx.entry.id === 'money') return mountEconomyCard(ctx);
+  if (ctx.entry.id === 'level') return mountLevelCard(ctx);
   if (ctx.entry.id === 'population') return mountPopulationCard(ctx);
   if (ctx.entry.id === 'satisfaction') return mountSatisfactionCard(ctx);
   if (ctx.entry.id === 'view') return mountViewTrayCard(ctx);
   return mountPlaceholderCard(ctx);
 }
 
+interface MountedFullScreen {
+  readonly overlay: FullScreenOverlayHandle;
+  readonly mailHandle: MailScreenHandle | null;
+}
+
 function buildFullScreenOverlayForEntry(
   metrics: UiLayoutMetrics,
   stack: OverlayStack,
   state: CityScreenState,
-): FullScreenOverlayHandle | null {
+  options?: CityOverlayHostOptions,
+): MountedFullScreen | null {
   const list = stack.getState().fullScreens;
   const top = list[list.length - 1];
   if (!top) return null;
 
-  const content =
-    top.id === 'mail'
-      ? buildMailFullScreenContent(metrics)
-      : top.id === 'my-cities'
-        ? buildMyCitiesFullScreenContent(metrics, state, () => {
-            stack.clearFullScreens();
-          })
-        : buildRegionFullScreenContent(metrics, state);
+  let mailHandle: MailScreenHandle | null = null;
+  let content: Container;
+  if (top.id === 'mail') {
+    mailHandle = buildMailFullScreenContent(metrics, state, options);
+    const initialTab = (top.meta as { readonly tab?: MailTabId } | undefined)?.tab;
+    if (initialTab) mailHandle.setActiveTab(initialTab);
+    content = mailHandle.view;
+  } else if (top.id === 'my-cities') {
+    content = buildMyCitiesFullScreenContent(metrics, state, () => {
+      stack.clearFullScreens();
+    });
+  } else {
+    content = buildRegionFullScreenContent(metrics, state);
+  }
 
-  return createFullScreenOverlay({
+  const overlay = createFullScreenOverlay({
     title: top.title,
     metrics,
     content,
     onBack: () => {
       stack.popFullScreen();
     },
+    instant: options?.instant,
   });
+  return { overlay, mailHandle };
 }
 
 interface OverlayHostState {
   activeBubble: BubbleOverlayHandle | null;
   activeMiniCard: MiniCardOverlayHandle | null;
   activeFullScreen: FullScreenOverlayHandle | null;
+  activeMailHandle: MailScreenHandle | null;
 }
 
 function clearOverlayPrimary(st: OverlayHostState, primaryLayer: Container): void {
@@ -608,9 +711,41 @@ function clearOverlayPrimary(st: OverlayHostState, primaryLayer: Container): voi
 }
 
 function clearOverlayFullScreen(st: OverlayHostState, fullScreenLayer: Container): void {
+  st.activeMailHandle = null;
   st.activeFullScreen?.destroy();
   st.activeFullScreen = null;
   fullScreenLayer.removeChildren();
+}
+
+function syncPrimaryLayer(
+  st: OverlayHostState,
+  primaryLayer: Container,
+  params: {
+    readonly metrics: UiLayoutMetrics;
+    readonly stack: OverlayStack;
+    readonly state: CityScreenState;
+    readonly clock: GameClockSnapshot;
+    readonly row2BottomY: number;
+    readonly options?: CityOverlayHostOptions;
+  },
+): boolean {
+  clearOverlayPrimary(st, primaryLayer);
+  const primary = params.stack.getState().primary;
+  if (primary?.kind === 'bubble') {
+    st.activeBubble = mountBubbleForEntry(
+      primary,
+      params.metrics,
+      params.stack,
+      params.clock,
+      params.row2BottomY,
+    );
+    if (st.activeBubble) primaryLayer.addChild(st.activeBubble.view);
+    else if (!params.stack.hasPrimary()) return false;
+  } else if (primary?.kind === 'mini-card') {
+    st.activeMiniCard = mountMiniCardForEntry({ entry: primary, ...params });
+    primaryLayer.addChild(st.activeMiniCard.view);
+  }
+  return true;
 }
 
 /** 创建主界面浮层宿主：同步渲染 OverlayStack 中的气泡、小卡与多层整屏。 */
@@ -623,32 +758,34 @@ export function createCityOverlayHost(
   primaryLayer.label = 'city-primary-overlay-layer';
   const fullScreenLayer = new Container();
   fullScreenLayer.label = 'city-fullscreen-overlay-layer';
-  const st: OverlayHostState = { activeBubble: null, activeMiniCard: null, activeFullScreen: null };
+  const st: OverlayHostState = {
+    activeBubble: null,
+    activeMiniCard: null,
+    activeFullScreen: null,
+    activeMailHandle: null,
+  };
 
   return {
     primaryLayer,
     fullScreenLayer,
     syncFromStack(state, clock, row2BottomY) {
-      clearOverlayPrimary(st, primaryLayer);
-      const primary = stack.getState().primary;
-      if (primary?.kind === 'bubble') {
-        st.activeBubble = mountBubbleForEntry(primary, metrics, stack, clock, row2BottomY);
-        if (st.activeBubble) primaryLayer.addChild(st.activeBubble.view);
-        else if (!stack.hasPrimary()) return;
-      } else if (primary?.kind === 'mini-card') {
-        st.activeMiniCard = mountMiniCardForEntry({
-          entry: primary,
-          metrics,
-          stack,
-          state,
-          row2BottomY,
-          options,
-        });
-        primaryLayer.addChild(st.activeMiniCard.view);
-      }
+      if (
+        !syncPrimaryLayer(st, primaryLayer, { metrics, stack, state, clock, row2BottomY, options })
+      )
+        return;
       clearOverlayFullScreen(st, fullScreenLayer);
-      st.activeFullScreen = buildFullScreenOverlayForEntry(metrics, stack, state);
-      if (st.activeFullScreen) fullScreenLayer.addChild(st.activeFullScreen.view);
+      const mounted = buildFullScreenOverlayForEntry(metrics, stack, state, options);
+      if (mounted) {
+        st.activeFullScreen = mounted.overlay;
+        st.activeMailHandle = mounted.mailHandle;
+        fullScreenLayer.addChild(mounted.overlay.view);
+      }
+    },
+    refreshActiveMail(vm, nowMs) {
+      st.activeMailHandle?.update(vm, nowMs);
+    },
+    setActiveMailTab(tab) {
+      st.activeMailHandle?.setActiveTab(tab);
     },
     updateWorldBubbleAnchor(screenX, screenY) {
       st.activeBubble?.updateAnchor(screenX, screenY);

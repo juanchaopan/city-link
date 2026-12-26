@@ -1,0 +1,399 @@
+/** 主界面经济/等级/站内信交互协调：串联 C1/C2/C5/B3/B3b/H1/H2、顶栏徽章升级与平滑资金/破产倒计时刷新。 */
+
+import type { PolicyTier } from '@city-link/protocol';
+import type { LevelUnlockItem } from '@city-link/sim';
+import type {
+  EconomyOverlayCategory,
+  EconomyViewModel,
+  TaxTierScope,
+} from '../../game/economy-controller';
+import type { LevelViewModel, RequestLevelUpSuccess } from '../../game/level-controller';
+import type {
+  MailViewModel,
+  NoticeMailViewItem,
+  PendingMailViewItem,
+} from '../../game/mail-controller';
+import type { OverlayStack } from '../overlay';
+import type { EconomyViewController } from './city-data-views';
+import { resolveBadgeCanLevelUp, resolveConnectionStatus } from './city-hud';
+import type { CityOverlayHost, CityOverlayHostOptions } from './city-overlays';
+import type { CityScreenLayers, CityScreenRuntime } from './city-screen-runtime';
+import { createLevelUpRitual, type LevelUpRitualHandle } from './level-up-ritual';
+import type { StartFlowUiActions, UiLayoutMetrics } from './types';
+
+export interface LevelUpRitualOpenParams {
+  readonly level: number;
+  readonly ritualUnlocks: readonly LevelUnlockItem[];
+  readonly rewardGranted: boolean;
+  readonly pendingMailCountBefore?: number;
+  readonly initialProgress?: number;
+  readonly paused?: boolean;
+}
+
+export interface CityFeatureBindings {
+  readonly overlayCallbacks: Partial<CityOverlayHostOptions>;
+  handlePressLevelBadge(anchor: { readonly x: number; readonly y: number }): void;
+  handlePressMail(): void;
+  openLevelUpRitual(params: LevelUpRitualOpenParams): LevelUpRitualHandle;
+  closeLevelUpRitual(): void;
+  stepSecondTick(nowMs: number): void;
+  stepFrame(deltaMs: number): void;
+  dispose(): void;
+}
+
+export interface CityFeatureBindingDeps {
+  readonly metrics: UiLayoutMetrics;
+  readonly rt: CityScreenRuntime;
+  readonly layers: CityScreenLayers;
+  readonly overlayStack: OverlayStack;
+  readonly getOverlayHost: () => CityOverlayHost;
+  readonly economyViewCtrl: EconomyViewController;
+  readonly actions: Pick<
+    StartFlowUiActions,
+    | 'economyController'
+    | 'levelController'
+    | 'mailController'
+    | 'getEconomyController'
+    | 'getLevelController'
+    | 'getMailController'
+    | 'frozenSim'
+    | 'now'
+  >;
+  readonly onRefreshHudFromControllers: () => void;
+}
+
+function resolveNowMs(deps: CityFeatureBindingDeps): number {
+  return (
+    deps.rt.state.clockNowMs ??
+    (deps.actions.now?.() ?? Date.now()) + deps.rt.state.serverTimeOffsetMs
+  );
+}
+
+function showNotice(rt: CityScreenRuntime, message: string): void {
+  rt.buildHost?.showNotice(message);
+}
+
+function pickController<T>(
+  direct: T | undefined,
+  getter: (() => T | undefined) | undefined,
+): T | null {
+  return direct ?? getter?.() ?? null;
+}
+
+/** 将外部注入的经济、等级与站内信控制器挂载到运行时（缺省经济控制器在 buildHost 挂载后回退创建）。 */
+export function attachFeatureControllersToRuntime(deps: CityFeatureBindingDeps): void {
+  const { rt, actions } = deps;
+  rt.levelController = pickController(actions.levelController, actions.getLevelController);
+  rt.mailController = pickController(actions.mailController, actions.getMailController);
+  rt.economyController = pickController(actions.economyController, actions.getEconomyController);
+}
+
+function closeRitualIfOpen(rt: CityScreenRuntime, layers: CityScreenLayers): void {
+  if (!rt.levelUpRitual) return;
+  rt.levelUpRitual.destroy();
+  rt.levelUpRitual = null;
+  layers.ritualLayer.removeChildren();
+}
+
+function openRitualOnLayer(
+  deps: CityFeatureBindingDeps,
+  params: LevelUpRitualOpenParams,
+): LevelUpRitualHandle {
+  const { rt, layers, metrics, overlayStack } = deps;
+  closeRitualIfOpen(rt, layers);
+  overlayStack.dismissPrimaryOverlay();
+  rt.buildHost?.closeTray();
+  const pendingBefore =
+    params.pendingMailCountBefore ??
+    rt.mailController?.getMailViewModel(resolveNowMs(deps)).pendingCount ??
+    rt.state.pendingMailCount;
+
+  const ritual = createLevelUpRitual({
+    metrics,
+    level: params.level,
+    ritualUnlocks: params.ritualUnlocks,
+    rewardGranted: params.rewardGranted,
+    pendingMailCountBefore: pendingBefore,
+    initialProgress: params.initialProgress ?? (deps.actions.frozenSim ? 1 : 0),
+    paused: params.paused ?? Boolean(deps.actions.frozenSim),
+    onClose: () => {
+      closeRitualIfOpen(rt, layers);
+    },
+  });
+  rt.levelUpRitual = ritual;
+  layers.ritualLayer.addChild(ritual.view);
+  return ritual;
+}
+
+interface DisposalGuard {
+  isDisposed(): boolean;
+}
+
+function refreshLevelCardIfOpen(deps: CityFeatureBindingDeps): void {
+  const { rt, overlayStack } = deps;
+  if (overlayStack.getState().primary?.id !== 'level') return;
+  deps.getOverlayHost().syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
+}
+
+function refreshTopMiniCardOnBankruptcyToggle(deps: CityFeatureBindingDeps): void {
+  const { rt, overlayStack } = deps;
+  const primary = overlayStack.getState().primary;
+  if (primary?.kind !== 'mini-card') return;
+  if (
+    primary.id === 'money' ||
+    primary.id === 'level' ||
+    primary.id === 'population' ||
+    primary.id === 'satisfaction'
+  ) {
+    deps.getOverlayHost().syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
+  }
+}
+
+function triggerLevelUpFlow(deps: CityFeatureBindingDeps, guard: DisposalGuard): void {
+  const { rt } = deps;
+  const disconnected = resolveConnectionStatus(rt.state) !== 'online';
+  if (disconnected) {
+    showNotice(rt, '需联网才能升级');
+    return;
+  }
+  const levelCtrl = rt.levelController;
+  if (!levelCtrl) {
+    showNotice(rt, '升级服务未就绪');
+    return;
+  }
+  const pendingBefore =
+    rt.mailController?.getMailViewModel(resolveNowMs(deps)).pendingCount ??
+    rt.state.pendingMailCount;
+
+  const pending = levelCtrl.requestLevelUp();
+  refreshLevelCardIfOpen(deps);
+  void pending
+    .then((outcome) => {
+      if (guard.isDisposed()) return;
+      if (!outcome.ok) {
+        showNotice(rt, outcome.message);
+        refreshLevelCardIfOpen(deps);
+        return;
+      }
+      applyLevelUpOutcomeToUi(deps, outcome, pendingBefore);
+    })
+    .catch(() => {
+      if (guard.isDisposed()) return;
+      showNotice(rt, '升级失败，请稍后重试');
+      refreshLevelCardIfOpen(deps);
+    });
+}
+
+function applyLevelUpOutcomeToUi(
+  deps: CityFeatureBindingDeps,
+  outcome: RequestLevelUpSuccess,
+  pendingBefore: number,
+): void {
+  const { rt } = deps;
+  rt.state = {
+    ...rt.state,
+    city: { ...rt.state.city, level: outcome.level, xp: outcome.xp, xpTotal: outcome.xpTotal },
+    canLevelUp: rt.levelController?.getLevelViewModel().canLevelUp ?? false,
+    hasNewBuildCards: rt.levelController?.hasAnyUnseenNewTag() ?? rt.state.hasNewBuildCards,
+  };
+  deps.onRefreshHudFromControllers();
+  openRitualOnLayer(deps, {
+    level: outcome.level,
+    ritualUnlocks: outcome.ritualUnlocks,
+    rewardGranted: outcome.rewardGranted,
+    pendingMailCountBefore: pendingBefore,
+  });
+}
+
+function handleTaxTierChanged(
+  deps: CityFeatureBindingDeps,
+  scope: TaxTierScope,
+  tier: PolicyTier,
+): void {
+  const { rt, overlayStack } = deps;
+  const ctrl = rt.economyController;
+  if (!ctrl) return;
+  const result = ctrl.setTaxTier(scope, tier);
+  if (result.changed) {
+    rt.mapView?.triggerTaxFeedback(result.affectedClasses, tier);
+  }
+  if (overlayStack.getState().primary?.id === 'money') {
+    deps.getOverlayHost().syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
+  }
+}
+
+function handleNoticeMailPressed(deps: CityFeatureBindingDeps, item: NoticeMailViewItem): void {
+  const { rt, overlayStack } = deps;
+  void rt.mailController?.markNoticeRead(item.id).catch(() => undefined);
+  if (item.kind === 'announcement') return;
+  if (item.targetX !== undefined && item.targetY !== undefined) {
+    overlayStack.clearFullScreens();
+    rt.mapView?.flyToTile(item.targetX, item.targetY);
+  }
+}
+
+function handleBorderStubPressed(deps: CityFeatureBindingDeps, item: PendingMailViewItem): void {
+  const { rt, overlayStack } = deps;
+  const tx = typeof item.payload.targetX === 'number' ? item.payload.targetX : undefined;
+  const ty = typeof item.payload.targetY === 'number' ? item.payload.targetY : undefined;
+  overlayStack.clearFullScreens();
+  if (tx !== undefined && ty !== undefined) {
+    rt.mapView?.flyToTile(tx, ty);
+  } else {
+    rt.mapView?.flyToOverview();
+  }
+}
+
+function handleClaimMailReward(
+  deps: CityFeatureBindingDeps,
+  guard: DisposalGuard,
+  mailId: string,
+): void {
+  const { rt } = deps;
+  const pending = rt.mailController?.claimLevelReward(mailId);
+  if (!pending) return;
+  void pending
+    .then((res) => {
+      if (guard.isDisposed()) return;
+      if (!res.ok) {
+        showNotice(rt, res.message);
+        return;
+      }
+      deps.onRefreshHudFromControllers();
+    })
+    .catch(() => {
+      if (guard.isDisposed()) return;
+      showNotice(rt, '领取奖励失败，请稍后重试');
+    });
+}
+
+function stepEconomySecondTick(
+  deps: CityFeatureBindingDeps,
+  guard: DisposalGuard,
+  nowMs: number,
+): void {
+  const { rt } = deps;
+  if (guard.isDisposed() || !rt.economyController) return;
+  const hud = rt.economyController.getHudSnapshot(nowMs);
+  const prevInProt = Boolean(rt.state.inBankruptcyProtection);
+  const prevSec = rt.state.bankruptcyRemainingSec ?? 0;
+  if (prevInProt !== hud.inBankruptcyProtection || prevSec !== hud.bankruptcyRemainingSec) {
+    rt.state = {
+      ...rt.state,
+      inBankruptcyProtection: hud.inBankruptcyProtection,
+      bankruptcyRemainingSec: hud.bankruptcyRemainingSec,
+    };
+    rt.buildHost?.syncBankruptcyHud(hud.inBankruptcyProtection, hud.bankruptcyRemainingSec);
+  }
+  rt.hud.updateMoney(hud.displayMoney);
+  rt.hud.updateBankruptcy(hud.inBankruptcyProtection, hud.bankruptcyRemainingSec);
+  if (prevInProt !== hud.inBankruptcyProtection) {
+    refreshTopMiniCardOnBankruptcyToggle(deps);
+  }
+}
+
+function buildOverlayCallbacks(
+  deps: CityFeatureBindingDeps,
+  guard: DisposalGuard,
+): Partial<CityOverlayHostOptions> {
+  const { rt, economyViewCtrl } = deps;
+  return {
+    getEconomyViewModel: (): EconomyViewModel | undefined =>
+      rt.economyController?.getEconomyViewModel(resolveNowMs(deps)),
+    getLevelViewModel: (): LevelViewModel | undefined => rt.levelController?.getLevelViewModel(),
+    getMailViewModel: (): MailViewModel | undefined =>
+      rt.mailController?.getMailViewModel(resolveNowMs(deps)),
+    getNowMs: () => resolveNowMs(deps),
+    onOpenEconomyOverlay: (category: EconomyOverlayCategory) => {
+      economyViewCtrl.open(category);
+    },
+    onSetTaxTier: (scope, tier) => {
+      handleTaxTierChanged(deps, scope, tier);
+    },
+    onPressWatchVideoMoney: () => {
+      showNotice(rt, '激励视频将在后续版本开放');
+    },
+    onRequestLevelUp: () => {
+      triggerLevelUpFlow(deps, guard);
+    },
+    onPressUnlockHelp: (item) => {
+      showNotice(rt, `${item.name}（Lv${String(item.unlockLevel)} 解锁）`);
+    },
+    onPressNewCity: () => {
+      showNotice(rt, '结束城市与开新城将在后续版本开放');
+    },
+    onClaimMailReward: (mailId) => {
+      handleClaimMailReward(deps, guard, mailId);
+    },
+    onPressDoubleMailReward: () => {
+      showNotice(rt, '激励视频翻倍将在后续版本开放');
+    },
+    onPressBorderStubMail: (item) => {
+      handleBorderStubPressed(deps, item);
+    },
+    onRespondFriendRequest: (_item, accept) => {
+      showNotice(rt, accept ? '好友功能将在后续版本开放' : '已忽略好友申请');
+    },
+    onPressNoticeMail: (item) => {
+      handleNoticeMailPressed(deps, item);
+    },
+    onRetryMails: () => {
+      void rt.mailController?.refreshMails(resolveNowMs(deps)).catch(() => undefined);
+    },
+  };
+}
+
+/** 构造主界面的经济、等级与站内信协调器。 */
+export function createCityFeatureBindings(deps: CityFeatureBindingDeps): CityFeatureBindings {
+  const { rt, layers, overlayStack } = deps;
+  attachFeatureControllersToRuntime(deps);
+  let disposed = false;
+  const guard: DisposalGuard = { isDisposed: () => disposed };
+
+  const unsubMail = rt.mailController?.store.subscribe((vm) => {
+    if (disposed) return;
+    deps.getOverlayHost().refreshActiveMail(vm, resolveNowMs(deps));
+    if (rt.state.pendingMailCount !== vm.pendingCount) {
+      rt.state = { ...rt.state, pendingMailCount: vm.pendingCount };
+      deps.onRefreshHudFromControllers();
+    }
+  });
+
+  const canBadgeLevelUpNow = (): boolean =>
+    rt.levelController
+      ? rt.levelController.getLevelViewModel().canLevelUp
+      : resolveBadgeCanLevelUp(rt.state);
+
+  return {
+    overlayCallbacks: buildOverlayCallbacks(deps, guard),
+    handlePressLevelBadge(anchor) {
+      if (canBadgeLevelUpNow()) {
+        triggerLevelUpFlow(deps, guard);
+        return;
+      }
+      rt.buildHost?.closeTray();
+      overlayStack.togglePrimary({ kind: 'mini-card', id: 'level', meta: { anchor } });
+    },
+    handlePressMail() {
+      rt.buildHost?.closeTray();
+      overlayStack.pushFullScreen({ id: 'mail', title: '站内信' });
+      void rt.mailController?.openMailbox(resolveNowMs(deps)).catch(() => undefined);
+    },
+    openLevelUpRitual: (params) => openRitualOnLayer(deps, params),
+    closeLevelUpRitual: () => {
+      closeRitualIfOpen(rt, layers);
+    },
+    stepSecondTick: (nowMs) => {
+      stepEconomySecondTick(deps, guard, nowMs);
+    },
+    stepFrame(deltaMs) {
+      rt.hud.step(deltaMs);
+      rt.levelUpRitual?.step(deltaMs);
+    },
+    dispose() {
+      disposed = true;
+      unsubMail?.();
+      closeRitualIfOpen(rt, layers);
+    },
+  };
+}

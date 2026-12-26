@@ -9,6 +9,7 @@ import {
   type CitySyncRequest,
   type CitySyncResult,
   type EndedCitySummary,
+  type LevelUpResult,
   type MaintenanceStatus,
   type NameStatus,
   type SessionResumeResult,
@@ -21,6 +22,12 @@ import { toPendingCredit, type TradeService } from '../../trade';
 import type { NeighborCityInfo, WorldService } from '../../world';
 import type { CityDoc, CityRepository, VerifiedDataStorage } from '../repository/city-repository';
 import { buildActiveCityBootstrap, buildCreateCityTxInput } from './city-bootstrap';
+import {
+  executeBumpPlayerMailVersion,
+  executeGetPlayerMailVersion,
+  executeLevelUp,
+  type LevelUpInput,
+} from './city-level';
 import { executeGetCityNeighbors } from './city-neighbors';
 import { buildInitialCitySnapshot } from './city-snapshot';
 import { executeSyncCity } from './city-sync';
@@ -85,6 +92,9 @@ export interface CityService {
     cityIds: readonly string[],
   ): Promise<ReadonlyMap<string, NeighborCityInfo>>;
   findLatestHistoryCityName(playerId: string): Promise<string | null>;
+  levelUp(input: LevelUpInput): Promise<LevelUpResult>;
+  bumpPlayerMailVersion(cityId: string | null): Promise<number>;
+  getPlayerMailVersion(cityId: string | null): Promise<number>;
 }
 
 function assertPlayerEligible(player: PlayerDoc): void {
@@ -106,17 +116,18 @@ function toEndedCitySummary(city: CityDoc): EndedCitySummary {
 }
 
 async function loadBootstrapForCity(
-  deps: Pick<CityServiceDependencies, 'world' | 'trade'>,
+  deps: Pick<CityServiceDependencies, 'world' | 'trade' | 'repository'>,
   city: CityDoc,
 ): Promise<ActiveCityBootstrap> {
-  const [slotCtx, creditPage] = await Promise.all([
+  const [slotCtx, creditPage, inbox] = await Promise.all([
     deps.world.getSlotContext(city.slot_id),
     deps.trade.listCredits(city.id, city.credits_applied),
+    deps.repository.findCityInbox(city.id),
   ]);
   if (!slotCtx) {
     throw new Error(`城市 ${city.id} 绑定的位置 ${city.slot_id} 不存在`);
   }
-  return buildActiveCityBootstrap(city, slotCtx, creditPage.credits);
+  return buildActiveCityBootstrap(city, slotCtx, creditPage.credits, inbox?.mail_version ?? 0);
 }
 
 type TakeoverCityOutcome =
@@ -141,7 +152,14 @@ async function takeoverAndRecoverActiveCity(
     }
     return { ok: false, endedCity };
   }
-  await recoverPendingPostCommit(deps, activeCity);
+  const hadPending = await recoverPendingPostCommit(deps, activeCity);
+  if (hadPending) {
+    const latestCity = await deps.repository.findCityById(cityId);
+    if (latestCity?.status !== 'active') {
+      return { ok: false, endedCity: latestCity };
+    }
+    return { ok: true, nowMs, sessionId, city: latestCity };
+  }
   return { ok: true, nowMs, sessionId, city: activeCity };
 }
 
@@ -310,9 +328,12 @@ async function executeCreateCity(
     avatarId: player.avatar_id,
     nowMs,
   });
-  const bootstrap = buildActiveCityBootstrap(txInput.city, slotCtx, [
-    toPendingCredit(txInput.openingCredit),
-  ]);
+  const bootstrap = buildActiveCityBootstrap(
+    txInput.city,
+    slotCtx,
+    [toPendingCredit(txInput.openingCredit)],
+    txInput.cityInbox.mail_version,
+  );
   return {
     serverTime: nowMs,
     sessionId,
@@ -359,6 +380,31 @@ async function executeEnterCityBootstrap(
   return { kind: 'none' };
 }
 
+async function resumeExistingSession(
+  deps: CityServiceDependencies,
+  params: {
+    city: CityDoc;
+    sessionId: string | undefined;
+    syncIntervalSec: number;
+    maintenance: MaintenanceStatus;
+  },
+): Promise<SessionResumeResult> {
+  const { city, sessionId, syncIntervalSec, maintenance } = params;
+  if (!sessionId || city.session_id !== sessionId) {
+    throw new AppError('SESSION_EXPIRED', '在另一台设备上打开了');
+  }
+  const hadPending = await recoverPendingPostCommit(deps, city);
+  if (hadPending) {
+    const latest = await deps.repository.findCityById(city.id);
+    if (latest?.status !== 'active') {
+      throw new AppError('CITY_ENDED', '城市已结束');
+    }
+  }
+  const nowMs = deps.now();
+  await deps.repository.updateCitySessionAt(city.id, nowMs);
+  return { serverTime: nowMs, sessionId: city.session_id, syncIntervalSec, maintenance };
+}
+
 async function executeResumeSession(
   deps: CityServiceDependencies,
   { player, cityId, sessionId, forceTakeover }: ResumeSessionInput,
@@ -380,13 +426,7 @@ async function executeResumeSession(
   ]);
 
   if (!forceTakeover) {
-    if (!sessionId || city.session_id !== sessionId) {
-      throw new AppError('SESSION_EXPIRED', '在另一台设备上打开了');
-    }
-    await recoverPendingPostCommit(deps, city);
-    const nowMs = deps.now();
-    await deps.repository.updateCitySessionAt(city.id, nowMs);
-    return { serverTime: nowMs, sessionId: city.session_id, syncIntervalSec, maintenance };
+    return resumeExistingSession(deps, { city, sessionId, syncIntervalSec, maintenance });
   }
 
   // 换设备接管：先原子校验 status='active' 并写入新 session_id（不递增 sync_seq），再补做与构造引导。
@@ -529,5 +569,8 @@ export function createCityService(deps: CityServiceDependencies): CityService {
     getNeighborCitySummaries: (cityIds) => loadNeighborCitySummaries(deps, cityIds),
     findLatestHistoryCityName: (playerId) =>
       resolveLatestHistoryCityName(deps.repository, playerId),
+    levelUp: (input) => executeLevelUp(deps, input),
+    bumpPlayerMailVersion: (cityId) => executeBumpPlayerMailVersion(deps, cityId),
+    getPlayerMailVersion: (cityId) => executeGetPlayerMailVersion(deps, cityId),
   };
 }

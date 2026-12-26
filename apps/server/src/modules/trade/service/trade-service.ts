@@ -3,10 +3,12 @@ import {
   type AdGrantPurpose,
   type CreditListResult,
   type ExecutedAdResult,
+  type MailClaimRewardResult,
   type PendingCredit,
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1 } from '@city-link/sim';
-import { BEIJING_OFFSET_MS } from '../../shared';
+import type { PlayerDoc } from '../../identity';
+import { AppError, BEIJING_OFFSET_MS, MAIL_RETENTION_MS, toMailItem } from '../../shared';
 import type {
   AdGrantDoc,
   CitySyncGuard,
@@ -41,6 +43,13 @@ export interface ExecuteConfirmedAdGrantsResult {
   aborted: boolean;
 }
 
+export interface ClaimLevelRewardInput {
+  player: PlayerDoc;
+  mailId: string;
+  gameDate?: number;
+  nowMs?: number;
+}
+
 export interface TradeService {
   grantCredit(
     input: Omit<GrantCreditTxInput, 'nowMs'> & { nowMs?: number },
@@ -61,6 +70,7 @@ export interface TradeService {
   getConstructionAdSpeedups(cityId: string): Promise<Record<number, number>>;
   getFreeGrantRemaining(playerId: string, nowMs?: number): Promise<Record<string, number>>;
   findLatestRegionResult(regionId: string, gameDate?: number): Promise<RegionResultDoc | null>;
+  claimLevelReward(input: ClaimLevelRewardInput): Promise<MailClaimRewardResult>;
 }
 
 const FREE_GRANT_LIMITS_BY_PURPOSE: Readonly<Record<Exclude<AdGrantPurpose, 'end_city'>, number>> =
@@ -77,6 +87,7 @@ const FREE_GRANT_LIMITS_BY_PURPOSE: Readonly<Record<Exclude<AdGrantPurpose, 'end
 export function toPendingCredit(doc: CreditDoc): PendingCredit {
   return {
     id: doc.id,
+    cityId: doc.city_id,
     seq: doc.seq,
     source: doc.source,
     sourceId: doc.source_id,
@@ -200,15 +211,35 @@ async function computeFreeGrantRemaining(
   return remaining;
 }
 
-/** 贸易与入账模块服务：原子防重入账、分页拉取、离线收益入账、过路费转入账与广告/直接领取钩子。 */
+async function executeClaimLevelReward(
+  repository: TradeRepository,
+  input: ClaimLevelRewardInput,
+  nowMs: number,
+): Promise<MailClaimRewardResult> {
+  if (input.player.status !== 'active') {
+    throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
+  }
+  const outcome = await repository.claimLevelRewardTransaction({
+    mailId: input.mailId,
+    playerId: input.player.id,
+    nowMs,
+    gameDate: input.gameDate ?? 0,
+    mailExpiresAt: nowMs + MAIL_RETENTION_MS,
+  });
+  return {
+    serverTime: nowMs,
+    alreadyClaimed: outcome.alreadyClaimed,
+    credit: toPendingCredit(outcome.credit),
+    mail: toMailItem(outcome.mail),
+    mailVersion: outcome.mailVersion,
+  };
+}
+
+/** 贸易与入账模块服务：原子防重入账、分页拉取、离线收益入账、过路费转入账、升级奖励与广告/直接领取钩子。 */
 export function createTradeService({ repository, now }: TradeServiceDependencies): TradeService {
   return {
-    grantCredit(input) {
-      return repository.grantCreditIdempotent({
-        ...input,
-        nowMs: input.nowMs ?? now(),
-      });
-    },
+    grantCredit: (input) =>
+      repository.grantCreditIdempotent({ ...input, nowMs: input.nowMs ?? now() }),
 
     async listCredits(cityId, afterSeq, limit = MAX_CREDIT_LIST_LIMIT) {
       const clampedLimit = Math.max(1, Math.min(MAX_CREDIT_LIST_LIMIT, Math.trunc(limit)));
@@ -220,35 +251,26 @@ export function createTradeService({ repository, now }: TradeServiceDependencies
       };
     },
 
-    createOfflineClaimWithCredit(draft, nowMs, cityGuard) {
-      return repository.createOfflineClaimWithCredit({
+    createOfflineClaimWithCredit: (draft, nowMs, cityGuard) =>
+      repository.createOfflineClaimWithCredit({
         claim: buildOfflineClaimDoc(draft),
         totalTax: draft.total_tax,
         gameDate: draft.game_date,
         nowMs: nowMs ?? now(),
         cityGuard,
-      });
-    },
+      }),
 
-    transferTollToCredit(input) {
-      return repository.transferTollToCredit({
-        ...input,
-        nowMs: input.nowMs ?? now(),
-      });
-    },
+    transferTollToCredit: (input) =>
+      repository.transferTollToCredit({ ...input, nowMs: input.nowMs ?? now() }),
 
     listVerifiedAdGrants: (playerId, cityId) => repository.listVerifiedAdGrants(playerId, cityId),
-
-    executeConfirmedAdGrants(input) {
-      return runConfirmedAdGrants(repository, input, input.nowMs ?? now());
-    },
-
+    executeConfirmedAdGrants: (input) =>
+      runConfirmedAdGrants(repository, input, input.nowMs ?? now()),
     getConstructionAdSpeedups: (cityId) => collectConstructionAdSpeedups(repository, cityId),
-
     getFreeGrantRemaining: (playerId, nowMs) =>
       computeFreeGrantRemaining(repository, playerId, nowMs ?? now()),
-
     findLatestRegionResult: (regionId, gameDate) =>
       repository.findLatestRegionResult(regionId, gameDate),
+    claimLevelReward: (input) => executeClaimLevelReward(repository, input, input.nowMs ?? now()),
   };
 }

@@ -1,5 +1,6 @@
 import type { AdGrantPurpose, CreditSource, TaxByClass } from '@city-link/protocol';
 import type { TaxRateByClass } from '@city-link/sim';
+import type { ServerMailDoc } from '../../shared';
 
 /** credit_counter 集合文档（_id 为 `city_id`）。 */
 export interface CreditCounterDoc {
@@ -86,6 +87,38 @@ export interface FreeGrantDoc {
   target_id: string;
   date: string;
   seq: number;
+}
+
+/** reward 集合文档（_id 为 `mail_id` = `level_reward_${player_id}_${level}`）。 */
+export interface RewardDoc {
+  id: string;
+  mail_id: string;
+  player_id: string;
+  city_id: string;
+  credited_city_id?: string | null;
+  level: number;
+  money: number;
+  claimed_at: number | null;
+  doubled: boolean;
+  created_at: number;
+}
+
+/** 单事务领取升级奖励、入账当前活跃城并更新站内信与 mail_version 的输入。 */
+export interface ClaimLevelRewardTxInput {
+  mailId: string;
+  playerId: string;
+  nowMs: number;
+  gameDate: number;
+  mailExpiresAt: number;
+}
+
+/** 单事务领取升级奖励的结果。 */
+export interface ClaimLevelRewardTxResult {
+  alreadyClaimed: boolean;
+  reward: RewardDoc;
+  credit: CreditDoc;
+  mail: ServerMailDoc;
+  mailVersion: number;
 }
 
 /** 盖章后第 13 步事务的城市同步序号守卫：事务开头校验 city 仍在用且 sync_seq 未被推进。 */
@@ -192,4 +225,5 @@ export interface TradeRepository {
   executeAdGrantTransaction(input: ExecuteAdGrantTxInput): Promise<ExecuteAdGrantTxResult>;
   countFreeGrantsByDate(playerId: string, date: string): Promise<Record<string, number>>;
   findLatestRegionResult(regionId: string, gameDate?: number): Promise<RegionResultDoc | null>;
+  claimLevelRewardTransaction(input: ClaimLevelRewardTxInput): Promise<ClaimLevelRewardTxResult>;
 }

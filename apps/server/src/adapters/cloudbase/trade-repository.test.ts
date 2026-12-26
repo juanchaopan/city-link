@@ -95,6 +95,14 @@ vi.mock('wx-server-sdk', () => ({
             return Promise.resolve({ data: { ...doc } });
           },
         }),
+        add: ({ data }: { data: Record<string, unknown> }) => {
+          const id = String(data._id);
+          if (getTable(name).has(id)) {
+            return Promise.reject(new Error('DOCUMENT_ID_EXIST'));
+          }
+          getTable(name).set(id, { ...data });
+          return Promise.resolve({ _id: id });
+        },
       }),
       runTransaction: async <T>(run: (tx: unknown) => Promise<T>): Promise<T> =>
         run({
@@ -281,5 +289,189 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
     // 删除后读取必须抛 AppError('INTERNAL')，严禁静默吞为 null
     await reader.remove(fileId);
     await expect(reader.read(fileId)).rejects.toMatchObject({ code: 'INTERNAL' });
+  });
+
+  it('claimLevelRewardTransaction 单事务入账当前活跃城（含跨城领取）、无活跃城拒 CITY_ENDED、拒绝越权并幂等补全站内信', async () => {
+    const repo = createCloudbaseTradeRepository();
+    getTable('player').set('p1', { _id: 'p1', city_id: null });
+    getTable('city').set('p1_1', { _id: 'p1_1', status: 'history' });
+    getTable('city').set('p1_2', { _id: 'p1_2', status: 'active' });
+    getTable('credit_counter').set('p1_2', { _id: 'p1_2', city_id: 'p1_2', next_seq: 2 });
+    getTable('city_inbox').set('p1_2', {
+      _id: 'p1_2',
+      city_id: 'p1_2',
+      credit_seq: 1,
+      mail_version: 3,
+    });
+    getTable('reward').set('level_reward_p1_2', {
+      _id: 'level_reward_p1_2',
+      mail_id: 'level_reward_p1_2',
+      player_id: 'p1',
+      city_id: 'p1_1',
+      level: 2,
+      money: 1_500_000,
+      claimed_at: null,
+      doubled: false,
+      created_at: 1_000,
+    });
+    getTable('mail').set('level_reward_p1_2', {
+      _id: 'level_reward_p1_2',
+      player_id: 'p1',
+      city_id: 'p1_1',
+      category: 'pending',
+      kind: 'level_reward',
+      payload: { level: 2, money: 1_500_000 },
+      created_at: 1_000,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    });
+
+    // 1. 越权领取 -> NOT_FOUND
+    await expect(
+      repo.claimLevelRewardTransaction({
+        mailId: 'level_reward_p1_2',
+        playerId: 'p2',
+        nowMs: 2_000,
+        gameDate: 1,
+        mailExpiresAt: 32_000,
+      }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+
+    // 2. 无在用城市（player.city_id=null）-> CITY_ENDED 且零副作用
+    await expect(
+      repo.claimLevelRewardTransaction({
+        mailId: 'level_reward_p1_2',
+        playerId: 'p1',
+        nowMs: 2_000,
+        gameDate: 1,
+        mailExpiresAt: 32_000,
+      }),
+    ).rejects.toMatchObject({ code: 'CITY_ENDED' });
+    expect(getTable('reward').get('level_reward_p1_2')?.claimed_at).toBeNull();
+    expect(getTable('mail').get('level_reward_p1_2')?.resolved_at).toBeNull();
+
+    // 3. 玩家新开活跃二城 p1_2 后领取旧城 p1_1 的未领奖励 -> 单事务入账 p1_2、推进 credit_seq 与 mail_version、解决站内信
+    getTable('player').set('p1', { _id: 'p1', city_id: 'p1_2' });
+    mockCloud.inboxUpdateCount = 0;
+    const first = await repo.claimLevelRewardTransaction({
+      mailId: 'level_reward_p1_2',
+      playerId: 'p1',
+      nowMs: 2_000,
+      gameDate: 1,
+      mailExpiresAt: 32_000,
+    });
+    expect(first.alreadyClaimed).toBe(false);
+    expect(first.credit).toMatchObject({
+      id: 'level_reward:level_reward_p1_2',
+      city_id: 'p1_2',
+      seq: 2,
+      amount: 1_500_000,
+    });
+    expect(first.reward.credited_city_id).toBe('p1_2');
+    expect(first.mail).toMatchObject({
+      resolved_at: 2_000,
+      read_at: 2_000,
+      expires_at: 32_000,
+    });
+    expect(first.mailVersion).toBe(4);
+    expect(mockCloud.inboxUpdateCount).toBe(1);
+    expect(getTable('city_inbox').get('p1_2')).toMatchObject({ credit_seq: 2, mail_version: 4 });
+
+    // 4. 重复领取幂等返回，不重复推进 credit_seq/mail_version
+    const second = await repo.claimLevelRewardTransaction({
+      mailId: 'level_reward_p1_2',
+      playerId: 'p1',
+      nowMs: 3_000,
+      gameDate: 2,
+      mailExpiresAt: 33_000,
+    });
+    expect(second.alreadyClaimed).toBe(true);
+    expect(second.credit).toEqual(first.credit);
+    expect(second.mailVersion).toBe(4);
+    expect(getTable('credit_counter').get('p1_2')?.next_seq).toBe(3);
+
+    // 5. 跨城重复领旧城已存在 credit（模拟 reward.claimed_at 未落盘）时，credited_city_id 回填旧城 credit.city_id
+    getTable('city').set('p1_3', { _id: 'p1_3', status: 'active' });
+    getTable('city_inbox').set('p1_3', {
+      _id: 'p1_3',
+      city_id: 'p1_3',
+      credit_seq: 1,
+      mail_version: 0,
+    });
+    getTable('player').set('p1', { _id: 'p1', city_id: 'p1_3' });
+    getTable('reward').set('level_reward_p1_2', {
+      _id: 'level_reward_p1_2',
+      mail_id: 'level_reward_p1_2',
+      player_id: 'p1',
+      city_id: 'p1_1',
+      credited_city_id: null,
+      level: 2,
+      money: 1_500_000,
+      claimed_at: null,
+      doubled: false,
+      created_at: 1_000,
+    });
+    const crossCityReplay = await repo.claimLevelRewardTransaction({
+      mailId: 'level_reward_p1_2',
+      playerId: 'p1',
+      nowMs: 4_000,
+      gameDate: 2,
+      mailExpiresAt: 34_000,
+    });
+    expect(crossCityReplay.alreadyClaimed).toBe(true);
+    expect(crossCityReplay.credit.city_id).toBe('p1_2');
+    expect(crossCityReplay.reward.credited_city_id).toBe('p1_2');
+    expect(getTable('reward').get('level_reward_p1_2')?.credited_city_id).toBe('p1_2');
+
+    // 6. 盖章破产 postCommitDone=false 窗口（status='active' 且 cityEndReason='bankrupt'）拦截未领奖励返回 CITY_ENDED
+    getTable('city').set('p1_3', {
+      _id: 'p1_3',
+      status: 'active',
+      last_batch_result: {
+        syncSeq: 1,
+        adjustDelta: 0,
+        gameDate: 2,
+        offlineClaimDraft: null,
+        cityEndReason: 'bankrupt',
+        immediateOps: [],
+        postCommitDone: false,
+      },
+    });
+    getTable('reward').set('level_reward_p1_3', {
+      _id: 'level_reward_p1_3',
+      mail_id: 'level_reward_p1_3',
+      player_id: 'p1',
+      city_id: 'p1_3',
+      credited_city_id: null,
+      level: 3,
+      money: 2_500_000,
+      claimed_at: null,
+      doubled: false,
+      created_at: 4_000,
+    });
+    getTable('mail').set('level_reward_p1_3', {
+      _id: 'level_reward_p1_3',
+      player_id: 'p1',
+      city_id: 'p1_3',
+      category: 'pending',
+      kind: 'level_reward',
+      payload: { level: 3, money: 2_500_000 },
+      created_at: 4_000,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    });
+    await expect(
+      repo.claimLevelRewardTransaction({
+        mailId: 'level_reward_p1_3',
+        playerId: 'p1',
+        nowMs: 5_000,
+        gameDate: 2,
+        mailExpiresAt: 35_000,
+      }),
+    ).rejects.toMatchObject({ code: 'CITY_ENDED' });
+    expect(getTable('reward').get('level_reward_p1_3')?.claimed_at).toBeNull();
+    expect(getTable('credit').has('level_reward:level_reward_p1_3')).toBe(false);
   });
 });

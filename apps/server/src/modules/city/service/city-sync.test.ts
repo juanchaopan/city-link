@@ -566,7 +566,7 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
         total_tax: 2_000,
         game_date: 2,
       },
-      cityEndReason: 'bankrupt',
+      cityEndReason: 'border_timeout',
       immediateOps: [
         {
           opId: 'op-rec-1',

@@ -15,8 +15,14 @@ import {
   type MaintenanceStatus,
   type PendingCredit,
 } from './base';
+import {
+  levelUpRequestSchema,
+  mailClaimRewardRequestSchema,
+  mailListRequestSchema,
+  mailMarkReadRequestSchema,
+} from './level-mail';
 import { cityNeighborsRequestSchema } from './neighbors';
-import { citySyncRequestSchema, creditListRequestSchema } from './sync';
+import { citySyncRequestSchema, creditListRequestSchema, taxRateByClassSchema } from './sync';
 
 export {
   creditSourceSchema,
@@ -32,6 +38,40 @@ export {
   type MaintenanceStatus,
   type PendingCredit,
 };
+
+export {
+  levelUpRequestSchema,
+  levelUpResultSchema,
+  mailCategorySchema,
+  mailClaimRewardRequestSchema,
+  mailClaimRewardResultSchema,
+  mailItemSchema,
+  mailKindSchema,
+  mailListRequestSchema,
+  mailListResultSchema,
+  mailMarkReadRequestSchema,
+  mailMarkReadResultSchema,
+  mailPayloadSchema,
+  mailPayloadValueSchema,
+  MAX_MAIL_LIST_LIMIT,
+  MAX_MAIL_MARK_READ_IDS,
+  MAX_MAIL_PAYLOAD_KEY_LENGTH,
+  MAX_MAIL_PAYLOAD_KEYS,
+  MAX_MAIL_PAYLOAD_STRING_LENGTH,
+  type LevelUpRequest,
+  type LevelUpResult,
+  type MailCategory,
+  type MailClaimRewardRequest,
+  type MailClaimRewardResult,
+  type MailItem,
+  type MailKind,
+  type MailListRequest,
+  type MailListResult,
+  type MailMarkReadRequest,
+  type MailMarkReadResult,
+  type MailPayload,
+  type MailPayloadValue,
+} from './level-mail';
 
 export {
   cityNeighborsRequestSchema,
@@ -114,6 +154,7 @@ export {
   syncSummaryReportSchema,
   syncTransitLineSchema,
   taxByClassSchema,
+  taxRateByClassSchema,
   throughRouteCongestionItemSchema,
   transitModeSchema,
   zonePatchSchema,
@@ -153,6 +194,7 @@ export {
   type SyncSummaryReport,
   type SyncTransitLine,
   type TaxByClass,
+  type TaxRateByClass,
   type ThroughRouteCongestionItem,
   type TransitMode,
   type ZonePatch,
@@ -160,8 +202,8 @@ export {
 } from './sync';
 
 /** 当前协议版本。服务端兼容当前和上一版，更旧的客户端要提示更新。 */
-export const PROTOCOL_VERSION = 8;
-export const MIN_PROTOCOL_VERSION = 7;
+export const PROTOCOL_VERSION = 9;
+export const MIN_PROTOCOL_VERSION = 8;
 
 /** 当前生效的隐私保护指引版本，条款更新时递增。 */
 export const REQUIRED_PRIVACY_VERSION = 1;
@@ -232,6 +274,12 @@ export const activeCityBootstrapSchema = z.object({
   saveMoney: z.number().int().optional(),
   adjustPending: z.number().int().optional(),
   needsBaselineRebuild: z.boolean().optional(),
+  xpTotal: z.number().int().nonnegative().optional(),
+  taxByClass: taxRateByClassSchema.optional(),
+  bankruptSince: z.number().int().nonnegative().nullable().optional(),
+  bankruptDeadline: z.number().int().nonnegative().nullable().optional(),
+  bankruptOnlineLeftSec: z.number().int().nonnegative().nullable().optional(),
+  mailVersion: z.number().int().nonnegative().optional(),
 });
 export type ActiveCityBootstrap = z.infer<typeof activeCityBootstrapSchema>;
 
@@ -438,6 +486,10 @@ export const gameRequestSchema = z.discriminatedUnion('action', [
   citySyncRequestSchema,
   creditListRequestSchema,
   cityNeighborsRequestSchema,
+  levelUpRequestSchema,
+  mailListRequestSchema,
+  mailMarkReadRequestSchema,
+  mailClaimRewardRequestSchema,
 ]);
 export type GameRequest = z.infer<typeof gameRequestSchema>;
 

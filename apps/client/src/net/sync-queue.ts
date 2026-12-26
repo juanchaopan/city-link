@@ -1,7 +1,19 @@
-import type { BudgetByService, CitySyncResult, SyncChanges, TaxByClass } from '@city-link/protocol';
+import type {
+  BudgetByService,
+  CitySyncResult,
+  SyncChanges,
+  TaxByClass,
+  TaxRateByClass,
+} from '@city-link/protocol';
 import type { KeyValueStorage } from '../platform/types';
-import { type GameClient, GameClientError, type SyncCityInput } from './game-client';
+import {
+  type GameClient,
+  type GameClientError,
+  type SyncCityInput,
+  toGameClientError,
+} from './game-client';
 import { type QueuedSyncBatch, splitSyncBatch, type SyncBatchDraft } from './sync-batch-split';
+import { applyPoliciesToSafeTail } from './sync-coalesce-finalize';
 import { coalesceCancelDraftWithQueue } from './sync-queue-coalesce';
 
 export {
@@ -56,7 +68,9 @@ export interface SyncQueue {
     readonly moneyDelta: number;
     readonly taxReportedByClass: TaxByClass;
     readonly expenseReported?: number;
+    readonly xpDelta?: number;
     readonly budgetByService?: BudgetByService;
+    readonly taxByClass?: TaxRateByClass;
   }): boolean;
   flush(): Promise<void>;
   resetBackoffAndFlush(): Promise<void>;
@@ -122,12 +136,6 @@ function persistQueue(
   storage.set(storageKey, JSON.stringify(queue));
 }
 
-function toClientError(error: unknown): GameClientError {
-  if (error instanceof GameClientError) return error;
-  const message = error instanceof Error ? error.message : '网络请求失败';
-  return new GameClientError({ kind: 'network', message, cause: error });
-}
-
 function buildSyncInput(
   cityId: string,
   batch: QueuedSyncBatch,
@@ -152,6 +160,7 @@ function buildSyncInput(
     changes: batch.changes,
     summaryReport: batch.summaryReport,
     ...(batch.budgetByService ? { budgetByService: batch.budgetByService } : {}),
+    ...(batch.taxByClass ? { taxByClass: batch.taxByClass } : {}),
     ...(batch.saveHeader ? { saveHeader: batch.saveHeader } : {}),
     ...(batch.baselineRebuild ? { baselineRebuild: batch.baselineRebuild } : {}),
     ...(batch.immediateOps ? { immediateOps: batch.immediateOps } : {}),
@@ -259,37 +268,27 @@ function isBatchSafeForTaxAttach(rt: SyncQueueRuntime, batch: QueuedSyncBatch): 
   );
 }
 
-function findLastSafeTaxBatchIndex(rt: SyncQueueRuntime): number {
-  for (let i = rt.queue.length - 1; i >= 0; i -= 1) {
-    const batch = rt.queue[i];
-    if (batch && isBatchSafeForTaxAttach(rt, batch)) return i;
-  }
-  return -1;
-}
-
-function hasTrailingBudgetAfter(queue: readonly QueuedSyncBatch[], tailIdx: number): boolean {
-  for (let j = tailIdx + 1; j < queue.length; j += 1) {
-    if (queue[j]?.budgetByService) return true;
-  }
-  return false;
-}
-
-function applyBudgetToQueueTail(
-  rt: SyncQueueRuntime,
-  nextQueue: QueuedSyncBatch[],
-  tailIdx: number,
-  budget: BudgetByService,
-): void {
-  for (let i = 0; i < tailIdx; i += 1) {
-    const b = nextQueue[i];
-    if (b?.budgetByService && isBatchSafeForTaxAttach(rt, b)) {
-      nextQueue[i] = { ...b, budgetByService: { ...budget } };
-    }
-  }
-  const tail = nextQueue[tailIdx];
-  if (tail) {
-    nextQueue[tailIdx] = { ...tail, budgetByService: { ...budget } };
-  }
+function mergeTaxIntoBatch(
+  target: QueuedSyncBatch,
+  tax: {
+    readonly moneyDelta: number;
+    readonly taxReportedByClass: TaxByClass;
+    readonly expenseReported?: number;
+    readonly xpDelta?: number;
+  },
+): QueuedSyncBatch {
+  return {
+    ...target,
+    moneyDelta: target.moneyDelta + tax.moneyDelta,
+    expenseReported: target.expenseReported + (tax.expenseReported ?? 0),
+    xpDelta: target.xpDelta + (tax.xpDelta ?? 0),
+    taxReportedByClass: {
+      residential: target.taxReportedByClass.residential + tax.taxReportedByClass.residential,
+      commercial: target.taxReportedByClass.commercial + tax.taxReportedByClass.commercial,
+      industrial: target.taxReportedByClass.industrial + tax.taxReportedByClass.industrial,
+      agricultural: target.taxReportedByClass.agricultural + tax.taxReportedByClass.agricultural,
+    },
+  };
 }
 
 function attachTaxToHeadBatchInRuntime(
@@ -298,34 +297,26 @@ function attachTaxToHeadBatchInRuntime(
     readonly moneyDelta: number;
     readonly taxReportedByClass: TaxByClass;
     readonly expenseReported?: number;
+    readonly xpDelta?: number;
     readonly budgetByService?: BudgetByService;
+    readonly taxByClass?: TaxRateByClass;
   },
 ): boolean {
   if (rt.disposed || rt.queue.length === 0) return false;
-  const headIdx = rt.queue.findIndex((batch) => isBatchSafeForTaxAttach(rt, batch));
-  const tailIdx = findLastSafeTaxBatchIndex(rt);
-  if (headIdx < 0 || tailIdx < 0) return false;
-  if (tax.budgetByService && hasTrailingBudgetAfter(rt.queue, tailIdx)) return false;
-
-  const headTarget = rt.queue[headIdx];
+  const isSafe = (batch: QueuedSyncBatch): boolean => isBatchSafeForTaxAttach(rt, batch);
+  const headIdx = rt.queue.findIndex(isSafe);
+  const headTarget = headIdx >= 0 ? rt.queue[headIdx] : undefined;
   if (!headTarget) return false;
+
   const nextQueue = rt.queue.slice();
-  nextQueue[headIdx] = {
-    ...headTarget,
-    moneyDelta: headTarget.moneyDelta + tax.moneyDelta,
-    expenseReported: headTarget.expenseReported + (tax.expenseReported ?? 0),
-    taxReportedByClass: {
-      residential: headTarget.taxReportedByClass.residential + tax.taxReportedByClass.residential,
-      commercial: headTarget.taxReportedByClass.commercial + tax.taxReportedByClass.commercial,
-      industrial: headTarget.taxReportedByClass.industrial + tax.taxReportedByClass.industrial,
-      agricultural:
-        headTarget.taxReportedByClass.agricultural + tax.taxReportedByClass.agricultural,
-    },
-  };
-  if (tax.budgetByService) {
-    applyBudgetToQueueTail(rt, nextQueue, tailIdx, tax.budgetByService);
+  nextQueue[headIdx] = mergeTaxIntoBatch(headTarget, tax);
+  if (tax.budgetByService || tax.taxByClass) {
+    const applied = applyPoliciesToSafeTail(nextQueue, tax, isSafe);
+    if (!applied.attached) return false;
+    rt.queue = applied.queue;
+  } else {
+    rt.queue = nextQueue;
   }
-  rt.queue = nextQueue;
   persistQueue(rt.options.storage, rt.storageKey, rt.queue);
   return true;
 }
@@ -349,7 +340,7 @@ async function drainSyncQueue(rt: SyncQueueRuntime, onTriggerFlush: () => void):
       rt.inFlightBatchId = null;
       if (isQueueDisposed(rt)) return;
       if (rt.generation !== batchGeneration) continue;
-      handleQueueDispatchError(rt, toClientError(rawError), head, onTriggerFlush);
+      handleQueueDispatchError(rt, toGameClientError(rawError), head, onTriggerFlush);
       return;
     }
   }

@@ -53,6 +53,8 @@ export interface LastBatchResult {
   cityEndReason: string | null;
   immediateOps: LastBatchImmediateOpRecord[];
   postCommitDone: boolean;
+  /** 中间分批（`partIndex < partCount`）盖章时间戳，末批显式写 `null`，供破产状态机推进时钟而不提前改写 `last_sync_at`。 */
+  intermediateStampedAt?: number | null;
 }
 
 /** city 集合文档（_id 为 `${player_id}_${seq}`）。 */
@@ -93,6 +95,7 @@ export interface CityDoc {
   level: number;
   xp: number;
   xp_total: number;
+  xp_level_at?: number[];
   money: number;
   credits_applied: number;
   adjust_pending: number;
@@ -101,6 +104,7 @@ export interface CityDoc {
   running_port: RunningPortRef | null;
   bankrupt_since: number | null;
   bankrupt_deadline: number | null;
+  bankrupt_online_left?: number | null;
 }
 
 /** city_summary 集合文档（_id 为 `city_id`）。 */
@@ -264,11 +268,16 @@ export interface StampCitySyncInput {
     money: number;
     xp: number;
     xp_total: number;
+    xp_level_at?: number[];
     credits_applied: number;
     adjust_pending: number;
+    tax_by_class?: TaxRateByClass;
     budget_by_service?: BudgetByService;
     verified_tax_by_class: TaxByClass;
     verified_hours_milli: number;
+    bankrupt_since?: number | null;
+    bankrupt_deadline?: number | null;
+    bankrupt_online_left?: number | null;
     save_file?: string;
     save_seq?: number;
     saved_at?: number;
@@ -320,6 +329,36 @@ export interface CancelBorderConstructionTxInput {
 export type CancelBorderConstructionTxResult =
   { status: 'committed' } | { status: 'version_conflict' } | { status: 'stale' };
 
+/** 单事务升级城市等级并按需发奖发信的输入。 */
+export interface UpgradeCityLevelTxInput {
+  cityId: string;
+  playerId: string;
+  expectedLevel: number;
+  expectedSessionId: string;
+  rewardMoney: number;
+  rewardMailId: string;
+  nowMs: number;
+}
+
+/** 单事务升级城市等级结果。 */
+export type UpgradeCityLevelTxResult =
+  | {
+      status: 'upgraded';
+      level: number;
+      syncSeq: number;
+      xp: number;
+      xpTotal: number;
+      rewardGranted: boolean;
+      rewardMoney: number;
+      rewardMailId: string | null;
+      mailVersion: number;
+    }
+  | { status: 'not_found' }
+  | { status: 'city_ended' }
+  | { status: 'session_expired' }
+  | { status: 'level_conflict' }
+  | { status: 'not_eligible' };
+
 /** 每日同步审计累计增量。 */
 export interface SyncAuditDelta {
   cityId: string;
@@ -369,4 +408,6 @@ export interface CityRepository {
   ): Promise<'written' | 'skipped' | 'stale'>;
   recordSyncAudit(delta: SyncAuditDelta): Promise<void>;
   beginCityEndTransaction(cityId: string, reason: string, nowMs: number): Promise<boolean>;
+  upgradeCityLevelTransaction(input: UpgradeCityLevelTxInput): Promise<UpgradeCityLevelTxResult>;
+  incrementCityMailVersion(cityId: string): Promise<number>;
 }

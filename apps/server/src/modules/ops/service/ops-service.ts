@@ -1,12 +1,27 @@
-import type { MaintenanceStatus, PingResult } from '@city-link/protocol';
+import type {
+  MailListResult,
+  MailMarkReadResult,
+  MaintenanceStatus,
+  PingResult,
+} from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
+import type { PlayerDoc } from '../../identity';
 import { AppError, type IdGenerator } from '../../shared';
 import type {
+  CreateMailResult,
   JobDoc,
   JobKind,
   JobQueueRepository,
+  MailDoc,
+  MailRepository,
   OpsSwitchRepository,
 } from '../repository/ops-repository';
+import {
+  executeCreateMail,
+  executeListMails,
+  executeMarkMailsRead,
+  type ListMailsOptions,
+} from './ops-mail';
 
 const SWITCH_CACHE_TTL_MS = 60_000;
 const DEFAULT_TICK_BUDGET_MS = 1_800;
@@ -59,7 +74,10 @@ export interface OpsServiceDependencies {
   now: () => number;
   jobRepository?: JobQueueRepository;
   switchRepository?: OpsSwitchRepository;
+  mailRepository?: MailRepository;
   generateId?: IdGenerator;
+  getPlayerMailVersion?: (cityId: string | null) => Promise<number>;
+  bumpPlayerMailVersion?: (cityId: string | null) => Promise<number>;
 }
 
 export interface OpsService {
@@ -74,6 +92,9 @@ export interface OpsService {
   enqueueJob(kind: JobKind, key: string, payload?: Record<string, unknown>): Promise<JobDoc>;
   enqueueCityEndJob(cityId: string, endReason: string): Promise<JobDoc>;
   runTick(options: TickOptions, handlers: TickHandlers): Promise<TickResult>;
+  createMail(doc: MailDoc): Promise<CreateMailResult>;
+  listMails(player: PlayerDoc, options?: ListMailsOptions): Promise<MailListResult>;
+  markMailsRead(player: PlayerDoc, mailIds: readonly string[]): Promise<MailMarkReadResult>;
 }
 
 interface SwitchCacheEntry {
@@ -361,9 +382,15 @@ async function readClampedIntSwitch(
 
 /** 运营模块服务：时间探测、配置版本校验、带 60 秒实例缓存的开关与定时任务接力。 */
 export function createOpsService(deps: OpsServiceDependencies): OpsService {
-  const { now, jobRepository, switchRepository } = deps;
+  const { now, jobRepository, switchRepository, mailRepository } = deps;
   const generateId: IdGenerator = deps.generateId ?? (() => `tick-${String(now())}`);
   const switchCache = new Map<string, SwitchCacheEntry>();
+  const mailDeps = {
+    mailRepository,
+    now,
+    getPlayerMailVersion: deps.getPlayerMailVersion ?? (() => Promise.resolve(0)),
+    bumpPlayerMailVersion: deps.bumpPlayerMailVersion ?? (() => Promise.resolve(0)),
+  };
 
   const enqueueJob: OpsService['enqueueJob'] = async (kind, key, payload = {}) => {
     const job = buildPendingJobDoc(kind, key, payload, now());
@@ -407,5 +434,8 @@ export function createOpsService(deps: OpsServiceDependencies): OpsService {
     enqueueCityEndJob: (cityId, endReason) => enqueueJob('city_end', cityId, { cityId, endReason }),
     runTick: (options, handlers) =>
       runTickWithDeps({ now, jobRepository, generateId, enqueueJob }, options, handlers),
+    createMail: (doc) => executeCreateMail(mailRepository, doc),
+    listMails: (player, options) => executeListMails(mailDeps, player, options),
+    markMailsRead: (player, mailIds) => executeMarkMailsRead(mailDeps, player, mailIds),
   };
 }

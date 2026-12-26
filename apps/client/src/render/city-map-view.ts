@@ -1,21 +1,26 @@
+import type { PolicyTier, TaxRateByClass } from '@city-link/protocol';
 import type { IntersectionConversionPreview, TrafficFlowLine } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Rectangle } from 'pixi.js';
 import type { DataViewMode, ServiceViewSubMode } from '../game/build-catalog';
 import type { TileViewportBounds } from '../game/build-facility-helpers';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
+import type { EconomyOverlayData } from '../game/economy-controller';
 import type { NeighborMapEntry } from '../game/neighbor-loader';
 import { BuildingLayer } from './building-layer';
 import { ChunkAtlasMap } from './chunk-atlas';
 import { computeVisibleChunks, createScreenTest } from './chunk-bounds';
 import type { CityMapRenderStats, CityMapView, CityMapViewOptions } from './city-map-types';
+import { EconomyOverlay } from './economy-overlay';
 import {
   CHUNK_TILES,
+  FLY_TO_DURATION_MS,
   isViewportNearBorder,
   MAP_SIZE,
   MapCamera,
   type ScreenPoint,
   type TilePoint,
+  ZOOM_TIERS,
 } from './map-camera';
 import { attachMapGestures } from './map-gesture';
 import { NeighborGrayMap } from './neighbor-gray-map';
@@ -52,6 +57,7 @@ class CityMapViewController implements CityMapView {
   private readonly buildingLayer: BuildingLayer;
   private readonly populationOverlay: PopulationOverlay;
   private readonly serviceOverlay: ServiceOverlay;
+  private readonly economyOverlay: EconomyOverlay;
   private readonly transport: TransportLayers;
   private readonly neighborMap: NeighborGrayMap;
   private readonly hitLayer = new Container();
@@ -78,6 +84,7 @@ class CityMapViewController implements CityMapView {
     this.buildingLayer = new BuildingLayer(options.terrain);
     this.populationOverlay = new PopulationOverlay(options.terrain);
     this.serviceOverlay = new ServiceOverlay(options.terrain);
+    this.economyOverlay = new EconomyOverlay(options.terrain);
     this.transport = new TransportLayers(options.terrain, this.roadLayer.view);
     this.buildingLayer.setStreetProps(this.transport.lamps);
     this.neighborMap = new NeighborGrayMap({
@@ -128,6 +135,7 @@ class CityMapViewController implements CityMapView {
       this.roadLayer.junctionBadges,
       this.populationOverlay.view,
       this.serviceOverlay.view,
+      this.economyOverlay.view,
     );
   }
 
@@ -222,6 +230,7 @@ class CityMapViewController implements CityMapView {
     this.buildingLayer.tick(deltaMs);
     this.populationOverlay.tick(deltaMs);
     this.serviceOverlay.tick(deltaMs);
+    this.economyOverlay.tick(deltaMs);
     this.transport.tick(deltaMs);
     this.prepareNearbyChunk();
     if (moved || this.frameDirty) {
@@ -254,6 +263,7 @@ class CityMapViewController implements CityMapView {
     this.buildingLayer.refreshOverlay(snapshot);
     this.populationOverlay.setSnapshot(snapshot);
     this.serviceOverlay.setSnapshot(snapshot);
+    this.economyOverlay.setSnapshot(snapshot);
     this.transport.setSnapshot(snapshot, this.roadLayer.getRoadPlan());
   }
 
@@ -280,6 +290,7 @@ class CityMapViewController implements CityMapView {
     this.buildingLayer.setSnapshot(snapshot, dirtyChunks);
     this.populationOverlay.setSnapshot(snapshot);
     this.serviceOverlay.setSnapshot(snapshot);
+    this.economyOverlay.setSnapshot(snapshot);
     this.transport.setSnapshot(snapshot, this.roadLayer.getRoadPlan());
     if (dirtyChunks) {
       for (const chunk of dirtyChunks) {
@@ -359,6 +370,16 @@ class CityMapViewController implements CityMapView {
     }
   }
 
+  setEconomyOverlay(data: EconomyOverlayData | null): void {
+    if (this.destroyed) return;
+    this.economyOverlay.setOverlayData(data);
+  }
+
+  triggerTaxFeedback(affectedClasses: readonly (keyof TaxRateByClass)[], tier: PolicyTier): void {
+    if (this.destroyed) return;
+    this.economyOverlay.triggerTaxFeedback(affectedClasses, tier);
+  }
+
   setTrafficSubMode(subMode: TrafficSubMode): void {
     if (this.destroyed) return;
     this.transport.setTrafficSubMode(subMode);
@@ -383,6 +404,7 @@ class CityMapViewController implements CityMapView {
   setTransportFrozenTime(timeMs: number | null): void {
     if (this.destroyed) return;
     this.transport.setFrozenTime(timeMs);
+    this.economyOverlay.setFrozenTimeMs(timeMs);
   }
 
   setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void {
@@ -473,6 +495,14 @@ class CityMapViewController implements CityMapView {
     this.camera.flyToOverview();
   }
 
+  flyToTile(tileX: number, tileY: number, zoom = ZOOM_TIERS.street): void {
+    if (this.destroyed) return;
+    const clampedX = Math.max(0, Math.min(MAP_SIZE - 1, tileX));
+    const clampedY = Math.max(0, Math.min(MAP_SIZE - 1, tileY));
+    const world = tileCenterToWorld(this.terrain, clampedX, clampedY);
+    this.camera.flyTo(world.x, world.y, zoom, FLY_TO_DURATION_MS);
+  }
+
   setCameraInstant(wx: number, wy: number, zoom: number): void {
     if (this.destroyed) return;
     this.camera.setInstant(wx, wy, zoom);
@@ -494,6 +524,7 @@ class CityMapViewController implements CityMapView {
       buildingLayer: this.buildingLayer.getStats(),
       populationOverlay: this.populationOverlay.getStats(),
       serviceOverlay: this.serviceOverlay.getStats(),
+      economyOverlay: this.economyOverlay.getStats(),
       transport: this.transport.getStats(),
     };
   }
@@ -509,6 +540,7 @@ class CityMapViewController implements CityMapView {
     this.buildingLayer.destroy();
     this.populationOverlay.destroy();
     this.serviceOverlay.destroy();
+    this.economyOverlay.destroy();
     this.transport.destroy();
     this.neighborMap.destroy();
     this.view.destroy({ children: true });

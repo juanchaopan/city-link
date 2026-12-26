@@ -16,6 +16,9 @@ import {
 } from '@city-link/sim';
 import type { Climate } from '@city-link/terrain/codec';
 
+/** 托盘“新”标签从 3 级解锁条目起启用（1–2 级由新手引导承载）。 */
+export const CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL = 3;
+
 /** 地图数据视图模式（F0 到 F6，以及 F8 地铁）。 */
 export type DataViewMode =
   | 'none'
@@ -157,6 +160,8 @@ interface StaticCatalogDef {
   readonly facilityLevel?: number;
   /** 这张卡片造的是哪种线路；用来判断条数上限。 */
   readonly transitMode?: TransitMode;
+  /** 仅沿海城市可展示（如国际港）。 */
+  readonly coastalOnly?: boolean;
   readonly autoDataView?: DataViewMode;
   readonly autoServiceSubMode?: ServiceViewSubMode;
   readonly resolveMeta: (config: BalanceConfig) => CatalogMeta;
@@ -462,6 +467,7 @@ const TRANSIT_HUB_PARK_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     name: '国际港',
     unlockLevel: 10,
     unitLabel: '座',
+    coastalOnly: true,
     resolveMeta: (c) => c.money.hubs.internationalPort,
   },
   {
@@ -567,7 +573,10 @@ function buildStaticItem(
     ...(def.activeTool ? { activeTool: def.activeTool } : {}),
     implemented: def.activeTool !== undefined,
     unlocked,
-    isNew: unlocked && !state.seenNewTags.has(def.id),
+    isNew:
+      unlocked &&
+      def.unlockLevel >= CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL &&
+      !state.seenNewTags.has(def.id),
     newTag: def.id,
     ...(meta.footprint ? { footprint: meta.footprint } : {}),
     ...(meta.coverageRadius !== undefined ? { coverageRadius: meta.coverageRadius } : {}),
@@ -598,7 +607,10 @@ function buildRewardItem(
     activeTool: `reward:${reward.id}`,
     implemented: true,
     unlocked,
-    isNew: unlocked && !state.seenNewTags.has(reward.id),
+    isNew:
+      unlocked &&
+      reward.unlockLevel >= CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL &&
+      !state.seenNewTags.has(reward.id),
     newTag: reward.id,
     rewardStatus: statusInfo.status,
     ...(statusInfo.progress !== undefined ? { constructionProgress: statusInfo.progress } : {}),
@@ -608,21 +620,24 @@ function buildRewardItem(
   };
 }
 
-/** 按当前城市等级、气候、已建奖励建筑与 `seenNewTags` 生成建造托盘完整目录。 */
+/** 按当前城市等级、气候、是否沿海、已建奖励建筑与 `seenNewTags` 生成建造托盘完整目录。 */
 export function buildCatalogSnapshot(
   state: CitySimState,
   climate: Climate,
   config: BalanceConfig,
   simNowMs: number,
+  coastal = true,
 ): {
   readonly categories: readonly BuildCategoryMeta[];
   readonly items: readonly BuildCatalogItem[];
   readonly itemsByCategory: Readonly<Record<BuildCategoryId, readonly BuildCatalogItem[]>>;
   readonly hasAnyNew: boolean;
 } {
-  const items: BuildCatalogItem[] = STATIC_CATALOG_DEFS.map((def) =>
-    buildStaticItem(def, state, config),
-  );
+  const items: BuildCatalogItem[] = [];
+  for (const def of STATIC_CATALOG_DEFS) {
+    if (def.coastalOnly && !coastal) continue;
+    items.push(buildStaticItem(def, state, config));
+  }
   for (const reward of config.map.rewardBuildings) {
     if (reward.climate !== 'all' && reward.climate !== climate) continue;
     items.push(buildRewardItem(reward, state, config, simNowMs));

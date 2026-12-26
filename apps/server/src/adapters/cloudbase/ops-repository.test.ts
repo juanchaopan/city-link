@@ -4,12 +4,17 @@ import type { JobDoc } from '../../modules/ops/repository/ops-repository';
 const opsState = vi.hoisted(() => ({
   jobs: new Map<string, Record<string, unknown>>(),
   switches: new Map<string, Record<string, unknown>>(),
+  mails: new Map<string, Record<string, unknown>>(),
+  mailQueryMaxLimit: 1000,
 }));
 
 function matchesFieldCond(actual: unknown, expected: unknown): boolean {
   if (typeof expected === 'object' && expected !== null && '$lte' in expected) {
     const bound = (expected as { $lte: number }).$lte;
     return typeof actual === 'number' && actual <= bound;
+  }
+  if (typeof expected === 'object' && expected !== null && '$in' in expected) {
+    return (expected as { $in: unknown[] }).$in.includes(actual);
   }
   return actual === expected;
 }
@@ -26,7 +31,9 @@ function matchJobCondition(doc: Record<string, unknown>, cond: Record<string, un
 }
 
 function getStore(name: string): Map<string, Record<string, unknown>> {
-  return name === 'ops_switch' ? opsState.switches : opsState.jobs;
+  if (name === 'ops_switch') return opsState.switches;
+  if (name === 'mail') return opsState.mails;
+  return opsState.jobs;
 }
 
 vi.mock('wx-server-sdk', () => ({
@@ -36,6 +43,7 @@ vi.mock('wx-server-sdk', () => ({
     database: () => ({
       command: {
         lte: (v: unknown) => ({ $lte: v }),
+        in: (v: readonly unknown[]) => ({ $in: v }),
         or: (list: readonly Record<string, unknown>[]) => ({ $or: list }),
       },
       collection: (name: string) => ({
@@ -57,13 +65,27 @@ vi.mock('wx-server-sdk', () => ({
           },
         }),
         where: (cond: Record<string, unknown>) => {
+          let orderField = 'updated_at';
+          let orderDir: 'asc' | 'desc' = 'asc';
+          let limitCount = 1000;
           const query = {
-            orderBy: () => query,
-            limit: () => query,
+            orderBy: (field: string, order: 'asc' | 'desc') => {
+              orderField = field;
+              orderDir = order;
+              return query;
+            },
+            limit: (max: number) => {
+              limitCount = name === 'mail' ? Math.min(max, opsState.mailQueryMaxLimit) : max;
+              return query;
+            },
             get: () => {
               const items = Array.from(getStore(name).values())
                 .filter((d) => matchJobCondition(d, cond))
-                .sort((a, b) => Number(a.updated_at) - Number(b.updated_at));
+                .sort((a, b) => {
+                  const diff = Number(a[orderField] ?? 0) - Number(b[orderField] ?? 0);
+                  return orderDir === 'desc' ? -diff : diff;
+                })
+                .slice(0, limitCount);
               return Promise.resolve({ data: items.map((d) => ({ ...d })) });
             },
             update: ({ data }: { data: Record<string, unknown> }) => {
@@ -103,6 +125,7 @@ vi.mock('wx-server-sdk', () => ({
 
 import {
   createCloudbaseJobQueueRepository,
+  createCloudbaseMailRepository,
   createCloudbaseOpsSwitchRepository,
 } from './ops-repository';
 
@@ -125,6 +148,8 @@ describe('云开发 ops 仓储', () => {
   beforeEach(() => {
     opsState.jobs.clear();
     opsState.switches.clear();
+    opsState.mails.clear();
+    opsState.mailQueryMaxLimit = 1000;
   });
 
   it('幂等入队、支持失败退避 lease_until、跳过 excludeIds 并完成/重排任务', async () => {
@@ -177,5 +202,73 @@ describe('云开发 ops 仓储', () => {
       value: true,
       updated_at: 5_000,
     });
+  });
+
+  it('mail 仓储支持幂等建信、分栏查询防截断早期 pending、严格校验归属的批量已读', async () => {
+    const repo = createCloudbaseMailRepository();
+    const pendingMail = {
+      id: 'level_reward_p1_2',
+      player_id: 'p1',
+      city_id: 'p1_1',
+      category: 'pending' as const,
+      kind: 'level_reward' as const,
+      payload: { level: 2, money: 1_500_000 },
+      created_at: 1_000,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    };
+    const noticeMail = {
+      id: 'notice_1',
+      player_id: 'p1',
+      city_id: null,
+      category: 'notice' as const,
+      kind: 'announcement' as const,
+      payload: { title: '公告' },
+      created_at: 2_000,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    };
+
+    expect((await repo.createMailIdempotent(pendingMail)).created).toBe(true);
+    expect((await repo.createMailIdempotent(pendingMail)).created).toBe(false);
+    expect((await repo.createMailIdempotent(noticeMail)).created).toBe(true);
+
+    // 越权或包含不存在 ID -> 直接抛 NOT_FOUND 且零部分写入
+    await expect(
+      repo.markMailsRead('p1', ['notice_1', 'missing_id'], 5_000, 9_000),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(repo.markMailsRead('p2', ['notice_1'], 5_000, 9_000)).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+    });
+    expect(opsState.mails.get('notice_1')?.read_at).toBeNull();
+
+    const updated = await repo.markMailsRead('p1', ['notice_1', 'level_reward_p1_2'], 5_000, 9_000);
+    expect(updated.sort()).toEqual(['level_reward_p1_2', 'notice_1']);
+    expect(opsState.mails.get('notice_1')?.expires_at).toBe(9_000);
+    expect(opsState.mails.get('level_reward_p1_2')?.expires_at).toBeNull();
+
+    // 重复标记本人已读信 -> 不抛错，返回空数组
+    expect(await repo.markMailsRead('p1', ['notice_1'], 6_000, 10_000)).toEqual([]);
+
+    // 120 封较新 notice 信在单路查询限 100 条下，分两路按 category 查询仍完整拉回早期 pending 信
+    opsState.mailQueryMaxLimit = 100;
+    for (let i = 0; i < 120; i += 1) {
+      await repo.createMailIdempotent({
+        id: `notice_flood_${String(i)}`,
+        player_id: 'p1',
+        city_id: null,
+        category: 'notice',
+        kind: 'announcement',
+        payload: { title: `公告 ${String(i)}` },
+        created_at: 10_000 + i,
+        read_at: null,
+        resolved_at: null,
+        expires_at: null,
+      });
+    }
+    const listed = await repo.listMailsByPlayer('p1');
+    expect(listed.some((m) => m.id === 'level_reward_p1_2')).toBe(true);
   });
 });

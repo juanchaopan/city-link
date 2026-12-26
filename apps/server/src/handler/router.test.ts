@@ -54,6 +54,17 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     enqueueJob: vi.fn(),
     enqueueCityEndJob: vi.fn(),
     runTick: vi.fn(),
+    createMail: vi.fn(),
+    listMails: vi.fn(() =>
+      Promise.resolve({
+        serverTime: 42,
+        items: [],
+        pendingCount: 0,
+        unreadNoticeCount: 0,
+        mailVersion: 1,
+      }),
+    ),
+    markMailsRead: vi.fn(() => Promise.resolve({ serverTime: 42, updatedIds: [], mailVersion: 1 })),
   };
 
   const identity: IdentityService = {
@@ -94,6 +105,20 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     runCityMoveIn: vi.fn(),
     getNeighborCitySummaries: () => Promise.resolve(new Map()),
     findLatestHistoryCityName: () => Promise.resolve(null),
+    levelUp: vi.fn(() =>
+      Promise.resolve({
+        serverTime: 42,
+        level: 2,
+        xp: 100,
+        xpTotal: 100,
+        rewardGranted: true,
+        rewardMoney: 1_500_000,
+        rewardMailId: 'level_reward_player-1_2',
+        mailVersion: 1,
+      }),
+    ),
+    bumpPlayerMailVersion: vi.fn(() => Promise.resolve(1)),
+    getPlayerMailVersion: vi.fn(() => Promise.resolve(1)),
   };
 
   const trade: TradeService = {
@@ -106,6 +131,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     getConstructionAdSpeedups: vi.fn(() => Promise.resolve({})),
     getFreeGrantRemaining: vi.fn(() => Promise.resolve({})),
     findLatestRegionResult: vi.fn(() => Promise.resolve(null)),
+    claimLevelReward: vi.fn(),
   };
 
   return { ops, identity, world, city, trade, ...overrides };
@@ -285,6 +311,15 @@ describe('入口路由与滑窗限流、维护模式', () => {
       },
       { action: 'credit.list', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1', afterSeq: 0 },
       { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1' },
+      {
+        action: 'level.up',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId: 'p1_1',
+        sessionId: 'sess-1',
+      },
+      { action: 'mail.list', protocolVersion: PROTOCOL_VERSION },
+      { action: 'mail.markRead', protocolVersion: PROTOCOL_VERSION, mailIds: ['m1'] },
+      { action: 'mail.claimReward', protocolVersion: PROTOCOL_VERSION, mailId: 'm1' },
     ];
     for (const req of blockedActions) {
       await expect(handle(req, caller)).resolves.toEqual({
@@ -539,5 +574,92 @@ describe('入口路由与滑窗限流、维护模式', () => {
         caller,
       ),
     ).resolves.toEqual({ ok: false, code: 'INTERNAL', requestId: 'request-1' });
+  });
+
+  it('路由 level.up、mail.list、mail.markRead 与 mail.claimReward 到对应服务', async () => {
+    const services = createStubServices();
+    const resolvedMail = {
+      id: 'level_reward_player-1_2',
+      category: 'pending' as const,
+      kind: 'level_reward' as const,
+      payload: { level: 2, money: 1_500_000 },
+      createdAt: 10,
+      readAt: 42,
+      resolvedAt: 42,
+      expiresAt: 42 + 30 * 86_400_000,
+      rewardClaimed: true,
+    };
+    const claimCredit = {
+      id: 'level_reward:level_reward_player-1_2',
+      seq: 2,
+      source: 'level_reward' as const,
+      sourceId: 'level_reward_player-1_2',
+      amount: 1_500_000,
+      gameDate: 0,
+      createdAt: 42,
+    };
+    const claimSpy = vi.spyOn(services.trade, 'claimLevelReward').mockResolvedValueOnce({
+      serverTime: 42,
+      alreadyClaimed: false,
+      credit: claimCredit,
+      mail: resolvedMail,
+      mailVersion: 1,
+    });
+    const listSpy = vi.spyOn(services.ops, 'listMails');
+    const markSpy = vi.spyOn(services.ops, 'markMailsRead').mockResolvedValueOnce({
+      serverTime: 42,
+      updatedIds: ['m1'],
+      mailVersion: 2,
+    });
+    const handle = createRouter(services);
+
+    const lvlRes = await handle(
+      { action: 'level.up', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1', sessionId: 's1' },
+      caller,
+    );
+    expect(lvlRes).toMatchObject({ ok: true, data: { level: 2, rewardGranted: true } });
+
+    const listRes = await handle(
+      { action: 'mail.list', protocolVersion: PROTOCOL_VERSION, category: 'pending', limit: 20 },
+      caller,
+    );
+    expect(listRes).toMatchObject({
+      ok: true,
+      data: { serverTime: 42, items: [], pendingCount: 0, unreadNoticeCount: 0, mailVersion: 1 },
+    });
+    expect(listSpy).toHaveBeenCalledWith(samplePlayer, { category: 'pending', limit: 20 });
+
+    const markRes = await handle(
+      { action: 'mail.markRead', protocolVersion: PROTOCOL_VERSION, mailIds: ['m1'] },
+      caller,
+    );
+    expect(markRes).toMatchObject({
+      ok: true,
+      data: { serverTime: 42, updatedIds: ['m1'], mailVersion: 2 },
+    });
+    expect(markSpy).toHaveBeenCalledWith(samplePlayer, ['m1']);
+
+    const claimRes = await handle(
+      {
+        action: 'mail.claimReward',
+        protocolVersion: PROTOCOL_VERSION,
+        mailId: 'level_reward_player-1_2',
+      },
+      caller,
+    );
+    expect(claimRes).toMatchObject({
+      ok: true,
+      data: {
+        serverTime: 42,
+        alreadyClaimed: false,
+        credit: claimCredit,
+        mail: resolvedMail,
+        mailVersion: 1,
+      },
+    });
+    expect(claimSpy).toHaveBeenCalledWith({
+      player: samplePlayer,
+      mailId: 'level_reward_player-1_2',
+    });
   });
 });

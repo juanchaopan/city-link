@@ -291,6 +291,61 @@ function createMockClient(overrides: Partial<GameClient> = {}): GameClient {
         latestSeq: 0,
       }),
     ),
+    levelUp: vi.fn(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        level: 2,
+        xp: 100,
+        xpTotal: 100,
+        rewardGranted: true,
+        rewardMoney: 500_000,
+        rewardMailId: 'level_reward_p1_2',
+        mailVersion: 1,
+      }),
+    ),
+    listMails: vi.fn(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        items: [],
+        pendingCount: 0,
+        unreadNoticeCount: 0,
+        mailVersion: 0,
+      }),
+    ),
+    markMailsRead: vi.fn(({ mailIds }: { mailIds: string[] }) =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        updatedIds: mailIds,
+        mailVersion: 0,
+      }),
+    ),
+    claimMailReward: vi.fn(({ mailId }: { mailId: string }) =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        alreadyClaimed: false,
+        credit: {
+          id: `level_reward:${mailId}`,
+          seq: 2,
+          source: 'level_reward' as const,
+          sourceId: mailId,
+          amount: 500_000,
+          gameDate: 0,
+          createdAt: BASE_TIME,
+        },
+        mail: {
+          id: mailId,
+          category: 'pending' as const,
+          kind: 'level_reward' as const,
+          payload: { level: 2, money: 500_000 },
+          createdAt: BASE_TIME,
+          readAt: BASE_TIME,
+          resolvedAt: BASE_TIME,
+          expiresAt: BASE_TIME + 30 * 86_400_000,
+          rewardClaimed: true,
+        },
+        mailVersion: 2,
+      }),
+    ),
     downloadTerrain: vi.fn((_fileId: string, cacheKey: string) =>
       Promise.resolve(cacheKey.includes('c_1_1_2') ? SECOND_TERRAIN_BYTES : SAMPLE_TERRAIN_BYTES),
     ),

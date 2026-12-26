@@ -9,6 +9,7 @@ import { createMemoryIdGenerator } from './adapters/memory/id-generator';
 import { createMemoryIdentityRepository } from './adapters/memory/identity-repository';
 import {
   createMemoryJobQueueRepository,
+  createMemoryMailRepository,
   createMemoryOpsSwitchRepository,
 } from './adapters/memory/ops-repository';
 import { createMemoryDatabase, type MemoryDatabase } from './adapters/memory/store';
@@ -117,6 +118,7 @@ export function createMemoryServer(options: MemoryServerOptions = {}): MemorySer
     tradeRepository: createMemoryTradeRepository(db),
     jobRepository: createMemoryJobQueueRepository(db),
     switchRepository: createMemoryOpsSwitchRepository(db),
+    mailRepository: createMemoryMailRepository(db),
     conflictRetryDelayMs: options.conflictRetryDelayMs,
   });
 

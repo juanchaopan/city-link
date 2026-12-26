@@ -291,10 +291,10 @@ describe('C4 满意度小卡与九因素跳转', () => {
     expect(screen.getServiceDataViewState().mode).toBe('none');
     expect(findByLabel(screen.view, 'satisfaction-mini-card')).not.toBeNull();
 
-    // 点税率给出轻提示而不关闭 C4
+    // 点税率直接跳转到 C1 钱的小卡
     pressButton(findByLabel(screen.view, 'satisfaction-factor-tax') as ButtonContainer);
-    expect(collectTexts(screen.view).join('')).toContain('后续版本开放');
-    expect(findByLabel(screen.view, 'satisfaction-mini-card')).not.toBeNull();
+    expect(findByLabel(screen.view, 'economy-mini-card')).not.toBeNull();
+    expect(findByLabel(screen.view, 'satisfaction-mini-card')).toBeNull();
 
     screen.destroy();
   });
@@ -366,7 +366,7 @@ describe('D2 / D2b 建造托盘与奖励建筑四态、气候过滤', () => {
     expect(findByLabel(tray.view, 'build-card-progress-stadium')).not.toBeNull();
     expect(findByLabel(tray.view, 'build-card-zoo')).not.toBeNull();
     expect(collectTexts(tray.view)).toContain('城里已有');
-    expect(collectTexts(tray.view)).toContain('Lv5');
+    expect(collectTexts(tray.view)).toContain('Lv5 解锁');
     tray.destroy();
   });
 });

@@ -14,6 +14,18 @@ import {
   type ErrorCode,
   type GameRequest,
   gameResponseSchema,
+  type LevelUpRequest,
+  type LevelUpResult,
+  levelUpResultSchema,
+  type MailClaimRewardRequest,
+  type MailClaimRewardResult,
+  mailClaimRewardResultSchema,
+  type MailListRequest,
+  type MailListResult,
+  mailListResultSchema,
+  type MailMarkReadRequest,
+  type MailMarkReadResult,
+  mailMarkReadResultSchema,
   type PingResult,
   pingResultSchema,
   type PrivacyAgreeResult,
@@ -71,6 +83,10 @@ export interface ResumeSessionParams {
 
 export type SyncCityInput = Omit<CitySyncRequest, 'action' | 'protocolVersion'>;
 export type ListCreditsInput = Omit<CreditListRequest, 'action' | 'protocolVersion'>;
+export type LevelUpInput = Omit<LevelUpRequest, 'action' | 'protocolVersion'>;
+export type ListMailsInput = Omit<MailListRequest, 'action' | 'protocolVersion'>;
+export type MarkMailsReadInput = Omit<MailMarkReadRequest, 'action' | 'protocolVersion'>;
+export type ClaimMailRewardInput = Omit<MailClaimRewardRequest, 'action' | 'protocolVersion'>;
 
 export interface GameClient {
   ping(): Promise<PingResult>;
@@ -83,6 +99,10 @@ export interface GameClient {
   resumeSession(params: ResumeSessionParams): Promise<SessionResumeResult>;
   syncCity(input: SyncCityInput): Promise<CitySyncResult>;
   listCredits(input: ListCreditsInput): Promise<CreditListResult>;
+  levelUp(input: LevelUpInput): Promise<LevelUpResult>;
+  listMails(input?: ListMailsInput): Promise<MailListResult>;
+  markMailsRead(input: MarkMailsReadInput): Promise<MailMarkReadResult>;
+  claimMailReward(input: ClaimMailRewardInput): Promise<MailClaimRewardResult>;
   downloadTerrain(fileId: string, cacheKey: string): Promise<Uint8Array>;
   evictTerrainCache(cacheKey: string): void;
 }
@@ -106,8 +126,49 @@ function resolveDefaultRetryable(kind: GameClientErrorKind, code?: ErrorCode): b
   return false;
 }
 
+/** 将未知异常归一化为结构化的 `GameClientError`。 */
+export function toGameClientError(
+  error: unknown,
+  fallbackMessage = '网络请求失败',
+): GameClientError {
+  if (error instanceof GameClientError) return error;
+  const message = error instanceof Error ? error.message : fallbackMessage;
+  return new GameClientError({ kind: 'network', message, cause: error });
+}
+
 function formatServerMessage(code: ErrorCode, requestId: string): string {
   return `${code} (${requestId})`;
+}
+
+const USER_FACING_SERVER_ERROR_MESSAGES: Readonly<Partial<Record<ErrorCode, string>>> = {
+  MAINTENANCE: '服务器维护中，请稍后再试',
+  SESSION_EXPIRED: '已在另一台设备上打开',
+  CITY_ENDED: '城市已结束',
+  RATE_LIMITED: '操作太频繁，请稍后再试',
+  CLIENT_OUTDATED: '版本过旧，请重启更新后再试',
+  CONFIG_OUTDATED: '游戏配置已更新，请重启后再试',
+  ACCOUNT_RESTRICTED: '当前账号状态受限',
+  SYNC_CONFLICT: '数据同步冲突，请稍后重试',
+  NOT_FOUND: '未找到对应数据，请刷新重试',
+  UNAUTHORIZED: '登录状态已失效，请重新进入',
+  INTERNAL: '服务器开小差了，请稍后重试',
+};
+
+/** 将结构化客户端错误映射为面向玩家的简体中文提示，绝不裸露英文错误码或 requestId。 */
+export function formatUserFacingError(
+  error: GameClientError,
+  fallback = '操作失败，请稍后重试',
+): string {
+  if (error.kind === 'network' || error.kind === 'timeout') {
+    return '网络连接不稳定，请稍后重试';
+  }
+  if (error.kind === 'server' && error.code !== undefined) {
+    if (error.code === 'MAINTENANCE' && error.maintenanceUntil) {
+      return `服务器维护中，预计 ${error.maintenanceUntil} 结束`;
+    }
+    return USER_FACING_SERVER_ERROR_MESSAGES[error.code] ?? fallback;
+  }
+  return fallback;
 }
 
 async function withTimeout<T>(task: Promise<T>, timeoutMs: number): Promise<T> {
@@ -121,9 +182,7 @@ async function withTimeout<T>(task: Promise<T>, timeoutMs: number): Promise<T> {
   try {
     return await Promise.race([task, timeoutPromise]);
   } catch (error) {
-    if (error instanceof GameClientError) throw error;
-    const message = error instanceof Error ? error.message : '网络请求失败';
-    throw new GameClientError({ kind: 'network', message, cause: error });
+    throw toGameClientError(error);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
@@ -186,6 +245,38 @@ function buildResumeRequest({
   };
 }
 
+function buildListMailsRequest(input?: ListMailsInput): GameRequest {
+  return {
+    action: 'mail.list',
+    protocolVersion: PROTOCOL_VERSION,
+    ...(input?.category !== undefined ? { category: input.category } : {}),
+    ...(input?.limit !== undefined ? { limit: input.limit } : {}),
+  };
+}
+
+function createLevelAndMailMethods(
+  call: <T>(request: GameRequest, schema: ParseSchema<T>) => Promise<T>,
+): Pick<GameClient, 'levelUp' | 'listMails' | 'markMailsRead' | 'claimMailReward'> {
+  return {
+    levelUp: (input) =>
+      call(
+        { ...input, action: 'level.up', protocolVersion: PROTOCOL_VERSION },
+        levelUpResultSchema,
+      ),
+    listMails: (input) => call(buildListMailsRequest(input), mailListResultSchema),
+    markMailsRead: (input) =>
+      call(
+        { ...input, action: 'mail.markRead', protocolVersion: PROTOCOL_VERSION },
+        mailMarkReadResultSchema,
+      ),
+    claimMailReward: (input) =>
+      call(
+        { ...input, action: 'mail.claimReward', protocolVersion: PROTOCOL_VERSION },
+        mailClaimRewardResultSchema,
+      ),
+  };
+}
+
 export function createGameClient(options: GameClientOptions): GameClient {
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
   const { callGame, downloadTerrain, evictTerrainCache } = options;
@@ -228,6 +319,7 @@ export function createGameClient(options: GameClientOptions): GameClient {
         { ...input, action: 'credit.list', protocolVersion: PROTOCOL_VERSION },
         creditListResultSchema,
       ),
+    ...createLevelAndMailMethods(call),
     downloadTerrain: (fileId, cacheKey) => {
       if (!downloadTerrain) {
         return Promise.reject(

@@ -74,6 +74,7 @@ export function getCachedCatalog(rt: BuildRuntime, nowMs: number): CatalogCache[
     session.getClimate(),
     session.getConfig(),
     nowMs,
+    session.isCoastal(),
   );
   rt.catalogCache = {
     catalog,

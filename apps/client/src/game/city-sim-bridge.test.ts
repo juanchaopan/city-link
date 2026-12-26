@@ -6,12 +6,14 @@ import {
   createInitialCitySave,
   decodeCitySave,
   encodeCitySave,
+  getBankruptcyRedline,
   isForestCleared,
   isZoneForestPaid,
   previewDemolish,
   previewRoadPlan,
   rebuildRoadGridAndGraph,
   recomputeUtilities,
+  removeFacility,
   SAVE_SCHEMA_VERSION,
   setForestCleared,
   setIntersectionOverride,
@@ -1066,5 +1068,169 @@ describe('city-sim-bridge 城市模拟桥接层', () => {
     expect(st.envTerrainDirty).toBe(true);
     const afterRestoreScore = session.getRenderSnapshot(1_000).envScoreGrid[forestTile] ?? 0;
     expect(afterRestoreScore).toBe(initialScore);
+  });
+
+  it('回归 #9：离线/长后台跨度不扣减 24 分钟在线缓冲，且离线跨过 bankruptDeadline 转入在线缓冲而非本地误判 expired', () => {
+    const terrain = makeFlatTerrain();
+    const t0 = 1_700_000_000_000;
+    const belowRedline = getBankruptcyRedline(2) - 100_000;
+
+    // 场景 A：已在 24 分钟在线缓冲中，切后台 30 分钟（> 600s 离线门槛）不扣减缓冲；回城后在线 60 秒正常扣 60 秒
+    const graceSession = createCitySimSession({
+      terrain,
+      level: 2,
+      money: belowRedline,
+      bankruptSince: t0 - 50_000_000,
+      bankruptDeadline: t0 - 5_000_000,
+      bankruptOnlineLeftSec: 1_440,
+      clockOriginMs: t0,
+      enableHourlyPipeline: false,
+    });
+    graceSession.stepFrame(t0);
+    const afterBg = graceSession.stepFrame(t0 + 1_800_000);
+    expect(afterBg.bankruptcyEvent).toBe('none');
+    expect(graceSession.getState().bankruptOnlineLeftSec).toBe(1_440);
+
+    const afterOnline = graceSession.stepFrame(t0 + 1_860_000);
+    expect(afterOnline.bankruptcyEvent).toBe('none');
+    expect(graceSession.getState().bankruptOnlineLeftSec).toBe(1_380);
+
+    // 场景 B：处于 12h 破产保护期，切后台 20 分钟跨过 bankruptDeadline → 转入 24 分钟在线缓冲，不误判 expired
+    const deadlineSession = createCitySimSession({
+      terrain,
+      level: 2,
+      money: belowRedline,
+      bankruptSince: t0 - 42_600_000,
+      bankruptDeadline: t0 + 600_000,
+      bankruptOnlineLeftSec: null,
+      clockOriginMs: t0,
+      enableHourlyPipeline: false,
+    });
+    deadlineSession.stepFrame(t0);
+    const crossedOffline = deadlineSession.stepFrame(t0 + 1_200_000);
+    expect(crossedOffline.bankruptcyEvent).toBe('entered_online_grace');
+    expect(deadlineSession.getState().bankruptOnlineLeftSec).toBe(1_440);
+  });
+
+  it('回归 #10e：本城本地通知信写入（负资、破产保护、长工期完工）实时触发 onLocalMailsChanged 回调', () => {
+    const terrain = makeFlatTerrain();
+    const onLocalMailsChanged = vi.fn();
+    const t0 = 1_700_000_000_000;
+    const session = createCitySimSession({
+      terrain,
+      level: 2,
+      money: 100_000,
+      clockOriginMs: t0,
+      enableHourlyPipeline: false,
+      onLocalMailsChanged,
+    });
+    session.stepFrame(t0);
+    expect(onLocalMailsChanged).not.toHaveBeenCalled();
+
+    // 1) 首次资金为负触发 money_negative
+    session.setMoney(-1_000);
+    expect(onLocalMailsChanged).toHaveBeenCalledTimes(1);
+    expect(session.getState().localMails.some((m) => m.kind === 'money_negative')).toBe(true);
+
+    // 2) 跌破红线进入破产保护触发 bankruptcy_protection
+    session.setMoney(-5_000_000);
+    session.stepFrame(t0 + 1_000);
+    expect(onLocalMailsChanged).toHaveBeenCalledTimes(2);
+    expect(session.getState().localMails.some((m) => m.kind === 'bankruptcy_protection')).toBe(
+      true,
+    );
+
+    // 3) 长工期（>10 分钟）工程完工触发 build_complete
+    const st = session.getState();
+    upsertFacility(st, {
+      id: 700,
+      kind: 'reward_building',
+      subtype: 'city_hall',
+      level: 1,
+      anchorX: 10,
+      anchorY: 10,
+      width: 2,
+      depth: 2,
+      status: 'constructing',
+      startedAt: t0 + 1_000,
+      finishAt: t0 + 701_000,
+    });
+    upsertConstruction(st, {
+      id: 701,
+      objectId: 700,
+      kind: 'build',
+      fromLevel: 0,
+      toLevel: 1,
+      paid: 0,
+      startedAt: t0 + 1_000,
+      finishAt: t0 + 701_000,
+      undoUntil: t0 + 11_000,
+    });
+    session.stepFrame(t0 + 701_000);
+    expect(onLocalMailsChanged).toHaveBeenCalledTimes(3);
+    expect(st.localMails.some((m) => m.kind === 'build_complete')).toBe(true);
+  });
+
+  it('回归 #19d：拆除或失活市政厅后自动将四类分税归并为统一 residential 档', () => {
+    const terrain = makeFlatTerrain();
+    const t0 = 1_700_000_000_000;
+    const session = createCitySimSession({
+      terrain,
+      level: 3,
+      money: 1_000_000,
+      clockOriginMs: t0,
+      enableHourlyPipeline: false,
+      taxByClass: {
+        residential: 'low',
+        commercial: 'high',
+        industrial: 'normal',
+        agricultural: 'high',
+      },
+    });
+    const st = session.getState();
+    addRoadSegment(st, {
+      id: 799,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: [
+        tileIndexOf(10, 9, SIM_MAP_SIZE),
+        tileIndexOf(11, 9, SIM_MAP_SIZE),
+        tileIndexOf(12, 9, SIM_MAP_SIZE),
+      ],
+      length: 3,
+      status: 'active',
+    });
+    upsertFacility(st, {
+      id: 800,
+      kind: 'reward_building',
+      subtype: 'city_hall',
+      level: 1,
+      anchorX: 10,
+      anchorY: 10,
+      width: 2,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    rebuildRoadGridAndGraph(st);
+    // 市政厅在役且连路时保持分税
+    session.stepFrame(t0 + 1_000);
+    expect(session.getTaxRates()).toEqual({
+      residential: 'low',
+      commercial: 'high',
+      industrial: 'normal',
+      agricultural: 'high',
+    });
+
+    // 市政厅被拆除后，自动归并为统一 residential 档
+    removeFacility(st, 800);
+    session.notifyStateMutated(undefined, t0 + 2_000, { refreshDerived: true });
+    expect(session.getTaxRates()).toEqual({
+      residential: 'low',
+      commercial: 'low',
+      industrial: 'low',
+      agricultural: 'low',
+    });
   });
 });

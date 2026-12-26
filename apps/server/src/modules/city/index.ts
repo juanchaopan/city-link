@@ -25,9 +25,12 @@ export type {
   StampCitySyncInput,
   SyncAuditDelta,
   SyncAuditDoc,
+  UpgradeCityLevelTxInput,
+  UpgradeCityLevelTxResult,
   VerifiedDataStorage,
 } from './repository/city-repository';
 export { makeLineHeadMailId } from './service/city-border';
+export type { LevelUpInput } from './service/city-level';
 export {
   createCityService,
   type CityService,

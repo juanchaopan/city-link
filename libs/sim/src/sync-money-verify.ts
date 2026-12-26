@@ -6,6 +6,7 @@ import { BPS_SCALE, CURRENCY_SUBUNIT_PER_YUAN } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { integerSqrt } from './config/validate-helpers';
 import { clampInt, decayByHalfLife, mulDivCeil, mulDivFloor } from './fixed-math';
+import { computeEligibleXpMoney } from './level-unlocks';
 import type { PolicyTier } from './sync-costs';
 import type { ClipCollector, SyncClipReason } from './sync-verify-types';
 import type { VerifiedSaleCaps, VerifiedTotals } from './verified-codec';
@@ -154,39 +155,27 @@ export function capReportedTax(
   };
 }
 
-const FULL_XP_CREDIT_SOURCES = new Set<PendingCredit['source']>([
-  'toll',
-  'offline',
-  'offline_double',
-  'offline_extend',
-]);
-
-const ABOVE_FLOOR_XP_CREDIT_SOURCES = new Set<PendingCredit['source']>(['ad_money', 'free_grant']);
-
 function computeXpEligibleCreditMoney(
   credits: readonly PendingCredit[],
   levelIdx: number,
   config: BalanceConfig,
 ): number {
-  const floor = config.money.videoMoneyFloors[levelIdx] ?? 0;
+  const level = levelIdx + 1;
   let eligible = 0;
   for (const credit of credits) {
-    if (credit.amount <= 0) continue;
-    if (FULL_XP_CREDIT_SOURCES.has(credit.source)) {
-      eligible += credit.amount;
-    } else if (ABOVE_FLOOR_XP_CREDIT_SOURCES.has(credit.source)) {
-      eligible += Math.max(0, credit.amount - floor);
-    }
+    eligible += computeEligibleXpMoney(credit.source, credit.amount, level, config);
   }
   return eligible;
 }
 
-/** 把上报的经验增量夹进按人口和收入算出的上下限。 */
+/** 把上报的经验增量夹进按人口和收入算出的上下限（起止资金均为负时人口项上限归零）。 */
 export function verifyXpDelta(
   params: {
     reportedXpDelta: number;
     totalPopulation: number;
     cityMoney: number;
+    /** 本批核对后的结束资金；省略时按 `cityMoney` 处理。 */
+    nextMoney?: number;
     onlineHoursMilli: number;
     cappedTotalTax: number;
     newlyAppliedCredits: readonly PendingCredit[];
@@ -196,13 +185,17 @@ export function verifyXpDelta(
   clips: ClipCollector,
 ): { minXpDelta: number; maxXpDelta: number; verifiedXpDelta: number; clippedXp: number } {
   const { config, onlineHoursMilli } = params;
+  const endMoney = params.nextMoney ?? params.cityMoney;
   const popScale = integerSqrt(params.totalPopulation);
   const satMult = config.experience.satisfactionXpMultipliersBps;
-  const maxPopXp = mulDivCeil(popScale * satMult.veryGood, onlineHoursMilli, BPS_SCALE * 1_000);
-  const minPopXp =
-    params.cityMoney >= 0
-      ? mulDivFloor(popScale * satMult.veryPoor, onlineHoursMilli, BPS_SCALE * 1_000)
-      : 0;
+  const allNegative = params.cityMoney < 0 && endMoney < 0;
+  const allNonNegative = params.cityMoney >= 0 && endMoney >= 0;
+  const maxPopXp = allNegative
+    ? 0
+    : mulDivCeil(popScale * satMult.veryGood, onlineHoursMilli, BPS_SCALE * 1_000);
+  const minPopXp = allNonNegative
+    ? mulDivFloor(popScale * satMult.veryPoor, onlineHoursMilli, BPS_SCALE * 1_000)
+    : 0;
 
   const xpEligibleCredits = computeXpEligibleCreditMoney(
     params.newlyAppliedCredits,
@@ -216,7 +209,7 @@ export function verifyXpDelta(
     incomeDenom,
   );
   const maxXpDelta = maxPopXp + maxIncomeXp;
-  const minXpDelta = Math.min(maxXpDelta, minPopXp);
+  const minXpDelta = Math.max(0, Math.min(maxXpDelta, minPopXp));
 
   let verifiedXpDelta = params.reportedXpDelta;
   if (verifiedXpDelta > maxXpDelta) {
@@ -234,17 +227,36 @@ export function verifyXpDelta(
   };
 }
 
+function normalizeWindowTaxToBase(
+  amount: number,
+  mults: BalanceConfig['money']['taxRateMultipliersBps'],
+  tier: PolicyTier,
+  prevTier?: PolicyTier,
+): number {
+  const windowMaxBps = prevTier ? Math.max(mults[prevTier], mults[tier]) : mults[tier];
+  return mulDivFloor(amount, BPS_SCALE, windowMaxBps);
+}
+
 /** 按半衰期更新四类税收的滑动平均，用于离线收益。 */
 export function updateTaxEma(params: {
   prevTaxByClass: TaxByClass;
   prevHoursMilli: number;
   cappedTaxByClass: TaxByClass;
   taxByClass: TaxRateByClass;
+  /** 同步窗口起始时的四类税率档位；每类反归一化取起止窗口最高档位倍率，防止降税窗口放大正常税基。 */
+  prevTaxRateByClass?: TaxRateByClass;
   onlineHoursMilli: number;
   config: BalanceConfig;
 }): { nextVerifiedTaxByClass: TaxByClass; nextVerifiedHoursMilli: number } {
-  const { prevTaxByClass, prevHoursMilli, cappedTaxByClass, taxByClass, onlineHoursMilli, config } =
-    params;
+  const {
+    prevTaxByClass,
+    prevHoursMilli,
+    cappedTaxByClass,
+    taxByClass,
+    prevTaxRateByClass,
+    onlineHoursMilli,
+    config,
+  } = params;
   if (onlineHoursMilli === 0) {
     return {
       nextVerifiedTaxByClass: { ...prevTaxByClass },
@@ -253,23 +265,21 @@ export function updateTaxEma(params: {
   }
   const halfLife = config.money.taxEmaHalfLifeGameHours;
   const mults = config.money.taxRateMultipliersBps;
-  const normalize = (amount: number, tier: PolicyTier): number =>
-    mulDivFloor(amount, BPS_SCALE, mults[tier]);
+  const updateOne = (key: keyof TaxByClass): number =>
+    decayByHalfLife(prevTaxByClass[key], onlineHoursMilli, halfLife) +
+    normalizeWindowTaxToBase(
+      cappedTaxByClass[key],
+      mults,
+      taxByClass[key],
+      prevTaxRateByClass?.[key],
+    );
 
   return {
     nextVerifiedTaxByClass: {
-      residential:
-        decayByHalfLife(prevTaxByClass.residential, onlineHoursMilli, halfLife) +
-        normalize(cappedTaxByClass.residential, taxByClass.residential),
-      commercial:
-        decayByHalfLife(prevTaxByClass.commercial, onlineHoursMilli, halfLife) +
-        normalize(cappedTaxByClass.commercial, taxByClass.commercial),
-      industrial:
-        decayByHalfLife(prevTaxByClass.industrial, onlineHoursMilli, halfLife) +
-        normalize(cappedTaxByClass.industrial, taxByClass.industrial),
-      agricultural:
-        decayByHalfLife(prevTaxByClass.agricultural, onlineHoursMilli, halfLife) +
-        normalize(cappedTaxByClass.agricultural, taxByClass.agricultural),
+      residential: updateOne('residential'),
+      commercial: updateOne('commercial'),
+      industrial: updateOne('industrial'),
+      agricultural: updateOne('agricultural'),
     },
     nextVerifiedHoursMilli:
       decayByHalfLife(prevHoursMilli, onlineHoursMilli, halfLife) + onlineHoursMilli,

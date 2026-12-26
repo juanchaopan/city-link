@@ -347,8 +347,13 @@ function toggleBuiltIntersection(
 ): ToggleIntersectionResult {
   const { session } = rt;
   const state = session.getState();
-  const terrain = session.getTerrainView();
-  const result = toggleIntersectionKind(state, terrain, tileIndex, nowMs, session.getConfig());
+  const result = toggleIntersectionKind(
+    state,
+    session.getTerrainView(),
+    tileIndex,
+    nowMs,
+    session.getConfig(),
+  );
   if (!result.ok) return result;
   finishCommittedAction(rt, result, collectUndoTiles(state, result.undoRecord), nowMs);
   return result;

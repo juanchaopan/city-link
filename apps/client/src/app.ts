@@ -77,6 +77,9 @@ export function createUiActions(
     onRequestNeighbors: fire(() => controller.requestNeighbors()),
     getBuildSyncSink: () => controller.getSyncController() ?? undefined,
     getSimSession: () => controller.getCitySimSession() ?? undefined,
+    getEconomyController: () => controller.getEconomyController() ?? undefined,
+    getLevelController: () => controller.getLevelController() ?? undefined,
+    getMailController: () => controller.getMailController() ?? undefined,
     now: () => platform.now(),
   };
 }

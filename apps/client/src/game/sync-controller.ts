@@ -8,6 +8,7 @@ import type {
   SyncChanges,
   SyncSummaryReport,
   TaxByClass,
+  TaxRateByClass,
 } from '@city-link/protocol';
 import {
   BALANCE_CONFIG_V1,
@@ -17,7 +18,7 @@ import {
   estimateChangesBuildCostFloor,
   type KeptTileCharge,
 } from '@city-link/sim';
-import { type GameClient, GameClientError } from '../net/game-client';
+import { type GameClient, type GameClientError, toGameClientError } from '../net/game-client';
 import {
   createEmptySyncChanges,
   createSyncQueue,
@@ -73,6 +74,7 @@ export interface LocalSyncInput {
   readonly changes?: Partial<SyncChanges>;
   readonly summaryReport?: SyncSummaryReport;
   readonly budgetByService?: BudgetByService;
+  readonly taxByClass?: TaxRateByClass;
   readonly immediateOps?: ImmediateOp[];
   /** 若为 true 且本次入队未在本地待发队列中完全抵消，在线时立即调度一次同步（用于已同步工单的撤销/取消）。 */
   readonly flushImmediately?: boolean;
@@ -121,6 +123,7 @@ export interface SyncControllerOptions {
   readonly getSaveData?: () => CitySaveData;
   readonly getSummaryReport?: () => SyncSummaryReport;
   readonly getBudgetByService?: () => BudgetByService | undefined;
+  readonly getTaxByClass?: () => TaxRateByClass | undefined;
   readonly now?: () => number;
   readonly jitterMs?: (baseDelayMs: number, attempt: number) => number;
   readonly scheduleTimeout?: (fn: () => void, ms: number) => unknown;
@@ -149,6 +152,10 @@ export interface SyncController {
     readonly expenseReported: number;
   }): void;
   recordBudgetByServiceChange(budget: BudgetByService): void;
+  recordTaxByClassChange(taxByClass: TaxRateByClass): void;
+  hasPendingTaxChange(): boolean;
+  recordLocalXpAccrual(xpDelta: number): void;
+  applyExternalCredit(credit: PendingCredit, smooth?: boolean): number;
   syncNow(input?: LocalSyncInput): Promise<void>;
   onHide(): Promise<void>;
   onShow(): Promise<void>;
@@ -179,6 +186,8 @@ interface SyncControllerRuntime {
   sessionId: string | null;
   syncSeq: number;
   creditsApplied: number;
+  readonly appliedOutOfOrderSeqs: Set<number>;
+  fetchingCreditGap: boolean;
   syncIntervalSec: number;
   connectionStatus: ConnectionStatus;
   maintenanceUntil?: string;
@@ -192,7 +201,9 @@ interface SyncControllerRuntime {
   rebuilding: boolean;
   pendingLocalTaxMoney: number;
   pendingLocalExpenseReported: number;
+  pendingLocalXpDelta: number;
   pendingBudgetByService: BudgetByService | null;
+  pendingTaxByClass: TaxRateByClass | null;
   pendingLocalTaxByClass: {
     residential: number;
     commercial: number;
@@ -260,12 +271,6 @@ function publishSnapshot(rt: SyncControllerRuntime): void {
   rt.store.set(next);
 }
 
-function toSyncClientError(error: unknown): GameClientError {
-  if (error instanceof GameClientError) return error;
-  const message = error instanceof Error ? error.message : '同步请求失败';
-  return new GameClientError({ kind: 'network', message, cause: error });
-}
-
 function isControllerDisposed(rt: SyncControllerRuntime): boolean {
   return rt.disposed;
 }
@@ -305,20 +310,62 @@ function mergeChanges(partial?: Partial<SyncChanges>): SyncChanges {
   };
 }
 
+function advanceContiguousCreditsWatermark(rt: SyncControllerRuntime): void {
+  while (rt.appliedOutOfOrderSeqs.has(rt.creditsApplied + 1)) {
+    rt.creditsApplied += 1;
+    rt.appliedOutOfOrderSeqs.delete(rt.creditsApplied);
+  }
+}
+
+async function fetchMissingCredits(rt: SyncControllerRuntime): Promise<void> {
+  if (isControllerDisposed(rt) || rt.fetchingCreditGap || rt.rebuilding) return;
+  if (rt.appliedOutOfOrderSeqs.size === 0) return;
+  const epoch = rt.lifecycleEpoch;
+  rt.fetchingCreditGap = true;
+  try {
+    const fetched = await fetchAllUnappliedCredits(
+      rt.options.client,
+      rt.options.cityId,
+      rt.creditsApplied,
+      [],
+    );
+    if (isControllerDisposed(rt) || rt.lifecycleEpoch !== epoch) return;
+    const beforeSeq = rt.creditsApplied;
+    const added = applyOrderedCredits(rt, fetched, true, false);
+    if (added !== 0 || rt.creditsApplied !== beforeSeq) {
+      rt.saveManager.markDirty();
+      publishSnapshot(rt);
+    }
+  } catch {
+    // 补拉失败时保留安全水位线，等待后续同步或再次入账补齐。
+  } finally {
+    rt.fetchingCreditGap = false;
+  }
+}
+
 function applyOrderedCredits(
   rt: SyncControllerRuntime,
   credits: readonly PendingCredit[],
   smooth: boolean,
+  triggerGapFill = true,
 ): number {
   const sorted = [...credits].sort((a, b) => a.seq - b.seq);
   let totalAdded = 0;
   for (const credit of sorted) {
-    if (credit.seq <= rt.creditsApplied) continue;
+    if (credit.seq <= rt.creditsApplied || rt.appliedOutOfOrderSeqs.has(credit.seq)) continue;
     totalAdded += credit.amount;
-    rt.creditsApplied = credit.seq;
+    if (credit.seq === rt.creditsApplied + 1) {
+      rt.creditsApplied = credit.seq;
+      advanceContiguousCreditsWatermark(rt);
+    } else {
+      rt.appliedOutOfOrderSeqs.add(credit.seq);
+    }
   }
   if (totalAdded !== 0) {
     rt.smoother.applyDelta(totalAdded, rt.now(), { smooth });
+  }
+  if (triggerGapFill && rt.appliedOutOfOrderSeqs.size > 0) {
+    void fetchMissingCredits(rt);
   }
   return totalAdded;
 }
@@ -337,6 +384,13 @@ function resolveBudgetForDraft(
   return input.budgetByService ?? rt.pendingBudgetByService ?? rt.options.getBudgetByService?.();
 }
 
+function resolveTaxByClassForDraft(
+  rt: SyncControllerRuntime,
+  input: LocalSyncInput,
+): TaxRateByClass | undefined {
+  return input.taxByClass ?? rt.pendingTaxByClass ?? rt.options.getTaxByClass?.();
+}
+
 /** 只在本地合并未发队列时用的字段。 */
 function pickRollbackDetails({
   rolledBackForestTiles,
@@ -351,9 +405,11 @@ function pickRollbackDetails({
 function buildDraftFromInput(rt: SyncControllerRuntime, input: LocalSyncInput): SyncBatchDraft {
   const saveHeader = rt.saveManager.getPendingSaveHeader();
   const budgetByService = resolveBudgetForDraft(rt, input);
+  const taxByClass = resolveTaxByClassForDraft(rt, input);
   const optionalFields: Partial<SyncBatchDraft> = {
     ...(input.batchId ? { batchId: input.batchId } : {}),
     ...(budgetByService ? { budgetByService: { ...budgetByService } } : {}),
+    ...(taxByClass ? { taxByClass: { ...taxByClass } } : {}),
     ...(saveHeader ? { saveHeader } : {}),
     ...(input.immediateOps ? { immediateOps: input.immediateOps } : {}),
     ...pickRollbackDetails(input),
@@ -492,7 +548,7 @@ function resolveBaselineInputs(
 }
 
 function routeRebuildError(rt: SyncControllerRuntime, rawError: unknown): void {
-  const clientError = toSyncClientError(rawError);
+  const clientError = toGameClientError(rawError, '同步请求失败');
   if (!clientError.retryable) {
     handleFatalSyncError(rt, clientError);
   } else {
@@ -523,9 +579,9 @@ async function runBaselineRebuild(
 
     rt.smoother.setImmediate(baseMoney + sum);
     rt.creditsApplied = maxSeq;
+    rt.appliedOutOfOrderSeqs.clear();
     clearPendingLocalTax(rt);
     rt.saveManager.saveLocal(save);
-    rt.options.onBaselineLoaded?.(save);
     rt.queue.clear();
     const { configVersion, creditsApplied } = rt;
     const sentAt = rt.now();
@@ -533,6 +589,7 @@ async function runBaselineRebuild(
       createBaselineRebuildDraft({ cityId, configVersion, creditsApplied, sentAt, save, saveHash }),
     );
     publishSnapshot(rt);
+    rt.options.onBaselineLoaded?.(save);
     await rt.queue.flush();
     return !isRunInvalidated(rt, epoch, requireRunning);
   } catch (rawError) {
@@ -605,6 +662,8 @@ function initControllerRuntime(options: SyncControllerOptions): SyncControllerRu
     sessionId: options.sessionId,
     syncSeq: options.syncSeq,
     creditsApplied: options.creditsApplied,
+    appliedOutOfOrderSeqs: new Set<number>(),
+    fetchingCreditGap: false,
     syncIntervalSec,
     connectionStatus: initialStatus,
     maintenanceUntil: options.initialMaintenance?.until,
@@ -616,7 +675,9 @@ function initControllerRuntime(options: SyncControllerOptions): SyncControllerRu
     rebuilding: false,
     pendingLocalTaxMoney: 0,
     pendingLocalExpenseReported: 0,
+    pendingLocalXpDelta: 0,
     pendingBudgetByService: null,
+    pendingTaxByClass: null,
     pendingLocalTaxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
   };
 }
@@ -626,7 +687,9 @@ function hasPendingLocalTax(rt: SyncControllerRuntime): boolean {
   return (
     rt.pendingLocalTaxMoney !== 0 ||
     rt.pendingLocalExpenseReported !== 0 ||
+    rt.pendingLocalXpDelta !== 0 ||
     rt.pendingBudgetByService !== null ||
+    rt.pendingTaxByClass !== null ||
     t.residential !== 0 ||
     t.commercial !== 0 ||
     t.industrial !== 0 ||
@@ -637,7 +700,9 @@ function hasPendingLocalTax(rt: SyncControllerRuntime): boolean {
 function clearPendingLocalTax(rt: SyncControllerRuntime): void {
   rt.pendingLocalTaxMoney = 0;
   rt.pendingLocalExpenseReported = 0;
+  rt.pendingLocalXpDelta = 0;
   rt.pendingBudgetByService = null;
+  rt.pendingTaxByClass = null;
   rt.pendingLocalTaxByClass.residential = 0;
   rt.pendingLocalTaxByClass.commercial = 0;
   rt.pendingLocalTaxByClass.industrial = 0;
@@ -666,6 +731,38 @@ function recordBudgetByServiceChangeInRuntime(
   if (isControllerDisposed(rt)) return;
   rt.pendingBudgetByService = { ...budget };
   rt.saveManager.markDirty();
+}
+
+function recordTaxByClassChangeInRuntime(
+  rt: SyncControllerRuntime,
+  taxByClass: TaxRateByClass,
+): void {
+  if (isControllerDisposed(rt)) return;
+  rt.pendingTaxByClass = { ...taxByClass };
+  rt.saveManager.markDirty();
+}
+
+function recordLocalXpAccrualInRuntime(rt: SyncControllerRuntime, xpDelta: number): void {
+  if (isControllerDisposed(rt)) return;
+  const safeDelta = Math.max(0, Math.trunc(xpDelta));
+  if (safeDelta <= 0) return;
+  rt.pendingLocalXpDelta += safeDelta;
+  rt.saveManager.markDirty();
+}
+
+function applyExternalCreditInRuntime(
+  rt: SyncControllerRuntime,
+  credit: PendingCredit,
+  smooth = true,
+): number {
+  if (isControllerDisposed(rt)) return 0;
+  if (credit.cityId !== undefined && credit.cityId !== rt.options.cityId) return 0;
+  const added = applyOrderedCredits(rt, [credit], smooth);
+  if (added !== 0) {
+    rt.saveManager.markDirty();
+    publishSnapshot(rt);
+  }
+  return added;
 }
 
 function recordLocalTaxAccrualInRuntime(
@@ -701,7 +798,9 @@ function flushPendingTaxIntoQueue(rt: SyncControllerRuntime, enqueueEmptyIfIdle:
       moneyDelta: rt.pendingLocalTaxMoney,
       taxReportedByClass: { ...rt.pendingLocalTaxByClass },
       expenseReported: rt.pendingLocalExpenseReported,
+      xpDelta: rt.pendingLocalXpDelta,
       ...(rt.pendingBudgetByService ? { budgetByService: { ...rt.pendingBudgetByService } } : {}),
+      ...(rt.pendingTaxByClass ? { taxByClass: { ...rt.pendingTaxByClass } } : {}),
     };
     if (
       rt.queue.attachTaxToHeadBatch(taxPayload) ||
@@ -852,6 +951,9 @@ function attachQueueAndCycles(rt: SyncControllerRuntime): {
     if (draft.budgetByService) {
       rt.pendingBudgetByService = null;
     }
+    if (draft.taxByClass) {
+      rt.pendingTaxByClass = null;
+    }
     if (
       input.flushImmediately &&
       parts.length > 0 &&
@@ -923,6 +1025,37 @@ function flushQueueOnResume(rt: SyncControllerRuntime): Promise<void> {
   return rt.queue.resetBackoffAndFlush();
 }
 
+function createLocalAccrualActions(rt: SyncControllerRuntime) {
+  return {
+    recordLocalTaxAccrual: (delta: {
+      readonly moneyDelta: number;
+      readonly taxByClass: TaxByClass;
+    }) => {
+      recordLocalTaxAccrualInRuntime(rt, delta);
+    },
+    recordLocalMaintenanceAccrual: (delta: {
+      readonly moneyDelta: number;
+      readonly expenseReported: number;
+    }) => {
+      recordLocalMaintenanceAccrualInRuntime(rt, delta);
+    },
+    recordBudgetByServiceChange: (budget: BudgetByService) => {
+      recordBudgetByServiceChangeInRuntime(rt, budget);
+    },
+    recordTaxByClassChange: (taxByClass: TaxRateByClass) => {
+      recordTaxByClassChangeInRuntime(rt, taxByClass);
+    },
+    hasPendingTaxChange: () =>
+      rt.pendingTaxByClass !== null ||
+      rt.queue.getPendingBatches().some((batch) => batch.taxByClass !== undefined),
+    recordLocalXpAccrual: (xpDelta: number) => {
+      recordLocalXpAccrualInRuntime(rt, xpDelta);
+    },
+    applyExternalCredit: (credit: PendingCredit, smooth?: boolean) =>
+      applyExternalCreditInRuntime(rt, credit, smooth),
+  };
+}
+
 /** 创建城市同步主控器（周期/退后台同步、离线队列、入账与资金平滑、重建基线与状态快照）。 */
 export function createSyncController(options: SyncControllerOptions): SyncController {
   const rt = initControllerRuntime(options);
@@ -952,15 +1085,7 @@ export function createSyncController(options: SyncControllerOptions): SyncContro
       rt.queue.dispose();
     },
     enqueueLocalChanges,
-    recordLocalTaxAccrual: (delta) => {
-      recordLocalTaxAccrualInRuntime(rt, delta);
-    },
-    recordLocalMaintenanceAccrual: (delta) => {
-      recordLocalMaintenanceAccrualInRuntime(rt, delta);
-    },
-    recordBudgetByServiceChange: (budget) => {
-      recordBudgetByServiceChangeInRuntime(rt, budget);
-    },
+    ...createLocalAccrualActions(rt),
     syncNow,
     onHide: () => runOnHide(rt, syncNow),
     onShow: () => flushQueueOnResume(rt),

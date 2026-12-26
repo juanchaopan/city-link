@@ -15,11 +15,12 @@ interface PlayerOpenidRecord {
 
 interface StoredPlayerRecord extends Omit<
   NewPlayerRecord,
-  'privacy_version' | 'privacy_agreed_at'
+  'privacy_version' | 'privacy_agreed_at' | 'levels_rewarded'
 > {
   _id: string;
   privacy_version?: number;
   privacy_agreed_at?: number | null;
+  levels_rewarded?: number[];
 }
 
 function toPlayerDoc(record: StoredPlayerRecord): PlayerDoc {
@@ -29,7 +30,7 @@ function toPlayerDoc(record: StoredPlayerRecord): PlayerDoc {
     ...fields,
     privacy_version: fields.privacy_version ?? 0,
     privacy_agreed_at: fields.privacy_agreed_at ?? null,
-    levels_rewarded: [...fields.levels_rewarded],
+    levels_rewarded: Array.isArray(fields.levels_rewarded) ? [...fields.levels_rewarded] : [],
   };
 }
 

@@ -4,6 +4,20 @@ import type {
 } from '../../modules/identity/repository/identity-repository';
 import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
 
+function normalizePlayer(player: PlayerDoc): PlayerDoc {
+  const cloned = cloneRecord(player);
+  cloned.levels_rewarded = Array.isArray(cloned.levels_rewarded) ? cloned.levels_rewarded : [];
+  return cloned;
+}
+
+function requirePlayerInMemory(db: MemoryDatabase, playerId: string): PlayerDoc {
+  const player = db.players.get(playerId);
+  if (!player) {
+    throw new Error('玩家档案不存在');
+  }
+  return player;
+}
+
 /** 内存版 identity 仓储，用于浏览器开发后端与单元测试。 */
 export function createMemoryIdentityRepository(
   db: MemoryDatabase = createMemoryDatabase(),
@@ -13,12 +27,12 @@ export function createMemoryIdentityRepository(
       const playerId = db.playerOpenids.get(openidHash);
       if (!playerId) return Promise.resolve(null);
       const player = db.players.get(playerId);
-      return Promise.resolve(player ? cloneRecord(player) : null);
+      return Promise.resolve(player ? normalizePlayer(player) : null);
     },
 
     findPlayerById(playerId) {
       const player = db.players.get(playerId);
-      return Promise.resolve(player ? cloneRecord(player) : null);
+      return Promise.resolve(player ? normalizePlayer(player) : null);
     },
 
     findPlayersByIds(playerIds) {
@@ -28,7 +42,7 @@ export function createMemoryIdentityRepository(
         uniqueIds
           .map((id) => db.players.get(id))
           .filter((player): player is PlayerDoc => player !== undefined)
-          .map(cloneRecord),
+          .map(normalizePlayer),
       );
     },
 
@@ -43,22 +57,23 @@ export function createMemoryIdentityRepository(
     },
 
     updateLastOnlineAt(playerId, lastOnlineAt) {
-      const player = db.players.get(playerId);
-      if (!player) {
-        return Promise.reject(new Error('玩家档案不存在'));
+      try {
+        requirePlayerInMemory(db, playerId).last_online_at = lastOnlineAt;
+        return Promise.resolve();
+      } catch (error) {
+        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
       }
-      player.last_online_at = lastOnlineAt;
-      return Promise.resolve();
     },
 
     updatePrivacyAgreement(playerId, version, agreedAt) {
-      const player = db.players.get(playerId);
-      if (!player) {
-        return Promise.reject(new Error('玩家档案不存在'));
+      try {
+        const player = requirePlayerInMemory(db, playerId);
+        player.privacy_version = version;
+        player.privacy_agreed_at = agreedAt;
+        return Promise.resolve();
+      } catch (error) {
+        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
       }
-      player.privacy_version = version;
-      player.privacy_agreed_at = agreedAt;
-      return Promise.resolve();
     },
   };
 }

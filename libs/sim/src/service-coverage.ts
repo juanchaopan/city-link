@@ -30,6 +30,7 @@ import {
   hasStateRewardBuilding,
   i32At,
   i8At,
+  isOperationalStatusCode,
   ORTHO_DX,
   ORTHO_DY,
   sumStateRewardAddBonus,
@@ -40,7 +41,6 @@ import type { BuildingDenseIndex, RoadTileGraphLookup } from './sim-helpers';
 import {
   BUILDING_SERVICE_FLAG,
   getRoadSegmentTiles,
-  OBJECT_STATUS_CODE,
   SERVICE_COVERAGE_BIT,
   SIM_MAP_SIZE,
   SIM_TILE_COUNT,
@@ -159,6 +159,12 @@ export interface CityMaintenanceBreakdown {
   readonly dailyParks: number;
   readonly dailyWaste: number;
   readonly dailyTransport: number;
+  /** 交通设施里归属道路类的日维护费（匝道、立交）。 */
+  readonly dailyRoadTransport: number;
+  /** 交通设施里归属铁路类的日维护费（货运站、客运站）。 */
+  readonly dailyRailTransport: number;
+  /** 交通设施里归属公交地铁与枢纽类的日维护费（地铁站、公交站、码头、机场、国际港）。 */
+  readonly dailyTransitTransport: number;
   readonly dailyRegularBeforeDiscount: number;
   readonly dailyRegularAfterDiscount: number;
   readonly dailyRewards: number;
@@ -623,6 +629,46 @@ function isHouseEligibleForCircle(
   return isRectCenterInCircleFast(b, circle);
 }
 
+function addHousePopToActiveCircles(
+  b: SyncBuilding,
+  bits: number,
+  pop: number,
+  circles: readonly ActiveServiceCircle[],
+  out: Map<number, number>,
+): void {
+  for (const c of circles) {
+    if ((bits & c.bldgFlag) !== 0 && isRectCenterInCircleFast(b, c)) {
+      out.set(c.facilityId, (out.get(c.facilityId) ?? 0) + pop);
+    }
+  }
+}
+
+/** 一次遍历住宅按已缓存 `activeCircles` 聚合各在用连路公共服务设施的覆盖人口。 */
+export function computeCoveredPopulationByPublicServiceFacility(
+  state: CitySimState,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): Map<number, number> {
+  ensureServiceCoverageFresh(state, config);
+  const cache = getOrCreateServiceCache(state);
+  const out = new Map<number, number>();
+  const denseFlags = cache.hasAnyCoveredService ? cache.densePublicFlags : null;
+  if (cache.activeCircles.length === 0 || !denseFlags) return out;
+
+  const index = getBuildingDenseIndex(state);
+  const all = index.all;
+  const resSlots = index.residentialSlots;
+  for (let i = 0; i < resSlots.length; i++) {
+    const slot = i32At(resSlots, i);
+    const bits = u16At(denseFlags, slot);
+    const b = bits !== 0 ? all[slot] : undefined;
+    if (!b) continue;
+    const pop =
+      b.residentsByEdu[0] + b.residentsByEdu[1] + b.residentsByEdu[2] + b.residentsByEdu[3];
+    if (pop > 0) addHousePopToActiveCircles(b, bits, pop, cache.activeCircles, out);
+  }
+  return out;
+}
+
 /** 按当前实时住宅人口查询单座公共服务设施的覆盖栋数、覆盖人口与连路状态（供 E4 气泡展示）。 */
 export function getPublicServiceFacilityStats(
   state: CitySimState,
@@ -962,18 +1008,10 @@ export function getDisconnectedFacilityIds(
   return Array.from(disconnected).sort((a, b) => a - b);
 }
 
-function isRoadSlotOperationalCode(statusCode: number): boolean {
-  return (
-    statusCode === OBJECT_STATUS_CODE.ACTIVE ||
-    statusCode === OBJECT_STATUS_CODE.UPGRADING ||
-    statusCode === OBJECT_STATUS_CODE.DEMOLISHING
-  );
-}
-
 function sumOperationalRoadsDailyMaintenance(state: CitySimState, config: BalanceConfig): number {
   const { roads } = state;
   const operational = Array.from({ length: roads.count }, (_, slot) => slot)
-    .filter((slot) => isRoadSlotOperationalCode(roads.status[slot] ?? 0))
+    .filter((slot) => isOperationalStatusCode(roads.status[slot] ?? 0))
     .map((slot) => ({
       grade: decodeRoadGrade(roads.grade[slot] ?? 0),
       elevated: roads.elevated[slot] !== 0,
@@ -1028,37 +1066,102 @@ function buildPublicServiceMaintenanceDetails(
   return { details, totalDaily };
 }
 
-function sumNonPublicFacilityDailyMaintenance(
-  state: CitySimState,
-  config: BalanceConfig,
-): {
+/** C1/C2a 展示与 24h 账本共用的 7 类维护费固定键顺序。 */
+export const MAINTENANCE_CATEGORIES = [
+  'roads',
+  'rail',
+  'transit',
+  'utilities',
+  'publicServices',
+  'wasteAndPark',
+  'rewardBuildings',
+] as const;
+
+/** 7 类维护费分项键名。 */
+export type MaintenanceCategory = (typeof MAINTENANCE_CATEGORIES)[number];
+
+const ROAD_TRANSPORT_SUBTYPES = new Set(['ramp', 'interchange']);
+const RAIL_TRANSPORT_SUBTYPES = new Set([
+  'railFreightStation',
+  'rail_freight_station',
+  'railPassengerStation',
+  'rail_passenger_station',
+]);
+
+/** 将单个设施对象归类到 7 类维护费分项之一。 */
+export function classifyFacilityMaintenanceCategory(
+  fac: Pick<SyncFacilityObject, 'kind' | 'subtype'>,
+): MaintenanceCategory {
+  if (fac.kind === 'utility_plant') return 'utilities';
+  if (fac.kind === 'public_service') return 'publicServices';
+  if (fac.kind === 'park' || fac.kind === 'waste_site') return 'wasteAndPark';
+  if (fac.kind === 'reward_building') return 'rewardBuildings';
+  if (ROAD_TRANSPORT_SUBTYPES.has(fac.subtype)) return 'roads';
+  if (RAIL_TRANSPORT_SUBTYPES.has(fac.subtype)) return 'rail';
+  return 'transit';
+}
+
+interface NonPublicMaintSums {
   dailyUtilities: number;
   dailyParks: number;
   dailyWaste: number;
-  dailyTransport: number;
+  dailyRoadTransport: number;
+  dailyRailTransport: number;
+  dailyTransitTransport: number;
   dailyRewards: number;
-} {
-  let dailyUtilities = 0;
-  let dailyParks = 0;
-  let dailyWaste = 0;
-  let dailyTransport = 0;
-  let dailyRewards = 0;
+}
+
+function accumulateNonPublicFacility(
+  fac: SyncFacilityObject,
+  daily: number,
+  sums: NonPublicMaintSums,
+): void {
+  const category = classifyFacilityMaintenanceCategory(fac);
+  if (category === 'utilities') sums.dailyUtilities += daily;
+  else if (category === 'wasteAndPark') {
+    if (fac.kind === 'park') sums.dailyParks += daily;
+    else sums.dailyWaste += daily;
+  } else if (category === 'rewardBuildings') sums.dailyRewards += daily;
+  else if (category === 'roads') sums.dailyRoadTransport += daily;
+  else if (category === 'rail') sums.dailyRailTransport += daily;
+  else sums.dailyTransitTransport += daily;
+}
+
+function sumNonPublicFacilityDailyMaintenance(
+  state: CitySimState,
+  config: BalanceConfig,
+): NonPublicMaintSums & { dailyTransport: number } {
+  const sums: NonPublicMaintSums = {
+    dailyUtilities: 0,
+    dailyParks: 0,
+    dailyWaste: 0,
+    dailyRoadTransport: 0,
+    dailyRailTransport: 0,
+    dailyTransitTransport: 0,
+    dailyRewards: 0,
+  };
   const idleStationIds = collectIdleMetroStationIds(state);
 
   for (const fac of state.facilities.values()) {
     if (!isObjectOperational(fac.status) || fac.kind === 'public_service') continue;
     if (idleStationIds.has(fac.id)) continue;
-    const daily = getFacilityDailyMaintenance(fac, state.budgetByService, config);
-    if (fac.kind === 'utility_plant') dailyUtilities += daily;
-    else if (fac.kind === 'park') dailyParks += daily;
-    else if (fac.kind === 'waste_site') dailyWaste += daily;
-    else if (fac.kind === 'reward_building') dailyRewards += daily;
-    else dailyTransport += daily;
+    accumulateNonPublicFacility(
+      fac,
+      getFacilityDailyMaintenance(fac, state.budgetByService, config),
+      sums,
+    );
   }
-  return { dailyUtilities, dailyParks, dailyWaste, dailyTransport, dailyRewards };
+  return {
+    ...sums,
+    dailyTransport: sums.dailyRoadTransport + sums.dailyRailTransport + sums.dailyTransitTransport,
+  };
 }
 
-function getCivicDiscountBps(state: CitySimState, config: BalanceConfig): number {
+/** 查询当前市政服务中心对常规维护费的万分比折扣系数（默认 10_000，生效后 8_000）。 */
+export function getCivicDiscountBps(
+  state: CitySimState,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
   return hasStateRewardBuilding(state, 'civic_service_center', config)
     ? getStateRewardMultiplyBps(state, 'city_regular_maintenance', config)
     : BPS_SCALE;
@@ -1112,6 +1215,9 @@ export function computeCityMaintenanceBreakdown(
     dailyParks: nonPub.dailyParks,
     dailyWaste: nonPub.dailyWaste,
     dailyTransport: nonPub.dailyTransport,
+    dailyRoadTransport: nonPub.dailyRoadTransport,
+    dailyRailTransport: nonPub.dailyRailTransport,
+    dailyTransitTransport: nonPub.dailyTransitTransport,
     dailyRegularBeforeDiscount,
     dailyRegularAfterDiscount,
     dailyRewards: nonPub.dailyRewards,
@@ -1121,44 +1227,65 @@ export function computeCityMaintenanceBreakdown(
   };
 }
 
+/** 批量查询单座设施维护费时可复用的预计算上下文（避免循环内重复全城扫描）。 */
+export interface FacilityMaintenancePrecomputed {
+  readonly civicDiscountBps?: number;
+  readonly idleMetroStationIds?: ReadonlySet<number>;
+  readonly publicServiceCoveredPop?: ReadonlyMap<number, number>;
+}
+
 /** 单座公共服务的固定费加覆盖人口费，乘预算倍率。 */
 function getPublicServiceDailyMaintenance(
   state: CitySimState,
   fac: SyncFacilityObject,
   config: BalanceConfig,
+  coveredPopMap?: ReadonlyMap<number, number>,
 ): number {
   const key = normalizePublicServiceSubtype(fac.subtype);
   if (!key) return 0;
   const cfg = config.money.publicServices[key];
   const group = getPublicServiceBudgetGroup(key);
   const budgetMultBps = config.money.budgetMaintMultipliersBps[state.budgetByService[group]];
-  const stats = getPublicServiceFacilityStats(state, fac.id, config);
-  const raw =
-    cfg.fixedDailyMaintenance + (stats?.coveredPopulation ?? 0) * cfg.perCoveredPopDailyMaintenance;
+  const coveredPop = coveredPopMap
+    ? (coveredPopMap.get(fac.id) ?? 0)
+    : (getPublicServiceFacilityStats(state, fac.id, config)?.coveredPopulation ?? 0);
+  const raw = cfg.fixedDailyMaintenance + coveredPop * cfg.perCoveredPopDailyMaintenance;
   return mulDivFloor(raw, budgetMultBps, BPS_SCALE);
 }
 
-/** 计算单座设施当前生效的日维护费（分/游戏日，供 E4/E7/E9/E11/E12 气泡展示）。 */
+function isIdleMetroStation(
+  state: CitySimState,
+  fac: SyncFacilityObject,
+  precomputed?: FacilityMaintenancePrecomputed,
+): boolean {
+  if (!isMetroStationFacility(fac)) return false;
+  const idleIds = precomputed?.idleMetroStationIds ?? collectIdleMetroStationIds(state);
+  return idleIds.has(fac.id);
+}
+
+/** 计算单座设施当前生效的日维护费（分/游戏日，供 E4/E7/E9/E11/E12 气泡与 C2a 列表展示）。 */
 export function getFacilityEffectiveDailyMaintenance(
   state: CitySimState,
   facilityId: number,
   config: BalanceConfig = BALANCE_CONFIG_V1,
+  precomputed?: FacilityMaintenancePrecomputed,
 ): number {
   const fac = state.facilities.get(facilityId);
   if (!fac || !isObjectOperational(fac.status)) return 0;
   if (fac.kind === 'reward_building') {
     return getFacilityDailyMaintenance(fac, state.budgetByService, config);
   }
-  if (isMetroStationFacility(fac) && collectIdleMetroStationIds(state).has(fac.id)) return 0;
+  if (isIdleMetroStation(state, fac, precomputed)) return 0;
   const base =
     fac.kind === 'public_service'
-      ? getPublicServiceDailyMaintenance(state, fac, config)
+      ? getPublicServiceDailyMaintenance(state, fac, config, precomputed?.publicServiceCoveredPop)
       : getFacilityDailyMaintenance(fac, state.budgetByService, config);
-  return mulDivFloor(base, getCivicDiscountBps(state, config), BPS_SCALE);
+  const discountBps = precomputed?.civicDiscountBps ?? getCivicDiscountBps(state, config);
+  return mulDivFloor(base, discountBps, BPS_SCALE);
 }
 
-/** 市政厅是否已连路生效（解锁四类分开调税）。 */
-export function isSplitTaxUnlocked(
+/** 判断城市是否拥有在用且已连路的市政厅（`city_hall`），决定是否允许四类税率分开调整。 */
+export function hasActiveCityHall(
   state: CitySimState,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): boolean {

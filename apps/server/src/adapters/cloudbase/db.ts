@@ -143,6 +143,25 @@ export function fromStoredDoc<T extends { id: string }>(record: StoredDoc<T>): T
   return { id: _id, ...rest } as unknown as T;
 }
 
+const DEFAULT_TX_RETRIES = 3;
+
+/** 执行云数据库事务，在主键重复或写冲突时自动重试指定次数。 */
+export async function runWithTxRetries<T>(
+  fn: () => Promise<T>,
+  maxRetries = DEFAULT_TX_RETRIES,
+): Promise<T> {
+  for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (!isDuplicateKeyOrConflictError(error) || attempt + 1 >= maxRetries) {
+        throw error;
+      }
+    }
+  }
+  throw new Error('事务重试耗尽');
+}
+
 /** 安全按主键读取单个文档，不存在时返回 null。 */
 export async function getDocOrNull<T>(docRef: CloudbaseDocument): Promise<T | null> {
   try {

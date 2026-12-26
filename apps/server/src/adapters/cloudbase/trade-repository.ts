@@ -1,7 +1,18 @@
+import type { MailCategory, MailPayload } from '@city-link/protocol';
 import type { CityDoc, CityInboxDoc } from '../../modules/city/repository/city-repository';
+import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
+import {
+  AppError,
+  isCityEndedOrEnding,
+  normalizeMailCategory,
+  normalizeMailKind,
+  type ServerMailDoc,
+} from '../../modules/shared';
 import type {
   AdGrantDoc,
   CitySyncGuard,
+  ClaimLevelRewardTxInput,
+  ClaimLevelRewardTxResult,
   CreateOfflineClaimTxInput,
   CreateOfflineClaimTxResult,
   CreditCounterDoc,
@@ -13,6 +24,7 @@ import type {
   GrantCreditTxResult,
   OfflineClaimDoc,
   RegionResultDoc,
+  RewardDoc,
   TradeRepository,
   TransferTollTxInput,
   TransferTollTxResult,
@@ -22,14 +34,40 @@ import {
   fromStoredDoc,
   getDatabase,
   getDocOrNull,
-  isDuplicateKeyOrConflictError,
+  runWithTxRetries,
   toStoredDoc,
   type CloudbaseDatabase,
   type CloudbaseTransaction,
   type StoredDoc,
 } from './db';
 
-const MAX_TX_RETRIES = 3;
+interface StoredMailRecord {
+  _id: string;
+  player_id: string;
+  city_id?: string | null;
+  category: MailCategory | 'action_required';
+  kind: string;
+  payload: Record<string, unknown>;
+  created_at: number;
+  read_at: number | null;
+  resolved_at: number | null;
+  expires_at: number | null;
+}
+
+function toServerMailDoc(record: StoredMailRecord): ServerMailDoc {
+  return {
+    id: record._id,
+    player_id: record.player_id,
+    city_id: record.city_id ?? null,
+    category: normalizeMailCategory(record.category),
+    kind: normalizeMailKind(record.kind),
+    payload: record.payload as MailPayload,
+    created_at: record.created_at,
+    read_at: record.read_at,
+    resolved_at: record.resolved_at,
+    expires_at: record.expires_at,
+  };
+}
 
 async function verifyCityGuardInTx(
   tx: CloudbaseTransaction,
@@ -94,19 +132,6 @@ async function insertCreditInTx(
     .doc(params.cityId)
     .update({ data: { credit_seq: seq, ...params.inboxExtraData } });
   return { created: true, credit };
-}
-
-async function runWithTxRetries<T>(fn: () => Promise<T>): Promise<T> {
-  for (let attempt = 0; attempt < MAX_TX_RETRIES; attempt += 1) {
-    try {
-      return await fn();
-    } catch (error) {
-      if (!isDuplicateKeyOrConflictError(error) || attempt + 1 >= MAX_TX_RETRIES) {
-        throw error;
-      }
-    }
-  }
-  throw new Error('事务重试耗尽');
 }
 
 async function grantCreditInCloudbase(
@@ -277,32 +302,194 @@ async function findLatestRegionResultInCloudbase(
   return first ? fromStoredDoc(first) : null;
 }
 
-/** 微信云数据库版 trade 仓储：所有入账与过路费划转均使用 doc() 事务保证幂等与连续序号。 */
+async function resolveActiveCityInboxInTx(
+  tx: CloudbaseTransaction,
+  playerId: string,
+): Promise<{ activeCityId: string | null; activeInbox: StoredDoc<CityInboxDoc> | null }> {
+  const player = await getDocOrNull<StoredDoc<PlayerDoc>>(tx.collection('player').doc(playerId));
+  const cityId = player?.city_id ?? null;
+  if (!cityId) return { activeCityId: null, activeInbox: null };
+  const city = await getDocOrNull<StoredDoc<CityDoc>>(tx.collection('city').doc(cityId));
+  if (isCityEndedOrEnding(city)) return { activeCityId: null, activeInbox: null };
+  const activeInbox = await getDocOrNull<StoredDoc<CityInboxDoc>>(
+    tx.collection('city_inbox').doc(cityId),
+  );
+  return { activeCityId: cityId, activeInbox };
+}
+
+async function resolveAlreadyClaimedInTx(params: {
+  tx: CloudbaseTransaction;
+  input: ClaimLevelRewardTxInput;
+  reward: StoredDoc<RewardDoc>;
+  mail: StoredMailRecord;
+  activeCityId: string | null;
+  activeInbox: StoredDoc<CityInboxDoc> | null;
+}): Promise<ClaimLevelRewardTxResult> {
+  const { tx, input, reward, mail, activeCityId, activeInbox } = params;
+  const creditId = `level_reward:${input.mailId}`;
+  const existingCredit = await getDocOrNull<StoredDoc<CreditDoc>>(
+    tx.collection('credit').doc(creditId),
+  );
+  if (!existingCredit) {
+    throw new AppError('INTERNAL', '升级奖励入账记录缺失');
+  }
+  let mailVersion = activeInbox?.mail_version ?? 0;
+  let finalMail = mail;
+  if (mail.resolved_at === null) {
+    const resolvedAt = input.nowMs;
+    const readAt = mail.read_at ?? input.nowMs;
+    const expiresAt = mail.expires_at ?? input.mailExpiresAt;
+    await tx
+      .collection('mail')
+      .doc(input.mailId)
+      .update({ data: { resolved_at: resolvedAt, read_at: readAt, expires_at: expiresAt } });
+    finalMail = { ...mail, resolved_at: resolvedAt, read_at: readAt, expires_at: expiresAt };
+    if (activeCityId && activeInbox) {
+      mailVersion += 1;
+      await tx
+        .collection('city_inbox')
+        .doc(activeCityId)
+        .update({ data: { mail_version: mailVersion } });
+    }
+  }
+  return {
+    alreadyClaimed: true,
+    reward: fromStoredDoc(reward),
+    credit: fromStoredDoc(existingCredit),
+    mail: toServerMailDoc(finalMail),
+    mailVersion,
+  };
+}
+
+function buildResolvedMailTimestamps(mail: StoredMailRecord, input: ClaimLevelRewardTxInput) {
+  return {
+    resolved_at: mail.resolved_at ?? input.nowMs,
+    read_at: mail.read_at ?? input.nowMs,
+    expires_at: mail.expires_at ?? input.mailExpiresAt,
+  };
+}
+
+function resolveUnclaimedMailVersion(
+  activeInbox: StoredDoc<CityInboxDoc> | null,
+  mailVersionBumped: boolean,
+  nextMailVersion: number,
+): number {
+  if (!activeInbox) return 0;
+  return mailVersionBumped ? nextMailVersion : activeInbox.mail_version;
+}
+
+async function claimUnclaimedRewardInTx(params: {
+  tx: CloudbaseTransaction;
+  input: ClaimLevelRewardTxInput;
+  reward: StoredDoc<RewardDoc>;
+  mail: StoredMailRecord;
+  activeCityId: string;
+  activeInbox: StoredDoc<CityInboxDoc> | null;
+}): Promise<ClaimLevelRewardTxResult> {
+  const { tx, input, reward, mail, activeCityId, activeInbox } = params;
+  const nextMailVersion = (activeInbox?.mail_version ?? 0) + 1;
+  const creditRes = await insertCreditInTx(tx, {
+    cityId: activeCityId,
+    source: 'level_reward',
+    sourceId: input.mailId,
+    amount: reward.money,
+    gameDate: input.gameDate,
+    nowMs: input.nowMs,
+    inboxExtraData: activeInbox ? { mail_version: nextMailVersion } : undefined,
+  });
+  const mailUnresolved = mail.resolved_at === null;
+  if (!creditRes.created && activeInbox && mailUnresolved) {
+    await tx
+      .collection('city_inbox')
+      .doc(activeCityId)
+      .update({ data: { mail_version: nextMailVersion } });
+  }
+  const creditedCityId = creditRes.created ? activeCityId : creditRes.credit.city_id;
+  const mailPatch = buildResolvedMailTimestamps(mail, input);
+  await tx
+    .collection('reward')
+    .doc(input.mailId)
+    .update({ data: { claimed_at: input.nowMs, credited_city_id: creditedCityId } });
+  await tx.collection('mail').doc(input.mailId).update({ data: mailPatch });
+  return {
+    alreadyClaimed: !creditRes.created,
+    reward: {
+      ...fromStoredDoc(reward),
+      claimed_at: input.nowMs,
+      credited_city_id: creditedCityId,
+    },
+    credit: creditRes.credit,
+    mail: toServerMailDoc({ ...mail, ...mailPatch }),
+    mailVersion: resolveUnclaimedMailVersion(
+      activeInbox,
+      creditRes.created || mailUnresolved,
+      nextMailVersion,
+    ),
+  };
+}
+
+async function runClaimLevelRewardInTx(
+  tx: CloudbaseTransaction,
+  input: ClaimLevelRewardTxInput,
+): Promise<ClaimLevelRewardTxResult> {
+  const reward = await getDocOrNull<StoredDoc<RewardDoc>>(
+    tx.collection('reward').doc(input.mailId),
+  );
+  if (reward?.player_id !== input.playerId) {
+    throw new AppError('NOT_FOUND', '升级奖励不存在');
+  }
+  const mail = await getDocOrNull<StoredMailRecord>(tx.collection('mail').doc(input.mailId));
+  if (mail?.player_id !== input.playerId) {
+    throw new AppError('NOT_FOUND', '站内信不存在');
+  }
+  const { activeCityId, activeInbox } = await resolveActiveCityInboxInTx(tx, input.playerId);
+  if (reward.claimed_at !== null) {
+    return resolveAlreadyClaimedInTx({ tx, input, reward, mail, activeCityId, activeInbox });
+  }
+  if (!activeCityId) {
+    throw new AppError('CITY_ENDED', '城市已结束');
+  }
+  return claimUnclaimedRewardInTx({ tx, input, reward, mail, activeCityId, activeInbox });
+}
+
+async function claimLevelRewardInCloudbase(
+  db: CloudbaseDatabase,
+  input: ClaimLevelRewardTxInput,
+): Promise<ClaimLevelRewardTxResult> {
+  return runWithTxRetries(() => db.runTransaction((tx) => runClaimLevelRewardInTx(tx, input)));
+}
+
+async function listCreditsInCloudbase(
+  db: CloudbaseDatabase,
+  cityId: string,
+  afterSeq: number,
+  limit: number,
+) {
+  const [creditsRes, inboxDoc, counterDoc] = await Promise.all([
+    db
+      .collection('credit')
+      .where({ city_id: cityId, seq: db.command.gt(afterSeq) })
+      .orderBy('seq', 'asc')
+      .limit(limit)
+      .get<StoredDoc<CreditDoc>>(),
+    getDocOrNull<StoredDoc<CityInboxDoc>>(db.collection('city_inbox').doc(cityId)),
+    getDocOrNull<StoredDoc<CreditCounterDoc>>(db.collection('credit_counter').doc(cityId)),
+  ]);
+  const credits = creditsRes.data.map(fromStoredDoc);
+  const lastPageSeq = credits[credits.length - 1]?.seq ?? 0;
+  const counterSeq = Math.max(0, (counterDoc?.next_seq ?? 1) - 1);
+  return {
+    credits,
+    latestSeq: Math.max(inboxDoc?.credit_seq ?? 0, counterSeq, lastPageSeq),
+  };
+}
+
+/** 微信云数据库版 trade 仓储：所有入账、升级奖励与过路费划转均使用 doc() 事务保证幂等与连续序号。 */
 export function createCloudbaseTradeRepository(): TradeRepository {
   return {
     grantCreditIdempotent: (input) => grantCreditInCloudbase(getDatabase(), input),
-
-    async listCredits(cityId, afterSeq, limit) {
-      const db = getDatabase();
-      const [creditsRes, inboxDoc, counterDoc] = await Promise.all([
-        db
-          .collection('credit')
-          .where({ city_id: cityId, seq: db.command.gt(afterSeq) })
-          .orderBy('seq', 'asc')
-          .limit(limit)
-          .get<StoredDoc<CreditDoc>>(),
-        getDocOrNull<StoredDoc<CityInboxDoc>>(db.collection('city_inbox').doc(cityId)),
-        getDocOrNull<StoredDoc<CreditCounterDoc>>(db.collection('credit_counter').doc(cityId)),
-      ]);
-      const credits = creditsRes.data.map(fromStoredDoc);
-      const lastPageSeq = credits[credits.length - 1]?.seq ?? 0;
-      const counterSeq = Math.max(0, (counterDoc?.next_seq ?? 1) - 1);
-      return {
-        credits,
-        latestSeq: Math.max(inboxDoc?.credit_seq ?? 0, counterSeq, lastPageSeq),
-      };
-    },
-
+    listCredits: (cityId, afterSeq, limit) =>
+      listCreditsInCloudbase(getDatabase(), cityId, afterSeq, limit),
     createOfflineClaimWithCredit: (input) => createOfflineClaimInCloudbase(getDatabase(), input),
     transferTollToCredit: (input) => transferTollInCloudbase(getDatabase(), input),
 
@@ -342,5 +529,6 @@ export function createCloudbaseTradeRepository(): TradeRepository {
 
     findLatestRegionResult: (regionId, gameDate) =>
       findLatestRegionResultInCloudbase(getDatabase(), regionId, gameDate),
+    claimLevelRewardTransaction: (input) => claimLevelRewardInCloudbase(getDatabase(), input),
   };
 }

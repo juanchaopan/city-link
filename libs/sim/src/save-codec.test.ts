@@ -2,6 +2,12 @@ import { gunzipSync, gzipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
 import { ByteWriter, readSections, writeSection } from './binary-io';
 import {
+  createDefaultEconomyProgress,
+  decodeEconomyProgressSection,
+  encodeEconomyProgressSection,
+} from './codec-economy';
+import { decodeLocalMailSection, encodeLocalMailSection } from './codec-local-mail';
+import {
   createDefaultBudgetByService,
   createDefaultServiceGrace,
   decodeBuildingRuntimeSection,
@@ -55,7 +61,7 @@ import { TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
 import { createEmptyTrafficState } from './traffic-state';
 import { applyZoneBrush, applyZoneOrBuildingDemolish } from './zone-actions';
 
-const LAST_SECTION_BY_VERSION = { 1: 7, 2: 9, 3: 11, 4: 12 } as const;
+const LAST_SECTION_BY_VERSION = { 1: 7, 2: 9, 3: 11, 4: 12, 5: 14 } as const;
 
 /** 用一份当前版本存档的头和指定的段重新打包，长度和 CRC 都按新负载算好。 */
 function repackSave(
@@ -1039,7 +1045,7 @@ describe('save-codec（CTSV 当前版本与旧版本兼容）', () => {
   });
 
   it('CTSV v5 往返保留线路、改线中的原线路和交通进度；缺段 13/14 的 v4 存档按没有线路、零负荷恢复', () => {
-    expect(SAVE_SCHEMA_VERSION).toBe(5);
+    expect(SAVE_SCHEMA_VERSION).toBe(6);
     const state = createCitySimState();
     const original = {
       id: 60,
@@ -1115,5 +1121,149 @@ describe('save-codec（CTSV 当前版本与旧版本兼容）', () => {
     expect([...restored.pendingRails.keys()]).toEqual([2]);
     expect(restored.railGrid).toEqual(state.railGrid);
     expect(restored.railGrid[901]).toBe(2);
+  });
+
+  it('CTSV v6 往返保留经济进度、破产本地计时、24h 账本与本城通知信，兼容读取 v1–v5 补默认值并校验越界与尾随字节', () => {
+    const state = createCitySimState({ level: 4, money: -20_000_000 });
+    state.xp = 260_000;
+    state.xpTotal = 310_000;
+    state.xpLevelAt = [0, 1_000, 2_000, 3_000, 4_000, 0, 0, 0, 0, 0];
+    state.bankruptSince = 1_700_000_000_000;
+    state.bankruptDeadline = 1_700_043_200_000;
+    state.bankruptOnlineLeftSec = 1_200;
+    state.recentHourlyLedger = [
+      {
+        gameHour: 10,
+        residentialTax: 1_000,
+        commercialTax: 2_000,
+        industrialTax: 3_000,
+        agriculturalTax: 400,
+        toll: 500,
+        roads: 100,
+        rail: 200,
+        transit: 300,
+        utilities: 400,
+        publicServices: 500,
+        wasteAndPark: 50,
+        rewardBuildings: 1_000,
+        endMoney: -20_000_000,
+      },
+    ];
+    state.localMails = [
+      {
+        id: 'local_build_1',
+        kind: 'build_complete',
+        title: '国内机场完工',
+        targetX: 120,
+        targetY: 88,
+        createdAt: 1_700_000_010_000,
+        readAt: null,
+        expiresAt: 1_702_592_010_000,
+      },
+      {
+        id: 'local_bankrupt_1',
+        kind: 'bankruptcy_protection',
+        title: '城市进入破产保护',
+        createdAt: 1_700_000_020_000,
+        readAt: 1_700_000_030_000,
+        expiresAt: 1_702_592_020_000,
+      },
+    ];
+
+    const { bytes } = encodeCitySave(exportCitySave(state));
+    const decoded = decodeCitySave(bytes);
+    expect(decoded.header.schemaVersion).toBe(6);
+    const restored = loadCitySaveIntoState(decoded, BALANCE_CONFIG_V1, 4);
+    expect(restored.xp).toBe(state.xp);
+    expect(restored.xpTotal).toBe(state.xpTotal);
+    expect(restored.xpLevelAt).toEqual(state.xpLevelAt);
+    expect(restored.bankruptSince).toBe(state.bankruptSince);
+    expect(restored.bankruptDeadline).toBe(state.bankruptDeadline);
+    expect(restored.bankruptOnlineLeftSec).toBe(state.bankruptOnlineLeftSec);
+    expect(restored.recentHourlyLedger).toEqual(state.recentHourlyLedger);
+    expect(restored.localMails).toEqual(state.localMails);
+
+    // 降级为 v1–v5（不含段 18/19）均能正常解码并填充默认空值
+    for (const ver of [1, 2, 3, 4, 5] as const) {
+      const legacyDecoded = decodeCitySave(downgradeSave(bytes, ver));
+      expect(legacyDecoded.economyProgress).toEqual(createDefaultEconomyProgress());
+      expect(legacyDecoded.localMails).toEqual([]);
+      const legacyState = loadCitySaveIntoState(legacyDecoded, BALANCE_CONFIG_V1, 4);
+      expect(legacyState.xpTotal).toBe(0);
+      expect(legacyState.xpLevelAt).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      expect(legacyState.bankruptSince).toBeNull();
+      expect(legacyState.recentHourlyLedger).toEqual([]);
+      expect(legacyState.localMails).toEqual([]);
+    }
+
+    // 自称 v6 却缺少段 18 或段 19 必须拒绝
+    const missingEcon = repackSave(bytes, SAVE_SCHEMA_VERSION, (sections) =>
+      Array.from(sections).filter(([id]) => id !== 18),
+    );
+    expect(() => decodeCitySave(missingEcon)).toThrow(/section/i);
+    const missingMail = repackSave(bytes, SAVE_SCHEMA_VERSION, (sections) =>
+      Array.from(sections).filter(([id]) => id !== 19),
+    );
+    expect(() => decodeCitySave(missingMail)).toThrow(/section/i);
+
+    // 段 18 与段 19 边界与尾随字节校验
+    const validEcon = encodeEconomyProgressSection(createDefaultEconomyProgress());
+    expect(() => decodeEconomyProgressSection(withTrailingByte(validEcon))).toThrow(/Trailing/i);
+    expect(() =>
+      encodeEconomyProgressSection({
+        ...createDefaultEconomyProgress(),
+        xpLevelAt: [0, 0],
+      }),
+    ).toThrow(/length 10/i);
+    expect(() =>
+      encodeEconomyProgressSection({
+        ...createDefaultEconomyProgress(),
+        recentHourlyLedger: Array.from({ length: 25 }, (_, i) => ({
+          gameHour: i,
+          residentialTax: 0,
+          commercialTax: 0,
+          industrialTax: 0,
+          agriculturalTax: 0,
+          toll: 0,
+          roads: 0,
+          rail: 0,
+          transit: 0,
+          utilities: 0,
+          publicServices: 0,
+          wasteAndPark: 0,
+          rewardBuildings: 0,
+          endMoney: 0,
+        })),
+      }),
+    ).toThrow(/recentHourlyLedger/i);
+
+    const validMail = encodeLocalMailSection(state.localMails);
+    expect(() => decodeLocalMailSection(withTrailingByte(validMail))).toThrow(/Trailing/i);
+    expect(() =>
+      encodeLocalMailSection(
+        Array.from({ length: 65 }, (_, i) => ({
+          id: `m_${String(i)}`,
+          kind: 'money_negative' as const,
+          title: '资金为负',
+          createdAt: 100,
+          readAt: null,
+          expiresAt: 200,
+        })),
+      ),
+    ).toThrow(/localMails/i);
+    expect(() =>
+      encodeLocalMailSection([
+        {
+          id: 'bad_coord',
+          kind: 'build_complete',
+          title: '越界坐标',
+          targetX: 256,
+          targetY: 0,
+          createdAt: 100,
+          readAt: null,
+          expiresAt: 200,
+        },
+      ]),
+    ).toThrow(/bounds/i);
   });
 });

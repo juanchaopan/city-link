@@ -1,10 +1,24 @@
+import type { MailPayload } from '@city-link/protocol';
 import type {
   JobDoc,
   JobKind,
   JobQueueRepository,
+  MailDoc,
+  MailRepository,
   OpsSwitchRepository,
 } from '../../modules/ops/repository/ops-repository';
-import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
+import {
+  AppError,
+  isMailDocExpired,
+  normalizeMailCategory,
+  normalizeMailKind,
+} from '../../modules/shared';
+import {
+  cloneRecord,
+  createMemoryDatabase,
+  type MemoryDatabase,
+  type StoredMemoryMailDoc,
+} from './store';
 
 interface AcquireMemoryJobInput {
   kind: JobKind;
@@ -100,6 +114,67 @@ export function createMemoryOpsSwitchRepository(
     setSwitch(key, value, updatedAt) {
       db.opsSwitches.set(key, { key, value, updated_at: updatedAt });
       return Promise.resolve();
+    },
+  };
+}
+
+function toOpsMailDoc(raw: StoredMemoryMailDoc): MailDoc {
+  return {
+    id: raw.id,
+    player_id: raw.player_id,
+    city_id: raw.city_id ?? null,
+    category: normalizeMailCategory(raw.category),
+    kind: normalizeMailKind(raw.kind),
+    payload: cloneRecord(raw.payload) as MailPayload,
+    created_at: raw.created_at,
+    read_at: raw.read_at,
+    resolved_at: raw.resolved_at,
+    expires_at: raw.expires_at,
+  };
+}
+
+/** 内存版 mail 仓储。 */
+export function createMemoryMailRepository(
+  db: MemoryDatabase = createMemoryDatabase(),
+): MailRepository {
+  return {
+    createMailIdempotent(doc) {
+      const existing = db.mails.get(doc.id);
+      if (existing) {
+        return Promise.resolve({ created: false, mail: toOpsMailDoc(existing) });
+      }
+      const stored = cloneRecord(doc);
+      db.mails.set(stored.id, stored);
+      return Promise.resolve({ created: true, mail: cloneRecord(stored) });
+    },
+
+    listMailsByPlayer(playerId) {
+      const matched = Array.from(db.mails.values())
+        .filter((mail) => mail.player_id === playerId)
+        .map(toOpsMailDoc);
+      return Promise.resolve(matched);
+    },
+
+    markMailsRead(playerId, mailIds, nowMs, noticeExpiresAt) {
+      const uniqueIds = Array.from(new Set(mailIds));
+      const matched: StoredMemoryMailDoc[] = [];
+      for (const id of uniqueIds) {
+        const mail = db.mails.get(id);
+        if (mail?.player_id !== playerId) {
+          return Promise.reject(new AppError('NOT_FOUND', '站内信不存在'));
+        }
+        matched.push(mail);
+      }
+      const updatedIds: string[] = [];
+      for (const mail of matched) {
+        if (mail.read_at !== null || isMailDocExpired(mail, nowMs)) continue;
+        mail.read_at = nowMs;
+        if (normalizeMailCategory(mail.category) === 'notice') {
+          mail.expires_at = noticeExpiresAt;
+        }
+        updatedIds.push(mail.id);
+      }
+      return Promise.resolve(updatedIds);
     },
   };
 }

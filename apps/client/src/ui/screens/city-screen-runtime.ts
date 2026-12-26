@@ -7,7 +7,10 @@ import type {
 } from '@city-link/sim';
 import { Container, Graphics } from 'pixi.js';
 import type { ServiceViewSubMode } from '../../game/build-catalog';
+import type { EconomyController, EconomyOverlayCategory } from '../../game/economy-controller';
 import { computeGameClock, type GameClockSnapshot } from '../../game/game-clock';
+import type { LevelController } from '../../game/level-controller';
+import type { MailController } from '../../game/mail-controller';
 import type { CityScreenState } from '../../game/start-flow';
 import type { CityMapView } from '../../render/city-map-view';
 import type { PopulationViewMode } from '../../render/population-overlay';
@@ -16,6 +19,8 @@ import type { OverlayStack } from '../overlay';
 import { tokens } from '../tokens';
 import type { CityBuildHostHandle } from './city-build-host';
 import type { CityHudHandle } from './city-hud';
+import type { EconomyViewHandle } from './economy-view';
+import type { LevelUpRitualHandle } from './level-up-ritual';
 import { buildFallbackPopulationSummary } from './population-card';
 import type { PopulationViewEntrySource, PopulationViewHandle } from './population-view';
 import { buildFallbackSatisfactionBreakdown } from './satisfaction-card';
@@ -34,7 +39,9 @@ export interface CityScreenLayers {
   readonly hudLayer: Container;
   readonly populationViewLayer: Container;
   readonly serviceViewLayer: Container;
+  readonly economyViewLayer: Container;
   readonly trafficFlowLayer: Container;
+  readonly ritualLayer: Container;
 }
 
 export interface CityScreenRuntime {
@@ -43,6 +50,9 @@ export interface CityScreenRuntime {
   hud: CityHudHandle;
   mapView: CityMapView | null;
   buildHost: CityBuildHostHandle | null;
+  economyController: EconomyController | null;
+  levelController: LevelController | null;
+  mailController: MailController | null;
   populationViewMode: PopulationViewMode;
   populationViewSource: PopulationViewEntrySource;
   populationViewUi: PopulationViewHandle | null;
@@ -51,10 +61,14 @@ export interface CityScreenRuntime {
   trafficSubMode: TrafficSubMode;
   serviceViewSource: DataViewEntrySource;
   serviceViewUi: ServiceViewHandle | null;
+  economyViewCategory: EconomyOverlayCategory | null;
+  economyViewUi: EconomyViewHandle | null;
+  levelUpRitual: LevelUpRitualHandle | null;
   /** 车流去向（E5），盖在主界面和数据视图上面。 */
   trafficFlow: TrafficFlowController;
   trayFocusActive: boolean;
   clockAccumMs: number;
+  lastC1C5SummaryKey: string;
   lastC3SummaryKey: string;
   lastC4SummaryKey: string;
 }
@@ -96,7 +110,10 @@ export function readCityWasteStatus(rt: CityScreenRuntime): CityWasteStatus {
 
 export function isAnyStandaloneViewOpen(rt: CityScreenRuntime): boolean {
   return (
-    rt.populationViewMode !== 'off' || rt.serviceViewMode !== 'none' || rt.trafficFlow.isOpen()
+    rt.populationViewMode !== 'off' ||
+    rt.serviceViewMode !== 'none' ||
+    rt.economyViewCategory !== null ||
+    rt.trafficFlow.isOpen()
   );
 }
 
@@ -119,6 +136,9 @@ export function createCityScreenRuntime(
     hud: null as unknown as CityHudHandle,
     mapView: null,
     buildHost: null,
+    economyController: null,
+    levelController: null,
+    mailController: null,
     populationViewMode: 'off',
     populationViewSource: 'map',
     populationViewUi: null,
@@ -127,9 +147,13 @@ export function createCityScreenRuntime(
     trafficSubMode: 'all',
     serviceViewSource: 'map',
     serviceViewUi: null,
+    economyViewCategory: null,
+    economyViewUi: null,
+    levelUpRitual: null,
     trafficFlow: null as unknown as TrafficFlowController,
     trayFocusActive: false,
     clockAccumMs: 0,
+    lastC1C5SummaryKey: '',
     lastC3SummaryKey: '',
     lastC4SummaryKey: '',
   };
@@ -150,6 +174,8 @@ export function createCityScreenLayers(metrics: UiLayoutMetrics): CityScreenLaye
     hudLayer: createLayer('city-hud-layer'),
     populationViewLayer: createLayer('city-population-view-layer'),
     serviceViewLayer: createLayer('city-service-view-layer'),
+    economyViewLayer: createLayer('city-economy-view-layer'),
     trafficFlowLayer: createLayer('city-traffic-flow-layer'),
+    ritualLayer: createLayer('city-level-up-ritual-layer'),
   };
 }

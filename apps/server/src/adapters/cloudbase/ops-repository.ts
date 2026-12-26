@@ -1,11 +1,22 @@
+import type { MailCategory, MailPayload } from '@city-link/protocol';
 import type {
+  CreateMailResult,
   JobDoc,
   JobKind,
   JobQueueRepository,
+  MailDoc,
+  MailRepository,
   OpsSwitchDoc,
   OpsSwitchRepository,
 } from '../../modules/ops/repository/ops-repository';
 import {
+  AppError,
+  isMailDocExpired,
+  normalizeMailCategory,
+  normalizeMailKind,
+} from '../../modules/shared';
+import {
+  CLOUDBASE_MAX_LIMIT,
   fromStoredDoc,
   getDatabase,
   getDocOrNull,
@@ -14,6 +25,19 @@ import {
   type CloudbaseDatabase,
   type StoredDoc,
 } from './db';
+
+interface StoredMailRecord {
+  _id: string;
+  player_id: string;
+  city_id?: string | null;
+  category: MailCategory | 'action_required';
+  kind: string;
+  payload: Record<string, unknown>;
+  created_at: number;
+  read_at: number | null;
+  resolved_at: number | null;
+  expires_at: number | null;
+}
 
 interface StoredSwitch {
   _id: string;
@@ -164,5 +188,123 @@ export function createCloudbaseOpsSwitchRepository(): OpsSwitchRepository {
         .doc(key)
         .set({ data: { value, updated_at: updatedAt } });
     },
+  };
+}
+
+function toCloudbaseMailDoc(record: StoredMailRecord): MailDoc {
+  return {
+    id: record._id,
+    player_id: record.player_id,
+    city_id: record.city_id ?? null,
+    category: normalizeMailCategory(record.category),
+    kind: normalizeMailKind(record.kind),
+    payload: record.payload as MailPayload,
+    created_at: record.created_at,
+    read_at: record.read_at,
+    resolved_at: record.resolved_at,
+    expires_at: record.expires_at,
+  };
+}
+
+async function createMailInCloudbase(
+  db: CloudbaseDatabase,
+  doc: MailDoc,
+): Promise<CreateMailResult> {
+  try {
+    await db.collection('mail').add({ data: toStoredDoc(doc) });
+    return { created: true, mail: doc };
+  } catch (error) {
+    if (!isDuplicateKeyOrConflictError(error)) throw error;
+    const existing = await getDocOrNull<StoredMailRecord>(db.collection('mail').doc(doc.id));
+    if (!existing) throw error;
+    return { created: false, mail: toCloudbaseMailDoc(existing) };
+  }
+}
+
+async function markMailsReadInCloudbase(
+  db: CloudbaseDatabase,
+  params: { playerId: string; mailIds: readonly string[]; nowMs: number; noticeExpiresAt: number },
+): Promise<string[]> {
+  const uniqueIds = Array.from(new Set(params.mailIds));
+  if (uniqueIds.length === 0) return [];
+  const res = await db
+    .collection('mail')
+    .where({ _id: db.command.in(uniqueIds), player_id: params.playerId })
+    .limit(CLOUDBASE_MAX_LIMIT)
+    .get<StoredMailRecord>();
+
+  if (res.data.length !== uniqueIds.length) {
+    throw new AppError('NOT_FOUND', '站内信不存在');
+  }
+
+  const noticeIds: string[] = [];
+  const pendingIds: string[] = [];
+  for (const doc of res.data) {
+    if (doc.read_at !== null || isMailDocExpired(doc, params.nowMs)) continue;
+    if (normalizeMailCategory(doc.category) === 'notice') {
+      noticeIds.push(doc._id);
+    } else {
+      pendingIds.push(doc._id);
+    }
+  }
+
+  const updates: Promise<unknown>[] = [];
+  if (noticeIds.length > 0) {
+    updates.push(
+      db
+        .collection('mail')
+        .where({ _id: db.command.in(noticeIds), player_id: params.playerId, read_at: null })
+        .update({ data: { read_at: params.nowMs, expires_at: params.noticeExpiresAt } }),
+    );
+  }
+  if (pendingIds.length > 0) {
+    updates.push(
+      db
+        .collection('mail')
+        .where({ _id: db.command.in(pendingIds), player_id: params.playerId, read_at: null })
+        .update({ data: { read_at: params.nowMs } }),
+    );
+  }
+  if (updates.length > 0) {
+    await Promise.all(updates);
+  }
+  return [...noticeIds, ...pendingIds];
+}
+
+async function listMailsByPlayerInCloudbase(
+  db: CloudbaseDatabase,
+  playerId: string,
+): Promise<MailDoc[]> {
+  const [pendingRes, noticeRes] = await Promise.all([
+    db
+      .collection('mail')
+      .where({
+        player_id: playerId,
+        category: db.command.in(['pending', 'action_required']),
+      })
+      .orderBy('created_at', 'desc')
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredMailRecord>(),
+    db
+      .collection('mail')
+      .where({ player_id: playerId, category: 'notice' })
+      .orderBy('created_at', 'desc')
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredMailRecord>(),
+  ]);
+  const merged = new Map<string, MailDoc>();
+  for (const record of [...pendingRes.data, ...noticeRes.data]) {
+    merged.set(record._id, toCloudbaseMailDoc(record));
+  }
+  return Array.from(merged.values());
+}
+
+/** 微信云数据库版 mail 仓储。 */
+export function createCloudbaseMailRepository(): MailRepository {
+  return {
+    createMailIdempotent: (doc) => createMailInCloudbase(getDatabase(), doc),
+    listMailsByPlayer: (playerId) => listMailsByPlayerInCloudbase(getDatabase(), playerId),
+    markMailsRead: (playerId, mailIds, nowMs, noticeExpiresAt) =>
+      markMailsReadInCloudbase(getDatabase(), { playerId, mailIds, nowMs, noticeExpiresAt }),
   };
 }

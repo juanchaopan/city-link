@@ -13,6 +13,7 @@ import type {
 } from '@city-link/protocol';
 import type {
   BalanceConfig,
+  BankruptcyTransitionEvent,
   CityMaintenanceBreakdown,
   CityPopulationSummary,
   CitySatisfactionBreakdown,
@@ -155,6 +156,10 @@ export interface ReadonlyRoadRenderSnapshot {
   readonly money: number;
   readonly level: number;
   readonly xp: number;
+  readonly xpTotal: number;
+  readonly bankruptSince: number | null;
+  readonly bankruptDeadline: number | null;
+  readonly bankruptOnlineLeftSec: number | null;
   readonly simTime: number;
   readonly simNowMs: number;
   readonly roads: readonly ReadonlyRoadRenderItem[];
@@ -213,6 +218,8 @@ export interface SimFrameStepResult {
   readonly syncChanges: Partial<SyncChanges> | null;
   readonly hourlyTaxDelta: HourlyTaxDelta | null;
   readonly hourlyMaintenanceDelta: HourlyMaintenanceDelta | null;
+  readonly hourlyXpDelta: number;
+  readonly bankruptcyEvent: BankruptcyTransitionEvent;
   readonly demolitionNotices: readonly CityNoticeItem[];
 }
 
@@ -220,15 +227,23 @@ export interface SimFrameStepResult {
 export interface CitySimSessionOptions {
   readonly terrain: TerrainData | SimTerrainView;
   readonly climate?: Climate;
+  readonly coastal?: boolean;
   readonly citySeed?: number;
   readonly initialSave?: CitySaveData;
   readonly money?: number;
   readonly level?: number;
   readonly xp?: number;
+  readonly xpTotal?: number;
+  readonly taxByClass?: TaxRateByClass;
+  readonly bankruptSince?: number | null;
+  readonly bankruptDeadline?: number | null;
+  readonly bankruptOnlineLeftSec?: number | null;
   readonly clockOriginMs?: number;
   readonly config?: BalanceConfig;
   readonly frameBudgetMs?: number;
   readonly perfNow?: () => number;
+  /** 本城本地通知信写入或过期清理后触发，供站内信控制器实时刷新 H2 列表与未读灰点。 */
+  readonly onLocalMailsChanged?: () => void;
   /** 是否默认挂载 22 步整点模拟管道（默认 true；纯合成调度器单测可显式置 false）。 */
   readonly enableHourlyPipeline?: boolean;
   /** 整点市场步后是否自动将四类税收计入 `state.money`（默认 true）。 */
@@ -242,8 +257,14 @@ export interface CitySimMetaPatch {
   readonly money?: number;
   readonly level?: number;
   readonly xp?: number;
+  readonly xpTotal?: number;
+  readonly taxByClass?: TaxRateByClass;
+  readonly bankruptSince?: number | null;
+  readonly bankruptDeadline?: number | null;
+  readonly bankruptOnlineLeftSec?: number | null;
   readonly saveSeq?: number;
   readonly creditsApplied?: number;
+  readonly nowMs?: number;
 }
 
 /** 封装 `CitySimState` 与 4 ms 预算 `SimScheduler` 的客户端模拟会话。 */
@@ -252,6 +273,7 @@ export interface CitySimSession {
   getState(): CitySimState;
   getTerrainView(): SimTerrainView;
   getClimate(): Climate;
+  isCoastal(): boolean;
   getConfig(): BalanceConfig;
   getVersion(): number;
   getGameClock(simNowMs: number): GameClockSnapshot;

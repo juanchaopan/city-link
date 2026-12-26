@@ -6,6 +6,7 @@ import { cloudbaseGenerateId } from './adapters/cloudbase/id-generator';
 import { createCloudbaseIdentityRepository } from './adapters/cloudbase/identity-repository';
 import {
   createCloudbaseJobQueueRepository,
+  createCloudbaseMailRepository,
   createCloudbaseOpsSwitchRepository,
 } from './adapters/cloudbase/ops-repository';
 import { createCloudbaseTerrainStorage } from './adapters/cloudbase/terrain-storage';
@@ -49,6 +50,7 @@ const app = createGameApp({
   tradeRepository: createCloudbaseTradeRepository(),
   jobRepository: createCloudbaseJobQueueRepository(),
   switchRepository: createCloudbaseOpsSwitchRepository(),
+  mailRepository: createCloudbaseMailRepository(),
 });
 
 async function runTickSafely(requestId: string) {

@@ -56,6 +56,7 @@ export type SatisfactionFactorTarget =
   | { readonly kind: 'data-view'; readonly view: 'service'; readonly subMode: 'police' | 'waste' }
   | { readonly kind: 'data-view'; readonly view: 'utilities' | 'environment' | 'traffic' }
   | { readonly kind: 'population-view'; readonly mode: 'unemployed' | 'mall' }
+  | { readonly kind: 'mini-card'; readonly card: 'money' }
   | { readonly kind: 'coming-soon'; readonly message: string }
   | { readonly kind: 'none' };
 
@@ -103,7 +104,7 @@ const FACTOR_TARGETS: Readonly<Record<SatisfactionFactorKey, SatisfactionFactorT
   commute: { kind: 'data-view', view: 'traffic' },
   jobs: { kind: 'population-view', mode: 'unemployed' },
   shopping: { kind: 'population-view', mode: 'mall' },
-  tax: { kind: 'coming-soon', message: '资金与税率小卡将于后续版本开放' },
+  tax: { kind: 'mini-card', card: 'money' },
   reward: { kind: 'none' },
 };
 

@@ -1,4 +1,5 @@
 import { splitGraphemes } from '@city-link/protocol';
+import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import type { GameClockSnapshot } from '../../game/game-clock';
@@ -14,10 +15,17 @@ import {
   createSyncPendingBadge,
   resolveTopBarY,
 } from '../components';
-import { formatGameTimeHM, formatPopulation, formatTopMoney, SATISFACTION_META } from '../format';
+import {
+  formatCountdown,
+  formatGameTimeHM,
+  formatPopulation,
+  formatTopMoney,
+  SATISFACTION_META,
+} from '../format';
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import { createCityBottomDock } from './city-dock';
+import { drawHourglassIcon } from './economy-icons';
 import type { UiLayoutMetrics } from './types';
 import { drawSatisfactionFaceGlyph } from './zone-icons';
 
@@ -39,6 +47,8 @@ const MAINTENANCE_BAR_HEIGHT = 34;
 const MAINTENANCE_ICON_SIZE = 18;
 const MAINTENANCE_RIGHT_RESERVE = 60;
 const MAINTENANCE_MIN_WIDTH = 180;
+/** 顶栏可升级徽章金色脉冲呼吸周期（毫秒）。 */
+export const LEVEL_BADGE_GLOW_PERIOD_MS = 1_400;
 
 export type CityStatusIndicator = 'none' | 'offline' | 'pending_sync';
 
@@ -83,7 +93,10 @@ export interface CityHudHandle {
   readonly structureKey: string;
   readonly row2BottomY: number;
   updateMoney(moneyFen: number): void;
+  updateBankruptcy(inProtection: boolean, remainingSec: number): void;
   updateClock(clock: GameClockSnapshot): void;
+  step(deltaMs: number): void;
+  setBadgeGlowProgress(phase01: number | null): void;
   setTrayFocusMode(trayOpen: boolean): void;
 }
 
@@ -188,71 +201,168 @@ function stopDownPropagation(target: Container): void {
   });
 }
 
-function createLevelBadge(
-  level: number,
-  xp: number,
-  xpForNextLevel: number,
-  onPress?: () => void,
-): ButtonContainer {
+/** 计算可升级徽章外圈脉冲强度（0..1，峰值在 phase = 0.5）。 */
+export function computeLevelBadgeGlowIntensity(phase01: number): number {
+  const clamped = ((phase01 % 1) + 1) % 1;
+  return 0.5 - 0.5 * Math.cos(clamped * Math.PI * 2);
+}
+
+interface LevelBadgeHandle {
+  readonly view: ButtonContainer;
+  step(deltaMs: number): void;
+  setGlowProgress(phase01: number | null): void;
+}
+
+/** 判定城市是否可升级（10 级满级返回 false，优先采用显式 canLevelUp，回退至 xp 阈值比较）。 */
+export function resolveBadgeCanLevelUp(state: CityScreenState): boolean {
+  if (state.city.level >= 10) return false;
+  if (state.canLevelUp !== undefined) return state.canLevelUp;
+  return state.xpForNextLevel > 0 && state.city.xp >= state.xpForNextLevel;
+}
+
+/** 按本级经验区间计算顶栏徽章金色环进度（0..1；10 级或已达升级门槛返回 1）。 */
+export function computeBadgeProgress(level: number, xp: number, canLevelUp: boolean): number {
+  if (level >= 10 || canLevelUp) return 1;
+  const thresholds = BALANCE_CONFIG_V1.experience.levelThresholds;
+  const currentLevelThreshold = thresholds[level - 1] ?? 0;
+  const nextLevelThreshold = thresholds[level] ?? 0;
+  const span = nextLevelThreshold - currentLevelThreshold;
+  if (span <= 0) return 1;
+  return Math.max(0, Math.min(1, (xp - currentLevelThreshold) / span));
+}
+
+function drawBadgeLevelPill(visual: Container, level: number, offlineBlocked: boolean): void {
   const r = HUD_BADGE_DIAMETER / 2;
-  const progress = xpForNextLevel <= 0 ? 1 : Math.max(0, Math.min(1, xp / xpForNextLevel));
+  const lvLabel = createText(
+    `Lv${String(level)}`,
+    {
+      fill: offlineBlocked ? color.grayText : color.brown,
+      fontSize: fontSize.xs,
+      fontWeight: 'bold',
+    },
+    false,
+  );
+  const pillW = Math.max(30, Math.ceil(lvLabel.width) + 8);
+  const pillH = 16;
+  const pillY = HUD_BADGE_DIAMETER - pillH + 2;
+  visual.addChild(
+    new Graphics()
+      .roundRect(Math.round(r - pillW / 2), pillY, pillW, pillH, pillH / 2)
+      .fill(offlineBlocked ? color.grayLight : color.gold)
+      .stroke({ color: offlineBlocked ? color.grayBorder : color.brown, width: 1.2 }),
+  );
+  lvLabel.anchor.set(0.5, 0.5);
+  lvLabel.position.set(r, pillY + pillH / 2);
+  visual.addChild(lvLabel);
+}
+
+function drawLevelBadgeEmblem(
+  visual: Container,
+  params: { readonly level: number; readonly progress: number; readonly offlineBlocked: boolean },
+): void {
+  const { level, progress, offlineBlocked } = params;
+  const r = HUD_BADGE_DIAMETER / 2;
   const isFull = progress >= 1;
-
-  const visual = new Container();
-  const g = new Graphics();
-  if (isFull) {
-    g.circle(r, r, r + 3).fill({ color: color.goldBright, alpha: 0.35 });
-  }
-  g.circle(r, r, r).fill(color.navyDark).stroke({ color: color.navyBorder, width: 3 });
-  g.circle(r, r, r - 4).fill(color.navySurface);
-  // 简化城市剪影
-  g.rect(r - 10, r - 2, 5, 11).fill(color.skyHorizon);
-  g.rect(r - 3, r - 8, 6, 17).fill(color.skyTop);
-  g.rect(r + 5, r - 4, 5, 13).fill(color.skyHorizon);
-
+  const palette = offlineBlocked
+    ? {
+        outer: color.gray,
+        border: color.grayBorder,
+        inner: color.grayText,
+        skyA: color.grayLight,
+        skyB: color.grayLight,
+        arc: color.grayBorder,
+      }
+    : {
+        outer: color.navyDark,
+        border: color.navyBorder,
+        inner: color.navySurface,
+        skyA: color.skyHorizon,
+        skyB: color.skyTop,
+        arc: isFull ? color.goldBright : color.gold,
+      };
+  const g = new Graphics()
+    .circle(r, r, r)
+    .fill(palette.outer)
+    .stroke({ color: palette.border, width: 3 })
+    .circle(r, r, r - 4)
+    .fill(palette.inner);
+  g.rect(r - 10, r - 2, 5, 11).fill(palette.skyA);
+  g.rect(r - 3, r - 8, 6, 17).fill(palette.skyB);
+  g.rect(r + 5, r - 4, 5, 13).fill(palette.skyA);
   if (progress > 0) {
     const startAngle = -Math.PI / 2;
     const endAngle = startAngle + Math.PI * 2 * progress;
     g.moveTo(r + (r - 1.5) * Math.cos(startAngle), r + (r - 1.5) * Math.sin(startAngle))
       .arc(r, r, r - 1.5, startAngle, endAngle)
-      .stroke({
-        color: isFull ? color.goldBright : color.gold,
-        width: isFull ? 3.5 : 3,
-        cap: 'round',
-      });
+      .stroke({ color: palette.arc, width: isFull ? 3.5 : 3, cap: 'round' });
   }
   visual.addChild(g);
+  drawBadgeLevelPill(visual, level, offlineBlocked);
+}
 
-  // 底部清晰 LvN 小圆徽标
-  const lvLabel = createText(
-    `Lv${String(level)}`,
-    { fill: color.brown, fontSize: fontSize.xs, fontWeight: 'bold' },
-    false,
-  );
-  const pillW = Math.max(30, Math.ceil(lvLabel.width) + 8);
-  const pillH = 16;
-  const pillX = Math.round(r - pillW / 2);
-  const pillY = HUD_BADGE_DIAMETER - pillH + 2;
-  visual.addChild(
-    new Graphics()
-      .roundRect(pillX, pillY, pillW, pillH, pillH / 2)
-      .fill(color.gold)
-      .stroke({ color: color.brown, width: 1.2 }),
-  );
-  lvLabel.anchor.set(0.5, 0.5);
-  lvLabel.position.set(r, pillY + pillH / 2);
-  visual.addChild(lvLabel);
+function createBadgeGlowRing(r: number): Graphics {
+  const glowRing = new Graphics();
+  glowRing.label = 'city-level-badge-glow';
+  glowRing
+    .circle(r, r, r + 5)
+    .fill({ color: color.goldBright, alpha: 0.42 })
+    .circle(r, r, r + 2.5)
+    .stroke({ color: color.starGold, width: 2.5 });
+  glowRing.pivot.set(r, r);
+  glowRing.position.set(r, r);
+  return glowRing;
+}
+
+function createLevelBadge(
+  state: CityScreenState,
+  disconnected: boolean,
+  onPress?: () => void,
+): LevelBadgeHandle {
+  const r = HUD_BADGE_DIAMETER / 2;
+  const canLevelUp = resolveBadgeCanLevelUp(state);
+  const progress = computeBadgeProgress(state.city.level, state.city.xp, canLevelUp);
+  const offlineBlocked = canLevelUp && disconnected;
+
+  const visual = new Container();
+  const glowRing = canLevelUp && !offlineBlocked ? createBadgeGlowRing(r) : null;
+  if (glowRing) visual.addChild(glowRing);
+  drawLevelBadgeEmblem(visual, { level: state.city.level, progress, offlineBlocked });
+  if (offlineBlocked) {
+    visual.alpha = 0.88;
+    const offBadge = createOfflineBadge(16);
+    offBadge.label = 'city-level-offline-badge';
+    offBadge.position.set(HUD_BADGE_DIAMETER - 13, -3);
+    visual.addChild(offBadge);
+  }
+
+  let elapsedMs = 0;
+  let frozenPhase: number | null = state.badgeGlowFrozenPhase ?? null;
+  const applyGlow = (phase01: number) => {
+    if (!glowRing) return;
+    const intensity = computeLevelBadgeGlowIntensity(phase01);
+    glowRing.alpha = 0.28 + intensity * 0.72;
+    const sc = 0.96 + intensity * 0.1;
+    glowRing.scale.set(sc, sc);
+  };
+  if (glowRing) applyGlow(frozenPhase ?? 0.5);
 
   const button = new ButtonContainer(visual);
   button.label = 'city-level-badge';
   button.hitArea = new Rectangle(0, 0, HUD_BADGE_DIAMETER, HUD_BADGE_DIAMETER);
   stopDownPropagation(button);
-  if (onPress) {
-    button.onPress.connect(() => {
-      onPress();
-    });
-  }
-  return button;
+  if (onPress) button.onPress.connect(onPress);
+  return {
+    view: button,
+    step(deltaMs) {
+      if (!glowRing || frozenPhase !== null || deltaMs <= 0) return;
+      elapsedMs = (elapsedMs + deltaMs) % LEVEL_BADGE_GLOW_PERIOD_MS;
+      applyGlow(elapsedMs / LEVEL_BADGE_GLOW_PERIOD_MS);
+    },
+    setGlowProgress(phase01) {
+      frozenPhase = phase01;
+      if (phase01 !== null) applyGlow(phase01);
+    },
+  };
 }
 
 function createSproutTag(daysLeft: number): Container {
@@ -332,10 +442,16 @@ function createTimeRowButton(clock: GameClockSnapshot, onPress?: () => void): Ti
   };
 }
 
+export interface MoneyPillBankruptcyState {
+  readonly inProtection: boolean;
+  readonly remainingSec: number;
+}
+
 export interface MoneyPillHandle {
   readonly view: ButtonContainer;
   getWidth(): number;
   update(moneyFen: number): void;
+  updateBankruptcy(inProtection: boolean, remainingSec: number): void;
 }
 
 function createCoinMedallion(): Container {
@@ -377,24 +493,106 @@ function createMoneyPlusBadge(): Container {
   return plusBtn;
 }
 
-/** 创建主界面与建造模式共用的顶部资金胶囊（支持原地更新金额而不重建容器）。 */
-export function createMoneyPill(
-  moneyFen: number,
-  netIncomeNegative: boolean,
-  onPress?: () => void,
-): MoneyPillHandle {
+function buildBankruptcyCornerBadge(remainingSec: number): Container {
+  const badge = new Container();
+  badge.label = 'city-bankruptcy-badge';
+  const text = createText(
+    formatCountdown(remainingSec),
+    { fill: color.textPrimary, fontSize: fontSize.xs, fontWeight: 'bold' },
+    false,
+  );
+  text.label = 'city-bankruptcy-countdown';
+  const h = 18;
+  const w = Math.ceil(text.width) + 24;
+  const g = new Graphics()
+    .roundRect(0, 0, w, h, h / 2)
+    .fill(color.dangerDark)
+    .stroke({ color: color.warningAmber, width: 1.2 });
+  drawHourglassIcon(g, 10, h / 2, 0.72);
+  text.anchor.set(0, 0.5);
+  text.position.set(19, h / 2);
+  badge.addChild(g, text);
+  return badge;
+}
+
+function createBankruptcySlot(getPillWidth: () => number) {
+  const slot = new Container();
+  slot.label = 'city-bankruptcy-slot';
+  let active = false;
+  let lastCountdownStr = '';
+  const reposition = () => {
+    const child = slot.children[0];
+    if (!child) return;
+    child.position.set(
+      Math.max(12, getPillWidth() - Math.ceil(child.width) + 4),
+      ROW2_PILL_HEIGHT - 3,
+    );
+  };
+  return {
+    view: slot,
+    reposition: () => {
+      if (active) reposition();
+    },
+    update(nextActive: boolean, remainingSec: number) {
+      active = nextActive;
+      if (!nextActive) {
+        lastCountdownStr = '';
+        for (const ch of slot.removeChildren()) ch.destroy({ children: true });
+        return;
+      }
+      const nextStr = formatCountdown(remainingSec);
+      if (nextStr === lastCountdownStr && slot.children.length > 0) {
+        reposition();
+        return;
+      }
+      lastCountdownStr = nextStr;
+      for (const ch of slot.removeChildren()) ch.destroy({ children: true });
+      slot.addChild(buildBankruptcyCornerBadge(remainingSec));
+      reposition();
+    },
+  };
+}
+
+function layoutMoneyPillVisual(parts: {
+  readonly bg: Graphics;
+  readonly text: ReturnType<typeof createText>;
+  readonly negArrow: Graphics | null;
+  readonly plusBtn: Container;
+  readonly button: ButtonContainer;
+  readonly isNegative: boolean;
+}): number {
+  const { bg, text, negArrow, plusBtn, button, isNegative } = parts;
+  text.position.set(ROW2_PILL_HEIGHT + 4, Math.round((ROW2_PILL_HEIGHT - text.height) / 2));
+  let cursor = ROW2_PILL_HEIGHT + 4 + Math.ceil(text.width) + 4;
+  if (negArrow) {
+    negArrow.position.set(cursor, Math.round((ROW2_PILL_HEIGHT - 6) / 2));
+    cursor += 11;
+  }
+  plusBtn.position.set(cursor, Math.round((ROW2_PILL_HEIGHT - 18) / 2));
+  const width = Math.max(88, cursor + 22);
+  bg.clear()
+    .roundRect(10, 0, width - 10, ROW2_PILL_HEIGHT, ROW2_PILL_HEIGHT / 2)
+    .fill({ color: color.navy, alpha: 0.92 })
+    .stroke({ color: isNegative ? color.grayBorder : color.gold, width: 1.5 });
+  button.hitArea = new Rectangle(0, -8, width, size.minTouch);
+  return width;
+}
+
+function createMoneyPillVisualParts(moneyFen: number, netIncomeNegative: boolean) {
   const visual = new Container();
   const bg = new Graphics();
   visual.addChild(bg, createCoinMedallion());
-
-  let lastText = formatTopMoney(moneyFen);
+  const isNegative = moneyFen < 0;
   const text = createText(
-    lastText,
-    { fill: color.textPrimary, fontSize: fontSize.caption, fontWeight: 'bold' },
+    formatTopMoney(moneyFen),
+    {
+      fill: isNegative ? color.netNegGray : color.textPrimary,
+      fontSize: fontSize.caption,
+      fontWeight: 'bold',
+    },
     false,
   );
-  visual.addChild(text);
-
+  text.label = 'city-money-text';
   const negArrow = netIncomeNegative ? new Graphics() : null;
   if (negArrow) {
     negArrow.label = 'city-net-negative-indicator';
@@ -402,44 +600,61 @@ export function createMoneyPill(
     visual.addChild(negArrow);
   }
   const plusBtn = createMoneyPlusBadge();
-  visual.addChild(plusBtn);
+  visual.addChild(text, plusBtn);
+  return { visual, bg, text, negArrow, plusBtn };
+}
 
+/** 创建主界面与建造模式共用的顶部资金胶囊（负资变灰、破产角标挂沙漏倒计时，不额外占顶栏宽度）。 */
+export function createMoneyPill(
+  moneyFen: number,
+  netIncomeNegative: boolean,
+  onPress?: () => void,
+  bankruptcy?: MoneyPillBankruptcyState,
+): MoneyPillHandle {
+  const { visual, bg, text, negArrow, plusBtn } = createMoneyPillVisualParts(
+    moneyFen,
+    netIncomeNegative,
+  );
+  let lastText = text.text;
+  let lastNegative = moneyFen < 0;
   let currentWidth = 0;
+  const bankruptcySlot = createBankruptcySlot(() => currentWidth);
+  visual.addChild(bankruptcySlot.view);
+
   const button = new ButtonContainer(visual);
   button.label = 'city-money-pill';
   stopDownPropagation(button);
-  if (onPress) {
-    button.onPress.connect(() => {
-      onPress();
-    });
-  }
+  if (onPress) button.onPress.connect(onPress);
 
   const relayout = () => {
-    text.position.set(ROW2_PILL_HEIGHT + 4, Math.round((ROW2_PILL_HEIGHT - text.height) / 2));
-    let cursor = ROW2_PILL_HEIGHT + 4 + Math.ceil(text.width) + 4;
-    if (negArrow) {
-      negArrow.position.set(cursor, Math.round((ROW2_PILL_HEIGHT - 6) / 2));
-      cursor += 11;
-    }
-    plusBtn.position.set(cursor, Math.round((ROW2_PILL_HEIGHT - 18) / 2));
-    currentWidth = Math.max(88, cursor + 22);
-    bg.clear()
-      .roundRect(10, 0, currentWidth - 10, ROW2_PILL_HEIGHT, ROW2_PILL_HEIGHT / 2)
-      .fill({ color: color.navy, alpha: 0.92 })
-      .stroke({ color: color.gold, width: 1.5 });
-    button.hitArea = new Rectangle(0, -8, currentWidth, size.minTouch);
+    currentWidth = layoutMoneyPillVisual({
+      bg,
+      text,
+      negArrow,
+      plusBtn,
+      button,
+      isNegative: lastNegative,
+    });
+    bankruptcySlot.reposition();
   };
   relayout();
+  if (bankruptcy?.inProtection) bankruptcySlot.update(true, bankruptcy.remainingSec);
 
   return {
     view: button,
     getWidth: () => currentWidth,
     update(nextMoneyFen) {
       const formatted = formatTopMoney(nextMoneyFen);
-      if (formatted === lastText) return;
+      const nextNegative = nextMoneyFen < 0;
+      if (formatted === lastText && nextNegative === lastNegative) return;
       lastText = formatted;
+      lastNegative = nextNegative;
       text.text = formatted;
+      text.style.fill = nextNegative ? color.netNegGray : color.textPrimary;
       relayout();
+    },
+    updateBankruptcy: (active, remainingSec) => {
+      bankruptcySlot.update(active, remainingSec);
     },
   };
 }
@@ -701,7 +916,7 @@ function populateTopRow(
     statusWidth: number;
     callbacks?: CityHudCallbacks;
   },
-): TimeRowHandle {
+): { readonly timeRow: TimeRowHandle; readonly levelBadge: LevelBadgeHandle } {
   hud.addChild(
     new Graphics()
       .roundRect(layout.plateX, layout.plateY, layout.plateW, layout.plateH, radius.m)
@@ -736,22 +951,71 @@ function populateTopRow(
   timeRow.view.position.set(layout.plateX + HUD_PLATE_PAD_LEFT, layout.plateY + 24);
   hud.addChild(timeRow.view);
 
-  const badge = createLevelBadge(state.city.level, state.city.xp, state.xpForNextLevel, () => {
+  const disconnected = resolveConnectionStatus(state) !== 'online';
+  const levelBadge = createLevelBadge(state, disconnected, () => {
     extras.callbacks?.onPressLevel?.({
       x: layout.leftX + HUD_BADGE_DIAMETER / 2,
       y: layout.topY + HUD_BADGE_DIAMETER,
     });
   });
-  badge.position.set(layout.leftX, layout.topY);
-  hud.addChild(badge);
-  return timeRow;
+  levelBadge.view.position.set(layout.leftX, layout.topY);
+  hud.addChild(levelBadge.view);
+  return { timeRow, levelBadge };
 }
 
 interface Row2MetricsHandle {
   readonly row2Y: number;
   readonly row2BottomY: number;
   updateMoney(moneyFen: number): void;
+  updateBankruptcy(inProtection: boolean, remainingSec: number): void;
   setSecondaryVisible(visible: boolean): void;
+}
+
+function layoutRow2Pills(
+  row2Container: Container,
+  pills: {
+    readonly money: MoneyPillHandle;
+    readonly pop: { readonly view: ButtonContainer; readonly width: number };
+    readonly sat: { readonly view: ButtonContainer; readonly width: number };
+  },
+  geom: { readonly baseX: number; readonly row2Y: number; readonly maxWidth: number },
+): void {
+  pills.money.view.position.set(0, 0);
+  pills.pop.view.position.set(pills.money.getWidth() + ROW2_PILL_GAP, 0);
+  pills.sat.view.position.set(pills.pop.view.x + pills.pop.width + ROW2_PILL_GAP, 0);
+  const totalW = pills.sat.view.x + pills.sat.width;
+  const scale = totalW > geom.maxWidth ? geom.maxWidth / totalW : 1;
+  row2Container.scale.set(scale, scale);
+  row2Container.position.set(
+    geom.baseX,
+    geom.row2Y + Math.round((ROW2_PILL_HEIGHT * (1 - scale)) / 2),
+  );
+}
+
+function buildRow2Pills(
+  state: CityScreenState,
+  row2BottomY: number,
+  toScreenX: (localX: number) => number,
+  callbacks?: CityHudCallbacks,
+) {
+  const money = createMoneyPill(
+    resolveDisplayMoney(state),
+    state.netIncomeNegative,
+    () => {
+      callbacks?.onPressMoney?.({ x: toScreenX(money.getWidth() / 2), y: row2BottomY });
+    },
+    {
+      inProtection: Boolean(state.inBankruptcyProtection),
+      remainingSec: state.bankruptcyRemainingSec ?? 0,
+    },
+  );
+  const pop = createPopulationPill(state.population, () => {
+    callbacks?.onPressPopulation?.({ x: toScreenX(pop.view.x + pop.width / 2), y: row2BottomY });
+  });
+  const sat = createSatisfactionPill(state.satisfactionTier, () => {
+    callbacks?.onPressSatisfaction?.({ x: toScreenX(sat.view.x + sat.width / 2), y: row2BottomY });
+  });
+  return { money, pop, sat };
 }
 
 function populateRow2Metrics(
@@ -761,61 +1025,42 @@ function populateRow2Metrics(
   state: CityScreenState,
   callbacks?: CityHudCallbacks,
 ): Row2MetricsHandle {
-  const row2BaseX = layout.leftX + HUD_BADGE_OFFSET_X;
+  const baseX = layout.leftX + HUD_BADGE_OFFSET_X;
   const row2Y = Math.max(
     layout.plateY + layout.plateH + 6,
     metrics.capsuleBottom > 0 ? metrics.capsuleBottom + 4 : 0,
   );
   const row2BottomY = row2Y + ROW2_PILL_HEIGHT;
-  const maxRow2Right = metrics.width - space.s - SIDE_BUTTON_SIZE - space.s;
-  const maxRow2Width = Math.max(120, maxRow2Right - row2BaseX);
-
+  const maxWidth = Math.max(120, metrics.width - space.s - SIDE_BUTTON_SIZE - space.s - baseX);
   const row2Container = new Container();
   row2Container.label = 'city-hud-row2';
-  const toScreenCenterX = (localCenterX: number) =>
-    row2BaseX + localCenterX * row2Container.scale.x;
-
-  const moneyPill = createMoneyPill(resolveDisplayMoney(state), state.netIncomeNegative, () => {
-    callbacks?.onPressMoney?.({ x: toScreenCenterX(moneyPill.getWidth() / 2), y: row2BottomY });
-  });
-  const popPill = createPopulationPill(state.population, () => {
-    callbacks?.onPressPopulation?.({
-      x: toScreenCenterX(popPill.view.x + popPill.width / 2),
-      y: row2BottomY,
-    });
-  });
-  const satPill = createSatisfactionPill(state.satisfactionTier, () => {
-    callbacks?.onPressSatisfaction?.({
-      x: toScreenCenterX(satPill.view.x + satPill.width / 2),
-      y: row2BottomY,
-    });
-  });
+  const pills = buildRow2Pills(
+    state,
+    row2BottomY,
+    (localX) => baseX + localX * row2Container.scale.x,
+    callbacks,
+  );
 
   const relayout = () => {
-    const moneyW = moneyPill.getWidth();
-    moneyPill.view.position.set(0, 0);
-    popPill.view.position.set(moneyW + ROW2_PILL_GAP, 0);
-    satPill.view.position.set(popPill.view.x + popPill.width + ROW2_PILL_GAP, 0);
-
-    const totalW = satPill.view.x + satPill.width;
-    const scale = totalW > maxRow2Width ? maxRow2Width / totalW : 1;
-    row2Container.scale.set(scale, scale);
-    row2Container.position.set(row2BaseX, row2Y + Math.round((ROW2_PILL_HEIGHT * (1 - scale)) / 2));
+    layoutRow2Pills(row2Container, pills, { baseX, row2Y, maxWidth });
   };
   relayout();
-  row2Container.addChild(moneyPill.view, popPill.view, satPill.view);
+  row2Container.addChild(pills.money.view, pills.pop.view, pills.sat.view);
   hud.addChild(row2Container);
 
   return {
     row2Y,
     row2BottomY,
     updateMoney(moneyFen) {
-      moneyPill.update(moneyFen);
+      pills.money.update(moneyFen);
       relayout();
     },
+    updateBankruptcy: (inProtection, remainingSec) => {
+      pills.money.updateBankruptcy(inProtection, remainingSec);
+    },
     setSecondaryVisible(visible) {
-      popPill.view.visible = visible;
-      satPill.view.visible = visible;
+      pills.pop.view.visible = visible;
+      pills.sat.view.visible = visible;
     },
   };
 }
@@ -850,6 +1095,7 @@ export function buildCityHudStructureKey(state: CityScreenState): string {
     state.city.level,
     state.city.xp,
     state.xpForNextLevel,
+    resolveBadgeCanLevelUp(state),
     state.city.name,
     state.protectionDaysLeft,
     resolveConnectionStatus(state),
@@ -870,7 +1116,11 @@ function populateTopChrome(
   state: CityScreenState,
   clock: GameClockSnapshot,
   callbacks?: CityHudCallbacks,
-): { readonly layout: CityHudPlateLayout; readonly timeRow: TimeRowHandle } {
+): {
+  readonly layout: CityHudPlateLayout;
+  readonly timeRow: TimeRowHandle;
+  readonly levelBadge: LevelBadgeHandle;
+} {
   const sprout = state.protectionDaysLeft > 0 ? createSproutTag(state.protectionDaysLeft) : null;
   const statusBadge = createStatusBadgeForHud(state);
   const statusWidth = statusBadge ? Math.ceil(statusBadge.width) : 0;
@@ -879,29 +1129,33 @@ function populateTopChrome(
     hasOffline: resolveCityStatusIndicator(state) === 'offline',
     statusWidth,
   });
-  const timeRow = populateTopRow(topChrome, layout, state, clock, {
+  const { timeRow, levelBadge } = populateTopRow(topChrome, layout, state, clock, {
     sprout,
     statusBadge,
     statusWidth,
     callbacks,
   });
-  return { layout, timeRow };
+  return { layout, timeRow, levelBadge };
 }
 
-/** 创建主界面完整顶栏（第一行、第二行、右侧信封/我的城市、维护条）与底部栏。 */
-export function createCityHud(
+function mountCityHudChrome(
+  hud: Container,
   metrics: UiLayoutMetrics,
   state: CityScreenState,
   clock: GameClockSnapshot,
   callbacks?: CityHudCallbacks,
-): CityHudHandle {
-  const hud = new Container();
-  hud.label = 'city-hud-root';
+) {
   const topChrome = new Container();
   topChrome.label = 'city-hud-top-chrome';
   hud.addChild(topChrome);
 
-  const { layout, timeRow } = populateTopChrome(topChrome, metrics, state, clock, callbacks);
+  const { layout, timeRow, levelBadge } = populateTopChrome(
+    topChrome,
+    metrics,
+    state,
+    clock,
+    callbacks,
+  );
   const row2 = populateRow2Metrics(hud, metrics, layout, state, callbacks);
   const connectionStatus = resolveConnectionStatus(state);
   if (connectionStatus === 'maintenance') {
@@ -925,7 +1179,25 @@ export function createCityHud(
   });
   hud.addChild(dock);
   const overviewBtn = dock.children.find((child) => child.label === 'city-dock-overview') ?? null;
+  return { topChrome, timeRow, levelBadge, row2, overviewBtn };
+}
 
+/** 创建主界面完整顶栏（第一行、第二行、右侧信封/我的城市、维护条）与底部栏。 */
+export function createCityHud(
+  metrics: UiLayoutMetrics,
+  state: CityScreenState,
+  clock: GameClockSnapshot,
+  callbacks?: CityHudCallbacks,
+): CityHudHandle {
+  const hud = new Container();
+  hud.label = 'city-hud-root';
+  const { topChrome, timeRow, levelBadge, row2, overviewBtn } = mountCityHudChrome(
+    hud,
+    metrics,
+    state,
+    clock,
+    callbacks,
+  );
   return {
     view: hud,
     structureKey: buildCityHudStructureKey(state),
@@ -933,8 +1205,17 @@ export function createCityHud(
     updateMoney: (moneyFen) => {
       row2.updateMoney(moneyFen);
     },
+    updateBankruptcy: (inProtection, remainingSec) => {
+      row2.updateBankruptcy(inProtection, remainingSec);
+    },
     updateClock: (nextClock) => {
       timeRow.update(nextClock);
+    },
+    step: (deltaMs) => {
+      levelBadge.step(deltaMs);
+    },
+    setBadgeGlowProgress: (phase01) => {
+      levelBadge.setGlowProgress(phase01);
     },
     setTrayFocusMode: (trayOpen) => {
       const visible = !trayOpen;

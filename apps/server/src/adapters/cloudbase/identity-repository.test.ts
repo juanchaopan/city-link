@@ -73,6 +73,18 @@ vi.mock('wx-server-sdk', () => ({
         const staged: { collection: string; id: string; doc: Record<string, unknown> }[] = [];
         const tx = {
           collection: (name: string) => ({
+            doc: (id: string) => ({
+              get: () => {
+                const found = getCollection(name).docs.get(id);
+                if (!found) return Promise.reject(new Error('document does not exist'));
+                return Promise.resolve({ data: { ...found } });
+              },
+              update: ({ data }: { data: Record<string, unknown> }) => {
+                const existing = getCollection(name).docs.get(id);
+                if (existing) Object.assign(existing, data);
+                return Promise.resolve({ stats: { updated: existing ? 1 : 0 } });
+              },
+            }),
             add: ({ data }: { data: Record<string, unknown> }) => {
               const id = String(data._id);
               if (getCollection(name).docs.has(id)) {
@@ -85,10 +97,11 @@ vi.mock('wx-server-sdk', () => ({
             },
           }),
         };
-        await run(tx);
+        const result = await run(tx);
         for (const item of staged) {
           getCollection(item.collection).docs.set(item.id, item.doc);
         }
+        return result;
       },
     }),
   },
@@ -233,5 +246,17 @@ describe('云开发 identity 仓储', () => {
     expect(found).toHaveLength(2);
     expect(found.map((p) => p.id).sort()).toEqual(['player-a', 'player-b']);
     expect(mockState.whereInCalls).toBe(1);
+  });
+
+  it('findPlayerById 兼容缺失 levels_rewarded 的旧文档并补为空数组', async () => {
+    const repo = createCloudbaseIdentityRepository();
+    const legacy = makeSamplePlayer('player-legacy');
+    const raw: Record<string, unknown> = { ...legacy, _id: legacy.id };
+    delete raw.id;
+    delete raw.levels_rewarded;
+    getCollection('player').docs.set(legacy.id, raw);
+
+    const loaded = await repo.findPlayerById(legacy.id);
+    expect(loaded?.levels_rewarded).toEqual([]);
   });
 });

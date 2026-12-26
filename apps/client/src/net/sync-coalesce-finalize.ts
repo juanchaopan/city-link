@@ -1,6 +1,6 @@
 /** 抵消一个待发批次以后的收尾：从完工刷新里剔掉消失的对象，并保住最新的预算档位。 */
 
-import type { BudgetByService } from '@city-link/protocol';
+import type { BudgetByService, TaxRateByClass } from '@city-link/protocol';
 import { createEmptySyncChanges, ENTITY_ARRAY_KEYS, omitUpserts } from './sync-changes';
 import {
   type CoalesceableBatchDraft,
@@ -21,11 +21,19 @@ export interface CoalesceCancelResult<
   readonly remainingDraft: TDraft | null;
 }
 
+export interface SyncPolicyFields {
+  readonly budgetByService?: BudgetByService;
+  readonly taxByClass?: TaxRateByClass;
+}
+
 interface StripCompletionResult<TBatch extends CoalesceableQueuedBatch> {
   readonly queue: TBatch[];
   readonly latestStrippedBudget?: BudgetByService;
   readonly latestStrippedBudgetIdx: number;
   readonly latestKeptBudgetIdx: number;
+  readonly latestStrippedTax?: TaxRateByClass;
+  readonly latestStrippedTaxIdx: number;
+  readonly latestKeptTaxIdx: number;
 }
 
 interface StripLoopState<TBatch extends CoalesceableQueuedBatch> {
@@ -33,12 +41,30 @@ interface StripLoopState<TBatch extends CoalesceableQueuedBatch> {
   latestStrippedBudget?: BudgetByService;
   latestStrippedBudgetIdx: number;
   latestKeptBudgetIdx: number;
+  latestStrippedTax?: TaxRateByClass;
+  latestStrippedTaxIdx: number;
+  latestKeptTaxIdx: number;
 }
 
 interface StripContext {
   readonly startIdx: number;
   readonly removedObjectIds: ReadonlySet<number>;
   readonly progress: SendProgress;
+}
+
+function recordStrippedPolicies<TBatch extends CoalesceableQueuedBatch>(
+  batch: TBatch,
+  idx: number,
+  acc: StripLoopState<TBatch>,
+): void {
+  if (batch.budgetByService) {
+    acc.latestStrippedBudget = { ...batch.budgetByService };
+    acc.latestStrippedBudgetIdx = idx;
+  }
+  if (batch.taxByClass) {
+    acc.latestStrippedTax = { ...batch.taxByClass };
+    acc.latestStrippedTaxIdx = idx;
+  }
 }
 
 function processBatchForCompletionStrip<TBatch extends CoalesceableQueuedBatch>(
@@ -55,14 +81,12 @@ function processBatchForCompletionStrip<TBatch extends CoalesceableQueuedBatch>(
     ? { ...batch, changes: omitUpserts(batch.changes, ENTITY_ARRAY_KEYS, ctx.removedObjectIds) }
     : batch;
   if (isTargetRefresh && isEmptyBatchIgnoringBudget(candidate)) {
-    if (batch.budgetByService) {
-      acc.latestStrippedBudget = { ...batch.budgetByService };
-      acc.latestStrippedBudgetIdx = idx;
-    }
+    recordStrippedPolicies(batch, idx, acc);
     return;
   }
   acc.out.push(candidate);
   if (idx >= ctx.startIdx && candidate.budgetByService) acc.latestKeptBudgetIdx = idx;
+  if (idx >= ctx.startIdx && candidate.taxByClass) acc.latestKeptTaxIdx = idx;
 }
 
 function stripObjectsFromCompletionBatches<TBatch extends CoalesceableQueuedBatch>(
@@ -73,49 +97,101 @@ function stripObjectsFromCompletionBatches<TBatch extends CoalesceableQueuedBatc
     out: [],
     latestStrippedBudgetIdx: -1,
     latestKeptBudgetIdx: -1,
+    latestStrippedTaxIdx: -1,
+    latestKeptTaxIdx: -1,
   };
   queue.forEach((batch, i) => {
     processBatchForCompletionStrip(batch, i, ctx, acc);
   });
-  const { out, ...budgets } = acc;
-  return { queue: out, ...budgets };
+  const { out, ...policies } = acc;
+  return { queue: out, ...policies };
 }
 
-function resolveBudgetToPreserve<TBatch extends CoalesceableQueuedBatch>(params: {
-  readonly draftBudget?: BudgetByService;
-  readonly targetBudget?: BudgetByService;
+function pickLatestPolicy<T extends object>(params: {
+  readonly draftValue?: T;
+  readonly targetValue?: T;
   readonly targetRemoved: boolean;
-  readonly stripped: StripCompletionResult<TBatch>;
-}): BudgetByService | undefined {
-  if (params.draftBudget) return { ...params.draftBudget };
-  const { latestStrippedBudget, latestStrippedBudgetIdx, latestKeptBudgetIdx } = params.stripped;
-  if (latestStrippedBudget && latestStrippedBudgetIdx > latestKeptBudgetIdx) {
-    return { ...latestStrippedBudget };
+  readonly strippedValue?: T;
+  readonly strippedIdx: number;
+  readonly keptIdx: number;
+}): T | undefined {
+  if (params.draftValue) return { ...params.draftValue };
+  if (params.strippedValue && params.strippedIdx > params.keptIdx) {
+    return { ...params.strippedValue };
   }
-  if (params.targetRemoved && params.targetBudget && latestKeptBudgetIdx < 0) {
-    return { ...params.targetBudget };
+  if (params.targetRemoved && params.targetValue && params.keptIdx < 0) {
+    return { ...params.targetValue };
   }
   return undefined;
 }
 
-function applyBudgetToSafeTail<TBatch extends CoalesceableQueuedBatch>(
+function resolvePoliciesToPreserve<TBatch extends CoalesceableQueuedBatch>(params: {
+  readonly draft: SyncPolicyFields;
+  readonly target: SyncPolicyFields;
+  readonly targetRemoved: boolean;
+  readonly stripped: StripCompletionResult<TBatch>;
+}): SyncPolicyFields {
+  const budgetByService = pickLatestPolicy({
+    draftValue: params.draft.budgetByService,
+    targetValue: params.target.budgetByService,
+    targetRemoved: params.targetRemoved,
+    strippedValue: params.stripped.latestStrippedBudget,
+    strippedIdx: params.stripped.latestStrippedBudgetIdx,
+    keptIdx: params.stripped.latestKeptBudgetIdx,
+  });
+  const taxByClass = pickLatestPolicy({
+    draftValue: params.draft.taxByClass,
+    targetValue: params.target.taxByClass,
+    targetRemoved: params.targetRemoved,
+    strippedValue: params.stripped.latestStrippedTax,
+    strippedIdx: params.stripped.latestStrippedTaxIdx,
+    keptIdx: params.stripped.latestKeptTaxIdx,
+  });
+  return {
+    ...(budgetByService ? { budgetByService } : {}),
+    ...(taxByClass ? { taxByClass } : {}),
+  };
+}
+
+function applyPoliciesToBatch<TBatch extends SyncPolicyFields>(
+  batch: TBatch,
+  policies: SyncPolicyFields,
+): TBatch {
+  if (!policies.budgetByService && !policies.taxByClass) return batch;
+  return {
+    ...batch,
+    ...(policies.budgetByService ? { budgetByService: { ...policies.budgetByService } } : {}),
+    ...(policies.taxByClass ? { taxByClass: { ...policies.taxByClass } } : {}),
+  };
+}
+
+/** 将最新的预算/税率档位挂载到队列最后一个可改批次，不向前倒灌覆盖前置批次的历史政策。 */
+export function applyPoliciesToSafeTail<TBatch extends SyncPolicyFields>(
   queue: TBatch[],
-  budget: BudgetByService,
-  progress: SendProgress,
+  policies: SyncPolicyFields,
+  isSafeBatch: (batch: TBatch) => boolean,
 ): { readonly queue: TBatch[]; readonly attached: boolean } {
-  const safeFlags = queue.map((batch) => isSafeBudgetTargetBatch(batch, progress));
+  const safeFlags = queue.map(isSafeBatch);
   const tailIdx = safeFlags.lastIndexOf(true);
-  if (tailIdx < 0 || queue.slice(tailIdx + 1).some((batch) => batch.budgetByService)) {
+  const blockedByTrailing =
+    tailIdx < 0 ||
+    queue
+      .slice(tailIdx + 1)
+      .some(
+        (batch) =>
+          (Boolean(policies.budgetByService) && Boolean(batch.budgetByService)) ||
+          (Boolean(policies.taxByClass) && Boolean(batch.taxByClass)),
+      );
+  if (blockedByTrailing) {
     return { queue, attached: false };
   }
-  const next = queue.map((batch, i) => {
-    const carriesBudget = i === tailIdx || (safeFlags[i] && batch.budgetByService);
-    return carriesBudget ? { ...batch, budgetByService: { ...budget } } : batch;
-  });
+  const next = queue.map((batch, i) =>
+    i === tailIdx ? applyPoliciesToBatch(batch, policies) : batch,
+  );
   return { queue: next, attached: true };
 }
 
-/** 只剩预算档位要发时，草稿里不再有意义的字段。 */
+/** 只剩政策档位要发时，草稿里不再有意义的字段。 */
 const STRIPPED_BUDGET_DRAFT_KEYS = new Set([
   'batchId',
   'saveHeader',
@@ -123,6 +199,8 @@ const STRIPPED_BUDGET_DRAFT_KEYS = new Set([
   'immediateOps',
   'rolledBackForestTiles',
   'keptCharges',
+  'budgetByService',
+  'taxByClass',
 ]);
 
 const EMPTY_MONEY = {
@@ -132,9 +210,9 @@ const EMPTY_MONEY = {
   taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
 } as const;
 
-function buildBudgetOnlyRemainingDraft<TDraft extends CoalesceableBatchDraft>(
+function buildPolicyOnlyRemainingDraft<TDraft extends CoalesceableBatchDraft>(
   draft: TDraft,
-  budget: BudgetByService,
+  policies: SyncPolicyFields,
 ): TDraft {
   const cleaned = Object.fromEntries(
     Object.entries(draft).filter(([key]) => !STRIPPED_BUDGET_DRAFT_KEYS.has(key)),
@@ -143,7 +221,8 @@ function buildBudgetOnlyRemainingDraft<TDraft extends CoalesceableBatchDraft>(
     ...cleaned,
     ...EMPTY_MONEY,
     changes: createEmptySyncChanges(),
-    budgetByService: { ...budget },
+    ...(policies.budgetByService ? { budgetByService: { ...policies.budgetByService } } : {}),
+    ...(policies.taxByClass ? { taxByClass: { ...policies.taxByClass } } : {}),
   } as TDraft;
 }
 
@@ -160,30 +239,40 @@ interface FinalizeInput<
   readonly progress: SendProgress;
 }
 
-function preserveBudget<
+function preservePolicies<
   TBatch extends CoalesceableQueuedBatch,
   TDraft extends CoalesceableBatchDraft,
 >(
   input: FinalizeInput<TBatch, TDraft>,
   queue: TBatch[],
-  budget: BudgetByService | undefined,
+  policies: SyncPolicyFields,
 ): { readonly queue: TBatch[]; readonly remainingDraft: TDraft | null } {
-  if (!budget) return { queue, remainingDraft: null };
-  const applied = applyBudgetToSafeTail(queue, budget, input.progress);
+  if (!policies.budgetByService && !policies.taxByClass) {
+    return { queue, remainingDraft: null };
+  }
+  const applied = applyPoliciesToSafeTail(queue, policies, (batch) =>
+    isSafeBudgetTargetBatch(batch, input.progress),
+  );
   if (applied.attached) return { queue: applied.queue, remainingDraft: null };
   if (!input.targetRemoved) {
-    return { queue, remainingDraft: buildBudgetOnlyRemainingDraft(input.draft, budget) };
+    return { queue, remainingDraft: buildPolicyOnlyRemainingDraft(input.draft, policies) };
   }
-  const budgetOnlyBatch: TBatch = {
-    ...input.target,
+  const strippedTarget = Object.fromEntries(
+    Object.entries(input.target).filter(
+      ([key]) => key !== 'budgetByService' && key !== 'taxByClass',
+    ),
+  );
+  const policyOnlyBatch = {
+    ...strippedTarget,
     ...EMPTY_MONEY,
     changes: createEmptySyncChanges(),
-    budgetByService: { ...budget },
-  };
-  return { queue: [...queue, budgetOnlyBatch], remainingDraft: null };
+    ...(policies.budgetByService ? { budgetByService: { ...policies.budgetByService } } : {}),
+    ...(policies.taxByClass ? { taxByClass: { ...policies.taxByClass } } : {}),
+  } as TBatch;
+  return { queue: [...queue, policyOnlyBatch], remainingDraft: null };
 }
 
-/** 目标批次抵消以后，整理它后面的批次和预算档位。 */
+/** 目标批次抵消以后，整理它后面的批次和政策档位（预算与税率）。 */
 export function finalizeCoalescedQueue<
   TBatch extends CoalesceableQueuedBatch,
   TDraft extends CoalesceableBatchDraft,
@@ -194,13 +283,13 @@ export function finalizeCoalescedQueue<
     removedObjectIds,
     progress,
   });
-  const budget = resolveBudgetToPreserve({
-    draftBudget: input.draft.budgetByService,
-    targetBudget: input.target.budgetByService,
+  const policies = resolvePoliciesToPreserve({
+    draft: input.draft,
+    target: input.target,
     targetRemoved: input.targetRemoved,
     stripped,
   });
-  const preserved = preserveBudget(input, stripped.queue, budget);
+  const preserved = preservePolicies(input, stripped.queue, policies);
   return {
     coalesced: true,
     nextQueue: preserved.queue,

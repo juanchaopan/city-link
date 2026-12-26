@@ -1,6 +1,11 @@
 /** 每帧推进模拟，把结果送到地图、顶栏和同步队列。 */
 
-import { getNonActiveBuildingsCache } from '@city-link/sim';
+import {
+  canCityLevelUp,
+  type CitySimState,
+  getHourlyLedgerEntryNet,
+  getNonActiveBuildingsCache,
+} from '@city-link/sim';
 import type { BuildSyncSink } from '../../game/build-controller';
 import { estimateCancelRefund } from '../../game/cancel-refund-preview';
 import type { CitySimSession, ReadonlyRoadRenderSnapshot } from '../../game/city-sim-bridge';
@@ -18,6 +23,16 @@ interface HudDelta {
   readonly moneyFen?: number;
   readonly population?: number;
   readonly satisfactionTier?: SatisfactionTier;
+  readonly xp?: number;
+  readonly xpTotal?: number;
+  readonly canLevelUp?: boolean;
+  readonly netIncomeNegative?: boolean;
+}
+
+/** 根据最新小时账本推导净收入是否为负；无账本时保持回退值。 */
+export function resolveSimNetIncomeNegative(state: CitySimState, fallback: boolean): boolean {
+  const latest = state.recentHourlyLedger.at(-1);
+  return latest ? getHourlyLedgerEntryNet(latest) < 0 : fallback;
 }
 
 function hasNonEmptySimSnapshot(snap: ReadonlyRoadRenderSnapshot): boolean {
@@ -59,6 +74,69 @@ export function syncSimSnapshotToMap(
   else rt.mapView.refreshRoadOverlay(simSnap);
 }
 
+function hasInitialXpMismatch(
+  cityState: BuildHostRuntime['cityState'],
+  simSnap: ReadonlyRoadRenderSnapshot,
+  canLevelUp: boolean,
+): boolean {
+  const stateXpTotal = cityState.city.xpTotal ?? cityState.city.xp;
+  return (
+    simSnap.xp !== cityState.city.xp ||
+    stateXpTotal !== simSnap.xpTotal ||
+    cityState.canLevelUp !== canLevelUp
+  );
+}
+
+function collectXpHudDelta(
+  rt: BuildHostRuntime,
+  simSnap: ReadonlyRoadRenderSnapshot,
+  needsInitialSync: boolean,
+): Pick<HudDelta, 'xp' | 'xpTotal' | 'canLevelUp'> {
+  const canLevelUp = canCityLevelUp(simSnap.level, simSnap.xpTotal, rt.simSession.getConfig());
+  const simChanged =
+    simSnap.xp !== rt.lastKnownSimXp ||
+    simSnap.xpTotal !== rt.lastKnownSimXpTotal ||
+    canLevelUp !== rt.lastKnownSimCanLevelUp;
+  if (
+    !simChanged &&
+    !(needsInitialSync && hasInitialXpMismatch(rt.cityState, simSnap, canLevelUp))
+  ) {
+    return {};
+  }
+  rt.lastKnownSimXp = simSnap.xp;
+  rt.lastKnownSimXpTotal = simSnap.xpTotal;
+  rt.lastKnownSimCanLevelUp = canLevelUp;
+  return { xp: simSnap.xp, xpTotal: simSnap.xpTotal, canLevelUp };
+}
+
+function collectNetIncomeHudDelta(
+  rt: BuildHostRuntime,
+  needsInitialSync: boolean,
+): Pick<HudDelta, 'netIncomeNegative'> {
+  const simState = rt.simSession.getState();
+  const netIncomeNegative = resolveSimNetIncomeNegative(simState, rt.lastKnownSimNetIncomeNegative);
+  const initialDiff =
+    needsInitialSync &&
+    simState.recentHourlyLedger.length > 0 &&
+    netIncomeNegative !== rt.cityState.netIncomeNegative;
+  if (netIncomeNegative === rt.lastKnownSimNetIncomeNegative && !initialDiff) {
+    return {};
+  }
+  rt.lastKnownSimNetIncomeNegative = netIncomeNegative;
+  return { netIncomeNegative };
+}
+
+function collectEconomyHudDelta(
+  rt: BuildHostRuntime,
+  simSnap: ReadonlyRoadRenderSnapshot,
+): Pick<HudDelta, 'xp' | 'xpTotal' | 'canLevelUp' | 'netIncomeNegative'> {
+  const needsInitialSync = !rt.frozenSim && !rt.initialLiveEconomySynced;
+  const xpDelta = collectXpHudDelta(rt, simSnap, needsInitialSync);
+  const netDelta = collectNetIncomeHudDelta(rt, needsInitialSync);
+  if (needsInitialSync) rt.initialLiveEconomySynced = true;
+  return { ...xpDelta, ...netDelta };
+}
+
 function collectHudDelta(rt: BuildHostRuntime, simSnap: ReadonlyRoadRenderSnapshot): HudDelta {
   const isMoneyChanged = simSnap.money !== rt.lastKnownSimMoney;
   rt.lastKnownSimMoney = simSnap.money;
@@ -82,26 +160,37 @@ function collectHudDelta(rt: BuildHostRuntime, simSnap: ReadonlyRoadRenderSnapsh
   return {
     ...(isMoneyChanged ? { moneyFen: simSnap.money } : {}),
     ...(isPopulationChanged ? { population, satisfactionTier } : {}),
+    ...collectEconomyHudDelta(rt, simSnap),
   };
 }
 
-/** 把资金、人口和满意度的变化记进城市状态，返回变了哪些。 */
+/** 把资金、人口、满意度、经验与净收入方向的变化记进城市状态，返回变了哪些。 */
 export function absorbHudDelta(
   rt: BuildHostRuntime,
   simSnap: ReadonlyRoadRenderSnapshot,
 ): HudDelta {
   const delta = collectHudDelta(rt, simSnap);
-  const { moneyFen, ...population } = delta;
+  const { moneyFen, xp, xpTotal, ...rest } = delta;
   const money =
     moneyFen === undefined
       ? {}
       : { money: moneyFen, displayMoney: moneyFen, logicalMoney: moneyFen };
-  rt.cityState = { ...rt.cityState, ...money, ...population };
+  const city =
+    xp === undefined && xpTotal === undefined
+      ? {}
+      : {
+          city: {
+            ...rt.cityState.city,
+            ...(xp === undefined ? {} : { xp }),
+            ...(xpTotal === undefined ? {} : { xpTotal }),
+          },
+        };
+  rt.cityState = { ...rt.cityState, ...money, ...city, ...rest };
   return delta;
 }
 
 function enqueueHourlyAccruals(syncSink: BuildSyncSink, stepRes: SimStepResult): boolean {
-  const { hourlyTaxDelta, hourlyMaintenanceDelta } = stepRes;
+  const { hourlyTaxDelta, hourlyMaintenanceDelta, hourlyXpDelta } = stepRes;
   if (hourlyTaxDelta) {
     if (syncSink.recordLocalTaxAccrual) {
       syncSink.recordLocalTaxAccrual(hourlyTaxDelta);
@@ -122,7 +211,14 @@ function enqueueHourlyAccruals(syncSink: BuildSyncSink, stepRes: SimStepResult):
       });
     }
   }
-  return Boolean(hourlyTaxDelta ?? hourlyMaintenanceDelta);
+  if (hourlyXpDelta > 0) {
+    if (syncSink.recordLocalXpAccrual) {
+      syncSink.recordLocalXpAccrual(hourlyXpDelta);
+    } else {
+      syncSink.enqueueLocalChanges({ xpDelta: hourlyXpDelta });
+    }
+  }
+  return Boolean(hourlyTaxDelta ?? hourlyMaintenanceDelta) || hourlyXpDelta > 0;
 }
 
 function enqueueStepSyncUpdates(rt: BuildHostRuntime, stepRes: SimStepResult): void {

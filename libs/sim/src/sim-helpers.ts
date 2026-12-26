@@ -1305,14 +1305,18 @@ export function getEligibleJobTiersForEdu(
   return allowVocationalStar3 ? [2, 0] : [0];
 }
 
+/** 判断道路/对象紧凑状态码是否为在用态（active / upgrading / demolishing）。 */
+export function isOperationalStatusCode(code: number): boolean {
+  return (
+    code === OBJECT_STATUS_CODE.ACTIVE ||
+    code === OBJECT_STATUS_CODE.UPGRADING ||
+    code === OBJECT_STATUS_CODE.DEMOLISHING
+  );
+}
+
 /** 判断道路槽位是否为在用且非高架、非高速的普通路面段。 */
 export function isOperationalNormalRoadSlot(state: CitySimState, slot: number): boolean {
-  const status = state.roads.status[slot] ?? 0;
-  const isOp =
-    status === OBJECT_STATUS_CODE.ACTIVE ||
-    status === OBJECT_STATUS_CODE.UPGRADING ||
-    status === OBJECT_STATUS_CODE.DEMOLISHING;
-  if (!isOp) return false;
+  if (!isOperationalStatusCode(state.roads.status[slot] ?? 0)) return false;
   const grade = state.roads.grade[slot] ?? 0;
   const elevated = state.roads.elevated[slot] ?? 0;
   return elevated === 0 && grade !== ROAD_GRADE_CODE.HIGHWAY;

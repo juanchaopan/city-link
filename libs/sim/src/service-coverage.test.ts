@@ -23,7 +23,7 @@ import {
   getIntersectionCapacityMultiplierBps,
   getPublicServiceFacilityStats,
   getResidentialSchoolStatus,
-  isSplitTaxUnlocked,
+  hasActiveCityHall,
   recomputeServiceCoverage,
 } from './service-coverage';
 import { ensureBuildingRuntime, getStateRewardMultiplyBps } from './sim-helpers';
@@ -658,7 +658,7 @@ describe('service-coverage & satisfaction & maintenance', () => {
     rebuildRoadGridAndGraph(state);
 
     // 未连路市政厅不解锁分税
-    expect(isSplitTaxUnlocked(state)).toBe(false);
+    expect(hasActiveCityHall(state)).toBe(false);
     // 连路奖励建筑全部生效
     expect(getIntersectionCapacityMultiplierBps(state)).toBe(11_500);
     expect(getFreightRouteCostMultiplierBps(state)).toBe(7_500);
