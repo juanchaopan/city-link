@@ -9002,4 +9002,72 @@ describe('道路地形与等级解锁校验（#30）', () => {
     expect(resWithCivic.nextVerifiedState.totals.hourlyMaintenanceFloor).toBe(155_600);
     expect(serverNow).toBeGreaterThan(onlineNow);
   });
+
+  it('拆除市政厅同批平滑归并税率且不误报 TAX_SPLIT_LOCKED，无市政厅重报仍记审计，v8 缺省税率亦平滑归并', () => {
+    const onlineNow = BASE_TIME + 2 * MINUTE_MS;
+    const splitTax = {
+      residential: 'high' as const,
+      commercial: 'low' as const,
+      industrial: 'normal' as const,
+      agricultural: 'low' as const,
+    };
+    const unifiedHigh = {
+      residential: 'high' as const,
+      commercial: 'high' as const,
+      industrial: 'high' as const,
+      agricultural: 'high' as const,
+    };
+    const cityHall = makeFacility({
+      id: 500,
+      kind: 'reward_building',
+      subtype: 'city_hall',
+      level: 2,
+      anchorX: 120,
+      anchorY: 120,
+      width: 3,
+      depth: 3,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+
+    // 1. 本批前有生效市政厅、本批拆除市政厅且上报分税 -> 平滑归并为 residential 档，不记 TAX_SPLIT_LOCKED
+    const stateWithHall = createEmptyVerifiedState();
+    stateWithHall.objects = [cityHall];
+    const demolishRes = verifySyncBatch({
+      verifiedState: stateWithHall,
+      cityMeta: makeCityMeta({ level: 2, taxByClass: splitTax }),
+      request: makeSyncRequest({
+        clientSentAt: onlineNow,
+        taxByClass: splitTax,
+        changes: { ...emptyChanges(), objectsRemove: [500] },
+      }),
+      serverNow: onlineNow,
+      newlyAppliedCredits: [],
+    });
+    expect(demolishRes.effectiveTaxByClass).toEqual(unifiedHigh);
+    expect(demolishRes.audit.reasons).not.toContain('TAX_SPLIT_LOCKED');
+
+    // 2. 本批前已无生效市政厅、仍上报非统一 taxByClass -> 照常记录 TAX_SPLIT_LOCKED 并归并
+    const lockedRes = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ level: 2 }),
+      request: makeSyncRequest({ clientSentAt: onlineNow, taxByClass: splitTax }),
+      serverNow: onlineNow,
+      newlyAppliedCredits: [],
+    });
+    expect(lockedRes.effectiveTaxByClass).toEqual(unifiedHigh);
+    expect(lockedRes.audit.reasons).toContain('TAX_SPLIT_LOCKED');
+
+    // 3. v8 客户端不传 taxByClass、无生效市政厅但 cityMeta.taxByClass 非统一 -> 平滑归并为 residential 档且不误报
+    const v8Res = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: makeCityMeta({ level: 2, taxByClass: splitTax }),
+      request: makeSyncRequest({ clientSentAt: onlineNow }),
+      serverNow: onlineNow,
+      newlyAppliedCredits: [],
+    });
+    expect(v8Res.effectiveTaxByClass).toEqual(unifiedHigh);
+    expect(v8Res.audit.reasons).not.toContain('TAX_SPLIT_LOCKED');
+  });
 });

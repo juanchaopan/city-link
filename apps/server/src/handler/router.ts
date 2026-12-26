@@ -316,45 +316,19 @@ async function handleMailAction(
   services: Services,
 ): Promise<unknown> {
   const player = await services.identity.requireExistingPlayer(caller.openid);
-  if (player.status !== 'active') {
-    throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
-  }
   switch (request.action) {
-    case 'mail.list': {
-      const [listRes, mailVersion] = await Promise.all([
-        services.ops.listMails(player.id, { category: request.category, limit: request.limit }),
-        services.city.getPlayerMailVersion(player.city_id),
-      ]);
-      return { ...listRes, mailVersion };
-    }
-    case 'mail.markRead': {
-      const markRes = await services.ops.markMailsRead(player.id, request.mailIds);
-      const mailVersion =
-        markRes.updatedIds.length > 0
-          ? await services.city.bumpPlayerMailVersion(player.city_id)
-          : await services.city.getPlayerMailVersion(player.city_id);
-      return { ...markRes, mailVersion };
-    }
-    case 'mail.claimReward': {
-      const claimRes = await services.trade.claimLevelReward({
-        mailId: request.mailId,
-        playerId: player.id,
+    case 'mail.list':
+      return services.ops.listMails(player, {
+        category: request.category,
+        limit: request.limit,
       });
-      const mail = await services.ops.resolveMail(player.id, request.mailId);
-      if (!mail) {
-        throw new AppError('NOT_FOUND', '站内信不存在');
-      }
-      const mailVersion = claimRes.alreadyClaimed
-        ? await services.city.getPlayerMailVersion(player.city_id)
-        : await services.city.bumpPlayerMailVersion(player.city_id);
-      return {
-        serverTime: services.ops.ping().serverTime,
-        alreadyClaimed: claimRes.alreadyClaimed,
-        credit: claimRes.credit,
-        mail,
-        mailVersion,
-      };
-    }
+    case 'mail.markRead':
+      return services.ops.markMailsRead(player, request.mailIds);
+    case 'mail.claimReward':
+      return services.trade.claimLevelReward({
+        player,
+        mailId: request.mailId,
+      });
   }
 }
 

@@ -1,21 +1,15 @@
 import type { LevelUpResult } from '@city-link/protocol';
-import {
-  BALANCE_CONFIG_V1,
-  canCityLevelUp,
-  capDisplayXp,
-  updateXpLevelMilestones,
-} from '@city-link/sim';
-import type { IdentityService, PlayerDoc } from '../../identity';
-import type { OpsService } from '../../ops';
+import { BALANCE_CONFIG_V1, canCityLevelUp } from '@city-link/sim';
+import type { PlayerDoc } from '../../identity';
 import { AppError } from '../../shared';
-import type { TradeService } from '../../trade';
-import type { CityDoc, CityRepository } from '../repository/city-repository';
+import type {
+  CityDoc,
+  CityRepository,
+  UpgradeCityLevelTxResult,
+} from '../repository/city-repository';
 
 export interface LevelUpDeps {
   repository: CityRepository;
-  identity: IdentityService;
-  ops: OpsService;
-  trade: TradeService;
   now: () => number;
 }
 
@@ -27,21 +21,6 @@ export interface LevelUpInput {
 
 function makeLevelRewardMailId(playerId: string, level: number): string {
   return `level_reward_${playerId}_${String(level)}`;
-}
-
-async function classifyLevelUpConflict(
-  repository: CityRepository,
-  cityId: string,
-  sessionId: string,
-): Promise<never> {
-  const latest = await repository.findCityById(cityId);
-  if (latest?.status !== 'active') {
-    throw new AppError('CITY_ENDED', '城市已结束');
-  }
-  if (latest.session_id !== sessionId) {
-    throw new AppError('SESSION_EXPIRED', '在另一台设备上打开了');
-  }
-  throw new AppError('SYNC_CONFLICT', '城市等级状态已变更，请重试');
 }
 
 function assertCityReadyForLevelUp(city: CityDoc | null, input: LevelUpInput): CityDoc {
@@ -60,67 +39,36 @@ function assertCityReadyForLevelUp(city: CityDoc | null, input: LevelUpInput): C
   return city;
 }
 
-async function grantFirstTimeLevelReward(
-  deps: LevelUpDeps,
-  params: {
-    playerId: string;
-    playerLevelsRewarded: readonly number[];
-    cityId: string;
-    nextLevel: number;
-    nowMs: number;
-  },
-): Promise<{
-  rewardGranted: boolean;
-  rewardMoney: number;
-  rewardMailId: string | null;
-  mailVersion: number;
-}> {
-  const { playerId, playerLevelsRewarded, cityId, nextLevel, nowMs } = params;
-  const claimedFlag = playerLevelsRewarded.includes(nextLevel)
-    ? false
-    : await deps.identity.claimLevelRewardFlag(playerId, nextLevel);
-  if (!claimedFlag) {
-    const inbox = await deps.repository.findCityInbox(cityId);
-    return {
-      rewardGranted: false,
-      rewardMoney: 0,
-      rewardMailId: null,
-      mailVersion: inbox?.mail_version ?? 0,
-    };
+function unwrapUpgradeOutcome(
+  outcome: UpgradeCityLevelTxResult,
+  serverTime: number,
+): LevelUpResult {
+  switch (outcome.status) {
+    case 'upgraded':
+      return {
+        serverTime,
+        level: outcome.level,
+        xp: outcome.xp,
+        xpTotal: outcome.xpTotal,
+        rewardGranted: outcome.rewardGranted,
+        rewardMoney: outcome.rewardMoney,
+        rewardMailId: outcome.rewardMailId,
+        mailVersion: outcome.mailVersion,
+      };
+    case 'not_found':
+      throw new AppError('NOT_FOUND', '城市不存在');
+    case 'city_ended':
+      throw new AppError('CITY_ENDED', '城市已结束');
+    case 'session_expired':
+      throw new AppError('SESSION_EXPIRED', '在另一台设备上打开了');
+    case 'not_eligible':
+      throw new AppError('BAD_REQUEST', '当前未满足升级条件');
+    case 'level_conflict':
+      throw new AppError('SYNC_CONFLICT', '城市等级状态已变更，请重试');
   }
-
-  const rewardMoney = BALANCE_CONFIG_V1.money.levelUpRewards[nextLevel - 1] ?? 0;
-  const mailId = makeLevelRewardMailId(playerId, nextLevel);
-  await deps.trade.createLevelReward({
-    mailId,
-    playerId,
-    cityId,
-    level: nextLevel,
-    money: rewardMoney,
-    nowMs,
-  });
-  await deps.ops.createMail({
-    id: mailId,
-    player_id: playerId,
-    city_id: cityId,
-    category: 'pending',
-    kind: 'level_reward',
-    payload: { level: nextLevel, money: rewardMoney },
-    created_at: nowMs,
-    read_at: null,
-    resolved_at: null,
-    expires_at: null,
-  });
-  const mailVersion = await deps.repository.incrementCityMailVersion(cityId);
-  return {
-    rewardGranted: true,
-    rewardMoney,
-    rewardMailId: mailId,
-    mailVersion,
-  };
 }
 
-/** 联网确认升级：按当前等级条件更新 city.level，并按玩家维度每级仅发一次奖励与站内信。 */
+/** 联网确认升级：在单事务内原子升级 city.level/sync_seq，并按玩家维度每级仅发一次奖励与站内信。 */
 export async function executeLevelUp(
   deps: LevelUpDeps,
   input: LevelUpInput,
@@ -133,35 +81,19 @@ export async function executeLevelUp(
   const city = assertCityReadyForLevelUp(loaded, input);
   const nowMs = deps.now();
   const nextLevel = city.level + 1;
-  const nextXp = capDisplayXp(city.xp_total, nextLevel);
-  const nextXpLevelAt = updateXpLevelMilestones(city.xp_level_at ?? [], city.xp_total, nowMs);
+  const rewardMoney = BALANCE_CONFIG_V1.money.levelUpRewards[nextLevel - 1] ?? 0;
+  const rewardMailId = makeLevelRewardMailId(input.player.id, nextLevel);
 
-  const upgraded = await deps.repository.upgradeCityLevelConditional({
+  const outcome = await deps.repository.upgradeCityLevelTransaction({
     cityId: city.id,
+    playerId: input.player.id,
     expectedLevel: city.level,
     expectedSessionId: input.sessionId,
-    nextLevel,
-    nextXp,
-    xpLevelAt: nextXpLevelAt,
-  });
-  if (!upgraded) {
-    return classifyLevelUpConflict(deps.repository, city.id, input.sessionId);
-  }
-
-  const rewardOutcome = await grantFirstTimeLevelReward(deps, {
-    playerId: input.player.id,
-    playerLevelsRewarded: input.player.levels_rewarded,
-    cityId: city.id,
-    nextLevel,
+    rewardMoney,
+    rewardMailId,
     nowMs,
   });
-  return {
-    serverTime: nowMs,
-    level: nextLevel,
-    xp: nextXp,
-    xpTotal: city.xp_total,
-    ...rewardOutcome,
-  };
+  return unwrapUpgradeOutcome(outcome, nowMs);
 }
 
 /** 若玩家当前有在用城市，原子递增其 city_inbox.mail_version 并返回新版本；无在用城返回 0。 */

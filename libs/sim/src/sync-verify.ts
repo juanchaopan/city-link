@@ -250,13 +250,22 @@ function resolveEffectiveTaxByClass(
   isIntermediatePart: boolean,
   clips: ClipCollector,
 ): TaxRateByClass {
-  const reported = input.request.taxByClass;
-  if (isIntermediatePart || reported === undefined) {
+  if (isIntermediatePart) {
     return { ...input.cityMeta.taxByClass };
   }
-  const canSplit = hasActiveRewardBuilding(entityRes.nextVerifiedState.objects, 'city_hall');
-  if (!canSplit && !areTaxRatesUniform(reported)) {
-    clips.add('TAX_SPLIT_LOCKED');
+  const canSplitNow = hasActiveRewardBuilding(entityRes.nextVerifiedState.objects, 'city_hall');
+  const reported = input.request.taxByClass;
+  if (reported === undefined) {
+    if (!canSplitNow && !areTaxRatesUniform(input.cityMeta.taxByClass)) {
+      return normalizeTaxRateByClass(input.cityMeta.taxByClass, false);
+    }
+    return { ...input.cityMeta.taxByClass };
+  }
+  if (!canSplitNow && !areTaxRatesUniform(reported)) {
+    const hadCityHallBefore = hasActiveRewardBuilding(input.verifiedState.objects, 'city_hall');
+    if (!hadCityHallBefore) {
+      clips.add('TAX_SPLIT_LOCKED');
+    }
     return normalizeTaxRateByClass(reported, false);
   }
   return { ...reported };

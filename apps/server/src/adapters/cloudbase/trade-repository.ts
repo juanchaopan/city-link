@@ -1,5 +1,12 @@
+import type { MailCategory, MailPayload } from '@city-link/protocol';
 import type { CityDoc, CityInboxDoc } from '../../modules/city/repository/city-repository';
-import { AppError } from '../../modules/shared';
+import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
+import {
+  AppError,
+  normalizeMailCategory,
+  normalizeMailKind,
+  type ServerMailDoc,
+} from '../../modules/shared';
 import type {
   AdGrantDoc,
   CitySyncGuard,
@@ -7,7 +14,6 @@ import type {
   ClaimLevelRewardTxResult,
   CreateOfflineClaimTxInput,
   CreateOfflineClaimTxResult,
-  CreateRewardResult,
   CreditCounterDoc,
   CreditDoc,
   ExecuteAdGrantTxInput,
@@ -27,13 +33,40 @@ import {
   fromStoredDoc,
   getDatabase,
   getDocOrNull,
-  isDuplicateKeyOrConflictError,
   runWithTxRetries,
   toStoredDoc,
   type CloudbaseDatabase,
   type CloudbaseTransaction,
   type StoredDoc,
 } from './db';
+
+interface StoredMailRecord {
+  _id: string;
+  player_id: string;
+  city_id?: string | null;
+  category: MailCategory | 'action_required';
+  kind: string;
+  payload: Record<string, unknown>;
+  created_at: number;
+  read_at: number | null;
+  resolved_at: number | null;
+  expires_at: number | null;
+}
+
+function toServerMailDoc(record: StoredMailRecord): ServerMailDoc {
+  return {
+    id: record._id,
+    player_id: record.player_id,
+    city_id: record.city_id ?? null,
+    category: normalizeMailCategory(record.category),
+    kind: normalizeMailKind(record.kind),
+    payload: record.payload as MailPayload,
+    created_at: record.created_at,
+    read_at: record.read_at,
+    resolved_at: record.resolved_at,
+    expires_at: record.expires_at,
+  };
+}
 
 async function verifyCityGuardInTx(
   tx: CloudbaseTransaction,
@@ -268,66 +301,146 @@ async function findLatestRegionResultInCloudbase(
   return first ? fromStoredDoc(first) : null;
 }
 
-async function createRewardInCloudbase(
-  db: CloudbaseDatabase,
-  doc: RewardDoc,
-): Promise<CreateRewardResult> {
-  try {
-    await db.collection('reward').add({ data: toStoredDoc(doc) });
-    return { created: true, reward: doc };
-  } catch (error) {
-    if (!isDuplicateKeyOrConflictError(error)) throw error;
-    const existing = await getDocOrNull<StoredDoc<RewardDoc>>(db.collection('reward').doc(doc.id));
-    if (!existing) throw error;
-    return { created: false, reward: fromStoredDoc(existing) };
+async function resolveActiveCityInboxInTx(
+  tx: CloudbaseTransaction,
+  playerId: string,
+): Promise<{ activeCityId: string | null; activeInbox: StoredDoc<CityInboxDoc> | null }> {
+  const player = await getDocOrNull<StoredDoc<PlayerDoc>>(tx.collection('player').doc(playerId));
+  const cityId = player?.city_id ?? null;
+  if (!cityId) return { activeCityId: null, activeInbox: null };
+  const city = await getDocOrNull<StoredDoc<CityDoc>>(tx.collection('city').doc(cityId));
+  if (city?.status !== 'active') return { activeCityId: null, activeInbox: null };
+  const activeInbox = await getDocOrNull<StoredDoc<CityInboxDoc>>(
+    tx.collection('city_inbox').doc(cityId),
+  );
+  return { activeCityId: cityId, activeInbox };
+}
+
+async function resolveAlreadyClaimedInTx(params: {
+  tx: CloudbaseTransaction;
+  input: ClaimLevelRewardTxInput;
+  reward: StoredDoc<RewardDoc>;
+  mail: StoredMailRecord;
+  activeCityId: string | null;
+  activeInbox: StoredDoc<CityInboxDoc> | null;
+}): Promise<ClaimLevelRewardTxResult> {
+  const { tx, input, reward, mail, activeCityId, activeInbox } = params;
+  const creditId = `level_reward:${input.mailId}`;
+  const existingCredit = await getDocOrNull<StoredDoc<CreditDoc>>(
+    tx.collection('credit').doc(creditId),
+  );
+  if (!existingCredit) {
+    throw new AppError('INTERNAL', '升级奖励入账记录缺失');
   }
+  let mailVersion = activeInbox?.mail_version ?? 0;
+  let finalMail = mail;
+  if (mail.resolved_at === null) {
+    const resolvedAt = input.nowMs;
+    const readAt = mail.read_at ?? input.nowMs;
+    const expiresAt = mail.expires_at ?? input.mailExpiresAt;
+    await tx
+      .collection('mail')
+      .doc(input.mailId)
+      .update({ data: { resolved_at: resolvedAt, read_at: readAt, expires_at: expiresAt } });
+    finalMail = { ...mail, resolved_at: resolvedAt, read_at: readAt, expires_at: expiresAt };
+    if (activeCityId && activeInbox) {
+      mailVersion += 1;
+      await tx
+        .collection('city_inbox')
+        .doc(activeCityId)
+        .update({ data: { mail_version: mailVersion } });
+    }
+  }
+  return {
+    alreadyClaimed: true,
+    reward: fromStoredDoc(reward),
+    credit: fromStoredDoc(existingCredit),
+    mail: toServerMailDoc(finalMail),
+    mailVersion,
+  };
+}
+
+function buildResolvedMailTimestamps(mail: StoredMailRecord, input: ClaimLevelRewardTxInput) {
+  return {
+    resolved_at: mail.resolved_at ?? input.nowMs,
+    read_at: mail.read_at ?? input.nowMs,
+    expires_at: mail.expires_at ?? input.mailExpiresAt,
+  };
+}
+
+async function claimUnclaimedRewardInTx(params: {
+  tx: CloudbaseTransaction;
+  input: ClaimLevelRewardTxInput;
+  reward: StoredDoc<RewardDoc>;
+  mail: StoredMailRecord;
+  activeCityId: string;
+  activeInbox: StoredDoc<CityInboxDoc> | null;
+}): Promise<ClaimLevelRewardTxResult> {
+  const { tx, input, reward, mail, activeCityId, activeInbox } = params;
+  const nextMailVersion = (activeInbox?.mail_version ?? 0) + 1;
+  const creditRes = await insertCreditInTx(tx, {
+    cityId: activeCityId,
+    source: 'level_reward',
+    sourceId: input.mailId,
+    amount: reward.money,
+    gameDate: input.gameDate,
+    nowMs: input.nowMs,
+    inboxExtraData: activeInbox ? { mail_version: nextMailVersion } : undefined,
+  });
+  if (!creditRes.created && activeInbox && mail.resolved_at === null) {
+    await tx
+      .collection('city_inbox')
+      .doc(activeCityId)
+      .update({ data: { mail_version: nextMailVersion } });
+  }
+  const mailPatch = buildResolvedMailTimestamps(mail, input);
+  await tx
+    .collection('reward')
+    .doc(input.mailId)
+    .update({ data: { claimed_at: input.nowMs, credited_city_id: activeCityId } });
+  await tx.collection('mail').doc(input.mailId).update({ data: mailPatch });
+  return {
+    alreadyClaimed: !creditRes.created,
+    reward: {
+      ...fromStoredDoc(reward),
+      claimed_at: input.nowMs,
+      credited_city_id: activeCityId,
+    },
+    credit: creditRes.credit,
+    mail: toServerMailDoc({ ...mail, ...mailPatch }),
+    mailVersion: activeInbox ? nextMailVersion : 0,
+  };
+}
+
+async function runClaimLevelRewardInTx(
+  tx: CloudbaseTransaction,
+  input: ClaimLevelRewardTxInput,
+): Promise<ClaimLevelRewardTxResult> {
+  const reward = await getDocOrNull<StoredDoc<RewardDoc>>(
+    tx.collection('reward').doc(input.mailId),
+  );
+  if (reward?.player_id !== input.playerId) {
+    throw new AppError('NOT_FOUND', '升级奖励不存在');
+  }
+  const mail = await getDocOrNull<StoredMailRecord>(tx.collection('mail').doc(input.mailId));
+  if (mail?.player_id !== input.playerId) {
+    throw new AppError('NOT_FOUND', '站内信不存在');
+  }
+  const { activeCityId, activeInbox } = await resolveActiveCityInboxInTx(tx, input.playerId);
+  if (reward.claimed_at !== null) {
+    return resolveAlreadyClaimedInTx({ tx, input, reward, mail, activeCityId, activeInbox });
+  }
+  if (!activeCityId) {
+    throw new AppError('CITY_ENDED', '当前没有在用城市，无法领取奖励');
+  }
+  return claimUnclaimedRewardInTx({ tx, input, reward, mail, activeCityId, activeInbox });
 }
 
 async function claimLevelRewardInCloudbase(
   db: CloudbaseDatabase,
   input: ClaimLevelRewardTxInput,
 ): Promise<ClaimLevelRewardTxResult> {
-  const creditId = `level_reward:${input.mailId}`;
-  return runWithTxRetries(async () =>
-    db.runTransaction(async (tx) => {
-      const reward = await getDocOrNull<StoredDoc<RewardDoc>>(
-        tx.collection('reward').doc(input.mailId),
-      );
-      if (reward?.player_id !== input.playerId) {
-        throw new AppError('NOT_FOUND', '升级奖励不存在');
-      }
-      if (reward.claimed_at !== null) {
-        const existingCredit = await getDocOrNull<StoredDoc<CreditDoc>>(
-          tx.collection('credit').doc(creditId),
-        );
-        if (!existingCredit) {
-          throw new AppError('INTERNAL', '升级奖励入账记录缺失');
-        }
-        return {
-          alreadyClaimed: true,
-          reward: fromStoredDoc(reward),
-          credit: fromStoredDoc(existingCredit),
-        };
-      }
-      const creditRes = await insertCreditInTx(tx, {
-        cityId: reward.city_id,
-        source: 'level_reward',
-        sourceId: input.mailId,
-        amount: reward.money,
-        gameDate: input.gameDate,
-        nowMs: input.nowMs,
-      });
-      await tx
-        .collection('reward')
-        .doc(input.mailId)
-        .update({ data: { claimed_at: input.nowMs } });
-      return {
-        alreadyClaimed: !creditRes.created,
-        reward: { ...fromStoredDoc(reward), claimed_at: input.nowMs },
-        credit: creditRes.credit,
-      };
-    }),
-  );
+  return runWithTxRetries(() => db.runTransaction((tx) => runClaimLevelRewardInTx(tx, input)));
 }
 
 async function listCreditsInCloudbase(
@@ -400,7 +513,6 @@ export function createCloudbaseTradeRepository(): TradeRepository {
 
     findLatestRegionResult: (regionId, gameDate) =>
       findLatestRegionResultInCloudbase(getDatabase(), regionId, gameDate),
-    createRewardIdempotent: (doc) => createRewardInCloudbase(getDatabase(), doc),
     claimLevelRewardTransaction: (input) => claimLevelRewardInCloudbase(getDatabase(), input),
   };
 }

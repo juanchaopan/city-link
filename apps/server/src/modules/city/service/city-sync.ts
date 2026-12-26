@@ -393,6 +393,7 @@ async function loadTerrainViewIfNeeded(
 interface BaselineRebuildBatchParams {
   deps: SyncCityDeps;
   city: CityDoc;
+  player: PlayerDoc;
   inbox: CityInboxDoc | null;
   ourSlot: SlotDoc | null;
   cityClimate: Climate | undefined;
@@ -404,9 +405,16 @@ interface BaselineRebuildBatchParams {
 
 function toBaselineComputedBatch(
   city: CityDoc,
+  player: PlayerDoc,
   rebuildRes: Extract<ReturnType<typeof verifyBaselineRebuild>, { ok: true }>,
   serverNow: number,
 ): ComputedSyncBatch {
+  const offlineThresholdSec =
+    player.kind === 'bot'
+      ? BALANCE_CONFIG_V1.time.offlineThresholdBotSec
+      : BALANCE_CONFIG_V1.time.offlineThresholdHumanSec;
+  const isOfflineGap =
+    Math.floor(Math.max(0, serverNow - city.last_sync_at) / 1_000) > offlineThresholdSec;
   return {
     nextVerifiedState: rebuildRes.verifiedState,
     adjustDelta: 0,
@@ -418,7 +426,7 @@ function toBaselineComputedBatch(
     nextVerifiedTaxByClass: city.verified_tax_by_class,
     nextVerifiedHoursMilli: city.verified_hours_milli,
     effectiveTaxByClass: { ...city.tax_by_class },
-    isOfflineGap: false,
+    isOfflineGap,
     audit: rebuildRes.audit,
   };
 }
@@ -469,7 +477,7 @@ async function computeBaselineRebuildBatch(
   if (!rebuildRes.ok) {
     throw new AppError('BAD_REQUEST', rebuildRes.reason);
   }
-  return toBaselineComputedBatch(city, rebuildRes, serverNow);
+  return toBaselineComputedBatch(city, params.player, rebuildRes, serverNow);
 }
 
 interface BatchVerificationParams {
@@ -1064,10 +1072,11 @@ function buildStampLastBatchResult(
 
 function resolveStampedSaveSeq(
   reportedSaveSeq: number,
+  minExpectedSyncSeq: number,
   prevSyncSeq: number,
   nextSyncSeq: number,
 ): number {
-  if (reportedSaveSeq === prevSyncSeq) return nextSyncSeq;
+  if (reportedSaveSeq >= minExpectedSyncSeq && reportedSaveSeq <= prevSyncSeq) return nextSyncSeq;
   return Math.min(reportedSaveSeq, nextSyncSeq);
 }
 
@@ -1087,10 +1096,16 @@ function buildStampPatch(params: {
     request.saveHeader?.creditsApplied !== undefined
       ? Math.min(request.saveHeader.creditsApplied, plan.batch.nextCreditsApplied)
       : plan.batch.nextCreditsApplied;
+  const minExpectedSyncSeq = city.last_batch_result?.syncSeq ?? 0;
   const savePatch = request.saveHeader
     ? {
         save_file: request.saveHeader.saveFile,
-        save_seq: resolveStampedSaveSeq(request.saveHeader.saveSeq, city.sync_seq, nextSyncSeq),
+        save_seq: resolveStampedSaveSeq(
+          request.saveHeader.saveSeq,
+          minExpectedSyncSeq,
+          city.sync_seq,
+          nextSyncSeq,
+        ),
         saved_at: serverNow,
         save_hash: request.saveHeader.saveHash,
         save_money: Math.min(request.saveHeader.saveMoney, plan.batch.nextMoney),
@@ -1246,7 +1261,8 @@ function assertSyncSeqValid(city: CityDoc, request: CitySyncRequest): void {
   if (request.syncSeq > city.sync_seq) {
     throw new AppError('BAD_REQUEST', '同步序号超前，请求非法');
   }
-  if (request.syncSeq < city.sync_seq && !request.baselineRebuild) {
+  const minExpectedSyncSeq = city.last_batch_result?.syncSeq ?? 0;
+  if (request.syncSeq < minExpectedSyncSeq && !request.baselineRebuild) {
     throw new AppError('SYNC_CONFLICT', '本地同步序号已落后，请先对齐最新状态');
   }
 }

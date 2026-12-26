@@ -5,6 +5,7 @@ const opsState = vi.hoisted(() => ({
   jobs: new Map<string, Record<string, unknown>>(),
   switches: new Map<string, Record<string, unknown>>(),
   mails: new Map<string, Record<string, unknown>>(),
+  mailQueryMaxLimit: 1000,
 }));
 
 function matchesFieldCond(actual: unknown, expected: unknown): boolean {
@@ -64,13 +65,27 @@ vi.mock('wx-server-sdk', () => ({
           },
         }),
         where: (cond: Record<string, unknown>) => {
+          let orderField = 'updated_at';
+          let orderDir: 'asc' | 'desc' = 'asc';
+          let limitCount = 1000;
           const query = {
-            orderBy: () => query,
-            limit: () => query,
+            orderBy: (field: string, order: 'asc' | 'desc') => {
+              orderField = field;
+              orderDir = order;
+              return query;
+            },
+            limit: (max: number) => {
+              limitCount = name === 'mail' ? Math.min(max, opsState.mailQueryMaxLimit) : max;
+              return query;
+            },
             get: () => {
               const items = Array.from(getStore(name).values())
                 .filter((d) => matchJobCondition(d, cond))
-                .sort((a, b) => Number(a.updated_at) - Number(b.updated_at));
+                .sort((a, b) => {
+                  const diff = Number(a[orderField] ?? 0) - Number(b[orderField] ?? 0);
+                  return orderDir === 'desc' ? -diff : diff;
+                })
+                .slice(0, limitCount);
               return Promise.resolve({ data: items.map((d) => ({ ...d })) });
             },
             update: ({ data }: { data: Record<string, unknown> }) => {
@@ -134,6 +149,7 @@ describe('云开发 ops 仓储', () => {
     opsState.jobs.clear();
     opsState.switches.clear();
     opsState.mails.clear();
+    opsState.mailQueryMaxLimit = 1000;
   });
 
   it('幂等入队、支持失败退避 lease_until、跳过 excludeIds 并完成/重排任务', async () => {
@@ -188,7 +204,7 @@ describe('云开发 ops 仓储', () => {
     });
   });
 
-  it('mail 仓储支持幂等建信、查询、批量已读（notice 设过期而 pending 不设）与解决信', async () => {
+  it('mail 仓储支持幂等建信、分栏查询防截断早期 pending、严格校验归属的批量已读', async () => {
     const repo = createCloudbaseMailRepository();
     const pendingMail = {
       id: 'level_reward_p1_2',
@@ -219,20 +235,40 @@ describe('云开发 ops 仓储', () => {
     expect((await repo.createMailIdempotent(pendingMail)).created).toBe(false);
     expect((await repo.createMailIdempotent(noticeMail)).created).toBe(true);
 
-    const listed = await repo.listMailsByPlayer('p1');
-    expect(listed).toHaveLength(2);
+    // 越权或包含不存在 ID -> 直接抛 NOT_FOUND 且零部分写入
+    await expect(
+      repo.markMailsRead('p1', ['notice_1', 'missing_id'], 5_000, 9_000),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(repo.markMailsRead('p2', ['notice_1'], 5_000, 9_000)).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+    });
+    expect(opsState.mails.get('notice_1')?.read_at).toBeNull();
 
     const updated = await repo.markMailsRead('p1', ['notice_1', 'level_reward_p1_2'], 5_000, 9_000);
     expect(updated.sort()).toEqual(['level_reward_p1_2', 'notice_1']);
     expect(opsState.mails.get('notice_1')?.expires_at).toBe(9_000);
     expect(opsState.mails.get('level_reward_p1_2')?.expires_at).toBeNull();
 
-    const resolved = await repo.resolveMail('p1', 'level_reward_p1_2', 6_000, 36_000);
-    expect(resolved).toMatchObject({
-      read_at: 5_000,
-      resolved_at: 6_000,
-      expires_at: 36_000,
-    });
-    expect(await repo.resolveMail('p2', 'level_reward_p1_2', 7_000, 37_000)).toBeNull();
+    // 重复标记本人已读信 -> 不抛错，返回空数组
+    expect(await repo.markMailsRead('p1', ['notice_1'], 6_000, 10_000)).toEqual([]);
+
+    // 120 封较新 notice 信在单路查询限 100 条下，分两路按 category 查询仍完整拉回早期 pending 信
+    opsState.mailQueryMaxLimit = 100;
+    for (let i = 0; i < 120; i += 1) {
+      await repo.createMailIdempotent({
+        id: `notice_flood_${String(i)}`,
+        player_id: 'p1',
+        city_id: null,
+        category: 'notice',
+        kind: 'announcement',
+        payload: { title: `公告 ${String(i)}` },
+        created_at: 10_000 + i,
+        read_at: null,
+        resolved_at: null,
+        expires_at: null,
+      });
+    }
+    const listed = await repo.listMailsByPlayer('p1');
+    expect(listed.some((m) => m.id === 'level_reward_p1_2')).toBe(true);
   });
 });

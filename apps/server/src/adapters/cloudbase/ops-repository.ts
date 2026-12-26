@@ -9,14 +9,18 @@ import type {
   OpsSwitchDoc,
   OpsSwitchRepository,
 } from '../../modules/ops/repository/ops-repository';
-import { isMailDocExpired, normalizeMailCategory, normalizeMailKind } from '../../modules/shared';
+import {
+  AppError,
+  isMailDocExpired,
+  normalizeMailCategory,
+  normalizeMailKind,
+} from '../../modules/shared';
 import {
   CLOUDBASE_MAX_LIMIT,
   fromStoredDoc,
   getDatabase,
   getDocOrNull,
   isDuplicateKeyOrConflictError,
-  runWithTxRetries,
   toStoredDoc,
   type CloudbaseDatabase,
   type StoredDoc,
@@ -221,18 +225,23 @@ async function markMailsReadInCloudbase(
   db: CloudbaseDatabase,
   params: { playerId: string; mailIds: readonly string[]; nowMs: number; noticeExpiresAt: number },
 ): Promise<string[]> {
-  if (params.mailIds.length === 0) return [];
+  const uniqueIds = Array.from(new Set(params.mailIds));
+  if (uniqueIds.length === 0) return [];
   const res = await db
     .collection('mail')
-    .where({ _id: db.command.in(params.mailIds), player_id: params.playerId, read_at: null })
+    .where({ _id: db.command.in(uniqueIds), player_id: params.playerId })
     .limit(CLOUDBASE_MAX_LIMIT)
     .get<StoredMailRecord>();
+
+  if (res.data.length !== uniqueIds.length) {
+    throw new AppError('NOT_FOUND', '站内信不存在');
+  }
 
   const noticeIds: string[] = [];
   const pendingIds: string[] = [];
   for (const doc of res.data) {
-    if (isMailDocExpired(doc, params.nowMs)) continue;
-    if (doc.category === 'notice') {
+    if (doc.read_at !== null || isMailDocExpired(doc, params.nowMs)) continue;
+    if (normalizeMailCategory(doc.category) === 'notice') {
       noticeIds.push(doc._id);
     } else {
       pendingIds.push(doc._id);
@@ -262,56 +271,40 @@ async function markMailsReadInCloudbase(
   return [...noticeIds, ...pendingIds];
 }
 
-async function resolveMailInCloudbase(
+async function listMailsByPlayerInCloudbase(
   db: CloudbaseDatabase,
-  params: { playerId: string; mailId: string; nowMs: number; expiresAt: number },
-): Promise<MailDoc | null> {
-  return runWithTxRetries(() =>
-    db.runTransaction(async (tx) => {
-      const record = await getDocOrNull<StoredMailRecord>(tx.collection('mail').doc(params.mailId));
-      if (record?.player_id !== params.playerId) return null;
-      const resolvedAt = record.resolved_at ?? params.nowMs;
-      const readAt = record.read_at ?? params.nowMs;
-      const expiresAt = record.expires_at ?? params.expiresAt;
-      if (
-        resolvedAt !== record.resolved_at ||
-        readAt !== record.read_at ||
-        expiresAt !== record.expires_at
-      ) {
-        await tx
-          .collection('mail')
-          .doc(params.mailId)
-          .update({ data: { resolved_at: resolvedAt, read_at: readAt, expires_at: expiresAt } });
-      }
-      return toCloudbaseMailDoc({
-        ...record,
-        resolved_at: resolvedAt,
-        read_at: readAt,
-        expires_at: expiresAt,
-      });
-    }),
-  );
+  playerId: string,
+): Promise<MailDoc[]> {
+  const [pendingRes, noticeRes] = await Promise.all([
+    db
+      .collection('mail')
+      .where({
+        player_id: playerId,
+        category: db.command.in(['pending', 'action_required']),
+      })
+      .orderBy('created_at', 'desc')
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredMailRecord>(),
+    db
+      .collection('mail')
+      .where({ player_id: playerId, category: 'notice' })
+      .orderBy('created_at', 'desc')
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredMailRecord>(),
+  ]);
+  const merged = new Map<string, MailDoc>();
+  for (const record of [...pendingRes.data, ...noticeRes.data]) {
+    merged.set(record._id, toCloudbaseMailDoc(record));
+  }
+  return Array.from(merged.values());
 }
 
 /** 微信云数据库版 mail 仓储。 */
 export function createCloudbaseMailRepository(): MailRepository {
   return {
     createMailIdempotent: (doc) => createMailInCloudbase(getDatabase(), doc),
-
-    async listMailsByPlayer(playerId) {
-      const res = await getDatabase()
-        .collection('mail')
-        .where({ player_id: playerId })
-        .orderBy('created_at', 'desc')
-        .limit(CLOUDBASE_MAX_LIMIT)
-        .get<StoredMailRecord>();
-      return res.data.map(toCloudbaseMailDoc);
-    },
-
+    listMailsByPlayer: (playerId) => listMailsByPlayerInCloudbase(getDatabase(), playerId),
     markMailsRead: (playerId, mailIds, nowMs, noticeExpiresAt) =>
       markMailsReadInCloudbase(getDatabase(), { playerId, mailIds, nowMs, noticeExpiresAt }),
-
-    resolveMail: (playerId, mailId, nowMs, expiresAt) =>
-      resolveMailInCloudbase(getDatabase(), { playerId, mailId, nowMs, expiresAt }),
   };
 }

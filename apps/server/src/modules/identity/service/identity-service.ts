@@ -33,7 +33,6 @@ export interface IdentityService {
   findPlayersByIds(playerIds: readonly string[]): Promise<PlayerDoc[]>;
   agreePrivacy(openid: string, version: number): Promise<PrivacyAgreeResult>;
   checkText(openid: string, text: string): Promise<ModerationOutcome>;
-  claimLevelRewardFlag(playerId: string, level: number): Promise<boolean>;
 }
 
 function assertValidOpenid(openid: string): void {
@@ -137,7 +136,5 @@ export function createIdentityService({
     },
 
     checkText: (openid, text) => moderator.checkText(openid, text),
-    claimLevelRewardFlag: (playerId, level) =>
-      repository.claimPlayerLevelRewardFlag(playerId, level),
   };
 }

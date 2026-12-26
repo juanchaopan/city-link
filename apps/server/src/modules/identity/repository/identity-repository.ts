@@ -51,6 +51,4 @@ export interface IdentityRepository {
   createPlayerWithOpenid(openidHash: string, player: PlayerDoc): Promise<CreatePlayerResult>;
   updateLastOnlineAt(playerId: string, lastOnlineAt: number): Promise<void>;
   updatePrivacyAgreement(playerId: string, version: number, agreedAt: number): Promise<void>;
-  /** 原子检查并记录已发放升级奖励的等级；首次记录返回 true，已存在返回 false。 */
-  claimPlayerLevelRewardFlag(playerId: string, level: number): Promise<boolean>;
 }

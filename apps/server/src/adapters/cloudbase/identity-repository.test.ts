@@ -248,7 +248,7 @@ describe('云开发 identity 仓储', () => {
     expect(mockState.whereInCalls).toBe(1);
   });
 
-  it('claimPlayerLevelRewardFlag 原子判重并兼容缺失 levels_rewarded 的旧文档', async () => {
+  it('findPlayerById 兼容缺失 levels_rewarded 的旧文档并补为空数组', async () => {
     const repo = createCloudbaseIdentityRepository();
     const legacy = makeSamplePlayer('player-legacy');
     const raw: Record<string, unknown> = { ...legacy, _id: legacy.id };
@@ -258,10 +258,5 @@ describe('云开发 identity 仓储', () => {
 
     const loaded = await repo.findPlayerById(legacy.id);
     expect(loaded?.levels_rewarded).toEqual([]);
-
-    expect(await repo.claimPlayerLevelRewardFlag(legacy.id, 2)).toBe(true);
-    expect(await repo.claimPlayerLevelRewardFlag(legacy.id, 2)).toBe(false);
-    expect(await repo.claimPlayerLevelRewardFlag(legacy.id, 3)).toBe(true);
-    expect((await repo.findPlayerById(legacy.id))?.levels_rewarded).toEqual([2, 3]);
   });
 });

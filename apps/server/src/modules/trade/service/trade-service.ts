@@ -3,22 +3,22 @@ import {
   type AdGrantPurpose,
   type CreditListResult,
   type ExecutedAdResult,
+  type MailClaimRewardResult,
   type PendingCredit,
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1 } from '@city-link/sim';
-import { BEIJING_OFFSET_MS } from '../../shared';
+import type { PlayerDoc } from '../../identity';
+import { AppError, BEIJING_OFFSET_MS, MAIL_RETENTION_MS, toMailItem } from '../../shared';
 import type {
   AdGrantDoc,
   CitySyncGuard,
   CreateOfflineClaimTxResult,
-  CreateRewardResult,
   CreditDoc,
   GrantCreditTxInput,
   GrantCreditTxResult,
   OfflineClaimDoc,
   OfflineClaimDraft,
   RegionResultDoc,
-  RewardDoc,
   TradeRepository,
   TransferTollTxInput,
   TransferTollTxResult,
@@ -43,26 +43,11 @@ export interface ExecuteConfirmedAdGrantsResult {
   aborted: boolean;
 }
 
-export interface CreateLevelRewardInput {
-  mailId: string;
-  playerId: string;
-  cityId: string;
-  level: number;
-  money: number;
-  nowMs?: number;
-}
-
 export interface ClaimLevelRewardInput {
+  player: PlayerDoc;
   mailId: string;
-  playerId: string;
   gameDate?: number;
   nowMs?: number;
-}
-
-export interface ClaimLevelRewardResult {
-  alreadyClaimed: boolean;
-  reward: RewardDoc;
-  credit: PendingCredit;
 }
 
 export interface TradeService {
@@ -85,8 +70,7 @@ export interface TradeService {
   getConstructionAdSpeedups(cityId: string): Promise<Record<number, number>>;
   getFreeGrantRemaining(playerId: string, nowMs?: number): Promise<Record<string, number>>;
   findLatestRegionResult(regionId: string, gameDate?: number): Promise<RegionResultDoc | null>;
-  createLevelReward(input: CreateLevelRewardInput): Promise<CreateRewardResult>;
-  claimLevelReward(input: ClaimLevelRewardInput): Promise<ClaimLevelRewardResult>;
+  claimLevelReward(input: ClaimLevelRewardInput): Promise<MailClaimRewardResult>;
 }
 
 const FREE_GRANT_LIMITS_BY_PURPOSE: Readonly<Record<Exclude<AdGrantPurpose, 'end_city'>, number>> =
@@ -226,35 +210,27 @@ async function computeFreeGrantRemaining(
   return remaining;
 }
 
-function buildRewardDoc(input: CreateLevelRewardInput, nowMs: number): RewardDoc {
-  return {
-    id: input.mailId,
-    mail_id: input.mailId,
-    player_id: input.playerId,
-    city_id: input.cityId,
-    level: input.level,
-    money: input.money,
-    claimed_at: null,
-    doubled: false,
-    created_at: nowMs,
-  };
-}
-
 async function executeClaimLevelReward(
   repository: TradeRepository,
   input: ClaimLevelRewardInput,
   nowMs: number,
-): Promise<ClaimLevelRewardResult> {
+): Promise<MailClaimRewardResult> {
+  if (input.player.status !== 'active') {
+    throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
+  }
   const outcome = await repository.claimLevelRewardTransaction({
     mailId: input.mailId,
-    playerId: input.playerId,
+    playerId: input.player.id,
     nowMs,
     gameDate: input.gameDate ?? 0,
+    mailExpiresAt: nowMs + MAIL_RETENTION_MS,
   });
   return {
+    serverTime: nowMs,
     alreadyClaimed: outcome.alreadyClaimed,
-    reward: outcome.reward,
     credit: toPendingCredit(outcome.credit),
+    mail: toMailItem(outcome.mail),
+    mailVersion: outcome.mailVersion,
   };
 }
 
@@ -294,8 +270,6 @@ export function createTradeService({ repository, now }: TradeServiceDependencies
       computeFreeGrantRemaining(repository, playerId, nowMs ?? now()),
     findLatestRegionResult: (regionId, gameDate) =>
       repository.findLatestRegionResult(regionId, gameDate),
-    createLevelReward: (input) =>
-      repository.createRewardIdempotent(buildRewardDoc(input, input.nowMs ?? now())),
     claimLevelReward: (input) => executeClaimLevelReward(repository, input, input.nowMs ?? now()),
   };
 }

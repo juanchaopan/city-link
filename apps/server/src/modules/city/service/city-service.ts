@@ -380,6 +380,31 @@ async function executeEnterCityBootstrap(
   return { kind: 'none' };
 }
 
+async function resumeExistingSession(
+  deps: CityServiceDependencies,
+  params: {
+    city: CityDoc;
+    sessionId: string | undefined;
+    syncIntervalSec: number;
+    maintenance: MaintenanceStatus;
+  },
+): Promise<SessionResumeResult> {
+  const { city, sessionId, syncIntervalSec, maintenance } = params;
+  if (!sessionId || city.session_id !== sessionId) {
+    throw new AppError('SESSION_EXPIRED', '在另一台设备上打开了');
+  }
+  const hadPending = await recoverPendingPostCommit(deps, city);
+  if (hadPending) {
+    const latest = await deps.repository.findCityById(city.id);
+    if (latest?.status !== 'active') {
+      throw new AppError('CITY_ENDED', '城市已结束');
+    }
+  }
+  const nowMs = deps.now();
+  await deps.repository.updateCitySessionAt(city.id, nowMs);
+  return { serverTime: nowMs, sessionId: city.session_id, syncIntervalSec, maintenance };
+}
+
 async function executeResumeSession(
   deps: CityServiceDependencies,
   { player, cityId, sessionId, forceTakeover }: ResumeSessionInput,
@@ -401,13 +426,7 @@ async function executeResumeSession(
   ]);
 
   if (!forceTakeover) {
-    if (!sessionId || city.session_id !== sessionId) {
-      throw new AppError('SESSION_EXPIRED', '在另一台设备上打开了');
-    }
-    await recoverPendingPostCommit(deps, city);
-    const nowMs = deps.now();
-    await deps.repository.updateCitySessionAt(city.id, nowMs);
-    return { serverTime: nowMs, sessionId: city.session_id, syncIntervalSec, maintenance };
+    return resumeExistingSession(deps, { city, sessionId, syncIntervalSec, maintenance });
   }
 
   // 换设备接管：先原子校验 status='active' 并写入新 session_id（不递增 sync_seq），再补做与构造引导。

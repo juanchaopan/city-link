@@ -3,13 +3,7 @@ import type {
   NewPlayerRecord,
   PlayerDoc,
 } from '../../modules/identity/repository/identity-repository';
-import {
-  CLOUDBASE_MAX_LIMIT,
-  getDatabase,
-  getDocOrNull,
-  isDuplicateKeyOrConflictError,
-  runWithTxRetries,
-} from './db';
+import { CLOUDBASE_MAX_LIMIT, getDatabase, isDuplicateKeyOrConflictError } from './db';
 
 const PLAYER_COLLECTION = 'player';
 const PLAYER_OPENID_COLLECTION = 'player_openid';
@@ -82,32 +76,6 @@ async function createPlayerTx(
   return { created: true, player: { ...player, levels_rewarded: [...player.levels_rewarded] } };
 }
 
-async function claimPlayerLevelRewardFlagInCloudbase(
-  playerId: string,
-  level: number,
-): Promise<boolean> {
-  const db = getDatabase();
-  return runWithTxRetries(() =>
-    db.runTransaction(async (tx) => {
-      const player = await getDocOrNull<StoredPlayerRecord>(
-        tx.collection(PLAYER_COLLECTION).doc(playerId),
-      );
-      if (!player) {
-        throw new Error('玩家档案不存在');
-      }
-      const rewarded = Array.isArray(player.levels_rewarded) ? player.levels_rewarded : [];
-      if (rewarded.includes(level)) {
-        return false;
-      }
-      await tx
-        .collection(PLAYER_COLLECTION)
-        .doc(playerId)
-        .update({ data: { levels_rewarded: [...rewarded, level] } });
-      return true;
-    }),
-  );
-}
-
 /** 微信云数据库版 identity 仓储：使用事务写入 player_openid 与 player 集合。 */
 export function createCloudbaseIdentityRepository(): IdentityRepository {
   return {
@@ -144,6 +112,5 @@ export function createCloudbaseIdentityRepository(): IdentityRepository {
         .doc(playerId)
         .update({ data: { privacy_version: version, privacy_agreed_at: agreedAt } });
     },
-    claimPlayerLevelRewardFlag: claimPlayerLevelRewardFlagInCloudbase,
   };
 }

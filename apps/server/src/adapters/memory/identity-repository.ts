@@ -18,22 +18,6 @@ function requirePlayerInMemory(db: MemoryDatabase, playerId: string): PlayerDoc 
   return player;
 }
 
-function claimLevelRewardFlagInMemory(
-  db: MemoryDatabase,
-  playerId: string,
-  level: number,
-): boolean {
-  const player = requirePlayerInMemory(db, playerId);
-  if (!Array.isArray(player.levels_rewarded)) {
-    player.levels_rewarded = [];
-  }
-  if (player.levels_rewarded.includes(level)) {
-    return false;
-  }
-  player.levels_rewarded.push(level);
-  return true;
-}
-
 /** 内存版 identity 仓储，用于浏览器开发后端与单元测试。 */
 export function createMemoryIdentityRepository(
   db: MemoryDatabase = createMemoryDatabase(),
@@ -87,14 +71,6 @@ export function createMemoryIdentityRepository(
         player.privacy_version = version;
         player.privacy_agreed_at = agreedAt;
         return Promise.resolve();
-      } catch (error) {
-        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
-      }
-    },
-
-    claimPlayerLevelRewardFlag(playerId, level) {
-      try {
-        return Promise.resolve(claimLevelRewardFlagInMemory(db, playerId, level));
       } catch (error) {
         return Promise.reject(error instanceof Error ? error : new Error(String(error)));
       }

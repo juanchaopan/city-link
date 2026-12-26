@@ -1,4 +1,4 @@
-import type { MailCategory, MailKind, MailPayload } from '@city-link/protocol';
+import type { ServerMailDoc } from '../../shared';
 
 /** job_queue 支持的分段任务种类。 */
 export type JobKind = 'open_region' | 'city_move_in' | 'prepare_country' | 'city_end';
@@ -62,18 +62,7 @@ export interface OpsSwitchRepository {
 }
 
 /** mail 集合文档（服务端站内信，按 player_id 索引）。 */
-export interface MailDoc {
-  id: string;
-  player_id: string;
-  city_id: string | null;
-  category: MailCategory;
-  kind: MailKind;
-  payload: MailPayload;
-  created_at: number;
-  read_at: number | null;
-  resolved_at: number | null;
-  expires_at: number | null;
-}
+export type MailDoc = ServerMailDoc;
 
 /** 幂等写信结果。 */
 export interface CreateMailResult {
@@ -91,10 +80,4 @@ export interface MailRepository {
     nowMs: number,
     noticeExpiresAt: number,
   ): Promise<string[]>;
-  resolveMail(
-    playerId: string,
-    mailId: string,
-    nowMs: number,
-    expiresAt: number,
-  ): Promise<MailDoc | null>;
 }

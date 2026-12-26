@@ -9,4 +9,11 @@ export {
   makeOrderedPairId,
   type IdGenerator,
 } from './app-error';
-export { isMailDocExpired, normalizeMailCategory, normalizeMailKind } from './mail-helpers';
+export {
+  isMailDocExpired,
+  MAIL_RETENTION_MS,
+  normalizeMailCategory,
+  normalizeMailKind,
+  toMailItem,
+  type ServerMailDoc,
+} from './mail-helpers';

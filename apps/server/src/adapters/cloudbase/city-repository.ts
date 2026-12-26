@@ -1,5 +1,8 @@
 import {
+  canCityLevelUp,
+  capDisplayXp,
   createEmptyXpLevelAt,
+  updateXpLevelMilestones,
   VERIFIED_DATA_VERSION,
   XP_LEVEL_MILESTONE_COUNT,
 } from '@city-link/sim';
@@ -12,10 +15,12 @@ import type {
   CreateCityTxInput,
   CreateCityTxResult,
   MailDoc,
-  UpgradeCityLevelInput,
+  UpgradeCityLevelTxInput,
+  UpgradeCityLevelTxResult,
 } from '../../modules/city/repository/city-repository';
 import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
-import { AppError } from '../../modules/shared';
+import { AppError, type ServerMailDoc } from '../../modules/shared';
+import type { RewardDoc } from '../../modules/trade/repository/trade-repository';
 import type { SlotDoc, WorldBorderPairView } from '../../modules/world/repository/world-repository';
 import {
   applyBorderPairMutationInCloudbase,
@@ -37,6 +42,7 @@ import {
   runWithTxRetries,
   toStoredDoc,
   type CloudbaseDatabase,
+  type CloudbaseTransaction,
   type StoredDoc,
 } from './db';
 
@@ -335,36 +341,166 @@ async function findCitySnapshotsByIdsInCloudbase(
   return res.data.map(fromStoredDoc);
 }
 
+function checkCloudbaseUpgradeCity(
+  stored: StoredDoc<CityDoc> | null,
+  input: UpgradeCityLevelTxInput,
+): Exclude<UpgradeCityLevelTxResult, { status: 'upgraded' }> | null {
+  if (stored?.player_id !== input.playerId) return { status: 'not_found' };
+  if (stored.status !== 'active') return { status: 'city_ended' };
+  if (stored.session_id !== input.expectedSessionId) return { status: 'session_expired' };
+  if (stored.level !== input.expectedLevel) return { status: 'level_conflict' };
+  if (!canCityLevelUp(stored.level, stored.xp_total)) return { status: 'not_eligible' };
+  return null;
+}
+
+async function writeLevelRewardDocsInTx(
+  tx: CloudbaseTransaction,
+  input: UpgradeCityLevelTxInput,
+  nextLevel: number,
+  inbox: StoredDoc<CityInboxDoc> | null,
+): Promise<number> {
+  const existingReward = await getDocOrNull<StoredDoc<RewardDoc>>(
+    tx.collection('reward').doc(input.rewardMailId),
+  );
+  if (!existingReward) {
+    const rewardDoc: RewardDoc = {
+      id: input.rewardMailId,
+      mail_id: input.rewardMailId,
+      player_id: input.playerId,
+      city_id: input.cityId,
+      credited_city_id: null,
+      level: nextLevel,
+      money: input.rewardMoney,
+      claimed_at: null,
+      doubled: false,
+      created_at: input.nowMs,
+    };
+    await tx.collection('reward').add({ data: toStoredDoc(rewardDoc) });
+  }
+
+  const existingMail = await getDocOrNull<StoredDoc<ServerMailDoc>>(
+    tx.collection('mail').doc(input.rewardMailId),
+  );
+  if (!existingMail) {
+    const mailDoc: ServerMailDoc = {
+      id: input.rewardMailId,
+      player_id: input.playerId,
+      city_id: input.cityId,
+      category: 'pending',
+      kind: 'level_reward',
+      payload: { level: nextLevel, money: input.rewardMoney },
+      created_at: input.nowMs,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    };
+    await tx.collection('mail').add({ data: toStoredDoc(mailDoc) });
+  }
+
+  if (!inbox) return 0;
+  const nextMailVersion = inbox.mail_version + 1;
+  await tx
+    .collection('city_inbox')
+    .doc(input.cityId)
+    .update({ data: { mail_version: nextMailVersion } });
+  return nextMailVersion;
+}
+
+function computeUpgradedCityPatch(city: CityDoc, nowMs: number) {
+  const nextLevel = city.level + 1;
+  const nextSyncSeq = city.sync_seq + 1;
+  const nextXp = capDisplayXp(city.xp_total, nextLevel);
+  const nextXpLevelAt = updateXpLevelMilestones(city.xp_level_at ?? [], city.xp_total, nowMs);
+  return { nextLevel, nextSyncSeq, nextXp, nextXpLevelAt };
+}
+
+async function grantFirstTimeRewardInTx(params: {
+  tx: CloudbaseTransaction;
+  input: UpgradeCityLevelTxInput;
+  rewarded: readonly number[];
+  nextLevel: number;
+  inbox: StoredDoc<CityInboxDoc> | null;
+}): Promise<number> {
+  const { tx, input, rewarded, nextLevel, inbox } = params;
+  await tx
+    .collection('player')
+    .doc(input.playerId)
+    .update({ data: { levels_rewarded: [...rewarded, nextLevel] } });
+  return writeLevelRewardDocsInTx(tx, input, nextLevel, inbox);
+}
+
+function buildUpgradedCityResult(params: {
+  city: CityDoc;
+  patch: ReturnType<typeof computeUpgradedCityPatch>;
+  alreadyRewarded: boolean;
+  input: UpgradeCityLevelTxInput;
+  mailVersion: number;
+}): UpgradeCityLevelTxResult {
+  const { city, patch, alreadyRewarded, input, mailVersion } = params;
+  return {
+    status: 'upgraded',
+    level: patch.nextLevel,
+    syncSeq: patch.nextSyncSeq,
+    xp: patch.nextXp,
+    xpTotal: city.xp_total,
+    rewardGranted: !alreadyRewarded,
+    rewardMoney: alreadyRewarded ? 0 : input.rewardMoney,
+    rewardMailId: alreadyRewarded ? null : input.rewardMailId,
+    mailVersion,
+  };
+}
+
+async function applyUpgradeCityLevelInTx(
+  tx: CloudbaseTransaction,
+  input: UpgradeCityLevelTxInput,
+): Promise<UpgradeCityLevelTxResult> {
+  const storedCity = await getDocOrNull<StoredDoc<CityDoc>>(
+    tx.collection('city').doc(input.cityId),
+  );
+  const failed = checkCloudbaseUpgradeCity(storedCity, input);
+  if (failed || !storedCity) return failed ?? { status: 'not_found' };
+
+  const player = await getDocOrNull<StoredDoc<PlayerDoc>>(
+    tx.collection('player').doc(input.playerId),
+  );
+  if (!player) return { status: 'not_found' };
+
+  const inbox = await getDocOrNull<StoredDoc<CityInboxDoc>>(
+    tx.collection('city_inbox').doc(input.cityId),
+  );
+  const city = toCityDoc(storedCity);
+  const patch = computeUpgradedCityPatch(city, input.nowMs);
+  await tx
+    .collection('city')
+    .doc(input.cityId)
+    .update({
+      data: {
+        level: patch.nextLevel,
+        sync_seq: patch.nextSyncSeq,
+        xp: patch.nextXp,
+        xp_level_at: patch.nextXpLevelAt,
+      },
+    });
+
+  const rewarded = Array.isArray(player.levels_rewarded) ? player.levels_rewarded : [];
+  const alreadyRewarded = rewarded.includes(patch.nextLevel);
+  const mailVersion = alreadyRewarded
+    ? (inbox?.mail_version ?? 0)
+    : await grantFirstTimeRewardInTx({ tx, input, rewarded, nextLevel: patch.nextLevel, inbox });
+
+  return buildUpgradedCityResult({ city, patch, alreadyRewarded, input, mailVersion });
+}
+
 async function upgradeCityLevelInCloudbase(
   db: CloudbaseDatabase,
-  input: UpgradeCityLevelInput,
-): Promise<boolean> {
+  input: UpgradeCityLevelTxInput,
+): Promise<UpgradeCityLevelTxResult> {
   try {
-    return await db.runTransaction(async (tx) => {
-      const stored = await getDocOrNull<StoredDoc<CityDoc>>(
-        tx.collection('city').doc(input.cityId),
-      );
-      if (
-        stored?.status !== 'active' ||
-        stored.session_id !== input.expectedSessionId ||
-        stored.level !== input.expectedLevel
-      ) {
-        return false;
-      }
-      await tx
-        .collection('city')
-        .doc(input.cityId)
-        .update({
-          data: {
-            level: input.nextLevel,
-            xp: input.nextXp,
-            xp_level_at: [...input.xpLevelAt],
-          },
-        });
-      return true;
-    });
+    return await runWithTxRetries(() =>
+      db.runTransaction((tx) => applyUpgradeCityLevelInTx(tx, input)),
+    );
   } catch (error) {
-    if (isDuplicateKeyOrConflictError(error)) return false;
+    if (isDuplicateKeyOrConflictError(error)) return { status: 'level_conflict' };
     throw error;
   }
 }
@@ -422,7 +558,7 @@ export function createCloudbaseCityRepository(): CityRepository {
     recordSyncAudit: (delta) => recordSyncAuditInCloudbase(getDatabase(), delta),
     beginCityEndTransaction: (cityId, reason, nowMs) =>
       beginCityEndInCloudbase(getDatabase(), cityId, reason, nowMs),
-    upgradeCityLevelConditional: (input) => upgradeCityLevelInCloudbase(getDatabase(), input),
+    upgradeCityLevelTransaction: (input) => upgradeCityLevelInCloudbase(getDatabase(), input),
     incrementCityMailVersion: (cityId) =>
       incrementCityMailVersionInCloudbase(getDatabase(), cityId),
   };

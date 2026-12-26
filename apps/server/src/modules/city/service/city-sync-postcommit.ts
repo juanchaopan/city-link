@@ -450,7 +450,7 @@ export async function recoverPendingPostCommit(
   if (!lastResult || lastResult.postCommitDone) {
     return false;
   }
-  const expectedSyncSeq = lastResult.syncSeq;
+  const expectedSyncSeq = city.sync_seq;
   const nowMs = deps.now();
 
   if (lastResult.offlineClaimDraft) {

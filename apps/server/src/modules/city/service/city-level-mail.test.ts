@@ -408,9 +408,90 @@ describe('level.up 联网升级、一次性奖励与并发控制', () => {
       rewardMailId: null,
       mailVersion: 0,
     });
+    expect(server.database.cities.get(city2Doc.id)?.level).toBe(2);
+    expect(server.database.cities.get(city2Doc.id)?.sync_seq).toBe(1);
     expect(server.database.rewards.size).toBe(1);
     expect(server.database.mails.size).toBe(1);
     expect(server.database.cityInboxes.get(city2Doc.id)?.mail_version).toBe(0);
+  });
+
+  it('level.up 递增 sync_seq 与在途 city.sync 互斥：并发 sync 盖章冲突后按新等级重算 xp 与红线', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs, conflictRetryDelayMs: 1 });
+    const a = await createPlayerCity(server, 'openid-lvl-sync-race', '并发城');
+    const cityDoc = mustGet(server.database.cities.get(a.cityId), 'cityDoc');
+    const playerDoc = mustGet(server.database.players.get(a.playerId), 'playerDoc');
+    const lvl3Threshold = BALANCE_CONFIG_V1.experience.levelThresholds[2];
+    const lvl2Redline = getBankruptcyRedline(2);
+    const lvl1Redline = getBankruptcyRedline(1);
+    // 资金介于 2 级红线与 1 级红线之间：按 1 级看跌破红线，按 2 级看未跌破红线
+    expect(lvl2Redline).toBeLessThan(lvl1Redline);
+    cityDoc.credits_applied = 1;
+    cityDoc.money = lvl1Redline - 10_000;
+    cityDoc.xp_total = lvl3Threshold + 500;
+    cityDoc.xp = BALANCE_CONFIG_V1.experience.levelThresholds[2];
+
+    const baseCityRepo = createMemoryCityRepository(server.database);
+    let levelUpFired = false;
+    const racingCityRepo = {
+      ...baseCityRepo,
+      async stampCitySync(input: Parameters<typeof baseCityRepo.stampCitySync>[0]) {
+        if (!levelUpFired) {
+          levelUpFired = true;
+          // 在 city.sync 第一次盖章前，level.up 先原子提交（level 1->2, sync_seq 0->1）
+          const upRes = await baseCityRepo.upgradeCityLevelTransaction({
+            cityId: a.cityId,
+            playerId: a.playerId,
+            expectedLevel: 1,
+            expectedSessionId: a.sessionId,
+            rewardMoney: BALANCE_CONFIG_V1.money.levelUpRewards[1],
+            rewardMailId: `level_reward_${a.playerId}_2`,
+            nowMs,
+          });
+          expect(upRes.status).toBe('upgraded');
+        }
+        return baseCityRepo.stampCitySync(input);
+      },
+    };
+    const app = createGameApp({
+      now: () => nowMs,
+      generateId: createMemoryIdGenerator('lvlrace'),
+      hashOpenid: memoryHashOpenid,
+      moderator: createMemoryContentModerator(),
+      identityRepository: createMemoryIdentityRepository(server.database),
+      terrainStorage: createMemoryTerrainStorage(server.database),
+      verifiedStorage: createMemoryVerifiedStorage(server.database),
+      worldRepository: createMemoryWorldRepository(server.database),
+      cityRepository: racingCityRepo,
+      tradeRepository: createMemoryTradeRepository(server.database),
+      jobRepository: createMemoryJobQueueRepository(server.database),
+      switchRepository: createMemoryOpsSwitchRepository(server.database),
+      mailRepository: createMemoryMailRepository(server.database),
+      conflictRetryDelayMs: 1,
+    });
+
+    nowMs += 60_000;
+    const syncRes = await app.city.syncCity({
+      player: playerDoc,
+      request: makeSyncReq({
+        cityId: a.cityId,
+        sessionId: a.sessionId,
+        batchId: 'batch-race-level-up',
+        syncSeq: 0,
+        clientSentAt: nowMs,
+      }),
+    });
+
+    // 重试后按最新 level=2 盖章（sync_seq=2），xp 按 2 级封顶，且按 2 级红线判定不误入破产保护
+    expect(syncRes.level).toBe(2);
+    expect(syncRes.syncSeq).toBe(2);
+    expect(syncRes.xp).toBe(capDisplayXp(lvl3Threshold + 500, 2));
+    expect(syncRes.bankruptSince).toBeNull();
+    expect(server.database.cities.get(a.cityId)).toMatchObject({
+      level: 2,
+      sync_seq: 2,
+      bankrupt_since: null,
+    });
   });
 });
 
@@ -497,7 +578,7 @@ describe('站内信 mail.list / mail.markRead / mail.claimReward', () => {
       kind: 'border_stub',
     });
 
-    // 越权标记他人信无效
+    // 越权标记他人信与混入不存在 ID 均直接返回 NOT_FOUND，且不产生部分写入
     const markOtherRes = await server.call(
       {
         action: 'mail.markRead',
@@ -506,10 +587,18 @@ describe('站内信 mail.list / mail.markRead / mail.claimReward', () => {
       },
       'openid-mail-b',
     );
-    expect(markOtherRes.ok).toBe(true);
-    expect(
-      mailMarkReadResultSchema.parse(markOtherRes.ok ? markOtherRes.data : null).updatedIds,
-    ).toEqual([]);
+    expect(markOtherRes).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
+    const markMissingRes = await server.call(
+      {
+        action: 'mail.markRead',
+        protocolVersion: PROTOCOL_VERSION,
+        mailIds: ['notice-fresh', 'non-existent-mail'],
+      },
+      'openid-mail-a',
+    );
+    expect(markMissingRes).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+    expect(server.database.mails.get('notice-fresh')?.read_at).toBeNull();
 
     // 本人标记已读：notice 加 30 天过期，pending 不设过期
     const markRes = await server.call(
@@ -618,6 +707,124 @@ describe('站内信 mail.list / mail.markRead / mail.claimReward', () => {
     expect(claim2.credit).toEqual(claim1.credit);
     expect(claim2.mailVersion).toBe(claim1.mailVersion);
     expect(server.database.creditCounters.get(a.cityId)?.next_seq).toBe(3);
+  });
+
+  it('跨城领取旧城未领升级奖励：无活跃城返回 CITY_ENDED，新开二城后入账到当前活跃二城', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+    const a = await createPlayerCity(server, 'openid-claim-cross', '旧城');
+    const rewardMailId = await triggerLevel2Reward(
+      server,
+      'openid-claim-cross',
+      a.cityId,
+      a.sessionId,
+    );
+
+    // 结束旧城，玩家当前无活跃城 -> 领取必须报 CITY_ENDED 且不写 credit / 不改 reward 与 mail
+    nowMs += 60_000;
+    const city1 = mustGet(server.database.cities.get(a.cityId), 'city1');
+    const player = mustGet(server.database.players.get(a.playerId), 'player');
+    const slot1 = mustGet(server.database.slots.get(a.slotId), 'slot1');
+    city1.status = 'history';
+    city1.ended_at = nowMs;
+    city1.end_seen_at = nowMs;
+    player.city_id = null;
+    slot1.free = true;
+    slot1.city_id = null;
+
+    const noCityClaim = await server.call(
+      { action: 'mail.claimReward', protocolVersion: PROTOCOL_VERSION, mailId: rewardMailId },
+      'openid-claim-cross',
+    );
+    expect(noCityClaim).toMatchObject({ ok: false, code: 'CITY_ENDED' });
+    expect(server.database.rewards.get(rewardMailId)?.claimed_at).toBeNull();
+    expect(server.database.mails.get(rewardMailId)?.resolved_at).toBeNull();
+    expect(server.database.credits.has(`level_reward:${rewardMailId}`)).toBe(false);
+
+    // 新开第二座活跃城 -> 领取旧城遗留奖励应入账到二城，并递增二城 credit_seq 与 mail_version
+    const preview2 = await server.call(
+      { action: 'slot.preview', protocolVersion: PROTOCOL_VERSION },
+      'openid-claim-cross',
+    );
+    expect(preview2.ok).toBe(true);
+    if (!preview2.ok) return;
+    const slot2 = slotPreviewResultSchema.parse(preview2.data).current.slotId;
+    const create2 = await server.call(
+      { action: 'city.create', protocolVersion: PROTOCOL_VERSION, slotId: slot2, name: '新城' },
+      'openid-claim-cross',
+    );
+    expect(create2.ok).toBe(true);
+    if (!create2.ok) return;
+    const city2Id = cityCreateResultSchema.parse(create2.data).city.cityId;
+
+    const claimRes = await server.call(
+      { action: 'mail.claimReward', protocolVersion: PROTOCOL_VERSION, mailId: rewardMailId },
+      'openid-claim-cross',
+    );
+    expect(claimRes.ok).toBe(true);
+    if (!claimRes.ok) return;
+    const claimed = mailClaimRewardResultSchema.parse(claimRes.data);
+    expect(claimed.alreadyClaimed).toBe(false);
+    expect(claimed.credit.seq).toBe(2);
+    expect(claimed.mail.rewardClaimed).toBe(true);
+    expect(claimed.mailVersion).toBe(1);
+    expect(server.database.credits.get(`level_reward:${rewardMailId}`)?.city_id).toBe(city2Id);
+    expect(server.database.rewards.get(rewardMailId)?.credited_city_id).toBe(city2Id);
+    expect(server.database.cityInboxes.get(city2Id)).toMatchObject({
+      credit_seq: 2,
+      mail_version: 1,
+    });
+  });
+
+  it('超过 100 封较新 notice 信时不截断早期未领 pending 信，且 pendingCount 与 unreadNoticeCount 准确', async () => {
+    const nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+    const a = await createPlayerCity(server, 'openid-mail-flood', '大信箱城');
+    const rewardMailId = await triggerLevel2Reward(
+      server,
+      'openid-mail-flood',
+      a.cityId,
+      a.sessionId,
+    );
+    await server.app.ops.createMail({
+      id: 'pending-early-friend',
+      player_id: a.playerId,
+      city_id: a.cityId,
+      category: 'pending',
+      kind: 'friend_request',
+      payload: { fromPlayerId: 'p-friend' },
+      created_at: nowMs - 10_000,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    });
+    for (let i = 0; i < 120; i += 1) {
+      await server.app.ops.createMail({
+        id: `notice-flood-${String(i).padStart(3, '0')}`,
+        player_id: a.playerId,
+        city_id: a.cityId,
+        category: 'notice',
+        kind: 'announcement',
+        payload: { title: `通知 ${String(i)}` },
+        created_at: nowMs + 1_000 + i,
+        read_at: null,
+        resolved_at: null,
+        expires_at: null,
+      });
+    }
+
+    const res = await server.call(
+      { action: 'mail.list', protocolVersion: PROTOCOL_VERSION },
+      'openid-mail-flood',
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const list = mailListResultSchema.parse(res.data);
+    expect(list.items).toHaveLength(100);
+    expect(list.pendingCount).toBe(2);
+    expect(list.unreadNoticeCount).toBe(120);
+    expect(list.items.some((m) => m.id === rewardMailId)).toBe(true);
+    expect(list.items.some((m) => m.id === 'pending-early-friend')).toBe(true);
   });
 });
 
@@ -1134,6 +1341,87 @@ describe('city.sync 税率市政厅核验、经验上下限、破产保护全状
     expect(data.endedCity?.endReason).toBe('bankrupt');
     expect(server.database.cities.get(a.cityId)?.status).toBe('ending');
     expect(server.database.cities.get(a.cityId)?.last_batch_result?.postCommitDone).toBe(true);
+    expect(server.database.jobs.has(`city_end_${a.cityId}`)).toBe(true);
+  });
+
+  it('baselineRebuild 在破产保护离线超 12 小时后重进，正确识别离线间隔并进入 24 分钟在线缓冲', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+    const a = await createPlayerCity(server, 'openid-bp-rebuild', '基线破产城');
+    const redline = getBankruptcyRedline(1);
+    const cityDoc = mustGet(server.database.cities.get(a.cityId), 'cityDoc');
+    const saveHash = 'd'.repeat(64);
+    cityDoc.credits_applied = 1;
+    cityDoc.money = redline - 10_000;
+    cityDoc.save_hash = saveHash;
+    cityDoc.save_money = redline - 10_000;
+    cityDoc.save_credits_applied = 1;
+    cityDoc.bankrupt_since = nowMs;
+    cityDoc.bankrupt_deadline = nowMs + BALANCE_CONFIG_V1.time.bankruptcyProtectionSec * 1_000;
+    cityDoc.bankrupt_online_left = null;
+    cityDoc.last_sync_at = nowMs;
+    cityDoc.sync_seq = 2;
+
+    // 离线 15 小时（跨过 12h 破产到期时刻）后经 baselineRebuild 重进 -> 进入 24 分钟在线缓冲且不发重复离线卡片
+    nowMs += 15 * 3_600_000;
+    const rebuildRes = await server.call(
+      makeSyncReq(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'batch-bp-rebuild-offline',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          baselineRebuild: {
+            saveHash,
+            creditsApplied: 1,
+            fullChanges: emptyChanges(),
+          },
+        },
+      ),
+      'openid-bp-rebuild',
+    );
+    expect(rebuildRes.ok).toBe(true);
+    if (!rebuildRes.ok) return;
+    const data = citySyncResultSchema.parse(rebuildRes.data);
+    expect(data.bankruptOnlineLeftSec).toBe(
+      BALANCE_CONFIG_V1.time.bankruptcyOfflineOnlineBufferSec,
+    );
+    expect(data.offlineClaim).toBeUndefined();
+    expect(server.database.cities.get(a.cityId)?.status).toBe('active');
+  });
+
+  it('session.resume(forceTakeover: false) 触发破产恢复后立即返回 CITY_ENDED', async () => {
+    const nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+    const a = await createPlayerCity(server, 'openid-resume-bp', '恢复破产城');
+    const cityDoc = mustGet(server.database.cities.get(a.cityId), 'cityDoc');
+    cityDoc.sync_seq = 1;
+    cityDoc.last_batch_id = 'batch-bp-pending';
+    cityDoc.last_batch_result = {
+      syncSeq: 1,
+      adjustDelta: 0,
+      gameDate: 1,
+      offlineClaimDraft: null,
+      cityEndReason: 'bankrupt',
+      immediateOps: [],
+      postCommitDone: false,
+    };
+
+    const resumeRes = await server.call(
+      {
+        action: 'session.resume',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId: a.cityId,
+        sessionId: a.sessionId,
+        forceTakeover: false,
+      },
+      'openid-resume-bp',
+    );
+    expect(resumeRes).toMatchObject({ ok: false, code: 'CITY_ENDED' });
+    expect(server.database.cities.get(a.cityId)?.status).toBe('ending');
     expect(server.database.jobs.has(`city_end_${a.cityId}`)).toBe(true);
   });
 });

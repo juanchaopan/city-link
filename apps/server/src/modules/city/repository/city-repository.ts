@@ -327,15 +327,35 @@ export interface CancelBorderConstructionTxInput {
 export type CancelBorderConstructionTxResult =
   { status: 'committed' } | { status: 'version_conflict' } | { status: 'stale' };
 
-/** 条件升级城市等级的事务输入（校验 status='active' && session_id && level === expectedLevel）。 */
-export interface UpgradeCityLevelInput {
+/** 单事务升级城市等级并按需发奖发信的输入。 */
+export interface UpgradeCityLevelTxInput {
   cityId: string;
+  playerId: string;
   expectedLevel: number;
   expectedSessionId: string;
-  nextLevel: number;
-  nextXp: number;
-  xpLevelAt: number[];
+  rewardMoney: number;
+  rewardMailId: string;
+  nowMs: number;
 }
+
+/** 单事务升级城市等级结果。 */
+export type UpgradeCityLevelTxResult =
+  | {
+      status: 'upgraded';
+      level: number;
+      syncSeq: number;
+      xp: number;
+      xpTotal: number;
+      rewardGranted: boolean;
+      rewardMoney: number;
+      rewardMailId: string | null;
+      mailVersion: number;
+    }
+  | { status: 'not_found' }
+  | { status: 'city_ended' }
+  | { status: 'session_expired' }
+  | { status: 'level_conflict' }
+  | { status: 'not_eligible' };
 
 /** 每日同步审计累计增量。 */
 export interface SyncAuditDelta {
@@ -386,6 +406,6 @@ export interface CityRepository {
   ): Promise<'written' | 'skipped' | 'stale'>;
   recordSyncAudit(delta: SyncAuditDelta): Promise<void>;
   beginCityEndTransaction(cityId: string, reason: string, nowMs: number): Promise<boolean>;
-  upgradeCityLevelConditional(input: UpgradeCityLevelInput): Promise<boolean>;
+  upgradeCityLevelTransaction(input: UpgradeCityLevelTxInput): Promise<UpgradeCityLevelTxResult>;
   incrementCityMailVersion(cityId: string): Promise<number>;
 }

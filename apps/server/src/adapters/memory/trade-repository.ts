@@ -1,23 +1,32 @@
-import { AppError } from '../../modules/shared';
+import type { MailPayload } from '@city-link/protocol';
+import {
+  AppError,
+  normalizeMailCategory,
+  normalizeMailKind,
+  type ServerMailDoc,
+} from '../../modules/shared';
 import type {
   CitySyncGuard,
   ClaimLevelRewardTxInput,
   ClaimLevelRewardTxResult,
   CreateOfflineClaimTxInput,
   CreateOfflineClaimTxResult,
-  CreateRewardResult,
   CreditDoc,
   ExecuteAdGrantTxInput,
   ExecuteAdGrantTxResult,
   GrantCreditTxInput,
   GrantCreditTxResult,
   RegionResultDoc,
-  RewardDoc,
   TradeRepository,
   TransferTollTxInput,
   TransferTollTxResult,
 } from '../../modules/trade/repository/trade-repository';
-import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
+import {
+  cloneRecord,
+  createMemoryDatabase,
+  type MemoryDatabase,
+  type StoredMemoryMailDoc,
+} from './store';
 
 function passesCityGuard(db: MemoryDatabase, cityId: string, guard?: CitySyncGuard): boolean {
   if (!guard) return true;
@@ -198,14 +207,91 @@ function findLatestRegionResultInMemory(
   return latest ? cloneRecord(latest) : null;
 }
 
-function createRewardInMemory(db: MemoryDatabase, doc: RewardDoc): CreateRewardResult {
-  const existing = db.rewards.get(doc.id);
-  if (existing) {
-    return { created: false, reward: cloneRecord(existing) };
+function toServerMailDocFromMemory(raw: StoredMemoryMailDoc): ServerMailDoc {
+  return {
+    id: raw.id,
+    player_id: raw.player_id,
+    city_id: raw.city_id ?? null,
+    category: normalizeMailCategory(raw.category),
+    kind: normalizeMailKind(raw.kind),
+    payload: cloneRecord(raw.payload) as MailPayload,
+    created_at: raw.created_at,
+    read_at: raw.read_at,
+    resolved_at: raw.resolved_at,
+    expires_at: raw.expires_at,
+  };
+}
+
+function resolveActiveCityInboxInMemory(db: MemoryDatabase, playerId: string) {
+  const player = db.players.get(playerId);
+  const cityId = player?.city_id ?? null;
+  const city = cityId ? db.cities.get(cityId) : undefined;
+  const activeCityId = city?.status === 'active' ? city.id : null;
+  const inbox = activeCityId ? db.cityInboxes.get(activeCityId) : undefined;
+  return { activeCityId, inbox };
+}
+
+function finalizeClaimedRewardInMemory(
+  db: MemoryDatabase,
+  input: ClaimLevelRewardTxInput,
+  reward: NonNullable<ReturnType<MemoryDatabase['rewards']['get']>>,
+  mail: StoredMemoryMailDoc,
+): ClaimLevelRewardTxResult {
+  const creditId = `level_reward:${input.mailId}`;
+  const existingCredit = db.credits.get(creditId);
+  if (!existingCredit) {
+    throw new AppError('INTERNAL', '升级奖励入账记录缺失');
   }
-  const stored = cloneRecord(doc);
-  db.rewards.set(stored.id, stored);
-  return { created: true, reward: cloneRecord(stored) };
+  const { inbox } = resolveActiveCityInboxInMemory(db, input.playerId);
+  if (mail.resolved_at === null) {
+    mail.resolved_at = input.nowMs;
+    mail.read_at = mail.read_at ?? input.nowMs;
+    mail.expires_at = mail.expires_at ?? input.mailExpiresAt;
+    if (inbox) inbox.mail_version += 1;
+  }
+  return {
+    alreadyClaimed: true,
+    reward: cloneRecord(reward),
+    credit: cloneRecord(existingCredit),
+    mail: toServerMailDocFromMemory(mail),
+    mailVersion: inbox?.mail_version ?? 0,
+  };
+}
+
+function claimUnclaimedRewardInMemory(
+  db: MemoryDatabase,
+  input: ClaimLevelRewardTxInput,
+  reward: NonNullable<ReturnType<MemoryDatabase['rewards']['get']>>,
+  mail: StoredMemoryMailDoc,
+): ClaimLevelRewardTxResult {
+  const { activeCityId, inbox } = resolveActiveCityInboxInMemory(db, input.playerId);
+  if (!activeCityId) {
+    throw new AppError('CITY_ENDED', '当前没有在用城市，无法领取奖励');
+  }
+
+  const creditRes = insertCreditIfAbsentInMemory(db, {
+    cityId: activeCityId,
+    source: 'level_reward',
+    sourceId: input.mailId,
+    amount: reward.money,
+    gameDate: input.gameDate,
+    nowMs: input.nowMs,
+  });
+  if (inbox && (creditRes.created || mail.resolved_at === null)) {
+    inbox.mail_version += 1;
+  }
+  reward.claimed_at = input.nowMs;
+  reward.credited_city_id = activeCityId;
+  mail.resolved_at = mail.resolved_at ?? input.nowMs;
+  mail.read_at = mail.read_at ?? input.nowMs;
+  mail.expires_at = mail.expires_at ?? input.mailExpiresAt;
+  return {
+    alreadyClaimed: !creditRes.created,
+    reward: cloneRecord(reward),
+    credit: creditRes.credit,
+    mail: toServerMailDocFromMemory(mail),
+    mailVersion: inbox?.mail_version ?? 0,
+  };
 }
 
 function claimLevelRewardInMemory(
@@ -216,32 +302,14 @@ function claimLevelRewardInMemory(
   if (reward?.player_id !== input.playerId) {
     throw new AppError('NOT_FOUND', '升级奖励不存在');
   }
-  const creditId = `level_reward:${input.mailId}`;
-  if (reward.claimed_at !== null) {
-    const existingCredit = db.credits.get(creditId);
-    if (!existingCredit) {
-      throw new AppError('INTERNAL', '升级奖励入账记录缺失');
-    }
-    return {
-      alreadyClaimed: true,
-      reward: cloneRecord(reward),
-      credit: cloneRecord(existingCredit),
-    };
+  const mail = db.mails.get(input.mailId);
+  if (mail?.player_id !== input.playerId) {
+    throw new AppError('NOT_FOUND', '站内信不存在');
   }
-  const creditRes = insertCreditIfAbsentInMemory(db, {
-    cityId: reward.city_id,
-    source: 'level_reward',
-    sourceId: input.mailId,
-    amount: reward.money,
-    gameDate: input.gameDate,
-    nowMs: input.nowMs,
-  });
-  reward.claimed_at = input.nowMs;
-  return {
-    alreadyClaimed: !creditRes.created,
-    reward: cloneRecord(reward),
-    credit: creditRes.credit,
-  };
+  if (reward.claimed_at !== null) {
+    return finalizeClaimedRewardInMemory(db, input, reward, mail);
+  }
+  return claimUnclaimedRewardInMemory(db, input, reward, mail);
 }
 
 /** 内存版 trade 仓储：支持防重连续序号入账、离线收益入账、过路费入账、升级奖励与广告执行事务。 */
@@ -301,7 +369,6 @@ export function createMemoryTradeRepository(
     findLatestRegionResult: (regionId, gameDate) =>
       Promise.resolve(findLatestRegionResultInMemory(db, regionId, gameDate)),
 
-    createRewardIdempotent: (doc) => Promise.resolve(createRewardInMemory(db, doc)),
     claimLevelRewardTransaction: (input) => Promise.resolve(claimLevelRewardInMemory(db, input)),
   };
 }

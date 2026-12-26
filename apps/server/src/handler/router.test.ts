@@ -56,10 +56,15 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     runTick: vi.fn(),
     createMail: vi.fn(),
     listMails: vi.fn(() =>
-      Promise.resolve({ serverTime: 42, items: [], pendingCount: 0, unreadNoticeCount: 0 }),
+      Promise.resolve({
+        serverTime: 42,
+        items: [],
+        pendingCount: 0,
+        unreadNoticeCount: 0,
+        mailVersion: 1,
+      }),
     ),
-    markMailsRead: vi.fn(() => Promise.resolve({ serverTime: 42, updatedIds: [] })),
-    resolveMail: vi.fn(() => Promise.resolve(null)),
+    markMailsRead: vi.fn(() => Promise.resolve({ serverTime: 42, updatedIds: [], mailVersion: 1 })),
   };
 
   const identity: IdentityService = {
@@ -71,7 +76,6 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     agreePrivacy: (_openid, version) =>
       Promise.resolve({ privacyVersion: version, agreedAt: 42, serverTime: 42 }),
     checkText: () => Promise.resolve('pass'),
-    claimLevelRewardFlag: vi.fn(() => Promise.resolve(true)),
   };
 
   const world: WorldService = {
@@ -127,7 +131,6 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     getConstructionAdSpeedups: vi.fn(() => Promise.resolve({})),
     getFreeGrantRemaining: vi.fn(() => Promise.resolve({})),
     findLatestRegionResult: vi.fn(() => Promise.resolve(null)),
-    createLevelReward: vi.fn(),
     claimLevelReward: vi.fn(),
   };
 
@@ -595,27 +598,19 @@ describe('入口路由与滑窗限流、维护模式', () => {
       gameDate: 0,
       createdAt: 42,
     };
-    vi.spyOn(services.trade, 'claimLevelReward').mockResolvedValueOnce({
+    const claimSpy = vi.spyOn(services.trade, 'claimLevelReward').mockResolvedValueOnce({
+      serverTime: 42,
       alreadyClaimed: false,
-      reward: {
-        id: 'level_reward_player-1_2',
-        mail_id: 'level_reward_player-1_2',
-        player_id: 'player-1',
-        city_id: 'p1_1',
-        level: 2,
-        money: 1_500_000,
-        claimed_at: 42,
-        doubled: false,
-        created_at: 10,
-      },
       credit: claimCredit,
+      mail: resolvedMail,
+      mailVersion: 1,
     });
-    vi.spyOn(services.ops, 'resolveMail').mockResolvedValueOnce(resolvedMail);
-    vi.spyOn(services.ops, 'markMailsRead').mockResolvedValueOnce({
+    const listSpy = vi.spyOn(services.ops, 'listMails');
+    const markSpy = vi.spyOn(services.ops, 'markMailsRead').mockResolvedValueOnce({
       serverTime: 42,
       updatedIds: ['m1'],
+      mailVersion: 2,
     });
-    const bumpSpy = vi.spyOn(services.city, 'bumpPlayerMailVersion');
     const handle = createRouter(services);
 
     const lvlRes = await handle(
@@ -632,6 +627,7 @@ describe('入口路由与滑窗限流、维护模式', () => {
       ok: true,
       data: { serverTime: 42, items: [], pendingCount: 0, unreadNoticeCount: 0, mailVersion: 1 },
     });
+    expect(listSpy).toHaveBeenCalledWith(samplePlayer, { category: 'pending', limit: 20 });
 
     const markRes = await handle(
       { action: 'mail.markRead', protocolVersion: PROTOCOL_VERSION, mailIds: ['m1'] },
@@ -639,9 +635,9 @@ describe('入口路由与滑窗限流、维护模式', () => {
     );
     expect(markRes).toMatchObject({
       ok: true,
-      data: { serverTime: 42, updatedIds: ['m1'], mailVersion: 1 },
+      data: { serverTime: 42, updatedIds: ['m1'], mailVersion: 2 },
     });
-    expect(bumpSpy).toHaveBeenCalledTimes(1);
+    expect(markSpy).toHaveBeenCalledWith(samplePlayer, ['m1']);
 
     const claimRes = await handle(
       {
@@ -661,6 +657,9 @@ describe('入口路由与滑窗限流、维护模式', () => {
         mailVersion: 1,
       },
     });
-    expect(bumpSpy).toHaveBeenCalledTimes(2);
+    expect(claimSpy).toHaveBeenCalledWith({
+      player: samplePlayer,
+      mailId: 'level_reward_player-1_2',
+    });
   });
 });

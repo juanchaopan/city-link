@@ -814,52 +814,100 @@ describe('云开发 city 仓储', () => {
     expect(getTable('city_snapshot').get('p1_1')).toMatchObject({ sync_seq: 3, level: 2 });
   });
 
-  it('upgradeCityLevelConditional 条件升级与 incrementCityMailVersion 原子递增，兼容旧 city 缺失字段', async () => {
+  it('upgradeCityLevelTransaction 单事务原子升级、递增 sync_seq 并按 levels_rewarded 一次性发奖发信', async () => {
     const repo = createCloudbaseCityRepository();
     const tx = sampleTxInput('p1', 'c_1_1_1');
-    getTable('city').set('p1_1', { _id: 'p1_1', ...tx.city });
+    getTable('player').set('p1', { _id: 'p1', city_id: 'p1_1', city_count: 1 });
+    getTable('city').set('p1_1', { _id: 'p1_1', ...tx.city, xp_total: 1_000_000 });
     getTable('city_inbox').set('p1_1', { _id: 'p1_1', ...tx.cityInbox });
 
     const loaded = await repo.findCityById('p1_1');
     expect(loaded?.xp_level_at).toHaveLength(10);
     expect(loaded?.bankrupt_online_left).toBeNull();
 
-    // 错误 session 或错误 expectedLevel 均返回 false
+    // 错误 session 返回 session_expired
     expect(
-      await repo.upgradeCityLevelConditional({
+      await repo.upgradeCityLevelTransaction({
         cityId: 'p1_1',
+        playerId: 'p1',
         expectedLevel: 1,
         expectedSessionId: 'wrong',
-        nextLevel: 2,
-        nextXp: 100,
-        xpLevelAt: [0, 1_000, 0, 0, 0, 0, 0, 0, 0, 0],
+        rewardMoney: 1_500_000,
+        rewardMailId: 'level_reward_p1_2',
+        nowMs: 1_000,
       }),
-    ).toBe(false);
+    ).toEqual({ status: 'session_expired' });
 
-    const upgraded = await repo.upgradeCityLevelConditional({
+    // 首次升级：单事务更新 city.level + sync_seq + player.levels_rewarded + reward + mail + mail_version
+    const upgraded = await repo.upgradeCityLevelTransaction({
       cityId: 'p1_1',
+      playerId: 'p1',
       expectedLevel: 1,
       expectedSessionId: 'sess-1',
-      nextLevel: 2,
-      nextXp: 100,
-      xpLevelAt: [0, 1_000, 0, 0, 0, 0, 0, 0, 0, 0],
+      rewardMoney: 1_500_000,
+      rewardMailId: 'level_reward_p1_2',
+      nowMs: 1_000,
     });
-    expect(upgraded).toBe(true);
-    expect(await repo.findCityById('p1_1')).toMatchObject({ level: 2, xp: 100 });
+    expect(upgraded).toMatchObject({
+      status: 'upgraded',
+      level: 2,
+      syncSeq: 1,
+      rewardGranted: true,
+      rewardMoney: 1_500_000,
+      rewardMailId: 'level_reward_p1_2',
+      mailVersion: 1,
+    });
+    expect(await repo.findCityById('p1_1')).toMatchObject({ level: 2, sync_seq: 1 });
+    expect(getTable('player').get('p1')?.levels_rewarded).toEqual([2]);
+    expect(getTable('reward').get('level_reward_p1_2')).toMatchObject({
+      player_id: 'p1',
+      city_id: 'p1_1',
+      level: 2,
+      money: 1_500_000,
+      claimed_at: null,
+    });
+    expect(getTable('mail').get('level_reward_p1_2')).toMatchObject({
+      player_id: 'p1',
+      category: 'pending',
+      kind: 'level_reward',
+    });
 
-    // 二次按旧等级 1 升级返回 false
+    // 二次按旧等级 1 升级返回 level_conflict
     expect(
-      await repo.upgradeCityLevelConditional({
+      await repo.upgradeCityLevelTransaction({
         cityId: 'p1_1',
+        playerId: 'p1',
         expectedLevel: 1,
         expectedSessionId: 'sess-1',
-        nextLevel: 2,
-        nextXp: 100,
-        xpLevelAt: [0, 1_000, 0, 0, 0, 0, 0, 0, 0, 0],
+        rewardMoney: 1_500_000,
+        rewardMailId: 'level_reward_p1_2',
+        nowMs: 2_000,
       }),
-    ).toBe(false);
+    ).toEqual({ status: 'level_conflict' });
 
-    expect(await repo.incrementCityMailVersion('p1_1')).toBe(1);
+    // 第二座城升到 2 级：levels_rewarded 已含 2 -> 不写新 reward/mail、不增 mail_version，仍增 sync_seq
+    getTable('city').set('p1_2', { _id: 'p1_2', ...tx.city, id: 'p1_2', xp_total: 1_000_000 });
+    getTable('city_inbox').set('p1_2', { _id: 'p1_2', ...tx.cityInbox, city_id: 'p1_2' });
+    const secondCityUp = await repo.upgradeCityLevelTransaction({
+      cityId: 'p1_2',
+      playerId: 'p1',
+      expectedLevel: 1,
+      expectedSessionId: 'sess-1',
+      rewardMoney: 1_500_000,
+      rewardMailId: 'level_reward_p1_2',
+      nowMs: 3_000,
+    });
+    expect(secondCityUp).toMatchObject({
+      status: 'upgraded',
+      level: 2,
+      syncSeq: 1,
+      rewardGranted: false,
+      rewardMoney: 0,
+      rewardMailId: null,
+      mailVersion: 0,
+    });
+    expect(getTable('city_inbox').get('p1_2')?.mail_version).toBe(0);
+
     expect(await repo.incrementCityMailVersion('p1_1')).toBe(2);
     expect(await repo.incrementCityMailVersion('missing')).toBe(0);
   });

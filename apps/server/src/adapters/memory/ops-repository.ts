@@ -7,7 +7,12 @@ import type {
   MailRepository,
   OpsSwitchRepository,
 } from '../../modules/ops/repository/ops-repository';
-import { isMailDocExpired, normalizeMailCategory, normalizeMailKind } from '../../modules/shared';
+import {
+  AppError,
+  isMailDocExpired,
+  normalizeMailCategory,
+  normalizeMailKind,
+} from '../../modules/shared';
 import {
   cloneRecord,
   createMemoryDatabase,
@@ -151,29 +156,25 @@ export function createMemoryMailRepository(
     },
 
     markMailsRead(playerId, mailIds, nowMs, noticeExpiresAt) {
-      const updatedIds: string[] = [];
-      for (const id of mailIds) {
+      const uniqueIds = Array.from(new Set(mailIds));
+      const matched: StoredMemoryMailDoc[] = [];
+      for (const id of uniqueIds) {
         const mail = db.mails.get(id);
-        if (mail?.player_id !== playerId || mail.read_at !== null) continue;
-        if (isMailDocExpired(mail, nowMs)) continue;
+        if (mail?.player_id !== playerId) {
+          return Promise.reject(new AppError('NOT_FOUND', '站内信不存在'));
+        }
+        matched.push(mail);
+      }
+      const updatedIds: string[] = [];
+      for (const mail of matched) {
+        if (mail.read_at !== null || isMailDocExpired(mail, nowMs)) continue;
         mail.read_at = nowMs;
-        if (mail.category === 'notice') {
+        if (normalizeMailCategory(mail.category) === 'notice') {
           mail.expires_at = noticeExpiresAt;
         }
-        updatedIds.push(id);
+        updatedIds.push(mail.id);
       }
       return Promise.resolve(updatedIds);
-    },
-
-    resolveMail(playerId, mailId, nowMs, expiresAt) {
-      const mail = db.mails.get(mailId);
-      if (mail?.player_id !== playerId) {
-        return Promise.resolve(null);
-      }
-      mail.resolved_at = mail.resolved_at ?? nowMs;
-      mail.read_at = mail.read_at ?? nowMs;
-      mail.expires_at = mail.expires_at ?? expiresAt;
-      return Promise.resolve(toOpsMailDoc(mail));
     },
   };
 }
