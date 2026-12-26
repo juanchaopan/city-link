@@ -1,4 +1,4 @@
-import type { MailCategory, MailKind, MailPayload } from '@city-link/protocol';
+import type { MailCategory, MailPayload } from '@city-link/protocol';
 import type {
   CreateMailResult,
   JobDoc,
@@ -9,18 +9,18 @@ import type {
   OpsSwitchDoc,
   OpsSwitchRepository,
 } from '../../modules/ops/repository/ops-repository';
+import { isMailDocExpired, normalizeMailCategory, normalizeMailKind } from '../../modules/shared';
 import {
   CLOUDBASE_MAX_LIMIT,
   fromStoredDoc,
   getDatabase,
   getDocOrNull,
   isDuplicateKeyOrConflictError,
+  runWithTxRetries,
   toStoredDoc,
   type CloudbaseDatabase,
   type StoredDoc,
 } from './db';
-
-const MAX_MAIL_TX_RETRIES = 3;
 
 interface StoredMailRecord {
   _id: string;
@@ -192,21 +192,14 @@ function toCloudbaseMailDoc(record: StoredMailRecord): MailDoc {
     id: record._id,
     player_id: record.player_id,
     city_id: record.city_id ?? null,
-    category: record.category === 'action_required' ? 'pending' : record.category,
-    kind: (record.kind === 'border_port_deadline' ? 'border_stub' : record.kind) as MailKind,
+    category: normalizeMailCategory(record.category),
+    kind: normalizeMailKind(record.kind),
     payload: record.payload as MailPayload,
     created_at: record.created_at,
     read_at: record.read_at,
     resolved_at: record.resolved_at,
     expires_at: record.expires_at,
   };
-}
-
-function isStoredCloudbaseMailExpired(record: StoredMailRecord, nowMs: number): boolean {
-  if (record.category !== 'notice' && record.resolved_at === null) {
-    return false;
-  }
-  return record.expires_at !== null && record.expires_at <= nowMs;
 }
 
 async function createMailInCloudbase(
@@ -238,7 +231,7 @@ async function markMailsReadInCloudbase(
   const noticeIds: string[] = [];
   const pendingIds: string[] = [];
   for (const doc of res.data) {
-    if (isStoredCloudbaseMailExpired(doc, params.nowMs)) continue;
+    if (isMailDocExpired(doc, params.nowMs)) continue;
     if (doc.category === 'notice') {
       noticeIds.push(doc._id);
     } else {
@@ -246,17 +239,25 @@ async function markMailsReadInCloudbase(
     }
   }
 
+  const updates: Promise<unknown>[] = [];
   if (noticeIds.length > 0) {
-    await db
-      .collection('mail')
-      .where({ _id: db.command.in(noticeIds), player_id: params.playerId, read_at: null })
-      .update({ data: { read_at: params.nowMs, expires_at: params.noticeExpiresAt } });
+    updates.push(
+      db
+        .collection('mail')
+        .where({ _id: db.command.in(noticeIds), player_id: params.playerId, read_at: null })
+        .update({ data: { read_at: params.nowMs, expires_at: params.noticeExpiresAt } }),
+    );
   }
   if (pendingIds.length > 0) {
-    await db
-      .collection('mail')
-      .where({ _id: db.command.in(pendingIds), player_id: params.playerId, read_at: null })
-      .update({ data: { read_at: params.nowMs } });
+    updates.push(
+      db
+        .collection('mail')
+        .where({ _id: db.command.in(pendingIds), player_id: params.playerId, read_at: null })
+        .update({ data: { read_at: params.nowMs } }),
+    );
+  }
+  if (updates.length > 0) {
+    await Promise.all(updates);
   }
   return [...noticeIds, ...pendingIds];
 }
@@ -265,40 +266,31 @@ async function resolveMailInCloudbase(
   db: CloudbaseDatabase,
   params: { playerId: string; mailId: string; nowMs: number; expiresAt: number },
 ): Promise<MailDoc | null> {
-  for (let attempt = 0; attempt < MAX_MAIL_TX_RETRIES; attempt += 1) {
-    try {
-      return await db.runTransaction(async (tx) => {
-        const record = await getDocOrNull<StoredMailRecord>(
-          tx.collection('mail').doc(params.mailId),
-        );
-        if (record?.player_id !== params.playerId) return null;
-        const resolvedAt = record.resolved_at ?? params.nowMs;
-        const readAt = record.read_at ?? params.nowMs;
-        const expiresAt = record.expires_at ?? params.expiresAt;
-        if (
-          resolvedAt !== record.resolved_at ||
-          readAt !== record.read_at ||
-          expiresAt !== record.expires_at
-        ) {
-          await tx
-            .collection('mail')
-            .doc(params.mailId)
-            .update({ data: { resolved_at: resolvedAt, read_at: readAt, expires_at: expiresAt } });
-        }
-        return toCloudbaseMailDoc({
-          ...record,
-          resolved_at: resolvedAt,
-          read_at: readAt,
-          expires_at: expiresAt,
-        });
-      });
-    } catch (error) {
-      if (!isDuplicateKeyOrConflictError(error) || attempt + 1 >= MAX_MAIL_TX_RETRIES) {
-        throw error;
+  return runWithTxRetries(() =>
+    db.runTransaction(async (tx) => {
+      const record = await getDocOrNull<StoredMailRecord>(tx.collection('mail').doc(params.mailId));
+      if (record?.player_id !== params.playerId) return null;
+      const resolvedAt = record.resolved_at ?? params.nowMs;
+      const readAt = record.read_at ?? params.nowMs;
+      const expiresAt = record.expires_at ?? params.expiresAt;
+      if (
+        resolvedAt !== record.resolved_at ||
+        readAt !== record.read_at ||
+        expiresAt !== record.expires_at
+      ) {
+        await tx
+          .collection('mail')
+          .doc(params.mailId)
+          .update({ data: { resolved_at: resolvedAt, read_at: readAt, expires_at: expiresAt } });
       }
-    }
-  }
-  return null;
+      return toCloudbaseMailDoc({
+        ...record,
+        resolved_at: resolvedAt,
+        read_at: readAt,
+        expires_at: expiresAt,
+      });
+    }),
+  );
 }
 
 /** 微信云数据库版 mail 仓储。 */

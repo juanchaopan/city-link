@@ -422,6 +422,22 @@ async function isCityStillAtStampedSeq(
   return latest !== null && latest.status === 'active' && latest.sync_seq === expectedSyncSeq;
 }
 
+async function recoverPendingCityEnd(
+  deps: PostCommitDeps,
+  cityId: string,
+  expectedSyncSeq: number,
+  reason: string,
+  nowMs: number,
+): Promise<void> {
+  if (!(await isCityStillAtStampedSeq(deps.repository, cityId, expectedSyncSeq))) {
+    return;
+  }
+  await deps.ops.enqueueCityEndJob(cityId, reason);
+  if (reason === 'bankrupt') {
+    await deps.repository.beginCityEndTransaction(cityId, 'bankrupt', nowMs);
+  }
+}
+
 /**
  * 第 2 步 / enter / session.resume 触发的盖章后中断补做（不改 postCommitDone 标记）。
  * 返回是否发现存在未完成的盖章后写入（hadPendingPostCommit）。
@@ -446,13 +462,6 @@ export async function recoverPendingPostCommit(
     if (claimRes.status === 'stale') return true;
   }
 
-  if (lastResult.cityEndReason) {
-    if (!(await isCityStillAtStampedSeq(deps.repository, city.id, expectedSyncSeq))) {
-      return true;
-    }
-    await deps.ops.enqueueCityEndJob(city.id, lastResult.cityEndReason);
-  }
-
   const acceptedOps = lastResult.immediateOps.filter((op) => op.status === 'accepted');
   if (acceptedOps.length > 0) {
     const verifiedState = await loadVerifiedStateOrEmpty(deps.verifiedStorage, city);
@@ -469,6 +478,10 @@ export async function recoverPendingPostCommit(
       });
       if (outcome.stale) return true;
     }
+  }
+
+  if (lastResult.cityEndReason) {
+    await recoverPendingCityEnd(deps, city.id, expectedSyncSeq, lastResult.cityEndReason, nowMs);
   }
   return true;
 }
@@ -547,38 +560,42 @@ async function applyImmediateOpsStage(
 async function applyCityEndAndSummaryStage(
   deps: PostCommitDeps,
   input: ExecutePostCommitInput,
-): Promise<boolean> {
+): Promise<{ stale: boolean; endedCity: boolean }> {
   const { city, stampedSeq, lastBatchResult } = input;
   if (lastBatchResult.cityEndReason) {
     if (!(await isCityStillAtStampedSeq(deps.repository, city.id, stampedSeq))) {
-      return true;
+      return { stale: true, endedCity: false };
     }
     await deps.ops.enqueueCityEndJob(city.id, lastBatchResult.cityEndReason);
+    if (lastBatchResult.cityEndReason === 'bankrupt') {
+      await deps.repository.beginCityEndTransaction(city.id, 'bankrupt', input.serverNow);
+      return { stale: false, endedCity: true };
+    }
   }
   if (input.plannedSummary) {
     const sumRes = await deps.repository.upsertCitySummaryConditional(
       input.plannedSummary,
       stampedSeq,
     );
-    if (sumRes === 'stale') return true;
+    if (sumRes === 'stale') return { stale: true, endedCity: false };
   }
   if (input.plannedSnapshot) {
     const snapRes = await deps.repository.upsertCitySnapshotIfNewer(
       input.plannedSnapshot,
       stampedSeq,
     );
-    if (snapRes === 'stale') return true;
+    if (snapRes === 'stale') return { stale: true, endedCity: false };
   }
-  return false;
+  return { stale: false, endedCity: false };
 }
 
 async function runPostCommitBordersAndSummary(
   deps: PostCommitDeps,
   input: ExecutePostCommitInput,
   finalImmediateOps: LastBatchImmediateOpRecord[],
-): Promise<{ stale: boolean; completed: boolean }> {
+): Promise<{ stale: boolean; completed: boolean; endedCity: boolean }> {
   const opsStage = await applyImmediateOpsStage(deps, input, finalImmediateOps);
-  if (opsStage.stale) return { stale: true, completed: false };
+  if (opsStage.stale) return { stale: true, completed: false, endedCity: false };
 
   const clearStage = await clearReportedCancelledConstructions({
     deps,
@@ -586,7 +603,7 @@ async function runPostCommitBordersAndSummary(
     expectedSyncSeq: input.stampedSeq,
     cancelledIds: input.clearCancelledConstructionIds,
   });
-  if (clearStage.stale) return { stale: true, completed: false };
+  if (clearStage.stale) return { stale: true, completed: false, endedCity: false };
 
   const completions = input.plannedPortCompletions ?? [];
   const compStage =
@@ -599,14 +616,15 @@ async function runPostCommitBordersAndSummary(
           nowMs: input.serverNow,
         })
       : { stale: false, completed: true };
-  if (compStage.stale) return { stale: true, completed: false };
+  if (compStage.stale) return { stale: true, completed: false, endedCity: false };
 
-  const endOrSummaryStale = await applyCityEndAndSummaryStage(deps, input);
-  if (endOrSummaryStale) return { stale: true, completed: false };
+  const endOrSummary = await applyCityEndAndSummaryStage(deps, input);
+  if (endOrSummary.stale) return { stale: true, completed: false, endedCity: false };
 
   return {
     stale: false,
     completed: opsStage.completed && clearStage.completed && compStage.completed,
+    endedCity: endOrSummary.endedCity,
   };
 }
 
@@ -632,7 +650,7 @@ export async function executePostCommitWrites(
     return { adResults: creditStage.adResults, finalImmediateOps, abortedByStale: true };
   }
 
-  if (borderStage.completed) {
+  if (borderStage.completed && !borderStage.endedCity) {
     await deps.repository.markLastBatchPostCommitDone(input.city.id, input.stampedSeq);
   }
   return { adResults: creditStage.adResults, finalImmediateOps, abortedByStale: false };

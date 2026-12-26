@@ -636,7 +636,6 @@ export {
   getIntersectionCapacityMultiplierBps,
   getPublicServiceFacilityStats,
   getResidentialSchoolStatus,
-  isSplitTaxUnlocked,
   PUBLIC_SERVICE_KEYS_ORDERED,
   recomputeServiceCoverage,
 } from './service-coverage';

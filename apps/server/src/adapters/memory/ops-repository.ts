@@ -1,4 +1,4 @@
-import type { MailKind, MailPayload } from '@city-link/protocol';
+import type { MailPayload } from '@city-link/protocol';
 import type {
   JobDoc,
   JobKind,
@@ -7,6 +7,7 @@ import type {
   MailRepository,
   OpsSwitchRepository,
 } from '../../modules/ops/repository/ops-repository';
+import { isMailDocExpired, normalizeMailCategory, normalizeMailKind } from '../../modules/shared';
 import {
   cloneRecord,
   createMemoryDatabase,
@@ -113,26 +114,18 @@ export function createMemoryOpsSwitchRepository(
 }
 
 function toOpsMailDoc(raw: StoredMemoryMailDoc): MailDoc {
-  const category = raw.category === 'action_required' ? 'pending' : raw.category;
-  const kind = (raw.kind === 'border_port_deadline' ? 'border_stub' : raw.kind) as MailKind;
   return {
     id: raw.id,
     player_id: raw.player_id,
     city_id: raw.city_id ?? null,
-    category,
-    kind,
+    category: normalizeMailCategory(raw.category),
+    kind: normalizeMailKind(raw.kind),
     payload: cloneRecord(raw.payload) as MailPayload,
     created_at: raw.created_at,
     read_at: raw.read_at,
     resolved_at: raw.resolved_at,
     expires_at: raw.expires_at,
   };
-}
-
-function isStoredMailExpired(mail: StoredMemoryMailDoc, nowMs: number): boolean {
-  const isUnresolvedPending = mail.category !== 'notice' && mail.resolved_at === null;
-  if (isUnresolvedPending) return false;
-  return mail.expires_at !== null && mail.expires_at <= nowMs;
 }
 
 /** 内存版 mail 仓储。 */
@@ -162,7 +155,7 @@ export function createMemoryMailRepository(
       for (const id of mailIds) {
         const mail = db.mails.get(id);
         if (mail?.player_id !== playerId || mail.read_at !== null) continue;
-        if (isStoredMailExpired(mail, nowMs)) continue;
+        if (isMailDocExpired(mail, nowMs)) continue;
         mail.read_at = nowMs;
         if (mail.category === 'notice') {
           mail.expires_at = noticeExpiresAt;

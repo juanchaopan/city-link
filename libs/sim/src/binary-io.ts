@@ -391,6 +391,32 @@ export function decompressGzipBounded(
   return streamGunzipBounded(gzBytes, Math.min(maxRawBytes, declaredSize), declaredSize);
 }
 
+/** 校验并断言一个非负安全整数。 */
+export function assertNonNegSafeInt(value: number, label: string): number {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${label} must be a non-negative safe integer: ${String(value)}`);
+  }
+  return value;
+}
+
+/** 写入可空非负安全整数（u8 存在标志 + 可选 i64）。 */
+export function writeNullableSafeInt64(
+  writer: ByteWriter,
+  value: number | null,
+  label: string,
+): void {
+  writer.writeBool(value !== null);
+  if (value !== null) {
+    writer.writeSafeInt64(assertNonNegSafeInt(value, label));
+  }
+}
+
+/** 读取可空非负安全整数（u8 存在标志 + 可选 i64）。 */
+export function readNullableSafeInt64(reader: ByteReader, label: string): number | null {
+  if (!reader.readBool()) return null;
+  return assertNonNegSafeInt(reader.readSafeInt64(), label);
+}
+
 /** 校验并断言一个非负整数计数在安全范围内（防畸形长度导致 OOM）。 */
 export function assertBoundedCount(count: number, max: number, label: string): number {
   if (!Number.isSafeInteger(count) || count < 0 || count > max) {

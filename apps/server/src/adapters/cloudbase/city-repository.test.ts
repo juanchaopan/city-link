@@ -824,7 +824,7 @@ describe('云开发 city 仓储', () => {
     expect(loaded?.xp_level_at).toHaveLength(10);
     expect(loaded?.bankrupt_online_left).toBeNull();
 
-    // 错误 session 或错误 expectedLevel 均返回 null
+    // 错误 session 或错误 expectedLevel 均返回 false
     expect(
       await repo.upgradeCityLevelConditional({
         cityId: 'p1_1',
@@ -834,7 +834,7 @@ describe('云开发 city 仓储', () => {
         nextXp: 100,
         xpLevelAt: [0, 1_000, 0, 0, 0, 0, 0, 0, 0, 0],
       }),
-    ).toBeNull();
+    ).toBe(false);
 
     const upgraded = await repo.upgradeCityLevelConditional({
       cityId: 'p1_1',
@@ -844,9 +844,10 @@ describe('云开发 city 仓储', () => {
       nextXp: 100,
       xpLevelAt: [0, 1_000, 0, 0, 0, 0, 0, 0, 0, 0],
     });
-    expect(upgraded).toMatchObject({ level: 2, xp: 100 });
+    expect(upgraded).toBe(true);
+    expect(await repo.findCityById('p1_1')).toMatchObject({ level: 2, xp: 100 });
 
-    // 二次按旧等级 1 升级返回 null
+    // 二次按旧等级 1 升级返回 false
     expect(
       await repo.upgradeCityLevelConditional({
         cityId: 'p1_1',
@@ -856,7 +857,7 @@ describe('云开发 city 仓储', () => {
         nextXp: 100,
         xpLevelAt: [0, 1_000, 0, 0, 0, 0, 0, 0, 0, 0],
       }),
-    ).toBeNull();
+    ).toBe(false);
 
     expect(await repo.incrementCityMailVersion('p1_1')).toBe(1);
     expect(await repo.incrementCityMailVersion('p1_1')).toBe(2);

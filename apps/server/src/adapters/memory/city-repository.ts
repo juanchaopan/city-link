@@ -344,22 +344,19 @@ function cloneFromMap<T>(map: ReadonlyMap<string, T>, id: string): T | null {
   return found !== undefined ? cloneRecord(found) : null;
 }
 
-function upgradeCityLevelInMemory(
-  db: MemoryDatabase,
-  input: UpgradeCityLevelInput,
-): CityDoc | null {
+function upgradeCityLevelInMemory(db: MemoryDatabase, input: UpgradeCityLevelInput): boolean {
   const city = db.cities.get(input.cityId);
   if (
     city?.status !== 'active' ||
     city.session_id !== input.expectedSessionId ||
     city.level !== input.expectedLevel
   ) {
-    return null;
+    return false;
   }
   city.level = input.nextLevel;
   city.xp = input.nextXp;
   city.xp_level_at = [...input.xpLevelAt];
-  return cloneCityDoc(city);
+  return true;
 }
 
 function incrementCityMailVersionInMemory(db: MemoryDatabase, cityId: string): number {

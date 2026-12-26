@@ -93,8 +93,8 @@ export interface CityService {
   ): Promise<ReadonlyMap<string, NeighborCityInfo>>;
   findLatestHistoryCityName(playerId: string): Promise<string | null>;
   levelUp(input: LevelUpInput): Promise<LevelUpResult>;
-  bumpPlayerMailVersion(playerId: string): Promise<number>;
-  getPlayerMailVersion(playerId: string): Promise<number>;
+  bumpPlayerMailVersion(cityId: string | null): Promise<number>;
+  getPlayerMailVersion(cityId: string | null): Promise<number>;
 }
 
 function assertPlayerEligible(player: PlayerDoc): void {
@@ -152,7 +152,14 @@ async function takeoverAndRecoverActiveCity(
     }
     return { ok: false, endedCity };
   }
-  await recoverPendingPostCommit(deps, activeCity);
+  const hadPending = await recoverPendingPostCommit(deps, activeCity);
+  if (hadPending) {
+    const latestCity = await deps.repository.findCityById(cityId);
+    if (latestCity?.status !== 'active') {
+      return { ok: false, endedCity: latestCity };
+    }
+    return { ok: true, nowMs, sessionId, city: latestCity };
+  }
   return { ok: true, nowMs, sessionId, city: activeCity };
 }
 
@@ -544,7 +551,7 @@ export function createCityService(deps: CityServiceDependencies): CityService {
     findLatestHistoryCityName: (playerId) =>
       resolveLatestHistoryCityName(deps.repository, playerId),
     levelUp: (input) => executeLevelUp(deps, input),
-    bumpPlayerMailVersion: (playerId) => executeBumpPlayerMailVersion(deps, playerId),
-    getPlayerMailVersion: (playerId) => executeGetPlayerMailVersion(deps, playerId),
+    bumpPlayerMailVersion: (cityId) => executeBumpPlayerMailVersion(deps, cityId),
+    getPlayerMailVersion: (cityId) => executeGetPlayerMailVersion(deps, cityId),
   };
 }

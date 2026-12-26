@@ -4,7 +4,14 @@
  * 严格纯整数读写并校验边界与尾随字节，读旧版 v1–v5 存档缺段时由调用方补默认值。
  */
 
-import { assertBoundedCount, ByteReader, ByteWriter } from './binary-io';
+import {
+  assertBoundedCount,
+  assertNonNegSafeInt,
+  ByteReader,
+  ByteWriter,
+  readNullableSafeInt64,
+  writeNullableSafeInt64,
+} from './binary-io';
 
 /** 24 游戏小时环形账本最大保留条数。 */
 export const MAX_HOURLY_LEDGER_ENTRIES = 24;
@@ -63,30 +70,11 @@ export function createDefaultEconomyProgress(xp = 0): EconomyProgressSectionData
   };
 }
 
-function assertNonNegSafeInt(value: number, label: string): number {
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`${label} must be a non-negative safe integer: ${String(value)}`);
-  }
-  return value;
-}
-
 function assertU32(value: number, label: string): number {
   if (!Number.isSafeInteger(value) || value < 0 || value > MAX_UINT32) {
     throw new Error(`${label} out of uint32 range: ${String(value)}`);
   }
   return value;
-}
-
-function writeNullableInt64(writer: ByteWriter, value: number | null, label: string): void {
-  writer.writeBool(value !== null);
-  if (value !== null) {
-    writer.writeSafeInt64(assertNonNegSafeInt(value, label));
-  }
-}
-
-function readNullableInt64(reader: ByteReader, label: string): number | null {
-  if (!reader.readBool()) return null;
-  return assertNonNegSafeInt(reader.readSafeInt64(), label);
 }
 
 function validateBankruptcyWindow(since: number | null, deadline: number | null): void {
@@ -152,8 +140,8 @@ export function encodeEconomyProgressSection(data: EconomyProgressSectionData): 
   for (let i = 0; i < XP_LEVEL_MILESTONE_COUNT; i++) {
     writer.writeSafeInt64(assertNonNegSafeInt(data.xpLevelAt[i] ?? 0, `xpLevelAt[${String(i)}]`));
   }
-  writeNullableInt64(writer, data.bankruptSince, 'bankruptSince');
-  writeNullableInt64(writer, data.bankruptDeadline, 'bankruptDeadline');
+  writeNullableSafeInt64(writer, data.bankruptSince, 'bankruptSince');
+  writeNullableSafeInt64(writer, data.bankruptDeadline, 'bankruptDeadline');
   writer.writeBool(data.bankruptOnlineLeftSec !== null);
   if (data.bankruptOnlineLeftSec !== null) {
     writer.writeU32(assertU32(data.bankruptOnlineLeftSec, 'bankruptOnlineLeftSec'));
@@ -174,8 +162,8 @@ export function decodeEconomyProgressSection(bytes: Uint8Array): EconomyProgress
   for (let i = 0; i < XP_LEVEL_MILESTONE_COUNT; i++) {
     xpLevelAt.push(assertNonNegSafeInt(reader.readSafeInt64(), `xpLevelAt[${String(i)}]`));
   }
-  const bankruptSince = readNullableInt64(reader, 'bankruptSince');
-  const bankruptDeadline = readNullableInt64(reader, 'bankruptDeadline');
+  const bankruptSince = readNullableSafeInt64(reader, 'bankruptSince');
+  const bankruptDeadline = readNullableSafeInt64(reader, 'bankruptDeadline');
   validateBankruptcyWindow(bankruptSince, bankruptDeadline);
   const bankruptOnlineLeftSec = reader.readBool() ? reader.readU32() : null;
   const ledgerCount = assertBoundedCount(

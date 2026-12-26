@@ -5,12 +5,8 @@
  * 严格纯整数与万分比定点数运算，零平台依赖。
  */
 
-import type {
-  BuildingType,
-  SyncBuilding,
-  SyncFacilityObject,
-  TaxByClass,
-} from '@city-link/protocol';
+import type { BuildingType, SyncBuilding, TaxByClass } from '@city-link/protocol';
+import { getResidentialEnvIncomeStarCap } from './city-utilities-env';
 import { MAX_HOURLY_LEDGER_ENTRIES } from './codec-economy';
 import type { HourlyLedgerEntry } from './codec-economy';
 import { MAX_LOCAL_MAILS } from './codec-local-mail';
@@ -21,34 +17,48 @@ import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { clampInt, floorDiv, mulDivFloor } from './fixed-math';
 import {
+  buildNonResTaxParams,
+  computeAgriculturalDailySupply,
+  computeNonResBuildingHourlyTax,
+  computeResidentialBuildingHourlyTax,
+} from './local-market';
+import type { NonResTaxParams } from './local-market';
+import {
+  classifyFacilityMaintenanceCategory,
   computeCityMaintenanceBreakdown,
+  computeCoveredPopulationByPublicServiceFacility,
+  getCivicDiscountBps,
   getFacilityEffectiveDailyMaintenance,
-  isSplitTaxUnlocked,
+  hasActiveCityHall,
 } from './service-coverage';
-import type { CityMaintenanceBreakdown } from './service-coverage';
+import type {
+  CityMaintenanceBreakdown,
+  FacilityMaintenancePrecomputed,
+  MaintenanceCategory,
+} from './service-coverage';
 import {
   apportionLargestRemainder,
   ensureBuildingRuntime,
+  getBuildingDenseIndex,
+  getJobAssignmentsCache,
   hasStateRewardBuilding,
+  i32At,
+  isOperationalStatusCode,
 } from './sim-helpers';
-import { OBJECT_STATUS_CODE } from './sim-state';
 import type { CitySimState } from './sim-state';
 import { getRoadCostConfig, isObjectOperational } from './sync-costs';
-import { computeTransitMaintenance, listOperatingTransitLines } from './transit-lines';
+import {
+  collectIdleMetroStationIds,
+  computeSingleTransitLineDailyMaintenance,
+  listOperatingTransitLines,
+} from './transit-lines';
 
-/** C1/C2a 展示与 24h 账本共用的 7 类维护费固定键顺序。 */
-export const MAINTENANCE_CATEGORIES = [
-  'roads',
-  'rail',
-  'transit',
-  'utilities',
-  'publicServices',
-  'wasteAndPark',
-  'rewardBuildings',
-] as const;
-
-/** 7 类维护费分项键名。 */
-export type MaintenanceCategory = (typeof MAINTENANCE_CATEGORIES)[number];
+export {
+  classifyFacilityMaintenanceCategory,
+  hasActiveCityHall,
+  MAINTENANCE_CATEGORIES,
+} from './service-coverage';
+export type { MaintenanceCategory } from './service-coverage';
 
 /** 7 类维护费分项金额（可表示日维护费或小时维护费，单位：整数分）。 */
 export interface MaintenanceCategoryBreakdown {
@@ -107,22 +117,6 @@ export interface HourlyLedgerSummary {
   readonly latestNet: number;
 }
 
-const ROAD_FACILITY_SUBTYPES = new Set(['ramp', 'interchange']);
-const RAIL_FACILITY_SUBTYPES = new Set([
-  'railFreightStation',
-  'rail_freight_station',
-  'railPassengerStation',
-  'rail_passenger_station',
-]);
-
-/** 判断城市是否拥有在用且已连路的市政厅（`city_hall`），决定是否允许四类税率分开调整。 */
-export function hasActiveCityHall(
-  state: CitySimState,
-  config: BalanceConfig = BALANCE_CONFIG_V1,
-): boolean {
-  return isSplitTaxUnlocked(state, config);
-}
-
 /** 判断四类税率档位是否完全一致。 */
 export function areTaxRatesUniform(taxByClass: TaxRateByClass): boolean {
   const base = taxByClass.residential;
@@ -169,19 +163,6 @@ export function setTaxRateByClass(
   state.taxByClass.industrial = effective.industrial;
   state.taxByClass.agricultural = effective.agricultural;
   return effective;
-}
-
-/** 将单个设施对象归类到 7 类维护费分项之一。 */
-export function classifyFacilityMaintenanceCategory(
-  fac: Pick<SyncFacilityObject, 'kind' | 'subtype'>,
-): MaintenanceCategory {
-  if (fac.kind === 'utility_plant') return 'utilities';
-  if (fac.kind === 'public_service') return 'publicServices';
-  if (fac.kind === 'park' || fac.kind === 'waste_site') return 'wasteAndPark';
-  if (fac.kind === 'reward_building') return 'rewardBuildings';
-  if (ROAD_FACILITY_SUBTYPES.has(fac.subtype)) return 'roads';
-  if (RAIL_FACILITY_SUBTYPES.has(fac.subtype)) return 'rail';
-  return 'transit';
 }
 
 function toCategoryBreakdown(values: readonly number[]): MaintenanceCategoryBreakdown {
@@ -232,14 +213,6 @@ export function computeMaintenanceByCategory(
   return buildMaintenanceCategoriesFromBreakdown(computeCityMaintenanceBreakdown(state, config));
 }
 
-function resolveEnvStarCap(envAvg: number, hasMuseum: boolean, config: BalanceConfig): number {
-  const t = config.growth.environment.envIncomeStarThresholds;
-  const relax = hasMuseum ? config.growth.environment.museumEnvThresholdRelax : 0;
-  if (envAvg >= t[3] + relax) return 4;
-  if (envAvg >= t[2] + relax) return 3;
-  return envAvg >= t[1] + relax ? 2 : 1;
-}
-
 function collectResidentialStarSums(
   state: CitySimState,
   config: BalanceConfig,
@@ -251,7 +224,11 @@ function collectResidentialStarSums(
     if (row.count <= 0) continue;
     const resB = state.buildings.get(row.residentialId);
     if (!resB || resB.status === 'constructing' || resB.status === 'rebuilding') continue;
-    const envCap = resolveEnvStarCap(ensureBuildingRuntime(state, resB).envAvg, hasMuseum, config);
+    const envCap = getResidentialEnvIncomeStarCap(
+      ensureBuildingRuntime(state, resB).envAvg,
+      hasMuseum,
+      config,
+    );
     const empSolid = Math.max(1, solidMap.get(row.employerId) ?? 1);
     const incStar = clampInt(Math.min(empSolid, envCap), 1, 4);
     starSums.set(resB.id, (starSums.get(resB.id) ?? 0) + row.count * incStar);
@@ -259,89 +236,94 @@ function collectResidentialStarSums(
   return starSums;
 }
 
-function collectEmployerWorkers(state: CitySimState): Map<number, number> {
-  const workers = new Map<number, number>();
-  for (const row of state.jobAssignments) {
-    if (row.count <= 0) continue;
-    workers.set(row.employerId, (workers.get(row.employerId) ?? 0) + row.count);
-  }
-  return workers;
-}
-
-function computeSingleNonResTax(
-  b: SyncBuilding,
-  effStarBps: number,
-  workers: number,
-  opts: { hasAgriTechPark: boolean; taxByClass: TaxRateByClass; config: BalanceConfig },
-): number {
-  if (effStarBps <= 0) return 0;
-  const { config, taxByClass } = opts;
-  const hours = config.time.calendar.gameHoursPerDay;
-  const mults = config.money.taxRateMultipliersBps;
-  if (b.type === 'agricultural') {
-    const base = config.growth.lowDensityBasePerTile;
-    const techMult = opts.hasAgriTechPark ? base.agricultureTechParkOutputMultiplierBps : BPS_SCALE;
-    const supply = mulDivFloor(
-      b.width * b.depth * base.agricultureOutputPerDay,
-      techMult,
-      BPS_SCALE,
-    );
-    const agrBase = floorDiv(config.money.agrBaseTaxPerUnitStarPerDay, hours);
-    const raw = mulDivFloor(supply * agrBase, effStarBps, BPS_SCALE);
-    return mulDivFloor(raw, mults[taxByClass.agricultural], BPS_SCALE);
-  }
-  const basePerDay =
-    b.type === 'commercial'
-      ? config.money.comBaseTaxPerJobStarPerDay
-      : config.money.indBaseTaxPerJobStarPerDay;
-  const baseHour = floorDiv(basePerDay, hours);
-  const raw = mulDivFloor(workers * baseHour, effStarBps, BPS_SCALE);
-  const tier = b.type === 'commercial' ? taxByClass.commercial : taxByClass.industrial;
-  return mulDivFloor(raw, mults[tier], BPS_SCALE);
-}
-
 interface BuildingTaxEvalContext {
   readonly resStarSums: ReadonlyMap<number, number> | null;
-  readonly empWorkers: ReadonlyMap<number, number> | null;
+  readonly empWorkers: Int32Array | null;
   readonly effMap: ReadonlyMap<number, number>;
-  readonly resBase: number;
-  readonly resMult: number;
+  readonly resTaxCtx: {
+    readonly basePerHour: number;
+    readonly taxMult: number;
+    readonly simNowMs: number;
+    readonly config: BalanceConfig;
+  };
+  readonly nonResTaxCtx: {
+    readonly taxParams: NonResTaxParams;
+    readonly simNowMs: number;
+    readonly config: BalanceConfig;
+  };
   readonly hasAgriTechPark: boolean;
-  readonly taxByClass: TaxRateByClass;
-  readonly config: BalanceConfig;
 }
 
-function computeSingleBuildingHourlyTax(b: SyncBuilding, ctx: BuildingTaxEvalContext): number {
+function computeSingleBuildingHourlyTax(
+  state: CitySimState,
+  b: SyncBuilding,
+  slot: number,
+  ctx: BuildingTaxEvalContext,
+): number {
   if (b.type === 'residential') {
-    return mulDivFloor((ctx.resStarSums?.get(b.id) ?? 0) * ctx.resBase, ctx.resMult, BPS_SCALE);
+    return computeResidentialBuildingHourlyTax(
+      state,
+      b,
+      ctx.resStarSums?.get(b.id) ?? 0,
+      ctx.resTaxCtx,
+    );
   }
-  return computeSingleNonResTax(b, ctx.effMap.get(b.id) ?? 0, ctx.empWorkers?.get(b.id) ?? 0, {
-    hasAgriTechPark: ctx.hasAgriTechPark,
-    taxByClass: ctx.taxByClass,
-    config: ctx.config,
-  });
+  const effStarBps = ctx.effMap.get(b.id) ?? 0;
+  if (effStarBps <= 0) return 0;
+  const quantity =
+    b.type === 'agricultural'
+      ? computeAgriculturalDailySupply(
+          state,
+          b,
+          ctx.hasAgriTechPark,
+          ctx.nonResTaxCtx.simNowMs,
+          ctx.nonResTaxCtx.config,
+        )
+      : ctx.empWorkers
+        ? i32At(ctx.empWorkers, slot)
+        : 0;
+  return computeNonResBuildingHourlyTax(state, b, effStarBps, quantity, ctx.nonResTaxCtx);
 }
 
 function buildTaxEvalContext(
   state: CitySimState,
   buildingType: BuildingType | undefined,
   config: BalanceConfig,
-): BuildingTaxEvalContext {
+): {
+  readonly index: ReturnType<typeof getBuildingDenseIndex>;
+  readonly ctx: BuildingTaxEvalContext;
+} {
+  const index = getBuildingDenseIndex(state);
+  const simNowMs = state.simTime * 1_000;
+  const empWorkers =
+    buildingType === 'residential'
+      ? null
+      : getJobAssignmentsCache(state, index, config.growth.longCommuteThresholdMinutes).empWorkers;
   return {
-    resStarSums:
-      buildingType === undefined || buildingType === 'residential'
-        ? collectResidentialStarSums(state, config)
-        : null,
-    empWorkers: buildingType === 'residential' ? null : collectEmployerWorkers(state),
-    effMap: state.localMarketSnapshot.buildingEffectiveStarBps,
-    resBase: floorDiv(
-      config.money.resBaseTaxPerPersonStarPerDay,
-      config.time.calendar.gameHoursPerDay,
-    ),
-    resMult: config.money.taxRateMultipliersBps[state.taxByClass.residential],
-    hasAgriTechPark: hasStateRewardBuilding(state, 'agri_tech_park', config),
-    taxByClass: state.taxByClass,
-    config,
+    index,
+    ctx: {
+      resStarSums:
+        buildingType === undefined || buildingType === 'residential'
+          ? collectResidentialStarSums(state, config)
+          : null,
+      empWorkers,
+      effMap: state.localMarketSnapshot.buildingEffectiveStarBps,
+      resTaxCtx: {
+        basePerHour: floorDiv(
+          config.money.resBaseTaxPerPersonStarPerDay,
+          config.time.calendar.gameHoursPerDay,
+        ),
+        taxMult: config.money.taxRateMultipliersBps[state.taxByClass.residential],
+        simNowMs,
+        config,
+      },
+      nonResTaxCtx: {
+        taxParams: buildNonResTaxParams(state, config),
+        simNowMs,
+        config,
+      },
+      hasAgriTechPark: hasStateRewardBuilding(state, 'agri_tech_park', config),
+    },
   };
 }
 
@@ -354,25 +336,18 @@ export function computeBuildingHourlyTaxContributions(
   buildingType?: BuildingType,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): readonly BuildingTaxContribution[] {
-  const ctx = buildTaxEvalContext(state, buildingType, config);
+  const { index, ctx } = buildTaxEvalContext(state, buildingType, config);
   const list: BuildingTaxContribution[] = [];
-  for (const b of state.buildings.values()) {
-    if (b.status === 'constructing' || b.status === 'rebuilding') continue;
+  for (let slot = 0; slot < index.count; slot++) {
+    const b = index.all[slot];
+    if (!b || b.status === 'constructing' || b.status === 'rebuilding') continue;
     if (buildingType !== undefined && b.type !== buildingType) continue;
-    const hourlyTax = computeSingleBuildingHourlyTax(b, ctx);
+    const hourlyTax = computeSingleBuildingHourlyTax(state, b, slot, ctx);
     if (hourlyTax > 0) {
       list.push({ buildingId: b.id, buildingType: b.type, hourlyTax });
     }
   }
-  return list.sort((a, b) => a.buildingId - b.buildingId);
-}
-
-function isOperationalRoadCode(code: number): boolean {
-  return (
-    code === OBJECT_STATUS_CODE.ACTIVE ||
-    code === OBJECT_STATUS_CODE.UPGRADING ||
-    code === OBJECT_STATUS_CODE.DEMOLISHING
-  );
+  return list;
 }
 
 function collectRoadMaintenanceObjects(
@@ -384,7 +359,7 @@ function collectRoadMaintenanceObjects(
   const { roads } = state;
   const hours = config.time.calendar.gameHoursPerDay;
   for (let slot = 0; slot < roads.count; slot++) {
-    if (!isOperationalRoadCode(roads.status[slot] ?? 0)) continue;
+    if (!isOperationalStatusCode(roads.status[slot] ?? 0)) continue;
     const grade = decodeRoadGrade(roads.grade[slot] ?? 0);
     const elevated = roads.elevated[slot] !== 0;
     const length = roads.length[slot] ?? 0;
@@ -425,8 +400,7 @@ function collectRailAndTransitObjects(
   }
   if (category === undefined || category === 'transit') {
     for (const line of listOperatingTransitLines(state)) {
-      const m = computeTransitMaintenance([line], config);
-      const rawDaily = m.dailyBusLines + m.dailyBusStops + m.dailyMetroLines;
+      const rawDaily = computeSingleTransitLineDailyMaintenance(line, config);
       const daily = mulDivFloor(rawDaily, discountBps, BPS_SCALE);
       if (daily <= 0) continue;
       out.push({
@@ -440,30 +414,27 @@ function collectRailAndTransitObjects(
   }
 }
 
-/**
- * 查询地图上所有产生维护费的对象贡献（道路、铁轨、公交地铁线、各类设施与奖励建筑），
- * 可按 7 类维护费分项筛选，供 C2a 地图着色展示。
- */
-export function listMaintenanceObjectContributions(
+function collectFacilityMaintenanceObjects(
   state: CitySimState,
-  category?: MaintenanceCategory,
-  config: BalanceConfig = BALANCE_CONFIG_V1,
-): readonly MaintenanceObjectContribution[] {
-  const breakdown = computeCityMaintenanceBreakdown(state, config);
-  const discountBps = breakdown.civicDiscountBps;
+  discountBps: number,
+  category: MaintenanceCategory | undefined,
+  config: BalanceConfig,
+  out: MaintenanceObjectContribution[],
+): void {
   const hours = config.time.calendar.gameHoursPerDay;
-  const out: MaintenanceObjectContribution[] = [];
-
-  if (category === undefined || category === 'roads') {
-    collectRoadMaintenanceObjects(state, discountBps, config, out);
-  }
-  collectRailAndTransitObjects(state, discountBps, category, config, out);
+  const precomputed: FacilityMaintenancePrecomputed = {
+    civicDiscountBps: discountBps,
+    idleMetroStationIds: collectIdleMetroStationIds(state),
+    ...(category === undefined || category === 'publicServices'
+      ? { publicServiceCoveredPop: computeCoveredPopulationByPublicServiceFacility(state, config) }
+      : {}),
+  };
 
   for (const fac of state.facilities.values()) {
     if (!isObjectOperational(fac.status)) continue;
     const facCat = classifyFacilityMaintenanceCategory(fac);
     if (category !== undefined && facCat !== category) continue;
-    const daily = getFacilityEffectiveDailyMaintenance(state, fac.id, config);
+    const daily = getFacilityEffectiveDailyMaintenance(state, fac.id, config, precomputed);
     if (daily <= 0) continue;
     out.push({
       objectType: 'facility',
@@ -473,6 +444,25 @@ export function listMaintenanceObjectContributions(
       hourlyMaintenance: floorDiv(daily, hours),
     });
   }
+}
+
+/**
+ * 查询地图上所有产生维护费的对象贡献（道路、铁轨、公交地铁线、各类设施与奖励建筑），
+ * 可按 7 类维护费分项筛选，供 C2a 地图着色展示。
+ */
+export function listMaintenanceObjectContributions(
+  state: CitySimState,
+  category?: MaintenanceCategory,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): readonly MaintenanceObjectContribution[] {
+  const discountBps = getCivicDiscountBps(state, config);
+  const out: MaintenanceObjectContribution[] = [];
+
+  if (category === undefined || category === 'roads') {
+    collectRoadMaintenanceObjects(state, discountBps, config, out);
+  }
+  collectRailAndTransitObjects(state, discountBps, category, config, out);
+  collectFacilityMaintenanceObjects(state, discountBps, category, config, out);
   return out.sort((a, b) => a.objectType.localeCompare(b.objectType) || a.objectId - b.objectId);
 }
 

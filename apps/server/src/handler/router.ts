@@ -252,7 +252,15 @@ async function handleSlotAction(
 async function handleCityScopedAction(
   request: Extract<
     GameRequest,
-    { action: 'city.create' | 'session.resume' | 'city.sync' | 'credit.list' | 'city.neighbors' }
+    {
+      action:
+        | 'city.create'
+        | 'session.resume'
+        | 'city.sync'
+        | 'credit.list'
+        | 'city.neighbors'
+        | 'level.up';
+    }
   >,
   caller: Caller,
   services: Services,
@@ -293,6 +301,12 @@ async function handleCityScopedAction(
       const result = await services.city.getCityNeighbors(player, request);
       return capCityNeighborsResponseSize(result, caller);
     }
+    case 'level.up':
+      return services.city.levelUp({
+        player,
+        cityId: request.cityId,
+        sessionId: request.sessionId,
+      });
   }
 }
 
@@ -309,7 +323,7 @@ async function handleMailAction(
     case 'mail.list': {
       const [listRes, mailVersion] = await Promise.all([
         services.ops.listMails(player.id, { category: request.category, limit: request.limit }),
-        services.city.getPlayerMailVersion(player.id),
+        services.city.getPlayerMailVersion(player.city_id),
       ]);
       return { ...listRes, mailVersion };
     }
@@ -317,8 +331,8 @@ async function handleMailAction(
       const markRes = await services.ops.markMailsRead(player.id, request.mailIds);
       const mailVersion =
         markRes.updatedIds.length > 0
-          ? await services.city.bumpPlayerMailVersion(player.id)
-          : await services.city.getPlayerMailVersion(player.id);
+          ? await services.city.bumpPlayerMailVersion(player.city_id)
+          : await services.city.getPlayerMailVersion(player.city_id);
       return { ...markRes, mailVersion };
     }
     case 'mail.claimReward': {
@@ -331,8 +345,8 @@ async function handleMailAction(
         throw new AppError('NOT_FOUND', '站内信不存在');
       }
       const mailVersion = claimRes.alreadyClaimed
-        ? await services.city.getPlayerMailVersion(player.id)
-        : await services.city.bumpPlayerMailVersion(player.id);
+        ? await services.city.getPlayerMailVersion(player.city_id)
+        : await services.city.bumpPlayerMailVersion(player.city_id);
       return {
         serverTime: services.ops.ping().serverTime,
         alreadyClaimed: claimRes.alreadyClaimed,
@@ -358,14 +372,6 @@ async function routeAuthenticatedAction(
     case 'slot.preview':
     case 'slot.select':
       return handleSlotAction(request, caller.openid, services);
-    case 'level.up': {
-      const player = await services.identity.requireExistingPlayer(caller.openid);
-      return services.city.levelUp({
-        player,
-        cityId: request.cityId,
-        sessionId: request.sessionId,
-      });
-    }
     case 'mail.list':
     case 'mail.markRead':
     case 'mail.claimReward':

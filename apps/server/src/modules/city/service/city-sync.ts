@@ -881,6 +881,11 @@ function assembleSyncPlan(params: AssembleSyncPlanParams): SyncPlan {
     params;
   const { city, player, request, inbox, prevVerified, serverNow } = base;
   const bankruptcy = evaluateCityBankruptcy(city, request, batch, serverNow);
+  const cityEndReason = detectCityEndReason(
+    bankruptcy.shouldEndCity,
+    params.portRecheck.portExpired,
+  );
+  const isBankruptEnd = cityEndReason === 'bankrupt';
   return {
     batch,
     bankruptcy,
@@ -897,32 +902,36 @@ function assembleSyncPlan(params: AssembleSyncPlanParams): SyncPlan {
     }),
     plannedImmediateOps,
     plannedPortCompletions: params.portRecheck.completions,
-    cityEndReason: detectCityEndReason(bankruptcy.shouldEndCity, params.portRecheck.portExpired),
+    cityEndReason,
     plannedTollTransfer: planTollTransfer(city, inbox, serverNow),
     hasVerifiedAdGrants: params.hasVerifiedAdGrants,
     regionResult: params.regionResult,
-    plannedSummary: buildPlannedCitySummary({
-      city,
-      request,
-      prevVerified,
-      nextVerified: batch.nextVerifiedState,
-      nextVerifiedTaxByClass: batch.nextVerifiedTaxByClass,
-      nextVerifiedHoursMilli: batch.nextVerifiedHoursMilli,
-      plannedImmediateOps,
-      prevGameDate,
-      gameDate,
-      hadPendingPostCommit: base.hadPendingPostCommit,
-      serverNow,
-    }),
-    plannedSnapshot: buildPlannedCitySnapshot({
-      city,
-      avatarId: player.avatar_id,
-      request,
-      prevVerified,
-      nextVerified: batch.nextVerifiedState,
-      hadPendingPostCommit: base.hadPendingPostCommit,
-      existingSnapshot: base.existingSnapshot,
-    }),
+    plannedSummary: isBankruptEnd
+      ? null
+      : buildPlannedCitySummary({
+          city,
+          request,
+          prevVerified,
+          nextVerified: batch.nextVerifiedState,
+          nextVerifiedTaxByClass: batch.nextVerifiedTaxByClass,
+          nextVerifiedHoursMilli: batch.nextVerifiedHoursMilli,
+          plannedImmediateOps,
+          prevGameDate,
+          gameDate,
+          hadPendingPostCommit: base.hadPendingPostCommit,
+          serverNow,
+        }),
+    plannedSnapshot: isBankruptEnd
+      ? null
+      : buildPlannedCitySnapshot({
+          city,
+          avatarId: player.avatar_id,
+          request,
+          prevVerified,
+          nextVerified: batch.nextVerifiedState,
+          hadPendingPostCommit: base.hadPendingPostCommit,
+          existingSnapshot: base.existingSnapshot,
+        }),
   };
 }
 
@@ -1322,8 +1331,7 @@ async function runPostStampCommitAndResponse(params: {
     plan,
     serverNow: params.serverNow,
   });
-  if (plan.cityEndReason === 'bankrupt') {
-    await deps.repository.beginCityEndTransaction(city.id, 'bankrupt', params.serverNow);
+  if (!postOutcome.abortedByStale && plan.cityEndReason === 'bankrupt') {
     throw new AppError('CITY_ENDED', '城市已结束');
   }
   return buildSyncSuccessResponse({

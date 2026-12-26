@@ -4,7 +4,14 @@
  * 覆盖三类本城通知信：工期超 10 分钟完工、资金为负、进入破产保护；上限 64 条。
  */
 
-import { assertBoundedCount, ByteReader, ByteWriter } from './binary-io';
+import {
+  assertBoundedCount,
+  assertNonNegSafeInt,
+  ByteReader,
+  ByteWriter,
+  readNullableSafeInt64,
+  writeNullableSafeInt64,
+} from './binary-io';
 
 /** 仅存手机的本城通知信最大保留条数。 */
 export const MAX_LOCAL_MAILS = 64;
@@ -46,13 +53,6 @@ function decodeLocalMailKind(code: number): LocalMailKind {
   return kind;
 }
 
-function assertNonNegInt(value: number, label: string): number {
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`${label} must be a non-negative safe integer: ${String(value)}`);
-  }
-  return value;
-}
-
 function assertText(value: string, maxLen: number, label: string): void {
   if (value.length < 1 || value.length > maxLen) {
     throw new Error(`${label} length must be within 1..${String(maxLen)}`);
@@ -83,8 +83,8 @@ function validateTargetCoords(item: LocalMailItem): boolean {
 function writeLocalMailItem(writer: ByteWriter, item: LocalMailItem): void {
   assertText(item.id, MAX_LOCAL_MAIL_ID_LEN, 'localMail.id');
   assertText(item.title, MAX_LOCAL_MAIL_TITLE_LEN, 'localMail.title');
-  const createdAt = assertNonNegInt(item.createdAt, 'localMail.createdAt');
-  const expiresAt = assertNonNegInt(item.expiresAt, 'localMail.expiresAt');
+  const createdAt = assertNonNegSafeInt(item.createdAt, 'localMail.createdAt');
+  const expiresAt = assertNonNegSafeInt(item.expiresAt, 'localMail.expiresAt');
   if (expiresAt < createdAt) {
     throw new Error(`localMail "${item.id}" expiresAt precedes createdAt`);
   }
@@ -98,10 +98,7 @@ function writeLocalMailItem(writer: ByteWriter, item: LocalMailItem): void {
     writer.writeU8(item.targetY ?? 0);
   }
   writer.writeSafeInt64(createdAt);
-  writer.writeBool(item.readAt !== null);
-  if (item.readAt !== null) {
-    writer.writeSafeInt64(assertNonNegInt(item.readAt, 'localMail.readAt'));
-  }
+  writeNullableSafeInt64(writer, item.readAt, 'localMail.readAt');
   writer.writeSafeInt64(expiresAt);
 }
 
@@ -114,11 +111,9 @@ function readLocalMailItem(reader: ByteReader): LocalMailItem {
   const hasTarget = reader.readBool();
   const targetX = hasTarget ? reader.readU8() : undefined;
   const targetY = hasTarget ? reader.readU8() : undefined;
-  const createdAt = assertNonNegInt(reader.readSafeInt64(), 'localMail.createdAt');
-  const readAt = reader.readBool()
-    ? assertNonNegInt(reader.readSafeInt64(), 'localMail.readAt')
-    : null;
-  const expiresAt = assertNonNegInt(reader.readSafeInt64(), 'localMail.expiresAt');
+  const createdAt = assertNonNegSafeInt(reader.readSafeInt64(), 'localMail.createdAt');
+  const readAt = readNullableSafeInt64(reader, 'localMail.readAt');
+  const expiresAt = assertNonNegSafeInt(reader.readSafeInt64(), 'localMail.expiresAt');
   if (expiresAt < createdAt) {
     throw new Error(`localMail "${id}" expiresAt precedes createdAt`);
   }

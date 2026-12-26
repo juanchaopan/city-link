@@ -295,6 +295,31 @@ function runDailyEvalStep(
   );
 }
 
+function settleHourlyMarketAndMaintenance(
+  state: CitySimState,
+  gameHour: number,
+  market: HourlyLocalMarketTaxSummary,
+  deps: HourlySimPipelineDeps,
+  cfg: BalanceConfig,
+): {
+  readonly maintenance: CityMaintenanceBreakdown;
+  readonly ledgerEntry: HourlyLedgerEntry | null;
+  readonly eligibleIncomeCents: number;
+} {
+  applyHourlyTaxCredit(state, market.totalHourlyTax, deps);
+  deps.onHourlyMarketComputed?.(market);
+
+  const maintenance = computeCityMaintenanceBreakdown(state, cfg);
+  applyHourlyMaintenanceDebit(state, maintenance.totalHourlyMaintenance, deps);
+  deps.onHourlyMaintenanceComputed?.(maintenance);
+
+  const ledgerEntry = recordHourlyLedgerIfEnabled(state, gameHour, market, maintenance, deps);
+  const hourlyToll = ledgerEntry ? ledgerEntry.toll : Math.max(0, deps.getHourlyToll?.(state) ?? 0);
+  const eligibleIncomeCents =
+    (deps.creditHourlyTax === false ? 0 : market.totalHourlyTax) + hourlyToll;
+  return { maintenance, ledgerEntry, eligibleIncomeCents };
+}
+
 function createLocalMarketMicroSteps(
   deps: HourlySimPipelineDeps,
   cfgOf: (ctx: SimTaskContext) => BalanceConfig,
@@ -322,21 +347,14 @@ function createLocalMarketMicroSteps(
         }
         const market = finishHourlyLocalMarketPhase(activeMarket);
         activeMarket = null;
-        applyHourlyTaxCredit(ctx.state, market.totalHourlyTax, deps);
-        deps.onHourlyMarketComputed?.(market);
-        const maintenance = computeCityMaintenanceBreakdown(ctx.state, cfgOf(ctx));
-        applyHourlyMaintenanceDebit(ctx.state, maintenance.totalHourlyMaintenance, deps);
-        deps.onHourlyMaintenanceComputed?.(maintenance);
-        const entry = recordHourlyLedgerIfEnabled(
+        const settled = settleHourlyMarketAndMaintenance(
           ctx.state,
           ctx.gameHour,
           market,
-          maintenance,
           deps,
+          cfgOf(ctx),
         );
-        const toll = entry ? entry.toll : Math.max(0, deps.getHourlyToll?.(ctx.state) ?? 0);
-        lastEligibleIncomeRef.value =
-          (deps.creditHourlyTax === false ? 0 : market.totalHourlyTax) + toll;
+        lastEligibleIncomeRef.value = settled.eligibleIncomeCents;
       },
     },
   ];
@@ -515,18 +533,10 @@ function runHourlyMarketAndMaintStages(
   readonly eligibleIncomeCents: number;
 } {
   const market = computeLocalMarket(state, cfg, resolveExternalInput(state, simNowMs, deps));
-  applyHourlyTaxCredit(state, market.totalHourlyTax, deps);
-  deps.onHourlyMarketComputed?.(market);
-
-  const maintenance = computeCityMaintenanceBreakdown(state, cfg);
-  applyHourlyMaintenanceDebit(state, maintenance.totalHourlyMaintenance, deps);
-  deps.onHourlyMaintenanceComputed?.(maintenance);
-
-  const ledgerEntry = recordHourlyLedgerIfEnabled(state, resolvedHour, market, maintenance, deps);
-  const hourlyToll = ledgerEntry ? ledgerEntry.toll : Math.max(0, deps.getHourlyToll?.(state) ?? 0);
-  const eligibleIncomeCents =
-    (deps.creditHourlyTax === false ? 0 : market.totalHourlyTax) + hourlyToll;
-  return { market, maintenance, ledgerEntry, eligibleIncomeCents };
+  return {
+    market,
+    ...settleHourlyMarketAndMaintenance(state, resolvedHour, market, deps, cfg),
+  };
 }
 
 function runHourlyGrowthAndEvalStages(

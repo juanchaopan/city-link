@@ -8,11 +8,11 @@ import {
   getDatabase,
   getDocOrNull,
   isDuplicateKeyOrConflictError,
+  runWithTxRetries,
 } from './db';
 
 const PLAYER_COLLECTION = 'player';
 const PLAYER_OPENID_COLLECTION = 'player_openid';
-const MAX_REWARD_FLAG_RETRIES = 3;
 
 interface PlayerOpenidRecord {
   _id: string;
@@ -87,32 +87,25 @@ async function claimPlayerLevelRewardFlagInCloudbase(
   level: number,
 ): Promise<boolean> {
   const db = getDatabase();
-  for (let attempt = 0; attempt < MAX_REWARD_FLAG_RETRIES; attempt += 1) {
-    try {
-      return await db.runTransaction(async (tx) => {
-        const player = await getDocOrNull<StoredPlayerRecord>(
-          tx.collection(PLAYER_COLLECTION).doc(playerId),
-        );
-        if (!player) {
-          throw new Error('玩家档案不存在');
-        }
-        const rewarded = Array.isArray(player.levels_rewarded) ? player.levels_rewarded : [];
-        if (rewarded.includes(level)) {
-          return false;
-        }
-        await tx
-          .collection(PLAYER_COLLECTION)
-          .doc(playerId)
-          .update({ data: { levels_rewarded: [...rewarded, level] } });
-        return true;
-      });
-    } catch (error) {
-      if (!isDuplicateKeyOrConflictError(error) || attempt + 1 >= MAX_REWARD_FLAG_RETRIES) {
-        throw error;
+  return runWithTxRetries(() =>
+    db.runTransaction(async (tx) => {
+      const player = await getDocOrNull<StoredPlayerRecord>(
+        tx.collection(PLAYER_COLLECTION).doc(playerId),
+      );
+      if (!player) {
+        throw new Error('玩家档案不存在');
       }
-    }
-  }
-  return false;
+      const rewarded = Array.isArray(player.levels_rewarded) ? player.levels_rewarded : [];
+      if (rewarded.includes(level)) {
+        return false;
+      }
+      await tx
+        .collection(PLAYER_COLLECTION)
+        .doc(playerId)
+        .update({ data: { levels_rewarded: [...rewarded, level] } });
+      return true;
+    }),
+  );
 }
 
 /** 微信云数据库版 identity 仓储：使用事务写入 player_openid 与 player 集合。 */

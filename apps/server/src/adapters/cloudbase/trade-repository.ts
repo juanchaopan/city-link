@@ -28,13 +28,12 @@ import {
   getDatabase,
   getDocOrNull,
   isDuplicateKeyOrConflictError,
+  runWithTxRetries,
   toStoredDoc,
   type CloudbaseDatabase,
   type CloudbaseTransaction,
   type StoredDoc,
 } from './db';
-
-const MAX_TX_RETRIES = 3;
 
 async function verifyCityGuardInTx(
   tx: CloudbaseTransaction,
@@ -99,19 +98,6 @@ async function insertCreditInTx(
     .doc(params.cityId)
     .update({ data: { credit_seq: seq, ...params.inboxExtraData } });
   return { created: true, credit };
-}
-
-async function runWithTxRetries<T>(fn: () => Promise<T>): Promise<T> {
-  for (let attempt = 0; attempt < MAX_TX_RETRIES; attempt += 1) {
-    try {
-      return await fn();
-    } catch (error) {
-      if (!isDuplicateKeyOrConflictError(error) || attempt + 1 >= MAX_TX_RETRIES) {
-        throw error;
-      }
-    }
-  }
-  throw new Error('事务重试耗尽');
 }
 
 async function grantCreditInCloudbase(

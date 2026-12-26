@@ -562,14 +562,33 @@ function accumulateAgriSupply(
   slot: number,
   ctx: EmployerSupplyCtx,
 ): void {
-  const base = ctx.config.growth.lowDensityBasePerTile;
-  const techMult = ctx.hasAgriTechPark ? base.agricultureTechParkOutputMultiplierBps : BPS_SCALE;
-  const raw = Math.trunc((b.width * b.depth * base.agricultureOutputPerDay * techMult) / BPS_SCALE);
-  const sup = b.status === 'vacating' ? applyVacateScale(state, b, raw, ctx, true) : raw;
+  const sup = computeAgriculturalDailySupply(
+    state,
+    b,
+    ctx.hasAgriTechPark,
+    ctx.simNowMs,
+    ctx.config,
+  );
   const idx = clampStarIdx(b.stars, 2);
   COMM_SUPPLY[idx] = i32At(COMM_SUPPLY, idx) + sup;
   ctx.buf.dailySupply[slot] = sup;
   ctx.downstream.nonOfficeJobs += sumBuildingJobs(b);
+}
+
+/** 计算单栋农业建筑的日供应量（含农业科技园加成与搬空折减）。 */
+export function computeAgriculturalDailySupply(
+  state: CitySimState,
+  b: SyncBuilding,
+  hasAgriTechPark: boolean,
+  simNowMs: number,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  const base = config.growth.lowDensityBasePerTile;
+  const techMult = hasAgriTechPark ? base.agricultureTechParkOutputMultiplierBps : BPS_SCALE;
+  const raw = mulDivFloor(b.width * b.depth * base.agricultureOutputPerDay, techMult, BPS_SCALE);
+  return b.status === 'vacating'
+    ? applyVacateScale(state, b, raw, { simNowMs, config }, true)
+    : raw;
 }
 
 function accumulateMallSupply(
@@ -968,13 +987,56 @@ interface NonResAssignContext {
   readonly cache: MarketSyncCache;
 }
 
-interface NonResTaxParams {
+/** 非住宅单栋建筑小时计税共享参数。 */
+export interface NonResTaxParams {
   readonly agrBase: number;
   readonly comBase: number;
   readonly indBase: number;
   readonly agrTaxMult: number;
   readonly comTaxMult: number;
   readonly indTaxMult: number;
+}
+
+/** 计算单栋非住宅建筑的小时税收（农业按日供应、商工按在岗人数，含搬空折减语义）。 */
+export function computeNonResBuildingHourlyTax(
+  state: CitySimState,
+  b: SyncBuilding,
+  effStarBps: number,
+  quantity: number,
+  ctx: {
+    readonly taxParams: NonResTaxParams;
+    readonly simNowMs: number;
+    readonly config: BalanceConfig;
+  },
+): number {
+  if (effStarBps <= 0 || quantity <= 0) return 0;
+  const p = ctx.taxParams;
+  if (b.type === 'agricultural') {
+    const raw = mulDivFloor(quantity * p.agrBase, effStarBps, BPS_SCALE);
+    return mulDivFloor(raw, p.agrTaxMult, BPS_SCALE);
+  }
+  const baseHour = b.type === 'commercial' ? p.comBase : p.indBase;
+  const taxMult = b.type === 'commercial' ? p.comTaxMult : p.indTaxMult;
+  const raw = mulDivFloor(quantity * baseHour, effStarBps, BPS_SCALE);
+  const tax = mulDivFloor(raw, taxMult, BPS_SCALE);
+  return b.status === 'vacating' ? applyVacateScale(state, b, tax, ctx, false) : tax;
+}
+
+/** 计算单栋住宅建筑的小时税收（按在岗住户收入星级总和与住宅税档，含搬空折减语义）。 */
+export function computeResidentialBuildingHourlyTax(
+  state: CitySimState,
+  b: SyncBuilding,
+  starSum: number,
+  ctx: {
+    readonly basePerHour: number;
+    readonly taxMult: number;
+    readonly simNowMs: number;
+    readonly config: BalanceConfig;
+  },
+): number {
+  if (starSum <= 0) return 0;
+  const taxed = mulDivFloor(starSum * ctx.basePerHour, ctx.taxMult, BPS_SCALE);
+  return b.status === 'vacating' ? applyVacateScale(state, b, taxed, ctx, false) : taxed;
 }
 
 function computeEmployerTaxAmount(
@@ -990,17 +1052,9 @@ function computeEmployerTaxAmount(
     config: BalanceConfig;
   },
 ): number {
-  if (effStarBps <= 0) return 0;
-  const p = ctx.taxParams;
-  if (b.type === 'agricultural') {
-    const raw = Math.trunc((i32At(ctx.dailySupplyArr, slot) * p.agrBase * effStarBps) / BPS_SCALE);
-    return Math.trunc((raw * p.agrTaxMult) / BPS_SCALE);
-  }
-  const baseHour = b.type === 'commercial' ? p.comBase : p.indBase;
-  const taxMult = b.type === 'commercial' ? p.comTaxMult : p.indTaxMult;
-  const raw = Math.trunc((i32At(ctx.workersArr, slot) * baseHour * effStarBps) / BPS_SCALE);
-  const tax = Math.trunc((raw * taxMult) / BPS_SCALE);
-  return b.status === 'vacating' ? applyVacateScale(state, b, tax, ctx, false) : tax;
+  const quantity =
+    b.type === 'agricultural' ? i32At(ctx.dailySupplyArr, slot) : i32At(ctx.workersArr, slot);
+  return computeNonResBuildingHourlyTax(state, b, effStarBps, quantity, ctx);
 }
 
 function writeSingleEmployerStarOutcome(
@@ -1036,13 +1090,14 @@ function isEmployerSyncEntryDirty(
   );
 }
 
-function buildNonResTaxParams(state: CitySimState, config: BalanceConfig): NonResTaxParams {
+/** 构造非住宅三类税的小时基准额与当前税档倍率参数。 */
+export function buildNonResTaxParams(state: CitySimState, config: BalanceConfig): NonResTaxParams {
   const hours = config.time.calendar.gameHoursPerDay;
   const mults = config.money.taxRateMultipliersBps;
   return {
-    agrBase: Math.trunc(config.money.agrBaseTaxPerUnitStarPerDay / hours),
-    comBase: Math.trunc(config.money.comBaseTaxPerJobStarPerDay / hours),
-    indBase: Math.trunc(config.money.indBaseTaxPerJobStarPerDay / hours),
+    agrBase: floorDiv(config.money.agrBaseTaxPerUnitStarPerDay, hours),
+    comBase: floorDiv(config.money.comBaseTaxPerJobStarPerDay, hours),
+    indBase: floorDiv(config.money.indBaseTaxPerJobStarPerDay, hours),
     agrTaxMult: mults[state.taxByClass.agricultural],
     comTaxMult: mults[state.taxByClass.commercial],
     indTaxMult: mults[state.taxByClass.industrial],
@@ -1339,10 +1394,15 @@ function computeResidentialHourlyTaxFast(
   buf: MarketScratchBuffers,
   opts: ResTaxOpts,
 ): number {
-  const basePerHour = Math.trunc(
-    opts.config.money.resBaseTaxPerPersonStarPerDay / opts.config.time.calendar.gameHoursPerDay,
-  );
-  const taxMult = opts.config.money.taxRateMultipliersBps[state.taxByClass.residential];
+  const resTaxCtx = {
+    basePerHour: floorDiv(
+      opts.config.money.resBaseTaxPerPersonStarPerDay,
+      opts.config.time.calendar.gameHoursPerDay,
+    ),
+    taxMult: opts.config.money.taxRateMultipliersBps[state.taxByClass.residential],
+    simNowMs: opts.simNowMs,
+    config: opts.config,
+  };
   const { starSumArr, empCountArr } = resolveResTaxArrays(state, index, jobCache, buf, opts);
 
   let totalTax = 0;
@@ -1357,8 +1417,7 @@ function computeResidentialHourlyTaxFast(
     const starSum = i32At(starSumArr, slot);
     const empCount = i32At(empCountArr, slot);
     rt.incomeDayRing[0] = empCount > 0 ? Math.trunc((starSum * 1_000) / empCount) : 1_000;
-    const taxed = Math.trunc((starSum * basePerHour * taxMult) / BPS_SCALE);
-    totalTax += b.status === 'vacating' ? applyVacateScale(state, b, taxed, opts, false) : taxed;
+    totalTax += computeResidentialBuildingHourlyTax(state, b, starSum, resTaxCtx);
   }
   return totalTax;
 }

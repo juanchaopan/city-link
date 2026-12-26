@@ -1104,4 +1104,36 @@ describe('city.sync 税率市政厅核验、经验上下限、破产保护全状
     expect(server.database.cities.get(a.cityId)?.status).toBe('ending');
     expect(server.database.jobs.has(`city_end_${a.cityId}`)).toBe(true);
   });
+
+  it('破产盖章后若进程中断，下次 enter 恢复路径会补做 city_end 入队与 beginCityEndTransaction 并返回 city_ended', async () => {
+    const nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+    const a = await createPlayerCity(server, 'openid-bankrupt-rec', '破产恢复城');
+
+    const cityDoc = mustGet(server.database.cities.get(a.cityId), 'cityDoc');
+    cityDoc.sync_seq = 1;
+    cityDoc.last_batch_id = 'batch-bankrupt-crashed';
+    cityDoc.last_batch_result = {
+      syncSeq: 1,
+      adjustDelta: 0,
+      gameDate: 1,
+      offlineClaimDraft: null,
+      cityEndReason: 'bankrupt',
+      immediateOps: [],
+      postCommitDone: false,
+    };
+
+    const enterRes = await server.call(
+      { action: 'enter', protocolVersion: PROTOCOL_VERSION },
+      'openid-bankrupt-rec',
+    );
+    expect(enterRes.ok).toBe(true);
+    if (!enterRes.ok) throw new Error('enter failed');
+    const data = enterRes.data as { state: string; endedCity?: { endReason: string } };
+    expect(data.state).toBe('city_ended');
+    expect(data.endedCity?.endReason).toBe('bankrupt');
+    expect(server.database.cities.get(a.cityId)?.status).toBe('ending');
+    expect(server.database.cities.get(a.cityId)?.last_batch_result?.postCommitDone).toBe(true);
+    expect(server.database.jobs.has(`city_end_${a.cityId}`)).toBe(true);
+  });
 });

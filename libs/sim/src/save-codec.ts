@@ -151,7 +151,7 @@ export type { TaxHighDays } from './sim-state';
 /** 当前完整存档格式版本号（CTSV v6）。 */
 export const SAVE_SCHEMA_VERSION = 6;
 
-/** 解码器支持的最低存档格式版本号（兼容 CTSV v1 到 v5）。 */
+/** 解码器支持的最低存档格式版本号（兼容 CTSV v1 到 v6）。 */
 export const MIN_SUPPORTED_SAVE_SCHEMA_VERSION = 1;
 
 /** CTSV 固定二进制头部字节数。 */
@@ -301,7 +301,7 @@ export interface EncodedCitySave {
   saveHash: string;
 }
 
-/** 构造一座全新空城的初始完整存档结构（CTSV v5）。 */
+/** 构造一座全新空城的初始完整存档结构（CTSV v6）。 */
 export function createInitialCitySave(options: InitialCitySaveOptions = {}): CitySaveData {
   return {
     header: {
@@ -859,7 +859,7 @@ function decodeWorkSections(
   };
 }
 
-/** 解压并校验 CTSV v1 到 v5 完整存档，对魔数、版本、长度、CRC32 与解压上限做严格检查。 */
+/** 解压并校验 CTSV v1 到 v6 完整存档，对魔数、版本、长度、CRC32 与解压上限做严格检查。 */
 export function decodeCitySave(bytes: Uint8Array): CitySaveData {
   const raw = decompressGzipBounded(
     bytes,

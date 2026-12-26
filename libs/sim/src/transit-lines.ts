@@ -136,6 +136,22 @@ function sumLinesOfMode(
   return { tileCount, stopCount: stops.size };
 }
 
+/** 单条运营中线路每天的维护费（公交含线与公交站，地铁仅含线路本身；暂停的线为 0）。 */
+export function computeSingleTransitLineDailyMaintenance(
+  line: TransitLineShape,
+  config: BalanceConfig,
+): number {
+  if (line.suspended) return 0;
+  const { busLine, busStop, metroLine } = config.money.transportInfra;
+  const tileCount = new Set(line.path).size;
+  if (line.mode === 'bus') {
+    return (
+      tileCount * busLine.dailyMaintenance + new Set(line.stops).size * busStop.dailyMaintenance
+    );
+  }
+  return tileCount * metroLine.dailyMaintenance;
+}
+
 /** 一组运营中的线每天的维护费：线按经过的格数，几条线共用的站只算一次，暂停的线不算。 */
 export function computeTransitMaintenance(
   lines: readonly TransitLineShape[],

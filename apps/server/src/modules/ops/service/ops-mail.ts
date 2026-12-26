@@ -1,5 +1,5 @@
 import { MAX_MAIL_LIST_LIMIT, type MailCategory, type MailItem } from '@city-link/protocol';
-import { DAY_MS } from '../../shared';
+import { DAY_MS, isMailDocExpired } from '../../shared';
 import type { CreateMailResult, MailDoc, MailRepository } from '../repository/ops-repository';
 
 /** 已读通知信与已解决待处理信的保留时长（30 天）。 */
@@ -20,13 +20,6 @@ export interface ListMailsOutcome {
 export interface MarkMailsReadOutcome {
   serverTime: number;
   updatedIds: string[];
-}
-
-function isMailExpired(doc: MailDoc, nowMs: number): boolean {
-  if (doc.category === 'pending' && doc.resolved_at === null) {
-    return false;
-  }
-  return doc.expires_at !== null && doc.expires_at <= nowMs;
 }
 
 /** 将领域 MailDoc 转换为协议 MailItem（升级奖励信附带 rewardClaimed 标记）。 */
@@ -75,7 +68,7 @@ export async function executeListMails(
 ): Promise<ListMailsOutcome> {
   const serverTime = now();
   const rawDocs = await requireMailRepo(repo).listMailsByPlayer(playerId);
-  const activeDocs = rawDocs.filter((doc) => !isMailExpired(doc, serverTime));
+  const activeDocs = rawDocs.filter((doc) => !isMailDocExpired(doc, serverTime));
 
   let pendingCount = 0;
   let unreadNoticeCount = 0;

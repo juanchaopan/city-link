@@ -62,15 +62,23 @@ function assertCityReadyForLevelUp(city: CityDoc | null, input: LevelUpInput): C
 
 async function grantFirstTimeLevelReward(
   deps: LevelUpDeps,
-  params: { playerId: string; cityId: string; nextLevel: number; nowMs: number },
+  params: {
+    playerId: string;
+    playerLevelsRewarded: readonly number[];
+    cityId: string;
+    nextLevel: number;
+    nowMs: number;
+  },
 ): Promise<{
   rewardGranted: boolean;
   rewardMoney: number;
   rewardMailId: string | null;
   mailVersion: number;
 }> {
-  const { playerId, cityId, nextLevel, nowMs } = params;
-  const claimedFlag = await deps.identity.claimLevelRewardFlag(playerId, nextLevel);
+  const { playerId, playerLevelsRewarded, cityId, nextLevel, nowMs } = params;
+  const claimedFlag = playerLevelsRewarded.includes(nextLevel)
+    ? false
+    : await deps.identity.claimLevelRewardFlag(playerId, nextLevel);
   if (!claimedFlag) {
     const inbox = await deps.repository.findCityInbox(cityId);
     return {
@@ -142,6 +150,7 @@ export async function executeLevelUp(
 
   const rewardOutcome = await grantFirstTimeLevelReward(deps, {
     playerId: input.player.id,
+    playerLevelsRewarded: input.player.levels_rewarded,
     cityId: city.id,
     nextLevel,
     nowMs,
@@ -155,33 +164,26 @@ export async function executeLevelUp(
   };
 }
 
-async function resolveActivePlayerCityId(
-  deps: Pick<LevelUpDeps, 'identity' | 'repository'>,
-  playerId: string,
-): Promise<string | null> {
-  const player = await deps.identity.findPlayerById(playerId);
-  if (!player?.city_id) return null;
-  const city = await deps.repository.findCityById(player.city_id);
-  return city?.status === 'active' ? city.id : null;
-}
-
 /** 若玩家当前有在用城市，原子递增其 city_inbox.mail_version 并返回新版本；无在用城返回 0。 */
 export async function executeBumpPlayerMailVersion(
-  deps: Pick<LevelUpDeps, 'identity' | 'repository'>,
-  playerId: string,
+  deps: Pick<LevelUpDeps, 'repository'>,
+  cityId: string | null,
 ): Promise<number> {
-  const cityId = await resolveActivePlayerCityId(deps, playerId);
   if (!cityId) return 0;
-  return deps.repository.incrementCityMailVersion(cityId);
+  const city = await deps.repository.findCityById(cityId);
+  if (city?.status !== 'active') return 0;
+  return deps.repository.incrementCityMailVersion(city.id);
 }
 
 /** 若玩家当前有在用城市，读取其 city_inbox.mail_version；无在用城返回 0。 */
 export async function executeGetPlayerMailVersion(
-  deps: Pick<LevelUpDeps, 'identity' | 'repository'>,
-  playerId: string,
+  deps: Pick<LevelUpDeps, 'repository'>,
+  cityId: string | null,
 ): Promise<number> {
-  const cityId = await resolveActivePlayerCityId(deps, playerId);
   if (!cityId) return 0;
-  const inbox = await deps.repository.findCityInbox(cityId);
-  return inbox?.mail_version ?? 0;
+  const [city, inbox] = await Promise.all([
+    deps.repository.findCityById(cityId),
+    deps.repository.findCityInbox(cityId),
+  ]);
+  return city?.status === 'active' ? (inbox?.mail_version ?? 0) : 0;
 }

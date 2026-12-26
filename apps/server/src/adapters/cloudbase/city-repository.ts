@@ -34,12 +34,11 @@ import {
   getDatabase,
   getDocOrNull,
   isDuplicateKeyOrConflictError,
+  runWithTxRetries,
   toStoredDoc,
   type CloudbaseDatabase,
   type StoredDoc,
 } from './db';
-
-const MAX_TX_CONFLICT_RETRIES = 3;
 
 const DEFAULT_TAX_RATES = {
   residential: 'normal',
@@ -187,17 +186,14 @@ async function runCreateCityTxInCloudbase(
   db: CloudbaseDatabase,
   input: CreateCityTxInput,
 ): Promise<CreateCityTxResult> {
-  for (let attempt = 0; attempt < MAX_TX_CONFLICT_RETRIES; attempt += 1) {
-    try {
-      return await executeSingleCreateCityTx(db, input);
-    } catch (error) {
-      if (!isDuplicateKeyOrConflictError(error)) throw error;
-      if (attempt + 1 >= MAX_TX_CONFLICT_RETRIES) {
-        return classifyCreateCityConflict(db, input);
-      }
+  try {
+    return await runWithTxRetries(() => executeSingleCreateCityTx(db, input));
+  } catch (error) {
+    if (isDuplicateKeyOrConflictError(error)) {
+      return classifyCreateCityConflict(db, input);
     }
+    throw error;
   }
-  return classifyCreateCityConflict(db, input);
 }
 
 async function backfillBorderInCloudbase(
@@ -232,7 +228,7 @@ async function deliverMailInCloudbase(
   mail: MailDoc,
   neighborCityId: string,
 ): Promise<boolean> {
-  for (let attempt = 0; attempt < MAX_TX_CONFLICT_RETRIES; attempt += 1) {
+  return runWithTxRetries(async () => {
     try {
       return await db.runTransaction(async (tx) => {
         const existing = await getDocOrNull<StoredDoc<MailDoc>>(tx.collection('mail').doc(mail.id));
@@ -245,13 +241,13 @@ async function deliverMailInCloudbase(
         return true;
       });
     } catch (error) {
-      if (!isDuplicateKeyOrConflictError(error)) throw error;
-      const existing = await getDocOrNull<StoredDoc<MailDoc>>(db.collection('mail').doc(mail.id));
-      if (existing) return false;
-      if (attempt + 1 >= MAX_TX_CONFLICT_RETRIES) throw error;
+      if (isDuplicateKeyOrConflictError(error)) {
+        const existing = await getDocOrNull<StoredDoc<MailDoc>>(db.collection('mail').doc(mail.id));
+        if (existing) return false;
+      }
+      throw error;
     }
-  }
-  return false;
+  });
 }
 
 async function findCitiesByIdsInCloudbase(
@@ -273,24 +269,17 @@ async function updateCitySessionIfActiveInCloudbase(
   sessionId: string,
   sessionAt: number,
 ): Promise<CityDoc | null> {
-  for (let attempt = 0; attempt < MAX_TX_CONFLICT_RETRIES; attempt += 1) {
-    try {
-      return await db.runTransaction(async (tx) => {
-        const stored = await getDocOrNull<StoredDoc<CityDoc>>(tx.collection('city').doc(cityId));
-        if (stored?.status !== 'active') return null;
-        await tx
-          .collection('city')
-          .doc(cityId)
-          .update({ data: { session_id: sessionId, session_at: sessionAt } });
-        return toCityDoc({ ...stored, session_id: sessionId, session_at: sessionAt });
-      });
-    } catch (error) {
-      if (!isDuplicateKeyOrConflictError(error) || attempt + 1 >= MAX_TX_CONFLICT_RETRIES) {
-        throw error;
-      }
-    }
-  }
-  return null;
+  return runWithTxRetries(() =>
+    db.runTransaction(async (tx) => {
+      const stored = await getDocOrNull<StoredDoc<CityDoc>>(tx.collection('city').doc(cityId));
+      if (stored?.status !== 'active') return null;
+      await tx
+        .collection('city')
+        .doc(cityId)
+        .update({ data: { session_id: sessionId, session_at: sessionAt } });
+      return toCityDoc({ ...stored, session_id: sessionId, session_at: sessionAt });
+    }),
+  );
 }
 
 async function findCityDocInCloudbase(
@@ -349,7 +338,7 @@ async function findCitySnapshotsByIdsInCloudbase(
 async function upgradeCityLevelInCloudbase(
   db: CloudbaseDatabase,
   input: UpgradeCityLevelInput,
-): Promise<CityDoc | null> {
+): Promise<boolean> {
   try {
     return await db.runTransaction(async (tx) => {
       const stored = await getDocOrNull<StoredDoc<CityDoc>>(
@@ -360,7 +349,7 @@ async function upgradeCityLevelInCloudbase(
         stored.session_id !== input.expectedSessionId ||
         stored.level !== input.expectedLevel
       ) {
-        return null;
+        return false;
       }
       await tx
         .collection('city')
@@ -372,15 +361,10 @@ async function upgradeCityLevelInCloudbase(
             xp_level_at: [...input.xpLevelAt],
           },
         });
-      return toCityDoc({
-        ...stored,
-        level: input.nextLevel,
-        xp: input.nextXp,
-        xp_level_at: [...input.xpLevelAt],
-      });
+      return true;
     });
   } catch (error) {
-    if (isDuplicateKeyOrConflictError(error)) return null;
+    if (isDuplicateKeyOrConflictError(error)) return false;
     throw error;
   }
 }
@@ -389,27 +373,20 @@ async function incrementCityMailVersionInCloudbase(
   db: CloudbaseDatabase,
   cityId: string,
 ): Promise<number> {
-  for (let attempt = 0; attempt < MAX_TX_CONFLICT_RETRIES; attempt += 1) {
-    try {
-      return await db.runTransaction(async (tx) => {
-        const inbox = await getDocOrNull<StoredDoc<CityInboxDoc>>(
-          tx.collection('city_inbox').doc(cityId),
-        );
-        if (!inbox) return 0;
-        const nextVersion = inbox.mail_version + 1;
-        await tx
-          .collection('city_inbox')
-          .doc(cityId)
-          .update({ data: { mail_version: nextVersion } });
-        return nextVersion;
-      });
-    } catch (error) {
-      if (!isDuplicateKeyOrConflictError(error) || attempt + 1 >= MAX_TX_CONFLICT_RETRIES) {
-        throw error;
-      }
-    }
-  }
-  return 0;
+  return runWithTxRetries(() =>
+    db.runTransaction(async (tx) => {
+      const inbox = await getDocOrNull<StoredDoc<CityInboxDoc>>(
+        tx.collection('city_inbox').doc(cityId),
+      );
+      if (!inbox) return 0;
+      const nextVersion = inbox.mail_version + 1;
+      await tx
+        .collection('city_inbox')
+        .doc(cityId)
+        .update({ data: { mail_version: nextVersion } });
+      return nextVersion;
+    }),
+  );
 }
 
 /** 微信云数据库版 city 仓储：开新城、盖章同步、升级条件更新、边界接口与城市结束全部使用 doc() 事务。 */

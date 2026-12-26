@@ -386,6 +386,6 @@ export interface CityRepository {
   ): Promise<'written' | 'skipped' | 'stale'>;
   recordSyncAudit(delta: SyncAuditDelta): Promise<void>;
   beginCityEndTransaction(cityId: string, reason: string, nowMs: number): Promise<boolean>;
-  upgradeCityLevelConditional(input: UpgradeCityLevelInput): Promise<CityDoc | null>;
+  upgradeCityLevelConditional(input: UpgradeCityLevelInput): Promise<boolean>;
   incrementCityMailVersion(cityId: string): Promise<number>;
 }

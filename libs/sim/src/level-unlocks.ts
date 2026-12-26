@@ -10,6 +10,7 @@ import { BALANCE_CONFIG_V1, BPS_SCALE, CURRENCY_SUBUNIT_PER_YUAN } from './confi
 import type { BalanceConfig, RewardClimate } from './config/types';
 import { integerSqrt } from './config/validate-helpers';
 import { clampInt, mulDivFloor } from './fixed-math';
+import { getBuildingTypeStarCapForLevel } from './sim-helpers';
 
 /** 参与经验来源判定的资金入账来源（9 种服务端入账来源 + 税收 + 退款）。 */
 export type XpMoneySource = CreditSource | 'tax' | 'refund';
@@ -375,12 +376,5 @@ export function getStarCapForCity(
   hasAgriTechPark = false,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): number {
-  const idx = clampInt(Math.trunc(level) - 1, 0, 9);
-  const exp = config.experience;
-  if (zoneType === 'industrial') return exp.indStarCaps[idx] ?? 1;
-  if (zoneType === 'agricultural') {
-    const caps = hasAgriTechPark ? exp.agrStarCapsWithTechPark : exp.agrStarCaps;
-    return caps[idx] ?? 1;
-  }
-  return exp.resComStarCaps[idx] ?? 1;
+  return getBuildingTypeStarCapForLevel(zoneType, Math.trunc(level) - 1, hasAgriTechPark, config);
 }
