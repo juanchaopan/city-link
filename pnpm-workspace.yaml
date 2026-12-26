@@ -12,5 +12,31 @@ onlyBuiltDependencies:
   - esbuild
 
 ignoredBuiltDependencies:
+  - '@swc/core'
   - core-js-pure
   - protobufjs
+
+# 上游还没有升级、但已有修复版本的传递依赖。每条只作用于指定的上游包，上游升级后删除对应的条目。
+# 说明见 .docs/decisions/0019-dependency-vulnerabilities.md。
+overrides:
+  # wx-server-sdk 的依赖，会打进 game 云函数在线上运行。
+  '@cloudbase/database>lodash.unset': 4.18.0
+  '@cloudbase/node-sdk>axios': 0.36.0
+  '@cloudbase/node-sdk>fast-xml-parser': 5.12.1
+  # miniprogram-ci 编译和上传时用到的依赖，只在部署工作流里运行。
+  'miniprogram-ci>@babel/core': 7.29.20
+  'miniprogram-ci>@babel/runtime': 7.29.20
+  'miniprogram-ci>lodash': 4.18.1
+  'miniprogram-ci>minimatch': 3.1.5
+  'miniprogram-ci>protobufjs': 7.6.6
+  'miniprogram-ci>terser': 5.51.4
+  'miniprogram-ci>tmp': 0.2.7
+  'request>form-data': 2.5.7
+  'request>qs': 6.17.2
+  'request>tough-cookie': 4.1.4
+  # miniprogram-ci 声明了、但它的代码从不加载的依赖，“-”表示不安装。
+  'miniprogram-ci>@babel/helpers': '-'
+  'miniprogram-ci>@babel/plugin-transform-modules-systemjs': '-'
+  'miniprogram-ci>cos-js-sdk-v5': '-'
+  'miniprogram-ci>gulp-plumber': '-'
+  'miniprogram-ci>html-minifier': '-'
