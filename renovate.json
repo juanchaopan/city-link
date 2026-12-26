@@ -18,9 +18,9 @@
       "semanticCommitType": "fix"
     },
     {
-      "description": "pnpm-workspace.yaml catalog 中的生产运行依赖 zod 使用 fix(deps) 前缀",
+      "description": "pnpm-workspace.yaml 里随产品上线的依赖使用 fix(deps) 前缀，更新才会触发发布：catalog 中的 zod，以及 overrides 中打进 game 云函数的 axios、fast-xml-parser、lodash.unset。它们的 depType 不是 dependencies，所以按包名匹配；overrides 中只供 miniprogram-ci 使用的包保持 chore(deps)",
       "matchFileNames": ["pnpm-workspace.yaml"],
-      "matchPackageNames": ["zod"],
+      "matchPackageNames": ["zod", "axios", "fast-xml-parser", "lodash.unset"],
       "semanticCommitType": "fix"
     },
     {
@@ -38,11 +38,11 @@
       "groupName": "minor-and-patch-prod"
     },
     {
-      "description": "pnpm-workspace.yaml catalog 中生产依赖 zod 的 minor/patch 更新归入 minor-and-patch-prod，覆盖 minor-and-patch 规则",
+      "description": "pnpm-workspace.yaml 里随产品上线的依赖的 minor/patch 更新归入 minor-and-patch-prod，对 catalog 中的 zod 覆盖 minor-and-patch 规则",
       "matchManagers": ["npm"],
       "matchUpdateTypes": ["minor", "patch"],
       "matchFileNames": ["pnpm-workspace.yaml"],
-      "matchPackageNames": ["zod"],
+      "matchPackageNames": ["zod", "axios", "fast-xml-parser", "lodash.unset"],
       "groupName": "minor-and-patch-prod"
     },
     {
