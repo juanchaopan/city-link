@@ -28,12 +28,13 @@ const project = new ci.Project({
   ignores: ['node_modules/**/*'],
 });
 
+// 云函数的依赖已经打进 index.js，云端不需要再安装。
 await ci.cloud.uploadFunction({
   project,
   env: cloudEnv,
   name: FUNCTION_NAME,
   path: FUNCTION_DIR,
-  remoteNpmInstall: true,
+  remoteNpmInstall: false,
 });
 console.log(`云函数 ${FUNCTION_NAME} 已部署到 ${cloudEnv}`);
 

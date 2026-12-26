@@ -15,7 +15,7 @@
     "@city-link/protocol": "workspace:*",
     "@city-link/sim": "workspace:*",
     "@city-link/terrain": "workspace:*",
-    "wx-server-sdk": "^4.0.2"
+    "wx-server-sdk": "^4.0.3"
   },
   "devDependencies": {
     "@types/node": "catalog:",
