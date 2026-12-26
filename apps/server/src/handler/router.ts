@@ -312,8 +312,9 @@ async function handleCityScopedAction(
         sessionId: request.sessionId,
       });
     case 'border.list':
+      return services.city.listBorderPorts(player, request);
     case 'border.checkEdge':
-      throw new AppError('NOT_FOUND', '接口暂未启用');
+      return services.city.checkBorderEdge(player, request);
   }
 }
 
@@ -340,7 +341,7 @@ async function handleMailAction(
         mailId: request.mailId,
       });
     case 'notify.subscribe':
-      throw new AppError('NOT_FOUND', '接口暂未启用');
+      return services.ops.subscribeNotifications(player, request.acceptedTemplates, caller.openid);
   }
 }
 

@@ -1,3 +1,4 @@
+import type { NotifyTemplate } from '@city-link/protocol';
 import type { ServerMailDoc } from '../../shared';
 
 /** job_queue 支持的分段任务种类。 */
@@ -25,6 +26,62 @@ export interface OpsSwitchDoc {
   key: string;
   value: unknown;
   updated_at: number;
+}
+
+/** wx_notify_quota 集合文档（_id 为 `${player_id}_${template}`）。 */
+export interface NotifyQuotaDoc {
+  id: string;
+  player_id: string;
+  template: NotifyTemplate;
+  remaining: number;
+  last_sent_beijing_date: string | null;
+  updated_at: number;
+  /** 仅用于云开发向该玩家投递微信订阅消息，绝不返回给客户端或写入日志。 */
+  openid?: string | null;
+}
+
+/** 微信订阅消息发送入参。 */
+export interface SubscribeMessageSendInput {
+  playerId: string;
+  openid?: string | null;
+  template: NotifyTemplate;
+  title: string;
+  detail: string;
+  deadlineAt: number;
+  page?: string;
+}
+
+/** 微信订阅消息发送结果（环境变量未配置模板时安全返回 skipped: true）。 */
+export type SubscribeMessageSendResult =
+  | { ok: true; skipped?: false }
+  | { ok: true; skipped: true; reason?: string }
+  | { ok: false; skipped?: false; error?: string };
+
+/** 微信订阅消息发送端口（内存测试替身与云开发 openapi 适配器各自实现）。 */
+export interface WeChatSubscribeSender {
+  send(input: SubscribeMessageSendInput): Promise<SubscribeMessageSendResult>;
+}
+
+/** wx_notify_quota 仓储接口。 */
+export interface NotifyQuotaRepository {
+  findByPlayer(playerId: string): Promise<NotifyQuotaDoc[]>;
+  findByPlayerAndTemplate(
+    playerId: string,
+    template: NotifyTemplate,
+  ): Promise<NotifyQuotaDoc | null>;
+  incrementQuotas(input: {
+    playerId: string;
+    counts: Partial<Record<NotifyTemplate, number>>;
+    openid?: string | null;
+    nowMs: number;
+  }): Promise<NotifyQuotaDoc[]>;
+  consumeQuotaOnSent(input: {
+    playerId: string;
+    template: NotifyTemplate;
+    beijingDate: string;
+    nowMs: number;
+  }): Promise<boolean>;
+  zeroQuotaOnFailure(playerId: string, template: NotifyTemplate, nowMs: number): Promise<void>;
 }
 
 /** job_queue 仓储接口。 */

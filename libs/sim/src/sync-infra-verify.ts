@@ -53,6 +53,7 @@ export interface InfraApplyParams {
   clearedForestSet: Set<number>;
   requiredForestOut: Set<number> | undefined;
   initialRemovedRoadCredits: RemovedRoadTileCreditMap;
+  allowedBorderRailTiles?: ReadonlySet<number>;
   config: BalanceConfig;
 }
 

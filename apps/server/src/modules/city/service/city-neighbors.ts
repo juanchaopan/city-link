@@ -99,6 +99,9 @@ function buildNeighborOverview(
     terrainFileId: slot.terrain_file_id,
     terrainCacheKey: buildTerrainCacheKey(slot.country_seq, slot.terrain_version, slot.id),
     terrainVersion: slot.terrain_version,
+    ...(entry.gatewayId ? { gatewayId: entry.gatewayId } : {}),
+    ...(entry.regionId ? { regionId: entry.regionId } : {}),
+    ...(entry.regionName ? { regionName: entry.regionName } : {}),
   };
 
   const activeCity = slot.city_id ? batch.activeCityById.get(slot.city_id) : undefined;

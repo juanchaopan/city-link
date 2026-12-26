@@ -6,10 +6,11 @@ import {
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import { createCountry, DIRS, DX, DY } from '@city-link/terrain';
-import { AppError, type IdGenerator } from '../../shared';
+import { AppError, makeOrderedPairId, type IdGenerator } from '../../shared';
 import type { TerrainService } from '../../terrain';
 import type {
   CountryDoc,
+  GatewayDoc,
   RegionDoc,
   SlotDoc,
   WorldRepository,
@@ -51,6 +52,9 @@ export interface SlotContext {
 export interface RegionNeighborSlot {
   edge: EdgeDirection;
   slot: SlotDoc;
+  gatewayId?: string;
+  regionId?: string;
+  regionName?: string;
 }
 
 export interface OpenRegionBatchResult {
@@ -94,6 +98,8 @@ export interface WorldService {
   allocateReplacementSlot(playerId: string): Promise<ValidOfferEntry | null>;
   runOpenRegionBatch(regionId: string, batchSize: number): Promise<OpenRegionBatchResult>;
   onCityCreated(input: OnCityCreatedInput): Promise<OnCityCreatedResult>;
+  onCityEnded(regionId: string): Promise<void>;
+  findGatewayBetweenSlots(slotA: string, slotB: string): Promise<GatewayDoc | null>;
   getSlotContext(slotId: string): Promise<SlotContext | null>;
   getAdjacentSlots(slotId: string): Promise<SlotDoc[]>;
   getRegionNeighborSlots(slotId: string): Promise<RegionNeighborSlot[]>;
@@ -440,6 +446,53 @@ function collectRegionNeighborCoords(
   return candidates;
 }
 
+function directionFromSlotDelta(slot: SlotDoc, neighbor: SlotDoc): EdgeDirection | null {
+  if (slot.country_id !== neighbor.country_id) return null;
+  const dx = neighbor.gx - slot.gx;
+  const dy = neighbor.gy - slot.gy;
+  if (dx === 0 && dy === -1) return 'N';
+  if (dx === 1 && dy === 0) return 'E';
+  if (dx === 0 && dy === 1) return 'S';
+  if (dx === -1 && dy === 0) return 'W';
+  return null;
+}
+
+async function loadGatewayNeighborEntries(
+  repository: WorldRepository,
+  slot: SlotDoc,
+): Promise<RegionNeighborSlot[]> {
+  const gateways = await repository.findGatewaysBySlotId(slot.id);
+  if (gateways.length === 0) return [];
+  const otherSlots = await Promise.all(
+    gateways.map(async (gw) => {
+      const otherSlotId = gw.slot_a === slot.id ? gw.slot_b : gw.slot_a;
+      const otherSlot = await repository.findSlotById(otherSlotId);
+      return { gw, otherSlot };
+    }),
+  );
+
+  const regionCache = new Map<string, RegionDoc | null>();
+  const entries: RegionNeighborSlot[] = [];
+  for (const { gw, otherSlot } of otherSlots) {
+    if (!otherSlot?.terrain_file_id) continue;
+    const edge = directionFromSlotDelta(slot, otherSlot);
+    if (!edge) continue;
+    let region = regionCache.get(otherSlot.region_id);
+    if (region === undefined) {
+      region = await repository.findRegionById(otherSlot.region_id);
+      regionCache.set(otherSlot.region_id, region);
+    }
+    entries.push({
+      edge,
+      slot: otherSlot,
+      gatewayId: gw.id,
+      regionId: otherSlot.region_id,
+      regionName: region?.name ?? otherSlot.region_id,
+    });
+  }
+  return entries;
+}
+
 async function loadRegionNeighborSlots(
   repository: WorldRepository,
   slotId: string,
@@ -447,21 +500,28 @@ async function loadRegionNeighborSlots(
   const slot = await repository.findSlotById(slotId);
   if (!slot) return [];
   const candidates = collectRegionNeighborCoords(slot);
-  if (candidates.length === 0) return [];
-  const slots = await repository.findSlotsByCountryCoords(
-    slot.country_id,
-    candidates.map(({ gx, gy }) => ({ gx, gy })),
-  );
-  const byCoord = new Map<string, SlotDoc>();
-  for (const neighbor of slots) {
-    if (neighbor.region_id === slot.region_id) {
-      byCoord.set(`${String(neighbor.gx)},${String(neighbor.gy)}`, neighbor);
-    }
+  const [sameRegionSlots, gatewayEntries] = await Promise.all([
+    candidates.length > 0
+      ? repository.findSlotsByCountryCoords(
+          slot.country_id,
+          candidates.map(({ gx, gy }) => ({ gx, gy })),
+        )
+      : Promise.resolve([]),
+    loadGatewayNeighborEntries(repository, slot),
+  ]);
+  const byEdge = new Map<EdgeDirection, RegionNeighborSlot>();
+  for (const neighbor of sameRegionSlots) {
+    if (neighbor.region_id !== slot.region_id) continue;
+    const edge = directionFromSlotDelta(slot, neighbor);
+    if (edge) byEdge.set(edge, { edge, slot: neighbor });
+  }
+  for (const entry of gatewayEntries) {
+    if (!byEdge.has(entry.edge)) byEdge.set(entry.edge, entry);
   }
   const ordered: RegionNeighborSlot[] = [];
-  for (const candidate of candidates) {
-    const found = byCoord.get(`${String(candidate.gx)},${String(candidate.gy)}`);
-    if (found) ordered.push({ edge: candidate.edge, slot: found });
+  for (const edge of DIRS) {
+    const found = byEdge.get(edge);
+    if (found) ordered.push(found);
   }
   return ordered;
 }
@@ -506,6 +566,11 @@ export function createWorldService({
       generateBatchForRegion(repository, terrain, regionId, batchSize, now()),
 
     onCityCreated: (input) => handleCityCreated(repository, input),
+    async onCityEnded(regionId) {
+      await repository.decrementRegionCityCount(regionId);
+    },
+    findGatewayBetweenSlots: (slotA, slotB) =>
+      repository.findGatewayById(makeOrderedPairId(slotA, slotB)),
     getSlotContext: (slotId) => loadSlotContext(repository, slotId),
 
     async getAdjacentSlots(slotId) {

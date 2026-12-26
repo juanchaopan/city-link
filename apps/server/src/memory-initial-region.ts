@@ -123,6 +123,14 @@ export function wrapWorldRepositoryForLazyHydration(
       hydrateSlotTerrain(db, slotId);
       return inner.findSlotById(slotId);
     },
+    async findSlotsByCountryCoords(countryId, coords) {
+      const slots = await inner.findSlotsByCountryCoords(countryId, coords);
+      return slots.map((slot) => {
+        hydrateSlotTerrain(db, slot.id);
+        const hydrated = db.slots.get(slot.id);
+        return hydrated ? cloneRecord(hydrated) : slot;
+      });
+    },
     async findFreeSlotsOrdered(limit, afterOrderKey) {
       const slots = await inner.findFreeSlotsOrdered(limit, afterOrderKey);
       return slots.map((slot) => {

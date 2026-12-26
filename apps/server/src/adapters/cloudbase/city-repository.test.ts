@@ -33,13 +33,38 @@ function applyUpdate(doc: Record<string, unknown>, data: Record<string, unknown>
   }
 }
 
+function readPath(doc: Record<string, unknown>, path: string): unknown {
+  let cur: unknown = doc;
+  for (const part of path.split('.')) {
+    if (typeof cur !== 'object' || cur === null) return undefined;
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return cur;
+}
+
+function matchCondValue(actual: unknown, expected: unknown): boolean {
+  if (typeof expected !== 'object' || expected === null) return actual === expected;
+  if ('$in' in expected) return (expected as { $in: unknown[] }).$in.includes(actual);
+  if ('$lte' in expected) {
+    return typeof actual === 'number' && actual <= (expected as { $lte: number }).$lte;
+  }
+  if ('$gt' in expected) {
+    return typeof actual === 'number' && actual > (expected as { $gt: number }).$gt;
+  }
+  if ('$neq' in expected) return actual !== expected.$neq;
+  if ('$and' in expected) {
+    return (expected as { $and: unknown[] }).$and.every((sub) => matchCondValue(actual, sub));
+  }
+  return actual === expected;
+}
+
 function matchWhere(doc: Record<string, unknown>, cond: Record<string, unknown>): boolean {
   for (const [k, v] of Object.entries(cond)) {
-    if (typeof v === 'object' && v !== null && '$in' in v) {
-      if (!(v as { $in: unknown[] }).$in.includes(doc[k])) return false;
+    if (k === '$or' && Array.isArray(v)) {
+      if (!v.some((sub) => matchWhere(doc, sub as Record<string, unknown>))) return false;
       continue;
     }
-    if (doc[k] !== v) return false;
+    if (!matchCondValue(readPath(doc, k), v)) return false;
   }
   return true;
 }
@@ -51,7 +76,11 @@ vi.mock('wx-server-sdk', () => ({
     database: () => ({
       command: {
         gt: (v: unknown) => ({ $gt: v }),
+        lte: (v: unknown) => ({ $lte: v }),
+        neq: (v: unknown) => ({ $neq: v }),
         in: (v: readonly unknown[]) => ({ $in: v }),
+        and: (list: readonly unknown[]) => ({ $and: list }),
+        or: (list: readonly Record<string, unknown>[]) => ({ $or: list }),
         inc: (delta: number) => ({ $inc: delta }),
       },
       collection: (name: string) => ({
@@ -939,5 +968,101 @@ describe('云开发 city 仓储', () => {
         nowMs: 4_000,
       }),
     ).toEqual({ status: 'city_ended' });
+  });
+
+  it('边界期限调度、系统事务更新、城市结束释放与通知扫描方法全部正常落库', async () => {
+    const repo = createCloudbaseCityRepository();
+    const tx = sampleTxInput('p1', 'c_1_1_1');
+    getTable('player').set('p1', { _id: 'p1', city_id: 'p1_1' });
+    getTable('slot').set('c_1_1_1', { _id: 'c_1_1_1', city_id: 'p1_1', free: false });
+    getTable('city').set('p1_1', {
+      _id: 'p1_1',
+      ...tx.city,
+      status: 'active',
+      protected_until: 5_000,
+      bankrupt_deadline: 4_000,
+      bankrupt_notified: false,
+      running_port: null,
+    });
+    getTable('city_inbox').set('p1_1', { _id: 'p1_1', ...tx.cityInbox });
+    getTable('border_pair').set('c_1_1_1_c_1_1_2', {
+      _id: 'c_1_1_1_c_1_1_2',
+      slot_a: 'c_1_1_1',
+      slot_b: 'c_1_1_2',
+      city_a: 'p1_1',
+      city_b: 'p2_1',
+      version: 1,
+      next_due_at: 3_000,
+      ports: {
+        highway: {
+          cell: 80,
+          side_a: {
+            head: 'none',
+            state: 'running',
+            since: 1_000,
+            deadline: 2_500,
+            matched: false,
+            notified: 0,
+          },
+          side_b: { head: 'highway', state: 'connected', matched: true },
+        },
+      },
+    });
+
+    expect((await repo.listDueBorderPairs(3_000, 10)).map((p) => p.id)).toEqual([
+      'c_1_1_1_c_1_1_2',
+    ]);
+    expect((await repo.listRunningBorderPairs(5_000)).map((p) => p.id)).toEqual([
+      'c_1_1_1_c_1_1_2',
+    ]);
+
+    const pair = await repo.findBorderPairById('c_1_1_1_c_1_1_2');
+    expect(pair).not.toBeNull();
+    if (!pair) return;
+    const sysRes = await repo.updateBorderPairSystemTx({
+      pairId: pair.id,
+      expectedVersion: 1,
+      nextPair: { ...pair, version: 2, next_due_at: 9_000 },
+      notifyCityIds: ['p1_1'],
+      runningPortUpdate: {
+        targetCityId: 'p1_1',
+        expectedRunningPort: null,
+        nextRunningPort: { pairId: pair.id, kind: 'highway', side: 'a' },
+      },
+    });
+    expect(sysRes.status).toBe('committed');
+    expect(getTable('city_inbox').get('p1_1')?.ports_version).toBe(1);
+    expect(getTable('city').get('p1_1')?.running_port).toEqual({
+      pairId: pair.id,
+      kind: 'highway',
+      side: 'a',
+    });
+
+    await repo.markBorderPortNotified({
+      pairId: pair.id,
+      kind: 'highway',
+      side: 'a',
+      notifiedDay: 1,
+    });
+    const afterMark = await repo.findBorderPairById(pair.id);
+    expect(afterMark?.ports.highway?.side_a.notified).toBe(1);
+
+    expect(
+      (await repo.listActiveCitiesWithBankruptDeadlineBefore(5_000, 2_000)).map((c) => c.id),
+    ).toEqual(['p1_1']);
+    expect(
+      (await repo.listActiveCitiesWithProtectionEndingSoon(2_000, 4_000)).map((c) => c.id),
+    ).toEqual(['p1_1']);
+    await repo.markCityBankruptNotified('p1_1');
+    expect(getTable('city').get('p1_1')?.bankrupt_notified).toBe(true);
+
+    await repo.releaseEndedCitySlotAndPlayer({ cityId: 'p1_1', slotId: 'c_1_1_1', playerId: 'p1' });
+    expect(getTable('slot').get('c_1_1_1')).toMatchObject({ city_id: null, free: true });
+    expect(getTable('player').get('p1')?.city_id).toBeNull();
+
+    const cityDoc = getTable('city').get('p1_1');
+    if (cityDoc) cityDoc.status = 'ending';
+    await repo.markCityHistory('p1_1');
+    expect(getTable('city').get('p1_1')).toMatchObject({ status: 'history', end_step: 6 });
   });
 });

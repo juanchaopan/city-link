@@ -1,5 +1,6 @@
 import { SLOTS_PER_REGION } from '@city-link/terrain/codec';
 import type {
+  GatewayDoc,
   NewCountryBundle,
   RegionDoc,
   SlotDoc,
@@ -90,6 +91,26 @@ function incrementCityCountInMemory(db: MemoryDatabase, regionId: string): Regio
     region.state = 'full';
   }
   return cloneRecord(region);
+}
+
+function decrementCityCountInMemory(db: MemoryDatabase, regionId: string): RegionDoc | null {
+  const region = db.regions.get(regionId);
+  if (!region) return null;
+  region.city_count = Math.max(0, region.city_count - 1);
+  if (region.state === 'full' && region.city_count < SLOTS_PER_REGION) {
+    region.state = 'open';
+  }
+  return cloneRecord(region);
+}
+
+function findGatewaysBySlotInMemory(db: MemoryDatabase, slotId: string): GatewayDoc[] {
+  const matched: GatewayDoc[] = [];
+  for (const gw of db.gateways.values()) {
+    if (gw.slot_a === slotId || gw.slot_b === slotId) {
+      matched.push(cloneRecord(gw));
+    }
+  }
+  return matched;
 }
 
 function findFreeSlotsInMemory(
@@ -192,10 +213,14 @@ export function createMemoryWorldRepository(
     },
     incrementRegionCityCount: (regionId) =>
       Promise.resolve(incrementCityCountInMemory(db, regionId)),
+    decrementRegionCityCount: (regionId) =>
+      Promise.resolve(decrementCityCountInMemory(db, regionId)),
     countRegionFreeSlots: (regionId) =>
       Promise.resolve(
         Array.from(db.slots.values()).filter((s) => s.region_id === regionId && s.free).length,
       ),
+    findGatewayById: (gatewayId) => Promise.resolve(cloneMapDoc(db.gateways, gatewayId)),
+    findGatewaysBySlotId: (slotId) => Promise.resolve(findGatewaysBySlotInMemory(db, slotId)),
     createSlotOffer(offer: SlotOfferDoc) {
       const stored = cloneRecord(offer);
       db.slotOffers.set(stored.id, stored);

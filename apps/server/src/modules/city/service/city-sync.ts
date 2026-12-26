@@ -26,6 +26,9 @@ import {
   encodeVerifiedState,
   evaluateBankruptcyTransition,
   getBankruptcyRedline,
+  getBorderTileIndex,
+  isValidBorderCell,
+  SIM_MAP_SIZE,
   updateXpLevelMilestones,
   VERIFIED_DATA_VERSION,
   verifyBaselineRebuild,
@@ -43,7 +46,6 @@ import type { TerrainService } from '../../terrain';
 import type { OfflineClaimDraft, TradeService } from '../../trade';
 import type { SlotDoc } from '../../world';
 import type {
-  BorderPairDoc,
   CityDoc,
   CityInboxDoc,
   CityRepository,
@@ -55,10 +57,15 @@ import type {
 } from '../repository/city-repository';
 import {
   evaluateImmediateOpCheck,
-  getConnectBorderDurationMs,
   getSideDoc,
+  parsePairSides,
   toImmediateOpResult,
 } from './city-border';
+import { resolveOurEdge } from './city-border-helpers';
+import {
+  recheckAllCityBorderPorts,
+  type PlannedBorderRecheckMutation,
+} from './city-border-recheck';
 import { buildPlannedCitySnapshot } from './city-snapshot';
 import { buildPlannedCitySummary } from './city-summary';
 import { changesNeedTerrain, hasBaselineChangesData } from './city-sync-changes';
@@ -67,7 +74,6 @@ import {
   executePostCommitWrites,
   loadVerifiedStateOrEmpty,
   recoverPendingPostCommit,
-  type PlannedPortCompletion,
   type PlannedTollTransfer,
   type PostCommitDeps,
 } from './city-sync-postcommit';
@@ -118,7 +124,7 @@ interface SyncPlan {
   gameDate: number;
   offlineClaimDraft: OfflineClaimDraft | null;
   plannedImmediateOps: LastBatchImmediateOpRecord[];
-  plannedPortCompletions: PlannedPortCompletion[];
+  plannedRecheckMutations: PlannedBorderRecheckMutation[];
   cityEndReason: string | null;
   plannedTollTransfer: PlannedTollTransfer | null;
   hasVerifiedAdGrants: boolean;
@@ -211,6 +217,98 @@ async function listCreditsAfterSeq(
     }
   }
   return all;
+}
+
+function hasEdgeRailTile(changes: SyncChanges): boolean {
+  const maxCoord = SIM_MAP_SIZE - 1;
+  return changes.railsUpsert.some((rail) =>
+    rail.tiles.some((tile) => {
+      const x = tile & 255;
+      const y = tile >> 8;
+      return x === 0 || y === 0 || x === maxCoord || y === maxCoord;
+    }),
+  );
+}
+
+async function addEdgeTileForNeighborSlot(params: {
+  deps: SyncCityDeps;
+  ourSlot: SlotDoc;
+  neighborSlotId: string;
+  cell: number;
+  out: Set<number>;
+}): Promise<void> {
+  if (!isValidBorderCell(params.cell)) return;
+  const neighborSlot = (await params.deps.world.getSlotContext(params.neighborSlotId))?.slot;
+  const edge = neighborSlot ? resolveOurEdge(params.ourSlot, neighborSlot) : null;
+  if (edge) params.out.add(getBorderTileIndex(edge, params.cell));
+}
+
+async function resolveRailOpBorderCell(
+  deps: SyncCityDeps,
+  op: ImmediateOp,
+): Promise<number | undefined> {
+  if (op.type === 'build_border') return op.cell;
+  if (op.type === 'connect_border') {
+    return (await deps.repository.findBorderPairById(op.pairId))?.ports.rail?.cell;
+  }
+  return undefined;
+}
+
+async function collectExistingRailBorderTiles(
+  deps: SyncCityDeps,
+  cityId: string,
+  ourSlot: SlotDoc,
+  allowed: Set<number>,
+): Promise<void> {
+  const existingPairs = await deps.repository.listBorderPairsByCity(cityId);
+  for (const pair of existingPairs) {
+    if (!pair.ports.rail) continue;
+    const neighborSlotId = pair.slot_a === ourSlot.id ? pair.slot_b : pair.slot_a;
+    await addEdgeTileForNeighborSlot({
+      deps,
+      ourSlot,
+      neighborSlotId,
+      cell: pair.ports.rail.cell,
+      out: allowed,
+    });
+  }
+}
+
+async function collectOpRailBorderTiles(
+  deps: SyncCityDeps,
+  ourSlot: SlotDoc,
+  immediateOps: readonly ImmediateOp[] | undefined,
+  allowed: Set<number>,
+): Promise<void> {
+  for (const op of immediateOps ?? []) {
+    if (op.kind !== 'rail') continue;
+    const parsed = parsePairSides(op.pairId, ourSlot.id);
+    if (!parsed) continue;
+    const cell = await resolveRailOpBorderCell(deps, op);
+    if (cell === undefined) continue;
+    await addEdgeTileForNeighborSlot({
+      deps,
+      ourSlot,
+      neighborSlotId: parsed.neighborSlotId,
+      cell,
+      out: allowed,
+    });
+  }
+}
+
+async function collectAllowedBorderRailTiles(params: {
+  deps: SyncCityDeps;
+  city: CityDoc;
+  ourSlot: SlotDoc | null;
+  changes: SyncChanges;
+  immediateOps?: readonly ImmediateOp[];
+}): Promise<ReadonlySet<number> | undefined> {
+  const { deps, city, ourSlot, changes, immediateOps } = params;
+  if (!ourSlot || !hasEdgeRailTile(changes)) return undefined;
+  const allowed = new Set<number>();
+  await collectExistingRailBorderTiles(deps, city.id, ourSlot, allowed);
+  await collectOpRailBorderTiles(deps, ourSlot, immediateOps, allowed);
+  return allowed.size > 0 ? allowed : undefined;
 }
 
 async function collectServerCancelledConstructionIds(
@@ -472,7 +570,7 @@ async function computeBaselineRebuildBatch(
     deps.trade.getConstructionAdSpeedups(city.id),
   ]);
   const fullChanges = trustedBaseline ? trustedBaseline.fullChanges : rebuild.fullChanges;
-  const [creditsCtx, terrain] = await Promise.all([
+  const [creditsCtx, terrain, allowedBorderRailTiles] = await Promise.all([
     loadBaselineUnappliedCredits({
       trade: deps.trade,
       city,
@@ -482,6 +580,7 @@ async function computeBaselineRebuildBatch(
       trustedCreditsApplied: trustedBaseline?.trustedCreditsApplied,
     }),
     loadTerrainViewIfNeeded(deps, ourSlot, fullChanges),
+    collectAllowedBorderRailTiles({ deps, city, ourSlot, changes: fullChanges }),
   ]);
 
   const rebuildRes = verifyBaselineRebuild({
@@ -502,6 +601,7 @@ async function computeBaselineRebuildBatch(
     existingClearedForestRuns: prevVerified.clearedForestRuns,
     existingPaidForestCredit: prevVerified.paidForestCredit,
     adSpeedups,
+    allowedBorderRailTiles,
     terrain,
     ...(params.cityClimate !== undefined ? { cityClimate: params.cityClimate } : {}),
   });
@@ -530,42 +630,66 @@ interface BatchVerificationParams {
   serverNow: number;
 }
 
+async function loadBatchVerifyInputs(params: BatchVerificationParams, nextCreditsApplied: number) {
+  const { deps, city, ourSlot, request } = params;
+  const [
+    newlyAppliedCredits,
+    adSpeedups,
+    serverCancelledConstructionIds,
+    terrain,
+    allowedBorderRailTiles,
+  ] = await Promise.all([
+    nextCreditsApplied > city.credits_applied
+      ? listCreditsAfterSeq(deps.trade, city.id, city.credits_applied, nextCreditsApplied)
+      : Promise.resolve([]),
+    deps.trade.getConstructionAdSpeedups(city.id),
+    collectServerCancelledConstructionIds(
+      deps.repository,
+      city.id,
+      request.changes.constructionsCancel.clientCancelledBorderConstructionIds,
+    ),
+    loadTerrainViewIfNeeded(deps, ourSlot, request.changes),
+    collectAllowedBorderRailTiles({
+      deps,
+      city,
+      ourSlot,
+      changes: request.changes,
+      immediateOps: request.immediateOps,
+    }),
+  ]);
+  return {
+    newlyAppliedCredits,
+    adSpeedups,
+    serverCancelledConstructionIds,
+    terrain,
+    allowedBorderRailTiles,
+  };
+}
+
 async function computeBatchVerification(
   params: BatchVerificationParams,
 ): Promise<ComputedSyncBatch> {
   if (params.request.baselineRebuild) {
     return computeBaselineRebuildBatch(params);
   }
-  const { deps, city, inbox, ourSlot, player, request, prevVerified, serverNow } = params;
+  const { city, inbox, player, request, prevVerified, serverNow } = params;
   const maxCreditSeq = inbox?.credit_seq ?? 0;
   const nextCreditsApplied = Math.max(
     city.credits_applied,
     Math.min(request.creditsApplied, maxCreditSeq),
   );
-  const [newlyAppliedCredits, adSpeedups, serverCancelledConstructionIds, terrain] =
-    await Promise.all([
-      nextCreditsApplied > city.credits_applied
-        ? listCreditsAfterSeq(deps.trade, city.id, city.credits_applied, nextCreditsApplied)
-        : Promise.resolve([]),
-      deps.trade.getConstructionAdSpeedups(city.id),
-      collectServerCancelledConstructionIds(
-        deps.repository,
-        city.id,
-        request.changes.constructionsCancel.clientCancelledBorderConstructionIds,
-      ),
-      loadTerrainViewIfNeeded(deps, ourSlot, request.changes),
-    ]);
-
+  const loaded = await loadBatchVerifyInputs(params, nextCreditsApplied);
   const needClimate = request.changes.objectsUpsert.length > 0 && params.cityClimate !== undefined;
   const verifyRes = verifySyncBatch({
     verifiedState: { ...prevVerified, syncSeq: city.sync_seq },
     cityMeta: buildCityMeta(city, player, params.effectiveBudgetByService),
     request,
     serverNow,
-    newlyAppliedCredits,
-    adSpeedupsByConstructionId: adSpeedups,
-    serverCancelledConstructionIds,
-    terrain,
+    newlyAppliedCredits: loaded.newlyAppliedCredits,
+    adSpeedupsByConstructionId: loaded.adSpeedups,
+    serverCancelledConstructionIds: loaded.serverCancelledConstructionIds,
+    allowedBorderRailTiles: loaded.allowedBorderRailTiles,
+    terrain: loaded.terrain,
     ...(needClimate ? { cityClimate: params.cityClimate } : {}),
   });
 
@@ -628,9 +752,11 @@ function buildImmediateOpRecord(params: {
   side: 'a' | 'b';
   status: ImmediateOpStatus;
   reasonCode?: ImmediateOpReasonCode;
-  serverNow: number;
+  resolvedHead?: LastBatchImmediateOpRecord['head'];
+  headSince?: number;
+  freezesDeadline?: boolean;
 }): LastBatchImmediateOpRecord {
-  const { op, side, status, reasonCode, serverNow } = params;
+  const { op, side, status, reasonCode, resolvedHead, headSince, freezesDeadline } = params;
   const record: LastBatchImmediateOpRecord = {
     opId: op.opId,
     type: op.type,
@@ -639,12 +765,13 @@ function buildImmediateOpRecord(params: {
     side,
     status,
   };
+  if (resolvedHead !== undefined) record.head = resolvedHead;
+  else if (op.head !== undefined) record.head = op.head;
   if (op.cell !== undefined) record.cell = op.cell;
   if (op.constructionId !== undefined) record.constructionId = op.constructionId;
   if (op.schemeCost !== undefined) record.schemeCost = op.schemeCost;
-  if (op.type === 'connect_border') {
-    record.schemeFinishAt = serverNow + getConnectBorderDurationMs(op.kind);
-  }
+  if (headSince !== undefined) record.schemeFinishAt = headSince;
+  if (freezesDeadline !== undefined) record.freezesDeadline = freezesDeadline;
   if (reasonCode !== undefined) record.reasonCode = reasonCode;
   return record;
 }
@@ -660,6 +787,7 @@ async function planImmediateOps(params: {
   const ops = params.request.immediateOps ?? [];
   const planned: LastBatchImmediateOpRecord[] = [];
   const neighborSlotCache = new Map<string, SlotDoc | null>();
+  const neighborVerifiedCache = new Map<string, VerifiedCityState>();
 
   for (const op of ops) {
     const existingPair = await params.deps.repository.findBorderPairById(op.pairId);
@@ -669,10 +797,12 @@ async function planImmediateOps(params: {
       verifiedState: params.nextVerifiedState,
       existingPair,
       repository: params.deps.repository,
+      verifiedStorage: params.deps.verifiedStorage,
       world: params.deps.world,
       nowMs: params.serverNow,
       ourSlot: params.ourSlot,
       neighborSlotCache,
+      neighborVerifiedCache,
     });
     const side = check.parsed?.ourSide ?? 'a';
     if (check.reasonCode) {
@@ -682,13 +812,19 @@ async function planImmediateOps(params: {
           side,
           status: 'rejected',
           reasonCode: check.reasonCode,
-          serverNow: params.serverNow,
         }),
       );
       continue;
     }
     planned.push(
-      buildImmediateOpRecord({ op, side, status: 'accepted', serverNow: params.serverNow }),
+      buildImmediateOpRecord({
+        op,
+        side,
+        status: 'accepted',
+        resolvedHead: check.resolvedHead,
+        headSince: check.headSince,
+        freezesDeadline: check.freezesDeadline,
+      }),
     );
     if (
       (op.type === 'build_border' || op.type === 'connect_border') &&
@@ -700,103 +836,40 @@ async function planImmediateOps(params: {
   return planned;
 }
 
-function hasNetworkGraphChanges(changes: SyncChanges): boolean {
-  return (
-    changes.roadsUpsert.length > 0 ||
-    changes.roadsRemove.length > 0 ||
-    changes.railsUpsert.length > 0 ||
-    changes.railsRemove.length > 0
-  );
+function hasTopologyOrPopulationChanges(changes: SyncChanges): boolean {
+  const counts = [
+    changes.roadsUpsert.length,
+    changes.roadsRemove.length,
+    changes.railsUpsert.length,
+    changes.railsRemove.length,
+    changes.objectsUpsert.length,
+    changes.objectsRemove.length,
+    changes.buildingsUpsert.length,
+    changes.buildingsRemove.length,
+  ];
+  return counts.some((count) => count > 0);
 }
 
-function classifyPortSideForRecheck(
-  portDoc: NonNullable<BorderPairDoc['ports']['highway']>,
-  side: 'a' | 'b',
-  serverNow: number,
-  graceMs: number,
-): 'expired' | 'finished' | 'none' {
-  const ourDoc = getSideDoc(portDoc, side);
-  if (
-    ourDoc.state === 'running' &&
-    ourDoc.deadline != null &&
-    serverNow > ourDoc.deadline + graceMs
-  ) {
-    return 'expired';
+function hasXpMilestoneChanged(prevXpAt: readonly number[], nextXpAt: readonly number[]): boolean {
+  for (let i = 0; i < nextXpAt.length; i += 1) {
+    if ((nextXpAt[i] ?? 0) !== (prevXpAt[i] ?? 0)) return true;
   }
-  if (
-    ourDoc.state === 'frozen' &&
-    ourDoc.connect_finish != null &&
-    serverNow >= ourDoc.connect_finish
-  ) {
-    return 'finished';
-  }
-  return 'none';
+  return false;
 }
 
-function inspectPortRecheckOutcome(
-  pairMap: ReadonlyMap<string, BorderPairDoc>,
-  ports: readonly PlannedPortCompletion[],
-  serverNow: number,
-): { portExpired: boolean; completions: PlannedPortCompletion[] } {
-  const graceMs = BALANCE_CONFIG_V1.time.borderStubGraceSec * 1_000;
-  const completions: PlannedPortCompletion[] = [];
-  let portExpired = false;
-
-  for (const portRef of ports) {
-    const portDoc = pairMap.get(portRef.pairId)?.ports[portRef.kind];
-    if (!portDoc) continue;
-    const status = classifyPortSideForRecheck(portDoc, portRef.side, serverNow, graceMs);
-    if (status === 'expired') portExpired = true;
-    if (status === 'finished') {
-      completions.push({ pairId: portRef.pairId, kind: portRef.kind, side: portRef.side });
-    }
-  }
-  return { portExpired, completions };
-}
-
-function collectPortsToRecheck(params: {
+function shouldRunFullBorderRecheck(params: {
   city: CityDoc;
-  request: CitySyncRequest;
-  nextVerifiedState: VerifiedCityState;
-  hadPendingPostCommit: boolean;
-}): PlannedPortCompletion[] {
-  const dedup = new Map<string, PlannedPortCompletion>();
-  const addPort = (port: PlannedPortCompletion): void => {
-    dedup.set(`${port.pairId}:${port.kind}:${port.side}`, port);
-  };
-  if (params.hadPendingPostCommit || hasNetworkGraphChanges(params.request.changes)) {
-    for (const port of params.nextVerifiedState.ports) {
-      addPort(port);
-    }
-  }
-  if (params.city.running_port !== null) {
-    addPort(params.city.running_port);
-  }
-  return [...dedup.values()];
-}
-
-async function recheckVerifiedPortsIfNeeded(params: {
-  repository: CityRepository;
-  city: CityDoc;
-  request: CitySyncRequest;
-  nextVerifiedState: VerifiedCityState;
+  nextXpLevelAt: readonly number[];
+  inbox: CityInboxDoc | null;
+  changes: SyncChanges;
   hadPendingPostCommit: boolean;
   serverNow: number;
-}): Promise<{ portExpired: boolean; completions: PlannedPortCompletion[] }> {
-  const portsToRecheck = collectPortsToRecheck(params);
-  if (portsToRecheck.length === 0) {
-    return { portExpired: false, completions: [] };
-  }
-
-  const uniquePairIds = Array.from(new Set(portsToRecheck.map((p) => p.pairId)));
-  const pairDocs = await Promise.all(
-    uniquePairIds.map((id) => params.repository.findBorderPairById(id)),
-  );
-  const pairMap = new Map<string, BorderPairDoc>();
-  for (const pair of pairDocs) {
-    if (pair) pairMap.set(pair.id, pair);
-  }
-  return inspectPortRecheckOutcome(pairMap, portsToRecheck, params.serverNow);
+}): boolean {
+  const { city, nextXpLevelAt, inbox, changes, hadPendingPostCommit, serverNow } = params;
+  if (hadPendingPostCommit || city.running_port !== null) return true;
+  if (hasTopologyOrPopulationChanges(changes) || (inbox?.ports_version ?? 0) > 0) return true;
+  if (city.protected_until <= serverNow && city.last_sync_at < city.protected_until) return true;
+  return hasXpMilestoneChanged(city.xp_level_at ?? [], nextXpLevelAt);
 }
 
 function resolveBankruptcyClockRef(city: CityDoc): number {
@@ -855,7 +928,7 @@ function detectCityEndReason(bankruptcyShouldEnd: boolean, portExpired: boolean)
     return 'bankrupt';
   }
   if (portExpired) {
-    return 'border_timeout';
+    return 'border_deadline';
   }
   return null;
 }
@@ -934,7 +1007,7 @@ interface AssembleSyncPlanParams {
   gameDate: number;
   prevGameDate: number;
   plannedImmediateOps: LastBatchImmediateOpRecord[];
-  portRecheck: { portExpired: boolean; completions: PlannedPortCompletion[] };
+  portRecheck: { portExpired: boolean; mutations: PlannedBorderRecheckMutation[] };
   hasVerifiedAdGrants: boolean;
   regionResult: RegionResultSummary | null;
 }
@@ -964,7 +1037,7 @@ function assembleSyncPlan(params: AssembleSyncPlanParams): SyncPlan {
       serverNow,
     }),
     plannedImmediateOps,
-    plannedPortCompletions: params.portRecheck.completions,
+    plannedRecheckMutations: params.portRecheck.mutations,
     cityEndReason,
     plannedTollTransfer: planTollTransfer(city, inbox, serverNow),
     hasVerifiedAdGrants: params.hasVerifiedAdGrants,
@@ -998,19 +1071,37 @@ function assembleSyncPlan(params: AssembleSyncPlanParams): SyncPlan {
   };
 }
 
+async function runBorderRecheckIfNeeded(params: {
+  base: BuildSyncPlanParams;
+  batch: ComputedSyncBatch;
+  plannedImmediateOps: readonly LastBatchImmediateOpRecord[];
+  deadlinePaused: boolean;
+}) {
+  const { base, batch, plannedImmediateOps, deadlinePaused } = params;
+  const needed = shouldRunFullBorderRecheck({
+    city: base.city,
+    nextXpLevelAt: batch.nextXpLevelAt,
+    inbox: base.inbox,
+    changes: base.request.changes,
+    hadPendingPostCommit: base.hadPendingPostCommit,
+    serverNow: base.serverNow,
+  });
+  if (!needed) return { portExpired: false, mutations: [] };
+  return recheckAllCityBorderPorts({
+    repository: base.deps.repository,
+    world: base.deps.world,
+    city: { ...base.city, xp_level_at: batch.nextXpLevelAt },
+    nextVerifiedState: batch.nextVerifiedState,
+    acceptedImmediateOps: plannedImmediateOps,
+    deadlinePaused,
+    serverNow: base.serverNow,
+  });
+}
+
 async function buildSyncPlan(params: BuildSyncPlanParams): Promise<SyncPlan> {
-  const {
-    deps,
-    city,
-    player,
-    request,
-    inbox,
-    prevVerified,
-    ourSlot,
-    cityClimate,
-    clockOrigin,
-    serverNow,
-  } = params;
+  const { deps, city, player, request, inbox, prevVerified, ourSlot, cityClimate, clockOrigin } =
+    params;
+  const serverNow = params.serverNow;
   const effectiveBudgetByService = resolveEffectiveBudgetByService(city, request);
   const gameDate = computeGameDate(clockOrigin, serverNow);
   const prevGameDate = computeGameDate(clockOrigin, city.last_sync_at);
@@ -1026,7 +1117,7 @@ async function buildSyncPlan(params: BuildSyncPlanParams): Promise<SyncPlan> {
     prevVerified,
     serverNow,
   });
-  const [plannedImmediateOps, verifiedAdGrants, regionResult] = await Promise.all([
+  const [plannedImmediateOps, verifiedAdGrants, regionResult, deadlinePaused] = await Promise.all([
     planImmediateOps({
       deps,
       city,
@@ -1037,14 +1128,13 @@ async function buildSyncPlan(params: BuildSyncPlanParams): Promise<SyncPlan> {
     }),
     deps.trade.listVerifiedAdGrants(player.id, city.id),
     refreshRegionSaleCaps(deps.trade, city, batch.nextVerifiedState, gameDate),
+    deps.ops.isBorderDeadlinesPaused(),
   ]);
-  const portRecheck = await recheckVerifiedPortsIfNeeded({
-    repository: deps.repository,
-    city,
-    request,
-    nextVerifiedState: batch.nextVerifiedState,
-    hadPendingPostCommit: params.hadPendingPostCommit,
-    serverNow,
+  const portRecheck = await runBorderRecheckIfNeeded({
+    base: params,
+    batch,
+    plannedImmediateOps,
+    deadlinePaused,
   });
   return assembleSyncPlan({
     base: params,
@@ -1109,7 +1199,7 @@ function buildStampLastBatchResult(
     plan.plannedTollTransfer !== null ||
     plan.hasVerifiedAdGrants ||
     plan.plannedImmediateOps.some((op) => op.status === 'accepted') ||
-    plan.plannedPortCompletions.length > 0 ||
+    plan.plannedRecheckMutations.length > 0 ||
     hasCancelledToClear ||
     plan.cityEndReason !== null ||
     plan.plannedSummary !== null ||
@@ -1391,7 +1481,7 @@ async function runPostStampCommitAndResponse(params: {
     plannedTollTransfer: plan.plannedTollTransfer,
     hasVerifiedAdGrants: plan.hasVerifiedAdGrants,
     clearCancelledConstructionIds: params.cancelledIds,
-    plannedPortCompletions: plan.plannedPortCompletions,
+    plannedRecheckMutations: plan.plannedRecheckMutations,
     plannedSummary: plan.plannedSummary,
     plannedSnapshot: plan.plannedSnapshot,
     ourSlot,

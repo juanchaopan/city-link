@@ -10,7 +10,10 @@ import { createMemoryIdentityRepository } from './adapters/memory/identity-repos
 import {
   createMemoryJobQueueRepository,
   createMemoryMailRepository,
+  createMemoryNotifyQuotaRepository,
   createMemoryOpsSwitchRepository,
+  createMemoryWeChatSubscribeSender,
+  type MemoryWeChatSubscribeSender,
 } from './adapters/memory/ops-repository';
 import { createMemoryDatabase, type MemoryDatabase } from './adapters/memory/store';
 import { createMemoryTerrainStorage } from './adapters/memory/terrain-storage';
@@ -52,6 +55,7 @@ export interface MemoryServer {
   setOpsSwitch: (key: string, value: unknown) => void;
   setModerationMode: (mode: MemoryModeratorMode) => void;
   beginCityEnd: (cityId: string, reason: string) => Promise<boolean>;
+  readonly subscribeSender: MemoryWeChatSubscribeSender;
   readonly app: GameApp;
   readonly database: MemoryDatabase;
 }
@@ -83,30 +87,27 @@ function insertLegacyStub(db: MemoryDatabase, input: SeedLegacyStubInput): void 
   db.borderPairs.set(id, existing);
 }
 
-/** 创建完整内存服务端实例：默认开放第 1 国家第 1 地区 16 个位置，零等待进入预览。 */
-export function createMemoryServer(options: MemoryServerOptions = {}): MemoryServer {
-  const now = options.now ?? (() => Date.now());
-  const db = createMemoryDatabase();
+function createMemoryAppWithAdapters(
+  db: MemoryDatabase,
+  options: {
+    now: () => number;
+    pregenerate: boolean;
+    conflictRetryDelayMs?: number;
+  },
+) {
   const moderator = createMemoryContentModerator();
-  const pregenerate = options.pregenerateInitialRegion ?? true;
-
-  if (pregenerate) {
-    hydrateInitialCountry(db, now());
-  }
-
   const baseStorage = createMemoryTerrainStorage(db);
-  const terrainStorage = pregenerate
+  const terrainStorage = options.pregenerate
     ? wrapTerrainStorageForLazyHydration(db, baseStorage)
     : baseStorage;
   const baseWorldRepo = createMemoryWorldRepository(db);
-  const worldRepository = pregenerate
+  const worldRepository = options.pregenerate
     ? wrapWorldRepositoryForLazyHydration(db, baseWorldRepo)
     : baseWorldRepo;
-
   const verifiedStorage = createMemoryVerifiedStorage(db);
-
+  const subscribeSender = createMemoryWeChatSubscribeSender();
   const app = createGameApp({
-    now,
+    now: options.now,
     generateId: createMemoryIdGenerator('mem'),
     hashOpenid: memoryHashOpenid,
     moderator,
@@ -119,9 +120,26 @@ export function createMemoryServer(options: MemoryServerOptions = {}): MemorySer
     jobRepository: createMemoryJobQueueRepository(db),
     switchRepository: createMemoryOpsSwitchRepository(db),
     mailRepository: createMemoryMailRepository(db),
+    notifyQuotaRepository: createMemoryNotifyQuotaRepository(db),
+    subscribeSender,
     conflictRetryDelayMs: options.conflictRetryDelayMs,
   });
+  return { app, moderator, terrainStorage, verifiedStorage, subscribeSender };
+}
 
+/** 创建完整内存服务端实例：默认开放第 1 国家第 1 地区 16 个位置，零等待进入预览。 */
+export function createMemoryServer(options: MemoryServerOptions = {}): MemoryServer {
+  const now = options.now ?? (() => Date.now());
+  const db = createMemoryDatabase();
+  const pregenerate = options.pregenerateInitialRegion ?? true;
+  if (pregenerate) hydrateInitialCountry(db, now());
+
+  const { app, moderator, terrainStorage, verifiedStorage, subscribeSender } =
+    createMemoryAppWithAdapters(db, {
+      now,
+      pregenerate,
+      conflictRetryDelayMs: options.conflictRetryDelayMs,
+    });
   let requestCount = 0;
 
   return {
@@ -133,17 +151,18 @@ export function createMemoryServer(options: MemoryServerOptions = {}): MemorySer
     uploadCloudFile: (cloudPath, bytes) => verifiedStorage.write(cloudPath, bytes),
     downloadCloudFile: (fileIdOrPath) => verifiedStorage.read(fileIdOrPath),
     runTick: (tickOptions) => app.runTick(tickOptions),
-    seedLegacyBorderStub(input) {
+    seedLegacyBorderStub: (input) => {
       insertLegacyStub(db, input);
     },
     setOpsSwitch(key, value) {
       db.opsSwitches.set(key, { key, value, updated_at: now() });
       app.ops.invalidateSwitchCache();
     },
-    setModerationMode(mode) {
+    setModerationMode: (mode) => {
       moderator.setMode(mode);
     },
     beginCityEnd: (cityId, reason) => app.city.beginCityEnd(cityId, reason),
+    subscribeSender,
     app,
     database: db,
   };

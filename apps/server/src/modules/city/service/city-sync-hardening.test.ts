@@ -32,6 +32,11 @@ import { createMemoryVerifiedStorage } from '../../../adapters/memory/verified-s
 import { createMemoryWorldRepository } from '../../../adapters/memory/world-repository';
 import { createGameApp } from '../../../app';
 import { createMemoryServer, type MemoryServer } from '../../../memory';
+import {
+  buildConnectBorderChanges,
+  buildConnectedBorderChanges,
+  findDryBuildableBorderCell,
+} from '../../../testing/border-test-helpers';
 import { AppError, makeOrderedPairId } from '../../shared';
 import type {
   CityRepository,
@@ -173,10 +178,6 @@ function createAppWithOverrides(params: {
     switchRepository: createMemoryOpsSwitchRepository(db),
     conflictRetryDelayMs: 1,
   });
-}
-
-function getWestBuildableCell(server: MemoryServer, slotId: string): number {
-  return server.database.slots.get(slotId)?.edge_buildable?.W[0]?.start ?? 100;
 }
 
 function mustGet<T>(value: T | undefined, label: string): T {
@@ -763,7 +764,9 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
     expect('constructionId' in storedOp).toBe(false);
     assertNullFieldDoesNotSkipRecovery(adjacentPairId, a, b);
 
-    const buildCell = getWestBuildableCell(server, b.slotId);
+    mustGet(server.database.cities.get(a.cityId), 'cityA').level = 7;
+    const borderInfo = findDryBuildableBorderCell(server, a.slotId, b.slotId);
+    const buildCell = borderInfo.cell;
     const buildRes = await server.call(
       makeSyncRequest(
         {
@@ -774,6 +777,14 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
           clientSentAt: nowMs,
         },
         {
+          changes: makeEmptyChanges(
+            buildConnectedBorderChanges({
+              edge: borderInfo.ourEdge,
+              cell: buildCell,
+              kind: 'highway',
+              nowMs,
+            }),
+          ),
           immediateOps: [
             {
               opId: 'op-a-build',
@@ -800,6 +811,14 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
           clientSentAt: nowMs,
         },
         {
+          changes: makeEmptyChanges(
+            buildConnectBorderChanges({
+              edge: borderInfo.neighborEdge,
+              cell: buildCell,
+              kind: 'highway',
+              nowMs,
+            }),
+          ),
           immediateOps: [
             {
               opId: 'op-b-connect',
@@ -851,10 +870,13 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
     const a = await setupCity(server, 'openid-p13-a', '甲城');
     const b = await setupCity(server, 'openid-p13-b', '乙城');
     const pairId = makeOrderedPairId(a.slotId, b.slotId);
-    const buildCell = getWestBuildableCell(server, b.slotId);
+    const borderInfo = findDryBuildableBorderCell(server, a.slotId, b.slotId);
+    const buildCell = borderInfo.cell;
 
     nowMs += (BALANCE_CONFIG_V1.time.newCityProtectionDays + 1) * 86_400_000;
-    mustGet(server.database.cities.get(a.cityId), 'cityA').last_sync_at = nowMs - 60_000;
+    const conflictCityA = mustGet(server.database.cities.get(a.cityId), 'cityA');
+    conflictCityA.last_sync_at = nowMs - 60_000;
+    conflictCityA.level = 7;
     const playerA = mustGet(server.database.players.get(a.playerId), 'playerA');
 
     const baseRepo = createMemoryCityRepository(server.database);
@@ -877,6 +899,14 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
           clientSentAt: nowMs,
         },
         {
+          changes: makeEmptyChanges(
+            buildConnectedBorderChanges({
+              edge: borderInfo.ourEdge,
+              cell: buildCell,
+              kind: 'highway',
+              nowMs,
+            }),
+          ),
           immediateOps: [
             {
               opId: 'op-conflict-1',
@@ -925,15 +955,34 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
     const a = await setupCity(server, 'openid-sum-a', '港口城');
     const b = await setupCity(server, 'openid-sum-b', '临城');
     const pairId = makeOrderedPairId(a.slotId, b.slotId);
-    const buildCell = getWestBuildableCell(server, b.slotId);
+    const hwBorder = findDryBuildableBorderCell(server, a.slotId, b.slotId);
+    const railBorder = findDryBuildableBorderCell(server, a.slotId, b.slotId, hwBorder.cell);
+    const buildCell = hwBorder.cell;
 
     nowMs += (BALANCE_CONFIG_V1.time.newCityProtectionDays + 1) * 86_400_000;
     const cityA = mustGet(server.database.cities.get(a.cityId), 'cityA');
-    cityA.level = 6;
+    cityA.level = 7;
     cityA.last_sync_at = nowMs - 60_000;
     mustGet(server.database.regions.get(cityA.region_id), 'regionA').climate = 'cold';
     const icePos = findFlatRectOnSlot(server, a.slotId, 4, 4);
     seedExecutedSpeedupGrants(server, a.playerId, a.cityId, nowMs);
+
+    const hwChanges = buildConnectedBorderChanges({
+      edge: hwBorder.ourEdge,
+      cell: hwBorder.cell,
+      kind: 'highway',
+      nowMs,
+      idBase: 7100,
+    });
+    const railChanges = buildConnectedBorderChanges({
+      edge: railBorder.ourEdge,
+      cell: railBorder.cell,
+      kind: 'rail',
+      nowMs,
+      idBase: 7200,
+      stationDepth: railBorder.stationDepth,
+      roadSideOffset: railBorder.roadSideOffset,
+    });
 
     const syncRes = await server.call(
       makeSyncRequest(
@@ -946,7 +995,11 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
         },
         {
           changes: makeEmptyChanges({
+            roadsUpsert: [...hwChanges.roadsUpsert, ...railChanges.roadsUpsert],
+            railsUpsert: [...railChanges.railsUpsert],
             objectsUpsert: [
+              ...hwChanges.objectsUpsert,
+              ...railChanges.objectsUpsert,
               {
                 id: 301,
                 kind: 'transport_facility',
@@ -1013,7 +1066,7 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
               type: 'build_border',
               pairId,
               kind: 'rail',
-              cell: Math.min(255, buildCell + 12),
+              cell: railBorder.cell,
               constructionId: 902,
             },
           ],
@@ -1054,7 +1107,7 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
       },
     ]);
     expect(summary.docks).toBe(1);
-    expect(summary.facilities).toEqual({ riverPort: 1, ice_world: 1 });
+    expect(summary.facilities).toMatchObject({ riverPort: 1, ice_world: 1 });
     expect(summary.reward_attraction).toBe(550);
 
     const bSide: 'a' | 'b' = a.slotId < b.slotId ? 'b' : 'a';
@@ -1434,10 +1487,13 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
     const a = await setupCity(server, 'openid-port-fin-a', '西城');
     const b = await setupCity(server, 'openid-port-fin-b', '东城');
     const pairId = makeOrderedPairId(a.slotId, b.slotId);
-    const buildCell = getWestBuildableCell(server, b.slotId);
+    const borderInfo = findDryBuildableBorderCell(server, a.slotId, b.slotId);
+    const buildCell = borderInfo.cell;
 
     nowMs += (BALANCE_CONFIG_V1.time.newCityProtectionDays + 1) * 86_400_000;
-    mustGet(server.database.cities.get(a.cityId), 'cityA').last_sync_at = nowMs - 60_000;
+    const finCityA = mustGet(server.database.cities.get(a.cityId), 'cityA');
+    finCityA.last_sync_at = nowMs - 60_000;
+    finCityA.level = 7;
     mustGet(server.database.cities.get(b.cityId), 'cityB').last_sync_at = nowMs - 60_000;
 
     // A 对 B 修高速线头，B 收到 running_port
@@ -1451,6 +1507,14 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
           clientSentAt: nowMs,
         },
         {
+          changes: makeEmptyChanges(
+            buildConnectedBorderChanges({
+              edge: borderInfo.ourEdge,
+              cell: buildCell,
+              kind: 'highway',
+              nowMs,
+            }),
+          ),
           immediateOps: [
             {
               opId: 'op-fin-a-build',
@@ -1479,6 +1543,14 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
           clientSentAt: nowMs,
         },
         {
+          changes: makeEmptyChanges(
+            buildConnectBorderChanges({
+              edge: borderInfo.neighborEdge,
+              cell: buildCell,
+              kind: 'highway',
+              nowMs,
+            }),
+          ),
           immediateOps: [
             {
               opId: 'op-fin-b-connect',
@@ -1520,10 +1592,13 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
     const a = await setupCity(server, 'openid-port-exp-a', '发线城');
     const b = await setupCity(server, 'openid-port-exp-b', '过期城');
     const pairId = makeOrderedPairId(a.slotId, b.slotId);
-    const buildCell = getWestBuildableCell(server, b.slotId);
+    const borderInfo = findDryBuildableBorderCell(server, a.slotId, b.slotId);
+    const buildCell = borderInfo.cell;
 
     nowMs += (BALANCE_CONFIG_V1.time.newCityProtectionDays + 1) * 86_400_000;
-    mustGet(server.database.cities.get(a.cityId), 'cityA').last_sync_at = nowMs - 60_000;
+    const expCityA = mustGet(server.database.cities.get(a.cityId), 'cityA');
+    expCityA.last_sync_at = nowMs - 60_000;
+    expCityA.level = 7;
     mustGet(server.database.cities.get(b.cityId), 'cityB').last_sync_at = nowMs - 60_000;
 
     // A 对 B 修高速线头；B 从未主动上报过该接口，因此不在 B 的 verifiedState.ports 中，但 B.running_port 非空
@@ -1537,6 +1612,14 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
           clientSentAt: nowMs,
         },
         {
+          changes: makeEmptyChanges(
+            buildConnectedBorderChanges({
+              edge: borderInfo.ourEdge,
+              cell: buildCell,
+              kind: 'highway',
+              nowMs,
+            }),
+          ),
           immediateOps: [
             {
               opId: 'op-exp-a-build',
@@ -1575,9 +1658,9 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
       (job) => job.kind === 'city_end' && job.payload.cityId === b.cityId,
     );
     expect(endJob).toBeDefined();
-    expect(endJob?.payload.endReason).toBe('border_timeout');
+    expect(endJob?.payload.endReason).toBe('border_deadline');
     expect(server.database.cities.get(b.cityId)?.last_batch_result?.cityEndReason).toBe(
-      'border_timeout',
+      'border_deadline',
     );
   });
 

@@ -5,6 +5,7 @@ export {
   beijingCalendarDay,
   deriveCitySeed,
   deriveCountrySeed,
+  formatBeijingDateAndHour,
   isAppError,
   isCityEndedOrEnding,
   makeOrderedPairId,

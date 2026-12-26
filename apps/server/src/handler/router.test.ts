@@ -50,6 +50,8 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     getSyncIntervalSec: () => Promise.resolve(120),
     getRateLimitPerMin: () => Promise.resolve(60),
     getMaintenanceStatus: () => Promise.resolve({ active: false }),
+    getPauseBorderDeadlinesState: () => Promise.resolve({ active: false, pausedAt: null }),
+    isBorderDeadlinesPaused: () => Promise.resolve(false),
     invalidateSwitchCache: () => undefined,
     enqueueJob: vi.fn(),
     enqueueCityEndJob: vi.fn(),
@@ -65,6 +67,9 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
       }),
     ),
     markMailsRead: vi.fn(() => Promise.resolve({ serverTime: 42, updatedIds: [], mailVersion: 1 })),
+    subscribeNotifications: vi.fn(() =>
+      Promise.resolve({ serverTime: 42, quotas: { borderDeadline: 1, bankruptDeadline: 0 } }),
+    ),
   };
 
   const identity: IdentityService = {
@@ -88,6 +93,8 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     allocateReplacementSlot: vi.fn(),
     runOpenRegionBatch: vi.fn(),
     onCityCreated: vi.fn(),
+    onCityEnded: vi.fn(() => Promise.resolve()),
+    findGatewayBetweenSlots: vi.fn(() => Promise.resolve(null)),
     getSlotContext: vi.fn(),
     getAdjacentSlots: vi.fn(),
     getRegionNeighborSlots: vi.fn(() => Promise.resolve([])),
@@ -99,6 +106,23 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     resumeSession: vi.fn(() => Promise.resolve({ serverTime: 42, sessionId: 'sess-1' })),
     syncCity: vi.fn(),
     getCityNeighbors: vi.fn(() => Promise.resolve({ serverTime: 42, neighbors: [] })),
+    listBorderPorts: vi.fn(() =>
+      Promise.resolve({ serverTime: 42, portsVersion: 0, runningPort: null, pairs: [] }),
+    ),
+    checkBorderEdge: vi.fn(() =>
+      Promise.resolve({
+        serverTime: 42,
+        edge: 'N' as const,
+        kind: 'highway' as const,
+        pairId: null,
+        allowed: false,
+        blockReason: 'NO_NEIGHBOR' as const,
+        allowedCellRanges: [],
+      }),
+    ),
+    runBorderDeadlinesTick: vi.fn(() => Promise.resolve({ processedDeadlines: 0 })),
+    runCityEnd: vi.fn(() => Promise.resolve()),
+    loadHourlyNotificationWork: vi.fn(),
     assertCityOwnership: vi.fn(),
     beginCityEnd: vi.fn(() => Promise.resolve(true)),
     markEndedCitiesSeen: vi.fn(() => Promise.resolve()),
@@ -661,5 +685,66 @@ describe('入口路由与滑窗限流、维护模式', () => {
       player: samplePlayer,
       mailId: 'level_reward_player-1_2',
     });
+  });
+
+  it('路由 border.list、border.checkEdge 与 notify.subscribe 并正确传参鉴权', async () => {
+    const services = createStubServices();
+    const listBorderSpy = vi.spyOn(services.city, 'listBorderPorts').mockResolvedValueOnce({
+      serverTime: 42,
+      portsVersion: 3,
+      runningPort: null,
+      pairs: [],
+    });
+    const checkEdgeSpy = vi.spyOn(services.city, 'checkBorderEdge').mockResolvedValueOnce({
+      serverTime: 42,
+      edge: 'E',
+      kind: 'highway',
+      pairId: 'c_1_1_1_c_1_1_2',
+      allowed: true,
+      allowedCellRanges: [{ start: 20, end: 80 }],
+    });
+    const subSpy = vi.spyOn(services.ops, 'subscribeNotifications').mockResolvedValueOnce({
+      serverTime: 42,
+      quotas: { borderDeadline: 2, bankruptDeadline: 1 },
+    });
+    const handle = createRouter(services);
+
+    const listReq = {
+      action: 'border.list' as const,
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: 'p1_1',
+    };
+    const listRes = await handle(listReq, caller);
+    expect(listRes).toMatchObject({ ok: true, data: { portsVersion: 3, pairs: [] } });
+    expect(listBorderSpy).toHaveBeenCalledWith(samplePlayer, listReq);
+
+    const checkReq = {
+      action: 'border.checkEdge' as const,
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: 'p1_1',
+      edge: 'E' as const,
+      kind: 'highway' as const,
+    };
+    const checkRes = await handle(checkReq, caller);
+    expect(checkRes).toMatchObject({ ok: true, data: { allowed: true } });
+    expect(checkEdgeSpy).toHaveBeenCalledWith(samplePlayer, checkReq);
+
+    const subRes = await handle(
+      {
+        action: 'notify.subscribe',
+        protocolVersion: PROTOCOL_VERSION,
+        acceptedTemplates: ['border_deadline', 'bankrupt_deadline'],
+      },
+      caller,
+    );
+    expect(subRes).toMatchObject({
+      ok: true,
+      data: { quotas: { borderDeadline: 2, bankruptDeadline: 1 } },
+    });
+    expect(subSpy).toHaveBeenCalledWith(
+      samplePlayer,
+      ['border_deadline', 'bankrupt_deadline'],
+      caller.openid,
+    );
   });
 });

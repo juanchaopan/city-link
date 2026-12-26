@@ -1,6 +1,7 @@
 import { SLOTS_PER_REGION } from '@city-link/terrain/codec';
 import type {
   CountryDoc,
+  GatewayDoc,
   NewCountryBundle,
   RegionDoc,
   SlotDoc,
@@ -128,15 +129,21 @@ async function tryHoldSlotInCloudbase(
   }
 }
 
-async function runIncrementRegionTx(
+async function runAdjustRegionCityCountTx(
   db: CloudbaseDatabase,
   regionId: string,
+  delta: 1 | -1,
 ): Promise<RegionDoc | null> {
   return db.runTransaction(async (tx) => {
     const record = await getDocOrNull<StoredDoc<RegionDoc>>(tx.collection('region').doc(regionId));
     if (!record) return null;
-    const nextCount = record.city_count + 1;
-    const nextState = nextCount >= SLOTS_PER_REGION ? 'full' : record.state;
+    const nextCount = Math.max(0, record.city_count + delta);
+    let nextState = record.state;
+    if (delta > 0 && nextCount >= SLOTS_PER_REGION) {
+      nextState = 'full';
+    } else if (delta < 0 && record.state === 'full' && nextCount < SLOTS_PER_REGION) {
+      nextState = 'open';
+    }
     await tx
       .collection('region')
       .doc(regionId)
@@ -147,13 +154,14 @@ async function runIncrementRegionTx(
   });
 }
 
-async function incrementRegionInCloudbase(
+async function adjustRegionCityCountInCloudbase(
   db: CloudbaseDatabase,
   regionId: string,
+  delta: 1 | -1,
 ): Promise<RegionDoc | null> {
   for (let attempt = 0; attempt < MAX_TX_CONFLICT_RETRIES; attempt += 1) {
     try {
-      return await runIncrementRegionTx(db, regionId);
+      return await runAdjustRegionCityCountTx(db, regionId, delta);
     } catch (error) {
       if (!isDuplicateKeyOrConflictError(error) || attempt + 1 >= MAX_TX_CONFLICT_RETRIES) {
         throw error;
@@ -161,6 +169,29 @@ async function incrementRegionInCloudbase(
     }
   }
   return null;
+}
+
+async function findGatewaysBySlotInCloudbase(
+  db: CloudbaseDatabase,
+  slotId: string,
+): Promise<GatewayDoc[]> {
+  const [aRes, bRes] = await Promise.all([
+    db
+      .collection('gateway')
+      .where({ slot_a: slotId })
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredDoc<GatewayDoc>>(),
+    db
+      .collection('gateway')
+      .where({ slot_b: slotId })
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredDoc<GatewayDoc>>(),
+  ]);
+  const map = new Map<string, GatewayDoc>();
+  for (const doc of [...aRes.data, ...bRes.data]) {
+    map.set(doc._id, fromStoredDoc(doc));
+  }
+  return Array.from(map.values());
 }
 
 async function openRegionInCloudbase(
@@ -255,9 +286,14 @@ export function createCloudbaseWorldRepository(): WorldRepository {
     saveSlotTerrainSummary: saveSlotSummaryInCloudbase,
     markRegionOpen: (regionId, openedAt) =>
       openRegionInCloudbase(getDatabase(), regionId, openedAt),
-    incrementRegionCityCount: (regionId) => incrementRegionInCloudbase(getDatabase(), regionId),
+    incrementRegionCityCount: (regionId) =>
+      adjustRegionCityCountInCloudbase(getDatabase(), regionId, 1),
+    decrementRegionCityCount: (regionId) =>
+      adjustRegionCityCountInCloudbase(getDatabase(), regionId, -1),
     countRegionFreeSlots: async (regionId) =>
       (await listWhere<SlotDoc>('slot', { region_id: regionId, free: true })).length,
+    findGatewayById: (gatewayId) => findById<GatewayDoc>('gateway', gatewayId),
+    findGatewaysBySlotId: (slotId) => findGatewaysBySlotInCloudbase(getDatabase(), slotId),
     async createSlotOffer(offer: SlotOfferDoc) {
       await getDatabase()
         .collection('slot_offer')

@@ -1,11 +1,14 @@
-import type { MailPayload } from '@city-link/protocol';
+import type { MailPayload, NotifyTemplate } from '@city-link/protocol';
 import type {
   JobDoc,
   JobKind,
   JobQueueRepository,
   MailDoc,
   MailRepository,
+  NotifyQuotaRepository,
   OpsSwitchRepository,
+  SubscribeMessageSendInput,
+  WeChatSubscribeSender,
 } from '../../modules/ops/repository/ops-repository';
 import {
   AppError,
@@ -175,6 +178,117 @@ export function createMemoryMailRepository(
         updatedIds.push(mail.id);
       }
       return Promise.resolve(updatedIds);
+    },
+  };
+}
+
+function makeQuotaId(playerId: string, template: NotifyTemplate): string {
+  return `${playerId}_${template}`;
+}
+
+function incrementQuotasInMemory(
+  db: MemoryDatabase,
+  params: {
+    playerId: string;
+    counts: Partial<Record<NotifyTemplate, number>>;
+    openid?: string | null;
+    nowMs: number;
+  },
+) {
+  const { playerId, counts, openid, nowMs } = params;
+  const templates: readonly NotifyTemplate[] = ['border_deadline', 'bankrupt_deadline'];
+  for (const template of templates) {
+    const delta = counts[template] ?? 0;
+    if (delta <= 0) continue;
+    const id = makeQuotaId(playerId, template);
+    const existing = db.notifyQuotas.get(id);
+    if (existing) {
+      existing.remaining += delta;
+      existing.updated_at = nowMs;
+      if (openid) existing.openid = openid;
+    } else {
+      db.notifyQuotas.set(id, {
+        id,
+        player_id: playerId,
+        template,
+        remaining: delta,
+        last_sent_beijing_date: null,
+        updated_at: nowMs,
+        ...(openid ? { openid } : {}),
+      });
+    }
+  }
+  return Array.from(db.notifyQuotas.values())
+    .filter((doc) => doc.player_id === playerId)
+    .map(cloneRecord);
+}
+
+/** 内存版 wx_notify_quota 仓储。 */
+export function createMemoryNotifyQuotaRepository(
+  db: MemoryDatabase = createMemoryDatabase(),
+): NotifyQuotaRepository {
+  return {
+    findByPlayer: (playerId) =>
+      Promise.resolve(
+        Array.from(db.notifyQuotas.values())
+          .filter((doc) => doc.player_id === playerId)
+          .map(cloneRecord),
+      ),
+    findByPlayerAndTemplate: (playerId, template) => {
+      const found = db.notifyQuotas.get(makeQuotaId(playerId, template));
+      return Promise.resolve(found ? cloneRecord(found) : null);
+    },
+    incrementQuotas: (input) => Promise.resolve(incrementQuotasInMemory(db, input)),
+    consumeQuotaOnSent({ playerId, template, beijingDate, nowMs }) {
+      const doc = db.notifyQuotas.get(makeQuotaId(playerId, template));
+      if (!doc || doc.remaining <= 0) return Promise.resolve(false);
+      doc.remaining -= 1;
+      doc.last_sent_beijing_date = beijingDate;
+      doc.updated_at = nowMs;
+      return Promise.resolve(true);
+    },
+    zeroQuotaOnFailure(playerId, template, nowMs) {
+      const doc = db.notifyQuotas.get(makeQuotaId(playerId, template));
+      if (doc) {
+        doc.remaining = 0;
+        doc.updated_at = nowMs;
+      }
+      return Promise.resolve();
+    },
+  };
+}
+
+export type MemorySubscribeSenderMode = 'ok' | 'fail' | 'skip';
+
+export interface MemoryWeChatSubscribeSender extends WeChatSubscribeSender {
+  readonly sentMessages: SubscribeMessageSendInput[];
+  setMode(mode: MemorySubscribeSenderMode): void;
+  setFailTemplates(templates: ReadonlySet<NotifyTemplate>): void;
+}
+
+/** 内存版微信订阅消息发送替身：记录发送日志并支持注入失败/跳过模式。 */
+export function createMemoryWeChatSubscribeSender(): MemoryWeChatSubscribeSender {
+  let mode: MemorySubscribeSenderMode = 'ok';
+  let failTemplates: ReadonlySet<NotifyTemplate> = new Set();
+  const sentMessages: SubscribeMessageSendInput[] = [];
+
+  return {
+    sentMessages,
+    setMode(nextMode) {
+      mode = nextMode;
+    },
+    setFailTemplates(templates) {
+      failTemplates = new Set(templates);
+    },
+    send(input) {
+      if (mode === 'skip') {
+        return Promise.resolve({ ok: true, skipped: true, reason: 'memory_skip' });
+      }
+      if (mode === 'fail' || failTemplates.has(input.template)) {
+        return Promise.resolve({ ok: false, error: 'SUBSCRIBE_REJECTED' });
+      }
+      sentMessages.push(cloneRecord(input));
+      return Promise.resolve({ ok: true });
     },
   };
 }

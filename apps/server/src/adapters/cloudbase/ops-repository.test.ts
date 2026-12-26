@@ -5,7 +5,9 @@ const opsState = vi.hoisted(() => ({
   jobs: new Map<string, Record<string, unknown>>(),
   switches: new Map<string, Record<string, unknown>>(),
   mails: new Map<string, Record<string, unknown>>(),
+  notifyQuotas: new Map<string, Record<string, unknown>>(),
   mailQueryMaxLimit: 1000,
+  subscribeSendSpy: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
 }));
 
 function matchesFieldCond(actual: unknown, expected: unknown): boolean {
@@ -33,6 +35,7 @@ function matchJobCondition(doc: Record<string, unknown>, cond: Record<string, un
 function getStore(name: string): Map<string, Record<string, unknown>> {
   if (name === 'ops_switch') return opsState.switches;
   if (name === 'mail') return opsState.mails;
+  if (name === 'wx_notify_quota') return opsState.notifyQuotas;
   return opsState.jobs;
 }
 
@@ -40,6 +43,11 @@ vi.mock('wx-server-sdk', () => ({
   default: {
     DYNAMIC_CURRENT_ENV: 'current',
     init: vi.fn(),
+    openapi: {
+      subscribeMessage: {
+        send: (...args: unknown[]) => opsState.subscribeSendSpy(...args),
+      },
+    },
     database: () => ({
       command: {
         lte: (v: unknown) => ({ $lte: v }),
@@ -117,6 +125,12 @@ vi.mock('wx-server-sdk', () => ({
                 return Promise.resolve({ stats: { updated: doc ? 1 : 0 } });
               },
             }),
+            add: ({ data }: { data: Record<string, unknown> }) => {
+              const id = String(data._id);
+              if (getStore(name).has(id)) return Promise.reject(new Error('DOCUMENT_ID_EXIST'));
+              getStore(name).set(id, { ...data });
+              return Promise.resolve({ _id: id });
+            },
           }),
         }),
     }),
@@ -126,7 +140,9 @@ vi.mock('wx-server-sdk', () => ({
 import {
   createCloudbaseJobQueueRepository,
   createCloudbaseMailRepository,
+  createCloudbaseNotifyQuotaRepository,
   createCloudbaseOpsSwitchRepository,
+  createCloudbaseWeChatSubscribeSender,
 } from './ops-repository';
 
 function sampleJob(id: string): JobDoc {
@@ -149,7 +165,9 @@ describe('云开发 ops 仓储', () => {
     opsState.jobs.clear();
     opsState.switches.clear();
     opsState.mails.clear();
+    opsState.notifyQuotas.clear();
     opsState.mailQueryMaxLimit = 1000;
+    opsState.subscribeSendSpy.mockReset();
   });
 
   it('幂等入队、支持失败退避 lease_until、跳过 excludeIds 并完成/重排任务', async () => {
@@ -270,5 +288,87 @@ describe('云开发 ops 仓储', () => {
     }
     const listed = await repo.listMailsByPlayer('p1');
     expect(listed.some((m) => m.id === 'level_reward_p1_2')).toBe(true);
+  });
+
+  it('wx_notify_quota 仓储支持累加、扣减、清零与读取，WeChatSubscribeSender 在模板未配置时跳过、配置时调用云调用', async () => {
+    const quotaRepo = createCloudbaseNotifyQuotaRepository();
+    const added1 = await quotaRepo.incrementQuotas({
+      playerId: 'p1',
+      counts: { border_deadline: 2 },
+      openid: 'wx_openid_1',
+      nowMs: 1_000,
+    });
+    expect(added1[0]).toMatchObject({ remaining: 2, last_sent_beijing_date: null });
+    const added2 = await quotaRepo.incrementQuotas({
+      playerId: 'p1',
+      counts: { border_deadline: 1 },
+      openid: 'wx_openid_1',
+      nowMs: 2_000,
+    });
+    expect(added2[0]?.remaining).toBe(3);
+
+    const consumed = await quotaRepo.consumeQuotaOnSent({
+      playerId: 'p1',
+      template: 'border_deadline',
+      beijingDate: '20260510',
+      nowMs: 3_000,
+    });
+    expect(consumed).toBe(true);
+    expect(await quotaRepo.findByPlayerAndTemplate('p1', 'border_deadline')).toMatchObject({
+      remaining: 2,
+      last_sent_beijing_date: '20260510',
+    });
+
+    const list = await quotaRepo.findByPlayer('p1');
+    expect(list).toHaveLength(1);
+    expect(list[0]?.remaining).toBe(2);
+
+    await quotaRepo.zeroQuotaOnFailure('p1', 'border_deadline', 4_000);
+    expect((await quotaRepo.findByPlayerAndTemplate('p1', 'border_deadline'))?.remaining).toBe(0);
+
+    // 微信订阅发送器：未配置环境变量时安全跳过
+    const prevBorderEnv = process.env.WX_SUBSCRIBE_TMPL_BORDER;
+    delete process.env.WX_SUBSCRIBE_TMPL_BORDER;
+    const sender = createCloudbaseWeChatSubscribeSender();
+    const skipped = await sender.send({
+      playerId: 'p1',
+      openid: 'wx_openid_1',
+      template: 'border_deadline',
+      title: '线头提醒',
+      detail: '还有 1 天',
+      deadlineAt: 5_000,
+    });
+    expect(skipped).toMatchObject({ ok: true, skipped: true });
+    expect(opsState.subscribeSendSpy).not.toHaveBeenCalled();
+
+    // 配置模板 ID 后调用 openapi.subscribeMessage.send；失败时返回 { ok: false }
+    process.env.WX_SUBSCRIBE_TMPL_BORDER = 'tmpl_border_1';
+    opsState.subscribeSendSpy.mockResolvedValueOnce({ errCode: 0 });
+    const okRes = await sender.send({
+      playerId: 'p1',
+      openid: 'wx_openid_1',
+      template: 'border_deadline',
+      title: '线头提醒',
+      detail: '还有 1 天',
+      deadlineAt: 5_000,
+    });
+    expect(okRes).toEqual({ ok: true });
+    expect(opsState.subscribeSendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ touser: 'wx_openid_1', templateId: 'tmpl_border_1' }),
+    );
+
+    opsState.subscribeSendSpy.mockRejectedValueOnce(new Error('43101 user refuse'));
+    const failRes = await sender.send({
+      playerId: 'p1',
+      openid: 'wx_openid_1',
+      template: 'border_deadline',
+      title: '线头提醒',
+      detail: '还有 1 天',
+      deadlineAt: 5_000,
+    });
+    expect(failRes).toMatchObject({ ok: false, error: '43101 user refuse' });
+
+    if (prevBorderEnv === undefined) delete process.env.WX_SUBSCRIBE_TMPL_BORDER;
+    else process.env.WX_SUBSCRIBE_TMPL_BORDER = prevBorderEnv;
   });
 });
