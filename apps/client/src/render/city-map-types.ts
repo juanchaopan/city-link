@@ -1,12 +1,15 @@
+import type { PolicyTier, TaxRateByClass } from '@city-link/protocol';
 import type { IntersectionConversionPreview, TrafficFlowLine } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { Container } from 'pixi.js';
 import type { DataViewMode, ServiceViewSubMode } from '../game/build-catalog';
 import type { TileViewportBounds } from '../game/build-facility-helpers';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
+import type { EconomyOverlayData } from '../game/economy-controller';
 import type { NeighborMapEntry } from '../game/neighbor-loader';
 import type { Viewport, WheelZoomEvent } from '../platform/types';
 import type { BuildingLayerStats } from './building-layer';
+import type { EconomyOverlayStats } from './economy-overlay';
 import type {
   MapCamera,
   MapCameraState,
@@ -43,6 +46,7 @@ export interface CityMapRenderStats {
   readonly buildingLayer: BuildingLayerStats;
   readonly populationOverlay: PopulationOverlayStats;
   readonly serviceOverlay: ServiceOverlayStats;
+  readonly economyOverlay: EconomyOverlayStats;
   readonly transport: TransportLayerStats;
 }
 
@@ -85,6 +89,10 @@ export interface CityMapView {
   setPopulationOverlayFrozenTime(timeMs: number | null): void;
   /** 切换数据视图；`traffic` 画三色负荷和楼的出入口箭头，`metro` 露出地下。 */
   setDataView(mode: DataViewMode, serviceSubMode?: ServiceViewSubMode): void;
+  /** 设置 C2 / C2a / C2b 经济着色覆盖数据；传 null 清除。 */
+  setEconomyOverlay(data: EconomyOverlayData | null): void;
+  /** 调税后在对应分区楼顶触发简短小图标上浮反馈。 */
+  triggerTaxFeedback(affectedClasses: readonly (keyof TaxRateByClass)[], tier: PolicyTier): void;
   /** 交通视图的分项（F1）；货运分项在外来车流为空时不画线。 */
   setTrafficSubMode(subMode: TrafficSubMode): void;
   /** 选中对象的车流线（E5）；传 null 清掉。 */
@@ -118,6 +126,8 @@ export interface CityMapView {
   markChunkDirty(cx: number, cy: number): void;
   cancelPointer(pointerId: number | null): void;
   flyToOverview(): void;
+  /** 平滑飞行镜头至指定地块中心（用于 H2 站内信坐标跳转）。 */
+  flyToTile(tileX: number, tileY: number, zoom?: number): void;
   setCameraInstant(wx: number, wy: number, zoom: number): void;
   getRenderStats(): CityMapRenderStats;
   destroy(): void;

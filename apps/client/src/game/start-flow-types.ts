@@ -154,6 +154,10 @@ export interface CityScreenState extends UpdateOverlayFields {
   readonly population: number;
   readonly satisfactionTier: SatisfactionTier;
   readonly xpForNextLevel: number;
+  readonly canLevelUp?: boolean;
+  readonly badgeGlowFrozenPhase?: number;
+  readonly inBankruptcyProtection?: boolean;
+  readonly bankruptcyRemainingSec?: number;
   readonly netIncomeNegative: boolean;
   readonly pendingMailCount: number;
   readonly hasNewBuildCards: boolean;

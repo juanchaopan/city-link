@@ -181,8 +181,9 @@ describe('建造托盘、建造模式 UI、10 秒撤销与地图气泡', () => {
       onPressDemolish: () => undefined,
     });
 
-    // 初始 roads 分类下两车道/四车道/铁路线/货运站带“新”，道路类别有金点
-    expect(findByLabel(tray.view, 'build-card-new-two_lane')).not.toBeNull();
+    // 3 级起新解锁卡片（铁路线/货运站/客运站）带“新”，1–2 级基础路（两车道/四车道）不带“新”
+    expect(findByLabel(tray.view, 'build-card-new-two_lane')).toBeNull();
+    expect(findByLabel(tray.view, 'build-card-new-rail_track')).not.toBeNull();
     expect(findByLabel(tray.view, 'build-tray-cat-dot-roads')).not.toBeNull();
 
     // 点击未解锁的高速公路（Lv7），弹出 Lv7 解锁小签且不触发 onSelectCard
@@ -194,21 +195,16 @@ describe('建造托盘、建造模式 UI、10 秒撤销与地图气泡', () => {
     expect(findByLabel(tray.view, 'build-tray-locked-tip')).not.toBeNull();
     expect(collectTexts(tray.view)).toContain('Lv7 解锁');
 
-    // 点击已解锁的两车道，消退其“新”标
-    const twoLaneCard = findByLabel(tray.view, 'build-card-two_lane');
-    twoLaneCard?.emit('pointerdown', makePointerEvent(40, 620));
-    twoLaneCard?.emit('pointerup', makePointerEvent(40, 620));
+    // 点击 3 级新解锁的铁路线，消退其“新”标
+    const railCard = findByLabel(tray.view, 'build-card-rail_track');
+    railCard?.emit('pointerdown', makePointerEvent(220, 620));
+    railCard?.emit('pointerup', makePointerEvent(220, 620));
     expect(onSelectCard).toHaveBeenCalledTimes(1);
     tray.update(controller.getSnapshot(BASE_TIME));
-    expect(findByLabel(tray.view, 'build-card-new-two_lane')).toBeNull();
+    expect(findByLabel(tray.view, 'build-card-new-rail_track')).toBeNull();
 
-    // 看完 roads 分类全部已解锁项后，roads 类别金点消失
-    for (const id of [
-      'four_lane',
-      'rail_track',
-      'rail_freight_station',
-      'rail_passenger_station',
-    ]) {
+    // 看完 roads 分类全部 3 级起解锁项后，roads 类别金点消失
+    for (const id of ['rail_freight_station', 'rail_passenger_station']) {
       controller.markToolSeen(id);
     }
     tray.update(controller.getSnapshot(BASE_TIME));
@@ -286,7 +282,7 @@ describe('建造托盘、建造模式 UI、10 秒撤销与地图气泡', () => {
     expect(findByLabel(tray.view, `build-card-progress-${buildingDef.id}`)).not.toBeNull();
     expect(findByLabel(tray.view, `build-card-new-${availDef.id}`)).not.toBeNull();
     expect(collectTexts(tray.view)).toContain('城里已有');
-    expect(collectTexts(tray.view)).toContain(`Lv${String(locked.unlockLevel)}`);
+    expect(collectTexts(tray.view)).toContain(`Lv${String(locked.unlockLevel)} 解锁`);
 
     tray.destroy();
   });

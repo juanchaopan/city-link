@@ -2,6 +2,7 @@
 
 import type { Container } from 'pixi.js';
 import type { ServiceViewSubMode } from '../../game/build-catalog';
+import type { EconomyOverlayCategory, EconomyOverlayData } from '../../game/economy-controller';
 import type { TrafficSubMode } from '../../render/traffic-overlay';
 import type { OverlayStack } from '../overlay';
 import {
@@ -11,6 +12,7 @@ import {
   readCityPopulationSummary,
   readCityWasteStatus,
 } from './city-screen-runtime';
+import { createEconomyViewUi } from './economy-view';
 import {
   type ActivePopulationViewMode,
   createPopulationViewUi,
@@ -52,6 +54,12 @@ export type ServiceDataViewController = DataViewController<
   ActiveServiceDataViewMode,
   ServiceDataViewOpenOptions
 >;
+
+export interface EconomyViewController {
+  open(category: EconomyOverlayCategory): void;
+  close(returnToC1?: boolean): void;
+  refresh(): void;
+}
 
 /** 没开数据视图，也不在建造或拆除时，才显示主界面的顶栏和底栏。 */
 function syncHudVisibility(rt: CityScreenRuntime, hudLayer: Container): void {
@@ -260,17 +268,96 @@ function createServiceDataViewController(
   };
 }
 
-/** 创建人口视图和服务类视图的控制器；同一时间只开一个。 */
+function buildFallbackEconomyOverlayData(category: EconomyOverlayCategory): EconomyOverlayData {
+  return {
+    category,
+    kind: category === 'toll' ? 'toll' : category.endsWith('Tax') ? 'income_tax' : 'maintenance',
+    title: category === 'toll' ? '过路费' : '经济明细',
+    totalHourlyAmount: 0,
+    maxItemAmount: 0,
+    buildings: [],
+    objects: [],
+    emptyMessage:
+      category === 'toll' ? '当前暂无过路费收入（地区货运开通后展示）' : '暂无相关收支贡献',
+  };
+}
+
+function closeEconomyView(deps: DataViewDeps, returnToC1: boolean): void {
+  const { rt, layers, overlayStack } = deps;
+  if (rt.economyViewCategory === null) return;
+  rt.economyViewCategory = null;
+  rt.economyViewUi?.destroy();
+  rt.economyViewUi = null;
+  layers.economyViewLayer.removeChildren();
+  rt.mapView?.setEconomyOverlay(null);
+  rt.buildHost?.dismissOverlay();
+  syncHudVisibility(rt, layers.hudLayer);
+  if (returnToC1) {
+    overlayStack.openPrimary({ kind: 'mini-card', id: 'money' });
+  }
+}
+
+function refreshEconomyViewUi(rt: CityScreenRuntime): void {
+  if (!rt.economyViewCategory) return;
+  const data =
+    rt.economyController?.getEconomyOverlayData(rt.economyViewCategory) ??
+    buildFallbackEconomyOverlayData(rt.economyViewCategory);
+  rt.mapView?.setEconomyOverlay(data);
+  rt.economyViewUi?.update(data);
+}
+
+function createEconomyViewController(
+  deps: DataViewDeps,
+  closeOthers: () => void,
+): EconomyViewController {
+  const { rt, metrics, layers } = deps;
+  const close = (returnToC1 = false) => {
+    closeEconomyView(deps, returnToC1);
+  };
+  return {
+    open(category) {
+      closeOthers();
+      dismissOverlaysForDataView(deps);
+      rt.economyViewCategory = category;
+      layers.hudLayer.visible = false;
+      if (category === 'toll') {
+        rt.mapView?.flyToOverview();
+      }
+      if (!rt.economyViewUi) {
+        rt.economyViewUi = createEconomyViewUi(metrics, {
+          onBack: () => {
+            close(true);
+          },
+        });
+        layers.economyViewLayer.addChild(rt.economyViewUi.view);
+      }
+      refreshEconomyViewUi(rt);
+    },
+    close,
+    refresh: () => {
+      refreshEconomyViewUi(rt);
+    },
+  };
+}
+
+/** 创建人口视图、服务类视图与经济着色视图的控制器；同一时间只开一个。 */
 export function createDataViewControllers(deps: DataViewDeps): {
   readonly popViewCtrl: PopulationViewController;
   readonly serviceViewCtrl: ServiceDataViewController;
+  readonly economyViewCtrl: EconomyViewController;
 } {
   return {
     popViewCtrl: createPopulationViewController(deps, () => {
       closeServiceView(deps, false);
+      closeEconomyView(deps, false);
     }),
     serviceViewCtrl: createServiceDataViewController(deps, () => {
       closePopulationView(deps, false);
+      closeEconomyView(deps, false);
+    }),
+    economyViewCtrl: createEconomyViewController(deps, () => {
+      closePopulationView(deps, false);
+      closeServiceView(deps, false);
     }),
   };
 }
@@ -284,6 +371,7 @@ export function createCityTrafficFlow(
   const setViewLayersVisible = (isVisible: boolean) => {
     layers.populationViewLayer.visible = isVisible;
     layers.serviceViewLayer.visible = isVisible;
+    layers.economyViewLayer.visible = isVisible;
     syncHudVisibility(rt, layers.hudLayer);
   };
   return createTrafficFlowController({

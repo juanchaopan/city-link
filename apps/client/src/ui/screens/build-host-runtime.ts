@@ -8,6 +8,7 @@ import type {
   BuildSyncSink,
 } from '../../game/build-controller';
 import type { CitySimSession, ReadonlyRoadRenderSnapshot } from '../../game/city-sim-bridge';
+import type { LevelController } from '../../game/level-controller';
 import type { CityScreenState, SatisfactionTier } from '../../game/start-flow';
 import type { TrafficFlowRequest } from '../../game/traffic-flow-request';
 import type { CityMapView } from '../../render/city-map-view';
@@ -47,6 +48,7 @@ export interface CityBuildHostOptions {
   readonly initialState: CityScreenState;
   readonly terrain: TerrainData;
   readonly simSession?: CitySimSession;
+  readonly levelController?: LevelController;
   readonly buildController?: BuildController;
   readonly syncSink?: BuildSyncSink;
   readonly frozenSim?: boolean;
@@ -95,6 +97,7 @@ interface ToastState {
 export interface BuildHostRuntime {
   readonly metrics: UiLayoutMetrics;
   readonly simSession: CitySimSession;
+  readonly levelController?: LevelController;
   buildController: BuildController;
   readonly syncSink?: BuildSyncSink;
   readonly callbacks: CityBuildHostCallbacks;

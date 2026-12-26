@@ -419,12 +419,12 @@ describe('B1/B1a/N3 主界面顶底栏、浮层交互与 2.5D 分块地图整合
     // 直接点资金胶囊切换为资金小卡（替换气泡，不叠加）
     pressButton(findByLabel(screen.view, 'city-money-pill') as ButtonContainer | null);
     expect(findByLabel(screen.view, 'bubble-overlay')).toBeNull();
-    expect(findByLabel(screen.view, 'mini-card-overlay')).not.toBeNull();
-    expect(collectTexts(screen.view)).toContain('城市资金');
+    expect(findByLabel(screen.view, 'economy-mini-card')).not.toBeNull();
+    expect(collectTexts(screen.view).join(' ')).toContain('每小时');
 
     // 点信封压入站内信整屏（自动收起小卡），展示待处理/通知页签与 S1 空信箱
     pressButton(findByLabel(screen.view, 'city-mail-button') as ButtonContainer | null);
-    expect(findByLabel(screen.view, 'mini-card-overlay')).toBeNull();
+    expect(findByLabel(screen.view, 'economy-mini-card')).toBeNull();
     expect(findByLabel(screen.view, 'fullscreen-overlay')).not.toBeNull();
     expect(collectTexts(screen.view)).toContain('待处理');
     expect(collectTexts(screen.view)).toContain('通知');

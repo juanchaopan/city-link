@@ -1,6 +1,9 @@
 import type { Container } from 'pixi.js';
 import type { BuildController, BuildSyncSink } from '../../game/build-controller';
 import type { CitySimSession } from '../../game/city-sim-bridge';
+import type { EconomyController } from '../../game/economy-controller';
+import type { LevelController } from '../../game/level-controller';
+import type { MailController } from '../../game/mail-controller';
 import type { PrivacyDocumentKind } from '../../game/start-flow';
 
 /** 滚轮缩放输入结构（与 platform/types 的 WheelZoomEvent 结构兼容，避免 ui 反向依赖 platform）。 */
@@ -45,8 +48,14 @@ export interface StartFlowUiActions {
   readonly onRequestNeighbors?: () => void;
   readonly getBuildSyncSink?: () => BuildSyncSink | undefined;
   readonly getSimSession?: () => CitySimSession | undefined;
+  readonly getEconomyController?: () => EconomyController | undefined;
+  readonly getLevelController?: () => LevelController | undefined;
+  readonly getMailController?: () => MailController | undefined;
   readonly onSpeedUpRequest?: (constructionId: number) => void;
   readonly simSession?: CitySimSession;
+  readonly economyController?: EconomyController;
+  readonly levelController?: LevelController;
+  readonly mailController?: MailController;
   readonly buildController?: BuildController;
   readonly frozenSim?: boolean;
   readonly now?: () => number;

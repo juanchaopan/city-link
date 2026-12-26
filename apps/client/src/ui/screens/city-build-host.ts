@@ -181,6 +181,7 @@ function syncPlacementHighlight(rt: BuildHostRuntime): void {
 }
 
 function handleTrayCardSelected(rt: BuildHostRuntime, item: BuildCatalogItem): void {
+  rt.levelController?.markItemNewTagSeen(item.id);
   rt.buildController.markToolSeen(item.newTag);
   if (item.rewardStatus === 'built') {
     showToastMessage(rt, `${item.name}已在城中`);
@@ -246,6 +247,8 @@ function syncTrayOrModeLayer(
     previewAnchor: computePreviewAnchorScreen(rt.mapView, snapshot),
     level: simSnap.level,
     demandBars: simSnap.demandBars,
+    inBankruptcyProtection: Boolean(rt.cityState.inBankruptcyProtection),
+    bankruptcyRemainingSec: rt.cityState.bankruptcyRemainingSec ?? 0,
   });
 }
 
@@ -265,7 +268,9 @@ function syncBuildUiFromController(
   rt.callbacks.onModeOrStateChanged({
     mode: snapshot.mode,
     ...hudDelta,
-    hasNewBuildCards: snapshot.hasAnyNewTag,
+    hasNewBuildCards: rt.levelController
+      ? rt.levelController.hasAnyUnseenNewTag()
+      : snapshot.hasAnyNewTag,
   });
   rt.callbacks.onSimSnapshotUpdated?.(simSnap);
 }
@@ -317,7 +322,9 @@ function emitLiveHudUpdateFromSim(
     rt.callbacks.onModeOrStateChanged({
       mode: snapshot.mode,
       ...hudDelta,
-      hasNewBuildCards: snapshot.hasAnyNewTag,
+      hasNewBuildCards: rt.levelController
+        ? rt.levelController.hasAnyUnseenNewTag()
+        : snapshot.hasAnyNewTag,
     });
   }
   const isBuildBarOpen = snapshot.mode === 'build' || snapshot.mode === 'demolish';
@@ -382,6 +389,7 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
   const rt: BuildHostRuntime = {
     metrics: options.metrics,
     simSession,
+    levelController: options.levelController,
     buildController: null as unknown as BuildController,
     syncSink: options.syncSink,
     callbacks: options.callbacks,

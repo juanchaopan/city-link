@@ -195,12 +195,12 @@ function populateCardPricing(card: Container, item: BuildCatalogItem): void {
 
   if (!item.unlocked) {
     const lvText = createText(
-      `Lv${String(item.unlockLevel)}`,
+      `Lv${String(item.unlockLevel)} 解锁`,
       { fill: color.brown, fontSize: fontSize.xs, fontWeight: 'bold' },
       false,
     );
     lvText.anchor.set(0.5, 0);
-    lvText.position.set(CARD_WIDTH / 2, 106);
+    lvText.position.set(CARD_WIDTH / 2, 105);
     card.addChild(lvText);
   }
 }

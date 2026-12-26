@@ -16,6 +16,9 @@ import {
 } from '@city-link/sim';
 import type { Climate } from '@city-link/terrain/codec';
 
+/** 托盘“新”标签从 3 级解锁条目起启用（1–2 级由新手引导承载）。 */
+export const CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL = 3;
+
 /** 地图数据视图模式（F0 到 F6，以及 F8 地铁）。 */
 export type DataViewMode =
   | 'none'
@@ -567,7 +570,10 @@ function buildStaticItem(
     ...(def.activeTool ? { activeTool: def.activeTool } : {}),
     implemented: def.activeTool !== undefined,
     unlocked,
-    isNew: unlocked && !state.seenNewTags.has(def.id),
+    isNew:
+      unlocked &&
+      def.unlockLevel >= CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL &&
+      !state.seenNewTags.has(def.id),
     newTag: def.id,
     ...(meta.footprint ? { footprint: meta.footprint } : {}),
     ...(meta.coverageRadius !== undefined ? { coverageRadius: meta.coverageRadius } : {}),
@@ -598,7 +604,10 @@ function buildRewardItem(
     activeTool: `reward:${reward.id}`,
     implemented: true,
     unlocked,
-    isNew: unlocked && !state.seenNewTags.has(reward.id),
+    isNew:
+      unlocked &&
+      reward.unlockLevel >= CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL &&
+      !state.seenNewTags.has(reward.id),
     newTag: reward.id,
     rewardStatus: statusInfo.status,
     ...(statusInfo.progress !== undefined ? { constructionProgress: statusInfo.progress } : {}),
