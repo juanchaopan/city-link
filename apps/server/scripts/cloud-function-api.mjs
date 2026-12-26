@@ -1,7 +1,8 @@
-// 读取、新建云函数和设置定时触发器的云接口。只有这个文件使用 miniprogram-ci 没有公开的模块：
+// 读取、新建、上传云函数和设置定时触发器的云接口。只有这个文件使用 miniprogram-ci 没有公开的模块：
 // 它们和上传代码共用同一把密钥，公开接口不能查询函数设置，设置触发器失败时也不报错。
 // miniprogram-ci 锁定了精确版本，升级后要重新核对这里用到的接口，
 // 见 .docs/decisions/0020-cloud-function-deploy-check.md。
+import ci from 'miniprogram-ci';
 import cloudClient from 'miniprogram-ci/dist/ci/cloud/cloudapi.js';
 import cloudApi from 'miniprogram-ci/dist/common/cloud-api/index.js';
 
@@ -158,4 +159,19 @@ export async function connectCloudFunction({ project, env, functionName }) {
     env,
     functionName,
   });
+}
+
+/**
+ * 上传云函数代码，参数和 ci.cloud.uploadFunction 相同。
+ * 它在内部也读取函数设置，又不接受自定义的 request，只能从 cloudClient 上取：
+ * 上传期间换成带响应检查的版本，环境变量的值就进不了它的报错和它自己打印的日志。
+ */
+export async function uploadFunctionCode(options) {
+  const { boundTransactRequest } = cloudClient;
+  cloudClient.boundTransactRequest = (project) => withResponseCheck(boundTransactRequest(project));
+  try {
+    await ci.cloud.uploadFunction(options);
+  } finally {
+    cloudClient.boundTransactRequest = boundTransactRequest;
+  }
 }

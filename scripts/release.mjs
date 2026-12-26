@@ -5,6 +5,7 @@
 // 说明见 .docs/decisions/0007-deployment-and-environments.md 和 0020-cloud-function-deploy-check.md。
 // 环境变量：RELEASE_VERSION 版本号；MINIPROGRAM_PRIVATE_KEY_PATH 微信代码上传密钥的路径。
 import ci from 'miniprogram-ci';
+import { uploadFunctionCode } from '../apps/server/scripts/cloud-function-api.mjs';
 import { FUNCTION_NAME } from '../apps/server/scripts/expected-function.mjs';
 import { prepareFunction, syncTriggers } from '../apps/server/scripts/function-deploy.mjs';
 import { runCli } from '../apps/server/scripts/run-cli.mjs';
@@ -19,7 +20,7 @@ await runCli(async () => {
   await prepareFunction(gameFunction);
 
   // 云函数的依赖已经打进 index.js，云端不需要再安装。
-  await ci.cloud.uploadFunction({
+  await uploadFunctionCode({
     project,
     env: cloudEnv,
     name: FUNCTION_NAME,

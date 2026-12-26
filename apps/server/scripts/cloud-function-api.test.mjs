@@ -1,10 +1,15 @@
 // 用真实的 miniprogram-ci 模块加假的 request：升级后内部接口改名、换路径或换字段时，这里会失败。
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import ci from 'miniprogram-ci';
 import cloudClient from 'miniprogram-ci/dist/ci/cloud/cloudapi.js';
 import cloudApi from 'miniprogram-ci/dist/common/cloud-api/index.js';
-import { describe, expect, it } from 'vitest';
-import { PLACEHOLDER_ZIP, createCloudFunctionApi } from './cloud-function-api.mjs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  PLACEHOLDER_ZIP,
+  createCloudFunctionApi,
+  uploadFunctionCode,
+} from './cloud-function-api.mjs';
 
 const ENV = 'test-env';
 const TICK = { TriggerName: 'tick', Type: 'timer', TriggerDesc: '0 * * * * * *', Enable: 1 };
@@ -38,9 +43,16 @@ const FUNCTION_INFO = {
   MemorySize: 256,
   Timeout: 3,
   Status: 'Active',
+  InstallDependency: 'FALSE',
   Environment: { Variables: [{ Key: 'NAME', Value: 'value' }] },
   PublicNetConfig: { EipConfig: { EipStatus: 'DISABLE' } },
   Triggers: [TICK],
+};
+
+const SECRET = 'salt-secret';
+const SECRET_INFO = {
+  ...FUNCTION_INFO,
+  Environment: { Variables: [{ Key: 'OPENID_HASH_SALT', Value: SECRET }] },
 };
 
 /** 按云接口名返回预设的响应，并记下每次请求的参数和地域。 */
@@ -63,6 +75,48 @@ async function readWith(getFunctionResponse) {
   const { request } = createFakeRequest({ GetFunction: getFunctionResponse });
   const api = await createCloudFunctionApi({ request, env: ENV, functionName: 'game' });
   return api.readFunction();
+}
+
+/** 收集 miniprogram-ci 打印的全部内容。 */
+function capturePrinted() {
+  const printed = [];
+  for (const method of ['log', 'debug', 'error']) {
+    vi.spyOn(console, method).mockImplementation((...args) => printed.push(args.join(' ')));
+  }
+  return printed;
+}
+
+/**
+ * 用真实的 uploadFunction 上传，第 failingRead 次读函数设置时改用 respond 的结果。
+ * 返回抛出的错误（成功时为 null）、依次调用的云接口，以及打印的内容。
+ */
+async function upload({ failingRead, respond } = {}) {
+  const { request, calls } = createFakeRequest({ GetFunction: SECRET_INFO });
+  const printed = capturePrinted();
+  let reads = 0;
+  vi.spyOn(cloudClient, 'boundTransactRequest').mockReturnValue((input) => {
+    const response = request(input);
+    if (input.identity.action !== 'GetFunction') return response;
+    reads += 1;
+    return reads === failingRead ? response.then(respond) : response;
+  });
+  const project = {
+    appid: 'test-app',
+    getExtAppid: () => Promise.resolve(undefined),
+    attr: () => Promise.resolve({}),
+    getFile: () => Promise.reject(new Error('no ext.json')),
+  };
+  const error = await uploadFunctionCode({
+    project,
+    env: ENV,
+    name: 'game',
+    path: fileURLToPath(new URL('../cloud', import.meta.url)),
+    remoteNpmInstall: false,
+  }).then(
+    () => null,
+    (reason) => reason,
+  );
+  return { error, actions: calls.map(({ action }) => action), printed: printed.join('\n') };
 }
 
 describe('miniprogram-ci 里用到的接口', () => {
@@ -222,5 +276,69 @@ describe('修改云函数', () => {
     expect(JSON.parse(input.Triggers)).toEqual([
       { TriggerName: 'tick', Type: 'timer', TriggerDesc: '0 * * * * * *' },
     ]);
+  });
+});
+
+describe('上传云函数代码', () => {
+  // miniprogram-ci 上传后留下 900 秒的定时器，用假的定时器，免得拖住测试进程。
+  beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }));
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('响应正常时更新代码，日志里没有环境变量的值', async () => {
+    const { error, actions, printed } = await upload();
+
+    expect(error).toBeNull();
+    expect(actions).toEqual([
+      'DescribeEnvs',
+      'GetFunction',
+      'GetFunction',
+      'UpdateFunctionCode',
+      'GetFunction',
+    ]);
+    expect(printed).toContain('deployed');
+    expect(printed).not.toContain(SECRET);
+  });
+
+  // 三次读取依次是：等函数就绪、判断函数是否存在、更新代码后等部署完成。
+  describe.each([1, 2, 3])('第 %i 次读函数设置', (failingRead) => {
+    it.each([
+      ['最外层没有 Response', () => JSON.stringify(SECRET_INFO)],
+      ['不是合法 JSON', () => SECRET],
+      ['请求层解析 JSON 失败', () => JSON.parse(SECRET)],
+    ])('%s时，报错和日志都没有环境变量的值', async (_name, respond) => {
+      const { error, printed } = await upload({ failingRead, respond });
+
+      expect(error.message).toContain('GetFunction');
+      expect(error.stack).not.toContain(SECRET);
+      expect(printed).not.toContain(SECRET);
+    });
+
+    it('腾讯云返回错误时，保留错误码和错误信息', async () => {
+      const response = { Error: { Code: 'AuthFailure', Message: 'no permission' } };
+      const respond = () => JSON.stringify({ Response: response });
+      const { error } = await upload({ failingRead, respond });
+
+      expect(error.code).toBe('AuthFailure');
+      expect(error.message).toContain('no permission');
+    });
+
+    it('网络错误原样抛出', async () => {
+      const networkError = new Error('connect ECONNREFUSED');
+      const { error } = await upload({ failingRead, respond: () => Promise.reject(networkError) });
+
+      expect(error).toBe(networkError);
+    });
+  });
+
+  it('函数处于删除失败状态时，保留 miniprogram-ci 的报错', async () => {
+    const response = { ...SECRET_INFO, Status: 'DeleteFailed' };
+    const respond = () => JSON.stringify({ Response: response });
+    const { error } = await upload({ failingRead: 2, respond });
+
+    expect(error.message).toBe('delete failed');
   });
 });
