@@ -14,6 +14,18 @@ import {
   type ErrorCode,
   type GameRequest,
   gameResponseSchema,
+  type LevelUpRequest,
+  type LevelUpResult,
+  levelUpResultSchema,
+  type MailClaimRewardRequest,
+  type MailClaimRewardResult,
+  mailClaimRewardResultSchema,
+  type MailListRequest,
+  type MailListResult,
+  mailListResultSchema,
+  type MailMarkReadRequest,
+  type MailMarkReadResult,
+  mailMarkReadResultSchema,
   type PingResult,
   pingResultSchema,
   type PrivacyAgreeResult,
@@ -71,6 +83,10 @@ export interface ResumeSessionParams {
 
 export type SyncCityInput = Omit<CitySyncRequest, 'action' | 'protocolVersion'>;
 export type ListCreditsInput = Omit<CreditListRequest, 'action' | 'protocolVersion'>;
+export type LevelUpInput = Omit<LevelUpRequest, 'action' | 'protocolVersion'>;
+export type ListMailsInput = Omit<MailListRequest, 'action' | 'protocolVersion'>;
+export type MarkMailsReadInput = Omit<MailMarkReadRequest, 'action' | 'protocolVersion'>;
+export type ClaimMailRewardInput = Omit<MailClaimRewardRequest, 'action' | 'protocolVersion'>;
 
 export interface GameClient {
   ping(): Promise<PingResult>;
@@ -83,6 +99,10 @@ export interface GameClient {
   resumeSession(params: ResumeSessionParams): Promise<SessionResumeResult>;
   syncCity(input: SyncCityInput): Promise<CitySyncResult>;
   listCredits(input: ListCreditsInput): Promise<CreditListResult>;
+  levelUp(input: LevelUpInput): Promise<LevelUpResult>;
+  listMails(input?: ListMailsInput): Promise<MailListResult>;
+  markMailsRead(input: MarkMailsReadInput): Promise<MailMarkReadResult>;
+  claimMailReward(input: ClaimMailRewardInput): Promise<MailClaimRewardResult>;
   downloadTerrain(fileId: string, cacheKey: string): Promise<Uint8Array>;
   evictTerrainCache(cacheKey: string): void;
 }
@@ -186,6 +206,38 @@ function buildResumeRequest({
   };
 }
 
+function buildListMailsRequest(input?: ListMailsInput): GameRequest {
+  return {
+    action: 'mail.list',
+    protocolVersion: PROTOCOL_VERSION,
+    ...(input?.category !== undefined ? { category: input.category } : {}),
+    ...(input?.limit !== undefined ? { limit: input.limit } : {}),
+  };
+}
+
+function createLevelAndMailMethods(
+  call: <T>(request: GameRequest, schema: ParseSchema<T>) => Promise<T>,
+): Pick<GameClient, 'levelUp' | 'listMails' | 'markMailsRead' | 'claimMailReward'> {
+  return {
+    levelUp: (input) =>
+      call(
+        { ...input, action: 'level.up', protocolVersion: PROTOCOL_VERSION },
+        levelUpResultSchema,
+      ),
+    listMails: (input) => call(buildListMailsRequest(input), mailListResultSchema),
+    markMailsRead: (input) =>
+      call(
+        { ...input, action: 'mail.markRead', protocolVersion: PROTOCOL_VERSION },
+        mailMarkReadResultSchema,
+      ),
+    claimMailReward: (input) =>
+      call(
+        { ...input, action: 'mail.claimReward', protocolVersion: PROTOCOL_VERSION },
+        mailClaimRewardResultSchema,
+      ),
+  };
+}
+
 export function createGameClient(options: GameClientOptions): GameClient {
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
   const { callGame, downloadTerrain, evictTerrainCache } = options;
@@ -228,6 +280,7 @@ export function createGameClient(options: GameClientOptions): GameClient {
         { ...input, action: 'credit.list', protocolVersion: PROTOCOL_VERSION },
         creditListResultSchema,
       ),
+    ...createLevelAndMailMethods(call),
     downloadTerrain: (fileId, cacheKey) => {
       if (!downloadTerrain) {
         return Promise.reject(

@@ -11,6 +11,7 @@ import {
   type SyncChanges,
   type SyncSummaryReport,
   type TaxByClass,
+  type TaxRateByClass,
 } from '@city-link/protocol';
 import { createEmptySyncChanges } from './sync-changes';
 import {
@@ -48,6 +49,7 @@ export interface SyncBatchDraft {
   changes: SyncChanges;
   summaryReport: SyncSummaryReport;
   budgetByService?: BudgetByService;
+  taxByClass?: TaxRateByClass;
   saveHeader?: SaveHeader;
   baselineRebuild?: BaselineRebuild;
   immediateOps?: ImmediateOp[];
@@ -72,6 +74,7 @@ export interface QueuedSyncBatch {
   readonly changes: SyncChanges;
   readonly summaryReport: SyncSummaryReport;
   readonly budgetByService?: BudgetByService;
+  readonly taxByClass?: TaxRateByClass;
   readonly saveHeader?: SaveHeader;
   readonly baselineRebuild?: BaselineRebuild;
   readonly immediateOps?: ImmediateOp[];
@@ -130,6 +133,7 @@ function buildTailBatch(
     changes: effectiveChanges,
     summaryReport: draft.summaryReport,
     ...(draft.budgetByService ? { budgetByService: { ...draft.budgetByService } } : {}),
+    ...(draft.taxByClass ? { taxByClass: { ...draft.taxByClass } } : {}),
     ...(draft.saveHeader ? { saveHeader: draft.saveHeader } : {}),
     ...(baselineRebuild ? { baselineRebuild } : {}),
     ...(draft.immediateOps ? { immediateOps: draft.immediateOps } : {}),

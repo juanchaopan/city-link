@@ -310,12 +310,14 @@ function applyPartialCancelToTarget<
   });
   const saveHeader = draft.saveHeader ?? target.saveHeader;
   const budgetByService = draft.budgetByService ?? target.budgetByService;
+  const taxByClass = draft.taxByClass ?? target.taxByClass;
   const nextBatch: TBatch = {
     ...target,
     moneyDelta: target.moneyDelta + refund,
     expenseReported: nextExpenseReported,
     ...(saveHeader ? { saveHeader } : {}),
     ...(budgetByService ? { budgetByService: { ...budgetByService } } : {}),
+    ...(taxByClass ? { taxByClass: { ...taxByClass } } : {}),
     changes: { ...changes, clearedForestTiles },
   };
   return { nextBatch, prunedObjectIds };

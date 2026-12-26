@@ -2,6 +2,7 @@ import type { BudgetByService, SyncBuilding, SyncFacilityObject } from '@city-li
 import {
   BALANCE_CONFIG_V1,
   type BalanceConfig,
+  type BankruptcyTransitionEvent,
   type CitySaveData,
   type CitySimState,
   computeCitySatisfactionBreakdown,
@@ -10,6 +11,7 @@ import {
   DEFAULT_FRAME_BUDGET_MS,
   diagnoseEmptyZoneTile as diagnoseEmptyZoneTileSim,
   ensureServiceCoverageFresh,
+  evaluateBankruptcyTransition,
   getDisconnectedFacilityIds,
   type PolicyTier,
   type PublicServiceBudgetGroup,
@@ -72,6 +74,12 @@ import {
   createHourlyMoneyLedger,
   type HourlyMoneyLedger,
 } from './hourly-money';
+import {
+  appendUniqueLocalMail,
+  createBankruptcyProtectionLocalMail,
+  createMoneyNegativeLocalMail,
+  pruneStateLocalMails,
+} from './local-mail-helper';
 import { createStore } from './store';
 import { createTickSyncBuffers, finalizeTickSyncChanges } from './tick-sync-buffers';
 
@@ -109,6 +117,8 @@ interface SessionRuntime extends SnapshotSource, Omit<TickChangeTarget, 'cachedS
   subSecondRemainderMs: number;
   perfNowOverride: number | null;
   frameMoney: HourlyMoneyLedger;
+  wasMoneyNegative: boolean;
+  localNegMailSeq: number;
 }
 
 function isTerrainData(terrain: TerrainData | SimTerrainView): terrain is TerrainData {
@@ -149,6 +159,22 @@ function recordDirtyTiles(rt: SessionRuntime, tiles: Iterable<number>): DirtyChu
   return chunks;
 }
 
+function applyBankruptcyPatch(state: CitySimState, patch: CitySimMetaPatch): void {
+  if (patch.bankruptSince !== undefined) state.bankruptSince = patch.bankruptSince;
+  if (patch.bankruptDeadline !== undefined) state.bankruptDeadline = patch.bankruptDeadline;
+  if (patch.bankruptOnlineLeftSec !== undefined) {
+    state.bankruptOnlineLeftSec = patch.bankruptOnlineLeftSec;
+  }
+}
+
+function applyTaxPatch(state: CitySimState, taxByClass: TaxRateByClass | undefined): void {
+  if (!taxByClass) return;
+  state.taxByClass.residential = taxByClass.residential;
+  state.taxByClass.commercial = taxByClass.commercial;
+  state.taxByClass.industrial = taxByClass.industrial;
+  state.taxByClass.agricultural = taxByClass.agricultural;
+}
+
 function applyMetaPatch(
   state: CitySimState,
   patch: CitySimMetaPatch | undefined,
@@ -161,8 +187,50 @@ function applyMetaPatch(
     syncServiceGraceForCityLevel(state, config);
   }
   if (patch.xp !== undefined) state.xp = patch.xp;
+  if (patch.xpTotal !== undefined) state.xpTotal = patch.xpTotal;
+  else if (patch.xp !== undefined && state.xpTotal < patch.xp) state.xpTotal = patch.xp;
+  applyTaxPatch(state, patch.taxByClass);
+  applyBankruptcyPatch(state, patch);
   if (patch.saveSeq !== undefined) state.saveSeq = patch.saveSeq;
   if (patch.creditsApplied !== undefined) state.creditsApplied = patch.creditsApplied;
+}
+
+function trackMoneyNegativeTransition(rt: SessionRuntime, nowMs: number): void {
+  if (rt.state.money < 0) {
+    if (!rt.wasMoneyNegative) {
+      rt.wasMoneyNegative = true;
+      rt.localNegMailSeq += 1;
+      appendUniqueLocalMail(rt.state, createMoneyNegativeLocalMail(nowMs, rt.localNegMailSeq));
+    }
+    return;
+  }
+  rt.wasMoneyNegative = false;
+}
+
+function evaluateSessionBankruptcy(
+  rt: SessionRuntime,
+  simNowMs: number,
+  elapsedOnlineSec: number,
+): BankruptcyTransitionEvent {
+  const { state, config } = rt;
+  const res = evaluateBankruptcyTransition({
+    level: state.level,
+    money: state.money,
+    nowMs: simNowMs,
+    elapsedOnlineSec,
+    isOfflineGap: false,
+    bankruptSince: state.bankruptSince,
+    bankruptDeadline: state.bankruptDeadline,
+    bankruptOnlineLeftSec: state.bankruptOnlineLeftSec,
+    config,
+  });
+  state.bankruptSince = res.bankruptSince;
+  state.bankruptDeadline = res.bankruptDeadline;
+  state.bankruptOnlineLeftSec = res.bankruptOnlineLeftSec;
+  if (res.event === 'entered' && res.bankruptSince !== null) {
+    appendUniqueLocalMail(state, createBankruptcyProtectionLocalMail(res.bankruptSince, simNowMs));
+  }
+  return res.event;
 }
 
 function computeDeltaSimSec(rt: SessionRuntime, simNowMs: number): number {
@@ -240,6 +308,8 @@ function runStepFrame(
   rt.lastSimNowMs = simNowMs;
   const preTick = snapshotExpiringTargets(rt.state, simNowMs, rt.config);
   const prevSimHourCount = rt.state.simHourCount;
+  const prevMoney = rt.state.money;
+  const prevXpTotal = rt.state.xpTotal;
 
   const tick = executeSchedulerTick(rt, simNowMs, deltaSimSec, perfNowMs);
   const effects = [rt.flashes, rt.starFlashes, rt.budgetEmojiEvents];
@@ -253,9 +323,19 @@ function runStepFrame(
     buf: createTickSyncBuffers(),
   };
   applyTickEvents(rt, tick.events, preTick, simNowMs, changes);
-  if (tick.hourlyStepsRun > 0) applyHourlyBuildingChanges(rt, simNowMs, changes);
+  if (tick.hourlyStepsRun > 0) {
+    applyHourlyBuildingChanges(rt, simNowMs, changes);
+    pruneStateLocalMails(rt.state, simNowMs);
+  }
   const vacatingStarted = reportVacatingTransitions(rt, changes.buf);
   updatePopulationDeltaIfHourAdvanced(rt, prevSimHourCount);
+  trackMoneyNegativeTransition(rt, simNowMs);
+  const shouldEvalBankruptcy =
+    tick.hourlyStepsRun > 0 || rt.state.money !== prevMoney || rt.state.bankruptSince !== null;
+  const bankruptcyEvent: BankruptcyTransitionEvent = shouldEvalBankruptcy
+    ? evaluateSessionBankruptcy(rt, simNowMs, deltaSimSec)
+    : 'none';
+  const hourlyXpDelta = Math.max(0, rt.state.xpTotal - prevXpTotal);
 
   const dirtyChunks = recordDirtyTiles(rt, changes.dirtyTiles);
   const stepsRun = tick.events.length + tick.hourlyStepsRun + tick.dailyStepsRun;
@@ -271,6 +351,8 @@ function runStepFrame(
     syncChanges: finalizeTickSyncChanges(changes.buf),
     hourlyTaxDelta: rt.frameMoney.tax,
     hourlyMaintenanceDelta: rt.frameMoney.maintenance,
+    hourlyXpDelta,
+    bankruptcyEvent,
     demolitionNotices: changes.notices,
   };
 }
@@ -303,20 +385,39 @@ function restoreState(
   return state;
 }
 
+function extractInitialMeta(options: CitySimSessionOptions): CitySimMetaPatch {
+  return {
+    ...(options.money !== undefined ? { money: options.money } : {}),
+    ...(options.level !== undefined ? { level: options.level } : {}),
+    ...(options.xp !== undefined ? { xp: options.xp } : {}),
+    ...(options.xpTotal !== undefined ? { xpTotal: options.xpTotal } : {}),
+    ...(options.taxByClass !== undefined ? { taxByClass: options.taxByClass } : {}),
+    ...(options.bankruptSince !== undefined ? { bankruptSince: options.bankruptSince } : {}),
+    ...(options.bankruptDeadline !== undefined
+      ? { bankruptDeadline: options.bankruptDeadline }
+      : {}),
+    ...(options.bankruptOnlineLeftSec !== undefined
+      ? { bankruptOnlineLeftSec: options.bankruptOnlineLeftSec }
+      : {}),
+  };
+}
+
 function createInitialState(
   options: CitySimSessionOptions,
   terrain: SimTerrainView,
   config: BalanceConfig,
 ): CitySimState {
-  const meta = {
-    ...(options.money !== undefined ? { money: options.money } : {}),
-    ...(options.level !== undefined ? { level: options.level } : {}),
-    ...(options.xp !== undefined ? { xp: options.xp } : {}),
-  };
+  const meta = extractInitialMeta(options);
   if (options.initialSave) {
     return restoreState(options.initialSave, options.level ?? 1, meta, { terrain, config });
   }
-  const state = createCitySimState(meta);
+  const state = createCitySimState({
+    ...(meta.money !== undefined ? { money: meta.money } : {}),
+    ...(meta.level !== undefined ? { level: meta.level } : {}),
+    ...(meta.xp !== undefined ? { xp: meta.xp } : {}),
+    ...(meta.xpTotal !== undefined ? { xpTotal: meta.xpTotal } : {}),
+  });
+  applyMetaPatch(state, meta, config);
   rebuildRoadGridAndGraph(state, config);
   return state;
 }
@@ -345,7 +446,7 @@ function attachSessionScheduler(rt: SessionRuntime, options: CitySimSessionOptio
       climate: rt.climate,
       citySeed: rt.citySeed,
       config: rt.config,
-      creditHourlyTax: options.creditHourlyTax,
+      creditHourlyTax: rt.creditHourlyTax,
       debitHourlyMaintenance: rt.debitHourlyMaintenance,
       onHourlyMarketComputed: (summary) => {
         if (rt.creditHourlyTax) addHourlyTax(rt.frameMoney, summary);
@@ -395,6 +496,8 @@ function createSessionRuntime(
     subSecondRemainderMs: 0,
     perfNowOverride: null,
     frameMoney: createHourlyMoneyLedger(),
+    wasMoneyNegative: state.money < 0,
+    localNegMailSeq: 0,
     cachedStatic: null,
     cachedSnapshot: null,
     cachedSnapshotVersion: 0,
@@ -423,6 +526,7 @@ function applyLoadedSave(
   rt.budgetEmojiEvents.length = 0;
   rt.subSecondRemainderMs = 0;
   rt.frameMoney = createHourlyMoneyLedger();
+  rt.wasMoneyNegative = rt.state.money < 0;
   rt.lastHourlyPopulation = countCityTotalPopulation(rt.state);
   rt.populationDelta1h = 0;
   rt.zoneVersion += 1;
@@ -527,6 +631,24 @@ function createSessionExtraMethods(rt: SessionRuntime) {
   };
 }
 
+function applySyncMetaToRuntime(rt: SessionRuntime, patch: CitySimMetaPatch): void {
+  const prevLevel = rt.state.level;
+  const prevBankruptSince = rt.state.bankruptSince;
+  applyMetaPatch(rt.state, patch, rt.config);
+  const nowMs = patch.nowMs ?? rt.lastSimNowMs ?? 0;
+  if (patch.money !== undefined) {
+    trackMoneyNegativeTransition(rt, nowMs);
+  }
+  if (prevBankruptSince === null && rt.state.bankruptSince !== null) {
+    appendUniqueLocalMail(
+      rt.state,
+      createBankruptcyProtectionLocalMail(rt.state.bankruptSince, nowMs),
+    );
+  }
+  if (rt.state.level !== prevLevel) rt.listVersion += 1;
+  publishValueChange(rt);
+}
+
 /** 创建驱动客户端模拟与渲染快照的城市模拟会话（4 ms 帧预算调度 + 整点模拟管道 + CTSV 存档）。 */
 export function createCitySimSession(options: CitySimSessionOptions): CitySimSession {
   const config = options.config ?? BALANCE_CONFIG_V1;
@@ -547,15 +669,13 @@ export function createCitySimSession(options: CitySimSessionOptions): CitySimSes
       if (saveSeq !== undefined) rt.state.saveSeq = saveSeq;
       return snapshotCitySimState(rt.state);
     },
-    syncMeta(patch) {
-      const prevLevel = rt.state.level;
-      applyMetaPatch(rt.state, patch, rt.config);
-      if (rt.state.level !== prevLevel) rt.listVersion += 1;
-      publishValueChange(rt);
+    syncMeta: (patch) => {
+      applySyncMetaToRuntime(rt, patch);
     },
     setMoney(money) {
       if (rt.state.money === money) return;
       rt.state.money = money;
+      trackMoneyNegativeTransition(rt, rt.lastSimNowMs ?? 0);
       publishValueChange(rt);
     },
     stepFrame: (simNowMs, perfNowMs) => runStepFrame(rt, simNowMs, perfNowMs),

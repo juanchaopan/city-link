@@ -13,8 +13,11 @@ import {
   getNonActiveBuildingsCache,
   getRoadSegment,
   isMetroStationFacility,
+  SIM_MAP_SIZE,
   type SimSchedulerEvent,
   type SimTerrainView,
+  tileXOf,
+  tileYOf,
 } from '@city-link/sim';
 import { collectIntersectionWorkTiles } from './build-dirty-tiles';
 import {
@@ -31,6 +34,11 @@ import {
   COMPLETION_FLASH_DURATION_MS,
   type CompletionFlashItem,
 } from './city-sim-types';
+import {
+  appendUniqueLocalMail,
+  createBuildCompleteLocalMail,
+  LONG_BUILD_MAIL_THRESHOLD_MS,
+} from './local-mail-helper';
 import type { Store } from './store';
 import {
   type ExpiringObjectKind,
@@ -64,12 +72,25 @@ interface ExpiringTargetInfo {
   readonly facilityImpact?: FacilityDemolishImpact;
 }
 
+/** 推进之前记下的长工期工程信息（工期严格大于 10 分钟，完工时写入本城本地通知信）。 */
+export interface LongBuildMailInfo {
+  readonly constructionId: number;
+  readonly objectId: number;
+  readonly objectName: string;
+  readonly targetX?: number;
+  readonly targetY?: number;
+}
+
 /** 推进之前就要到期消失的对象和路口记录；推进以后在状态里查不到它们。 */
 export interface PreTickExpiringSnapshot {
   readonly targets: ReadonlyMap<number, ExpiringTargetInfo>;
   readonly vacatingBuildingIds: ReadonlySet<number>;
   /** 按工程编号记下的、到期后让路口换类型的工程占的格子。 */
   readonly conversionTiles: ReadonlyMap<number, readonly number[]>;
+  /** 按工程编号记下的长工期（>10 分钟）待完工工程信息。 */
+  readonly longBuildsByConstructionId: ReadonlyMap<number, LongBuildMailInfo>;
+  /** 按对象编号记下的长工期（>10 分钟）待完工工程信息（兼容 building_completed）。 */
+  readonly longBuildsByObjectId: ReadonlyMap<number, LongBuildMailInfo>;
 }
 
 /** 一帧累计的改动。 */
@@ -153,6 +174,124 @@ function snapshotDueConversions(state: CitySimState, simNowMs: number): Map<numb
   return tilesById;
 }
 
+function pickMidTileCoord(
+  tiles: readonly number[],
+): { targetX: number; targetY: number } | undefined {
+  const midTile = tiles[Math.floor(tiles.length / 2)];
+  if (midTile === undefined) return undefined;
+  return {
+    targetX: tileXOf(midTile, SIM_MAP_SIZE),
+    targetY: tileYOf(midTile, SIM_MAP_SIZE),
+  };
+}
+
+function pickRectCenterCoord(rect: {
+  readonly anchorX: number;
+  readonly anchorY: number;
+  readonly width: number;
+  readonly depth: number;
+}): { targetX: number; targetY: number } {
+  return {
+    targetX: Math.min(SIM_MAP_SIZE - 1, rect.anchorX + Math.floor(rect.width / 2)),
+    targetY: Math.min(SIM_MAP_SIZE - 1, rect.anchorY + Math.floor(rect.depth / 2)),
+  };
+}
+
+const BUILDING_TYPE_LABELS: Readonly<Record<SyncBuilding['type'], string>> = {
+  residential: '住宅建筑',
+  commercial: '商业建筑',
+  industrial: '工业建筑',
+  agricultural: '农业建筑',
+};
+
+function resolveRoadDisplayName(grade: string, elevated: boolean): string {
+  if (grade === 'highway') return elevated ? '高架高速' : '高速公路';
+  if (grade === 'four_lane') return '四车道';
+  return '两车道';
+}
+
+function resolveLongBuildInfo(
+  state: CitySimState,
+  constructionId: number,
+  objectId: number,
+  conversionTiles: ReadonlyMap<number, readonly number[]>,
+  config: BalanceConfig,
+): LongBuildMailInfo {
+  const facility = state.facilities.get(objectId);
+  if (facility) {
+    return {
+      constructionId,
+      objectId,
+      objectName: resolveCityFacilityName(facility, config),
+      ...pickRectCenterCoord(facility),
+    };
+  }
+  const building = state.buildings.get(objectId);
+  if (building) {
+    return {
+      constructionId,
+      objectId,
+      objectName: BUILDING_TYPE_LABELS[building.type],
+      ...pickRectCenterCoord(building),
+    };
+  }
+  const road = getRoadSegment(state, objectId);
+  if (road) {
+    return {
+      constructionId,
+      objectId,
+      objectName: resolveRoadDisplayName(road.grade, road.elevated),
+      ...pickMidTileCoord(road.tiles),
+    };
+  }
+  const rail = state.rails.get(objectId) ?? state.pendingRails.get(objectId);
+  if (rail) {
+    return {
+      constructionId,
+      objectId,
+      objectName: '铁路',
+      ...pickMidTileCoord(rail.tiles),
+    };
+  }
+  const line = state.transitLines.get(objectId);
+  if (line) {
+    return {
+      constructionId,
+      objectId,
+      objectName: line.mode === 'metro' ? '地铁线路' : '公交线路',
+      ...pickMidTileCoord(line.stops),
+    };
+  }
+  const conv = conversionTiles.get(constructionId);
+  return {
+    constructionId,
+    objectId,
+    objectName: conv ? '路口改造' : '城市工程',
+    ...(conv ? pickMidTileCoord(conv) : {}),
+  };
+}
+
+function snapshotDueLongBuilds(
+  state: CitySimState,
+  simNowMs: number,
+  conversionTiles: ReadonlyMap<number, readonly number[]>,
+  config: BalanceConfig,
+): {
+  readonly byConstructionId: Map<number, LongBuildMailInfo>;
+  readonly byObjectId: Map<number, LongBuildMailInfo>;
+} {
+  const byConstructionId = new Map<number, LongBuildMailInfo>();
+  const byObjectId = new Map<number, LongBuildMailInfo>();
+  for (const c of state.constructions.values()) {
+    if (c.kind === 'demolish' || c.finishAt > simNowMs) continue;
+    if (c.finishAt - c.startedAt <= LONG_BUILD_MAIL_THRESHOLD_MS) continue;
+    const info = resolveLongBuildInfo(state, c.id, c.objectId, conversionTiles, config);
+    byConstructionId.set(c.id, info);
+    byObjectId.set(c.objectId, info);
+  }
+  return { byConstructionId, byObjectId };
+}
+
 /** 推进之前记下这一帧会到期消失的对象和它们的格子。 */
 export function snapshotExpiringTargets(
   state: CitySimState,
@@ -177,10 +316,14 @@ export function snapshotExpiringTargets(
   for (const b of vacating) {
     if (b.statusSince + vacateMs <= simNowMs) addBuilding(b);
   }
+  const conversionTiles = snapshotDueConversions(state, simNowMs);
+  const longBuilds = snapshotDueLongBuilds(state, simNowMs, conversionTiles, config);
   return {
     targets,
     vacatingBuildingIds: new Set(vacating.map(({ id }) => id)),
-    conversionTiles: snapshotDueConversions(state, simNowMs),
+    conversionTiles,
+    longBuildsByConstructionId: longBuilds.byConstructionId,
+    longBuildsByObjectId: longBuilds.byObjectId,
   };
 }
 
@@ -249,6 +392,24 @@ function handleCompleted(target: TickChangeTarget, objectId: number, ctx: TickEv
   flashCompletedTiles(target, objectId, collectObjectTiles(state, objectId), ctx);
 }
 
+function maybeRecordLongBuildMail(
+  state: CitySimState,
+  info: LongBuildMailInfo | undefined,
+  simNowMs: number,
+): void {
+  if (!info) return;
+  appendUniqueLocalMail(
+    state,
+    createBuildCompleteLocalMail({
+      constructionId: info.constructionId,
+      objectName: info.objectName,
+      targetX: info.targetX,
+      targetY: info.targetY,
+      createdAt: simNowMs,
+    }),
+  );
+}
+
 /**
  * 换好的路口只存在本地存档里，没有对象要上报。换成环岛时占地里的树清掉、多出绿岛，
  * 所以整块占地重画，环境也要重算。
@@ -258,6 +419,11 @@ function handleConstructionCompleted(
   { constructionId, objectId }: TickEvent<'construction_completed'>,
   ctx: TickEventContext,
 ): void {
+  maybeRecordLongBuildMail(
+    target.state,
+    ctx.preTick.longBuildsByConstructionId.get(constructionId),
+    ctx.simNowMs,
+  );
   const convertedTiles = ctx.preTick.conversionTiles.get(constructionId);
   if (convertedTiles) {
     ctx.derivedFieldsStale = true;
@@ -352,6 +518,11 @@ function handleTickEvent(
       handleConstructionCompleted(target, ev, ctx);
       break;
     case 'building_completed':
+      maybeRecordLongBuildMail(
+        target.state,
+        ctx.preTick.longBuildsByObjectId.get(ev.objectId),
+        ctx.simNowMs,
+      );
       handleCompleted(target, ev.objectId, ctx);
       break;
     case 'demolition_finalized':

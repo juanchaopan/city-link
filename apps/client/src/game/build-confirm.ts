@@ -3,6 +3,7 @@
 import {
   type ActionFailure,
   applyZoneBrush,
+  canAffordCityAction,
   type CitySimState,
   commitClearForest,
   commitFacilityBrush,
@@ -45,10 +46,21 @@ import { recomputeBusPreview } from './build-transit-draft';
 import type { BuildConfirmResult } from './build-types';
 import { collectZoneAndBuildingDirtyTiles } from './build-zone-helpers';
 
-/** 能直接提交的草稿：提交前收集要重画的格子，再执行。 */
+/** 能直接提交的草稿：提交前收集要重画的格子、核验费用，再执行。 */
 interface PendingCommit {
   readonly dirtyTiles: number[];
+  readonly totalCost: number;
   readonly run: () => CommitActionSuccess | ActionFailure;
+}
+
+function checkAffordability(money: number, cost: number): ActionFailure | null {
+  if (canAffordCityAction(money, cost)) return null;
+  return {
+    ok: false,
+    errorCode: 'INSUFFICIENT_FUNDS',
+    requiredMoney: cost,
+    shortfall: cost - money,
+  };
 }
 
 function planTransitCommit(
@@ -60,6 +72,7 @@ function planTransitCommit(
   if (!plan) return null;
   return {
     dirtyTiles: collectTransitPlanTiles(state, plan),
+    totalCost: plan.totalCost,
     run: () =>
       commitTransitLine(state, rt.session.getTerrainView(), plan, nowMs, rt.session.getConfig()),
   };
@@ -77,24 +90,28 @@ function planCommit(rt: BuildRuntime, nowMs: number): PendingCommit | null {
   if (roadPreview) {
     return {
       dirtyTiles: collectRoadPlanTiles(state, roadPreview),
+      totalCost: roadPreview.totalCost,
       run: () => commitRoadPlan(state, terrain, roadPreview, nowMs, config),
     };
   }
   if (railPreview) {
     return {
       dirtyTiles: collectRailPlanTiles(state, railPreview),
+      totalCost: railPreview.totalCost,
       run: () => commitRailPlan(state, terrain, railPreview, nowMs, config),
     };
   }
   if (railStationPreview) {
     return {
       dirtyTiles: collectRailStationTiles(state, railStationPreview),
+      totalCost: railStationPreview.totalCost,
       run: () => commitRailStation(state, terrain, railStationPreview, nowMs, config),
     };
   }
   if (clearForestPreview) {
     return {
       dirtyTiles: [...clearForestPreview.forestTiles],
+      totalCost: clearForestPreview.totalCost,
       run: () => commitClearForest(state, terrain, clearForestPreview, nowMs, config),
     };
   }
@@ -121,11 +138,25 @@ export function finishCommittedAction(
   dispatchSyncDelta(rt, syncDelta);
 }
 
+function checkAreaPreviewFunds(
+  rt: BuildRuntime,
+  preview: { readonly totalCost: number } | null,
+  nowMs: number,
+): ActionFailure | null {
+  if (!preview) return null;
+  const failure = checkAffordability(rt.session.getState().money, preview.totalCost);
+  if (failure) rt.publish(nowMs);
+  return failure;
+}
+
 function confirmZoneBrush(rt: BuildRuntime, nowMs: number): BuildConfirmResult | null {
   const input = buildZoneBrushInput(rt);
   if (!input) return null;
   const { session } = rt;
   const state = session.getState();
+  recomputeAreaPreviews(rt);
+  const fundsFailure = checkAreaPreviewFunds(rt, rt.zonePreview, nowMs);
+  if (fundsFailure) return fundsFailure;
   const result = applyZoneBrush(state, session.getTerrainView(), input, nowMs, session.getConfig());
   if (!result.ok) {
     recomputeAreaPreviews(rt);
@@ -172,6 +203,9 @@ function confirmPlaceFacility(rt: BuildRuntime, nowMs: number): BuildConfirmResu
   if (!input) return null;
   const { session } = rt;
   const state = session.getState();
+  recomputeAreaPreviews(rt);
+  const fundsFailure = checkAreaPreviewFunds(rt, rt.facilityPlacePreview, nowMs);
+  if (fundsFailure) return fundsFailure;
   const result = commitPlaceFacility(
     state,
     session.getTerrainView(),
@@ -203,6 +237,9 @@ function confirmFacilityBrush(rt: BuildRuntime, nowMs: number): BuildConfirmResu
   if (!input) return null;
   const { session } = rt;
   const state = session.getState();
+  recomputeAreaPreviews(rt);
+  const fundsFailure = checkAreaPreviewFunds(rt, rt.facilityBrushPreview, nowMs);
+  if (fundsFailure) return fundsFailure;
   const result = commitFacilityBrush(
     state,
     session.getTerrainView(),
@@ -238,6 +275,11 @@ export function confirmBuildDraft(rt: BuildRuntime, nowMs: number): BuildConfirm
   if (areaResult) return areaResult;
   const commit = planCommit(rt, nowMs);
   if (!commit) return { ok: false, errorCode: 'INVALID_PLAN' };
+  const fundsFailure = checkAffordability(rt.session.getState().money, commit.totalCost);
+  if (fundsFailure) {
+    rt.publish(nowMs);
+    return fundsFailure;
+  }
   const result = commit.run();
   if (!result.ok) {
     rt.publish(nowMs);

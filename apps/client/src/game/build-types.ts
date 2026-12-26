@@ -8,6 +8,7 @@ import type {
   SyncFacilityObject,
   SyncRailSegment,
   TaxByClass,
+  TaxRateByClass,
 } from '@city-link/protocol';
 import type {
   ActionFailure,
@@ -297,6 +298,8 @@ export interface BuildSyncSink {
     readonly expenseReported: number;
   }): void;
   recordBudgetByServiceChange?(budget: BudgetByService): void;
+  recordTaxByClassChange?(taxByClass: TaxRateByClass): void;
+  recordLocalXpAccrual?(xpDelta: number): void;
   readonly saveManager?: {
     markDirty(): void;
     loadLocal?: () => { readonly data: CitySaveData } | null;

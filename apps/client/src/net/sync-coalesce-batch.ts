@@ -9,6 +9,7 @@ import type {
   SyncChanges,
   SyncConstruction,
   TaxByClass,
+  TaxRateByClass,
   ZonePatch,
 } from '@city-link/protocol';
 import {
@@ -36,6 +37,7 @@ interface CoalesceablePayload {
   readonly xpDelta: number;
   readonly changes: SyncChanges;
   readonly budgetByService?: BudgetByService;
+  readonly taxByClass?: TaxRateByClass;
   readonly saveHeader?: SaveHeader;
   readonly baselineRebuild?: BaselineRebuild;
   readonly immediateOps?: ImmediateOp[];

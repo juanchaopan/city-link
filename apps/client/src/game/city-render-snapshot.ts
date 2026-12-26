@@ -415,6 +415,20 @@ function collectSnapshotConstructions(
   return { constructions, byObjectId };
 }
 
+function buildSnapshotMetaFields(state: CitySimState, simNowMs: number) {
+  return {
+    money: state.money,
+    level: state.level,
+    xp: state.xp,
+    xpTotal: state.xpTotal,
+    bankruptSince: state.bankruptSince,
+    bankruptDeadline: state.bankruptDeadline,
+    bankruptOnlineLeftSec: state.bankruptOnlineLeftSec,
+    simTime: state.simTime,
+    simNowMs,
+  };
+}
+
 /** 取当前快照；版本和时刻都没变时返回上次的同一个对象。 */
 export function buildRenderSnapshot(
   src: SnapshotSource,
@@ -436,11 +450,7 @@ export function buildRenderSnapshot(
   const snapshot: ReadonlyRoadRenderSnapshot = {
     version: src.version,
     listVersion: lists.versions.listVersion,
-    money: state.money,
-    level: state.level,
-    xp: state.xp,
-    simTime: state.simTime,
-    simNowMs,
+    ...buildSnapshotMetaFields(state, simNowMs),
     roads: attachConstructionsToItems(lists.roadsBase, byObjectId),
     intersections: lists.intersections,
     facilities: attachConstructionsToItems(lists.facilitiesBase, byObjectId),

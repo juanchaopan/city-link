@@ -1,8 +1,10 @@
 import {
   type ActiveCityBootstrap,
+  type CitySyncResult,
   type EndedCitySummary,
   type EnterResult,
   type MaintenanceStatus,
+  type PendingCredit,
   RANDOM_CITY_NAMES,
   REQUIRED_PRIVACY_VERSION,
   type SlotPreviewResult,
@@ -17,6 +19,13 @@ import { decodeTerrain, type TerrainData } from '@city-link/terrain/codec';
 import { type GameClient, GameClientError } from '../net/game-client';
 import { buildSyncQueueStorageKey } from '../net/sync-queue';
 import { type CitySimSession, createCitySimSession } from './city-sim-bridge';
+import { createEconomyController, type EconomyController } from './economy-controller';
+import {
+  createLevelController,
+  type LevelController,
+  type RequestLevelUpSuccess,
+} from './level-controller';
+import { createMailController, type MailController } from './mail-controller';
 import { loadNeighborsForCity, type NeighborMapEntry } from './neighbor-loader';
 import {
   buildLocalSaveMetaKey,
@@ -103,6 +112,9 @@ export interface StartFlowController {
   requestNeighbors(): Promise<void>;
   getSyncController(): SyncController | null;
   getCitySimSession(): CitySimSession | null;
+  getEconomyController(): EconomyController | null;
+  getLevelController(): LevelController | null;
+  getMailController(): MailController | null;
   dispose(): void;
 }
 
@@ -144,6 +156,10 @@ interface FlowRuntime {
   syncController: SyncController | null;
   unsubSync: (() => void) | null;
   activeSimSession: { cityId: string; session: CitySimSession } | null;
+  activeEconomy: { cityId: string; controller: EconomyController } | null;
+  activeLevel: { cityId: string; controller: LevelController } | null;
+  activeMail: { cityId: string; controller: MailController } | null;
+  unsubMail: (() => void) | null;
   pendingBaselineSave: { cityId: string; save: CitySaveData } | null;
 }
 
@@ -166,10 +182,158 @@ function attachUpdateOverlay<T extends StartFlowState>(rt: FlowRuntime, state: T
 function disposeSyncController(rt: FlowRuntime): void {
   rt.unsubSync?.();
   rt.unsubSync = null;
+  rt.unsubMail?.();
+  rt.unsubMail = null;
+  rt.activeMail?.controller.dispose();
+  rt.activeMail = null;
+  rt.activeEconomy = null;
+  rt.activeLevel = null;
   rt.syncController?.dispose();
   rt.syncController = null;
   rt.activeSimSession = null;
   rt.pendingBaselineSave = null;
+}
+
+function applyMailCreditToSession(
+  rt: FlowRuntime,
+  session: CitySimSession,
+  credit: PendingCredit,
+): number {
+  const state = session.getState();
+  if (rt.syncController) {
+    const added = rt.syncController.applyExternalCredit(credit, true);
+    if (added > 0) {
+      state.creditsApplied = Math.max(state.creditsApplied, credit.seq);
+      session.setMoney(state.money + added);
+    }
+    return added;
+  }
+  if (credit.seq <= state.creditsApplied) return 0;
+  state.creditsApplied = credit.seq;
+  session.setMoney(state.money + credit.amount);
+  return credit.amount;
+}
+
+function handleLevelUpFromController(
+  rt: FlowRuntime,
+  cityId: string,
+  outcome: RequestLevelUpSuccess,
+): void {
+  const cur = rt.store.get();
+  if (cur.screen === 'city' && cur.city.cityId === cityId) {
+    const nextCity: ActiveCityBootstrap = {
+      ...cur.city,
+      level: outcome.level,
+      xp: outcome.xp,
+      xpTotal: outcome.xpTotal,
+      mailVersion: outcome.mailVersion,
+    };
+    rt.lastCity = nextCity;
+    rt.store.set({
+      ...cur,
+      city: nextCity,
+      xpForNextLevel: computeXpForNextLevel(outcome.level),
+    });
+  }
+  if (rt.activeMail?.cityId === cityId) {
+    void rt.activeMail.controller.observeMailVersion(outcome.mailVersion);
+  }
+}
+
+function isCityOnline(rt: FlowRuntime, cityId: string): boolean {
+  const cur = rt.store.get();
+  return (
+    cur.screen === 'city' && cur.city.cityId === cityId && !cur.offline && cur.sessionId !== null
+  );
+}
+
+function pickEconomySyncMeta(src: {
+  readonly level?: number;
+  readonly xp?: number;
+  readonly xpTotal?: number;
+  readonly taxByClass?: ActiveCityBootstrap['taxByClass'];
+  readonly bankruptSince?: number | null;
+  readonly bankruptDeadline?: number | null;
+  readonly bankruptOnlineLeftSec?: number | null;
+}) {
+  return {
+    ...(src.level !== undefined ? { level: src.level } : {}),
+    ...(src.xp !== undefined ? { xp: src.xp } : {}),
+    ...(src.xpTotal !== undefined ? { xpTotal: src.xpTotal } : {}),
+    ...(src.taxByClass !== undefined ? { taxByClass: src.taxByClass } : {}),
+    ...(src.bankruptSince !== undefined ? { bankruptSince: src.bankruptSince } : {}),
+    ...(src.bankruptDeadline !== undefined ? { bankruptDeadline: src.bankruptDeadline } : {}),
+    ...(src.bankruptOnlineLeftSec !== undefined
+      ? { bankruptOnlineLeftSec: src.bankruptOnlineLeftSec }
+      : {}),
+  };
+}
+
+function attachCityMailController(
+  rt: FlowRuntime,
+  city: ActiveCityBootstrap,
+  session: CitySimSession,
+): void {
+  const mailController = createMailController({
+    session,
+    client: rt.client,
+    saveManager: rt.syncController?.saveManager,
+    now: () => serverNow(rt),
+    getIsOnline: () => isCityOnline(rt, city.cityId),
+    applyCredit: (credit) => applyMailCreditToSession(rt, session, credit),
+  });
+  rt.activeMail = { cityId: city.cityId, controller: mailController };
+  rt.unsubMail = mailController.store.subscribe((vm) => {
+    const cur = rt.store.get();
+    if (cur.screen === 'city' && cur.city.cityId === city.cityId) {
+      if (cur.pendingMailCount !== vm.pendingCount) {
+        rt.store.set({ ...cur, pendingMailCount: vm.pendingCount });
+      }
+    }
+  });
+  if ((city.mailVersion ?? 0) > 0 && isCityOnline(rt, city.cityId)) {
+    void mailController.observeMailVersion(city.mailVersion ?? 0);
+  }
+}
+
+function attachCityFeatureControllers(
+  rt: FlowRuntime,
+  city: ActiveCityBootstrap,
+  session: CitySimSession,
+): void {
+  rt.unsubMail?.();
+  rt.unsubMail = null;
+  rt.activeMail?.controller.dispose();
+
+  const saveManager = rt.syncController?.saveManager;
+  rt.activeEconomy = {
+    cityId: city.cityId,
+    controller: createEconomyController({
+      session,
+      syncController: rt.syncController ?? undefined,
+      saveManager,
+      now: () => serverNow(rt),
+    }),
+  };
+  rt.activeLevel = {
+    cityId: city.cityId,
+    controller: createLevelController({
+      session,
+      client: rt.client,
+      saveManager,
+      now: () => serverNow(rt),
+      getContext: () => {
+        const cur = rt.store.get();
+        const sessionId =
+          cur.screen === 'city' && cur.city.cityId === city.cityId ? cur.sessionId : null;
+        return { cityId: city.cityId, sessionId, isOnline: isCityOnline(rt, city.cityId) };
+      },
+      onLevelUpSuccess: (outcome) => {
+        handleLevelUpFromController(rt, city.cityId, outcome);
+      },
+    }),
+  };
+  attachCityMailController(rt, city, session);
 }
 
 function resolveInitialSaveForCity(rt: FlowRuntime, cityId: string): CitySaveData | undefined {
@@ -196,14 +360,14 @@ function ensureCitySimSession(
     climate: city.climate,
     initialSave,
     money: syncSnap?.money ?? computeCityMoney(city),
-    level: city.level,
-    xp: city.xp,
+    ...pickEconomySyncMeta(city),
     clockOriginMs: city.clockOrigin,
   });
   if (syncSnap) {
     session.getState().creditsApplied = syncSnap.creditsApplied;
   }
   rt.activeSimSession = { cityId: city.cityId, session };
+  attachCityFeatureControllers(rt, city, session);
   return session;
 }
 
@@ -582,6 +746,30 @@ function createCitySyncCallbacks(rt: FlowRuntime, city: ActiveCityBootstrap) {
   };
 }
 
+function reconcileCitySyncResult(rt: FlowRuntime, cityId: string, result: CitySyncResult): void {
+  const metaPatch = pickEconomySyncMeta(result);
+  if (rt.activeSimSession?.cityId === cityId) {
+    rt.activeSimSession.session.syncMeta({ ...metaPatch, nowMs: result.serverTime });
+  }
+  const cur = rt.store.get();
+  if (cur.screen === 'city' && cur.city.cityId === cityId) {
+    const nextCity: ActiveCityBootstrap = {
+      ...cur.city,
+      ...metaPatch,
+      mailVersion: result.cityInbox.mailVersion,
+    };
+    rt.lastCity = nextCity;
+    rt.store.set({
+      ...cur,
+      city: nextCity,
+      xpForNextLevel: computeXpForNextLevel(nextCity.level),
+    });
+  }
+  if (rt.activeMail?.cityId === cityId) {
+    void rt.activeMail.controller.observeMailVersion(result.cityInbox.mailVersion);
+  }
+}
+
 function attachCitySyncController(
   rt: FlowRuntime,
   params: {
@@ -621,6 +809,13 @@ function attachCitySyncController(
       rt.activeSimSession?.cityId === city.cityId
         ? rt.activeSimSession.session.getBudgetByService()
         : undefined,
+    getTaxByClass: () =>
+      rt.activeSimSession?.cityId === city.cityId
+        ? rt.activeSimSession.session.getTaxRates()
+        : undefined,
+    onSyncResult: (result) => {
+      reconcileCitySyncResult(rt, city.cityId, result);
+    },
     onBaselineLoaded: (save) => {
       handleBaselineSaveLoaded(rt, city.cityId, save);
     },
@@ -1196,6 +1391,23 @@ function findMatchingCityState(
   return latest;
 }
 
+function syncResumedCityControllers(
+  rt: FlowRuntime,
+  enter: EnterResult & { city: ActiveCityBootstrap; sessionId: string },
+  isMaint: boolean,
+): void {
+  if (rt.activeSimSession?.cityId === enter.city.cityId) {
+    rt.activeSimSession.session.syncMeta({
+      ...pickEconomySyncMeta(enter.city),
+      nowMs: enter.serverTime,
+    });
+  }
+  const mailVersion = enter.city.mailVersion ?? 0;
+  if (rt.activeMail?.cityId === enter.city.cityId && !isMaint && mailVersion > 0) {
+    void rt.activeMail.controller.observeMailVersion(mailVersion);
+  }
+}
+
 async function resumeSameCityOnline(
   rt: FlowRuntime,
   latest: CityScreenState,
@@ -1220,6 +1432,7 @@ async function resumeSameCityOnline(
     protectionDaysLeft: computeProtectionDaysLeft(enter.city.protectedUntil, serverNow(rt)),
     xpForNextLevel: computeXpForNextLevel(enter.city.level),
   });
+  syncResumedCityControllers(rt, enter, isMaint);
   await rt.syncController?.resumeOnlineSession({
     sessionId: enter.sessionId,
     syncSeq: enter.city.syncSeq,
@@ -1604,6 +1817,12 @@ function createUpdateAndSyncActions(rt: FlowRuntime) {
 
     getCitySimSession: () => rt.activeSimSession?.session ?? null,
 
+    getEconomyController: () => rt.activeEconomy?.controller ?? null,
+
+    getLevelController: () => rt.activeLevel?.controller ?? null,
+
+    getMailController: () => rt.activeMail?.controller ?? null,
+
     dispose() {
       resetNeighborLoading(rt);
       disposeSyncController(rt);
@@ -1662,11 +1881,10 @@ function createNamingAndSessionActions(rt: FlowRuntime) {
   };
 }
 
-/** 创建独立于 Pixi/DOM 的启动与开局状态机（L1 → L2 → A1/A1b → A2 → 1 级空城 / N1 / N2 / N3 / K1）。 */
-export function createStartFlow(deps: StartFlowDependencies): StartFlowController {
-  const rawStore = createStore<StartFlowState>(
-    makeLoadingState('connecting', 0, '正在连接服务器...'),
-  );
+function createFlowRuntime(
+  deps: StartFlowDependencies,
+  rawStore: Store<StartFlowState>,
+): FlowRuntime {
   const rt: FlowRuntime = {
     client: deps.client,
     storage: deps.storage,
@@ -1705,8 +1923,21 @@ export function createStartFlow(deps: StartFlowDependencies): StartFlowControlle
     syncController: null,
     unsubSync: null,
     activeSimSession: null,
+    activeEconomy: null,
+    activeLevel: null,
+    activeMail: null,
+    unsubMail: null,
     pendingBaselineSave: null,
   };
+  return rt;
+}
+
+/** 创建独立于 Pixi/DOM 的启动与开局状态机（L1 → L2 → A1/A1b → A2 → 1 级空城 / N1 / N2 / N3 / K1）。 */
+export function createStartFlow(deps: StartFlowDependencies): StartFlowController {
+  const rawStore = createStore<StartFlowState>(
+    makeLoadingState('connecting', 0, '正在连接服务器...'),
+  );
+  const rt = createFlowRuntime(deps, rawStore);
 
   return {
     store: rt.store,
