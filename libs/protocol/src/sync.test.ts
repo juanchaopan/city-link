@@ -29,6 +29,7 @@ import {
   syncRailSegmentSchema,
   syncRoadSegmentSchema,
   syncSummaryReportSchema,
+  taxRateByClassSchema,
   zonePatchSchema,
   type CitySyncRequest,
   type CitySyncResult,
@@ -836,6 +837,80 @@ describe('同步与入账协议 v4（sync.ts）', () => {
           budgetByService: { ...budget, school: 'invalid' as 'low' },
         }),
       ).success,
+    ).toBe(false);
+  });
+
+  it('协议 v9 city.sync 请求支持可选 taxByClass，响应支持可选等级、经验、税率与破产保护字段', () => {
+    // v8 客户端省略 taxByClass 仍通过校验
+    const v8Req = buildCitySyncRequest({ protocolVersion: MIN_PROTOCOL_VERSION });
+    expect(v8Req.taxByClass).toBeUndefined();
+    expect(citySyncRequestSchema.parse(v8Req)).toEqual(v8Req);
+
+    // v9 请求携带四类税率
+    const taxByClass = {
+      residential: 'normal' as const,
+      commercial: 'high' as const,
+      industrial: 'low' as const,
+      agricultural: 'normal' as const,
+    };
+    expect(taxRateByClassSchema.parse(taxByClass)).toEqual(taxByClass);
+    const v9Req = buildCitySyncRequest({ taxByClass });
+    expect(citySyncRequestSchema.parse(v9Req)).toEqual(v9Req);
+    expect(
+      citySyncRequestSchema.safeParse(
+        buildCitySyncRequest({ taxByClass: { ...taxByClass, agricultural: 'bad' as 'low' } }),
+      ).success,
+    ).toBe(false);
+
+    // v9 city.sync 响应携带可选等级、经验、税率与破产保护字段（含 null 清除态）
+    const baseResult = {
+      serverTime: 1_700_000_000_000,
+      syncSeq: 5,
+      adjustDelta: 0,
+      adjustPending: 0,
+      cityInbox: {
+        creditSeq: 1,
+        portsVersion: 0,
+        mailVersion: 2,
+        adjustFlag: false,
+        tollPending: 0,
+      },
+      newCredits: [],
+      adResults: [],
+      freeGrantRemaining: {},
+      gameDate: 12,
+      immediateOpResults: [],
+      syncIntervalSec: 120,
+    };
+    const v9Result = {
+      ...baseResult,
+      level: 3,
+      xp: 450,
+      xpTotal: 620,
+      taxByClass,
+      bankruptSince: 1_700_000_000_000,
+      bankruptDeadline: 1_700_043_200_000,
+      bankruptOnlineLeftSec: 1_200,
+    };
+    expect(citySyncResultSchema.parse(v9Result)).toEqual(v9Result);
+    expect(
+      citySyncResultSchema.parse({
+        ...baseResult,
+        bankruptSince: null,
+        bankruptDeadline: null,
+        bankruptOnlineLeftSec: null,
+      }),
+    ).toMatchObject({
+      bankruptSince: null,
+      bankruptDeadline: null,
+      bankruptOnlineLeftSec: null,
+    });
+
+    // 非法等级或负破产倒计时被拒绝
+    expect(citySyncResultSchema.safeParse({ ...baseResult, level: 0 }).success).toBe(false);
+    expect(citySyncResultSchema.safeParse({ ...baseResult, level: 11 }).success).toBe(false);
+    expect(
+      citySyncResultSchema.safeParse({ ...baseResult, bankruptOnlineLeftSec: -1 }).success,
     ).toBe(false);
   });
 });

@@ -310,11 +310,12 @@ async function routeAuthenticatedAction(
     case 'slot.preview':
     case 'slot.select':
       return handleSlotAction(request, caller.openid, services);
-    case 'city.create':
-    case 'session.resume':
-    case 'city.sync':
-    case 'credit.list':
-    case 'city.neighbors':
+    case 'level.up':
+    case 'mail.list':
+    case 'mail.markRead':
+    case 'mail.claimReward':
+      throw new AppError('NOT_FOUND', '接口尚未接入');
+    default:
       return handleCityScopedAction(request, caller, services, maintenance);
   }
 }

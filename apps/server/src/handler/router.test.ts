@@ -285,6 +285,15 @@ describe('入口路由与滑窗限流、维护模式', () => {
       },
       { action: 'credit.list', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1', afterSeq: 0 },
       { action: 'city.neighbors', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1' },
+      {
+        action: 'level.up',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId: 'p1_1',
+        sessionId: 'sess-1',
+      },
+      { action: 'mail.list', protocolVersion: PROTOCOL_VERSION },
+      { action: 'mail.markRead', protocolVersion: PROTOCOL_VERSION, mailIds: ['m1'] },
+      { action: 'mail.claimReward', protocolVersion: PROTOCOL_VERSION, mailId: 'm1' },
     ];
     for (const req of blockedActions) {
       await expect(handle(req, caller)).resolves.toEqual({

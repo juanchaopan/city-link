@@ -177,6 +177,15 @@ export const budgetByServiceSchema = z.object({
 });
 export type BudgetByService = z.infer<typeof budgetByServiceSchema>;
 
+/** 住宅、商业、工业、农业四类税率档位（低 / 正常 / 高）。 */
+export const taxRateByClassSchema = z.object({
+  residential: policyTierSchema,
+  commercial: policyTierSchema,
+  industrial: policyTierSchema,
+  agricultural: policyTierSchema,
+});
+export type TaxRateByClass = z.infer<typeof taxRateByClassSchema>;
+
 /** 住宅、商业、工业、农业四类税收（单位：整数分）。 */
 export const taxByClassSchema = z.object({
   residential: nonNegIntSchema,
@@ -522,6 +531,7 @@ export const citySyncRequestSchema = requestEnvelopeSchema
     changes: syncChangesSchema,
     summaryReport: syncSummaryReportSchema,
     budgetByService: budgetByServiceSchema.optional(),
+    taxByClass: taxRateByClassSchema.optional(),
     saveHeader: saveHeaderSchema.optional(),
     baselineRebuild: baselineRebuildSchema.optional(),
     immediateOps: z.array(immediateOpSchema).max(MAX_IMMEDIATE_OPS_PER_BATCH).optional(),
@@ -547,6 +557,13 @@ export const citySyncResultSchema = z.object({
   immediateOpResults: z.array(immediateOpResultSchema),
   syncIntervalSec: z.number().int().positive(),
   maintenance: maintenanceStatusSchema.optional(),
+  level: z.number().int().min(1).max(10).optional(),
+  xp: nonNegIntSchema.optional(),
+  xpTotal: nonNegIntSchema.optional(),
+  taxByClass: taxRateByClassSchema.optional(),
+  bankruptSince: timestampMsSchema.nullable().optional(),
+  bankruptDeadline: timestampMsSchema.nullable().optional(),
+  bankruptOnlineLeftSec: nonNegIntSchema.nullable().optional(),
 });
 export type CitySyncResult = z.infer<typeof citySyncResultSchema>;
 
