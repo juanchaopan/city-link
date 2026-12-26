@@ -29,9 +29,19 @@ import { AppError, makeOrderedPairId, type IdGenerator } from '../../shared';
 import type { TerrainService } from '../../terrain';
 import { toPendingCredit, type TradeService } from '../../trade';
 import type { NeighborCityInfo, WorldService } from '../../world';
-import type { CityDoc, CityRepository, VerifiedDataStorage } from '../repository/city-repository';
+import type {
+  BorderPairDoc,
+  CityDoc,
+  CityRepository,
+  VerifiedDataStorage,
+} from '../repository/city-repository';
 import { buildActiveCityBootstrap, buildCreateCityTxInput } from './city-bootstrap';
-import { getSideDoc, otherSideOf, recomputePairNextDueAt } from './city-border-helpers';
+import {
+  getSideDoc,
+  otherSideOf,
+  recomputePairNextDueAtForSide,
+  requireOwnedActiveCity,
+} from './city-border-helpers';
 import { executeBorderCheckEdge, executeBorderList } from './city-border-query';
 import {
   executeBumpPlayerMailVersion,
@@ -506,28 +516,97 @@ function markLegacyPortsWaitingForMoveIn(
 
 async function activateLegacyStubsOnMoveIn(params: {
   repository: CityRepository;
-  pairId: string;
+  pair: BorderPairDoc;
   city: CityDoc;
   neighborCity: CityDoc | null;
   nowMs: number;
 }): Promise<void> {
-  const pair = await params.repository.findBorderPairById(params.pairId);
-  if (!pair) return;
+  const { pair, city, neighborCity, nowMs } = params;
   const ourSide: 'a' | 'b' | null =
-    pair.slot_a === params.city.slot_id ? 'a' : pair.slot_b === params.city.slot_id ? 'b' : null;
+    pair.slot_a === city.slot_id ? 'a' : pair.slot_b === city.slot_id ? 'b' : null;
   if (!ourSide) return;
 
   const nextPair = structuredClone(pair);
-  if (!markLegacyPortsWaitingForMoveIn(nextPair, ourSide, params.city.created_at)) return;
-  const cityA = ourSide === 'a' ? params.city : params.neighborCity;
-  const cityB = ourSide === 'b' ? params.city : params.neighborCity;
+  if (!markLegacyPortsWaitingForMoveIn(nextPair, ourSide, city.created_at)) return;
   nextPair.version = pair.version + 1;
-  nextPair.next_due_at = recomputePairNextDueAt(nextPair, cityA, cityB, params.nowMs);
+  nextPair.next_due_at = recomputePairNextDueAtForSide(
+    nextPair,
+    ourSide,
+    city,
+    neighborCity,
+    nowMs,
+  );
   await params.repository.updateBorderPairSystemTx({
     pairId: pair.id,
     expectedVersion: pair.version,
     nextPair,
   });
+}
+
+async function loadMoveInNeighborCityMap(
+  repository: CityRepository,
+  adjacentSlots: readonly { city_id: string | null }[],
+): Promise<Map<string, CityDoc>> {
+  const ids = Array.from(
+    new Set(adjacentSlots.map((slot) => slot.city_id).filter((id): id is string => id !== null)),
+  );
+  const cities = ids.length > 0 ? await repository.findCitiesByIds(ids) : [];
+  return new Map<string, CityDoc>(cities.map((c) => [c.id, c]));
+}
+
+async function deliverMoveInNoticeToNeighbor(
+  repository: CityRepository,
+  city: CityDoc,
+  neighborCity: CityDoc,
+  nowMs: number,
+): Promise<void> {
+  await repository.deliverMoveInMailIdempotent(
+    {
+      id: `move_in_${city.id}_${neighborCity.id}`,
+      player_id: neighborCity.player_id,
+      city_id: neighborCity.id,
+      category: 'notice',
+      kind: 'neighbor_moved_in',
+      payload: {
+        cityId: city.id,
+        cityName: city.name,
+        slotId: city.slot_id,
+        protectedUntil: city.protected_until,
+      },
+      created_at: nowMs,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    },
+    neighborCity.id,
+  );
+}
+
+async function syncNeighborOnMoveIn(params: {
+  repository: CityRepository;
+  city: CityDoc;
+  neighborSlot: { id: string; city_id: string | null };
+  neighborCityById: ReadonlyMap<string, CityDoc>;
+  nowMs: number;
+}): Promise<void> {
+  const { repository, city, neighborSlot, neighborCityById, nowMs } = params;
+  const pairId = makeOrderedPairId(city.slot_id, neighborSlot.id);
+  const backfilledPair = await repository.backfillBorderPairCity(pairId, city.slot_id, city.id);
+  const neighborCity = neighborSlot.city_id
+    ? (neighborCityById.get(neighborSlot.city_id) ?? null)
+    : null;
+  if (backfilledPair) {
+    await activateLegacyStubsOnMoveIn({
+      repository,
+      pair: backfilledPair,
+      city,
+      neighborCity,
+      nowMs,
+    });
+  }
+  if (neighborCity?.status === 'active') {
+    await deliverMoveInNoticeToNeighbor(repository, city, neighborCity, nowMs);
+  }
 }
 
 async function executeCityMoveIn(deps: CityServiceDependencies, cityId: string): Promise<void> {
@@ -538,46 +617,17 @@ async function executeCityMoveIn(deps: CityServiceDependencies, cityId: string):
     deps.world.getAdjacentSlots(city.slot_id),
     deps.identity.findPlayerById(city.player_id),
   ]);
+  const neighborCityById = await loadMoveInNeighborCityMap(deps.repository, adjacentSlots);
   const nowMs = deps.now();
 
   for (const neighborSlot of adjacentSlots) {
-    const pairId = makeOrderedPairId(city.slot_id, neighborSlot.id);
-    const backfilled = await deps.repository.backfillBorderPairCity(pairId, city.slot_id, city.id);
-
-    const neighborCity = neighborSlot.city_id
-      ? await deps.repository.findCityById(neighborSlot.city_id)
-      : null;
-    if (backfilled) {
-      await activateLegacyStubsOnMoveIn({
-        repository: deps.repository,
-        pairId,
-        city,
-        neighborCity,
-        nowMs,
-      });
-    }
-    if (neighborCity?.status !== 'active') continue;
-
-    await deps.repository.deliverMoveInMailIdempotent(
-      {
-        id: `move_in_${city.id}_${neighborCity.id}`,
-        player_id: neighborCity.player_id,
-        city_id: neighborCity.id,
-        category: 'notice',
-        kind: 'neighbor_moved_in',
-        payload: {
-          cityId: city.id,
-          cityName: city.name,
-          slotId: city.slot_id,
-          protectedUntil: city.protected_until,
-        },
-        created_at: nowMs,
-        read_at: null,
-        resolved_at: null,
-        expires_at: null,
-      },
-      neighborCity.id,
-    );
+    await syncNeighborOnMoveIn({
+      repository: deps.repository,
+      city,
+      neighborSlot,
+      neighborCityById,
+      nowMs,
+    });
   }
 
   await deps.repository.upsertCitySnapshotIfNewer(
@@ -649,19 +699,8 @@ export function createCityService(deps: CityServiceDependencies): CityService {
     loadHourlyNotificationWork: (nowMs) =>
       loadHourlyNotificationWorkFromCity(deps.repository, nowMs),
 
-    async assertCityOwnership(player, cityId) {
-      if (player.status !== 'active') {
-        throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
-      }
-      const city = await deps.repository.findCityById(cityId);
-      if (city?.player_id !== player.id) {
-        throw new AppError('NOT_FOUND', '城市不存在');
-      }
-      if (city.status !== 'active') {
-        throw new AppError('CITY_ENDED', '城市已结束');
-      }
-      return city;
-    },
+    assertCityOwnership: (player, cityId) =>
+      requireOwnedActiveCity(deps.repository, player, cityId),
 
     beginCityEnd: (cityId, reason) =>
       deps.repository.beginCityEndTransaction(cityId, reason, deps.now()),

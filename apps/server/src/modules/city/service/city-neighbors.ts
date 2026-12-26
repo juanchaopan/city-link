@@ -5,10 +5,10 @@ import type {
   NeighborOverview,
 } from '@city-link/protocol';
 import type { IdentityService, PlayerDoc } from '../../identity';
-import { AppError } from '../../shared';
 import { buildTerrainCacheKey } from '../../terrain';
 import type { RegionNeighborSlot, WorldService } from '../../world';
 import type { CityDoc, CityRepository, CitySnapshotDoc } from '../repository/city-repository';
+import { requireOwnedActiveCity } from './city-border-helpers';
 import { capSnapshotTrunkLines } from './city-snapshot';
 
 export interface GetCityNeighborsDeps {
@@ -125,16 +125,7 @@ export async function executeGetCityNeighbors(
   player: Pick<PlayerDoc, 'id' | 'status'>,
   request: Pick<CityNeighborsRequest, 'cityId'>,
 ): Promise<CityNeighborsResult> {
-  if (player.status !== 'active') {
-    throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
-  }
-  const city = await deps.repository.findCityById(request.cityId);
-  if (city?.player_id !== player.id) {
-    throw new AppError('NOT_FOUND', '城市不存在');
-  }
-  if (city.status !== 'active') {
-    throw new AppError('CITY_ENDED', '城市已结束');
-  }
+  const city = await requireOwnedActiveCity(deps.repository, player, request.cityId);
 
   const neighborSlots = await deps.world.getRegionNeighborSlots(city.slot_id);
   const batch = await loadNeighborBatchData(deps, neighborSlots);

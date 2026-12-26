@@ -77,6 +77,7 @@ export interface CloudbaseCommand {
   lte(value: unknown): unknown;
   in(values: readonly unknown[]): unknown;
   inc(delta: number): unknown;
+  and(conditions: readonly unknown[]): unknown;
   or(conditions: readonly Record<string, unknown>[]): unknown;
 }
 

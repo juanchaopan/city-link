@@ -123,7 +123,6 @@ interface CloudbaseBorderTxEffects {
     mailId: string;
     cityId: string;
     nowMs: number;
-    clearOwner?: boolean;
   } | null;
   noticeMail?: { mail: MailDoc; recipientCityId: string } | null;
   runningPortUpdate?: {
@@ -142,13 +141,6 @@ async function resolveLineHeadMailInTx(
     tx.collection('mail').doc(resolve.mailId),
   );
   if (existing?.city_id !== resolve.cityId) return;
-  if (resolve.clearOwner) {
-    await tx
-      .collection('mail')
-      .doc(resolve.mailId)
-      .update({ data: { resolved_at: resolve.nowMs, player_id: '', city_id: '' } });
-    return;
-  }
   await tx
     .collection('mail')
     .doc(resolve.mailId)
@@ -229,39 +221,38 @@ async function checkRunningPortConflictInTx(
   return !sameRunningPort(target.running_port ?? null, update.expectedRunningPort);
 }
 
-/** 云数据库单事务写 border_pair + 对方 ports_version + 线头信 + running_port。 */
-export async function applyBorderPairMutationInCloudbase(
+interface CloudbaseBorderMutationParams extends CloudbaseBorderTxEffects {
+  actorGuard?: { actorCityId: string; expectedSyncSeq: number };
+}
+
+async function executeBorderPairMutationInCloudbase(
   db: CloudbaseDatabase,
-  input: ApplyBorderPairMutationTxInput,
+  params: CloudbaseBorderMutationParams,
 ): Promise<ApplyBorderPairMutationTxResult> {
   try {
     return await db.runTransaction(async (tx) => {
-      const actorCity = await getDocOrNull<StoredDoc<CityDoc>>(
-        tx.collection('city').doc(input.actorCityId),
-      );
-      if (actorCity?.status !== 'active' || actorCity.sync_seq !== input.expectedSyncSeq) {
-        return { status: 'stale' } as const;
+      if (params.actorGuard) {
+        const actorCity = await getDocOrNull<StoredDoc<CityDoc>>(
+          tx.collection('city').doc(params.actorGuard.actorCityId),
+        );
+        if (
+          actorCity?.status !== 'active' ||
+          actorCity.sync_seq !== params.actorGuard.expectedSyncSeq
+        ) {
+          return { status: 'stale' } as const;
+        }
       }
       const existing = await getDocOrNull<StoredDoc<BorderPairDoc>>(
-        tx.collection('border_pair').doc(input.pairId),
+        tx.collection('border_pair').doc(params.pairId),
       );
-      if ((existing?.version ?? 0) !== input.expectedVersion) {
+      if ((existing?.version ?? 0) !== params.expectedVersion) {
         return { status: 'version_conflict' } as const;
       }
-      if (await checkRunningPortConflictInTx(tx, input.runningPortUpdate)) {
+      if (await checkRunningPortConflictInTx(tx, params.runningPortUpdate)) {
         return { status: 'running_port_conflict' } as const;
       }
-      await applyBorderSideEffectsInTx(tx, db, {
-        pairId: input.pairId,
-        expectedVersion: input.expectedVersion,
-        nextPair: input.nextPair,
-        notifyCityIds: input.notifyCityId ? [input.notifyCityId] : [],
-        lineHeadMail: input.lineHeadMail,
-        resolveLineHeadMail: input.resolveLineHeadMail,
-        noticeMail: input.noticeMail,
-        runningPortUpdate: input.runningPortUpdate,
-      });
-      return { status: 'committed', pair: input.nextPair } as const;
+      await applyBorderSideEffectsInTx(tx, db, params);
+      return { status: 'committed', pair: params.nextPair } as const;
     });
   } catch (error) {
     if (isDuplicateKeyOrConflictError(error)) return { status: 'version_conflict' };
@@ -269,38 +260,40 @@ export async function applyBorderPairMutationInCloudbase(
   }
 }
 
+/** 云数据库单事务写 border_pair + 对方 ports_version + 线头信 + running_port。 */
+export function applyBorderPairMutationInCloudbase(
+  db: CloudbaseDatabase,
+  input: ApplyBorderPairMutationTxInput,
+): Promise<ApplyBorderPairMutationTxResult> {
+  return executeBorderPairMutationInCloudbase(db, {
+    actorGuard: { actorCityId: input.actorCityId, expectedSyncSeq: input.expectedSyncSeq },
+    pairId: input.pairId,
+    expectedVersion: input.expectedVersion,
+    nextPair: input.nextPair,
+    notifyCityIds: input.notifyCityId ? [input.notifyCityId] : [],
+    lineHeadMail: input.lineHeadMail,
+    resolveLineHeadMail: input.resolveLineHeadMail,
+    noticeMail: input.noticeMail,
+    runningPortUpdate: input.runningPortUpdate,
+  });
+}
+
 /** 云数据库系统级单事务更新 border_pair（供 tick 期限调度与 city_end 使用）。 */
 export async function updateBorderPairSystemInCloudbase(
   db: CloudbaseDatabase,
   input: SystemBorderPairMutationTxInput,
 ): Promise<SystemBorderPairMutationTxResult> {
-  try {
-    return await db.runTransaction(async (tx) => {
-      const existing = await getDocOrNull<StoredDoc<BorderPairDoc>>(
-        tx.collection('border_pair').doc(input.pairId),
-      );
-      if ((existing?.version ?? 0) !== input.expectedVersion) {
-        return { status: 'version_conflict' } as const;
-      }
-      if (await checkRunningPortConflictInTx(tx, input.runningPortUpdate)) {
-        return { status: 'running_port_conflict' } as const;
-      }
-      await applyBorderSideEffectsInTx(tx, db, {
-        pairId: input.pairId,
-        expectedVersion: input.expectedVersion,
-        nextPair: input.nextPair,
-        notifyCityIds: input.notifyCityIds ?? [],
-        lineHeadMail: input.lineHeadMail,
-        resolveLineHeadMail: input.resolveLineHeadMail,
-        noticeMail: input.noticeMail,
-        runningPortUpdate: input.runningPortUpdate,
-      });
-      return { status: 'committed', pair: input.nextPair } as const;
-    });
-  } catch (error) {
-    if (isDuplicateKeyOrConflictError(error)) return { status: 'version_conflict' };
-    throw error;
-  }
+  const res = await executeBorderPairMutationInCloudbase(db, {
+    pairId: input.pairId,
+    expectedVersion: input.expectedVersion,
+    nextPair: input.nextPair,
+    notifyCityIds: input.notifyCityIds ?? [],
+    lineHeadMail: input.lineHeadMail,
+    resolveLineHeadMail: input.resolveLineHeadMail,
+    noticeMail: input.noticeMail,
+    runningPortUpdate: input.runningPortUpdate,
+  });
+  return res.status === 'stale' ? { status: 'version_conflict' } : res;
 }
 
 async function writeCancelledPairInTx(

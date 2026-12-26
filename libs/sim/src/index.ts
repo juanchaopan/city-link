@@ -857,7 +857,6 @@ export {
   isOrthogonalBorderEntry,
   isValidBorderCell,
   MAX_BORDER_CELL,
-  mergeBorderCellRanges,
   MIN_BORDER_CELL,
   oppositeEdge,
 } from './border-rules';
@@ -871,7 +870,6 @@ export type {
 } from './border-rules';
 export {
   evaluateBorderPortMatch,
-  evaluateBorderPortMatchFromState,
   evaluateSplitStrikes,
   findMainRoadComponents,
   findMainRoadComponentsFromState,

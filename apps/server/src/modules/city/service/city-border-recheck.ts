@@ -1,6 +1,5 @@
 import type { BorderPortHead, BorderPortKind, EdgeDirection } from '@city-link/protocol';
 import {
-  computeUnfreezeDeadline,
   evaluateBorderPortMatch,
   evaluateSplitStrikes,
   isBorderUpgradeNotDemolish,
@@ -23,10 +22,11 @@ import type {
 } from '../repository/city-repository';
 import {
   applyPortSideConnected,
+  applyPortSideUnfrozen,
   evaluateSideDeadlineStart,
   getSideDoc,
   otherSideOf,
-  recomputePairNextDueAt,
+  recomputePairNextDueAtForSide,
   startSideDeadlineIfReady,
 } from './city-border-helpers';
 
@@ -320,8 +320,11 @@ export async function recheckAllCityBorderPorts(params: {
   acceptedImmediateOps: readonly LastBatchImmediateOpRecord[];
   deadlinePaused: boolean;
   serverNow: number;
+  loadCityBorderPairs?: () => Promise<BorderPairDoc[]>;
 }): Promise<RecheckCityBorderPortsOutcome> {
-  const pairs = await params.repository.listBorderPairsByCity(params.city.id);
+  const pairs = params.loadCityBorderPairs
+    ? await params.loadCityBorderPairs()
+    : await params.repository.listBorderPairsByCity(params.city.id);
   if (pairs.length === 0) return { portExpired: false, mutations: [] };
 
   const [neighborSlots, neighborCityById] = await Promise.all([
@@ -398,9 +401,13 @@ function buildRecheckConnectedTx(params: {
     nowMs,
     detectedHead: mutation.detectedHead,
   });
-  const cityA = mutation.side === 'a' ? city : neighborCity;
-  const cityB = mutation.side === 'b' ? city : neighborCity;
-  nextPair.next_due_at = recomputePairNextDueAt(nextPair, cityA, cityB, nowMs);
+  nextPair.next_due_at = recomputePairNextDueAtForSide(
+    nextPair,
+    mutation.side,
+    city,
+    neighborCity,
+    nowMs,
+  );
 
   return {
     txInput: {
@@ -471,9 +478,13 @@ function buildRecheckDisconnectOrStartTx(params: {
     ourDoc.deadline = null;
   }
 
-  const cityA = mutation.side === 'a' ? city : neighborCity;
-  const cityB = mutation.side === 'b' ? city : neighborCity;
-  nextPair.next_due_at = recomputePairNextDueAt(nextPair, cityA, cityB, nowMs);
+  nextPair.next_due_at = recomputePairNextDueAtForSide(
+    nextPair,
+    mutation.side,
+    city,
+    neighborCity,
+    nowMs,
+  );
 
   return {
     txInput: {
@@ -496,14 +507,7 @@ function applySimpleRecheckMutation(
   nowMs: number,
 ): boolean {
   if (mutation.action === 'unfreeze_timeout') {
-    if (ourDoc.state !== 'frozen') return false;
-    ourDoc.state = 'running';
-    ourDoc.deadline = computeUnfreezeDeadline(ourDoc.remaining ?? null, nowMs);
-    ourDoc.freeze_until = null;
-    ourDoc.remaining = null;
-    ourDoc.connect_construction = null;
-    ourDoc.connect_finish = null;
-    return true;
+    return applyPortSideUnfrozen(ourDoc, nowMs);
   }
   if (mutation.action === 'upgrade_head' && mutation.detectedHead) {
     ourDoc.head = mutation.detectedHead;
@@ -531,9 +535,13 @@ function buildSimpleRecheckTx(params: {
   if (!port || !applySimpleRecheckMutation(getSideDoc(port, mutation.side), mutation, nowMs)) {
     return null;
   }
-  const cityA = mutation.side === 'a' ? city : neighborCity;
-  const cityB = mutation.side === 'b' ? city : neighborCity;
-  nextPair.next_due_at = recomputePairNextDueAt(nextPair, cityA, cityB, nowMs);
+  nextPair.next_due_at = recomputePairNextDueAtForSide(
+    nextPair,
+    mutation.side,
+    city,
+    neighborCity,
+    nowMs,
+  );
 
   const shouldNotify = mutation.action === 'upgrade_head' && neighborCity?.status === 'active';
   return {

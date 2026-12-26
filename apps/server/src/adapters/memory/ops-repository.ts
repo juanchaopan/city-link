@@ -234,9 +234,14 @@ export function createMemoryNotifyQuotaRepository(
           .filter((doc) => doc.player_id === playerId)
           .map(cloneRecord),
       ),
-    findByPlayerAndTemplate: (playerId, template) => {
-      const found = db.notifyQuotas.get(makeQuotaId(playerId, template));
-      return Promise.resolve(found ? cloneRecord(found) : null);
+    findByPlayers: (playerIds) => {
+      if (playerIds.length === 0) return Promise.resolve([]);
+      const idSet = new Set(playerIds);
+      return Promise.resolve(
+        Array.from(db.notifyQuotas.values())
+          .filter((doc) => idSet.has(doc.player_id))
+          .map(cloneRecord),
+      );
     },
     incrementQuotas: (input) => Promise.resolve(incrementQuotasInMemory(db, input)),
     consumeQuotaOnSent({ playerId, template, beijingDate, nowMs }) {

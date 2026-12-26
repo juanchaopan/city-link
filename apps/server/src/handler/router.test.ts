@@ -95,6 +95,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     onCityCreated: vi.fn(),
     onCityEnded: vi.fn(() => Promise.resolve()),
     findGatewayBetweenSlots: vi.fn(() => Promise.resolve(null)),
+    findSlotById: vi.fn(),
     getSlotContext: vi.fn(),
     getAdjacentSlots: vi.fn(),
     getRegionNeighborSlots: vi.fn(() => Promise.resolve([])),

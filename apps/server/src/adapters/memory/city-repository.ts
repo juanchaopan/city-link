@@ -82,18 +82,18 @@ function backfillBorderInMemory(
   pairId: string,
   slotId: string,
   cityId: string,
-): boolean {
+): BorderPairDoc | null {
   const pair = db.borderPairs.get(pairId);
-  if (!pair) return false;
+  if (!pair) return null;
   if (pair.slot_a === slotId) {
     pair.city_a = cityId;
-    return true;
+    return cloneRecord(pair);
   }
   if (pair.slot_b === slotId) {
     pair.city_b = cityId;
-    return true;
+    return cloneRecord(pair);
   }
-  return false;
+  return null;
 }
 
 function deliverMailInMemory(db: MemoryDatabase, mail: MailDoc, neighborCityId: string): boolean {
@@ -146,7 +146,6 @@ interface BorderTxCommonEffects {
     mailId: string;
     cityId: string;
     nowMs: number;
-    clearOwner?: boolean;
   } | null;
   noticeMail?: { mail: MailDoc; recipientCityId: string } | null;
   runningPortUpdate?: {
@@ -163,14 +162,9 @@ function resolveLineHeadMailInMemory(
   const mail = db.mails.get(resolve.mailId);
   if (mail?.city_id !== resolve.cityId) return;
   mail.resolved_at = resolve.nowMs;
-  if (resolve.clearOwner) {
-    mail.player_id = '';
-    mail.city_id = '';
-  } else {
-    mail.expires_at = resolve.nowMs + MAIL_RETENTION_MS;
-    const inbox = db.cityInboxes.get(resolve.cityId);
-    if (inbox) inbox.mail_version += 1;
-  }
+  mail.expires_at = resolve.nowMs + MAIL_RETENTION_MS;
+  const inbox = db.cityInboxes.get(resolve.cityId);
+  if (inbox) inbox.mail_version += 1;
 }
 
 function applyCommonBorderEffectsInMemory(
@@ -211,22 +205,42 @@ function hasRunningPortConflictInMemory(
   return !sameRunningPort(targetCity.running_port, update.expectedRunningPort);
 }
 
+interface MemoryBorderMutationParams extends BorderTxCommonEffects {
+  expectedVersion: number;
+  actorGuard?: { actorCityId: string; expectedSyncSeq: number };
+}
+
+function executeBorderPairMutationInMemory(
+  db: MemoryDatabase,
+  params: MemoryBorderMutationParams,
+): ApplyBorderPairMutationTxResult {
+  if (params.actorGuard) {
+    const actorCity = db.cities.get(params.actorGuard.actorCityId);
+    if (
+      actorCity?.status !== 'active' ||
+      actorCity.sync_seq !== params.actorGuard.expectedSyncSeq
+    ) {
+      return { status: 'stale' };
+    }
+  }
+  if ((db.borderPairs.get(params.pairId)?.version ?? 0) !== params.expectedVersion) {
+    return { status: 'version_conflict' };
+  }
+  if (hasRunningPortConflictInMemory(db, params.runningPortUpdate)) {
+    return { status: 'running_port_conflict' };
+  }
+  applyCommonBorderEffectsInMemory(db, params);
+  return { status: 'committed', pair: cloneRecord(params.nextPair) };
+}
+
 function applyBorderPairMutationInMemory(
   db: MemoryDatabase,
   input: ApplyBorderPairMutationTxInput,
 ): ApplyBorderPairMutationTxResult {
-  const actorCity = db.cities.get(input.actorCityId);
-  if (actorCity?.status !== 'active' || actorCity.sync_seq !== input.expectedSyncSeq) {
-    return { status: 'stale' };
-  }
-  if ((db.borderPairs.get(input.pairId)?.version ?? 0) !== input.expectedVersion) {
-    return { status: 'version_conflict' };
-  }
-  if (hasRunningPortConflictInMemory(db, input.runningPortUpdate)) {
-    return { status: 'running_port_conflict' };
-  }
-  applyCommonBorderEffectsInMemory(db, {
+  return executeBorderPairMutationInMemory(db, {
+    actorGuard: { actorCityId: input.actorCityId, expectedSyncSeq: input.expectedSyncSeq },
     pairId: input.pairId,
+    expectedVersion: input.expectedVersion,
     nextPair: input.nextPair,
     notifyCityIds: input.notifyCityId ? [input.notifyCityId] : [],
     lineHeadMail: input.lineHeadMail,
@@ -234,21 +248,15 @@ function applyBorderPairMutationInMemory(
     noticeMail: input.noticeMail,
     runningPortUpdate: input.runningPortUpdate,
   });
-  return { status: 'committed', pair: cloneRecord(input.nextPair) };
 }
 
 function updateBorderPairSystemInMemory(
   db: MemoryDatabase,
   input: SystemBorderPairMutationTxInput,
 ): SystemBorderPairMutationTxResult {
-  if ((db.borderPairs.get(input.pairId)?.version ?? 0) !== input.expectedVersion) {
-    return { status: 'version_conflict' };
-  }
-  if (hasRunningPortConflictInMemory(db, input.runningPortUpdate)) {
-    return { status: 'running_port_conflict' };
-  }
-  applyCommonBorderEffectsInMemory(db, {
+  const res = executeBorderPairMutationInMemory(db, {
     pairId: input.pairId,
+    expectedVersion: input.expectedVersion,
     nextPair: input.nextPair,
     notifyCityIds: input.notifyCityIds ?? [],
     lineHeadMail: input.lineHeadMail,
@@ -256,7 +264,7 @@ function updateBorderPairSystemInMemory(
     noticeMail: input.noticeMail,
     runningPortUpdate: input.runningPortUpdate,
   });
-  return { status: 'committed', pair: cloneRecord(input.nextPair) };
+  return res.status === 'stale' ? { status: 'version_conflict' } : res;
 }
 
 function markImmediateOpCancelledInMemory(

@@ -21,7 +21,7 @@ import type {
 import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
 import { AppError, isCityEndedOrEnding, type ServerMailDoc } from '../../modules/shared';
 import type { RewardDoc } from '../../modules/trade/repository/trade-repository';
-import type { SlotDoc, WorldBorderPairView } from '../../modules/world/repository/world-repository';
+import type { SlotDoc } from '../../modules/world/repository/world-repository';
 import {
   applyBorderPairMutationInCloudbase,
   beginCityEndInCloudbase,
@@ -213,26 +213,27 @@ async function backfillBorderInCloudbase(
   pairId: string,
   slotId: string,
   cityId: string,
-): Promise<boolean> {
-  const pair = await getDocOrNull<StoredDoc<WorldBorderPairView>>(
+): Promise<BorderPairDoc | null> {
+  const stored = await getDocOrNull<StoredDoc<BorderPairDoc>>(
     db.collection('border_pair').doc(pairId),
   );
-  if (!pair) return false;
+  if (!stored) return null;
+  const pair = fromStoredDoc(stored);
   if (pair.slot_a === slotId) {
     await db
       .collection('border_pair')
       .doc(pairId)
       .update({ data: { city_a: cityId } });
-    return true;
+    return { ...pair, city_a: cityId };
   }
   if (pair.slot_b === slotId) {
     await db
       .collection('border_pair')
       .doc(pairId)
       .update({ data: { city_b: cityId } });
-    return true;
+    return { ...pair, city_b: cityId };
   }
-  return false;
+  return null;
 }
 
 async function deliverMailInCloudbase(
@@ -536,9 +537,13 @@ async function listBankruptCitiesInCloudbase(
   maxDeadlineMs: number,
   nowMs: number,
 ): Promise<CityDoc[]> {
+  const _ = db.command;
   const res = await db
     .collection('city')
-    .where({ status: 'active', bankrupt_deadline: db.command.lte(maxDeadlineMs) })
+    .where({
+      status: 'active',
+      bankrupt_deadline: _.and([_.gt(nowMs), _.lte(maxDeadlineMs)]),
+    })
     .limit(CLOUDBASE_MAX_LIMIT)
     .get<StoredDoc<CityDoc>>();
   return res.data
@@ -557,9 +562,13 @@ async function listProtectionEndingCitiesInCloudbase(
   nowMs: number,
   withinMs: number,
 ): Promise<CityDoc[]> {
+  const _ = db.command;
   const res = await db
     .collection('city')
-    .where({ status: 'active', protected_until: db.command.lte(nowMs + withinMs) })
+    .where({
+      status: 'active',
+      protected_until: _.and([_.gt(nowMs), _.lte(nowMs + withinMs)]),
+    })
     .limit(CLOUDBASE_MAX_LIMIT)
     .get<StoredDoc<CityDoc>>();
   return res.data

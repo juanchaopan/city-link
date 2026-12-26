@@ -20,7 +20,6 @@ import {
   isOrthogonalBorderEntry,
   isValidBorderCell,
   MAX_BORDER_CELL,
-  mergeBorderCellRanges,
   MIN_BORDER_CELL,
   oppositeEdge,
 } from './border-rules';
@@ -252,17 +251,6 @@ describe('border-rules: 5×4 净空、1 格干线缓冲与可建格区间计算'
       { start: 10, end: 26 },
       { start: 34, end: 40 },
     ]);
-  });
-
-  it('合并相邻和重叠闭区间并过滤非法区间', () => {
-    expect(
-      mergeBorderCellRanges([
-        { start: 20, end: 30 },
-        { start: 10, end: 15 },
-        { start: 16, end: 22 },
-        { start: 50, end: 40 },
-      ]),
-    ).toEqual([{ start: 10, end: 30 }]);
   });
 });
 

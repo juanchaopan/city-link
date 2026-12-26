@@ -12,6 +12,7 @@ import {
   computeInitialDeadline,
   computeNextDueAtForPair,
   computeSavedRemainingOnConnect,
+  computeUnfreezeDeadline,
   createEmptyVerifiedState,
   decodeVerifiedState,
   isNeighborRequestingUs,
@@ -22,8 +23,9 @@ import {
   type BorderPortDueInput,
   type VerifiedCityState,
 } from '@city-link/sim';
+import type { PlayerDoc } from '../../identity';
 import { AppError } from '../../shared';
-import type { SlotDoc, WorldService } from '../../world';
+import { resolveAdjacentSlotEdge, type SlotDoc, type WorldService } from '../../world';
 import type {
   BorderPairDoc,
   BorderPortDoc,
@@ -57,6 +59,25 @@ export const EMPTY_BORDER_EFFECTS: BorderSideEffects = {
   runningPortUpdate: null,
   promoteCityId: null,
 };
+
+/** 校验玩家账号在用、城市归属本人且处于在用状态，返回该城市文档。 */
+export async function requireOwnedActiveCity(
+  repository: CityRepository,
+  player: Pick<PlayerDoc, 'id' | 'status'>,
+  cityId: string,
+): Promise<CityDoc> {
+  if (player.status !== 'active') {
+    throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
+  }
+  const city = await repository.findCityById(cityId);
+  if (city?.player_id !== player.id) {
+    throw new AppError('NOT_FOUND', '城市不存在');
+  }
+  if (city.status !== 'active') {
+    throw new AppError('CITY_ENDED', '城市已结束');
+  }
+  return city;
+}
 
 /** 读取已核数据文件：仅在首次同步或未登记文件路径时构造空城基线，sync_seq > 0 缺失文件必须抛 INTERNAL。 */
 export async function loadVerifiedStateOrEmpty(
@@ -104,25 +125,13 @@ export function isSameRunningPortRef(
   return ref?.pairId === target.pairId && ref.kind === target.kind && ref.side === target.side;
 }
 
-/** 根据全局网格坐标计算我方指向相邻位置的边方向（N/E/S/W）。 */
-export function resolveOurEdge(ourSlot: SlotDoc, neighborSlot: SlotDoc): EdgeDirection | null {
-  if (ourSlot.country_id !== neighborSlot.country_id) return null;
-  const dx = neighborSlot.gx - ourSlot.gx;
-  const dy = neighborSlot.gy - ourSlot.gy;
-  if (dx === 0 && dy === -1) return 'N';
-  if (dx === 1 && dy === 0) return 'E';
-  if (dx === 0 && dy === 1) return 'S';
-  if (dx === -1 && dy === 0) return 'W';
-  return null;
-}
-
 /** 校验两位置是否为合法边界邻居（同地区四邻，或跨地区且存在 gateway 口岸）。 */
 export async function resolveValidBorderNeighbor(
   world: WorldService,
   ourSlot: SlotDoc,
   neighborSlot: SlotDoc,
 ): Promise<{ valid: boolean; ourEdge: EdgeDirection | null; gatewayId: string | null }> {
-  const ourEdge = resolveOurEdge(ourSlot, neighborSlot);
+  const ourEdge = resolveAdjacentSlotEdge(ourSlot, neighborSlot);
   if (!ourEdge) return { valid: false, ourEdge: null, gatewayId: null };
   if (ourSlot.region_id === neighborSlot.region_id) {
     return { valid: true, ourEdge, gatewayId: null };
@@ -334,6 +343,19 @@ export function recomputePairNextDueAt(
   return computeNextDueAtForPair(dueInput);
 }
 
+/** 按指定视角（side 与对应 city/neighborCity）重算整份 border_pair 的 next_due_at。 */
+export function recomputePairNextDueAtForSide(
+  pair: BorderPairDoc,
+  side: 'a' | 'b',
+  city: CityDoc | null,
+  neighborCity: CityDoc | null,
+  nowMs: number,
+): number | null {
+  const cityA = side === 'a' ? city : neighborCity;
+  const cityB = side === 'b' ? city : neighborCity;
+  return recomputePairNextDueAt(pair, cityA, cityB, nowMs);
+}
+
 /** 构造待处理线头信（固定主键 `${pairId}_${side}_${kind}`，kind 为 `border_stub`）。 */
 export function buildLineHeadMail(params: {
   pairId: string;
@@ -475,6 +497,61 @@ export function applyPortSideConnected(params: {
   });
 }
 
+/** 将已克隆的 frozen 侧解冻恢复为 `running` 并按保留剩余时间重算期限（非 frozen 返回 false）。 */
+export function applyPortSideUnfrozen(sideDoc: BorderPortSideDoc, nowMs: number): boolean {
+  if (sideDoc.state !== 'frozen') return false;
+  sideDoc.state = 'running';
+  sideDoc.deadline = computeUnfreezeDeadline(sideDoc.remaining ?? null, nowMs);
+  sideDoc.freeze_until = null;
+  sideDoc.remaining = null;
+  sideDoc.connect_construction = null;
+  sideDoc.connect_finish = null;
+  return true;
+}
+
+/** 在已克隆的 sideDoc 上将目标侧置为 `running` 并写入初始期限，返回 deadline、线头信与 running_port 副作用。 */
+export function applyPortSideStarted(params: {
+  pairId: string;
+  kind: BorderPortKind;
+  side: 'a' | 'b';
+  cell: number;
+  sideDoc: BorderPortSideDoc;
+  targetCity: CityDoc;
+  startAt: number;
+  nowMs: number;
+}): Pick<BorderSideEffects, 'lineHeadMail' | 'runningPortUpdate'> & { deadline: number } {
+  const { pairId, kind, side, cell, sideDoc, targetCity, startAt, nowMs } = params;
+  const initDeadline = computeInitialDeadline({
+    startAt,
+    since: sideDoc.since ?? nowMs,
+    lastMatchedAt: sideDoc.last_matched_at ?? null,
+    lastRemaining: sideDoc.last_remaining ?? null,
+  });
+  sideDoc.state = 'running';
+  sideDoc.deadline = initDeadline.deadline;
+  sideDoc.notified = 0;
+
+  const ref: RunningPortRef = { pairId, kind, side };
+  return {
+    deadline: initDeadline.deadline,
+    runningPortUpdate: isSameRunningPortRef(targetCity.running_port, ref)
+      ? null
+      : { targetCityId: targetCity.id, expectedRunningPort: null, nextRunningPort: ref },
+    lineHeadMail: {
+      mail: buildLineHeadMail({
+        pairId,
+        targetSide: side,
+        kind,
+        cell,
+        deadline: initDeadline.deadline,
+        recipientCity: targetCity,
+        nowMs,
+      }),
+      recipientCityId: targetCity.id,
+    },
+  };
+}
+
 /** 若目标城市已满足 4 时刻起点且无其他在走期限，将目标侧置为 `running` 并返回线头信与 running_port 副作用。 */
 export function startSideDeadlineIfReady(params: {
   pairId: string;
@@ -506,34 +583,17 @@ export function startSideDeadlineIfReady(params: {
     targetDoc.deadline = null;
     return { lineHeadMail: null, runningPortUpdate: null };
   }
-  const initDeadline = computeInitialDeadline({
+  const { lineHeadMail, runningPortUpdate } = applyPortSideStarted({
+    pairId,
+    kind,
+    side: targetSide,
+    cell,
+    sideDoc: targetDoc,
+    targetCity,
     startAt: startRes.startAt,
-    since: targetDoc.since ?? nowMs,
-    lastMatchedAt: targetDoc.last_matched_at ?? null,
-    lastRemaining: targetDoc.last_remaining ?? null,
+    nowMs,
   });
-  targetDoc.state = 'running';
-  targetDoc.deadline = initDeadline.deadline;
-  targetDoc.notified = 0;
-
-  const ref: RunningPortRef = { pairId, kind, side: targetSide };
-  return {
-    runningPortUpdate: isSameRunningPortRef(targetCity.running_port, ref)
-      ? null
-      : { targetCityId: targetCity.id, expectedRunningPort: null, nextRunningPort: ref },
-    lineHeadMail: {
-      mail: buildLineHeadMail({
-        pairId,
-        targetSide,
-        kind,
-        cell,
-        deadline: initDeadline.deadline,
-        recipientCity: targetCity,
-        nowMs,
-      }),
-      recipientCityId: targetCity.id,
-    },
-  };
+  return { lineHeadMail, runningPortUpdate };
 }
 
 interface QueuedCandidate {
@@ -573,33 +633,44 @@ function findEarliestQueuedCandidate(
 }
 
 function buildPromotedPairPayload(params: {
-  freshPair: BorderPairDoc;
+  pair: BorderPairDoc;
   candidate: QueuedCandidate;
   city: CityDoc;
   neighborCity: CityDoc | null;
   startAt: number;
   nowMs: number;
-}): { nextPair: BorderPairDoc; deadline: number; cell: number } | null {
-  const { freshPair, candidate, city, neighborCity, startAt, nowMs } = params;
-  const nextPair = structuredClone(freshPair);
-  nextPair.version = freshPair.version + 1;
+}): {
+  nextPair: BorderPairDoc;
+  lineHeadMail: BorderSideEffects['lineHeadMail'];
+  runningPortUpdate: BorderSideEffects['runningPortUpdate'];
+} | null {
+  const { pair, candidate, city, neighborCity, startAt, nowMs } = params;
+  const nextPair = structuredClone(pair);
+  nextPair.version = pair.version + 1;
   const nextPort = nextPair.ports[candidate.kind];
   if (!nextPort) return null;
-  const nextOur = getSideDoc(nextPort, candidate.side);
-  const initDeadline = computeInitialDeadline({
+  const started = applyPortSideStarted({
+    pairId: pair.id,
+    kind: candidate.kind,
+    side: candidate.side,
+    cell: nextPort.cell,
+    sideDoc: getSideDoc(nextPort, candidate.side),
+    targetCity: city,
     startAt,
-    since: nextOur.since ?? nowMs,
-    lastMatchedAt: nextOur.last_matched_at ?? null,
-    lastRemaining: nextOur.last_remaining ?? null,
+    nowMs,
   });
-  nextOur.state = 'running';
-  nextOur.deadline = initDeadline.deadline;
-  nextOur.notified = 0;
-
-  const cityA = candidate.side === 'a' ? city : neighborCity;
-  const cityB = candidate.side === 'b' ? city : neighborCity;
-  nextPair.next_due_at = recomputePairNextDueAt(nextPair, cityA, cityB, nowMs);
-  return { nextPair, deadline: initDeadline.deadline, cell: nextPort.cell };
+  nextPair.next_due_at = recomputePairNextDueAtForSide(
+    nextPair,
+    candidate.side,
+    city,
+    neighborCity,
+    nowMs,
+  );
+  return {
+    nextPair,
+    lineHeadMail: started.lineHeadMail,
+    runningPortUpdate: started.runningPortUpdate,
+  };
 }
 
 async function tryPromoteSingleQueuedCandidate(params: {
@@ -609,17 +680,17 @@ async function tryPromoteSingleQueuedCandidate(params: {
   nowMs: number;
 }): Promise<'promoted' | 'retry' | 'stop'> {
   const { repository, city, candidate, nowMs } = params;
-  const freshPair = await repository.findBorderPairById(candidate.pair.id);
-  const port = freshPair?.ports[candidate.kind];
-  if (!freshPair || !port) return 'retry';
+  const pair = candidate.pair;
+  const port = pair.ports[candidate.kind];
+  if (!port) return 'retry';
   const ourDoc = getSideDoc(port, candidate.side);
   if (ourDoc.state !== 'queued') return 'retry';
 
   const otherSide = otherSideOf(candidate.side);
-  const neighborCityId = otherSide === 'a' ? freshPair.city_a : freshPair.city_b;
+  const neighborCityId = otherSide === 'a' ? pair.city_a : pair.city_b;
   const neighborCity = neighborCityId ? await repository.findCityById(neighborCityId) : null;
   const startRes = evaluateSideDeadlineStart({
-    pairId: freshPair.id,
+    pairId: pair.id,
     kind: candidate.kind,
     side: candidate.side,
     targetDoc: ourDoc,
@@ -631,7 +702,7 @@ async function tryPromoteSingleQueuedCandidate(params: {
   if (!startRes.ready) return 'stop';
 
   const built = buildPromotedPairPayload({
-    freshPair,
+    pair,
     candidate,
     city,
     neighborCity,
@@ -641,27 +712,12 @@ async function tryPromoteSingleQueuedCandidate(params: {
   if (!built) return 'stop';
 
   const txRes = await repository.updateBorderPairSystemTx({
-    pairId: freshPair.id,
-    expectedVersion: freshPair.version,
+    pairId: pair.id,
+    expectedVersion: pair.version,
     nextPair: built.nextPair,
     notifyCityIds: [city.id],
-    lineHeadMail: {
-      mail: buildLineHeadMail({
-        pairId: freshPair.id,
-        targetSide: candidate.side,
-        kind: candidate.kind,
-        cell: built.cell,
-        deadline: built.deadline,
-        recipientCity: city,
-        nowMs,
-      }),
-      recipientCityId: city.id,
-    },
-    runningPortUpdate: {
-      targetCityId: city.id,
-      expectedRunningPort: null,
-      nextRunningPort: { pairId: freshPair.id, kind: candidate.kind, side: candidate.side },
-    },
+    lineHeadMail: built.lineHeadMail,
+    runningPortUpdate: built.runningPortUpdate,
   });
   return txRes.status === 'committed' ? 'promoted' : 'retry';
 }

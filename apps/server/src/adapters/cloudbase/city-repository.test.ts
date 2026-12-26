@@ -1051,8 +1051,14 @@ describe('云开发 city 仓储', () => {
       (await repo.listActiveCitiesWithBankruptDeadlineBefore(5_000, 2_000)).map((c) => c.id),
     ).toEqual(['p1_1']);
     expect(
+      (await repo.listActiveCitiesWithBankruptDeadlineBefore(5_000, 4_000)).map((c) => c.id),
+    ).toEqual([]);
+    expect(
       (await repo.listActiveCitiesWithProtectionEndingSoon(2_000, 4_000)).map((c) => c.id),
     ).toEqual(['p1_1']);
+    expect(
+      (await repo.listActiveCitiesWithProtectionEndingSoon(5_000, 4_000)).map((c) => c.id),
+    ).toEqual([]);
     await repo.markCityBankruptNotified('p1_1');
     expect(getTable('city').get('p1_1')?.bankrupt_notified).toBe(true);
 

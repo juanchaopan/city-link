@@ -13,19 +13,16 @@ import type {
   RoadGrade,
   SyncBuilding,
   SyncFacilityObject,
-  SyncRailSegment,
-  SyncRoadSegment,
 } from '@city-link/protocol';
 import { getBorderTileIndex } from './border-rules';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
-import { crossingDiagonal } from './rail-network';
+import { addToGroup } from './grouping';
+import { crossingDiagonal, forEachPathEdge, tileEdgeKey } from './rail-network';
 import { ROAD_DIR8_DX, ROAD_DIR8_DY } from './road-graph';
-import { listRailSegments, listRoadSegments, SIM_MAP_SIZE, SIM_TILE_COUNT } from './sim-state';
+import { listRoadSegments, SIM_MAP_SIZE, SIM_TILE_COUNT } from './sim-state';
 import type { CitySimState } from './sim-state';
 import { tileIndexOf, tileXOf, tileYOf } from './terrain-view';
-
-const TILE_KEY_SPAN = 0x10000;
 
 /** 供边界连通计算使用的道路段精简输入（兼容 `SyncRoadSegment` 与 `RoadSegmentView`）。 */
 export interface BorderRoadSegmentInput {
@@ -67,8 +64,8 @@ export interface MainRoadComponentsInput {
 
 /** 主路网连通分片与人口分布输出。 */
 export interface MainRoadComponentsResult {
-  /** 普通路面格索引 → 1-based 分片编号。 */
-  readonly componentByTile: ReadonlyMap<number, number>;
+  /** 普通路面格索引（0..65535）→ 1-based 分片编号（0 表示非普通路面格）。 */
+  readonly compGrid: Int32Array;
   /** 普通道路段编号 → 1-based 分片编号。 */
   readonly componentByRoadId: ReadonlyMap<number, number>;
   /** 分片编号 → 该片在用住宅总人口。 */
@@ -191,7 +188,6 @@ function expandNormalRoadNeighbors(
   cur: number,
   compId: number,
   state: {
-    readonly roadMask: Uint8Array;
     readonly compGrid: Int32Array;
     readonly queue: Int32Array;
     tail: number;
@@ -204,7 +200,7 @@ function expandNormalRoadNeighbors(
     const ny = cy + (ROAD_DIR8_DY[d] ?? 0);
     if (!isInGridBounds(nx, ny)) continue;
     const nTile = tileIndexOf(nx, ny);
-    if (state.roadMask[nTile] === 1 && state.compGrid[nTile] === 0) {
+    if (state.compGrid[nTile] === -1) {
       state.compGrid[nTile] = compId;
       state.queue[state.tail++] = nTile;
     }
@@ -214,11 +210,10 @@ function expandNormalRoadNeighbors(
 function bfsNormalRoadComponent(
   startTile: number,
   compId: number,
-  roadMask: Uint8Array,
   compGrid: Int32Array,
   queue: Int32Array,
 ): void {
-  const state = { roadMask, compGrid, queue, tail: 0 };
+  const state = { compGrid, queue, tail: 0 };
   let head = 0;
   compGrid[startTile] = compId;
   queue[state.tail++] = startTile;
@@ -275,29 +270,29 @@ function accumulateBuildingPopulations(
   return totalPopulation;
 }
 
-function buildNormalRoadTileMaps(
+function buildNormalRoadTileGrid(
   roads: readonly BorderRoadSegmentInput[],
   excludedRoadIds: ReadonlySet<number> | undefined,
   includeConstructing: boolean,
 ): {
-  readonly roadMask: Uint8Array;
+  readonly compGrid: Int32Array;
   readonly activeRoads: readonly BorderRoadSegmentInput[];
   readonly uniqueRoadTiles: readonly number[];
 } {
-  const roadMask = new Uint8Array(SIM_TILE_COUNT);
+  const compGrid = new Int32Array(SIM_TILE_COUNT);
   const activeRoads: BorderRoadSegmentInput[] = [];
   for (const road of roads) {
     if (!isNormalRoadOperational(road, excludedRoadIds, includeConstructing)) continue;
     activeRoads.push(road);
     for (const tile of road.tiles) {
-      if (tile >= 0 && tile < SIM_TILE_COUNT) roadMask[tile] = 1;
+      if (tile >= 0 && tile < SIM_TILE_COUNT) compGrid[tile] = -1;
     }
   }
   const uniqueRoadTiles: number[] = [];
   for (let tile = 0; tile < SIM_TILE_COUNT; tile++) {
-    if (roadMask[tile] === 1) uniqueRoadTiles.push(tile);
+    if (compGrid[tile] === -1) uniqueRoadTiles.push(tile);
   }
-  return { roadMask, activeRoads, uniqueRoadTiles };
+  return { compGrid, activeRoads, uniqueRoadTiles };
 }
 
 function resolveMainComponents(
@@ -319,19 +314,13 @@ function resolveMainComponents(
 }
 
 function buildRoadComponentIndexMaps(
-  uniqueRoadTiles: readonly number[],
   activeRoads: readonly BorderRoadSegmentInput[],
   compGrid: Int32Array,
   componentCount: number,
 ): {
-  readonly componentByTile: Map<number, number>;
   readonly componentByRoadId: Map<number, number>;
   readonly componentPopulation: Map<number, number>;
 } {
-  const componentByTile = new Map<number, number>();
-  for (const tile of uniqueRoadTiles) {
-    componentByTile.set(tile, compGrid[tile] ?? 0);
-  }
   const componentByRoadId = new Map<number, number>();
   for (const road of activeRoads) {
     const firstTile = road.tiles[0];
@@ -340,7 +329,7 @@ function buildRoadComponentIndexMaps(
   }
   const componentPopulation = new Map<number, number>();
   for (let cid = 1; cid <= componentCount; cid++) componentPopulation.set(cid, 0);
-  return { componentByTile, componentByRoadId, componentPopulation };
+  return { componentByRoadId, componentPopulation };
 }
 
 /**
@@ -351,22 +340,20 @@ function buildRoadComponentIndexMaps(
  */
 export function findMainRoadComponents(input: MainRoadComponentsInput): MainRoadComponentsResult {
   const includeConstructing = input.includeConstructingRoads ?? false;
-  const { roadMask, activeRoads, uniqueRoadTiles } = buildNormalRoadTileMaps(
+  const { compGrid, activeRoads, uniqueRoadTiles } = buildNormalRoadTileGrid(
     input.roads,
     input.excludedRoadIds,
     includeConstructing,
   );
-  const compGrid = new Int32Array(SIM_TILE_COUNT);
   const queue = new Int32Array(Math.max(1, uniqueRoadTiles.length));
   let componentCount = 0;
   for (const tile of uniqueRoadTiles) {
-    if (compGrid[tile] !== 0) continue;
+    if (compGrid[tile] !== -1) continue;
     componentCount += 1;
-    bfsNormalRoadComponent(tile, componentCount, roadMask, compGrid, queue);
+    bfsNormalRoadComponent(tile, componentCount, compGrid, queue);
   }
 
-  const { componentByTile, componentByRoadId, componentPopulation } = buildRoadComponentIndexMaps(
-    uniqueRoadTiles,
+  const { componentByRoadId, componentPopulation } = buildRoadComponentIndexMaps(
     activeRoads,
     compGrid,
     componentCount,
@@ -386,7 +373,7 @@ export function findMainRoadComponents(input: MainRoadComponentsInput): MainRoad
     mainComponentIds.has(compGrid[tile] ?? 0),
   );
   return {
-    componentByTile,
+    compGrid,
     componentByRoadId,
     componentPopulation,
     totalPopulation,
@@ -442,8 +429,7 @@ class DisjointSet {
 
 function forEachFacilityContactTile(
   fac: Pick<SyncFacilityObject, 'anchorX' | 'anchorY' | 'width' | 'depth'>,
-  includeInterior: boolean,
-  visit: (tile: number) => void,
+  visit: (tile: number, isPerimeter: boolean) => void,
 ): void {
   const x0 = Math.max(0, fac.anchorX - 1);
   const y0 = Math.max(0, fac.anchorY - 1);
@@ -454,8 +440,7 @@ function forEachFacilityContactTile(
       const outX = x < fac.anchorX || x >= fac.anchorX + fac.width;
       const outY = y < fac.anchorY || y >= fac.anchorY + fac.depth;
       if (outX && outY) continue;
-      if (!includeInterior && !outX && !outY) continue;
-      visit(tileIndexOf(x, y));
+      visit(tileIndexOf(x, y), outX || outY);
     }
   }
 }
@@ -480,10 +465,6 @@ interface TrunkNetworkGraph {
   readonly normalComponentsByRoot: ReadonlyMap<number, ReadonlySet<number>>;
 }
 
-function edgeKey(a: number, b: number): number {
-  return a < b ? a * TILE_KEY_SPAN + b : b * TILE_KEY_SPAN + a;
-}
-
 function unionSameLayerSegment(
   tiles: readonly number[],
   nodeIdx: number,
@@ -496,14 +477,12 @@ function unionSameLayerSegment(
     if (prev === undefined) tileOwner.set(tile, nodeIdx);
     else uf.union(prev, nodeIdx);
   }
-  for (let i = 1; i < tiles.length; i++) {
-    const a = tiles[i - 1] ?? 0;
-    const b = tiles[i] ?? 0;
-    edgeOwner.set(edgeKey(a, b), nodeIdx);
+  forEachPathEdge(tiles, (a, b) => {
+    edgeOwner.set(tileEdgeKey(a, b), nodeIdx);
     const cross = crossingDiagonal(a, b);
-    const crossOwner = cross ? edgeOwner.get(edgeKey(cross[0], cross[1])) : undefined;
+    const crossOwner = cross ? edgeOwner.get(tileEdgeKey(cross[0], cross[1])) : undefined;
     if (crossOwner !== undefined) uf.union(crossOwner, nodeIdx);
-  }
+  });
 }
 
 interface EndpointSpec {
@@ -548,9 +527,7 @@ function indexHighwayEndpoints(highways: readonly BorderRoadSegmentInput[]): {
     if (!seg) continue;
     for (const ep of collectSegmentEndpoints(seg.tiles, i)) {
       allEndpoints.push(ep);
-      const list = byTile.get(ep.tile);
-      if (list) list.push(ep);
-      else byTile.set(ep.tile, [ep]);
+      addToGroup(byTile, ep.tile, ep);
     }
   }
   return { byTile, allEndpoints };
@@ -613,7 +590,7 @@ function collectNormalComponentsByRoot(
 
 function buildHighwayNetworkGraph(
   input: EvaluateBorderPortMatchInput,
-  componentByTile: ReadonlyMap<number, number>,
+  compGrid: Int32Array,
 ): TrunkNetworkGraph {
   const includeConstructing = input.includeConstructing ?? false;
   const highways = input.roads.filter(
@@ -652,15 +629,15 @@ function buildHighwayNetworkGraph(
     const fac = bridges[b];
     if (!fac) continue;
     const facNode = highways.length + b;
-    forEachFacilityContactTile(fac, true, (tile) => {
+    forEachFacilityContactTile(fac, (tile) => {
       const gOwner = groundTileOwner.get(tile);
       if (gOwner !== undefined) uf.union(facNode, gOwner);
       const eOwner = elevTileOwner.get(tile);
       if (eOwner !== undefined) uf.union(facNode, eOwner);
       if (fac.subtype === 'ramp' && !tileToBridgeNode.has(tile))
         tileToBridgeNode.set(tile, facNode);
-      const normalComp = componentByTile.get(tile);
-      if (normalComp !== undefined) nodeNormalLinks.push([facNode, normalComp]);
+      const normalComp = compGrid[tile] ?? 0;
+      if (normalComp > 0) nodeNormalLinks.push([facNode, normalComp]);
     });
   }
   return {
@@ -673,7 +650,7 @@ function buildHighwayNetworkGraph(
 
 function buildRailNetworkGraph(
   input: EvaluateBorderPortMatchInput,
-  componentByTile: ReadonlyMap<number, number>,
+  compGrid: Int32Array,
 ): TrunkNetworkGraph {
   const includeConstructing = input.includeConstructing ?? false;
   const rails = input.rails.filter(
@@ -700,14 +677,14 @@ function buildRailNetworkGraph(
     const fac = stations[s];
     if (!fac) continue;
     const facNode = rails.length + s;
-    forEachFacilityContactTile(fac, true, (tile) => {
+    forEachFacilityContactTile(fac, (tile, isPerimeter) => {
       const rOwner = railTileOwner.get(tile);
       if (rOwner !== undefined) uf.union(facNode, rOwner);
       if (!tileToBridgeNode.has(tile)) tileToBridgeNode.set(tile, facNode);
-    });
-    forEachFacilityContactTile(fac, false, (tile) => {
-      const normalComp = componentByTile.get(tile);
-      if (normalComp !== undefined) nodeNormalLinks.push([facNode, normalComp]);
+      if (isPerimeter) {
+        const normalComp = compGrid[tile] ?? 0;
+        if (normalComp > 0) nodeNormalLinks.push([facNode, normalComp]);
+      }
     });
   }
   return {
@@ -817,32 +794,16 @@ export function evaluateBorderPortMatch(
       excludedRoadIds: input.excludedRoadIds,
       includeConstructingRoads: input.includeConstructing,
     });
-  const highwayGraph = buildHighwayNetworkGraph(input, mainRoadComponents.componentByTile);
-  const railGraph = buildRailNetworkGraph(input, mainRoadComponents.componentByTile);
-  const rawPorts = input.ports.map((query) =>
-    inspectSinglePort(
-      query,
-      query.kind === 'highway' ? highwayGraph : railGraph,
-      mainRoadComponents.mainComponentIds,
-    ),
-  );
-  return { mainRoadComponents, ports: finalizePortMatches(rawPorts) };
-}
-
-/** 从客户端 `CitySimState` 快速评估一组边界接口的连通情况。 */
-export function evaluateBorderPortMatchFromState(
-  state: CitySimState,
-  ports: readonly BorderPortConnectivityQuery[],
-  includeConstructing = false,
-): EvaluateBorderPortMatchResult {
-  return evaluateBorderPortMatch({
-    roads: listRoadSegments(state),
-    rails: listRailSegments(state),
-    objects: Array.from(state.facilities.values()),
-    buildings: Array.from(state.buildings.values()),
-    ports,
-    includeConstructing,
+  let highwayGraph: TrunkNetworkGraph | undefined;
+  let railGraph: TrunkNetworkGraph | undefined;
+  const rawPorts = input.ports.map((query) => {
+    const graph =
+      query.kind === 'highway'
+        ? (highwayGraph ??= buildHighwayNetworkGraph(input, mainRoadComponents.compGrid))
+        : (railGraph ??= buildRailNetworkGraph(input, mainRoadComponents.compGrid));
+    return inspectSinglePort(query, graph, mainRoadComponents.mainComponentIds);
   });
+  return { mainRoadComponents, ports: finalizePortMatches(rawPorts) };
 }
 
 /**
@@ -900,5 +861,3 @@ export function evaluateSplitStrikes(input: SplitStrikesInput): SplitStrikesResu
     populationSplitDetected: true,
   };
 }
-
-export type { SyncBuilding, SyncFacilityObject, SyncRailSegment, SyncRoadSegment };

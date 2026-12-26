@@ -338,7 +338,6 @@ export interface SystemBorderPairMutationTxInput {
     mailId: string;
     cityId: string;
     nowMs: number;
-    clearOwner?: boolean;
   } | null;
   noticeMail?: {
     mail: MailDoc;
@@ -438,7 +437,11 @@ export interface CityRepository {
   findCityInbox(cityId: string): Promise<CityInboxDoc | null>;
   findBorderPairById(pairId: string): Promise<BorderPairDoc | null>;
   listBorderPairsByCity(cityId: string): Promise<BorderPairDoc[]>;
-  backfillBorderPairCity(pairId: string, slotId: string, cityId: string): Promise<boolean>;
+  backfillBorderPairCity(
+    pairId: string,
+    slotId: string,
+    cityId: string,
+  ): Promise<BorderPairDoc | null>;
   deliverMoveInMailIdempotent(mail: MailDoc, neighborCityId: string): Promise<boolean>;
   upsertCitySnapshotIfNewer(
     snapshot: CitySnapshotDoc,

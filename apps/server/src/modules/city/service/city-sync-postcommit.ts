@@ -58,6 +58,8 @@ export interface ExecutePostCommitInput {
   plannedSummary: CitySummaryDoc | null;
   plannedSnapshot?: CitySnapshotDoc | null;
   ourSlot?: SlotDoc | null;
+  neighborSlotCache?: Map<string, SlotDoc | null>;
+  neighborVerifiedCache?: Map<string, VerifiedCityState>;
   serverNow: number;
 }
 
@@ -85,7 +87,7 @@ async function resolveSlotDoc(
 ): Promise<SlotDoc | null> {
   if (prefetched !== undefined) return prefetched;
   if (cache?.has(slotId)) return cache.get(slotId) ?? null;
-  const slot = (await deps.world.getSlotContext(slotId))?.slot ?? null;
+  const slot = await deps.world.findSlotById(slotId);
   cache?.set(slotId, slot);
   return slot;
 }
@@ -390,15 +392,17 @@ async function applyRecheckMutationWithRetry(params: {
 }): Promise<'done' | 'stale' | 'exhausted'> {
   const { deps, city, expectedSyncSeq, mutation, nowMs } = params;
   for (let attempt = 0; attempt < MAX_BORDER_TX_RETRIES; attempt += 1) {
-    const existingPair = await deps.repository.findBorderPairById(mutation.pairId);
+    const [existingPair, freshCity] = await Promise.all([
+      deps.repository.findBorderPairById(mutation.pairId),
+      deps.repository.findCityById(city.id),
+    ]);
     if (!existingPair) return 'done';
-    const freshCity = (await deps.repository.findCityById(city.id)) ?? city;
     const neighborCityId = mutation.side === 'a' ? existingPair.city_b : existingPair.city_a;
     const neighborCity = neighborCityId ? await deps.repository.findCityById(neighborCityId) : null;
     const built = buildPlannedRecheckMutationTx({
       existingPair,
       mutation,
-      city: freshCity,
+      city: freshCity ?? city,
       neighborCity,
       expectedSyncSeq,
       nowMs,
@@ -562,8 +566,8 @@ async function applyImmediateOpsStage(
   input: ExecutePostCommitInput,
   finalImmediateOps: LastBatchImmediateOpRecord[],
 ): Promise<{ stale: boolean; completed: boolean }> {
-  const neighborSlotCache = new Map<string, SlotDoc | null>();
-  const neighborVerifiedCache = new Map<string, VerifiedCityState>();
+  const neighborSlotCache = input.neighborSlotCache ?? new Map<string, SlotDoc | null>();
+  const neighborVerifiedCache = input.neighborVerifiedCache ?? new Map<string, VerifiedCityState>();
   let completed = true;
   for (let i = 0; i < finalImmediateOps.length; i += 1) {
     const op = finalImmediateOps[i];

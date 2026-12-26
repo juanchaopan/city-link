@@ -100,6 +100,7 @@ export interface WorldService {
   onCityCreated(input: OnCityCreatedInput): Promise<OnCityCreatedResult>;
   onCityEnded(regionId: string): Promise<void>;
   findGatewayBetweenSlots(slotA: string, slotB: string): Promise<GatewayDoc | null>;
+  findSlotById(slotId: string): Promise<SlotDoc | null>;
   getSlotContext(slotId: string): Promise<SlotContext | null>;
   getAdjacentSlots(slotId: string): Promise<SlotDoc[]>;
   getRegionNeighborSlots(slotId: string): Promise<RegionNeighborSlot[]>;
@@ -446,7 +447,8 @@ function collectRegionNeighborCoords(
   return candidates;
 }
 
-function directionFromSlotDelta(slot: SlotDoc, neighbor: SlotDoc): EdgeDirection | null {
+/** 根据全局网格坐标差计算我方指向相邻位置的边方向（N/E/S/W）。 */
+export function resolveAdjacentSlotEdge(slot: SlotDoc, neighbor: SlotDoc): EdgeDirection | null {
   if (slot.country_id !== neighbor.country_id) return null;
   const dx = neighbor.gx - slot.gx;
   const dy = neighbor.gy - slot.gy;
@@ -475,7 +477,7 @@ async function loadGatewayNeighborEntries(
   const entries: RegionNeighborSlot[] = [];
   for (const { gw, otherSlot } of otherSlots) {
     if (!otherSlot?.terrain_file_id) continue;
-    const edge = directionFromSlotDelta(slot, otherSlot);
+    const edge = resolveAdjacentSlotEdge(slot, otherSlot);
     if (!edge) continue;
     let region = regionCache.get(otherSlot.region_id);
     if (region === undefined) {
@@ -512,7 +514,7 @@ async function loadRegionNeighborSlots(
   const byEdge = new Map<EdgeDirection, RegionNeighborSlot>();
   for (const neighbor of sameRegionSlots) {
     if (neighbor.region_id !== slot.region_id) continue;
-    const edge = directionFromSlotDelta(slot, neighbor);
+    const edge = resolveAdjacentSlotEdge(slot, neighbor);
     if (edge) byEdge.set(edge, { edge, slot: neighbor });
   }
   for (const entry of gatewayEntries) {
@@ -571,6 +573,7 @@ export function createWorldService({
     },
     findGatewayBetweenSlots: (slotA, slotB) =>
       repository.findGatewayById(makeOrderedPairId(slotA, slotB)),
+    findSlotById: (slotId) => repository.findSlotById(slotId),
     getSlotContext: (slotId) => loadSlotContext(repository, slotId),
 
     async getAdjacentSlots(slotId) {

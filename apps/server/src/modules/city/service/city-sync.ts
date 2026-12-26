@@ -44,8 +44,9 @@ import type { PlayerDoc } from '../../identity';
 import { AppError, type IdGenerator } from '../../shared';
 import type { TerrainService } from '../../terrain';
 import type { OfflineClaimDraft, TradeService } from '../../trade';
-import type { SlotDoc } from '../../world';
+import { resolveAdjacentSlotEdge, type SlotDoc } from '../../world';
 import type {
+  BorderPairDoc,
   CityDoc,
   CityInboxDoc,
   CityRepository,
@@ -61,7 +62,6 @@ import {
   parsePairSides,
   toImmediateOpResult,
 } from './city-border';
-import { resolveOurEdge } from './city-border-helpers';
 import {
   recheckAllCityBorderPorts,
   type PlannedBorderRecheckMutation,
@@ -230,16 +230,53 @@ function hasEdgeRailTile(changes: SyncChanges): boolean {
   );
 }
 
+interface SyncAttemptBorderCache {
+  readonly neighborSlotCache: Map<string, SlotDoc | null>;
+  readonly neighborVerifiedCache: Map<string, VerifiedCityState>;
+  loadCityBorderPairs(): Promise<BorderPairDoc[]>;
+}
+
+function createSyncAttemptBorderCache(
+  repository: CityRepository,
+  cityId: string,
+): SyncAttemptBorderCache {
+  let pairsPromise: Promise<BorderPairDoc[]> | undefined;
+  return {
+    neighborSlotCache: new Map<string, SlotDoc | null>(),
+    neighborVerifiedCache: new Map<string, VerifiedCityState>(),
+    loadCityBorderPairs() {
+      pairsPromise ??= repository.listBorderPairsByCity(cityId);
+      return pairsPromise;
+    },
+  };
+}
+
+async function resolveNeighborSlotCached(
+  deps: SyncCityDeps,
+  slotId: string,
+  cache: Map<string, SlotDoc | null>,
+): Promise<SlotDoc | null> {
+  if (cache.has(slotId)) return cache.get(slotId) ?? null;
+  const slot = await deps.world.findSlotById(slotId);
+  cache.set(slotId, slot);
+  return slot;
+}
+
 async function addEdgeTileForNeighborSlot(params: {
   deps: SyncCityDeps;
   ourSlot: SlotDoc;
   neighborSlotId: string;
   cell: number;
+  neighborSlotCache: Map<string, SlotDoc | null>;
   out: Set<number>;
 }): Promise<void> {
   if (!isValidBorderCell(params.cell)) return;
-  const neighborSlot = (await params.deps.world.getSlotContext(params.neighborSlotId))?.slot;
-  const edge = neighborSlot ? resolveOurEdge(params.ourSlot, neighborSlot) : null;
+  const neighborSlot = await resolveNeighborSlotCached(
+    params.deps,
+    params.neighborSlotId,
+    params.neighborSlotCache,
+  );
+  const edge = neighborSlot ? resolveAdjacentSlotEdge(params.ourSlot, neighborSlot) : null;
   if (edge) params.out.add(getBorderTileIndex(edge, params.cell));
 }
 
@@ -254,71 +291,74 @@ async function resolveRailOpBorderCell(
   return undefined;
 }
 
-async function collectExistingRailBorderTiles(
-  deps: SyncCityDeps,
-  cityId: string,
-  ourSlot: SlotDoc,
-  allowed: Set<number>,
-): Promise<void> {
-  const existingPairs = await deps.repository.listBorderPairsByCity(cityId);
+async function collectExistingRailBorderTiles(params: {
+  deps: SyncCityDeps;
+  borderCache: SyncAttemptBorderCache;
+  ourSlot: SlotDoc;
+  allowed: Set<number>;
+}): Promise<void> {
+  const existingPairs = await params.borderCache.loadCityBorderPairs();
   for (const pair of existingPairs) {
     if (!pair.ports.rail) continue;
-    const neighborSlotId = pair.slot_a === ourSlot.id ? pair.slot_b : pair.slot_a;
+    const neighborSlotId = pair.slot_a === params.ourSlot.id ? pair.slot_b : pair.slot_a;
     await addEdgeTileForNeighborSlot({
-      deps,
-      ourSlot,
+      deps: params.deps,
+      ourSlot: params.ourSlot,
       neighborSlotId,
       cell: pair.ports.rail.cell,
-      out: allowed,
+      neighborSlotCache: params.borderCache.neighborSlotCache,
+      out: params.allowed,
     });
   }
 }
 
-async function collectOpRailBorderTiles(
-  deps: SyncCityDeps,
-  ourSlot: SlotDoc,
-  immediateOps: readonly ImmediateOp[] | undefined,
-  allowed: Set<number>,
-): Promise<void> {
-  for (const op of immediateOps ?? []) {
+async function collectOpRailBorderTiles(params: {
+  deps: SyncCityDeps;
+  borderCache: SyncAttemptBorderCache;
+  ourSlot: SlotDoc;
+  immediateOps: readonly ImmediateOp[] | undefined;
+  allowed: Set<number>;
+}): Promise<void> {
+  for (const op of params.immediateOps ?? []) {
     if (op.kind !== 'rail') continue;
-    const parsed = parsePairSides(op.pairId, ourSlot.id);
+    const parsed = parsePairSides(op.pairId, params.ourSlot.id);
     if (!parsed) continue;
-    const cell = await resolveRailOpBorderCell(deps, op);
+    const cell = await resolveRailOpBorderCell(params.deps, op);
     if (cell === undefined) continue;
     await addEdgeTileForNeighborSlot({
-      deps,
-      ourSlot,
+      deps: params.deps,
+      ourSlot: params.ourSlot,
       neighborSlotId: parsed.neighborSlotId,
       cell,
-      out: allowed,
+      neighborSlotCache: params.borderCache.neighborSlotCache,
+      out: params.allowed,
     });
   }
 }
 
 async function collectAllowedBorderRailTiles(params: {
   deps: SyncCityDeps;
-  city: CityDoc;
+  borderCache: SyncAttemptBorderCache;
   ourSlot: SlotDoc | null;
   changes: SyncChanges;
   immediateOps?: readonly ImmediateOp[];
 }): Promise<ReadonlySet<number> | undefined> {
-  const { deps, city, ourSlot, changes, immediateOps } = params;
+  const { deps, borderCache, ourSlot, changes, immediateOps } = params;
   if (!ourSlot || !hasEdgeRailTile(changes)) return undefined;
   const allowed = new Set<number>();
-  await collectExistingRailBorderTiles(deps, city.id, ourSlot, allowed);
-  await collectOpRailBorderTiles(deps, ourSlot, immediateOps, allowed);
+  await collectExistingRailBorderTiles({ deps, borderCache, ourSlot, allowed });
+  await collectOpRailBorderTiles({ deps, borderCache, ourSlot, immediateOps, allowed });
   return allowed.size > 0 ? allowed : undefined;
 }
 
 async function collectServerCancelledConstructionIds(
-  repository: CityRepository,
+  borderCache: SyncAttemptBorderCache,
   cityId: string,
   clientIds: readonly number[],
 ): Promise<ReadonlySet<number>> {
   const confirmed = new Set<number>();
   if (clientIds.length === 0) return confirmed;
-  const pairs = await repository.listBorderPairsByCity(cityId);
+  const pairs = await borderCache.loadCityBorderPairs();
   for (const pair of pairs) {
     const side: 'a' | 'b' = pair.city_a === cityId ? 'a' : 'b';
     for (const kind of ['highway', 'rail'] as const) {
@@ -490,6 +530,7 @@ async function loadTerrainViewIfNeeded(
 
 interface BaselineRebuildBatchParams {
   deps: SyncCityDeps;
+  borderCache: SyncAttemptBorderCache;
   city: CityDoc;
   player: PlayerDoc;
   inbox: CityInboxDoc | null;
@@ -580,7 +621,12 @@ async function computeBaselineRebuildBatch(
       trustedCreditsApplied: trustedBaseline?.trustedCreditsApplied,
     }),
     loadTerrainViewIfNeeded(deps, ourSlot, fullChanges),
-    collectAllowedBorderRailTiles({ deps, city, ourSlot, changes: fullChanges }),
+    collectAllowedBorderRailTiles({
+      deps,
+      borderCache: params.borderCache,
+      ourSlot,
+      changes: fullChanges,
+    }),
   ]);
 
   const rebuildRes = verifyBaselineRebuild({
@@ -619,6 +665,7 @@ async function computeBaselineRebuildBatch(
 
 interface BatchVerificationParams {
   deps: SyncCityDeps;
+  borderCache: SyncAttemptBorderCache;
   city: CityDoc;
   inbox: CityInboxDoc | null;
   ourSlot: SlotDoc | null;
@@ -631,7 +678,7 @@ interface BatchVerificationParams {
 }
 
 async function loadBatchVerifyInputs(params: BatchVerificationParams, nextCreditsApplied: number) {
-  const { deps, city, ourSlot, request } = params;
+  const { deps, borderCache, city, ourSlot, request } = params;
   const [
     newlyAppliedCredits,
     adSpeedups,
@@ -644,14 +691,14 @@ async function loadBatchVerifyInputs(params: BatchVerificationParams, nextCredit
       : Promise.resolve([]),
     deps.trade.getConstructionAdSpeedups(city.id),
     collectServerCancelledConstructionIds(
-      deps.repository,
+      borderCache,
       city.id,
       request.changes.constructionsCancel.clientCancelledBorderConstructionIds,
     ),
     loadTerrainViewIfNeeded(deps, ourSlot, request.changes),
     collectAllowedBorderRailTiles({
       deps,
-      city,
+      borderCache,
       ourSlot,
       changes: request.changes,
       immediateOps: request.immediateOps,
@@ -778,6 +825,7 @@ function buildImmediateOpRecord(params: {
 
 async function planImmediateOps(params: {
   deps: SyncCityDeps;
+  borderCache: SyncAttemptBorderCache;
   city: CityDoc;
   request: CitySyncRequest;
   nextVerifiedState: VerifiedCityState;
@@ -786,8 +834,7 @@ async function planImmediateOps(params: {
 }): Promise<LastBatchImmediateOpRecord[]> {
   const ops = params.request.immediateOps ?? [];
   const planned: LastBatchImmediateOpRecord[] = [];
-  const neighborSlotCache = new Map<string, SlotDoc | null>();
-  const neighborVerifiedCache = new Map<string, VerifiedCityState>();
+  const { neighborSlotCache, neighborVerifiedCache } = params.borderCache;
 
   for (const op of ops) {
     const existingPair = await params.deps.repository.findBorderPairById(op.pairId);
@@ -987,6 +1034,7 @@ async function refreshRegionSaleCaps(
 
 interface BuildSyncPlanParams {
   deps: SyncCityDeps;
+  borderCache: SyncAttemptBorderCache;
   city: CityDoc;
   player: PlayerDoc;
   request: CitySyncRequest;
@@ -1095,31 +1143,20 @@ async function runBorderRecheckIfNeeded(params: {
     acceptedImmediateOps: plannedImmediateOps,
     deadlinePaused,
     serverNow: base.serverNow,
+    loadCityBorderPairs: () => base.borderCache.loadCityBorderPairs(),
   });
 }
 
 async function buildSyncPlan(params: BuildSyncPlanParams): Promise<SyncPlan> {
-  const { deps, city, player, request, inbox, prevVerified, ourSlot, cityClimate, clockOrigin } =
-    params;
-  const serverNow = params.serverNow;
+  const { deps, borderCache, city, player, request, ourSlot, clockOrigin, serverNow } = params;
   const effectiveBudgetByService = resolveEffectiveBudgetByService(city, request);
   const gameDate = computeGameDate(clockOrigin, serverNow);
   const prevGameDate = computeGameDate(clockOrigin, city.last_sync_at);
-  const batch = await computeBatchVerification({
-    deps,
-    city,
-    inbox,
-    ourSlot,
-    cityClimate,
-    effectiveBudgetByService,
-    player,
-    request,
-    prevVerified,
-    serverNow,
-  });
+  const batch = await computeBatchVerification({ ...params, effectiveBudgetByService });
   const [plannedImmediateOps, verifiedAdGrants, regionResult, deadlinePaused] = await Promise.all([
     planImmediateOps({
       deps,
+      borderCache,
       city,
       request,
       nextVerifiedState: batch.nextVerifiedState,
@@ -1455,8 +1492,9 @@ async function uploadAndStampCity(params: {
   }
 }
 
-async function runPostStampCommitAndResponse(params: {
+interface PostStampCommitParams {
   deps: SyncCityDeps;
+  borderCache: SyncAttemptBorderCache;
   city: CityDoc;
   ourSlot: SlotDoc | null;
   input: SyncCityInput;
@@ -1466,8 +1504,12 @@ async function runPostStampCommitAndResponse(params: {
   uploadedFileId: string;
   cancelledIds: readonly number[];
   serverNow: number;
-}): Promise<CitySyncResult> {
-  const { deps, city, ourSlot, input, plan, nextSyncSeq, lastBatchResult, uploadedFileId } = params;
+}
+
+async function runPostStampCommitAndResponse(
+  params: PostStampCommitParams,
+): Promise<CitySyncResult> {
+  const { deps, borderCache, city, plan, nextSyncSeq, lastBatchResult } = params;
   const postOutcome = await executePostCommitWrites(deps, {
     city: {
       ...city,
@@ -1484,13 +1526,15 @@ async function runPostStampCommitAndResponse(params: {
     plannedRecheckMutations: plan.plannedRecheckMutations,
     plannedSummary: plan.plannedSummary,
     plannedSnapshot: plan.plannedSnapshot,
-    ourSlot,
+    ourSlot: params.ourSlot,
+    neighborSlotCache: borderCache.neighborSlotCache,
+    neighborVerifiedCache: borderCache.neighborVerifiedCache,
     serverNow: params.serverNow,
   });
   await runBestEffortCleanupAndAudit({
     deps,
     city,
-    nextVerifiedFileId: uploadedFileId,
+    nextVerifiedFileId: params.uploadedFileId,
     plan,
     serverNow: params.serverNow,
   });
@@ -1500,25 +1544,26 @@ async function runPostStampCommitAndResponse(params: {
   return buildSyncSuccessResponse({
     deps,
     city,
-    playerId: input.player.id,
+    playerId: params.input.player.id,
     stampedSeq: nextSyncSeq,
     plan,
     adResults: postOutcome.adResults,
     finalImmediateOps: postOutcome.finalImmediateOps,
-    input,
+    input: params.input,
     serverNow: params.serverNow,
   });
 }
 
 async function stampAndCommitSync(params: {
   deps: SyncCityDeps;
+  borderCache: SyncAttemptBorderCache;
   city: CityDoc;
   ourSlot: SlotDoc | null;
   input: SyncCityInput;
   plan: SyncPlan;
   serverNow: number;
 }): Promise<CitySyncResult | 'retry'> {
-  const { deps, city, ourSlot, input, plan, serverNow } = params;
+  const { deps, borderCache, city, ourSlot, input, plan, serverNow } = params;
   const nextSyncSeq = city.sync_seq + 1;
   const cancelledIds =
     input.request.changes.constructionsCancel.clientCancelledBorderConstructionIds;
@@ -1544,6 +1589,7 @@ async function stampAndCommitSync(params: {
   }
   return runPostStampCommitAndResponse({
     deps,
+    borderCache,
     city,
     ourSlot,
     input,
@@ -1612,8 +1658,10 @@ async function executeSingleSyncAttempt(
     deps.repository.findCitySnapshotsByIds([city.id]),
   ]);
   const ctxFields = extractSyncContextFields(deps, city, slotCtx, snapshots);
+  const borderCache = createSyncAttemptBorderCache(deps.repository, city.id);
   const plan = await buildSyncPlan({
     deps,
+    borderCache,
     city,
     player: input.player,
     request: input.request,
@@ -1623,7 +1671,15 @@ async function executeSingleSyncAttempt(
     hadPendingPostCommit,
     serverNow,
   });
-  return stampAndCommitSync({ deps, city, ourSlot: ctxFields.ourSlot, input, plan, serverNow });
+  return stampAndCommitSync({
+    deps,
+    borderCache,
+    city,
+    ourSlot: ctxFields.ourSlot,
+    input,
+    plan,
+    serverNow,
+  });
 }
 
 /**

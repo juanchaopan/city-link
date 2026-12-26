@@ -1,10 +1,5 @@
 import type { BorderPortKind } from '@city-link/protocol';
-import {
-  computeInitialDeadline,
-  computeUnfreezeDeadline,
-  isDeadlineExpiredAfterGrace,
-  isNeighborRequestingUs,
-} from '@city-link/sim';
+import { isDeadlineExpiredAfterGrace, isNeighborRequestingUs } from '@city-link/sim';
 import type {
   BankruptDeadlineNotifyCandidate,
   BorderDeadlineNotifyCandidate,
@@ -27,7 +22,8 @@ import type {
 } from '../repository/city-repository';
 import {
   applyPortSideConnected,
-  buildLineHeadMail,
+  applyPortSideStarted,
+  applyPortSideUnfrozen,
   buildNoticeMail,
   evaluateSideDeadlineStart,
   getSideDoc,
@@ -35,6 +31,7 @@ import {
   otherSideOf,
   promoteNextQueuedPortForCity,
   recomputePairNextDueAt,
+  recomputePairNextDueAtForSide,
 } from './city-border-helpers';
 
 const MAX_DUE_PAIRS_PER_TICK = 50;
@@ -67,22 +64,57 @@ function addDeltaToRunningSides(pair: BorderPairDoc, deltaMs: number): boolean {
   return changed;
 }
 
-async function extendSingleRunningPairWithRetry(
+async function loadCitiesMapForPairs(
   repository: CityRepository,
-  pairId: string,
-  deltaMs: number,
-  nowMs: number,
-): Promise<boolean> {
+  pairs: readonly BorderPairDoc[],
+): Promise<Map<string, CityDoc>> {
+  const cityIds = new Set<string>();
+  for (const pair of pairs) {
+    if (pair.city_a) cityIds.add(pair.city_a);
+    if (pair.city_b) cityIds.add(pair.city_b);
+  }
+  const cities = cityIds.size > 0 ? await repository.findCitiesByIds(Array.from(cityIds)) : [];
+  return new Map<string, CityDoc>(cities.map((c) => [c.id, c]));
+}
+
+async function resolvePairCitiesForExtend(
+  repository: CityRepository,
+  pair: BorderPairDoc,
+  cityById: ReadonlyMap<string, CityDoc>,
+  useCache: boolean,
+): Promise<[CityDoc | null, CityDoc | null]> {
+  if (useCache) {
+    return [
+      pair.city_a ? (cityById.get(pair.city_a) ?? null) : null,
+      pair.city_b ? (cityById.get(pair.city_b) ?? null) : null,
+    ];
+  }
+  return Promise.all([
+    pair.city_a ? repository.findCityById(pair.city_a) : Promise.resolve(null),
+    pair.city_b ? repository.findCityById(pair.city_b) : Promise.resolve(null),
+  ]);
+}
+
+async function extendSingleRunningPairWithRetry(params: {
+  repository: CityRepository;
+  initialPair: BorderPairDoc;
+  cityById: ReadonlyMap<string, CityDoc>;
+  deltaMs: number;
+  nowMs: number;
+}): Promise<boolean> {
+  const { repository, initialPair, cityById, deltaMs, nowMs } = params;
   for (let attempt = 0; attempt < MAX_SYSTEM_TX_RETRIES; attempt += 1) {
-    const pair = await repository.findBorderPairById(pairId);
+    const pair = attempt === 0 ? initialPair : await repository.findBorderPairById(initialPair.id);
     if (!pair) return false;
     const nextPair = structuredClone(pair);
     if (!addDeltaToRunningSides(nextPair, deltaMs)) return false;
 
-    const [cityA, cityB] = await Promise.all([
-      pair.city_a ? repository.findCityById(pair.city_a) : Promise.resolve(null),
-      pair.city_b ? repository.findCityById(pair.city_b) : Promise.resolve(null),
-    ]);
+    const [cityA, cityB] = await resolvePairCitiesForExtend(
+      repository,
+      pair,
+      cityById,
+      attempt === 0,
+    );
     nextPair.version = pair.version + 1;
     nextPair.next_due_at = recomputePairNextDueAt(nextPair, cityA, cityB, nowMs);
     const res = await repository.updateBorderPairSystemTx({
@@ -102,9 +134,19 @@ async function extendAllRunningBorderDeadlines(
 ): Promise<number> {
   if (deltaMs <= 0) return 0;
   const pairs = await repository.listRunningBorderPairs();
+  if (pairs.length === 0) return 0;
+  const cityById = await loadCitiesMapForPairs(repository, pairs);
   let extended = 0;
   for (const pair of pairs) {
-    if (await extendSingleRunningPairWithRetry(repository, pair.id, deltaMs, nowMs)) {
+    if (
+      await extendSingleRunningPairWithRetry({
+        repository,
+        initialPair: pair,
+        cityById,
+        deltaMs,
+        nowMs,
+      })
+    ) {
       extended += 1;
     }
   }
@@ -118,15 +160,23 @@ interface TickSideParams {
   side: 'a' | 'b';
   city: CityDoc;
   neighborCity: CityDoc | null;
+  cityById: Map<string, CityDoc>;
   nowMs: number;
 }
 
-async function completeFrozenPortInTick(params: TickSideParams): Promise<boolean> {
-  const { repository, pair, kind, side, city, neighborCity, nowMs } = params;
+interface TickSideOutcome {
+  acted: boolean;
+  nextPair?: BorderPairDoc;
+}
+
+const NO_TICK_ACTION: TickSideOutcome = { acted: false };
+
+async function completeFrozenPortInTick(params: TickSideParams): Promise<TickSideOutcome> {
+  const { repository, pair, kind, side, city, neighborCity, cityById, nowMs } = params;
   const nextPair = structuredClone(pair);
   nextPair.version = pair.version + 1;
   const nextPort = nextPair.ports[kind];
-  if (!nextPort) return false;
+  if (!nextPort) return NO_TICK_ACTION;
 
   const effects = applyPortSideConnected({
     pairId: pair.id,
@@ -138,9 +188,7 @@ async function completeFrozenPortInTick(params: TickSideParams): Promise<boolean
     noticeSuffix: String(nowMs),
     nowMs,
   });
-  const cityA = side === 'a' ? city : neighborCity;
-  const cityB = side === 'b' ? city : neighborCity;
-  nextPair.next_due_at = recomputePairNextDueAt(nextPair, cityA, cityB, nowMs);
+  nextPair.next_due_at = recomputePairNextDueAtForSide(nextPair, side, city, neighborCity, nowMs);
 
   const notifyCityIds = [city.id];
   if (neighborCity?.status === 'active') notifyCityIds.push(neighborCity.id);
@@ -154,30 +202,27 @@ async function completeFrozenPortInTick(params: TickSideParams): Promise<boolean
     noticeMail: effects.noticeMail,
     runningPortUpdate: effects.runningPortUpdate,
   });
-  if (res.status !== 'committed') return false;
+  if (res.status !== 'committed') return NO_TICK_ACTION;
+  if (effects.runningPortUpdate) {
+    cityById.set(city.id, { ...city, running_port: effects.runningPortUpdate.nextRunningPort });
+  }
   if (effects.promoteCityId) {
     await promoteNextQueuedPortForCity(repository, effects.promoteCityId, nowMs);
+    const refreshed = await repository.findCityById(city.id);
+    if (refreshed) cityById.set(city.id, refreshed);
   }
-  return true;
+  return { acted: true, nextPair: res.pair };
 }
 
-async function unfreezeTimedOutPortInTick(params: TickSideParams): Promise<boolean> {
+async function unfreezeTimedOutPortInTick(params: TickSideParams): Promise<TickSideOutcome> {
   const { repository, pair, kind, side, city, neighborCity, nowMs } = params;
   const nextPair = structuredClone(pair);
   nextPair.version = pair.version + 1;
   const nextPort = nextPair.ports[kind];
-  if (!nextPort) return false;
-  const nextOur = getSideDoc(nextPort, side);
-  nextOur.state = 'running';
-  nextOur.deadline = computeUnfreezeDeadline(nextOur.remaining ?? null, nowMs);
-  nextOur.freeze_until = null;
-  nextOur.remaining = null;
-  nextOur.connect_construction = null;
-  nextOur.connect_finish = null;
-
-  const cityA = side === 'a' ? city : neighborCity;
-  const cityB = side === 'b' ? city : neighborCity;
-  nextPair.next_due_at = recomputePairNextDueAt(nextPair, cityA, cityB, nowMs);
+  if (!nextPort || !applyPortSideUnfrozen(getSideDoc(nextPort, side), nowMs)) {
+    return NO_TICK_ACTION;
+  }
+  nextPair.next_due_at = recomputePairNextDueAtForSide(nextPair, side, city, neighborCity, nowMs);
 
   const res = await repository.updateBorderPairSystemTx({
     pairId: pair.id,
@@ -185,21 +230,21 @@ async function unfreezeTimedOutPortInTick(params: TickSideParams): Promise<boole
     nextPair,
     notifyCityIds: [city.id],
   });
-  return res.status === 'committed';
+  return res.status === 'committed' ? { acted: true, nextPair: res.pair } : NO_TICK_ACTION;
 }
 
-async function handleFrozenPortInTick(params: TickSideParams): Promise<boolean> {
+async function handleFrozenPortInTick(params: TickSideParams): Promise<TickSideOutcome> {
   const port = params.pair.ports[params.kind];
-  if (!port) return false;
+  if (!port) return NO_TICK_ACTION;
   const ourDoc = getSideDoc(port, params.side);
-  if (ourDoc.state !== 'frozen') return false;
+  if (ourDoc.state !== 'frozen') return NO_TICK_ACTION;
   if (ourDoc.connect_finish != null && params.nowMs >= ourDoc.connect_finish) {
     return completeFrozenPortInTick(params);
   }
   if (ourDoc.freeze_until != null && params.nowMs >= ourDoc.freeze_until) {
     return unfreezeTimedOutPortInTick(params);
   }
-  return false;
+  return NO_TICK_ACTION;
 }
 
 function buildLegacyStubNoticeForTick(params: {
@@ -229,97 +274,83 @@ function buildLegacyStubNoticeForTick(params: {
 
 async function commitStartedPortInTick(
   params: TickSideParams & { startAt: number; otherDoc: BorderPortSideDoc },
-): Promise<boolean> {
-  const { repository, pair, kind, side, city, neighborCity, nowMs, startAt, otherDoc } = params;
+): Promise<TickSideOutcome> {
+  const { repository, pair, kind, side, city, neighborCity, cityById, nowMs, startAt, otherDoc } =
+    params;
   const nextPair = structuredClone(pair);
   nextPair.version = pair.version + 1;
   const nextPort = nextPair.ports[kind];
-  if (!nextPort) return false;
-  const nextOur = getSideDoc(nextPort, side);
-  const initDeadline = computeInitialDeadline({
+  if (!nextPort) return NO_TICK_ACTION;
+  const started = applyPortSideStarted({
+    pairId: pair.id,
+    kind,
+    side,
+    cell: nextPort.cell,
+    sideDoc: getSideDoc(nextPort, side),
+    targetCity: city,
     startAt,
-    since: nextOur.since ?? nowMs,
-    lastMatchedAt: nextOur.last_matched_at ?? null,
-    lastRemaining: nextOur.last_remaining ?? null,
+    nowMs,
   });
-  nextOur.state = 'running';
-  nextOur.deadline = initDeadline.deadline;
-  nextOur.notified = 0;
-  const cityA = side === 'a' ? city : neighborCity;
-  const cityB = side === 'b' ? city : neighborCity;
-  nextPair.next_due_at = recomputePairNextDueAt(nextPair, cityA, cityB, nowMs);
+  nextPair.next_due_at = recomputePairNextDueAtForSide(nextPair, side, city, neighborCity, nowMs);
 
   const res = await repository.updateBorderPairSystemTx({
     pairId: pair.id,
     expectedVersion: pair.version,
     nextPair,
     notifyCityIds: [city.id],
-    lineHeadMail: {
-      mail: buildLineHeadMail({
-        pairId: pair.id,
-        targetSide: side,
-        kind,
-        cell: nextPort.cell,
-        deadline: initDeadline.deadline,
-        recipientCity: city,
-        nowMs,
-      }),
-      recipientCityId: city.id,
-    },
+    lineHeadMail: started.lineHeadMail,
     noticeMail: buildLegacyStubNoticeForTick({
       pairId: pair.id,
       side,
       kind,
       cell: nextPort.cell,
-      deadline: initDeadline.deadline,
+      deadline: started.deadline,
       city,
       otherDoc,
       nowMs,
     }),
-    runningPortUpdate: {
-      targetCityId: city.id,
-      expectedRunningPort: null,
-      nextRunningPort: { pairId: pair.id, kind, side },
-    },
+    runningPortUpdate: started.runningPortUpdate,
   });
-  return res.status === 'committed';
+  if (res.status !== 'committed') return NO_TICK_ACTION;
+  if (started.runningPortUpdate) {
+    cityById.set(city.id, { ...city, running_port: started.runningPortUpdate.nextRunningPort });
+  }
+  return { acted: true, nextPair: res.pair };
 }
 
 async function updateWaitingStateOnlyInTick(
   params: TickSideParams,
   nextState: 'waiting' | 'queued',
-): Promise<boolean> {
+): Promise<TickSideOutcome> {
   const { repository, pair, kind, side, city, neighborCity, nowMs } = params;
   const nextPair = structuredClone(pair);
   nextPair.version = pair.version + 1;
   const nextPort = nextPair.ports[kind];
-  if (!nextPort) return false;
+  if (!nextPort) return NO_TICK_ACTION;
   getSideDoc(nextPort, side).state = nextState;
-  const cityA = side === 'a' ? city : neighborCity;
-  const cityB = side === 'b' ? city : neighborCity;
-  nextPair.next_due_at = recomputePairNextDueAt(nextPair, cityA, cityB, nowMs);
+  nextPair.next_due_at = recomputePairNextDueAtForSide(nextPair, side, city, neighborCity, nowMs);
   const res = await repository.updateBorderPairSystemTx({
     pairId: pair.id,
     expectedVersion: pair.version,
     nextPair,
     notifyCityIds: [city.id],
   });
-  return res.status === 'committed';
+  return res.status === 'committed' ? { acted: true, nextPair: res.pair } : NO_TICK_ACTION;
 }
 
-async function handleWaitingOrQueuedPortInTick(params: TickSideParams): Promise<boolean> {
+async function handleWaitingOrQueuedPortInTick(params: TickSideParams): Promise<TickSideOutcome> {
   const { pair, kind, side, city, neighborCity, nowMs } = params;
   const port = pair.ports[kind];
-  if (!port) return false;
+  if (!port) return NO_TICK_ACTION;
   const ourDoc = getSideDoc(port, side);
   const otherDoc = getSideDoc(port, otherSideOf(side));
-  if (ourDoc.state !== 'waiting' && ourDoc.state !== 'queued') return false;
+  if (ourDoc.state !== 'waiting' && ourDoc.state !== 'queued') return NO_TICK_ACTION;
   const requesting = isNeighborRequestingUs({
     hasNeighborCity: neighborCity?.status === 'active',
     neighborHead: otherDoc.head,
     everConnected: Boolean(port.ever_connected),
   });
-  if (!requesting) return false;
+  if (!requesting) return NO_TICK_ACTION;
 
   const startRes = evaluateSideDeadlineStart({
     pairId: pair.id,
@@ -333,40 +364,39 @@ async function handleWaitingOrQueuedPortInTick(params: TickSideParams): Promise<
   if (startRes.ready) {
     return commitStartedPortInTick({ ...params, startAt: startRes.startAt, otherDoc });
   }
-  if (startRes.state === ourDoc.state) return false;
+  if (startRes.state === ourDoc.state) return NO_TICK_ACTION;
   return updateWaitingStateOnlyInTick(params, startRes.state);
 }
 
-async function handleExpiredRunningPortInTick(params: {
-  deps: CityTickDeps;
-  pairId: string;
-  kind: BorderPortKind;
-  side: 'a' | 'b';
-  cityId: string;
-  nowMs: number;
-}): Promise<boolean> {
-  const { deps, pairId, kind, side, cityId, nowMs } = params;
-  const [freshPair, freshCity] = await Promise.all([
-    deps.repository.findBorderPairById(pairId),
-    deps.repository.findCityById(cityId),
-  ]);
-  if (freshCity?.status !== 'active') return false;
-  const freshPort = freshPair?.ports[kind];
-  if (!freshPort) return false;
-  const freshSide = getSideDoc(freshPort, side);
+async function handleExpiredRunningPortInTick(
+  deps: CityTickDeps,
+  sideParams: TickSideParams,
+  ourDoc: BorderPortSideDoc,
+): Promise<TickSideOutcome> {
   if (
-    freshSide.state !== 'running' ||
-    freshSide.matched === true ||
-    freshSide.deadline == null ||
-    !isDeadlineExpiredAfterGrace(freshSide.deadline, nowMs)
+    sideParams.city.status !== 'active' ||
+    ourDoc.state !== 'running' ||
+    ourDoc.matched === true ||
+    ourDoc.deadline == null ||
+    !isDeadlineExpiredAfterGrace(ourDoc.deadline, sideParams.nowMs)
   ) {
-    return false;
+    return NO_TICK_ACTION;
   }
 
-  const began = await deps.repository.beginCityEndTransaction(cityId, 'border_deadline', nowMs);
-  if (!began) return false;
-  await deps.ops.enqueueCityEndJob(cityId, 'border_deadline');
-  return true;
+  const began = await deps.repository.beginCityEndTransaction(
+    sideParams.city.id,
+    'border_deadline',
+    sideParams.nowMs,
+  );
+  if (!began) return NO_TICK_ACTION;
+  sideParams.cityById.set(sideParams.city.id, {
+    ...sideParams.city,
+    status: 'ending',
+    running_port: null,
+  });
+  await deps.ops.enqueueCityEndJob(sideParams.city.id, 'border_deadline');
+  const refreshedPair = await deps.repository.findBorderPairById(sideParams.pair.id);
+  return { acted: true, nextPair: refreshedPair ?? sideParams.pair };
 }
 
 function dispatchDuePortSideAction(
@@ -374,86 +404,75 @@ function dispatchDuePortSideAction(
   sideParams: TickSideParams,
   ourDoc: BorderPortSideDoc,
   deadlinePaused: boolean,
-): Promise<boolean> {
+): Promise<TickSideOutcome> {
   if (ourDoc.state === 'frozen') return handleFrozenPortInTick(sideParams);
   if (ourDoc.state === 'waiting' || ourDoc.state === 'queued') {
     return handleWaitingOrQueuedPortInTick(sideParams);
   }
-  const expired =
-    ourDoc.state === 'running' &&
-    !deadlinePaused &&
-    ourDoc.deadline != null &&
-    isDeadlineExpiredAfterGrace(ourDoc.deadline, sideParams.nowMs);
-  if (!expired) return Promise.resolve(false);
-  return handleExpiredRunningPortInTick({
-    deps,
-    pairId: sideParams.pair.id,
-    kind: sideParams.kind,
-    side: sideParams.side,
-    cityId: sideParams.city.id,
-    nowMs: sideParams.nowMs,
-  });
+  if (ourDoc.state === 'running' && !deadlinePaused) {
+    return handleExpiredRunningPortInTick(deps, sideParams, ourDoc);
+  }
+  return Promise.resolve(NO_TICK_ACTION);
 }
 
-async function loadDueSideContext(
-  repository: CityRepository,
-  pairId: string,
-  kind: BorderPortKind,
-  side: 'a' | 'b',
-) {
-  const pair = await repository.findBorderPairById(pairId);
-  if (!pair) return null;
-  const port = pair.ports[kind];
-  const ourCityId = side === 'a' ? pair.city_a : pair.city_b;
-  if (!port || !ourCityId) return null;
-
-  const otherCityId = side === 'a' ? pair.city_b : pair.city_a;
-  const [city, neighborCity] = await Promise.all([
-    repository.findCityById(ourCityId),
-    otherCityId ? repository.findCityById(otherCityId) : Promise.resolve(null),
-  ]);
-  return city?.status === 'active' ? { pair, port, city, neighborCity } : null;
+function isActionableDueState(state: BorderPortSideDoc['state']): boolean {
+  return state === 'frozen' || state === 'waiting' || state === 'queued' || state === 'running';
 }
 
 async function processDuePortSide(params: {
   deps: CityTickDeps;
-  pairId: string;
+  pair: BorderPairDoc;
   kind: BorderPortKind;
   side: 'a' | 'b';
+  cityById: Map<string, CityDoc>;
   deadlinePaused: boolean;
   nowMs: number;
-}): Promise<boolean> {
-  const { deps, pairId, kind, side, deadlinePaused, nowMs } = params;
-  const loaded = await loadDueSideContext(deps.repository, pairId, kind, side);
-  if (!loaded) return false;
+}): Promise<TickSideOutcome> {
+  const { deps, pair, kind, side, cityById, deadlinePaused, nowMs } = params;
+  const port = pair.ports[kind];
+  if (!port) return NO_TICK_ACTION;
+  const ourDoc = getSideDoc(port, side);
+  if (!isActionableDueState(ourDoc.state)) return NO_TICK_ACTION;
+
+  const ourCityId = side === 'a' ? pair.city_a : pair.city_b;
+  const city = ourCityId ? cityById.get(ourCityId) : undefined;
+  if (city?.status !== 'active') return NO_TICK_ACTION;
+  const otherCityId = side === 'a' ? pair.city_b : pair.city_a;
+  const neighborCity = otherCityId ? (cityById.get(otherCityId) ?? null) : null;
+
   return dispatchDuePortSideAction(
     deps,
-    {
-      repository: deps.repository,
-      pair: loaded.pair,
-      kind,
-      side,
-      city: loaded.city,
-      neighborCity: loaded.neighborCity,
-      nowMs,
-    },
-    getSideDoc(loaded.port, side),
+    { repository: deps.repository, pair, kind, side, city, neighborCity, cityById, nowMs },
+    ourDoc,
     deadlinePaused,
   );
 }
 
-async function processSingleDuePair(
-  deps: CityTickDeps,
-  pairId: string,
-  deadlinePaused: boolean,
-  nowMs: number,
-): Promise<number> {
+async function processSingleDuePair(params: {
+  deps: CityTickDeps;
+  initialPair: BorderPairDoc;
+  cityById: Map<string, CityDoc>;
+  deadlinePaused: boolean;
+  nowMs: number;
+}): Promise<number> {
+  const { deps, cityById, deadlinePaused, nowMs } = params;
+  let currentPair = params.initialPair;
   let processed = 0;
   for (const kind of ['highway', 'rail'] as const) {
+    if (!currentPair.ports[kind]) continue;
     for (const side of ['a', 'b'] as const) {
-      if (await processDuePortSide({ deps, pairId, kind, side, deadlinePaused, nowMs })) {
-        processed += 1;
-      }
+      const outcome = await processDuePortSide({
+        deps,
+        pair: currentPair,
+        kind,
+        side,
+        cityById,
+        deadlinePaused,
+        nowMs,
+      });
+      if (!outcome.acted) continue;
+      processed += 1;
+      if (outcome.nextPair) currentPair = outcome.nextPair;
     }
   }
   return processed;
@@ -473,14 +492,16 @@ export async function executeBorderDeadlinesTick(
     );
   }
   const duePairs = await deps.repository.listDueBorderPairs(input.nowMs, MAX_DUE_PAIRS_PER_TICK);
+  const cityById = await loadCitiesMapForPairs(deps.repository, duePairs);
   for (const pair of duePairs) {
     if (deps.now() >= input.budgetDeadlineMs) break;
-    processedDeadlines += await processSingleDuePair(
+    processedDeadlines += await processSingleDuePair({
       deps,
-      pair.id,
-      input.deadlinePaused,
-      input.nowMs,
-    );
+      initialPair: pair,
+      cityById,
+      deadlinePaused: input.deadlinePaused,
+      nowMs: input.nowMs,
+    });
   }
   return { processedDeadlines };
 }
@@ -591,9 +612,13 @@ function cleanEndedPairForNeighbor(params: {
     clearNeighborRunning = nRes.clearNeighborRunning ?? clearNeighborRunning;
   }
 
-  const cityA = endedSide === 'a' ? null : neighborCity;
-  const cityB = endedSide === 'b' ? null : neighborCity;
-  nextPair.next_due_at = recomputePairNextDueAt(nextPair, cityA, cityB, nowMs);
+  nextPair.next_due_at = recomputePairNextDueAtForSide(
+    nextPair,
+    endedSide,
+    null,
+    neighborCity,
+    nowMs,
+  );
   if (changed) nextPair.version = pair.version + 1;
   return { nextPair, changed, clearNeighborRunning };
 }
@@ -731,11 +756,12 @@ export async function executeCityEndJob(
   }
   const city = (await deps.repository.findCityById(cityId)) ?? initialCity;
 
-  for (const pairId of await collectAllCityEndPairIds(deps, city)) {
-    await cleanupSinglePairForCityEnd({ deps, pairId, endedCity: city, nowMs });
-  }
+  const pairIds = await collectAllCityEndPairIds(deps, city);
+  await Promise.all(
+    pairIds.map((pairId) => cleanupSinglePairForCityEnd({ deps, pairId, endedCity: city, nowMs })),
+  );
 
-  const slotBeforeRelease = (await deps.world.getSlotContext(city.slot_id))?.slot ?? null;
+  const slotBeforeRelease = await deps.world.findSlotById(city.slot_id);
   await deps.repository.releaseEndedCitySlotAndPlayer({
     cityId: city.id,
     slotId: city.slot_id,
@@ -804,14 +830,7 @@ async function buildBorderNotifyCandidates(
   runningPairs: readonly BorderPairDoc[],
   maxDeadlineMs: number,
 ): Promise<BorderDeadlineNotifyCandidate[]> {
-  const runningCityIds = new Set<string>();
-  for (const pair of runningPairs) {
-    if (pair.city_a) runningCityIds.add(pair.city_a);
-    if (pair.city_b) runningCityIds.add(pair.city_b);
-  }
-  const runningCities =
-    runningCityIds.size > 0 ? await repository.findCitiesByIds(Array.from(runningCityIds)) : [];
-  const cityById = new Map<string, CityDoc>(runningCities.map((c) => [c.id, c]));
+  const cityById = await loadCitiesMapForPairs(repository, runningPairs);
 
   const out: BorderDeadlineNotifyCandidate[] = [];
   for (const pair of runningPairs) {

@@ -22,6 +22,7 @@ export type {
 } from './service/world-preview';
 export {
   createWorldService,
+  resolveAdjacentSlotEdge,
   type EnsureCountryResult,
   type OnCityCreatedInput,
   type OnCityCreatedResult,

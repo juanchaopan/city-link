@@ -11,7 +11,7 @@ import type {
 } from '@city-link/protocol';
 import { computeCooldownDaysLeft, evaluateEdgeLevelBorderBlock } from '@city-link/sim';
 import type { IdentityService, PlayerDoc } from '../../identity';
-import { AppError, makeOrderedPairId } from '../../shared';
+import { makeOrderedPairId } from '../../shared';
 import type { RegionNeighborSlot, WorldService } from '../../world';
 import type {
   BorderPairDoc,
@@ -27,6 +27,7 @@ import {
   getSideDoc,
   hasActivePortOnKind,
   otherSideOf,
+  requireOwnedActiveCity,
 } from './city-border-helpers';
 
 const EDGE_SORT_ORDER: Readonly<Record<EdgeDirection, number>> = {
@@ -42,24 +43,6 @@ export interface BorderQueryDeps {
   world: WorldService;
   identity: IdentityService;
   now: () => number;
-}
-
-async function requireOwnedActiveCity(
-  repository: CityRepository,
-  player: Pick<PlayerDoc, 'id' | 'status'>,
-  cityId: string,
-): Promise<CityDoc> {
-  if (player.status !== 'active') {
-    throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
-  }
-  const city = await repository.findCityById(cityId);
-  if (city?.player_id !== player.id) {
-    throw new AppError('NOT_FOUND', '城市不存在');
-  }
-  if (city.status !== 'active') {
-    throw new AppError('CITY_ENDED', '城市已结束');
-  }
-  return city;
 }
 
 function readOptionalNumber(value: number | null | undefined): number | null {

@@ -314,17 +314,27 @@ describe('云开发 ops 仓储', () => {
       nowMs: 3_000,
     });
     expect(consumed).toBe(true);
-    expect(await quotaRepo.findByPlayerAndTemplate('p1', 'border_deadline')).toMatchObject({
+    const list = await quotaRepo.findByPlayer('p1');
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({
+      template: 'border_deadline',
       remaining: 2,
       last_sent_beijing_date: '20260510',
     });
 
-    const list = await quotaRepo.findByPlayer('p1');
-    expect(list).toHaveLength(1);
-    expect(list[0]?.remaining).toBe(2);
+    await quotaRepo.incrementQuotas({
+      playerId: 'p2',
+      counts: { bankrupt_deadline: 1 },
+      openid: 'wx_openid_2',
+      nowMs: 3_500,
+    });
+    expect(await quotaRepo.findByPlayers([])).toEqual([]);
+    const batchQuotas = await quotaRepo.findByPlayers(['p1', 'p2', 'p1']);
+    expect(batchQuotas).toHaveLength(2);
+    expect(batchQuotas.map((q) => q.player_id).sort()).toEqual(['p1', 'p2']);
 
     await quotaRepo.zeroQuotaOnFailure('p1', 'border_deadline', 4_000);
-    expect((await quotaRepo.findByPlayerAndTemplate('p1', 'border_deadline'))?.remaining).toBe(0);
+    expect((await quotaRepo.findByPlayer('p1'))[0]?.remaining).toBe(0);
 
     // 微信订阅发送器：未配置环境变量时安全跳过
     const prevBorderEnv = process.env.WX_SUBSCRIBE_TMPL_BORDER;

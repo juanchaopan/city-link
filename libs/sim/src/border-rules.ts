@@ -252,20 +252,38 @@ function compareBorderEntries(a: OrthogonalBorderEntry, b: OrthogonalBorderEntry
   return edgeDiff !== 0 ? edgeDiff : a.cell - b.cell;
 }
 
+function recordOrthogonalBorderTile(
+  tiles: readonly number[],
+  index: number,
+  found: Map<number, OrthogonalBorderEntry | null>,
+): void {
+  const tile = tiles[index] ?? -1;
+  const prevState = found.get(tile);
+  if (prevState === null) return;
+  const candidate = prevState ?? classifyBorderTile(tile);
+  if (!candidate) return;
+  const inwardTile = getBorderInwardTileIndex(candidate.edge, candidate.cell, 1);
+  if (!hasOnlyInwardNeighbors(tiles, index, inwardTile)) {
+    found.set(tile, null);
+  } else if (prevState === undefined) {
+    found.set(tile, candidate);
+  }
+}
+
 /** 从单条道路或铁路格序列中提取所有合法正交贴边接入点（去重并按边与格号升序排列）。 */
 export function extractOrthogonalBorderEntriesFromTiles(
   tiles: readonly number[],
 ): OrthogonalBorderEntry[] {
   if (tiles.length < 2) return [];
-  const found = new Map<number, OrthogonalBorderEntry>();
-  for (const tile of tiles) {
-    if (found.has(tile)) continue;
-    const candidate = classifyBorderTile(tile);
-    if (candidate && isOrthogonalBorderEntry(candidate.edge, candidate.cell, tiles)) {
-      found.set(tile, candidate);
-    }
+  const found = new Map<number, OrthogonalBorderEntry | null>();
+  for (let i = 0; i < tiles.length; i++) {
+    recordOrthogonalBorderTile(tiles, i, found);
   }
-  return Array.from(found.values()).sort(compareBorderEntries);
+  const entries: OrthogonalBorderEntry[] = [];
+  for (const entry of found.values()) {
+    if (entry !== null) entries.push(entry);
+  }
+  return entries.sort(compareBorderEntries);
 }
 
 /** 从一批道路段与铁路段中提取所有贴边且正交接入的高速/铁路边界接口候选（去重并排序）。 */
@@ -308,32 +326,6 @@ export function collectTrunkTilesFromSegments(
   return trunkTiles;
 }
 
-/** 合并并规范化闭区间列表（自动丢弃非法区间，输出按 `start` 升序的不重叠区间）。 */
-export function mergeBorderCellRanges(ranges: readonly BorderCellRange[]): BorderCellRange[] {
-  const valid = ranges
-    .filter(
-      (r) =>
-        Number.isSafeInteger(r.start) &&
-        Number.isSafeInteger(r.end) &&
-        r.start <= r.end &&
-        r.end >= 0 &&
-        r.start <= MAX_COORD,
-    )
-    .map((r) => ({ start: clampInt(r.start, 0, MAX_COORD), end: clampInt(r.end, 0, MAX_COORD) }))
-    .sort((a, b) => a.start - b.start || a.end - b.end);
-
-  const merged: BorderCellRange[] = [];
-  for (const cur of valid) {
-    const prev = merged[merged.length - 1];
-    if (prev && cur.start <= prev.end + 1) {
-      merged[merged.length - 1] = { start: prev.start, end: Math.max(prev.end, cur.end) };
-    } else {
-      merged.push(cur);
-    }
-  }
-  return merged;
-}
-
 /** 判断指定格号是否落在有序或无序闭区间列表内。 */
 export function isCellInBorderRanges(cell: number, ranges: readonly BorderCellRange[]): boolean {
   if (!Number.isSafeInteger(cell)) return false;
@@ -341,27 +333,6 @@ export function isCellInBorderRanges(cell: number, ranges: readonly BorderCellRa
     if (cell >= range.start && cell <= range.end) return true;
   }
   return false;
-}
-
-function rectsOverlap(a: FacilityFootprintRect, b: FacilityFootprintRect): boolean {
-  return (
-    a.anchorX < b.anchorX + b.width &&
-    b.anchorX < a.anchorX + a.width &&
-    a.anchorY < b.anchorY + b.depth &&
-    b.anchorY < a.anchorY + a.depth
-  );
-}
-
-function isTileInsideRect(tileIndex: number, rect: FacilityFootprintRect): boolean {
-  if (tileIndex < 0 || tileIndex >= SIM_TILE_COUNT) return false;
-  const x = tileXOf(tileIndex);
-  const y = tileYOf(tileIndex);
-  return (
-    x >= rect.anchorX &&
-    x < rect.anchorX + rect.width &&
-    y >= rect.anchorY &&
-    y < rect.anchorY + rect.depth
-  );
 }
 
 /**
@@ -372,19 +343,12 @@ export function isNeighborBorderCellClear(
   input: NeighborBorderClearanceInput,
 ): boolean {
   if (!isValidBorderCell(cell)) return false;
-  const clearanceRect = getBorderClearanceRect(input.neighborEdge, cell, 0);
-  for (const obj of input.neighborObjects) {
-    if (rectsOverlap(clearanceRect, obj)) return false;
-  }
-  const bufferRect = getBorderClearanceRect(input.neighborEdge, cell, BORDER_TRUNK_BUFFER);
-  for (const tile of input.neighborTrunkTiles) {
-    if (isTileInsideRect(tile, bufferRect)) return false;
-  }
-  const bufferHalfW = BORDER_CHECK_HALF_WIDTH + BORDER_TRUNK_BUFFER;
-  for (const portCell of input.neighborExistingEdgePortCells ?? []) {
-    if (Math.abs(cell - portCell) <= bufferHalfW) return false;
-  }
-  return true;
+  return (
+    computeAllowedBorderCellRanges({
+      ...input,
+      edgeBuildableRanges: [{ start: cell, end: cell }],
+    }).length > 0
+  );
 }
 
 function clearMaskInterval(mask: Uint8Array, from: number, to: number): void {

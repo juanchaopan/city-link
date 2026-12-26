@@ -65,10 +65,7 @@ export interface WeChatSubscribeSender {
 /** wx_notify_quota 仓储接口。 */
 export interface NotifyQuotaRepository {
   findByPlayer(playerId: string): Promise<NotifyQuotaDoc[]>;
-  findByPlayerAndTemplate(
-    playerId: string,
-    template: NotifyTemplate,
-  ): Promise<NotifyQuotaDoc | null>;
+  findByPlayers(playerIds: readonly string[]): Promise<NotifyQuotaDoc[]>;
   incrementQuotas(input: {
     playerId: string;
     counts: Partial<Record<NotifyTemplate, number>>;

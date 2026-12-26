@@ -285,20 +285,32 @@ async function deliverProtectionEndingMails(
   return sent;
 }
 
+function groupQuotasByPlayer(
+  docs: readonly NotifyQuotaDoc[],
+): Map<string, Map<NotifyTemplate, NotifyQuotaDoc>> {
+  const map = new Map<string, Map<NotifyTemplate, NotifyQuotaDoc>>();
+  for (const doc of docs) {
+    let byTemplate = map.get(doc.player_id);
+    if (!byTemplate) {
+      byTemplate = new Map<NotifyTemplate, NotifyQuotaDoc>();
+      map.set(doc.player_id, byTemplate);
+    }
+    byTemplate.set(doc.template, doc);
+  }
+  return map;
+}
+
 async function processSinglePlayerNotifications(params: {
   deps: OpsNotifyDeps;
   work: HourlyNotificationWork;
   playerId: string;
   candidates: readonly UnifiedNotifyCandidate[];
+  quotasByTemplate: ReadonlyMap<NotifyTemplate, NotifyQuotaDoc>;
   beijingDate: string;
   nowMs: number;
 }): Promise<boolean> {
-  const { deps, work, playerId, candidates, beijingDate, nowMs } = params;
+  const { deps, work, playerId, candidates, quotasByTemplate, beijingDate, nowMs } = params;
   if (!deps.quotaRepository || !deps.subscribeSender) return false;
-  const quotaDocs = await deps.quotaRepository.findByPlayer(playerId);
-  const quotasByTemplate = new Map<NotifyTemplate, NotifyQuotaDoc>(
-    quotaDocs.map((q) => [q.template, q]),
-  );
   const picked = selectEligibleCandidateForPlayer(candidates, quotasByTemplate, beijingDate);
   if (!picked) return false;
 
@@ -338,6 +350,16 @@ async function processSinglePlayerNotifications(params: {
   return true;
 }
 
+async function loadQuotasByPlayerMap(
+  deps: OpsNotifyDeps,
+  playerIds: readonly string[],
+): Promise<Map<string, Map<NotifyTemplate, NotifyQuotaDoc>>> {
+  if (playerIds.length === 0 || !deps.quotaRepository || !deps.subscribeSender) {
+    return new Map();
+  }
+  return groupQuotasByPlayer(await deps.quotaRepository.findByPlayers(playerIds));
+}
+
 /** 每小时通知任务（北京时间小时游标幂等）：发保护期明天结束站内信 + 微信服务通知。 */
 export async function executeHourlyNotifications(
   deps: OpsNotifyDeps,
@@ -362,6 +384,8 @@ export async function executeHourlyNotifications(
 
   let sentNotifications = 0;
   const byPlayer = buildCandidatesByPlayer(work, nowMs);
+  const quotasByPlayer = await loadQuotasByPlayerMap(deps, Array.from(byPlayer.keys()));
+  const emptyQuotas = new Map<NotifyTemplate, NotifyQuotaDoc>();
   for (const [playerId, candidates] of byPlayer) {
     if (deps.now() >= budgetDeadlineMs) break;
     const sent = await processSinglePlayerNotifications({
@@ -369,6 +393,7 @@ export async function executeHourlyNotifications(
       work,
       playerId,
       candidates,
+      quotasByTemplate: quotasByPlayer.get(playerId) ?? emptyQuotas,
       beijingDate,
       nowMs,
     });

@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   evaluateBorderPortMatch,
-  evaluateBorderPortMatchFromState,
   evaluateSplitStrikes,
   findMainRoadComponents,
   findMainRoadComponentsFromState,
@@ -12,7 +11,14 @@ import type {
   BorderFacilityInput,
   BorderRoadSegmentInput,
 } from './border-connectivity';
-import { addRoadSegment, createCitySimState, upsertBuilding, upsertFacility } from './sim-state';
+import {
+  addRoadSegment,
+  createCitySimState,
+  listRailSegments,
+  listRoadSegments,
+  upsertBuilding,
+  upsertFacility,
+} from './sim-state';
 import { tileIndexOf } from './terrain-view';
 
 function resBuilding(
@@ -165,16 +171,23 @@ describe('border-connectivity: 主路网连通分量与人口主片判定', () =
 
     const comps = findMainRoadComponentsFromState(state);
     expect(comps.totalPopulation).toBe(32);
-    const match = evaluateBorderPortMatchFromState(state, [
-      {
-        pairId: 'p1',
-        edge: 'N',
-        cell: 20,
-        kind: 'highway',
-        neighborHasHead: true,
-        neighborMatched: true,
-      },
-    ]);
+    const match = evaluateBorderPortMatch({
+      roads: listRoadSegments(state),
+      rails: listRailSegments(state),
+      objects: Array.from(state.facilities.values()),
+      buildings: Array.from(state.buildings.values()),
+      mainRoadComponents: comps,
+      ports: [
+        {
+          pairId: 'p1',
+          edge: 'N',
+          cell: 20,
+          kind: 'highway',
+          neighborHasHead: true,
+          neighborMatched: true,
+        },
+      ],
+    });
     expect(match.ports[0]?.detectedHead).toBe('ramp');
     expect(match.ports[0]?.matched).toBe(true);
     expect(match.ports[0]?.matchReason).toBe('main_net');

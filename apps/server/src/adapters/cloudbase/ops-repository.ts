@@ -16,6 +16,7 @@ import type {
 } from '../../modules/ops/repository/ops-repository';
 import {
   AppError,
+  BEIJING_OFFSET_MS,
   isMailDocExpired,
   normalizeMailCategory,
   normalizeMailKind,
@@ -359,6 +360,8 @@ async function incrementSingleQuotaInCloudbase(
   );
 }
 
+const MAX_QUOTA_BATCH_PLAYERS = 400;
+
 async function listQuotasByPlayerInCloudbase(
   db: CloudbaseDatabase,
   playerId: string,
@@ -369,6 +372,25 @@ async function listQuotasByPlayerInCloudbase(
     .limit(CLOUDBASE_MAX_LIMIT)
     .get<StoredDoc<NotifyQuotaDoc>>();
   return res.data.map(fromStoredDoc);
+}
+
+async function listQuotasByPlayersInCloudbase(
+  db: CloudbaseDatabase,
+  playerIds: readonly string[],
+): Promise<NotifyQuotaDoc[]> {
+  const uniqueIds = Array.from(new Set(playerIds));
+  if (uniqueIds.length === 0) return [];
+  const results: NotifyQuotaDoc[] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_QUOTA_BATCH_PLAYERS) {
+    const batch = uniqueIds.slice(i, i + MAX_QUOTA_BATCH_PLAYERS);
+    const res = await db
+      .collection('wx_notify_quota')
+      .where({ player_id: db.command.in(batch) })
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredDoc<NotifyQuotaDoc>>();
+    for (const doc of res.data) results.push(fromStoredDoc(doc));
+  }
+  return results;
 }
 
 async function consumeQuotaInCloudbase(
@@ -422,12 +444,7 @@ async function zeroQuotaInCloudbase(
 export function createCloudbaseNotifyQuotaRepository(): NotifyQuotaRepository {
   return {
     findByPlayer: (playerId) => listQuotasByPlayerInCloudbase(getDatabase(), playerId),
-    async findByPlayerAndTemplate(playerId, template) {
-      const doc = await getDocOrNull<StoredDoc<NotifyQuotaDoc>>(
-        getDatabase().collection('wx_notify_quota').doc(makeQuotaId(playerId, template)),
-      );
-      return doc ? fromStoredDoc(doc) : null;
-    },
+    findByPlayers: (playerIds) => listQuotasByPlayersInCloudbase(getDatabase(), playerIds),
     async incrementQuotas({ playerId, counts, openid, nowMs }) {
       const db = getDatabase();
       const templates: readonly NotifyTemplate[] = ['border_deadline', 'bankrupt_deadline'];
@@ -465,7 +482,7 @@ function resolveSubscribeTemplateId(template: NotifyTemplate): string {
 }
 
 function formatDeadlineText(deadlineAt: number): string {
-  const shifted = new Date(deadlineAt + 8 * 3_600_000);
+  const shifted = new Date(deadlineAt + BEIJING_OFFSET_MS);
   const y = String(shifted.getUTCFullYear());
   const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
   const d = String(shifted.getUTCDate()).padStart(2, '0');

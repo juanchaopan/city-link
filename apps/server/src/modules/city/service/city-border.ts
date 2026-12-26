@@ -42,7 +42,7 @@ import {
   isSameRunningPortRef,
   makeLineHeadMailId,
   otherSideOf,
-  recomputePairNextDueAt,
+  recomputePairNextDueAtForSide,
   resolveValidBorderNeighbor,
   startSideDeadlineIfReady,
   type BorderSideEffects,
@@ -165,7 +165,7 @@ async function resolveSlotWithCache(
   cache?: Map<string, SlotDoc | null>,
 ): Promise<SlotDoc | null> {
   if (cache?.has(slotId)) return cache.get(slotId) ?? null;
-  const slot = (await world.getSlotContext(slotId))?.slot ?? null;
+  const slot = await world.findSlotById(slotId);
   cache?.set(slotId, slot);
   return slot;
 }
@@ -914,9 +914,13 @@ export function buildBorderPairMutationTx(params: {
     expectedSyncSeq,
     nowMs,
   });
-  const cityA = parsed.ourSide === 'a' ? city : neighborCity;
-  const cityB = parsed.ourSide === 'b' ? city : neighborCity;
-  nextPair.next_due_at = recomputePairNextDueAt(nextPair, cityA, cityB, nowMs);
+  nextPair.next_due_at = recomputePairNextDueAtForSide(
+    nextPair,
+    parsed.ourSide,
+    city,
+    neighborCity,
+    nowMs,
+  );
 
   return {
     txInput: {
