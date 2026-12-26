@@ -136,7 +136,7 @@ function persistQueue(
   storage.set(storageKey, JSON.stringify(queue));
 }
 
-function buildSyncInput(
+export function buildSyncInput(
   cityId: string,
   batch: QueuedSyncBatch,
   ctx: SyncDispatchContext,

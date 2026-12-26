@@ -1,4 +1,4 @@
-import type { BorderPortKind, EdgeDirection } from '@city-link/protocol';
+import type { BorderPortKind } from '@city-link/protocol';
 import {
   type FacilityFootprintRect,
   getBorderTileCoord,
@@ -432,16 +432,11 @@ export function drawMainRoadGoldGlow(
   });
 }
 
-function drawEdgeCellHighlight(
-  g: Graphics,
-  terrain: TerrainData,
-  edge: EdgeDirection,
-  cell: number,
-  allowed: boolean,
-): WorldPoint {
-  const coord = getBorderTileCoord(edge, cell);
-  const pt = tileCenterToWorld(terrain, coord.x, coord.y);
-  traceIsoDiamond(g, pt.x, pt.y, 0.94);
+function drawBatchEdgeCells(g: Graphics, points: readonly WorldPoint[], allowed: boolean): void {
+  if (points.length === 0) return;
+  for (const pt of points) {
+    traceIsoDiamond(g, pt.x, pt.y, 0.94);
+  }
   if (allowed) {
     g.fill({ color: BORDER_PALETTE.goldFill, alpha: 0.42 }).stroke({
       color: BORDER_PALETTE.goldBright,
@@ -455,7 +450,6 @@ function drawEdgeCellHighlight(
       alpha: 0.65,
     });
   }
-  return pt;
 }
 
 function drawDisconnectedMarkerIfNeeded(
@@ -484,15 +478,25 @@ export function drawBorderDragWorldOverlay(
 ): void {
   g.clear();
   const canHighlightAllowed = preview.isOnline && preview.edgeAllowed && preview.connectedToMainNet;
+  const allowedPts: WorldPoint[] = [];
+  const disallowedPts: WorldPoint[] = [];
   const blockedIcons: WorldPoint[] = [];
 
   for (let cell = MIN_BORDER_CELL; cell <= MAX_BORDER_CELL; cell += 1) {
+    const coord = getBorderTileCoord(preview.edge, cell);
+    const pt = tileCenterToWorld(terrain, coord.x, coord.y);
     const isAllowed = canHighlightAllowed && isCellInBorderRanges(cell, preview.allowedCellRanges);
-    const pt = drawEdgeCellHighlight(g, terrain, preview.edge, cell, isAllowed);
-    if (canHighlightAllowed && !isAllowed && cell % DISALLOWED_ICON_STEP === 0) {
-      blockedIcons.push(pt);
+    if (isAllowed) {
+      allowedPts.push(pt);
+    } else {
+      disallowedPts.push(pt);
+      if (canHighlightAllowed && cell % DISALLOWED_ICON_STEP === 0) {
+        blockedIcons.push(pt);
+      }
     }
   }
+  drawBatchEdgeCells(g, disallowedPts, false);
+  drawBatchEdgeCells(g, allowedPts, true);
   for (const pt of blockedIcons) {
     drawProhibitedIcon(g, pt.x, pt.y, 0.72);
   }

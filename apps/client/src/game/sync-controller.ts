@@ -18,13 +18,9 @@ import {
   estimateChangesBuildCostFloor,
   type KeptTileCharge,
 } from '@city-link/sim';
+import { type GameClient, GameClientError, toGameClientError } from '../net/game-client';
 import {
-  type GameClient,
-  GameClientError,
-  type SyncCityInput,
-  toGameClientError,
-} from '../net/game-client';
-import {
+  buildSyncInput,
   createEmptySyncChanges,
   createSyncQueue,
   type QueuedSyncBatch,
@@ -845,34 +841,6 @@ function flushPendingTaxIntoQueue(rt: SyncControllerRuntime, enqueueEmptyIfIdle:
   }
 }
 
-function buildImmediateSyncRequest(
-  rt: SyncControllerRuntime,
-  sessionId: string,
-  batch: QueuedSyncBatch,
-): SyncCityInput {
-  return {
-    cityId: rt.options.cityId,
-    batchId: batch.batchId,
-    partIndex: 1,
-    partCount: 1,
-    sessionId,
-    syncSeq: rt.syncSeq,
-    configVersion: batch.configVersion,
-    clientSentAt: batch.clientSentAt,
-    moneyDelta: batch.moneyDelta,
-    taxReportedByClass: batch.taxReportedByClass,
-    expenseReported: batch.expenseReported,
-    xpDelta: batch.xpDelta,
-    creditsApplied: rt.creditsApplied,
-    changes: batch.changes,
-    summaryReport: batch.summaryReport,
-    ...(batch.budgetByService ? { budgetByService: batch.budgetByService } : {}),
-    ...(batch.taxByClass ? { taxByClass: batch.taxByClass } : {}),
-    ...(batch.saveHeader ? { saveHeader: batch.saveHeader } : {}),
-    ...(batch.immediateOps ? { immediateOps: batch.immediateOps } : {}),
-  };
-}
-
 function assertImmediateOnline(rt: SyncControllerRuntime): string {
   if (isControllerDisposed(rt) || rt.sessionId === null || rt.connectionStatus !== 'online') {
     throw new GameClientError({ kind: 'network', message: '需联网才能执行边界接口操作' });
@@ -926,7 +894,11 @@ async function runImmediateSync(
   const batch = buildImmediateBatch(rt, input);
   try {
     const result = await rt.options.client.syncCity(
-      buildImmediateSyncRequest(rt, sessionId, batch),
+      buildSyncInput(rt.options.cityId, batch, {
+        sessionId,
+        syncSeq: rt.syncSeq,
+        creditsApplied: rt.creditsApplied,
+      }),
     );
     if (input.applyLocalMoneyDelta !== false && input.moneyDelta) {
       rt.smoother.applyDelta(input.moneyDelta, rt.now(), { smooth: false });

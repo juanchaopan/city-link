@@ -1,11 +1,10 @@
-import type { BorderPortKind, EdgeDirection } from '@city-link/protocol';
+import type { BorderPortKind } from '@city-link/protocol';
 import {
   canCityLevelUp,
   type CityPopulationSummary,
   type CitySatisfactionBreakdown,
 } from '@city-link/sim';
 import { Container, Graphics, Rectangle } from 'pixi.js';
-import type { BorderPortDisplayItem } from '../../game/border-selectors';
 import type { ServiceViewSubMode } from '../../game/build-catalog';
 import {
   createEconomyController,
@@ -116,21 +115,8 @@ export interface CityScreenView extends ScreenView {
   openLevelUpRitual(params: LevelUpRitualOpenParams): LevelUpRitualHandle;
   closeLevelUpRitual(): void;
   setBadgeGlowProgress(phase01: number | null): void;
-  openBorderPortBubble(
-    port: BorderPortDisplayItem,
-    options?: { readonly showFirstConnectGuide?: boolean },
-  ): void;
   openBorderPortById(pairId: string, kind: BorderPortKind): boolean;
-  flyToBorderPortAndOpenG2(params: {
-    readonly pairId?: string;
-    readonly kind?: BorderPortKind;
-    readonly edge?: EdgeDirection;
-    readonly cell?: number;
-    readonly targetX?: number;
-    readonly targetY?: number;
-  }): void;
   setBorderFrozenTime(timeMs: number | null, pulsePhase01?: number | null): void;
-  setBorderAnimationsEnabled(enabled: boolean): void;
   getBorderOverlayStats(): BorderOverlayStats | null;
   openPopulationCard(): void;
   openSatisfactionCard(): void;
@@ -584,29 +570,10 @@ function createEconomyViewMethods(
     setBadgeGlowProgress: (phase01: number | null) => {
       rt.hud.setBadgeGlowProgress(phase01);
     },
-    openBorderPortBubble: (
-      port: BorderPortDisplayItem,
-      options?: { readonly showFirstConnectGuide?: boolean },
-    ) => {
-      rt.buildHost?.openBorderPortBubble(port, options);
-    },
     openBorderPortById: (pairId: string, kind: BorderPortKind) =>
       rt.buildHost?.openBorderPortById(pairId, kind) ?? false,
-    flyToBorderPortAndOpenG2: (target: {
-      readonly pairId?: string;
-      readonly kind?: BorderPortKind;
-      readonly edge?: EdgeDirection;
-      readonly cell?: number;
-      readonly targetX?: number;
-      readonly targetY?: number;
-    }) => {
-      rt.buildHost?.flyToBorderPortAndOpenG2(target);
-    },
     setBorderFrozenTime: (timeMs: number | null, pulsePhase01?: number | null) => {
       rt.mapView?.setBorderFrozenTime(timeMs, pulsePhase01);
-    },
-    setBorderAnimationsEnabled: (enabled: boolean) => {
-      rt.mapView?.setBorderAnimationsEnabled(enabled);
     },
     getBorderOverlayStats: () => rt.mapView?.getRenderStats().borderOverlay ?? null,
   };

@@ -34,7 +34,8 @@ import {
   cancelFacilityConstruction,
   type CitySimState,
   getBorderTileIndex,
-  isMetroStationFacility,
+  listRailSegments,
+  listRoadSegments,
   type MainRoadComponentsResult,
 } from '@city-link/sim';
 import {
@@ -63,6 +64,8 @@ import {
   selectEdgeSummaries,
   selectMainRoadHighlightTiles,
 } from './border-selectors';
+import { isFacilityActionConstruction } from './build-undo';
+import { collectTilesForRect } from './city-building-changes';
 import type { CitySimSession } from './city-sim-types';
 import type { NeighborMapEntry } from './neighbor-loader';
 import { hasSeenFirstConnectStubGuide, markFirstConnectStubGuideSeen } from './player-hints';
@@ -118,7 +121,6 @@ export interface BorderViewModel {
   readonly isLoading: boolean;
   readonly isOnline: boolean;
   readonly errorMessage: string | null;
-  readonly pendingCancelAckIds: readonly number[];
 }
 
 /** 当场确认边界操作共享可选同步负载。 */
@@ -171,10 +173,7 @@ export interface BorderImmediateOpOutcome {
 
 export type BorderSyncExecutor = Pick<
   SyncController,
-  | 'executeImmediateSync'
-  | 'enqueueLocalChanges'
-  | 'queueCancelledBorderConstructionAck'
-  | 'getPendingCancelledBorderConstructionIds'
+  'executeImmediateSync' | 'enqueueLocalChanges' | 'queueCancelledBorderConstructionAck'
 >;
 
 export interface BorderControllerOptions {
@@ -241,6 +240,9 @@ export interface BorderController {
     readonly excludedRailIds?: readonly number[];
     readonly excludedObjectIds?: readonly number[];
   }): BorderDemolishImpact;
+  findBorderPortForConstruction(
+    constructionId: number,
+  ): { readonly pairId: string; readonly kind: BorderPortKind } | null;
   submitBuildBorder(input: SubmitBuildBorderInput): Promise<BorderImmediateOpOutcome>;
   submitConnectBorder(input: SubmitConnectBorderInput): Promise<BorderImmediateOpOutcome>;
   submitDemolishBorder(input: SubmitDemolishOrCancelBorderInput): Promise<BorderImmediateOpOutcome>;
@@ -283,14 +285,13 @@ interface BorderRuntime {
   readonly edgeCache: Map<string, BorderEdgeCheckState>;
   readonly edgeInFlight: Map<string, Promise<BorderEdgeCheckState>>;
   readonly reconciledCancelledIds: Set<number>;
-  readonly localPendingAckIds: Set<number>;
+  readonly seenGuideCache: Map<string, boolean>;
   pairs: BorderPairView[];
   neighbors: NeighborMapEntry[];
   portsVersion: number;
   loadedPortsVersion: number | null;
   runningPort: RunningPortRef | null;
   isLoading: boolean;
-  isOnline: boolean;
   errorMessage: string | null;
   inFlightList: Promise<void> | null;
   pendingRefreshAfterFlight: boolean;
@@ -309,17 +310,19 @@ function emitUiEvent(rt: BorderRuntime, event: BorderUiEvent): void {
   for (const listener of rt.uiListeners) listener(event);
 }
 
-function readPendingAckIds(rt: BorderRuntime): readonly number[] {
-  const fromSync = rt.options.syncExecutor?.getPendingCancelledBorderConstructionIds() ?? [];
-  return Array.from(new Set([...rt.localPendingAckIds, ...fromSync]));
+function readHasSeenGuide(rt: BorderRuntime): boolean {
+  const playerId = rt.options.getPlayerId();
+  if (!playerId) return true;
+  const cached = rt.seenGuideCache.get(playerId);
+  if (cached !== undefined) return cached;
+  const seen = hasSeenFirstConnectStubGuide(rt.options.storage, playerId);
+  rt.seenGuideCache.set(playerId, seen);
+  return seen;
 }
 
 function buildViewModel(rt: BorderRuntime, nowMs: number): BorderViewModel {
   const state = rt.options.session.getState();
-  const playerId = rt.options.getPlayerId();
   const isOnline = rt.options.getIsOnline();
-  rt.isOnline = isOnline;
-  const hasSeenGuide = playerId ? hasSeenFirstConnectStubGuide(rt.options.storage, playerId) : true;
   const edgeSummaries = selectEdgeSummaries({
     neighbors: rt.neighbors,
     pairs: rt.pairs,
@@ -327,7 +330,7 @@ function buildViewModel(rt: BorderRuntime, nowMs: number): BorderViewModel {
       nowMs,
       cityLevel: state.level,
       isOnline,
-      hasSeenFirstConnectGuide: hasSeenGuide,
+      hasSeenFirstConnectGuide: readHasSeenGuide(rt),
     },
   });
   return {
@@ -338,7 +341,6 @@ function buildViewModel(rt: BorderRuntime, nowMs: number): BorderViewModel {
     isLoading: rt.isLoading,
     isOnline,
     errorMessage: rt.errorMessage,
-    pendingCancelAckIds: readPendingAckIds(rt),
   };
 }
 
@@ -348,15 +350,60 @@ function publishView(rt: BorderRuntime, nowMs?: number): BorderViewModel {
   return next;
 }
 
-function isRegularFacilityConstruction(state: CitySimState, constructionId: number): boolean {
-  if (
-    state.pendingFacilityUpgrades.has(constructionId) ||
-    state.facilityConstructionForestMeta.has(constructionId)
-  ) {
-    return true;
+function resolveConstructionTiles(state: CitySimState, objectId: number): Set<number> {
+  const tiles = new Set<number>();
+  const road = listRoadSegments(state).find((item) => item.id === objectId);
+  if (road) {
+    for (const t of road.tiles) tiles.add(t);
+    return tiles;
   }
-  const fac = state.facilities.get(state.constructions.get(constructionId)?.objectId ?? 0);
-  return Boolean(fac && fac.kind !== 'transport_facility' && !isMetroStationFacility(fac));
+  const rail = listRailSegments(state).find((item) => item.id === objectId);
+  if (rail) {
+    for (const t of rail.tiles) tiles.add(t);
+    return tiles;
+  }
+  const fac = state.facilities.get(objectId);
+  if (fac) {
+    for (const t of collectTilesForRect(fac)) tiles.add(t);
+  }
+  return tiles;
+}
+
+function findPortByTileOverlap(
+  pairs: readonly BorderPairView[],
+  objTiles: ReadonlySet<number>,
+): { readonly pairId: string; readonly kind: BorderPortKind } | null {
+  for (const pair of pairs) {
+    for (const kind of ['highway', 'rail'] as const) {
+      const port = pair.ports[kind];
+      if (
+        port &&
+        port.ourSide.head !== 'none' &&
+        objTiles.has(getBorderTileIndex(pair.edge, port.cell))
+      ) {
+        return { pairId: pair.pairId, kind };
+      }
+    }
+  }
+  return null;
+}
+
+function findBorderPortForConstructionInRuntime(
+  rt: BorderRuntime,
+  constructionId: number,
+): { readonly pairId: string; readonly kind: BorderPortKind } | null {
+  for (const pair of rt.pairs) {
+    for (const kind of ['highway', 'rail'] as const) {
+      if (pair.ports[kind]?.ourSide.connectConstruction === constructionId) {
+        return { pairId: pair.pairId, kind };
+      }
+    }
+  }
+  const state = rt.options.session.getState();
+  const construction = state.constructions.get(constructionId);
+  return construction
+    ? findPortByTileOverlap(rt.pairs, resolveConstructionTiles(state, construction.objectId))
+    : null;
 }
 
 interface CancelDeltaShape {
@@ -410,7 +457,7 @@ function cancelLocalConstructionForFullRefund(
 
   const fullTarget = Math.max(construction.paid, refundHint);
   const config = session.getConfig();
-  const res = isRegularFacilityConstruction(state, constructionId)
+  const res = isFacilityActionConstruction(state, constructionId)
     ? cancelFacilityConstruction(state, constructionId, construction.startedAt, config)
     : cancelConstruction(state, constructionId, construction.startedAt, config);
   if (!res.ok) {
@@ -439,7 +486,6 @@ function recordCancelledConstructionRollback(params: {
   const { rt, constructionId, pairId, portKind, refundHint } = params;
   if (rt.reconciledCancelledIds.has(constructionId)) return 0;
   rt.reconciledCancelledIds.add(constructionId);
-  rt.localPendingAckIds.add(constructionId);
 
   const { refunded, rollbackInput } = cancelLocalConstructionForFullRefund(
     rt,
@@ -502,12 +548,10 @@ function reconcileCancelledConstructionsFromPairs(
   rt: BorderRuntime,
   pairs: readonly BorderPairView[],
 ): void {
-  const activeServerIds = new Set<number>();
   for (const pair of pairs) {
     for (const kind of ['highway', 'rail'] as const) {
       const cancelledId = pair.ports[kind]?.ourSide.cancelledConstruction;
       if (cancelledId == null) continue;
-      activeServerIds.add(cancelledId);
       recordCancelledConstructionRollback({
         rt,
         constructionId: cancelledId,
@@ -517,15 +561,11 @@ function reconcileCancelledConstructionsFromPairs(
       });
     }
   }
-  for (const id of Array.from(rt.localPendingAckIds)) {
-    if (!activeServerIds.has(id)) rt.localPendingAckIds.delete(id);
-  }
 }
 
 async function runRefreshBorderPorts(rt: BorderRuntime): Promise<void> {
   if (rt.disposed) return;
   if (!rt.options.getIsOnline()) {
-    rt.isOnline = false;
     rt.isLoading = false;
     publishView(rt);
     return;
@@ -535,7 +575,6 @@ async function runRefreshBorderPorts(rt: BorderRuntime): Promise<void> {
     return rt.inFlightList;
   }
 
-  rt.isOnline = true;
   rt.isLoading = true;
   rt.errorMessage = null;
   publishView(rt);
@@ -548,14 +587,12 @@ async function runRefreshBorderPorts(rt: BorderRuntime): Promise<void> {
       rt.portsVersion = Math.max(rt.portsVersion, res.portsVersion);
       rt.loadedPortsVersion = Math.max(rt.loadedPortsVersion ?? 0, res.portsVersion);
       rt.runningPort = res.runningPort;
-      rt.isOnline = true;
       rt.errorMessage = null;
       reconcileCancelledConstructionsFromPairs(rt, res.pairs);
     })
     .catch((rawError: unknown) => {
       if (rt.disposed) return;
       const err = toGameClientError(rawError, '边界接口加载失败');
-      if (err.kind === 'network' || err.kind === 'timeout') rt.isOnline = false;
       rt.errorMessage = formatUserFacingError(err, '边界接口加载失败');
       rt.options.onServerError?.(err);
     })
@@ -581,7 +618,6 @@ async function runCheckEdgeForStroke(
   kind: BorderPortKind,
 ): Promise<BorderEdgeCheckState> {
   if (!rt.options.getIsOnline()) {
-    rt.isOnline = false;
     return { status: 'offline', edge, kind, result: null, blockReason: 'OFFLINE_REQUIRED' };
   }
   const key = edgeCacheKey(edge, kind);
@@ -607,7 +643,6 @@ async function runCheckEdgeForStroke(
     .catch((rawError: unknown): BorderEdgeCheckState => {
       const err = toGameClientError(rawError, '检查边界失败');
       if (err.kind === 'network' || err.kind === 'timeout') {
-        rt.isOnline = false;
         return { status: 'offline', edge, kind, result: null, blockReason: 'OFFLINE_REQUIRED' };
       }
       rt.options.onServerError?.(err);
@@ -728,7 +763,6 @@ async function executeImmediateBorderOp(
   payload: BorderImmediateSyncPayload,
 ): Promise<BorderImmediateOpOutcome> {
   if (isRuntimeDisposed(rt) || !rt.options.getIsOnline() || !rt.options.syncExecutor) {
-    rt.isOnline = false;
     publishView(rt);
     return makeOfflineOpRejection(op.opId);
   }
@@ -741,7 +775,6 @@ async function executeImmediateBorderOp(
   } catch (rawError) {
     const err = toGameClientError(rawError, '边界操作失败');
     if (err.kind === 'network' || err.kind === 'timeout') {
-      rt.isOnline = false;
       publishView(rt);
       return { ...makeOfflineOpRejection(op.opId), error: err };
     }
@@ -892,6 +925,8 @@ function createStubPlanningHelpers(rt: BorderRuntime) {
         isOnline: rt.options.getIsOnline(),
         ...params,
       }),
+    findBorderPortForConstruction: (constructionId: number) =>
+      findBorderPortForConstructionInRuntime(rt, constructionId),
   };
 }
 
@@ -905,14 +940,13 @@ function initBorderRuntime(options: BorderControllerOptions): BorderRuntime {
     edgeCache: new Map(),
     edgeInFlight: new Map(),
     reconciledCancelledIds: new Set(),
-    localPendingAckIds: new Set(),
+    seenGuideCache: new Map(),
     pairs: [],
     neighbors: (options.initialNeighbors ?? []).slice(),
     portsVersion: Math.max(0, Math.trunc(options.initialPortsVersion ?? 0)),
     loadedPortsVersion: null,
     runningPort: options.initialRunningPort ?? null,
     isLoading: false,
-    isOnline: options.getIsOnline(),
     errorMessage: null,
     inFlightList: null,
     pendingRefreshAfterFlight: false,
@@ -927,13 +961,11 @@ function initBorderRuntime(options: BorderControllerOptions): BorderRuntime {
 function createBorderGuideAndEventActions(rt: BorderRuntime) {
   const { options } = rt;
   return {
-    shouldShowFirstConnectStubGuide() {
-      const playerId = options.getPlayerId();
-      return playerId ? !hasSeenFirstConnectStubGuide(options.storage, playerId) : false;
-    },
+    shouldShowFirstConnectStubGuide: () => !readHasSeenGuide(rt),
     markFirstConnectStubGuideSeen() {
       const playerId = options.getPlayerId();
       if (!playerId) return;
+      rt.seenGuideCache.set(playerId, true);
       markFirstConnectStubGuideSeen(options.storage, playerId);
       publishView(rt);
     },
@@ -983,7 +1015,6 @@ export function createBorderController(options: BorderControllerOptions): Border
     refreshBorderPorts: () => runRefreshBorderPorts(rt),
     async notifyOnline() {
       if (rt.disposed || !options.getIsOnline()) return;
-      rt.isOnline = true;
       rt.errorMessage = null;
       publishView(rt);
       await runRefreshBorderPorts(rt);

@@ -310,43 +310,6 @@ function mountDemolishConfirmControl(params: {
   return undefined;
 }
 
-function isDemolishBubbleOptions(
-  value: ZoneOrBuildingDemolishPreview | DemolishBubbleOptions | null | undefined,
-): value is DemolishBubbleOptions {
-  if (!value || typeof value !== 'object') return false;
-  return (
-    'borderImpact' in value ||
-    'zonePreview' in value ||
-    'facilityPreview' in value ||
-    'initialHoldProgress' in value
-  );
-}
-
-function resolveDemolishBubbleArgs(
-  zoneOrOptions?: ZoneOrBuildingDemolishPreview | DemolishBubbleOptions | null,
-  facilityPreviewArg?: FacilityDemolishPreview | null,
-): {
-  readonly zonePreview: ZoneOrBuildingDemolishPreview | null | undefined;
-  readonly facilityPreview: FacilityDemolishPreview | null | undefined;
-  readonly borderImpact: BorderDemolishImpact | null;
-  readonly initialHoldProgress: number | undefined;
-} {
-  if (isDemolishBubbleOptions(zoneOrOptions)) {
-    return {
-      zonePreview: zoneOrOptions.zonePreview,
-      facilityPreview: zoneOrOptions.facilityPreview,
-      borderImpact: zoneOrOptions.borderImpact ?? null,
-      initialHoldProgress: zoneOrOptions.initialHoldProgress,
-    };
-  }
-  return {
-    zonePreview: zoneOrOptions,
-    facilityPreview: facilityPreviewArg,
-    borderImpact: null,
-    initialHoldProgress: undefined,
-  };
-}
-
 function buildDemolishDangerLines(
   preview: DemolishPreview,
   snapshot: Snapshot,
@@ -376,27 +339,30 @@ function appendBorderOutcomeIfAffected(
   return cursorY + diagram.height + space.s;
 }
 
+function canConfirmAnyDemolish(preview: DemolishPreview, options: DemolishBubbleOptions): boolean {
+  return (
+    preview.canConfirm ||
+    Boolean(options.zonePreview?.canConfirm) ||
+    Boolean(options.facilityPreview?.canConfirm)
+  );
+}
+
 /** 创建拆除气泡（D9 / D9b / D10）：标题、受影响的楼和人、边界接口拆后结果图与单点/长按确认按钮。 */
 export function createDemolishBubbleContent(
   preview: DemolishPreview,
   snapshot: Snapshot,
   onConfirmDemolish: () => void,
-  zoneOrOptions?: ZoneOrBuildingDemolishPreview | DemolishBubbleOptions | null,
-  facilityPreviewArg?: FacilityDemolishPreview | null,
+  options: DemolishBubbleOptions = {},
 ): DemolishBubbleResult {
-  const args = resolveDemolishBubbleArgs(zoneOrOptions, facilityPreviewArg);
+  const { zonePreview, facilityPreview, initialHoldProgress } = options;
+  const borderImpact = options.borderImpact ?? null;
   const title = createBubbleTitle(
-    resolveDemolishBubbleTitle(preview, snapshot, args.zonePreview, args.facilityPreview),
+    resolveDemolishBubbleTitle(preview, snapshot, zonePreview, facilityPreview),
   );
   title.label = 'demolish-bubble-title';
-  const lineTexts = buildDemolishDangerLines(
-    preview,
-    snapshot,
-    args.zonePreview,
-    args.facilityPreview,
-  );
+  const lineTexts = buildDemolishDangerLines(preview, snapshot, zonePreview, facilityPreview);
 
-  const isBorder = Boolean(args.borderImpact?.affectsBorderPort);
+  const isBorder = Boolean(borderImpact?.affectsBorderPort);
   const width = Math.max(
     isBorder ? 248 : MIN_WIDTH,
     Math.ceil(Math.max(title.width, ...lineTexts.map((line) => line.width))) + space.m * 2,
@@ -412,21 +378,17 @@ export function createDemolishBubbleContent(
 
   const buttonY = appendBorderOutcomeIfAffected(
     content,
-    args.borderImpact,
+    borderImpact,
     width,
     FIRST_LINE_Y + lineTexts.length * LINE_STEP + 2,
   );
-  const canConfirm =
-    preview.canConfirm ||
-    Boolean(args.zonePreview?.canConfirm) ||
-    Boolean(args.facilityPreview?.canConfirm);
   const hold = mountDemolishConfirmControl({
     content,
     width,
     buttonY,
-    canConfirm,
-    borderImpact: args.borderImpact,
-    initialHoldProgress: args.initialHoldProgress,
+    canConfirm: canConfirmAnyDemolish(preview, options),
+    borderImpact,
+    initialHoldProgress,
     onConfirmDemolish,
   });
 

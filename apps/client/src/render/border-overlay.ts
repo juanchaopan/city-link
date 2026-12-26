@@ -2,7 +2,11 @@ import type { BorderPortKind, EdgeDirection } from '@city-link/protocol';
 import { getBorderTileCoord, SIM_MAP_SIZE, tileXOf, tileYOf } from '@city-link/sim';
 import { decodeSurfaceWater, type TerrainData, WATER_RIVER } from '@city-link/terrain/codec';
 import { Container, Graphics, Text } from 'pixi.js';
-import type { BorderEdgeSummary, BorderPortDisplayItem } from '../game/border-selectors';
+import type {
+  BorderEdgeSummary,
+  BorderPortDisplayItem,
+  BorderPortDisplayStatus,
+} from '../game/border-selectors';
 import {
   BORDER_PALETTE,
   drawBorderConnectWorldOverlay,
@@ -60,11 +64,16 @@ function clampCenterX(x: number, nodeWidth: number, viewportWidth: number): numb
   return Math.round(Math.max(half, Math.min(viewportWidth - half, x)));
 }
 
-interface EdgeMidBadgeNode {
+interface AnchoredNode {
+  readonly view: Container;
+  readonly worldPos: WorldPoint;
+  readonly cachedWidth?: number;
+}
+
+interface EdgeMidBadgeNode extends AnchoredNode {
   readonly edge: EdgeDirection;
   readonly key: string;
-  readonly worldPos: WorldPoint;
-  readonly view: Container;
+  readonly cachedWidth: number;
 }
 
 interface PortMarkerNode {
@@ -76,12 +85,20 @@ interface PortMarkerNode {
   readonly ringGraphics: Graphics;
   screenPos: ScreenPoint;
   visible: boolean;
+  ringDirty: boolean;
 }
 
-interface RiverBoatNode {
+interface RiverBoatNode extends AnchoredNode {
   readonly crossing: BorderRiverCrossing;
-  readonly worldPos: WorldPoint;
-  readonly view: Container;
+}
+
+function isAnimatedPortStatus(status: BorderPortDisplayStatus): boolean {
+  return (
+    status === 'incoming_running' ||
+    status === 'incoming_last_day' ||
+    status === 'both_unmatched' ||
+    status === 'connected'
+  );
 }
 
 function edgeMidOutwardWorld(edge: EdgeDirection): WorldPoint {
@@ -305,6 +322,7 @@ function buildPortMarkerNode(
     ringGraphics,
     screenPos: { x: 0, y: 0 },
     visible: false,
+    ringDirty: false,
   };
 }
 
@@ -391,12 +409,18 @@ export class BorderOverlay {
   private readonly portMarkers = new Map<string, PortMarkerNode>();
   private readonly riverBoats: RiverBoatNode[] = [];
   private readonly connectedFlashes = new Map<string, number>();
+  private readonly expiredFlashKeys = new Set<string>();
+  private readonly ringDrawState = {
+    pulsePhase: 0,
+    flowPhase: 0,
+    connectedFlashAlpha: 0,
+    existingFlashAlpha: 0,
+  };
   private mainRoadTiles: readonly number[] = [];
   private dragState: BorderDragOverlayState | null = null;
   private connectState: BorderConnectHighlightState | null = null;
-  private dragHintBadge: { readonly view: Container; readonly worldPos: WorldPoint } | null = null;
-  private connectBrokenLink: { readonly view: Container; readonly worldPos: WorldPoint } | null =
-    null;
+  private dragHintBadge: (AnchoredNode & { readonly cachedWidth: number }) | null = null;
+  private connectBrokenLink: AnchoredNode | null = null;
   private animationsEnabled = true;
   private frozenTimeMs: number | null = null;
   private frozenPulsePhase: number | null = null;
@@ -501,6 +525,7 @@ export class BorderOverlay {
       key: nextKey,
       worldPos: edgeMidOutwardWorld(summary.edge),
       view,
+      cachedWidth: view.width,
     });
   }
 
@@ -563,7 +588,11 @@ export class BorderOverlay {
     const view = buildEdgeBlockBadge(state);
     if (!view) return;
     this.dragHintLayer.addChild(view);
-    this.dragHintBadge = { view, worldPos: edgeMidOutwardWorld(state.preview.edge) };
+    this.dragHintBadge = {
+      view,
+      worldPos: edgeMidOutwardWorld(state.preview.edge),
+      cachedWidth: view.width,
+    };
   }
 
   private clearConnectBrokenLink(): void {
@@ -647,29 +676,64 @@ export class BorderOverlay {
     return (this.elapsedMs % BORDER_TRANSIT_FLOW_PERIOD_MS) / BORDER_TRANSIT_FLOW_PERIOD_MS;
   }
 
-  private resolveExistingFlashAlpha(port: BorderPortDisplayItem): number {
+  private isExistingFlashTarget(port: BorderPortDisplayItem): boolean {
     const drag = this.dragState?.preview;
-    if (drag?.edgeBlockIcon !== 'flash_existing') return 0;
-    if (drag.edge !== port.edge || drag.kind !== port.kind) return 0;
+    return (
+      drag?.edgeBlockIcon === 'flash_existing' && drag.edge === port.edge && drag.kind === port.kind
+    );
+  }
+
+  private resolveExistingFlashAlpha(port: BorderPortDisplayItem): number {
+    if (!this.isExistingFlashTarget(port)) return 0;
     if (!this.animationsEnabled || this.frozenTimeMs !== null) return 1;
     const phase =
       (this.existingFlashElapsedMs % BORDER_EXISTING_FLASH_MS) / BORDER_EXISTING_FLASH_MS;
     return 0.35 + 0.65 * Math.abs(Math.sin(phase * Math.PI * 2));
   }
 
+  private redrawSinglePortRing(
+    key: string,
+    node: PortMarkerNode,
+    pulsePhase: number,
+    flowPhase: number,
+  ): void {
+    const flashLeft = this.connectedFlashes.get(key) ?? 0;
+    this.ringDrawState.pulsePhase = pulsePhase;
+    this.ringDrawState.flowPhase = flowPhase;
+    this.ringDrawState.connectedFlashAlpha =
+      flashLeft > 0 ? Math.min(1, flashLeft / BORDER_CONNECTED_FLASH_MS) : 0;
+    this.ringDrawState.existingFlashAlpha = this.resolveExistingFlashAlpha(node.port);
+    drawBorderPortRing(node.ringGraphics, node.port, this.ringDrawState);
+    node.ringDirty = false;
+  }
+
   private redrawPortRings(): void {
     const pulsePhase = this.resolvePulsePhase();
     const flowPhase = this.resolveFlowPhase();
     for (const [key, node] of this.portMarkers) {
-      const flashLeft = this.connectedFlashes.get(key) ?? 0;
-      const connectedFlashAlpha =
-        flashLeft > 0 ? Math.min(1, flashLeft / BORDER_CONNECTED_FLASH_MS) : 0;
-      drawBorderPortRing(node.ringGraphics, node.port, {
-        pulsePhase,
-        flowPhase,
-        connectedFlashAlpha,
-        existingFlashAlpha: this.resolveExistingFlashAlpha(node.port),
-      });
+      this.redrawSinglePortRing(key, node, pulsePhase, flowPhase);
+    }
+  }
+
+  private needsTickRedraw(key: string, port: BorderPortDisplayItem): boolean {
+    return (
+      isAnimatedPortStatus(port.displayStatus) ||
+      this.connectedFlashes.has(key) ||
+      this.expiredFlashKeys.has(key) ||
+      this.isExistingFlashTarget(port)
+    );
+  }
+
+  private redrawAnimatedVisiblePortRings(): void {
+    const pulsePhase = this.resolvePulsePhase();
+    const flowPhase = this.resolveFlowPhase();
+    for (const [key, node] of this.portMarkers) {
+      if (!this.needsTickRedraw(key, node.port)) continue;
+      if (!node.visible) {
+        node.ringDirty = true;
+        continue;
+      }
+      this.redrawSinglePortRing(key, node, pulsePhase, flowPhase);
     }
   }
 
@@ -681,27 +745,37 @@ export class BorderOverlay {
     if (this.dragState?.preview.edgeBlockIcon === 'flash_existing') {
       this.existingFlashElapsedMs += dt;
     }
+    this.expiredFlashKeys.clear();
     for (const [key, remaining] of this.connectedFlashes) {
       const next = remaining - dt;
-      if (next <= 0) this.connectedFlashes.delete(key);
-      else this.connectedFlashes.set(key, next);
+      if (next <= 0) {
+        this.connectedFlashes.delete(key);
+        this.expiredFlashKeys.add(key);
+      } else {
+        this.connectedFlashes.set(key, next);
+      }
     }
-    if (this.portMarkers.size > 0) this.redrawPortRings();
+    if (this.portMarkers.size > 0) this.redrawAnimatedVisiblePortRings();
+    this.expiredFlashKeys.clear();
   }
 
   private positionAnchoredNode(
-    node: { readonly view: Container; readonly worldPos: WorldPoint } | null,
-    camera: MapCamera,
-    opts: { readonly clampX?: boolean; readonly offsetY?: number } = {},
+    node: AnchoredNode | null,
+    viewportW: number,
+    viewportH: number,
+    clampX = false,
+    offsetY = 0,
   ): void {
-    if (!node) return;
-    const { width, height } = camera.getViewport();
+    const camera = this.lastCamera;
+    if (!node || !camera) return;
     const screen = camera.worldToScreen(node.worldPos.x, node.worldPos.y);
-    const vis = isScreenVisible(screen, width, height);
+    const vis = isScreenVisible(screen, viewportW, viewportH);
     node.view.visible = vis;
     if (!vis) return;
-    const x = opts.clampX ? clampCenterX(screen.x, node.view.width, width) : Math.round(screen.x);
-    node.view.position.set(x, Math.round(screen.y) + (opts.offsetY ?? 0));
+    const x = clampX
+      ? clampCenterX(screen.x, node.cachedWidth ?? node.view.width, viewportW)
+      : Math.round(screen.x);
+    node.view.position.set(x, Math.round(screen.y) + offsetY);
   }
 
   updateScreenLayout(camera: MapCamera): void {
@@ -710,24 +784,30 @@ export class BorderOverlay {
     const { width, height } = camera.getViewport();
 
     for (const node of this.edgeBadges.values()) {
-      this.positionAnchoredNode(node, camera, { clampX: true });
+      this.positionAnchoredNode(node, width, height, true, 0);
     }
     for (const boat of this.riverBoats) {
-      this.positionAnchoredNode(boat, camera);
+      this.positionAnchoredNode(boat, width, height, false, 0);
     }
-    for (const node of this.portMarkers.values()) {
+    let pulsePhase: number | undefined;
+    let flowPhase: number | undefined;
+    for (const [key, node] of this.portMarkers) {
+      const wasVisible = node.visible;
       const screen = camera.worldToScreen(node.worldPos.x, node.worldPos.y);
       const vis = isScreenVisible(screen, width, height);
       node.visible = vis;
       node.screenPos = screen;
       node.view.visible = vis;
-      if (vis) node.view.position.set(Math.round(screen.x), Math.round(screen.y));
+      if (!vis) continue;
+      node.view.position.set(Math.round(screen.x), Math.round(screen.y));
+      if (!wasVisible && node.ringDirty) {
+        pulsePhase ??= this.resolvePulsePhase();
+        flowPhase ??= this.resolveFlowPhase();
+        this.redrawSinglePortRing(key, node, pulsePhase, flowPhase);
+      }
     }
-    this.positionAnchoredNode(this.dragHintBadge, camera, {
-      clampX: true,
-      offsetY: DRAG_HINT_OFFSET_Y,
-    });
-    this.positionAnchoredNode(this.connectBrokenLink, camera);
+    this.positionAnchoredNode(this.dragHintBadge, width, height, true, DRAG_HINT_OFFSET_Y);
+    this.positionAnchoredNode(this.connectBrokenLink, width, height, false, 0);
   }
 
   /** 手指 44px 圆内优先命中最近的边界接口（全城档与所有缩放档均响应）。 */

@@ -283,7 +283,6 @@ class CityMapViewController implements CityMapView {
   setBorderSummaries(summaries: readonly BorderEdgeSummary[]): void {
     if (this.destroyed) return;
     this.borderOverlay.setEdgeSummaries(summaries);
-    this.borderOverlay.updateScreenLayout(this.camera);
   }
 
   setMainRoadHighlightTiles(tiles: readonly number[]): void {
@@ -294,7 +293,6 @@ class CityMapViewController implements CityMapView {
   setBorderDragOverlay(state: BorderDragOverlayState | null): void {
     if (this.destroyed) return;
     this.borderOverlay.setDragOverlay(state);
-    this.borderOverlay.updateScreenLayout(this.camera);
   }
 
   setBorderConnectHighlight(state: BorderConnectHighlightState | null): void {
@@ -305,11 +303,6 @@ class CityMapViewController implements CityMapView {
   triggerBorderConnectedFlash(pairId: string, kind: BorderPortKind): void {
     if (this.destroyed) return;
     this.borderOverlay.triggerConnectedFlash(pairId, kind);
-  }
-
-  setBorderAnimationsEnabled(enabled: boolean): void {
-    if (this.destroyed) return;
-    this.borderOverlay.setAnimationsEnabled(enabled);
   }
 
   setBorderFrozenTime(timeMs: number | null, pulsePhase01?: number | null): void {
@@ -324,11 +317,6 @@ class CityMapViewController implements CityMapView {
   ): BorderPortHitResult | null {
     if (this.destroyed) return null;
     return this.borderOverlay.hitTestPort(screenX, screenY, hitRadiusPx);
-  }
-
-  getBorderPortScreenPos(pairId: string, kind: BorderPortKind): ScreenPoint | null {
-    if (this.destroyed) return null;
-    return this.borderOverlay.getPortScreenPosition(pairId, kind);
   }
 
   refreshRoadOverlay(snapshot: ReadonlyRoadRenderSnapshot | null): void {

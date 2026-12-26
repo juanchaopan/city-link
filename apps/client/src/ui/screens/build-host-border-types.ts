@@ -15,6 +15,16 @@ export interface BorderConnectSession {
   readonly cell: number;
 }
 
+/** 飞行定位并打开 G2 边界接口气泡的目标参数。 */
+export interface BorderPortFlyTarget {
+  readonly pairId?: string;
+  readonly kind?: BorderPortKind;
+  readonly edge?: EdgeDirection;
+  readonly cell?: number;
+  readonly targetX?: number;
+  readonly targetY?: number;
+}
+
 export interface BorderPreviewSyncResult {
   readonly borderPriceOverride: PriceBubbleModel | null;
   readonly anchorOverride: PreviewAnchor | null;
@@ -27,9 +37,6 @@ export interface BuildHostBorderBridge {
     options?: { readonly showFirstConnectGuide?: boolean },
   ): void;
   openBorderPortById(pairId: string, kind: BorderPortKind): boolean;
-  enterConnectMode(port: BorderPortDisplayItem): void;
-  getConnectSession(): BorderConnectSession | null;
-  clearConnectSession(): void;
   handleBackFromBuild(): boolean;
   handleDiscardOrCancelStroke(): void;
   syncBuildPreview(snapshot: ReadonlyBuildStateSnapshot): BorderPreviewSyncResult;
@@ -47,14 +54,7 @@ export interface BuildHostBorderBridge {
     portRef: { readonly pairId: string; readonly kind: BorderPortKind },
     nowMs: number,
   ): boolean;
-  flyToPortAndOpenG2(params: {
-    readonly pairId?: string;
-    readonly kind?: BorderPortKind;
-    readonly edge?: EdgeDirection;
-    readonly cell?: number;
-    readonly targetX?: number;
-    readonly targetY?: number;
-  }): void;
+  flyToPortAndOpenG2(params: BorderPortFlyTarget): void;
   onActiveBubbleCleared(): void;
   dispose(): void;
 }

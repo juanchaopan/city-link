@@ -471,6 +471,7 @@ export type { IntersectionConversionPreview } from './intersection-actions';
 export { isIntersectionConversion, listTilesOfIntersectionWork } from './intersection-works';
 export type { IntersectionWork, IntersectionWorks } from './intersection-works';
 export { previewClearForest, previewDemolish, previewRoadPlan } from './road-planner';
+export { collectClearanceTargets, computeShortfall, sumPopulationByIds } from './plan-helpers';
 export type {
   ClearForestPreview,
   DemolishPreview,

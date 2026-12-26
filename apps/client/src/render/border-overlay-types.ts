@@ -18,7 +18,6 @@ export const BORDER_PORT_HIT_RADIUS_PX = 22;
 /** D3b / D3c 拖动接近边界时的只读渲染输入。 */
 export interface BorderDragOverlayState {
   readonly preview: BorderDragPreviewResult;
-  readonly checkingEdge?: boolean;
   readonly tipTileIndex?: number | null;
   readonly neighborProtectionDaysLeft?: number;
 }

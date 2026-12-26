@@ -11,13 +11,7 @@ import type {
 } from '@city-link/protocol';
 import {
   addRoadSegment,
-  BALANCE_CONFIG_V1,
   type CitySimState,
-  rebuildRoadGridAndGraph,
-  recomputeEnvironmentField,
-  recomputeNearbyMallMask,
-  recomputeServiceCoverage,
-  recomputeUtilities,
   SIM_MAP_SIZE,
   tileIndexOf,
   upsertConstruction,
@@ -34,15 +28,14 @@ import {
 } from '../game/border-test-helpers';
 import { createBuildController } from '../game/build-controller';
 import { type CitySimSession, createCitySimSession } from '../game/city-sim-bridge';
-import type { MailController, MailViewModel, PendingMailViewItem } from '../game/mail-controller';
+import type { MailController, MailViewModel } from '../game/mail-controller';
 import { downsampleTerrain4x, type NeighborMapEntry } from '../game/neighbor-loader';
 import { type CityScreenState, computeXpForNextLevel } from '../game/start-flow';
-import { createStore } from '../game/store';
-import { MAX_BAKE_PER_FRAME } from '../render/chunk-atlas';
-import { tileToWorld, TOTAL_CHUNKS } from '../render/map-camera';
+import { tileToWorld } from '../render/map-camera';
 import { type CityScreenView, createCityScreen } from '../ui/screens/city-screen';
 import type { UiLayoutMetrics } from '../ui/screens/types';
 import { buildGalleryState, GALLERY_FIXED_TIME } from './fixtures';
+import { buildSamplePendingMails, refreshShowcaseSimSession } from './showcase-helpers';
 import {
   addRoadLine,
   type BuildingSeedSpec,
@@ -372,66 +365,9 @@ export function addFreightStation(
   }
 }
 
-function makeB5PendingItem(
-  spec: Pick<PendingMailViewItem, 'id' | 'kind' | 'payload'> & {
-    readonly ageMs: number;
-    readonly claimed?: boolean;
-    readonly rewardLevel?: number;
-    readonly rewardMoney?: number;
-  },
-): PendingMailViewItem {
-  const createdAt = GALLERY_FIXED_TIME - spec.ageMs;
-  const claimed = Boolean(spec.claimed);
-  return {
-    id: spec.id,
-    source: 'server',
-    kind: spec.kind,
-    payload: spec.payload,
-    createdAt,
-    readAt: claimed ? createdAt : null,
-    resolvedAt: claimed ? createdAt : null,
-    expiresAt: claimed ? createdAt + 30 * BORDER_DAY_MS : null,
-    isResolved: claimed,
-    isClaimed: claimed,
-    isClaiming: false,
-    ...(spec.rewardLevel !== undefined ? { rewardLevel: spec.rewardLevel } : {}),
-    ...(spec.rewardMoney !== undefined ? { rewardMoney: spec.rewardMoney } : {}),
-  };
-}
-
 export function buildB5PendingMailViewModel(): MailViewModel {
   return {
-    pendingItems: [
-      makeB5PendingItem({
-        id: 'b5_stub_1',
-        kind: 'border_stub',
-        payload: { title: '云港市的铁路对着你', daysLeft: 5, targetX: 128, targetY: 0 },
-        ageMs: 15 * 60_000,
-      }),
-      makeB5PendingItem({
-        id: 'b5_friend_1',
-        kind: 'friend_request',
-        payload: { title: '桃溪想加你为好友' },
-        ageMs: 45 * 60_000,
-      }),
-      makeB5PendingItem({
-        id: 'b5_reward_4',
-        kind: 'level_reward',
-        payload: { level: 4, money: 500_000 },
-        ageMs: BORDER_HOUR_MS,
-        rewardLevel: 4,
-        rewardMoney: 500_000,
-      }),
-      makeB5PendingItem({
-        id: 'b5_reward_3',
-        kind: 'level_reward',
-        payload: { level: 3, money: 300_000 },
-        ageMs: 2 * BORDER_DAY_MS,
-        claimed: true,
-        rewardLevel: 3,
-        rewardMoney: 300_000,
-      }),
-    ],
+    pendingItems: buildSamplePendingMails({ x: 128, y: 0 }),
     noticeItems: [],
     pendingCount: 3,
     unreadNoticeCount: 1,
@@ -443,24 +379,9 @@ export function buildB5PendingMailViewModel(): MailViewModel {
   };
 }
 
-export function createStaticBorderMailController(vm: MailViewModel): MailController {
-  const store = createStore(vm);
-  return {
-    store,
-    getMailViewModel: () => store.get(),
-    observeMailVersion: () => Promise.resolve(),
-    notifyOnline: () => Promise.resolve(),
-    openMailbox: () => Promise.resolve(),
-    refreshMails: () => Promise.resolve(),
-    markNoticeRead: () => Promise.resolve({ ok: true, source: 'local', updated: false }),
-    claimLevelReward: () => Promise.resolve({ ok: false, reason: 'offline', message: '只读预览' }),
-    syncLocalState: () => undefined,
-    dispose: () => undefined,
-  };
-}
-
 export interface BorderShowcaseContextOptions {
   readonly metrics: UiLayoutMetrics;
+  readonly terrain?: TerrainData;
   readonly level?: number;
   readonly money?: number;
   readonly isOnline?: boolean;
@@ -489,17 +410,8 @@ function initShowcaseSimSession(
     clockOriginMs: GALLERY_FIXED_TIME - 14 * 60_000,
     enableHourlyPipeline: false,
   });
-  const simState = session.getState();
-  opts.seedCity?.(simState);
-  rebuildRoadGridAndGraph(simState, BALANCE_CONFIG_V1);
-  recomputeServiceCoverage(simState, BALANCE_CONFIG_V1);
-  recomputeUtilities(simState, BALANCE_CONFIG_V1);
-  recomputeNearbyMallMask(simState, BALANCE_CONFIG_V1);
-  recomputeEnvironmentField(simState, session.getTerrainView(), BALANCE_CONFIG_V1);
-  session.notifyStateMutated(undefined, GALLERY_FIXED_TIME, {
-    zoneChanged: true,
-    refreshDerived: true,
-  });
+  opts.seedCity?.(session.getState());
+  refreshShowcaseSimSession(session, GALLERY_FIXED_TIME);
   return session;
 }
 
@@ -546,7 +458,7 @@ export async function createBorderShowcaseContext(opts: BorderShowcaseContextOpt
   readonly screen: CityScreenView;
   readonly borderController: BorderController;
 }> {
-  const terrain = createBorderShowcaseTerrain();
+  const terrain = opts.terrain ?? createBorderShowcaseTerrain();
   const session = initShowcaseSimSession(terrain, opts);
   const storage = makeMemoryTestStorage();
   if (!opts.showFirstConnectGuide) {
@@ -598,13 +510,6 @@ export async function createBorderShowcaseContext(opts: BorderShowcaseContextOpt
   });
   screen.setBorderFrozenTime(GALLERY_FIXED_TIME, BORDER_G1_PULSE_PHASE);
   return { screen, borderController };
-}
-
-export function bakeOverviewChunks(screen: CityScreenView): void {
-  screen.tickFrame(1_200);
-  for (let baked = 0; baked < TOTAL_CHUNKS; baked += MAX_BAKE_PER_FRAME) {
-    screen.tickFrame(16);
-  }
 }
 
 export { makeTestBorderPort, makeTestBorderSide };

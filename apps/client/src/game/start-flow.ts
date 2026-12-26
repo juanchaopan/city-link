@@ -180,10 +180,22 @@ interface FlowRuntime {
   activeCitySession: ActiveCitySession | null;
   pendingBaselineSave: { cityId: string; save: CitySaveData } | null;
   enteredOfflineFromCache: boolean;
+  cachedPlayerId: string | null | undefined;
 }
 
 function serverNow(rt: FlowRuntime): number {
   return rt.now() + rt.serverTimeOffsetMs;
+}
+
+function resolvePlayerId(rt: FlowRuntime): string | null {
+  if (rt.lastEnter?.playerId) {
+    rt.cachedPlayerId = rt.lastEnter.playerId;
+    return rt.cachedPlayerId;
+  }
+  if (rt.cachedPlayerId === undefined) {
+    rt.cachedPlayerId = readLocalCityCache(rt.storage)?.playerId ?? null;
+  }
+  return rt.cachedPlayerId;
 }
 
 function attachUpdateOverlay<T extends StartFlowState>(rt: FlowRuntime, state: T): T {
@@ -383,7 +395,7 @@ function createActiveCitySession(
     client: rt.client,
     syncExecutor: rt.syncController ?? undefined,
     storage: rt.storage,
-    getPlayerId: () => rt.lastEnter?.playerId ?? readLocalCityCache(rt.storage)?.playerId ?? null,
+    getPlayerId: () => resolvePlayerId(rt),
     getIsOnline: () => isCityOnline(rt, city.cityId),
     initialPortsVersion: city.portsVersion,
     initialRunningPort: city.runningPort,
@@ -552,6 +564,7 @@ function resetNeighborLoading(rt: FlowRuntime): void {
 }
 
 function clearEndedCityLocalArtifacts(rt: FlowRuntime, cityId: string): void {
+  rt.cachedPlayerId = null;
   clearLocalCityCache(rt.storage);
   if (!cityId) return;
   rt.storage.remove(buildSyncQueueStorageKey(cityId));
@@ -1082,6 +1095,7 @@ async function enterCityState(
   rt.lastCity = city;
 
   if (!offline && rt.lastEnter) {
+    rt.cachedPlayerId = rt.lastEnter.playerId;
     writeLocalCityCache(rt.storage, {
       playerId: rt.lastEnter.playerId,
       city,
@@ -1133,6 +1147,7 @@ async function routeAfterPrivacy(rt: FlowRuntime, enter: EnterResult): Promise<v
     });
     return;
   }
+  rt.cachedPlayerId = null;
   clearLocalCityCache(rt.storage);
   if (enter.newPlayerPaused) {
     rt.store.set(makeLoadingState('new_player_paused', 0, '新玩家暂缓进入，请稍后再试', '重试'));
@@ -1640,6 +1655,7 @@ async function resumeSameCityOnline(
   const isMaint = Boolean(enter.maintenance?.active);
   rt.enteredOfflineFromCache = false;
   rt.lastCity = enter.city;
+  rt.cachedPlayerId = enter.playerId;
   writeLocalCityCache(rt.storage, {
     playerId: enter.playerId,
     city: enter.city,
@@ -2158,13 +2174,14 @@ function createFlowRuntime(
     activeCitySession: null,
     pendingBaselineSave: null,
     enteredOfflineFromCache: false,
+    cachedPlayerId: undefined,
   };
   (rt as { notifySubscribe: NotifySubscribeController }).notifySubscribe =
     createNotifySubscribeController({
       requestSubscribeMessage: deps.requestSubscribeMessage,
       client: deps.client,
       storage: deps.storage,
-      getPlayerId: () => rt.lastEnter?.playerId ?? readLocalCityCache(rt.storage)?.playerId ?? null,
+      getPlayerId: () => resolvePlayerId(rt),
       getIsOnline: () => {
         const cur = rt.store.get();
         return cur.screen === 'city' ? !cur.offline && cur.sessionId !== null : true;

@@ -97,8 +97,6 @@ export interface CityMapView {
   setBorderConnectHighlight(state: BorderConnectHighlightState | null): void;
   /** 触发某接口接好瞬间 600ms 金色闪光。 */
   triggerBorderConnectedFlash(pairId: string, kind: BorderPortKind): void;
-  /** 控制边界动效开关（关闭时静态定格关键帧）。 */
-  setBorderAnimationsEnabled(enabled: boolean): void;
   /** 定格边界光环与闪烁至指定时刻/相位（视觉截屏专用）；传 null 恢复。 */
   setBorderFrozenTime(timeMs: number | null, pulsePhase01?: number | null): void;
   /** 44px 圆内优先拾取最近的边界接口（全城档也响应）。 */
@@ -107,7 +105,6 @@ export interface CityMapView {
     screenY: number,
     hitRadiusPx?: number,
   ): BorderPortHitResult | null;
-  getBorderPortScreenPos(pairId: string, kind: BorderPortKind): ScreenPoint | null;
   setSimSnapshot(
     snapshot: ReadonlyRoadRenderSnapshot | null,
     dirtyChunks?: readonly { cx: number; cy: number }[],

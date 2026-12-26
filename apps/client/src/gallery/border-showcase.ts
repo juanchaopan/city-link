@@ -1,6 +1,5 @@
 /** 邻居和线头效果页 14 个场景（B5、D3b、D3c、D4b、D10、G1、G2、G2a、G2b、G2c、G2d、G3、G5、G6）。 */
 
-import { ButtonContainer } from '@pixi/ui';
 import type { Container } from 'pixi.js';
 import { createSubscribePromptOverlay } from '../ui/screens/subscribe-prompt';
 import type { UiLayoutMetrics } from '../ui/screens/types';
@@ -8,7 +7,6 @@ import {
   addActiveRailLine,
   addFreightStation,
   addHighwayLine,
-  bakeOverviewChunks,
   BORDER_DAY_MS,
   BORDER_G1_PULSE_PHASE,
   BORDER_HOUR_MS,
@@ -16,13 +14,17 @@ import {
   buildNeighborEntries,
   createBorderShowcaseContext,
   createBorderShowcaseTerrain,
-  createStaticBorderMailController,
   makeBorderPairFixture,
   makeTestBorderPort,
   makeTestBorderSide,
   seedBorderDistrict,
 } from './border-showcase-fixtures';
 import { GALLERY_FIXED_TIME } from './fixtures';
+import {
+  bakeOverviewChunks,
+  createStaticMailController,
+  pressButtonByLabel,
+} from './showcase-helpers';
 import { addRoadLine } from './zone-showcase';
 
 export const BORDER_GALLERY_SCREENS = [
@@ -44,14 +46,8 @@ export const BORDER_GALLERY_SCREENS = [
 
 export type BorderGalleryScreenId = (typeof BORDER_GALLERY_SCREENS)[number];
 
-function pressButtonByLabel(root: Container, label: string): void {
-  const node = root.getChildByLabel(label, true);
-  if (!(node instanceof ButtonContainer)) throw new Error(`效果页找不到按钮：${label}`);
-  node.onPress.emit(node.button);
-}
-
 async function buildB5Scene(metrics: UiLayoutMetrics): Promise<Container> {
-  const mailController = createStaticBorderMailController(buildB5PendingMailViewModel());
+  const mailController = createStaticMailController(buildB5PendingMailViewModel());
   const { screen } = await createBorderShowcaseContext({
     metrics,
     pairs: [],
@@ -117,6 +113,7 @@ async function buildD3cScene(metrics: UiLayoutMetrics): Promise<Container> {
   });
   const { screen, borderController } = await createBorderShowcaseContext({
     metrics,
+    terrain,
     pairs: [pairE],
     neighbors,
     checkEdgeResult: (edge, kind) => ({
@@ -326,6 +323,7 @@ async function buildG1Scene(metrics: UiLayoutMetrics): Promise<Container> {
   const pairs = [...buildG1NorthAndEastPairs(), ...buildG1SouthAndWestPairs()];
   const { screen } = await createBorderShowcaseContext({
     metrics,
+    terrain,
     pairs,
     runningPort: { pairId: 'pair_N', kind: 'rail', side: 'a' },
     neighbors,

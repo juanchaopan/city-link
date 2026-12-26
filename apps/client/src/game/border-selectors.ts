@@ -23,7 +23,9 @@ import {
   findMainRoadComponentsFromState,
   getBorderTileIndex,
   getRequiredConnectLevel,
+  isRoadGradeUnlocked,
   type MainRoadComponentsResult,
+  RAIL_UNLOCK_LEVEL,
 } from '@city-link/sim';
 import type { NeighborMapEntry } from './neighbor-loader';
 
@@ -171,7 +173,7 @@ export function classifyBorderPortDisplayStatus(
   return 'outgoing_waiting';
 }
 
-function formatDeadlineSpan(
+export function formatDeadlineSpan(
   deadline: number | null,
   nowMs: number,
 ): {
@@ -270,7 +272,7 @@ function resolveConnectTools(
     }
     return {
       recommendedTool: 'two_lane',
-      alternativeTool: cityLevel >= 7 ? 'highway' : null,
+      alternativeTool: isRoadGradeUnlocked(cityLevel, 'highway') ? 'highway' : null,
       requiredLevel,
     };
   }
@@ -279,12 +281,12 @@ function resolveConnectTools(
   }
   return {
     recommendedTool: 'rail_freight_station',
-    alternativeTool: cityLevel >= 3 ? 'rail_track' : null,
+    alternativeTool: cityLevel >= RAIL_UNLOCK_LEVEL ? 'rail_track' : null,
     requiredLevel,
   };
 }
 
-function isIncomingStatus(status: BorderPortDisplayStatus): boolean {
+export function isIncomingStatus(status: BorderPortDisplayStatus): boolean {
   return (
     status === 'incoming_running' ||
     status === 'incoming_last_day' ||

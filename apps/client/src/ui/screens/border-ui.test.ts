@@ -607,7 +607,6 @@ describe('单元 5 UI 完整测试：B1 保护期 / G2-G6 气泡 / D3b-D10 交�
       executeImmediateSync,
       enqueueLocalChanges: vi.fn(),
       queueCancelledBorderConstructionAck: vi.fn(),
-      getPendingCancelledBorderConstructionIds: () => [],
     };
     const borderController = createBorderController({
       cityId: 'city_self',

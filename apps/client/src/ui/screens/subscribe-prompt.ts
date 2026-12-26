@@ -20,7 +20,6 @@ const WECHAT_CANCEL_BG = 0xf2f2f2;
 const WECHAT_TEXT_DARK = 0x191919;
 const WECHAT_TEXT_MUTED = 0x666666;
 const WECHAT_DIVIDER = 0xe6e6e6;
-const SHEET_CORNER_RADIUS = 16;
 
 const TEMPLATE_LABELS: Readonly<Record<NotifyTemplate, string>> = {
   border_deadline: '邻居的线头等你接上',
@@ -43,16 +42,26 @@ export interface SubscribePromptHandle {
   destroy(): void;
 }
 
-function drawCheckCircle(g: Graphics, cx: number, cy: number, checked: boolean): void {
+function drawCheckCircle(
+  g: Graphics,
+  cx: number,
+  cy: number,
+  checked: boolean,
+  circleRadius = 11,
+): void {
+  const s = circleRadius / 11;
   g.clear();
   if (checked) {
-    g.circle(cx, cy, 11).fill(WECHAT_GREEN);
-    g.moveTo(cx - 5, cy)
-      .lineTo(cx - 1.5, cy + 4)
-      .lineTo(cx + 5.5, cy - 4)
-      .stroke({ color: color.textPrimary, width: 2.2, cap: 'round', join: 'round' });
+    g.circle(cx, cy, circleRadius).fill(WECHAT_GREEN);
+    g.moveTo(cx - 5 * s, cy)
+      .lineTo(cx - 1.5 * s, cy + 4 * s)
+      .lineTo(cx + 5.5 * s, cy - 4 * s)
+      .stroke({ color: color.textPrimary, width: 2.2 * s, cap: 'round', join: 'round' });
   } else {
-    g.circle(cx, cy, 10).stroke({ color: color.grayBorder, width: 1.8 });
+    g.circle(cx, cy, circleRadius === 11 ? 10 : circleRadius).stroke({
+      color: color.grayBorder,
+      width: Math.max(1.5, 1.8 * s),
+    });
   }
 }
 
@@ -101,17 +110,7 @@ function createAlwaysKeepRow(params: {
   const visual = new Container();
   const box = new Graphics();
   const redraw = (checked: boolean) => {
-    box.clear();
-    if (checked) {
-      box.circle(10, rowH / 2, 8).fill(WECHAT_GREEN);
-      box
-        .moveTo(6.5, rowH / 2)
-        .lineTo(9, rowH / 2 + 2.8)
-        .lineTo(13.8, rowH / 2 - 2.8)
-        .stroke({ color: color.textPrimary, width: 1.8, cap: 'round', join: 'round' });
-    } else {
-      box.circle(10, rowH / 2, 8).stroke({ color: color.grayBorder, width: 1.5 });
-    }
+    drawCheckCircle(box, 10, rowH / 2, checked, 8);
   };
   redraw(params.checked);
 
@@ -313,7 +312,7 @@ export function createSubscribePromptOverlay(
   stopPointerDown(sheet);
   sheet.addChild(
     new Graphics()
-      .roundRect(0, 0, metrics.width, sheetH + SHEET_CORNER_RADIUS, SHEET_CORNER_RADIUS)
+      .roundRect(0, 0, metrics.width, sheetH + radius.l, radius.l)
       .fill(color.textPrimary),
     createHeaderSection(padX),
   );

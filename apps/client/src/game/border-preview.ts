@@ -9,8 +9,8 @@ import type {
   BorderCheckEdgeBlockReason,
   BorderCheckEdgeResult,
   BorderPairView,
-  BorderPortActiveHead,
   BorderPortKind,
+  BorderPortView,
   EdgeDirection,
   ImmediateOpReasonCode,
 } from '@city-link/protocol';
@@ -23,18 +23,20 @@ import {
   type BorderRailSegmentInput,
   type BorderRoadSegmentInput,
   type CitySimState,
+  collectClearanceTargets,
+  computeRoadBaseDurationSec,
+  computeShortfall,
   evaluateBorderPortMatch,
   extractOrthogonalBorderEntriesFromTiles,
   type FacilityFootprintRect,
-  findMainRoadComponentsFromState,
   getBorderInwardTileIndex,
   getBorderTileCoord,
   getBorderTileIndex,
-  hasForestAt,
   hasRoundaboutOnTiles,
   isCellInBorderRanges,
   isNeighborRequestingUs,
   isOrthogonalBorderEntry,
+  isRoadGradeUnlocked,
   isTileReservedByPendingUpgrade,
   isValidBorderCell,
   listRailSegments,
@@ -43,14 +45,14 @@ import {
   RAIL_UNLOCK_LEVEL,
   SIM_MAP_SIZE,
   type SimTerrainView,
-  tileIndexOf,
+  sumPopulationByIds,
   tileXOf,
   tileYOf,
   validateFacilityTerrain,
 } from '@city-link/sim';
+import { collectTilesForRect } from './city-building-changes';
 
 const VIRTUAL_ENTITY_ID = 0x7fff_ff00;
-const HIGHWAY_UNLOCK_LEVEL = 7;
 
 /** D3c 整边不可建时的图标提示类型。 */
 export type BorderEdgeBlockIcon =
@@ -214,16 +216,6 @@ export function detectNearBorderEdges(
   return (['N', 'E', 'S', 'W'] as const).filter((edge) => edges.has(edge));
 }
 
-function collectRectTiles(rect: FacilityFootprintRect): number[] {
-  const out: number[] = [];
-  for (let dy = 0; dy < rect.depth; dy += 1) {
-    for (let dx = 0; dx < rect.width; dx += 1) {
-      out.push(tileIndexOf(rect.anchorX + dx, rect.anchorY + dy));
-    }
-  }
-  return out;
-}
-
 function collectTileClearanceTargets(
   state: CitySimState,
   terrain: SimTerrainView,
@@ -233,38 +225,17 @@ function collectTileClearanceTargets(
   readonly expropriatedBuildingIds: readonly number[];
   readonly expropriatedPopulation: number;
 } {
-  const clearedForestTiles: number[] = [];
-  const buildingIds = new Set<number>();
-  for (const tile of tiles) {
-    if (hasForestAt(terrain, state.clearedForestBits, tile)) {
-      clearedForestTiles.push(tile);
-    }
-    const bId = state.buildingGrid[tile] ?? 0;
-    if (bId > 0) buildingIds.add(bId);
-  }
-  let expropriatedPopulation = 0;
-  for (const bId of buildingIds) {
-    const b = state.buildings.get(bId);
-    if (b?.type !== 'residential') continue;
-    expropriatedPopulation +=
-      b.residentsByEdu[0] + b.residentsByEdu[1] + b.residentsByEdu[2] + b.residentsByEdu[3];
-  }
+  const { clearedForestTiles, expropriatedBuildingIds } = collectClearanceTargets(
+    state,
+    terrain,
+    tiles,
+    [],
+  );
   return {
     clearedForestTiles,
-    expropriatedBuildingIds: Array.from(buildingIds).sort((a, b) => a - b),
-    expropriatedPopulation,
+    expropriatedBuildingIds,
+    expropriatedPopulation: sumPopulationByIds(state, expropriatedBuildingIds),
   };
-}
-
-function estimateLinearDurationSec(
-  tileCount: number,
-  elevated: boolean,
-  config: BalanceConfig,
-): number {
-  const sec = config.time.constructionSec;
-  const chunks = Math.max(1, Math.ceil(tileCount / Math.max(1, sec.linearInfraTilesPerChunk)));
-  const base = Math.max(sec.linearInfraMinSec, chunks * sec.linearInfraSecPerChunk);
-  return elevated ? base + sec.elevatedExtraSec : base;
 }
 
 function isRectInsideMap(rect: FacilityFootprintRect): boolean {
@@ -290,16 +261,16 @@ function isRectFreeOfInfra(state: CitySimState, tiles: readonly number[]): boole
   return tiles.every((tile) => isTileFreeOfInfra(state, tile));
 }
 
-function buildPortQueriesFromPairs(
+function collectBorderPortQueries(
   pairs: readonly BorderPairView[],
+  predicate: (pair: BorderPairView, kind: BorderPortKind, port: BorderPortView) => boolean,
   extra?: BorderPortConnectivityQuery,
 ): BorderPortConnectivityQuery[] {
   const queries: BorderPortConnectivityQuery[] = [];
   for (const pair of pairs) {
     for (const kind of ['highway', 'rail'] as const) {
       const port = pair.ports[kind];
-      if (!port) continue;
-      if (extra?.pairId === pair.pairId && extra.kind === kind) continue;
+      if (!port || !predicate(pair, kind, port)) continue;
       queries.push({
         pairId: pair.pairId,
         edge: pair.edge,
@@ -334,7 +305,11 @@ function evaluateVirtualPortMatch(params: {
     ...Array.from(params.state.facilities.values()),
     ...(params.extraObjects ?? []),
   ];
-  const queries = buildPortQueriesFromPairs(params.pairs, params.target);
+  const queries = collectBorderPortQueries(
+    params.pairs,
+    (pair, kind) => !(params.target.pairId === pair.pairId && params.target.kind === kind),
+    params.target,
+  );
   const res = evaluateBorderPortMatch({
     roads,
     rails,
@@ -506,8 +481,7 @@ function evaluateDragMainNetConnection(params: {
   readonly pairId: string;
 }): { readonly connectedToMainNet: boolean; readonly mainRoadHighlightTiles: readonly number[] } {
   if (!params.touched || params.plannedTiles.length === 0) {
-    const main = findMainRoadComponentsFromState(params.state, true);
-    return { connectedToMainNet: true, mainRoadHighlightTiles: main.mainComponentTiles };
+    return { connectedToMainNet: true, mainRoadHighlightTiles: [] };
   }
   const extraRoads: BorderRoadSegmentInput[] =
     params.kind === 'highway'
@@ -591,7 +565,7 @@ function pickValidStubRampRect(
   config: BalanceConfig,
 ): FacilityFootprintRect | null {
   for (const rect of listCandidateStubRampRects(edge, cell)) {
-    const tiles = collectRectTiles(rect);
+    const tiles = collectTilesForRect(rect);
     if (!isRectFreeOfInfra(state, tiles)) continue;
     if (!validateFacilityTerrain(terrain, rect, 'flat_land', config).ok) continue;
     return rect;
@@ -615,6 +589,84 @@ function makeVirtualFacility(
   };
 }
 
+const EMPTY_CLEARANCE_TARGETS = {
+  clearedForestTiles: [] as readonly number[],
+  expropriatedBuildingIds: [] as readonly number[],
+  expropriatedPopulation: 0,
+};
+
+function buildFailedStubPlanBase<THead extends string>(params: {
+  readonly pairId: string;
+  readonly edge: EdgeDirection;
+  readonly cell: number;
+  readonly head: THead;
+  readonly errorCode: ConnectHighwayStubPlan['errorCode'];
+}) {
+  return {
+    ok: false,
+    canConfirm: false,
+    pairId: params.pairId,
+    edge: params.edge,
+    cell: params.cell,
+    head: params.head,
+    buildCost: 0,
+    forestCost: 0,
+    totalCost: 0,
+    shortfall: 0,
+    canAfford: true,
+    dailyMaintenance: 0,
+    durationSec: 0,
+    ...EMPTY_CLEARANCE_TARGETS,
+    connectedToMainNet: false,
+    willFreezeDeadline: false,
+    showDisconnectedWarning: false,
+    mainRoadHighlightTiles: [] as readonly number[],
+    errorCode: params.errorCode,
+  };
+}
+
+function buildSuccessStubPlanBase<THead extends string>(params: {
+  readonly pair: BorderPairView;
+  readonly cell: number;
+  readonly head: THead;
+  readonly buildCost: number;
+  readonly forestCost: number;
+  readonly money: number;
+  readonly dailyMaintenance: number;
+  readonly durationSec: number;
+  readonly targets: ReturnType<typeof collectTileClearanceTargets>;
+  readonly conn: {
+    readonly connectedToMainNet: boolean;
+    readonly mainRoadHighlightTiles: readonly number[];
+  };
+}) {
+  const totalCost = params.buildCost + params.forestCost;
+  const shortfall = computeShortfall(params.money, totalCost);
+  return {
+    ok: true,
+    canConfirm: shortfall === 0,
+    pairId: params.pair.pairId,
+    edge: params.pair.edge,
+    cell: params.cell,
+    head: params.head,
+    buildCost: params.buildCost,
+    forestCost: params.forestCost,
+    totalCost,
+    shortfall,
+    canAfford: shortfall === 0,
+    dailyMaintenance: params.dailyMaintenance,
+    durationSec: params.durationSec,
+    ...params.targets,
+    connectedToMainNet: params.conn.connectedToMainNet,
+    willFreezeDeadline: params.conn.connectedToMainNet,
+    showDisconnectedWarning: !params.conn.connectedToMainNet,
+    mainRoadHighlightTiles: params.conn.connectedToMainNet
+      ? ([] as readonly number[])
+      : params.conn.mainRoadHighlightTiles,
+    errorCode: null,
+  };
+}
+
 function makeFailedHighwayStubPlan(params: {
   readonly pairId: string;
   readonly edge: EdgeDirection;
@@ -624,41 +676,9 @@ function makeFailedHighwayStubPlan(params: {
   readonly errorCode: ConnectHighwayStubPlan['errorCode'];
 }): ConnectHighwayStubPlan {
   return {
-    ok: false,
-    canConfirm: false,
-    pairId: params.pairId,
-    edge: params.edge,
-    cell: params.cell,
-    head: params.head,
+    ...buildFailedStubPlanBase(params),
     touchesStub: params.touchesStub,
     rampRect: null,
-    buildCost: 0,
-    forestCost: 0,
-    totalCost: 0,
-    shortfall: 0,
-    canAfford: true,
-    dailyMaintenance: 0,
-    durationSec: 0,
-    clearedForestTiles: [],
-    expropriatedBuildingIds: [],
-    expropriatedPopulation: 0,
-    connectedToMainNet: false,
-    willFreezeDeadline: false,
-    showDisconnectedWarning: false,
-    mainRoadHighlightTiles: [],
-    errorCode: params.errorCode,
-  };
-}
-
-function buildConnectConnectivityFields(conn: {
-  readonly connectedToMainNet: boolean;
-  readonly mainRoadHighlightTiles: readonly number[];
-}) {
-  return {
-    connectedToMainNet: conn.connectedToMainNet,
-    willFreezeDeadline: conn.connectedToMainNet,
-    showDisconnectedWarning: !conn.connectedToMainNet,
-    mainRoadHighlightTiles: conn.connectedToMainNet ? [] : conn.mainRoadHighlightTiles,
   };
 }
 
@@ -678,27 +698,10 @@ function buildSuccessHighwayPlan(params: {
     readonly mainRoadHighlightTiles: readonly number[];
   };
 }): ConnectHighwayStubPlan {
-  const totalCost = params.buildCost + params.forestCost;
-  const shortfall = Math.max(0, totalCost - params.money);
   return {
-    ok: true,
-    canConfirm: shortfall === 0,
-    pairId: params.pair.pairId,
-    edge: params.pair.edge,
-    cell: params.cell,
-    head: params.head,
+    ...buildSuccessStubPlanBase(params),
     touchesStub: true,
     rampRect: params.rampRect,
-    buildCost: params.buildCost,
-    forestCost: params.forestCost,
-    totalCost,
-    shortfall,
-    canAfford: shortfall === 0,
-    dailyMaintenance: params.dailyMaintenance,
-    durationSec: params.durationSec,
-    ...params.targets,
-    ...buildConnectConnectivityFields(params.conn),
-    errorCode: null,
   };
 }
 
@@ -742,7 +745,7 @@ function planConnectHighwayViaRamp(params: {
   }
   const rect = pickValidStubRampRect(state, terrain, pair.edge, cell, config);
   if (!rect) return fail(true, 'TERRAIN_INVALID');
-  const targets = collectTileClearanceTargets(state, terrain, collectRectTiles(rect));
+  const targets = collectTileClearanceTargets(state, terrain, collectTilesForRect(rect));
   const rampSpec = config.money.transportInfra.ramp;
   const extraRoads: BorderRoadSegmentInput[] =
     roadPlanTiles.length > 0
@@ -800,7 +803,7 @@ function planConnectHighwayViaExtension(params: {
       touchesStub: false,
       errorCode,
     });
-  if (state.level < HIGHWAY_UNLOCK_LEVEL) return fail('LEVEL_REQUIRED');
+  if (!isRoadGradeUnlocked(state.level, 'highway')) return fail('LEVEL_REQUIRED');
   if (!isOrthogonalBorderEntry(pair.edge, cell, roadPlanTiles)) return fail('NOT_TOUCHING_STUB');
   const conn = evaluateVirtualPortMatch({
     state,
@@ -827,8 +830,8 @@ function planConnectHighwayViaExtension(params: {
     dailyMaintenance: 0,
     durationSec:
       params.roadDurationSec ??
-      estimateLinearDurationSec(roadPlanTiles.length, params.elevated, config),
-    targets: { clearedForestTiles: [], expropriatedBuildingIds: [], expropriatedPopulation: 0 },
+      computeRoadBaseDurationSec('highway', params.elevated, roadPlanTiles.length, config),
+    targets: EMPTY_CLEARANCE_TARGETS,
     conn,
   });
 }
@@ -958,7 +961,7 @@ export function collectConnectRailStubHighlights(
   const validRects: FacilityFootprintRect[] = [];
   const tileSet = new Set<number>();
   for (const rect of listCandidateStubFreightRects(edge, cell, config)) {
-    const tiles = collectRectTiles(rect);
+    const tiles = collectTilesForRect(rect);
     if (!isRectFreeOfInfra(state, tiles)) continue;
     if (!validateFacilityTerrain(terrain, rect, 'flat_land', config).ok) continue;
     validRects.push(rect);
@@ -980,28 +983,8 @@ function makeFailedRailStubPlan(params: {
   readonly errorCode: ConnectRailStubPlan['errorCode'];
 }): ConnectRailStubPlan {
   return {
-    ok: false,
-    canConfirm: false,
-    pairId: params.pairId,
-    edge: params.edge,
-    cell: params.cell,
-    head: params.head,
+    ...buildFailedStubPlanBase(params),
     stationRect: null,
-    buildCost: 0,
-    forestCost: 0,
-    totalCost: 0,
-    shortfall: 0,
-    canAfford: true,
-    dailyMaintenance: 0,
-    durationSec: 0,
-    clearedForestTiles: [],
-    expropriatedBuildingIds: [],
-    expropriatedPopulation: 0,
-    connectedToMainNet: false,
-    willFreezeDeadline: false,
-    showDisconnectedWarning: false,
-    mainRoadHighlightTiles: [],
-    errorCode: params.errorCode,
   };
 }
 
@@ -1045,11 +1028,9 @@ function planConnectRailViaFreightStation(params: {
       errorCode: 'TERRAIN_INVALID',
     });
   }
-  const targets = collectTileClearanceTargets(state, terrain, collectRectTiles(rect));
+  const targets = collectTileClearanceTargets(state, terrain, collectTilesForRect(rect));
   const spec = config.money.transportInfra.railFreightStation;
   const forestCost = targets.clearedForestTiles.length * config.money.clearForestPerTile;
-  const totalCost = spec.buildCost + forestCost;
-  const shortfall = Math.max(0, totalCost - state.money);
   const conn = evaluateVirtualPortMatch({
     state,
     pairs,
@@ -1064,23 +1045,19 @@ function planConnectRailViaFreightStation(params: {
     extraObjects: [makeVirtualFacility('rail_freight_station', rect)],
   });
   return {
-    ok: true,
-    canConfirm: shortfall === 0,
-    pairId: pair.pairId,
-    edge: pair.edge,
-    cell,
-    head: 'freight_station',
+    ...buildSuccessStubPlanBase({
+      pair,
+      cell,
+      head: 'freight_station',
+      buildCost: spec.buildCost,
+      forestCost,
+      money: state.money,
+      dailyMaintenance: spec.dailyMaintenance,
+      durationSec: config.time.constructionSec.railFreightStation,
+      targets,
+      conn,
+    }),
     stationRect: rect,
-    buildCost: spec.buildCost,
-    forestCost,
-    totalCost,
-    shortfall,
-    canAfford: shortfall === 0,
-    dailyMaintenance: spec.dailyMaintenance,
-    durationSec: config.time.constructionSec.railFreightStation,
-    ...targets,
-    ...buildConnectConnectivityFields(conn),
-    errorCode: null,
   };
 }
 
@@ -1118,29 +1095,22 @@ function planConnectRailViaExtension(params: {
     },
     extraRails: [{ id: VIRTUAL_ENTITY_ID, tiles: railPlanTiles, status: 'constructing' }],
   });
-  const totalCost = params.railBuildCost;
-  const shortfall = Math.max(0, totalCost - state.money);
   return {
-    ok: true,
-    canConfirm: shortfall === 0,
-    pairId: pair.pairId,
-    edge: pair.edge,
-    cell,
-    head: 'rail',
+    ...buildSuccessStubPlanBase({
+      pair,
+      cell,
+      head: 'rail',
+      buildCost: params.railBuildCost,
+      forestCost: 0,
+      money: state.money,
+      dailyMaintenance: 0,
+      durationSec:
+        params.railDurationSec ??
+        computeRoadBaseDurationSec('highway', false, railPlanTiles.length, config),
+      targets: EMPTY_CLEARANCE_TARGETS,
+      conn,
+    }),
     stationRect: null,
-    buildCost: totalCost,
-    forestCost: 0,
-    totalCost,
-    shortfall,
-    canAfford: shortfall === 0,
-    dailyMaintenance: 0,
-    durationSec:
-      params.railDurationSec ?? estimateLinearDurationSec(railPlanTiles.length, false, config),
-    clearedForestTiles: [],
-    expropriatedBuildingIds: [],
-    expropriatedPopulation: 0,
-    ...buildConnectConnectivityFields(conn),
-    errorCode: null,
   };
 }
 
@@ -1259,23 +1229,10 @@ function classifyDemolishOutcome(
 function collectOwnedBorderQueries(
   pairs: readonly BorderPairView[],
 ): BorderPortConnectivityQuery[] {
-  const queries: BorderPortConnectivityQuery[] = [];
-  for (const pair of pairs) {
-    for (const kind of ['highway', 'rail'] as const) {
-      const port = pair.ports[kind];
-      if (!port) continue;
-      if (port.ourSide.head === 'none' && !port.ourSide.matched) continue;
-      queries.push({
-        pairId: pair.pairId,
-        edge: pair.edge,
-        cell: port.cell,
-        kind,
-        neighborHasHead: pair.neighborCityId !== null && port.neighborSide.head !== 'none',
-        neighborMatched: pair.neighborCityId !== null && port.neighborSide.matched,
-      });
-    }
-  }
-  return queries;
+  return collectBorderPortQueries(
+    pairs,
+    (_pair, _kind, port) => port.ourSide.head !== 'none' || port.ourSide.matched,
+  );
 }
 
 function computeDemolishImpactFlags(
@@ -1316,6 +1273,16 @@ function inspectAffectedDemolishPort(
   };
 }
 
+function excludesNormalGroundRoad(
+  roads: readonly BorderRoadSegmentInput[],
+  excludedRoadIds: ReadonlySet<number>,
+): boolean {
+  return (
+    excludedRoadIds.size > 0 &&
+    roads.some((road) => excludedRoadIds.has(road.id) && road.grade !== 'highway')
+  );
+}
+
 /**
  * D10 拆除边界段预判：
  * 对比移除拟拆路段/铁路/设施前后的边界连通结果，输出三类结果及 1 秒长按/联网约束。
@@ -1347,11 +1314,15 @@ export function evaluateBorderDemolishImpact(params: {
     ports: queries,
   };
   const before = evaluateBorderPortMatch(baseInput);
+  const excludedRoadIds = new Set(params.excludedRoadIds ?? []);
   const after = evaluateBorderPortMatch({
     ...baseInput,
-    excludedRoadIds: new Set(params.excludedRoadIds ?? []),
+    excludedRoadIds,
     excludedRailIds: new Set(params.excludedRailIds ?? []),
     excludedObjectIds: new Set(params.excludedObjectIds ?? []),
+    ...(excludesNormalGroundRoad(baseInput.roads, excludedRoadIds)
+      ? {}
+      : { mainRoadComponents: before.mainRoadComponents }),
   });
   const pairById = new Map(params.pairs.map((p) => [p.pairId, p]));
   const affectedPorts: AffectedBorderDemolishPort[] = [];
@@ -1369,5 +1340,3 @@ export function evaluateBorderDemolishImpact(params: {
     affectedPorts,
   };
 }
-
-export type { BorderPortActiveHead };

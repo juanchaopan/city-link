@@ -1,7 +1,9 @@
 /** H1（待处理）/ H2（通知）整屏站内信内容视图：双页签、升级奖励领奖防连点、未读点、坐标跳转与公告原地展开。 */
 
+import { computeProtectionDaysLeft } from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, type FederatedPointerEvent, Graphics, Rectangle } from 'pixi.js';
+import { formatDeadlineSpan } from '../../game/border-selectors';
 import type {
   MailViewModel,
   NoticeMailViewItem,
@@ -248,13 +250,8 @@ function resolveBorderStubDeadlineBadge(
 ): { readonly text: string; readonly urgent: boolean } | null {
   const deadline = readPayloadNumber(payload, 'deadline');
   if (deadline !== undefined) {
-    const remMs = Math.max(0, deadline - nowMs);
-    if (remMs <= 86_400_000) {
-      const hrs = Math.max(1, Math.ceil(remMs / 3_600_000));
-      return { text: `剩 ${String(hrs)} 小时`, urgent: true };
-    }
-    const days = Math.max(1, Math.ceil(remMs / 86_400_000));
-    return { text: `剩 ${String(days)} 天`, urgent: false };
+    const span = formatDeadlineSpan(deadline, nowMs);
+    return { text: span.text, urgent: span.isLastDay };
   }
   const hoursLeft = readPayloadNumber(payload, 'hoursLeft');
   if (hoursLeft !== undefined) return { text: `剩 ${String(hoursLeft)} 小时`, urgent: true };
@@ -457,9 +454,8 @@ function formatNoticeSubtitle(item: NoticeMailViewItem, nowMs: number): string {
   const rel = formatRelativeMailTime(item.createdAt, nowMs);
   if (item.kind !== 'neighbor_moved_in' || !item.payload) return rel;
   const protectedUntil = readPayloadNumber(item.payload, 'protectedUntil');
-  if (protectedUntil === undefined || protectedUntil <= nowMs) return rel;
-  const days = Math.max(1, Math.ceil((protectedUntil - nowMs) / 86_400_000));
-  return `${rel} · 保护期剩 ${String(days)} 天`;
+  const days = computeProtectionDaysLeft(protectedUntil, nowMs);
+  return days > 0 ? `${rel} · 保护期剩 ${String(days)} 天` : rel;
 }
 
 function createAnnouncementBodyBox(

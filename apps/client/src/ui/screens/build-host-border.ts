@@ -10,8 +10,6 @@ import {
   type FacilityDemolishPreview,
   getBorderTileCoord,
   getBorderTileIndex,
-  listRailSegments,
-  listRoadSegments,
   SIM_MAP_SIZE,
   tileXOf,
   tileYOf,
@@ -24,13 +22,15 @@ import {
   type ConnectRailStubPlan,
   detectNearBorderEdges,
 } from '../../game/border-preview';
-import type { BorderPortDisplayItem } from '../../game/border-selectors';
+import { type BorderPortDisplayItem, isIncomingStatus } from '../../game/border-selectors';
 import type { ReadonlyBuildStateSnapshot } from '../../game/build-controller';
 import { ZOOM_TIERS } from '../../render/map-camera';
 import { formatCardMoney } from '../format';
 import { createBorderPortBubbleContent } from './border-bubbles';
+import { resolveRectCenterTile } from './build-host-anchors';
 import type {
   BorderConnectSession,
+  BorderPortFlyTarget,
   BorderPreviewSyncResult,
   BuildHostBorderBridge,
 } from './build-host-border-types';
@@ -43,8 +43,11 @@ import {
 } from './build-host-runtime';
 import { resolveConnectionStatus } from './city-hud';
 import {
+  createModel,
+  formatDailyMaintenance,
   formatPriceBubbleModel,
   formatShortfall,
+  joinDetails,
   joinMaintenance,
   type PriceBubbleModel,
 } from './price-bubble-model';
@@ -52,6 +55,7 @@ import type { PreviewAnchor } from './price-bubble-view';
 
 export type {
   BorderConnectSession,
+  BorderPortFlyTarget,
   BorderPreviewSyncResult,
   BuildHostBorderBridge,
 } from './build-host-border-types';
@@ -75,19 +79,9 @@ interface BridgeContext {
   disposed: boolean;
 }
 
-function isIncomingBorderPort(port: BorderPortDisplayItem): boolean {
-  return (
-    port.displayStatus === 'incoming_running' ||
-    port.displayStatus === 'incoming_last_day' ||
-    port.displayStatus === 'incoming_waiting' ||
-    port.displayStatus === 'incoming_frozen' ||
-    port.displayStatus === 'both_unmatched'
-  );
-}
-
 function isBorderOnline(ctx: BridgeContext): boolean {
   return (
-    resolveConnectionStatus(ctx.rt.cityState) === 'online' && ctx.controller.getViewModel().isOnline
+    resolveConnectionStatus(ctx.rt.cityState) === 'online' && ctx.controller.store.get().isOnline
   );
 }
 
@@ -95,6 +89,12 @@ function resolveHighwayConnectError(errorCode: ConnectHighwayStubPlan['errorCode
   if (errorCode === 'NOT_TOUCHING_STUB') return '请拖到邻居高速线头旁';
   if (errorCode === 'LEVEL_REQUIRED') return '需 Lv7 解锁高速公路';
   return '此处地形无法放置匝道';
+}
+
+function resolveRailConnectError(errorCode: ConnectRailStubPlan['errorCode']): string {
+  if (errorCode === 'LEVEL_REQUIRED') return '需 Lv3 解锁铁路';
+  if (errorCode === 'NOT_TOUCHING_STUB') return '请垂直连接到邻居铁路线头';
+  return '请点选线头旁发亮格子放置货运站';
 }
 
 function buildConnectHighwayPrimary(plan: ConnectHighwayStubPlan, roadCost: number): string {
@@ -105,74 +105,76 @@ function buildConnectHighwayPrimary(plan: ConnectHighwayStubPlan, roadCost: numb
   return formatCardMoney(plan.totalCost);
 }
 
-function buildConnectHighwayPriceModel(
-  plan: ConnectHighwayStubPlan,
-  isOnline: boolean,
-  roadCost: number,
-): PriceBubbleModel {
+type ConnectStubPlanBase = Pick<
+  ConnectHighwayStubPlan,
+  | 'ok'
+  | 'canConfirm'
+  | 'canAfford'
+  | 'shortfall'
+  | 'forestCost'
+  | 'expropriatedBuildingIds'
+  | 'expropriatedPopulation'
+  | 'showDisconnectedWarning'
+>;
+
+function buildConnectStubPriceModel(params: {
+  readonly plan: ConnectStubPlanBase;
+  readonly isOnline: boolean;
+  readonly failedPrimaryLine: string;
+  readonly failedErrorText: string;
+  readonly primaryLine: string;
+  readonly extraDetails?: readonly string[];
+}): PriceBubbleModel {
+  const { plan, isOnline } = params;
   if (!plan.ok) {
-    return {
-      primaryLine: plan.head === 'ramp' ? '接邻居高速（自动匝道）' : '高速延伸接入',
-      detailLine: null,
-      expropriatedCount: 0,
-      expropriatedPopulation: 0,
-      shortfallText: null,
-      errorText: resolveHighwayConnectError(plan.errorCode),
+    return createModel({
+      primaryLine: params.failedPrimaryLine,
+      errorText: params.failedErrorText,
       canConfirm: false,
-    };
+    });
   }
-  const details = [
-    plan.dailyMaintenance > 0 ? `每天 −${formatCardMoney(plan.dailyMaintenance)}` : null,
-    plan.forestCost > 0 ? `清森林 ${formatCardMoney(plan.forestCost)}` : null,
-    plan.showDisconnectedWarning ? '未连主路网（期限照常走）' : null,
-  ].filter((item): item is string => item !== null);
-  return {
-    primaryLine: buildConnectHighwayPrimary(plan, roadCost),
-    detailLine: details.length > 0 ? details.join(' · ') : null,
+  const details: string[] = [...(params.extraDetails ?? [])];
+  if (plan.forestCost > 0) details.push(`清森林 ${formatCardMoney(plan.forestCost)}`);
+  if (plan.showDisconnectedWarning) details.push('未连主路网（期限照常走）');
+  return createModel({
+    primaryLine: params.primaryLine,
+    detailLine: joinDetails(details),
     expropriatedCount: plan.expropriatedBuildingIds.length,
     expropriatedPopulation: plan.expropriatedPopulation,
     shortfallText: formatShortfall(plan),
     errorText: isOnline ? null : '需联网才能接通边界线头',
     canConfirm: plan.canConfirm && isOnline,
     showVideoTopUp: !plan.canAfford,
-  };
+  });
 }
 
-function resolveRailConnectError(errorCode: ConnectRailStubPlan['errorCode']): string {
-  if (errorCode === 'LEVEL_REQUIRED') return '需 Lv3 解锁铁路';
-  if (errorCode === 'NOT_TOUCHING_STUB') return '请垂直连接到邻居铁路线头';
-  return '请点选线头旁发亮格子放置货运站';
+function buildConnectHighwayPriceModel(
+  plan: ConnectHighwayStubPlan,
+  isOnline: boolean,
+  roadCost: number,
+): PriceBubbleModel {
+  return buildConnectStubPriceModel({
+    plan,
+    isOnline,
+    failedPrimaryLine: plan.head === 'ramp' ? '接邻居高速（自动匝道）' : '高速延伸接入',
+    failedErrorText: resolveHighwayConnectError(plan.errorCode),
+    primaryLine: buildConnectHighwayPrimary(plan, roadCost),
+    extraDetails:
+      plan.dailyMaintenance > 0 ? [formatDailyMaintenance(plan.dailyMaintenance)] : undefined,
+  });
 }
 
 function buildConnectRailPriceModel(
   plan: ConnectRailStubPlan,
   isOnline: boolean,
 ): PriceBubbleModel {
-  if (!plan.ok) {
-    return {
-      primaryLine: plan.head === 'freight_station' ? '接铁路线头 · 货运站' : '铁路延伸接入',
-      detailLine: null,
-      expropriatedCount: 0,
-      expropriatedPopulation: 0,
-      shortfallText: null,
-      errorText: resolveRailConnectError(plan.errorCode),
-      canConfirm: false,
-    };
-  }
-  const details = [
-    plan.forestCost > 0 ? `清森林 ${formatCardMoney(plan.forestCost)}` : null,
-    plan.showDisconnectedWarning ? '未连主路网（期限照常走）' : null,
-  ].filter((item): item is string => item !== null);
-  return {
+  return buildConnectStubPriceModel({
+    plan,
+    isOnline,
+    failedPrimaryLine: plan.head === 'freight_station' ? '接铁路线头 · 货运站' : '铁路延伸接入',
+    failedErrorText: resolveRailConnectError(plan.errorCode),
     primaryLine: joinMaintenance(formatCardMoney(plan.totalCost), plan.dailyMaintenance),
-    detailLine: details.length > 0 ? details.join(' · ') : null,
-    expropriatedCount: plan.expropriatedBuildingIds.length,
-    expropriatedPopulation: plan.expropriatedPopulation,
-    shortfallText: formatShortfall(plan),
-    errorText: isOnline ? null : '需联网才能接通边界线头',
-    canConfirm: plan.canConfirm && isOnline,
-    showVideoTopUp: !plan.canAfford,
-  };
+  });
 }
 
 function resolveDragBorderError(dragPreview: BorderDragPreviewResult): string | null {
@@ -229,9 +231,8 @@ function resolveConnectRailAnchor(
 ): PreviewAnchor | null {
   if (!rt.mapView) return null;
   if (plan.stationRect) {
-    const cx = plan.stationRect.anchorX + Math.floor((plan.stationRect.width - 1) / 2);
-    const cy = plan.stationRect.anchorY + Math.floor((plan.stationRect.depth - 1) / 2);
-    return rt.mapView.tileToScreen(cx, cy, false);
+    const center = resolveRectCenterTile(plan.stationRect);
+    return rt.mapView.tileToScreen(center.x, center.y, false);
   }
   return rt.mapView.tileToScreen(
     tileXOf(fallbackTile, SIM_MAP_SIZE),
@@ -378,13 +379,12 @@ function requestEdgeCheckIfNeeded(
   edge: EdgeDirection,
   kind: BorderPortKind,
   online: boolean,
-): boolean {
+): void {
   const cached = ctx.controller.getCachedEdgeCheck(edge, kind);
-  if (cached || !online) return false;
+  if (cached || !online) return;
   void ctx.controller.checkEdgeForStroke(edge, kind).then(() => {
     if (!ctx.disposed) ctx.onRequestResyncUi();
   });
-  return true;
 }
 
 function applyDragOverlayToMap(
@@ -392,16 +392,14 @@ function applyDragOverlayToMap(
   params: {
     readonly edge: EdgeDirection;
     readonly dragPreview: BorderDragPreviewResult;
-    readonly checkingEdge: boolean;
     readonly tipTileIndex: number | null;
   },
 ): void {
-  const edgeSummary = ctx.controller
-    .getEdgeSummaries(resolveSimNowMs(ctx.rt))
-    .find((item) => item.edge === params.edge);
+  const edgeSummary = ctx.controller.store
+    .get()
+    .edgeSummaries.find((item) => item.edge === params.edge);
   ctx.rt.mapView?.setBorderDragOverlay({
     preview: params.dragPreview,
-    checkingEdge: params.checkingEdge,
     tipTileIndex: params.tipTileIndex,
     neighborProtectionDaysLeft: edgeSummary?.protectionDaysLeft,
   });
@@ -420,7 +418,7 @@ function syncNormalDragBorderPreview(
     if (input) ctx.rt.mapView?.setMainRoadHighlightTiles([]);
     return EMPTY_PREVIEW_SYNC;
   }
-  const checkingEdge = requestEdgeCheckIfNeeded(ctx, edge, input.kind, isBorderOnline(ctx));
+  requestEdgeCheckIfNeeded(ctx, edge, input.kind, isBorderOnline(ctx));
   const dragPreview = ctx.controller.evaluateDragPreview({
     edge,
     kind: input.kind,
@@ -431,7 +429,6 @@ function syncNormalDragBorderPreview(
   applyDragOverlayToMap(ctx, {
     edge,
     dragPreview,
-    checkingEdge,
     tipTileIndex: input.plannedTiles.at(-1) ?? null,
   });
   return {
@@ -527,14 +524,13 @@ function openPortBubbleAction(
     built,
   });
   ctx.rt.mapView?.setMainRoadHighlightTiles(
-    isIncomingBorderPort(port) ? ctx.controller.getMainRoadHighlightTiles().mainComponentTiles : [],
+    isIncomingStatus(port.displayStatus)
+      ? ctx.controller.getMainRoadHighlightTiles().mainComponentTiles
+      : [],
   );
 }
 
-function flyToPortAction(
-  ctx: BridgeContext,
-  target: Parameters<BuildHostBorderBridge['flyToPortAndOpenG2']>[0],
-): void {
+function flyToPortAction(ctx: BridgeContext, target: BorderPortFlyTarget): void {
   const port = resolvePortRefByLocation(ctx.controller, target, resolveSimNowMs(ctx.rt));
   const coord = port
     ? getBorderTileCoord(port.edge, port.cell)
@@ -686,67 +682,6 @@ function confirmDragBuildAction(
   return true;
 }
 
-function resolveConstructionTiles(
-  state: ReturnType<BuildHostRuntime['simSession']['getState']>,
-  objectId: number,
-): Set<number> {
-  const tiles = new Set<number>();
-  const road = listRoadSegments(state).find((item) => item.id === objectId);
-  if (road) {
-    for (const t of road.tiles) tiles.add(t);
-    return tiles;
-  }
-  const rail = listRailSegments(state).find((item) => item.id === objectId);
-  if (rail) {
-    for (const t of rail.tiles) tiles.add(t);
-    return tiles;
-  }
-  const fac = state.facilities.get(objectId);
-  if (!fac) return tiles;
-  for (let dy = 0; dy < fac.depth; dy += 1) {
-    for (let dx = 0; dx < fac.width; dx += 1) {
-      tiles.add((fac.anchorY + dy) * SIM_MAP_SIZE + (fac.anchorX + dx));
-    }
-  }
-  return tiles;
-}
-
-function findPortByTileOverlap(
-  pairs: ReturnType<BorderController['getViewModel']>['pairs'],
-  objTiles: ReadonlySet<number>,
-): { readonly pairId: string; readonly kind: BorderPortKind } | null {
-  for (const pair of pairs) {
-    for (const kind of ['highway', 'rail'] as const) {
-      const port = pair.ports[kind];
-      if (
-        port &&
-        port.ourSide.head !== 'none' &&
-        objTiles.has(getBorderTileIndex(pair.edge, port.cell))
-      ) {
-        return { pairId: pair.pairId, kind };
-      }
-    }
-  }
-  return null;
-}
-
-function findConstructionBorderPortAction(
-  ctx: BridgeContext,
-  constructionId: number,
-): { readonly pairId: string; readonly kind: BorderPortKind } | null {
-  const pairs = ctx.controller.getViewModel(resolveSimNowMs(ctx.rt)).pairs;
-  for (const pair of pairs) {
-    for (const kind of ['highway', 'rail'] as const) {
-      if (pair.ports[kind]?.ourSide.connectConstruction === constructionId) {
-        return { pairId: pair.pairId, kind };
-      }
-    }
-  }
-  const state = ctx.rt.simSession.getState();
-  const c = state.constructions.get(constructionId);
-  return c ? findPortByTileOverlap(pairs, resolveConstructionTiles(state, c.objectId)) : null;
-}
-
 function handleBorderUiEventAction(ctx: BridgeContext, event: BorderUiEvent): void {
   if (ctx.disposed) return;
   if (event.kind === 'money_float') {
@@ -755,9 +690,8 @@ function handleBorderUiEventAction(ctx: BridgeContext, event: BorderUiEvent): vo
     return;
   }
   if (event.kind === 'fly_to_port_and_open_g2') {
-    ctx.connectSession = null;
+    resetConnectSessionState(ctx);
     ctx.rt.buildController.discardPreview();
-    clearMapBorderPreviewOverlays(ctx.rt);
     flyToPortAction(ctx, {
       pairId: event.pairId,
       kind: event.portKind,
@@ -803,7 +737,7 @@ function createDemolishAndCancelMethods(ctx: BridgeContext) {
       }
       return true;
     },
-    findBorderPortForConstruction: (id: number) => findConstructionBorderPortAction(ctx, id),
+    findBorderPortForConstruction: (id: number) => ctx.controller.findBorderPortForConstruction(id),
     cancelBorderConstruction(
       constructionId: number,
       portRef: { readonly pairId: string; readonly kind: BorderPortKind },
@@ -831,13 +765,6 @@ function createDemolishAndCancelMethods(ctx: BridgeContext) {
 
 function createPreviewAndSessionMethods(ctx: BridgeContext) {
   return {
-    getConnectSession: () => ctx.connectSession,
-    clearConnectSession() {
-      ctx.connectSession = null;
-      ctx.lastHighwayPlan = null;
-      ctx.lastRailPlan = null;
-      clearMapBorderPreviewOverlays(ctx.rt);
-    },
     handleBackFromBuild() {
       if (!ctx.connectSession) return false;
       const returnPort =
@@ -846,10 +773,7 @@ function createPreviewAndSessionMethods(ctx: BridgeContext) {
           ctx.connectSession.kind,
           resolveSimNowMs(ctx.rt),
         ) ?? ctx.connectSession.port;
-      ctx.connectSession = null;
-      ctx.lastHighwayPlan = null;
-      ctx.lastRailPlan = null;
-      clearMapBorderPreviewOverlays(ctx.rt);
+      resetConnectSessionState(ctx);
       ctx.rt.buildController.exitBuildMode();
       openPortBubbleAction(ctx, returnPort);
       return true;
@@ -903,10 +827,7 @@ function createBubbleAndNavMethods(ctx: BridgeContext) {
       openPortBubbleAction(ctx, port);
       return true;
     },
-    enterConnectMode: (port: BorderPortDisplayItem) => {
-      enterConnectModeAction(ctx, port);
-    },
-    flyToPortAndOpenG2: (target: Parameters<BuildHostBorderBridge['flyToPortAndOpenG2']>[0]) => {
+    flyToPortAndOpenG2: (target: BorderPortFlyTarget) => {
       flyToPortAction(ctx, target);
     },
     onActiveBubbleCleared() {
