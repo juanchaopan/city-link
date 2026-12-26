@@ -163,9 +163,18 @@ function tapMap(rt: BuildHostRuntime, event: MapTapEvent): void {
     case 'demolish':
       rt.buildController.tapDemolishTile(event.tileX, event.tileY);
       return;
-    case 'idle':
-      if (rt.activeBubble) clearActiveBubble(rt);
-      else openInspectBubble(rt, tileIndexOf(event.tileX, event.tileY, SIM_MAP_SIZE));
+    case 'idle': {
+      if (rt.activeBubble) {
+        clearActiveBubble(rt);
+        return;
+      }
+      const hitPort = rt.mapView?.hitTestBorderPort(event.screenX, event.screenY);
+      if (hitPort && rt.borderBridge) {
+        rt.borderBridge.openBorderPortBubble(hitPort.port);
+        return;
+      }
+      openInspectBubble(rt, tileIndexOf(event.tileX, event.tileY, SIM_MAP_SIZE));
+    }
   }
 }
 
@@ -186,6 +195,7 @@ export function createBuildHostGestureHandlers(rt: BuildHostRuntime) {
       rt.strokeDrag.mode = 'none';
       rt.strokeDrag.appended = false;
       rt.buildController.cancelActiveStroke();
+      rt.borderBridge?.handleDiscardOrCancelStroke();
     },
     handleMapTap: (event: MapTapEvent) => {
       tapMap(rt, event);

@@ -2,7 +2,7 @@ import type { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics } from 'pixi.js';
 import type { MapInspectResult } from '../../game/build-controller';
 import { classifyTrafficLoad, type TrafficLoadLevel } from '../../game/traffic-load-levels';
-import { createActionButton } from '../components';
+import { createActionButton, createOfflineBadge } from '../components';
 import { formatCardMoney, formatCountdown, MINUS_SIGN } from '../format';
 import { createText } from '../text';
 import { tokens } from '../tokens';
@@ -176,6 +176,7 @@ function buildConstructionBubbleState(
   info: ConstructionInspectInfo,
   callbacks: ConstructionBubbleCallbacks,
   initialHoldProgress: number,
+  cancelDisabledOffline: boolean,
 ): ConstructionBubbleState {
   const width = CONSTRUCTION_BUBBLE_WIDTH;
   const content = new Container();
@@ -195,15 +196,22 @@ function buildConstructionBubbleState(
   });
   const cancelBtn = createHoldButton({
     name: 'construction-cancel-hold-button',
-    text: formatCancelLabel(info.estimatedCancelRefund),
+    text: cancelDisabledOffline ? '需联网取消' : formatCancelLabel(info.estimatedCancelRefund),
     width: btnW,
     initialProgress: initialHoldProgress,
+    disabled: cancelDisabledOffline,
     onConfirmed: () => {
       callbacks.onConfirmCancel(info.constructionId);
     },
   });
   cancelBtn.view.position.set(space.m * 2 + btnW, btnY);
   content.addChild(speedBtn, cancelBtn.view);
+  if (cancelDisabledOffline) {
+    const off = createOfflineBadge(18);
+    off.label = 'construction-cancel-offline-badge';
+    off.position.set(space.m * 2 + btnW + btnW - 14, btnY - 4);
+    content.addChild(off);
+  }
   return {
     content,
     bar,
@@ -220,13 +228,18 @@ function buildConstructionBubbleState(
   };
 }
 
-/** 创建 D8 工地气泡内容：工程名、进度条、剩余时间、金色加速按钮与按住 1 秒取消按钮。 */
+/** 创建 D8 工地气泡内容：工程名、进度条、剩余时间、金色加速按钮与按住 1 秒取消按钮（边界线头断网置灰）。 */
 export function createConstructionBubbleContent(
   info: ConstructionInspectInfo,
   callbacks: ConstructionBubbleCallbacks,
-  options?: { readonly initialHoldProgress?: number },
+  options?: { readonly initialHoldProgress?: number; readonly cancelDisabledOffline?: boolean },
 ): ConstructionBubbleContentHandle {
-  const st = buildConstructionBubbleState(info, callbacks, options?.initialHoldProgress ?? 0);
+  const st = buildConstructionBubbleState(
+    info,
+    callbacks,
+    options?.initialHoldProgress ?? 0,
+    Boolean(options?.cancelDisabledOffline),
+  );
   return {
     content: st.content,
     width: CONSTRUCTION_BUBBLE_WIDTH,

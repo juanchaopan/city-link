@@ -34,6 +34,7 @@ import {
   resolveSimNowMs,
   showToastMessage,
 } from './build-host-runtime';
+import { resolveConnectionStatus } from './city-hud';
 import { openRailStationBubble, openTransportBubble } from './build-host-transport';
 import {
   createEmptyZoneBubbleContent,
@@ -81,6 +82,9 @@ function openConstructionBubble(
   inspect: Inspected<'construction'>,
   options?: InspectBubbleOptions,
 ): true {
+  const borderPortRef =
+    rt.borderBridge?.findBorderPortForConstruction(inspect.constructionId) ?? null;
+  const isOffline = resolveConnectionStatus(rt.cityState) !== 'online';
   const content = createConstructionBubbleContent(
     inspect,
     {
@@ -89,11 +93,18 @@ function openConstructionBubble(
         else showToastMessage(rt, DEFAULT_SPEEDUP_TOAST);
       },
       onConfirmCancel: (id) => {
+        if (borderPortRef && rt.borderBridge) {
+          rt.borderBridge.cancelBorderConstruction(id, borderPortRef, resolveSimNowMs(rt));
+          return;
+        }
         const res = rt.buildController.cancelConstructionSite(id, resolveSimNowMs(rt));
         if (res.ok) clearActiveBubble(rt);
       },
     },
-    options,
+    {
+      ...options,
+      cancelDisabledOffline: borderPortRef !== null && isOffline,
+    },
   );
   mountAnchoredBubble(rt, {
     kind: 'construction',

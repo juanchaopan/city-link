@@ -1,9 +1,11 @@
+import type { BorderPortKind, EdgeDirection } from '@city-link/protocol';
 import {
   canCityLevelUp,
   type CityPopulationSummary,
   type CitySatisfactionBreakdown,
 } from '@city-link/sim';
 import { Container, Graphics, Rectangle } from 'pixi.js';
+import type { BorderPortDisplayItem } from '../../game/border-selectors';
 import type { ServiceViewSubMode } from '../../game/build-catalog';
 import {
   createEconomyController,
@@ -11,7 +13,11 @@ import {
 } from '../../game/economy-controller';
 import type { NeighborMapEntry } from '../../game/neighbor-loader';
 import type { CityEndedScreenState, CityScreenState } from '../../game/start-flow';
-import { type CityMapView, createCityMapView } from '../../render/city-map-view';
+import {
+  type BorderOverlayStats,
+  type CityMapView,
+  createCityMapView,
+} from '../../render/city-map-view';
 import { getNeighborCenterWorld } from '../../render/neighbor-gray-map';
 import type { PopulationViewMode } from '../../render/population-overlay';
 import type { TrafficSubMode } from '../../render/traffic-overlay';
@@ -50,6 +56,7 @@ import {
   createCityHud,
   resolveConnectionStatus,
   resolveDisplayMoney,
+  resolveProtectionDaysLeft,
 } from './city-hud';
 import {
   type CityMiniCardKind,
@@ -86,6 +93,7 @@ export {
   resolveCityStatusIndicator,
   resolveConnectionStatus,
   resolveDisplayMoney,
+  resolveProtectionDaysLeft,
   truncateTextToWidth,
 } from './city-hud';
 
@@ -108,6 +116,22 @@ export interface CityScreenView extends ScreenView {
   openLevelUpRitual(params: LevelUpRitualOpenParams): LevelUpRitualHandle;
   closeLevelUpRitual(): void;
   setBadgeGlowProgress(phase01: number | null): void;
+  openBorderPortBubble(
+    port: BorderPortDisplayItem,
+    options?: { readonly showFirstConnectGuide?: boolean },
+  ): void;
+  openBorderPortById(pairId: string, kind: BorderPortKind): boolean;
+  flyToBorderPortAndOpenG2(params: {
+    readonly pairId?: string;
+    readonly kind?: BorderPortKind;
+    readonly edge?: EdgeDirection;
+    readonly cell?: number;
+    readonly targetX?: number;
+    readonly targetY?: number;
+  }): void;
+  setBorderFrozenTime(timeMs: number | null, pulsePhase01?: number | null): void;
+  setBorderAnimationsEnabled(enabled: boolean): void;
+  getBorderOverlayStats(): BorderOverlayStats | null;
   openPopulationCard(): void;
   openSatisfactionCard(): void;
   openViewTray(): void;
@@ -330,6 +354,7 @@ function stepCityScreenFrame(
   deps: {
     overlayHost: CityOverlayHost;
     featureBindings: CityFeatureBindings;
+    onProtectionDaysChanged: (daysLeft: number) => void;
     nowFn?: () => number;
   },
 ): void {
@@ -345,6 +370,10 @@ function stepCityScreenFrame(
     rt.hud.updateClock(rt.clock);
     const nowMs =
       rt.state.clockNowMs ?? (deps.nowFn?.() ?? Date.now()) + rt.state.serverTimeOffsetMs;
+    const nextProtDays = resolveProtectionDaysLeft(rt.state, nowMs);
+    if (nextProtDays !== rt.state.protectionDaysLeft) {
+      deps.onProtectionDaysChanged(nextProtDays);
+    }
     deps.featureBindings.stepSecondTick(nowMs);
   }
 }
@@ -472,7 +501,10 @@ function syncHudSideEffects(
     rt.mapView?.cancelPointer(null);
     rt.buildHost?.cancelActiveHold();
   }
-  if (aligned.neighbors !== prevState.neighbors) rt.mapView?.setNeighbors(aligned.neighbors);
+  if (aligned.neighbors !== prevState.neighbors) {
+    rt.mapView?.setNeighbors(aligned.neighbors);
+    rt.borderController?.setNeighbors(aligned.neighbors);
+  }
 }
 
 function applyHudUpdate(
@@ -552,6 +584,31 @@ function createEconomyViewMethods(
     setBadgeGlowProgress: (phase01: number | null) => {
       rt.hud.setBadgeGlowProgress(phase01);
     },
+    openBorderPortBubble: (
+      port: BorderPortDisplayItem,
+      options?: { readonly showFirstConnectGuide?: boolean },
+    ) => {
+      rt.buildHost?.openBorderPortBubble(port, options);
+    },
+    openBorderPortById: (pairId: string, kind: BorderPortKind) =>
+      rt.buildHost?.openBorderPortById(pairId, kind) ?? false,
+    flyToBorderPortAndOpenG2: (target: {
+      readonly pairId?: string;
+      readonly kind?: BorderPortKind;
+      readonly edge?: EdgeDirection;
+      readonly cell?: number;
+      readonly targetX?: number;
+      readonly targetY?: number;
+    }) => {
+      rt.buildHost?.flyToBorderPortAndOpenG2(target);
+    },
+    setBorderFrozenTime: (timeMs: number | null, pulsePhase01?: number | null) => {
+      rt.mapView?.setBorderFrozenTime(timeMs, pulsePhase01);
+    },
+    setBorderAnimationsEnabled: (enabled: boolean) => {
+      rt.mapView?.setBorderAnimationsEnabled(enabled);
+    },
+    getBorderOverlayStats: () => rt.mapView?.getRenderStats().borderOverlay ?? null,
   };
 }
 
@@ -646,27 +703,34 @@ function createCityScreenHandle(params: {
   readonly unsubscribeOverlay: () => void;
   readonly nowFn?: () => number;
 }): CityScreenView {
+  const hudDeps = {
+    metrics: params.metrics,
+    hudLayer: params.hudLayer,
+    hudCallbacks: params.hudCallbacks,
+    overlayStack: params.overlayStack,
+    overlayHost: params.overlayHost,
+    nowFn: params.nowFn,
+  };
   return {
     view: params.view,
     get buildHost() {
       return params.rt.buildHost;
     },
     updateHud: (next) => {
-      applyHudUpdate(params.rt, next, {
-        metrics: params.metrics,
-        hudLayer: params.hudLayer,
-        hudCallbacks: params.hudCallbacks,
-        overlayStack: params.overlayStack,
-        overlayHost: params.overlayHost,
-        nowFn: params.nowFn,
-        fromExternal: true,
-      });
+      applyHudUpdate(params.rt, next, { ...hudDeps, fromExternal: true });
     },
     ...createCityScreenViewMethods(params),
     tickFrame: (deltaMs) => {
       stepCityScreenFrame(params.rt, deltaMs, {
         overlayHost: params.overlayHost,
         featureBindings: params.featureBindings,
+        onProtectionDaysChanged: (daysLeft) => {
+          applyHudUpdate(
+            params.rt,
+            { ...params.rt.state, protectionDaysLeft: daysLeft },
+            { ...hudDeps, fromExternal: false },
+          );
+        },
         nowFn: params.nowFn,
       });
     },
@@ -926,23 +990,16 @@ function mountCityBuildHostIfTerrainReady(params: {
   readonly economyViewCtrl: EconomyViewController;
   readonly actions: CityScreenActions;
 }): CityBuildHostHandle | null {
-  const {
-    metrics,
-    rt,
-    overlayStack,
-    overlayHost,
-    popViewCtrl,
-    serviceViewCtrl,
-    economyViewCtrl,
-    actions,
-  } = params;
+  const { rt, overlayStack, overlayHost, popViewCtrl, serviceViewCtrl, economyViewCtrl, actions } =
+    params;
   if (!rt.state.terrain) return null;
   return createCityBuildHost({
-    metrics,
+    metrics: params.metrics,
     initialState: rt.state,
     terrain: rt.state.terrain,
     simSession: actions.simSession ?? actions.getSimSession?.(),
     levelController: rt.levelController ?? undefined,
+    borderController: rt.borderController ?? undefined,
     buildController: actions.buildController,
     syncSink: actions.getBuildSyncSink?.(),
     frozenSim: actions.frozenSim,
@@ -952,6 +1009,9 @@ function mountCityBuildHostIfTerrainReady(params: {
       onSpeedUpRequest: actions.onSpeedUpRequest,
       onPressMoney: () => {
         overlayStack.togglePrimary({ kind: 'mini-card', id: 'money' });
+      },
+      onMoneyFloat: (text) => {
+        rt.hud.showMoneyFloat(text);
       },
       onTrafficInspect: (request, tileIndex) => {
         rt.trafficFlow.open(request, tileIndex);

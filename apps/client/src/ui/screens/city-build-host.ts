@@ -1,5 +1,6 @@
 /** 主城的建造宿主：连接模拟会话、建造状态机、托盘、建造模式界面、撤销倒数和气泡。 */
 
+import type { BorderPortKind, EdgeDirection } from '@city-link/protocol';
 import {
   canCityLevelUp,
   type CityPopulationSummary,
@@ -9,6 +10,7 @@ import {
   tileIndexOf,
 } from '@city-link/sim';
 import { Container } from 'pixi.js';
+import type { BorderPortDisplayItem } from '../../game/border-selectors';
 import {
   type BuildCatalogItem,
   type BuildCategoryId,
@@ -31,6 +33,7 @@ import type { CityScreenState } from '../../game/start-flow';
 import type { CityMapView } from '../../render/city-map-view';
 import type { MapStrokeEvent, MapTapEvent } from '../../render/map-gesture';
 import { computePreviewAnchorScreen } from './build-host-anchors';
+import { createBuildHostBorderBridge } from './build-host-border';
 import {
   type InspectBubbleOptions,
   openEconomyInspectBubble,
@@ -87,6 +90,19 @@ export interface CityBuildHostHandle {
   handleEconomyMapTap(event: MapTapEvent, overlayData: EconomyOverlayData): boolean;
   openInspectBubbleAtTile(tileIndex: number, options?: InspectBubbleOptions): boolean;
   openEconomyInspectBubbleAtTile(tileIndex: number, overlayData: EconomyOverlayData): boolean;
+  openBorderPortBubble(
+    port: BorderPortDisplayItem,
+    options?: { readonly showFirstConnectGuide?: boolean },
+  ): void;
+  openBorderPortById(pairId: string, kind: BorderPortKind): boolean;
+  flyToBorderPortAndOpenG2(params: {
+    readonly pairId?: string;
+    readonly kind?: BorderPortKind;
+    readonly edge?: EdgeDirection;
+    readonly cell?: number;
+    readonly targetX?: number;
+    readonly targetY?: number;
+  }): void;
   getPopulationSummary(): CityPopulationSummary;
   getSatisfactionBreakdown(): CitySatisfactionBreakdown;
   getWasteStatus(): CityWasteStatus;
@@ -133,20 +149,28 @@ function syncDemolishBubbleFromSnapshot(
     if (rt.activeBubble?.kind === 'demolish') clearActiveBubble(rt);
     return;
   }
+  const borderImpact =
+    rt.borderBridge?.evaluateDemolishImpact(preview, snapshot.facilityDemolishPreview) ?? null;
   const built = createDemolishBubbleContent(
     preview,
     simSnap,
     () => {
-      const res = rt.buildController.confirmDemolish(resolveSimNowMs(rt));
+      const nowMs = resolveSimNowMs(rt);
+      if (rt.borderBridge?.confirmDemolishWithBorder(borderImpact, nowMs)) return;
+      const res = rt.buildController.confirmDemolish(nowMs);
       if (res.ok) clearActiveBubble(rt);
     },
-    snapshot.zoneDemolishPreview,
-    snapshot.facilityDemolishPreview,
+    {
+      zonePreview: snapshot.zoneDemolishPreview,
+      facilityPreview: snapshot.facilityDemolishPreview,
+      borderImpact,
+    },
   );
   mountAnchoredBubble(rt, {
     kind: 'demolish',
     tile: computeDemolishAnchorTile(snapshot, simSnap),
     built,
+    hold: built.hold,
   });
 }
 
@@ -248,12 +272,17 @@ function syncTrayOrModeLayer(
   }
   const inBuildOrDemolish = snapshot.mode === 'build' || snapshot.mode === 'demolish';
   rt.modeUi.view.visible = inBuildOrDemolish;
+  const borderSync = rt.borderBridge?.syncBuildPreview(snapshot) ?? {
+    borderPriceOverride: null,
+    anchorOverride: null,
+  };
   if (!inBuildOrDemolish) return;
   rt.modeUi.update({
     snapshot,
     moneyFen: resolveDisplayMoney(rt.cityState),
     disconnected: resolveConnectionStatus(rt.cityState) !== 'online',
-    previewAnchor: computePreviewAnchorScreen(rt.mapView, snapshot),
+    previewAnchor: borderSync.anchorOverride ?? computePreviewAnchorScreen(rt.mapView, snapshot),
+    borderPriceOverride: borderSync.borderPriceOverride,
     level: simSnap.level,
     demandBars: simSnap.demandBars,
     inBankruptcyProtection: Boolean(rt.cityState.inBankruptcyProtection),
@@ -288,6 +317,7 @@ function createHostModeUi(rt: BuildHostRuntime): BuildModeUiHandle {
   return createBuildModeUi(rt.metrics, {
     onBack: () => {
       clearActiveBubble(rt);
+      if (rt.borderBridge?.handleBackFromBuild()) return;
       rt.buildController.backFromBuild();
     },
     onPressToolPill: () => {
@@ -309,12 +339,19 @@ function createHostModeUi(rt: BuildHostRuntime): BuildModeUiHandle {
     },
     onCancelPreview: () => {
       rt.buildController.discardPreview();
+      rt.borderBridge?.handleDiscardOrCancelStroke();
     },
     onConfirmPreview: () => {
-      const res = rt.buildController.confirmPreview(resolveSimNowMs(rt));
+      const nowMs = resolveSimNowMs(rt);
+      const snapshot = rt.buildController.getSnapshot(nowMs);
+      if (rt.borderBridge?.confirmBorderPreview(snapshot, nowMs)) return;
+      const res = rt.buildController.confirmPreview(nowMs);
       if (!res.ok && res.errorCode === 'INSUFFICIENT_FUNDS') {
         showToastMessage(rt, '资金不足，可拖动把手缩短路线');
       }
+    },
+    onPressVideoTopUp: () => {
+      showToastMessage(rt, '激励视频将在后续版本开放');
     },
   });
 }
@@ -413,6 +450,34 @@ function buildInitialSimTracking(
   };
 }
 
+function attachBuildHostWidgets(rt: BuildHostRuntime, options: CityBuildHostOptions): void {
+  rt.buildController =
+    options.buildController ??
+    createBuildController({
+      session: rt.simSession,
+      syncController: options.syncSink,
+      onTransportHubBuilt: options.callbacks.onTransportHubBuilt,
+      nowMs: () => resolveSimNowMs(rt),
+    });
+  rt.modeUi = createHostModeUi(rt);
+  rt.modeUi.view.visible = false;
+  rt.trayAndModeLayer.addChild(rt.modeUi.view);
+  rt.undoBtn = createUndoCountdownButton(options.metrics, () => {
+    undoLastAction(rt);
+  });
+  rt.undoLayer.addChild(rt.undoBtn.view, rt.toast.layer);
+  if (options.borderController) {
+    rt.borderBridge = createBuildHostBorderBridge({
+      rt,
+      borderController: options.borderController,
+      onRequestResyncUi: () => {
+        syncBuildUiFromController(rt);
+      },
+      onMoneyFloat: options.callbacks.onMoneyFloat,
+    });
+  }
+}
+
 function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime {
   const nowFn = options.now ?? (() => Date.now());
   const simSession = resolveHostSimSession(options);
@@ -424,6 +489,7 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
     metrics: options.metrics,
     simSession,
     levelController: options.levelController,
+    borderBridge: null,
     buildController: null as unknown as BuildController,
     syncSink: options.syncSink,
     callbacks: options.callbacks,
@@ -446,22 +512,7 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
     ...buildInitialSimTracking(simSession, initialSimSnap, options.initialState),
     lastUndoVisibleKey: '',
   };
-
-  rt.buildController =
-    options.buildController ??
-    createBuildController({
-      session: simSession,
-      syncController: options.syncSink,
-      onTransportHubBuilt: options.callbacks.onTransportHubBuilt,
-      nowMs: () => resolveSimNowMs(rt),
-    });
-  rt.modeUi = createHostModeUi(rt);
-  rt.modeUi.view.visible = false;
-  rt.trayAndModeLayer.addChild(rt.modeUi.view);
-  rt.undoBtn = createUndoCountdownButton(options.metrics, () => {
-    undoLastAction(rt);
-  });
-  rt.undoLayer.addChild(rt.undoBtn.view, toastLayer);
+  attachBuildHostWidgets(rt, options);
   return rt;
 }
 
@@ -601,6 +652,24 @@ function createBuildHostQueryMethods(rt: BuildHostRuntime) {
       openInspectBubble(rt, tileIndex, options),
     openEconomyInspectBubbleAtTile: (tileIndex: number, overlayData: EconomyOverlayData) =>
       openEconomyInspectBubble(rt, tileIndex, overlayData),
+    openBorderPortBubble: (
+      port: BorderPortDisplayItem,
+      options?: { readonly showFirstConnectGuide?: boolean },
+    ) => {
+      rt.borderBridge?.openBorderPortBubble(port, options);
+    },
+    openBorderPortById: (pairId: string, kind: BorderPortKind) =>
+      rt.borderBridge?.openBorderPortById(pairId, kind) ?? false,
+    flyToBorderPortAndOpenG2: (params: {
+      readonly pairId?: string;
+      readonly kind?: BorderPortKind;
+      readonly edge?: EdgeDirection;
+      readonly cell?: number;
+      readonly targetX?: number;
+      readonly targetY?: number;
+    }) => {
+      rt.borderBridge?.flyToPortAndOpenG2(params);
+    },
     getPopulationSummary: () => readSimSnapshot().populationSummary,
     getSatisfactionBreakdown: () => readSimSnapshot().satisfactionBreakdown,
     getWasteStatus: () => readSimSnapshot().wasteStatus,
@@ -635,6 +704,7 @@ export function createCityBuildHost(options: CityBuildHostOptions): CityBuildHos
       rt.mapView = mapView;
       rt.syncedNonEmptySim = false;
       rt.lastSyncedSimVersion = 0;
+      rt.borderBridge?.syncBorderSummaries();
       syncBuildUiFromController(rt);
     },
     ...createBuildHostModeHandlers(rt),
@@ -655,6 +725,8 @@ export function createCityBuildHost(options: CityBuildHostOptions): CityBuildHos
     destroy() {
       unsubBuild();
       unsubSim();
+      rt.borderBridge?.dispose();
+      rt.borderBridge = null;
       clearActiveBubble(rt);
       rt.tray?.destroy();
       rt.modeUi.destroy();

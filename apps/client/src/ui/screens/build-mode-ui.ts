@@ -26,7 +26,7 @@ import {
 } from './build-zone-widgets';
 import { createMoneyPill, type MoneyPillHandle } from './city-hud';
 import { createDataViewLegend } from './data-view-legend';
-import { formatPriceBubbleModel } from './price-bubble-model';
+import { formatPriceBubbleModel, type PriceBubbleModel } from './price-bubble-model';
 import {
   buildPriceBubbleView,
   computePriceBubblePosition,
@@ -60,6 +60,7 @@ export interface BuildModeCallbacks {
   readonly onSelectZoneDensity?: (density: DensityTier) => void;
   readonly onCancelPreview: () => void;
   readonly onConfirmPreview: () => void;
+  readonly onPressVideoTopUp?: () => void;
 }
 
 export interface BuildModeUiHandle {
@@ -69,6 +70,7 @@ export interface BuildModeUiHandle {
     readonly moneyFen: number;
     readonly disconnected: boolean;
     readonly previewAnchor: PreviewAnchor | null;
+    readonly borderPriceOverride?: PriceBubbleModel | null;
     readonly level?: number;
     readonly demandBars?: readonly [number, number, number, number];
     readonly inBankruptcyProtection?: boolean;
@@ -588,9 +590,9 @@ export function createBuildModeUi(
       st.currentBubble = null;
       mountBuildAutoViewLegend(previewLayer, metrics, params.snapshot);
 
-      const model = formatPriceBubbleModel(params.snapshot);
+      const model = params.borderPriceOverride ?? formatPriceBubbleModel(params.snapshot);
       if (!model) return;
-      const bubble = buildPriceBubbleView(model);
+      const bubble = buildPriceBubbleView(model, callbacks.onPressVideoTopUp);
       st.currentBubble = bubble;
       const anchor = params.previewAnchor ?? { x: metrics.width / 2, y: metrics.height * 0.56 };
       placePriceBubble(bubble, anchor, metrics, st.headerBottomY);

@@ -28,6 +28,7 @@ export interface PriceBubbleModel {
   readonly shortfallText: string | null;
   readonly errorText: string | null;
   readonly canConfirm: boolean;
+  readonly showVideoTopUp?: boolean;
 }
 
 const PATH_ERROR_LABELS: Record<RoadPathErrorCode, string> = {
