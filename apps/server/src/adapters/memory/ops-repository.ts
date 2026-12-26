@@ -1,10 +1,18 @@
+import type { MailKind, MailPayload } from '@city-link/protocol';
 import type {
   JobDoc,
   JobKind,
   JobQueueRepository,
+  MailDoc,
+  MailRepository,
   OpsSwitchRepository,
 } from '../../modules/ops/repository/ops-repository';
-import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
+import {
+  cloneRecord,
+  createMemoryDatabase,
+  type MemoryDatabase,
+  type StoredMemoryMailDoc,
+} from './store';
 
 interface AcquireMemoryJobInput {
   kind: JobKind;
@@ -100,6 +108,79 @@ export function createMemoryOpsSwitchRepository(
     setSwitch(key, value, updatedAt) {
       db.opsSwitches.set(key, { key, value, updated_at: updatedAt });
       return Promise.resolve();
+    },
+  };
+}
+
+function toOpsMailDoc(raw: StoredMemoryMailDoc): MailDoc {
+  const category = raw.category === 'action_required' ? 'pending' : raw.category;
+  const kind = (raw.kind === 'border_port_deadline' ? 'border_stub' : raw.kind) as MailKind;
+  return {
+    id: raw.id,
+    player_id: raw.player_id,
+    city_id: raw.city_id ?? null,
+    category,
+    kind,
+    payload: cloneRecord(raw.payload) as MailPayload,
+    created_at: raw.created_at,
+    read_at: raw.read_at,
+    resolved_at: raw.resolved_at,
+    expires_at: raw.expires_at,
+  };
+}
+
+function isStoredMailExpired(mail: StoredMemoryMailDoc, nowMs: number): boolean {
+  const isUnresolvedPending = mail.category !== 'notice' && mail.resolved_at === null;
+  if (isUnresolvedPending) return false;
+  return mail.expires_at !== null && mail.expires_at <= nowMs;
+}
+
+/** 内存版 mail 仓储。 */
+export function createMemoryMailRepository(
+  db: MemoryDatabase = createMemoryDatabase(),
+): MailRepository {
+  return {
+    createMailIdempotent(doc) {
+      const existing = db.mails.get(doc.id);
+      if (existing) {
+        return Promise.resolve({ created: false, mail: toOpsMailDoc(existing) });
+      }
+      const stored = cloneRecord(doc);
+      db.mails.set(stored.id, stored);
+      return Promise.resolve({ created: true, mail: cloneRecord(stored) });
+    },
+
+    listMailsByPlayer(playerId) {
+      const matched = Array.from(db.mails.values())
+        .filter((mail) => mail.player_id === playerId)
+        .map(toOpsMailDoc);
+      return Promise.resolve(matched);
+    },
+
+    markMailsRead(playerId, mailIds, nowMs, noticeExpiresAt) {
+      const updatedIds: string[] = [];
+      for (const id of mailIds) {
+        const mail = db.mails.get(id);
+        if (mail?.player_id !== playerId || mail.read_at !== null) continue;
+        if (isStoredMailExpired(mail, nowMs)) continue;
+        mail.read_at = nowMs;
+        if (mail.category === 'notice') {
+          mail.expires_at = noticeExpiresAt;
+        }
+        updatedIds.push(id);
+      }
+      return Promise.resolve(updatedIds);
+    },
+
+    resolveMail(playerId, mailId, nowMs, expiresAt) {
+      const mail = db.mails.get(mailId);
+      if (mail?.player_id !== playerId) {
+        return Promise.resolve(null);
+      }
+      mail.resolved_at = mail.resolved_at ?? nowMs;
+      mail.read_at = mail.read_at ?? nowMs;
+      mail.expires_at = mail.expires_at ?? expiresAt;
+      return Promise.resolve(toOpsMailDoc(mail));
     },
   };
 }

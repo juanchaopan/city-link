@@ -9,6 +9,7 @@ import {
   type CitySyncRequest,
   type CitySyncResult,
   type EndedCitySummary,
+  type LevelUpResult,
   type MaintenanceStatus,
   type NameStatus,
   type SessionResumeResult,
@@ -21,6 +22,12 @@ import { toPendingCredit, type TradeService } from '../../trade';
 import type { NeighborCityInfo, WorldService } from '../../world';
 import type { CityDoc, CityRepository, VerifiedDataStorage } from '../repository/city-repository';
 import { buildActiveCityBootstrap, buildCreateCityTxInput } from './city-bootstrap';
+import {
+  executeBumpPlayerMailVersion,
+  executeGetPlayerMailVersion,
+  executeLevelUp,
+  type LevelUpInput,
+} from './city-level';
 import { executeGetCityNeighbors } from './city-neighbors';
 import { buildInitialCitySnapshot } from './city-snapshot';
 import { executeSyncCity } from './city-sync';
@@ -85,6 +92,9 @@ export interface CityService {
     cityIds: readonly string[],
   ): Promise<ReadonlyMap<string, NeighborCityInfo>>;
   findLatestHistoryCityName(playerId: string): Promise<string | null>;
+  levelUp(input: LevelUpInput): Promise<LevelUpResult>;
+  bumpPlayerMailVersion(playerId: string): Promise<number>;
+  getPlayerMailVersion(playerId: string): Promise<number>;
 }
 
 function assertPlayerEligible(player: PlayerDoc): void {
@@ -106,17 +116,18 @@ function toEndedCitySummary(city: CityDoc): EndedCitySummary {
 }
 
 async function loadBootstrapForCity(
-  deps: Pick<CityServiceDependencies, 'world' | 'trade'>,
+  deps: Pick<CityServiceDependencies, 'world' | 'trade' | 'repository'>,
   city: CityDoc,
 ): Promise<ActiveCityBootstrap> {
-  const [slotCtx, creditPage] = await Promise.all([
+  const [slotCtx, creditPage, inbox] = await Promise.all([
     deps.world.getSlotContext(city.slot_id),
     deps.trade.listCredits(city.id, city.credits_applied),
+    deps.repository.findCityInbox(city.id),
   ]);
   if (!slotCtx) {
     throw new Error(`城市 ${city.id} 绑定的位置 ${city.slot_id} 不存在`);
   }
-  return buildActiveCityBootstrap(city, slotCtx, creditPage.credits);
+  return buildActiveCityBootstrap(city, slotCtx, creditPage.credits, inbox?.mail_version ?? 0);
 }
 
 type TakeoverCityOutcome =
@@ -310,9 +321,12 @@ async function executeCreateCity(
     avatarId: player.avatar_id,
     nowMs,
   });
-  const bootstrap = buildActiveCityBootstrap(txInput.city, slotCtx, [
-    toPendingCredit(txInput.openingCredit),
-  ]);
+  const bootstrap = buildActiveCityBootstrap(
+    txInput.city,
+    slotCtx,
+    [toPendingCredit(txInput.openingCredit)],
+    txInput.cityInbox.mail_version,
+  );
   return {
     serverTime: nowMs,
     sessionId,
@@ -529,5 +543,8 @@ export function createCityService(deps: CityServiceDependencies): CityService {
     getNeighborCitySummaries: (cityIds) => loadNeighborCitySummaries(deps, cityIds),
     findLatestHistoryCityName: (playerId) =>
       resolveLatestHistoryCityName(deps.repository, playerId),
+    levelUp: (input) => executeLevelUp(deps, input),
+    bumpPlayerMailVersion: (playerId) => executeBumpPlayerMailVersion(deps, playerId),
+    getPlayerMailVersion: (playerId) => executeGetPlayerMailVersion(deps, playerId),
   };
 }

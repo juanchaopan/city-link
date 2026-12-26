@@ -16,6 +16,7 @@ import {
 import {
   createOpsService,
   type JobQueueRepository,
+  type MailRepository,
   type OpsService,
   type OpsSwitchRepository,
   type TickOptions,
@@ -39,6 +40,7 @@ export interface AppDependencies {
   tradeRepository: TradeRepository;
   jobRepository: JobQueueRepository;
   switchRepository: OpsSwitchRepository;
+  mailRepository?: MailRepository;
   rateLimiter?: RateLimiter;
   conflictRetryDelayMs?: number;
 }
@@ -60,6 +62,7 @@ export function createGameApp(deps: AppDependencies): GameApp {
     now: deps.now,
     jobRepository: deps.jobRepository,
     switchRepository: deps.switchRepository,
+    mailRepository: deps.mailRepository,
     generateId: deps.generateId,
   });
 

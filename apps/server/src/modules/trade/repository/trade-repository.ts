@@ -88,6 +88,40 @@ export interface FreeGrantDoc {
   seq: number;
 }
 
+/** reward 集合文档（_id 为 `mail_id` = `level_reward_${player_id}_${level}`）。 */
+export interface RewardDoc {
+  id: string;
+  mail_id: string;
+  player_id: string;
+  city_id: string;
+  level: number;
+  money: number;
+  claimed_at: number | null;
+  doubled: boolean;
+  created_at: number;
+}
+
+/** 幂等创建升级奖励文档的结果。 */
+export interface CreateRewardResult {
+  created: boolean;
+  reward: RewardDoc;
+}
+
+/** 单事务领取升级奖励并防重入账的输入。 */
+export interface ClaimLevelRewardTxInput {
+  mailId: string;
+  playerId: string;
+  nowMs: number;
+  gameDate: number;
+}
+
+/** 单事务领取升级奖励并防重入账的结果。 */
+export interface ClaimLevelRewardTxResult {
+  alreadyClaimed: boolean;
+  reward: RewardDoc;
+  credit: CreditDoc;
+}
+
 /** 盖章后第 13 步事务的城市同步序号守卫：事务开头校验 city 仍在用且 sync_seq 未被推进。 */
 export interface CitySyncGuard {
   expectedSyncSeq: number;
@@ -192,4 +226,6 @@ export interface TradeRepository {
   executeAdGrantTransaction(input: ExecuteAdGrantTxInput): Promise<ExecuteAdGrantTxResult>;
   countFreeGrantsByDate(playerId: string, date: string): Promise<Record<string, number>>;
   findLatestRegionResult(regionId: string, gameDate?: number): Promise<RegionResultDoc | null>;
+  createRewardIdempotent(doc: RewardDoc): Promise<CreateRewardResult>;
+  claimLevelRewardTransaction(input: ClaimLevelRewardTxInput): Promise<ClaimLevelRewardTxResult>;
 }

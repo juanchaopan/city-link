@@ -4,12 +4,16 @@ import type { JobDoc } from '../../modules/ops/repository/ops-repository';
 const opsState = vi.hoisted(() => ({
   jobs: new Map<string, Record<string, unknown>>(),
   switches: new Map<string, Record<string, unknown>>(),
+  mails: new Map<string, Record<string, unknown>>(),
 }));
 
 function matchesFieldCond(actual: unknown, expected: unknown): boolean {
   if (typeof expected === 'object' && expected !== null && '$lte' in expected) {
     const bound = (expected as { $lte: number }).$lte;
     return typeof actual === 'number' && actual <= bound;
+  }
+  if (typeof expected === 'object' && expected !== null && '$in' in expected) {
+    return (expected as { $in: unknown[] }).$in.includes(actual);
   }
   return actual === expected;
 }
@@ -26,7 +30,9 @@ function matchJobCondition(doc: Record<string, unknown>, cond: Record<string, un
 }
 
 function getStore(name: string): Map<string, Record<string, unknown>> {
-  return name === 'ops_switch' ? opsState.switches : opsState.jobs;
+  if (name === 'ops_switch') return opsState.switches;
+  if (name === 'mail') return opsState.mails;
+  return opsState.jobs;
 }
 
 vi.mock('wx-server-sdk', () => ({
@@ -36,6 +42,7 @@ vi.mock('wx-server-sdk', () => ({
     database: () => ({
       command: {
         lte: (v: unknown) => ({ $lte: v }),
+        in: (v: readonly unknown[]) => ({ $in: v }),
         or: (list: readonly Record<string, unknown>[]) => ({ $or: list }),
       },
       collection: (name: string) => ({
@@ -103,6 +110,7 @@ vi.mock('wx-server-sdk', () => ({
 
 import {
   createCloudbaseJobQueueRepository,
+  createCloudbaseMailRepository,
   createCloudbaseOpsSwitchRepository,
 } from './ops-repository';
 
@@ -125,6 +133,7 @@ describe('云开发 ops 仓储', () => {
   beforeEach(() => {
     opsState.jobs.clear();
     opsState.switches.clear();
+    opsState.mails.clear();
   });
 
   it('幂等入队、支持失败退避 lease_until、跳过 excludeIds 并完成/重排任务', async () => {
@@ -177,5 +186,53 @@ describe('云开发 ops 仓储', () => {
       value: true,
       updated_at: 5_000,
     });
+  });
+
+  it('mail 仓储支持幂等建信、查询、批量已读（notice 设过期而 pending 不设）与解决信', async () => {
+    const repo = createCloudbaseMailRepository();
+    const pendingMail = {
+      id: 'level_reward_p1_2',
+      player_id: 'p1',
+      city_id: 'p1_1',
+      category: 'pending' as const,
+      kind: 'level_reward' as const,
+      payload: { level: 2, money: 1_500_000 },
+      created_at: 1_000,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    };
+    const noticeMail = {
+      id: 'notice_1',
+      player_id: 'p1',
+      city_id: null,
+      category: 'notice' as const,
+      kind: 'announcement' as const,
+      payload: { title: '公告' },
+      created_at: 2_000,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    };
+
+    expect((await repo.createMailIdempotent(pendingMail)).created).toBe(true);
+    expect((await repo.createMailIdempotent(pendingMail)).created).toBe(false);
+    expect((await repo.createMailIdempotent(noticeMail)).created).toBe(true);
+
+    const listed = await repo.listMailsByPlayer('p1');
+    expect(listed).toHaveLength(2);
+
+    const updated = await repo.markMailsRead('p1', ['notice_1', 'level_reward_p1_2'], 5_000, 9_000);
+    expect(updated.sort()).toEqual(['level_reward_p1_2', 'notice_1']);
+    expect(opsState.mails.get('notice_1')?.expires_at).toBe(9_000);
+    expect(opsState.mails.get('level_reward_p1_2')?.expires_at).toBeNull();
+
+    const resolved = await repo.resolveMail('p1', 'level_reward_p1_2', 6_000, 36_000);
+    expect(resolved).toMatchObject({
+      read_at: 5_000,
+      resolved_at: 6_000,
+      expires_at: 36_000,
+    });
+    expect(await repo.resolveMail('p2', 'level_reward_p1_2', 7_000, 37_000)).toBeNull();
   });
 });

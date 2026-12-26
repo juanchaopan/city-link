@@ -95,6 +95,14 @@ vi.mock('wx-server-sdk', () => ({
             return Promise.resolve({ data: { ...doc } });
           },
         }),
+        add: ({ data }: { data: Record<string, unknown> }) => {
+          const id = String(data._id);
+          if (getTable(name).has(id)) {
+            return Promise.reject(new Error('DOCUMENT_ID_EXIST'));
+          }
+          getTable(name).set(id, { ...data });
+          return Promise.resolve({ _id: id });
+        },
       }),
       runTransaction: async <T>(run: (tx: unknown) => Promise<T>): Promise<T> =>
         run({
@@ -281,5 +289,64 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
     // 删除后读取必须抛 AppError('INTERNAL')，严禁静默吞为 null
     await reader.remove(fileId);
     await expect(reader.read(fileId)).rejects.toMatchObject({ code: 'INTERNAL' });
+  });
+
+  it('createRewardIdempotent 与 claimLevelRewardTransaction 防重入账、更新 credit_seq 并拒绝越权', async () => {
+    const repo = createCloudbaseTradeRepository();
+    getTable('credit_counter').set('p1_1', { _id: 'p1_1', city_id: 'p1_1', next_seq: 2 });
+    getTable('city_inbox').set('p1_1', { _id: 'p1_1', city_id: 'p1_1', credit_seq: 1 });
+
+    const rewardDoc = {
+      id: 'level_reward_p1_2',
+      mail_id: 'level_reward_p1_2',
+      player_id: 'p1',
+      city_id: 'p1_1',
+      level: 2,
+      money: 1_500_000,
+      claimed_at: null,
+      doubled: false,
+      created_at: 1_000,
+    };
+    expect(await repo.createRewardIdempotent(rewardDoc)).toEqual({
+      created: true,
+      reward: rewardDoc,
+    });
+    expect(await repo.createRewardIdempotent({ ...rewardDoc, money: 9 })).toEqual({
+      created: false,
+      reward: rewardDoc,
+    });
+
+    await expect(
+      repo.claimLevelRewardTransaction({
+        mailId: rewardDoc.id,
+        playerId: 'p2',
+        nowMs: 2_000,
+        gameDate: 1,
+      }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+
+    const first = await repo.claimLevelRewardTransaction({
+      mailId: rewardDoc.id,
+      playerId: 'p1',
+      nowMs: 2_000,
+      gameDate: 1,
+    });
+    expect(first.alreadyClaimed).toBe(false);
+    expect(first.credit).toMatchObject({
+      id: 'level_reward:level_reward_p1_2',
+      seq: 2,
+      amount: 1_500_000,
+    });
+    expect(getTable('city_inbox').get('p1_1')?.credit_seq).toBe(2);
+
+    const second = await repo.claimLevelRewardTransaction({
+      mailId: rewardDoc.id,
+      playerId: 'p1',
+      nowMs: 3_000,
+      gameDate: 2,
+    });
+    expect(second.alreadyClaimed).toBe(true);
+    expect(second.credit).toEqual(first.credit);
+    expect(getTable('credit_counter').get('p1_1')?.next_seq).toBe(3);
   });
 });

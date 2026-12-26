@@ -1,13 +1,18 @@
+import { AppError } from '../../modules/shared';
 import type {
   CitySyncGuard,
+  ClaimLevelRewardTxInput,
+  ClaimLevelRewardTxResult,
   CreateOfflineClaimTxInput,
   CreateOfflineClaimTxResult,
+  CreateRewardResult,
   CreditDoc,
   ExecuteAdGrantTxInput,
   ExecuteAdGrantTxResult,
   GrantCreditTxInput,
   GrantCreditTxResult,
   RegionResultDoc,
+  RewardDoc,
   TradeRepository,
   TransferTollTxInput,
   TransferTollTxResult,
@@ -193,7 +198,53 @@ function findLatestRegionResultInMemory(
   return latest ? cloneRecord(latest) : null;
 }
 
-/** 内存版 trade 仓储：支持防重连续序号入账、离线收益入账、过路费入账与广告执行事务。 */
+function createRewardInMemory(db: MemoryDatabase, doc: RewardDoc): CreateRewardResult {
+  const existing = db.rewards.get(doc.id);
+  if (existing) {
+    return { created: false, reward: cloneRecord(existing) };
+  }
+  const stored = cloneRecord(doc);
+  db.rewards.set(stored.id, stored);
+  return { created: true, reward: cloneRecord(stored) };
+}
+
+function claimLevelRewardInMemory(
+  db: MemoryDatabase,
+  input: ClaimLevelRewardTxInput,
+): ClaimLevelRewardTxResult {
+  const reward = db.rewards.get(input.mailId);
+  if (reward?.player_id !== input.playerId) {
+    throw new AppError('NOT_FOUND', '升级奖励不存在');
+  }
+  const creditId = `level_reward:${input.mailId}`;
+  if (reward.claimed_at !== null) {
+    const existingCredit = db.credits.get(creditId);
+    if (!existingCredit) {
+      throw new AppError('INTERNAL', '升级奖励入账记录缺失');
+    }
+    return {
+      alreadyClaimed: true,
+      reward: cloneRecord(reward),
+      credit: cloneRecord(existingCredit),
+    };
+  }
+  const creditRes = insertCreditIfAbsentInMemory(db, {
+    cityId: reward.city_id,
+    source: 'level_reward',
+    sourceId: input.mailId,
+    amount: reward.money,
+    gameDate: input.gameDate,
+    nowMs: input.nowMs,
+  });
+  reward.claimed_at = input.nowMs;
+  return {
+    alreadyClaimed: !creditRes.created,
+    reward: cloneRecord(reward),
+    credit: creditRes.credit,
+  };
+}
+
+/** 内存版 trade 仓储：支持防重连续序号入账、离线收益入账、过路费入账、升级奖励与广告执行事务。 */
 export function createMemoryTradeRepository(
   db: MemoryDatabase = createMemoryDatabase(),
 ): TradeRepository {
@@ -249,5 +300,8 @@ export function createMemoryTradeRepository(
 
     findLatestRegionResult: (regionId, gameDate) =>
       Promise.resolve(findLatestRegionResultInMemory(db, regionId, gameDate)),
+
+    createRewardIdempotent: (doc) => Promise.resolve(createRewardInMemory(db, doc)),
+    claimLevelRewardTransaction: (input) => Promise.resolve(claimLevelRewardInMemory(db, input)),
   };
 }

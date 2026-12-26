@@ -1,3 +1,4 @@
+import { createEmptyXpLevelAt, XP_LEVEL_MILESTONE_COUNT } from '@city-link/sim';
 import type {
   ApplyBorderPairMutationTxInput,
   ApplyBorderPairMutationTxResult,
@@ -13,6 +14,7 @@ import type {
   RunningPortRef,
   StampCitySyncInput,
   SyncAuditDelta,
+  UpgradeCityLevelInput,
 } from '../../modules/city/repository/city-repository';
 import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
 
@@ -327,9 +329,44 @@ function beginCityEndInMemory(
   return true;
 }
 
+function cloneCityDoc(city: CityDoc): CityDoc {
+  const cloned = cloneRecord(city);
+  cloned.xp_level_at =
+    Array.isArray(cloned.xp_level_at) && cloned.xp_level_at.length === XP_LEVEL_MILESTONE_COUNT
+      ? cloned.xp_level_at
+      : createEmptyXpLevelAt();
+  cloned.bankrupt_online_left = cloned.bankrupt_online_left ?? null;
+  return cloned;
+}
+
 function cloneFromMap<T>(map: ReadonlyMap<string, T>, id: string): T | null {
   const found = map.get(id);
   return found !== undefined ? cloneRecord(found) : null;
+}
+
+function upgradeCityLevelInMemory(
+  db: MemoryDatabase,
+  input: UpgradeCityLevelInput,
+): CityDoc | null {
+  const city = db.cities.get(input.cityId);
+  if (
+    city?.status !== 'active' ||
+    city.session_id !== input.expectedSessionId ||
+    city.level !== input.expectedLevel
+  ) {
+    return null;
+  }
+  city.level = input.nextLevel;
+  city.xp = input.nextXp;
+  city.xp_level_at = [...input.xpLevelAt];
+  return cloneCityDoc(city);
+}
+
+function incrementCityMailVersionInMemory(db: MemoryDatabase, cityId: string): number {
+  const inbox = db.cityInboxes.get(cityId);
+  if (!inbox) return 0;
+  inbox.mail_version += 1;
+  return inbox.mail_version;
 }
 
 function markPostCommitDoneInMemory(
@@ -354,7 +391,7 @@ function updateCitySessionIfActiveInMemory(
   if (city?.status !== 'active') return null;
   city.session_id = sessionId;
   city.session_at = sessionAt;
-  return cloneRecord(city);
+  return cloneCityDoc(city);
 }
 
 function updateCitySessionAtInMemory(db: MemoryDatabase, cityId: string, sessionAt: number): void {
@@ -367,13 +404,13 @@ function listCitiesByIdsInMemory(db: MemoryDatabase, cityIds: readonly string[])
   return cityIds
     .map((id) => db.cities.get(id))
     .filter((c): c is CityDoc => c !== undefined)
-    .map(cloneRecord);
+    .map(cloneCityDoc);
 }
 
 function listCitiesByPlayerInMemory(db: MemoryDatabase, playerId: string): CityDoc[] {
   return Array.from(db.cities.values())
     .filter((c) => c.player_id === playerId)
-    .map(cloneRecord);
+    .map(cloneCityDoc);
 }
 
 function listBorderPairsByCityInMemory(db: MemoryDatabase, cityId: string) {
@@ -419,7 +456,10 @@ export function createMemoryCityRepository(
 ): CityRepository {
   return {
     createCityTransaction: (input) => Promise.resolve(runCreateCityTxInMemory(db, input)),
-    findCityById: (cityId) => Promise.resolve(cloneFromMap(db.cities, cityId)),
+    findCityById: (cityId) => {
+      const found = db.cities.get(cityId);
+      return Promise.resolve(found ? cloneCityDoc(found) : null);
+    },
     findCitiesByIds: (cityIds) => Promise.resolve(listCitiesByIdsInMemory(db, cityIds)),
     listCitiesByPlayer: (playerId) => Promise.resolve(listCitiesByPlayerInMemory(db, playerId)),
     updateCitySessionIfActive: (cityId, sessionId, sessionAt) =>
@@ -458,5 +498,8 @@ export function createMemoryCityRepository(
     },
     beginCityEndTransaction: (cityId, reason, nowMs) =>
       Promise.resolve(beginCityEndInMemory(db, cityId, reason, nowMs)),
+    upgradeCityLevelConditional: (input) => Promise.resolve(upgradeCityLevelInMemory(db, input)),
+    incrementCityMailVersion: (cityId) =>
+      Promise.resolve(incrementCityMailVersionInMemory(db, cityId)),
   };
 }

@@ -813,4 +813,53 @@ describe('云开发 city 仓储', () => {
     ).rejects.toThrow('DATABASE_TRANSACTION_CONFLICT');
     expect(getTable('city_snapshot').get('p1_1')).toMatchObject({ sync_seq: 3, level: 2 });
   });
+
+  it('upgradeCityLevelConditional 条件升级与 incrementCityMailVersion 原子递增，兼容旧 city 缺失字段', async () => {
+    const repo = createCloudbaseCityRepository();
+    const tx = sampleTxInput('p1', 'c_1_1_1');
+    getTable('city').set('p1_1', { _id: 'p1_1', ...tx.city });
+    getTable('city_inbox').set('p1_1', { _id: 'p1_1', ...tx.cityInbox });
+
+    const loaded = await repo.findCityById('p1_1');
+    expect(loaded?.xp_level_at).toHaveLength(10);
+    expect(loaded?.bankrupt_online_left).toBeNull();
+
+    // 错误 session 或错误 expectedLevel 均返回 null
+    expect(
+      await repo.upgradeCityLevelConditional({
+        cityId: 'p1_1',
+        expectedLevel: 1,
+        expectedSessionId: 'wrong',
+        nextLevel: 2,
+        nextXp: 100,
+        xpLevelAt: [0, 1_000, 0, 0, 0, 0, 0, 0, 0, 0],
+      }),
+    ).toBeNull();
+
+    const upgraded = await repo.upgradeCityLevelConditional({
+      cityId: 'p1_1',
+      expectedLevel: 1,
+      expectedSessionId: 'sess-1',
+      nextLevel: 2,
+      nextXp: 100,
+      xpLevelAt: [0, 1_000, 0, 0, 0, 0, 0, 0, 0, 0],
+    });
+    expect(upgraded).toMatchObject({ level: 2, xp: 100 });
+
+    // 二次按旧等级 1 升级返回 null
+    expect(
+      await repo.upgradeCityLevelConditional({
+        cityId: 'p1_1',
+        expectedLevel: 1,
+        expectedSessionId: 'sess-1',
+        nextLevel: 2,
+        nextXp: 100,
+        xpLevelAt: [0, 1_000, 0, 0, 0, 0, 0, 0, 0, 0],
+      }),
+    ).toBeNull();
+
+    expect(await repo.incrementCityMailVersion('p1_1')).toBe(1);
+    expect(await repo.incrementCityMailVersion('p1_1')).toBe(2);
+    expect(await repo.incrementCityMailVersion('missing')).toBe(0);
+  });
 });

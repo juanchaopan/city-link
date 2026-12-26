@@ -114,6 +114,7 @@ describe('身份服务', () => {
       createPlayerWithOpenid: (hash, player) => backing.createPlayerWithOpenid(hash, player),
       updateLastOnlineAt: (id, ts) => backing.updateLastOnlineAt(id, ts),
       updatePrivacyAgreement: (id, ver, ts) => backing.updatePrivacyAgreement(id, ver, ts),
+      claimPlayerLevelRewardFlag: (id, level) => backing.claimPlayerLevelRewardFlag(id, level),
     };
     const updateSpy = vi.spyOn(racingRepo, 'updateLastOnlineAt');
     const service = makeService(racingRepo, () => secondTime);

@@ -4,11 +4,15 @@ import type {
   CityInboxDoc,
   CitySnapshotDoc,
   CitySummaryDoc,
-  MailDoc,
+  MailDoc as CityMailDoc,
   SyncAuditDoc,
 } from '../../modules/city/repository/city-repository';
 import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
-import type { JobDoc, OpsSwitchDoc } from '../../modules/ops/repository/ops-repository';
+import type {
+  JobDoc,
+  MailDoc as OpsMailDoc,
+  OpsSwitchDoc,
+} from '../../modules/ops/repository/ops-repository';
 import type {
   AdGrantDoc,
   CreditCounterDoc,
@@ -16,6 +20,7 @@ import type {
   FreeGrantDoc,
   OfflineClaimDoc,
   RegionResultDoc,
+  RewardDoc,
 } from '../../modules/trade/repository/trade-repository';
 import type {
   CountryDoc,
@@ -25,6 +30,9 @@ import type {
   SlotDoc,
   SlotOfferDoc,
 } from '../../modules/world/repository/world-repository';
+
+/** 内存库里 mail 集合兼容 ops 站内信与城际线头/入住信两种写入来源。 */
+export type StoredMemoryMailDoc = OpsMailDoc | CityMailDoc;
 
 /** 进程内全集合存储，用于浏览器开发后端与单元测试模拟多集合原子事务。 */
 export interface MemoryDatabase {
@@ -41,12 +49,13 @@ export interface MemoryDatabase {
   cityInboxes: Map<string, CityInboxDoc>;
   creditCounters: Map<string, CreditCounterDoc>;
   credits: Map<string, CreditDoc>;
+  rewards: Map<string, RewardDoc>;
   offlineClaims: Map<string, OfflineClaimDoc>;
   adGrants: Map<string, AdGrantDoc>;
   freeGrants: Map<string, FreeGrantDoc>;
   citySnapshots: Map<string, CitySnapshotDoc>;
   borderPairs: Map<string, BorderPairDoc>;
-  mails: Map<string, MailDoc>;
+  mails: Map<string, StoredMemoryMailDoc>;
   syncAudits: Map<string, SyncAuditDoc>;
   regionResults: Map<string, RegionResultDoc>;
   jobs: Map<string, JobDoc>;
@@ -71,6 +80,7 @@ export function createMemoryDatabase(): MemoryDatabase {
     cityInboxes: new Map(),
     creditCounters: new Map(),
     credits: new Map(),
+    rewards: new Map(),
     offlineClaims: new Map(),
     adGrants: new Map(),
     freeGrants: new Map(),

@@ -1,12 +1,24 @@
-import type { MaintenanceStatus, PingResult } from '@city-link/protocol';
+import type { MailItem, MaintenanceStatus, PingResult } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
 import { AppError, type IdGenerator } from '../../shared';
 import type {
+  CreateMailResult,
   JobDoc,
   JobKind,
   JobQueueRepository,
+  MailDoc,
+  MailRepository,
   OpsSwitchRepository,
 } from '../repository/ops-repository';
+import {
+  executeCreateMail,
+  executeListMails,
+  executeMarkMailsRead,
+  executeResolveMail,
+  type ListMailsOptions,
+  type ListMailsOutcome,
+  type MarkMailsReadOutcome,
+} from './ops-mail';
 
 const SWITCH_CACHE_TTL_MS = 60_000;
 const DEFAULT_TICK_BUDGET_MS = 1_800;
@@ -59,6 +71,7 @@ export interface OpsServiceDependencies {
   now: () => number;
   jobRepository?: JobQueueRepository;
   switchRepository?: OpsSwitchRepository;
+  mailRepository?: MailRepository;
   generateId?: IdGenerator;
 }
 
@@ -74,6 +87,10 @@ export interface OpsService {
   enqueueJob(kind: JobKind, key: string, payload?: Record<string, unknown>): Promise<JobDoc>;
   enqueueCityEndJob(cityId: string, endReason: string): Promise<JobDoc>;
   runTick(options: TickOptions, handlers: TickHandlers): Promise<TickResult>;
+  createMail(doc: MailDoc): Promise<CreateMailResult>;
+  listMails(playerId: string, options?: ListMailsOptions): Promise<ListMailsOutcome>;
+  markMailsRead(playerId: string, mailIds: readonly string[]): Promise<MarkMailsReadOutcome>;
+  resolveMail(playerId: string, mailId: string): Promise<MailItem | null>;
 }
 
 interface SwitchCacheEntry {
@@ -361,7 +378,7 @@ async function readClampedIntSwitch(
 
 /** 运营模块服务：时间探测、配置版本校验、带 60 秒实例缓存的开关与定时任务接力。 */
 export function createOpsService(deps: OpsServiceDependencies): OpsService {
-  const { now, jobRepository, switchRepository } = deps;
+  const { now, jobRepository, switchRepository, mailRepository } = deps;
   const generateId: IdGenerator = deps.generateId ?? (() => `tick-${String(now())}`);
   const switchCache = new Map<string, SwitchCacheEntry>();
 
@@ -407,5 +424,10 @@ export function createOpsService(deps: OpsServiceDependencies): OpsService {
     enqueueCityEndJob: (cityId, endReason) => enqueueJob('city_end', cityId, { cityId, endReason }),
     runTick: (options, handlers) =>
       runTickWithDeps({ now, jobRepository, generateId, enqueueJob }, options, handlers),
+    createMail: (doc) => executeCreateMail(mailRepository, doc),
+    listMails: (playerId, options) => executeListMails(mailRepository, now, playerId, options),
+    markMailsRead: (playerId, mailIds) =>
+      executeMarkMailsRead(mailRepository, now, playerId, mailIds),
+    resolveMail: (playerId, mailId) => executeResolveMail(mailRepository, now, playerId, mailId),
   };
 }

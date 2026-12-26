@@ -93,6 +93,7 @@ export interface CityDoc {
   level: number;
   xp: number;
   xp_total: number;
+  xp_level_at?: number[];
   money: number;
   credits_applied: number;
   adjust_pending: number;
@@ -101,6 +102,7 @@ export interface CityDoc {
   running_port: RunningPortRef | null;
   bankrupt_since: number | null;
   bankrupt_deadline: number | null;
+  bankrupt_online_left?: number | null;
 }
 
 /** city_summary 集合文档（_id 为 `city_id`）。 */
@@ -264,11 +266,16 @@ export interface StampCitySyncInput {
     money: number;
     xp: number;
     xp_total: number;
+    xp_level_at?: number[];
     credits_applied: number;
     adjust_pending: number;
+    tax_by_class?: TaxRateByClass;
     budget_by_service?: BudgetByService;
     verified_tax_by_class: TaxByClass;
     verified_hours_milli: number;
+    bankrupt_since?: number | null;
+    bankrupt_deadline?: number | null;
+    bankrupt_online_left?: number | null;
     save_file?: string;
     save_seq?: number;
     saved_at?: number;
@@ -320,6 +327,16 @@ export interface CancelBorderConstructionTxInput {
 export type CancelBorderConstructionTxResult =
   { status: 'committed' } | { status: 'version_conflict' } | { status: 'stale' };
 
+/** 条件升级城市等级的事务输入（校验 status='active' && session_id && level === expectedLevel）。 */
+export interface UpgradeCityLevelInput {
+  cityId: string;
+  expectedLevel: number;
+  expectedSessionId: string;
+  nextLevel: number;
+  nextXp: number;
+  xpLevelAt: number[];
+}
+
 /** 每日同步审计累计增量。 */
 export interface SyncAuditDelta {
   cityId: string;
@@ -369,4 +386,6 @@ export interface CityRepository {
   ): Promise<'written' | 'skipped' | 'stale'>;
   recordSyncAudit(delta: SyncAuditDelta): Promise<void>;
   beginCityEndTransaction(cityId: string, reason: string, nowMs: number): Promise<boolean>;
+  upgradeCityLevelConditional(input: UpgradeCityLevelInput): Promise<CityDoc | null>;
+  incrementCityMailVersion(cityId: string): Promise<number>;
 }

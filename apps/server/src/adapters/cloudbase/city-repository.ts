@@ -1,4 +1,8 @@
-import { VERIFIED_DATA_VERSION } from '@city-link/sim';
+import {
+  createEmptyXpLevelAt,
+  VERIFIED_DATA_VERSION,
+  XP_LEVEL_MILESTONE_COUNT,
+} from '@city-link/sim';
 import type {
   BorderPairDoc,
   CityDoc,
@@ -8,6 +12,7 @@ import type {
   CreateCityTxInput,
   CreateCityTxResult,
   MailDoc,
+  UpgradeCityLevelInput,
 } from '../../modules/city/repository/city-repository';
 import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
 import { AppError } from '../../modules/shared';
@@ -71,6 +76,7 @@ const DEFAULT_CITY_FIELDS = {
   running_port: null,
   bankrupt_since: null,
   bankrupt_deadline: null,
+  bankrupt_online_left: null,
 };
 
 function toCityDoc(record: StoredDoc<CityDoc>): CityDoc {
@@ -78,12 +84,18 @@ function toCityDoc(record: StoredDoc<CityDoc>): CityDoc {
   const definedEntries = Object.fromEntries(
     Object.entries(doc).filter(([, value]) => value !== undefined),
   );
+  const rawMilestones = doc.xp_level_at;
+  const xpLevelAt =
+    Array.isArray(rawMilestones) && rawMilestones.length === XP_LEVEL_MILESTONE_COUNT
+      ? [...rawMilestones]
+      : createEmptyXpLevelAt();
   return {
     ...DEFAULT_CITY_FIELDS,
     tax_by_class: { ...DEFAULT_TAX_RATES },
     budget_by_service: { ...DEFAULT_BUDGETS },
     verified_tax_by_class: { ...ZERO_TAX },
     ...definedEntries,
+    xp_level_at: xpLevelAt,
   } as CityDoc;
 }
 
@@ -334,7 +346,73 @@ async function findCitySnapshotsByIdsInCloudbase(
   return res.data.map(fromStoredDoc);
 }
 
-/** 微信云数据库版 city 仓储：开新城、盖章同步、边界接口与城市结束全部使用 doc() 事务。 */
+async function upgradeCityLevelInCloudbase(
+  db: CloudbaseDatabase,
+  input: UpgradeCityLevelInput,
+): Promise<CityDoc | null> {
+  try {
+    return await db.runTransaction(async (tx) => {
+      const stored = await getDocOrNull<StoredDoc<CityDoc>>(
+        tx.collection('city').doc(input.cityId),
+      );
+      if (
+        stored?.status !== 'active' ||
+        stored.session_id !== input.expectedSessionId ||
+        stored.level !== input.expectedLevel
+      ) {
+        return null;
+      }
+      await tx
+        .collection('city')
+        .doc(input.cityId)
+        .update({
+          data: {
+            level: input.nextLevel,
+            xp: input.nextXp,
+            xp_level_at: [...input.xpLevelAt],
+          },
+        });
+      return toCityDoc({
+        ...stored,
+        level: input.nextLevel,
+        xp: input.nextXp,
+        xp_level_at: [...input.xpLevelAt],
+      });
+    });
+  } catch (error) {
+    if (isDuplicateKeyOrConflictError(error)) return null;
+    throw error;
+  }
+}
+
+async function incrementCityMailVersionInCloudbase(
+  db: CloudbaseDatabase,
+  cityId: string,
+): Promise<number> {
+  for (let attempt = 0; attempt < MAX_TX_CONFLICT_RETRIES; attempt += 1) {
+    try {
+      return await db.runTransaction(async (tx) => {
+        const inbox = await getDocOrNull<StoredDoc<CityInboxDoc>>(
+          tx.collection('city_inbox').doc(cityId),
+        );
+        if (!inbox) return 0;
+        const nextVersion = inbox.mail_version + 1;
+        await tx
+          .collection('city_inbox')
+          .doc(cityId)
+          .update({ data: { mail_version: nextVersion } });
+        return nextVersion;
+      });
+    } catch (error) {
+      if (!isDuplicateKeyOrConflictError(error) || attempt + 1 >= MAX_TX_CONFLICT_RETRIES) {
+        throw error;
+      }
+    }
+  }
+  return 0;
+}
+
+/** 微信云数据库版 city 仓储：开新城、盖章同步、升级条件更新、边界接口与城市结束全部使用 doc() 事务。 */
 export function createCloudbaseCityRepository(): CityRepository {
   return {
     createCityTransaction: (input) => runCreateCityTxInCloudbase(getDatabase(), input),
@@ -367,5 +445,8 @@ export function createCloudbaseCityRepository(): CityRepository {
     recordSyncAudit: (delta) => recordSyncAuditInCloudbase(getDatabase(), delta),
     beginCityEndTransaction: (cityId, reason, nowMs) =>
       beginCityEndInCloudbase(getDatabase(), cityId, reason, nowMs),
+    upgradeCityLevelConditional: (input) => upgradeCityLevelInCloudbase(getDatabase(), input),
+    incrementCityMailVersion: (cityId) =>
+      incrementCityMailVersionInCloudbase(getDatabase(), cityId),
   };
 }

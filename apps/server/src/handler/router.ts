@@ -296,6 +296,54 @@ async function handleCityScopedAction(
   }
 }
 
+async function handleMailAction(
+  request: Extract<GameRequest, { action: 'mail.list' | 'mail.markRead' | 'mail.claimReward' }>,
+  caller: Caller,
+  services: Services,
+): Promise<unknown> {
+  const player = await services.identity.requireExistingPlayer(caller.openid);
+  if (player.status !== 'active') {
+    throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
+  }
+  switch (request.action) {
+    case 'mail.list': {
+      const [listRes, mailVersion] = await Promise.all([
+        services.ops.listMails(player.id, { category: request.category, limit: request.limit }),
+        services.city.getPlayerMailVersion(player.id),
+      ]);
+      return { ...listRes, mailVersion };
+    }
+    case 'mail.markRead': {
+      const markRes = await services.ops.markMailsRead(player.id, request.mailIds);
+      const mailVersion =
+        markRes.updatedIds.length > 0
+          ? await services.city.bumpPlayerMailVersion(player.id)
+          : await services.city.getPlayerMailVersion(player.id);
+      return { ...markRes, mailVersion };
+    }
+    case 'mail.claimReward': {
+      const claimRes = await services.trade.claimLevelReward({
+        mailId: request.mailId,
+        playerId: player.id,
+      });
+      const mail = await services.ops.resolveMail(player.id, request.mailId);
+      if (!mail) {
+        throw new AppError('NOT_FOUND', '站内信不存在');
+      }
+      const mailVersion = claimRes.alreadyClaimed
+        ? await services.city.getPlayerMailVersion(player.id)
+        : await services.city.bumpPlayerMailVersion(player.id);
+      return {
+        serverTime: services.ops.ping().serverTime,
+        alreadyClaimed: claimRes.alreadyClaimed,
+        credit: claimRes.credit,
+        mail,
+        mailVersion,
+      };
+    }
+  }
+}
+
 async function routeAuthenticatedAction(
   request: Exclude<GameRequest, { action: 'ping' }>,
   caller: Caller,
@@ -310,11 +358,18 @@ async function routeAuthenticatedAction(
     case 'slot.preview':
     case 'slot.select':
       return handleSlotAction(request, caller.openid, services);
-    case 'level.up':
+    case 'level.up': {
+      const player = await services.identity.requireExistingPlayer(caller.openid);
+      return services.city.levelUp({
+        player,
+        cityId: request.cityId,
+        sessionId: request.sessionId,
+      });
+    }
     case 'mail.list':
     case 'mail.markRead':
     case 'mail.claimReward':
-      throw new AppError('NOT_FOUND', '接口尚未接入');
+      return handleMailAction(request, caller, services);
     default:
       return handleCityScopedAction(request, caller, services, maintenance);
   }
