@@ -4,7 +4,10 @@
 // 说明见 .docs/decisions/0020-cloud-function-deploy-check.md。
 // 环境变量：MINIPROGRAM_PRIVATE_KEY_PATH 微信代码上传密钥的路径。
 import { checkFunction } from '../apps/server/scripts/function-deploy.mjs';
+import { runCli } from '../apps/server/scripts/run-cli.mjs';
 import { connectWechat } from './wechat.mjs';
 
-const { gameFunction } = await connectWechat();
-await checkFunction(gameFunction);
+await runCli(async () => {
+  const { gameFunction } = await connectWechat();
+  await checkFunction(gameFunction);
+});

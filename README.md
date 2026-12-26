@@ -67,6 +67,8 @@ task build
 1. 在微信公众平台的「开发管理 → 开发设置 → 小程序代码上传」生成代码上传密钥，存为 GitHub `production` 环境的密钥 `MINIPROGRAM_PRIVATE_KEY`。
 2. 同一页面的 IP 白名单要允许运行部署的机器。GitHub 托管的运行器没有固定 IP，用它部署时需要关闭白名单；在本机运行 `task deploy-check` 时，把本机的公网 IP 加进白名单即可。
 
+代码上传密钥能替换线上的云函数、上传体验版，还能读出 `OPENID_HASH_SALT`。白名单关闭后，拿到密钥的人在任何地方都能这样做，所以只在部署期间关闭，部署完马上重新打开。怀疑密钥泄露时，在同一页面重置密钥，再更新 GitHub 里的 `MINIPROGRAM_PRIVATE_KEY`。
+
 ### 部署时自动完成的事
 
 `task deploy` 依次执行下面几步，任何一步失败都会停下：
@@ -118,8 +120,10 @@ $env:MINIPROGRAM_PRIVATE_KEY_PATH = '<代码上传密钥的路径>'; task deploy
 
 ### 升级到 60 秒套餐
 
-免费环境的云函数超时固定为 3 秒。购买支持 60 秒的套餐后，按顺序调整：
+免费环境的云函数超时固定为 3 秒。超时、`TICK_BUDGET_MS` 和 `OPEN_REGION_BATCH_SIZE` 三项要一起调整：后两项决定定时任务每次运行多久、开地区每段生成多少地形，超过超时就会被强制中断。购买支持 60 秒的套餐后，按顺序调整：
 
 1. 在微信云开发控制台把 `game` 的超时改成 60 秒。
-2. 把 `apps/server/cloud/config.json` 的 `timeout` 改成 `60`，同时更新 `apps/server/scripts/expected-function.test.mjs` 里的期望值，发布并部署。两处不一致时部署会停下。
+2. 把 `apps/server/cloud/config.json` 的 `timeout` 改成 `60`，同时更新 `apps/server/scripts/expected-function.test.mjs` 里的期望值和上面「核对云端设置」表里的超时，发布并部署。两处不一致时部署会停下。
 3. 在控制台给 `game` 设置环境变量 `TICK_BUDGET_MS=40000` 和 `OPEN_REGION_BATCH_SIZE=4`，保留原有的环境变量。
+
+升级后要回滚到 `config.json` 还是 3 秒的旧版本时，先在控制台删掉 `TICK_BUDGET_MS` 和 `OPEN_REGION_BATCH_SIZE`（默认值适合 3 秒），保留其他环境变量，再把超时改回 3 秒，然后部署旧版本。

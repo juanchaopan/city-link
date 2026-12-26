@@ -24,7 +24,9 @@ function findSettingProblems(actual, expected) {
   }
   if (actual.timeout !== expected.timeout) {
     problems.push(
-      `超时：期望 ${expected.timeout} 秒，云端是 ${actual.timeout} 秒。请在微信云开发控制台修改函数的超时。`,
+      `超时：期望 ${expected.timeout} 秒，云端是 ${actual.timeout} 秒。请在微信云开发控制台修改函数的超时，` +
+        `并一起调整环境变量 TICK_BUDGET_MS 和 OPEN_REGION_BATCH_SIZE：3 秒时删掉这两个变量（默认值适合 3 秒），` +
+        `60 秒时的取值见 README「升级到 60 秒套餐」。`,
     );
   }
   if (!hasSalt(actual.variables)) {
@@ -89,14 +91,15 @@ async function createFunction({ api, expected, log }, wait) {
     timeout: expected.timeout,
     variables: [{ key: SALT_NAME, value: randomBytes(32).toString('hex') }],
   });
+  // 等待和核对都可能失败，重新部署时函数已经存在，不会再提示盐值，所以新建后马上打印。
+  log(
+    `云端没有这个云函数，已按 ${expected.runtime}、超时 ${expected.timeout} 秒新建，` +
+      `并随机生成了 ${SALT_NAME}。这个环境有过玩家数据时，请在微信云开发控制台换回原来的盐值。`,
+  );
   const created = await waitUntilCreated(api, wait);
   throwIfAny(
     findSettingProblems(created, expected),
     '新建的云函数和期望的设置不一致，没有上传代码：',
-  );
-  log(
-    `云端没有这个云函数，已按 ${expected.runtime}、超时 ${expected.timeout} 秒新建，` +
-      `并随机生成了 ${SALT_NAME}。这个环境有过玩家数据时，请在微信云开发控制台换回原来的盐值。`,
   );
 }
 

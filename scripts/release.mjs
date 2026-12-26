@@ -7,32 +7,35 @@
 import ci from 'miniprogram-ci';
 import { FUNCTION_NAME } from '../apps/server/scripts/expected-function.mjs';
 import { prepareFunction, syncTriggers } from '../apps/server/scripts/function-deploy.mjs';
+import { runCli } from '../apps/server/scripts/run-cli.mjs';
 import { connectWechat, requiredEnv } from './wechat.mjs';
 
 const FUNCTION_DIR = `apps/server/dist/${FUNCTION_NAME}`;
 
-const version = requiredEnv('RELEASE_VERSION').replace(/^v/, '');
-const { project, cloudEnv, gameFunction } = await connectWechat();
+await runCli(async () => {
+  const version = requiredEnv('RELEASE_VERSION').replace(/^v/, '');
+  const { project, cloudEnv, gameFunction } = await connectWechat();
 
-await prepareFunction(gameFunction);
+  await prepareFunction(gameFunction);
 
-// 云函数的依赖已经打进 index.js，云端不需要再安装。
-await ci.cloud.uploadFunction({
-  project,
-  env: cloudEnv,
-  name: FUNCTION_NAME,
-  path: FUNCTION_DIR,
-  remoteNpmInstall: false,
+  // 云函数的依赖已经打进 index.js，云端不需要再安装。
+  await ci.cloud.uploadFunction({
+    project,
+    env: cloudEnv,
+    name: FUNCTION_NAME,
+    path: FUNCTION_DIR,
+    remoteNpmInstall: false,
+  });
+  console.log(`云函数 ${FUNCTION_NAME} 已部署到 ${cloudEnv}`);
+
+  await syncTriggers(gameFunction);
+
+  await ci.upload({
+    project,
+    version,
+    desc: `v${version}`,
+    setting: { es6: false, minify: false },
+  });
+  console.log(`体验版 ${version} 已上传`);
+  console.log('云调用权限没有查询接口，请按 README「云调用权限」一节人工核对。');
 });
-console.log(`云函数 ${FUNCTION_NAME} 已部署到 ${cloudEnv}`);
-
-await syncTriggers(gameFunction);
-
-await ci.upload({
-  project,
-  version,
-  desc: `v${version}`,
-  setting: { es6: false, minify: false },
-});
-console.log(`体验版 ${version} 已上传`);
-console.log('云调用权限没有查询接口，请按 README「云调用权限」一节人工核对。');

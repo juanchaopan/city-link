@@ -152,6 +152,28 @@ describe('读取云函数', () => {
   });
 });
 
+describe('响应结构不对', () => {
+  it.each([
+    ['最外层没有 Response', JSON.stringify(FUNCTION_INFO)],
+    ['Response 不是对象', JSON.stringify({ Response: 'text', ...FUNCTION_INFO })],
+    ['不是合法 JSON', 'value'],
+  ])('%s时报错，不带出环境变量的值', async (_name, body) => {
+    const { request } = createFakeRequest();
+    const api = await createCloudFunctionApi({
+      request: (input) =>
+        input.identity.action === 'GetFunction' ? Promise.resolve(body) : request(input),
+      env: ENV,
+      functionName: 'game',
+    });
+
+    const error = await api.readFunction().catch((reason) => reason);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toContain('GetFunction');
+    expect(error.message).not.toContain('value');
+  });
+});
+
 describe('修改云函数', () => {
   it('新建时带上 Node 版本、超时和环境变量', async () => {
     const { request, calls } = createFakeRequest();

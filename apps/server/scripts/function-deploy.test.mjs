@@ -1,9 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { readExpectedFunction } from './expected-function.mjs';
 import { checkFunction, prepareFunction, syncTriggers } from './function-deploy.mjs';
 
 const SALT_VALUE = 'existing-salt-value';
-const expected = readExpectedFunction();
+// 固定的期望值：这里测的是核对逻辑，仓库里的真实配置由 expected-function.test.mjs 核对。
+const expected = {
+  runtime: 'Nodejs16.13',
+  timeout: 3,
+  triggers: [{ name: 'tick', type: 'timer', cron: '0 * * * * * *' }],
+};
 const TICK = { ...expected.triggers[0], enabled: true };
 const EXTRA_TIMER = { name: 'old', type: 'timer', cron: '0 0 * * * * *', enabled: true };
 const noWait = () => Promise.resolve();
@@ -60,7 +64,11 @@ describe('上传前：已有的函数', () => {
 
   it.each([
     ['Node 版本不对', { runtime: 'Nodejs8.9' }, ['Nodejs16.13', 'Nodejs8.9', '删除函数']],
-    ['超时不对', { timeout: 60 }, ['期望 3 秒', '云端是 60 秒', '控制台']],
+    [
+      '超时不对',
+      { timeout: 60 },
+      ['期望 3 秒', '云端是 60 秒', '控制台', 'TICK_BUDGET_MS', 'OPEN_REGION_BATCH_SIZE'],
+    ],
     ['没有盐值', { variables: [] }, ['OPENID_HASH_SALT', '控制台添加']],
     [
       '盐值是空白',
@@ -127,25 +135,30 @@ describe('上传前：函数不存在', () => {
     for (const salt of salts) expect(logs.join('\n')).not.toContain(salt);
   });
 
-  it('新建后读回的设置不对时报错', async () => {
-    const target = createTarget(null, cloudFunction({ runtime: 'Nodejs8.9' }));
+  it.each([
+    ['读回的设置不对', { runtime: 'Nodejs8.9' }, 'Nodejs8.9'],
+    ['云端报告新建失败', { status: 'CreateFailed' }, '新建失败'],
+    ['一直处于创建中', { status: 'Creating' }, '仍未就绪'],
+  ])('新建后%s时报错，盐值提示已经打印', async (_name, overrides, reason) => {
+    const target = createTarget(null, cloudFunction(overrides));
 
     const { message } = await captureError(prepareFunction(target, noWait));
 
-    expect(message).toContain('Nodejs8.9');
-    expect(message).not.toContain(target.api.createFunction.mock.calls[0][0].variables[0].value);
+    expect(message).toContain(reason);
+    expect(logs).toEqual([
+      expect.stringMatching(/新建.*随机生成了 OPENID_HASH_SALT.*换回原来的盐值/),
+    ]);
+    const [{ variables }] = target.api.createFunction.mock.calls[0];
+    expect([message, ...logs].join('\n')).not.toContain(variables[0].value);
   });
 
-  it('新建失败时报错', async () => {
-    const target = createTarget(null, cloudFunction({ status: 'CreateFailed' }));
+  it('新建接口报错时原样抛出，不提示已新建', async () => {
+    const target = createTarget(null);
+    const failure = new Error('没有权限');
+    target.api.createFunction.mockRejectedValue(failure);
 
-    await expect(prepareFunction(target, noWait)).rejects.toThrow('新建失败');
-  });
-
-  it('一直处于创建中时，等待有限次后报错', async () => {
-    const target = createTarget(null, cloudFunction({ status: 'Creating' }));
-
-    await expect(prepareFunction(target, noWait)).rejects.toThrow('仍未就绪');
+    await expect(prepareFunction(target, noWait)).rejects.toBe(failure);
+    expect(logs).toEqual([]);
   });
 });
 

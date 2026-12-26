@@ -39,6 +39,30 @@ function parseTriggers(responseBody) {
   }));
 }
 
+/**
+ * 给 request 加上响应结构检查。响应里有环境变量的值，而部署日志是公开的：
+ * miniprogram-ci 遇到结构不对的响应会把内容写进报错，所以先在这里拦下，报错只写接口名。
+ */
+function withResponseCheck(request) {
+  return async (input) => {
+    let responseBody;
+    let parsed;
+    try {
+      responseBody = await request(input);
+      parsed = JSON.parse(responseBody);
+    } catch (error) {
+      // JSON 解析的报错会引用一段原文，不能原样抛出。
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+    if (!parsed?.Response || typeof parsed.Response !== 'object') {
+      throw new Error(
+        `云接口 ${input.identity.action} 的响应不是合法 JSON，或者没有 Response 对象`,
+      );
+    }
+    return responseBody;
+  };
+}
+
 async function findEnvironment(env, options) {
   const { envList } = await cloudApi.tcbGetEnvironments({}, options);
   const environment = envList.find(({ envId }) => envId === env);
@@ -77,7 +101,10 @@ async function readFunction(target, options) {
  * request 接收 miniprogram-ci 的请求对象，返回云接口响应的 JSON 字符串。
  */
 export async function createCloudFunctionApi({ request, env, functionName }) {
-  const options = { request, transactType: cloudApi.TransactType.IDE };
+  const options = {
+    request: withResponseCheck(request),
+    transactType: cloudApi.TransactType.IDE,
+  };
   const { region, logService } = await findEnvironment(env, options);
   const target = { namespace: env, region, functionName };
 
