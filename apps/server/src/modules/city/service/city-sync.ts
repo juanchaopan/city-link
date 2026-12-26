@@ -812,16 +812,29 @@ function evaluateCityBankruptcy(
 ): BankruptcyTransitionResult {
   const isIntermediatePart = request.partIndex < request.partCount;
   const redline = getBankruptcyRedline(city.level);
-  if (isIntermediatePart && city.bankrupt_since !== null && batch.nextMoney > redline) {
-    return {
-      redline,
-      inProtection: true,
-      bankruptSince: city.bankrupt_since,
-      bankruptDeadline: city.bankrupt_deadline,
-      bankruptOnlineLeftSec: city.bankrupt_online_left ?? null,
-      shouldEndCity: false,
-      event: 'none',
-    };
+  if (isIntermediatePart) {
+    if (city.bankrupt_since === null) {
+      return {
+        redline,
+        inProtection: false,
+        bankruptSince: null,
+        bankruptDeadline: null,
+        bankruptOnlineLeftSec: null,
+        shouldEndCity: false,
+        event: 'none',
+      };
+    }
+    if (batch.nextMoney > redline) {
+      return {
+        redline,
+        inProtection: true,
+        bankruptSince: city.bankrupt_since,
+        bankruptDeadline: city.bankrupt_deadline,
+        bankruptOnlineLeftSec: city.bankrupt_online_left ?? null,
+        shouldEndCity: false,
+        event: 'none',
+      };
+    }
   }
   const clockRef = resolveBankruptcyClockRef(city);
   const { elapsedSec, isOfflineGap } = computeIsOfflineGap(clockRef, serverNow, player.kind);
@@ -1089,7 +1102,7 @@ function buildStampLastBatchResult(
   nextSyncSeq: number,
   plan: SyncPlan,
   hasCancelledToClear: boolean,
-  intermediateStampedAt?: number,
+  intermediateStampedAt: number | null,
 ): LastBatchResult {
   const hasExternalWrites =
     plan.offlineClaimDraft !== null ||
@@ -1110,7 +1123,7 @@ function buildStampLastBatchResult(
     cityEndReason: plan.cityEndReason,
     immediateOps: plan.plannedImmediateOps,
     postCommitDone: !hasExternalWrites,
-    ...(intermediateStampedAt !== undefined ? { intermediateStampedAt } : {}),
+    intermediateStampedAt,
   };
 }
 
@@ -1419,8 +1432,8 @@ async function stampAndCommitSync(params: {
   const nextSyncSeq = city.sync_seq + 1;
   const cancelledIds =
     input.request.changes.constructionsCancel.clientCancelledBorderConstructionIds;
-  const intermediateStampedAt =
-    input.request.partIndex < input.request.partCount ? serverNow : undefined;
+  const isFinalPart = input.request.partIndex === input.request.partCount;
+  const intermediateStampedAt = isFinalPart ? null : serverNow;
   const lastBatchResult = buildStampLastBatchResult(
     nextSyncSeq,
     plan,

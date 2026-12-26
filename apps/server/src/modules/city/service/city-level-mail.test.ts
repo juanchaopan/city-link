@@ -1893,7 +1893,143 @@ describe('city.sync 税率市政厅核验、经验上下限、破产保护全状
     expect(parsedP2.offlineClaim).toBeDefined();
     expect(
       serverC.database.cities.get(cityC.cityId)?.last_batch_result?.intermediateStampedAt,
-    ).toBeUndefined();
+    ).toBeNull();
+  });
+
+  it('正确性回归：未破产城市合法 2-part 同步（part 1/2 扣造价暂低于红线、part 2/2 补税回到红线）不触发破产保护', async () => {
+    const redline = getBankruptcyRedline(1);
+    let nowMs = 1_700_450_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+    const city = await createPlayerCity(server, 'openid-bp-healthy-2part', '健康分批城');
+
+    // 先同步一栋在用住宅进入已核状态，使后续 part 2/2 报税有合法税额上限
+    nowMs += 60_000;
+    const seedRes = await server.call(
+      makeSyncReq(
+        {
+          cityId: city.cityId,
+          sessionId: city.sessionId,
+          batchId: 'batch-healthy-seed',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          changes: emptyChanges({
+            zonePatches: [
+              { start: 12 * 256 + 12, count: 2, zone: 'residential', densityCap: 'low' },
+              { start: 13 * 256 + 12, count: 2, zone: 'residential', densityCap: 'low' },
+            ],
+            buildingsUpsert: [
+              {
+                id: 301,
+                type: 'residential',
+                anchorX: 12,
+                anchorY: 12,
+                width: 2,
+                depth: 2,
+                doorRoadId: 0,
+                category: 'residential',
+                variant: 0,
+                styleSeed: 1,
+                growthCount: 1,
+                density: 'low',
+                stars: 1,
+                residentsByEdu: [10, 6, 0, 0],
+                jobsByStars: [0, 0, 0, 0],
+                status: 'active',
+                statusSince: nowMs - 60_000,
+              },
+            ],
+          }),
+        },
+      ),
+      'openid-bp-healthy-2part',
+    );
+    expect(seedRes.ok).toBe(true);
+
+    const cityDoc = mustGet(server.database.cities.get(city.cityId), 'healthyCityDoc');
+    cityDoc.money = redline;
+    cityDoc.bankrupt_since = null;
+    cityDoc.bankrupt_deadline = null;
+    cityDoc.bankrupt_online_left = null;
+
+    // part 1/2：先扣 1,000 分造价，余额暂低于红线（redline - 1_000），不得误打入破产保护
+    nowMs += 120_000;
+    const part1Res = await server.call(
+      makeSyncReq(
+        {
+          cityId: city.cityId,
+          sessionId: city.sessionId,
+          batchId: 'batch-healthy-p1',
+          syncSeq: 1,
+          clientSentAt: nowMs,
+        },
+        {
+          partIndex: 1,
+          partCount: 2,
+          moneyDelta: -1_000,
+          expenseReported: 1_000,
+        },
+      ),
+      'openid-bp-healthy-2part',
+    );
+    expect(part1Res.ok).toBe(true);
+    if (!part1Res.ok) return;
+    const parsedP1 = citySyncResultSchema.parse(part1Res.data);
+    expect(parsedP1.bankruptSince).toBeNull();
+    expect(parsedP1.bankruptDeadline).toBeNull();
+    expect(parsedP1.bankruptOnlineLeftSec).toBeNull();
+    expect(server.database.cities.get(city.cityId)).toMatchObject({
+      money: redline - 1_000,
+      bankrupt_since: null,
+      bankrupt_deadline: null,
+      bankrupt_online_left: null,
+    });
+    expect(server.database.cities.get(city.cityId)?.last_batch_result?.intermediateStampedAt).toBe(
+      nowMs,
+    );
+
+    // part 2/2：补报 1,000 分住宅税，余额回到红线（redline），仍不触发破产保护且显式清空 intermediateStampedAt
+    nowMs += 1_000;
+    const part2Res = await server.call(
+      makeSyncReq(
+        {
+          cityId: city.cityId,
+          sessionId: city.sessionId,
+          batchId: 'batch-healthy-p2',
+          syncSeq: 2,
+          clientSentAt: nowMs,
+        },
+        {
+          partIndex: 2,
+          partCount: 2,
+          moneyDelta: 1_000,
+          taxReportedByClass: {
+            residential: 1_000,
+            commercial: 0,
+            industrial: 0,
+            agricultural: 0,
+          },
+        },
+      ),
+      'openid-bp-healthy-2part',
+    );
+    expect(part2Res.ok).toBe(true);
+    if (!part2Res.ok) return;
+    const parsedP2 = citySyncResultSchema.parse(part2Res.data);
+    expect(parsedP2.adjustDelta).toBe(0);
+    expect(parsedP2.bankruptSince).toBeNull();
+    expect(parsedP2.bankruptDeadline).toBeNull();
+    expect(parsedP2.bankruptOnlineLeftSec).toBeNull();
+    expect(server.database.cities.get(city.cityId)).toMatchObject({
+      money: redline,
+      bankrupt_since: null,
+      bankrupt_deadline: null,
+      bankrupt_online_left: null,
+    });
+    expect(
+      server.database.cities.get(city.cityId)?.last_batch_result?.intermediateStampedAt,
+    ).toBeNull();
   });
 
   it('正确性回归：跨城重复领旧城已领奖励返回旧城 credit.cityId，且已盖章待结束城市拦截 level.up 与 mail.claimReward', async () => {

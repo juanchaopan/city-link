@@ -53,8 +53,8 @@ export interface LastBatchResult {
   cityEndReason: string | null;
   immediateOps: LastBatchImmediateOpRecord[];
   postCommitDone: boolean;
-  /** 中间分批（`partIndex < partCount`）盖章时间戳，供破产状态机推进时钟而不提前改写 `last_sync_at`。 */
-  intermediateStampedAt?: number;
+  /** 中间分批（`partIndex < partCount`）盖章时间戳，末批显式写 `null`，供破产状态机推进时钟而不提前改写 `last_sync_at`。 */
+  intermediateStampedAt?: number | null;
 }
 
 /** city 集合文档（_id 为 `${player_id}_${seq}`）。 */
