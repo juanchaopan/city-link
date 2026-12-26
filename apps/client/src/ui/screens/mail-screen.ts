@@ -388,7 +388,8 @@ function createAnnouncementBodyBox(
       fill: color.ink,
       fontSize: fontSize.caption,
       wordWrap: true,
-      wordWrapWidth: width - space.l * 2,
+      breakWords: true,
+      wordWrapWidth: width - space.m * 2,
     },
     false,
   );

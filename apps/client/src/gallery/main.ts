@@ -23,6 +23,11 @@ import {
   buildRoadGalleryShowcase,
 } from './build-showcase';
 import {
+  buildEconomyGalleryShowcase,
+  ECONOMY_GALLERY_SCREENS,
+  type EconomyGalleryScreenId,
+} from './economy-showcase';
+import {
   buildGalleryState,
   buildSampleRegionMini,
   GALLERY_FIXED_TIME,
@@ -67,7 +72,8 @@ type AnyGalleryScreenId =
   | ServiceGalleryScreenId
   | TransportGalleryScreenId
   | JunctionGalleryScreenId
-  | RoadGalleryScreenId;
+  | RoadGalleryScreenId
+  | EconomyGalleryScreenId;
 
 const BUILD_SCREEN_SET = new Set<string>(BUILD_GALLERY_SCREENS);
 const ZONE_SCREEN_SET = new Set<string>(ZONE_GALLERY_SCREENS);
@@ -75,6 +81,7 @@ const SERVICE_SCREEN_SET = new Set<string>(SERVICE_GALLERY_SCREENS);
 const TRANSPORT_SCREEN_SET = new Set<string>(TRANSPORT_GALLERY_SCREENS);
 const JUNCTION_SCREEN_SET = new Set<string>(JUNCTION_GALLERY_SCREENS);
 const ROAD_SCREEN_SET = new Set<string>(ROAD_GALLERY_SCREENS);
+const ECONOMY_SCREEN_SET = new Set<string>(ECONOMY_GALLERY_SCREENS);
 
 const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   'L1',
@@ -100,6 +107,7 @@ const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   ...TRANSPORT_GALLERY_SCREENS,
   ...JUNCTION_GALLERY_SCREENS,
   ...ROAD_GALLERY_SCREENS,
+  ...ECONOMY_GALLERY_SCREENS,
 ]);
 
 const SWATCH_COLORS: readonly number[] = [
@@ -268,6 +276,9 @@ function buildSelfContainedShowcase(
   }
   if (ROAD_SCREEN_SET.has(screenId)) {
     return buildRoadSheetShowcase(screenId as RoadGalleryScreenId, metrics, capture);
+  }
+  if (ECONOMY_SCREEN_SET.has(screenId)) {
+    return buildEconomyGalleryShowcase(screenId as EconomyGalleryScreenId, metrics);
   }
   return null;
 }

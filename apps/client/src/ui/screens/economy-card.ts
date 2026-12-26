@@ -248,19 +248,37 @@ function createBarSegmentButton(params: {
     .roundRect(0, 0, segW, BAR_HEIGHT, 4)
     .fill(SEGMENT_COLORS[seg.key])
     .stroke({ color: color.brown, width: 1.2 });
-  if (segW >= 26) {
+  if (seg.key !== 'other' && segW >= 26) {
     drawEconomyCategoryIcon(sg, seg.key, Math.min(14, segW / 2), BAR_HEIGHT / 2, 0.72);
   }
   segVisual.addChild(sg);
-  if (segW >= 54) {
-    const segName = createText(
-      seg.label.replace(/税|维护/, ''),
-      { fill: color.ink, fontSize: fontSize.xs, fontWeight: 'bold' },
+  if (seg.key === 'other') {
+    const dots = createText(
+      '…',
+      { fill: color.textPrimary, fontSize: fontSize.xs, fontWeight: 'bold' },
       false,
     );
-    segName.anchor.set(0, 0.5);
-    segName.position.set(24, BAR_HEIGHT / 2);
-    segVisual.addChild(segName);
+    dots.anchor.set(0.5, 0.5);
+    dots.position.set(segW / 2, BAR_HEIGHT / 2);
+    segVisual.addChild(dots);
+  } else if (segW >= 54) {
+    const isDarkBar = seg.key === 'roads' || seg.key === 'rail';
+    const segName = createText(
+      seg.label.replace(/税|维护/, ''),
+      {
+        fill: isDarkBar ? color.textPrimary : color.ink,
+        fontSize: fontSize.xs,
+        fontWeight: 'bold',
+      },
+      false,
+    );
+    if (24 + Math.ceil(segName.width) + 4 <= segW) {
+      segName.anchor.set(0, 0.5);
+      segName.position.set(24, BAR_HEIGHT / 2);
+      segVisual.addChild(segName);
+    } else {
+      segName.destroy();
+    }
   }
   const segBtn = new ButtonContainer(segVisual);
   segBtn.label = `economy-segment-${rowKind}-${seg.key}`;

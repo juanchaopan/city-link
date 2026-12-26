@@ -562,6 +562,11 @@ function mountPlaceholderCard(ctx: MountMiniCardContext): MiniCardOverlayHandle 
   });
 }
 
+function resolveTopCardAnchorY(ctx: MountMiniCardContext): number {
+  const bankruptcyExtra = ctx.state.inBankruptcyProtection ? 16 : 0;
+  return ctx.row2BottomY + space.s + bankruptcyExtra;
+}
+
 function mountEconomyCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
   const opts = ctx.options;
   const vm = opts?.getEconomyViewModel?.() ?? buildFallbackEconomyViewModel(ctx.state);
@@ -569,7 +574,7 @@ function mountEconomyCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
     viewModel: vm,
     cityLevel: ctx.state.city.level,
     isOnline: resolveConnectionStatus(ctx.state) === 'online',
-    anchorY: ctx.row2BottomY + space.s,
+    anchorY: resolveTopCardAnchorY(ctx),
     viewportWidth: ctx.metrics.width,
     instant: opts?.instant,
     onOpenOverlay: (category) => {
@@ -589,7 +594,7 @@ function mountLevelCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
   const vm = opts?.getLevelViewModel?.() ?? buildFallbackLevelViewModel(ctx.state);
   return createLevelMiniCard({
     viewModel: vm,
-    anchorY: ctx.row2BottomY + space.s,
+    anchorY: resolveTopCardAnchorY(ctx),
     viewportWidth: ctx.metrics.width,
     instant: opts?.instant,
     onRequestLevelUp: () => {
@@ -611,7 +616,7 @@ function mountPopulationCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
     buildFallbackPopulationSummary(ctx.state.city.level, ctx.state.population);
   return createPopulationMiniCard({
     summary,
-    anchorY: ctx.row2BottomY + space.s,
+    anchorY: resolveTopCardAnchorY(ctx),
     viewportWidth: ctx.metrics.width,
     instant: opts?.instant,
     onViewMap: () => {
@@ -629,7 +634,7 @@ function mountSatisfactionCard(ctx: MountMiniCardContext): MiniCardOverlayHandle
   return createSatisfactionMiniCard({
     breakdown,
     cityLevel: ctx.state.city.level,
-    anchorY: ctx.row2BottomY + space.s,
+    anchorY: resolveTopCardAnchorY(ctx),
     viewportWidth: ctx.metrics.width,
     instant: opts?.instant,
     onSelectFactor: (key, target) => {
@@ -684,6 +689,7 @@ function buildFullScreenOverlayForEntry(
     onBack: () => {
       stack.popFullScreen();
     },
+    instant: options?.instant,
   });
   return { overlay, mailHandle };
 }

@@ -8,7 +8,7 @@ import { tokens } from '../tokens';
 import { drawGiftBoxIcon, drawLevelUnlockGlyph, drawStarGlyph } from './economy-icons';
 import type { UiLayoutMetrics } from './types';
 
-const { color, fontSize, radius, space } = tokens;
+const { color, fontSize, radius, size, space } = tokens;
 
 /** B3 升级仪式总动画时长（毫秒）。 */
 export const LEVEL_UP_RITUAL_DURATION_MS = 1_200;
@@ -100,7 +100,6 @@ function drawSunburstBackground(width: number, height: number): Graphics {
       cy + Math.sin(a1) * maxR,
     ]).fill({ color: color.goldBright, alpha: 0.45 });
   }
-  g.rect(0, height * 0.68, width, height * 0.32).fill({ color: color.goldStroke, alpha: 0.25 });
   return g;
 }
 
@@ -143,14 +142,14 @@ function createMailTarget(
 ): { readonly view: Container; setCount: (count: number) => void } {
   const target = new Container();
   target.label = 'ritual-mail-target';
-  const dim = 42;
+  const dim = size.minTouch;
   const g = new Graphics()
     .roundRect(0, 0, dim, dim, radius.m)
     .fill(color.navySurface)
     .stroke({ color: color.goldBright, width: 2 })
-    .roundRect(9, 13, 24, 16, 2)
+    .roundRect(10, 14, 24, 16, 2.5)
     .fill(color.parchment);
-  g.moveTo(9, 14).lineTo(21, 22).lineTo(33, 14).stroke({ color: color.navySurface, width: 1.8 });
+  g.moveTo(10, 15).lineTo(22, 23).lineTo(34, 15).stroke({ color: color.navySurface, width: 1.8 });
   target.addChild(g);
 
   const badgeSlot = new Container();
@@ -410,12 +409,16 @@ function buildRitualScene(view: Container, options: LevelUpRitualOptions): Ritua
   const { metrics, level, ritualUnlocks, rewardGranted, pendingMailCountBefore } = options;
   const bg = drawSunburstBackground(metrics.width, metrics.height);
   const topY = resolveTopBarY(metrics);
-  const badgeTarget = createBadgeTarget(level, space.m, topY);
-  const mailY = Math.max(
-    topY + 46,
-    metrics.capsuleBottom > 0 ? metrics.capsuleBottom + space.s : 0,
+  const badgeTarget = createBadgeTarget(level, space.s + 2, topY);
+  const row2Y = Math.max(
+    topY + 2 + 44 + 6,
+    metrics.capsuleBottom > 0 ? metrics.capsuleBottom + 4 : 0,
   );
-  const mailTarget = createMailTarget(metrics.width - 42 - space.m, mailY);
+  const mailY = Math.max(
+    metrics.capsuleBottom > 0 ? metrics.capsuleBottom + space.s : row2Y,
+    row2Y,
+  );
+  const mailTarget = createMailTarget(metrics.width - space.s - size.minTouch, mailY);
 
   const bannerY = Math.round(metrics.height * 0.24);
   const banner = createBannerRibbon(metrics.width, bannerY);
