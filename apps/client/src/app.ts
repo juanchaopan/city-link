@@ -80,6 +80,8 @@ export function createUiActions(
     getEconomyController: () => controller.getEconomyController() ?? undefined,
     getLevelController: () => controller.getLevelController() ?? undefined,
     getMailController: () => controller.getMailController() ?? undefined,
+    getBorderController: () => controller.getBorderController() ?? undefined,
+    getNotifySubscribeController: () => controller.getNotifySubscribeController(),
     now: () => platform.now(),
   };
 }
@@ -155,6 +157,7 @@ export async function startApp(platform: Platform): Promise<void> {
     storage: platform.storage,
     binaryStorage: platform,
     cloudStorage: platform,
+    requestSubscribeMessage: (templates) => platform.requestSubscribeMessage(templates),
     applyAppUpdate: () => {
       platform.applyAppUpdate();
     },

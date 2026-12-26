@@ -1,4 +1,6 @@
+import type { NotifyTemplate } from '@city-link/protocol';
 import type { Adapter, ICanvas, ICanvasRenderingContext2D } from 'pixi.js';
+import wechatConfig from '../../../config/wechat.json';
 import type { BinaryStorage, CloudFileDownloader, CloudFileUploader } from '../types';
 
 // Pixi 用 instanceof 判断 WebGL 版本；微信的上下文不一定是全局类的实例，所以按能力判断。
@@ -240,5 +242,108 @@ export function createWxUpdateManager(): {
         // 忽略低版本或模拟环境的重启异常。
       }
     },
+  };
+}
+
+/** 微信订阅消息模板 ID 配置（来源 `apps/client/config/wechat.json`）。 */
+export interface WechatSubscribeTemplates {
+  readonly borderDeadline?: string;
+  readonly bankruptDeadline?: string;
+}
+
+interface MaybeWxSubscribeApi {
+  requestSubscribeMessage?: (option: {
+    tmplIds: string[];
+    success?: (res: Record<string, unknown>) => void;
+    fail?: (err: unknown) => void;
+  }) => unknown;
+}
+
+function resolveTemplateId(
+  template: NotifyTemplate,
+  config: WechatSubscribeTemplates | undefined,
+): string {
+  const raw = template === 'border_deadline' ? config?.borderDeadline : config?.bankruptDeadline;
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function collectValidTemplatePairs(
+  templates: readonly NotifyTemplate[],
+  config: WechatSubscribeTemplates | undefined,
+): { readonly template: NotifyTemplate; readonly tmplId: string }[] {
+  const seen = new Set<NotifyTemplate>();
+  const pairs: { readonly template: NotifyTemplate; readonly tmplId: string }[] = [];
+  for (const template of templates) {
+    if (seen.has(template)) continue;
+    seen.add(template);
+    const tmplId = resolveTemplateId(template, config);
+    if (tmplId.length > 0) pairs.push({ template, tmplId });
+  }
+  return pairs;
+}
+
+function extractAcceptedTemplates(
+  pairs: readonly { readonly template: NotifyTemplate; readonly tmplId: string }[],
+  res: unknown,
+): NotifyTemplate[] {
+  if (typeof res !== 'object' || res === null) return [];
+  const record = res as Record<string, unknown>;
+  return pairs.filter(({ tmplId }) => record[tmplId] === 'accept').map(({ template }) => template);
+}
+
+function invokeWxSubscribeMessage(
+  api: NonNullable<MaybeWxSubscribeApi['requestSubscribeMessage']>,
+  tmplIds: string[],
+): Promise<unknown> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: unknown) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    try {
+      const ret = api({
+        tmplIds,
+        success: (res) => {
+          finish(res);
+        },
+        fail: () => {
+          finish(null);
+        },
+      });
+      if (typeof (ret as { then?: unknown } | undefined)?.then === 'function') {
+        void Promise.resolve(ret).then(finish, () => {
+          finish(null);
+        });
+      }
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+/**
+ * 微信订阅消息授权封装（B5）：
+ * - 从 `config/wechat.json` 读取模板 ID 并过滤空值；
+ * - 无有效模板、低版本无接口、用户拒绝或异常时均静默返回 `[]`。
+ */
+export function createWxSubscribeMessage(
+  templatesOverride?: WechatSubscribeTemplates,
+): (templates: readonly NotifyTemplate[]) => Promise<NotifyTemplate[]> {
+  const configTemplates: WechatSubscribeTemplates | undefined =
+    templatesOverride ??
+    (wechatConfig as { readonly subscribeTemplates?: WechatSubscribeTemplates }).subscribeTemplates;
+
+  return async (templates) => {
+    const pairs = collectValidTemplatePairs(templates, configTemplates);
+    if (pairs.length === 0) return [];
+    const wxApi = wx as unknown as MaybeWxSubscribeApi;
+    if (typeof wxApi.requestSubscribeMessage !== 'function') return [];
+    const res = await invokeWxSubscribeMessage(
+      wxApi.requestSubscribeMessage,
+      pairs.map(({ tmplId }) => tmplId),
+    );
+    return extractAcceptedTemplates(pairs, res);
   };
 }

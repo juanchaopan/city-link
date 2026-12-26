@@ -45,6 +45,7 @@ export interface CityBuildHostCallbacks {
   /** 看车流去向（E5）；`tileIndex` 是气泡所在的格子。 */
   readonly onTrafficInspect?: (request: TrafficFlowRequest, tileIndex: number) => void;
   readonly onSimSnapshotUpdated?: (snapshot: ReadonlyRoadRenderSnapshot) => void;
+  readonly onTransportHubBuilt?: (hubKind: 'river_port' | 'rail_freight_station') => void;
 }
 
 export interface CityBuildHostOptions {

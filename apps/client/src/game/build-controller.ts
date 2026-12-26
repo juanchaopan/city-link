@@ -104,6 +104,7 @@ export interface BuildControllerOptions {
   readonly session: CitySimSession;
   readonly syncController?: BuildSyncSink;
   readonly saveManager?: { markDirty(): void };
+  readonly onTransportHubBuilt?: (hubKind: 'river_port' | 'rail_freight_station') => void;
   readonly nowMs?: () => number;
 }
 
@@ -392,6 +393,7 @@ export function createBuildController(options: BuildControllerOptions): BuildCon
     session: options.session,
     syncController: options.syncController,
     saveManager: options.saveManager,
+    onTransportHubBuilt: options.onTransportHubBuilt,
     nowMs: options.nowMs ?? (() => Date.now()),
     listeners: new Set(),
     publish(nowMs) {

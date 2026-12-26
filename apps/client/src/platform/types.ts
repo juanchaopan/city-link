@@ -1,4 +1,4 @@
-import type { GameRequest } from '@city-link/protocol';
+import type { GameRequest, NotifyTemplate } from '@city-link/protocol';
 import type { ICanvas, Renderer } from 'pixi.js';
 
 export interface Viewport {
@@ -108,6 +108,7 @@ export interface Platform extends BinaryStorage {
   requestTextInput(request: TextInputRequest): void;
   dismissTextInput(): void;
   onNeedPrivacyAuthorization(handler: (request: PrivacyAuthorizationRequest) => void): () => void;
+  requestSubscribeMessage(templates: readonly NotifyTemplate[]): Promise<NotifyTemplate[]>;
   now(): number;
   monotonicNow(): number;
   connectInput(renderer: Renderer): void;

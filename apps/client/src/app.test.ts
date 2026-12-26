@@ -58,6 +58,7 @@ function makeFakePlatform(): {
         privacyHandler = null;
       };
     },
+    requestSubscribeMessage: vi.fn(() => Promise.resolve([])),
     now: () => 0,
     monotonicNow: () => 0,
     connectInput: () => undefined,

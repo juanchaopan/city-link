@@ -602,4 +602,52 @@ describe('网页平台适配', () => {
       ].every((set) => (set?.size ?? 0) === 0),
     ).toBe(true);
   });
+
+  it('requestSubscribeMessage 默认返回空数组，支持注入模拟授权并容错异常', async () => {
+    const root = globalThis as unknown as Record<string, unknown>;
+    root.window = {
+      innerWidth: 390,
+      innerHeight: 844,
+      devicePixelRatio: 2,
+      localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    };
+    root.document = {
+      body: makeFakeElement('body'),
+      createElement: makeFakeElement,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const defaultPlatform = createWebPlatform(
+      { style: {} } as unknown as HTMLCanvasElement,
+      vi.fn(),
+    );
+    await expect(
+      defaultPlatform.requestSubscribeMessage(['border_deadline', 'bankrupt_deadline']),
+    ).resolves.toEqual([]);
+
+    const injectedPlatform = createWebPlatform(
+      { style: {} } as unknown as HTMLCanvasElement,
+      vi.fn(),
+      undefined,
+      {
+        requestSubscribeMessage: (templates) => [...templates, 'border_deadline'],
+      },
+    );
+    await expect(
+      injectedPlatform.requestSubscribeMessage(['border_deadline', 'bankrupt_deadline']),
+    ).resolves.toEqual(['border_deadline', 'bankrupt_deadline']);
+
+    const throwingPlatform = createWebPlatform(
+      { style: {} } as unknown as HTMLCanvasElement,
+      vi.fn(),
+      undefined,
+      {
+        requestSubscribeMessage: () => Promise.reject(new Error('denied')),
+      },
+    );
+    await expect(throwingPlatform.requestSubscribeMessage(['border_deadline'])).resolves.toEqual(
+      [],
+    );
+  });
 });

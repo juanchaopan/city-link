@@ -110,6 +110,7 @@ export interface BuildRuntime extends BuildDraftState {
   readonly session: CitySimSession;
   readonly syncController?: BuildSyncSink;
   readonly saveManager?: { markDirty(): void };
+  readonly onTransportHubBuilt?: (hubKind: 'river_port' | 'rail_freight_station') => void;
   readonly nowMs: () => number;
   readonly listeners: Set<(snapshot: ReadonlyBuildStateSnapshot) => void>;
   /** 生成快照通知订阅方；由控制器装配时接上。 */

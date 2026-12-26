@@ -725,11 +725,15 @@ type CityScreenActions = Pick<
   | 'getEconomyController'
   | 'getLevelController'
   | 'getMailController'
+  | 'getBorderController'
+  | 'getNotifySubscribeController'
   | 'onSpeedUpRequest'
   | 'simSession'
   | 'economyController'
   | 'levelController'
   | 'mailController'
+  | 'borderController'
+  | 'notifySubscribeController'
   | 'buildController'
   | 'frozenSim'
   | 'now'
@@ -957,6 +961,10 @@ function mountCityBuildHostIfTerrainReady(params: {
         serviceViewCtrl.refresh();
         economyViewCtrl.refresh();
         refreshOpenMiniCardsIfChanged(rt, overlayStack, overlayHost);
+      },
+      onTransportHubBuilt: () => {
+        const sub = actions.notifySubscribeController ?? actions.getNotifySubscribeController?.();
+        void sub?.triggerSubscribe('first_dock_or_freight');
       },
       onModeOrStateChanged: (patch) => {
         applyBuildHostStatePatch(patch, { ...params, nowFn: actions.now });

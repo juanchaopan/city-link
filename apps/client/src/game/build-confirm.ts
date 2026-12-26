@@ -48,6 +48,7 @@ import { collectZoneAndBuildingDirtyTiles } from './build-zone-helpers';
 /** 能直接提交的草稿：提交前收集要重画的格子，再执行。 */
 interface PendingCommit {
   readonly dirtyTiles: number[];
+  readonly hubKind?: 'rail_freight_station';
   readonly run: () => CommitActionSuccess | ActionFailure;
 }
 
@@ -89,6 +90,9 @@ function planCommit(rt: BuildRuntime, nowMs: number): PendingCommit | null {
   if (railStationPreview) {
     return {
       dirtyTiles: collectRailStationTiles(state, railStationPreview),
+      ...(railStationPreview.kind === 'rail_freight_station'
+        ? { hubKind: 'rail_freight_station' as const }
+        : {}),
       run: () => commitRailStation(state, terrain, railStationPreview, nowMs, config),
     };
   }
@@ -186,6 +190,9 @@ function confirmPlaceFacility(rt: BuildRuntime, nowMs: number): BuildConfirmResu
   }
   const { preview, syncDelta, undoRecord } = result;
   finishFacilityAction(rt, result, collectFacilityPlaceDirtyTiles(state, preview), nowMs);
+  if (input.subtype === 'river_port' || input.subtype === 'riverPort') {
+    rt.onTransportHubBuilt?.('river_port');
+  }
   return {
     ok: true,
     batchId: undoRecord.batchId,
@@ -244,5 +251,8 @@ export function confirmBuildDraft(rt: BuildRuntime, nowMs: number): BuildConfirm
     return result;
   }
   finishCommittedAction(rt, result, commit.dirtyTiles, nowMs);
+  if (commit.hubKind) {
+    rt.onTransportHubBuilt?.(commit.hubKind);
+  }
   return result;
 }

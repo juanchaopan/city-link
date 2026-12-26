@@ -947,4 +947,252 @@ describe('游戏接口客户端', () => {
       ),
     ).toBe('自定义兜底提示');
   });
+
+  it('listBorderPorts / checkBorderEdge / subscribeNotify 与协议 v10 扩展字段校验完整透传', async () => {
+    const borderListRes = {
+      serverTime: 1_700_000_800_000,
+      portsVersion: 4,
+      runningPort: { pairId: 'c_1_1_1_c_1_1_2', kind: 'highway' as const, side: 'a' as const },
+      pairs: [
+        {
+          pairId: 'c_1_1_1_c_1_1_2',
+          edge: 'E' as const,
+          ourSide: 'a' as const,
+          neighborSlotId: 'c_1_1_2',
+          neighborCityId: 'p2_1',
+          neighborName: '东海港',
+          neighborAvatarId: 5,
+          neighborProtectedUntil: 1_700_259_200_000,
+          gatewayId: 'gw_1',
+          neighborRegionId: 'c_1_2',
+          neighborRegionName: '东海地区',
+          version: 2,
+          ports: {
+            highway: {
+              cell: 120,
+              everConnected: false,
+              ourSide: {
+                head: 'none' as const,
+                headSince: null,
+                matched: false,
+                since: 1_700_000_000_000,
+                lastMatchedAt: null,
+                state: 'running' as const,
+                waitingReason: null,
+                deadline: 1_700_604_800_000,
+                freezeUntil: null,
+                remaining: null,
+                connectConstruction: null,
+                connectFinish: null,
+                cancelledConstruction: null,
+                cooldownUntil: null,
+              },
+              neighborSide: {
+                head: 'highway' as const,
+                headSince: 1_700_000_000_000,
+                matched: true,
+                since: null,
+                lastMatchedAt: 1_700_000_000_000,
+                state: 'connected' as const,
+                waitingReason: null,
+                deadline: null,
+                freezeUntil: null,
+                remaining: null,
+                connectConstruction: null,
+                connectFinish: null,
+                cancelledConstruction: null,
+                cooldownUntil: null,
+              },
+              dailyFreight: 0,
+              dailyToll: 0,
+            },
+          },
+        },
+      ],
+    };
+    const checkEdgeRes = {
+      serverTime: 1_700_000_810_000,
+      edge: 'E' as const,
+      kind: 'rail' as const,
+      pairId: 'c_1_1_1_c_1_1_2',
+      allowed: true,
+      allowedCellRanges: [{ start: 10, end: 240 }],
+    };
+    const subRes = {
+      serverTime: 1_700_000_820_000,
+      quotas: { borderDeadline: 2, bankruptDeadline: 1 },
+    };
+    const v10Bootstrap = {
+      ...makeCityBootstrap(),
+      portsVersion: 4,
+      runningPort: { pairId: 'c_1_1_1_c_1_1_2', kind: 'highway' as const, side: 'a' as const },
+    };
+    const crossNeighborRes = {
+      serverTime: 1_700_000_830_000,
+      neighbors: [
+        {
+          edge: 'E' as const,
+          slotId: 'c_1_2_1',
+          slotX: 0,
+          slotY: 0,
+          terrainFileId: 'cloud://t',
+          terrainCacheKey: 'k_cross',
+          terrainVersion: 1,
+          status: 'empty' as const,
+          gatewayId: 'gw_1',
+          regionId: 'c_1_2',
+          regionName: '东海地区',
+        },
+      ],
+    };
+    const syncV10Res = {
+      serverTime: 1_700_000_840_000,
+      syncSeq: 5,
+      adjustDelta: 0,
+      adjustPending: 0,
+      cityInbox: {
+        creditSeq: 1,
+        portsVersion: 5,
+        mailVersion: 1,
+        adjustFlag: false,
+        tollPending: 0,
+      },
+      newCredits: [],
+      adResults: [],
+      freeGrantRemaining: {},
+      gameDate: 2,
+      immediateOpResults: [
+        {
+          opId: 'op-1',
+          type: 'connect_border' as const,
+          pairId: 'c_1_1_1_c_1_1_2',
+          kind: 'highway' as const,
+          status: 'accepted' as const,
+          freezesDeadline: true,
+        },
+        {
+          opId: 'op-2',
+          type: 'build_border' as const,
+          pairId: 'c_1_1_1_c_1_1_2',
+          kind: 'rail' as const,
+          status: 'cancelled' as const,
+          reasonCode: 'TAKEN_BY_NEIGHBOR' as const,
+          cancelledRefund: 500_000,
+        },
+      ],
+      syncIntervalSec: 120,
+    };
+
+    const callGame = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, data: borderListRes, requestId: 'bl-1' })
+      .mockResolvedValueOnce({ ok: true, data: checkEdgeRes, requestId: 'ce-1' })
+      .mockResolvedValueOnce({ ok: true, data: subRes, requestId: 'ns-1' })
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { ...makeEnterResult(), state: 'active_city', sessionId: 's-1', city: v10Bootstrap },
+        requestId: 'ent-v10',
+      })
+      .mockResolvedValueOnce({ ok: true, data: crossNeighborRes, requestId: 'nb-v10' })
+      .mockResolvedValueOnce({ ok: true, data: syncV10Res, requestId: 'sy-v10' })
+      // 非法区间 start > end 必须被 borderCheckEdgeResultSchema 拒绝
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { ...checkEdgeRes, allowedCellRanges: [{ start: 100, end: 50 }] },
+        requestId: 'ce-bad',
+      });
+
+    const client = createGameClient({ callGame });
+    await expect(client.listBorderPorts('p1_1')).resolves.toEqual(borderListRes);
+    expect(callGame).toHaveBeenNthCalledWith(1, {
+      action: 'border.list',
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: 'p1_1',
+    });
+
+    await expect(
+      client.checkBorderEdge({ cityId: 'p1_1', edge: 'E', kind: 'rail' }),
+    ).resolves.toEqual(checkEdgeRes);
+    expect(callGame).toHaveBeenNthCalledWith(2, {
+      action: 'border.checkEdge',
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: 'p1_1',
+      edge: 'E',
+      kind: 'rail',
+    });
+
+    await expect(
+      client.subscribeNotify({ acceptedTemplates: ['border_deadline', 'bankrupt_deadline'] }),
+    ).resolves.toEqual(subRes);
+    expect(callGame).toHaveBeenNthCalledWith(3, {
+      action: 'notify.subscribe',
+      protocolVersion: PROTOCOL_VERSION,
+      acceptedTemplates: ['border_deadline', 'bankrupt_deadline'],
+    });
+
+    const entered = await client.enter(1);
+    expect(entered.city?.portsVersion).toBe(4);
+    expect(entered.city?.runningPort).toEqual(v10Bootstrap.runningPort);
+
+    const neighbors = await client.getCityNeighbors('p1_1');
+    expect(neighbors.neighbors[0]).toMatchObject({
+      gatewayId: 'gw_1',
+      regionId: 'c_1_2',
+      regionName: '东海地区',
+    });
+
+    const synced = await client.syncCity({
+      cityId: 'p1_1',
+      batchId: 'b-v10',
+      partIndex: 1,
+      partCount: 1,
+      sessionId: 's-1',
+      syncSeq: 4,
+      configVersion: 1,
+      clientSentAt: 1_700_000_840_000,
+      moneyDelta: 0,
+      taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+      expenseReported: 0,
+      xpDelta: 0,
+      creditsApplied: 1,
+      changes: {
+        zonePatches: [],
+        buildingsUpsert: [],
+        buildingsRemove: [],
+        roadsUpsert: [],
+        roadsRemove: [],
+        railsUpsert: [],
+        railsRemove: [],
+        objectsUpsert: [],
+        objectsRemove: [],
+        constructionsUpsert: [],
+        constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [99] },
+        clearedForestTiles: 0,
+        opLogCount: 0,
+        opLogDigest: '',
+      },
+      summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
+      immediateOps: [
+        {
+          opId: 'op-1',
+          type: 'connect_border',
+          pairId: 'c_1_1_1_c_1_1_2',
+          kind: 'highway',
+          head: 'ramp',
+          constructionId: 88,
+          schemeCost: 60_000,
+          schemeFinishAt: 1_700_000_870_000,
+        },
+      ],
+    });
+    expect(synced.immediateOpResults[0]?.freezesDeadline).toBe(true);
+    expect(synced.immediateOpResults[1]?.cancelledRefund).toBe(500_000);
+
+    await expect(
+      client.checkBorderEdge({ cityId: 'p1_1', edge: 'E', kind: 'rail' }),
+    ).rejects.toMatchObject({
+      kind: 'protocol',
+      requestId: 'ce-bad',
+    });
+  });
 });

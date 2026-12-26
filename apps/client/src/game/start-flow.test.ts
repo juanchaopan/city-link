@@ -346,6 +346,32 @@ function createMockClient(overrides: Partial<GameClient> = {}): GameClient {
         mailVersion: 2,
       }),
     ),
+    listBorderPorts: vi.fn(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        portsVersion: 0,
+        runningPort: null,
+        pairs: [],
+      }),
+    ),
+    checkBorderEdge: vi.fn(
+      ({ edge, kind }: { edge: 'N' | 'E' | 'S' | 'W'; kind: 'highway' | 'rail' }) =>
+        Promise.resolve({
+          serverTime: BASE_TIME,
+          edge,
+          kind,
+          pairId: null,
+          allowed: false,
+          blockReason: 'NO_NEIGHBOR' as const,
+          allowedCellRanges: [],
+        }),
+    ),
+    subscribeNotify: vi.fn(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        quotas: { borderDeadline: 0, bankruptDeadline: 0 },
+      }),
+    ),
     downloadTerrain: vi.fn((_fileId: string, cacheKey: string) =>
       Promise.resolve(cacheKey.includes('c_1_1_2') ? SECOND_TERRAIN_BYTES : SAMPLE_TERRAIN_BYTES),
     ),

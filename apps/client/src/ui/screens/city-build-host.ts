@@ -452,6 +452,7 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
     createBuildController({
       session: simSession,
       syncController: options.syncSink,
+      onTransportHubBuilt: options.callbacks.onTransportHubBuilt,
       nowMs: () => resolveSimNowMs(rt),
     });
   rt.modeUi = createHostModeUi(rt);

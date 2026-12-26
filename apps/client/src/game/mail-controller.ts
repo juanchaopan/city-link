@@ -105,6 +105,9 @@ export interface MailControllerOptions {
   /** 将领奖返回的 `PendingCredit` 经既有入账序号流程安全计入本地资金，返回实际新增金额（0 表示已计入）。 */
   readonly applyCredit?: (credit: PendingCredit) => number;
   readonly saveManager?: { markDirty(): void };
+  readonly onLevelRewardClaimed?: (
+    outcome: Extract<ClaimLevelRewardOutcome, { readonly ok: true }>,
+  ) => void;
   readonly onServerError?: (error: GameClientError) => void;
   readonly now?: () => number;
   readonly initialMailVersion?: number;
@@ -454,6 +457,18 @@ function isCreditForCurrentCity(credit: PendingCredit, currentCityId: string | u
   );
 }
 
+function applyClaimedMailPendingDecrement(
+  rt: MailRuntime,
+  mailId: string,
+  res: Awaited<ReturnType<GameClient['claimMailReward']>>,
+): void {
+  const prevItem = rt.serverItems.find((item) => item.id === mailId);
+  const wasUnresolved = prevItem ? prevItem.resolvedAt === null : !res.alreadyClaimed;
+  if (wasUnresolved && res.mail.resolvedAt !== null && rt.serverPendingCount !== null) {
+    rt.serverPendingCount = Math.max(0, rt.serverPendingCount - 1);
+  }
+}
+
 function applyClaimRewardSuccess(
   rt: MailRuntime,
   mailId: string,
@@ -465,18 +480,12 @@ function applyClaimRewardSuccess(
       ? rt.options.applyCredit(res.credit)
       : applyCreditDefault(rt, res.credit);
   }
-  if (appliedAmount > 0) {
-    rt.options.saveManager?.markDirty();
-  }
-  const prevItem = rt.serverItems.find((item) => item.id === mailId);
-  const wasUnresolved = prevItem ? prevItem.resolvedAt === null : !res.alreadyClaimed;
-  if (wasUnresolved && res.mail.resolvedAt !== null && rt.serverPendingCount !== null) {
-    rt.serverPendingCount = Math.max(0, rt.serverPendingCount - 1);
-  }
+  if (appliedAmount > 0) rt.options.saveManager?.markDirty();
+  applyClaimedMailPendingDecrement(rt, mailId, res);
   rt.mutationGen += 1;
   upsertServerMail(rt, res.mail);
   advanceMailVersionAfterMutation(rt, res.mailVersion);
-  return {
+  const outcome: Extract<ClaimLevelRewardOutcome, { readonly ok: true }> = {
     ok: true,
     mailId,
     alreadyClaimed: res.alreadyClaimed,
@@ -485,6 +494,8 @@ function applyClaimRewardSuccess(
     mail: res.mail,
     mailVersion: res.mailVersion,
   };
+  if (!res.alreadyClaimed) rt.options.onLevelRewardClaimed?.(outcome);
+  return outcome;
 }
 
 async function runClaimLevelReward(
