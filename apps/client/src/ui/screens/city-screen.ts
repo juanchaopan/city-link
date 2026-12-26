@@ -1,4 +1,8 @@
-import type { CityPopulationSummary, CitySatisfactionBreakdown } from '@city-link/sim';
+import {
+  canCityLevelUp,
+  type CityPopulationSummary,
+  type CitySatisfactionBreakdown,
+} from '@city-link/sim';
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import type { ServiceViewSubMode } from '../../game/build-catalog';
 import {
@@ -20,6 +24,7 @@ import {
 import { createOverlayStack, type OverlayStack, type Point2D } from '../overlay';
 import { createText } from '../text';
 import { tokens } from '../tokens';
+import { resolveSimNetIncomeNegative } from './build-host-sim';
 import {
   type CityBuildHostCallbacks,
   type CityBuildHostHandle,
@@ -43,6 +48,7 @@ import {
   buildCityHudStructureKey,
   type CityHudCallbacks,
   createCityHud,
+  resolveConnectionStatus,
   resolveDisplayMoney,
 } from './city-hud';
 import {
@@ -210,14 +216,20 @@ function mountTerrainFallback(
   );
 }
 
-/** 地图手势转给建造宿主；看车流去向时只能移动地图，点东西没有反应。 */
+/** 地图手势转给建造宿主；看车流去向时只移动地图；经济着色视图下仅点中着色目标才冒气泡。 */
 function buildMapBuildGestureCallbacks(rt: CityScreenRuntime) {
   return {
     isBuildStrokeMode: () => Boolean(rt.buildHost?.isBuildStrokeMode()),
     shouldAcceptStroke: (event: Parameters<CityBuildHostHandle['shouldAcceptStroke']>[0]) =>
       Boolean(rt.buildHost?.shouldAcceptStroke(event)),
     onTapMap: (event: Parameters<CityBuildHostHandle['handleMapTap']>[0]) => {
-      if (!rt.trafficFlow.isOpen()) rt.buildHost?.handleMapTap(event);
+      if (rt.trafficFlow.isOpen()) return;
+      if (rt.economyViewCategory !== null) {
+        const data = rt.economyController?.getEconomyOverlayData(rt.economyViewCategory);
+        if (data) rt.buildHost?.handleEconomyMapTap(event, data);
+        return;
+      }
+      rt.buildHost?.handleMapTap(event);
     },
     onStrokeStart: (event: Parameters<CityBuildHostHandle['handleStrokeStart']>[0]) => {
       rt.buildHost?.handleStrokeStart(event);
@@ -337,10 +349,130 @@ function stepCityScreenFrame(
   }
 }
 
+function resolveAlignedBankruptcyFields(
+  rt: CityScreenRuntime,
+  next: CityScreenState,
+  nowMs: number,
+): Pick<CityScreenState, 'inBankruptcyProtection' | 'bankruptcyRemainingSec'> {
+  if (next.inBankruptcyProtection !== undefined) {
+    return {
+      inBankruptcyProtection: next.inBankruptcyProtection,
+      bankruptcyRemainingSec: next.bankruptcyRemainingSec ?? 0,
+    };
+  }
+  if (rt.economyController) {
+    const hud = rt.economyController.getHudSnapshot(nowMs);
+    return {
+      inBankruptcyProtection: hud.inBankruptcyProtection,
+      bankruptcyRemainingSec: hud.bankruptcyRemainingSec,
+    };
+  }
+  if (rt.state.inBankruptcyProtection !== undefined) {
+    return {
+      inBankruptcyProtection: rt.state.inBankruptcyProtection,
+      bankruptcyRemainingSec: rt.state.bankruptcyRemainingSec ?? 0,
+    };
+  }
+  return {};
+}
+
+function alignStateWithControllers(
+  rt: CityScreenRuntime,
+  next: CityScreenState,
+  nowMs: number,
+  fromExternal: boolean,
+): CityScreenState {
+  const bankruptcy = resolveAlignedBankruptcyFields(rt, next, nowMs);
+  if (!fromExternal || !rt.buildHost) {
+    return { ...next, ...bankruptcy };
+  }
+  const simState = rt.buildHost.simSession.getState();
+  const nextXpTotal = next.city.xpTotal ?? next.city.xp;
+  const keepLocalXp = simState.level === next.city.level && simState.xpTotal > nextXpTotal;
+  const xpPatch = keepLocalXp
+    ? {
+        city: { ...next.city, xp: simState.xp, xpTotal: simState.xpTotal },
+        canLevelUp: canCityLevelUp(
+          simState.level,
+          simState.xpTotal,
+          rt.buildHost.simSession.getConfig(),
+        ),
+      }
+    : {};
+  const netPatch =
+    simState.recentHourlyLedger.length > 0
+      ? { netIncomeNegative: resolveSimNetIncomeNegative(simState, next.netIncomeNegative) }
+      : {};
+  return { ...next, ...bankruptcy, ...xpPatch, ...netPatch };
+}
+
+function buildEconomyOrLevelCardKey(state: CityScreenState): string {
+  return [
+    resolveConnectionStatus(state),
+    String(state.city.level),
+    String(state.city.xp),
+    String(state.canLevelUp ?? ''),
+    String(Boolean(state.inBankruptcyProtection)),
+  ].join(':');
+}
+
+function syncOpenEconomyOrLevelCard(
+  rt: CityScreenRuntime,
+  prevState: CityScreenState,
+  overlayStack?: OverlayStack,
+  overlayHost?: CityOverlayHost,
+): void {
+  if (!overlayStack || !overlayHost) return;
+  const primary = overlayStack.getState().primary;
+  if (primary?.kind !== 'mini-card') return;
+  if (primary.id !== 'money' && primary.id !== 'level') return;
+  const nextKey = buildEconomyOrLevelCardKey(rt.state);
+  if (nextKey === buildEconomyOrLevelCardKey(prevState)) return;
+  rt.lastC1C5SummaryKey = nextKey;
+  overlayHost.syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
+}
+
 function updateHudInPlace(rt: CityScreenRuntime, next: CityScreenState): void {
   rt.hud.updateMoney(resolveDisplayMoney(next));
   rt.hud.updateBankruptcy(Boolean(next.inBankruptcyProtection), next.bankruptcyRemainingSec ?? 0);
   rt.hud.updateClock(rt.clock);
+}
+
+function applyHudVisuals(
+  rt: CityScreenRuntime,
+  aligned: CityScreenState,
+  deps: {
+    metrics: UiLayoutMetrics;
+    hudLayer: Container;
+    hudCallbacks: CityHudCallbacks;
+  },
+): void {
+  if (buildCityHudStructureKey(aligned) === rt.hud.structureKey) {
+    updateHudInPlace(rt, aligned);
+    return;
+  }
+  for (const child of deps.hudLayer.removeChildren()) child.destroy({ children: true });
+  rt.hud = createCityHud(deps.metrics, aligned, rt.clock, deps.hudCallbacks);
+  rt.hud.setTrayFocusMode(rt.trayFocusActive);
+  deps.hudLayer.addChild(rt.hud.view);
+}
+
+function syncHudSideEffects(
+  rt: CityScreenRuntime,
+  prevState: CityScreenState,
+  aligned: CityScreenState,
+): void {
+  if (aligned.inBankruptcyProtection !== undefined) {
+    rt.buildHost?.syncBankruptcyHud(
+      aligned.inBankruptcyProtection,
+      aligned.bankruptcyRemainingSec ?? 0,
+    );
+  }
+  if (resolveUpdateOverlayMode(aligned) !== 'none') {
+    rt.mapView?.cancelPointer(null);
+    rt.buildHost?.cancelActiveHold();
+  }
+  if (aligned.neighbors !== prevState.neighbors) rt.mapView?.setNeighbors(aligned.neighbors);
 }
 
 function applyHudUpdate(
@@ -350,27 +482,21 @@ function applyHudUpdate(
     metrics: UiLayoutMetrics;
     hudLayer: Container;
     hudCallbacks: CityHudCallbacks;
+    overlayStack?: OverlayStack;
+    overlayHost?: CityOverlayHost;
     nowFn?: () => number;
     fromExternal?: boolean;
   },
 ): void {
-  const prevNeighbors = rt.state.neighbors;
-  rt.state = next;
-  rt.clock = computeCurrentClock(next, deps.nowFn);
+  const prevState = rt.state;
   if (deps.fromExternal) rt.buildHost?.onExternalStateUpdate(next);
-  if (resolveUpdateOverlayMode(next) !== 'none') {
-    rt.mapView?.cancelPointer(null);
-    rt.buildHost?.cancelActiveHold();
-  }
-  if (next.neighbors !== prevNeighbors) rt.mapView?.setNeighbors(next.neighbors);
-  if (buildCityHudStructureKey(next) === rt.hud.structureKey) {
-    updateHudInPlace(rt, next);
-    return;
-  }
-  for (const child of deps.hudLayer.removeChildren()) child.destroy({ children: true });
-  rt.hud = createCityHud(deps.metrics, next, rt.clock, deps.hudCallbacks);
-  rt.hud.setTrayFocusMode(rt.trayFocusActive);
-  deps.hudLayer.addChild(rt.hud.view);
+  const nowMs = next.clockNowMs ?? (deps.nowFn?.() ?? Date.now()) + next.serverTimeOffsetMs;
+  const aligned = alignStateWithControllers(rt, next, nowMs, Boolean(deps.fromExternal));
+  rt.state = aligned;
+  rt.clock = computeCurrentClock(aligned, deps.nowFn);
+  syncHudSideEffects(rt, prevState, aligned);
+  applyHudVisuals(rt, aligned, deps);
+  syncOpenEconomyOrLevelCard(rt, prevState, deps.overlayStack, deps.overlayHost);
 }
 
 function destroyCityScreenResources(params: {
@@ -530,6 +656,8 @@ function createCityScreenHandle(params: {
         metrics: params.metrics,
         hudLayer: params.hudLayer,
         hudCallbacks: params.hudCallbacks,
+        overlayStack: params.overlayStack,
+        overlayHost: params.overlayHost,
         nowFn: params.nowFn,
         fromExternal: true,
       });
@@ -609,27 +737,70 @@ type CityScreenActions = Pick<
 
 type BuildHostStatePatch = Parameters<CityBuildHostCallbacks['onModeOrStateChanged']>[0];
 
+function mergePatchCityXp(
+  prev: CityScreenState,
+  patch: BuildHostStatePatch,
+): { readonly changed: boolean; readonly patchFields: Partial<CityScreenState> } {
+  const nextXp = patch.xp ?? prev.city.xp;
+  const nextXpTotal = patch.xpTotal ?? prev.city.xpTotal;
+  const nextCanLevelUp = patch.canLevelUp ?? prev.canLevelUp;
+  const xpChanged = nextXp !== prev.city.xp || nextXpTotal !== prev.city.xpTotal;
+  const changed = xpChanged || nextCanLevelUp !== prev.canLevelUp;
+  return {
+    changed,
+    patchFields: {
+      ...(xpChanged
+        ? {
+            city: {
+              ...prev.city,
+              xp: nextXp,
+              ...(nextXpTotal !== undefined ? { xpTotal: nextXpTotal } : {}),
+            },
+          }
+        : {}),
+      ...(nextCanLevelUp !== undefined ? { canLevelUp: nextCanLevelUp } : {}),
+    },
+  };
+}
+
+function mergePatchScalarFields(
+  prev: CityScreenState,
+  patch: BuildHostStatePatch,
+): {
+  readonly changed: boolean;
+  readonly fields: Pick<
+    CityScreenState,
+    'population' | 'satisfactionTier' | 'netIncomeNegative' | 'hasNewBuildCards'
+  >;
+} {
+  const fields = {
+    population: patch.population ?? prev.population,
+    satisfactionTier: patch.satisfactionTier ?? prev.satisfactionTier,
+    netIncomeNegative: patch.netIncomeNegative ?? prev.netIncomeNegative,
+    hasNewBuildCards: patch.hasNewBuildCards,
+  };
+  const changed =
+    fields.population !== prev.population ||
+    fields.satisfactionTier !== prev.satisfactionTier ||
+    fields.netIncomeNegative !== prev.netIncomeNegative ||
+    fields.hasNewBuildCards !== prev.hasNewBuildCards;
+  return { changed, fields };
+}
+
 function buildMergedCityStateFromPatch(
   prev: CityScreenState,
   patch: BuildHostStatePatch,
 ): CityScreenState | null {
-  const prevMoney = resolveDisplayMoney(prev);
-  const nextMoney = patch.moneyFen ?? prevMoney;
-  const nextPop = patch.population ?? prev.population;
-  const nextSat = patch.satisfactionTier ?? prev.satisfactionTier;
-  const moneyChanged = nextMoney !== prevMoney;
-  const changed =
-    moneyChanged ||
-    nextPop !== prev.population ||
-    nextSat !== prev.satisfactionTier ||
-    patch.hasNewBuildCards !== prev.hasNewBuildCards;
-  if (!changed) return null;
+  const nextMoney = patch.moneyFen ?? resolveDisplayMoney(prev);
+  const moneyChanged = nextMoney !== resolveDisplayMoney(prev);
+  const xpMerged = mergePatchCityXp(prev, patch);
+  const scalarMerged = mergePatchScalarFields(prev, patch);
+  if (!moneyChanged && !xpMerged.changed && !scalarMerged.changed) return null;
   return {
     ...prev,
     ...(moneyChanged ? { money: nextMoney, displayMoney: nextMoney, logicalMoney: nextMoney } : {}),
-    population: nextPop,
-    satisfactionTier: nextSat,
-    hasNewBuildCards: patch.hasNewBuildCards,
+    ...xpMerged.patchFields,
+    ...scalarMerged.fields,
   };
 }
 
@@ -640,6 +811,8 @@ function applyBuildHostStatePatch(
     readonly rt: CityScreenRuntime;
     readonly hudLayer: Container;
     readonly hudCallbacks: CityHudCallbacks;
+    readonly overlayStack: OverlayStack;
+    readonly overlayHost: CityOverlayHost;
     readonly popViewCtrl: PopulationViewController;
     readonly serviceViewCtrl: ServiceDataViewController;
     readonly economyViewCtrl: EconomyViewController;
@@ -651,6 +824,8 @@ function applyBuildHostStatePatch(
     rt,
     hudLayer,
     hudCallbacks,
+    overlayStack,
+    overlayHost,
     popViewCtrl,
     serviceViewCtrl,
     economyViewCtrl,
@@ -669,7 +844,15 @@ function applyBuildHostStatePatch(
 
   const nextState = buildMergedCityStateFromPatch(rt.state, patch);
   if (nextState) {
-    applyHudUpdate(rt, nextState, { metrics, hudLayer, hudCallbacks, nowFn, fromExternal: false });
+    applyHudUpdate(rt, nextState, {
+      metrics,
+      hudLayer,
+      hudCallbacks,
+      overlayStack,
+      overlayHost,
+      nowFn,
+      fromExternal: false,
+    });
   }
 }
 
@@ -682,30 +865,49 @@ function buildSatisfactionSummaryKey(breakdown: CitySatisfactionBreakdown): stri
   return `${String(breakdown.tier)}:${factorsKey}`;
 }
 
+function readOpenMiniCardSummary(
+  rt: CityScreenRuntime,
+  cardId: string,
+): {
+  readonly field: 'lastC1C5SummaryKey' | 'lastC3SummaryKey' | 'lastC4SummaryKey';
+  readonly key: string;
+} | null {
+  if (cardId === 'money' || cardId === 'level') {
+    return { field: 'lastC1C5SummaryKey', key: buildEconomyOrLevelCardKey(rt.state) };
+  }
+  if (cardId === 'population') {
+    return {
+      field: 'lastC3SummaryKey',
+      key: buildPopulationSummaryKey(readCityPopulationSummary(rt)),
+    };
+  }
+  if (cardId === 'satisfaction') {
+    return {
+      field: 'lastC4SummaryKey',
+      key: buildSatisfactionSummaryKey(readCitySatisfactionBreakdown(rt)),
+    };
+  }
+  return null;
+}
+
 function refreshOpenMiniCardsIfChanged(
   rt: CityScreenRuntime,
   overlayStack: OverlayStack,
   overlayHost: CityOverlayHost,
 ): void {
   const primary = overlayStack.getState().primary;
-  if (primary?.kind === 'mini-card' && primary.id === 'population') {
-    rt.lastC4SummaryKey = '';
-    const key = buildPopulationSummaryKey(readCityPopulationSummary(rt));
-    if (key === rt.lastC3SummaryKey) return;
-    rt.lastC3SummaryKey = key;
-    overlayHost.syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
-    return;
-  }
-  if (primary?.kind === 'mini-card' && primary.id === 'satisfaction') {
+  const summary = primary?.kind === 'mini-card' ? readOpenMiniCardSummary(rt, primary.id) : null;
+  if (!summary) {
+    rt.lastC1C5SummaryKey = '';
     rt.lastC3SummaryKey = '';
-    const key = buildSatisfactionSummaryKey(readCitySatisfactionBreakdown(rt));
-    if (key === rt.lastC4SummaryKey) return;
-    rt.lastC4SummaryKey = key;
-    overlayHost.syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
+    rt.lastC4SummaryKey = '';
     return;
   }
-  rt.lastC3SummaryKey = '';
-  rt.lastC4SummaryKey = '';
+  if (rt[summary.field] === summary.key) return;
+  rt.lastC1C5SummaryKey = summary.field === 'lastC1C5SummaryKey' ? summary.key : '';
+  rt.lastC3SummaryKey = summary.field === 'lastC3SummaryKey' ? summary.key : '';
+  rt.lastC4SummaryKey = summary.field === 'lastC4SummaryKey' ? summary.key : '';
+  overlayHost.syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
 }
 
 function mountCityBuildHostIfTerrainReady(params: {
@@ -872,12 +1074,14 @@ function buildCityOverlayHostForScreen(
   });
 }
 
-function setupCityScreenControllers(deps: DataViewDeps, actions: CityScreenActions) {
+function createFeatureBindingsForScreen(
+  deps: DataViewDeps,
+  economyViewCtrl: EconomyViewController,
+  actions: CityScreenActions,
+  refs: { overlayHost?: CityOverlayHost; hudCallbacks?: CityHudCallbacks },
+): CityFeatureBindings {
   const { metrics, rt, layers, overlayStack } = deps;
-  rt.trafficFlow = createCityTrafficFlow(deps, Boolean(actions.frozenSim));
-  const { popViewCtrl, serviceViewCtrl, economyViewCtrl } = createDataViewControllers(deps);
-  const refs: { overlayHost?: CityOverlayHost; hudCallbacks?: CityHudCallbacks } = {};
-  const featureBindings = createCityFeatureBindings({
+  return createCityFeatureBindings({
     metrics,
     rt,
     layers,
@@ -894,11 +1098,21 @@ function setupCityScreenControllers(deps: DataViewDeps, actions: CityScreenActio
         metrics,
         hudLayer: layers.hudLayer,
         hudCallbacks: refs.hudCallbacks,
+        overlayStack,
+        overlayHost: refs.overlayHost,
         nowFn: actions.now,
         fromExternal: false,
       });
     },
   });
+}
+
+function setupCityScreenControllers(deps: DataViewDeps, actions: CityScreenActions) {
+  const { metrics, rt, layers, overlayStack } = deps;
+  rt.trafficFlow = createCityTrafficFlow(deps, Boolean(actions.frozenSim));
+  const { popViewCtrl, serviceViewCtrl, economyViewCtrl } = createDataViewControllers(deps);
+  const refs: { overlayHost?: CityOverlayHost; hudCallbacks?: CityHudCallbacks } = {};
+  const featureBindings = createFeatureBindingsForScreen(deps, economyViewCtrl, actions, refs);
   const overlayHost = buildCityOverlayHostForScreen(
     deps,
     { popViewCtrl, serviceViewCtrl, featureBindings },

@@ -75,6 +75,7 @@ export interface BuildModeUiHandle {
     readonly bankruptcyRemainingSec?: number;
   }): void;
   updatePreviewAnchor(anchor: PreviewAnchor | null): void;
+  updateBankruptcy(inProtection: boolean, remainingSec: number): void;
   destroy(): void;
 }
 
@@ -599,6 +600,9 @@ export function createBuildModeUi(
     updatePreviewAnchor(anchor) {
       if (!st.currentBubble || !anchor) return;
       placePriceBubble(st.currentBubble, anchor, metrics, st.headerBottomY);
+    },
+    updateBankruptcy(inProtection, remainingSec) {
+      st.headerState?.moneyPill.updateBankruptcy(inProtection, remainingSec);
     },
     destroy() {
       view.destroy({ children: true });

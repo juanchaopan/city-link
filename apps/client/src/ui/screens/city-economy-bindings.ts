@@ -125,7 +125,31 @@ function openRitualOnLayer(
   return ritual;
 }
 
-function triggerLevelUpFlow(deps: CityFeatureBindingDeps): void {
+interface DisposalGuard {
+  isDisposed(): boolean;
+}
+
+function refreshLevelCardIfOpen(deps: CityFeatureBindingDeps): void {
+  const { rt, overlayStack } = deps;
+  if (overlayStack.getState().primary?.id !== 'level') return;
+  deps.getOverlayHost().syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
+}
+
+function refreshTopMiniCardOnBankruptcyToggle(deps: CityFeatureBindingDeps): void {
+  const { rt, overlayStack } = deps;
+  const primary = overlayStack.getState().primary;
+  if (primary?.kind !== 'mini-card') return;
+  if (
+    primary.id === 'money' ||
+    primary.id === 'level' ||
+    primary.id === 'population' ||
+    primary.id === 'satisfaction'
+  ) {
+    deps.getOverlayHost().syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
+  }
+}
+
+function triggerLevelUpFlow(deps: CityFeatureBindingDeps, guard: DisposalGuard): void {
   const { rt } = deps;
   const disconnected = resolveConnectionStatus(rt.state) !== 'online';
   if (disconnected) {
@@ -141,13 +165,23 @@ function triggerLevelUpFlow(deps: CityFeatureBindingDeps): void {
     rt.mailController?.getMailViewModel(resolveNowMs(deps)).pendingCount ??
     rt.state.pendingMailCount;
 
-  void levelCtrl.requestLevelUp().then((outcome) => {
-    if (!outcome.ok) {
-      showNotice(rt, outcome.message);
-      return;
-    }
-    applyLevelUpOutcomeToUi(deps, outcome, pendingBefore);
-  });
+  const pending = levelCtrl.requestLevelUp();
+  refreshLevelCardIfOpen(deps);
+  void pending
+    .then((outcome) => {
+      if (guard.isDisposed()) return;
+      if (!outcome.ok) {
+        showNotice(rt, outcome.message);
+        refreshLevelCardIfOpen(deps);
+        return;
+      }
+      applyLevelUpOutcomeToUi(deps, outcome, pendingBefore);
+    })
+    .catch(() => {
+      if (guard.isDisposed()) return;
+      showNotice(rt, '升级失败，请稍后重试');
+      refreshLevelCardIfOpen(deps);
+    });
 }
 
 function applyLevelUpOutcomeToUi(
@@ -190,7 +224,7 @@ function handleTaxTierChanged(
 
 function handleNoticeMailPressed(deps: CityFeatureBindingDeps, item: NoticeMailViewItem): void {
   const { rt, overlayStack } = deps;
-  void rt.mailController?.markNoticeRead(item.id);
+  void rt.mailController?.markNoticeRead(item.id).catch(() => undefined);
   if (item.kind === 'announcement') return;
   if (item.targetX !== undefined && item.targetY !== undefined) {
     overlayStack.clearFullScreens();
@@ -210,7 +244,58 @@ function handleBorderStubPressed(deps: CityFeatureBindingDeps, item: PendingMail
   }
 }
 
-function buildOverlayCallbacks(deps: CityFeatureBindingDeps): Partial<CityOverlayHostOptions> {
+function handleClaimMailReward(
+  deps: CityFeatureBindingDeps,
+  guard: DisposalGuard,
+  mailId: string,
+): void {
+  const { rt } = deps;
+  const pending = rt.mailController?.claimLevelReward(mailId);
+  if (!pending) return;
+  void pending
+    .then((res) => {
+      if (guard.isDisposed()) return;
+      if (!res.ok) {
+        showNotice(rt, res.message);
+        return;
+      }
+      deps.onRefreshHudFromControllers();
+    })
+    .catch(() => {
+      if (guard.isDisposed()) return;
+      showNotice(rt, '领取奖励失败，请稍后重试');
+    });
+}
+
+function stepEconomySecondTick(
+  deps: CityFeatureBindingDeps,
+  guard: DisposalGuard,
+  nowMs: number,
+): void {
+  const { rt } = deps;
+  if (guard.isDisposed() || !rt.economyController) return;
+  const hud = rt.economyController.getHudSnapshot(nowMs);
+  const prevInProt = Boolean(rt.state.inBankruptcyProtection);
+  const prevSec = rt.state.bankruptcyRemainingSec ?? 0;
+  if (prevInProt !== hud.inBankruptcyProtection || prevSec !== hud.bankruptcyRemainingSec) {
+    rt.state = {
+      ...rt.state,
+      inBankruptcyProtection: hud.inBankruptcyProtection,
+      bankruptcyRemainingSec: hud.bankruptcyRemainingSec,
+    };
+    rt.buildHost?.syncBankruptcyHud(hud.inBankruptcyProtection, hud.bankruptcyRemainingSec);
+  }
+  rt.hud.updateMoney(hud.displayMoney);
+  rt.hud.updateBankruptcy(hud.inBankruptcyProtection, hud.bankruptcyRemainingSec);
+  if (prevInProt !== hud.inBankruptcyProtection) {
+    refreshTopMiniCardOnBankruptcyToggle(deps);
+  }
+}
+
+function buildOverlayCallbacks(
+  deps: CityFeatureBindingDeps,
+  guard: DisposalGuard,
+): Partial<CityOverlayHostOptions> {
   const { rt, economyViewCtrl } = deps;
   return {
     getEconomyViewModel: (): EconomyViewModel | undefined =>
@@ -229,7 +314,7 @@ function buildOverlayCallbacks(deps: CityFeatureBindingDeps): Partial<CityOverla
       showNotice(rt, '激励视频将在后续版本开放');
     },
     onRequestLevelUp: () => {
-      triggerLevelUpFlow(deps);
+      triggerLevelUpFlow(deps, guard);
     },
     onPressUnlockHelp: (item) => {
       showNotice(rt, `${item.name}（Lv${String(item.unlockLevel)} 解锁）`);
@@ -238,13 +323,7 @@ function buildOverlayCallbacks(deps: CityFeatureBindingDeps): Partial<CityOverla
       showNotice(rt, '结束城市与开新城将在后续版本开放');
     },
     onClaimMailReward: (mailId) => {
-      void rt.mailController?.claimLevelReward(mailId).then((res) => {
-        if (!res.ok) {
-          showNotice(rt, res.message);
-          return;
-        }
-        deps.onRefreshHudFromControllers();
-      });
+      handleClaimMailReward(deps, guard, mailId);
     },
     onPressDoubleMailReward: () => {
       showNotice(rt, '激励视频翻倍将在后续版本开放');
@@ -259,17 +338,20 @@ function buildOverlayCallbacks(deps: CityFeatureBindingDeps): Partial<CityOverla
       handleNoticeMailPressed(deps, item);
     },
     onRetryMails: () => {
-      void rt.mailController?.refreshMails(resolveNowMs(deps));
+      void rt.mailController?.refreshMails(resolveNowMs(deps)).catch(() => undefined);
     },
-  } as Partial<CityOverlayHostOptions>;
+  };
 }
 
 /** 构造主界面的经济、等级与站内信协调器。 */
 export function createCityFeatureBindings(deps: CityFeatureBindingDeps): CityFeatureBindings {
   const { rt, layers, overlayStack } = deps;
   attachFeatureControllersToRuntime(deps);
+  let disposed = false;
+  const guard: DisposalGuard = { isDisposed: () => disposed };
 
   const unsubMail = rt.mailController?.store.subscribe((vm) => {
+    if (disposed) return;
     deps.getOverlayHost().refreshActiveMail(vm, resolveNowMs(deps));
     if (rt.state.pendingMailCount !== vm.pendingCount) {
       rt.state = { ...rt.state, pendingMailCount: vm.pendingCount };
@@ -283,10 +365,10 @@ export function createCityFeatureBindings(deps: CityFeatureBindingDeps): CityFea
       : resolveBadgeCanLevelUp(rt.state);
 
   return {
-    overlayCallbacks: buildOverlayCallbacks(deps),
+    overlayCallbacks: buildOverlayCallbacks(deps, guard),
     handlePressLevelBadge(anchor) {
       if (canBadgeLevelUpNow()) {
-        triggerLevelUpFlow(deps);
+        triggerLevelUpFlow(deps, guard);
         return;
       }
       rt.buildHost?.closeTray();
@@ -295,23 +377,21 @@ export function createCityFeatureBindings(deps: CityFeatureBindingDeps): CityFea
     handlePressMail() {
       rt.buildHost?.closeTray();
       overlayStack.pushFullScreen({ id: 'mail', title: '站内信' });
-      void rt.mailController?.openMailbox(resolveNowMs(deps));
+      void rt.mailController?.openMailbox(resolveNowMs(deps)).catch(() => undefined);
     },
     openLevelUpRitual: (params) => openRitualOnLayer(deps, params),
     closeLevelUpRitual: () => {
       closeRitualIfOpen(rt, layers);
     },
-    stepSecondTick(nowMs) {
-      if (!rt.economyController) return;
-      const hud = rt.economyController.getHudSnapshot(nowMs);
-      rt.hud.updateMoney(hud.displayMoney);
-      rt.hud.updateBankruptcy(hud.inBankruptcyProtection, hud.bankruptcyRemainingSec);
+    stepSecondTick: (nowMs) => {
+      stepEconomySecondTick(deps, guard, nowMs);
     },
     stepFrame(deltaMs) {
       rt.hud.step(deltaMs);
       rt.levelUpRitual?.step(deltaMs);
     },
     dispose() {
+      disposed = true;
       unsubMail?.();
       closeRitualIfOpen(rt, layers);
     },

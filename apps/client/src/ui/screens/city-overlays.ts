@@ -70,9 +70,9 @@ export interface CityOverlayMeta {
 export interface CityOverlayHostOptions {
   readonly getPopulationSummary?: () => CityPopulationSummary;
   readonly getSatisfactionBreakdown?: () => CitySatisfactionBreakdown;
-  readonly getEconomyViewModel?: () => EconomyViewModel;
-  readonly getLevelViewModel?: () => LevelViewModel;
-  readonly getMailViewModel?: () => MailViewModel;
+  readonly getEconomyViewModel?: () => EconomyViewModel | undefined;
+  readonly getLevelViewModel?: () => LevelViewModel | undefined;
+  readonly getMailViewModel?: () => MailViewModel | undefined;
   readonly getNowMs?: () => number;
   readonly onOpenEconomyOverlay?: (category: EconomyOverlayCategory) => void;
   readonly onSetTaxTier?: (scope: TaxTierScope, tier: PolicyTier) => void;
@@ -562,8 +562,10 @@ function mountPlaceholderCard(ctx: MountMiniCardContext): MiniCardOverlayHandle 
 }
 
 function resolveTopCardAnchorY(ctx: MountMiniCardContext): number {
-  const bankruptcyExtra = ctx.state.inBankruptcyProtection ? 16 : 0;
-  return ctx.row2BottomY + space.s + bankruptcyExtra;
+  const inBankruptcy =
+    ctx.state.inBankruptcyProtection === true ||
+    Boolean(ctx.options?.getEconomyViewModel?.()?.inBankruptcyProtection);
+  return ctx.row2BottomY + space.s + (inBankruptcy ? 16 : 0);
 }
 
 function mountEconomyCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {

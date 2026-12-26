@@ -68,6 +68,7 @@ export interface CityScreenRuntime {
   trafficFlow: TrafficFlowController;
   trayFocusActive: boolean;
   clockAccumMs: number;
+  lastC1C5SummaryKey: string;
   lastC3SummaryKey: string;
   lastC4SummaryKey: string;
 }
@@ -152,6 +153,7 @@ export function createCityScreenRuntime(
     trafficFlow: null as unknown as TrafficFlowController,
     trayFocusActive: false,
     clockAccumMs: 0,
+    lastC1C5SummaryKey: '',
     lastC3SummaryKey: '',
     lastC4SummaryKey: '',
   };

@@ -1,9 +1,12 @@
 /** 主城的建造宿主：连接模拟会话、建造状态机、托盘、建造模式界面、撤销倒数和气泡。 */
 
-import type {
-  CityPopulationSummary,
-  CitySatisfactionBreakdown,
-  CityWasteStatus,
+import {
+  canCityLevelUp,
+  type CityPopulationSummary,
+  type CitySatisfactionBreakdown,
+  type CityWasteStatus,
+  SIM_MAP_SIZE,
+  tileIndexOf,
 } from '@city-link/sim';
 import { Container } from 'pixi.js';
 import {
@@ -23,12 +26,14 @@ import {
   createCitySimSession,
   type ReadonlyRoadRenderSnapshot,
 } from '../../game/city-sim-bridge';
+import type { EconomyOverlayData } from '../../game/economy-controller';
 import type { CityScreenState } from '../../game/start-flow';
 import type { CityMapView } from '../../render/city-map-view';
 import type { MapStrokeEvent, MapTapEvent } from '../../render/map-gesture';
 import { computePreviewAnchorScreen } from './build-host-anchors';
 import {
   type InspectBubbleOptions,
+  openEconomyInspectBubble,
   openInspectBubble,
   refreshBubbleAfterUndo,
 } from './build-host-inspect';
@@ -43,6 +48,7 @@ import {
 } from './build-host-runtime';
 import {
   absorbHudDelta,
+  resolveSimNetIncomeNegative,
   stepSimForFrame,
   syncSimSnapshotToMap,
   updateConstructionBubble,
@@ -78,7 +84,9 @@ export interface CityBuildHostHandle {
   handleStrokeEnd(event: MapStrokeEvent): void;
   handleStrokeCancel(): void;
   handleMapTap(event: MapTapEvent): void;
+  handleEconomyMapTap(event: MapTapEvent, overlayData: EconomyOverlayData): boolean;
   openInspectBubbleAtTile(tileIndex: number, options?: InspectBubbleOptions): boolean;
+  openEconomyInspectBubbleAtTile(tileIndex: number, overlayData: EconomyOverlayData): boolean;
   getPopulationSummary(): CityPopulationSummary;
   getSatisfactionBreakdown(): CitySatisfactionBreakdown;
   getWasteStatus(): CityWasteStatus;
@@ -86,6 +94,7 @@ export interface CityBuildHostHandle {
   cancelActiveHold(): void;
   onCameraChange(): void;
   onExternalStateUpdate(next: CityScreenState): void;
+  syncBankruptcyHud(inProtection: boolean, remainingSec: number): void;
   tickFrame(deltaMs: number): void;
   destroy(): void;
 }
@@ -379,6 +388,31 @@ function undoLastAction(rt: BuildHostRuntime): void {
   else showToastMessage(rt, '已超过 10 秒撤销时间');
 }
 
+function buildInitialSimTracking(
+  simSession: CitySimSession,
+  initialSimSnap: ReadonlyRoadRenderSnapshot,
+  initialState: CityScreenState,
+) {
+  return {
+    lastKnownSimMoney: initialSimSnap.money,
+    lastKnownSimPopulation: initialSimSnap.populationSummary.totalPopulation,
+    lastKnownSimSatisfaction: simSatisfactionTierToUi(initialSimSnap.averageSatisfactionTier),
+    lastKnownSimXp: initialSimSnap.xp,
+    lastKnownSimXpTotal: initialSimSnap.xpTotal,
+    lastKnownSimCanLevelUp: canCityLevelUp(
+      initialSimSnap.level,
+      initialSimSnap.xpTotal,
+      simSession.getConfig(),
+    ),
+    lastKnownSimNetIncomeNegative: resolveSimNetIncomeNegative(
+      simSession.getState(),
+      initialState.netIncomeNegative,
+    ),
+    initialLivePopSynced: false,
+    initialLiveEconomySynced: false,
+  };
+}
+
 function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime {
   const nowFn = options.now ?? (() => Date.now());
   const simSession = resolveHostSimSession(options);
@@ -409,10 +443,7 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
     lastProgressRingRefreshMs: Number.NEGATIVE_INFINITY,
     hadActiveFlashes: false,
     inStepFrame: false,
-    lastKnownSimMoney: initialSimSnap.money,
-    lastKnownSimPopulation: initialSimSnap.populationSummary.totalPopulation,
-    lastKnownSimSatisfaction: simSatisfactionTierToUi(initialSimSnap.averageSatisfactionTier),
-    initialLivePopSynced: false,
+    ...buildInitialSimTracking(simSession, initialSimSnap, options.initialState),
     lastUndoVisibleKey: '',
   };
 
@@ -433,12 +464,47 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
   return rt;
 }
 
-function handleExternalStateSync(rt: BuildHostRuntime, next: CityScreenState): void {
-  rt.cityState = next;
-  const curState = rt.simSession.getState();
-  if (curState.level !== next.city.level || curState.xp !== next.city.xp) {
-    rt.simSession.syncMeta({ level: next.city.level, xp: next.city.xp });
+function mergeExternalBankruptcyState(
+  prev: CityScreenState,
+  next: CityScreenState,
+): CityScreenState {
+  if (next.inBankruptcyProtection !== undefined || prev.inBankruptcyProtection === undefined) {
+    return next;
   }
+  return {
+    ...next,
+    inBankruptcyProtection: prev.inBankruptcyProtection,
+    bankruptcyRemainingSec: prev.bankruptcyRemainingSec ?? 0,
+  };
+}
+
+function syncExternalLevelAndXp(rt: BuildHostRuntime, next: CityScreenState): void {
+  const curState = rt.simSession.getState();
+  const nextXpTotal = next.city.xpTotal ?? next.city.xp;
+  if (curState.level !== next.city.level) {
+    rt.simSession.syncMeta({
+      level: next.city.level,
+      ...(nextXpTotal >= curState.xpTotal ? { xp: next.city.xp, xpTotal: nextXpTotal } : {}),
+    });
+  } else if (curState.xpTotal === 0 && nextXpTotal > 0) {
+    rt.simSession.syncMeta({ xp: next.city.xp, xpTotal: nextXpTotal });
+  } else {
+    return;
+  }
+  const updated = rt.simSession.getState();
+  rt.lastKnownSimXp = updated.xp;
+  rt.lastKnownSimXpTotal = updated.xpTotal;
+  rt.lastKnownSimCanLevelUp = canCityLevelUp(
+    updated.level,
+    updated.xpTotal,
+    rt.simSession.getConfig(),
+  );
+}
+
+function handleExternalStateSync(rt: BuildHostRuntime, next: CityScreenState): void {
+  rt.cityState = mergeExternalBankruptcyState(rt.cityState, next);
+  syncExternalLevelAndXp(rt, next);
+  const curState = rt.simSession.getState();
   let moneyChanged = false;
   if (next.logicalMoney !== undefined && next.logicalMoney !== curState.money) {
     rt.lastKnownSimMoney = next.logicalMoney;
@@ -450,6 +516,25 @@ function handleExternalStateSync(rt: BuildHostRuntime, next: CityScreenState): v
     rt.buildController.refreshPreview();
   } else if (mode !== 'idle') {
     syncBuildUiFromController(rt);
+  }
+}
+
+function syncBuildHostBankruptcyHud(
+  rt: BuildHostRuntime,
+  inProtection: boolean,
+  remainingSec: number,
+): void {
+  const prevIn = Boolean(rt.cityState.inBankruptcyProtection);
+  const prevSec = rt.cityState.bankruptcyRemainingSec ?? 0;
+  if (prevIn === inProtection && prevSec === remainingSec) return;
+  rt.cityState = {
+    ...rt.cityState,
+    inBankruptcyProtection: inProtection,
+    bankruptcyRemainingSec: remainingSec,
+  };
+  const mode = rt.buildController.getMode();
+  if (mode === 'build' || mode === 'demolish') {
+    rt.modeUi.updateBankruptcy(inProtection, remainingSec);
   }
 }
 
@@ -500,8 +585,21 @@ function createBuildHostModeHandlers(rt: BuildHostRuntime) {
 function createBuildHostQueryMethods(rt: BuildHostRuntime) {
   const readSimSnapshot = () => rt.simSession.getRenderSnapshot(resolveSimNowMs(rt));
   return {
+    handleEconomyMapTap: (event: MapTapEvent, overlayData: EconomyOverlayData) => {
+      if (rt.activeBubble) {
+        clearActiveBubble(rt);
+        return false;
+      }
+      return openEconomyInspectBubble(
+        rt,
+        tileIndexOf(event.tileX, event.tileY, SIM_MAP_SIZE),
+        overlayData,
+      );
+    },
     openInspectBubbleAtTile: (tileIndex: number, options?: InspectBubbleOptions) =>
       openInspectBubble(rt, tileIndex, options),
+    openEconomyInspectBubbleAtTile: (tileIndex: number, overlayData: EconomyOverlayData) =>
+      openEconomyInspectBubble(rt, tileIndex, overlayData),
     getPopulationSummary: () => readSimSnapshot().populationSummary,
     getSatisfactionBreakdown: () => readSimSnapshot().satisfactionBreakdown,
     getWasteStatus: () => readSimSnapshot().wasteStatus,
@@ -546,6 +644,9 @@ export function createCityBuildHost(options: CityBuildHostOptions): CityBuildHos
     },
     onExternalStateUpdate: (next) => {
       handleExternalStateSync(rt, next);
+    },
+    syncBankruptcyHud: (inProtection, remainingSec) => {
+      syncBuildHostBankruptcyHud(rt, inProtection, remainingSec);
     },
     tickFrame: (deltaMs) => {
       stepHostFrame(rt, deltaMs);

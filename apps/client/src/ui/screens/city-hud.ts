@@ -1,4 +1,5 @@
 import { splitGraphemes } from '@city-link/protocol';
+import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import type { GameClockSnapshot } from '../../game/game-clock';
@@ -219,14 +220,15 @@ export function resolveBadgeCanLevelUp(state: CityScreenState): boolean {
   return state.xpForNextLevel > 0 && state.city.xp >= state.xpForNextLevel;
 }
 
-function computeBadgeProgress(
-  level: number,
-  xp: number,
-  xpForNextLevel: number,
-  canLevelUp: boolean,
-): number {
-  if (level >= 10 || canLevelUp || xpForNextLevel <= 0) return 1;
-  return Math.max(0, Math.min(1, xp / xpForNextLevel));
+/** 按本级经验区间计算顶栏徽章金色环进度（0..1；10 级或已达升级门槛返回 1）。 */
+export function computeBadgeProgress(level: number, xp: number, canLevelUp: boolean): number {
+  if (level >= 10 || canLevelUp) return 1;
+  const thresholds = BALANCE_CONFIG_V1.experience.levelThresholds;
+  const currentLevelThreshold = thresholds[level - 1] ?? 0;
+  const nextLevelThreshold = thresholds[level] ?? 0;
+  const span = nextLevelThreshold - currentLevelThreshold;
+  if (span <= 0) return 1;
+  return Math.max(0, Math.min(1, (xp - currentLevelThreshold) / span));
 }
 
 function drawBadgeLevelPill(visual: Container, level: number, offlineBlocked: boolean): void {
@@ -318,12 +320,7 @@ function createLevelBadge(
 ): LevelBadgeHandle {
   const r = HUD_BADGE_DIAMETER / 2;
   const canLevelUp = resolveBadgeCanLevelUp(state);
-  const progress = computeBadgeProgress(
-    state.city.level,
-    state.city.xp,
-    state.xpForNextLevel,
-    canLevelUp,
-  );
+  const progress = computeBadgeProgress(state.city.level, state.city.xp, canLevelUp);
   const offlineBlocked = canLevelUp && disconnected;
 
   const visual = new Container();

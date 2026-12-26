@@ -3,6 +3,8 @@ import {
   addRoadSegment,
   BALANCE_CONFIG_V1,
   createGoldenTestTerrain,
+  encodeZoneType,
+  getBankruptcyRedline,
   rebuildRoadGridAndGraph,
   SIM_MAP_SIZE,
   tileIndexOf,
@@ -430,5 +432,194 @@ describe('顶栏资金状态、C1/C1a/C1b 经济小卡、C2/C2a/C2b 地图着色
     overlay.triggerTaxFeedback(['residential'], 'low');
     expect(overlay.getStats().activeTaxFeedbackCount).toBe(0);
     overlay.destroy();
+  });
+
+  it('破产保护写入状态后外部 HUD 刷新不擦除沙漏、不回滚本地经验，建造模式与 C1/C5 小卡同步避让', () => {
+    const terrain = makeTerrain();
+    const lv4Start = BALANCE_CONFIG_V1.experience.levelThresholds[3];
+    const redline = getBankruptcyRedline(4, BALANCE_CONFIG_V1);
+    const session = createCitySimSession({
+      terrain,
+      level: 4,
+      xp: lv4Start + 1_000,
+      xpTotal: lv4Start + 1_000,
+      money: redline - 50_000,
+    });
+    seedCityForEconomy(session, { withCityHall: true, withLedger: true });
+    const simState = session.getState();
+    simState.bankruptSince = BASE_TIME - 60_000;
+    simState.bankruptDeadline = BASE_TIME + 3_600_000;
+
+    const econCtrl = createEconomyController({ session, now: () => BASE_TIME });
+    const screen = createCityScreen(
+      METRICS,
+      makeCityState(terrain, {
+        money: redline - 50_000,
+        displayMoney: redline - 50_000,
+        logicalMoney: redline - 50_000,
+        city: {
+          ...makeCityState(terrain).city,
+          level: 4,
+          xp: lv4Start + 1_000,
+          xpTotal: lv4Start + 1_000,
+        },
+      }),
+      {
+        onRetryTerrain: () => undefined,
+        simSession: session,
+        economyController: econCtrl,
+        frozenSim: true,
+        now: () => BASE_TIME,
+      },
+    );
+
+    // 推进 1 秒：stepSecondTick 将破产保护同步回 rt.state 与顶栏
+    screen.tickFrame(1_000);
+    expect(findByLabel(screen.view, 'city-bankruptcy-badge')).not.toBeNull();
+
+    // 模拟本地涨经验到 lv4Start + 5_000
+    simState.xp = lv4Start + 5_000;
+    simState.xpTotal = lv4Start + 5_000;
+
+    // 外部同步 HUD 刷新（未携带 inBankruptcyProtection 且携带旧 xp）
+    screen.updateHud(
+      makeCityState(terrain, {
+        money: redline - 50_000,
+        displayMoney: redline - 49_000,
+        logicalMoney: redline - 50_000,
+        pendingBatchCount: 1,
+        isSyncing: true,
+        city: {
+          ...makeCityState(terrain).city,
+          level: 4,
+          xp: lv4Start + 1_000,
+          xpTotal: lv4Start + 1_000,
+        },
+      }),
+    );
+
+    // 沙漏不被擦除，且本地已涨的 xp 不被回滚
+    expect(findByLabel(screen.view, 'city-bankruptcy-badge')).not.toBeNull();
+    expect(session.getState().xpTotal).toBe(lv4Start + 5_000);
+    expect(session.getState().xp).toBe(lv4Start + 5_000);
+
+    // 打开 C1 资金小卡，验证断网/连网切换时实时更新看视频按钮置灰状态，且破产态锚点下移避让
+    screen.openEconomyCard();
+    const c1Card = findByLabel(screen.view, 'economy-mini-card');
+    expect(c1Card).not.toBeNull();
+    const bankruptY = c1Card?.children[0]?.y ?? 0;
+
+    screen.updateHud(
+      makeCityState(terrain, {
+        money: redline - 50_000,
+        displayMoney: redline - 50_000,
+        logicalMoney: redline - 50_000,
+        offline: true,
+        connectionStatus: 'offline',
+      }),
+    );
+    expect(findByLabel(screen.view, 'economy-video-offline-badge')).not.toBeNull();
+    expect((findByLabel(screen.view, 'economy-video-money-btn') as ButtonContainer).enabled).toBe(
+      false,
+    );
+
+    // 切回在线后看视频按钮立即恢复可点
+    screen.updateHud(
+      makeCityState(terrain, {
+        money: redline - 50_000,
+        displayMoney: redline - 50_000,
+        logicalMoney: redline - 50_000,
+        offline: false,
+        connectionStatus: 'online',
+      }),
+    );
+    expect(findByLabel(screen.view, 'economy-video-offline-badge')).toBeNull();
+    expect((findByLabel(screen.view, 'economy-video-money-btn') as ButtonContainer).enabled).toBe(
+      true,
+    );
+
+    // 进入建造模式：顶部资金格正常显示破产沙漏倒计时
+    screen.buildHost?.buildController.selectTool('two_lane');
+    const buildMoneyPill = findByLabel(screen.view, 'build-money-pill');
+    expect(buildMoneyPill).not.toBeNull();
+    expect(
+      buildMoneyPill ? findByLabel(buildMoneyPill, 'city-bankruptcy-badge') : null,
+    ).not.toBeNull();
+
+    // 解除破产保护后再开 C1，小卡锚点回升 16px
+    screen.buildHost?.buildController.exitBuildMode();
+    simState.bankruptSince = null;
+    simState.bankruptDeadline = null;
+    screen.tickFrame(1_000);
+    screen.openEconomyCard();
+    const normalY = findByLabel(screen.view, 'economy-mini-card')?.children[0]?.y ?? 0;
+    expect(bankruptY - normalY).toBe(16);
+
+    screen.destroy();
+  });
+
+  it('C2/C2a/C2b 经济着色视图点目标对象冒气泡，点空地、空分区与非目标对象不响应', () => {
+    const terrain = makeTerrain();
+    const session = createCitySimSession({ terrain, level: 4, money: 2_000_000 });
+    seedCityForEconomy(session, { withCityHall: true, withLedger: true });
+    // 在 (20, 42) 铺一块空住宅分区格（无建筑）
+    const emptyZoneTile = tileIndexOf(20, 42, SIM_MAP_SIZE);
+    session.getState().zoneGrid[emptyZoneTile] = encodeZoneType('residential');
+    const econCtrl = createEconomyController({ session, now: () => BASE_TIME });
+
+    const screen = createCityScreen(METRICS, makeCityState(terrain), {
+      onRetryTerrain: () => undefined,
+      simSession: session,
+      economyController: econCtrl,
+      frozenSim: true,
+      now: () => BASE_TIME,
+    });
+    const host = screen.buildHost;
+    expect(host).not.toBeNull();
+    if (!host) return;
+
+    const tap = (tileX: number, tileY: number) => ({
+      tileX,
+      tileY,
+      screenX: 195,
+      screenY: 422,
+      worldX: 0,
+      worldY: 0,
+      inEdgeGuardZone: false,
+    });
+
+    // 1. C2 住宅税视图：点空地、空分区、商业楼、道路均不冒气泡；点目标住宅楼 (22, 41) 冒气泡
+    screen.openEconomyView('residentialTax');
+    const resOverlay = econCtrl.getEconomyOverlayData('residentialTax');
+    expect(host.handleEconomyMapTap(tap(10, 10), resOverlay)).toBe(false);
+    expect(host.handleEconomyMapTap(tap(20, 42), resOverlay)).toBe(false);
+    expect(host.handleEconomyMapTap(tap(25, 41), resOverlay)).toBe(false);
+    expect(host.handleEconomyMapTap(tap(22, 40), resOverlay)).toBe(false);
+    expect(host.bubbleLayer.children).toHaveLength(0);
+
+    expect(host.handleEconomyMapTap(tap(22, 41), resOverlay)).toBe(true);
+    expect(host.bubbleLayer.children.length).toBeGreaterThan(0);
+    host.dismissOverlay();
+
+    // 2. C2a 道路维护视图：点住宅楼和空地不响应；点道路格 (22, 40) 冒道路气泡
+    screen.openEconomyView('roads');
+    const roadOverlay = econCtrl.getEconomyOverlayData('roads');
+    expect(host.handleEconomyMapTap(tap(10, 10), roadOverlay)).toBe(false);
+    expect(host.handleEconomyMapTap(tap(22, 41), roadOverlay)).toBe(false);
+    expect(host.bubbleLayer.children).toHaveLength(0);
+
+    expect(host.handleEconomyMapTap(tap(22, 40), roadOverlay)).toBe(true);
+    expect(host.bubbleLayer.children.length).toBeGreaterThan(0);
+    host.dismissOverlay();
+
+    // 3. C2b 过路费空态：点空地、住宅、道路均不响应
+    screen.openEconomyView('toll');
+    const tollOverlay = econCtrl.getEconomyOverlayData('toll');
+    expect(host.handleEconomyMapTap(tap(10, 10), tollOverlay)).toBe(false);
+    expect(host.handleEconomyMapTap(tap(22, 41), tollOverlay)).toBe(false);
+    expect(host.handleEconomyMapTap(tap(22, 40), tollOverlay)).toBe(false);
+    expect(host.bubbleLayer.children).toHaveLength(0);
+
+    screen.destroy();
   });
 });

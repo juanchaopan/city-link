@@ -17,7 +17,7 @@ import { createMailController } from '../../game/mail-controller';
 import type { CityScreenState } from '../../game/start-flow';
 import { collectTexts, findByLabel, installMockCanvasAdapter, pressButton } from '../test-helpers';
 import { createBuildTray } from './build-tray';
-import { computeLevelBadgeGlowIntensity } from './city-hud';
+import { computeBadgeProgress, computeLevelBadgeGlowIntensity } from './city-hud';
 import { createCityScreen } from './city-screen';
 import { createLevelMiniCard } from './level-card';
 import { createLevelUpRitual } from './level-up-ritual';
@@ -589,5 +589,284 @@ describe('顶栏徽章与信封、C5 等级小卡、B3/B3b 升级仪式、H1/H2 
     expect(findByLabel(tray.view, 'build-tray-cat-dot-services')).toBeNull();
     expect(levelCtrl.hasCategoryUnseenNewTag('services')).toBe(false);
     tray.destroy();
+  });
+
+  it('computeBadgeProgress 按本级区间计算（2 级刚升级为 0，中点为 0.5，10 级为 1）', () => {
+    const thresholds = BALANCE_CONFIG_V1.experience.levelThresholds;
+    expect(computeBadgeProgress(1, 0, false)).toBe(0);
+    expect(computeBadgeProgress(1, 55, false)).toBeCloseTo(0.5, 5);
+    expect(computeBadgeProgress(2, thresholds[1], false)).toBe(0);
+    expect(computeBadgeProgress(2, (thresholds[1] + thresholds[2]) / 2, false)).toBeCloseTo(0.5, 5);
+    expect(computeBadgeProgress(4, thresholds[3], false)).toBe(0);
+    expect(computeBadgeProgress(4, thresholds[3] - 100, false)).toBe(0);
+    expect(computeBadgeProgress(4, thresholds[4], true)).toBe(1);
+    expect(computeBadgeProgress(10, 0, false)).toBe(1);
+  });
+
+  it('C5 升级按钮在请求在途时进入加载禁用态、失败后立即恢复可点，且断网/连网实时更新按钮状态', async () => {
+    const terrain = makeTerrain();
+    const lv5Threshold = BALANCE_CONFIG_V1.experience.levelThresholds[4];
+    const session = createCitySimSession({
+      terrain,
+      level: 4,
+      xp: lv5Threshold + 100,
+      xpTotal: lv5Threshold + 100,
+      money: 2_000_000,
+    });
+
+    let isOnline = true;
+    let rejectLevelUp: ((err: Error) => void) | null = null;
+    const levelUpSpy = vi.fn().mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectLevelUp = reject;
+        }),
+    );
+    const levelCtrl = createLevelController({
+      session,
+      client: { levelUp: levelUpSpy },
+      getContext: () => ({ cityId: 'city-lm-1', sessionId: 'sess-lm', isOnline, coastal: false }),
+      now: () => BASE_TIME,
+    });
+
+    const screen = createCityScreen(
+      METRICS,
+      makeCityState(terrain, {
+        canLevelUp: true,
+        city: { ...makeCityState(terrain).city, level: 4, xp: lv5Threshold + 100 },
+      }),
+      {
+        onRetryTerrain: () => undefined,
+        simSession: session,
+        levelController: levelCtrl,
+        frozenSim: true,
+        now: () => BASE_TIME,
+      },
+    );
+
+    screen.openLevelCard();
+    const upgradeBtnBefore = findByLabel(screen.view, 'level-card-upgrade-btn') as ButtonContainer;
+    expect(upgradeBtnBefore.enabled).toBe(true);
+
+    // 点击升级：在途进入加载禁用态
+    pressButton(upgradeBtnBefore);
+    const upgradeBtnInFlight = findByLabel(
+      screen.view,
+      'level-card-upgrade-btn',
+    ) as ButtonContainer;
+    expect(upgradeBtnInFlight.enabled).toBe(false);
+
+    // 请求失败后按钮立即恢复可点
+    (rejectLevelUp as ((err: Error) => void) | null)?.(new Error('network error'));
+    await vi.waitFor(() => {
+      const btn = findByLabel(screen.view, 'level-card-upgrade-btn') as ButtonContainer;
+      expect(btn.enabled).toBe(true);
+    });
+
+    // 断网后已打开的 C5 自动置灰并带断网图标；连网恢复后重新可点
+    isOnline = false;
+    screen.updateHud(
+      makeCityState(terrain, {
+        offline: true,
+        connectionStatus: 'offline',
+        canLevelUp: true,
+        city: { ...makeCityState(terrain).city, level: 4, xp: lv5Threshold + 100 },
+      }),
+    );
+    expect(findByLabel(screen.view, 'level-card-upgrade-offline')).not.toBeNull();
+    expect((findByLabel(screen.view, 'level-card-upgrade-btn') as ButtonContainer).enabled).toBe(
+      false,
+    );
+
+    isOnline = true;
+    screen.updateHud(
+      makeCityState(terrain, {
+        offline: false,
+        connectionStatus: 'online',
+        canLevelUp: true,
+        city: { ...makeCityState(terrain).city, level: 4, xp: lv5Threshold + 100 },
+      }),
+    );
+    expect(findByLabel(screen.view, 'level-card-upgrade-offline')).toBeNull();
+    expect((findByLabel(screen.view, 'level-card-upgrade-btn') as ButtonContainer).enabled).toBe(
+      true,
+    );
+    screen.destroy();
+  });
+
+  it('dispose 后在途的 level.up 与 claimReward 完成或拒绝时不碰已销毁容器且不泄漏升级仪式', async () => {
+    const terrain = makeTerrain();
+    const lv5Threshold = BALANCE_CONFIG_V1.experience.levelThresholds[4];
+    const session = createCitySimSession({
+      terrain,
+      level: 4,
+      xp: lv5Threshold + 100,
+      xpTotal: lv5Threshold + 100,
+      money: 2_000_000,
+    });
+
+    let resolveLevelUp: ((val: unknown) => void) | null = null;
+    let rejectClaim: ((err: Error) => void) | null = null;
+    const rewardMail: MailItem = {
+      id: 'level_reward_p1_4',
+      category: 'pending',
+      kind: 'level_reward',
+      payload: { level: 4, money: 500_000 },
+      createdAt: BASE_TIME,
+      readAt: null,
+      resolvedAt: null,
+      expiresAt: null,
+      rewardClaimed: false,
+    };
+
+    const levelCtrl = createLevelController({
+      session,
+      client: {
+        levelUp: vi.fn().mockImplementation(
+          () =>
+            new Promise((resolve) => {
+              resolveLevelUp = resolve;
+            }),
+        ),
+      },
+      getContext: () => ({
+        cityId: 'city-lm-1',
+        sessionId: 'sess-lm',
+        isOnline: true,
+        coastal: false,
+      }),
+      now: () => BASE_TIME,
+    });
+    const mailCtrl = createMailController({
+      session,
+      client: {
+        listMails: vi.fn().mockResolvedValue({
+          serverTime: BASE_TIME,
+          items: [rewardMail],
+          pendingCount: 1,
+          unreadNoticeCount: 0,
+          mailVersion: 1,
+        }),
+        markMailsRead: vi.fn(),
+        claimMailReward: vi.fn().mockImplementation(
+          () =>
+            new Promise((_resolve, reject) => {
+              rejectClaim = reject;
+            }),
+        ),
+      },
+      getIsOnline: () => true,
+      now: () => BASE_TIME,
+    });
+    await mailCtrl.openMailbox(BASE_TIME);
+
+    const screen = createCityScreen(
+      METRICS,
+      makeCityState(terrain, { canLevelUp: true, pendingMailCount: 1 }),
+      {
+        onRetryTerrain: () => undefined,
+        simSession: session,
+        levelController: levelCtrl,
+        mailController: mailCtrl,
+        frozenSim: true,
+        now: () => BASE_TIME,
+      },
+    );
+
+    // 同时发起在途 level.up 与 claimReward，随后销毁 screen
+    pressButton(findByLabel(screen.view, 'city-level-badge') as ButtonContainer);
+    screen.openMailScreen('pending');
+    pressButton(findByLabel(screen.view, 'mail-reward-claim-level_reward_p1_4') as ButtonContainer);
+
+    const ritualLayer = findByLabel(screen.view, 'city-level-up-ritual-layer');
+    screen.destroy();
+
+    // 在途请求随后 resolve / reject：不抛错，且 ritualLayer 仍为空（无泄漏）
+    (resolveLevelUp as ((val: unknown) => void) | null)?.({
+      serverTime: BASE_TIME + 1_000,
+      level: 5,
+      xp: lv5Threshold + 100,
+      xpTotal: lv5Threshold + 100,
+      rewardGranted: true,
+      rewardMoney: 1_000_000,
+      rewardMailId: 'level_reward_p1_5',
+      mailVersion: 2,
+    });
+    (rejectClaim as ((err: Error) => void) | null)?.(new Error('timeout'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(ritualLayer?.children.length ?? 0).toBe(0);
+    mailCtrl.dispose();
+  });
+
+  it('H1 / H2 站内信有缓存列表且遇拉取失败时在顶部展示轻量错误重试条并触发 onRetry', () => {
+    const onRetry = vi.fn();
+    const ui = createMailScreenContent(
+      METRICS,
+      {
+        pendingItems: [
+          {
+            id: 'level_reward_p1_4',
+            source: 'server',
+            kind: 'level_reward',
+            payload: { level: 4, money: 500_000 },
+            createdAt: BASE_TIME,
+            readAt: null,
+            resolvedAt: null,
+            expiresAt: null,
+            isResolved: false,
+            isClaimed: false,
+            isClaiming: false,
+            rewardLevel: 4,
+            rewardMoney: 500_000,
+          },
+        ],
+        noticeItems: [
+          {
+            id: 'local_neg_1',
+            source: 'local',
+            kind: 'money_negative',
+            title: '城市资金已为负',
+            createdAt: BASE_TIME,
+            readAt: null,
+            expiresAt: BASE_TIME + 86_400_000,
+            isUnread: true,
+          },
+        ],
+        pendingCount: 1,
+        unreadNoticeCount: 1,
+        isLoading: false,
+        claimingMailIds: [],
+        isOffline: false,
+        mailVersion: 1,
+        errorMessage: '网络超时，暂时显示已缓存的信件',
+      },
+      {
+        onClaimReward: () => undefined,
+        onPressDoubleReward: () => undefined,
+        onPressBorderStub: () => undefined,
+        onRespondFriendRequest: () => undefined,
+        onPressNotice: () => undefined,
+        onRetry,
+      },
+      BASE_TIME,
+    );
+
+    // H1 顶部出现错误重试条且下方保留缓存卡片
+    expect(findByLabel(ui.view, 'mail-inline-error-bar')).not.toBeNull();
+    expect(findByLabel(ui.view, 'mail-pending-card-level_reward_p1_4')).not.toBeNull();
+    expect(collectTexts(ui.view).join(' ')).toContain('网络超时，暂时显示已缓存的信件');
+    pressButton(findByLabel(ui.view, 'mail-inline-retry-btn') as ButtonContainer);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    // 切到 H2 同样展示轻量重试条并保留本地缓存通知
+    ui.setActiveTab('notice');
+    expect(findByLabel(ui.view, 'mail-inline-error-bar')).not.toBeNull();
+    expect(findByLabel(ui.view, 'mail-notice-card-local_neg_1')).not.toBeNull();
+    pressButton(findByLabel(ui.view, 'mail-inline-retry-btn') as ButtonContainer);
+    expect(onRetry).toHaveBeenCalledTimes(2);
+
+    ui.destroy();
   });
 });

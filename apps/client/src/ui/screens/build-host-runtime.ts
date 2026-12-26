@@ -33,6 +33,10 @@ export interface CityBuildHostCallbacks {
     readonly moneyFen?: number;
     readonly population?: number;
     readonly satisfactionTier?: SatisfactionTier;
+    readonly xp?: number;
+    readonly xpTotal?: number;
+    readonly canLevelUp?: boolean;
+    readonly netIncomeNegative?: boolean;
     readonly hasNewBuildCards: boolean;
   }) => void;
   readonly isStandaloneDataViewOpen?: () => boolean;
@@ -122,7 +126,12 @@ export interface BuildHostRuntime {
   lastKnownSimMoney: number;
   lastKnownSimPopulation: number;
   lastKnownSimSatisfaction: SatisfactionTier;
+  lastKnownSimXp: number;
+  lastKnownSimXpTotal: number;
+  lastKnownSimCanLevelUp: boolean;
+  lastKnownSimNetIncomeNegative: boolean;
   initialLivePopSynced: boolean;
+  initialLiveEconomySynced: boolean;
   lastUndoVisibleKey: string;
 }
 

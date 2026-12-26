@@ -543,6 +543,65 @@ interface MailRenderState {
   readonly scroll: { y: number; maxScroll: number; dragging: boolean; lastY: number };
 }
 
+function createInlineErrorRetryBar(
+  message: string,
+  width: number,
+  onRetry: () => void,
+): { readonly view: Container; readonly height: number } {
+  const retryW = 72;
+  const textMaxW = Math.max(80, width - retryW - space.m * 3);
+  const text = createText(
+    message,
+    {
+      fill: color.textPrimary,
+      fontSize: fontSize.caption,
+      fontWeight: 'bold',
+      wordWrap: true,
+      breakWords: true,
+      wordWrapWidth: textMaxW,
+    },
+    false,
+  );
+  const height = Math.max(size.minTouch + space.s * 2, Math.ceil(text.height) + space.m * 2);
+  const bar = new Container();
+  bar.label = 'mail-inline-error-bar';
+  bar.addChild(
+    new Graphics()
+      .roundRect(0, 0, width, height, radius.m)
+      .fill({ color: color.maintenanceBg, alpha: 0.94 })
+      .stroke({ color: color.warningAmber, width: 1.5 }),
+  );
+  text.position.set(space.m, Math.round((height - text.height) / 2));
+
+  const retryBtn = createActionButton({
+    label: '重试',
+    variant: 'cyan',
+    width: retryW,
+    height: size.minTouch,
+    fontSize: fontSize.caption,
+    onPress: onRetry,
+  });
+  retryBtn.label = 'mail-inline-retry-btn';
+  retryBtn.position.set(width - retryW - space.s, Math.round((height - size.minTouch) / 2));
+  stopPointerDown(retryBtn);
+
+  bar.addChild(text, retryBtn);
+  return { view: bar, height };
+}
+
+function appendInlineErrorBarIfNeeded(
+  listTrack: Container,
+  vm: MailViewModel,
+  innerW: number,
+  onRetry: () => void,
+): number {
+  if (vm.isLoading || !vm.errorMessage) return 0;
+  const bar = createInlineErrorRetryBar(vm.errorMessage, innerW, onRetry);
+  bar.view.position.set(0, 0);
+  listTrack.addChild(bar.view);
+  return bar.height + CARD_GAP;
+}
+
 function populatePendingTrack(
   listTrack: Container,
   vm: MailViewModel,
@@ -556,7 +615,7 @@ function populatePendingTrack(
     );
     return 180;
   }
-  let y = 0;
+  let y = appendInlineErrorBarIfNeeded(listTrack, vm, innerW, callbacks.onRetry);
   for (const item of vm.pendingItems) {
     const card =
       item.kind === 'level_reward'
@@ -585,7 +644,7 @@ function populateNoticeTrack(
     );
     return 180;
   }
-  let y = 0;
+  let y = appendInlineErrorBarIfNeeded(listTrack, st.vm, innerW, callbacks.onRetry);
   for (const item of st.vm.noticeItems) {
     const built = createNoticeCard({
       item,

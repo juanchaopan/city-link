@@ -11,6 +11,7 @@ export interface BuildSyncBatchInput {
   readonly moneyDelta?: number;
   readonly taxReportedByClass?: TaxByClass;
   readonly expenseReported?: number;
+  readonly xpDelta?: number;
   readonly changes?: Partial<SyncChanges>;
   readonly budgetByService?: BudgetByService;
   readonly flushImmediately?: boolean;
