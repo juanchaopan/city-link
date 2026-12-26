@@ -358,6 +358,7 @@ function createStaticMailController(vm: MailViewModel): MailController {
     store,
     getMailViewModel: () => store.get(),
     observeMailVersion: () => Promise.resolve(),
+    notifyOnline: () => Promise.resolve(),
     openMailbox: () => Promise.resolve(),
     refreshMails: () => Promise.resolve(),
     markNoticeRead: () => Promise.resolve({ ok: true, source: 'local', updated: false }),

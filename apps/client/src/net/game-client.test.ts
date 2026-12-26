@@ -6,7 +6,12 @@ import {
   type SlotPreviewResult,
 } from '@city-link/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createGameClient, GameClientError, REQUEST_TIMEOUT_MS } from './game-client';
+import {
+  createGameClient,
+  formatUserFacingError,
+  GameClientError,
+  REQUEST_TIMEOUT_MS,
+} from './game-client';
 
 function makeCityBootstrap(): ActiveCityBootstrap {
   return {
@@ -872,5 +877,74 @@ describe('游戏接口客户端', () => {
       bankruptOnlineLeftSec: 1_320,
     });
     expect(synced.cityInbox.mailVersion).toBe(6);
+  });
+
+  it('formatUserFacingError 将服务端与网络错误映射为简体中文且不裸露错误码或 requestId', () => {
+    const maint = new GameClientError({
+      kind: 'server',
+      code: 'MAINTENANCE',
+      requestId: 'req-m1',
+      message: 'MAINTENANCE (req-m1)',
+    });
+    expect(formatUserFacingError(maint)).toBe('服务器维护中，请稍后再试');
+    expect(formatUserFacingError(maint)).not.toContain('req-m1');
+
+    const maintUntil = new GameClientError({
+      kind: 'server',
+      code: 'MAINTENANCE',
+      maintenanceUntil: '18:30',
+      requestId: 'req-m2',
+      message: 'MAINTENANCE (req-m2)',
+    });
+    expect(formatUserFacingError(maintUntil)).toContain('18:30');
+    expect(formatUserFacingError(maintUntil)).not.toContain('MAINTENANCE');
+
+    expect(
+      formatUserFacingError(
+        new GameClientError({
+          kind: 'server',
+          code: 'SESSION_EXPIRED',
+          requestId: 'req-s1',
+          message: 'SESSION_EXPIRED (req-s1)',
+        }),
+      ),
+    ).toBe('已在另一台设备上打开');
+    expect(
+      formatUserFacingError(
+        new GameClientError({
+          kind: 'server',
+          code: 'CITY_ENDED',
+          requestId: 'req-c1',
+          message: 'CITY_ENDED (req-c1)',
+        }),
+      ),
+    ).toBe('城市已结束');
+    expect(
+      formatUserFacingError(
+        new GameClientError({
+          kind: 'server',
+          code: 'RATE_LIMITED',
+          requestId: 'req-r1',
+          message: 'RATE_LIMITED (req-r1)',
+        }),
+      ),
+    ).toBe('操作太频繁，请稍后再试');
+    expect(
+      formatUserFacingError(new GameClientError({ kind: 'timeout', message: 'timeout' })),
+    ).toBe('网络连接不稳定，请稍后重试');
+    expect(
+      formatUserFacingError(new GameClientError({ kind: 'network', message: 'net err' })),
+    ).toBe('网络连接不稳定，请稍后重试');
+    expect(
+      formatUserFacingError(
+        new GameClientError({
+          kind: 'server',
+          code: 'BAD_REQUEST',
+          requestId: 'req-b1',
+          message: 'BAD_REQUEST (req-b1)',
+        }),
+        '自定义兜底提示',
+      ),
+    ).toBe('自定义兜底提示');
   });
 });

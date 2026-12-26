@@ -1323,7 +1323,7 @@ describe('SyncQueue 离线同步队列', () => {
     ]);
   });
 
-  it('多批离线队列 attachTaxToHeadBatch 更新预算到队尾并同步刷新前序未发批陈旧预算，不回滚服务端', async () => {
+  it('多批离线队列 attachTaxToHeadBatch 仅更新队尾预算且不向前倒灌覆盖前序批次历史预算', async () => {
     const sent: SyncCityInput[] = [];
     const queue = createSyncQueue({
       cityId: 'p1_budget_tail',
@@ -1362,7 +1362,7 @@ describe('SyncQueue 离线同步队列', () => {
 
     await queue.flush();
     expect(sent).toHaveLength(2);
-    expect(sent[0]?.budgetByService).toEqual(latestBudget);
+    expect(sent[0]?.budgetByService).toEqual(oldBudget);
     expect(sent[1]?.budgetByService).toEqual(latestBudget);
   });
 
@@ -1777,5 +1777,143 @@ describe('SyncQueue 离线同步队列', () => {
       .filter((b) => b.batchId.startsWith('split-refresh'));
     expect(keptRefreshParts).toHaveLength(splitRefresh.length);
     expect(keptRefreshParts.every((p) => p.partCount === splitRefresh.length)).toBe(true);
+  });
+
+  it('回归 #16b：多批队列中后批开启分税时仅写入队尾，不向前倒灌进市政厅在建的前置批次', async () => {
+    const sent: SyncCityInput[] = [];
+    const queue = createSyncQueue({
+      cityId: 'p1_tax_split_no_backprop',
+      client: {
+        syncCity: vi.fn((input: SyncCityInput) => {
+          sent.push(input);
+          return Promise.resolve(makeSyncResult(sent.length));
+        }),
+      },
+      storage: createMemoryKv(),
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: sent.length, creditsApplied: 0 }),
+    });
+
+    const uniformTax = {
+      residential: 'normal',
+      commercial: 'normal',
+      industrial: 'normal',
+      agricultural: 'normal',
+    } as const;
+    const splitTax = {
+      residential: 'low',
+      commercial: 'high',
+      industrial: 'normal',
+      agricultural: 'low',
+    } as const;
+
+    queue.enqueue(makeDraft({ batchId: 'b0-city-hall-building', taxByClass: uniformTax }));
+    queue.enqueue(makeDraft({ batchId: 'b1-city-hall-active', taxByClass: uniformTax }));
+
+    const attached = queue.attachTaxToHeadBatch({
+      moneyDelta: 0,
+      taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+      taxByClass: splitTax,
+    });
+    expect(attached).toBe(true);
+
+    await queue.flush();
+    expect(sent).toHaveLength(2);
+    expect(sent[0]?.taxByClass).toEqual(uniformTax);
+    expect(sent[1]?.taxByClass).toEqual(splitTax);
+  });
+
+  it('回归 #16c：整批抵消生成 policyOnlyBatch 时剔除 target 已被后批覆盖的旧政策，不复活旧 taxByClass', () => {
+    const budgetOld = { police: 'low', fire: 'low', hospital: 'low', school: 'low' } as const;
+    const taxOld = {
+      residential: 'low',
+      commercial: 'low',
+      industrial: 'low',
+      agricultural: 'low',
+    } as const;
+    const taxNew = {
+      residential: 'high',
+      commercial: 'high',
+      industrial: 'high',
+      agricultural: 'high',
+    } as const;
+
+    const queue = createSyncQueue({
+      cityId: 'p1_policy_only_no_resurrect',
+      client: { syncCity: vi.fn() },
+      storage: createMemoryKv(),
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: 0, creditsApplied: 0 }),
+      maxRequestBytes: 1_800,
+    });
+
+    // 目标批次同时带旧 budgetOld 与旧 taxOld
+    const targetParts = queue.enqueue(
+      makeDraft({
+        batchId: 'target-both-policies',
+        moneyDelta: -10_000,
+        expenseReported: 10_000,
+        xpDelta: 0,
+        budgetByService: budgetOld,
+        taxByClass: taxOld,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: [{ id: 15, grade: 'two_lane', elevated: false, tiles: [50], length: 1 }],
+          constructionsUpsert: [
+            {
+              id: 901,
+              objectId: 15,
+              kind: 'build',
+              fromLevel: 0,
+              toLevel: 1,
+              paid: 10_000,
+              startedAt: 1_000,
+              finishAt: 11_000,
+              undoUntil: 11_000,
+            },
+          ],
+        },
+      }),
+    );
+    expect(targetParts).toHaveLength(1);
+
+    // 后批为拆包批（不可直接挂载政策）且已携带最新 taxNew（覆盖了 taxOld），但不含 budgetByService
+    const manyRoads = Array.from({ length: 30 }, (_, idx) => ({
+      id: 200 + idx,
+      grade: 'two_lane' as const,
+      elevated: false,
+      tiles: [800 + idx * 3, 801 + idx * 3, 802 + idx * 3],
+      length: 3,
+    }));
+    const splitParts = queue.enqueue(
+      makeDraft({
+        batchId: 'tail-split-new-tax',
+        taxByClass: taxNew,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsUpsert: manyRoads,
+        },
+      }),
+    );
+    expect(splitParts.length).toBeGreaterThan(1);
+
+    // 撤销 target-both-policies：仅应保留 budgetOld，严禁复活已被后批覆盖的 taxOld
+    queue.enqueue(
+      makeDraft({
+        batchId: 'undo-target-both',
+        moneyDelta: 10_000,
+        expenseReported: 0,
+        xpDelta: 0,
+        changes: {
+          ...createEmptySyncChanges(),
+          roadsRemove: [15],
+          constructionsCancel: { cancelledIds: [901], clientCancelledBorderConstructionIds: [] },
+        },
+      }),
+    );
+
+    const pending = queue.getPendingBatches();
+    const policyTail = pending[pending.length - 1];
+    expect(policyTail).toBeDefined();
+    expect(policyTail?.budgetByService).toEqual(budgetOld);
+    expect(policyTail?.taxByClass).toBeUndefined();
   });
 });

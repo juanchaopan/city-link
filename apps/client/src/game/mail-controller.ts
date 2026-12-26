@@ -13,7 +13,12 @@ import {
   type PendingCredit,
 } from '@city-link/protocol';
 import type { LocalMailItem, LocalMailKind } from '@city-link/sim';
-import { type GameClient, type GameClientError, toGameClientError } from '../net/game-client';
+import {
+  formatUserFacingError,
+  type GameClient,
+  type GameClientError,
+  toGameClientError,
+} from '../net/game-client';
 import type { CitySimSession } from './city-sim-types';
 import { markLocalMailReadInState, pruneStateLocalMails } from './local-mail-helper';
 import { createStore, type Store } from './store';
@@ -98,6 +103,7 @@ export interface MailControllerOptions {
   /** 将领奖返回的 `PendingCredit` 经既有入账序号流程安全计入本地资金，返回实际新增金额（0 表示已计入）。 */
   readonly applyCredit?: (credit: PendingCredit) => number;
   readonly saveManager?: { markDirty(): void };
+  readonly onServerError?: (error: GameClientError) => void;
   readonly now?: () => number;
   readonly initialMailVersion?: number;
 }
@@ -106,6 +112,7 @@ export interface MailController {
   readonly store: Store<MailViewModel>;
   getMailViewModel(nowMs?: number): MailViewModel;
   observeMailVersion(nextVersion: number): Promise<void>;
+  notifyOnline(): Promise<void>;
   openMailbox(nowMs?: number): Promise<void>;
   refreshMails(nowMs?: number): Promise<void>;
   markNoticeRead(mailId: string): Promise<MarkNoticeReadOutcome>;
@@ -119,9 +126,14 @@ interface MailRuntime {
   readonly now: () => number;
   readonly store: Store<MailViewModel>;
   serverItems: MailItem[];
+  serverPendingCount: number | null;
+  serverUnreadNoticeCount: number | null;
   readonly claimingIds: Set<string>;
+  readonly appliedOutOfOrderCreditSeqs: Set<number>;
   knownMailVersion: number;
   loadedMailVersion: number | null;
+  listRequestGen: number;
+  mutationGen: number;
   isLoading: boolean;
   isOffline: boolean;
   errorMessage: string | null;
@@ -234,11 +246,16 @@ function buildMailViewModel(rt: MailRuntime, nowMs: number): MailViewModel {
     (a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id),
   );
 
+  const listedPendingCount = pendingItems.filter((item) => !item.isResolved).length;
+  const localUnreadCount = localNotices.filter((item) => item.isUnread).length;
+  const serverUnreadCount =
+    rt.serverUnreadNoticeCount ?? serverNotices.filter((item) => item.isUnread).length;
+
   return {
     pendingItems,
     noticeItems,
-    pendingCount: pendingItems.filter((item) => !item.isResolved).length,
-    unreadNoticeCount: noticeItems.filter((item) => item.isUnread).length,
+    pendingCount: rt.serverPendingCount ?? listedPendingCount,
+    unreadNoticeCount: serverUnreadCount + localUnreadCount,
     isLoading: rt.isLoading,
     claimingMailIds: Array.from(rt.claimingIds),
     isOffline: rt.isOffline,
@@ -253,12 +270,60 @@ function publishMailView(rt: MailRuntime, nowMs?: number): MailViewModel {
   return next;
 }
 
-function applyCreditDefault(session: CitySimSession, credit: PendingCredit): number {
+function applyCreditDefault(rt: MailRuntime, credit: PendingCredit): number {
+  const { session } = rt.options;
   const state = session.getState();
-  if (credit.seq <= state.creditsApplied) return 0;
-  state.creditsApplied = credit.seq;
+  if (credit.seq <= state.creditsApplied || rt.appliedOutOfOrderCreditSeqs.has(credit.seq)) {
+    return 0;
+  }
+  if (credit.seq === state.creditsApplied + 1) {
+    state.creditsApplied = credit.seq;
+    while (rt.appliedOutOfOrderCreditSeqs.has(state.creditsApplied + 1)) {
+      state.creditsApplied += 1;
+      rt.appliedOutOfOrderCreditSeqs.delete(state.creditsApplied);
+    }
+  } else {
+    rt.appliedOutOfOrderCreditSeqs.add(credit.seq);
+  }
   session.setMoney(state.money + credit.amount);
   return credit.amount;
+}
+
+function advanceMailVersionAfterMutation(rt: MailRuntime, nextVersion: number): void {
+  rt.knownMailVersion = Math.max(rt.knownMailVersion, nextVersion);
+  if (rt.loadedMailVersion !== null && nextVersion === rt.loadedMailVersion + 1) {
+    rt.loadedMailVersion = nextVersion;
+  }
+}
+
+function applyListMailsSuccess(
+  rt: MailRuntime,
+  res: Awaited<ReturnType<GameClient['listMails']>>,
+  reqGen: number,
+  startMutationGen: number,
+): void {
+  if (rt.disposed || reqGen !== rt.listRequestGen) return;
+  if (rt.mutationGen !== startMutationGen) {
+    rt.pendingRefreshAfterFlight = true;
+    return;
+  }
+  rt.serverItems = res.items.slice();
+  rt.serverPendingCount = Math.max(0, Math.trunc(res.pendingCount));
+  rt.serverUnreadNoticeCount = Math.max(0, Math.trunc(res.unreadNoticeCount));
+  rt.loadedMailVersion = Math.max(rt.loadedMailVersion ?? 0, res.mailVersion);
+  rt.knownMailVersion = Math.max(rt.knownMailVersion, res.mailVersion);
+  rt.isOffline = false;
+  rt.errorMessage = null;
+}
+
+function applyListMailsFailure(rt: MailRuntime, rawError: unknown, reqGen: number): void {
+  if (rt.disposed || reqGen !== rt.listRequestGen) return;
+  const err = toGameClientError(rawError, '站内信加载失败，请稍后重试');
+  if (err.kind === 'network' || err.kind === 'timeout') {
+    rt.isOffline = true;
+  }
+  rt.errorMessage = formatUserFacingError(err, '站内信加载失败，请稍后重试');
+  rt.options.onServerError?.(err);
 }
 
 function upsertServerMail(rt: MailRuntime, updated: MailItem): void {
@@ -283,6 +348,8 @@ async function runRefreshMails(rt: MailRuntime, nowMs?: number): Promise<void> {
     return rt.inFlightList;
   }
 
+  const reqGen = ++rt.listRequestGen;
+  const startMutationGen = rt.mutationGen;
   rt.isOffline = false;
   rt.isLoading = true;
   rt.errorMessage = null;
@@ -291,20 +358,10 @@ async function runRefreshMails(rt: MailRuntime, nowMs?: number): Promise<void> {
   const task = rt.options.client
     .listMails({ limit: MAX_MAIL_LIST_LIMIT })
     .then((res) => {
-      if (rt.disposed) return;
-      rt.serverItems = res.items.slice();
-      rt.knownMailVersion = Math.max(rt.knownMailVersion, res.mailVersion);
-      rt.loadedMailVersion = res.mailVersion;
-      rt.isOffline = false;
-      rt.errorMessage = null;
+      applyListMailsSuccess(rt, res, reqGen, startMutationGen);
     })
     .catch((rawError: unknown) => {
-      if (rt.disposed) return;
-      const err = toGameClientError(rawError, '站内信请求失败');
-      if (err.kind === 'network' || err.kind === 'timeout') {
-        rt.isOffline = true;
-      }
-      rt.errorMessage = err.message;
+      applyListMailsFailure(rt, rawError, reqGen);
     })
     .finally(() => {
       rt.inFlightList = null;
@@ -322,16 +379,50 @@ async function runRefreshMails(rt: MailRuntime, nowMs?: number): Promise<void> {
   return task;
 }
 
+function applyServerNoticesRead(
+  rt: MailRuntime,
+  updatedIds: readonly string[],
+  serverTime: number,
+  mailVersion: number,
+): boolean {
+  const updatedSet = new Set(updatedIds);
+  let newlyReadNotices = 0;
+  for (const id of updatedSet) {
+    const found = rt.serverItems.find((item) => item.id === id);
+    if (!found || (found.category === 'notice' && found.readAt === null)) {
+      newlyReadNotices += 1;
+    }
+  }
+  rt.mutationGen += 1;
+  rt.serverItems = rt.serverItems.map((item) =>
+    updatedSet.has(item.id) ? { ...item, readAt: item.readAt ?? serverTime } : item,
+  );
+  if (newlyReadNotices > 0 && rt.serverUnreadNoticeCount !== null) {
+    rt.serverUnreadNoticeCount = Math.max(0, rt.serverUnreadNoticeCount - newlyReadNotices);
+  }
+  advanceMailVersionAfterMutation(rt, mailVersion);
+  publishMailView(rt, serverTime);
+  return updatedSet.size > 0;
+}
+
+function tryMarkLocalNoticeRead(
+  rt: MailRuntime,
+  mailId: string,
+  nowMs: number,
+): MarkNoticeReadOutcome | null {
+  const localStatus = markLocalMailReadInState(rt.options.session.getState(), mailId, nowMs);
+  if (localStatus === 'not_found') return null;
+  if (localStatus === 'updated') {
+    rt.options.saveManager?.markDirty();
+    publishMailView(rt, nowMs);
+  }
+  return { ok: true, source: 'local', updated: localStatus === 'updated' };
+}
+
 async function runMarkNoticeRead(rt: MailRuntime, mailId: string): Promise<MarkNoticeReadOutcome> {
   const nowMs = rt.now();
-  const localStatus = markLocalMailReadInState(rt.options.session.getState(), mailId, nowMs);
-  if (localStatus !== 'not_found') {
-    if (localStatus === 'updated') {
-      rt.options.saveManager?.markDirty();
-      publishMailView(rt, nowMs);
-    }
-    return { ok: true, source: 'local', updated: localStatus === 'updated' };
-  }
+  const localResult = tryMarkLocalNoticeRead(rt, mailId, nowMs);
+  if (localResult) return localResult;
 
   const existing = rt.serverItems.find((item) => item.id === mailId);
   if (existing && existing.readAt !== null) {
@@ -346,16 +437,43 @@ async function runMarkNoticeRead(rt: MailRuntime, mailId: string): Promise<MarkN
   try {
     const res = await rt.options.client.markMailsRead({ mailIds: [mailId] });
     if (rt.disposed) return { ok: true, source: 'server', updated: false };
-    const updatedSet = new Set(res.updatedIds);
-    rt.serverItems = rt.serverItems.map((item) =>
-      updatedSet.has(item.id) ? { ...item, readAt: item.readAt ?? res.serverTime } : item,
-    );
-    rt.knownMailVersion = Math.max(rt.knownMailVersion, res.mailVersion);
-    publishMailView(rt, res.serverTime);
-    return { ok: true, source: 'server', updated: updatedSet.has(mailId) };
+    applyServerNoticesRead(rt, res.updatedIds, res.serverTime, res.mailVersion);
+    return { ok: true, source: 'server', updated: res.updatedIds.includes(mailId) };
   } catch (rawError) {
-    return { ok: false, reason: 'error', error: toGameClientError(rawError, '站内信请求失败') };
+    const error = toGameClientError(rawError, '标记已读失败，请稍后重试');
+    if (!rt.disposed) rt.options.onServerError?.(error);
+    return { ok: false, reason: 'error', error };
   }
+}
+
+function applyClaimRewardSuccess(
+  rt: MailRuntime,
+  mailId: string,
+  res: Awaited<ReturnType<GameClient['claimMailReward']>>,
+): ClaimLevelRewardOutcome {
+  const appliedAmount = rt.options.applyCredit
+    ? rt.options.applyCredit(res.credit)
+    : applyCreditDefault(rt, res.credit);
+  if (appliedAmount > 0) {
+    rt.options.saveManager?.markDirty();
+  }
+  const prevItem = rt.serverItems.find((item) => item.id === mailId);
+  const wasUnresolved = prevItem ? prevItem.resolvedAt === null : !res.alreadyClaimed;
+  if (wasUnresolved && res.mail.resolvedAt !== null && rt.serverPendingCount !== null) {
+    rt.serverPendingCount = Math.max(0, rt.serverPendingCount - 1);
+  }
+  rt.mutationGen += 1;
+  upsertServerMail(rt, res.mail);
+  advanceMailVersionAfterMutation(rt, res.mailVersion);
+  return {
+    ok: true,
+    mailId,
+    alreadyClaimed: res.alreadyClaimed,
+    credit: res.credit,
+    appliedAmount,
+    mail: res.mail,
+    mailVersion: res.mailVersion,
+  };
 }
 
 async function runClaimLevelReward(
@@ -378,26 +496,16 @@ async function runClaimLevelReward(
     if (rt.disposed) {
       return { ok: false, reason: 'error', message: '站内信控制器已销毁' };
     }
-    const appliedAmount = rt.options.applyCredit
-      ? rt.options.applyCredit(res.credit)
-      : applyCreditDefault(rt.options.session, res.credit);
-    if (appliedAmount > 0) {
-      rt.options.saveManager?.markDirty();
-    }
-    upsertServerMail(rt, res.mail);
-    rt.knownMailVersion = Math.max(rt.knownMailVersion, res.mailVersion);
-    return {
-      ok: true,
-      mailId,
-      alreadyClaimed: res.alreadyClaimed,
-      credit: res.credit,
-      appliedAmount,
-      mail: res.mail,
-      mailVersion: res.mailVersion,
-    };
+    return applyClaimRewardSuccess(rt, mailId, res);
   } catch (rawError) {
-    const error = toGameClientError(rawError, '站内信请求失败');
-    return { ok: false, reason: 'error', message: error.message, error };
+    const error = toGameClientError(rawError, '领取失败，请稍后重试');
+    if (!rt.disposed) rt.options.onServerError?.(error);
+    return {
+      ok: false,
+      reason: 'error',
+      message: formatUserFacingError(error, '领取失败，请稍后重试'),
+      error,
+    };
   } finally {
     rt.claimingIds.delete(mailId);
     if (!rt.disposed) publishMailView(rt);
@@ -412,9 +520,14 @@ export function createMailController(options: MailControllerOptions): MailContro
     now,
     store: null as unknown as Store<MailViewModel>,
     serverItems: [],
+    serverPendingCount: null,
+    serverUnreadNoticeCount: null,
     claimingIds: new Set<string>(),
+    appliedOutOfOrderCreditSeqs: new Set<number>(),
     knownMailVersion: Math.max(0, Math.trunc(options.initialMailVersion ?? 0)),
     loadedMailVersion: null,
+    listRequestGen: 0,
+    mutationGen: 0,
     isLoading: false,
     isOffline: !options.getIsOnline(),
     errorMessage: null,
@@ -431,13 +544,17 @@ export function createMailController(options: MailControllerOptions): MailContro
     async observeMailVersion(nextVersion: number): Promise<void> {
       const safeNext = Math.max(0, Math.trunc(nextVersion));
       const needsFetch =
-        safeNext > rt.knownMailVersion || (rt.loadedMailVersion === null && safeNext > 0);
-      if (safeNext > rt.knownMailVersion) {
-        rt.knownMailVersion = safeNext;
-      }
+        rt.loadedMailVersion === null ? safeNext > 0 : safeNext > rt.loadedMailVersion;
       if (needsFetch) {
         await runRefreshMails(rt);
       }
+    },
+    async notifyOnline(): Promise<void> {
+      if (rt.disposed || !rt.isOffline || !rt.options.getIsOnline()) return;
+      rt.isOffline = false;
+      rt.errorMessage = null;
+      publishMailView(rt);
+      await runRefreshMails(rt);
     },
     openMailbox: (nowMs) => runRefreshMails(rt, nowMs),
     refreshMails: (nowMs) => runRefreshMails(rt, nowMs),

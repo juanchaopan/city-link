@@ -61,6 +61,7 @@ export interface TickChangeTarget extends BuildingChangeTarget {
   readonly noticeStore: Store<readonly CityNoticeItem[]>;
   readonly flashes: ActiveFlashEntry[];
   readonly cachedStatic: CachedStaticRenderLists | null;
+  readonly onLocalMailsChanged?: () => void;
   nextNoticeId: number;
   zoneVersion: number;
 }
@@ -414,13 +415,13 @@ function handleCompleted(target: TickChangeTarget, objectId: number, ctx: TickEv
 }
 
 function maybeRecordLongBuildMail(
-  state: CitySimState,
+  target: TickChangeTarget,
   info: LongBuildMailInfo | undefined,
   simNowMs: number,
 ): void {
   if (!info) return;
-  appendUniqueLocalMail(
-    state,
+  const added = appendUniqueLocalMail(
+    target.state,
     createBuildCompleteLocalMail({
       constructionId: info.constructionId,
       objectName: info.objectName,
@@ -429,6 +430,7 @@ function maybeRecordLongBuildMail(
       createdAt: simNowMs,
     }),
   );
+  if (added) target.onLocalMailsChanged?.();
 }
 
 /**
@@ -441,7 +443,7 @@ function handleConstructionCompleted(
   ctx: TickEventContext,
 ): void {
   maybeRecordLongBuildMail(
-    target.state,
+    target,
     ctx.preTick.longBuildsByConstructionId.get(constructionId),
     ctx.simNowMs,
   );

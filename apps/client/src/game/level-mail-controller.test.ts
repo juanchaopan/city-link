@@ -1,4 +1,4 @@
-import type { MailItem, PendingCredit } from '@city-link/protocol';
+import type { ActiveCityBootstrap, MailItem, PendingCredit } from '@city-link/protocol';
 import {
   addLocalMail,
   appendHourlyLedgerEntry,
@@ -12,8 +12,19 @@ import {
   TERRAIN_MINERAL,
   TERRAIN_SURFACE,
 } from '@city-link/sim';
+import {
+  encodeTerrain,
+  HEIGHT_LEVELS,
+  MAP_SIZE,
+  NAVIGABLE_RIVER_WIDTH,
+  SLOPE_RUN_TILES,
+  TERRAIN_FORMAT_VERSION,
+  TERRAIN_VERSION,
+  type TerrainData,
+} from '@city-link/terrain/codec';
 import { describe, expect, it, vi } from 'vitest';
-import { createGameClient, type GameClient } from '../net/game-client';
+import { createGameClient, type GameClient, GameClientError } from '../net/game-client';
+import { buildCatalogSnapshot } from './build-catalog';
 import { createCitySimSession } from './city-sim-bridge';
 import { createEconomyController } from './economy-controller';
 import { createLevelController } from './level-controller';
@@ -25,7 +36,7 @@ import {
 } from './local-mail-helper';
 import { createMailController } from './mail-controller';
 import { createSaveManager } from './save-manager';
-import { createStartFlow } from './start-flow';
+import { createStartFlow, writeLocalCityCache } from './start-flow';
 import { createSyncController } from './sync-controller';
 
 const BASE_TIME = 1_700_000_000_000;
@@ -685,5 +696,796 @@ describe('MailController 站内信合并、领奖防连点与防重复入账', (
     expect(flow.getLevelController()).toBeNull();
     expect(flow.getMailController()).toBeNull();
     flow.dispose();
+  });
+});
+
+function makeEncodedTerrainBytes(coastal: boolean): Uint8Array {
+  const v = MAP_SIZE + 1;
+  const tiles = MAP_SIZE * MAP_SIZE;
+  const terrain: TerrainData = {
+    header: {
+      formatVersion: TERRAIN_FORMAT_VERSION,
+      mapSize: MAP_SIZE,
+      heightLevels: HEIGHT_LEVELS,
+      slopeRun: SLOPE_RUN_TILES,
+      riverWidth: NAVIGABLE_RIVER_WIDTH,
+      climate: 'temperate',
+      seed: 101,
+      salt: 0,
+      terrainScore: 80,
+      mineralArea: 120,
+      flags: { coastal, gateway: false, confluence: false, inland: !coastal },
+      terrainVersion: TERRAIN_VERSION,
+    },
+    heights: new Uint8Array(v * v),
+    surface: new Uint8Array(tiles),
+    navigableBits: new Uint8Array(tiles >> 3),
+    edgeBuildableBits: new Uint8Array((MAP_SIZE >> 3) * 4),
+  };
+  return encodeTerrain(terrain);
+}
+
+function makeBootstrapCity(overrides: Partial<ActiveCityBootstrap> = {}): ActiveCityBootstrap {
+  return {
+    cityId: 'p1_1',
+    name: '青川市',
+    nameStatus: 'approved',
+    countryId: 'c_1',
+    countryName: '东风国',
+    regionId: 'c_1_1',
+    regionName: '平原地区',
+    slotId: 'c_1_1_1',
+    slotX: 0,
+    slotY: 0,
+    climate: 'temperate',
+    terrainFileId: 'cloud://terrain/c_1_1_1',
+    terrainCacheKey: 'terrain_c_1_1_1_v1',
+    terrainVersion: 1,
+    level: 2,
+    xp: 200,
+    xpTotal: 200,
+    money: 3_500_000,
+    syncSeq: 1,
+    creditsApplied: 1,
+    pendingCredits: [],
+    taxByClass: {
+      residential: 'normal',
+      commercial: 'normal',
+      industrial: 'normal',
+      agricultural: 'normal',
+    },
+    bankruptSince: null,
+    bankruptDeadline: null,
+    bankruptOnlineLeftSec: null,
+    mailVersion: 0,
+    createdAt: BASE_TIME - 600_000,
+    clockOrigin: BASE_TIME - 600_000,
+    protectedUntil: BASE_TIME + 86_400_000 * 3,
+    ...overrides,
+  };
+}
+
+function makeEnterEnvelope(city: ActiveCityBootstrap, sessionId: string) {
+  return {
+    ok: true,
+    requestId: 'r-enter',
+    data: {
+      serverTime: BASE_TIME,
+      playerId: 'p1',
+      configVersion: 1,
+      privacyVersion: 1,
+      requiredPrivacyVersion: 1,
+      avatarId: 1,
+      nickname: null,
+      newPlayerPaused: false,
+      state: 'active_city',
+      sessionId,
+      city,
+      syncIntervalSec: 120,
+    },
+  };
+}
+
+describe('经济/等级/站内信正确性回归测试', () => {
+  it('回归 #2 & #10e：StartFlow 同步 store 回环下领奖只加一次钱，且本地负资信实时刷新 mailController', async () => {
+    const rewardMail: MailItem = {
+      id: 'level_reward_p1_2',
+      category: 'pending',
+      kind: 'level_reward',
+      payload: { level: 2, money: 500_000 },
+      createdAt: BASE_TIME,
+      readAt: null,
+      resolvedAt: null,
+      expiresAt: null,
+      rewardClaimed: false,
+    };
+    const rewardCredit: PendingCredit = {
+      id: 'level_reward:level_reward_p1_2',
+      seq: 2,
+      source: 'level_reward',
+      sourceId: 'level_reward_p1_2',
+      amount: 500_000,
+      gameDate: 1,
+      createdAt: BASE_TIME + 1_000,
+    };
+    const city = makeBootstrapCity({ mailVersion: 1 });
+    const callGame = vi.fn((req: { action: string }) => {
+      if (req.action === 'enter') {
+        return Promise.resolve(makeEnterEnvelope(city, 'sess-loop'));
+      }
+      if (req.action === 'mail.list') {
+        return Promise.resolve({
+          ok: true,
+          requestId: 'r-list',
+          data: {
+            serverTime: BASE_TIME + 500,
+            items: [rewardMail],
+            pendingCount: 1,
+            unreadNoticeCount: 0,
+            mailVersion: 1,
+          },
+        });
+      }
+      if (req.action === 'mail.claimReward') {
+        return Promise.resolve({
+          ok: true,
+          requestId: 'r-claim',
+          data: {
+            serverTime: BASE_TIME + 1_000,
+            alreadyClaimed: false,
+            credit: rewardCredit,
+            mail: {
+              ...rewardMail,
+              readAt: BASE_TIME + 1_000,
+              resolvedAt: BASE_TIME + 1_000,
+              rewardClaimed: true,
+            },
+            mailVersion: 2,
+          },
+        });
+      }
+      throw new Error(`unexpected action: ${req.action}`);
+    });
+
+    const client = createGameClient({
+      callGame,
+      downloadTerrain: vi.fn(() => Promise.resolve(makeEncodedTerrainBytes(false))),
+    });
+    const flow = createStartFlow({
+      client,
+      storage: createMemoryKv(),
+      now: () => BASE_TIME,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+    // 模拟 rootView -> cityScreen.updateHud -> buildHost.handleExternalStateSync 同步回环
+    flow.store.subscribe((next) => {
+      const sim = flow.getCitySimSession();
+      if (next.screen === 'city' && sim && next.logicalMoney !== undefined) {
+        sim.setMoney(next.logicalMoney);
+      }
+    });
+
+    await flow.start();
+    const session = flow.getCitySimSession();
+    const mailCtrl = flow.getMailController();
+    const syncCtrl = flow.getSyncController();
+    const levelCtrl = flow.getLevelController();
+    expect(session).not.toBeNull();
+    expect(mailCtrl).not.toBeNull();
+    expect(syncCtrl).not.toBeNull();
+    expect(levelCtrl).not.toBeNull();
+    if (!session || !mailCtrl || !syncCtrl || !levelCtrl) return;
+
+    // #19a-game：内陆地形 coastal=false 准确传入 LevelController
+    expect(levelCtrl.getItemUnlockState('international_port').availableInCity).toBe(false);
+
+    // 领奖 500_000：3_500_000 -> 4_000_000（绝不翻倍为 4_500_000）
+    const outcome = await mailCtrl.claimLevelReward('level_reward_p1_2');
+    expect(outcome.ok).toBe(true);
+    expect(syncCtrl.getStatus().money).toBe(4_000_000);
+    expect(session.getState().money).toBe(4_000_000);
+
+    // #10e：本城负资写入本地通知信后自动刷新 mailController.store
+    expect(mailCtrl.store.get().unreadNoticeCount).toBe(0);
+    session.setMoney(-1_000);
+    expect(mailCtrl.store.get().unreadNoticeCount).toBe(1);
+    expect(mailCtrl.store.get().noticeItems[0]?.kind).toBe('money_negative');
+    flow.dispose();
+  });
+
+  it('回归 #3-mail：MailController 默认入账路径遇到跳号 seq 不提前推过空洞且防重加钱', async () => {
+    const terrain = makeFlatTerrain();
+    const session = createCitySimSession({ terrain, level: 2, money: 1_000_000 });
+    session.getState().creditsApplied = 1;
+
+    const credit3: PendingCredit = {
+      id: 'c3',
+      seq: 3,
+      source: 'level_reward',
+      sourceId: 'm3',
+      amount: 500_000,
+      gameDate: 1,
+      createdAt: BASE_TIME,
+    };
+    const credit2: PendingCredit = {
+      id: 'c2',
+      seq: 2,
+      source: 'level_reward',
+      sourceId: 'm2',
+      amount: 200_000,
+      gameDate: 1,
+      createdAt: BASE_TIME,
+    };
+    const mkMail = (id: string): MailItem => ({
+      id,
+      category: 'pending',
+      kind: 'level_reward',
+      payload: { level: 2, money: 500_000 },
+      createdAt: BASE_TIME,
+      readAt: BASE_TIME,
+      resolvedAt: BASE_TIME,
+      expiresAt: null,
+      rewardClaimed: true,
+    });
+    const claimMailReward = vi
+      .fn<GameClient['claimMailReward']>()
+      .mockResolvedValueOnce({
+        serverTime: BASE_TIME,
+        alreadyClaimed: false,
+        credit: credit3,
+        mail: mkMail('m3'),
+        mailVersion: 2,
+      })
+      .mockResolvedValueOnce({
+        serverTime: BASE_TIME,
+        alreadyClaimed: true,
+        credit: credit3,
+        mail: mkMail('m3'),
+        mailVersion: 2,
+      })
+      .mockResolvedValueOnce({
+        serverTime: BASE_TIME,
+        alreadyClaimed: false,
+        credit: credit2,
+        mail: mkMail('m2'),
+        mailVersion: 3,
+      });
+
+    const mailCtrl = createMailController({
+      session,
+      client: { listMails: vi.fn(), markMailsRead: vi.fn(), claimMailReward },
+      getIsOnline: () => true,
+      now: () => BASE_TIME,
+    });
+
+    await mailCtrl.claimLevelReward('m3');
+    expect(session.getState().creditsApplied).toBe(1);
+    expect(session.getState().money).toBe(1_500_000);
+
+    // 重复领 seq=3 不得重复加钱
+    await mailCtrl.claimLevelReward('m3');
+    expect(session.getState().money).toBe(1_500_000);
+
+    // 补到 seq=2 后水位线安全推进到 3
+    await mailCtrl.claimLevelReward('m2');
+    expect(session.getState().creditsApplied).toBe(3);
+    expect(session.getState().money).toBe(1_700_000);
+  });
+
+  it('回归 #8：离线冷启动且本地存在 CTSV v6 存档时以存档状态为准，不被过期 localCache.city 覆盖', async () => {
+    const kv = createMemoryKv();
+    const binary = createMemoryBinary();
+    const staleCity = makeBootstrapCity({
+      money: 3_500_000,
+      xp: 10,
+      xpTotal: 10,
+      taxByClass: {
+        residential: 'normal',
+        commercial: 'normal',
+        industrial: 'normal',
+        agricultural: 'normal',
+      },
+      bankruptSince: null,
+      bankruptDeadline: null,
+      bankruptOnlineLeftSec: null,
+    });
+    writeLocalCityCache(kv, {
+      playerId: 'p1',
+      city: staleCity,
+      money: 3_500_000,
+      savedAt: BASE_TIME - 60_000,
+    });
+
+    // 本地已保存最新 CTSV v6 存档（含最新资金、经验、税率与破产保护状态）
+    const saveSession = createCitySimSession({
+      terrain: makeFlatTerrain(),
+      level: 2,
+      money: -80_000,
+      xp: 480,
+      xpTotal: 520,
+      taxByClass: {
+        residential: 'low',
+        commercial: 'high',
+        industrial: 'normal',
+        agricultural: 'low',
+      },
+      bankruptSince: BASE_TIME - 30_000,
+      bankruptDeadline: BASE_TIME + 43_170_000,
+      bankruptOnlineLeftSec: 900,
+    });
+    const saveMgr = createSaveManager({
+      cityId: 'p1_1',
+      binaryStorage: binary,
+      kvStorage: kv,
+      now: () => BASE_TIME,
+    });
+    saveMgr.saveLocal(saveSession.exportSave(5));
+
+    const client = createGameClient({
+      callGame: vi.fn(() =>
+        Promise.reject(new GameClientError({ kind: 'network', message: 'offline' })),
+      ),
+      downloadTerrain: vi.fn(() => Promise.resolve(makeEncodedTerrainBytes(true))),
+    });
+    const flow = createStartFlow({
+      client,
+      storage: kv,
+      binaryStorage: binary,
+      now: () => BASE_TIME,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    await flow.start();
+    const st = flow.store.get();
+    expect(st.screen).toBe('city');
+    if (st.screen !== 'city') return;
+    expect(st.offline).toBe(true);
+    expect(st.logicalMoney).toBe(-80_000);
+    expect(flow.getSyncController()?.getStatus().money).toBe(-80_000);
+
+    const simState = flow.getCitySimSession()?.getState();
+    expect(simState).toBeDefined();
+    if (!simState) return;
+    expect(simState.money).toBe(-80_000);
+    expect(simState.xp).toBe(480);
+    expect(simState.xpTotal).toBe(520);
+    expect(simState.taxByClass).toEqual({
+      residential: 'low',
+      commercial: 'high',
+      industrial: 'normal',
+      agricultural: 'low',
+    });
+    expect(simState.bankruptSince).toBe(BASE_TIME - 30_000);
+    expect(simState.bankruptDeadline).toBe(BASE_TIME + 43_170_000);
+    expect(simState.bankruptOnlineLeftSec).toBe(900);
+    flow.dispose();
+  });
+
+  it('回归 #11-game：LevelController.dispose() 丢弃在途 level.up 回包，不污染会话或触发回调', async () => {
+    const lv2Threshold = BALANCE_CONFIG_V1.experience.levelThresholds[1];
+    const session = createCitySimSession({
+      terrain: makeFlatTerrain(),
+      level: 1,
+      xp: lv2Threshold,
+      xpTotal: lv2Threshold,
+    });
+    let resolveLevelUp!: (res: Awaited<ReturnType<GameClient['levelUp']>>) => void;
+    const levelUp = vi.fn(
+      () =>
+        new Promise<Awaited<ReturnType<GameClient['levelUp']>>>((resolve) => {
+          resolveLevelUp = resolve;
+        }),
+    );
+    const onLevelUpSuccess = vi.fn();
+    const ctrl = createLevelController({
+      session,
+      client: { levelUp },
+      getContext: () => ({ cityId: 'p1_1', sessionId: 'sess-1', isOnline: true, coastal: true }),
+      onLevelUpSuccess,
+    });
+
+    const pending = ctrl.requestLevelUp();
+    ctrl.dispose();
+    resolveLevelUp({
+      serverTime: BASE_TIME + 1_000,
+      level: 2,
+      xp: lv2Threshold,
+      xpTotal: lv2Threshold,
+      rewardGranted: true,
+      rewardMoney: 500_000,
+      rewardMailId: 'm2',
+      mailVersion: 1,
+    });
+    const outcome = await pending;
+    expect(outcome.ok).toBe(false);
+    expect(session.getState().level).toBe(1);
+    expect(onLevelUpSuccess).not.toHaveBeenCalled();
+  });
+
+  it('回归 #12-game：level.up 与 mail.* 错误返回中文文案且联动 StartFlow 全局维护条/切屏/强更', async () => {
+    const lv2Threshold = BALANCE_CONFIG_V1.experience.levelThresholds[1];
+    const city = makeBootstrapCity({ level: 1, xp: lv2Threshold, xpTotal: lv2Threshold });
+    const nextLevelError = { code: 'MAINTENANCE', maintenanceUntil: '19:00' };
+    let nextMailError = { code: 'SESSION_EXPIRED' };
+
+    const callGame = vi.fn((req: { action: string }) => {
+      if (req.action === 'enter') {
+        return Promise.resolve(makeEnterEnvelope(city, 'sess-err'));
+      }
+      if (req.action === 'level.up') {
+        return Promise.resolve({
+          ok: false,
+          code: nextLevelError.code,
+          requestId: 'req-lv-err',
+          maintenanceUntil: nextLevelError.maintenanceUntil,
+        });
+      }
+      return Promise.resolve({
+        ok: false,
+        code: nextMailError.code,
+        requestId: 'req-mail-err',
+      });
+    });
+
+    const client = createGameClient({
+      callGame,
+      downloadTerrain: vi.fn(() => Promise.resolve(makeEncodedTerrainBytes(true))),
+    });
+    const flow = createStartFlow({
+      client,
+      storage: createMemoryKv(),
+      now: () => BASE_TIME,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+    await flow.start();
+
+    const levelCtrl = flow.getLevelController();
+    const mailCtrl = flow.getMailController();
+    const syncCtrl = flow.getSyncController();
+    expect(levelCtrl && mailCtrl && syncCtrl).toBeTruthy();
+    if (!levelCtrl || !mailCtrl || !syncCtrl) return;
+
+    // 1) level.up 返回 MAINTENANCE -> 中文提示不裸露错误码/reqId，且联动 N3 维护态
+    const maintRes = await levelCtrl.requestLevelUp();
+    expect(maintRes.ok).toBe(false);
+    const maintMsg = maintRes.ok ? '' : maintRes.message;
+    expect(maintMsg).toContain('服务器维护中');
+    expect(maintMsg).not.toContain('MAINTENANCE');
+    expect(maintMsg).not.toContain('req-lv-err');
+    expect(syncCtrl.getStatus().connectionStatus).toBe('maintenance');
+    expect(syncCtrl.getStatus().maintenanceUntil).toBe('19:00');
+
+    // 2) mail.list 返回 CLIENT_OUTDATED -> 触发 required 更新浮层
+    nextMailError = { code: 'CLIENT_OUTDATED' };
+    syncCtrl.setExternalConnectionStatus('online');
+    await mailCtrl.refreshMails();
+    expect(flow.store.get().updateOverlay).toBe('required');
+    expect(flow.store.get().updateReason).toBe('client_outdated');
+
+    // 3) mail.claimReward 返回 SESSION_EXPIRED -> 切到 session_conflict 且文案为中文
+    nextMailError = { code: 'SESSION_EXPIRED' };
+    const claimRes = await mailCtrl.claimLevelReward('m1');
+    expect(claimRes.ok).toBe(false);
+    const claimMsg = claimRes.ok ? '' : claimRes.message;
+    expect(claimMsg).toBe('已在另一台设备上打开');
+    expect(claimMsg).not.toContain('req-mail-err');
+    expect(flow.store.get().screen).toBe('session_conflict');
+    flow.dispose();
+  });
+
+  it('回归 #14-game、#15 & #19e：mailVersion 失败可重试、旧 listMails 不覆盖新领奖/已读、notifyOnline 解锁并采信服务端权威计数', async () => {
+    const session = createCitySimSession({
+      terrain: makeFlatTerrain(),
+      level: 2,
+      money: 1_000_000,
+    });
+    addLocalMail(session.getState(), createMoneyNegativeLocalMail(BASE_TIME + 100, 1));
+    addLocalMail(session.getState(), createMoneyNegativeLocalMail(BASE_TIME + 200, 2));
+
+    const rewardPending: MailItem = {
+      id: 'reward_1',
+      category: 'pending',
+      kind: 'level_reward',
+      payload: { level: 2, money: 500_000 },
+      createdAt: BASE_TIME,
+      readAt: null,
+      resolvedAt: null,
+      expiresAt: null,
+      rewardClaimed: false,
+    };
+    const serverNotice: MailItem = {
+      id: 'notice_1',
+      category: 'notice',
+      kind: 'announcement',
+      payload: { title: '公告', body: '内容' },
+      createdAt: BASE_TIME,
+      readAt: null,
+      resolvedAt: null,
+      expiresAt: null,
+    };
+
+    let listCall = 0;
+    let resolveStaleList!: (res: Awaited<ReturnType<GameClient['listMails']>>) => void;
+    const listMails = vi.fn<GameClient['listMails']>(() => {
+      listCall += 1;
+      if (listCall === 1) {
+        return Promise.reject(new GameClientError({ kind: 'timeout', message: 'timeout' }));
+      }
+      if (listCall === 2) {
+        // 截断列表：仅返回 1 条待处理与 1 条服务端通知，但服务端权威计数分别为 12 与 8
+        return Promise.resolve({
+          serverTime: BASE_TIME + 1_000,
+          items: [rewardPending, serverNotice],
+          pendingCount: 12,
+          unreadNoticeCount: 8,
+          mailVersion: 2,
+        });
+      }
+      if (listCall === 3) {
+        return new Promise((resolve) => {
+          resolveStaleList = resolve;
+        });
+      }
+      if (listCall === 4) {
+        return Promise.resolve({
+          serverTime: BASE_TIME + 3_000,
+          items: [
+            {
+              ...rewardPending,
+              readAt: BASE_TIME + 2_000,
+              resolvedAt: BASE_TIME + 2_000,
+              rewardClaimed: true,
+            },
+            { ...serverNotice, readAt: BASE_TIME + 2_500 },
+          ],
+          pendingCount: 11,
+          unreadNoticeCount: 7,
+          mailVersion: 4,
+        });
+      }
+      if (listCall === 5) {
+        return Promise.reject(new GameClientError({ kind: 'timeout', message: 'timeout2' }));
+      }
+      return Promise.resolve({
+        serverTime: BASE_TIME + 4_000,
+        items: [
+          {
+            ...rewardPending,
+            readAt: BASE_TIME + 2_000,
+            resolvedAt: BASE_TIME + 2_000,
+            rewardClaimed: true,
+          },
+          { ...serverNotice, readAt: BASE_TIME + 2_500 },
+        ],
+        pendingCount: 11,
+        unreadNoticeCount: 7,
+        mailVersion: 4,
+      });
+    });
+
+    const claimMailReward = vi.fn<GameClient['claimMailReward']>(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME + 2_000,
+        alreadyClaimed: false,
+        credit: {
+          id: 'c_r1',
+          seq: 1,
+          source: 'level_reward',
+          sourceId: 'reward_1',
+          amount: 500_000,
+          gameDate: 1,
+          createdAt: BASE_TIME + 2_000,
+        },
+        mail: {
+          ...rewardPending,
+          readAt: BASE_TIME + 2_000,
+          resolvedAt: BASE_TIME + 2_000,
+          rewardClaimed: true,
+        },
+        mailVersion: 3,
+      }),
+    );
+    const markMailsRead = vi.fn<GameClient['markMailsRead']>(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME + 2_500,
+        updatedIds: ['notice_1'],
+        mailVersion: 4,
+      }),
+    );
+
+    const ctrl = createMailController({
+      session,
+      client: { listMails, markMailsRead, claimMailReward },
+      getIsOnline: () => true,
+      now: () => BASE_TIME,
+    });
+
+    // 1) #14-game：首次 observeMailVersion(2) 超时失败 -> 不推进水位线 -> 再次 observeMailVersion(2) 仍会重试并成功
+    await ctrl.observeMailVersion(2);
+    expect(ctrl.getMailViewModel().isOffline).toBe(true);
+    expect(ctrl.getMailViewModel().errorMessage).toBe('网络连接不稳定，请稍后重试');
+    await ctrl.observeMailVersion(2);
+    expect(listMails).toHaveBeenCalledTimes(2);
+
+    // 2) #19e：采信服务端权威计数（pendingCount=12，unreadNoticeCount = 8 + 2 本地 = 10）
+    const loadedVm = ctrl.getMailViewModel();
+    expect(loadedVm.pendingCount).toBe(12);
+    expect(loadedVm.unreadNoticeCount).toBe(10);
+
+    // 3) #14-game 写操作屏障：listMails #3 在途期间完成领奖与标已读 -> 旧回包到达时丢弃，不覆写回未领/未读，并触发新鲜刷新 #4
+    const staleRefresh = ctrl.refreshMails();
+    await ctrl.claimLevelReward('reward_1');
+    expect(ctrl.getMailViewModel().pendingCount).toBe(11);
+    await ctrl.markNoticeRead('notice_1');
+    expect(ctrl.getMailViewModel().unreadNoticeCount).toBe(9);
+
+    resolveStaleList({
+      serverTime: BASE_TIME + 1_500,
+      items: [rewardPending, serverNotice],
+      pendingCount: 12,
+      unreadNoticeCount: 8,
+      mailVersion: 2,
+    });
+    await staleRefresh;
+    await vi.waitFor(() => {
+      expect(listMails).toHaveBeenCalledTimes(4);
+    });
+    expect(ctrl.getMailViewModel().pendingItems[0]?.isClaimed).toBe(true);
+    expect(ctrl.getMailViewModel().pendingCount).toBe(11);
+    expect(ctrl.getMailViewModel().unreadNoticeCount).toBe(9);
+
+    // 4) #15：有缓存列表时一次超时标 isOffline 且保留 errorMessage，网络恢复后 notifyOnline() 自动解锁并刷新
+    await ctrl.refreshMails();
+    expect(ctrl.getMailViewModel().isOffline).toBe(true);
+    expect(ctrl.getMailViewModel().errorMessage).toBe('网络连接不稳定，请稍后重试');
+    await ctrl.notifyOnline();
+    expect(ctrl.getMailViewModel().isOffline).toBe(false);
+    expect(ctrl.getMailViewModel().errorMessage).toBeNull();
+    expect(listMails).toHaveBeenCalledTimes(6);
+  });
+
+  it('回归 #17：在途 city.sync 旧回包不覆盖用户在 C1 刚调整的新税率', async () => {
+    const city = makeBootstrapCity();
+    let resolveFirstSync!: (res: unknown) => void;
+    let syncCall = 0;
+
+    const callGame = vi.fn((req: { action: string }) => {
+      if (req.action === 'enter') {
+        return Promise.resolve(makeEnterEnvelope(city, 'sess-tax'));
+      }
+      if (req.action === 'city.sync') {
+        syncCall += 1;
+        if (syncCall === 1) {
+          return new Promise((resolve) => {
+            resolveFirstSync = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          requestId: 'r-sync-2',
+          data: {
+            serverTime: BASE_TIME + 2_000,
+            syncSeq: 3,
+            adjustDelta: 0,
+            adjustPending: 0,
+            cityInbox: {
+              creditSeq: 1,
+              portsVersion: 0,
+              mailVersion: 0,
+              adjustFlag: false,
+              tollPending: 0,
+            },
+            newCredits: [],
+            adResults: [],
+            freeGrantRemaining: {},
+            gameDate: 1,
+            immediateOpResults: [],
+            syncIntervalSec: 120,
+            taxByClass: {
+              residential: 'high',
+              commercial: 'high',
+              industrial: 'high',
+              agricultural: 'high',
+            },
+          },
+        });
+      }
+      throw new Error(`unexpected action: ${req.action}`);
+    });
+
+    const client = createGameClient({
+      callGame,
+      downloadTerrain: vi.fn(() => Promise.resolve(makeEncodedTerrainBytes(true))),
+    });
+    const flow = createStartFlow({
+      client,
+      storage: createMemoryKv(),
+      now: () => BASE_TIME,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+    await flow.start();
+
+    const syncCtrl = flow.getSyncController();
+    const econCtrl = flow.getEconomyController();
+    const sim = flow.getCitySimSession();
+    expect(syncCtrl).not.toBeNull();
+    expect(econCtrl).not.toBeNull();
+    expect(sim).not.toBeNull();
+    if (!syncCtrl || !econCtrl || !sim) return;
+
+    // 发起第 1 批同步（携带旧 normal 税率），在途期间玩家在 C1 把税率调高为 high
+    const firstSync = syncCtrl.syncNow();
+    econCtrl.setTaxTier('all', 'high');
+    expect(syncCtrl.hasPendingTaxChange()).toBe(true);
+    expect(sim.getTaxRates().residential).toBe('high');
+
+    // 第 1 批回包带旧 normal 税率：因为本地存在待上报的新税率，不得覆盖回 normal
+    resolveFirstSync({
+      ok: true,
+      requestId: 'r-sync-1',
+      data: {
+        serverTime: BASE_TIME + 1_000,
+        syncSeq: 2,
+        adjustDelta: 0,
+        adjustPending: 0,
+        cityInbox: {
+          creditSeq: 1,
+          portsVersion: 0,
+          mailVersion: 0,
+          adjustFlag: false,
+          tollPending: 0,
+        },
+        newCredits: [],
+        adResults: [],
+        freeGrantRemaining: {},
+        gameDate: 1,
+        immediateOpResults: [],
+        syncIntervalSec: 120,
+        taxByClass: {
+          residential: 'normal',
+          commercial: 'normal',
+          industrial: 'normal',
+          agricultural: 'normal',
+        },
+      },
+    });
+    await firstSync;
+    expect(sim.getTaxRates().residential).toBe('high');
+
+    // 第 2 批同步把 high 税率上报完毕后，队列清空且状态保持 high
+    await syncCtrl.syncNow();
+    expect(syncCtrl.hasPendingTaxChange()).toBe(false);
+    expect(sim.getTaxRates().residential).toBe('high');
+    flow.dispose();
+  });
+
+  it('回归 #19a-game：buildCatalogSnapshot 在内陆城（coastal=false）过滤国际港且不挂“新”标签', () => {
+    const session = createCitySimSession({
+      terrain: makeFlatTerrain(),
+      climate: 'temperate',
+      coastal: false,
+      level: 10,
+      money: 5_000_000,
+    });
+    const state = session.getState();
+    state.seenNewTags.add('domestic_airport');
+    state.seenNewTags.add('international_airport');
+
+    const inland = buildCatalogSnapshot(state, 'temperate', BALANCE_CONFIG_V1, BASE_TIME, false);
+    expect(inland.items.some((item) => item.id === 'international_port')).toBe(false);
+    expect(inland.itemsByCategory.hubs.some((item) => item.id === 'international_port')).toBe(
+      false,
+    );
+    expect(inland.categories.find((c) => c.id === 'hubs')?.hasNew).toBe(false);
+
+    const coastal = buildCatalogSnapshot(state, 'temperate', BALANCE_CONFIG_V1, BASE_TIME, true);
+    const portCard = coastal.itemsByCategory.hubs.find((item) => item.id === 'international_port');
+    expect(portCard).toBeDefined();
+    expect(portCard?.isNew).toBe(true);
+    expect(coastal.categories.find((c) => c.id === 'hubs')?.hasNew).toBe(true);
   });
 });

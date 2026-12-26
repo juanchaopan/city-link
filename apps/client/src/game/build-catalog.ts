@@ -160,6 +160,8 @@ interface StaticCatalogDef {
   readonly facilityLevel?: number;
   /** 这张卡片造的是哪种线路；用来判断条数上限。 */
   readonly transitMode?: TransitMode;
+  /** 仅沿海城市可展示（如国际港）。 */
+  readonly coastalOnly?: boolean;
   readonly autoDataView?: DataViewMode;
   readonly autoServiceSubMode?: ServiceViewSubMode;
   readonly resolveMeta: (config: BalanceConfig) => CatalogMeta;
@@ -465,6 +467,7 @@ const TRANSIT_HUB_PARK_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     name: '国际港',
     unlockLevel: 10,
     unitLabel: '座',
+    coastalOnly: true,
     resolveMeta: (c) => c.money.hubs.internationalPort,
   },
   {
@@ -617,21 +620,24 @@ function buildRewardItem(
   };
 }
 
-/** 按当前城市等级、气候、已建奖励建筑与 `seenNewTags` 生成建造托盘完整目录。 */
+/** 按当前城市等级、气候、是否沿海、已建奖励建筑与 `seenNewTags` 生成建造托盘完整目录。 */
 export function buildCatalogSnapshot(
   state: CitySimState,
   climate: Climate,
   config: BalanceConfig,
   simNowMs: number,
+  coastal = true,
 ): {
   readonly categories: readonly BuildCategoryMeta[];
   readonly items: readonly BuildCatalogItem[];
   readonly itemsByCategory: Readonly<Record<BuildCategoryId, readonly BuildCatalogItem[]>>;
   readonly hasAnyNew: boolean;
 } {
-  const items: BuildCatalogItem[] = STATIC_CATALOG_DEFS.map((def) =>
-    buildStaticItem(def, state, config),
-  );
+  const items: BuildCatalogItem[] = [];
+  for (const def of STATIC_CATALOG_DEFS) {
+    if (def.coastalOnly && !coastal) continue;
+    items.push(buildStaticItem(def, state, config));
+  }
   for (const reward of config.map.rewardBuildings) {
     if (reward.climate !== 'all' && reward.climate !== climate) continue;
     items.push(buildRewardItem(reward, state, config, simNowMs));

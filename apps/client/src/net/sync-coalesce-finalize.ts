@@ -153,38 +153,19 @@ function resolvePoliciesToPreserve<TBatch extends CoalesceableQueuedBatch>(param
   };
 }
 
-function shouldPatchPolicyField(
-  incoming: object | undefined,
-  existing: object | undefined,
-  forceApply: boolean,
-): boolean {
-  if (!incoming) return false;
-  return forceApply || existing !== undefined;
-}
-
-function patchBatchPolicies<TBatch extends SyncPolicyFields>(
+function applyPoliciesToBatch<TBatch extends SyncPolicyFields>(
   batch: TBatch,
   policies: SyncPolicyFields,
-  isTail: boolean,
-  isSafe: boolean,
 ): TBatch {
-  const canApply = isTail || isSafe;
-  if (!canApply) return batch;
-  const nextBudget = shouldPatchPolicyField(policies.budgetByService, batch.budgetByService, isTail)
-    ? policies.budgetByService
-    : undefined;
-  const nextTax = shouldPatchPolicyField(policies.taxByClass, batch.taxByClass, isTail)
-    ? policies.taxByClass
-    : undefined;
-  if (!nextBudget && !nextTax) return batch;
+  if (!policies.budgetByService && !policies.taxByClass) return batch;
   return {
     ...batch,
-    ...(nextBudget ? { budgetByService: { ...nextBudget } } : {}),
-    ...(nextTax ? { taxByClass: { ...nextTax } } : {}),
+    ...(policies.budgetByService ? { budgetByService: { ...policies.budgetByService } } : {}),
+    ...(policies.taxByClass ? { taxByClass: { ...policies.taxByClass } } : {}),
   };
 }
 
-/** 将最新的预算/税率档位挂载到队列最后一个可改批次，并覆盖其前方已携带对应字段的可改批次。 */
+/** 将最新的预算/税率档位挂载到队列最后一个可改批次，不向前倒灌覆盖前置批次的历史政策。 */
 export function applyPoliciesToSafeTail<TBatch extends SyncPolicyFields>(
   queue: TBatch[],
   policies: SyncPolicyFields,
@@ -205,7 +186,7 @@ export function applyPoliciesToSafeTail<TBatch extends SyncPolicyFields>(
     return { queue, attached: false };
   }
   const next = queue.map((batch, i) =>
-    patchBatchPolicies(batch, policies, i === tailIdx, Boolean(safeFlags[i])),
+    i === tailIdx ? applyPoliciesToBatch(batch, policies) : batch,
   );
   return { queue: next, attached: true };
 }
@@ -218,6 +199,8 @@ const STRIPPED_BUDGET_DRAFT_KEYS = new Set([
   'immediateOps',
   'rolledBackForestTiles',
   'keptCharges',
+  'budgetByService',
+  'taxByClass',
 ]);
 
 const EMPTY_MONEY = {
@@ -274,13 +257,18 @@ function preservePolicies<
   if (!input.targetRemoved) {
     return { queue, remainingDraft: buildPolicyOnlyRemainingDraft(input.draft, policies) };
   }
-  const policyOnlyBatch: TBatch = {
-    ...input.target,
+  const strippedTarget = Object.fromEntries(
+    Object.entries(input.target).filter(
+      ([key]) => key !== 'budgetByService' && key !== 'taxByClass',
+    ),
+  );
+  const policyOnlyBatch = {
+    ...strippedTarget,
     ...EMPTY_MONEY,
     changes: createEmptySyncChanges(),
     ...(policies.budgetByService ? { budgetByService: { ...policies.budgetByService } } : {}),
     ...(policies.taxByClass ? { taxByClass: { ...policies.taxByClass } } : {}),
-  };
+  } as TBatch;
   return { queue: [...queue, policyOnlyBatch], remainingDraft: null };
 }
 

@@ -7,6 +7,7 @@ import type {
 import { createMemoryServer } from '@city-link/server/memory';
 import {
   BALANCE_CONFIG_V1,
+  CONFIG_VERSION,
   createEmptyVerifiedState,
   createInitialCitySave,
   encodeCitySave,
@@ -1719,8 +1720,126 @@ describe('SyncController 城市同步主控器', () => {
     await controller.syncNow();
 
     expect(sent).toHaveLength(3);
-    expect(sent[1]?.budgetByService).toEqual(budgetFinal);
+    expect(sent[1]?.budgetByService).toEqual(budgetHigh);
     expect(sent[2]?.budgetByService).toEqual(budgetFinal);
+    controller.dispose();
+  });
+
+  it('回归 #3：单条跳号 PendingCredit 不提前推过空洞，自动补拉中间入账且不重复加钱', async () => {
+    const credit2: PendingCredit = {
+      id: 'c_2',
+      seq: 2,
+      source: 'toll',
+      sourceId: 't_2',
+      amount: 200_000,
+      gameDate: 1,
+      createdAt: 1_700_000_001_000,
+    };
+    const credit3: PendingCredit = {
+      id: 'c_3',
+      seq: 3,
+      source: 'level_reward',
+      sourceId: 'level_reward_p1_2',
+      amount: 500_000,
+      gameDate: 1,
+      createdAt: 1_700_000_002_000,
+    };
+
+    let resolveGapFetch!: (res: {
+      serverTime: number;
+      credits: PendingCredit[];
+      latestSeq: number;
+    }) => void;
+    const listCredits = vi.fn(
+      () =>
+        new Promise<{ serverTime: number; credits: PendingCredit[]; latestSeq: number }>(
+          (resolve) => {
+            resolveGapFetch = resolve;
+          },
+        ),
+    );
+    const controller = createSyncController({
+      cityId: 'p1_credit_gap',
+      sessionId: 'sess-gap',
+      syncSeq: 0,
+      money: 1_000_000,
+      creditsApplied: 1,
+      client: { syncCity: vi.fn(), listCredits },
+      kvStorage: createTestKv(),
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    // 收到跳号 seq=3（缺 seq=2）：立即入账 500_000，但水位线仍停在 1，并异步触发补拉 afterSeq=1
+    expect(controller.applyExternalCredit(credit3, true)).toBe(500_000);
+    expect(controller.getStatus().creditsApplied).toBe(1);
+    expect(controller.getStatus().money).toBe(1_500_000);
+    expect(listCredits).toHaveBeenCalledTimes(1);
+    expect(listCredits).toHaveBeenCalledWith({ cityId: 'p1_credit_gap', afterSeq: 1 });
+
+    // 重复收到 seq=3 不得重复加钱
+    expect(controller.applyExternalCredit(credit3, true)).toBe(0);
+    expect(controller.getStatus().money).toBe(1_500_000);
+
+    // 补拉返回 [seq=2, seq=3]：仅补入 seq=2 (+200_000)，不重复加 seq=3，水位线安全推进到 3
+    resolveGapFetch({ serverTime: 1_700_000_003_000, credits: [credit2, credit3], latestSeq: 3 });
+    await vi.waitFor(() => {
+      expect(controller.getStatus().creditsApplied).toBe(3);
+    });
+    expect(controller.getStatus().money).toBe(1_700_000);
+    controller.dispose();
+  });
+
+  it('回归 #17：rebuildBaseline 先发布最新快照再调用 onBaselineLoaded，回调内读取 getStatus 已对齐新基线', async () => {
+    const save = createInitialCitySave({
+      configVersion: CONFIG_VERSION,
+      saveSeq: 5,
+      money: 2_000_000,
+      creditsApplied: 2,
+    });
+    const encoded = encodeCitySave(save);
+    const credit3: PendingCredit = {
+      id: 'c_base_3',
+      seq: 3,
+      source: 'toll',
+      sourceId: 't_3',
+      amount: 150_000,
+      gameDate: 2,
+      createdAt: 1_700_000_010_000,
+    };
+    const seenInCallback: { money: number; creditsApplied: number }[] = [];
+
+    const controller = createSyncController({
+      cityId: 'p1_baseline_order',
+      sessionId: 'sess-base',
+      syncSeq: 6,
+      money: 500_000,
+      creditsApplied: 0,
+      saveFile: 'saves/p1_baseline_order/full.ctsv.gz',
+      saveSeq: 5,
+      needsBaselineRebuild: true,
+      client: {
+        syncCity: vi.fn(() => Promise.resolve(makeSyncResult({ syncSeq: 7 }))),
+        listCredits: vi.fn(() =>
+          Promise.resolve({ serverTime: 1_700_000_011_000, credits: [credit3], latestSeq: 3 }),
+        ),
+      },
+      kvStorage: createTestKv(),
+      cloudStorage: {
+        uploadCloudFile: vi.fn(() => Promise.resolve('saves/p1_baseline_order/full.ctsv.gz')),
+        downloadCloudFile: vi.fn(() => Promise.resolve(encoded.bytes)),
+      },
+      onBaselineLoaded: () => {
+        const snap = controller.getStatus();
+        seenInCallback.push({ money: snap.money, creditsApplied: snap.creditsApplied });
+      },
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    const ok = await controller.rebuildBaseline();
+    expect(ok).toBe(true);
+    expect(seenInCallback).toEqual([{ money: 2_150_000, creditsApplied: 3 }]);
     controller.dispose();
   });
 });

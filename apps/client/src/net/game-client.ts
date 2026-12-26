@@ -140,6 +140,37 @@ function formatServerMessage(code: ErrorCode, requestId: string): string {
   return `${code} (${requestId})`;
 }
 
+const USER_FACING_SERVER_ERROR_MESSAGES: Readonly<Partial<Record<ErrorCode, string>>> = {
+  MAINTENANCE: '服务器维护中，请稍后再试',
+  SESSION_EXPIRED: '已在另一台设备上打开',
+  CITY_ENDED: '城市已结束',
+  RATE_LIMITED: '操作太频繁，请稍后再试',
+  CLIENT_OUTDATED: '版本过旧，请重启更新后再试',
+  CONFIG_OUTDATED: '游戏配置已更新，请重启后再试',
+  ACCOUNT_RESTRICTED: '当前账号状态受限',
+  SYNC_CONFLICT: '数据同步冲突，请稍后重试',
+  NOT_FOUND: '未找到对应数据，请刷新重试',
+  UNAUTHORIZED: '登录状态已失效，请重新进入',
+  INTERNAL: '服务器开小差了，请稍后重试',
+};
+
+/** 将结构化客户端错误映射为面向玩家的简体中文提示，绝不裸露英文错误码或 requestId。 */
+export function formatUserFacingError(
+  error: GameClientError,
+  fallback = '操作失败，请稍后重试',
+): string {
+  if (error.kind === 'network' || error.kind === 'timeout') {
+    return '网络连接不稳定，请稍后重试';
+  }
+  if (error.kind === 'server' && error.code !== undefined) {
+    if (error.code === 'MAINTENANCE' && error.maintenanceUntil) {
+      return `服务器维护中，预计 ${error.maintenanceUntil} 结束`;
+    }
+    return USER_FACING_SERVER_ERROR_MESSAGES[error.code] ?? fallback;
+  }
+  return fallback;
+}
+
 async function withTimeout<T>(task: Promise<T>, timeoutMs: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<never>((_resolve, reject) => {

@@ -16,7 +16,12 @@ import {
   markSeenNewTag,
   updateXpLevelMilestones,
 } from '@city-link/sim';
-import { type GameClient, type GameClientError, toGameClientError } from '../net/game-client';
+import {
+  formatUserFacingError,
+  type GameClient,
+  type GameClientError,
+  toGameClientError,
+} from '../net/game-client';
 import {
   type BuildCatalogItem,
   type BuildCategoryId,
@@ -98,6 +103,7 @@ export interface LevelControllerOptions {
   readonly getContext: () => LevelContext;
   readonly saveManager?: { markDirty(): void };
   readonly onLevelUpSuccess?: (outcome: RequestLevelUpSuccess) => void;
+  readonly onServerError?: (error: GameClientError) => void;
   readonly now?: () => number;
 }
 
@@ -108,6 +114,7 @@ export interface LevelController {
   markItemNewTagSeen(targetId: string): boolean;
   hasCategoryUnseenNewTag(category: BuildCategoryId): boolean;
   hasAnyUnseenNewTag(): boolean;
+  dispose(): void;
 }
 
 function normalizeTargetId(targetId: string): string {
@@ -172,7 +179,13 @@ function resolveItemUnlockState(
   const climate = session.getClimate();
   const coastal = getContext().coastal !== false;
   const normalized = normalizeTargetId(rawTargetId);
-  const catalog = buildCatalogSnapshot(state, climate, session.getConfig(), options.now?.() ?? 0);
+  const catalog = buildCatalogSnapshot(
+    state,
+    climate,
+    session.getConfig(),
+    options.now?.() ?? 0,
+    coastal,
+  );
   const catalogItem = catalog.items.find((item) => item.id === normalized);
   const unlockDef = getUnlockRequirement(normalized);
 
@@ -240,7 +253,13 @@ function collectNewUnseenTagsAtLevel(
   const { session } = options;
   const state = session.getState();
   const climate = session.getClimate();
-  const catalog = buildCatalogSnapshot(state, climate, session.getConfig(), options.now?.() ?? 0);
+  const catalog = buildCatalogSnapshot(
+    state,
+    climate,
+    session.getConfig(),
+    options.now?.() ?? 0,
+    coastal,
+  );
   const tags: string[] = [];
   const added = new Set<string>();
 
@@ -370,10 +389,17 @@ function applyLevelUpResultToSession(
   };
 }
 
+function isLevelControllerDisposed(stateRef: { readonly disposed: boolean }): boolean {
+  return stateRef.disposed;
+}
+
 async function runLevelUpRequest(
   options: LevelControllerOptions,
-  stateRef: { isUpgrading: boolean },
+  stateRef: { isUpgrading: boolean; disposed: boolean },
 ): Promise<RequestLevelUpOutcome> {
+  if (isLevelControllerDisposed(stateRef)) {
+    return { ok: false, reason: 'error', message: '升级控制器已销毁' };
+  }
   const ctx = options.getContext();
   const check = checkUpgradePreconditions(options, ctx, stateRef.isUpgrading);
   if (!check.ok) return check;
@@ -384,12 +410,24 @@ async function runLevelUpRequest(
       cityId: ctx.cityId,
       sessionId: check.sessionId,
     });
+    if (isLevelControllerDisposed(stateRef)) {
+      return { ok: false, reason: 'error', message: '升级控制器已销毁' };
+    }
     const outcome = applyLevelUpResultToSession(options, result, ctx.coastal !== false);
     options.onLevelUpSuccess?.(outcome);
     return outcome;
   } catch (rawError) {
     const error = toGameClientError(rawError, '升级失败，请稍后重试');
-    return { ok: false, reason: 'error', message: error.message, error };
+    if (isLevelControllerDisposed(stateRef)) {
+      return { ok: false, reason: 'error', message: '升级控制器已销毁' };
+    }
+    options.onServerError?.(error);
+    return {
+      ok: false,
+      reason: 'error',
+      message: formatUserFacingError(error, '升级失败，请稍后重试'),
+      error,
+    };
   } finally {
     stateRef.isUpgrading = false;
   }
@@ -412,13 +450,14 @@ function markNewTagSeenForOptions(options: LevelControllerOptions, targetId: str
 
 /** 创建城市等级、联网升级与十级解锁控制器。 */
 export function createLevelController(options: LevelControllerOptions): LevelController {
-  const stateRef = { isUpgrading: false };
+  const stateRef = { isUpgrading: false, disposed: false };
   const readCatalog = () =>
     buildCatalogSnapshot(
       options.session.getState(),
       options.session.getClimate(),
       options.session.getConfig(),
       options.now?.() ?? 0,
+      options.getContext().coastal !== false,
     );
   const hasUnseenInItems = (items: readonly BuildCatalogItem[]): boolean => {
     const state = options.session.getState();
@@ -437,5 +476,9 @@ export function createLevelController(options: LevelControllerOptions): LevelCon
     hasCategoryUnseenNewTag: (category) =>
       hasUnseenInItems(readCatalog().itemsByCategory[category]),
     hasAnyUnseenNewTag: () => hasUnseenInItems(readCatalog().items),
+    dispose() {
+      stateRef.disposed = true;
+      stateRef.isUpgrading = false;
+    },
   };
 }

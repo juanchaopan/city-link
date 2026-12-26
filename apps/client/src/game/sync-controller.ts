@@ -153,6 +153,7 @@ export interface SyncController {
   }): void;
   recordBudgetByServiceChange(budget: BudgetByService): void;
   recordTaxByClassChange(taxByClass: TaxRateByClass): void;
+  hasPendingTaxChange(): boolean;
   recordLocalXpAccrual(xpDelta: number): void;
   applyExternalCredit(credit: PendingCredit, smooth?: boolean): number;
   syncNow(input?: LocalSyncInput): Promise<void>;
@@ -185,6 +186,8 @@ interface SyncControllerRuntime {
   sessionId: string | null;
   syncSeq: number;
   creditsApplied: number;
+  readonly appliedOutOfOrderSeqs: Set<number>;
+  fetchingCreditGap: boolean;
   syncIntervalSec: number;
   connectionStatus: ConnectionStatus;
   maintenanceUntil?: string;
@@ -307,20 +310,62 @@ function mergeChanges(partial?: Partial<SyncChanges>): SyncChanges {
   };
 }
 
+function advanceContiguousCreditsWatermark(rt: SyncControllerRuntime): void {
+  while (rt.appliedOutOfOrderSeqs.has(rt.creditsApplied + 1)) {
+    rt.creditsApplied += 1;
+    rt.appliedOutOfOrderSeqs.delete(rt.creditsApplied);
+  }
+}
+
+async function fetchMissingCredits(rt: SyncControllerRuntime): Promise<void> {
+  if (isControllerDisposed(rt) || rt.fetchingCreditGap || rt.rebuilding) return;
+  if (rt.appliedOutOfOrderSeqs.size === 0) return;
+  const epoch = rt.lifecycleEpoch;
+  rt.fetchingCreditGap = true;
+  try {
+    const fetched = await fetchAllUnappliedCredits(
+      rt.options.client,
+      rt.options.cityId,
+      rt.creditsApplied,
+      [],
+    );
+    if (isControllerDisposed(rt) || rt.lifecycleEpoch !== epoch) return;
+    const beforeSeq = rt.creditsApplied;
+    const added = applyOrderedCredits(rt, fetched, true, false);
+    if (added !== 0 || rt.creditsApplied !== beforeSeq) {
+      rt.saveManager.markDirty();
+      publishSnapshot(rt);
+    }
+  } catch {
+    // 补拉失败时保留安全水位线，等待后续同步或再次入账补齐。
+  } finally {
+    rt.fetchingCreditGap = false;
+  }
+}
+
 function applyOrderedCredits(
   rt: SyncControllerRuntime,
   credits: readonly PendingCredit[],
   smooth: boolean,
+  triggerGapFill = true,
 ): number {
   const sorted = [...credits].sort((a, b) => a.seq - b.seq);
   let totalAdded = 0;
   for (const credit of sorted) {
-    if (credit.seq <= rt.creditsApplied) continue;
+    if (credit.seq <= rt.creditsApplied || rt.appliedOutOfOrderSeqs.has(credit.seq)) continue;
     totalAdded += credit.amount;
-    rt.creditsApplied = credit.seq;
+    if (credit.seq === rt.creditsApplied + 1) {
+      rt.creditsApplied = credit.seq;
+      advanceContiguousCreditsWatermark(rt);
+    } else {
+      rt.appliedOutOfOrderSeqs.add(credit.seq);
+    }
   }
   if (totalAdded !== 0) {
     rt.smoother.applyDelta(totalAdded, rt.now(), { smooth });
+  }
+  if (triggerGapFill && rt.appliedOutOfOrderSeqs.size > 0) {
+    void fetchMissingCredits(rt);
   }
   return totalAdded;
 }
@@ -534,9 +579,9 @@ async function runBaselineRebuild(
 
     rt.smoother.setImmediate(baseMoney + sum);
     rt.creditsApplied = maxSeq;
+    rt.appliedOutOfOrderSeqs.clear();
     clearPendingLocalTax(rt);
     rt.saveManager.saveLocal(save);
-    rt.options.onBaselineLoaded?.(save);
     rt.queue.clear();
     const { configVersion, creditsApplied } = rt;
     const sentAt = rt.now();
@@ -544,6 +589,7 @@ async function runBaselineRebuild(
       createBaselineRebuildDraft({ cityId, configVersion, creditsApplied, sentAt, save, saveHash }),
     );
     publishSnapshot(rt);
+    rt.options.onBaselineLoaded?.(save);
     await rt.queue.flush();
     return !isRunInvalidated(rt, epoch, requireRunning);
   } catch (rawError) {
@@ -616,6 +662,8 @@ function initControllerRuntime(options: SyncControllerOptions): SyncControllerRu
     sessionId: options.sessionId,
     syncSeq: options.syncSeq,
     creditsApplied: options.creditsApplied,
+    appliedOutOfOrderSeqs: new Set<number>(),
+    fetchingCreditGap: false,
     syncIntervalSec,
     connectionStatus: initialStatus,
     maintenanceUntil: options.initialMaintenance?.until,
@@ -996,6 +1044,9 @@ function createLocalAccrualActions(rt: SyncControllerRuntime) {
     recordTaxByClassChange: (taxByClass: TaxRateByClass) => {
       recordTaxByClassChangeInRuntime(rt, taxByClass);
     },
+    hasPendingTaxChange: () =>
+      rt.pendingTaxByClass !== null ||
+      rt.queue.getPendingBatches().some((batch) => batch.taxByClass !== undefined),
     recordLocalXpAccrual: (xpDelta: number) => {
       recordLocalXpAccrualInRuntime(rt, xpDelta);
     },
