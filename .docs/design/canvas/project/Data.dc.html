@@ -72,7 +72,7 @@ td.f{font-weight:600;white-space:nowrap}
 <h2>定时任务和后台</h2>
 <div class="tw"><table>
 <tr><th>任务</th><th>频率</th><th>做什么</th><th>对应页面</th></tr>
-<tr><td class="f">tick</td><td>每分钟，做满约 40 秒就停</td><td>接口期限的开始、冻结到期和到期判定；地区结算（next_settle_at）；国家汇总；超过 2 分钟没执行的已确认广告；job_queue 的分段任务</td><td>G 系列、B6、K1</td></tr>
+<tr><td class="f">tick</td><td>每分钟，做满 TICK_BUDGET_MS（默认 1.8 秒）就停，没做完的下一分钟接着做</td><td>接口期限的开始、冻结到期和到期判定；地区结算（next_settle_at）；国家汇总；超过 2 分钟没执行的已确认广告；job_queue 的分段任务</td><td>G 系列、B6、K1</td></tr>
 <tr><td class="f">每天 04:00</td><td>每天</td><td>30 天没上线的玩家的城市结束；180 天没上线的玩家的历史城市删除；过期的站内信、过期的数据清理</td><td>K1、J1、H2</td></tr>
 <tr><td class="f">通知任务</td><td>每小时</td><td>按 border_pair 的 next_due_at 查 7 天内要处理的接口；按 city.bankrupt_deadline 查快到期的破产保护；发微信服务通知（每人每天一条，额度只剩一次时留给第 6 天）</td><td>H2、B4</td></tr>
 <tr><td class="f">机器人</td><td>每 30 分钟（GitHub 定时任务）</td><td>内测用，走和玩家一样的规则，统计里排除</td><td>—</td></tr>

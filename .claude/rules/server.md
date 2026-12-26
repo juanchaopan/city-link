@@ -55,7 +55,7 @@ apps/server/src/
 - 函数是无状态的，进程内不保存请求之间的状态，只有带过期时间的配置缓存可以例外。
 - 每个请求写一条结构化日志，带 `requestId`；不打印 openid 以外的个人信息和任何密钥。
 - 配置从云函数环境变量读取，启动时校验。
-- 部署命令不会改函数超时，默认是 3 秒。部署新函数后要在控制台把 `game` 的超时调到 `cloud/config.json` 写的值。
+- `game` 的超时和定时触发器以 `cloud/config.json` 为准，Node 版本和打包目标以 `scripts/expected-function.mjs` 为准（ADR-0020）。部署时按它们核对云端：超时或 Node 版本不一致就停下，不上传代码；定时触发器自动设置。改超时要同时改控制台和 `cloud/config.json`。
 
 ## 测试
 

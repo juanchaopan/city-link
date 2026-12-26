@@ -3,8 +3,9 @@
 // 用法：node scripts/build.mjs [输出目录，默认 dist/game]。输出目录会先清空。
 import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { build } from 'esbuild';
+import { BUNDLE_TARGET, FUNCTION_NAME } from './expected-function.mjs';
 
-const outDir = process.argv[2] ?? 'dist/game';
+const outDir = process.argv[2] ?? `dist/${FUNCTION_NAME}`;
 const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
 
 rmSync(outDir, { recursive: true, force: true });
@@ -16,11 +17,11 @@ await build({
   bundle: true,
   platform: 'node',
   format: 'cjs',
-  target: 'node16',
+  target: BUNDLE_TARGET,
 });
 
 copyFileSync('cloud/config.json', `${outDir}/config.json`);
 writeFileSync(
   `${outDir}/package.json`,
-  `${JSON.stringify({ name: 'game', version, private: true, main: 'index.js' }, null, 2)}\n`,
+  `${JSON.stringify({ name: FUNCTION_NAME, version, private: true, main: 'index.js' }, null, 2)}\n`,
 );

@@ -1,5 +1,5 @@
 {
-  "timeout": 60,
+  "timeout": 3,
   "permissions": {
     "openapi": ["security.msgSecCheck"]
   },

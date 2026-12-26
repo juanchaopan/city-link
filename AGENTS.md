@@ -37,6 +37,8 @@
 | `task test-unit`          | 运行全部组件的 Vitest 单元测试                                               |
 | `task test-visual`        | 在 Playwright 官方 Docker 容器中运行视觉快照回归测试                         |
 | `task test-visual-update` | 在 Playwright 官方 Docker 容器中更新视觉快照基准图                           |
+| `task deploy`             | 部署 `game` 云函数并上传微信体验版，由部署工作流调用                         |
+| `task deploy-check`       | 核对云端 `game` 的运行环境和定时触发器，不改云端                             |
 
 ## 改动如何检查
 
@@ -117,7 +119,7 @@
 ## 发布、部署与完成标准
 
 - **发布**：运行 `/release`，由 `release/<版本号>` PR 更新 `VERSION`、`CHANGELOG.md` 和各包 `version` 字段；该 PR 合并到 `main` 后，`.github/workflows/release.yml` 自动打 `v<版本号>` 标签并创建 GitHub Release。
-- **部署**：本项目无预发布（staging）环境，仅设 `production` 一个部署目标。运行 `/deploy production` 手动触发 `.github/workflows/deploy.yml`，构建并部署 `game` 云函数、上传微信体验版；提审与正式发布由维护者在微信公众平台后台手动完成。
+- **部署**：本项目无预发布（staging）环境，仅设 `production` 一个部署目标。运行 `/deploy production` 手动触发 `.github/workflows/deploy.yml`，由 `task deploy` 核对（不存在时新建）并部署 `game` 云函数、设置定时触发器、上传微信体验版；云端设置不对时停下，不上传代码。云调用权限按 `README.md` 人工核对，提审与正式发布由维护者在微信公众平台后台手动完成。
 - **完成标准**：因为没有预发布环境，一次改动做完的标准是 PR 已 squash 合并到 `main`，且 `main` 上该合并提交的 CI 全部通过。
 
 ## 文档索引

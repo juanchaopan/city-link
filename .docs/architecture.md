@@ -421,7 +421,7 @@ sequenceDiagram
   participant D as 云数据库
   T->>G: tick（每分钟）
   G->>D: 查 next_settle_at 已到的地区
-  loop 每个地区，总共做满约 40 秒就停
+  loop 每个地区，总共做满 TICK_BUDGET_MS（默认 1.8 秒）就停，没做完的下一分钟接着做
     G->>D: 以 next_settle_at 为条件加一个结算周期（租约）
     G->>D: 一次查询读出本地区的 city_summary
     G->>D: 读最新一份 national_demand 和 foreign_market
@@ -503,4 +503,4 @@ sequenceDiagram
 - 10 级以后的内容（摩天楼、高铁）：等级表和配置表按版本扩展。
 - Cocos Creator：ADR-0003 真机验证失败时，`libs/*`、`net` 和服务端可以保留，只换掉 `render`、`ui` 和 `platform`。
 
-Last changed: #33 (2026-12-23)
+Last changed: #76 (2026-12-25)
