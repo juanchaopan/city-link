@@ -247,51 +247,49 @@ function createConnectedBubbleContent(port: BorderPortDisplayItem): BubbleConten
   return { content, width, height: 104 };
 }
 
-/** G6：你修出去的接口气泡（等对方接 / 对空白 + 旧线头小图标）。 */
-function createOutgoingBubbleContent(port: BorderPortDisplayItem): BubbleContentResult {
+function createEmptyOutgoingBubbleContent(port: BorderPortDisplayItem): BubbleContentResult {
   const content = new Container();
   content.label = 'border-bubble-g6';
-  const isEmpty = port.neighborCityId === null;
+  const row = new Container();
+  row.position.set(space.m, space.m);
+  const g = new Graphics();
+  g.circle(11, 11, 9).fill(color.grayLight).stroke({ color: color.grayBorder, width: 1.6 });
+  drawPortKindGlyph(g, port.kind, 11, 11, 0.72);
+  if (port.isLegacyStub) drawLegacyStubIcon(g, 32, 11, 0.95);
+  row.addChild(g);
 
-  if (isEmpty) {
-    const row = new Container();
-    row.position.set(space.m, space.m);
-    const g = new Graphics();
-    g.circle(11, 11, 9).fill(color.grayLight).stroke({ color: color.grayBorder, width: 1.6 });
-    drawPortKindGlyph(g, port.kind, 11, 11, 0.72);
-    if (port.isLegacyStub) {
-      drawLegacyStubIcon(g, 32, 11, 0.95);
-    }
-    row.addChild(g);
-    const titleX = port.isLegacyStub ? 46 : 26;
-    const title = createText(
-      `${formatPortKindLabel(port.kind)} · 空白位置`,
-      { fill: color.ink, fontSize: fontSize.body, fontWeight: 'bold' },
-      false,
-    );
-    title.position.set(titleX, 2);
-    row.addChild(title);
-    content.addChild(row);
+  const title = createText(
+    `${formatPortKindLabel(port.kind)} · 空白位置`,
+    { fill: color.ink, fontSize: fontSize.body, fontWeight: 'bold' },
+    false,
+  );
+  title.position.set(port.isLegacyStub ? 46 : 26, 2);
+  row.addChild(title);
+  content.addChild(row);
 
-    const descW = BUBBLE_MAX_WIDTH - space.m * 2;
-    const desc = createText(
-      port.countdownText,
-      {
-        fill: color.brownMuted,
-        fontSize: fontSize.caption,
-        fontWeight: 'bold',
-        wordWrap: true,
-        breakWords: true,
-        wordWrapWidth: descW,
-      },
-      false,
-    );
-    desc.label = 'border-g6-empty-text';
-    desc.position.set(space.m, 42);
-    content.addChild(desc);
-    return { content, width: BUBBLE_MAX_WIDTH, height: 42 + Math.ceil(desc.height) + space.m };
-  }
+  const desc = createText(
+    port.countdownText,
+    {
+      fill: color.brownMuted,
+      fontSize: fontSize.caption,
+      fontWeight: 'bold',
+      wordWrap: true,
+      breakWords: true,
+      wordWrapWidth: BUBBLE_MAX_WIDTH - space.m * 2,
+    },
+    false,
+  );
+  desc.label = 'border-g6-empty-text';
+  desc.position.set(space.m, 42);
+  content.addChild(desc);
+  return { content, width: BUBBLE_MAX_WIDTH, height: 42 + Math.ceil(desc.height) + space.m };
+}
 
+/** G6：你修出去的接口气泡（等对方接 / 对空白 + 旧线头小图标）。 */
+function createOutgoingBubbleContent(port: BorderPortDisplayItem): BubbleContentResult {
+  if (port.neighborCityId === null) return createEmptyOutgoingBubbleContent(port);
+  const content = new Container();
+  content.label = 'border-bubble-g6';
   const header = buildNeighborKindHeader(port, '⋯');
   header.row.position.set(space.m, space.m);
   content.addChild(header.row);
@@ -302,7 +300,10 @@ function createOutgoingBubbleContent(port: BorderPortDisplayItem): BubbleContent
     false,
   );
   prefix.position.set(space.m, 46);
-  const pill = buildCountdownPill(port.countdownText, {
+  const pillText = port.countdownText.startsWith('对方')
+    ? port.countdownText.slice(2)
+    : port.countdownText;
+  const pill = buildCountdownPill(pillText, {
     isDarkWaiting: port.neighborSide.state !== 'running',
   });
   pill.view.position.set(space.m + Math.ceil(prefix.width) + 6, 42);

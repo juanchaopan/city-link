@@ -1,5 +1,5 @@
 import type { BorderPortKind, EdgeDirection } from '@city-link/protocol';
-import { getBorderTileCoord } from '@city-link/sim';
+import { getBorderTileCoord, SIM_MAP_SIZE, tileXOf, tileYOf } from '@city-link/sim';
 import { decodeSurfaceWater, type TerrainData, WATER_RIVER } from '@city-link/terrain/codec';
 import { Container, Graphics, Text } from 'pixi.js';
 import type { BorderEdgeSummary, BorderPortDisplayItem } from '../game/border-selectors';
@@ -9,6 +9,7 @@ import {
   drawBorderDragWorldOverlay,
   drawBorderPortRing,
   drawBorderSproutIcon,
+  drawBrokenLinkIcon,
   drawCooldownClockIcon,
   drawGatewayFlagIcon,
   drawMainRoadGoldGlow,
@@ -49,7 +50,15 @@ export type {
 const RENDER_FONT = '"Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif';
 const OFFSCREEN_MARGIN = 120;
 const EDGE_MID_OUTWARD_OFFSET = 10;
+const EDGE_BADGE_SCREEN_PAD_X = 8;
+const DRAG_HINT_OFFSET_Y = 30;
 const DEFAULT_FROZEN_PULSE_PHASE = 0.5;
+
+function clampCenterX(x: number, nodeWidth: number, viewportWidth: number): number {
+  const half = Math.ceil(nodeWidth / 2) + EDGE_BADGE_SCREEN_PAD_X;
+  if (half * 2 >= viewportWidth) return Math.round(viewportWidth / 2);
+  return Math.round(Math.max(half, Math.min(viewportWidth - half, x)));
+}
 
 interface EdgeMidBadgeNode {
   readonly edge: EdgeDirection;
@@ -386,6 +395,8 @@ export class BorderOverlay {
   private dragState: BorderDragOverlayState | null = null;
   private connectState: BorderConnectHighlightState | null = null;
   private dragHintBadge: { readonly view: Container; readonly worldPos: WorldPoint } | null = null;
+  private connectBrokenLink: { readonly view: Container; readonly worldPos: WorldPoint } | null =
+    null;
   private animationsEnabled = true;
   private frozenTimeMs: number | null = null;
   private frozenPulsePhase: number | null = null;
@@ -555,14 +566,44 @@ export class BorderOverlay {
     this.dragHintBadge = { view, worldPos: edgeMidOutwardWorld(state.preview.edge) };
   }
 
+  private clearConnectBrokenLink(): void {
+    if (!this.connectBrokenLink) return;
+    this.connectBrokenLink.view.removeFromParent();
+    this.connectBrokenLink.view.destroy({ children: true });
+    this.connectBrokenLink = null;
+  }
+
+  private rebuildConnectBrokenLink(state: BorderConnectHighlightState): void {
+    this.clearConnectBrokenLink();
+    if (state.disconnectedTileIndex == null) return;
+    const rect = state.stubStationRect ?? state.stubRampRect;
+    const tx = rect
+      ? rect.anchorX + Math.floor(rect.width / 2)
+      : tileXOf(state.disconnectedTileIndex, SIM_MAP_SIZE);
+    const ty = rect
+      ? rect.anchorY + Math.floor(rect.depth / 2)
+      : tileYOf(state.disconnectedTileIndex, SIM_MAP_SIZE);
+    const worldPos = tileCenterToWorld(this.terrain, tx, ty);
+    const view = new Container();
+    view.label = 'border-connect-broken-link';
+    const g = new Graphics();
+    drawBrokenLinkIcon(g, 0, -18, 1.15);
+    view.addChild(g);
+    this.dragHintLayer.addChild(view);
+    this.connectBrokenLink = { view, worldPos };
+  }
+
   setConnectHighlight(state: BorderConnectHighlightState | null): void {
     if (this.destroyed) return;
     this.connectState = state;
     if (!state) {
       this.connectWorldGraphics.clear();
+      this.clearConnectBrokenLink();
       return;
     }
     drawBorderConnectWorldOverlay(this.connectWorldGraphics, this.terrain, state);
+    this.rebuildConnectBrokenLink(state);
+    if (this.lastCamera) this.updateScreenLayout(this.lastCamera);
   }
 
   /** 触发某接口接好瞬间 600ms 金色闪光（定格/关闭动效时直接终态实线绿圈）。 */
@@ -648,25 +689,32 @@ export class BorderOverlay {
     if (this.portMarkers.size > 0) this.redrawPortRings();
   }
 
+  private positionAnchoredNode(
+    node: { readonly view: Container; readonly worldPos: WorldPoint } | null,
+    camera: MapCamera,
+    opts: { readonly clampX?: boolean; readonly offsetY?: number } = {},
+  ): void {
+    if (!node) return;
+    const { width, height } = camera.getViewport();
+    const screen = camera.worldToScreen(node.worldPos.x, node.worldPos.y);
+    const vis = isScreenVisible(screen, width, height);
+    node.view.visible = vis;
+    if (!vis) return;
+    const x = opts.clampX ? clampCenterX(screen.x, node.view.width, width) : Math.round(screen.x);
+    node.view.position.set(x, Math.round(screen.y) + (opts.offsetY ?? 0));
+  }
+
   updateScreenLayout(camera: MapCamera): void {
     if (this.destroyed) return;
     this.lastCamera = camera;
     const { width, height } = camera.getViewport();
 
     for (const node of this.edgeBadges.values()) {
-      const screen = camera.worldToScreen(node.worldPos.x, node.worldPos.y);
-      const vis = isScreenVisible(screen, width, height);
-      node.view.visible = vis;
-      if (vis) node.view.position.set(Math.round(screen.x), Math.round(screen.y));
+      this.positionAnchoredNode(node, camera, { clampX: true });
     }
-
     for (const boat of this.riverBoats) {
-      const screen = camera.worldToScreen(boat.worldPos.x, boat.worldPos.y);
-      const vis = isScreenVisible(screen, width, height);
-      boat.view.visible = vis;
-      if (vis) boat.view.position.set(Math.round(screen.x), Math.round(screen.y));
+      this.positionAnchoredNode(boat, camera);
     }
-
     for (const node of this.portMarkers.values()) {
       const screen = camera.worldToScreen(node.worldPos.x, node.worldPos.y);
       const vis = isScreenVisible(screen, width, height);
@@ -675,16 +723,11 @@ export class BorderOverlay {
       node.view.visible = vis;
       if (vis) node.view.position.set(Math.round(screen.x), Math.round(screen.y));
     }
-
-    if (this.dragHintBadge) {
-      const screen = camera.worldToScreen(
-        this.dragHintBadge.worldPos.x,
-        this.dragHintBadge.worldPos.y,
-      );
-      const vis = isScreenVisible(screen, width, height);
-      this.dragHintBadge.view.visible = vis;
-      if (vis) this.dragHintBadge.view.position.set(Math.round(screen.x), Math.round(screen.y));
-    }
+    this.positionAnchoredNode(this.dragHintBadge, camera, {
+      clampX: true,
+      offsetY: DRAG_HINT_OFFSET_Y,
+    });
+    this.positionAnchoredNode(this.connectBrokenLink, camera);
   }
 
   /** 手指 44px 圆内优先命中最近的边界接口（全城档与所有缩放档均响应）。 */
@@ -740,6 +783,7 @@ export class BorderOverlay {
     this.portMarkers.clear();
     this.riverBoats.length = 0;
     this.clearDragHintBadge();
+    this.clearConnectBrokenLink();
     this.worldLayer.destroy({ children: true });
     this.screenLayer.destroy({ children: true });
   }

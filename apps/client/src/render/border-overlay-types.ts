@@ -27,6 +27,7 @@ export interface BorderDragOverlayState {
 export interface BorderConnectHighlightState {
   readonly railStubHighlightTiles?: readonly number[];
   readonly stubRampRect?: FacilityFootprintRect | null;
+  readonly stubStationRect?: FacilityFootprintRect | null;
   readonly disconnectedTileIndex?: number | null;
 }
 

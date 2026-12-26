@@ -317,6 +317,8 @@ function readPendingAckIds(rt: BorderRuntime): readonly number[] {
 function buildViewModel(rt: BorderRuntime, nowMs: number): BorderViewModel {
   const state = rt.options.session.getState();
   const playerId = rt.options.getPlayerId();
+  const isOnline = rt.options.getIsOnline();
+  rt.isOnline = isOnline;
   const hasSeenGuide = playerId ? hasSeenFirstConnectStubGuide(rt.options.storage, playerId) : true;
   const edgeSummaries = selectEdgeSummaries({
     neighbors: rt.neighbors,
@@ -324,7 +326,7 @@ function buildViewModel(rt: BorderRuntime, nowMs: number): BorderViewModel {
     context: {
       nowMs,
       cityLevel: state.level,
-      isOnline: rt.isOnline,
+      isOnline,
       hasSeenFirstConnectGuide: hasSeenGuide,
     },
   });
@@ -334,7 +336,7 @@ function buildViewModel(rt: BorderRuntime, nowMs: number): BorderViewModel {
     pairs: rt.pairs.slice(),
     edgeSummaries,
     isLoading: rt.isLoading,
-    isOnline: rt.isOnline,
+    isOnline,
     errorMessage: rt.errorMessage,
     pendingCancelAckIds: readPendingAckIds(rt),
   };

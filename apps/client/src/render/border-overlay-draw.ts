@@ -499,13 +499,33 @@ export function drawBorderDragWorldOverlay(
   drawDisconnectedMarkerIfNeeded(g, terrain, preview, tipTileIndex);
 }
 
-/** G3 / D4b / G2d 绘制货运站可放高亮格、自动匝道金色发光虚影与断链图标。 */
+function drawStubFootprintGhost(
+  g: Graphics,
+  terrain: TerrainData,
+  rect: FacilityFootprintRect,
+  style: { readonly fillColor: number; readonly strokeColor: number; readonly fillAlpha: number },
+): void {
+  for (let dy = 0; dy < rect.depth; dy += 1) {
+    for (let dx = 0; dx < rect.width; dx += 1) {
+      const pt = tileCenterToWorld(terrain, rect.anchorX + dx, rect.anchorY + dy);
+      traceIsoDiamond(g, pt.x, pt.y, 0.95);
+    }
+  }
+  g.fill({ color: style.fillColor, alpha: style.fillAlpha }).stroke({
+    color: style.strokeColor,
+    width: 2.6,
+    alpha: 1,
+  });
+}
+
+/** G3 / D4b / G2d 绘制货运站可放高亮格、货运站/自动匝道虚影（断链图标由屏幕层置于最前）。 */
 export function drawBorderConnectWorldOverlay(
   g: Graphics,
   terrain: TerrainData,
   input: {
     readonly railStubHighlightTiles?: readonly number[];
     readonly stubRampRect?: FacilityFootprintRect | null;
+    readonly stubStationRect?: FacilityFootprintRect | null;
     readonly disconnectedTileIndex?: number | null;
   },
 ): void {
@@ -527,28 +547,23 @@ export function drawBorderConnectWorldOverlay(
     });
   }
 
-  const ramp = input.stubRampRect;
-  if (ramp) {
-    for (let dy = 0; dy < ramp.depth; dy += 1) {
-      for (let dx = 0; dx < ramp.width; dx += 1) {
-        const pt = tileCenterToWorld(terrain, ramp.anchorX + dx, ramp.anchorY + dy);
-        traceIsoDiamond(g, pt.x, pt.y, 0.95);
-      }
-    }
-    g.fill({ color: BORDER_PALETTE.goldFill, alpha: 0.46 }).stroke({
-      color: BORDER_PALETTE.goldBright,
-      width: 2.6,
-      alpha: 1,
+  if (input.stubRampRect) {
+    drawStubFootprintGhost(g, terrain, input.stubRampRect, {
+      fillColor: BORDER_PALETTE.goldFill,
+      strokeColor: BORDER_PALETTE.goldBright,
+      fillAlpha: 0.46,
     });
   }
-
-  if (input.disconnectedTileIndex != null) {
-    const pt = tileCenterToWorld(
-      terrain,
-      tileXOf(input.disconnectedTileIndex, SIM_MAP_SIZE),
-      tileYOf(input.disconnectedTileIndex, SIM_MAP_SIZE),
-    );
-    drawBrokenLinkIcon(g, pt.x, pt.y - 12, 1.15);
+  if (input.stubStationRect) {
+    drawStubFootprintGhost(g, terrain, input.stubStationRect, {
+      fillColor: BORDER_PALETTE.cyan,
+      strokeColor: BORDER_PALETTE.white,
+      fillAlpha: 0.48,
+    });
+    const cx = input.stubStationRect.anchorX + (input.stubStationRect.width - 1) / 2;
+    const cy = input.stubStationRect.anchorY + (input.stubStationRect.depth - 1) / 2;
+    const center = tileCenterToWorld(terrain, Math.round(cx), Math.round(cy));
+    drawPortKindGlyph(g, 'rail', center.x, center.y - 2, 1.05);
   }
 }
 

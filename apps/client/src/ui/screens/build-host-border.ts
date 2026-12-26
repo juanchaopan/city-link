@@ -298,6 +298,7 @@ function applyRailConnectVisuals(
   const disconnectedTileIndex = plan?.showDisconnectedWarning ? borderTile : null;
   ctx.rt.mapView?.setBorderConnectHighlight({
     ...(railStubHighlightTiles ? { railStubHighlightTiles } : {}),
+    stubStationRect: plan?.stationRect ?? null,
     disconnectedTileIndex,
   });
   ctx.rt.mapView?.setMainRoadHighlightTiles(plan?.mainRoadHighlightTiles ?? []);
