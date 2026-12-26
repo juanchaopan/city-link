@@ -57,7 +57,7 @@ jobs:
         run: |
           umask 077
           printf '%s' "$MINIPROGRAM_PRIVATE_KEY" > "$RUNNER_TEMP/private.key"
-      - run: node scripts/release.mjs
+      - run: task deploy
         env:
           RELEASE_VERSION: ${{ steps.tag.outputs.tag }}
           MINIPROGRAM_PRIVATE_KEY_PATH: ${{ runner.temp }}/private.key

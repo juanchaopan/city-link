@@ -65,3 +65,17 @@ tasks:
     desc: 在 Playwright 容器中更新视觉快照基准图
     cmds:
       - node scripts/visual.mjs --update
+
+  deploy:
+    desc: 部署云函数并上传微信体验版（由部署工作流调用，先运行 task build）
+    preconditions:
+      # 上传工具遇到不存在的目录会上传空代码包，所以先确认构建产物在。
+      - sh: test -f apps/server/dist/game/index.js && test -f apps/client/dist/wx/game.js
+        msg: 没有构建产物，请先运行 task build
+    cmds:
+      - node scripts/release.mjs
+
+  deploy-check:
+    desc: 核对云端云函数的运行环境和定时触发器，不改云端
+    cmds:
+      - node scripts/deploy-check.mjs
