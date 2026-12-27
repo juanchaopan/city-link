@@ -1,5 +1,6 @@
 import {
   MAX_CREDIT_LIST_LIMIT,
+  type BorderPortKind,
   type BudgetByService,
   type CityInbox,
   type CitySyncRequest,
@@ -755,6 +756,19 @@ function buildOfflineClaimDraftIfEligible(params: {
   };
 }
 
+function attachAcceptedOpFields(
+  record: LastBatchImmediateOpRecord,
+  op: ImmediateOp,
+  resolvedConstructionId: number | undefined,
+  constructionCreatedInBatch: boolean | undefined,
+): void {
+  if (resolvedConstructionId !== undefined) {
+    record.constructionId = resolvedConstructionId;
+    if (constructionCreatedInBatch) record.constructionCreatedInBatch = true;
+  }
+  if (op.schemeCost !== undefined) record.schemeCost = op.schemeCost;
+}
+
 function buildImmediateOpRecord(params: {
   op: ImmediateOp;
   side: 'a' | 'b';
@@ -762,19 +776,11 @@ function buildImmediateOpRecord(params: {
   reasonCode?: ImmediateOpReasonCode;
   resolvedHead?: LastBatchImmediateOpRecord['head'];
   resolvedConstructionId?: number;
+  constructionCreatedInBatch?: boolean;
   headSince?: number;
   freezesDeadline?: boolean;
 }): LastBatchImmediateOpRecord {
-  const {
-    op,
-    side,
-    status,
-    reasonCode,
-    resolvedHead,
-    resolvedConstructionId,
-    headSince,
-    freezesDeadline,
-  } = params;
+  const { op, side, status, reasonCode, resolvedHead, headSince, freezesDeadline } = params;
   const record: LastBatchImmediateOpRecord = {
     opId: op.opId,
     type: op.type,
@@ -783,12 +789,16 @@ function buildImmediateOpRecord(params: {
     side,
     status,
   };
-  if (resolvedHead !== undefined) record.head = resolvedHead;
-  else if (op.head !== undefined) record.head = op.head;
+  const head = resolvedHead ?? op.head;
+  if (head !== undefined) record.head = head;
   if (op.cell !== undefined) record.cell = op.cell;
   if (status === 'accepted') {
-    if (resolvedConstructionId !== undefined) record.constructionId = resolvedConstructionId;
-    if (op.schemeCost !== undefined) record.schemeCost = op.schemeCost;
+    attachAcceptedOpFields(
+      record,
+      op,
+      params.resolvedConstructionId,
+      params.constructionCreatedInBatch,
+    );
   }
   if (headSince !== undefined) record.schemeFinishAt = headSince;
   if (freezesDeadline !== undefined) record.freezesDeadline = freezesDeadline;
@@ -809,6 +819,19 @@ function appendAcceptedPortsToVerifiedState(
   }
 }
 
+function collectNewlyCreatedConstructionIds(
+  prevVerified: VerifiedCityState,
+  request: CitySyncRequest,
+): ReadonlySet<number> {
+  const created = new Set<number>();
+  if (request.changes.constructionsUpsert.length === 0) return created;
+  const prevIds = new Set(prevVerified.constructions.map((item) => item.id));
+  for (const item of request.changes.constructionsUpsert) {
+    if (!prevIds.has(item.id)) created.add(item.id);
+  }
+  return created;
+}
+
 async function planSingleImmediateOp(params: {
   op: ImmediateOp;
   deps: SyncCityDeps;
@@ -817,10 +840,22 @@ async function planSingleImmediateOp(params: {
   nextVerifiedState: VerifiedCityState;
   cityBorderPairs: readonly BorderPairDoc[];
   ourSlot: SlotDoc | null;
+  batchOtherKindCell?: number;
+  newlyCreatedConstructionIds: ReadonlySet<number>;
   serverNow: number;
 }): Promise<LastBatchImmediateOpRecord> {
-  const { op, deps, borderCache, city, nextVerifiedState, cityBorderPairs, ourSlot, serverNow } =
-    params;
+  const {
+    op,
+    deps,
+    borderCache,
+    city,
+    nextVerifiedState,
+    cityBorderPairs,
+    ourSlot,
+    batchOtherKindCell,
+    newlyCreatedConstructionIds,
+    serverNow,
+  } = params;
   const existingPair = await borderCache.findBorderPair(op.pairId);
   const check = await evaluateImmediateOpCheck({
     op,
@@ -835,20 +870,47 @@ async function planSingleImmediateOp(params: {
     ourSlot,
     neighborSlotCache: borderCache.neighborSlotCache,
     neighborVerifiedCache: borderCache.neighborVerifiedCache,
+    batchOtherKindCell,
   });
   const side = check.parsed?.ourSide ?? 'a';
   if (check.reasonCode) {
     return buildImmediateOpRecord({ op, side, status: 'rejected', reasonCode: check.reasonCode });
   }
+  const constructionCreatedInBatch =
+    check.resolvedConstructionId !== undefined &&
+    newlyCreatedConstructionIds.has(check.resolvedConstructionId);
   return buildImmediateOpRecord({
     op,
     side,
     status: 'accepted',
     resolvedHead: check.resolvedHead,
     resolvedConstructionId: check.resolvedConstructionId,
+    constructionCreatedInBatch,
     headSince: check.headSince,
     freezesDeadline: check.freezesDeadline,
   });
+}
+
+type BatchBuildCellsMap = Map<string, Partial<Record<BorderPortKind, number>>>;
+
+function getPlannedOtherKindCell(
+  batchBuildCellsByPair: BatchBuildCellsMap,
+  op: ImmediateOp,
+): number | undefined {
+  if (op.type !== 'build_border') return undefined;
+  const otherKind: BorderPortKind = op.kind === 'highway' ? 'rail' : 'highway';
+  return batchBuildCellsByPair.get(op.pairId)?.[otherKind];
+}
+
+function trackAcceptedBatchBuildCell(
+  batchBuildCellsByPair: BatchBuildCellsMap,
+  op: ImmediateOp,
+  record: LastBatchImmediateOpRecord,
+): void {
+  if (record.status !== 'accepted' || op.type !== 'build_border' || op.cell === undefined) return;
+  const entry = batchBuildCellsByPair.get(op.pairId) ?? {};
+  entry[op.kind] = op.cell;
+  batchBuildCellsByPair.set(op.pairId, entry);
 }
 
 async function planImmediateOps(params: {
@@ -856,6 +918,7 @@ async function planImmediateOps(params: {
   borderCache: SyncAttemptBorderCache;
   city: CityDoc;
   request: CitySyncRequest;
+  prevVerified: VerifiedCityState;
   nextVerifiedState: VerifiedCityState;
   ourSlot: SlotDoc | null;
   serverNow: number;
@@ -863,7 +926,12 @@ async function planImmediateOps(params: {
   const ops = params.request.immediateOps ?? [];
   if (ops.length === 0) return [];
   const cityBorderPairs = await params.borderCache.loadCityBorderPairs();
+  const newlyCreatedConstructionIds = collectNewlyCreatedConstructionIds(
+    params.prevVerified,
+    params.request,
+  );
   const seenPortKeys = new Set<string>();
+  const batchBuildCellsByPair: BatchBuildCellsMap = new Map();
   const planned: LastBatchImmediateOpRecord[] = [];
   for (const op of ops) {
     const portKey = `${op.pairId}:${op.kind}`;
@@ -875,7 +943,16 @@ async function planImmediateOps(params: {
       continue;
     }
     seenPortKeys.add(portKey);
-    planned.push(await planSingleImmediateOp({ ...params, op, cityBorderPairs }));
+    const batchOtherKindCell = getPlannedOtherKindCell(batchBuildCellsByPair, op);
+    const record = await planSingleImmediateOp({
+      ...params,
+      op,
+      cityBorderPairs,
+      batchOtherKindCell,
+      newlyCreatedConstructionIds,
+    });
+    trackAcceptedBatchBuildCell(batchBuildCellsByPair, op, record);
+    planned.push(record);
   }
   return planned;
 }
@@ -1195,6 +1272,7 @@ async function buildSyncPlan(params: BuildSyncPlanParams): Promise<SyncPlan> {
       borderCache,
       city,
       request,
+      prevVerified: params.prevVerified,
       nextVerifiedState: batchOutcome.batch.nextVerifiedState,
       ourSlot,
       serverNow,

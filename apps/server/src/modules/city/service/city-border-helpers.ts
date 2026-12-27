@@ -192,6 +192,17 @@ async function loadCachedNeighborVerified(
   }
 }
 
+function resolveOtherKindBorderCell(
+  existingPair: BorderPairDoc | null,
+  kind: BorderPortKind,
+  batchOtherKindCell?: number | null,
+): number | null {
+  const otherKind: BorderPortKind = kind === 'highway' ? 'rail' : 'highway';
+  const otherPort = existingPair?.ports[otherKind];
+  if (hasActivePortOnKind(otherPort) && otherPort) return otherPort.cell;
+  return batchOtherKindCell ?? null;
+}
+
 /** 结合邻居地形 edge_buildable、5×4 净空、1 格干线缓冲与异种接口 8 格间距计算可建格区间。 */
 export async function computeNeighborAllowedCellRanges(params: {
   ourEdge: EdgeDirection;
@@ -202,11 +213,14 @@ export async function computeNeighborAllowedCellRanges(params: {
   verifiedStorage: VerifiedDataStorage;
   repository?: CityRepository;
   verifiedCache?: Map<string, VerifiedCityState>;
+  batchOtherKindCell?: number | null;
 }): Promise<{ allowedCellRanges: BorderCellRange[]; otherKindCell: number | null }> {
   const neighborEdge = oppositeEdge(params.ourEdge);
-  const otherKind: BorderPortKind = params.kind === 'highway' ? 'rail' : 'highway';
-  const otherPort = params.existingPair?.ports[otherKind];
-  const otherKindCell = hasActivePortOnKind(otherPort) && otherPort ? otherPort.cell : null;
+  const otherKindCell = resolveOtherKindBorderCell(
+    params.existingPair,
+    params.kind,
+    params.batchOtherKindCell,
+  );
   const edgeBuildableRanges: readonly BorderCellRange[] = params.neighborSlot.edge_buildable
     ? params.neighborSlot.edge_buildable[neighborEdge]
     : [{ start: MIN_BORDER_CELL, end: MAX_BORDER_CELL }];

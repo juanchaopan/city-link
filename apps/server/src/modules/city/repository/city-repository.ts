@@ -48,6 +48,8 @@ export interface LastBatchImmediateOpRecord {
   head?: BorderPortActiveHead;
   cell?: number;
   constructionId?: number;
+  /** 该边界工程是否为本批 `changes.constructionsUpsert` 新建（决定步骤 13 失败取消时能否写入 `cancelled_construction`）。 */
+  constructionCreatedInBatch?: boolean;
   schemeCost?: number;
   schemeFinishAt?: number;
   status: ImmediateOpStatus;

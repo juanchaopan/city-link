@@ -5,10 +5,12 @@ import type {
   BorderPairDoc,
   BorderPortDoc,
   BorderPortSideDoc,
+  BorderPortSideState,
   CityDoc,
   RunningPortRef,
 } from '../repository/city-repository';
 import {
+  applyPortSideUnfrozen,
   buildNoticeMail,
   EMPTY_BORDER_EFFECTS,
   getSideDoc,
@@ -21,6 +23,7 @@ import {
 } from './city-border-helpers';
 
 const DEADLINE_STATES = new Set(['waiting', 'queued', 'running', 'frozen']);
+const UNCONNECTED_DEADLINE_STATES = new Set<BorderPortSideState>(['waiting', 'queued', 'running']);
 
 interface RunningClearEffects {
   resolveLineHeadMail: BorderSideEffects['resolveLineHeadMail'];
@@ -121,11 +124,12 @@ export function applyCancelStubWithCooldown(params: {
 }
 
 function shouldClearNeighborDeadlineOnDemolish(otherDoc: BorderPortSideDoc): boolean {
-  if (otherDoc.connect_construction != null && otherDoc.state === 'frozen') return false;
+  if (otherDoc.state === 'frozen') return false;
   return !otherDoc.matched && otherDoc.state !== undefined && DEADLINE_STATES.has(otherDoc.state);
 }
 
-function clearOtherSideDeadlineOnDemolish(params: {
+/** 拆除/降级发起侧干线后，清理尚未接线且未冻结的邻居期限、线头信与 `running_port`。 */
+export function clearOtherSideDeadlineOnDemolish(params: {
   pairId: string;
   kind: BorderPortKind;
   otherSide: 'a' | 'b';
@@ -175,7 +179,12 @@ function applyUnclaimedStubCooldown(
   nowMs: number,
 ): void {
   const wasStub = ourPrevHead === 'highway' || ourPrevHead === 'rail';
-  if (wasStub && otherDoc.head === 'none' && otherDoc.connect_construction == null) {
+  if (
+    wasStub &&
+    otherDoc.head === 'none' &&
+    otherDoc.state !== 'frozen' &&
+    otherDoc.connect_construction == null
+  ) {
     ourDoc.cooldown_until =
       nowMs + BALANCE_CONFIG_V1.map.worldRules.borderStubCooldownDays * DAY_MS;
   }
@@ -315,11 +324,26 @@ function startOurDeadlineAfterDemolish(params: {
   };
 }
 
+function preserveExistingDeadlineAfterDemolish(
+  neighborCleared: RunningClearEffects,
+): BorderSideEffects {
+  return {
+    lineHeadMail: null,
+    resolveLineHeadMail: neighborCleared.resolveLineHeadMail,
+    noticeMail: null,
+    runningPortUpdate: neighborCleared.runningPortUpdate,
+    secondaryRunningPortUpdate: null,
+    promoteCityId: neighborCleared.promoteCityId,
+    secondaryPromoteCityId: null,
+  };
+}
+
 function resolveDemolishFollowup(params: {
   pairId: string;
   kind: BorderPortKind;
   side: 'a' | 'b';
   ourPrevHead: BorderPortHead;
+  ourPrevState: BorderPortSideState;
   nextPair: BorderPairDoc;
   port: BorderPortDoc;
   ourDoc: BorderPortSideDoc;
@@ -335,14 +359,99 @@ function resolveDemolishFollowup(params: {
     neighborHead: params.otherDoc.head,
     everConnected: Boolean(params.port.ever_connected),
   });
-  return neighborRequestsUs
-    ? startOurDeadlineAfterDemolish(params)
-    : clearNoRequestAfterDemolish(params);
+  if (!neighborRequestsUs) return clearNoRequestAfterDemolish(params);
+  if (UNCONNECTED_DEADLINE_STATES.has(params.ourPrevState)) {
+    return preserveExistingDeadlineAfterDemolish(params.neighborCleared);
+  }
+  return startOurDeadlineAfterDemolish(params);
+}
+
+function unfreezeFrozenSideOnDemolish(params: {
+  pairId: string;
+  kind: BorderPortKind;
+  side: 'a' | 'b';
+  nextPair: BorderPairDoc;
+  port: BorderPortDoc;
+  city: CityDoc;
+  neighborCity: CityDoc | null;
+  nowMs: number;
+}): BorderSideEffects {
+  const unfrozen = applyPortSideUnfrozen({
+    pairId: params.pairId,
+    kind: params.kind,
+    side: params.side,
+    port: params.port,
+    city: params.city,
+    neighborCity: params.neighborCity,
+    nowMs: params.nowMs,
+    clearHead: true,
+  });
+  if (shouldPrunePortDoc(params.port, params.nowMs)) {
+    Reflect.deleteProperty(params.nextPair.ports, params.kind);
+  }
+  return unfrozen.effects;
+}
+
+function applyNonFrozenDemolishToPair(params: {
+  pairId: string;
+  kind: BorderPortKind;
+  side: 'a' | 'b';
+  nextPair: BorderPairDoc;
+  port: BorderPortDoc;
+  city: CityDoc;
+  neighborCity: CityDoc | null;
+  neighborEdge: EdgeDirection | null;
+  noticeSuffix: string;
+  nowMs: number;
+}): BorderSideEffects {
+  const { pairId, kind, side, nextPair, port, city, neighborCity, neighborEdge, noticeSuffix } =
+    params;
+  const ourDoc = getSideDoc(port, side);
+  const otherSide = otherSideOf(side);
+  const otherDoc = getSideDoc(port, otherSide);
+  const ourPrevHead = ourDoc.head;
+  const ourPrevState: BorderPortSideState = ourDoc.state ?? 'none';
+  clearSideHeadFields(ourDoc);
+  if (otherDoc.state === 'frozen' || otherDoc.connect_construction != null) {
+    port.ever_connected = true;
+  }
+
+  const neighborCleared = clearOtherSideDeadlineOnDemolish({
+    pairId,
+    kind,
+    otherSide,
+    otherDoc,
+    neighborCity,
+    nowMs: params.nowMs,
+  });
+  const noticeMail = buildDemolishNoticeMail({
+    pairId,
+    kind,
+    side,
+    cell: port.cell,
+    neighborEdge,
+    city,
+    neighborCity,
+    noticeSuffix,
+    nowMs: params.nowMs,
+  });
+  return resolveDemolishFollowup({
+    ...params,
+    ourPrevHead,
+    ourPrevState,
+    nextPair,
+    ourDoc,
+    otherDoc,
+    neighborCleared,
+    noticeMail,
+  });
 }
 
 /**
  * 统一的边界段拆除清理逻辑（供 `demolish_border` 与同步重判检测到物理拆除干线共用）：
- * 清理本侧线头、按需写入 3 天冷却、清理未接线邻居的期限/线头信/`running_port` 并补发通知信。
+ * - 冻结态拆除一律走解冻恢复剩期，绝不清空 `remaining` 重发 7 天期限；
+ * - 未接通且已有倒计时/等待态（如 G2d 孤立设施）拆除只清线头，绝不覆写既有 `deadline`/`state`；
+ * - 其余情形清理本侧线头、按需写入 3 天冷却、清理未接线邻居的期限/线头信/`running_port` 并补发通知信。
  */
 export function applyBorderSideDemolishToPair(params: {
   pairId: string;
@@ -355,49 +464,11 @@ export function applyBorderSideDemolishToPair(params: {
   noticeSuffix: string;
   nowMs: number;
 }): BorderSideEffects {
-  const { pairId, kind, side, nextPair, city, neighborCity, neighborEdge, noticeSuffix, nowMs } =
-    params;
-  const port = nextPair.ports[kind];
+  const port = params.nextPair.ports[params.kind];
   if (!port) return EMPTY_BORDER_EFFECTS;
-  const ourDoc = getSideDoc(port, side);
-  const otherSide = otherSideOf(side);
-  const otherDoc = getSideDoc(port, otherSide);
-  const ourPrevHead = ourDoc.head;
-  clearSideHeadFields(ourDoc);
-  if (otherDoc.connect_construction != null) port.ever_connected = true;
-
-  const neighborCleared = clearOtherSideDeadlineOnDemolish({
-    pairId,
-    kind,
-    otherSide,
-    otherDoc,
-    neighborCity,
-    nowMs,
-  });
-  const noticeMail = buildDemolishNoticeMail({
-    pairId,
-    kind,
-    side,
-    cell: port.cell,
-    neighborEdge,
-    city,
-    neighborCity,
-    noticeSuffix,
-    nowMs,
-  });
-  return resolveDemolishFollowup({
-    pairId,
-    kind,
-    side,
-    ourPrevHead,
-    nextPair,
-    port,
-    ourDoc,
-    otherDoc,
-    city,
-    neighborCity,
-    neighborCleared,
-    noticeMail,
-    nowMs,
-  });
+  const ourDoc = getSideDoc(port, params.side);
+  if (ourDoc.state === 'frozen') {
+    return unfreezeFrozenSideOnDemolish({ ...params, port });
+  }
+  return applyNonFrozenDemolishToPair({ ...params, port });
 }

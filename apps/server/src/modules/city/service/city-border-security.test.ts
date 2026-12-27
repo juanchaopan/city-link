@@ -1450,3 +1450,1542 @@ describe('边界接口与期限调度安全回归测试（#35 PR 前安全审查
     expect(readVerifiedState(server, b.cityId).objects).toHaveLength(0);
   });
 });
+
+function getOptionalPortSideDoc(
+  server: MemoryServer,
+  pairId: string,
+  kind: BorderPortKind,
+  side: 'a' | 'b',
+): BorderPortSideDoc | undefined {
+  const port = server.database.borderPairs.get(pairId)?.ports[kind];
+  if (!port) return undefined;
+  return side === 'a' ? port.side_a : port.side_b;
+}
+
+function clearSlotTerrain(server: MemoryServer, slotIds: readonly string[]): void {
+  for (const slotId of slotIds) {
+    const slot = mustGet(server.database.slots.get(slotId), `slot:${slotId}`);
+    slot.terrain_file_id = null;
+    slot.edge_buildable = {
+      N: [{ start: 4, end: 251 }],
+      S: [{ start: 4, end: 251 }],
+      W: [{ start: 4, end: 251 }],
+      E: [{ start: 4, end: 251 }],
+    };
+  }
+}
+
+describe('边界接口安全复查 3 项 High 级漏洞回归测试（#35）', () => {
+  it('复查漏洞 1 [High]：同批跨 kind 间距冲突在步骤 4/7 拦截并清贴边铁轨；严禁已完工或过撤销期旧工程写入 cancelled_construction', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+    const a = await setupCity(server, 'openid-r1-a', '复查甲');
+    const b = await setupCity(server, 'openid-r1-b', '复查乙');
+    const pairId = makeOrderedPairId(a.slotId, b.slotId);
+    const sides = sideOfSlot(a.slotId, b.slotId);
+    const edgeInfo = findDryBuildableBorderCell(server, a.slotId, b.slotId, undefined, 'highway');
+    clearSlotTerrain(server, [a.slotId, b.slotId]);
+    nowMs = advancePastProtection(server, [a.cityId, b.cityId], nowMs, 7);
+
+    // 攻击 1A（先 highway 后 rail，间距仅 2 < 8）：步骤 4 与步骤 7 均拦截 rail，零 cancelled_construction 且零贴边铁轨残留
+    const hwCell = 100;
+    const closeRailCell = 102;
+    const hwChanges = buildConnectedBorderChanges({
+      edge: edgeInfo.ourEdge,
+      cell: hwCell,
+      kind: 'highway',
+      nowMs,
+      idBase: 10_000,
+    });
+    const closeRailChanges = buildConnectedBorderChanges({
+      edge: edgeInfo.ourEdge,
+      cell: closeRailCell,
+      kind: 'rail',
+      nowMs,
+      idBase: 10_100,
+    });
+    const hwWork: SyncConstruction = {
+      id: 10_050,
+      objectId: 10_002,
+      kind: 'build',
+      fromLevel: 0,
+      toLevel: 1,
+      paid: 105_000,
+      startedAt: nowMs,
+      finishAt: nowMs + 180_000,
+      undoUntil: nowMs + 10_000,
+    };
+    const closeRailWork: SyncConstruction = {
+      id: 10_150,
+      objectId: 10_102,
+      kind: 'build',
+      fromLevel: 0,
+      toLevel: 1,
+      paid: 200_000,
+      startedAt: nowMs,
+      finishAt: nowMs + 180_000,
+      undoUntil: nowMs + 10_000,
+    };
+    const resCloseRail = await server.call(
+      makeSyncRequest(
+        {
+          cityId: a.cityId,
+          sessionId: a.sessionId,
+          batchId: 'r1-close-hw-rail',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          changes: makeEmptyChanges({
+            roadsUpsert: [...hwChanges.roadsUpsert, ...closeRailChanges.roadsUpsert],
+            railsUpsert: closeRailChanges.railsUpsert,
+            objectsUpsert: [...hwChanges.objectsUpsert, ...closeRailChanges.objectsUpsert],
+            constructionsUpsert: [hwWork, closeRailWork],
+          }),
+          immediateOps: [
+            {
+              opId: 'op-r1-hw',
+              type: 'build_border',
+              pairId,
+              kind: 'highway',
+              cell: hwCell,
+              constructionId: 10_050,
+            },
+            {
+              opId: 'op-r1-close-rail',
+              type: 'build_border',
+              pairId,
+              kind: 'rail',
+              cell: closeRailCell,
+              constructionId: 10_150,
+              schemeCost: 200_000,
+            },
+          ],
+        },
+      ),
+      'openid-r1-a',
+    );
+    expect(getImmediateOps(resCloseRail)).toEqual([
+      { opId: 'op-r1-hw', type: 'build_border', pairId, kind: 'highway', status: 'accepted' },
+      {
+        opId: 'op-r1-close-rail',
+        type: 'build_border',
+        pairId,
+        kind: 'rail',
+        status: 'rejected',
+        reasonCode: 'TOO_CLOSE',
+      },
+    ]);
+    expect(server.database.borderPairs.get(pairId)?.ports.rail).toBeUndefined();
+    expect(readVerifiedState(server, a.cityId).rails).toHaveLength(0);
+
+    // 攻击 1B（反向：先 rail 后 highway，间距 3 < 8）：highway 直接判 rejected(TOO_CLOSE)，不进入步骤 13 取消退款
+    const c = await setupCity(server, 'openid-r1-c', '复查丙');
+    const d = await setupCity(server, 'openid-r1-d', '复查丁');
+    const cdPairId = makeOrderedPairId(c.slotId, d.slotId);
+    const cdEdge = findDryBuildableBorderCell(server, c.slotId, d.slotId, undefined, 'rail');
+    clearSlotTerrain(server, [c.slotId, d.slotId]);
+    nowMs = advancePastProtection(server, [c.cityId, d.cityId], nowMs, 7);
+
+    const railFirst = buildConnectedBorderChanges({
+      edge: cdEdge.ourEdge,
+      cell: 120,
+      kind: 'rail',
+      nowMs,
+      idBase: 10_200,
+    });
+    const hwSecond = buildConnectedBorderChanges({
+      edge: cdEdge.ourEdge,
+      cell: 123,
+      kind: 'highway',
+      nowMs,
+      idBase: 10_300,
+    });
+    const hwSecondWork: SyncConstruction = {
+      id: 10_350,
+      objectId: 10_302,
+      kind: 'build',
+      fromLevel: 0,
+      toLevel: 1,
+      paid: 150_000,
+      startedAt: nowMs,
+      finishAt: nowMs + 180_000,
+      undoUntil: nowMs + 10_000,
+    };
+    const resCloseHw = await server.call(
+      makeSyncRequest(
+        {
+          cityId: c.cityId,
+          sessionId: c.sessionId,
+          batchId: 'r1-close-rail-hw',
+          syncSeq: 0,
+          clientSentAt: nowMs,
+        },
+        {
+          changes: makeEmptyChanges({
+            roadsUpsert: [...railFirst.roadsUpsert, ...hwSecond.roadsUpsert],
+            railsUpsert: railFirst.railsUpsert,
+            objectsUpsert: [...railFirst.objectsUpsert, ...hwSecond.objectsUpsert],
+            constructionsUpsert: [hwSecondWork],
+          }),
+          immediateOps: [
+            {
+              opId: 'op-r1-rail-1',
+              type: 'build_border',
+              pairId: cdPairId,
+              kind: 'rail',
+              cell: 120,
+            },
+            {
+              opId: 'op-r1-hw-2',
+              type: 'build_border',
+              pairId: cdPairId,
+              kind: 'highway',
+              cell: 123,
+              constructionId: 10_350,
+              schemeCost: 150_000,
+            },
+          ],
+        },
+      ),
+      'openid-r1-c',
+    );
+    expect(getImmediateOps(resCloseHw)).toEqual([
+      {
+        opId: 'op-r1-rail-1',
+        type: 'build_border',
+        pairId: cdPairId,
+        kind: 'rail',
+        status: 'accepted',
+      },
+      {
+        opId: 'op-r1-hw-2',
+        type: 'build_border',
+        pairId: cdPairId,
+        kind: 'highway',
+        status: 'rejected',
+        reasonCode: 'TOO_CLOSE',
+      },
+    ]);
+    expect(server.database.borderPairs.get(cdPairId)?.ports.highway).toBeUndefined();
+
+    // 攻击 1C & 1D：历史已完工工程禁止作为 constructionId；过撤销期未完工旧工程在步骤 13 失败时绝不写 cancelled_construction
+    const e = await setupCity(server, 'openid-r1-e', '复查戊');
+    const f = await setupCity(server, 'openid-r1-f', '复查己');
+    const efPairId = makeOrderedPairId(e.slotId, f.slotId);
+    const efSides = sideOfSlot(e.slotId, f.slotId);
+    const efEdge = findDryBuildableBorderCell(server, e.slotId, f.slotId, undefined, 'highway');
+    nowMs = advancePastProtection(server, [e.cityId, f.cityId], nowMs, 7);
+
+    // syncSeq 0：先建边界高速与工程（不发 build_border）
+    const oldHwChanges = buildConnectedBorderChanges({
+      edge: efEdge.ourEdge,
+      cell: efEdge.cell,
+      kind: 'highway',
+      nowMs,
+      idBase: 10_400,
+    });
+    const oldHwWork: SyncConstruction = {
+      id: 10_450,
+      objectId: 10_402,
+      kind: 'build',
+      fromLevel: 0,
+      toLevel: 1,
+      paid: 105_000,
+      startedAt: nowMs,
+      finishAt: nowMs + 180_000,
+      undoUntil: nowMs + 10_000,
+    };
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: e.cityId,
+            sessionId: e.sessionId,
+            batchId: 'r1-e-prebuild',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({
+              ...oldHwChanges,
+              constructionsUpsert: [oldHwWork],
+            }),
+          },
+        ),
+        'openid-r1-e',
+      ),
+    );
+
+    // 推进 25 秒（已过 10s 撤销窗、尚未完工），尝试以旧工程洗白成 cancelled_construction
+    nowMs += 25_000;
+    const cityE = mustGet(server.database.cities.get(e.cityId), 'cityE');
+    const cityF = mustGet(server.database.cities.get(f.cityId), 'cityF');
+    cityF.protected_until = nowMs + DAY_MS;
+    cityE.last_batch_result = {
+      syncSeq: cityE.sync_seq,
+      adjustDelta: 0,
+      gameDate: 1,
+      offlineClaimDraft: null,
+      cityEndReason: null,
+      postCommitDone: false,
+      immediateOps: [
+        {
+          opId: 'op-r1-old-wash',
+          type: 'build_border',
+          pairId: efPairId,
+          kind: 'highway',
+          side: efSides.ours,
+          cell: efEdge.cell,
+          constructionId: 10_450,
+          schemeCost: 105_000,
+          status: 'accepted',
+        },
+      ],
+    };
+    expectOkData(
+      await server.call({ action: 'enter', protocolVersion: PROTOCOL_VERSION }, 'openid-r1-e'),
+    );
+    const eSideAfterOldWash = getOptionalPortSideDoc(server, efPairId, 'highway', efSides.ours);
+    expect(eSideAfterOldWash?.cancelled_construction ?? null).toBeNull();
+    const firstOldWashOp = cityE.last_batch_result.immediateOps[0];
+    expect(firstOldWashOp).toMatchObject({
+      opId: 'op-r1-old-wash',
+      status: 'cancelled',
+      reasonCode: 'NEIGHBOR_PROTECTED',
+    });
+    expect(firstOldWashOp?.cancelledRefund).toBeUndefined();
+
+    // 推进到旧工程已完工（finishAt <= nowMs），解除保护期后携带已完工 constructionId 发 build_border 必须被拒
+    nowMs += 200_000;
+    cityF.protected_until = nowMs - 1_000;
+    const eSessionAfterEnter = cityE.session_id;
+    const resFinishedCid = await server.call(
+      makeSyncRequest(
+        {
+          cityId: e.cityId,
+          sessionId: eSessionAfterEnter,
+          batchId: 'r1-e-finished-cid',
+          syncSeq: cityE.sync_seq,
+          clientSentAt: nowMs,
+        },
+        {
+          immediateOps: [
+            {
+              opId: 'op-r1-finished-cid',
+              type: 'build_border',
+              pairId: efPairId,
+              kind: 'highway',
+              cell: efEdge.cell,
+              constructionId: 10_450,
+            },
+          ],
+        },
+      ),
+      'openid-r1-e',
+    );
+    expect(getImmediateOps(resFinishedCid)[0]).toMatchObject({
+      opId: 'op-r1-finished-cid',
+      status: 'rejected',
+      reasonCode: 'CELL_UNBUILDABLE',
+    });
+
+    // 合法流程：不带已完工 constructionId 发 build_border 正常成功；F 对已完工匝道工程带 constructionId 发 connect_border 同样被拒
+    const resValidBuild = await server.call(
+      makeSyncRequest(
+        {
+          cityId: e.cityId,
+          sessionId: eSessionAfterEnter,
+          batchId: 'r1-e-valid-no-cid',
+          syncSeq: cityE.sync_seq,
+          clientSentAt: nowMs,
+        },
+        {
+          immediateOps: [
+            {
+              opId: 'op-r1-valid-no-cid',
+              type: 'build_border',
+              pairId: efPairId,
+              kind: 'highway',
+              cell: efEdge.cell,
+            },
+          ],
+        },
+      ),
+      'openid-r1-e',
+    );
+    expect(getImmediateOps(resValidBuild)[0]).toMatchObject({
+      opId: 'op-r1-valid-no-cid',
+      status: 'accepted',
+    });
+
+    const fRampDurationMs = BALANCE_CONFIG_V1.time.constructionSec.ramp * 1_000;
+    const fRampChanges = buildConnectBorderChanges({
+      edge: efEdge.neighborEdge,
+      cell: efEdge.cell,
+      kind: 'highway',
+      nowMs,
+      idBase: 10_480,
+      status: 'constructing',
+    });
+    const fRampWork: SyncConstruction = {
+      id: 10_490,
+      objectId: 10_481,
+      kind: 'build',
+      fromLevel: 0,
+      toLevel: 1,
+      paid: BALANCE_CONFIG_V1.money.transportInfra.ramp.buildCost,
+      startedAt: nowMs,
+      finishAt: nowMs + fRampDurationMs,
+      undoUntil: nowMs + 10_000,
+    };
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: f.cityId,
+            sessionId: f.sessionId,
+            batchId: 'r1-f-prebuild-ramp',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({ ...fRampChanges, constructionsUpsert: [fRampWork] }),
+          },
+        ),
+        'openid-r1-f',
+      ),
+    );
+    nowMs += fRampDurationMs + 5_000;
+    const resFinishedConnCid = await server.call(
+      makeSyncRequest(
+        {
+          cityId: f.cityId,
+          sessionId: f.sessionId,
+          batchId: 'r1-f-finished-conn-cid',
+          syncSeq: 1,
+          clientSentAt: nowMs,
+        },
+        {
+          immediateOps: [
+            {
+              opId: 'op-r1-f-finished-conn',
+              type: 'connect_border',
+              pairId: efPairId,
+              kind: 'highway',
+              head: 'ramp',
+              constructionId: 10_490,
+            },
+          ],
+        },
+      ),
+      'openid-r1-f',
+    );
+    expect(getImmediateOps(resFinishedConnCid)[0]).toMatchObject({
+      opId: 'op-r1-f-finished-conn',
+      status: 'rejected',
+      reasonCode: 'CELL_UNBUILDABLE',
+    });
+
+    // B 批次 1 先建在建匝道，批次 2（过撤销期但未完工）再发 connect_border -> 正常冻结且权威绑定该工程
+    const rampDurationMs = BALANCE_CONFIG_V1.time.constructionSec.ramp * 1_000;
+    const bRampChanges = buildConnectBorderChanges({
+      edge: edgeInfo.neighborEdge,
+      cell: hwCell,
+      kind: 'highway',
+      nowMs,
+      idBase: 10_500,
+      status: 'constructing',
+    });
+    const bRampWork: SyncConstruction = {
+      id: 10_550,
+      objectId: 10_501,
+      kind: 'build',
+      fromLevel: 0,
+      toLevel: 1,
+      paid: BALANCE_CONFIG_V1.money.transportInfra.ramp.buildCost,
+      startedAt: nowMs,
+      finishAt: nowMs + rampDurationMs,
+      undoUntil: nowMs + 10_000,
+    };
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: b.cityId,
+            sessionId: b.sessionId,
+            batchId: 'r1-b-ramp-step1',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({ ...bRampChanges, constructionsUpsert: [bRampWork] }),
+          },
+        ),
+        'openid-r1-b',
+      ),
+    );
+    nowMs += 15_000;
+    const resBConnect = await server.call(
+      makeSyncRequest(
+        {
+          cityId: b.cityId,
+          sessionId: b.sessionId,
+          batchId: 'r1-b-ramp-step2',
+          syncSeq: 1,
+          clientSentAt: nowMs,
+        },
+        {
+          immediateOps: [
+            {
+              opId: 'op-r1-b-conn',
+              type: 'connect_border',
+              pairId,
+              kind: 'highway',
+              head: 'ramp',
+              constructionId: 10_550,
+            },
+          ],
+        },
+      ),
+      'openid-r1-b',
+    );
+    expect(getImmediateOps(resBConnect)[0]).toMatchObject({
+      opId: 'op-r1-b-conn',
+      status: 'accepted',
+      freezesDeadline: true,
+    });
+    expect(getPortSideDoc(server, pairId, 'highway', sides.theirs)).toMatchObject({
+      state: 'frozen',
+      connect_construction: 10_550,
+    });
+  });
+
+  it('复查漏洞 2 [High]：frozen 下发 demolish_border、G2d 拆除/裸删、以及省略 constructionsUpsert 冻结态三条路径均不可重置 7 天期限', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+    const a = await setupCity(server, 'openid-r2-a', '期限甲');
+    const b = await setupCity(server, 'openid-r2-b', '期限乙');
+    const pairId = makeOrderedPairId(a.slotId, b.slotId);
+    const sides = sideOfSlot(a.slotId, b.slotId);
+    const edgeInfo = findDryBuildableBorderCell(server, a.slotId, b.slotId, undefined, 'highway');
+    clearSlotTerrain(server, [a.slotId, b.slotId]);
+    nowMs = advancePastProtection(server, [a.cityId, b.cityId], nowMs, 7);
+
+    // A 建高速线头 -> B 开始 7 天倒计时
+    const hwCell = 100;
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: a.cityId,
+            sessionId: a.sessionId,
+            batchId: 'r2-a-build',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges(
+              buildConnectedBorderChanges({
+                edge: edgeInfo.ourEdge,
+                cell: hwCell,
+                kind: 'highway',
+                nowMs,
+                idBase: 11_000,
+              }),
+            ),
+            immediateOps: [
+              { opId: 'op-r2-a', type: 'build_border', pairId, kind: 'highway', cell: hwCell },
+            ],
+          },
+        ),
+        'openid-r2-a',
+      ),
+    );
+
+    // 推进 3 天（剩 4 天）
+    nowMs += 3 * DAY_MS;
+    const rampDurationMs = BALANCE_CONFIG_V1.time.constructionSec.ramp * 1_000;
+
+    // 路径 A：正常进入 frozen（remaining = 4 天），然后发送 demolish_border -> 必须恢复 4 天剩期而非 7 天
+    const rampA = buildConnectBorderChanges({
+      edge: edgeInfo.neighborEdge,
+      cell: hwCell,
+      kind: 'highway',
+      nowMs,
+      idBase: 11_100,
+      status: 'constructing',
+    });
+    const rampAWork: SyncConstruction = {
+      id: 11_150,
+      objectId: 11_101,
+      kind: 'build',
+      fromLevel: 0,
+      toLevel: 1,
+      paid: BALANCE_CONFIG_V1.money.transportInfra.ramp.buildCost,
+      startedAt: nowMs,
+      finishAt: nowMs + rampDurationMs,
+      undoUntil: nowMs + 10_000,
+    };
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: b.cityId,
+            sessionId: b.sessionId,
+            batchId: 'r2-b-freeze-a',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({ ...rampA, constructionsUpsert: [rampAWork] }),
+            immediateOps: [
+              {
+                opId: 'op-r2-freeze-a',
+                type: 'connect_border',
+                pairId,
+                kind: 'highway',
+                head: 'ramp',
+                constructionId: 11_150,
+              },
+            ],
+          },
+        ),
+        'openid-r2-b',
+      ),
+    );
+    expect(getPortSideDoc(server, pairId, 'highway', sides.theirs)).toMatchObject({
+      state: 'frozen',
+      remaining: 4 * DAY_MS,
+    });
+
+    nowMs += 10_000;
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: b.cityId,
+            sessionId: b.sessionId,
+            batchId: 'r2-b-demolish-frozen',
+            syncSeq: 1,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({ objectsRemove: [11_101], roadsRemove: [11_102] }),
+            immediateOps: [
+              { opId: 'op-r2-dem-frozen', type: 'demolish_border', pairId, kind: 'highway' },
+            ],
+          },
+        ),
+        'openid-r2-b',
+      ),
+    );
+    const afterPathA = getPortSideDoc(server, pairId, 'highway', sides.theirs);
+    expect(afterPathA.state).toBe('running');
+    expect(afterPathA.head).toBe('none');
+    expect(afterPathA.deadline).toBe(nowMs + 4 * DAY_MS);
+
+    // 路径 B（running 态 G2d 孤立设施）：再推进 2 天（仅剩 2 天），放孤立匝道后分别以 demolish_border 与裸 objectsRemove 拆除
+    nowMs += 2 * DAY_MS;
+    const expectedRunningDeadline = mustGet(afterPathA.deadline, 'afterPathA.deadline');
+    const g2dRamp1 = buildConnectBorderChanges({
+      edge: edgeInfo.neighborEdge,
+      cell: hwCell,
+      kind: 'highway',
+      nowMs,
+      idBase: 11_200,
+      connectedToMain: false,
+      status: 'active',
+    });
+    const resG2d1 = await server.call(
+      makeSyncRequest(
+        {
+          cityId: b.cityId,
+          sessionId: b.sessionId,
+          batchId: 'r2-b-g2d-1',
+          syncSeq: 2,
+          clientSentAt: nowMs,
+        },
+        {
+          changes: makeEmptyChanges(g2dRamp1),
+          immediateOps: [
+            { opId: 'op-r2-g2d-1', type: 'connect_border', pairId, kind: 'highway', head: 'ramp' },
+          ],
+        },
+      ),
+      'openid-r2-b',
+    );
+    expect(getImmediateOps(resG2d1)[0]).toMatchObject({
+      opId: 'op-r2-g2d-1',
+      status: 'accepted',
+      freezesDeadline: false,
+    });
+
+    nowMs += HOUR_MS;
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: b.cityId,
+            sessionId: b.sessionId,
+            batchId: 'r2-b-g2d-demolish',
+            syncSeq: 3,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({ objectsRemove: [11_201] }),
+            immediateOps: [
+              { opId: 'op-r2-g2d-dem', type: 'demolish_border', pairId, kind: 'highway' },
+            ],
+          },
+        ),
+        'openid-r2-b',
+      ),
+    );
+    const afterG2dDemolish = getPortSideDoc(server, pairId, 'highway', sides.theirs);
+    expect(afterG2dDemolish.state).toBe('running');
+    expect(afterG2dDemolish.head).toBe('none');
+    expect(afterG2dDemolish.deadline).toBe(expectedRunningDeadline);
+
+    // 路径 B 续（裸 objectsRemove 移除 G2d 孤立设施）
+    const g2dRamp2 = buildConnectBorderChanges({
+      edge: edgeInfo.neighborEdge,
+      cell: hwCell,
+      kind: 'highway',
+      nowMs,
+      idBase: 11_250,
+      connectedToMain: false,
+      status: 'active',
+    });
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: b.cityId,
+            sessionId: b.sessionId,
+            batchId: 'r2-b-g2d-2',
+            syncSeq: 4,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges(g2dRamp2),
+            immediateOps: [
+              {
+                opId: 'op-r2-g2d-2',
+                type: 'connect_border',
+                pairId,
+                kind: 'highway',
+                head: 'ramp',
+              },
+            ],
+          },
+        ),
+        'openid-r2-b',
+      ),
+    );
+    nowMs += HOUR_MS;
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: b.cityId,
+            sessionId: b.sessionId,
+            batchId: 'r2-b-g2d-raw-remove',
+            syncSeq: 5,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({ objectsRemove: [11_251] }),
+          },
+        ),
+        'openid-r2-b',
+      ),
+    );
+    const afterG2dRawRemove = getPortSideDoc(server, pairId, 'highway', sides.theirs);
+    expect(afterG2dRawRemove.state).toBe('running');
+    expect(afterG2dRawRemove.head).toBe('none');
+    expect(afterG2dRawRemove.deadline).toBe(expectedRunningDeadline);
+
+    // 路径 C：省略 constructionsUpsert 使 connect_construction === null 的冻结态
+    const remainingBeforeC = expectedRunningDeadline - nowMs;
+    const rampNoWork = buildConnectBorderChanges({
+      edge: edgeInfo.neighborEdge,
+      cell: hwCell,
+      kind: 'highway',
+      nowMs,
+      idBase: 11_300,
+      status: 'constructing',
+    });
+    const resFreezeNoWork = await server.call(
+      makeSyncRequest(
+        {
+          cityId: b.cityId,
+          sessionId: b.sessionId,
+          batchId: 'r2-b-freeze-null-cid',
+          syncSeq: 6,
+          clientSentAt: nowMs,
+        },
+        {
+          changes: makeEmptyChanges(rampNoWork),
+          immediateOps: [
+            {
+              opId: 'op-r2-freeze-null-cid',
+              type: 'connect_border',
+              pairId,
+              kind: 'highway',
+              head: 'ramp',
+            },
+          ],
+        },
+      ),
+      'openid-r2-b',
+    );
+    expect(getImmediateOps(resFreezeNoWork)[0]).toMatchObject({
+      opId: 'op-r2-freeze-null-cid',
+      status: 'accepted',
+      freezesDeadline: true,
+    });
+    const frozenNullCid = getPortSideDoc(server, pairId, 'highway', sides.theirs);
+    expect(frozenNullCid.state).toBe('frozen');
+    expect(frozenNullCid.connect_construction).toBeNull();
+    expect(frozenNullCid.remaining).toBe(remainingBeforeC);
+
+    // 路径 C1：重复发 connect_border 必须以 ALREADY_EXISTS 拒绝，绝不覆盖 remaining
+    nowMs += 5_000;
+    const resDupConnect = await server.call(
+      makeSyncRequest(
+        {
+          cityId: b.cityId,
+          sessionId: b.sessionId,
+          batchId: 'r2-b-dup-connect-null-cid',
+          syncSeq: 7,
+          clientSentAt: nowMs,
+        },
+        {
+          immediateOps: [
+            {
+              opId: 'op-r2-dup-null-cid',
+              type: 'connect_border',
+              pairId,
+              kind: 'highway',
+              head: 'ramp',
+            },
+          ],
+        },
+      ),
+      'openid-r2-b',
+    );
+    expect(getImmediateOps(resDupConnect)[0]).toMatchObject({
+      opId: 'op-r2-dup-null-cid',
+      status: 'rejected',
+      reasonCode: 'ALREADY_EXISTS',
+    });
+    expect(getPortSideDoc(server, pairId, 'highway', sides.theirs).remaining).toBe(
+      remainingBeforeC,
+    );
+
+    // 路径 C2：connect_construction === null 的冻结态下发 cancel_stub / demolish_border 均严格恢复 remaining
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: b.cityId,
+            sessionId: b.sessionId,
+            batchId: 'r2-b-cancel-null-cid',
+            syncSeq: 8,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({ objectsRemove: [11_301], roadsRemove: [11_302] }),
+            immediateOps: [
+              { opId: 'op-r2-cancel-null-cid', type: 'cancel_stub', pairId, kind: 'highway' },
+            ],
+          },
+        ),
+        'openid-r2-b',
+      ),
+    );
+    const afterCancelNullCid = getPortSideDoc(server, pairId, 'highway', sides.theirs);
+    expect(afterCancelNullCid.state).toBe('running');
+    expect(afterCancelNullCid.head).toBe('none');
+    expect(afterCancelNullCid.deadline).toBe(nowMs + remainingBeforeC);
+
+    // 路径 B（waiting 态保护期 G2d 拆除）& 路径 C3（对侧 frozen 且 connect_construction === null 时发起方拆线头）
+    const c = await setupCity(server, 'openid-r2-c', '期限丙');
+    const d = await setupCity(server, 'openid-r2-d', '期限丁');
+    const cdPairId = makeOrderedPairId(c.slotId, d.slotId);
+    const cdSides = sideOfSlot(c.slotId, d.slotId);
+    const cdEdge = findDryBuildableBorderCell(server, c.slotId, d.slotId, undefined, 'highway');
+    clearSlotTerrain(server, [c.slotId, d.slotId]);
+    nowMs = advancePastProtection(server, [c.cityId, d.cityId], nowMs, 7);
+
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: c.cityId,
+            sessionId: c.sessionId,
+            batchId: 'r2-c-build',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges(
+              buildConnectedBorderChanges({
+                edge: cdEdge.ourEdge,
+                cell: 100,
+                kind: 'highway',
+                nowMs,
+                idBase: 11_400,
+              }),
+            ),
+            immediateOps: [
+              {
+                opId: 'op-r2-c',
+                type: 'build_border',
+                pairId: cdPairId,
+                kind: 'highway',
+                cell: 100,
+              },
+            ],
+          },
+        ),
+        'openid-r2-c',
+      ),
+    );
+    // 将 D 置回保护期 waiting 状态，验证 G2d 拆除不覆写 waiting 态与 since
+    const cityD = mustGet(server.database.cities.get(d.cityId), 'cityD');
+    cityD.protected_until = nowMs + 2 * DAY_MS;
+    cityD.running_port = null;
+    const dSide = getPortSideDoc(server, cdPairId, 'highway', cdSides.theirs);
+    dSide.state = 'waiting';
+    dSide.deadline = null;
+    const origWaitingSince = nowMs - HOUR_MS;
+    dSide.since = origWaitingSince;
+
+    const dG2d = buildConnectBorderChanges({
+      edge: cdEdge.neighborEdge,
+      cell: 100,
+      kind: 'highway',
+      nowMs,
+      idBase: 11_450,
+      connectedToMain: false,
+      status: 'active',
+    });
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: d.cityId,
+            sessionId: d.sessionId,
+            batchId: 'r2-d-waiting-g2d',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges(dG2d),
+            immediateOps: [
+              {
+                opId: 'op-r2-d-wg2d',
+                type: 'connect_border',
+                pairId: cdPairId,
+                kind: 'highway',
+                head: 'ramp',
+              },
+            ],
+          },
+        ),
+        'openid-r2-d',
+      ),
+    );
+    nowMs += 30_000;
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: d.cityId,
+            sessionId: d.sessionId,
+            batchId: 'r2-d-waiting-dem',
+            syncSeq: 1,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({ objectsRemove: [11_451] }),
+            immediateOps: [
+              { opId: 'op-r2-d-wdem', type: 'demolish_border', pairId: cdPairId, kind: 'highway' },
+            ],
+          },
+        ),
+        'openid-r2-d',
+      ),
+    );
+    const dAfterWaitingDem = getPortSideDoc(server, cdPairId, 'highway', cdSides.theirs);
+    expect(dAfterWaitingDem.state).toBe('waiting');
+    expect(dAfterWaitingDem.head).toBe('none');
+    expect(dAfterWaitingDem.since).toBe(origWaitingSince);
+
+    // 路径 C3：D 省略 constructionsUpsert 进入 frozen(connect_construction=null)，C 拆自己高速时须保留 D 冻结并设 ever_connected=true
+    const dFreezeNull = buildConnectBorderChanges({
+      edge: cdEdge.neighborEdge,
+      cell: 100,
+      kind: 'highway',
+      nowMs,
+      idBase: 11_500,
+      status: 'constructing',
+    });
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: d.cityId,
+            sessionId: d.sessionId,
+            batchId: 'r2-d-freeze-null',
+            syncSeq: 2,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges(dFreezeNull),
+            immediateOps: [
+              {
+                opId: 'op-r2-d-fn',
+                type: 'connect_border',
+                pairId: cdPairId,
+                kind: 'highway',
+                head: 'ramp',
+              },
+            ],
+          },
+        ),
+        'openid-r2-d',
+      ),
+    );
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: c.cityId,
+            sessionId: c.sessionId,
+            batchId: 'r2-c-dem-while-d-frozen',
+            syncSeq: 1,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({ roadsRemove: [11_402] }),
+            immediateOps: [
+              { opId: 'op-r2-c-dem', type: 'demolish_border', pairId: cdPairId, kind: 'highway' },
+            ],
+          },
+        ),
+        'openid-r2-c',
+      ),
+    );
+    const cdPortAfter = mustGet(
+      server.database.borderPairs.get(cdPairId)?.ports.highway,
+      'cdPortAfter',
+    );
+    expect(cdPortAfter.ever_connected).toBe(true);
+    expect(getPortSideDoc(server, cdPairId, 'highway', cdSides.theirs).state).toBe('frozen');
+  });
+
+  it('复查漏洞 3 [High]：裸拆干线留 ramp/rail_freight_station 强制按物理拆除记冷却并释放邻居；已接通降级按对侧形态诚实处理', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+    const a = await setupCity(server, 'openid-r3-a', '降级甲');
+    const b = await setupCity(server, 'openid-r3-b', '降级乙');
+    const pairId = makeOrderedPairId(a.slotId, b.slotId);
+    const sides = sideOfSlot(a.slotId, b.slotId);
+    const edgeInfo = findDryBuildableBorderCell(server, a.slotId, b.slotId, undefined, 'highway');
+    clearSlotTerrain(server, [a.slotId, b.slotId]);
+    nowMs = advancePastProtection(server, [a.cityId, b.cityId], nowMs, 7);
+
+    // 场景 3A-1 & 3B：A 修出未接高速(cell=100)与未接铁路(cell=120) -> B 高速 running、铁路 queued
+    const hwChanges = buildConnectedBorderChanges({
+      edge: edgeInfo.ourEdge,
+      cell: 100,
+      kind: 'highway',
+      nowMs,
+      idBase: 12_000,
+    });
+    const railChanges = buildConnectedBorderChanges({
+      edge: edgeInfo.ourEdge,
+      cell: 120,
+      kind: 'rail',
+      nowMs,
+      idBase: 12_100,
+    });
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: a.cityId,
+            sessionId: a.sessionId,
+            batchId: 'r3-a-build-both',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({
+              roadsUpsert: [...hwChanges.roadsUpsert, ...railChanges.roadsUpsert],
+              railsUpsert: railChanges.railsUpsert,
+              objectsUpsert: [...hwChanges.objectsUpsert, ...railChanges.objectsUpsert],
+            }),
+            immediateOps: [
+              { opId: 'op-r3-hw', type: 'build_border', pairId, kind: 'highway', cell: 100 },
+              { opId: 'op-r3-rail', type: 'build_border', pairId, kind: 'rail', cell: 120 },
+            ],
+          },
+        ),
+        'openid-r3-a',
+      ),
+    );
+    expect(getPortSideDoc(server, pairId, 'highway', sides.theirs).state).toBe('running');
+    expect(getPortSideDoc(server, pairId, 'rail', sides.theirs).state).toBe('queued');
+
+    // 攻击 3A-1：A 裸 roadsRemove 拆高速 12002，同时在边界格(100)放一座连主网 ramp -> 绝不可伪装维持 highway 或锁邻居！
+    nowMs += 60_000;
+    const connectedBorderRamp = buildConnectBorderChanges({
+      edge: edgeInfo.ourEdge,
+      cell: 100,
+      kind: 'highway',
+      nowMs,
+      idBase: 12_200,
+      connectedToMain: true,
+      status: 'active',
+    });
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: a.cityId,
+            sessionId: a.sessionId,
+            batchId: 'r3-a-raw-hw-keep-connected-ramp',
+            syncSeq: 1,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({
+              roadsRemove: [12_002],
+              roadsUpsert: connectedBorderRamp.roadsUpsert,
+              objectsUpsert: connectedBorderRamp.objectsUpsert,
+            }),
+          },
+        ),
+        'openid-r3-a',
+      ),
+    );
+    const aHwAfter = getPortSideDoc(server, pairId, 'highway', sides.ours);
+    const bHwAfter = getPortSideDoc(server, pairId, 'highway', sides.theirs);
+    expect(aHwAfter.head).toBe('none');
+    expect(aHwAfter.cooldown_until).toBe(nowMs + 3 * DAY_MS);
+    expect(bHwAfter.state).toBe('none');
+    expect(bHwAfter.deadline).toBeNull();
+    expect(
+      server.database.mails.get(makeLineHeadMailId(pairId, sides.theirs, 'highway'))?.resolved_at,
+    ).not.toBeNull();
+    // 邻居排队铁路必须顺延推进为 running
+    expect(getPortSideDoc(server, pairId, 'rail', sides.theirs).state).toBe('running');
+    expect(server.database.cities.get(b.cityId)?.running_port).toEqual({
+      pairId,
+      kind: 'rail',
+      side: sides.theirs,
+    });
+
+    // 攻击 3B：A 裸 railsRemove 拆铁路 12102，并在边界格(120)留一座贴边 rail_freight_station -> 强制物理拆除写冷却并释放 B
+    nowMs += 60_000;
+    const borderStationRect = buildStandaloneBorderFreightRect(edgeInfo.ourEdge, 120);
+    const borderStationObj: SyncFacilityObject = {
+      id: 12_250,
+      kind: 'transport_facility',
+      subtype: 'rail_freight_station',
+      level: 1,
+      ...borderStationRect,
+      status: 'active',
+      startedAt: nowMs - 40_000,
+      finishAt: nowMs - 5_000,
+    };
+    const stationRoadTile1 = getBorderInwardTileIndex(edgeInfo.ourEdge, 122, 1);
+    const stationRoadTile2 = getBorderInwardTileIndex(edgeInfo.ourEdge, 122, 2);
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: a.cityId,
+            sessionId: a.sessionId,
+            batchId: 'r3-a-raw-rail-keep-station',
+            syncSeq: 2,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({
+              railsRemove: [12_102],
+              roadsUpsert: [
+                {
+                  id: 12_251,
+                  grade: 'two_lane',
+                  elevated: false,
+                  tiles: [stationRoadTile1, stationRoadTile2],
+                  length: 2,
+                },
+              ],
+              objectsUpsert: [borderStationObj],
+            }),
+          },
+        ),
+        'openid-r3-a',
+      ),
+    );
+    const aRailAfter = getPortSideDoc(server, pairId, 'rail', sides.ours);
+    expect(aRailAfter.head).toBe('none');
+    expect(aRailAfter.cooldown_until).toBe(nowMs + 3 * DAY_MS);
+    expect(getPortSideDoc(server, pairId, 'rail', sides.theirs).state).toBe('none');
+    expect(server.database.cities.get(b.cityId)?.running_port).toBeNull();
+
+    // 攻击 3A-2：未接发起高速裸拆时保留孤立未连网 ramp -> 绝不降级写 head='ramp'，必须强制物理拆除记 3 天冷却
+    const c = await setupCity(server, 'openid-r3-c', '降级丙');
+    const d = await setupCity(server, 'openid-r3-d', '降级丁');
+    const cdPairId = makeOrderedPairId(c.slotId, d.slotId);
+    const cdSides = sideOfSlot(c.slotId, d.slotId);
+    const cdEdge = findDryBuildableBorderCell(server, c.slotId, d.slotId, undefined, 'highway');
+    clearSlotTerrain(server, [c.slotId, d.slotId]);
+    nowMs = advancePastProtection(server, [c.cityId, d.cityId], nowMs, 7);
+
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: c.cityId,
+            sessionId: c.sessionId,
+            batchId: 'r3-c-build',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges(
+              buildConnectedBorderChanges({
+                edge: cdEdge.ourEdge,
+                cell: 100,
+                kind: 'highway',
+                nowMs,
+                idBase: 12_300,
+              }),
+            ),
+            immediateOps: [
+              {
+                opId: 'op-r3-c',
+                type: 'build_border',
+                pairId: cdPairId,
+                kind: 'highway',
+                cell: 100,
+              },
+            ],
+          },
+        ),
+        'openid-r3-c',
+      ),
+    );
+    nowMs += 60_000;
+    const isolatedBorderRamp = buildConnectBorderChanges({
+      edge: cdEdge.ourEdge,
+      cell: 100,
+      kind: 'highway',
+      nowMs,
+      idBase: 12_350,
+      connectedToMain: false,
+      status: 'active',
+    });
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: c.cityId,
+            sessionId: c.sessionId,
+            batchId: 'r3-c-raw-hw-isolated-ramp',
+            syncSeq: 1,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({
+              roadsRemove: [12_302],
+              objectsUpsert: isolatedBorderRamp.objectsUpsert,
+            }),
+          },
+        ),
+        'openid-r3-c',
+      ),
+    );
+    expect(getPortSideDoc(server, cdPairId, 'highway', cdSides.ours)).toMatchObject({
+      head: 'none',
+      cooldown_until: nowMs + 3 * DAY_MS,
+    });
+    expect(getPortSideDoc(server, cdPairId, 'highway', cdSides.theirs).state).toBe('none');
+    expect(server.database.cities.get(d.cityId)?.running_port).toBeNull();
+
+    // 场景 3C-1（对侧是 ramp，本侧 highway 降级为 ramp 不被支持 -> 强制按物理拆除处理并开启本侧 7 天期限）
+    const e = await setupCity(server, 'openid-r3-e', '降级戊');
+    const f = await setupCity(server, 'openid-r3-f', '降级己');
+    const efPairId = makeOrderedPairId(e.slotId, f.slotId);
+    const efSides = sideOfSlot(e.slotId, f.slotId);
+    const efEdge = findDryBuildableBorderCell(server, e.slotId, f.slotId, undefined, 'highway');
+    clearSlotTerrain(server, [e.slotId, f.slotId]);
+    nowMs = advancePastProtection(server, [e.cityId, f.cityId], nowMs, 7);
+
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: e.cityId,
+            sessionId: e.sessionId,
+            batchId: 'r3-e-build',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges(
+              buildConnectedBorderChanges({
+                edge: efEdge.ourEdge,
+                cell: 100,
+                kind: 'highway',
+                nowMs,
+                idBase: 12_400,
+              }),
+            ),
+            immediateOps: [
+              {
+                opId: 'op-r3-e',
+                type: 'build_border',
+                pairId: efPairId,
+                kind: 'highway',
+                cell: 100,
+              },
+            ],
+          },
+        ),
+        'openid-r3-e',
+      ),
+    );
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: f.cityId,
+            sessionId: f.sessionId,
+            batchId: 'r3-f-connect-ramp',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges(
+              buildConnectBorderChanges({
+                edge: efEdge.neighborEdge,
+                cell: 100,
+                kind: 'highway',
+                nowMs,
+                idBase: 12_450,
+                connectedToMain: true,
+                status: 'active',
+              }),
+            ),
+            immediateOps: [
+              {
+                opId: 'op-r3-f-conn',
+                type: 'connect_border',
+                pairId: efPairId,
+                kind: 'highway',
+                head: 'ramp',
+              },
+            ],
+          },
+        ),
+        'openid-r3-f',
+      ),
+    );
+    nowMs += 60_000;
+    const eRamp = buildConnectBorderChanges({
+      edge: efEdge.ourEdge,
+      cell: 100,
+      kind: 'highway',
+      nowMs,
+      idBase: 12_480,
+      connectedToMain: true,
+      status: 'active',
+    });
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: e.cityId,
+            sessionId: e.sessionId,
+            batchId: 'r3-e-downgrade-vs-ramp',
+            syncSeq: 1,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({
+              roadsRemove: [12_402],
+              roadsUpsert: eRamp.roadsUpsert,
+              objectsUpsert: eRamp.objectsUpsert,
+            }),
+          },
+        ),
+        'openid-r3-e',
+      ),
+    );
+    const eAfterVsRamp = getPortSideDoc(server, efPairId, 'highway', efSides.ours);
+    expect(eAfterVsRamp.head).toBe('none');
+    expect(eAfterVsRamp.matched).toBe(false);
+    expect(eAfterVsRamp.state).toBe('running');
+    expect(eAfterVsRamp.deadline).toBe(nowMs + 7 * DAY_MS);
+
+    // 场景 3C-2（对侧是 highway，本侧 highway 降级为连主网 ramp -> 诚实更新 head='ramp' 而非维持虚假 'highway'）
+    const g = await setupCity(server, 'openid-r3-g', '降级庚');
+    const h = await setupCity(server, 'openid-r3-h', '降级辛');
+    const ghPairId = makeOrderedPairId(g.slotId, h.slotId);
+    const ghSides = sideOfSlot(g.slotId, h.slotId);
+    const ghEdge = findDryBuildableBorderCell(server, g.slotId, h.slotId, undefined, 'highway');
+    clearSlotTerrain(server, [g.slotId, h.slotId]);
+    nowMs = advancePastProtection(server, [g.cityId, h.cityId], nowMs, 7);
+
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: g.cityId,
+            sessionId: g.sessionId,
+            batchId: 'r3-g-build',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges(
+              buildConnectedBorderChanges({
+                edge: ghEdge.ourEdge,
+                cell: 100,
+                kind: 'highway',
+                nowMs,
+                idBase: 12_500,
+              }),
+            ),
+            immediateOps: [
+              {
+                opId: 'op-r3-g',
+                type: 'build_border',
+                pairId: ghPairId,
+                kind: 'highway',
+                cell: 100,
+              },
+            ],
+          },
+        ),
+        'openid-r3-g',
+      ),
+    );
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: h.cityId,
+            sessionId: h.sessionId,
+            batchId: 'r3-h-connect-hw',
+            syncSeq: 0,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges(
+              buildConnectedBorderChanges({
+                edge: ghEdge.neighborEdge,
+                cell: 100,
+                kind: 'highway',
+                nowMs,
+                idBase: 12_550,
+              }),
+            ),
+            immediateOps: [
+              {
+                opId: 'op-r3-h-conn',
+                type: 'connect_border',
+                pairId: ghPairId,
+                kind: 'highway',
+                head: 'highway',
+              },
+            ],
+          },
+        ),
+        'openid-r3-h',
+      ),
+    );
+    nowMs += 60_000;
+    const gRamp = buildConnectBorderChanges({
+      edge: ghEdge.ourEdge,
+      cell: 100,
+      kind: 'highway',
+      nowMs,
+      idBase: 12_580,
+      connectedToMain: true,
+      status: 'active',
+    });
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: g.cityId,
+            sessionId: g.sessionId,
+            batchId: 'r3-g-downgrade-vs-hw',
+            syncSeq: 1,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({
+              roadsRemove: [12_502],
+              roadsUpsert: gRamp.roadsUpsert,
+              objectsUpsert: gRamp.objectsUpsert,
+            }),
+          },
+        ),
+        'openid-r3-g',
+      ),
+    );
+    const gAfterVsHw = getPortSideDoc(server, ghPairId, 'highway', ghSides.ours);
+    expect(gAfterVsHw.head).toBe('ramp');
+    expect(gAfterVsHw.matched).toBe(true);
+
+    // 之后 H 拆掉自己这头高速时，因 G 已诚实变为 'ramp'，H 若降级到 Lv 6 则因需 7 级高速接回而进入 waiting(level_7)
+    const cityH = mustGet(server.database.cities.get(h.cityId), 'cityH');
+    cityH.level = 6;
+    cityH.xp_level_at = [
+      cityH.created_at,
+      nowMs - HOUR_MS,
+      nowMs - HOUR_MS,
+      nowMs - HOUR_MS,
+      nowMs - HOUR_MS,
+      nowMs - HOUR_MS,
+      0,
+      0,
+      0,
+      0,
+    ];
+    nowMs += 60_000;
+    expectOkData(
+      await server.call(
+        makeSyncRequest(
+          {
+            cityId: h.cityId,
+            sessionId: h.sessionId,
+            batchId: 'r3-h-demolish-after-g-downgrade',
+            syncSeq: 1,
+            clientSentAt: nowMs,
+          },
+          {
+            changes: makeEmptyChanges({ roadsRemove: [12_552] }),
+            immediateOps: [
+              { opId: 'op-r3-h-dem', type: 'demolish_border', pairId: ghPairId, kind: 'highway' },
+            ],
+          },
+        ),
+        'openid-r3-h',
+      ),
+    );
+    const hAfterDem = getPortSideDoc(server, ghPairId, 'highway', ghSides.theirs);
+    expect(hAfterDem.head).toBe('none');
+    expect(hAfterDem.state).toBe('waiting');
+  });
+});

@@ -155,7 +155,7 @@ async function writeCancelledConstructionWithRetry(params: {
   ourSlot?: SlotDoc | null;
   neighborSlotCache?: Map<string, SlotDoc | null>;
   nowMs: number;
-}): Promise<'committed' | 'stale' | 'exhausted'> {
+}): Promise<{ status: 'committed' | 'stale' | 'exhausted'; cancelledRefund?: number }> {
   const {
     deps,
     city,
@@ -198,10 +198,12 @@ async function writeCancelledConstructionWithRetry(params: {
       reasonCode,
       cancelledRefund: safeOp.schemeCost,
     });
-    if (txRes.status === 'stale') return 'stale';
-    if (txRes.status === 'committed') return 'committed';
+    if (txRes.status === 'stale') return { status: 'stale' };
+    if (txRes.status === 'committed') {
+      return { status: 'committed', cancelledRefund: safeOp.schemeCost };
+    }
   }
-  return 'exhausted';
+  return { status: 'exhausted' };
 }
 
 interface ImmediateOpAttemptOutcome {
@@ -227,12 +229,14 @@ async function handleImmediateOpCancellation(params: {
     ...params.op,
     status: 'cancelled',
     reasonCode: params.reasonCode,
-    ...(params.op.schemeCost !== undefined ? { cancelledRefund: params.op.schemeCost } : {}),
+    ...(cancelRes.cancelledRefund !== undefined
+      ? { cancelledRefund: cancelRes.cancelledRefund }
+      : {}),
   };
-  if (cancelRes === 'stale') {
+  if (cancelRes.status === 'stale') {
     return { done: true, completed: false, op: cancelledOp, stale: true };
   }
-  if (cancelRes === 'exhausted') {
+  if (cancelRes.status === 'exhausted') {
     return { done: true, completed: false, op: params.op, stale: false };
   }
   return { done: true, completed: true, op: cancelledOp, stale: false };

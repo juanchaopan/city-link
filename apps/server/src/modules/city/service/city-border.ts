@@ -323,6 +323,7 @@ interface EvaluateBuildBorderParams {
   world: WorldService;
   neighborSlotCache?: Map<string, SlotDoc | null>;
   verifiedCache?: Map<string, VerifiedCityState>;
+  batchOtherKindCell?: number | null;
   nowMs: number;
 }
 
@@ -410,6 +411,7 @@ async function evaluateBuildBorderOp(
     verifiedStorage: params.verifiedStorage,
     repository: params.repository,
     verifiedCache: params.verifiedCache,
+    batchOtherKindCell: params.batchOtherKindCell,
   });
   const orthogonalEntry = hasOrthogonalEntryInVerified(
     params.verifiedState,
@@ -463,7 +465,7 @@ export function checkConnectBorderPreconditions(params: {
 
   const ourDoc = getSideDoc(port, ourSide);
   if (ourDoc.matched || ourDoc.state === 'connected') return 'ALREADY_EXISTS';
-  if (ourDoc.state === 'frozen' && ourDoc.connect_construction != null) return 'ALREADY_EXISTS';
+  if (ourDoc.state === 'frozen') return 'ALREADY_EXISTS';
 
   const waiting = evaluateSideWaitingState({
     pairId,
@@ -610,9 +612,7 @@ function canApplyDemolishOrCancelSide(
 ): boolean {
   if (!ourDoc) return false;
   if (ourDoc.head !== 'none') return true;
-  return (
-    opType === 'cancel_stub' && ourDoc.state === 'frozen' && ourDoc.connect_construction != null
-  );
+  return (opType === 'cancel_stub' || opType === 'demolish_border') && ourDoc.state === 'frozen';
 }
 
 async function evaluateDemolishOrCancelOp(params: {
@@ -712,6 +712,7 @@ interface EvaluateImmediateOpCheckParams {
   ourSlot?: SlotDoc | null;
   neighborSlotCache?: Map<string, SlotDoc | null>;
   neighborVerifiedCache?: Map<string, VerifiedCityState>;
+  batchOtherKindCell?: number | null;
 }
 
 /** 对单条当场确认操作执行完整只读检查（盖章前第 7 步与盖章后冲突/补做重判共用）。 */
@@ -766,6 +767,7 @@ export async function evaluateImmediateOpCheck(
     verifiedStorage: params.verifiedStorage,
     repository: params.repository,
     verifiedCache: params.neighborVerifiedCache,
+    batchOtherKindCell: params.batchOtherKindCell,
   });
 }
 
@@ -775,7 +777,18 @@ function isConnectOpApplied(op: LastBatchImmediateOpRecord, ourDoc: BorderPortSi
     const expectedHead = op.head ?? (op.kind === 'highway' ? 'ramp' : 'freight_station');
     return ourDoc.head === expectedHead;
   }
-  return op.constructionId != null && ourDoc.connect_construction === op.constructionId;
+  if (ourDoc.state === 'frozen') {
+    return op.constructionId == null || ourDoc.connect_construction === op.constructionId;
+  }
+  return false;
+}
+
+function isBuildOpApplied(
+  op: LastBatchImmediateOpRecord,
+  port: BorderPortDoc,
+  ourDoc: BorderPortSideDoc,
+): boolean {
+  return ourDoc.head === op.kind && (op.cell == null || port.cell === op.cell);
 }
 
 /** 判断某条当场确认操作的目标状态是否已落库（或已登记为服务端取消）。 */
@@ -787,11 +800,9 @@ export function isImmediateOpAlreadyApplied(
   if (!port) return op.type === 'demolish_border' || op.type === 'cancel_stub';
   const ourDoc = getSideDoc(port, op.side);
   if (op.constructionId != null && ourDoc.cancelled_construction === op.constructionId) return true;
-  if (op.type === 'build_border') {
-    return ourDoc.head === op.kind && (op.cell == null || port.cell === op.cell);
-  }
+  if (op.type === 'build_border') return isBuildOpApplied(op, port, ourDoc);
   if (op.type === 'connect_border') return isConnectOpApplied(op, ourDoc);
-  return ourDoc.head === 'none';
+  return ourDoc.head === 'none' && ourDoc.state !== 'frozen';
 }
 
 function applyBuildBorderToPair(params: {
@@ -913,7 +924,7 @@ function tryDispatchCancelStubOp(params: {
 }): BorderSideEffects | null {
   const { op, port, city, neighborCity, nowMs } = params;
   const ourDoc = getSideDoc(port, op.side);
-  if (ourDoc.state === 'frozen' && ourDoc.connect_construction != null) {
+  if (ourDoc.state === 'frozen') {
     return applyPortSideUnfrozen({
       pairId: op.pairId,
       kind: op.kind,
@@ -926,6 +937,7 @@ function tryDispatchCancelStubOp(params: {
     }).effects;
   }
   const otherDoc = getSideDoc(port, otherSideOf(op.side));
+  if (otherDoc.state === 'frozen') return null;
   const action = resolveCancelStubAction({
     head: otherDoc.head,
     connectConstruction: otherDoc.connect_construction ?? null,

@@ -1,5 +1,6 @@
-import type { ImmediateOp, SyncChanges } from '@city-link/protocol';
+import type { BorderPortKind, ImmediateOp, SyncChanges } from '@city-link/protocol';
 import {
+  BALANCE_CONFIG_V1,
   evaluateEdgeLevelBorderBlock,
   getBorderTileIndex,
   isCellInBorderRanges,
@@ -22,6 +23,7 @@ import {
   parsePairSides,
   resolveConnectHead,
 } from './city-border';
+import { getRequiredLevelForBorderHead } from './city-border-construction';
 import {
   computeNeighborAllowedCellRanges,
   getSideDoc,
@@ -240,16 +242,46 @@ async function loadQualifiedRailOpContext(params: {
   };
 }
 
-async function qualifyBuildRailOpBorderTile(params: {
+type BatchBuildCellsByPair = Map<string, Partial<Record<BorderPortKind, number>>>;
+
+function getBatchOtherKindCell(
+  batchBuildCellsByPair: BatchBuildCellsByPair,
+  pairId: string,
+  kind: BorderPortKind,
+): number | undefined {
+  const otherKind: BorderPortKind = kind === 'highway' ? 'rail' : 'highway';
+  return batchBuildCellsByPair.get(pairId)?.[otherKind];
+}
+
+function recordBatchBuildCell(
+  batchBuildCellsByPair: BatchBuildCellsByPair,
+  pairId: string,
+  kind: BorderPortKind,
+  cell: number | undefined,
+): void {
+  if (cell === undefined) return;
+  const entry = batchBuildCellsByPair.get(pairId) ?? {};
+  entry[kind] = cell;
+  batchBuildCellsByPair.set(pairId, entry);
+}
+
+async function qualifyBuildOpBorderTile(params: {
   deps: BorderTileDeps;
   borderCache: SyncAttemptBorderCache;
+  city: CityDoc;
   op: ImmediateOp;
   ctx: ValidatedOpNeighborContext;
+  batchOtherKindCell?: number;
   serverNow: number;
 }): Promise<number | null> {
-  const { deps, borderCache, op, ctx, serverNow } = params;
+  const { deps, borderCache, city, op, ctx, batchOtherKindCell, serverNow } = params;
+  if (city.level < getRequiredLevelForBorderHead(op.kind)) return null;
   if (op.cell === undefined || !isValidBorderCell(op.cell)) return null;
-  const sideHeads = extractPortSideHeads(ctx.existingPair, 'rail', ctx.ourSide);
+  const minSpacing = BALANCE_CONFIG_V1.map.worldRules.minBorderPortSpacing;
+  if (batchOtherKindCell !== undefined && Math.abs(op.cell - batchOtherKindCell) < minSpacing) {
+    return null;
+  }
+  const sideHeads = extractPortSideHeads(ctx.existingPair, op.kind, ctx.ourSide);
   const blockReason = evaluateEdgeLevelBorderBlock({
     hasNeighborCity: true,
     neighborProtectedUntil: ctx.neighborCity.protected_until,
@@ -259,13 +291,14 @@ async function qualifyBuildRailOpBorderTile(params: {
   if (blockReason !== null) return null;
   const { allowedCellRanges } = await computeNeighborAllowedCellRanges({
     ourEdge: ctx.ourEdge,
-    kind: 'rail',
+    kind: op.kind,
     neighborSlot: ctx.neighborSlot,
     neighborCity: ctx.neighborCity,
     existingPair: ctx.existingPair,
     verifiedStorage: deps.verifiedStorage,
     repository: deps.repository,
     verifiedCache: borderCache.neighborVerifiedCache,
+    batchOtherKindCell,
   });
   if (!isCellInBorderRanges(op.cell, allowedCellRanges)) return null;
   return getBorderTileIndex(ctx.ourEdge, op.cell);
@@ -306,15 +339,24 @@ async function qualifySingleOpBorderTile(params: {
   ourSlot: SlotDoc;
   op: ImmediateOp;
   mode: 'rail' | 'station';
+  batchOtherKindCell?: number;
   serverNow: number;
 }): Promise<number | null> {
-  const { deps, borderCache, city, ourSlot, op, mode, serverNow } = params;
+  const { deps, borderCache, city, ourSlot, op, mode, batchOtherKindCell, serverNow } = params;
   if (mode === 'station' && op.type !== 'connect_border') return null;
   if (op.type !== 'build_border' && op.type !== 'connect_border') return null;
   const ctx = await loadQualifiedRailOpContext({ deps, borderCache, ourSlot, op });
   if (!ctx) return null;
   if (op.type === 'build_border') {
-    return qualifyBuildRailOpBorderTile({ deps, borderCache, op, ctx, serverNow });
+    return qualifyBuildOpBorderTile({
+      deps,
+      borderCache,
+      city,
+      op,
+      ctx,
+      batchOtherKindCell,
+      serverNow,
+    });
   }
   return qualifyConnectRailOpBorderTile({
     op,
@@ -323,6 +365,37 @@ async function qualifySingleOpBorderTile(params: {
     expectedHead: mode === 'rail' ? 'rail' : 'freight_station',
     serverNow,
   });
+}
+
+async function processQualifiedOpForBorderTiles(params: {
+  deps: BorderTileDeps;
+  borderCache: SyncAttemptBorderCache;
+  city: CityDoc;
+  ourSlot: SlotDoc;
+  op: ImmediateOp;
+  mode: 'rail' | 'station';
+  batchBuildCellsByPair: BatchBuildCellsByPair;
+  opTilesByOpId: Map<string, number>;
+  serverNow: number;
+}): Promise<void> {
+  const { op, mode, batchBuildCellsByPair, opTilesByOpId } = params;
+  if (op.kind !== 'rail') {
+    if (mode !== 'rail' || op.type !== 'build_border') return;
+    const batchOtherKindCell = getBatchOtherKindCell(batchBuildCellsByPair, op.pairId, 'highway');
+    const hwTile = await qualifySingleOpBorderTile({ ...params, batchOtherKindCell });
+    if (hwTile !== null) recordBatchBuildCell(batchBuildCellsByPair, op.pairId, 'highway', op.cell);
+    return;
+  }
+  const batchOtherKindCell =
+    op.type === 'build_border'
+      ? getBatchOtherKindCell(batchBuildCellsByPair, op.pairId, 'rail')
+      : undefined;
+  const tile = await qualifySingleOpBorderTile({ ...params, batchOtherKindCell });
+  if (tile === null) return;
+  opTilesByOpId.set(op.opId, tile);
+  if (op.type === 'build_border') {
+    recordBatchBuildCell(batchBuildCellsByPair, op.pairId, 'rail', op.cell);
+  }
 }
 
 async function collectQualifiedOpBorderTiles(params: {
@@ -337,13 +410,17 @@ async function collectQualifiedOpBorderTiles(params: {
   const opTilesByOpId = new Map<string, number>();
   if (params.city.level < RAIL_UNLOCK_LEVEL) return opTilesByOpId;
   const seenPortKeys = new Set<string>();
+  const batchBuildCellsByPair: BatchBuildCellsByPair = new Map();
   for (const op of params.immediateOps ?? []) {
     const portKey = `${op.pairId}:${op.kind}`;
     if (seenPortKeys.has(portKey)) continue;
     seenPortKeys.add(portKey);
-    if (op.kind !== 'rail') continue;
-    const tile = await qualifySingleOpBorderTile({ ...params, op });
-    if (tile !== null) opTilesByOpId.set(op.opId, tile);
+    await processQualifiedOpForBorderTiles({
+      ...params,
+      op,
+      batchBuildCellsByPair,
+      opTilesByOpId,
+    });
   }
   return opTilesByOpId;
 }

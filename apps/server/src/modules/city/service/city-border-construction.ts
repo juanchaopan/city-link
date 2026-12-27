@@ -119,12 +119,12 @@ function getFallbackFacilityDurationMs(head: BorderPortActiveHead): number {
 
 function isClientConstructionAcceptable(params: {
   clientConstructionId: number | undefined;
-  matchingConstructions: readonly SyncConstruction[];
+  activeConstructions: readonly SyncConstruction[];
   authoritativeActive: SyncConstruction | null;
 }): boolean {
-  const { clientConstructionId, matchingConstructions, authoritativeActive } = params;
+  const { clientConstructionId, activeConstructions, authoritativeActive } = params;
   if (clientConstructionId === undefined) return true;
-  const matched = matchingConstructions.find((item) => item.id === clientConstructionId);
+  const matched = activeConstructions.find((item) => item.id === clientConstructionId);
   if (!matched) return false;
   if (authoritativeActive !== null && matched.id !== authoritativeActive.id) return false;
   return true;
@@ -159,10 +159,10 @@ export function resolveAuthoritativeBorderConstruction(params: {
   const physical = findMatchingBorderPhysicalObjects(verifiedState, head, borderTile, nowMs);
   if (physical.objectIds.size === 0) return { valid: false };
 
-  const matchingConstructions = verifiedState.constructions.filter(
-    (item) => item.kind !== 'demolish' && physical.objectIds.has(item.objectId),
+  const activeConstructions = verifiedState.constructions.filter(
+    (item) =>
+      item.kind !== 'demolish' && item.finishAt > nowMs && physical.objectIds.has(item.objectId),
   );
-  const activeConstructions = matchingConstructions.filter((item) => item.finishAt > nowMs);
   const authoritativeActive = pickAuthoritativeActiveConstruction(
     activeConstructions,
     clientConstructionId,
@@ -170,7 +170,7 @@ export function resolveAuthoritativeBorderConstruction(params: {
   if (
     !isClientConstructionAcceptable({
       clientConstructionId,
-      matchingConstructions,
+      activeConstructions,
       authoritativeActive,
     })
   ) {
@@ -199,7 +199,7 @@ export function resolveAuthoritativeBorderConstruction(params: {
   }
   return {
     valid: true,
-    constructionId: clientConstructionId,
+    constructionId: undefined,
     isConstructing: false,
     finishAt: nowMs,
   };
@@ -244,11 +244,15 @@ function resolveBorderOwnershipTarget(params: {
 }
 
 /**
- * 写入 `cancelled_construction` 前的终道防线归属校验：
- * 确认 `op.constructionId` 确实是 `verifiedState.constructions` 中归属于本口边界物理设施/干线的非拆除工程。
+ * 写入 `cancelled_construction` 前的终道防线归属与资格校验：
+ * 确认 `op.constructionId` 确实是 `verifiedState.constructions` 中归属于本口边界物理设施/干线的未完工非拆除工程，
+ * 且属于本批新建工程或仍在撤销窗内，防止将历史旧工程洗成 100% 服务端取消退款。
  */
 export function isBorderConstructionOwnedByOp(params: {
-  op: Pick<LastBatchImmediateOpRecord, 'type' | 'kind' | 'head' | 'cell' | 'constructionId'>;
+  op: Pick<
+    LastBatchImmediateOpRecord,
+    'type' | 'kind' | 'head' | 'cell' | 'constructionId' | 'constructionCreatedInBatch'
+  >;
   verifiedState: VerifiedCityState;
   ourSlot: SlotDoc | null;
   neighborSlot: SlotDoc | null;
@@ -264,10 +268,13 @@ export function isBorderConstructionOwnedByOp(params: {
     params.nowMs,
   );
   if (physical.objectIds.size === 0) return false;
+  const createdInBatch = Boolean(params.op.constructionCreatedInBatch);
   return params.verifiedState.constructions.some(
     (item) =>
       item.id === target.constructionId &&
       item.kind !== 'demolish' &&
+      item.finishAt > params.nowMs &&
+      (createdInBatch || item.undoUntil > params.nowMs) &&
       physical.objectIds.has(item.objectId),
   );
 }
