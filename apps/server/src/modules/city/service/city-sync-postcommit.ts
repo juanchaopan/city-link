@@ -23,6 +23,7 @@ import {
   isImmediateOpAlreadyApplied,
   parsePairSides,
 } from './city-border';
+import { isBorderConstructionOwnedByOp } from './city-border-construction';
 import { loadVerifiedStateOrEmpty, promoteNextQueuedPortForCity } from './city-border-helpers';
 import {
   buildPlannedRecheckMutationTx,
@@ -115,30 +116,87 @@ async function resolveInitialCancelPair(params: {
   return buildCancelledConstructionPair(initialPair, { ...op, side: parsed.ourSide });
 }
 
+async function sanitizeOpForCancellation(params: {
+  deps: PostCommitDeps;
+  city: CityDoc;
+  op: LastBatchImmediateOpRecord;
+  verifiedState: VerifiedCityState;
+  existingPair: BorderPairDoc | null;
+  ourSlot?: SlotDoc | null;
+  neighborSlotCache?: Map<string, SlotDoc | null>;
+  nowMs: number;
+}): Promise<LastBatchImmediateOpRecord> {
+  const { deps, city, op, verifiedState, existingPair, ourSlot, neighborSlotCache, nowMs } = params;
+  if (op.constructionId == null) return op;
+  const parsed = parsePairSides(op.pairId, city.slot_id);
+  if (!parsed) return { ...op, constructionId: undefined, schemeCost: undefined };
+  const [resolvedOurSlot, neighborSlot] = await Promise.all([
+    resolveSlotDoc(deps, city.slot_id, ourSlot, neighborSlotCache),
+    resolveSlotDoc(deps, parsed.neighborSlotId, undefined, neighborSlotCache),
+  ]);
+  const owned = isBorderConstructionOwnedByOp({
+    op,
+    verifiedState,
+    ourSlot: resolvedOurSlot,
+    neighborSlot,
+    existingPair,
+    nowMs,
+  });
+  return owned ? op : { ...op, constructionId: undefined, schemeCost: undefined };
+}
+
 async function writeCancelledConstructionWithRetry(params: {
   deps: PostCommitDeps;
   city: CityDoc;
   expectedSyncSeq: number;
   op: LastBatchImmediateOpRecord;
+  verifiedState: VerifiedCityState;
   reasonCode: ImmediateOpReasonCode;
   ourSlot?: SlotDoc | null;
   neighborSlotCache?: Map<string, SlotDoc | null>;
+  nowMs: number;
 }): Promise<'committed' | 'stale' | 'exhausted'> {
-  const { deps, city, expectedSyncSeq, op, reasonCode, ourSlot, neighborSlotCache } = params;
+  const {
+    deps,
+    city,
+    expectedSyncSeq,
+    op,
+    verifiedState,
+    reasonCode,
+    ourSlot,
+    neighborSlotCache,
+    nowMs,
+  } = params;
   for (let attempt = 0; attempt < MAX_BORDER_TX_RETRIES; attempt += 1) {
     const freshPair = await deps.repository.findBorderPairById(op.pairId);
+    const safeOp = await sanitizeOpForCancellation({
+      deps,
+      city,
+      op,
+      verifiedState,
+      existingPair: freshPair,
+      ourSlot,
+      neighborSlotCache,
+      nowMs,
+    });
     const nextPair = freshPair
-      ? buildCancelledConstructionPair(freshPair, op)
-      : await resolveInitialCancelPair({ deps, city, op, ourSlot, neighborSlotCache });
+      ? buildCancelledConstructionPair(freshPair, safeOp)
+      : await resolveInitialCancelPair({
+          deps,
+          city,
+          op: safeOp,
+          ourSlot,
+          neighborSlotCache,
+        });
     const txRes = await deps.repository.cancelBorderConstructionTx({
       actorCityId: city.id,
       expectedSyncSeq,
-      pairId: op.pairId,
+      pairId: safeOp.pairId,
       expectedVersion: freshPair?.version ?? 0,
       nextPair,
-      opId: op.opId,
+      opId: safeOp.opId,
       reasonCode,
-      cancelledRefund: op.schemeCost,
+      cancelledRefund: safeOp.schemeCost,
     });
     if (txRes.status === 'stale') return 'stale';
     if (txRes.status === 'committed') return 'committed';
@@ -158,9 +216,11 @@ async function handleImmediateOpCancellation(params: {
   city: CityDoc;
   expectedSyncSeq: number;
   op: LastBatchImmediateOpRecord;
+  verifiedState: VerifiedCityState;
   reasonCode: ImmediateOpReasonCode;
   ourSlot?: SlotDoc | null;
   neighborSlotCache?: Map<string, SlotDoc | null>;
+  nowMs: number;
 }): Promise<ImmediateOpAttemptOutcome> {
   const cancelRes = await writeCancelledConstructionWithRetry(params);
   const cancelledOp: LastBatchImmediateOpRecord = {
@@ -195,6 +255,9 @@ function mergeEvaluatedOpFields(
 ): LastBatchImmediateOpRecord {
   const merged: LastBatchImmediateOpRecord = { ...op };
   if (evalRes.resolvedHead) merged.head = evalRes.resolvedHead;
+  if (evalRes.resolvedConstructionId !== undefined) {
+    merged.constructionId = evalRes.resolvedConstructionId;
+  }
   if (evalRes.headSince !== undefined) merged.schemeFinishAt = evalRes.headSince;
   if (evalRes.freezesDeadline !== undefined) merged.freezesDeadline = evalRes.freezesDeadline;
   return merged;
@@ -346,9 +409,11 @@ async function attemptSingleImmediateOp(params: {
       city,
       expectedSyncSeq,
       op,
+      verifiedState: params.verifiedState,
       reasonCode: cancelReason ?? 'CELL_UNBUILDABLE',
       ourSlot: params.ourSlot,
       neighborSlotCache: params.neighborSlotCache,
+      nowMs,
     });
   }
   return commitEvaluatedImmediateOp({
@@ -461,6 +526,20 @@ async function clearReportedCancelledConstructions(params: {
   return { stale: false, completed };
 }
 
+async function promoteRecheckCities(
+  deps: PostCommitDeps,
+  promoteCityId: string | null,
+  secondaryPromoteCityId: string | null | undefined,
+  nowMs: number,
+): Promise<void> {
+  if (promoteCityId) {
+    await promoteNextQueuedPortForCity(deps.repository, promoteCityId, nowMs, deps.world);
+  }
+  if (secondaryPromoteCityId && secondaryPromoteCityId !== promoteCityId) {
+    await promoteNextQueuedPortForCity(deps.repository, secondaryPromoteCityId, nowMs, deps.world);
+  }
+}
+
 async function applyRecheckMutationWithRetry(params: {
   deps: PostCommitDeps;
   city: CityDoc;
@@ -489,9 +568,7 @@ async function applyRecheckMutationWithRetry(params: {
     const res = await deps.repository.applyBorderPairMutationTx(built.txInput);
     if (res.status === 'stale') return 'stale';
     if (res.status === 'committed') {
-      if (built.promoteCityId) {
-        await promoteNextQueuedPortForCity(deps.repository, built.promoteCityId, nowMs, deps.world);
-      }
+      await promoteRecheckCities(deps, built.promoteCityId, built.secondaryPromoteCityId, nowMs);
       return 'done';
     }
   }

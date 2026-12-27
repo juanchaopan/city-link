@@ -14,8 +14,10 @@ import {
 import {
   BALANCE_CONFIG_V1,
   CONFIG_VERSION,
+  createEmptyVerifiedState,
   createInitialCitySave,
   encodeCitySave,
+  encodeVerifiedState,
 } from '@city-link/sim';
 import { describe, expect, it, vi } from 'vitest';
 import { createMemoryCityRepository } from '../../../adapters/memory/city-repository';
@@ -157,17 +159,6 @@ function buildCustomApp(params: {
   });
 }
 
-function pickBuildableCell(server: MemoryServer, fromSlotId: string, toSlotId: string): number {
-  const fromSlot = server.database.slots.get(fromSlotId);
-  const toSlot = server.database.slots.get(toSlotId);
-  if (!fromSlot || !toSlot?.edge_buildable) return 128;
-  const dx = toSlot.gx - fromSlot.gx;
-  const dy = toSlot.gy - fromSlot.gy;
-  const edge = dx === 1 ? 'W' : dx === -1 ? 'E' : dy === 1 ? 'N' : 'S';
-  const span = toSlot.edge_buildable[edge][0];
-  return span ? span.start : 128;
-}
-
 function mustGet<T>(value: T | undefined, label: string): T {
   if (value === undefined) throw new Error(`missing ${label}`);
   return value;
@@ -275,7 +266,6 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
             pairId,
             kind: 'highway',
             cell: borderInfo.cell,
-            constructionId: 501,
           },
         ],
       },
@@ -559,7 +549,23 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
 
     nowMs += (BALANCE_CONFIG_V1.time.newCityProtectionDays + 1) * 86_400_000;
     const cityA = mustGet(server.database.cities.get(a.cityId), 'cityA');
-    const recCell = pickBuildableCell(server, a.slotId, b.slotId);
+    const recBorder = findDryBuildableBorderCell(server, a.slotId, b.slotId);
+    const recCell = recBorder.cell;
+    const recChanges = buildConnectedBorderChanges({
+      edge: recBorder.ourEdge,
+      cell: recCell,
+      kind: 'highway',
+      nowMs,
+      idBase: 5200,
+    });
+    const recState = createEmptyVerifiedState(CONFIG_VERSION);
+    recState.syncSeq = 1;
+    recState.roads = [...recChanges.roadsUpsert];
+    recState.objects = [...recChanges.objectsUpsert];
+    const recFileId = `verified/${a.cityId}/1_rec_seed.ctvf.gz`;
+    server.database.verifiedFiles.set(recFileId, encodeVerifiedState(recState));
+    cityA.level = 7;
+    cityA.verified_file = recFileId;
     cityA.sync_seq = 1;
     cityA.last_sync_at = nowMs - 120_000;
     cityA.last_batch_id = 'batch-crashed';
@@ -590,7 +596,6 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
           kind: 'highway',
           side: a.slotId < b.slotId ? 'a' : 'b',
           cell: recCell,
-          constructionId: 801,
           status: 'accepted',
         },
       ],
@@ -668,7 +673,6 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
               pairId,
               kind: 'highway',
               cell: cell1,
-              constructionId: 901,
             },
           ],
         },
@@ -762,7 +766,6 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
               pairId,
               kind: 'highway',
               cell: cell1,
-              constructionId: 902,
             },
           ],
         },
@@ -849,14 +852,27 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
           clientSentAt: nowMs,
         },
         {
-          changes: emptyChanges(
-            buildConnectedBorderChanges({
+          changes: emptyChanges({
+            ...buildConnectedBorderChanges({
               edge: raceBorder.ourEdge,
               cell: raceCell,
               kind: 'highway',
               nowMs,
             }),
-          ),
+            constructionsUpsert: [
+              {
+                id: 777,
+                objectId: 5002,
+                kind: 'build',
+                fromLevel: 0,
+                toLevel: 1,
+                paid: 105_000,
+                startedAt: nowMs,
+                finishAt: nowMs + 180_000,
+                undoUntil: nowMs + 10_000,
+              },
+            ],
+          }),
           immediateOps: [
             {
               opId: 'op-race-hw',

@@ -23,6 +23,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createMemoryServer, type MemoryServer } from '../../../memory';
 import {
   buildConnectBorderChanges,
+  buildConnectedBorderChanges,
   findDryBuildableBorderCell,
 } from '../../../testing/border-test-helpers';
 import { createOpsService } from '../../ops';
@@ -886,6 +887,33 @@ describe('服务端正确性审查修复 B 回归测试（#35）', () => {
     // 2. 恢复阶段（enter -> recoverPendingPostCommit）邻居 verified_file 永久缺失：安全取消该笔 build_border 退款，绝不锁死玩家登录
     cityB.verified_file = 'verified/permanently_missing.ctvf.gz';
     const cityA = mustGet(server.database.cities.get(a.cityId), 'cityA');
+    const aBuild = buildConnectedBorderChanges({
+      edge: border.ourEdge,
+      cell: border.cell,
+      kind: 'highway',
+      nowMs,
+      idBase: 5000,
+    });
+    const aState = createEmptyVerifiedState(CONFIG_VERSION);
+    aState.syncSeq = 1;
+    aState.roads = [...aBuild.roadsUpsert];
+    aState.objects = [...aBuild.objectsUpsert];
+    aState.constructions = [
+      {
+        id: 777,
+        objectId: 5002,
+        kind: 'build',
+        fromLevel: 0,
+        toLevel: 1,
+        paid: 120_000,
+        startedAt: nowMs,
+        finishAt: nowMs + 180_000,
+        undoUntil: nowMs + 10_000,
+      },
+    ];
+    const aFileId = `verified/${a.cityId}/1_recovery_test.ctvf.gz`;
+    server.database.verifiedFiles.set(aFileId, encodeVerifiedState(aState));
+    cityA.verified_file = aFileId;
     cityA.sync_seq = 1;
     cityA.last_batch_result = {
       syncSeq: 1,
@@ -1059,8 +1087,26 @@ describe('服务端正确性审查修复 B 回归测试（#35）', () => {
         { head: 'highway', head_since: legacyHeadSince, state: 'connected', matched: true },
       ),
     };
+    const railConnChanges = buildConnectBorderChanges({
+      edge: bEdgeToA,
+      cell: railCell,
+      kind: 'rail',
+      nowMs,
+      idBase: 5100,
+      status: 'constructing',
+      stationDepth: borderCell.stationDepth,
+      roadSideOffset: borderCell.roadSideOffset,
+    });
+    const bState = createEmptyVerifiedState(CONFIG_VERSION);
+    bState.syncSeq = cityB.sync_seq;
+    bState.roads = [...railConnChanges.roadsUpsert];
+    bState.rails = [...railConnChanges.railsUpsert];
+    bState.objects = [...railConnChanges.objectsUpsert];
+    const bFileId = `verified/${b.cityId}/${String(cityB.sync_seq)}_rail_frozen.ctvf.gz`;
+    server.database.verifiedFiles.set(bFileId, encodeVerifiedState(bState));
+    cityB.verified_file = bFileId;
     const railSideB = getPortSideDoc(server, pairId, 'rail', sides.ours);
-    railSideB.head = 'freight_station';
+    railSideB.head = 'rail';
     railSideB.state = 'frozen';
     railSideB.connect_finish = nowMs - 1_000;
     railSideB.freeze_until = nowMs + HOUR_MS;
@@ -1103,7 +1149,22 @@ describe('服务端正确性审查修复 B 回归测试（#35）', () => {
             clientSentAt: nowMs,
           },
           {
-            changes: makeEmptyChanges(connectChanges),
+            changes: makeEmptyChanges({
+              ...connectChanges,
+              constructionsUpsert: [
+                {
+                  id: 4001,
+                  objectId: 4001,
+                  kind: 'build',
+                  fromLevel: 0,
+                  toLevel: 1,
+                  paid: BALANCE_CONFIG_V1.money.transportInfra.ramp.buildCost,
+                  startedAt: nowMs,
+                  finishAt: nowMs + BALANCE_CONFIG_V1.time.constructionSec.ramp * 1_000,
+                  undoUntil: nowMs + 10_000,
+                },
+              ],
+            }),
             immediateOps: [
               {
                 opId: 'op-m18-conn-hw',

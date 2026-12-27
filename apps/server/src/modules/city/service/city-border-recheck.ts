@@ -23,6 +23,7 @@ import type {
   CityRepository,
   LastBatchImmediateOpRecord,
 } from '../repository/city-repository';
+import { applyBorderSideDemolishToPair } from './city-border-demolish';
 import {
   applyPortSideConnected,
   applyPortSideUnfrozen,
@@ -90,20 +91,36 @@ function isFrozenConstructionCancelledOrGone(
   return false;
 }
 
+function isFrozenPhysicalStillValid(
+  ctx: PortPairContext,
+  ourDoc: BorderPortSideDoc,
+  frozenCtx: FrozenRecheckContext,
+): boolean {
+  const constructingMatch = frozenCtx.getConstructingMatch();
+  if (!constructingMatch || constructingMatch.detectedHead === 'none') return false;
+  const otherDoc = getSideDoc(ctx.port, otherSideOf(ctx.side));
+  const headAllowed =
+    otherDoc.head !== 'none'
+      ? isNetConnectHeadAllowed(ctx.kind, constructingMatch.detectedHead, otherDoc.head)
+      : constructingMatch.detectedHead === ourDoc.head ||
+        constructingMatch.detectedHead === ctx.kind;
+  return constructingMatch.matched && headAllowed;
+}
+
 function classifyFrozenSide(
   ctx: PortPairContext,
   ourDoc: BorderPortSideDoc,
   frozenCtx: FrozenRecheckContext,
   nowMs: number,
 ): PlannedBorderRecheckMutation | null {
-  if (isFrozenConstructionCancelledOrGone(ourDoc, frozenCtx)) {
+  if (
+    !isFrozenPhysicalStillValid(ctx, ourDoc, frozenCtx) ||
+    isFrozenConstructionCancelledOrGone(ourDoc, frozenCtx)
+  ) {
     return { pairId: ctx.pair.id, kind: ctx.kind, side: ctx.side, action: 'unfreeze_cancelled' };
   }
   if (ourDoc.connect_finish != null && nowMs >= ourDoc.connect_finish) {
-    if (frozenCtx.matchItem?.matched || frozenCtx.getConstructingMatch()?.matched) {
-      return { pairId: ctx.pair.id, kind: ctx.kind, side: ctx.side, action: 'complete_frozen' };
-    }
-    return { pairId: ctx.pair.id, kind: ctx.kind, side: ctx.side, action: 'unfreeze_cancelled' };
+    return { pairId: ctx.pair.id, kind: ctx.kind, side: ctx.side, action: 'complete_frozen' };
   }
   if (ourDoc.freeze_until != null && nowMs >= ourDoc.freeze_until) {
     return { pairId: ctx.pair.id, kind: ctx.kind, side: ctx.side, action: 'unfreeze_timeout' };
@@ -247,13 +264,23 @@ function isNetConnectHeadAllowed(
   return isConnectHeadAllowedForNeighbor(kind, ourHead, neighborHead);
 }
 
+function isUnmatchedPhysicalHeadRemoved(
+  ourDoc: BorderPortSideDoc,
+  matchItem: BorderPortMatchItem,
+  getConstructingMatch: () => BorderPortMatchItem | undefined,
+): boolean {
+  if (ourDoc.head === 'none' || matchItem.detectedHead !== 'none') return false;
+  return (getConstructingMatch()?.detectedHead ?? 'none') === 'none';
+}
+
 function classifyUnmatchedOrMatchedSide(params: {
   ctx: PortPairContext;
   ourDoc: BorderPortSideDoc;
   matchItem: BorderPortMatchItem | undefined;
   mainRoadComponents: MainRoadComponentsResult;
+  getConstructingMatch: () => BorderPortMatchItem | undefined;
 }): PlannedBorderRecheckMutation | null {
-  const { ctx, ourDoc, matchItem, mainRoadComponents } = params;
+  const { ctx, ourDoc, matchItem, mainRoadComponents, getConstructingMatch } = params;
   if (!matchItem) return null;
   const otherDoc = getSideDoc(ctx.port, otherSideOf(ctx.side));
   if (
@@ -272,6 +299,16 @@ function classifyUnmatchedOrMatchedSide(params: {
   }
   if (ourDoc.matched) {
     return classifyMatchedSide({ ctx, ourDoc, matchItem, mainRoadComponents });
+  }
+  if (isUnmatchedPhysicalHeadRemoved(ourDoc, matchItem, getConstructingMatch)) {
+    return {
+      pairId: ctx.pair.id,
+      kind: ctx.kind,
+      side: ctx.side,
+      action: 'disconnect',
+      detectedHead: 'none',
+      nextSplitStrikes: 0,
+    };
   }
   return null;
 }
@@ -321,6 +358,16 @@ function withEdgeMutation(
   return { expiredPort: null, mutation: mutation ? { ...mutation, edge } : null };
 }
 
+function isConstructingStubStillConnected(
+  ourDoc: BorderPortSideDoc,
+  frozenCtx: FrozenRecheckContext,
+  nowMs: number,
+): boolean {
+  if (!ourDoc.matched || (ourDoc.head_since ?? 0) <= nowMs) return false;
+  const constructingMatch = frozenCtx.getConstructingMatch();
+  return Boolean(constructingMatch?.matched && constructingMatch.detectedHead !== 'none');
+}
+
 function classifySinglePortForRecheck(params: {
   ctx: PortPairContext;
   city: CityDoc;
@@ -331,23 +378,14 @@ function classifySinglePortForRecheck(params: {
   deadlinePaused: boolean;
   nowMs: number;
 }): { expiredPort: BorderExpiryGuard | null; mutation: PlannedBorderRecheckMutation | null } {
-  const {
-    ctx,
-    city,
-    matchItem,
-    mainRoadComponents,
-    frozenCtx,
-    promoteQueuedKey,
-    deadlinePaused,
-    nowMs,
-  } = params;
+  const { ctx, city, matchItem, mainRoadComponents, frozenCtx, promoteQueuedKey, nowMs } = params;
   const ourDoc = getSideDoc(ctx.port, ctx.side);
   const state = ourDoc.state ?? 'none';
 
   if (state === 'frozen') {
     return withEdgeMutation(classifyFrozenSide(ctx, ourDoc, frozenCtx, nowMs), ctx.edge);
   }
-  if (isRunningPortExpiredInRecheck(state, ourDoc, deadlinePaused, nowMs)) {
+  if (isRunningPortExpiredInRecheck(state, ourDoc, params.deadlinePaused, nowMs)) {
     return {
       expiredPort: {
         pairId: ctx.pair.id,
@@ -367,12 +405,17 @@ function classifySinglePortForRecheck(params: {
     nowMs,
   });
   if (startMut) return { expiredPort: null, mutation: startMut };
-  // 本侧新建边界干线仍在工期内时，跳过断联重判，避免完工前误判为拆除
-  if (ourDoc.matched && (ourDoc.head_since ?? 0) > nowMs) {
+  if (isConstructingStubStillConnected(ourDoc, frozenCtx, nowMs)) {
     return { expiredPort: null, mutation: null };
   }
   return withEdgeMutation(
-    classifyUnmatchedOrMatchedSide({ ctx, ourDoc, matchItem, mainRoadComponents }),
+    classifyUnmatchedOrMatchedSide({
+      ctx,
+      ourDoc,
+      matchItem,
+      mainRoadComponents,
+      getConstructingMatch: frozenCtx.getConstructingMatch,
+    }),
     ctx.edge,
   );
 }
@@ -676,12 +719,69 @@ function applyDisconnectFields(
 }
 
 function isDisconnectOrStartAllowed(
-  action: PlannedBorderRecheckMutation['action'],
+  mutation: PlannedBorderRecheckMutation,
   ourDoc: BorderPortSideDoc,
 ): boolean {
-  if (action === 'start_waiting') return ourDoc.state === 'waiting' || ourDoc.state === 'queued';
-  if (action === 'disconnect') return Boolean(ourDoc.matched);
+  if (mutation.action === 'start_waiting') {
+    return ourDoc.state === 'waiting' || ourDoc.state === 'queued';
+  }
+  if (mutation.action === 'disconnect') {
+    return Boolean(ourDoc.matched) || (mutation.detectedHead === 'none' && ourDoc.head !== 'none');
+  }
   return true;
+}
+
+export interface BuiltRecheckMutationTx {
+  txInput: ApplyBorderPairMutationTxInput;
+  promoteCityId: string | null;
+  secondaryPromoteCityId?: string | null;
+}
+
+function buildRecheckPhysicalDemolishTx(params: {
+  existingPair: BorderPairDoc;
+  nextPair: BorderPairDoc;
+  mutation: PlannedBorderRecheckMutation;
+  city: CityDoc;
+  neighborCity: CityDoc | null;
+  expectedSyncSeq: number;
+  nowMs: number;
+}): BuiltRecheckMutationTx {
+  const { existingPair, nextPair, mutation, city, neighborCity, expectedSyncSeq, nowMs } = params;
+  const effects = applyBorderSideDemolishToPair({
+    pairId: existingPair.id,
+    kind: mutation.kind,
+    side: mutation.side,
+    nextPair,
+    city,
+    neighborCity,
+    neighborEdge: mutation.edge ? oppositeEdge(mutation.edge) : null,
+    noticeSuffix: String(expectedSyncSeq),
+    nowMs,
+  });
+  nextPair.next_due_at = recomputePairNextDueAtForSide(
+    nextPair,
+    mutation.side,
+    city,
+    neighborCity,
+    nowMs,
+  );
+  return {
+    txInput: {
+      actorCityId: city.id,
+      expectedSyncSeq,
+      pairId: existingPair.id,
+      expectedVersion: existingPair.version,
+      nextPair,
+      notifyCityId: neighborCity?.status === 'active' ? neighborCity.id : null,
+      lineHeadMail: effects.lineHeadMail,
+      resolveLineHeadMail: effects.resolveLineHeadMail,
+      noticeMail: effects.noticeMail,
+      runningPortUpdate: effects.runningPortUpdate,
+      secondaryRunningPortUpdate: effects.secondaryRunningPortUpdate ?? null,
+    },
+    promoteCityId: effects.promoteCityId,
+    secondaryPromoteCityId: effects.secondaryPromoteCityId ?? null,
+  };
 }
 
 function applyDisconnectOrStartState(params: {
@@ -754,13 +854,19 @@ function buildRecheckDisconnectOrStartTx(params: {
   neighborCity: CityDoc | null;
   expectedSyncSeq: number;
   nowMs: number;
-}): { txInput: ApplyBorderPairMutationTxInput; promoteCityId: string | null } | null {
+}): BuiltRecheckMutationTx | null {
   const { existingPair, mutation, city, neighborCity, expectedSyncSeq, nowMs } = params;
   const nextPair = structuredClone(existingPair);
   nextPair.version = existingPair.version + 1;
   const port = nextPair.ports[mutation.kind];
-  if (!port || !isDisconnectOrStartAllowed(mutation.action, getSideDoc(port, mutation.side))) {
-    return null;
+  const ourDoc = port ? getSideDoc(port, mutation.side) : null;
+  if (!port || !ourDoc || !isDisconnectOrStartAllowed(mutation, ourDoc)) return null;
+  if (
+    mutation.action === 'disconnect' &&
+    mutation.detectedHead === 'none' &&
+    ourDoc.head !== 'none'
+  ) {
+    return buildRecheckPhysicalDemolishTx({ ...params, nextPair });
   }
   const started = applyDisconnectOrStartState({
     pairId: existingPair.id,
@@ -912,7 +1018,7 @@ export function buildPlannedRecheckMutationTx(params: {
   neighborCity: CityDoc | null;
   expectedSyncSeq: number;
   nowMs: number;
-}): { txInput: ApplyBorderPairMutationTxInput; promoteCityId: string | null } | null {
+}): BuiltRecheckMutationTx | null {
   const action = params.mutation.action;
   if (action === 'complete_frozen' || action === 'connect_from_net') {
     return buildRecheckConnectedTx(params);

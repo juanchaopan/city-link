@@ -507,7 +507,6 @@ describe('边界接口全套服务端逻辑（#35 单元 3）', () => {
               pairId,
               kind: 'highway',
               cell: borderCell.cell,
-              constructionId: 8102,
             },
           ],
         },
@@ -623,7 +622,6 @@ describe('边界接口全套服务端逻辑（#35 单元 3）', () => {
                 pairId,
                 kind: 'rail',
                 cell: border.cell,
-                constructionId: 8202,
               },
             ],
           },
@@ -917,7 +915,6 @@ describe('边界接口全套服务端逻辑（#35 单元 3）', () => {
               pairId,
               kind: 'highway',
               head: 'ramp',
-              constructionId: 9201,
             },
           ],
         },
@@ -1076,7 +1073,6 @@ describe('边界接口全套服务端逻辑（#35 单元 3）', () => {
                 pairId,
                 kind: 'highway',
                 cell: hwBorder.cell,
-                constructionId: 9302,
               },
             ],
           },
@@ -1355,7 +1351,6 @@ describe('边界接口全套服务端逻辑（#35 单元 3）', () => {
                 pairId,
                 kind: 'highway',
                 cell: hwBorder.cell,
-                constructionId: 9402,
               },
               {
                 opId: 'op-rail',
@@ -1363,7 +1358,6 @@ describe('边界接口全套服务端逻辑（#35 单元 3）', () => {
                 pairId,
                 kind: 'rail',
                 cell: railBorder.cell,
-                constructionId: 9502,
               },
             ],
           },
@@ -1431,7 +1425,22 @@ describe('边界接口全套服务端逻辑（#35 单元 3）', () => {
           clientSentAt: nowMs,
         },
         {
-          changes: makeEmptyChanges(hwConnectChanges),
+          changes: makeEmptyChanges({
+            ...hwConnectChanges,
+            constructionsUpsert: [
+              {
+                id: 9701,
+                objectId: 9701,
+                kind: 'build',
+                fromLevel: 0,
+                toLevel: 1,
+                paid: 15_000,
+                startedAt: nowMs,
+                finishAt: nowMs + 180_000,
+                undoUntil: nowMs + 10_000,
+              },
+            ],
+          }),
           immediateOps: [
             {
               opId: 'op-hw-conn',
@@ -1520,7 +1529,6 @@ describe('边界接口全套服务端逻辑（#35 单元 3）', () => {
                 pairId,
                 kind: 'highway',
                 cell: hwBorder.cell,
-                constructionId: 9802,
               },
             ],
           },
@@ -1539,15 +1547,28 @@ describe('边界接口全套服务端逻辑（#35 单元 3）', () => {
             clientSentAt: nowMs,
           },
           {
-            changes: makeEmptyChanges(
-              buildConnectedBorderChanges({
+            changes: makeEmptyChanges({
+              ...buildConnectedBorderChanges({
                 edge: hwBorder.neighborEdge,
                 cell: hwBorder.cell,
                 kind: 'highway',
                 nowMs,
                 idBase: 9850,
               }),
-            ),
+              constructionsUpsert: [
+                {
+                  id: 9852,
+                  objectId: 9852,
+                  kind: 'build',
+                  fromLevel: 0,
+                  toLevel: 1,
+                  paid: 105_000,
+                  startedAt: nowMs,
+                  finishAt: nowMs + 180_000,
+                  undoUntil: nowMs + 10_000,
+                },
+              ],
+            }),
             immediateOps: [
               {
                 opId: 'op-edge-conn',

@@ -7,6 +7,7 @@ import type {
   SyncRoadSegment,
 } from '@city-link/protocol';
 import {
+  BALANCE_CONFIG_V1,
   classifyRoadPath,
   getBorderInwardTileCoord,
   getBorderInwardTileIndex,
@@ -434,6 +435,10 @@ export function buildConnectBorderChanges(params: {
     stationDepth = 2,
     roadSideOffset = 2,
   } = params;
+  const durationMs =
+    (kind === 'highway'
+      ? BALANCE_CONFIG_V1.time.constructionSec.ramp
+      : BALANCE_CONFIG_V1.time.constructionSec.railFreightStation) * 1_000;
   const args = {
     edge,
     cell,
@@ -441,7 +446,7 @@ export function buildConnectBorderChanges(params: {
     connectedToMain,
     status,
     startedAt: status === 'active' ? nowMs - 40_000 : nowMs,
-    finishAt: status === 'active' ? nowMs - 5_000 : nowMs + 180_000,
+    finishAt: status === 'active' ? nowMs - 5_000 : nowMs + durationMs,
   };
   return kind === 'highway'
     ? buildHighwayConnectChanges(args)

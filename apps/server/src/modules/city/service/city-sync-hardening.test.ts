@@ -792,7 +792,6 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
               pairId: adjacentPairId,
               kind: 'highway',
               cell: buildCell,
-              constructionId: 601,
             },
           ],
         },
@@ -811,14 +810,27 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
           clientSentAt: nowMs,
         },
         {
-          changes: makeEmptyChanges(
-            buildConnectBorderChanges({
+          changes: makeEmptyChanges({
+            ...buildConnectBorderChanges({
               edge: borderInfo.neighborEdge,
               cell: buildCell,
               kind: 'highway',
               nowMs,
             }),
-          ),
+            constructionsUpsert: [
+              {
+                id: 701,
+                objectId: 6001,
+                kind: 'build',
+                fromLevel: 0,
+                toLevel: 1,
+                paid: BALANCE_CONFIG_V1.money.transportInfra.ramp.buildCost,
+                startedAt: nowMs,
+                finishAt: nowMs + getConnectBorderDurationMs('highway'),
+                undoUntil: nowMs + 10_000,
+              },
+            ],
+          }),
           immediateOps: [
             {
               opId: 'op-b-connect',
@@ -899,14 +911,27 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
           clientSentAt: nowMs,
         },
         {
-          changes: makeEmptyChanges(
-            buildConnectedBorderChanges({
+          changes: makeEmptyChanges({
+            ...buildConnectedBorderChanges({
               edge: borderInfo.ourEdge,
               cell: buildCell,
               kind: 'highway',
               nowMs,
             }),
-          ),
+            constructionsUpsert: [
+              {
+                id: 811,
+                objectId: 5002,
+                kind: 'build',
+                fromLevel: 0,
+                toLevel: 1,
+                paid: 105_000,
+                startedAt: nowMs,
+                finishAt: nowMs + 180_000,
+                undoUntil: nowMs + 10_000,
+              },
+            ],
+          }),
           immediateOps: [
             {
               opId: 'op-conflict-1',
@@ -1059,7 +1084,6 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
               pairId,
               kind: 'highway',
               cell: buildCell,
-              constructionId: 901,
             },
             {
               opId: 'op-sum-rail',
@@ -1067,7 +1091,6 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
               pairId,
               kind: 'rail',
               cell: railBorder.cell,
-              constructionId: 902,
             },
           ],
           summaryReport: {
@@ -1523,7 +1546,6 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
               pairId,
               kind: 'highway',
               cell: buildCell,
-              constructionId: 1001,
             },
           ],
         },
@@ -1544,14 +1566,27 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
           clientSentAt: nowMs,
         },
         {
-          changes: makeEmptyChanges(
-            buildConnectBorderChanges({
+          changes: makeEmptyChanges({
+            ...buildConnectBorderChanges({
               edge: borderInfo.neighborEdge,
               cell: buildCell,
               kind: 'highway',
               nowMs,
             }),
-          ),
+            constructionsUpsert: [
+              {
+                id: 1002,
+                objectId: 6001,
+                kind: 'build',
+                fromLevel: 0,
+                toLevel: 1,
+                paid: BALANCE_CONFIG_V1.money.transportInfra.ramp.buildCost,
+                startedAt: nowMs,
+                finishAt: nowMs + getConnectBorderDurationMs('highway'),
+                undoUntil: nowMs + 10_000,
+              },
+            ],
+          }),
           immediateOps: [
             {
               opId: 'op-fin-b-connect',
@@ -1628,7 +1663,6 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
               pairId,
               kind: 'highway',
               cell: buildCell,
-              constructionId: 1101,
             },
           ],
         },

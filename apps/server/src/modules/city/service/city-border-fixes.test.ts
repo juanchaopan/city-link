@@ -266,7 +266,6 @@ describe('边界接口正确性修复回归测试（#35 审查修复 A）', () =
                 pairId,
                 kind: 'rail',
                 cell: border.cell,
-                constructionId: 2002,
               },
             ],
           },
@@ -337,6 +336,19 @@ describe('边界接口正确性修复回归测试（#35 审查修复 A）', () =
               },
             ],
             objectsUpsert: [okStation, awayStation, passengerAtBorder],
+            constructionsUpsert: [
+              {
+                id: 2110,
+                objectId: 2101,
+                kind: 'build',
+                fromLevel: 0,
+                toLevel: 1,
+                paid: 100_000,
+                startedAt: nowMs,
+                finishAt: nowMs + 180_000,
+                undoUntil: nowMs + 10_000,
+              },
+            ],
           }),
           immediateOps: [
             {
@@ -425,7 +437,6 @@ describe('边界接口正确性修复回归测试（#35 审查修复 A）', () =
                 pairId,
                 kind: 'highway',
                 cell: hwBorder.cell,
-                constructionId: 2202,
               },
               {
                 opId: 'op-f2-rail',
@@ -433,7 +444,6 @@ describe('边界接口正确性修复回归测试（#35 审查修复 A）', () =
                 pairId,
                 kind: 'rail',
                 cell: railBorder.cell,
-                constructionId: 2252,
               },
             ],
           },
@@ -759,7 +769,6 @@ describe('边界接口正确性修复回归测试（#35 审查修复 A）', () =
                 pairId,
                 kind: 'highway',
                 cell: hwBorder.cell,
-                constructionId: 2402,
               },
               {
                 opId: 'op-f3-rail',
@@ -767,7 +776,6 @@ describe('边界接口正确性修复回归测试（#35 审查修复 A）', () =
                 pairId,
                 kind: 'rail',
                 cell: railBorder.cell,
-                constructionId: 2452,
               },
             ],
           },
@@ -928,7 +936,6 @@ describe('边界接口正确性修复回归测试（#35 审查修复 A）', () =
                 pairId: cdPairId,
                 kind: 'highway',
                 cell: cdBorder.cell,
-                constructionId: 2602,
               },
             ],
           },
@@ -947,8 +954,8 @@ describe('边界接口正确性修复回归测试（#35 审查修复 A）', () =
             clientSentAt: nowMs,
           },
           {
-            changes: makeEmptyChanges(
-              buildConnectBorderChanges({
+            changes: makeEmptyChanges({
+              ...buildConnectBorderChanges({
                 edge: cdBorder.neighborEdge,
                 cell: cdBorder.cell,
                 kind: 'highway',
@@ -956,7 +963,20 @@ describe('边界接口正确性修复回归测试（#35 审查修复 A）', () =
                 idBase: 2650,
                 status: 'constructing',
               }),
-            ),
+              constructionsUpsert: [
+                {
+                  id: 2660,
+                  objectId: 2651,
+                  kind: 'build',
+                  fromLevel: 0,
+                  toLevel: 1,
+                  paid: 15_000,
+                  startedAt: nowMs,
+                  finishAt: nowMs + 180_000,
+                  undoUntil: nowMs + 10_000,
+                },
+              ],
+            }),
             immediateOps: [
               {
                 opId: 'op-f3-d-conn',
@@ -1075,7 +1095,6 @@ describe('边界接口正确性修复回归测试（#35 审查修复 A）', () =
                 pairId: pairAB,
                 kind: 'highway',
                 cell,
-                constructionId: 2702,
               },
             ],
           },
@@ -1113,7 +1132,6 @@ describe('边界接口正确性修复回归测试（#35 审查修复 A）', () =
               pairId: pairBC,
               kind: 'highway',
               cell,
-              constructionId: 2750,
             },
           ],
         },
@@ -1179,7 +1197,6 @@ describe('边界接口正确性修复回归测试（#35 审查修复 A）', () =
               pairId: pairAB,
               kind: 'highway',
               head: 'highway',
-              constructionId: 2750,
             },
           ],
         },
@@ -1509,7 +1526,23 @@ describe('边界接口正确性修复回归测试（#35 审查修复 A）', () =
           clientSentAt: nowMs,
         },
         {
-          changes: makeEmptyChanges({ ...aHwChanges, objectsRemove: [2901] }),
+          changes: makeEmptyChanges({
+            ...aHwChanges,
+            objectsRemove: [2901],
+            constructionsUpsert: [
+              {
+                id: 2952,
+                objectId: 2952,
+                kind: 'build',
+                fromLevel: 0,
+                toLevel: 1,
+                paid: 105_000,
+                startedAt: nowMs,
+                finishAt: nowMs + 180_000,
+                undoUntil: nowMs + 10_000,
+              },
+            ],
+          }),
           immediateOps: [
             {
               opId: 'op-f6-hr',
