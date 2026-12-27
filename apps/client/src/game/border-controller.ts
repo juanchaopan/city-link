@@ -157,6 +157,25 @@ export interface SubmitDemolishOrCancelBorderInput extends BorderImmediateSyncPa
   readonly constructionId?: number;
 }
 
+export interface SubmitDemolishBordersInput extends BorderImmediateSyncPayload {
+  readonly ports: readonly {
+    readonly pairId: string;
+    readonly kind: BorderPortKind;
+    readonly constructionId?: number;
+  }[];
+}
+
+export interface SubmitCancelConnectInput extends BorderImmediateSyncPayload {
+  readonly constructionId: number;
+}
+
+/** D8 在建边界工地归属：区分取消己方线头（`cancel_stub`）与取消接线工程解冻（`cancel_connect`）。 */
+export interface BorderConstructionRef {
+  readonly pairId: string;
+  readonly kind: BorderPortKind;
+  readonly action: 'cancel_stub' | 'cancel_connect';
+}
+
 /** 当场确认边界操作统一返回结果。 */
 export interface BorderImmediateOpOutcome {
   readonly ok: boolean;
@@ -240,13 +259,13 @@ export interface BorderController {
     readonly excludedRailIds?: readonly number[];
     readonly excludedObjectIds?: readonly number[];
   }): BorderDemolishImpact;
-  findBorderPortForConstruction(
-    constructionId: number,
-  ): { readonly pairId: string; readonly kind: BorderPortKind } | null;
+  findBorderPortForConstruction(constructionId: number): BorderConstructionRef | null;
   submitBuildBorder(input: SubmitBuildBorderInput): Promise<BorderImmediateOpOutcome>;
   submitConnectBorder(input: SubmitConnectBorderInput): Promise<BorderImmediateOpOutcome>;
   submitDemolishBorder(input: SubmitDemolishOrCancelBorderInput): Promise<BorderImmediateOpOutcome>;
+  submitDemolishBorders(input: SubmitDemolishBordersInput): Promise<BorderImmediateOpOutcome>;
   submitCancelStub(input: SubmitDemolishOrCancelBorderInput): Promise<BorderImmediateOpOutcome>;
+  submitCancelConnect(input: SubmitCancelConnectInput): Promise<BorderImmediateOpOutcome>;
   shouldShowFirstConnectStubGuide(): boolean;
   markFirstConnectStubGuideSeen(): void;
   subscribeUiEvents(listener: (event: BorderUiEvent) => void): () => void;
@@ -295,6 +314,8 @@ interface BorderRuntime {
   errorMessage: string | null;
   inFlightList: Promise<void> | null;
   pendingRefreshAfterFlight: boolean;
+  pendingRefreshWaiter: Promise<void> | null;
+  resolvePendingRefreshWaiter: (() => void) | null;
   strokeEpoch: number;
   opSeq: number;
   disposed: boolean;
@@ -391,19 +412,23 @@ function findPortByTileOverlap(
 function findBorderPortForConstructionInRuntime(
   rt: BorderRuntime,
   constructionId: number,
-): { readonly pairId: string; readonly kind: BorderPortKind } | null {
+): BorderConstructionRef | null {
   for (const pair of rt.pairs) {
     for (const kind of ['highway', 'rail'] as const) {
-      if (pair.ports[kind]?.ourSide.connectConstruction === constructionId) {
-        return { pairId: pair.pairId, kind };
+      const side = pair.ports[kind]?.ourSide;
+      if (side?.state === 'frozen' && side.connectConstruction === constructionId) {
+        return { pairId: pair.pairId, kind, action: 'cancel_connect' };
       }
     }
   }
   const state = rt.options.session.getState();
   const construction = state.constructions.get(constructionId);
-  return construction
-    ? findPortByTileOverlap(rt.pairs, resolveConstructionTiles(state, construction.objectId))
-    : null;
+  if (!construction) return null;
+  const overlap = findPortByTileOverlap(
+    rt.pairs,
+    resolveConstructionTiles(state, construction.objectId),
+  );
+  return overlap ? { ...overlap, action: 'cancel_stub' } : null;
 }
 
 interface CancelDeltaShape {
@@ -563,6 +588,13 @@ function reconcileCancelledConstructionsFromPairs(
   }
 }
 
+function settlePendingRefreshWaiter(rt: BorderRuntime): void {
+  const resolveWaiter = rt.resolvePendingRefreshWaiter;
+  rt.pendingRefreshWaiter = null;
+  rt.resolvePendingRefreshWaiter = null;
+  resolveWaiter?.();
+}
+
 async function runRefreshBorderPorts(rt: BorderRuntime): Promise<void> {
   if (rt.disposed) return;
   if (!rt.options.getIsOnline()) {
@@ -572,7 +604,10 @@ async function runRefreshBorderPorts(rt: BorderRuntime): Promise<void> {
   }
   if (rt.inFlightList) {
     rt.pendingRefreshAfterFlight = true;
-    return rt.inFlightList;
+    rt.pendingRefreshWaiter ??= new Promise<void>((resolve) => {
+      rt.resolvePendingRefreshWaiter = resolve;
+    });
+    return rt.pendingRefreshWaiter;
   }
 
   rt.isLoading = true;
@@ -603,9 +638,16 @@ async function runRefreshBorderPorts(rt: BorderRuntime): Promise<void> {
         publishView(rt);
         if (rt.pendingRefreshAfterFlight) {
           rt.pendingRefreshAfterFlight = false;
-          void runRefreshBorderPorts(rt);
+          const resolveWaiter = rt.resolvePendingRefreshWaiter;
+          rt.pendingRefreshWaiter = null;
+          rt.resolvePendingRefreshWaiter = null;
+          void runRefreshBorderPorts(rt).finally(() => {
+            resolveWaiter?.();
+          });
+          return;
         }
       }
+      settlePendingRefreshWaiter(rt);
     });
 
   rt.inFlightList = task;
@@ -667,7 +709,7 @@ function makeOfflineOpRejection(opId: string): BorderImmediateOpOutcome {
 }
 
 function buildImmediateSyncInput(
-  op: ImmediateOp,
+  ops: readonly ImmediateOp[],
   payload: BorderImmediateSyncPayload,
 ): LocalSyncInput {
   return {
@@ -675,17 +717,15 @@ function buildImmediateSyncInput(
     ...(payload.moneyDelta !== undefined ? { moneyDelta: payload.moneyDelta } : {}),
     ...(payload.expenseReported !== undefined ? { expenseReported: payload.expenseReported } : {}),
     ...(payload.summaryReport ? { summaryReport: payload.summaryReport } : {}),
-    immediateOps: [op],
+    ...(ops.length > 0 ? { immediateOps: [...ops] } : {}),
   };
 }
 
-function finalizeCancelledOpOutcome(
+function recordCancelledOpRollbackBeforeRefresh(
   rt: BorderRuntime,
   op: ImmediateOp,
   opResult: ImmediateOpResult | undefined,
-  syncResult: CitySyncResult,
-): BorderImmediateOpOutcome {
-  const reasonCode = opResult?.reasonCode;
+): number {
   const refundHint = opResult?.cancelledRefund ?? op.schemeCost ?? 0;
   if (op.constructionId !== undefined) {
     recordCancelledConstructionRollback({
@@ -696,6 +736,17 @@ function finalizeCancelledOpOutcome(
       refundHint,
     });
   }
+  return refundHint;
+}
+
+function finalizeCancelledOpOutcome(
+  rt: BorderRuntime,
+  op: ImmediateOp,
+  opResult: ImmediateOpResult | undefined,
+  syncResult: CitySyncResult,
+  refundHint: number,
+): BorderImmediateOpOutcome {
+  const reasonCode = opResult?.reasonCode;
   emitCancellationReasonEvent(rt, op.pairId, op.kind, reasonCode);
   publishView(rt);
   return {
@@ -729,26 +780,70 @@ function finalizeRejectedOpOutcome(
   };
 }
 
-async function handleImmediateOpOutcome(
+function matchOpsWithResults(
+  ops: readonly ImmediateOp[],
+  results: readonly ImmediateOpResult[],
+): {
+  readonly op: ImmediateOp;
+  readonly opResult: ImmediateOpResult | undefined;
+  readonly status: ImmediateOpStatus;
+}[] {
+  return ops.map((op) => {
+    const opResult = results.find((item) => item.opId === op.opId);
+    return { op, opResult, status: opResult?.status ?? 'accepted' };
+  });
+}
+
+async function finalizeCancelledOpsBatch(
   rt: BorderRuntime,
-  op: ImmediateOp,
+  cancelledItems: readonly {
+    readonly op: ImmediateOp;
+    readonly opResult: ImmediateOpResult | undefined;
+  }[],
   syncResult: CitySyncResult,
 ): Promise<BorderImmediateOpOutcome> {
-  const opResult = syncResult.immediateOpResults.find((item) => item.opId === op.opId);
-  const status: ImmediateOpStatus = opResult?.status ?? 'accepted';
-  if (status === 'accepted' || status === 'cancelled') {
-    await runRefreshBorderPorts(rt);
+  // 先按当次响应的 cancelledRefund/schemeCost 冲减退款并发飘字，再拉 border.list 避免被退回 0 覆盖
+  const refunds = cancelledItems.map((item) =>
+    recordCancelledOpRollbackBeforeRefresh(rt, item.op, item.opResult),
+  );
+  await runRefreshBorderPorts(rt);
+  const [first] = cancelledItems;
+  return finalizeCancelledOpOutcome(
+    rt,
+    first?.op ?? { opId: '', type: 'build_border', pairId: '', kind: 'highway' },
+    first?.opResult,
+    syncResult,
+    refunds[0] ?? 0,
+  );
+}
+
+async function handleImmediateOpsOutcome(
+  rt: BorderRuntime,
+  ops: readonly ImmediateOp[],
+  syncResult: CitySyncResult,
+): Promise<BorderImmediateOpOutcome> {
+  const paired = matchOpsWithResults(ops, syncResult.immediateOpResults);
+  const firstRejected = paired.find((item) => item.status === 'rejected');
+  if (firstRejected) {
+    if (paired.some((item) => item.opResult?.reasonCode === 'TAKEN_BY_NEIGHBOR')) {
+      await runRefreshBorderPorts(rt);
+    }
+    return finalizeRejectedOpOutcome(rt, firstRejected.op, firstRejected.opResult, syncResult);
   }
-  if (status === 'cancelled') return finalizeCancelledOpOutcome(rt, op, opResult, syncResult);
-  if (status === 'rejected') return finalizeRejectedOpOutcome(rt, op, opResult, syncResult);
+  const cancelledItems = paired.filter((item) => item.status === 'cancelled');
+  if (cancelledItems.length > 0) {
+    return finalizeCancelledOpsBatch(rt, cancelledItems, syncResult);
+  }
+  await runRefreshBorderPorts(rt);
   clearEdgeCache(rt);
+  const [first] = paired;
   return {
     ok: true,
     status: 'accepted',
-    opId: op.opId,
-    freezesDeadline: opResult?.freezesDeadline,
+    opId: first?.op.opId ?? '',
+    freezesDeadline: first?.opResult?.freezesDeadline,
     message: '操作成功',
-    opResult,
+    opResult: first?.opResult,
     syncResult,
   };
 }
@@ -757,35 +852,93 @@ function isRuntimeDisposed(rt: BorderRuntime): boolean {
   return rt.disposed;
 }
 
-async function executeImmediateBorderOp(
+function formatImmediateSyncCatch(
   rt: BorderRuntime,
-  op: ImmediateOp,
+  opId: string,
+  rawError: unknown,
+): BorderImmediateOpOutcome {
+  const err = toGameClientError(rawError, '边界操作失败');
+  if (err.kind === 'network' || err.kind === 'timeout') {
+    publishView(rt);
+    return { ...makeOfflineOpRejection(opId), error: err };
+  }
+  rt.options.onServerError?.(err);
+  return {
+    ok: false,
+    status: 'rejected',
+    opId,
+    message: formatUserFacingError(err, '边界操作失败'),
+    error: err,
+  };
+}
+
+async function executeImmediateBorderOps(
+  rt: BorderRuntime,
+  ops: readonly ImmediateOp[],
   payload: BorderImmediateSyncPayload,
 ): Promise<BorderImmediateOpOutcome> {
+  const primaryOpId = ops[0]?.opId ?? `imm_empty_${String(rt.now())}`;
   if (isRuntimeDisposed(rt) || !rt.options.getIsOnline() || !rt.options.syncExecutor) {
     publishView(rt);
-    return makeOfflineOpRejection(op.opId);
+    return makeOfflineOpRejection(primaryOpId);
   }
   try {
     const syncResult = await rt.options.syncExecutor.executeImmediateSync(
-      buildImmediateSyncInput(op, payload),
+      buildImmediateSyncInput(ops, payload),
     );
-    if (isRuntimeDisposed(rt)) return makeOfflineOpRejection(op.opId);
-    return await handleImmediateOpOutcome(rt, op, syncResult);
+    if (isRuntimeDisposed(rt)) return makeOfflineOpRejection(primaryOpId);
+    return await handleImmediateOpsOutcome(rt, ops, syncResult);
   } catch (rawError) {
-    const err = toGameClientError(rawError, '边界操作失败');
-    if (err.kind === 'network' || err.kind === 'timeout') {
-      publishView(rt);
-      return { ...makeOfflineOpRejection(op.opId), error: err };
-    }
-    rt.options.onServerError?.(err);
-    return {
-      ok: false,
-      status: 'rejected',
-      opId: op.opId,
-      message: formatUserFacingError(err, '边界操作失败'),
-      error: err,
+    return formatImmediateSyncCatch(rt, primaryOpId, rawError);
+  }
+}
+
+function mergeCancelledConnectChanges(
+  changes: Partial<SyncChanges> | undefined,
+  constructionId: number,
+): Partial<SyncChanges> {
+  const prevCancel = changes?.constructionsCancel;
+  const cancelledIds = Array.from(new Set([...(prevCancel?.cancelledIds ?? []), constructionId]));
+  return {
+    ...changes,
+    constructionsCancel: {
+      cancelledIds,
+      clientCancelledBorderConstructionIds: [
+        ...(prevCancel?.clientCancelledBorderConstructionIds ?? []),
+      ],
+    },
+  };
+}
+
+async function executeImmediateCancelConnect(
+  rt: BorderRuntime,
+  input: SubmitCancelConnectInput,
+): Promise<BorderImmediateOpOutcome> {
+  const opId = nextOpId(rt, 'cancel_stub').replace('cancel_stub', 'cancel_connect');
+  if (isRuntimeDisposed(rt) || !rt.options.getIsOnline() || !rt.options.syncExecutor) {
+    publishView(rt);
+    return makeOfflineOpRejection(opId);
+  }
+  try {
+    const syncPayload: BorderImmediateSyncPayload = {
+      ...input,
+      changes: mergeCancelledConnectChanges(input.changes, input.constructionId),
     };
+    const syncResult = await rt.options.syncExecutor.executeImmediateSync(
+      buildImmediateSyncInput([], syncPayload),
+    );
+    if (isRuntimeDisposed(rt)) return makeOfflineOpRejection(opId);
+    await runRefreshBorderPorts(rt);
+    clearEdgeCache(rt);
+    return {
+      ok: true,
+      status: 'accepted',
+      opId,
+      message: '已取消接线工程',
+      syncResult,
+    };
+  } catch (rawError) {
+    return formatImmediateSyncCatch(rt, opId, rawError);
   }
 }
 
@@ -800,46 +953,57 @@ function nextOpId(rt: BorderRuntime, type: ImmediateOp['type']): string {
   return `imm_${type}_${String(rt.now())}_${String(rt.opSeq)}`;
 }
 
-function createImmediateSubmitters(rt: BorderRuntime) {
+function buildDemolishOps(
+  rt: BorderRuntime,
+  ports: SubmitDemolishBordersInput['ports'],
+): ImmediateOp[] {
+  return ports.map((port) => ({
+    opId: nextOpId(rt, 'demolish_border'),
+    type: 'demolish_border',
+    pairId: port.pairId,
+    kind: port.kind,
+    ...(port.constructionId !== undefined ? { constructionId: port.constructionId } : {}),
+  }));
+}
+
+function buildBuildOrConnectOp(
+  rt: BorderRuntime,
+  input: SubmitBuildBorderInput | SubmitConnectBorderInput,
+  type: 'build_border' | 'connect_border',
+): ImmediateOp {
   return {
-    submitBuildBorder(input: SubmitBuildBorderInput) {
-      const op: ImmediateOp = {
-        opId: nextOpId(rt, 'build_border'),
-        type: 'build_border',
-        pairId: input.pairId,
-        kind: input.kind,
-        cell: input.cell,
-        ...(input.head ? { head: input.head } : {}),
-        ...(input.constructionId !== undefined ? { constructionId: input.constructionId } : {}),
-        ...(input.schemeCost !== undefined ? { schemeCost: input.schemeCost } : {}),
-        ...(input.schemeFinishAt !== undefined ? { schemeFinishAt: input.schemeFinishAt } : {}),
-      };
-      return executeImmediateBorderOp(rt, op, input);
-    },
-    submitConnectBorder(input: SubmitConnectBorderInput) {
-      const op: ImmediateOp = {
-        opId: nextOpId(rt, 'connect_border'),
-        type: 'connect_border',
-        pairId: input.pairId,
-        kind: input.kind,
-        head: input.head,
-        ...(input.cell !== undefined ? { cell: input.cell } : {}),
-        ...(input.constructionId !== undefined ? { constructionId: input.constructionId } : {}),
-        ...(input.schemeCost !== undefined ? { schemeCost: input.schemeCost } : {}),
-        ...(input.schemeFinishAt !== undefined ? { schemeFinishAt: input.schemeFinishAt } : {}),
-      };
-      return executeImmediateBorderOp(rt, op, input);
-    },
-    submitDemolishBorder(input: SubmitDemolishOrCancelBorderInput) {
-      const op: ImmediateOp = {
-        opId: nextOpId(rt, 'demolish_border'),
-        type: 'demolish_border',
-        pairId: input.pairId,
-        kind: input.kind,
-        ...(input.constructionId !== undefined ? { constructionId: input.constructionId } : {}),
-      };
-      return executeImmediateBorderOp(rt, op, input);
-    },
+    opId: nextOpId(rt, type),
+    type,
+    pairId: input.pairId,
+    kind: input.kind,
+    ...(input.cell !== undefined ? { cell: input.cell } : {}),
+    ...(input.head ? { head: input.head } : {}),
+    ...(input.constructionId !== undefined ? { constructionId: input.constructionId } : {}),
+    ...(input.schemeCost !== undefined ? { schemeCost: input.schemeCost } : {}),
+    ...(input.schemeFinishAt !== undefined ? { schemeFinishAt: input.schemeFinishAt } : {}),
+  };
+}
+
+function createImmediateSubmitters(rt: BorderRuntime) {
+  const submitDemolishBorders = (input: SubmitDemolishBordersInput) =>
+    executeImmediateBorderOps(rt, buildDemolishOps(rt, input.ports), input);
+  return {
+    submitBuildBorder: (input: SubmitBuildBorderInput) =>
+      executeImmediateBorderOps(rt, [buildBuildOrConnectOp(rt, input, 'build_border')], input),
+    submitConnectBorder: (input: SubmitConnectBorderInput) =>
+      executeImmediateBorderOps(rt, [buildBuildOrConnectOp(rt, input, 'connect_border')], input),
+    submitDemolishBorder: (input: SubmitDemolishOrCancelBorderInput) =>
+      submitDemolishBorders({
+        ...input,
+        ports: [
+          {
+            pairId: input.pairId,
+            kind: input.kind,
+            ...(input.constructionId !== undefined ? { constructionId: input.constructionId } : {}),
+          },
+        ],
+      }),
+    submitDemolishBorders,
     submitCancelStub(input: SubmitDemolishOrCancelBorderInput) {
       const op: ImmediateOp = {
         opId: nextOpId(rt, 'cancel_stub'),
@@ -848,8 +1012,10 @@ function createImmediateSubmitters(rt: BorderRuntime) {
         kind: input.kind,
         ...(input.constructionId !== undefined ? { constructionId: input.constructionId } : {}),
       };
-      return executeImmediateBorderOp(rt, op, input);
+      return executeImmediateBorderOps(rt, [op], input);
     },
+    submitCancelConnect: (input: SubmitCancelConnectInput) =>
+      executeImmediateCancelConnect(rt, input),
   };
 }
 
@@ -950,6 +1116,8 @@ function initBorderRuntime(options: BorderControllerOptions): BorderRuntime {
     errorMessage: null,
     inFlightList: null,
     pendingRefreshAfterFlight: false,
+    pendingRefreshWaiter: null,
+    resolvePendingRefreshWaiter: null,
     strokeEpoch: 0,
     opSeq: 0,
     disposed: false,
@@ -977,6 +1145,8 @@ function createBorderGuideAndEventActions(rt: BorderRuntime) {
     },
     dispose() {
       rt.disposed = true;
+      rt.pendingRefreshAfterFlight = false;
+      settlePendingRefreshWaiter(rt);
       rt.uiListeners.clear();
       clearEdgeCache(rt);
     },

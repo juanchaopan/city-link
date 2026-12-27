@@ -57,12 +57,16 @@ export function recomputeRoadPreview(rt: BuildRuntime): RoadPlanPreview | null {
 
 function recomputeRailPreview(rt: BuildRuntime): PathPreview | null {
   const { waypoints } = rt;
+  const allowedBorderRailTiles = rt.borderConstraints?.allowedBorderRailTiles;
   rt.railPreview =
     waypoints.length > 0
       ? previewRailPlan(
           rt.session.getState(),
           rt.session.getTerrainView(),
-          { waypoints },
+          {
+            waypoints,
+            ...(allowedBorderRailTiles ? { allowedBorderRailTiles } : {}),
+          },
           rt.session.getConfig(),
         )
       : null;

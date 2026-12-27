@@ -82,6 +82,7 @@ class CityMapViewController implements CityMapView {
   private edgePanDir: { dirX: -1 | 0 | 1; dirY: -1 | 0 | 1 } = { dirX: 0, dirY: 0 };
   private buildPreview: RoadLayerPreviewInput | null = null;
   private selectedJunction: IntersectionConversionPreview | null = null;
+  private hasBorderStubStationOverlay = false;
   private destroyed = false;
   private wasNearBorder = false;
   private frameDirty = false;
@@ -298,6 +299,12 @@ class CityMapViewController implements CityMapView {
   setBorderConnectHighlight(state: BorderConnectHighlightState | null): void {
     if (this.destroyed) return;
     this.borderOverlay.setConnectHighlight(state);
+    const nextHasStubStation = state?.stubStationRect != null;
+    if (nextHasStubStation !== this.hasBorderStubStationOverlay) {
+      this.hasBorderStubStationOverlay = nextHasStubStation;
+      this.syncTransportPreview();
+      this.transport.updateView(this.camera);
+    }
   }
 
   triggerBorderConnectedFlash(pairId: string, kind: BorderPortKind): void {
@@ -388,8 +395,18 @@ class CityMapViewController implements CityMapView {
           }
         : null,
     );
-    this.transport.setPreview(preview);
+    this.syncTransportPreview();
     this.transport.updateView(this.camera);
+  }
+
+  /** G3 边界货运站接线由 borderOverlay 统一绘制蓝图，避免底层重复叠加常规车站实体虚影。 */
+  private syncTransportPreview(): void {
+    const preview = this.buildPreview;
+    this.transport.setPreview(
+      preview && this.hasBorderStubStationOverlay
+        ? { ...preview, railStationPreview: null }
+        : preview,
+    );
   }
 
   setSelectedJunction(conversion: IntersectionConversionPreview | null): void {

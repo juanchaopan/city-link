@@ -52,6 +52,7 @@ export interface SyncQueueOptions {
   readonly cancelTimeout?: (handle: unknown) => void;
   readonly onBatchSuccess?: (result: CitySyncResult, batch: QueuedSyncBatch) => void;
   readonly onRetryScheduled?: (error: GameClientError, delayMs: number, attempt: number) => void;
+  readonly onRetryTrigger?: () => void;
   readonly onFatalError?: (error: GameClientError, batch: QueuedSyncBatch) => void;
   readonly onStateChange?: (state: SyncQueueState) => void;
 }
@@ -427,7 +428,8 @@ export function createSyncQueue(options: SyncQueueOptions): SyncQueue {
 
     clearQueueRetryTimer(rt);
     const run = drainSyncQueue(rt, () => {
-      void flush();
+      if (options.onRetryTrigger) options.onRetryTrigger();
+      else void flush();
     }).finally(() => {
       rt.activeFlush = null;
       emitQueueState(rt);

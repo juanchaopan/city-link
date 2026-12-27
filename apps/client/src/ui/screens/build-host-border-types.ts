@@ -1,5 +1,6 @@
 import type { BorderPortKind, EdgeDirection } from '@city-link/protocol';
 import type { DemolishPreview, FacilityDemolishPreview } from '@city-link/sim';
+import type { BorderConstructionRef } from '../../game/border-controller';
 import type { BorderDemolishImpact } from '../../game/border-preview';
 import type { BorderPortDisplayItem } from '../../game/border-selectors';
 import type { ReadonlyBuildStateSnapshot } from '../../game/build-controller';
@@ -38,6 +39,8 @@ export interface BuildHostBorderBridge {
   ): void;
   openBorderPortById(pairId: string, kind: BorderPortKind): boolean;
   handleBackFromBuild(): boolean;
+  handleLeaveOrSwitchTool(): void;
+  handleBeginNewStroke(): void;
   handleDiscardOrCancelStroke(): void;
   syncBuildPreview(snapshot: ReadonlyBuildStateSnapshot): BorderPreviewSyncResult;
   confirmBorderPreview(snapshot: ReadonlyBuildStateSnapshot, nowMs: number): boolean;
@@ -46,12 +49,10 @@ export interface BuildHostBorderBridge {
     facilityPreview?: FacilityDemolishPreview | null,
   ): BorderDemolishImpact | null;
   confirmDemolishWithBorder(impact: BorderDemolishImpact | null, nowMs: number): boolean;
-  findBorderPortForConstruction(
-    constructionId: number,
-  ): { readonly pairId: string; readonly kind: BorderPortKind } | null;
+  findBorderPortForConstruction(constructionId: number): BorderConstructionRef | null;
   cancelBorderConstruction(
     constructionId: number,
-    portRef: { readonly pairId: string; readonly kind: BorderPortKind },
+    portRef: BorderConstructionRef,
     nowMs: number,
   ): boolean;
   flyToPortAndOpenG2(params: BorderPortFlyTarget): void;

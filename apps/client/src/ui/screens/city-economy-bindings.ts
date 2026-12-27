@@ -260,14 +260,60 @@ function resolvePayloadCoord(
   return loc.edge && loc.cell !== undefined ? getBorderTileCoord(loc.edge, loc.cell) : null;
 }
 
+function matchesNoticePort(
+  port: { readonly pairId: string; readonly kind: BorderPortKind; readonly cell: number },
+  loc: ReturnType<typeof parseBorderLocationPayload>,
+): boolean {
+  const pairMatch = !loc.pairId || port.pairId === loc.pairId;
+  const kindMatch = !loc.kind || port.kind === loc.kind;
+  const cellMatch = loc.cell === undefined || port.cell === loc.cell;
+  return pairMatch && kindMatch && cellMatch;
+}
+
+function searchNoticeBorderInSummaries(
+  summaries: readonly {
+    readonly edge: EdgeDirection;
+    readonly ports: readonly {
+      readonly pairId: string;
+      readonly kind: BorderPortKind;
+      readonly edge: EdgeDirection;
+      readonly cell: number;
+    }[];
+  }[],
+  loc: ReturnType<typeof parseBorderLocationPayload>,
+): { readonly x: number; readonly y: number } | null {
+  for (const summary of summaries) {
+    if (loc.edge && summary.edge !== loc.edge) continue;
+    const hit = summary.ports.find((port) => matchesNoticePort(port, loc));
+    if (hit) return getBorderTileCoord(hit.edge, hit.cell);
+  }
+  return null;
+}
+
+function resolveNoticeBorderCoord(
+  deps: CityFeatureBindingDeps,
+  loc: ReturnType<typeof parseBorderLocationPayload>,
+): { readonly x: number; readonly y: number } | null {
+  const border = deps.rt.borderController;
+  if (!border) return null;
+  const nowMs = resolveNowMs(deps);
+  if (loc.pairId && loc.kind) {
+    const direct = border.getPortDisplay(loc.pairId, loc.kind, nowMs);
+    if (direct) return getBorderTileCoord(direct.edge, direct.cell);
+  }
+  if (!loc.pairId && !loc.edge) return null;
+  return searchNoticeBorderInSummaries(border.getEdgeSummaries(nowMs), loc);
+}
+
 function handleNoticeMailPressed(deps: CityFeatureBindingDeps, item: NoticeMailViewItem): void {
   const { rt, overlayStack } = deps;
   void rt.mailController?.markNoticeRead(item.id).catch(() => undefined);
   if (item.kind === 'announcement') return;
+  const loc = parseBorderLocationPayload(item.payload);
   const coord =
     item.targetX !== undefined && item.targetY !== undefined
       ? { x: item.targetX, y: item.targetY }
-      : resolvePayloadCoord(parseBorderLocationPayload(item.payload));
+      : (resolvePayloadCoord(loc) ?? resolveNoticeBorderCoord(deps, loc));
   if (coord) {
     overlayStack.clearFullScreens();
     rt.mapView?.flyToTile(coord.x, coord.y);

@@ -913,9 +913,7 @@ function reconcileCitySyncResult(
     } else {
       void mail.observeMailVersion(result.cityInbox.mailVersion);
     }
-    if (result.cityInbox.portsVersion > border.getViewModel().portsVersion) {
-      void border.observePortsVersion(result.cityInbox.portsVersion);
-    }
+    void border.observePortsVersion(result.cityInbox.portsVersion);
   }
 }
 
@@ -1639,12 +1637,7 @@ function syncResumedCityControllers(
   } else if (mailVersion > 0) {
     void mail.observeMailVersion(mailVersion);
   }
-  const portsVersion = enter.city.portsVersion ?? 0;
-  if (!border.getViewModel().isOnline) {
-    void border.notifyOnline();
-  } else if (portsVersion > border.getViewModel().portsVersion) {
-    void border.observePortsVersion(portsVersion);
-  }
+  void border.notifyOnline();
 }
 
 async function resumeSameCityOnline(

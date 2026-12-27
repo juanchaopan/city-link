@@ -34,6 +34,7 @@ import {
   getBorderTileIndex,
   hasRoundaboutOnTiles,
   isCellInBorderRanges,
+  isConnectHeadAllowedForNeighbor,
   isNeighborRequestingUs,
   isOrthogonalBorderEntry,
   isRoadGradeUnlocked,
@@ -214,6 +215,77 @@ export function detectNearBorderEdges(
     if (maxCoord - x <= triggerDist) edges.add('E');
   }
   return (['N', 'E', 'S', 'W'] as const).filter((edge) => edges.has(edge));
+}
+
+function distanceToEdge(tile: number, edge: EdgeDirection): number {
+  const x = tileXOf(tile);
+  const y = tileYOf(tile);
+  const maxCoord = SIM_MAP_SIZE - 1;
+  if (edge === 'N') return y;
+  if (edge === 'S') return maxCoord - y;
+  if (edge === 'W') return x;
+  return maxCoord - x;
+}
+
+function findLatestTouchedEdge(
+  nearEdges: readonly EdgeDirection[],
+  tiles: readonly number[],
+): EdgeDirection | null {
+  const nearSet = new Set(nearEdges);
+  const orthoEntries = extractOrthogonalBorderEntriesFromTiles(tiles).filter((entry) =>
+    nearSet.has(entry.edge),
+  );
+  const firstOrtho = orthoEntries[0];
+  if (firstOrtho) {
+    let bestEdge = firstOrtho.edge;
+    let bestIdx = -1;
+    for (const entry of orthoEntries) {
+      const idx = tiles.lastIndexOf(entry.tileIndex);
+      if (idx > bestIdx) {
+        bestIdx = idx;
+        bestEdge = entry.edge;
+      }
+    }
+    return bestEdge;
+  }
+  for (let i = tiles.length - 1; i >= 0; i -= 1) {
+    const tile = tiles[i];
+    if (tile === undefined) continue;
+    for (const edge of nearEdges) {
+      if (matchTileOnEdge(edge, tile)) return edge;
+    }
+  }
+  return null;
+}
+
+/**
+ * 拖拽靠近边界（含角落同时靠近多条边）时选择本次预览的目标边界：
+ * 优先选择路径实际触及的边（正交触边最优先），均未触边时选距轨迹终点最近的一条边。
+ */
+export function pickDragBorderEdge(
+  tiles: readonly number[],
+  triggerDist = BORDER_DRAG_TRIGGER_DIST,
+): EdgeDirection | null {
+  const nearEdges = detectNearBorderEdges(tiles, triggerDist);
+  const firstEdge = nearEdges[0];
+  if (!firstEdge) return null;
+  if (nearEdges.length === 1) return firstEdge;
+  const touched = findLatestTouchedEdge(nearEdges, tiles);
+  if (touched) return touched;
+  const tipTile = tiles[tiles.length - 1];
+  if (tipTile === undefined) return firstEdge;
+  let bestEdge = firstEdge;
+  let bestDist = distanceToEdge(tipTile, bestEdge);
+  for (let i = 1; i < nearEdges.length; i += 1) {
+    const candidate = nearEdges[i];
+    if (!candidate) continue;
+    const dist = distanceToEdge(tipTile, candidate);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestEdge = candidate;
+    }
+  }
+  return bestEdge;
 }
 
 function collectTileClearanceTargets(
@@ -836,6 +908,33 @@ function planConnectHighwayViaExtension(params: {
   });
 }
 
+function validateHighwayStubPreconditions(
+  pair: BorderPairView,
+  head: 'ramp' | 'highway',
+):
+  | { readonly ok: true; readonly cell: number; readonly neighborMatched: boolean }
+  | { readonly ok: false; readonly plan: ConnectHighwayStubPlan } {
+  const port = pair.ports.highway;
+  if (
+    !port ||
+    !isValidBorderCell(port.cell) ||
+    !isConnectHeadAllowedForNeighbor('highway', head, port.neighborSide.head)
+  ) {
+    return {
+      ok: false,
+      plan: makeFailedHighwayStubPlan({
+        pairId: pair.pairId,
+        edge: pair.edge,
+        cell: port?.cell ?? -1,
+        head,
+        touchesStub: false,
+        errorCode: 'CELL_UNBUILDABLE',
+      }),
+    };
+  }
+  return { ok: true, cell: port.cell, neighborMatched: port.neighborSide.matched };
+}
+
 /**
  * D4b 接邻居高速线头规划（含 G2d 断链判定）：
  * - `grade === 'two_lane'`：两车道拉到线头附近自动生成匝道方案（1 级起）；
@@ -854,19 +953,10 @@ export function planConnectHighwayStub(params: {
   readonly roadDurationSec?: number;
   readonly config?: BalanceConfig;
 }): ConnectHighwayStubPlan {
-  const config = params.config ?? BALANCE_CONFIG_V1;
-  const port = params.pair.ports.highway;
   const head = params.grade === 'highway' ? 'highway' : 'ramp';
-  if (!port || !isValidBorderCell(port.cell)) {
-    return makeFailedHighwayStubPlan({
-      pairId: params.pair.pairId,
-      edge: params.pair.edge,
-      cell: port?.cell ?? -1,
-      head,
-      touchesStub: false,
-      errorCode: 'CELL_UNBUILDABLE',
-    });
-  }
+  const check = validateHighwayStubPreconditions(params.pair, head);
+  if (!check.ok) return check.plan;
+  const config = params.config ?? BALANCE_CONFIG_V1;
   const pairs = params.pairs ?? [params.pair];
   const roadBuildCost = params.roadBuildCost ?? 0;
   if (params.grade === 'two_lane') {
@@ -875,7 +965,7 @@ export function planConnectHighwayStub(params: {
       terrain: params.terrain,
       pair: params.pair,
       pairs,
-      cell: port.cell,
+      cell: check.cell,
       roadPlanTiles: params.roadPlanTiles,
       roadBuildCost,
       config,
@@ -885,8 +975,8 @@ export function planConnectHighwayStub(params: {
     state: params.state,
     pair: params.pair,
     pairs,
-    cell: port.cell,
-    neighborMatched: port.neighborSide.matched,
+    cell: check.cell,
+    neighborMatched: check.neighborMatched,
     roadPlanTiles: params.roadPlanTiles,
     elevated: Boolean(params.elevated),
     roadBuildCost,
@@ -1129,6 +1219,18 @@ function validateRailStubPreconditions(
         pairId: pair.pairId,
         edge: pair.edge,
         cell: port?.cell ?? -1,
+        head: mode,
+        errorCode: 'CELL_UNBUILDABLE',
+      }),
+    };
+  }
+  if (!isConnectHeadAllowedForNeighbor('rail', mode, port.neighborSide.head)) {
+    return {
+      ok: false,
+      plan: makeFailedRailStubPlan({
+        pairId: pair.pairId,
+        edge: pair.edge,
+        cell: port.cell,
         head: mode,
         errorCode: 'CELL_UNBUILDABLE',
       }),

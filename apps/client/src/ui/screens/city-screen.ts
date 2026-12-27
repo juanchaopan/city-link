@@ -137,6 +137,7 @@ export interface CityScreenView extends ScreenView {
 }
 
 const END_REASON_TEXT: Record<string, string> = {
+  border_deadline: '邻居的线头 7 天没接上',
   border_timeout: '邻居的线头 7 天没接上',
   bankrupt: '资金在红线以下过了 12 小时',
   inactive: '30 天没有打开游戏',

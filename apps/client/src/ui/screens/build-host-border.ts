@@ -4,8 +4,14 @@
  * D10 拆除边界段与 D8 取消在建线头，以及 `BorderUiEvent` 飘字与镜头飞行。
  */
 
-import type { BorderPortActiveHead, BorderPortKind, EdgeDirection } from '@city-link/protocol';
+import type {
+  BorderCellRange,
+  BorderPortActiveHead,
+  BorderPortKind,
+  EdgeDirection,
+} from '@city-link/protocol';
 import {
+  type CitySaveData,
   type DemolishPreview,
   type FacilityDemolishPreview,
   getBorderTileCoord,
@@ -14,16 +20,27 @@ import {
   tileXOf,
   tileYOf,
 } from '@city-link/sim';
-import type { BorderController, BorderUiEvent } from '../../game/border-controller';
+import type {
+  BorderConstructionRef,
+  BorderController,
+  BorderImmediateOpOutcome,
+  BorderImmediateSyncPayload,
+  BorderUiEvent,
+} from '../../game/border-controller';
 import {
   type BorderDemolishImpact,
   type BorderDragPreviewResult,
   type ConnectHighwayStubPlan,
   type ConnectRailStubPlan,
-  detectNearBorderEdges,
+  pickDragBorderEdge,
 } from '../../game/border-preview';
 import { type BorderPortDisplayItem, isIncomingStatus } from '../../game/border-selectors';
-import type { ReadonlyBuildStateSnapshot } from '../../game/build-controller';
+import type {
+  BorderBuildConstraints,
+  BuildConfirmResult,
+  ReadonlyBuildStateSnapshot,
+} from '../../game/build-controller';
+import { mergeCapturedBuildSyncBatches } from '../../game/build-sync-input';
 import { ZOOM_TIERS } from '../../render/map-camera';
 import { formatCardMoney } from '../format';
 import { createBorderPortBubbleContent } from './border-bubbles';
@@ -257,6 +274,50 @@ function resolveConnectHighwayInput(snapshot: ReadonlyBuildStateSnapshot): {
   };
 }
 
+function buildAllowedBorderTilesFromRanges(
+  edge: EdgeDirection,
+  ranges: readonly BorderCellRange[],
+): Set<number> {
+  const tiles = new Set<number>();
+  for (const range of ranges) {
+    for (let cell = range.start; cell <= range.end; cell += 1) {
+      tiles.add(getBorderTileIndex(edge, cell));
+    }
+  }
+  return tiles;
+}
+
+function resolveRailDragConstraints(
+  ctx: BridgeContext,
+  edge: EdgeDirection,
+): BorderBuildConstraints | null {
+  const cached = ctx.controller.getCachedEdgeCheck(edge, 'rail');
+  if (cached?.status !== 'ready' || !cached.result?.allowed) return null;
+  const tiles = buildAllowedBorderTilesFromRanges(edge, cached.result.allowedCellRanges);
+  return tiles.size > 0 ? { allowedBorderRailTiles: tiles } : null;
+}
+
+function buildConnectRailConstraints(
+  session: BorderConnectSession,
+  stationRect?: ConnectRailStubPlan['stationRect'],
+): BorderBuildConstraints {
+  const borderTile = getBorderTileIndex(session.edge, session.cell);
+  const borderTiles = new Set<number>([borderTile]);
+  return {
+    allowedBorderRailTiles: borderTiles,
+    allowedBorderStationTiles: borderTiles,
+    ...(stationRect
+      ? {
+          stationPlacementOverride: {
+            anchorX: stationRect.anchorX,
+            anchorY: stationRect.anchorY,
+            orientation: stationRect.width >= stationRect.depth ? 'horizontal' : 'vertical',
+          },
+        }
+      : {}),
+  };
+}
+
 function syncConnectHighwayPreview(
   ctx: BridgeContext,
   snapshot: ReadonlyBuildStateSnapshot,
@@ -266,6 +327,7 @@ function syncConnectHighwayPreview(
   const input = resolveConnectHighwayInput(snapshot);
   if (!input) {
     ctx.lastHighwayPlan = null;
+    ctx.rt.buildController.setBorderConstraints(null);
     ctx.rt.mapView?.setBorderConnectHighlight(null);
     return EMPTY_PREVIEW_SYNC;
   }
@@ -277,8 +339,16 @@ function syncConnectHighwayPreview(
     roadBuildCost: input.roadCost,
   });
   ctx.lastHighwayPlan = plan;
-  if (!plan) return EMPTY_PREVIEW_SYNC;
+  if (!plan) {
+    ctx.rt.buildController.setBorderConstraints(null);
+    return EMPTY_PREVIEW_SYNC;
+  }
   const borderTile = getBorderTileIndex(session.edge, session.cell);
+  ctx.rt.buildController.setBorderConstraints(
+    plan.ok && plan.head === 'ramp' && plan.rampRect
+      ? { stubRampOverride: { borderTile, rect: plan.rampRect } }
+      : null,
+  );
   ctx.rt.mapView?.setBorderConnectHighlight({
     stubRampRect: plan.rampRect,
     disconnectedTileIndex: plan.showDisconnectedWarning ? borderTile : null,
@@ -315,6 +385,7 @@ function syncConnectRailStationPreview(
   const anchor = snapshot.facilityPlaceAnchor;
   if (!anchor) {
     ctx.lastRailPlan = null;
+    ctx.rt.buildController.setBorderConstraints(buildConnectRailConstraints(session));
     applyRailConnectVisuals(ctx, null, borderTile, highlights.highlightTiles);
     return EMPTY_PREVIEW_SYNC;
   }
@@ -325,6 +396,9 @@ function syncConnectRailStationPreview(
     anchorY: anchor.y,
   });
   ctx.lastRailPlan = plan;
+  ctx.rt.buildController.setBorderConstraints(
+    buildConnectRailConstraints(session, plan?.ok ? plan.stationRect : null),
+  );
   applyRailConnectVisuals(ctx, plan, borderTile, highlights.highlightTiles);
   return {
     borderPriceOverride: plan ? buildConnectRailPriceModel(plan, isBorderOnline(ctx)) : null,
@@ -342,6 +416,7 @@ function syncConnectRailPreview(
   if (snapshot.activeTool === 'rail_freight_station') {
     return syncConnectRailStationPreview(ctx, snapshot, session, borderTile);
   }
+  ctx.rt.buildController.setBorderConstraints(buildConnectRailConstraints(session));
   const railTiles = snapshot.railPreview?.pathTiles ?? [];
   if (snapshot.activeTool !== 'rail_track' || railTiles.length === 0) {
     ctx.lastRailPlan = null;
@@ -382,8 +457,12 @@ function requestEdgeCheckIfNeeded(
 ): void {
   const cached = ctx.controller.getCachedEdgeCheck(edge, kind);
   if (cached || !online) return;
-  void ctx.controller.checkEdgeForStroke(edge, kind).then(() => {
-    if (!ctx.disposed) ctx.onRequestResyncUi();
+  void ctx.controller.checkEdgeForStroke(edge, kind).then((resolved) => {
+    if (ctx.disposed || ctx.controller.getCachedEdgeCheck(edge, kind) !== resolved) return;
+    if (kind === 'rail') {
+      ctx.rt.buildController.setBorderConstraints(resolveRailDragConstraints(ctx, edge));
+    }
+    ctx.onRequestResyncUi();
   });
 }
 
@@ -406,19 +485,31 @@ function applyDragOverlayToMap(
   ctx.rt.mapView?.setMainRoadHighlightTiles(params.dragPreview.mainRoadHighlightTiles);
 }
 
+function clearNormalDragBorderPreview(
+  ctx: BridgeContext,
+  isRail: boolean,
+): BorderPreviewSyncResult {
+  ctx.lastDragPreview = null;
+  if (isRail) ctx.rt.buildController.setBorderConstraints(null);
+  ctx.rt.mapView?.setBorderDragOverlay(null);
+  return EMPTY_PREVIEW_SYNC;
+}
+
 function syncNormalDragBorderPreview(
   ctx: BridgeContext,
   snapshot: ReadonlyBuildStateSnapshot,
 ): BorderPreviewSyncResult {
   const input = extractDragBorderInput(snapshot);
-  const edge = input ? detectNearBorderEdges(input.plannedTiles)[0] : undefined;
-  if (!input || !edge) {
-    ctx.lastDragPreview = null;
-    ctx.rt.mapView?.setBorderDragOverlay(null);
-    if (input) ctx.rt.mapView?.setMainRoadHighlightTiles([]);
-    return EMPTY_PREVIEW_SYNC;
+  if (!input) return clearNormalDragBorderPreview(ctx, false);
+  const edge = pickDragBorderEdge(input.plannedTiles);
+  if (!edge) {
+    ctx.rt.mapView?.setMainRoadHighlightTiles([]);
+    return clearNormalDragBorderPreview(ctx, input.kind === 'rail');
   }
   requestEdgeCheckIfNeeded(ctx, edge, input.kind, isBorderOnline(ctx));
+  if (input.kind === 'rail') {
+    ctx.rt.buildController.setBorderConstraints(resolveRailDragConstraints(ctx, edge));
+  }
   const dragPreview = ctx.controller.evaluateDragPreview({
     edge,
     kind: input.kind,
@@ -470,6 +561,7 @@ function syncSummaries(ctx: BridgeContext): void {
 
 function enterConnectModeAction(ctx: BridgeContext, port: BorderPortDisplayItem): void {
   clearActiveBubble(ctx.rt);
+  ctx.controller.clearStrokeEdgeCheckCache();
   ctx.connectSession = {
     port,
     pairId: port.pairId,
@@ -483,6 +575,9 @@ function enterConnectModeAction(ctx: BridgeContext, port: BorderPortDisplayItem)
     ctx.connectSession = null;
     showToastMessage(ctx.rt, `需 Lv${String(res.requiredLevel)} 解锁该工具`);
     return;
+  }
+  if (port.kind === 'rail') {
+    ctx.rt.buildController.setBorderConstraints(buildConnectRailConstraints(ctx.connectSession));
   }
   if (tool === 'rail_freight_station') {
     const highlights = ctx.controller.getConnectRailHighlights(port.edge, port.cell);
@@ -545,6 +640,66 @@ function flyToPortAction(ctx: BridgeContext, target: BorderPortFlyTarget): void 
   if (port) openPortBubbleAction(ctx, port);
 }
 
+function rollbackBorderMutation(ctx: BridgeContext, rollbackSave: CitySaveData): void {
+  ctx.rt.simSession.loadSave(rollbackSave);
+  ctx.rt.buildController.clearActiveUndo();
+  ctx.onRequestResyncUi();
+}
+
+function handleImmediateMutationOutcome(
+  ctx: BridgeContext,
+  outcome: BorderImmediateOpOutcome,
+  rollbackSave: CitySaveData,
+  onAccepted?: () => void,
+): void {
+  if (ctx.disposed) return;
+  if (!outcome.ok && outcome.status === 'rejected') {
+    rollbackBorderMutation(ctx, rollbackSave);
+  }
+  if (outcome.ok) {
+    onAccepted?.();
+  } else if (outcome.message) {
+    showToastMessage(ctx.rt, outcome.message);
+  }
+  syncSummaries(ctx);
+}
+
+function findRampConstructionId(
+  ctx: BridgeContext,
+  localRes: Extract<BuildConfirmResult, { ok: true }>,
+): number | undefined {
+  const state = ctx.rt.simSession.getState();
+  const rampFacilityIds = new Set(
+    localRes.createdFacilityIds.filter((id) => state.facilities.get(id)?.subtype === 'ramp'),
+  );
+  if (rampFacilityIds.size === 0) return localRes.createdConstructionIds[0];
+  for (const constructionId of localRes.createdConstructionIds) {
+    const site = state.constructions.get(constructionId);
+    if (site && rampFacilityIds.has(site.objectId)) return constructionId;
+  }
+  return localRes.createdConstructionIds[0];
+}
+
+function resolveConstructionFinishAt(
+  ctx: BridgeContext,
+  constructionId: number | undefined,
+  fallbackFinishAt: number,
+): number {
+  if (constructionId === undefined) return fallbackFinishAt;
+  return (
+    ctx.rt.simSession.getState().constructions.get(constructionId)?.finishAt ?? fallbackFinishAt
+  );
+}
+
+function resolveCapturedSchemeCost(
+  payload: BorderImmediateSyncPayload,
+  fallbackCost: number,
+): number {
+  if (payload.expenseReported !== undefined) return Math.max(0, payload.expenseReported);
+  if (payload.moneyDelta !== undefined && payload.moneyDelta < 0) return -payload.moneyDelta;
+  return Math.max(0, fallbackCost);
+}
+
 function submitConnectOutcome(
   ctx: BridgeContext,
   session: BorderConnectSession,
@@ -553,27 +708,28 @@ function submitConnectOutcome(
     readonly constructionId?: number;
     readonly totalCost: number;
     readonly durationSec: number;
+    readonly finishAt: number;
+    readonly payload: BorderImmediateSyncPayload;
+    readonly rollbackSave: CitySaveData;
   },
-  nowMs: number,
 ): void {
   void ctx.controller
     .submitConnectBorder({
+      ...meta.payload,
       pairId: session.pairId,
       kind: session.kind,
       head,
       cell: session.cell,
       ...(meta.constructionId !== undefined ? { constructionId: meta.constructionId } : {}),
       schemeCost: meta.totalCost,
-      schemeFinishAt: nowMs + meta.durationSec * 1_000,
+      schemeFinishAt: meta.finishAt,
     })
     .then((outcome) => {
-      if (ctx.disposed) return;
-      if (outcome.ok && meta.durationSec === 0) {
-        ctx.rt.mapView?.triggerBorderConnectedFlash(session.pairId, session.kind);
-      } else if (!outcome.ok && outcome.message) {
-        showToastMessage(ctx.rt, outcome.message);
-      }
-      syncSummaries(ctx);
+      handleImmediateMutationOutcome(ctx, outcome, meta.rollbackSave, () => {
+        if (meta.durationSec === 0) {
+          ctx.rt.mapView?.triggerBorderConnectedFlash(session.pairId, session.kind);
+        }
+      });
     });
 }
 
@@ -581,22 +737,41 @@ function resetConnectSessionState(ctx: BridgeContext): void {
   ctx.connectSession = null;
   ctx.lastHighwayPlan = null;
   ctx.lastRailPlan = null;
+  ctx.rt.buildController.setBorderConstraints(null);
   clearMapBorderPreviewOverlays(ctx.rt);
 }
 
-function confirmLocalBuildOrDiscard(ctx: BridgeContext, nowMs: number): number | undefined {
-  const localRes = ctx.rt.buildController.confirmPreview(nowMs);
-  if (localRes.ok) return localRes.createdConstructionIds[0];
-  ctx.rt.buildController.discardPreview();
-  return undefined;
+function applyConnectConstraintsBeforeCommit(
+  ctx: BridgeContext,
+  session: BorderConnectSession,
+  plan: ConnectHighwayStubPlan | ConnectRailStubPlan,
+): void {
+  const borderTile = getBorderTileIndex(session.edge, session.cell);
+  if (session.kind === 'highway') {
+    const hwPlan = plan as ConnectHighwayStubPlan;
+    ctx.rt.buildController.setBorderConstraints(
+      hwPlan.head === 'ramp' && hwPlan.rampRect
+        ? { stubRampOverride: { borderTile, rect: hwPlan.rampRect } }
+        : null,
+    );
+    return;
+  }
+  const railPlan = plan as ConnectRailStubPlan;
+  ctx.rt.buildController.setBorderConstraints(
+    buildConnectRailConstraints(
+      session,
+      railPlan.head === 'freight_station' ? railPlan.stationRect : null,
+    ),
+  );
 }
 
-function confirmConnectSessionAction(ctx: BridgeContext, nowMs: number): boolean {
-  const session = ctx.connectSession;
-  if (!session) return false;
+function validateConnectConfirmReady(
+  ctx: BridgeContext,
+  session: BorderConnectSession,
+): ConnectHighwayStubPlan | ConnectRailStubPlan | null {
   if (!isBorderOnline(ctx)) {
     showToastMessage(ctx.rt, '需联网才能接通边界线头');
-    return true;
+    return null;
   }
   const plan = session.kind === 'highway' ? ctx.lastHighwayPlan : ctx.lastRailPlan;
   if (!plan?.ok || !plan.canConfirm) {
@@ -604,18 +779,46 @@ function confirmConnectSessionAction(ctx: BridgeContext, nowMs: number): boolean
       ctx.rt,
       plan?.canAfford === false ? '资金不足，可看视频补钱' : '当前位置无法接通',
     );
+    return null;
+  }
+  return plan;
+}
+
+function confirmConnectSessionAction(ctx: BridgeContext, nowMs: number): boolean {
+  const session = ctx.connectSession;
+  if (!session) return false;
+  const plan = validateConnectConfirmReady(ctx, session);
+  if (!plan) return true;
+  applyConnectConstraintsBeforeCommit(ctx, session, plan);
+  const rollbackSave = ctx.rt.simSession.exportSave();
+  const { result: localRes, batches } = ctx.rt.buildController.captureLocalSync(() =>
+    ctx.rt.buildController.confirmPreview(nowMs),
+  );
+  if (!localRes.ok) {
+    showToastMessage(
+      ctx.rt,
+      localRes.errorCode === 'INSUFFICIENT_FUNDS' ? '资金不足，可看视频补钱' : '当前位置无法接通',
+    );
     return true;
   }
-  const createdId = confirmLocalBuildOrDiscard(ctx, nowMs);
+  const payload = mergeCapturedBuildSyncBatches(batches);
+  const createdId =
+    plan.head === 'ramp'
+      ? findRampConstructionId(ctx, localRes)
+      : localRes.createdConstructionIds[0];
+  const finishAt = resolveConstructionFinishAt(ctx, createdId, nowMs + plan.durationSec * 1_000);
+  const totalCost = resolveCapturedSchemeCost(payload, plan.totalCost);
+  ctx.rt.buildController.clearActiveUndo();
   resetConnectSessionState(ctx);
   ctx.rt.buildController.exitBuildMode();
-  submitConnectOutcome(
-    ctx,
-    session,
-    plan.head,
-    { constructionId: createdId, totalCost: plan.totalCost, durationSec: plan.durationSec },
-    nowMs,
-  );
+  submitConnectOutcome(ctx, session, plan.head, {
+    constructionId: createdId,
+    totalCost,
+    durationSec: plan.durationSec,
+    finishAt,
+    payload,
+    rollbackSave,
+  });
   return true;
 }
 
@@ -627,35 +830,48 @@ function submitDragBorderToServer(
     readonly cell: number;
     readonly createdId?: number;
     readonly totalCost: number;
-    readonly nowMs: number;
+    readonly finishAt: number;
+    readonly payload: BorderImmediateSyncPayload;
+    readonly rollbackSave: CitySaveData;
   },
 ): void {
   void ctx.controller
     .submitBuildBorder({
+      ...meta.payload,
       pairId: meta.pairId,
       kind: drag.kind,
       cell: meta.cell,
       head: drag.kind,
       ...(meta.createdId !== undefined ? { constructionId: meta.createdId } : {}),
       schemeCost: meta.totalCost,
-      schemeFinishAt: meta.nowMs,
+      schemeFinishAt: meta.finishAt,
     })
     .then((outcome) => {
-      if (!ctx.disposed && !outcome.ok && outcome.message)
-        showToastMessage(ctx.rt, outcome.message);
-      syncSummaries(ctx);
+      handleImmediateMutationOutcome(ctx, outcome, meta.rollbackSave);
     });
 }
 
 function clearDragPreviewAfterCommit(ctx: BridgeContext): void {
   ctx.controller.clearStrokeEdgeCheckCache();
   ctx.lastDragPreview = null;
+  ctx.rt.buildController.setBorderConstraints(null);
   ctx.rt.mapView?.setBorderDragOverlay(null);
   ctx.rt.mapView?.setMainRoadHighlightTiles([]);
 }
 
 function resolveDragBuildTotalCost(snapshot: ReadonlyBuildStateSnapshot): number {
   return snapshot.roadPreview?.totalCost ?? snapshot.railPreview?.totalCost ?? 0;
+}
+
+function applyDragRailConstraintsBeforeCommit(
+  ctx: BridgeContext,
+  drag: BorderDragPreviewResult,
+): void {
+  if (drag.kind !== 'rail') return;
+  const allowedTiles = buildAllowedBorderTilesFromRanges(drag.edge, drag.allowedCellRanges);
+  if (allowedTiles.size > 0) {
+    ctx.rt.buildController.setBorderConstraints({ allowedBorderRailTiles: allowedTiles });
+  }
 }
 
 function confirmDragBuildAction(
@@ -670,14 +886,34 @@ function confirmDragBuildAction(
     showToastMessage(ctx.rt, drag.isOnline ? '当前边界位置不可修出线头' : '需联网才能修到边界');
     return true;
   }
-  const createdId = confirmLocalBuildOrDiscard(ctx, nowMs);
+  applyDragRailConstraintsBeforeCommit(ctx, drag);
+  const rollbackSave = ctx.rt.simSession.exportSave();
+  const { result: localRes, batches } = ctx.rt.buildController.captureLocalSync(() =>
+    ctx.rt.buildController.confirmPreview(nowMs),
+  );
+  if (!localRes.ok) {
+    showToastMessage(
+      ctx.rt,
+      localRes.errorCode === 'INSUFFICIENT_FUNDS'
+        ? '资金不足，可拖动把手缩短路线'
+        : '当前边界位置不可修出线头',
+    );
+    return true;
+  }
+  const payload = mergeCapturedBuildSyncBatches(batches);
+  const createdId = localRes.createdConstructionIds[0];
+  const finishAt = resolveConstructionFinishAt(ctx, createdId, nowMs);
+  const totalCost = resolveCapturedSchemeCost(payload, resolveDragBuildTotalCost(snapshot));
+  ctx.rt.buildController.clearActiveUndo();
   clearDragPreviewAfterCommit(ctx);
   submitDragBorderToServer(ctx, drag, {
     pairId: drag.pairId,
     cell: entry.cell,
     createdId,
-    totalCost: resolveDragBuildTotalCost(snapshot),
-    nowMs,
+    totalCost,
+    finishAt,
+    payload,
+    rollbackSave,
   });
   return true;
 }
@@ -703,6 +939,70 @@ function handleBorderUiEventAction(ctx: BridgeContext, event: BorderUiEvent): vo
   showToastMessage(ctx.rt, event.message);
 }
 
+function confirmDemolishWithBorderAction(
+  ctx: BridgeContext,
+  impact: BorderDemolishImpact | null,
+  nowMs: number,
+): boolean {
+  if (!impact?.affectsBorderPort) return false;
+  if (impact.blockedByOffline || !isBorderOnline(ctx)) {
+    showToastMessage(ctx.rt, '需联网才能拆除边界接口');
+    return true;
+  }
+  const rollbackSave = ctx.rt.simSession.exportSave();
+  const { result: localRes, batches } = ctx.rt.buildController.captureLocalSync(() =>
+    ctx.rt.buildController.confirmDemolish(nowMs),
+  );
+  if (!localRes.ok) return true;
+  clearActiveBubble(ctx.rt);
+  ctx.rt.buildController.clearActiveUndo();
+  const payload = mergeCapturedBuildSyncBatches(batches);
+  void ctx.controller
+    .submitDemolishBorders({
+      ...payload,
+      ports: impact.affectedPorts.map((affected) => ({
+        pairId: affected.pairId,
+        kind: affected.kind,
+      })),
+    })
+    .then((outcome) => {
+      handleImmediateMutationOutcome(ctx, outcome, rollbackSave);
+    });
+  return true;
+}
+
+function cancelBorderConstructionAction(
+  ctx: BridgeContext,
+  constructionId: number,
+  portRef: BorderConstructionRef,
+  nowMs: number,
+): boolean {
+  if (!isBorderOnline(ctx)) {
+    showToastMessage(ctx.rt, '需联网才能取消边界线头');
+    return true;
+  }
+  const rollbackSave = ctx.rt.simSession.exportSave();
+  const { result: localRes, batches } = ctx.rt.buildController.captureLocalSync(() =>
+    ctx.rt.buildController.cancelConstructionSite(constructionId, nowMs),
+  );
+  if (!localRes.ok) return true;
+  clearActiveBubble(ctx.rt);
+  const payload = mergeCapturedBuildSyncBatches(batches);
+  const pending =
+    portRef.action === 'cancel_connect'
+      ? ctx.controller.submitCancelConnect({ ...payload, constructionId })
+      : ctx.controller.submitCancelStub({
+          ...payload,
+          pairId: portRef.pairId,
+          kind: portRef.kind,
+          constructionId,
+        });
+  void pending.then((outcome) => {
+    handleImmediateMutationOutcome(ctx, outcome, rollbackSave);
+  });
+  return true;
+}
+
 function createDemolishAndCancelMethods(ctx: BridgeContext) {
   return {
     evaluateDemolishImpact(
@@ -716,67 +1016,52 @@ function createDemolishAndCancelMethods(ctx: BridgeContext) {
         ids.excludedObjectIds.length > 0;
       return hasAny ? ctx.controller.previewDemolishImpact(ids) : null;
     },
-    confirmDemolishWithBorder(impact: BorderDemolishImpact | null, nowMs: number): boolean {
-      if (!impact?.affectsBorderPort) return false;
-      if (impact.blockedByOffline || !isBorderOnline(ctx)) {
-        showToastMessage(ctx.rt, '需联网才能拆除边界接口');
-        return true;
-      }
-      const localRes = ctx.rt.buildController.confirmDemolish(nowMs);
-      if (!localRes.ok) return true;
-      clearActiveBubble(ctx.rt);
-      for (const affected of impact.affectedPorts) {
-        void ctx.controller
-          .submitDemolishBorder({ pairId: affected.pairId, kind: affected.kind })
-          .then((outcome) => {
-            if (!ctx.disposed && !outcome.ok && outcome.message) {
-              showToastMessage(ctx.rt, outcome.message);
-            }
-            syncSummaries(ctx);
-          });
-      }
-      return true;
-    },
+    confirmDemolishWithBorder: (impact: BorderDemolishImpact | null, nowMs: number) =>
+      confirmDemolishWithBorderAction(ctx, impact, nowMs),
     findBorderPortForConstruction: (id: number) => ctx.controller.findBorderPortForConstruction(id),
-    cancelBorderConstruction(
+    cancelBorderConstruction: (
       constructionId: number,
-      portRef: { readonly pairId: string; readonly kind: BorderPortKind },
+      portRef: BorderConstructionRef,
       nowMs: number,
-    ): boolean {
-      if (!isBorderOnline(ctx)) {
-        showToastMessage(ctx.rt, '需联网才能取消边界线头');
-        return true;
-      }
-      if (ctx.rt.buildController.cancelConstructionSite(constructionId, nowMs).ok) {
-        clearActiveBubble(ctx.rt);
-      }
-      void ctx.controller
-        .submitCancelStub({ pairId: portRef.pairId, kind: portRef.kind, constructionId })
-        .then((outcome) => {
-          if (!ctx.disposed && !outcome.ok && outcome.message) {
-            showToastMessage(ctx.rt, outcome.message);
-          }
-          syncSummaries(ctx);
-        });
-      return true;
-    },
+    ) => cancelBorderConstructionAction(ctx, constructionId, portRef, nowMs),
   };
+}
+
+function handleBackFromBuildAction(ctx: BridgeContext): boolean {
+  ctx.controller.clearStrokeEdgeCheckCache();
+  ctx.lastDragPreview = null;
+  ctx.rt.mapView?.setBorderDragOverlay(null);
+  if (!ctx.connectSession) {
+    ctx.rt.buildController.setBorderConstraints(null);
+    return false;
+  }
+  const returnPort =
+    ctx.controller.getPortDisplay(
+      ctx.connectSession.pairId,
+      ctx.connectSession.kind,
+      resolveSimNowMs(ctx.rt),
+    ) ?? ctx.connectSession.port;
+  resetConnectSessionState(ctx);
+  ctx.rt.buildController.exitBuildMode();
+  openPortBubbleAction(ctx, returnPort);
+  return true;
 }
 
 function createPreviewAndSessionMethods(ctx: BridgeContext) {
   return {
-    handleBackFromBuild() {
-      if (!ctx.connectSession) return false;
-      const returnPort =
-        ctx.controller.getPortDisplay(
-          ctx.connectSession.pairId,
-          ctx.connectSession.kind,
-          resolveSimNowMs(ctx.rt),
-        ) ?? ctx.connectSession.port;
-      resetConnectSessionState(ctx);
-      ctx.rt.buildController.exitBuildMode();
-      openPortBubbleAction(ctx, returnPort);
-      return true;
+    handleBackFromBuild: () => handleBackFromBuildAction(ctx),
+    handleLeaveOrSwitchTool() {
+      ctx.controller.clearStrokeEdgeCheckCache();
+      ctx.lastDragPreview = null;
+      ctx.rt.mapView?.setBorderDragOverlay(null);
+      if (!ctx.connectSession) {
+        ctx.rt.buildController.setBorderConstraints(null);
+        ctx.rt.mapView?.setMainRoadHighlightTiles([]);
+      }
+    },
+    handleBeginNewStroke() {
+      ctx.controller.clearStrokeEdgeCheckCache();
+      ctx.lastDragPreview = null;
     },
     handleDiscardOrCancelStroke() {
       ctx.lastDragPreview = null;
@@ -785,6 +1070,7 @@ function createPreviewAndSessionMethods(ctx: BridgeContext) {
       ctx.controller.clearStrokeEdgeCheckCache();
       ctx.rt.mapView?.setBorderDragOverlay(null);
       if (!ctx.connectSession) {
+        ctx.rt.buildController.setBorderConstraints(null);
         ctx.rt.mapView?.setBorderConnectHighlight(null);
         ctx.rt.mapView?.setMainRoadHighlightTiles([]);
       }

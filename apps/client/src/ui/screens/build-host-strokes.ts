@@ -58,6 +58,7 @@ function startStroke(rt: BuildHostRuntime, event: MapStrokeEvent): void {
     return;
   }
   rt.strokeDrag.mode = 'stroke';
+  rt.borderBridge?.handleBeginNewStroke();
   rt.buildController.beginStroke(event.tileX, event.tileY);
 }
 

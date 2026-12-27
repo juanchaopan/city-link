@@ -216,6 +216,7 @@ function handleTrayCardSelected(rt: BuildHostRuntime, item: BuildCatalogItem): v
     showToastMessage(rt, `${item.name}将于后续版本开放`);
     return;
   }
+  rt.borderBridge?.handleLeaveOrSwitchTool();
   const result = rt.buildController.selectTool(item.activeTool);
   if (result.ok) syncPlacementHighlight(rt);
   else rt.tray?.showLockedTooltip(result.requiredLevel);
@@ -310,6 +311,7 @@ function createHostModeUi(rt: BuildHostRuntime): BuildModeUiHandle {
     },
     onPressToolPill: () => {
       clearActiveBubble(rt);
+      rt.borderBridge?.handleLeaveOrSwitchTool();
       rt.buildController.openTray();
     },
     onPressMoney: rt.callbacks.onPressMoney,
@@ -595,9 +597,13 @@ function createBuildHostModeHandlers(rt: BuildHostRuntime) {
   return {
     toggleTray() {
       if (rt.buildController.getMode() === 'tray') rt.buildController.closeTray();
-      else rt.buildController.openTray();
+      else {
+        rt.borderBridge?.handleLeaveOrSwitchTool();
+        rt.buildController.openTray();
+      }
     },
     openTray(category?: BuildCategoryId) {
+      rt.borderBridge?.handleLeaveOrSwitchTool();
       rt.buildController.openTray(category);
     },
     closeTray: () => {

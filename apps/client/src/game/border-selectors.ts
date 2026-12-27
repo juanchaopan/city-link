@@ -16,6 +16,7 @@ import type {
   ImmediateOpReasonCode,
 } from '@city-link/protocol';
 import {
+  BALANCE_CONFIG_V1,
   ceilDiv,
   checkConnectBorderAllowed,
   type CitySimState,
@@ -338,13 +339,44 @@ export function selectConnectButtonState(params: {
   return { ...tools, visible: true, enabled: true, disabledReason: null, label: '去接上' };
 }
 
-function estimateFreezeProgress(side: BorderPortSideView, nowMs: number): number | null {
+function resolveFallbackFreezeDurationMs(kind: BorderPortKind): number {
+  const sec =
+    kind === 'highway'
+      ? BALANCE_CONFIG_V1.time.constructionSec.ramp
+      : BALANCE_CONFIG_V1.time.constructionSec.railFreightStation;
+  return Math.max(1, sec * 1_000);
+}
+
+function resolveFreezeStartMs(
+  kind: BorderPortKind,
+  side: BorderPortSideView,
+  connectFinish: number,
+): number {
+  if (side.headSince !== null && side.headSince < connectFinish) {
+    return side.headSince;
+  }
+  if (
+    side.headSince === null &&
+    side.since !== null &&
+    side.since < connectFinish &&
+    connectFinish - side.since <= HOUR_MS
+  ) {
+    return side.since;
+  }
+  return connectFinish - resolveFallbackFreezeDurationMs(kind);
+}
+
+function estimateFreezeProgress(
+  kind: BorderPortKind,
+  side: BorderPortSideView,
+  nowMs: number,
+): number | null {
   if (side.state !== 'frozen' || side.connectFinish === null) return null;
   if (nowMs >= side.connectFinish) return 1;
-  const startHint = side.headSince ?? side.since;
-  if (startHint === null || startHint >= side.connectFinish) return 0;
-  const total = side.connectFinish - startHint;
-  const elapsed = Math.max(0, nowMs - startHint);
+  const startMs = resolveFreezeStartMs(kind, side, side.connectFinish);
+  const total = side.connectFinish - startMs;
+  if (total <= 0) return 0;
+  const elapsed = Math.max(0, nowMs - startMs);
   return Math.min(1, elapsed / total);
 }
 
@@ -381,7 +413,7 @@ export function selectBorderPortDisplayItem(
     isUrgentOrange: text.isUrgentOrange,
     isLegacyStub: displayStatus === 'outgoing_empty_legacy',
     waitingReason,
-    freezeProgress: estimateFreezeProgress(port.ourSide, ctx.nowMs),
+    freezeProgress: estimateFreezeProgress(kind, port.ourSide, ctx.nowMs),
     connectButton,
     showFirstConnectGuide:
       !ctx.hasSeenFirstConnectGuide && connectButton.visible && connectButton.enabled,

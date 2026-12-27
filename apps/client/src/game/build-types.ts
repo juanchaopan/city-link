@@ -22,6 +22,7 @@ import type {
   EmptyZoneTileDiagnosis,
   FacilityBrushPreview,
   FacilityDemolishPreview,
+  FacilityFootprintRect,
   FacilitySyncDelta,
   FacilityUndoRecord,
   GridPoint,
@@ -351,6 +352,21 @@ export interface ReadonlyBuildStateSnapshot {
   readonly activeUndo: ActiveUndoInfo | null;
 }
 
+/** 边界建造附加约束：D3b/G3 合法边界铁路格、G3 独立边界货运站格与朝向、D4b 边界自动匝道矩形。 */
+export interface BorderBuildConstraints {
+  readonly allowedBorderRailTiles?: ReadonlySet<number>;
+  readonly allowedBorderStationTiles?: ReadonlySet<number>;
+  readonly stationPlacementOverride?: {
+    readonly anchorX: number;
+    readonly anchorY: number;
+    readonly orientation: 'horizontal' | 'vertical';
+  } | null;
+  readonly stubRampOverride?: {
+    readonly borderTile: number;
+    readonly rect: FacilityFootprintRect;
+  } | null;
+}
+
 /** 建造、分区刷、清森林、拆除、10 秒撤销与地图检查纯逻辑状态机（零 Pixi 依赖）。 */
 export interface BuildController {
   getMode(): BuildInteractionMode;
@@ -412,4 +428,10 @@ export interface BuildController {
   /** 付钱换掉建好的路口（E8），按下时重新判断能不能换。 */
   toggleBuiltIntersectionKind(tileIndex: number, nowMs: number): ToggleIntersectionResult;
   refreshPreview(): void;
+  setBorderConstraints(constraints: BorderBuildConstraints | null): void;
+  captureLocalSync<T>(fn: () => T): {
+    readonly result: T;
+    readonly batches: readonly BuildSyncBatchInput[];
+  };
+  clearActiveUndo(): void;
 }
