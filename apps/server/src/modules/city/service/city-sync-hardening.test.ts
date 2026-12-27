@@ -1199,15 +1199,9 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
 
     const summary = mustGet(server.database.citySummaries.get(a.cityId), 'summary');
     expect(summary.unmet_demand).toEqual({ consumerGood: 0, agriculture: 0 });
-    expect(summary.through_routes).toEqual([
-      {
-        fromPairId: pairId,
-        fromKind: 'highway',
-        toPairId: pairId,
-        toKind: 'rail',
-        factorMilli: 5_000,
-      },
-    ]);
+    // REQ-015 严格隔离公路网与铁路网且仅计两边已接好同种接口对：跨网与伪造接口对不进入 through_routes
+    expect(summary.through_routes).toEqual([]);
+    expect(summary.slot_id).toBe(a.slotId);
     expect(summary.docks).toBe(1);
     expect(summary.facilities).toMatchObject({ riverPort: 1, ice_world: 1 });
     expect(summary.reward_attraction).toBe(550);

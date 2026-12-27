@@ -14,6 +14,7 @@ export type {
   CitySnapshotDoc,
   CityStatus,
   CitySummaryDoc,
+  CitySummaryThroughRoute,
   CreateCityTxInput,
   CreateCityTxResult,
   CreditCounterDoc,

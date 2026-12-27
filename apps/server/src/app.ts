@@ -26,7 +26,12 @@ import {
 } from './modules/ops';
 import type { IdGenerator, OpenidCipher } from './modules/shared';
 import { createTerrainService, type TerrainService, type TerrainStorage } from './modules/terrain';
-import { createTradeService, type TradeRepository, type TradeService } from './modules/trade';
+import {
+  createTradeService,
+  type TradeRepository,
+  type TradeService,
+  type TradeSettlementCityPort,
+} from './modules/trade';
 import { createWorldService, type WorldRepository, type WorldService } from './modules/world';
 
 export interface AppDependencies {
@@ -65,6 +70,7 @@ function buildTickRunner(
   ops: OpsService,
   world: WorldService,
   city: CityService,
+  trade: TradeService,
 ): GameApp['runTick'] {
   return (options: TickOptions = {}): Promise<TickResult> =>
     ops.runTick(options, {
@@ -73,15 +79,29 @@ function buildTickRunner(
       runPrepareCountry: (countrySeq) => world.prepareCountry(countrySeq),
       runOpenRegionBatch: (regionId, batchSize) => world.runOpenRegionBatch(regionId, batchSize),
       runBorderDeadlinesTick: (input) => city.runBorderDeadlinesTick(input),
+      runRegionSettlementsTick: (input) => trade.runDueRegionSettlements(input),
+      runNationalAggregationTick: (input) => trade.runNationalAggregation(input),
+      runDailyMaintenanceTrade: (nowMs) => trade.runDailyMaintenanceTrade(nowMs),
       runCityEnd: (cityId, endReason) => city.runCityEnd(cityId, endReason),
       loadHourlyNotificationWork: (nowMs) => city.loadHourlyNotificationWork(nowMs),
     });
 }
 
-/** 组装全部领域模块与定时任务入口。云函数和内存后端共用这里，仅注入不同适配器。 */
-export function createGameApp(deps: AppDependencies): GameApp {
-  let cityRef: CityService | null = null;
-  const ops = createOpsService({
+function buildTradeCityPort(getCity: () => CityService | null): TradeSettlementCityPort {
+  return {
+    listCitySummariesByRegion: (regionId) =>
+      getCity()?.listCitySummariesByRegion(regionId) ?? Promise.resolve([]),
+    listBorderPairsByRegion: (regionId) =>
+      getCity()?.listBorderPairsByRegion(regionId) ?? Promise.resolve([]),
+    incrementCityTollPending: (cityId, deltaAmount, gameDate) =>
+      getCity()?.incrementCityTollPending(cityId, deltaAmount, gameDate) ?? Promise.resolve(),
+    countActiveCitiesWithForeignGateway: (regionIds) =>
+      getCity()?.countActiveCitiesWithForeignGateway(regionIds) ?? Promise.resolve(0),
+  };
+}
+
+function buildOpsService(deps: AppDependencies, getCity: () => CityService | null): OpsService {
+  return createOpsService({
     now: deps.now,
     jobRepository: deps.jobRepository,
     switchRepository: deps.switchRepository,
@@ -90,11 +110,17 @@ export function createGameApp(deps: AppDependencies): GameApp {
     subscribeSender: deps.subscribeSender,
     openidCipher: deps.openidCipher,
     generateId: deps.generateId,
-    getPlayerMailVersion: (cityId) =>
-      cityRef ? cityRef.getPlayerMailVersion(cityId) : Promise.resolve(0),
+    getPlayerMailVersion: (cityId) => getCity()?.getPlayerMailVersion(cityId) ?? Promise.resolve(0),
     bumpPlayerMailVersion: (cityId) =>
-      cityRef ? cityRef.bumpPlayerMailVersion(cityId) : Promise.resolve(0),
+      getCity()?.bumpPlayerMailVersion(cityId) ?? Promise.resolve(0),
   });
+}
+
+/** 组装全部领域模块与定时任务入口。云函数和内存后端共用这里，仅注入不同适配器。 */
+export function createGameApp(deps: AppDependencies): GameApp {
+  let cityRef: CityService | null = null;
+  const getCity = () => cityRef;
+  const ops = buildOpsService(deps, getCity);
   const identity = createIdentityService({
     repository: deps.identityRepository,
     hashOpenid: deps.hashOpenid,
@@ -109,9 +135,14 @@ export function createGameApp(deps: AppDependencies): GameApp {
     generateId: deps.generateId,
     now: deps.now,
     lookupNeighbors: (cityIds) =>
-      cityRef ? cityRef.getNeighborCitySummaries(cityIds) : Promise.resolve(new Map()),
+      getCity()?.getNeighborCitySummaries(cityIds) ?? Promise.resolve(new Map()),
   });
-  const trade = createTradeService({ repository: deps.tradeRepository, now: deps.now });
+  const trade = createTradeService({
+    repository: deps.tradeRepository,
+    now: deps.now,
+    world,
+    city: buildTradeCityPort(getCity),
+  });
   const city = createCityService({
     repository: deps.cityRepository,
     verifiedStorage: deps.verifiedStorage,
@@ -129,7 +160,7 @@ export function createGameApp(deps: AppDependencies): GameApp {
   const handle = createRouter({ ops, identity, world, city, trade, rateLimiter: deps.rateLimiter });
   return {
     handle,
-    runTick: buildTickRunner(ops, world, city),
+    runTick: buildTickRunner(ops, world, city, trade),
     ops,
     identity,
     terrain,

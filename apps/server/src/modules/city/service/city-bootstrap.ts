@@ -193,6 +193,7 @@ export function buildCreateCityTxInput(params: BuildCityTxParams): CreateCityTxI
     id: cityId,
     city_id: cityId,
     region_id: slotCtx.region.id,
+    slot_id: slotCtx.slot.id,
     sync_seq: 0,
     population: 0,
     tax_per_game_day: 0,

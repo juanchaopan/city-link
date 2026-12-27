@@ -4,7 +4,12 @@ import {
   type SyncBuilding,
   type SyncChanges,
 } from '@city-link/protocol';
-import { createEmptyVerifiedState, type VerifiedCityState } from '@city-link/sim';
+import {
+  createEmptyVerifiedState,
+  tileIndexOf,
+  type ThroughRouteBorderPort,
+  type VerifiedCityState,
+} from '@city-link/sim';
 import { describe, expect, it } from 'vitest';
 import type { CityDoc } from '../repository/city-repository';
 import { buildPlannedCitySummary, clampExportSupply } from './city-summary';
@@ -81,8 +86,9 @@ function makeFactory(): SyncBuilding {
 function planSummary(
   request: CitySyncRequest,
   nextVerified: VerifiedCityState = createEmptyVerifiedState(),
+  borderPorts: readonly ThroughRouteBorderPort[] = [],
 ) {
-  const city = { id: 'c1', region_id: 'r1', sync_seq: 3 } as CityDoc;
+  const city = { id: 'c1', region_id: 'r1', slot_id: 'c_1_1_1', sync_seq: 3 } as CityDoc;
   return buildPlannedCitySummary({
     city,
     request,
@@ -91,6 +97,7 @@ function planSummary(
     nextVerifiedTaxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
     nextVerifiedHoursMilli: 0,
     plannedImmediateOps: [],
+    borderPorts,
     prevGameDate: 1,
     gameDate: 1,
     hadPendingPostCommit: false,
@@ -167,5 +174,146 @@ describe('buildPlannedCitySummary 的供应写入', () => {
     ).not.toBeNull();
     expect(planSummary(makeRequest(makeChanges({ buildingsRemove: [1] }), report))).not.toBeNull();
     expect(planSummary(makeRequest(makeChanges(), report))).toBeNull();
+  });
+
+  it('从已核路网与设施派生穿城 baseCostBps、拥堵夹紧、connected_port_keys、物流园、有效客运站与 2★+ 商场容量', () => {
+    const state = createEmptyVerifiedState();
+    const hwTiles: number[] = [];
+    for (let x = 0; x < 256; x += 1) hwTiles.push(tileIndexOf(x, 100));
+    const railTiles: number[] = [];
+    for (let x = 0; x < 256; x += 1) railTiles.push(tileIndexOf(x, 140));
+    state.roads = [{ id: 1, grade: 'highway', elevated: false, tiles: hwTiles, length: 256 }];
+    state.rails = [{ id: 2, tiles: railTiles, length: 256 }];
+    state.buildings = [
+      {
+        id: 10,
+        type: 'commercial',
+        anchorX: 10,
+        anchorY: 10,
+        width: 2,
+        depth: 2,
+        doorRoadId: 1,
+        category: 'retail',
+        variant: 0,
+        styleSeed: 1,
+        growthCount: 1,
+        density: 'low',
+        stars: 1,
+        residentsByEdu: [0, 0, 0, 0],
+        jobsByStars: [4, 0, 0, 0],
+        status: 'active',
+        statusSince: NOW,
+      },
+      {
+        id: 11,
+        type: 'commercial',
+        anchorX: 14,
+        anchorY: 10,
+        width: 2,
+        depth: 2,
+        doorRoadId: 1,
+        category: 'dining',
+        variant: 0,
+        styleSeed: 1,
+        growthCount: 1,
+        density: 'medium',
+        stars: 2,
+        residentsByEdu: [0, 0, 0, 0],
+        jobsByStars: [4, 6, 0, 0],
+        status: 'active',
+        statusSince: NOW,
+      },
+    ];
+    state.objects = [
+      {
+        id: 21,
+        kind: 'reward_building',
+        subtype: 'logistics_park',
+        level: 1,
+        anchorX: 20,
+        anchorY: 20,
+        width: 4,
+        depth: 4,
+        status: 'active',
+        startedAt: NOW - 10_000,
+        finishAt: NOW - 1_000,
+      },
+      {
+        id: 22,
+        kind: 'transport_facility',
+        subtype: 'railPassengerStation',
+        level: 1,
+        anchorX: 50,
+        anchorY: 138,
+        width: 2,
+        depth: 2,
+        status: 'active',
+        startedAt: NOW - 10_000,
+        finishAt: NOW - 1_000,
+      },
+      {
+        id: 23,
+        kind: 'transport_facility',
+        subtype: 'internationalPort',
+        level: 1,
+        anchorX: 30,
+        anchorY: 30,
+        width: 4,
+        depth: 4,
+        status: 'active',
+        startedAt: NOW - 10_000,
+        finishAt: NOW - 1_000,
+      },
+    ];
+
+    const borderPorts: ThroughRouteBorderPort[] = [
+      { pairId: 'pair_w', edge: 'W', cell: 100, kind: 'highway', matched: true },
+      { pairId: 'pair_e', edge: 'E', cell: 100, kind: 'highway', matched: true },
+      { pairId: 'pair_w', edge: 'W', cell: 140, kind: 'rail', matched: true },
+      { pairId: 'pair_e', edge: 'E', cell: 140, kind: 'rail', matched: true },
+    ];
+    const req = makeRequest(makeChanges({ roadsUpsert: state.roads }), {
+      unmetDemand: {},
+      throughRouteCongestion: [
+        {
+          fromPairId: 'pair_e',
+          fromKind: 'highway',
+          toPairId: 'pair_w',
+          toKind: 'highway',
+          factorMilli: 9_999,
+        },
+        {
+          fromPairId: 'pair_e',
+          fromKind: 'rail',
+          toPairId: 'pair_w',
+          toKind: 'rail',
+          factorMilli: 4_500,
+        },
+      ],
+    });
+    const summary = planSummary(req, state, borderPorts);
+    expect(summary?.slot_id).toBe('c_1_1_1');
+    expect(summary?.has_logistics_park).toBe(true);
+    expect(summary?.has_valid_passenger_station).toBe(true);
+    expect(summary?.mall_cap_2plus).toBeGreaterThan(0);
+    expect(summary?.hub_facilities).toEqual([{ facilityId: 23, subtype: 'internationalPort' }]);
+    expect(summary?.through_routes).toEqual([
+      {
+        fromPairId: 'pair_e',
+        fromKind: 'highway',
+        toPairId: 'pair_w',
+        toKind: 'highway',
+        baseCostBps: 10_000,
+        factorMilli: 5_000,
+      },
+      {
+        fromPairId: 'pair_e',
+        fromKind: 'rail',
+        toPairId: 'pair_w',
+        toKind: 'rail',
+        baseCostBps: 10_000,
+        factorMilli: 1_000,
+      },
+    ]);
   });
 });

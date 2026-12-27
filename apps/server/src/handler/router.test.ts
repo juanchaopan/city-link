@@ -52,6 +52,8 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     getMaintenanceStatus: () => Promise.resolve({ active: false }),
     getPauseBorderDeadlinesState: () => Promise.resolve({ active: false, pausedAt: null }),
     isBorderDeadlinesPaused: () => Promise.resolve(false),
+    isSettlementEnabled: () => Promise.resolve(true),
+    getSettlementCycleSec: () => Promise.resolve(1440),
     invalidateSwitchCache: () => undefined,
     enqueueJob: vi.fn(),
     enqueueCityEndJob: vi.fn(),
@@ -99,6 +101,15 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     getSlotContext: vi.fn(),
     getAdjacentSlots: vi.fn(),
     getRegionNeighborSlots: vi.fn(() => Promise.resolve([])),
+    listCountries: vi.fn(() => Promise.resolve([])),
+    findCountryById: vi.fn(() => Promise.resolve(null)),
+    listRegionsByCountry: vi.fn(() => Promise.resolve([])),
+    listDueSettlementRegions: vi.fn(() => Promise.resolve([])),
+    claimRegionSettlementLease: vi.fn(() => Promise.resolve(false)),
+    listSlotsByRegion: vi.fn(() => Promise.resolve([])),
+    listSlotsByCountry: vi.fn(() => Promise.resolve([])),
+    findRiverNetworkByCountry: vi.fn(() => Promise.resolve(null)),
+    listGatewaysByCountry: vi.fn(() => Promise.resolve([])),
   };
 
   const city: CityService = {
@@ -146,6 +157,10 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     ),
     bumpPlayerMailVersion: vi.fn(() => Promise.resolve(1)),
     getPlayerMailVersion: vi.fn(() => Promise.resolve(1)),
+    listCitySummariesByRegion: vi.fn(() => Promise.resolve([])),
+    listBorderPairsByRegion: vi.fn(() => Promise.resolve([])),
+    incrementCityTollPending: vi.fn(() => Promise.resolve()),
+    countActiveCitiesWithForeignGateway: vi.fn(() => Promise.resolve(0)),
   };
 
   const trade: TradeService = {
@@ -159,6 +174,13 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     getFreeGrantRemaining: vi.fn(() => Promise.resolve({})),
     findLatestRegionResult: vi.fn(() => Promise.resolve(null)),
     claimLevelReward: vi.fn(),
+    runDueRegionSettlements: vi.fn(() =>
+      Promise.resolve({ settledRegions: 0, skippedRegions: 0, copiedRegions: 0 }),
+    ),
+    runNationalAggregation: vi.fn(() => Promise.resolve({ aggregatedCountries: 0 })),
+    runDailyMaintenanceTrade: vi.fn(() =>
+      Promise.resolve({ updatedCountries: 0, deletedRegionResults: 0 }),
+    ),
   };
 
   return { ops, identity, world, city, trade, ...overrides };

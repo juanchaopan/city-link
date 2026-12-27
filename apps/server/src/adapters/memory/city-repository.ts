@@ -832,7 +832,94 @@ function buildMemoryCityBorderRepoMethods(
   };
 }
 
-/** 内存版 city 仓储：完整支持开新城事务、盖章同步、边界接口原子事务与城市结束。 */
+function hasForeignGatewayInSummary(summary: CitySummaryDoc): boolean {
+  if (summary.ended) return false;
+  if (
+    (summary.facilities?.internationalAirport ?? 0) > 0 ||
+    (summary.facilities?.internationalPort ?? 0) > 0
+  ) {
+    return true;
+  }
+  return (
+    summary.hub_facilities?.some(
+      (f) => f.subtype === 'internationalAirport' || f.subtype === 'internationalPort',
+    ) ?? false
+  );
+}
+
+function listCitySummariesByRegionInMemory(db: MemoryDatabase, regionId: string): CitySummaryDoc[] {
+  return Array.from(db.citySummaries.values())
+    .filter((s) => s.region_id === regionId)
+    .sort((a, b) => a.city_id.localeCompare(b.city_id))
+    .map(cloneRecord);
+}
+
+function listBorderPairsByRegionInMemory(db: MemoryDatabase, regionId: string): BorderPairDoc[] {
+  const prefix = `${regionId}_`;
+  return Array.from(db.borderPairs.values())
+    .filter(
+      (p) =>
+        p.region_a === regionId ||
+        p.region_b === regionId ||
+        p.slot_a.startsWith(prefix) ||
+        p.slot_b.startsWith(prefix),
+    )
+    .map(cloneRecord);
+}
+
+function incrementCityTollPendingInMemory(
+  db: MemoryDatabase,
+  cityId: string,
+  deltaAmount: number,
+  gameDate: number,
+): void {
+  const delta = Math.trunc(deltaAmount);
+  if (delta <= 0) return;
+  const inbox = db.cityInboxes.get(cityId);
+  if (!inbox) return;
+  inbox.toll_pending += delta;
+  inbox.toll_upto = Math.max(inbox.toll_upto, Math.trunc(gameDate));
+}
+
+function countActiveCitiesWithForeignGatewayInMemory(
+  db: MemoryDatabase,
+  regionIds: readonly string[],
+): number {
+  if (regionIds.length === 0) return 0;
+  const regionSet = new Set(regionIds);
+  let count = 0;
+  for (const summary of db.citySummaries.values()) {
+    if (regionSet.has(summary.region_id) && hasForeignGatewayInSummary(summary)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function buildMemoryCitySettlementRepoMethods(
+  db: MemoryDatabase,
+): Pick<
+  CityRepository,
+  | 'listCitySummariesByRegion'
+  | 'listBorderPairsByRegion'
+  | 'incrementCityTollPending'
+  | 'countActiveCitiesWithForeignGateway'
+> {
+  return {
+    listCitySummariesByRegion: (regionId) =>
+      Promise.resolve(listCitySummariesByRegionInMemory(db, regionId)),
+    listBorderPairsByRegion: (regionId) =>
+      Promise.resolve(listBorderPairsByRegionInMemory(db, regionId)),
+    incrementCityTollPending: (cityId, deltaAmount, gameDate) => {
+      incrementCityTollPendingInMemory(db, cityId, deltaAmount, gameDate);
+      return Promise.resolve();
+    },
+    countActiveCitiesWithForeignGateway: (regionIds) =>
+      Promise.resolve(countActiveCitiesWithForeignGatewayInMemory(db, regionIds)),
+  };
+}
+
+/** 内存版 city 仓储：完整支持开新城事务、盖章同步、边界接口原子事务、地区结算摘要与城市结束。 */
 export function createMemoryCityRepository(
   db: MemoryDatabase = createMemoryDatabase(),
 ): CityRepository {
@@ -881,6 +968,7 @@ export function createMemoryCityRepository(
     beginCityEndTransaction: (cityId, reason, nowMs, borderExpiryGuard) =>
       Promise.resolve(beginCityEndInMemory(db, cityId, reason, nowMs, borderExpiryGuard)),
     ...buildMemoryCityBorderRepoMethods(db),
+    ...buildMemoryCitySettlementRepoMethods(db),
     upgradeCityLevelTransaction: (input) => Promise.resolve(upgradeCityLevelInMemory(db, input)),
     incrementCityMailVersion: (cityId) =>
       Promise.resolve(incrementCityMailVersionInMemory(db, cityId)),

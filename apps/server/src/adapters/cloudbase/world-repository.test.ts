@@ -21,18 +21,22 @@ function colMap(name: string): Map<string, Record<string, unknown>> {
   return map;
 }
 
+function matchCondValue(actual: unknown, expected: unknown): boolean {
+  if (typeof expected !== 'object' || expected === null) return actual === expected;
+  if ('$in' in expected) return (expected as { $in: unknown[] }).$in.includes(actual);
+  if ('$lte' in expected) {
+    return typeof actual === 'number' && actual <= (expected as { $lte: number }).$lte;
+  }
+  return actual === expected;
+}
+
 function matchCond(doc: Record<string, unknown>, cond: Record<string, unknown>): boolean {
   for (const [k, v] of Object.entries(cond)) {
     if (k === '$or' && Array.isArray(v)) {
       if (!v.some((sub) => matchCond(doc, sub as Record<string, unknown>))) return false;
       continue;
     }
-    if (typeof v === 'object' && v !== null && '$in' in v) {
-      const list = (v as { $in: unknown[] }).$in;
-      if (!list.includes(doc[k])) return false;
-      continue;
-    }
-    if (doc[k] !== v) return false;
+    if (!matchCondValue(doc[k], v)) return false;
   }
   return true;
 }
@@ -44,6 +48,7 @@ vi.mock('wx-server-sdk', () => ({
     database: () => ({
       command: {
         gt: (v: unknown) => ({ $gt: v }),
+        lte: (v: unknown) => ({ $lte: v }),
         in: (v: readonly unknown[]) => ({ $in: v }),
         or: (list: readonly Record<string, unknown>[]) => ({ $or: list }),
       },
@@ -267,5 +272,40 @@ describe('云开发 world 仓储', () => {
     expect((await repo.findGatewaysBySlotId('c_1_1_4')).map((g) => g.id)).toEqual(['gw_1']);
     expect((await repo.findGatewaysBySlotId('c_1_2_1')).map((g) => g.id)).toEqual(['gw_1']);
     expect(await repo.findGatewaysBySlotId('c_1_1_1')).toEqual([]);
+  });
+
+  it('listCountries、listDueSettlementRegions、claimRegionSettlementLease 原子租约与河网/口岸查询契约', async () => {
+    const repo = createCloudbaseWorldRepository();
+    const bundle = buildCountryBundle(1, 10_000);
+    await repo.createCountryBundleIdempotent(bundle);
+
+    const countries = await repo.listCountries();
+    expect(countries.map((c) => c.id)).toEqual(['c_1']);
+
+    // 将地区 1 标为 open 且到期、地区 2 标为 full 且更早到期、地区 3 保持 generating（不应被查出）
+    await repo.markRegionOpen('c_1_1', 10_000, 20_000);
+    const reg2 = colMap('region').get('c_1_2');
+    if (reg2) {
+      reg2.state = 'full';
+      reg2.next_settle_at = 15_000;
+    }
+    const reg3 = colMap('region').get('c_1_3');
+    if (reg3) {
+      reg3.state = 'generating';
+      reg3.next_settle_at = 12_000;
+    }
+
+    const due = await repo.listDueSettlementRegions(25_000, 10);
+    expect(due.map((r) => r.id)).toEqual(['c_1_2', 'c_1_1']);
+
+    // 原子租约：第一次成功推进，第二次用旧 expectedNextSettleAt 必返回 false
+    expect(await repo.claimRegionSettlementLease('c_1_1', 20_000, 30_000)).toBe(true);
+    expect(colMap('region').get('c_1_1')?.next_settle_at).toBe(30_000);
+    expect(await repo.claimRegionSettlementLease('c_1_1', 20_000, 40_000)).toBe(false);
+
+    // 河网、口岸与全国家 slot 查询
+    expect((await repo.findRiverNetworkByCountry('c_1'))?.country_id).toBe('c_1');
+    expect((await repo.listGatewaysByCountry('c_1')).length).toBe(bundle.gateways.length);
+    expect((await repo.listSlotsByCountry('c_1')).length).toBe(bundle.slots.length);
   });
 });

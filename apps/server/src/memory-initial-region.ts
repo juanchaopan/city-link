@@ -7,7 +7,12 @@ import {
 import { cloneRecord, type MemoryDatabase } from './adapters/memory/store';
 import { initialRegionTerrains, type InitialSlotTerrain } from './memory-terrain-cache';
 import { buildTerrainFilePath, type TerrainStorage } from './modules/terrain';
-import { buildCountryBundle, type NewCountryBundle, type WorldRepository } from './modules/world';
+import {
+  buildCountryBundle,
+  computeNextRegionSettleAt,
+  type NewCountryBundle,
+  type WorldRepository,
+} from './modules/world';
 
 const INITIAL_REGION_ID = 'c_1_1';
 
@@ -92,6 +97,7 @@ export function hydrateInitialCountry(db: MemoryDatabase, nowMs: number): void {
 
   for (const region of bundle.regions) {
     const copy = cloneRecord(region);
+    copy.next_settle_at = computeNextRegionSettleAt(nowMs, copy.settle_offset, nowMs);
     if (copy.id === INITIAL_REGION_ID) {
       copy.state = 'open';
       copy.opened_at = nowMs;

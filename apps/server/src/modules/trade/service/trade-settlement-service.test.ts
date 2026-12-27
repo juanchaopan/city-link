@@ -1,0 +1,568 @@
+import { BALANCE_CONFIG_V1, computeDefaultForeignMarket } from '@city-link/sim';
+import { describe, expect, it } from 'vitest';
+import { createMemoryCityRepository } from '../../../adapters/memory/city-repository';
+import { createMemoryDatabase, type MemoryDatabase } from '../../../adapters/memory/store';
+import { createMemoryTradeRepository } from '../../../adapters/memory/trade-repository';
+import { createMemoryWorldRepository } from '../../../adapters/memory/world-repository';
+import { createMemoryServer } from '../../../memory';
+import type { CitySummaryDoc } from '../../city';
+import { DAY_MS } from '../../shared';
+import { buildCountryBundle, computeNextRegionSettleAt } from '../../world';
+import {
+  runDailyMaintenanceTrade,
+  runDueRegionSettlements,
+  runNationalAggregation,
+  type TradeSettlementDeps,
+} from './trade-settlement-service';
+
+const MS_PER_GAME_DAY =
+  BALANCE_CONFIG_V1.time.calendar.secPerGameHour *
+  BALANCE_CONFIG_V1.time.calendar.gameHoursPerDay *
+  1_000;
+const MS_PER_GAME_HOUR = BALANCE_CONFIG_V1.time.calendar.secPerGameHour * 1_000;
+
+function seedThreeCityTransitRegion(
+  db: MemoryDatabase,
+  clockOrigin: number,
+  onlineUntil: number,
+): { regionId: string; cityA: string; cityB: string; cityC: string } {
+  const bundle = buildCountryBundle(1, clockOrigin);
+  db.countries.set(bundle.country.id, bundle.country);
+  db.riverNetworks.set(bundle.riverNetwork.id, bundle.riverNetwork);
+  for (const r of bundle.regions) {
+    db.regions.set(r.id, {
+      ...r,
+      state: r.seq === 1 ? 'open' : 'generating',
+      opened_at: r.seq === 1 ? clockOrigin : null,
+      next_settle_at: computeNextRegionSettleAt(clockOrigin, r.settle_offset, clockOrigin),
+    });
+  }
+  for (const s of bundle.slots) db.slots.set(s.id, s);
+  for (const g of bundle.gateways) db.gateways.set(g.id, g);
+
+  const regionId = 'c_1_1';
+  const slotA = 'c_1_1_1';
+  const slotB = 'c_1_1_2';
+  const slotC = 'c_1_1_3';
+  const cityA = 'pA_1';
+  const cityB = 'pB_1';
+  const cityC = 'pC_1';
+  const pairAB = `${slotA}_${slotB}`;
+  const pairBC = `${slotB}_${slotC}`;
+
+  const makeInbox = (cityId: string) => ({
+    id: cityId,
+    city_id: cityId,
+    credit_seq: 1,
+    ports_version: 0,
+    mail_version: 0,
+    adjust_flag: false,
+    toll_pending: 0,
+    toll_upto: 0,
+    toll_credited_at: clockOrigin,
+  });
+  db.cityInboxes.set(cityA, makeInbox(cityA));
+  db.cityInboxes.set(cityB, makeInbox(cityB));
+  db.cityInboxes.set(cityC, makeInbox(cityC));
+
+  const sumA: CitySummaryDoc = {
+    id: cityA,
+    city_id: cityA,
+    region_id: regionId,
+    slot_id: slotA,
+    sync_seq: 5,
+    population: 400,
+    tax_per_game_day: 2_000_000,
+    online_until: onlineUntil,
+    ended: false,
+    export_supply: { 'consumerGood:2': 100 },
+    verified_supply: { 'consumerGood:2': 100 },
+    unmet_demand: {},
+    through_routes: [],
+    connected_port_keys: [`highway:${pairAB}`],
+    docks: 0,
+    hub_facilities: [],
+    facilities: {},
+    reward_attraction: 0,
+  };
+  const sumB: CitySummaryDoc = {
+    id: cityB,
+    city_id: cityB,
+    region_id: regionId,
+    slot_id: slotB,
+    sync_seq: 6,
+    population: 500,
+    tax_per_game_day: 5_000_000,
+    online_until: onlineUntil,
+    ended: false,
+    export_supply: {},
+    verified_supply: {},
+    unmet_demand: {},
+    through_routes: [
+      {
+        fromPairId: pairAB,
+        fromKind: 'highway',
+        toPairId: pairBC,
+        toKind: 'highway',
+        baseCostBps: 10_000,
+        factorMilli: 1_000,
+      },
+    ],
+    connected_port_keys: [`highway:${pairAB}`, `highway:${pairBC}`],
+    docks: 0,
+    hub_facilities: [],
+    facilities: {},
+    reward_attraction: 0,
+  };
+  const sumC: CitySummaryDoc = {
+    id: cityC,
+    city_id: cityC,
+    region_id: regionId,
+    slot_id: slotC,
+    sync_seq: 7,
+    population: 800,
+    tax_per_game_day: 2_000_000,
+    online_until: onlineUntil,
+    ended: false,
+    export_supply: {},
+    verified_supply: {},
+    unmet_demand: { consumerGood: 100 },
+    through_routes: [],
+    connected_port_keys: [`highway:${pairBC}`],
+    docks: 0,
+    hub_facilities: [],
+    facilities: {},
+    reward_attraction: 0,
+  };
+  db.citySummaries.set(cityA, sumA);
+  db.citySummaries.set(cityB, sumB);
+  db.citySummaries.set(cityC, sumC);
+
+  db.borderPairs.set(pairAB, {
+    id: pairAB,
+    slot_a: slotA,
+    slot_b: slotB,
+    region_a: regionId,
+    region_b: regionId,
+    city_a: cityA,
+    city_b: cityB,
+    version: 1,
+    ports: {
+      highway: {
+        cell: 100,
+        side_a: { head: 'highway', matched: true },
+        side_b: { head: 'highway', matched: true },
+      },
+    },
+  });
+  db.borderPairs.set(pairBC, {
+    id: pairBC,
+    slot_a: slotB,
+    slot_b: slotC,
+    region_a: regionId,
+    region_b: regionId,
+    city_a: cityB,
+    city_b: cityC,
+    version: 1,
+    ports: {
+      highway: {
+        cell: 120,
+        side_a: { head: 'highway', matched: true },
+        side_b: { head: 'highway', matched: true },
+      },
+    },
+  });
+
+  return { regionId, cityA, cityB, cityC };
+}
+
+function makeDeps(db: MemoryDatabase, now: () => number): TradeSettlementDeps {
+  return {
+    repository: createMemoryTradeRepository(db),
+    world: createMemoryWorldRepository(db),
+    city: createMemoryCityRepository(db),
+    now,
+  };
+}
+
+describe('地区结算服务：租约并发、同输入跳过重算、离线跳过、国家汇总与 04:00 维护', () => {
+  it('两个并发 tick 同时抢同一个到期地区：仅一个抢到租约并写一次 region_result、发一次 toll_pending', async () => {
+    const db = createMemoryDatabase();
+    const clockOrigin = 1_700_000_000_000;
+    const { regionId, cityB } = seedThreeCityTransitRegion(
+      db,
+      clockOrigin,
+      clockOrigin + 10 * MS_PER_GAME_DAY,
+    );
+    const region = db.regions.get(regionId);
+    if (!region) throw new Error('missing region');
+    const settleAt = region.next_settle_at;
+
+    const deps = makeDeps(db, () => settleAt);
+    const [out1, out2] = await Promise.all([
+      runDueRegionSettlements(deps, {
+        nowMs: settleAt,
+        budgetDeadlineMs: settleAt + 5_000,
+        settlementEnabled: true,
+        settlementCycleSec: 1_440,
+      }),
+      runDueRegionSettlements(deps, {
+        nowMs: settleAt,
+        budgetDeadlineMs: settleAt + 5_000,
+        settlementEnabled: true,
+        settlementCycleSec: 1_440,
+      }),
+    ]);
+
+    expect(out1.settledRegions + out2.settledRegions).toBe(1);
+    expect(db.regionResults.size).toBe(1);
+    const doc = db.regionResults.get(`${regionId}_1`);
+    expect(doc).toBeDefined();
+    const expectedToll = doc?.per_city[cityB]?.total_toll ?? 0;
+    expect(expectedToll).toBeGreaterThan(0);
+    // 过路费严格只加了一次，绝不双发
+    expect(db.cityInboxes.get(cityB)?.toll_pending).toBe(expectedToll);
+    expect(db.cityInboxes.get(cityB)?.toll_upto).toBe(1);
+    expect(db.regions.get(regionId)?.next_settle_at).toBe(settleAt + MS_PER_GAME_DAY);
+  });
+
+  function settleOneDay(db: MemoryDatabase, nowMs: number) {
+    return runDueRegionSettlements(
+      makeDeps(db, () => nowMs),
+      {
+        nowMs,
+        budgetDeadlineMs: nowMs + 5_000,
+        settlementEnabled: true,
+        settlementCycleSec: 1_440,
+      },
+    );
+  }
+
+  function seedSingleOpenRegionCountry(db: MemoryDatabase, clockOrigin: number): void {
+    const bundle = buildCountryBundle(1, clockOrigin);
+    db.countries.set(bundle.country.id, bundle.country);
+    db.riverNetworks.set(bundle.riverNetwork.id, bundle.riverNetwork);
+    for (const r of bundle.regions) {
+      db.regions.set(r.id, {
+        ...r,
+        state: r.seq === 1 ? 'open' : 'generating',
+        opened_at: r.seq === 1 ? clockOrigin : null,
+        next_settle_at: computeNextRegionSettleAt(clockOrigin, r.settle_offset, clockOrigin),
+      });
+    }
+    for (const s of bundle.slots) db.slots.set(s.id, s);
+    for (const g of bundle.gateways) db.gateways.set(g.id, g);
+  }
+
+  function mustGet<T>(map: ReadonlyMap<string, T>, key: string): T {
+    const val = map.get(key);
+    if (val === undefined) throw new Error(`missing map entry: ${key}`);
+    return val;
+  }
+
+  function seedRegionLeftoverResult(
+    db: MemoryDatabase,
+    opts: {
+      regionId: string;
+      gameDate: number;
+      leftoverDemand: Record<string, number>;
+      leftoverSupply: Record<string, number>;
+      createdAt: number;
+      foreignLeftoverSupply?: Record<string, number>;
+    },
+  ): void {
+    db.regionResults.set(`${opts.regionId}_${String(opts.gameDate)}`, {
+      id: `${opts.regionId}_${String(opts.gameDate)}`,
+      region_id: opts.regionId,
+      country_id: 'c_1',
+      game_date: opts.gameDate,
+      per_city: {},
+      leftover_demand: opts.leftoverDemand,
+      leftover_supply: opts.leftoverSupply,
+      ...(opts.foreignLeftoverSupply
+        ? { foreign_leftover_supply: opts.foreignLeftoverSupply }
+        : {}),
+      created_at: opts.createdAt,
+    });
+  }
+
+  function seedDomesticAirportExporter(
+    db: MemoryDatabase,
+    day3SettleMs: number,
+    clockOrigin: number,
+  ): void {
+    db.citySummaries.set('pNat_1', {
+      id: 'pNat_1',
+      city_id: 'pNat_1',
+      region_id: 'c_1_1',
+      slot_id: 'c_1_1_1',
+      sync_seq: 1,
+      population: 1_000,
+      tax_per_game_day: 2_000_000,
+      online_until: day3SettleMs + 8 * 3_600_000,
+      ended: false,
+      export_supply: { 'consumerGood:3': 200 },
+      verified_supply: { 'consumerGood:3': 200 },
+      unmet_demand: {},
+      through_routes: [],
+      connected_port_keys: [],
+      docks: 0,
+      hub_facilities: [{ facilityId: 50, subtype: 'domesticAirport' }],
+      facilities: { domesticAirport: 1 },
+      reward_attraction: 0,
+    });
+    db.cityInboxes.set('pNat_1', {
+      id: 'pNat_1',
+      city_id: 'pNat_1',
+      credit_seq: 1,
+      ports_version: 0,
+      mail_version: 0,
+      adjust_flag: false,
+      toll_pending: 0,
+      toll_upto: 0,
+      toll_credited_at: clockOrigin,
+    });
+  }
+
+  it('连续两游戏日 inputs 完全相同时跳过重算、照抄写入新 game_date，且照常给在市场城累加新一天的过路费', async () => {
+    const db = createMemoryDatabase();
+    const clockOrigin = 1_700_000_000_000;
+    const { regionId, cityA, cityB } = seedThreeCityTransitRegion(
+      db,
+      clockOrigin,
+      clockOrigin + 10 * MS_PER_GAME_DAY,
+    );
+    let nowMs = mustGet(db.regions, regionId).next_settle_at;
+
+    const day1 = await settleOneDay(db, nowMs);
+    expect(day1).toEqual({ settledRegions: 1, skippedRegions: 0, copiedRegions: 0 });
+    const day1Doc = mustGet(db.regionResults, `${regionId}_1`);
+    const dailyToll = day1Doc.per_city[cityB]?.total_toll ?? 0;
+    expect(dailyToll).toBeGreaterThan(0);
+    expect(mustGet(db.cityInboxes, cityB).toll_pending).toBe(dailyToll);
+
+    nowMs += MS_PER_GAME_DAY;
+    const day2 = await settleOneDay(db, nowMs);
+    expect(day2).toEqual({ settledRegions: 1, skippedRegions: 0, copiedRegions: 1 });
+    const day2Doc = mustGet(db.regionResults, `${regionId}_2`);
+    expect(day2Doc.per_city).toEqual(day1Doc.per_city);
+    expect(day2Doc.game_date).toBe(2);
+    expect(mustGet(db.cityInboxes, cityB).toll_pending).toBe(dailyToll * 2);
+    expect(mustGet(db.cityInboxes, cityB).toll_upto).toBe(2);
+
+    mustGet(db.citySummaries, cityA).sync_seq += 1;
+    nowMs += MS_PER_GAME_DAY;
+    const day3 = await settleOneDay(db, nowMs);
+    expect(day3).toEqual({ settledRegions: 1, skippedRegions: 0, copiedRegions: 0 });
+    expect(db.regionResults.has(`${regionId}_3`)).toBe(true);
+  });
+
+  it('全地区离线超 8 小时（无 inMarket 城）时跳过结算且不写 region_result；settlement_enabled=false 时直接跳过', async () => {
+    const db = createMemoryDatabase();
+    const clockOrigin = 1_700_000_000_000;
+    const { regionId, cityB } = seedThreeCityTransitRegion(db, clockOrigin, clockOrigin + 1_000);
+    const region = db.regions.get(regionId);
+    if (!region) throw new Error('missing region');
+    const settleAt = region.next_settle_at;
+    const deps = makeDeps(db, () => settleAt);
+
+    // 1. settlement_enabled = false -> 直接跳过，不推进租约
+    const disabled = await runDueRegionSettlements(deps, {
+      nowMs: settleAt,
+      budgetDeadlineMs: settleAt + 5_000,
+      settlementEnabled: false,
+      settlementCycleSec: 1_440,
+    });
+    expect(disabled).toEqual({ settledRegions: 0, skippedRegions: 0, copiedRegions: 0 });
+    expect(db.regions.get(regionId)?.next_settle_at).toBe(settleAt);
+
+    // 2. 开启后因全部城市 online_until <= settleAt，跳过且不写 region_result、不发过路费
+    const offline = await runDueRegionSettlements(deps, {
+      nowMs: settleAt,
+      budgetDeadlineMs: settleAt + 5_000,
+      settlementEnabled: true,
+      settlementCycleSec: 1_440,
+    });
+    expect(offline).toEqual({ settledRegions: 0, skippedRegions: 1, copiedRegions: 0 });
+    expect(db.regionResults.size).toBe(0);
+    expect(db.cityInboxes.get(cityB)?.toll_pending).toBe(0);
+  });
+
+  it('单地区开放全国需求严格为 0；双地区开放汇总后互相提供全国需求份额并在次日结算卖出 3★ 货', async () => {
+    const db = createMemoryDatabase();
+    const clockOrigin = 1_700_000_000_000;
+    seedSingleOpenRegionCountry(db, clockOrigin);
+    seedRegionLeftoverResult(db, {
+      regionId: 'c_1_1',
+      gameDate: 1,
+      leftoverDemand: { consumerGood: 300 },
+      leftoverSupply: { consumerGood: 200 },
+      createdAt: clockOrigin + MS_PER_GAME_DAY,
+      foreignLeftoverSupply: { consumerGood: 50 },
+    });
+
+    const runAggAt = (ts: number) =>
+      runNationalAggregation(
+        makeDeps(db, () => ts),
+        { nowMs: ts, budgetDeadlineMs: ts + 5_000 },
+      );
+
+    expect((await runAggAt(clockOrigin + 30 * MS_PER_GAME_HOUR)).aggregatedCountries).toBe(0);
+    expect(db.nationalDemands.size).toBe(0);
+
+    const aggDay1Ms = clockOrigin + 36 * MS_PER_GAME_HOUR;
+    expect((await runAggAt(aggDay1Ms)).aggregatedCountries).toBe(1);
+    const nd1 = mustGet(db.nationalDemands, 'c_1_1');
+    expect(nd1.by_region.c_1_1).toEqual({
+      national: {
+        consumerGood: 0,
+        agriculture: 0,
+        highTech: 0,
+        mineral: 0,
+        industrialGood: 0,
+        buildingMaterial: 0,
+        officeService: 0,
+      },
+      foreign: computeDefaultForeignMarket(0).capsByCategory,
+    });
+
+    const reg2 = mustGet(db.regions, 'c_1_2');
+    reg2.state = 'open';
+    reg2.opened_at = aggDay1Ms;
+    seedRegionLeftoverResult(db, {
+      regionId: 'c_1_1',
+      gameDate: 2,
+      leftoverDemand: { consumerGood: 100 },
+      leftoverSupply: { consumerGood: 400 },
+      createdAt: clockOrigin + 2 * MS_PER_GAME_DAY,
+    });
+    seedRegionLeftoverResult(db, {
+      regionId: 'c_1_2',
+      gameDate: 2,
+      leftoverDemand: { consumerGood: 500 },
+      leftoverSupply: { consumerGood: 200 },
+      createdAt: clockOrigin + 2 * MS_PER_GAME_DAY,
+    });
+
+    expect((await runAggAt(clockOrigin + 60 * MS_PER_GAME_HOUR)).aggregatedCountries).toBe(1);
+    const nd2 = mustGet(db.nationalDemands, 'c_1_2');
+    expect(nd2.by_region.c_1_1?.national.consumerGood).toBe(500);
+    expect(nd2.by_region.c_1_2?.national.consumerGood).toBe(100);
+
+    const reg1 = mustGet(db.regions, 'c_1_1');
+    const day3SettleMs = clockOrigin + 3 * MS_PER_GAME_DAY + reg1.settle_offset * 1_000;
+    reg1.next_settle_at = day3SettleMs;
+    seedDomesticAirportExporter(db, day3SettleMs, clockOrigin);
+
+    const settleDay3 = await settleOneDay(db, day3SettleMs);
+    expect(settleDay3.settledRegions).toBe(1);
+    const pNatEntry = mustGet(db.regionResults, 'c_1_1_3').per_city.pNat_1;
+    expect(pNatEntry?.tier_sale_rates?.['consumerGood:3']?.nationalMilli).toBe(800);
+    expect(pNatEntry?.main_destinations?.consumerGood).toBe(reg2.name);
+  });
+
+  it('北京时间 04:00 幂等入队 daily_maint_<YYYYMMDD>，按国际机场/国际港城数更新 foreign_market 并清理超 3 天 region_result', async () => {
+    // 2026-12-27 03:59 北京时间 = 2026-12-26 19:59 UTC
+    let nowMs = Date.UTC(2026, 11, 26, 19, 59, 0);
+    const server = createMemoryServer({ now: () => nowMs });
+    const db = server.database;
+
+    // 种 3 座城：1 座活跃国际机场、1 座活跃国际港、1 座已结束国际机场（不计数）、1 座仅内河码头（不计数）
+    const baseSummary = {
+      region_id: 'c_1_1',
+      sync_seq: 1,
+      population: 100,
+      tax_per_game_day: 100_000,
+      online_until: nowMs + DAY_MS,
+    };
+    db.citySummaries.set('c_air', {
+      ...baseSummary,
+      id: 'c_air',
+      city_id: 'c_air',
+      ended: false,
+      facilities: { internationalAirport: 1 },
+    });
+    db.citySummaries.set('c_port', {
+      ...baseSummary,
+      id: 'c_port',
+      city_id: 'c_port',
+      ended: false,
+      hub_facilities: [{ facilityId: 9, subtype: 'internationalPort' }],
+    });
+    db.citySummaries.set('c_ended', {
+      ...baseSummary,
+      id: 'c_ended',
+      city_id: 'c_ended',
+      ended: true,
+      facilities: { internationalAirport: 1 },
+    });
+    db.citySummaries.set('c_dock', {
+      ...baseSummary,
+      id: 'c_dock',
+      city_id: 'c_dock',
+      ended: false,
+      facilities: { riverPort: 1, domesticAirport: 1 },
+    });
+
+    // 种一条 4 天前的过期 region_result 与一条 1 天前的保留 region_result
+    db.regionResults.set('c_1_1_1', {
+      id: 'c_1_1_1',
+      region_id: 'c_1_1',
+      country_id: 'c_1',
+      game_date: 1,
+      per_city: {},
+      created_at: nowMs - 4 * DAY_MS,
+    });
+    db.regionResults.set('c_1_1_5', {
+      id: 'c_1_1_5',
+      region_id: 'c_1_1',
+      country_id: 'c_1',
+      game_date: 5,
+      per_city: {},
+      created_at: nowMs - DAY_MS,
+    });
+
+    // 03:59 北京时间：不入队 daily_maint_20261227
+    const beforeTick = await server.runTick({ budgetMs: 5_000 });
+    expect(beforeTick.executedDailyMaintenance).toBe(0);
+    expect(db.jobs.has('daily_maint_20261227')).toBe(false);
+    expect(db.foreignMarkets.size).toBe(0);
+
+    // 推进到 04:00 北京时间（2026-12-26 20:00 UTC）：幂等入队并执行每日维护
+    nowMs = Date.UTC(2026, 11, 26, 20, 0, 0);
+    const atFourTick = await server.runTick({ budgetMs: 5_000 });
+    expect(atFourTick.executedDailyMaintenance).toBe(1);
+    expect(db.jobs.get('daily_maint_20261227')?.state).toBe('done');
+
+    // 验证 7 类 foreign_market 全部按 N=2（c_air + c_port）更新
+    const expectedForeign = computeDefaultForeignMarket(2);
+    expect(db.foreignMarkets.size).toBe(7);
+    for (const cat of expectedForeign.categories) {
+      const doc = db.foreignMarkets.get(`c_1_${cat.category}`);
+      expect(doc).toMatchObject({
+        country_id: 'c_1',
+        category: cat.category,
+        demand_cap: cat.demandCap,
+        cities_with_gateway: 2,
+        price_factor_airport: cat.priceFactorAirportBps,
+        price_factor_port: cat.priceFactorPortBps,
+      });
+    }
+    // 过期 4 天的 region_result 已清理，1 天前的保留
+    expect(db.regionResults.has('c_1_1_1')).toBe(false);
+    expect(db.regionResults.has('c_1_1_5')).toBe(true);
+
+    // 同日 05:00 再次 tick：幂等不重复执行
+    nowMs = Date.UTC(2026, 11, 26, 21, 0, 0);
+    const repeatTick = await server.runTick({ budgetMs: 5_000 });
+    expect(repeatTick.executedDailyMaintenance).toBe(0);
+    expect(db.jobs.get('daily_maint_20261227')?.state).toBe('done');
+
+    // 直接调用 runDailyMaintenanceTrade 返回精确统计
+    const directRes = await runDailyMaintenanceTrade(
+      makeDeps(db, () => nowMs),
+      nowMs,
+    );
+    expect(directRes).toEqual({ updatedCountries: 1, deletedRegionResults: 0 });
+  });
+});

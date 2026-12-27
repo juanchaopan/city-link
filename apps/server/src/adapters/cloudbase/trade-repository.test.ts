@@ -23,15 +23,18 @@ function getTable(name: string): Map<string, Record<string, unknown>> {
   return table;
 }
 
+function matchWhereValue(actual: unknown, expected: unknown): boolean {
+  if (typeof expected !== 'object' || expected === null) return actual === expected;
+  if ('$gt' in expected)
+    return typeof actual === 'number' && actual > (expected as { $gt: number }).$gt;
+  if ('$lt' in expected)
+    return typeof actual === 'number' && actual < (expected as { $lt: number }).$lt;
+  if ('$in' in expected) return (expected as { $in: unknown[] }).$in.includes(actual);
+  return actual === expected;
+}
+
 function matchWhere(doc: Record<string, unknown>, cond: Record<string, unknown>): boolean {
-  for (const [k, v] of Object.entries(cond)) {
-    if (typeof v === 'object' && v !== null && '$gt' in v) {
-      if (typeof doc[k] !== 'number' || doc[k] <= (v as { $gt: number }).$gt) return false;
-      continue;
-    }
-    if (doc[k] !== v) return false;
-  }
-  return true;
+  return Object.entries(cond).every(([k, v]) => matchWhereValue(doc[k], v));
 }
 
 vi.mock('wx-server-sdk', () => ({
@@ -55,6 +58,7 @@ vi.mock('wx-server-sdk', () => ({
     database: () => ({
       command: {
         gt: (v: unknown) => ({ $gt: v }),
+        lt: (v: unknown) => ({ $lt: v }),
         in: (v: readonly unknown[]) => ({ $in: v }),
         inc: (delta: number) => ({ $inc: delta }),
       },
@@ -85,6 +89,17 @@ vi.mock('wx-server-sdk', () => ({
                 .map((d) => ({ ...d }));
               return Promise.resolve({ data });
             },
+            remove: () => {
+              const table = getTable(name);
+              let removed = 0;
+              for (const [id, d] of Array.from(table.entries())) {
+                if (matchWhere(d, cond)) {
+                  table.delete(id);
+                  removed += 1;
+                }
+              }
+              return Promise.resolve({ stats: { removed } });
+            },
           };
           return query;
         },
@@ -93,6 +108,10 @@ vi.mock('wx-server-sdk', () => ({
             const doc = getTable(name).get(id);
             if (!doc) return Promise.reject(new Error('document does not exist'));
             return Promise.resolve({ data: { ...doc } });
+          },
+          set: ({ data }: { data: Record<string, unknown> }) => {
+            getTable(name).set(id, { _id: id, ...data });
+            return Promise.resolve({ stats: { updated: 1 } });
           },
         }),
         add: ({ data }: { data: Record<string, unknown> }) => {
@@ -473,5 +492,99 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
     ).rejects.toMatchObject({ code: 'CITY_ENDED' });
     expect(getTable('reward').get('level_reward_p1_3')?.claimed_at).toBeNull();
     expect(getTable('credit').has('level_reward:level_reward_p1_3')).toBe(false);
+  });
+
+  it('region_result、national_demand、foreign_market 三集合读写、按国日批查与过期清理契约', async () => {
+    const repo = createCloudbaseTradeRepository();
+
+    // 1. region_result 幂等保存、按主键查询、按国家+游戏日批量查询、按 created_at 过期清理
+    await repo.saveRegionResult({
+      id: 'c_1_1_1',
+      region_id: 'c_1_1',
+      country_id: 'c_1',
+      game_date: 1,
+      per_city: {
+        p1_1: {
+          sale_rates: { 'consumerGood:2': 800 },
+          visitors_short: 10,
+          visitors_long: 2,
+          shoppers: 5,
+        },
+      },
+      leftover_demand: { consumerGood: 100 },
+      created_at: 1_000,
+    });
+    await repo.saveRegionResult({
+      id: 'c_1_2_1',
+      region_id: 'c_1_2',
+      country_id: 'c_1',
+      game_date: 1,
+      per_city: {},
+      leftover_demand: { consumerGood: 200 },
+      created_at: 10_000,
+    });
+
+    expect((await repo.findRegionResultById('c_1_1_1'))?.leftover_demand).toEqual({
+      consumerGood: 100,
+    });
+    expect(await repo.findRegionResultById('missing')).toBeNull();
+
+    const byRegionIds = await repo.listRegionResultsByCountryGameDate('c_1', 1, ['c_1_1', 'c_1_2']);
+    expect(byRegionIds.map((d) => d.id).sort()).toEqual(['c_1_1_1', 'c_1_2_1']);
+
+    const byCountryDate = await repo.listRegionResultsByCountryGameDate('c_1', 1);
+    expect(byCountryDate).toHaveLength(2);
+
+    const removed = await repo.deleteExpiredRegionResults(5_000);
+    expect(removed).toBe(1);
+    expect(getTable('region_result').has('c_1_1_1')).toBe(false);
+    expect(getTable('region_result').has('c_1_2_1')).toBe(true);
+
+    // 2. national_demand 保存、主键查与查最新
+    await repo.saveNationalDemand({
+      id: 'c_1_1',
+      country_id: 'c_1',
+      game_date: 1,
+      by_region: { c_1_1: { national: { consumerGood: 50 }, foreign: { consumerGood: 20 } } },
+      created_at: 2_000,
+    });
+    await repo.saveNationalDemand({
+      id: 'c_1_2',
+      country_id: 'c_1',
+      game_date: 2,
+      by_region: { c_1_1: { national: { consumerGood: 80 }, foreign: { consumerGood: 40 } } },
+      created_at: 3_000,
+    });
+    expect((await repo.findNationalDemandById('c_1_1'))?.game_date).toBe(1);
+    expect((await repo.findLatestNationalDemand('c_1'))?.game_date).toBe(2);
+
+    // 3. foreign_market 批量 upsert 与按国列表
+    await repo.upsertForeignMarkets([
+      {
+        id: 'c_1_consumerGood',
+        country_id: 'c_1',
+        category: 'consumerGood',
+        demand_cap: 500,
+        cities_with_gateway: 2,
+        price_factor_airport: 8_000,
+        price_factor_port: 9_000,
+        foreign_names: ['苍蓝国'],
+        updated_at: 4_000,
+      },
+      {
+        id: 'c_1_agriculture',
+        country_id: 'c_1',
+        category: 'agriculture',
+        demand_cap: 300,
+        cities_with_gateway: 2,
+        price_factor_airport: 8_000,
+        price_factor_port: 9_000,
+        foreign_names: ['苍蓝国'],
+        updated_at: 4_000,
+      },
+    ]);
+    const markets = await repo.listForeignMarketsByCountry('c_1');
+    expect(markets.map((m) => m.category)).toEqual(['agriculture', 'consumerGood']);
+    expect(markets[1]?.demand_cap).toBe(500);
   });
 });

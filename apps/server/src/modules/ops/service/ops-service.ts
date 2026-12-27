@@ -8,7 +8,13 @@ import type {
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
 import type { PlayerDoc } from '../../identity';
-import { AppError, type IdGenerator, type OpenidCipher } from '../../shared';
+import {
+  AppError,
+  BEIJING_OFFSET_MS,
+  formatBeijingDateAndHour,
+  type IdGenerator,
+  type OpenidCipher,
+} from '../../shared';
 import type {
   CreateMailResult,
   JobDoc,
@@ -46,12 +52,18 @@ const SYNC_INTERVAL_SEC_KEY = 'sync_interval_sec';
 const RATE_LIMIT_PER_MIN_KEY = 'rate_limit_per_min';
 const MAINTENANCE_KEY = 'maintenance';
 const PAUSE_BORDER_DEADLINES_KEY = 'pause_border_deadlines';
+const SETTLEMENT_ENABLED_KEY = 'settlement_enabled';
+const SETTLEMENT_CYCLE_SEC_KEY = 'settlement_cycle_sec';
 const DEFAULT_SYNC_INTERVAL_SEC = BALANCE_CONFIG_V1.time.syncIntervalSec;
 const MIN_SYNC_INTERVAL_SEC = 15;
 const MAX_SYNC_INTERVAL_SEC = 3_600;
+const DEFAULT_SETTLEMENT_CYCLE_SEC = BALANCE_CONFIG_V1.time.settlementIntervalSec;
+const MIN_SETTLEMENT_CYCLE_SEC = 60;
+const MAX_SETTLEMENT_CYCLE_SEC = 86_400;
 const DEFAULT_RATE_LIMIT_PER_MIN = 60;
 const MIN_RATE_LIMIT_PER_MIN = 10;
 const MAX_RATE_LIMIT_PER_MIN = 6_000;
+const DAILY_MAINTENANCE_BEIJING_HOUR = 4;
 
 export interface OpenRegionBatchOutcome {
   completed: boolean;
@@ -77,12 +89,46 @@ export interface BorderDeadlinesTickOutcome {
   resumeCompleted: boolean;
 }
 
+export interface RegionSettlementsTickInput {
+  nowMs: number;
+  budgetDeadlineMs: number;
+  settlementEnabled: boolean;
+  settlementCycleSec: number;
+}
+
+export interface RegionSettlementsTickOutcome {
+  settledRegions: number;
+  skippedRegions: number;
+  copiedRegions: number;
+}
+
+export interface NationalAggregationTickInput {
+  nowMs: number;
+  budgetDeadlineMs: number;
+}
+
+export interface NationalAggregationTickOutcome {
+  aggregatedCountries: number;
+}
+
+export interface DailyMaintenanceTradeOutcome {
+  updatedCountries: number;
+  deletedRegionResults: number;
+}
+
 export interface TickHandlers {
   ensureInitialCountry(): Promise<InitialCountryOutcome>;
   runCityMoveIn(cityId: string): Promise<void>;
   runPrepareCountry(countrySeq: number): Promise<InitialCountryOutcome>;
   runOpenRegionBatch(regionId: string, batchSize: number): Promise<OpenRegionBatchOutcome>;
   runBorderDeadlinesTick?: (input: BorderDeadlinesTickInput) => Promise<BorderDeadlinesTickOutcome>;
+  runRegionSettlementsTick?: (
+    input: RegionSettlementsTickInput,
+  ) => Promise<RegionSettlementsTickOutcome>;
+  runNationalAggregationTick?: (
+    input: NationalAggregationTickInput,
+  ) => Promise<NationalAggregationTickOutcome>;
+  runDailyMaintenanceTrade?: (nowMs: number) => Promise<DailyMaintenanceTradeOutcome>;
   runCityEnd?: (cityId: string, endReason: string) => Promise<void>;
   loadHourlyNotificationWork?: (nowMs: number) => Promise<HourlyNotificationWork>;
 }
@@ -97,6 +143,9 @@ export interface TickResult {
   generatedSlots: number;
   openedRegions: number;
   processedDeadlines: number;
+  settledRegions: number;
+  aggregatedCountries: number;
+  executedDailyMaintenance: number;
   executedCityEnds: number;
   sentNotifications: number;
   protectionMailsSent: number;
@@ -126,6 +175,8 @@ export interface OpsService {
   getMaintenanceStatus(): Promise<MaintenanceStatus>;
   getPauseBorderDeadlinesState(): Promise<PauseBorderDeadlinesState>;
   isBorderDeadlinesPaused(): Promise<boolean>;
+  isSettlementEnabled(): Promise<boolean>;
+  getSettlementCycleSec(): Promise<number>;
   invalidateSwitchCache(): void;
   enqueueJob(kind: JobKind, key: string, payload?: Record<string, unknown>): Promise<JobDoc>;
   enqueueCityEndJob(cityId: string, endReason: string): Promise<JobDoc>;
@@ -160,9 +211,11 @@ interface TickCounters {
   generatedSlots: number;
   openedRegions: number;
   executedCityEnds: number;
+  executedDailyMaintenance: number;
 }
 
 function makeJobId(kind: JobKind, key: string): string {
+  if (kind === 'daily_maintenance') return `daily_maint_${key}`;
   return `${kind}_${key}`;
 }
 
@@ -271,65 +324,81 @@ async function runSingleCityEndJob(ctx: TickContext, job: JobDoc): Promise<boole
   }
 }
 
+async function runSingleDailyMaintenanceJob(ctx: TickContext, job: JobDoc): Promise<boolean> {
+  if (!ctx.handlers.runDailyMaintenanceTrade) {
+    return false;
+  }
+  try {
+    await ctx.handlers.runDailyMaintenanceTrade(ctx.now());
+    await ctx.jobRepo.completeJob(job.id, ctx.owner, ctx.now());
+    return true;
+  } catch (error) {
+    await handleJobError(ctx, job, error);
+    return false;
+  }
+}
+
+async function acquireAndRunJobKind(
+  ctx: TickContext,
+  kind: JobKind,
+  leaseUntil: number,
+  currentMs: number,
+): Promise<JobDoc | null> {
+  const job = await ctx.jobRepo.acquireNextJob(
+    kind,
+    ctx.owner,
+    leaseUntil,
+    currentMs,
+    ctx.attemptedIds,
+  );
+  if (job) ctx.attemptedIds.add(job.id);
+  return job;
+}
+
+async function tryRunWorldOrMaintJob(
+  ctx: TickContext,
+  counters: TickCounters,
+  leaseUntil: number,
+  currentMs: number,
+): Promise<boolean> {
+  const countryJob = await acquireAndRunJobKind(ctx, 'prepare_country', leaseUntil, currentMs);
+  if (countryJob) {
+    await runSinglePrepareCountryJob(ctx, countryJob);
+    return true;
+  }
+  const openJob = await acquireAndRunJobKind(ctx, 'open_region', leaseUntil, currentMs);
+  if (openJob) {
+    const delta = await runSingleOpenRegionJob(ctx, openJob);
+    counters.generatedSlots += delta.generatedSlots;
+    counters.openedRegions += delta.openedRegions;
+    return true;
+  }
+  if (!ctx.handlers.runDailyMaintenanceTrade) return false;
+  const maintJob = await acquireAndRunJobKind(ctx, 'daily_maintenance', leaseUntil, currentMs);
+  if (!maintJob) return false;
+  if (await runSingleDailyMaintenanceJob(ctx, maintJob)) {
+    counters.executedDailyMaintenance += 1;
+  }
+  return true;
+}
+
 async function runNextTickJob(ctx: TickContext, counters: TickCounters): Promise<boolean> {
   const currentMs = ctx.now();
   const leaseUntil = currentMs + DEFAULT_JOB_LEASE_MS;
 
   if (ctx.handlers.runCityEnd) {
-    const endJob = await ctx.jobRepo.acquireNextJob(
-      'city_end',
-      ctx.owner,
-      leaseUntil,
-      currentMs,
-      ctx.attemptedIds,
-    );
+    const endJob = await acquireAndRunJobKind(ctx, 'city_end', leaseUntil, currentMs);
     if (endJob) {
-      ctx.attemptedIds.add(endJob.id);
       if (await runSingleCityEndJob(ctx, endJob)) counters.executedCityEnds += 1;
       return true;
     }
   }
-
-  const moveInJob = await ctx.jobRepo.acquireNextJob(
-    'city_move_in',
-    ctx.owner,
-    leaseUntil,
-    currentMs,
-    ctx.attemptedIds,
-  );
+  const moveInJob = await acquireAndRunJobKind(ctx, 'city_move_in', leaseUntil, currentMs);
   if (moveInJob) {
-    ctx.attemptedIds.add(moveInJob.id);
     if (await runSingleMoveInJob(ctx, moveInJob)) counters.executedMoveIns += 1;
     return true;
   }
-
-  const countryJob = await ctx.jobRepo.acquireNextJob(
-    'prepare_country',
-    ctx.owner,
-    leaseUntil,
-    currentMs,
-    ctx.attemptedIds,
-  );
-  if (countryJob) {
-    ctx.attemptedIds.add(countryJob.id);
-    await runSinglePrepareCountryJob(ctx, countryJob);
-    return true;
-  }
-
-  const openJob = await ctx.jobRepo.acquireNextJob(
-    'open_region',
-    ctx.owner,
-    leaseUntil,
-    currentMs,
-    ctx.attemptedIds,
-  );
-  if (!openJob) return false;
-
-  ctx.attemptedIds.add(openJob.id);
-  const delta = await runSingleOpenRegionJob(ctx, openJob);
-  counters.generatedSlots += delta.generatedSlots;
-  counters.openedRegions += delta.openedRegions;
-  return true;
+  return tryRunWorldOrMaintJob(ctx, counters, leaseUntil, currentMs);
 }
 
 async function executeTickJobLoop(
@@ -342,6 +411,7 @@ async function executeTickJobLoop(
     generatedSlots: 0,
     openedRegions: 0,
     executedCityEnds: 0,
+    executedDailyMaintenance: 0,
   };
   while (ctx.now() - startMs < budgetMs) {
     const progressed = await runNextTickJob(ctx, counters);
@@ -444,16 +514,110 @@ async function runHourlyNotifyStage(params: {
   };
 }
 
+async function runRegionSettlementsStage(params: {
+  handlers: TickHandlers;
+  isSettlementEnabledAt: (nowMs: number) => Promise<boolean>;
+  getSettlementCycleSecAt: (nowMs: number) => Promise<number>;
+  nowMs: number;
+  budgetDeadlineMs: number;
+}): Promise<number> {
+  if (!params.handlers.runRegionSettlementsTick || params.nowMs >= params.budgetDeadlineMs) {
+    return 0;
+  }
+  const [settlementEnabled, settlementCycleSec] = await Promise.all([
+    params.isSettlementEnabledAt(params.nowMs),
+    params.getSettlementCycleSecAt(params.nowMs),
+  ]);
+  if (!settlementEnabled) return 0;
+  const outcome = await params.handlers.runRegionSettlementsTick({
+    nowMs: params.nowMs,
+    budgetDeadlineMs: params.budgetDeadlineMs,
+    settlementEnabled,
+    settlementCycleSec,
+  });
+  return outcome.settledRegions;
+}
+
+async function runNationalAggregationStage(params: {
+  handlers: TickHandlers;
+  nowMs: number;
+  budgetDeadlineMs: number;
+}): Promise<number> {
+  if (!params.handlers.runNationalAggregationTick || params.nowMs >= params.budgetDeadlineMs) {
+    return 0;
+  }
+  const outcome = await params.handlers.runNationalAggregationTick({
+    nowMs: params.nowMs,
+    budgetDeadlineMs: params.budgetDeadlineMs,
+  });
+  return outcome.aggregatedCountries;
+}
+
+async function maybeEnqueueDailyMaintenance(params: {
+  handlers: TickHandlers;
+  jobRepository: JobQueueRepository | undefined;
+  lastEnqueuedDateRef: { value: string | null };
+  nowMs: number;
+}): Promise<void> {
+  if (!params.handlers.runDailyMaintenanceTrade || !params.jobRepository) return;
+  const shifted = new Date(params.nowMs + BEIJING_OFFSET_MS);
+  if (shifted.getUTCHours() < DAILY_MAINTENANCE_BEIJING_HOUR) return;
+  const { beijingDate } = formatBeijingDateAndHour(params.nowMs);
+  if (params.lastEnqueuedDateRef.value === beijingDate) return;
+  await params.jobRepository.enqueueJob(
+    buildPendingJobDoc('daily_maintenance', beijingDate, { beijingDate }, params.nowMs),
+  );
+  params.lastEnqueuedDateRef.value = beijingDate;
+}
+
+interface RunTickInternalDeps {
+  now: () => number;
+  jobRepository: JobQueueRepository | undefined;
+  switchRepository: OpsSwitchRepository | undefined;
+  switchCache: Map<string, SwitchCacheEntry>;
+  lastEnqueuedDailyMaintDate: { value: string | null };
+  isSettlementEnabledAt: (nowMs: number) => Promise<boolean>;
+  getSettlementCycleSecAt: (nowMs: number) => Promise<number>;
+  notifyDeps: OpsNotifyDeps;
+  generateId: IdGenerator;
+  enqueueJob: OpsService['enqueueJob'];
+}
+
+async function runTickJobQueueStage(
+  deps: RunTickInternalDeps,
+  handlers: TickHandlers,
+  params: { startMs: number; budgetMs: number; batchSize: number },
+): Promise<TickCounters> {
+  const init = await handlers.ensureInitialCountry();
+  if (init.needsOpenRegion) {
+    await deps.enqueueJob('open_region', init.firstRegionId, { regionId: init.firstRegionId });
+  }
+  if (!deps.jobRepository) {
+    return {
+      executedMoveIns: 0,
+      generatedSlots: 0,
+      openedRegions: 0,
+      executedCityEnds: 0,
+      executedDailyMaintenance: 0,
+    };
+  }
+  return executeTickJobLoop(
+    {
+      jobRepo: deps.jobRepository,
+      now: deps.now,
+      handlers,
+      enqueueJob: deps.enqueueJob,
+      owner: deps.generateId(),
+      batchSize: params.batchSize,
+      attemptedIds: new Set<string>(),
+    },
+    params.startMs,
+    params.budgetMs,
+  );
+}
+
 async function runTickWithDeps(
-  deps: {
-    now: () => number;
-    jobRepository: JobQueueRepository | undefined;
-    switchRepository: OpsSwitchRepository | undefined;
-    switchCache: Map<string, SwitchCacheEntry>;
-    notifyDeps: OpsNotifyDeps;
-    generateId: IdGenerator;
-    enqueueJob: OpsService['enqueueJob'];
-  },
+  deps: RunTickInternalDeps,
   options: TickOptions,
   handlers: TickHandlers,
 ): Promise<TickResult> {
@@ -469,27 +633,25 @@ async function runTickWithDeps(
     nowMs: startMs,
     budgetDeadlineMs,
   });
-
-  const init = await handlers.ensureInitialCountry();
-  if (init.needsOpenRegion) {
-    await deps.enqueueJob('open_region', init.firstRegionId, { regionId: init.firstRegionId });
-  }
-  const jobCounters: TickCounters = deps.jobRepository
-    ? await executeTickJobLoop(
-        {
-          jobRepo: deps.jobRepository,
-          now: deps.now,
-          handlers,
-          enqueueJob: deps.enqueueJob,
-          owner: deps.generateId(),
-          batchSize,
-          attemptedIds: new Set<string>(),
-        },
-        startMs,
-        budgetMs,
-      )
-    : { executedMoveIns: 0, generatedSlots: 0, openedRegions: 0, executedCityEnds: 0 };
-
+  const settledRegions = await runRegionSettlementsStage({
+    handlers,
+    isSettlementEnabledAt: deps.isSettlementEnabledAt,
+    getSettlementCycleSecAt: deps.getSettlementCycleSecAt,
+    nowMs: startMs,
+    budgetDeadlineMs,
+  });
+  const aggregatedCountries = await runNationalAggregationStage({
+    handlers,
+    nowMs: startMs,
+    budgetDeadlineMs,
+  });
+  await maybeEnqueueDailyMaintenance({
+    handlers,
+    jobRepository: deps.jobRepository,
+    lastEnqueuedDateRef: deps.lastEnqueuedDailyMaintDate,
+    nowMs: startMs,
+  });
+  const jobCounters = await runTickJobQueueStage(deps, handlers, { startMs, budgetMs, batchSize });
   const notifyCounters = await runHourlyNotifyStage({
     notifyDeps: deps.notifyDeps,
     handlers,
@@ -500,6 +662,8 @@ async function runTickWithDeps(
   return {
     ...jobCounters,
     processedDeadlines,
+    settledRegions,
+    aggregatedCountries,
     ...notifyCounters,
     elapsedMs: deps.now() - startMs,
   };
@@ -551,6 +715,23 @@ function buildSwitchReaders(
     parsePauseBorderDeadlinesSwitch(
       await readCachedSwitch(switchRepository, switchCache, PAUSE_BORDER_DEADLINES_KEY, now()),
     );
+  const isSettlementEnabledAt = async (nowMs: number): Promise<boolean> => {
+    const raw = await readCachedSwitch(
+      switchRepository,
+      switchCache,
+      SETTLEMENT_ENABLED_KEY,
+      nowMs,
+    );
+    return typeof raw === 'boolean' ? raw : true;
+  };
+  const getSettlementCycleSecAt = (nowMs: number): Promise<number> =>
+    readClampedIntSwitch(switchRepository, switchCache, {
+      key: SETTLEMENT_CYCLE_SEC_KEY,
+      fallback: DEFAULT_SETTLEMENT_CYCLE_SEC,
+      min: MIN_SETTLEMENT_CYCLE_SEC,
+      max: MAX_SETTLEMENT_CYCLE_SEC,
+      nowMs,
+    });
   return {
     isNewPlayerPaused: async () =>
       Boolean(await readCachedSwitch(switchRepository, switchCache, NEW_PLAYER_PAUSED_KEY, now())),
@@ -576,6 +757,10 @@ function buildSwitchReaders(
       ),
     getPauseBorderDeadlinesState,
     isBorderDeadlinesPaused: async () => (await getPauseBorderDeadlinesState()).active,
+    isSettlementEnabled: () => isSettlementEnabledAt(now()),
+    getSettlementCycleSec: () => getSettlementCycleSecAt(now()),
+    isSettlementEnabledAt,
+    getSettlementCycleSecAt,
     invalidateSwitchCache: () => {
       switchCache.clear();
     },
@@ -587,6 +772,8 @@ export function createOpsService(deps: OpsServiceDependencies): OpsService {
   const { now, jobRepository, switchRepository, mailRepository } = deps;
   const generateId: IdGenerator = deps.generateId ?? (() => `tick-${String(now())}`);
   const switchCache = new Map<string, SwitchCacheEntry>();
+  const lastEnqueuedDailyMaintDate = { value: null as string | null };
+  const switchReaders = buildSwitchReaders(switchRepository, switchCache, now);
   const mailDeps = {
     mailRepository,
     now,
@@ -615,12 +802,23 @@ export function createOpsService(deps: OpsServiceDependencies): OpsService {
         throw new AppError('CONFIG_OUTDATED', '配置版本过旧，请重启更新');
       }
     },
-    ...buildSwitchReaders(switchRepository, switchCache, now),
+    ...switchReaders,
     enqueueJob,
     enqueueCityEndJob: (cityId, endReason) => enqueueJob('city_end', cityId, { cityId, endReason }),
     runTick: (options, handlers) =>
       runTickWithDeps(
-        { now, jobRepository, switchRepository, switchCache, notifyDeps, generateId, enqueueJob },
+        {
+          now,
+          jobRepository,
+          switchRepository,
+          switchCache,
+          lastEnqueuedDailyMaintDate,
+          isSettlementEnabledAt: switchReaders.isSettlementEnabledAt,
+          getSettlementCycleSecAt: switchReaders.getSettlementCycleSecAt,
+          notifyDeps,
+          generateId,
+          enqueueJob,
+        },
         options,
         handlers,
       ),

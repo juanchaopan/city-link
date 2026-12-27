@@ -1260,4 +1260,106 @@ describe('云开发 city 仓储', () => {
     expect(rel2).toEqual({ slotReleased: false });
     expect(getTable('region').get('c_1_9')).toMatchObject({ state: 'open', city_count: 15 });
   });
+
+  it('listCitySummariesByRegion、listBorderPairsByRegion、incrementCityTollPending 与 countActiveCitiesWithForeignGateway 契约', async () => {
+    const repo = createCloudbaseCityRepository();
+    getTable('city_summary').set('c1', {
+      _id: 'c1',
+      city_id: 'c1',
+      region_id: 'c_1_1',
+      sync_seq: 1,
+      population: 100,
+      tax_per_game_day: 500,
+      online_until: 999_999,
+      ended: false,
+      facilities: { internationalAirport: 1 },
+    });
+    getTable('city_summary').set('c2', {
+      _id: 'c2',
+      city_id: 'c2',
+      region_id: 'c_1_1',
+      sync_seq: 2,
+      population: 200,
+      tax_per_game_day: 600,
+      online_until: 999_999,
+      ended: true,
+      facilities: { internationalPort: 1 },
+    });
+    getTable('city_summary').set('c3', {
+      _id: 'c3',
+      city_id: 'c3',
+      region_id: 'c_1_2',
+      sync_seq: 1,
+      population: 300,
+      tax_per_game_day: 700,
+      online_until: 999_999,
+      ended: false,
+      hub_facilities: [{ facilityId: 10, subtype: 'internationalPort' }],
+    });
+
+    const reg1Summaries = await repo.listCitySummariesByRegion('c_1_1');
+    expect(reg1Summaries.map((s) => s.city_id)).toEqual(['c1', 'c2']);
+    expect(await repo.countActiveCitiesWithForeignGateway(['c_1_1', 'c_1_2'])).toBe(2);
+    expect(await repo.countActiveCitiesWithForeignGateway([])).toBe(0);
+
+    // listBorderPairsByRegion 合并区内与跨地区口岸
+    getTable('border_pair').set('bp_internal', {
+      _id: 'bp_internal',
+      slot_a: 'c_1_1_1',
+      slot_b: 'c_1_1_2',
+      region_a: 'c_1_1',
+      region_b: 'c_1_1',
+      city_a: 'c1',
+      city_b: 'c2',
+      version: 1,
+      ports: {},
+    });
+    getTable('border_pair').set('bp_gw', {
+      _id: 'bp_gw',
+      slot_a: 'c_1_1_4',
+      slot_b: 'c_1_2_1',
+      region_a: 'c_1_1',
+      region_b: 'c_1_2',
+      city_a: 'c1',
+      city_b: 'c3',
+      gateway_id: 'gw_1',
+      version: 1,
+      ports: {},
+    });
+    getTable('border_pair').set('bp_other', {
+      _id: 'bp_other',
+      slot_a: 'c_1_3_1',
+      slot_b: 'c_1_3_2',
+      region_a: 'c_1_3',
+      region_b: 'c_1_3',
+      city_a: 'c9',
+      city_b: 'c10',
+      version: 1,
+      ports: {},
+    });
+    const reg1Pairs = await repo.listBorderPairsByRegion('c_1_1');
+    expect(reg1Pairs.map((p) => p.id).sort()).toEqual(['bp_gw', 'bp_internal']);
+
+    // incrementCityTollPending 原子累加 toll_pending 并取 max(toll_upto, gameDate)
+    getTable('city_inbox').set('c1', {
+      _id: 'c1',
+      city_id: 'c1',
+      credit_seq: 1,
+      ports_version: 0,
+      mail_version: 0,
+      adjust_flag: false,
+      toll_pending: 500,
+      toll_upto: 3,
+      toll_credited_at: 0,
+    });
+    mockDb.txConflictsRemaining = 1;
+    await repo.incrementCityTollPending('c1', 1_200, 5);
+    expect(getTable('city_inbox').get('c1')).toMatchObject({ toll_pending: 1_700, toll_upto: 5 });
+
+    // 旧 gameDate 不会倒退 toll_upto，delta <= 0 不修改
+    await repo.incrementCityTollPending('c1', 300, 2);
+    expect(getTable('city_inbox').get('c1')).toMatchObject({ toll_pending: 2_000, toll_upto: 5 });
+    await repo.incrementCityTollPending('c1', 0, 9);
+    expect(getTable('city_inbox').get('c1')).toMatchObject({ toll_pending: 2_000, toll_upto: 5 });
+  });
 });

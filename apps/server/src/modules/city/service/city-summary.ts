@@ -1,19 +1,34 @@
 import type {
+  BorderPortKind,
   CitySyncRequest,
+  SyncBuilding,
   SyncChanges,
   SyncFacilityObject,
   TaxByClass,
 } from '@city-link/protocol';
 import {
   BALANCE_CONFIG_V1,
+  computeBuildingDailySupply,
   computeVerifiedSupply,
+  computeVerifiedThroughRoutes,
+  getBorderTileIndex,
+  hasActiveRewardBuilding,
+  isMallCategory,
   isObjectOperational,
+  normalizeTransportHubSubtype,
+  SIM_MAP_SIZE,
+  tileIndexOf,
+  type SettlementHubFacility,
+  type SettlementRewardAttraction,
+  type ThroughRouteBorderPort,
   type VerifiedCityState,
+  type VerifiedThroughRouteEntry,
   type VerifiedTotals,
 } from '@city-link/sim';
 import type {
   CityDoc,
   CitySummaryDoc,
+  CitySummaryThroughRoute,
   LastBatchImmediateOpRecord,
 } from '../repository/city-repository';
 
@@ -195,82 +210,252 @@ export function clampExportSupply(
   return Object.fromEntries(clamped);
 }
 
-function filterAndClampThroughRoutes(
-  reported: CitySyncRequest['summaryReport']['throughRouteCongestion'],
-  verifiedState: VerifiedCityState,
-): {
-  fromPairId: string;
-  fromKind: 'highway' | 'rail';
-  toPairId: string;
-  toKind: 'highway' | 'rail';
-  factorMilli: number;
-}[] {
-  const portKeys = new Set(verifiedState.ports.map((p) => `${p.pairId}:${p.kind}`));
-  const routes = [];
-  for (const item of reported) {
-    const fromKey = `${item.fromPairId}:${item.fromKind}`;
-    const toKey = `${item.toPairId}:${item.toKind}`;
-    if (!portKeys.has(fromKey) || !portKeys.has(toKey) || fromKey === toKey) {
-      continue;
-    }
-    routes.push({
-      fromPairId: item.fromPairId,
-      fromKind: item.fromKind,
-      toPairId: item.toPairId,
-      toKind: item.toKind,
-      factorMilli: Math.max(
-        MIN_THROUGH_ROUTE_FACTOR_MILLI,
-        Math.min(MAX_THROUGH_ROUTE_FACTOR_MILLI, Math.trunc(item.factorMilli)),
-      ),
-    });
-  }
-  return routes;
+const PASSENGER_STATION_SUBTYPES = new Set(['railPassengerStation', 'rail_passenger_station']);
+
+function canonicalThroughPairKey(a: string, b: string, kind: BorderPortKind): string {
+  return a < b ? `${kind}:${a}:${b}` : `${kind}:${b}:${a}`;
 }
 
-function computeRewardAttractionForSubtype(subtype: string): number {
+function buildReportedCongestionLookup(
+  reported: CitySyncRequest['summaryReport']['throughRouteCongestion'],
+): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const item of reported) {
+    if (item.fromKind !== 'highway' || item.toKind !== 'highway') continue;
+    if (item.fromPairId === item.toPairId) continue;
+    const clamped = Math.max(
+      MIN_THROUGH_ROUTE_FACTOR_MILLI,
+      Math.min(MAX_THROUGH_ROUTE_FACTOR_MILLI, Math.trunc(item.factorMilli)),
+    );
+    map.set(canonicalThroughPairKey(item.fromPairId, item.toPairId, 'highway'), clamped);
+  }
+  return map;
+}
+
+function mergeVerifiedThroughRoutesWithCongestion(
+  routes: readonly VerifiedThroughRouteEntry[],
+  reported: CitySyncRequest['summaryReport']['throughRouteCongestion'],
+): CitySummaryThroughRoute[] {
+  const congestionMap = buildReportedCongestionLookup(reported);
+  return routes.map((route) => {
+    const factorMilli =
+      route.fromKind === 'rail'
+        ? MIN_THROUGH_ROUTE_FACTOR_MILLI
+        : (congestionMap.get(
+            canonicalThroughPairKey(route.fromPairId, route.toPairId, route.fromKind),
+          ) ?? MIN_THROUGH_ROUTE_FACTOR_MILLI);
+    return {
+      fromPairId: route.fromPairId,
+      fromKind: route.fromKind,
+      toPairId: route.toPairId,
+      toKind: route.toKind,
+      baseCostBps: route.baseCostBps,
+      factorMilli,
+    };
+  });
+}
+
+function accumulateRewardModifiers(
+  subtype: string,
+  detail: {
+    shortAttraction: number;
+    longAttraction: number;
+    shortPerNeighbor: number;
+    shopperMultiplierBps: number;
+  },
+): number {
   const reward = BALANCE_CONFIG_V1.map.rewardBuildings.find((item) => item.id === subtype);
   if (!reward) return 0;
-  let total = 0;
+  let totalAttraction = 0;
   for (const mod of reward.modifiers) {
     if (TOURIST_ATTRACTION_TARGETS.has(mod.target)) {
-      total += mod.value;
+      totalAttraction += mod.value;
+    }
+    if (mod.target === 'short_tourist_attraction') detail.shortAttraction += mod.value;
+    else if (mod.target === 'long_tourist_attraction') detail.longAttraction += mod.value;
+    else if (mod.target === 'short_tourist_per_neighbor') detail.shortPerNeighbor += mod.value;
+    else if (mod.target === 'shopper_inflow' && mod.modifierType === 'multiply') {
+      detail.shopperMultiplierBps = Math.floor(
+        (detail.shopperMultiplierBps * mod.value) / BPS_SCALE,
+      );
     }
   }
-  return total;
+  return totalAttraction;
 }
 
-function deriveObjectSummaryMetrics(objects: readonly SyncFacilityObject[]): {
+interface DerivedObjectMetrics {
   docks: number;
+  hubFacilities: SettlementHubFacility[];
   facilities: Record<string, number>;
   rewardAttraction: number;
+  rewardAttractionDetail: SettlementRewardAttraction;
+  hasLogisticsPark: boolean;
   activeObjectCount: number;
-} {
-  let docks = 0;
-  let rewardAttraction = 0;
+}
+
+function recordOperationalObjectMetric(
+  obj: SyncFacilityObject,
+  acc: {
+    docks: number;
+    rewardAttraction: number;
+    facilityCounts: Map<string, number>;
+    hubFacilities: SettlementHubFacility[];
+    countedRewards: Set<string>;
+    detail: {
+      shortAttraction: number;
+      longAttraction: number;
+      shortPerNeighbor: number;
+      shopperMultiplierBps: number;
+    };
+  },
+): void {
+  const hubKey =
+    obj.kind === 'transport_facility'
+      ? normalizeTransportHubSubtype(obj.subtype, obj.level)
+      : undefined;
+  const countKey = hubKey ?? obj.subtype;
+  if (!isForbiddenObjectKey(countKey)) {
+    acc.facilityCounts.set(countKey, (acc.facilityCounts.get(countKey) ?? 0) + 1);
+  }
+  if (hubKey) acc.hubFacilities.push({ facilityId: obj.id, subtype: hubKey });
+  if (obj.kind === 'transport_facility' && DOCK_SUBTYPES.has(obj.subtype)) acc.docks += 1;
+  if (obj.kind === 'reward_building' && !acc.countedRewards.has(obj.subtype)) {
+    acc.countedRewards.add(obj.subtype);
+    acc.rewardAttraction += accumulateRewardModifiers(obj.subtype, acc.detail);
+  }
+}
+
+function deriveObjectSummaryMetrics(objects: readonly SyncFacilityObject[]): DerivedObjectMetrics {
+  const acc = {
+    docks: 0,
+    rewardAttraction: 0,
+    facilityCounts: new Map<string, number>(),
+    hubFacilities: [] as SettlementHubFacility[],
+    countedRewards: new Set<string>(),
+    detail: {
+      shortAttraction: 0,
+      longAttraction: 0,
+      shortPerNeighbor: 0,
+      shopperMultiplierBps: BPS_SCALE,
+    },
+  };
   let activeObjectCount = 0;
-  const facilityCounts = new Map<string, number>();
-  const countedRewards = new Set<string>();
 
   for (const obj of objects) {
     if (!isObjectOperational(obj.status)) continue;
     activeObjectCount += 1;
-    if (!isForbiddenObjectKey(obj.subtype)) {
-      facilityCounts.set(obj.subtype, (facilityCounts.get(obj.subtype) ?? 0) + 1);
-    }
-    if (obj.kind === 'transport_facility' && DOCK_SUBTYPES.has(obj.subtype)) {
-      docks += 1;
-    }
-    if (obj.kind === 'reward_building' && !countedRewards.has(obj.subtype)) {
-      countedRewards.add(obj.subtype);
-      rewardAttraction += computeRewardAttractionForSubtype(obj.subtype);
-    }
+    recordOperationalObjectMetric(obj, acc);
   }
+  acc.hubFacilities.sort((a, b) => a.facilityId - b.facilityId);
   return {
-    docks,
-    facilities: Object.fromEntries(facilityCounts),
-    rewardAttraction,
+    docks: acc.docks,
+    hubFacilities: acc.hubFacilities,
+    facilities: Object.fromEntries(acc.facilityCounts),
+    rewardAttraction: acc.rewardAttraction,
+    rewardAttractionDetail: acc.detail,
+    hasLogisticsPark: hasActiveRewardBuilding(objects, 'logistics_park'),
     activeObjectCount,
   };
+}
+
+function computeMallCap2Plus(buildings: readonly SyncBuilding[]): number {
+  let total = 0;
+  for (const b of buildings) {
+    if (!isObjectOperational(b.status) || b.stars < 2 || !isMallCategory(b.category)) continue;
+    const workers = b.jobsByStars[0] + b.jobsByStars[1] + b.jobsByStars[2] + b.jobsByStars[3];
+    total += computeBuildingDailySupply(b, workers, false, BALANCE_CONFIG_V1);
+  }
+  return total;
+}
+
+function buildRailTileAdjacency(rails: VerifiedCityState['rails']): Map<number, number[]> {
+  const adj = new Map<number, number[]>();
+  const link = (a: number, b: number) => {
+    const listA = adj.get(a);
+    if (listA) listA.push(b);
+    else adj.set(a, [b]);
+    const listB = adj.get(b);
+    if (listB) listB.push(a);
+    else adj.set(b, [a]);
+  };
+  for (const seg of rails) {
+    if (seg.tiles.length === 0) continue;
+    const first = seg.tiles[0];
+    if (first !== undefined && !adj.has(first)) adj.set(first, []);
+    for (let i = 1; i < seg.tiles.length; i += 1) {
+      const prev = seg.tiles[i - 1];
+      const cur = seg.tiles[i];
+      if (prev !== undefined && cur !== undefined) link(prev, cur);
+    }
+  }
+  return adj;
+}
+
+function collectSingleStationContactRailTiles(
+  fac: SyncFacilityObject,
+  railAdj: ReadonlyMap<number, number[]>,
+  seeds: number[],
+): void {
+  const x0 = Math.max(0, fac.anchorX - 1);
+  const y0 = Math.max(0, fac.anchorY - 1);
+  const x1 = Math.min(SIM_MAP_SIZE - 1, fac.anchorX + fac.width);
+  const y1 = Math.min(SIM_MAP_SIZE - 1, fac.anchorY + fac.depth);
+  for (let y = y0; y <= y1; y += 1) {
+    const outY = y < fac.anchorY || y >= fac.anchorY + fac.depth;
+    for (let x = x0; x <= x1; x += 1) {
+      const outX = x < fac.anchorX || x >= fac.anchorX + fac.width;
+      if (outX && outY) continue;
+      const tile = tileIndexOf(x, y);
+      if (railAdj.has(tile)) seeds.push(tile);
+    }
+  }
+}
+
+function collectPassengerStationContactRailTiles(
+  stations: readonly SyncFacilityObject[],
+  railAdj: ReadonlyMap<number, number[]>,
+): number[] {
+  const seeds: number[] = [];
+  for (const fac of stations) {
+    collectSingleStationContactRailTiles(fac, railAdj, seeds);
+  }
+  return seeds;
+}
+
+function hasValidPassengerStation(
+  nextVerified: VerifiedCityState,
+  borderPorts: readonly ThroughRouteBorderPort[],
+): boolean {
+  const matchedRailTargets = new Set(
+    borderPorts
+      .filter((p) => p.kind === 'rail' && p.matched !== false)
+      .map((p) => getBorderTileIndex(p.edge, p.cell)),
+  );
+  if (matchedRailTargets.size === 0) return false;
+  const stations = nextVerified.objects.filter(
+    (obj) =>
+      obj.kind === 'transport_facility' &&
+      isObjectOperational(obj.status) &&
+      PASSENGER_STATION_SUBTYPES.has(obj.subtype),
+  );
+  if (stations.length === 0) return false;
+
+  const railAdj = buildRailTileAdjacency(nextVerified.rails);
+  const queue = collectPassengerStationContactRailTiles(stations, railAdj);
+  const visited = new Set<number>(queue);
+  let head = 0;
+  while (head < queue.length) {
+    const cur = queue[head++];
+    if (cur === undefined) break;
+    if (matchedRailTargets.has(cur)) return true;
+    for (const next of railAdj.get(cur) ?? []) {
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return false;
 }
 
 function computeTaxPerGameDay(taxByClass: TaxByClass, hoursMilli: number): number {
@@ -291,11 +476,36 @@ function hasStructuralChanges(changes: SyncChanges): boolean {
     changes.objectsUpsert.length > 0 ||
     changes.objectsRemove.length > 0 ||
     changes.roadsUpsert.length > 0 ||
-    changes.railsUpsert.length > 0
+    changes.roadsRemove.length > 0 ||
+    changes.railsUpsert.length > 0 ||
+    changes.railsRemove.length > 0
   );
 }
 
-/** 按已核数据与夹紧后的上报指标构造计划写入的 city_summary（未发生结构/日历变更时返回 null）。 */
+/** 判断本次同步是否满足重写 city_summary 的条件。 */
+export function shouldBuildCitySummary(params: {
+  city: CityDoc;
+  request: CitySyncRequest;
+  prevVerified: VerifiedCityState;
+  nextVerified: VerifiedCityState;
+  plannedImmediateOps: readonly LastBatchImmediateOpRecord[];
+  plannedRecheckCount?: number;
+  prevGameDate: number;
+  gameDate: number;
+  hadPendingPostCommit: boolean;
+}): boolean {
+  return (
+    params.hadPendingPostCommit ||
+    params.gameDate > params.prevGameDate ||
+    params.city.sync_seq === 0 ||
+    params.plannedImmediateOps.some((o) => o.status === 'accepted') ||
+    (params.plannedRecheckCount ?? 0) > 0 ||
+    params.nextVerified.totals.totalPopulation !== params.prevVerified.totals.totalPopulation ||
+    hasStructuralChanges(params.request.changes)
+  );
+}
+
+/** 按已核数据、穿城最短路基础代价与夹紧后的上报指标构造计划写入的 city_summary（未发生变更时返回 null）。 */
 export function buildPlannedCitySummary(params: {
   city: CityDoc;
   request: CitySyncRequest;
@@ -304,30 +514,27 @@ export function buildPlannedCitySummary(params: {
   nextVerifiedTaxByClass: TaxByClass;
   nextVerifiedHoursMilli: number;
   plannedImmediateOps: readonly LastBatchImmediateOpRecord[];
+  plannedRecheckCount?: number;
+  borderPorts?: readonly ThroughRouteBorderPort[];
   prevGameDate: number;
   gameDate: number;
   hadPendingPostCommit: boolean;
   serverNow: number;
 }): CitySummaryDoc | null {
-  const { city, request, prevVerified, nextVerified } = params;
-  const structuralChanged =
-    params.hadPendingPostCommit ||
-    params.gameDate > params.prevGameDate ||
-    city.sync_seq === 0 ||
-    params.plannedImmediateOps.some((o) => o.status === 'accepted') ||
-    nextVerified.totals.totalPopulation !== prevVerified.totals.totalPopulation ||
-    hasStructuralChanges(request.changes);
-  if (!structuralChanged) return null;
-
+  if (!shouldBuildCitySummary(params)) return null;
+  const { city, request, nextVerified } = params;
+  const borderPorts = params.borderPorts ?? [];
   const onlineUntilRaw = params.serverNow + BALANCE_CONFIG_V1.time.inMarketWindowSec * 1_000;
   const onlineUntil = Math.ceil(onlineUntilRaw / HOUR_MS) * HOUR_MS;
   const objectMetrics = deriveObjectSummaryMetrics(nextVerified.objects);
   const verifiedSupply = computeVerifiedSupply(nextVerified, BALANCE_CONFIG_V1);
+  const verifiedThrough = computeVerifiedThroughRoutes(nextVerified, borderPorts);
 
   return {
     id: city.id,
     city_id: city.id,
     region_id: city.region_id,
+    slot_id: city.slot_id,
     sync_seq: city.sync_seq + 1,
     population: nextVerified.totals.totalPopulation,
     tax_per_game_day: computeTaxPerGameDay(
@@ -343,12 +550,18 @@ export function buildPlannedCitySummary(params: {
     ),
     export_supply: clampExportSupply(request.summaryReport.exportSupply, verifiedSupply),
     verified_supply: verifiedSupply,
-    through_routes: filterAndClampThroughRoutes(
+    through_routes: mergeVerifiedThroughRoutesWithCongestion(
+      verifiedThrough.routes,
       request.summaryReport.throughRouteCongestion,
-      nextVerified,
     ),
+    connected_port_keys: [...verifiedThrough.connectedPortKeys],
     docks: objectMetrics.docks,
+    hub_facilities: objectMetrics.hubFacilities,
     facilities: objectMetrics.facilities,
     reward_attraction: objectMetrics.rewardAttraction,
+    reward_attraction_detail: objectMetrics.rewardAttractionDetail,
+    has_logistics_park: objectMetrics.hasLogisticsPark,
+    has_valid_passenger_station: hasValidPassengerStation(nextVerified, borderPorts),
+    mall_cap_2plus: computeMallCap2Plus(nextVerified.buildings),
   };
 }

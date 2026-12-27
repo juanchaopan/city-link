@@ -22,6 +22,21 @@ import type {
   SlotDoc,
 } from '../repository/world-repository';
 
+/** 按国家时钟原点与地区结算偏移，计算不滞后于 `fromMs` 的下一次确定性结算时间戳。 */
+export function computeNextRegionSettleAt(
+  clockOrigin: number,
+  settleOffsetSec: number,
+  fromMs: number,
+  cycleSec = BALANCE_CONFIG_V1.time.settlementIntervalSec,
+): number {
+  const cycleMs = Math.max(60, Math.trunc(cycleSec)) * 1_000;
+  const offsetMs = Math.max(0, Math.trunc(settleOffsetSec)) * 1_000;
+  const firstAnchor = clockOrigin + cycleMs + offsetMs;
+  if (firstAnchor > fromMs) return firstAnchor;
+  const steps = Math.floor((fromMs - firstAnchor) / cycleMs) + 1;
+  return firstAnchor + steps * cycleMs;
+}
+
 function buildRegionDoc(
   country: CountryDoc,
   layoutRegion: CountryRegion,
@@ -42,8 +57,11 @@ function buildRegionDoc(
     grid_y: layoutRegion.ry,
     climate: layoutRegion.climate,
     settle_offset: settleOffset,
-    next_settle_at:
-      country.clock_origin + (BALANCE_CONFIG_V1.time.settlementIntervalSec + settleOffset) * 1000,
+    next_settle_at: computeNextRegionSettleAt(
+      country.clock_origin,
+      settleOffset,
+      country.clock_origin,
+    ),
     state: 'generating',
     city_count: 0,
     opened_at: null,

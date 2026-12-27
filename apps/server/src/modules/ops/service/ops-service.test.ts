@@ -217,4 +217,82 @@ describe('运营服务', () => {
     expect(j2.id).toBe('city_end_p1_1');
     expect(db.jobs.size).toBe(1);
   });
+
+  it('ops_switch 正确读取 settlement_enabled（默认 true）与 settlement_cycle_sec（[60, 86400]），tick 按顺序调度结算、汇总与 04:00 维护', async () => {
+    const db = createMemoryDatabase();
+    const switchRepo = createMemoryOpsSwitchRepository(db);
+    const jobRepo = createMemoryJobQueueRepository(db);
+    // 2026-12-27 04:05 北京时间 = 2026-12-26 20:05 UTC
+    let nowMs = Date.UTC(2026, 11, 26, 20, 5, 0);
+    const ops = createOpsService({
+      now: () => nowMs,
+      switchRepository: switchRepo,
+      jobRepository: jobRepo,
+      generateId: createMemoryIdGenerator('ops-trade'),
+    });
+
+    // 默认值
+    expect(await ops.isSettlementEnabled()).toBe(true);
+    expect(await ops.getSettlementCycleSec()).toBe(1_440);
+
+    // 边界夹紧与停用开关
+    await switchRepo.setSwitch('settlement_enabled', false, nowMs);
+    await switchRepo.setSwitch('settlement_cycle_sec', 10, nowMs);
+    ops.invalidateSwitchCache();
+    expect(await ops.isSettlementEnabled()).toBe(false);
+    expect(await ops.getSettlementCycleSec()).toBe(60);
+
+    await switchRepo.setSwitch('settlement_enabled', true, nowMs);
+    await switchRepo.setSwitch('settlement_cycle_sec', 200_000, nowMs);
+    ops.invalidateSwitchCache();
+    expect(await ops.isSettlementEnabled()).toBe(true);
+    expect(await ops.getSettlementCycleSec()).toBe(86_400);
+
+    // 验证 tick 严格执行顺序：border -> settlement -> national -> job_queue(daily_maintenance)
+    const order: string[] = [];
+    const handlers: TickHandlers = {
+      ensureInitialCountry: () =>
+        Promise.resolve({ firstRegionId: 'c_1_1', needsOpenRegion: false }),
+      runCityMoveIn: () => Promise.resolve(),
+      runPrepareCountry: () => Promise.resolve({ firstRegionId: 'c_2_1', needsOpenRegion: false }),
+      runOpenRegionBatch: () =>
+        Promise.resolve({ completed: true, generatedCount: 0, remainingCount: 0 }),
+      runBorderDeadlinesTick: () => {
+        order.push('border');
+        return Promise.resolve({ processedDeadlines: 1, resumeCompleted: true });
+      },
+      runRegionSettlementsTick: (inp) => {
+        order.push(`settle:${String(inp.settlementCycleSec)}`);
+        return Promise.resolve({ settledRegions: 2, skippedRegions: 0, copiedRegions: 0 });
+      },
+      runNationalAggregationTick: () => {
+        order.push('national');
+        return Promise.resolve({ aggregatedCountries: 1 });
+      },
+      runDailyMaintenanceTrade: () => {
+        order.push('daily_maint');
+        return Promise.resolve({ updatedCountries: 1, deletedRegionResults: 3 });
+      },
+    };
+
+    const res = await ops.runTick({ budgetMs: 5_000 }, handlers);
+    expect(order).toEqual(['border', 'settle:86400', 'national', 'daily_maint']);
+    expect(res).toMatchObject({
+      processedDeadlines: 1,
+      settledRegions: 2,
+      aggregatedCountries: 1,
+      executedDailyMaintenance: 1,
+    });
+    expect(db.jobs.get('daily_maint_20261227')?.state).toBe('done');
+
+    // settlement_enabled=false 时跳过 runRegionSettlementsTick
+    order.length = 0;
+    await switchRepo.setSwitch('settlement_enabled', false, nowMs);
+    ops.invalidateSwitchCache();
+    nowMs += 60_000;
+    const res2 = await ops.runTick({ budgetMs: 5_000 }, handlers);
+    expect(order).toEqual(['border', 'national']);
+    expect(res2.settledRegions).toBe(0);
+    expect(res2.executedDailyMaintenance).toBe(0);
+  });
 });

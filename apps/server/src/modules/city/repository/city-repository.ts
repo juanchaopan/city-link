@@ -8,7 +8,12 @@ import type {
   NeighborTrunkLine,
   TaxByClass,
 } from '@city-link/protocol';
-import type { BudgetByService, TaxRateByClass } from '@city-link/sim';
+import type {
+  BudgetByService,
+  SettlementHubFacility,
+  SettlementRewardAttraction,
+  TaxRateByClass,
+} from '@city-link/sim';
 import type { CreditCounterDoc, CreditDoc, OfflineClaimDraft } from '../../trade';
 
 export type { CreditCounterDoc, CreditDoc };
@@ -124,11 +129,22 @@ export interface CityDoc {
   bankrupt_notified?: boolean;
 }
 
+/** city_summary 中的单条穿城路线（服务端基础代价 + 夹紧后拥堵系数）。 */
+export interface CitySummaryThroughRoute {
+  fromPairId: string;
+  fromKind: BorderPortKind;
+  toPairId: string;
+  toKind: BorderPortKind;
+  baseCostBps: number;
+  factorMilli: number;
+}
+
 /** city_summary 集合文档（_id 为 `city_id`）。 */
 export interface CitySummaryDoc {
   id: string;
   city_id: string;
   region_id: string;
+  slot_id?: string;
   sync_seq: number;
   population: number;
   tax_per_game_day: number;
@@ -139,10 +155,17 @@ export interface CitySummaryDoc {
   export_supply?: Record<string, number>;
   /** 服务端按已核楼宇重算的每日权威供应上限。 */
   verified_supply?: Record<string, number>;
-  through_routes?: unknown[];
+  through_routes?: CitySummaryThroughRoute[];
+  /** 本城主路网/货运站可达的边界接口键列表（`${kind}:${pairId}`）。 */
+  connected_port_keys?: string[];
   docks?: number;
+  hub_facilities?: SettlementHubFacility[];
   facilities?: Record<string, number>;
   reward_attraction?: number;
+  reward_attraction_detail?: SettlementRewardAttraction;
+  has_logistics_park?: boolean;
+  has_valid_passenger_station?: boolean;
+  mall_cap_2plus?: number;
 }
 
 /** city_inbox 集合文档（_id 为 `city_id`）。 */
@@ -509,4 +532,8 @@ export interface CityRepository {
   }): Promise<void>;
   upgradeCityLevelTransaction(input: UpgradeCityLevelTxInput): Promise<UpgradeCityLevelTxResult>;
   incrementCityMailVersion(cityId: string): Promise<number>;
+  listCitySummariesByRegion(regionId: string): Promise<CitySummaryDoc[]>;
+  listBorderPairsByRegion(regionId: string): Promise<BorderPairDoc[]>;
+  incrementCityTollPending(cityId: string, deltaAmount: number, gameDate: number): Promise<void>;
+  countActiveCitiesWithForeignGateway(regionIds: readonly string[]): Promise<number>;
 }
