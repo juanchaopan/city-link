@@ -51,7 +51,7 @@ Issue #35 落地邻居连通与边界接口全链路（修到边界、接线头�
    - 玩家级一次性标记（`firstConnectStubGuided`、`firstPortSubscribePrompted`）存放在客户端 `platform.storage`（键带 `playerId`）。
 3. **服务端模块、定时任务与云调用配置**：
    - `apps/server/cloud/config.json` 在 `permissions.openapi` 中新增 `"subscribeMessage.send"`。
-   - `ops` 模块启用 `wx_notify_quota` 集合仓储接口与内存/云开发双适配器（`_id = ${playerId}_${template}`），并增加微信订阅消息发送端口（内存测试替身 + CloudBase `cloud.openapi.subscribeMessage.send` 实现）。
+   - `ops` 模块启用 `wx_notify_quota` 集合仓储接口与内存/云开发双适配器（`_id = ${playerId}_${template}`），并增加微信订阅消息发送端口（内存测试替身 + CloudBase `cloud.openapi.subscribeMessage.send` 实现）。因微信定时触发器 `tick` 无调用者上下文 `OPENID` 而 `subscribeMessage.send` 必传 `touser = openid`，在 `wx_notify_quota` 中仅以 **AES-256-GCM 密文**字段 `openid_enc` 暂存（密钥由既有环境变量 `OPENID_HASH_SALT` 经域隔离 SHA-256 派生，无需新增密钥），严禁落库明文 `openid`；仅在发送瞬间内存解密，当 `remaining === 0`、发送失败清零或账号注销时立即清空 `openid_enc`。
    - `ops` 模块 `ops_switch` 支持 `"pause_border_deadlines"`（记录暂停状态与 `pausedAt`），关闭时将暂停时长一次性幂等补回到全部在走期限并重算 `next_due_at`。
    - `tick` 按 `server-impl.md` 第 7 节顺序在 `TICK_BUDGET_MS` 预算内依次执行：接口期限处理（按 `next_due_at`：启动等待/排队期限、冻结到期回退、完工转接好、宽限过期入队 `city_end`）→ 分段任务（`city_end` 清理边界接口/退款/重排/发邻居结束信并释放位置、`city_move_in`、`prepare_country`、`open_region`）→ 每小时（北京时间小时游标幂等）订阅通知任务与每日保护期明天结束提醒信。
    - 新增服务端可选环境变量 `WX_SUBSCRIBE_TMPL_BORDER` 与 `WX_SUBSCRIBE_TMPL_BANKRUPT`；客户端 `apps/client/config/wechat.json` 增加可选 `subscribeTemplates` 字段（默认空字符串占位）。
