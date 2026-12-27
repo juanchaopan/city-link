@@ -4,6 +4,7 @@ import type { OpsService } from '../../ops';
 import type { TradeService } from '../../trade';
 import type { SlotDoc, WorldService } from '../../world';
 import type {
+  BorderExpiryGuard,
   BorderPairDoc,
   CityDoc,
   CityRepository,
@@ -68,6 +69,7 @@ export interface ExecutePostCommitOutcome {
   adResults: ExecutedAdResult[];
   finalImmediateOps: LastBatchImmediateOpRecord[];
   abortedByStale: boolean;
+  endedCity: boolean;
 }
 
 /** 已结束城市在读到未完成的 last_batch_result 时直接将标记置为完成，不再补做。 */
@@ -230,7 +232,7 @@ async function commitEvaluatedImmediateOp(params: {
     return { done: false, completed: false, op: effectiveOp, stale: false };
   }
   for (const promoteCityId of built.promoteCityIds) {
-    await promoteNextQueuedPortForCity(deps.repository, promoteCityId, nowMs);
+    await promoteNextQueuedPortForCity(deps.repository, promoteCityId, nowMs, deps.world);
   }
   return { done: true, completed: true, op: effectiveOp, stale: false };
 }
@@ -260,6 +262,53 @@ async function resolveAlreadyCancelledOpRecord(
   };
 }
 
+async function evaluateImmediateOpSafely(params: {
+  deps: PostCommitDeps;
+  city: CityDoc;
+  op: LastBatchImmediateOpRecord;
+  verifiedState: VerifiedCityState;
+  existingPair: BorderPairDoc | null;
+  ourSlot?: SlotDoc | null;
+  cityBorderPairs?: readonly BorderPairDoc[];
+  neighborSlotCache: Map<string, SlotDoc | null>;
+  neighborVerifiedCache: Map<string, VerifiedCityState>;
+  isRecovery: boolean;
+  nowMs: number;
+}): Promise<Awaited<ReturnType<typeof evaluateImmediateOpCheck>> | 'recovery_cancel'> {
+  const { deps, city, op, existingPair, nowMs } = params;
+  try {
+    return await evaluateImmediateOpCheck({
+      op,
+      city,
+      verifiedState: params.verifiedState,
+      existingPair,
+      cityBorderPairs: params.cityBorderPairs,
+      repository: deps.repository,
+      verifiedStorage: deps.verifiedStorage,
+      world: deps.world,
+      nowMs,
+      ourSlot: params.ourSlot,
+      neighborSlotCache: params.neighborSlotCache,
+      neighborVerifiedCache: params.neighborVerifiedCache,
+    });
+  } catch (error) {
+    if (!params.isRecovery || (op.type !== 'build_border' && op.type !== 'connect_border')) {
+      throw error;
+    }
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'postcommit_recover_op_eval_failed',
+        cityId: city.id,
+        opId: op.opId,
+        pairId: op.pairId,
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return 'recovery_cancel';
+  }
+}
+
 async function attemptSingleImmediateOp(params: {
   deps: PostCommitDeps;
   city: CityDoc;
@@ -270,6 +319,7 @@ async function attemptSingleImmediateOp(params: {
   cityBorderPairs?: readonly BorderPairDoc[];
   neighborSlotCache: Map<string, SlotDoc | null>;
   neighborVerifiedCache: Map<string, VerifiedCityState>;
+  isRecovery?: boolean;
   nowMs: number;
 }): Promise<ImmediateOpAttemptOutcome> {
   const { deps, city, expectedSyncSeq, op, nowMs } = params;
@@ -281,22 +331,16 @@ async function attemptSingleImmediateOp(params: {
   if (isImmediateOpAlreadyApplied(op, existingPair)) {
     return { done: true, completed: true, op, stale: false };
   }
-  const evalRes = await evaluateImmediateOpCheck({
-    op,
-    city,
-    verifiedState: params.verifiedState,
+  const evalRes = await evaluateImmediateOpSafely({
+    ...params,
     existingPair,
-    cityBorderPairs: params.cityBorderPairs,
-    repository: deps.repository,
-    verifiedStorage: deps.verifiedStorage,
-    world: deps.world,
-    nowMs,
-    ourSlot: params.ourSlot,
-    neighborSlotCache: params.neighborSlotCache,
-    neighborVerifiedCache: params.neighborVerifiedCache,
+    isRecovery: Boolean(params.isRecovery),
   });
-  const cancelReason = resolveImmediateOpCancelReason(op, evalRes);
-  if (cancelReason || !evalRes.parsed) {
+  const cancelReason =
+    evalRes === 'recovery_cancel'
+      ? 'CELL_UNBUILDABLE'
+      : resolveImmediateOpCancelReason(op, evalRes);
+  if (cancelReason || evalRes === 'recovery_cancel' || !evalRes.parsed) {
     return handleImmediateOpCancellation({
       deps,
       city,
@@ -328,6 +372,7 @@ async function applySingleImmediateOp(params: {
   cityBorderPairs?: readonly BorderPairDoc[];
   neighborSlotCache: Map<string, SlotDoc | null>;
   neighborVerifiedCache: Map<string, VerifiedCityState>;
+  isRecovery?: boolean;
   nowMs: number;
 }): Promise<{ op: LastBatchImmediateOpRecord; stale: boolean; completed: boolean }> {
   if (params.op.status !== 'accepted') {
@@ -445,7 +490,7 @@ async function applyRecheckMutationWithRetry(params: {
     if (res.status === 'stale') return 'stale';
     if (res.status === 'committed') {
       if (built.promoteCityId) {
-        await promoteNextQueuedPortForCity(deps.repository, built.promoteCityId, nowMs);
+        await promoteNextQueuedPortForCity(deps.repository, built.promoteCityId, nowMs, deps.world);
       }
       return 'done';
     }
@@ -484,20 +529,37 @@ async function isCityStillAtStampedSeq(
   return latest !== null && latest.status === 'active' && latest.sync_seq === expectedSyncSeq;
 }
 
-async function recoverPendingCityEnd(
+async function beginStampedCityEnd(
   deps: PostCommitDeps,
   cityId: string,
-  expectedSyncSeq: number,
   reason: string,
   nowMs: number,
-): Promise<void> {
+  expiredBorderPort?: BorderExpiryGuard | null,
+): Promise<boolean> {
+  await deps.ops.enqueueCityEndJob(cityId, reason);
+  if (reason !== 'bankrupt' && reason !== 'border_deadline') {
+    return false;
+  }
+  const guard = reason === 'border_deadline' ? (expiredBorderPort ?? undefined) : undefined;
+  const began = await deps.repository.beginCityEndTransaction(cityId, reason, nowMs, guard);
+  if (began) return true;
+  const latest = await deps.repository.findCityById(cityId);
+  return latest !== null && latest.status !== 'active';
+}
+
+async function recoverPendingCityEnd(params: {
+  deps: PostCommitDeps;
+  cityId: string;
+  expectedSyncSeq: number;
+  reason: string;
+  nowMs: number;
+  expiredBorderPort?: BorderExpiryGuard | null;
+}): Promise<void> {
+  const { deps, cityId, expectedSyncSeq, reason, nowMs, expiredBorderPort } = params;
   if (!(await isCityStillAtStampedSeq(deps.repository, cityId, expectedSyncSeq))) {
     return;
   }
-  await deps.ops.enqueueCityEndJob(cityId, reason);
-  if (reason === 'bankrupt') {
-    await deps.repository.beginCityEndTransaction(cityId, 'bankrupt', nowMs);
-  }
+  await beginStampedCityEnd(deps, cityId, reason, nowMs, expiredBorderPort);
 }
 
 /**
@@ -542,6 +604,7 @@ export async function recoverPendingPostCommit(
         cityBorderPairs,
         neighborSlotCache,
         neighborVerifiedCache,
+        isRecovery: true,
         nowMs,
       });
       if (outcome.stale) return true;
@@ -549,7 +612,14 @@ export async function recoverPendingPostCommit(
   }
 
   if (lastResult.cityEndReason) {
-    await recoverPendingCityEnd(deps, city.id, expectedSyncSeq, lastResult.cityEndReason, nowMs);
+    await recoverPendingCityEnd({
+      deps,
+      cityId: city.id,
+      expectedSyncSeq,
+      reason: lastResult.cityEndReason,
+      nowMs,
+      expiredBorderPort: lastResult.expiredBorderPort,
+    });
   }
   return true;
 }
@@ -637,9 +707,14 @@ async function applyCityEndAndSummaryStage(
     if (!(await isCityStillAtStampedSeq(deps.repository, city.id, stampedSeq))) {
       return { stale: true, endedCity: false };
     }
-    await deps.ops.enqueueCityEndJob(city.id, lastBatchResult.cityEndReason);
-    if (lastBatchResult.cityEndReason === 'bankrupt') {
-      await deps.repository.beginCityEndTransaction(city.id, 'bankrupt', input.serverNow);
+    const endedCity = await beginStampedCityEnd(
+      deps,
+      city.id,
+      lastBatchResult.cityEndReason,
+      input.serverNow,
+      lastBatchResult.expiredBorderPort,
+    );
+    if (endedCity) {
       return { stale: false, endedCity: true };
     }
   }
@@ -708,21 +783,36 @@ export async function executePostCommitWrites(
 ): Promise<ExecutePostCommitOutcome> {
   const finalImmediateOps = input.lastBatchResult.immediateOps.map((op) => ({ ...op }));
   if (input.lastBatchResult.postCommitDone) {
-    return { adResults: [], finalImmediateOps, abortedByStale: false };
+    return { adResults: [], finalImmediateOps, abortedByStale: false, endedCity: false };
   }
 
   const creditStage = await runPostCommitCreditsAndAds(deps, input);
   if (creditStage.stale) {
-    return { adResults: creditStage.adResults, finalImmediateOps, abortedByStale: true };
+    return {
+      adResults: creditStage.adResults,
+      finalImmediateOps,
+      abortedByStale: true,
+      endedCity: false,
+    };
   }
 
   const borderStage = await runPostCommitBordersAndSummary(deps, input, finalImmediateOps);
   if (borderStage.stale) {
-    return { adResults: creditStage.adResults, finalImmediateOps, abortedByStale: true };
+    return {
+      adResults: creditStage.adResults,
+      finalImmediateOps,
+      abortedByStale: true,
+      endedCity: false,
+    };
   }
 
   if (borderStage.completed && !borderStage.endedCity) {
     await deps.repository.markLastBatchPostCommitDone(input.city.id, input.stampedSeq);
   }
-  return { adResults: creditStage.adResults, finalImmediateOps, abortedByStale: false };
+  return {
+    adResults: creditStage.adResults,
+    finalImmediateOps,
+    abortedByStale: false,
+    endedCity: borderStage.endedCity,
+  };
 }

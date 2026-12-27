@@ -142,17 +142,54 @@ export async function resolveValidBorderNeighbor(
   return { valid: true, ourEdge, gatewayId: gateway.id };
 }
 
+/** 按接收侧视角解析该 border_pair 对应的边界方向（N/E/S/W）。 */
+export async function resolvePairRecipientEdge(
+  world: WorldService,
+  pair: Pick<BorderPairDoc, 'slot_a' | 'slot_b'>,
+  recipientSide: 'a' | 'b',
+): Promise<EdgeDirection | null> {
+  const recipientSlotId = recipientSide === 'a' ? pair.slot_a : pair.slot_b;
+  const otherSlotId = recipientSide === 'a' ? pair.slot_b : pair.slot_a;
+  const [recipientSlot, otherSlot] = await Promise.all([
+    world.findSlotById(recipientSlotId),
+    world.findSlotById(otherSlotId),
+  ]);
+  if (!recipientSlot || !otherSlot) return null;
+  return resolveAdjacentSlotEdge(recipientSlot, otherSlot);
+}
+
+async function retryLoadFreshNeighborVerified(
+  neighborCity: CityDoc,
+  verifiedStorage: VerifiedDataStorage,
+  repository: CityRepository | undefined,
+): Promise<VerifiedCityState | null> {
+  if (!repository) return null;
+  const latest = await repository.findCityById(neighborCity.id);
+  if (latest?.status !== 'active' || latest.verified_file === neighborCity.verified_file) {
+    return null;
+  }
+  return loadVerifiedStateOrEmpty(verifiedStorage, latest);
+}
+
 async function loadCachedNeighborVerified(
   neighborCity: CityDoc | null,
   verifiedStorage: VerifiedDataStorage,
   verifiedCache?: Map<string, VerifiedCityState>,
+  repository?: CityRepository,
 ): Promise<VerifiedCityState | null> {
   if (neighborCity?.status !== 'active') return null;
   const cached = verifiedCache?.get(neighborCity.id);
   if (cached) return cached;
-  const loaded = await loadVerifiedStateOrEmpty(verifiedStorage, neighborCity);
-  verifiedCache?.set(neighborCity.id, loaded);
-  return loaded;
+  try {
+    const loaded = await loadVerifiedStateOrEmpty(verifiedStorage, neighborCity);
+    verifiedCache?.set(neighborCity.id, loaded);
+    return loaded;
+  } catch (error) {
+    const retried = await retryLoadFreshNeighborVerified(neighborCity, verifiedStorage, repository);
+    if (!retried) throw error;
+    verifiedCache?.set(neighborCity.id, retried);
+    return retried;
+  }
 }
 
 /** 结合邻居地形 edge_buildable、5×4 净空、1 格干线缓冲与异种接口 8 格间距计算可建格区间。 */
@@ -163,6 +200,7 @@ export async function computeNeighborAllowedCellRanges(params: {
   neighborCity: CityDoc | null;
   existingPair: BorderPairDoc | null;
   verifiedStorage: VerifiedDataStorage;
+  repository?: CityRepository;
   verifiedCache?: Map<string, VerifiedCityState>;
 }): Promise<{ allowedCellRanges: BorderCellRange[]; otherKindCell: number | null }> {
   const neighborEdge = oppositeEdge(params.ourEdge);
@@ -177,6 +215,7 @@ export async function computeNeighborAllowedCellRanges(params: {
     params.neighborCity,
     params.verifiedStorage,
     params.verifiedCache,
+    params.repository,
   );
   const neighborObjects = (neighborVerified?.objects ?? []).filter(
     (obj) => obj.status !== 'demolishing',
@@ -422,17 +461,53 @@ export function buildNoticeMail(params: {
   };
 }
 
+/** 当旧线头（对侧建于本城建城前）开始进入 running 倒计时时，幂等构造 `legacy_stub_started` 通知信。 */
+export function buildLegacyStubStartedMailIfNeeded(params: {
+  pairId: string;
+  side: 'a' | 'b';
+  kind: BorderPortKind;
+  cell: number;
+  deadline: number;
+  edge?: EdgeDirection | null;
+  city: CityDoc;
+  otherDoc: BorderPortSideDoc;
+  nowMs: number;
+}): { mail: MailDoc; recipientCityId: string } | null {
+  const { pairId, side, kind, cell, deadline, edge, city, otherDoc, nowMs } = params;
+  const isLegacyStub = otherDoc.head_since == null || otherDoc.head_since < city.created_at;
+  if (!isLegacyStub) return null;
+  return {
+    mail: buildNoticeMail({
+      id: `legacy_stub_${pairId}_${side}_${kind}_${city.id}`,
+      recipientCity: city,
+      kind: 'legacy_stub_started',
+      payload: {
+        pairId,
+        kind,
+        side,
+        cell,
+        deadline,
+        ...(edge ? { edge } : {}),
+      },
+      nowMs,
+    }),
+    recipientCityId: city.id,
+  };
+}
+
 function buildConnectedEffects(params: {
   pairId: string;
   kind: BorderPortKind;
   side: 'a' | 'b';
   cell: number;
+  neighborEdge?: EdgeDirection | null;
   city: CityDoc;
   neighborCity: CityDoc | null;
   noticeSuffix: string;
   nowMs: number;
 }): BorderSideEffects {
-  const { pairId, kind, side, cell, city, neighborCity, noticeSuffix, nowMs } = params;
+  const { pairId, kind, side, cell, neighborEdge, city, neighborCity, noticeSuffix, nowMs } =
+    params;
   const ref: RunningPortRef = { pairId, kind, side };
   const clearRunning = isSameRunningPortRef(city.running_port, ref);
   const noticeMail =
@@ -442,7 +517,14 @@ function buildConnectedEffects(params: {
             id: `neighbor_connected_${pairId}_${side}_${kind}_${noticeSuffix}`,
             recipientCity: neighborCity,
             kind: 'neighbor_connected',
-            payload: { pairId, kind, cell, cityId: city.id, cityName: city.name },
+            payload: {
+              pairId,
+              kind,
+              cell,
+              cityId: city.id,
+              cityName: city.name,
+              ...(neighborEdge ? { edge: neighborEdge } : {}),
+            },
             nowMs,
           }),
           recipientCityId: neighborCity.id,
@@ -480,12 +562,23 @@ export function applyPortSideConnected(params: {
   port: BorderPortDoc;
   city: CityDoc;
   neighborCity: CityDoc | null;
+  neighborEdge?: EdgeDirection | null;
   noticeSuffix: string;
   nowMs: number;
   detectedHead?: BorderPortHead;
 }): BorderSideEffects {
-  const { pairId, kind, side, port, city, neighborCity, noticeSuffix, nowMs, detectedHead } =
-    params;
+  const {
+    pairId,
+    kind,
+    side,
+    port,
+    city,
+    neighborCity,
+    neighborEdge,
+    noticeSuffix,
+    nowMs,
+    detectedHead,
+  } = params;
   const ourDoc = getSideDoc(port, side);
   const otherDoc = getSideDoc(port, otherSideOf(side));
   ourDoc.last_remaining = computeSavedRemainingOnConnect(
@@ -511,6 +604,7 @@ export function applyPortSideConnected(params: {
     kind,
     side,
     cell: port.cell,
+    neighborEdge,
     city,
     neighborCity,
     noticeSuffix,
@@ -792,14 +886,16 @@ function buildPromotedPairPayload(params: {
   candidate: QueuedCandidate;
   city: CityDoc;
   neighborCity: CityDoc | null;
+  edge: EdgeDirection | null;
   startAt: number;
   nowMs: number;
 }): {
   nextPair: BorderPairDoc;
   lineHeadMail: BorderSideEffects['lineHeadMail'];
+  noticeMail: BorderSideEffects['noticeMail'];
   runningPortUpdate: BorderSideEffects['runningPortUpdate'];
 } | null {
-  const { pair, candidate, city, neighborCity, startAt, nowMs } = params;
+  const { pair, candidate, city, neighborCity, edge, startAt, nowMs } = params;
   const nextPair = structuredClone(pair);
   nextPair.version = pair.version + 1;
   const nextPort = nextPair.ports[candidate.kind];
@@ -814,6 +910,18 @@ function buildPromotedPairPayload(params: {
     startAt,
     nowMs,
   });
+  const otherDoc = getSideDoc(nextPort, otherSideOf(candidate.side));
+  const noticeMail = buildLegacyStubStartedMailIfNeeded({
+    pairId: pair.id,
+    side: candidate.side,
+    kind: candidate.kind,
+    cell: nextPort.cell,
+    deadline: started.deadline,
+    edge,
+    city,
+    otherDoc,
+    nowMs,
+  });
   nextPair.next_due_at = recomputePairNextDueAtForSide(
     nextPair,
     candidate.side,
@@ -824,17 +932,19 @@ function buildPromotedPairPayload(params: {
   return {
     nextPair,
     lineHeadMail: started.lineHeadMail,
+    noticeMail,
     runningPortUpdate: started.runningPortUpdate,
   };
 }
 
 async function tryPromoteSingleQueuedCandidate(params: {
   repository: CityRepository;
+  world?: WorldService;
   city: CityDoc;
   candidate: QueuedCandidate;
   nowMs: number;
 }): Promise<'promoted' | 'retry' | 'stop'> {
-  const { repository, city, candidate, nowMs } = params;
+  const { repository, world, city, candidate, nowMs } = params;
   const pair = candidate.pair;
   const port = pair.ports[candidate.kind];
   if (!port) return 'retry';
@@ -843,7 +953,10 @@ async function tryPromoteSingleQueuedCandidate(params: {
 
   const otherSide = otherSideOf(candidate.side);
   const neighborCityId = otherSide === 'a' ? pair.city_a : pair.city_b;
-  const neighborCity = neighborCityId ? await repository.findCityById(neighborCityId) : null;
+  const [neighborCity, edge] = await Promise.all([
+    neighborCityId ? repository.findCityById(neighborCityId) : Promise.resolve(null),
+    world ? resolvePairRecipientEdge(world, pair, candidate.side) : Promise.resolve(null),
+  ]);
   const startRes = evaluateSideDeadlineStart({
     pairId: pair.id,
     kind: candidate.kind,
@@ -861,6 +974,7 @@ async function tryPromoteSingleQueuedCandidate(params: {
     candidate,
     city,
     neighborCity,
+    edge,
     startAt: startRes.startAt,
     nowMs,
   });
@@ -872,16 +986,18 @@ async function tryPromoteSingleQueuedCandidate(params: {
     nextPair: built.nextPair,
     notifyCityIds: [city.id],
     lineHeadMail: built.lineHeadMail,
+    noticeMail: built.noticeMail,
     runningPortUpdate: built.runningPortUpdate,
   });
   return txRes.status === 'committed' ? 'promoted' : 'retry';
 }
 
-/** 当城市的 running_port 清空后，自动把该城 since 最早的 queued 接口推进为 running 并写线头信。 */
+/** 当城市的 running_port 清空后，自动把该城 since 最早的 queued 接口推进为 running 并写线头信与旧线头通知。 */
 export async function promoteNextQueuedPortForCity(
   repository: CityRepository,
   cityId: string,
   nowMs: number,
+  world?: WorldService,
 ): Promise<boolean> {
   for (let attempt = 0; attempt < MAX_PROMOTE_RETRIES; attempt += 1) {
     const city = await repository.findCityById(cityId);
@@ -889,7 +1005,13 @@ export async function promoteNextQueuedPortForCity(
     const pairs = await repository.listBorderPairsByCity(cityId);
     const candidate = findEarliestQueuedCandidate(pairs, cityId);
     if (!candidate) return false;
-    const outcome = await tryPromoteSingleQueuedCandidate({ repository, city, candidate, nowMs });
+    const outcome = await tryPromoteSingleQueuedCandidate({
+      repository,
+      world,
+      city,
+      candidate,
+      nowMs,
+    });
     if (outcome === 'promoted') return true;
     if (outcome === 'stop') return false;
   }

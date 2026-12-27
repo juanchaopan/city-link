@@ -46,6 +46,7 @@ import type { TerrainService } from '../../terrain';
 import type { OfflineClaimDraft, TradeService } from '../../trade';
 import { resolveAdjacentSlotEdge, type SlotDoc } from '../../world';
 import type {
+  BorderExpiryGuard,
   BorderPairDoc,
   CityDoc,
   CityInboxDoc,
@@ -127,6 +128,7 @@ interface SyncPlan {
   plannedImmediateOps: LastBatchImmediateOpRecord[];
   plannedRecheckMutations: PlannedBorderRecheckMutation[];
   cityEndReason: string | null;
+  expiredBorderPort: BorderExpiryGuard | null;
   plannedTollTransfer: PlannedTollTransfer | null;
   hasVerifiedAdGrants: boolean;
   regionResult: RegionResultSummary | null;
@@ -1178,7 +1180,11 @@ interface AssembleSyncPlanParams {
   gameDate: number;
   prevGameDate: number;
   plannedImmediateOps: LastBatchImmediateOpRecord[];
-  portRecheck: { portExpired: boolean; mutations: PlannedBorderRecheckMutation[] };
+  portRecheck: {
+    portExpired: boolean;
+    expiredPort: BorderExpiryGuard | null;
+    mutations: PlannedBorderRecheckMutation[];
+  };
   hasVerifiedAdGrants: boolean;
   regionResult: RegionResultSummary | null;
 }
@@ -1192,7 +1198,7 @@ function assembleSyncPlan(params: AssembleSyncPlanParams): SyncPlan {
     bankruptcy.shouldEndCity,
     params.portRecheck.portExpired,
   );
-  const isBankruptEnd = cityEndReason === 'bankrupt';
+  const isCityEnding = cityEndReason === 'bankrupt' || cityEndReason === 'border_deadline';
   return {
     batch,
     bankruptcy,
@@ -1210,10 +1216,11 @@ function assembleSyncPlan(params: AssembleSyncPlanParams): SyncPlan {
     plannedImmediateOps,
     plannedRecheckMutations: params.portRecheck.mutations,
     cityEndReason,
+    expiredBorderPort: cityEndReason === 'border_deadline' ? params.portRecheck.expiredPort : null,
     plannedTollTransfer: planTollTransfer(city, inbox, serverNow),
     hasVerifiedAdGrants: params.hasVerifiedAdGrants,
     regionResult: params.regionResult,
-    plannedSummary: isBankruptEnd
+    plannedSummary: isCityEnding
       ? null
       : buildPlannedCitySummary({
           city,
@@ -1228,7 +1235,7 @@ function assembleSyncPlan(params: AssembleSyncPlanParams): SyncPlan {
           hadPendingPostCommit: base.hadPendingPostCommit,
           serverNow,
         }),
-    plannedSnapshot: isBankruptEnd
+    plannedSnapshot: isCityEnding
       ? null
       : buildPlannedCitySnapshot({
           city,
@@ -1257,7 +1264,7 @@ async function runBorderRecheckIfNeeded(params: {
     hadPendingPostCommit: base.hadPendingPostCommit,
     serverNow: base.serverNow,
   });
-  if (!needed) return { portExpired: false, mutations: [] };
+  if (!needed) return { portExpired: false, expiredPort: null, mutations: [] };
   const cancelledConstructionIds = new Set<number>([
     ...base.request.changes.constructionsCancel.cancelledIds,
     ...base.request.changes.constructionsCancel.clientCancelledBorderConstructionIds,
@@ -1376,6 +1383,7 @@ function buildStampLastBatchResult(
     gameDate: plan.gameDate,
     offlineClaimDraft: plan.offlineClaimDraft,
     cityEndReason: plan.cityEndReason,
+    ...(plan.expiredBorderPort ? { expiredBorderPort: plan.expiredBorderPort } : {}),
     immediateOps: plan.plannedImmediateOps,
     postCommitDone: !hasExternalWrites,
     intermediateStampedAt,
@@ -1673,7 +1681,7 @@ async function runPostStampCommitAndResponse(
     plan,
     serverNow: params.serverNow,
   });
-  if (!postOutcome.abortedByStale && plan.cityEndReason === 'bankrupt') {
+  if (!postOutcome.abortedByStale && postOutcome.endedCity) {
     throw new AppError('CITY_ENDED', '城市已结束');
   }
   return buildSyncSuccessResponse({

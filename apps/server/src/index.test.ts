@@ -32,6 +32,10 @@ function matchCondition(doc: Record<string, unknown>, cond: Record<string, unkno
       if (!v.some((sub) => matchCondition(doc, sub as Record<string, unknown>))) return false;
       continue;
     }
+    if (k === '$and' && Array.isArray(v)) {
+      if (!v.every((sub) => matchCondition(doc, sub as Record<string, unknown>))) return false;
+      continue;
+    }
     if (!matchesField(doc[k], v)) return false;
   }
   return true;
@@ -50,6 +54,7 @@ vi.mock('wx-server-sdk', () => ({
         lte: (v: unknown) => ({ $lte: v }),
         in: (v: unknown) => ({ $in: v }),
         inc: (v: number) => ({ $inc: v }),
+        and: (list: unknown[]) => ({ $and: list }),
         or: (list: unknown[]) => ({ $or: list }),
       },
       collection: (name: string) => ({

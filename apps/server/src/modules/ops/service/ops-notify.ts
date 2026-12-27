@@ -6,7 +6,7 @@ import type {
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import type { PlayerDoc } from '../../identity';
-import { AppError, DAY_MS, formatBeijingDateAndHour } from '../../shared';
+import { AppError, DAY_MS, formatBeijingDateAndHour, type OpenidCipher } from '../../shared';
 import type {
   MailDoc,
   MailRepository,
@@ -78,6 +78,7 @@ export interface HourlyNotificationOutcome {
 export interface OpsNotifyDeps {
   quotaRepository: NotifyQuotaRepository | undefined;
   subscribeSender: WeChatSubscribeSender | undefined;
+  openidCipher: OpenidCipher | undefined;
   switchRepository: OpsSwitchRepository | undefined;
   mailRepository: MailRepository | undefined;
   bumpPlayerMailVersion: (cityId: string | null) => Promise<number>;
@@ -111,9 +112,9 @@ function summarizeNotifyQuotas(docs: readonly NotifyQuotaDoc[]): NotifyQuotas {
   return { borderDeadline, bankruptDeadline };
 }
 
-/** 处理 `notify.subscribe`：累加玩家各模板授权次数并返回最新配额。 */
+/** 处理 `notify.subscribe`：将 openid 加密为 openid_enc 后累加玩家各模板授权次数并返回最新配额。 */
 export async function executeSubscribeNotifications(
-  deps: Pick<OpsNotifyDeps, 'quotaRepository' | 'now'>,
+  deps: Pick<OpsNotifyDeps, 'quotaRepository' | 'openidCipher' | 'now'>,
   player: PlayerDoc,
   acceptedTemplates: readonly NotifyTemplate[],
   openid?: string,
@@ -128,11 +129,19 @@ export async function executeSubscribeNotifications(
   for (const template of acceptedTemplates) {
     counts[template] = (counts[template] ?? 0) + 1;
   }
+  const trimmedOpenid = openid?.trim() ?? '';
+  let openidEnc: string | null | undefined;
+  if (trimmedOpenid.length > 0) {
+    if (!deps.openidCipher) {
+      throw new Error('openidCipher 未配置');
+    }
+    openidEnc = deps.openidCipher.encrypt(trimmedOpenid);
+  }
   const serverTime = deps.now();
   const docs = await deps.quotaRepository.incrementQuotas({
     playerId: player.id,
     counts,
-    openid,
+    openidEnc,
     nowMs: serverTime,
   });
   return { serverTime, quotas: summarizeNotifyQuotas(docs) };
@@ -231,24 +240,27 @@ function buildSubscribeMessagePayload(candidate: UnifiedNotifyCandidate): {
   };
 }
 
+function requiredQuotaForCandidate(candidate: UnifiedNotifyCandidate): number {
+  return candidate.kind === 'border' && candidate.targetDay < 6 ? 2 : 1;
+}
+
 function selectEligibleCandidateForPlayer(
   candidates: readonly UnifiedNotifyCandidate[],
   quotasByTemplate: ReadonlyMap<NotifyTemplate, NotifyQuotaDoc>,
+  subscribeSender: WeChatSubscribeSender,
   beijingDate: string,
-): { candidate: UnifiedNotifyCandidate; quota: NotifyQuotaDoc } | null {
+): { candidate: UnifiedNotifyCandidate; minRemaining: number } | null {
   for (const quota of quotasByTemplate.values()) {
     if (quota.last_sent_beijing_date === beijingDate) {
       return null;
     }
   }
   for (const candidate of candidates) {
+    if (!subscribeSender.isConfigured(candidate.template)) continue;
     const quota = quotasByTemplate.get(candidate.template);
-    if (!quota || quota.remaining <= 0) continue;
-    // 线头额度仅剩 1 次时，跳过第 1/3 天，保留给第 6 天
-    if (candidate.kind === 'border' && quota.remaining === 1 && candidate.targetDay < 6) {
-      continue;
-    }
-    return { candidate, quota };
+    const minRemaining = requiredQuotaForCandidate(candidate);
+    if (!quota || quota.remaining < minRemaining) continue;
+    return { candidate, minRemaining };
   }
   return null;
 }
@@ -257,10 +269,14 @@ async function deliverProtectionEndingMails(
   deps: OpsNotifyDeps,
   cities: readonly ProtectionEndingCandidate[],
   nowMs: number,
-): Promise<number> {
-  if (!deps.mailRepository || cities.length === 0) return 0;
+  budgetDeadlineMs: number,
+): Promise<{ sent: number; completed: boolean }> {
+  if (!deps.mailRepository || cities.length === 0) return { sent: 0, completed: true };
   let sent = 0;
   for (const city of cities) {
+    if (deps.now() >= budgetDeadlineMs) {
+      return { sent, completed: false };
+    }
     const mail: MailDoc = {
       id: `protect_ending_${city.cityId}`,
       player_id: city.playerId,
@@ -282,7 +298,7 @@ async function deliverProtectionEndingMails(
       sent += 1;
     }
   }
-  return sent;
+  return { sent, completed: true };
 }
 
 function groupQuotasByPlayer(
@@ -300,6 +316,30 @@ function groupQuotasByPlayer(
   return map;
 }
 
+function decryptOpenidInMemory(
+  openidCipher: OpenidCipher | undefined,
+  openidEnc: string | null,
+): string | null {
+  if (!openidEnc || !openidCipher) return null;
+  return openidCipher.decrypt(openidEnc);
+}
+
+async function markCandidateNotified(
+  work: HourlyNotificationWork,
+  candidate: UnifiedNotifyCandidate,
+): Promise<void> {
+  if (candidate.kind === 'border') {
+    await work.markBorderNotified(
+      candidate.item.pairId,
+      candidate.item.side,
+      candidate.item.kind,
+      candidate.targetDay,
+    );
+    return;
+  }
+  await work.markBankruptNotified(candidate.item.cityId);
+}
+
 async function processSinglePlayerNotifications(params: {
   deps: OpsNotifyDeps;
   work: HourlyNotificationWork;
@@ -311,13 +351,28 @@ async function processSinglePlayerNotifications(params: {
 }): Promise<boolean> {
   const { deps, work, playerId, candidates, quotasByTemplate, beijingDate, nowMs } = params;
   if (!deps.quotaRepository || !deps.subscribeSender) return false;
-  const picked = selectEligibleCandidateForPlayer(candidates, quotasByTemplate, beijingDate);
+  const picked = selectEligibleCandidateForPlayer(
+    candidates,
+    quotasByTemplate,
+    deps.subscribeSender,
+    beijingDate,
+  );
   if (!picked) return false;
 
+  const claimRes = await deps.quotaRepository.claimDailyQuotaTx({
+    playerId,
+    template: picked.candidate.template,
+    beijingDate,
+    minRemaining: picked.minRemaining,
+    nowMs,
+  });
+  if (!claimRes.claimed) return false;
+
   const msg = buildSubscribeMessagePayload(picked.candidate);
+  const openid = decryptOpenidInMemory(deps.openidCipher, claimRes.openidEnc);
   const sendRes = await deps.subscribeSender.send({
     playerId,
-    openid: picked.quota.openid ?? null,
+    openid,
     template: picked.candidate.template,
     title: msg.title,
     detail: msg.detail,
@@ -330,24 +385,32 @@ async function processSinglePlayerNotifications(params: {
     return false;
   }
 
-  const consumed = await deps.quotaRepository.consumeQuotaOnSent({
-    playerId,
-    template: picked.candidate.template,
-    beijingDate,
-    nowMs,
-  });
-  if (!consumed) return false;
-  if (picked.candidate.kind === 'border') {
-    await work.markBorderNotified(
-      picked.candidate.item.pairId,
-      picked.candidate.item.side,
-      picked.candidate.item.kind,
-      picked.candidate.targetDay,
-    );
-  } else {
-    await work.markBankruptNotified(picked.candidate.item.cityId);
-  }
+  await markCandidateNotified(work, picked.candidate);
   return true;
+}
+
+async function runPlayerNotifyIsolated(params: {
+  deps: OpsNotifyDeps;
+  work: HourlyNotificationWork;
+  playerId: string;
+  candidates: readonly UnifiedNotifyCandidate[];
+  quotasByTemplate: ReadonlyMap<NotifyTemplate, NotifyQuotaDoc>;
+  beijingDate: string;
+  nowMs: number;
+}): Promise<boolean> {
+  try {
+    return await processSinglePlayerNotifications(params);
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'hourly_notify_player_failed',
+        playerId: params.playerId,
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return false;
+  }
 }
 
 async function loadQuotasByPlayerMap(
@@ -358,6 +421,36 @@ async function loadQuotasByPlayerMap(
     return new Map();
   }
   return groupQuotasByPlayer(await deps.quotaRepository.findByPlayers(playerIds));
+}
+
+async function runPlayerNotificationsStage(params: {
+  deps: OpsNotifyDeps;
+  work: HourlyNotificationWork;
+  beijingDate: string;
+  nowMs: number;
+  budgetDeadlineMs: number;
+}): Promise<{ sent: number; completed: boolean }> {
+  const { deps, work, beijingDate, nowMs, budgetDeadlineMs } = params;
+  const byPlayer = buildCandidatesByPlayer(work, nowMs);
+  const quotasByPlayer = await loadQuotasByPlayerMap(deps, Array.from(byPlayer.keys()));
+  const emptyQuotas = new Map<NotifyTemplate, NotifyQuotaDoc>();
+  let sent = 0;
+  for (const [playerId, candidates] of byPlayer) {
+    if (deps.now() >= budgetDeadlineMs) {
+      return { sent, completed: false };
+    }
+    const delivered = await runPlayerNotifyIsolated({
+      deps,
+      work,
+      playerId,
+      candidates,
+      quotasByTemplate: quotasByPlayer.get(playerId) ?? emptyQuotas,
+      beijingDate,
+      nowMs,
+    });
+    if (delivered) sent += 1;
+  }
+  return { sent, completed: true };
 }
 
 /** 每小时通知任务（北京时间小时游标幂等）：发保护期明天结束站内信 + 微信服务通知。 */
@@ -376,32 +469,22 @@ export async function executeHourlyNotifications(
   }
 
   const work = await loadWork(nowMs);
-  const protectionMailsSent = await deliverProtectionEndingMails(
+  const protectionRes = await deliverProtectionEndingMails(
     deps,
     work.protectionEndingCities,
     nowMs,
+    budgetDeadlineMs,
   );
+  const playerRes = protectionRes.completed
+    ? await runPlayerNotificationsStage({ deps, work, beijingDate, nowMs, budgetDeadlineMs })
+    : { sent: 0, completed: false };
 
-  let sentNotifications = 0;
-  const byPlayer = buildCandidatesByPlayer(work, nowMs);
-  const quotasByPlayer = await loadQuotasByPlayerMap(deps, Array.from(byPlayer.keys()));
-  const emptyQuotas = new Map<NotifyTemplate, NotifyQuotaDoc>();
-  for (const [playerId, candidates] of byPlayer) {
-    if (deps.now() >= budgetDeadlineMs) break;
-    const sent = await processSinglePlayerNotifications({
-      deps,
-      work,
-      playerId,
-      candidates,
-      quotasByTemplate: quotasByPlayer.get(playerId) ?? emptyQuotas,
-      beijingDate,
-      nowMs,
-    });
-    if (sent) sentNotifications += 1;
-  }
-
-  if (deps.switchRepository) {
+  if (playerRes.completed && deps.switchRepository) {
     await deps.switchRepository.setSwitch(HOURLY_NOTIFY_CURSOR_KEY, beijingHour, nowMs);
   }
-  return { skippedByCursor: false, sentNotifications, protectionMailsSent };
+  return {
+    skippedByCursor: false,
+    sentNotifications: playerRes.sent,
+    protectionMailsSent: protectionRes.sent,
+  };
 }

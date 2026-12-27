@@ -1,5 +1,7 @@
 import type { MailPayload, NotifyTemplate } from '@city-link/protocol';
 import type {
+  ClaimDailyQuotaInput,
+  ClaimDailyQuotaResult,
   JobDoc,
   JobKind,
   JobQueueRepository,
@@ -59,7 +61,18 @@ export function createMemoryJobQueueRepository(
   return {
     enqueueJob(job) {
       const existing = db.jobs.get(job.id);
-      if (existing) return Promise.resolve(cloneRecord(existing));
+      if (existing) {
+        if (job.kind === 'city_end' && existing.state === 'done') {
+          existing.state = 'pending';
+          existing.step = 0;
+          existing.payload = cloneRecord(job.payload);
+          existing.lease_until = 0;
+          existing.owner = null;
+          existing.retries = 0;
+          existing.updated_at = job.updated_at;
+        }
+        return Promise.resolve(cloneRecord(existing));
+      }
       const stored = cloneRecord(job);
       db.jobs.set(stored.id, stored);
       return Promise.resolve(cloneRecord(stored));
@@ -117,6 +130,12 @@ export function createMemoryOpsSwitchRepository(
     setSwitch(key, value, updatedAt) {
       db.opsSwitches.set(key, { key, value, updated_at: updatedAt });
       return Promise.resolve();
+    },
+    compareAndSetSwitch(key, expectedMatcher, nextValue, updatedAt) {
+      const current = db.opsSwitches.get(key)?.value;
+      if (!expectedMatcher(current)) return Promise.resolve(false);
+      db.opsSwitches.set(key, { key, value: cloneRecord(nextValue), updated_at: updatedAt });
+      return Promise.resolve(true);
     },
   };
 }
@@ -186,18 +205,19 @@ function makeQuotaId(playerId: string, template: NotifyTemplate): string {
   return `${playerId}_${template}`;
 }
 
+const ALL_NOTIFY_TEMPLATES: readonly NotifyTemplate[] = ['border_deadline', 'bankrupt_deadline'];
+
 function incrementQuotasInMemory(
   db: MemoryDatabase,
   params: {
     playerId: string;
     counts: Partial<Record<NotifyTemplate, number>>;
-    openid?: string | null;
+    openidEnc?: string | null;
     nowMs: number;
   },
 ) {
-  const { playerId, counts, openid, nowMs } = params;
-  const templates: readonly NotifyTemplate[] = ['border_deadline', 'bankrupt_deadline'];
-  for (const template of templates) {
+  const { playerId, counts, openidEnc, nowMs } = params;
+  for (const template of ALL_NOTIFY_TEMPLATES) {
     const delta = counts[template] ?? 0;
     if (delta <= 0) continue;
     const id = makeQuotaId(playerId, template);
@@ -205,7 +225,7 @@ function incrementQuotasInMemory(
     if (existing) {
       existing.remaining += delta;
       existing.updated_at = nowMs;
-      if (openid) existing.openid = openid;
+      if (openidEnc !== undefined) existing.openid_enc = openidEnc;
     } else {
       db.notifyQuotas.set(id, {
         id,
@@ -214,13 +234,38 @@ function incrementQuotasInMemory(
         remaining: delta,
         last_sent_beijing_date: null,
         updated_at: nowMs,
-        ...(openid ? { openid } : {}),
+        openid_enc: openidEnc ?? null,
       });
     }
   }
   return Array.from(db.notifyQuotas.values())
     .filter((doc) => doc.player_id === playerId)
     .map(cloneRecord);
+}
+
+function claimDailyQuotaInMemory(
+  db: MemoryDatabase,
+  input: ClaimDailyQuotaInput,
+): ClaimDailyQuotaResult {
+  for (const template of ALL_NOTIFY_TEMPLATES) {
+    const doc = db.notifyQuotas.get(makeQuotaId(input.playerId, template));
+    if (doc?.last_sent_beijing_date === input.beijingDate) {
+      return { claimed: false };
+    }
+  }
+  const target = db.notifyQuotas.get(makeQuotaId(input.playerId, input.template));
+  if (!target || target.remaining <= 0 || target.remaining < input.minRemaining) {
+    return { claimed: false };
+  }
+  const openidEnc = target.openid_enc;
+  const remainingAfter = target.remaining - 1;
+  target.remaining = remainingAfter;
+  target.last_sent_beijing_date = input.beijingDate;
+  target.updated_at = input.nowMs;
+  if (remainingAfter <= 0) {
+    target.openid_enc = null;
+  }
+  return { claimed: true, openidEnc, remainingAfter };
 }
 
 /** 内存版 wx_notify_quota 仓储。 */
@@ -244,18 +289,12 @@ export function createMemoryNotifyQuotaRepository(
       );
     },
     incrementQuotas: (input) => Promise.resolve(incrementQuotasInMemory(db, input)),
-    consumeQuotaOnSent({ playerId, template, beijingDate, nowMs }) {
-      const doc = db.notifyQuotas.get(makeQuotaId(playerId, template));
-      if (!doc || doc.remaining <= 0) return Promise.resolve(false);
-      doc.remaining -= 1;
-      doc.last_sent_beijing_date = beijingDate;
-      doc.updated_at = nowMs;
-      return Promise.resolve(true);
-    },
+    claimDailyQuotaTx: (input) => Promise.resolve(claimDailyQuotaInMemory(db, input)),
     zeroQuotaOnFailure(playerId, template, nowMs) {
       const doc = db.notifyQuotas.get(makeQuotaId(playerId, template));
       if (doc) {
         doc.remaining = 0;
+        doc.openid_enc = null;
         doc.updated_at = nowMs;
       }
       return Promise.resolve();
@@ -284,6 +323,9 @@ export function createMemoryWeChatSubscribeSender(): MemoryWeChatSubscribeSender
     },
     setFailTemplates(templates) {
       failTemplates = new Set(templates);
+    },
+    isConfigured() {
+      return mode !== 'skip';
     },
     send(input) {
       if (mode === 'skip') {

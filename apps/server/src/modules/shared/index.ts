@@ -19,3 +19,4 @@ export {
   toMailItem,
   type ServerMailDoc,
 } from './mail-helpers';
+export type { OpenidCipher } from './openid-crypto';

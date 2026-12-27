@@ -8,7 +8,7 @@ import type {
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
 import type { PlayerDoc } from '../../identity';
-import { AppError, type IdGenerator } from '../../shared';
+import { AppError, type IdGenerator, type OpenidCipher } from '../../shared';
 import type {
   CreateMailResult,
   JobDoc,
@@ -68,11 +68,13 @@ export interface BorderDeadlinesTickInput {
   nowMs: number;
   deadlinePaused: boolean;
   resumeDeltaMs: number;
+  resumePausedAt: number | null;
   budgetDeadlineMs: number;
 }
 
 export interface BorderDeadlinesTickOutcome {
   processedDeadlines: number;
+  resumeCompleted: boolean;
 }
 
 export interface TickHandlers {
@@ -108,6 +110,7 @@ export interface OpsServiceDependencies {
   mailRepository?: MailRepository;
   notifyQuotaRepository?: NotifyQuotaRepository;
   subscribeSender?: WeChatSubscribeSender;
+  openidCipher?: OpenidCipher;
   generateId?: IdGenerator;
   getPlayerMailVersion?: (cityId: string | null) => Promise<number>;
   bumpPlayerMailVersion?: (cityId: string | null) => Promise<number>;
@@ -394,23 +397,28 @@ async function runBorderDeadlinesStage(params: {
     ? (await params.switchRepository.getSwitch(PAUSE_BORDER_DEADLINES_KEY))?.value
     : undefined;
   const pauseState = parsePauseBorderDeadlinesSwitch(rawSwitch);
-  const resumeDeltaMs =
-    !pauseState.active && pauseState.pausedAt !== null
-      ? Math.max(0, params.nowMs - pauseState.pausedAt)
-      : 0;
+  const resumePausedAt = !pauseState.active ? pauseState.pausedAt : null;
+  const resumeDeltaMs = resumePausedAt !== null ? Math.max(0, params.nowMs - resumePausedAt) : 0;
   const outcome = await params.handlers.runBorderDeadlinesTick({
     nowMs: params.nowMs,
     deadlinePaused: pauseState.active,
     resumeDeltaMs,
+    resumePausedAt,
     budgetDeadlineMs: params.budgetDeadlineMs,
   });
-  if (!pauseState.active && pauseState.pausedAt !== null && params.switchRepository) {
-    await params.switchRepository.setSwitch(
+  if (resumePausedAt !== null && outcome.resumeCompleted && params.switchRepository) {
+    const cleared = await params.switchRepository.compareAndSetSwitch(
       PAUSE_BORDER_DEADLINES_KEY,
+      (currentValue) => {
+        const cur = parsePauseBorderDeadlinesSwitch(currentValue);
+        return !cur.active && cur.pausedAt === resumePausedAt;
+      },
       { active: false, pausedAt: null },
       params.nowMs,
     );
-    params.switchCache.delete(PAUSE_BORDER_DEADLINES_KEY);
+    if (cleared) {
+      params.switchCache.delete(PAUSE_BORDER_DEADLINES_KEY);
+    }
   }
   return outcome.processedDeadlines;
 }
@@ -588,6 +596,7 @@ export function createOpsService(deps: OpsServiceDependencies): OpsService {
   const notifyDeps: OpsNotifyDeps = {
     quotaRepository: deps.notifyQuotaRepository,
     subscribeSender: deps.subscribeSender,
+    openidCipher: deps.openidCipher,
     switchRepository,
     mailRepository,
     bumpPlayerMailVersion: mailDeps.bumpPlayerMailVersion,

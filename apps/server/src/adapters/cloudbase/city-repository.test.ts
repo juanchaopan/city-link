@@ -42,15 +42,19 @@ function readPath(doc: Record<string, unknown>, path: string): unknown {
   return cur;
 }
 
+function matchGtValue(actual: unknown, bound: unknown): boolean {
+  if (typeof actual === 'number' && typeof bound === 'number') return actual > bound;
+  if (typeof actual === 'string' && typeof bound === 'string') return actual > bound;
+  return false;
+}
+
 function matchCondValue(actual: unknown, expected: unknown): boolean {
   if (typeof expected !== 'object' || expected === null) return actual === expected;
   if ('$in' in expected) return (expected as { $in: unknown[] }).$in.includes(actual);
   if ('$lte' in expected) {
     return typeof actual === 'number' && actual <= (expected as { $lte: number }).$lte;
   }
-  if ('$gt' in expected) {
-    return typeof actual === 'number' && actual > (expected as { $gt: number }).$gt;
-  }
+  if ('$gt' in expected) return matchGtValue(actual, expected.$gt);
   if ('$neq' in expected) return actual !== expected.$neq;
   if ('$and' in expected) {
     return (expected as { $and: unknown[] }).$and.every((sub) => matchCondValue(actual, sub));
@@ -64,9 +68,20 @@ function matchWhere(doc: Record<string, unknown>, cond: Record<string, unknown>)
       if (!v.some((sub) => matchWhere(doc, sub as Record<string, unknown>))) return false;
       continue;
     }
+    if (k === '$and' && Array.isArray(v)) {
+      if (!v.every((sub) => matchWhere(doc, sub as Record<string, unknown>))) return false;
+      continue;
+    }
     if (!matchCondValue(readPath(doc, k), v)) return false;
   }
   return true;
+}
+
+function compareFieldValues(a: unknown, b: unknown): number {
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  const sa = typeof a === 'string' ? a : '';
+  const sb = typeof b === 'string' ? b : '';
+  return sa.localeCompare(sb);
 }
 
 vi.mock('wx-server-sdk', () => ({
@@ -85,14 +100,34 @@ vi.mock('wx-server-sdk', () => ({
       },
       collection: (name: string) => ({
         where: (cond: Record<string, unknown>) => {
+          const orders: { field: string; order: 'asc' | 'desc' }[] = [];
+          let limitCount = 1000;
           const query = {
-            orderBy: () => query,
-            limit: () => query,
+            orderBy: (field: string, order: 'asc' | 'desc') => {
+              orders.push({ field, order });
+              return query;
+            },
+            limit: (max: number) => {
+              limitCount = max;
+              return query;
+            },
             get: () => {
               if (cond._id && typeof cond._id === 'object' && '$in' in cond._id) {
                 mockDb.whereInCalls += 1;
               }
-              const data = Array.from(getTable(name).values()).filter((d) => matchWhere(d, cond));
+              const matched = Array.from(getTable(name).values()).filter((d) =>
+                matchWhere(d, cond),
+              );
+              if (orders.length > 0) {
+                matched.sort((a, b) => {
+                  for (const { field, order } of orders) {
+                    const diff = compareFieldValues(readPath(a, field), readPath(b, field));
+                    if (diff !== 0) return order === 'desc' ? -diff : diff;
+                  }
+                  return 0;
+                });
+              }
+              const data = matched.slice(0, limitCount);
               return Promise.resolve({ data: data.map((d) => ({ ...d })) });
             },
             update: ({ data }: { data: Record<string, unknown> }) => {
@@ -663,8 +698,66 @@ describe('云开发 city 仓储', () => {
       resolved_at: null,
     });
 
-    // 结束 p2_1：清理全部 side_b 工程字段、递增邻居 p1_1 ports_version、仅清 p2_1 的高速信不误清 p3_1 的铁路信
+    // 结束 p2_1：beginCityEndTransaction 仅原子更新 city 与 city_summary（不在事务外半截修改 border_pair），
+    // 且支持 borderExpiryGuard 事务内复核（side_b 为 frozen 时拒绝误杀）；随后由系统事务清理边界并保护新主线头信
+    expect(
+      await repo.beginCityEndTransaction('p2_1', 'border_deadline', 1_700_200_000_000, {
+        pairId: 'c_1_1_1_c_1_1_2',
+        kind: 'highway',
+        side: 'b',
+      }),
+    ).toBe(false);
+    expect(getTable('city').get('p2_1')).toMatchObject({ status: 'active' });
+
     expect(await repo.beginCityEndTransaction('p2_1', 'bankrupt', 1_700_000_300_000)).toBe(true);
+    expect(getTable('city').get('p2_1')).toMatchObject({ status: 'ending', sync_seq: 1 });
+    expect(getTable('city_summary').get('p2_1')).toMatchObject({ ended: true });
+
+    const beforeClean = await repo.findBorderPairById('c_1_1_1_c_1_1_2');
+    expect(beforeClean?.city_b).toBe('p2_1');
+    if (!beforeClean) return;
+    const cleanedRes = await repo.updateBorderPairSystemTx({
+      pairId: beforeClean.id,
+      expectedVersion: beforeClean.version,
+      nextPair: {
+        ...beforeClean,
+        city_b: null,
+        version: beforeClean.version + 1,
+        next_due_at: null,
+        ports: {
+          ...beforeClean.ports,
+          highway: {
+            cell: 100,
+            side_a: { head: 'highway', state: 'none', matched: true },
+            side_b: {
+              head: 'none',
+              state: 'none',
+              matched: false,
+              deadline: null,
+              connect_construction: null,
+              connect_finish: null,
+              cancelled_construction: null,
+            },
+          },
+        },
+      },
+      notifyCityIds: ['p1_1'],
+      resolveLineHeadMails: [
+        {
+          mailId: 'c_1_1_1_c_1_1_2_b_highway',
+          cityId: 'p2_1',
+          nowMs: 1_700_000_300_000,
+          detachOwner: true,
+        },
+        {
+          mailId: 'c_1_1_1_c_1_1_2_b_rail',
+          cityId: 'p2_1',
+          nowMs: 1_700_000_300_000,
+          detachOwner: true,
+        },
+      ],
+    });
+    expect(cleanedRes.status).toBe('committed');
     const endedPair = getTable('border_pair').get('c_1_1_1_c_1_1_2') as {
       city_b: string | null;
       version: number;
@@ -1070,5 +1163,101 @@ describe('云开发 city 仓储', () => {
     if (cityDoc) cityDoc.status = 'ending';
     await repo.markCityHistory('p1_1');
     expect(getTable('city').get('p1_1')).toMatchObject({ status: 'history', end_step: 6 });
+  });
+
+  it('CloudBase 并发与大批量加固：running 下推分页、findCitiesByIds 分片、markBorderPortNotified 冲突重试增 version、释放位置原子减 region.city_count', async () => {
+    const repo = createCloudbaseCityRepository();
+
+    // 1. 1100 条 waiting + 1050 条 running（含相同 next_due_at 同刻并列）：_.or 下推与 (next_due_at, _id) 游标分页不丢任何一条 running
+    for (let i = 0; i < 1_100; i += 1) {
+      const id = `wait_${String(i).padStart(4, '0')}`;
+      getTable('border_pair').set(id, {
+        _id: id,
+        slot_a: `sa_${String(i)}`,
+        slot_b: `sb_${String(i)}`,
+        city_a: `ca_${String(i)}`,
+        city_b: `cb_${String(i)}`,
+        version: 1,
+        next_due_at: 1_000 + i,
+        ports: {
+          highway: {
+            cell: 60,
+            side_a: { head: 'none', state: 'waiting', matched: false },
+            side_b: { head: 'highway', state: 'connected', matched: true },
+          },
+        },
+      });
+    }
+    for (let i = 0; i < 1_050; i += 1) {
+      const id = `run_${String(i).padStart(4, '0')}`;
+      const due = i < 50 ? 2_000 : 2_000 + Math.floor(i / 5);
+      getTable('border_pair').set(id, {
+        _id: id,
+        slot_a: `rsa_${String(i)}`,
+        slot_b: `rsb_${String(i)}`,
+        city_a: `rca_${String(i)}`,
+        city_b: `rcb_${String(i)}`,
+        version: 1,
+        next_due_at: due,
+        ports: {
+          rail: {
+            cell: 90,
+            side_a: { head: 'rail', state: 'connected', matched: true },
+            side_b: { head: 'none', state: 'running', deadline: due - 3_600_000, matched: false },
+          },
+        },
+      });
+    }
+    const runningPairs = await repo.listRunningBorderPairs();
+    expect(runningPairs).toHaveLength(1_050);
+    expect(runningPairs.every((p) => p.id.startsWith('run_'))).toBe(true);
+
+    // 2. findCitiesByIds 超过 100 个 ID 自动按每批 <=100 分片查询并完整返回
+    const cityIds: string[] = [];
+    for (let i = 0; i < 235; i += 1) {
+      const id = `batch_city_${String(i)}`;
+      cityIds.push(id);
+      getTable('city').set(id, {
+        _id: id,
+        ...sampleTxInput(`bp_${String(i)}`, `bs_${String(i)}`).city,
+      });
+    }
+    mockDb.whereInCalls = 0;
+    const loadedCities = await repo.findCitiesByIds(cityIds);
+    expect(loadedCities).toHaveLength(235);
+    expect(mockDb.whereInCalls).toBe(3);
+
+    // 3. markBorderPortNotified 事务冲突重试且递增 version
+    mockDb.txConflictsRemaining = 2;
+    await repo.markBorderPortNotified({
+      pairId: 'run_0000',
+      kind: 'rail',
+      side: 'b',
+      notifiedDay: 3,
+    });
+    const marked = await repo.findBorderPairById('run_0000');
+    expect(marked?.ports.rail?.side_b.notified).toBe(3);
+    expect(marked?.version).toBe(2);
+
+    // 4. releaseEndedCitySlotAndPlayer 原子释放位置 + 满员地区减 city_count 恢复 open + 重入幂等不重复扣减
+    getTable('region').set('c_1_9', { _id: 'c_1_9', state: 'full', city_count: 16 });
+    getTable('slot').set('c_1_9_1', { _id: 'c_1_9_1', city_id: 'p9_1', free: false });
+    getTable('player').set('p9', { _id: 'p9', city_id: 'p9_1' });
+    const rel1 = await repo.releaseEndedCitySlotAndPlayer({
+      cityId: 'p9_1',
+      slotId: 'c_1_9_1',
+      playerId: 'p9',
+      regionId: 'c_1_9',
+    });
+    expect(rel1).toEqual({ slotReleased: true });
+    expect(getTable('region').get('c_1_9')).toMatchObject({ state: 'open', city_count: 15 });
+    const rel2 = await repo.releaseEndedCitySlotAndPlayer({
+      cityId: 'p9_1',
+      slotId: 'c_1_9_1',
+      playerId: 'p9',
+      regionId: 'c_1_9',
+    });
+    expect(rel2).toEqual({ slotReleased: false });
+    expect(getTable('region').get('c_1_9')).toMatchObject({ state: 'open', city_count: 15 });
   });
 });

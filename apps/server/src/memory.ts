@@ -5,6 +5,7 @@ import {
   type MemoryModeratorMode,
 } from './adapters/memory/content-moderator';
 import { memoryHashOpenid } from './adapters/memory/hash-openid';
+import { createMemoryOpenidCipher } from './adapters/memory/openid-crypto';
 import { createMemoryIdGenerator } from './adapters/memory/id-generator';
 import { createMemoryIdentityRepository } from './adapters/memory/identity-repository';
 import {
@@ -122,6 +123,7 @@ function createMemoryAppWithAdapters(
     mailRepository: createMemoryMailRepository(db),
     notifyQuotaRepository: createMemoryNotifyQuotaRepository(db),
     subscribeSender,
+    openidCipher: createMemoryOpenidCipher(),
     conflictRetryDelayMs: options.conflictRetryDelayMs,
   });
   return { app, moderator, terrainStorage, verifiedStorage, subscribeSender };

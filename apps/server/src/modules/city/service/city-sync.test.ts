@@ -700,6 +700,7 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
     expect(server.database.cities.get(b.cityId)?.status).toBe('ending');
     expect(server.database.cities.get(b.cityId)?.sync_seq).toBe(1);
     expect(server.database.citySummaries.get(b.cityId)?.ended).toBe(true);
+    await server.app.city.runCityEnd(b.cityId, 'border_deadline');
     expect(
       Array.from(server.database.mails.values()).filter((m) => m.player_id === b.playerId),
     ).toHaveLength(0);

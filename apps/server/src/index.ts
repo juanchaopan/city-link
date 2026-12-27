@@ -2,6 +2,7 @@ import { currentCallContext, type CloudCallContext } from './adapters/cloudbase/
 import { createCloudbaseCityRepository } from './adapters/cloudbase/city-repository';
 import { createCloudbaseContentModerator } from './adapters/cloudbase/content-moderator';
 import { createCloudbaseOpenidHasher } from './adapters/cloudbase/hash-openid';
+import { createCloudbaseOpenidCipher } from './adapters/cloudbase/openid-crypto';
 import { cloudbaseGenerateId } from './adapters/cloudbase/id-generator';
 import { createCloudbaseIdentityRepository } from './adapters/cloudbase/identity-repository';
 import {
@@ -55,6 +56,7 @@ const app = createGameApp({
   mailRepository: createCloudbaseMailRepository(),
   notifyQuotaRepository: createCloudbaseNotifyQuotaRepository(),
   subscribeSender: createCloudbaseWeChatSubscribeSender(),
+  openidCipher: createCloudbaseOpenidCipher(),
 });
 
 async function runTickSafely(requestId: string) {

@@ -6,6 +6,7 @@ import {
   isConnectHeadAllowedForNeighbor,
   isDeadlineExpiredAfterGrace,
   isNeighborRequestingUs,
+  oppositeEdge,
   type BorderPortConnectivityQuery,
   type BorderPortMatchItem,
   type MainRoadComponentsResult,
@@ -14,6 +15,7 @@ import {
 import type { RegionNeighborSlot, WorldService } from '../../world';
 import type {
   ApplyBorderPairMutationTxInput,
+  BorderExpiryGuard,
   BorderPairDoc,
   BorderPortDoc,
   BorderPortSideDoc,
@@ -24,6 +26,7 @@ import type {
 import {
   applyPortSideConnected,
   applyPortSideUnfrozen,
+  buildLegacyStubStartedMailIfNeeded,
   evaluateSideDeadlineStart,
   getSideDoc,
   otherSideOf,
@@ -32,11 +35,14 @@ import {
   startSideDeadlineIfReady,
 } from './city-border-helpers';
 
+const HOUR_MS = 3_600_000;
+
 /** 同步第 7 步重判生成的单接口状态迁移计划（在盖章后第 13 步原子落库）。 */
 export interface PlannedBorderRecheckMutation {
   pairId: string;
   kind: BorderPortKind;
   side: 'a' | 'b';
+  edge?: EdgeDirection;
   action:
     | 'complete_frozen'
     | 'unfreeze_cancelled'
@@ -52,6 +58,7 @@ export interface PlannedBorderRecheckMutation {
 
 export interface RecheckCityBorderPortsOutcome {
   portExpired: boolean;
+  expiredPort: BorderExpiryGuard | null;
   mutations: PlannedBorderRecheckMutation[];
 }
 
@@ -127,7 +134,58 @@ function classifyWaitingSide(
     nowMs,
   });
   if (!startRes.ready && startRes.state !== 'queued') return null;
-  return { pairId: ctx.pair.id, kind: ctx.kind, side: ctx.side, action: 'start_waiting' };
+  return {
+    pairId: ctx.pair.id,
+    kind: ctx.kind,
+    side: ctx.side,
+    edge: ctx.edge,
+    action: 'start_waiting',
+  };
+}
+
+function isEarlierQueuedPort(
+  next: { ctx: PortPairContext; since: number },
+  current: { ctx: PortPairContext; since: number } | null,
+): boolean {
+  if (!current) return true;
+  if (next.since !== current.since) return next.since < current.since;
+  if (next.ctx.pair.id !== current.ctx.pair.id) return next.ctx.pair.id < current.ctx.pair.id;
+  return next.ctx.kind < current.ctx.kind;
+}
+
+function findEarliestReadyQueuedKey(
+  contexts: readonly PortPairContext[],
+  city: CityDoc,
+  nowMs: number,
+): string | null {
+  if (city.running_port !== null) return null;
+  let best: { ctx: PortPairContext; since: number } | null = null;
+  for (const ctx of contexts) {
+    const ourDoc = getSideDoc(ctx.port, ctx.side);
+    if (ourDoc.state !== 'queued') continue;
+    const otherDoc = getSideDoc(ctx.port, otherSideOf(ctx.side));
+    const requesting = isNeighborRequestingUs({
+      hasNeighborCity: ctx.neighborCity?.status === 'active',
+      neighborHead: otherDoc.head,
+      everConnected: Boolean(ctx.port.ever_connected),
+    });
+    if (!requesting) continue;
+    const startRes = evaluateSideDeadlineStart({
+      pairId: ctx.pair.id,
+      kind: ctx.kind,
+      side: ctx.side,
+      targetDoc: ourDoc,
+      requesterDoc: otherDoc,
+      targetCity: city,
+      nowMs,
+    });
+    if (!startRes.ready) continue;
+    const candidate = { ctx, since: ourDoc.since ?? 0 };
+    if (isEarlierQueuedPort(candidate, best)) {
+      best = candidate;
+    }
+  }
+  return best ? `${best.ctx.pair.id}:${best.ctx.kind}` : null;
 }
 
 function classifyMatchedSide(params: {
@@ -232,37 +290,91 @@ function isRunningPortExpiredInRecheck(
   );
 }
 
+function classifyWaitingOrQueuedRecheck(params: {
+  ctx: PortPairContext;
+  city: CityDoc;
+  ourDoc: BorderPortSideDoc;
+  state: string;
+  promoteQueuedKey: string | null;
+  nowMs: number;
+}): PlannedBorderRecheckMutation | null {
+  const { ctx, city, ourDoc, state, promoteQueuedKey, nowMs } = params;
+  if (state === 'waiting') {
+    return classifyWaitingSide(ctx, city, ourDoc, nowMs);
+  }
+  if (state === 'queued' && promoteQueuedKey === `${ctx.pair.id}:${ctx.kind}`) {
+    return {
+      pairId: ctx.pair.id,
+      kind: ctx.kind,
+      side: ctx.side,
+      edge: ctx.edge,
+      action: 'start_waiting',
+    };
+  }
+  return null;
+}
+
+function withEdgeMutation(
+  mutation: PlannedBorderRecheckMutation | null,
+  edge: EdgeDirection,
+): { expiredPort: BorderExpiryGuard | null; mutation: PlannedBorderRecheckMutation | null } {
+  return { expiredPort: null, mutation: mutation ? { ...mutation, edge } : null };
+}
+
 function classifySinglePortForRecheck(params: {
   ctx: PortPairContext;
   city: CityDoc;
   matchItem: BorderPortMatchItem | undefined;
   mainRoadComponents: MainRoadComponentsResult;
   frozenCtx: FrozenRecheckContext;
+  promoteQueuedKey: string | null;
   deadlinePaused: boolean;
   nowMs: number;
-}): { expired: boolean; mutation: PlannedBorderRecheckMutation | null } {
-  const { ctx, city, matchItem, mainRoadComponents, frozenCtx, deadlinePaused, nowMs } = params;
+}): { expiredPort: BorderExpiryGuard | null; mutation: PlannedBorderRecheckMutation | null } {
+  const {
+    ctx,
+    city,
+    matchItem,
+    mainRoadComponents,
+    frozenCtx,
+    promoteQueuedKey,
+    deadlinePaused,
+    nowMs,
+  } = params;
   const ourDoc = getSideDoc(ctx.port, ctx.side);
   const state = ourDoc.state ?? 'none';
 
   if (state === 'frozen') {
-    return { expired: false, mutation: classifyFrozenSide(ctx, ourDoc, frozenCtx, nowMs) };
+    return withEdgeMutation(classifyFrozenSide(ctx, ourDoc, frozenCtx, nowMs), ctx.edge);
   }
   if (isRunningPortExpiredInRecheck(state, ourDoc, deadlinePaused, nowMs)) {
-    return { expired: true, mutation: null };
+    return {
+      expiredPort: {
+        pairId: ctx.pair.id,
+        kind: ctx.kind,
+        side: ctx.side,
+        minGraceExpiredAtMs: (ourDoc.deadline ?? nowMs) + HOUR_MS,
+      },
+      mutation: null,
+    };
   }
-  if (state === 'waiting') {
-    const startMut = classifyWaitingSide(ctx, city, ourDoc, nowMs);
-    if (startMut) return { expired: false, mutation: startMut };
-  }
+  const startMut = classifyWaitingOrQueuedRecheck({
+    ctx,
+    city,
+    ourDoc,
+    state,
+    promoteQueuedKey,
+    nowMs,
+  });
+  if (startMut) return { expiredPort: null, mutation: startMut };
   // 本侧新建边界干线仍在工期内时，跳过断联重判，避免完工前误判为拆除
   if (ourDoc.matched && (ourDoc.head_since ?? 0) > nowMs) {
-    return { expired: false, mutation: null };
+    return { expiredPort: null, mutation: null };
   }
-  return {
-    expired: false,
-    mutation: classifyUnmatchedOrMatchedSide({ ctx, ourDoc, matchItem, mainRoadComponents }),
-  };
+  return withEdgeMutation(
+    classifyUnmatchedOrMatchedSide({ ctx, ourDoc, matchItem, mainRoadComponents }),
+    ctx.edge,
+  );
 }
 
 function resolvePairNeighborMeta(
@@ -395,8 +507,10 @@ function evaluateRecheckContexts(params: {
   });
   const getConstructingPorts = createLazyConstructingMatcher(nextVerifiedState, queries);
   const aliveConstructionIds = new Set(nextVerifiedState.constructions.map((c) => c.id));
+  const promoteQueuedKey = findEarliestReadyQueuedKey(contexts, city, serverNow);
+  const queuedPromotions: PlannedBorderRecheckMutation[] = [];
   const mutations: PlannedBorderRecheckMutation[] = [];
-  let portExpired = false;
+  let expiredPort: BorderExpiryGuard | null = null;
   for (let i = 0; i < contexts.length; i += 1) {
     const ctx = contexts[i];
     if (!ctx) continue;
@@ -412,13 +526,24 @@ function evaluateRecheckContexts(params: {
         matchItem,
         getConstructingMatch: () => getConstructingPorts()[i],
       },
+      promoteQueuedKey,
       deadlinePaused,
       nowMs: serverNow,
     });
-    if (outcome.expired) portExpired = true;
-    if (outcome.mutation) mutations.push(outcome.mutation);
+    if (outcome.expiredPort && !expiredPort) expiredPort = outcome.expiredPort;
+    if (outcome.mutation) {
+      if (promoteQueuedKey === `${ctx.pair.id}:${ctx.kind}`) {
+        queuedPromotions.push(outcome.mutation);
+      } else {
+        mutations.push(outcome.mutation);
+      }
+    }
   }
-  return { portExpired, mutations };
+  return {
+    portExpired: expiredPort !== null,
+    expiredPort,
+    mutations: [...queuedPromotions, ...mutations],
+  };
 }
 
 /** 同步第 7 步只读重判本城全部关联接口（无接口时零额外 slot 查询）。 */
@@ -436,7 +561,7 @@ export async function recheckAllCityBorderPorts(params: {
   const pairs = params.loadCityBorderPairs
     ? await params.loadCityBorderPairs()
     : await params.repository.listBorderPairsByCity(params.city.id);
-  if (pairs.length === 0) return { portExpired: false, mutations: [] };
+  if (pairs.length === 0) return { portExpired: false, expiredPort: null, mutations: [] };
 
   const [neighborSlots, neighborCityById] = await Promise.all([
     params.world.getRegionNeighborSlots(params.city.slot_id),
@@ -457,7 +582,7 @@ export async function recheckAllCityBorderPorts(params: {
     neighborCityById,
     skipKeys,
   });
-  if (contexts.length === 0) return { portExpired: false, mutations: [] };
+  if (contexts.length === 0) return { portExpired: false, expiredPort: null, mutations: [] };
 
   return evaluateRecheckContexts({
     contexts,
@@ -507,6 +632,7 @@ function buildRecheckConnectedTx(params: {
     port,
     city,
     neighborCity,
+    neighborEdge: mutation.edge ? oppositeEdge(mutation.edge) : null,
     noticeSuffix: String(expectedSyncSeq),
     nowMs,
     detectedHead: mutation.detectedHead,
@@ -592,6 +718,35 @@ function applyDisconnectOrStartState(params: {
   });
 }
 
+function buildStartWaitingLegacyNotice(params: {
+  pairId: string;
+  mutation: PlannedBorderRecheckMutation;
+  port: BorderPortDoc;
+  city: CityDoc;
+  nowMs: number;
+}) {
+  const { pairId, mutation, port, city, nowMs } = params;
+  const ourDoc = getSideDoc(port, mutation.side);
+  if (
+    mutation.action !== 'start_waiting' ||
+    ourDoc.state !== 'running' ||
+    ourDoc.deadline == null
+  ) {
+    return null;
+  }
+  return buildLegacyStubStartedMailIfNeeded({
+    pairId,
+    side: mutation.side,
+    kind: mutation.kind,
+    cell: port.cell,
+    deadline: ourDoc.deadline,
+    edge: mutation.edge ?? null,
+    city,
+    otherDoc: getSideDoc(port, otherSideOf(mutation.side)),
+    nowMs,
+  });
+}
+
 function buildRecheckDisconnectOrStartTx(params: {
   existingPair: BorderPairDoc;
   mutation: PlannedBorderRecheckMutation;
@@ -615,6 +770,13 @@ function buildRecheckDisconnectOrStartTx(params: {
     neighborCity,
     nowMs,
   });
+  const noticeMail = buildStartWaitingLegacyNotice({
+    pairId: existingPair.id,
+    mutation,
+    port,
+    city,
+    nowMs,
+  });
   nextPair.next_due_at = recomputePairNextDueAtForSide(
     nextPair,
     mutation.side,
@@ -631,6 +793,7 @@ function buildRecheckDisconnectOrStartTx(params: {
       nextPair,
       notifyCityId: neighborCity?.status === 'active' ? neighborCity.id : null,
       lineHeadMail: started.lineHeadMail,
+      noticeMail,
       runningPortUpdate: started.runningPortUpdate,
     },
     promoteCityId: null,

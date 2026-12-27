@@ -121,7 +121,9 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
         allowedCellRanges: [],
       }),
     ),
-    runBorderDeadlinesTick: vi.fn(() => Promise.resolve({ processedDeadlines: 0 })),
+    runBorderDeadlinesTick: vi.fn(() =>
+      Promise.resolve({ processedDeadlines: 0, resumeCompleted: true }),
+    ),
     runCityEnd: vi.fn(() => Promise.resolve()),
     loadHourlyNotificationWork: vi.fn(),
     assertCityOwnership: vi.fn(),

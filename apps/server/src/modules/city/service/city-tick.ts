@@ -17,6 +17,7 @@ import type {
   BorderPortSideDoc,
   CityDoc,
   CityRepository,
+  ResolveLineHeadMailSpec,
   RunningPortRef,
   VerifiedDataStorage,
 } from '../repository/city-repository';
@@ -24,14 +25,17 @@ import {
   applyPortSideConnected,
   applyPortSideStarted,
   applyPortSideUnfrozen,
+  buildLegacyStubStartedMailIfNeeded,
   buildNoticeMail,
   evaluateSideDeadlineStart,
   getSideDoc,
   isSameRunningPortRef,
+  makeLineHeadMailId,
   otherSideOf,
   promoteNextQueuedPortForCity,
   recomputePairNextDueAt,
   recomputePairNextDueAtForSide,
+  resolvePairRecipientEdge,
 } from './city-border-helpers';
 
 const MAX_DUE_PAIRS_PER_TICK = 50;
@@ -100,14 +104,15 @@ async function extendSingleRunningPairWithRetry(params: {
   initialPair: BorderPairDoc;
   cityById: ReadonlyMap<string, CityDoc>;
   deltaMs: number;
+  pausedAt: number;
   nowMs: number;
-}): Promise<boolean> {
-  const { repository, initialPair, cityById, deltaMs, nowMs } = params;
+}): Promise<'extended' | 'skipped' | 'exhausted'> {
+  const { repository, initialPair, cityById, deltaMs, pausedAt, nowMs } = params;
   for (let attempt = 0; attempt < MAX_SYSTEM_TX_RETRIES; attempt += 1) {
     const pair = attempt === 0 ? initialPair : await repository.findBorderPairById(initialPair.id);
-    if (!pair) return false;
+    if (!pair || pair.last_resume_paused_at === pausedAt) return 'skipped';
     const nextPair = structuredClone(pair);
-    if (!addDeltaToRunningSides(nextPair, deltaMs)) return false;
+    if (!addDeltaToRunningSides(nextPair, deltaMs)) return 'skipped';
 
     const [cityA, cityB] = await resolvePairCitiesForExtend(
       repository,
@@ -115,6 +120,7 @@ async function extendSingleRunningPairWithRetry(params: {
       cityById,
       attempt === 0,
     );
+    nextPair.last_resume_paused_at = pausedAt;
     nextPair.version = pair.version + 1;
     nextPair.next_due_at = recomputePairNextDueAt(nextPair, cityA, cityB, nowMs);
     const res = await repository.updateBorderPairSystemTx({
@@ -122,39 +128,48 @@ async function extendSingleRunningPairWithRetry(params: {
       expectedVersion: pair.version,
       nextPair,
     });
-    if (res.status === 'committed') return true;
+    if (res.status === 'committed') return 'extended';
   }
-  return false;
+  return 'exhausted';
 }
 
-async function extendAllRunningBorderDeadlines(
-  repository: CityRepository,
-  deltaMs: number,
-  nowMs: number,
-): Promise<number> {
-  if (deltaMs <= 0) return 0;
-  const pairs = await repository.listRunningBorderPairs();
-  if (pairs.length === 0) return 0;
-  const cityById = await loadCitiesMapForPairs(repository, pairs);
+async function extendAllRunningBorderDeadlines(params: {
+  repository: CityRepository;
+  deltaMs: number;
+  pausedAt: number | null;
+  nowMs: number;
+  budgetDeadlineMs: number;
+  nowFn: () => number;
+}): Promise<{ extended: number; completed: boolean }> {
+  const { repository, deltaMs, pausedAt, nowMs, budgetDeadlineMs, nowFn } = params;
+  if (deltaMs <= 0 || pausedAt === null) return { extended: 0, completed: true };
+  const allPairs = await repository.listRunningBorderPairs();
+  const pendingPairs = allPairs.filter((pair) => pair.last_resume_paused_at !== pausedAt);
+  if (pendingPairs.length === 0) return { extended: 0, completed: true };
+  const cityById = await loadCitiesMapForPairs(repository, pendingPairs);
   let extended = 0;
-  for (const pair of pairs) {
-    if (
-      await extendSingleRunningPairWithRetry({
-        repository,
-        initialPair: pair,
-        cityById,
-        deltaMs,
-        nowMs,
-      })
-    ) {
-      extended += 1;
+  let allCompleted = true;
+  for (const pair of pendingPairs) {
+    if (nowFn() >= budgetDeadlineMs) {
+      return { extended, completed: false };
     }
+    const outcome = await extendSingleRunningPairWithRetry({
+      repository,
+      initialPair: pair,
+      cityById,
+      deltaMs,
+      pausedAt,
+      nowMs,
+    });
+    if (outcome === 'extended') extended += 1;
+    else if (outcome === 'exhausted') allCompleted = false;
   }
-  return extended;
+  return { extended, completed: allCompleted };
 }
 
 interface TickSideParams {
   repository: CityRepository;
+  world: WorldService;
   pair: BorderPairDoc;
   kind: BorderPortKind;
   side: 'a' | 'b';
@@ -172,12 +187,16 @@ interface TickSideOutcome {
 const NO_TICK_ACTION: TickSideOutcome = { acted: false };
 
 async function completeFrozenPortInTick(params: TickSideParams): Promise<TickSideOutcome> {
-  const { repository, pair, kind, side, city, neighborCity, cityById, nowMs } = params;
+  const { repository, world, pair, kind, side, city, neighborCity, cityById, nowMs } = params;
   const nextPair = structuredClone(pair);
   nextPair.version = pair.version + 1;
   const nextPort = nextPair.ports[kind];
   if (!nextPort) return NO_TICK_ACTION;
 
+  const neighborEdge =
+    neighborCity?.status === 'active'
+      ? await resolvePairRecipientEdge(world, pair, otherSideOf(side))
+      : null;
   const effects = applyPortSideConnected({
     pairId: pair.id,
     kind,
@@ -185,6 +204,7 @@ async function completeFrozenPortInTick(params: TickSideParams): Promise<TickSid
     port: nextPort,
     city,
     neighborCity,
+    neighborEdge,
     noticeSuffix: String(nowMs),
     nowMs,
   });
@@ -207,7 +227,7 @@ async function completeFrozenPortInTick(params: TickSideParams): Promise<TickSid
     cityById.set(city.id, { ...city, running_port: effects.runningPortUpdate.nextRunningPort });
   }
   if (effects.promoteCityId) {
-    await promoteNextQueuedPortForCity(repository, effects.promoteCityId, nowMs);
+    await promoteNextQueuedPortForCity(repository, effects.promoteCityId, nowMs, world);
     const refreshed = await repository.findCityById(city.id);
     if (refreshed) cityById.set(city.id, refreshed);
   }
@@ -215,7 +235,7 @@ async function completeFrozenPortInTick(params: TickSideParams): Promise<TickSid
 }
 
 async function unfreezeTimedOutPortInTick(params: TickSideParams): Promise<TickSideOutcome> {
-  const { repository, pair, kind, side, city, neighborCity, cityById, nowMs } = params;
+  const { repository, world, pair, kind, side, city, neighborCity, cityById, nowMs } = params;
   const nextPair = structuredClone(pair);
   nextPair.version = pair.version + 1;
   const nextPort = nextPair.ports[kind];
@@ -249,7 +269,7 @@ async function unfreezeTimedOutPortInTick(params: TickSideParams): Promise<TickS
     });
   }
   if (unfrozen.effects.promoteCityId) {
-    await promoteNextQueuedPortForCity(repository, unfrozen.effects.promoteCityId, nowMs);
+    await promoteNextQueuedPortForCity(repository, unfrozen.effects.promoteCityId, nowMs, world);
     const refreshed = await repository.findCityById(city.id);
     if (refreshed) cityById.set(city.id, refreshed);
   }
@@ -270,36 +290,22 @@ async function handleFrozenPortInTick(params: TickSideParams): Promise<TickSideO
   return NO_TICK_ACTION;
 }
 
-function buildLegacyStubNoticeForTick(params: {
-  pairId: string;
-  side: 'a' | 'b';
-  kind: BorderPortKind;
-  cell: number;
-  deadline: number;
-  city: CityDoc;
-  otherDoc: BorderPortSideDoc;
-  nowMs: number;
-}) {
-  const { pairId, side, kind, cell, deadline, city, otherDoc, nowMs } = params;
-  const isLegacyStub = otherDoc.head_since == null || otherDoc.head_since < city.created_at;
-  if (!isLegacyStub) return null;
-  return {
-    mail: buildNoticeMail({
-      id: `legacy_stub_${pairId}_${side}_${kind}_${city.id}`,
-      recipientCity: city,
-      kind: 'legacy_stub_started',
-      payload: { pairId, kind, side, cell, deadline },
-      nowMs,
-    }),
-    recipientCityId: city.id,
-  };
-}
-
 async function commitStartedPortInTick(
   params: TickSideParams & { startAt: number; otherDoc: BorderPortSideDoc },
 ): Promise<TickSideOutcome> {
-  const { repository, pair, kind, side, city, neighborCity, cityById, nowMs, startAt, otherDoc } =
-    params;
+  const {
+    repository,
+    world,
+    pair,
+    kind,
+    side,
+    city,
+    neighborCity,
+    cityById,
+    nowMs,
+    startAt,
+    otherDoc,
+  } = params;
   const nextPair = structuredClone(pair);
   nextPair.version = pair.version + 1;
   const nextPort = nextPair.ports[kind];
@@ -314,6 +320,7 @@ async function commitStartedPortInTick(
     startAt,
     nowMs,
   });
+  const edge = await resolvePairRecipientEdge(world, pair, side);
   nextPair.next_due_at = recomputePairNextDueAtForSide(nextPair, side, city, neighborCity, nowMs);
 
   const res = await repository.updateBorderPairSystemTx({
@@ -322,12 +329,13 @@ async function commitStartedPortInTick(
     nextPair,
     notifyCityIds: [city.id],
     lineHeadMail: started.lineHeadMail,
-    noticeMail: buildLegacyStubNoticeForTick({
+    noticeMail: buildLegacyStubStartedMailIfNeeded({
       pairId: pair.id,
       side,
       kind,
       cell: nextPort.cell,
       deadline: started.deadline,
+      edge,
       city,
       otherDoc,
       nowMs,
@@ -406,10 +414,17 @@ async function handleExpiredRunningPortInTick(
     return NO_TICK_ACTION;
   }
 
+  await deps.ops.enqueueCityEndJob(sideParams.city.id, 'border_deadline');
   const began = await deps.repository.beginCityEndTransaction(
     sideParams.city.id,
     'border_deadline',
     sideParams.nowMs,
+    {
+      pairId: sideParams.pair.id,
+      kind: sideParams.kind,
+      side: sideParams.side,
+      minGraceExpiredAtMs: ourDoc.deadline + HOUR_MS,
+    },
   );
   if (!began) return NO_TICK_ACTION;
   sideParams.cityById.set(sideParams.city.id, {
@@ -417,7 +432,6 @@ async function handleExpiredRunningPortInTick(
     status: 'ending',
     running_port: null,
   });
-  await deps.ops.enqueueCityEndJob(sideParams.city.id, 'border_deadline');
   const refreshedPair = await deps.repository.findBorderPairById(sideParams.pair.id);
   return { acted: true, nextPair: refreshedPair ?? sideParams.pair };
 }
@@ -465,7 +479,17 @@ async function processDuePortSide(params: {
 
   return dispatchDuePortSideAction(
     deps,
-    { repository: deps.repository, pair, kind, side, city, neighborCity, cityById, nowMs },
+    {
+      repository: deps.repository,
+      world: deps.world,
+      pair,
+      kind,
+      side,
+      city,
+      neighborCity,
+      cityById,
+      nowMs,
+    },
     ourDoc,
     deadlinePaused,
   );
@@ -501,19 +525,50 @@ async function processSingleDuePair(params: {
   return processed;
 }
 
+async function healIdleCitiesQueuedPortsInTick(params: {
+  deps: CityTickDeps;
+  cityById: ReadonlyMap<string, CityDoc>;
+  nowMs: number;
+  budgetDeadlineMs: number;
+}): Promise<number> {
+  let promoted = 0;
+  for (const city of params.cityById.values()) {
+    if (params.deps.now() >= params.budgetDeadlineMs) break;
+    if (city.status !== 'active' || city.running_port !== null) continue;
+    if (
+      await promoteNextQueuedPortForCity(
+        params.deps.repository,
+        city.id,
+        params.nowMs,
+        params.deps.world,
+      )
+    ) {
+      promoted += 1;
+    }
+  }
+  return promoted;
+}
+
 /** `tick` 第 1 步：补回暂停时长并按 `next_due_at` 扫描推进接口期限（完工、超时、启动、宽限到期）。 */
 export async function executeBorderDeadlinesTick(
   deps: CityTickDeps,
   input: BorderDeadlinesTickInput,
 ): Promise<BorderDeadlinesTickOutcome> {
   let processedDeadlines = 0;
-  if (input.resumeDeltaMs > 0) {
-    processedDeadlines += await extendAllRunningBorderDeadlines(
-      deps.repository,
-      input.resumeDeltaMs,
-      input.nowMs,
-    );
+  let resumeCompleted = true;
+  if (input.resumeDeltaMs > 0 && input.resumePausedAt !== null) {
+    const resumeOutcome = await extendAllRunningBorderDeadlines({
+      repository: deps.repository,
+      deltaMs: input.resumeDeltaMs,
+      pausedAt: input.resumePausedAt,
+      nowMs: input.nowMs,
+      budgetDeadlineMs: input.budgetDeadlineMs,
+      nowFn: deps.now,
+    });
+    processedDeadlines += resumeOutcome.extended;
+    resumeCompleted = resumeOutcome.completed;
   }
+  const effectiveDeadlinePaused = input.deadlinePaused || !resumeCompleted;
   const duePairs = await deps.repository.listDueBorderPairs(input.nowMs, MAX_DUE_PAIRS_PER_TICK);
   const cityById = await loadCitiesMapForPairs(deps.repository, duePairs);
   for (const pair of duePairs) {
@@ -522,28 +577,76 @@ export async function executeBorderDeadlinesTick(
       deps,
       initialPair: pair,
       cityById,
-      deadlinePaused: input.deadlinePaused,
+      deadlinePaused: effectiveDeadlinePaused,
       nowMs: input.nowMs,
     });
   }
-  return { processedDeadlines };
+  processedDeadlines += await healIdleCitiesQueuedPortsInTick({
+    deps,
+    cityById,
+    nowMs: input.nowMs,
+    budgetDeadlineMs: input.budgetDeadlineMs,
+  });
+  return { processedDeadlines, resumeCompleted };
+}
+
+function hasAnyEndedSideFieldSet(sideDoc: BorderPortSideDoc): boolean {
+  const nullableFields = [
+    sideDoc.head_since,
+    sideDoc.since,
+    sideDoc.last_matched_at,
+    sideDoc.last_remaining,
+    sideDoc.deadline,
+    sideDoc.freeze_until,
+    sideDoc.remaining,
+    sideDoc.connect_construction,
+    sideDoc.connect_finish,
+    sideDoc.cancelled_construction,
+    sideDoc.cooldown_until,
+  ];
+  if (nullableFields.some((v) => v != null)) return true;
+  if (sideDoc.head !== 'none' || (sideDoc.state ?? 'none') !== 'none') return true;
+  return (
+    Boolean(sideDoc.matched) || (sideDoc.split_strikes ?? 0) !== 0 || (sideDoc.notified ?? 0) !== 0
+  );
 }
 
 function clearEndedSideFields(sideDoc: BorderPortSideDoc): boolean {
-  if (sideDoc.head === 'none' && (sideDoc.state ?? 'none') === 'none') return false;
+  if (!hasAnyEndedSideFieldSet(sideDoc)) return false;
   sideDoc.head = 'none';
   sideDoc.head_since = null;
   sideDoc.matched = false;
-  sideDoc.state = 'none';
   sideDoc.since = null;
+  sideDoc.last_matched_at = null;
+  sideDoc.last_remaining = null;
+  sideDoc.split_strikes = 0;
+  sideDoc.state = 'none';
   sideDoc.deadline = null;
   sideDoc.freeze_until = null;
   sideDoc.remaining = null;
-  sideDoc.last_remaining = null;
-  sideDoc.split_strikes = 0;
+  sideDoc.notified = 0;
   sideDoc.connect_construction = null;
   sideDoc.connect_finish = null;
   sideDoc.cancelled_construction = null;
+  sideDoc.cooldown_until = null;
+  return true;
+}
+
+function clearNeighborDeadlineFields(neighborDoc: BorderPortSideDoc): boolean {
+  const hasDeadlineFields =
+    (neighborDoc.state ?? 'none') !== 'none' ||
+    neighborDoc.deadline != null ||
+    neighborDoc.freeze_until != null ||
+    neighborDoc.remaining != null ||
+    neighborDoc.since != null ||
+    (neighborDoc.notified ?? 0) !== 0;
+  if (!hasDeadlineFields) return false;
+  neighborDoc.state = 'none';
+  neighborDoc.deadline = null;
+  neighborDoc.freeze_until = null;
+  neighborDoc.remaining = null;
+  neighborDoc.since = null;
+  neighborDoc.notified = 0;
   return true;
 }
 
@@ -556,6 +659,13 @@ function cleanNeighborPortOnCityEnd(params: {
 }): { changed: boolean; clearNeighborRunning: RunningPortRef | null } {
   const neighborDoc = getSideDoc(params.port, params.otherSide);
   let changed = false;
+  if (neighborDoc.head === 'ramp' || neighborDoc.head === 'freight_station') {
+    neighborDoc.head = 'none';
+    neighborDoc.head_since = null;
+    neighborDoc.matched = false;
+    neighborDoc.split_strikes = 0;
+    changed = true;
+  }
   if (neighborDoc.connect_construction != null) {
     neighborDoc.cancelled_construction = neighborDoc.connect_construction;
     neighborDoc.connect_construction = null;
@@ -564,13 +674,7 @@ function cleanNeighborPortOnCityEnd(params: {
     neighborDoc.remaining = null;
     changed = true;
   }
-  if (neighborDoc.state && neighborDoc.state !== 'none') {
-    neighborDoc.state = 'none';
-    neighborDoc.deadline = null;
-    neighborDoc.freeze_until = null;
-    neighborDoc.remaining = null;
-    neighborDoc.since = null;
-    neighborDoc.notified = 0;
+  if (clearNeighborDeadlineFields(neighborDoc)) {
     changed = true;
   }
   const neighborRef: RunningPortRef = {
@@ -585,6 +689,14 @@ function cleanNeighborPortOnCityEnd(params: {
       : null;
   if (clearNeighborRunning) changed = true;
   return { changed, clearNeighborRunning };
+}
+
+function shouldPruneEmptyPortAfterCityEnd(port: BorderPortDoc, nowMs: number): boolean {
+  const a = port.side_a;
+  const b = port.side_b;
+  if (a.head !== 'none' || b.head !== 'none') return false;
+  if (a.cancelled_construction != null || b.cancelled_construction != null) return false;
+  return (a.cooldown_until ?? 0) <= nowMs && (b.cooldown_until ?? 0) <= nowMs;
 }
 
 function clearEndedCityIdOnPair(
@@ -603,6 +715,85 @@ function clearEndedCityIdOnPair(
   return false;
 }
 
+function cleanSingleKindOnCityEnd(params: {
+  nextPair: BorderPairDoc;
+  pairId: string;
+  kind: BorderPortKind;
+  endedSide: 'a' | 'b';
+  otherSide: 'a' | 'b';
+  neighborCity: CityDoc | null;
+  nowMs: number;
+}): { changed: boolean; clearNeighborRunning: RunningPortRef | null } {
+  const { nextPair, pairId, kind, endedSide, otherSide, neighborCity, nowMs } = params;
+  const port = nextPair.ports[kind];
+  if (!port) return { changed: false, clearNeighborRunning: null };
+  let changed = clearEndedSideFields(getSideDoc(port, endedSide));
+  if (port.ever_connected) {
+    port.ever_connected = false;
+    changed = true;
+  }
+  const nRes = cleanNeighborPortOnCityEnd({ pairId, kind, otherSide, port, neighborCity });
+  changed = changed || nRes.changed;
+  if (shouldPruneEmptyPortAfterCityEnd(port, nowMs)) {
+    Reflect.deleteProperty(nextPair.ports, kind);
+    changed = true;
+  }
+  return { changed, clearNeighborRunning: nRes.clearNeighborRunning };
+}
+
+function collectEndPairResolveMails(params: {
+  pairId: string;
+  endedSide: 'a' | 'b';
+  otherSide: 'a' | 'b';
+  endedCityId: string;
+  activeNeighborId: string | null;
+  nowMs: number;
+}): ResolveLineHeadMailSpec[] {
+  const out: ResolveLineHeadMailSpec[] = [];
+  for (const kind of ['highway', 'rail'] as const) {
+    out.push({
+      mailId: makeLineHeadMailId(params.pairId, params.endedSide, kind),
+      cityId: params.endedCityId,
+      nowMs: params.nowMs,
+      detachOwner: true,
+    });
+    if (params.activeNeighborId) {
+      out.push({
+        mailId: makeLineHeadMailId(params.pairId, params.otherSide, kind),
+        cityId: params.activeNeighborId,
+        nowMs: params.nowMs,
+      });
+    }
+  }
+  return out;
+}
+
+function cleanAllKindsOnCityEnd(params: {
+  nextPair: BorderPairDoc;
+  pairId: string;
+  endedSide: 'a' | 'b';
+  otherSide: 'a' | 'b';
+  activeNeighbor: CityDoc | null;
+  nowMs: number;
+}): { changed: boolean; clearNeighborRunning: RunningPortRef | null } {
+  let changed = false;
+  let clearNeighborRunning: RunningPortRef | null = null;
+  for (const kind of ['highway', 'rail'] as const) {
+    const kRes = cleanSingleKindOnCityEnd({
+      nextPair: params.nextPair,
+      pairId: params.pairId,
+      kind,
+      endedSide: params.endedSide,
+      otherSide: params.otherSide,
+      neighborCity: params.activeNeighbor,
+      nowMs: params.nowMs,
+    });
+    changed = changed || kRes.changed;
+    clearNeighborRunning = kRes.clearNeighborRunning ?? clearNeighborRunning;
+  }
+  return { changed, clearNeighborRunning };
+}
+
 function cleanEndedPairForNeighbor(params: {
   pair: BorderPairDoc;
   endedCity: CityDoc;
@@ -613,37 +804,45 @@ function cleanEndedPairForNeighbor(params: {
   nextPair: BorderPairDoc;
   changed: boolean;
   clearNeighborRunning: RunningPortRef | null;
+  resolveLineHeadMails: ResolveLineHeadMailSpec[];
 } {
   const { pair, endedCity, endedSide, neighborCity, nowMs } = params;
   const nextPair = structuredClone(pair);
   const otherSide = otherSideOf(endedSide);
-  let changed = clearEndedCityIdOnPair(nextPair, endedSide, endedCity.id);
-  let clearNeighborRunning: RunningPortRef | null = null;
-
-  for (const kind of ['highway', 'rail'] as const) {
-    const port = nextPair.ports[kind];
-    if (!port) continue;
-    const endedChanged = clearEndedSideFields(getSideDoc(port, endedSide));
-    const nRes = cleanNeighborPortOnCityEnd({
-      pairId: pair.id,
-      kind,
-      otherSide,
-      port,
-      neighborCity,
-    });
-    changed = changed || endedChanged || nRes.changed;
-    clearNeighborRunning = nRes.clearNeighborRunning ?? clearNeighborRunning;
-  }
-
+  const activeNeighbor = neighborCity?.status === 'active' ? neighborCity : null;
+  const cityIdCleared = clearEndedCityIdOnPair(nextPair, endedSide, endedCity.id);
+  const resolveLineHeadMails = collectEndPairResolveMails({
+    pairId: pair.id,
+    endedSide,
+    otherSide,
+    endedCityId: endedCity.id,
+    activeNeighborId: activeNeighbor?.id ?? null,
+    nowMs,
+  });
+  const kindsRes = cleanAllKindsOnCityEnd({
+    nextPair,
+    pairId: pair.id,
+    endedSide,
+    otherSide,
+    activeNeighbor,
+    nowMs,
+  });
   nextPair.next_due_at = recomputePairNextDueAtForSide(
     nextPair,
     endedSide,
     null,
-    neighborCity,
+    activeNeighbor,
     nowMs,
   );
+  const dueChanged = (nextPair.next_due_at ?? null) !== (pair.next_due_at ?? null);
+  const changed = cityIdCleared || kindsRes.changed || dueChanged;
   if (changed) nextPair.version = pair.version + 1;
-  return { nextPair, changed, clearNeighborRunning };
+  return {
+    nextPair,
+    changed,
+    clearNeighborRunning: kindsRes.clearNeighborRunning,
+    resolveLineHeadMails,
+  };
 }
 
 function buildNeighborEndedNotice(
@@ -692,6 +891,7 @@ async function commitCleanedEndPair(params: {
     expectedVersion: pair.version,
     nextPair: cleaned.nextPair,
     notifyCityIds: activeNeighbor ? [activeNeighbor.id] : [],
+    resolveLineHeadMails: cleaned.resolveLineHeadMails,
     noticeMail,
     runningPortUpdate:
       activeNeighbor && cleaned.clearNeighborRunning
@@ -704,7 +904,7 @@ async function commitCleanedEndPair(params: {
   });
   if (res.status !== 'committed') return false;
   if (activeNeighbor && cleaned.clearNeighborRunning) {
-    await promoteNextQueuedPortForCity(deps.repository, activeNeighbor.id, nowMs);
+    await promoteNextQueuedPortForCity(deps.repository, activeNeighbor.id, nowMs, deps.world);
   }
   return true;
 }
@@ -738,6 +938,7 @@ async function cleanupSinglePairForCityEnd(params: {
   for (let attempt = 0; attempt < MAX_SYSTEM_TX_RETRIES; attempt += 1) {
     if (await cleanupSinglePairAttempt(params)) return;
   }
+  throw new Error(`city_end 清理边界接口 ${params.pairId} 并发冲突重试耗尽`);
 }
 
 async function removeEndedCityVerifiedFile(
@@ -764,35 +965,23 @@ async function collectAllCityEndPairIds(deps: CityTickDeps, city: CityDoc): Prom
   return Array.from(pairIds);
 }
 
-/** `job_queue` 的 `city_end` 完整 6 步可重入清理任务（data-model.md §8）。 */
-export async function executeCityEndJob(
-  deps: CityTickDeps,
-  cityId: string,
-  endReason: string,
-): Promise<void> {
-  const initialCity = await deps.repository.findCityById(cityId);
-  if (!initialCity || initialCity.status === 'history') return;
+/** `job_queue` 的 `city_end` 完整可重入清理任务（仅处理已原子进入 `ending` 的城市，防误杀竞态活跃城）。 */
+export async function executeCityEndJob(deps: CityTickDeps, cityId: string): Promise<void> {
+  const city = await deps.repository.findCityById(cityId);
+  if (city?.status !== 'ending') return;
   const nowMs = deps.now();
-
-  if (initialCity.status === 'active') {
-    await deps.repository.beginCityEndTransaction(cityId, endReason, nowMs);
-  }
-  const city = (await deps.repository.findCityById(cityId)) ?? initialCity;
 
   const pairIds = await collectAllCityEndPairIds(deps, city);
   await Promise.all(
     pairIds.map((pairId) => cleanupSinglePairForCityEnd({ deps, pairId, endedCity: city, nowMs })),
   );
 
-  const slotBeforeRelease = await deps.world.findSlotById(city.slot_id);
   await deps.repository.releaseEndedCitySlotAndPlayer({
     cityId: city.id,
     slotId: city.slot_id,
     playerId: city.player_id,
+    regionId: city.region_id,
   });
-  if (slotBeforeRelease?.city_id === city.id) {
-    await deps.world.onCityEnded(city.region_id);
-  }
 
   await removeEndedCityVerifiedFile(deps.verifiedStorage, city.verified_file);
   await deps.repository.markCityHistory(city.id);

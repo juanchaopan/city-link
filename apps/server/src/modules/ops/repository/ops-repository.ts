@@ -36,8 +36,8 @@ export interface NotifyQuotaDoc {
   remaining: number;
   last_sent_beijing_date: string | null;
   updated_at: number;
-  /** 仅用于云开发向该玩家投递微信订阅消息，绝不返回给客户端或写入日志。 */
-  openid?: string | null;
+  /** 仅保存 AES-256-GCM 密文 openid，严禁落库明文或写入日志，额度归零/失败清零时置空。 */
+  openid_enc: string | null;
 }
 
 /** 微信订阅消息发送入参。 */
@@ -59,8 +59,22 @@ export type SubscribeMessageSendResult =
 
 /** 微信订阅消息发送端口（内存测试替身与云开发 openapi 适配器各自实现）。 */
 export interface WeChatSubscribeSender {
+  isConfigured(template: NotifyTemplate): boolean;
   send(input: SubscribeMessageSendInput): Promise<SubscribeMessageSendResult>;
 }
+
+/** 原子预占单日订阅消息额度的事务输入。 */
+export interface ClaimDailyQuotaInput {
+  playerId: string;
+  template: NotifyTemplate;
+  beijingDate: string;
+  minRemaining: number;
+  nowMs: number;
+}
+
+/** 原子预占单日订阅消息额度的事务结果。 */
+export type ClaimDailyQuotaResult =
+  { claimed: true; openidEnc: string | null; remainingAfter: number } | { claimed: false };
 
 /** wx_notify_quota 仓储接口。 */
 export interface NotifyQuotaRepository {
@@ -69,15 +83,10 @@ export interface NotifyQuotaRepository {
   incrementQuotas(input: {
     playerId: string;
     counts: Partial<Record<NotifyTemplate, number>>;
-    openid?: string | null;
+    openidEnc?: string | null;
     nowMs: number;
   }): Promise<NotifyQuotaDoc[]>;
-  consumeQuotaOnSent(input: {
-    playerId: string;
-    template: NotifyTemplate;
-    beijingDate: string;
-    nowMs: number;
-  }): Promise<boolean>;
+  claimDailyQuotaTx(input: ClaimDailyQuotaInput): Promise<ClaimDailyQuotaResult>;
   zeroQuotaOnFailure(playerId: string, template: NotifyTemplate, nowMs: number): Promise<void>;
 }
 
@@ -113,6 +122,12 @@ export interface JobQueueRepository {
 export interface OpsSwitchRepository {
   getSwitch(key: string): Promise<OpsSwitchDoc | null>;
   setSwitch(key: string, value: unknown, updatedAt: number): Promise<void>;
+  compareAndSetSwitch(
+    key: string,
+    expectedMatcher: (currentValue: unknown) => boolean,
+    nextValue: unknown,
+    updatedAt: number,
+  ): Promise<boolean>;
 }
 
 /** mail 集合文档（服务端站内信，按 player_id 索引）。 */

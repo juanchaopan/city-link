@@ -30,6 +30,14 @@ export interface RunningPortRef {
   side: 'a' | 'b';
 }
 
+/** 线头宽限到期结束城市时的事务内二次核验条件，防止宽限末秒已接通/冻结被旧快照误杀。 */
+export interface BorderExpiryGuard {
+  pairId: string;
+  kind: BorderPortKind;
+  side: 'a' | 'b';
+  minGraceExpiredAtMs?: number;
+}
+
 /** 盖章清单里的单条当场确认操作记录。 */
 export interface LastBatchImmediateOpRecord {
   opId: string;
@@ -55,6 +63,7 @@ export interface LastBatchResult {
   gameDate: number;
   offlineClaimDraft: OfflineClaimDraft | null;
   cityEndReason: string | null;
+  expiredBorderPort?: BorderExpiryGuard | null;
   immediateOps: LastBatchImmediateOpRecord[];
   postCommitDone: boolean;
   /** 中间分批（`partIndex < partCount`）盖章时间戳，末批显式写 `null`，供破产状态机推进时钟而不提前改写 `last_sync_at`。 */
@@ -187,6 +196,8 @@ export interface BorderPairDoc {
   gateway_id?: string | null;
   version: number;
   next_due_at?: number | null;
+  /** 最近一次已完成暂停时长补回对应的 pause_border_deadlines.pausedAt 幂等标记。 */
+  last_resume_paused_at?: number | null;
   ports: {
     highway?: BorderPortDoc;
     rail?: BorderPortDoc;
@@ -303,6 +314,15 @@ export interface RunningPortUpdate {
   nextRunningPort: RunningPortRef | null;
 }
 
+/** 单封线头信在事务内标记已解决的描述。 */
+export interface ResolveLineHeadMailSpec {
+  mailId: string;
+  cityId: string;
+  nowMs: number;
+  /** 城市结束清理结束城侧旧线头信时剥离归属（player_id/city_id 置空，不递增结束城 mail_version）。 */
+  detachOwner?: boolean;
+}
+
 /** 盖章后在单事务内更新 border_pair、对方 ports_version、线头信与 running_port 的输入。 */
 export interface ApplyBorderPairMutationTxInput {
   actorCityId: string;
@@ -315,11 +335,7 @@ export interface ApplyBorderPairMutationTxInput {
     mail: MailDoc;
     recipientCityId: string;
   } | null;
-  resolveLineHeadMail?: {
-    mailId: string;
-    cityId: string;
-    nowMs: number;
-  } | null;
+  resolveLineHeadMail?: ResolveLineHeadMailSpec | null;
   noticeMail?: {
     mail: MailDoc;
     recipientCityId: string;
@@ -338,11 +354,8 @@ export interface SystemBorderPairMutationTxInput {
     mail: MailDoc;
     recipientCityId: string;
   } | null;
-  resolveLineHeadMail?: {
-    mailId: string;
-    cityId: string;
-    nowMs: number;
-  } | null;
+  resolveLineHeadMail?: ResolveLineHeadMailSpec | null;
+  resolveLineHeadMails?: readonly ResolveLineHeadMailSpec[];
   noticeMail?: {
     mail: MailDoc;
     recipientCityId: string;
@@ -462,7 +475,12 @@ export interface CityRepository {
     expectedSyncSeq: number,
   ): Promise<'written' | 'skipped' | 'stale'>;
   recordSyncAudit(delta: SyncAuditDelta): Promise<void>;
-  beginCityEndTransaction(cityId: string, reason: string, nowMs: number): Promise<boolean>;
+  beginCityEndTransaction(
+    cityId: string,
+    reason: string,
+    nowMs: number,
+    borderExpiryGuard?: BorderExpiryGuard,
+  ): Promise<boolean>;
   listDueBorderPairs(nowMs: number, limit: number): Promise<BorderPairDoc[]>;
   listRunningBorderPairs(maxDueAt?: number): Promise<BorderPairDoc[]>;
   updateBorderPairSystemTx(
@@ -472,7 +490,8 @@ export interface CityRepository {
     cityId: string;
     slotId: string;
     playerId: string;
-  }): Promise<void>;
+    regionId?: string;
+  }): Promise<{ slotReleased: boolean }>;
   markCityHistory(cityId: string): Promise<void>;
   listActiveCitiesWithBankruptDeadlineBefore(
     maxDeadlineMs: number,

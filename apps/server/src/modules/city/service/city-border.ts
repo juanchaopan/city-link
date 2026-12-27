@@ -340,6 +340,7 @@ interface EvaluateBuildBorderParams {
   cityBorderPairs: readonly BorderPairDoc[];
   verifiedState: VerifiedCityState;
   verifiedStorage: VerifiedDataStorage;
+  repository: CityRepository;
   world: WorldService;
   neighborSlotCache?: Map<string, SlotDoc | null>;
   verifiedCache?: Map<string, VerifiedCityState>;
@@ -384,6 +385,7 @@ async function evaluateBuildBorderOp(
     neighborCity,
     existingPair,
     verifiedStorage: params.verifiedStorage,
+    repository: params.repository,
     verifiedCache: params.verifiedCache,
   });
   const orthogonalEntry = hasOrthogonalEntryInVerified(
@@ -538,23 +540,42 @@ function canApplyDemolishOrCancelSide(
 async function evaluateDemolishOrCancelOp(params: {
   op: Pick<ImmediateOp, 'type' | 'kind'>;
   parsed: ParsedPairSides;
+  citySlotId: string;
   existingPair: BorderPairDoc | null;
   repository: CityRepository;
+  world: WorldService;
+  ourSlot?: SlotDoc | null;
+  neighborSlotCache?: Map<string, SlotDoc | null>;
 }): Promise<EvaluateImmediateOpOutcome> {
   const port = params.existingPair?.ports[params.op.kind];
   const ourDoc = port ? getSideDoc(port, params.parsed.ourSide) : null;
-  const base = {
-    parsed: params.parsed,
-    ourSlot: null,
-    neighborSlot: null,
-    gatewayId: params.existingPair?.gateway_id ?? null,
-  };
+  const gatewayId = params.existingPair?.gateway_id ?? null;
   if (!canApplyDemolishOrCancelSide(params.op.type, ourDoc)) {
-    return { ...base, neighborCity: null, reasonCode: 'CELL_UNBUILDABLE' };
+    return {
+      parsed: params.parsed,
+      ourSlot: null,
+      neighborSlot: null,
+      gatewayId,
+      neighborCity: null,
+      reasonCode: 'CELL_UNBUILDABLE',
+    };
   }
   const neighborCityId = resolveNeighborCityId(params.parsed, null, params.existingPair);
-  const neighborCity = neighborCityId ? await params.repository.findCityById(neighborCityId) : null;
-  return { ...base, neighborCity, reasonCode: null };
+  const [neighborCity, resolvedOurSlot, neighborSlot] = await Promise.all([
+    neighborCityId ? params.repository.findCityById(neighborCityId) : Promise.resolve(null),
+    params.ourSlot !== undefined
+      ? Promise.resolve(params.ourSlot)
+      : resolveSlotWithCache(params.world, params.citySlotId, params.neighborSlotCache),
+    resolveSlotWithCache(params.world, params.parsed.neighborSlotId, params.neighborSlotCache),
+  ]);
+  return {
+    parsed: params.parsed,
+    ourSlot: resolvedOurSlot,
+    neighborSlot,
+    gatewayId,
+    neighborCity,
+    reasonCode: null,
+  };
 }
 
 function makeRejectedEvalOutcome(
@@ -625,8 +646,12 @@ export async function evaluateImmediateOpCheck(
     return evaluateDemolishOrCancelOp({
       op: params.op,
       parsed,
+      citySlotId: params.city.slot_id,
       existingPair: params.existingPair,
       repository: params.repository,
+      world: params.world,
+      ourSlot: params.ourSlot,
+      neighborSlotCache: params.neighborSlotCache,
     });
   }
 
@@ -660,6 +685,7 @@ export async function evaluateImmediateOpCheck(
     ...shared,
     op: params.op,
     verifiedStorage: params.verifiedStorage,
+    repository: params.repository,
     verifiedCache: params.neighborVerifiedCache,
   });
 }
@@ -743,10 +769,11 @@ function applyConnectBorderToPair(params: {
   nextPair: BorderPairDoc;
   city: CityDoc;
   neighborCity: CityDoc | null;
+  neighborEdge: EdgeDirection | null;
   expectedSyncSeq: number;
   nowMs: number;
 }): BorderSideEffects {
-  const { op, nextPair, city, neighborCity, expectedSyncSeq, nowMs } = params;
+  const { op, nextPair, city, neighborCity, neighborEdge, expectedSyncSeq, nowMs } = params;
   const port = nextPair.ports[op.kind];
   if (!port) return EMPTY_BORDER_EFFECTS;
   const ourDoc = getSideDoc(port, op.side);
@@ -792,6 +819,7 @@ function applyConnectBorderToPair(params: {
     port,
     city,
     neighborCity,
+    neighborEdge,
     noticeSuffix: String(expectedSyncSeq),
     nowMs,
   });
@@ -1003,19 +1031,26 @@ function clearNoRequestAfterDemolish(params: {
 function buildDemolishNoticeMail(params: {
   op: LastBatchImmediateOpRecord;
   cell: number;
+  neighborEdge: EdgeDirection | null;
   city: CityDoc;
   neighborCity: CityDoc | null;
   expectedSyncSeq: number;
   nowMs: number;
 }): BorderSideEffects['noticeMail'] {
-  const { op, cell, city, neighborCity, expectedSyncSeq, nowMs } = params;
+  const { op, cell, neighborEdge, city, neighborCity, expectedSyncSeq, nowMs } = params;
   if (neighborCity?.status !== 'active') return null;
   return {
     mail: buildNoticeMail({
       id: `neighbor_removed_${op.pairId}_${op.side}_${op.kind}_${String(expectedSyncSeq)}`,
       recipientCity: neighborCity,
       kind: 'neighbor_removed',
-      payload: { pairId: op.pairId, kind: op.kind, cell, cityId: city.id },
+      payload: {
+        pairId: op.pairId,
+        kind: op.kind,
+        cell,
+        cityId: city.id,
+        ...(neighborEdge ? { edge: neighborEdge } : {}),
+      },
       nowMs,
     }),
     recipientCityId: neighborCity.id,
@@ -1054,15 +1089,39 @@ function startOurDeadlineAfterDemolish(params: {
   };
 }
 
+function resolveDemolishFollowupEffects(params: {
+  op: LastBatchImmediateOpRecord;
+  ourPrevHead: BorderPortHead;
+  nextPair: BorderPairDoc;
+  port: BorderPortDoc;
+  ourDoc: BorderPortSideDoc;
+  otherDoc: BorderPortSideDoc;
+  city: CityDoc;
+  neighborCity: CityDoc | null;
+  neighborCleared: NeighborDemolishCleanup;
+  noticeMail: BorderSideEffects['noticeMail'];
+  nowMs: number;
+}): BorderSideEffects {
+  const neighborRequestsUs = isNeighborRequestingUs({
+    hasNeighborCity: params.neighborCity?.status === 'active',
+    neighborHead: params.otherDoc.head,
+    everConnected: Boolean(params.port.ever_connected),
+  });
+  return neighborRequestsUs
+    ? startOurDeadlineAfterDemolish(params)
+    : clearNoRequestAfterDemolish(params);
+}
+
 function applyDemolishBorderToPair(params: {
   op: LastBatchImmediateOpRecord;
   nextPair: BorderPairDoc;
   city: CityDoc;
   neighborCity: CityDoc | null;
+  neighborEdge: EdgeDirection | null;
   expectedSyncSeq: number;
   nowMs: number;
 }): BorderSideEffects {
-  const { op, nextPair, city, neighborCity, expectedSyncSeq, nowMs } = params;
+  const { op, nextPair, city, neighborCity, neighborEdge, expectedSyncSeq, nowMs } = params;
   const port = nextPair.ports[op.kind];
   if (!port) return EMPTY_BORDER_EFFECTS;
   const ourDoc = getSideDoc(port, op.side);
@@ -1070,8 +1129,6 @@ function applyDemolishBorderToPair(params: {
   const otherDoc = getSideDoc(port, otherSide);
   const ourPrevHead = ourDoc.head;
   clearSideHeadFields(ourDoc);
-
-  // 对方正在开工接时保留端口并标记，确保对方完工（含匝道/货运站）后我方进入 7 天接回期限
   if (otherDoc.connect_construction != null) port.ever_connected = true;
   const neighborCleared = clearOtherSideDeadlineOnDemolish({
     op,
@@ -1083,34 +1140,21 @@ function applyDemolishBorderToPair(params: {
   const noticeMail = buildDemolishNoticeMail({
     op,
     cell: port.cell,
+    neighborEdge,
     city,
     neighborCity,
     expectedSyncSeq,
     nowMs,
   });
-  const neighborRequestsUs = isNeighborRequestingUs({
-    hasNeighborCity: neighborCity?.status === 'active',
-    neighborHead: otherDoc.head,
-    everConnected: Boolean(port.ever_connected),
-  });
-  if (neighborRequestsUs) {
-    return startOurDeadlineAfterDemolish({
-      op,
-      port,
-      ourDoc,
-      otherDoc,
-      city,
-      neighborCleared,
-      noticeMail,
-      nowMs,
-    });
-  }
-  return clearNoRequestAfterDemolish({
+  return resolveDemolishFollowupEffects({
     op,
     ourPrevHead,
     nextPair,
     port,
+    ourDoc,
+    otherDoc,
     city,
+    neighborCity,
     neighborCleared,
     noticeMail,
     nowMs,
@@ -1122,15 +1166,24 @@ function dispatchPairMutationOp(params: {
   nextPair: BorderPairDoc;
   city: CityDoc;
   neighborCity: CityDoc | null;
+  neighborEdge: EdgeDirection | null;
   expectedSyncSeq: number;
   nowMs: number;
 }): BorderSideEffects {
-  const { op, nextPair, city, neighborCity, expectedSyncSeq, nowMs } = params;
+  const { op, nextPair, city, neighborCity, neighborEdge, expectedSyncSeq, nowMs } = params;
   if (op.type === 'build_border') {
     return applyBuildBorderToPair({ op, nextPair, neighborCity, nowMs });
   }
   if (op.type === 'connect_border') {
-    return applyConnectBorderToPair({ op, nextPair, city, neighborCity, expectedSyncSeq, nowMs });
+    return applyConnectBorderToPair({
+      op,
+      nextPair,
+      city,
+      neighborCity,
+      neighborEdge,
+      expectedSyncSeq,
+      nowMs,
+    });
   }
   const port = nextPair.ports[op.kind];
   if (!port) return EMPTY_BORDER_EFFECTS;
@@ -1158,7 +1211,15 @@ function dispatchPairMutationOp(params: {
       return applyCancelStubWithCooldown({ op, port, neighborCity, nowMs });
     }
   }
-  return applyDemolishBorderToPair({ op, nextPair, city, neighborCity, expectedSyncSeq, nowMs });
+  return applyDemolishBorderToPair({
+    op,
+    nextPair,
+    city,
+    neighborCity,
+    neighborEdge,
+    expectedSyncSeq,
+    nowMs,
+  });
 }
 
 function collectPromoteCityIds(effects: BorderSideEffects): readonly string[] {
@@ -1168,6 +1229,30 @@ function collectPromoteCityIds(effects: BorderSideEffects): readonly string[] {
     ids.push(effects.secondaryPromoteCityId);
   }
   return ids;
+}
+
+function assembleBorderMutationTxInput(params: {
+  actorCityId: string;
+  expectedSyncSeq: number;
+  pairId: string;
+  expectedVersion: number;
+  nextPair: BorderPairDoc;
+  neighborCity: CityDoc | null;
+  effects: BorderSideEffects;
+}): ApplyBorderPairMutationTxInput {
+  return {
+    actorCityId: params.actorCityId,
+    expectedSyncSeq: params.expectedSyncSeq,
+    pairId: params.pairId,
+    expectedVersion: params.expectedVersion,
+    nextPair: params.nextPair,
+    notifyCityId: params.neighborCity?.status === 'active' ? params.neighborCity.id : null,
+    lineHeadMail: params.effects.lineHeadMail,
+    resolveLineHeadMail: params.effects.resolveLineHeadMail,
+    noticeMail: params.effects.noticeMail,
+    runningPortUpdate: params.effects.runningPortUpdate,
+    secondaryRunningPortUpdate: params.effects.secondaryRunningPortUpdate ?? null,
+  };
 }
 
 /** 构造单条当场确认操作的 border_pair 事务载荷（含对方 ports_version、线头信、通知信与 running_port）。 */
@@ -1195,12 +1280,16 @@ export function buildBorderPairMutationTx(params: {
     gatewayId: params.gatewayId,
   });
   nextPair.version = expectedVersion + 1;
-
+  const neighborEdge =
+    params.ourSlot && params.neighborSlot
+      ? resolveAdjacentSlotEdge(params.neighborSlot, params.ourSlot)
+      : null;
   const effects = dispatchPairMutationOp({
     op,
     nextPair,
     city,
     neighborCity,
+    neighborEdge,
     expectedSyncSeq,
     nowMs,
   });
@@ -1212,19 +1301,15 @@ export function buildBorderPairMutationTx(params: {
     nowMs,
   );
   return {
-    txInput: {
+    txInput: assembleBorderMutationTxInput({
       actorCityId: city.id,
       expectedSyncSeq,
       pairId: op.pairId,
       expectedVersion,
       nextPair,
-      notifyCityId: neighborCity?.status === 'active' ? neighborCity.id : null,
-      lineHeadMail: effects.lineHeadMail,
-      resolveLineHeadMail: effects.resolveLineHeadMail,
-      noticeMail: effects.noticeMail,
-      runningPortUpdate: effects.runningPortUpdate,
-      secondaryRunningPortUpdate: effects.secondaryRunningPortUpdate ?? null,
-    },
+      neighborCity,
+      effects,
+    }),
     promoteCityIds: collectPromoteCityIds(effects),
   };
 }

@@ -24,7 +24,7 @@ import {
   type TickResult,
   type WeChatSubscribeSender,
 } from './modules/ops';
-import type { IdGenerator } from './modules/shared';
+import type { IdGenerator, OpenidCipher } from './modules/shared';
 import { createTerrainService, type TerrainService, type TerrainStorage } from './modules/terrain';
 import { createTradeService, type TradeRepository, type TradeService } from './modules/trade';
 import { createWorldService, type WorldRepository, type WorldService } from './modules/world';
@@ -45,6 +45,7 @@ export interface AppDependencies {
   mailRepository?: MailRepository;
   notifyQuotaRepository?: NotifyQuotaRepository;
   subscribeSender?: WeChatSubscribeSender;
+  openidCipher?: OpenidCipher;
   rateLimiter?: RateLimiter;
   conflictRetryDelayMs?: number;
 }
@@ -87,6 +88,7 @@ export function createGameApp(deps: AppDependencies): GameApp {
     mailRepository: deps.mailRepository,
     notifyQuotaRepository: deps.notifyQuotaRepository,
     subscribeSender: deps.subscribeSender,
+    openidCipher: deps.openidCipher,
     generateId: deps.generateId,
     getPlayerMailVersion: (cityId) =>
       cityRef ? cityRef.getPlayerMailVersion(cityId) : Promise.resolve(0),

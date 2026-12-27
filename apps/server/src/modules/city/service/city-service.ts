@@ -514,21 +514,37 @@ function markLegacyPortsWaitingForMoveIn(
   return changed;
 }
 
-async function activateLegacyStubsOnMoveIn(params: {
+const MAX_MOVE_IN_PAIR_RETRIES = 4;
+
+function backfillCityIdOnPair(pair: BorderPairDoc, ourSide: 'a' | 'b', cityId: string): boolean {
+  if (ourSide === 'a' && pair.city_a !== cityId) {
+    pair.city_a = cityId;
+    return true;
+  }
+  if (ourSide === 'b' && pair.city_b !== cityId) {
+    pair.city_b = cityId;
+    return true;
+  }
+  return false;
+}
+
+async function tryActivateLegacyStubsOnce(params: {
   repository: CityRepository;
-  pair: BorderPairDoc;
+  pairId: string;
   city: CityDoc;
   neighborCity: CityDoc | null;
   nowMs: number;
-}): Promise<void> {
-  const { pair, city, neighborCity, nowMs } = params;
+}): Promise<boolean> {
+  const { repository, pairId, city, neighborCity, nowMs } = params;
+  const pair = await repository.findBorderPairById(pairId);
+  if (!pair) return true;
   const ourSide: 'a' | 'b' | null =
     pair.slot_a === city.slot_id ? 'a' : pair.slot_b === city.slot_id ? 'b' : null;
-  if (!ourSide) return;
+  if (!ourSide) return true;
 
   const nextPair = structuredClone(pair);
-  if (!markLegacyPortsWaitingForMoveIn(nextPair, ourSide, city.created_at)) return;
-  nextPair.version = pair.version + 1;
+  const backfilled = backfillCityIdOnPair(nextPair, ourSide, city.id);
+  const activated = markLegacyPortsWaitingForMoveIn(nextPair, ourSide, city.created_at);
   nextPair.next_due_at = recomputePairNextDueAtForSide(
     nextPair,
     ourSide,
@@ -536,11 +552,30 @@ async function activateLegacyStubsOnMoveIn(params: {
     neighborCity,
     nowMs,
   );
-  await params.repository.updateBorderPairSystemTx({
+  const dueChanged = (nextPair.next_due_at ?? null) !== (pair.next_due_at ?? null);
+  if (!backfilled && !activated && !dueChanged) return true;
+
+  nextPair.version = pair.version + 1;
+  const res = await repository.updateBorderPairSystemTx({
     pairId: pair.id,
     expectedVersion: pair.version,
     nextPair,
+    notifyCityIds: [city.id],
   });
+  return res.status === 'committed';
+}
+
+async function activateLegacyStubsOnMoveIn(params: {
+  repository: CityRepository;
+  pairId: string;
+  city: CityDoc;
+  neighborCity: CityDoc | null;
+  nowMs: number;
+}): Promise<void> {
+  for (let attempt = 0; attempt < MAX_MOVE_IN_PAIR_RETRIES; attempt += 1) {
+    if (await tryActivateLegacyStubsOnce(params)) return;
+  }
+  throw new Error(`city_move_in 激活旧线头 ${params.pairId} 并发冲突重试耗尽`);
 }
 
 async function loadMoveInNeighborCityMap(
@@ -591,19 +626,16 @@ async function syncNeighborOnMoveIn(params: {
 }): Promise<void> {
   const { repository, city, neighborSlot, neighborCityById, nowMs } = params;
   const pairId = makeOrderedPairId(city.slot_id, neighborSlot.id);
-  const backfilledPair = await repository.backfillBorderPairCity(pairId, city.slot_id, city.id);
   const neighborCity = neighborSlot.city_id
     ? (neighborCityById.get(neighborSlot.city_id) ?? null)
     : null;
-  if (backfilledPair) {
-    await activateLegacyStubsOnMoveIn({
-      repository,
-      pair: backfilledPair,
-      city,
-      neighborCity,
-      nowMs,
-    });
-  }
+  await activateLegacyStubsOnMoveIn({
+    repository,
+    pairId,
+    city,
+    neighborCity,
+    nowMs,
+  });
   if (neighborCity?.status === 'active') {
     await deliverMoveInNoticeToNeighbor(repository, city, neighborCity, nowMs);
   }
@@ -695,7 +727,7 @@ export function createCityService(deps: CityServiceDependencies): CityService {
     listBorderPorts: (player, request) => executeBorderList(deps, player, request),
     checkBorderEdge: (player, request) => executeBorderCheckEdge(deps, player, request),
     runBorderDeadlinesTick: (input) => executeBorderDeadlinesTick(deps, input),
-    runCityEnd: (cityId, endReason) => executeCityEndJob(deps, cityId, endReason),
+    runCityEnd: (cityId) => executeCityEndJob(deps, cityId),
     loadHourlyNotificationWork: (nowMs) =>
       loadHourlyNotificationWorkFromCity(deps.repository, nowMs),
 

@@ -263,17 +263,27 @@ async function deliverMailInCloudbase(
   });
 }
 
+const MAX_ID_QUERY_BATCH = 100;
+
 async function findCitiesByIdsInCloudbase(
   db: CloudbaseDatabase,
   cityIds: readonly string[],
 ): Promise<CityDoc[]> {
-  if (cityIds.length === 0) return [];
-  const res = await db
-    .collection('city')
-    .where({ _id: db.command.in(cityIds) })
-    .limit(CLOUDBASE_MAX_LIMIT)
-    .get<StoredDoc<CityDoc>>();
-  return res.data.map(toCityDoc);
+  const uniqueIds = Array.from(new Set(cityIds));
+  if (uniqueIds.length === 0) return [];
+  const results: CityDoc[] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_ID_QUERY_BATCH) {
+    const batch = uniqueIds.slice(i, i + MAX_ID_QUERY_BATCH);
+    const res = await db
+      .collection('city')
+      .where({ _id: db.command.in(batch) })
+      .limit(MAX_ID_QUERY_BATCH)
+      .get<StoredDoc<CityDoc>>();
+    for (const doc of res.data) {
+      results.push(toCityDoc(doc));
+    }
+  }
+  return results;
 }
 
 async function updateCitySessionIfActiveInCloudbase(
@@ -338,14 +348,21 @@ async function findCitySnapshotsByIdsInCloudbase(
   db: CloudbaseDatabase,
   cityIds: readonly string[],
 ): Promise<readonly CitySnapshotDoc[]> {
-  if (cityIds.length === 0) return [];
   const uniqueIds = Array.from(new Set(cityIds));
-  const res = await db
-    .collection('city_snapshot')
-    .where({ _id: db.command.in(uniqueIds) })
-    .limit(CLOUDBASE_MAX_LIMIT)
-    .get<StoredDoc<CitySnapshotDoc>>();
-  return res.data.map(fromStoredDoc);
+  if (uniqueIds.length === 0) return [];
+  const results: CitySnapshotDoc[] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_ID_QUERY_BATCH) {
+    const batch = uniqueIds.slice(i, i + MAX_ID_QUERY_BATCH);
+    const res = await db
+      .collection('city_snapshot')
+      .where({ _id: db.command.in(batch) })
+      .limit(MAX_ID_QUERY_BATCH)
+      .get<StoredDoc<CitySnapshotDoc>>();
+    for (const doc of res.data) {
+      results.push(fromStoredDoc(doc));
+    }
+  }
+  return results;
 }
 
 function checkCloudbaseUpgradeCity(
@@ -637,8 +654,8 @@ export function createCloudbaseCityRepository(): CityRepository {
     upsertCitySummaryConditional: (summary, expectedSyncSeq) =>
       upsertCitySummaryInCloudbase(getDatabase(), summary, expectedSyncSeq),
     recordSyncAudit: (delta) => recordSyncAuditInCloudbase(getDatabase(), delta),
-    beginCityEndTransaction: (cityId, reason, nowMs) =>
-      beginCityEndInCloudbase(getDatabase(), cityId, reason, nowMs),
+    beginCityEndTransaction: (cityId, reason, nowMs, borderExpiryGuard) =>
+      beginCityEndInCloudbase(getDatabase(), cityId, reason, nowMs, borderExpiryGuard),
     ...buildCloudbaseCityBorderRepoMethods(),
     upgradeCityLevelTransaction: (input) => upgradeCityLevelInCloudbase(getDatabase(), input),
     incrementCityMailVersion: (cityId) =>

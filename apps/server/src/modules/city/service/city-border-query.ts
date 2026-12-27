@@ -383,6 +383,7 @@ async function resolveAllowedEdgeResult(params: {
     neighborCity,
     existingPair,
     verifiedStorage: deps.verifiedStorage,
+    repository: deps.repository,
   });
   if (allowedCellRanges.length === 0) {
     return buildBlockedEdgeResult({

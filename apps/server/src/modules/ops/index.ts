@@ -1,4 +1,6 @@
 export type {
+  ClaimDailyQuotaInput,
+  ClaimDailyQuotaResult,
   CreateMailResult,
   JobDoc,
   JobKind,

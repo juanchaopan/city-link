@@ -1118,6 +1118,7 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
       'inboxA',
     ).ports_version;
     expect(await server.beginCityEnd(b.cityId, 'bankrupt')).toBe(true);
+    await server.app.city.runCityEnd(b.cityId, 'bankrupt');
     expect(mustGet(server.database.mails.get(mailId), 'mail').city_id).toBe('new_owner_city');
     expect(mustGet(server.database.cityInboxes.get(a.cityId), 'inboxA').ports_version).toBe(
       prevPortsVersionA + 1,
@@ -1652,13 +1653,14 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
       }),
       'openid-port-exp-b',
     );
-    expect(expSync.ok).toBe(true);
+    expect(expSync).toMatchObject({ ok: false, code: 'CITY_ENDED' });
 
     const endJob = Array.from(server.database.jobs.values()).find(
       (job) => job.kind === 'city_end' && job.payload.cityId === b.cityId,
     );
     expect(endJob).toBeDefined();
     expect(endJob?.payload.endReason).toBe('border_deadline');
+    expect(server.database.cities.get(b.cityId)?.status).toBe('ending');
     expect(server.database.cities.get(b.cityId)?.last_batch_result?.cityEndReason).toBe(
       'border_deadline',
     );
