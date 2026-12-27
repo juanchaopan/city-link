@@ -23,6 +23,10 @@ function colMap(name: string): Map<string, Record<string, unknown>> {
 
 function matchCond(doc: Record<string, unknown>, cond: Record<string, unknown>): boolean {
   for (const [k, v] of Object.entries(cond)) {
+    if (k === '$or' && Array.isArray(v)) {
+      if (!v.some((sub) => matchCond(doc, sub as Record<string, unknown>))) return false;
+      continue;
+    }
     if (typeof v === 'object' && v !== null && '$in' in v) {
       const list = (v as { $in: unknown[] }).$in;
       if (!list.includes(doc[k])) return false;
@@ -41,6 +45,7 @@ vi.mock('wx-server-sdk', () => ({
       command: {
         gt: (v: unknown) => ({ $gt: v }),
         in: (v: readonly unknown[]) => ({ $in: v }),
+        or: (list: readonly Record<string, unknown>[]) => ({ $or: list }),
       },
       collection: (name: string) => ({
         add: ({ data }: { data: Record<string, unknown> }) => {
@@ -232,5 +237,35 @@ describe('云开发 world 仓储', () => {
     const pairs = await repo.findBorderPairsByIds(['a_b', 'b_c', 'missing']);
     expect(pairs).toHaveLength(2);
     expect(state.whereInCalls).toBe(1);
+  });
+
+  it('decrementRegionCityCount 把 full 地区降回 open，findGatewayById 与 findGatewaysBySlotId 按口岸查询', async () => {
+    const repo = createCloudbaseWorldRepository();
+    colMap('region').set('c_1_1', {
+      _id: 'c_1_1',
+      country_id: 'c_1',
+      country_seq: 1,
+      seq: 1,
+      state: 'full',
+      city_count: SLOTS_PER_REGION,
+    });
+    const decremented = await repo.decrementRegionCityCount('c_1_1');
+    expect(decremented?.city_count).toBe(SLOTS_PER_REGION - 1);
+    expect(decremented?.state).toBe('open');
+
+    colMap('gateway').set('gw_1', {
+      _id: 'gw_1',
+      country_id: 'c_1',
+      region_a: 'c_1_1',
+      region_b: 'c_1_2',
+      slot_a: 'c_1_1_4',
+      slot_b: 'c_1_2_1',
+      kind: 'land',
+    });
+    expect((await repo.findGatewayById('gw_1'))?.id).toBe('gw_1');
+    expect(await repo.findGatewayById('missing')).toBeNull();
+    expect((await repo.findGatewaysBySlotId('c_1_1_4')).map((g) => g.id)).toEqual(['gw_1']);
+    expect((await repo.findGatewaysBySlotId('c_1_2_1')).map((g) => g.id)).toEqual(['gw_1']);
+    expect(await repo.findGatewaysBySlotId('c_1_1_1')).toEqual([]);
   });
 });

@@ -2,11 +2,13 @@ import type {
   MailListResult,
   MailMarkReadResult,
   MaintenanceStatus,
+  NotifySubscribeResult,
+  NotifyTemplate,
   PingResult,
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
 import type { PlayerDoc } from '../../identity';
-import { AppError, type IdGenerator } from '../../shared';
+import { AppError, type IdGenerator, type OpenidCipher } from '../../shared';
 import type {
   CreateMailResult,
   JobDoc,
@@ -14,7 +16,9 @@ import type {
   JobQueueRepository,
   MailDoc,
   MailRepository,
+  NotifyQuotaRepository,
   OpsSwitchRepository,
+  WeChatSubscribeSender,
 } from '../repository/ops-repository';
 import {
   executeCreateMail,
@@ -22,6 +26,14 @@ import {
   executeMarkMailsRead,
   type ListMailsOptions,
 } from './ops-mail';
+import {
+  executeHourlyNotifications,
+  executeSubscribeNotifications,
+  parsePauseBorderDeadlinesSwitch,
+  type HourlyNotificationWork,
+  type OpsNotifyDeps,
+  type PauseBorderDeadlinesState,
+} from './ops-notify';
 
 const SWITCH_CACHE_TTL_MS = 60_000;
 const DEFAULT_TICK_BUDGET_MS = 1_800;
@@ -33,6 +45,7 @@ const NEW_PLAYER_PAUSED_KEY = 'new_player_paused';
 const SYNC_INTERVAL_SEC_KEY = 'sync_interval_sec';
 const RATE_LIMIT_PER_MIN_KEY = 'rate_limit_per_min';
 const MAINTENANCE_KEY = 'maintenance';
+const PAUSE_BORDER_DEADLINES_KEY = 'pause_border_deadlines';
 const DEFAULT_SYNC_INTERVAL_SEC = BALANCE_CONFIG_V1.time.syncIntervalSec;
 const MIN_SYNC_INTERVAL_SEC = 15;
 const MAX_SYNC_INTERVAL_SEC = 3_600;
@@ -51,11 +64,27 @@ export interface InitialCountryOutcome {
   needsOpenRegion: boolean;
 }
 
+export interface BorderDeadlinesTickInput {
+  nowMs: number;
+  deadlinePaused: boolean;
+  resumeDeltaMs: number;
+  resumePausedAt: number | null;
+  budgetDeadlineMs: number;
+}
+
+export interface BorderDeadlinesTickOutcome {
+  processedDeadlines: number;
+  resumeCompleted: boolean;
+}
+
 export interface TickHandlers {
   ensureInitialCountry(): Promise<InitialCountryOutcome>;
   runCityMoveIn(cityId: string): Promise<void>;
   runPrepareCountry(countrySeq: number): Promise<InitialCountryOutcome>;
   runOpenRegionBatch(regionId: string, batchSize: number): Promise<OpenRegionBatchOutcome>;
+  runBorderDeadlinesTick?: (input: BorderDeadlinesTickInput) => Promise<BorderDeadlinesTickOutcome>;
+  runCityEnd?: (cityId: string, endReason: string) => Promise<void>;
+  loadHourlyNotificationWork?: (nowMs: number) => Promise<HourlyNotificationWork>;
 }
 
 export interface TickOptions {
@@ -67,6 +96,10 @@ export interface TickResult {
   executedMoveIns: number;
   generatedSlots: number;
   openedRegions: number;
+  processedDeadlines: number;
+  executedCityEnds: number;
+  sentNotifications: number;
+  protectionMailsSent: number;
   elapsedMs: number;
 }
 
@@ -75,6 +108,9 @@ export interface OpsServiceDependencies {
   jobRepository?: JobQueueRepository;
   switchRepository?: OpsSwitchRepository;
   mailRepository?: MailRepository;
+  notifyQuotaRepository?: NotifyQuotaRepository;
+  subscribeSender?: WeChatSubscribeSender;
+  openidCipher?: OpenidCipher;
   generateId?: IdGenerator;
   getPlayerMailVersion?: (cityId: string | null) => Promise<number>;
   bumpPlayerMailVersion?: (cityId: string | null) => Promise<number>;
@@ -88,6 +124,8 @@ export interface OpsService {
   getSyncIntervalSec(): Promise<number>;
   getRateLimitPerMin(): Promise<number>;
   getMaintenanceStatus(): Promise<MaintenanceStatus>;
+  getPauseBorderDeadlinesState(): Promise<PauseBorderDeadlinesState>;
+  isBorderDeadlinesPaused(): Promise<boolean>;
   invalidateSwitchCache(): void;
   enqueueJob(kind: JobKind, key: string, payload?: Record<string, unknown>): Promise<JobDoc>;
   enqueueCityEndJob(cityId: string, endReason: string): Promise<JobDoc>;
@@ -95,6 +133,11 @@ export interface OpsService {
   createMail(doc: MailDoc): Promise<CreateMailResult>;
   listMails(player: PlayerDoc, options?: ListMailsOptions): Promise<MailListResult>;
   markMailsRead(player: PlayerDoc, mailIds: readonly string[]): Promise<MailMarkReadResult>;
+  subscribeNotifications(
+    player: PlayerDoc,
+    acceptedTemplates: readonly NotifyTemplate[],
+    openid?: string,
+  ): Promise<NotifySubscribeResult>;
 }
 
 interface SwitchCacheEntry {
@@ -116,6 +159,7 @@ interface TickCounters {
   executedMoveIns: number;
   generatedSlots: number;
   openedRegions: number;
+  executedCityEnds: number;
 }
 
 function makeJobId(kind: JobKind, key: string): string {
@@ -209,9 +253,42 @@ async function runSingleOpenRegionJob(
   }
 }
 
+async function runSingleCityEndJob(ctx: TickContext, job: JobDoc): Promise<boolean> {
+  if (!ctx.handlers.runCityEnd) {
+    return false;
+  }
+  try {
+    const endReason =
+      typeof job.payload.endReason === 'string' && job.payload.endReason.length > 0
+        ? job.payload.endReason
+        : 'ended';
+    await ctx.handlers.runCityEnd(job.key, endReason);
+    await ctx.jobRepo.completeJob(job.id, ctx.owner, ctx.now());
+    return true;
+  } catch (error) {
+    await handleJobError(ctx, job, error);
+    return false;
+  }
+}
+
 async function runNextTickJob(ctx: TickContext, counters: TickCounters): Promise<boolean> {
   const currentMs = ctx.now();
   const leaseUntil = currentMs + DEFAULT_JOB_LEASE_MS;
+
+  if (ctx.handlers.runCityEnd) {
+    const endJob = await ctx.jobRepo.acquireNextJob(
+      'city_end',
+      ctx.owner,
+      leaseUntil,
+      currentMs,
+      ctx.attemptedIds,
+    );
+    if (endJob) {
+      ctx.attemptedIds.add(endJob.id);
+      if (await runSingleCityEndJob(ctx, endJob)) counters.executedCityEnds += 1;
+      return true;
+    }
+  }
 
   const moveInJob = await ctx.jobRepo.acquireNextJob(
     'city_move_in',
@@ -255,17 +332,22 @@ async function runNextTickJob(ctx: TickContext, counters: TickCounters): Promise
   return true;
 }
 
-async function executeTickLoop(
+async function executeTickJobLoop(
   ctx: TickContext,
   startMs: number,
   budgetMs: number,
-): Promise<TickResult> {
-  const counters: TickCounters = { executedMoveIns: 0, generatedSlots: 0, openedRegions: 0 };
+): Promise<TickCounters> {
+  const counters: TickCounters = {
+    executedMoveIns: 0,
+    generatedSlots: 0,
+    openedRegions: 0,
+    executedCityEnds: 0,
+  };
   while (ctx.now() - startMs < budgetMs) {
     const progressed = await runNextTickJob(ctx, counters);
     if (!progressed) break;
   }
-  return { ...counters, elapsedMs: ctx.now() - startMs };
+  return counters;
 }
 
 async function readCachedSwitch(
@@ -303,10 +385,72 @@ function buildPendingJobDoc(
   };
 }
 
+async function runBorderDeadlinesStage(params: {
+  switchRepository: OpsSwitchRepository | undefined;
+  switchCache: Map<string, SwitchCacheEntry>;
+  handlers: TickHandlers;
+  nowMs: number;
+  budgetDeadlineMs: number;
+}): Promise<number> {
+  if (!params.handlers.runBorderDeadlinesTick) return 0;
+  const rawSwitch = params.switchRepository
+    ? (await params.switchRepository.getSwitch(PAUSE_BORDER_DEADLINES_KEY))?.value
+    : undefined;
+  const pauseState = parsePauseBorderDeadlinesSwitch(rawSwitch);
+  const resumePausedAt = !pauseState.active ? pauseState.pausedAt : null;
+  const resumeDeltaMs = resumePausedAt !== null ? Math.max(0, params.nowMs - resumePausedAt) : 0;
+  const outcome = await params.handlers.runBorderDeadlinesTick({
+    nowMs: params.nowMs,
+    deadlinePaused: pauseState.active,
+    resumeDeltaMs,
+    resumePausedAt,
+    budgetDeadlineMs: params.budgetDeadlineMs,
+  });
+  if (resumePausedAt !== null && outcome.resumeCompleted && params.switchRepository) {
+    const cleared = await params.switchRepository.compareAndSetSwitch(
+      PAUSE_BORDER_DEADLINES_KEY,
+      (currentValue) => {
+        const cur = parsePauseBorderDeadlinesSwitch(currentValue);
+        return !cur.active && cur.pausedAt === resumePausedAt;
+      },
+      { active: false, pausedAt: null },
+      params.nowMs,
+    );
+    if (cleared) {
+      params.switchCache.delete(PAUSE_BORDER_DEADLINES_KEY);
+    }
+  }
+  return outcome.processedDeadlines;
+}
+
+async function runHourlyNotifyStage(params: {
+  notifyDeps: OpsNotifyDeps;
+  handlers: TickHandlers;
+  now: () => number;
+  budgetDeadlineMs: number;
+}): Promise<{ sentNotifications: number; protectionMailsSent: number }> {
+  if (!params.handlers.loadHourlyNotificationWork || params.now() >= params.budgetDeadlineMs) {
+    return { sentNotifications: 0, protectionMailsSent: 0 };
+  }
+  const outcome = await executeHourlyNotifications(
+    params.notifyDeps,
+    params.handlers.loadHourlyNotificationWork,
+    params.now(),
+    params.budgetDeadlineMs,
+  );
+  return {
+    sentNotifications: outcome.sentNotifications,
+    protectionMailsSent: outcome.protectionMailsSent,
+  };
+}
+
 async function runTickWithDeps(
   deps: {
     now: () => number;
     jobRepository: JobQueueRepository | undefined;
+    switchRepository: OpsSwitchRepository | undefined;
+    switchCache: Map<string, SwitchCacheEntry>;
+    notifyDeps: OpsNotifyDeps;
     generateId: IdGenerator;
     enqueueJob: OpsService['enqueueJob'];
   },
@@ -315,32 +459,50 @@ async function runTickWithDeps(
 ): Promise<TickResult> {
   const startMs = deps.now();
   const budgetMs = Math.max(1, options.budgetMs ?? DEFAULT_TICK_BUDGET_MS);
+  const budgetDeadlineMs = startMs + budgetMs;
   const batchSize = Math.max(1, options.openRegionBatchSize ?? DEFAULT_OPEN_REGION_BATCH_SIZE);
+
+  const processedDeadlines = await runBorderDeadlinesStage({
+    switchRepository: deps.switchRepository,
+    switchCache: deps.switchCache,
+    handlers,
+    nowMs: startMs,
+    budgetDeadlineMs,
+  });
+
   const init = await handlers.ensureInitialCountry();
   if (init.needsOpenRegion) {
     await deps.enqueueJob('open_region', init.firstRegionId, { regionId: init.firstRegionId });
   }
-  if (!deps.jobRepository) {
-    return {
-      executedMoveIns: 0,
-      generatedSlots: 0,
-      openedRegions: 0,
-      elapsedMs: deps.now() - startMs,
-    };
-  }
-  return executeTickLoop(
-    {
-      jobRepo: deps.jobRepository,
-      now: deps.now,
-      handlers,
-      enqueueJob: deps.enqueueJob,
-      owner: deps.generateId(),
-      batchSize,
-      attemptedIds: new Set<string>(),
-    },
-    startMs,
-    budgetMs,
-  );
+  const jobCounters: TickCounters = deps.jobRepository
+    ? await executeTickJobLoop(
+        {
+          jobRepo: deps.jobRepository,
+          now: deps.now,
+          handlers,
+          enqueueJob: deps.enqueueJob,
+          owner: deps.generateId(),
+          batchSize,
+          attemptedIds: new Set<string>(),
+        },
+        startMs,
+        budgetMs,
+      )
+    : { executedMoveIns: 0, generatedSlots: 0, openedRegions: 0, executedCityEnds: 0 };
+
+  const notifyCounters = await runHourlyNotifyStage({
+    notifyDeps: deps.notifyDeps,
+    handlers,
+    now: deps.now,
+    budgetDeadlineMs,
+  });
+
+  return {
+    ...jobCounters,
+    processedDeadlines,
+    ...notifyCounters,
+    elapsedMs: deps.now() - startMs,
+  };
 }
 
 function parseClampedPositiveInt(
@@ -380,31 +542,16 @@ async function readClampedIntSwitch(
   return parseClampedPositiveInt(raw, params.fallback, params.min, params.max);
 }
 
-/** 运营模块服务：时间探测、配置版本校验、带 60 秒实例缓存的开关与定时任务接力。 */
-export function createOpsService(deps: OpsServiceDependencies): OpsService {
-  const { now, jobRepository, switchRepository, mailRepository } = deps;
-  const generateId: IdGenerator = deps.generateId ?? (() => `tick-${String(now())}`);
-  const switchCache = new Map<string, SwitchCacheEntry>();
-  const mailDeps = {
-    mailRepository,
-    now,
-    getPlayerMailVersion: deps.getPlayerMailVersion ?? (() => Promise.resolve(0)),
-    bumpPlayerMailVersion: deps.bumpPlayerMailVersion ?? (() => Promise.resolve(0)),
-  };
-
-  const enqueueJob: OpsService['enqueueJob'] = async (kind, key, payload = {}) => {
-    const job = buildPendingJobDoc(kind, key, payload, now());
-    return jobRepository ? jobRepository.enqueueJob(job) : job;
-  };
-
+function buildSwitchReaders(
+  switchRepository: OpsSwitchRepository | undefined,
+  switchCache: Map<string, SwitchCacheEntry>,
+  now: () => number,
+) {
+  const getPauseBorderDeadlinesState = async (): Promise<PauseBorderDeadlinesState> =>
+    parsePauseBorderDeadlinesSwitch(
+      await readCachedSwitch(switchRepository, switchCache, PAUSE_BORDER_DEADLINES_KEY, now()),
+    );
   return {
-    ping: () => ({ serverTime: now() }),
-    getConfigVersion: () => CONFIG_VERSION,
-    checkConfigVersion(configVersion) {
-      if (configVersion !== undefined && configVersion < CONFIG_VERSION - 1) {
-        throw new AppError('CONFIG_OUTDATED', '配置版本过旧，请重启更新');
-      }
-    },
     isNewPlayerPaused: async () =>
       Boolean(await readCachedSwitch(switchRepository, switchCache, NEW_PLAYER_PAUSED_KEY, now())),
     getSyncIntervalSec: () =>
@@ -427,15 +574,60 @@ export function createOpsService(deps: OpsServiceDependencies): OpsService {
       parseMaintenanceSwitch(
         await readCachedSwitch(switchRepository, switchCache, MAINTENANCE_KEY, now()),
       ),
+    getPauseBorderDeadlinesState,
+    isBorderDeadlinesPaused: async () => (await getPauseBorderDeadlinesState()).active,
     invalidateSwitchCache: () => {
       switchCache.clear();
     },
+  };
+}
+
+/** 运营模块服务：时间探测、配置版本校验、带 60 秒实例缓存的开关与定时任务接力。 */
+export function createOpsService(deps: OpsServiceDependencies): OpsService {
+  const { now, jobRepository, switchRepository, mailRepository } = deps;
+  const generateId: IdGenerator = deps.generateId ?? (() => `tick-${String(now())}`);
+  const switchCache = new Map<string, SwitchCacheEntry>();
+  const mailDeps = {
+    mailRepository,
+    now,
+    getPlayerMailVersion: deps.getPlayerMailVersion ?? (() => Promise.resolve(0)),
+    bumpPlayerMailVersion: deps.bumpPlayerMailVersion ?? (() => Promise.resolve(0)),
+  };
+  const notifyDeps: OpsNotifyDeps = {
+    quotaRepository: deps.notifyQuotaRepository,
+    subscribeSender: deps.subscribeSender,
+    openidCipher: deps.openidCipher,
+    switchRepository,
+    mailRepository,
+    bumpPlayerMailVersion: mailDeps.bumpPlayerMailVersion,
+    now,
+  };
+  const enqueueJob: OpsService['enqueueJob'] = async (kind, key, payload = {}) => {
+    const job = buildPendingJobDoc(kind, key, payload, now());
+    return jobRepository ? jobRepository.enqueueJob(job) : job;
+  };
+
+  return {
+    ping: () => ({ serverTime: now() }),
+    getConfigVersion: () => CONFIG_VERSION,
+    checkConfigVersion(configVersion) {
+      if (configVersion !== undefined && configVersion < CONFIG_VERSION - 1) {
+        throw new AppError('CONFIG_OUTDATED', '配置版本过旧，请重启更新');
+      }
+    },
+    ...buildSwitchReaders(switchRepository, switchCache, now),
     enqueueJob,
     enqueueCityEndJob: (cityId, endReason) => enqueueJob('city_end', cityId, { cityId, endReason }),
     runTick: (options, handlers) =>
-      runTickWithDeps({ now, jobRepository, generateId, enqueueJob }, options, handlers),
+      runTickWithDeps(
+        { now, jobRepository, switchRepository, switchCache, notifyDeps, generateId, enqueueJob },
+        options,
+        handlers,
+      ),
     createMail: (doc) => executeCreateMail(mailRepository, doc),
     listMails: (player, options) => executeListMails(mailDeps, player, options),
     markMailsRead: (player, mailIds) => executeMarkMailsRead(mailDeps, player, mailIds),
+    subscribeNotifications: (player, acceptedTemplates, openid) =>
+      executeSubscribeNotifications(notifyDeps, player, acceptedTemplates, openid),
   };
 }

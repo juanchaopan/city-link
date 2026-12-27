@@ -44,6 +44,20 @@ export function beijingCalendarDay(timestampMs: number): number {
   return Math.floor((timestampMs + BEIJING_OFFSET_MS) / DAY_MS);
 }
 
+/** 显式按 UTC+8 换算北京时间日期键（YYYYMMDD）与小时键（YYYYMMDDHH），不依赖容器本地时区。 */
+export function formatBeijingDateAndHour(timestampMs: number): {
+  beijingDate: string;
+  beijingHour: string;
+} {
+  const shifted = new Date(timestampMs + BEIJING_OFFSET_MS);
+  const year = String(shifted.getUTCFullYear());
+  const month = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(shifted.getUTCDate()).padStart(2, '0');
+  const hour = String(shifted.getUTCHours()).padStart(2, '0');
+  const beijingDate = `${year}${month}${day}`;
+  return { beijingDate, beijingHour: `${beijingDate}${hour}` };
+}
+
 /** 构造相邻两位置的规范化 border_pair / gateway 文档主键（字典序小的在前）。 */
 export function makeOrderedPairId(slotA: string, slotB: string): string {
   return slotA < slotB ? `${slotA}_${slotB}` : `${slotB}_${slotA}`;

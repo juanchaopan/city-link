@@ -130,6 +130,14 @@ export type ConstructionKind = z.infer<typeof constructionKindSchema>;
 export const borderPortKindSchema = legacyStubKindSchema;
 export type BorderPortKind = z.infer<typeof borderPortKindSchema>;
 
+/** 边界接口单侧的在用线头类型（含无头态 none）。 */
+export const borderPortHeadSchema = z.enum(['highway', 'rail', 'ramp', 'freight_station', 'none']);
+export type BorderPortHead = z.infer<typeof borderPortHeadSchema>;
+
+/** 当场确认操作上报的边界线头类型（非空）。 */
+export const borderPortActiveHeadSchema = z.enum(['highway', 'rail', 'ramp', 'freight_station']);
+export type BorderPortActiveHead = z.infer<typeof borderPortActiveHeadSchema>;
+
 export const immediateOpTypeSchema = z.enum([
   'build_border',
   'connect_border',
@@ -150,6 +158,9 @@ export const immediateOpReasonCodeSchema = z.enum([
   'COOLDOWN',
   'ALREADY_EXISTS',
   'OFFLINE_REQUIRED',
+  'EMPTY_SLOT',
+  'QUEUED_CANNOT_CONNECT',
+  'LEVEL_REQUIRED',
 ]);
 export type ImmediateOpReasonCode = z.infer<typeof immediateOpReasonCodeSchema>;
 
@@ -443,6 +454,7 @@ export const immediateOpSchema = z.object({
   type: immediateOpTypeSchema,
   pairId: requestIdSchema,
   kind: borderPortKindSchema,
+  head: borderPortActiveHeadSchema.optional(),
   cell: coordSchema.optional(),
   constructionId: objectIdSchema.optional(),
   schemeCost: nonNegIntSchema.optional(),
@@ -458,6 +470,8 @@ export const immediateOpResultSchema = z.object({
   kind: borderPortKindSchema,
   status: immediateOpStatusSchema,
   reasonCode: immediateOpReasonCodeSchema.optional(),
+  freezesDeadline: z.boolean().optional(),
+  cancelledRefund: nonNegIntSchema.optional(),
 });
 export type ImmediateOpResult = z.infer<typeof immediateOpResultSchema>;
 

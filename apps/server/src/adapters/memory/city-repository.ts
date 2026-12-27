@@ -1,13 +1,18 @@
+import type { BorderPortKind } from '@city-link/protocol';
 import {
   canCityLevelUp,
   capDisplayXp,
   createEmptyXpLevelAt,
+  isDeadlineExpiredAfterGrace,
+  isNeighborRequestingUs,
   updateXpLevelMilestones,
   XP_LEVEL_MILESTONE_COUNT,
 } from '@city-link/sim';
 import type {
   ApplyBorderPairMutationTxInput,
   ApplyBorderPairMutationTxResult,
+  BorderExpiryGuard,
+  BorderPairDoc,
   CancelBorderConstructionTxInput,
   CancelBorderConstructionTxResult,
   CityDoc,
@@ -17,13 +22,16 @@ import type {
   CreateCityTxInput,
   CreateCityTxResult,
   MailDoc,
+  ResolveLineHeadMailSpec,
   RunningPortRef,
   StampCitySyncInput,
   SyncAuditDelta,
+  SystemBorderPairMutationTxInput,
+  SystemBorderPairMutationTxResult,
   UpgradeCityLevelTxInput,
   UpgradeCityLevelTxResult,
 } from '../../modules/city/repository/city-repository';
-import { isCityEndedOrEnding } from '../../modules/shared';
+import { isCityEndedOrEnding, MAIL_RETENTION_MS } from '../../modules/shared';
 import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
 
 function isMemorySlotUnavailable(
@@ -78,18 +86,18 @@ function backfillBorderInMemory(
   pairId: string,
   slotId: string,
   cityId: string,
-): boolean {
+): BorderPairDoc | null {
   const pair = db.borderPairs.get(pairId);
-  if (!pair) return false;
+  if (!pair) return null;
   if (pair.slot_a === slotId) {
     pair.city_a = cityId;
-    return true;
+    return cloneRecord(pair);
   }
   if (pair.slot_b === slotId) {
     pair.city_b = cityId;
-    return true;
+    return cloneRecord(pair);
   }
-  return false;
+  return null;
 }
 
 function deliverMailInMemory(db: MemoryDatabase, mail: MailDoc, neighborCityId: string): boolean {
@@ -133,31 +141,84 @@ function stampCityInMemory(db: MemoryDatabase, input: StampCitySyncInput): boole
   return true;
 }
 
-function applyBorderSideEffectsInMemory(
+interface BorderTxCommonEffects {
+  pairId: string;
+  nextPair: BorderPairDoc;
+  notifyCityIds: readonly string[];
+  lineHeadMail?: { mail: MailDoc; recipientCityId: string } | null;
+  resolveLineHeadMails?: readonly ResolveLineHeadMailSpec[];
+  noticeMail?: { mail: MailDoc; recipientCityId: string } | null;
+  runningPortUpdate?: {
+    targetCityId: string;
+    expectedRunningPort: RunningPortRef | null;
+    nextRunningPort: RunningPortRef | null;
+  } | null;
+  secondaryRunningPortUpdate?: {
+    targetCityId: string;
+    expectedRunningPort: RunningPortRef | null;
+    nextRunningPort: RunningPortRef | null;
+  } | null;
+}
+
+function resolveLineHeadMailInMemory(db: MemoryDatabase, resolve: ResolveLineHeadMailSpec): void {
+  const mail = db.mails.get(resolve.mailId);
+  if (mail?.city_id !== resolve.cityId) return;
+  const alreadyResolved = mail.resolved_at !== null;
+  mail.resolved_at = resolve.nowMs;
+  mail.expires_at = resolve.nowMs + MAIL_RETENTION_MS;
+  if (resolve.detachOwner) {
+    mail.player_id = '';
+    mail.city_id = '';
+    return;
+  }
+  if (!alreadyResolved) {
+    const inbox = db.cityInboxes.get(resolve.cityId);
+    if (inbox) inbox.mail_version += 1;
+  }
+}
+
+function applyRunningPortUpdatesInMemory(
   db: MemoryDatabase,
-  input: ApplyBorderPairMutationTxInput,
+  updates: readonly (BorderTxCommonEffects['runningPortUpdate'] | undefined)[],
 ): void {
-  db.borderPairs.set(input.pairId, cloneRecord(input.nextPair));
-  if (input.notifyCityId) {
-    const notifyInbox = db.cityInboxes.get(input.notifyCityId);
-    if (notifyInbox) notifyInbox.ports_version += 1;
-  }
-  if (input.lineHeadMail) {
-    db.mails.set(input.lineHeadMail.mail.id, cloneRecord(input.lineHeadMail.mail));
-    const recipientInbox = db.cityInboxes.get(input.lineHeadMail.recipientCityId);
-    if (recipientInbox) recipientInbox.mail_version += 1;
-  }
-  if (input.runningPortUpdate) {
-    const targetCity = db.cities.get(input.runningPortUpdate.targetCityId);
+  for (const update of updates) {
+    if (!update) continue;
+    const targetCity = db.cities.get(update.targetCityId);
     if (targetCity) {
-      targetCity.running_port = cloneRecord(input.runningPortUpdate.nextRunningPort);
+      targetCity.running_port = cloneRecord(update.nextRunningPort);
     }
   }
 }
 
+function applyCommonBorderEffectsInMemory(
+  db: MemoryDatabase,
+  effects: BorderTxCommonEffects,
+): void {
+  db.borderPairs.set(effects.pairId, cloneRecord(effects.nextPair));
+  for (const notifyCityId of effects.notifyCityIds) {
+    const notifyInbox = db.cityInboxes.get(notifyCityId);
+    if (notifyInbox) notifyInbox.ports_version += 1;
+  }
+  if (effects.lineHeadMail) {
+    db.mails.set(effects.lineHeadMail.mail.id, cloneRecord(effects.lineHeadMail.mail));
+    const recipientInbox = db.cityInboxes.get(effects.lineHeadMail.recipientCityId);
+    if (recipientInbox) recipientInbox.mail_version += 1;
+  }
+  for (const resolve of effects.resolveLineHeadMails ?? []) {
+    resolveLineHeadMailInMemory(db, resolve);
+  }
+  if (effects.noticeMail) {
+    deliverMailInMemory(db, effects.noticeMail.mail, effects.noticeMail.recipientCityId);
+  }
+  applyRunningPortUpdatesInMemory(db, [
+    effects.runningPortUpdate,
+    effects.secondaryRunningPortUpdate,
+  ]);
+}
+
 function hasRunningPortConflictInMemory(
   db: MemoryDatabase,
-  update: ApplyBorderPairMutationTxInput['runningPortUpdate'],
+  update: BorderTxCommonEffects['runningPortUpdate'],
 ): boolean {
   if (!update) return false;
   const targetCity = db.cities.get(update.targetCityId);
@@ -165,34 +226,97 @@ function hasRunningPortConflictInMemory(
   return !sameRunningPort(targetCity.running_port, update.expectedRunningPort);
 }
 
+interface MemoryBorderMutationParams extends BorderTxCommonEffects {
+  expectedVersion: number;
+  actorGuard?: { actorCityId: string; expectedSyncSeq: number };
+}
+
+function executeBorderPairMutationInMemory(
+  db: MemoryDatabase,
+  params: MemoryBorderMutationParams,
+): ApplyBorderPairMutationTxResult {
+  if (params.actorGuard) {
+    const actorCity = db.cities.get(params.actorGuard.actorCityId);
+    if (
+      actorCity?.status !== 'active' ||
+      actorCity.sync_seq !== params.actorGuard.expectedSyncSeq
+    ) {
+      return { status: 'stale' };
+    }
+  }
+  if ((db.borderPairs.get(params.pairId)?.version ?? 0) !== params.expectedVersion) {
+    return { status: 'version_conflict' };
+  }
+  if (
+    hasRunningPortConflictInMemory(db, params.runningPortUpdate) ||
+    hasRunningPortConflictInMemory(db, params.secondaryRunningPortUpdate)
+  ) {
+    return { status: 'running_port_conflict' };
+  }
+  applyCommonBorderEffectsInMemory(db, params);
+  return { status: 'committed', pair: cloneRecord(params.nextPair) };
+}
+
 function applyBorderPairMutationInMemory(
   db: MemoryDatabase,
   input: ApplyBorderPairMutationTxInput,
 ): ApplyBorderPairMutationTxResult {
-  const actorCity = db.cities.get(input.actorCityId);
-  if (actorCity?.status !== 'active' || actorCity.sync_seq !== input.expectedSyncSeq) {
-    return { status: 'stale' };
-  }
-  if ((db.borderPairs.get(input.pairId)?.version ?? 0) !== input.expectedVersion) {
-    return { status: 'version_conflict' };
-  }
-  if (hasRunningPortConflictInMemory(db, input.runningPortUpdate)) {
-    return { status: 'running_port_conflict' };
-  }
-  applyBorderSideEffectsInMemory(db, input);
-  return { status: 'committed', pair: cloneRecord(input.nextPair) };
+  return executeBorderPairMutationInMemory(db, {
+    actorGuard: { actorCityId: input.actorCityId, expectedSyncSeq: input.expectedSyncSeq },
+    pairId: input.pairId,
+    expectedVersion: input.expectedVersion,
+    nextPair: input.nextPair,
+    notifyCityIds: input.notifyCityId ? [input.notifyCityId] : [],
+    lineHeadMail: input.lineHeadMail,
+    resolveLineHeadMails: input.resolveLineHeadMail ? [input.resolveLineHeadMail] : [],
+    noticeMail: input.noticeMail,
+    runningPortUpdate: input.runningPortUpdate,
+    secondaryRunningPortUpdate: input.secondaryRunningPortUpdate,
+  });
+}
+
+function mergeResolveSpecs(
+  single?: ResolveLineHeadMailSpec | null,
+  list?: readonly ResolveLineHeadMailSpec[],
+): ResolveLineHeadMailSpec[] {
+  const out: ResolveLineHeadMailSpec[] = [];
+  if (single) out.push(single);
+  if (list) out.push(...list);
+  return out;
+}
+
+function updateBorderPairSystemInMemory(
+  db: MemoryDatabase,
+  input: SystemBorderPairMutationTxInput,
+): SystemBorderPairMutationTxResult {
+  const res = executeBorderPairMutationInMemory(db, {
+    pairId: input.pairId,
+    expectedVersion: input.expectedVersion,
+    nextPair: input.nextPair,
+    notifyCityIds: input.notifyCityIds ?? [],
+    lineHeadMail: input.lineHeadMail,
+    resolveLineHeadMails: mergeResolveSpecs(input.resolveLineHeadMail, input.resolveLineHeadMails),
+    noticeMail: input.noticeMail,
+    runningPortUpdate: input.runningPortUpdate,
+    secondaryRunningPortUpdate: input.secondaryRunningPortUpdate,
+  });
+  return res.status === 'stale' ? { status: 'version_conflict' } : res;
 }
 
 function markImmediateOpCancelledInMemory(
   actorCity: CityDoc,
   opId: string,
   reasonCode: CancelBorderConstructionTxInput['reasonCode'],
+  cancelledRefund?: number,
 ): void {
   if (!actorCity.last_batch_result) return;
   for (const item of actorCity.last_batch_result.immediateOps) {
     if (item.opId === opId) {
       item.status = 'cancelled';
       item.reasonCode = reasonCode;
+      if (cancelledRefund !== undefined) {
+        item.cancelledRefund = cancelledRefund;
+      }
     }
   }
 }
@@ -214,7 +338,7 @@ function cancelBorderConstructionInMemory(
   }
   const actorInbox = db.cityInboxes.get(input.actorCityId);
   if (actorInbox) actorInbox.ports_version += 1;
-  markImmediateOpCancelledInMemory(actorCity, input.opId, input.reasonCode);
+  markImmediateOpCancelledInMemory(actorCity, input.opId, input.reasonCode, input.cancelledRefund);
   return { status: 'committed' };
 }
 
@@ -264,55 +388,56 @@ function recordSyncAuditInMemory(db: MemoryDatabase, delta: SyncAuditDelta): voi
   existing.updated_at = delta.nowMs;
 }
 
-function clearSingleEndedPairInMemory(
-  db: MemoryDatabase,
-  pair: MemoryDatabase['borderPairs'] extends Map<string, infer V> ? V : never,
-  side: 'a' | 'b',
-  cityId: string,
+function isSideExpiredForGuardInMemory(
+  ourDoc: { state?: string; matched?: boolean; deadline?: number | null },
+  guard: BorderExpiryGuard,
   nowMs: number,
-): void {
-  const neighborCityId = side === 'a' ? pair.city_b : pair.city_a;
-  if (side === 'a') pair.city_a = null;
-  else pair.city_b = null;
-  pair.version += 1;
-
-  for (const kind of ['highway', 'rail'] as const) {
-    const port = pair.ports[kind];
-    if (port) {
-      const sideDoc = side === 'a' ? port.side_a : port.side_b;
-      sideDoc.head = 'none';
-      sideDoc.state = 'none';
-      sideDoc.matched = false;
-      sideDoc.deadline = null;
-      sideDoc.connect_construction = null;
-      sideDoc.connect_finish = null;
-      sideDoc.cancelled_construction = null;
-    }
-    const mail = db.mails.get(`${pair.id}_${side}_${kind}`);
-    if (mail?.city_id === cityId) {
-      mail.resolved_at = nowMs;
-      mail.player_id = '';
-      mail.city_id = '';
-    }
+): boolean {
+  if (ourDoc.state !== 'running' || ourDoc.matched === true || ourDoc.deadline == null) {
+    return false;
   }
-  if (neighborCityId) {
-    const neighborInbox = db.cityInboxes.get(neighborCityId);
-    if (neighborInbox) neighborInbox.ports_version += 1;
-  }
+  if (!isDeadlineExpiredAfterGrace(ourDoc.deadline, nowMs)) return false;
+  return guard.minGraceExpiredAtMs === undefined || nowMs >= guard.minGraceExpiredAtMs;
 }
 
-function clearEndedCityBordersAndMailsInMemory(
+function resolveGuardSidesInMemory(
+  pair: BorderPairDoc,
+  port: NonNullable<BorderPairDoc['ports']['highway']>,
+  side: 'a' | 'b',
+) {
+  return side === 'a'
+    ? {
+        expectedSlotId: pair.slot_a,
+        ourDoc: port.side_a,
+        otherDoc: port.side_b,
+        otherCityId: pair.city_b,
+      }
+    : {
+        expectedSlotId: pair.slot_b,
+        ourDoc: port.side_b,
+        otherDoc: port.side_a,
+        otherCityId: pair.city_a,
+      };
+}
+
+function verifyBorderExpiryGuardInMemory(
   db: MemoryDatabase,
-  cityId: string,
+  city: CityDoc,
+  guard: BorderExpiryGuard,
   nowMs: number,
-): void {
-  for (const pair of db.borderPairs.values()) {
-    const side: 'a' | 'b' | null =
-      pair.city_a === cityId ? 'a' : pair.city_b === cityId ? 'b' : null;
-    if (side) {
-      clearSingleEndedPairInMemory(db, pair, side, cityId, nowMs);
-    }
-  }
+): boolean {
+  const pair = db.borderPairs.get(guard.pairId);
+  const port = pair?.ports[guard.kind];
+  if (!pair || !port) return false;
+  const resolved = resolveGuardSidesInMemory(pair, port, guard.side);
+  if (resolved.expectedSlotId !== city.slot_id) return false;
+  if (!isSideExpiredForGuardInMemory(resolved.ourDoc, guard, nowMs)) return false;
+  const otherCity = resolved.otherCityId ? db.cities.get(resolved.otherCityId) : undefined;
+  return isNeighborRequestingUs({
+    hasNeighborCity: otherCity?.status === 'active',
+    neighborHead: resolved.otherDoc.head,
+    everConnected: Boolean(port.ever_connected),
+  });
 }
 
 function beginCityEndInMemory(
@@ -320,9 +445,13 @@ function beginCityEndInMemory(
   cityId: string,
   reason: string,
   nowMs: number,
+  borderExpiryGuard?: BorderExpiryGuard,
 ): boolean {
   const city = db.cities.get(cityId);
   if (city?.status !== 'active') return false;
+  if (borderExpiryGuard && !verifyBorderExpiryGuardInMemory(db, city, borderExpiryGuard, nowMs)) {
+    return false;
+  }
   city.status = 'ending';
   city.end_reason = reason;
   city.ended_at = nowMs;
@@ -333,7 +462,6 @@ function beginCityEndInMemory(
   }
   const summary = db.citySummaries.get(cityId);
   if (summary) summary.ended = true;
-  clearEndedCityBordersAndMailsInMemory(db, cityId, nowMs);
   return true;
 }
 
@@ -542,6 +670,168 @@ function listCitySnapshotsByIdsInMemory(
     .map(cloneRecord);
 }
 
+function hasRunningPortSide(pair: BorderPairDoc): boolean {
+  for (const kind of ['highway', 'rail'] as const) {
+    const port = pair.ports[kind];
+    if (port && (port.side_a.state === 'running' || port.side_b.state === 'running')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function listDueBorderPairsInMemory(
+  db: MemoryDatabase,
+  nowMs: number,
+  limit: number,
+): BorderPairDoc[] {
+  return Array.from(db.borderPairs.values())
+    .filter((pair) => pair.next_due_at != null && pair.next_due_at <= nowMs)
+    .sort((a, b) => (a.next_due_at ?? 0) - (b.next_due_at ?? 0))
+    .slice(0, limit)
+    .map(cloneRecord);
+}
+
+function listRunningBorderPairsInMemory(db: MemoryDatabase, maxDueAt?: number): BorderPairDoc[] {
+  return Array.from(db.borderPairs.values())
+    .filter((pair) => {
+      if (!hasRunningPortSide(pair)) return false;
+      if (maxDueAt !== undefined) {
+        return pair.next_due_at != null && pair.next_due_at <= maxDueAt;
+      }
+      return true;
+    })
+    .map(cloneRecord);
+}
+
+const SLOTS_PER_REGION = 16;
+
+function decrementRegionCityCountInMemory(db: MemoryDatabase, regionId?: string): void {
+  if (!regionId) return;
+  const region = db.regions.get(regionId);
+  if (!region) return;
+  region.city_count = Math.max(0, region.city_count - 1);
+  if (region.state === 'full' && region.city_count < SLOTS_PER_REGION) {
+    region.state = 'open';
+  }
+}
+
+function releaseEndedCitySlotAndPlayerInMemory(
+  db: MemoryDatabase,
+  input: { cityId: string; slotId: string; playerId: string; regionId?: string },
+): { slotReleased: boolean } {
+  const slot = db.slots.get(input.slotId);
+  let slotReleased = false;
+  if (slot?.city_id === input.cityId) {
+    slot.city_id = null;
+    slot.free = true;
+    slot.held_by = null;
+    slot.held_until = null;
+    slot.held_for = null;
+    slotReleased = true;
+    decrementRegionCityCountInMemory(db, input.regionId);
+  }
+  const player = db.players.get(input.playerId);
+  if (player?.city_id === input.cityId) {
+    player.city_id = null;
+  }
+  return { slotReleased };
+}
+
+function markCityHistoryInMemory(db: MemoryDatabase, cityId: string): void {
+  const city = db.cities.get(cityId);
+  if (city?.status === 'ending') {
+    city.status = 'history';
+    city.end_step = 6;
+  }
+}
+
+function markBorderPortNotifiedInMemory(
+  db: MemoryDatabase,
+  input: { pairId: string; side: 'a' | 'b'; kind: BorderPortKind; notifiedDay: number },
+): void {
+  const pair = db.borderPairs.get(input.pairId);
+  const port = pair?.ports[input.kind];
+  if (!pair || !port) return;
+  const sideDoc = input.side === 'a' ? port.side_a : port.side_b;
+  if ((sideDoc.notified ?? 0) < input.notifiedDay) {
+    sideDoc.notified = input.notifiedDay;
+    pair.version += 1;
+  }
+}
+
+function listBankruptCitiesInMemory(
+  db: MemoryDatabase,
+  maxDeadlineMs: number,
+  nowMs: number,
+): CityDoc[] {
+  return Array.from(db.cities.values())
+    .filter(
+      (c) =>
+        c.status === 'active' &&
+        !c.bankrupt_notified &&
+        c.bankrupt_deadline != null &&
+        c.bankrupt_deadline > nowMs &&
+        c.bankrupt_deadline <= maxDeadlineMs,
+    )
+    .map(cloneCityDoc);
+}
+
+function listProtectionEndingCitiesInMemory(
+  db: MemoryDatabase,
+  nowMs: number,
+  withinMs: number,
+): CityDoc[] {
+  return Array.from(db.cities.values())
+    .filter(
+      (c) =>
+        c.status === 'active' && c.protected_until > nowMs && c.protected_until <= nowMs + withinMs,
+    )
+    .map(cloneCityDoc);
+}
+
+function buildMemoryCityBorderRepoMethods(
+  db: MemoryDatabase,
+): Pick<
+  CityRepository,
+  | 'listDueBorderPairs'
+  | 'listRunningBorderPairs'
+  | 'updateBorderPairSystemTx'
+  | 'releaseEndedCitySlotAndPlayer'
+  | 'markCityHistory'
+  | 'listActiveCitiesWithBankruptDeadlineBefore'
+  | 'listActiveCitiesWithProtectionEndingSoon'
+  | 'markCityBankruptNotified'
+  | 'markBorderPortNotified'
+> {
+  return {
+    listDueBorderPairs: (nowMs, limit) =>
+      Promise.resolve(listDueBorderPairsInMemory(db, nowMs, limit)),
+    listRunningBorderPairs: (maxDueAt) =>
+      Promise.resolve(listRunningBorderPairsInMemory(db, maxDueAt)),
+    updateBorderPairSystemTx: (input) => Promise.resolve(updateBorderPairSystemInMemory(db, input)),
+    releaseEndedCitySlotAndPlayer: (input) =>
+      Promise.resolve(releaseEndedCitySlotAndPlayerInMemory(db, input)),
+    markCityHistory: (cityId) => {
+      markCityHistoryInMemory(db, cityId);
+      return Promise.resolve();
+    },
+    listActiveCitiesWithBankruptDeadlineBefore: (maxDeadlineMs, nowMs) =>
+      Promise.resolve(listBankruptCitiesInMemory(db, maxDeadlineMs, nowMs)),
+    listActiveCitiesWithProtectionEndingSoon: (nowMs, withinMs) =>
+      Promise.resolve(listProtectionEndingCitiesInMemory(db, nowMs, withinMs)),
+    markCityBankruptNotified: (cityId) => {
+      const city = db.cities.get(cityId);
+      if (city) city.bankrupt_notified = true;
+      return Promise.resolve();
+    },
+    markBorderPortNotified: (input) => {
+      markBorderPortNotifiedInMemory(db, input);
+      return Promise.resolve();
+    },
+  };
+}
+
 /** 内存版 city 仓储：完整支持开新城事务、盖章同步、边界接口原子事务与城市结束。 */
 export function createMemoryCityRepository(
   db: MemoryDatabase = createMemoryDatabase(),
@@ -588,8 +878,9 @@ export function createMemoryCityRepository(
       recordSyncAuditInMemory(db, delta);
       return Promise.resolve();
     },
-    beginCityEndTransaction: (cityId, reason, nowMs) =>
-      Promise.resolve(beginCityEndInMemory(db, cityId, reason, nowMs)),
+    beginCityEndTransaction: (cityId, reason, nowMs, borderExpiryGuard) =>
+      Promise.resolve(beginCityEndInMemory(db, cityId, reason, nowMs, borderExpiryGuard)),
+    ...buildMemoryCityBorderRepoMethods(db),
     upgradeCityLevelTransaction: (input) => Promise.resolve(upgradeCityLevelInMemory(db, input)),
     incrementCityMailVersion: (cityId) =>
       Promise.resolve(incrementCityMailVersionInMemory(db, cityId)),

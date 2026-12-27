@@ -154,7 +154,7 @@ export function undoLast(rt: BuildRuntime, nowMs: number): BuildUndoResult {
 }
 
 /** 普通设施有自己的取消流程；匝道、立交、火车站和地铁站跟着路线或线路走。 */
-function isFacilityActionConstruction(state: CitySimState, constructionId: number): boolean {
+export function isFacilityActionConstruction(state: CitySimState, constructionId: number): boolean {
   if (
     state.pendingFacilityUpgrades.has(constructionId) ||
     state.facilityConstructionForestMeta.has(constructionId)

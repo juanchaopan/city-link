@@ -1,12 +1,19 @@
-import type { PolicyTier, TaxRateByClass } from '@city-link/protocol';
+import type { BorderPortKind, PolicyTier, TaxRateByClass } from '@city-link/protocol';
 import type { IntersectionConversionPreview, TrafficFlowLine } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Rectangle } from 'pixi.js';
+import type { BorderEdgeSummary } from '../game/border-selectors';
 import type { DataViewMode, ServiceViewSubMode } from '../game/build-catalog';
 import type { TileViewportBounds } from '../game/build-facility-helpers';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import type { EconomyOverlayData } from '../game/economy-controller';
 import type { NeighborMapEntry } from '../game/neighbor-loader';
+import {
+  type BorderConnectHighlightState,
+  type BorderDragOverlayState,
+  BorderOverlay,
+  type BorderPortHitResult,
+} from './border-overlay';
 import { BuildingLayer } from './building-layer';
 import { ChunkAtlasMap } from './chunk-atlas';
 import { computeVisibleChunks, createScreenTest } from './chunk-bounds';
@@ -40,6 +47,12 @@ import { buildTerrainOverlay } from './terrain-overlay';
 import type { TrafficSubMode } from './traffic-overlay';
 import { TransportLayers } from './transport-layers';
 
+export type {
+  BorderConnectHighlightState,
+  BorderDragOverlayState,
+  BorderOverlayStats,
+  BorderPortHitResult,
+} from './border-overlay';
 export type { CityMapRenderStats, CityMapView, CityMapViewOptions } from './city-map-types';
 export type { SelectedFacilityHighlight, ServiceOverlayStats } from './service-overlays';
 export type { TrafficSubMode } from './traffic-overlay';
@@ -60,6 +73,7 @@ class CityMapViewController implements CityMapView {
   private readonly economyOverlay: EconomyOverlay;
   private readonly transport: TransportLayers;
   private readonly neighborMap: NeighborGrayMap;
+  private readonly borderOverlay: BorderOverlay;
   private readonly hitLayer = new Container();
   private readonly worldContainer = new Container();
   private readonly pointerCancelListeners = new Set<(pointerId: number | null) => void>();
@@ -68,6 +82,7 @@ class CityMapViewController implements CityMapView {
   private edgePanDir: { dirX: -1 | 0 | 1; dirY: -1 | 0 | 1 } = { dirX: 0, dirY: 0 };
   private buildPreview: RoadLayerPreviewInput | null = null;
   private selectedJunction: IntersectionConversionPreview | null = null;
+  private hasBorderStubStationOverlay = false;
   private destroyed = false;
   private wasNearBorder = false;
   private frameDirty = false;
@@ -87,6 +102,7 @@ class CityMapViewController implements CityMapView {
     this.economyOverlay = new EconomyOverlay(options.terrain);
     this.transport = new TransportLayers(options.terrain, this.roadLayer.view);
     this.buildingLayer.setStreetProps(this.transport.lamps);
+    this.borderOverlay = new BorderOverlay(options.terrain);
     this.neighborMap = new NeighborGrayMap({
       ...(options.onTapNeighbor ? { onTapNeighbor: options.onTapNeighbor } : {}),
       ...(options.isOverlayOpen ? { isOverlayOpen: options.isOverlayOpen } : {}),
@@ -107,7 +123,12 @@ class CityMapViewController implements CityMapView {
     this.assembleWorld();
 
     this.neighborMap.badgeLayer.label = 'city-map-neighbor-badges';
-    this.view.addChild(this.hitLayer, this.worldContainer, this.neighborMap.badgeLayer);
+    this.view.addChild(
+      this.hitLayer,
+      this.worldContainer,
+      this.neighborMap.badgeLayer,
+      this.borderOverlay.screenLayer,
+    );
 
     this.detachGestures = this.bindGestures(options);
     this.syncFrame();
@@ -136,6 +157,7 @@ class CityMapViewController implements CityMapView {
       this.populationOverlay.view,
       this.serviceOverlay.view,
       this.economyOverlay.view,
+      this.borderOverlay.worldLayer,
     );
   }
 
@@ -200,6 +222,7 @@ class CityMapViewController implements CityMapView {
     this.serviceOverlay.update(nearbyChunks);
     this.transport.updateView(this.camera);
     this.neighborMap.updateScreenLayout(this.camera);
+    this.borderOverlay.updateScreenLayout(this.camera);
 
     const nearBorder = isViewportNearBorder(bounds);
     if (nearBorder && !this.wasNearBorder) {
@@ -232,6 +255,7 @@ class CityMapViewController implements CityMapView {
     this.serviceOverlay.tick(deltaMs);
     this.economyOverlay.tick(deltaMs);
     this.transport.tick(deltaMs);
+    this.borderOverlay.tick(deltaMs);
     this.prepareNearbyChunk();
     if (moved || this.frameDirty) {
       this.frameDirty = false;
@@ -255,6 +279,51 @@ class CityMapViewController implements CityMapView {
     if (this.destroyed) return;
     this.neighborMap.setNeighbors(entries);
     this.neighborMap.updateScreenLayout(this.camera);
+  }
+
+  setBorderSummaries(summaries: readonly BorderEdgeSummary[]): void {
+    if (this.destroyed) return;
+    this.borderOverlay.setEdgeSummaries(summaries);
+  }
+
+  setMainRoadHighlightTiles(tiles: readonly number[]): void {
+    if (this.destroyed) return;
+    this.borderOverlay.setMainRoadHighlightTiles(tiles);
+  }
+
+  setBorderDragOverlay(state: BorderDragOverlayState | null): void {
+    if (this.destroyed) return;
+    this.borderOverlay.setDragOverlay(state);
+  }
+
+  setBorderConnectHighlight(state: BorderConnectHighlightState | null): void {
+    if (this.destroyed) return;
+    this.borderOverlay.setConnectHighlight(state);
+    const nextHasStubStation = state?.stubStationRect != null;
+    if (nextHasStubStation !== this.hasBorderStubStationOverlay) {
+      this.hasBorderStubStationOverlay = nextHasStubStation;
+      this.syncTransportPreview();
+      this.transport.updateView(this.camera);
+    }
+  }
+
+  triggerBorderConnectedFlash(pairId: string, kind: BorderPortKind): void {
+    if (this.destroyed) return;
+    this.borderOverlay.triggerConnectedFlash(pairId, kind);
+  }
+
+  setBorderFrozenTime(timeMs: number | null, pulsePhase01?: number | null): void {
+    if (this.destroyed) return;
+    this.borderOverlay.setFrozenTime(timeMs, pulsePhase01);
+  }
+
+  hitTestBorderPort(
+    screenX: number,
+    screenY: number,
+    hitRadiusPx?: number,
+  ): BorderPortHitResult | null {
+    if (this.destroyed) return null;
+    return this.borderOverlay.hitTestPort(screenX, screenY, hitRadiusPx);
   }
 
   refreshRoadOverlay(snapshot: ReadonlyRoadRenderSnapshot | null): void {
@@ -326,8 +395,18 @@ class CityMapViewController implements CityMapView {
           }
         : null,
     );
-    this.transport.setPreview(preview);
+    this.syncTransportPreview();
     this.transport.updateView(this.camera);
+  }
+
+  /** G3 边界货运站接线由 borderOverlay 统一绘制蓝图，避免底层重复叠加常规车站实体虚影。 */
+  private syncTransportPreview(): void {
+    const preview = this.buildPreview;
+    this.transport.setPreview(
+      preview && this.hasBorderStubStationOverlay
+        ? { ...preview, railStationPreview: null }
+        : preview,
+    );
   }
 
   setSelectedJunction(conversion: IntersectionConversionPreview | null): void {
@@ -405,6 +484,7 @@ class CityMapViewController implements CityMapView {
     if (this.destroyed) return;
     this.transport.setFrozenTime(timeMs);
     this.economyOverlay.setFrozenTimeMs(timeMs);
+    this.borderOverlay.setFrozenTime(timeMs);
   }
 
   setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void {
@@ -495,12 +575,17 @@ class CityMapViewController implements CityMapView {
     this.camera.flyToOverview();
   }
 
-  flyToTile(tileX: number, tileY: number, zoom = ZOOM_TIERS.street): void {
+  flyToTile(
+    tileX: number,
+    tileY: number,
+    zoom = ZOOM_TIERS.street,
+    durationMs = FLY_TO_DURATION_MS,
+  ): void {
     if (this.destroyed) return;
     const clampedX = Math.max(0, Math.min(MAP_SIZE - 1, tileX));
     const clampedY = Math.max(0, Math.min(MAP_SIZE - 1, tileY));
     const world = tileCenterToWorld(this.terrain, clampedX, clampedY);
-    this.camera.flyTo(world.x, world.y, zoom, FLY_TO_DURATION_MS);
+    this.camera.flyTo(world.x, world.y, zoom, durationMs);
   }
 
   setCameraInstant(wx: number, wy: number, zoom: number): void {
@@ -526,6 +611,7 @@ class CityMapViewController implements CityMapView {
       serviceOverlay: this.serviceOverlay.getStats(),
       economyOverlay: this.economyOverlay.getStats(),
       transport: this.transport.getStats(),
+      borderOverlay: this.borderOverlay.getStats(),
     };
   }
 
@@ -542,6 +628,7 @@ class CityMapViewController implements CityMapView {
     this.serviceOverlay.destroy();
     this.economyOverlay.destroy();
     this.transport.destroy();
+    this.borderOverlay.destroy();
     this.neighborMap.destroy();
     this.view.destroy({ children: true });
   }

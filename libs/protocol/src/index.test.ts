@@ -145,27 +145,27 @@ function buildSlotPreviewResult(): SlotPreviewResult {
   };
 }
 
-describe('游戏协议 v9', () => {
-  it('协议版本为 9、最低兼容版本为 8、隐私版本为 1', () => {
-    expect(PROTOCOL_VERSION).toBe(9);
-    expect(MIN_PROTOCOL_VERSION).toBe(8);
+describe('游戏协议 v10', () => {
+  it('协议版本为 10、最低兼容版本为 9、隐私版本为 1', () => {
+    expect(PROTOCOL_VERSION).toBe(10);
+    expect(MIN_PROTOCOL_VERSION).toBe(9);
     expect(REQUIRED_PRIVACY_VERSION).toBe(1);
     expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(MIN_PROTOCOL_VERSION);
 
-    const legacyV8Ping = { action: 'ping', protocolVersion: 8 };
-    const legacyV8Enter = { action: 'enter', protocolVersion: 8 };
-    const legacyV8CreditList = {
+    const legacyV9Ping = { action: 'ping', protocolVersion: 9 };
+    const legacyV9Enter = { action: 'enter', protocolVersion: 9 };
+    const legacyV9CreditList = {
       action: 'credit.list',
-      protocolVersion: 8,
+      protocolVersion: 9,
       cityId: 'p_1_1',
       afterSeq: 0,
     };
-    expect(gameRequestSchema.parse(legacyV8Ping)).toEqual(legacyV8Ping);
-    expect(gameRequestSchema.parse(legacyV8Enter)).toEqual(legacyV8Enter);
-    expect(gameRequestSchema.parse(legacyV8CreditList)).toEqual(legacyV8CreditList);
+    expect(gameRequestSchema.parse(legacyV9Ping)).toEqual(legacyV9Ping);
+    expect(gameRequestSchema.parse(legacyV9Enter)).toEqual(legacyV9Enter);
+    expect(gameRequestSchema.parse(legacyV9CreditList)).toEqual(legacyV9CreditList);
 
-    const outdatedV7Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 7 });
-    expect(outdatedV7Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
+    const outdatedV8Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 8 });
+    expect(outdatedV8Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
     expect(requestEnvelopeSchema.safeParse({ action: 'ping', protocolVersion: -1 }).success).toBe(
       false,
     );
@@ -214,7 +214,7 @@ describe('游戏协议 v9', () => {
     }
   });
 
-  it('校验 14 个动作的合法请求', () => {
+  it('校验 17 个动作的合法请求', () => {
     const validRequests = [
       { protocolVersion: PROTOCOL_VERSION, action: 'ping' },
       { protocolVersion: PROTOCOL_VERSION, action: 'enter' },
@@ -300,6 +300,23 @@ describe('游戏协议 v9', () => {
         protocolVersion: PROTOCOL_VERSION,
         action: 'mail.claimReward',
         mailId: 'level_reward_p_1_2',
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'border.list',
+        cityId: 'p_1_1',
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'border.checkEdge',
+        cityId: 'p_1_1',
+        edge: 'E',
+        kind: 'highway',
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'notify.subscribe',
+        acceptedTemplates: ['border_deadline'],
       },
     ];
 
@@ -468,19 +485,41 @@ describe('游戏协议 v9', () => {
       }),
     };
     expect(enterResultSchema.parse(activeEnterV9)).toEqual(activeEnterV9);
+    const activeEnterV10 = {
+      ...activeEnterV9,
+      city: buildCityBootstrap({
+        portsVersion: 4,
+        runningPort: { pairId: 'c_1_1_1_c_1_1_2', kind: 'highway', side: 'a' },
+      }),
+    };
+    expect(enterResultSchema.parse(activeEnterV10)).toEqual(activeEnterV10);
     expect(
       activeCityBootstrapSchema.parse(
         buildCityBootstrap({
           bankruptSince: null,
           bankruptDeadline: null,
           bankruptOnlineLeftSec: null,
+          portsVersion: 0,
+          runningPort: null,
         }),
       ),
     ).toMatchObject({
       bankruptSince: null,
       bankruptDeadline: null,
       bankruptOnlineLeftSec: null,
+      portsVersion: 0,
+      runningPort: null,
     });
+    expect(
+      activeCityBootstrapSchema.safeParse(buildCityBootstrap({ portsVersion: -1 })).success,
+    ).toBe(false);
+    expect(
+      activeCityBootstrapSchema.safeParse(
+        buildCityBootstrap({
+          runningPort: { pairId: '', kind: 'highway', side: 'a' },
+        }),
+      ).success,
+    ).toBe(false);
     expect(
       activeCityBootstrapSchema.safeParse(buildCityBootstrap({ bankruptOnlineLeftSec: -1 }))
         .success,

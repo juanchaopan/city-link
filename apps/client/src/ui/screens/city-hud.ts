@@ -5,10 +5,12 @@ import { Container, Graphics, Rectangle } from 'pixi.js';
 import type { GameClockSnapshot } from '../../game/game-clock';
 import {
   type CityScreenState,
+  computeProtectionDaysLeft,
   type ConnectionStatus,
   formatMaintenanceMessage,
   type SatisfactionTier,
 } from '../../game/start-flow';
+import { drawBorderSproutIcon } from '../../render/border-overlay-draw';
 import {
   createMaintenanceWrenchIcon,
   createOfflineBadge,
@@ -95,6 +97,7 @@ export interface CityHudHandle {
   updateMoney(moneyFen: number): void;
   updateBankruptcy(inProtection: boolean, remainingSec: number): void;
   updateClock(clock: GameClockSnapshot): void;
+  showMoneyFloat(text: string): void;
   step(deltaMs: number): void;
   setBadgeGlowProgress(phase01: number | null): void;
   setTrayFocusMode(trayOpen: boolean): void;
@@ -142,6 +145,15 @@ export function resolveCityStatusIndicator(state: CityScreenState): CityStatusIn
     return 'pending_sync';
   }
   return 'none';
+}
+
+/** 计算顶栏应显示的新手保护期剩余天数：优先根据 `protectedUntil > now` 实时判定，到期归零自动隐藏。 */
+export function resolveProtectionDaysLeft(state: CityScreenState, nowMs?: number): number {
+  const effectiveNow = nowMs ?? state.clockNowMs;
+  if (state.city.protectedUntil > 0 && effectiveNow !== undefined) {
+    return computeProtectionDaysLeft(state.city.protectedUntil, effectiveNow);
+  }
+  return Math.max(0, state.protectionDaysLeft);
 }
 
 /** 顶部资金优先展示平滑过渡中的 displayMoney，缺失时回退至逻辑资金 money。 */
@@ -369,16 +381,20 @@ function createSproutTag(daysLeft: number): Container {
   const tag = new Container();
   tag.label = 'city-sprout-tag';
   const label = createText(
-    `🌱 剩 ${String(daysLeft)} 天`,
+    `剩 ${String(daysLeft)} 天`,
     { fill: color.sproutText, fontSize: fontSize.xs, fontWeight: 'bold' },
     false,
   );
-  const w = Math.ceil(label.width) + 10;
+  const iconPad = 18;
+  const w = iconPad + Math.ceil(label.width) + 8;
   const h = 20;
-  tag.addChild(
-    new Graphics().roundRect(0, 0, w, h, h / 2).fill({ color: color.sproutBg, alpha: 0.9 }),
-  );
-  label.position.set(5, Math.round((h - label.height) / 2));
+  const bg = new Graphics()
+    .roundRect(0, 0, w, h, h / 2)
+    .fill({ color: color.sproutBg, alpha: 0.92 })
+    .stroke({ color: color.sproutText, width: 1, alpha: 0.45 });
+  drawBorderSproutIcon(bg, 10, h / 2 + 0.5, 0.85);
+  tag.addChild(bg);
+  label.position.set(iconPad, Math.round((h - label.height) / 2));
   tag.addChild(label);
   return tag;
 }
@@ -968,6 +984,8 @@ interface Row2MetricsHandle {
   readonly row2BottomY: number;
   updateMoney(moneyFen: number): void;
   updateBankruptcy(inProtection: boolean, remainingSec: number): void;
+  showMoneyFloat(text: string): void;
+  stepMoneyFloat(deltaMs: number): void;
   setSecondaryVisible(visible: boolean): void;
 }
 
@@ -1018,6 +1036,41 @@ function buildRow2Pills(
   return { money, pop, sat };
 }
 
+const MONEY_FLOAT_DURATION_MS = 1_600;
+
+function createMoneyFloatSlot(getMoneyWidth: () => number) {
+  const view = new Container();
+  view.label = 'city-money-float-layer';
+  let remainingMs = 0;
+  return {
+    view,
+    show(text: string) {
+      for (const ch of view.removeChildren()) ch.destroy({ children: true });
+      const label = createText(
+        text,
+        { fill: color.greenLight, fontSize: fontSize.body, fontWeight: 'bold' },
+        false,
+      );
+      label.label = 'city-money-float-text';
+      label.position.set(getMoneyWidth() + 6, Math.round((ROW2_PILL_HEIGHT - label.height) / 2));
+      view.addChild(label);
+      view.alpha = 1;
+      view.y = 0;
+      remainingMs = MONEY_FLOAT_DURATION_MS;
+    },
+    step(deltaMs: number) {
+      if (remainingMs <= 0) return;
+      remainingMs = Math.max(0, remainingMs - Math.max(0, deltaMs));
+      const progress = 1 - remainingMs / MONEY_FLOAT_DURATION_MS;
+      view.y = -Math.round(progress * 18);
+      view.alpha = Math.max(0, 1 - progress * progress);
+      if (remainingMs === 0) {
+        for (const ch of view.removeChildren()) ch.destroy({ children: true });
+      }
+    },
+  };
+}
+
 function populateRow2Metrics(
   hud: Container,
   metrics: UiLayoutMetrics,
@@ -1045,7 +1098,8 @@ function populateRow2Metrics(
     layoutRow2Pills(row2Container, pills, { baseX, row2Y, maxWidth });
   };
   relayout();
-  row2Container.addChild(pills.money.view, pills.pop.view, pills.sat.view);
+  const moneyFloat = createMoneyFloatSlot(() => pills.money.getWidth());
+  row2Container.addChild(pills.money.view, pills.pop.view, pills.sat.view, moneyFloat.view);
   hud.addChild(row2Container);
 
   return {
@@ -1057,6 +1111,12 @@ function populateRow2Metrics(
     },
     updateBankruptcy: (inProtection, remainingSec) => {
       pills.money.updateBankruptcy(inProtection, remainingSec);
+    },
+    showMoneyFloat: (text) => {
+      moneyFloat.show(text);
+    },
+    stepMoneyFloat: (deltaMs) => {
+      moneyFloat.step(deltaMs);
     },
     setSecondaryVisible(visible) {
       pills.pop.view.visible = visible;
@@ -1097,7 +1157,7 @@ export function buildCityHudStructureKey(state: CityScreenState): string {
     state.xpForNextLevel,
     resolveBadgeCanLevelUp(state),
     state.city.name,
-    state.protectionDaysLeft,
+    resolveProtectionDaysLeft(state),
     resolveConnectionStatus(state),
     state.maintenanceUntil ?? '',
     state.pendingBatchCount ?? 0,
@@ -1121,7 +1181,8 @@ function populateTopChrome(
   readonly timeRow: TimeRowHandle;
   readonly levelBadge: LevelBadgeHandle;
 } {
-  const sprout = state.protectionDaysLeft > 0 ? createSproutTag(state.protectionDaysLeft) : null;
+  const protectionDays = resolveProtectionDaysLeft(state);
+  const sprout = protectionDays > 0 ? createSproutTag(protectionDays) : null;
   const statusBadge = createStatusBadgeForHud(state);
   const statusWidth = statusBadge ? Math.ceil(statusBadge.width) : 0;
   const layout = computeCityHudPlateLayout(metrics, {
@@ -1211,8 +1272,12 @@ export function createCityHud(
     updateClock: (nextClock) => {
       timeRow.update(nextClock);
     },
+    showMoneyFloat: (text) => {
+      row2.showMoneyFloat(text);
+    },
     step: (deltaMs) => {
       levelBadge.step(deltaMs);
+      row2.stepMoneyFloat(deltaMs);
     },
     setBadgeGlowProgress: (phase01) => {
       levelBadge.setGlowProgress(phase01);

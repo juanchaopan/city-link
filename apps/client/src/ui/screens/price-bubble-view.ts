@@ -2,13 +2,14 @@
 
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import { DEFAULT_MARKER_HIT_RADIUS_PX } from '../../render/road-preview-markers';
+import { createActionButton } from '../components';
 import type { Point2D } from '../overlay';
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import { stopPointerDown } from './bubble-parts';
 import type { PriceBubbleModel } from './price-bubble-model';
 
-const { color, fontSize, radius } = tokens;
+const { color, fontSize, radius, size } = tokens;
 
 const BUBBLE_EDGE_PAD = 10;
 const GAP_ABOVE = 26;
@@ -34,7 +35,10 @@ export interface BubbleArea {
   readonly bottom: number;
 }
 
-export function buildPriceBubbleView(model: PriceBubbleModel): PriceBubbleView {
+export function buildPriceBubbleView(
+  model: PriceBubbleModel,
+  onPressVideoTopUp?: () => void,
+): PriceBubbleView {
   const view = new Container();
   view.label = 'build-price-bubble';
   const content = new Container();
@@ -61,7 +65,23 @@ export function buildPriceBubbleView(model: PriceBubbleModel): PriceBubbleView {
   if (model.shortfallText) pushLine(model.shortfallText, color.dangerLight, fontSize.caption);
   if (model.errorText) pushLine(model.errorText, color.dangerLight, fontSize.xs);
 
-  const width = Math.max(136, maxTextW + 24);
+  const width = Math.max(model.showVideoTopUp ? 168 : 136, maxTextW + 24);
+  if (model.showVideoTopUp) {
+    const topUpBtn = createActionButton({
+      label: '▶ 看视频补钱',
+      variant: 'gold',
+      width: width - 24,
+      height: size.minTouch,
+      fontSize: fontSize.caption,
+      onPress: onPressVideoTopUp,
+    });
+    topUpBtn.label = 'build-price-video-topup';
+    topUpBtn.position.set(12, cursorY + 2);
+    stopPointerDown(topUpBtn);
+    content.addChild(topUpBtn);
+    cursorY += size.minTouch + 8;
+  }
+
   const height = cursorY + 4;
   view.addChild(
     new Graphics()

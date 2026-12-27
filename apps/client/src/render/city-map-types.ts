@@ -1,13 +1,20 @@
-import type { PolicyTier, TaxRateByClass } from '@city-link/protocol';
+import type { BorderPortKind, PolicyTier, TaxRateByClass } from '@city-link/protocol';
 import type { IntersectionConversionPreview, TrafficFlowLine } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { Container } from 'pixi.js';
+import type { BorderEdgeSummary } from '../game/border-selectors';
 import type { DataViewMode, ServiceViewSubMode } from '../game/build-catalog';
 import type { TileViewportBounds } from '../game/build-facility-helpers';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import type { EconomyOverlayData } from '../game/economy-controller';
 import type { NeighborMapEntry } from '../game/neighbor-loader';
 import type { Viewport, WheelZoomEvent } from '../platform/types';
+import type {
+  BorderConnectHighlightState,
+  BorderDragOverlayState,
+  BorderOverlayStats,
+  BorderPortHitResult,
+} from './border-overlay';
 import type { BuildingLayerStats } from './building-layer';
 import type { EconomyOverlayStats } from './economy-overlay';
 import type {
@@ -48,6 +55,7 @@ export interface CityMapRenderStats {
   readonly serviceOverlay: ServiceOverlayStats;
   readonly economyOverlay: EconomyOverlayStats;
   readonly transport: TransportLayerStats;
+  readonly borderOverlay: BorderOverlayStats;
 }
 
 export interface CityMapViewOptions {
@@ -79,6 +87,24 @@ export interface CityMapView {
   update(deltaMs: number): void;
   resize(width: number, height: number): void;
   setNeighbors(entries: readonly NeighborMapEntry[]): void;
+  /** 更新地图四边邻居标牌、跨地区口岸与 9 种边界接口圆环只读汇总。 */
+  setBorderSummaries(summaries: readonly BorderEdgeSummary[]): void;
+  /** 设置本城主路网淡金光高亮格集合（G2 / G2d / D3c）。 */
+  setMainRoadHighlightTiles(tiles: readonly number[]): void;
+  /** 设置 D3b / D3c 拖到边界时的边界格高亮与整边原因图标覆盖层。 */
+  setBorderDragOverlay(state: BorderDragOverlayState | null): void;
+  /** 设置 G3 货运站高亮、D4b 自动匝道虚影与 G2d 断链提示。 */
+  setBorderConnectHighlight(state: BorderConnectHighlightState | null): void;
+  /** 触发某接口接好瞬间 600ms 金色闪光。 */
+  triggerBorderConnectedFlash(pairId: string, kind: BorderPortKind): void;
+  /** 定格边界光环与闪烁至指定时刻/相位（视觉截屏专用）；传 null 恢复。 */
+  setBorderFrozenTime(timeMs: number | null, pulsePhase01?: number | null): void;
+  /** 44px 圆内优先拾取最近的边界接口（全城档也响应）。 */
+  hitTestBorderPort(
+    screenX: number,
+    screenY: number,
+    hitRadiusPx?: number,
+  ): BorderPortHitResult | null;
   setSimSnapshot(
     snapshot: ReadonlyRoadRenderSnapshot | null,
     dirtyChunks?: readonly { cx: number; cy: number }[],
@@ -126,8 +152,8 @@ export interface CityMapView {
   markChunkDirty(cx: number, cy: number): void;
   cancelPointer(pointerId: number | null): void;
   flyToOverview(): void;
-  /** 平滑飞行镜头至指定地块中心（用于 H2 站内信坐标跳转）。 */
-  flyToTile(tileX: number, tileY: number, zoom?: number): void;
+  /** 平滑飞行镜头至指定地块中心（用于 H2 站内信坐标跳转与边界接口飞行）。 */
+  flyToTile(tileX: number, tileY: number, zoom?: number, durationMs?: number): void;
   setCameraInstant(wx: number, wy: number, zoom: number): void;
   getRenderStats(): CityMapRenderStats;
   destroy(): void;

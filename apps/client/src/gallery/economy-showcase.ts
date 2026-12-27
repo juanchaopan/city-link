@@ -6,36 +6,30 @@ import {
   type CitySimState,
   getBankruptcyRedline,
   listUnlocksAtLevel,
-  rebuildRoadGridAndGraph,
-  recomputeEnvironmentField,
-  recomputeNearbyMallMask,
-  recomputeServiceCoverage,
-  recomputeUtilities,
   setTaxRateByClass,
   SIM_MAP_SIZE,
   tileIndexOf,
   upsertFacility,
 } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
-import { ButtonContainer } from '@pixi/ui';
 import type { Container } from 'pixi.js';
 import { createBuildController } from '../game/build-controller';
 import { createCitySimSession } from '../game/city-sim-bridge';
 import { createEconomyController } from '../game/economy-controller';
 import { createLevelController } from '../game/level-controller';
-import type {
-  MailController,
-  MailViewModel,
-  NoticeMailViewItem,
-  PendingMailViewItem,
-} from '../game/mail-controller';
+import type { MailViewModel, NoticeMailViewItem } from '../game/mail-controller';
 import { type CityScreenState, computeXpForNextLevel } from '../game/start-flow';
-import { createStore } from '../game/store';
-import { MAX_BAKE_PER_FRAME } from '../render/chunk-atlas';
-import { tileToWorld, TOTAL_CHUNKS } from '../render/map-camera';
+import { tileToWorld } from '../render/map-camera';
 import { type CityScreenView, createCityScreen } from '../ui/screens/city-screen';
 import type { UiLayoutMetrics } from '../ui/screens/types';
 import { buildGalleryState, GALLERY_FIXED_TIME } from './fixtures';
+import {
+  bakeOverviewChunks,
+  buildSamplePendingMails,
+  createStaticMailController,
+  pressButtonByLabel,
+  refreshShowcaseSimSession,
+} from './showcase-helpers';
 import {
   addRoadLine,
   type BuildingSeedSpec,
@@ -73,7 +67,6 @@ const DEFAULT_MONEY_FEN = 4_820_300;
 const LEVEL1_MONEY_FEN = 326_000;
 const BANKRUPTCY_REMAINING_SEC = 11 * 3_600 + 42 * 60;
 const FOCUS_TILE = { x: 28, y: 50 } as const;
-const OVERVIEW_TICK_MS = 1_200;
 
 const ECONOMY_BUILDINGS: readonly BuildingSeedSpec[] = [
   {
@@ -352,84 +345,6 @@ function seedNegativeLedger(state: CitySimState): void {
   }
 }
 
-function createStaticMailController(vm: MailViewModel): MailController {
-  const store = createStore(vm);
-  return {
-    store,
-    getMailViewModel: () => store.get(),
-    observeMailVersion: () => Promise.resolve(),
-    notifyOnline: () => Promise.resolve(),
-    openMailbox: () => Promise.resolve(),
-    refreshMails: () => Promise.resolve(),
-    markNoticeRead: () => Promise.resolve({ ok: true, source: 'local', updated: false }),
-    claimLevelReward: () =>
-      Promise.resolve({ ok: false, reason: 'offline', message: '效果页只读' }),
-    syncLocalState: () => undefined,
-    dispose: () => undefined,
-  };
-}
-
-function buildSamplePendingMails(): readonly PendingMailViewItem[] {
-  return [
-    {
-      id: 'stub_1',
-      source: 'server',
-      kind: 'border_stub',
-      payload: { title: '云港市的铁路对着你', daysLeft: 5, targetX: 0, targetY: 40 },
-      createdAt: GALLERY_FIXED_TIME - 15 * 60_000,
-      readAt: null,
-      resolvedAt: null,
-      expiresAt: null,
-      isResolved: false,
-      isClaimed: false,
-      isClaiming: false,
-    },
-    {
-      id: 'friend_1',
-      source: 'server',
-      kind: 'friend_request',
-      payload: { title: '桃溪想加你为好友' },
-      createdAt: GALLERY_FIXED_TIME - 45 * 60_000,
-      readAt: null,
-      resolvedAt: null,
-      expiresAt: null,
-      isResolved: false,
-      isClaimed: false,
-      isClaiming: false,
-    },
-    {
-      id: 'level_reward_p1_4',
-      source: 'server',
-      kind: 'level_reward',
-      payload: { level: 4, money: 500_000 },
-      createdAt: GALLERY_FIXED_TIME - HOUR_MS,
-      readAt: null,
-      resolvedAt: null,
-      expiresAt: null,
-      isResolved: false,
-      isClaimed: false,
-      isClaiming: false,
-      rewardLevel: 4,
-      rewardMoney: 500_000,
-    },
-    {
-      id: 'level_reward_p1_3',
-      source: 'server',
-      kind: 'level_reward',
-      payload: { level: 3, money: 300_000 },
-      createdAt: GALLERY_FIXED_TIME - 2 * DAY_MS,
-      readAt: GALLERY_FIXED_TIME - 2 * DAY_MS,
-      resolvedAt: GALLERY_FIXED_TIME - 2 * DAY_MS,
-      expiresAt: GALLERY_FIXED_TIME + 28 * DAY_MS,
-      isResolved: true,
-      isClaimed: true,
-      isClaiming: false,
-      rewardLevel: 3,
-      rewardMoney: 300_000,
-    },
-  ];
-}
-
 function makeNoticeItem(
   spec: Pick<
     NoticeMailViewItem,
@@ -603,15 +518,7 @@ function populateShowcaseSession(
     state.bankruptSince = GALLERY_FIXED_TIME - 18 * 60_000;
     state.bankruptDeadline = GALLERY_FIXED_TIME + BANKRUPTCY_REMAINING_SEC * 1_000;
   }
-  rebuildRoadGridAndGraph(state, BALANCE_CONFIG_V1);
-  recomputeServiceCoverage(state, BALANCE_CONFIG_V1);
-  recomputeUtilities(state, BALANCE_CONFIG_V1);
-  recomputeNearbyMallMask(state, BALANCE_CONFIG_V1);
-  recomputeEnvironmentField(state, session.getTerrainView(), BALANCE_CONFIG_V1);
-  session.notifyStateMutated(undefined, GALLERY_FIXED_TIME, {
-    zoneChanged: true,
-    refreshDerived: true,
-  });
+  refreshShowcaseSimSession(session, GALLERY_FIXED_TIME);
 }
 
 function createEconomyShowcaseContext(opts: ShowcaseOptions) {
@@ -669,12 +576,6 @@ function createEconomyShowcaseContext(opts: ShowcaseOptions) {
     });
   };
   return { session, buildController, levelController, mount };
-}
-
-function pressButtonByLabel(root: Container, label: string): void {
-  const node = root.getChildByLabel(label, true);
-  if (!(node instanceof ButtonContainer)) throw new Error(`效果页找不到按钮：${label}`);
-  node.onPress.emit(node.button);
 }
 
 function buildEconomyCardScene(
@@ -744,10 +645,7 @@ function buildEconomyOverlayScene(
     return screen;
   }
   screen.openEconomyView('toll');
-  screen.tickFrame(OVERVIEW_TICK_MS);
-  for (let baked = 0; baked < TOTAL_CHUNKS; baked += MAX_BAKE_PER_FRAME) {
-    screen.tickFrame(16);
-  }
+  bakeOverviewChunks(screen);
   return screen;
 }
 

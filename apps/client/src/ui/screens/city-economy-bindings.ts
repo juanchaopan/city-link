@@ -1,7 +1,7 @@
 /** 主界面经济/等级/站内信交互协调：串联 C1/C2/C5/B3/B3b/H1/H2、顶栏徽章升级与平滑资金/破产倒计时刷新。 */
 
-import type { PolicyTier } from '@city-link/protocol';
-import type { LevelUnlockItem } from '@city-link/sim';
+import type { BorderPortKind, EdgeDirection, PolicyTier } from '@city-link/protocol';
+import { getBorderTileCoord, type LevelUnlockItem } from '@city-link/sim';
 import type {
   EconomyOverlayCategory,
   EconomyViewModel,
@@ -53,9 +53,13 @@ export interface CityFeatureBindingDeps {
     | 'economyController'
     | 'levelController'
     | 'mailController'
+    | 'borderController'
+    | 'notifySubscribeController'
     | 'getEconomyController'
     | 'getLevelController'
     | 'getMailController'
+    | 'getBorderController'
+    | 'getNotifySubscribeController'
     | 'frozenSim'
     | 'now'
   >;
@@ -80,12 +84,13 @@ function pickController<T>(
   return direct ?? getter?.() ?? null;
 }
 
-/** 将外部注入的经济、等级与站内信控制器挂载到运行时（缺省经济控制器在 buildHost 挂载后回退创建）。 */
+/** 将外部注入的经济、等级、站内信与边界控制器挂载到运行时（缺省经济控制器在 buildHost 挂载后回退创建）。 */
 export function attachFeatureControllersToRuntime(deps: CityFeatureBindingDeps): void {
   const { rt, actions } = deps;
   rt.levelController = pickController(actions.levelController, actions.getLevelController);
   rt.mailController = pickController(actions.mailController, actions.getMailController);
   rt.economyController = pickController(actions.economyController, actions.getEconomyController);
+  rt.borderController = pickController(actions.borderController, actions.getBorderController);
 }
 
 function closeRitualIfOpen(rt: CityScreenRuntime, layers: CityScreenLayers): void {
@@ -222,26 +227,113 @@ function handleTaxTierChanged(
   }
 }
 
+const VALID_EDGES = new Set<EdgeDirection>(['N', 'E', 'S', 'W']);
+
+function parseBorderLocationPayload(payload: Record<string, unknown> | undefined): {
+  readonly pairId?: string;
+  readonly kind?: BorderPortKind;
+  readonly edge?: EdgeDirection;
+  readonly cell?: number;
+  readonly targetX?: number;
+  readonly targetY?: number;
+} {
+  if (!payload) return {};
+  const pairId = typeof payload.pairId === 'string' ? payload.pairId : undefined;
+  const kind: BorderPortKind | undefined =
+    payload.kind === 'highway' || payload.kind === 'rail' ? payload.kind : undefined;
+  const edge: EdgeDirection | undefined =
+    typeof payload.edge === 'string' && VALID_EDGES.has(payload.edge as EdgeDirection)
+      ? (payload.edge as EdgeDirection)
+      : undefined;
+  const cell = typeof payload.cell === 'number' ? payload.cell : undefined;
+  const targetX = typeof payload.targetX === 'number' ? payload.targetX : undefined;
+  const targetY = typeof payload.targetY === 'number' ? payload.targetY : undefined;
+  return { pairId, kind, edge, cell, targetX, targetY };
+}
+
+function resolvePayloadCoord(
+  loc: ReturnType<typeof parseBorderLocationPayload>,
+): { readonly x: number; readonly y: number } | null {
+  if (loc.targetX !== undefined && loc.targetY !== undefined) {
+    return { x: loc.targetX, y: loc.targetY };
+  }
+  return loc.edge && loc.cell !== undefined ? getBorderTileCoord(loc.edge, loc.cell) : null;
+}
+
+function matchesNoticePort(
+  port: { readonly pairId: string; readonly kind: BorderPortKind; readonly cell: number },
+  loc: ReturnType<typeof parseBorderLocationPayload>,
+): boolean {
+  const pairMatch = !loc.pairId || port.pairId === loc.pairId;
+  const kindMatch = !loc.kind || port.kind === loc.kind;
+  const cellMatch = loc.cell === undefined || port.cell === loc.cell;
+  return pairMatch && kindMatch && cellMatch;
+}
+
+function searchNoticeBorderInSummaries(
+  summaries: readonly {
+    readonly edge: EdgeDirection;
+    readonly ports: readonly {
+      readonly pairId: string;
+      readonly kind: BorderPortKind;
+      readonly edge: EdgeDirection;
+      readonly cell: number;
+    }[];
+  }[],
+  loc: ReturnType<typeof parseBorderLocationPayload>,
+): { readonly x: number; readonly y: number } | null {
+  for (const summary of summaries) {
+    if (loc.edge && summary.edge !== loc.edge) continue;
+    const hit = summary.ports.find((port) => matchesNoticePort(port, loc));
+    if (hit) return getBorderTileCoord(hit.edge, hit.cell);
+  }
+  return null;
+}
+
+function resolveNoticeBorderCoord(
+  deps: CityFeatureBindingDeps,
+  loc: ReturnType<typeof parseBorderLocationPayload>,
+): { readonly x: number; readonly y: number } | null {
+  const border = deps.rt.borderController;
+  if (!border) return null;
+  const nowMs = resolveNowMs(deps);
+  if (loc.pairId && loc.kind) {
+    const direct = border.getPortDisplay(loc.pairId, loc.kind, nowMs);
+    if (direct) return getBorderTileCoord(direct.edge, direct.cell);
+  }
+  if (!loc.pairId && !loc.edge) return null;
+  return searchNoticeBorderInSummaries(border.getEdgeSummaries(nowMs), loc);
+}
+
 function handleNoticeMailPressed(deps: CityFeatureBindingDeps, item: NoticeMailViewItem): void {
   const { rt, overlayStack } = deps;
   void rt.mailController?.markNoticeRead(item.id).catch(() => undefined);
   if (item.kind === 'announcement') return;
-  if (item.targetX !== undefined && item.targetY !== undefined) {
+  const loc = parseBorderLocationPayload(item.payload);
+  const coord =
+    item.targetX !== undefined && item.targetY !== undefined
+      ? { x: item.targetX, y: item.targetY }
+      : (resolvePayloadCoord(loc) ?? resolveNoticeBorderCoord(deps, loc));
+  if (coord) {
     overlayStack.clearFullScreens();
-    rt.mapView?.flyToTile(item.targetX, item.targetY);
+    rt.mapView?.flyToTile(coord.x, coord.y);
   }
 }
 
 function handleBorderStubPressed(deps: CityFeatureBindingDeps, item: PendingMailViewItem): void {
   const { rt, overlayStack } = deps;
-  const tx = typeof item.payload.targetX === 'number' ? item.payload.targetX : undefined;
-  const ty = typeof item.payload.targetY === 'number' ? item.payload.targetY : undefined;
+  const loc = parseBorderLocationPayload(item.payload);
   overlayStack.clearFullScreens();
-  if (tx !== undefined && ty !== undefined) {
-    rt.mapView?.flyToTile(tx, ty);
-  } else {
-    rt.mapView?.flyToOverview();
+  if (
+    rt.buildHost &&
+    (loc.pairId !== undefined || loc.edge !== undefined || loc.targetX !== undefined)
+  ) {
+    rt.buildHost.flyToBorderPortAndOpenG2(loc);
+    return;
   }
+  const coord = resolvePayloadCoord(loc);
+  if (coord) rt.mapView?.flyToTile(coord.x, coord.y);
+  else rt.mapView?.flyToOverview();
 }
 
 function handleClaimMailReward(
@@ -249,7 +341,7 @@ function handleClaimMailReward(
   guard: DisposalGuard,
   mailId: string,
 ): void {
-  const { rt } = deps;
+  const { rt, actions } = deps;
   const pending = rt.mailController?.claimLevelReward(mailId);
   if (!pending) return;
   void pending
@@ -260,6 +352,11 @@ function handleClaimMailReward(
         return;
       }
       deps.onRefreshHudFromControllers();
+      // start-flow 创建的 mailController 已通过 onLevelRewardClaimed 触发订阅；
+      // 仅当外部单独注入 mailController + notifySubscribeController 时由此处兜底触发，避免重复。
+      if (!res.alreadyClaimed && actions.mailController && actions.notifySubscribeController) {
+        void actions.notifySubscribeController.triggerSubscribe('claim_level_reward');
+      }
     })
     .catch(() => {
       if (guard.isDisposed()) return;

@@ -1,12 +1,19 @@
 /** H1（待处理）/ H2（通知）整屏站内信内容视图：双页签、升级奖励领奖防连点、未读点、坐标跳转与公告原地展开。 */
 
+import { computeProtectionDaysLeft } from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, type FederatedPointerEvent, Graphics, Rectangle } from 'pixi.js';
+import { formatDeadlineSpan } from '../../game/border-selectors';
 import type {
   MailViewModel,
   NoticeMailViewItem,
   PendingMailViewItem,
 } from '../../game/mail-controller';
+import {
+  drawBorderSproutIcon,
+  drawLegacyStubIcon,
+  drawPortKindGlyph,
+} from '../../render/border-overlay-draw';
 import { createActionButton, createOfflineBadge } from '../components';
 import { formatCardMoney } from '../format';
 import { createEmptyStateView } from '../state-views';
@@ -228,49 +235,87 @@ function createLevelRewardCard(
   return card;
 }
 
+function resolveBorderStubTitle(payload: Record<string, unknown>): string {
+  const direct = readPayloadText(payload, 'title');
+  if (direct) return direct;
+  const neighborName = readPayloadText(payload, 'neighborName');
+  const kind = readPayloadText(payload, 'kind');
+  const kindLabel = kind === 'highway' ? '高速' : kind === 'rail' ? '铁路' : '边界线头';
+  return neighborName ? `${neighborName}的${kindLabel}对着你` : '边界线头等待接入';
+}
+
+function resolveBorderStubDeadlineBadge(
+  payload: Record<string, unknown>,
+  nowMs: number,
+): { readonly text: string; readonly urgent: boolean } | null {
+  const deadline = readPayloadNumber(payload, 'deadline');
+  if (deadline !== undefined) {
+    const span = formatDeadlineSpan(deadline, nowMs);
+    return { text: span.text, urgent: span.isLastDay };
+  }
+  const hoursLeft = readPayloadNumber(payload, 'hoursLeft');
+  if (hoursLeft !== undefined) return { text: `剩 ${String(hoursLeft)} 小时`, urgent: true };
+  const daysLeft = readPayloadNumber(payload, 'daysLeft');
+  if (daysLeft !== undefined) return { text: `剩 ${String(daysLeft)} 天`, urgent: daysLeft <= 1 };
+  return null;
+}
+
+function buildBorderStubDeadlinePill(
+  itemId: string,
+  badgeInfo: { readonly text: string; readonly urgent: boolean },
+): Container {
+  const pill = new Container();
+  pill.label = `mail-stub-deadline-${itemId}`;
+  const label = createText(
+    badgeInfo.text,
+    {
+      fill: badgeInfo.urgent ? color.textPrimary : color.brown,
+      fontSize: fontSize.xs,
+      fontWeight: 'bold',
+    },
+    false,
+  );
+  const pw = Math.ceil(label.width) + 22;
+  pill.addChild(
+    new Graphics()
+      .roundRect(0, 0, pw, 22, 11)
+      .fill(badgeInfo.urgent ? color.warningAmber : color.goldLight)
+      .stroke({ color: badgeInfo.urgent ? color.warningAmber : color.goldStroke, width: 1.4 }),
+  );
+  label.position.set(11, 3);
+  pill.addChild(label);
+  return pill;
+}
+
 function createBorderStubCard(
   item: PendingMailViewItem,
   width: number,
+  nowMs: number,
   callbacks: MailScreenCallbacks,
 ): Container {
   const card = new Container();
   card.label = `mail-pending-card-${item.id}`;
   card.addChild(drawCardFrame(width, PENDING_CARD_HEIGHT, item.isResolved));
 
+  const kind = readPayloadText(item.payload, 'kind') === 'highway' ? 'highway' : 'rail';
   const icon = createIconBox((g, cx, cy) => {
-    g.roundRect(cx - 8, cy - 10, 16, 18, 4).fill(color.navySurface);
-    g.roundRect(cx - 5, cy - 6, 10, 6, 1.5).fill(color.skyMid);
+    drawPortKindGlyph(g, kind, cx, cy, 1.3);
   }, item.isResolved);
   icon.position.set(space.m, Math.round((PENDING_CARD_HEIGHT - ICON_BOX_SIZE) / 2));
   card.addChild(icon);
 
   const textX = space.m + ICON_BOX_SIZE + space.m;
-  const titleStr = readPayloadText(item.payload, 'title') ?? '边界线头等待接入';
   const title = createText(
-    titleStr,
+    resolveBorderStubTitle(item.payload),
     { fill: color.ink, fontSize: fontSize.body, fontWeight: 'bold' },
     false,
   );
   title.position.set(textX, 16);
   card.addChild(title);
 
-  const daysLeft = readPayloadNumber(item.payload, 'daysLeft');
-  if (daysLeft !== undefined) {
-    const pill = new Container();
-    const label = createText(
-      `剩 ${String(daysLeft)} 天`,
-      { fill: color.brown, fontSize: fontSize.xs, fontWeight: 'bold' },
-      false,
-    );
-    const pw = Math.ceil(label.width) + 22;
-    pill.addChild(
-      new Graphics()
-        .roundRect(0, 0, pw, 22, 11)
-        .fill(color.goldLight)
-        .stroke({ color: color.goldStroke, width: 1.4 }),
-    );
-    label.position.set(11, 3);
-    pill.addChild(label);
+  const badgeInfo = resolveBorderStubDeadlineBadge(item.payload, nowMs);
+  if (badgeInfo) {
+    const pill = buildBorderStubDeadlinePill(item.id, badgeInfo);
     pill.position.set(textX, 46);
     card.addChild(pill);
   }
@@ -352,30 +397,65 @@ function createFriendRequestCard(
   return card;
 }
 
+const NOTICE_GLYPH_DRAWERS: Readonly<
+  Partial<Record<NoticeMailViewItem['kind'], (g: Graphics, cx: number, cy: number) => void>>
+> = {
+  bankruptcy_protection: (g, cx, cy) => {
+    drawHourglassIcon(g, cx, cy, 1.15);
+  },
+  money_negative: (g, cx, cy) => {
+    drawMoneyBagIcon(g, cx, cy, 1.1);
+  },
+  protection_ending: (g, cx, cy) => {
+    drawBorderSproutIcon(g, cx, cy, 1.4);
+  },
+  neighbor_moved_in: (g, cx, cy) => {
+    drawBorderSproutIcon(g, cx, cy, 1.4);
+  },
+  neighbor_connected: (g, cx, cy) => {
+    g.circle(cx, cy, 9).fill(color.green).stroke({ color: color.greenLight, width: 2 });
+  },
+  neighbor_removed: (g, cx, cy) => {
+    g.circle(cx, cy, 9).stroke({ color: color.danger, width: 2.2 });
+    g.moveTo(cx - 5, cy - 5)
+      .lineTo(cx + 5, cy + 5)
+      .stroke({ color: color.danger, width: 2 });
+  },
+  neighbor_ended: (g, cx, cy) => {
+    g.roundRect(cx - 8, cy - 8, 16, 16, 3).fill(color.gray);
+  },
+  legacy_stub_started: (g, cx, cy) => {
+    drawLegacyStubIcon(g, cx, cy, 1.3);
+  },
+  announcement: (g, cx, cy) => {
+    drawMegaphoneIcon(g, cx, cy, 1.1);
+  },
+  build_complete: (g, cx, cy) => {
+    drawTreeIcon(g, cx, cy, 1.0);
+  },
+};
+
 function drawNoticeGlyph(
   g: Graphics,
   kind: NoticeMailViewItem['kind'],
   cx: number,
   cy: number,
 ): void {
-  if (kind === 'bankruptcy_protection') {
-    drawHourglassIcon(g, cx, cy, 1.15);
-    return;
-  }
-  if (kind === 'money_negative') {
-    drawMoneyBagIcon(g, cx, cy, 1.1);
-    return;
-  }
-  if (kind === 'protection_ending') {
-    drawTreeIcon(g, cx, cy, 1.05);
-    return;
-  }
-  if (kind === 'announcement') {
-    drawMegaphoneIcon(g, cx, cy, 1.1);
+  const drawer = NOTICE_GLYPH_DRAWERS[kind];
+  if (drawer) {
+    drawer(g, cx, cy);
     return;
   }
   g.roundRect(cx - 8, cy - 8, 16, 16, 4).fill(color.navySurface);
   g.circle(cx, cy, 4).fill(color.goldLight);
+}
+
+function formatNoticeSubtitle(item: NoticeMailViewItem, nowMs: number): string {
+  const rel = formatRelativeMailTime(item.createdAt, nowMs);
+  if (item.kind !== 'neighbor_moved_in' || !item.payload) return rel;
+  const protectedUntil = readPayloadNumber(item.payload, 'protectedUntil');
+  const days = computeProtectionDaysLeft(protectedUntil, nowMs);
+  return days > 0 ? `${rel} · 保护期剩 ${String(days)} 天` : rel;
 }
 
 function createAnnouncementBodyBox(
@@ -446,7 +526,7 @@ function createNoticeCard(params: {
   );
   title.position.set(textX, 14);
   const timeText = createText(
-    formatRelativeMailTime(item.createdAt, nowMs),
+    formatNoticeSubtitle(item, nowMs),
     { fill: color.brownMuted, fontSize: fontSize.xs },
     false,
   );
@@ -606,6 +686,7 @@ function populatePendingTrack(
   listTrack: Container,
   vm: MailViewModel,
   innerW: number,
+  nowMs: number,
   callbacks: MailScreenCallbacks,
 ): number {
   if (vm.pendingItems.length === 0) {
@@ -621,7 +702,7 @@ function populatePendingTrack(
       item.kind === 'level_reward'
         ? createLevelRewardCard(item, innerW, vm.isOffline, callbacks)
         : item.kind === 'border_stub'
-          ? createBorderStubCard(item, innerW, callbacks)
+          ? createBorderStubCard(item, innerW, nowMs, callbacks)
           : createFriendRequestCard(item, innerW, callbacks);
     card.position.set(0, y);
     listTrack.addChild(card);
@@ -753,7 +834,7 @@ export function createMailScreenContent(
     for (const child of listTrack.removeChildren()) child.destroy({ children: true });
     const contentH =
       st.activeTab === 'pending'
-        ? populatePendingTrack(listTrack, st.vm, innerW, callbacks)
+        ? populatePendingTrack(listTrack, st.vm, innerW, st.nowMs, callbacks)
         : populateNoticeTrack(listTrack, st, innerW, callbacks, render);
     st.scroll.maxScroll = Math.max(0, contentH - listH);
     st.scroll.y = Math.max(-st.scroll.maxScroll, Math.min(0, st.scroll.y));

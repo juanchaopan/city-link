@@ -40,6 +40,9 @@ export interface NeighborMapEntry {
   readonly slotY: number;
   readonly status: NeighborSlotStatus;
   readonly city?: NeighborCitySummary;
+  readonly gatewayId?: string;
+  readonly regionId?: string;
+  readonly regionName?: string;
   readonly terrain: DownsampledTerrain | null;
   readonly terrainStatus: NeighborTerrainStatus;
 }
@@ -158,6 +161,9 @@ function toInitialEntry(item: NeighborOverview): NeighborMapEntry {
     slotY: item.slotY,
     status: item.status,
     ...(item.city ? { city: item.city } : {}),
+    ...(item.gatewayId ? { gatewayId: item.gatewayId } : {}),
+    ...(item.regionId ? { regionId: item.regionId } : {}),
+    ...(item.regionName ? { regionName: item.regionName } : {}),
     terrain: null,
     terrainStatus: 'loading',
   };

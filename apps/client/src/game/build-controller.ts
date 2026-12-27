@@ -76,6 +76,7 @@ import {
 } from './build-snapshot';
 import { recomputeBusPreview, startTransitLineEdit, tapTransitTile } from './build-transit-draft';
 import type {
+  BorderBuildConstraints,
   BuildController,
   BuildSyncSink,
   SelectToolResult,
@@ -104,6 +105,7 @@ export interface BuildControllerOptions {
   readonly session: CitySimSession;
   readonly syncController?: BuildSyncSink;
   readonly saveManager?: { markDirty(): void };
+  readonly onTransportHubBuilt?: (hubKind: 'river_port' | 'rail_freight_station') => void;
   readonly nowMs?: () => number;
 }
 
@@ -184,6 +186,7 @@ function setZoneDensityCap(rt: BuildRuntime, density: DensityTier): SetZoneDensi
 function leaveTool(rt: BuildRuntime, mode: 'tray' | 'idle'): void {
   clearDraftState(rt);
   restoreSavedDataView(rt);
+  rt.borderConstraints = null;
   rt.activeTool = null;
   rt.mode = mode;
 }
@@ -252,6 +255,81 @@ function areBoundsEqual(a: TileViewportBounds | null, b: TileViewportBounds | nu
   return a.minX === b.minX && a.maxX === b.maxX && a.minY === b.minY && a.maxY === b.maxY;
 }
 
+function areNumberSetsEqual(
+  a: ReadonlySet<number> | undefined,
+  b: ReadonlySet<number> | undefined,
+): boolean {
+  if (a === b) return true;
+  if (a?.size !== b?.size || !a || !b) return false;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
+}
+
+function areStationOverridesEqual(
+  a: BorderBuildConstraints['stationPlacementOverride'],
+  b: BorderBuildConstraints['stationPlacementOverride'],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.anchorX === b.anchorX && a.anchorY === b.anchorY && a.orientation === b.orientation;
+}
+
+function areStubRampOverridesEqual(
+  a: BorderBuildConstraints['stubRampOverride'],
+  b: BorderBuildConstraints['stubRampOverride'],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.borderTile === b.borderTile &&
+    a.rect.anchorX === b.rect.anchorX &&
+    a.rect.anchorY === b.rect.anchorY &&
+    a.rect.width === b.rect.width &&
+    a.rect.depth === b.rect.depth
+  );
+}
+
+function areBorderConstraintsEqual(
+  a: BorderBuildConstraints | null,
+  b: BorderBuildConstraints | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    areNumberSetsEqual(a.allowedBorderRailTiles, b.allowedBorderRailTiles) &&
+    areNumberSetsEqual(a.allowedBorderStationTiles, b.allowedBorderStationTiles) &&
+    areStationOverridesEqual(a.stationPlacementOverride, b.stationPlacementOverride) &&
+    areStubRampOverridesEqual(a.stubRampOverride, b.stubRampOverride)
+  );
+}
+
+function applyBorderConstraints(
+  rt: BuildRuntime,
+  constraints: BorderBuildConstraints | null,
+): void {
+  if (areBorderConstraintsEqual(rt.borderConstraints, constraints)) return;
+  rt.borderConstraints = constraints;
+  if (rt.mode === 'build') {
+    recomputePathPreview(rt);
+    recomputeAreaPreviews(rt);
+    rt.publish();
+  }
+}
+
+function captureLocalSyncInRuntime<T>(rt: BuildRuntime, fn: () => T) {
+  const batches: NonNullable<BuildRuntime['capturedSyncBatches']> = [];
+  const prev = rt.capturedSyncBatches;
+  rt.capturedSyncBatches = batches;
+  try {
+    const result = fn();
+    return { result, batches };
+  } finally {
+    rt.capturedSyncBatches = prev;
+  }
+}
+
 function setHighlightViewport(
   rt: BuildRuntime,
   bounds: TileViewportBounds | null,
@@ -280,6 +358,20 @@ function setPublicServiceBudget(
   markSaveDirty(rt);
   rt.publish(nowMs);
   return result;
+}
+
+function createBorderAndCaptureActions(rt: BuildRuntime) {
+  return {
+    setBorderConstraints: (constraints: BorderBuildConstraints | null) => {
+      applyBorderConstraints(rt, constraints);
+    },
+    captureLocalSync: <T>(fn: () => T) => captureLocalSyncInRuntime(rt, fn),
+    clearActiveUndo() {
+      if (rt.activeUndo === null) return;
+      rt.activeUndo = null;
+      rt.publish();
+    },
+  };
 }
 
 function createStrokeActions(rt: BuildRuntime) {
@@ -392,6 +484,7 @@ export function createBuildController(options: BuildControllerOptions): BuildCon
     session: options.session,
     syncController: options.syncController,
     saveManager: options.saveManager,
+    onTransportHubBuilt: options.onTransportHubBuilt,
     nowMs: options.nowMs ?? (() => Date.now()),
     listeners: new Set(),
     publish(nowMs) {
@@ -413,6 +506,8 @@ export function createBuildController(options: BuildControllerOptions): BuildCon
     cachedHighlightKey: '',
     activeUndo: null,
     catalogCache: null,
+    borderConstraints: null,
+    capturedSyncBatches: null,
   };
 
   return {
@@ -426,6 +521,7 @@ export function createBuildController(options: BuildControllerOptions): BuildCon
     },
     ...createToolActions(rt),
     ...createStrokeActions(rt),
+    ...createBorderAndCaptureActions(rt),
     ...createCityActions(rt),
   };
 }

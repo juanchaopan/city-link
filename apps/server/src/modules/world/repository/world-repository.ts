@@ -173,7 +173,10 @@ export interface WorldRepository {
   saveSlotTerrainSummary(slotId: string, summary: SlotTerrainUpdate): Promise<void>;
   markRegionOpen(regionId: string, openedAt: number): Promise<void>;
   incrementRegionCityCount(regionId: string): Promise<RegionDoc | null>;
+  decrementRegionCityCount(regionId: string): Promise<RegionDoc | null>;
   countRegionFreeSlots(regionId: string): Promise<number>;
+  findGatewayById(gatewayId: string): Promise<GatewayDoc | null>;
+  findGatewaysBySlotId(slotId: string): Promise<GatewayDoc[]>;
   createSlotOffer(offer: SlotOfferDoc): Promise<SlotOfferDoc>;
   listPlayerSlotOffers(playerId: string): Promise<SlotOfferDoc[]>;
   updateSlotOffer(

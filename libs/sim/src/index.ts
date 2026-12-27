@@ -471,6 +471,7 @@ export type { IntersectionConversionPreview } from './intersection-actions';
 export { isIntersectionConversion, listTilesOfIntersectionWork } from './intersection-works';
 export type { IntersectionWork, IntersectionWorks } from './intersection-works';
 export { previewClearForest, previewDemolish, previewRoadPlan } from './road-planner';
+export { collectClearanceTargets, computeShortfall, sumPopulationByIds } from './plan-helpers';
 export type {
   ClearForestPreview,
   DemolishPreview,
@@ -832,6 +833,92 @@ export type {
   VerifySyncBatchInput,
   VerifySyncBatchResult,
 } from './sync-verify';
+
+export {
+  BORDER_CHECK_DEPTH,
+  BORDER_CHECK_HALF_WIDTH,
+  BORDER_DRAG_TRIGGER_DIST,
+  BORDER_TRUNK_BUFFER,
+  collectTrunkTilesFromSegments,
+  computeAllowedBorderCellRanges,
+  computeCooldownDaysLeft,
+  computeProtectionDaysLeft,
+  computeRemainingDaysCeil,
+  evaluateBuildBorderPrecheck,
+  evaluateEdgeLevelBorderBlock,
+  extractOrthogonalBorderEntries,
+  extractOrthogonalBorderEntriesFromTiles,
+  getBorderClearanceRect,
+  getBorderInwardTileCoord,
+  getBorderInwardTileIndex,
+  getBorderTileCoord,
+  getBorderTileIndex,
+  isCellInBorderRanges,
+  isNeighborBorderCellClear,
+  isOrthogonalBorderEntry,
+  isValidBorderCell,
+  MAX_BORDER_CELL,
+  MIN_BORDER_CELL,
+  oppositeEdge,
+} from './border-rules';
+export type {
+  AllowedBorderCellRangesInput,
+  BorderEdgeBlockCheckInput,
+  BuildBorderPrecheckInput,
+  NeighborBorderClearanceInput,
+  OrthogonalBorderEntry,
+  TypedOrthogonalBorderEntry,
+} from './border-rules';
+export {
+  evaluateBorderPortMatch,
+  evaluateSplitStrikes,
+  findMainRoadComponents,
+  findMainRoadComponentsFromState,
+  isBorderUpgradeNotDemolish,
+} from './border-connectivity';
+export type {
+  BorderBuildingInput,
+  BorderFacilityInput,
+  BorderPortConnectivityQuery,
+  BorderPortMatchItem,
+  BorderPortMatchReason,
+  BorderRailSegmentInput,
+  BorderRoadSegmentInput,
+  EvaluateBorderPortMatchInput,
+  EvaluateBorderPortMatchResult,
+  MainRoadComponentsInput,
+  MainRoadComponentsResult,
+  SplitStrikesInput,
+  SplitStrikesResult,
+} from './border-connectivity';
+export {
+  checkConnectBorderAllowed,
+  computeDeadlineStartAt,
+  computeFreezeState,
+  computeInitialDeadline,
+  computeNextDueAtForPair,
+  computeNextDueAtForPort,
+  computeSavedRemainingOnConnect,
+  computeUnfreezeDeadline,
+  getRequiredConnectLevel,
+  isConnectHeadAllowedForNeighbor,
+  isDeadlineExpiredAfterGrace,
+  isNeighborRequestingUs,
+  resolveCancelStubAction,
+} from './border-deadline';
+export type {
+  BorderPairDueInput,
+  BorderPairKindDueInput,
+  BorderPortDueInput,
+  CancelStubResolution,
+  DeadlineStartInput,
+  DeadlineStartResult,
+  FreezeStateInput,
+  FreezeStateResult,
+  InitialDeadlineInput,
+  InitialDeadlineResult,
+  NeighborRequestInput,
+} from './border-deadline';
 
 /** 客户端同步操作日志的周期（毫秒）。 */
 export const SYNC_INTERVAL_MS = DEFAULT_BALANCE_CONFIG.time.syncIntervalSec * 1_000;

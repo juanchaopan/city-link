@@ -1,5 +1,6 @@
 /** 金标准套件里各自用独立城市、只共用地形的场景用例，按执行顺序排列。 */
 
+import { runGoldenBorderScenario } from './golden-border-case';
 import { runGoldenEconomyScenario } from './golden-economy-case';
 import { runGoldenMergeScenario } from './golden-merge-case';
 import { runGoldenRailScenario } from './golden-rail-case';
@@ -22,4 +23,5 @@ export const GOLDEN_SCENARIOS: readonly GoldenScenario[] = [
   { name: 'case14_traffic_assignment_mode_choice', run: runGoldenTrafficScenario },
   { name: 'case15_server_line_verification', run: runGoldenSyncLinesScenario },
   { name: 'case16_economy_bankruptcy_xp_unlocks_save_v6', run: runGoldenEconomyScenario },
+  { name: 'case17_border_rules_connectivity_deadline', run: runGoldenBorderScenario },
 ];

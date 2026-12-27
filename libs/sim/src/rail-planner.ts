@@ -4,7 +4,8 @@
  * 已有铁轨的部分不重复建造也不收费，只为缺少的几段各开一个工地。
  */
 
-import type { SyncRailSegment } from '@city-link/protocol';
+import type { EdgeDirection, SyncRailSegment } from '@city-link/protocol';
+import { isOrthogonalBorderEntry } from './border-rules';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { mulDivFloor } from './fixed-math';
@@ -55,7 +56,10 @@ export type RailPlanErrorCode =
   | 'JUNCTION_NOT_FLAT';
 
 /** 铁路规划输入。 */
-export type RailPlanInput = LinearPathInput;
+export interface RailPlanInput extends LinearPathInput {
+  /** 允许铁路正交接入的合法边界格索引集合。 */
+  readonly allowedBorderRailTiles?: ReadonlySet<number>;
+}
 
 /** 预览里的一格铁轨。 */
 export interface PlannedRailTile extends ClassifiedRoadTile {
@@ -179,6 +183,7 @@ interface RailPlanContext {
   readonly pathTiles: readonly number[];
   readonly existing: ExistingRails;
   readonly crossings: RailCrossingAnalysis;
+  readonly allowedBorderRailTiles?: ReadonlySet<number>;
 }
 
 function classifyRailPath(ctx: RailPlanContext) {
@@ -261,19 +266,47 @@ function planRailRuns(
   });
 }
 
+function resolveMapEdgeEntry(
+  tile: number,
+  mapSize: number,
+): { readonly edge: EdgeDirection; readonly cell: number } | null {
+  const x = tileXOf(tile, mapSize);
+  const y = tileYOf(tile, mapSize);
+  const max = mapSize - 1;
+  const onX = x === 0 || x === max;
+  const onY = y === 0 || y === max;
+  if (onX && onY) return null;
+  if (y === 0) return { edge: 'N', cell: x };
+  if (y === max) return { edge: 'S', cell: x };
+  if (x === 0) return { edge: 'W', cell: y };
+  if (x === max) return { edge: 'E', cell: y };
+  return null;
+}
+
+function hasDisallowedEdgeRailTile(
+  pathTiles: readonly number[],
+  mapSize: number,
+  allowedBorderRailTiles: ReadonlySet<number> | undefined,
+): boolean {
+  const max = mapSize - 1;
+  return pathTiles.some((tile) => {
+    const x = tileXOf(tile, mapSize);
+    const y = tileYOf(tile, mapSize);
+    if (x > 0 && y > 0 && x < max && y < max) return false;
+    if (!allowedBorderRailTiles?.has(tile)) return true;
+    const entry = resolveMapEdgeEntry(tile, mapSize);
+    return !entry || !isOrthogonalBorderEntry(entry.edge, entry.cell, pathTiles);
+  });
+}
+
 function collectRailPlanErrors(
   ctx: RailPlanContext,
   runTiles: readonly (readonly number[])[],
   junctionTiles: readonly number[],
   combined: RailLayout,
 ): RailPlanErrorCode[] {
-  const { state, terrain, pathTiles, existing, crossings } = ctx;
-  const max = terrain.size - 1;
-  const atEdge = pathTiles.some((tile) => {
-    const x = tileXOf(tile, terrain.size);
-    const y = tileYOf(tile, terrain.size);
-    return x <= 0 || y <= 0 || x >= max || y >= max;
-  });
+  const { state, terrain, pathTiles, existing, crossings, allowedBorderRailTiles } = ctx;
+  const atEdge = hasDisallowedEdgeRailTile(pathTiles, terrain.size, allowedBorderRailTiles);
   const addedMasks = new Map<number, number>();
   for (const run of runTiles) addPathDirMasks(addedMasks, run);
   const added = buildRailLayout(runTiles);
@@ -354,7 +387,15 @@ export function previewRailPlan(
     combined,
     usable: existing.usable,
   });
-  const ctx: RailPlanContext = { state, terrain, config, pathTiles, existing, crossings };
+  const ctx: RailPlanContext = {
+    state,
+    terrain,
+    config,
+    pathTiles,
+    existing,
+    crossings,
+    allowedBorderRailTiles: input.allowedBorderRailTiles,
+  };
 
   const classified = classifyRailPath(ctx);
   const tiles = priceRailTiles(ctx, classified.tiles);

@@ -39,6 +39,7 @@ import {
   type BuildSyncBatchInput,
 } from './build-sync-input';
 import type {
+  BorderBuildConstraints,
   BuildInteractionMode,
   BuildSyncSink,
   ReadonlyBuildStateSnapshot,
@@ -110,6 +111,7 @@ export interface BuildRuntime extends BuildDraftState {
   readonly session: CitySimSession;
   readonly syncController?: BuildSyncSink;
   readonly saveManager?: { markDirty(): void };
+  readonly onTransportHubBuilt?: (hubKind: 'river_port' | 'rail_freight_station') => void;
   readonly nowMs: () => number;
   readonly listeners: Set<(snapshot: ReadonlyBuildStateSnapshot) => void>;
   /** 生成快照通知订阅方；由控制器装配时接上。 */
@@ -127,6 +129,8 @@ export interface BuildRuntime extends BuildDraftState {
   cachedHighlightKey: string;
   activeUndo: StoredUndoEntry | null;
   catalogCache: CatalogCache | null;
+  borderConstraints: BorderBuildConstraints | null;
+  capturedSyncBatches: BuildSyncBatchInput[] | null;
 }
 
 /** 没有任何草稿时的状态。 */
@@ -189,9 +193,14 @@ function projectSyncBatchBuildings(
   };
 }
 
-/** 把一批改动交给同步队列。 */
+/** 把一批改动交给同步队列（若处于边界原子捕获作用域内则截留返回给当场确认合并上送）。 */
 export function dispatchSyncBatch(rt: BuildRuntime, batch: BuildSyncBatchInput): void {
-  rt.syncController?.enqueueLocalChanges(projectSyncBatchBuildings(rt, batch));
+  const projected = projectSyncBatchBuildings(rt, batch);
+  if (rt.capturedSyncBatches !== null) {
+    rt.capturedSyncBatches.push(projected);
+    return;
+  }
+  rt.syncController?.enqueueLocalChanges(projected);
   markSaveDirty(rt);
 }
 

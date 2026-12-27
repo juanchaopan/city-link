@@ -73,6 +73,10 @@ export interface VerifySyncBatchInput {
   terrain?: SimTerrainView;
   /** 城市所属地区气候；传入时校验奖励建筑的气候互斥规则。 */
   cityClimate?: Climate;
+  /** 合法边界铁路接口对应的地图边界格索引集合（允许对应铁路段正交接入边界）。 */
+  allowedBorderRailTiles?: ReadonlySet<number>;
+  /** 允许独立放置边界货运站的邻居铁路线头边界格索引集合。 */
+  allowedBorderStationTiles?: ReadonlySet<number>;
   config?: BalanceConfig;
 }
 
@@ -149,6 +153,10 @@ export interface VerifyBaselineRebuildInput {
   terrain?: SimTerrainView;
   /** 城市所属地区气候；传入时校验奖励建筑的气候互斥规则。 */
   cityClimate?: Climate;
+  /** 合法边界铁路接口对应的地图边界格索引集合。 */
+  allowedBorderRailTiles?: ReadonlySet<number>;
+  /** 允许独立放置边界货运站的邻居铁路线头边界格索引集合。 */
+  allowedBorderStationTiles?: ReadonlySet<number>;
   config?: BalanceConfig;
 }
 
@@ -496,6 +504,8 @@ export function verifySyncBatch(input: VerifySyncBatchInput): VerifySyncBatchRes
       serverNow: input.serverNow,
       adSpeedups: input.adSpeedupsByConstructionId ?? {},
       serverCancelledConstructionIds: input.serverCancelledConstructionIds,
+      allowedBorderRailTiles: input.allowedBorderRailTiles,
+      allowedBorderStationTiles: input.allowedBorderStationTiles,
       terrain: input.terrain,
       cityClimate: input.cityClimate,
       nextSyncSeq: input.verifiedState.syncSeq + 1,
@@ -706,6 +716,8 @@ export function verifyBaselineRebuild(
       windowStart: 0,
       serverNow: input.serverNow,
       adSpeedups: input.adSpeedups ?? {},
+      allowedBorderRailTiles: input.allowedBorderRailTiles,
+      allowedBorderStationTiles: input.allowedBorderStationTiles,
       terrain: input.terrain,
       cityClimate: input.cityClimate,
       isBaselineRebuild: true,

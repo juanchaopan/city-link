@@ -12,7 +12,11 @@ import { collectClearanceTargets, computeShortfall, sumPopulationByIds } from '.
 import { buildRailLayout, collectDemolishingRailIds, getAllRailLayout } from './rail-network';
 import { RAIL_UNLOCK_LEVEL } from './rail-planner';
 import type { RailStationKind } from './rail-station-rules';
-import { findStationTrack, listLengthwiseRows } from './rail-station-track';
+import {
+  findStationTrack,
+  isStandaloneBorderFreightStation,
+  listLengthwiseRows,
+} from './rail-station-track';
 import type { StationTrackLayouts } from './rail-station-track';
 import { hasRoundaboutOnTiles } from './roundabout-footprint';
 import { ensureRoadGraphFresh, isFacilityConnectedToRoad } from './sim-helpers';
@@ -35,6 +39,10 @@ export interface RailStationInput {
   readonly kind: RailStationKind;
   readonly anchorX: number;
   readonly anchorY: number;
+  /** 可选指定横/竖朝向；用于无铁轨的独立边界货运站。 */
+  readonly orientation?: 'horizontal' | 'vertical';
+  /** 允许独立放置边界货运站的邻居铁路线头边界格索引集合。 */
+  readonly allowedBorderStationTiles?: ReadonlySet<number>;
 }
 
 /** 放置车站的完整预览。 */
@@ -86,22 +94,54 @@ function isRectInMap(rect: FacilityFootprintRect, mapSize: number): boolean {
   );
 }
 
-/** 同一锚点横竖两种放法最多只有一种压得住笔直的铁轨，都压不住时按横放显示。 */
+function tryStandaloneBorderStationPlacement(
+  candidates: readonly [FacilityFootprintRect, FacilityFootprintRect],
+  layouts: StationTrackLayouts,
+  input: RailStationInput,
+  mapSize: number,
+): FacilityFootprintRect | null {
+  if (input.kind !== 'rail_freight_station' || !input.allowedBorderStationTiles) return null;
+  const borderRects: readonly FacilityFootprintRect[] = input.orientation
+    ? [candidates[0]]
+    : candidates;
+  for (const rect of borderRects) {
+    if (!isRectInMap(rect, mapSize)) continue;
+    if (
+      isStandaloneBorderFreightStation(rect, layouts.all, input.allowedBorderStationTiles, mapSize)
+    ) {
+      return rect;
+    }
+  }
+  return null;
+}
+
+/** 同一锚点横竖两种放法最多只有一种压得住笔直的铁轨；独立边界货运站按合法边界线头匹配，都压不住时按默认朝向显示。 */
 function chooseStationPlacement(
   layouts: StationTrackLayouts,
   input: RailStationInput,
   mapSize: number,
   config: BalanceConfig,
-): { readonly rect: FacilityFootprintRect; readonly trackTiles: number[] } {
+): {
+  readonly rect: FacilityFootprintRect;
+  readonly trackTiles: number[];
+  readonly isBorderStubStation: boolean;
+} {
   const { width, depth } = config.map.transportFootprints[STATION_CONFIG_KEYS[input.kind]];
   const anchor = { anchorX: input.anchorX, anchorY: input.anchorY };
-  const horizontal = { ...anchor, width, depth };
-  for (const rect of [horizontal, { ...anchor, width: depth, depth: width }]) {
+  const horizontal: FacilityFootprintRect = { ...anchor, width, depth };
+  const vertical: FacilityFootprintRect = { ...anchor, width: depth, depth: width };
+  const candidates: readonly [FacilityFootprintRect, FacilityFootprintRect] =
+    input.orientation === 'vertical' ? [vertical, horizontal] : [horizontal, vertical];
+
+  for (const rect of candidates) {
     if (!isRectInMap(rect, mapSize)) continue;
     const trackTiles = findStationTrack(rect, layouts, mapSize);
-    if (trackTiles.length > 0) return { rect, trackTiles };
+    if (trackTiles.length > 0) return { rect, trackTiles, isBorderStubStation: false };
   }
-  return { rect: horizontal, trackTiles: [] };
+
+  const standalone = tryStandaloneBorderStationPlacement(candidates, layouts, input, mapSize);
+  if (standalone) return { rect: standalone, trackTiles: [], isBorderStubStation: true };
+  return { rect: candidates[0], trackTiles: [], isBorderStubStation: false };
 }
 
 function collectStationErrors(
@@ -139,13 +179,18 @@ export function previewRailStation(
   ensureRoadGraphFresh(state, config);
   const mapSize = terrain.size;
   const layouts = readTrackLayouts(state);
-  const { rect, trackTiles } = chooseStationPlacement(layouts, input, mapSize, config);
+  const { rect, trackTiles, isBorderStubStation } = chooseStationPlacement(
+    layouts,
+    input,
+    mapSize,
+    config,
+  );
   const inMap = isRectInMap(rect, mapSize);
   const tiles = inMap ? listLengthwiseRows(rect, mapSize).flat() : [];
   const terrainCheck = validateFacilityTerrain(terrain, rect, 'flat_land', config);
   const errorCodes = collectStationErrors(state, tiles, mapSize, {
     terrainOk: terrainCheck.ok,
-    hasTrack: trackTiles.length > 0,
+    hasTrack: trackTiles.length > 0 || isBorderStubStation,
   });
 
   const configKey = STATION_CONFIG_KEYS[input.kind];

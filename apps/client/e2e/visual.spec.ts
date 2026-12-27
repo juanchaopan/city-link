@@ -118,6 +118,20 @@ const GALLERY_SCREENS = [
   'B4',
   'city-level-glow',
   'D1b',
+  'B5',
+  'D3b',
+  'D3c',
+  'D4b',
+  'D10',
+  'G1',
+  'G2',
+  'G2a',
+  'G2b',
+  'G2c',
+  'G2d',
+  'G3',
+  'G5',
+  'G6',
 ] as const;
 
 async function open(page: Page, path: string) {

@@ -2,6 +2,7 @@
 
 import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Graphics } from 'pixi.js';
+import type { BorderController } from '../../game/border-controller';
 import type {
   BuildController,
   BuildInteractionMode,
@@ -17,6 +18,7 @@ import { type BubbleOverlayHandle, createBubbleOverlay } from '../overlay';
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import type { ConstructionBubbleContentHandle } from './build-bubbles';
+import type { BuildHostBorderBridge } from './build-host-border-types';
 import type { BuildModeUiHandle } from './build-mode-ui';
 import type { BuildTrayHandle } from './build-tray';
 import type { HoldButtonHandle } from './hold-button';
@@ -45,6 +47,8 @@ export interface CityBuildHostCallbacks {
   /** 看车流去向（E5）；`tileIndex` 是气泡所在的格子。 */
   readonly onTrafficInspect?: (request: TrafficFlowRequest, tileIndex: number) => void;
   readonly onSimSnapshotUpdated?: (snapshot: ReadonlyRoadRenderSnapshot) => void;
+  readonly onTransportHubBuilt?: (hubKind: 'river_port' | 'rail_freight_station') => void;
+  readonly onMoneyFloat?: (text: string) => void;
 }
 
 export interface CityBuildHostOptions {
@@ -53,6 +57,7 @@ export interface CityBuildHostOptions {
   readonly terrain: TerrainData;
   readonly simSession?: CitySimSession;
   readonly levelController?: LevelController;
+  readonly borderController?: BorderController;
   readonly buildController?: BuildController;
   readonly syncSink?: BuildSyncSink;
   readonly frozenSim?: boolean;
@@ -63,6 +68,7 @@ export interface CityBuildHostOptions {
 type MapBubbleKind =
   | 'construction'
   | 'demolish'
+  | 'border_port'
   | 'road'
   | 'intersection'
   | 'facility'
@@ -102,6 +108,7 @@ export interface BuildHostRuntime {
   readonly metrics: UiLayoutMetrics;
   readonly simSession: CitySimSession;
   readonly levelController?: LevelController;
+  borderBridge: BuildHostBorderBridge | null;
   buildController: BuildController;
   readonly syncSink?: BuildSyncSink;
   readonly callbacks: CityBuildHostCallbacks;
@@ -181,9 +188,11 @@ export function clearActiveBubble(rt: BuildHostRuntime): void {
   rt.mapView?.setHighlightedEmptyZoneTiles(null);
   rt.mapView?.setSelectedTransitLine(null);
   if (!rt.activeBubble) return;
+  const wasBorderPort = rt.activeBubble.kind === 'border_port';
   rt.activeBubble.overlay.destroy();
   rt.activeBubble = null;
   rt.bubbleLayer.removeChildren();
+  if (wasBorderPort) rt.borderBridge?.onActiveBubbleCleared();
 }
 
 function getSafeTopPx(metrics: UiLayoutMetrics): number {

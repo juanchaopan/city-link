@@ -456,8 +456,10 @@ describe('D6 / D15 设施放置、换厂、公园/垃圾刷子与推土机拆除
       demoPreview,
       session.getRenderSnapshot(BASE_TIME),
       () => undefined,
-      demoSnap.zoneDemolishPreview,
-      demoSnap.facilityDemolishPreview,
+      {
+        zonePreview: demoSnap.zoneDemolishPreview,
+        facilityPreview: demoSnap.facilityDemolishPreview,
+      },
     );
     expect(collectTexts(built.content).join(' ')).toContain('医院');
   });

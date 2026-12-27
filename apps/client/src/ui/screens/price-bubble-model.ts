@@ -28,6 +28,7 @@ export interface PriceBubbleModel {
   readonly shortfallText: string | null;
   readonly errorText: string | null;
   readonly canConfirm: boolean;
+  readonly showVideoTopUp?: boolean;
 }
 
 const PATH_ERROR_LABELS: Record<RoadPathErrorCode, string> = {
@@ -108,7 +109,7 @@ const FACILITY_TERRAIN_ERROR_LABELS: Readonly<Record<FacilityTerrainErrorCode, s
 const UNCONNECTED_HINT = '未连路（建成后需接路生效）';
 
 /** 没有写到的行都是空的。 */
-function createModel(
+export function createModel(
   fields: Partial<PriceBubbleModel> & Pick<PriceBubbleModel, 'primaryLine' | 'canConfirm'>,
 ): PriceBubbleModel {
   return {
@@ -131,7 +132,7 @@ export function formatShortfall(preview: {
     : null;
 }
 
-function formatDailyMaintenance(dailyFen: number): string {
+export function formatDailyMaintenance(dailyFen: number): string {
   return `每天 ${MINUS_SIGN}${formatCardMoney(dailyFen)}`;
 }
 
@@ -140,7 +141,7 @@ export function joinMaintenance(price: string, dailyFen: number): string {
   return dailyFen > 0 ? `${price} · ${formatDailyMaintenance(dailyFen)}` : price;
 }
 
-function joinDetails(details: readonly string[]): string | null {
+export function joinDetails(details: readonly string[]): string | null {
   return details.length > 0 ? details.join(' · ') : null;
 }
 

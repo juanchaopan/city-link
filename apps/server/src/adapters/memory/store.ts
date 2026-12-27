@@ -11,6 +11,7 @@ import type { PlayerDoc } from '../../modules/identity/repository/identity-repos
 import type {
   JobDoc,
   MailDoc as OpsMailDoc,
+  NotifyQuotaDoc,
   OpsSwitchDoc,
 } from '../../modules/ops/repository/ops-repository';
 import type {
@@ -60,6 +61,7 @@ export interface MemoryDatabase {
   regionResults: Map<string, RegionResultDoc>;
   jobs: Map<string, JobDoc>;
   opsSwitches: Map<string, OpsSwitchDoc>;
+  notifyQuotas: Map<string, NotifyQuotaDoc>;
   terrainFiles: Map<string, Uint8Array>;
   verifiedFiles: Map<string, Uint8Array>;
 }
@@ -91,6 +93,7 @@ export function createMemoryDatabase(): MemoryDatabase {
     regionResults: new Map(),
     jobs: new Map(),
     opsSwitches: new Map(),
+    notifyQuotas: new Map(),
     terrainFiles: new Map(),
     verifiedFiles: new Map(),
   };

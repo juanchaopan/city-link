@@ -134,3 +134,76 @@ export function mergeDemolishSyncBatchInput(
     ...toFlushOption(options),
   };
 }
+
+function concatBatchArrays<K extends keyof SyncChanges>(
+  batches: readonly BuildSyncBatchInput[],
+  key: K,
+): NonNullable<SyncChanges[K]> extends readonly (infer T)[] ? T[] : never {
+  const out: unknown[] = [];
+  for (const batch of batches) {
+    const arr = batch.changes?.[key];
+    if (Array.isArray(arr)) {
+      for (const item of arr) out.push(item);
+    }
+  }
+  return out as NonNullable<SyncChanges[K]> extends readonly (infer T)[] ? T[] : never;
+}
+
+function mergeCancelledLists(batches: readonly BuildSyncBatchInput[]) {
+  const cancelledIds: number[] = [];
+  const clientCancelledBorderConstructionIds: number[] = [];
+  for (const batch of batches) {
+    const cancel = batch.changes?.constructionsCancel;
+    if (!cancel) continue;
+    cancelledIds.push(...cancel.cancelledIds);
+    clientCancelledBorderConstructionIds.push(...cancel.clientCancelledBorderConstructionIds);
+  }
+  return { cancelledIds, clientCancelledBorderConstructionIds };
+}
+
+function mergeMultiBatchChanges(batches: readonly BuildSyncBatchInput[]): Partial<SyncChanges> {
+  const railsUpsert = concatBatchArrays(batches, 'railsUpsert');
+  const railsRemove = concatBatchArrays(batches, 'railsRemove');
+  const transitLinesUpsert = concatBatchArrays(batches, 'transitLinesUpsert');
+  const transitLinesRemove = concatBatchArrays(batches, 'transitLinesRemove');
+  const zonePatches = concatBatchArrays(batches, 'zonePatches');
+  return {
+    roadsUpsert: concatBatchArrays(batches, 'roadsUpsert'),
+    roadsRemove: concatBatchArrays(batches, 'roadsRemove'),
+    ...(railsUpsert.length ? { railsUpsert } : {}),
+    ...(railsRemove.length ? { railsRemove } : {}),
+    objectsUpsert: concatBatchArrays(batches, 'objectsUpsert'),
+    objectsRemove: concatBatchArrays(batches, 'objectsRemove'),
+    buildingsUpsert: concatBatchArrays(batches, 'buildingsUpsert'),
+    buildingsRemove: concatBatchArrays(batches, 'buildingsRemove'),
+    ...(transitLinesUpsert.length ? { transitLinesUpsert } : {}),
+    ...(transitLinesRemove.length ? { transitLinesRemove } : {}),
+    ...(zonePatches.length ? { zonePatches } : {}),
+    constructionsUpsert: concatBatchArrays(batches, 'constructionsUpsert'),
+    constructionsCancel: mergeCancelledLists(batches),
+    clearedForestTiles: batches.reduce((s, b) => s + (b.changes?.clearedForestTiles ?? 0), 0),
+  };
+}
+
+/** 合并同一次边界当场确认操作截留的一或多笔本地增量，供原子 `city.sync` 随 `immediateOps` 一同上送。 */
+export function mergeCapturedBuildSyncBatches(batches: readonly BuildSyncBatchInput[]): {
+  readonly changes?: Partial<SyncChanges>;
+  readonly moneyDelta?: number;
+  readonly expenseReported?: number;
+} {
+  if (batches.length === 0) return {};
+  if (batches.length === 1) {
+    const [single] = batches;
+    if (!single) return {};
+    return {
+      ...(single.changes ? { changes: single.changes } : {}),
+      ...(single.moneyDelta !== undefined ? { moneyDelta: single.moneyDelta } : {}),
+      ...(single.expenseReported !== undefined ? { expenseReported: single.expenseReported } : {}),
+    };
+  }
+  return {
+    moneyDelta: batches.reduce((s, b) => s + (b.moneyDelta ?? 0), 0),
+    expenseReported: batches.reduce((s, b) => s + (b.expenseReported ?? 0), 0),
+    changes: mergeMultiBatchChanges(batches),
+  };
+}

@@ -6,6 +6,7 @@ import type {
   CityWasteStatus,
 } from '@city-link/sim';
 import { Container, Graphics } from 'pixi.js';
+import type { BorderController } from '../../game/border-controller';
 import type { ServiceViewSubMode } from '../../game/build-catalog';
 import type { EconomyController, EconomyOverlayCategory } from '../../game/economy-controller';
 import { computeGameClock, type GameClockSnapshot } from '../../game/game-clock';
@@ -53,6 +54,7 @@ export interface CityScreenRuntime {
   economyController: EconomyController | null;
   levelController: LevelController | null;
   mailController: MailController | null;
+  borderController: BorderController | null;
   populationViewMode: PopulationViewMode;
   populationViewSource: PopulationViewEntrySource;
   populationViewUi: PopulationViewHandle | null;
@@ -139,6 +141,7 @@ export function createCityScreenRuntime(
     economyController: null,
     levelController: null,
     mailController: null,
+    borderController: null,
     populationViewMode: 'off',
     populationViewSource: 'map',
     populationViewUi: null,

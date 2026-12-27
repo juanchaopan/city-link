@@ -1,26 +1,36 @@
-import type { MailCategory, MailPayload } from '@city-link/protocol';
+import type { MailCategory, MailPayload, NotifyTemplate } from '@city-link/protocol';
 import type {
+  ClaimDailyQuotaInput,
+  ClaimDailyQuotaResult,
   CreateMailResult,
   JobDoc,
   JobKind,
   JobQueueRepository,
   MailDoc,
   MailRepository,
+  NotifyQuotaDoc,
+  NotifyQuotaRepository,
   OpsSwitchDoc,
   OpsSwitchRepository,
+  SubscribeMessageSendInput,
+  SubscribeMessageSendResult,
+  WeChatSubscribeSender,
 } from '../../modules/ops/repository/ops-repository';
 import {
   AppError,
+  BEIJING_OFFSET_MS,
   isMailDocExpired,
   normalizeMailCategory,
   normalizeMailKind,
 } from '../../modules/shared';
+import { cloud } from './cloud';
 import {
   CLOUDBASE_MAX_LIMIT,
   fromStoredDoc,
   getDatabase,
   getDocOrNull,
   isDuplicateKeyOrConflictError,
+  runWithTxRetries,
   toStoredDoc,
   type CloudbaseDatabase,
   type StoredDoc,
@@ -94,6 +104,26 @@ async function enqueueJobInCloudbase(job: JobDoc): Promise<JobDoc> {
   } catch (error) {
     if (!isDuplicateKeyOrConflictError(error)) throw error;
     const existing = await getDocOrNull<StoredDoc<JobDoc>>(db.collection('job_queue').doc(job.id));
+    if (existing && job.kind === 'city_end' && existing.state === 'done') {
+      await db
+        .collection('job_queue')
+        .where({ _id: job.id, state: 'done' })
+        .update({
+          data: {
+            state: 'pending',
+            step: 0,
+            payload: job.payload,
+            lease_until: 0,
+            owner: null,
+            retries: 0,
+            updated_at: job.updated_at,
+          },
+        });
+      const refreshed = await getDocOrNull<StoredDoc<JobDoc>>(
+        db.collection('job_queue').doc(job.id),
+      );
+      return refreshed ? fromStoredDoc(refreshed) : job;
+    }
     return existing ? fromStoredDoc(existing) : job;
   }
 }
@@ -187,6 +217,21 @@ export function createCloudbaseOpsSwitchRepository(): OpsSwitchRepository {
         .collection('ops_switch')
         .doc(key)
         .set({ data: { value, updated_at: updatedAt } });
+    },
+
+    async compareAndSetSwitch(key, expectedMatcher, nextValue, updatedAt) {
+      const db = getDatabase();
+      return runWithTxRetries(() =>
+        db.runTransaction(async (tx) => {
+          const doc = await getDocOrNull<StoredSwitch>(tx.collection('ops_switch').doc(key));
+          if (!expectedMatcher(doc?.value)) return false;
+          await tx
+            .collection('ops_switch')
+            .doc(key)
+            .set({ data: { value: nextValue, updated_at: updatedAt } });
+          return true;
+        }),
+      );
     },
   };
 }
@@ -306,5 +351,280 @@ export function createCloudbaseMailRepository(): MailRepository {
     listMailsByPlayer: (playerId) => listMailsByPlayerInCloudbase(getDatabase(), playerId),
     markMailsRead: (playerId, mailIds, nowMs, noticeExpiresAt) =>
       markMailsReadInCloudbase(getDatabase(), { playerId, mailIds, nowMs, noticeExpiresAt }),
+  };
+}
+
+function makeQuotaId(playerId: string, template: NotifyTemplate): string {
+  return `${playerId}_${template}`;
+}
+
+const ALL_NOTIFY_TEMPLATES: readonly NotifyTemplate[] = ['border_deadline', 'bankrupt_deadline'];
+
+function normalizeStoredQuotaDoc(raw: StoredDoc<NotifyQuotaDoc>): NotifyQuotaDoc {
+  const doc = fromStoredDoc(raw);
+  return {
+    id: doc.id,
+    player_id: doc.player_id,
+    template: doc.template,
+    remaining: doc.remaining,
+    last_sent_beijing_date: doc.last_sent_beijing_date ?? null,
+    updated_at: doc.updated_at,
+    openid_enc: typeof doc.openid_enc === 'string' ? doc.openid_enc : null,
+  };
+}
+
+async function incrementSingleQuotaInCloudbase(
+  db: CloudbaseDatabase,
+  params: {
+    playerId: string;
+    template: NotifyTemplate;
+    delta: number;
+    openidEnc?: string | null;
+    nowMs: number;
+  },
+): Promise<void> {
+  const id = makeQuotaId(params.playerId, params.template);
+  await runWithTxRetries(() =>
+    db.runTransaction(async (tx) => {
+      const existing = await getDocOrNull<StoredDoc<NotifyQuotaDoc>>(
+        tx.collection('wx_notify_quota').doc(id),
+      );
+      if (existing) {
+        const updateData: Record<string, unknown> = {
+          remaining: existing.remaining + params.delta,
+          updated_at: params.nowMs,
+        };
+        if (params.openidEnc !== undefined) updateData.openid_enc = params.openidEnc;
+        await tx.collection('wx_notify_quota').doc(id).update({ data: updateData });
+        return;
+      }
+      const nextDoc: NotifyQuotaDoc = {
+        id,
+        player_id: params.playerId,
+        template: params.template,
+        remaining: params.delta,
+        last_sent_beijing_date: null,
+        updated_at: params.nowMs,
+        openid_enc: params.openidEnc ?? null,
+      };
+      await tx.collection('wx_notify_quota').add({ data: toStoredDoc(nextDoc) });
+    }),
+  );
+}
+
+const MAX_QUOTA_BATCH_PLAYERS = 400;
+
+async function listQuotasByPlayerInCloudbase(
+  db: CloudbaseDatabase,
+  playerId: string,
+): Promise<NotifyQuotaDoc[]> {
+  const res = await db
+    .collection('wx_notify_quota')
+    .where({ player_id: playerId })
+    .limit(CLOUDBASE_MAX_LIMIT)
+    .get<StoredDoc<NotifyQuotaDoc>>();
+  return res.data.map(normalizeStoredQuotaDoc);
+}
+
+async function listQuotasByPlayersInCloudbase(
+  db: CloudbaseDatabase,
+  playerIds: readonly string[],
+): Promise<NotifyQuotaDoc[]> {
+  const uniqueIds = Array.from(new Set(playerIds));
+  if (uniqueIds.length === 0) return [];
+  const results: NotifyQuotaDoc[] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_QUOTA_BATCH_PLAYERS) {
+    const batch = uniqueIds.slice(i, i + MAX_QUOTA_BATCH_PLAYERS);
+    const res = await db
+      .collection('wx_notify_quota')
+      .where({ player_id: db.command.in(batch) })
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredDoc<NotifyQuotaDoc>>();
+    for (const doc of res.data) results.push(normalizeStoredQuotaDoc(doc));
+  }
+  return results;
+}
+
+function canClaimQuotaInTx(
+  borderDoc: StoredDoc<NotifyQuotaDoc> | null,
+  bankruptDoc: StoredDoc<NotifyQuotaDoc> | null,
+  input: ClaimDailyQuotaInput,
+): StoredDoc<NotifyQuotaDoc> | null {
+  if (
+    borderDoc?.last_sent_beijing_date === input.beijingDate ||
+    bankruptDoc?.last_sent_beijing_date === input.beijingDate
+  ) {
+    return null;
+  }
+  const target = input.template === 'border_deadline' ? borderDoc : bankruptDoc;
+  if (!target || target.remaining <= 0 || target.remaining < input.minRemaining) {
+    return null;
+  }
+  return target;
+}
+
+async function claimDailyQuotaInCloudbase(
+  db: CloudbaseDatabase,
+  input: ClaimDailyQuotaInput,
+): Promise<ClaimDailyQuotaResult> {
+  const borderId = makeQuotaId(input.playerId, 'border_deadline');
+  const bankruptId = makeQuotaId(input.playerId, 'bankrupt_deadline');
+  return runWithTxRetries(() =>
+    db.runTransaction(async (tx) => {
+      const [borderDoc, bankruptDoc] = await Promise.all([
+        getDocOrNull<StoredDoc<NotifyQuotaDoc>>(tx.collection('wx_notify_quota').doc(borderId)),
+        getDocOrNull<StoredDoc<NotifyQuotaDoc>>(tx.collection('wx_notify_quota').doc(bankruptId)),
+      ]);
+      const target = canClaimQuotaInTx(borderDoc, bankruptDoc, input);
+      if (!target) return { claimed: false } as const;
+      const openidEnc = typeof target.openid_enc === 'string' ? target.openid_enc : null;
+      const remainingAfter = target.remaining - 1;
+      await tx
+        .collection('wx_notify_quota')
+        .doc(target._id)
+        .update({
+          data: {
+            remaining: remainingAfter,
+            last_sent_beijing_date: input.beijingDate,
+            openid_enc: remainingAfter <= 0 ? null : openidEnc,
+            updated_at: input.nowMs,
+          },
+        });
+      return { claimed: true, openidEnc, remainingAfter } as const;
+    }),
+  );
+}
+
+async function zeroQuotaInCloudbase(
+  db: CloudbaseDatabase,
+  playerId: string,
+  template: NotifyTemplate,
+  nowMs: number,
+): Promise<void> {
+  const id = makeQuotaId(playerId, template);
+  await runWithTxRetries(() =>
+    db.runTransaction(async (tx) => {
+      const existing = await getDocOrNull<StoredDoc<NotifyQuotaDoc>>(
+        tx.collection('wx_notify_quota').doc(id),
+      );
+      if (!existing) return;
+      await tx
+        .collection('wx_notify_quota')
+        .doc(id)
+        .update({ data: { remaining: 0, openid_enc: null, updated_at: nowMs } });
+    }),
+  );
+}
+
+/** 微信云数据库版 wx_notify_quota 仓储。 */
+export function createCloudbaseNotifyQuotaRepository(): NotifyQuotaRepository {
+  return {
+    findByPlayer: (playerId) => listQuotasByPlayerInCloudbase(getDatabase(), playerId),
+    findByPlayers: (playerIds) => listQuotasByPlayersInCloudbase(getDatabase(), playerIds),
+    async incrementQuotas({ playerId, counts, openidEnc, nowMs }) {
+      const db = getDatabase();
+      for (const template of ALL_NOTIFY_TEMPLATES) {
+        const delta = counts[template] ?? 0;
+        if (delta > 0) {
+          await incrementSingleQuotaInCloudbase(db, {
+            playerId,
+            template,
+            delta,
+            openidEnc,
+            nowMs,
+          });
+        }
+      }
+      return listQuotasByPlayerInCloudbase(db, playerId);
+    },
+    claimDailyQuotaTx: (input) => claimDailyQuotaInCloudbase(getDatabase(), input),
+    zeroQuotaOnFailure: (playerId, template, nowMs) =>
+      zeroQuotaInCloudbase(getDatabase(), playerId, template, nowMs),
+  };
+}
+
+interface SubscribeMessageOpenApi {
+  subscribeMessage?: {
+    send?: (params: {
+      touser: string;
+      templateId: string;
+      page?: string;
+      data: Record<string, { value: string }>;
+    }) => Promise<{ errCode?: number; errMsg?: string }>;
+  };
+}
+
+function resolveSubscribeTemplateId(template: NotifyTemplate): string {
+  const raw =
+    template === 'border_deadline'
+      ? process.env.WX_SUBSCRIBE_TMPL_BORDER
+      : process.env.WX_SUBSCRIBE_TMPL_BANKRUPT;
+  return raw?.trim() ?? '';
+}
+
+function formatDeadlineText(deadlineAt: number): string {
+  const shifted = new Date(deadlineAt + BEIJING_OFFSET_MS);
+  const y = String(shifted.getUTCFullYear());
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(shifted.getUTCDate()).padStart(2, '0');
+  const hh = String(shifted.getUTCHours()).padStart(2, '0');
+  const mm = String(shifted.getUTCMinutes()).padStart(2, '0');
+  return `${y}-${m}-${d} ${hh}:${mm}`;
+}
+
+function resolveSubscribeSendPreconditions(input: SubscribeMessageSendInput):
+  | {
+      ready: true;
+      templateId: string;
+      openid: string;
+      sendFn: NonNullable<NonNullable<SubscribeMessageOpenApi['subscribeMessage']>['send']>;
+    }
+  | { ready: false; result: SubscribeMessageSendResult } {
+  const templateId = resolveSubscribeTemplateId(input.template);
+  if (templateId.length === 0) {
+    return { ready: false, result: { ok: true, skipped: true, reason: 'template_not_configured' } };
+  }
+  const openid = input.openid?.trim() ?? '';
+  if (openid.length === 0) {
+    return { ready: false, result: { ok: true, skipped: true, reason: 'openid_unavailable' } };
+  }
+  const openapi = (cloud as unknown as { openapi?: SubscribeMessageOpenApi }).openapi;
+  const sendFn = openapi?.subscribeMessage?.send;
+  if (!sendFn) {
+    return { ready: false, result: { ok: true, skipped: true, reason: 'openapi_unavailable' } };
+  }
+  return { ready: true, templateId, openid, sendFn };
+}
+
+/** 微信云调用 subscribeMessage.send 适配器：未配置模板环境变量时安全返回 { ok: true, skipped: true }。 */
+export function createCloudbaseWeChatSubscribeSender(): WeChatSubscribeSender {
+  return {
+    isConfigured(template: NotifyTemplate): boolean {
+      if (resolveSubscribeTemplateId(template).length === 0) return false;
+      const openapi = (cloud as unknown as { openapi?: SubscribeMessageOpenApi }).openapi;
+      return typeof openapi?.subscribeMessage?.send === 'function';
+    },
+    async send(input: SubscribeMessageSendInput): Promise<SubscribeMessageSendResult> {
+      const pre = resolveSubscribeSendPreconditions(input);
+      if (!pre.ready) return pre.result;
+      try {
+        const res = await pre.sendFn({
+          touser: pre.openid,
+          templateId: pre.templateId,
+          page: input.page ?? 'pages/index/index',
+          data: {
+            thing1: { value: input.title.slice(0, 20) },
+            thing2: { value: input.detail.slice(0, 20) },
+            time3: { value: formatDeadlineText(input.deadlineAt) },
+          },
+        });
+        if (res.errCode !== undefined && res.errCode !== 0) {
+          return { ok: false, error: res.errMsg ?? `errCode_${String(res.errCode)}` };
+        }
+        return { ok: true };
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    },
   };
 }

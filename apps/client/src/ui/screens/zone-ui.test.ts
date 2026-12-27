@@ -411,15 +411,17 @@ describe('D5 / D9 / E1 / E2 / E6 / E12 / C3 / F4 界面与交互', () => {
 
     const onConfirm = vi.fn();
     const bubble = createDemolishBubbleContent(emptyBase, simSnap, onConfirm, {
-      valid: true,
-      canAfford: true,
-      canConfirm: true,
-      totalCost: 0,
-      shortfall: 0,
-      undoWindowSec: 10,
-      buildingIds: [1],
-      zoneTiles: [1, 2, 3, 4],
-      affectedCount: 40,
+      zonePreview: {
+        valid: true,
+        canAfford: true,
+        canConfirm: true,
+        totalCost: 0,
+        shortfall: 0,
+        undoWindowSec: 10,
+        buildingIds: [1],
+        zoneTiles: [1, 2, 3, 4],
+        affectedCount: 40,
+      },
     });
     expect(collectTexts(bubble.content)).toContain('住宅 + 分区');
     pressButton(findByLabel(bubble.content, 'demolish-confirm-button') as ButtonContainer);

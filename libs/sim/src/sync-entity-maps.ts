@@ -45,6 +45,8 @@ export interface EntityChangesParams {
   serverNow: number;
   adSpeedups: Readonly<Record<number, number>>;
   serverCancelledConstructionIds?: ReadonlySet<number>;
+  allowedBorderRailTiles?: ReadonlySet<number>;
+  allowedBorderStationTiles?: ReadonlySet<number>;
   terrain?: SimTerrainView;
   cityClimate?: Climate;
   isBaselineRebuild?: boolean;

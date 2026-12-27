@@ -18,8 +18,9 @@ import {
   estimateChangesBuildCostFloor,
   type KeptTileCharge,
 } from '@city-link/sim';
-import { type GameClient, type GameClientError, toGameClientError } from '../net/game-client';
+import { type GameClient, GameClientError, toGameClientError } from '../net/game-client';
 import {
+  buildSyncInput,
   createEmptySyncChanges,
   createSyncQueue,
   type QueuedSyncBatch,
@@ -157,6 +158,9 @@ export interface SyncController {
   recordLocalXpAccrual(xpDelta: number): void;
   applyExternalCredit(credit: PendingCredit, smooth?: boolean): number;
   syncNow(input?: LocalSyncInput): Promise<void>;
+  executeImmediateSync(input: LocalSyncInput): Promise<CitySyncResult>;
+  queueCancelledBorderConstructionAck(constructionId: number): void;
+  getPendingCancelledBorderConstructionIds(): readonly number[];
   onHide(): Promise<void>;
   onShow(): Promise<void>;
   onNetworkOnline(): Promise<void>;
@@ -187,6 +191,10 @@ interface SyncControllerRuntime {
   syncSeq: number;
   creditsApplied: number;
   readonly appliedOutOfOrderSeqs: Set<number>;
+  readonly pendingCancelledBorderConstructionIds: Set<number>;
+  immediateOpSeq: number;
+  immediateInFlight: boolean;
+  syncMutex: Promise<void> | null;
   fetchingCreditGap: boolean;
   syncIntervalSec: number;
   connectionStatus: ConnectionStatus;
@@ -231,7 +239,7 @@ function buildSnapshot(rt: SyncControllerRuntime): SyncStatusSnapshot {
     connectionStatus: rt.connectionStatus,
     ...(rt.maintenanceUntil ? { maintenanceUntil: rt.maintenanceUntil } : {}),
     pendingBatchCount: qState.pendingCount,
-    isSyncing: qState.isSyncing,
+    isSyncing: qState.isSyncing || rt.immediateInFlight,
     updatePrompt: rt.updatePrompt,
     ...(rt.updateReason ? { updateReason: rt.updateReason } : {}),
     ...(rt.lastErrorCode ? { lastErrorCode: rt.lastErrorCode } : {}),
@@ -300,13 +308,25 @@ function resolveSaveData(rt: SyncControllerRuntime): CitySaveData {
   });
 }
 
-function mergeChanges(partial?: Partial<SyncChanges>): SyncChanges {
+function mergeChanges(
+  partial?: Partial<SyncChanges>,
+  pendingBorderCancelIds?: ReadonlySet<number>,
+): SyncChanges {
   const base = createEmptySyncChanges();
-  if (!partial) return base;
+  const baseCancel = partial?.constructionsCancel ?? base.constructionsCancel;
+  const mergedBorderIds =
+    pendingBorderCancelIds && pendingBorderCancelIds.size > 0
+      ? Array.from(
+          new Set([...baseCancel.clientCancelledBorderConstructionIds, ...pendingBorderCancelIds]),
+        )
+      : baseCancel.clientCancelledBorderConstructionIds;
   return {
     ...base,
     ...partial,
-    constructionsCancel: partial.constructionsCancel ?? base.constructionsCancel,
+    constructionsCancel: {
+      cancelledIds: baseCancel.cancelledIds,
+      clientCancelledBorderConstructionIds: mergedBorderIds,
+    },
   };
 }
 
@@ -423,7 +443,7 @@ function buildDraftFromInput(rt: SyncControllerRuntime, input: LocalSyncInput): 
     expenseReported: input.expenseReported ?? 0,
     xpDelta: input.xpDelta ?? 0,
     creditsApplied: rt.creditsApplied,
-    changes: mergeChanges(input.changes),
+    changes: mergeChanges(input.changes, rt.pendingCancelledBorderConstructionIds),
     summaryReport: resolveSummaryReportForDraft(rt, input),
   };
 }
@@ -481,6 +501,9 @@ function handleSyncSuccess(
 
   if (batch.saveHeader) {
     rt.saveManager.acknowledgeSaveHeader(batch.saveHeader.saveHash);
+  }
+  for (const id of batch.changes.constructionsCancel.clientCancelledBorderConstructionIds) {
+    rt.pendingCancelledBorderConstructionIds.delete(id);
   }
   applyOrderedCredits(rt, result.newCredits, true);
   if (result.adjustDelta !== 0) {
@@ -590,7 +613,7 @@ async function runBaselineRebuild(
     );
     publishSnapshot(rt);
     rt.options.onBaselineLoaded?.(save);
-    await rt.queue.flush();
+    await runLockedQueueFlush(rt, false);
     return !isRunInvalidated(rt, epoch, requireRunning);
   } catch (rawError) {
     if (!isRunInvalidated(rt, epoch, requireRunning)) {
@@ -621,20 +644,13 @@ function defaultCancelTimeout(handle: unknown): void {
   clearTimeout(handle as ReturnType<typeof setTimeout>);
 }
 
-function initControllerRuntime(options: SyncControllerOptions): SyncControllerRuntime {
-  const now = options.now ?? (() => Date.now());
-  const syncIntervalSec = options.syncIntervalSec ?? BALANCE_CONFIG_V1.time.syncIntervalSec;
-  const initialStatus = resolveInitialConnectionStatus(options);
-  const smoother = createMoneySmoother(options.money);
-  const saveManager = createSaveManager({
-    cityId: options.cityId,
-    binaryStorage: options.binaryStorage ?? createMemoryBinaryFallback(),
-    kvStorage: options.kvStorage,
-    cloudStorage: options.cloudStorage,
-    now,
-  });
-
-  const initialSnapshot: SyncStatusSnapshot = {
+function buildInitialSyncSnapshot(
+  options: SyncControllerOptions,
+  smoother: MoneySmoother,
+  initialStatus: ConnectionStatus,
+  syncIntervalSec: number,
+): SyncStatusSnapshot {
+  return {
     connectionStatus: initialStatus,
     ...(options.initialMaintenance?.until
       ? { maintenanceUntil: options.initialMaintenance.until }
@@ -648,6 +664,20 @@ function initControllerRuntime(options: SyncControllerOptions): SyncControllerRu
     displayMoney: smoother.getDisplayMoney(),
     syncIntervalSec,
   };
+}
+
+function initControllerRuntime(options: SyncControllerOptions): SyncControllerRuntime {
+  const now = options.now ?? (() => Date.now());
+  const syncIntervalSec = options.syncIntervalSec ?? BALANCE_CONFIG_V1.time.syncIntervalSec;
+  const initialStatus = resolveInitialConnectionStatus(options);
+  const smoother = createMoneySmoother(options.money);
+  const saveManager = createSaveManager({
+    cityId: options.cityId,
+    binaryStorage: options.binaryStorage ?? createMemoryBinaryFallback(),
+    kvStorage: options.kvStorage,
+    cloudStorage: options.cloudStorage,
+    now,
+  });
 
   return {
     options,
@@ -657,12 +687,16 @@ function initControllerRuntime(options: SyncControllerOptions): SyncControllerRu
     configVersion: options.configVersion ?? CONFIG_VERSION,
     smoother,
     saveManager,
-    store: createStore(initialSnapshot),
+    store: createStore(buildInitialSyncSnapshot(options, smoother, initialStatus, syncIntervalSec)),
     queue: null as unknown as SyncQueue,
     sessionId: options.sessionId,
     syncSeq: options.syncSeq,
     creditsApplied: options.creditsApplied,
     appliedOutOfOrderSeqs: new Set<number>(),
+    pendingCancelledBorderConstructionIds: new Set<number>(),
+    immediateOpSeq: 0,
+    immediateInFlight: false,
+    syncMutex: null,
     fetchingCreditGap: false,
     syncIntervalSec,
     connectionStatus: initialStatus,
@@ -810,9 +844,127 @@ function flushPendingTaxIntoQueue(rt: SyncControllerRuntime, enqueueEmptyIfIdle:
     }
     return;
   }
-  if (enqueueEmptyIfIdle && rt.queue.getPendingBatches().length === 0) {
+  if (
+    (enqueueEmptyIfIdle || rt.pendingCancelledBorderConstructionIds.size > 0) &&
+    rt.queue.getPendingBatches().length === 0
+  ) {
     rt.queue.enqueue(buildDraftFromInput(rt, {}));
   }
+}
+
+function assertImmediateOnline(rt: SyncControllerRuntime): string {
+  if (isControllerDisposed(rt) || rt.sessionId === null || rt.connectionStatus !== 'online') {
+    throw new GameClientError({ kind: 'network', message: '需联网才能执行边界接口操作' });
+  }
+  return rt.sessionId;
+}
+
+function buildImmediateBatch(rt: SyncControllerRuntime, input: LocalSyncInput): QueuedSyncBatch {
+  rt.immediateOpSeq += 1;
+  const sentAt = rt.now();
+  const draft = buildDraftFromInput(rt, input);
+  return {
+    batchId: draft.batchId ?? `imm_${String(sentAt)}_${String(rt.immediateOpSeq)}`,
+    partIndex: 1,
+    partCount: 1,
+    configVersion: draft.configVersion,
+    clientSentAt: sentAt,
+    moneyDelta: draft.moneyDelta,
+    taxReportedByClass: draft.taxReportedByClass,
+    expenseReported: draft.expenseReported,
+    xpDelta: draft.xpDelta,
+    creditsApplied: draft.creditsApplied,
+    changes: draft.changes,
+    summaryReport: draft.summaryReport,
+    ...(draft.budgetByService ? { budgetByService: draft.budgetByService } : {}),
+    ...(draft.taxByClass ? { taxByClass: draft.taxByClass } : {}),
+    ...(draft.saveHeader ? { saveHeader: draft.saveHeader } : {}),
+    ...(draft.immediateOps ? { immediateOps: draft.immediateOps } : {}),
+  };
+}
+
+/** 串行化全部 `city.sync` 通道（普通队列 flush 与当场确认同步互斥，空闲时同步直入无多余微任务延迟）。 */
+function withSyncMutex<T>(rt: SyncControllerRuntime, task: () => Promise<T>): Promise<T> {
+  const prev = rt.syncMutex;
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  rt.syncMutex = current;
+  const finish = () => {
+    if (rt.syncMutex === current) rt.syncMutex = null;
+    release();
+  };
+  const run = (): Promise<T> => {
+    try {
+      return task().finally(finish);
+    } catch (error) {
+      finish();
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  };
+  return prev ? prev.then(run) : run();
+}
+
+function runLockedQueueFlush(rt: SyncControllerRuntime, resetBackoff: boolean): Promise<void> {
+  return withSyncMutex(rt, () => {
+    if (isControllerDisposed(rt)) return Promise.resolve();
+    return resetBackoff ? rt.queue.resetBackoffAndFlush() : rt.queue.flush();
+  });
+}
+
+async function flushPendingBeforeImmediate(rt: SyncControllerRuntime): Promise<string> {
+  assertImmediateOnline(rt);
+  if (rt.queue.getPendingBatches().length > 0 || hasPendingLocalTax(rt)) {
+    flushPendingTaxIntoQueue(rt, false);
+    await rt.queue.flush();
+  }
+  const sessionId = assertImmediateOnline(rt);
+  if (rt.queue.getPendingBatches().length > 0) {
+    throw new GameClientError({ kind: 'network', message: '需先完成联网同步再操作边界接口' });
+  }
+  return sessionId;
+}
+
+async function runImmediateSync(
+  rt: SyncControllerRuntime,
+  input: LocalSyncInput,
+  reschedule: () => void,
+): Promise<CitySyncResult> {
+  return withSyncMutex(rt, async () => {
+    const sessionId = await flushPendingBeforeImmediate(rt);
+    const batch = buildImmediateBatch(rt, input);
+    rt.immediateInFlight = true;
+    publishSnapshot(rt);
+    try {
+      const result = await rt.options.client.syncCity(
+        buildSyncInput(rt.options.cityId, batch, {
+          sessionId,
+          syncSeq: rt.syncSeq,
+          creditsApplied: rt.creditsApplied,
+        }),
+      );
+      const hasRejectedImmediate = result.immediateOpResults.some(
+        (item) => item.status === 'rejected',
+      );
+      if (!hasRejectedImmediate && input.applyLocalMoneyDelta !== false && input.moneyDelta) {
+        rt.smoother.applyDelta(input.moneyDelta, rt.now(), { smooth: false });
+      }
+      if (batch.budgetByService) rt.pendingBudgetByService = null;
+      if (batch.taxByClass) rt.pendingTaxByClass = null;
+      if (!hasRejectedImmediate) rt.saveManager.markDirty();
+      handleSyncSuccess(rt, result, batch, reschedule);
+      return result;
+    } catch (rawError) {
+      const err = toGameClientError(rawError, '当场同步失败');
+      if (!err.retryable) handleFatalSyncError(rt, err);
+      else handleRetryError(rt, err);
+      throw err;
+    } finally {
+      rt.immediateInFlight = false;
+      if (!rt.disposed) publishSnapshot(rt);
+    }
+  });
 }
 
 function applySessionUpdate(
@@ -832,7 +984,7 @@ function applySessionUpdate(
   publishSnapshot(rt);
   if (sessionId !== null && (rt.queue.getPendingBatches().length > 0 || hasPendingLocalTax(rt))) {
     flushPendingTaxIntoQueue(rt, false);
-    void rt.queue.resetBackoffAndFlush();
+    void runLockedQueueFlush(rt, true);
   }
 }
 
@@ -877,7 +1029,7 @@ async function runResumeOnlineSession(
   }
   if (!isControllerDisposed(rt) && !params.maintenance?.active) {
     flushPendingTaxIntoQueue(rt, false);
-    await rt.queue.resetBackoffAndFlush();
+    await runLockedQueueFlush(rt, true);
   }
 }
 
@@ -920,6 +1072,9 @@ function createQueueForRuntime(rt: SyncControllerRuntime, reschedule: () => void
     onRetryScheduled: (error) => {
       handleRetryError(rt, error);
     },
+    onRetryTrigger: () => {
+      void runLockedQueueFlush(rt, false);
+    },
     onFatalError: (error) => {
       handleFatalSyncError(rt, error);
     },
@@ -961,7 +1116,7 @@ function attachQueueAndCycles(rt: SyncControllerRuntime): {
       rt.connectionStatus === 'online'
     ) {
       flushPendingTaxIntoQueue(rt, false);
-      void rt.queue.flush();
+      void runLockedQueueFlush(rt, false);
     }
     return parts;
   };
@@ -972,7 +1127,7 @@ function attachQueueAndCycles(rt: SyncControllerRuntime): {
       enqueueLocalChanges(input);
     }
     flushPendingTaxIntoQueue(rt, !input);
-    await rt.queue.flush();
+    await runLockedQueueFlush(rt, false);
   };
 
   const runPeriodicCycle = async (): Promise<void> => {
@@ -1022,7 +1177,7 @@ function createUpdatePromptActions(rt: SyncControllerRuntime) {
 function flushQueueOnResume(rt: SyncControllerRuntime): Promise<void> {
   if (rt.disposed) return Promise.resolve();
   if (rt.sessionId !== null) flushPendingTaxIntoQueue(rt, false);
-  return rt.queue.resetBackoffAndFlush();
+  return runLockedQueueFlush(rt, true);
 }
 
 function createLocalAccrualActions(rt: SyncControllerRuntime) {
@@ -1053,6 +1208,21 @@ function createLocalAccrualActions(rt: SyncControllerRuntime) {
     },
     applyExternalCredit: (credit: PendingCredit, smooth?: boolean) =>
       applyExternalCreditInRuntime(rt, credit, smooth),
+  };
+}
+
+function createBorderAckActions(rt: SyncControllerRuntime, reschedule: () => void) {
+  return {
+    executeImmediateSync: (input: LocalSyncInput) => runImmediateSync(rt, input, reschedule),
+    queueCancelledBorderConstructionAck(constructionId: number) {
+      if (isControllerDisposed(rt) || !Number.isInteger(constructionId) || constructionId < 1) {
+        return;
+      }
+      rt.pendingCancelledBorderConstructionIds.add(constructionId);
+      rt.saveManager.markDirty();
+    },
+    getPendingCancelledBorderConstructionIds: () =>
+      Array.from(rt.pendingCancelledBorderConstructionIds),
   };
 }
 
@@ -1087,6 +1257,7 @@ export function createSyncController(options: SyncControllerOptions): SyncContro
     enqueueLocalChanges,
     ...createLocalAccrualActions(rt),
     syncNow,
+    ...createBorderAckActions(rt, reschedule),
     onHide: () => runOnHide(rt, syncNow),
     onShow: () => flushQueueOnResume(rt),
     onNetworkOnline: () => flushQueueOnResume(rt),

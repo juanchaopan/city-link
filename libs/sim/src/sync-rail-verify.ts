@@ -102,6 +102,7 @@ export interface RailApplyParams {
   readonly preExistingCovered: ReadonlySet<number> | undefined;
   readonly clearedForestSet: Set<number>;
   readonly requiredForestOut: Set<number> | undefined;
+  readonly allowedBorderRailTiles?: ReadonlySet<number>;
   readonly config: BalanceConfig;
 }
 
@@ -175,9 +176,10 @@ function isOnMapEdge(tile: number): boolean {
   return x === 0 || y === 0 || x === MAP_GRID_SIZE - 1 || y === MAP_GRID_SIZE - 1;
 }
 
-/** 新铺的一格能不能放：不贴地图边、不压设施，遇到地面道路要直着穿过，平交道口不在水面上。 */
+/** 新铺的一格能不能放：不贴地图边（除非合法边界铁路接口格）、不压设施，遇到地面道路要直着穿过，平交道口不在水面上。 */
 function canLayTile(tile: number, ctx: RailBatchContext): boolean {
-  if (isOnMapEdge(tile) || ctx.facilityTiles.has(tile)) return false;
+  if (isOnMapEdge(tile) && !ctx.params.allowedBorderRailTiles?.has(tile)) return false;
+  if (ctx.facilityTiles.has(tile)) return false;
   const railMask = ctx.combined.dirMasks.get(tile) ?? 0;
   const normalMask = ctx.normalRoads.dirMasks.get(tile);
   const highwayMask = ctx.highways.dirMasks.get(tile);

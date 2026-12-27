@@ -1,4 +1,9 @@
 import {
+  type BorderCheckEdgeRequest,
+  type BorderCheckEdgeResult,
+  borderCheckEdgeResultSchema,
+  type BorderListResult,
+  borderListResultSchema,
   type CityCreateResult,
   cityCreateResultSchema,
   type CityNeighborsResult,
@@ -26,6 +31,9 @@ import {
   type MailMarkReadRequest,
   type MailMarkReadResult,
   mailMarkReadResultSchema,
+  type NotifySubscribeRequest,
+  type NotifySubscribeResult,
+  notifySubscribeResultSchema,
   type PingResult,
   pingResultSchema,
   type PrivacyAgreeResult,
@@ -87,6 +95,8 @@ export type LevelUpInput = Omit<LevelUpRequest, 'action' | 'protocolVersion'>;
 export type ListMailsInput = Omit<MailListRequest, 'action' | 'protocolVersion'>;
 export type MarkMailsReadInput = Omit<MailMarkReadRequest, 'action' | 'protocolVersion'>;
 export type ClaimMailRewardInput = Omit<MailClaimRewardRequest, 'action' | 'protocolVersion'>;
+export type CheckBorderEdgeInput = Omit<BorderCheckEdgeRequest, 'action' | 'protocolVersion'>;
+export type SubscribeNotifyInput = Omit<NotifySubscribeRequest, 'action' | 'protocolVersion'>;
 
 export interface GameClient {
   ping(): Promise<PingResult>;
@@ -103,6 +113,9 @@ export interface GameClient {
   listMails(input?: ListMailsInput): Promise<MailListResult>;
   markMailsRead(input: MarkMailsReadInput): Promise<MailMarkReadResult>;
   claimMailReward(input: ClaimMailRewardInput): Promise<MailClaimRewardResult>;
+  listBorderPorts(cityId: string): Promise<BorderListResult>;
+  checkBorderEdge(input: CheckBorderEdgeInput): Promise<BorderCheckEdgeResult>;
+  subscribeNotify(input: SubscribeNotifyInput): Promise<NotifySubscribeResult>;
   downloadTerrain(fileId: string, cacheKey: string): Promise<Uint8Array>;
   evictTerrainCache(cacheKey: string): void;
 }
@@ -277,6 +290,28 @@ function createLevelAndMailMethods(
   };
 }
 
+function createBorderAndNotifyMethods(
+  call: <T>(request: GameRequest, schema: ParseSchema<T>) => Promise<T>,
+): Pick<GameClient, 'listBorderPorts' | 'checkBorderEdge' | 'subscribeNotify'> {
+  return {
+    listBorderPorts: (cityId) =>
+      call(
+        { action: 'border.list', protocolVersion: PROTOCOL_VERSION, cityId },
+        borderListResultSchema,
+      ),
+    checkBorderEdge: (input) =>
+      call(
+        { ...input, action: 'border.checkEdge', protocolVersion: PROTOCOL_VERSION },
+        borderCheckEdgeResultSchema,
+      ),
+    subscribeNotify: (input) =>
+      call(
+        { ...input, action: 'notify.subscribe', protocolVersion: PROTOCOL_VERSION },
+        notifySubscribeResultSchema,
+      ),
+  };
+}
+
 export function createGameClient(options: GameClientOptions): GameClient {
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
   const { callGame, downloadTerrain, evictTerrainCache } = options;
@@ -320,6 +355,7 @@ export function createGameClient(options: GameClientOptions): GameClient {
         creditListResultSchema,
       ),
     ...createLevelAndMailMethods(call),
+    ...createBorderAndNotifyMethods(call),
     downloadTerrain: (fileId, cacheKey) => {
       if (!downloadTerrain) {
         return Promise.reject(

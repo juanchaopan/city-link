@@ -17,6 +17,7 @@ vi.mock('./touches', () => ({
 }));
 
 import type { Renderer } from 'pixi.js';
+import { createWxSubscribeMessage } from './adapter';
 import { createWxPlatform } from './index';
 import { connectTouches } from './touches';
 
@@ -415,5 +416,52 @@ describe('微信平台适配', () => {
     unsub();
     cancelCb?.(9);
     expect(cancelled).toEqual([5, null]);
+  });
+
+  it('requestSubscribeMessage 过滤空模板，映射 accept 结果，并在无接口/拒绝/异常时静默返回空数组', async () => {
+    installMockWx();
+    const wxRoot = (globalThis as unknown as { wx: Record<string, unknown> }).wx;
+
+    // 默认 wechat.json 模板 ID 为空字符串，不发起原生弹窗直接返回 []
+    const defaultSubSpy = vi.fn();
+    wxRoot.requestSubscribeMessage = defaultSubSpy;
+    const platform = createWxPlatform();
+    await expect(
+      platform.requestSubscribeMessage(['border_deadline', 'bankrupt_deadline']),
+    ).resolves.toEqual([]);
+    expect(defaultSubSpy).not.toHaveBeenCalled();
+
+    // 配置非空模板 ID：仅返回 accept 的种类并去重
+    const cbSub = vi.fn(
+      (opt: { tmplIds: string[]; success?: (res: Record<string, string>) => void }) => {
+        opt.success?.({ TMPL_BORDER: 'accept', TMPL_BANKRUPT: 'reject' });
+      },
+    );
+    wxRoot.requestSubscribeMessage = cbSub;
+    const sub = createWxSubscribeMessage({
+      borderDeadline: 'TMPL_BORDER',
+      bankruptDeadline: 'TMPL_BANKRUPT',
+    });
+    await expect(sub(['border_deadline', 'border_deadline', 'bankrupt_deadline'])).resolves.toEqual(
+      ['border_deadline'],
+    );
+    expect(cbSub).toHaveBeenCalledWith(
+      expect.objectContaining({ tmplIds: ['TMPL_BORDER', 'TMPL_BANKRUPT'] }),
+    );
+
+    // fail 回调、Promise 拒绝或抛错均静默返回 []
+    wxRoot.requestSubscribeMessage = vi.fn((opt: { fail?: (err: unknown) => void }) => {
+      opt.fail?.({ errMsg: 'requestSubscribeMessage:fail cancel' });
+    });
+    await expect(sub(['border_deadline'])).resolves.toEqual([]);
+
+    wxRoot.requestSubscribeMessage = vi.fn(() => {
+      throw new Error('wx api error');
+    });
+    await expect(sub(['border_deadline'])).resolves.toEqual([]);
+
+    // 低版本无 wx.requestSubscribeMessage 时安全返回 []
+    delete wxRoot.requestSubscribeMessage;
+    await expect(sub(['border_deadline'])).resolves.toEqual([]);
   });
 });

@@ -57,7 +57,7 @@ export type NeighborCitySummary = z.infer<typeof neighborCitySummarySchema>;
 export const neighborSlotStatusSchema = z.enum(['empty', 'occupied']);
 export type NeighborSlotStatus = z.infer<typeof neighborSlotStatusSchema>;
 
-/** 同地区单个相邻位置（N/E/S/W）的地形标识与占用摘要。 */
+/** 单个相邻位置（N/E/S/W，含同地区与跨地区口岸）的地形标识与占用摘要。 */
 export const neighborOverviewSchema = z
   .object({
     edge: edgeDirectionSchema,
@@ -69,6 +69,9 @@ export const neighborOverviewSchema = z
     terrainVersion: z.number().int().positive(),
     status: neighborSlotStatusSchema,
     city: neighborCitySummarySchema.optional(),
+    gatewayId: z.string().min(1).optional(),
+    regionId: z.string().min(1).optional(),
+    regionName: z.string().min(1).optional(),
   })
   .refine(
     (item) => (item.status === 'occupied' ? item.city !== undefined : item.city === undefined),
@@ -78,14 +81,14 @@ export const neighborOverviewSchema = z
   );
 export type NeighborOverview = z.infer<typeof neighborOverviewSchema>;
 
-/** 查询本城同地区四邻公开概览的只读请求。 */
+/** 查询本城四邻（含跨地区口岸邻居）公开概览的只读请求。 */
 export const cityNeighborsRequestSchema = requestEnvelopeSchema.extend({
   action: z.literal('city.neighbors'),
   cityId: requestIdSchema,
 });
 export type CityNeighborsRequest = z.infer<typeof cityNeighborsRequestSchema>;
 
-/** 本城同地区四邻公开概览响应（按 N/E/S/W 固定顺序，最多 4 项）。 */
+/** 本城四邻（含跨地区口岸邻居）公开概览响应（按 N/E/S/W 固定顺序，最多 4 项）。 */
 export const cityNeighborsResultSchema = z.object({
   serverTime: z.number().int().nonnegative(),
   neighbors: z.array(neighborOverviewSchema).max(4),

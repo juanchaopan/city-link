@@ -175,7 +175,13 @@ function applyInfraFacilitiesAndLines(
     ),
   };
   const infra = applyRoadAndRailChanges(
-    { ...shared, ...forest, terrain, initialRemovedRoadCredits: init.cancelledRoadCredits },
+    {
+      ...shared,
+      ...forest,
+      terrain,
+      initialRemovedRoadCredits: init.cancelledRoadCredits,
+      allowedBorderRailTiles: params.allowedBorderRailTiles,
+    },
     clips,
   );
   deductRemovedStations(changes.objectsRemove, shared);
@@ -188,6 +194,7 @@ function applyInfraFacilitiesAndLines(
       zoneGrid: zoneResult.zoneGrid,
       existingBuildings: collectBuildingsForCentralParkCheck(params.baseState.buildings, changes),
       cityClimate: params.cityClimate,
+      allowedBorderStationTiles: params.allowedBorderStationTiles,
     },
     clips,
   );

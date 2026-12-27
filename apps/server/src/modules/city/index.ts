@@ -25,6 +25,8 @@ export type {
   StampCitySyncInput,
   SyncAuditDelta,
   SyncAuditDoc,
+  SystemBorderPairMutationTxInput,
+  SystemBorderPairMutationTxResult,
   UpgradeCityLevelTxInput,
   UpgradeCityLevelTxResult,
   VerifiedDataStorage,

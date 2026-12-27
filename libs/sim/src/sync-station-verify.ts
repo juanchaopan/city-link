@@ -9,7 +9,7 @@ import type { RailLayout } from './rail-network';
 import { RAIL_UNLOCK_LEVEL } from './rail-planner';
 import { isRailStationFacility } from './rail-station-rules';
 import type { RailStationKind } from './rail-station-rules';
-import { findStationTrack } from './rail-station-track';
+import { findStationTrack, isStandaloneBorderFreightStation } from './rail-station-track';
 import type { FacilityMutationKind } from './sync-facility-verify';
 import { MAP_GRID_SIZE } from './sync-verify-types';
 import type { ClipCollector, SyncClipReason } from './sync-verify-types';
@@ -35,6 +35,8 @@ export interface StationVerifyContext {
   readonly config: BalanceConfig;
   /** 本批铁轨改动生效以后的布局，用到时才算。 */
   readonly getRailLayout: () => RailLayout;
+  /** 允许独立放置边界货运站的邻居铁路线头边界格索引集合。 */
+  readonly allowedBorderStationTiles?: ReadonlySet<number>;
 }
 
 /** 按已核铁轨建一份用到时才算、算一次就复用的布局。 */
@@ -87,7 +89,13 @@ function isStationPlacementValid(
   if (!fits) return false;
   if (!rule.needsRail) return true;
   const layout = ctx.getRailLayout();
-  return findStationTrack(facility, { all: layout, active: layout }, MAP_GRID_SIZE).length > 0;
+  if (findStationTrack(facility, { all: layout, active: layout }, MAP_GRID_SIZE).length > 0) {
+    return true;
+  }
+  return (
+    facility.subtype === 'rail_freight_station' &&
+    isStandaloneBorderFreightStation(facility, layout, ctx.allowedBorderStationTiles, MAP_GRID_SIZE)
+  );
 }
 
 function isOnFlatLand(

@@ -5,7 +5,9 @@ const opsState = vi.hoisted(() => ({
   jobs: new Map<string, Record<string, unknown>>(),
   switches: new Map<string, Record<string, unknown>>(),
   mails: new Map<string, Record<string, unknown>>(),
+  notifyQuotas: new Map<string, Record<string, unknown>>(),
   mailQueryMaxLimit: 1000,
+  subscribeSendSpy: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
 }));
 
 function matchesFieldCond(actual: unknown, expected: unknown): boolean {
@@ -33,6 +35,7 @@ function matchJobCondition(doc: Record<string, unknown>, cond: Record<string, un
 function getStore(name: string): Map<string, Record<string, unknown>> {
   if (name === 'ops_switch') return opsState.switches;
   if (name === 'mail') return opsState.mails;
+  if (name === 'wx_notify_quota') return opsState.notifyQuotas;
   return opsState.jobs;
 }
 
@@ -40,6 +43,11 @@ vi.mock('wx-server-sdk', () => ({
   default: {
     DYNAMIC_CURRENT_ENV: 'current',
     init: vi.fn(),
+    openapi: {
+      subscribeMessage: {
+        send: (...args: unknown[]) => opsState.subscribeSendSpy(...args),
+      },
+    },
     database: () => ({
       command: {
         lte: (v: unknown) => ({ $lte: v }),
@@ -116,7 +124,17 @@ vi.mock('wx-server-sdk', () => ({
                 if (doc) Object.assign(doc, data);
                 return Promise.resolve({ stats: { updated: doc ? 1 : 0 } });
               },
+              set: ({ data }: { data: Record<string, unknown> }) => {
+                getStore(name).set(id, { _id: id, ...data });
+                return Promise.resolve({ stats: { updated: 1 } });
+              },
             }),
+            add: ({ data }: { data: Record<string, unknown> }) => {
+              const id = String(data._id);
+              if (getStore(name).has(id)) return Promise.reject(new Error('DOCUMENT_ID_EXIST'));
+              getStore(name).set(id, { ...data });
+              return Promise.resolve({ _id: id });
+            },
           }),
         }),
     }),
@@ -126,7 +144,9 @@ vi.mock('wx-server-sdk', () => ({
 import {
   createCloudbaseJobQueueRepository,
   createCloudbaseMailRepository,
+  createCloudbaseNotifyQuotaRepository,
   createCloudbaseOpsSwitchRepository,
+  createCloudbaseWeChatSubscribeSender,
 } from './ops-repository';
 
 function sampleJob(id: string): JobDoc {
@@ -149,7 +169,9 @@ describe('云开发 ops 仓储', () => {
     opsState.jobs.clear();
     opsState.switches.clear();
     opsState.mails.clear();
+    opsState.notifyQuotas.clear();
     opsState.mailQueryMaxLimit = 1000;
+    opsState.subscribeSendSpy.mockReset();
   });
 
   it('幂等入队、支持失败退避 lease_until、跳过 excludeIds 并完成/重排任务', async () => {
@@ -191,9 +213,30 @@ describe('云开发 ops 仓储', () => {
 
     await repo.completeJob('city_move_in_c1', 'w3', 63_000);
     expect(opsState.jobs.get('city_move_in_c1')?.state).toBe('done');
+
+    // city_end 完成后若再次入队（如前次竞态空跑完成），重新打开为 pending
+    await repo.enqueueJob({
+      ...sampleJob('city_end_c2'),
+      kind: 'city_end',
+      key: 'c2',
+      payload: { cityId: 'c2', endReason: 'border_deadline' },
+    });
+    const endClaim = await repo.acquireNextJob('city_end', 'w4', 99_000, 64_000);
+    expect(endClaim?.id).toBe('city_end_c2');
+    await repo.completeJob('city_end_c2', 'w4', 65_000);
+    expect(opsState.jobs.get('city_end_c2')?.state).toBe('done');
+    const reopened = await repo.enqueueJob({
+      ...sampleJob('city_end_c2'),
+      kind: 'city_end',
+      key: 'c2',
+      payload: { cityId: 'c2', endReason: 'bankrupt' },
+      updated_at: 70_000,
+    });
+    expect(reopened.state).toBe('pending');
+    expect(reopened.payload).toEqual({ cityId: 'c2', endReason: 'bankrupt' });
   });
 
-  it('ops_switch 读写开关文档', async () => {
+  it('ops_switch 读写与 CAS 条件更新开关文档', async () => {
     const repo = createCloudbaseOpsSwitchRepository();
     expect(await repo.getSwitch('new_player_paused')).toBeNull();
     await repo.setSwitch('new_player_paused', true, 5_000);
@@ -201,6 +244,32 @@ describe('云开发 ops 仓储', () => {
       key: 'new_player_paused',
       value: true,
       updated_at: 5_000,
+    });
+
+    await repo.setSwitch('pause_border_deadlines', { active: false, pausedAt: 10_000 }, 11_000);
+    expect(
+      await repo.compareAndSetSwitch(
+        'pause_border_deadlines',
+        (val) => (val as { pausedAt?: number } | undefined)?.pausedAt === 99_999,
+        { active: false, pausedAt: null },
+        12_000,
+      ),
+    ).toBe(false);
+    expect((await repo.getSwitch('pause_border_deadlines'))?.value).toEqual({
+      active: false,
+      pausedAt: 10_000,
+    });
+    expect(
+      await repo.compareAndSetSwitch(
+        'pause_border_deadlines',
+        (val) => (val as { pausedAt?: number } | undefined)?.pausedAt === 10_000,
+        { active: false, pausedAt: null },
+        13_000,
+      ),
+    ).toBe(true);
+    expect((await repo.getSwitch('pause_border_deadlines'))?.value).toEqual({
+      active: false,
+      pausedAt: null,
     });
   });
 
@@ -270,5 +339,123 @@ describe('云开发 ops 仓储', () => {
     }
     const listed = await repo.listMailsByPlayer('p1');
     expect(listed.some((m) => m.id === 'level_reward_p1_2')).toBe(true);
+  });
+
+  it('wx_notify_quota 仅存 openid_enc、单事务原子预占跨模板限额、归零与失败清 openid_enc，WeChatSubscribeSender 暴露 isConfigured', async () => {
+    const quotaRepo = createCloudbaseNotifyQuotaRepository();
+    const added1 = await quotaRepo.incrementQuotas({
+      playerId: 'p1',
+      counts: { border_deadline: 1, bankrupt_deadline: 1 },
+      openidEnc: 'v1:enc_p1',
+      nowMs: 1_000,
+    });
+    expect(added1.find((d) => d.template === 'border_deadline')).toMatchObject({
+      remaining: 1,
+      last_sent_beijing_date: null,
+      openid_enc: 'v1:enc_p1',
+    });
+    // 绝不落库明文 openid 字段
+    expect(opsState.notifyQuotas.get('p1_border_deadline')?.openid).toBeUndefined();
+
+    // 仅剩 1 次且要求 minRemaining=2（第 1/3 天保护）-> 预占拒绝
+    expect(
+      await quotaRepo.claimDailyQuotaTx({
+        playerId: 'p1',
+        template: 'border_deadline',
+        beijingDate: '20260510',
+        minRemaining: 2,
+        nowMs: 2_000,
+      }),
+    ).toEqual({ claimed: false });
+
+    // 第 6 天（minRemaining=1）预占成功：归零后库内 openid_enc 同步置空，同时返回待发密文
+    const claimed = await quotaRepo.claimDailyQuotaTx({
+      playerId: 'p1',
+      template: 'border_deadline',
+      beijingDate: '20260510',
+      minRemaining: 1,
+      nowMs: 3_000,
+    });
+    expect(claimed).toEqual({ claimed: true, openidEnc: 'v1:enc_p1', remainingAfter: 0 });
+    expect(opsState.notifyQuotas.get('p1_border_deadline')).toMatchObject({
+      remaining: 0,
+      last_sent_beijing_date: '20260510',
+      openid_enc: null,
+    });
+
+    // 同北京日跨模板再预占 bankrupt_deadline -> 必须拒绝（每玩家每天最多 1 条）
+    expect(
+      await quotaRepo.claimDailyQuotaTx({
+        playerId: 'p1',
+        template: 'bankrupt_deadline',
+        beijingDate: '20260510',
+        minRemaining: 1,
+        nowMs: 3_500,
+      }),
+    ).toEqual({ claimed: false });
+
+    await quotaRepo.incrementQuotas({
+      playerId: 'p2',
+      counts: { bankrupt_deadline: 2 },
+      openidEnc: 'v1:enc_p2',
+      nowMs: 3_600,
+    });
+    expect(await quotaRepo.findByPlayers([])).toEqual([]);
+    const batchQuotas = await quotaRepo.findByPlayers(['p1', 'p2', 'p1']);
+    expect(batchQuotas).toHaveLength(3);
+
+    // 失败清零同时清除 openid_enc
+    await quotaRepo.zeroQuotaOnFailure('p2', 'bankrupt_deadline', 4_000);
+    expect((await quotaRepo.findByPlayer('p2'))[0]).toMatchObject({
+      remaining: 0,
+      openid_enc: null,
+    });
+
+    // 微信订阅发送器：未配置环境变量时 isConfigured=false 且安全跳过
+    const prevBorderEnv = process.env.WX_SUBSCRIBE_TMPL_BORDER;
+    delete process.env.WX_SUBSCRIBE_TMPL_BORDER;
+    const sender = createCloudbaseWeChatSubscribeSender();
+    expect(sender.isConfigured('border_deadline')).toBe(false);
+    const skipped = await sender.send({
+      playerId: 'p1',
+      openid: 'wx_openid_1',
+      template: 'border_deadline',
+      title: '线头提醒',
+      detail: '还有 1 天',
+      deadlineAt: 5_000,
+    });
+    expect(skipped).toMatchObject({ ok: true, skipped: true });
+    expect(opsState.subscribeSendSpy).not.toHaveBeenCalled();
+
+    // 配置模板 ID 后 isConfigured=true 并调用 openapi.subscribeMessage.send；失败时返回 { ok: false }
+    process.env.WX_SUBSCRIBE_TMPL_BORDER = 'tmpl_border_1';
+    expect(sender.isConfigured('border_deadline')).toBe(true);
+    opsState.subscribeSendSpy.mockResolvedValueOnce({ errCode: 0 });
+    const okRes = await sender.send({
+      playerId: 'p1',
+      openid: 'wx_openid_1',
+      template: 'border_deadline',
+      title: '线头提醒',
+      detail: '还有 1 天',
+      deadlineAt: 5_000,
+    });
+    expect(okRes).toEqual({ ok: true });
+    expect(opsState.subscribeSendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ touser: 'wx_openid_1', templateId: 'tmpl_border_1' }),
+    );
+
+    opsState.subscribeSendSpy.mockRejectedValueOnce(new Error('43101 user refuse'));
+    const failRes = await sender.send({
+      playerId: 'p1',
+      openid: 'wx_openid_1',
+      template: 'border_deadline',
+      title: '线头提醒',
+      detail: '还有 1 天',
+      deadlineAt: 5_000,
+    });
+    expect(failRes).toMatchObject({ ok: false, error: '43101 user refuse' });
+
+    if (prevBorderEnv === undefined) delete process.env.WX_SUBSCRIBE_TMPL_BORDER;
+    else process.env.WX_SUBSCRIBE_TMPL_BORDER = prevBorderEnv;
   });
 });

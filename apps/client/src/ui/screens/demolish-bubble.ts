@@ -7,10 +7,11 @@ import {
   type FacilityDemolishPreview,
   type ZoneOrBuildingDemolishPreview,
 } from '@city-link/sim';
-import { Container } from 'pixi.js';
+import { Container, Graphics } from 'pixi.js';
+import type { AffectedBorderDemolishPort, BorderDemolishImpact } from '../../game/border-preview';
 import type { ReadonlyRoadRenderSnapshot } from '../../game/city-sim-bridge';
 import { resolveCityFacilityName } from '../../game/transport-view';
-import { createActionButton } from '../components';
+import { createActionButton, createOfflineBadge } from '../components';
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import {
@@ -20,8 +21,20 @@ import {
   resolveRoadGradeLabel,
   stopPointerDown,
 } from './bubble-parts';
+import { createHoldButton, type HoldButtonHandle } from './hold-button';
 
-const { color, fontSize, size, space } = tokens;
+const { color, fontSize, radius, size, space } = tokens;
+
+export interface DemolishBubbleOptions {
+  readonly zonePreview?: ZoneOrBuildingDemolishPreview | null;
+  readonly facilityPreview?: FacilityDemolishPreview | null;
+  readonly borderImpact?: BorderDemolishImpact | null;
+  readonly initialHoldProgress?: number;
+}
+
+export interface DemolishBubbleResult extends BubbleContentResult {
+  readonly hold?: HoldButtonHandle;
+}
 
 const MIN_WIDTH = 204;
 const FIRST_LINE_Y = 38;
@@ -182,44 +195,109 @@ function createDangerLine(name: string, text: string): ReturnType<typeof createT
   return line;
 }
 
-/** 创建拆除气泡：标题、受影响的楼和人、会暂停的线路、红色“拆”按钮。 */
-export function createDemolishBubbleContent(
-  preview: DemolishPreview,
-  snapshot: Snapshot,
-  onConfirmDemolish: () => void,
-  zonePreview?: ZoneOrBuildingDemolishPreview | null,
-  facilityPreview?: FacilityDemolishPreview | null,
-): BubbleContentResult {
-  const title = createBubbleTitle(
-    resolveDemolishBubbleTitle(preview, snapshot, zonePreview, facilityPreview),
+function drawScissorsGlyph(g: Graphics, cx: number, cy: number): void {
+  g.circle(cx - 4, cy + 4, 2.5).stroke({ color: color.dangerLight, width: 1.5 });
+  g.circle(cx + 4, cy + 4, 2.5).stroke({ color: color.dangerLight, width: 1.5 });
+  g.moveTo(cx - 3, cy + 2)
+    .lineTo(cx + 4, cy - 5)
+    .moveTo(cx + 3, cy + 2)
+    .lineTo(cx - 4, cy - 5)
+    .stroke({ color: color.dangerLight, width: 1.8, cap: 'round' });
+}
+
+function buildD10OutcomeDiagram(
+  port: AffectedBorderDemolishPort,
+  width: number,
+): { readonly view: Container; readonly height: number } {
+  const box = new Container();
+  box.label = `demolish-border-outcome-${port.outcomeKind}`;
+  const is7d = port.outcomeKind === 'neighbor_request_7d';
+  const isConnecting = port.outcomeKind === 'neighbor_connecting';
+  const headline = is7d ? '亮起 7 天期限' : isConnecting ? '完工后需接回来' : '接口消失';
+  const subText = port.summaryText;
+
+  const boxH = 54;
+  const g = new Graphics()
+    .roundRect(0, 0, width, boxH, radius.s)
+    .fill(color.navySurface)
+    .stroke({ color: is7d ? color.gold : color.navyBorder, width: 1.5 });
+  drawScissorsGlyph(g, 18, 20);
+  if (is7d) {
+    g.circle(42, 20, 8).fill(color.goldLight).stroke({ color: color.goldStroke, width: 2 });
+  } else if (isConnecting) {
+    g.roundRect(35, 13, 14, 14, 3).fill(color.warningAmber);
+  } else {
+    g.circle(42, 20, 7).stroke({ color: color.grayLight, width: 1.6 });
+  }
+  box.addChild(g);
+
+  const badge = createText(
+    headline,
+    {
+      fill: is7d ? color.goldBright : color.textPrimary,
+      fontSize: fontSize.caption,
+      fontWeight: 'bold',
+    },
+    false,
   );
-  title.label = 'demolish-bubble-title';
-  const hasBlockingStation = (preview.blockingStationIds ?? []).length > 0;
-  const lines = [
-    ['demolish-impact-text', formatDemolishImpactLine(preview, zonePreview, facilityPreview)],
-    ['demolish-suspended-lines-text', formatSuspendedLinesLine(preview, snapshot)],
-    ['demolish-blocked-text', hasBlockingStation ? '先拆车站' : null],
-  ] as const;
-  const lineTexts = lines.flatMap(([name, text]) => (text ? [createDangerLine(name, text)] : []));
+  badge.label = 'demolish-border-headline';
+  badge.position.set(58, 10);
 
-  const contentWidth = Math.max(title.width, ...lineTexts.map((line) => line.width));
-  const width = Math.max(MIN_WIDTH, Math.ceil(contentWidth) + space.m * 2);
-  const content = new Container();
-  content.label = 'demolish-bubble-content';
-  title.position.set(space.m, space.m);
-  content.addChild(title);
-  lineTexts.forEach((line, index) => {
-    line.position.set(space.m, FIRST_LINE_Y + index * LINE_STEP);
-    content.addChild(line);
-  });
+  const sub = createText(
+    subText,
+    { fill: color.textSecondary, fontSize: fontSize.xs, wordWrap: true, wordWrapWidth: width - 20 },
+    false,
+  );
+  sub.label = 'demolish-border-summary';
+  sub.position.set(10, 32);
+  box.addChild(badge, sub);
+  return { view: box, height: Math.max(boxH, 34 + Math.ceil(sub.height) + 6) };
+}
 
-  const buttonY = FIRST_LINE_Y + lineTexts.length * LINE_STEP + 2;
-  const canConfirm =
-    preview.canConfirm || Boolean(zonePreview?.canConfirm) || Boolean(facilityPreview?.canConfirm);
+function mountDemolishConfirmControl(params: {
+  readonly content: Container;
+  readonly width: number;
+  readonly buttonY: number;
+  readonly canConfirm: boolean;
+  readonly borderImpact?: BorderDemolishImpact | null;
+  readonly initialHoldProgress?: number;
+  readonly onConfirmDemolish: () => void;
+}): HoldButtonHandle | undefined {
+  const {
+    content,
+    width,
+    buttonY,
+    canConfirm,
+    borderImpact,
+    initialHoldProgress,
+    onConfirmDemolish,
+  } = params;
+  const btnW = width - space.m * 2;
+  if (borderImpact?.affectsBorderPort) {
+    const disabled = !canConfirm || !borderImpact.canConfirm || borderImpact.blockedByOffline;
+    const hold = createHoldButton({
+      name: 'demolish-hold-confirm-button',
+      text: borderImpact.blockedByOffline ? '按住 拆（需联网）' : '按住 拆',
+      width: btnW,
+      initialProgress: initialHoldProgress,
+      disabled,
+      onConfirmed: onConfirmDemolish,
+    });
+    hold.view.position.set(space.m, buttonY);
+    content.addChild(hold.view);
+    if (borderImpact.blockedByOffline) {
+      const off = createOfflineBadge(20);
+      off.label = 'demolish-offline-badge';
+      off.position.set(space.m + btnW - 24, buttonY + Math.round((size.minTouch - 20) / 2));
+      content.addChild(off);
+    }
+    return hold;
+  }
+
   const confirmButton = createActionButton({
     label: '拆',
     variant: 'danger',
-    width: width - space.m * 2,
+    width: btnW,
     height: size.minTouch,
     fontSize: fontSize.title,
     disabled: !canConfirm,
@@ -229,6 +307,95 @@ export function createDemolishBubbleContent(
   confirmButton.position.set(space.m, buttonY);
   stopPointerDown(confirmButton);
   content.addChild(confirmButton);
+  return undefined;
+}
 
-  return { content, width, height: buttonY + size.minTouch + space.m };
+function buildDemolishDangerLines(
+  preview: DemolishPreview,
+  snapshot: Snapshot,
+  zonePreview: ZoneOrBuildingDemolishPreview | null | undefined,
+  facilityPreview: FacilityDemolishPreview | null | undefined,
+): ReturnType<typeof createText>[] {
+  const hasBlockingStation = (preview.blockingStationIds ?? []).length > 0;
+  const lines = [
+    ['demolish-impact-text', formatDemolishImpactLine(preview, zonePreview, facilityPreview)],
+    ['demolish-suspended-lines-text', formatSuspendedLinesLine(preview, snapshot)],
+    ['demolish-blocked-text', hasBlockingStation ? '先拆车站' : null],
+  ] as const;
+  return lines.flatMap(([name, text]) => (text ? [createDangerLine(name, text)] : []));
+}
+
+function appendBorderOutcomeIfAffected(
+  content: Container,
+  borderImpact: BorderDemolishImpact | null,
+  width: number,
+  cursorY: number,
+): number {
+  const primaryAffected = borderImpact?.affectsBorderPort ? borderImpact.affectedPorts[0] : null;
+  if (!primaryAffected) return cursorY;
+  const diagram = buildD10OutcomeDiagram(primaryAffected, width - space.m * 2);
+  diagram.view.position.set(space.m, cursorY);
+  content.addChild(diagram.view);
+  return cursorY + diagram.height + space.s;
+}
+
+function canConfirmAnyDemolish(preview: DemolishPreview, options: DemolishBubbleOptions): boolean {
+  return (
+    preview.canConfirm ||
+    Boolean(options.zonePreview?.canConfirm) ||
+    Boolean(options.facilityPreview?.canConfirm)
+  );
+}
+
+/** 创建拆除气泡（D9 / D9b / D10）：标题、受影响的楼和人、边界接口拆后结果图与单点/长按确认按钮。 */
+export function createDemolishBubbleContent(
+  preview: DemolishPreview,
+  snapshot: Snapshot,
+  onConfirmDemolish: () => void,
+  options: DemolishBubbleOptions = {},
+): DemolishBubbleResult {
+  const { zonePreview, facilityPreview, initialHoldProgress } = options;
+  const borderImpact = options.borderImpact ?? null;
+  const title = createBubbleTitle(
+    resolveDemolishBubbleTitle(preview, snapshot, zonePreview, facilityPreview),
+  );
+  title.label = 'demolish-bubble-title';
+  const lineTexts = buildDemolishDangerLines(preview, snapshot, zonePreview, facilityPreview);
+
+  const isBorder = Boolean(borderImpact?.affectsBorderPort);
+  const width = Math.max(
+    isBorder ? 248 : MIN_WIDTH,
+    Math.ceil(Math.max(title.width, ...lineTexts.map((line) => line.width))) + space.m * 2,
+  );
+  const content = new Container();
+  content.label = isBorder ? 'demolish-border-bubble-content' : 'demolish-bubble-content';
+  title.position.set(space.m, space.m);
+  content.addChild(title);
+  lineTexts.forEach((line, index) => {
+    line.position.set(space.m, FIRST_LINE_Y + index * LINE_STEP);
+    content.addChild(line);
+  });
+
+  const buttonY = appendBorderOutcomeIfAffected(
+    content,
+    borderImpact,
+    width,
+    FIRST_LINE_Y + lineTexts.length * LINE_STEP + 2,
+  );
+  const hold = mountDemolishConfirmControl({
+    content,
+    width,
+    buttonY,
+    canConfirm: canConfirmAnyDemolish(preview, options),
+    borderImpact,
+    initialHoldProgress,
+    onConfirmDemolish,
+  });
+
+  return {
+    content,
+    width,
+    height: buttonY + size.minTouch + space.m,
+    ...(hold ? { hold } : {}),
+  };
 }

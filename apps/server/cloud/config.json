@@ -1,7 +1,7 @@
 {
   "timeout": 3,
   "permissions": {
-    "openapi": ["security.msgSecCheck"]
+    "openapi": ["security.msgSecCheck", "subscribeMessage.send"]
   },
   "triggers": [
     {

@@ -13,6 +13,7 @@ import type {
 import {
   createWxBinaryStorage,
   createWxCloudFiles,
+  createWxSubscribeMessage,
   createWxUpdateManager,
   ensureWxDirectory,
   sanitizeWxFileKey,
@@ -309,6 +310,7 @@ export function createWxPlatform(): Platform {
     requestTextInput: textInput.requestTextInput,
     dismissTextInput: textInput.dismissTextInput,
     onNeedPrivacyAuthorization: subscribeWxPrivacyAuthorization,
+    requestSubscribeMessage: createWxSubscribeMessage(),
     now: () => Date.now(),
     monotonicNow: () => performance.now(),
     connectInput: (renderer) => {

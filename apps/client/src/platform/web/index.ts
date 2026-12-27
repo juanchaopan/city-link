@@ -1,3 +1,4 @@
+import type { NotifyTemplate } from '@city-link/protocol';
 import type {
   BinaryStorage,
   CallGame,
@@ -23,6 +24,10 @@ export interface WebPlatformOptions {
   subscribeAppUpdateReady?: (listener: () => void) => () => void;
   subscribeNetworkOnline?: (listener: () => void) => () => void;
   onApplyAppUpdate?: () => void;
+  /** 网页开发/效果页/测试可注入模拟订阅授权结果（默认返回空数组）。 */
+  requestSubscribeMessage?: (
+    templates: readonly NotifyTemplate[],
+  ) => Promise<readonly NotifyTemplate[]> | readonly NotifyTemplate[];
 }
 
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -520,6 +525,15 @@ export function createWebPlatform(
     requestTextInput: textInput.requestTextInput,
     dismissTextInput: textInput.dismissTextInput,
     onNeedPrivacyAuthorization: () => () => undefined,
+    requestSubscribeMessage: async (templates) => {
+      if (!options?.requestSubscribeMessage) return [];
+      try {
+        const accepted = await options.requestSubscribeMessage(templates);
+        return Array.from(new Set(accepted));
+      } catch {
+        return [];
+      }
+    },
     now: () => Date.now(),
     monotonicNow: () => performance.now(),
     connectInput: () => undefined,

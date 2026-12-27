@@ -48,12 +48,28 @@ export function buildFacilityBrushInput(rt: BuildRuntime) {
   return { kind: toolToFacilityBrushKind(rt.activeTool), rect: rt.facilityBrushRect };
 }
 
+function buildRailStationInput(rt: BuildRuntime) {
+  const anchor = rt.facilityPlaceAnchor;
+  if (!isRailStationTool(rt.activeTool) || !anchor) return null;
+  const allowedBorderStationTiles = rt.borderConstraints?.allowedBorderStationTiles;
+  const override =
+    rt.activeTool === 'rail_freight_station'
+      ? rt.borderConstraints?.stationPlacementOverride
+      : null;
+  return {
+    kind: rt.activeTool,
+    anchorX: override ? override.anchorX : anchor.x,
+    anchorY: override ? override.anchorY : anchor.y,
+    ...(override ? { orientation: override.orientation } : {}),
+    ...(allowedBorderStationTiles ? { allowedBorderStationTiles } : {}),
+  };
+}
+
 /** 重算设施、车站和各种刷子的虚影；没在用的一律清空。 */
 export function recomputeAreaPreviews(rt: BuildRuntime): void {
   const state = rt.session.getState();
   const terrain = rt.session.getTerrainView();
   const config = rt.session.getConfig();
-  const anchor = rt.facilityPlaceAnchor;
 
   const zoneInput = buildZoneBrushInput(rt);
   rt.zonePreview = zoneInput ? previewZoneBrush(state, terrain, zoneInput, config) : null;
@@ -63,15 +79,10 @@ export function recomputeAreaPreviews(rt: BuildRuntime): void {
     ? previewPlaceFacility(state, terrain, placeInput, config)
     : null;
 
-  rt.railStationPreview =
-    isRailStationTool(rt.activeTool) && anchor
-      ? previewRailStation(
-          state,
-          terrain,
-          { kind: rt.activeTool, anchorX: anchor.x, anchorY: anchor.y },
-          config,
-        )
-      : null;
+  const railStationInput = buildRailStationInput(rt);
+  rt.railStationPreview = railStationInput
+    ? previewRailStation(state, terrain, railStationInput, config)
+    : null;
 
   const brushInput = buildFacilityBrushInput(rt);
   rt.facilityBrushPreview = brushInput

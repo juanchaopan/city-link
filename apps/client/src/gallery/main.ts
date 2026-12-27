@@ -18,6 +18,11 @@ import type { StartFlowUiActions, UiLayoutMetrics } from '../ui/screens/types';
 import { createText } from '../ui/text';
 import { tokens } from '../ui/tokens';
 import {
+  BORDER_GALLERY_SCREENS,
+  type BorderGalleryScreenId,
+  buildBorderGalleryShowcase,
+} from './border-showcase';
+import {
   BUILD_GALLERY_SCREENS,
   type BuildGalleryScreenId,
   buildRoadGalleryShowcase,
@@ -73,7 +78,8 @@ type AnyGalleryScreenId =
   | TransportGalleryScreenId
   | JunctionGalleryScreenId
   | RoadGalleryScreenId
-  | EconomyGalleryScreenId;
+  | EconomyGalleryScreenId
+  | BorderGalleryScreenId;
 
 const BUILD_SCREEN_SET = new Set<string>(BUILD_GALLERY_SCREENS);
 const ZONE_SCREEN_SET = new Set<string>(ZONE_GALLERY_SCREENS);
@@ -82,6 +88,7 @@ const TRANSPORT_SCREEN_SET = new Set<string>(TRANSPORT_GALLERY_SCREENS);
 const JUNCTION_SCREEN_SET = new Set<string>(JUNCTION_GALLERY_SCREENS);
 const ROAD_SCREEN_SET = new Set<string>(ROAD_GALLERY_SCREENS);
 const ECONOMY_SCREEN_SET = new Set<string>(ECONOMY_GALLERY_SCREENS);
+const BORDER_SCREEN_SET = new Set<string>(BORDER_GALLERY_SCREENS);
 
 const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   'L1',
@@ -108,6 +115,7 @@ const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   ...JUNCTION_GALLERY_SCREENS,
   ...ROAD_GALLERY_SCREENS,
   ...ECONOMY_GALLERY_SCREENS,
+  ...BORDER_GALLERY_SCREENS,
 ]);
 
 const SWATCH_COLORS: readonly number[] = [
@@ -287,6 +295,9 @@ async function buildTerrainShowcase(
   screenId: AnyGalleryScreenId | null,
   metrics: UiLayoutMetrics,
 ): Promise<Container> {
+  if (screenId && BORDER_SCREEN_SET.has(screenId)) {
+    return buildBorderGalleryShowcase(screenId as BorderGalleryScreenId, metrics);
+  }
   const terrain = await loadShowcaseTerrain();
   if (!screenId) return buildOverviewPage(metrics, terrain);
   if (BUILD_SCREEN_SET.has(screenId)) {

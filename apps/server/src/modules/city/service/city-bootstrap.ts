@@ -40,12 +40,25 @@ const ZERO_VERIFIED_TAX = {
   agricultural: 0,
 } as const;
 
+function applyOptionalSaveBootstrapFields(bootstrap: ActiveCityBootstrap, city: CityDoc): void {
+  if (city.save_file) bootstrap.saveFile = city.save_file;
+  if (city.save_hash) bootstrap.saveHash = city.save_hash;
+  if (city.save_money !== null) bootstrap.saveMoney = city.save_money;
+}
+
+function computeNeedsBaselineRebuild(city: CityDoc): boolean {
+  return (
+    city.sync_seq > 0 && city.save_seq < city.sync_seq && Boolean(city.save_file && city.save_hash)
+  );
+}
+
 /** 组装返回给客户端的在用城市启动数据（不含地形二进制，仅传 fileId 与缓存键）。 */
 export function buildActiveCityBootstrap(
   city: CityDoc,
   slotCtx: SlotContext,
   pendingCredits: readonly PendingCredit[],
   mailVersion = 0,
+  portsVersion = 0,
 ): ActiveCityBootstrap {
   const terrainFileId = slotCtx.slot.terrain_file_id;
   if (!terrainFileId) {
@@ -83,19 +96,16 @@ export function buildActiveCityBootstrap(
     slotY: slotCtx.slot.y,
     saveSeq: city.save_seq,
     adjustPending: city.adjust_pending,
-    needsBaselineRebuild:
-      city.sync_seq > 0 &&
-      city.save_seq < city.sync_seq &&
-      Boolean(city.save_file && city.save_hash),
+    needsBaselineRebuild: computeNeedsBaselineRebuild(city),
     taxByClass: { ...city.tax_by_class },
     bankruptSince: city.bankrupt_since,
     bankruptDeadline: city.bankrupt_deadline,
     bankruptOnlineLeftSec: city.bankrupt_online_left ?? null,
     mailVersion,
+    portsVersion,
+    runningPort: city.running_port ? { ...city.running_port } : null,
   };
-  if (city.save_file) bootstrap.saveFile = city.save_file;
-  if (city.save_hash) bootstrap.saveHash = city.save_hash;
-  if (city.save_money !== null) bootstrap.saveMoney = city.save_money;
+  applyOptionalSaveBootstrapFields(bootstrap, city);
   return bootstrap;
 }
 

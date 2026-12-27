@@ -78,6 +78,7 @@ export interface FacilityApplyParams {
   preExistingCovered: ReadonlySet<number> | undefined;
   clearedForestSet: Set<number>;
   requiredForestOut: Set<number> | undefined;
+  allowedBorderStationTiles?: ReadonlySet<number>;
   config: BalanceConfig;
 }
 
@@ -287,6 +288,7 @@ function createFacilityBatchContext(params: FacilityApplyParams) {
       terrain: params.terrain,
       config: params.config,
       getRailLayout: createLazyRailLayout(params.railsMap),
+      allowedBorderStationTiles: params.allowedBorderStationTiles,
     },
   };
 }

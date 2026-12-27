@@ -206,6 +206,23 @@ describe('邻居概览协议 v5（neighbors.ts）', () => {
     expect(neighborOverviewSchema.parse(occupied)).toEqual(occupied);
     expect(neighborOverviewSchema.parse(empty)).toEqual(empty);
 
+    // 协议 v10 跨地区口岸邻居支持可选 gatewayId、regionId、regionName，并拒绝空字符串
+    const crossRegionOccupied = buildNeighborOverview({
+      gatewayId: 'gw_c_1_1_c_1_2',
+      regionId: 'c_1_2',
+      regionName: '临海地区',
+    });
+    expect(neighborOverviewSchema.parse(crossRegionOccupied)).toEqual(crossRegionOccupied);
+    expect(neighborOverviewSchema.safeParse(buildNeighborOverview({ gatewayId: '' })).success).toBe(
+      false,
+    );
+    expect(neighborOverviewSchema.safeParse(buildNeighborOverview({ regionId: '' })).success).toBe(
+      false,
+    );
+    expect(
+      neighborOverviewSchema.safeParse(buildNeighborOverview({ regionName: '' })).success,
+    ).toBe(false);
+
     // 占用态缺少 city 或空白态携带 city 均必须拒绝
     expect(neighborOverviewSchema.safeParse({ ...occupied, city: undefined }).success).toBe(false);
     expect(neighborOverviewSchema.safeParse({ ...empty, city: buildNeighborCity() }).success).toBe(

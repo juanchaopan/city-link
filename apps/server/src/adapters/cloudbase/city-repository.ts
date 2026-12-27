@@ -21,15 +21,21 @@ import type {
 import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
 import { AppError, isCityEndedOrEnding, type ServerMailDoc } from '../../modules/shared';
 import type { RewardDoc } from '../../modules/trade/repository/trade-repository';
-import type { SlotDoc, WorldBorderPairView } from '../../modules/world/repository/world-repository';
+import type { SlotDoc } from '../../modules/world/repository/world-repository';
 import {
   applyBorderPairMutationInCloudbase,
   beginCityEndInCloudbase,
   cancelBorderConstructionInCloudbase,
   listBorderPairsByCityInCloudbase,
+  listDueBorderPairsInCloudbase,
+  listRunningBorderPairsInCloudbase,
+  markBorderPortNotifiedInCloudbase,
+  markCityHistoryInCloudbase,
   markPostCommitDoneInCloudbase,
   recordSyncAuditInCloudbase,
+  releaseEndedCitySlotAndPlayerInCloudbase,
   stampCityInCloudbase,
+  updateBorderPairSystemInCloudbase,
   upsertCitySnapshotIfNewerInCloudbase,
   upsertCitySummaryInCloudbase,
 } from './city-sync-tx';
@@ -207,26 +213,27 @@ async function backfillBorderInCloudbase(
   pairId: string,
   slotId: string,
   cityId: string,
-): Promise<boolean> {
-  const pair = await getDocOrNull<StoredDoc<WorldBorderPairView>>(
+): Promise<BorderPairDoc | null> {
+  const stored = await getDocOrNull<StoredDoc<BorderPairDoc>>(
     db.collection('border_pair').doc(pairId),
   );
-  if (!pair) return false;
+  if (!stored) return null;
+  const pair = fromStoredDoc(stored);
   if (pair.slot_a === slotId) {
     await db
       .collection('border_pair')
       .doc(pairId)
       .update({ data: { city_a: cityId } });
-    return true;
+    return { ...pair, city_a: cityId };
   }
   if (pair.slot_b === slotId) {
     await db
       .collection('border_pair')
       .doc(pairId)
       .update({ data: { city_b: cityId } });
-    return true;
+    return { ...pair, city_b: cityId };
   }
-  return false;
+  return null;
 }
 
 async function deliverMailInCloudbase(
@@ -256,17 +263,27 @@ async function deliverMailInCloudbase(
   });
 }
 
+const MAX_ID_QUERY_BATCH = 100;
+
 async function findCitiesByIdsInCloudbase(
   db: CloudbaseDatabase,
   cityIds: readonly string[],
 ): Promise<CityDoc[]> {
-  if (cityIds.length === 0) return [];
-  const res = await db
-    .collection('city')
-    .where({ _id: db.command.in(cityIds) })
-    .limit(CLOUDBASE_MAX_LIMIT)
-    .get<StoredDoc<CityDoc>>();
-  return res.data.map(toCityDoc);
+  const uniqueIds = Array.from(new Set(cityIds));
+  if (uniqueIds.length === 0) return [];
+  const results: CityDoc[] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_ID_QUERY_BATCH) {
+    const batch = uniqueIds.slice(i, i + MAX_ID_QUERY_BATCH);
+    const res = await db
+      .collection('city')
+      .where({ _id: db.command.in(batch) })
+      .limit(MAX_ID_QUERY_BATCH)
+      .get<StoredDoc<CityDoc>>();
+    for (const doc of res.data) {
+      results.push(toCityDoc(doc));
+    }
+  }
+  return results;
 }
 
 async function updateCitySessionIfActiveInCloudbase(
@@ -331,14 +348,21 @@ async function findCitySnapshotsByIdsInCloudbase(
   db: CloudbaseDatabase,
   cityIds: readonly string[],
 ): Promise<readonly CitySnapshotDoc[]> {
-  if (cityIds.length === 0) return [];
   const uniqueIds = Array.from(new Set(cityIds));
-  const res = await db
-    .collection('city_snapshot')
-    .where({ _id: db.command.in(uniqueIds) })
-    .limit(CLOUDBASE_MAX_LIMIT)
-    .get<StoredDoc<CitySnapshotDoc>>();
-  return res.data.map(fromStoredDoc);
+  if (uniqueIds.length === 0) return [];
+  const results: CitySnapshotDoc[] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_ID_QUERY_BATCH) {
+    const batch = uniqueIds.slice(i, i + MAX_ID_QUERY_BATCH);
+    const res = await db
+      .collection('city_snapshot')
+      .where({ _id: db.command.in(batch) })
+      .limit(MAX_ID_QUERY_BATCH)
+      .get<StoredDoc<CitySnapshotDoc>>();
+    for (const doc of res.data) {
+      results.push(fromStoredDoc(doc));
+    }
+  }
+  return results;
 }
 
 function checkCloudbaseUpgradeCity(
@@ -525,6 +549,80 @@ async function incrementCityMailVersionInCloudbase(
   );
 }
 
+async function listBankruptCitiesInCloudbase(
+  db: CloudbaseDatabase,
+  maxDeadlineMs: number,
+  nowMs: number,
+): Promise<CityDoc[]> {
+  const _ = db.command;
+  const res = await db
+    .collection('city')
+    .where({
+      status: 'active',
+      bankrupt_deadline: _.and([_.gt(nowMs), _.lte(maxDeadlineMs)]),
+    })
+    .limit(CLOUDBASE_MAX_LIMIT)
+    .get<StoredDoc<CityDoc>>();
+  return res.data
+    .map(toCityDoc)
+    .filter(
+      (c) =>
+        !c.bankrupt_notified &&
+        c.bankrupt_deadline != null &&
+        c.bankrupt_deadline > nowMs &&
+        c.bankrupt_deadline <= maxDeadlineMs,
+    );
+}
+
+async function listProtectionEndingCitiesInCloudbase(
+  db: CloudbaseDatabase,
+  nowMs: number,
+  withinMs: number,
+): Promise<CityDoc[]> {
+  const _ = db.command;
+  const res = await db
+    .collection('city')
+    .where({
+      status: 'active',
+      protected_until: _.and([_.gt(nowMs), _.lte(nowMs + withinMs)]),
+    })
+    .limit(CLOUDBASE_MAX_LIMIT)
+    .get<StoredDoc<CityDoc>>();
+  return res.data
+    .map(toCityDoc)
+    .filter((c) => c.protected_until > nowMs && c.protected_until <= nowMs + withinMs);
+}
+
+function buildCloudbaseCityBorderRepoMethods(): Pick<
+  CityRepository,
+  | 'listDueBorderPairs'
+  | 'listRunningBorderPairs'
+  | 'updateBorderPairSystemTx'
+  | 'releaseEndedCitySlotAndPlayer'
+  | 'markCityHistory'
+  | 'listActiveCitiesWithBankruptDeadlineBefore'
+  | 'listActiveCitiesWithProtectionEndingSoon'
+  | 'markCityBankruptNotified'
+  | 'markBorderPortNotified'
+> {
+  return {
+    listDueBorderPairs: (nowMs, limit) =>
+      listDueBorderPairsInCloudbase(getDatabase(), nowMs, limit),
+    listRunningBorderPairs: (maxDueAt) =>
+      listRunningBorderPairsInCloudbase(getDatabase(), maxDueAt),
+    updateBorderPairSystemTx: (input) => updateBorderPairSystemInCloudbase(getDatabase(), input),
+    releaseEndedCitySlotAndPlayer: (input) =>
+      releaseEndedCitySlotAndPlayerInCloudbase(getDatabase(), input),
+    markCityHistory: (cityId) => markCityHistoryInCloudbase(getDatabase(), cityId),
+    listActiveCitiesWithBankruptDeadlineBefore: (maxDeadlineMs, nowMs) =>
+      listBankruptCitiesInCloudbase(getDatabase(), maxDeadlineMs, nowMs),
+    listActiveCitiesWithProtectionEndingSoon: (nowMs, withinMs) =>
+      listProtectionEndingCitiesInCloudbase(getDatabase(), nowMs, withinMs),
+    markCityBankruptNotified: (cityId) => updateCityDocFields(cityId, { bankrupt_notified: true }),
+    markBorderPortNotified: (input) => markBorderPortNotifiedInCloudbase(getDatabase(), input),
+  };
+}
+
 /** 微信云数据库版 city 仓储：开新城、盖章同步、升级条件更新、边界接口与城市结束全部使用 doc() 事务。 */
 export function createCloudbaseCityRepository(): CityRepository {
   return {
@@ -556,8 +654,9 @@ export function createCloudbaseCityRepository(): CityRepository {
     upsertCitySummaryConditional: (summary, expectedSyncSeq) =>
       upsertCitySummaryInCloudbase(getDatabase(), summary, expectedSyncSeq),
     recordSyncAudit: (delta) => recordSyncAuditInCloudbase(getDatabase(), delta),
-    beginCityEndTransaction: (cityId, reason, nowMs) =>
-      beginCityEndInCloudbase(getDatabase(), cityId, reason, nowMs),
+    beginCityEndTransaction: (cityId, reason, nowMs, borderExpiryGuard) =>
+      beginCityEndInCloudbase(getDatabase(), cityId, reason, nowMs, borderExpiryGuard),
+    ...buildCloudbaseCityBorderRepoMethods(),
     upgradeCityLevelTransaction: (input) => upgradeCityLevelInCloudbase(getDatabase(), input),
     incrementCityMailVersion: (cityId) =>
       incrementCityMailVersionInCloudbase(getDatabase(), cityId),
