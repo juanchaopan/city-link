@@ -7,6 +7,7 @@
 import type { BorderPortKind } from '@city-link/protocol';
 import { Container, Graphics } from 'pixi.js';
 import type { BorderConnectButtonState, BorderPortDisplayItem } from '../../game/border-selectors';
+import { type BorderPortTradeInfo, formatDailyTollBadgeText } from '../../game/trade-controller';
 import {
   drawBorderSproutIcon,
   drawFreezeProgressRing,
@@ -15,10 +16,11 @@ import {
 } from '../../render/border-overlay-draw';
 import { resolveAvatarLabel } from '../../render/neighbor-gray-map';
 import { createActionButton, createOfflineBadge } from '../components';
-import { formatCardMoney, formatCountdown } from '../format';
+import { formatCountdown, formatPopulation } from '../format';
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import { type BubbleContentResult, stopPointerDown } from './bubble-parts';
+import { drawCrateIcon } from './zone-icons';
 
 const { color, fontSize, radius, size, space } = tokens;
 
@@ -33,6 +35,7 @@ export interface BorderPortBubbleCallbacks {
 export interface BorderPortBubbleOptions {
   readonly nowMs?: number;
   readonly showFirstConnectGuide?: boolean;
+  readonly tradeInfo?: BorderPortTradeInfo;
 }
 
 function formatPortKindLabel(kind: BorderPortKind): string {
@@ -204,36 +207,52 @@ function buildConnectButtonNode(
   return wrap;
 }
 
-/** G5：两边都接好的接口气泡（每天货量 + “过路”过路费小签，无断开按钮）。 */
-function createConnectedBubbleContent(port: BorderPortDisplayItem): BubbleContentResult {
+/** G5：两边都接好的接口气泡（每天经过货量 + 有则显示“过路 +¥N/天”小签，无断开按钮）。 */
+function createConnectedBubbleContent(
+  port: BorderPortDisplayItem,
+  tradeInfo?: BorderPortTradeInfo,
+): BubbleContentResult {
   const content = new Container();
   content.label = 'border-bubble-g5';
   const header = buildNeighborKindHeader(port, undefined, true);
   header.row.position.set(space.m, space.m);
   content.addChild(header.row);
 
+  const dailyCargo = tradeInfo ? tradeInfo.dailyCargoUnits : port.dailyFreight;
+  const dailyToll = tradeInfo ? tradeInfo.tollAmount : port.dailyToll;
+
+  const cargoIcon = new Graphics();
+  drawCrateIcon(cargoIcon, space.m + 8, 52);
+  content.addChild(cargoIcon);
+
   const freightLine = createText(
-    `每天过货 ${String(port.dailyFreight)}`,
+    `每天 ${formatPopulation(dailyCargo)}`,
     { fill: color.brown, fontSize: fontSize.body, fontWeight: 'bold' },
     false,
   );
   freightLine.label = 'border-g5-freight-text';
-  freightLine.position.set(space.m, 44);
+  freightLine.position.set(space.m + 22, 44);
   content.addChild(freightLine);
 
+  const hasToll = dailyToll > 0;
   const tollTag = new Container();
   tollTag.label = 'border-g5-toll-pill';
   const tollLabel = createText(
-    `过路 ${formatCardMoney(port.dailyToll)}/天`,
-    { fill: color.navyDark, fontSize: fontSize.xs, fontWeight: 'bold' },
+    formatDailyTollBadgeText(dailyToll),
+    {
+      fill: hasToll ? color.navyDark : color.brownMuted,
+      fontSize: fontSize.xs,
+      fontWeight: 'bold',
+    },
     false,
   );
+  tollLabel.label = 'border-g5-toll-text';
   const pillW = Math.ceil(tollLabel.width) + 16;
   tollTag.addChild(
     new Graphics()
       .roundRect(0, 0, pillW, 22, 11)
-      .fill(color.goldLight)
-      .stroke({ color: color.goldStroke, width: 1.2 }),
+      .fill(hasToll ? color.goldLight : color.parchmentDark)
+      .stroke({ color: hasToll ? color.goldStroke : color.parchmentBorder, width: 1.2 }),
   );
   tollLabel.position.set(8, 3);
   tollTag.addChild(tollLabel);
@@ -242,7 +261,7 @@ function createConnectedBubbleContent(port: BorderPortDisplayItem): BubbleConten
 
   const width = Math.max(
     BUBBLE_MIN_WIDTH,
-    Math.ceil(Math.max(header.width, freightLine.width, pillW)) + space.m * 2,
+    Math.ceil(Math.max(header.width, 22 + freightLine.width, pillW)) + space.m * 2,
   );
   return { content, width, height: 104 };
 }
@@ -456,7 +475,7 @@ export function createBorderPortBubbleContent(
   options: BorderPortBubbleOptions = {},
 ): BubbleContentResult {
   if (port.displayStatus === 'connected') {
-    return createConnectedBubbleContent(port);
+    return createConnectedBubbleContent(port, options.tradeInfo);
   }
   if (
     port.displayStatus === 'outgoing_waiting' ||

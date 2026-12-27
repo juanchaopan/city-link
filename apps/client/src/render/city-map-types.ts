@@ -8,6 +8,7 @@ import type { TileViewportBounds } from '../game/build-facility-helpers';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import type { EconomyOverlayData } from '../game/economy-controller';
 import type { NeighborMapEntry } from '../game/neighbor-loader';
+import type { FreightViewModel } from '../game/trade-controller';
 import type { Viewport, WheelZoomEvent } from '../platform/types';
 import type {
   BorderConnectHighlightState,
@@ -17,6 +18,7 @@ import type {
 } from './border-overlay';
 import type { BuildingLayerStats } from './building-layer';
 import type { EconomyOverlayStats } from './economy-overlay';
+import type { FreightOverlayStats, HubFlowHighlightInput } from './freight-overlay';
 import type {
   MapCamera,
   MapCameraState,
@@ -54,6 +56,7 @@ export interface CityMapRenderStats {
   readonly populationOverlay: PopulationOverlayStats;
   readonly serviceOverlay: ServiceOverlayStats;
   readonly economyOverlay: EconomyOverlayStats;
+  readonly freightOverlay: FreightOverlayStats;
   readonly transport: TransportLayerStats;
   readonly borderOverlay: BorderOverlayStats;
 }
@@ -117,6 +120,12 @@ export interface CityMapView {
   setDataView(mode: DataViewMode, serviceSubMode?: ServiceViewSubMode): void;
   /** 设置 C2 / C2a / C2b 经济着色覆盖数据；传 null 清除。 */
   setEconomyOverlay(data: EconomyOverlayData | null): void;
+  /** 设置 F7 货运视图只读模型；传 null 关闭 F7 叠加层。 */
+  setFreightViewModel(model: FreightViewModel | null): void;
+  /** 定格或恢复 F7 货运流动箭头动画相位（`0..1`，传 `0.5` 为稳态帧，`null` 恢复 2,000 ms 循环）。 */
+  setFreightAnimationPhase(phase01: number | null): void;
+  /** 设置或清除 E10 选中交通枢纽的货流高亮。 */
+  setHubFlowHighlight(highlight: HubFlowHighlightInput | null): void;
   /** 调税后在对应分区楼顶触发简短小图标上浮反馈。 */
   triggerTaxFeedback(affectedClasses: readonly (keyof TaxRateByClass)[], tier: PolicyTier): void;
   /** 交通视图的分项（F1）；货运分项在外来车流为空时不画线。 */

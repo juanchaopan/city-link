@@ -28,7 +28,7 @@ export interface EconomyViewHandle {
 
 function formatOverlayTitleText(data: EconomyOverlayData): string {
   if (data.kind === 'toll') {
-    const dailyToll = data.totalHourlyAmount * 24;
+    const dailyToll = data.tollSources?.totalDailyToll ?? data.totalHourlyAmount * 24;
     return `${data.title} · 每天 +${formatCardMoney(dailyToll)}`;
   }
   if (data.kind === 'maintenance') {

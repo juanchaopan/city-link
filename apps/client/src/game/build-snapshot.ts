@@ -131,6 +131,7 @@ export function buildStateSnapshot(rt: BuildRuntime, nowMs: number): ReadonlyBui
     version: rt.version,
     mode: rt.mode,
     selectedCategory: rt.selectedCategory,
+    focusedCatalogItemId: rt.focusedCatalogItemId,
     activeTool: rt.activeTool,
     activeToolName: rt.activeTool
       ? getBuildToolDisplayName(rt.activeTool, rt.highwayElevated)

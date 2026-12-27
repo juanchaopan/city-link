@@ -119,6 +119,7 @@ export interface BuildRuntime extends BuildDraftState {
   version: number;
   mode: BuildInteractionMode;
   selectedCategory: BuildCategoryId;
+  focusedCatalogItemId: string | null;
   activeTool: ActiveBuildTool | null;
   savedDataViewBeforeBuild: ActiveDataViewState | null;
   highwayElevated: boolean;

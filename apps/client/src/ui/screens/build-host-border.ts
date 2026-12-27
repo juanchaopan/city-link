@@ -41,6 +41,7 @@ import type {
   ReadonlyBuildStateSnapshot,
 } from '../../game/build-controller';
 import { mergeCapturedBuildSyncBatches } from '../../game/build-sync-input';
+import { getBorderPortTradeInfo } from '../../game/trade-controller';
 import { ZOOM_TIERS } from '../../render/map-camera';
 import { formatCardMoney } from '../format';
 import { createBorderPortBubbleContent } from './border-bubbles';
@@ -600,6 +601,11 @@ function openPortBubbleAction(
       port.connectButton.enabled);
   ctx.firstGuidePendingOnBubble = showGuide;
 
+  const tradeInfo =
+    port.displayStatus === 'connected'
+      ? getBorderPortTradeInfo(ctx.rt.simSession.getState(), port.pairId, port.kind)
+      : undefined;
+
   const built = createBorderPortBubbleContent(
     port,
     {
@@ -611,7 +617,7 @@ function openPortBubbleAction(
         ctx.controller.markFirstConnectStubGuideSeen();
       },
     },
-    { nowMs: resolveSimNowMs(ctx.rt), showFirstConnectGuide: showGuide },
+    { nowMs: resolveSimNowMs(ctx.rt), showFirstConnectGuide: showGuide, tradeInfo },
   );
   mountAnchoredBubble(ctx.rt, {
     kind: 'border_port',

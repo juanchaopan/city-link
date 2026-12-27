@@ -102,6 +102,8 @@ export interface CityOverlayHostOptions {
     target: SatisfactionFactorTarget,
   ) => void;
   readonly onShowToast?: (message: string) => void;
+  readonly getSeenNewTags?: () => ReadonlySet<string> | undefined;
+  readonly onMarkNewTagSeen?: (tag: string) => void;
   readonly instant?: boolean;
 }
 
@@ -531,6 +533,10 @@ function mountViewTrayCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
       },
       onShowToast: (message) => {
         options?.onShowToast?.(message);
+      },
+      seenNewTags: options?.getSeenNewTags?.(),
+      onMarkNewSeen: (tag) => {
+        options?.onMarkNewTagSeen?.(tag);
       },
     }),
     width,

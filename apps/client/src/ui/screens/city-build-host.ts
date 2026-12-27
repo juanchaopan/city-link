@@ -75,7 +75,7 @@ export interface CityBuildHostHandle {
   readonly buildController: BuildController;
   bindMapView(mapView: CityMapView | null): void;
   toggleTray(): void;
-  openTray(category?: BuildCategoryId): void;
+  openTray(category?: BuildCategoryId, focusItemId?: string): void;
   closeTray(): void;
   isBuildStrokeMode(): boolean;
   shouldAcceptStroke(event: MapStrokeEvent): boolean;
@@ -288,6 +288,16 @@ function syncBuildUiFromController(
   const simSnap = rt.simSession.getRenderSnapshot(nowMs);
   const hudDelta = absorbHudDelta(rt, simSnap);
 
+  if (
+    rt.mapView &&
+    snapshot.mode === 'build' &&
+    snapshot.facilityValidHighlightTiles.length === 0 &&
+    (isFacilityPlaceTool(snapshot.activeTool) || isRailStationTool(snapshot.activeTool))
+  ) {
+    const prevVersion = snapshot.version;
+    rt.buildController.setFacilityHighlightViewport(rt.mapView.getVisibleTileBounds());
+    if (rt.buildController.getSnapshot(nowMs).version !== prevVersion) return;
+  }
   syncMapPreviewAndSnapshot(rt, snapshot, simSnap);
   syncTrayOrModeLayer(rt, snapshot, simSnap);
   syncDemolishBubbleFromSnapshot(rt, snapshot, simSnap);
@@ -479,6 +489,7 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
     metrics: options.metrics,
     simSession,
     levelController: options.levelController,
+    borderController: options.borderController,
     borderBridge: null,
     buildController: null as unknown as BuildController,
     syncSink: options.syncSink,
@@ -602,9 +613,9 @@ function createBuildHostModeHandlers(rt: BuildHostRuntime) {
         rt.buildController.openTray();
       }
     },
-    openTray(category?: BuildCategoryId) {
+    openTray(category?: BuildCategoryId, focusItemId?: string) {
       rt.borderBridge?.handleLeaveOrSwitchTool();
-      rt.buildController.openTray(category);
+      rt.buildController.openTray(category, focusItemId);
     },
     closeTray: () => {
       rt.buildController.closeTray();
@@ -640,6 +651,7 @@ function createBuildHostQueryMethods(rt: BuildHostRuntime) {
         rt,
         tileIndexOf(event.tileX, event.tileY, SIM_MAP_SIZE),
         overlayData,
+        { x: event.screenX, y: event.screenY },
       );
     },
     openInspectBubbleAtTile: (tileIndex: number, options?: InspectBubbleOptions) =>

@@ -8,6 +8,7 @@ import {
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import type { ReadonlyBuildingRenderItem } from '../../game/city-sim-bridge';
+import type { BuildingTradeDestinationInfo } from '../../game/trade-controller';
 import { formatPopulation } from '../format';
 import { createText } from '../text';
 import { tokens } from '../tokens';
@@ -53,6 +54,7 @@ export interface ResidentialBubbleCallbacks {
 }
 
 export interface WorkplaceBubbleCallbacks {
+  readonly tradeInfo?: BuildingTradeDestinationInfo;
   readonly onTrafficInspect?: (buildingId: number) => void;
   readonly onOpenChannelTool?: (channel: Exclude<MissingChannelKind, null>) => void;
 }
@@ -171,6 +173,7 @@ function populateWorkplaceDetails(
   g: Graphics,
   content: Container,
   building: ReadonlyBuildingRenderItem,
+  destinationText: string,
 ): void {
   drawBriefcaseIcon(g, 22, 56, true, 0.92);
   const jobsText = createText(
@@ -188,13 +191,33 @@ function populateWorkplaceDetails(
   }
 
   const sellText = createText(
-    building.sellDestinationText || '销往本城',
+    destinationText,
     { fill: color.brown, fontSize: fontSize.body, fontWeight: 'bold' },
     false,
   );
   sellText.label = 'workplace-bubble-sell';
   sellText.position.set(space.m + 2, 78);
   content.addChild(jobsText, sellText);
+}
+
+function resolveWorkplaceTradeDisplay(
+  building: ReadonlyBuildingRenderItem,
+  trade: BuildingTradeDestinationInfo | undefined,
+): {
+  readonly totalStars: number;
+  readonly solidStars: number;
+  readonly missingChannel: MissingChannelKind;
+  readonly destinationText: string;
+} {
+  const totalStars = trade ? trade.stars : building.stars;
+  const solidStars = trade ? trade.solidStars : building.solidStars;
+  const rawMissing = trade ? trade.missingChannel : building.missingChannel;
+  return {
+    totalStars,
+    solidStars,
+    missingChannel: totalStars > solidStars ? rawMissing : null,
+    destinationText: trade?.destinationText ?? (building.sellDestinationText || '只卖本市'),
+  };
 }
 
 /** 创建 E2 点工业/办公/商场气泡内容（品种名、实心/空心星、缺通道灰色虚线圈、岗位、工业污染、销往说明、车+路线按钮）。 */
@@ -219,19 +242,22 @@ export function createWorkplaceBubbleContent(
   title.label = 'building-bubble-title';
   title.position.set(36, 14);
 
-  const missingChannel = building.stars > building.solidStars ? building.missingChannel : null;
+  const { totalStars, solidStars, missingChannel, destinationText } = resolveWorkplaceTradeDisplay(
+    building,
+    callbacks?.tradeInfo,
+  );
   const maxStarsRight = missingChannel ? width - 52 : width - 14;
-  const starStartX = Math.min(maxStarsRight - building.stars * 14, 36 + Math.ceil(title.width) + 6);
+  const starStartX = Math.min(maxStarsRight - totalStars * 14, 36 + Math.ceil(title.width) + 6);
   drawStarRow(g, {
     x: Math.max(36 + Math.ceil(title.width) + 4, starStartX),
     y: 24,
-    totalStars: building.stars,
-    solidStars: building.solidStars,
+    totalStars,
+    solidStars,
     outerR: 6,
   });
 
   content.addChild(g, title);
-  populateWorkplaceDetails(g, content, building);
+  populateWorkplaceDetails(g, content, building, destinationText);
 
   if (missingChannel) {
     const channelBtn = createMissingChannelButton(missingChannel, callbacks?.onOpenChannelTool);

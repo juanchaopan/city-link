@@ -37,7 +37,7 @@ const SATISFACTION_LEGEND_TIERS: readonly {
 export type DataViewLegendTarget =
   | { readonly mode: 'service'; readonly serviceSubMode: ServiceViewSubMode }
   | { readonly mode: 'traffic'; readonly trafficSubMode: TrafficSubMode }
-  | { readonly mode: 'satisfaction' | 'environment' | 'utilities' | 'metro' };
+  | { readonly mode: 'satisfaction' | 'environment' | 'utilities' | 'metro' | 'freight' };
 
 interface SwatchPillSpec {
   readonly name: string;
@@ -152,6 +152,7 @@ function createLegend(target: DataViewLegendTarget): Container | null {
       return createEnvironmentLegend();
     case 'utilities':
     case 'metro':
+    case 'freight':
       return null;
   }
 }

@@ -26,6 +26,11 @@ import {
 } from '@city-link/sim';
 import type { CitySimSession } from './city-sim-types';
 import { collectObjectTiles } from './city-tick-changes';
+import {
+  buildTollSourcesViewModel,
+  type FreightBorderPortRef,
+  type TollSourcesViewModel,
+} from './trade-controller';
 
 /** 顶栏资金平滑跳动的步进周期（1 秒）。 */
 export const MONEY_DISPLAY_STEP_MS = 1_000;
@@ -157,6 +162,7 @@ export interface EconomyOverlayData {
   readonly maxItemAmount: number;
   readonly buildings: readonly EconomyOverlayBuildingItem[];
   readonly objects: readonly EconomyOverlayObjectItem[];
+  readonly tollSources?: TollSourcesViewModel;
   readonly emptyMessage: string | null;
 }
 
@@ -181,6 +187,7 @@ export interface EconomyControllerOptions {
   readonly session: CitySimSession;
   readonly syncController?: EconomySyncSink;
   readonly saveManager?: { markDirty(): void };
+  readonly getBorderPorts?: () => readonly FreightBorderPortRef[];
   readonly now?: () => number;
   readonly displayStepMs?: number;
   readonly displaySmoothSteps?: number;
@@ -547,21 +554,34 @@ function buildMaintenanceOverlay(
   };
 }
 
+function buildTollOverlay(
+  session: CitySimSession,
+  borderPorts: readonly FreightBorderPortRef[],
+): EconomyOverlayData {
+  const tollSources = buildTollSourcesViewModel(session.getState(), borderPorts, {
+    terrain: session.getTerrainView(),
+    config: session.getConfig(),
+  });
+  return {
+    category: 'toll',
+    kind: 'toll',
+    title: INCOME_LABELS.toll,
+    totalHourlyAmount: Math.floor(tollSources.totalDailyToll / 24),
+    maxItemAmount: tollSources.maxDailyToll,
+    buildings: [],
+    objects: [],
+    tollSources,
+    emptyMessage: tollSources.sources.length === 0 ? '当前暂无过路费收入' : null,
+  };
+}
+
 function buildEconomyOverlay(
   session: CitySimSession,
   category: EconomyOverlayCategory,
+  borderPorts: readonly FreightBorderPortRef[],
 ): EconomyOverlayData {
   if (category === 'toll') {
-    return {
-      category: 'toll',
-      kind: 'toll',
-      title: INCOME_LABELS.toll,
-      totalHourlyAmount: 0,
-      maxItemAmount: 0,
-      buildings: [],
-      objects: [],
-      emptyMessage: '当前暂无过路费收入（地区货运开通后展示）',
-    };
+    return buildTollOverlay(session, borderPorts);
   }
   const buildingType = INCOME_TO_BUILDING_TYPE[category];
   if (buildingType) {
@@ -574,7 +594,11 @@ function buildEconomyOverlay(
   return buildMaintenanceOverlay(session, category as MaintenanceCategory);
 }
 
-function buildOverlayCacheKey(state: CitySimState, category: EconomyOverlayCategory): string {
+function buildOverlayCacheKey(
+  state: CitySimState,
+  category: EconomyOverlayCategory,
+  borderPortCount: number,
+): string {
   const t = state.taxByClass;
   const b = state.budgetByService;
   return [
@@ -593,6 +617,9 @@ function buildOverlayCacheKey(state: CitySimState, category: EconomyOverlayCateg
     state.railsVersion,
     state.transitLinesVersion,
     state.constructions.size,
+    state.tradeDelivered.latestDeliveredGameDate,
+    state.tradeDelivered.byPort.length,
+    borderPortCount,
     t.residential,
     t.commercial,
     t.industrial,
@@ -651,11 +678,12 @@ export function createEconomyController(options: EconomyControllerOptions): Econ
     getHudSnapshot: (nowMs) => buildEconomyHudSnapshot(options.session, display, nowMs ?? now()),
     getEconomyOverlayData(category) {
       const state = options.session.getState();
-      const key = buildOverlayCacheKey(state, category);
+      const borderPorts = category === 'toll' ? (options.getBorderPorts?.() ?? []) : [];
+      const key = buildOverlayCacheKey(state, category, borderPorts.length);
       if (overlayCache?.state === state && overlayCache.key === key) {
         return overlayCache.data;
       }
-      const data = buildEconomyOverlay(options.session, category);
+      const data = buildEconomyOverlay(options.session, category, borderPorts);
       overlayCache = { state, key, data };
       return data;
     },

@@ -12,6 +12,7 @@ import {
   getRoadSegment,
   isIntersectionConversion,
   listTransitLines,
+  normalizeTransportHubSubtype,
   previewIntersectionConversion,
   rebuildRoadGridAndGraph,
   SIM_MAP_SIZE,
@@ -109,6 +110,11 @@ function findStopAtTile(state: CitySimState, tileIndex: number) {
   return { station, mode, stopTile, lineIds } as const;
 }
 
+function isUpgradingTransportHub(facility: SyncFacilityObject | undefined): boolean {
+  if (facility?.kind !== 'transport_facility' || facility.status !== 'upgrading') return false;
+  return normalizeTransportHubSubtype(facility.subtype, facility.level) !== undefined;
+}
+
 function findConstructionAtTile(
   state: CitySimState,
   tileIndex: number,
@@ -117,7 +123,7 @@ function findConstructionAtTile(
   const stationId = state.facilityGrid[tileIndex] ?? 0;
   const station = state.facilities.get(stationId);
   const candidates = [
-    stationId,
+    ...(isUpgradingTransportHub(station) ? [] : [stationId]),
     // 新地铁站和它的线共用一个工程，工程记在线路上
     ...(station?.status === 'constructing' ? findStopAtTile(state, tileIndex).lineIds : []),
     state.elevatedRoadGrid[tileIndex] ?? 0,

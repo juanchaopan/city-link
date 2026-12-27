@@ -1,8 +1,12 @@
 /** 主界面上的数据视图（F1 到 F8）和车流去向（E5）：打开、切换、关上，以及返回到哪。 */
 
 import type { Container } from 'pixi.js';
-import type { ServiceViewSubMode } from '../../game/build-catalog';
+import type { FreightViewSubMode, ServiceViewSubMode } from '../../game/build-catalog';
 import type { EconomyOverlayCategory, EconomyOverlayData } from '../../game/economy-controller';
+import {
+  buildFreightViewModel,
+  extractFreightBorderPortsFromPairs,
+} from '../../game/trade-controller';
 import type { TrafficSubMode } from '../../render/traffic-overlay';
 import type { OverlayStack } from '../overlay';
 import {
@@ -35,8 +39,11 @@ export interface PopulationViewOpenOptions {
 export interface ServiceDataViewOpenOptions {
   readonly serviceSubMode?: ServiceViewSubMode;
   readonly trafficSubMode?: TrafficSubMode;
+  readonly freightSubMode?: FreightViewSubMode;
   readonly source?: DataViewEntrySource;
+  readonly returnTileIndex?: number | null;
   readonly frozenTimeMs?: number | null;
+  readonly freightAnimationPhase?: number | null;
 }
 
 interface DataViewController<Mode, Options> {
@@ -67,15 +74,27 @@ function syncHudVisibility(rt: CityScreenRuntime, hudLayer: Container): void {
   hudLayer.visible = !isAnyStandaloneViewOpen(rt) && (mode === 'idle' || mode === 'tray');
 }
 
-const SOURCE_CARD_IDS: Readonly<Record<Exclude<DataViewEntrySource, 'map'>, string>> = {
+const SOURCE_CARD_IDS: Readonly<Record<Exclude<DataViewEntrySource, 'map' | 'e2'>, string>> = {
   c3: 'population',
   c4: 'satisfaction',
   'view-tray': 'view',
 };
 
-function reopenViewSourceOverlay(source: DataViewEntrySource, overlayStack: OverlayStack): void {
-  if (source !== 'map')
+function reopenViewSourceOverlay(
+  source: DataViewEntrySource,
+  overlayStack: OverlayStack,
+  rt: CityScreenRuntime,
+  returnTileIndex: number | null,
+): void {
+  if (source === 'e2') {
+    if (returnTileIndex !== null) {
+      rt.buildHost?.openInspectBubbleAtTile(returnTileIndex);
+    }
+    return;
+  }
+  if (source !== 'map') {
     overlayStack.openPrimary({ kind: 'mini-card', id: SOURCE_CARD_IDS[source] });
+  }
 }
 
 /** 打开数据视图前，关掉小卡、托盘、气泡和车流去向。 */
@@ -90,10 +109,11 @@ function finishClosing(
   { rt, layers, overlayStack }: DataViewDeps,
   source: DataViewEntrySource,
   returnToSource: boolean,
+  returnTileIndex: number | null = null,
 ): void {
   rt.buildHost?.dismissOverlay();
   syncHudVisibility(rt, layers.hudLayer);
-  if (returnToSource) reopenViewSourceOverlay(source, overlayStack);
+  if (returnToSource) reopenViewSourceOverlay(source, overlayStack, rt, returnTileIndex);
 }
 
 function closePopulationView(deps: DataViewDeps, returnToSource: boolean): void {
@@ -110,18 +130,43 @@ function closePopulationView(deps: DataViewDeps, returnToSource: boolean): void 
   finishClosing(deps, source, returnToSource);
 }
 
+function syncFreightOverlayToMap(rt: CityScreenRuntime): void {
+  if (!rt.mapView) return;
+  if (rt.serviceViewMode !== 'freight' || !rt.buildHost) {
+    rt.mapView.setFreightViewModel(null);
+    return;
+  }
+  const simSession = rt.buildHost.simSession;
+  const pairs = rt.borderController?.store.get().pairs ?? [];
+  const borderPorts = extractFreightBorderPortsFromPairs(pairs);
+  const vm = buildFreightViewModel(
+    simSession.getState(),
+    rt.freightSubMode,
+    borderPorts,
+    rt.state.neighbors,
+    {
+      terrain: simSession.getTerrainView(),
+      config: simSession.getConfig(),
+    },
+  );
+  rt.mapView.setFreightViewModel(vm);
+}
+
 function closeServiceView(deps: DataViewDeps, returnToSource: boolean): void {
   const { rt, layers } = deps;
   if (rt.serviceViewMode === 'none') return;
   const source = rt.serviceViewSource;
+  const returnTileIndex = rt.freightReturnTileIndex;
   rt.serviceViewMode = 'none';
   rt.serviceViewSource = 'map';
+  rt.freightReturnTileIndex = null;
   rt.serviceViewUi?.destroy();
   rt.serviceViewUi = null;
   layers.serviceViewLayer.removeChildren();
   rt.mapView?.setDataView('none');
+  rt.mapView?.setFreightViewModel(null);
   rt.mapView?.setServiceOverlayFrozenTime(null);
-  finishClosing(deps, source, returnToSource);
+  finishClosing(deps, source, returnToSource, returnTileIndex);
 }
 
 function refreshPopulationViewUi(rt: CityScreenRuntime): void {
@@ -134,10 +179,12 @@ function refreshPopulationViewUi(rt: CityScreenRuntime): void {
 
 function refreshServiceViewUi(rt: CityScreenRuntime): void {
   if (rt.serviceViewMode === 'none') return;
+  if (rt.serviceViewMode === 'freight') syncFreightOverlayToMap(rt);
   rt.serviceViewUi?.update({
     mode: rt.serviceViewMode,
     serviceSubMode: rt.serviceViewSubMode,
     trafficSubMode: rt.trafficSubMode,
+    freightSubMode: rt.freightSubMode,
     cityLevel: rt.state.city.level,
     wasteStatus: readCityWasteStatus(rt),
   });
@@ -196,6 +243,12 @@ function mountServiceViewUi(
       rt.mapView?.setTrafficSubMode(subMode);
       refreshServiceViewUi(rt);
     },
+    onSelectFreightSubMode: (subMode) => {
+      if (rt.freightSubMode === subMode) return;
+      rt.freightSubMode = subMode;
+      syncFreightOverlayToMap(rt);
+      refreshServiceViewUi(rt);
+    },
     onLockedSubMode: (requiredLevel) => {
       rt.buildHost?.showNotice(`Lv${String(requiredLevel)} 解锁`);
     },
@@ -235,6 +288,38 @@ function createPopulationViewController(
 function applyServiceViewToMap(rt: CityScreenRuntime): void {
   rt.mapView?.setDataView(rt.serviceViewMode, rt.serviceViewSubMode);
   rt.mapView?.setTrafficSubMode(rt.trafficSubMode);
+  syncFreightOverlayToMap(rt);
+}
+
+function applyServiceViewFrozenOptions(
+  rt: CityScreenRuntime,
+  options: ServiceDataViewOpenOptions,
+): void {
+  const { mapView } = rt;
+  if (!mapView) return;
+  if (options.frozenTimeMs !== undefined) {
+    mapView.setServiceOverlayFrozenTime(options.frozenTimeMs);
+  }
+  if (options.freightAnimationPhase !== undefined) {
+    mapView.setFreightAnimationPhase(options.freightAnimationPhase);
+  }
+}
+
+function applyOpenServiceViewOptions(
+  rt: CityScreenRuntime,
+  mode: ActiveServiceDataViewMode,
+  options: ServiceDataViewOpenOptions,
+): void {
+  const source = options.source ?? 'map';
+  rt.serviceViewMode = mode;
+  rt.serviceViewSubMode =
+    options.serviceSubMode ?? (mode === 'service' ? 'police' : rt.serviceViewSubMode);
+  rt.trafficSubMode = options.trafficSubMode ?? 'all';
+  rt.freightSubMode = options.freightSubMode ?? 'all';
+  rt.serviceViewSource = source;
+  rt.freightReturnTileIndex = source === 'e2' ? (options.returnTileIndex ?? null) : null;
+  applyServiceViewToMap(rt);
+  applyServiceViewFrozenOptions(rt, options);
 }
 
 function createServiceDataViewController(
@@ -249,15 +334,8 @@ function createServiceDataViewController(
     open(mode, options = {}) {
       closeOther();
       dismissOverlaysForDataView(deps);
-      const { source = 'map', trafficSubMode = 'all', frozenTimeMs } = options;
-      rt.serviceViewMode = mode;
-      rt.serviceViewSubMode =
-        options.serviceSubMode ?? (mode === 'service' ? 'police' : rt.serviceViewSubMode);
-      rt.trafficSubMode = trafficSubMode;
-      rt.serviceViewSource = source;
       layers.hudLayer.visible = false;
-      applyServiceViewToMap(rt);
-      if (frozenTimeMs !== undefined) rt.mapView?.setServiceOverlayFrozenTime(frozenTimeMs);
+      applyOpenServiceViewOptions(rt, mode, options);
       rt.serviceViewUi ??= mountServiceViewUi(deps, close);
       refreshServiceViewUi(rt);
     },

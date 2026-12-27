@@ -72,7 +72,10 @@ import {
   type SyncController,
   type SyncStatusSnapshot,
 } from './sync-controller';
-import { extractMatchedThroughRoutePorts } from './trade-controller';
+import {
+  extractFreightBorderPortsFromPairs,
+  extractMatchedThroughRoutePorts,
+} from './trade-controller';
 
 export * from './start-flow-types';
 
@@ -360,10 +363,27 @@ function createActiveCitySession(
   coastal: boolean,
 ): ActiveCitySession {
   const saveManager = rt.syncController?.saveManager;
+  const border = createBorderController({
+    cityId: city.cityId,
+    session,
+    client: rt.client,
+    syncExecutor: rt.syncController ?? undefined,
+    storage: rt.storage,
+    getPlayerId: () => resolvePlayerId(rt),
+    getIsOnline: () => isCityOnline(rt, city.cityId),
+    initialPortsVersion: city.portsVersion,
+    initialRunningPort: city.runningPort,
+    saveManager,
+    now: () => serverNow(rt),
+    onServerError: (error) => {
+      handleCityControllerServerError(rt, city, error);
+    },
+  });
   const economy = createEconomyController({
     session,
     syncController: rt.syncController ?? undefined,
     saveManager,
+    getBorderPorts: () => extractFreightBorderPortsFromPairs(border.store.get().pairs),
     now: () => serverNow(rt),
   });
   const level = createLevelController({
@@ -390,22 +410,6 @@ function createActiveCitySession(
     },
   });
   const { mail, unsubMail } = attachCityMailController(rt, city, session);
-  const border = createBorderController({
-    cityId: city.cityId,
-    session,
-    client: rt.client,
-    syncExecutor: rt.syncController ?? undefined,
-    storage: rt.storage,
-    getPlayerId: () => resolvePlayerId(rt),
-    getIsOnline: () => isCityOnline(rt, city.cityId),
-    initialPortsVersion: city.portsVersion,
-    initialRunningPort: city.runningPort,
-    saveManager,
-    now: () => serverNow(rt),
-    onServerError: (error) => {
-      handleCityControllerServerError(rt, city, error);
-    },
-  });
   return { cityId: city.cityId, session, economy, level, mail, border, unsubMail };
 }
 

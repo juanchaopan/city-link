@@ -7,7 +7,7 @@ import type {
 } from '@city-link/sim';
 import { Container, Graphics } from 'pixi.js';
 import type { BorderController } from '../../game/border-controller';
-import type { ServiceViewSubMode } from '../../game/build-catalog';
+import type { FreightViewSubMode, ServiceViewSubMode } from '../../game/build-catalog';
 import type { EconomyController, EconomyOverlayCategory } from '../../game/economy-controller';
 import { computeGameClock, type GameClockSnapshot } from '../../game/game-clock';
 import type { LevelController } from '../../game/level-controller';
@@ -61,6 +61,8 @@ export interface CityScreenRuntime {
   serviceViewMode: ActiveServiceDataViewMode | 'none';
   serviceViewSubMode: ServiceViewSubMode;
   trafficSubMode: TrafficSubMode;
+  freightSubMode: FreightViewSubMode;
+  freightReturnTileIndex: number | null;
   serviceViewSource: DataViewEntrySource;
   serviceViewUi: ServiceViewHandle | null;
   economyViewCategory: EconomyOverlayCategory | null;
@@ -148,6 +150,8 @@ export function createCityScreenRuntime(
     serviceViewMode: 'none',
     serviceViewSubMode: 'police',
     trafficSubMode: 'all',
+    freightSubMode: 'all',
+    freightReturnTileIndex: null,
     serviceViewSource: 'map',
     serviceViewUi: null,
     economyViewCategory: null,
