@@ -216,9 +216,10 @@ describe('入口路由与滑窗限流、维护模式', () => {
     expect(enterSpy).not.toHaveBeenCalled();
   });
 
-  it('协议版本过旧返回 CLIENT_OUTDATED，配置版本过旧返回 CONFIG_OUTDATED', async () => {
+  it('协议版本过旧返回 CLIENT_OUTDATED，高于当前版本返回 BAD_REQUEST，配置版本过旧返回 CONFIG_OUTDATED', async () => {
     const handle = createRouter(createStubServices());
     const oldProtocol = MIN_PROTOCOL_VERSION - 1;
+    const futureProtocol = PROTOCOL_VERSION + 1;
 
     await expect(
       handle({ action: 'ping', protocolVersion: oldProtocol }, caller),
@@ -226,6 +227,9 @@ describe('入口路由与滑窗限流、维护模式', () => {
     await expect(
       handle({ action: 'removed', protocolVersion: oldProtocol }, caller),
     ).resolves.toMatchObject({ ok: false, code: 'CLIENT_OUTDATED' });
+    await expect(
+      handle({ action: 'ping', protocolVersion: futureProtocol }, caller),
+    ).resolves.toMatchObject({ ok: false, code: 'BAD_REQUEST' });
 
     const services = createStubServices();
     services.ops.checkConfigVersion = () => {

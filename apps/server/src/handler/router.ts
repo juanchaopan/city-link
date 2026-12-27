@@ -6,6 +6,7 @@ import {
   gameRequestSchema,
   type GameRequest,
   type GameResponse,
+  isSupportedProtocolVersion,
   type MaintenanceStatus,
   MAX_SYNC_REQUEST_BYTES,
   MAX_SYNC_RESPONSE_BYTES,
@@ -422,6 +423,9 @@ export function createRouter(services: Services): GameHandler {
     if (!envelope.success) return failure('BAD_REQUEST', caller);
     if (envelope.data.protocolVersion < MIN_PROTOCOL_VERSION) {
       return failure('CLIENT_OUTDATED', caller);
+    }
+    if (!isSupportedProtocolVersion(envelope.data.protocolVersion)) {
+      return failure('BAD_REQUEST', caller);
     }
     if (exceedsSyncRequestLimit(event)) {
       return failure('BAD_REQUEST', caller);

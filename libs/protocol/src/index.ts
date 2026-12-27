@@ -183,6 +183,10 @@ export {
   immediateOpStatusSchema,
   immediateOpTypeSchema,
   MAX_CREDIT_LIST_LIMIT,
+  MAX_REGION_RESULT_MAIN_DESTINATIONS,
+  MAX_REGION_RESULT_PORTS,
+  MAX_REGION_RESULT_TIER_KEYS,
+  MAX_REGION_RESULT_TRANSIT_FLOWS,
   MAX_SYNC_REQUEST_BYTES,
   MAX_SYNC_RESPONSE_BYTES,
   MAX_TRANSIT_LINE_NUMBER,
@@ -192,7 +196,11 @@ export {
   objectStatusSchema,
   offlineClaimSummarySchema,
   policyTierSchema,
+  regionResultPortKindSchema,
+  regionResultPortMetricSchema,
   regionResultSummarySchema,
+  regionResultTransitFlowSchema,
+  regionResultTransitModeSchema,
   roadGradeSchema,
   saveHeaderSchema,
   syncBuildingSchema,
@@ -207,6 +215,7 @@ export {
   taxByClassSchema,
   taxRateByClassSchema,
   throughRouteCongestionItemSchema,
+  tierSaleRateEntrySchema,
   transitModeSchema,
   zonePatchSchema,
   zoneTypeSchema,
@@ -234,7 +243,11 @@ export {
   type ObjectStatus,
   type OfflineClaimSummary,
   type PolicyTier,
+  type RegionResultPortKind,
+  type RegionResultPortMetric,
   type RegionResultSummary,
+  type RegionResultTransitFlow,
+  type RegionResultTransitMode,
   type RoadGrade,
   type SaveHeader,
   type SyncBuilding,
@@ -249,14 +262,22 @@ export {
   type TaxByClass,
   type TaxRateByClass,
   type ThroughRouteCongestionItem,
+  type TierSaleRateEntry,
   type TransitMode,
   type ZonePatch,
   type ZoneType,
 } from './sync';
 
 /** 当前协议版本。服务端兼容当前和上一版，更旧的客户端要提示更新。 */
-export const PROTOCOL_VERSION = 10;
-export const MIN_PROTOCOL_VERSION = 9;
+export const PROTOCOL_VERSION = 11;
+export const MIN_PROTOCOL_VERSION = 10;
+
+/** 判断请求协议版本是否位于服务端兼容窗口 [MIN_PROTOCOL_VERSION, PROTOCOL_VERSION] 内。 */
+export function isSupportedProtocolVersion(version: number): boolean {
+  return (
+    Number.isInteger(version) && version >= MIN_PROTOCOL_VERSION && version <= PROTOCOL_VERSION
+  );
+}
 
 /** 当前生效的隐私保护指引版本，条款更新时递增。 */
 export const REQUIRED_PRIVACY_VERSION = 1;
