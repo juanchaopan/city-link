@@ -173,7 +173,7 @@
   3. 引导结束（暴露统一入口，供 #41 调用）；
   4. 收下离线收益（暴露统一入口，供 #38 调用）；
   - 设置页手动再授权（供 #39 复用同一入口）。
-- **额度存储（`wx_notify_quota`）**：`_id = ${playerId}_${template}`（`template ∈ {'border_deadline', 'bankrupt_deadline'}`），字段 `player_id`、`template`、`remaining`、`last_sent_beijing_date`（`YYYYMMDD`）、`updated_at`。
+- **额度存储（`wx_notify_quota`）**：`_id = ${playerId}_${template}`（`template ∈ {'border_deadline', 'bankrupt_deadline'}`），字段 `player_id`、`template`、`remaining`、`last_sent_beijing_date`（`YYYYMMDD`）、`openid_enc`（AES-256-GCM 密文，密钥由既有环境变量 `OPENID_HASH_SALT` 经域隔离 SHA-256 派生，绝不落库明文 `openid`；仅在 `tick` 发送瞬间内存解密，额度归零、发送失败清零或账号注销时立即置空）、`updated_at`。
 - **每小时通知任务（`tick` 北京时间小时游标幂等）**：
   - 扫描 `border_pair.next_due_at <= now + 7d` 中 `state === 'running'` 的线头期限，以及 `city.bankrupt_deadline != null && city.bankrupt_deadline <= now + 12h` 的破产保护；
   - 线头提醒触发日：第 1 天（已过 `>= 0h`、`notified < 1`）、第 3 天（已过 `>= 48h`、`notified < 3`）、第 6 天（已过 `>= 120h`、`notified < 6`）；

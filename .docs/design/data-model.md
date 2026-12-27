@@ -59,7 +59,7 @@ erDiagram
 | 表 | 主要字段 | 说明 |
 |---|---|---|
 | player | id、kind、nickname、avatar_id、name_status、privacy_version、privacy_agreed_at、created_at、last_online_at、status、city_id、city_count、levels_rewarded、guide_connect_done | id 自动编号；kind：真人、机器人，统计和费用报表排除机器人；avatar_id 是系统动物头像（1..12）；nickname 默认城市名，name_status：待审、通过、默认名；privacy_version 和 privacy_agreed_at 记同意过的隐私指引版本与时间，版本升级后重弹 L2；last_online_at 按玩家记，北京时间日期变了才写，30 天规则和历史城市的 180 天规则看它；status：正常、受限（异常账号不参与贸易）、注销中；city_id 是正在经营的城市，没有时为空；levels_rewarded 记这个玩家领过哪几级的升级奖励，开新城不清；guide_connect_done 记“去接上”的一步引导做过没有，按玩家只做一次 |
-| player_openid | id、player_id | _id 是 openid 加盐的哈希，openid 本身不存、不发给客户端；进入游戏时按它找玩家，没有就在一个事务里建 player 和它，两台设备同时第一次进入时撞 _id 的一方改为重读；注销时删掉，再来就是新玩家 |
+| player_openid | id、player_id | _id 是 openid 加盐的哈希，openid 明文不存、不发给客户端（定时发订阅通知仅在 `wx_notify_quota.openid_enc` 暂存 AES-256-GCM 密文，额度用完即清空，见第 13 节与 ADR-0022）；进入游戏时按它找玩家，没有就在一个事务里建 player 和它，两台设备同时第一次进入时撞 _id 的一方改为重读；注销时删掉，再来就是新玩家 |
 | city | 见下表 | 一座城市一条记录；一个玩家同一时刻只有一座 status 是在用，其余是历史城市 |
 | slot_offer | id、player_id、slot_id、offered_at、expires_at、via_ad_grant_id、chosen | 开局和换位置时给玩家看过的位置。开局分配：按 (free, order_key) 取前 10 条，跳过别人有效的留位，取第一个；换位置：从顺序最前面的约 4 个空位里按 terrain_score 加权抽（开新城不加权）。开局分到的和换出来的都写 slot.held_by 留 30 分钟，只留最近 3 个，算进每人 3 个留位的上限；玩家可以免费切回这几个里还留着的。挑中时对 slot.city_id 做条件更新，已被占就自动免费换成下一个空位 |
 | friendship | player_a、player_b、status、requested_by、source、requested_at、decided_at | player_a < player_b；status：待同意、已是好友、已拒绝；source：邀请或申请；拒绝后 7 天内不能再申请；机器人收到申请后过一段随机时间自动同意 |
@@ -356,7 +356,7 @@ building 的字段：
 | 表 | 主要字段 | 说明 |
 |---|---|---|
 | mail | id、player_id、city_id、category、kind、payload、created_at、read_at、resolved_at、expires_at | 只放跨玩家和服务端产生的信。category：通知、待处理；kind 和 payload：线头（border_pair 编号、kind、侧）、邻居接好了、邻居拆了、邻居结束了、新邻居入住、旧线头开始算请求、保护期明天结束、好友申请（player）、升级奖励（level）、公告（文本）。按 player_id 查；写信时给收信玩家当前城市的 city_inbox.mail_version 加一，没有城市的玩家进入游戏时直接读；线头这一类的 _id 是 border_pair 编号 + 侧 + kind，同一个接口同一侧同一种线头始终是同一封：期限开始时生成，接好就自动解决，期限反复开始又清掉时原地更新；城市结束清理该城接口时将旧城线头信标为已解决并清空归属（或删除），位置换新主人且同一接口再次开始期限时原地覆写 `player_id`、`city_id`、`payload`、`created_at` 并清空 `read_at`、`resolved_at`、`expires_at`；待处理和未领取的不过期，其余已读、已解决的 30 天后删。本城的完工、资金为负、破产保护只存在手机上 |
-| wx_notify_quota | player_id、template、remaining、updated_at | 订阅消息多为一次性授权，记剩余次数；在玩家点按钮的时刻请求（引导结束、领升级奖励、第一次造码头或货运站、收下离线收益），攒几次。每小时的通知任务按 border_pair.next_due_at 查出 7 天内要处理的接口、按 city.bankrupt_deadline 查快到期的破产保护，读各侧的 deadline 和 notified 决定发不发，每玩家每天只发最早的一件；额度只剩一次时留给线头期限的第 6 天；发送失败按额度用完处理 |
+| wx_notify_quota | player_id、template、remaining、last_sent_beijing_date、openid_enc、updated_at | 订阅消息多为一次性授权，记剩余次数；在玩家点按钮的时刻请求（引导结束、领升级奖励、第一次造码头或货运站、收下离线收益），攒几次。`openid_enc` 仅以 AES-256-GCM 密文暂存（密钥由 `OPENID_HASH_SALT` 派生，严禁明文落库），仅在 `tick` 发送瞬间内存解密，额度归零、发送失败清零或注销时立即清空（ADR-0022）。每小时的通知任务按 border_pair.next_due_at 查出 7 天内要处理的接口、按 city.bankrupt_deadline 查快到期的破产保护，读各侧的 deadline 和 notified 决定发不发，每玩家每天只发最早的一件；额度只剩一次时留给线头期限的第 6 天；发送失败按额度用完处理 |
 
 ## 14. 更新节拍
 
@@ -445,4 +445,4 @@ building 的字段：
 | sync_audit | `city_id_game_date` | |
 | ops_switch | `key` | |
 
-Last changed: #76 (2026-12-25)
+Last changed: #35 (2026-12-26)
