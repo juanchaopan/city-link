@@ -64,7 +64,13 @@ describe('TerrainViewCache', () => {
     expect(view.surface.length).toBe(MAP_SIZE * MAP_SIZE);
     expect(view.heights[10 * (MAP_SIZE + 1) + 10]).toBe(2);
     expect(view.surface[riverIdx]).toBe(WATER_RIVER);
-    expect(Object.keys(view).sort()).toEqual(['heights', 'size', 'surface']);
+    expect(Object.keys(view).sort()).toEqual([
+      'coastal',
+      'heights',
+      'navigableBits',
+      'size',
+      'surface',
+    ]);
   });
 
   it('同 terrainFileId 命中缓存零重复读取与解压，并按 LRU 淘汰最久未用项', async () => {

@@ -7,6 +7,7 @@ import type {
   SyncRoadSegment,
   SyncTransitLine,
 } from '@city-link/protocol';
+import { normalizeTransportHubSubtype } from './facility-catalog';
 import { encodeRoadLevelCode } from './road-geometry';
 import { isZoneUndoWindowConstruction } from './sync-construction-cancel';
 import type { HeldUpgrades } from './sync-held-upgrades';
@@ -31,7 +32,12 @@ function isSettledFacilityUpgrade(
 ): boolean {
   if (c.kind !== 'upgrade') return false;
   const obj = objectsMap.get(c.objectId);
-  return obj?.status === 'active' && obj.level === c.toLevel;
+  if (obj?.status !== 'active') return false;
+  if (obj.level === c.toLevel) return true;
+  return (
+    obj.kind === 'transport_facility' &&
+    normalizeTransportHubSubtype(obj.subtype, obj.level) === 'internationalAirport'
+  );
 }
 
 function isSettledLineWork(

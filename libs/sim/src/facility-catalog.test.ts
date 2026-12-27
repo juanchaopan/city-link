@@ -36,8 +36,8 @@ function setTileFlatHeight(terrain: SimTerrainView, x: number, y: number, h: num
 describe('facility-catalog', () => {
   it('统一编码全部 5 种公共服务、6×3 水电燃气厂、垃圾、公园与 30 座奖励建筑并全部源自 BalanceConfig', () => {
     const all = listCatalogFacilities(BALANCE_CONFIG_V1);
-    // 5 public + 18 utility + 1 waste + 1 park + 30 reward = 55
-    expect(all).toHaveLength(55);
+    // 5 public + 18 utility + 1 waste + 1 park + 4 transport hubs + 30 reward = 59
+    expect(all).toHaveLength(59);
 
     const police = getFacilitySpec('public_service', 'police_station', 1, BALANCE_CONFIG_V1);
     expect(police).toMatchObject({

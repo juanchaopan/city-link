@@ -19,12 +19,14 @@ import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import {
   getFacilitySpec,
+  getTransportHubUniqueGroup,
   getUtilityResourceCategory,
   hasCentralParkEmptyLand,
   isFacilityClimateAllowed,
   isRectCenterCoveredByCircle,
   isTileCenterCoveredByCircle,
   normalizePublicServiceSubtype,
+  normalizeTransportHubSubtype,
   normalizeUtilityPlantSubtype,
   validateFacilityTerrain,
 } from './facility-catalog';
@@ -32,6 +34,7 @@ import type {
   FacilityFootprintRect,
   FacilitySpec,
   FacilityTerrainErrorCode,
+  TransportHubUniqueGroup,
   UtilityResourceCategory,
 } from './facility-catalog';
 import { ceilDiv, clampInt, mulDivCeil, mulDivFloor } from './fixed-math';
@@ -83,7 +86,7 @@ export type PlaceFacilityMode = 'build' | 'upgrade_level' | 'downgrade_level' | 
 
 /** 定点放置设施输入参数。 */
 export interface PlaceFacilityInput {
-  readonly kind: 'public_service' | 'utility_plant' | 'reward_building';
+  readonly kind: 'public_service' | 'utility_plant' | 'reward_building' | 'transport_facility';
   readonly subtype: string;
   readonly level?: number;
   readonly anchorX: number;
@@ -97,6 +100,8 @@ export type PlaceFacilityErrorCode =
   | 'LEVEL_LOCKED'
   | 'CLIMATE_LOCKED'
   | 'REWARD_ALREADY_BUILT'
+  | 'HUB_LIMIT_REACHED'
+  | 'NEEDS_ROAD_ADJACENCY'
   | 'TERRAIN_INVALID'
   | 'BLOCKED_BY_ROUNDABOUT'
   | 'BLOCKED_BY_ROAD_OR_RAIL'
@@ -419,6 +424,38 @@ function hasExistingReward(state: CitySimState, rewardId: string): boolean {
   return false;
 }
 
+function findExistingHubInGroup(
+  state: CitySimState,
+  group: TransportHubUniqueGroup,
+): SyncFacilityObject | undefined {
+  for (const fac of state.facilities.values()) {
+    if (fac.kind !== 'transport_facility' || fac.status === 'demolishing') continue;
+    const key = normalizeTransportHubSubtype(fac.subtype, fac.level);
+    if (key && getTransportHubUniqueGroup(key) === group) {
+      return fac;
+    }
+  }
+  return undefined;
+}
+
+function isHubGroupLimitBlocked(
+  state: CitySimState,
+  spec: FacilitySpec,
+  rect: FacilityFootprintRect,
+): boolean {
+  if (!spec.hubUniqueGroup) return false;
+  const existing = findExistingHubInGroup(state, spec.hubUniqueGroup);
+  if (!existing) return false;
+  if (
+    spec.canonicalSubtype === 'internationalAirport' &&
+    normalizeTransportHubSubtype(existing.subtype, existing.level) === 'domesticAirport' &&
+    rectsOverlap(rect, existing)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function hasRoadOrRailInRect(state: CitySimState, rect: FacilityFootprintRect): boolean {
   for (let dy = 0; dy < rect.depth; dy++) {
     const row = (rect.anchorY + dy) * SIM_MAP_SIZE;
@@ -518,6 +555,33 @@ function resolveUtilityReplacement(
   };
 }
 
+function resolveHubAirportUpgrade(
+  existing: SyncFacilityObject,
+  spec: FacilitySpec,
+  config: BalanceConfig,
+): PlantOverlapCheck {
+  if (
+    existing.kind !== 'transport_facility' ||
+    spec.canonicalSubtype !== 'internationalAirport' ||
+    normalizeTransportHubSubtype(existing.subtype, existing.level) !== 'domesticAirport'
+  ) {
+    return { ok: false, errorCode: 'BLOCKED_BY_FACILITY' };
+  }
+  if (existing.status !== 'active') {
+    return { ok: false, errorCode: 'PLANT_BUSY' };
+  }
+  const fromCost = getFacilityBuildCost(existing, config);
+  const diffCost = Math.max(0, spec.buildCost - fromCost);
+  return {
+    ok: true,
+    mode: 'upgrade_level',
+    replacedFacilityId: existing.id,
+    facilityCost: diffCost,
+    baseDurationSec: spec.constructionSec,
+    isDowngradeNoRefund: false,
+  };
+}
+
 function resolveFacilityOverlap(
   state: CitySimState,
   spec: FacilitySpec,
@@ -537,7 +601,7 @@ function resolveFacilityOverlap(
       isDowngradeNoRefund: false,
     };
   }
-  if (spec.kind !== 'utility_plant' || overlapIds.length > 1) {
+  if (overlapIds.length > 1) {
     return { ok: false, errorCode: 'BLOCKED_BY_FACILITY' };
   }
   const existing = state.facilities.get(overlapIds[0] ?? 0);
@@ -545,7 +609,13 @@ function resolveFacilityOverlap(
   if (hasPendingUpgradeOverlap(state, rect, existing.id)) {
     return { ok: false, errorCode: 'BLOCKED_BY_FACILITY' };
   }
-  return resolveUtilityReplacement(existing, spec, config);
+  if (spec.kind === 'utility_plant') {
+    return resolveUtilityReplacement(existing, spec, config);
+  }
+  if (spec.kind === 'transport_facility') {
+    return resolveHubAirportUpgrade(existing, spec, config);
+  }
+  return { ok: false, errorCode: 'BLOCKED_BY_FACILITY' };
 }
 
 function collectRectForestAndBuildings(
@@ -599,8 +669,11 @@ function checkPlaceSpecPrerequisites(
   if (!isFacilityClimateAllowed(spec.climate, input.cityClimate)) {
     return { ok: false, preview: makeInvalidPlacePreview('CLIMATE_LOCKED', { spec, rect }) };
   }
-  if (spec.maxCountPerCity === 1 && hasExistingReward(state, spec.canonicalSubtype)) {
+  if (spec.kind === 'reward_building' && hasExistingReward(state, spec.canonicalSubtype)) {
     return { ok: false, preview: makeInvalidPlacePreview('REWARD_ALREADY_BUILT', { spec, rect }) };
+  }
+  if (isHubGroupLimitBlocked(state, spec, rect)) {
+    return { ok: false, preview: makeInvalidPlacePreview('HUB_LIMIT_REACHED', { spec, rect }) };
   }
   return { ok: true, spec, rect };
 }
@@ -687,6 +760,9 @@ export function previewPlaceFacility(
     });
   }
   ensureRoadGraphFresh(state, config);
+  if (spec.requiresRoadAdjacency && !isFacilityConnectedToRoad(state, rect, config)) {
+    return makeInvalidPlacePreview('NEEDS_ROAD_ADJACENCY', { spec, rect });
+  }
   const obstacle = findPlaceObstacle(state, spec, rect);
   if (obstacle) return makeInvalidPlacePreview(obstacle, { spec, rect });
   const overlap = resolveFacilityOverlap(state, spec, rect, config);

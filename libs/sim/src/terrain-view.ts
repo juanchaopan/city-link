@@ -65,6 +65,10 @@ export interface SimTerrainView {
   readonly size: number;
   readonly heights: Uint8Array;
   readonly surface: Uint8Array;
+  /** 可选：LSB-first 通航河道位图（与 `TerrainData.navigableBits` 逐位一致）。 */
+  readonly navigableBits?: Uint8Array;
+  /** 可选：所在位置是否为沿海城市（与 `TerrainHeader.flags.coastal` 一致）。 */
+  readonly coastal?: boolean;
 }
 
 /** 单个地块的四角高度与相对掩码信息。 */
@@ -143,6 +147,11 @@ export function isWaterSurface(surfaceByte: number): boolean {
 /** 判断地表字节是否为河流格。 */
 export function isRiverSurface(surfaceByte: number): boolean {
   return decodeTerrainWater(surfaceByte) === TERRAIN_SURFACE.RIVER;
+}
+
+/** 判断地表字节是否为海洋格。 */
+export function isSeaSurface(surfaceByte: number): boolean {
+  return decodeTerrainWater(surfaceByte) === TERRAIN_SURFACE.SEA;
 }
 
 /** 判断地表字节是否为湖泊或海洋格（严禁架桥）。 */
@@ -318,6 +327,30 @@ export function isRiverAt(terrain: SimTerrainView, tileIdx: number): boolean {
 export function isLakeOrSeaAt(terrain: SimTerrainView, tileIdx: number): boolean {
   if (tileIdx < 0 || tileIdx >= terrain.surface.length) return false;
   return isLakeOrSeaSurface(surfaceAt(terrain, tileIdx));
+}
+
+/** 按格索引判断是否为海洋格。 */
+export function isSeaAt(terrain: SimTerrainView, tileIdx: number): boolean {
+  if (tileIdx < 0 || tileIdx >= terrain.surface.length) return false;
+  return isSeaSurface(surfaceAt(terrain, tileIdx));
+}
+
+/** 按格索引判断是否为通航河格（提供 `navigableBits` 时严格按位图判定，缺省回退至河流格）。 */
+export function isNavigableRiverAt(terrain: SimTerrainView, tileIdx: number): boolean {
+  if (!isRiverAt(terrain, tileIdx)) return false;
+  if (!terrain.navigableBits) return true;
+  const byteIdx = tileIdx >> 3;
+  if (byteIdx >= terrain.navigableBits.length) return false;
+  return ((terrain.navigableBits[byteIdx] ?? 0) & (1 << (tileIdx & 7))) !== 0;
+}
+
+/** 判断城市地形是否为沿海城市（优先读取显式 `coastal` 标志，缺省扫描海面格）。 */
+export function isCoastalTerrain(terrain: SimTerrainView): boolean {
+  if (terrain.coastal !== undefined) return terrain.coastal;
+  for (const byte of terrain.surface) {
+    if (isSeaSurface(byte)) return true;
+  }
+  return false;
 }
 
 /** 查询指定格在已清森林位图（LSB-first）中是否已被清除。 */

@@ -12,6 +12,7 @@ import type {
   SyncRoadSegment,
 } from '@city-link/protocol';
 import { encodeZoneType } from './codec-sections';
+import { normalizeTransportHubSubtype } from './facility-catalog';
 import type { FacilityFootprintRect } from './facility-catalog';
 import { ceilDiv, mulDivFloor } from './fixed-math';
 import { isIntersectionConversion } from './intersection-works';
@@ -171,7 +172,11 @@ function canRollbackCompletedPlantUpgrade(
   ctx: ConstructionsCancelContext,
 ): rollback is VerifiedFacilityUpgradeRollback {
   if (rollback?.facilityId !== obj.id) return false;
-  if (obj.status !== 'active' || obj.kind !== 'utility_plant') return false;
+  const isRollbackableKind =
+    obj.kind === 'utility_plant' ||
+    (obj.kind === 'transport_facility' &&
+      normalizeTransportHubSubtype(rollback.fromSubtype, rollback.fromLevel) === 'domesticAirport');
+  if (obj.status !== 'active' || !isRollbackableKind) return false;
   if (!canStillUndo(prev, ctx)) return false;
   if (obj.level !== prev.toLevel) return false;
   return !doesRectOverlapOtherFacility(ctx.objectsMap, obj.id, {

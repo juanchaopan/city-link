@@ -16,6 +16,8 @@ export function decodeTerrainView(bytes: Uint8Array): SimTerrainView {
     size: decoded.header.mapSize,
     heights: decoded.heights,
     surface: decoded.surface,
+    navigableBits: decoded.navigableBits,
+    coastal: decoded.header.flags.coastal,
   };
 }
 

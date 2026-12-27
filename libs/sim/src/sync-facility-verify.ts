@@ -16,9 +16,11 @@ import type {
 import type { BalanceConfig } from './config/types';
 import {
   getFacilitySpec,
+  getTransportHubUniqueGroup,
   getUtilityResourceCategory,
   isFacilityClimateAllowed,
   normalizeFacilitySubtype,
+  normalizeTransportHubSubtype,
   normalizeUtilityPlantSubtype,
   validateFacilityTerrain,
 } from './facility-catalog';
@@ -26,6 +28,7 @@ import type {
   FacilityFootprintRect,
   FacilitySpec,
   FacilityTerrainBatchCache,
+  TransportHubUniqueGroup,
   UtilityPlantKey,
 } from './facility-catalog';
 import { mulDivCeil } from './fixed-math';
@@ -107,6 +110,44 @@ function hasDuplicateRewardBuilding(
   for (const other of objectsMap.values()) {
     if (other.id !== raw.id && other.kind === 'reward_building' && other.subtype === raw.subtype) {
       return true;
+    }
+  }
+  return false;
+}
+
+function hasDuplicateHubInGroup(
+  objectsMap: ReadonlyMap<number, SyncFacilityObject>,
+  raw: SyncFacilityObject,
+  group: TransportHubUniqueGroup,
+): boolean {
+  for (const other of objectsMap.values()) {
+    if (other.id === raw.id || other.kind !== 'transport_facility') continue;
+    if (other.status === 'demolishing') continue;
+    const key = normalizeTransportHubSubtype(other.subtype, other.level);
+    if (key && getTransportHubUniqueGroup(key) === group) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isTileOrthogonallyAdjacentToRect(tile: number, rect: FacilityFootprintRect): boolean {
+  const x = tile & 255;
+  const y = tile >> 8;
+  const inX = x >= rect.anchorX && x < rect.anchorX + rect.width;
+  const inY = y >= rect.anchorY && y < rect.anchorY + rect.depth;
+  if (inX && (y === rect.anchorY - 1 || y === rect.anchorY + rect.depth)) return true;
+  return inY && (x === rect.anchorX - 1 || x === rect.anchorX + rect.width);
+}
+
+function hasAdjacentNormalRoad(
+  roadsMap: ReadonlyMap<number, SyncRoadSegment>,
+  rect: FacilityFootprintRect,
+): boolean {
+  for (const road of roadsMap.values()) {
+    if (road.grade === 'highway' || road.elevated) continue;
+    for (const tile of road.tiles) {
+      if (isTileOrthogonallyAdjacentToRect(tile, rect)) return true;
     }
   }
   return false;
@@ -203,6 +244,20 @@ function isCentralParkLandOccupied(raw: SyncFacilityObject, ctx: FacilityVerifyC
   return hasNonZeroByteInRect(ctx.centralParkObstacleBitmap, raw);
 }
 
+function hasUniqueLimitConflict(
+  raw: SyncFacilityObject,
+  spec: FacilitySpec,
+  objectsMap: ReadonlyMap<number, SyncFacilityObject>,
+): boolean {
+  if (spec.kind === 'reward_building' && spec.maxCountPerCity === 1) {
+    return hasDuplicateRewardBuilding(objectsMap, raw);
+  }
+  if (spec.hubUniqueGroup) {
+    return hasDuplicateHubInGroup(objectsMap, raw, spec.hubUniqueGroup);
+  }
+  return false;
+}
+
 function checkCatalogMetadata(
   raw: SyncFacilityObject,
   spec: FacilitySpec,
@@ -216,11 +271,7 @@ function checkCatalogMetadata(
   const footprintMismatch =
     spec.footprint !== null &&
     (raw.width !== spec.footprint.width || raw.depth !== spec.footprint.depth);
-  if (footprintMismatch) {
-    clips.add('FACILITY_REJECTED');
-    return false;
-  }
-  if (spec.maxCountPerCity === 1 && hasDuplicateRewardBuilding(ctx.objectsMap, raw)) {
+  if (footprintMismatch || hasUniqueLimitConflict(raw, spec, ctx.objectsMap)) {
     clips.add('FACILITY_REJECTED');
     return false;
   }
@@ -237,6 +288,10 @@ function checkCatalogTerrainAndEmptyLand(
   ctx: FacilityVerifyContext,
   clips: FacilityClipSink,
 ): boolean {
+  if (spec.requiresRoadAdjacency && !hasAdjacentNormalRoad(ctx.roadsMap, raw)) {
+    clips.add('FACILITY_TERRAIN_INVALID');
+    return false;
+  }
   if (
     ctx.terrain &&
     !validateFacilityTerrain(ctx.terrain, raw, spec.terrainRule, ctx.config, ctx.terrainBatchCache)
@@ -341,6 +396,17 @@ function classifyUtilityPlantMutation(
   return 'morphed';
 }
 
+function classifyAirportUpgradeMutation(
+  raw: SyncFacilityObject,
+  prev: SyncFacilityObject,
+): FacilityMutationKind | undefined {
+  const prevHub = normalizeTransportHubSubtype(prev.subtype, prev.level);
+  const rawHub = normalizeTransportHubSubtype(raw.subtype, raw.level);
+  if (prevHub !== 'domesticAirport' || rawHub !== 'internationalAirport') return undefined;
+  if (!isObjectOperational(prev.status) || !rectsOverlap(raw, prev)) return 'rejected';
+  return 'upgrade';
+}
+
 function hasSameNormalizedSubtype(
   prev: SyncFacilityObject,
   raw: SyncFacilityObject,
@@ -351,6 +417,19 @@ function hasSameNormalizedSubtype(
   return prevNorm !== undefined ? prevNorm === rawNorm : prev.subtype === raw.subtype;
 }
 
+function classifySpecialFacilityMutation(
+  raw: SyncFacilityObject,
+  prev: SyncFacilityObject,
+): FacilityMutationKind | undefined {
+  if (prev.kind === 'utility_plant' && raw.kind === 'utility_plant') {
+    return classifyUtilityPlantMutation(raw, prev);
+  }
+  if (prev.kind === 'transport_facility' && raw.kind === 'transport_facility') {
+    return classifyAirportUpgradeMutation(raw, prev);
+  }
+  return undefined;
+}
+
 /** 分类新上报设施相对既有同 ID 设施的变更类型（新造、升级、降级、同类换种类、跨类变形、未变或拒绝）。 */
 export function classifyFacilityMutation(
   raw: SyncFacilityObject,
@@ -358,9 +437,8 @@ export function classifyFacilityMutation(
   config: BalanceConfig,
 ): FacilityMutationKind {
   if (!prev) return 'new';
-  if (prev.kind === 'utility_plant' && raw.kind === 'utility_plant') {
-    return classifyUtilityPlantMutation(raw, prev);
-  }
+  const special = classifySpecialFacilityMutation(raw, prev);
+  if (special !== undefined) return special;
   if (prev.kind !== raw.kind || !hasSameNormalizedSubtype(prev, raw, config)) {
     return 'morphed';
   }
@@ -370,30 +448,57 @@ export function classifyFacilityMutation(
   return raw.level > prev.level ? 'upgrade' : 'unchanged';
 }
 
-/** 检查水电燃气厂目标等级是否对当前城市等级解锁（同资源类别存在任意已解锁厂即视为合法）。 */
+function isValidUtilityTier(level: number): boolean {
+  return Number.isSafeInteger(level) && level >= 1 && level <= 3;
+}
+
+/** 判断设施是否为国内机场向国际机场原地升级的目标合法性。 */
+export function isAirportUpgradeTargetUnlocked(
+  obj: SyncFacilityObject,
+  cityLevel: number,
+  config: BalanceConfig,
+): boolean {
+  if (obj.kind !== 'transport_facility') return false;
+  if (normalizeTransportHubSubtype(obj.subtype, obj.level) !== 'domesticAirport') return false;
+  const target = getFacilitySpec('transport_facility', 'internationalAirport', 2, config);
+  return target !== undefined && cityLevel >= target.unlockLevel;
+}
+
+/** 检查水电燃气厂或国内机场的升级目标等级是否对当前城市等级解锁。 */
 export function isUtilityUpgradeTargetLevelUnlocked(
   obj: SyncFacilityObject,
   toLevel: number,
   cityLevel: number,
   config: BalanceConfig,
 ): boolean {
-  if (
-    obj.kind !== 'utility_plant' ||
-    !Number.isSafeInteger(toLevel) ||
-    toLevel < 1 ||
-    toLevel > 3
-  ) {
-    return false;
+  if (isAirportUpgradeTargetUnlocked(obj, cityLevel, config)) {
+    return toLevel >= 1 && toLevel <= 2;
   }
-  const curKey = normalizeUtilityPlantSubtype(obj.subtype);
+  const curKey =
+    obj.kind === 'utility_plant' && isValidUtilityTier(toLevel)
+      ? normalizeUtilityPlantSubtype(obj.subtype)
+      : undefined;
   if (!curKey) return false;
   const category = getUtilityResourceCategory(curKey);
-  for (const key of ALL_UTILITY_PLANT_KEYS) {
-    if (getUtilityResourceCategory(key) !== category) continue;
+  return ALL_UTILITY_PLANT_KEYS.some((key) => {
+    if (getUtilityResourceCategory(key) !== category) return false;
     const spec = getFacilitySpec('utility_plant', key, toLevel, config);
-    if (spec && cityLevel >= spec.unlockLevel) return true;
-  }
-  return false;
+    return spec !== undefined && cityLevel >= spec.unlockLevel;
+  });
+}
+
+function computeBaselineAirportUpgradeMaxCost(
+  obj: SyncFacilityObject,
+  config: BalanceConfig,
+): { maxUpgradeCost: number; maxExpansionTiles: number } {
+  const target = getFacilitySpec('transport_facility', 'internationalAirport', 2, config);
+  const prevCost = getFacilityBuildCost(obj, config);
+  const prevArea = obj.width * obj.depth;
+  const nextArea = target?.footprint ? target.footprint.width * target.footprint.depth : prevArea;
+  return {
+    maxUpgradeCost: target ? Math.max(0, target.buildCost - prevCost) : 0,
+    maxExpansionTiles: Math.max(0, nextArea - prevArea),
+  };
 }
 
 function computeUtilityUpgradeCandidateCost(
@@ -407,17 +512,20 @@ function computeUtilityUpgradeCandidateCost(
   return toLevel > curLevel ? Math.max(0, costs.specCost - costs.prevCost) : 0;
 }
 
-/** 计算基线重建时在建水电燃气厂升级/换种类工单的权威最大合法造价与扩容格数上限。 */
+/** 计算基线重建时在建水电燃气厂或国内机场升级工单的权威最大合法造价与扩容格数上限。 */
 export function computeBaselineUtilityUpgradeMaxCost(
   obj: SyncFacilityObject,
   toLevel: number,
   cityLevel: number,
   config: BalanceConfig,
 ): { maxUpgradeCost: number; maxExpansionTiles: number } {
-  const curKey = normalizeUtilityPlantSubtype(obj.subtype);
-  if (!curKey || !Number.isSafeInteger(toLevel) || toLevel < 1 || toLevel > 3) {
-    return { maxUpgradeCost: 0, maxExpansionTiles: 0 };
+  if (isAirportUpgradeTargetUnlocked(obj, cityLevel, config)) {
+    return computeBaselineAirportUpgradeMaxCost(obj, config);
   }
+  const curKey = isValidUtilityTier(toLevel)
+    ? normalizeUtilityPlantSubtype(obj.subtype)
+    : undefined;
+  if (!curKey) return { maxUpgradeCost: 0, maxExpansionTiles: 0 };
   const category = getUtilityResourceCategory(curKey);
   const prevCost = getFacilityBuildCost(obj, config);
   const prevArea = obj.width * obj.depth;

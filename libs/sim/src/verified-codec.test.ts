@@ -104,6 +104,7 @@ function makeSampleVerifiedState(): VerifiedCityState {
     paidForestCredit: 0,
     zoneUndoWindows: [],
     facilityUpgradeRollbacks: [],
+    saleCapHistory: [],
   };
 }
 

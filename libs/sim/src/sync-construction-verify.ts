@@ -8,6 +8,7 @@ import type {
   SyncTransitLine,
 } from '@city-link/protocol';
 import type { BalanceConfig } from './config/types';
+import { normalizeTransportHubSubtype } from './facility-catalog';
 import type { FacilityFootprintRect } from './facility-catalog';
 import { ceilDiv, clampInt, mulDivCeil } from './fixed-math';
 import { isIntersectionConversion } from './intersection-works';
@@ -213,6 +214,12 @@ function resolveFacilityConstructionBaseSec(
   config: BalanceConfig,
 ): number {
   if (item.kind === 'upgrade' && item.toLevel > 0) {
+    if (
+      obj.kind === 'transport_facility' &&
+      normalizeTransportHubSubtype(obj.subtype, obj.level) === 'domesticAirport'
+    ) {
+      return config.time.constructionSec.internationalAirport;
+    }
     if (obj.kind === 'utility_plant' && item.toLevel > item.fromLevel && item.fromLevel >= 1) {
       return computeUtilityUpgradeMinDurationSec(obj, item.fromLevel, item.toLevel, config);
     }

@@ -90,6 +90,8 @@ const FACILITY_PLACE_ERROR_LABELS: Readonly<Record<PlaceFacilityErrorCode, strin
   CENTRAL_PARK_NEEDS_EMPTY_LAND: '中央公园须建在纯空地上',
   SAME_PLANT_AND_LEVEL: '该处已是同种类同级别厂',
   PLANT_BUSY: '旧厂正在施工或拆除中',
+  HUB_LIMIT_REACHED: '城里已建有该类交通枢纽',
+  NEEDS_ROAD_ADJACENCY: '须紧邻一条在用道路',
 };
 
 const FACILITY_TERRAIN_ERROR_LABELS: Readonly<Record<FacilityTerrainErrorCode, string>> = {
@@ -104,6 +106,9 @@ const FACILITY_TERRAIN_ERROR_LABELS: Readonly<Record<FacilityTerrainErrorCode, s
   NEEDS_MOUNTAIN_TILES: '须包含至少 6 格山地',
   NEEDS_LAKE: '须紧邻湖泊',
   NEEDS_SEA_OR_LARGE_LAKE: '须紧邻海或大湖',
+  NEEDS_NAVIGABLE_RIVER: '须紧邻通航河段',
+  NEEDS_COASTAL_CITY: '仅沿海城市可建造国际港',
+  NEEDS_SEA: '须紧邻海面',
 };
 
 const UNCONNECTED_HINT = '未连路（建成后需接路生效）';

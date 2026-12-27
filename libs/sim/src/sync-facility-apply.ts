@@ -10,7 +10,7 @@ import type {
   SyncRoadSegment,
 } from '@city-link/protocol';
 import type { BalanceConfig } from './config/types';
-import { createFacilityTerrainBatchCache } from './facility-catalog';
+import { createFacilityTerrainBatchCache, normalizeTransportHubSubtype } from './facility-catalog';
 import type { FacilityFootprintRect } from './facility-catalog';
 import { isObjectOperational } from './sync-costs';
 import {
@@ -354,6 +354,14 @@ function resolvePrematureUpgrade(
   return { status: 'upgrading', finishAt, keepPrevSpec: true };
 }
 
+function isBaselineUpgradeCapableFacility(raw: SyncFacilityObject): boolean {
+  if (raw.kind === 'utility_plant') return true;
+  return (
+    raw.kind === 'transport_facility' &&
+    normalizeTransportHubSubtype(raw.subtype, raw.level) === 'domesticAirport'
+  );
+}
+
 function resolvePrematureFacility(
   params: {
     raw: SyncFacilityObject;
@@ -374,7 +382,7 @@ function resolvePrematureFacility(
   }
   if (
     params.isBaselineUpgrading &&
-    params.raw.kind === 'utility_plant' &&
+    isBaselineUpgradeCapableFacility(params.raw) &&
     params.raw.status === 'upgrading'
   ) {
     return { status: 'upgrading', finishAt: params.finishAt, keepPrevSpec: false };
