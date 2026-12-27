@@ -1,9 +1,10 @@
 /** 火车站压着的铁轨：占地的两行里要有一行正好是连续、笔直的铁轨，沿长边穿过。预览和服务端核对共用。 */
 
+import { isValidBorderCell } from './border-rules';
 import type { FacilityFootprintRect } from './facility-catalog';
 import { tileEdgeKey } from './rail-network';
 import type { RailLayout } from './rail-network';
-import { tileIndexOf } from './terrain-view';
+import { tileIndexOf, tileXOf, tileYOf } from './terrain-view';
 
 /** 找车站铁轨要用的两份铁轨布局。 */
 export interface StationTrackLayouts {
@@ -56,4 +57,32 @@ export function findStationTrack(
   const [track] = trackRows;
   if (!track || trackRows.length > 1) return [];
   return isStraightActiveTrack(track, axisMask, layouts) ? track : [];
+}
+
+function isValidBorderStubTile(tile: number, mapSize: number): boolean {
+  const x = tileXOf(tile, mapSize);
+  const y = tileYOf(tile, mapSize);
+  const max = mapSize - 1;
+  const onX = x === 0 || x === max;
+  const onY = y === 0 || y === max;
+  if (onX === onY) return false;
+  return onY ? isValidBorderCell(x) : isValidBorderCell(y);
+}
+
+/**
+ * 判断 4×2 / 2×4 货运站矩形是否紧贴指定邻居铁路线头边界格且占地内无冲突铁轨，
+ * 满足时允许无城内直轨独立放置（G3 接邻居铁路线头）。
+ */
+export function isStandaloneBorderFreightStation(
+  rect: FacilityFootprintRect,
+  allRails: RailLayout,
+  allowedBorderStationTiles: ReadonlySet<number> | undefined,
+  mapSize: number,
+): boolean {
+  if (!allowedBorderStationTiles || allowedBorderStationTiles.size === 0) return false;
+  const tiles = listLengthwiseRows(rect, mapSize).flat();
+  if (tiles.some((tile) => allRails.dirMasks.has(tile))) return false;
+  return tiles.some(
+    (tile) => allowedBorderStationTiles.has(tile) && isValidBorderStubTile(tile, mapSize),
+  );
 }

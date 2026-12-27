@@ -34,6 +34,7 @@ import type {
   CityRepository,
   MailDoc,
   RunningPortRef,
+  RunningPortUpdate,
   VerifiedDataStorage,
 } from '../repository/city-repository';
 
@@ -44,12 +45,10 @@ export interface BorderSideEffects {
   lineHeadMail: { mail: MailDoc; recipientCityId: string } | null;
   resolveLineHeadMail: { mailId: string; cityId: string; nowMs: number } | null;
   noticeMail: { mail: MailDoc; recipientCityId: string } | null;
-  runningPortUpdate: {
-    targetCityId: string;
-    expectedRunningPort: RunningPortRef | null;
-    nextRunningPort: RunningPortRef | null;
-  } | null;
+  runningPortUpdate: RunningPortUpdate | null;
+  secondaryRunningPortUpdate?: RunningPortUpdate | null;
   promoteCityId: string | null;
+  secondaryPromoteCityId?: string | null;
 }
 
 export const EMPTY_BORDER_EFFECTS: BorderSideEffects = {
@@ -57,7 +56,9 @@ export const EMPTY_BORDER_EFFECTS: BorderSideEffects = {
   resolveLineHeadMail: null,
   noticeMail: null,
   runningPortUpdate: null,
+  secondaryRunningPortUpdate: null,
   promoteCityId: null,
+  secondaryPromoteCityId: null,
 };
 
 /** 校验玩家账号在用、城市归属本人且处于在用状态，返回该城市文档。 */
@@ -195,6 +196,14 @@ export async function computeNeighborAllowedCellRanges(params: {
   return { allowedCellRanges, otherKindCell };
 }
 
+/** 返回某侧线头/接线工程预计生效时刻：冻结在建接线取 connect_finish，其余取 head_since。 */
+export function resolveSideHeadReadyAt(sideDoc: BorderPortSideDoc): number | null {
+  if (sideDoc.state === 'frozen' && sideDoc.connect_finish != null) {
+    return sideDoc.connect_finish;
+  }
+  return sideDoc.head_since ?? null;
+}
+
 /** 对单侧接口执行 4 时刻起点判定（封装通用入参拼装）。 */
 export function evaluateSideDeadlineStart(params: {
   pairId: string;
@@ -211,7 +220,7 @@ export function evaluateSideDeadlineStart(params: {
     kind: params.kind,
     neighborHead: params.requesterDoc.head,
     since: params.targetDoc.since ?? params.nowMs,
-    neighborHeadSince: params.requesterDoc.head_since ?? null,
+    neighborHeadSince: resolveSideHeadReadyAt(params.requesterDoc),
     cityCreatedAt: params.targetCity.created_at,
     protectedUntil: params.targetCity.protected_until,
     xpLevelAt: params.targetCity.xp_level_at ?? [],
@@ -450,6 +459,19 @@ function buildConnectedEffects(params: {
   };
 }
 
+function markOtherWaitingIfEverConnected(
+  port: BorderPortDoc,
+  otherDoc: BorderPortSideDoc,
+  nowMs: number,
+): void {
+  if (otherDoc.matched) port.ever_connected = true;
+  if (!port.ever_connected || otherDoc.head !== 'none') return;
+  if (otherDoc.state === undefined || otherDoc.state === 'none') {
+    otherDoc.state = 'waiting';
+    otherDoc.since = nowMs;
+  }
+}
+
 /** 在已克隆的 port 上将指定侧切换为 `connected`，记录 `last_remaining` 与 `ever_connected` 并返回副作用。 */
 export function applyPortSideConnected(params: {
   pairId: string;
@@ -466,13 +488,12 @@ export function applyPortSideConnected(params: {
     params;
   const ourDoc = getSideDoc(port, side);
   const otherDoc = getSideDoc(port, otherSideOf(side));
-  const savedRemaining = computeSavedRemainingOnConnect(
+  ourDoc.last_remaining = computeSavedRemainingOnConnect(
     ourDoc.state ?? 'none',
     ourDoc.deadline ?? null,
     ourDoc.remaining ?? null,
     nowMs,
   );
-  if (savedRemaining !== null) ourDoc.last_remaining = savedRemaining;
   if (detectedHead && detectedHead !== 'none') ourDoc.head = detectedHead;
   ourDoc.matched = true;
   ourDoc.state = 'connected';
@@ -483,7 +504,7 @@ export function applyPortSideConnected(params: {
   ourDoc.remaining = null;
   ourDoc.connect_construction = null;
   ourDoc.connect_finish = null;
-  if (otherDoc.matched) port.ever_connected = true;
+  markOtherWaitingIfEverConnected(port, otherDoc, nowMs);
 
   return buildConnectedEffects({
     pairId,
@@ -497,16 +518,150 @@ export function applyPortSideConnected(params: {
   });
 }
 
-/** 将已克隆的 frozen 侧解冻恢复为 `running` 并按保留剩余时间重算期限（非 frozen 返回 false）。 */
-export function applyPortSideUnfrozen(sideDoc: BorderPortSideDoc, nowMs: number): boolean {
-  if (sideDoc.state !== 'frozen') return false;
-  sideDoc.state = 'running';
-  sideDoc.deadline = computeUnfreezeDeadline(sideDoc.remaining ?? null, nowMs);
+function clearFrozenFields(sideDoc: BorderPortSideDoc, clearHead: boolean): void {
   sideDoc.freeze_until = null;
   sideDoc.remaining = null;
   sideDoc.connect_construction = null;
   sideDoc.connect_finish = null;
-  return true;
+  if (clearHead) {
+    sideDoc.head = 'none';
+    sideDoc.head_since = null;
+    sideDoc.matched = false;
+  }
+}
+
+function clearUnrequestedFrozenSide(params: {
+  pairId: string;
+  kind: BorderPortKind;
+  side: 'a' | 'b';
+  ourDoc: BorderPortSideDoc;
+  city: CityDoc;
+  nowMs: number;
+}): BorderSideEffects {
+  const { pairId, kind, side, ourDoc, city, nowMs } = params;
+  ourDoc.state = 'none';
+  ourDoc.since = null;
+  ourDoc.deadline = null;
+  ourDoc.notified = 0;
+  const ref: RunningPortRef = { pairId, kind, side };
+  const clearRunning = isSameRunningPortRef(city.running_port, ref);
+  return {
+    ...EMPTY_BORDER_EFFECTS,
+    resolveLineHeadMail: { mailId: makeLineHeadMailId(pairId, side, kind), cityId: city.id, nowMs },
+    runningPortUpdate: clearRunning
+      ? { targetCityId: city.id, expectedRunningPort: city.running_port, nextRunningPort: null }
+      : null,
+    promoteCityId: clearRunning ? city.id : null,
+  };
+}
+
+function restoreRunningFromFrozen(params: {
+  pairId: string;
+  kind: BorderPortKind;
+  side: 'a' | 'b';
+  cell: number;
+  ourDoc: BorderPortSideDoc;
+  city: CityDoc;
+  savedRemaining: number;
+  nowMs: number;
+}): BorderSideEffects {
+  const { pairId, kind, side, cell, ourDoc, city, savedRemaining, nowMs } = params;
+  const ref: RunningPortRef = { pairId, kind, side };
+  if (city.running_port !== null && !isSameRunningPortRef(city.running_port, ref)) {
+    ourDoc.state = 'queued';
+    ourDoc.deadline = null;
+    return EMPTY_BORDER_EFFECTS;
+  }
+  ourDoc.state = 'running';
+  ourDoc.deadline = computeUnfreezeDeadline(savedRemaining, nowMs);
+  const needsRunningSet = city.running_port === null;
+  return {
+    ...EMPTY_BORDER_EFFECTS,
+    lineHeadMail: {
+      mail: buildLineHeadMail({
+        pairId,
+        targetSide: side,
+        kind,
+        cell,
+        deadline: ourDoc.deadline,
+        recipientCity: city,
+        nowMs,
+      }),
+      recipientCityId: city.id,
+    },
+    runningPortUpdate: needsRunningSet
+      ? { targetCityId: city.id, expectedRunningPort: null, nextRunningPort: ref }
+      : null,
+  };
+}
+
+/**
+ * 将已克隆的 frozen 侧解冻：
+ * - 若对侧已不再请求我方，清回 `none` 并释放 `running_port`；
+ * - 若原处于 `running` 冻结（`remaining != null`），按 `nowMs + remaining` 恢复期限并维持/重设 `running_port`；
+ * - 若原处于保护期/提前接冻结（`remaining == null`），按 4 时刻起点重算为 `waiting`/`queued`/`running`。
+ */
+export function applyPortSideUnfrozen(params: {
+  pairId: string;
+  kind: BorderPortKind;
+  side: 'a' | 'b';
+  port: BorderPortDoc;
+  city: CityDoc;
+  neighborCity: CityDoc | null;
+  nowMs: number;
+  clearHead?: boolean;
+}): { changed: boolean; effects: BorderSideEffects } {
+  const { pairId, kind, side, port, city, neighborCity, nowMs, clearHead = false } = params;
+  const ourDoc = getSideDoc(port, side);
+  if (ourDoc.state !== 'frozen') return { changed: false, effects: EMPTY_BORDER_EFFECTS };
+
+  const savedRemaining = ourDoc.remaining ?? null;
+  clearFrozenFields(ourDoc, clearHead);
+
+  const otherDoc = getSideDoc(port, otherSideOf(side));
+  if (clearHead && otherDoc.head === 'none' && otherDoc.state === 'waiting') {
+    otherDoc.state = 'none';
+    otherDoc.since = null;
+    otherDoc.deadline = null;
+  }
+
+  const requesting = isNeighborRequestingUs({
+    hasNeighborCity: neighborCity?.status === 'active',
+    neighborHead: otherDoc.head,
+    everConnected: Boolean(port.ever_connected),
+  });
+  if (!requesting) {
+    return {
+      changed: true,
+      effects: clearUnrequestedFrozenSide({ pairId, kind, side, ourDoc, city, nowMs }),
+    };
+  }
+  if (savedRemaining !== null) {
+    return {
+      changed: true,
+      effects: restoreRunningFromFrozen({
+        pairId,
+        kind,
+        side,
+        cell: port.cell,
+        ourDoc,
+        city,
+        savedRemaining,
+        nowMs,
+      }),
+    };
+  }
+  const started = startSideDeadlineIfReady({
+    pairId,
+    kind,
+    targetSide: side,
+    cell: port.cell,
+    targetDoc: ourDoc,
+    requesterDoc: otherDoc,
+    targetCity: city,
+    nowMs,
+  });
+  return { changed: true, effects: { ...EMPTY_BORDER_EFFECTS, ...started } };
 }
 
 /** 在已克隆的 sideDoc 上将目标侧置为 `running` 并写入初始期限，返回 deadline、线头信与 running_port 副作用。 */

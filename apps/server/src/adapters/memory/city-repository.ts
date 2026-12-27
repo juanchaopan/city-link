@@ -153,6 +153,11 @@ interface BorderTxCommonEffects {
     expectedRunningPort: RunningPortRef | null;
     nextRunningPort: RunningPortRef | null;
   } | null;
+  secondaryRunningPortUpdate?: {
+    targetCityId: string;
+    expectedRunningPort: RunningPortRef | null;
+    nextRunningPort: RunningPortRef | null;
+  } | null;
 }
 
 function resolveLineHeadMailInMemory(
@@ -187,10 +192,11 @@ function applyCommonBorderEffectsInMemory(
   if (effects.noticeMail) {
     deliverMailInMemory(db, effects.noticeMail.mail, effects.noticeMail.recipientCityId);
   }
-  if (effects.runningPortUpdate) {
-    const targetCity = db.cities.get(effects.runningPortUpdate.targetCityId);
+  for (const update of [effects.runningPortUpdate, effects.secondaryRunningPortUpdate]) {
+    if (!update) continue;
+    const targetCity = db.cities.get(update.targetCityId);
     if (targetCity) {
-      targetCity.running_port = cloneRecord(effects.runningPortUpdate.nextRunningPort);
+      targetCity.running_port = cloneRecord(update.nextRunningPort);
     }
   }
 }
@@ -226,7 +232,10 @@ function executeBorderPairMutationInMemory(
   if ((db.borderPairs.get(params.pairId)?.version ?? 0) !== params.expectedVersion) {
     return { status: 'version_conflict' };
   }
-  if (hasRunningPortConflictInMemory(db, params.runningPortUpdate)) {
+  if (
+    hasRunningPortConflictInMemory(db, params.runningPortUpdate) ||
+    hasRunningPortConflictInMemory(db, params.secondaryRunningPortUpdate)
+  ) {
     return { status: 'running_port_conflict' };
   }
   applyCommonBorderEffectsInMemory(db, params);
@@ -247,6 +256,7 @@ function applyBorderPairMutationInMemory(
     resolveLineHeadMail: input.resolveLineHeadMail,
     noticeMail: input.noticeMail,
     runningPortUpdate: input.runningPortUpdate,
+    secondaryRunningPortUpdate: input.secondaryRunningPortUpdate,
   });
 }
 
@@ -263,6 +273,7 @@ function updateBorderPairSystemInMemory(
     resolveLineHeadMail: input.resolveLineHeadMail,
     noticeMail: input.noticeMail,
     runningPortUpdate: input.runningPortUpdate,
+    secondaryRunningPortUpdate: input.secondaryRunningPortUpdate,
   });
   return res.status === 'stale' ? { status: 'version_conflict' } : res;
 }

@@ -738,3 +738,111 @@ describe('火车站', () => {
     expect(preview.blockingStationIds).toEqual([]);
   });
 });
+
+describe('边界铁路贴边与独立边界货运站（D3b / G3）', () => {
+  it('previewRailPlan / commitRailPlan 在 allowedBorderRailTiles 内正交接入地图边界时不报 RAIL_AT_MAP_EDGE，非豁免边格与斜接入仍拒绝', () => {
+    const terrain = makeTerrain();
+    const state = makeState();
+    const allowedTile = tileIndexOf(100, 0);
+    const allowedSet = new Set([allowedTile]);
+
+    const okPreview = previewRailPlan(state, terrain, {
+      segments: [line([100, 5], [100, 0])],
+      allowedBorderRailTiles: allowedSet,
+    });
+    expect(okPreview.valid).toBe(true);
+    expect(okPreview.errorCodes).toEqual([]);
+    const committed = expectOk(commitRailPlan(state, terrain, okPreview, NOW));
+    expect(committed.createdRailIds.length).toBe(1);
+
+    const otherEdgePreview = previewRailPlan(makeState(), terrain, {
+      segments: [line([101, 5], [101, 0])],
+      allowedBorderRailTiles: allowedSet,
+    });
+    expect(otherEdgePreview.errorCodes).toContain('RAIL_AT_MAP_EDGE');
+
+    const diagonalPreview = previewRailPlan(makeState(), terrain, {
+      segments: [line([105, 5], [100, 0])],
+      allowedBorderRailTiles: allowedSet,
+    });
+    expect(diagonalPreview.errorCodes).toContain('RAIL_AT_MAP_EDGE');
+
+    const cornerTile = tileIndexOf(0, 0);
+    const cornerPreview = previewRailPlan(makeState(), terrain, {
+      segments: [line([0, 4], [0, 0])],
+      allowedBorderRailTiles: new Set([cornerTile]),
+    });
+    expect(cornerPreview.errorCodes).toContain('RAIL_AT_MAP_EDGE');
+  });
+
+  it('previewRailStation / commitRailStation 允许紧贴邻居铁路线头放置无直轨的独立 4×2 货运站，非线头与客运站仍严格要求直轨', () => {
+    const terrain = makeTerrain();
+    const state = makeState();
+    const northStub = tileIndexOf(100, 0);
+    const westStub = tileIndexOf(0, 100);
+    const allowedStubs = new Set([northStub, westStub]);
+
+    // 北边线头 (100,0) 旁横放 4×2 独立货运站 -> 豁免 NEEDS_STRAIGHT_RAIL
+    const freightOk = previewRailStation(state, terrain, {
+      kind: 'rail_freight_station',
+      anchorX: 99,
+      anchorY: 0,
+      allowedBorderStationTiles: allowedStubs,
+    });
+    expect(freightOk.valid).toBe(true);
+    expect(freightOk.errorCodes).toEqual([]);
+    expect(freightOk.rect).toEqual({ anchorX: 99, anchorY: 0, width: 4, depth: 2 });
+    const committed = expectOk(commitRailStation(state, terrain, freightOk, NOW));
+    expect(committed.createdFacilityIds.length).toBe(1);
+
+    // 西边线头 (0,100) 旁自动选择竖放 2×4 独立货运站
+    const westVertical = previewRailStation(makeState(), terrain, {
+      kind: 'rail_freight_station',
+      anchorX: 0,
+      anchorY: 98,
+      allowedBorderStationTiles: allowedStubs,
+    });
+    expect(westVertical.valid).toBe(true);
+    expect(westVertical.rect).toEqual({ anchorX: 0, anchorY: 98, width: 2, depth: 4 });
+
+    // 显式指定 orientation 覆盖默认横放
+    const explicitVertical = previewRailStation(makeState(), terrain, {
+      kind: 'rail_freight_station',
+      anchorX: 100,
+      anchorY: 0,
+      orientation: 'vertical',
+      allowedBorderStationTiles: allowedStubs,
+    });
+    expect(explicitVertical.valid).toBe(true);
+    expect(explicitVertical.rect).toEqual({ anchorX: 100, anchorY: 0, width: 2, depth: 4 });
+
+    // 远离线头位置的独立货运站 -> 仍报 NEEDS_STRAIGHT_RAIL
+    const awayFreight = previewRailStation(makeState(), terrain, {
+      kind: 'rail_freight_station',
+      anchorX: 120,
+      anchorY: 0,
+      allowedBorderStationTiles: allowedStubs,
+    });
+    expect(awayFreight.errorCodes).toContain('NEEDS_STRAIGHT_RAIL');
+
+    // 客运站贴邻居铁路线头 -> 绝不豁免，仍报 NEEDS_STRAIGHT_RAIL
+    const passengerAtBorder = previewRailStation(makeState(), terrain, {
+      kind: 'rail_passenger_station',
+      anchorX: 99,
+      anchorY: 0,
+      allowedBorderStationTiles: allowedStubs,
+    });
+    expect(passengerAtBorder.errorCodes).toContain('NEEDS_STRAIGHT_RAIL');
+
+    // 独立边界货运站若落在水面上 -> 仍报 TERRAIN_INVALID
+    const wetTerrain = makeTerrain();
+    setSurface(wetTerrain, [[100, 0]], TERRAIN_SURFACE.RIVER);
+    const wetFreight = previewRailStation(makeState(), wetTerrain, {
+      kind: 'rail_freight_station',
+      anchorX: 99,
+      anchorY: 0,
+      allowedBorderStationTiles: allowedStubs,
+    });
+    expect(wetFreight.errorCodes).toContain('TERRAIN_INVALID');
+  });
+});

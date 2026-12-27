@@ -215,13 +215,21 @@ async function completeFrozenPortInTick(params: TickSideParams): Promise<TickSid
 }
 
 async function unfreezeTimedOutPortInTick(params: TickSideParams): Promise<TickSideOutcome> {
-  const { repository, pair, kind, side, city, neighborCity, nowMs } = params;
+  const { repository, pair, kind, side, city, neighborCity, cityById, nowMs } = params;
   const nextPair = structuredClone(pair);
   nextPair.version = pair.version + 1;
   const nextPort = nextPair.ports[kind];
-  if (!nextPort || !applyPortSideUnfrozen(getSideDoc(nextPort, side), nowMs)) {
-    return NO_TICK_ACTION;
-  }
+  if (!nextPort) return NO_TICK_ACTION;
+  const unfrozen = applyPortSideUnfrozen({
+    pairId: pair.id,
+    kind,
+    side,
+    port: nextPort,
+    city,
+    neighborCity,
+    nowMs,
+  });
+  if (!unfrozen.changed) return NO_TICK_ACTION;
   nextPair.next_due_at = recomputePairNextDueAtForSide(nextPair, side, city, neighborCity, nowMs);
 
   const res = await repository.updateBorderPairSystemTx({
@@ -229,8 +237,23 @@ async function unfreezeTimedOutPortInTick(params: TickSideParams): Promise<TickS
     expectedVersion: pair.version,
     nextPair,
     notifyCityIds: [city.id],
+    lineHeadMail: unfrozen.effects.lineHeadMail,
+    resolveLineHeadMail: unfrozen.effects.resolveLineHeadMail,
+    runningPortUpdate: unfrozen.effects.runningPortUpdate,
   });
-  return res.status === 'committed' ? { acted: true, nextPair: res.pair } : NO_TICK_ACTION;
+  if (res.status !== 'committed') return NO_TICK_ACTION;
+  if (unfrozen.effects.runningPortUpdate) {
+    cityById.set(city.id, {
+      ...city,
+      running_port: unfrozen.effects.runningPortUpdate.nextRunningPort,
+    });
+  }
+  if (unfrozen.effects.promoteCityId) {
+    await promoteNextQueuedPortForCity(repository, unfrozen.effects.promoteCityId, nowMs);
+    const refreshed = await repository.findCityById(city.id);
+    if (refreshed) cityById.set(city.id, refreshed);
+  }
+  return { acted: true, nextPair: res.pair };
 }
 
 async function handleFrozenPortInTick(params: TickSideParams): Promise<TickSideOutcome> {

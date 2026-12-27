@@ -3,6 +3,7 @@ import {
   evaluateBorderPortMatch,
   evaluateSplitStrikes,
   isBorderUpgradeNotDemolish,
+  isConnectHeadAllowedForNeighbor,
   isDeadlineExpiredAfterGrace,
   isNeighborRequestingUs,
   type BorderPortConnectivityQuery,
@@ -27,6 +28,7 @@ import {
   getSideDoc,
   otherSideOf,
   recomputePairNextDueAtForSide,
+  resolveSideHeadReadyAt,
   startSideDeadlineIfReady,
 } from './city-border-helpers';
 
@@ -37,6 +39,7 @@ export interface PlannedBorderRecheckMutation {
   side: 'a' | 'b';
   action:
     | 'complete_frozen'
+    | 'unfreeze_cancelled'
     | 'unfreeze_timeout'
     | 'connect_from_net'
     | 'upgrade_head'
@@ -61,13 +64,39 @@ interface PortPairContext {
   neighborCity: CityDoc | null;
 }
 
+interface FrozenRecheckContext {
+  readonly cancelledConstructionIds: ReadonlySet<number>;
+  readonly aliveConstructionIds: ReadonlySet<number>;
+  readonly matchItem: BorderPortMatchItem | undefined;
+  readonly getConstructingMatch: () => BorderPortMatchItem | undefined;
+}
+
+function isFrozenConstructionCancelledOrGone(
+  ourDoc: BorderPortSideDoc,
+  frozenCtx: FrozenRecheckContext,
+): boolean {
+  const workId = ourDoc.connect_construction;
+  if (workId != null && frozenCtx.cancelledConstructionIds.has(workId)) return true;
+  if (workId != null && !frozenCtx.aliveConstructionIds.has(workId)) {
+    return !frozenCtx.matchItem?.matched && !frozenCtx.getConstructingMatch()?.matched;
+  }
+  return false;
+}
+
 function classifyFrozenSide(
   ctx: PortPairContext,
   ourDoc: BorderPortSideDoc,
+  frozenCtx: FrozenRecheckContext,
   nowMs: number,
 ): PlannedBorderRecheckMutation | null {
+  if (isFrozenConstructionCancelledOrGone(ourDoc, frozenCtx)) {
+    return { pairId: ctx.pair.id, kind: ctx.kind, side: ctx.side, action: 'unfreeze_cancelled' };
+  }
   if (ourDoc.connect_finish != null && nowMs >= ourDoc.connect_finish) {
-    return { pairId: ctx.pair.id, kind: ctx.kind, side: ctx.side, action: 'complete_frozen' };
+    if (frozenCtx.matchItem?.matched || frozenCtx.getConstructingMatch()?.matched) {
+      return { pairId: ctx.pair.id, kind: ctx.kind, side: ctx.side, action: 'complete_frozen' };
+    }
+    return { pairId: ctx.pair.id, kind: ctx.kind, side: ctx.side, action: 'unfreeze_cancelled' };
   }
   if (ourDoc.freeze_until != null && nowMs >= ourDoc.freeze_until) {
     return { pairId: ctx.pair.id, kind: ctx.kind, side: ctx.side, action: 'unfreeze_timeout' };
@@ -151,6 +180,15 @@ function classifyMatchedSide(params: {
   return null;
 }
 
+function isNetConnectHeadAllowed(
+  kind: BorderPortKind,
+  ourHead: BorderPortHead,
+  neighborHead: BorderPortHead,
+): boolean {
+  if (neighborHead === 'none') return ourHead === kind;
+  return isConnectHeadAllowedForNeighbor(kind, ourHead, neighborHead);
+}
+
 function classifyUnmatchedOrMatchedSide(params: {
   ctx: PortPairContext;
   ourDoc: BorderPortSideDoc;
@@ -159,7 +197,13 @@ function classifyUnmatchedOrMatchedSide(params: {
 }): PlannedBorderRecheckMutation | null {
   const { ctx, ourDoc, matchItem, mainRoadComponents } = params;
   if (!matchItem) return null;
-  if (!ourDoc.matched && matchItem.matched && matchItem.detectedHead !== 'none') {
+  const otherDoc = getSideDoc(ctx.port, otherSideOf(ctx.side));
+  if (
+    !ourDoc.matched &&
+    matchItem.matched &&
+    matchItem.detectedHead !== 'none' &&
+    isNetConnectHeadAllowed(ctx.kind, matchItem.detectedHead, otherDoc.head)
+  ) {
     return {
       pairId: ctx.pair.id,
       kind: ctx.kind,
@@ -193,15 +237,16 @@ function classifySinglePortForRecheck(params: {
   city: CityDoc;
   matchItem: BorderPortMatchItem | undefined;
   mainRoadComponents: MainRoadComponentsResult;
+  frozenCtx: FrozenRecheckContext;
   deadlinePaused: boolean;
   nowMs: number;
 }): { expired: boolean; mutation: PlannedBorderRecheckMutation | null } {
-  const { ctx, city, matchItem, mainRoadComponents, deadlinePaused, nowMs } = params;
+  const { ctx, city, matchItem, mainRoadComponents, frozenCtx, deadlinePaused, nowMs } = params;
   const ourDoc = getSideDoc(ctx.port, ctx.side);
   const state = ourDoc.state ?? 'none';
 
   if (state === 'frozen') {
-    return { expired: false, mutation: classifyFrozenSide(ctx, ourDoc, nowMs) };
+    return { expired: false, mutation: classifyFrozenSide(ctx, ourDoc, frozenCtx, nowMs) };
   }
   if (isRunningPortExpiredInRecheck(state, ourDoc, deadlinePaused, nowMs)) {
     return { expired: true, mutation: null };
@@ -311,6 +356,71 @@ function buildRecheckQueries(contexts: readonly PortPairContext[]): BorderPortCo
   });
 }
 
+function createLazyConstructingMatcher(
+  nextVerifiedState: VerifiedCityState,
+  queries: readonly BorderPortConnectivityQuery[],
+): () => readonly BorderPortMatchItem[] {
+  let cached: readonly BorderPortMatchItem[] | undefined;
+  return () => {
+    cached ??= evaluateBorderPortMatch({
+      roads: nextVerifiedState.roads,
+      rails: nextVerifiedState.rails,
+      objects: nextVerifiedState.objects,
+      buildings: nextVerifiedState.buildings,
+      ports: queries,
+      includeConstructing: true,
+    }).ports;
+    return cached;
+  };
+}
+
+function evaluateRecheckContexts(params: {
+  contexts: readonly PortPairContext[];
+  city: CityDoc;
+  nextVerifiedState: VerifiedCityState;
+  cancelledConstructionIds: ReadonlySet<number>;
+  deadlinePaused: boolean;
+  serverNow: number;
+}): RecheckCityBorderPortsOutcome {
+  const { contexts, city, nextVerifiedState, cancelledConstructionIds, deadlinePaused, serverNow } =
+    params;
+  const queries = buildRecheckQueries(contexts);
+  const matchRes = evaluateBorderPortMatch({
+    roads: nextVerifiedState.roads,
+    rails: nextVerifiedState.rails,
+    objects: nextVerifiedState.objects,
+    buildings: nextVerifiedState.buildings,
+    ports: queries,
+    includeConstructing: false,
+  });
+  const getConstructingPorts = createLazyConstructingMatcher(nextVerifiedState, queries);
+  const aliveConstructionIds = new Set(nextVerifiedState.constructions.map((c) => c.id));
+  const mutations: PlannedBorderRecheckMutation[] = [];
+  let portExpired = false;
+  for (let i = 0; i < contexts.length; i += 1) {
+    const ctx = contexts[i];
+    if (!ctx) continue;
+    const matchItem = matchRes.ports[i];
+    const outcome = classifySinglePortForRecheck({
+      ctx,
+      city,
+      matchItem,
+      mainRoadComponents: matchRes.mainRoadComponents,
+      frozenCtx: {
+        cancelledConstructionIds,
+        aliveConstructionIds,
+        matchItem,
+        getConstructingMatch: () => getConstructingPorts()[i],
+      },
+      deadlinePaused,
+      nowMs: serverNow,
+    });
+    if (outcome.expired) portExpired = true;
+    if (outcome.mutation) mutations.push(outcome.mutation);
+  }
+  return { portExpired, mutations };
+}
+
 /** 同步第 7 步只读重判本城全部关联接口（无接口时零额外 slot 查询）。 */
 export async function recheckAllCityBorderPorts(params: {
   repository: CityRepository;
@@ -318,6 +428,7 @@ export async function recheckAllCityBorderPorts(params: {
   city: CityDoc;
   nextVerifiedState: VerifiedCityState;
   acceptedImmediateOps: readonly LastBatchImmediateOpRecord[];
+  cancelledConstructionIds?: ReadonlySet<number>;
   deadlinePaused: boolean;
   serverNow: number;
   loadCityBorderPairs?: () => Promise<BorderPairDoc[]>;
@@ -348,32 +459,28 @@ export async function recheckAllCityBorderPorts(params: {
   });
   if (contexts.length === 0) return { portExpired: false, mutations: [] };
 
-  const matchRes = evaluateBorderPortMatch({
-    roads: params.nextVerifiedState.roads,
-    rails: params.nextVerifiedState.rails,
-    objects: params.nextVerifiedState.objects,
-    buildings: params.nextVerifiedState.buildings,
-    ports: buildRecheckQueries(contexts),
-    includeConstructing: false,
+  return evaluateRecheckContexts({
+    contexts,
+    city: params.city,
+    nextVerifiedState: params.nextVerifiedState,
+    cancelledConstructionIds: params.cancelledConstructionIds ?? new Set<number>(),
+    deadlinePaused: params.deadlinePaused,
+    serverNow: params.serverNow,
   });
+}
 
-  const mutations: PlannedBorderRecheckMutation[] = [];
-  let portExpired = false;
-  for (let i = 0; i < contexts.length; i += 1) {
-    const ctx = contexts[i];
-    if (!ctx) continue;
-    const outcome = classifySinglePortForRecheck({
-      ctx,
-      city: params.city,
-      matchItem: matchRes.ports[i],
-      mainRoadComponents: matchRes.mainRoadComponents,
-      deadlinePaused: params.deadlinePaused,
-      nowMs: params.serverNow,
-    });
-    if (outcome.expired) portExpired = true;
-    if (outcome.mutation) mutations.push(outcome.mutation);
-  }
-  return { portExpired, mutations };
+function isRecheckConnectedMutationAllowed(
+  mutation: PlannedBorderRecheckMutation,
+  ourDoc: BorderPortSideDoc,
+  otherDoc: BorderPortSideDoc,
+): boolean {
+  if (mutation.action === 'complete_frozen') return ourDoc.state === 'frozen';
+  if (ourDoc.state === 'connected' && ourDoc.matched) return false;
+  return isNetConnectHeadAllowed(
+    mutation.kind,
+    mutation.detectedHead ?? ourDoc.head,
+    otherDoc.head,
+  );
 }
 
 function buildRecheckConnectedTx(params: {
@@ -389,6 +496,9 @@ function buildRecheckConnectedTx(params: {
   nextPair.version = existingPair.version + 1;
   const port = nextPair.ports[mutation.kind];
   if (!port) return null;
+  const ourDoc = getSideDoc(port, mutation.side);
+  const otherDoc = getSideDoc(port, otherSideOf(mutation.side));
+  if (!isRecheckConnectedMutationAllowed(mutation, ourDoc, otherDoc)) return null;
 
   const effects = applyPortSideConnected({
     pairId: existingPair.id,
@@ -436,7 +546,50 @@ function applyDisconnectFields(
   ourDoc.matched = false;
   ourDoc.split_strikes = mutation.nextSplitStrikes ?? 0;
   if (mutation.detectedHead !== undefined) ourDoc.head = mutation.detectedHead;
-  ourDoc.since = Math.max(nowMs, otherDoc.head_since ?? 0);
+  ourDoc.since = Math.max(nowMs, resolveSideHeadReadyAt(otherDoc) ?? 0);
+}
+
+function isDisconnectOrStartAllowed(
+  action: PlannedBorderRecheckMutation['action'],
+  ourDoc: BorderPortSideDoc,
+): boolean {
+  if (action === 'start_waiting') return ourDoc.state === 'waiting' || ourDoc.state === 'queued';
+  if (action === 'disconnect') return Boolean(ourDoc.matched);
+  return true;
+}
+
+function applyDisconnectOrStartState(params: {
+  pairId: string;
+  mutation: PlannedBorderRecheckMutation;
+  port: BorderPortDoc;
+  city: CityDoc;
+  neighborCity: CityDoc | null;
+  nowMs: number;
+}) {
+  const { pairId, mutation, port, city, neighborCity, nowMs } = params;
+  const ourDoc = getSideDoc(port, mutation.side);
+  const otherDoc = getSideDoc(port, otherSideOf(mutation.side));
+  applyDisconnectFields(ourDoc, otherDoc, mutation, nowMs);
+  const requesting = isNeighborRequestingUs({
+    hasNeighborCity: neighborCity?.status === 'active',
+    neighborHead: otherDoc.head,
+    everConnected: Boolean(port.ever_connected),
+  });
+  if (!requesting) {
+    ourDoc.state = 'none';
+    ourDoc.deadline = null;
+    return { lineHeadMail: null, runningPortUpdate: null };
+  }
+  return startSideDeadlineIfReady({
+    pairId,
+    kind: mutation.kind,
+    targetSide: mutation.side,
+    cell: port.cell,
+    targetDoc: ourDoc,
+    requesterDoc: otherDoc,
+    targetCity: city,
+    nowMs,
+  });
 }
 
 function buildRecheckDisconnectOrStartTx(params: {
@@ -451,33 +604,17 @@ function buildRecheckDisconnectOrStartTx(params: {
   const nextPair = structuredClone(existingPair);
   nextPair.version = existingPair.version + 1;
   const port = nextPair.ports[mutation.kind];
-  if (!port) return null;
-  const ourDoc = getSideDoc(port, mutation.side);
-  const otherDoc = getSideDoc(port, otherSideOf(mutation.side));
-  applyDisconnectFields(ourDoc, otherDoc, mutation, nowMs);
-
-  const requesting = isNeighborRequestingUs({
-    hasNeighborCity: neighborCity?.status === 'active',
-    neighborHead: otherDoc.head,
-    everConnected: Boolean(port.ever_connected),
-  });
-  const started = requesting
-    ? startSideDeadlineIfReady({
-        pairId: existingPair.id,
-        kind: mutation.kind,
-        targetSide: mutation.side,
-        cell: port.cell,
-        targetDoc: ourDoc,
-        requesterDoc: otherDoc,
-        targetCity: city,
-        nowMs,
-      })
-    : { lineHeadMail: null, runningPortUpdate: null };
-  if (!requesting) {
-    ourDoc.state = 'none';
-    ourDoc.deadline = null;
+  if (!port || !isDisconnectOrStartAllowed(mutation.action, getSideDoc(port, mutation.side))) {
+    return null;
   }
-
+  const started = applyDisconnectOrStartState({
+    pairId: existingPair.id,
+    mutation,
+    port,
+    city,
+    neighborCity,
+    nowMs,
+  });
   nextPair.next_due_at = recomputePairNextDueAtForSide(
     nextPair,
     mutation.side,
@@ -485,7 +622,6 @@ function buildRecheckDisconnectOrStartTx(params: {
     neighborCity,
     nowMs,
   );
-
   return {
     txInput: {
       actorCityId: city.id,
@@ -501,20 +637,66 @@ function buildRecheckDisconnectOrStartTx(params: {
   };
 }
 
+function buildRecheckUnfreezeTx(params: {
+  existingPair: BorderPairDoc;
+  mutation: PlannedBorderRecheckMutation;
+  city: CityDoc;
+  neighborCity: CityDoc | null;
+  expectedSyncSeq: number;
+  nowMs: number;
+}): { txInput: ApplyBorderPairMutationTxInput; promoteCityId: string | null } | null {
+  const { existingPair, mutation, city, neighborCity, expectedSyncSeq, nowMs } = params;
+  const nextPair = structuredClone(existingPair);
+  nextPair.version = existingPair.version + 1;
+  const port = nextPair.ports[mutation.kind];
+  if (!port) return null;
+  const unfrozen = applyPortSideUnfrozen({
+    pairId: existingPair.id,
+    kind: mutation.kind,
+    side: mutation.side,
+    port,
+    city,
+    neighborCity,
+    nowMs,
+    clearHead: mutation.action === 'unfreeze_cancelled',
+  });
+  if (!unfrozen.changed) return null;
+  nextPair.next_due_at = recomputePairNextDueAtForSide(
+    nextPair,
+    mutation.side,
+    city,
+    neighborCity,
+    nowMs,
+  );
+  return {
+    txInput: {
+      actorCityId: city.id,
+      expectedSyncSeq,
+      pairId: existingPair.id,
+      expectedVersion: existingPair.version,
+      nextPair,
+      notifyCityId: neighborCity?.status === 'active' ? neighborCity.id : null,
+      lineHeadMail: unfrozen.effects.lineHeadMail,
+      resolveLineHeadMail: unfrozen.effects.resolveLineHeadMail,
+      runningPortUpdate: unfrozen.effects.runningPortUpdate,
+    },
+    promoteCityId: unfrozen.effects.promoteCityId,
+  };
+}
+
 function applySimpleRecheckMutation(
   ourDoc: BorderPortSideDoc,
   mutation: PlannedBorderRecheckMutation,
-  nowMs: number,
 ): boolean {
-  if (mutation.action === 'unfreeze_timeout') {
-    return applyPortSideUnfrozen(ourDoc, nowMs);
-  }
   if (mutation.action === 'upgrade_head' && mutation.detectedHead) {
+    if (!ourDoc.matched || ourDoc.head === mutation.detectedHead) return false;
     ourDoc.head = mutation.detectedHead;
     return true;
   }
   if (mutation.action === 'split_strike') {
-    ourDoc.split_strikes = mutation.nextSplitStrikes ?? 0;
+    const nextStrikes = mutation.nextSplitStrikes ?? 0;
+    if (!ourDoc.matched || (ourDoc.split_strikes ?? 0) === nextStrikes) return false;
+    ourDoc.split_strikes = nextStrikes;
     return true;
   }
   return false;
@@ -532,7 +714,7 @@ function buildSimpleRecheckTx(params: {
   const nextPair = structuredClone(existingPair);
   nextPair.version = existingPair.version + 1;
   const port = nextPair.ports[mutation.kind];
-  if (!port || !applySimpleRecheckMutation(getSideDoc(port, mutation.side), mutation, nowMs)) {
+  if (!port || !applySimpleRecheckMutation(getSideDoc(port, mutation.side), mutation)) {
     return null;
   }
   nextPair.next_due_at = recomputePairNextDueAtForSide(
@@ -574,6 +756,9 @@ export function buildPlannedRecheckMutationTx(params: {
   }
   if (action === 'disconnect' || action === 'start_waiting') {
     return buildRecheckDisconnectOrStartTx(params);
+  }
+  if (action === 'unfreeze_cancelled' || action === 'unfreeze_timeout') {
+    return buildRecheckUnfreezeTx(params);
   }
   return buildSimpleRecheckTx(params);
 }

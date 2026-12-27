@@ -151,6 +151,26 @@ export function getRequiredConnectLevel(
 }
 
 /**
+ * 判断本侧接线形态是否允许与对侧线头形态配对（禁止匝道接匝道、货运站接货运站）：
+ * - `kind === 'highway'`：对侧为 `'ramp'` 时仅允许 `'highway'`；对侧为 `'highway'` 时允许 `'ramp' | 'highway'`；
+ * - `kind === 'rail'`：对侧为 `'freight_station'` 时仅允许 `'rail'`；对侧为 `'rail'` 时允许 `'freight_station' | 'rail'`。
+ */
+export function isConnectHeadAllowedForNeighbor(
+  kind: BorderPortKind,
+  ourHead: BorderPortHead,
+  neighborHead: BorderPortHead,
+): boolean {
+  if (kind === 'highway') {
+    if (neighborHead === 'ramp') return ourHead === 'highway';
+    if (neighborHead === 'highway') return ourHead === 'ramp' || ourHead === 'highway';
+    return false;
+  }
+  if (neighborHead === 'freight_station') return ourHead === 'rail';
+  if (neighborHead === 'rail') return ourHead === 'freight_station' || ourHead === 'rail';
+  return false;
+}
+
+/**
  * 判断对侧当前是否构成“对着我方的请求”。
  *
  * - 对面为空白位置时恒为 `false`；

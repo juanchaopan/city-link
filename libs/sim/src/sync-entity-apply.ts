@@ -194,6 +194,7 @@ function applyInfraFacilitiesAndLines(
       zoneGrid: zoneResult.zoneGrid,
       existingBuildings: collectBuildingsForCentralParkCheck(params.baseState.buildings, changes),
       cityClimate: params.cityClimate,
+      allowedBorderStationTiles: params.allowedBorderStationTiles,
     },
     clips,
   );

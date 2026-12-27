@@ -901,6 +901,7 @@ export {
   computeSavedRemainingOnConnect,
   computeUnfreezeDeadline,
   getRequiredConnectLevel,
+  isConnectHeadAllowedForNeighbor,
   isDeadlineExpiredAfterGrace,
   isNeighborRequestingUs,
   resolveCancelStubAction,

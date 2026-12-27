@@ -296,6 +296,13 @@ export interface StampCitySyncInput {
   };
 }
 
+/** 单个城市的 running_port 条件更新载荷。 */
+export interface RunningPortUpdate {
+  targetCityId: string;
+  expectedRunningPort: RunningPortRef | null;
+  nextRunningPort: RunningPortRef | null;
+}
+
 /** 盖章后在单事务内更新 border_pair、对方 ports_version、线头信与 running_port 的输入。 */
 export interface ApplyBorderPairMutationTxInput {
   actorCityId: string;
@@ -317,11 +324,8 @@ export interface ApplyBorderPairMutationTxInput {
     mail: MailDoc;
     recipientCityId: string;
   } | null;
-  runningPortUpdate: {
-    targetCityId: string;
-    expectedRunningPort: RunningPortRef | null;
-    nextRunningPort: RunningPortRef | null;
-  } | null;
+  runningPortUpdate: RunningPortUpdate | null;
+  secondaryRunningPortUpdate?: RunningPortUpdate | null;
 }
 
 /** 定时任务或系统流程在单事务内更新 border_pair 及关联信箱/线头信/running_port 的输入。 */
@@ -343,11 +347,8 @@ export interface SystemBorderPairMutationTxInput {
     mail: MailDoc;
     recipientCityId: string;
   } | null;
-  runningPortUpdate?: {
-    targetCityId: string;
-    expectedRunningPort: RunningPortRef | null;
-    nextRunningPort: RunningPortRef | null;
-  } | null;
+  runningPortUpdate?: RunningPortUpdate | null;
+  secondaryRunningPortUpdate?: RunningPortUpdate | null;
 }
 
 /** 系统边界接口原子事务结果。 */

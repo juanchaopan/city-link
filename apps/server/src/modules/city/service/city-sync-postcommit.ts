@@ -58,6 +58,7 @@ export interface ExecutePostCommitInput {
   plannedSummary: CitySummaryDoc | null;
   plannedSnapshot?: CitySnapshotDoc | null;
   ourSlot?: SlotDoc | null;
+  cityBorderPairs?: readonly BorderPairDoc[];
   neighborSlotCache?: Map<string, SlotDoc | null>;
   neighborVerifiedCache?: Map<string, VerifiedCityState>;
   serverNow: number;
@@ -228,10 +229,35 @@ async function commitEvaluatedImmediateOp(params: {
   if (txRes.status !== 'committed') {
     return { done: false, completed: false, op: effectiveOp, stale: false };
   }
-  if (built.promoteCityId) {
-    await promoteNextQueuedPortForCity(deps.repository, built.promoteCityId, nowMs);
+  for (const promoteCityId of built.promoteCityIds) {
+    await promoteNextQueuedPortForCity(deps.repository, promoteCityId, nowMs);
   }
   return { done: true, completed: true, op: effectiveOp, stale: false };
+}
+
+function isOpMarkedCancelledOnPair(
+  op: LastBatchImmediateOpRecord,
+  pair: BorderPairDoc | null,
+): boolean {
+  if (op.constructionId == null || !pair) return false;
+  const port = pair.ports[op.kind];
+  if (!port) return false;
+  return getSideDoc(port, op.side).cancelled_construction === op.constructionId;
+}
+
+async function resolveAlreadyCancelledOpRecord(
+  repository: CityRepository,
+  cityId: string,
+  op: LastBatchImmediateOpRecord,
+): Promise<LastBatchImmediateOpRecord> {
+  const latestCity = await repository.findCityById(cityId);
+  const stored = latestCity?.last_batch_result?.immediateOps.find((item) => item.opId === op.opId);
+  if (stored?.status === 'cancelled') return { ...stored };
+  return {
+    ...op,
+    status: 'cancelled',
+    ...(op.schemeCost !== undefined ? { cancelledRefund: op.schemeCost } : {}),
+  };
 }
 
 async function attemptSingleImmediateOp(params: {
@@ -241,12 +267,17 @@ async function attemptSingleImmediateOp(params: {
   op: LastBatchImmediateOpRecord;
   verifiedState: VerifiedCityState;
   ourSlot?: SlotDoc | null;
+  cityBorderPairs?: readonly BorderPairDoc[];
   neighborSlotCache: Map<string, SlotDoc | null>;
   neighborVerifiedCache: Map<string, VerifiedCityState>;
   nowMs: number;
 }): Promise<ImmediateOpAttemptOutcome> {
   const { deps, city, expectedSyncSeq, op, nowMs } = params;
   const existingPair = await deps.repository.findBorderPairById(op.pairId);
+  if (isOpMarkedCancelledOnPair(op, existingPair)) {
+    const resolvedOp = await resolveAlreadyCancelledOpRecord(deps.repository, city.id, op);
+    return { done: true, completed: true, op: resolvedOp, stale: false };
+  }
   if (isImmediateOpAlreadyApplied(op, existingPair)) {
     return { done: true, completed: true, op, stale: false };
   }
@@ -255,6 +286,7 @@ async function attemptSingleImmediateOp(params: {
     city,
     verifiedState: params.verifiedState,
     existingPair,
+    cityBorderPairs: params.cityBorderPairs,
     repository: deps.repository,
     verifiedStorage: deps.verifiedStorage,
     world: deps.world,
@@ -293,6 +325,7 @@ async function applySingleImmediateOp(params: {
   op: LastBatchImmediateOpRecord;
   verifiedState: VerifiedCityState;
   ourSlot?: SlotDoc | null;
+  cityBorderPairs?: readonly BorderPairDoc[];
   neighborSlotCache: Map<string, SlotDoc | null>;
   neighborVerifiedCache: Map<string, VerifiedCityState>;
   nowMs: number;
@@ -493,7 +526,10 @@ export async function recoverPendingPostCommit(
 
   const acceptedOps = lastResult.immediateOps.filter((op) => op.status === 'accepted');
   if (acceptedOps.length > 0) {
-    const verifiedState = await loadVerifiedStateOrEmpty(deps.verifiedStorage, city);
+    const [verifiedState, cityBorderPairs] = await Promise.all([
+      loadVerifiedStateOrEmpty(deps.verifiedStorage, city),
+      deps.repository.listBorderPairsByCity(city.id),
+    ]);
     const neighborSlotCache = new Map<string, SlotDoc | null>();
     const neighborVerifiedCache = new Map<string, VerifiedCityState>();
     for (const op of acceptedOps) {
@@ -503,6 +539,7 @@ export async function recoverPendingPostCommit(
         expectedSyncSeq,
         op,
         verifiedState,
+        cityBorderPairs,
         neighborSlotCache,
         neighborVerifiedCache,
         nowMs,
@@ -579,6 +616,7 @@ async function applyImmediateOpsStage(
       op,
       verifiedState: input.verifiedState,
       ourSlot: input.ourSlot,
+      cityBorderPairs: input.cityBorderPairs,
       neighborSlotCache,
       neighborVerifiedCache,
       nowMs: input.serverNow,

@@ -130,6 +130,11 @@ interface CloudbaseBorderTxEffects {
     expectedRunningPort: RunningPortRef | null;
     nextRunningPort: RunningPortRef | null;
   } | null;
+  secondaryRunningPortUpdate?: {
+    targetCityId: string;
+    expectedRunningPort: RunningPortRef | null;
+    nextRunningPort: RunningPortRef | null;
+  } | null;
 }
 
 async function resolveLineHeadMailInTx(
@@ -201,11 +206,12 @@ async function applyBorderSideEffectsInTx(
   if (effects.noticeMail) {
     await deliverNoticeMailInTx(tx, db, effects.noticeMail);
   }
-  if (effects.runningPortUpdate) {
+  for (const update of [effects.runningPortUpdate, effects.secondaryRunningPortUpdate]) {
+    if (!update) continue;
     await tx
       .collection('city')
-      .doc(effects.runningPortUpdate.targetCityId)
-      .update({ data: { running_port: effects.runningPortUpdate.nextRunningPort } });
+      .doc(update.targetCityId)
+      .update({ data: { running_port: update.nextRunningPort } });
   }
 }
 
@@ -248,7 +254,10 @@ async function executeBorderPairMutationInCloudbase(
       if ((existing?.version ?? 0) !== params.expectedVersion) {
         return { status: 'version_conflict' } as const;
       }
-      if (await checkRunningPortConflictInTx(tx, params.runningPortUpdate)) {
+      if (
+        (await checkRunningPortConflictInTx(tx, params.runningPortUpdate)) ||
+        (await checkRunningPortConflictInTx(tx, params.secondaryRunningPortUpdate))
+      ) {
         return { status: 'running_port_conflict' } as const;
       }
       await applyBorderSideEffectsInTx(tx, db, params);
@@ -275,6 +284,7 @@ export function applyBorderPairMutationInCloudbase(
     resolveLineHeadMail: input.resolveLineHeadMail,
     noticeMail: input.noticeMail,
     runningPortUpdate: input.runningPortUpdate,
+    secondaryRunningPortUpdate: input.secondaryRunningPortUpdate,
   });
 }
 
@@ -292,6 +302,7 @@ export async function updateBorderPairSystemInCloudbase(
     resolveLineHeadMail: input.resolveLineHeadMail,
     noticeMail: input.noticeMail,
     runningPortUpdate: input.runningPortUpdate,
+    secondaryRunningPortUpdate: input.secondaryRunningPortUpdate,
   });
   return res.status === 'stale' ? { status: 'version_conflict' } : res;
 }

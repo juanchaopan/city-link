@@ -9,6 +9,7 @@ import {
   computeSavedRemainingOnConnect,
   computeUnfreezeDeadline,
   getRequiredConnectLevel,
+  isConnectHeadAllowedForNeighbor,
   isDeadlineExpiredAfterGrace,
   isNeighborRequestingUs,
   resolveCancelStubAction,
@@ -23,6 +24,22 @@ describe('border-deadline: 所需等级与是否构成对着本侧的请求', ()
     expect(getRequiredConnectLevel('highway', 'ramp')).toBe(7);
     expect(getRequiredConnectLevel('rail', 'rail')).toBe(3);
     expect(getRequiredConnectLevel('rail', 'freight_station')).toBe(3);
+  });
+
+  it('isConnectHeadAllowedForNeighbor 禁止匝道接匝道与货运站接货运站', () => {
+    expect(isConnectHeadAllowedForNeighbor('highway', 'ramp', 'highway')).toBe(true);
+    expect(isConnectHeadAllowedForNeighbor('highway', 'highway', 'highway')).toBe(true);
+    expect(isConnectHeadAllowedForNeighbor('highway', 'highway', 'ramp')).toBe(true);
+    expect(isConnectHeadAllowedForNeighbor('highway', 'ramp', 'ramp')).toBe(false);
+    expect(isConnectHeadAllowedForNeighbor('highway', 'ramp', 'none')).toBe(false);
+
+    expect(isConnectHeadAllowedForNeighbor('rail', 'freight_station', 'rail')).toBe(true);
+    expect(isConnectHeadAllowedForNeighbor('rail', 'rail', 'rail')).toBe(true);
+    expect(isConnectHeadAllowedForNeighbor('rail', 'rail', 'freight_station')).toBe(true);
+    expect(isConnectHeadAllowedForNeighbor('rail', 'freight_station', 'freight_station')).toBe(
+      false,
+    );
+    expect(isConnectHeadAllowedForNeighbor('rail', 'freight_station', 'none')).toBe(false);
   });
 
   it('正确区分空白城市、线头请求、曾接好后的匝道/货运站请求与非请求', () => {
