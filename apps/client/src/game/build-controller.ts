@@ -88,10 +88,15 @@ import type { CitySimSession } from './city-sim-types';
 export type * from './build-catalog';
 export {
   BUILD_CATEGORIES,
+  FREIGHT_VIEW_SUB_MODES,
+  FREIGHT_VIEW_UNLOCK_LEVEL,
   getAutoViewForBuildTool,
   getBuildToolDisplayName,
+  getFreightViewSubModeUnlockLevel,
   isFacilityBrushTool,
   isFacilityPlaceTool,
+  isFreightViewSubModeUnlocked,
+  isTransportHubTool,
   isZoneBuildTool,
   resolveFacilityPlaceToolSpec,
   toolToBrushZoneType,

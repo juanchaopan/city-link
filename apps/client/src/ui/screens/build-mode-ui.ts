@@ -544,7 +544,7 @@ function mountBuildAutoViewLegend(
   snapshot: ReadonlyBuildStateSnapshot,
 ): void {
   const { mode, serviceSubMode } = snapshot.activeDataView;
-  if (mode === 'none' || mode === 'population') return;
+  if (mode === 'none' || mode === 'population' || mode === 'freight') return;
   const legend = createDataViewLegend(resolveLegendTarget(mode, serviceSubMode, 'all'), metrics);
   if (legend) layer.addChild(legend);
 }

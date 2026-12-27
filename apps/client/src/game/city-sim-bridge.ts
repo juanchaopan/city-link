@@ -1,5 +1,11 @@
-import type { BudgetByService, SyncBuilding, SyncFacilityObject } from '@city-link/protocol';
+import type {
+  BudgetByService,
+  RegionResultSummary,
+  SyncBuilding,
+  SyncFacilityObject,
+} from '@city-link/protocol';
 import {
+  applyDeliveredRegionResult,
   areTaxRatesUniform,
   BALANCE_CONFIG_V1,
   type BalanceConfig,
@@ -7,6 +13,8 @@ import {
   type CitySaveData,
   type CitySimState,
   computeCitySatisfactionBreakdown,
+  computeDemandBars,
+  computeLocalMarket,
   computeWasteStatus,
   createCitySimState,
   DEFAULT_FRAME_BUDGET_MS,
@@ -34,6 +42,7 @@ import {
   snapshotCitySimState,
   syncServiceGraceForCityLevel,
   type TaxRateByClass,
+  type ThroughRouteBorderPort,
   tileXOf,
   tileYOf,
 } from '@city-link/sim';
@@ -84,6 +93,7 @@ import {
 } from './local-mail-helper';
 import { createStore } from './store';
 import { createTickSyncBuffers, finalizeTickSyncChanges } from './tick-sync-buffers';
+import { buildBorderPortTileLookup } from './trade-controller';
 
 export type { ActiveDataViewState, DataViewMode, ServiceViewSubMode } from './build-catalog';
 export { collectTilesForRect } from './city-building-changes';
@@ -111,6 +121,8 @@ interface SessionRuntime extends SnapshotSource, Omit<TickChangeTarget, 'cachedS
   readonly clockOriginMs: number | null;
   readonly creditHourlyTax: boolean;
   readonly debitHourlyMaintenance: boolean;
+  readonly getMatchedBorderPorts?: () => readonly ThroughRouteBorderPort[];
+  matchedBorderPortsOverride: readonly ThroughRouteBorderPort[] | null;
   scheduler: SimScheduler;
   readonly listeners: Set<(snapshot: ReadonlyRoadRenderSnapshot) => void>;
   readonly pendingDirtyChunkIndices: Set<number>;
@@ -135,7 +147,14 @@ export function toSimTerrainView(terrain: TerrainData | SimTerrainView): SimTerr
     size: terrain.header.mapSize,
     heights: terrain.heights,
     surface: terrain.surface,
+    navigableBits: terrain.navigableBits,
+    coastal: terrain.header.flags.coastal,
   };
+}
+
+function resolveMatchedBorderPorts(rt: SessionRuntime): readonly ThroughRouteBorderPort[] {
+  if (rt.matchedBorderPortsOverride !== null) return rt.matchedBorderPortsOverride;
+  return rt.getMatchedBorderPorts?.() ?? [];
 }
 
 function toChunkCoord(index: number): DirtyChunkCoord {
@@ -513,6 +532,10 @@ function attachSessionScheduler(rt: SessionRuntime, options: CitySimSessionOptio
       config: rt.config,
       creditHourlyTax: rt.creditHourlyTax,
       debitHourlyMaintenance: rt.debitHourlyMaintenance,
+      getBorderPortTiles: () => {
+        const ports = resolveMatchedBorderPorts(rt);
+        return ports.length > 0 ? buildBorderPortTileLookup(ports) : undefined;
+      },
       onHourlyMarketComputed: (summary) => {
         if (rt.creditHourlyTax) addHourlyTax(rt.frameMoney, summary);
       },
@@ -549,8 +572,10 @@ function createSessionRuntime(
   options: CitySimSessionOptions,
   config: BalanceConfig,
 ): SessionRuntime {
-  const terrain = toSimTerrainView(options.terrain);
+  const rawTerrain = toSimTerrainView(options.terrain);
   const env = resolveSessionEnvDefaults(options);
+  const terrain: SimTerrainView =
+    options.coastal !== undefined ? { ...rawTerrain, coastal: options.coastal } : rawTerrain;
   const state = createInitialState(options, terrain, config);
 
   const rt: SessionRuntime = {
@@ -562,6 +587,8 @@ function createSessionRuntime(
     clockOriginMs: options.clockOriginMs ?? null,
     creditHourlyTax: options.creditHourlyTax !== false,
     debitHourlyMaintenance: options.debitHourlyMaintenance !== false,
+    getMatchedBorderPorts: options.getMatchedBorderPorts,
+    matchedBorderPortsOverride: null,
     onLocalMailsChanged: options.onLocalMailsChanged,
     scheduler: null as unknown as SimScheduler,
     noticeStore: createStore<readonly CityNoticeItem[]>([]),
@@ -689,6 +716,26 @@ function createSessionQueryMethods(rt: SessionRuntime) {
   };
 }
 
+function applySessionRegionResult(
+  rt: SessionRuntime,
+  regionResult: RegionResultSummary,
+  simNowMs?: number,
+): boolean {
+  if (regionResult.gameDate <= rt.state.tradeDelivered.latestDeliveredGameDate) {
+    return false;
+  }
+  rt.state.tradeDelivered = applyDeliveredRegionResult(
+    rt.state.tradeDelivered,
+    regionResult,
+    rt.config.demand.saleRateSmoothWindow,
+  );
+  const effectiveNowMs = simNowMs ?? resolveFallbackNowMs(rt);
+  computeLocalMarket(rt.state, rt.config, { simNowMs: effectiveNowMs });
+  computeDemandBars(rt.state, rt.terrain, rt.state.level, rt.config);
+  publishListChange(rt, effectiveNowMs);
+  return true;
+}
+
 function createSessionExtraMethods(rt: SessionRuntime) {
   return {
     diagnoseEmptyZoneTile: (tileIndex: number) =>
@@ -703,7 +750,17 @@ function createSessionExtraMethods(rt: SessionRuntime) {
       publishListChange(rt);
     },
     ...createSessionQueryMethods(rt),
-    buildSyncSummaryReport: () => buildSyncSummaryReportFromState(rt.state),
+    setMatchedBorderPorts(ports: readonly ThroughRouteBorderPort[]) {
+      rt.matchedBorderPortsOverride = ports.map((p) => ({ ...p }));
+    },
+    applyRegionResult: (regionResult: RegionResultSummary, simNowMs?: number) =>
+      applySessionRegionResult(rt, regionResult, simNowMs),
+    buildSyncSummaryReport: (matchedBorderPorts?: readonly ThroughRouteBorderPort[]) =>
+      buildSyncSummaryReportFromState(
+        rt.state,
+        matchedBorderPorts ?? resolveMatchedBorderPorts(rt),
+        rt.config,
+      ),
     projectBuildingsForSync: (buildings: readonly SyncBuilding[]) =>
       projectBuildingsForSync(rt.state, buildings, rt.config),
     registerRealtimeStep: (name: string, run: SimStepHandler) => {

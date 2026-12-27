@@ -15,11 +15,13 @@ import {
   type CityChannelAvailability,
   type CitySimState,
   computeBuildingDailySupply,
+  computeClientThroughRouteCongestion,
   computeWasteStatus,
   detectCityChannels,
   ensureServiceCoverageFresh,
   getBuildingMissingChannel,
   getBuildingVarietyName,
+  getCategoryMarketKey,
   getCategoryPollutionLevel,
   getFacilityEffectiveDailyMaintenance,
   getFacilitySpec,
@@ -42,6 +44,7 @@ import {
   type SatisfactionTier,
   SIM_MAP_SIZE,
   type SimTerrainView,
+  type ThroughRouteBorderPort,
   tileIndexOf,
   type UtilityPlantKey,
   type UtilityResourceCategory,
@@ -254,9 +257,23 @@ function aggregateJobAssignments(state: CitySimState): JobAggregateMaps {
   return { filledByEmployer, employedByResidential };
 }
 
-function resolveSellDestinationText(b: SyncBuilding, solidStars: number): string {
+function lookupDeliveredDestination(state: CitySimState, category: string): string | undefined {
+  if (!isValidBuildingCategory(category)) return undefined;
+  const marketKey = getCategoryMarketKey(category);
+  return marketKey ? state.tradeDelivered.mainDestinations[marketKey] : undefined;
+}
+
+function resolveSellDestinationText(
+  state: CitySimState,
+  b: SyncBuilding,
+  solidStars: number,
+): string {
   if (b.type === 'residential') return '';
   if (isMallCategory(b.category)) return '服务本城居民';
+  if (solidStars >= 2) {
+    const dest = lookupDeliveredDestination(state, b.category);
+    if (dest) return `销往${dest}`;
+  }
   if (solidStars >= 4) return '销往海外市场';
   if (solidStars === 3) return '销往全国市场';
   if (solidStars === 2) return '销往本地区';
@@ -375,7 +392,7 @@ function buildSingleBuildingRenderItem(
     ...masks,
     envAvg: rt.envAvg,
     missingChannel: resolveBuildingMissingChannel(state, b, solidStars, ctx.channels),
-    sellDestinationText: resolveSellDestinationText(b, solidStars),
+    sellDestinationText: resolveSellDestinationText(state, b, solidStars),
     pollutionTier,
     dailyOutput: computeBuildingDailySupply(b, filledJobs, ctx.hasAgriTechPark, ctx.config),
   };
@@ -672,8 +689,12 @@ export function projectBuildingsForSync(
   });
 }
 
-/** 从本城市场快照构造协议同步摘要（携带 `exportSupply` 与 7 类 `unmetDemand`）。 */
-export function buildSyncSummaryReportFromState(state: CitySimState): SyncSummaryReport {
+/** 从本城市场快照与已接好边界接口构造协议同步摘要（携带 `exportSupply`、`unmetDemand` 与穿城拥堵系数）。 */
+export function buildSyncSummaryReportFromState(
+  state: CitySimState,
+  matchedBorderPorts: readonly ThroughRouteBorderPort[] = [],
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): SyncSummaryReport {
   const { exportSupply, unmetDemand } = state.localMarketSnapshot;
   const exportCopy: Record<string, number> = {};
   for (const [k, v] of Object.entries(exportSupply)) {
@@ -683,10 +704,14 @@ export function buildSyncSummaryReportFromState(state: CitySimState): SyncSummar
   for (const [k, v] of Object.entries(unmetDemand)) {
     if (v >= 0) unmetCopy[k] = v;
   }
+  const throughRouteCongestion =
+    matchedBorderPorts.length >= 2
+      ? computeClientThroughRouteCongestion(state, matchedBorderPorts, config)
+      : [];
   return {
     unmetDemand: unmetCopy,
     exportSupply: exportCopy,
-    throughRouteCongestion: [],
+    throughRouteCongestion,
   };
 }
 

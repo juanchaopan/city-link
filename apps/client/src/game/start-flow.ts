@@ -72,6 +72,7 @@ import {
   type SyncController,
   type SyncStatusSnapshot,
 } from './sync-controller';
+import { extractMatchedThroughRoutePorts } from './trade-controller';
 
 export * from './start-flow-types';
 
@@ -464,6 +465,10 @@ function ensureCitySimSession(
           ...pickEconomySyncMeta(city),
         }),
     clockOriginMs: city.clockOrigin,
+    getMatchedBorderPorts: () =>
+      rt.activeCitySession?.cityId === city.cityId
+        ? extractMatchedThroughRoutePorts(rt.activeCitySession.border.getViewModel().pairs)
+        : [],
     onLocalMailsChanged: () => {
       if (rt.activeCitySession?.cityId === city.cityId) {
         rt.activeCitySession.mail.syncLocalState();
@@ -878,6 +883,23 @@ function shouldPreservePendingLocalTax(
   return !serverSplitLocked;
 }
 
+function applyRegionResultFromSync(
+  rt: FlowRuntime,
+  active: ActiveCitySession,
+  result: CitySyncResult,
+): void {
+  if (!result.regionResult) return;
+  const applied = active.session.applyRegionResult(result.regionResult, result.serverTime);
+  if (!applied || !rt.syncController) return;
+  rt.syncController.saveManager.markDirty();
+  try {
+    const snap = rt.syncController.getStatus();
+    rt.syncController.saveManager.saveLocal(active.session.exportSave(snap.syncSeq));
+  } catch {
+    // 忽略本地二进制存储写入异常，保留脏标记待下次同步/退后台重试。
+  }
+}
+
 function reconcileCitySyncResult(
   rt: FlowRuntime,
   cityId: string,
@@ -888,8 +910,10 @@ function reconcileCitySyncResult(
   const metaPatch = pickEconomySyncMeta(
     preserveLocalTax ? { ...result, taxByClass: undefined } : result,
   );
-  if (rt.activeCitySession?.cityId === cityId) {
-    rt.activeCitySession.session.syncMeta({ ...metaPatch, nowMs: result.serverTime });
+  const active = rt.activeCitySession?.cityId === cityId ? rt.activeCitySession : null;
+  if (active) {
+    active.session.syncMeta({ ...metaPatch, nowMs: result.serverTime });
+    applyRegionResultFromSync(rt, active, result);
   }
   const cur = rt.store.get();
   if (cur.screen === 'city' && cur.city.cityId === cityId) {
@@ -906,8 +930,8 @@ function reconcileCitySyncResult(
       xpForNextLevel: computeXpForNextLevel(nextCity.level),
     });
   }
-  if (rt.activeCitySession?.cityId === cityId) {
-    const { mail, border } = rt.activeCitySession;
+  if (active) {
+    const { mail, border } = active;
     if (mail.getMailViewModel().isOffline) {
       void mail.notifyOnline();
     } else {

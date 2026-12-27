@@ -27,8 +27,8 @@ import { drawSatisfactionFaceGlyph } from './zone-icons';
 
 const { color, fontSize, size, space } = tokens;
 
-/** 顶栏带返回和视图名的数据视图（不含 `'none'` 与独立的 `'population'`）。 */
-export type ActiveServiceDataViewMode = Exclude<DataViewMode, 'none' | 'population'>;
+/** 顶栏带返回和视图名的数据视图（不含 `'none'`、独立的 `'population'` 与 F7 `'freight'`）。 */
+export type ActiveServiceDataViewMode = Exclude<DataViewMode, 'none' | 'population' | 'freight'>;
 
 /** 进入数据视图的来源层，用于左上角返回准确回到上一层。 */
 export type DataViewEntrySource = 'c3' | 'c4' | 'view-tray' | 'map';
