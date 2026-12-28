@@ -42,6 +42,7 @@ export function createStaticMailController(vm: MailViewModel): MailController {
     markNoticeRead: () => Promise.resolve({ ok: true, source: 'local', updated: false }),
     claimLevelReward: () =>
       Promise.resolve({ ok: false, reason: 'offline', message: '效果页只读' }),
+    applyExternalMailUpdate: () => undefined,
     syncLocalState: () => undefined,
     dispose: () => undefined,
   };

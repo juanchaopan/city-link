@@ -31,6 +31,7 @@ import {
 import { createOverlayStack, type OverlayStack, type Point2D } from '../overlay';
 import { createText } from '../text';
 import { tokens } from '../tokens';
+import { type AdPendingStaticFrameOptions, createAdPendingFxLayer } from './ad-pending-fx';
 import { resolveSimNetIncomeNegative } from './build-host-sim';
 import {
   type CityBuildHostCallbacks,
@@ -117,6 +118,7 @@ export interface CityScreenView extends ScreenView {
   openLevelUpRitual(params: LevelUpRitualOpenParams): LevelUpRitualHandle;
   closeLevelUpRitual(): void;
   setBadgeGlowProgress(phase01: number | null): void;
+  setAdPendingPreview(options: AdPendingStaticFrameOptions | null): void;
   openBorderPortById(pairId: string, kind: BorderPortKind): boolean;
   setBorderFrozenTime(timeMs: number | null, pulsePhase01?: number | null): void;
   setFreightAnimationPhase(phase01: number | null): void;
@@ -353,6 +355,7 @@ function stepCityScreenFrame(
   rt.mapView?.update(deltaMs);
   rt.buildHost?.tickFrame(deltaMs);
   rt.trafficFlow.step();
+  rt.adPendingFx?.update(deltaMs);
   deps.overlayHost.step(deltaMs);
   deps.featureBindings.stepFrame(deltaMs);
   rt.clockAccumMs += Math.max(0, deltaMs);
@@ -475,6 +478,9 @@ function applyHudVisuals(
   for (const child of deps.hudLayer.removeChildren()) child.destroy({ children: true });
   rt.hud = createCityHud(deps.metrics, aligned, rt.clock, deps.hudCallbacks);
   rt.hud.setTrayFocusMode(rt.trayFocusActive);
+  rt.hud.setPendingMoneySpinner(
+    rt.adPendingStaticPreview || rt.adController?.getPendingMoney()?.phase === 'pending',
+  );
   deps.hudLayer.addChild(rt.hud.view);
 }
 
@@ -542,6 +548,8 @@ function destroyCityScreenResources(params: {
   params.rt.economyViewUi = null;
   params.rt.buildHost?.destroy();
   params.rt.buildHost = null;
+  params.rt.adPendingFx?.destroy();
+  params.rt.adPendingFx = null;
   params.overlayHost.destroy();
   params.rt.mapView?.destroy();
   params.rt.mapView = null;
@@ -575,6 +583,13 @@ function createEconomyViewMethods(
     },
     setBadgeGlowProgress: (phase01: number | null) => {
       rt.hud.setBadgeGlowProgress(phase01);
+    },
+    setAdPendingPreview: (options: AdPendingStaticFrameOptions | null) => {
+      rt.adPendingStaticPreview = options !== null;
+      rt.hud.setPendingMoneySpinner(
+        options !== null || rt.adController?.getPendingMoney()?.phase === 'pending',
+      );
+      rt.adPendingFx?.setStaticFrame(options);
     },
     openBorderPortById: (pairId: string, kind: BorderPortKind) =>
       rt.buildHost?.openBorderPortById(pairId, kind) ?? false,
@@ -769,6 +784,7 @@ type CityScreenActions = Pick<
   | 'getMailController'
   | 'getBorderController'
   | 'getNotifySubscribeController'
+  | 'getRewardedAdController'
   | 'onSpeedUpRequest'
   | 'simSession'
   | 'economyController'
@@ -776,6 +792,7 @@ type CityScreenActions = Pick<
   | 'mailController'
   | 'borderController'
   | 'notifySubscribeController'
+  | 'adController'
   | 'buildController'
   | 'frozenSim'
   | 'now'
@@ -1019,6 +1036,7 @@ function mountCityBuildHostIfTerrainReady(
     simSession: actions.simSession ?? actions.getSimSession?.(),
     levelController: rt.levelController ?? undefined,
     borderController: rt.borderController ?? undefined,
+    adController: rt.adController ?? undefined,
     buildController: actions.buildController,
     syncSink: actions.getBuildSyncSink?.(),
     frozenSim: actions.frozenSim,
@@ -1088,7 +1106,12 @@ function assembleCityScreenLayers(
   if (buildHost) {
     view.addChild(buildHost.trayAndModeLayer, buildHost.bubbleLayer, buildHost.undoLayer);
   }
-  view.addChild(overlayHost.primaryLayer, overlayHost.fullScreenLayer, layers.ritualLayer);
+  view.addChild(
+    layers.adPendingFxLayer,
+    overlayHost.primaryLayer,
+    overlayHost.fullScreenLayer,
+    layers.ritualLayer,
+  );
 }
 
 function ensureFallbackEconomyController(rt: CityScreenRuntime, actions: CityScreenActions): void {
@@ -1191,6 +1214,17 @@ function setupCityScreenControllers(deps: DataViewDeps, actions: CityScreenActio
   refs.hudCallbacks = hudCallbacks;
   rt.hud = createCityHud(metrics, rt.state, rt.clock, hudCallbacks);
   layers.hudLayer.addChild(rt.hud.view);
+  rt.adPendingFx = createAdPendingFxLayer(metrics, () => rt.hud.getMoneyPillTargetPoint(), {
+    onFadeFinished: () => {
+      rt.adController?.clearPendingMoney();
+    },
+  });
+  layers.adPendingFxLayer.addChild(rt.adPendingFx.view);
+  const initialPending = rt.adController?.getPendingMoney() ?? null;
+  if (initialPending) {
+    rt.hud.setPendingMoneySpinner(initialPending.phase === 'pending');
+    rt.adPendingFx.syncState(initialPending);
+  }
   rt.buildHost = mountCityBuildHostIfTerrainReady({
     metrics,
     rt,

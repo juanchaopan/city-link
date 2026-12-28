@@ -13,12 +13,14 @@ import type { EconomyController, EconomyOverlayCategory } from '../../game/econo
 import { computeGameClock, type GameClockSnapshot } from '../../game/game-clock';
 import type { LevelController } from '../../game/level-controller';
 import type { MailController } from '../../game/mail-controller';
+import type { RewardedAdController } from '../../game/rewarded-ad-controller';
 import type { CityScreenState } from '../../game/start-flow';
 import type { CityMapView } from '../../render/city-map-view';
 import type { PopulationViewMode } from '../../render/population-overlay';
 import type { TrafficSubMode } from '../../render/traffic-overlay';
 import type { OverlayStack } from '../overlay';
 import { tokens } from '../tokens';
+import type { AdPendingFxHandle } from './ad-pending-fx';
 import type { CityBuildHostHandle } from './city-build-host';
 import type { CityHudHandle } from './city-hud';
 import type { EconomyViewHandle } from './economy-view';
@@ -43,6 +45,7 @@ export interface CityScreenLayers {
   readonly serviceViewLayer: Container;
   readonly economyViewLayer: Container;
   readonly trafficFlowLayer: Container;
+  readonly adPendingFxLayer: Container;
   readonly ritualLayer: Container;
 }
 
@@ -70,6 +73,9 @@ export interface CityScreenRuntime {
   levelController: LevelController | null;
   mailController: MailController | null;
   borderController: BorderController | null;
+  adController: RewardedAdController | null;
+  adPendingFx: AdPendingFxHandle | null;
+  adPendingStaticPreview: boolean;
   populationViewMode: PopulationViewMode;
   populationViewSource: PopulationViewEntrySource;
   populationViewUi: PopulationViewHandle | null;
@@ -160,6 +166,9 @@ export function createCityScreenRuntime(
     levelController: null,
     mailController: null,
     borderController: null,
+    adController: null,
+    adPendingFx: null,
+    adPendingStaticPreview: false,
     populationViewMode: 'off',
     populationViewSource: 'map',
     populationViewUi: null,
@@ -200,6 +209,7 @@ export function createCityScreenLayers(metrics: UiLayoutMetrics): CityScreenLaye
     serviceViewLayer: createLayer('city-service-view-layer'),
     economyViewLayer: createLayer('city-economy-view-layer'),
     trafficFlowLayer: createLayer('city-traffic-flow-layer'),
+    adPendingFxLayer: createLayer('city-ad-pending-fx-layer'),
     ritualLayer: createLayer('city-level-up-ritual-layer'),
   };
 }

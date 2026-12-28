@@ -13,7 +13,9 @@ import type {
   NoticeMailViewItem,
   PendingMailViewItem,
 } from '../../game/mail-controller';
+import { formatCardMoney } from '../format';
 import type { OverlayStack } from '../overlay';
+import { readAdTouchpointSnapshot } from './ad-touchpoint-ui';
 import type { EconomyViewController } from './city-data-views';
 import { resolveBadgeCanLevelUp, resolveConnectionStatus } from './city-hud';
 import type { CityOverlayHost, CityOverlayHostOptions } from './city-overlays';
@@ -55,11 +57,13 @@ export interface CityFeatureBindingDeps {
     | 'mailController'
     | 'borderController'
     | 'notifySubscribeController'
+    | 'adController'
     | 'getEconomyController'
     | 'getLevelController'
     | 'getMailController'
     | 'getBorderController'
     | 'getNotifySubscribeController'
+    | 'getRewardedAdController'
     | 'frozenSim'
     | 'now'
   >;
@@ -84,13 +88,14 @@ function pickController<T>(
   return direct ?? getter?.() ?? null;
 }
 
-/** 将外部注入的经济、等级、站内信与边界控制器挂载到运行时（缺省经济控制器在 buildHost 挂载后回退创建）。 */
+/** 将外部注入的经济、等级、站内信、边界与激励视频控制器挂载到运行时（缺省经济控制器在 buildHost 挂载后回退创建）。 */
 export function attachFeatureControllersToRuntime(deps: CityFeatureBindingDeps): void {
   const { rt, actions } = deps;
   rt.levelController = pickController(actions.levelController, actions.getLevelController);
   rt.mailController = pickController(actions.mailController, actions.getMailController);
   rt.economyController = pickController(actions.economyController, actions.getEconomyController);
   rt.borderController = pickController(actions.borderController, actions.getBorderController);
+  rt.adController = pickController(actions.adController, actions.getRewardedAdController);
 }
 
 function closeRitualIfOpen(rt: CityScreenRuntime, layers: CityScreenLayers): void {
@@ -389,6 +394,72 @@ function stepEconomySecondTick(
   }
 }
 
+function handleWatchVideoMoney(deps: CityFeatureBindingDeps, guard: DisposalGuard): void {
+  const { rt } = deps;
+  if (!rt.adController) {
+    showNotice(rt, '激励视频服务未就绪');
+    return;
+  }
+  const isOnline = resolveConnectionStatus(rt.state) === 'online';
+  void rt.adController
+    .trigger({
+      purpose: 'video_money',
+      cityId: rt.state.city.cityId,
+      isOnline,
+      cityLevel: rt.state.city.level,
+    })
+    .then((outcome) => {
+      if (guard.isDisposed()) return;
+      if (outcome.status === 'completed' && outcome.mode === 'free_claim' && outcome.credit) {
+        rt.hud.showMoneyFloat(`+${formatCardMoney(outcome.credit.amount)}`);
+        deps.onRefreshHudFromControllers();
+        return;
+      }
+      if (outcome.status === 'failed') {
+        showNotice(rt, outcome.userMessage);
+      }
+    });
+}
+
+function handleDoubleMailReward(
+  deps: CityFeatureBindingDeps,
+  guard: DisposalGuard,
+  mailId: string,
+): void {
+  const { rt, actions } = deps;
+  if (!rt.adController) {
+    showNotice(rt, '激励视频服务未就绪');
+    return;
+  }
+  const isOnline = resolveConnectionStatus(rt.state) === 'online';
+  void rt.adController
+    .trigger({
+      purpose: 'double_level_reward',
+      cityId: rt.state.city.cityId,
+      targetId: mailId,
+      isOnline,
+      cityLevel: rt.state.city.level,
+    })
+    .then((outcome) => {
+      if (guard.isDisposed()) return;
+      if (outcome.status === 'completed') {
+        if (outcome.mail) {
+          rt.mailController?.applyExternalMailUpdate(outcome.mail, outcome.mailVersion);
+        }
+        deps.onRefreshHudFromControllers();
+        const sub = pickController(
+          actions.notifySubscribeController,
+          actions.getNotifySubscribeController,
+        );
+        void sub?.triggerSubscribe('claim_level_reward');
+        return;
+      }
+      if (outcome.status === 'failed') {
+        showNotice(rt, outcome.userMessage);
+      }
+    });
+}
+
 function buildOverlayCallbacks(
   deps: CityFeatureBindingDeps,
   guard: DisposalGuard,
@@ -400,6 +471,16 @@ function buildOverlayCallbacks(
     getLevelViewModel: (): LevelViewModel | undefined => rt.levelController?.getLevelViewModel(),
     getMailViewModel: (): MailViewModel | undefined =>
       rt.mailController?.getMailViewModel(resolveNowMs(deps)),
+    getVideoMoneyTouchpoint: () =>
+      readAdTouchpointSnapshot(rt.adController, 'video_money', {
+        isOnline: resolveConnectionStatus(rt.state) === 'online',
+        cityLevel: rt.state.city.level,
+      }),
+    getDoubleRewardTouchpoint: () =>
+      readAdTouchpointSnapshot(rt.adController, 'double_level_reward', {
+        isOnline: resolveConnectionStatus(rt.state) === 'online',
+        cityLevel: rt.state.city.level,
+      }),
     getNowMs: () => resolveNowMs(deps),
     onOpenEconomyOverlay: (category: EconomyOverlayCategory) => {
       economyViewCtrl.open(category);
@@ -408,7 +489,7 @@ function buildOverlayCallbacks(
       handleTaxTierChanged(deps, scope, tier);
     },
     onPressWatchVideoMoney: () => {
-      showNotice(rt, '激励视频将在后续版本开放');
+      handleWatchVideoMoney(deps, guard);
     },
     onRequestLevelUp: () => {
       triggerLevelUpFlow(deps, guard);
@@ -422,8 +503,8 @@ function buildOverlayCallbacks(
     onClaimMailReward: (mailId) => {
       handleClaimMailReward(deps, guard, mailId);
     },
-    onPressDoubleMailReward: () => {
-      showNotice(rt, '激励视频翻倍将在后续版本开放');
+    onPressDoubleMailReward: (mailId) => {
+      handleDoubleMailReward(deps, guard, mailId);
     },
     onPressBorderStubMail: (item) => {
       handleBorderStubPressed(deps, item);
@@ -440,21 +521,60 @@ function buildOverlayCallbacks(
   };
 }
 
-/** 构造主界面的经济、等级与站内信协调器。 */
-export function createCityFeatureBindings(deps: CityFeatureBindingDeps): CityFeatureBindings {
-  const { rt, layers, overlayStack } = deps;
-  attachFeatureControllersToRuntime(deps);
-  let disposed = false;
-  const guard: DisposalGuard = { isDisposed: () => disposed };
+function syncOpenMoneyCardForAdChange(deps: CityFeatureBindingDeps, isPending: boolean): void {
+  const { rt, overlayStack } = deps;
+  if (overlayStack.getState().primary?.id !== 'money') return;
+  if (isPending) {
+    overlayStack.dismissPrimaryOverlay();
+    return;
+  }
+  deps.getOverlayHost().syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
+}
 
+function syncUiForAdControllerChange(deps: CityFeatureBindingDeps): void {
+  const { rt, overlayStack } = deps;
+  const pending = rt.adController?.getPendingMoney() ?? null;
+  const isPending = pending?.phase === 'pending';
+  rt.hud.setPendingMoneySpinner(isPending);
+  rt.adPendingFx?.syncState(pending);
+  syncOpenMoneyCardForAdChange(deps, isPending);
+
+  const topFs = overlayStack.getState().fullScreens.at(-1);
+  if (topFs?.id === 'mail' && rt.mailController) {
+    const nowMs = resolveNowMs(deps);
+    deps.getOverlayHost().refreshActiveMail(rt.mailController.getMailViewModel(nowMs), nowMs);
+  }
+}
+
+function bindFeatureStoreSubscriptions(
+  deps: CityFeatureBindingDeps,
+  guard: DisposalGuard,
+): () => void {
+  const { rt } = deps;
   const unsubMail = rt.mailController?.store.subscribe((vm) => {
-    if (disposed) return;
+    if (guard.isDisposed()) return;
     deps.getOverlayHost().refreshActiveMail(vm, resolveNowMs(deps));
     if (rt.state.pendingMailCount !== vm.pendingCount) {
       rt.state = { ...rt.state, pendingMailCount: vm.pendingCount };
       deps.onRefreshHudFromControllers();
     }
   });
+  const unsubAd = rt.adController?.subscribe(() => {
+    if (!guard.isDisposed()) syncUiForAdControllerChange(deps);
+  });
+  return () => {
+    unsubMail?.();
+    unsubAd?.();
+  };
+}
+
+/** 构造主界面的经济、等级与站内信协调器。 */
+export function createCityFeatureBindings(deps: CityFeatureBindingDeps): CityFeatureBindings {
+  const { rt, layers, overlayStack } = deps;
+  attachFeatureControllersToRuntime(deps);
+  let disposed = false;
+  const guard: DisposalGuard = { isDisposed: () => disposed };
+  const disposeSubscriptions = bindFeatureStoreSubscriptions(deps, guard);
 
   const canBadgeLevelUpNow = (): boolean =>
     rt.levelController
@@ -489,7 +609,7 @@ export function createCityFeatureBindings(deps: CityFeatureBindingDeps): CityFea
     },
     dispose() {
       disposed = true;
-      unsubMail?.();
+      disposeSubscriptions();
       closeRitualIfOpen(rt, layers);
     },
   };

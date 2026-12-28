@@ -94,8 +94,10 @@ export interface CityHudHandle {
   readonly view: Container;
   readonly structureKey: string;
   readonly row2BottomY: number;
+  getMoneyPillTargetPoint(): HudAnchorPoint;
   updateMoney(moneyFen: number): void;
   updateBankruptcy(inProtection: boolean, remainingSec: number): void;
+  setPendingMoneySpinner(active: boolean): void;
   updateClock(clock: GameClockSnapshot): void;
   showMoneyFloat(text: string): void;
   step(deltaMs: number): void;
@@ -463,11 +465,15 @@ export interface MoneyPillBankruptcyState {
   readonly remainingSec: number;
 }
 
+const MONEY_SPINNER_PERIOD_MS = 900;
+
 export interface MoneyPillHandle {
   readonly view: ButtonContainer;
   getWidth(): number;
   update(moneyFen: number): void;
   updateBankruptcy(inProtection: boolean, remainingSec: number): void;
+  setPendingSpinner(active: boolean): void;
+  stepSpinner(deltaMs: number): void;
 }
 
 function createCoinMedallion(): Container {
@@ -569,20 +575,38 @@ function createBankruptcySlot(getPillWidth: () => number) {
   };
 }
 
+function createPendingMoneySpinner(): Graphics {
+  const spinner = new Graphics();
+  spinner.label = 'city-money-pending-spinner';
+  const r = 6;
+  spinner.circle(0, 0, r).stroke({ color: color.goldLight, width: 2, alpha: 0.28 });
+  spinner
+    .moveTo(0, -r)
+    .arc(0, 0, r, -Math.PI / 2, Math.PI * 0.65)
+    .stroke({ color: color.goldBright, width: 2.2, cap: 'round' });
+  spinner.visible = false;
+  return spinner;
+}
+
 function layoutMoneyPillVisual(parts: {
   readonly bg: Graphics;
   readonly text: ReturnType<typeof createText>;
   readonly negArrow: Graphics | null;
+  readonly pendingSpinner: Graphics;
   readonly plusBtn: Container;
   readonly button: ButtonContainer;
   readonly isNegative: boolean;
 }): number {
-  const { bg, text, negArrow, plusBtn, button, isNegative } = parts;
+  const { bg, text, negArrow, pendingSpinner, plusBtn, button, isNegative } = parts;
   text.position.set(ROW2_PILL_HEIGHT + 4, Math.round((ROW2_PILL_HEIGHT - text.height) / 2));
   let cursor = ROW2_PILL_HEIGHT + 4 + Math.ceil(text.width) + 4;
   if (negArrow) {
     negArrow.position.set(cursor, Math.round((ROW2_PILL_HEIGHT - 6) / 2));
     cursor += 11;
+  }
+  if (pendingSpinner.visible) {
+    pendingSpinner.position.set(cursor + 7, Math.round(ROW2_PILL_HEIGHT / 2));
+    cursor += 18;
   }
   plusBtn.position.set(cursor, Math.round((ROW2_PILL_HEIGHT - 18) / 2));
   const width = Math.max(88, cursor + 22);
@@ -615,19 +639,26 @@ function createMoneyPillVisualParts(moneyFen: number, netIncomeNegative: boolean
     negArrow.poly([0, 0, 8, 0, 4, 6]).fill(color.netNegGray);
     visual.addChild(negArrow);
   }
+  const pendingSpinner = createPendingMoneySpinner();
   const plusBtn = createMoneyPlusBadge();
-  visual.addChild(text, plusBtn);
-  return { visual, bg, text, negArrow, plusBtn };
+  visual.addChild(text, pendingSpinner, plusBtn);
+  return { visual, bg, text, negArrow, pendingSpinner, plusBtn };
 }
 
-/** 创建主界面与建造模式共用的顶部资金胶囊（负资变灰、破产角标挂沙漏倒计时，不额外占顶栏宽度）。 */
+function stepMoneySpinnerRotation(pendingSpinner: Graphics, deltaMs: number): void {
+  if (!pendingSpinner.visible || deltaMs <= 0) return;
+  pendingSpinner.rotation =
+    (pendingSpinner.rotation + (deltaMs / MONEY_SPINNER_PERIOD_MS) * Math.PI * 2) % (Math.PI * 2);
+}
+
+/** 创建主界面与建造模式共用的顶部资金胶囊（负资变灰、破产角标挂沙漏倒计时、到账中数字与 + 之间转圈）。 */
 export function createMoneyPill(
   moneyFen: number,
   netIncomeNegative: boolean,
   onPress?: () => void,
   bankruptcy?: MoneyPillBankruptcyState,
 ): MoneyPillHandle {
-  const { visual, bg, text, negArrow, plusBtn } = createMoneyPillVisualParts(
+  const { visual, bg, text, negArrow, pendingSpinner, plusBtn } = createMoneyPillVisualParts(
     moneyFen,
     netIncomeNegative,
   );
@@ -647,6 +678,7 @@ export function createMoneyPill(
       bg,
       text,
       negArrow,
+      pendingSpinner,
       plusBtn,
       button,
       isNegative: lastNegative,
@@ -671,6 +703,15 @@ export function createMoneyPill(
     },
     updateBankruptcy: (active, remainingSec) => {
       bankruptcySlot.update(active, remainingSec);
+    },
+    setPendingSpinner(active) {
+      if (pendingSpinner.visible === active) return;
+      pendingSpinner.visible = active;
+      if (!active) pendingSpinner.rotation = 0;
+      relayout();
+    },
+    stepSpinner: (deltaMs) => {
+      stepMoneySpinnerRotation(pendingSpinner, deltaMs);
     },
   };
 }
@@ -982,8 +1023,11 @@ function populateTopRow(
 interface Row2MetricsHandle {
   readonly row2Y: number;
   readonly row2BottomY: number;
+  getMoneyPillTargetPoint(): HudAnchorPoint;
   updateMoney(moneyFen: number): void;
   updateBankruptcy(inProtection: boolean, remainingSec: number): void;
+  setPendingMoneySpinner(active: boolean): void;
+  stepSpinner(deltaMs: number): void;
   showMoneyFloat(text: string): void;
   stepMoneyFloat(deltaMs: number): void;
   setSecondaryVisible(visible: boolean): void;
@@ -1071,6 +1115,50 @@ function createMoneyFloatSlot(getMoneyWidth: () => number) {
   };
 }
 
+function buildRow2MetricsHandle(params: {
+  readonly row2Y: number;
+  readonly row2BottomY: number;
+  readonly baseX: number;
+  readonly row2Container: Container;
+  readonly pills: ReturnType<typeof buildRow2Pills>;
+  readonly moneyFloat: ReturnType<typeof createMoneyFloatSlot>;
+  readonly relayout: () => void;
+}): Row2MetricsHandle {
+  const { row2Y, row2BottomY, baseX, row2Container, pills, moneyFloat, relayout } = params;
+  return {
+    row2Y,
+    row2BottomY,
+    getMoneyPillTargetPoint: () => ({
+      x: baseX + (pills.money.getWidth() / 2) * row2Container.scale.x,
+      y: row2Y + Math.round(ROW2_PILL_HEIGHT / 2),
+    }),
+    updateMoney: (moneyFen) => {
+      pills.money.update(moneyFen);
+      relayout();
+    },
+    updateBankruptcy: (inProtection, remainingSec) => {
+      pills.money.updateBankruptcy(inProtection, remainingSec);
+    },
+    setPendingMoneySpinner: (active) => {
+      pills.money.setPendingSpinner(active);
+      relayout();
+    },
+    stepSpinner: (deltaMs) => {
+      pills.money.stepSpinner(deltaMs);
+    },
+    showMoneyFloat: (text) => {
+      moneyFloat.show(text);
+    },
+    stepMoneyFloat: (deltaMs) => {
+      moneyFloat.step(deltaMs);
+    },
+    setSecondaryVisible: (visible) => {
+      pills.pop.view.visible = visible;
+      pills.sat.view.visible = visible;
+    },
+  };
+}
+
 function populateRow2Metrics(
   hud: Container,
   metrics: UiLayoutMetrics,
@@ -1093,7 +1181,6 @@ function populateRow2Metrics(
     (localX) => baseX + localX * row2Container.scale.x,
     callbacks,
   );
-
   const relayout = () => {
     layoutRow2Pills(row2Container, pills, { baseX, row2Y, maxWidth });
   };
@@ -1101,28 +1188,15 @@ function populateRow2Metrics(
   const moneyFloat = createMoneyFloatSlot(() => pills.money.getWidth());
   row2Container.addChild(pills.money.view, pills.pop.view, pills.sat.view, moneyFloat.view);
   hud.addChild(row2Container);
-
-  return {
+  return buildRow2MetricsHandle({
     row2Y,
     row2BottomY,
-    updateMoney(moneyFen) {
-      pills.money.update(moneyFen);
-      relayout();
-    },
-    updateBankruptcy: (inProtection, remainingSec) => {
-      pills.money.updateBankruptcy(inProtection, remainingSec);
-    },
-    showMoneyFloat: (text) => {
-      moneyFloat.show(text);
-    },
-    stepMoneyFloat: (deltaMs) => {
-      moneyFloat.step(deltaMs);
-    },
-    setSecondaryVisible(visible) {
-      pills.pop.view.visible = visible;
-      pills.sat.view.visible = visible;
-    },
-  };
+    baseX,
+    row2Container,
+    pills,
+    moneyFloat,
+    relayout,
+  });
 }
 
 function populateRightSideButtons(
@@ -1263,11 +1337,15 @@ export function createCityHud(
     view: hud,
     structureKey: buildCityHudStructureKey(state),
     row2BottomY: row2.row2BottomY,
+    getMoneyPillTargetPoint: () => row2.getMoneyPillTargetPoint(),
     updateMoney: (moneyFen) => {
       row2.updateMoney(moneyFen);
     },
     updateBankruptcy: (inProtection, remainingSec) => {
       row2.updateBankruptcy(inProtection, remainingSec);
+    },
+    setPendingMoneySpinner: (active) => {
+      row2.setPendingMoneySpinner(active);
     },
     updateClock: (nextClock) => {
       timeRow.update(nextClock);
@@ -1277,6 +1355,7 @@ export function createCityHud(
     },
     step: (deltaMs) => {
       levelBadge.step(deltaMs);
+      row2.stepSpinner(deltaMs);
       row2.stepMoneyFloat(deltaMs);
     },
     setBadgeGlowProgress: (phase01) => {

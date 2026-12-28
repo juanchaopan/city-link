@@ -24,6 +24,19 @@ function requestCityNameInput(
   };
 }
 
+function createControllerGetters(controller: StartFlowController) {
+  return {
+    getBuildSyncSink: () => controller.getSyncController() ?? undefined,
+    getSimSession: () => controller.getCitySimSession() ?? undefined,
+    getEconomyController: () => controller.getEconomyController() ?? undefined,
+    getLevelController: () => controller.getLevelController() ?? undefined,
+    getMailController: () => controller.getMailController() ?? undefined,
+    getBorderController: () => controller.getBorderController() ?? undefined,
+    getNotifySubscribeController: () => controller.getNotifySubscribeController(),
+    getRewardedAdController: () => controller.getRewardedAdController(),
+  };
+}
+
 /** 将状态机控制方法与平台输入能力适配为 ui 层动作回调表。 */
 export function createUiActions(
   controller: StartFlowController,
@@ -51,6 +64,7 @@ export function createUiActions(
     onSelectOffer: (slotId) => {
       void controller.selectOffer(slotId);
     },
+    onRerollSlot: fire(() => controller.rerollSlot()),
     onConfirmSlot: () => {
       controller.confirmSlot();
     },
@@ -75,13 +89,7 @@ export function createUiActions(
       controller.applyAppUpdate();
     },
     onRequestNeighbors: fire(() => controller.requestNeighbors()),
-    getBuildSyncSink: () => controller.getSyncController() ?? undefined,
-    getSimSession: () => controller.getCitySimSession() ?? undefined,
-    getEconomyController: () => controller.getEconomyController() ?? undefined,
-    getLevelController: () => controller.getLevelController() ?? undefined,
-    getMailController: () => controller.getMailController() ?? undefined,
-    getBorderController: () => controller.getBorderController() ?? undefined,
-    getNotifySubscribeController: () => controller.getNotifySubscribeController(),
+    ...createControllerGetters(controller),
     now: () => platform.now(),
   };
 }
@@ -157,6 +165,7 @@ export async function startApp(platform: Platform): Promise<void> {
     storage: platform.storage,
     binaryStorage: platform,
     cloudStorage: platform,
+    adPort: platform,
     requestSubscribeMessage: (templates) => platform.requestSubscribeMessage(templates),
     applyAppUpdate: () => {
       platform.applyAppUpdate();
