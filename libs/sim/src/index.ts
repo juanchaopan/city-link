@@ -158,6 +158,7 @@ export type {
   SatisfactionTierName,
   XpMoneySource,
 } from './level-unlocks';
+export { computeCreditXp } from './credit-xp';
 export {
   computeSaveHash,
   createInitialCitySave,
@@ -841,14 +842,25 @@ export type {
 } from './sync-facility-verify';
 export { verifyXpDelta } from './sync-money-verify';
 export {
-  buildBaselineChangesFromSave,
   calculateOfflineClaim,
+  computeOfflinePopulationXp,
+  resolveSyncWindow,
+  settleOfflineGap,
+} from './offline-settlement';
+export type {
+  CalculateOfflineClaimInput,
+  CalculateOfflineClaimResult,
+  OfflineGapSettlement,
+  SettleOfflineGapInput,
+  SyncWindow,
+  SyncWindowInput,
+} from './offline-settlement';
+export {
+  buildBaselineChangesFromSave,
   verifyBaselineRebuild,
   verifySyncBatch,
 } from './sync-verify';
 export type {
-  CalculateOfflineClaimInput,
-  CalculateOfflineClaimResult,
   CityMetaForVerify,
   SyncAuditClip,
   SyncClipReason,

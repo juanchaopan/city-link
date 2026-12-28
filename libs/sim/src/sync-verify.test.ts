@@ -9,7 +9,6 @@ import type {
 } from '@city-link/protocol';
 import { describe, expect, it } from 'vitest';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
-import { computeOfflineExtendHours } from './economy';
 import {
   cancelConstruction,
   commitClearForest,
@@ -33,7 +32,6 @@ import {
 import type { RemovedRoadTileCreditMap } from './sync-road-verify';
 import {
   buildBaselineChangesFromSave,
-  calculateOfflineClaim,
   decayByHalfLife,
   verifyBaselineRebuild,
   verifySyncBatch,
@@ -621,121 +619,6 @@ describe('verifySyncBatch', () => {
       agricultural: 0,
     });
     expect(resOffline.nextVerifiedHoursMilli).toBe(24_000);
-  });
-});
-
-describe('calculateOfflineClaim', () => {
-  it('未超过离线门槛返回 null，机器人门槛为 60 分钟', () => {
-    expect(
-      calculateOfflineClaim({
-        cityId: 'p1_1',
-        fromTime: BASE_TIME,
-        toTime: BASE_TIME + 10 * MINUTE_MS, // 正好 10 分钟不超门槛
-        isBot: false,
-        taxRateByClass: {
-          residential: 'normal',
-          commercial: 'normal',
-          industrial: 'normal',
-          agricultural: 'normal',
-        },
-        verifiedTaxByClass: { residential: 100_000, commercial: 0, industrial: 0, agricultural: 0 },
-        verifiedHoursMilli: 10_000,
-        hourlyMaintenanceFloor: 1_000,
-      }),
-    ).toBeNull();
-
-    // 机器人 30 分钟不算离线
-    expect(
-      calculateOfflineClaim({
-        cityId: 'bot_1',
-        fromTime: BASE_TIME,
-        toTime: BASE_TIME + 30 * MINUTE_MS,
-        isBot: true,
-        taxRateByClass: {
-          residential: 'normal',
-          commercial: 'normal',
-          industrial: 'normal',
-          agricultural: 'normal',
-        },
-        verifiedTaxByClass: { residential: 100_000, commercial: 0, industrial: 0, agricultural: 0 },
-        verifiedHoursMilli: 10_000,
-        hourlyMaintenanceFloor: 1_000,
-      }),
-    ).toBeNull();
-  });
-
-  it('按四类滑动平均税率取离开档与正常档较低者，并受 capHours 封顶约束', () => {
-    // 离开 10 现实小时 = 600 游戏小时，受 capHours = 480 封顶，可延长
-    const result = calculateOfflineClaim({
-      cityId: 'p1_1',
-      fromTime: BASE_TIME,
-      toTime: BASE_TIME + 600 * MINUTE_MS,
-      isBot: false,
-      taxRateByClass: {
-        residential: 'high', // 高档应按 normal (100%) 折算，不享受 125%
-        commercial: 'low', // 低档按 75% 折算
-        industrial: 'normal',
-        agricultural: 'normal',
-      },
-      verifiedTaxByClass: {
-        residential: 10_000, // 1000 分/游戏小时
-        commercial: 20_000, // 2000 分/游戏小时
-        industrial: 0,
-        agricultural: 0,
-      },
-      verifiedHoursMilli: 10_000, // 10 游戏小时
-      hourlyMaintenanceFloor: 500,
-      tollsShown: 8_888,
-    });
-
-    expect(result).not.toBeNull();
-    if (!result) throw new Error('expected offline claim');
-    expect(result.claim.id).toBe(`p1_1_${String(BASE_TIME)}`);
-    expect(result.claim.capHours).toBe(480);
-    expect(result.claim.extraHours).toBe(240);
-    expect(result.claim.taxByClass.residential).toBe(480 * 1_000);
-    expect(result.claim.taxByClass.commercial).toBe(480 * 2_000 * 0.75);
-    expect(result.claim.maintenance).toBe(480 * 500);
-    expect(result.claim.tollsShown).toBe(8_888);
-    expect(result.totalTax).toBe(480_000 + 720_000);
-    expect(result.netAmount).toBe(1_200_000 - 240_000);
-    expect(result.canExtend).toBe(true);
-  });
-
-  it('canExtend 与 computeOfflineExtendHours 单一真源一致：480h+30s 不可延长，481h 可延长 1h', () => {
-    const msPerGameHour = BALANCE_CONFIG_V1.time.calendar.secPerGameHour * 1_000;
-    const baseInput = {
-      cityId: 'p1_1',
-      fromTime: BASE_TIME,
-      isBot: false,
-      taxRateByClass: {
-        residential: 'normal' as const,
-        commercial: 'normal' as const,
-        industrial: 'normal' as const,
-        agricultural: 'normal' as const,
-      },
-      verifiedTaxByClass: { residential: 10_000, commercial: 0, industrial: 0, agricultural: 0 },
-      verifiedHoursMilli: 10_000,
-      hourlyMaintenanceFloor: 100,
-    };
-
-    const elapsed480h30s = 480 * msPerGameHour + 30_000;
-    const claim480h30s = calculateOfflineClaim({
-      ...baseInput,
-      toTime: BASE_TIME + elapsed480h30s,
-    });
-    expect(claim480h30s).not.toBeNull();
-    expect(computeOfflineExtendHours(elapsed480h30s, 480)).toBe(0);
-    expect(claim480h30s?.canExtend).toBe(false);
-
-    const elapsed481h = 481 * msPerGameHour;
-    const claim481h = calculateOfflineClaim({
-      ...baseInput,
-      toTime: BASE_TIME + elapsed481h,
-    });
-    expect(claim481h).not.toBeNull();
-    expect(computeOfflineExtendHours(elapsed481h, 480)).toBe(1);
-    expect(claim481h?.canExtend).toBe(true);
   });
 });
 

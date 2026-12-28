@@ -1,5 +1,5 @@
 /**
- * 同步增量校验、资金守恒截断、离线收益与重建基线引擎。
+ * 同步增量校验、资金守恒截断与重建基线引擎。
  *
  * 严格遵循纯整数与定点运算，无 Math.random / Date / Math.pow / Math.exp / Math.log，
  * 客户端预测与服务端校验调用完全相同的逻辑。
@@ -9,20 +9,25 @@ import type {
   BaselineRebuild,
   CitySyncRequest,
   Climate,
-  OfflineClaimSummary,
   PendingCredit,
   SyncChanges,
   SyncTransitLine,
   TaxByClass,
 } from '@city-link/protocol';
 import type { ClearedForestRun, TaxRateByClass } from './codec-sections';
-import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
+import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
-import { areTaxRatesUniform, computeOfflineExtendHours, normalizeTaxRateByClass } from './economy';
-import { clampInt, floorDiv, mulDivFloor } from './fixed-math';
+import { areTaxRatesUniform, normalizeTaxRateByClass } from './economy';
+import { clampInt, mulDivFloor } from './fixed-math';
+import {
+  readReportedMoney,
+  resolveSyncWindow,
+  withdrawProvisionalMoney,
+} from './offline-settlement';
+import type { ReportedMoney, SyncWindow } from './offline-settlement';
 import type { CitySaveData } from './save-codec';
 import { hasActiveAgriTechPark, hasActiveRewardBuilding } from './sync-costs';
-import type { BudgetByService, PolicyTier } from './sync-costs';
+import type { BudgetByService } from './sync-costs';
 import { applyAllEntityChanges } from './sync-entity-apply';
 import type { EntityChangesResult } from './sync-entity-apply';
 import {
@@ -31,7 +36,7 @@ import {
   updateTaxEma,
   verifyXpDelta,
 } from './sync-money-verify';
-import { ClipCollector, MS_PER_SEC } from './sync-verify-types';
+import { ClipCollector } from './sync-verify-types';
 import type { SyncAuditClip } from './sync-verify-types';
 import { countWaivedZoneForestTiles, settleWaivedZoneForest } from './sync-zone-forest-waiver';
 import type { SimTerrainView } from './terrain-view';
@@ -97,9 +102,15 @@ export interface VerifySyncBatchResult {
   expectedMaxMoneyDelta: number;
   /** 本批新核销的服务端入账总额（整数分，单独累加到服务端城市资金，不计入本地 moneyDelta 上限）。 */
   newlyAppliedCreditsTotal: number;
-  /** 负向资金纠偏量（<= 0；若未超上限则为 0），保证 request.moneyDelta + adjustDelta <= expectedMaxMoneyDelta。 */
+  /**
+   * 手机要补记的资金更正，保证 request.moneyDelta + adjustDelta <= expectedMaxMoneyDelta。
+   * 在线时只会因截断为负；离线段撤掉临时的税和维护费，维护费比税多时为正。
+   */
   adjustDelta: number;
-  /** 核对后的城市资金（= cityMeta.money + newlyAppliedCreditsTotal + request.moneyDelta + adjustDelta）。 */
+  /**
+   * 核对后的城市资金（= cityMeta.money + newlyAppliedCreditsTotal + request.moneyDelta + adjustDelta）。
+   * 离线维护费由 `settleOfflineGap` 从这个数里扣。
+   */
   nextMoney: number;
   minXpDelta: number;
   maxXpDelta: number;
@@ -109,32 +120,6 @@ export interface VerifySyncBatchResult {
   /** 经市政厅分税门控核准后的本批生效四类税率档位。 */
   effectiveTaxByClass: TaxRateByClass;
   audit: SyncAuditClip;
-}
-
-/** `calculateOfflineClaim` 的输入参数。 */
-export interface CalculateOfflineClaimInput {
-  cityId: string;
-  fromTime: number;
-  toTime: number;
-  isBot: boolean;
-  taxRateByClass: TaxRateByClass;
-  verifiedTaxByClass: TaxByClass;
-  verifiedHoursMilli: number;
-  /** 离开时每小时维护费下限（整数分/游戏小时，已按离开时预算折算）。 */
-  hourlyMaintenanceFloor: number;
-  tollsShown?: number;
-  config?: BalanceConfig;
-}
-
-/** `calculateOfflineClaim` 的计算结果。 */
-export interface CalculateOfflineClaimResult {
-  claim: OfflineClaimSummary;
-  /** 四类离线税合计（对应写入离线 credit 的金额）。 */
-  totalTax: number;
-  /** 离线净收益（totalTax - maintenance，可为负）。 */
-  netAmount: number;
-  /** 本次实际离线时长是否超过基础补算上限（是否展示延长按钮）。 */
-  canExtend: boolean;
 }
 
 /** `verifyBaselineRebuild` 的输入参数。 */
@@ -191,21 +176,12 @@ function sumCreditsAmount(credits: readonly PendingCredit[]): number {
   return total;
 }
 
-function computeOnlineWindow(
-  lastSyncAt: number,
-  serverNow: number,
-  isBot: boolean,
-  config: BalanceConfig,
-): { isOfflineGap: boolean; onlineHoursMilli: number } {
-  const offlineThresholdSec = isBot
-    ? config.time.offlineThresholdBotSec
-    : config.time.offlineThresholdHumanSec;
-  const elapsedRealMs = Math.max(0, serverNow - lastSyncAt);
-  const isOfflineGap = floorDiv(elapsedRealMs, MS_PER_SEC) > offlineThresholdSec;
-  const onlineHoursMilli = isOfflineGap
-    ? 0
-    : floorDiv(elapsedRealMs, config.time.calendar.secPerGameHour);
-  return { isOfflineGap, onlineHoursMilli };
+/** 核对一批收支时各步骤共用的条件。 */
+interface BatchVerdictContext {
+  readonly levelIdx: number;
+  readonly window: SyncWindow;
+  readonly effectiveTaxByClass: TaxRateByClass;
+  readonly config: BalanceConfig;
 }
 
 /** 一批改动的支出下限、资金变化上限和要纠正的差额。 */
@@ -214,46 +190,64 @@ interface MoneyVerdict {
   readonly expectedMaxMoneyDelta: number;
   readonly newlyAppliedCreditsTotal: number;
   readonly adjustDelta: number;
+  /** 超过资金变化上限、被截掉的金额。 */
+  readonly clippedMoney: number;
   /** 新划分区里由换环岛的额度抵掉清林费的格数。 */
   readonly waivedZoneForestTiles: number;
+}
+
+/** 要核对的收支：在线按上报的核对，离线段先撤掉手机临时记的税和维护费。 */
+function resolveMoneyToVerify(
+  { verifiedState, cityMeta, request, serverNow }: VerifySyncBatchInput,
+  { nextVerifiedState }: EntityChangesResult,
+  { window, config }: BatchVerdictContext,
+): ReportedMoney {
+  if (!window.isOfflineGap) return readReportedMoney(request);
+  const hourlyMaintenance = Math.max(
+    verifiedState.totals.hourlyMaintenanceFloor,
+    nextVerifiedState.totals.hourlyMaintenanceFloor,
+  );
+  return withdrawProvisionalMoney(
+    request,
+    { lastSyncAt: cityMeta.lastSyncAt, serverNow, hourlyMaintenance },
+    config,
+  );
 }
 
 function evaluateMoneyAndExpense(
   { verifiedState, request, newlyAppliedCredits }: VerifySyncBatchInput,
   entityRes: EntityChangesResult,
-  ctx: { cappedTotalTax: number; onlineHoursMilli: number; config: BalanceConfig },
+  reported: ReportedMoney,
+  ctx: BatchVerdictContext & { readonly cappedTotalTax: number },
   clips: ClipCollector,
 ): MoneyVerdict {
-  const { cappedTotalTax, onlineHoursMilli, config } = ctx;
+  const { cappedTotalTax, window, config } = ctx;
   const hourlyMaint = Math.min(
     verifiedState.totals.hourlyMaintenanceFloor,
     entityRes.nextVerifiedState.totals.hourlyMaintenanceFloor,
   );
-  const onlineMaintFloor = mulDivFloor(hourlyMaint, onlineHoursMilli, 1_000);
+  const onlineMaintFloor = mulDivFloor(hourlyMaint, window.onlineHoursMilli, 1_000);
   const fullExpense = onlineMaintFloor + entityRes.buildCostFloor - entityRes.validCancelRefund;
   const waivedZoneForestTiles = countWaivedZoneForestTiles(
-    Math.max(
-      fullExpense - request.expenseReported,
-      request.moneyDelta - (cappedTotalTax - fullExpense),
-    ),
+    Math.max(fullExpense - reported.expense, reported.moneyDelta - (cappedTotalTax - fullExpense)),
     entityRes.waivableZoneForestTiles,
     config,
   );
   const minExpense = fullExpense - waivedZoneForestTiles * config.money.clearForestPerTile;
-  if (request.expenseReported < Math.max(0, minExpense)) {
+  if (reported.expense < Math.max(0, minExpense)) {
     clips.add('EXPENSE_UNDERREPORTED');
   }
   const expectedMaxMoneyDelta = cappedTotalTax - minExpense;
-  const adjustDelta =
-    request.moneyDelta > expectedMaxMoneyDelta ? expectedMaxMoneyDelta - request.moneyDelta : 0;
-  if (adjustDelta < 0) {
+  const acceptedMoneyDelta = Math.min(reported.moneyDelta, expectedMaxMoneyDelta);
+  if (acceptedMoneyDelta < reported.moneyDelta) {
     clips.add('MONEY_DELTA_CAPPED');
   }
   return {
     minExpense,
     expectedMaxMoneyDelta,
     newlyAppliedCreditsTotal: sumCreditsAmount(newlyAppliedCredits),
-    adjustDelta,
+    adjustDelta: acceptedMoneyDelta - request.moneyDelta,
+    clippedMoney: reported.moneyDelta - acceptedMoneyDelta,
     waivedZoneForestTiles,
   };
 }
@@ -261,19 +255,19 @@ function evaluateMoneyAndExpense(
 function resolveEffectiveTaxByClass(
   input: VerifySyncBatchInput,
   entityRes: EntityChangesResult,
-  isIntermediatePart: boolean,
   clips: ClipCollector,
 ): TaxRateByClass {
-  if (isIntermediatePart) {
-    return { ...input.cityMeta.taxByClass };
+  const { request, cityMeta } = input;
+  if (request.partIndex < request.partCount) {
+    return { ...cityMeta.taxByClass };
   }
   const canSplitNow = hasActiveRewardBuilding(entityRes.nextVerifiedState.objects, 'city_hall');
-  const reported = input.request.taxByClass;
+  const reported = request.taxByClass;
   if (reported === undefined) {
-    if (!canSplitNow && !areTaxRatesUniform(input.cityMeta.taxByClass)) {
-      return normalizeTaxRateByClass(input.cityMeta.taxByClass, false);
+    if (!canSplitNow && !areTaxRatesUniform(cityMeta.taxByClass)) {
+      return normalizeTaxRateByClass(cityMeta.taxByClass, false);
     }
-    return { ...input.cityMeta.taxByClass };
+    return { ...cityMeta.taxByClass };
   }
   if (!canSplitNow && !areTaxRatesUniform(reported)) {
     const hadCityHallBefore = hasActiveRewardBuilding(input.verifiedState.objects, 'city_hall');
@@ -288,13 +282,9 @@ function resolveEffectiveTaxByClass(
 function computeWindowMaxTaxByClass(
   input: VerifySyncBatchInput,
   entityRes: EntityChangesResult,
-  ctx: {
-    levelIdx: number;
-    onlineHoursMilli: number;
-    effectiveTaxByClass: TaxRateByClass;
-    config: BalanceConfig;
-  },
+  { levelIdx, window, effectiveTaxByClass, config }: BatchVerdictContext,
 ): TaxByClass {
+  const { onlineHoursMilli } = window;
   const prevMaxTax = computeMaxTaxByClass({
     totals: input.verifiedState.totals,
     buildings: input.verifiedState.buildings,
@@ -303,10 +293,10 @@ function computeWindowMaxTaxByClass(
     saleCaps: input.verifiedState.saleCaps,
     saleCapHistory: input.verifiedState.saleCapHistory,
     taxByClass: input.cityMeta.taxByClass,
-    levelIdx: ctx.levelIdx,
+    levelIdx,
     hasAgriTechPark: hasActiveAgriTechPark(input.verifiedState.objects),
-    onlineHoursMilli: ctx.onlineHoursMilli,
-    config: ctx.config,
+    onlineHoursMilli,
+    config,
   });
   const nextMaxTax = computeMaxTaxByClass({
     totals: entityRes.nextVerifiedState.totals,
@@ -315,11 +305,11 @@ function computeWindowMaxTaxByClass(
     ports: entityRes.nextVerifiedState.ports,
     saleCaps: entityRes.nextVerifiedState.saleCaps,
     saleCapHistory: entityRes.nextVerifiedState.saleCapHistory,
-    taxByClass: ctx.effectiveTaxByClass,
-    levelIdx: ctx.levelIdx,
+    taxByClass: effectiveTaxByClass,
+    levelIdx,
     hasAgriTechPark: entityRes.hasAgriTechPark,
-    onlineHoursMilli: ctx.onlineHoursMilli,
-    config: ctx.config,
+    onlineHoursMilli,
+    config,
   });
   return {
     residential: Math.max(prevMaxTax.residential, nextMaxTax.residential),
@@ -340,19 +330,16 @@ interface TaxAndMoneyVerdict extends MoneyVerdict {
 function evaluateTaxAndMoney(
   input: VerifySyncBatchInput,
   entityRes: EntityChangesResult,
-  ctx: {
-    levelIdx: number;
-    onlineHoursMilli: number;
-    effectiveTaxByClass: TaxRateByClass;
-    config: BalanceConfig;
-  },
+  ctx: BatchVerdictContext,
   clips: ClipCollector,
 ): TaxAndMoneyVerdict {
+  const reported = resolveMoneyToVerify(input, entityRes, ctx);
   const maxTaxByClass = computeWindowMaxTaxByClass(input, entityRes, ctx);
-  const taxRes = capReportedTax(input.request.taxReportedByClass, maxTaxByClass, clips);
+  const taxRes = capReportedTax(reported.taxByClass, maxTaxByClass, clips);
   const moneyRes = evaluateMoneyAndExpense(
     input,
     entityRes,
+    reported,
     { ...ctx, cappedTotalTax: taxRes.cappedTotal },
     clips,
   );
@@ -365,90 +352,33 @@ function evaluateTaxAndMoney(
   };
 }
 
-function assembleSyncBatchResult(params: {
-  entityRes: EntityChangesResult;
-  fin: TaxAndMoneyVerdict;
-  xpRes: ReturnType<typeof verifyXpDelta>;
-  emaRes: ReturnType<typeof updateTaxEma>;
-  isOfflineGap: boolean;
-  onlineHoursMilli: number;
-  nextMoney: number;
-  effectiveTaxByClass: TaxRateByClass;
-  clips: ClipCollector;
-}): VerifySyncBatchResult {
-  const { entityRes, fin, xpRes, emaRes, clips } = params;
-  return {
-    nextVerifiedState: settleWaivedZoneForest(
-      entityRes.nextVerifiedState,
-      entityRes.openedZoneUndoWindowId,
-      fin.waivedZoneForestTiles,
-    ),
-    isOfflineGap: params.isOfflineGap,
-    onlineHoursMilli: params.onlineHoursMilli,
-    maxTaxByClass: fin.maxTaxByClass,
-    cappedTaxByClass: fin.cappedTaxByClass,
-    cappedTotalTax: fin.cappedTotalTax,
-    minExpense: fin.minExpense,
-    expectedMaxMoneyDelta: fin.expectedMaxMoneyDelta,
-    newlyAppliedCreditsTotal: fin.newlyAppliedCreditsTotal,
-    adjustDelta: fin.adjustDelta,
-    nextMoney: params.nextMoney,
-    minXpDelta: xpRes.minXpDelta,
-    maxXpDelta: xpRes.maxXpDelta,
-    verifiedXpDelta: xpRes.verifiedXpDelta,
-    effectiveTaxByClass: params.effectiveTaxByClass,
-    ...emaRes,
-    audit: clips.toAudit(-fin.adjustDelta, fin.clippedTax, xpRes.clippedXp),
-  };
-}
-
-function verifyBatchXpAndEma(params: {
-  input: VerifySyncBatchInput;
-  entityRes: EntityChangesResult;
-  fin: TaxAndMoneyVerdict;
-  nextMoney: number;
-  onlineHoursMilli: number;
-  effectiveTaxByClass: TaxRateByClass;
-  levelIdx: number;
-  config: BalanceConfig;
-  clips: ClipCollector;
-}) {
-  const {
-    input,
-    entityRes,
-    fin,
-    nextMoney,
-    onlineHoursMilli,
-    effectiveTaxByClass,
-    levelIdx,
-    config,
-    clips,
-  } = params;
-  const { cityMeta, request } = input;
-  const xpRes = verifyXpDelta(
+/**
+ * 核对经验。离线段的人口项按离开的时长放开；手机按离开时的人口算，
+ * 而补算可能让人口变少，所以取这批前后人口里多的那个。
+ */
+function verifyBatchXp(
+  input: VerifySyncBatchInput,
+  entityRes: EntityChangesResult,
+  money: { readonly cappedTotalTax: number; readonly nextMoney: number },
+  { levelIdx, window, config }: BatchVerdictContext,
+  clips: ClipCollector,
+): ReturnType<typeof verifyXpDelta> {
+  const nextPopulation = entityRes.nextVerifiedState.totals.totalPopulation;
+  return verifyXpDelta(
     {
-      reportedXpDelta: request.xpDelta,
-      totalPopulation: entityRes.nextVerifiedState.totals.totalPopulation,
-      cityMoney: cityMeta.money,
-      nextMoney,
-      onlineHoursMilli,
-      cappedTotalTax: fin.cappedTotalTax,
+      ...money,
+      reportedXpDelta: input.request.xpDelta,
+      totalPopulation: window.isOfflineGap
+        ? Math.max(input.verifiedState.totals.totalPopulation, nextPopulation)
+        : nextPopulation,
+      cityMoney: input.cityMeta.money,
+      onlineHoursMilli: window.xpHoursMilli,
       newlyAppliedCredits: input.newlyAppliedCredits,
       levelIdx,
       config,
     },
     clips,
   );
-  const emaRes = updateTaxEma({
-    prevTaxByClass: cityMeta.verifiedTaxByClass,
-    prevHoursMilli: cityMeta.verifiedHoursMilli,
-    cappedTaxByClass: fin.cappedTaxByClass,
-    taxByClass: effectiveTaxByClass,
-    prevTaxRateByClass: cityMeta.taxByClass,
-    onlineHoursMilli,
-    config,
-  });
-  return { xpRes, emaRes };
 }
 
 function evaluateBatchFinancials(
@@ -459,46 +389,57 @@ function evaluateBatchFinancials(
   clips: ClipCollector,
 ): VerifySyncBatchResult {
   const { cityMeta, request, serverNow } = input;
-  const isIntermediatePart = request.partIndex < request.partCount;
-  const { isOfflineGap, onlineHoursMilli } = isIntermediatePart
-    ? { isOfflineGap: false, onlineHoursMilli: 0 }
-    : computeOnlineWindow(cityMeta.lastSyncAt, serverNow, cityMeta.isBot, config);
-  const effectiveTaxByClass = resolveEffectiveTaxByClass(
-    input,
-    entityRes,
-    isIntermediatePart,
-    clips,
+  const window = resolveSyncWindow(
+    {
+      lastSyncAt: cityMeta.lastSyncAt,
+      serverNow,
+      isBot: cityMeta.isBot,
+      partIndex: request.partIndex,
+      partCount: request.partCount,
+    },
+    config,
   );
-  const fin = evaluateTaxAndMoney(
+  const effectiveTaxByClass = resolveEffectiveTaxByClass(input, entityRes, clips);
+  const ctx: BatchVerdictContext = { levelIdx, window, effectiveTaxByClass, config };
+  const { clippedTax, clippedMoney, waivedZoneForestTiles, ...fin } = evaluateTaxAndMoney(
     input,
     entityRes,
-    { levelIdx, onlineHoursMilli, effectiveTaxByClass, config },
+    ctx,
     clips,
   );
   const nextMoney =
     cityMeta.money + fin.newlyAppliedCreditsTotal + request.moneyDelta + fin.adjustDelta;
-  const { xpRes, emaRes } = verifyBatchXpAndEma({
+  const { clippedXp, ...xpRes } = verifyBatchXp(
     input,
     entityRes,
-    fin,
-    nextMoney,
-    onlineHoursMilli,
-    effectiveTaxByClass,
-    levelIdx,
+    { cappedTotalTax: fin.cappedTotalTax, nextMoney },
+    ctx,
+    clips,
+  );
+  const emaRes = updateTaxEma({
+    prevTaxByClass: cityMeta.verifiedTaxByClass,
+    prevHoursMilli: cityMeta.verifiedHoursMilli,
+    cappedTaxByClass: fin.cappedTaxByClass,
+    taxByClass: effectiveTaxByClass,
+    prevTaxRateByClass: cityMeta.taxByClass,
+    onlineHoursMilli: window.onlineHoursMilli,
     config,
-    clips,
   });
-  return assembleSyncBatchResult({
-    entityRes,
-    fin,
-    xpRes,
-    emaRes,
-    isOfflineGap,
-    onlineHoursMilli,
+  return {
+    nextVerifiedState: settleWaivedZoneForest(
+      entityRes.nextVerifiedState,
+      entityRes.openedZoneUndoWindowId,
+      waivedZoneForestTiles,
+    ),
+    isOfflineGap: window.isOfflineGap,
+    onlineHoursMilli: window.onlineHoursMilli,
+    ...fin,
     nextMoney,
+    ...xpRes,
+    ...emaRes,
     effectiveTaxByClass,
-    clips,
-  });
+    audit: clips.toAudit(clippedMoney, clippedTax, clippedXp),
+  };
 }
 
 /**
@@ -528,87 +469,6 @@ export function verifySyncBatch(input: VerifySyncBatchInput): VerifySyncBatchRes
     clips,
   );
   return evaluateBatchFinancials(input, entityRes, levelIdx, config, clips);
-}
-
-/**
- * 按 data-model.md 第 10 节规则计算单次离线收益记录。
- *
- * 未超过离线门槛（真人 10 分钟 / 机器人 60 分钟）时返回 null。
- */
-export function calculateOfflineClaim(
-  input: CalculateOfflineClaimInput,
-): CalculateOfflineClaimResult | null {
-  const config = input.config ?? BALANCE_CONFIG_V1;
-  const elapsedMs = Math.max(0, input.toTime - input.fromTime);
-  const elapsedSec = floorDiv(elapsedMs, MS_PER_SEC);
-  const thresholdSec = input.isBot
-    ? config.time.offlineThresholdBotSec
-    : config.time.offlineThresholdHumanSec;
-  if (elapsedSec <= thresholdSec) {
-    return null;
-  }
-
-  const capHours = config.time.offlineCapGameHours;
-  const extraHours = config.time.offlineExtendGameHours;
-  const rawOfflineHoursMilli = floorDiv(elapsedMs, config.time.calendar.secPerGameHour);
-  const capHoursMilli = capHours * 1_000;
-  const cappedHoursMilli = Math.min(rawOfflineHoursMilli, capHoursMilli);
-
-  const taxByClass = computeOfflineTaxByClass(
-    input.verifiedTaxByClass,
-    input.verifiedHoursMilli,
-    input.taxRateByClass,
-    cappedHoursMilli,
-    config,
-  );
-  const totalTax =
-    taxByClass.residential +
-    taxByClass.commercial +
-    taxByClass.industrial +
-    taxByClass.agricultural;
-  const maintenance = mulDivFloor(input.hourlyMaintenanceFloor, cappedHoursMilli, 1_000);
-
-  return {
-    claim: {
-      id: `${input.cityId}_${String(input.fromTime)}`,
-      fromTime: input.fromTime,
-      toTime: input.toTime,
-      capHours,
-      extraHours,
-      taxByClass,
-      maintenance,
-      tollsShown: input.tollsShown ?? 0,
-      doubled: false,
-      extended: false,
-    },
-    totalTax,
-    netAmount: totalTax - maintenance,
-    canExtend: computeOfflineExtendHours(elapsedMs, capHours, config) > 0,
-  };
-}
-
-function computeOfflineTaxByClass(
-  verifiedTaxByClass: TaxByClass,
-  verifiedHoursMilli: number,
-  taxRateByClass: TaxRateByClass,
-  cappedHoursMilli: number,
-  config: BalanceConfig,
-): TaxByClass {
-  if (verifiedHoursMilli <= 0 || cappedHoursMilli <= 0) {
-    return { residential: 0, commercial: 0, industrial: 0, agricultural: 0 };
-  }
-  const mults = config.money.taxRateMultipliersBps;
-  const calcOne = (verifiedTax: number, tier: PolicyTier): number => {
-    const effectiveBps = Math.min(mults[tier], mults.normal);
-    const baseAtNormal = mulDivFloor(verifiedTax, cappedHoursMilli, verifiedHoursMilli);
-    return mulDivFloor(baseAtNormal, effectiveBps, BPS_SCALE);
-  };
-  return {
-    residential: calcOne(verifiedTaxByClass.residential, taxRateByClass.residential),
-    commercial: calcOne(verifiedTaxByClass.commercial, taxRateByClass.commercial),
-    industrial: calcOne(verifiedTaxByClass.industrial, taxRateByClass.industrial),
-    agricultural: calcOne(verifiedTaxByClass.agricultural, taxRateByClass.agricultural),
-  };
 }
 
 function copyLine(line: SyncTransitLine): SyncTransitLine {
