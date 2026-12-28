@@ -59,6 +59,8 @@ function makeFakePlatform(): {
       };
     },
     requestSubscribeMessage: vi.fn(() => Promise.resolve([])),
+    showRewardedVideoAd: vi.fn(() => Promise.resolve({ status: 'completed' as const })),
+    isRewardedVideoAdConfigured: () => true,
     now: () => 0,
     monotonicNow: () => 0,
     connectInput: () => undefined,
