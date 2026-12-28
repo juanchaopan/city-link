@@ -17,6 +17,7 @@ import type {
   CreateOfflineClaimTxResult,
   CreditCounterDoc,
   CreditDoc,
+  DeleteExpiredRegionResultsOutcome,
   ExecuteAdGrantTxInput,
   ExecuteAdGrantTxResult,
   ForeignMarketDoc,
@@ -554,6 +555,56 @@ async function findCloudbaseDocById<T extends { id: string }>(
   return doc ? fromStoredDoc(doc) : null;
 }
 
+const EXPIRED_DELETE_BATCH_LIMIT = 100;
+const NATIONAL_DEMAND_ID_CHUNK_SIZE = 100;
+
+async function deleteExpiredRegionResultsInCloudbase(
+  db: CloudbaseDatabase,
+  beforeMs: number,
+  limit = EXPIRED_DELETE_BATCH_LIMIT,
+): Promise<DeleteExpiredRegionResultsOutcome> {
+  const batchLimit = Math.max(1, Math.min(EXPIRED_DELETE_BATCH_LIMIT, Math.trunc(limit)));
+  const found = await db
+    .collection('region_result')
+    .where({ created_at: db.command.lt(beforeMs) })
+    .field({ _id: true })
+    .limit(batchLimit)
+    .get<{ _id: string }>();
+  const ids = found.data.map((doc) => doc._id);
+  if (ids.length === 0) {
+    return { deleted: 0, hasMore: false };
+  }
+  const removed = await db
+    .collection('region_result')
+    .where({ _id: db.command.in(ids) })
+    .remove();
+  return {
+    deleted: removed.stats?.removed ?? ids.length,
+    hasMore: ids.length >= batchLimit,
+  };
+}
+
+async function listExistingNationalDemandIdsInCloudbase(
+  db: CloudbaseDatabase,
+  ids: readonly string[],
+): Promise<Set<string>> {
+  const uniqueIds = Array.from(new Set(ids));
+  const existing = new Set<string>();
+  for (let i = 0; i < uniqueIds.length; i += NATIONAL_DEMAND_ID_CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + NATIONAL_DEMAND_ID_CHUNK_SIZE);
+    const res = await db
+      .collection('national_demand')
+      .where({ _id: db.command.in(chunk) })
+      .field({ _id: true })
+      .limit(chunk.length)
+      .get<{ _id: string }>();
+    for (const doc of res.data) {
+      existing.add(doc._id);
+    }
+  }
+  return existing;
+}
+
 function buildCloudbaseTradeSettlementMethods(): Pick<
   TradeRepository,
   | 'saveRegionResult'
@@ -563,6 +614,7 @@ function buildCloudbaseTradeSettlementMethods(): Pick<
   | 'deleteExpiredRegionResults'
   | 'saveNationalDemand'
   | 'findNationalDemandById'
+  | 'listExistingNationalDemandIds'
   | 'findLatestNationalDemand'
   | 'listForeignMarketsByCountry'
   | 'upsertForeignMarkets'
@@ -574,16 +626,12 @@ function buildCloudbaseTradeSettlementMethods(): Pick<
       findLatestRegionResultInCloudbase(getDatabase(), regionId, gameDate),
     listRegionResultsByCountryGameDate: (countryId, gameDate, regionIds) =>
       listRegionResultsByCountryDateInCloudbase(getDatabase(), countryId, gameDate, regionIds),
-    async deleteExpiredRegionResults(beforeMs) {
-      const db = getDatabase();
-      const res = await db
-        .collection('region_result')
-        .where({ created_at: db.command.lt(beforeMs) })
-        .remove();
-      return res.stats?.removed ?? 0;
-    },
+    deleteExpiredRegionResults: (beforeMs, limit) =>
+      deleteExpiredRegionResultsInCloudbase(getDatabase(), beforeMs, limit),
     saveNationalDemand: (doc) => setCloudbaseDocById('national_demand', doc),
     findNationalDemandById: (id) => findCloudbaseDocById<NationalDemandDoc>('national_demand', id),
+    listExistingNationalDemandIds: (ids) =>
+      listExistingNationalDemandIdsInCloudbase(getDatabase(), ids),
     findLatestNationalDemand: (countryId) =>
       findLatestNationalDemandInCloudbase(getDatabase(), countryId),
     listForeignMarketsByCountry: (countryId) =>

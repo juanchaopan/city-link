@@ -5,12 +5,14 @@ interface MockDbState {
   tables: Map<string, Map<string, Record<string, unknown>>>;
   txConflictsRemaining: number;
   whereInCalls: number;
+  regionInBatchSizes: number[];
 }
 
 const mockDb: MockDbState = vi.hoisted(() => ({
   tables: new Map(),
   txConflictsRemaining: 0,
   whereInCalls: 0,
+  regionInBatchSizes: [],
 }));
 
 function getTable(name: string): Map<string, Record<string, unknown>> {
@@ -114,6 +116,10 @@ vi.mock('wx-server-sdk', () => ({
             get: () => {
               if (cond._id && typeof cond._id === 'object' && '$in' in cond._id) {
                 mockDb.whereInCalls += 1;
+              }
+              if (cond.region_id && typeof cond.region_id === 'object' && '$in' in cond.region_id) {
+                const list = (cond.region_id as { $in: unknown[] }).$in;
+                mockDb.regionInBatchSizes.push(list.length);
               }
               const matched = Array.from(getTable(name).values()).filter((d) =>
                 matchWhere(d, cond),
@@ -1297,10 +1303,39 @@ describe('云开发 city 仓储', () => {
       hub_facilities: [{ facilityId: 10, subtype: 'internationalPort' }],
     });
 
+    // C14: 仅返回 ended: false 的未结束城市
     const reg1Summaries = await repo.listCitySummariesByRegion('c_1_1');
-    expect(reg1Summaries.map((s) => s.city_id)).toEqual(['c1', 'c2']);
+    expect(reg1Summaries.map((s) => s.city_id)).toEqual(['c1']);
     expect(await repo.countActiveCitiesWithForeignGateway(['c_1_1', 'c_1_2'])).toBe(2);
     expect(await repo.countActiveCitiesWithForeignGateway([])).toBe(0);
+
+    // C14: countActiveCitiesWithForeignGateway 按每批 60 个地区分片（60 * 16 = 960 <= 1000）
+    const manyRegionIds = Array.from({ length: 130 }, (_, idx) => `c_batch_${String(idx + 1)}`);
+    getTable('city_summary').set('cb_1', {
+      _id: 'cb_1',
+      city_id: 'cb_1',
+      region_id: 'c_batch_1',
+      sync_seq: 1,
+      population: 100,
+      tax_per_game_day: 100,
+      online_until: 999_999,
+      ended: false,
+      facilities: { internationalAirport: 1 },
+    });
+    getTable('city_summary').set('cb_130', {
+      _id: 'cb_130',
+      city_id: 'cb_130',
+      region_id: 'c_batch_130',
+      sync_seq: 1,
+      population: 100,
+      tax_per_game_day: 100,
+      online_until: 999_999,
+      ended: false,
+      facilities: { internationalPort: 1 },
+    });
+    mockDb.regionInBatchSizes = [];
+    expect(await repo.countActiveCitiesWithForeignGateway(manyRegionIds)).toBe(2);
+    expect(mockDb.regionInBatchSizes).toEqual([60, 60, 10]);
 
     // listBorderPairsByRegion 合并区内与跨地区口岸
     getTable('border_pair').set('bp_internal', {

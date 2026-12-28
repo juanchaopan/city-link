@@ -652,4 +652,100 @@ describe('Issue #36 工作单元 4：枢纽托盘/高亮/原地升级、首次�
     expect(restoredState.tradeDelivered.mainDestinations.industrialGood).toBe('西海地区');
     sync.dispose();
   });
+
+  it('C15: 9 级国际机场覆盖升级 8 级国内机场超过 10 秒撤销期后，点机场命中 D8 工地气泡且可取消恢复原国内机场', () => {
+    const terrain = makeHubTestTerrain({ coastal: false });
+    const session = createCitySimSession({ terrain, level: 9, money: 200_000_000 });
+    const state = session.getState();
+
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 18 }, (_, dx) => tileIndexOf(18 + dx, 19, SIM_MAP_SIZE)),
+      status: 'active',
+    });
+    rebuildRoadGridAndGraph(state);
+
+    const domesticId = 550;
+    upsertFacility(state, {
+      id: domesticId,
+      kind: 'transport_facility',
+      subtype: 'domesticAirport',
+      level: 1,
+      anchorX: 20,
+      anchorY: 20,
+      width: 8,
+      depth: 6,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    session.notifyStateMutated();
+
+    const ctrl = createBuildController({ session, nowMs: () => BASE_TIME });
+    expect(ctrl.selectTool('international_airport')).toEqual({
+      ok: true,
+      tool: 'international_airport',
+    });
+    expect(ctrl.setFacilityPlacementAnchor(20, 20)?.valid).toBe(true);
+    expect(ctrl.confirmPreview(BASE_TIME).ok).toBe(true);
+    expect(state.facilities.get(domesticId)?.status).toBe('upgrading');
+
+    // 超过 10 秒撤销期后点击升级中机场：必须命中 D8 工地气泡而非屏蔽
+    const afterUndoMs = BASE_TIME + 30_000;
+    const airportTile = tileIndexOf(22, 22, SIM_MAP_SIZE);
+    const inspected = ctrl.inspectTile(airportTile, afterUndoMs);
+    expect(inspected).toMatchObject({
+      kind: 'construction',
+      objectId: domesticId,
+      constructionKind: 'upgrade',
+      canFullUndo: false,
+    });
+    if (inspected?.kind !== 'construction') throw new Error('expected construction inspect');
+
+    // 通过工地取消按钮取消施工：退款并恢复原 8 级国内机场，之后再点即弹 E10 设施气泡
+    const cancelRes = ctrl.cancelConstructionSite(inspected.constructionId, afterUndoMs);
+    expect(cancelRes.ok).toBe(true);
+    expect(state.facilities.get(domesticId)).toMatchObject({
+      subtype: 'domesticAirport',
+      level: 1,
+      width: 8,
+      depth: 6,
+      status: 'active',
+    });
+    const afterCancelInspect = ctrl.inspectTile(airportTile, afterUndoMs);
+    expect(afterCancelInspect?.kind).toBe('facility');
+  });
+
+  it('C19: 时间前进 1 秒但路网与设施未变时，枢纽落点高亮命中缓存不重算', () => {
+    const terrain = makeHubTestTerrain({ coastal: false, navigableRiverColX: 15 });
+    const session = createCitySimSession({
+      terrain,
+      level: 3,
+      money: 100_000_000,
+      enableHourlyPipeline: false,
+    });
+    const state = session.getState();
+    addRoadSegment(state, {
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 12 }, (_, dy) => tileIndexOf(19, 16 + dy, SIM_MAP_SIZE)),
+      status: 'active',
+    });
+    rebuildRoadGridAndGraph(state);
+
+    const ctrl = createBuildController({ session, nowMs: () => BASE_TIME });
+    ctrl.selectTool('river_port');
+    const first = ctrl.setFacilityHighlightViewport({ minX: 14, maxX: 24, minY: 16, maxY: 26 });
+    expect(first.length).toBeGreaterThan(0);
+
+    // 推进 1 秒使 session.getVersion() 递增，但路网/设施/等级不变
+    const versionBefore = session.getVersion();
+    session.stepFrame(BASE_TIME);
+    session.stepFrame(BASE_TIME + 1_000);
+    expect(session.getVersion()).toBeGreaterThan(versionBefore);
+
+    const second = ctrl.getSnapshot(BASE_TIME + 1_000).facilityValidHighlightTiles;
+    expect(second).toBe(first);
+  });
 });

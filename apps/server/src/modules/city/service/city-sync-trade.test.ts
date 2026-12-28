@@ -330,6 +330,57 @@ describe('city.sync 货运完整闭环：穿城代价、settle_offset 下发 v11
       latestRegionGameDate: 4,
       ratesMilli: { 'consumerGood:2': 600 },
     });
+
+    // 4. C7: 同 batchId 重发（b-day-4）回放响应仍携带同一份完整 v11 regionResult
+    const replayDay4 = await server.call(
+      makeSyncReq({
+        cityId: a.cityId,
+        sessionId: a.sessionId,
+        batchId: 'b-day-4',
+        syncSeq: 4,
+        clientSentAt: nowMs + 1_000,
+      }),
+      'openid-sync-v11',
+    );
+    expect(replayDay4.ok).toBe(true);
+    if (!replayDay4.ok) return;
+    const replayParsed = citySyncResultSchema.parse(replayDay4.data);
+    expect(replayParsed.syncSeq).toBe(5);
+    expect(replayParsed.regionResult).toEqual({
+      regionId: 'c_1_1',
+      gameDate: 4,
+      saleRates: { 'consumerGood:2': 450 },
+      visitorsShort: 120,
+      visitorsLong: 35,
+      shoppers: 88,
+      tierSaleRates: {
+        'consumerGood:2': { regionalMilli: 300, nationalMilli: 100, foreignMilli: 50 },
+      },
+      tierAverage: {
+        'consumerGood:2': { regionalMilli: 600, nationalMilli: 100, foreignMilli: 50 },
+      },
+      byPort: [
+        {
+          portKey: 'riverPort:101',
+          kind: 'riverPort',
+          facilityId: 101,
+          outboundUnits: 40,
+          inboundUnits: 10,
+          transitUnits: 5,
+          tollAmount: 1_200,
+        },
+      ],
+      transitFlows: [
+        {
+          fromPortKey: 'highway:p1',
+          toPortKey: 'highway:p2',
+          mode: 'highway',
+          cargoUnits: 30,
+          tollAmount: 1_200,
+        },
+      ],
+      mainDestinations: { consumerGood: '海外苍蓝国' },
+    });
   });
 
   it('过路费满 1 现实小时与重进游戏首次同步各触发一笔防重入账，未满 1 小时不重复入账', async () => {

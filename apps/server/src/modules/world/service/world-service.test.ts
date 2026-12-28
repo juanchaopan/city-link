@@ -292,7 +292,7 @@ describe('世界服务：位置分配、留位、旧线头预览与分段开地�
     expect(beforeOpen).toMatchObject({ ok: false, code: 'WORLD_PREPARING' });
 
     // batchSize=1 且单次预算仅够执行 1 段，生成第 1 块后地区仍为 generating
-    const tick1 = await server.runTick({ budgetMs: 500, openRegionBatchSize: 1 });
+    const tick1 = await server.runTick({ budgetMs: 900, openRegionBatchSize: 1 });
     expect(tick1.generatedSlots).toBe(1);
     expect(tick1.openedRegions).toBe(0);
     expect(server.database.regions.get('c_1_1')?.state).toBe('generating');
@@ -308,7 +308,7 @@ describe('世界服务：位置分配、留位、旧线头预览与分段开地�
     let totalOpened = 0;
     for (let i = 0; i < 6; i += 1) {
       if (server.database.regions.get('c_1_1')?.state === 'open') break;
-      const tickN = await server.runTick({ budgetMs: 500, openRegionBatchSize: 4 });
+      const tickN = await server.runTick({ budgetMs: 900, openRegionBatchSize: 4 });
       totalOpened += tickN.openedRegions;
     }
 

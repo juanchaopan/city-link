@@ -513,6 +513,7 @@ export function createBuildController(options: BuildControllerOptions): BuildCon
     interchangeTemplate: 'trumpet',
     zoneDensityCap: 'low',
     facilityHighlightViewport: null,
+    cachedHighlightState: null,
     cachedHighlightTiles: [],
     cachedHighlightKey: '',
     activeUndo: null,

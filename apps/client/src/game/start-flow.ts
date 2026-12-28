@@ -6,6 +6,7 @@ import {
   type MaintenanceStatus,
   type PendingCredit,
   RANDOM_CITY_NAMES,
+  type RegionResultSummary,
   REQUIRED_PRIVACY_VERSION,
   type SlotPreviewResult,
 } from '@city-link/protocol';
@@ -148,6 +149,11 @@ interface ActiveCitySession {
   readonly unsubMail: () => void;
 }
 
+interface PendingRegionResultEntry {
+  readonly regionResult: RegionResultSummary;
+  readonly serverTime: number;
+}
+
 interface FlowRuntime {
   readonly client: GameClient;
   readonly storage: StartFlowStorage;
@@ -183,6 +189,7 @@ interface FlowRuntime {
   unsubSync: (() => void) | null;
   activeCitySession: ActiveCitySession | null;
   pendingBaselineSave: { cityId: string; save: CitySaveData } | null;
+  pendingRegionResults: Map<string, Map<number, PendingRegionResultEntry>>;
   enteredOfflineFromCache: boolean;
   cachedPlayerId: string | null | undefined;
 }
@@ -230,6 +237,7 @@ function disposeSyncController(rt: FlowRuntime): void {
   rt.syncController?.dispose();
   rt.syncController = null;
   rt.pendingBaselineSave = null;
+  rt.pendingRegionResults.clear();
   rt.enteredOfflineFromCache = false;
 }
 
@@ -483,6 +491,7 @@ function ensureCitySimSession(
     session.getState().creditsApplied = syncSnap.creditsApplied;
   }
   rt.activeCitySession = createActiveCitySession(rt, city, session, coastal);
+  flushPendingRegionResults(rt, rt.activeCitySession);
   observeInitialCityVersions(rt, city, rt.activeCitySession);
   return session;
 }
@@ -887,6 +896,49 @@ function shouldPreservePendingLocalTax(
   return !serverSplitLocked;
 }
 
+function persistSessionLocalSave(rt: FlowRuntime, active: ActiveCitySession): void {
+  if (!rt.syncController) return;
+  rt.syncController.saveManager.markDirty();
+  try {
+    const snap = rt.syncController.getStatus();
+    rt.syncController.saveManager.saveLocal(active.session.exportSave(snap.syncSeq));
+  } catch {
+    // 忽略本地二进制存储写入异常，保留脏标记待下次同步/退后台重试。
+  }
+}
+
+function bufferPendingRegionResult(
+  rt: FlowRuntime,
+  cityId: string,
+  regionResult: RegionResultSummary,
+  serverTime: number,
+): void {
+  let byDate = rt.pendingRegionResults.get(cityId);
+  if (!byDate) {
+    byDate = new Map();
+    rt.pendingRegionResults.set(cityId, byDate);
+  }
+  byDate.set(regionResult.gameDate, { regionResult, serverTime });
+}
+
+function flushPendingRegionResults(rt: FlowRuntime, active: ActiveCitySession): void {
+  const byDate = rt.pendingRegionResults.get(active.cityId);
+  if (!byDate || byDate.size === 0) return;
+  rt.pendingRegionResults.delete(active.cityId);
+  const ordered = [...byDate.values()].sort(
+    (a, b) => a.regionResult.gameDate - b.regionResult.gameDate,
+  );
+  let appliedAny = false;
+  for (const item of ordered) {
+    if (active.session.applyRegionResult(item.regionResult, item.serverTime)) {
+      appliedAny = true;
+    }
+  }
+  if (appliedAny) {
+    persistSessionLocalSave(rt, active);
+  }
+}
+
 function applyRegionResultFromSync(
   rt: FlowRuntime,
   active: ActiveCitySession,
@@ -894,13 +946,8 @@ function applyRegionResultFromSync(
 ): void {
   if (!result.regionResult) return;
   const applied = active.session.applyRegionResult(result.regionResult, result.serverTime);
-  if (!applied || !rt.syncController) return;
-  rt.syncController.saveManager.markDirty();
-  try {
-    const snap = rt.syncController.getStatus();
-    rt.syncController.saveManager.saveLocal(active.session.exportSave(snap.syncSeq));
-  } catch {
-    // 忽略本地二进制存储写入异常，保留脏标记待下次同步/退后台重试。
+  if (applied) {
+    persistSessionLocalSave(rt, active);
   }
 }
 
@@ -918,6 +965,8 @@ function reconcileCitySyncResult(
   if (active) {
     active.session.syncMeta({ ...metaPatch, nowMs: result.serverTime });
     applyRegionResultFromSync(rt, active, result);
+  } else if (result.regionResult) {
+    bufferPendingRegionResult(rt, cityId, result.regionResult, result.serverTime);
   }
   const cur = rt.store.get();
   if (cur.screen === 'city' && cur.city.cityId === cityId) {
@@ -2150,6 +2199,22 @@ function createNamingAndSessionActions(rt: FlowRuntime) {
   };
 }
 
+function attachFlowNotifySubscribe(
+  rt: FlowRuntime,
+  deps: StartFlowDependencies,
+): NotifySubscribeController {
+  return createNotifySubscribeController({
+    requestSubscribeMessage: deps.requestSubscribeMessage,
+    client: deps.client,
+    storage: deps.storage,
+    getPlayerId: () => resolvePlayerId(rt),
+    getIsOnline: () => {
+      const cur = rt.store.get();
+      return cur.screen === 'city' ? !cur.offline && cur.sessionId !== null : true;
+    },
+  });
+}
+
 function createFlowRuntime(
   deps: StartFlowDependencies,
   rawStore: Store<StartFlowState>,
@@ -2194,20 +2259,12 @@ function createFlowRuntime(
     unsubSync: null,
     activeCitySession: null,
     pendingBaselineSave: null,
+    pendingRegionResults: new Map(),
     enteredOfflineFromCache: false,
     cachedPlayerId: undefined,
   };
   (rt as { notifySubscribe: NotifySubscribeController }).notifySubscribe =
-    createNotifySubscribeController({
-      requestSubscribeMessage: deps.requestSubscribeMessage,
-      client: deps.client,
-      storage: deps.storage,
-      getPlayerId: () => resolvePlayerId(rt),
-      getIsOnline: () => {
-        const cur = rt.store.get();
-        return cur.screen === 'city' ? !cur.offline && cur.sessionId !== null : true;
-      },
-    });
+    attachFlowNotifySubscribe(rt, deps);
   return rt;
 }
 

@@ -73,6 +73,8 @@ export interface LastBatchResult {
   expiredBorderPort?: BorderExpiryGuard | null;
   immediateOps: LastBatchImmediateOpRecord[];
   postCommitDone: boolean;
+  /** 本批同步下发地区结算摘要时的对应游戏日，供同 batchId 回放重建完整 v11 regionResult。 */
+  regionResultGameDate?: number;
   /** 中间分批（`partIndex < partCount`）盖章时间戳，末批显式写 `null`，供破产状态机推进时钟而不提前改写 `last_sync_at`。 */
   intermediateStampedAt?: number | null;
 }

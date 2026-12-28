@@ -13,6 +13,7 @@ import type {
   CreateOfflineClaimTxInput,
   CreateOfflineClaimTxResult,
   CreditDoc,
+  DeleteExpiredRegionResultsOutcome,
   ExecuteAdGrantTxInput,
   ExecuteAdGrantTxResult,
   ForeignMarketDoc,
@@ -338,15 +339,40 @@ function listRegionResultsByCountryDateInMemory(
     .map(cloneRecord);
 }
 
-function deleteExpiredRegionResultsInMemory(db: MemoryDatabase, beforeMs: number): number {
-  let deleted = 0;
+const DEFAULT_EXPIRED_DELETE_BATCH_LIMIT = 100;
+
+function deleteExpiredRegionResultsInMemory(
+  db: MemoryDatabase,
+  beforeMs: number,
+  limit = DEFAULT_EXPIRED_DELETE_BATCH_LIMIT,
+): DeleteExpiredRegionResultsOutcome {
+  const maxBatch = Math.max(1, Math.trunc(limit));
+  const expiredIds: string[] = [];
   for (const [id, doc] of db.regionResults.entries()) {
     if (typeof doc.created_at === 'number' && doc.created_at < beforeMs) {
-      db.regionResults.delete(id);
-      deleted += 1;
+      expiredIds.push(id);
+      if (expiredIds.length > maxBatch) break;
     }
   }
-  return deleted;
+  const hasMore = expiredIds.length > maxBatch;
+  const toDelete = hasMore ? expiredIds.slice(0, maxBatch) : expiredIds;
+  for (const id of toDelete) {
+    db.regionResults.delete(id);
+  }
+  return { deleted: toDelete.length, hasMore };
+}
+
+function listExistingNationalDemandIdsInMemory(
+  db: MemoryDatabase,
+  ids: readonly string[],
+): Set<string> {
+  const existing = new Set<string>();
+  for (const id of ids) {
+    if (db.nationalDemands.has(id)) {
+      existing.add(id);
+    }
+  }
+  return existing;
 }
 
 function findLatestNationalDemandInMemory(
@@ -377,6 +403,7 @@ function buildMemoryTradeSettlementMethods(
   | 'deleteExpiredRegionResults'
   | 'saveNationalDemand'
   | 'findNationalDemandById'
+  | 'listExistingNationalDemandIds'
   | 'findLatestNationalDemand'
   | 'listForeignMarketsByCountry'
   | 'upsertForeignMarkets'
@@ -394,8 +421,8 @@ function buildMemoryTradeSettlementMethods(
       Promise.resolve(findLatestRegionResultInMemory(db, regionId, gameDate)),
     listRegionResultsByCountryGameDate: (countryId, gameDate, regionIds) =>
       Promise.resolve(listRegionResultsByCountryDateInMemory(db, countryId, gameDate, regionIds)),
-    deleteExpiredRegionResults: (beforeMs) =>
-      Promise.resolve(deleteExpiredRegionResultsInMemory(db, beforeMs)),
+    deleteExpiredRegionResults: (beforeMs, limit) =>
+      Promise.resolve(deleteExpiredRegionResultsInMemory(db, beforeMs, limit)),
     saveNationalDemand(doc) {
       db.nationalDemands.set(doc.id, cloneRecord(doc));
       return Promise.resolve();
@@ -404,6 +431,8 @@ function buildMemoryTradeSettlementMethods(
       const found = db.nationalDemands.get(id);
       return Promise.resolve(found ? cloneRecord(found) : null);
     },
+    listExistingNationalDemandIds: (ids) =>
+      Promise.resolve(listExistingNationalDemandIdsInMemory(db, ids)),
     findLatestNationalDemand: (countryId) =>
       Promise.resolve(findLatestNationalDemandInMemory(db, countryId)),
     listForeignMarketsByCountry: (countryId) =>

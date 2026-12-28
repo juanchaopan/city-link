@@ -12,6 +12,7 @@ import type { OverlayStack } from '../overlay';
 import {
   type CityScreenRuntime,
   type DataViewDeps,
+  type FreightOverlayCacheKey,
   isAnyStandaloneViewOpen,
   readCityPopulationSummary,
   readCityWasteStatus,
@@ -130,25 +131,55 @@ function closePopulationView(deps: DataViewDeps, returnToSource: boolean): void 
   finishClosing(deps, source, returnToSource);
 }
 
+function buildFreightOverlayCacheKey(
+  rt: CityScreenRuntime,
+  simState: FreightOverlayCacheKey['simState'],
+  borderPairs: readonly unknown[] | null,
+): FreightOverlayCacheKey {
+  return {
+    simState,
+    serviceViewMode: rt.serviceViewMode,
+    freightSubMode: rt.freightSubMode,
+    level: simState.level,
+    latestDeliveredGameDate: simState.tradeDelivered.latestDeliveredGameDate,
+    tradeDelivered: simState.tradeDelivered,
+    buildingsVersion: simState.buildingsVersion,
+    facilitiesVersion: simState.facilitiesVersion,
+    borderPairs,
+    neighbors: rt.state.neighbors,
+  };
+}
+
+function sameFreightOverlayCacheKey(
+  a: FreightOverlayCacheKey | null,
+  b: FreightOverlayCacheKey,
+): boolean {
+  if (!a) return false;
+  return (Object.keys(b) as (keyof FreightOverlayCacheKey)[]).every((key) => a[key] === b[key]);
+}
+
 function syncFreightOverlayToMap(rt: CityScreenRuntime): void {
   if (!rt.mapView) return;
   if (rt.serviceViewMode !== 'freight' || !rt.buildHost) {
-    rt.mapView.setFreightViewModel(null);
+    if (rt.freightOverlayCache !== null) {
+      rt.freightOverlayCache = null;
+      rt.mapView.setFreightViewModel(null);
+    }
     return;
   }
   const simSession = rt.buildHost.simSession;
-  const pairs = rt.borderController?.store.get().pairs ?? [];
-  const borderPorts = extractFreightBorderPortsFromPairs(pairs);
-  const vm = buildFreightViewModel(
-    simSession.getState(),
-    rt.freightSubMode,
-    borderPorts,
-    rt.state.neighbors,
-    {
-      terrain: simSession.getTerrainView(),
-      config: simSession.getConfig(),
-    },
-  );
+  const simState = simSession.getState();
+  const pairs = rt.borderController?.store.get().pairs ?? null;
+  const cacheKey = buildFreightOverlayCacheKey(rt, simState, pairs);
+  if (sameFreightOverlayCacheKey(rt.freightOverlayCache, cacheKey)) {
+    return;
+  }
+  rt.freightOverlayCache = cacheKey;
+  const borderPorts = pairs ? extractFreightBorderPortsFromPairs(pairs) : [];
+  const vm = buildFreightViewModel(simState, rt.freightSubMode, borderPorts, rt.state.neighbors, {
+    terrain: simSession.getTerrainView(),
+    config: simSession.getConfig(),
+  });
   rt.mapView.setFreightViewModel(vm);
 }
 
@@ -160,6 +191,7 @@ function closeServiceView(deps: DataViewDeps, returnToSource: boolean): void {
   rt.serviceViewMode = 'none';
   rt.serviceViewSource = 'map';
   rt.freightReturnTileIndex = null;
+  rt.freightOverlayCache = null;
   rt.serviceViewUi?.destroy();
   rt.serviceViewUi = null;
   layers.serviceViewLayer.removeChildren();
@@ -287,7 +319,10 @@ function createPopulationViewController(
 function applyServiceViewToMap(rt: CityScreenRuntime): void {
   rt.mapView?.setDataView(rt.serviceViewMode, rt.serviceViewSubMode);
   rt.mapView?.setTrafficSubMode(rt.trafficSubMode);
-  if (rt.serviceViewMode !== 'freight') rt.mapView?.setFreightViewModel(null);
+  if (rt.serviceViewMode !== 'freight') {
+    rt.freightOverlayCache = null;
+    rt.mapView?.setFreightViewModel(null);
+  }
 }
 
 function applyServiceViewFrozenOptions(

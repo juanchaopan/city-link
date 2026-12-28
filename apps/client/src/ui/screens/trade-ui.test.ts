@@ -33,6 +33,7 @@ import {
   getBuildingTradeDestination,
   getHubBubbleInfo,
 } from '../../game/trade-controller';
+import * as tradeControllerModule from '../../game/trade-controller';
 import { formatCardMoney } from '../format';
 import { collectTexts, findByLabel, installMockCanvasAdapter, pressButton } from '../test-helpers';
 import { createBorderPortBubbleContent } from './border-bubbles';
@@ -354,7 +355,7 @@ describe('单元 5 UI 完整测试：E10 / E2 / G5 气泡、F7 货运视图、C2
     restoreCanvas();
   });
 
-  it('E10 气泡展示设施名、进/出货量与过路费、无操作按钮；在用/升级中弹 E10 并高亮货流，施工中弹 D8', () => {
+  it('E10 气泡展示设施名、进/出货量与过路费、无操作按钮；在用弹 E10 并高亮货流，升级中与施工中均弹 D8 工地气泡', () => {
     const terrain = makeTerrain({ coastal: true, navigableRiverColX: 15, seaColX: 50 });
     const session = createCitySimSession({ terrain, level: 10, money: 500_000_000 });
     const state = session.getState();
@@ -476,10 +477,10 @@ describe('单元 5 UI 完整测试：E10 / E2 / G5 气泡、F7 货运视图、C2
     screen.buildHost?.dismissOverlay();
     expect(screen.getFreightOverlayStats()?.hubHighlightFacilityId).toBeNull();
 
-    // 升级中机场弹 E10（而非 D8 工地气泡）
+    // C15: 升级中机场弹 D8 工地气泡（可查看进度/加速/取消恢复原国内机场）
     expect(screen.buildHost?.openInspectBubbleAtTile(tileIndexOf(22, 19, SIM_MAP_SIZE))).toBe(true);
-    expect(findByLabel(screen.view, 'hub-bubble-content')).not.toBeNull();
-    expect(findByLabel(screen.view, 'construction-bubble-content')).toBeNull();
+    expect(findByLabel(screen.view, 'hub-bubble-content')).toBeNull();
+    expect(findByLabel(screen.view, 'construction-bubble-content')).not.toBeNull();
 
     // 施工中国际港弹 D8 工地气泡
     expect(screen.buildHost?.openInspectBubbleAtTile(tileIndexOf(47, 19, SIM_MAP_SIZE))).toBe(true);
@@ -832,6 +833,59 @@ describe('单元 5 UI 完整测试：E10 / E2 / G5 气泡、F7 货运视图、C2
     expect(findByLabel(screen.view, 'view-tray-new-freight')).toBeNull();
 
     borderCtrl.dispose();
+    screen.destroy();
+  });
+
+  it('C19: F7 货运视图下仅推进时间或触发闪光时命中缓存，不重复重建货运视图模型', () => {
+    const terrain = makeTerrain({ coastal: false, navigableRiverColX: 15 });
+    const session = createCitySimSession({
+      terrain,
+      level: 8,
+      money: 500_000_000,
+      enableHourlyPipeline: false,
+    });
+    const state = session.getState();
+    upsertFacility(state, {
+      id: 101,
+      kind: 'transport_facility',
+      subtype: 'riverPort',
+      level: 1,
+      anchorX: 16,
+      anchorY: 18,
+      width: 3,
+      depth: 2,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    state.tradeDelivered = applyDeliveredRegionResult(
+      state.tradeDelivered,
+      makeSampleRegionResult(),
+      3,
+    );
+    session.notifyStateMutated();
+
+    const screen = createCityScreen(METRICS, makeCityState(terrain), {
+      onRetryTerrain: () => undefined,
+      simSession: session,
+      frozenSim: true,
+      now: () => BASE_TIME,
+    });
+
+    const buildVmSpy = vi.spyOn(tradeControllerModule, 'buildFreightViewModel');
+    screen.openServiceDataView('freight', { freightSubMode: 'all' });
+    expect(buildVmSpy).toHaveBeenCalledTimes(1);
+
+    // 连续推进时间仅递增 simTime / session.version（货流与建筑未变），应命中缓存不重建
+    session.stepFrame(BASE_TIME + 1_000);
+    session.stepFrame(BASE_TIME + 2_000);
+    expect(buildVmSpy).toHaveBeenCalledTimes(1);
+
+    // 切换分项后才重建一次
+    pressButton(findByLabel(screen.view, 'freight-tab-waterway') as ButtonContainer);
+    expect(buildVmSpy).toHaveBeenCalledTimes(2);
+
+    buildVmSpy.mockRestore();
     screen.destroy();
   });
 

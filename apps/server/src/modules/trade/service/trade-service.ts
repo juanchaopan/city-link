@@ -27,6 +27,7 @@ import {
   runDailyMaintenanceTrade,
   runDueRegionSettlements,
   runNationalAggregation,
+  type RunDailyMaintenanceTradeInput,
   type RunDailyMaintenanceTradeOutcome,
   type RunDueRegionSettlementsInput,
   type RunDueRegionSettlementsOutcome,
@@ -83,6 +84,7 @@ export interface TradeService {
   ): Promise<ExecuteConfirmedAdGrantsResult>;
   getConstructionAdSpeedups(cityId: string): Promise<Record<number, number>>;
   getFreeGrantRemaining(playerId: string, nowMs?: number): Promise<Record<string, number>>;
+  findRegionResultById(id: string): Promise<RegionResultDoc | null>;
   findLatestRegionResult(regionId: string, gameDate?: number): Promise<RegionResultDoc | null>;
   claimLevelReward(input: ClaimLevelRewardInput): Promise<MailClaimRewardResult>;
   runDueRegionSettlements(
@@ -91,7 +93,9 @@ export interface TradeService {
   runNationalAggregation(
     input: RunNationalAggregationInput,
   ): Promise<RunNationalAggregationOutcome>;
-  runDailyMaintenanceTrade(nowMs?: number): Promise<RunDailyMaintenanceTradeOutcome>;
+  runDailyMaintenanceTrade(
+    input?: RunDailyMaintenanceTradeInput,
+  ): Promise<RunDailyMaintenanceTradeOutcome>;
 }
 
 const FREE_GRANT_LIMITS_BY_PURPOSE: Readonly<Record<Exclude<AdGrantPurpose, 'end_city'>, number>> =
@@ -296,11 +300,13 @@ export function createTradeService({
     getConstructionAdSpeedups: (cityId) => collectConstructionAdSpeedups(repository, cityId),
     getFreeGrantRemaining: (playerId, nowMs) =>
       computeFreeGrantRemaining(repository, playerId, nowMs ?? now()),
+    findRegionResultById: (id) => repository.findRegionResultById(id),
     findLatestRegionResult: (regionId, gameDate) =>
       repository.findLatestRegionResult(regionId, gameDate),
     claimLevelReward: (input) => executeClaimLevelReward(repository, input, input.nowMs ?? now()),
     runDueRegionSettlements: (input) => runDueRegionSettlements(settlementDeps, input),
     runNationalAggregation: (input) => runNationalAggregation(settlementDeps, input),
-    runDailyMaintenanceTrade: (nowMs) => runDailyMaintenanceTrade(settlementDeps, nowMs ?? now()),
+    runDailyMaintenanceTrade: (input) =>
+      runDailyMaintenanceTrade(settlementDeps, input ?? { nowMs: now() }),
   };
 }

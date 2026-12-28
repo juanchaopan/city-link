@@ -1,5 +1,5 @@
 import { BALANCE_CONFIG_V1, computeDefaultForeignMarket } from '@city-link/sim';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createMemoryCityRepository } from '../../../adapters/memory/city-repository';
 import { createMemoryDatabase, type MemoryDatabase } from '../../../adapters/memory/store';
 import { createMemoryTradeRepository } from '../../../adapters/memory/trade-repository';
@@ -561,8 +561,262 @@ describe('地区结算服务：租约并发、同输入跳过重算、离线跳�
     // 直接调用 runDailyMaintenanceTrade 返回精确统计
     const directRes = await runDailyMaintenanceTrade(
       makeDeps(db, () => nowMs),
-      nowMs,
+      { nowMs },
     );
-    expect(directRes).toEqual({ updatedCountries: 1, deletedRegionResults: 0 });
+    expect(directRes).toEqual({ completed: true, updatedCountries: 1, deletedRegionResults: 0 });
+  });
+
+  it('C5: settlement_cycle_sec=600 在同一游戏日两次租约到期时，第二次直接跳过且不重复发过路费', async () => {
+    const db = createMemoryDatabase();
+    const clockOrigin = 1_700_000_000_000;
+    const { regionId, cityB } = seedThreeCityTransitRegion(
+      db,
+      clockOrigin,
+      clockOrigin + 10 * MS_PER_GAME_DAY,
+    );
+    const firstSettleAt = mustGet(db.regions, regionId).next_settle_at;
+
+    const first = await runDueRegionSettlements(
+      makeDeps(db, () => firstSettleAt),
+      {
+        nowMs: firstSettleAt,
+        budgetDeadlineMs: firstSettleAt + 5_000,
+        settlementEnabled: true,
+        settlementCycleSec: 600,
+      },
+    );
+    expect(first).toEqual({ settledRegions: 1, skippedRegions: 0, copiedRegions: 0 });
+    expect(db.regionResults.size).toBe(1);
+    const firstToll = mustGet(db.cityInboxes, cityB).toll_pending;
+    expect(firstToll).toBeGreaterThan(0);
+
+    // 600 秒后仍处于同一游戏日（1 游戏日 = 1440 秒），租约再次到期时必须跳过，toll_pending 绝不翻倍
+    const secondSettleAt = firstSettleAt + 600_000;
+    const second = await runDueRegionSettlements(
+      makeDeps(db, () => secondSettleAt),
+      {
+        nowMs: secondSettleAt,
+        budgetDeadlineMs: secondSettleAt + 5_000,
+        settlementEnabled: true,
+        settlementCycleSec: 600,
+      },
+    );
+    expect(second).toEqual({ settledRegions: 0, skippedRegions: 1, copiedRegions: 0 });
+    expect(db.regionResults.size).toBe(1);
+    expect(mustGet(db.cityInboxes, cityB).toll_pending).toBe(firstToll);
+  });
+
+  it('C10: daily_maintenance 在小预算下按国家与过期删除批次分段续跑，不漏国家也不漏过期清理', async () => {
+    const db = createMemoryDatabase();
+    const clockOrigin = 1_700_000_000_000;
+    for (const seq of [1, 2, 3]) {
+      const bundle = buildCountryBundle(seq, clockOrigin);
+      db.countries.set(bundle.country.id, bundle.country);
+      for (const r of bundle.regions) {
+        db.regions.set(r.id, { ...r, state: r.seq === 1 ? 'open' : 'generating' });
+      }
+    }
+    const baseNow = clockOrigin + 10 * DAY_MS;
+    for (let i = 1; i <= 5; i += 1) {
+      db.regionResults.set(`c_1_1_${String(i)}`, {
+        id: `c_1_1_${String(i)}`,
+        region_id: 'c_1_1',
+        country_id: 'c_1',
+        game_date: i,
+        per_city: {},
+        created_at: baseNow - 5 * DAY_MS,
+      });
+    }
+
+    // 每次调用查库/删除推进时钟，迫使每步仅处理 1 国或 1 批（limit=2）后交出 nextCursor
+    let clock = baseNow;
+    const rawRepo = createMemoryTradeRepository(db);
+    const wrappedRepo = {
+      ...rawRepo,
+      upsertForeignMarkets: async (docs: Parameters<typeof rawRepo.upsertForeignMarkets>[0]) => {
+        await rawRepo.upsertForeignMarkets(docs);
+        clock += 100;
+      },
+      deleteExpiredRegionResults: async (beforeMs: number, limit?: number) => {
+        const res = await rawRepo.deleteExpiredRegionResults(beforeMs, limit);
+        clock += 100;
+        return res;
+      },
+    };
+    const deps: TradeSettlementDeps = {
+      repository: wrappedRepo,
+      world: createMemoryWorldRepository(db),
+      city: createMemoryCityRepository(db),
+      now: () => clock,
+    };
+
+    let cursor: { phase: 'foreign_market' | 'cleanup'; countrySeqAfter?: number } | undefined;
+    let totalUpdated = 0;
+    let totalDeleted = 0;
+    let steps = 0;
+    let completed = false;
+    while (!completed && steps < 10) {
+      steps += 1;
+      const stepRes = await runDailyMaintenanceTrade(deps, {
+        nowMs: baseNow,
+        budgetDeadlineMs: clock + 50,
+        ...(cursor ? { cursor } : {}),
+        deleteBatchLimit: 2,
+      });
+      totalUpdated += stepRes.updatedCountries;
+      totalDeleted += stepRes.deletedRegionResults;
+      completed = stepRes.completed;
+      cursor = stepRes.nextCursor;
+    }
+
+    expect(completed).toBe(true);
+    expect(steps).toBeGreaterThanOrEqual(4);
+    expect(totalUpdated).toBe(3);
+    expect(totalDeleted).toBe(5);
+    expect(db.foreignMarkets.size).toBe(21);
+    expect(db.regionResults.size).toBe(0);
+  });
+
+  it('C11: runNationalAggregation 一次性批量过滤已汇总国家，跳过前 120 国并成功汇总尾部第 121 国', async () => {
+    const db = createMemoryDatabase();
+    const clockOrigin = 1_700_000_000_000;
+    const aggNowMs = clockOrigin + 36 * MS_PER_GAME_HOUR;
+    for (let seq = 1; seq <= 121; seq += 1) {
+      const id = `c_${String(seq)}`;
+      db.countries.set(id, {
+        id,
+        seq,
+        name: `国家${String(seq)}`,
+        seed: seq,
+        terrain_version: 1,
+        clock_origin: clockOrigin,
+        shape: [],
+        created_at: clockOrigin,
+      });
+      db.regions.set(`${id}_1`, {
+        id: `${id}_1`,
+        country_id: id,
+        country_seq: seq,
+        seq: 1,
+        layout_region_id: 0,
+        name: '一区',
+        grid_x: 0,
+        grid_y: 0,
+        climate: 'temperate',
+        settle_offset: 0,
+        next_settle_at: clockOrigin + MS_PER_GAME_DAY,
+        state: 'open',
+        city_count: 1,
+        opened_at: clockOrigin,
+      });
+      if (seq <= 120) {
+        db.nationalDemands.set(`${id}_1`, {
+          id: `${id}_1`,
+          country_id: id,
+          game_date: 1,
+          by_region: {},
+          created_at: aggNowMs,
+        });
+      }
+    }
+
+    const repo = createMemoryTradeRepository(db);
+    const findByIdSpy = vi.spyOn(repo, 'findNationalDemandById');
+    const batchCheckSpy = vi.spyOn(repo, 'listExistingNationalDemandIds');
+    const deps: TradeSettlementDeps = {
+      repository: repo,
+      world: createMemoryWorldRepository(db),
+      city: createMemoryCityRepository(db),
+      now: () => aggNowMs,
+    };
+
+    const out = await runNationalAggregation(deps, {
+      nowMs: aggNowMs,
+      budgetDeadlineMs: aggNowMs + 5_000,
+    });
+    expect(out).toEqual({ aggregatedCountries: 1 });
+    expect(batchCheckSpy).toHaveBeenCalledTimes(1);
+    expect(findByIdSpy).not.toHaveBeenCalled();
+    expect(db.nationalDemands.has('c_121_1')).toBe(true);
+  });
+
+  it('C12/C13: 单地区与单城过路费异常被隔离且支持重试，预算耗尽入口 0 查库直接短路', async () => {
+    const db = createMemoryDatabase();
+    const clockOrigin = 1_700_000_000_000;
+    const { regionId, cityB } = seedThreeCityTransitRegion(
+      db,
+      clockOrigin,
+      clockOrigin + 10 * MS_PER_GAME_DAY,
+    );
+    const reg1 = mustGet(db.regions, regionId);
+    const reg2 = mustGet(db.regions, 'c_1_2');
+    reg2.state = 'open';
+    reg2.next_settle_at = reg1.next_settle_at;
+    const settleAt = reg1.next_settle_at;
+
+    // 1. C13: 入口实时时间已达 budgetDeadlineMs 时，结算与汇总直接短路 0 查库
+    const worldRepo = createMemoryWorldRepository(db);
+    const listDueSpy = vi.spyOn(worldRepo, 'listDueSettlementRegions');
+    const listCountriesSpy = vi.spyOn(worldRepo, 'listCountries');
+    const exhaustedDeps: TradeSettlementDeps = {
+      repository: createMemoryTradeRepository(db),
+      world: worldRepo,
+      city: createMemoryCityRepository(db),
+      now: () => settleAt + 100,
+    };
+    expect(
+      await runDueRegionSettlements(exhaustedDeps, {
+        nowMs: settleAt,
+        budgetDeadlineMs: settleAt + 50,
+        settlementEnabled: true,
+        settlementCycleSec: 1_440,
+      }),
+    ).toEqual({ settledRegions: 0, skippedRegions: 0, copiedRegions: 0 });
+    expect(
+      await runNationalAggregation(exhaustedDeps, {
+        nowMs: settleAt,
+        budgetDeadlineMs: settleAt + 50,
+      }),
+    ).toEqual({ aggregatedCountries: 0 });
+    expect(listDueSpy).not.toHaveBeenCalled();
+    expect(listCountriesSpy).not.toHaveBeenCalled();
+
+    // 2. C12: 第 1 个地区抛错不阻断第 2 个地区；过路费发放首次失败重试 1 次后成功入账
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const rawCity = createMemoryCityRepository(db);
+    let tollAttempt = 0;
+    const flakyCity = {
+      ...rawCity,
+      listCitySummariesByRegion: async (rId: string) => {
+        if (rId === 'c_1_2') throw new Error('region 2 transient error');
+        return rawCity.listCitySummariesByRegion(rId);
+      },
+      incrementCityTollPending: async (cId: string, delta: number, gameDate: number) => {
+        if (cId === cityB && tollAttempt === 0) {
+          tollAttempt += 1;
+          throw new Error('tx conflict');
+        }
+        await rawCity.incrementCityTollPending(cId, delta, gameDate);
+      },
+    };
+    const res = await runDueRegionSettlements(
+      {
+        repository: createMemoryTradeRepository(db),
+        world: createMemoryWorldRepository(db),
+        city: flakyCity,
+        now: () => settleAt,
+      },
+      {
+        nowMs: settleAt,
+        budgetDeadlineMs: settleAt + 5_000,
+        settlementEnabled: true,
+        settlementCycleSec: 1_440,
+      },
+    );
+    expect(res.settledRegions).toBe(1);
+    expect(tollAttempt).toBe(1);
+    expect(mustGet(db.cityInboxes, cityB).toll_pending).toBeGreaterThan(0);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
   });
 });

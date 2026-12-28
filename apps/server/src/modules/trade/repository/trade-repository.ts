@@ -275,6 +275,12 @@ export interface ForeignMarketDoc {
   updated_at: number;
 }
 
+/** 有界分批清理过期 region_result 的返回结果。 */
+export interface DeleteExpiredRegionResultsOutcome {
+  deleted: number;
+  hasMore: boolean;
+}
+
 /** trade 模块数据访问接口：负责入账、离线收益、过路费入账、地区结算结果、国家汇总、外国市场、广告与直接领取记录。 */
 export interface TradeRepository {
   grantCreditIdempotent(input: GrantCreditTxInput): Promise<GrantCreditTxResult>;
@@ -295,9 +301,13 @@ export interface TradeRepository {
     gameDate: number,
     regionIds?: readonly string[],
   ): Promise<RegionResultDoc[]>;
-  deleteExpiredRegionResults(beforeMs: number): Promise<number>;
+  deleteExpiredRegionResults(
+    beforeMs: number,
+    limit?: number,
+  ): Promise<DeleteExpiredRegionResultsOutcome>;
   saveNationalDemand(doc: NationalDemandDoc): Promise<void>;
   findNationalDemandById(id: string): Promise<NationalDemandDoc | null>;
+  listExistingNationalDemandIds(ids: readonly string[]): Promise<Set<string>>;
   findLatestNationalDemand(countryId: string): Promise<NationalDemandDoc | null>;
   listForeignMarketsByCountry(countryId: string): Promise<ForeignMarketDoc[]>;
   upsertForeignMarkets(docs: readonly ForeignMarketDoc[]): Promise<void>;

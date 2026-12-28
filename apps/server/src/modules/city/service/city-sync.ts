@@ -1486,6 +1486,18 @@ async function buildSyncPlan(params: BuildSyncPlanParams): Promise<SyncPlan> {
   });
 }
 
+async function loadReplayRegionResult(
+  trade: TradeService,
+  city: CityDoc,
+  regionResultGameDate: number | undefined,
+): Promise<RegionResultSummary | null> {
+  if (regionResultGameDate === undefined) return null;
+  const doc = await trade.findRegionResultById(`${city.region_id}_${String(regionResultGameDate)}`);
+  if (!doc) return null;
+  const cityEntry = Object.hasOwn(doc.per_city, city.id) ? doc.per_city[city.id] : undefined;
+  return cityEntry ? toProtocolRegionResultSummary(doc, cityEntry) : null;
+}
+
 async function buildReplayResponse(params: {
   deps: SyncCityDeps;
   city: CityDoc;
@@ -1495,10 +1507,11 @@ async function buildReplayResponse(params: {
 }): Promise<CitySyncResult> {
   const { deps, city, input, lastResult, serverNow } = params;
   const clampedAfterSeq = Math.min(input.request.creditsApplied, city.credits_applied);
-  const [inbox, creditPage, freeGrantRemaining] = await Promise.all([
+  const [inbox, creditPage, freeGrantRemaining, regionResult] = await Promise.all([
     deps.repository.findCityInbox(city.id),
     deps.trade.listCredits(city.id, clampedAfterSeq),
     deps.trade.getFreeGrantRemaining(input.player.id, serverNow),
+    loadReplayRegionResult(deps.trade, city, lastResult.regionResultGameDate),
   ]);
   const offlineClaim = draftToOfflineClaimSummary(lastResult.offlineClaimDraft);
   return {
@@ -1509,6 +1522,7 @@ async function buildReplayResponse(params: {
     cityInbox: toProtocolInbox(inbox),
     newCredits: creditPage.credits,
     ...(offlineClaim ? { offlineClaim } : {}),
+    ...(regionResult ? { regionResult } : {}),
     adResults: [],
     freeGrantRemaining,
     gameDate: lastResult.gameDate,
@@ -1525,13 +1539,8 @@ async function buildReplayResponse(params: {
   };
 }
 
-function buildStampLastBatchResult(
-  nextSyncSeq: number,
-  plan: SyncPlan,
-  hasCancelledToClear: boolean,
-  intermediateStampedAt: number | null,
-): LastBatchResult {
-  const hasExternalWrites =
+function hasPostCommitExternalWrites(plan: SyncPlan, hasCancelledToClear: boolean): boolean {
+  return (
     plan.offlineClaimDraft !== null ||
     plan.plannedTollTransfer !== null ||
     plan.hasVerifiedAdGrants ||
@@ -1540,7 +1549,17 @@ function buildStampLastBatchResult(
     hasCancelledToClear ||
     plan.cityEndReason !== null ||
     plan.plannedSummary !== null ||
-    plan.plannedSnapshot !== null;
+    plan.plannedSnapshot !== null
+  );
+}
+
+function buildStampLastBatchResult(
+  nextSyncSeq: number,
+  plan: SyncPlan,
+  hasCancelledToClear: boolean,
+  intermediateStampedAt: number | null,
+): LastBatchResult {
+  const hasExternalWrites = hasPostCommitExternalWrites(plan, hasCancelledToClear);
 
   return {
     syncSeq: nextSyncSeq,
@@ -1551,6 +1570,7 @@ function buildStampLastBatchResult(
     ...(plan.expiredBorderPort ? { expiredBorderPort: plan.expiredBorderPort } : {}),
     immediateOps: plan.plannedImmediateOps,
     postCommitDone: !hasExternalWrites,
+    ...(plan.regionResult ? { regionResultGameDate: plan.regionResult.gameDate } : {}),
     intermediateStampedAt,
   };
 }

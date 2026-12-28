@@ -81,7 +81,7 @@ function buildTickRunner(
       runBorderDeadlinesTick: (input) => city.runBorderDeadlinesTick(input),
       runRegionSettlementsTick: (input) => trade.runDueRegionSettlements(input),
       runNationalAggregationTick: (input) => trade.runNationalAggregation(input),
-      runDailyMaintenanceTrade: (nowMs) => trade.runDailyMaintenanceTrade(nowMs),
+      runDailyMaintenanceTrade: (input) => trade.runDailyMaintenanceTrade(input),
       runCityEnd: (cityId, endReason) => city.runCityEnd(cityId, endReason),
       loadHourlyNotificationWork: (nowMs) => city.loadHourlyNotificationWork(nowMs),
     });

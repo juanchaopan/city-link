@@ -111,9 +111,22 @@ export interface NationalAggregationTickOutcome {
   aggregatedCountries: number;
 }
 
+export interface DailyMaintenanceTradeCursor {
+  phase: 'foreign_market' | 'cleanup';
+  countrySeqAfter?: number;
+}
+
+export interface DailyMaintenanceTradeInput {
+  nowMs: number;
+  budgetDeadlineMs: number;
+  cursor?: DailyMaintenanceTradeCursor;
+}
+
 export interface DailyMaintenanceTradeOutcome {
+  completed: boolean;
   updatedCountries: number;
   deletedRegionResults: number;
+  nextCursor?: DailyMaintenanceTradeCursor;
 }
 
 export interface TickHandlers {
@@ -128,7 +141,9 @@ export interface TickHandlers {
   runNationalAggregationTick?: (
     input: NationalAggregationTickInput,
   ) => Promise<NationalAggregationTickOutcome>;
-  runDailyMaintenanceTrade?: (nowMs: number) => Promise<DailyMaintenanceTradeOutcome>;
+  runDailyMaintenanceTrade?: (
+    input: DailyMaintenanceTradeInput,
+  ) => Promise<DailyMaintenanceTradeOutcome>;
   runCityEnd?: (cityId: string, endReason: string) => Promise<void>;
   loadHourlyNotificationWork?: (nowMs: number) => Promise<HourlyNotificationWork>;
 }
@@ -203,6 +218,7 @@ interface TickContext {
   enqueueJob: OpsService['enqueueJob'];
   owner: string;
   batchSize: number;
+  budgetDeadlineMs: number;
   attemptedIds: Set<string>;
 }
 
@@ -324,14 +340,41 @@ async function runSingleCityEndJob(ctx: TickContext, job: JobDoc): Promise<boole
   }
 }
 
+function parseDailyMaintenanceCursor(raw: unknown): DailyMaintenanceTradeCursor | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined;
+  const record = raw as Record<string, unknown>;
+  if (record.phase !== 'foreign_market' && record.phase !== 'cleanup') return undefined;
+  const seq = record.countrySeqAfter;
+  if (typeof seq === 'number' && Number.isInteger(seq) && seq >= 0) {
+    return { phase: record.phase, countrySeqAfter: seq };
+  }
+  return { phase: record.phase };
+}
+
 async function runSingleDailyMaintenanceJob(ctx: TickContext, job: JobDoc): Promise<boolean> {
   if (!ctx.handlers.runDailyMaintenanceTrade) {
     return false;
   }
   try {
-    await ctx.handlers.runDailyMaintenanceTrade(ctx.now());
-    await ctx.jobRepo.completeJob(job.id, ctx.owner, ctx.now());
-    return true;
+    const cursor = parseDailyMaintenanceCursor(job.payload.cursor);
+    const outcome = await ctx.handlers.runDailyMaintenanceTrade({
+      nowMs: ctx.now(),
+      budgetDeadlineMs: ctx.budgetDeadlineMs,
+      ...(cursor ? { cursor } : {}),
+    });
+    if (outcome.completed) {
+      await ctx.jobRepo.completeJob(job.id, ctx.owner, ctx.now());
+      return true;
+    }
+    await ctx.jobRepo.rescheduleJob(job.id, ctx.owner, {
+      step: job.step + 1,
+      payload: {
+        ...job.payload,
+        ...(outcome.nextCursor ? { cursor: outcome.nextCursor } : {}),
+      },
+      updatedAt: ctx.now(),
+    });
+    return false;
   } catch (error) {
     await handleJobError(ctx, job, error);
     return false;
@@ -514,43 +557,66 @@ async function runHourlyNotifyStage(params: {
   };
 }
 
+function logTickStageError(stage: string, error: unknown): void {
+  console.warn(
+    JSON.stringify({
+      level: 'warn',
+      event: 'tick_stage_failed',
+      stage,
+      message: error instanceof Error ? error.message : String(error),
+    }),
+  );
+}
+
 async function runRegionSettlementsStage(params: {
   handlers: TickHandlers;
   isSettlementEnabledAt: (nowMs: number) => Promise<boolean>;
   getSettlementCycleSecAt: (nowMs: number) => Promise<number>;
-  nowMs: number;
+  now: () => number;
   budgetDeadlineMs: number;
 }): Promise<number> {
-  if (!params.handlers.runRegionSettlementsTick || params.nowMs >= params.budgetDeadlineMs) {
+  const currentMs = params.now();
+  if (!params.handlers.runRegionSettlementsTick || currentMs >= params.budgetDeadlineMs) {
     return 0;
   }
-  const [settlementEnabled, settlementCycleSec] = await Promise.all([
-    params.isSettlementEnabledAt(params.nowMs),
-    params.getSettlementCycleSecAt(params.nowMs),
-  ]);
-  if (!settlementEnabled) return 0;
-  const outcome = await params.handlers.runRegionSettlementsTick({
-    nowMs: params.nowMs,
-    budgetDeadlineMs: params.budgetDeadlineMs,
-    settlementEnabled,
-    settlementCycleSec,
-  });
-  return outcome.settledRegions;
+  try {
+    const [settlementEnabled, settlementCycleSec] = await Promise.all([
+      params.isSettlementEnabledAt(currentMs),
+      params.getSettlementCycleSecAt(currentMs),
+    ]);
+    if (!settlementEnabled) return 0;
+    const outcome = await params.handlers.runRegionSettlementsTick({
+      nowMs: currentMs,
+      budgetDeadlineMs: params.budgetDeadlineMs,
+      settlementEnabled,
+      settlementCycleSec,
+    });
+    return outcome.settledRegions;
+  } catch (error) {
+    logTickStageError('region_settlements', error);
+    return 0;
+  }
 }
 
 async function runNationalAggregationStage(params: {
   handlers: TickHandlers;
-  nowMs: number;
+  now: () => number;
   budgetDeadlineMs: number;
 }): Promise<number> {
-  if (!params.handlers.runNationalAggregationTick || params.nowMs >= params.budgetDeadlineMs) {
+  const currentMs = params.now();
+  if (!params.handlers.runNationalAggregationTick || currentMs >= params.budgetDeadlineMs) {
     return 0;
   }
-  const outcome = await params.handlers.runNationalAggregationTick({
-    nowMs: params.nowMs,
-    budgetDeadlineMs: params.budgetDeadlineMs,
-  });
-  return outcome.aggregatedCountries;
+  try {
+    const outcome = await params.handlers.runNationalAggregationTick({
+      nowMs: currentMs,
+      budgetDeadlineMs: params.budgetDeadlineMs,
+    });
+    return outcome.aggregatedCountries;
+  } catch (error) {
+    logTickStageError('national_aggregation', error);
+    return 0;
+  }
 }
 
 async function maybeEnqueueDailyMaintenance(params: {
@@ -560,14 +626,18 @@ async function maybeEnqueueDailyMaintenance(params: {
   nowMs: number;
 }): Promise<void> {
   if (!params.handlers.runDailyMaintenanceTrade || !params.jobRepository) return;
-  const shifted = new Date(params.nowMs + BEIJING_OFFSET_MS);
-  if (shifted.getUTCHours() < DAILY_MAINTENANCE_BEIJING_HOUR) return;
-  const { beijingDate } = formatBeijingDateAndHour(params.nowMs);
-  if (params.lastEnqueuedDateRef.value === beijingDate) return;
-  await params.jobRepository.enqueueJob(
-    buildPendingJobDoc('daily_maintenance', beijingDate, { beijingDate }, params.nowMs),
-  );
-  params.lastEnqueuedDateRef.value = beijingDate;
+  try {
+    const shifted = new Date(params.nowMs + BEIJING_OFFSET_MS);
+    if (shifted.getUTCHours() < DAILY_MAINTENANCE_BEIJING_HOUR) return;
+    const { beijingDate } = formatBeijingDateAndHour(params.nowMs);
+    if (params.lastEnqueuedDateRef.value === beijingDate) return;
+    await params.jobRepository.enqueueJob(
+      buildPendingJobDoc('daily_maintenance', beijingDate, { beijingDate }, params.nowMs),
+    );
+    params.lastEnqueuedDateRef.value = beijingDate;
+  } catch (error) {
+    logTickStageError('daily_maintenance_enqueue', error);
+  }
 }
 
 interface RunTickInternalDeps {
@@ -609,6 +679,7 @@ async function runTickJobQueueStage(
       enqueueJob: deps.enqueueJob,
       owner: deps.generateId(),
       batchSize: params.batchSize,
+      budgetDeadlineMs: params.startMs + params.budgetMs,
       attemptedIds: new Set<string>(),
     },
     params.startMs,
@@ -637,19 +708,19 @@ async function runTickWithDeps(
     handlers,
     isSettlementEnabledAt: deps.isSettlementEnabledAt,
     getSettlementCycleSecAt: deps.getSettlementCycleSecAt,
-    nowMs: startMs,
+    now: deps.now,
     budgetDeadlineMs,
   });
   const aggregatedCountries = await runNationalAggregationStage({
     handlers,
-    nowMs: startMs,
+    now: deps.now,
     budgetDeadlineMs,
   });
   await maybeEnqueueDailyMaintenance({
     handlers,
     jobRepository: deps.jobRepository,
     lastEnqueuedDateRef: deps.lastEnqueuedDailyMaintDate,
-    nowMs: startMs,
+    nowMs: deps.now(),
   });
   const jobCounters = await runTickJobQueueStage(deps, handlers, { startMs, budgetMs, batchSize });
   const notifyCounters = await runHourlyNotifyStage({

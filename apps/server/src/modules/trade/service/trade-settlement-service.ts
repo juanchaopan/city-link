@@ -31,7 +31,9 @@ const GAME_HOURS_PER_DAY = BALANCE_CONFIG_V1.time.calendar.gameHoursPerDay;
 const HALF_GAME_DAY_HOURS = Math.floor(GAME_HOURS_PER_DAY / 2);
 const MS_PER_GAME_DAY = MS_PER_GAME_HOUR * GAME_HOURS_PER_DAY;
 const DEFAULT_MAX_REGIONS_PER_TICK = 32;
+const DEFAULT_MAX_COUNTRIES_PER_AGGREGATION = 20;
 const REGION_RESULT_RETENTION_DAYS = 3;
+const DEFAULT_DELETE_BATCH_LIMIT = 100;
 
 /** 结算模块读取世界数据所需的最小只读/租约端口（由 app.ts 注入 WorldService）。 */
 export interface SettlementCountryRecord {
@@ -160,15 +162,30 @@ export interface RunDueRegionSettlementsOutcome {
 export interface RunNationalAggregationInput {
   nowMs: number;
   budgetDeadlineMs: number;
+  maxCountriesPerTick?: number;
 }
 
 export interface RunNationalAggregationOutcome {
   aggregatedCountries: number;
 }
 
+export interface DailyMaintenanceCursor {
+  phase: 'foreign_market' | 'cleanup';
+  countrySeqAfter?: number;
+}
+
+export interface RunDailyMaintenanceTradeInput {
+  nowMs: number;
+  budgetDeadlineMs?: number;
+  cursor?: DailyMaintenanceCursor;
+  deleteBatchLimit?: number;
+}
+
 export interface RunDailyMaintenanceTradeOutcome {
+  completed: boolean;
   updatedCountries: number;
   deletedRegionResults: number;
+  nextCursor?: DailyMaintenanceCursor;
 }
 
 interface CountrySettlementCache {
@@ -526,21 +543,56 @@ function toRegionResultDoc(params: {
   };
 }
 
+function logSettlementWarning(event: string, fields: Record<string, unknown>, err: unknown): void {
+  console.warn(
+    JSON.stringify({
+      level: 'warn',
+      event,
+      ...fields,
+      message: err instanceof Error ? err.message : String(err),
+    }),
+  );
+}
+
+async function retrySingleTollDistribution(
+  cityPort: TradeSettlementCityPort,
+  entry: { cityId: string; toll: number },
+  gameDate: number,
+): Promise<void> {
+  try {
+    await cityPort.incrementCityTollPending(entry.cityId, entry.toll, gameDate);
+  } catch (retryError) {
+    logSettlementWarning(
+      'toll_distribution_failed',
+      { cityId: entry.cityId, gameDate, toll: entry.toll },
+      retryError,
+    );
+  }
+}
+
 async function distributeTollsForRegion(
   cityPort: TradeSettlementCityPort,
   perCity: Readonly<Record<string, RegionResultCityEntry>>,
   inMarketCityIds: ReadonlySet<string>,
   gameDate: number,
 ): Promise<void> {
-  const tasks: Promise<void>[] = [];
+  const entries: { cityId: string; toll: number }[] = [];
   for (const [cityId, entry] of Object.entries(perCity)) {
     const toll = entry.total_toll ?? 0;
     if (toll > 0 && inMarketCityIds.has(cityId)) {
-      tasks.push(cityPort.incrementCityTollPending(cityId, toll, gameDate));
+      entries.push({ cityId, toll });
     }
   }
-  if (tasks.length > 0) {
-    await Promise.all(tasks);
+  if (entries.length === 0) return;
+
+  const settled = await Promise.allSettled(
+    entries.map((entry) => cityPort.incrementCityTollPending(entry.cityId, entry.toll, gameDate)),
+  );
+  const failed = entries.filter((_, idx) => settled[idx]?.status === 'rejected');
+  if (failed.length > 0) {
+    await Promise.all(
+      failed.map((entry) => retrySingleTollDistribution(cityPort, entry, gameDate)),
+    );
   }
 }
 
@@ -660,6 +712,9 @@ async function settleSingleClaimedRegion(params: {
     deps.city.listBorderPairsByRegion(region.id),
     deps.repository.findLatestRegionResult(region.id),
   ]);
+  if (prevResult !== null && prevResult.game_date >= gameDate) {
+    return 'skipped';
+  }
   const activeSummaries = summaries.filter((s) => !s.ended);
   const inMarketCityIds = new Set(
     activeSummaries.filter((s) => s.online_until > nowMs).map((s) => s.city_id),
@@ -748,24 +803,30 @@ export async function runDueRegionSettlements(
     copiedRegions: 0,
   };
   if (!input.settlementEnabled || !deps.world || !deps.city) return outcome;
-  if (input.nowMs >= input.budgetDeadlineMs) return outcome;
+  if (deps.now() >= input.budgetDeadlineMs) return outcome;
 
   const limit = Math.max(1, input.maxRegionsPerTick ?? DEFAULT_MAX_REGIONS_PER_TICK);
   const dueRegions = await deps.world.listDueSettlementRegions(input.nowMs, limit);
   if (dueRegions.length === 0) return outcome;
 
   const countryCache = new Map<string, CountrySettlementCache | null>();
-  let checkedCount = 0;
   for (const region of dueRegions) {
-    if (checkedCount > 0 && deps.now() >= input.budgetDeadlineMs) break;
-    checkedCount += 1;
-    await processSingleDueRegion({
-      deps: { repository: deps.repository, world: deps.world, city: deps.city },
-      region,
-      input,
-      countryCache,
-      outcome,
-    });
+    if (deps.now() >= input.budgetDeadlineMs) break;
+    try {
+      await processSingleDueRegion({
+        deps: { repository: deps.repository, world: deps.world, city: deps.city },
+        region,
+        input,
+        countryCache,
+        outcome,
+      });
+    } catch (error) {
+      logSettlementWarning(
+        'region_settlement_failed',
+        { regionId: region.id, countryId: region.country_id },
+        error,
+      );
+    }
   }
   return outcome;
 }
@@ -779,7 +840,6 @@ async function aggregateSingleCountryDay(params: {
 }): Promise<boolean> {
   const { repository, world, country, targetGameDate, nowMs } = params;
   const docId = `${country.id}_${String(targetGameDate)}`;
-  if (await repository.findNationalDemandById(docId)) return false;
 
   const regions = await world.listRegionsByCountry(country.id);
   const activeRegions = regions.filter((r) => r.state === 'open' || r.state === 'full');
@@ -821,75 +881,239 @@ async function aggregateSingleCountryDay(params: {
   return true;
 }
 
+interface PendingNationalCountry {
+  country: SettlementCountryRecord;
+  targetGameDate: number;
+  docId: string;
+}
+
+function collectEligibleNationalCandidates(
+  countries: readonly SettlementCountryRecord[],
+  nowMs: number,
+): PendingNationalCountry[] {
+  const candidates: PendingNationalCountry[] = [];
+  for (const country of countries) {
+    const countryGameHours = Math.floor((nowMs - country.clock_origin) / MS_PER_GAME_HOUR);
+    const targetGameDate = Math.floor(
+      (countryGameHours - HALF_GAME_DAY_HOURS) / GAME_HOURS_PER_DAY,
+    );
+    if (targetGameDate >= 1) {
+      candidates.push({
+        country,
+        targetGameDate,
+        docId: `${country.id}_${String(targetGameDate)}`,
+      });
+    }
+  }
+  return candidates;
+}
+
 /**
- * 国家需求汇总：对刚结束且已过半个游戏日的前一天，按地区一次批量读出 `region_result`
- * 并写入幂等 `national_demand` 文档（仅 1 个开放地区时全国需求严格为 0）。
+ * 国家需求汇总：先按国家批量过滤已汇总记录（每次 DB 读最多跳过 100 国），
+ * 仅对真正待汇总的国家按预算执行汇总并隔离单国异常。
  */
 export async function runNationalAggregation(
   deps: TradeSettlementDeps,
   input: RunNationalAggregationInput,
 ): Promise<RunNationalAggregationOutcome> {
-  if (!deps.world || input.nowMs >= input.budgetDeadlineMs) {
+  if (!deps.world || deps.now() >= input.budgetDeadlineMs) {
     return { aggregatedCountries: 0 };
   }
   const countries = await deps.world.listCountries();
-  if (countries.length === 0) return { aggregatedCountries: 0 };
-  let aggregatedCountries = 0;
+  const candidates = collectEligibleNationalCandidates(countries, input.nowMs);
+  if (candidates.length === 0) return { aggregatedCountries: 0 };
 
-  let checkedCount = 0;
-  for (const country of countries) {
-    if (checkedCount > 0 && deps.now() >= input.budgetDeadlineMs) break;
-    checkedCount += 1;
-    const countryGameHours = Math.floor((input.nowMs - country.clock_origin) / MS_PER_GAME_HOUR);
-    const targetGameDate = Math.floor(
-      (countryGameHours - HALF_GAME_DAY_HOURS) / GAME_HOURS_PER_DAY,
-    );
-    if (targetGameDate < 1) continue;
-    const wrote = await aggregateSingleCountryDay({
-      repository: deps.repository,
-      world: deps.world,
-      country,
-      targetGameDate,
-      nowMs: input.nowMs,
-    });
-    if (wrote) aggregatedCountries += 1;
+  const existingIds = await deps.repository.listExistingNationalDemandIds(
+    candidates.map((item) => item.docId),
+  );
+  const pending = candidates.filter((item) => !existingIds.has(item.docId));
+  const maxCountries = Math.max(
+    1,
+    Math.trunc(input.maxCountriesPerTick ?? DEFAULT_MAX_COUNTRIES_PER_AGGREGATION),
+  );
+  let aggregatedCountries = 0;
+  let processedCountries = 0;
+
+  for (const item of pending) {
+    if (processedCountries >= maxCountries || deps.now() >= input.budgetDeadlineMs) break;
+    processedCountries += 1;
+    try {
+      const wrote = await aggregateSingleCountryDay({
+        repository: deps.repository,
+        world: deps.world,
+        country: item.country,
+        targetGameDate: item.targetGameDate,
+        nowMs: input.nowMs,
+      });
+      if (wrote) aggregatedCountries += 1;
+    } catch (error) {
+      logSettlementWarning(
+        'national_aggregation_failed',
+        { countryId: item.country.id, gameDate: item.targetGameDate },
+        error,
+      );
+    }
   }
   return { aggregatedCountries };
 }
 
-/** 每日贸易维护：刷新各国家 7 类 `foreign_market` 上限并清理超过 3 天的过期 `region_result`。 */
-export async function runDailyMaintenanceTrade(
-  deps: TradeSettlementDeps,
-  nowMs: number,
-): Promise<RunDailyMaintenanceTradeOutcome> {
+async function refreshSingleCountryForeignMarket(params: {
+  repository: TradeRepository;
+  world: TradeSettlementWorldPort;
+  city: TradeSettlementCityPort;
+  country: SettlementCountryRecord;
+  nowMs: number;
+}): Promise<void> {
+  const { repository, world, city, country, nowMs } = params;
+  const regions = await world.listRegionsByCountry(country.id);
+  const activeRegionIds = regions
+    .filter((r) => r.state === 'open' || r.state === 'full')
+    .map((r) => r.id);
+  const citiesWithGateway = await city.countActiveCitiesWithForeignGateway(activeRegionIds);
+  const defaults = computeDefaultForeignMarket(citiesWithGateway);
+  const docs: ForeignMarketDoc[] = defaults.categories.map((item) => ({
+    id: `${country.id}_${item.category}`,
+    country_id: country.id,
+    category: item.category,
+    demand_cap: item.demandCap,
+    cities_with_gateway: defaults.citiesWithGateway,
+    price_factor_airport: item.priceFactorAirportBps,
+    price_factor_port: item.priceFactorPortBps,
+    foreign_names: [...defaults.foreignNames],
+    updated_at: nowMs,
+  }));
+  await repository.upsertForeignMarkets(docs);
+}
+
+async function runDailyForeignMarketStage(params: {
+  deps: TradeSettlementDeps;
+  nowMs: number;
+  budgetDeadlineMs: number;
+  countrySeqAfter: number;
+}): Promise<{ completed: boolean; updatedCountries: number; lastCountrySeq: number }> {
+  const { deps, nowMs, budgetDeadlineMs } = params;
+  let lastCountrySeq = params.countrySeqAfter;
+  if (!deps.world || !deps.city) {
+    return { completed: true, updatedCountries: 0, lastCountrySeq };
+  }
+  const countries = (await deps.world.listCountries())
+    .filter((c) => c.seq > lastCountrySeq)
+    .sort((a, b) => a.seq - b.seq);
   let updatedCountries = 0;
-  if (deps.world && deps.city) {
-    const countries = await deps.world.listCountries();
-    for (const country of countries) {
-      const regions = await deps.world.listRegionsByCountry(country.id);
-      const activeRegionIds = regions
-        .filter((r) => r.state === 'open' || r.state === 'full')
-        .map((r) => r.id);
-      const citiesWithGateway =
-        await deps.city.countActiveCitiesWithForeignGateway(activeRegionIds);
-      const defaults = computeDefaultForeignMarket(citiesWithGateway);
-      const docs: ForeignMarketDoc[] = defaults.categories.map((item) => ({
-        id: `${country.id}_${item.category}`,
-        country_id: country.id,
-        category: item.category,
-        demand_cap: item.demandCap,
-        cities_with_gateway: defaults.citiesWithGateway,
-        price_factor_airport: item.priceFactorAirportBps,
-        price_factor_port: item.priceFactorPortBps,
-        foreign_names: [...defaults.foreignNames],
-        updated_at: nowMs,
-      }));
-      await deps.repository.upsertForeignMarkets(docs);
+
+  for (const country of countries) {
+    if (deps.now() >= budgetDeadlineMs) {
+      return { completed: false, updatedCountries, lastCountrySeq };
+    }
+    try {
+      await refreshSingleCountryForeignMarket({
+        repository: deps.repository,
+        world: deps.world,
+        city: deps.city,
+        country,
+        nowMs,
+      });
       updatedCountries += 1;
+    } catch (error) {
+      logSettlementWarning('daily_maintenance_country_failed', { countryId: country.id }, error);
+    }
+    lastCountrySeq = country.seq;
+  }
+  return { completed: true, updatedCountries, lastCountrySeq };
+}
+
+async function runDailyCleanupStage(params: {
+  deps: TradeSettlementDeps;
+  beforeMs: number;
+  budgetDeadlineMs: number;
+  deleteBatchLimit: number;
+}): Promise<{ completed: boolean; deletedRegionResults: number }> {
+  const { deps, beforeMs, budgetDeadlineMs, deleteBatchLimit } = params;
+  let deletedRegionResults = 0;
+
+  while (deps.now() < budgetDeadlineMs) {
+    const batch = await deps.repository.deleteExpiredRegionResults(beforeMs, deleteBatchLimit);
+    deletedRegionResults += batch.deleted;
+    if (!batch.hasMore || batch.deleted === 0) {
+      return { completed: true, deletedRegionResults };
     }
   }
-  const deletedRegionResults = await deps.repository.deleteExpiredRegionResults(
-    nowMs - REGION_RESULT_RETENTION_DAYS * DAY_MS,
+  return { completed: false, deletedRegionResults };
+}
+
+async function runForeignMarketStepIfNeeded(
+  deps: TradeSettlementDeps,
+  input: RunDailyMaintenanceTradeInput,
+  budgetDeadlineMs: number,
+): Promise<{
+  updatedCountries: number;
+  paused?: RunDailyMaintenanceTradeOutcome;
+}> {
+  if (input.cursor?.phase === 'cleanup') {
+    return { updatedCountries: 0 };
+  }
+  const fm = await runDailyForeignMarketStage({
+    deps,
+    nowMs: input.nowMs,
+    budgetDeadlineMs,
+    countrySeqAfter: input.cursor?.countrySeqAfter ?? 0,
+  });
+  if (!fm.completed) {
+    return {
+      updatedCountries: fm.updatedCountries,
+      paused: {
+        completed: false,
+        updatedCountries: fm.updatedCountries,
+        deletedRegionResults: 0,
+        nextCursor: { phase: 'foreign_market', countrySeqAfter: fm.lastCountrySeq },
+      },
+    };
+  }
+  if (deps.now() >= budgetDeadlineMs) {
+    return {
+      updatedCountries: fm.updatedCountries,
+      paused: {
+        completed: false,
+        updatedCountries: fm.updatedCountries,
+        deletedRegionResults: 0,
+        nextCursor: { phase: 'cleanup' },
+      },
+    };
+  }
+  return { updatedCountries: fm.updatedCountries };
+}
+
+/** 每日贸易维护分段步骤：按预算逐国更新 `foreign_market`，再有界分批清理超 3 天过期 `region_result`。 */
+export async function runDailyMaintenanceTrade(
+  deps: TradeSettlementDeps,
+  input: RunDailyMaintenanceTradeInput,
+): Promise<RunDailyMaintenanceTradeOutcome> {
+  const budgetDeadlineMs = input.budgetDeadlineMs ?? Number.POSITIVE_INFINITY;
+  const deleteBatchLimit = Math.max(
+    1,
+    Math.trunc(input.deleteBatchLimit ?? DEFAULT_DELETE_BATCH_LIMIT),
   );
-  return { updatedCountries, deletedRegionResults };
+  const fmStep = await runForeignMarketStepIfNeeded(deps, input, budgetDeadlineMs);
+  if (fmStep.paused) {
+    return fmStep.paused;
+  }
+
+  const cleanup = await runDailyCleanupStage({
+    deps,
+    beforeMs: input.nowMs - REGION_RESULT_RETENTION_DAYS * DAY_MS,
+    budgetDeadlineMs,
+    deleteBatchLimit,
+  });
+  return cleanup.completed
+    ? {
+        completed: true,
+        updatedCountries: fmStep.updatedCountries,
+        deletedRegionResults: cleanup.deletedRegionResults,
+      }
+    : {
+        completed: false,
+        updatedCountries: fmStep.updatedCountries,
+        deletedRegionResults: cleanup.deletedRegionResults,
+        nextCursor: { phase: 'cleanup' },
+      };
 }

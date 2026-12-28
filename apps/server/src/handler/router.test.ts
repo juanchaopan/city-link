@@ -172,6 +172,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     executeConfirmedAdGrants: vi.fn(() => Promise.resolve({ results: [], aborted: false })),
     getConstructionAdSpeedups: vi.fn(() => Promise.resolve({})),
     getFreeGrantRemaining: vi.fn(() => Promise.resolve({})),
+    findRegionResultById: vi.fn(() => Promise.resolve(null)),
     findLatestRegionResult: vi.fn(() => Promise.resolve(null)),
     claimLevelReward: vi.fn(),
     runDueRegionSettlements: vi.fn(() =>
@@ -179,7 +180,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     ),
     runNationalAggregation: vi.fn(() => Promise.resolve({ aggregatedCountries: 0 })),
     runDailyMaintenanceTrade: vi.fn(() =>
-      Promise.resolve({ updatedCountries: 0, deletedRegionResults: 0 }),
+      Promise.resolve({ completed: true, updatedCountries: 0, deletedRegionResults: 0 }),
     ),
   };
 

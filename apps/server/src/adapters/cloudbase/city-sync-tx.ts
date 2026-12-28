@@ -800,14 +800,14 @@ export async function markBorderPortNotifiedInCloudbase(
   );
 }
 
-/** 一次查询本地区全部城市摘要（最多 16 条）。 */
+/** 一次查询本地区全部未结束城市摘要（最多 16 条）。 */
 export async function listCitySummariesByRegionInCloudbase(
   db: CloudbaseDatabase,
   regionId: string,
 ): Promise<CitySummaryDoc[]> {
   const res = await db
     .collection('city_summary')
-    .where({ region_id: regionId })
+    .where({ region_id: regionId, ended: false })
     .limit(CLOUDBASE_MAX_LIMIT)
     .get<StoredDoc<CitySummaryDoc>>();
   return res.data.map(fromStoredDoc).sort((a, b) => a.city_id.localeCompare(b.city_id));
@@ -857,7 +857,8 @@ export async function incrementCityTollPendingInCloudbase(
   );
 }
 
-const MAX_REGION_QUERY_BATCH = 100;
+/** 每批最多查 60 个地区（60 × 16 = 960 <= CLOUDBASE_MAX_LIMIT=1000），避免单次查询截断。 */
+const MAX_REGION_QUERY_BATCH = 60;
 
 /** 统计指定地区集合中拥有在用国际机场或国际港的非 ended 城市数。 */
 export async function countActiveCitiesWithForeignGatewayInCloudbase(

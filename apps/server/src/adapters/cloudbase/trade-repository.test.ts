@@ -68,6 +68,7 @@ vi.mock('wx-server-sdk', () => ({
           let orderDir: 'asc' | 'desc' = 'asc';
           let limitCount = 1000;
           const query = {
+            field: () => query,
             orderBy: (field: string, order: 'asc' | 'desc') => {
               orderField = field;
               orderDir = order;
@@ -536,11 +537,30 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
     expect(byCountryDate).toHaveLength(2);
 
     const removed = await repo.deleteExpiredRegionResults(5_000);
-    expect(removed).toBe(1);
+    expect(removed).toEqual({ deleted: 1, hasMore: false });
     expect(getTable('region_result').has('c_1_1_1')).toBe(false);
     expect(getTable('region_result').has('c_1_2_1')).toBe(true);
 
-    // 2. national_demand 保存、主键查与查最新
+    // 1b. 有界分批删除：5 条过期记录按 limit=2 分 3 批删净，未过期记录保留
+    for (let i = 1; i <= 5; i += 1) {
+      await repo.saveRegionResult({
+        id: `exp_${String(i)}`,
+        region_id: 'c_1_1',
+        country_id: 'c_1',
+        game_date: 10 + i,
+        per_city: {},
+        created_at: 1_000 + i,
+      });
+    }
+    const batch1 = await repo.deleteExpiredRegionResults(5_000, 2);
+    expect(batch1).toEqual({ deleted: 2, hasMore: true });
+    const batch2 = await repo.deleteExpiredRegionResults(5_000, 2);
+    expect(batch2).toEqual({ deleted: 2, hasMore: true });
+    const batch3 = await repo.deleteExpiredRegionResults(5_000, 2);
+    expect(batch3).toEqual({ deleted: 1, hasMore: false });
+    expect(getTable('region_result').has('c_1_2_1')).toBe(true);
+
+    // 2. national_demand 保存、主键查、批量查重（超 100 分片）与查最新
     await repo.saveNationalDemand({
       id: 'c_1_1',
       country_id: 'c_1',
@@ -557,6 +577,13 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
     });
     expect((await repo.findNationalDemandById('c_1_1'))?.game_date).toBe(1);
     expect((await repo.findLatestNationalDemand('c_1'))?.game_date).toBe(2);
+    const probeIds = [
+      'c_1_1',
+      ...Array.from({ length: 105 }, (_, idx) => `c_missing_${String(idx)}`),
+      'c_1_2',
+    ];
+    const existingIds = await repo.listExistingNationalDemandIds(probeIds);
+    expect(Array.from(existingIds).sort()).toEqual(['c_1_1', 'c_1_2']);
 
     // 3. foreign_market 批量 upsert 与按国列表
     await repo.upsertForeignMarkets([

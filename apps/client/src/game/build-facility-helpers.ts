@@ -1,12 +1,14 @@
 import {
   type BalanceConfig,
   type CitySimState,
+  createFacilityTerrainBatchCache,
   type DemolishPreview,
   type FacilityBrushPreview,
   type FacilityDemolishPreview,
   type FacilityFootprintRect,
   type FacilitySpec,
   type FacilitySyncDelta,
+  type FacilityTerrainBatchCache,
   type FacilityUndoRecord,
   findExistingHubInGroup,
   getRailNetwork,
@@ -208,15 +210,19 @@ function hasAnyRoadOrRailInRect(state: CitySimState, rect: FacilityFootprintRect
   );
 }
 
-function isSpecialAnchorValid(
-  state: CitySimState,
-  terrain: SimTerrainView,
-  spec: FacilitySpec,
-  rect: FacilityFootprintRect,
-  config: BalanceConfig,
-): boolean {
+function isSpecialAnchorValid(params: {
+  readonly state: CitySimState;
+  readonly terrain: SimTerrainView;
+  readonly spec: FacilitySpec;
+  readonly rect: FacilityFootprintRect;
+  readonly config: BalanceConfig;
+  readonly terrainCache: FacilityTerrainBatchCache;
+}): boolean {
+  const { state, terrain, spec, rect, config, terrainCache } = params;
   if (hasAnyRoadOrRailInRect(state, rect)) return false;
-  if (!validateFacilityTerrain(terrain, rect, spec.terrainRule, config).ok) return false;
+  if (!validateFacilityTerrain(terrain, rect, spec.terrainRule, config, terrainCache).ok) {
+    return false;
+  }
   return spec.terrainRule !== 'empty_land_no_expropriate' || hasCentralParkEmptyLand(state, rect);
 }
 
@@ -262,11 +268,16 @@ function canPlaceTransportHubAt(params: {
   readonly spec: FacilitySpec;
   readonly rect: FacilityFootprintRect;
   readonly config: BalanceConfig;
+  readonly terrainCache: FacilityTerrainBatchCache;
 }): boolean {
-  const { state, terrain, spec, rect, config } = params;
+  const { state, terrain, spec, rect, config, terrainCache } = params;
   const idx = tileIndexOf(rect.anchorX, rect.anchorY, SIM_MAP_SIZE);
   if (isWaterAt(terrain, idx) || !isFlatTile(terrain, rect.anchorX, rect.anchorY)) return false;
+  if (hasAnyRoadOrRailInRect(state, rect)) return false;
   if (!isFacilityConnectedToRoad(state, rect, config)) return false;
+  if (!validateFacilityTerrain(terrain, rect, spec.terrainRule, config, terrainCache).ok) {
+    return false;
+  }
   return previewPlaceFacility(
     state,
     terrain,
@@ -291,7 +302,7 @@ function isHubEligibleForHighlight(
   return spec.canonicalSubtype !== 'internationalPort' || isCoastalTerrain(terrain);
 }
 
-/** 交通枢纽合法落点采样：严格复用 `previewPlaceFacility`（含通航河/海面、贴路、单城上限与机场原地升级）。 */
+/** 交通枢纽合法落点采样：先用平地/贴路/地形批量缓存预筛，再对候选格调用 `previewPlaceFacility` 终审。 */
 function collectValidTransportHubTiles(
   state: CitySimState,
   terrain: SimTerrainView,
@@ -303,6 +314,7 @@ function collectValidTransportHubTiles(
   const scan = resolveTransportHubAnchorBounds(state, spec, clamped);
   if (!scan) return [];
   const fp = spec.footprint ?? { width: 1, depth: 1 };
+  const terrainCache = createFacilityTerrainBatchCache();
   const tiles = new Set<number>();
 
   for (let y = scan.minY; y <= scan.maxY; y += 1) {
@@ -315,7 +327,7 @@ function collectValidTransportHubTiles(
         width: fp.width,
         depth: fp.depth,
       };
-      if (canPlaceTransportHubAt({ state, terrain, spec, rect, config })) {
+      if (canPlaceTransportHubAt({ state, terrain, spec, rect, config, terrainCache })) {
         addRectTilesToSet(tiles, rect);
       }
     }
@@ -345,12 +357,13 @@ export function collectValidFacilityTerrainTiles(
   const fp = spec.footprint ?? { width: 1, depth: 1 };
   const maxAnchorX = Math.min(clamped.maxX, SIM_MAP_SIZE - fp.width);
   const maxAnchorY = Math.min(clamped.maxY, SIM_MAP_SIZE - fp.depth);
+  const terrainCache = createFacilityTerrainBatchCache();
   const tiles = new Set<number>();
 
   for (let y = clamped.minY; y <= maxAnchorY && tiles.size < MAX_HIGHLIGHT_TILES; y += 1) {
     for (let x = clamped.minX; x <= maxAnchorX && tiles.size < MAX_HIGHLIGHT_TILES; x += 1) {
       const rect = { anchorX: x, anchorY: y, width: fp.width, depth: fp.depth };
-      if (isSpecialAnchorValid(state, terrain, spec, rect, config)) {
+      if (isSpecialAnchorValid({ state, terrain, spec, rect, config, terrainCache })) {
         addRectTilesToSet(tiles, rect);
       }
     }

@@ -47,6 +47,7 @@ export interface CloudbaseRemoveResult {
 }
 
 export interface CloudbaseQuery {
+  field(projection: Record<string, boolean | number>): CloudbaseQuery;
   orderBy(field: string, order: 'asc' | 'desc'): CloudbaseQuery;
   limit(max: number): CloudbaseQuery;
   get<T>(): Promise<CloudbaseQueryResult<T>>;

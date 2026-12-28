@@ -835,7 +835,7 @@ function buildMemoryCityBorderRepoMethods(
 
 function listCitySummariesByRegionInMemory(db: MemoryDatabase, regionId: string): CitySummaryDoc[] {
   return Array.from(db.citySummaries.values())
-    .filter((s) => s.region_id === regionId)
+    .filter((s) => s.region_id === regionId && !s.ended)
     .sort((a, b) => a.city_id.localeCompare(b.city_id))
     .map(cloneRecord);
 }

@@ -2303,4 +2303,104 @@ describe('N2 版本更新、N3 维护态与同步状态接入', () => {
     expect(decodedUploaded.roads).toHaveLength(2);
     flow.dispose();
   });
+
+  it('C9: 冷启动地形未就绪前收到的 regionResult 先暂存，地形就绪创建会话后按 gameDate 升序重放并持久化', async () => {
+    const city = makeCity({ cityId: 'city-c9-buffer', syncSeq: 0, saveSeq: 0 });
+    const binaryMap = new Map<string, Uint8Array>();
+    const storage = createMemoryStorage();
+    const binaryStorage: SaveBinaryStorage = {
+      readLocalBytes: (k) => binaryMap.get(k)?.slice() ?? null,
+      writeLocalBytes: (k, bytes) => {
+        binaryMap.set(k, bytes.slice());
+      },
+      removeLocalBytes: (k) => {
+        binaryMap.delete(k);
+      },
+    };
+
+    let resolveTerrain!: (bytes: Uint8Array) => void;
+    const terrainPromise = new Promise<Uint8Array>((resolve) => {
+      resolveTerrain = resolve;
+    });
+
+    let syncCall = 0;
+    const syncCity = vi.fn(() => {
+      syncCall += 1;
+      const gameDate = syncCall === 1 ? 5 : 3;
+      const rate = gameDate === 5 ? 800 : 400;
+      const dest = gameDate === 5 ? '南海地区' : '东岭地区';
+      return Promise.resolve({
+        serverTime: BASE_TIME + syncCall * 60_000,
+        syncSeq: syncCall,
+        adjustDelta: 0,
+        adjustPending: 0,
+        cityInbox: {
+          creditSeq: 0,
+          portsVersion: 0,
+          mailVersion: 0,
+          adjustFlag: false,
+          tollPending: 0,
+        },
+        newCredits: [],
+        regionResult: {
+          regionId: city.regionId,
+          gameDate,
+          saleRates: { 'consumerGood:2': rate },
+          visitorsShort: 50,
+          visitorsLong: 10,
+          shoppers: 30,
+          tierSaleRates: {
+            'consumerGood:2': { regionalMilli: rate, nationalMilli: 0, foreignMilli: 0 },
+          },
+          mainDestinations: { consumerGood: dest },
+        },
+        adResults: [],
+        freeGrantRemaining: {},
+        gameDate,
+        immediateOpResults: [],
+        syncIntervalSec: 120,
+      });
+    });
+
+    const flow = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(makeEnterResult({ state: 'active_city', sessionId: 's-c9', city })),
+        ),
+        downloadTerrain: vi.fn(() => terrainPromise),
+        syncCity,
+      }),
+      storage,
+      binaryStorage,
+      now: () => BASE_TIME,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    const startPromise = flow.start();
+    // 等待 enter 完成并挂载 syncController，但地形尚未返回
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(flow.getCitySimSession()).toBeNull();
+    expect(flow.getSyncController()).not.toBeNull();
+
+    // 地形未就绪前先收到两笔带 regionResult 的同步回包（故意乱序：先 day 5 后 day 3）
+    await flow.getSyncController()?.syncNow();
+    await flow.getSyncController()?.syncNow();
+    expect(syncCity).toHaveBeenCalledTimes(2);
+    expect(flow.getCitySimSession()).toBeNull();
+
+    // 地形下载完成创建会话：必须按 gameDate 升序重放 day 3 -> day 5 并持久化到本地 CTSV v7 存档
+    resolveTerrain(SAMPLE_TERRAIN_BYTES);
+    await startPromise;
+
+    const session = flow.getCitySimSession();
+    expect(session).not.toBeNull();
+    const delivered = session?.getState().tradeDelivered;
+    expect(delivered?.latestDeliveredGameDate).toBe(5);
+    expect(delivered?.deliveredHistory.map((h) => h.gameDate)).toEqual([3, 5]);
+    expect(delivered?.mainDestinations.consumerGood).toBe('南海地区');
+    expect(binaryMap.size).toBeGreaterThan(0);
+
+    flow.dispose();
+  });
 });
