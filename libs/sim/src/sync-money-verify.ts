@@ -5,10 +5,12 @@ import type {
   SyncBuilding,
   SyncFacilityObject,
   TaxByClass,
+  TierSaleRateEntry,
 } from '@city-link/protocol';
 import { formatExportSupplyKey, getBuildingCategorySpec, isMallCategory } from './building-catalog';
 import type { MarketCommodityKey } from './building-catalog';
 import type { TaxRateByClass } from './codec-sections';
+import { SALE_CAP_HISTORY_WINDOW } from './codec-trade';
 import { BPS_SCALE, CURRENCY_SUBUNIT_PER_YUAN } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { integerSqrt } from './config/validate-helpers';
@@ -18,7 +20,12 @@ import { computeEligibleXpMoney } from './level-unlocks';
 import { hasActiveRewardBuilding, isObjectOperational } from './sync-costs';
 import type { PolicyTier } from './sync-costs';
 import type { ClipCollector, SyncClipReason } from './sync-verify-types';
-import type { VerifiedPort, VerifiedSaleCaps, VerifiedTotals } from './verified-codec';
+import type {
+  VerifiedPort,
+  VerifiedSaleCapHistoryEntry,
+  VerifiedSaleCaps,
+  VerifiedTotals,
+} from './verified-codec';
 import { computeBuildingDailySupply, computeMaxLocalDemandByCategory } from './verified-supply';
 
 const MAX_SALE_RATE_MILLI = 1_000;
@@ -69,22 +76,96 @@ function hasExplicitLegacyAgrCaps(saleCaps: VerifiedSaleCaps): boolean {
   );
 }
 
-function resolveExternalSaleCapMilli(
+interface BuildingTaxContext {
+  readonly saleCaps: VerifiedSaleCaps;
+  readonly saleCapHistory?: readonly VerifiedSaleCapHistoryEntry[] | undefined;
+  readonly hasExternalChannel: boolean;
+  readonly localCapMilliByKey: ReadonlyMap<string, number>;
+}
+
+function isFreshSaleCapEntry(
+  entry: VerifiedSaleCapHistoryEntry,
+  latestRegionGameDate: number,
+): boolean {
+  return (
+    latestRegionGameDate <= 0 || latestRegionGameDate - entry.gameDate < SALE_CAP_HISTORY_WINDOW
+  );
+}
+
+function computeTierEffStarFromRate(
+  rate: TierSaleRateEntry,
+  star: number,
+  isMineral: boolean,
+): number {
+  const reg = star >= 2 ? clampInt(rate.regionalMilli, 0, MAX_SALE_RATE_MILLI) : 0;
+  const nat = star >= 3 ? clampInt(rate.nationalMilli, 0, MAX_SALE_RATE_MILLI - reg) : 0;
+  const forRate = star >= 4 ? clampInt(rate.foreignMilli, 0, MAX_SALE_RATE_MILLI - reg - nat) : 0;
+  const raw = isMineral
+    ? MAX_SALE_RATE_MILLI + reg + nat * 2 + forRate * 3
+    : reg * 2 + nat * 3 + forRate * 4;
+  return Math.min(star * MAX_SALE_RATE_MILLI, raw);
+}
+
+function resolveHistoryMaxStarMilli(
+  history: readonly VerifiedSaleCapHistoryEntry[],
+  latestRegionGameDate: number,
+  catStarKey: string,
+  star: number,
+  isMineral: boolean,
+): number {
+  let maxMilli = isMineral ? MAX_SALE_RATE_MILLI : 0;
+  for (const entry of history) {
+    if (!isFreshSaleCapEntry(entry, latestRegionGameDate)) continue;
+    if (!Object.hasOwn(entry.tierSaleRates, catStarKey)) continue;
+    const rate = entry.tierSaleRates[catStarKey];
+    if (!rate) continue;
+    const eff = computeTierEffStarFromRate(rate, star, isMineral);
+    if (eff > maxMilli) maxMilli = eff;
+  }
+  return maxMilli;
+}
+
+function resolveLegacyExternalSaleCapMilli(
   saleCaps: VerifiedSaleCaps,
   catStarKey: string,
   legacyClassStarKey: string,
   hasExternalChannel: boolean,
 ): number {
+  if (!hasExternalChannel) {
+    return 0;
+  }
   if (Object.hasOwn(saleCaps.ratesMilli, catStarKey)) {
     return clampInt(saleCaps.ratesMilli[catStarKey] ?? 0, 0, MAX_SALE_RATE_MILLI);
   }
   if (Object.hasOwn(saleCaps.ratesMilli, legacyClassStarKey)) {
     return clampInt(saleCaps.ratesMilli[legacyClassStarKey] ?? 0, 0, MAX_SALE_RATE_MILLI);
   }
-  if (!hasExternalChannel || saleCaps.latestRegionGameDate > 0) {
-    return 0;
+  return saleCaps.latestRegionGameDate > 0 ? 0 : MAX_SALE_RATE_MILLI;
+}
+
+function resolveExternalEffStarMilli(
+  catStarKey: string,
+  legacyKey: string,
+  star: number,
+  isMineral: boolean,
+  ctx: BuildingTaxContext,
+): number {
+  if (ctx.saleCapHistory && ctx.saleCapHistory.length > 0) {
+    return resolveHistoryMaxStarMilli(
+      ctx.saleCapHistory,
+      ctx.saleCaps.latestRegionGameDate,
+      catStarKey,
+      star,
+      isMineral,
+    );
   }
-  return MAX_SALE_RATE_MILLI;
+  const extMilli = resolveLegacyExternalSaleCapMilli(
+    ctx.saleCaps,
+    catStarKey,
+    legacyKey,
+    ctx.hasExternalChannel,
+  );
+  return isMineral ? MAX_SALE_RATE_MILLI + (star - 1) * extMilli : star * extMilli;
 }
 
 function collectTaxableSupplyByKey(
@@ -137,11 +218,7 @@ function computeCommodityEffStarMilli(
   marketKey: MarketCommodityKey,
   star: number,
   legacyClassKey: 'commercial' | 'industrial' | 'agricultural',
-  ctx: {
-    saleCaps: VerifiedSaleCaps;
-    hasExternalChannel: boolean;
-    localCapMilliByKey: ReadonlyMap<string, number>;
-  },
+  ctx: BuildingTaxContext,
 ): number {
   const legacyKey = `${legacyClassKey}:${String(star)}`;
   if (star <= 1) {
@@ -150,17 +227,12 @@ function computeCommodityEffStarMilli(
       : MAX_SALE_RATE_MILLI;
   }
   const catStarKey = formatExportSupplyKey(marketKey, star);
-  const extMilli = resolveExternalSaleCapMilli(
-    ctx.saleCaps,
-    catStarKey,
-    legacyKey,
-    ctx.hasExternalChannel,
-  );
-  if (marketKey === 'mineral') {
-    return MAX_SALE_RATE_MILLI + (star - 1) * extMilli;
+  const isMineral = marketKey === 'mineral';
+  const extStarMilli = resolveExternalEffStarMilli(catStarKey, legacyKey, star, isMineral, ctx);
+  if (isMineral) {
+    return extStarMilli;
   }
   const localMilli = ctx.localCapMilliByKey.get(catStarKey) ?? 0;
-  const extStarMilli = star * extMilli;
   const localPlusExtMilli =
     localMilli + mulDivCeil(MAX_SALE_RATE_MILLI - localMilli, extStarMilli, MAX_SALE_RATE_MILLI);
   return Math.max(extStarMilli, localPlusExtMilli);
@@ -188,11 +260,7 @@ function computeBuildingJobTax(
   b: SyncBuilding,
   basePerJobStarPerDay: number,
   classKey: 'commercial' | 'industrial',
-  ctx: {
-    saleCaps: VerifiedSaleCaps;
-    hasExternalChannel: boolean;
-    localCapMilliByKey: ReadonlyMap<string, number>;
-  },
+  ctx: BuildingTaxContext,
 ): number {
   const workers = sumTuple4(b.jobsByStars);
   if (workers <= 0) return 0;
@@ -218,11 +286,7 @@ function computeClassDailyTaxWithBuildings(
   jobsByStars: readonly [number, number, number, number],
   basePerJobStarPerDay: number,
   classKey: 'commercial' | 'industrial',
-  ctx: {
-    saleCaps: VerifiedSaleCaps;
-    hasExternalChannel: boolean;
-    localCapMilliByKey: ReadonlyMap<string, number>;
-  },
+  ctx: BuildingTaxContext,
 ): number {
   if (!buildings) {
     return computeJobClassDailyTaxFromTotals(
@@ -288,10 +352,7 @@ function sumAgrBuildingsDailyTax(
   buildings: readonly SyncBuilding[],
   agrMaxStar: number,
   hasAgriTechPark: boolean,
-  ctx: {
-    saleCaps: VerifiedSaleCaps;
-    hasExternalChannel: boolean;
-    localCapMilliByKey: ReadonlyMap<string, number>;
+  ctx: BuildingTaxContext & {
     config: BalanceConfig;
   },
 ): { matchedCount: number; daily: number } {
@@ -319,6 +380,7 @@ function computeAgrDailyNormalTax(params: {
   levelIdx: number;
   hasAgriTechPark: boolean;
   saleCaps: VerifiedSaleCaps;
+  saleCapHistory?: readonly VerifiedSaleCapHistoryEntry[] | undefined;
   hasExternalChannel: boolean;
   localCapMilliByKey: ReadonlyMap<string, number>;
   config: BalanceConfig;
@@ -355,29 +417,39 @@ function computeAgrDailyNormalTax(params: {
   return daily;
 }
 
-/** 在线时长内四类税收各自的上限。 */
-export function computeMaxTaxByClass(params: {
+/** `computeMaxTaxByClass` 的输入参数。 */
+export interface MaxTaxByClassParams {
   totals: VerifiedTotals;
   buildings?: readonly SyncBuilding[];
   objects?: readonly SyncFacilityObject[];
   ports?: readonly VerifiedPort[];
   saleCaps: VerifiedSaleCaps;
+  saleCapHistory?: readonly VerifiedSaleCapHistoryEntry[] | undefined;
   taxByClass: TaxRateByClass;
   levelIdx: number;
   hasAgriTechPark: boolean;
   onlineHoursMilli: number;
   config: BalanceConfig;
-}): TaxByClass {
+}
+
+/** 在线时长内四类税收各自的上限。 */
+export function computeMaxTaxByClass(params: MaxTaxByClassParams): TaxByClass {
   if (params.onlineHoursMilli === 0) {
     return { residential: 0, commercial: 0, industrial: 0, agricultural: 0 };
   }
-  const { totals, buildings, objects, ports, saleCaps, taxByClass, levelIdx, config } = params;
+  const { totals, buildings, objects, ports, saleCaps, saleCapHistory, taxByClass, config } =
+    params;
   const hasExternalChannel = hasAnyExternalChannel(ports, objects);
   const localCapMilliByKey = buildings
     ? computeLocalCapMilliByKey(buildings, totals, objects, params.hasAgriTechPark, config)
     : new Map<string, number>();
-  const buildingCtx = { saleCaps, hasExternalChannel, localCapMilliByKey };
-  const resMaxStar = config.experience.resComStarCaps[levelIdx] ?? 1;
+  const buildingCtx: BuildingTaxContext = {
+    saleCaps,
+    saleCapHistory,
+    hasExternalChannel,
+    localCapMilliByKey,
+  };
+  const resMaxStar = config.experience.resComStarCaps[params.levelIdx] ?? 1;
   const daily = {
     residential: totals.totalPopulation * resMaxStar * config.money.resBaseTaxPerPersonStarPerDay,
     commercial: computeClassDailyTaxWithBuildings(

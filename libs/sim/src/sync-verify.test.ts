@@ -9450,4 +9450,311 @@ describe('道路地形与等级解锁校验（#30）', () => {
     expect(settledCheat.cappedTaxByClass.industrial).toBe(honestInd900);
     expect(settledCheat.adjustDelta).toBe(honestInd900 - forgedFullInd);
   });
+
+  it('安全防作弊 2：按 saleCapHistory 三阶分档权重核验税上限，禁止 4★ 仅卖本地区/全国时虚报 4★ 满税', () => {
+    const serverNow = BASE_TIME + 2 * MINUTE_MS; // 2 游戏小时
+    const buildHighTechState = (
+      tierRates: { regionalMilli: number; nationalMilli: number; foreignMilli: number },
+      extraBuildings: SyncBuilding[] = [],
+    ): VerifiedCityState => {
+      const s = createEmptyVerifiedState();
+      s.buildings = [
+        {
+          id: 2,
+          type: 'industrial',
+          anchorX: 20,
+          anchorY: 10,
+          width: 4,
+          depth: 4,
+          doorRoadId: 100,
+          category: 'highTech',
+          variant: 0,
+          styleSeed: 2,
+          growthCount: 1,
+          density: 'high',
+          stars: 4,
+          residentsByEdu: [0, 0, 0, 0],
+          jobsByStars: [40, 50, 50, 60], // 200 岗 4★ 高科技
+          status: 'active',
+          statusSince: BASE_TIME,
+        },
+        ...extraBuildings,
+      ];
+      s.totals.industrialJobsByStars = [40, 50, 50, 60];
+      s.ports = [{ pairId: 'pair_e', kind: 'highway', side: 'a' }];
+      s.saleCapHistory = [
+        {
+          gameDate: 5,
+          tierSaleRates: {
+            'highTech:4': tierRates,
+          },
+        },
+      ];
+      s.saleCaps = {
+        latestRegionGameDate: 5,
+        ratesMilli: {
+          'highTech:4': Math.min(
+            1_000,
+            tierRates.regionalMilli + tierRates.nationalMilli + tierRates.foreignMilli,
+          ),
+        },
+      };
+      return s;
+    };
+
+    // 200 岗 × 1200 分/日 × (2/24)：1★=20_000，2★=40_000，3★=60_000，4★=80_000
+    const taxAt2Star = 40_000;
+    const taxAt3Star = 60_000;
+    const taxAt4Star = 80_000;
+
+    // 1. 4★ 高科技仅卖本地区（regionalMilli: 1000, nationalMilli: 0, foreignMilli: 0）：
+    //    上报 2.0★ 通过，上报 4.0★ 被精确截断至 2.0★（正好一半）
+    const regOnlyState = buildHighTechState({
+      regionalMilli: 1_000,
+      nationalMilli: 0,
+      foreignMilli: 0,
+    });
+    const regHonest = verifySyncBatch({
+      verifiedState: regOnlyState,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        taxReportedByClass: {
+          residential: 0,
+          commercial: 0,
+          industrial: taxAt2Star,
+          agricultural: 0,
+        },
+        moneyDelta: taxAt2Star,
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+    expect(regHonest.maxTaxByClass.industrial).toBe(taxAt2Star);
+    expect(regHonest.adjustDelta).toBe(0);
+
+    const regCheat = verifySyncBatch({
+      verifiedState: regOnlyState,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        taxReportedByClass: {
+          residential: 0,
+          commercial: 0,
+          industrial: taxAt4Star,
+          agricultural: 0,
+        },
+        moneyDelta: taxAt4Star,
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+    expect(regCheat.cappedTaxByClass.industrial).toBe(taxAt2Star);
+    expect(regCheat.adjustDelta).toBe(taxAt2Star - taxAt4Star);
+    expect(regCheat.audit.reasons).toContain('TAX_CAPPED_INDUSTRIAL');
+
+    // 2. 4★ 高科技仅卖全国（nationalMilli: 1000）：上报 3.0★ 通过，上报 4.0★ 被精确截断至 3.0★
+    const natOnlyState = buildHighTechState({
+      regionalMilli: 0,
+      nationalMilli: 1_000,
+      foreignMilli: 0,
+    });
+    const natHonest = verifySyncBatch({
+      verifiedState: natOnlyState,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        taxReportedByClass: {
+          residential: 0,
+          commercial: 0,
+          industrial: taxAt3Star,
+          agricultural: 0,
+        },
+        moneyDelta: taxAt3Star,
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+    expect(natHonest.maxTaxByClass.industrial).toBe(taxAt3Star);
+    expect(natHonest.adjustDelta).toBe(0);
+
+    const natCheat = verifySyncBatch({
+      verifiedState: natOnlyState,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        taxReportedByClass: {
+          residential: 0,
+          commercial: 0,
+          industrial: taxAt4Star,
+          agricultural: 0,
+        },
+        moneyDelta: taxAt4Star,
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+    expect(natCheat.cappedTaxByClass.industrial).toBe(taxAt3Star);
+    expect(natCheat.adjustDelta).toBe(taxAt3Star - taxAt4Star);
+    expect(natCheat.audit.reasons).toContain('TAX_CAPPED_INDUSTRIAL');
+
+    // 3. 2★ 矿产 500‰ 地区售出（其余 500‰ 按 1★ 保底收购 -> 1.5★ 有效税）：诚实 1.5★ 不被误裁，伪造 2.0★ 被截断
+    const mineralState = createEmptyVerifiedState();
+    mineralState.buildings = [
+      {
+        id: 21,
+        type: 'industrial',
+        anchorX: 10,
+        anchorY: 10,
+        width: 3,
+        depth: 3,
+        doorRoadId: 100,
+        category: 'mineral',
+        variant: 0,
+        styleSeed: 21,
+        growthCount: 1,
+        density: 'low',
+        stars: 2,
+        residentsByEdu: [0, 0, 0, 0],
+        jobsByStars: [50, 50, 0, 0], // 100 岗：1.5★ 2h = 15_000，2.0★ 2h = 20_000
+        status: 'active',
+        statusSince: BASE_TIME,
+      },
+    ];
+    mineralState.totals.industrialJobsByStars = [50, 50, 0, 0];
+    mineralState.ports = [{ pairId: 'pair_e', kind: 'highway', side: 'a' }];
+    mineralState.saleCapHistory = [
+      {
+        gameDate: 5,
+        tierSaleRates: {
+          'mineral:2': { regionalMilli: 500, nationalMilli: 0, foreignMilli: 0 },
+        },
+      },
+    ];
+    mineralState.saleCaps = { latestRegionGameDate: 5, ratesMilli: { 'mineral:2': 500 } };
+    const mineralHonest = verifySyncBatch({
+      verifiedState: mineralState,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        taxReportedByClass: { residential: 0, commercial: 0, industrial: 15_000, agricultural: 0 },
+        moneyDelta: 15_000,
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+    expect(mineralHonest.maxTaxByClass.industrial).toBe(15_000);
+    expect(mineralHonest.adjustDelta).toBe(0);
+  });
+
+  it('安全防作弊 3：拆对外通道并报空 exportSupply 推进满 3 个结算游戏日后，saleCapHistory 过期归 0，无法永久套取 4★ 满税', () => {
+    const serverNow = BASE_TIME + 2 * MINUTE_MS; // 2 游戏小时
+    // 准备 1000 居民（本地 highTech 上限 ceil(1000 * 0.5) = 500）与 1 栋 4★ 高科技（200 岗，日产 320 -> localCapMilli = 1000 -> 1★ 上限 20_000）
+    const makeDemolishedChannelState = (latestRegionGameDate: number): VerifiedCityState => {
+      const s = createEmptyVerifiedState();
+      s.buildings = [
+        makeResBuilding({ id: 1, residentsByEdu: [1000, 0, 0, 0] }),
+        {
+          id: 2,
+          type: 'industrial',
+          anchorX: 20,
+          anchorY: 10,
+          width: 4,
+          depth: 4,
+          doorRoadId: 100,
+          category: 'highTech',
+          variant: 0,
+          styleSeed: 2,
+          growthCount: 1,
+          density: 'high',
+          stars: 4,
+          residentsByEdu: [0, 0, 0, 0],
+          jobsByStars: [40, 50, 50, 60], // 200 岗：1★ 本地满税 20_000，4★ 满税 80_000
+          status: 'active',
+          statusSince: BASE_TIME,
+        },
+      ];
+      s.totals.residentsByEdu = [1000, 0, 0, 0];
+      s.totals.totalPopulation = 1000;
+      s.totals.industrialJobsByStars = [40, 50, 50, 60];
+      // 第 2 天已拆掉全部对外通道（ports 为空且无对外交通枢纽），同时由于后续上报 exportSupply={}，
+      // saleCapHistory 仍停留在第 1 天的 foreignMilli=1000，saleCaps.ratesMilli 仍残存 1000，仅 latestRegionGameDate 推进
+      s.ports = [];
+      s.objects = [];
+      s.saleCapHistory = [
+        {
+          gameDate: 1,
+          tierSaleRates: {
+            'highTech:4': { regionalMilli: 0, nationalMilli: 0, foreignMilli: 1_000 },
+          },
+        },
+      ];
+      s.saleCaps = {
+        latestRegionGameDate,
+        ratesMilli: { 'highTech:4': 1_000 },
+      };
+      return s;
+    };
+
+    const local1StarTax = 20_000;
+    const forged4StarTax = 80_000;
+
+    // 第 2 天、第 3 天（diff = 1, 2 < 3）：诚实玩家 3 日平滑衰减期内不误裁
+    for (const day of [2, 3]) {
+      const decayRes = verifySyncBatch({
+        verifiedState: makeDemolishedChannelState(day),
+        cityMeta: makeCityMeta({ level: 10 }),
+        request: makeSyncRequest({
+          taxReportedByClass: {
+            residential: 0,
+            commercial: 0,
+            industrial: forged4StarTax,
+            agricultural: 0,
+          },
+          moneyDelta: forged4StarTax,
+        }),
+        serverNow,
+        newlyAppliedCredits: [],
+      });
+      expect(decayRes.maxTaxByClass.industrial).toBe(forged4StarTax);
+      expect(decayRes.adjustDelta).toBe(0);
+    }
+
+    // 第 4 天（latestRegionGameDate = 4，4 - 1 >= 3）：第 1 天历史彻底过期归 0，且不回退读陈旧 saleCaps.ratesMilli
+    const expiredRes = verifySyncBatch({
+      verifiedState: makeDemolishedChannelState(4),
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        taxReportedByClass: {
+          residential: 0,
+          commercial: 0,
+          industrial: forged4StarTax,
+          agricultural: 0,
+        },
+        moneyDelta: forged4StarTax,
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+    expect(expiredRes.maxTaxByClass.industrial).toBe(local1StarTax);
+    expect(expiredRes.cappedTaxByClass.industrial).toBe(local1StarTax);
+    expect(expiredRes.adjustDelta).toBe(local1StarTax - forged4StarTax);
+    expect(expiredRes.audit.reasons).toContain('TAX_CAPPED_INDUSTRIAL');
+
+    // 旧 CTVF 无 saleCapHistory 且已拆通道、latestRegionGameDate > 0 时，同样不得读取陈旧 saleCaps.ratesMilli
+    const legacyDemolished = makeDemolishedChannelState(4);
+    legacyDemolished.saleCapHistory = [];
+    const legacyRes = verifySyncBatch({
+      verifiedState: legacyDemolished,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        taxReportedByClass: {
+          residential: 0,
+          commercial: 0,
+          industrial: forged4StarTax,
+          agricultural: 0,
+        },
+        moneyDelta: forged4StarTax,
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+    expect(legacyRes.maxTaxByClass.industrial).toBe(local1StarTax);
+    expect(legacyRes.adjustDelta).toBe(local1StarTax - forged4StarTax);
+  });
 });

@@ -228,6 +228,65 @@ function settleSingleForeignHighTechCity(
   return settled.perCity.c1?.tierSaleRates?.['highTech:4']?.foreignMilli ?? 0;
 }
 
+function readCityConsumer4Outcome(
+  perCity: ReturnType<typeof settleRegionTrade>['perCity'],
+  cityId: string,
+): { rate: number; toll: number } {
+  const entry = perCity[cityId];
+  return {
+    rate: entry?.tierSaleRates?.['consumerGood:4']?.regionalMilli ?? 0,
+    toll: entry?.totalToll ?? 0,
+  };
+}
+
+function settleWashTradePair(
+  exportSupply: Readonly<Record<string, number>>,
+  verifiedSupply: Readonly<Record<string, number>>,
+  unmetDemand: Readonly<Record<string, number>>,
+): { c1Rate: number; c2Rate: number; c1Toll: number; c2Toll: number } {
+  const makeCity = (cityId: string, slotId: string) => ({
+    cityId,
+    slotId,
+    syncSeq: 4,
+    inMarket: true,
+    population: 10_000,
+    taxPerGameDay: 100_000,
+    exportSupply,
+    verifiedSupply,
+    unmetDemand,
+    throughRoutes: [],
+    connectedPortKeys: ['highway:p1'],
+    docks: [],
+    facilities: [],
+    rewardAttraction: {
+      shortAttraction: 0,
+      longAttraction: 0,
+      shortPerNeighbor: 0,
+      shopperMultiplierBps: 10_000,
+    },
+    hasLogisticsPark: false,
+    hasValidPassengerStation: false,
+    mallCap2Plus: 0,
+  });
+  const settled = settleRegionTrade({
+    regionId: 'r1',
+    regionName: '对敲检测区',
+    regionSeq: 1,
+    countrySeed: 7,
+    gameDate: 3,
+    cities: [makeCity('c1', 'c_1_1_1'), makeCity('c2', 'c_1_1_2')],
+    borderPairs: [
+      { pairId: 'p1', kind: 'highway', cityAId: 'c1', cityBId: 'c2', isGateway: false },
+    ],
+    riverSlotEntries: [],
+    nationalDemandShare: {},
+    foreignMarketCaps: {},
+  });
+  const c1 = readCityConsumer4Outcome(settled.perCity, 'c1');
+  const c2 = readCityConsumer4Outcome(settled.perCity, 'c2');
+  return { c1Rate: c1.rate, c2Rate: c2.rate, c1Toll: c1.toll, c2Toll: c2.toll };
+}
+
 describe('buildPlannedCitySummary 的供应写入', () => {
   it('省略 exportSupply 时按权威下界补齐 2★–4★ 供应并重算 verified_supply', () => {
     const request = makeRequest(makeChanges({ buildingsUpsert: [makeFactory()] }), {
@@ -289,6 +348,81 @@ describe('buildPlannedCitySummary 的供应写入', () => {
     );
     expect(ht4Rate).toBeGreaterThan(0);
     expect(ht4Rate).toBeLessThan(30);
+  });
+
+  it('安全防作弊 3：同品类 export_supply 与 unmet_demand 严格互斥，封堵双城对敲刷售出率与过路费', () => {
+    const consumerFactory4: SyncBuilding = {
+      id: 501,
+      type: 'industrial',
+      anchorX: 10,
+      anchorY: 10,
+      width: 4,
+      depth: 4,
+      doorRoadId: 1,
+      category: 'consumerGood',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'high',
+      stars: 4,
+      residentsByEdu: [0, 0, 0, 0],
+      jobsByStars: [0, 0, 0, 8_000], // 日产 consumerGood:4 = 16_000
+      status: 'active',
+      statusSince: NOW,
+    };
+    const state = createEmptyVerifiedState();
+    state.totals.totalPopulation = 10_000; // 本地 consumerGood 上限 12_000，highTech 上限 5_000
+    state.buildings = [consumerFactory4];
+
+    // 1. 客户端同时上报同品类 exportSupply（4★ 消费品）与 unmetDemand（含规范键与蛇形别名），以及另一不冲突品类 highTech
+    const washReq = makeRequest(makeChanges({ buildingsUpsert: state.buildings }), {
+      exportSupply: { 'consumerGood:4': 12_000 },
+      unmetDemand: { consumerGood: 12_000, consumer_good: 12_000, highTech: 500 },
+      throughRouteCongestion: [],
+    });
+    const washSummary = planSummary(washReq, state);
+    if (!washSummary) throw new Error('expected summary');
+    expect(washSummary.export_supply?.['consumerGood:4']).toBe(12_000);
+    expect(washSummary.unmet_demand).toEqual({
+      consumerGood: 0,
+      consumer_good: 0,
+      highTech: 500,
+    });
+
+    // 2. 即使客户端上报 1★ 出口键也与同品类 unmetDemand 互斥
+    const star1State = createEmptyVerifiedState();
+    star1State.totals.totalPopulation = 10_000;
+    star1State.buildings = [
+      { ...consumerFactory4, id: 502, stars: 1, jobsByStars: [1_000, 0, 0, 0] },
+    ];
+    const star1Req = makeRequest(makeChanges({ buildingsUpsert: star1State.buildings }), {
+      exportSupply: { 'consumerGood:1': 500 },
+      unmetDemand: { consumerGood: 8_000, consumer_good: 8_000 },
+      throughRouteCongestion: [],
+    });
+    expect(planSummary(star1Req, star1State)?.unmet_demand).toEqual({
+      consumerGood: 0,
+      consumer_good: 0,
+    });
+
+    // 3. 核实若不互斥清零则双城会对敲刷出高售出率，经服务端清零后双城售出率与过路费均归零
+    const unclamped = settleWashTradePair(
+      washSummary.export_supply ?? {},
+      washSummary.verified_supply ?? {},
+      { consumerGood: 12_000 },
+    );
+    expect(unclamped.c1Rate).toBeGreaterThan(0);
+    expect(unclamped.c2Rate).toBeGreaterThan(0);
+
+    const settled = settleWashTradePair(
+      washSummary.export_supply ?? {},
+      washSummary.verified_supply ?? {},
+      washSummary.unmet_demand ?? {},
+    );
+    expect(settled.c1Rate).toBe(0);
+    expect(settled.c2Rate).toBe(0);
+    expect(settled.c1Toll).toBe(0);
+    expect(settled.c2Toll).toBe(0);
   });
 
   it('同组交通枢纽在 10 秒替换重叠窗内只保留 1 座（优先非 demolishing）', () => {

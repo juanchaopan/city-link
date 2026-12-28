@@ -24,6 +24,9 @@ import type { TradeDeliveredHistoryEntry, TradeDeliveredState } from './trade-sm
 const MAX_HISTORY_ENTRIES = 3;
 const MAX_RATE_MILLI = 1_000;
 
+/** 服务端售出率历史保留与过期校验的结算滑窗日数（与 3 次平滑窗口一致）。 */
+export const SALE_CAP_HISTORY_WINDOW = MAX_HISTORY_ENTRIES;
+
 const PORT_KINDS: readonly RegionResultPortKind[] = [
   'highway',
   'rail',

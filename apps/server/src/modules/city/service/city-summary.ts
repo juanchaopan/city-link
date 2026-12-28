@@ -492,6 +492,37 @@ export function shouldBuildCitySummary(params: {
   );
 }
 
+function parseSupplyCategory(key: string): MarketCommodityKey | undefined {
+  const colon = key.indexOf(':');
+  const rawCategory = colon > 0 ? key.slice(0, colon) : key;
+  return DEMAND_KEY_ALIASES.get(rawCategory);
+}
+
+function addPositiveExportCategories(
+  source: Readonly<Record<string, number>> | undefined,
+  out: Set<MarketCommodityKey>,
+): void {
+  if (!source) return;
+  for (const [key, rawValue] of Object.entries(source)) {
+    if (isForbiddenObjectKey(key) || Math.trunc(rawValue) <= 0) continue;
+    const category = parseSupplyCategory(key);
+    if (category) out.add(category);
+  }
+}
+
+function zeroConflictingUnmetDemand(
+  unmetDemand: Record<string, number>,
+  exportingCategories: ReadonlySet<MarketCommodityKey>,
+): Record<string, number> {
+  if (exportingCategories.size === 0) return unmetDemand;
+  const next = new Map<string, number>();
+  for (const [key, value] of Object.entries(unmetDemand)) {
+    const category = DEMAND_KEY_ALIASES.get(key);
+    next.set(key, category && exportingCategories.has(category) ? 0 : value);
+  }
+  return Object.fromEntries(next);
+}
+
 function computeSummaryMarketFields(
   request: CitySyncRequest,
   nextVerified: VerifiedCityState,
@@ -505,18 +536,23 @@ function computeSummaryMarketFields(
     BALANCE_CONFIG_V1,
   );
   const minExportSupply = computeMinExportSupply(verifiedSupply, maxLocalDemand);
+  const exportSupply = clampExportSupply(
+    request.summaryReport.exportSupply,
+    verifiedSupply,
+    minExportSupply,
+  );
+  const exportingCategories = new Set<MarketCommodityKey>();
+  addPositiveExportCategories(exportSupply, exportingCategories);
+  addPositiveExportCategories(request.summaryReport.exportSupply, exportingCategories);
+  const clampedUnmet = clampUnmetDemand(
+    request.summaryReport.unmetDemand,
+    maxLocalDemand,
+    nextVerified.totals,
+    activeObjectCount,
+  );
   return {
-    unmet_demand: clampUnmetDemand(
-      request.summaryReport.unmetDemand,
-      maxLocalDemand,
-      nextVerified.totals,
-      activeObjectCount,
-    ),
-    export_supply: clampExportSupply(
-      request.summaryReport.exportSupply,
-      verifiedSupply,
-      minExportSupply,
-    ),
+    unmet_demand: zeroConflictingUnmetDemand(clampedUnmet, exportingCategories),
+    export_supply: exportSupply,
     verified_supply: verifiedSupply,
   };
 }
