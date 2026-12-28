@@ -12,6 +12,14 @@ const WECHAT_HEADER_BYTES = 20;
 const WECHAT_PKCS7_BLOCK_SIZE = 32;
 const BASE64_AES_KEY_PATTERN = /^[A-Za-z0-9+/]{43}$/;
 const AD_CALLBACK_PATH_PATTERN = /\/adCallback\/?$/;
+const MAX_AD_CALLBACK_BODY_BYTES = 32 * 1024;
+const MAX_AD_CALLBACK_BODY_KEYS = 32;
+const SHA256_HEX_LENGTH = 64;
+const SHA256_HEX_PATTERN = /^[0-9a-fA-F]{64}$/;
+const MAX_TIMESTAMP_LENGTH = 32;
+const MAX_NONCE_LENGTH = 128;
+const MAX_ECHOSTR_LENGTH = 256;
+const MAX_ENCRYPT_LENGTH = 16 * 1024;
 
 /** 激励广告回调校验与解密所需密钥配置。 */
 export interface AdCallbackConfig {
@@ -44,12 +52,24 @@ interface HttpCallbackEvent {
   isBase64Encoded?: boolean;
 }
 
+interface GetEnvelope {
+  signature: string;
+  timestamp: string;
+  nonce: string;
+  echostr: string;
+}
+
 interface PostEnvelope {
   signature: string;
   timestamp: string;
   nonce: string;
   encrypt: string;
 }
+
+type FieldPickResult =
+  { status: 'ok'; value: string } | { status: 'missing' | 'too_long' | 'invalid_format' };
+
+type EnvelopeResult<T> = { ok: true; value: T } | { ok: false; reason: string };
 
 interface ExtractedCallbackFields {
   adGrantId: string;
@@ -69,6 +89,34 @@ function pickNonEmptyString(...candidates: unknown[]): string | null {
     }
   }
   return null;
+}
+
+function pickBoundedNonEmptyString(maxLength: number, ...candidates: unknown[]): FieldPickResult {
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    if (candidate.length > maxLength) return { status: 'too_long' };
+    const trimmed = candidate.trim();
+    if (trimmed.length > 0) return { status: 'ok', value: trimmed };
+  }
+  return { status: 'missing' };
+}
+
+function pickSignature(...candidates: unknown[]): FieldPickResult {
+  const picked = pickBoundedNonEmptyString(SHA256_HEX_LENGTH, ...candidates);
+  if (picked.status !== 'ok') return picked;
+  return SHA256_HEX_PATTERN.test(picked.value) ? picked : { status: 'invalid_format' };
+}
+
+function firstFieldError(...results: readonly FieldPickResult[]): string | null {
+  let missing = false;
+  let invalidFormat = false;
+  for (const result of results) {
+    if (result.status === 'too_long') return 'field_too_long';
+    if (result.status === 'invalid_format') invalidFormat = true;
+    if (result.status === 'missing') missing = true;
+  }
+  if (invalidFormat) return 'invalid_signature_format';
+  return missing ? 'missing_params' : null;
 }
 
 function textResponse(statusCode: number, body: string): AdCallbackHttpResponse {
@@ -196,14 +244,57 @@ function decryptWeChatPayload(
   return { ok: true, payload };
 }
 
+function isBodyPrimitive(value: unknown): boolean {
+  return (
+    value === null || value === undefined || typeof value === 'number' || typeof value === 'boolean'
+  );
+}
+
+function measureBodyValueBytes(value: unknown, remaining: number): number | null {
+  if (typeof value === 'string') {
+    if (value.length > remaining) return null;
+    const bytes = Buffer.byteLength(value, 'utf8');
+    return bytes <= remaining ? bytes : null;
+  }
+  if (isBodyPrimitive(value)) {
+    return 16 <= remaining ? 16 : null;
+  }
+  return null;
+}
+
+function isPlainBodyWithinLimit(record: Record<string, unknown>): boolean {
+  const keys = Object.keys(record);
+  if (keys.length > MAX_AD_CALLBACK_BODY_KEYS) return false;
+  let remaining = MAX_AD_CALLBACK_BODY_BYTES;
+  for (const key of keys) {
+    if (key.length > remaining) return false;
+    remaining -= Buffer.byteLength(key, 'utf8');
+    if (remaining < 0) return false;
+    const valueBytes = measureBodyValueBytes(record[key], remaining);
+    if (valueBytes === null) return false;
+    remaining -= valueBytes;
+  }
+  return true;
+}
+
+function decodeBodyString(body: string, isBase64Encoded: boolean): string | null {
+  if (body.length > MAX_AD_CALLBACK_BODY_BYTES) return null;
+  if (Buffer.byteLength(body, 'utf8') > MAX_AD_CALLBACK_BODY_BYTES) return null;
+  if (!isBase64Encoded) return body;
+  const decoded = Buffer.from(body, 'base64');
+  if (decoded.length > MAX_AD_CALLBACK_BODY_BYTES) return null;
+  return decoded.toString('utf8');
+}
+
 function parseJsonRequestBody(
   body: unknown,
   isBase64Encoded: boolean,
 ): Record<string, unknown> | null {
   if (body === undefined || body === null) return {};
-  if (isPlainRecord(body)) return body;
+  if (isPlainRecord(body)) return isPlainBodyWithinLimit(body) ? body : null;
   if (typeof body !== 'string') return null;
-  const raw = isBase64Encoded ? Buffer.from(body, 'base64').toString('utf8') : body;
+  const raw = decodeBodyString(body, isBase64Encoded);
+  if (raw === null) return null;
   if (raw.trim().length === 0) return {};
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -213,22 +304,78 @@ function parseJsonRequestBody(
   }
 }
 
-function extractPostEnvelope(event: HttpCallbackEvent): PostEnvelope | null {
+function extractGetEnvelope(event: HttpCallbackEvent): EnvelopeResult<GetEnvelope> {
+  const query = isPlainRecord(event.queryStringParameters) ? event.queryStringParameters : {};
+  const signature = pickSignature(query.signature);
+  const timestamp = pickBoundedNonEmptyString(MAX_TIMESTAMP_LENGTH, query.timestamp);
+  const nonce = pickBoundedNonEmptyString(MAX_NONCE_LENGTH, query.nonce);
+  const echostr = pickBoundedNonEmptyString(MAX_ECHOSTR_LENGTH, query.echostr);
+  if (
+    signature.status === 'ok' &&
+    timestamp.status === 'ok' &&
+    nonce.status === 'ok' &&
+    echostr.status === 'ok'
+  ) {
+    return {
+      ok: true,
+      value: {
+        signature: signature.value,
+        timestamp: timestamp.value,
+        nonce: nonce.value,
+        echostr: echostr.value,
+      },
+    };
+  }
+  return {
+    ok: false,
+    reason: firstFieldError(signature, timestamp, nonce, echostr) ?? 'missing_params',
+  };
+}
+
+function extractPostEnvelope(event: HttpCallbackEvent): EnvelopeResult<PostEnvelope> {
   const query = isPlainRecord(event.queryStringParameters) ? event.queryStringParameters : {};
   const body = parseJsonRequestBody(event.body, event.isBase64Encoded === true);
-  if (!body) return null;
+  if (!body) return { ok: false, reason: 'invalid_body' };
 
-  const signature = pickNonEmptyString(
+  const signature = pickSignature(
     query.msg_signature,
     query.signature,
     body.msg_signature,
     body.signature,
   );
-  const timestamp = pickNonEmptyString(query.timestamp, body.timestamp);
-  const nonce = pickNonEmptyString(query.nonce, body.nonce);
-  const encrypt = pickNonEmptyString(body.encrypt, body.Encrypt, query.encrypt, query.Encrypt);
-  if (!signature || !timestamp || !nonce || !encrypt) return null;
-  return { signature, timestamp, nonce, encrypt };
+  const timestamp = pickBoundedNonEmptyString(
+    MAX_TIMESTAMP_LENGTH,
+    query.timestamp,
+    body.timestamp,
+  );
+  const nonce = pickBoundedNonEmptyString(MAX_NONCE_LENGTH, query.nonce, body.nonce);
+  const encrypt = pickBoundedNonEmptyString(
+    MAX_ENCRYPT_LENGTH,
+    body.encrypt,
+    body.Encrypt,
+    query.encrypt,
+    query.Encrypt,
+  );
+  if (
+    signature.status === 'ok' &&
+    timestamp.status === 'ok' &&
+    nonce.status === 'ok' &&
+    encrypt.status === 'ok'
+  ) {
+    return {
+      ok: true,
+      value: {
+        signature: signature.value,
+        timestamp: timestamp.value,
+        nonce: nonce.value,
+        encrypt: encrypt.value,
+      },
+    };
+  }
+  return {
+    ok: false,
+    reason: firstFieldError(signature, timestamp, nonce, encrypt) ?? 'missing_params',
+  };
 }
 
 function extractAdGrantId(customData: unknown): string | null {
@@ -263,15 +410,12 @@ function handleGetVerification(
     logCallback('error', 'ad_callback_misconfigured', { method: 'GET', reason: 'missing_token' });
     return textResponse(403, 'forbidden');
   }
-  const query = isPlainRecord(event.queryStringParameters) ? event.queryStringParameters : {};
-  const signature = pickNonEmptyString(query.signature);
-  const timestamp = pickNonEmptyString(query.timestamp);
-  const nonce = pickNonEmptyString(query.nonce);
-  const echostr = pickNonEmptyString(query.echostr);
-  if (!signature || !timestamp || !nonce || !echostr) {
-    logCallback('warn', 'ad_callback_verify_failed', { method: 'GET', reason: 'missing_params' });
+  const envelope = extractGetEnvelope(event);
+  if (!envelope.ok) {
+    logCallback('warn', 'ad_callback_verify_failed', { method: 'GET', reason: envelope.reason });
     return textResponse(403, 'forbidden');
   }
+  const { signature, timestamp, nonce, echostr } = envelope.value;
   if (!verifySignatureConstantTime([config.token, timestamp, nonce], signature)) {
     logCallback('warn', 'ad_callback_verify_failed', {
       method: 'GET',
@@ -295,13 +439,14 @@ async function handlePostCallback(
     return textResponse(403, 'forbidden');
   }
   const envelope = extractPostEnvelope(event);
-  if (!envelope) {
-    logCallback('warn', 'ad_callback_verify_failed', { method: 'POST', reason: 'missing_params' });
+  if (!envelope.ok) {
+    logCallback('warn', 'ad_callback_verify_failed', { method: 'POST', reason: envelope.reason });
     return textResponse(403, 'forbidden');
   }
+  const { signature, timestamp, nonce, encrypt } = envelope.value;
   const validSig = verifySignatureConstantTime(
-    [config.token, envelope.timestamp, envelope.nonce, envelope.encrypt],
-    envelope.signature,
+    [config.token, timestamp, nonce, encrypt],
+    signature,
   );
   if (!validSig) {
     logCallback('warn', 'ad_callback_verify_failed', {
@@ -310,7 +455,7 @@ async function handlePostCallback(
     });
     return textResponse(403, 'forbidden');
   }
-  const decrypted = decryptWeChatPayload(config.aesKey, envelope.encrypt);
+  const decrypted = decryptWeChatPayload(config.aesKey, encrypt);
   if (!decrypted.ok) {
     logCallback('error', 'ad_callback_decrypt_failed', { reason: decrypted.reason });
     return textResponse(403, 'forbidden');

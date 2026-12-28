@@ -416,4 +416,212 @@ describe('HTTP 激励广告回调处理器（ad-callback）', () => {
     expect(db.adGrants.get('grant-q3')?.state).toBe('pending');
     warnSpy.mockRestore();
   });
+
+  it('POST 原始 JSON、base64 与对象 body 超过 32 KB 直接返回 403 且不进入解密或仓储', async () => {
+    const { db, trade, handler, seedGrant } = createHarness();
+    seedGrant({ id: 'grant-big', player_id: 'player-big' });
+    const verifySpy = vi.spyOn(trade, 'verifyAdCallback');
+    const warnLogs: string[] = [];
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation((msg) => {
+      warnLogs.push(String(msg));
+    });
+
+    const validEncrypt = encryptWeChatPayload({
+      transaction_id: 'tx-big',
+      user_id: 'player-big',
+      custom_data: 'grant-big',
+    });
+    const timestamp = '1700000300';
+    const nonce = 'nonce-big';
+    const signature = sha256Sort([TEST_TOKEN, timestamp, nonce, validEncrypt]);
+
+    // 1. 原始 JSON body 超过 32 KB
+    const oversizedPadding = 'X'.repeat(32 * 1024 + 16);
+    const oversizedJsonBody = JSON.stringify({ encrypt: validEncrypt, padding: oversizedPadding });
+    const jsonRes = await handler({
+      httpMethod: 'POST',
+      path: '/adCallback',
+      queryStringParameters: { msg_signature: signature, timestamp, nonce },
+      body: oversizedJsonBody,
+      isBase64Encoded: false,
+    });
+    expect(jsonRes.statusCode).toBe(403);
+
+    // 2. isBase64Encoded: true 超大 base64 body（> 32 KB）
+    const oversizedBase64Body = Buffer.from(
+      JSON.stringify({ encrypt: validEncrypt, padding: 'Y'.repeat(25 * 1024) }),
+      'utf8',
+    ).toString('base64');
+    expect(oversizedBase64Body.length).toBeGreaterThan(32 * 1024);
+    const b64Res = await handler({
+      httpMethod: 'POST',
+      path: '/adCallback',
+      queryStringParameters: { msg_signature: signature, timestamp, nonce },
+      body: oversizedBase64Body,
+      isBase64Encoded: true,
+    });
+    expect(b64Res.statusCode).toBe(403);
+
+    // 3. 多字节 UTF-8 字符长度 <= 32 KB 但字节数 > 32 KB
+    const multiByteBody = JSON.stringify({ encrypt: validEncrypt, note: '汉'.repeat(12 * 1024) });
+    expect(multiByteBody.length).toBeLessThan(32 * 1024);
+    expect(Buffer.byteLength(multiByteBody, 'utf8')).toBeGreaterThan(32 * 1024);
+    const utf8Res = await handler({
+      httpMethod: 'POST',
+      path: '/adCallback',
+      queryStringParameters: { msg_signature: signature, timestamp, nonce },
+      body: multiByteBody,
+      isBase64Encoded: false,
+    });
+    expect(utf8Res.statusCode).toBe(403);
+
+    // 4. 非字符串对象 body 超过体积上限或包含非法嵌套对象
+    const bigObjRes = await handler({
+      httpMethod: 'POST',
+      path: '/adCallback',
+      queryStringParameters: { msg_signature: signature, timestamp, nonce },
+      body: { encrypt: validEncrypt, padding: 'Z'.repeat(32 * 1024 + 1) },
+    });
+    expect(bigObjRes.statusCode).toBe(403);
+
+    const nestedObjRes = await handler({
+      httpMethod: 'POST',
+      path: '/adCallback',
+      queryStringParameters: { msg_signature: signature, timestamp, nonce },
+      body: { encrypt: validEncrypt, nested: { a: 1 } },
+    });
+    expect(nestedObjRes.statusCode).toBe(403);
+
+    expect(verifySpy).not.toHaveBeenCalled();
+    expect(db.adGrants.get('grant-big')?.state).toBe('pending');
+    const allLogs = warnLogs.join('\n');
+    expect(allLogs).not.toContain(oversizedPadding.slice(0, 32));
+    expect(allLogs).not.toContain(validEncrypt);
+    expect(allLogs).not.toContain(TEST_TOKEN);
+
+    warnSpy.mockRestore();
+  });
+
+  it('GET 超长 echostr/nonce/timestamp/signature 与 POST 超长 encrypt/字段直接返回 403 且日志脱敏', async () => {
+    const { trade, handler } = createHarness();
+    const verifySpy = vi.spyOn(trade, 'verifyAdCallback');
+    const warnLogs: string[] = [];
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation((msg) => {
+      warnLogs.push(String(msg));
+    });
+
+    const timestamp = '1700000400';
+    const nonce = 'nonce-ok';
+    const validGetSig = sha256Sort([TEST_TOKEN, timestamp, nonce]);
+
+    // GET: 超长 echostr (> 256)
+    const longEchostr = 'e'.repeat(257);
+    const resLongEcho = await handler({
+      httpMethod: 'GET',
+      path: '/adCallback',
+      queryStringParameters: {
+        signature: validGetSig,
+        timestamp,
+        nonce,
+        echostr: longEchostr,
+      },
+    });
+    expect(resLongEcho.statusCode).toBe(403);
+
+    // GET: 超长 nonce (> 128)
+    const longNonce = 'n'.repeat(129);
+    const resLongNonce = await handler({
+      httpMethod: 'GET',
+      path: '/adCallback',
+      queryStringParameters: {
+        signature: sha256Sort([TEST_TOKEN, timestamp, longNonce]),
+        timestamp,
+        nonce: longNonce,
+        echostr: 'ok',
+      },
+    });
+    expect(resLongNonce.statusCode).toBe(403);
+
+    // GET: 超长 timestamp (> 32)
+    const longTimestamp = '1'.repeat(33);
+    const resLongTs = await handler({
+      httpMethod: 'GET',
+      path: '/adCallback',
+      queryStringParameters: {
+        signature: sha256Sort([TEST_TOKEN, longTimestamp, nonce]),
+        timestamp: longTimestamp,
+        nonce,
+        echostr: 'ok',
+      },
+    });
+    expect(resLongTs.statusCode).toBe(403);
+
+    // GET: 超长 signature (> 64) 与非法非十六进制 signature
+    const longSig = 'a'.repeat(65);
+    const resLongSig = await handler({
+      httpMethod: 'GET',
+      path: '/adCallback',
+      queryStringParameters: {
+        signature: longSig,
+        timestamp,
+        nonce,
+        echostr: 'ok',
+      },
+    });
+    expect(resLongSig.statusCode).toBe(403);
+
+    const nonHexSig = 'z'.repeat(64);
+    const resNonHexSig = await handler({
+      httpMethod: 'GET',
+      path: '/adCallback',
+      queryStringParameters: {
+        signature: nonHexSig,
+        timestamp,
+        nonce,
+        echostr: 'ok',
+      },
+    });
+    expect(resNonHexSig.statusCode).toBe(403);
+
+    // POST: 超长 encrypt (> 16 KB，但整体 JSON body 仍 <= 32 KB)
+    const longEncrypt = 'A'.repeat(16 * 1024 + 1);
+    const resLongEncrypt = await handler({
+      httpMethod: 'POST',
+      path: '/adCallback',
+      queryStringParameters: {
+        msg_signature: sha256Sort([TEST_TOKEN, timestamp, nonce, longEncrypt]),
+        timestamp,
+        nonce,
+      },
+      body: JSON.stringify({ encrypt: longEncrypt }),
+    });
+    expect(resLongEncrypt.statusCode).toBe(403);
+
+    // POST: 超长 nonce (> 128) 与非法 signature
+    const resPostLongNonce = await handler(
+      buildSignedPostEvent(
+        { transaction_id: 'tx-1', user_id: 'u-1', custom_data: 'g-1' },
+        { nonce: longNonce },
+      ),
+    );
+    expect(resPostLongNonce.statusCode).toBe(403);
+
+    const resPostBadSig = await handler(
+      buildSignedPostEvent(
+        { transaction_id: 'tx-1', user_id: 'u-1', custom_data: 'g-1' },
+        { signatureOverride: 'g'.repeat(64) },
+      ),
+    );
+    expect(resPostBadSig.statusCode).toBe(403);
+
+    expect(verifySpy).not.toHaveBeenCalled();
+    const allLogs = warnLogs.join('\n');
+    expect(allLogs).not.toContain(longEchostr);
+    expect(allLogs).not.toContain(longNonce);
+    expect(allLogs).not.toContain(longSig);
+    expect(allLogs).not.toContain(longEncrypt.slice(0, 64));
+    expect(allLogs).not.toContain(TEST_TOKEN);
+
+    warnSpy.mockRestore();
+  });
 });
