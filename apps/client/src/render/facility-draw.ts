@@ -21,6 +21,7 @@ import {
   computeBuildingFootprintQuad,
   type FootprintQuad,
 } from './building-draw';
+import { drawTransportHubFacility, packBakedTransportHubColor } from './hub-draw';
 import { drawProgressRing } from './road-draw-built';
 import { adjustBrightness } from './terrain-raster';
 
@@ -116,26 +117,33 @@ export function chunkIndexOfFacility(
   return chunkIndexOfBuilding(fac);
 }
 
+function packActiveBakedFacilityColor(fac: ReadonlyFacilityRenderItem): number {
+  switch (fac.kind) {
+    case 'park':
+      return (1 << 24) | 0x48a856;
+    case 'waste_site':
+      return (1 << 24) | 0x9c7b4c;
+    case 'public_service': {
+      const key = normalizePublicServiceSubtype(fac.subtype);
+      return (3 << 24) | (key ? PUBLIC_SERVICE_STYLES[key].roof : 0x4a82b5);
+    }
+    case 'utility_plant': {
+      const key = normalizeUtilityPlantSubtype(fac.subtype);
+      return ((fac.level + 1) << 24) | (key ? UTILITY_BAKED_COLORS[key] : 0x56a3d9);
+    }
+    case 'reward_building':
+      return (4 << 24) | (REWARD_THEME_COLOR[fac.subtype] ?? 0xd4a34a);
+    case 'transport_facility':
+      return packBakedTransportHubColor(fac);
+    default:
+      return -1;
+  }
+}
+
 /** 计算预画图集（缩小时）设施的快速着色 RGB（返回打包值 `(lift << 24) | rgb`）。 */
 export function packBakedFacilityColor(fac: ReadonlyFacilityRenderItem): number {
   if (fac.status === 'constructing') return -1;
-  if (fac.kind === 'park') return (1 << 24) | 0x48a856;
-  if (fac.kind === 'waste_site') return (1 << 24) | 0x9c7b4c;
-  if (fac.kind === 'public_service') {
-    const key = normalizePublicServiceSubtype(fac.subtype);
-    const rgb = key ? PUBLIC_SERVICE_STYLES[key].roof : 0x4a82b5;
-    return (3 << 24) | rgb;
-  }
-  if (fac.kind === 'utility_plant') {
-    const key = normalizeUtilityPlantSubtype(fac.subtype);
-    const rgb = key ? UTILITY_BAKED_COLORS[key] : 0x56a3d9;
-    return ((fac.level + 1) << 24) | rgb;
-  }
-  if (fac.kind === 'reward_building') {
-    const rgb = REWARD_THEME_COLOR[fac.subtype] ?? 0xd4a34a;
-    return (4 << 24) | rgb;
-  }
-  return -1;
+  return packActiveBakedFacilityColor(fac);
 }
 
 function traceQuad(g: Graphics, q: FootprintQuad, liftY = 0): void {
@@ -528,6 +536,8 @@ export function drawDetailedFacility(
     drawWasteSiteFacility(g, terrain, fac, alpha);
   } else if (fac.kind === 'reward_building') {
     drawRewardBuildingFacility(g, terrain, fac, alpha);
+  } else if (fac.kind === 'transport_facility') {
+    drawTransportHubFacility(g, terrain, fac, alpha);
   }
 }
 

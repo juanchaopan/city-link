@@ -42,11 +42,17 @@ export interface CloudbaseUpdateResult {
   stats?: { updated?: number };
 }
 
+export interface CloudbaseRemoveResult {
+  stats?: { removed?: number };
+}
+
 export interface CloudbaseQuery {
+  field(projection: Record<string, boolean | number>): CloudbaseQuery;
   orderBy(field: string, order: 'asc' | 'desc'): CloudbaseQuery;
   limit(max: number): CloudbaseQuery;
   get<T>(): Promise<CloudbaseQueryResult<T>>;
   update(options: { data: Record<string, unknown> }): Promise<CloudbaseUpdateResult>;
+  remove(): Promise<CloudbaseRemoveResult>;
 }
 
 export interface CloudbaseDocument {
@@ -74,6 +80,7 @@ export interface CloudbaseTransaction {
 
 export interface CloudbaseCommand {
   gt(value: unknown): unknown;
+  lt(value: unknown): unknown;
   lte(value: unknown): unknown;
   in(values: readonly unknown[]): unknown;
   inc(delta: number): unknown;

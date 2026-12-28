@@ -106,13 +106,36 @@ function collectHighlightTiles(
   return spec ? collectValidFacilityTerrainTiles(state, terrain, spec, bounds, config) : null;
 }
 
-/** 视口里能放当前设施或车站的格子；工具、城市和视口都没变时返回同一份。 */
+function buildFacilityHighlightKey(rt: BuildRuntime, bounds: TileViewportBounds): string {
+  const state = rt.session.getState();
+  const { minX, maxX, minY, maxY } = bounds;
+  return [
+    rt.activeTool ?? '',
+    state.level,
+    state.roads.count,
+    state.intersections.count,
+    state.nextObjectId,
+    state.railsVersion,
+    state.facilitiesVersion,
+    state.buildingsVersion,
+    state.buildingStatusVersion,
+    state.clearedForestTiles,
+    state.zonePatches.length,
+    minX,
+    maxX,
+    minY,
+    maxY,
+  ].join(':');
+}
+
+/** 视口里能放当前设施或车站的格子；工具、影响选址的城市结构和视口都没变时返回同一份。 */
 export function resolveFacilityHighlightTiles(rt: BuildRuntime): readonly number[] {
   const bounds = rt.facilityHighlightViewport;
   if (!bounds) return [];
-  const { minX, maxX, minY, maxY } = bounds;
-  const key = [rt.activeTool, rt.session.getVersion(), minX, maxX, minY, maxY].join(':');
-  if (rt.cachedHighlightKey !== key) {
+  const state = rt.session.getState();
+  const key = buildFacilityHighlightKey(rt, bounds);
+  if (rt.cachedHighlightState !== state || rt.cachedHighlightKey !== key) {
+    rt.cachedHighlightState = state;
     rt.cachedHighlightKey = key;
     rt.cachedHighlightTiles = collectHighlightTiles(rt, bounds) ?? [];
   }
@@ -131,6 +154,7 @@ export function buildStateSnapshot(rt: BuildRuntime, nowMs: number): ReadonlyBui
     version: rt.version,
     mode: rt.mode,
     selectedCategory: rt.selectedCategory,
+    focusedCatalogItemId: rt.focusedCatalogItemId,
     activeTool: rt.activeTool,
     activeToolName: rt.activeTool
       ? getBuildToolDisplayName(rt.activeTool, rt.highwayElevated)

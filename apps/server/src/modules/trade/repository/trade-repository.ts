@@ -1,5 +1,12 @@
-import type { AdGrantPurpose, CreditSource, TaxByClass } from '@city-link/protocol';
-import type { TaxRateByClass } from '@city-link/sim';
+import type {
+  AdGrantPurpose,
+  CreditSource,
+  RegionResultPortMetric,
+  RegionResultTransitFlow,
+  TaxByClass,
+  TierSaleRateEntry,
+} from '@city-link/protocol';
+import type { RegionSettlementLinks, TaxRateByClass } from '@city-link/sim';
 import type { ServerMailDoc } from '../../shared';
 
 /** credit_counter 集合文档（_id 为 `city_id`）。 */
@@ -196,9 +203,28 @@ export interface CreditListPage {
   latestSeq: number;
 }
 
+/** 地区结算 inputs 中的单城签名（用于判断 inputs 未变时跳过重算）。 */
+export interface RegionResultCityInputSig {
+  city_id: string;
+  sync_seq: number;
+  in_market: boolean;
+}
+
+/** 地区结算确定性输入签名。 */
+export interface RegionResultInputs {
+  cities: RegionResultCityInputSig[];
+  national_demand_game_date: number;
+  foreign_market_updated_at: number;
+}
+
 /** region_result 集合中的单城结果条目。 */
 export interface RegionResultCityEntry {
   sale_rates: Record<string, number>;
+  tier_sale_rates?: Record<string, TierSaleRateEntry>;
+  by_port?: RegionResultPortMetric[];
+  transit_flows?: RegionResultTransitFlow[];
+  main_destinations?: Record<string, string>;
+  total_toll?: number;
   visitors_short: number;
   visitors_long: number;
   shoppers: number;
@@ -208,11 +234,54 @@ export interface RegionResultCityEntry {
 export interface RegionResultDoc {
   id: string;
   region_id: string;
+  country_id?: string;
   game_date: number;
+  inputs?: RegionResultInputs;
   per_city: Record<string, RegionResultCityEntry>;
+  tier_average?: Record<string, TierSaleRateEntry>;
+  links?: RegionSettlementLinks;
+  leftover_demand?: Record<string, number>;
+  leftover_supply?: Record<string, number>;
+  foreign_leftover_supply?: Record<string, number>;
+  created_at?: number;
 }
 
-/** trade 模块数据访问接口：负责入账、离线收益、过路费入账、地区结算结果、广告与直接领取记录。 */
+/** national_demand 中单个地区分得的全国与外国市场份额。 */
+export interface NationalDemandRegionShare {
+  national: Record<string, number>;
+  foreign: Record<string, number>;
+}
+
+/** national_demand 集合文档（_id 为 `${country_id}_${game_date}`）。 */
+export interface NationalDemandDoc {
+  id: string;
+  country_id: string;
+  game_date: number;
+  by_region: Record<string, NationalDemandRegionShare>;
+  region_leftover_demand?: Record<string, Record<string, number>>;
+  created_at: number;
+}
+
+/** foreign_market 集合文档（_id 为 `${country_id}_${category}`）。 */
+export interface ForeignMarketDoc {
+  id: string;
+  country_id: string;
+  category: string;
+  demand_cap: number;
+  cities_with_gateway: number;
+  price_factor_airport: number;
+  price_factor_port: number;
+  foreign_names: string[];
+  updated_at: number;
+}
+
+/** 有界分批清理过期 region_result 的返回结果。 */
+export interface DeleteExpiredRegionResultsOutcome {
+  deleted: number;
+  hasMore: boolean;
+}
+
+/** trade 模块数据访问接口：负责入账、离线收益、过路费入账、地区结算结果、国家汇总、外国市场、广告与直接领取记录。 */
 export interface TradeRepository {
   grantCreditIdempotent(input: GrantCreditTxInput): Promise<GrantCreditTxResult>;
   listCredits(cityId: string, afterSeq: number, limit: number): Promise<CreditListPage>;
@@ -224,6 +293,23 @@ export interface TradeRepository {
   listExecutedSpeedupAdGrants(cityId: string): Promise<AdGrantDoc[]>;
   executeAdGrantTransaction(input: ExecuteAdGrantTxInput): Promise<ExecuteAdGrantTxResult>;
   countFreeGrantsByDate(playerId: string, date: string): Promise<Record<string, number>>;
+  saveRegionResult(doc: RegionResultDoc): Promise<void>;
+  findRegionResultById(id: string): Promise<RegionResultDoc | null>;
   findLatestRegionResult(regionId: string, gameDate?: number): Promise<RegionResultDoc | null>;
+  listRegionResultsByCountryGameDate(
+    countryId: string,
+    gameDate: number,
+    regionIds?: readonly string[],
+  ): Promise<RegionResultDoc[]>;
+  deleteExpiredRegionResults(
+    beforeMs: number,
+    limit?: number,
+  ): Promise<DeleteExpiredRegionResultsOutcome>;
+  saveNationalDemand(doc: NationalDemandDoc): Promise<void>;
+  findNationalDemandById(id: string): Promise<NationalDemandDoc | null>;
+  listExistingNationalDemandIds(ids: readonly string[]): Promise<Set<string>>;
+  findLatestNationalDemand(countryId: string): Promise<NationalDemandDoc | null>;
+  listForeignMarketsByCountry(countryId: string): Promise<ForeignMarketDoc[]>;
+  upsertForeignMarkets(docs: readonly ForeignMarketDoc[]): Promise<void>;
   claimLevelRewardTransaction(input: ClaimLevelRewardTxInput): Promise<ClaimLevelRewardTxResult>;
 }

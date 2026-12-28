@@ -4,6 +4,7 @@ import type {
   GatewayDoc,
   NewCountryBundle,
   RegionDoc,
+  RiverNetworkDoc,
   SlotDoc,
   SlotHoldReason,
   SlotOfferDoc,
@@ -198,17 +199,63 @@ async function openRegionInCloudbase(
   db: CloudbaseDatabase,
   regionId: string,
   openedAt: number,
+  nextSettleAt?: number,
 ): Promise<void> {
   await db
     .collection('slot')
     .where({ region_id: regionId, city_id: null })
     .update({ data: { free: true } });
-  await db
+  const patch: Record<string, unknown> = { state: 'open', opened_at: openedAt };
+  if (nextSettleAt !== undefined) {
+    patch.next_settle_at = nextSettleAt;
+  }
+  await db.collection('region').doc(regionId).update({ data: patch });
+}
+
+async function listCountriesInCloudbase(db: CloudbaseDatabase): Promise<CountryDoc[]> {
+  const res = await db
+    .collection('country')
+    .where({})
+    .orderBy('seq', 'asc')
+    .limit(CLOUDBASE_MAX_LIMIT)
+    .get<StoredDoc<CountryDoc>>();
+  return res.data.map(fromStoredDoc).sort((a, b) => a.seq - b.seq);
+}
+
+async function listDueSettlementRegionsInCloudbase(
+  db: CloudbaseDatabase,
+  nowMs: number,
+  limit: number,
+): Promise<RegionDoc[]> {
+  const _ = db.command;
+  const res = await db
     .collection('region')
-    .doc(regionId)
-    .update({
-      data: { state: 'open', opened_at: openedAt },
-    });
+    .where({ state: _.in(['open', 'full']), next_settle_at: _.lte(nowMs) })
+    .orderBy('next_settle_at', 'asc')
+    .limit(limit)
+    .get<StoredDoc<RegionDoc>>();
+  return res.data
+    .map(fromStoredDoc)
+    .sort((a, b) => a.next_settle_at - b.next_settle_at || a.id.localeCompare(b.id))
+    .slice(0, limit);
+}
+
+async function claimRegionSettlementLeaseInCloudbase(
+  db: CloudbaseDatabase,
+  regionId: string,
+  expectedNextSettleAt: number,
+  nextSettleAt: number,
+): Promise<boolean> {
+  const _ = db.command;
+  const res = await db
+    .collection('region')
+    .where({
+      _id: regionId,
+      state: _.in(['open', 'full']),
+      next_settle_at: expectedNextSettleAt,
+    })
+    .update({ data: { next_settle_at: nextSettleAt } });
+  return (res.stats?.updated ?? 0) > 0;
 }
 
 async function querySlotsByCoords(
@@ -264,9 +311,40 @@ async function saveSlotSummaryInCloudbase(
     .update({ data: { terrain_ready: true, ...summary } });
 }
 
+function buildCloudbaseWorldSettlementMethods(): Pick<
+  WorldRepository,
+  | 'listCountries'
+  | 'listDueSettlementRegions'
+  | 'claimRegionSettlementLease'
+  | 'listSlotsByCountry'
+  | 'findRiverNetworkByCountry'
+  | 'listGatewaysByCountry'
+> {
+  return {
+    listCountries: () => listCountriesInCloudbase(getDatabase()),
+    listDueSettlementRegions: (nowMs, limit) =>
+      listDueSettlementRegionsInCloudbase(getDatabase(), nowMs, limit),
+    claimRegionSettlementLease: (regionId, expectedNextSettleAt, nextSettleAt) =>
+      claimRegionSettlementLeaseInCloudbase(
+        getDatabase(),
+        regionId,
+        expectedNextSettleAt,
+        nextSettleAt,
+      ),
+    listSlotsByCountry: async (countryId) =>
+      (await listWhere<SlotDoc>('slot', { country_id: countryId })).sort(
+        (a, b) => a.order_key - b.order_key,
+      ),
+    findRiverNetworkByCountry: (countryId) => findById<RiverNetworkDoc>('river_network', countryId),
+    listGatewaysByCountry: (countryId) =>
+      listWhere<GatewayDoc>('gateway', { country_id: countryId }),
+  };
+}
+
 /** 微信云数据库版 world 仓储：大查询统一显式 limit(1000)，留位与地区计数使用 doc() 事务。 */
 export function createCloudbaseWorldRepository(): WorldRepository {
   return {
+    ...buildCloudbaseWorldSettlementMethods(),
     findCountryById: (id) => findById<CountryDoc>('country', id),
     createCountryBundleIdempotent: (bundle) => createBundleInCloudbase(getDatabase(), bundle),
     findRegionById: (id) => findById<RegionDoc>('region', id),
@@ -284,8 +362,8 @@ export function createCloudbaseWorldRepository(): WorldRepository {
     tryHoldSlot: (input) => tryHoldSlotInCloudbase(getDatabase(), input),
     releaseSlotHold: releaseSlotHoldInCloudbase,
     saveSlotTerrainSummary: saveSlotSummaryInCloudbase,
-    markRegionOpen: (regionId, openedAt) =>
-      openRegionInCloudbase(getDatabase(), regionId, openedAt),
+    markRegionOpen: (regionId, openedAt, nextSettleAt) =>
+      openRegionInCloudbase(getDatabase(), regionId, openedAt, nextSettleAt),
     incrementRegionCityCount: (regionId) =>
       adjustRegionCityCountInCloudbase(getDatabase(), regionId, 1),
     decrementRegionCityCount: (regionId) =>

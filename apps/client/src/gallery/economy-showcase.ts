@@ -2,12 +2,15 @@
 
 import type { SyncFacilityObject } from '@city-link/protocol';
 import {
+  applyDeliveredRegionResult,
   BALANCE_CONFIG_V1,
   type CitySimState,
+  formatBorderPortKey,
   getBankruptcyRedline,
   listUnlocksAtLevel,
   setTaxRateByClass,
   SIM_MAP_SIZE,
+  TERRAIN_SURFACE,
   tileIndexOf,
   upsertFacility,
 } from '@city-link/sim';
@@ -19,6 +22,7 @@ import { createEconomyController } from '../game/economy-controller';
 import { createLevelController } from '../game/level-controller';
 import type { MailViewModel, NoticeMailViewItem } from '../game/mail-controller';
 import { type CityScreenState, computeXpForNextLevel } from '../game/start-flow';
+import type { FreightBorderPortRef } from '../game/trade-controller';
 import { tileToWorld } from '../render/map-camera';
 import { type CityScreenView, createCityScreen } from '../ui/screens/city-screen';
 import type { UiLayoutMetrics } from '../ui/screens/types';
@@ -198,6 +202,7 @@ interface ShowcaseOptions {
   readonly hasNewBuildCards?: boolean;
   readonly mailViewModel?: MailViewModel;
   readonly zoom?: number;
+  readonly withTollSources?: boolean;
 }
 
 function makeFacility(
@@ -494,6 +499,72 @@ function buildShowcaseCityState(params: {
   };
 }
 
+function seedTollShowcaseSources(state: CitySimState): void {
+  upsertFacility(
+    state,
+    makeFacility(806, 'transport_facility', 'riverPort', { x: 57, y: 118, w: 3, d: 2 }),
+  );
+  state.tradeDelivered = applyDeliveredRegionResult(
+    state.tradeDelivered,
+    {
+      regionId: 'r_qinchuan',
+      gameDate: 14,
+      saleRates: { 'consumerGood:2': 860 },
+      byPort: [
+        {
+          portKey: formatBorderPortKey('pair_E', 'highway'),
+          kind: 'highway',
+          pairId: 'pair_E',
+          outboundUnits: 120,
+          inboundUnits: 80,
+          transitUnits: 140,
+          tollAmount: 29_000,
+        },
+        {
+          portKey: 'riverPort:806',
+          kind: 'riverPort',
+          facilityId: 806,
+          outboundUnits: 110,
+          inboundUnits: 45,
+          transitUnits: 60,
+          tollAmount: 14_000,
+        },
+      ],
+      mainDestinations: { consumerGood: '北岭' },
+      visitorsShort: 24,
+      visitorsLong: 0,
+      shoppers: 14,
+    },
+    3,
+  );
+}
+
+const C2B_BORDER_PORTS: readonly FreightBorderPortRef[] = [
+  {
+    pairId: 'pair_E',
+    edge: 'E',
+    cell: 180,
+    kind: 'highway',
+    matched: true,
+    neighborName: '北岭',
+  },
+];
+
+function createEconomyTerrain(withNavigableRiver: boolean): TerrainData {
+  const terrain = createZoneShowcaseTerrain(false);
+  if (!withNavigableRiver) return terrain;
+  const surface = new Uint8Array(terrain.surface);
+  const navigableBits = new Uint8Array(terrain.navigableBits.length);
+  for (let y = 0; y < SIM_MAP_SIZE; y += 1) {
+    for (let x = 60; x <= 64; x += 1) {
+      const idx = tileIndexOf(x, y, SIM_MAP_SIZE);
+      surface[idx] = TERRAIN_SURFACE.RIVER;
+      navigableBits[idx >> 3] = (navigableBits[idx >> 3] ?? 0) | (1 << (idx & 7));
+    }
+  }
+  return { ...terrain, surface, navigableBits };
+}
+
 function populateShowcaseSession(
   session: ReturnType<typeof createCitySimSession>,
   opts: ShowcaseOptions,
@@ -505,6 +576,7 @@ function populateShowcaseSession(
   }
   const hasCityHall = opts.withCityHall !== false;
   seedEconomyCityObjects(state, hasCityHall);
+  if (opts.withTollSources) seedTollShowcaseSources(state);
   if (hasCityHall) {
     setTaxRateByClass(
       state,
@@ -522,7 +594,7 @@ function populateShowcaseSession(
 }
 
 function createEconomyShowcaseContext(opts: ShowcaseOptions) {
-  const terrain = createZoneShowcaseTerrain(false);
+  const terrain = createEconomyTerrain(Boolean(opts.withTollSources));
   const level = opts.level ?? 4;
   const money = opts.money ?? DEFAULT_MONEY_FEN;
   const session = createCitySimSession({
@@ -536,7 +608,11 @@ function createEconomyShowcaseContext(opts: ShowcaseOptions) {
   });
   populateShowcaseSession(session, opts);
 
-  const economyController = createEconomyController({ session, now: () => GALLERY_FIXED_TIME });
+  const economyController = createEconomyController({
+    session,
+    ...(opts.withTollSources ? { getBorderPorts: () => C2B_BORDER_PORTS } : {}),
+    now: () => GALLERY_FIXED_TIME,
+  });
   const levelController = createLevelController({
     session,
     client: { levelUp: () => Promise.reject(new Error('效果页不发网络请求')) },
@@ -633,6 +709,7 @@ function buildEconomyOverlayScene(
     withCityHall: true,
     ledgerMode: 'positive',
     zoom: variant === 'C2b' ? 0.5 : 0.96,
+    withTollSources: variant === 'C2b',
   });
   const screen = ctx.mount();
   if (variant === 'C2') {

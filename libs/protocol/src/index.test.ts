@@ -6,6 +6,7 @@ import {
   errorCodeSchema,
   gameRequestSchema,
   gameResponseSchema,
+  isSupportedProtocolVersion,
   maintenanceStatusSchema,
   MAX_CITY_NAME_CODE_UNITS,
   MAX_GRAPHEME_CODE_POINTS,
@@ -145,27 +146,40 @@ function buildSlotPreviewResult(): SlotPreviewResult {
   };
 }
 
-describe('游戏协议 v10', () => {
-  it('协议版本为 10、最低兼容版本为 9、隐私版本为 1', () => {
-    expect(PROTOCOL_VERSION).toBe(10);
-    expect(MIN_PROTOCOL_VERSION).toBe(9);
+describe('游戏协议 v11', () => {
+  it('协议版本为 11、最低兼容版本为 10、隐私版本为 1，接受 v10/v11 并拒绝 v9/v12', () => {
+    expect(PROTOCOL_VERSION).toBe(11);
+    expect(MIN_PROTOCOL_VERSION).toBe(10);
     expect(REQUIRED_PRIVACY_VERSION).toBe(1);
     expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(MIN_PROTOCOL_VERSION);
 
-    const legacyV9Ping = { action: 'ping', protocolVersion: 9 };
-    const legacyV9Enter = { action: 'enter', protocolVersion: 9 };
-    const legacyV9CreditList = {
+    expect(isSupportedProtocolVersion(10)).toBe(true);
+    expect(isSupportedProtocolVersion(11)).toBe(true);
+    expect(isSupportedProtocolVersion(9)).toBe(false);
+    expect(isSupportedProtocolVersion(12)).toBe(false);
+    expect(isSupportedProtocolVersion(-1)).toBe(false);
+    expect(isSupportedProtocolVersion(10.5)).toBe(false);
+
+    const legacyV10Ping = { action: 'ping', protocolVersion: 10 };
+    const legacyV10Enter = { action: 'enter', protocolVersion: 10 };
+    const legacyV10CreditList = {
       action: 'credit.list',
-      protocolVersion: 9,
+      protocolVersion: 10,
       cityId: 'p_1_1',
       afterSeq: 0,
     };
-    expect(gameRequestSchema.parse(legacyV9Ping)).toEqual(legacyV9Ping);
-    expect(gameRequestSchema.parse(legacyV9Enter)).toEqual(legacyV9Enter);
-    expect(gameRequestSchema.parse(legacyV9CreditList)).toEqual(legacyV9CreditList);
+    expect(gameRequestSchema.parse(legacyV10Ping)).toEqual(legacyV10Ping);
+    expect(gameRequestSchema.parse(legacyV10Enter)).toEqual(legacyV10Enter);
+    expect(gameRequestSchema.parse(legacyV10CreditList)).toEqual(legacyV10CreditList);
 
-    const outdatedV8Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 8 });
-    expect(outdatedV8Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
+    const outdatedV9Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 9 });
+    expect(outdatedV9Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
+    expect(isSupportedProtocolVersion(outdatedV9Envelope.protocolVersion)).toBe(false);
+
+    const futureV12Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 12 });
+    expect(futureV12Envelope.protocolVersion).toBeGreaterThan(PROTOCOL_VERSION);
+    expect(isSupportedProtocolVersion(futureV12Envelope.protocolVersion)).toBe(false);
+
     expect(requestEnvelopeSchema.safeParse({ action: 'ping', protocolVersion: -1 }).success).toBe(
       false,
     );

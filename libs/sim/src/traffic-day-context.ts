@@ -20,7 +20,7 @@ import type { HomeTrip } from './traffic-demand';
 import { prepareTrafficInputs } from './traffic-inputs';
 import type { ExternalTrip, TrafficInputs } from './traffic-inputs';
 import { trafficZoneOfTile } from './traffic-network';
-import { getFacilityDoor, makeDoor, relateDoors, ZoneCenterPicker } from './traffic-places';
+import { getFacilityDoor, makeExternalDoor, relateDoors, ZoneCenterPicker } from './traffic-places';
 import type { TrafficDoor, TrafficPlaces, ZoneCenters } from './traffic-places';
 import { TRAFFIC_ZONE_COUNT } from './traffic-state';
 import type { DoorTrips, TrafficDayProgress } from './traffic-state';
@@ -157,7 +157,7 @@ function findDoor(
   objectId: number,
   tile: number,
 ): TrafficDoor | undefined {
-  if (objectId === 0) return makeDoor(places.network, tile);
+  if (objectId === 0) return makeExternalDoor(places.network, tile);
   const door = places.doors[lookupBuildingDenseSlot(places.index, objectId)];
   if (door) return door;
   const facility = state.facilities.get(objectId);

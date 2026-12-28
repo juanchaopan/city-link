@@ -17,7 +17,12 @@ import type { BuildingDenseIndex } from './sim-helpers';
 import { ROAD_LAYER_KIND, SIM_MAP_SIZE } from './sim-state';
 import type { CitySimState } from './sim-state';
 import { tileXOf, tileYOf } from './terrain-view';
-import { getTileComponent, getTrafficNetwork, trafficZoneOfTile } from './traffic-network';
+import {
+  findTileLinkPosition,
+  getTileComponent,
+  getTrafficNetwork,
+  trafficZoneOfTile,
+} from './traffic-network';
 import type { TrafficNetwork } from './traffic-network';
 import { TRAFFIC_ZONE_COUNT, TRAFFIC_ZONES_PER_SIDE } from './traffic-state';
 import { finishSteps, forEachInSteps } from './traffic-steps';
@@ -68,6 +73,16 @@ export function makeDoor(network: TrafficNetwork, tile: number): TrafficDoor {
         zone: trafficZoneOfTile(tile),
         component,
       };
+}
+
+/** 给外部车流起止格建门口；地面普通路未命中时允许回退到同格高速路段（供高速边界口出货与过境车流接入）。 */
+export function makeExternalDoor(network: TrafficNetwork, tile: number): TrafficDoor {
+  const pos = findTileLinkPosition(network, tile, true);
+  if (!pos) return { tile: NO_TILE, link: -1, zone: 0, component: -1 };
+  const component = i32At(network.graph.nodeComponent, i32At(network.linkFrom, pos.link));
+  return component < 0
+    ? { tile: NO_TILE, link: -1, zone: 0, component }
+    : { tile, link: pos.link, zone: trafficZoneOfTile(tile), component };
 }
 
 /** 查楼的门口要用的几张表；楼和路都没变时可以一直用。 */
@@ -169,7 +184,9 @@ export function relateDoors(
   if (from.zone === to.zone || from.link === to.link) return 'direct';
   const isAtCenters =
     i32At(centers.component, from.zone) === component &&
-    i32At(centers.component, to.zone) === component;
+    i32At(centers.node, from.zone) >= 0 &&
+    i32At(centers.component, to.zone) === component &&
+    i32At(centers.node, to.zone) >= 0;
   return isAtCenters ? 'cross' : 'direct';
 }
 
@@ -217,8 +234,11 @@ export class ZoneCenterPicker {
     for (const [zone, byComponent] of this.tripsByComponent.entries()) {
       const [busiest] = [...byComponent].sort((a, b) => b[1] - a[1] || a[0] - b[0]);
       if (!busiest) continue;
-      centers.component[zone] = busiest[0];
-      centers.node[zone] = findCenterNode(network, zone, busiest[0]);
+      const centerNode = findCenterNode(network, zone, busiest[0]);
+      if (centerNode >= 0) {
+        centers.component[zone] = busiest[0];
+        centers.node[zone] = centerNode;
+      }
       yield;
     }
     return centers;

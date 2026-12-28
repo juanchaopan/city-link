@@ -14,7 +14,7 @@ export type {
   WorldBorderPairView,
   WorldRepository,
 } from './repository/world-repository';
-export { buildCountryBundle } from './service/world-country';
+export { buildCountryBundle, computeNextRegionSettleAt } from './service/world-country';
 export type {
   NeighborCityInfo,
   NeighborCityLookup,

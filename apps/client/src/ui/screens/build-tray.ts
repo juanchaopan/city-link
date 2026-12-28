@@ -264,18 +264,23 @@ function resolveCardPalette(item: BuildCatalogItem): CardPalette {
 
 function createCatalogCard(
   item: BuildCatalogItem,
+  focused: boolean,
   onPress: (item: BuildCatalogItem, cardCenterLocalX: number) => void,
   onPressHelp?: (item: BuildCatalogItem) => void,
 ): Container {
   const card = new Container();
   card.label = `build-card-${item.id}`;
   const { isMuted, background } = resolveCardPalette(item);
-  const borderColor = isMuted ? color.cardLockedBorder : color.parchmentBorder;
+  const borderColor = focused
+    ? color.goldBright
+    : isMuted
+      ? color.cardLockedBorder
+      : color.parchmentBorder;
 
   const frame = new Graphics()
     .roundRect(0, 0, CARD_WIDTH, CARD_HEIGHT, radius.m)
     .fill(background)
-    .stroke({ color: borderColor, width: 1.8 });
+    .stroke({ color: borderColor, width: focused ? 2.8 : 1.8 });
   const iconX = Math.round((CARD_WIDTH - CARD_ICON_W) / 2);
   frame
     .roundRect(iconX, 8, CARD_ICON_W, CARD_ICON_H, radius.s)
@@ -289,6 +294,13 @@ function createCatalogCard(
   }
   if (!item.unlocked) drawLockIcon(frame, CARD_WIDTH / 2, 28, 1.1);
   card.addChild(frame);
+  if (focused) {
+    const ring = new Graphics()
+      .roundRect(-2, -2, CARD_WIDTH + 4, CARD_HEIGHT + 4, radius.m + 2)
+      .stroke({ color: color.starGold, width: 2.4 });
+    ring.label = `build-card-focus-${item.id}`;
+    card.addChild(ring);
+  }
 
   const nameText = createText(
     item.name,
@@ -451,6 +463,7 @@ function bindCardRowHorizontalScroll(
 function renderTrayCards(params: {
   readonly cardTrack: Container;
   readonly items: readonly BuildCatalogItem[];
+  readonly focusedItemId: string | null;
   readonly bounds: { readonly x: number; readonly width: number };
   readonly innerW: number;
   readonly scroll: TrayScrollState;
@@ -458,11 +471,12 @@ function renderTrayCards(params: {
   readonly onShowTooltip: (message: string, hasLock: boolean, anchorX: number) => void;
   readonly onClearTooltip: () => void;
 }): void {
-  const { cardTrack, items, bounds, innerW, scroll, callbacks } = params;
+  const { cardTrack, items, focusedItemId, bounds, innerW, scroll, callbacks } = params;
   for (const child of cardTrack.removeChildren()) child.destroy({ children: true });
   items.forEach((item, idx) => {
     const card = createCatalogCard(
       item,
+      focusedItemId === item.id,
       (pressedItem, centerLocalX) => {
         const anchorX = bounds.x + TRAY_PAD_X + centerLocalX + scroll.scrollX;
         if (!pressedItem.unlocked) {
@@ -484,7 +498,13 @@ function renderTrayCards(params: {
 
   const contentW = items.length > 0 ? items.length * CARD_WIDTH + (items.length - 1) * CARD_GAP : 0;
   scroll.maxScrollX = Math.max(0, contentW - innerW);
-  scroll.scrollX = Math.max(-scroll.maxScrollX, Math.min(0, scroll.scrollX));
+  const focusIdx = focusedItemId ? items.findIndex((item) => item.id === focusedItemId) : -1;
+  if (focusIdx >= 0 && scroll.maxScrollX > 0) {
+    const targetLeft = focusIdx * (CARD_WIDTH + CARD_GAP) - Math.round((innerW - CARD_WIDTH) / 2);
+    scroll.scrollX = Math.max(-scroll.maxScrollX, Math.min(0, -targetLeft));
+  } else {
+    scroll.scrollX = Math.max(-scroll.maxScrollX, Math.min(0, scroll.scrollX));
+  }
   cardTrack.x = Math.round(scroll.scrollX);
 }
 
@@ -593,6 +613,7 @@ export function createBuildTray(
     renderTrayCards({
       cardTrack,
       items: snapshot.catalogByCategory[snapshot.selectedCategory],
+      focusedItemId: snapshot.focusedCatalogItemId,
       bounds,
       innerW,
       scroll,

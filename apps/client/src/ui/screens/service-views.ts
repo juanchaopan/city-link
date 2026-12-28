@@ -3,7 +3,11 @@
 import type { CityWasteStatus } from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
-import type { DataViewMode, ServiceViewSubMode } from '../../game/build-catalog';
+import type {
+  DataViewMode,
+  FreightViewSubMode,
+  ServiceViewSubMode,
+} from '../../game/build-catalog';
 import type { TrafficSubMode } from '../../render/traffic-overlay';
 import { createTopBarBackButton, resolveTopBarY } from '../components';
 import { createText } from '../text';
@@ -14,9 +18,16 @@ import {
   createWasteRateBar,
   type DataViewLegendTarget,
 } from './data-view-legend';
-import { createDataViewTabRow, SERVICE_TABS, TAB_DIAMETER, TRAFFIC_TABS } from './data-view-tabs';
+import {
+  createDataViewTabRow,
+  FREIGHT_TABS,
+  SERVICE_TABS,
+  TAB_DIAMETER,
+  TRAFFIC_TABS,
+} from './data-view-tabs';
 import {
   drawCommuteClockCarIcon,
+  drawFreightBoxIcon,
   drawMetroIcon,
   drawPillarHallIcon,
   drawTreeIcon,
@@ -31,7 +42,7 @@ const { color, fontSize, size, space } = tokens;
 export type ActiveServiceDataViewMode = Exclude<DataViewMode, 'none' | 'population'>;
 
 /** 进入数据视图的来源层，用于左上角返回准确回到上一层。 */
-export type DataViewEntrySource = 'c3' | 'c4' | 'view-tray' | 'map';
+export type DataViewEntrySource = 'c3' | 'c4' | 'view-tray' | 'e2' | 'map';
 
 interface ViewTitle {
   readonly text: string;
@@ -76,6 +87,12 @@ const VIEW_TITLES: Readonly<Record<ActiveServiceDataViewMode, ViewTitle>> = {
       drawMetroIcon(g, cx, cy + 0.5, 0.95);
     },
   },
+  freight: {
+    text: '货运',
+    drawIcon: (g, cx, cy) => {
+      drawFreightBoxIcon(g, cx, cy, 0.96);
+    },
+  },
 };
 
 export interface ServiceViewCallbacks {
@@ -83,6 +100,7 @@ export interface ServiceViewCallbacks {
   readonly onPressTitlePill: () => void;
   readonly onSelectServiceSubMode: (subMode: ServiceViewSubMode) => void;
   readonly onSelectTrafficSubMode?: (subMode: TrafficSubMode) => void;
+  readonly onSelectFreightSubMode?: (subMode: FreightViewSubMode) => void;
   readonly onLockedSubMode?: (requiredLevel: number) => void;
 }
 
@@ -91,6 +109,8 @@ export interface ServiceViewUpdateParams {
   readonly serviceSubMode: ServiceViewSubMode;
   /** 不写就是“全部”。 */
   readonly trafficSubMode?: TrafficSubMode;
+  /** F7 货运分项；不写就是“全部”。 */
+  readonly freightSubMode?: FreightViewSubMode;
   readonly cityLevel: number;
   readonly wasteStatus: CityWasteStatus;
 }
@@ -169,6 +189,16 @@ function createTabRow(
       },
     });
   }
+  if (params.mode === 'freight') {
+    return createDataViewTabRow({
+      ...shared,
+      tabs: FREIGHT_TABS,
+      selected: params.freightSubMode ?? 'all',
+      onSelect: (subMode) => {
+        callbacks.onSelectFreightSubMode?.(subMode);
+      },
+    });
+  }
   return null;
 }
 
@@ -179,6 +209,7 @@ function buildRenderKey(params: ServiceViewUpdateParams): string {
     params.mode,
     params.serviceSubMode,
     params.trafficSubMode,
+    params.freightSubMode,
     params.cityLevel,
     wasteStatus.handlingRateBps,
     wasteStatus.handledPopulation,

@@ -10,7 +10,12 @@ import {
   SIM_MAP_SIZE,
   type VerifiedCityState,
 } from '@city-link/sim';
-import { resolveAdjacentSlotEdge, type SlotDoc, type WorldService } from '../../world';
+import {
+  resolveAdjacentSlotEdge,
+  type RegionNeighborSlot,
+  type SlotDoc,
+  type WorldService,
+} from '../../world';
 import type {
   BorderPairDoc,
   CityDoc,
@@ -43,6 +48,7 @@ export interface SyncAttemptBorderCache {
   readonly pairCache: Map<string, BorderPairDoc | null>;
   loadCityBorderPairs(): Promise<BorderPairDoc[]>;
   findBorderPair(pairId: string): Promise<BorderPairDoc | null>;
+  loadRegionNeighborSlots(slotId: string): Promise<RegionNeighborSlot[]>;
 }
 
 export interface AllowedBorderTileBundle {
@@ -57,13 +63,15 @@ const EMPTY_TILE_BUNDLE: AllowedBorderTileBundle = {
   allTiles: undefined,
 };
 
-/** 创建单次同步尝试内共享的边界缓存，避免第 4 步前置校验与第 7 步重复查询数据库。 */
+/** 创建单次同步尝试内共享的边界缓存，避免第 4 步前置校验、第 7 步重判与摘要构建重复查询数据库。 */
 export function createSyncAttemptBorderCache(
   repository: CityRepository,
+  world: WorldService,
   cityId: string,
 ): SyncAttemptBorderCache {
   let pairsPromise: Promise<BorderPairDoc[]> | undefined;
   const pairCache = new Map<string, BorderPairDoc | null>();
+  const regionNeighborSlotsCache = new Map<string, Promise<RegionNeighborSlot[]>>();
   return {
     neighborSlotCache: new Map<string, SlotDoc | null>(),
     neighborVerifiedCache: new Map<string, VerifiedCityState>(),
@@ -80,6 +88,14 @@ export function createSyncAttemptBorderCache(
       const pair = await repository.findBorderPairById(pairId);
       pairCache.set(pairId, pair);
       return pair;
+    },
+    loadRegionNeighborSlots(slotId: string) {
+      let promise = regionNeighborSlotsCache.get(slotId);
+      if (!promise) {
+        promise = world.getRegionNeighborSlots(slotId);
+        regionNeighborSlotsCache.set(slotId, promise);
+      }
+      return promise;
     },
   };
 }

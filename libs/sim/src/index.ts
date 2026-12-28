@@ -193,14 +193,18 @@ export {
   getTileSlopeVector,
   hasForestAt,
   isClearedForestBit,
+  isCoastalTerrain,
   isCutAndFillSlope,
   isFlatTile,
   isInTerrainBounds,
   isLakeOrSeaAt,
   isLakeOrSeaSurface,
+  isNavigableRiverAt,
   isRiverAt,
   isRiverSurface,
   isSaddleTile,
+  isSeaAt,
+  isSeaSurface,
   isSlopeTile,
   isTerrainSurfaceForest,
   isWaterAt,
@@ -336,6 +340,7 @@ export {
   createFacilityTerrainBatchCache,
   getFacilitySpec,
   getPublicServiceBudgetGroup,
+  getTransportHubUniqueGroup,
   getUtilityResourceCategory,
   hasCentralParkEmptyLand,
   isFacilityClimateAllowed,
@@ -347,8 +352,10 @@ export {
   measureConnectedLakeArea,
   normalizeFacilitySubtype,
   normalizePublicServiceSubtype,
+  normalizeTransportHubSubtype,
   normalizeUtilityPlantSubtype,
   PUBLIC_SERVICE_SUBTYPE_MAP,
+  TRANSPORT_HUB_SUBTYPE_MAP,
   UTILITY_PLANT_SUBTYPE_MAP,
   validateFacilityTerrain,
 } from './facility-catalog';
@@ -362,6 +369,8 @@ export type {
   FacilityTerrainRule,
   ParkVariant,
   PublicServiceKey,
+  TransportHubKey,
+  TransportHubUniqueGroup,
   UtilityPlantKey,
   UtilityResourceCategory,
   WasteSiteVariant,
@@ -372,6 +381,7 @@ export {
   commitFacilityDemolish,
   commitPlaceFacility,
   estimateFacilityDemolishImpact,
+  findExistingHubInGroup,
   previewFacilityBrush,
   previewFacilityDemolish,
   previewPlaceFacility,
@@ -766,7 +776,9 @@ export type {
 export {
   createEmptyVerifiedState,
   decodeVerifiedState,
+  deriveMaxSaleCapsFromHistory,
   encodeVerifiedState,
+  recordRegionResultIntoSaleCapHistory,
   VERIFIED_DATA_VERSION,
   VERIFIED_HEADER_BYTES,
 } from './verified-codec';
@@ -775,6 +787,7 @@ export type {
   VerifiedFacilityUpgradeRollback,
   VerifiedPort,
   VerifiedPortSide,
+  VerifiedSaleCapHistoryEntry,
   VerifiedSaleCaps,
   VerifiedTotals,
   VerifiedZoneTileCounts,
@@ -799,7 +812,12 @@ export {
   MAX_INCOMING_ZONE_PATCH_TILES,
 } from './sync-costs';
 export type { AppliedZoneChanges, BudgetByService, PolicyTier } from './sync-costs';
-export { computeBuildingDailySupply, computeVerifiedSupply } from './verified-supply';
+export {
+  computeBuildingDailySupply,
+  computeMaxLocalDemandByCategory,
+  computeMinExportSupply,
+  computeVerifiedSupply,
+} from './verified-supply';
 export {
   classifyFacilityMutation,
   computeFacilityMutationCost,
@@ -874,6 +892,7 @@ export {
   evaluateSplitStrikes,
   findMainRoadComponents,
   findMainRoadComponentsFromState,
+  forEachFacilityContactTile,
   isBorderUpgradeNotDemolish,
 } from './border-connectivity';
 export type {
@@ -919,6 +938,72 @@ export type {
   InitialDeadlineResult,
   NeighborRequestInput,
 } from './border-deadline';
+
+export {
+  decodeSaleCapHistorySection,
+  decodeTradeDeliveredSection,
+  encodeSaleCapHistorySection,
+  encodeTradeDeliveredSection,
+} from './codec-trade';
+export type { DerivedSaleCaps } from './codec-trade';
+export {
+  computeClientThroughRouteCongestion,
+  computeVerifiedThroughRoutes,
+  formatBorderPortKey,
+  formatHubPortKey,
+} from './through-routes';
+export type {
+  ThroughRouteBorderPort,
+  VerifiedStateForThroughRoutes,
+  VerifiedThroughRouteEntry,
+  VerifiedThroughRoutesResult,
+} from './through-routes';
+export {
+  createFreightRoutingContext,
+  findBestExportPath,
+  findBestRegionalPath,
+  listDirectLandNeighborIds,
+  listWaterwayConnectedPairs,
+  partitionRegionalComponents,
+} from './trade-routing';
+export type { FreightRoutingContext } from './trade-routing';
+export {
+  aggregateNationalDemand,
+  computeDefaultForeignMarket,
+  settleRegionTrade,
+} from './trade-settlement';
+export type {
+  DefaultForeignMarketResult,
+  ForeignMarketCategoryCap,
+  NationalTargetRegionInfo,
+  RegionDemandAllocation,
+  RegionNationalSummaryInput,
+  RegionSettlementInput,
+  RegionSettlementLinks,
+  RegionSettlementResult,
+  ResolvedFreightPath,
+  RouteEndpointPort,
+  RouteTransitHop,
+  SettledCityResult,
+  SettlementBorderPairInput,
+  SettlementCityInput,
+  SettlementHubFacility,
+  SettlementHubSubtype,
+  SettlementRewardAttraction,
+  SettlementRiverSlotEntry,
+  SettlementThroughRoute,
+} from './trade-settlement';
+export {
+  applyDeliveredRegionResult,
+  cloneTradeDeliveredState,
+  computeSmoothedExternalSaleRates,
+  createEmptyTradeDeliveredState,
+  getDeliveredVisitors,
+  hasDeliveredTradeRates,
+} from './trade-smoothing';
+export type { TradeDeliveredHistoryEntry, TradeDeliveredState } from './trade-smoothing';
+export { buildTradeFreightExternalTrips } from './trade-traffic';
+export type { BorderPortTileLookup } from './trade-traffic';
 
 /** 客户端同步操作日志的周期（毫秒）。 */
 export const SYNC_INTERVAL_MS = DEFAULT_BALANCE_CONFIG.time.syncIntervalSec * 1_000;

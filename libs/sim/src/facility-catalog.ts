@@ -17,8 +17,10 @@ import type {
 import {
   decodeTerrainWater,
   getTileCorners,
+  isCoastalTerrain,
   isFlatTile,
   isInTerrainBounds,
+  isNavigableRiverAt,
   isWaterAt,
   isWaterSurface,
   TERRAIN_SURFACE,
@@ -32,12 +34,23 @@ export type PublicServiceKey = keyof BalanceConfig['money']['publicServices'];
 /** 六类水电燃气厂的规范键名。 */
 export type UtilityPlantKey = keyof BalanceConfig['money']['utilities'];
 
+/** 四类交通枢纽的规范键名。 */
+export type TransportHubKey = keyof BalanceConfig['money']['hubs'];
+
+/** 交通枢纽单城上限分组键（国内/国际机场共用 airport 组）。 */
+export type TransportHubUniqueGroup = 'riverPort' | 'airport' | 'internationalPort';
+
 /** 水电燃气三类公用事业资源分类。 */
 export type UtilityResourceCategory = 'water' | 'power' | 'gas';
 
 /** 设施地形校验规则联合类型。 */
 export type FacilityTerrainRule =
-  'flat_land' | 'adjacent_water' | 'hill_or_adjacent_sea' | Exclude<RewardTerrainCondition, 'none'>;
+  | 'flat_land'
+  | 'adjacent_water'
+  | 'adjacent_navigable_river'
+  | 'adjacent_sea'
+  | 'hill_or_adjacent_sea'
+  | Exclude<RewardTerrainCondition, 'none'>;
 
 /** 设施矩形占地输入。 */
 export interface FacilityFootprintRect {
@@ -54,6 +67,9 @@ export type FacilityTerrainErrorCode =
   | 'NOT_FLAT'
   | 'HEIGHT_MISMATCH'
   | 'NEEDS_WATER_ADJACENT'
+  | 'NEEDS_NAVIGABLE_RIVER'
+  | 'NEEDS_COASTAL_CITY'
+  | 'NEEDS_SEA'
   | 'NEEDS_HILL_OR_SEA'
   | 'NEEDS_RIVER_OR_LAKE'
   | 'NEEDS_RIVER_LAKE_OR_MOUNTAIN'
@@ -111,8 +127,12 @@ export interface FacilitySpec {
   readonly terrainRule: FacilityTerrainRule;
   /** 是否允许落在旧楼上走 120 秒征收（中央公园为 `false`）。 */
   readonly allowExpropriate: boolean;
-  /** 每座城市允许建造数量上限（奖励建筑为 1，其余为 `null`）。 */
+  /** 每座城市允许建造数量上限（奖励建筑与交通枢纽为 1，其余为 `null`）。 */
   readonly maxCountPerCity: number | null;
+  /** 是否硬性要求矩形外围至少 1 格与在用道路共边（4 类交通枢纽为 `true`）。 */
+  readonly requiresRoadAdjacency?: boolean;
+  /** 交通枢纽单城上限分组键（国内/国际机场共享 `airport` 组）。 */
+  readonly hubUniqueGroup?: TransportHubUniqueGroup;
   readonly coverageRadius?: number;
   readonly budgetGroup?: keyof BudgetByService;
   readonly utilityCategory?: UtilityResourceCategory;
@@ -169,6 +189,64 @@ export const UTILITY_PLANT_SUBTYPE_MAP: ReadonlyMap<string, UtilityPlantKey> = n
 
 const WASTE_SITE_ALIASES = new Set(['waste_site', 'wasteLand', 'waste_land', 'waste']);
 const PARK_ALIASES = new Set(['park', 'small_park', 'plaza']);
+
+/** 四类交通枢纽别名映射表（规范名 + snake_case 兼容别名）。 */
+export const TRANSPORT_HUB_SUBTYPE_MAP: ReadonlyMap<string, TransportHubKey> = new Map([
+  ['riverPort', 'riverPort'],
+  ['river_port', 'riverPort'],
+  ['domesticAirport', 'domesticAirport'],
+  ['domestic_airport', 'domesticAirport'],
+  ['internationalAirport', 'internationalAirport'],
+  ['international_airport', 'internationalAirport'],
+  ['internationalPort', 'internationalPort'],
+  ['international_port', 'internationalPort'],
+]);
+
+interface TransportHubMeta {
+  readonly name: string;
+  readonly level: number;
+  readonly unlockLevel: number;
+  readonly terrainRule: FacilityTerrainRule;
+  readonly uniqueGroup: TransportHubUniqueGroup;
+}
+
+const TRANSPORT_HUB_META: Readonly<Record<TransportHubKey, TransportHubMeta>> = {
+  riverPort: {
+    name: '内河码头',
+    level: 1,
+    unlockLevel: 2,
+    terrainRule: 'adjacent_navigable_river',
+    uniqueGroup: 'riverPort',
+  },
+  domesticAirport: {
+    name: '国内机场',
+    level: 1,
+    unlockLevel: 8,
+    terrainRule: 'flat_land',
+    uniqueGroup: 'airport',
+  },
+  internationalAirport: {
+    name: '国际机场',
+    level: 2,
+    unlockLevel: 9,
+    terrainRule: 'flat_land',
+    uniqueGroup: 'airport',
+  },
+  internationalPort: {
+    name: '国际港',
+    level: 1,
+    unlockLevel: 10,
+    terrainRule: 'adjacent_sea',
+    uniqueGroup: 'internationalPort',
+  },
+};
+
+const TRANSPORT_HUB_KEYS: readonly TransportHubKey[] = [
+  'riverPort',
+  'domesticAirport',
+  'internationalAirport',
+  'internationalPort',
+];
 
 interface PublicServiceMeta {
   readonly name: string;
@@ -257,6 +335,22 @@ export function normalizeUtilityPlantSubtype(subtype: string): UtilityPlantKey |
   return UTILITY_PLANT_SUBTYPE_MAP.get(subtype);
 }
 
+/** 将交通枢纽 subtype（含兼容别名与历史 `airport` 写法）归一化为规范键名。 */
+export function normalizeTransportHubSubtype(
+  subtype: string,
+  level = 1,
+): TransportHubKey | undefined {
+  if (subtype === 'airport') {
+    return level >= 2 ? 'internationalAirport' : 'domesticAirport';
+  }
+  return TRANSPORT_HUB_SUBTYPE_MAP.get(subtype);
+}
+
+/** 查询交通枢纽所属的单城上限分组。 */
+export function getTransportHubUniqueGroup(key: TransportHubKey): TransportHubUniqueGroup {
+  return TRANSPORT_HUB_META[key].uniqueGroup;
+}
+
 /** 查询公共服务所属的四类独立预算分组。 */
 export function getPublicServiceBudgetGroup(key: PublicServiceKey): keyof BudgetByService {
   return PUBLIC_SERVICE_META[key].budgetGroup;
@@ -267,26 +361,25 @@ export function getUtilityResourceCategory(key: UtilityPlantKey): UtilityResourc
   return UTILITY_PLANT_META[key].category;
 }
 
+const SUBTYPE_NORMALIZERS: Readonly<
+  Partial<Record<FacilityKind, (subtype: string, config: BalanceConfig) => string | undefined>>
+> = {
+  public_service: (subtype) => normalizePublicServiceSubtype(subtype),
+  utility_plant: (subtype) => normalizeUtilityPlantSubtype(subtype),
+  waste_site: (subtype) => (WASTE_SITE_ALIASES.has(subtype) ? 'waste_site' : undefined),
+  park: (subtype) => (PARK_ALIASES.has(subtype) ? 'park' : undefined),
+  transport_facility: (subtype) => normalizeTransportHubSubtype(subtype),
+  reward_building: (subtype, config) =>
+    config.map.rewardBuildings.some((item) => item.id === subtype) ? subtype : undefined,
+};
+
 /** 将任意设施 kind + subtype 归一化为规范 subtype 标识；未知返回 undefined。 */
 export function normalizeFacilitySubtype(
   kind: FacilityKind,
   subtype: string,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): string | undefined {
-  switch (kind) {
-    case 'public_service':
-      return normalizePublicServiceSubtype(subtype);
-    case 'utility_plant':
-      return normalizeUtilityPlantSubtype(subtype);
-    case 'waste_site':
-      return WASTE_SITE_ALIASES.has(subtype) ? 'waste_site' : undefined;
-    case 'park':
-      return PARK_ALIASES.has(subtype) ? 'park' : undefined;
-    case 'reward_building':
-      return config.map.rewardBuildings.some((item) => item.id === subtype) ? subtype : undefined;
-    default:
-      return undefined;
-  }
+  return SUBTYPE_NORMALIZERS[kind]?.(subtype, config);
 }
 
 function buildPublicServiceSpec(key: PublicServiceKey, config: BalanceConfig): FacilitySpec {
@@ -389,6 +482,29 @@ function buildParkSpec(config: BalanceConfig): FacilitySpec {
   };
 }
 
+function buildTransportHubSpec(key: TransportHubKey, config: BalanceConfig): FacilitySpec {
+  const meta = TRANSPORT_HUB_META[key];
+  const cost = config.money.hubs[key];
+  return {
+    kind: 'transport_facility',
+    canonicalSubtype: key,
+    name: meta.name,
+    level: meta.level,
+    unlockLevel: meta.unlockLevel,
+    footprint: config.map.transportFootprints[key],
+    buildCost: cost.buildCost,
+    dailyMaintenance: cost.dailyMaintenance,
+    perCoveredPopDailyMaintenance: 0,
+    constructionSec: config.time.constructionSec[key],
+    climate: 'all',
+    terrainRule: meta.terrainRule,
+    allowExpropriate: true,
+    maxCountPerCity: 1,
+    requiresRoadAdjacency: true,
+    hubUniqueGroup: meta.uniqueGroup,
+  };
+}
+
 function getRewardDurationSec(unlockLevel: number, config: BalanceConfig): number {
   const sec = config.time.constructionSec;
   if (unlockLevel <= 4) return sec.rewardLevel2To4;
@@ -437,6 +553,10 @@ const FACILITY_SPEC_RESOLVERS: Readonly<Partial<Record<FacilityKind, FacilitySpe
     WASTE_SITE_ALIASES.has(subtype) ? buildWasteSiteSpec(config) : undefined,
   park: (subtype, _level, config) =>
     PARK_ALIASES.has(subtype) ? buildParkSpec(config) : undefined,
+  transport_facility: (subtype, level, config) => {
+    const key = normalizeTransportHubSubtype(subtype, level);
+    return key ? buildTransportHubSpec(key, config) : undefined;
+  },
   reward_building: (subtype, _level, config) => {
     const reward = config.map.rewardBuildings.find((item) => item.id === subtype);
     return reward ? buildRewardSpec(reward, config) : undefined;
@@ -470,6 +590,9 @@ export function listCatalogFacilities(
   }
   items.push(buildWasteSiteSpec(config));
   items.push(buildParkSpec(config));
+  for (const key of TRANSPORT_HUB_KEYS) {
+    items.push(buildTransportHubSpec(key, config));
+  }
   for (const reward of config.map.rewardBuildings) {
     items.push(buildRewardSpec(reward, config));
   }
@@ -770,6 +893,28 @@ const FLAT_RULE_CHECKERS: Readonly<Record<FlatTerrainRule, FlatRuleChecker>> = {
       flatHeight,
       'NEEDS_WATER_ADJACENT',
     ),
+  adjacent_navigable_river: (terrain, rect, flatHeight) =>
+    flatResult(
+      somePerimeterTile(terrain, rect, (nx, ny) =>
+        isNavigableRiverAt(terrain, tileIndexOf(nx, ny, terrain.size)),
+      ),
+      flatHeight,
+      'NEEDS_NAVIGABLE_RIVER',
+    ),
+  adjacent_sea: (terrain, rect, flatHeight) => {
+    if (!isCoastalTerrain(terrain)) {
+      return { ok: false, errorCode: 'NEEDS_COASTAL_CITY', flatHeight };
+    }
+    return flatResult(
+      somePerimeterTile(
+        terrain,
+        rect,
+        (_x, _y, s) => decodeTerrainWater(s) === TERRAIN_SURFACE.SEA,
+      ),
+      flatHeight,
+      'NEEDS_SEA',
+    );
+  },
   hill_or_adjacent_sea: (terrain, rect, flatHeight) =>
     flatResult(
       flatHeight >= 1 ||

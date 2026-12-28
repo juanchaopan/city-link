@@ -26,7 +26,11 @@ import {
   applyBorderPairMutationInCloudbase,
   beginCityEndInCloudbase,
   cancelBorderConstructionInCloudbase,
+  countActiveCitiesWithForeignGatewayInCloudbase,
+  incrementCityTollPendingInCloudbase,
   listBorderPairsByCityInCloudbase,
+  listBorderPairsByRegionInCloudbase,
+  listCitySummariesByRegionInCloudbase,
   listDueBorderPairsInCloudbase,
   listRunningBorderPairsInCloudbase,
   markBorderPortNotifiedInCloudbase,
@@ -660,5 +664,13 @@ export function createCloudbaseCityRepository(): CityRepository {
     upgradeCityLevelTransaction: (input) => upgradeCityLevelInCloudbase(getDatabase(), input),
     incrementCityMailVersion: (cityId) =>
       incrementCityMailVersionInCloudbase(getDatabase(), cityId),
+    listCitySummariesByRegion: (regionId) =>
+      listCitySummariesByRegionInCloudbase(getDatabase(), regionId),
+    listBorderPairsByRegion: (regionId) =>
+      listBorderPairsByRegionInCloudbase(getDatabase(), regionId),
+    incrementCityTollPending: (cityId, deltaAmount, gameDate) =>
+      incrementCityTollPendingInCloudbase(getDatabase(), cityId, deltaAmount, gameDate),
+    countActiveCitiesWithForeignGateway: (regionIds) =>
+      countActiveCitiesWithForeignGatewayInCloudbase(getDatabase(), regionIds),
   };
 }

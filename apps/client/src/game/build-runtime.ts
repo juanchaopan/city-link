@@ -3,6 +3,7 @@
 import type { DensityTier } from '@city-link/protocol';
 import {
   type BusLinePreview,
+  type CitySimState,
   type ClearForestPreview,
   type DemolishPreview,
   type FacilityBrushPreview,
@@ -119,12 +120,14 @@ export interface BuildRuntime extends BuildDraftState {
   version: number;
   mode: BuildInteractionMode;
   selectedCategory: BuildCategoryId;
+  focusedCatalogItemId: string | null;
   activeTool: ActiveBuildTool | null;
   savedDataViewBeforeBuild: ActiveDataViewState | null;
   highwayElevated: boolean;
   interchangeTemplate: InterchangeTemplateKind;
   zoneDensityCap: DensityTier;
   facilityHighlightViewport: TileViewportBounds | null;
+  cachedHighlightState: CitySimState | null;
   cachedHighlightTiles: readonly number[];
   cachedHighlightKey: string;
   activeUndo: StoredUndoEntry | null;

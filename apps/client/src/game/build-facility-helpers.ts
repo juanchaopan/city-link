@@ -1,18 +1,25 @@
 import {
   type BalanceConfig,
   type CitySimState,
+  createFacilityTerrainBatchCache,
   type DemolishPreview,
   type FacilityBrushPreview,
   type FacilityDemolishPreview,
   type FacilityFootprintRect,
   type FacilitySpec,
   type FacilitySyncDelta,
+  type FacilityTerrainBatchCache,
   type FacilityUndoRecord,
+  findExistingHubInGroup,
   getRailNetwork,
   hasCentralParkEmptyLand,
+  isCoastalTerrain,
+  isFacilityConnectedToRoad,
   isFlatTile,
   isWaterAt,
+  normalizeTransportHubSubtype,
   type PlaceFacilityPreview,
+  previewPlaceFacility,
   type RailStationKind,
   SIM_MAP_SIZE,
   type SimTerrainView,
@@ -203,21 +210,135 @@ function hasAnyRoadOrRailInRect(state: CitySimState, rect: FacilityFootprintRect
   );
 }
 
-function isSpecialAnchorValid(
+function isSpecialAnchorValid(params: {
+  readonly state: CitySimState;
+  readonly terrain: SimTerrainView;
+  readonly spec: FacilitySpec;
+  readonly rect: FacilityFootprintRect;
+  readonly config: BalanceConfig;
+  readonly terrainCache: FacilityTerrainBatchCache;
+}): boolean {
+  const { state, terrain, spec, rect, config, terrainCache } = params;
+  if (hasAnyRoadOrRailInRect(state, rect)) return false;
+  if (!validateFacilityTerrain(terrain, rect, spec.terrainRule, config, terrainCache).ok) {
+    return false;
+  }
+  return spec.terrainRule !== 'empty_land_no_expropriate' || hasCentralParkEmptyLand(state, rect);
+}
+
+function intersectAirportUpgradeBounds(
+  existing: FacilityFootprintRect,
+  fp: { readonly width: number; readonly depth: number },
+  base: TileViewportBounds,
+): TileViewportBounds | null {
+  const minX = Math.max(base.minX, existing.anchorX - (fp.width - 1));
+  const maxX = Math.min(base.maxX, existing.anchorX + existing.width - 1);
+  const minY = Math.max(base.minY, existing.anchorY - (fp.depth - 1));
+  const maxY = Math.min(base.maxY, existing.anchorY + existing.depth - 1);
+  return minX <= maxX && minY <= maxY ? { minX, maxX, minY, maxY } : null;
+}
+
+function resolveTransportHubAnchorBounds(
+  state: CitySimState,
+  spec: FacilitySpec,
+  clamped: TileViewportBounds,
+): TileViewportBounds | null {
+  const fp = spec.footprint ?? { width: 1, depth: 1 };
+  const base: TileViewportBounds = {
+    minX: clamped.minX,
+    maxX: Math.min(clamped.maxX, SIM_MAP_SIZE - fp.width),
+    minY: clamped.minY,
+    maxY: Math.min(clamped.maxY, SIM_MAP_SIZE - fp.depth),
+  };
+  if (base.minX > base.maxX || base.minY > base.maxY) return null;
+  if (!spec.hubUniqueGroup) return base;
+
+  const existing = findExistingHubInGroup(state, spec.hubUniqueGroup);
+  if (!existing) return base;
+  const canUpgradeDomestic =
+    spec.canonicalSubtype === 'internationalAirport' &&
+    normalizeTransportHubSubtype(existing.subtype, existing.level) === 'domesticAirport' &&
+    existing.status === 'active';
+  return canUpgradeDomestic ? intersectAirportUpgradeBounds(existing, fp, base) : null;
+}
+
+function canPlaceTransportHubAt(params: {
+  readonly state: CitySimState;
+  readonly terrain: SimTerrainView;
+  readonly spec: FacilitySpec;
+  readonly rect: FacilityFootprintRect;
+  readonly config: BalanceConfig;
+  readonly terrainCache: FacilityTerrainBatchCache;
+}): boolean {
+  const { state, terrain, spec, rect, config, terrainCache } = params;
+  const idx = tileIndexOf(rect.anchorX, rect.anchorY, SIM_MAP_SIZE);
+  if (isWaterAt(terrain, idx) || !isFlatTile(terrain, rect.anchorX, rect.anchorY)) return false;
+  if (hasAnyRoadOrRailInRect(state, rect)) return false;
+  if (!isFacilityConnectedToRoad(state, rect, config)) return false;
+  if (!validateFacilityTerrain(terrain, rect, spec.terrainRule, config, terrainCache).ok) {
+    return false;
+  }
+  return previewPlaceFacility(
+    state,
+    terrain,
+    {
+      kind: 'transport_facility',
+      subtype: spec.canonicalSubtype,
+      level: spec.level,
+      anchorX: rect.anchorX,
+      anchorY: rect.anchorY,
+      cityClimate: 'temperate',
+    },
+    config,
+  ).valid;
+}
+
+function isHubEligibleForHighlight(
   state: CitySimState,
   terrain: SimTerrainView,
   spec: FacilitySpec,
-  rect: FacilityFootprintRect,
-  config: BalanceConfig,
 ): boolean {
-  if (hasAnyRoadOrRailInRect(state, rect)) return false;
-  if (!validateFacilityTerrain(terrain, rect, spec.terrainRule, config).ok) return false;
-  return spec.terrainRule !== 'empty_land_no_expropriate' || hasCentralParkEmptyLand(state, rect);
+  if (state.level < spec.unlockLevel) return false;
+  return spec.canonicalSubtype !== 'internationalPort' || isCoastalTerrain(terrain);
+}
+
+/** 交通枢纽合法落点采样：先用平地/贴路/地形批量缓存预筛，再对候选格调用 `previewPlaceFacility` 终审。 */
+function collectValidTransportHubTiles(
+  state: CitySimState,
+  terrain: SimTerrainView,
+  spec: FacilitySpec,
+  clamped: TileViewportBounds,
+  config: BalanceConfig,
+): number[] {
+  if (!isHubEligibleForHighlight(state, terrain, spec)) return [];
+  const scan = resolveTransportHubAnchorBounds(state, spec, clamped);
+  if (!scan) return [];
+  const fp = spec.footprint ?? { width: 1, depth: 1 };
+  const terrainCache = createFacilityTerrainBatchCache();
+  const tiles = new Set<number>();
+
+  for (let y = scan.minY; y <= scan.maxY; y += 1) {
+    if (tiles.size >= MAX_HIGHLIGHT_TILES) break;
+    for (let x = scan.minX; x <= scan.maxX; x += 1) {
+      if (tiles.size >= MAX_HIGHLIGHT_TILES) break;
+      const rect: FacilityFootprintRect = {
+        anchorX: x,
+        anchorY: y,
+        width: fp.width,
+        depth: fp.depth,
+      };
+      if (canPlaceTransportHubAt({ state, terrain, spec, rect, config, terrainCache })) {
+        addRectTilesToSet(tiles, rect);
+      }
+    }
+  }
+  return Array.from(tiles).sort((a, b) => a - b);
 }
 
 /**
  * 按视口范围采样当前设施的合法发亮格列表（D6 / D15）：
- * 水厂仅水边格、风电仅丘陵/海边格、湿地/温泉/雪山/古镇/海滨仅满足条件格、中央公园仅纯空地。
+ * 水厂仅水边格、风电仅丘陵/海边格、码头仅通航河边+贴路、国际港仅沿海海边+贴路、
+ * 机场平地+贴路（含国际机场覆盖国内机场）、湿地/温泉/雪山/古镇/海滨仅满足条件格、中央公园仅纯空地。
  */
 export function collectValidFacilityTerrainTiles(
   state: CitySimState,
@@ -227,18 +348,22 @@ export function collectValidFacilityTerrainTiles(
   config: BalanceConfig,
 ): number[] {
   const clamped = clampHighlightBounds(bounds);
+  if (spec.kind === 'transport_facility') {
+    return collectValidTransportHubTiles(state, terrain, spec, clamped, config);
+  }
   if (spec.terrainRule === 'flat_land') {
     return collectFlatLandHighlights(state, terrain, clamped);
   }
   const fp = spec.footprint ?? { width: 1, depth: 1 };
   const maxAnchorX = Math.min(clamped.maxX, SIM_MAP_SIZE - fp.width);
   const maxAnchorY = Math.min(clamped.maxY, SIM_MAP_SIZE - fp.depth);
+  const terrainCache = createFacilityTerrainBatchCache();
   const tiles = new Set<number>();
 
   for (let y = clamped.minY; y <= maxAnchorY && tiles.size < MAX_HIGHLIGHT_TILES; y += 1) {
     for (let x = clamped.minX; x <= maxAnchorX && tiles.size < MAX_HIGHLIGHT_TILES; x += 1) {
       const rect = { anchorX: x, anchorY: y, width: fp.width, depth: fp.depth };
-      if (isSpecialAnchorValid(state, terrain, spec, rect, config)) {
+      if (isSpecialAnchorValid({ state, terrain, spec, rect, config, terrainCache })) {
         addRectTilesToSet(tiles, rect);
       }
     }

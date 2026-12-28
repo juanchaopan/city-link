@@ -1,9 +1,11 @@
 import {
+  BALANCE_CONFIG_V1,
   type BalanceConfig,
   type BrushZoneType,
   type CitySimState,
   findConstructionByObjectId,
   getFacilitySpec,
+  getRoadUnlockLevel,
   listTransitLines,
   RAIL_UNLOCK_LEVEL,
   REWARD_BUILDINGS_V1,
@@ -12,6 +14,7 @@ import {
   type RewardTerrainCondition,
   TRANSIT_MODE_RULES,
   type TransitMode,
+  type TransportHubKey,
   type UtilityPlantKey,
 } from '@city-link/sim';
 import type { Climate } from '@city-link/terrain/codec';
@@ -19,7 +22,7 @@ import type { Climate } from '@city-link/terrain/codec';
 /** 托盘“新”标签从 3 级解锁条目起启用（1–2 级由新手引导承载）。 */
 export const CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL = 3;
 
-/** 地图数据视图模式（F0 到 F6，以及 F8 地铁）。 */
+/** 地图数据视图模式（F0 到 F7，以及 F8 地铁）。 */
 export type DataViewMode =
   | 'none'
   | 'traffic'
@@ -28,10 +31,49 @@ export type DataViewMode =
   | 'population'
   | 'satisfaction'
   | 'environment'
+  | 'freight'
   | 'metro';
 
 /** F2 公共服务视图子分项（警察 / 消防 / 医院 / 学校 / 垃圾）。 */
 export type ServiceViewSubMode = 'police' | 'fire' | 'hospital' | 'school' | 'waste';
+
+/** F7 货运视图子分项（全部 / 公路 / 铁路 / 水运 / 航空）。 */
+export type FreightViewSubMode = 'all' | 'highway' | 'rail' | 'waterway' | 'air';
+
+/** F7 货运视图解锁等级（与内河码头同在 2 级解锁）。 */
+export const FREIGHT_VIEW_UNLOCK_LEVEL = 2;
+
+/** F7 货运视图 5 个分项固定展示顺序。 */
+export const FREIGHT_VIEW_SUB_MODES: readonly FreightViewSubMode[] = [
+  'all',
+  'highway',
+  'rail',
+  'waterway',
+  'air',
+];
+
+/** 查询 F7 货运视图各分项的解锁等级（全部 2 级、水运 2 级、铁路 3 级、公路 7 级、航空 8 级）。 */
+export function getFreightViewSubModeUnlockLevel(
+  subMode: FreightViewSubMode,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  if (subMode === 'all') return FREIGHT_VIEW_UNLOCK_LEVEL;
+  if (subMode === 'waterway') {
+    return getFacilitySpec('transport_facility', 'riverPort', 1, config)?.unlockLevel ?? 2;
+  }
+  if (subMode === 'rail') return RAIL_UNLOCK_LEVEL;
+  if (subMode === 'highway') return getRoadUnlockLevel('highway');
+  return getFacilitySpec('transport_facility', 'domesticAirport', 1, config)?.unlockLevel ?? 8;
+}
+
+/** 判断指定城市等级是否已解锁某个 F7 货运视图分项。 */
+export function isFreightViewSubModeUnlocked(
+  subMode: FreightViewSubMode,
+  cityLevel: number,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): boolean {
+  return cityLevel >= getFreightViewSubModeUnlockLevel(subMode, config);
+}
 
 /** 当前激活的数据视图状态。 */
 export interface ActiveDataViewState {
@@ -81,12 +123,16 @@ export type UtilityPlantBuildTool =
 /** 公园与垃圾用地矩形刷子工具。 */
 export type FacilityBrushBuildTool = 'park' | 'waste_land';
 
+/** 四类交通枢纽定点放置工具联合类型（内河码头、国内机场、国际机场、国际港）。 */
+export type TransportHubBuildTool =
+  'river_port' | 'domestic_airport' | 'international_airport' | 'international_port';
+
 /** 奖励建筑定点放置工具（格式 `reward:<id>`）。 */
 export type RewardBuildTool = `reward:${string}`;
 
-/** 定点放置类设施工具联合类型（公共服务、水电燃气厂、奖励建筑）。 */
+/** 定点放置类设施工具联合类型（公共服务、水电燃气厂、交通枢纽、奖励建筑）。 */
 export type FacilityPlaceBuildTool =
-  PublicServiceBuildTool | UtilityPlantBuildTool | RewardBuildTool;
+  PublicServiceBuildTool | UtilityPlantBuildTool | TransportHubBuildTool | RewardBuildTool;
 
 /** 可直接进入建造/拆除模式的激活工具。 */
 export type ActiveBuildTool =
@@ -104,7 +150,7 @@ export type RewardCardStatus = 'available' | 'constructing' | 'built' | 'locked'
 
 /** 定点设施工具解析出的规格目标。 */
 export interface FacilityPlaceToolSpec {
-  readonly kind: 'public_service' | 'utility_plant' | 'reward_building';
+  readonly kind: 'public_service' | 'utility_plant' | 'transport_facility' | 'reward_building';
   readonly subtype: string;
   readonly level: number;
 }
@@ -416,6 +462,49 @@ const ZONE_CATALOG_DEFS: readonly StaticCatalogDef[] = [
   defineZoneCard('zone_agriculture', '农田', 2, (z) => z.agricultureBuildCost),
 ];
 
+interface TransportHubToolMeta {
+  readonly subtype: TransportHubKey;
+  readonly level: number;
+  readonly coastalOnly?: boolean;
+}
+
+const TRANSPORT_HUB_TOOL_MAP: Readonly<Record<TransportHubBuildTool, TransportHubToolMeta>> = {
+  river_port: { subtype: 'riverPort', level: 1 },
+  domestic_airport: { subtype: 'domesticAirport', level: 1 },
+  international_airport: { subtype: 'internationalAirport', level: 2 },
+  international_port: { subtype: 'internationalPort', level: 1, coastalOnly: true },
+};
+
+const TRANSPORT_HUB_TOOLS_ORDERED: readonly TransportHubBuildTool[] = [
+  'river_port',
+  'domestic_airport',
+  'international_airport',
+  'international_port',
+];
+
+function buildTransportHubCatalogDefs(): StaticCatalogDef[] {
+  return TRANSPORT_HUB_TOOLS_ORDERED.map((tool): StaticCatalogDef => {
+    const meta = TRANSPORT_HUB_TOOL_MAP[tool];
+    const spec = getFacilitySpec('transport_facility', meta.subtype, meta.level, BALANCE_CONFIG_V1);
+    return {
+      id: tool,
+      category: 'hubs',
+      name: spec?.name ?? tool,
+      unlockLevel: spec?.unlockLevel ?? 1,
+      unitLabel: '座',
+      activeTool: tool,
+      facilityLevel: meta.level,
+      ...(meta.coastalOnly ? { coastalOnly: true } : {}),
+      resolveMeta: (c) =>
+        resolveFacilityMeta(c, {
+          kind: 'transport_facility',
+          subtype: meta.subtype,
+          level: meta.level,
+        }),
+    };
+  });
+}
+
 const TRANSIT_HUB_PARK_CATALOG_DEFS: readonly StaticCatalogDef[] = [
   {
     id: 'bus_line',
@@ -437,39 +526,7 @@ const TRANSIT_HUB_PARK_CATALOG_DEFS: readonly StaticCatalogDef[] = [
     transitMode: 'metro',
     resolveMeta: (c) => c.money.transportInfra.metroLine,
   },
-  {
-    id: 'river_port',
-    category: 'hubs',
-    name: '内河码头',
-    unlockLevel: 2,
-    unitLabel: '座',
-    resolveMeta: (c) => c.money.hubs.riverPort,
-  },
-  {
-    id: 'domestic_airport',
-    category: 'hubs',
-    name: '国内机场',
-    unlockLevel: 8,
-    unitLabel: '座',
-    resolveMeta: (c) => c.money.hubs.domesticAirport,
-  },
-  {
-    id: 'international_airport',
-    category: 'hubs',
-    name: '国际机场',
-    unlockLevel: 9,
-    unitLabel: '座',
-    resolveMeta: (c) => c.money.hubs.internationalAirport,
-  },
-  {
-    id: 'international_port',
-    category: 'hubs',
-    name: '国际港',
-    unlockLevel: 10,
-    unitLabel: '座',
-    coastalOnly: true,
-    resolveMeta: (c) => c.money.hubs.internationalPort,
-  },
+  ...buildTransportHubCatalogDefs(),
   {
     id: 'park',
     category: 'parks',
@@ -714,7 +771,12 @@ export function toolToFacilityBrushKind(tool: FacilityBrushBuildTool): 'park' | 
   return tool === 'park' ? 'park' : 'waste_site';
 }
 
-/** 判断工具是否为公共服务、水电燃气厂或奖励建筑定点放置工具。 */
+/** 判断工具是否为四类交通枢纽定点放置工具之一。 */
+export function isTransportHubTool(tool: ActiveBuildTool | null): tool is TransportHubBuildTool {
+  return tool !== null && tool in TRANSPORT_HUB_TOOL_MAP;
+}
+
+/** 判断工具是否为公共服务、水电燃气厂、交通枢纽或奖励建筑定点放置工具。 */
 export function isFacilityPlaceTool(tool: ActiveBuildTool | null): tool is FacilityPlaceBuildTool {
   return resolveFacilityPlaceToolSpec(tool) !== null;
 }
@@ -731,6 +793,10 @@ export function resolveFacilityPlaceToolSpec(
   const utility = UTILITY_TOOL_MAP.get(tool as UtilityPlantBuildTool);
   if (utility) {
     return { kind: 'utility_plant', subtype: utility.subtype, level: utility.level };
+  }
+  if (tool in TRANSPORT_HUB_TOOL_MAP) {
+    const hub = TRANSPORT_HUB_TOOL_MAP[tool as TransportHubBuildTool];
+    return { kind: 'transport_facility', subtype: hub.subtype, level: hub.level };
   }
   if (tool.startsWith('reward:')) {
     const rewardId = tool.slice('reward:'.length);

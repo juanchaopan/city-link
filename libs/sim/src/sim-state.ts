@@ -51,6 +51,8 @@ import { dropIntersectionWorks } from './intersection-works';
 import type { IntersectionWorks } from './intersection-works';
 import { createEmptyTrafficState } from './traffic-state';
 import type { TrafficState } from './traffic-state';
+import { createEmptyTradeDeliveredState } from './trade-smoothing';
+import type { TradeDeliveredState } from './trade-smoothing';
 import type { WorkLedger } from './work-ledger';
 
 export {
@@ -336,6 +338,8 @@ export interface CitySimState {
   recentHourlyLedger: HourlyLedgerEntry[];
   /** 仅存手机的本城通知信（最多 64 条，随 CTSV v6 段 19 持久化）。 */
   localMails: LocalMailItem[];
+  /** 最近地区结算 3 次平滑窗口与下发摘要（随 CTSV v7 段 20 持久化）。 */
+  tradeDelivered: TradeDeliveredState;
   creditsApplied: number;
   flags: number;
   localNetSinceAck: number;
@@ -626,6 +630,7 @@ export function createCitySimState(options: CreateCitySimStateOptions = {}): Cit
     bankruptOnlineLeftSec: null,
     recentHourlyLedger: [],
     localMails: [],
+    tradeDelivered: createEmptyTradeDeliveredState(),
     localNetSinceAck: 0,
     tutorialStep: 0,
     firstTaxReported: false,

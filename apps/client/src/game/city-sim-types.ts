@@ -4,6 +4,7 @@ import type {
   BudgetByService,
   ConstructionKind,
   ObjectStatus,
+  RegionResultSummary,
   RoadGrade,
   SyncBuilding,
   SyncChanges,
@@ -34,6 +35,7 @@ import type {
   SimTerrainView,
   SimTickResult,
   TaxRateByClass,
+  ThroughRouteBorderPort,
   WasteSiteVariant,
 } from '@city-link/sim';
 import type { Climate, TerrainData } from '@city-link/terrain/codec';
@@ -244,6 +246,8 @@ export interface CitySimSessionOptions {
   readonly perfNow?: () => number;
   /** 本城本地通知信写入或过期清理后触发，供站内信控制器实时刷新 H2 列表与未读灰点。 */
   readonly onLocalMailsChanged?: () => void;
+  /** 可选：读取当前已接好边界接口列表，供穿城拥堵上报与每日货车交通注入复用。 */
+  readonly getMatchedBorderPorts?: () => readonly ThroughRouteBorderPort[];
   /** 是否默认挂载 22 步整点模拟管道（默认 true；纯合成调度器单测可显式置 false）。 */
   readonly enableHourlyPipeline?: boolean;
   /** 整点市场步后是否自动将四类税收计入 `state.money`（默认 true）。 */
@@ -312,7 +316,9 @@ export interface CitySimSession {
   hitTestFacilityAtTile(tileIndex: number): SyncFacilityObject | null;
   getNotices(): readonly CityNoticeItem[];
   dismissNotice(noticeId: number): void;
-  buildSyncSummaryReport(): SyncSummaryReport;
+  setMatchedBorderPorts(ports: readonly ThroughRouteBorderPort[]): void;
+  applyRegionResult(regionResult: RegionResultSummary, simNowMs?: number): boolean;
+  buildSyncSummaryReport(matchedBorderPorts?: readonly ThroughRouteBorderPort[]): SyncSummaryReport;
   projectBuildingsForSync(buildings: readonly SyncBuilding[]): SyncBuilding[];
   registerRealtimeStep(name: string, run: SimStepHandler): void;
   registerHourlyStep(name: string, run: SimStepHandler): void;

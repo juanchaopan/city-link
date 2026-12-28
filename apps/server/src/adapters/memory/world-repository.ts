@@ -71,11 +71,19 @@ function saveTerrainInMemory(db: MemoryDatabase, slotId: string, summary: SlotTe
   slot.has_navigable_river = summary.has_navigable_river;
 }
 
-function openRegionInMemory(db: MemoryDatabase, regionId: string, openedAt: number): void {
+function openRegionInMemory(
+  db: MemoryDatabase,
+  regionId: string,
+  openedAt: number,
+  nextSettleAt?: number,
+): void {
   const region = db.regions.get(regionId);
   if (!region) return;
   region.state = 'open';
   region.opened_at = openedAt;
+  if (nextSettleAt !== undefined) {
+    region.next_settle_at = nextSettleAt;
+  }
   for (const slot of db.slots.values()) {
     if (slot.region_id === regionId && slot.city_id === null) {
       slot.free = true;
@@ -183,11 +191,82 @@ function cloneMapDoc<T>(map: ReadonlyMap<string, T>, id: string): T | null {
   return found !== undefined ? cloneRecord(found) : null;
 }
 
+function listDueSettlementRegionsInMemory(
+  db: MemoryDatabase,
+  nowMs: number,
+  limit: number,
+): RegionDoc[] {
+  return Array.from(db.regions.values())
+    .filter((r) => (r.state === 'open' || r.state === 'full') && r.next_settle_at <= nowMs)
+    .sort((a, b) => a.next_settle_at - b.next_settle_at || a.id.localeCompare(b.id))
+    .slice(0, limit)
+    .map(cloneRecord);
+}
+
+function claimRegionSettlementLeaseInMemory(
+  db: MemoryDatabase,
+  regionId: string,
+  expectedNextSettleAt: number,
+  nextSettleAt: number,
+): boolean {
+  const region = db.regions.get(regionId);
+  if (!region || (region.state !== 'open' && region.state !== 'full')) return false;
+  if (region.next_settle_at !== expectedNextSettleAt) return false;
+  region.next_settle_at = nextSettleAt;
+  return true;
+}
+
+function listSlotsByCountryInMemory(db: MemoryDatabase, countryId: string): SlotDoc[] {
+  return Array.from(db.slots.values())
+    .filter((s) => s.country_id === countryId)
+    .sort((a, b) => a.order_key - b.order_key)
+    .map(cloneRecord);
+}
+
+function listGatewaysByCountryInMemory(db: MemoryDatabase, countryId: string): GatewayDoc[] {
+  return Array.from(db.gateways.values())
+    .filter((gw) => gw.country_id === countryId)
+    .map(cloneRecord);
+}
+
+function buildMemoryWorldSettlementMethods(
+  db: MemoryDatabase,
+): Pick<
+  WorldRepository,
+  | 'listCountries'
+  | 'listDueSettlementRegions'
+  | 'claimRegionSettlementLease'
+  | 'listSlotsByCountry'
+  | 'findRiverNetworkByCountry'
+  | 'listGatewaysByCountry'
+> {
+  return {
+    listCountries: () =>
+      Promise.resolve(
+        Array.from(db.countries.values())
+          .sort((a, b) => a.seq - b.seq)
+          .map(cloneRecord),
+      ),
+    listDueSettlementRegions: (nowMs, limit) =>
+      Promise.resolve(listDueSettlementRegionsInMemory(db, nowMs, limit)),
+    claimRegionSettlementLease: (regionId, expectedNextSettleAt, nextSettleAt) =>
+      Promise.resolve(
+        claimRegionSettlementLeaseInMemory(db, regionId, expectedNextSettleAt, nextSettleAt),
+      ),
+    listSlotsByCountry: (countryId) => Promise.resolve(listSlotsByCountryInMemory(db, countryId)),
+    findRiverNetworkByCountry: (countryId) =>
+      Promise.resolve(cloneMapDoc(db.riverNetworks, countryId)),
+    listGatewaysByCountry: (countryId) =>
+      Promise.resolve(listGatewaysByCountryInMemory(db, countryId)),
+  };
+}
+
 /** 内存版 world 仓储，运行在浏览器与单测进程内。 */
 export function createMemoryWorldRepository(
   db: MemoryDatabase = createMemoryDatabase(),
 ): WorldRepository {
   return {
+    ...buildMemoryWorldSettlementMethods(db),
     findCountryById: (id) => Promise.resolve(cloneMapDoc(db.countries, id)),
     createCountryBundleIdempotent: (bundle) => Promise.resolve(insertBundle(db, bundle)),
     findRegionById: (id) => Promise.resolve(cloneMapDoc(db.regions, id)),
@@ -207,8 +286,8 @@ export function createMemoryWorldRepository(
       saveTerrainInMemory(db, slotId, summary);
       return Promise.resolve();
     },
-    markRegionOpen: (regionId, openedAt) => {
-      openRegionInMemory(db, regionId, openedAt);
+    markRegionOpen: (regionId, openedAt, nextSettleAt) => {
+      openRegionInMemory(db, regionId, openedAt, nextSettleAt);
       return Promise.resolve();
     },
     incrementRegionCityCount: (regionId) =>

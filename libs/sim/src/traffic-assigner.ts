@@ -21,6 +21,8 @@ import { repeatUntilCurrent } from './traffic-steps';
 import type { TrafficSteps } from './traffic-steps';
 import { TrafficWorkspace } from './traffic-workspace';
 import { assignZone } from './traffic-zone-task';
+import { buildTradeFreightExternalTrips } from './trade-traffic';
+import type { BorderPortTileLookup } from './trade-traffic';
 import { routeBuses } from './transit-ridership';
 
 /** 这个小时还没做的下一栋住宅的编号；都做完时返回 undefined。 */
@@ -33,6 +35,8 @@ function findNextHomeId({ state, day }: TrafficWorkspace): number | undefined {
 export class TrafficAssigner {
   private readonly config: BalanceConfig;
   private readonly getExternalTrips: (state: CitySimState) => readonly ExternalTrip[];
+  private readonly getBorderPortTiles:
+    ((state: CitySimState) => BorderPortTileLookup | undefined) | undefined;
   private readonly rounds: number;
   private readonly hoursPerDay: number;
   private readonly hoursPerRound: number;
@@ -47,13 +51,27 @@ export class TrafficAssigner {
   constructor(
     config: BalanceConfig,
     getExternalTrips: (state: CitySimState) => readonly ExternalTrip[] = () => [],
+    getBorderPortTiles?: (state: CitySimState) => BorderPortTileLookup | undefined,
   ) {
     this.config = config;
     this.getExternalTrips = getExternalTrips;
+    this.getBorderPortTiles = getBorderPortTiles;
     this.rounds = config.traffic.dailyAssignmentIterations;
     this.hoursPerDay = config.time.calendar.gameHoursPerDay;
     this.hoursPerRound = floorDiv(this.hoursPerDay, this.rounds);
     this.zonesPerHour = ceilDiv(TRAFFIC_ZONE_COUNT, this.hoursPerRound);
+  }
+
+  private collectExternalTrips(state: CitySimState): readonly ExternalTrip[] {
+    const base = this.getExternalTrips(state);
+    const freight = buildTradeFreightExternalTrips(
+      state,
+      this.getBorderPortTiles?.(state),
+      this.config,
+    );
+    if (freight.length === 0) return base;
+    if (base.length === 0) return freight;
+    return [...base, ...freight];
   }
 
   /** 做完到某个游戏小时为止的分配；每次至少推进一步，没有时间就停下，返回是否已做完。 */
@@ -86,7 +104,7 @@ export class TrafficAssigner {
 
   private *startDay(state: CitySimState, dayIndex: number): TrafficSteps {
     const plan = yield* repeatUntilCurrent(() => ({
-      steps: prepareDayPlan(state, this.getExternalTrips(state), this.config),
+      steps: prepareDayPlan(state, this.collectExternalTrips(state), this.config),
       isCurrent: new CityVersions(state, this.config).isCurrent,
     }));
     plan.commit(dayIndex);
@@ -95,7 +113,7 @@ export class TrafficAssigner {
 
   private *runHours(state: CitySimState, day: TrafficDayProgress, endHour: number): TrafficSteps {
     if (this.workspace?.state !== state || this.workspace.day !== day) {
-      const externalTrips = (): readonly ExternalTrip[] => this.getExternalTrips(state);
+      const externalTrips = (): readonly ExternalTrip[] => this.collectExternalTrips(state);
       this.workspace = new TrafficWorkspace(state, day, externalTrips, this.config);
     }
     const { workspace } = this;

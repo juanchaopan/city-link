@@ -46,6 +46,7 @@ import type { EconomyProgressSectionData } from './codec-economy';
 import { decodeIntersectionWorks, encodeIntersectionWorks } from './codec-intersection-works';
 import { decodeLocalMailSection, encodeLocalMailSection } from './codec-local-mail';
 import type { LocalMailItem } from './codec-local-mail';
+import { decodeTradeDeliveredSection, encodeTradeDeliveredSection } from './codec-trade';
 import {
   cloneServiceGraceMap,
   createDefaultBudgetByService,
@@ -127,6 +128,8 @@ import type {
 } from './sim-state';
 import { cloneTrafficState, createEmptyTrafficState } from './traffic-state';
 import type { TrafficState } from './traffic-state';
+import { cloneTradeDeliveredState, createEmptyTradeDeliveredState } from './trade-smoothing';
+import type { TradeDeliveredState } from './trade-smoothing';
 import { fromStoredLedger, toStoredLedger } from './work-ledger';
 
 export type {
@@ -148,10 +151,10 @@ export type { EconomyProgressSectionData, HourlyLedgerEntry } from './codec-econ
 export type { LocalMailItem, LocalMailKind } from './codec-local-mail';
 export type { TaxHighDays } from './sim-state';
 
-/** 当前完整存档格式版本号（CTSV v6）。 */
-export const SAVE_SCHEMA_VERSION = 6;
+/** 当前完整存档格式版本号（CTSV v7）。 */
+export const SAVE_SCHEMA_VERSION = 7;
 
-/** 解码器支持的最低存档格式版本号（兼容 CTSV v1 到 v6）。 */
+/** 解码器支持的最低存档格式版本号（兼容 CTSV v1 到 v7）。 */
 export const MIN_SUPPORTED_SAVE_SCHEMA_VERSION = 1;
 
 /** CTSV 固定二进制头部字节数。 */
@@ -192,6 +195,8 @@ const SECTION_CONSTRUCTION_FORESTS = 17;
 const SECTION_ECONOMY_PROGRESS = 18;
 /** CTSV v6 仅存手机的本城本地通知信段。 */
 const SECTION_LOCAL_MAIL = 19;
+/** CTSV v7 地区结算 3 次平滑窗口与最新下发摘要段。 */
+const SECTION_TRADE_DELIVERED = 20;
 
 /** 完整存档 48 字节固定头包含的业务元信息。 */
 export interface CitySaveHeader {
@@ -283,6 +288,8 @@ export interface CitySaveData {
   economyProgress?: EconomyProgressSectionData;
   /** CTSV v6 仅存手机的本城通知信（可选，读 v1–v5 自动补空数组）。 */
   localMails?: LocalMailItem[];
+  /** CTSV v7 地区结算 3 次平滑窗口与最新下发摘要（可选，读 v1–v6 自动补空状态）。 */
+  tradeDelivered?: TradeDeliveredState;
 }
 
 /** 新建初始存档的可选参数。 */
@@ -344,6 +351,7 @@ export function createInitialCitySave(options: InitialCitySaveOptions = {}): Cit
     traffic: createEmptyTrafficState(),
     economyProgress: createDefaultEconomyProgress(),
     localMails: [],
+    tradeDelivered: createEmptyTradeDeliveredState(),
   };
 }
 
@@ -675,14 +683,19 @@ function writeVersion5Sections(writer: ByteWriter, save: CitySaveData): void {
   writeWorkSections(writer, save);
 }
 
-/** 写入 CTSV v6 才有的各段。 */
-function writeVersion6Sections(writer: ByteWriter, save: CitySaveData): void {
+/** 写入 CTSV v6 与 v7 新增各段。 */
+function writeVersion6And7Sections(writer: ByteWriter, save: CitySaveData): void {
   writeSection(
     writer,
     SECTION_ECONOMY_PROGRESS,
     encodeEconomyProgressSection(save.economyProgress ?? createDefaultEconomyProgress()),
   );
   writeSection(writer, SECTION_LOCAL_MAIL, encodeLocalMailSection(save.localMails ?? []));
+  writeSection(
+    writer,
+    SECTION_TRADE_DELIVERED,
+    encodeTradeDeliveredSection(save.tradeDelivered ?? createEmptyTradeDeliveredState()),
+  );
 }
 
 function buildSavePayload(save: CitySaveData): Uint8Array {
@@ -720,7 +733,7 @@ function buildSavePayload(save: CitySaveData): Uint8Array {
     }),
   );
   writeVersion5Sections(writer, save);
-  writeVersion6Sections(writer, save);
+  writeVersion6And7Sections(writer, save);
   return writer.toUint8Array();
 }
 
@@ -807,6 +820,28 @@ function readVersionedSection(
     : sections.get(sectionId);
 }
 
+function decodeV6AndV7Sections(
+  sections: Map<number, Uint8Array>,
+  schemaVersion: number,
+): {
+  economyProgress: EconomyProgressSectionData;
+  localMails: LocalMailItem[];
+  tradeDelivered: TradeDeliveredState;
+} {
+  const economyBytes = readVersionedSection(sections, SECTION_ECONOMY_PROGRESS, schemaVersion, 6);
+  const localMailBytes = readVersionedSection(sections, SECTION_LOCAL_MAIL, schemaVersion, 6);
+  const tradeBytes = readVersionedSection(sections, SECTION_TRADE_DELIVERED, schemaVersion, 7);
+  return {
+    economyProgress: economyBytes
+      ? decodeEconomyProgressSection(economyBytes)
+      : createDefaultEconomyProgress(),
+    localMails: localMailBytes ? decodeLocalMailSection(localMailBytes) : [],
+    tradeDelivered: tradeBytes
+      ? decodeTradeDeliveredSection(tradeBytes)
+      : createEmptyTradeDeliveredState(),
+  };
+}
+
 function decodeOptionalVersionedSections(
   sections: Map<number, Uint8Array>,
   schemaVersion: number,
@@ -820,6 +855,7 @@ function decodeOptionalVersionedSections(
   traffic: TrafficState;
   economyProgress: EconomyProgressSectionData;
   localMails: LocalMailItem[];
+  tradeDelivered: TradeDeliveredState;
 } {
   const interBytes = readVersionedSection(sections, SECTION_INTERSECTIONS, schemaVersion, 2);
   const forestBytes = readVersionedSection(sections, SECTION_CLEARED_FOREST, schemaVersion, 2);
@@ -828,8 +864,6 @@ function decodeOptionalVersionedSections(
   const serviceBytes = readVersionedSection(sections, SECTION_SERVICE_STATE, schemaVersion, 4);
   const transitBytes = readVersionedSection(sections, SECTION_TRANSIT_LINES, schemaVersion, 5);
   const trafficBytes = readVersionedSection(sections, SECTION_TRAFFIC, schemaVersion, 5);
-  const economyBytes = readVersionedSection(sections, SECTION_ECONOMY_PROGRESS, schemaVersion, 6);
-  const localMailBytes = readVersionedSection(sections, SECTION_LOCAL_MAIL, schemaVersion, 6);
   return {
     intersections: interBytes ? decodeIntersectionsSection(interBytes) : [],
     clearedForestRuns: forestBytes ? decodeClearedForestSection(forestBytes) : [],
@@ -838,10 +872,7 @@ function decodeOptionalVersionedSections(
     ...(serviceBytes ? { serviceState: decodeServiceStateSection(serviceBytes) } : {}),
     transit: transitBytes ? decodeTransitLinesSection(transitBytes) : { lines: [], originals: [] },
     traffic: trafficBytes ? decodeTrafficSection(trafficBytes) : createEmptyTrafficState(),
-    economyProgress: economyBytes
-      ? decodeEconomyProgressSection(economyBytes)
-      : createDefaultEconomyProgress(),
-    localMails: localMailBytes ? decodeLocalMailSection(localMailBytes) : [],
+    ...decodeV6AndV7Sections(sections, schemaVersion),
   };
 }
 
@@ -905,6 +936,7 @@ export function decodeCitySave(bytes: Uint8Array): CitySaveData {
     traffic: versioned.traffic,
     economyProgress: versioned.economyProgress,
     localMails: versioned.localMails,
+    tradeDelivered: versioned.tradeDelivered,
     ...decodeWorkSections(sections),
   };
 }
@@ -1045,6 +1077,7 @@ export function exportCitySave(state: CitySimState): CitySaveData {
     traffic: cloneTrafficState(state.traffic),
     economyProgress: exportEconomyProgress(state),
     localMails: state.localMails.map((mail) => ({ ...mail })),
+    tradeDelivered: cloneTradeDeliveredState(state.tradeDelivered),
     ...exportWorkRecords(state),
   };
 }
@@ -1220,6 +1253,9 @@ function loadSaveEconomyAndLocalMail(state: CitySimState, save: CitySaveData): v
   state.bankruptOnlineLeftSec = econ.bankruptOnlineLeftSec;
   state.recentHourlyLedger = econ.recentHourlyLedger.map((entry) => ({ ...entry }));
   state.localMails = (save.localMails ?? []).map((mail) => ({ ...mail }));
+  state.tradeDelivered = save.tradeDelivered
+    ? cloneTradeDeliveredState(save.tradeDelivered)
+    : createEmptyTradeDeliveredState();
 }
 
 /**

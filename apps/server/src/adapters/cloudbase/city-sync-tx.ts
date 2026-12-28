@@ -1,23 +1,25 @@
 import type { BorderPortKind } from '@city-link/protocol';
 import { isDeadlineExpiredAfterGrace, isNeighborRequestingUs } from '@city-link/sim';
-import type {
-  ApplyBorderPairMutationTxInput,
-  ApplyBorderPairMutationTxResult,
-  BorderExpiryGuard,
-  BorderPairDoc,
-  CancelBorderConstructionTxInput,
-  CancelBorderConstructionTxResult,
-  CityDoc,
-  CitySnapshotDoc,
-  CitySummaryDoc,
-  MailDoc,
-  ResolveLineHeadMailSpec,
-  RunningPortRef,
-  StampCitySyncInput,
-  SyncAuditDelta,
-  SyncAuditDoc,
-  SystemBorderPairMutationTxInput,
-  SystemBorderPairMutationTxResult,
+import {
+  hasForeignGatewayInSummary,
+  type ApplyBorderPairMutationTxInput,
+  type ApplyBorderPairMutationTxResult,
+  type BorderExpiryGuard,
+  type BorderPairDoc,
+  type CancelBorderConstructionTxInput,
+  type CancelBorderConstructionTxResult,
+  type CityDoc,
+  type CityInboxDoc,
+  type CitySnapshotDoc,
+  type CitySummaryDoc,
+  type MailDoc,
+  type ResolveLineHeadMailSpec,
+  type RunningPortRef,
+  type StampCitySyncInput,
+  type SyncAuditDelta,
+  type SyncAuditDoc,
+  type SystemBorderPairMutationTxInput,
+  type SystemBorderPairMutationTxResult,
 } from '../../modules/city/repository/city-repository';
 import { MAIL_RETENTION_MS } from '../../modules/shared';
 import type { RegionDoc } from '../../modules/world/repository/world-repository';
@@ -796,4 +798,87 @@ export async function markBorderPortNotifiedInCloudbase(
       await tx.collection('border_pair').doc(id).set({ data: body });
     }),
   );
+}
+
+/** 一次查询本地区全部未结束城市摘要（最多 16 条）。 */
+export async function listCitySummariesByRegionInCloudbase(
+  db: CloudbaseDatabase,
+  regionId: string,
+): Promise<CitySummaryDoc[]> {
+  const res = await db
+    .collection('city_summary')
+    .where({ region_id: regionId, ended: false })
+    .limit(CLOUDBASE_MAX_LIMIT)
+    .get<StoredDoc<CitySummaryDoc>>();
+  return res.data.map(fromStoredDoc).sort((a, b) => a.city_id.localeCompare(b.city_id));
+}
+
+/** 一次查询本地区涉及的全部 border_pair（含区内与跨地区口岸）。 */
+export async function listBorderPairsByRegionInCloudbase(
+  db: CloudbaseDatabase,
+  regionId: string,
+): Promise<BorderPairDoc[]> {
+  const _ = db.command;
+  const condition = _.or([{ region_a: regionId }, { region_b: regionId }]) as Record<
+    string,
+    unknown
+  >;
+  const res = await db
+    .collection('border_pair')
+    .where(condition)
+    .limit(CLOUDBASE_MAX_LIMIT)
+    .get<StoredDoc<BorderPairDoc>>();
+  return res.data.map(fromStoredDoc);
+}
+
+/** 按 gameDate 幂等给 city_inbox.toll_pending 累加过路费并推进 toll_upto = gameDate。 */
+export async function incrementCityTollPendingInCloudbase(
+  db: CloudbaseDatabase,
+  cityId: string,
+  deltaAmount: number,
+  gameDate: number,
+): Promise<void> {
+  const delta = Math.trunc(deltaAmount);
+  if (delta <= 0) return;
+  const targetGameDate = Math.trunc(gameDate);
+  await runWithTxRetries(() =>
+    db.runTransaction(async (tx) => {
+      const inbox = await getDocOrNull<StoredDoc<CityInboxDoc>>(
+        tx.collection('city_inbox').doc(cityId),
+      );
+      if (!inbox || inbox.toll_upto >= targetGameDate) return;
+      const nextPending = inbox.toll_pending + delta;
+      await tx
+        .collection('city_inbox')
+        .doc(cityId)
+        .update({ data: { toll_pending: nextPending, toll_upto: targetGameDate } });
+    }),
+  );
+}
+
+/** 每批最多查 60 个地区（60 × 16 = 960 <= CLOUDBASE_MAX_LIMIT=1000），避免单次查询截断。 */
+const MAX_REGION_QUERY_BATCH = 60;
+
+/** 统计指定地区集合中拥有在用国际机场或国际港的非 ended 城市数。 */
+export async function countActiveCitiesWithForeignGatewayInCloudbase(
+  db: CloudbaseDatabase,
+  regionIds: readonly string[],
+): Promise<number> {
+  const uniqueIds = Array.from(new Set(regionIds));
+  if (uniqueIds.length === 0) return 0;
+  let total = 0;
+  for (let i = 0; i < uniqueIds.length; i += MAX_REGION_QUERY_BATCH) {
+    const chunk = uniqueIds.slice(i, i + MAX_REGION_QUERY_BATCH);
+    const res = await db
+      .collection('city_summary')
+      .where({ region_id: db.command.in(chunk), ended: false })
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredDoc<CitySummaryDoc>>();
+    for (const doc of res.data) {
+      if (hasForeignGatewayInSummary(fromStoredDoc(doc))) {
+        total += 1;
+      }
+    }
+  }
+  return total;
 }

@@ -8,28 +8,29 @@ import {
   updateXpLevelMilestones,
   XP_LEVEL_MILESTONE_COUNT,
 } from '@city-link/sim';
-import type {
-  ApplyBorderPairMutationTxInput,
-  ApplyBorderPairMutationTxResult,
-  BorderExpiryGuard,
-  BorderPairDoc,
-  CancelBorderConstructionTxInput,
-  CancelBorderConstructionTxResult,
-  CityDoc,
-  CityRepository,
-  CitySnapshotDoc,
-  CitySummaryDoc,
-  CreateCityTxInput,
-  CreateCityTxResult,
-  MailDoc,
-  ResolveLineHeadMailSpec,
-  RunningPortRef,
-  StampCitySyncInput,
-  SyncAuditDelta,
-  SystemBorderPairMutationTxInput,
-  SystemBorderPairMutationTxResult,
-  UpgradeCityLevelTxInput,
-  UpgradeCityLevelTxResult,
+import {
+  hasForeignGatewayInSummary,
+  type ApplyBorderPairMutationTxInput,
+  type ApplyBorderPairMutationTxResult,
+  type BorderExpiryGuard,
+  type BorderPairDoc,
+  type CancelBorderConstructionTxInput,
+  type CancelBorderConstructionTxResult,
+  type CityDoc,
+  type CityRepository,
+  type CitySnapshotDoc,
+  type CitySummaryDoc,
+  type CreateCityTxInput,
+  type CreateCityTxResult,
+  type MailDoc,
+  type ResolveLineHeadMailSpec,
+  type RunningPortRef,
+  type StampCitySyncInput,
+  type SyncAuditDelta,
+  type SystemBorderPairMutationTxInput,
+  type SystemBorderPairMutationTxResult,
+  type UpgradeCityLevelTxInput,
+  type UpgradeCityLevelTxResult,
 } from '../../modules/city/repository/city-repository';
 import { isCityEndedOrEnding, MAIL_RETENTION_MS } from '../../modules/shared';
 import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
@@ -832,7 +833,80 @@ function buildMemoryCityBorderRepoMethods(
   };
 }
 
-/** 内存版 city 仓储：完整支持开新城事务、盖章同步、边界接口原子事务与城市结束。 */
+function listCitySummariesByRegionInMemory(db: MemoryDatabase, regionId: string): CitySummaryDoc[] {
+  return Array.from(db.citySummaries.values())
+    .filter((s) => s.region_id === regionId && !s.ended)
+    .sort((a, b) => a.city_id.localeCompare(b.city_id))
+    .map(cloneRecord);
+}
+
+function listBorderPairsByRegionInMemory(db: MemoryDatabase, regionId: string): BorderPairDoc[] {
+  const prefix = `${regionId}_`;
+  return Array.from(db.borderPairs.values())
+    .filter(
+      (p) =>
+        p.region_a === regionId ||
+        p.region_b === regionId ||
+        p.slot_a.startsWith(prefix) ||
+        p.slot_b.startsWith(prefix),
+    )
+    .map(cloneRecord);
+}
+
+function incrementCityTollPendingInMemory(
+  db: MemoryDatabase,
+  cityId: string,
+  deltaAmount: number,
+  gameDate: number,
+): void {
+  const delta = Math.trunc(deltaAmount);
+  if (delta <= 0) return;
+  const targetGameDate = Math.trunc(gameDate);
+  const inbox = db.cityInboxes.get(cityId);
+  if (!inbox || inbox.toll_upto >= targetGameDate) return;
+  inbox.toll_pending += delta;
+  inbox.toll_upto = targetGameDate;
+}
+
+function countActiveCitiesWithForeignGatewayInMemory(
+  db: MemoryDatabase,
+  regionIds: readonly string[],
+): number {
+  if (regionIds.length === 0) return 0;
+  const regionSet = new Set(regionIds);
+  let count = 0;
+  for (const summary of db.citySummaries.values()) {
+    if (regionSet.has(summary.region_id) && hasForeignGatewayInSummary(summary)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function buildMemoryCitySettlementRepoMethods(
+  db: MemoryDatabase,
+): Pick<
+  CityRepository,
+  | 'listCitySummariesByRegion'
+  | 'listBorderPairsByRegion'
+  | 'incrementCityTollPending'
+  | 'countActiveCitiesWithForeignGateway'
+> {
+  return {
+    listCitySummariesByRegion: (regionId) =>
+      Promise.resolve(listCitySummariesByRegionInMemory(db, regionId)),
+    listBorderPairsByRegion: (regionId) =>
+      Promise.resolve(listBorderPairsByRegionInMemory(db, regionId)),
+    incrementCityTollPending: (cityId, deltaAmount, gameDate) => {
+      incrementCityTollPendingInMemory(db, cityId, deltaAmount, gameDate);
+      return Promise.resolve();
+    },
+    countActiveCitiesWithForeignGateway: (regionIds) =>
+      Promise.resolve(countActiveCitiesWithForeignGatewayInMemory(db, regionIds)),
+  };
+}
+
+/** 内存版 city 仓储：完整支持开新城事务、盖章同步、边界接口原子事务、地区结算摘要与城市结束。 */
 export function createMemoryCityRepository(
   db: MemoryDatabase = createMemoryDatabase(),
 ): CityRepository {
@@ -881,6 +955,7 @@ export function createMemoryCityRepository(
     beginCityEndTransaction: (cityId, reason, nowMs, borderExpiryGuard) =>
       Promise.resolve(beginCityEndInMemory(db, cityId, reason, nowMs, borderExpiryGuard)),
     ...buildMemoryCityBorderRepoMethods(db),
+    ...buildMemoryCitySettlementRepoMethods(db),
     upgradeCityLevelTransaction: (input) => Promise.resolve(upgradeCityLevelInMemory(db, input)),
     incrementCityMailVersion: (cityId) =>
       Promise.resolve(incrementCityMailVersionInMemory(db, cityId)),

@@ -50,7 +50,17 @@ import {
   encodeZonePatchesSection,
 } from './codec-sections';
 import type { ClearedForestRun } from './codec-sections';
+import {
+  decodeSaleCapHistorySection,
+  deriveMaxSaleCapsFromHistory,
+  encodeSaleCapHistorySection,
+  recordRegionResultIntoSaleCapHistory,
+} from './codec-trade';
+import type { VerifiedSaleCapHistoryEntry } from './codec-trade';
 import { decodeTransitLines, encodeTransitLines } from './codec-transit';
+
+export { deriveMaxSaleCapsFromHistory, recordRegionResultIntoSaleCapHistory };
+export type { VerifiedSaleCapHistoryEntry };
 import { decodeWorkLedgers, encodeWorkLedgers } from './codec-work-ledgers';
 import type { VerifiedWorkLedger } from './codec-work-ledgers';
 import { CONFIG_VERSION } from './config/balance-v1';
@@ -74,7 +84,7 @@ const MAX_ZONE_UNDO_WINDOWS = 256;
 const MAX_TOTAL_ZONE_UNDO_RUNS = MAP_TILE_COUNT;
 const MAX_ZONE_UNDO_RUN_COUNT = 65_535;
 const MAX_FACILITY_UPGRADE_ROLLBACKS = 1_024;
-const MAX_ROLLBACK_CLEARED_FOREST_TILES = 64;
+const MAX_ROLLBACK_CLEARED_FOREST_TILES = 128;
 const MAX_FACILITY_FOOTPRINT_DIM = 64;
 const MAX_SUBTYPE_LENGTH = 64;
 const MAP_GRID_SIZE = 256;
@@ -95,6 +105,7 @@ const SECTION_ZONE_UNDO_WINDOWS = 12;
 const SECTION_FACILITY_UPGRADE_ROLLBACK = 13;
 const SECTION_TRANSIT_LINES = 14;
 const SECTION_WORK_LEDGERS = 15;
+const SECTION_SALE_CAP_HISTORY = 16;
 
 /** 单段划区前后精确原格快照游程（用于 10 秒撤销精确核验）。 */
 export interface VerifiedZoneUndoRun {
@@ -193,6 +204,8 @@ export interface VerifiedCityState {
   transitLines?: SyncTransitLine[];
   /** 还能退钱的路和铁轨工程逐格付过的钱，按工程编号升序；没有这种工程时不带这个字段。 */
   workLedgers?: VerifiedWorkLedger[];
+  /** 最近最多 3 份地区结算分档售出率历史（可选段 16，旧 CTVF 缺省为空数组）。 */
+  saleCapHistory?: VerifiedSaleCapHistoryEntry[];
 }
 
 /** 创建零人口零对象的空城已核状态（用于首次同步或重建基线起点）。 */
@@ -233,6 +246,7 @@ export function createEmptyVerifiedState(configVersion = CONFIG_VERSION): Verifi
     paidForestCredit: 0,
     zoneUndoWindows: [],
     facilityUpgradeRollbacks: [],
+    saleCapHistory: [],
   };
 }
 
@@ -652,14 +666,24 @@ function validateVerifiedHeader(verifiedVersion: number, configVersion: number):
   }
 }
 
-function writeOptionalVerifiedSections(writer: ByteWriter, state: VerifiedCityState): void {
-  if (state.clearedForestRuns.length > 0) {
-    writeSection(
-      writer,
-      SECTION_CLEARED_FOREST,
-      encodeClearedForestSection(state.clearedForestRuns),
-    );
+function writeOptionalArraySection<T>(
+  writer: ByteWriter,
+  sectionId: number,
+  items: readonly T[] | undefined,
+  encode: (values: readonly T[]) => Uint8Array,
+): void {
+  if (items && items.length > 0) {
+    writeSection(writer, sectionId, encode(items));
   }
+}
+
+function writeOptionalVerifiedSections(writer: ByteWriter, state: VerifiedCityState): void {
+  writeOptionalArraySection(
+    writer,
+    SECTION_CLEARED_FOREST,
+    state.clearedForestRuns,
+    encodeClearedForestSection,
+  );
   if (state.paidForestCredit > 0) {
     writeSection(
       writer,
@@ -667,26 +691,26 @@ function writeOptionalVerifiedSections(writer: ByteWriter, state: VerifiedCitySt
       encodePaidForestCreditSection(state.paidForestCredit),
     );
   }
-  if (state.zoneUndoWindows.length > 0) {
-    writeSection(
-      writer,
-      SECTION_ZONE_UNDO_WINDOWS,
-      encodeZoneUndoWindowsSection(state.zoneUndoWindows),
-    );
-  }
-  if (state.facilityUpgradeRollbacks.length > 0) {
-    writeSection(
-      writer,
-      SECTION_FACILITY_UPGRADE_ROLLBACK,
-      encodeFacilityUpgradeRollbacksSection(state.facilityUpgradeRollbacks),
-    );
-  }
-  if (state.transitLines && state.transitLines.length > 0) {
-    writeSection(writer, SECTION_TRANSIT_LINES, encodeTransitLines(state.transitLines));
-  }
-  if (state.workLedgers && state.workLedgers.length > 0) {
-    writeSection(writer, SECTION_WORK_LEDGERS, encodeWorkLedgers(state.workLedgers));
-  }
+  writeOptionalArraySection(
+    writer,
+    SECTION_ZONE_UNDO_WINDOWS,
+    state.zoneUndoWindows,
+    encodeZoneUndoWindowsSection,
+  );
+  writeOptionalArraySection(
+    writer,
+    SECTION_FACILITY_UPGRADE_ROLLBACK,
+    state.facilityUpgradeRollbacks,
+    encodeFacilityUpgradeRollbacksSection,
+  );
+  writeOptionalArraySection(writer, SECTION_TRANSIT_LINES, state.transitLines, encodeTransitLines);
+  writeOptionalArraySection(writer, SECTION_WORK_LEDGERS, state.workLedgers, encodeWorkLedgers);
+  writeOptionalArraySection(
+    writer,
+    SECTION_SALE_CAP_HISTORY,
+    state.saleCapHistory,
+    encodeSaleCapHistorySection,
+  );
 }
 
 function buildVerifiedPayload(state: VerifiedCityState): Uint8Array {
@@ -741,6 +765,7 @@ function decodeOptionalVerifiedSections(
   | 'facilityUpgradeRollbacks'
   | 'transitLines'
   | 'workLedgers'
+  | 'saleCapHistory'
 > {
   const clearedForestBytes = sections.get(SECTION_CLEARED_FOREST);
   const paidForestCreditBytes = sections.get(SECTION_PAID_FOREST_CREDIT);
@@ -748,6 +773,7 @@ function decodeOptionalVerifiedSections(
   const upgradeRollbacksBytes = sections.get(SECTION_FACILITY_UPGRADE_ROLLBACK);
   const transitLinesBytes = sections.get(SECTION_TRANSIT_LINES);
   const workLedgersBytes = sections.get(SECTION_WORK_LEDGERS);
+  const saleCapHistoryBytes = sections.get(SECTION_SALE_CAP_HISTORY);
   return {
     clearedForestRuns: clearedForestBytes ? decodeClearedForestSection(clearedForestBytes) : [],
     paidForestCredit: paidForestCreditBytes
@@ -759,6 +785,7 @@ function decodeOptionalVerifiedSections(
       : [],
     ...(transitLinesBytes ? { transitLines: decodeTransitLines(transitLinesBytes) } : {}),
     ...(workLedgersBytes ? { workLedgers: decodeWorkLedgers(workLedgersBytes) } : {}),
+    saleCapHistory: saleCapHistoryBytes ? decodeSaleCapHistorySection(saleCapHistoryBytes) : [],
   };
 }
 

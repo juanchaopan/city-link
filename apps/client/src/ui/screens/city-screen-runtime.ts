@@ -3,11 +3,12 @@
 import type {
   CityPopulationSummary,
   CitySatisfactionBreakdown,
+  CitySimState,
   CityWasteStatus,
 } from '@city-link/sim';
 import { Container, Graphics } from 'pixi.js';
 import type { BorderController } from '../../game/border-controller';
-import type { ServiceViewSubMode } from '../../game/build-catalog';
+import type { FreightViewSubMode, ServiceViewSubMode } from '../../game/build-catalog';
 import type { EconomyController, EconomyOverlayCategory } from '../../game/economy-controller';
 import { computeGameClock, type GameClockSnapshot } from '../../game/game-clock';
 import type { LevelController } from '../../game/level-controller';
@@ -45,6 +46,20 @@ export interface CityScreenLayers {
   readonly ritualLayer: Container;
 }
 
+/** F7 货运叠加层缓存签名：未变时跳过重建与 setFreightViewModel。 */
+export interface FreightOverlayCacheKey {
+  readonly simState: CitySimState;
+  readonly serviceViewMode: ActiveServiceDataViewMode | 'none';
+  readonly freightSubMode: FreightViewSubMode;
+  readonly level: number;
+  readonly latestDeliveredGameDate: number;
+  readonly tradeDelivered: CitySimState['tradeDelivered'];
+  readonly buildingsVersion: number;
+  readonly facilitiesVersion: number;
+  readonly borderPairs: readonly unknown[] | null;
+  readonly neighbors: readonly unknown[];
+}
+
 export interface CityScreenRuntime {
   state: CityScreenState;
   clock: GameClockSnapshot;
@@ -61,6 +76,8 @@ export interface CityScreenRuntime {
   serviceViewMode: ActiveServiceDataViewMode | 'none';
   serviceViewSubMode: ServiceViewSubMode;
   trafficSubMode: TrafficSubMode;
+  freightSubMode: FreightViewSubMode;
+  freightReturnTileIndex: number | null;
   serviceViewSource: DataViewEntrySource;
   serviceViewUi: ServiceViewHandle | null;
   economyViewCategory: EconomyOverlayCategory | null;
@@ -73,6 +90,7 @@ export interface CityScreenRuntime {
   lastC1C5SummaryKey: string;
   lastC3SummaryKey: string;
   lastC4SummaryKey: string;
+  freightOverlayCache: FreightOverlayCacheKey | null;
 }
 
 /** 数据视图和车流去向的控制器都要用到的东西。 */
@@ -148,6 +166,8 @@ export function createCityScreenRuntime(
     serviceViewMode: 'none',
     serviceViewSubMode: 'police',
     trafficSubMode: 'all',
+    freightSubMode: 'all',
+    freightReturnTileIndex: null,
     serviceViewSource: 'map',
     serviceViewUi: null,
     economyViewCategory: null,
@@ -159,6 +179,7 @@ export function createCityScreenRuntime(
     lastC1C5SummaryKey: '',
     lastC3SummaryKey: '',
     lastC4SummaryKey: '',
+    freightOverlayCache: null,
   };
 }
 

@@ -18,7 +18,9 @@ import type {
   AdGrantDoc,
   CreditCounterDoc,
   CreditDoc,
+  ForeignMarketDoc,
   FreeGrantDoc,
+  NationalDemandDoc,
   OfflineClaimDoc,
   RegionResultDoc,
   RewardDoc,
@@ -59,6 +61,8 @@ export interface MemoryDatabase {
   mails: Map<string, StoredMemoryMailDoc>;
   syncAudits: Map<string, SyncAuditDoc>;
   regionResults: Map<string, RegionResultDoc>;
+  nationalDemands: Map<string, NationalDemandDoc>;
+  foreignMarkets: Map<string, ForeignMarketDoc>;
   jobs: Map<string, JobDoc>;
   opsSwitches: Map<string, OpsSwitchDoc>;
   notifyQuotas: Map<string, NotifyQuotaDoc>;
@@ -91,6 +95,8 @@ export function createMemoryDatabase(): MemoryDatabase {
     mails: new Map(),
     syncAudits: new Map(),
     regionResults: new Map(),
+    nationalDemands: new Map(),
+    foreignMarkets: new Map(),
     jobs: new Map(),
     opsSwitches: new Map(),
     notifyQuotas: new Map(),

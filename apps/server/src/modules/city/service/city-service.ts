@@ -33,6 +33,7 @@ import type {
   BorderPairDoc,
   CityDoc,
   CityRepository,
+  CitySummaryDoc,
   VerifiedDataStorage,
 } from '../repository/city-repository';
 import { buildActiveCityBootstrap, buildCreateCityTxInput } from './city-bootstrap';
@@ -132,6 +133,10 @@ export interface CityService {
   levelUp(input: LevelUpInput): Promise<LevelUpResult>;
   bumpPlayerMailVersion(cityId: string | null): Promise<number>;
   getPlayerMailVersion(cityId: string | null): Promise<number>;
+  listCitySummariesByRegion(regionId: string): Promise<CitySummaryDoc[]>;
+  listBorderPairsByRegion(regionId: string): Promise<BorderPairDoc[]>;
+  incrementCityTollPending(cityId: string, deltaAmount: number, gameDate: number): Promise<void>;
+  countActiveCitiesWithForeignGateway(regionIds: readonly string[]): Promise<number>;
 }
 
 function assertPlayerEligible(player: PlayerDoc): void {
@@ -700,7 +705,8 @@ async function resolveLatestHistoryCityName(
 export function createCityService(deps: CityServiceDependencies): CityService {
   const terrainCache = deps.terrainCache ?? new TerrainViewCache();
   const climateCache = deps.climateCache ?? new SlotClimateCache();
-  const syncDeps = { ...deps, terrainCache, climateCache };
+  const settleOffsetCache = new Map<string, number>();
+  const syncDeps = { ...deps, terrainCache, climateCache, settleOffsetCache };
   return {
     createCity: (input) => executeCreateCity(deps, input),
     enterCityBootstrap: (player) => executeEnterCityBootstrap(deps, player),
@@ -745,5 +751,11 @@ export function createCityService(deps: CityServiceDependencies): CityService {
     levelUp: (input) => executeLevelUp(deps, input),
     bumpPlayerMailVersion: (cityId) => executeBumpPlayerMailVersion(deps, cityId),
     getPlayerMailVersion: (cityId) => executeGetPlayerMailVersion(deps, cityId),
+    listCitySummariesByRegion: (regionId) => deps.repository.listCitySummariesByRegion(regionId),
+    listBorderPairsByRegion: (regionId) => deps.repository.listBorderPairsByRegion(regionId),
+    incrementCityTollPending: (cityId, deltaAmount, gameDate) =>
+      deps.repository.incrementCityTollPending(cityId, deltaAmount, gameDate),
+    countActiveCitiesWithForeignGateway: (regionIds) =>
+      deps.repository.countActiveCitiesWithForeignGateway(regionIds),
   };
 }

@@ -16,13 +16,21 @@ import {
   immediateOpResultSchema,
   immediateOpSchema,
   MAX_CREDIT_LIST_LIMIT,
+  MAX_REGION_RESULT_MAIN_DESTINATIONS,
+  MAX_REGION_RESULT_PORTS,
+  MAX_REGION_RESULT_TIER_KEYS,
+  MAX_REGION_RESULT_TRANSIT_FLOWS,
   MAX_SYNC_REQUEST_BYTES,
   MAX_SYNC_RESPONSE_BYTES,
   MIN_PROTOCOL_VERSION,
   offlineClaimSummarySchema,
   policyTierSchema,
   PROTOCOL_VERSION,
+  regionResultPortKindSchema,
+  regionResultPortMetricSchema,
   regionResultSummarySchema,
+  regionResultTransitFlowSchema,
+  regionResultTransitModeSchema,
   saveHeaderSchema,
   syncBuildingSchema,
   syncChangesSchema,
@@ -32,10 +40,15 @@ import {
   syncRoadSegmentSchema,
   syncSummaryReportSchema,
   taxRateByClassSchema,
+  tierSaleRateEntrySchema,
   zonePatchSchema,
   type CitySyncRequest,
   type CitySyncResult,
+  type RegionResultPortMetric,
+  type RegionResultSummary,
+  type RegionResultTransitFlow,
   type SyncChanges,
+  type TierSaleRateEntry,
 } from './index';
 
 const VALID_SHA256 = 'a'.repeat(64);
@@ -952,5 +965,306 @@ describe('同步与入账协议 v4（sync.ts）', () => {
     expect(
       citySyncResultSchema.safeParse({ ...baseResult, bankruptOnlineLeftSec: -1 }).success,
     ).toBe(false);
+  });
+
+  it('协议 v11 regionResultSummary 兼容 v10 旧字段并严格校验新增分档售出率、按口统计、过境货流与主要去向', () => {
+    expect(MAX_REGION_RESULT_TIER_KEYS).toBe(64);
+    expect(MAX_REGION_RESULT_PORTS).toBe(32);
+    expect(MAX_REGION_RESULT_TRANSIT_FLOWS).toBe(64);
+    expect(MAX_REGION_RESULT_MAIN_DESTINATIONS).toBe(16);
+    expect(regionResultPortKindSchema.options).toEqual([
+      'highway',
+      'rail',
+      'riverPort',
+      'domesticAirport',
+      'internationalAirport',
+      'internationalPort',
+    ]);
+    expect(regionResultTransitModeSchema.options).toEqual(['highway', 'rail', 'waterway', 'air']);
+
+    // v10 仅含既有必填字段完全通过
+    const v10Summary: RegionResultSummary = {
+      regionId: 'c_1_1',
+      gameDate: 20,
+      saleRates: { 'consumerGood:2': 850, 'highTech:4': 900 },
+      visitorsShort: 120,
+      visitorsLong: 30,
+      shoppers: 60,
+    };
+    expect(regionResultSummarySchema.parse(v10Summary)).toEqual(v10Summary);
+
+    // v11 完整新增字段通过（覆盖全部口/设施枚举与过境方式枚举）
+    const entry: TierSaleRateEntry = {
+      regionalMilli: 400,
+      nationalMilli: 350,
+      foreignMilli: 250,
+    };
+    expect(tierSaleRateEntrySchema.parse(entry)).toEqual(entry);
+    expect(
+      tierSaleRateEntrySchema.parse({ regionalMilli: 0, nationalMilli: 0, foreignMilli: 1000 }),
+    ).toEqual({ regionalMilli: 0, nationalMilli: 0, foreignMilli: 1000 });
+
+    const byPort: RegionResultPortMetric[] = [
+      {
+        portKey: 'highway:c_1_1_1_c_1_1_2',
+        kind: 'highway',
+        pairId: 'c_1_1_1_c_1_1_2',
+        outboundUnits: 320,
+        inboundUnits: 180,
+        transitUnits: 90,
+        tollAmount: 14_500,
+      },
+      {
+        portKey: 'rail:c_1_1_1_c_1_1_5',
+        kind: 'rail',
+        pairId: 'c_1_1_1_c_1_1_5',
+        outboundUnits: 500,
+        inboundUnits: 210,
+        transitUnits: 400,
+        tollAmount: 22_000,
+      },
+      {
+        portKey: 'facility:riverPort:101',
+        kind: 'riverPort',
+        facilityId: 101,
+        outboundUnits: 150,
+        inboundUnits: 60,
+        transitUnits: 40,
+        tollAmount: 3_200,
+      },
+      {
+        portKey: 'facility:domesticAirport:102',
+        kind: 'domesticAirport',
+        facilityId: 102,
+        outboundUnits: 80,
+        inboundUnits: 0,
+        transitUnits: 0,
+        tollAmount: 0,
+      },
+      {
+        portKey: 'facility:internationalAirport:103',
+        kind: 'internationalAirport',
+        facilityId: 103,
+        outboundUnits: 200,
+        inboundUnits: 0,
+        transitUnits: 30,
+        tollAmount: 4_800,
+      },
+      {
+        portKey: 'facility:internationalPort:104',
+        kind: 'internationalPort',
+        facilityId: 104,
+        outboundUnits: 600,
+        inboundUnits: 0,
+        transitUnits: 120,
+        tollAmount: 9_600,
+      },
+    ];
+    for (const metric of byPort) {
+      expect(regionResultPortMetricSchema.parse(metric)).toEqual(metric);
+    }
+
+    const transitFlows: RegionResultTransitFlow[] = [
+      {
+        fromPortKey: 'highway:c_1_1_1_c_1_1_2',
+        toPortKey: 'highway:c_1_1_1_c_1_1_5',
+        mode: 'highway',
+        cargoUnits: 90,
+        tollAmount: 4_200,
+      },
+      {
+        fromPortKey: 'rail:c_1_1_1_c_1_1_2',
+        toPortKey: 'rail:c_1_1_1_c_1_1_5',
+        mode: 'rail',
+        cargoUnits: 400,
+        tollAmount: 18_000,
+      },
+      {
+        fromPortKey: 'river:N',
+        toPortKey: 'river:S',
+        mode: 'waterway',
+        cargoUnits: 40,
+        tollAmount: 1_500,
+      },
+      {
+        fromPortKey: 'highway:c_1_1_1_c_1_1_2',
+        toPortKey: 'facility:internationalAirport:103',
+        mode: 'air',
+        cargoUnits: 30,
+        tollAmount: 2_400,
+      },
+    ];
+    for (const flow of transitFlows) {
+      expect(regionResultTransitFlowSchema.parse(flow)).toEqual(flow);
+    }
+
+    const v11Summary: RegionResultSummary = {
+      ...v10Summary,
+      tierSaleRates: {
+        'consumerGood:2': entry,
+        'highTech:4': { regionalMilli: 100, nationalMilli: 200, foreignMilli: 600 },
+      },
+      tierAverage: {
+        'consumerGood:2': { regionalMilli: 350, nationalMilli: 300, foreignMilli: 200 },
+      },
+      byPort,
+      transitFlows,
+      mainDestinations: {
+        consumerGood: '青川地区',
+        highTech: '星海联邦',
+      },
+    };
+    expect(regionResultSummarySchema.parse(v11Summary)).toEqual(v11Summary);
+    expect(citySyncResultSchema.parse(buildCitySyncResult({ regionResult: v11Summary }))).toEqual(
+      buildCitySyncResult({ regionResult: v11Summary }),
+    );
+
+    // 售出率超 1000、负数或非整数均拒绝
+    for (const badEntry of [
+      { regionalMilli: 1001, nationalMilli: 0, foreignMilli: 0 },
+      { regionalMilli: 0, nationalMilli: 1001, foreignMilli: 0 },
+      { regionalMilli: 0, nationalMilli: 0, foreignMilli: 1001 },
+      { regionalMilli: -1, nationalMilli: 0, foreignMilli: 0 },
+      { regionalMilli: 0, nationalMilli: -1, foreignMilli: 0 },
+      { regionalMilli: 0, nationalMilli: 0, foreignMilli: -1 },
+      { regionalMilli: 12.5, nationalMilli: 0, foreignMilli: 0 },
+    ]) {
+      expect(tierSaleRateEntrySchema.safeParse(badEntry).success).toBe(false);
+      expect(
+        regionResultSummarySchema.safeParse({
+          ...v10Summary,
+          tierSaleRates: { 'consumerGood:2': badEntry },
+        }).success,
+      ).toBe(false);
+    }
+
+    // 非法 tierSaleRates / tierAverage 键（缺星级、0★、5★、非法字符）全部拒绝
+    for (const badKey of ['consumerGood', 'consumerGood:0', 'consumerGood:5', 'bad-key:2', ':1']) {
+      expect(
+        regionResultSummarySchema.safeParse({
+          ...v10Summary,
+          tierSaleRates: { [badKey]: entry },
+        }).success,
+      ).toBe(false);
+      expect(
+        regionResultSummarySchema.safeParse({
+          ...v10Summary,
+          tierAverage: { [badKey]: entry },
+        }).success,
+      ).toBe(false);
+    }
+
+    // tierSaleRates / tierAverage 键数上限：64 通过，65 拒绝
+    const maxTierMap: Record<string, TierSaleRateEntry> = {};
+    for (let i = 0; i < MAX_REGION_RESULT_TIER_KEYS; i += 1) {
+      maxTierMap[`cat_${String(i)}:2`] = entry;
+    }
+    expect(
+      regionResultSummarySchema.safeParse({
+        ...v10Summary,
+        tierSaleRates: maxTierMap,
+        tierAverage: maxTierMap,
+      }).success,
+    ).toBe(true);
+    const overflowTierMap = { ...maxTierMap, overflow_cat: entry };
+    const overflowValidKeyTierMap = { ...maxTierMap, 'cat_64:2': entry };
+    expect(
+      regionResultSummarySchema.safeParse({ ...v10Summary, tierSaleRates: overflowTierMap })
+        .success,
+    ).toBe(false);
+    expect(
+      regionResultSummarySchema.safeParse({ ...v10Summary, tierSaleRates: overflowValidKeyTierMap })
+        .success,
+    ).toBe(false);
+    expect(
+      regionResultSummarySchema.safeParse({ ...v10Summary, tierAverage: overflowValidKeyTierMap })
+        .success,
+    ).toBe(false);
+
+    // byPort：32 项通过，33 项、非法枚举、空键或负数值拒绝
+    const maxPorts = Array.from({ length: MAX_REGION_RESULT_PORTS }, (_, i) => ({
+      portKey: `port_${String(i)}`,
+      kind: 'highway' as const,
+      outboundUnits: 0,
+      inboundUnits: 0,
+      transitUnits: 0,
+      tollAmount: 0,
+    }));
+    expect(regionResultSummarySchema.safeParse({ ...v10Summary, byPort: maxPorts }).success).toBe(
+      true,
+    );
+    expect(
+      regionResultSummarySchema.safeParse({
+        ...v10Summary,
+        byPort: [...maxPorts, { ...maxPorts[0], portKey: 'port_overflow' }],
+      }).success,
+    ).toBe(false);
+    for (const badPort of [
+      { ...byPort[0], portKey: '' },
+      { ...byPort[0], portKey: 'p'.repeat(65) },
+      { ...byPort[0], kind: 'bus' },
+      { ...byPort[0], pairId: '' },
+      { ...byPort[2], facilityId: 0 },
+      { ...byPort[0], outboundUnits: -1 },
+      { ...byPort[0], inboundUnits: -1 },
+      { ...byPort[0], transitUnits: -1 },
+      { ...byPort[0], tollAmount: -1 },
+    ]) {
+      expect(regionResultPortMetricSchema.safeParse(badPort).success).toBe(false);
+    }
+
+    // transitFlows：64 项通过，65 项、非法方式、空键或负数值拒绝
+    const maxFlows = Array.from({ length: MAX_REGION_RESULT_TRANSIT_FLOWS }, (_, i) => ({
+      fromPortKey: `from_${String(i)}`,
+      toPortKey: `to_${String(i)}`,
+      mode: 'rail' as const,
+      cargoUnits: 10,
+      tollAmount: 100,
+    }));
+    expect(
+      regionResultSummarySchema.safeParse({ ...v10Summary, transitFlows: maxFlows }).success,
+    ).toBe(true);
+    expect(
+      regionResultSummarySchema.safeParse({
+        ...v10Summary,
+        transitFlows: [...maxFlows, { ...maxFlows[0], fromPortKey: 'from_overflow' }],
+      }).success,
+    ).toBe(false);
+    for (const badFlow of [
+      { ...transitFlows[0], fromPortKey: '' },
+      { ...transitFlows[0], toPortKey: '' },
+      { ...transitFlows[0], mode: 'sea' },
+      { ...transitFlows[0], cargoUnits: -1 },
+      { ...transitFlows[0], tollAmount: -1 },
+    ]) {
+      expect(regionResultTransitFlowSchema.safeParse(badFlow).success).toBe(false);
+    }
+
+    // mainDestinations：16 项通过，17 项、非法键、空值或超 64 字值拒绝
+    const maxDestinations: Record<string, string> = {};
+    for (let i = 0; i < MAX_REGION_RESULT_MAIN_DESTINATIONS; i += 1) {
+      maxDestinations[`cat_${String(i)}`] = `地区${String(i)}`;
+    }
+    expect(
+      regionResultSummarySchema.safeParse({ ...v10Summary, mainDestinations: maxDestinations })
+        .success,
+    ).toBe(true);
+    expect(
+      regionResultSummarySchema.safeParse({
+        ...v10Summary,
+        mainDestinations: { ...maxDestinations, cat_16: '超限地区' },
+      }).success,
+    ).toBe(false);
+    for (const badDestinations of [
+      { consumerGood: '' },
+      { consumerGood: '地'.repeat(65) },
+      { 'bad.key': '青川地区' },
+      { $set: '青川地区' },
+    ]) {
+      expect(
+        regionResultSummarySchema.safeParse({ ...v10Summary, mainDestinations: badDestinations })
+          .success,
+      ).toBe(false);
+    }
   });
 });

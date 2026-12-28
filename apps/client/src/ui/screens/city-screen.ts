@@ -5,17 +5,19 @@ import {
   type CitySatisfactionBreakdown,
 } from '@city-link/sim';
 import { Container, Graphics, Rectangle } from 'pixi.js';
-import type { ServiceViewSubMode } from '../../game/build-catalog';
+import type { FreightViewSubMode, ServiceViewSubMode } from '../../game/build-catalog';
 import {
   createEconomyController,
   type EconomyOverlayCategory,
 } from '../../game/economy-controller';
 import type { NeighborMapEntry } from '../../game/neighbor-loader';
 import type { CityEndedScreenState, CityScreenState } from '../../game/start-flow';
+import { extractFreightBorderPortsFromPairs } from '../../game/trade-controller';
 import {
   type BorderOverlayStats,
   type CityMapView,
   createCityMapView,
+  type FreightOverlayStats,
 } from '../../render/city-map-view';
 import { getNeighborCenterWorld } from '../../render/neighbor-gray-map';
 import type { PopulationViewMode } from '../../render/population-overlay';
@@ -117,7 +119,9 @@ export interface CityScreenView extends ScreenView {
   setBadgeGlowProgress(phase01: number | null): void;
   openBorderPortById(pairId: string, kind: BorderPortKind): boolean;
   setBorderFrozenTime(timeMs: number | null, pulsePhase01?: number | null): void;
+  setFreightAnimationPhase(phase01: number | null): void;
   getBorderOverlayStats(): BorderOverlayStats | null;
+  getFreightOverlayStats(): FreightOverlayStats | null;
   openPopulationCard(): void;
   openSatisfactionCard(): void;
   openViewTray(): void;
@@ -130,6 +134,7 @@ export interface CityScreenView extends ScreenView {
     readonly mode: ActiveServiceDataViewMode | 'none';
     readonly serviceSubMode: ServiceViewSubMode;
     readonly trafficSubMode: TrafficSubMode;
+    readonly freightSubMode: FreightViewSubMode;
   };
   tickFrame(deltaMs: number): void;
   handleWheelZoom(event: WheelZoomInput): void;
@@ -576,7 +581,11 @@ function createEconomyViewMethods(
     setBorderFrozenTime: (timeMs: number | null, pulsePhase01?: number | null) => {
       rt.mapView?.setBorderFrozenTime(timeMs, pulsePhase01);
     },
+    setFreightAnimationPhase: (phase01: number | null) => {
+      rt.mapView?.setFreightAnimationPhase(phase01);
+    },
     getBorderOverlayStats: () => rt.mapView?.getRenderStats().borderOverlay ?? null,
+    getFreightOverlayStats: () => rt.mapView?.getRenderStats().freightOverlay ?? null,
   };
 }
 
@@ -606,6 +615,7 @@ function createDataViewAccessors(
       mode: rt.serviceViewMode,
       serviceSubMode: rt.serviceViewSubMode,
       trafficSubMode: rt.trafficSubMode,
+      freightSubMode: rt.freightSubMode,
     }),
   };
 }
@@ -946,7 +956,7 @@ function refreshOpenMiniCardsIfChanged(
   overlayHost.syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
 }
 
-function mountCityBuildHostIfTerrainReady(params: {
+interface MountBuildHostParams {
   readonly metrics: UiLayoutMetrics;
   readonly rt: CityScreenRuntime;
   readonly hudLayer: Container;
@@ -957,9 +967,50 @@ function mountCityBuildHostIfTerrainReady(params: {
   readonly serviceViewCtrl: ServiceDataViewController;
   readonly economyViewCtrl: EconomyViewController;
   readonly actions: CityScreenActions;
-}): CityBuildHostHandle | null {
+}
+
+function buildCityBuildHostCallbacks(params: MountBuildHostParams): CityBuildHostCallbacks {
   const { rt, overlayStack, overlayHost, popViewCtrl, serviceViewCtrl, economyViewCtrl, actions } =
     params;
+  return {
+    isStandaloneDataViewOpen: () => isAnyStandaloneViewOpen(rt),
+    onSpeedUpRequest: actions.onSpeedUpRequest,
+    onPressMoney: () => {
+      overlayStack.togglePrimary({ kind: 'mini-card', id: 'money' });
+    },
+    onMoneyFloat: (text) => {
+      rt.hud.showMoneyFloat(text);
+    },
+    onTrafficInspect: (request, tileIndex) => {
+      rt.trafficFlow.open(request, tileIndex);
+    },
+    onOpenFreightViewFromBuilding: (_buildingId, tileIndex) => {
+      serviceViewCtrl.open('freight', {
+        freightSubMode: 'all',
+        source: 'e2',
+        returnTileIndex: tileIndex,
+      });
+    },
+    onSimSnapshotUpdated: () => {
+      popViewCtrl.refresh();
+      serviceViewCtrl.refresh();
+      economyViewCtrl.refresh();
+      refreshOpenMiniCardsIfChanged(rt, overlayStack, overlayHost);
+    },
+    onTransportHubBuilt: () => {
+      const sub = actions.notifySubscribeController ?? actions.getNotifySubscribeController?.();
+      void sub?.triggerSubscribe('first_dock_or_freight');
+    },
+    onModeOrStateChanged: (patch) => {
+      applyBuildHostStatePatch(patch, { ...params, nowFn: actions.now });
+    },
+  };
+}
+
+function mountCityBuildHostIfTerrainReady(
+  params: MountBuildHostParams,
+): CityBuildHostHandle | null {
+  const { rt, actions } = params;
   if (!rt.state.terrain) return null;
   return createCityBuildHost({
     metrics: params.metrics,
@@ -972,32 +1023,7 @@ function mountCityBuildHostIfTerrainReady(params: {
     syncSink: actions.getBuildSyncSink?.(),
     frozenSim: actions.frozenSim,
     now: actions.now,
-    callbacks: {
-      isStandaloneDataViewOpen: () => isAnyStandaloneViewOpen(rt),
-      onSpeedUpRequest: actions.onSpeedUpRequest,
-      onPressMoney: () => {
-        overlayStack.togglePrimary({ kind: 'mini-card', id: 'money' });
-      },
-      onMoneyFloat: (text) => {
-        rt.hud.showMoneyFloat(text);
-      },
-      onTrafficInspect: (request, tileIndex) => {
-        rt.trafficFlow.open(request, tileIndex);
-      },
-      onSimSnapshotUpdated: () => {
-        popViewCtrl.refresh();
-        serviceViewCtrl.refresh();
-        economyViewCtrl.refresh();
-        refreshOpenMiniCardsIfChanged(rt, overlayStack, overlayHost);
-      },
-      onTransportHubBuilt: () => {
-        const sub = actions.notifySubscribeController ?? actions.getNotifySubscribeController?.();
-        void sub?.triggerSubscribe('first_dock_or_freight');
-      },
-      onModeOrStateChanged: (patch) => {
-        applyBuildHostStatePatch(patch, { ...params, nowFn: actions.now });
-      },
-    },
+    callbacks: buildCityBuildHostCallbacks(params),
   });
 }
 
@@ -1070,6 +1096,8 @@ function ensureFallbackEconomyController(rt: CityScreenRuntime, actions: CityScr
   rt.economyController = createEconomyController({
     session: rt.buildHost.simSession,
     syncController: actions.getBuildSyncSink?.(),
+    getBorderPorts: () =>
+      extractFreightBorderPortsFromPairs(rt.borderController?.store.get().pairs ?? []),
     now: () => rt.state.clockNowMs ?? (actions.now?.() ?? Date.now()) + rt.state.serverTimeOffsetMs,
   });
 }
@@ -1105,6 +1133,10 @@ function buildCityOverlayHostForScreen(
     },
     onShowToast: (message) => {
       rt.buildHost?.showNotice(message);
+    },
+    getSeenNewTags: () => rt.buildHost?.simSession.getState().seenNewTags,
+    onMarkNewTagSeen: (tag) => {
+      rt.buildHost?.buildController.markToolSeen(tag);
     },
     instant: frozenSim,
   });

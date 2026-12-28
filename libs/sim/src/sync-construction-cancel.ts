@@ -12,6 +12,7 @@ import type {
   SyncRoadSegment,
 } from '@city-link/protocol';
 import { encodeZoneType } from './codec-sections';
+import { getTransportHubUniqueGroup, normalizeTransportHubSubtype } from './facility-catalog';
 import type { FacilityFootprintRect } from './facility-catalog';
 import { ceilDiv, mulDivFloor } from './fixed-math';
 import { isIntersectionConversion } from './intersection-works';
@@ -171,7 +172,11 @@ function canRollbackCompletedPlantUpgrade(
   ctx: ConstructionsCancelContext,
 ): rollback is VerifiedFacilityUpgradeRollback {
   if (rollback?.facilityId !== obj.id) return false;
-  if (obj.status !== 'active' || obj.kind !== 'utility_plant') return false;
+  const isRollbackableKind =
+    obj.kind === 'utility_plant' ||
+    (obj.kind === 'transport_facility' &&
+      normalizeTransportHubSubtype(rollback.fromSubtype, rollback.fromLevel) === 'domesticAirport');
+  if (obj.status !== 'active' || !isRollbackableKind) return false;
   if (!canStillUndo(prev, ctx)) return false;
   if (obj.level !== prev.toLevel) return false;
   return !doesRectOverlapOtherFacility(ctx.objectsMap, obj.id, {
@@ -424,12 +429,44 @@ function cancelBuildConstruction(
     : cancelZoneUndoConstruction(prev, ctx);
 }
 
+function hasOtherHubInSameGroup(
+  objectsMap: ReadonlyMap<number, SyncFacilityObject>,
+  obj: SyncFacilityObject,
+): boolean {
+  if (obj.kind !== 'transport_facility') return false;
+  const key = normalizeTransportHubSubtype(obj.subtype, obj.level);
+  if (!key) return false;
+  const group = getTransportHubUniqueGroup(key);
+  for (const other of objectsMap.values()) {
+    if (other.id === obj.id || other.kind !== 'transport_facility') continue;
+    const otherKey = normalizeTransportHubSubtype(other.subtype, other.level);
+    if (otherKey && getTransportHubUniqueGroup(otherKey) === group) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function undoFacilityDemolishConstruction(
+  prev: SyncConstruction,
+  ctx: ConstructionsCancelContext,
+): void {
+  if (!canStillUndo(prev, ctx)) return;
+  const obj = ctx.objectsMap.get(prev.objectId);
+  if (obj?.status !== 'demolishing') return;
+  if (hasOtherHubInSameGroup(ctx.objectsMap, obj)) return;
+  ctx.objectsMap.set(obj.id, { ...obj, status: 'active' });
+}
+
 function cancelSingleConstruction(
   prev: SyncConstruction,
   { tracks, isWaivedTile }: CancelSurvey,
   ctx: ConstructionsCancelContext,
 ): number {
-  if (prev.kind === 'demolish') return 0;
+  if (prev.kind === 'demolish') {
+    undoFacilityDemolishConstruction(prev, ctx);
+    return 0;
+  }
   const refundOf = (paid: number): number => computeCancelRefund({ ...prev, paid }, ctx);
   const line = ctx.linesMap.get(prev.objectId);
   if (line) return cancelLineConstruction(prev, line, ctx, refundOf);

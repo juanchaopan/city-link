@@ -198,7 +198,7 @@ flowchart TB
 | 接口和期限                   | city                 | `border_pair`                                         | 以 version 为条件更新；改 `city.running_port` 的事务以读到的值为条件；协议 v10 提供 `border.list` / `border.checkEdge` 只读查询（见 ADR-0022） | 两边都没有线头、也没有期限时删                                                                    |
 | 城市摘要和收件箱             | city                 | `city_summary`、`city_inbox`                          | 摘要只在新游戏日的第一次同步、影响别人的字段变了、城市结束时写，带 sync_seq，存着的比这次旧、而且没标 ended 才写 | 城市结束时摘要标 ended，结算从此跳过它                                                            |
 | 校验记录                     | city                 | `sync_audit`                                          | 每游戏日一行                                                                                                     | 注销时删                                                                                          |
-| 地区结算、全国需求、外国市场 | trade                | `region_result`、`national_demand`、`foreign_market`  | 写 region_result 就是提交点；国家汇总用最新一份，不等                                                            | region_result 保留最近 3 天                                                                       |
+| 地区结算、全国需求、外国市场 | trade                | `region_result`、`national_demand`、`foreign_market`  | 写 region_result 就是提交点；国家汇总用最新一份，不等；协议 v11 在 `city.sync` 响应 `regionResult` 增量下发分档售出率、地区均值、逐口货量/过路费、过境流向与主要去向（见 ADR-0023） | region_result 保留最近 3 天（由每日维护清理）                                                     |
 | 入账                         | trade                | `credit`、`credit_counter`、`offline_claim`、`reward` | `_id` 是“来源:来源编号”，天然防重；seq 不留空洞                                                                  | 已计入超过 7 天的 credit 删掉                                                                     |
 | 激励广告和直接领取           | trade                | `ad_grant`、`free_grant`                              | transaction_id 唯一；free_grant 的 `_id` 带日期和次数                                                            | 注销时去掉 player_id                                                                              |
 | 站内信和订阅额度             | ops                  | `mail`、`wx_notify_quota`                             | 写信时给收信玩家的 city_inbox.mail_version 加一                                                                  | 已读、已解决的信 30 天后删，待处理和未领取的不删                                                  |
@@ -214,7 +214,7 @@ flowchart TB
 | 数据类型               | 迁移方式                                                    | 执行位置与规则                                                                                                              |
 | ---------------------- | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | 云数据库集合结构与索引 | 增量演进（先加后删，分两次发布）                            | 微信云数据库为文档型无模式库，字段采用向前兼容的先增后删策略；索引与集合变更随部署脚本执行，回滚云函数无需回滚数据          |
-| 玩家本地与云端存档文件 | 增量读取兼容（按 `schema_version` / `config_version` 升级） | 存档头携带 `schema_version`（当前 `CTSV v6`，含楼的运行态、就业分配、服务状态、公交地铁线路、交通分配、经济进度/24h 收支历史与本城通知信各段，向后兼容读取 `v1` 到 `v5`，见 ADR-0015 到 ADR-0018、ADR-0021；#35 保持 `CTSV v6` 不变，按玩家一次性引导/订阅提示存本地 KV，见 ADR-0022）和 `config_version`，客户端与云函数读取旧格式时按版本号顺次转换；服务端同时兼容当前与上一版配置 |
+| 玩家本地与云端存档文件 | 增量读取兼容（按 `schema_version` / `config_version` 升级） | 存档头携带 `schema_version`（当前 `CTSV v7`，新增段 20 持久化最近 3 次参与地区结算的售出率平滑窗口与最新下发结果，向后兼容读取 `v1` 到 `v6`；已核数据保持 `CTVF v1` 并新增可选段 16 记录最近 3 份售出率上限历史，见 ADR-0015 到 ADR-0018、ADR-0021 到 ADR-0023）和 `config_version`，客户端与云函数读取旧格式时按版本号顺次转换；服务端同时兼容当前与上一版配置 |
 | 地形文件与素材包       | 按版本不可变生成（无需原地迁移）                            | 按 `terrain_version` 和素材版本独立存放，旧版本保留                                                                         |
 
 ## 各组件运行方式
@@ -504,4 +504,4 @@ sequenceDiagram
 - 10 级以后的内容（摩天楼、高铁）：等级表和配置表按版本扩展。
 - Cocos Creator：ADR-0003 真机验证失败时，`libs/*`、`net` 和服务端可以保留，只换掉 `render`、`ui` 和 `platform`。
 
-Last changed: #35 (2026-12-26)
+Last changed: #36 (2026-12-27)

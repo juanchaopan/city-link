@@ -149,14 +149,22 @@ export interface NewCountryBundle {
 
 /** world 模块数据访问接口。 */
 export interface WorldRepository {
+  listCountries(): Promise<CountryDoc[]>;
   findCountryById(countryId: string): Promise<CountryDoc | null>;
   createCountryBundleIdempotent(
     bundle: NewCountryBundle,
   ): Promise<{ created: boolean; country: CountryDoc }>;
   findRegionById(regionId: string): Promise<RegionDoc | null>;
   listRegionsByCountry(countryId: string): Promise<RegionDoc[]>;
+  listDueSettlementRegions(nowMs: number, limit: number): Promise<RegionDoc[]>;
+  claimRegionSettlementLease(
+    regionId: string,
+    expectedNextSettleAt: number,
+    nextSettleAt: number,
+  ): Promise<boolean>;
   findSlotById(slotId: string): Promise<SlotDoc | null>;
   listSlotsByRegion(regionId: string): Promise<SlotDoc[]>;
+  listSlotsByCountry(countryId: string): Promise<SlotDoc[]>;
   findSlotsByCountryCoords(
     countryId: string,
     coords: readonly { gx: number; gy: number }[],
@@ -171,12 +179,14 @@ export interface WorldRepository {
   }): Promise<boolean>;
   releaseSlotHold(slotId: string, playerId: string): Promise<void>;
   saveSlotTerrainSummary(slotId: string, summary: SlotTerrainUpdate): Promise<void>;
-  markRegionOpen(regionId: string, openedAt: number): Promise<void>;
+  markRegionOpen(regionId: string, openedAt: number, nextSettleAt?: number): Promise<void>;
   incrementRegionCityCount(regionId: string): Promise<RegionDoc | null>;
   decrementRegionCityCount(regionId: string): Promise<RegionDoc | null>;
   countRegionFreeSlots(regionId: string): Promise<number>;
+  findRiverNetworkByCountry(countryId: string): Promise<RiverNetworkDoc | null>;
   findGatewayById(gatewayId: string): Promise<GatewayDoc | null>;
   findGatewaysBySlotId(slotId: string): Promise<GatewayDoc[]>;
+  listGatewaysByCountry(countryId: string): Promise<GatewayDoc[]>;
   createSlotOffer(offer: SlotOfferDoc): Promise<SlotOfferDoc>;
   listPlayerSlotOffers(playerId: string): Promise<SlotOfferDoc[]>;
   updateSlotOffer(

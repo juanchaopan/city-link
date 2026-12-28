@@ -8,11 +8,106 @@ import { formatExportSupplyKey, getBuildingCategorySpec, isMallCategory } from '
 import type { MarketCommodityKey } from './building-catalog';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig, SupplyPerWorkerDayBpsConfig } from './config/types';
-import { clampInt, mulDivFloor } from './fixed-math';
+import { clampInt, mulDivCeil, mulDivFloor } from './fixed-math';
 import { hasActiveAgriTechPark, isObjectOperational } from './sync-costs';
-import type { VerifiedCityState } from './verified-codec';
+import type { VerifiedCityState, VerifiedTotals } from './verified-codec';
 
 const MAX_AGRICULTURE_STAR = 3;
+const BUILDING_MATERIAL_PER_OBJECT = 20;
+const SIGHTSEEING_TOWER_ID = 'sightseeing_tower';
+
+const ALL_MARKET_COMMODITY_KEYS: readonly MarketCommodityKey[] = [
+  'agriculture',
+  'mineral',
+  'buildingMaterial',
+  'industrialGood',
+  'consumerGood',
+  'highTech',
+  'officeService',
+];
+
+function sumTuple4(tuple: readonly [number, number, number, number]): number {
+  return tuple[0] + tuple[1] + tuple[2] + tuple[3];
+}
+
+function getSightseeingTowerOfficeMultBps(config: BalanceConfig): number {
+  const tower = config.map.rewardBuildings.find((item) => item.id === SIGHTSEEING_TOWER_ID);
+  const mod = tower?.modifiers.find(
+    (item) => item.target === 'com_office_demand' && item.modifierType === 'multiply',
+  );
+  return mod ? mod.value : BPS_SCALE;
+}
+
+/**
+ * 按已核汇总、活跃设施数与观光塔状态计算 7 类商品/服务的每日权威本地最大需求（纯整数向上取整）。
+ * 供服务端夹紧 `unmet_demand`、`export_supply` 下界与核对税收售出率上限共用。
+ */
+export function computeMaxLocalDemandByCategory(
+  totals: VerifiedTotals,
+  activeObjectCount: number,
+  hasSightseeingTower = false,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): Record<MarketCommodityKey, number> {
+  const pop = totals.totalPopulation;
+  const comJobs = sumTuple4(totals.commercialJobsByStars);
+  const indJobs = sumTuple4(totals.industrialJobsByStars);
+  const agrJobs = sumTuple4(totals.agriculturalJobsByStars);
+  const d = config.demand;
+  const rd = d.residentDemandPerDayBps;
+  const fm = d.factoryMaterialConsumptionPerJobBps;
+
+  const baseOffice = mulDivCeil(
+    (comJobs + indJobs + agrJobs) * d.officeServiceDemandPerNonOfficeJobBps,
+    1,
+    BPS_SCALE,
+  );
+  const officeService = hasSightseeingTower
+    ? mulDivCeil(baseOffice, getSightseeingTowerOfficeMultBps(config), BPS_SCALE)
+    : baseOffice;
+
+  return {
+    consumerGood: mulDivCeil(pop * Math.max(...rd.consumerGoodByStar), 1, BPS_SCALE),
+    agriculture: mulDivCeil(pop * rd.agricultureAllStars + indJobs * fm.agriculture, 1, BPS_SCALE),
+    highTech: mulDivCeil(
+      pop * Math.max(...rd.highTechByStar) + comJobs * d.officeHighTechDemandPerJobBps,
+      1,
+      BPS_SCALE,
+    ),
+    mineral: mulDivCeil(indJobs * fm.mineral, 1, BPS_SCALE),
+    industrialGood: mulDivCeil(indJobs * fm.industrialGood, 1, BPS_SCALE),
+    buildingMaterial:
+      mulDivCeil(pop * rd.buildingMaterialPerResident, 1, BPS_SCALE) +
+      Math.max(0, Math.trunc(activeObjectCount)) * BUILDING_MATERIAL_PER_OBJECT,
+    officeService,
+  };
+}
+
+/**
+ * 结合权威 `verifiedSupply` 与各类 `maxLocalDemand`，按本城“从低星（1★ → 4★）买起”规则
+ * 计算每项 2★–4★ `cat:star` 键的权威对外供应下界 `minExportSupply`，防止少报或省略 `exportSupply` 刷高外部售出率。
+ */
+export function computeMinExportSupply(
+  verifiedSupply: Readonly<Record<string, number>>,
+  maxLocalDemand: Readonly<Record<MarketCommodityKey, number>>,
+): Record<string, number> {
+  const minExport = new Map<string, number>();
+  for (const cat of ALL_MARKET_COMMODITY_KEYS) {
+    let remLocal = Math.max(0, Math.trunc(maxLocalDemand[cat]));
+    const maxStar = cat === 'agriculture' ? MAX_AGRICULTURE_STAR : 4;
+    for (let star = 1; star <= maxStar; star++) {
+      const key = formatExportSupplyKey(cat, star);
+      const rawSup = Object.hasOwn(verifiedSupply, key) ? (verifiedSupply[key] ?? 0) : 0;
+      const sup = Math.max(0, Math.trunc(rawSup));
+      if (sup <= 0) continue;
+      const maxConsumedHere = Math.min(sup, remLocal);
+      remLocal -= maxConsumedHere;
+      if (star >= 2) {
+        minExport.set(key, sup - maxConsumedHere);
+      }
+    }
+  }
+  return Object.fromEntries(minExport);
+}
 
 /**
  * 计算单栋建筑的每日产量（农田/工业/办公）或每日服务容量（商场）；住宅返回 0。

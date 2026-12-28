@@ -2,6 +2,7 @@
 
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
+import { FREIGHT_VIEW_UNLOCK_LEVEL } from '../../game/build-catalog';
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import { stopPointerDown } from './bubble-parts';
@@ -32,6 +33,7 @@ interface ViewTrayItemDef {
   readonly id: string;
   readonly label: string;
   readonly unlockLevel: number;
+  readonly newTag?: string;
   readonly target: ViewTrayTarget;
   readonly drawIcon: (g: Graphics, cx: number, cy: number) => void;
 }
@@ -94,8 +96,9 @@ const VIEW_TRAY_ITEMS: readonly ViewTrayItemDef[] = [
   {
     id: 'freight',
     label: '货运',
-    unlockLevel: 2,
-    target: { kind: 'coming-soon' },
+    unlockLevel: FREIGHT_VIEW_UNLOCK_LEVEL,
+    newTag: 'view:freight',
+    target: { kind: 'data-view', mode: 'freight' },
     drawIcon: (g, cx, cy) => {
       drawFreightBoxIcon(g, cx, cy, 0.95);
     },
@@ -104,6 +107,7 @@ const VIEW_TRAY_ITEMS: readonly ViewTrayItemDef[] = [
     id: 'metro',
     label: '地铁',
     unlockLevel: 6,
+    newTag: 'view:metro',
     target: { kind: 'data-view', mode: 'metro' },
     drawIcon: (g, cx, cy) => {
       drawMetroIcon(g, cx, cy, 0.95);
@@ -115,6 +119,8 @@ export interface ViewTrayCallbacks {
   readonly onOpenDataView: (mode: ActiveServiceDataViewMode) => void;
   readonly onOpenPopulationView: () => void;
   readonly onShowToast: (message: string) => void;
+  readonly seenNewTags?: ReadonlySet<string>;
+  readonly onMarkNewSeen?: (tag: string) => void;
 }
 
 function createCenteredText(
@@ -129,9 +135,32 @@ function createCenteredText(
   return node;
 }
 
+function createViewNewPill(itemId: string): Container {
+  const pill = new Container();
+  pill.label = `view-tray-new-${itemId}`;
+  const label = createText(
+    '新',
+    { fill: color.brown, fontSize: fontSize.xs, fontWeight: 'bold' },
+    false,
+  );
+  const w = Math.max(22, Math.ceil(label.width) + 8);
+  const h = 16;
+  pill.addChild(
+    new Graphics()
+      .roundRect(0, 0, w, h, h / 2)
+      .fill(color.starGold)
+      .stroke({ color: color.starGoldStroke, width: 1.2 }),
+  );
+  label.anchor.set(0.5, 0.5);
+  label.position.set(w / 2, h / 2);
+  pill.addChild(label);
+  return pill;
+}
+
 function createItemButton(
   def: ViewTrayItemDef,
   isUnlocked: boolean,
+  showNewBadge: boolean,
   width: number,
   onPress: () => void,
 ): ButtonContainer {
@@ -157,6 +186,10 @@ function createItemButton(
   );
   if (!isUnlocked) {
     visual.addChild(createCenteredText(`Lv${String(def.unlockLevel)}`, color.grayText, width, 48));
+  } else if (showNewBadge) {
+    const newPill = createViewNewPill(def.id);
+    newPill.position.set(width - Math.ceil(newPill.width) + 2, -5);
+    visual.addChild(newPill);
   }
 
   const button = new ButtonContainer(visual);
@@ -171,6 +204,9 @@ function openItem(def: ViewTrayItemDef, isUnlocked: boolean, callbacks: ViewTray
   if (!isUnlocked) {
     callbacks.onShowToast(`Lv${String(def.unlockLevel)} 解锁`);
     return;
+  }
+  if (def.newTag) {
+    callbacks.onMarkNewSeen?.(def.newTag);
   }
   const { target } = def;
   if (target.kind === 'data-view') callbacks.onOpenDataView(target.mode);
@@ -189,7 +225,10 @@ export function createViewTrayBody(
   const itemWidth = Math.floor((width - space.m * 2 - space.s * (COLUMN_COUNT - 1)) / COLUMN_COUNT);
   VIEW_TRAY_ITEMS.forEach((def, index) => {
     const isUnlocked = cityLevel >= def.unlockLevel;
-    const button = createItemButton(def, isUnlocked, itemWidth, () => {
+    const showNewBadge = Boolean(
+      isUnlocked && def.newTag && callbacks.seenNewTags && !callbacks.seenNewTags.has(def.newTag),
+    );
+    const button = createItemButton(def, isUnlocked, showNewBadge, itemWidth, () => {
       openItem(def, isUnlocked, callbacks);
     });
     const column = index % COLUMN_COUNT;

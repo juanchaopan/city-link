@@ -1045,7 +1045,7 @@ describe('save-codec（CTSV 当前版本与旧版本兼容）', () => {
   });
 
   it('CTSV v5 往返保留线路、改线中的原线路和交通进度；缺段 13/14 的 v4 存档按没有线路、零负荷恢复', () => {
-    expect(SAVE_SCHEMA_VERSION).toBe(6);
+    expect(SAVE_SCHEMA_VERSION).toBe(7);
     const state = createCitySimState();
     const original = {
       id: 60,
@@ -1172,7 +1172,7 @@ describe('save-codec（CTSV 当前版本与旧版本兼容）', () => {
 
     const { bytes } = encodeCitySave(exportCitySave(state));
     const decoded = decodeCitySave(bytes);
-    expect(decoded.header.schemaVersion).toBe(6);
+    expect(decoded.header.schemaVersion).toBe(7);
     const restored = loadCitySaveIntoState(decoded, BALANCE_CONFIG_V1, 4);
     expect(restored.xp).toBe(state.xp);
     expect(restored.xpTotal).toBe(state.xpTotal);

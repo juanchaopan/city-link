@@ -6,6 +6,7 @@ import {
   type MaintenanceStatus,
   type PendingCredit,
   RANDOM_CITY_NAMES,
+  type RegionResultSummary,
   REQUIRED_PRIVACY_VERSION,
   type SlotPreviewResult,
 } from '@city-link/protocol';
@@ -72,6 +73,10 @@ import {
   type SyncController,
   type SyncStatusSnapshot,
 } from './sync-controller';
+import {
+  extractFreightBorderPortsFromPairs,
+  extractMatchedThroughRoutePorts,
+} from './trade-controller';
 
 export * from './start-flow-types';
 
@@ -144,6 +149,11 @@ interface ActiveCitySession {
   readonly unsubMail: () => void;
 }
 
+interface PendingRegionResultEntry {
+  readonly regionResult: RegionResultSummary;
+  readonly serverTime: number;
+}
+
 interface FlowRuntime {
   readonly client: GameClient;
   readonly storage: StartFlowStorage;
@@ -179,6 +189,7 @@ interface FlowRuntime {
   unsubSync: (() => void) | null;
   activeCitySession: ActiveCitySession | null;
   pendingBaselineSave: { cityId: string; save: CitySaveData } | null;
+  pendingRegionResults: Map<string, Map<number, PendingRegionResultEntry>>;
   enteredOfflineFromCache: boolean;
   cachedPlayerId: string | null | undefined;
 }
@@ -226,6 +237,7 @@ function disposeSyncController(rt: FlowRuntime): void {
   rt.syncController?.dispose();
   rt.syncController = null;
   rt.pendingBaselineSave = null;
+  rt.pendingRegionResults.clear();
   rt.enteredOfflineFromCache = false;
 }
 
@@ -359,10 +371,27 @@ function createActiveCitySession(
   coastal: boolean,
 ): ActiveCitySession {
   const saveManager = rt.syncController?.saveManager;
+  const border = createBorderController({
+    cityId: city.cityId,
+    session,
+    client: rt.client,
+    syncExecutor: rt.syncController ?? undefined,
+    storage: rt.storage,
+    getPlayerId: () => resolvePlayerId(rt),
+    getIsOnline: () => isCityOnline(rt, city.cityId),
+    initialPortsVersion: city.portsVersion,
+    initialRunningPort: city.runningPort,
+    saveManager,
+    now: () => serverNow(rt),
+    onServerError: (error) => {
+      handleCityControllerServerError(rt, city, error);
+    },
+  });
   const economy = createEconomyController({
     session,
     syncController: rt.syncController ?? undefined,
     saveManager,
+    getBorderPorts: () => extractFreightBorderPortsFromPairs(border.store.get().pairs),
     now: () => serverNow(rt),
   });
   const level = createLevelController({
@@ -389,22 +418,6 @@ function createActiveCitySession(
     },
   });
   const { mail, unsubMail } = attachCityMailController(rt, city, session);
-  const border = createBorderController({
-    cityId: city.cityId,
-    session,
-    client: rt.client,
-    syncExecutor: rt.syncController ?? undefined,
-    storage: rt.storage,
-    getPlayerId: () => resolvePlayerId(rt),
-    getIsOnline: () => isCityOnline(rt, city.cityId),
-    initialPortsVersion: city.portsVersion,
-    initialRunningPort: city.runningPort,
-    saveManager,
-    now: () => serverNow(rt),
-    onServerError: (error) => {
-      handleCityControllerServerError(rt, city, error);
-    },
-  });
   return { cityId: city.cityId, session, economy, level, mail, border, unsubMail };
 }
 
@@ -464,6 +477,10 @@ function ensureCitySimSession(
           ...pickEconomySyncMeta(city),
         }),
     clockOriginMs: city.clockOrigin,
+    getMatchedBorderPorts: () =>
+      rt.activeCitySession?.cityId === city.cityId
+        ? extractMatchedThroughRoutePorts(rt.activeCitySession.border.getViewModel().pairs)
+        : [],
     onLocalMailsChanged: () => {
       if (rt.activeCitySession?.cityId === city.cityId) {
         rt.activeCitySession.mail.syncLocalState();
@@ -474,6 +491,7 @@ function ensureCitySimSession(
     session.getState().creditsApplied = syncSnap.creditsApplied;
   }
   rt.activeCitySession = createActiveCitySession(rt, city, session, coastal);
+  flushPendingRegionResults(rt, rt.activeCitySession);
   observeInitialCityVersions(rt, city, rt.activeCitySession);
   return session;
 }
@@ -878,6 +896,61 @@ function shouldPreservePendingLocalTax(
   return !serverSplitLocked;
 }
 
+function persistSessionLocalSave(rt: FlowRuntime, active: ActiveCitySession): void {
+  if (!rt.syncController) return;
+  rt.syncController.saveManager.markDirty();
+  try {
+    const snap = rt.syncController.getStatus();
+    rt.syncController.saveManager.saveLocal(active.session.exportSave(snap.syncSeq));
+  } catch {
+    // 忽略本地二进制存储写入异常，保留脏标记待下次同步/退后台重试。
+  }
+}
+
+function bufferPendingRegionResult(
+  rt: FlowRuntime,
+  cityId: string,
+  regionResult: RegionResultSummary,
+  serverTime: number,
+): void {
+  let byDate = rt.pendingRegionResults.get(cityId);
+  if (!byDate) {
+    byDate = new Map();
+    rt.pendingRegionResults.set(cityId, byDate);
+  }
+  byDate.set(regionResult.gameDate, { regionResult, serverTime });
+}
+
+function flushPendingRegionResults(rt: FlowRuntime, active: ActiveCitySession): void {
+  const byDate = rt.pendingRegionResults.get(active.cityId);
+  if (!byDate || byDate.size === 0) return;
+  rt.pendingRegionResults.delete(active.cityId);
+  const ordered = [...byDate.values()].sort(
+    (a, b) => a.regionResult.gameDate - b.regionResult.gameDate,
+  );
+  let appliedAny = false;
+  for (const item of ordered) {
+    if (active.session.applyRegionResult(item.regionResult, item.serverTime)) {
+      appliedAny = true;
+    }
+  }
+  if (appliedAny) {
+    persistSessionLocalSave(rt, active);
+  }
+}
+
+function applyRegionResultFromSync(
+  rt: FlowRuntime,
+  active: ActiveCitySession,
+  result: CitySyncResult,
+): void {
+  if (!result.regionResult) return;
+  const applied = active.session.applyRegionResult(result.regionResult, result.serverTime);
+  if (applied) {
+    persistSessionLocalSave(rt, active);
+  }
+}
+
 function reconcileCitySyncResult(
   rt: FlowRuntime,
   cityId: string,
@@ -888,8 +961,12 @@ function reconcileCitySyncResult(
   const metaPatch = pickEconomySyncMeta(
     preserveLocalTax ? { ...result, taxByClass: undefined } : result,
   );
-  if (rt.activeCitySession?.cityId === cityId) {
-    rt.activeCitySession.session.syncMeta({ ...metaPatch, nowMs: result.serverTime });
+  const active = rt.activeCitySession?.cityId === cityId ? rt.activeCitySession : null;
+  if (active) {
+    active.session.syncMeta({ ...metaPatch, nowMs: result.serverTime });
+    applyRegionResultFromSync(rt, active, result);
+  } else if (result.regionResult) {
+    bufferPendingRegionResult(rt, cityId, result.regionResult, result.serverTime);
   }
   const cur = rt.store.get();
   if (cur.screen === 'city' && cur.city.cityId === cityId) {
@@ -906,8 +983,8 @@ function reconcileCitySyncResult(
       xpForNextLevel: computeXpForNextLevel(nextCity.level),
     });
   }
-  if (rt.activeCitySession?.cityId === cityId) {
-    const { mail, border } = rt.activeCitySession;
+  if (active) {
+    const { mail, border } = active;
     if (mail.getMailViewModel().isOffline) {
       void mail.notifyOnline();
     } else {
@@ -2122,6 +2199,22 @@ function createNamingAndSessionActions(rt: FlowRuntime) {
   };
 }
 
+function attachFlowNotifySubscribe(
+  rt: FlowRuntime,
+  deps: StartFlowDependencies,
+): NotifySubscribeController {
+  return createNotifySubscribeController({
+    requestSubscribeMessage: deps.requestSubscribeMessage,
+    client: deps.client,
+    storage: deps.storage,
+    getPlayerId: () => resolvePlayerId(rt),
+    getIsOnline: () => {
+      const cur = rt.store.get();
+      return cur.screen === 'city' ? !cur.offline && cur.sessionId !== null : true;
+    },
+  });
+}
+
 function createFlowRuntime(
   deps: StartFlowDependencies,
   rawStore: Store<StartFlowState>,
@@ -2166,20 +2259,12 @@ function createFlowRuntime(
     unsubSync: null,
     activeCitySession: null,
     pendingBaselineSave: null,
+    pendingRegionResults: new Map(),
     enteredOfflineFromCache: false,
     cachedPlayerId: undefined,
   };
   (rt as { notifySubscribe: NotifySubscribeController }).notifySubscribe =
-    createNotifySubscribeController({
-      requestSubscribeMessage: deps.requestSubscribeMessage,
-      client: deps.client,
-      storage: deps.storage,
-      getPlayerId: () => resolvePlayerId(rt),
-      getIsOnline: () => {
-        const cur = rt.store.get();
-        return cur.screen === 'city' ? !cur.offline && cur.sessionId !== null : true;
-      },
-    });
+    attachFlowNotifySubscribe(rt, deps);
   return rt;
 }
 

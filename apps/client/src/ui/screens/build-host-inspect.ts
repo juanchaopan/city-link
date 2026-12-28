@@ -1,6 +1,7 @@
 /** 点地图上的东西时打开对应的气泡（D8、E1 到 E12）。 */
 
 import {
+  getBorderTileIndex,
   isIntersectionConversion,
   isRailStationFacility,
   listTilesOfIntersectionWork,
@@ -11,15 +12,28 @@ import {
   tileXOf,
   tileYOf,
 } from '@city-link/sim';
+import type { BorderPortDisplayItem } from '../../game/border-selectors';
 import type { MapInspectResult } from '../../game/build-controller';
 import type { FacilityInspectDetail, ReadonlyFacilityRenderItem } from '../../game/city-sim-bridge';
 import type { EconomyOverlayData, EconomyOverlayObjectItem } from '../../game/economy-controller';
 import { computeFacilityLoadBps } from '../../game/facility-load';
 import {
+  buildFreightViewModel,
+  type BuildingTradeDestinationInfo,
+  extractFreightBorderPortsFromPairs,
+  getBorderPortTradeInfo,
+  getBuildingTradeDestination,
+  getHubBubbleInfo,
+  getMissingChannelAction,
+  type HubBubbleInfo,
+  type TollSourceItem,
+} from '../../game/trade-controller';
+import {
   createBuildingFlowRequest,
   createFacilityFlowRequest,
   createRoadFlowRequest,
 } from '../../game/traffic-flow-request';
+import { createBorderPortBubbleContent } from './border-bubbles';
 import {
   type BubbleContentResult,
   createConstructionBubbleContent,
@@ -34,7 +48,6 @@ import {
   resolveSimNowMs,
   showToastMessage,
 } from './build-host-runtime';
-import { resolveConnectionStatus } from './city-hud';
 import { openRailStationBubble, openTransportBubble } from './build-host-transport';
 import {
   createEmptyZoneBubbleContent,
@@ -42,6 +55,7 @@ import {
   createResidentialBubbleContent,
   createWorkplaceBubbleContent,
 } from './building-bubbles';
+import { resolveConnectionStatus } from './city-hud';
 import {
   createParkBubbleContent,
   createPublicServiceBubbleContent,
@@ -50,6 +64,7 @@ import {
   createWasteSiteBubbleContent,
 } from './facility-bubbles';
 import { createIntersectionBubbleContent } from './intersection-bubble';
+import { createHubBubbleContent } from './trade-bubbles';
 
 const DEFAULT_SPEEDUP_TOAST = '激励视频将于后续版本开放';
 /** 路口中心格的中心到环岛占地的边。 */
@@ -168,12 +183,57 @@ function findRenderFacilityItem(
   return { id, kind, subtype, level, anchorX, anchorY, width, depth, status };
 }
 
+function openTransportHubBubble(
+  rt: BuildHostRuntime,
+  hubInfo: HubBubbleInfo,
+  connected: boolean,
+): true {
+  const built = createHubBubbleContent(hubInfo, { connected });
+  mountAnchoredBubble(rt, {
+    kind: 'facility',
+    tile: resolveRectCenterTile(hubInfo),
+    built,
+  });
+  const state = rt.simSession.getState();
+  const pairs = rt.borderController?.store.get().pairs ?? [];
+  const borderPorts = extractFreightBorderPortsFromPairs(pairs);
+  const vm = buildFreightViewModel(state, 'all', borderPorts, rt.cityState.neighbors, {
+    terrain: rt.simSession.getTerrainView(),
+    config: rt.simSession.getConfig(),
+  });
+  const relatedKeySet = new Set(hubInfo.relatedFlowKeys);
+  const relatedFlows = vm.flows.filter(
+    (flow) =>
+      relatedKeySet.has(flow.flowKey) ||
+      flow.toPortKey === hubInfo.portKey ||
+      flow.fromPortKey === hubInfo.portKey,
+  );
+  rt.mapView?.setHubFlowHighlight({
+    facilityId: hubInfo.facilityId,
+    hubKey: hubInfo.hubKey,
+    anchorX: hubInfo.anchorX,
+    anchorY: hubInfo.anchorY,
+    width: hubInfo.width,
+    depth: hubInfo.depth,
+    flows: relatedFlows,
+  });
+  return true;
+}
+
 function openFacilityBubble(rt: BuildHostRuntime, inspect: Inspected<'facility'>): boolean {
   const { facility } = inspect;
   const detail = inspect.detail ?? rt.simSession.getFacilityDetail(facility.id);
   if (!detail) return false;
   if (detail.kind === 'generic' && isRailStationFacility(facility)) {
     return openRailStationBubble(rt, inspect, detail);
+  }
+  const hubInfo = getHubBubbleInfo(
+    rt.simSession.getState(),
+    facility.id,
+    rt.simSession.getConfig(),
+  );
+  if (hubInfo) {
+    return openTransportHubBubble(rt, hubInfo, detail.connected);
   }
   const built = createFacilityContent(rt, inspect, detail);
   if (!built) return false;
@@ -187,17 +247,33 @@ function openFacilityBubble(rt: BuildHostRuntime, inspect: Inspected<'facility'>
 function openMissingChannelTool(
   rt: BuildHostRuntime,
   channel: Exclude<MissingChannelKind, null>,
+  tradeInfo: BuildingTradeDestinationInfo | undefined,
+  buildingContext: { readonly buildingId: number; readonly tileIndex: number },
 ): void {
-  if (channel === 'neighbor') {
-    showToastMessage(rt, '货运视图将于后续版本开放');
+  clearActiveBubble(rt);
+  const action = tradeInfo?.missingChannelAction ?? getMissingChannelAction(channel);
+  if (action.openFreightView) {
+    if (rt.callbacks.onOpenFreightViewFromBuilding) {
+      rt.callbacks.onOpenFreightViewFromBuilding(
+        buildingContext.buildingId,
+        buildingContext.tileIndex,
+      );
+      return;
+    }
+    showToastMessage(rt, '货运视图未就绪');
     return;
   }
-  clearActiveBubble(rt);
-  rt.buildController.openTray(channel === 'rail' ? 'roads' : 'hubs');
+  if (action.buildCategory && action.buildTool) {
+    rt.buildController.openTray(action.buildCategory, action.buildTool);
+  }
 }
 
 function openBuildingBubble(rt: BuildHostRuntime, inspect: Inspected<'building'>): true {
   const { building, tiles } = inspect;
+  const rawBuilding = rt.simSession.getState().buildings.get(building.id);
+  const tradeInfo = rawBuilding
+    ? getBuildingTradeDestination(rt.simSession.getState(), rawBuilding)
+    : undefined;
   const onTrafficInspect = () => {
     rt.callbacks.onTrafficInspect?.(createBuildingFlowRequest(building, tiles), inspect.tileIndex);
   };
@@ -205,9 +281,13 @@ function openBuildingBubble(rt: BuildHostRuntime, inspect: Inspected<'building'>
     building.type === 'residential'
       ? createResidentialBubbleContent(building, { onTrafficInspect })
       : createWorkplaceBubbleContent(building, {
+          tradeInfo,
           onTrafficInspect,
           onOpenChannelTool: (channel) => {
-            openMissingChannelTool(rt, channel);
+            openMissingChannelTool(rt, channel, tradeInfo, {
+              buildingId: building.id,
+              tileIndex: inspect.tileIndex,
+            });
           },
         });
   mountAnchoredBubble(rt, { kind: 'building', tile: resolveRectCenterTile(building), built });
@@ -357,13 +437,150 @@ function openMatchedMaintenanceBubble(
   return openBubbleForResult(rt, inspect);
 }
 
-/** C2/C2a/C2b 经济着色视图下点地图：仅点中当前着色目标建筑/对象时打开气泡，点空地与非目标不响应。 */
+function makeConnectedBorderSide(kind: 'highway' | 'rail') {
+  return {
+    head: kind,
+    headSince: null,
+    matched: true,
+    since: null,
+    lastMatchedAt: null,
+    state: 'connected' as const,
+    waitingReason: null,
+    deadline: null,
+    freezeUntil: null,
+    remaining: null,
+    connectConstruction: null,
+    connectFinish: null,
+    cancelledConstruction: null,
+    cooldownUntil: null,
+  };
+}
+
+function isBorderPortKind(kind: TollSourceItem['portKind']): kind is 'highway' | 'rail' {
+  return kind === 'highway' || kind === 'rail';
+}
+
+function buildFallbackConnectedPortItem(
+  src: TollSourceItem,
+  dailyCargoUnits: number,
+  tollAmount: number,
+): BorderPortDisplayItem | null {
+  if (!src.pairId || !src.edge || src.cell === undefined || !isBorderPortKind(src.portKind)) {
+    return null;
+  }
+  const side = makeConnectedBorderSide(src.portKind);
+  return {
+    pairId: src.pairId,
+    edge: src.edge,
+    kind: src.portKind,
+    cell: src.cell,
+    tileIndex: getBorderTileIndex(src.edge, src.cell),
+    displayStatus: 'connected',
+    countdownText: '已接通',
+    shortBadgeText: '已接通',
+    isUrgentOrange: false,
+    isLegacyStub: false,
+    waitingReason: null,
+    freezeProgress: null,
+    connectButton: {
+      visible: false,
+      enabled: false,
+      recommendedTool: src.portKind === 'highway' ? 'two_lane' : 'rail_freight_station',
+      alternativeTool: null,
+      requiredLevel: 1,
+      disabledReason: null,
+      label: '去接上',
+    },
+    showFirstConnectGuide: false,
+    dailyFreight: dailyCargoUnits,
+    dailyToll: tollAmount,
+    everConnected: true,
+    ourSide: side,
+    neighborSide: side,
+    neighborCityId: 'neighbor',
+    neighborName: src.displayName,
+    neighborAvatarId: 1,
+  };
+}
+
+function findMatchingTollBorderSource(
+  rt: BuildHostRuntime,
+  sources: readonly TollSourceItem[],
+  tileIndex: number,
+  screenPos?: { readonly x: number; readonly y: number },
+): TollSourceItem | null {
+  const borderSources = sources.filter((item) => item.sourceKind === 'border_port');
+  if (borderSources.length === 0) return null;
+  if (screenPos && rt.mapView) {
+    const hitPort = rt.mapView.hitTestBorderPort(screenPos.x, screenPos.y);
+    if (hitPort) {
+      const matched = borderSources.find(
+        (item) => item.pairId === hitPort.port.pairId && item.portKind === hitPort.port.kind,
+      );
+      if (matched) return matched;
+    }
+    let best: TollSourceItem | null = null;
+    let bestDistSq = 44 * 44;
+    for (const src of borderSources) {
+      const pt = rt.mapView.tileToScreen(src.x, src.y, false);
+      const dx = pt.x - screenPos.x;
+      const dy = pt.y - screenPos.y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= bestDistSq) {
+        bestDistSq = d2;
+        best = src;
+      }
+    }
+    if (best) return best;
+  }
+  const tx = tileXOf(tileIndex, SIM_MAP_SIZE);
+  const ty = tileYOf(tileIndex, SIM_MAP_SIZE);
+  return (
+    borderSources.find((src) => Math.abs(src.x - tx) <= 3 && Math.abs(src.y - ty) <= 3) ?? null
+  );
+}
+
+function openTollSourceBubble(
+  rt: BuildHostRuntime,
+  tileIndex: number,
+  overlayData: EconomyOverlayData,
+  screenPos?: { readonly x: number; readonly y: number },
+): boolean {
+  const sources = overlayData.tollSources?.sources ?? [];
+  const hitBorder = findMatchingTollBorderSource(rt, sources, tileIndex, screenPos);
+  if (!hitBorder?.pairId || !isBorderPortKind(hitBorder.portKind)) return false;
+  if (rt.borderBridge?.openBorderPortById(hitBorder.pairId, hitBorder.portKind)) return true;
+
+  const tradeInfo = getBorderPortTradeInfo(
+    rt.simSession.getState(),
+    hitBorder.pairId,
+    hitBorder.portKind,
+  );
+  const fallbackPort = buildFallbackConnectedPortItem(
+    hitBorder,
+    tradeInfo.dailyCargoUnits,
+    tradeInfo.tollAmount,
+  );
+  if (!fallbackPort) return false;
+  const built = createBorderPortBubbleContent(
+    fallbackPort,
+    {},
+    { nowMs: resolveSimNowMs(rt), tradeInfo },
+  );
+  mountAnchoredBubble(rt, { kind: 'border_port', tile: { x: hitBorder.x, y: hitBorder.y }, built });
+  return true;
+}
+
+/** C2/C2a/C2b 经济着色视图下点地图：仅点中当前着色目标建筑/对象/收费边界接口时打开气泡，点空地与非目标不响应。 */
 export function openEconomyInspectBubble(
   rt: BuildHostRuntime,
   tileIndex: number,
   overlayData: EconomyOverlayData,
+  screenPos?: { readonly x: number; readonly y: number },
 ): boolean {
-  if (overlayData.kind === 'toll') return false;
+  if (overlayData.kind === 'toll') {
+    return openTollSourceBubble(rt, tileIndex, overlayData, screenPos);
+  }
   if (overlayData.kind === 'income_tax') {
     const x = tileXOf(tileIndex, SIM_MAP_SIZE);
     const y = tileYOf(tileIndex, SIM_MAP_SIZE);

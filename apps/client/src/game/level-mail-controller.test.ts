@@ -7,6 +7,7 @@ import {
   decodeCitySave,
   encodeCitySave,
   encodeTerrainSurfaceByte,
+  SAVE_SCHEMA_VERSION,
   SIM_MAP_SIZE,
   type SimTerrainView,
   TERRAIN_MINERAL,
@@ -521,7 +522,7 @@ describe('MailController 站内信合并、领奖防连点与防重复入账', (
       now: () => BASE_TIME + 3_000,
     });
     const exported = session.exportSave(9);
-    expect(exported.header.schemaVersion).toBe(6);
+    expect(exported.header.schemaVersion).toBe(SAVE_SCHEMA_VERSION);
     saveManager.saveLocal(exported);
     const loaded = saveManager.loadLocal();
     expect(loaded).not.toBeNull();

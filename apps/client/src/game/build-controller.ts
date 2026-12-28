@@ -88,10 +88,15 @@ import type { CitySimSession } from './city-sim-types';
 export type * from './build-catalog';
 export {
   BUILD_CATEGORIES,
+  FREIGHT_VIEW_SUB_MODES,
+  FREIGHT_VIEW_UNLOCK_LEVEL,
   getAutoViewForBuildTool,
   getBuildToolDisplayName,
+  getFreightViewSubModeUnlockLevel,
   isFacilityBrushTool,
   isFacilityPlaceTool,
+  isFreightViewSubModeUnlocked,
+  isTransportHubTool,
   isZoneBuildTool,
   resolveFacilityPlaceToolSpec,
   toolToBrushZoneType,
@@ -164,6 +169,7 @@ function selectTool(rt: BuildRuntime, tool: ActiveBuildTool): SelectToolResult {
     markSaveDirty(rt);
   }
   clearDraftState(rt);
+  rt.focusedCatalogItemId = null;
   rt.activeTool = tool;
   rt.mode = tool === 'demolish' ? 'demolish' : 'build';
   applyAutoView(rt, tool);
@@ -187,25 +193,29 @@ function leaveTool(rt: BuildRuntime, mode: 'tray' | 'idle'): void {
   clearDraftState(rt);
   restoreSavedDataView(rt);
   rt.borderConstraints = null;
+  rt.focusedCatalogItemId = null;
   rt.activeTool = null;
   rt.mode = mode;
 }
 
 function createToolActions(rt: BuildRuntime) {
   return {
-    openTray(category?: BuildCategoryId) {
+    openTray(category?: BuildCategoryId, focusItemId?: string) {
       leaveTool(rt, 'tray');
       if (category) rt.selectedCategory = category;
+      rt.focusedCatalogItemId = focusItemId ?? null;
       rt.publish();
     },
     closeTray() {
       if (rt.mode !== 'tray') return;
+      rt.focusedCatalogItemId = null;
       rt.mode = 'idle';
       rt.publish();
     },
     selectCategory(category: BuildCategoryId) {
-      if (rt.selectedCategory === category) return;
+      if (rt.selectedCategory === category && rt.focusedCatalogItemId === null) return;
       rt.selectedCategory = category;
+      rt.focusedCatalogItemId = null;
       rt.publish();
     },
     selectTool: (tool: ActiveBuildTool) => selectTool(rt, tool),
@@ -496,12 +506,14 @@ export function createBuildController(options: BuildControllerOptions): BuildCon
     version: 1,
     mode: 'idle',
     selectedCategory: 'roads',
+    focusedCatalogItemId: null,
     activeTool: null,
     savedDataViewBeforeBuild: null,
     highwayElevated: false,
     interchangeTemplate: 'trumpet',
     zoneDensityCap: 'low',
     facilityHighlightViewport: null,
+    cachedHighlightState: null,
     cachedHighlightTiles: [],
     cachedHighlightKey: '',
     activeUndo: null,

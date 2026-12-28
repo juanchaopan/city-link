@@ -75,6 +75,7 @@ import type { SimTerrainView } from './terrain-view';
 import { TrafficAssigner } from './traffic-assigner';
 import { ensureTrafficExhaustFresh } from './traffic-exhaust';
 import type { ExternalTrip } from './traffic-inputs';
+import type { BorderPortTileLookup } from './trade-traffic';
 
 /** 整点微步管道依赖注入项。 */
 export interface HourlySimPipelineDeps {
@@ -85,6 +86,8 @@ export interface HourlySimPipelineDeps {
   readonly getExternalMarketInput?: (state: CitySimState) => LocalMarketExternalInput | undefined;
   /** 当天外来的车：外地客人、出货和过境货运；不提供时没有外来车。 */
   readonly getExternalTrips?: (state: CitySimState) => readonly ExternalTrip[];
+  /** 可选：边界接口 `portKey -> 边界格索引` 映射，供货运货车交通注入定位高速边界口。 */
+  readonly getBorderPortTiles?: (state: CitySimState) => BorderPortTileLookup | undefined;
   /** 是否在整点市场步后直接将本小时四类税收计入 `state.money` 与 `state.localNetSinceAck`（默认 true）。 */
   readonly creditHourlyTax?: boolean;
   /** 是否在整点维护步直接从 `state.money` 与 `state.localNetSinceAck` 扣减本小时维护费（默认 false，由接入维护费上报的调用方显式开启）。 */
@@ -489,7 +492,11 @@ export function registerHourlySimPipeline(
   }
   let assigner: TrafficAssigner | null = null;
   scheduler.registerHourlyTask('hourly_traffic', ({ state, gameHour, config }, hasTime) => {
-    assigner ??= new TrafficAssigner(deps.config ?? config, deps.getExternalTrips);
+    assigner ??= new TrafficAssigner(
+      deps.config ?? config,
+      deps.getExternalTrips,
+      deps.getBorderPortTiles,
+    );
     return assigner.run(state, gameHour, hasTime);
   });
   return steps;
@@ -611,7 +618,11 @@ export function runFullHourlyTick(
     { cityLevel, simNowMs, eligibleIncomeCents: fin.eligibleIncomeCents, config: cfg },
     deps,
   );
-  new TrafficAssigner(cfg, deps.getExternalTrips).run(state, resolvedHour, () => true);
+  new TrafficAssigner(cfg, deps.getExternalTrips, deps.getBorderPortTiles).run(
+    state,
+    resolvedHour,
+    () => true,
+  );
 
   return {
     gameHour: resolvedHour,

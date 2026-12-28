@@ -16,6 +16,7 @@ import {
   type RegionResultSummary,
   type SyncChanges,
   type TaxByClass,
+  type TierSaleRateEntry,
 } from '@city-link/protocol';
 import {
   BALANCE_CONFIG_V1,
@@ -24,9 +25,11 @@ import {
   capDisplayXp,
   computeSaveHash,
   decodeCitySave,
+  deriveMaxSaleCapsFromHistory,
   encodeVerifiedState,
   evaluateBankruptcyTransition,
   getBankruptcyRedline,
+  recordRegionResultIntoSaleCapHistory,
   updateXpLevelMilestones,
   VERIFIED_DATA_VERSION,
   verifyBaselineRebuild,
@@ -36,12 +39,13 @@ import {
   type SimTerrainView,
   type SyncAuditClip,
   type TaxRateByClass,
+  type ThroughRouteBorderPort,
   type VerifiedCityState,
 } from '@city-link/sim';
 import type { PlayerDoc } from '../../identity';
 import { AppError, type IdGenerator } from '../../shared';
 import type { TerrainService } from '../../terrain';
-import type { OfflineClaimDraft, TradeService } from '../../trade';
+import type { OfflineClaimDraft, RegionResultCityEntry, TradeService } from '../../trade';
 import type { SlotDoc } from '../../world';
 import type {
   BorderExpiryGuard,
@@ -57,6 +61,7 @@ import type {
 import {
   evaluateImmediateOpCheck,
   getSideDoc,
+  otherSideOf,
   parsePairSides,
   toImmediateOpResult,
 } from './city-border';
@@ -65,7 +70,11 @@ import {
   type PlannedBorderRecheckMutation,
 } from './city-border-recheck';
 import { buildPlannedCitySnapshot } from './city-snapshot';
-import { buildPlannedCitySummary } from './city-summary';
+import {
+  buildPlannedCitySummary,
+  isForbiddenObjectKey,
+  shouldBuildCitySummary,
+} from './city-summary';
 import {
   collectAllowedBorderRailTiles,
   collectAllowedBorderStationTiles,
@@ -97,6 +106,7 @@ export interface SyncCityDeps extends PostCommitDeps {
   terrain?: TerrainService;
   terrainCache?: TerrainViewCache;
   climateCache?: SlotClimateCache;
+  settleOffsetCache?: Map<string, number>;
   generateId: IdGenerator;
   conflictRetryDelayMs?: number;
 }
@@ -552,6 +562,7 @@ async function computeBaselineRebuildBatch(
     serverNow,
     existingPorts: prevVerified.ports,
     existingSaleCaps: prevVerified.saleCaps,
+    existingSaleCapHistory: prevVerified.saleCapHistory,
     existingClearedForestRuns: prevVerified.clearedForestRuns,
     existingPaidForestCredit: prevVerified.paidForestCredit,
     adSpeedups,
@@ -1063,41 +1074,48 @@ function planTollTransfer(
 ): PlannedTollTransfer | null {
   if (!inbox || inbox.toll_pending <= 0) return null;
   const intervalMs = BALANCE_CONFIG_V1.time.tollPayoutMergeIntervalSec * 1_000;
-  const firstSyncAfterEnter = city.sync_seq === 0 || city.last_sync_at <= city.session_at;
+  const firstSyncAfterEnter =
+    city.sync_seq === 0 || city.last_sync_at <= city.session_at || inbox.toll_credited_at === 0;
   const elapsedEnough = serverNow - inbox.toll_credited_at >= intervalMs;
   if (!firstSyncAfterEnter && !elapsedEnough) return null;
   return { amount: inbox.toll_pending, tollUpto: inbox.toll_upto };
 }
 
-const FORBIDDEN_SALE_RATE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
-
-function mergeRegionSaleRates(
-  target: Record<string, number>,
-  saleRates: Readonly<Record<string, number>>,
-): void {
-  for (const [key, rate] of Object.entries(saleRates)) {
-    if (FORBIDDEN_SALE_RATE_KEYS.has(key) || Object.hasOwn(Object.prototype, key)) continue;
-    const prev = Object.hasOwn(target, key) ? (target[key] ?? 0) : 0;
-    target[key] = Math.max(prev, Math.min(1_000, Math.max(0, rate)));
-  }
+function computeExpectedSettledGameDate(
+  clockOrigin: number,
+  settleOffsetSec: number,
+  serverNow: number,
+): number {
+  const shifted = serverNow - clockOrigin - Math.max(0, Math.trunc(settleOffsetSec)) * 1_000;
+  return Math.max(0, Math.floor(shifted / MS_PER_GAME_DAY));
 }
 
-async function refreshRegionSaleCaps(
-  trade: TradeService,
-  city: CityDoc,
-  nextVerifiedState: VerifiedCityState,
-  gameDate: number,
-): Promise<RegionResultSummary | null> {
-  if (gameDate <= nextVerifiedState.saleCaps.latestRegionGameDate) {
-    return null;
+function extractTierSaleRatesForHistory(
+  cityEntry: RegionResultCityEntry,
+): Record<string, TierSaleRateEntry> {
+  const out: Record<string, TierSaleRateEntry> = {};
+  if (cityEntry.tier_sale_rates) {
+    for (const [key, entry] of Object.entries(cityEntry.tier_sale_rates)) {
+      if (isForbiddenObjectKey(key)) continue;
+      out[key] = { ...entry };
+    }
+    return out;
   }
-  const latest = await trade.findLatestRegionResult(city.region_id, gameDate);
-  if (!latest) return null;
-  const cityEntry = Object.hasOwn(latest.per_city, city.id) ? latest.per_city[city.id] : undefined;
-  if (!cityEntry) return null;
+  for (const [key, rate] of Object.entries(cityEntry.sale_rates)) {
+    if (isForbiddenObjectKey(key)) continue;
+    out[key] = {
+      regionalMilli: Math.min(1_000, Math.max(0, Math.trunc(rate))),
+      nationalMilli: 0,
+      foreignMilli: 0,
+    };
+  }
+  return out;
+}
 
-  nextVerifiedState.saleCaps.latestRegionGameDate = latest.game_date;
-  mergeRegionSaleRates(nextVerifiedState.saleCaps.ratesMilli, cityEntry.sale_rates);
+function toProtocolRegionResultSummary(
+  latest: Awaited<ReturnType<TradeService['findLatestRegionResult']>> & object,
+  cityEntry: RegionResultCityEntry,
+): RegionResultSummary {
   return {
     regionId: latest.region_id,
     gameDate: latest.game_date,
@@ -1105,7 +1123,118 @@ async function refreshRegionSaleCaps(
     visitorsShort: cityEntry.visitors_short,
     visitorsLong: cityEntry.visitors_long,
     shoppers: cityEntry.shoppers,
+    ...(cityEntry.tier_sale_rates
+      ? { tierSaleRates: structuredClone(cityEntry.tier_sale_rates) }
+      : {}),
+    ...(latest.tier_average ? { tierAverage: structuredClone(latest.tier_average) } : {}),
+    ...(cityEntry.by_port ? { byPort: cityEntry.by_port.map((p) => ({ ...p })) } : {}),
+    ...(cityEntry.transit_flows
+      ? { transitFlows: cityEntry.transit_flows.map((f) => ({ ...f })) }
+      : {}),
+    ...(cityEntry.main_destinations
+      ? { mainDestinations: { ...cityEntry.main_destinations } }
+      : {}),
   };
+}
+
+async function refreshRegionSaleCaps(
+  trade: TradeService,
+  city: CityDoc,
+  nextVerifiedState: VerifiedCityState,
+  expectedGameDate: number,
+): Promise<RegionResultSummary | null> {
+  if (expectedGameDate <= nextVerifiedState.saleCaps.latestRegionGameDate) {
+    return null;
+  }
+  const latest = await trade.findLatestRegionResult(city.region_id, expectedGameDate);
+  if (!latest || latest.game_date <= nextVerifiedState.saleCaps.latestRegionGameDate) {
+    return null;
+  }
+  const cityEntry = Object.hasOwn(latest.per_city, city.id) ? latest.per_city[city.id] : undefined;
+  if (!cityEntry) return null;
+
+  const tierRates = extractTierSaleRatesForHistory(cityEntry);
+  const nextHistory = recordRegionResultIntoSaleCapHistory(
+    nextVerifiedState.saleCapHistory ?? [],
+    latest.game_date,
+    tierRates,
+  );
+  nextVerifiedState.saleCapHistory = nextHistory;
+  const derived = deriveMaxSaleCapsFromHistory(nextHistory, nextVerifiedState.saleCaps);
+  nextVerifiedState.saleCaps = {
+    ratesMilli: derived.ratesMilli,
+    latestRegionGameDate: Math.max(derived.latestRegionGameDate, latest.game_date),
+  };
+  return toProtocolRegionResultSummary(latest, cityEntry);
+}
+
+function resolvePlannedOurPortMatched(
+  pairId: string,
+  kind: BorderPortKind,
+  baseMatched: boolean,
+  mutations: readonly PlannedBorderRecheckMutation[],
+): boolean {
+  let matched = baseMatched;
+  for (const m of mutations) {
+    if (m.pairId !== pairId || m.kind !== kind) continue;
+    if (m.action === 'connect_from_net' || m.action === 'complete_frozen') matched = true;
+    else if (m.action === 'disconnect') matched = false;
+  }
+  return matched;
+}
+
+function appendPairPortsForSummary(params: {
+  pair: BorderPairDoc;
+  ourSlotId: string;
+  edgeByNeighborSlot: ReadonlyMap<string, ThroughRouteBorderPort['edge']>;
+  recheckMutations: readonly PlannedBorderRecheckMutation[];
+  out: ThroughRouteBorderPort[];
+}): void {
+  const { pair, ourSlotId, edgeByNeighborSlot, recheckMutations, out } = params;
+  const ourSide: 'a' | 'b' | null =
+    pair.slot_a === ourSlotId ? 'a' : pair.slot_b === ourSlotId ? 'b' : null;
+  if (!ourSide) return;
+  const edge = edgeByNeighborSlot.get(ourSide === 'a' ? pair.slot_b : pair.slot_a);
+  if (!edge) return;
+  for (const kind of ['highway', 'rail'] as const) {
+    const port = pair.ports[kind];
+    if (!port) continue;
+    const ourMatched = resolvePlannedOurPortMatched(
+      pair.id,
+      kind,
+      Boolean(getSideDoc(port, ourSide).matched),
+      recheckMutations,
+    );
+    out.push({
+      pairId: pair.id,
+      edge,
+      cell: port.cell,
+      kind,
+      matched: ourMatched && Boolean(getSideDoc(port, otherSideOf(ourSide)).matched),
+    });
+  }
+}
+
+async function resolveCityMatchedBorderPortsForSummary(params: {
+  borderCache: SyncAttemptBorderCache;
+  city: CityDoc;
+  recheckMutations: readonly PlannedBorderRecheckMutation[];
+}): Promise<ThroughRouteBorderPort[]> {
+  const pairs = await params.borderCache.loadCityBorderPairs();
+  if (pairs.length === 0) return [];
+  const neighbors = await params.borderCache.loadRegionNeighborSlots(params.city.slot_id);
+  const edgeByNeighborSlot = new Map(neighbors.map((n) => [n.slot.id, n.edge]));
+  const result: ThroughRouteBorderPort[] = [];
+  for (const pair of pairs) {
+    appendPairPortsForSummary({
+      pair,
+      ourSlotId: params.city.slot_id,
+      edgeByNeighborSlot,
+      recheckMutations: params.recheckMutations,
+      out: result,
+    });
+  }
+  return result;
 }
 
 interface BuildSyncPlanParams {
@@ -1120,6 +1249,7 @@ interface BuildSyncPlanParams {
   ourSlot: SlotDoc | null;
   cityClimate: Climate | undefined;
   clockOrigin: number;
+  settleOffsetSec: number;
   hadPendingPostCommit: boolean;
   serverNow: number;
 }
@@ -1136,13 +1266,47 @@ interface AssembleSyncPlanParams {
     expiredPort: BorderExpiryGuard | null;
     mutations: PlannedBorderRecheckMutation[];
   };
+  borderPortsForSummary: readonly ThroughRouteBorderPort[];
   hasVerifiedAdGrants: boolean;
   regionResult: RegionResultSummary | null;
 }
 
+function buildSyncSummaryAndSnapshot(params: AssembleSyncPlanParams, isCityEnding: boolean) {
+  if (isCityEnding) {
+    return { plannedSummary: null, plannedSnapshot: null };
+  }
+  const { base, batch, gameDate, prevGameDate, plannedImmediateOps } = params;
+  const { city, player, request, prevVerified, serverNow } = base;
+  return {
+    plannedSummary: buildPlannedCitySummary({
+      city,
+      request,
+      prevVerified,
+      nextVerified: batch.nextVerifiedState,
+      nextVerifiedTaxByClass: batch.nextVerifiedTaxByClass,
+      nextVerifiedHoursMilli: batch.nextVerifiedHoursMilli,
+      plannedImmediateOps,
+      plannedRecheckCount: params.portRecheck.mutations.length,
+      borderPorts: params.borderPortsForSummary,
+      prevGameDate,
+      gameDate,
+      hadPendingPostCommit: base.hadPendingPostCommit,
+      serverNow,
+    }),
+    plannedSnapshot: buildPlannedCitySnapshot({
+      city,
+      avatarId: player.avatar_id,
+      request,
+      prevVerified,
+      nextVerified: batch.nextVerifiedState,
+      hadPendingPostCommit: base.hadPendingPostCommit,
+      existingSnapshot: base.existingSnapshot,
+    }),
+  };
+}
+
 function assembleSyncPlan(params: AssembleSyncPlanParams): SyncPlan {
-  const { base, batch, effectiveBudgetByService, gameDate, prevGameDate, plannedImmediateOps } =
-    params;
+  const { base, batch, effectiveBudgetByService, gameDate, plannedImmediateOps } = params;
   const { city, player, request, inbox, prevVerified, serverNow } = base;
   const bankruptcy = evaluateCityBankruptcy(city, player, request, batch, serverNow);
   const cityEndReason = detectCityEndReason(
@@ -1150,6 +1314,7 @@ function assembleSyncPlan(params: AssembleSyncPlanParams): SyncPlan {
     params.portRecheck.portExpired,
   );
   const isCityEnding = cityEndReason === 'bankrupt' || cityEndReason === 'border_deadline';
+  const { plannedSummary, plannedSnapshot } = buildSyncSummaryAndSnapshot(params, isCityEnding);
   return {
     batch,
     bankruptcy,
@@ -1171,32 +1336,8 @@ function assembleSyncPlan(params: AssembleSyncPlanParams): SyncPlan {
     plannedTollTransfer: planTollTransfer(city, inbox, serverNow),
     hasVerifiedAdGrants: params.hasVerifiedAdGrants,
     regionResult: params.regionResult,
-    plannedSummary: isCityEnding
-      ? null
-      : buildPlannedCitySummary({
-          city,
-          request,
-          prevVerified,
-          nextVerified: batch.nextVerifiedState,
-          nextVerifiedTaxByClass: batch.nextVerifiedTaxByClass,
-          nextVerifiedHoursMilli: batch.nextVerifiedHoursMilli,
-          plannedImmediateOps,
-          prevGameDate,
-          gameDate,
-          hadPendingPostCommit: base.hadPendingPostCommit,
-          serverNow,
-        }),
-    plannedSnapshot: isCityEnding
-      ? null
-      : buildPlannedCitySnapshot({
-          city,
-          avatarId: player.avatar_id,
-          request,
-          prevVerified,
-          nextVerified: batch.nextVerifiedState,
-          hadPendingPostCommit: base.hadPendingPostCommit,
-          existingSnapshot: base.existingSnapshot,
-        }),
+    plannedSummary,
+    plannedSnapshot,
   };
 }
 
@@ -1230,6 +1371,7 @@ async function runBorderRecheckIfNeeded(params: {
     deadlinePaused,
     serverNow: base.serverNow,
     loadCityBorderPairs: () => base.borderCache.loadCityBorderPairs(),
+    loadRegionNeighborSlots: () => base.borderCache.loadRegionNeighborSlots(base.city.slot_id),
   });
 }
 
@@ -1260,6 +1402,33 @@ function reverifyIfRejectedOpsContributedBorderTiles(
   return batchOutcome.reverifyWithBorderTiles(railFiltered.tiles, stationFiltered.tiles);
 }
 
+async function loadSummaryBorderPortsIfNeeded(params: {
+  base: BuildSyncPlanParams;
+  batch: ComputedSyncBatch;
+  plannedImmediateOps: readonly LastBatchImmediateOpRecord[];
+  recheckMutations: readonly PlannedBorderRecheckMutation[];
+  prevGameDate: number;
+  gameDate: number;
+}): Promise<ThroughRouteBorderPort[]> {
+  const needsSummary = shouldBuildCitySummary({
+    city: params.base.city,
+    request: params.base.request,
+    prevVerified: params.base.prevVerified,
+    nextVerified: params.batch.nextVerifiedState,
+    plannedImmediateOps: params.plannedImmediateOps,
+    plannedRecheckCount: params.recheckMutations.length,
+    prevGameDate: params.prevGameDate,
+    gameDate: params.gameDate,
+    hadPendingPostCommit: params.base.hadPendingPostCommit,
+  });
+  if (!needsSummary) return [];
+  return resolveCityMatchedBorderPortsForSummary({
+    borderCache: params.base.borderCache,
+    city: params.base.city,
+    recheckMutations: params.recheckMutations,
+  });
+}
+
 async function buildSyncPlan(params: BuildSyncPlanParams): Promise<SyncPlan> {
   const { deps, borderCache, city, player, request, ourSlot, clockOrigin, serverNow } = params;
   const effectiveBudgetByService = resolveEffectiveBudgetByService(city, request);
@@ -1282,17 +1451,27 @@ async function buildSyncPlan(params: BuildSyncPlanParams): Promise<SyncPlan> {
   ]);
   const batch = reverifyIfRejectedOpsContributedBorderTiles(batchOutcome, plannedImmediateOps);
   appendAcceptedPortsToVerifiedState(batch.nextVerifiedState, plannedImmediateOps);
-  const regionResult = await refreshRegionSaleCaps(
-    deps.trade,
-    city,
-    batch.nextVerifiedState,
-    gameDate,
+  const expectedSettledGameDate = computeExpectedSettledGameDate(
+    clockOrigin,
+    params.settleOffsetSec,
+    serverNow,
   );
-  const portRecheck = await runBorderRecheckIfNeeded({
+  const [regionResult, portRecheck] = await Promise.all([
+    refreshRegionSaleCaps(deps.trade, city, batch.nextVerifiedState, expectedSettledGameDate),
+    runBorderRecheckIfNeeded({
+      base: params,
+      batch,
+      plannedImmediateOps,
+      deadlinePaused,
+    }),
+  ]);
+  const borderPortsForSummary = await loadSummaryBorderPortsIfNeeded({
     base: params,
     batch,
     plannedImmediateOps,
-    deadlinePaused,
+    recheckMutations: portRecheck.mutations,
+    prevGameDate,
+    gameDate,
   });
   return assembleSyncPlan({
     base: params,
@@ -1302,9 +1481,22 @@ async function buildSyncPlan(params: BuildSyncPlanParams): Promise<SyncPlan> {
     prevGameDate,
     plannedImmediateOps,
     portRecheck,
+    borderPortsForSummary,
     hasVerifiedAdGrants: verifiedAdGrants.length > 0,
     regionResult,
   });
+}
+
+async function loadReplayRegionResult(
+  trade: TradeService,
+  city: CityDoc,
+  regionResultGameDate: number | undefined,
+): Promise<RegionResultSummary | null> {
+  if (regionResultGameDate === undefined) return null;
+  const doc = await trade.findRegionResultById(`${city.region_id}_${String(regionResultGameDate)}`);
+  if (!doc) return null;
+  const cityEntry = Object.hasOwn(doc.per_city, city.id) ? doc.per_city[city.id] : undefined;
+  return cityEntry ? toProtocolRegionResultSummary(doc, cityEntry) : null;
 }
 
 async function buildReplayResponse(params: {
@@ -1316,10 +1508,11 @@ async function buildReplayResponse(params: {
 }): Promise<CitySyncResult> {
   const { deps, city, input, lastResult, serverNow } = params;
   const clampedAfterSeq = Math.min(input.request.creditsApplied, city.credits_applied);
-  const [inbox, creditPage, freeGrantRemaining] = await Promise.all([
+  const [inbox, creditPage, freeGrantRemaining, regionResult] = await Promise.all([
     deps.repository.findCityInbox(city.id),
     deps.trade.listCredits(city.id, clampedAfterSeq),
     deps.trade.getFreeGrantRemaining(input.player.id, serverNow),
+    loadReplayRegionResult(deps.trade, city, lastResult.regionResultGameDate),
   ]);
   const offlineClaim = draftToOfflineClaimSummary(lastResult.offlineClaimDraft);
   return {
@@ -1330,6 +1523,7 @@ async function buildReplayResponse(params: {
     cityInbox: toProtocolInbox(inbox),
     newCredits: creditPage.credits,
     ...(offlineClaim ? { offlineClaim } : {}),
+    ...(regionResult ? { regionResult } : {}),
     adResults: [],
     freeGrantRemaining,
     gameDate: lastResult.gameDate,
@@ -1346,13 +1540,8 @@ async function buildReplayResponse(params: {
   };
 }
 
-function buildStampLastBatchResult(
-  nextSyncSeq: number,
-  plan: SyncPlan,
-  hasCancelledToClear: boolean,
-  intermediateStampedAt: number | null,
-): LastBatchResult {
-  const hasExternalWrites =
+function hasPostCommitExternalWrites(plan: SyncPlan, hasCancelledToClear: boolean): boolean {
+  return (
     plan.offlineClaimDraft !== null ||
     plan.plannedTollTransfer !== null ||
     plan.hasVerifiedAdGrants ||
@@ -1361,7 +1550,17 @@ function buildStampLastBatchResult(
     hasCancelledToClear ||
     plan.cityEndReason !== null ||
     plan.plannedSummary !== null ||
-    plan.plannedSnapshot !== null;
+    plan.plannedSnapshot !== null
+  );
+}
+
+function buildStampLastBatchResult(
+  nextSyncSeq: number,
+  plan: SyncPlan,
+  hasCancelledToClear: boolean,
+  intermediateStampedAt: number | null,
+): LastBatchResult {
+  const hasExternalWrites = hasPostCommitExternalWrites(plan, hasCancelledToClear);
 
   return {
     syncSeq: nextSyncSeq,
@@ -1372,6 +1571,7 @@ function buildStampLastBatchResult(
     ...(plan.expiredBorderPort ? { expiredBorderPort: plan.expiredBorderPort } : {}),
     immediateOps: plan.plannedImmediateOps,
     postCommitDone: !hasExternalWrites,
+    ...(plan.regionResult ? { regionResultGameDate: plan.regionResult.gameDate } : {}),
     intermediateStampedAt,
   };
 }
@@ -1743,6 +1943,18 @@ function resolveCachedSlotClimate(
   return climateCache?.get(slotId);
 }
 
+function resolveCachedSettleOffsetSec(
+  cache: Map<string, number> | undefined,
+  regionId: string,
+  fromRegion: number | undefined,
+): number {
+  if (fromRegion !== undefined) {
+    cache?.set(regionId, fromRegion);
+    return fromRegion;
+  }
+  return cache?.get(regionId) ?? 0;
+}
+
 function extractSyncContextFields(
   deps: SyncCityDeps,
   city: CityDoc,
@@ -1754,6 +1966,11 @@ function extractSyncContextFields(
     ourSlot: slotCtx?.slot ?? null,
     cityClimate: resolveCachedSlotClimate(deps.climateCache, city.slot_id, slotCtx?.region.climate),
     clockOrigin: slotCtx?.country.clock_origin ?? city.created_at,
+    settleOffsetSec: resolveCachedSettleOffsetSec(
+      deps.settleOffsetCache,
+      city.region_id,
+      slotCtx?.region.settle_offset,
+    ),
   };
 }
 
@@ -1787,7 +2004,7 @@ async function executeSingleSyncAttempt(
     deps.repository.findCitySnapshotsByIds([city.id]),
   ]);
   const ctxFields = extractSyncContextFields(deps, city, slotCtx, snapshots);
-  const borderCache = createSyncAttemptBorderCache(deps.repository, city.id);
+  const borderCache = createSyncAttemptBorderCache(deps.repository, deps.world, city.id);
   const plan = await buildSyncPlan({
     deps,
     borderCache,

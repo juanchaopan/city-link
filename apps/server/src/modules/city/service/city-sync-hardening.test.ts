@@ -14,6 +14,7 @@ import {
   createInitialCitySave,
   decodeVerifiedState,
   encodeCitySave,
+  tileIndexOf,
   validateFacilityTerrain,
 } from '@city-link/sim';
 import { describe, expect, it } from 'vitest';
@@ -71,6 +72,73 @@ function findFlatRectOnSlot(
     }
   }
   throw new Error(`未在位置 ${slotId} 找到 ${String(width)}×${String(depth)} 平地`);
+}
+
+function findAdjacentFlatRoadTiles(
+  view: ReturnType<typeof decodeTerrainView>,
+  anchorX: number,
+  anchorY: number,
+  width: number,
+  depth: number,
+): [number, number] | null {
+  for (let dx = 0; dx + 1 < width; dx++) {
+    for (const ry of [anchorY - 1, anchorY + depth]) {
+      const rx = anchorX + dx;
+      if (
+        validateFacilityTerrain(view, { anchorX: rx, anchorY: ry, width: 2, depth: 1 }, 'flat_land')
+          .ok
+      ) {
+        return [tileIndexOf(rx, ry), tileIndexOf(rx + 1, ry)];
+      }
+    }
+  }
+  for (let dy = 0; dy + 1 < depth; dy++) {
+    for (const rx of [anchorX - 1, anchorX + width]) {
+      const ry = anchorY + dy;
+      if (
+        validateFacilityTerrain(view, { anchorX: rx, anchorY: ry, width: 1, depth: 2 }, 'flat_land')
+          .ok
+      ) {
+        return [tileIndexOf(rx, ry), tileIndexOf(rx, ry + 1)];
+      }
+    }
+  }
+  return null;
+}
+
+function findRiverPortSpotOnSlot(
+  server: MemoryServer,
+  slotId: string,
+  avoid: { anchorX: number; anchorY: number; width: number; depth: number },
+): { anchorX: number; anchorY: number; roadTiles: [number, number] } {
+  const slot = mustGet(server.database.slots.get(slotId), 'slot');
+  const bytes = mustGet(
+    server.database.terrainFiles.get(mustGet(slot.terrain_file_id ?? undefined, 'terrain_file_id')),
+    'terrainBytes',
+  );
+  const view = decodeTerrainView(bytes);
+  for (let y = 3; y <= view.size - 5; y++) {
+    for (let x = 3; x <= view.size - 6; x++) {
+      const overlapsAvoid =
+        x < avoid.anchorX + avoid.width + 1 &&
+        x + 3 > avoid.anchorX - 1 &&
+        y < avoid.anchorY + avoid.depth + 1 &&
+        y + 2 > avoid.anchorY - 1;
+      if (overlapsAvoid) continue;
+      if (
+        !validateFacilityTerrain(
+          view,
+          { anchorX: x, anchorY: y, width: 3, depth: 2 },
+          'adjacent_navigable_river',
+        ).ok
+      ) {
+        continue;
+      }
+      const roadTiles = findAdjacentFlatRoadTiles(view, x, y, 3, 2);
+      if (roadTiles !== null) return { anchorX: x, anchorY: y, roadTiles };
+    }
+  }
+  throw new Error(`未在位置 ${slotId} 找到可建内河码头的临通航河平地`);
 }
 
 function makeEmptyChanges(overrides: Partial<SyncChanges> = {}): SyncChanges {
@@ -990,6 +1058,7 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
     cityA.last_sync_at = nowMs - 60_000;
     mustGet(server.database.regions.get(cityA.region_id), 'regionA').climate = 'cold';
     const icePos = findFlatRectOnSlot(server, a.slotId, 4, 4);
+    const dockPos = findRiverPortSpotOnSlot(server, a.slotId, { ...icePos, width: 4, depth: 4 });
     seedExecutedSpeedupGrants(server, a.playerId, a.cityId, nowMs);
 
     const hwChanges = buildConnectedBorderChanges({
@@ -1020,7 +1089,17 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
         },
         {
           changes: makeEmptyChanges({
-            roadsUpsert: [...hwChanges.roadsUpsert, ...railChanges.roadsUpsert],
+            roadsUpsert: [
+              ...hwChanges.roadsUpsert,
+              ...railChanges.roadsUpsert,
+              {
+                id: 7301,
+                grade: 'two_lane',
+                elevated: false,
+                tiles: dockPos.roadTiles,
+                length: 2,
+              },
+            ],
             railsUpsert: [...railChanges.railsUpsert],
             objectsUpsert: [
               ...hwChanges.objectsUpsert,
@@ -1030,8 +1109,8 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
                 kind: 'transport_facility',
                 subtype: 'riverPort',
                 level: 1,
-                anchorX: 10,
-                anchorY: 10,
+                anchorX: dockPos.anchorX,
+                anchorY: dockPos.anchorY,
                 width: 3,
                 depth: 2,
                 status: 'active',
@@ -1120,15 +1199,9 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
 
     const summary = mustGet(server.database.citySummaries.get(a.cityId), 'summary');
     expect(summary.unmet_demand).toEqual({ consumerGood: 0, agriculture: 0 });
-    expect(summary.through_routes).toEqual([
-      {
-        fromPairId: pairId,
-        fromKind: 'highway',
-        toPairId: pairId,
-        toKind: 'rail',
-        factorMilli: 5_000,
-      },
-    ]);
+    // REQ-015 严格隔离公路网与铁路网且仅计两边已接好同种接口对：跨网与伪造接口对不进入 through_routes
+    expect(summary.through_routes).toEqual([]);
+    expect(summary.slot_id).toBe(a.slotId);
     expect(summary.docks).toBe(1);
     expect(summary.facilities).toMatchObject({ riverPort: 1, ice_world: 1 });
     expect(summary.reward_attraction).toBe(550);

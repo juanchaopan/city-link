@@ -2,14 +2,18 @@
 
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
-import type { ServiceViewSubMode } from '../../game/build-catalog';
+import {
+  type FreightViewSubMode,
+  getFreightViewSubModeUnlockLevel,
+  type ServiceViewSubMode,
+} from '../../game/build-catalog';
 import type { TrafficSubMode } from '../../render/traffic-overlay';
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import { stopPointerDown } from './bubble-parts';
-import { drawLockIcon } from './build-icons';
+import { drawAirplaneIcon, drawCargoShipIcon, drawLockIcon } from './build-icons';
 import { drawRecycleIcon } from './service-icons';
-import { drawBusIcon, drawTruckIcon } from './transport-icons';
+import { drawBusIcon, drawTrainIcon, drawTruckIcon } from './transport-icons';
 import { drawServiceIcon } from './zone-icons';
 
 const { color, fontSize, space } = tokens;
@@ -106,6 +110,56 @@ export const TRAFFIC_TABS: readonly DataViewTabDef<TrafficSubMode>[] = [
     face: {
       draw: (g, cx, cy) => {
         drawTruckIcon(g, cx, cy, 1.1);
+      },
+    },
+  },
+];
+
+/** F7 货运视图的五个分项：全部、公路、铁路、水运、航空。 */
+export const FREIGHT_TABS: readonly DataViewTabDef<FreightViewSubMode>[] = [
+  {
+    id: 'all',
+    name: 'freight-tab-all',
+    unlockLevel: getFreightViewSubModeUnlockLevel('all'),
+    face: { text: '全部' },
+  },
+  {
+    id: 'highway',
+    name: 'freight-tab-highway',
+    unlockLevel: getFreightViewSubModeUnlockLevel('highway'),
+    face: {
+      draw: (g, cx, cy) => {
+        drawTruckIcon(g, cx, cy, 1.08);
+      },
+    },
+  },
+  {
+    id: 'rail',
+    name: 'freight-tab-rail',
+    unlockLevel: getFreightViewSubModeUnlockLevel('rail'),
+    face: {
+      draw: (g, cx, cy) => {
+        drawTrainIcon(g, cx, cy);
+      },
+    },
+  },
+  {
+    id: 'waterway',
+    name: 'freight-tab-waterway',
+    unlockLevel: getFreightViewSubModeUnlockLevel('waterway'),
+    face: {
+      draw: (g, cx, cy) => {
+        drawCargoShipIcon(g, cx, cy, 1.02);
+      },
+    },
+  },
+  {
+    id: 'air',
+    name: 'freight-tab-air',
+    unlockLevel: getFreightViewSubModeUnlockLevel('air'),
+    face: {
+      draw: (g, cx, cy) => {
+        drawAirplaneIcon(g, cx, cy, 1.02, false);
       },
     },
   },

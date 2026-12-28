@@ -673,6 +673,7 @@ export async function recheckAllCityBorderPorts(params: {
   deadlinePaused: boolean;
   serverNow: number;
   loadCityBorderPairs?: () => Promise<BorderPairDoc[]>;
+  loadRegionNeighborSlots?: () => Promise<RegionNeighborSlot[]>;
 }): Promise<RecheckCityBorderPortsOutcome> {
   const pairs = params.loadCityBorderPairs
     ? await params.loadCityBorderPairs()
@@ -680,7 +681,9 @@ export async function recheckAllCityBorderPorts(params: {
   if (pairs.length === 0) return { portExpired: false, expiredPort: null, mutations: [] };
 
   const [neighborSlots, neighborCityById] = await Promise.all([
-    params.world.getRegionNeighborSlots(params.city.slot_id),
+    params.loadRegionNeighborSlots
+      ? params.loadRegionNeighborSlots()
+      : params.world.getRegionNeighborSlots(params.city.slot_id),
     loadNeighborCityMap(params.repository, pairs, params.city.id),
   ]);
   const neighborBySlotId = new Map<string, RegionNeighborSlot>(

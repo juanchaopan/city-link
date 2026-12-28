@@ -36,7 +36,12 @@ import type { SyncAuditClip } from './sync-verify-types';
 import { countWaivedZoneForestTiles, settleWaivedZoneForest } from './sync-zone-forest-waiver';
 import type { SimTerrainView } from './terrain-view';
 import { createEmptyVerifiedState } from './verified-codec';
-import type { VerifiedCityState, VerifiedPort, VerifiedSaleCaps } from './verified-codec';
+import type {
+  VerifiedCityState,
+  VerifiedPort,
+  VerifiedSaleCapHistoryEntry,
+  VerifiedSaleCaps,
+} from './verified-codec';
 
 export { decayByHalfLife } from './fixed-math';
 export type { TaxRateByClass } from './codec-sections';
@@ -145,6 +150,7 @@ export interface VerifyBaselineRebuildInput {
   serverNow: number;
   existingPorts?: readonly VerifiedPort[];
   existingSaleCaps?: VerifiedSaleCaps;
+  existingSaleCapHistory?: readonly VerifiedSaleCapHistoryEntry[];
   existingClearedForestRuns?: readonly ClearedForestRun[];
   existingPaidForestCredit?: number;
   /** 服务端已执行广告记录的工程加速秒数映射（constructionId -> speedupSec）。 */
@@ -291,7 +297,11 @@ function computeWindowMaxTaxByClass(
 ): TaxByClass {
   const prevMaxTax = computeMaxTaxByClass({
     totals: input.verifiedState.totals,
+    buildings: input.verifiedState.buildings,
+    objects: input.verifiedState.objects,
+    ports: input.verifiedState.ports,
     saleCaps: input.verifiedState.saleCaps,
+    saleCapHistory: input.verifiedState.saleCapHistory,
     taxByClass: input.cityMeta.taxByClass,
     levelIdx: ctx.levelIdx,
     hasAgriTechPark: hasActiveAgriTechPark(input.verifiedState.objects),
@@ -300,7 +310,11 @@ function computeWindowMaxTaxByClass(
   });
   const nextMaxTax = computeMaxTaxByClass({
     totals: entityRes.nextVerifiedState.totals,
+    buildings: entityRes.nextVerifiedState.buildings,
+    objects: entityRes.nextVerifiedState.objects,
+    ports: entityRes.nextVerifiedState.ports,
     saleCaps: entityRes.nextVerifiedState.saleCaps,
+    saleCapHistory: entityRes.nextVerifiedState.saleCapHistory,
     taxByClass: ctx.effectiveTaxByClass,
     levelIdx: ctx.levelIdx,
     hasAgriTechPark: entityRes.hasAgriTechPark,
@@ -679,6 +693,12 @@ function createBaselineSeedState(
       ratesMilli: { ...input.existingSaleCaps.ratesMilli },
       latestRegionGameDate: input.existingSaleCaps.latestRegionGameDate,
     };
+  }
+  if (input.existingSaleCapHistory) {
+    baseState.saleCapHistory = input.existingSaleCapHistory.map((entry) => ({
+      gameDate: entry.gameDate,
+      tierSaleRates: { ...entry.tierSaleRates },
+    }));
   }
   if (input.existingClearedForestRuns) {
     baseState.clearedForestRuns = input.existingClearedForestRuns.map((run) => ({ ...run }));

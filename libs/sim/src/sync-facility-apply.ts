@@ -10,8 +10,9 @@ import type {
   SyncRoadSegment,
 } from '@city-link/protocol';
 import type { BalanceConfig } from './config/types';
-import { createFacilityTerrainBatchCache } from './facility-catalog';
+import { createFacilityTerrainBatchCache, normalizeTransportHubSubtype } from './facility-catalog';
 import type { FacilityFootprintRect } from './facility-catalog';
+import { clampInt } from './fixed-math';
 import { isObjectOperational } from './sync-costs';
 import {
   classifyFacilityMutation,
@@ -43,7 +44,8 @@ import {
 import type { ClipCollector } from './sync-verify-types';
 import type { SimTerrainView } from './terrain-view';
 
-const MAX_ROLLBACK_CLEARED_FOREST_TILES = 64;
+const MAX_ROLLBACK_CLEARED_FOREST_TILES = 128;
+const MAX_CONSTRUCTIONS_PER_CITY = 16_384;
 
 /** 换厂或升级前后的规格，取消时用来退回原样。 */
 export interface VerifiedFacilityUpgradeMeta {
@@ -67,6 +69,7 @@ export interface FacilityApplyParams {
   zoneGrid: Uint8Array;
   existingBuildings: readonly SyncBuilding[];
   constructionsMap: Map<number, SyncConstruction>;
+  cancelledIdSet: ReadonlySet<number>;
   changes: SyncChanges;
   levelIdx: number;
   cityClimate: Climate | undefined;
@@ -141,6 +144,63 @@ function removeFacilities(params: FacilityApplyParams): void {
     params.objectsMap.delete(id);
     deleteConstructionsForObject(params.constructionsMap, id);
   }
+}
+
+function hasActiveVerifiedDemolishWork(
+  constructionsMap: ReadonlyMap<number, SyncConstruction>,
+  objectId: number,
+  serverNow: number,
+): boolean {
+  for (const c of constructionsMap.values()) {
+    if (c.kind === 'demolish' && c.objectId === objectId && serverNow <= c.undoUntil) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 清理撤销窗已过期或缺少合法拆除工单的既有拆除中交通枢纽，防止客户端只标 demolishing 永不删除绕过上限。 */
+function pruneExpiredDemolishingHubs(params: FacilityApplyParams): void {
+  for (const [id, obj] of Array.from(params.objectsMap.entries())) {
+    if (obj.status !== 'demolishing' || obj.kind !== 'transport_facility') continue;
+    if (!normalizeTransportHubSubtype(obj.subtype, obj.level)) continue;
+    if (hasActiveVerifiedDemolishWork(params.constructionsMap, id, params.serverNow)) continue;
+    markRemovedFacilityForestCleared(obj, params.terrain, params.clearedForestSet);
+    params.objectsMap.delete(id);
+    deleteConstructionsForObject(params.constructionsMap, id);
+  }
+}
+
+function isIncomingDemolishWorkValid(
+  c: SyncConstruction,
+  params: FacilityApplyParams,
+  undoWindowMs: number,
+): boolean {
+  if (c.kind !== 'demolish' || params.cancelledIdSet.has(c.id)) return false;
+  if (params.constructionsMap.has(c.id)) return false;
+  const startedAt = params.isBaselineRebuild
+    ? Math.min(c.startedAt, params.serverNow)
+    : clampInt(c.startedAt, params.windowStart, params.serverNow);
+  const maxUndoUntil = startedAt + undoWindowMs;
+  return params.serverNow <= maxUndoUntil && c.undoUntil >= params.serverNow;
+}
+
+/** 收集拥有未过期合法 `demolish` 工程的设施 ID（覆盖既有已核工单与本批随设施一起上报的新拆除工单）。 */
+function collectValidDemolishObjectIds(params: FacilityApplyParams): Set<number> {
+  const valid = new Set<number>();
+  for (const c of params.constructionsMap.values()) {
+    if (c.kind === 'demolish' && params.serverNow <= c.undoUntil) {
+      valid.add(c.objectId);
+    }
+  }
+  if (params.constructionsMap.size >= MAX_CONSTRUCTIONS_PER_CITY) return valid;
+  const undoWindowMs = params.config.time.operation.undoWindowSec * MS_PER_SEC;
+  for (const c of params.changes.constructionsUpsert) {
+    if (isIncomingDemolishWorkValid(c, params, undoWindowMs)) {
+      valid.add(c.objectId);
+    }
+  }
+  return valid;
 }
 
 function trackFacilityUncoveredForest(
@@ -259,7 +319,10 @@ function tryReserveBrushTileBudget(
   return true;
 }
 
-function createFacilityBatchContext(params: FacilityApplyParams) {
+function createFacilityBatchContext(
+  params: FacilityApplyParams,
+  validDemolishObjectIds: ReadonlySet<number>,
+) {
   const hasUpserts = params.changes.objectsUpsert.length > 0;
   const facilityOccupancy = hasUpserts ? buildFacilityOccupancyGrid(params.objectsMap) : undefined;
   const terrainBatchCache =
@@ -280,6 +343,7 @@ function createFacilityBatchContext(params: FacilityApplyParams) {
     },
     verifyCtx: {
       ...params,
+      validDemolishObjectIds,
       ...(terrainBatchCache ? { terrainBatchCache } : {}),
       ...(facilityOccupancy ? { facilityOccupancy } : {}),
     },
@@ -300,9 +364,11 @@ export function applyFacilityChanges(
 ): FacilityApplyResult {
   const { objectsMap } = params;
   removeFacilities(params);
+  pruneExpiredDemolishingHubs(params);
+  const validDemolishObjectIds = collectValidDemolishObjectIds(params);
   let facilityBuildCostFloor = 0;
   const { acc, baselineUpgradingIds, brushBudget, verifyCtx, stationCtx } =
-    createFacilityBatchContext(params);
+    createFacilityBatchContext(params, validDemolishObjectIds);
 
   for (const reported of params.changes.objectsUpsert) {
     const raw = normalizeStationSubtype(reported);
@@ -313,13 +379,17 @@ export function applyFacilityChanges(
       continue;
     }
     if (!tryReserveBrushTileBudget(raw, brushBudget, clips)) continue;
-    if (!validateFacilityUpsertAllowed(raw, verifyCtx, clips)) continue;
+    if (!validateFacilityUpsertAllowed(raw, verifyCtx, clips, mutation)) continue;
     if (!isStationUpsertAllowed(raw, prev, mutation, stationCtx, clips)) continue;
     const outcome = verifySingleFacility(
       raw,
       prev,
       mutation,
-      { ...params, isBaselineUpgrading: baselineUpgradingIds?.has(raw.id) ?? false },
+      {
+        ...params,
+        validDemolishObjectIds,
+        isBaselineUpgrading: baselineUpgradingIds?.has(raw.id) ?? false,
+      },
       clips,
     );
     facilityBuildCostFloor += outcome.buildCost;
@@ -354,6 +424,14 @@ function resolvePrematureUpgrade(
   return { status: 'upgrading', finishAt, keepPrevSpec: true };
 }
 
+function isBaselineUpgradeCapableFacility(raw: SyncFacilityObject): boolean {
+  if (raw.kind === 'utility_plant') return true;
+  return (
+    raw.kind === 'transport_facility' &&
+    normalizeTransportHubSubtype(raw.subtype, raw.level) === 'domesticAirport'
+  );
+}
+
 function resolvePrematureFacility(
   params: {
     raw: SyncFacilityObject;
@@ -374,7 +452,7 @@ function resolvePrematureFacility(
   }
   if (
     params.isBaselineUpgrading &&
-    params.raw.kind === 'utility_plant' &&
+    isBaselineUpgradeCapableFacility(params.raw) &&
     params.raw.status === 'upgrading'
   ) {
     return { status: 'upgrading', finishAt: params.finishAt, keepPrevSpec: false };
@@ -390,8 +468,14 @@ function resolvePrematureFacility(
 function resolveUnchangedOperationalStatus(
   prevStatus: SyncFacilityObject['status'],
   rawStatus: SyncFacilityObject['status'],
+  hasValidDemolish: boolean,
+  clips: ClipCollector,
 ): SyncFacilityObject['status'] {
-  if (rawStatus === 'demolishing') return 'demolishing';
+  if (rawStatus === 'demolishing') {
+    if (hasValidDemolish) return 'demolishing';
+    clips.add('FACILITY_REJECTED');
+    return prevStatus === 'demolishing' ? 'active' : prevStatus;
+  }
   if (prevStatus === 'demolishing' && rawStatus === 'active') return 'active';
   return prevStatus;
 }
@@ -409,21 +493,50 @@ function resolveOperationalFacilityShortcut(
   return undefined;
 }
 
+function settleCompletedFacilityStatus(
+  params: {
+    rawStatus: SyncFacilityObject['status'];
+    hasValidDemolish: boolean;
+    startedAt: number;
+    minFinishAt: number;
+    finishAt: number;
+    serverNow: number;
+  },
+  clips: ClipCollector,
+): FacilityCompletionResult {
+  const settledFinishAt =
+    params.rawStatus === 'active' && params.finishAt > params.serverNow
+      ? Math.max(params.startedAt, params.minFinishAt)
+      : params.finishAt;
+  if (params.rawStatus === 'demolishing' && !params.hasValidDemolish) {
+    clips.add('FACILITY_REJECTED');
+    return { status: 'active', finishAt: settledFinishAt, keepPrevSpec: false };
+  }
+  return { status: params.rawStatus, finishAt: settledFinishAt, keepPrevSpec: false };
+}
+
 function resolveFacilityCompletion(
   params: {
     raw: SyncFacilityObject;
     prev: SyncFacilityObject | undefined;
     mutation: Exclude<FacilityMutationKind, 'rejected'>;
     isBaselineUpgrading: boolean;
+    hasValidDemolish: boolean;
     startedAt: number;
     minFinishAt: number;
     serverNow: number;
   },
   clips: ClipCollector,
 ): FacilityCompletionResult {
-  if (params.prev && isObjectOperational(params.prev.status) && params.mutation === 'unchanged') {
+  const prevOperational = params.prev !== undefined && isObjectOperational(params.prev.status);
+  if (prevOperational && params.mutation === 'unchanged' && params.prev) {
     return {
-      status: resolveUnchangedOperationalStatus(params.prev.status, params.raw.status),
+      status: resolveUnchangedOperationalStatus(
+        params.prev.status,
+        params.raw.status,
+        params.hasValidDemolish,
+        clips,
+      ),
       finishAt: Math.max(params.startedAt, params.prev.finishAt),
       keepPrevSpec: false,
     };
@@ -441,24 +554,12 @@ function resolveFacilityCompletion(
   );
   if (shortcut) return shortcut;
   if (params.minFinishAt > params.serverNow) {
-    const prevOperational = params.prev !== undefined && isObjectOperational(params.prev.status);
-    return resolvePrematureFacility(
-      {
-        raw: params.raw,
-        prev: params.prev,
-        mutation: params.mutation,
-        prevOperational,
-        isBaselineUpgrading: params.isBaselineUpgrading,
-        finishAt,
-      },
-      clips,
-    );
+    return resolvePrematureFacility({ ...params, prevOperational, finishAt }, clips);
   }
-  const settledFinishAt =
-    params.raw.status === 'active' && finishAt > params.serverNow
-      ? Math.max(params.startedAt, params.minFinishAt)
-      : finishAt;
-  return { status: params.raw.status, finishAt: settledFinishAt, keepPrevSpec: false };
+  return settleCompletedFacilityStatus(
+    { ...params, rawStatus: params.raw.status, finishAt },
+    clips,
+  );
 }
 
 function isMatchingUpgradeConstruction(
@@ -492,6 +593,7 @@ function findPendingUpgradeConstruction(
 
 interface SingleFacilityVerifyParams {
   constructionsMap: Map<number, SyncConstruction>;
+  validDemolishObjectIds: ReadonlySet<number>;
   isBaselineUpgrading: boolean;
   windowStart: number;
   serverNow: number;
@@ -569,6 +671,7 @@ function verifySingleFacility(
       prev,
       mutation,
       isBaselineUpgrading: params.isBaselineUpgrading,
+      hasValidDemolish: params.validDemolishObjectIds.has(raw.id),
       startedAt,
       minFinishAt,
       serverNow: params.serverNow,

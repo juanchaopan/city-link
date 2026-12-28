@@ -52,6 +52,8 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     getMaintenanceStatus: () => Promise.resolve({ active: false }),
     getPauseBorderDeadlinesState: () => Promise.resolve({ active: false, pausedAt: null }),
     isBorderDeadlinesPaused: () => Promise.resolve(false),
+    isSettlementEnabled: () => Promise.resolve(true),
+    getSettlementCycleSec: () => Promise.resolve(1440),
     invalidateSwitchCache: () => undefined,
     enqueueJob: vi.fn(),
     enqueueCityEndJob: vi.fn(),
@@ -99,6 +101,15 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     getSlotContext: vi.fn(),
     getAdjacentSlots: vi.fn(),
     getRegionNeighborSlots: vi.fn(() => Promise.resolve([])),
+    listCountries: vi.fn(() => Promise.resolve([])),
+    findCountryById: vi.fn(() => Promise.resolve(null)),
+    listRegionsByCountry: vi.fn(() => Promise.resolve([])),
+    listDueSettlementRegions: vi.fn(() => Promise.resolve([])),
+    claimRegionSettlementLease: vi.fn(() => Promise.resolve(false)),
+    listSlotsByRegion: vi.fn(() => Promise.resolve([])),
+    listSlotsByCountry: vi.fn(() => Promise.resolve([])),
+    findRiverNetworkByCountry: vi.fn(() => Promise.resolve(null)),
+    listGatewaysByCountry: vi.fn(() => Promise.resolve([])),
   };
 
   const city: CityService = {
@@ -146,6 +157,10 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     ),
     bumpPlayerMailVersion: vi.fn(() => Promise.resolve(1)),
     getPlayerMailVersion: vi.fn(() => Promise.resolve(1)),
+    listCitySummariesByRegion: vi.fn(() => Promise.resolve([])),
+    listBorderPairsByRegion: vi.fn(() => Promise.resolve([])),
+    incrementCityTollPending: vi.fn(() => Promise.resolve()),
+    countActiveCitiesWithForeignGateway: vi.fn(() => Promise.resolve(0)),
   };
 
   const trade: TradeService = {
@@ -157,8 +172,16 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     executeConfirmedAdGrants: vi.fn(() => Promise.resolve({ results: [], aborted: false })),
     getConstructionAdSpeedups: vi.fn(() => Promise.resolve({})),
     getFreeGrantRemaining: vi.fn(() => Promise.resolve({})),
+    findRegionResultById: vi.fn(() => Promise.resolve(null)),
     findLatestRegionResult: vi.fn(() => Promise.resolve(null)),
     claimLevelReward: vi.fn(),
+    runDueRegionSettlements: vi.fn(() =>
+      Promise.resolve({ settledRegions: 0, skippedRegions: 0, copiedRegions: 0 }),
+    ),
+    runNationalAggregation: vi.fn(() => Promise.resolve({ aggregatedCountries: 0 })),
+    runDailyMaintenanceTrade: vi.fn(() =>
+      Promise.resolve({ completed: true, updatedCountries: 0, deletedRegionResults: 0 }),
+    ),
   };
 
   return { ops, identity, world, city, trade, ...overrides };
@@ -216,9 +239,10 @@ describe('入口路由与滑窗限流、维护模式', () => {
     expect(enterSpy).not.toHaveBeenCalled();
   });
 
-  it('协议版本过旧返回 CLIENT_OUTDATED，配置版本过旧返回 CONFIG_OUTDATED', async () => {
+  it('协议版本过旧返回 CLIENT_OUTDATED，高于当前版本返回 BAD_REQUEST，配置版本过旧返回 CONFIG_OUTDATED', async () => {
     const handle = createRouter(createStubServices());
     const oldProtocol = MIN_PROTOCOL_VERSION - 1;
+    const futureProtocol = PROTOCOL_VERSION + 1;
 
     await expect(
       handle({ action: 'ping', protocolVersion: oldProtocol }, caller),
@@ -226,6 +250,9 @@ describe('入口路由与滑窗限流、维护模式', () => {
     await expect(
       handle({ action: 'removed', protocolVersion: oldProtocol }, caller),
     ).resolves.toMatchObject({ ok: false, code: 'CLIENT_OUTDATED' });
+    await expect(
+      handle({ action: 'ping', protocolVersion: futureProtocol }, caller),
+    ).resolves.toMatchObject({ ok: false, code: 'BAD_REQUEST' });
 
     const services = createStubServices();
     services.ops.checkConfigVersion = () => {

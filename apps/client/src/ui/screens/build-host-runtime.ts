@@ -46,6 +46,8 @@ export interface CityBuildHostCallbacks {
   readonly onSpeedUpRequest?: (constructionId: number) => void;
   /** 看车流去向（E5）；`tileIndex` 是气泡所在的格子。 */
   readonly onTrafficInspect?: (request: TrafficFlowRequest, tileIndex: number) => void;
+  /** 从 E2 邻居头像进入 F7 货运视图，并记住气泡格索引以支持返回栈回到原 E2。 */
+  readonly onOpenFreightViewFromBuilding?: (buildingId: number, tileIndex: number) => void;
   readonly onSimSnapshotUpdated?: (snapshot: ReadonlyRoadRenderSnapshot) => void;
   readonly onTransportHubBuilt?: (hubKind: 'river_port' | 'rail_freight_station') => void;
   readonly onMoneyFloat?: (text: string) => void;
@@ -108,6 +110,7 @@ export interface BuildHostRuntime {
   readonly metrics: UiLayoutMetrics;
   readonly simSession: CitySimSession;
   readonly levelController?: LevelController;
+  readonly borderController?: BorderController;
   borderBridge: BuildHostBorderBridge | null;
   buildController: BuildController;
   readonly syncSink?: BuildSyncSink;
@@ -187,6 +190,7 @@ export function clearActiveBubble(rt: BuildHostRuntime): void {
   rt.mapView?.setSelectedJunction(null);
   rt.mapView?.setHighlightedEmptyZoneTiles(null);
   rt.mapView?.setSelectedTransitLine(null);
+  rt.mapView?.setHubFlowHighlight(null);
   if (!rt.activeBubble) return;
   const wasBorderPort = rt.activeBubble.kind === 'border_port';
   rt.activeBubble.overlay.destroy();

@@ -6,10 +6,10 @@
  */
 
 import { popMin, pushMin } from './int-heap';
-import { i32At, u16At, u32At, u8At } from './sim-helpers';
+import { i32At, u16At, u8At } from './sim-helpers';
 import { getLinkTime } from './traffic-costs';
 import type { TrafficCosts } from './traffic-costs';
-import { trafficZoneOfTile } from './traffic-network';
+import { findTileLinkPosition, trafficZoneOfTile } from './traffic-network';
 import type { TrafficNetwork } from './traffic-network';
 
 const NODE_KEY_SPAN = 0x1_0000;
@@ -52,8 +52,7 @@ export interface RoadRoute extends RoadApproach {
 }
 
 function findRoadPosition(network: TrafficNetwork, tile: number): RoadPosition | undefined {
-  const link = u32At(network.tileLink, tile) - 1;
-  return link < 0 ? undefined : { link, position: u16At(network.tilePosition, tile) };
+  return findTileLinkPosition(network, tile, true);
 }
 
 interface PositionEnd {
@@ -190,7 +189,10 @@ export class TrafficSearch {
       const code = i32At(this.parentArcCode, node);
       if (code !== NO_ARC) arcCodes.push(code);
     }
-    if (arcCodes.length === 0) arcCodes.push((u32At(this.costs.network.tileLink, tile) - 1) * 2);
+    if (arcCodes.length === 0) {
+      const pos = findRoadPosition(this.costs.network, tile);
+      if (pos) arcCodes.push(pos.link * 2);
+    }
     return { ...approach, arcCodes: arcCodes.reverse() };
   }
 

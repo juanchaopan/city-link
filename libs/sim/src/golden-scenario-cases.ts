@@ -6,6 +6,7 @@ import { runGoldenMergeScenario } from './golden-merge-case';
 import { runGoldenRailScenario } from './golden-rail-case';
 import { runGoldenSyncLinesScenario } from './golden-sync-lines-case';
 import { runGoldenTrafficScenario } from './golden-traffic-case';
+import { runGoldenTradeScenario } from './golden-trade-case';
 import { runGoldenTransitScenario } from './golden-transit-case';
 import type { SimScheduler } from './scheduler';
 import type { SimTerrainView } from './terrain-view';
@@ -24,4 +25,5 @@ export const GOLDEN_SCENARIOS: readonly GoldenScenario[] = [
   { name: 'case15_server_line_verification', run: runGoldenSyncLinesScenario },
   { name: 'case16_economy_bankruptcy_xp_unlocks_save_v6', run: runGoldenEconomyScenario },
   { name: 'case17_border_rules_connectivity_deadline', run: runGoldenBorderScenario },
+  { name: 'case18_region_settlement_freight_save_v7', run: runGoldenTradeScenario },
 ];

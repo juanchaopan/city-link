@@ -12,10 +12,11 @@ import type {
   CountryDoc,
   GatewayDoc,
   RegionDoc,
+  RiverNetworkDoc,
   SlotDoc,
   WorldRepository,
 } from '../repository/world-repository';
-import { buildCountryBundle } from './world-country';
+import { buildCountryBundle, computeNextRegionSettleAt } from './world-country';
 import {
   allocateNewOffer,
   buildSlotPreviewResponse,
@@ -104,6 +105,19 @@ export interface WorldService {
   getSlotContext(slotId: string): Promise<SlotContext | null>;
   getAdjacentSlots(slotId: string): Promise<SlotDoc[]>;
   getRegionNeighborSlots(slotId: string): Promise<RegionNeighborSlot[]>;
+  listCountries(): Promise<CountryDoc[]>;
+  findCountryById(countryId: string): Promise<CountryDoc | null>;
+  listRegionsByCountry(countryId: string): Promise<RegionDoc[]>;
+  listDueSettlementRegions(nowMs: number, limit: number): Promise<RegionDoc[]>;
+  claimRegionSettlementLease(
+    regionId: string,
+    expectedNextSettleAt: number,
+    nextSettleAt: number,
+  ): Promise<boolean>;
+  listSlotsByRegion(regionId: string): Promise<SlotDoc[]>;
+  listSlotsByCountry(countryId: string): Promise<SlotDoc[]>;
+  findRiverNetworkByCountry(countryId: string): Promise<RiverNetworkDoc | null>;
+  listGatewaysByCountry(countryId: string): Promise<GatewayDoc[]>;
 }
 
 interface PreviewSelection {
@@ -331,7 +345,12 @@ async function generateBatchForRegion(
 
   const remainingCount = pending.length - batch.length;
   if (remainingCount <= 0) {
-    await repository.markRegionOpen(regionId, nowMs);
+    const nextSettleAt = computeNextRegionSettleAt(
+      country.clock_origin,
+      region.settle_offset,
+      nowMs,
+    );
+    await repository.markRegionOpen(regionId, nowMs, nextSettleAt);
     return { completed: true, generatedCount: batch.length, remainingCount: 0 };
   }
   return { completed: false, generatedCount: batch.length, remainingCount };
@@ -584,5 +603,15 @@ export function createWorldService({
     },
 
     getRegionNeighborSlots: (slotId) => loadRegionNeighborSlots(repository, slotId),
+    listCountries: () => repository.listCountries(),
+    findCountryById: (countryId) => repository.findCountryById(countryId),
+    listRegionsByCountry: (countryId) => repository.listRegionsByCountry(countryId),
+    listDueSettlementRegions: (nowMs, limit) => repository.listDueSettlementRegions(nowMs, limit),
+    claimRegionSettlementLease: (regionId, expectedNextSettleAt, nextSettleAt) =>
+      repository.claimRegionSettlementLease(regionId, expectedNextSettleAt, nextSettleAt),
+    listSlotsByRegion: (regionId) => repository.listSlotsByRegion(regionId),
+    listSlotsByCountry: (countryId) => repository.listSlotsByCountry(countryId),
+    findRiverNetworkByCountry: (countryId) => repository.findRiverNetworkByCountry(countryId),
+    listGatewaysByCountry: (countryId) => repository.listGatewaysByCountry(countryId),
   };
 }

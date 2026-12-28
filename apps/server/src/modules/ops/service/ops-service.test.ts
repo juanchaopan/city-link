@@ -217,4 +217,189 @@ describe('运营服务', () => {
     expect(j2.id).toBe('city_end_p1_1');
     expect(db.jobs.size).toBe(1);
   });
+
+  it('ops_switch 正确读取 settlement_enabled（默认 true）与 settlement_cycle_sec（[60, 86400]），tick 按顺序调度结算、汇总与 04:00 维护', async () => {
+    const db = createMemoryDatabase();
+    const switchRepo = createMemoryOpsSwitchRepository(db);
+    const jobRepo = createMemoryJobQueueRepository(db);
+    // 2026-12-27 04:05 北京时间 = 2026-12-26 20:05 UTC
+    let nowMs = Date.UTC(2026, 11, 26, 20, 5, 0);
+    const ops = createOpsService({
+      now: () => nowMs,
+      switchRepository: switchRepo,
+      jobRepository: jobRepo,
+      generateId: createMemoryIdGenerator('ops-trade'),
+    });
+
+    // 默认值
+    expect(await ops.isSettlementEnabled()).toBe(true);
+    expect(await ops.getSettlementCycleSec()).toBe(1_440);
+
+    // 边界夹紧与停用开关
+    await switchRepo.setSwitch('settlement_enabled', false, nowMs);
+    await switchRepo.setSwitch('settlement_cycle_sec', 10, nowMs);
+    ops.invalidateSwitchCache();
+    expect(await ops.isSettlementEnabled()).toBe(false);
+    expect(await ops.getSettlementCycleSec()).toBe(60);
+
+    await switchRepo.setSwitch('settlement_enabled', true, nowMs);
+    await switchRepo.setSwitch('settlement_cycle_sec', 200_000, nowMs);
+    ops.invalidateSwitchCache();
+    expect(await ops.isSettlementEnabled()).toBe(true);
+    expect(await ops.getSettlementCycleSec()).toBe(86_400);
+
+    // 验证 tick 严格执行顺序：border -> settlement -> national -> job_queue(daily_maintenance)
+    const order: string[] = [];
+    const handlers: TickHandlers = {
+      ensureInitialCountry: () =>
+        Promise.resolve({ firstRegionId: 'c_1_1', needsOpenRegion: false }),
+      runCityMoveIn: () => Promise.resolve(),
+      runPrepareCountry: () => Promise.resolve({ firstRegionId: 'c_2_1', needsOpenRegion: false }),
+      runOpenRegionBatch: () =>
+        Promise.resolve({ completed: true, generatedCount: 0, remainingCount: 0 }),
+      runBorderDeadlinesTick: () => {
+        order.push('border');
+        return Promise.resolve({ processedDeadlines: 1, resumeCompleted: true });
+      },
+      runRegionSettlementsTick: (inp) => {
+        order.push(`settle:${String(inp.settlementCycleSec)}`);
+        return Promise.resolve({ settledRegions: 2, skippedRegions: 0, copiedRegions: 0 });
+      },
+      runNationalAggregationTick: () => {
+        order.push('national');
+        return Promise.resolve({ aggregatedCountries: 1 });
+      },
+      runDailyMaintenanceTrade: () => {
+        order.push('daily_maint');
+        return Promise.resolve({ completed: true, updatedCountries: 1, deletedRegionResults: 3 });
+      },
+    };
+
+    const res = await ops.runTick({ budgetMs: 5_000 }, handlers);
+    expect(order).toEqual(['border', 'settle:86400', 'national', 'daily_maint']);
+    expect(res).toMatchObject({
+      processedDeadlines: 1,
+      settledRegions: 2,
+      aggregatedCountries: 1,
+      executedDailyMaintenance: 1,
+    });
+    expect(db.jobs.get('daily_maint_20261227')?.state).toBe('done');
+
+    // settlement_enabled=false 时跳过 runRegionSettlementsTick
+    order.length = 0;
+    await switchRepo.setSwitch('settlement_enabled', false, nowMs);
+    ops.invalidateSwitchCache();
+    nowMs += 60_000;
+    const res2 = await ops.runTick({ budgetMs: 5_000 }, handlers);
+    expect(order).toEqual(['border', 'national']);
+    expect(res2.settledRegions).toBe(0);
+    expect(res2.executedDailyMaintenance).toBe(0);
+  });
+
+  it('C10/C12/C13: 每日维护分段续跑不消耗 retries、预算耗尽直接短路结算/汇总、单阶段抛错不阻断后续阶段', async () => {
+    const db = createMemoryDatabase();
+    const jobRepo = createMemoryJobQueueRepository(db);
+    // 2026-12-27 04:10 北京时间
+    let nowMs = Date.UTC(2026, 11, 26, 20, 10, 0);
+    const ops = createOpsService({
+      now: () => nowMs,
+      jobRepository: jobRepo,
+      generateId: createMemoryIdGenerator('ops-resilient'),
+    });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    // 1. C13: border 阶段耗尽预算后，结算和汇总直接短路 0 调用
+    const settleSpy = vi.fn(() =>
+      Promise.resolve({ settledRegions: 1, skippedRegions: 0, copiedRegions: 0 }),
+    );
+    const aggSpy = vi.fn(() => Promise.resolve({ aggregatedCountries: 1 }));
+    await ops.runTick(
+      { budgetMs: 500 },
+      {
+        ensureInitialCountry: () =>
+          Promise.resolve({ firstRegionId: 'c_1_1', needsOpenRegion: false }),
+        runCityMoveIn: () => Promise.resolve(),
+        runPrepareCountry: () =>
+          Promise.resolve({ firstRegionId: 'c_2_1', needsOpenRegion: false }),
+        runOpenRegionBatch: () =>
+          Promise.resolve({ completed: true, generatedCount: 0, remainingCount: 0 }),
+        runBorderDeadlinesTick: () => {
+          nowMs += 600;
+          return Promise.resolve({ processedDeadlines: 1, resumeCompleted: true });
+        },
+        runRegionSettlementsTick: settleSpy,
+        runNationalAggregationTick: aggSpy,
+      },
+    );
+    expect(settleSpy).not.toHaveBeenCalled();
+    expect(aggSpy).not.toHaveBeenCalled();
+
+    // 2. C10 + C12: 结算和汇总阶段抛错被隔离，不影响 daily_maintenance 分段 reschedule 续跑与后续完成
+    const seenCursors: unknown[] = [];
+    let maintStep = 0;
+    const baseHandlers: TickHandlers = {
+      ensureInitialCountry: () =>
+        Promise.resolve({ firstRegionId: 'c_1_1', needsOpenRegion: false }),
+      runCityMoveIn: () => Promise.resolve(),
+      runPrepareCountry: () => Promise.resolve({ firstRegionId: 'c_2_1', needsOpenRegion: false }),
+      runOpenRegionBatch: () =>
+        Promise.resolve({ completed: true, generatedCount: 0, remainingCount: 0 }),
+      runRegionSettlementsTick: () => Promise.reject(new Error('settle boom')),
+      runNationalAggregationTick: () => Promise.reject(new Error('agg boom')),
+      runDailyMaintenanceTrade: (input) => {
+        seenCursors.push(input.cursor);
+        maintStep += 1;
+        if (maintStep === 1) {
+          return Promise.resolve({
+            completed: false,
+            updatedCountries: 2,
+            deletedRegionResults: 0,
+            nextCursor: { phase: 'foreign_market', countrySeqAfter: 2 },
+          });
+        }
+        if (maintStep === 2) {
+          return Promise.resolve({
+            completed: false,
+            updatedCountries: 1,
+            deletedRegionResults: 100,
+            nextCursor: { phase: 'cleanup' },
+          });
+        }
+        return Promise.resolve({
+          completed: true,
+          updatedCountries: 0,
+          deletedRegionResults: 20,
+        });
+      },
+    };
+
+    const t1 = await ops.runTick({ budgetMs: 5_000 }, baseHandlers);
+    expect(t1.executedDailyMaintenance).toBe(0);
+    const job1 = db.jobs.get('daily_maint_20261227');
+    expect(job1).toMatchObject({
+      state: 'pending',
+      retries: 0,
+      step: 1,
+      payload: { beijingDate: '20261227', cursor: { phase: 'foreign_market', countrySeqAfter: 2 } },
+    });
+
+    const t2 = await ops.runTick({ budgetMs: 5_000 }, baseHandlers);
+    expect(t2.executedDailyMaintenance).toBe(0);
+    expect(db.jobs.get('daily_maint_20261227')).toMatchObject({
+      state: 'pending',
+      retries: 0,
+      step: 2,
+      payload: { beijingDate: '20261227', cursor: { phase: 'cleanup' } },
+    });
+
+    const t3 = await ops.runTick({ budgetMs: 5_000 }, baseHandlers);
+    expect(t3.executedDailyMaintenance).toBe(1);
+    expect(db.jobs.get('daily_maint_20261227')?.state).toBe('done');
+    expect(seenCursors).toEqual([
+      undefined,
+      { phase: 'foreign_market', countrySeqAfter: 2 },
+      { phase: 'cleanup' },
+    ]);
+    warnSpy.mockRestore();
+  });
 });

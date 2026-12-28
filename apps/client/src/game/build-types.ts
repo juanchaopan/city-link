@@ -312,6 +312,7 @@ export interface ReadonlyBuildStateSnapshot {
   readonly version: number;
   readonly mode: BuildInteractionMode;
   readonly selectedCategory: BuildCategoryId;
+  readonly focusedCatalogItemId: string | null;
   readonly activeTool: ActiveBuildTool | null;
   readonly activeToolName: string | null;
   readonly highwayElevated: boolean;
@@ -372,7 +373,7 @@ export interface BuildController {
   getMode(): BuildInteractionMode;
   getSnapshot(nowMs?: number): ReadonlyBuildStateSnapshot;
   subscribe(listener: (snapshot: ReadonlyBuildStateSnapshot) => void): () => void;
-  openTray(category?: BuildCategoryId): void;
+  openTray(category?: BuildCategoryId, focusItemId?: string): void;
   closeTray(): void;
   selectCategory(category: BuildCategoryId): void;
   selectTool(tool: ActiveBuildTool): SelectToolResult;

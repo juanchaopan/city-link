@@ -2,7 +2,8 @@ import type { NotifyTemplate } from '@city-link/protocol';
 import type { ServerMailDoc } from '../../shared';
 
 /** job_queue 支持的分段任务种类。 */
-export type JobKind = 'open_region' | 'city_move_in' | 'prepare_country' | 'city_end';
+export type JobKind =
+  'open_region' | 'city_move_in' | 'prepare_country' | 'city_end' | 'daily_maintenance';
 
 /** job_queue 任务状态。 */
 export type JobState = 'pending' | 'running' | 'done' | 'failed';

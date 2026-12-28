@@ -13,10 +13,13 @@ import type {
   CreateOfflineClaimTxInput,
   CreateOfflineClaimTxResult,
   CreditDoc,
+  DeleteExpiredRegionResultsOutcome,
   ExecuteAdGrantTxInput,
   ExecuteAdGrantTxResult,
+  ForeignMarketDoc,
   GrantCreditTxInput,
   GrantCreditTxResult,
+  NationalDemandDoc,
   RegionResultDoc,
   TradeRepository,
   TransferTollTxInput,
@@ -317,7 +320,133 @@ function claimLevelRewardInMemory(
   return claimUnclaimedRewardInMemory(db, input, reward, mail);
 }
 
-/** 内存版 trade 仓储：支持防重连续序号入账、离线收益入账、过路费入账、升级奖励与广告执行事务。 */
+function listRegionResultsByCountryDateInMemory(
+  db: MemoryDatabase,
+  countryId: string,
+  gameDate: number,
+  regionIds?: readonly string[],
+): RegionResultDoc[] {
+  if (regionIds && regionIds.length > 0) {
+    const out: RegionResultDoc[] = [];
+    for (const regionId of regionIds) {
+      const found = db.regionResults.get(`${regionId}_${String(gameDate)}`);
+      if (found) out.push(cloneRecord(found));
+    }
+    return out;
+  }
+  return Array.from(db.regionResults.values())
+    .filter((doc) => doc.country_id === countryId && doc.game_date === gameDate)
+    .map(cloneRecord);
+}
+
+const DEFAULT_EXPIRED_DELETE_BATCH_LIMIT = 100;
+
+function deleteExpiredRegionResultsInMemory(
+  db: MemoryDatabase,
+  beforeMs: number,
+  limit = DEFAULT_EXPIRED_DELETE_BATCH_LIMIT,
+): DeleteExpiredRegionResultsOutcome {
+  const maxBatch = Math.max(1, Math.trunc(limit));
+  const expiredIds: string[] = [];
+  for (const [id, doc] of db.regionResults.entries()) {
+    if (typeof doc.created_at === 'number' && doc.created_at < beforeMs) {
+      expiredIds.push(id);
+      if (expiredIds.length > maxBatch) break;
+    }
+  }
+  const hasMore = expiredIds.length > maxBatch;
+  const toDelete = hasMore ? expiredIds.slice(0, maxBatch) : expiredIds;
+  for (const id of toDelete) {
+    db.regionResults.delete(id);
+  }
+  return { deleted: toDelete.length, hasMore };
+}
+
+function listExistingNationalDemandIdsInMemory(
+  db: MemoryDatabase,
+  ids: readonly string[],
+): Set<string> {
+  const existing = new Set<string>();
+  for (const id of ids) {
+    if (db.nationalDemands.has(id)) {
+      existing.add(id);
+    }
+  }
+  return existing;
+}
+
+function findLatestNationalDemandInMemory(
+  db: MemoryDatabase,
+  countryId: string,
+): NationalDemandDoc | null {
+  const latest = Array.from(db.nationalDemands.values())
+    .filter((doc) => doc.country_id === countryId)
+    .sort((a, b) => b.game_date - a.game_date)[0];
+  return latest ? cloneRecord(latest) : null;
+}
+
+function listForeignMarketsInMemory(db: MemoryDatabase, countryId: string): ForeignMarketDoc[] {
+  return Array.from(db.foreignMarkets.values())
+    .filter((doc) => doc.country_id === countryId)
+    .sort((a, b) => a.category.localeCompare(b.category))
+    .map(cloneRecord);
+}
+
+function buildMemoryTradeSettlementMethods(
+  db: MemoryDatabase,
+): Pick<
+  TradeRepository,
+  | 'saveRegionResult'
+  | 'findRegionResultById'
+  | 'findLatestRegionResult'
+  | 'listRegionResultsByCountryGameDate'
+  | 'deleteExpiredRegionResults'
+  | 'saveNationalDemand'
+  | 'findNationalDemandById'
+  | 'listExistingNationalDemandIds'
+  | 'findLatestNationalDemand'
+  | 'listForeignMarketsByCountry'
+  | 'upsertForeignMarkets'
+> {
+  return {
+    saveRegionResult(doc) {
+      db.regionResults.set(doc.id, cloneRecord(doc));
+      return Promise.resolve();
+    },
+    findRegionResultById(id) {
+      const found = db.regionResults.get(id);
+      return Promise.resolve(found ? cloneRecord(found) : null);
+    },
+    findLatestRegionResult: (regionId, gameDate) =>
+      Promise.resolve(findLatestRegionResultInMemory(db, regionId, gameDate)),
+    listRegionResultsByCountryGameDate: (countryId, gameDate, regionIds) =>
+      Promise.resolve(listRegionResultsByCountryDateInMemory(db, countryId, gameDate, regionIds)),
+    deleteExpiredRegionResults: (beforeMs, limit) =>
+      Promise.resolve(deleteExpiredRegionResultsInMemory(db, beforeMs, limit)),
+    saveNationalDemand(doc) {
+      db.nationalDemands.set(doc.id, cloneRecord(doc));
+      return Promise.resolve();
+    },
+    findNationalDemandById(id) {
+      const found = db.nationalDemands.get(id);
+      return Promise.resolve(found ? cloneRecord(found) : null);
+    },
+    listExistingNationalDemandIds: (ids) =>
+      Promise.resolve(listExistingNationalDemandIdsInMemory(db, ids)),
+    findLatestNationalDemand: (countryId) =>
+      Promise.resolve(findLatestNationalDemandInMemory(db, countryId)),
+    listForeignMarketsByCountry: (countryId) =>
+      Promise.resolve(listForeignMarketsInMemory(db, countryId)),
+    upsertForeignMarkets(docs) {
+      for (const doc of docs) {
+        db.foreignMarkets.set(doc.id, cloneRecord(doc));
+      }
+      return Promise.resolve();
+    },
+  };
+}
+
+/** 内存版 trade 仓储：支持防重连续序号入账、离线收益入账、过路费入账、地区结算三集合、升级奖励与广告执行事务。 */
 export function createMemoryTradeRepository(
   db: MemoryDatabase = createMemoryDatabase(),
 ): TradeRepository {
@@ -371,9 +500,7 @@ export function createMemoryTradeRepository(
       return Promise.resolve(counts);
     },
 
-    findLatestRegionResult: (regionId, gameDate) =>
-      Promise.resolve(findLatestRegionResultInMemory(db, regionId, gameDate)),
-
+    ...buildMemoryTradeSettlementMethods(db),
     claimLevelRewardTransaction: (input) => Promise.resolve(claimLevelRewardInMemory(db, input)),
   };
 }

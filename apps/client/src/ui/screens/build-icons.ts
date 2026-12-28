@@ -1,4 +1,4 @@
-import type { BrushZoneType } from '@city-link/sim';
+import type { BrushZoneType, TransportHubKey } from '@city-link/sim';
 import { Graphics } from 'pixi.js';
 import type { BuildCategoryId } from '../../game/build-catalog';
 import { tokens } from '../tokens';
@@ -147,6 +147,115 @@ function drawUtilityItemGlyph(g: Graphics, itemId: string, cx: number, cy: numbe
   return false;
 }
 
+/** 绘制船锚图标（内河码头、水运分项、港口机场分类共用）。 */
+export function drawAnchorIcon(
+  g: Graphics,
+  cx: number,
+  cy: number,
+  scale = 1,
+  strokeColor: number = color.navySurface,
+): void {
+  const s = scale;
+  g.circle(cx, cy - 7 * s, 2.2 * s).stroke({ color: strokeColor, width: 1.6 * s });
+  g.moveTo(cx, cy - 4.8 * s)
+    .lineTo(cx, cy + 7.5 * s)
+    .moveTo(cx - 5.5 * s, cy - 2 * s)
+    .lineTo(cx + 5.5 * s, cy - 2 * s)
+    .stroke({ color: strokeColor, width: 1.9 * s, cap: 'round' });
+  g.moveTo(cx - 6.8 * s, cy + 2.2 * s)
+    .arc(cx, cy + 2.2 * s, 6.8 * s, Math.PI, 0, true)
+    .stroke({ color: strokeColor, width: 1.9 * s, cap: 'round' });
+}
+
+/** 绘制货轮图标（国际港、F7 水运分项共用）。 */
+export function drawCargoShipIcon(g: Graphics, cx: number, cy: number, scale = 1): void {
+  const s = scale;
+  g.rect(cx - 6 * s, cy - 4.5 * s, 5 * s, 4 * s).fill(color.danger);
+  g.rect(cx - 0.5 * s, cy - 4.5 * s, 5 * s, 4 * s).fill(color.refreshBlue);
+  g.rect(cx + 4.8 * s, cy - 6.5 * s, 3 * s, 6 * s).fill(color.inputBg);
+  g.poly([
+    cx - 9.5 * s,
+    cy,
+    cx + 9.5 * s,
+    cy,
+    cx + 6.8 * s,
+    cy + 5.5 * s,
+    cx - 6.8 * s,
+    cy + 5.5 * s,
+  ])
+    .fill(color.navySurface)
+    .stroke({ color: color.cyanLight, width: 1.1 * s });
+  g.moveTo(cx - 9 * s, cy + 7.2 * s)
+    .lineTo(cx + 9 * s, cy + 7.2 * s)
+    .stroke({ color: color.utilityWater, width: 1.6 * s, cap: 'round' });
+}
+
+/** 绘制客机图标（国内机场、国际机场、F7 航空分项共用）。 */
+export function drawAirplaneIcon(
+  g: Graphics,
+  cx: number,
+  cy: number,
+  scale = 1,
+  isInternational = false,
+): void {
+  const s = scale;
+  const fill = isInternational ? color.gold : color.refreshBlue;
+  g.poly([
+    cx,
+    cy - 8.5 * s,
+    cx + 2 * s,
+    cy - 1.5 * s,
+    cx + 9 * s,
+    cy + 1 * s,
+    cx + 2 * s,
+    cy + 3 * s,
+    cx + 1.5 * s,
+    cy + 7.5 * s,
+    cx + 4.5 * s,
+    cy + 8.5 * s,
+    cx,
+    cy + 6.5 * s,
+    cx - 4.5 * s,
+    cy + 8.5 * s,
+    cx - 1.5 * s,
+    cy + 7.5 * s,
+    cx - 2 * s,
+    cy + 3 * s,
+    cx - 9 * s,
+    cy + 1 * s,
+    cx - 2 * s,
+    cy - 1.5 * s,
+  ])
+    .fill(fill)
+    .stroke({ color: color.navyDark, width: 1.1 * s, join: 'round' });
+  if (isInternational) {
+    g.circle(cx, cy - 1 * s, 2 * s).fill(color.goldBright);
+  }
+}
+
+/** 绘制 4 类交通枢纽图标（E10 气泡与 D1/D15 建造托盘卡片共用）。 */
+export function drawHubIcon(
+  g: Graphics,
+  hubKey: TransportHubKey,
+  cx: number,
+  cy: number,
+  scale = 1,
+): void {
+  if (hubKey === 'riverPort') {
+    drawAnchorIcon(g, cx, cy, scale, color.refreshBlueBorder);
+    return;
+  }
+  if (hubKey === 'domesticAirport') {
+    drawAirplaneIcon(g, cx, cy, scale, false);
+    return;
+  }
+  if (hubKey === 'internationalAirport') {
+    drawAirplaneIcon(g, cx, cy, scale, true);
+    return;
+  }
+  drawCargoShipIcon(g, cx, cy, scale);
+}
+
 const DIRECT_ITEM_GLYPHS: Readonly<Record<string, (g: Graphics, cx: number, cy: number) => void>> =
   {
     two_lane: drawTwoLaneGlyph,
@@ -161,6 +270,18 @@ const DIRECT_ITEM_GLYPHS: Readonly<Record<string, (g: Graphics, cx: number, cy: 
     metro_line: (g, cx, cy) => {
       g.circle(cx, cy, 12).fill(color.textPrimary);
       drawMetroIcon(g, cx, cy + 0.5);
+    },
+    river_port: (g, cx, cy) => {
+      drawHubIcon(g, 'riverPort', cx, cy, 1.15);
+    },
+    domestic_airport: (g, cx, cy) => {
+      drawHubIcon(g, 'domesticAirport', cx, cy, 1.15);
+    },
+    international_airport: (g, cx, cy) => {
+      drawHubIcon(g, 'internationalAirport', cx, cy, 1.15);
+    },
+    international_port: (g, cx, cy) => {
+      drawHubIcon(g, 'internationalPort', cx, cy, 1.15);
     },
     clear_forest: drawClearForestGlyph,
     park: (g, cx, cy) => {

@@ -17,11 +17,14 @@ import type {
   CreateOfflineClaimTxResult,
   CreditCounterDoc,
   CreditDoc,
+  DeleteExpiredRegionResultsOutcome,
   ExecuteAdGrantTxInput,
   ExecuteAdGrantTxResult,
+  ForeignMarketDoc,
   FreeGrantDoc,
   GrantCreditTxInput,
   GrantCreditTxResult,
+  NationalDemandDoc,
   OfflineClaimDoc,
   RegionResultDoc,
   RewardDoc,
@@ -484,6 +487,161 @@ async function listCreditsInCloudbase(
   };
 }
 
+function stripDocId(doc: object): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(doc).filter(([key]) => key !== 'id'));
+}
+
+async function listRegionResultsByCountryDateInCloudbase(
+  db: CloudbaseDatabase,
+  countryId: string,
+  gameDate: number,
+  regionIds?: readonly string[],
+): Promise<RegionResultDoc[]> {
+  if (regionIds && regionIds.length > 0) {
+    const ids = regionIds.map((r) => `${r}_${String(gameDate)}`);
+    const res = await db
+      .collection('region_result')
+      .where({ _id: db.command.in(ids) })
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredDoc<RegionResultDoc>>();
+    return res.data.map(fromStoredDoc);
+  }
+  const res = await db
+    .collection('region_result')
+    .where({ country_id: countryId, game_date: gameDate })
+    .limit(CLOUDBASE_MAX_LIMIT)
+    .get<StoredDoc<RegionResultDoc>>();
+  return res.data.map(fromStoredDoc);
+}
+
+async function findLatestNationalDemandInCloudbase(
+  db: CloudbaseDatabase,
+  countryId: string,
+): Promise<NationalDemandDoc | null> {
+  const res = await db
+    .collection('national_demand')
+    .where({ country_id: countryId })
+    .orderBy('game_date', 'desc')
+    .limit(1)
+    .get<StoredDoc<NationalDemandDoc>>();
+  const first = res.data[0];
+  return first ? fromStoredDoc(first) : null;
+}
+
+async function listForeignMarketsInCloudbase(
+  db: CloudbaseDatabase,
+  countryId: string,
+): Promise<ForeignMarketDoc[]> {
+  const res = await db
+    .collection('foreign_market')
+    .where({ country_id: countryId })
+    .limit(CLOUDBASE_MAX_LIMIT)
+    .get<StoredDoc<ForeignMarketDoc>>();
+  return res.data.map(fromStoredDoc).sort((a, b) => a.category.localeCompare(b.category));
+}
+
+async function setCloudbaseDocById(collection: string, doc: { id: string }): Promise<void> {
+  await getDatabase()
+    .collection(collection)
+    .doc(doc.id)
+    .set({ data: stripDocId(doc) });
+}
+
+async function findCloudbaseDocById<T extends { id: string }>(
+  collection: string,
+  id: string,
+): Promise<T | null> {
+  const doc = await getDocOrNull<StoredDoc<T>>(getDatabase().collection(collection).doc(id));
+  return doc ? fromStoredDoc(doc) : null;
+}
+
+const EXPIRED_DELETE_BATCH_LIMIT = 100;
+const NATIONAL_DEMAND_ID_CHUNK_SIZE = 100;
+
+async function deleteExpiredRegionResultsInCloudbase(
+  db: CloudbaseDatabase,
+  beforeMs: number,
+  limit = EXPIRED_DELETE_BATCH_LIMIT,
+): Promise<DeleteExpiredRegionResultsOutcome> {
+  const batchLimit = Math.max(1, Math.min(EXPIRED_DELETE_BATCH_LIMIT, Math.trunc(limit)));
+  const found = await db
+    .collection('region_result')
+    .where({ created_at: db.command.lt(beforeMs) })
+    .field({ _id: true })
+    .limit(batchLimit)
+    .get<{ _id: string }>();
+  const ids = found.data.map((doc) => doc._id);
+  if (ids.length === 0) {
+    return { deleted: 0, hasMore: false };
+  }
+  const removed = await db
+    .collection('region_result')
+    .where({ _id: db.command.in(ids) })
+    .remove();
+  return {
+    deleted: removed.stats?.removed ?? ids.length,
+    hasMore: ids.length >= batchLimit,
+  };
+}
+
+async function listExistingNationalDemandIdsInCloudbase(
+  db: CloudbaseDatabase,
+  ids: readonly string[],
+): Promise<Set<string>> {
+  const uniqueIds = Array.from(new Set(ids));
+  const existing = new Set<string>();
+  for (let i = 0; i < uniqueIds.length; i += NATIONAL_DEMAND_ID_CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + NATIONAL_DEMAND_ID_CHUNK_SIZE);
+    const res = await db
+      .collection('national_demand')
+      .where({ _id: db.command.in(chunk) })
+      .field({ _id: true })
+      .limit(chunk.length)
+      .get<{ _id: string }>();
+    for (const doc of res.data) {
+      existing.add(doc._id);
+    }
+  }
+  return existing;
+}
+
+function buildCloudbaseTradeSettlementMethods(): Pick<
+  TradeRepository,
+  | 'saveRegionResult'
+  | 'findRegionResultById'
+  | 'findLatestRegionResult'
+  | 'listRegionResultsByCountryGameDate'
+  | 'deleteExpiredRegionResults'
+  | 'saveNationalDemand'
+  | 'findNationalDemandById'
+  | 'listExistingNationalDemandIds'
+  | 'findLatestNationalDemand'
+  | 'listForeignMarketsByCountry'
+  | 'upsertForeignMarkets'
+> {
+  return {
+    saveRegionResult: (doc) => setCloudbaseDocById('region_result', doc),
+    findRegionResultById: (id) => findCloudbaseDocById<RegionResultDoc>('region_result', id),
+    findLatestRegionResult: (regionId, gameDate) =>
+      findLatestRegionResultInCloudbase(getDatabase(), regionId, gameDate),
+    listRegionResultsByCountryGameDate: (countryId, gameDate, regionIds) =>
+      listRegionResultsByCountryDateInCloudbase(getDatabase(), countryId, gameDate, regionIds),
+    deleteExpiredRegionResults: (beforeMs, limit) =>
+      deleteExpiredRegionResultsInCloudbase(getDatabase(), beforeMs, limit),
+    saveNationalDemand: (doc) => setCloudbaseDocById('national_demand', doc),
+    findNationalDemandById: (id) => findCloudbaseDocById<NationalDemandDoc>('national_demand', id),
+    listExistingNationalDemandIds: (ids) =>
+      listExistingNationalDemandIdsInCloudbase(getDatabase(), ids),
+    findLatestNationalDemand: (countryId) =>
+      findLatestNationalDemandInCloudbase(getDatabase(), countryId),
+    listForeignMarketsByCountry: (countryId) =>
+      listForeignMarketsInCloudbase(getDatabase(), countryId),
+    async upsertForeignMarkets(docs) {
+      await Promise.all(docs.map((doc) => setCloudbaseDocById('foreign_market', doc)));
+    },
+  };
+}
+
 /** 微信云数据库版 trade 仓储：所有入账、升级奖励与过路费划转均使用 doc() 事务保证幂等与连续序号。 */
 export function createCloudbaseTradeRepository(): TradeRepository {
   return {
@@ -527,8 +685,7 @@ export function createCloudbaseTradeRepository(): TradeRepository {
       return counts;
     },
 
-    findLatestRegionResult: (regionId, gameDate) =>
-      findLatestRegionResultInCloudbase(getDatabase(), regionId, gameDate),
+    ...buildCloudbaseTradeSettlementMethods(),
     claimLevelRewardTransaction: (input) => claimLevelRewardInCloudbase(getDatabase(), input),
   };
 }

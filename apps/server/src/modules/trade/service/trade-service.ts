@@ -23,10 +23,25 @@ import type {
   TransferTollTxInput,
   TransferTollTxResult,
 } from '../repository/trade-repository';
+import {
+  runDailyMaintenanceTrade,
+  runDueRegionSettlements,
+  runNationalAggregation,
+  type RunDailyMaintenanceTradeInput,
+  type RunDailyMaintenanceTradeOutcome,
+  type RunDueRegionSettlementsInput,
+  type RunDueRegionSettlementsOutcome,
+  type RunNationalAggregationInput,
+  type RunNationalAggregationOutcome,
+  type TradeSettlementCityPort,
+  type TradeSettlementWorldPort,
+} from './trade-settlement-service';
 
 export interface TradeServiceDependencies {
   repository: TradeRepository;
   now: () => number;
+  world?: TradeSettlementWorldPort;
+  city?: TradeSettlementCityPort;
 }
 
 export interface ExecuteConfirmedAdGrantsInput {
@@ -69,8 +84,18 @@ export interface TradeService {
   ): Promise<ExecuteConfirmedAdGrantsResult>;
   getConstructionAdSpeedups(cityId: string): Promise<Record<number, number>>;
   getFreeGrantRemaining(playerId: string, nowMs?: number): Promise<Record<string, number>>;
+  findRegionResultById(id: string): Promise<RegionResultDoc | null>;
   findLatestRegionResult(regionId: string, gameDate?: number): Promise<RegionResultDoc | null>;
   claimLevelReward(input: ClaimLevelRewardInput): Promise<MailClaimRewardResult>;
+  runDueRegionSettlements(
+    input: RunDueRegionSettlementsInput,
+  ): Promise<RunDueRegionSettlementsOutcome>;
+  runNationalAggregation(
+    input: RunNationalAggregationInput,
+  ): Promise<RunNationalAggregationOutcome>;
+  runDailyMaintenanceTrade(
+    input?: RunDailyMaintenanceTradeInput,
+  ): Promise<RunDailyMaintenanceTradeOutcome>;
 }
 
 const FREE_GRANT_LIMITS_BY_PURPOSE: Readonly<Record<Exclude<AdGrantPurpose, 'end_city'>, number>> =
@@ -235,8 +260,14 @@ async function executeClaimLevelReward(
   };
 }
 
-/** 贸易与入账模块服务：原子防重入账、分页拉取、离线收益入账、过路费转入账、升级奖励与广告/直接领取钩子。 */
-export function createTradeService({ repository, now }: TradeServiceDependencies): TradeService {
+/** 贸易与入账模块服务：原子防重入账、分页拉取、离线收益入账、过路费转入账、地区结算、国家汇总、升级奖励与广告/直接领取钩子。 */
+export function createTradeService({
+  repository,
+  now,
+  world,
+  city,
+}: TradeServiceDependencies): TradeService {
+  const settlementDeps = { repository, now, world, city };
   return {
     grantCredit: (input) =>
       repository.grantCreditIdempotent({ ...input, nowMs: input.nowMs ?? now() }),
@@ -269,8 +300,13 @@ export function createTradeService({ repository, now }: TradeServiceDependencies
     getConstructionAdSpeedups: (cityId) => collectConstructionAdSpeedups(repository, cityId),
     getFreeGrantRemaining: (playerId, nowMs) =>
       computeFreeGrantRemaining(repository, playerId, nowMs ?? now()),
+    findRegionResultById: (id) => repository.findRegionResultById(id),
     findLatestRegionResult: (regionId, gameDate) =>
       repository.findLatestRegionResult(regionId, gameDate),
     claimLevelReward: (input) => executeClaimLevelReward(repository, input, input.nowMs ?? now()),
+    runDueRegionSettlements: (input) => runDueRegionSettlements(settlementDeps, input),
+    runNationalAggregation: (input) => runNationalAggregation(settlementDeps, input),
+    runDailyMaintenanceTrade: (input) =>
+      runDailyMaintenanceTrade(settlementDeps, input ?? { nowMs: now() }),
   };
 }

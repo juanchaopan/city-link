@@ -72,7 +72,13 @@ export interface EntityChangesResult {
 /** 新的已核数据里这一批会变的部分；港口和销路上限由别的流程维护，原样带过去。 */
 type NextVerifiedParts = Omit<
   VerifiedCityState,
-  'verifiedVersion' | 'syncSeq' | 'ports' | 'saleCaps' | 'transitLines' | 'workLedgers'
+  | 'verifiedVersion'
+  | 'syncSeq'
+  | 'ports'
+  | 'saleCaps'
+  | 'saleCapHistory'
+  | 'transitLines'
+  | 'workLedgers'
 > & { transitLines: SyncTransitLine[]; workLedgers: VerifiedWorkLedger[] };
 
 function buildNextVerifiedSnapshot(
@@ -89,6 +95,10 @@ function buildNextVerifiedSnapshot(
       ratesMilli: { ...baseState.saleCaps.ratesMilli },
       latestRegionGameDate: baseState.saleCaps.latestRegionGameDate,
     },
+    saleCapHistory: (baseState.saleCapHistory ?? []).map((entry) => ({
+      gameDate: entry.gameDate,
+      tierSaleRates: { ...entry.tierSaleRates },
+    })),
     ...(transitLines.length > 0 ? { transitLines } : {}),
     ...(workLedgers.length > 0 ? { workLedgers } : {}),
   };
@@ -189,6 +199,7 @@ function applyInfraFacilitiesAndLines(
     {
       ...shared,
       ...forest,
+      cancelledIdSet: init.cancelledIdSet,
       terrain,
       levelIdx,
       zoneGrid: zoneResult.zoneGrid,

@@ -30,6 +30,18 @@ export const MAX_TRANSIT_LINE_NUMBER = 99;
 /** 单次同步最多携带的线路条数，等于全城公交与地铁线路数上限之和。 */
 export const MAX_TRANSIT_LINES_PER_BATCH = 48;
 
+/** 地区结算摘要中分档售出率与本地区均值的最大条目数。 */
+export const MAX_REGION_RESULT_TIER_KEYS = 64;
+
+/** 地区结算摘要中按口/设施统计的最大条目数。 */
+export const MAX_REGION_RESULT_PORTS = 32;
+
+/** 地区结算摘要中过境货流明细的最大条目数。 */
+export const MAX_REGION_RESULT_TRANSIT_FLOWS = 64;
+
+/** 地区结算摘要中按货类记录主要去向的最大条目数。 */
+export const MAX_REGION_RESULT_MAIN_DESTINATIONS = 16;
+
 const MAP_GRID_SIZE = 256;
 const MAP_TILE_COUNT = MAP_GRID_SIZE * MAP_GRID_SIZE;
 const MAX_BUILDING_FOOTPRINT_DIM = 16;
@@ -70,6 +82,7 @@ const facilityDimSchema = z.number().int().min(1).max(MAX_FACILITY_FOOTPRINT_DIM
 const buildingDimSchema = z.number().int().min(1).max(MAX_BUILDING_FOOTPRINT_DIM);
 const objectIdSchema = z.number().int().min(1).max(MAX_UINT32);
 const nonNegIntSchema = z.number().int().nonnegative();
+const saleRateMilliSchema = z.number().int().min(0).max(1000);
 const timestampMsSchema = nonNegIntSchema;
 const shortTextSchema = z.string().min(1).max(MAX_SHORT_TEXT_LENGTH);
 const unmetDemandKeySchema = z.string().regex(UNMET_DEMAND_KEY_PATTERN);
@@ -504,14 +517,79 @@ export const offlineClaimSummarySchema = z
   });
 export type OfflineClaimSummary = z.infer<typeof offlineClaimSummarySchema>;
 
+/** 单类单星级商品在三阶市场的售出率（千分比整数 0..1000，已计入运输与出口折扣）。 */
+export const tierSaleRateEntrySchema = z.object({
+  regionalMilli: saleRateMilliSchema,
+  nationalMilli: saleRateMilliSchema,
+  foreignMilli: saleRateMilliSchema,
+});
+export type TierSaleRateEntry = z.infer<typeof tierSaleRateEntrySchema>;
+
+const tierSaleRateMapSchema = z
+  .record(exportSupplyKeySchema, tierSaleRateEntrySchema)
+  .refine((rec) => Object.keys(rec).length <= MAX_REGION_RESULT_TIER_KEYS, {
+    error: '分档售出率条目数不能超过上限',
+  });
+
+/** 地区结算按口或枢纽设施统计的通道类型。 */
+export const regionResultPortKindSchema = z.enum([
+  'highway',
+  'rail',
+  'riverPort',
+  'domesticAirport',
+  'internationalAirport',
+  'internationalPort',
+]);
+export type RegionResultPortKind = z.infer<typeof regionResultPortKindSchema>;
+
+/** 单个边界接口或交通枢纽的每日进出货量、过境货量与过路费统计。 */
+export const regionResultPortMetricSchema = z.object({
+  portKey: shortTextSchema,
+  kind: regionResultPortKindSchema,
+  pairId: requestIdSchema.optional(),
+  facilityId: objectIdSchema.optional(),
+  outboundUnits: nonNegIntSchema,
+  inboundUnits: nonNegIntSchema,
+  transitUnits: nonNegIntSchema,
+  tollAmount: nonNegIntSchema,
+});
+export type RegionResultPortMetric = z.infer<typeof regionResultPortMetricSchema>;
+
+/** 穿过本城的过境货流运输方式。 */
+export const regionResultTransitModeSchema = z.enum(['highway', 'rail', 'waterway', 'air']);
+export type RegionResultTransitMode = z.infer<typeof regionResultTransitModeSchema>;
+
+/** 单条穿过本城的过境货流明细。 */
+export const regionResultTransitFlowSchema = z.object({
+  fromPortKey: shortTextSchema,
+  toPortKey: shortTextSchema,
+  mode: regionResultTransitModeSchema,
+  cargoUnits: nonNegIntSchema,
+  tollAmount: nonNegIntSchema,
+});
+export type RegionResultTransitFlow = z.infer<typeof regionResultTransitFlowSchema>;
+
 /** 同步响应随带的最新地区结算单城结果摘要（售出率用千分比整数）。 */
 export const regionResultSummarySchema = z.object({
   regionId: requestIdSchema,
   gameDate: nonNegIntSchema,
-  saleRates: z.record(shortTextSchema, z.number().int().min(0).max(1000)),
+  saleRates: z.record(shortTextSchema, saleRateMilliSchema),
   visitorsShort: nonNegIntSchema,
   visitorsLong: nonNegIntSchema,
   shoppers: nonNegIntSchema,
+  tierSaleRates: tierSaleRateMapSchema.optional(),
+  tierAverage: tierSaleRateMapSchema.optional(),
+  byPort: z.array(regionResultPortMetricSchema).max(MAX_REGION_RESULT_PORTS).optional(),
+  transitFlows: z
+    .array(regionResultTransitFlowSchema)
+    .max(MAX_REGION_RESULT_TRANSIT_FLOWS)
+    .optional(),
+  mainDestinations: z
+    .record(unmetDemandKeySchema, shortTextSchema)
+    .refine((rec) => Object.keys(rec).length <= MAX_REGION_RESULT_MAIN_DESTINATIONS, {
+      error: '主要去向类别数不能超过上限',
+    })
+    .optional(),
 });
 export type RegionResultSummary = z.infer<typeof regionResultSummarySchema>;
 

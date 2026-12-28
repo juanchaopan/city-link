@@ -132,6 +132,14 @@ const GALLERY_SCREENS = [
   'G3',
   'G5',
   'G6',
+  'D15-river-port',
+  'D15-intl-port',
+  'D15-airport-upgrade',
+  'E2-neighbor',
+  'E2-sold',
+  'E10',
+  'E10-airport',
+  'F7',
 ] as const;
 
 async function open(page: Page, path: string) {

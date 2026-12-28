@@ -6,7 +6,12 @@
  */
 
 import type { SyncBuilding, TaxByClass } from '@city-link/protocol';
-import { formatExportSupplyKey, isMallCategory, isOfficeCategory } from './building-catalog';
+import {
+  formatExportSupplyKey,
+  getCategoryMarketKey,
+  isMallCategory,
+  isOfficeCategory,
+} from './building-catalog';
 import type { MarketCommodityKey } from './building-catalog';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
@@ -29,6 +34,14 @@ import {
 import type { BuildingDenseIndex, JobAssignmentsCache } from './sim-helpers';
 import type { CitySimState, LocalMarketSnapshot, RoadGraph } from './sim-state';
 import { isObjectOperational } from './sync-costs';
+import {
+  computeSmoothedExternalSaleRates,
+  getDeliveredVisitors,
+  hasDeliveredTradeRates,
+} from './trade-smoothing';
+import type { ExternalTierSaleRates, ExternalVisitorsInput } from './trade-smoothing';
+
+export type { ExternalTierSaleRates, ExternalVisitorsInput };
 
 /** 全部 7 类市场商品与服务键（固定顺序确保确定性遍历）。 */
 export const MARKET_COMMODITY_KEYS: readonly MarketCommodityKey[] = [
@@ -40,20 +53,6 @@ export const MARKET_COMMODITY_KEYS: readonly MarketCommodityKey[] = [
   'highTech',
   'officeService',
 ];
-
-/** 外部地区/全国/海外市场售出率（万分比 bps，按 `category:star` 索引）。 */
-export interface ExternalTierSaleRates {
-  readonly regionalBps?: number;
-  readonly nationalBps?: number;
-  readonly foreignBps?: number;
-}
-
-/** 外部注入的外地客人每日人次（#36 接入前默认全 0）。 */
-export interface ExternalVisitorsInput {
-  readonly visitorsShort: number;
-  readonly visitorsLong: number;
-  readonly shoppers: number;
-}
 
 /** `computeLocalMarket` 可选外部输入。 */
 export interface LocalMarketExternalInput {
@@ -244,6 +243,20 @@ export function detectCityChannels(state: CitySimState): CityChannelAvailability
   return ch;
 }
 
+const DOMESTIC_AIRPORT_MARKET_KEYS: ReadonlySet<MarketCommodityKey> = new Set([
+  'highTech',
+  'consumerGood',
+  'officeService',
+]);
+
+function missingChannelForStar3(b: SyncBuilding, ch: CityChannelAvailability): MissingChannelKind {
+  const marketKey = getCategoryMarketKey(b.category);
+  if (marketKey !== null && DOMESTIC_AIRPORT_MARKET_KEYS.has(marketKey)) {
+    return ch.hasDomesticAirport ? 'neighbor' : 'airport';
+  }
+  return ch.hasIntlAirport ? 'neighbor' : 'internationalAirport';
+}
+
 function missingChannelForStar4(b: SyncBuilding, ch: CityChannelAvailability): MissingChannelKind {
   if (isOfficeCategory(b.category)) {
     return ch.hasIntlAirport ? 'neighbor' : 'internationalAirport';
@@ -261,7 +274,7 @@ function resolveMissingChannelWithFlags(
   if (targetStar === 4) return missingChannelForStar4(b, ch);
   if (!ch.hasRiverPort) return 'riverPort';
   if (!ch.hasRail) return 'rail';
-  if (targetStar === 3 && !ch.hasDomesticAirport) return 'airport';
+  if (targetStar === 3) return missingChannelForStar3(b, ch);
   return 'neighbor';
 }
 
@@ -739,9 +752,15 @@ function computeHighestSolidStar(
   return tiers[0] > 0 ? 1 : 0;
 }
 
-function takeExternalTierShare(rem: number, allowed: boolean, rateBps: number | undefined): number {
-  if (!allowed || rem <= 0) return 0;
-  return mulDivFloor(rem, clampInt(rateBps ?? 0, 0, BPS_SCALE), BPS_SCALE);
+function takeExternalTierShare(
+  exportRem: number,
+  rem: number,
+  allowed: boolean,
+  rateBps: number | undefined,
+): number {
+  if (!allowed || rem <= 0 || exportRem <= 0) return 0;
+  const share = mulDivFloor(exportRem, clampInt(rateBps ?? 0, 0, BPS_SCALE), BPS_SCALE);
+  return share < rem ? share : rem;
 }
 
 function resolveCommodityStarOutcomeFlat(
@@ -752,12 +771,13 @@ function resolveCommodityStarOutcomeFlat(
   config: BalanceConfig,
 ): number {
   let tier1 = localSaleBps;
-  let rem = BPS_SCALE - tier1;
-  const tier2 = takeExternalTierShare(rem, star >= 2, ext?.regionalBps);
+  const exportRem = BPS_SCALE - tier1;
+  let rem = exportRem;
+  const tier2 = takeExternalTierShare(exportRem, rem, star >= 2, ext?.regionalBps);
   rem -= tier2;
-  const tier3 = takeExternalTierShare(rem, star >= 3, ext?.nationalBps);
+  const tier3 = takeExternalTierShare(exportRem, rem, star >= 3, ext?.nationalBps);
   rem -= tier3;
-  const tier4 = takeExternalTierShare(rem, star >= 4, ext?.foreignBps);
+  const tier4 = takeExternalTierShare(exportRem, rem, star >= 4, ext?.foreignBps);
   rem -= tier4;
 
   if (catIdx === 1 && rem > 0) {
@@ -1496,6 +1516,26 @@ function captureMarketSessionVersions(state: CitySimState, scratchGeneration: nu
   };
 }
 
+function resolveEffectiveRegionSaleRates(
+  state: CitySimState,
+  externalInput: LocalMarketExternalInput | undefined,
+): Readonly<Record<string, ExternalTierSaleRates>> | undefined {
+  if (externalInput?.regionSaleRates !== undefined) return externalInput.regionSaleRates;
+  return hasDeliveredTradeRates(state.tradeDelivered)
+    ? computeSmoothedExternalSaleRates(state.tradeDelivered)
+    : undefined;
+}
+
+function resolveEffectiveVisitors(
+  state: CitySimState,
+  externalInput: LocalMarketExternalInput | undefined,
+): ExternalVisitorsInput | undefined {
+  if (externalInput?.visitors !== undefined) return externalInput.visitors;
+  const td = state.tradeDelivered;
+  if (td.visitorsShort === 0 && td.visitorsLong === 0 && td.shoppers === 0) return undefined;
+  return getDeliveredVisitors(td);
+}
+
 function prepareCoreMarketPhase1(
   state: CitySimState,
   config: BalanceConfig,
@@ -1531,8 +1571,12 @@ function prepareCoreMarketPhase1(
     supAgg.downstream,
     config,
   );
-  const commRes = matchAllCommoditiesFlat(externalInput?.regionSaleRates, config);
-  const mallRes = matchLocalMalls(state, resAgg.byStar, supAgg, externalInput?.visitors, config);
+  const commRes = matchAllCommoditiesFlat(
+    resolveEffectiveRegionSaleRates(state, externalInput),
+    config,
+  );
+  const visitors = resolveEffectiveVisitors(state, externalInput);
+  const mallRes = matchLocalMalls(state, resAgg.byStar, supAgg, visitors, config);
   return {
     state,
     config,
