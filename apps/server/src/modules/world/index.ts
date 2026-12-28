@@ -29,6 +29,7 @@ export {
   type OpenRegionBatchResult,
   type PreviewSlotInput,
   type RegionNeighborSlot,
+  type RerollSlotInput,
   type SelectSlotInput,
   type SlotContext,
   type WorldPlayerContext,

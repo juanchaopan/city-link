@@ -1,4 +1,15 @@
 export {
+  ALL_AD_GRANT_PURPOSES,
+  DEFAULT_FREE_GRANT_LIMITS,
+  LIMITED_AD_GRANT_PURPOSES,
+  buildNonCreditAdResultPayload,
+  computeOfflineDoubleAmount,
+  computeOfflineExtendAmount,
+  computeOfflineExtendHours,
+  sumTaxByClass,
+  type LimitedAdPurposeKey,
+} from './ad-helpers';
+export {
   AppError,
   BEIJING_OFFSET_MS,
   DAY_MS,

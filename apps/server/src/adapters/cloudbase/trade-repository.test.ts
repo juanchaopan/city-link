@@ -29,6 +29,8 @@ function matchWhereValue(actual: unknown, expected: unknown): boolean {
     return typeof actual === 'number' && actual > (expected as { $gt: number }).$gt;
   if ('$lt' in expected)
     return typeof actual === 'number' && actual < (expected as { $lt: number }).$lt;
+  if ('$lte' in expected)
+    return typeof actual === 'number' && actual <= (expected as { $lte: number }).$lte;
   if ('$in' in expected) return (expected as { $in: unknown[] }).$in.includes(actual);
   return actual === expected;
 }
@@ -59,6 +61,7 @@ vi.mock('wx-server-sdk', () => ({
       command: {
         gt: (v: unknown) => ({ $gt: v }),
         lt: (v: unknown) => ({ $lt: v }),
+        lte: (v: unknown) => ({ $lte: v }),
         in: (v: readonly unknown[]) => ({ $in: v }),
         inc: (delta: number) => ({ $inc: delta }),
       },
@@ -89,6 +92,17 @@ vi.mock('wx-server-sdk', () => ({
                 .slice(0, limitCount)
                 .map((d) => ({ ...d }));
               return Promise.resolve({ data });
+            },
+            update: ({ data }: { data: Record<string, unknown> }) => {
+              const table = getTable(name);
+              let updated = 0;
+              for (const doc of table.values()) {
+                if (matchWhere(doc, cond)) {
+                  Object.assign(doc, data);
+                  updated += 1;
+                }
+              }
+              return Promise.resolve({ stats: { updated } });
             },
             remove: () => {
               const table = getTable(name);
@@ -156,6 +170,11 @@ vi.mock('wx-server-sdk', () => ({
   },
 }));
 
+import type { OfflineClaimDoc, RewardDoc } from '../../modules/trade/repository/trade-repository';
+import {
+  registerTradeAdContractTests,
+  type TradeAdContractHarness,
+} from '../../testing/trade-ad-contract-suite';
 import { createCloudbaseTradeRepository } from './trade-repository';
 import { createCloudbaseVerifiedStorage } from './verified-storage';
 
@@ -613,5 +632,83 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
     const markets = await repo.listForeignMarketsByCountry('c_1');
     expect(markets.map((m) => m.category)).toEqual(['agriculture', 'consumerGood']);
     expect(markets[1]?.demand_cap).toBe(500);
+  });
+
+  registerTradeAdContractTests((): TradeAdContractHarness => {
+    mockCloud.tables.clear();
+    const repo = createCloudbaseTradeRepository();
+    return {
+      repo,
+      seedPlayerAndCity({ playerId, cityId, status = 'active', syncSeq = 0, mailVersion = 0 }) {
+        getTable('player').set(playerId, {
+          _id: playerId,
+          city_id: status === 'active' ? cityId : null,
+        });
+        getTable('city').set(cityId, {
+          _id: cityId,
+          player_id: playerId,
+          status,
+          sync_seq: syncSeq,
+        });
+        getTable('city_inbox').set(cityId, {
+          _id: cityId,
+          city_id: cityId,
+          credit_seq: 0,
+          mail_version: mailVersion,
+        });
+      },
+      seedRewardAndMail({
+        mailId,
+        playerId,
+        cityId,
+        level,
+        money,
+        claimedAt = null,
+        doubled = false,
+      }) {
+        getTable('reward').set(mailId, {
+          _id: mailId,
+          mail_id: mailId,
+          player_id: playerId,
+          city_id: cityId,
+          level,
+          money,
+          claimed_at: claimedAt,
+          doubled,
+          created_at: 1_000,
+        });
+        getTable('mail').set(mailId, {
+          _id: mailId,
+          player_id: playerId,
+          city_id: cityId,
+          category: 'pending',
+          kind: 'level_reward',
+          payload: { level, money },
+          created_at: 1_000,
+          read_at: null,
+          resolved_at: null,
+          expires_at: null,
+        });
+      },
+      seedOfflineClaim(claim) {
+        const { id, ...rest } = claim;
+        getTable('offline_claim').set(id, { _id: id, ...rest });
+      },
+      getCreditCount(cityId) {
+        return Array.from(getTable('credit').values()).filter((c) => c.city_id === cityId).length;
+      },
+      getReward(mailId) {
+        const raw = getTable('reward').get(mailId);
+        if (!raw) return null;
+        const { _id, ...rest } = raw;
+        return { id: String(_id), ...rest } as unknown as RewardDoc;
+      },
+      getOfflineClaim(id) {
+        const raw = getTable('offline_claim').get(id);
+        if (!raw) return null;
+        const { _id, ...rest } = raw;
+        return { id: String(_id), ...rest } as unknown as OfflineClaimDoc;
+      },
+    };
   });
 });

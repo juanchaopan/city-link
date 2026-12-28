@@ -1,0 +1,100 @@
+import { describe } from 'vitest';
+import type { CityDoc } from '../../modules/city/repository/city-repository';
+import {
+  registerTradeAdContractTests,
+  type TradeAdContractHarness,
+} from '../../testing/trade-ad-contract-suite';
+import { createMemoryDatabase } from './store';
+import { createMemoryTradeRepository } from './trade-repository';
+
+function createMemoryTradeAdHarness(): TradeAdContractHarness {
+  const db = createMemoryDatabase();
+  const repo = createMemoryTradeRepository(db);
+  return {
+    repo,
+    seedPlayerAndCity({ playerId, cityId, status = 'active', syncSeq = 0, mailVersion = 0 }) {
+      db.players.set(playerId, {
+        id: playerId,
+        kind: 'human',
+        nickname: '测试玩家',
+        avatar_id: 1,
+        name_status: 'approved',
+        privacy_version: 1,
+        privacy_agreed_at: 1_000,
+        created_at: 1_000,
+        last_online_at: 1_000,
+        status: 'active',
+        city_id: status === 'active' ? cityId : null,
+        city_count: 1,
+        levels_rewarded: [],
+        guide_connect_done: false,
+      });
+      db.cities.set(cityId, {
+        id: cityId,
+        player_id: playerId,
+        status,
+        sync_seq: syncSeq,
+      } as CityDoc);
+      db.cityInboxes.set(cityId, {
+        id: cityId,
+        city_id: cityId,
+        credit_seq: 0,
+        ports_version: 0,
+        mail_version: mailVersion,
+        adjust_flag: false,
+        toll_pending: 0,
+        toll_upto: 0,
+        toll_credited_at: 0,
+      });
+    },
+    seedRewardAndMail({
+      mailId,
+      playerId,
+      cityId,
+      level,
+      money,
+      claimedAt = null,
+      doubled = false,
+    }) {
+      db.rewards.set(mailId, {
+        id: mailId,
+        mail_id: mailId,
+        player_id: playerId,
+        city_id: cityId,
+        level,
+        money,
+        claimed_at: claimedAt,
+        doubled,
+        created_at: 1_000,
+      });
+      db.mails.set(mailId, {
+        id: mailId,
+        player_id: playerId,
+        city_id: cityId,
+        category: 'pending',
+        kind: 'level_reward',
+        payload: { level, money },
+        created_at: 1_000,
+        read_at: null,
+        resolved_at: null,
+        expires_at: null,
+      });
+    },
+    seedOfflineClaim(claim) {
+      db.offlineClaims.set(claim.id, { ...claim });
+    },
+    getCreditCount(cityId) {
+      return Array.from(db.credits.values()).filter((c) => c.city_id === cityId).length;
+    },
+    getReward(mailId) {
+      return db.rewards.get(mailId) ?? null;
+    },
+    getOfflineClaim(id) {
+      return db.offlineClaims.get(id) ?? null;
+    },
+  };
+}
+
+describe('内存版 trade 仓储激励视频与入账防重契约', () => {
+  registerTradeAdContractTests(createMemoryTradeAdHarness);
+});

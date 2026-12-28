@@ -38,6 +38,8 @@ export {
   type OpenRegionBatchOutcome,
   type OpsService,
   type OpsServiceDependencies,
+  type PendingAdGrantsTickInput,
+  type PendingAdGrantsTickOutcome,
   type RegionSettlementsTickInput,
   type RegionSettlementsTickOutcome,
   type TickHandlers,

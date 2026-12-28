@@ -62,12 +62,22 @@ export interface OfflineClaimDraft {
 }
 
 /** 激励视频授权状态。 */
-export type AdGrantState = 'pending' | 'verified' | 'executed';
+export type AdGrantState = 'pending' | 'verified' | 'executed' | 'cancelled';
+
+/** 除 end_city 外的每日限次激励视频用途。 */
+export type LimitedAdGrantPurpose = Exclude<AdGrantPurpose, 'end_city'>;
 
 /** 激励视频执行后的结构化结果。 */
 export interface AdGrantResultPayload {
   speedupSec?: number;
   creditSeq?: number;
+  extraCreditSeq?: number;
+  slotId?: string;
+  offerId?: string;
+  mailId?: string;
+  offlineDoubled?: boolean;
+  offlineExtended?: boolean;
+  cityEndEnqueued?: boolean;
 }
 
 /** ad_grant 集合文档。 */
@@ -94,7 +104,50 @@ export interface FreeGrantDoc {
   target_id: string;
   date: string;
   seq: number;
+  speedup_sec?: number;
 }
+
+/** 已执行的工地加速汇总条目（合并 ad_grant 与 free_grant 两类来源）。 */
+export interface SpeedupGrantSummary {
+  id: string;
+  city_id: string;
+  target_id: string;
+  speedup_sec: number;
+  source: 'ad_grant' | 'free_grant';
+}
+
+/** SSV 回调单文档核验输入。 */
+export interface VerifyAdGrantByCallbackInput {
+  adGrantId: string;
+  playerId: string;
+  transactionId: string;
+  nowMs: number;
+}
+
+/** SSV 回调单文档核验拒绝原因。 */
+export type VerifyAdGrantRejectReason =
+  'transaction_conflict' | 'not_found' | 'player_mismatch' | 'invalid_state' | 'state_conflict';
+
+/** SSV 回调单文档核验结果。 */
+export type VerifyAdGrantResult =
+  | { status: 'verified'; adGrant: AdGrantDoc }
+  | { status: 'already_verified'; adGrant: AdGrantDoc }
+  | { status: 'rejected'; reason: VerifyAdGrantRejectReason };
+
+/** 原子占用当日 free_grant 配额输入。 */
+export interface ClaimFreeGrantSlotInput {
+  playerId: string;
+  cityId: string;
+  purpose: LimitedAdGrantPurpose;
+  targetId: string;
+  date: string;
+  limit: number;
+  speedupSec?: number;
+}
+
+/** 原子占用当日 free_grant 配额结果。 */
+export type ClaimFreeGrantSlotResult =
+  { status: 'claimed'; doc: FreeGrantDoc } | { status: 'limit_reached' };
 
 /** reward 集合文档（_id 为 `mail_id` = `level_reward_${player_id}_${level}`）。 */
 export interface RewardDoc {
@@ -182,20 +235,70 @@ export type TransferTollTxResult =
   | { status: 'skipped' }
   | { status: 'stale' };
 
-/** 执行单条已确认 ad_grant 的原子事务输入。 */
+/** 执行单条 ad_grant 的原子事务输入（支持 SSV verified -> executed 与退路 pending -> executed）。 */
 export interface ExecuteAdGrantTxInput {
   adGrantId: string;
   cityId: string;
+  playerId?: string;
+  requireState?: 'verified' | 'pending';
   nowMs: number;
   gameDate: number;
+  mailExpiresAt?: number;
   speedupSec?: number;
   creditAmount?: number;
+  slotId?: string;
+  offerId?: string;
+  cityEndEnqueued?: boolean;
   cityGuard?: CitySyncGuard;
 }
 
-/** 执行单条已确认 ad_grant 的原子事务结果。 */
+/** 执行单条 ad_grant 的原子事务结果。 */
 export type ExecuteAdGrantTxResult =
-  { status: 'executed'; adGrant: AdGrantDoc } | { status: 'skipped' } | { status: 'stale' };
+  | {
+      status: 'executed';
+      adGrant: AdGrantDoc;
+      credit?: CreditDoc;
+      extraCredit?: CreditDoc;
+      mail?: ServerMailDoc;
+      mailVersion?: number;
+    }
+  | { status: 'skipped' }
+  | { status: 'stale' }
+  | { status: 'already_consumed' }
+  | { status: 'invalid_target' }
+  | { status: 'city_ended' };
+
+/** 直接领取中需要入账事务的四种用途。 */
+export type FreeGrantCreditPurpose =
+  'video_money' | 'double_level_reward' | 'double_offline' | 'extend_offline';
+
+/** 执行直接领取入账用途的原子事务输入。 */
+export interface ExecuteFreeGrantTxInput {
+  freeGrantId: string;
+  purpose: FreeGrantCreditPurpose;
+  playerId: string;
+  cityId: string;
+  targetId: string;
+  nowMs: number;
+  gameDate: number;
+  mailExpiresAt?: number;
+  creditAmount?: number;
+}
+
+/** 执行直接领取入账用途的原子事务结果。 */
+export type ExecuteFreeGrantTxResult =
+  | {
+      status: 'executed';
+      credit?: CreditDoc;
+      extraCredit?: CreditDoc;
+      mail?: ServerMailDoc;
+      mailVersion?: number;
+      offlineDoubled?: boolean;
+      offlineExtended?: boolean;
+    }
+  | { status: 'already_consumed' }
+  | { status: 'invalid_target' }
+  | { status: 'city_ended' };
 
 /** 入账列表分页查询结果。 */
 export interface CreditListPage {
@@ -289,10 +392,22 @@ export interface TradeRepository {
     input: CreateOfflineClaimTxInput,
   ): Promise<CreateOfflineClaimTxResult>;
   transferTollToCredit(input: TransferTollTxInput): Promise<TransferTollTxResult>;
+  createAdGrant(doc: AdGrantDoc): Promise<AdGrantDoc>;
+  findAdGrantById(adGrantId: string): Promise<AdGrantDoc | null>;
+  findAdGrantByTransactionId(transactionId: string): Promise<AdGrantDoc | null>;
+  verifyAdGrantByCallback(input: VerifyAdGrantByCallbackInput): Promise<VerifyAdGrantResult>;
   listVerifiedAdGrants(playerId: string, cityId: string): Promise<AdGrantDoc[]>;
-  listExecutedSpeedupAdGrants(cityId: string): Promise<AdGrantDoc[]>;
+  listStaleVerifiedAdGrants(verifiedBeforeMs: number, limit: number): Promise<AdGrantDoc[]>;
+  listExecutedSpeedupGrants(cityId: string): Promise<SpeedupGrantSummary[]>;
   executeAdGrantTransaction(input: ExecuteAdGrantTxInput): Promise<ExecuteAdGrantTxResult>;
+  claimFreeGrantSlot(input: ClaimFreeGrantSlotInput): Promise<ClaimFreeGrantSlotResult>;
+  releaseFreeGrantSlot(id: string): Promise<void>;
+  executeFreeGrantPurposeTransaction(
+    input: ExecuteFreeGrantTxInput,
+  ): Promise<ExecuteFreeGrantTxResult>;
   countFreeGrantsByDate(playerId: string, date: string): Promise<Record<string, number>>;
+  findOfflineClaimById(id: string): Promise<OfflineClaimDoc | null>;
+  findRewardByMailId(mailId: string): Promise<RewardDoc | null>;
   saveRegionResult(doc: RegionResultDoc): Promise<void>;
   findRegionResultById(id: string): Promise<RegionResultDoc | null>;
   findLatestRegionResult(regionId: string, gameDate?: number): Promise<RegionResultDoc | null>;
