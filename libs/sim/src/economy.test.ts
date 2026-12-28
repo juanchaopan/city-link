@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { MAX_HOURLY_LEDGER_ENTRIES } from './codec-economy';
 import type { HourlyLedgerEntry } from './codec-economy';
 import { MAX_LOCAL_MAILS } from './codec-local-mail';
+import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import {
   addLocalMail,
   appendHourlyLedgerEntry,
@@ -12,6 +13,9 @@ import {
   computeBuildingHourlyTaxContributions,
   computeDailyTollCap,
   computeMaintenanceByCategory,
+  computeOfflineExtendTax,
+  computeVideoMoneyAmount,
+  computeVideoMoneyXpIncome,
   getHourlyLedgerEntryExpense,
   getHourlyLedgerEntryIncome,
   getHourlyLedgerEntryNet,
@@ -22,6 +26,7 @@ import {
   setTaxRateByClass,
   summarizeHourlyLedger,
 } from './economy';
+import { computeEligibleXpMoney } from './level-unlocks';
 import { computeLocalMarket } from './local-market';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import { ensureBuildingRuntime } from './sim-helpers';
@@ -442,5 +447,126 @@ describe('economy: 过路费上限、24h 环形账本与本地通知信', () => 
     const pruned = pruneExpiredLocalMails(state.localMails, 150_000);
     expect(pruned.every((m) => m.expiresAt > 150_000)).toBe(true);
     expect(pruned[0]?.id).toBe('m_51');
+  });
+});
+
+describe('economy: 视频资金与离线延长纯整数计算', () => {
+  it('computeVideoMoneyAmount 覆盖 1–10 级保底、高税城超保底、负值/0 税兜底与非法等级夹紧', () => {
+    const zeroTax = { residential: 0, commercial: 0, industrial: 0, agricultural: 0 };
+    for (let level = 1; level <= 10; level++) {
+      expect(computeVideoMoneyAmount(zeroTax, level)).toBe(
+        BALANCE_CONFIG_V1.money.videoMoneyFloors[level - 1],
+      );
+    }
+
+    // 负税归 0、小数截断，且不拉低其他正类税
+    expect(
+      computeVideoMoneyAmount(
+        { residential: -50_000, commercial: 10_000.9, industrial: 20_000.8, agricultural: -1 },
+        1,
+      ),
+    ).toBe(30_000 * 48);
+
+    // 高税城超过本级保底（3 级保底 6_000_000，小时税和 200_000 × 48 = 9_600_000）
+    expect(
+      computeVideoMoneyAmount(
+        { residential: 80_000, commercial: 60_000, industrial: 40_000, agricultural: 20_000 },
+        3,
+      ),
+    ).toBe(9_600_000);
+
+    // 非法等级夹紧到 [1, 10]
+    expect(computeVideoMoneyAmount(zeroTax, 0)).toBe(BALANCE_CONFIG_V1.money.videoMoneyFloors[0]);
+    expect(computeVideoMoneyAmount(zeroTax, -5)).toBe(BALANCE_CONFIG_V1.money.videoMoneyFloors[0]);
+    expect(computeVideoMoneyAmount(zeroTax, 11)).toBe(BALANCE_CONFIG_V1.money.videoMoneyFloors[9]);
+    expect(computeVideoMoneyAmount(zeroTax, 99)).toBe(BALANCE_CONFIG_V1.money.videoMoneyFloors[9]);
+  });
+
+  it('computeVideoMoneyXpIncome 与 computeEligibleXpMoney 口径完全一致', () => {
+    for (let level = 1; level <= 10; level++) {
+      const floor = BALANCE_CONFIG_V1.money.videoMoneyFloors[level - 1] ?? 0;
+      for (const amount of [-100, 0, floor - 1, floor, floor + 1, floor + 500_000]) {
+        expect(computeVideoMoneyXpIncome(amount, level)).toBe(
+          computeEligibleXpMoney('ad_money', amount, level),
+        );
+      }
+    }
+    expect(computeVideoMoneyXpIncome(1_500_000, 1)).toBe(300_000);
+    expect(computeVideoMoneyXpIncome(1_200_000, 1)).toBe(0);
+  });
+
+  it('computeOfflineExtendTax 覆盖整除、逐类向下取整、0/负边界与大数防溢出', () => {
+    // 整除：240 / 480 = 1/2
+    expect(
+      computeOfflineExtendTax(
+        { residential: 100_000, commercial: 80_000, industrial: 60_000, agricultural: 40_000 },
+        480,
+        240,
+      ),
+    ).toEqual({
+      taxByClass: {
+        residential: 50_000,
+        commercial: 40_000,
+        industrial: 30_000,
+        agricultural: 20_000,
+      },
+      totalTax: 140_000,
+    });
+
+    // 非整除按四类分别向下取整：每类 floor(10 * 1 / 3) = 3，总计 12（而非 floor(40 / 3) = 13）
+    expect(
+      computeOfflineExtendTax(
+        { residential: 10, commercial: 10, industrial: 10, agricultural: 10 },
+        3,
+        1,
+      ),
+    ).toEqual({
+      taxByClass: { residential: 3, commercial: 3, industrial: 3, agricultural: 3 },
+      totalTax: 12,
+    });
+
+    // 0 小时或非法上限返回全 0
+    const zeroResult = {
+      taxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+      totalTax: 0,
+    };
+    expect(
+      computeOfflineExtendTax(
+        { residential: 10_000, commercial: 20_000, industrial: 30_000, agricultural: 40_000 },
+        480,
+        0,
+      ),
+    ).toEqual(zeroResult);
+    expect(
+      computeOfflineExtendTax(
+        { residential: 10_000, commercial: 20_000, industrial: 30_000, agricultural: 40_000 },
+        480,
+        -10,
+      ),
+    ).toEqual(zeroResult);
+    expect(
+      computeOfflineExtendTax(
+        { residential: 10_000, commercial: 20_000, industrial: 30_000, agricultural: 40_000 },
+        0,
+        120,
+      ),
+    ).toEqual(zeroResult);
+
+    // 负税归 0 与大整数乘除防溢出
+    expect(
+      computeOfflineExtendTax(
+        { residential: 100_000_000_000, commercial: -500, industrial: 0, agricultural: 480 },
+        480,
+        240,
+      ),
+    ).toEqual({
+      taxByClass: {
+        residential: 50_000_000_000,
+        commercial: 0,
+        industrial: 0,
+        agricultural: 240,
+      },
+      totalTax: 50_000_000_240,
+    });
   });
 });

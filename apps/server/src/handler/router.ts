@@ -346,12 +346,24 @@ async function handleMailAction(
   }
 }
 
+type AdActionRequest = Extract<
+  GameRequest,
+  { action: 'ad.begin' | 'ad.complete' | 'ad.freeClaim' | 'ad.status' }
+>;
+
+function isAdAction(request: GameRequest): request is AdActionRequest {
+  return request.action.startsWith('ad.');
+}
+
 async function routeAuthenticatedAction(
   request: Exclude<GameRequest, { action: 'ping' }>,
   caller: Caller,
   services: Services,
   maintenance: MaintenanceStatus,
 ): Promise<unknown> {
+  if (isAdAction(request)) {
+    throw new AppError('INTERNAL', '激励视频接口尚未接入');
+  }
   switch (request.action) {
     case 'enter':
       return handleEnter(caller.openid, services, maintenance);

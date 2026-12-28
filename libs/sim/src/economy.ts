@@ -16,6 +16,7 @@ import type { TaxRateByClass } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { clampInt, floorDiv, mulDivFloor } from './fixed-math';
+import { computeEligibleXpMoney } from './level-unlocks';
 import {
   buildNonResTaxParams,
   computeAgriculturalDailySupply,
@@ -464,6 +465,85 @@ export function listMaintenanceObjectContributions(
   collectRailAndTransitObjects(state, discountBps, category, config, out);
   collectFacilityMaintenanceObjects(state, discountBps, category, config, out);
   return out.sort((a, b) => a.objectType.localeCompare(b.objectType) || a.objectId - b.objectId);
+}
+
+/** 离线收益延长按四类税拆分后的纯整数计算结果（单位：整数分）。 */
+export interface OfflineExtendTaxResult {
+  readonly taxByClass: TaxByClass;
+  readonly totalTax: number;
+}
+
+/**
+ * 计算单次看视频领资金的金额（纯整数分，客户端展示与服务端发奖共用）：
+ * 四类已核每小时平均税之和 × `videoMoneyGameHours` 与本级保底取大值。
+ */
+export function computeVideoMoneyAmount(
+  verifiedTaxByClass: TaxByClass,
+  level: number,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  const hourlyTaxSum =
+    Math.max(0, Math.trunc(verifiedTaxByClass.residential)) +
+    Math.max(0, Math.trunc(verifiedTaxByClass.commercial)) +
+    Math.max(0, Math.trunc(verifiedTaxByClass.industrial)) +
+    Math.max(0, Math.trunc(verifiedTaxByClass.agricultural));
+  const floors = config.money.videoMoneyFloors;
+  const floor = floors[clampInt(Math.trunc(level) - 1, 0, floors.length - 1)] ?? 0;
+  return Math.max(hourlyTaxSum * config.money.videoMoneyGameHours, floor);
+}
+
+/**
+ * 计算视频资金可计入升级经验的金额（仅超出本级保底部分计入，复用 `computeEligibleXpMoney` 口径）。
+ */
+export function computeVideoMoneyXpIncome(
+  amount: number,
+  level: number,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  return computeEligibleXpMoney('ad_money', amount, level, config);
+}
+
+/**
+ * 按四类税分别计算离线收益延长增量（纯整数向下取整分）：
+ * 每类按 `floor(taxByClass[c] * extendHours / capHours)`，零小时或非正上限返回全 0。
+ */
+export function computeOfflineExtendTax(
+  taxByClass: TaxByClass,
+  capHours: number,
+  extendHours: number,
+): OfflineExtendTaxResult {
+  const safeCap = Math.trunc(capHours);
+  const safeExtend = Math.trunc(extendHours);
+  if (safeCap <= 0 || safeExtend <= 0) {
+    return {
+      taxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+      totalTax: 0,
+    };
+  }
+  const residential = mulDivFloor(
+    Math.max(0, Math.trunc(taxByClass.residential)),
+    safeExtend,
+    safeCap,
+  );
+  const commercial = mulDivFloor(
+    Math.max(0, Math.trunc(taxByClass.commercial)),
+    safeExtend,
+    safeCap,
+  );
+  const industrial = mulDivFloor(
+    Math.max(0, Math.trunc(taxByClass.industrial)),
+    safeExtend,
+    safeCap,
+  );
+  const agricultural = mulDivFloor(
+    Math.max(0, Math.trunc(taxByClass.agricultural)),
+    safeExtend,
+    safeCap,
+  );
+  return {
+    taxByClass: { residential, commercial, industrial, agricultural },
+    totalTax: residential + commercial + industrial + agricultural,
+  };
 }
 
 /**

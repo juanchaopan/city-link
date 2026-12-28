@@ -111,6 +111,9 @@ export {
   computeBuildingHourlyTaxContributions,
   computeDailyTollCap,
   computeMaintenanceByCategory,
+  computeOfflineExtendTax,
+  computeVideoMoneyAmount,
+  computeVideoMoneyXpIncome,
   getHourlyLedgerEntryExpense,
   getHourlyLedgerEntryIncome,
   getHourlyLedgerEntryNet,
@@ -129,6 +132,7 @@ export type {
   MaintenanceCategory,
   MaintenanceCategoryBreakdown,
   MaintenanceObjectContribution,
+  OfflineExtendTaxResult,
 } from './economy';
 export {
   canCityLevelUp,
