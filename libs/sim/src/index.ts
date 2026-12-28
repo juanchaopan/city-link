@@ -812,7 +812,12 @@ export {
   MAX_INCOMING_ZONE_PATCH_TILES,
 } from './sync-costs';
 export type { AppliedZoneChanges, BudgetByService, PolicyTier } from './sync-costs';
-export { computeBuildingDailySupply, computeVerifiedSupply } from './verified-supply';
+export {
+  computeBuildingDailySupply,
+  computeMaxLocalDemandByCategory,
+  computeMinExportSupply,
+  computeVerifiedSupply,
+} from './verified-supply';
 export {
   classifyFacilityMutation,
   computeFacilityMutationCost,

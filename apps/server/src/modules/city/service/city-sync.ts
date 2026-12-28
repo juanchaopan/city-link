@@ -1160,10 +1160,11 @@ async function refreshRegionSaleCaps(
     tierRates,
   );
   nextVerifiedState.saleCapHistory = nextHistory;
-  nextVerifiedState.saleCaps = deriveMaxSaleCapsFromHistory(
-    nextHistory,
-    nextVerifiedState.saleCaps,
-  );
+  const derived = deriveMaxSaleCapsFromHistory(nextHistory, nextVerifiedState.saleCaps);
+  nextVerifiedState.saleCaps = {
+    ratesMilli: derived.ratesMilli,
+    latestRegionGameDate: Math.max(derived.latestRegionGameDate, latest.game_date),
+  };
   return toProtocolRegionResultSummary(latest, cityEntry);
 }
 

@@ -199,6 +199,7 @@ function applyInfraFacilitiesAndLines(
     {
       ...shared,
       ...forest,
+      cancelledIdSet: init.cancelledIdSet,
       terrain,
       levelIdx,
       zoneGrid: zoneResult.zoneGrid,

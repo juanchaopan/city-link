@@ -644,6 +644,19 @@ function insertKeptStationWork(raw: SyncConstruction, ctx: ConstructionsUpsertCo
   return true;
 }
 
+function hasExistingFacilityDemolishConstruction(
+  raw: SyncConstruction,
+  ctx: ConstructionsUpsertContext,
+): boolean {
+  if (raw.kind !== 'demolish' || !ctx.objectsMap.has(raw.objectId)) return false;
+  for (const c of ctx.constructionsMap.values()) {
+    if (c.kind === 'demolish' && c.objectId === raw.objectId) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** 核对工程的对象和改造前后的等级；返回 undefined 表示不收。 */
 function normalizeNewConstruction(
   raw: SyncConstruction,
@@ -656,6 +669,7 @@ function normalizeNewConstruction(
     return isValidIntersectionConversion(raw, entityMaps, config) ? raw : undefined;
   }
   if (!hasConstructionTarget(raw, ctx)) return undefined;
+  if (hasExistingFacilityDemolishConstruction(raw, ctx)) return undefined;
   if (ctx.linesMap.has(raw.objectId)) return raw;
   const roadUpgrade = prepareRoadUpgradeConstruction(raw, ctx);
   if (!roadUpgrade.accepted) return undefined;

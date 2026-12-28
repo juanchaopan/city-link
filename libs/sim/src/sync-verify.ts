@@ -297,6 +297,9 @@ function computeWindowMaxTaxByClass(
 ): TaxByClass {
   const prevMaxTax = computeMaxTaxByClass({
     totals: input.verifiedState.totals,
+    buildings: input.verifiedState.buildings,
+    objects: input.verifiedState.objects,
+    ports: input.verifiedState.ports,
     saleCaps: input.verifiedState.saleCaps,
     taxByClass: input.cityMeta.taxByClass,
     levelIdx: ctx.levelIdx,
@@ -306,6 +309,9 @@ function computeWindowMaxTaxByClass(
   });
   const nextMaxTax = computeMaxTaxByClass({
     totals: entityRes.nextVerifiedState.totals,
+    buildings: entityRes.nextVerifiedState.buildings,
+    objects: entityRes.nextVerifiedState.objects,
+    ports: entityRes.nextVerifiedState.ports,
     saleCaps: entityRes.nextVerifiedState.saleCaps,
     taxByClass: ctx.effectiveTaxByClass,
     levelIdx: ctx.levelIdx,

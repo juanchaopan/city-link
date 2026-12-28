@@ -819,4 +819,42 @@ describe('地区结算服务：租约并发、同输入跳过重算、离线跳�
     expect(warnSpy).toHaveBeenCalled();
     warnSpy.mockRestore();
   });
+
+  it('安全防作弊 4：内存适配器 incrementCityTollPending 按 gameDate 严格幂等，重试不重复加钱，次日正常累加', async () => {
+    const db = createMemoryDatabase();
+    db.cityInboxes.set('city_toll', {
+      id: 'city_toll',
+      city_id: 'city_toll',
+      credit_seq: 1,
+      ports_version: 0,
+      mail_version: 0,
+      adjust_flag: false,
+      toll_pending: 100,
+      toll_upto: 4,
+      toll_credited_at: 0,
+    });
+    const cityRepo = createMemoryCityRepository(db);
+
+    // 同 gameDate = 5 连续调用两次（模拟重试）-> 严格只累加一次
+    await cityRepo.incrementCityTollPending('city_toll', 800, 5);
+    await cityRepo.incrementCityTollPending('city_toll', 800, 5);
+    expect(mustGet(db.cityInboxes, 'city_toll')).toMatchObject({
+      toll_pending: 900,
+      toll_upto: 5,
+    });
+
+    // 更旧 gameDate = 3 幂等忽略
+    await cityRepo.incrementCityTollPending('city_toll', 500, 3);
+    expect(mustGet(db.cityInboxes, 'city_toll')).toMatchObject({
+      toll_pending: 900,
+      toll_upto: 5,
+    });
+
+    // 次日 gameDate = 6 正常累加
+    await cityRepo.incrementCityTollPending('city_toll', 350, 6);
+    expect(mustGet(db.cityInboxes, 'city_toll')).toMatchObject({
+      toll_pending: 1_250,
+      toll_upto: 6,
+    });
+  });
 });

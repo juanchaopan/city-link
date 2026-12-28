@@ -831,7 +831,7 @@ export async function listBorderPairsByRegionInCloudbase(
   return res.data.map(fromStoredDoc);
 }
 
-/** 原子给 city_inbox.toll_pending 累加过路费并推进 toll_upto = max(toll_upto, gameDate)。 */
+/** 按 gameDate 幂等给 city_inbox.toll_pending 累加过路费并推进 toll_upto = gameDate。 */
 export async function incrementCityTollPendingInCloudbase(
   db: CloudbaseDatabase,
   cityId: string,
@@ -846,13 +846,12 @@ export async function incrementCityTollPendingInCloudbase(
       const inbox = await getDocOrNull<StoredDoc<CityInboxDoc>>(
         tx.collection('city_inbox').doc(cityId),
       );
-      if (!inbox) return;
+      if (!inbox || inbox.toll_upto >= targetGameDate) return;
       const nextPending = inbox.toll_pending + delta;
-      const nextUpto = Math.max(inbox.toll_upto, targetGameDate);
       await tx
         .collection('city_inbox')
         .doc(cityId)
-        .update({ data: { toll_pending: nextPending, toll_upto: nextUpto } });
+        .update({ data: { toll_pending: nextPending, toll_upto: targetGameDate } });
     }),
   );
 }

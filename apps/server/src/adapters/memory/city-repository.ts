@@ -861,10 +861,11 @@ function incrementCityTollPendingInMemory(
 ): void {
   const delta = Math.trunc(deltaAmount);
   if (delta <= 0) return;
+  const targetGameDate = Math.trunc(gameDate);
   const inbox = db.cityInboxes.get(cityId);
-  if (!inbox) return;
+  if (!inbox || inbox.toll_upto >= targetGameDate) return;
   inbox.toll_pending += delta;
-  inbox.toll_upto = Math.max(inbox.toll_upto, Math.trunc(gameDate));
+  inbox.toll_upto = targetGameDate;
 }
 
 function countActiveCitiesWithForeignGatewayInMemory(

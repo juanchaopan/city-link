@@ -6,6 +6,7 @@ import {
 } from '@city-link/protocol';
 import {
   createEmptyVerifiedState,
+  settleRegionTrade,
   tileIndexOf,
   type ThroughRouteBorderPort,
   type VerifiedCityState,
@@ -114,14 +115,22 @@ function stateWithFactory(): VerifiedCityState {
 describe('clampExportSupply', () => {
   const verified = { 'consumerGood:2': 40, 'agriculture:1': 10 };
 
-  it('协议 v5 客户端缺省 exportSupply 时按空对象处理', () => {
+  it('未传下界且缺省 exportSupply 时返回空对象；有下界时为 2★–4★ 自动补齐权威下界', () => {
     expect(clampExportSupply(undefined, verified)).toEqual({});
+    expect(clampExportSupply(undefined, verified, { 'consumerGood:2': 32 })).toEqual({
+      'consumerGood:2': 32,
+    });
   });
 
-  it('逐项夹紧到 [0, 已核供应]，已核供应中不存在的键夹紧为 0', () => {
+  it('逐项夹紧到 [minExport, 已核供应]，不在已核供应中的伪造键丢弃', () => {
     expect(
       clampExportSupply({ 'consumerGood:2': 100, 'agriculture:1': 4, 'highTech:4': 7 }, verified),
-    ).toEqual({ 'consumerGood:2': 40, 'agriculture:1': 4, 'highTech:4': 0 });
+    ).toEqual({ 'consumerGood:2': 40, 'agriculture:1': 4 });
+    expect(
+      clampExportSupply({ 'consumerGood:2': 5, 'agriculture:1': 4, 'highTech:4': 7 }, verified, {
+        'consumerGood:2': 30,
+      }),
+    ).toEqual({ 'consumerGood:2': 30, 'agriculture:1': 4 });
   });
 
   it('过滤原型污染键且返回普通对象', () => {
@@ -135,26 +144,112 @@ describe('clampExportSupply', () => {
   });
 });
 
+function makeHighTechAttackState(): VerifiedCityState {
+  const state = createEmptyVerifiedState();
+  state.totals.totalPopulation = 200; // 本地 highTech 最大需求仅 ceil(200 * 0.5) = 100
+  state.buildings = [0, 1, 2, 3].map((idx) => ({
+    id: 100 + idx,
+    type: 'industrial',
+    anchorX: 10 + idx * 5,
+    anchorY: 10,
+    width: 4,
+    depth: 4,
+    doorRoadId: 1,
+    category: 'highTech',
+    variant: 0,
+    styleSeed: idx + 1,
+    growthCount: 1,
+    density: 'high',
+    stars: 4,
+    residentsByEdu: [0, 0, 0, 0],
+    jobsByStars: [0, 0, 0, 1_563],
+    status: 'active',
+    statusSince: NOW,
+  }));
+  state.objects = [
+    {
+      id: 200,
+      kind: 'transport_facility',
+      subtype: 'internationalPort',
+      level: 1,
+      anchorX: 40,
+      anchorY: 40,
+      width: 4,
+      depth: 4,
+      status: 'active',
+      startedAt: NOW - 20_000,
+      finishAt: NOW - 10_000,
+    },
+  ];
+  return state;
+}
+
+function settleSingleForeignHighTechCity(
+  exportSupply: Readonly<Record<string, number>>,
+  verifiedSupply: Readonly<Record<string, number>>,
+): number {
+  const settled = settleRegionTrade({
+    regionId: 'r1',
+    regionName: '星海地区',
+    regionSeq: 1,
+    countrySeed: 42,
+    gameDate: 5,
+    cities: [
+      {
+        cityId: 'c1',
+        slotId: 'c_1_1_1',
+        syncSeq: 4,
+        inMarket: true,
+        population: 200,
+        taxPerGameDay: 100_000,
+        exportSupply,
+        verifiedSupply,
+        unmetDemand: {},
+        throughRoutes: [],
+        connectedPortKeys: [],
+        docks: [],
+        facilities: [{ facilityId: 200, subtype: 'internationalPort' }],
+        rewardAttraction: {
+          shortAttraction: 0,
+          longAttraction: 0,
+          shortPerNeighbor: 0,
+          shopperMultiplierBps: 10_000,
+        },
+        hasLogisticsPark: false,
+        hasValidPassengerStation: false,
+        mallCap2Plus: 0,
+      },
+    ],
+    borderPairs: [],
+    riverSlotEntries: [],
+    nationalDemandShare: {},
+    foreignMarketCaps: { highTech: 200 },
+  });
+  return settled.perCity.c1?.tierSaleRates?.['highTech:4']?.foreignMilli ?? 0;
+}
+
 describe('buildPlannedCitySummary 的供应写入', () => {
-  it('v5 请求不带 exportSupply 时写入空 export_supply 与按已核楼宇重算的 verified_supply', () => {
+  it('省略 exportSupply 时按权威下界补齐 2★–4★ 供应并重算 verified_supply', () => {
     const request = makeRequest(makeChanges({ buildingsUpsert: [makeFactory()] }), {
       unmetDemand: {},
       throughRouteCongestion: [],
     });
     const summary = planSummary(request, stateWithFactory());
-    expect(summary?.export_supply).toEqual({});
     expect(summary?.verified_supply).toEqual({ 'consumerGood:2': 7 });
+    // 0 人口本地最大需求为 0，权威下界等于 verified_supply
+    expect(summary?.export_supply).toEqual({ 'consumerGood:2': 7 });
   });
 
-  it('v6 请求的 exportSupply 合法值保留、超额夹紧、伪造键夹紧为 0', () => {
+  it('v6 请求在有本地人口需求时保留合法值、超额夹紧、伪造键丢弃', () => {
+    const populatedState = stateWithFactory();
+    populatedState.totals.totalPopulation = 20; // 本地最大消费品需求 ceil(20 * 1.2) = 24 >= 7 -> minExport = 0
     const request = makeRequest(makeChanges({ buildingsUpsert: [makeFactory()] }), {
       unmetDemand: {},
       throughRouteCongestion: [],
       exportSupply: { 'consumerGood:2': 5, 'highTech:4': 999 },
     });
-    expect(planSummary(request, stateWithFactory())?.export_supply).toEqual({
+    expect(planSummary(request, populatedState)?.export_supply).toEqual({
       'consumerGood:2': 5,
-      'highTech:4': 0,
     });
 
     const excess = makeRequest(makeChanges({ buildingsUpsert: [makeFactory()] }), {
@@ -162,9 +257,78 @@ describe('buildPlannedCitySummary 的供应写入', () => {
       throughRouteCongestion: [],
       exportSupply: { 'consumerGood:2': 500 },
     });
-    expect(planSummary(excess, stateWithFactory())?.export_supply).toEqual({
+    expect(planSummary(excess, populatedState)?.export_supply).toEqual({
       'consumerGood:2': 7,
     });
+  });
+
+  it('安全防作弊 2：少报或省略 4★ 高科技 exportSupply 被夹紧到权威下界，地区结算中无法刷高售出率', () => {
+    const state = makeHighTechAttackState();
+    const expectedMinExport = 10_000 - 100;
+
+    const underreportReq = makeRequest(makeChanges({ buildingsUpsert: state.buildings }), {
+      unmetDemand: {},
+      throughRouteCongestion: [],
+      exportSupply: { 'highTech:4': 200 },
+    });
+    const underreportSummary = planSummary(underreportReq, state);
+    if (!underreportSummary) throw new Error('expected summary');
+    expect(underreportSummary.verified_supply).toEqual({ 'highTech:4': 10_000 });
+    expect(underreportSummary.export_supply?.['highTech:4']).toBe(expectedMinExport);
+
+    const omitReq = makeRequest(makeChanges({ buildingsUpsert: state.buildings }), {
+      unmetDemand: {},
+      throughRouteCongestion: [],
+      exportSupply: {},
+    });
+    expect(planSummary(omitReq, state)?.export_supply?.['highTech:4']).toBe(expectedMinExport);
+
+    const ht4Rate = settleSingleForeignHighTechCity(
+      underreportSummary.export_supply ?? {},
+      underreportSummary.verified_supply ?? {},
+    );
+    expect(ht4Rate).toBeGreaterThan(0);
+    expect(ht4Rate).toBeLessThan(30);
+  });
+
+  it('同组交通枢纽在 10 秒替换重叠窗内只保留 1 座（优先非 demolishing）', () => {
+    const state = createEmptyVerifiedState();
+    state.objects = [
+      {
+        id: 301,
+        kind: 'transport_facility',
+        subtype: 'riverPort',
+        level: 1,
+        anchorX: 10,
+        anchorY: 10,
+        width: 3,
+        depth: 2,
+        status: 'demolishing',
+        startedAt: NOW - 20_000,
+        finishAt: NOW - 10_000,
+      },
+      {
+        id: 302,
+        kind: 'transport_facility',
+        subtype: 'riverPort',
+        level: 1,
+        anchorX: 16,
+        anchorY: 10,
+        width: 3,
+        depth: 2,
+        status: 'active',
+        startedAt: NOW - 5_000,
+        finishAt: NOW - 1_000,
+      },
+    ];
+    const req = makeRequest(makeChanges({ objectsUpsert: state.objects }), {
+      unmetDemand: {},
+      throughRouteCongestion: [],
+    });
+    const summary = planSummary(req, state);
+    expect(summary?.hub_facilities).toEqual([{ facilityId: 302, subtype: 'riverPort' }]);
+    expect(summary?.docks).toBe(1);
+    expect(summary?.facilities).toEqual({ riverPort: 1 });
   });
 
   it('仅 buildingsUpsert 或仅 buildingsRemove 变更也触发摘要更新，无结构变更时不写摘要', () => {

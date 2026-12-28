@@ -3,7 +3,7 @@
  * 机场噪音与植物园减免、以及服务端同步权威核验单元测试。
  */
 
-import type { CitySyncRequest, SyncFacilityObject } from '@city-link/protocol';
+import type { CitySyncRequest, SyncChanges, SyncFacilityObject } from '@city-link/protocol';
 import { describe, expect, it } from 'vitest';
 import { recomputeEnvironmentField } from './city-utilities-env';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
@@ -795,10 +795,11 @@ describe('交通枢纽设施目录、建造、覆盖升级与同步核验', () =
       status: 'active',
     });
 
-    // (c) 拆路后拆除枢纽上报 demolishing 通过
+    // (c) 拆路后拆除枢纽（附合法 demolish 工单）上报 demolishing 通过
     const activeIntl = finishRes.nextVerifiedState.objects[0];
     expect(activeIntl).toBeDefined();
     if (!activeIntl) return;
+    const demoAt = finishNow + 5_000;
     const demoRes = verifySyncBatch({
       verifiedState: finishRes.nextVerifiedState,
       cityMeta: { ...baseMeta, lastSyncAt: finishNow },
@@ -812,7 +813,7 @@ describe('交通枢纽设施目录、建造、覆盖升级与同步核验', () =
         sessionId: 's1',
         syncSeq: 2,
         configVersion: 1,
-        clientSentAt: finishNow + 5_000,
+        clientSentAt: demoAt,
         moneyDelta: 0,
         taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
         expenseReported: 0,
@@ -821,10 +822,23 @@ describe('交通枢纽设施目录、建造、覆盖升级与同步核验', () =
         changes: {
           ...emptyChanges,
           objectsUpsert: [{ ...activeIntl, status: 'demolishing' }],
+          constructionsUpsert: [
+            {
+              id: 6001,
+              objectId: activeIntl.id,
+              kind: 'demolish',
+              fromLevel: 1,
+              toLevel: 0,
+              paid: 0,
+              startedAt: demoAt,
+              finishAt: demoAt,
+              undoUntil: demoAt + 10_000,
+            },
+          ],
         },
         summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
       },
-      serverNow: finishNow + 5_000,
+      serverNow: demoAt,
       newlyAppliedCredits: [],
       terrain,
       cityClimate: 'temperate',
@@ -1160,5 +1174,227 @@ describe('交通枢纽设施目录、建造、覆盖升级与同步核验', () =
     expect(state.money).toBe(moneyBeforeUndo);
     expect(state.facilities.get(first.facilityId)?.status).toBe('demolishing');
     expect(state.constructions.has(demo.constructionId)).toBe(true);
+  });
+
+  it('安全防作弊 3：无合法 demolish 工程禁标 demolishing、超 10 秒撤销窗自动清理过期枢纽且禁无限叠加多座同组枢纽', () => {
+    const terrain = createHubTerrain();
+    const baseTime = 1_000_000;
+    const roadTiles = Array.from({ length: 30 }, (_, i) => tileIndexOf(10 + i, 17));
+    const initial = createEmptyVerifiedState();
+    initial.roads = [
+      { id: 1, grade: 'two_lane', elevated: false, tiles: roadTiles, length: roadTiles.length },
+    ];
+    const port1 = {
+      id: 101,
+      kind: 'transport_facility' as const,
+      subtype: 'riverPort',
+      level: 1,
+      anchorX: 12,
+      anchorY: 18,
+      width: 3,
+      depth: 2,
+      status: 'active' as const,
+      startedAt: baseTime - 400_000,
+      finishAt: baseTime - 100_000,
+    };
+    initial.objects = [port1];
+    const emptyChanges: SyncChanges = {
+      zonePatches: [],
+      buildingsUpsert: [],
+      buildingsRemove: [],
+      roadsUpsert: [],
+      roadsRemove: [],
+      railsUpsert: [],
+      railsRemove: [],
+      objectsUpsert: [],
+      objectsRemove: [],
+      constructionsUpsert: [],
+      constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
+      clearedForestTiles: 0,
+      opLogCount: 0,
+      opLogDigest: '',
+    };
+    const makeReq = (syncSeq: number, nowMs: number, changes: Partial<SyncChanges>) => ({
+      protocolVersion: 11,
+      action: 'city.sync' as const,
+      cityId: 'c1',
+      batchId: `b_${String(syncSeq)}_${String(nowMs)}`,
+      partIndex: 1,
+      partCount: 1,
+      sessionId: 's1',
+      syncSeq,
+      configVersion: 1,
+      clientSentAt: nowMs,
+      moneyDelta: 0,
+      taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+      expenseReported: 0,
+      xpDelta: 0,
+      creditsApplied: 0,
+      changes: { ...emptyChanges, ...changes },
+      summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
+    });
+    const makeMeta = (lastSyncAt: number) => ({
+      level: 8,
+      xp: 0,
+      money: 100_000_000,
+      creditsApplied: 0,
+      lastSyncAt,
+      taxByClass: {
+        residential: 'normal' as const,
+        commercial: 'normal' as const,
+        industrial: 'normal' as const,
+        agricultural: 'normal' as const,
+      },
+      budgetByService: {
+        police: 'normal' as const,
+        fire: 'normal' as const,
+        hospital: 'normal' as const,
+        school: 'normal' as const,
+      },
+      verifiedTaxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+      verifiedHoursMilli: 0,
+      isBot: false,
+    });
+
+    const port2 = {
+      ...port1,
+      id: 102,
+      anchorX: 16,
+      status: 'constructing' as const,
+      startedAt: baseTime + 2_000,
+      finishAt: baseTime + 302_000,
+    };
+    const port3 = {
+      ...port1,
+      id: 103,
+      anchorX: 20,
+      status: 'constructing' as const,
+      startedAt: baseTime + 4_000,
+      finishAt: baseTime + 304_000,
+    };
+
+    // 1. 攻击：无 demolish 工程强行把 #101 标 demolishing 并企图新建 #102 -> 均被拦截，#101 保持 active
+    const fakeDemoRes = verifySyncBatch({
+      verifiedState: initial,
+      cityMeta: makeMeta(baseTime),
+      request: makeReq(0, baseTime + 2_000, {
+        objectsUpsert: [{ ...port1, status: 'demolishing' }, port2],
+      }),
+      serverNow: baseTime + 2_000,
+      newlyAppliedCredits: [],
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(fakeDemoRes.audit.reasons).toContain('FACILITY_REJECTED');
+    expect(fakeDemoRes.nextVerifiedState.objects.map((o) => [o.id, o.status])).toEqual([
+      [101, 'active'],
+    ]);
+
+    // 2. 合法拆除 #101（附合法 demolish 工程，撤销窗到 baseTime+12_000）并同窗内建 #102（加速秒完工）
+    const legalReplace = verifySyncBatch({
+      verifiedState: initial,
+      cityMeta: makeMeta(baseTime),
+      request: makeReq(0, baseTime + 2_000, {
+        objectsUpsert: [
+          { ...port1, status: 'demolishing' },
+          { ...port2, status: 'active' },
+        ],
+        constructionsUpsert: [
+          {
+            id: 9001,
+            objectId: 101,
+            kind: 'demolish',
+            fromLevel: 1,
+            toLevel: 0,
+            paid: 0,
+            startedAt: baseTime + 2_000,
+            finishAt: baseTime + 2_000,
+            undoUntil: baseTime + 12_000,
+          },
+          {
+            id: 9002,
+            objectId: 102,
+            kind: 'build',
+            fromLevel: 0,
+            toLevel: 1,
+            paid: 1_200_000,
+            startedAt: baseTime + 2_000,
+            finishAt: baseTime + 2_000,
+            undoUntil: baseTime + 12_000,
+          },
+        ],
+      }),
+      serverNow: baseTime + 2_000,
+      newlyAppliedCredits: [],
+      adSpeedupsByConstructionId: { 9002: 1_800 },
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(legalReplace.nextVerifiedState.objects.map((o) => [o.id, o.status])).toEqual([
+      [101, 'demolishing'],
+      [102, 'active'],
+    ]);
+
+    // 3. 攻击：10 秒窗内企图给 #101 插入第 2 条 demolish 工单续命，同时把 #102 也标 demolishing 并新建 #103 -> 全拦截
+    const stackRes = verifySyncBatch({
+      verifiedState: legalReplace.nextVerifiedState,
+      cityMeta: makeMeta(baseTime + 2_000),
+      request: makeReq(1, baseTime + 4_000, {
+        objectsUpsert: [{ ...port2, status: 'demolishing' }, port3],
+        constructionsUpsert: [
+          {
+            id: 9003,
+            objectId: 101,
+            kind: 'demolish',
+            fromLevel: 1,
+            toLevel: 0,
+            paid: 0,
+            startedAt: baseTime + 4_000,
+            finishAt: baseTime + 4_000,
+            undoUntil: baseTime + 14_000,
+          },
+          {
+            id: 9004,
+            objectId: 102,
+            kind: 'demolish',
+            fromLevel: 1,
+            toLevel: 0,
+            paid: 0,
+            startedAt: baseTime + 4_000,
+            finishAt: baseTime + 4_000,
+            undoUntil: baseTime + 14_000,
+          },
+        ],
+      }),
+      serverNow: baseTime + 4_000,
+      newlyAppliedCredits: [],
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(stackRes.audit.reasons).toContain('FACILITY_REJECTED');
+    expect(stackRes.audit.reasons).toContain('CONSTRUCTION_REJECTED');
+    expect(stackRes.nextVerifiedState.objects.map((o) => [o.id, o.status])).toEqual([
+      [101, 'demolishing'],
+      [102, 'active'],
+    ]);
+    // 既有 demolish 工单 #9001 未被新工单 #9003 续命
+    expect(stackRes.nextVerifiedState.constructions.find((c) => c.id === 9003)).toBeUndefined();
+
+    // 4. 超过 10 秒撤销窗（baseTime+15_000 > 12_000）后攻击者永不上报 objectsRemove -> 服务端自动清理 #101 与过期拆除工单
+    const expiredSweepRes = verifySyncBatch({
+      verifiedState: stackRes.nextVerifiedState,
+      cityMeta: makeMeta(baseTime + 4_000),
+      request: makeReq(2, baseTime + 15_000, {}),
+      serverNow: baseTime + 15_000,
+      newlyAppliedCredits: [],
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(expiredSweepRes.nextVerifiedState.objects.map((o) => [o.id, o.status])).toEqual([
+      [102, 'active'],
+    ]);
+    expect(
+      expiredSweepRes.nextVerifiedState.constructions.find((c) => c.id === 9001),
+    ).toBeUndefined();
   });
 });

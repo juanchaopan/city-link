@@ -1375,7 +1375,7 @@ describe('云开发 city 仓储', () => {
     const reg1Pairs = await repo.listBorderPairsByRegion('c_1_1');
     expect(reg1Pairs.map((p) => p.id).sort()).toEqual(['bp_gw', 'bp_internal']);
 
-    // incrementCityTollPending 原子累加 toll_pending 并取 max(toll_upto, gameDate)
+    // incrementCityTollPending 按 gameDate 幂等累加 toll_pending 并推进 toll_upto
     getTable('city_inbox').set('c1', {
       _id: 'c1',
       city_id: 'c1',
@@ -1391,10 +1391,16 @@ describe('云开发 city 仓储', () => {
     await repo.incrementCityTollPending('c1', 1_200, 5);
     expect(getTable('city_inbox').get('c1')).toMatchObject({ toll_pending: 1_700, toll_upto: 5 });
 
-    // 旧 gameDate 不会倒退 toll_upto，delta <= 0 不修改
+    // 同 gameDate 重试与旧 gameDate 均幂等跳过（不重复累加），delta <= 0 不修改
+    await repo.incrementCityTollPending('c1', 1_200, 5);
+    expect(getTable('city_inbox').get('c1')).toMatchObject({ toll_pending: 1_700, toll_upto: 5 });
     await repo.incrementCityTollPending('c1', 300, 2);
-    expect(getTable('city_inbox').get('c1')).toMatchObject({ toll_pending: 2_000, toll_upto: 5 });
+    expect(getTable('city_inbox').get('c1')).toMatchObject({ toll_pending: 1_700, toll_upto: 5 });
     await repo.incrementCityTollPending('c1', 0, 9);
-    expect(getTable('city_inbox').get('c1')).toMatchObject({ toll_pending: 2_000, toll_upto: 5 });
+    expect(getTable('city_inbox').get('c1')).toMatchObject({ toll_pending: 1_700, toll_upto: 5 });
+
+    // 次日 gameDate + 1 正常累加
+    await repo.incrementCityTollPending('c1', 450, 6);
+    expect(getTable('city_inbox').get('c1')).toMatchObject({ toll_pending: 2_150, toll_upto: 6 });
   });
 });

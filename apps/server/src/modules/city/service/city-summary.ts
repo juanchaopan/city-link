@@ -9,17 +9,22 @@ import type {
 import {
   BALANCE_CONFIG_V1,
   computeBuildingDailySupply,
+  computeMaxLocalDemandByCategory,
+  computeMinExportSupply,
   computeVerifiedSupply,
   computeVerifiedThroughRoutes,
   forEachFacilityContactTile,
   getBorderTileIndex,
+  getTransportHubUniqueGroup,
   hasActiveRewardBuilding,
   isMallCategory,
   isObjectOperational,
   normalizeTransportHubSubtype,
+  type MarketCommodityKey,
   type SettlementHubFacility,
   type SettlementRewardAttraction,
   type ThroughRouteBorderPort,
+  type TransportHubUniqueGroup,
   type VerifiedCityState,
   type VerifiedThroughRouteEntry,
   type VerifiedTotals,
@@ -58,15 +63,6 @@ function ceilBps(value: number): number {
   return Math.ceil(value / BPS_SCALE);
 }
 
-type DemandCategory =
-  | 'consumerGood'
-  | 'agriculture'
-  | 'highTech'
-  | 'mineral'
-  | 'industrialGood'
-  | 'buildingMaterial'
-  | 'officeService';
-
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 
 /** 过滤原型污染及 Object.prototype 固有属性键。 */
@@ -74,7 +70,7 @@ export function isForbiddenObjectKey(key: string): boolean {
   return FORBIDDEN_OBJECT_KEYS.has(key) || Object.hasOwn(Object.prototype, key);
 }
 
-const DEMAND_KEY_ALIASES: ReadonlyMap<string, DemandCategory> = new Map([
+const DEMAND_KEY_ALIASES: ReadonlyMap<string, MarketCommodityKey> = new Map([
   ['consumerGood', 'consumerGood'],
   ['consumer_good', 'consumerGood'],
   ['agriculture', 'agriculture'],
@@ -91,87 +87,23 @@ const DEMAND_KEY_ALIASES: ReadonlyMap<string, DemandCategory> = new Map([
   ['business_service', 'officeService'],
 ]);
 
-interface DemandContext {
-  pop: number;
-  comJobs: number;
-  indJobs: number;
-  agrJobs: number;
-  activeObjectCount: number;
-}
-
-const DEMAND_CAPS: ReadonlyMap<DemandCategory, (ctx: DemandContext) => number> = new Map([
-  [
-    'consumerGood',
-    ({ pop }) =>
-      ceilBps(
-        pop * Math.max(...BALANCE_CONFIG_V1.demand.residentDemandPerDayBps.consumerGoodByStar),
-      ),
-  ],
-  [
-    'agriculture',
-    ({ pop, indJobs }) =>
-      ceilBps(
-        pop * BALANCE_CONFIG_V1.demand.residentDemandPerDayBps.agricultureAllStars +
-          indJobs * BALANCE_CONFIG_V1.demand.factoryMaterialConsumptionPerJobBps.agriculture,
-      ),
-  ],
-  [
-    'highTech',
-    ({ pop, comJobs }) =>
-      ceilBps(
-        pop * Math.max(...BALANCE_CONFIG_V1.demand.residentDemandPerDayBps.highTechByStar) +
-          comJobs * BALANCE_CONFIG_V1.demand.officeHighTechDemandPerJobBps,
-      ),
-  ],
-  [
-    'mineral',
-    ({ indJobs }) =>
-      ceilBps(indJobs * BALANCE_CONFIG_V1.demand.factoryMaterialConsumptionPerJobBps.mineral),
-  ],
-  [
-    'industrialGood',
-    ({ indJobs }) =>
-      ceilBps(
-        indJobs * BALANCE_CONFIG_V1.demand.factoryMaterialConsumptionPerJobBps.industrialGood,
-      ),
-  ],
-  [
-    'buildingMaterial',
-    ({ pop, activeObjectCount }) =>
-      ceilBps(pop * BALANCE_CONFIG_V1.demand.residentDemandPerDayBps.buildingMaterialPerResident) +
-      activeObjectCount * BUILDING_MATERIAL_PER_OBJECT,
-  ],
-  [
-    'officeService',
-    ({ comJobs, indJobs, agrJobs }) =>
-      ceilBps(
-        (comJobs + indJobs + agrJobs) *
-          BALANCE_CONFIG_V1.demand.officeServiceDemandPerNonOfficeJobBps,
-      ),
-  ],
-]);
-
 function computeMaxDemandForKey(
   key: string,
+  maxLocalDemand: Readonly<Record<MarketCommodityKey, number>>,
   totals: VerifiedTotals,
   activeObjectCount: number,
 ): number {
-  const ctx: DemandContext = {
-    pop: totals.totalPopulation,
-    comJobs: sumTuple4(totals.commercialJobsByStars),
-    indJobs: sumTuple4(totals.industrialJobsByStars),
-    agrJobs: sumTuple4(totals.agriculturalJobsByStars),
-    activeObjectCount,
-  };
   const category = DEMAND_KEY_ALIASES.get(key);
-  const capFn = category ? DEMAND_CAPS.get(category) : undefined;
-  if (capFn) {
-    return capFn(ctx);
+  if (category) {
+    return maxLocalDemand[category];
   }
-  const totalJobs = ctx.comJobs + ctx.indJobs + ctx.agrJobs;
+  const totalJobs =
+    sumTuple4(totals.commercialJobsByStars) +
+    sumTuple4(totals.industrialJobsByStars) +
+    sumTuple4(totals.agriculturalJobsByStars);
   return (
     ceilBps(
-      ctx.pop *
+      totals.totalPopulation *
         Math.max(...BALANCE_CONFIG_V1.demand.residentDemandPerDayBps.mallConsumptionByStar) +
         totalJobs * BALANCE_CONFIG_V1.demand.factoryMaterialConsumptionPerJobBps.mineral,
     ) +
@@ -181,31 +113,69 @@ function computeMaxDemandForKey(
 
 function clampUnmetDemand(
   reported: Readonly<Record<string, number>>,
+  maxLocalDemand: Readonly<Record<MarketCommodityKey, number>>,
   totals: VerifiedTotals,
   activeObjectCount: number,
 ): Record<string, number> {
   const clamped = new Map<string, number>();
   for (const [key, rawValue] of Object.entries(reported)) {
     if (isForbiddenObjectKey(key)) continue;
-    const cap = computeMaxDemandForKey(key, totals, activeObjectCount);
+    const cap = computeMaxDemandForKey(key, maxLocalDemand, totals, activeObjectCount);
     clamped.set(key, Math.max(0, Math.min(Math.trunc(rawValue), cap)));
   }
   return Object.fromEntries(clamped);
 }
 
+function parseSupplyKeyStar(key: string): number {
+  const colon = key.lastIndexOf(':');
+  if (colon <= 0 || colon >= key.length - 1) return 0;
+  const star = Number(key.slice(colon + 1));
+  return Number.isSafeInteger(star) ? star : 0;
+}
+
+function resolveClampedFloor(
+  minExportSupply: Readonly<Record<string, number>> | undefined,
+  key: string,
+  cap: number,
+): number {
+  if (!minExportSupply || !Object.hasOwn(minExportSupply, key)) return 0;
+  return Math.max(0, Math.min(Math.trunc(minExportSupply[key] ?? 0), cap));
+}
+
+function appendMissingMinExportKeys(
+  clamped: Map<string, number>,
+  verifiedSupply: Readonly<Record<string, number>>,
+  minExportSupply: Readonly<Record<string, number>>,
+): void {
+  for (const [key, rawSup] of Object.entries(verifiedSupply)) {
+    if (isForbiddenObjectKey(key) || clamped.has(key) || parseSupplyKeyStar(key) < 2) continue;
+    const cap = Math.max(0, Math.trunc(rawSup));
+    const floor = resolveClampedFloor(minExportSupply, key, cap);
+    if (floor > 0) clamped.set(key, floor);
+  }
+}
+
 /**
- * 把客户端上报的剩余供应逐项夹紧到 `[0, 已核权威供应]`：缺省（协议 v5 客户端）按空对象处理，
- * 原型污染键丢弃，已核供应中不存在的键夹紧为 0。
+ * 把客户端上报的剩余供应夹紧到权威区间 `[minExport, verifiedSupply]`：
+ * - 丢弃原型污染键及不在 `verifiedSupply` 中的伪造键；
+ * - 对 `verifiedSupply` 中的 2★–4★ 键（含客户端故意省略的键），强制不低于 `minExportSupply` 下界，
+ *   防止通过少报或省略 `exportSupply` 人为拉高地区/全国/海外售出率；
+ * - 1★ 键不参与跨城分配，仅在客户端显式上报时夹紧到 `[0, verifiedSupply]`。
  */
 export function clampExportSupply(
   reported: Readonly<Record<string, number>> | undefined,
   verifiedSupply: Readonly<Record<string, number>>,
+  minExportSupply?: Readonly<Record<string, number>>,
 ): Record<string, number> {
   const clamped = new Map<string, number>();
   for (const [key, rawValue] of Object.entries(reported ?? {})) {
-    if (isForbiddenObjectKey(key)) continue;
-    const cap = Object.hasOwn(verifiedSupply, key) ? (verifiedSupply[key] ?? 0) : 0;
-    clamped.set(key, Math.max(0, Math.min(Math.trunc(rawValue), cap)));
+    if (isForbiddenObjectKey(key) || !Object.hasOwn(verifiedSupply, key)) continue;
+    const cap = Math.max(0, Math.trunc(verifiedSupply[key] ?? 0));
+    const floor = resolveClampedFloor(minExportSupply, key, cap);
+    clamped.set(key, Math.max(floor, Math.min(Math.trunc(rawValue), cap)));
+  }
+  if (minExportSupply) {
+    appendMissingMinExportKeys(clamped, verifiedSupply, minExportSupply);
   }
   return Object.fromEntries(clamped);
 }
@@ -293,13 +263,37 @@ interface DerivedObjectMetrics {
   activeObjectCount: number;
 }
 
+interface SelectedHubEntry {
+  readonly facility: SettlementHubFacility;
+  readonly isDemolishing: boolean;
+  readonly isDock: boolean;
+}
+
+function recordHubByUniqueGroup(
+  obj: SyncFacilityObject,
+  hubKey: SettlementHubFacility['subtype'],
+  hubsByGroup: Map<TransportHubUniqueGroup, SelectedHubEntry>,
+): void {
+  const group = getTransportHubUniqueGroup(hubKey);
+  const existing = hubsByGroup.get(group);
+  const isDemolishing = obj.status === 'demolishing';
+  if (existing && (!existing.isDemolishing || isDemolishing)) {
+    return;
+  }
+  hubsByGroup.set(group, {
+    facility: { facilityId: obj.id, subtype: hubKey },
+    isDemolishing,
+    isDock: DOCK_SUBTYPES.has(obj.subtype),
+  });
+}
+
 function recordOperationalObjectMetric(
   obj: SyncFacilityObject,
   acc: {
     docks: number;
     rewardAttraction: number;
     facilityCounts: Map<string, number>;
-    hubFacilities: SettlementHubFacility[];
+    hubsByGroup: Map<TransportHubUniqueGroup, SelectedHubEntry>;
     countedRewards: Set<string>;
     detail: {
       shortAttraction: number;
@@ -313,11 +307,13 @@ function recordOperationalObjectMetric(
     obj.kind === 'transport_facility'
       ? normalizeTransportHubSubtype(obj.subtype, obj.level)
       : undefined;
-  const countKey = hubKey ?? obj.subtype;
-  if (!isForbiddenObjectKey(countKey)) {
-    acc.facilityCounts.set(countKey, (acc.facilityCounts.get(countKey) ?? 0) + 1);
+  if (hubKey) {
+    recordHubByUniqueGroup(obj, hubKey, acc.hubsByGroup);
+    return;
   }
-  if (hubKey) acc.hubFacilities.push({ facilityId: obj.id, subtype: hubKey });
+  if (!isForbiddenObjectKey(obj.subtype)) {
+    acc.facilityCounts.set(obj.subtype, (acc.facilityCounts.get(obj.subtype) ?? 0) + 1);
+  }
   if (obj.kind === 'transport_facility' && DOCK_SUBTYPES.has(obj.subtype)) acc.docks += 1;
   if (obj.kind === 'reward_building' && !acc.countedRewards.has(obj.subtype)) {
     acc.countedRewards.add(obj.subtype);
@@ -330,7 +326,7 @@ function deriveObjectSummaryMetrics(objects: readonly SyncFacilityObject[]): Der
     docks: 0,
     rewardAttraction: 0,
     facilityCounts: new Map<string, number>(),
-    hubFacilities: [] as SettlementHubFacility[],
+    hubsByGroup: new Map<TransportHubUniqueGroup, SelectedHubEntry>(),
     countedRewards: new Set<string>(),
     detail: {
       shortAttraction: 0,
@@ -346,10 +342,19 @@ function deriveObjectSummaryMetrics(objects: readonly SyncFacilityObject[]): Der
     activeObjectCount += 1;
     recordOperationalObjectMetric(obj, acc);
   }
-  acc.hubFacilities.sort((a, b) => a.facilityId - b.facilityId);
+  const hubFacilities: SettlementHubFacility[] = [];
+  for (const entry of acc.hubsByGroup.values()) {
+    hubFacilities.push(entry.facility);
+    if (entry.isDock) acc.docks += 1;
+    acc.facilityCounts.set(
+      entry.facility.subtype,
+      (acc.facilityCounts.get(entry.facility.subtype) ?? 0) + 1,
+    );
+  }
+  hubFacilities.sort((a, b) => a.facilityId - b.facilityId);
   return {
     docks: acc.docks,
-    hubFacilities: acc.hubFacilities,
+    hubFacilities,
     facilities: Object.fromEntries(acc.facilityCounts),
     rewardAttraction: acc.rewardAttraction,
     rewardAttractionDetail: acc.detail,
@@ -487,6 +492,35 @@ export function shouldBuildCitySummary(params: {
   );
 }
 
+function computeSummaryMarketFields(
+  request: CitySyncRequest,
+  nextVerified: VerifiedCityState,
+  activeObjectCount: number,
+): Pick<CitySummaryDoc, 'unmet_demand' | 'export_supply' | 'verified_supply'> {
+  const verifiedSupply = computeVerifiedSupply(nextVerified, BALANCE_CONFIG_V1);
+  const maxLocalDemand = computeMaxLocalDemandByCategory(
+    nextVerified.totals,
+    activeObjectCount,
+    hasActiveRewardBuilding(nextVerified.objects, 'sightseeing_tower'),
+    BALANCE_CONFIG_V1,
+  );
+  const minExportSupply = computeMinExportSupply(verifiedSupply, maxLocalDemand);
+  return {
+    unmet_demand: clampUnmetDemand(
+      request.summaryReport.unmetDemand,
+      maxLocalDemand,
+      nextVerified.totals,
+      activeObjectCount,
+    ),
+    export_supply: clampExportSupply(
+      request.summaryReport.exportSupply,
+      verifiedSupply,
+      minExportSupply,
+    ),
+    verified_supply: verifiedSupply,
+  };
+}
+
 /** 按已核数据、穿城最短路基础代价与夹紧后的上报指标构造计划写入的 city_summary（未发生变更时返回 null）。 */
 export function buildPlannedCitySummary(params: {
   city: CityDoc;
@@ -509,7 +543,11 @@ export function buildPlannedCitySummary(params: {
   const onlineUntilRaw = params.serverNow + BALANCE_CONFIG_V1.time.inMarketWindowSec * 1_000;
   const onlineUntil = Math.ceil(onlineUntilRaw / HOUR_MS) * HOUR_MS;
   const objectMetrics = deriveObjectSummaryMetrics(nextVerified.objects);
-  const verifiedSupply = computeVerifiedSupply(nextVerified, BALANCE_CONFIG_V1);
+  const marketFields = computeSummaryMarketFields(
+    request,
+    nextVerified,
+    objectMetrics.activeObjectCount,
+  );
   const verifiedThrough = computeVerifiedThroughRoutes(nextVerified, borderPorts);
 
   return {
@@ -525,13 +563,7 @@ export function buildPlannedCitySummary(params: {
     ),
     online_until: onlineUntil,
     ended: false,
-    unmet_demand: clampUnmetDemand(
-      request.summaryReport.unmetDemand,
-      nextVerified.totals,
-      objectMetrics.activeObjectCount,
-    ),
-    export_supply: clampExportSupply(request.summaryReport.exportSupply, verifiedSupply),
-    verified_supply: verifiedSupply,
+    ...marketFields,
     through_routes: mergeVerifiedThroughRoutesWithCongestion(
       verifiedThrough.routes,
       request.summaryReport.throughRouteCongestion,

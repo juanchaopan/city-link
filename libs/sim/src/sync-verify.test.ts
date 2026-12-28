@@ -9197,4 +9197,257 @@ describe('道路地形与等级解锁校验（#30）', () => {
       );
     }
   });
+
+  it('安全防作弊 1：无对外通道的城市伪造 4★ 高科技/办公与 3★ 农业满税必被截断，矿产保底 1★ 与商场不被误裁，有高售出率地区结算放行合法税收', () => {
+    const serverNow = BASE_TIME + 2 * MINUTE_MS; // 2 游戏小时
+    const state = createEmptyVerifiedState();
+    state.objects = [
+      {
+        id: 90,
+        kind: 'reward_building',
+        subtype: 'agri_tech_park',
+        level: 1,
+        anchorX: 50,
+        anchorY: 50,
+        width: 3,
+        depth: 3,
+        status: 'active',
+        startedAt: BASE_TIME - 100_000,
+        finishAt: BASE_TIME - 10_000,
+      },
+    ];
+    state.buildings = [
+      makeResBuilding({ id: 1, residentsByEdu: [10, 0, 0, 0] }), // 仅 10 人，本地高星需求极低
+      {
+        id: 2,
+        type: 'industrial',
+        anchorX: 20,
+        anchorY: 10,
+        width: 4,
+        depth: 4,
+        doorRoadId: 100,
+        category: 'highTech',
+        variant: 0,
+        styleSeed: 2,
+        growthCount: 1,
+        density: 'high',
+        stars: 4,
+        residentsByEdu: [0, 0, 0, 0],
+        jobsByStars: [40, 50, 50, 60], // 200 岗，4★ 高科技日供应 320
+        status: 'active',
+        statusSince: BASE_TIME,
+      },
+      {
+        id: 3,
+        type: 'commercial',
+        anchorX: 30,
+        anchorY: 10,
+        width: 4,
+        depth: 3,
+        doorRoadId: 100,
+        category: 'fintech',
+        variant: 0,
+        styleSeed: 3,
+        growthCount: 1,
+        density: 'high',
+        stars: 4,
+        residentsByEdu: [0, 0, 0, 0],
+        jobsByStars: [40, 50, 50, 60], // 200 岗，4★ 办公日供应 400
+        status: 'active',
+        statusSince: BASE_TIME,
+      },
+      {
+        id: 4,
+        type: 'agricultural',
+        anchorX: 40,
+        anchorY: 10,
+        width: 8,
+        depth: 8,
+        doorRoadId: 100,
+        category: 'orchard',
+        variant: 0,
+        styleSeed: 4,
+        growthCount: 1,
+        density: 'low',
+        stars: 3,
+        residentsByEdu: [0, 0, 0, 0],
+        jobsByStars: [16, 0, 0, 0], // 64 格 3★ 果园（含农业科技园加成日产 1036）
+        status: 'active',
+        statusSince: BASE_TIME,
+      },
+    ];
+    state.totals = {
+      ...state.totals,
+      residentsByEdu: [10, 0, 0, 0],
+      totalPopulation: 10,
+      commercialJobsByStars: [40, 50, 50, 60],
+      industrialJobsByStars: [40, 50, 50, 60],
+      agriculturalJobsByStars: [16, 0, 0, 0],
+      agriculturalTiles: 64,
+    };
+
+    // 2 游戏小时满星税（商业 200×4×1200×2/24 = 80_000；工业同 80_000；农业 1036×3×72×2/24 = 18_648）
+    const forgedFullCom = 80_000;
+    const forgedFullInd = 80_000;
+    const forgedFullAgr = 18_648;
+
+    // 1. 无对外通道（ports 为空且无对外交通枢纽），攻击者上报 100% 满星税收 -> 必须被显著截断并产生负 adjustDelta
+    const noChannelRes = verifySyncBatch({
+      verifiedState: state,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        taxReportedByClass: {
+          residential: 0,
+          commercial: forgedFullCom,
+          industrial: forgedFullInd,
+          agricultural: forgedFullAgr,
+        },
+        moneyDelta: forgedFullCom + forgedFullInd + forgedFullAgr,
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+    expect(noChannelRes.maxTaxByClass.commercial).toBeLessThan(forgedFullCom / 4);
+    expect(noChannelRes.maxTaxByClass.industrial).toBeLessThan(forgedFullInd / 4);
+    expect(noChannelRes.maxTaxByClass.agricultural).toBeLessThan(forgedFullAgr / 3);
+    expect(noChannelRes.adjustDelta).toBeLessThan(0);
+    expect(noChannelRes.audit.reasons).toContain('TAX_CAPPED_COMMERCIAL');
+    expect(noChannelRes.audit.reasons).toContain('TAX_CAPPED_INDUSTRIAL');
+    expect(noChannelRes.audit.reasons).toContain('TAX_CAPPED_AGRICULTURAL');
+
+    // 2. 验证 2★ 矿产保底 1★（无对外通道时不低于 1★ 但无法伪造 2★ 满税）与 4★ 商场不依赖对外通道放行满税
+    const mineralAndMallState = createEmptyVerifiedState();
+    mineralAndMallState.buildings = [
+      {
+        id: 11,
+        type: 'industrial',
+        anchorX: 10,
+        anchorY: 10,
+        width: 3,
+        depth: 3,
+        doorRoadId: 100,
+        category: 'mineral',
+        variant: 0,
+        styleSeed: 11,
+        growthCount: 1,
+        density: 'low',
+        stars: 2,
+        residentsByEdu: [0, 0, 0, 0],
+        jobsByStars: [50, 50, 0, 0], // 100 岗 2★ 矿产
+        status: 'active',
+        statusSince: BASE_TIME,
+      },
+      {
+        id: 12,
+        type: 'commercial',
+        anchorX: 20,
+        anchorY: 10,
+        width: 3,
+        depth: 3,
+        doorRoadId: 100,
+        category: 'hospitality',
+        variant: 0,
+        styleSeed: 12,
+        growthCount: 1,
+        density: 'high',
+        stars: 4,
+        residentsByEdu: [0, 0, 0, 0],
+        jobsByStars: [20, 25, 25, 30], // 100 岗 4★ 商场
+        status: 'active',
+        statusSince: BASE_TIME,
+      },
+    ];
+    mineralAndMallState.totals.industrialJobsByStars = [50, 50, 0, 0];
+    mineralAndMallState.totals.commercialJobsByStars = [20, 25, 25, 30];
+    const mineralFloorTax2h = 10_000; // 100 × 1★ × 1200 × 2/24
+    const mallFullTax2h = 40_000; // 100 × 4★ × 1200 × 2/24
+    const mmRes = verifySyncBatch({
+      verifiedState: mineralAndMallState,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        taxReportedByClass: {
+          residential: 0,
+          commercial: mallFullTax2h,
+          industrial: mineralFloorTax2h,
+          agricultural: 0,
+        },
+        moneyDelta: mallFullTax2h + mineralFloorTax2h,
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+    expect(mmRes.maxTaxByClass.industrial).toBe(mineralFloorTax2h);
+    expect(mmRes.maxTaxByClass.commercial).toBe(mallFullTax2h);
+    expect(mmRes.adjustDelta).toBe(0);
+
+    // 3. 已接入地区结算且具有 900‰ 售出率时：合法 90% 税不被截断，超报 100% 满星税仍被截断；缺失键不放行 1000‰
+    const settledState: VerifiedCityState = {
+      ...state,
+      objects: [
+        ...state.objects,
+        {
+          id: 91,
+          kind: 'transport_facility',
+          subtype: 'internationalAirport',
+          level: 2,
+          anchorX: 70,
+          anchorY: 70,
+          width: 10,
+          depth: 8,
+          status: 'active',
+          startedAt: BASE_TIME - 100_000,
+          finishAt: BASE_TIME - 10_000,
+        },
+      ],
+      saleCaps: {
+        latestRegionGameDate: 6,
+        ratesMilli: {
+          'highTech:4': 900,
+          'officeService:4': 900,
+          // 故意缺失 agriculture:3，验证已接入结算时缺失键按 0‰ 处理而非 1000‰
+        },
+      },
+    };
+    const honestCom900 = Math.floor((forgedFullCom * 900) / 1_000);
+    const honestInd900 = Math.floor((forgedFullInd * 900) / 1_000);
+    const settledHonest = verifySyncBatch({
+      verifiedState: settledState,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        taxReportedByClass: {
+          residential: 0,
+          commercial: honestCom900,
+          industrial: honestInd900,
+          agricultural: 0,
+        },
+        moneyDelta: honestCom900 + honestInd900,
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+    expect(settledHonest.adjustDelta).toBe(0);
+    expect(settledHonest.audit.reasons).not.toContain('TAX_CAPPED_COMMERCIAL');
+    expect(settledHonest.audit.reasons).not.toContain('TAX_CAPPED_INDUSTRIAL');
+    // 缺失键 agriculture:3 外部上限 0‰，农业税上限远低于 3★ 满税
+    expect(settledHonest.maxTaxByClass.agricultural).toBeLessThan(forgedFullAgr / 3);
+
+    // 尝试在 900‰ 地区结算下仍伪造 100% 满星高科技税 -> 被精准截断在 900‰
+    const settledCheat = verifySyncBatch({
+      verifiedState: settledState,
+      cityMeta: makeCityMeta({ level: 10 }),
+      request: makeSyncRequest({
+        taxReportedByClass: {
+          residential: 0,
+          commercial: 0,
+          industrial: forgedFullInd,
+          agricultural: 0,
+        },
+        moneyDelta: forgedFullInd,
+      }),
+      serverNow,
+      newlyAppliedCredits: [],
+    });
+    expect(settledCheat.cappedTaxByClass.industrial).toBe(honestInd900);
+    expect(settledCheat.adjustDelta).toBe(honestInd900 - forgedFullInd);
+  });
 });

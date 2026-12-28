@@ -88,6 +88,7 @@ export interface FacilityVerifyContext {
   readonly terrainBatchCache?: FacilityTerrainBatchCache;
   readonly facilityOccupancy?: Uint32Array;
   centralParkObstacleBitmap?: Uint8Array;
+  readonly validDemolishObjectIds?: ReadonlySet<number>;
   readonly config: BalanceConfig;
 }
 
@@ -116,20 +117,30 @@ function hasDuplicateRewardBuilding(
   return false;
 }
 
+function isOtherHubInGroup(
+  other: SyncFacilityObject,
+  rawId: number,
+  group: TransportHubUniqueGroup,
+): boolean {
+  if (other.id === rawId || other.kind !== 'transport_facility') return false;
+  const key = normalizeTransportHubSubtype(other.subtype, other.level);
+  return key !== undefined && getTransportHubUniqueGroup(key) === group;
+}
+
 function hasDuplicateHubInGroup(
   objectsMap: ReadonlyMap<number, SyncFacilityObject>,
   raw: SyncFacilityObject,
   group: TransportHubUniqueGroup,
+  validDemolishObjectIds?: ReadonlySet<number>,
 ): boolean {
+  let validDemolishingCount = 0;
   for (const other of objectsMap.values()) {
-    if (other.id === raw.id || other.kind !== 'transport_facility') continue;
-    if (other.status === 'demolishing') continue;
-    const key = normalizeTransportHubSubtype(other.subtype, other.level);
-    if (key && getTransportHubUniqueGroup(key) === group) {
-      return true;
-    }
+    if (!isOtherHubInGroup(other, raw.id, group)) continue;
+    const isValidDemolishing =
+      other.status === 'demolishing' && (validDemolishObjectIds?.has(other.id) ?? false);
+    if (!isValidDemolishing || ++validDemolishingCount > 1) return true;
   }
-  return false;
+  return raw.status === 'demolishing' && validDemolishingCount > 0;
 }
 
 function isTileOrthogonallyAdjacentToRect(tile: number, rect: FacilityFootprintRect): boolean {
@@ -248,13 +259,18 @@ function isCentralParkLandOccupied(raw: SyncFacilityObject, ctx: FacilityVerifyC
 function hasUniqueLimitConflict(
   raw: SyncFacilityObject,
   spec: FacilitySpec,
-  objectsMap: ReadonlyMap<number, SyncFacilityObject>,
+  ctx: FacilityVerifyContext,
 ): boolean {
   if (spec.kind === 'reward_building' && spec.maxCountPerCity === 1) {
-    return hasDuplicateRewardBuilding(objectsMap, raw);
+    return hasDuplicateRewardBuilding(ctx.objectsMap, raw);
   }
   if (spec.hubUniqueGroup) {
-    return hasDuplicateHubInGroup(objectsMap, raw, spec.hubUniqueGroup);
+    return hasDuplicateHubInGroup(
+      ctx.objectsMap,
+      raw,
+      spec.hubUniqueGroup,
+      ctx.validDemolishObjectIds,
+    );
   }
   return false;
 }
@@ -272,7 +288,7 @@ function checkCatalogMetadata(
   const footprintMismatch =
     spec.footprint !== null &&
     (raw.width !== spec.footprint.width || raw.depth !== spec.footprint.depth);
-  if (footprintMismatch || hasUniqueLimitConflict(raw, spec, ctx.objectsMap)) {
+  if (footprintMismatch || hasUniqueLimitConflict(raw, spec, ctx)) {
     clips.add('FACILITY_REJECTED');
     return false;
   }
