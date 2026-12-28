@@ -137,6 +137,7 @@ export interface BuildHostRuntime {
   hadActiveFlashes: boolean;
   inStepFrame: boolean;
   inUndo: boolean;
+  disposed: boolean;
   lastKnownSimMoney: number;
   lastKnownSimPopulation: number;
   lastKnownSimSatisfaction: SatisfactionTier;
@@ -155,6 +156,7 @@ export function resolveSimNowMs(rt: BuildHostRuntime): number {
 
 /** 屏幕上方冒一句话，过一会儿自己消失。 */
 export function showToastMessage(rt: BuildHostRuntime, message: string): void {
+  if (rt.disposed) return;
   for (const child of rt.toast.layer.removeChildren()) child.destroy({ children: true });
   const text = createText(
     message,

@@ -94,6 +94,7 @@ function locateConstruction(rt: BuildHostRuntime, inspect: Inspected<'constructi
 }
 
 function triggerConstructionSpeedUp(rt: BuildHostRuntime, constructionId: number): void {
+  if (rt.disposed) return;
   if (rt.callbacks.onSpeedUpRequest) {
     rt.callbacks.onSpeedUpRequest(constructionId);
     return;
@@ -112,6 +113,7 @@ function triggerConstructionSpeedUp(rt: BuildHostRuntime, constructionId: number
       cityLevel: rt.cityState.city.level,
     })
     .then((outcome) => {
+      if (rt.disposed) return;
       if (outcome.status === 'failed') {
         showToastMessage(rt, outcome.userMessage);
       }

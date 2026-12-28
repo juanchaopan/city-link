@@ -295,4 +295,103 @@ describe('微信激励视频广告适配', () => {
     expect(fakeAd2.closeListenerCount()).toBe(0);
     expect(fakeAd2.errorListenerCount()).toBe(0);
   });
+
+  it('保护 onError/show/load 同步抛错与非 Promise 返回，杜绝监听泄漏与悬空 Promise', async () => {
+    // 1. ad.onError 同步抛错：立即解绑已绑定的 onClose 并返回 show_failed
+    const adOnErrorThrow = createFakeWxAd();
+    adOnErrorThrow.onError.mockImplementationOnce(() => {
+      throw new Error('onError sync crash');
+    });
+    setMockWx({
+      getAppBaseInfo: () => ({ SDKVersion: '3.11.0' }),
+      createRewardedVideoAd: vi.fn(() => adOnErrorThrow),
+    });
+    const adapter1 = createWxRewardedVideoAd({ adUnitId: 'adunit-sync-1' });
+    await expect(
+      adapter1.showRewardedVideoAd({
+        adGrantId: 'g-sync-1',
+        playerId: 'p1',
+        purpose: 'video_money',
+      }),
+    ).resolves.toEqual({ status: 'unavailable', reason: 'show_failed' });
+    expect(adOnErrorThrow.offClose).toHaveBeenCalledTimes(1);
+    expect(adOnErrorThrow.offError).toHaveBeenCalledTimes(1);
+    expect(adOnErrorThrow.closeListenerCount()).toBe(0);
+    expect(adOnErrorThrow.errorListenerCount()).toBe(0);
+
+    // 2. 首次 ad.show() 同步抛错，且重试 ad.load() 同步抛错 -> 返回 load_failed 并清理监听
+    const adShowAndLoadThrow = createFakeWxAd();
+    adShowAndLoadThrow.show.mockImplementationOnce(() => {
+      throw new Error('first show sync crash');
+    });
+    adShowAndLoadThrow.load.mockImplementationOnce(() => {
+      throw new Error('retry load sync crash');
+    });
+    setMockWx({
+      getAppBaseInfo: () => ({ SDKVersion: '3.11.0' }),
+      createRewardedVideoAd: vi.fn(() => adShowAndLoadThrow),
+    });
+    const adapter2 = createWxRewardedVideoAd({ adUnitId: 'adunit-sync-2' });
+    await expect(
+      adapter2.showRewardedVideoAd({
+        adGrantId: 'g-sync-2',
+        playerId: 'p1',
+        purpose: 'video_money',
+      }),
+    ).resolves.toEqual({ status: 'unavailable', reason: 'load_failed' });
+    expect(adShowAndLoadThrow.offClose).toHaveBeenCalledTimes(1);
+    expect(adShowAndLoadThrow.offError).toHaveBeenCalledTimes(1);
+    expect(adShowAndLoadThrow.closeListenerCount()).toBe(0);
+    expect(adShowAndLoadThrow.errorListenerCount()).toBe(0);
+
+    // 3. 第二次 ad.show() 返回非 Promise（undefined） -> 不永久挂起，返回 show_failed 并清理监听
+    const adSecondShowNonPromise = createFakeWxAd();
+    adSecondShowNonPromise.show.mockImplementationOnce(() => {
+      throw new Error('first show sync crash');
+    });
+    adSecondShowNonPromise.load.mockResolvedValueOnce(undefined);
+    adSecondShowNonPromise.show.mockImplementationOnce(
+      () => undefined as unknown as Promise<unknown>,
+    );
+    setMockWx({
+      getAppBaseInfo: () => ({ SDKVersion: '3.11.0' }),
+      createRewardedVideoAd: vi.fn(() => adSecondShowNonPromise),
+    });
+    const adapter3 = createWxRewardedVideoAd({ adUnitId: 'adunit-sync-3' });
+    await expect(
+      adapter3.showRewardedVideoAd({
+        adGrantId: 'g-sync-3',
+        playerId: 'p1',
+        purpose: 'video_money',
+      }),
+    ).resolves.toEqual({ status: 'unavailable', reason: 'show_failed' });
+    expect(adSecondShowNonPromise.offClose).toHaveBeenCalledTimes(1);
+    expect(adSecondShowNonPromise.offError).toHaveBeenCalledTimes(1);
+    expect(adSecondShowNonPromise.closeListenerCount()).toBe(0);
+    expect(adSecondShowNonPromise.errorListenerCount()).toBe(0);
+
+    // 4. 第二次 ad.show() 同步抛错 -> 返回 show_failed 并清理监听
+    const adSecondShowThrow = createFakeWxAd();
+    adSecondShowThrow.show.mockRejectedValueOnce(new Error('first show reject'));
+    adSecondShowThrow.load.mockResolvedValueOnce(undefined);
+    adSecondShowThrow.show.mockImplementationOnce(() => {
+      throw new Error('second show sync crash');
+    });
+    setMockWx({
+      getAppBaseInfo: () => ({ SDKVersion: '3.11.0' }),
+      createRewardedVideoAd: vi.fn(() => adSecondShowThrow),
+    });
+    const adapter4 = createWxRewardedVideoAd({ adUnitId: 'adunit-sync-4' });
+    await expect(
+      adapter4.showRewardedVideoAd({
+        adGrantId: 'g-sync-4',
+        playerId: 'p1',
+        purpose: 'video_money',
+      }),
+    ).resolves.toEqual({ status: 'unavailable', reason: 'show_failed' });
+    expect(adSecondShowThrow.offClose).toHaveBeenCalledTimes(1);
+    expect(adSecondShowThrow.offError).toHaveBeenCalledTimes(1);
+    expect(adSecondShowThrow.closeListenerCount()).toBe(0);
+    expect(adSecondShowThrow.errorListenerCount()).toBe(0);
+  });
 });

@@ -1,15 +1,19 @@
-import type {
-  AdBeginResult,
-  AdCompleteResult,
-  AdFreeClaimResult,
-  AdRuntime,
-  AdStatusResult,
-  MailItem,
-  PendingCredit,
-  SlotPreviewResult,
+import {
+  type ActiveCityBootstrap,
+  type AdBeginResult,
+  type AdCompleteResult,
+  type AdFreeClaimResult,
+  type AdRuntime,
+  type AdStatusResult,
+  type CitySyncResult,
+  type MailItem,
+  type PendingCredit,
+  type SlotPreviewResult,
 } from '@city-link/protocol';
 import {
   BALANCE_CONFIG_V1,
+  computeEligibleXpMoney,
+  computeHourlyXpGain,
   createGoldenTestTerrain,
   SIM_MAP_SIZE,
   tileIndexOf,
@@ -40,6 +44,11 @@ import {
   type RewardedVideoAdPort,
 } from '../../game/rewarded-ad-controller';
 import {
+  buildLocalSaveMetaKey,
+  buildLocalSaveSlotKey,
+  type SaveBinaryStorage,
+} from '../../game/save-manager';
+import {
   type CityScreenState,
   createStartFlow,
   type PreviewScreenState,
@@ -48,6 +57,7 @@ import {
 } from '../../game/start-flow';
 import { createSyncController } from '../../game/sync-controller';
 import { type GameClient, GameClientError } from '../../net/game-client';
+import { buildSyncQueueStorageKey } from '../../net/sync-queue';
 import { collectTexts, findByLabel, installMockCanvasAdapter, pressButton } from '../test-helpers';
 import { readAdTouchpointSnapshot } from './ad-touchpoint-ui';
 import { createConstructionBubbleContent } from './build-bubbles';
@@ -1155,5 +1165,676 @@ describe('激励视频全 UI 触点与运行时闭环（A1b / C1 / B6a / B6b / B
     expect(flow.getRewardedAdController().getAdRuntime().videoMoneyAmount).toBe(980_000);
     expect(notifySpy).toHaveBeenCalledTimes(1);
     flow.dispose();
+  });
+
+  it('C9：在城播放视频期间收到 SESSION_EXPIRED 立即中止在途 adController，播完不发 adComplete', async () => {
+    const terrainBytes = encodeTerrain(makeAdTerrain(515));
+    const playDeferred = createDeferred<RewardedVideoAdPlayOutcome>();
+    const adComplete = vi.fn();
+    const adFreeClaim = vi.fn();
+    const adStatus = vi.fn();
+
+    const activeCity: ActiveCityBootstrap = {
+      cityId: 'city-sess-1',
+      slotId: 'c_1_1_1',
+      regionId: 'c_1_1',
+      regionName: '临江地区',
+      countryId: 'c_1',
+      countryName: '青川联邦',
+      climate: 'temperate',
+      name: '会话城',
+      nameStatus: 'approved',
+      level: 1,
+      xp: 0,
+      money: 100_000,
+      creditsApplied: 0,
+      pendingCredits: [],
+      protectedUntil: 0,
+      createdAt: TEST_NOW,
+      clockOrigin: TEST_NOW,
+      syncSeq: 1,
+      terrainFileId: 't-sess',
+      terrainCacheKey: 'k-sess',
+      terrainVersion: 1,
+      slotX: 0,
+      slotY: 0,
+    };
+
+    const flow = createStartFlow({
+      client: {
+        enter: vi.fn().mockResolvedValue({
+          serverTime: TEST_NOW,
+          playerId: 'p1',
+          privacyVersion: 1,
+          requiredPrivacyVersion: 1,
+          state: 'active_city',
+          syncIntervalSec: 30,
+          newPlayerPaused: false,
+          city: activeCity,
+          sessionId: 'sess-a',
+          adRuntime: makeRuntime(),
+        }),
+        downloadTerrain: vi.fn().mockResolvedValue(terrainBytes),
+        evictTerrainCache: vi.fn(),
+        resumeSession: vi.fn().mockRejectedValue(
+          new GameClientError({
+            kind: 'server',
+            code: 'SESSION_EXPIRED',
+            message: '已在另一台设备登录',
+          }),
+        ),
+        adBegin: vi.fn().mockResolvedValue({
+          serverTime: TEST_NOW,
+          adGrantId: 'adg-sess-1',
+          purpose: 'video_money',
+          targetId: 'city-sess-1',
+          adMode: 'fallback',
+          freeGrantRemaining: { ...BASE_QUOTAS },
+        }),
+        adComplete,
+        adFreeClaim,
+        adStatus,
+      } as unknown as GameClient,
+      storage: makeKvStore(),
+      adPort: {
+        isRewardedVideoAdConfigured: () => true,
+        showRewardedVideoAd: vi.fn(() => playDeferred.promise),
+      },
+      now: () => TEST_NOW,
+    });
+
+    await flow.start();
+    const adCtrl = flow.getRewardedAdController();
+    const adTask = adCtrl.trigger({
+      purpose: 'video_money',
+      cityId: 'city-sess-1',
+      isOnline: true,
+    });
+    await vi.waitFor(() => {
+      expect(adCtrl.isBusy()).toBe(true);
+    });
+
+    // 播放视频期间触发会话过期
+    await flow.verifySession();
+    expect(flow.store.get().screen).toBe('session_conflict');
+    expect(adCtrl.isBusy()).toBe(false);
+
+    // 视频播完返回 completed 后不再发任何领奖请求
+    playDeferred.resolve({ status: 'completed' });
+    await expect(adTask).resolves.toEqual({ status: 'dismissed', purpose: 'video_money' });
+    expect(adComplete).not.toHaveBeenCalled();
+    expect(adFreeClaim).not.toHaveBeenCalled();
+    expect(adStatus).not.toHaveBeenCalled();
+    expect(adCtrl.getPendingMoney()).toBeNull();
+    flow.dispose();
+  });
+
+  it('C10：city.sync 带旧 xp + 超保底 ad_money newCredits 时，入账新增经验不被旧 metaPatch 覆写', async () => {
+    const terrain = makeAdTerrain(606);
+    const terrainBytes = encodeTerrain(terrain);
+    const lv1Floor = BALANCE_CONFIG_V1.money.videoMoneyFloors[0];
+    const creditAmount = lv1Floor + 500_000;
+    const expectedXpGain = computeHourlyXpGain({
+      population: 0,
+      satisfactionTier: 'neutral',
+      money: creditAmount,
+      eligibleIncomeCents: computeEligibleXpMoney('ad_money', creditAmount, 1, BALANCE_CONFIG_V1),
+      config: BALANCE_CONFIG_V1,
+    }).moneyXp;
+    expect(expectedXpGain).toBeGreaterThan(0);
+
+    const baseCity: ActiveCityBootstrap = {
+      cityId: 'city-sync-xp',
+      slotId: 'c_1_1_1',
+      regionId: 'c_1_1',
+      regionName: '临江地区',
+      countryId: 'c_1',
+      countryName: '青川联邦',
+      climate: 'temperate',
+      name: '经验城',
+      nameStatus: 'approved',
+      level: 1,
+      xp: 100,
+      xpTotal: 100,
+      money: 50_000,
+      creditsApplied: 0,
+      pendingCredits: [],
+      protectedUntil: 0,
+      createdAt: TEST_NOW,
+      clockOrigin: TEST_NOW,
+      syncSeq: 1,
+      terrainFileId: 't-xp',
+      terrainCacheKey: 'k-xp',
+      terrainVersion: 1,
+      slotX: 0,
+      slotY: 0,
+    };
+
+    const syncResult: CitySyncResult = {
+      serverTime: TEST_NOW + 1_000,
+      syncSeq: 2,
+      syncIntervalSec: 30,
+      adjustDelta: 0,
+      adjustPending: 0,
+      freeGrantRemaining: { ...BASE_QUOTAS },
+      gameDate: 1,
+      newCredits: [
+        {
+          id: 'ad_money:adg-sync-1',
+          seq: 1,
+          source: 'ad_money',
+          sourceId: 'adg-sync-1',
+          cityId: 'city-sync-xp',
+          amount: creditAmount,
+          gameDate: 1,
+          createdAt: TEST_NOW + 500,
+        },
+      ],
+      adResults: [
+        {
+          adGrantId: 'adg-sync-1',
+          purpose: 'video_money',
+          targetId: 'city-sync-xp',
+          creditSeq: 1,
+        },
+      ],
+      xp: 120,
+      xpTotal: 120,
+      immediateOpResults: [],
+      cityInbox: {
+        creditSeq: 1,
+        portsVersion: 1,
+        mailVersion: 1,
+        adjustFlag: false,
+        tollPending: 0,
+      },
+      adRuntime: makeRuntime(),
+    };
+
+    const flow = createStartFlow({
+      client: {
+        enter: vi.fn().mockResolvedValue({
+          serverTime: TEST_NOW,
+          playerId: 'p1',
+          privacyVersion: 1,
+          requiredPrivacyVersion: 1,
+          state: 'active_city',
+          syncIntervalSec: 30,
+          newPlayerPaused: false,
+          city: baseCity,
+          sessionId: 'sess-xp',
+          adRuntime: makeRuntime(),
+        }),
+        downloadTerrain: vi.fn().mockResolvedValue(terrainBytes),
+        evictTerrainCache: vi.fn(),
+        syncCity: vi.fn().mockResolvedValue(syncResult),
+        listCredits: vi.fn().mockResolvedValue({ serverTime: TEST_NOW, credits: [] }),
+        listMails: vi.fn().mockResolvedValue({
+          serverTime: TEST_NOW,
+          items: [],
+          pendingCount: 0,
+          unreadNoticeCount: 0,
+          mailVersion: 1,
+        }),
+        listBorderPorts: vi.fn().mockResolvedValue({
+          serverTime: TEST_NOW,
+          pairs: [],
+          portsVersion: 1,
+        }),
+      } as unknown as GameClient,
+      storage: makeKvStore(),
+      now: () => TEST_NOW,
+    });
+
+    await flow.start();
+    await flow.getSyncController()?.syncNow();
+
+    const st = flow.store.get();
+    expect(st.screen).toBe('city');
+    if (st.screen === 'city') {
+      expect(st.city.xp).toBe(120 + expectedXpGain);
+      expect(st.city.xpTotal).toBe(120 + expectedXpGain);
+    }
+    expect(flow.getCitySimSession()?.getState().xpTotal).toBe(120 + expectedXpGain);
+    flow.dispose();
+  });
+
+  it('C11：旧城 A 结束后开新城 B，新城 B 广告触发 CITY_ENDED 时展示新城 B 的 K1 并清理新城 B 缓存', async () => {
+    const terrainBytes = encodeTerrain(makeAdTerrain(707));
+    const kv = makeKvStore();
+    const binMap = new Map<string, Uint8Array>();
+    const binaryStorage: SaveBinaryStorage = {
+      readLocalBytes: (k) => binMap.get(k) ?? null,
+      writeLocalBytes: (k, bytes) => {
+        binMap.set(k, bytes);
+      },
+      removeLocalBytes: (k) => {
+        binMap.delete(k);
+      },
+    };
+
+    const previewB = makeSlotResult('c_1_1_2', ['c_1_1_2'], makeRuntime());
+    const cityB: ActiveCityBootstrap = {
+      cityId: 'city-B',
+      slotId: 'c_1_1_2',
+      regionId: 'c_1_1',
+      regionName: '临江地区',
+      countryId: 'c_1',
+      countryName: '青川联邦',
+      climate: 'temperate',
+      name: '新城B',
+      nameStatus: 'approved',
+      level: 1,
+      xp: 0,
+      money: 200_000,
+      creditsApplied: 0,
+      pendingCredits: [],
+      protectedUntil: 0,
+      createdAt: TEST_NOW,
+      clockOrigin: TEST_NOW,
+      syncSeq: 0,
+      terrainFileId: 'file-c_1_1_2',
+      terrainCacheKey: 'cache-c_1_1_2',
+      terrainVersion: 1,
+      slotX: 1,
+      slotY: 0,
+    };
+
+    const flow = createStartFlow({
+      client: {
+        enter: vi.fn().mockResolvedValue({
+          serverTime: TEST_NOW,
+          playerId: 'p1',
+          privacyVersion: 1,
+          requiredPrivacyVersion: 1,
+          state: 'city_ended',
+          syncIntervalSec: 30,
+          newPlayerPaused: false,
+          endedCity: {
+            cityId: 'city-A',
+            name: '旧城A',
+            endReason: 'bankrupt',
+            endedAt: TEST_NOW - 10_000,
+          },
+          adRuntime: makeRuntime(),
+        }),
+        previewSlot: vi.fn().mockResolvedValue(previewB),
+        createCity: vi.fn().mockResolvedValue({
+          serverTime: TEST_NOW,
+          city: cityB,
+          sessionId: 'sess-B',
+          usedDefaultName: false,
+        }),
+        downloadTerrain: vi.fn().mockResolvedValue(terrainBytes),
+        evictTerrainCache: vi.fn(),
+        adBegin: vi.fn().mockResolvedValue({
+          serverTime: TEST_NOW,
+          adGrantId: 'adg-cityB-1',
+          purpose: 'video_money',
+          targetId: 'city-B',
+          adMode: 'fallback',
+          freeGrantRemaining: { ...BASE_QUOTAS },
+        }),
+        adComplete: vi.fn().mockRejectedValue(
+          new GameClientError({
+            kind: 'server',
+            code: 'CITY_ENDED',
+            message: '城市已结束',
+          }),
+        ),
+        adFreeClaim: vi.fn(),
+        adStatus: vi.fn(),
+      } as unknown as GameClient,
+      storage: kv,
+      binaryStorage,
+      adPort: {
+        isRewardedVideoAdConfigured: () => true,
+        showRewardedVideoAd: vi.fn().mockResolvedValue({ status: 'completed' }),
+      },
+      now: () => TEST_NOW,
+    });
+
+    await flow.start();
+    expect(flow.store.get().screen).toBe('city_ended');
+
+    // 从旧城 A 的 K1 开新城 B
+    await flow.startNewCity();
+    flow.confirmSlot();
+    flow.setInputText('新城B');
+    await flow.submitName();
+    expect(flow.store.get().screen).toBe('city');
+
+    // 为旧城 A 与新城 B 各自写入哨兵存档/同步队列键，验证仅清理新城 B
+    kv.set(buildSyncQueueStorageKey('city-A'), 'keep-a');
+    kv.set(buildSyncQueueStorageKey('city-B'), 'clear-b');
+    kv.set(buildLocalSaveMetaKey('city-B'), 'meta-b');
+    binMap.set(buildLocalSaveSlotKey('city-B', 'a'), new Uint8Array([1]));
+    binMap.set(buildLocalSaveSlotKey('city-B', 'b'), new Uint8Array([2]));
+
+    const outcome = await flow.getRewardedAdController().trigger({
+      purpose: 'video_money',
+      cityId: 'city-B',
+      isOnline: true,
+    });
+    expect(outcome).toEqual({ status: 'city_ended', purpose: 'video_money' });
+
+    const ended = flow.store.get();
+    expect(ended.screen).toBe('city_ended');
+    if (ended.screen === 'city_ended') {
+      expect(ended.endedCity.cityId).toBe('city-B');
+      expect(ended.endedCity.name).toBe('新城B');
+    }
+    expect(kv.get(buildSyncQueueStorageKey('city-B'))).toBeNull();
+    expect(kv.get(buildLocalSaveMetaKey('city-B'))).toBeNull();
+    expect(binMap.has(buildLocalSaveSlotKey('city-B', 'a'))).toBe(false);
+    expect(binMap.has(buildLocalSaveSlotKey('city-B', 'b'))).toBe(false);
+    expect(kv.get(buildSyncQueueStorageKey('city-A'))).toBe('keep-a');
+    flow.dispose();
+  });
+
+  it('C12：A1b 换位置在途时禁用底部最近留位卡、确认按钮与顶部返回按钮并阻止并发 slot.select，结束后自动恢复', async () => {
+    const terrainBytes = encodeTerrain(makeAdTerrain(808));
+    const preview1 = makeSlotResult('c_1_1_1', ['c_1_1_1', 'c_1_1_2', 'c_1_1_3'], makeRuntime());
+    const preview2 = makeSlotResult(
+      'c_1_1_4',
+      ['c_1_1_4', 'c_1_1_1', 'c_1_1_2'],
+      makeRuntime({ remainingPatch: { reroll_slot: 2 } }),
+    );
+    const completeDeferred = createDeferred<AdCompleteResult>();
+    const selectSlot = vi.fn<GameClient['selectSlot']>().mockResolvedValue(preview1);
+
+    const flow = createStartFlow({
+      client: {
+        enter: vi.fn().mockResolvedValue({
+          serverTime: TEST_NOW,
+          playerId: 'p1',
+          privacyVersion: 1,
+          requiredPrivacyVersion: 1,
+          state: 'city_ended',
+          syncIntervalSec: 30,
+          newPlayerPaused: false,
+          endedCity: {
+            cityId: 'city-prev',
+            name: '前城',
+            endReason: 'ended',
+            endedAt: TEST_NOW - 5_000,
+          },
+          adRuntime: makeRuntime(),
+        }),
+        previewSlot: vi.fn().mockResolvedValue(preview1),
+        selectSlot,
+        downloadTerrain: vi.fn().mockResolvedValue(terrainBytes),
+        evictTerrainCache: vi.fn(),
+        adBegin: vi.fn().mockResolvedValue({
+          serverTime: TEST_NOW,
+          adGrantId: 'adg-reroll-lock',
+          purpose: 'reroll_slot',
+          targetId: 'c_1_1_1',
+          adMode: 'fallback',
+          freeGrantRemaining: { ...BASE_QUOTAS },
+        }),
+        adComplete: vi.fn().mockImplementation(() => completeDeferred.promise),
+        adFreeClaim: vi.fn(),
+        adStatus: vi.fn(),
+      } as unknown as GameClient,
+      storage: makeKvStore(),
+      adPort: {
+        isRewardedVideoAdConfigured: () => true,
+        showRewardedVideoAd: vi.fn().mockResolvedValue({ status: 'completed' }),
+      },
+      now: () => TEST_NOW,
+    });
+
+    await flow.start();
+    await flow.startNewCity();
+    const initialPreview = flow.store.get() as PreviewScreenState;
+    expect(initialPreview.canReturnToEnded).toBe(true);
+
+    const screen = createPreviewScreen(TEST_METRICS, initialPreview, {
+      onConfirmSlot: () => {
+        flow.confirmSlot();
+      },
+      onSelectOffer: (slotId) => {
+        void flow.selectOffer(slotId);
+      },
+      onRerollSlot: () => {
+        void flow.rerollSlot();
+      },
+      onRetryTerrain: () => undefined,
+      onReturnToEndedCity: () => {
+        flow.returnToEndedCity();
+      },
+      adController: flow.getRewardedAdController(),
+    });
+
+    const offerCard2 = mustButton(screen.view, 'preview-offer-card-c_1_1_2');
+    const backBtn = mustButton(screen.view, 'top-bar-back-btn');
+    expect(offerCard2.enabled).toBe(true);
+    expect(backBtn.enabled).toBe(true);
+
+    // 发起换位置（在途）
+    const rerollTask = flow.rerollSlot();
+    await vi.waitFor(() => {
+      expect(flow.getRewardedAdController().isBusy()).toBe(true);
+    });
+
+    expect(offerCard2.enabled).toBe(false);
+    expect(backBtn.enabled).toBe(false);
+    expect(mustButton(screen.view, 'preview-reroll-btn').enabled).toBe(false);
+
+    // 尝试点击留位卡、确认、返回，全部被状态机守卫拦截
+    await flow.selectOffer('c_1_1_2');
+    flow.confirmSlot();
+    flow.returnToEndedCity();
+    expect(selectSlot).not.toHaveBeenCalled();
+    expect(flow.store.get().screen).toBe('preview');
+
+    // 换位置返回后恢复可点
+    completeDeferred.resolve({
+      serverTime: TEST_NOW,
+      status: 'executed',
+      adGrantId: 'adg-reroll-lock',
+      purpose: 'reroll_slot',
+      targetId: 'c_1_1_1',
+      slotPreview: preview2,
+      adRuntime: preview2.adRuntime ?? makeRuntime(),
+    });
+    await rerollTask;
+    expect(flow.getRewardedAdController().isBusy()).toBe(false);
+    expect(offerCard2.enabled).toBe(true);
+    expect(backBtn.enabled).toBe(true);
+    const updated = flow.store.get();
+    expect(updated.screen === 'preview' && updated.current.slotId === 'c_1_1_4').toBe(true);
+
+    screen.destroy();
+    flow.dispose();
+  });
+
+  it('C13：CityBuildHost.destroy() 后 B4/D8 异步失败 resolve 不向已销毁 toast.layer 挂节点也不抛错，且 StartFlow.dispose() 立即取消 SSV 定时器', async () => {
+    const terrain = makeAdTerrain(909);
+
+    // 1. B4 补钱异步失败在 destroy() 之后到达
+    const b4Deferred = createDeferred<AdCompleteResult>();
+    const b4Env = createCityEnv(terrain, 5_000, 4);
+    const b4Harness = createAdMockPort({
+      configured: true,
+      adRuntime: makeRuntime({ videoMoneyAmount: 360_000 }),
+      adCompleteImpl: () => b4Deferred.promise,
+    });
+    const b4AdCtrl = createRewardedAdController({
+      client: b4Harness.client,
+      adPort: b4Harness.adPort,
+      getPlayerId: () => 'p1',
+      now: () => TEST_NOW,
+      initialAdRuntime: makeRuntime({ videoMoneyAmount: 360_000 }),
+    });
+    const b4Screen = createCityScreen(TEST_METRICS, makeAdCityState(terrain, { money: 5_000 }), {
+      onRetryTerrain: () => undefined,
+      simSession: b4Env.session,
+      adController: b4AdCtrl,
+      frozenSim: true,
+      now: () => TEST_NOW,
+    });
+    if (!b4Screen.buildHost) throw new Error('expected buildHost');
+    b4Screen.buildHost.buildController.selectTool('two_lane');
+    b4Screen.buildHost.buildController.beginStroke(10, 50);
+    b4Screen.buildHost.buildController.updateStroke(15, 50);
+    b4Screen.buildHost.buildController.endStroke();
+
+    pressButton(mustButton(b4Screen.view, 'build-price-video-topup'));
+    await vi.waitFor(() => {
+      expect(b4Harness.client.adComplete).toHaveBeenCalledTimes(1);
+    });
+    const b4ToastLayer = mustNode(b4Screen.view, 'city-build-toast-layer');
+    b4Screen.destroy();
+    // 模拟 B4 异步返回失败结果（reject 被 controller 转为 status: 'failed'）
+    b4Harness.client.adComplete.mockReset();
+    b4Deferred.resolve(
+      Promise.reject(
+        new GameClientError({ kind: 'network', message: 'net fail' }),
+      ) as unknown as AdCompleteResult,
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(b4ToastLayer.children).toHaveLength(0);
+    b4Env.syncCtrl.dispose();
+
+    // 2. D8 加速异步失败在 destroy() 之后到达
+    const d8Deferred = createDeferred<AdCompleteResult>();
+    const d8Env = createCityEnv(terrain, 500_000, 4);
+    const d8State = d8Env.session.getState();
+    upsertFacility(d8State, {
+      id: 951,
+      kind: 'public_service',
+      subtype: 'police_station',
+      level: 1,
+      anchorX: 20,
+      anchorY: 40,
+      width: 2,
+      depth: 2,
+      status: 'constructing',
+      startedAt: TEST_NOW - 60_000,
+      finishAt: TEST_NOW + 50 * 60_000,
+    });
+    d8State.constructions.set(751, {
+      id: 751,
+      objectId: 951,
+      kind: 'build',
+      fromLevel: 0,
+      toLevel: 1,
+      startedAt: TEST_NOW - 60_000,
+      finishAt: TEST_NOW + 50 * 60_000,
+      undoUntil: TEST_NOW - 50_000,
+      paid: 90_000,
+    });
+    d8Env.session.notifyStateMutated(undefined, TEST_NOW);
+
+    const d8Harness = createAdMockPort({
+      configured: true,
+      adCompleteImpl: () => d8Deferred.promise,
+    });
+    const d8AdCtrl = createRewardedAdController({
+      client: d8Harness.client,
+      adPort: d8Harness.adPort,
+      getPlayerId: () => 'p1',
+      now: () => TEST_NOW,
+      initialAdRuntime: makeRuntime(),
+    });
+    const d8Screen = createCityScreen(TEST_METRICS, makeAdCityState(terrain), {
+      onRetryTerrain: () => undefined,
+      simSession: d8Env.session,
+      adController: d8AdCtrl,
+      frozenSim: true,
+      now: () => TEST_NOW,
+    });
+    if (!d8Screen.buildHost) throw new Error('expected buildHost');
+    expect(d8Screen.buildHost.openInspectBubbleAtTile(tileIndexOf(20, 40, SIM_MAP_SIZE))).toBe(
+      true,
+    );
+    pressButton(mustButton(d8Screen.view, 'construction-speedup-button'));
+    await vi.waitFor(() => {
+      expect(d8Harness.client.adComplete).toHaveBeenCalledTimes(1);
+    });
+    const d8ToastLayer = mustNode(d8Screen.view, 'city-build-toast-layer');
+    d8Screen.destroy();
+    d8Deferred.resolve(
+      Promise.reject(
+        new GameClientError({ kind: 'network', message: 'speedup net fail' }),
+      ) as unknown as AdCompleteResult,
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(d8ToastLayer.children).toHaveLength(0);
+    d8Env.syncCtrl.dispose();
+
+    // 3. StartFlow.dispose() 透传并取消在途 SSV setTimeout，不再发出任何 adStatus 请求
+    const ssvRuntime = makeRuntime({ adMode: 'ssv' });
+    const timers: { readonly handle: symbol; readonly fn: () => void }[] = [];
+    const cancelled: unknown[] = [];
+    const adStatus = vi.fn();
+    const flow = createStartFlow({
+      client: {
+        enter: vi.fn().mockResolvedValue({
+          serverTime: TEST_NOW,
+          playerId: 'p1',
+          privacyVersion: 1,
+          requiredPrivacyVersion: 1,
+          state: 'needs_slot',
+          syncIntervalSec: 30,
+          newPlayerPaused: false,
+          adRuntime: ssvRuntime,
+        }),
+        previewSlot: vi.fn().mockResolvedValue(makeSlotResult('c_1_1_1', ['c_1_1_1'], ssvRuntime)),
+        downloadTerrain: vi.fn().mockResolvedValue(encodeTerrain(terrain)),
+        evictTerrainCache: vi.fn(),
+        adBegin: vi.fn().mockResolvedValue({
+          serverTime: TEST_NOW,
+          adGrantId: 'adg-ssv-dispose',
+          purpose: 'video_money',
+          targetId: 'city-1',
+          adMode: 'ssv',
+          freeGrantRemaining: { ...BASE_QUOTAS },
+        }),
+        adComplete: vi.fn().mockResolvedValue({
+          serverTime: TEST_NOW,
+          status: 'pending',
+          adGrantId: 'adg-ssv-dispose',
+          purpose: 'video_money',
+          targetId: 'city-1',
+          adRuntime: ssvRuntime,
+        }),
+        adFreeClaim: vi.fn(),
+        adStatus,
+      } as unknown as GameClient,
+      storage: makeKvStore(),
+      adPort: {
+        isRewardedVideoAdConfigured: () => true,
+        showRewardedVideoAd: vi.fn().mockResolvedValue({ status: 'completed' }),
+      },
+      now: () => TEST_NOW,
+      scheduleTimeout: (fn) => {
+        const handle = Symbol('flow-ssv-timer');
+        timers.push({ handle, fn });
+        return handle;
+      },
+      cancelTimeout: (handle) => {
+        cancelled.push(handle);
+      },
+    });
+    await flow.start();
+
+    const ssvTask = flow.getRewardedAdController().trigger({
+      purpose: 'video_money',
+      cityId: 'city-1',
+      isOnline: true,
+    });
+    await vi.waitFor(() => {
+      expect(timers.length).toBeGreaterThanOrEqual(1);
+    });
+    const lastTimer = timers[timers.length - 1];
+    flow.dispose();
+    expect(cancelled).toContain(lastTimer?.handle);
+    await expect(ssvTask).resolves.toEqual({ status: 'dismissed', purpose: 'video_money' });
+    lastTimer?.fn();
+    await Promise.resolve();
+    expect(adStatus).not.toHaveBeenCalled();
   });
 });

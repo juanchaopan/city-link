@@ -114,7 +114,88 @@ function detachRewardedAdListeners(
   }
 }
 
-function attachAndPlayRewardedAd(ad: WxRewardedVideoAdInstance): Promise<RewardedVideoAdOutcome> {
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === 'object' || typeof value === 'function') &&
+    value !== null &&
+    typeof (value as { readonly then?: unknown }).then === 'function'
+  );
+}
+
+function invokeAdPromise(fn: () => unknown): Promise<unknown> {
+  return Promise.resolve().then(() => {
+    const result = fn();
+    if (!isPromiseLike(result)) {
+      throw new Error('ad method did not return a Promise');
+    }
+    return result;
+  });
+}
+
+function bindRewardedAdListeners(
+  ad: WxRewardedVideoAdInstance,
+  onClose: (res?: WxRewardedVideoAdCloseResult) => void,
+  onError: () => void,
+): boolean {
+  try {
+    ad.onClose(onClose);
+    ad.onError(onError);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface PlayLifecycle {
+  isSettled: () => boolean;
+  setPhase: (next: ShowPhase) => void;
+  finish: (outcome: RewardedVideoAdOutcome) => void;
+}
+
+function retryLoadAndShowAd(ad: WxRewardedVideoAdInstance, life: PlayLifecycle): void {
+  life.setPhase('retrying_load');
+  void invokeAdPromise(() => ad.load())
+    .then(
+      () => {
+        if (life.isSettled()) return;
+        life.setPhase('retrying_show');
+        return invokeAdPromise(() => ad.show()).then(
+          () => {
+            if (!life.isSettled()) life.setPhase('showing');
+          },
+          () => {
+            life.finish({ status: 'unavailable', reason: 'show_failed' });
+          },
+        );
+      },
+      () => {
+        life.finish({ status: 'unavailable', reason: 'load_failed' });
+      },
+    )
+    .catch(() => {
+      life.finish({ status: 'unavailable', reason: 'show_failed' });
+    });
+}
+
+function startInitialShowAd(ad: WxRewardedVideoAdInstance, life: PlayLifecycle): void {
+  void invokeAdPromise(() => ad.show())
+    .then(
+      () => {
+        if (!life.isSettled()) life.setPhase('showing');
+      },
+      () => {
+        if (!life.isSettled()) retryLoadAndShowAd(ad, life);
+      },
+    )
+    .catch(() => {
+      life.finish({ status: 'unavailable', reason: 'show_failed' });
+    });
+}
+
+function attachAndPlayRewardedAd(
+  ad: WxRewardedVideoAdInstance,
+  options: RewardedVideoAdOptions,
+): Promise<RewardedVideoAdOutcome> {
   return new Promise((resolve) => {
     let settled = false;
     let phase: ShowPhase = 'initial_show';
@@ -125,11 +206,9 @@ function attachAndPlayRewardedAd(ad: WxRewardedVideoAdInstance): Promise<Rewarde
       detachRewardedAdListeners(ad, onClose, onError);
       resolve(outcome);
     };
-
     const onClose = (res?: WxRewardedVideoAdCloseResult) => {
       finish(res?.isEnded !== false ? { status: 'completed' } : { status: 'dismissed' });
     };
-
     const onError = () => {
       if (phase === 'initial_show') return;
       finish({
@@ -138,38 +217,19 @@ function attachAndPlayRewardedAd(ad: WxRewardedVideoAdInstance): Promise<Rewarde
       });
     };
 
-    ad.onClose(onClose);
-    ad.onError(onError);
+    setSsvVerificationData(ad, options);
+    if (!bindRewardedAdListeners(ad, onClose, onError)) {
+      finish({ status: 'unavailable', reason: 'show_failed' });
+      return;
+    }
 
-    const retryLoadAndShow = () => {
-      phase = 'retrying_load';
-      ad.load().then(
-        () => {
-          if (settled) return;
-          phase = 'retrying_show';
-          ad.show().then(
-            () => {
-              phase = 'showing';
-            },
-            () => {
-              finish({ status: 'unavailable', reason: 'show_failed' });
-            },
-          );
-        },
-        () => {
-          finish({ status: 'unavailable', reason: 'load_failed' });
-        },
-      );
-    };
-
-    ad.show().then(
-      () => {
-        phase = 'showing';
+    startInitialShowAd(ad, {
+      isSettled: () => settled,
+      setPhase: (next) => {
+        phase = next;
       },
-      () => {
-        if (!settled) retryLoadAndShow();
-      },
-    );
+      finish,
+    });
   });
 }
 
@@ -239,8 +299,7 @@ export function createWxRewardedVideoAd(
       if (!ad) {
         return { status: 'unavailable', reason: 'load_failed' };
       }
-      setSsvVerificationData(ad, options);
-      return attachAndPlayRewardedAd(ad);
+      return attachAndPlayRewardedAd(ad, options);
     },
   };
 }

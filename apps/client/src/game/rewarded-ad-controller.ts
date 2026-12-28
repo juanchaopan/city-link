@@ -163,6 +163,8 @@ export interface RewardedAdControllerOptions {
   readonly getPlayerId: () => string | null;
   readonly now?: () => number;
   readonly sleep?: (ms: number) => Promise<void>;
+  readonly scheduleTimeout?: (fn: () => void, ms: number) => unknown;
+  readonly cancelTimeout?: (handle: unknown) => void;
   readonly ssvPollIntervalMs?: number;
   readonly ssvMaxPolls?: number;
   readonly ssvWindowMs?: number;
@@ -194,6 +196,8 @@ export interface RewardedAdController {
   subscribe(listener: () => void): () => void;
   trigger(input: AdTriggerInput): Promise<AdTriggerOutcome>;
   notifyCityEnded(): void;
+  abortInFlight(): void;
+  dispose(): void;
   onSyncAdResults(
     adResults: readonly ExecutedAdResult[],
     newCredits?: readonly PendingCredit[],
@@ -217,7 +221,9 @@ interface ActiveSsvWait {
 interface ControllerRuntime {
   readonly options: RewardedAdControllerOptions;
   readonly now: () => number;
-  readonly sleep: (ms: number) => Promise<void>;
+  readonly customSleep?: (ms: number) => Promise<void>;
+  readonly scheduleTimeout: (fn: () => void, ms: number) => unknown;
+  readonly cancelTimeout: (handle: unknown) => void;
   readonly ssvPollIntervalMs: number;
   readonly ssvMaxPolls: number;
   readonly ssvWindowMs: number;
@@ -225,6 +231,8 @@ interface ControllerRuntime {
   adTemporarilyUnavailable: boolean;
   pendingMoney: PendingAdMoneyState | null;
   inFlightPurpose: AdGrantPurpose | null;
+  flightToken: number;
+  disposed: boolean;
   cityEndedDuringFlight: boolean;
   activeSsvWait: ActiveSsvWait | null;
   readonly appliedAdGrantIds: Set<string>;
@@ -233,10 +241,12 @@ interface ControllerRuntime {
 
 const DEFAULT_FREE_GRANT_LIMITS: Readonly<Record<string, number>> = getDefaultFreeGrantLimits();
 
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
+function defaultScheduleTimeout(fn: () => void, ms: number): unknown {
+  return setTimeout(fn, ms);
+}
+
+function defaultCancelTimeout(handle: unknown): void {
+  clearTimeout(handle as ReturnType<typeof setTimeout>);
 }
 
 function createDefaultAdRuntime(): AdRuntime {
@@ -409,20 +419,33 @@ function isCityEndedFlagSet(rt: ControllerRuntime): boolean {
   return rt.cityEndedDuringFlight;
 }
 
+function isAborted(rt: ControllerRuntime, token: number): boolean {
+  return rt.disposed || rt.flightToken !== token;
+}
+
 function getSsvSyncMatch(wait: ActiveSsvWait): ActiveSsvWait['syncMatch'] {
   return wait.syncMatch;
+}
+
+function abortInFlightRuntime(rt: ControllerRuntime, notifyListeners: boolean): void {
+  rt.flightToken += 1;
+  rt.inFlightPurpose = null;
+  rt.cityEndedDuringFlight = false;
+  rt.pendingMoney = null;
+  const wait = rt.activeSsvWait;
+  rt.activeSsvWait = null;
+  wait?.wake?.();
+  if (notifyListeners && !rt.disposed) {
+    emitChange(rt);
+  }
 }
 
 function applySpeedupFromPayload(
   rt: ControllerRuntime,
   payload: ExecutionPayload,
   ids: { readonly adGrantId?: string; readonly freeGrantId?: string },
+  alreadyApplied: boolean,
 ): void {
-  const grantKey = ids.adGrantId ?? ids.freeGrantId;
-  const alreadyApplied = grantKey !== undefined && rt.appliedAdGrantIds.has(grantKey);
-  if (grantKey !== undefined) {
-    rt.appliedAdGrantIds.add(grantKey);
-  }
   if (alreadyApplied || payload.speedupSec === undefined || payload.speedupSec <= 0) return;
   rt.options.onSpeedupApplied?.({
     ...(ids.adGrantId !== undefined ? { adGrantId: ids.adGrantId } : {}),
@@ -441,13 +464,18 @@ function notifyOfflineUpdateFromPayload(rt: ControllerRuntime, payload: Executio
   });
 }
 
-function applyDomainEffectsFromPayload(rt: ControllerRuntime, payload: ExecutionPayload): void {
+function applyDomainEffectsFromPayload(
+  rt: ControllerRuntime,
+  payload: ExecutionPayload,
+  alreadyApplied: boolean,
+): void {
   if (payload.slotPreview !== undefined) {
     rt.options.onSlotPreviewUpdated?.(payload.slotPreview);
   }
   if (payload.mail !== undefined) {
     rt.options.onMailUpdated?.(payload.mail, payload.mailVersion);
   }
+  if (alreadyApplied) return;
   notifyOfflineUpdateFromPayload(rt, payload);
   if (payload.cityEndEnqueued === true) {
     rt.options.onCityEndEnqueued?.(payload.targetId);
@@ -463,8 +491,13 @@ function applyExecutionPayload(
   if (credits.length > 0) {
     rt.options.onApplyCredits?.(credits);
   }
-  applySpeedupFromPayload(rt, payload, ids);
-  applyDomainEffectsFromPayload(rt, payload);
+  const grantKey = ids.adGrantId ?? ids.freeGrantId;
+  const alreadyApplied = grantKey !== undefined && rt.appliedAdGrantIds.has(grantKey);
+  if (grantKey !== undefined) {
+    rt.appliedAdGrantIds.add(grantKey);
+  }
+  applySpeedupFromPayload(rt, payload, ids, alreadyApplied);
+  applyDomainEffectsFromPayload(rt, payload, alreadyApplied);
   rt.adRuntime = cloneAdRuntime(payload.adRuntime);
   emitChange(rt);
 }
@@ -555,12 +588,14 @@ function handleClientError(
 async function executeFreeClaim(
   rt: ControllerRuntime,
   input: AdTriggerInput,
+  token: number,
 ): Promise<AdTriggerOutcome> {
   const res = await rt.options.client.adFreeClaim({
     purpose: input.purpose,
     ...(input.cityId !== undefined ? { cityId: input.cityId } : {}),
     ...(input.targetId !== undefined ? { targetId: input.targetId } : {}),
   });
+  if (isAborted(rt, token)) return { status: 'dismissed', purpose: input.purpose };
   if (isCityEndedFlagSet(rt)) {
     return handleCityEndedDuringFlow(rt, input.purpose);
   }
@@ -572,15 +607,41 @@ function sleepWithWake(rt: ControllerRuntime, wait: ActiveSsvWait, ms: number): 
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve) => {
     let done = false;
+    let hasTimer = false;
+    let timerHandle: unknown = null;
     const finish = () => {
       if (done) return;
       done = true;
       if (wait.wake === finish) wait.wake = undefined;
+      if (hasTimer) {
+        hasTimer = false;
+        rt.cancelTimeout(timerHandle);
+      }
       resolve();
     };
     wait.wake = finish;
-    void rt.sleep(ms).then(finish, finish);
+    if (rt.customSleep) {
+      void rt.customSleep(ms).then(finish, finish);
+      return;
+    }
+    const handle = rt.scheduleTimeout(() => {
+      hasTimer = false;
+      finish();
+    }, ms);
+    if (wait.wake === finish) {
+      timerHandle = handle;
+      hasTimer = true;
+    }
   });
+}
+
+function pickSsvSyncPurposeFlags(
+  purpose: AdGrantPurpose,
+): Partial<Extract<AdTriggerOutcome, { readonly status: 'completed' }>> {
+  if (purpose === 'double_offline') return { offlineDoubled: true };
+  if (purpose === 'extend_offline') return { offlineExtended: true };
+  if (purpose === 'end_city') return { cityEndEnqueued: true };
+  return {};
 }
 
 function buildSsvSyncMatchOutcome(wait: ActiveSsvWait): AdTriggerOutcome {
@@ -593,6 +654,7 @@ function buildSsvSyncMatchOutcome(wait: ActiveSsvWait): AdTriggerOutcome {
     adGrantId: wait.adGrantId,
     ...(match?.credit !== undefined ? { credit: match.credit } : {}),
     ...(match?.adResult.speedupSec !== undefined ? { speedupSec: match.adResult.speedupSec } : {}),
+    ...pickSsvSyncPurposeFlags(wait.purpose),
   };
 }
 
@@ -605,7 +667,12 @@ function finishExecutedVideoGrant(
   return buildCompletedOutcome('video', payload, { adGrantId: payload.adGrantId });
 }
 
-function checkSsvInterrupt(rt: ControllerRuntime, wait: ActiveSsvWait): AdTriggerOutcome | null {
+function checkSsvInterrupt(
+  rt: ControllerRuntime,
+  wait: ActiveSsvWait,
+  token: number,
+): AdTriggerOutcome | null {
+  if (isAborted(rt, token)) return { status: 'dismissed', purpose: wait.purpose };
   if (isCityEndedFlagSet(rt)) return handleCityEndedDuringFlow(rt, wait.purpose);
   if (getSsvSyncMatch(wait) !== null) return buildSsvSyncMatchOutcome(wait);
   return null;
@@ -615,12 +682,14 @@ async function runSingleSsvPoll(
   rt: ControllerRuntime,
   wait: ActiveSsvWait,
   delayMs: number,
+  token: number,
 ): Promise<{ readonly outcome?: AdTriggerOutcome; readonly stop?: boolean }> {
   await sleepWithWake(rt, wait, delayMs);
-  const interrupted = checkSsvInterrupt(rt, wait);
+  const interrupted = checkSsvInterrupt(rt, wait, token);
   if (interrupted) return { outcome: interrupted };
 
   const statusRes = await rt.options.client.adStatus(wait.adGrantId);
+  if (isAborted(rt, token)) return { outcome: { status: 'dismissed', purpose: wait.purpose } };
   if (isCityEndedFlagSet(rt)) return { outcome: handleCityEndedDuringFlow(rt, wait.purpose) };
   if (statusRes.status === 'executed') {
     return { outcome: finishExecutedVideoGrant(rt, statusRes) };
@@ -635,9 +704,10 @@ async function pollSsvUntilSettled(
   rt: ControllerRuntime,
   wait: ActiveSsvWait,
   startedAtMs: number,
+  token: number,
 ): Promise<AdTriggerOutcome> {
   for (let attempt = 0; attempt < rt.ssvMaxPolls; attempt += 1) {
-    const interrupted = checkSsvInterrupt(rt, wait);
+    const interrupted = checkSsvInterrupt(rt, wait, token);
     if (interrupted) return interrupted;
 
     const remainingWindowMs = Math.max(0, rt.ssvWindowMs - (rt.now() - startedAtMs));
@@ -647,40 +717,39 @@ async function pollSsvUntilSettled(
       rt,
       wait,
       Math.min(rt.ssvPollIntervalMs, remainingWindowMs),
+      token,
     );
     if (step.outcome) return step.outcome;
     if (step.stop) break;
   }
 
+  const interrupted = checkSsvInterrupt(rt, wait, token);
+  if (interrupted) return interrupted;
   fadeOutPendingMoney(rt, wait.adGrantId);
   return { status: 'pending_timeout', purpose: wait.purpose, adGrantId: wait.adGrantId };
 }
 
 async function completeAndAwaitConfirmation(
   rt: ControllerRuntime,
-  begin: AdBeginResult,
+  wait: ActiveSsvWait,
   startedAtMs: number,
+  token: number,
 ): Promise<AdTriggerOutcome> {
-  const wait: ActiveSsvWait = {
-    adGrantId: begin.adGrantId,
-    purpose: begin.purpose,
-    targetId: begin.targetId,
-    syncMatch: null,
-  };
-  rt.activeSsvWait = wait;
   try {
-    const initialRes = await rt.options.client.adComplete(begin.adGrantId);
-    if (isCityEndedFlagSet(rt)) return handleCityEndedDuringFlow(rt, begin.purpose);
+    const initialRes = await rt.options.client.adComplete(wait.adGrantId);
+    if (isAborted(rt, token)) return { status: 'dismissed', purpose: wait.purpose };
+    if (isCityEndedFlagSet(rt)) return handleCityEndedDuringFlow(rt, wait.purpose);
     if (initialRes.status === 'executed') {
       return finishExecutedVideoGrant(rt, initialRes);
     }
     rt.adRuntime = cloneAdRuntime(initialRes.adRuntime);
     emitChange(rt);
     if (getSsvSyncMatch(wait) !== null) return buildSsvSyncMatchOutcome(wait);
-    return await pollSsvUntilSettled(rt, wait, startedAtMs);
-  } finally {
-    wait.wake = undefined;
-    if (rt.activeSsvWait === wait) rt.activeSsvWait = null;
+    return await pollSsvUntilSettled(rt, wait, startedAtMs, token);
+  } catch (error) {
+    const interrupted = checkSsvInterrupt(rt, wait, token);
+    if (interrupted) return interrupted;
+    throw error;
   }
 }
 
@@ -697,9 +766,26 @@ function applyBeginMetadata(rt: ControllerRuntime, begin: AdBeginResult): void {
 async function handleVideoCompleted(
   rt: ControllerRuntime,
   begin: AdBeginResult,
+  wait: ActiveSsvWait,
   input: AdTriggerInput,
+  token: number,
 ): Promise<AdTriggerOutcome> {
   const startedAtMs = rt.now();
+  const earlyMatch = getSsvSyncMatch(wait);
+  if (earlyMatch !== null) {
+    if (input.purpose === 'video_money') {
+      setPendingMoney(rt, {
+        adGrantId: begin.adGrantId,
+        amount:
+          earlyMatch.credit?.amount ??
+          begin.videoMoneyAmount ??
+          resolveVideoMoneyDisplayAmount(rt, input.cityLevel),
+        startedAtMs,
+        phase: 'credited',
+      });
+    }
+    return buildSsvSyncMatchOutcome(wait);
+  }
   if (input.purpose === 'video_money') {
     setPendingMoney(rt, {
       adGrantId: begin.adGrantId,
@@ -708,28 +794,20 @@ async function handleVideoCompleted(
       phase: 'pending',
     });
   }
-  return completeAndAwaitConfirmation(rt, begin, startedAtMs);
+  return completeAndAwaitConfirmation(rt, wait, startedAtMs, token);
 }
 
-async function executeVideoFlow(
+async function resolveVideoPlayOutcome(
   rt: ControllerRuntime,
-  input: AdTriggerInput,
+  params: {
+    readonly begin: AdBeginResult;
+    readonly wait: ActiveSsvWait;
+    readonly input: AdTriggerInput;
+    readonly playOutcome: RewardedVideoAdPlayOutcome;
+    readonly token: number;
+  },
 ): Promise<AdTriggerOutcome> {
-  const begin = await rt.options.client.adBegin({
-    purpose: input.purpose,
-    ...(input.cityId !== undefined ? { cityId: input.cityId } : {}),
-    ...(input.targetId !== undefined ? { targetId: input.targetId } : {}),
-  });
-  applyBeginMetadata(rt, begin);
-  if (isCityEndedFlagSet(rt)) return handleCityEndedDuringFlow(rt, input.purpose);
-
-  const playOutcome = await rt.options.adPort.showRewardedVideoAd({
-    adGrantId: begin.adGrantId,
-    playerId: rt.options.getPlayerId() ?? '',
-    purpose: input.purpose,
-  });
-  if (isCityEndedFlagSet(rt)) return handleCityEndedDuringFlow(rt, input.purpose);
-
+  const { begin, wait, input, playOutcome, token } = params;
   if (playOutcome.status === 'dismissed') {
     return { status: 'dismissed', purpose: input.purpose };
   }
@@ -737,17 +815,56 @@ async function executeVideoFlow(
     rt.adTemporarilyUnavailable = true;
     emitChange(rt);
     if (canUseFreeClaim(rt, input.purpose)) {
-      return executeFreeClaim(rt, input);
+      return executeFreeClaim(rt, input, token);
     }
     return { status: 'unavailable', purpose: input.purpose, reason: playOutcome.reason };
   }
-  return handleVideoCompleted(rt, begin, input);
+  return handleVideoCompleted(rt, begin, wait, input, token);
+}
+
+async function executeVideoFlow(
+  rt: ControllerRuntime,
+  input: AdTriggerInput,
+  token: number,
+): Promise<AdTriggerOutcome> {
+  const begin = await rt.options.client.adBegin({
+    purpose: input.purpose,
+    ...(input.cityId !== undefined ? { cityId: input.cityId } : {}),
+    ...(input.targetId !== undefined ? { targetId: input.targetId } : {}),
+  });
+  if (isAborted(rt, token)) return { status: 'dismissed', purpose: input.purpose };
+  applyBeginMetadata(rt, begin);
+  if (isCityEndedFlagSet(rt)) return handleCityEndedDuringFlow(rt, input.purpose);
+
+  const wait: ActiveSsvWait = {
+    adGrantId: begin.adGrantId,
+    purpose: begin.purpose,
+    targetId: begin.targetId,
+    syncMatch: null,
+  };
+  rt.activeSsvWait = wait;
+  try {
+    const playOutcome = await rt.options.adPort.showRewardedVideoAd({
+      adGrantId: begin.adGrantId,
+      playerId: rt.options.getPlayerId() ?? '',
+      purpose: input.purpose,
+    });
+    if (isAborted(rt, token)) return { status: 'dismissed', purpose: input.purpose };
+    if (isCityEndedFlagSet(rt)) return handleCityEndedDuringFlow(rt, input.purpose);
+    return await resolveVideoPlayOutcome(rt, { begin, wait, input, playOutcome, token });
+  } finally {
+    wait.wake = undefined;
+    if (rt.activeSsvWait === wait) rt.activeSsvWait = null;
+  }
 }
 
 function validateTriggerPreconditions(
   rt: ControllerRuntime,
   input: AdTriggerInput,
 ): AdTriggerOutcome | null {
+  if (rt.disposed) {
+    return { status: 'dismissed', purpose: input.purpose };
+  }
   if (rt.inFlightPurpose !== null) {
     return { status: 'busy', purpose: input.purpose };
   }
@@ -768,21 +885,27 @@ async function triggerAdFlow(
   const precheckError = validateTriggerPreconditions(rt, input);
   if (precheckError) return precheckError;
 
+  const token = ++rt.flightToken;
   rt.inFlightPurpose = input.purpose;
   rt.cityEndedDuringFlight = false;
   emitChange(rt);
 
   try {
     if (!isVideoAdAvailableInRuntime(rt)) {
-      return await executeFreeClaim(rt, input);
+      return await executeFreeClaim(rt, input, token);
     }
-    return await executeVideoFlow(rt, input);
+    return await executeVideoFlow(rt, input, token);
   } catch (error) {
+    if (isAborted(rt, token)) {
+      return { status: 'dismissed', purpose: input.purpose };
+    }
     return handleClientError(rt, input.purpose, error);
   } finally {
-    rt.inFlightPurpose = null;
-    rt.cityEndedDuringFlight = false;
-    emitChange(rt);
+    if (rt.flightToken === token) {
+      rt.inFlightPurpose = null;
+      rt.cityEndedDuringFlight = false;
+      if (!rt.disposed) emitChange(rt);
+    }
   }
 }
 
@@ -797,6 +920,23 @@ function findMatchingCredit(
   return credits.find((c) => c.sourceId === item.adGrantId);
 }
 
+function applySyncDomainEffect(rt: ControllerRuntime, item: ExecutedAdResult): void {
+  if (item.speedupSec !== undefined && item.speedupSec > 0) {
+    rt.options.onSpeedupApplied?.({
+      adGrantId: item.adGrantId,
+      targetId: item.targetId,
+      speedupSec: item.speedupSec,
+    });
+  }
+  if (item.purpose === 'double_offline') {
+    rt.options.onOfflineUpdated?.({ targetId: item.targetId, doubled: true });
+  } else if (item.purpose === 'extend_offline') {
+    rt.options.onOfflineUpdated?.({ targetId: item.targetId, extended: true });
+  } else if (item.purpose === 'end_city') {
+    rt.options.onCityEndEnqueued?.(item.targetId);
+  }
+}
+
 function applySingleSyncAdResult(
   rt: ControllerRuntime,
   item: ExecutedAdResult,
@@ -806,13 +946,7 @@ function applySingleSyncAdResult(
   const notYetApplied = !rt.appliedAdGrantIds.has(item.adGrantId);
   if (notYetApplied) {
     rt.appliedAdGrantIds.add(item.adGrantId);
-    if (item.speedupSec !== undefined && item.speedupSec > 0) {
-      rt.options.onSpeedupApplied?.({
-        adGrantId: item.adGrantId,
-        targetId: item.targetId,
-        speedupSec: item.speedupSec,
-      });
-    }
+    applySyncDomainEffect(rt, item);
   }
   markPendingMoneyCredited(rt, item.adGrantId, matchedCredit?.amount);
   if (rt.activeSsvWait?.adGrantId === item.adGrantId) {
@@ -827,6 +961,7 @@ function handleSyncAdResults(
   newCredits: readonly PendingCredit[],
   adRuntime: AdRuntime | undefined,
 ): void {
+  if (rt.disposed) return;
   if (adRuntime !== undefined) {
     rt.adRuntime = cloneAdRuntime(adRuntime);
     emitChange(rt);
@@ -847,7 +982,9 @@ function createControllerRuntime(options: RewardedAdControllerOptions): Controll
   return {
     options,
     now: options.now ?? (() => Date.now()),
-    sleep: options.sleep ?? defaultSleep,
+    customSleep: options.sleep,
+    scheduleTimeout: options.scheduleTimeout ?? defaultScheduleTimeout,
+    cancelTimeout: options.cancelTimeout ?? defaultCancelTimeout,
     ssvPollIntervalMs: Math.max(
       1,
       Math.trunc(options.ssvPollIntervalMs ?? DEFAULT_SSV_POLL_INTERVAL_MS),
@@ -860,6 +997,8 @@ function createControllerRuntime(options: RewardedAdControllerOptions): Controll
     adTemporarilyUnavailable: false,
     pendingMoney: null,
     inFlightPurpose: null,
+    flightToken: 0,
+    disposed: false,
     cityEndedDuringFlight: false,
     activeSsvWait: null,
     appliedAdGrantIds: new Set<string>(),
@@ -875,12 +1014,12 @@ export function createRewardedAdController(
 
   return {
     updateAdRuntime(runtime) {
-      if (runtime === undefined) return;
+      if (rt.disposed || runtime === undefined) return;
       rt.adRuntime = cloneAdRuntime(runtime);
       emitChange(rt);
     },
     setAdTemporarilyUnavailable(unavailable) {
-      if (rt.adTemporarilyUnavailable === unavailable) return;
+      if (rt.disposed || rt.adTemporarilyUnavailable === unavailable) return;
       rt.adTemporarilyUnavailable = unavailable;
       emitChange(rt);
     },
@@ -889,11 +1028,12 @@ export function createRewardedAdController(
     getTouchpointState: (purpose, opts) => computeTouchpointState(rt, purpose, opts),
     getPendingMoney: () => (rt.pendingMoney ? { ...rt.pendingMoney } : null),
     clearPendingMoney() {
-      if (rt.pendingMoney === null) return;
+      if (rt.disposed || rt.pendingMoney === null) return;
       setPendingMoney(rt, null);
     },
     isBusy: () => rt.inFlightPurpose !== null,
     subscribe(listener) {
+      if (rt.disposed) return () => undefined;
       rt.listeners.add(listener);
       return () => {
         rt.listeners.delete(listener);
@@ -901,11 +1041,21 @@ export function createRewardedAdController(
     },
     trigger: (input) => triggerAdFlow(rt, input),
     notifyCityEnded() {
+      if (rt.disposed) return;
       rt.cityEndedDuringFlight = true;
       if (rt.pendingMoney !== null) {
         setPendingMoney(rt, null);
       }
       rt.activeSsvWait?.wake?.();
+    },
+    abortInFlight() {
+      abortInFlightRuntime(rt, true);
+    },
+    dispose() {
+      if (rt.disposed) return;
+      rt.disposed = true;
+      abortInFlightRuntime(rt, false);
+      rt.listeners.clear();
     },
     onSyncAdResults(adResults, newCredits = [], adRuntime) {
       handleSyncAdResults(rt, adResults, newCredits, adRuntime);

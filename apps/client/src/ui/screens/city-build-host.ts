@@ -337,6 +337,28 @@ function syncBuildUiFromController(
   rt.callbacks.onSimSnapshotUpdated?.(simSnap);
 }
 
+function triggerBuildVideoTopUp(rt: BuildHostRuntime): void {
+  if (rt.disposed) return;
+  if (!rt.adController) {
+    showToastMessage(rt, '激励视频服务未就绪');
+    return;
+  }
+  const isOnline = resolveConnectionStatus(rt.cityState) === 'online';
+  void rt.adController
+    .trigger({
+      purpose: 'video_money',
+      cityId: rt.cityState.city.cityId,
+      isOnline,
+      cityLevel: rt.cityState.city.level,
+    })
+    .then((outcome) => {
+      if (rt.disposed) return;
+      if (outcome.status === 'failed') {
+        showToastMessage(rt, outcome.userMessage);
+      }
+    });
+}
+
 function createHostModeUi(rt: BuildHostRuntime): BuildModeUiHandle {
   return createBuildModeUi(rt.metrics, {
     onBack: () => {
@@ -376,23 +398,7 @@ function createHostModeUi(rt: BuildHostRuntime): BuildModeUiHandle {
       }
     },
     onPressVideoTopUp: () => {
-      if (!rt.adController) {
-        showToastMessage(rt, '激励视频服务未就绪');
-        return;
-      }
-      const isOnline = resolveConnectionStatus(rt.cityState) === 'online';
-      void rt.adController
-        .trigger({
-          purpose: 'video_money',
-          cityId: rt.cityState.city.cityId,
-          isOnline,
-          cityLevel: rt.cityState.city.level,
-        })
-        .then((outcome) => {
-          if (outcome.status === 'failed') {
-            showToastMessage(rt, outcome.userMessage);
-          }
-        });
+      triggerBuildVideoTopUp(rt);
     },
   });
 }
@@ -562,6 +568,7 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
     hadActiveFlashes: false,
     inStepFrame: false,
     inUndo: false,
+    disposed: false,
     ...buildInitialSimTracking(simSession, initialSimSnap, options.initialState),
     lastUndoVisibleKey: '',
   };
@@ -808,6 +815,7 @@ export function createCityBuildHost(options: CityBuildHostOptions): CityBuildHos
       stepHostFrame(rt, deltaMs);
     },
     destroy() {
+      rt.disposed = true;
       disposeSubscriptions();
       rt.borderBridge?.dispose();
       rt.borderBridge = null;

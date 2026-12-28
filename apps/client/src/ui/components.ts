@@ -281,7 +281,11 @@ export function createBackButton(onPress: () => void): ButtonContainer {
 }
 
 /** 创建顶部标题胶囊条，严格让开右上角微信胶囊与顶部安全区。 */
-export function createTopBar(options: TopBarOptions): { view: Container; bottomY: number } {
+export function createTopBar(options: TopBarOptions): {
+  view: Container;
+  bottomY: number;
+  backButton?: ButtonContainer;
+} {
   const { title, metrics, showBack = false, onBack } = options;
   const view = new Container();
   const topY = resolveTopBarY(metrics);
@@ -291,11 +295,13 @@ export function createTopBar(options: TopBarOptions): { view: Container; bottomY
 
   let titleX = leftMargin;
   let titleW = barWidth;
+  let backButton: ButtonContainer | undefined;
 
   if (showBack && onBack) {
-    const backBtn = createBackButton(onBack);
-    backBtn.position.set(leftMargin, topY);
-    view.addChild(backBtn);
+    backButton = createBackButton(onBack);
+    backButton.label = 'top-bar-back-btn';
+    backButton.position.set(leftMargin, topY);
+    view.addChild(backButton);
     titleX += size.backButton + space.s;
     titleW = Math.max(96, barWidth - size.backButton - space.s);
   }
@@ -318,7 +324,7 @@ export function createTopBar(options: TopBarOptions): { view: Container; bottomY
 
   const barBottom = topY + size.backButton;
   const bottomY = Math.max(barBottom, metrics.capsuleBottom > 0 ? metrics.capsuleBottom + 4 : 0);
-  return { view, bottomY };
+  return { view, bottomY, ...(backButton ? { backButton } : {}) };
 }
 
 /** 创建深青金边标题栏 + 羊皮纸主体的标准弹窗/卡片面板。 */

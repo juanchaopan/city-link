@@ -43,7 +43,7 @@ export interface PreviewScreenView extends ScreenView {
 
 interface OfferCardHandle {
   readonly view: ButtonContainer;
-  update(selectingSlotId: string | null, serverNowApprox: number): void;
+  update(selectingSlotId: string | null, serverNowApprox: number, lockedByAd: boolean): void;
 }
 
 interface PreviewBottomControlsHandle {
@@ -211,6 +211,7 @@ function createRecentOfferCard(params: {
   offer: RecentOfferSummary;
   isCurrent: boolean;
   selectingSlotId: string | null;
+  lockedByAd: boolean;
   serverNowApprox: number;
   width: number;
   height: number;
@@ -245,12 +246,13 @@ function createRecentOfferCard(params: {
   visual.addChild(badgeLayer);
 
   const button = new ButtonContainer(visual);
+  button.label = `preview-offer-card-${offer.slotId}`;
   button.onPress.connect(() => {
     params.onSelect(offer.slotId);
   });
 
   let lastLabel = '';
-  const update = (selectingSlotId: string | null, serverNowApprox: number) => {
+  const update = (selectingSlotId: string | null, serverNowApprox: number, lockedByAd: boolean) => {
     const remainSec = Math.max(0, Math.ceil((offer.heldUntil - serverNowApprox) / 1_000));
     const remainMinutes = Math.max(1, Math.ceil(remainSec / 60));
     const label = formatOfferBadgeLabel(isCurrent, selectingSlotId === offer.slotId, remainMinutes);
@@ -258,10 +260,10 @@ function createRecentOfferCard(params: {
       lastLabel = label;
       renderOfferCardBadge(badgeLayer, width, label);
     }
-    button.enabled = !isCurrent && selectingSlotId === null;
+    button.enabled = !isCurrent && selectingSlotId === null && !lockedByAd;
   };
 
-  update(params.selectingSlotId, params.serverNowApprox);
+  update(params.selectingSlotId, params.serverNowApprox, params.lockedByAd);
   return { view: button, update };
 }
 
@@ -316,7 +318,11 @@ function addRecentOffersStrip(
   metrics: UiLayoutMetrics,
   state: PreviewScreenState,
   bottomY: number,
-  params: { spriteHandles: TerrainSpriteHandle[]; onSelectOffer: (slotId: string) => void },
+  params: {
+    spriteHandles: TerrainSpriteHandle[];
+    lockedByAd: boolean;
+    onSelectOffer: (slotId: string) => void;
+  },
 ): OfferCardHandle[] {
   const offers = state.recentOffers.slice(0, 3);
   if (offers.length === 0) return [];
@@ -331,6 +337,7 @@ function addRecentOffersStrip(
       offer,
       isCurrent: offer.slotId === state.current.slotId,
       selectingSlotId: state.selectingSlotId,
+      lockedByAd: params.lockedByAd,
       serverNowApprox,
       width: cardW,
       height: cardH,
@@ -570,6 +577,7 @@ function mountOffersOrCountdownStrip(params: {
   readonly initialState: PreviewScreenState;
   readonly btnY: number;
   readonly showOffers: boolean;
+  readonly lockedByAd: boolean;
   readonly spriteHandles: TerrainSpriteHandle[];
   readonly onSelectOffer: (slotId: string) => void;
 }): { readonly offerCards: OfferCardHandle[]; readonly countdownLabel: Text | null } {
@@ -580,7 +588,11 @@ function mountOffersOrCountdownStrip(params: {
         params.metrics,
         params.initialState,
         params.btnY - space.m,
-        { spriteHandles: params.spriteHandles, onSelectOffer: params.onSelectOffer },
+        {
+          spriteHandles: params.spriteHandles,
+          lockedByAd: params.lockedByAd,
+          onSelectOffer: params.onSelectOffer,
+        },
       ),
       countdownLabel: null,
     };
@@ -617,15 +629,27 @@ function buildPreviewControlsHandle(params: {
   readonly row: ReturnType<typeof createBottomButtonRow>;
   readonly offerCards: OfferCardHandle[];
   readonly countdownLabel: Text | null;
+  readonly backButton?: ButtonContainer;
   readonly syncErrorLayer: (nextError: string | null) => void;
   readonly adController: RewardedAdController | null;
   readonly stateBox: { cur: PreviewScreenState };
 }): PreviewBottomControlsHandle {
-  const { row, offerCards, countdownLabel, syncErrorLayer, adController, stateBox } = params;
+  const { row, offerCards, countdownLabel, backButton, syncErrorLayer, adController, stateBox } =
+    params;
   const refreshReroll = () => {
-    row.updateReroll(stateBox.cur.selectingSlotId !== null);
-    row.updateConfirm(stateBox.cur.selectingSlotId !== null);
+    const adBusy = Boolean(adController?.isBusy());
+    const selecting = stateBox.cur.selectingSlotId !== null;
+    row.updateReroll(selecting);
+    row.updateConfirm(selecting);
+    const serverNowApprox = stateBox.cur.current.heldUntil - stateBox.cur.holdRemainingSec * 1_000;
+    for (const card of offerCards) {
+      card.update(stateBox.cur.selectingSlotId, serverNowApprox, adBusy);
+    }
+    if (backButton) {
+      backButton.enabled = !selecting && !adBusy;
+    }
   };
+  refreshReroll();
   const unsubAd = adController?.subscribe(refreshReroll);
   return {
     update(next) {
@@ -633,8 +657,6 @@ function buildPreviewControlsHandle(params: {
       if (countdownLabel) {
         countdownLabel.text = `这块位置给你留 ${formatCountdownMmSs(next.holdRemainingSec)}`;
       }
-      const serverNowApprox = next.current.heldUntil - next.holdRemainingSec * 1_000;
-      for (const card of offerCards) card.update(next.selectingSlotId, serverNowApprox);
       refreshReroll();
       syncErrorLayer(next.selectError);
     },
@@ -648,13 +670,15 @@ function buildPreviewControlsHandle(params: {
   };
 }
 
-function addPreviewBottomControls(
-  view: Container,
-  metrics: UiLayoutMetrics,
-  initialState: PreviewScreenState,
-  actions: PreviewActions,
-  spriteHandles: TerrainSpriteHandle[],
-): PreviewBottomControlsHandle {
+function addPreviewBottomControls(params: {
+  readonly view: Container;
+  readonly metrics: UiLayoutMetrics;
+  readonly initialState: PreviewScreenState;
+  readonly actions: PreviewActions;
+  readonly spriteHandles: TerrainSpriteHandle[];
+  readonly backButton?: ButtonContainer;
+}): PreviewBottomControlsHandle {
+  const { view, metrics, initialState, actions, spriteHandles, backButton } = params;
   const adController = actions.adController ?? actions.getRewardedAdController?.() ?? null;
   const stateBox: { cur: PreviewScreenState } = { cur: initialState };
   const showOffers = initialState.recentOffers.length > 1 || initialState.previousSlotTaken;
@@ -682,6 +706,7 @@ function addPreviewBottomControls(
     initialState,
     btnY: row.btnY,
     showOffers,
+    lockedByAd: Boolean(adController?.isBusy()),
     spriteHandles,
     onSelectOffer: actions.onSelectOffer,
   });
@@ -689,6 +714,7 @@ function addPreviewBottomControls(
     row,
     offerCards,
     countdownLabel,
+    backButton,
     syncErrorLayer,
     adController,
     stateBox,
@@ -734,7 +760,14 @@ export function createPreviewScreen(
   mini.position.set(metrics.width - 120, topBar.bottomY + space.s);
   view.addChild(mini);
 
-  const bottomControls = addPreviewBottomControls(view, metrics, state, actions, spriteHandles);
+  const bottomControls = addPreviewBottomControls({
+    view,
+    metrics,
+    initialState: state,
+    actions,
+    spriteHandles,
+    backButton: topBar.backButton,
+  });
 
   return {
     view,

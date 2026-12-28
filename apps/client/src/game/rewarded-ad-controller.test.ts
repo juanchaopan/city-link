@@ -977,4 +977,328 @@ describe('统一激励广告控制器（RewardedAdController）', () => {
     expect(mocks.client.adComplete).toHaveBeenCalledTimes(1);
     expect(mocks.client.adStatus).toHaveBeenCalledTimes(1);
   });
+
+  it('视频播放期间 city.sync 提前带回结果时立即短路成功并补齐全部领域回调（video_money/double_offline/extend_offline/end_city）', async () => {
+    const ssvRuntime = makeAdRuntime({ adMode: 'ssv' });
+    const mocks = makeMocks({ adRuntime: ssvRuntime });
+    const appliedCredits: PendingCredit[] = [];
+    const offlineEvents: { targetId: string; doubled?: boolean; extended?: boolean }[] = [];
+    const endedCities: string[] = [];
+
+    const controller = createRewardedAdController({
+      client: mocks.client,
+      adPort: mocks.adPort,
+      getPlayerId: () => 'player-1',
+      now: () => BASE_NOW,
+      initialAdRuntime: ssvRuntime,
+      onApplyCredits: (credits) => {
+        appliedCredits.push(...credits);
+      },
+      onOfflineUpdated: (ev) => {
+        offlineEvents.push(ev);
+      },
+      onCityEndEnqueued: (cityId) => {
+        endedCities.push(cityId);
+      },
+    });
+
+    const cases: readonly {
+      purpose: 'video_money' | 'double_offline' | 'extend_offline' | 'end_city';
+      targetId: string;
+      credit?: PendingCredit;
+      expectedFlags: Record<string, unknown>;
+    }[] = [
+      {
+        purpose: 'video_money',
+        targetId: 'city-1',
+        credit: makeCredit({
+          id: 'ad_money:adg-video_money',
+          seq: 21,
+          sourceId: 'adg-video_money',
+          amount: 2_500_000,
+        }),
+        expectedFlags: {},
+      },
+      {
+        purpose: 'double_offline',
+        targetId: 'city-1_2000',
+        credit: makeCredit({
+          id: 'offline_double:city-1_2000',
+          seq: 22,
+          source: 'offline_double',
+          sourceId: 'adg-double_offline',
+          amount: 800_000,
+        }),
+        expectedFlags: { offlineDoubled: true },
+      },
+      {
+        purpose: 'extend_offline',
+        targetId: 'city-1_2000',
+        credit: makeCredit({
+          id: 'offline_extend:city-1_2000',
+          seq: 23,
+          source: 'offline_extend',
+          sourceId: 'adg-extend_offline',
+          amount: 600_000,
+        }),
+        expectedFlags: { offlineExtended: true },
+      },
+      {
+        purpose: 'end_city',
+        targetId: 'city-1',
+        expectedFlags: { cityEndEnqueued: true },
+      },
+    ];
+
+    for (const c of cases) {
+      let finishPlay: ((o: RewardedVideoAdPlayOutcome) => void) | null = null;
+      mocks.showRewardedVideoAd.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishPlay = resolve;
+          }),
+      );
+      const pending = controller.trigger({
+        purpose: c.purpose,
+        cityId: 'city-1',
+        targetId: c.targetId,
+        isOnline: true,
+      });
+      await vi.waitFor(() => {
+        expect(finishPlay).not.toBeNull();
+      });
+
+      const adGrantId = `adg-${c.purpose}`;
+      // 视频尚未关闭时 city.sync 提前送达执行结果
+      controller.onSyncAdResults(
+        [
+          {
+            adGrantId,
+            purpose: c.purpose,
+            targetId: c.targetId,
+            ...(c.credit ? { creditSeq: c.credit.seq } : {}),
+          },
+        ],
+        c.credit ? [c.credit] : [],
+        ssvRuntime,
+      );
+
+      (finishPlay as ((o: RewardedVideoAdPlayOutcome) => void) | null)?.({ status: 'completed' });
+      const outcome = await pending;
+      expect(outcome).toMatchObject({
+        status: 'completed',
+        mode: 'video',
+        purpose: c.purpose,
+        targetId: c.targetId,
+        adGrantId,
+        ...(c.credit ? { credit: c.credit } : {}),
+        ...c.expectedFlags,
+      });
+    }
+
+    expect(mocks.client.adComplete).not.toHaveBeenCalled();
+    expect(mocks.client.adStatus).not.toHaveBeenCalled();
+    expect(appliedCredits).toHaveLength(3);
+    expect(offlineEvents).toEqual([
+      { targetId: 'city-1_2000', doubled: true },
+      { targetId: 'city-1_2000', extended: true },
+    ]);
+    expect(endedCities).toEqual(['city-1']);
+
+    // 重复收到同一批同步结果时领域回调防重不重复触发
+    controller.onSyncAdResults([
+      { adGrantId: 'adg-double_offline', purpose: 'double_offline', targetId: 'city-1_2000' },
+      { adGrantId: 'adg-extend_offline', purpose: 'extend_offline', targetId: 'city-1_2000' },
+      { adGrantId: 'adg-end_city', purpose: 'end_city', targetId: 'city-1' },
+    ]);
+    expect(offlineEvents).toHaveLength(2);
+    expect(endedCities).toHaveLength(1);
+  });
+
+  it('adComplete 或 adStatus 抛错时若 syncMatch 已命中，优先短路返回 completed 且触发领域回调', async () => {
+    const ssvRuntime = makeAdRuntime({ adMode: 'ssv' });
+    const mocks = makeMocks({ adRuntime: ssvRuntime });
+    const offlineEvents: { targetId: string; doubled?: boolean; extended?: boolean }[] = [];
+    const endedCities: string[] = [];
+
+    const controller = createRewardedAdController({
+      client: mocks.client,
+      adPort: mocks.adPort,
+      getPlayerId: () => 'player-1',
+      now: () => BASE_NOW,
+      sleep: () => Promise.resolve(),
+      initialAdRuntime: ssvRuntime,
+      onOfflineUpdated: (ev) => {
+        offlineEvents.push(ev);
+      },
+      onCityEndEnqueued: (cityId) => {
+        endedCities.push(cityId);
+      },
+    });
+
+    // 场景 1：adComplete 在途时 sync 送达 double_offline，随后 adComplete 网络抛错
+    let rejectComplete: ((err: unknown) => void) | null = null;
+    mocks.client.adComplete.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectComplete = reject;
+        }),
+    );
+    const p1 = controller.trigger({
+      purpose: 'double_offline',
+      cityId: 'city-1',
+      targetId: 'city-1_3000',
+      isOnline: true,
+    });
+    await vi.waitFor(() => {
+      expect(rejectComplete).not.toBeNull();
+    });
+    controller.onSyncAdResults([
+      { adGrantId: 'adg-double_offline', purpose: 'double_offline', targetId: 'city-1_3000' },
+    ]);
+    (rejectComplete as ((e: unknown) => void) | null)?.(
+      new GameClientError({ kind: 'network', message: 'network drop' }),
+    );
+    await expect(p1).resolves.toMatchObject({
+      status: 'completed',
+      purpose: 'double_offline',
+      targetId: 'city-1_3000',
+      offlineDoubled: true,
+    });
+    expect(offlineEvents).toEqual([{ targetId: 'city-1_3000', doubled: true }]);
+
+    // 场景 2：adStatus 在途时 sync 送达 end_city，随后 adStatus 抛错
+    mocks.client.adComplete.mockResolvedValueOnce({
+      serverTime: BASE_NOW,
+      status: 'pending',
+      adGrantId: 'adg-end_city',
+      purpose: 'end_city',
+      targetId: 'city-1',
+      adRuntime: ssvRuntime,
+    });
+    let rejectStatus: ((err: unknown) => void) | null = null;
+    mocks.client.adStatus.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectStatus = reject;
+        }),
+    );
+    const p2 = controller.trigger({
+      purpose: 'end_city',
+      cityId: 'city-1',
+      targetId: 'city-1',
+      isOnline: true,
+    });
+    await vi.waitFor(() => {
+      expect(rejectStatus).not.toBeNull();
+    });
+    controller.onSyncAdResults([
+      { adGrantId: 'adg-end_city', purpose: 'end_city', targetId: 'city-1' },
+    ]);
+    (rejectStatus as ((e: unknown) => void) | null)?.(
+      new GameClientError({ kind: 'timeout', message: 'status timeout' }),
+    );
+    await expect(p2).resolves.toMatchObject({
+      status: 'completed',
+      purpose: 'end_city',
+      targetId: 'city-1',
+      cityEndEnqueued: true,
+    });
+    expect(endedCities).toEqual(['city-1']);
+  });
+
+  it('播放期调用 abortInFlight 中止在途流程，播完后不发 adComplete/adFreeClaim/adStatus 且清空到账中', async () => {
+    let finishPlay: ((o: RewardedVideoAdPlayOutcome) => void) | null = null;
+    const mocks = makeMocks();
+    mocks.showRewardedVideoAd.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishPlay = resolve;
+        }),
+    );
+    const onApplyCredits = vi.fn();
+    const onCityEnded = vi.fn();
+    const controller = createRewardedAdController({
+      client: mocks.client,
+      adPort: mocks.adPort,
+      getPlayerId: () => 'player-1',
+      initialAdRuntime: makeAdRuntime(),
+      onApplyCredits,
+      onCityEnded,
+    });
+
+    const pending = controller.trigger({
+      purpose: 'video_money',
+      cityId: 'city-1',
+      isOnline: true,
+    });
+    await vi.waitFor(() => {
+      expect(finishPlay).not.toBeNull();
+    });
+    expect(controller.isBusy()).toBe(true);
+
+    // 模拟播放期间收到 SESSION_EXPIRED 触发 abortInFlight
+    controller.abortInFlight();
+    expect(controller.isBusy()).toBe(false);
+    expect(controller.getPendingMoney()).toBeNull();
+
+    (finishPlay as ((o: RewardedVideoAdPlayOutcome) => void) | null)?.({ status: 'completed' });
+    await expect(pending).resolves.toEqual({ status: 'dismissed', purpose: 'video_money' });
+    expect(mocks.client.adComplete).not.toHaveBeenCalled();
+    expect(mocks.client.adFreeClaim).not.toHaveBeenCalled();
+    expect(mocks.client.adStatus).not.toHaveBeenCalled();
+    expect(onApplyCredits).not.toHaveBeenCalled();
+    expect(onCityEnded).not.toHaveBeenCalled();
+    expect(controller.getPendingMoney()).toBeNull();
+  });
+
+  it('dispose() 立即取消在途 SSV setTimeout 定时器且不再发出后续 adStatus 请求', async () => {
+    const ssvRuntime = makeAdRuntime({ adMode: 'ssv' });
+    const mocks = makeMocks({ adRuntime: ssvRuntime });
+    mocks.client.adComplete.mockResolvedValueOnce({
+      serverTime: BASE_NOW,
+      status: 'pending',
+      adGrantId: 'adg-video_money',
+      purpose: 'video_money',
+      targetId: 'city-1',
+      adRuntime: ssvRuntime,
+    });
+
+    const scheduled: { readonly handle: symbol; readonly fn: () => void; readonly ms: number }[] =
+      [];
+    const cancelled: unknown[] = [];
+    const controller = createRewardedAdController({
+      client: mocks.client,
+      adPort: mocks.adPort,
+      getPlayerId: () => 'player-1',
+      now: () => BASE_NOW,
+      scheduleTimeout: (fn, ms) => {
+        const handle = Symbol('ssv-timer');
+        scheduled.push({ handle, fn, ms });
+        return handle;
+      },
+      cancelTimeout: (handle) => {
+        cancelled.push(handle);
+      },
+      initialAdRuntime: ssvRuntime,
+    });
+
+    const pending = controller.trigger({
+      purpose: 'video_money',
+      cityId: 'city-1',
+      isOnline: true,
+    });
+    await vi.waitFor(() => {
+      expect(scheduled).toHaveLength(1);
+    });
+
+    controller.dispose();
+    expect(cancelled).toEqual([scheduled[0]?.handle]);
+    await expect(pending).resolves.toEqual({ status: 'dismissed', purpose: 'video_money' });
+
+    // 即使外部误触发已取消的回调，也绝不再发 adStatus
+    scheduled[0]?.fn();
+    await Promise.resolve();
+    expect(mocks.client.adStatus).not.toHaveBeenCalled();
+  });
 });
