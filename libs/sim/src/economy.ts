@@ -5,7 +5,7 @@
  * 严格纯整数与万分比定点数运算，零平台依赖。
  */
 
-import type { BuildingType, SyncBuilding, TaxByClass } from '@city-link/protocol';
+import type { AdGrantPurpose, BuildingType, SyncBuilding, TaxByClass } from '@city-link/protocol';
 import { getResidentialEnvIncomeStarCap } from './city-utilities-env';
 import { MAX_HOURLY_LEDGER_ENTRIES } from './codec-economy';
 import type { HourlyLedgerEntry } from './codec-economy';
@@ -16,7 +16,6 @@ import type { TaxRateByClass } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { clampInt, floorDiv, mulDivFloor } from './fixed-math';
-import { computeEligibleXpMoney } from './level-unlocks';
 import {
   buildNonResTaxParams,
   computeAgriculturalDailySupply,
@@ -473,6 +472,34 @@ export interface OfflineExtendTaxResult {
   readonly totalTax: number;
 }
 
+/** 按天限次的激励视频用途键（除不限次的 `end_city` 外全部 6 种）。 */
+export type LimitedAdGrantPurpose = Exclude<AdGrantPurpose, 'end_city'>;
+
+/** 查询指定城市等级的激励视频保底资金（纯整数分，等级夹紧到 [1, 10]）。 */
+export function getVideoMoneyFloor(
+  level: number,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  const floors = config.money.videoMoneyFloors;
+  const idx = clampInt(Math.trunc(level) - 1, 0, floors.length - 1);
+  return floors[idx] ?? 0;
+}
+
+/** 返回各限次激励视频用途的默认每日上限映射（源自 BalanceConfig）。 */
+export function getDefaultFreeGrantLimits(
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): Record<LimitedAdGrantPurpose, number> {
+  const limits = config.money.freeGrantDailyLimits;
+  return {
+    video_money: limits.videoMoney,
+    speed_up_construction: limits.speedUpConstruction,
+    reroll_slot: limits.rerollSlot,
+    double_offline: limits.doubleOffline,
+    extend_offline: limits.extendOffline,
+    double_level_reward: limits.doubleLevelUpReward,
+  };
+}
+
 /**
  * 计算单次看视频领资金的金额（纯整数分，客户端展示与服务端发奖共用）：
  * 四类已核每小时平均税之和 × `videoMoneyGameHours` 与本级保底取大值。
@@ -487,20 +514,10 @@ export function computeVideoMoneyAmount(
     Math.max(0, Math.trunc(verifiedTaxByClass.commercial)) +
     Math.max(0, Math.trunc(verifiedTaxByClass.industrial)) +
     Math.max(0, Math.trunc(verifiedTaxByClass.agricultural));
-  const floors = config.money.videoMoneyFloors;
-  const floor = floors[clampInt(Math.trunc(level) - 1, 0, floors.length - 1)] ?? 0;
-  return Math.max(hourlyTaxSum * config.money.videoMoneyGameHours, floor);
-}
-
-/**
- * 计算视频资金可计入升级经验的金额（仅超出本级保底部分计入，复用 `computeEligibleXpMoney` 口径）。
- */
-export function computeVideoMoneyXpIncome(
-  amount: number,
-  level: number,
-  config: BalanceConfig = BALANCE_CONFIG_V1,
-): number {
-  return computeEligibleXpMoney('ad_money', amount, level, config);
+  return Math.max(
+    hourlyTaxSum * config.money.videoMoneyGameHours,
+    getVideoMoneyFloor(level, config),
+  );
 }
 
 /**

@@ -1,5 +1,9 @@
 import type { AdGrantPurpose, TaxByClass } from '@city-link/protocol';
-import { BALANCE_CONFIG_V1, computeOfflineExtendTax } from '@city-link/sim';
+import {
+  BALANCE_CONFIG_V1,
+  computeOfflineExtendTax,
+  getDefaultFreeGrantLimits,
+} from '@city-link/sim';
 
 const MS_PER_GAME_HOUR = BALANCE_CONFIG_V1.time.calendar.secPerGameHour * 1_000;
 
@@ -27,14 +31,8 @@ export const ALL_AD_GRANT_PURPOSES: readonly AdGrantPurpose[] = [
 ];
 
 /** 各限次用途的默认每日上限（整数次）。 */
-export const DEFAULT_FREE_GRANT_LIMITS: Readonly<Record<LimitedAdPurposeKey, number>> = {
-  video_money: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.videoMoney,
-  speed_up_construction: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.speedUpConstruction,
-  reroll_slot: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.rerollSlot,
-  double_offline: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.doubleOffline,
-  extend_offline: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.extendOffline,
-  double_level_reward: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.doubleLevelUpReward,
-};
+export const DEFAULT_FREE_GRANT_LIMITS: Readonly<Record<LimitedAdPurposeKey, number>> =
+  getDefaultFreeGrantLimits();
 
 /** 汇总四类税的非负整数分总和。 */
 export function sumTaxByClass(tax: TaxByClass): number {

@@ -931,4 +931,50 @@ describe('统一激励广告控制器（RewardedAdController）', () => {
     expect(controller.getAdRuntime().freeGrantRemaining.video_money).toBe(0);
     expect(controller.getPendingMoney()).toBeNull();
   });
+
+  it('模式从 fallback 切换到 ssv 边界时仅发送一次 adComplete 并直接转入 adStatus 轮询确认', async () => {
+    const fallbackRuntime = makeAdRuntime({ adMode: 'fallback' });
+    const ssvRuntime = makeAdRuntime({ adMode: 'ssv' });
+    const mocks = makeMocks({ adRuntime: fallbackRuntime });
+    let currentTime = BASE_NOW;
+
+    mocks.client.adComplete.mockResolvedValueOnce({
+      serverTime: currentTime,
+      status: 'pending',
+      adGrantId: 'adg-video_money',
+      purpose: 'video_money',
+      targetId: 'city-1',
+      adRuntime: ssvRuntime,
+    });
+    mocks.client.adStatus.mockResolvedValueOnce({
+      serverTime: currentTime + 2_500,
+      status: 'executed',
+      adGrantId: 'adg-video_money',
+      purpose: 'video_money',
+      targetId: 'city-1',
+      credit: makeCredit({ id: 'ad_money:adg-video_money', sourceId: 'adg-video_money' }),
+      adRuntime: ssvRuntime,
+    });
+
+    const controller = createRewardedAdController({
+      client: mocks.client,
+      adPort: mocks.adPort,
+      getPlayerId: () => 'player-1',
+      now: () => currentTime,
+      sleep: (ms) => {
+        currentTime += ms;
+        return Promise.resolve();
+      },
+      initialAdRuntime: fallbackRuntime,
+    });
+
+    const outcome = await controller.trigger({
+      purpose: 'video_money',
+      cityId: 'city-1',
+      isOnline: true,
+    });
+    expect(outcome).toMatchObject({ status: 'completed', adGrantId: 'adg-video_money' });
+    expect(mocks.client.adComplete).toHaveBeenCalledTimes(1);
+    expect(mocks.client.adStatus).toHaveBeenCalledTimes(1);
+  });
 });

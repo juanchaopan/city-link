@@ -11,7 +11,6 @@ import {
 } from '../../modules/shared';
 import type {
   AdGrantDoc,
-  AdGrantResultPayload,
   CitySyncGuard,
   ClaimFreeGrantSlotInput,
   ClaimFreeGrantSlotResult,
@@ -27,6 +26,13 @@ import type {
   VerifyAdGrantByCallbackInput,
   VerifyAdGrantResult,
 } from '../../modules/trade/repository/trade-repository';
+import {
+  type AdPurposeEffectResult,
+  buildExecutedAdGrantTxResult,
+  buildExecutedFreeGrantTxResult,
+  checkAdGrantExecutable,
+  classifyExistingTxAdGrant,
+} from '../trade-ad-shared';
 import { cloneRecord, type MemoryDatabase, type StoredMemoryMailDoc } from './store';
 
 /** 校验城市是否仍在用且 sync_seq 未被推进。 */
@@ -150,12 +156,7 @@ export function verifyAdGrantByCallbackInMemory(
   input: VerifyAdGrantByCallbackInput,
 ): VerifyAdGrantResult {
   const existingByTx = findAdGrantByTransactionIdInMemory(db, input.transactionId);
-  if (existingByTx) {
-    if (existingByTx.id === input.adGrantId && existingByTx.player_id === input.playerId) {
-      return { status: 'already_verified', adGrant: existingByTx };
-    }
-    return { status: 'rejected', reason: 'transaction_conflict' };
-  }
+  if (existingByTx) return classifyExistingTxAdGrant(existingByTx, input);
 
   const grant = db.adGrants.get(input.adGrantId);
   if (!grant) return { status: 'rejected', reason: 'not_found' };
@@ -257,17 +258,6 @@ export function claimFreeGrantSlotInMemory(
   return { status: 'limit_reached' };
 }
 
-interface PurposeEffectOutcome {
-  status: 'executed' | 'already_consumed' | 'invalid_target' | 'city_ended';
-  resultPayload?: AdGrantResultPayload;
-  credit?: CreditDoc;
-  extraCredit?: CreditDoc;
-  mail?: ServerMailDoc;
-  mailVersion?: number;
-  offlineDoubled?: boolean;
-  offlineExtended?: boolean;
-}
-
 function applyDoubleLevelRewardInMemory(
   db: MemoryDatabase,
   params: {
@@ -280,7 +270,7 @@ function applyDoubleLevelRewardInMemory(
     gameDate: number;
     mailExpiresAt: number;
   },
-): PurposeEffectOutcome {
+): AdPurposeEffectResult {
   const baseCredit = insertCreditIfAbsentInMemory(db, {
     cityId: params.activeCityId,
     source: 'level_reward',
@@ -327,7 +317,7 @@ function runDoubleLevelRewardInMemory(
     gameDate: number;
     mailExpiresAt: number;
   },
-): PurposeEffectOutcome {
+): AdPurposeEffectResult {
   const reward = db.rewards.get(params.mailId);
   const mail = db.mails.get(params.mailId);
   if (reward?.player_id !== params.playerId || mail?.player_id !== params.playerId) {
@@ -353,7 +343,7 @@ function runDoubleLevelRewardInMemory(
 function runDoubleOfflineInMemory(
   db: MemoryDatabase,
   params: { cityId: string; offlineClaimId: string; nowMs: number; gameDate: number },
-): PurposeEffectOutcome {
+): AdPurposeEffectResult {
   if (!isActiveCityInMemory(db, params.cityId)) return { status: 'city_ended' };
   const claim = db.offlineClaims.get(params.offlineClaimId);
   if (claim?.city_id !== params.cityId) return { status: 'invalid_target' };
@@ -380,7 +370,7 @@ function runDoubleOfflineInMemory(
 function runExtendOfflineInMemory(
   db: MemoryDatabase,
   params: { cityId: string; offlineClaimId: string; nowMs: number; gameDate: number },
-): PurposeEffectOutcome {
+): AdPurposeEffectResult {
   if (!isActiveCityInMemory(db, params.cityId)) return { status: 'city_ended' };
   const claim = db.offlineClaims.get(params.offlineClaimId);
   if (claim?.city_id !== params.cityId) return { status: 'invalid_target' };
@@ -420,7 +410,7 @@ function runCreditPurposeInMemory(
     mailExpiresAt: number;
     creditAmount?: number;
   },
-): PurposeEffectOutcome {
+): AdPurposeEffectResult {
   if (params.purpose === 'video_money') {
     if (!isActiveCityInMemory(db, params.cityId)) return { status: 'city_ended' };
     const creditRes = insertCreditIfAbsentInMemory(db, {
@@ -466,7 +456,7 @@ function executeAdGrantPurposeInMemory(
   db: MemoryDatabase,
   grant: AdGrantDoc,
   input: ExecuteAdGrantTxInput,
-): PurposeEffectOutcome {
+): AdPurposeEffectResult {
   if (
     grant.purpose === 'reroll_slot' ||
     grant.purpose === 'speed_up_construction' ||
@@ -494,47 +484,6 @@ function executeAdGrantPurposeInMemory(
   });
 }
 
-function validateGrantForExecution(
-  grant: AdGrantDoc | undefined,
-  input: ExecuteAdGrantTxInput,
-): 'ok' | 'skipped' | 'already_consumed' {
-  if (!grant) return 'skipped';
-  if (grant.state === 'executed') return 'already_consumed';
-  if (grant.state !== (input.requireState ?? 'verified')) return 'skipped';
-  if (input.playerId !== undefined && grant.player_id !== input.playerId) return 'skipped';
-  const cityBound = grant.purpose !== 'reroll_slot' && grant.purpose !== 'double_level_reward';
-  if (cityBound && grant.city_id !== input.cityId) return 'skipped';
-  return 'ok';
-}
-
-function buildAdGrantTxSuccess(
-  grant: AdGrantDoc,
-  effect: PurposeEffectOutcome,
-): Extract<ExecuteAdGrantTxResult, { status: 'executed' }> {
-  const out: Extract<ExecuteAdGrantTxResult, { status: 'executed' }> = {
-    status: 'executed',
-    adGrant: cloneRecord(grant),
-  };
-  if (effect.credit) out.credit = effect.credit;
-  if (effect.extraCredit) out.extraCredit = effect.extraCredit;
-  if (effect.mail) out.mail = effect.mail;
-  if (effect.mailVersion !== undefined) out.mailVersion = effect.mailVersion;
-  return out;
-}
-
-function buildFreeGrantTxSuccess(
-  effect: PurposeEffectOutcome,
-): Extract<ExecuteFreeGrantTxResult, { status: 'executed' }> {
-  const out: Extract<ExecuteFreeGrantTxResult, { status: 'executed' }> = { status: 'executed' };
-  if (effect.credit) out.credit = effect.credit;
-  if (effect.extraCredit) out.extraCredit = effect.extraCredit;
-  if (effect.mail) out.mail = effect.mail;
-  if (effect.mailVersion !== undefined) out.mailVersion = effect.mailVersion;
-  if (effect.offlineDoubled !== undefined) out.offlineDoubled = effect.offlineDoubled;
-  if (effect.offlineExtended !== undefined) out.offlineExtended = effect.offlineExtended;
-  return out;
-}
-
 /** 内存版原子执行单条 ad_grant（覆盖全部 7 种用途）。 */
 export function runExecuteAdGrantInMemory(
   db: MemoryDatabase,
@@ -544,7 +493,7 @@ export function runExecuteAdGrantInMemory(
     return { status: 'stale' };
   }
   const grant = db.adGrants.get(input.adGrantId);
-  const check = validateGrantForExecution(grant, input);
+  const check = checkAdGrantExecutable(grant, input);
   if (check !== 'ok' || !grant) {
     return { status: check === 'already_consumed' ? 'already_consumed' : 'skipped' };
   }
@@ -554,7 +503,7 @@ export function runExecuteAdGrantInMemory(
   grant.state = 'executed';
   grant.executed_at = input.nowMs;
   grant.result = effect.resultPayload ?? {};
-  return buildAdGrantTxSuccess(grant, effect);
+  return buildExecutedAdGrantTxResult(cloneRecord(grant), effect);
 }
 
 /** 内存版原子执行直接领取入账用途（覆盖 video_money / double_level_reward / double_offline / extend_offline）。 */
@@ -575,5 +524,5 @@ export function runExecuteFreeGrantInMemory(
     creditAmount: input.creditAmount,
   });
   if (effect.status !== 'executed') return { status: effect.status };
-  return buildFreeGrantTxSuccess(effect);
+  return buildExecutedFreeGrantTxResult(effect);
 }

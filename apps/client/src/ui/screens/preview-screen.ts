@@ -564,39 +564,6 @@ type PreviewActions = Pick<
   | 'getRewardedAdController'
 >;
 
-function buildRerollPressAction(params: {
-  readonly actions: PreviewActions;
-  readonly adController: RewardedAdController | null;
-  readonly getState: () => PreviewScreenState;
-  readonly onLocalError: (message: string | null) => void;
-}): () => void {
-  return () => {
-    if (params.actions.onRerollSlot) {
-      params.actions.onRerollSlot();
-      return;
-    }
-    if (!params.adController) return;
-    params.onLocalError(null);
-    void params.adController
-      .trigger({
-        purpose: 'reroll_slot',
-        targetId: params.getState().current.slotId,
-        isOnline: true,
-      })
-      .then((outcome) => {
-        if (outcome.status === 'failed') {
-          const msg =
-            outcome.error.code === 'NO_ALTERNATIVE_SLOT'
-              ? '暂无其他空位'
-              : outcome.userMessage || '换位置失败，请重试';
-          params.onLocalError(msg);
-        } else if (outcome.status === 'unavailable') {
-          params.onLocalError('当前广告暂不可用');
-        }
-      });
-  };
-}
-
 function mountOffersOrCountdownStrip(params: {
   readonly view: Container;
   readonly metrics: UiLayoutMetrics;
@@ -652,7 +619,7 @@ function buildPreviewControlsHandle(params: {
   readonly countdownLabel: Text | null;
   readonly syncErrorLayer: (nextError: string | null) => void;
   readonly adController: RewardedAdController | null;
-  readonly stateBox: { cur: PreviewScreenState; localError: string | null };
+  readonly stateBox: { cur: PreviewScreenState };
 }): PreviewBottomControlsHandle {
   const { row, offerCards, countdownLabel, syncErrorLayer, adController, stateBox } = params;
   const refreshReroll = () => {
@@ -669,7 +636,7 @@ function buildPreviewControlsHandle(params: {
       const serverNowApprox = next.current.heldUntil - next.holdRemainingSec * 1_000;
       for (const card of offerCards) card.update(next.selectingSlotId, serverNowApprox);
       refreshReroll();
-      syncErrorLayer(next.selectError ?? stateBox.localError);
+      syncErrorLayer(next.selectError);
     },
     refreshReroll,
     stepShake: (deltaMs) => {
@@ -689,23 +656,14 @@ function addPreviewBottomControls(
   spriteHandles: TerrainSpriteHandle[],
 ): PreviewBottomControlsHandle {
   const adController = actions.adController ?? actions.getRewardedAdController?.() ?? null;
-  const stateBox: { cur: PreviewScreenState; localError: string | null } = {
-    cur: initialState,
-    localError: null,
-  };
+  const stateBox: { cur: PreviewScreenState } = { cur: initialState };
   const showOffers = initialState.recentOffers.length > 1 || initialState.previousSlotTaken;
 
   const row = createBottomButtonRow(view, metrics, initialState, {
     adController,
-    onReroll: buildRerollPressAction({
-      actions,
-      adController,
-      getState: () => stateBox.cur,
-      onLocalError: (msg) => {
-        stateBox.localError = msg;
-        syncErrorLayer(msg ?? stateBox.cur.selectError);
-      },
-    }),
+    onReroll: () => {
+      actions.onRerollSlot?.();
+    },
     onConfirmSlot: actions.onConfirmSlot,
   });
   const errorBottomY = showOffers ? row.btnY - space.m - 72 - space.s : row.btnY - 42 - space.s;

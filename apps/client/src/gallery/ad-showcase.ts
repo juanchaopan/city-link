@@ -1,6 +1,7 @@
 /** 激励视频与广告不可用直接领取效果页场景（B6a、B6b/B6b-exhausted/B6b-loading、A1b-free/A1b-exhausted）。 */
 
 import type { AdRuntime } from '@city-link/protocol';
+import { getDefaultFreeGrantLimits } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { Container } from 'pixi.js';
 import {
@@ -28,15 +29,6 @@ const SHOWCASE_AD_MONEY_FEN = 360_000;
 const SHOWCASE_CITY_MONEY_FEN = 4_820_300;
 const SHOWCASE_B6A_PROGRESS = 0.55;
 
-const DEFAULT_AD_LIMITS: Readonly<Record<string, number>> = {
-  video_money: 5,
-  speed_up_construction: 5,
-  reroll_slot: 3,
-  double_offline: 2,
-  extend_offline: 2,
-  double_level_reward: 2,
-};
-
 function createNeverResolvingAdClient(): AdClient {
   const pending = <T>() => new Promise<T>(() => undefined);
   return {
@@ -52,11 +44,12 @@ function createShowcaseAdController(options: {
   readonly remainingPatch?: Readonly<Record<string, number>>;
   readonly videoMoneyAmount?: number;
 }): RewardedAdController {
+  const defaultLimits = getDefaultFreeGrantLimits();
   const initialAdRuntime: AdRuntime = {
     adMode: 'fallback',
     freeGrantEnabled: true,
-    freeGrantRemaining: { ...DEFAULT_AD_LIMITS, ...options.remainingPatch },
-    freeGrantLimits: { ...DEFAULT_AD_LIMITS },
+    freeGrantRemaining: { ...defaultLimits, ...options.remainingPatch },
+    freeGrantLimits: { ...defaultLimits },
     ...(options.videoMoneyAmount !== undefined
       ? { videoMoneyAmount: options.videoMoneyAmount }
       : {}),

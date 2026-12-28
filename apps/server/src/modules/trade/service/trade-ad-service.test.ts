@@ -191,8 +191,12 @@ function createAdTestRig(options: AdTestRigOptions = {}) {
     rerollCount: 0,
   };
 
+  const getAdMode = vi.fn(() => Promise.resolve(state.adMode));
+  const getCityAdInfo = vi.fn((cityId: string) =>
+    Promise.resolve(cityId === cityInfo.id ? { ...cityInfo } : null),
+  );
   const adOps: TradeAdOpsPort = {
-    getAdMode: () => Promise.resolve(state.adMode),
+    getAdMode,
     isAdFreeGrantEnabled: () => Promise.resolve(state.freeGrantEnabled),
     getAdFreeGrantLimits: () => Promise.resolve({ ...state.limits }),
     getAdDisabledPurposes: () => Promise.resolve([...state.disabledPurposes]),
@@ -225,7 +229,7 @@ function createAdTestRig(options: AdTestRigOptions = {}) {
     now: () => nowMs,
     generateId: createMemoryIdGenerator('ad'),
     adCity: {
-      getCityAdInfo: (cityId) => Promise.resolve(cityId === cityInfo.id ? { ...cityInfo } : null),
+      getCityAdInfo,
       findLatestHistoryCityName: () => Promise.resolve('旧港市'),
       hasActiveConstruction: options.activeConstructions
         ? (_cityId, constructionId) =>
@@ -245,6 +249,7 @@ function createAdTestRig(options: AdTestRigOptions = {}) {
     cityInfo,
     state,
     trade,
+    spies: { getAdMode, getCityAdInfo },
     getNow: () => nowMs,
     advanceTime: (deltaMs: number) => {
       nowMs += deltaMs;
@@ -585,5 +590,53 @@ describe('激励视频业务服务（trade-ad-service）', () => {
     expect(rig.db.adGrants.get(bEnd.adGrantId)?.state).toBe('executed');
     expect(rig.state.enqueuedCityEnds).toEqual([{ cityId: 'p1_1', endReason: 'player_ended' }]);
     expect(rig.db.adGrants.get(bFresh.adGrantId)?.state).toBe('verified');
+  });
+
+  it('freeClaimAd / completeAd / getAdStatus 复用已读 ops 快照与城市税信息，不重复查库', async () => {
+    const rig = createAdTestRig({ adMode: 'fallback' });
+
+    // 1. freeClaimAd：单次查 adOps 与 getCityAdInfo，loadAdRuntime 复用不重查
+    rig.spies.getAdMode.mockClear();
+    rig.spies.getCityAdInfo.mockClear();
+    const freeRes = await rig.trade.freeClaimAd({ player: rig.player, purpose: 'video_money' });
+    expect(freeRes.adRuntime.videoMoneyAmount).toBe(
+      computeVideoMoneyAmount(rig.cityInfo.verifiedTaxByClass, rig.cityInfo.level),
+    );
+    expect(rig.spies.getAdMode).toHaveBeenCalledTimes(1);
+    expect(rig.spies.getCityAdInfo).toHaveBeenCalledTimes(1);
+
+    // 2. completeAd（fallback）：单次查 adOps 与 getCityAdInfo
+    const begin = await rig.trade.beginAd({ player: rig.player, purpose: 'video_money' });
+    rig.spies.getAdMode.mockClear();
+    rig.spies.getCityAdInfo.mockClear();
+    const compRes = await rig.trade.completeAd({
+      player: rig.player,
+      adGrantId: begin.adGrantId,
+    });
+    expect(compRes.status).toBe('executed');
+    expect(compRes.adRuntime.videoMoneyAmount).toBe(
+      computeVideoMoneyAmount(rig.cityInfo.verifiedTaxByClass, rig.cityInfo.level),
+    );
+    expect(rig.spies.getAdMode).toHaveBeenCalledTimes(1);
+    expect(rig.spies.getCityAdInfo).toHaveBeenCalledTimes(1);
+
+    // 3. getAdStatus（verified -> executed）：单次查 adOps 与 getCityAdInfo
+    rig.state.adMode = 'ssv';
+    const beginSsv = await rig.trade.beginAd({ player: rig.player, purpose: 'video_money' });
+    await rig.trade.verifyAdCallback({
+      adGrantId: beginSsv.adGrantId,
+      playerId: rig.player.id,
+      transactionId: 'tx-reuse-1',
+      nowMs: rig.getNow(),
+    });
+    rig.spies.getAdMode.mockClear();
+    rig.spies.getCityAdInfo.mockClear();
+    const statusRes = await rig.trade.getAdStatus({
+      player: rig.player,
+      adGrantId: beginSsv.adGrantId,
+    });
+    expect(statusRes.status).toBe('executed');
+    expect(rig.spies.getAdMode).toHaveBeenCalledTimes(1);
+    expect(rig.spies.getCityAdInfo).toHaveBeenCalledTimes(1);
   });
 });

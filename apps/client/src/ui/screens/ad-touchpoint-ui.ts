@@ -1,6 +1,6 @@
 /** 激励视频与广告不可用直接领取触点（A1b / C1 / B6b / B4 / D8 / H1）的统一按钮文案与状态解析。 */
 
-import { BALANCE_CONFIG_V1 } from '@city-link/sim';
+import { getVideoMoneyFloor } from '@city-link/sim';
 import type {
   AdTouchpointViewState,
   RewardedAdController,
@@ -127,13 +127,6 @@ function resolveTouchpointButtonSpec(
   );
 }
 
-/** 读取指定等级的激励视频保底资金（整数分），供无服务端 `adRuntime` 时的回退展示。 */
-export function resolveVideoMoneyFloorFen(cityLevel: number): number {
-  const floors = BALANCE_CONFIG_V1.money.videoMoneyFloors;
-  const idx = Math.max(0, Math.min(floors.length - 1, Math.trunc(cityLevel) - 1));
-  return floors[idx] ?? 60_000;
-}
-
 /** 从控制器读取指定触点的视图快照；未注入控制器时返回 `null`。 */
 export function readAdTouchpointSnapshot(
   adController: RewardedAdController | null | undefined,
@@ -175,7 +168,7 @@ function readMoneyTouchpointContext(params: MoneyTouchpointParams): {
   readonly isVideoAvailable: boolean;
 } {
   const amountFen =
-    params.touchpoint?.state?.videoMoneyAmount ?? resolveVideoMoneyFloorFen(params.cityLevel);
+    params.touchpoint?.state?.videoMoneyAmount ?? getVideoMoneyFloor(params.cityLevel);
   return {
     moneyStr: formatCardMoney(amountFen),
     isVideoAvailable: params.touchpoint?.isVideoAvailable ?? true,

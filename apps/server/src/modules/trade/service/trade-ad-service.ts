@@ -423,28 +423,65 @@ export async function computeFreeGrantRemainingWithLimits(
   return remaining;
 }
 
-/** 组装下发给客户端的 `AdRuntime` 运行时配置与当日剩余次数。 */
+interface AdExecutionOutcome {
+  fields: ExecutionOutputFields;
+  verifiedTaxByClass?: TaxByClass;
+  level?: number;
+}
+
+function buildRuntimeInputWithCityMeta(
+  player: PlayerDoc,
+  nowMs: number,
+  meta?: { verifiedTaxByClass?: TaxByClass; level?: number },
+): GetAdRuntimeInput {
+  return {
+    playerId: player.id,
+    cityId: player.city_id,
+    nowMs,
+    ...(meta?.verifiedTaxByClass !== undefined
+      ? { verifiedTaxByClass: meta.verifiedTaxByClass }
+      : {}),
+    ...(meta?.level !== undefined ? { level: meta.level } : {}),
+  };
+}
+
+function fetchCityAdInfoIfNeeded(
+  deps: TradeAdServiceDeps,
+  input: GetAdRuntimeInput,
+): Promise<TradeAdCityInfo | null> {
+  const hasCityMeta = input.verifiedTaxByClass !== undefined && input.level !== undefined;
+  if (hasCityMeta || !input.cityId || !deps.adCity) {
+    return Promise.resolve(null);
+  }
+  return deps.adCity.getCityAdInfo(input.cityId);
+}
+
+function resolveRuntimeVideoMoneyAmount(
+  input: GetAdRuntimeInput,
+  fetchedCity: TradeAdCityInfo | null,
+): number | undefined {
+  if (input.verifiedTaxByClass !== undefined && input.level !== undefined) {
+    return computeVideoMoneyAmount(input.verifiedTaxByClass, input.level);
+  }
+  if (fetchedCity && !fetchedCity.isEndingOrEnded && fetchedCity.status === 'active') {
+    return computeVideoMoneyAmount(fetchedCity.verifiedTaxByClass, fetchedCity.level);
+  }
+  return undefined;
+}
+
+/** 组装下发给客户端的 `AdRuntime` 运行时配置与当日剩余次数，支持复用已读 ops 与城市税/等级。 */
 export async function loadAdRuntime(
   deps: TradeAdServiceDeps,
   input: GetAdRuntimeInput,
+  preloadedOps?: AdOpsSnapshot,
 ): Promise<AdRuntime> {
   const nowMs = input.nowMs ?? deps.now();
-  const ops = await loadAdOpsSnapshot(deps.adOps);
-  const freeGrantRemaining = await computeFreeGrantRemainingWithLimits(
-    deps.repository,
-    input.playerId,
-    nowMs,
-    ops.limits,
-  );
-  let videoMoneyAmount: number | undefined;
-  if (input.verifiedTaxByClass !== undefined && input.level !== undefined) {
-    videoMoneyAmount = computeVideoMoneyAmount(input.verifiedTaxByClass, input.level);
-  } else if (input.cityId && deps.adCity) {
-    const cityInfo = await deps.adCity.getCityAdInfo(input.cityId);
-    if (cityInfo && !cityInfo.isEndingOrEnded && cityInfo.status === 'active') {
-      videoMoneyAmount = computeVideoMoneyAmount(cityInfo.verifiedTaxByClass, cityInfo.level);
-    }
-  }
+  const ops = preloadedOps ?? (await loadAdOpsSnapshot(deps.adOps));
+  const [freeGrantRemaining, fetchedCity] = await Promise.all([
+    computeFreeGrantRemainingWithLimits(deps.repository, input.playerId, nowMs, ops.limits),
+    fetchCityAdInfoIfNeeded(deps, input),
+  ]);
+  const videoMoneyAmount = resolveRuntimeVideoMoneyAmount(input, fetchedCity);
   return {
     adMode: ops.adMode,
     freeGrantEnabled: ops.freeGrantEnabled,
@@ -594,6 +631,44 @@ async function ensureQuotaPrecheck(
   }
 }
 
+async function rerollSlotWithQuota(
+  deps: TradeAdServiceDeps,
+  params: {
+    player: PlayerDoc;
+    targetId: string;
+    viaAdGrantId: string | null;
+    consumeQuota: boolean;
+    limits: Readonly<Record<LimitedAdPurposeKey, number>>;
+    nowMs: number;
+  },
+): Promise<{ slotPreview: SlotPreviewResult; claimedFreeId: string | null }> {
+  const { player, targetId, viaAdGrantId, consumeQuota, limits, nowMs } = params;
+  if (consumeQuota) {
+    await ensureQuotaPrecheck(deps, player.id, 'reroll_slot', nowMs, limits);
+  }
+  const slotPreview = await performRerollViaWorld(deps, player, targetId, viaAdGrantId);
+  if (!consumeQuota) {
+    return { slotPreview, claimedFreeId: null };
+  }
+  const claimed = await deps.repository.claimFreeGrantSlot({
+    playerId: player.id,
+    cityId: '',
+    purpose: 'reroll_slot',
+    targetId,
+    date: formatBeijingDate(nowMs),
+    limit: limits.reroll_slot,
+  });
+  if (claimed.status === 'limit_reached') {
+    await deps.adWorld?.releaseSlotOfferHold?.(
+      player.id,
+      slotPreview.current.slotId,
+      slotPreview.current.offerId,
+    );
+    throw new AppError('AD_LIMIT_REACHED', '今日换位置次数已用完');
+  }
+  return { slotPreview, claimedFreeId: claimed.doc.id };
+}
+
 async function executeAdGrantReroll(
   deps: TradeAdServiceDeps,
   params: {
@@ -604,32 +679,16 @@ async function executeAdGrantReroll(
     limits: Readonly<Record<LimitedAdPurposeKey, number>>;
     nowMs: number;
   },
-): Promise<ExecutionOutputFields> {
+): Promise<AdExecutionOutcome> {
   const { player, grant, requireState, consumeQuota, limits, nowMs } = params;
-  if (consumeQuota) {
-    await ensureQuotaPrecheck(deps, player.id, 'reroll_slot', nowMs, limits);
-  }
-  const slotPreview = await performRerollViaWorld(deps, player, grant.target_id, grant.id);
-  let claimedFreeId: string | null = null;
-  if (consumeQuota) {
-    const claimed = await deps.repository.claimFreeGrantSlot({
-      playerId: player.id,
-      cityId: '',
-      purpose: 'reroll_slot',
-      targetId: grant.target_id,
-      date: formatBeijingDate(nowMs),
-      limit: limits.reroll_slot,
-    });
-    if (claimed.status === 'limit_reached') {
-      await deps.adWorld?.releaseSlotOfferHold?.(
-        player.id,
-        slotPreview.current.slotId,
-        slotPreview.current.offerId,
-      );
-      throw new AppError('AD_LIMIT_REACHED', '今日换位置次数已用完');
-    }
-    claimedFreeId = claimed.doc.id;
-  }
+  const { slotPreview, claimedFreeId } = await rerollSlotWithQuota(deps, {
+    player,
+    targetId: grant.target_id,
+    viaAdGrantId: grant.id,
+    consumeQuota,
+    limits,
+    nowMs,
+  });
 
   const txOutcome = await deps.repository.executeAdGrantTransaction({
     adGrantId: grant.id,
@@ -650,7 +709,7 @@ async function executeAdGrantReroll(
     if (claimedFreeId) await deps.repository.releaseFreeGrantSlot(claimedFreeId);
     throwForFailedTxStatus(txOutcome.status);
   }
-  return extractTxOutputFields(txOutcome, slotPreview);
+  return { fields: extractTxOutputFields(txOutcome, slotPreview) };
 }
 
 async function executeAdGrantEndCity(
@@ -661,7 +720,7 @@ async function executeAdGrantEndCity(
     requireState: 'verified' | 'pending';
     nowMs: number;
   },
-): Promise<ExecutionOutputFields> {
+): Promise<AdExecutionOutcome> {
   const cityInfo = await requireActiveCityInfo(deps, params.player.id, params.grant.city_id);
   if (!deps.adOps) {
     throw new AppError('INTERNAL', '运营任务服务未配置');
@@ -677,7 +736,50 @@ async function executeAdGrantEndCity(
     cityEndEnqueued: true,
   });
   if (outcome.status !== 'executed') throwForFailedTxStatus(outcome.status);
-  return extractTxOutputFields(outcome);
+  return {
+    fields: extractTxOutputFields(outcome),
+    verifiedTaxByClass: cityInfo.verifiedTaxByClass,
+    level: cityInfo.level,
+  };
+}
+
+function buildStandardAdOutcome(
+  txOutcome: Extract<ExecuteAdGrantTxResult, { status: 'executed' }>,
+  resolved: ResolvedTarget,
+): AdExecutionOutcome {
+  return {
+    fields: extractTxOutputFields(txOutcome),
+    ...(resolved.verifiedTaxByClass !== undefined
+      ? { verifiedTaxByClass: resolved.verifiedTaxByClass }
+      : {}),
+    ...(resolved.level !== undefined ? { level: resolved.level } : {}),
+  };
+}
+
+async function claimStandardAdQuotaIfNeeded(
+  deps: TradeAdServiceDeps,
+  params: {
+    playerId: string;
+    grant: AdGrantDoc;
+    resolved: ResolvedTarget;
+    consumeQuota: boolean;
+    limits: Readonly<Record<LimitedAdPurposeKey, number>>;
+    nowMs: number;
+  },
+): Promise<string | null> {
+  if (!params.consumeQuota || params.grant.purpose === 'end_city') return null;
+  const claimed = await deps.repository.claimFreeGrantSlot({
+    playerId: params.playerId,
+    cityId: params.resolved.cityId,
+    purpose: params.grant.purpose,
+    targetId: params.resolved.targetId,
+    date: formatBeijingDate(params.nowMs),
+    limit: params.limits[params.grant.purpose],
+  });
+  if (claimed.status === 'limit_reached') {
+    throw new AppError('AD_LIMIT_REACHED', '今日该用途次数已用完');
+  }
+  return claimed.doc.id;
 }
 
 async function executeAdGrantStandard(
@@ -690,7 +792,7 @@ async function executeAdGrantStandard(
     limits: Readonly<Record<LimitedAdPurposeKey, number>>;
     nowMs: number;
   },
-): Promise<ExecutionOutputFields> {
+): Promise<AdExecutionOutcome> {
   const { player, grant, requireState, consumeQuota, limits, nowMs } = params;
   const resolved = await validateAndResolveTarget(deps, {
     player,
@@ -698,22 +800,14 @@ async function executeAdGrantStandard(
     cityId: grant.city_id || undefined,
     targetId: grant.target_id,
   });
-
-  let claimedFreeId: string | null = null;
-  if (consumeQuota && grant.purpose !== 'end_city') {
-    const claimed = await deps.repository.claimFreeGrantSlot({
-      playerId: player.id,
-      cityId: resolved.cityId,
-      purpose: grant.purpose,
-      targetId: resolved.targetId,
-      date: formatBeijingDate(nowMs),
-      limit: limits[grant.purpose],
-    });
-    if (claimed.status === 'limit_reached') {
-      throw new AppError('AD_LIMIT_REACHED', '今日该用途次数已用完');
-    }
-    claimedFreeId = claimed.doc.id;
-  }
+  const claimedFreeId = await claimStandardAdQuotaIfNeeded(deps, {
+    playerId: player.id,
+    grant,
+    resolved,
+    consumeQuota,
+    limits,
+    nowMs,
+  });
 
   const outcome = await deps.repository.executeAdGrantTransaction({
     adGrantId: grant.id,
@@ -732,7 +826,7 @@ async function executeAdGrantStandard(
     if (claimedFreeId) await deps.repository.releaseFreeGrantSlot(claimedFreeId);
     throwForFailedTxStatus(outcome.status);
   }
-  return extractTxOutputFields(outcome);
+  return buildStandardAdOutcome(outcome, resolved);
 }
 
 async function executeAdGrantByPurpose(
@@ -745,7 +839,7 @@ async function executeAdGrantByPurpose(
     limits: Readonly<Record<LimitedAdPurposeKey, number>>;
     nowMs: number;
   },
-): Promise<ExecutionOutputFields> {
+): Promise<AdExecutionOutcome> {
   if (params.grant.purpose === 'reroll_slot') {
     return executeAdGrantReroll(deps, params);
   }
@@ -781,11 +875,11 @@ export async function executeCompleteAd(
 
   const ops = await loadAdOpsSnapshot(deps.adOps);
   if (ops.adMode === 'ssv' && grant.state === 'pending') {
-    const adRuntime = await loadAdRuntime(deps, {
-      playerId: input.player.id,
-      cityId: input.player.city_id,
-      nowMs,
-    });
+    const adRuntime = await loadAdRuntime(
+      deps,
+      buildRuntimeInputWithCityMeta(input.player, nowMs),
+      ops,
+    );
     return {
       serverTime: nowMs,
       status: 'pending',
@@ -798,7 +892,7 @@ export async function executeCompleteAd(
 
   const isFallbackPending = ops.adMode === 'fallback' && grant.state === 'pending';
   if (isFallbackPending) assertPurposeEnabled(grant.purpose, ops.disabledPurposes);
-  const fields = await executeAdGrantByPurpose(deps, {
+  const outcome = await executeAdGrantByPurpose(deps, {
     player: input.player,
     grant,
     requireState: grant.state === 'verified' ? 'verified' : 'pending',
@@ -806,18 +900,18 @@ export async function executeCompleteAd(
     limits: ops.limits,
     nowMs,
   });
-  const adRuntime = await loadAdRuntime(deps, {
-    playerId: input.player.id,
-    cityId: input.player.city_id,
-    nowMs,
-  });
+  const adRuntime = await loadAdRuntime(
+    deps,
+    buildRuntimeInputWithCityMeta(input.player, nowMs, outcome),
+    ops,
+  );
   return {
     serverTime: nowMs,
     status: 'executed',
     adGrantId: grant.id,
     purpose: grant.purpose,
     targetId: grant.target_id,
-    ...fields,
+    ...outcome.fields,
     adRuntime,
   };
 }
@@ -843,25 +937,18 @@ async function runFreeClaimReroll(
     nowMs: number;
   },
 ): Promise<{ freeGrantId: string; fields: ExecutionOutputFields }> {
-  await ensureQuotaPrecheck(deps, params.player.id, 'reroll_slot', params.nowMs, params.limits);
-  const slotPreview = await performRerollViaWorld(deps, params.player, params.targetId, null);
-  const claimed = await deps.repository.claimFreeGrantSlot({
-    playerId: params.player.id,
-    cityId: '',
-    purpose: 'reroll_slot',
+  const { slotPreview, claimedFreeId } = await rerollSlotWithQuota(deps, {
+    player: params.player,
     targetId: params.targetId,
-    date: formatBeijingDate(params.nowMs),
-    limit: params.limits.reroll_slot,
+    viaAdGrantId: null,
+    consumeQuota: true,
+    limits: params.limits,
+    nowMs: params.nowMs,
   });
-  if (claimed.status === 'limit_reached') {
-    await deps.adWorld?.releaseSlotOfferHold?.(
-      params.player.id,
-      slotPreview.current.slotId,
-      slotPreview.current.offerId,
-    );
-    throw new AppError('AD_LIMIT_REACHED', '今日换位置次数已用完');
+  if (!claimedFreeId) {
+    throw new AppError('INTERNAL', '未能分配换位置直接领取配额');
   }
-  return { freeGrantId: claimed.doc.id, fields: { slotPreview } };
+  return { freeGrantId: claimedFreeId, fields: { slotPreview } };
 }
 
 async function runFreeClaimCreditPurpose(
@@ -984,11 +1071,11 @@ export async function executeFreeClaimAd(
     limits: ops.limits,
     nowMs,
   });
-  const adRuntime = await loadAdRuntime(deps, {
-    playerId: input.player.id,
-    cityId: input.player.city_id,
-    nowMs,
-  });
+  const adRuntime = await loadAdRuntime(
+    deps,
+    buildRuntimeInputWithCityMeta(input.player, nowMs, resolved),
+    ops,
+  );
   return {
     serverTime: nowMs,
     freeGrantId,
@@ -1013,6 +1100,8 @@ export async function executeGetAdStatus(
 
   let status: AdStatusResult['status'];
   let fields: ExecutionOutputFields = {};
+  let preloadedOps: AdOpsSnapshot | undefined;
+  let cityMeta: { verifiedTaxByClass?: TaxByClass; level?: number } | undefined;
   if (grant.state === 'cancelled') {
     status = 'expired';
   } else if (grant.state === 'pending') {
@@ -1021,23 +1110,25 @@ export async function executeGetAdStatus(
     status = 'executed';
     fields = extractStoredGrantSummary(grant);
   } else {
-    const ops = await loadAdOpsSnapshot(deps.adOps);
-    fields = await executeAdGrantByPurpose(deps, {
+    preloadedOps = await loadAdOpsSnapshot(deps.adOps);
+    const outcome = await executeAdGrantByPurpose(deps, {
       player: input.player,
       grant,
       requireState: 'verified',
       consumeQuota: false,
-      limits: ops.limits,
+      limits: preloadedOps.limits,
       nowMs,
     });
+    fields = outcome.fields;
+    cityMeta = outcome;
     status = 'executed';
   }
 
-  const adRuntime = await loadAdRuntime(deps, {
-    playerId: input.player.id,
-    cityId: input.player.city_id,
-    nowMs,
-  });
+  const adRuntime = await loadAdRuntime(
+    deps,
+    buildRuntimeInputWithCityMeta(input.player, nowMs, cityMeta),
+    preloadedOps,
+  );
   return {
     serverTime: nowMs,
     status,

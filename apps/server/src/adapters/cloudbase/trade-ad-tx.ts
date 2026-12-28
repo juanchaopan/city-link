@@ -13,7 +13,6 @@ import {
 } from '../../modules/shared';
 import type {
   AdGrantDoc,
-  AdGrantResultPayload,
   CitySyncGuard,
   ClaimFreeGrantSlotInput,
   ClaimFreeGrantSlotResult,
@@ -31,6 +30,13 @@ import type {
   VerifyAdGrantByCallbackInput,
   VerifyAdGrantResult,
 } from '../../modules/trade/repository/trade-repository';
+import {
+  type AdPurposeEffectResult,
+  buildExecutedAdGrantTxResult,
+  buildExecutedFreeGrantTxResult,
+  checkAdGrantExecutable,
+  classifyExistingTxAdGrant,
+} from '../trade-ad-shared';
 import {
   CLOUDBASE_MAX_LIMIT,
   fromStoredDoc,
@@ -255,16 +261,6 @@ export async function findAdGrantByTransactionIdInCloudbase(
   return first ? fromStoredDoc(first) : null;
 }
 
-function classifyExistingTxGrant(
-  existingByTx: AdGrantDoc,
-  input: VerifyAdGrantByCallbackInput,
-): VerifyAdGrantResult {
-  if (existingByTx.id === input.adGrantId && existingByTx.player_id === input.playerId) {
-    return { status: 'already_verified', adGrant: existingByTx };
-  }
-  return { status: 'rejected', reason: 'transaction_conflict' };
-}
-
 async function resolveVerifyRaceConflict(
   db: CloudbaseDatabase,
   input: VerifyAdGrantByCallbackInput,
@@ -310,7 +306,7 @@ async function attemptConditionalVerifyInCloudbase(
     if (!isDuplicateKeyOrConflictError(error)) throw error;
     const dup = await findAdGrantByTransactionIdInCloudbase(db, input.transactionId);
     return dup
-      ? classifyExistingTxGrant(dup, input)
+      ? classifyExistingTxAdGrant(dup, input)
       : { status: 'rejected', reason: 'transaction_conflict' };
   }
 }
@@ -321,7 +317,7 @@ export async function verifyAdGrantByCallbackInCloudbase(
   input: VerifyAdGrantByCallbackInput,
 ): Promise<VerifyAdGrantResult> {
   const existingByTx = await findAdGrantByTransactionIdInCloudbase(db, input.transactionId);
-  if (existingByTx) return classifyExistingTxGrant(existingByTx, input);
+  if (existingByTx) return classifyExistingTxAdGrant(existingByTx, input);
 
   const raw = await getDocOrNull<StoredDoc<AdGrantDoc>>(
     db.collection('ad_grant').doc(input.adGrantId),
@@ -422,17 +418,6 @@ export async function claimFreeGrantSlotInCloudbase(
   return { status: 'limit_reached' };
 }
 
-interface CloudbasePurposeEffect {
-  status: 'executed' | 'already_consumed' | 'invalid_target' | 'city_ended';
-  resultPayload?: AdGrantResultPayload;
-  credit?: CreditDoc;
-  extraCredit?: CreditDoc;
-  mail?: ServerMailDoc;
-  mailVersion?: number;
-  offlineDoubled?: boolean;
-  offlineExtended?: boolean;
-}
-
 function buildMailResolvedPatch(mail: StoredMailRecord, nowMs: number, mailExpiresAt: number) {
   return {
     resolved_at: mail.resolved_at ?? nowMs,
@@ -453,7 +438,7 @@ async function applyDoubleLevelRewardWriteInTx(
     gameDate: number;
     mailExpiresAt: number;
   },
-): Promise<CloudbasePurposeEffect> {
+): Promise<AdPurposeEffectResult> {
   const nextMailVersion = (params.activeInbox?.mail_version ?? 0) + 1;
   const credits = await insertCreditsBatchInTx(tx, {
     cityId: params.activeCityId,
@@ -500,7 +485,7 @@ async function runDoubleLevelRewardInTx(
     gameDate: number;
     mailExpiresAt: number;
   },
-): Promise<CloudbasePurposeEffect> {
+): Promise<AdPurposeEffectResult> {
   const [reward, mail] = await Promise.all([
     getDocOrNull<StoredDoc<RewardDoc>>(tx.collection('reward').doc(params.mailId)),
     getDocOrNull<StoredMailRecord>(tx.collection('mail').doc(params.mailId)),
@@ -531,7 +516,7 @@ async function runDoubleLevelRewardInTx(
 async function runDoubleOfflineInTx(
   tx: CloudbaseTransaction,
   params: { cityId: string; offlineClaimId: string; nowMs: number; gameDate: number },
-): Promise<CloudbasePurposeEffect> {
+): Promise<AdPurposeEffectResult> {
   if (!(await isActiveCityInTx(tx, params.cityId))) return { status: 'city_ended' };
   const claim = await getDocOrNull<StoredDoc<OfflineClaimDoc>>(
     tx.collection('offline_claim').doc(params.offlineClaimId),
@@ -563,7 +548,7 @@ async function runDoubleOfflineInTx(
 async function runExtendOfflineInTx(
   tx: CloudbaseTransaction,
   params: { cityId: string; offlineClaimId: string; nowMs: number; gameDate: number },
-): Promise<CloudbasePurposeEffect> {
+): Promise<AdPurposeEffectResult> {
   if (!(await isActiveCityInTx(tx, params.cityId))) return { status: 'city_ended' };
   const claim = await getDocOrNull<StoredDoc<OfflineClaimDoc>>(
     tx.collection('offline_claim').doc(params.offlineClaimId),
@@ -608,7 +593,7 @@ async function runCreditPurposeInTx(
     mailExpiresAt: number;
     creditAmount?: number;
   },
-): Promise<CloudbasePurposeEffect> {
+): Promise<AdPurposeEffectResult> {
   if (params.purpose === 'video_money') {
     if (!(await isActiveCityInTx(tx, params.cityId))) return { status: 'city_ended' };
     const creditRes = await insertCreditInCloudbaseTx(tx, {
@@ -654,7 +639,7 @@ async function runGrantPurposeInTx(
   tx: CloudbaseTransaction,
   grant: StoredDoc<AdGrantDoc>,
   input: ExecuteAdGrantTxInput,
-): Promise<CloudbasePurposeEffect> {
+): Promise<AdPurposeEffectResult> {
   if (
     grant.purpose === 'reroll_slot' ||
     grant.purpose === 'speed_up_construction' ||
@@ -682,49 +667,6 @@ async function runGrantPurposeInTx(
   });
 }
 
-function checkStoredGrantEligible(
-  grant: StoredDoc<AdGrantDoc> | null,
-  input: ExecuteAdGrantTxInput,
-): 'ok' | 'skipped' | 'already_consumed' {
-  if (!grant) return 'skipped';
-  if (grant.state === 'executed') return 'already_consumed';
-  if (grant.state !== (input.requireState ?? 'verified')) return 'skipped';
-  if (input.playerId !== undefined && grant.player_id !== input.playerId) return 'skipped';
-  const cityBound = grant.purpose !== 'reroll_slot' && grant.purpose !== 'double_level_reward';
-  if (cityBound && grant.city_id !== input.cityId) return 'skipped';
-  return 'ok';
-}
-
-function buildExecutedAdGrantOutput(
-  grant: StoredDoc<AdGrantDoc>,
-  effect: CloudbasePurposeEffect,
-  payload: AdGrantResultPayload,
-  nowMs: number,
-): Extract<ExecuteAdGrantTxResult, { status: 'executed' }> {
-  const out: Extract<ExecuteAdGrantTxResult, { status: 'executed' }> = {
-    status: 'executed',
-    adGrant: { ...fromStoredDoc(grant), state: 'executed', executed_at: nowMs, result: payload },
-  };
-  if (effect.credit) out.credit = effect.credit;
-  if (effect.extraCredit) out.extraCredit = effect.extraCredit;
-  if (effect.mail) out.mail = effect.mail;
-  if (effect.mailVersion !== undefined) out.mailVersion = effect.mailVersion;
-  return out;
-}
-
-function buildExecutedFreeGrantOutput(
-  effect: CloudbasePurposeEffect,
-): Extract<ExecuteFreeGrantTxResult, { status: 'executed' }> {
-  const out: Extract<ExecuteFreeGrantTxResult, { status: 'executed' }> = { status: 'executed' };
-  if (effect.credit) out.credit = effect.credit;
-  if (effect.extraCredit) out.extraCredit = effect.extraCredit;
-  if (effect.mail) out.mail = effect.mail;
-  if (effect.mailVersion !== undefined) out.mailVersion = effect.mailVersion;
-  if (effect.offlineDoubled !== undefined) out.offlineDoubled = effect.offlineDoubled;
-  if (effect.offlineExtended !== undefined) out.offlineExtended = effect.offlineExtended;
-  return out;
-}
-
 /** 云数据库原子执行单条 ad_grant（覆盖全部 7 种用途）。 */
 export async function executeAdGrantInCloudbase(
   db: CloudbaseDatabase,
@@ -738,7 +680,7 @@ export async function executeAdGrantInCloudbase(
       const grant = await getDocOrNull<StoredDoc<AdGrantDoc>>(
         tx.collection('ad_grant').doc(input.adGrantId),
       );
-      const check = checkStoredGrantEligible(grant, input);
+      const check = checkAdGrantExecutable(grant, input);
       if (check !== 'ok' || !grant) {
         return { status: check === 'already_consumed' ? 'already_consumed' : 'skipped' } as const;
       }
@@ -750,7 +692,10 @@ export async function executeAdGrantInCloudbase(
         .collection('ad_grant')
         .doc(input.adGrantId)
         .update({ data: { state: 'executed', executed_at: input.nowMs, result: payload } });
-      return buildExecutedAdGrantOutput(grant, effect, payload, input.nowMs);
+      return buildExecutedAdGrantTxResult(
+        { ...fromStoredDoc(grant), state: 'executed', executed_at: input.nowMs, result: payload },
+        effect,
+      );
     }),
   );
 }
@@ -775,7 +720,7 @@ export async function executeFreeGrantPurposeInCloudbase(
         creditAmount: input.creditAmount,
       });
       if (effect.status !== 'executed') return { status: effect.status };
-      return buildExecutedFreeGrantOutput(effect);
+      return buildExecutedFreeGrantTxResult(effect);
     }),
   );
 }

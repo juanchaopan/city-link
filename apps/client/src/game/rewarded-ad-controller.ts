@@ -17,7 +17,7 @@ import type {
   PendingCredit,
   SlotPreviewResult,
 } from '@city-link/protocol';
-import { BALANCE_CONFIG_V1, clampInt } from '@city-link/sim';
+import { getDefaultFreeGrantLimits, getVideoMoneyFloor } from '@city-link/sim';
 import {
   formatUserFacingError,
   type GameClient,
@@ -231,14 +231,7 @@ interface ControllerRuntime {
   readonly listeners: Set<() => void>;
 }
 
-const DEFAULT_FREE_GRANT_LIMITS: Readonly<Record<string, number>> = {
-  video_money: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.videoMoney,
-  speed_up_construction: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.speedUpConstruction,
-  reroll_slot: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.rerollSlot,
-  double_offline: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.doubleOffline,
-  extend_offline: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.extendOffline,
-  double_level_reward: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.doubleLevelUpReward,
-};
+const DEFAULT_FREE_GRANT_LIMITS: Readonly<Record<string, number>> = getDefaultFreeGrantLimits();
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -275,15 +268,8 @@ function emitChange(rt: ControllerRuntime): void {
   }
 }
 
-function resolveFallbackVideoMoneyFloor(cityLevel?: number): number {
-  const floors = BALANCE_CONFIG_V1.money.videoMoneyFloors;
-  const level = cityLevel ?? 1;
-  const idx = clampInt(Math.trunc(level) - 1, 0, floors.length - 1);
-  return floors[idx] ?? 0;
-}
-
 function resolveVideoMoneyDisplayAmount(rt: ControllerRuntime, cityLevel?: number): number {
-  return rt.adRuntime.videoMoneyAmount ?? resolveFallbackVideoMoneyFloor(cityLevel);
+  return rt.adRuntime.videoMoneyAmount ?? getVideoMoneyFloor(cityLevel ?? 1);
 }
 
 function getDailyQuota(
@@ -670,7 +656,7 @@ async function pollSsvUntilSettled(
   return { status: 'pending_timeout', purpose: wait.purpose, adGrantId: wait.adGrantId };
 }
 
-async function awaitSsvConfirmation(
+async function completeAndAwaitConfirmation(
   rt: ControllerRuntime,
   begin: AdBeginResult,
   startedAtMs: number,
@@ -722,15 +708,7 @@ async function handleVideoCompleted(
       phase: 'pending',
     });
   }
-  if (begin.adMode === 'ssv') {
-    return awaitSsvConfirmation(rt, begin, startedAtMs);
-  }
-  const completeRes = await rt.options.client.adComplete(begin.adGrantId);
-  if (isCityEndedFlagSet(rt)) return handleCityEndedDuringFlow(rt, input.purpose);
-  if (completeRes.status === 'executed') {
-    return finishExecutedVideoGrant(rt, completeRes);
-  }
-  return awaitSsvConfirmation(rt, begin, startedAtMs);
+  return completeAndAwaitConfirmation(rt, begin, startedAtMs);
 }
 
 async function executeVideoFlow(

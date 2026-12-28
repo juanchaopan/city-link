@@ -15,10 +15,11 @@ import {
   computeMaintenanceByCategory,
   computeOfflineExtendTax,
   computeVideoMoneyAmount,
-  computeVideoMoneyXpIncome,
+  getDefaultFreeGrantLimits,
   getHourlyLedgerEntryExpense,
   getHourlyLedgerEntryIncome,
   getHourlyLedgerEntryNet,
+  getVideoMoneyFloor,
   hasActiveCityHall,
   listMaintenanceObjectContributions,
   normalizeTaxRateByClass,
@@ -482,17 +483,28 @@ describe('economy: 视频资金与离线延长纯整数计算', () => {
     expect(computeVideoMoneyAmount(zeroTax, 99)).toBe(BALANCE_CONFIG_V1.money.videoMoneyFloors[9]);
   });
 
-  it('computeVideoMoneyXpIncome 与 computeEligibleXpMoney 口径完全一致', () => {
+  it('getVideoMoneyFloor、getDefaultFreeGrantLimits 与 computeEligibleXpMoney 口径一致', () => {
     for (let level = 1; level <= 10; level++) {
       const floor = BALANCE_CONFIG_V1.money.videoMoneyFloors[level - 1] ?? 0;
+      expect(getVideoMoneyFloor(level)).toBe(floor);
       for (const amount of [-100, 0, floor - 1, floor, floor + 1, floor + 500_000]) {
-        expect(computeVideoMoneyXpIncome(amount, level)).toBe(
-          computeEligibleXpMoney('ad_money', amount, level),
-        );
+        const expected = Math.max(0, amount - floor);
+        expect(computeEligibleXpMoney('ad_money', amount, level)).toBe(expected);
+        expect(computeEligibleXpMoney('free_grant', amount, level)).toBe(expected);
       }
     }
-    expect(computeVideoMoneyXpIncome(1_500_000, 1)).toBe(300_000);
-    expect(computeVideoMoneyXpIncome(1_200_000, 1)).toBe(0);
+    expect(getVideoMoneyFloor(0)).toBe(BALANCE_CONFIG_V1.money.videoMoneyFloors[0]);
+    expect(getVideoMoneyFloor(99)).toBe(BALANCE_CONFIG_V1.money.videoMoneyFloors[9]);
+    expect(computeEligibleXpMoney('ad_money', 1_500_000, 1)).toBe(300_000);
+    expect(computeEligibleXpMoney('ad_money', 1_200_000, 1)).toBe(0);
+    expect(getDefaultFreeGrantLimits()).toEqual({
+      video_money: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.videoMoney,
+      speed_up_construction: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.speedUpConstruction,
+      reroll_slot: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.rerollSlot,
+      double_offline: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.doubleOffline,
+      extend_offline: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.extendOffline,
+      double_level_reward: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.doubleLevelUpReward,
+    });
   });
 
   it('computeOfflineExtendTax 覆盖整除、逐类向下取整、0/负边界与大数防溢出', () => {
