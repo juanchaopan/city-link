@@ -56,11 +56,20 @@ function ceremony(a, level, items, mail) {
   return { lv, unl, tip, tiles: unl.querySelectorAll('span.emo'), em: document.querySelector('.emblem').getBoundingClientRect() };
 }
 
-const moment = (a, body) => {
+const moment = (a, body, title = '欢迎回来') => {
   base(a);
   a.add('<div class="dim"></div>');
-  return a.panel('moment', '欢迎回来', body);
+  return a.panel('moment', title, body);
 };
+/** 金币从屏幕中间的 fromY 高度飞进资金格，返回资金格的位置。 */
+function flyCoins(a, fromY) {
+  const cap = document.querySelector('.cap.money').getBoundingClientRect();
+  const rise = fromY - cap.bottom;
+  a.svg(`<path d="M195 ${fromY} C150 ${fromY - rise * 0.33} 120 ${fromY - rise * 0.6} ${cap.left + 40} ${cap.bottom + 6}" fill="none" stroke="#fff3b0" stroke-width="3" stroke-dasharray="2 8" stroke-linecap="round"/>`);
+  for (const [x, up, size] of [[186, 0.1, 26], [150, 0.36, 22], [124, 0.62, 20], [cap.left + 46, 0.93, 16]]) a.add(`<div class="emo" style="position:absolute;left:${x}px;top:${fromY - rise * up}px;font-size:${size}px;filter:drop-shadow(0 0 6px #ffe48a)">🪙</div>`);
+  return cap;
+}
+
 const AWAY_LONG = '<div class="mtx emo">离开了 9 时 30 分　<span class="chipcity">🧊 只补算 8 小时</span></div>';
 const TOLL_PAID = '<div class="mtx emo" style="margin-top:8px">🚚 过路费 +¥420 已到账</div>';
 /** 翻倍的章：好事用金色底、深棕字，和看视频按钮同一组金色。 */
@@ -271,9 +280,9 @@ export const START = [
   {
     id: 'B2', title: '打开游戏：离线收益', from: '打开游戏，离开超过 10 分钟（离线补算的进度条走完以后）',
     query: MAIN,
-    notes: ['离开了多久；离开超过 8 小时时画出冻结的小图标：只补算 8 小时', '离线期间的税，数字从零往上滚；下面小一号灰字是维护费', '过路费单列，已经在结算时到账，不翻倍', '看视频翻倍（只能一次）', '看视频延长补算几小时（只能一次）；离开不到 8 小时没有这个按钮（B2b）', '收下（绿色）→ B1；离线期间升了星的楼在地图上一起闪一下；这时顺便请求订阅授权（B5）'],
+    notes: ['离开了多久；离开超过 8 小时时画出冻结的小图标：只补算 8 小时', '离线期间的税，数字从零往上滚；下面小一号灰字是维护费', '过路费单列，已经在结算时到账，不翻倍', '看视频翻倍（只能一次）', '看视频延长（只能一次）：按钮写实际能多补的时间，最多 4 小时；离开不到 8 小时没有这个按钮（B2b）', '收下（绿色）→ B2f；没点收下就关掉游戏，下次打开再出这张卡片'],
     draw(a) {
-      const m = moment(a, `${AWAY_LONG}<div class="chest emo">💰</div><div class="big">¥3,640</div><div class="sub2">维护费 −¥1,120</div>${TOLL_PAID}<div style="display:flex;gap:8px;margin-top:14px">${a.btn('翻倍', 'wide', true)}${a.btn('延长 2 小时', 'wide', true)}</div><div style="margin-top:10px">${a.btn('收下', 'green wide')}</div>`);
+      const m = moment(a, `${AWAY_LONG}<div class="chest emo">💰</div><div class="big">¥3,640</div><div class="sub2">维护费 −¥1,120</div>${TOLL_PAID}<div style="display:flex;gap:8px;margin-top:14px">${a.btn('翻倍', 'wide', true)}${a.btn('延长 1 时 30 分', 'wide', true)}</div><div style="margin-top:10px">${a.btn('收下', 'green wide')}</div>`);
       const txt = m.querySelectorAll('.mtx');
       const chip = txt[0].querySelector('.chipcity');
       a.coAt(1, chip, chip.offsetWidth + 4, -8);
@@ -283,6 +292,21 @@ export const START = [
       a.coAt(4, bs[0], 6, 6);
       a.coAt(5, bs[1], 6, 6);
       a.coAt(6, bs[2], 20, 8);
+    },
+  },
+  {
+    id: 'B2a', title: '离线补算：进度条', from: '打开游戏，离开超过 10 分钟；城市已经画出来，还没补完',
+    query: MAIN,
+    notes: ['顶部一条进度条，写“城市正在赶上来”和百分比；走完就消失，再出 B2', '这时只能看：可以拖地图、缩放，底部三个按钮、信封和我的城市都变灰，点楼没有反应', '资金停在离开时的数', '满城离开 8 小时，中端手机 5 秒内走完；离开不久的一闪而过'],
+    draw(a) {
+      base(a);
+      const cap = document.querySelector('.cap.money').getBoundingClientRect();
+      for (const el of document.querySelectorAll('.db, .topright .sq')) el.style.filter = 'grayscale(1) brightness(.72)';
+      const bar = a.add(`<div style="position:absolute;left:12px;right:62px;top:${cap.bottom + 10}px;padding:7px 12px 9px;border-radius:14px;border:2px solid #c9973a;background:linear-gradient(#1d5566,#13303d);box-shadow:0 3px 8px rgba(0,0,0,.35)"><div style="display:flex;justify-content:space-between;color:#fff3d1;font-weight:900;font-size:14px;margin-bottom:5px"><span class="emo">⏳ 城市正在赶上来</span><span>62%</span></div><div style="height:12px;border-radius:7px;background:#0b1f28;border:1.5px solid #4d7f8f;overflow:hidden"><div style="width:62%;height:100%;background:linear-gradient(#ffe48a,#f2b62f 60%,#d18c12)"></div></div></div>`);
+      a.coAt(1, bar, bar.offsetWidth - 6, 6);
+      a.coAt(2, document.querySelector('.db.build'), 4, 10);
+      a.coAt(3, document.querySelector('.cap.money'), 60, -8);
+      a.co(4, 195, 480);
     },
   },
   {
@@ -303,7 +327,7 @@ export const START = [
     query: MAIN,
     notes: ['税滚到两倍，旁边盖一个金色的“×2”章', '维护费是手机真正扣掉的钱，翻倍时不变', '翻倍只能一次：翻倍按钮消失', '过路费不翻倍', '延长还在，可以再看一次；延长出来的税也自动翻倍', '收下 → B1'],
     draw(a) {
-      const m = moment(a, `${AWAY_LONG}<div class="chest emo">💰</div><div class="big" style="position:relative;display:inline-block">¥7,280${DOUBLE_STAMP}</div><div class="sub2">维护费 −¥1,120</div>${TOLL_PAID}<div style="margin-top:14px">${a.btn('延长 2 小时', 'wide', true)}</div><div style="margin-top:10px">${a.btn('收下', 'green wide')}</div>`);
+      const m = moment(a, `${AWAY_LONG}<div class="chest emo">💰</div><div class="big" style="position:relative;display:inline-block">¥7,280${DOUBLE_STAMP}</div><div class="sub2">维护费 −¥1,120</div>${TOLL_PAID}<div style="margin-top:14px">${a.btn('延长 1 时 30 分', 'wide', true)}</div><div style="margin-top:10px">${a.btn('收下', 'green wide')}</div>`);
       const bs = m.querySelectorAll('.btn');
       const sub = m.querySelector('.sub2');
       const txt = m.querySelectorAll('.mtx');
@@ -320,13 +344,40 @@ export const START = [
     query: MAIN,
     notes: ['看视频的按钮变成直接领取：不带 ▶，写今天还剩几次', '次数用完变灰；次数和金额在运营配置里，广告恢复后变回看视频', '按钮点下变转圈，不能连点（虚线框）', '收下 → B1'],
     draw(a) {
-      const m = moment(a, `${AWAY_LONG}<div class="chest emo">💰</div><div class="big">¥3,640</div><div class="sub2">维护费 −¥1,120</div>${TOLL_PAID}<div style="display:grid;gap:8px;margin-top:14px">${a.btn('直接翻倍 <span class="cnt">今天还剩 2 次</span>', 'wide')}${a.btn('直接延长 2 小时 <span class="cnt">今天还剩 0 次</span>', 'gray wide off')}</div><div style="margin-top:10px">${a.btn('收下', 'green wide')}</div>`);
+      const m = moment(a, `${AWAY_LONG}<div class="chest emo">💰</div><div class="big">¥3,640</div><div class="sub2">维护费 −¥1,120</div>${TOLL_PAID}<div style="display:grid;gap:8px;margin-top:14px">${a.btn('直接翻倍 <span class="cnt">今天还剩 2 次</span>', 'wide')}${a.btn('直接延长 1 时 30 分 <span class="cnt">今天还剩 0 次</span>', 'gray wide off')}</div><div style="margin-top:10px">${a.btn('收下', 'green wide')}</div>`);
       const bs = m.querySelectorAll('.btn');
       a.coAt(1, bs[0], 6, 6);
       a.coAt(2, bs[1], 6, 6);
       const st = states(a, '点下以后', [['等回应', a.btn(`${ICON.spinner} 直接翻倍`, '')]], 'left:40px;right:40px;bottom:60px');
       a.coAt(3, st, st.offsetWidth - 20, 0);
       a.coAt(4, bs[2], 20, 8);
+    },
+  },
+  {
+    id: 'B2e', title: '离线收益：玩着断了网', from: '游戏一直开着，断网超过 10 分钟，重新连上以后第一次同步',
+    query: MAIN,
+    notes: ['标题换成“网络恢复了”，第一行写断了多久；其余和 B2、B2b 一样', '等没有浮层、没在画东西时才出', '断网这段时间手机上记的税和维护费整段换成这里的数'],
+    draw(a) {
+      const m = moment(a, `<div class="mtx">断网了 20 分</div><div class="chest emo">💰</div><div class="big">¥152</div><div class="sub2">维护费 −¥47</div><div style="margin-top:14px">${a.btn('翻倍', 'wide', true)}</div><div style="margin-top:10px">${a.btn('收下', 'green wide')}</div>`, '网络恢复了');
+      const away = m.querySelector('.mtx');
+      a.coAt(1, away, away.offsetWidth / 2 + 70, 8);
+      a.co(2, 195, 150);
+      a.coAt(3, m.querySelector('.big'), m.offsetWidth / 2 + 90, 24);
+    },
+  },
+  {
+    id: 'B2f', title: '离线收益：点了收下', from: 'B2 点“收下”',
+    query: MAIN,
+    notes: ['金币从卡片的位置飞进资金，旁边飘出这次到账的净额：税（含翻倍、延长）加过路费，减维护费', '资金从离开时的数滚到新的数', '离开期间升了星的楼一起闪一下', '金币飞完请求订阅授权（B5）'],
+    draw(a) {
+      base(a);
+      const cap = flyCoins(a, 480);
+      const gain = a.add(`<div style="position:absolute;left:${cap.left + 70}px;top:${cap.bottom + 30}px;font-weight:900;font-size:16px;color:#ffe48a;text-shadow:0 0 3px #4a2c00,0 2px 0 #4a2c00">+¥2,940</div>`);
+      for (const [x, y] of [[96, 330], [232, 268], [300, 402], [70, 560]]) a.add(`<div class="emo" style="position:absolute;left:${x}px;top:${y}px;font-size:24px;filter:drop-shadow(0 0 7px #fff) drop-shadow(0 0 4px #ffd76a)">⭐</div>`);
+      a.coAt(1, gain, gain.offsetWidth + 16, 8);
+      a.coAt(2, document.querySelector('.cap.money'), 60, -8);
+      a.co(3, 334, 414);
+      a.co(4, 195, 480);
     },
   },
   {
@@ -408,9 +459,7 @@ export const START = [
     notes: ['到账中：资金数字后面一个小转圈，不另占位置，人口和满意度照常显示；金币从下面飞进资金，旁边飘一下这次的金额；服务端确认了才变成能花的钱', '确认没来就淡出，不弹窗；视频中途关掉什么都没有', '到账中的钱还不能花：这时造东西按原来的资金算'],
     draw(a) {
       base(a, { hud: { pending: `<span class="pend">${ICON.spinner}</span>` } });
-      const cap = document.querySelector('.cap.money').getBoundingClientRect();
-      a.svg(`<path d="M195 560 C150 420 120 300 ${cap.left + 40} ${cap.bottom + 6}" fill="none" stroke="#fff3b0" stroke-width="3" stroke-dasharray="2 8" stroke-linecap="round"/>`);
-      for (const [x, y, s] of [[186, 520, 26], [150, 420, 22], [124, 320, 20], [cap.left + 46, cap.bottom + 30, 16]]) a.add(`<div class="emo" style="position:absolute;left:${x}px;top:${y}px;font-size:${s}px;filter:drop-shadow(0 0 6px #ffe48a)">🪙</div>`);
+      const cap = flyCoins(a, 560);
       a.add(`<div style="position:absolute;left:${cap.left + 70}px;top:${cap.bottom + 30}px;font-weight:900;font-size:16px;color:#ffe48a;text-shadow:0 0 3px #4a2c00,0 2px 0 #4a2c00">+¥3,600</div>`);
       const pend = document.querySelector('.cap .pend');
       a.coAt(1, pend, pend.offsetWidth / 2, 40);

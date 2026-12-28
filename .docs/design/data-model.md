@@ -25,7 +25,7 @@
 - **慢慢变化的值**：存当前值和上次更新的游戏时间。离线补算先按游戏日推进，再按小时细算最后 1 个游戏日；按日推进时满意度和售出率冻结在离开那一刻，交通用存档里的结果。补算不记税、维护费和经验，这三样只按离线记录算（见 `game-design.md` 第 12 节）。
 - **随机结果写进存档**：楼长在哪、长哪一类、哪个品种、哪套造型，用“城市种子 + 楼的编号 + 第几次生长”算出后存下来，换手机和别人参观时都一样。`libs/sim` 里服务端要复算的规则只用整数和定点数，不用 Math.sin、pow 这类浮点函数，也不用 random 和 Date（lint 禁用），并有跨引擎的金标准测试。
 - **规则数值放配置**：分区目录、楼的尺寸表、奖励建筑的修正和占地、价格、门槛、半径、费率、折扣、经验换算比例、新居民学历比例、视频资金的小时数、保护期长度、接口最小间距、离线门槛、滑动平均的半衰期都在 `libs/sim` 的配置表里（Q-006），两端读同一份；存档只存配置版本号。服务端同时支持当前和上一版配置，更旧的拒绝并提示更新。
-- **资金只有手机写**：服务端从不改资金，只往统一的入账表里写记录。每座城市的入账记录按 seq 递增编号，手机按 seq 顺序计入，同步时回报计入到哪一条。服务端截断时返回调整量，手机当作一笔更正计入。
+- **资金由手机写**：给玩家的钱由服务端往统一的入账表里写记录；只有离线维护费由服务端在结离线段时直接从资金里扣（第 7 节第 6 步）。每座城市的入账记录按 seq 递增编号，手机按 seq 顺序计入，同步时回报计入到哪一条。服务端截断时返回调整量，手机当作一笔更正计入。
 - **同步只传变化**：在线时每 2 分钟同步一次操作日志、变了的楼、分区、道路和设施、城市摘要、资金和经验的变化（REQ-022），间隔在运营配置里。别人看到的是最近一次同步的样子。修到边界、接邻居线头、拆边界段、撤销线头这几种操作要联网，和一次同步合成一个请求，由服务端当场确认。完整存档有改动时每 5 个现实分钟上传一次，退后台和当场确认的操作之后也传。
 - **时间以服务端为准**：进入和同步的响应带服务端时间，手机算偏移，再用单调时钟往前走。“天”是现实中的一天，按北京时间计；按游戏日计的字段在名字里带 game。金额用整数（分）。
 - **世界数据都带 country_id**。内测世界在正式发布前整体清空，国家从 1 重新生成，内测玩家的城市不保留；清空就是按国家删。
@@ -80,7 +80,8 @@ city 的字段：
 | name、name_status、name_changed_at | 内容安全状态和改名 30 天规则；开新城时取名卡片先填上一座历史城市的 name |
 | tax_by_class、budget_by_service | 四类税率（低、正常、高）和四项预算（低、正常、高），服务端核税和支出时要读 |
 | level、xp、xp_total、xp_game_hour、xp_level_at | 新城从 1 级、零经验开始；经验每个游戏小时加一次；xp 用来显示，溢出最多到下一级门槛；xp_total 不封顶，只用来写 xp_level_at；xp_level_at 记经验第一次够上每一级的时刻，接口期限从这里取；等级由服务端以“level 还是 L、经验够了”为条件确认 |
-| money、credits_applied、adjust_pending | 资金只由手机写；credits_applied 是手机已经计入到哪个 seq；adjust_pending 是服务端截断后等手机确认的调整量 |
+| last_offline_claim_id | 最近一张离线记录的编号；进入城市时按它读一次 offline_claim，还没收下就随响应带回 |
+| money、credits_applied、adjust_pending | 资金按手机上报的变化记，只有离线维护费由服务端在盖章时直接扣；credits_applied 是手机已经计入到哪个 seq；adjust_pending 是服务端截断后等手机确认的调整量 |
 | verified_tax_by_class、verified_hours | 滑动平均：住宅、商业、工业、农业四类各一个已核税之和（写入时折算到正常税率），和在线游戏小时数，按指数衰减：每次同步先把这五个数都乘 0.5^(经过的在线游戏小时 ÷ 半衰期)，再加这次各类的已核税和小时数；半衰期在 Q-006（默认 72 游戏小时）；离线的时段不计入。每小时平均税收 = 四类之和 ÷ verified_hours，视频资金和过路费封顶用它；离线收益按各类分别算：这一类之和 ÷ verified_hours，再乘这一类的折算系数 |
 | bankrupt_since、bankrupt_deadline、bankrupt_online_left、bankrupt_notified | 破产保护开始的时刻和到期时刻；到期时玩家不在线，记下还要在线累计多少游戏小时；快到期的通知发过没有。到期在下一次同步时判定，通知由每小时的通知任务发 |
 | running_port | 这座城市正在走的那个接口期限（border_pair 编号 + kind + 侧），没有时为空；见第 9 节 |
@@ -151,7 +152,7 @@ building 的字段：
 | service_grace | 各项服务还剩多少在线游戏小时的等待期，和计满的进度 |
 | tutorial_step、seen_new_tags | 引导进度（每座新城从头开始，跳过时记成已完成）、点过的“新”卡片，按城记 |
 | first_tax_reported | “第一笔税用了多久”的微信自定义事件报过没有（REQ-028）。只在玩家的第一座城市（player.city_count 是 1）报：时长从 city.created_at 算到第一笔税入账的时刻，都按服务端时间；报过就置位，随完整存档上云，换手机恢复后不再报 |
-| local_net_since_ack | 上次同步确认以来本地计入的税减维护费，是临时的；同步成功清零。响应带回离线记录时，这一段整段换成离线记录的净额：手机先计入一笔 −local_net_since_ack 的更正，把本地那段的税和维护费一起撤掉，再按离线记录计入离线税、扣 maintenance；差额静默平滑修正 |
+| local_net_since_ack | 上次同步确认以来本地计入的税减维护费，是临时的；同步成功清零。没网时玩的那段照实上报，由服务端判定是不是离线段；是就整段撤掉，更正放在响应的调整量里，手机再按离线记录计入离线税、扣 maintenance，然后清零 |
 | tax_high_days | 各类税率在高档的连续游戏日数 |
 | low_sale_days | 按“类别 × 星级”记商场售出比例低于实心星门槛、商业和工业计税星级低于 0.5 各连续了几个游戏日，每天第 0 小时更新；同类别同星级的楼售出率相同，所以共用一个计数 |
 | offline_changes | 离线补算中升了星或长出来的楼的编号，回来时闪一下 |
@@ -181,13 +182,13 @@ building 的字段：
   3. 下载已核数据文件。
   4. 用 `libs/sim` 增量核这次上报的楼、分区、道路和设施：开工时刻按第 5 节夹到区间内；完工时刻按工期减去 ad_grant 里记下的加速时长核对，只有完工晚于收到时刻却报“在用”的按在建算，手机上已完工的不回退；按配置价格算建造费下限。
   5. 算资金、税、经验的上下限，核不上就截断，得出调整量。
-  6. 和上次同步的间隔超过离线门槛（Q-006，默认 10 分钟；机器人城市 60 分钟），就为这段算出 offline_claim 和它的 credit（第 10 节），先不写。没网时玩的那段也在这段里：手机在本地记的税和维护费都只是临时的，收到离线记录后整段换成它的净额（税减维护费），本地那段的税和维护费一起撤掉（第 6 节 local_net_since_ack）。
+  6. 和上次同步的间隔超过离线门槛（Q-006，默认 10 分钟；机器人城市 60 分钟），就为这段算出 offline_claim 和它的 credit（第 10 节），先不写。没网时玩的那段也在这段里：手机在本地记的税和维护费都只是临时的，这一步把这批上报的税和维护费（请求里单列的 maintenanceReported）撤掉，放进调整量，再把离线维护费从 city.money 扣掉，最低停在红线上；破产判定把还没被手机计入的离线税和过路费也算进资金。重建基线的同步一样要建离线记录。规则见 `offline-return.md` 第 2.1 节。
   7. 路网图或铁路图变了，或者 city_inbox.ports_version 变了，才读 ports 里对应的 border_pair 重判接口；第 1 步看到标记没做完时，不论变没变，读 ports 里全部的 border_pair 重判（见“盖章以后中断”）。算出状态变了的那几侧；顺带检查期限，判定破产到期，期限或破产保护到期的，记下要启动“城市结束”任务。手机这次报了某项工程已取消（本地冲减完），而它正记在某一侧的 cancelled_construction 上，也读那份 border_pair，记下要把这一侧的 cancelled_construction 清掉。这次请求附了当场确认的操作的，也在这一步按“当场确认的操作”做检查，算出每一项的结果和目标状态。这一步只读不写。
   8. 过路费满 1 小时，就算出要转的那一笔 credit（第 9 节）；有“已确认、还没执行”的 ad_grant，就记下要执行它（第 10 节）。都先不写。
   9. 按本地区的 settle_offset（不会变，函数实例里缓存）和国家日历推出最近一次结算的游戏日，比 sale_caps 用到的最新一份晚，就按 _id 读那份 region_result（读不到就往前找一天），刷新 sale_caps，并在响应里带回这座城市的那一份；手机比 delivered 里最新的那份晚才收下。
   10. city_summary 只在三种情况下写：国家日历进入新的游戏日后的第一次同步；码头、设施、穿城路线、接口状态这些影响别人的字段变了；城市结束。第 1 步看到标记没做完时，不论是不是这三种情况都写，因为上一次要写的可能没写进去。要写时在这一步算出内容，先不写：population、docks、reward_attraction、facilities、through_routes 的路线由服务端从已核数据算；unmet_demand 取手机上报的数，夹在 0 到按已核数据算的本城最大需求之间。
   11. 上传新的已核数据文件，文件名带新的 sync_seq。
-  12. 盖章：以“status 是在用、sync_seq 还是读到的值、session_id 还是请求的 session_id”为条件更新 city，写新的 sync_seq、last_sync_at、last_batch_id、verified_file；本城自己的字段（credits_applied、adjust_pending、滑动平均、破产判定这类）随这次一起写。同时整份写 last_batch_result：新 sync_seq、调整量；这次要建的离线记录，记 offline_claim 的 _id 和建这条记录要的全部字段（from_time、to_time、cap_hours、tax_rate_by_class、tax_by_class、maintenance、tolls_shown）；要不要启动“城市结束”任务，要就记它的 kind_key；这次请求里当场确认的操作清单，每一项记种类（修到边界、接线头、拆边界段、撤销线头）、接口（border_pair 编号和 kind）、方案（含工程编号）或目标状态、当场的结果（接受，或者被拒和原因），盖章以后因为占不到接口或重跑检查通不过而取消的，再改成被取消和原因（第 13 步）；和一个标记，写明盖章以后的写入做完没有。清单以外的接口状态、过路费和城市摘要不记。标记写成没做完，这次盖章以后没有要写的东西时直接写成做完。条件不满足时删掉刚传的文件，重读 city：status 已经不是在用，说明城市结束了，返回“城市已结束”，不重来；session_id 已不是请求的 session_id，说明另一台设备接管了会话，返回“会话过期”，不重来；仍是同一会话说明同时有另一次同步，3 秒内重来一次，再不行就返回“请重试”。换设备接管（`session.resume`）只改 `session_id` 与 `session_at`，不递增 `sync_seq`；若旧设备在接管前已先盖章、第 13 步未写完，新设备下一次进入或同步先按 `last_batch_result` 幂等补做，随后新设备盖新章推进 `sync_seq`，旧设备残余事务读到新 `sync_seq` 立即停手。条件失败时除了第 1 步的补做，数据库里什么都没写，上一次的 last_batch_result 原样留着。
+  12. 盖章：以“status 是在用、sync_seq 还是读到的值、session_id 还是请求的 session_id”为条件更新 city，写新的 sync_seq、last_sync_at、last_batch_id、verified_file；本城自己的字段（credits_applied、adjust_pending、last_offline_claim_id、滑动平均、破产判定这类）随这次一起写。同时整份写 last_batch_result：新 sync_seq、调整量；这次要建的离线记录，记 offline_claim 的 _id 和建这条记录要的全部字段（from_time、to_time、cap_hours、tax_rate_by_class、tax_by_class、maintenance、tolls_shown）；要不要启动“城市结束”任务，要就记它的 kind_key；这次请求里当场确认的操作清单，每一项记种类（修到边界、接线头、拆边界段、撤销线头）、接口（border_pair 编号和 kind）、方案（含工程编号）或目标状态、当场的结果（接受，或者被拒和原因），盖章以后因为占不到接口或重跑检查通不过而取消的，再改成被取消和原因（第 13 步）；和一个标记，写明盖章以后的写入做完没有。清单以外的接口状态、过路费和城市摘要不记。标记写成没做完，这次盖章以后没有要写的东西时直接写成做完。条件不满足时删掉刚传的文件，重读 city：status 已经不是在用，说明城市结束了，返回“城市已结束”，不重来；session_id 已不是请求的 session_id，说明另一台设备接管了会话，返回“会话过期”，不重来；仍是同一会话说明同时有另一次同步，3 秒内重来一次，再不行就返回“请重试”。换设备接管（`session.resume`）只改 `session_id` 与 `session_at`，不递增 `sync_seq`；若旧设备在接管前已先盖章、第 13 步未写完，新设备下一次进入或同步先按 `last_batch_result` 幂等补做，随后新设备盖新章推进 `sync_seq`，旧设备残余事务读到新 `sync_seq` 立即停手。条件失败时除了第 1 步的补做，数据库里什么都没写，上一次的 last_batch_result 原样留着。
   13. 盖章成功以后依次写。每个事务都先读 city：sync_seq 已经不是这次盖章写下的值，说明后来的同步盖了新章，就停手，这一项和后面的都不再写；没写的由盖新章的那次同步在它的第 1 步按 last_batch_result 补做，它读到的标记是没做完。status 已经不是在用，说明“城市结束”任务开始了（它在把 status 改成结束中的同一次更新里把 sync_seq 加一，第 8 节），也停手，城市结束以后不再补做。border_pair 只由当前盖章的那次同步或它的补做写，旧同步不会用旧数据覆盖新的。
       - offline_claim 和离线收益的 credit，在同一个事务里，照 last_batch_result 记下的字段写（第 10 节）；
       - 过路费的 credit：一个事务里 credit 不存在才写入，写入了才把 city_inbox.toll_pending 减掉这一笔、把 toll_credited_at 改成这次的时刻；credit 已经有了就什么都不扣（第 9 节第 7 步）；
@@ -288,7 +289,7 @@ building 的字段：
 | credit_counter | city_id、next_seq | 每座城市一条，写 credit 时原子加一；单独一条记录，不和 city 的同步争用 |
 | ad_grant | id、player_id、city_id、purpose、target_id、state、transaction_id、shown_at、verified_at、executed_at、result | 看视频前先建，每个玩家同一时刻只有一条待确认；purpose：换位置、领资金、加速工程、离线翻倍、离线延长、升级奖励翻倍、结束城市；state：待确认、已确认、已执行；transaction_id 来自微信广告回调，唯一；result 是执行结果，加速工程时记工程编号和减去的时长，手机在响应里拿到后改自己 construction 的 finish_at，下一次同步报上来的 finish_at 由服务端按这条记录核对 |
 | free_grant | id、player_id、city_id、purpose、target_id、date、seq | 广告不可用时的直接领取或直接执行；_id 是“玩家_用途_日期_第几次”，插入撞了就试下一个，超过当天次数就拒绝；次数和开关在运营配置里；进入和同步的响应返回每种用途今天还剩几次。结束城市不限次数，不记在这里 |
-| offline_claim | id、city_id、from_time、to_time、cap_hours、extra_hours、tax_rate_by_class、tax_by_class、maintenance、tolls_shown、doubled、extended、claimed_at | 一次离线补算，同步发现间隔超过离线门槛时算出，盖章以后再写（第 7 节）；from_time = 这次同步读到的 city.last_sync_at，to_time = 服务端收到请求的时刻，_id 是“城市编号_from_time”，同一段只建一次。离线税按四类分开记：每一类 = 离线经过的游戏小时数（最多 cap_hours，延长另加 extra_hours）× 这一类的每小时平均税收 × 这一类离开时的税率和“正常”档中低的那一档的折算系数。maintenance = 按已核数据和 city 上的预算算出的离开时每小时维护费 × min(离线游戏小时, cap_hours)，手机按这个数扣，不自己算。这段时间里手机没网时本地记的税和维护费都撤掉，整段只认这条记录的净额。tolls_shown 是这段时间已经入账的过路费，只用来展示。手机没网时卡片推迟到联网后第一次同步再出 |
+| offline_claim | id、city_id、from_time、to_time、cap_hours、extra_hours、tax_rate_by_class、tax_by_class、maintenance、tolls_shown、doubled、extended、claimed_at | 一次离线补算，同步发现间隔超过离线门槛时算出，盖章以后再写（第 7 节）；from_time = 这次同步读到的 city.last_sync_at，to_time = 服务端收到请求的时刻，_id 是“城市编号_from_time”，同一段只建一次。离线税按四类分开记：每一类 = 离线经过的游戏小时数（最多 cap_hours，延长另加 extra_hours）× 这一类的每小时平均税收 × 这一类离开时的税率和“正常”档中低的那一档的折算系数。extra_hours 建记录时是 0，延长以后是实际多补的小时数。maintenance = 按已核数据和 city 上的预算算出的离开时每小时维护费 × min(离线游戏小时, cap_hours)，碰到红线时少扣的部分不算在内；服务端盖章时已经从资金里扣掉，手机照这个数扣。这段时间里手机没网时本地记的税和维护费都撤掉，整段只认这条记录的净额。tolls_shown 是这次盖章转成入账的过路费，只用来展示。claimed_at 是玩家点“收下”的时刻，空着就在下次进入城市时再出卡片。手机没网时卡片推迟到联网后第一次同步再出 |
 | reward | mail_id、player_id、city_id、level、money、claimed_at、doubled | 升级奖励，按玩家每级一条；player.levels_rewarded 里已有这一级时不生成 |
 | sync_audit | city_id、game_date、checks、clips | 按游戏日汇总一行，每游戏日写一次：这一天核了多少次、截断了几次和截断的数额；发生截断时才展开记细节 |
 
@@ -445,4 +446,4 @@ building 的字段：
 | sync_audit | `city_id_game_date` | |
 | ops_switch | `key` | |
 
-Last changed: #35 (2026-12-26)
+Last changed: #38 (2026-12-28)

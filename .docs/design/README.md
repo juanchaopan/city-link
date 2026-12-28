@@ -22,13 +22,14 @@
 | `neighbors-and-stubs.md` | 邻居和线头（#35）：B5/D3b/D3c/D4b/D10/G1/G2–G2d/G3/G5/G6 交互、正交跨城与四角避让、5×4 净空校验、主路网与穿城接好判定、人口换片两连击、7 天期限/排队/冻结/宽限/暂停开关、`city_end` 接口清理、线头信与微信订阅通知、协议 v10 | 已确认（#35） |
 | `region-settlement-and-freight.md` | 地区结算和货运（#36）：D1/D15/E2/E10/G5/F7/C2b 交互、码头/机场/国际港地形与每城 1 座上限及机场覆盖升级、纯成本自动降级选路、三阶市场分配与跨区河网、过路费 10% 封顶与小时合并入账、3 次平滑窗口、协议 v11 与 CTSV v7 | 已确认（#36） |
 | `rewarded-ad-and-credits.md` | 激励视频和入账（#37）：A1/A1b/B4/B6a/B6b/C1/D8/H1 交互与动效、7 种视频用途与 9 种入账防重键、视频资金公式、加权换位置、SSV 回调（adCallback）与退路/直接领取双模式、tick 2 分钟兜底与协议 v12 | 已确认（#37） |
+| `offline-return.md` | 离线回来（#38）：B2/B2a–B2f 交互与动效、服务端结离线段、分片补算与慢机型退路、协议 v13 与“收下”状态 | 已确认（#38） |
 | `ui-map.md` | 玩家能看到的全部页面、跳转、界面原则 | 2026-11-04，每个页面都配了效果图 |
 | `sim-impl.md` | 共用规则 `libs/sim` 的实现大纲 | 开发前总审的实现大纲 |
 | `server-impl.md` | 服务端 `game` 云函数各模块的实现大纲 | 开发前总审的实现大纲 |
 | `requirements.md` | 需求条目（REQ-001 至 REQ-048）：用户故事与验收标准 | 与设计稿同步维护 |
 | `glossary.md` | 业务与代码术语表 | 与设计稿同步维护 |
 | `open-questions.md` | 未决问题清单（Q-001 至 Q-016） | 各阶段更新 |
-| `ui-screens/` | 110 张界面效果图，按页面编号命名 | 由 `ui-mock/` 生成 |
+| `ui-screens/` | 113 张界面效果图，按页面编号命名 | 由 `ui-mock/` 生成 |
 | `junction-screens/` | 城市整体、道路、路口、红绿灯和环岛的效果图 | 由分支 `scratch/74-junction-signals` 的原型生成 |
 | `ui-mock/` | 效果图的生成代码，改图改这里再重出 | 见目录里的 README |
 | `canvas/` | 开工设计画布的源文件：页面清单、字段、状态、数据 | 见目录里的 README |
@@ -59,9 +60,12 @@
 | B1n | 主界面：夜里 | `ui-screens/B1n.jpg` |
 | B1o | 没网时打开游戏 | `ui-screens/B1o.jpg` |
 | B2 | 打开游戏：离线收益 | `ui-screens/B2.jpg` |
+| B2a | 离线补算：进度条 | `ui-screens/B2a.jpg` |
 | B2b | 离线收益：离开不到 8 小时 | `ui-screens/B2b.jpg` |
 | B2c | 离线收益：翻倍以后 | `ui-screens/B2c.jpg` |
 | B2d | 离线收益：广告不可用 | `ui-screens/B2d.jpg` |
+| B2e | 离线收益：玩着断了网 | `ui-screens/B2e.jpg` |
+| B2f | 离线收益：点了收下 | `ui-screens/B2f.jpg` |
 | B3 | 升级仪式 | `ui-screens/B3.jpg` |
 | B3b | 升级仪式：没有升级奖励 | `ui-screens/B3b.jpg` |
 | B4 | 资金为负和破产保护 | `ui-screens/B4.jpg` |
@@ -243,7 +247,7 @@
 | REQ-016 | 机场 | GD 9“运输方式”；CT 8 | E10 |
 | REQ-017 | 微信邀请和留位 | GD 2“留位”、13；UI 11 | S3、I1b |
 | REQ-018 | 好友航线（已废弃） | 被 GD 13 替代，第一版没有好友航线 | 无 |
-| REQ-019 | 离线结算 | GD 10“离线收益”、12；DM 10；SI 9 | B2、B2b、B2c、B2d |
+| REQ-019 | 离线结算 | GD 10“离线收益”、12；DM 10；SI 9；`offline-return.md` | B2、B2a、B2b、B2c、B2d、B2e、B2f |
 | REQ-020 | 城市的结束、开新城和历史城市 | GD 2“一个人一座城市”“城市的结束和历史城市”；DM 8；UI 4、12 | K1、K2、J1、I3b |
 | REQ-021 | 服务端校验和防作弊 | GD 9“防作弊”；DM 7、10；SV 3、6 | 无 |
 | REQ-022 | 同步、断网和维护中 | GD 12；DM 14；SV 3；UI 4 | B1o、N3、S4 |
@@ -274,4 +278,4 @@
 | REQ-047 | 破产保护 | GD 10“资金为负” | B4、C1b |
 | REQ-048 | 内测世界和机器人城市 | GD 15“内测的规模和机器人”；DM 11；SV 8 | 无 |
 
-Last changed: #37 (2026-12-28)
+Last changed: #38 (2026-12-28)
