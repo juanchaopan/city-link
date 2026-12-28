@@ -1,6 +1,7 @@
 import type { MailCategory, MailPayload } from '@city-link/protocol';
 import type { CityDoc, CityInboxDoc } from '../../modules/city/repository/city-repository';
 import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
+import type { JobDoc } from '../../modules/ops/repository/ops-repository';
 import {
   buildNonCreditAdResultPayload,
   computeOfflineDoubleAmount,
@@ -328,6 +329,18 @@ export async function verifyAdGrantByCallbackInCloudbase(
   return attemptConditionalVerifyInCloudbase(db, raw, input);
 }
 
+/** 云数据库条件终结已确认但永久不可执行的 ad_grant（仅当 state === 'verified' 时置为 'cancelled'）。 */
+export async function cancelVerifiedAdGrantInCloudbase(
+  db: CloudbaseDatabase,
+  adGrantId: string,
+): Promise<boolean> {
+  const res = await db
+    .collection('ad_grant')
+    .where({ _id: adGrantId, state: 'verified' })
+    .update({ data: { state: 'cancelled' } });
+  return (res.stats?.updated ?? 0) >= 1;
+}
+
 /** 查询已确认且 verified_at <= verifiedBeforeMs 的 ad_grant（按 verified_at 升序）。 */
 export async function listStaleVerifiedAdGrantsInCloudbase(
   db: CloudbaseDatabase,
@@ -635,17 +648,64 @@ async function runCreditPurposeInTx(
   });
 }
 
+async function runEndCityAdGrantInTx(
+  tx: CloudbaseTransaction,
+  grant: StoredDoc<AdGrantDoc>,
+  input: ExecuteAdGrantTxInput,
+): Promise<AdPurposeEffectResult> {
+  const city = await getDocOrNull<StoredDoc<CityDoc>>(tx.collection('city').doc(input.cityId));
+  if (city?.player_id !== grant.player_id) return { status: 'invalid_target' };
+  if (isCityEndedOrEnding(city)) return { status: 'city_ended' };
+
+  const jobId = `city_end_${input.cityId}`;
+  const existingJob = await getDocOrNull<StoredDoc<JobDoc>>(tx.collection('job_queue').doc(jobId));
+  const payload = { cityId: input.cityId, endReason: 'player_ended' };
+  if (!existingJob) {
+    const job: JobDoc = {
+      id: jobId,
+      kind: 'city_end',
+      key: input.cityId,
+      step: 0,
+      state: 'pending',
+      payload,
+      lease_until: 0,
+      owner: null,
+      retries: 0,
+      updated_at: input.nowMs,
+    };
+    await tx.collection('job_queue').add({ data: toStoredDoc(job) });
+  } else if (existingJob.state === 'done') {
+    await tx
+      .collection('job_queue')
+      .doc(jobId)
+      .update({
+        data: {
+          state: 'pending',
+          step: 0,
+          payload,
+          lease_until: 0,
+          owner: null,
+          retries: 0,
+          updated_at: input.nowMs,
+        },
+      });
+  }
+  return {
+    status: 'executed',
+    resultPayload: { cityEndEnqueued: true },
+  };
+}
+
 async function runGrantPurposeInTx(
   tx: CloudbaseTransaction,
   grant: StoredDoc<AdGrantDoc>,
   input: ExecuteAdGrantTxInput,
 ): Promise<AdPurposeEffectResult> {
-  if (
-    grant.purpose === 'reroll_slot' ||
-    grant.purpose === 'speed_up_construction' ||
-    grant.purpose === 'end_city'
-  ) {
-    if (grant.purpose !== 'reroll_slot' && !(await isActiveCityInTx(tx, input.cityId))) {
+  if (grant.purpose === 'end_city') {
+    return runEndCityAdGrantInTx(tx, grant, input);
+  }
+  if (grant.purpose === 'reroll_slot' || grant.purpose === 'speed_up_construction') {
+    if (grant.purpose === 'speed_up_construction' && !(await isActiveCityInTx(tx, input.cityId))) {
       return { status: 'city_ended' };
     }
     return {

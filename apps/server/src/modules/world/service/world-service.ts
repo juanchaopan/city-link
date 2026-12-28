@@ -49,6 +49,7 @@ export interface RerollSlotInput extends PreviewSlotInput {
   currentSlotId: string;
   viaAdGrantId?: string | null;
   isNewCity: boolean;
+  deferHoldLimit?: boolean;
   randomFloat?: () => number;
 }
 
@@ -103,6 +104,7 @@ export interface WorldService {
   previewSlot(input: PreviewSlotInput): Promise<SlotPreviewResult>;
   selectSlot(input: SelectSlotInput): Promise<SlotSelectResult>;
   rerollSlot(input: RerollSlotInput): Promise<SlotPreviewResult>;
+  finalizeRerollHoldLimit(playerId: string): Promise<void>;
   releaseSlotOfferHold(playerId: string, slotId: string, offerId: string): Promise<void>;
   assertClaimableSlotOffer(playerId: string, slotId: string): Promise<string>;
   invalidateSlotOffer(offerId: string): Promise<void>;
@@ -293,33 +295,25 @@ async function resolveRerollSelection(
   const evaluation = await evaluatePlayerOffers(repository, input.player.id, nowMs);
   await invalidateStaleOffers(repository, evaluation.staleOffers);
 
+  const excludeSlotIds = new Set<string>([
+    input.currentSlotId,
+    ...evaluation.validOffers.map((entry) => entry.slot.id),
+  ]);
   const allocated = await allocateRerollOffer({
     repository,
     generateId,
     nowMs,
     playerId: input.player.id,
-    currentSlotId: input.currentSlotId,
+    excludeSlotIds,
     viaAdGrantId: input.viaAdGrantId ?? null,
     isNewCity: input.isNewCity,
     randomFloat: input.randomFloat,
   });
 
-  const duplicateOffers = evaluation.validOffers.filter(
-    (entry) => entry.slot.id === allocated.slot.id,
-  );
-  if (duplicateOffers.length > 0) {
-    await invalidateStaleOffers(
-      repository,
-      duplicateOffers.map((entry) => entry.offer),
-    );
-  }
-  const remainingValid = evaluation.validOffers.filter(
-    (entry) => entry.slot.id !== allocated.slot.id,
-  );
-  const combined = await enforceHoldLimit(repository, input.player.id, [
-    allocated,
-    ...remainingValid,
-  ]);
+  const merged = [allocated, ...evaluation.validOffers];
+  const combined = input.deferHoldLimit
+    ? merged
+    : await enforceHoldLimit(repository, input.player.id, merged);
   return { current: allocated, validOffers: combined, previousSlotTaken: false };
 }
 
@@ -671,6 +665,11 @@ export function createWorldService({
         { ...input, newPlayerPaused: input.isNewCity ? false : input.newPlayerPaused },
         (nowMs) => resolveRerollSelection(repository, generateId, input, nowMs),
       ),
+    async finalizeRerollHoldLimit(playerId) {
+      const evaluation = await evaluatePlayerOffers(repository, playerId, now());
+      await invalidateStaleOffers(repository, evaluation.staleOffers);
+      await enforceHoldLimit(repository, playerId, evaluation.validOffers);
+    },
     async releaseSlotOfferHold(playerId, slotId, offerId) {
       await Promise.all([
         repository.releaseSlotHold(slotId, playerId),

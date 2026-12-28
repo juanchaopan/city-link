@@ -1,11 +1,12 @@
 import type { AdGrantPurpose, TaxByClass } from '@city-link/protocol';
 import {
-  BALANCE_CONFIG_V1,
+  computeOfflineExtendHours as computeSimOfflineExtendHours,
   computeOfflineExtendTax,
   getDefaultFreeGrantLimits,
 } from '@city-link/sim';
 
-const MS_PER_GAME_HOUR = BALANCE_CONFIG_V1.time.calendar.secPerGameHour * 1_000;
+const POSITIVE_DECIMAL_INT_PATTERN = /^[1-9]\d*$/;
+const MAX_CONSTRUCTION_OBJECT_ID = 0xffff_ffff;
 
 /** 除不限次的 end_city 外，全部按天限次的激励视频用途列表。 */
 export const LIMITED_AD_GRANT_PURPOSES = [
@@ -44,17 +45,24 @@ export function sumTaxByClass(tax: TaxByClass): number {
   );
 }
 
+/** 严格解析正十进制安全整数工地 ID（上界与协议 objectIdSchema 对齐为 uint32 最大值）。 */
+export function parseValidConstructionId(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!POSITIVE_DECIMAL_INT_PATTERN.test(trimmed)) return null;
+  const id = Number(trimmed);
+  if (!Number.isSafeInteger(id) || id <= 0 || id > MAX_CONSTRUCTION_OBJECT_ID) {
+    return null;
+  }
+  return id;
+}
+
 /** 计算单条离线记录可延长的游戏小时数（超出 cap_hours 部分，最高 240 小时）。 */
 export function computeOfflineExtendHours(claim: {
   from_time: number;
   to_time: number;
   cap_hours: number;
 }): number {
-  const elapsedHours = Math.floor((claim.to_time - claim.from_time) / MS_PER_GAME_HOUR);
-  return Math.max(
-    0,
-    Math.min(elapsedHours - claim.cap_hours, BALANCE_CONFIG_V1.time.offlineExtendGameHours),
-  );
+  return computeSimOfflineExtendHours(claim.to_time - claim.from_time, claim.cap_hours);
 }
 
 /** 计算离线收益翻倍应入账金额：未延长取基础税，已延长取基础税加延长税。 */

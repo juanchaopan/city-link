@@ -21,6 +21,7 @@ import {
   type StoredMemoryMailDoc,
 } from './store';
 import {
+  cancelVerifiedAdGrantInMemory,
   claimFreeGrantSlotInMemory,
   createAdGrantInMemory,
   findAdGrantByTransactionIdInMemory,
@@ -360,6 +361,11 @@ function countFreeGrantsByDateInMemory(
   return counts;
 }
 
+function findCloned<T>(map: ReadonlyMap<string, T>, id: string): Promise<T | null> {
+  const found = map.get(id);
+  return Promise.resolve(found ? cloneRecord(found) : null);
+}
+
 function buildMemoryTradeAdMethods(
   db: MemoryDatabase,
 ): Pick<
@@ -368,6 +374,7 @@ function buildMemoryTradeAdMethods(
   | 'findAdGrantById'
   | 'findAdGrantByTransactionId'
   | 'verifyAdGrantByCallback'
+  | 'cancelVerifiedAdGrant'
   | 'listVerifiedAdGrants'
   | 'listStaleVerifiedAdGrants'
   | 'listExecutedSpeedupGrants'
@@ -378,16 +385,16 @@ function buildMemoryTradeAdMethods(
   | 'countFreeGrantsByDate'
   | 'findOfflineClaimById'
   | 'findRewardByMailId'
+  | 'findMailById'
 > {
   return {
     createAdGrant: (doc) => Promise.resolve(createAdGrantInMemory(db, doc)),
-    findAdGrantById: (adGrantId) => {
-      const found = db.adGrants.get(adGrantId);
-      return Promise.resolve(found ? cloneRecord(found) : null);
-    },
+    findAdGrantById: (adGrantId) => findCloned(db.adGrants, adGrantId),
     findAdGrantByTransactionId: (transactionId) =>
       Promise.resolve(findAdGrantByTransactionIdInMemory(db, transactionId)),
     verifyAdGrantByCallback: (input) => Promise.resolve(verifyAdGrantByCallbackInMemory(db, input)),
+    cancelVerifiedAdGrant: (adGrantId) =>
+      Promise.resolve(cancelVerifiedAdGrantInMemory(db, adGrantId)),
     listVerifiedAdGrants: (playerId, cityId) =>
       Promise.resolve(listVerifiedAdGrantsInMemory(db, playerId, cityId)),
     listStaleVerifiedAdGrants: (verifiedBeforeMs, limit) =>
@@ -404,13 +411,11 @@ function buildMemoryTradeAdMethods(
       Promise.resolve(runExecuteFreeGrantInMemory(db, input)),
     countFreeGrantsByDate: (playerId, date) =>
       Promise.resolve(countFreeGrantsByDateInMemory(db, playerId, date)),
-    findOfflineClaimById: (id) => {
-      const found = db.offlineClaims.get(id);
-      return Promise.resolve(found ? cloneRecord(found) : null);
-    },
-    findRewardByMailId: (mailId) => {
-      const found = db.rewards.get(mailId);
-      return Promise.resolve(found ? cloneRecord(found) : null);
+    findOfflineClaimById: (id) => findCloned(db.offlineClaims, id),
+    findRewardByMailId: (mailId) => findCloned(db.rewards, mailId),
+    findMailById: (mailId) => {
+      const found = db.mails.get(mailId);
+      return Promise.resolve(found ? toServerMailDocFromMemory(found) : null);
     },
   };
 }
@@ -433,6 +438,15 @@ export function createMemoryTradeRepository(
         credits: sliced,
         latestSeq: Math.max(inboxSeq, counterSeq, highestCreditSeq),
       });
+    },
+    findCreditsByCityAndSeqs(cityId, seqs) {
+      if (seqs.length === 0) return Promise.resolve([]);
+      const seqSet = new Set(seqs);
+      const matched = Array.from(db.credits.values())
+        .filter((c) => c.city_id === cityId && seqSet.has(c.seq))
+        .sort((a, b) => a.seq - b.seq)
+        .map(cloneRecord);
+      return Promise.resolve(matched);
     },
     createOfflineClaimWithCredit: (input) => Promise.resolve(runOfflineClaimTxInMemory(db, input)),
     transferTollToCredit: (input) => Promise.resolve(runTransferTollInMemory(db, input)),

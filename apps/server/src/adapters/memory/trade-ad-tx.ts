@@ -169,6 +169,14 @@ export function verifyAdGrantByCallbackInMemory(
   return { status: 'verified', adGrant: cloneRecord(grant) };
 }
 
+/** 条件终结已确认但永久不可执行的 ad_grant（仅当 state === 'verified' 时置为 'cancelled'）。 */
+export function cancelVerifiedAdGrantInMemory(db: MemoryDatabase, adGrantId: string): boolean {
+  const grant = db.adGrants.get(adGrantId);
+  if (grant?.state !== 'verified') return false;
+  grant.state = 'cancelled';
+  return true;
+}
+
 /** 查询已确认且超过阈值的 ad_grant（供 tick 2 分钟兜底使用）。 */
 export function listStaleVerifiedAdGrantsInMemory(
   db: MemoryDatabase,
@@ -452,17 +460,55 @@ function runCreditPurposeInMemory(
   });
 }
 
+function runEndCityAdGrantInMemory(
+  db: MemoryDatabase,
+  grant: AdGrantDoc,
+  input: ExecuteAdGrantTxInput,
+): AdPurposeEffectResult {
+  const city = db.cities.get(input.cityId);
+  if (city?.player_id !== grant.player_id) return { status: 'invalid_target' };
+  if (isCityEndedOrEnding(city)) return { status: 'city_ended' };
+
+  const jobId = `city_end_${input.cityId}`;
+  const existingJob = db.jobs.get(jobId);
+  if (!existingJob) {
+    db.jobs.set(jobId, {
+      id: jobId,
+      kind: 'city_end',
+      key: input.cityId,
+      step: 0,
+      state: 'pending',
+      payload: { cityId: input.cityId, endReason: 'player_ended' },
+      lease_until: 0,
+      owner: null,
+      retries: 0,
+      updated_at: input.nowMs,
+    });
+  } else if (existingJob.state === 'done') {
+    existingJob.state = 'pending';
+    existingJob.step = 0;
+    existingJob.payload = { cityId: input.cityId, endReason: 'player_ended' };
+    existingJob.lease_until = 0;
+    existingJob.owner = null;
+    existingJob.retries = 0;
+    existingJob.updated_at = input.nowMs;
+  }
+  return {
+    status: 'executed',
+    resultPayload: { cityEndEnqueued: true },
+  };
+}
+
 function executeAdGrantPurposeInMemory(
   db: MemoryDatabase,
   grant: AdGrantDoc,
   input: ExecuteAdGrantTxInput,
 ): AdPurposeEffectResult {
-  if (
-    grant.purpose === 'reroll_slot' ||
-    grant.purpose === 'speed_up_construction' ||
-    grant.purpose === 'end_city'
-  ) {
-    if (grant.purpose !== 'reroll_slot' && !isActiveCityInMemory(db, input.cityId)) {
+  if (grant.purpose === 'end_city') {
+    return runEndCityAdGrantInMemory(db, grant, input);
+  }
+  if (grant.purpose === 'reroll_slot' || grant.purpose === 'speed_up_construction') {
+    if (grant.purpose === 'speed_up_construction' && !isActiveCityInMemory(db, input.cityId)) {
       return { status: 'city_ended' };
     }
     return {

@@ -225,6 +225,7 @@ async function handleEnter(
       playerId: player.id,
       cityId: outcome.city.cityId,
       verifiedTaxByClass: outcome.verifiedTaxByClass,
+      verifiedHoursMilli: outcome.verifiedHoursMilli,
       level: outcome.city.level,
     });
     return {

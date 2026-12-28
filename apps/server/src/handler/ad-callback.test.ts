@@ -368,4 +368,52 @@ describe('HTTP 激励广告回调处理器（ad-callback）', () => {
 
     warnSpy.mockRestore();
   });
+
+  it('POST 支持四字段全部在 query 中且 body 为空或缺失，非空非法 JSON body 仍返回 403', async () => {
+    const { db, handler, seedGrant } = createHarness();
+    seedGrant({ id: 'grant-q1', player_id: 'player-q' });
+    seedGrant({ id: 'grant-q2', player_id: 'player-q' });
+    seedGrant({ id: 'grant-q3', player_id: 'player-q' });
+
+    const makeQueryOnlyEvent = (txId: string, grantId: string, body: unknown) => {
+      const timestamp = '1700000200';
+      const nonce = `nonce-${txId}`;
+      const encrypt = encryptWeChatPayload({
+        transaction_id: txId,
+        user_id: 'player-q',
+        custom_data: grantId,
+      });
+      const signature = sha256Sort([TEST_TOKEN, timestamp, nonce, encrypt]);
+      return {
+        httpMethod: 'POST',
+        path: '/adCallback',
+        queryStringParameters: {
+          msg_signature: signature,
+          timestamp,
+          nonce,
+          encrypt,
+        },
+        ...(body !== undefined ? { body } : {}),
+      };
+    };
+
+    // body: ''
+    const emptyBodyRes = await handler(makeQueryOnlyEvent('tx-q1', 'grant-q1', ''));
+    expect(emptyBodyRes.statusCode).toBe(200);
+    expect(JSON.parse(emptyBodyRes.body)).toEqual({ is_valid: true });
+    expect(db.adGrants.get('grant-q1')?.state).toBe('verified');
+
+    // body: undefined
+    const undefBodyRes = await handler(makeQueryOnlyEvent('tx-q2', 'grant-q2', undefined));
+    expect(undefBodyRes.statusCode).toBe(200);
+    expect(JSON.parse(undefBodyRes.body)).toEqual({ is_valid: true });
+    expect(db.adGrants.get('grant-q2')?.state).toBe('verified');
+
+    // 非空非法 JSON body -> 403
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const invalidJsonRes = await handler(makeQueryOnlyEvent('tx-q3', 'grant-q3', '{bad-json'));
+    expect(invalidJsonRes.statusCode).toBe(403);
+    expect(db.adGrants.get('grant-q3')?.state).toBe('pending');
+    warnSpy.mockRestore();
+  });
 });

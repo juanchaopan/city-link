@@ -91,6 +91,7 @@ export type EnterCityOutcome =
       sessionId: string;
       city: ActiveCityBootstrap;
       verifiedTaxByClass?: TaxByClass;
+      verifiedHoursMilli?: number;
     }
   | { kind: 'city_ended'; endedCity: EndedCitySummary };
 
@@ -428,6 +429,7 @@ async function executeEnterCityBootstrap(
         sessionId: taken.sessionId,
         city: bootstrap,
         verifiedTaxByClass: { ...taken.city.verified_tax_by_class },
+        verifiedHoursMilli: taken.city.verified_hours_milli,
       };
     }
     if (taken.endedCity) {
@@ -736,6 +738,7 @@ async function resolveCityAdInfo(
     level: city.level,
     gameDate,
     verifiedTaxByClass: { ...city.verified_tax_by_class },
+    verifiedHoursMilli: city.verified_hours_milli,
     isEndingOrEnded: city.status !== 'active',
   };
 }
@@ -762,7 +765,13 @@ async function checkActiveConstructionForAd(
   cityId: string,
   constructionId: number,
 ): Promise<boolean> {
-  if (!Number.isInteger(constructionId) || constructionId <= 0) return false;
+  if (
+    !Number.isSafeInteger(constructionId) ||
+    constructionId <= 0 ||
+    constructionId > 0xffff_ffff
+  ) {
+    return false;
+  }
   const city = await repository.findCityById(cityId);
   if (city?.status !== 'active') return false;
   const pairs = await repository.listBorderPairsByCity(cityId);

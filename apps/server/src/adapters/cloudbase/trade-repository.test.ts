@@ -709,6 +709,28 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
         const { _id, ...rest } = raw;
         return { id: String(_id), ...rest } as unknown as OfflineClaimDoc;
       },
+      seedDoneCityEndJob(cityId) {
+        getTable('job_queue').set(`city_end_${cityId}`, {
+          _id: `city_end_${cityId}`,
+          kind: 'city_end',
+          key: cityId,
+          step: 1,
+          state: 'done',
+          payload: { cityId, endReason: 'old' },
+          lease_until: 0,
+          owner: null,
+          retries: 0,
+          updated_at: 1_000,
+        });
+      },
+      getJobState(jobId) {
+        const raw = getTable('job_queue').get(jobId);
+        if (!raw) return null;
+        return {
+          state: String(raw.state),
+          payload: { ...(raw.payload as Record<string, unknown>) },
+        };
+      },
     };
   });
 });

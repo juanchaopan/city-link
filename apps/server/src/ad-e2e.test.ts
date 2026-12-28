@@ -357,7 +357,8 @@ describe('激励视频与入账端到端集成（ad-e2e）', () => {
     };
     const cityDoc = mustPresent(server.database.cities.get(created.city.cityId), 'city');
     cityDoc.verified_tax_by_class = highTax;
-    const expectedAmount = computeVideoMoneyAmount(highTax, 1);
+    cityDoc.verified_hours_milli = 1_000;
+    const expectedAmount = computeVideoMoneyAmount(highTax, 1_000, 1);
     expect(expectedAmount).toBeGreaterThan(LEVEL_1_FLOOR);
 
     const activeData = mustOk(
@@ -426,7 +427,8 @@ describe('激励视频与入账端到端集成（ad-e2e）', () => {
     };
     const cityDoc = mustPresent(server.database.cities.get(ctx.cityId), 'city');
     cityDoc.verified_tax_by_class = highTax;
-    const expectedAmount = computeVideoMoneyAmount(highTax, 1);
+    cityDoc.verified_hours_milli = 1_000;
+    const expectedAmount = computeVideoMoneyAmount(highTax, 1_000, 1);
 
     // 路径 1：ad.begin -> ad.complete 仍 pending -> adCallback 确认 -> ad.status 立即执行
     const b1 = mustOk(
@@ -488,9 +490,25 @@ describe('激励视频与入账端到端集成（ad-e2e）', () => {
     expect(synced.adResults).toHaveLength(1);
     expect(synced.adResults[0]?.adGrantId).toBe(grant2Id);
     const updatedCity = mustPresent(server.database.cities.get(ctx.cityId), 'city after sync');
-    const syncedExpectedAmount = computeVideoMoneyAmount(updatedCity.verified_tax_by_class, 1);
+    const syncedExpectedAmount = computeVideoMoneyAmount(
+      updatedCity.verified_tax_by_class,
+      updatedCity.verified_hours_milli,
+      1,
+    );
     expect(syncedExpectedAmount).toBeGreaterThan(LEVEL_1_FLOOR);
     expect(server.database.credits.get(`ad_money:${grant2Id}`)?.amount).toBe(syncedExpectedAmount);
+
+    // 路径 2b：city.sync 抢先执行 grant2Id 后，客户端再调用 ad.complete 应幂等返回 executed + 完整 credit
+    const replayComplete = mustOk(
+      await server.call(
+        { action: 'ad.complete', protocolVersion: PROTOCOL_VERSION, adGrantId: grant2Id },
+        openid,
+      ),
+      (d) => adCompleteResultSchema.parse(d),
+    );
+    expect(replayComplete.status).toBe('executed');
+    expect(replayComplete.credit?.id).toBe(`ad_money:${grant2Id}`);
+    expect(replayComplete.credit?.amount).toBe(syncedExpectedAmount);
 
     // 路径 3：ad.begin -> adCallback -> 未满 2 分钟 tick 不执行，满 2 分钟 tick 兜底自动执行
     const grant3Id = await beginAndVerifyViaCallback(

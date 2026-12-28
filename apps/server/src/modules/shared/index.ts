@@ -6,6 +6,7 @@ export {
   computeOfflineDoubleAmount,
   computeOfflineExtendAmount,
   computeOfflineExtendHours,
+  parseValidConstructionId,
   sumTaxByClass,
   type LimitedAdPurposeKey,
 } from './ad-helpers';

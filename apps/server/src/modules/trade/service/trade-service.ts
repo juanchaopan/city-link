@@ -15,6 +15,7 @@ import {
   AppError,
   DEFAULT_FREE_GRANT_LIMITS,
   MAIL_RETENTION_MS,
+  parseValidConstructionId,
   toMailItem,
   type IdGenerator,
 } from '../../shared';
@@ -42,6 +43,7 @@ import {
   executeGetAdStatus,
   executeVerifyAdCallback,
   formatBeijingDate,
+  isPermanentAdTxFailure,
   loadAdRuntime,
   runStaleVerifiedAdGrantsTick,
   toPendingCredit,
@@ -91,6 +93,7 @@ export interface ExecuteConfirmedAdGrantsInput {
   level: number;
   gameDate: number;
   verifiedTaxByClass?: TaxByClass;
+  verifiedHoursMilli?: number;
   nowMs?: number;
   cityGuard?: CitySyncGuard;
 }
@@ -184,14 +187,18 @@ function toExecutedAdResult(grant: AdGrantDoc): ExecutedAdResult {
 
 async function runConfirmedAdGrants(
   repository: TradeRepository,
-  adOps: TradeAdOpsPort | undefined,
   input: ExecuteConfirmedAdGrantsInput,
   nowMs: number,
 ): Promise<ExecuteConfirmedAdGrantsResult> {
   const verified = await repository.listVerifiedAdGrants(input.playerId, input.cityId);
   const results: ExecutedAdResult[] = [];
   for (const grant of verified) {
-    const params = buildConfirmedAdExecutionParams(grant, input.level, input.verifiedTaxByClass);
+    const params = buildConfirmedAdExecutionParams(
+      grant,
+      input.level,
+      input.verifiedTaxByClass,
+      input.verifiedHoursMilli,
+    );
     const outcome = await repository.executeAdGrantTransaction({
       adGrantId: grant.id,
       cityId: input.cityId,
@@ -207,10 +214,9 @@ async function runConfirmedAdGrants(
       return { results, aborted: true };
     }
     if (outcome.status === 'executed') {
-      if (grant.purpose === 'end_city' && adOps) {
-        await adOps.enqueueCityEndJob(input.cityId, 'player_ended');
-      }
       results.push(toExecutedAdResult(outcome.adGrant));
+    } else if (isPermanentAdTxFailure(outcome.status)) {
+      await repository.cancelVerifiedAdGrant(grant.id, nowMs, outcome.status);
     }
   }
   return { results, aborted: false };
@@ -223,8 +229,8 @@ async function collectConstructionAdSpeedups(
   const grants = await repository.listExecutedSpeedupGrants(cityId);
   const speedups: Record<number, number> = {};
   for (const grant of grants) {
-    const constructionId = Number.parseInt(grant.target_id, 10);
-    if (Number.isInteger(constructionId) && constructionId > 0 && grant.speedup_sec > 0) {
+    const constructionId = parseValidConstructionId(grant.target_id);
+    if (constructionId !== null && grant.speedup_sec > 0) {
       speedups[constructionId] = (speedups[constructionId] ?? 0) + grant.speedup_sec;
     }
   }
@@ -307,7 +313,7 @@ export function createTradeService({
 
     listVerifiedAdGrants: (playerId, cityId) => repository.listVerifiedAdGrants(playerId, cityId),
     executeConfirmedAdGrants: (input) =>
-      runConfirmedAdGrants(repository, adOps, input, input.nowMs ?? now()),
+      runConfirmedAdGrants(repository, input, input.nowMs ?? now()),
     getConstructionAdSpeedups: (cityId) => collectConstructionAdSpeedups(repository, cityId),
     getFreeGrantRemaining: (playerId, nowMs) =>
       computeFreeGrantRemaining(repository, adOps, playerId, nowMs ?? now()),

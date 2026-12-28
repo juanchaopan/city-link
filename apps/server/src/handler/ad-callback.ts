@@ -200,9 +200,11 @@ function parseJsonRequestBody(
   body: unknown,
   isBase64Encoded: boolean,
 ): Record<string, unknown> | null {
+  if (body === undefined || body === null) return {};
   if (isPlainRecord(body)) return body;
   if (typeof body !== 'string') return null;
   const raw = isBase64Encoded ? Buffer.from(body, 'base64').toString('utf8') : body;
+  if (raw.trim().length === 0) return {};
   try {
     const parsed: unknown = JSON.parse(raw);
     return isPlainRecord(parsed) ? parsed : null;

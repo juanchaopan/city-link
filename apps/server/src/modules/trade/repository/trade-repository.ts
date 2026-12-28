@@ -388,6 +388,7 @@ export interface DeleteExpiredRegionResultsOutcome {
 export interface TradeRepository {
   grantCreditIdempotent(input: GrantCreditTxInput): Promise<GrantCreditTxResult>;
   listCredits(cityId: string, afterSeq: number, limit: number): Promise<CreditListPage>;
+  findCreditsByCityAndSeqs(cityId: string, seqs: readonly number[]): Promise<CreditDoc[]>;
   createOfflineClaimWithCredit(
     input: CreateOfflineClaimTxInput,
   ): Promise<CreateOfflineClaimTxResult>;
@@ -396,6 +397,7 @@ export interface TradeRepository {
   findAdGrantById(adGrantId: string): Promise<AdGrantDoc | null>;
   findAdGrantByTransactionId(transactionId: string): Promise<AdGrantDoc | null>;
   verifyAdGrantByCallback(input: VerifyAdGrantByCallbackInput): Promise<VerifyAdGrantResult>;
+  cancelVerifiedAdGrant(adGrantId: string, nowMs: number, reason: string): Promise<boolean>;
   listVerifiedAdGrants(playerId: string, cityId: string): Promise<AdGrantDoc[]>;
   listStaleVerifiedAdGrants(verifiedBeforeMs: number, limit: number): Promise<AdGrantDoc[]>;
   listExecutedSpeedupGrants(cityId: string): Promise<SpeedupGrantSummary[]>;
@@ -408,6 +410,7 @@ export interface TradeRepository {
   countFreeGrantsByDate(playerId: string, date: string): Promise<Record<string, number>>;
   findOfflineClaimById(id: string): Promise<OfflineClaimDoc | null>;
   findRewardByMailId(mailId: string): Promise<RewardDoc | null>;
+  findMailById(mailId: string): Promise<ServerMailDoc | null>;
   saveRegionResult(doc: RegionResultDoc): Promise<void>;
   findRegionResultById(id: string): Promise<RegionResultDoc | null>;
   findLatestRegionResult(regionId: string, gameDate?: number): Promise<RegionResultDoc | null>;

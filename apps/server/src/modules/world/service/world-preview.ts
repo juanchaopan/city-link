@@ -202,7 +202,7 @@ export interface RerollOfferDeps {
   generateId: IdGenerator;
   nowMs: number;
   playerId: string;
-  currentSlotId: string;
+  excludeSlotIds: ReadonlySet<string>;
   viaAdGrantId: string | null;
   isNewCity: boolean;
   randomFloat?: () => number;
@@ -211,7 +211,7 @@ export interface RerollOfferDeps {
 async function collectRerollCandidatePool(
   repository: WorldRepository,
   playerId: string,
-  currentSlotId: string,
+  excludeSlotIds: ReadonlySet<string>,
   nowMs: number,
 ): Promise<SlotDoc[]> {
   const poolSize = BALANCE_CONFIG_V1.map.worldRules.rerollCandidatePoolSize;
@@ -223,7 +223,7 @@ async function collectRerollCandidatePool(
     if (candidates.length === 0) break;
 
     for (const candidate of candidates) {
-      if (candidate.id === currentSlotId) continue;
+      if (excludeSlotIds.has(candidate.id)) continue;
       if (isSlotActivelyHeldByOther(candidate, playerId, nowMs)) continue;
       pool.push(candidate);
       if (pool.length >= poolSize) break;
@@ -262,7 +262,7 @@ export async function allocateRerollOffer(deps: RerollOfferDeps): Promise<ValidO
   const pool = await collectRerollCandidatePool(
     deps.repository,
     deps.playerId,
-    deps.currentSlotId,
+    deps.excludeSlotIds,
     deps.nowMs,
   );
   if (pool.length === 0) {

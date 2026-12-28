@@ -76,6 +76,7 @@ interface AdTestRigOptions {
   limits?: Partial<Record<LimitedAdPurposeKey, number>>;
   disabledPurposes?: AdGrantPurpose[];
   verifiedTaxByClass?: TaxByClass;
+  verifiedHoursMilli?: number;
   level?: number;
   cityStatus?: 'active' | 'ending' | 'history';
   activeConstructions?: Set<number>;
@@ -150,14 +151,9 @@ function seedRigFixtures(
   });
 }
 
-function createAdTestRig(options: AdTestRigOptions = {}) {
-  let nowMs = options.nowMs ?? Date.UTC(2026, 11, 28, 4, 0, 0);
-  const db: MemoryDatabase = createMemoryDatabase();
-  const player = makePlayer();
-  db.players.set(player.id, { ...player });
-
+function createRigCityInfo(options: AdTestRigOptions): TradeAdCityInfo {
   const cityStatus = options.cityStatus ?? 'active';
-  const cityInfo: TradeAdCityInfo = {
+  return {
     id: 'p1_1',
     playerId: 'p1',
     status: cityStatus,
@@ -169,27 +165,34 @@ function createAdTestRig(options: AdTestRigOptions = {}) {
       industrial: 20_000,
       agricultural: 0,
     },
+    verifiedHoursMilli: options.verifiedHoursMilli ?? 1_000,
     isEndingOrEnded: cityStatus !== 'active',
   };
-  seedRigFixtures(db, nowMs, cityStatus);
+}
 
-  const state: {
-    adMode: AdMode;
-    freeGrantEnabled: boolean;
-    limits: Record<LimitedAdPurposeKey, number>;
-    disabledPurposes: AdGrantPurpose[];
-    enqueuedCityEnds: { cityId: string; endReason: string }[];
-    releasedHolds: { playerId: string; slotId: string; offerId: string }[];
-    rerollCount: number;
-  } = {
+function createRigState(options: AdTestRigOptions) {
+  return {
     adMode: options.adMode ?? 'fallback',
     freeGrantEnabled: options.freeGrantEnabled ?? true,
     limits: { ...DEFAULT_FREE_GRANT_LIMITS, ...options.limits },
     disabledPurposes: [...(options.disabledPurposes ?? [])],
-    enqueuedCityEnds: [],
-    releasedHolds: [],
+    enqueuedCityEnds: [] as { cityId: string; endReason: string }[],
+    releasedHolds: [] as { playerId: string; slotId: string; offerId: string }[],
+    finalizedHoldLimits: [] as string[],
     rerollCount: 0,
+    latestPreview: null as SlotPreviewResult | null,
   };
+}
+
+function createAdTestRig(options: AdTestRigOptions = {}) {
+  let nowMs = options.nowMs ?? Date.UTC(2026, 11, 28, 4, 0, 0);
+  const db: MemoryDatabase = createMemoryDatabase();
+  const player = makePlayer();
+  db.players.set(player.id, { ...player });
+
+  const cityInfo = createRigCityInfo(options);
+  seedRigFixtures(db, nowMs, cityInfo.status);
+  const state = createRigState(options);
 
   const getAdMode = vi.fn(() => Promise.resolve(state.adMode));
   const getCityAdInfo = vi.fn((cityId: string) =>
@@ -208,15 +211,23 @@ function createAdTestRig(options: AdTestRigOptions = {}) {
   };
 
   const adWorld: TradeAdWorldPort = {
+    previewSlot: () => {
+      if (state.latestPreview) return Promise.resolve(state.latestPreview);
+      return Promise.resolve(makeSlotPreview('c_1_1_2', 'offer-preview'));
+    },
     rerollSlot: () => {
       if (options.rerollError) return Promise.reject(options.rerollError);
       state.rerollCount += 1;
-      return Promise.resolve(
-        makeSlotPreview(
-          `c_1_1_${String(state.rerollCount + 1)}`,
-          `offer-${String(state.rerollCount)}`,
-        ),
+      const preview = makeSlotPreview(
+        `c_1_1_${String(state.rerollCount + 1)}`,
+        `offer-${String(state.rerollCount)}`,
       );
+      state.latestPreview = preview;
+      return Promise.resolve(preview);
+    },
+    finalizeRerollHoldLimit: (playerId) => {
+      state.finalizedHoldLimits.push(playerId);
+      return Promise.resolve();
     },
     releaseSlotOfferHold: (playerId, slotId, offerId) => {
       state.releasedHolds.push({ playerId, slotId, offerId });
@@ -224,8 +235,9 @@ function createAdTestRig(options: AdTestRigOptions = {}) {
     },
   };
 
+  const repository = createMemoryTradeRepository(db);
   const trade = createTradeService({
-    repository: createMemoryTradeRepository(db),
+    repository,
     now: () => nowMs,
     generateId: createMemoryIdGenerator('ad'),
     adCity: {
@@ -235,6 +247,8 @@ function createAdTestRig(options: AdTestRigOptions = {}) {
         ? (_cityId, constructionId) =>
             Promise.resolve(options.activeConstructions?.has(constructionId) ?? false)
         : undefined,
+      getPlayerMailVersion: (cityId) =>
+        Promise.resolve(cityId ? (db.cityInboxes.get(cityId)?.mail_version ?? 0) : 0),
     },
     adWorld,
     adOps,
@@ -245,6 +259,7 @@ function createAdTestRig(options: AdTestRigOptions = {}) {
 
   return {
     db,
+    repository,
     player,
     cityInfo,
     state,
@@ -262,6 +277,7 @@ describe('激励视频业务服务（trade-ad-service）', () => {
     const rig = createAdTestRig({ adMode: 'fallback' });
     const expectedMoney = computeVideoMoneyAmount(
       rig.cityInfo.verifiedTaxByClass,
+      rig.cityInfo.verifiedHoursMilli,
       rig.cityInfo.level,
     );
     expect(expectedMoney).toBe(120_000 * 48); // 高税城高于 2 级保底 2_500_000
@@ -342,14 +358,20 @@ describe('激励视频业务服务（trade-ad-service）', () => {
       credit: { source: 'offline_extend', amount: 72_000 }, // 已翻倍后延长双倍入账 36_000 * 2
     });
 
-    // 6. end_city（不消耗每日配额）
+    // 6. end_city（不消耗每日配额，单事务原子写入 job_queue 与 ad_grant）
     const beginEnd = await rig.trade.beginAd({ player: rig.player, purpose: 'end_city' });
     const doneEnd = await rig.trade.completeAd({
       player: rig.player,
       adGrantId: beginEnd.adGrantId,
     });
     expect(doneEnd).toMatchObject({ status: 'executed', cityEndEnqueued: true });
-    expect(rig.state.enqueuedCityEnds).toEqual([{ cityId: 'p1_1', endReason: 'player_ended' }]);
+    expect(rig.db.jobs.get('city_end_p1_1')).toMatchObject({
+      kind: 'city_end',
+      key: 'p1_1',
+      state: 'pending',
+      payload: { cityId: 'p1_1', endReason: 'player_ended' },
+    });
+    expect(rig.state.enqueuedCityEnds).toEqual([]);
 
     // 7. reroll_slot（选址态玩家）
     const selectingPlayer = makePlayer({ id: 'p_sel', city_id: null, city_count: 0 });
@@ -518,7 +540,7 @@ describe('激励视频业务服务（trade-ad-service）', () => {
       endedRig.trade.beginAd({ player: endedRig.player, purpose: 'video_money' }),
     ).rejects.toMatchObject({ code: 'CITY_ENDED' });
 
-    // executeConfirmedAdGrants 使用传入的 verifiedTaxByClass 算视频资金（不再仅用保底）
+    // executeConfirmedAdGrants 使用传入的 verifiedTaxByClass + verifiedHoursMilli 算视频资金
     const highTax: TaxByClass = {
       residential: 100_000,
       commercial: 50_000,
@@ -538,11 +560,38 @@ describe('激励视频业务服务（trade-ad-service）', () => {
       level: 1,
       gameDate: 10,
       verifiedTaxByClass: highTax,
+      verifiedHoursMilli: 1_000,
     });
     expect(synced.aborted).toBe(false);
     expect(synced.results).toHaveLength(1);
     const createdCredit = rig.db.credits.get(`ad_money:${begin.adGrantId}`);
     expect(createdCredit?.amount).toBe(150_000 * 48);
+
+    // EMA 稳态（verifiedHoursMilli = 103_874，累计税 1_038_740 -> 每小时 10_000 -> 1 级保底 1_200_000）
+    const emaBegin = await rig.trade.beginAd({ player: rig.player, purpose: 'video_money' });
+    await rig.trade.verifyAdCallback({
+      adGrantId: emaBegin.adGrantId,
+      playerId: rig.player.id,
+      transactionId: 'tx-sync-ema',
+      nowMs: rig.getNow(),
+    });
+    const emaSynced = await rig.trade.executeConfirmedAdGrants({
+      playerId: rig.player.id,
+      cityId: 'p1_1',
+      level: 1,
+      gameDate: 10,
+      verifiedTaxByClass: {
+        residential: 400_000,
+        commercial: 300_000,
+        industrial: 200_000,
+        agricultural: 138_740,
+      },
+      verifiedHoursMilli: 103_874,
+    });
+    expect(emaSynced.results).toHaveLength(1);
+    expect(rig.db.credits.get(`ad_money:${emaBegin.adGrantId}`)?.amount).toBe(
+      BALANCE_CONFIG_V1.money.videoMoneyFloors[0],
+    );
   });
 
   it('runStaleVerifiedAdGrantsTick 仅执行已确认超过 2 分钟的记录、隔离单条失败并遵守预算', async () => {
@@ -588,7 +637,12 @@ describe('激励视频业务服务（trade-ad-service）', () => {
     expect(tickRes.executed).toBe(2);
     expect(rig.db.adGrants.get(bMoney.adGrantId)?.state).toBe('executed');
     expect(rig.db.adGrants.get(bEnd.adGrantId)?.state).toBe('executed');
-    expect(rig.state.enqueuedCityEnds).toEqual([{ cityId: 'p1_1', endReason: 'player_ended' }]);
+    expect(rig.db.jobs.get('city_end_p1_1')).toMatchObject({
+      kind: 'city_end',
+      key: 'p1_1',
+      state: 'pending',
+      payload: { cityId: 'p1_1', endReason: 'player_ended' },
+    });
     expect(rig.db.adGrants.get(bFresh.adGrantId)?.state).toBe('verified');
   });
 
@@ -600,7 +654,11 @@ describe('激励视频业务服务（trade-ad-service）', () => {
     rig.spies.getCityAdInfo.mockClear();
     const freeRes = await rig.trade.freeClaimAd({ player: rig.player, purpose: 'video_money' });
     expect(freeRes.adRuntime.videoMoneyAmount).toBe(
-      computeVideoMoneyAmount(rig.cityInfo.verifiedTaxByClass, rig.cityInfo.level),
+      computeVideoMoneyAmount(
+        rig.cityInfo.verifiedTaxByClass,
+        rig.cityInfo.verifiedHoursMilli,
+        rig.cityInfo.level,
+      ),
     );
     expect(rig.spies.getAdMode).toHaveBeenCalledTimes(1);
     expect(rig.spies.getCityAdInfo).toHaveBeenCalledTimes(1);
@@ -615,7 +673,11 @@ describe('激励视频业务服务（trade-ad-service）', () => {
     });
     expect(compRes.status).toBe('executed');
     expect(compRes.adRuntime.videoMoneyAmount).toBe(
-      computeVideoMoneyAmount(rig.cityInfo.verifiedTaxByClass, rig.cityInfo.level),
+      computeVideoMoneyAmount(
+        rig.cityInfo.verifiedTaxByClass,
+        rig.cityInfo.verifiedHoursMilli,
+        rig.cityInfo.level,
+      ),
     );
     expect(rig.spies.getAdMode).toHaveBeenCalledTimes(1);
     expect(rig.spies.getCityAdInfo).toHaveBeenCalledTimes(1);
@@ -638,5 +700,343 @@ describe('激励视频业务服务（trade-ad-service）', () => {
     expect(statusRes.status).toBe('executed');
     expect(rig.spies.getAdMode).toHaveBeenCalledTimes(1);
     expect(rig.spies.getCityAdInfo).toHaveBeenCalledTimes(1);
+  });
+
+  it('[C2] tick 终结前 20 条永久不可执行的 verified 记录并顺利推进执行第 21 条，不发生队头阻塞', async () => {
+    const rig = createAdTestRig({ adMode: 'ssv' });
+    const verifiedAt0 = rig.getNow();
+
+    // 1. 造 20 条永久不可执行记录（混合已结束城、已开城 reroll、已消费离线卡）
+    rig.db.cities.set('p1_ended', {
+      id: 'p1_ended',
+      player_id: 'p1',
+      status: 'history',
+      sync_seq: 1,
+    } as CityDoc);
+    const consumedClaim = rig.db.offlineClaims.get('p1_1_offline_1');
+    if (consumedClaim) consumedClaim.doubled = true;
+
+    for (let i = 0; i < 20; i += 1) {
+      const id = `stale_poison_${String(i)}`;
+      if (i < 7) {
+        rig.db.adGrants.set(id, {
+          id,
+          player_id: 'p1',
+          city_id: 'p1_ended',
+          purpose: 'video_money',
+          target_id: 'p1_ended',
+          state: 'verified',
+          transaction_id: `tx_poison_${String(i)}`,
+          shown_at: verifiedAt0 - 1_000,
+          verified_at: verifiedAt0 + i,
+          executed_at: null,
+          result: null,
+        });
+      } else if (i < 14) {
+        rig.db.adGrants.set(id, {
+          id,
+          player_id: 'p1', // p1 已开城（city_id = 'p1_1'）
+          city_id: '',
+          purpose: 'reroll_slot',
+          target_id: 'c_1_1_1',
+          state: 'verified',
+          transaction_id: `tx_poison_${String(i)}`,
+          shown_at: verifiedAt0 - 1_000,
+          verified_at: verifiedAt0 + i,
+          executed_at: null,
+          result: null,
+        });
+      } else {
+        rig.db.adGrants.set(id, {
+          id,
+          player_id: 'p1',
+          city_id: 'p1_1',
+          purpose: 'double_offline',
+          target_id: 'p1_1_offline_1', // 已 doubled
+          state: 'verified',
+          transaction_id: `tx_poison_${String(i)}`,
+          shown_at: verifiedAt0 - 1_000,
+          verified_at: verifiedAt0 + i,
+          executed_at: null,
+          result: null,
+        });
+      }
+    }
+
+    // 2. 第 21 条为正常待发钱
+    rig.db.adGrants.set('stale_valid_21', {
+      id: 'stale_valid_21',
+      player_id: 'p1',
+      city_id: 'p1_1',
+      purpose: 'video_money',
+      target_id: 'p1_1',
+      state: 'verified',
+      transaction_id: 'tx_valid_21',
+      shown_at: verifiedAt0 - 1_000,
+      verified_at: verifiedAt0 + 100,
+      executed_at: null,
+      result: null,
+    });
+
+    rig.advanceTime(130_000);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const tickRes = await rig.trade.runStaleVerifiedAdGrantsTick({
+      nowMs: rig.getNow(),
+      budgetDeadlineMs: rig.getNow() + 5_000,
+    });
+    warnSpy.mockRestore();
+
+    expect(tickRes.executed).toBe(1);
+    for (let i = 0; i < 20; i += 1) {
+      expect(rig.db.adGrants.get(`stale_poison_${String(i)}`)?.state).toBe('cancelled');
+    }
+    expect(rig.db.adGrants.get('stale_valid_21')?.state).toBe('executed');
+    expect(rig.db.credits.has('ad_money:stale_valid_21')).toBe(true);
+  });
+
+  it('[C3] SSV 模式下 city.sync/tick 抢先执行后，ad.complete 幂等返回且与 ad.status 一样完整回放 credit/mail/slotPreview', async () => {
+    const rig = createAdTestRig({ adMode: 'ssv' });
+
+    // 1. video_money：先由 city.sync (executeConfirmedAdGrants) 执行
+    const bMoney = await rig.trade.beginAd({ player: rig.player, purpose: 'video_money' });
+    await rig.trade.verifyAdCallback({
+      adGrantId: bMoney.adGrantId,
+      playerId: rig.player.id,
+      transactionId: 'tx-c3-money',
+      nowMs: rig.getNow(),
+    });
+    await rig.trade.executeConfirmedAdGrants({
+      playerId: rig.player.id,
+      cityId: 'p1_1',
+      level: rig.cityInfo.level,
+      gameDate: 10,
+      verifiedTaxByClass: rig.cityInfo.verifiedTaxByClass,
+      verifiedHoursMilli: rig.cityInfo.verifiedHoursMilli,
+    });
+    const replayCompleteMoney = await rig.trade.completeAd({
+      player: rig.player,
+      adGrantId: bMoney.adGrantId,
+    });
+    expect(replayCompleteMoney).toMatchObject({
+      status: 'executed',
+      credit: { id: `ad_money:${bMoney.adGrantId}`, amount: 120_000 * 48 },
+    });
+    const replayStatusMoney = await rig.trade.getAdStatus({
+      player: rig.player,
+      adGrantId: bMoney.adGrantId,
+    });
+    expect(replayStatusMoney).toMatchObject({
+      status: 'executed',
+      credit: { id: `ad_money:${bMoney.adGrantId}`, amount: 120_000 * 48 },
+    });
+
+    // 2. double_level_reward：先由 tick 执行
+    const bLvl = await rig.trade.beginAd({
+      player: rig.player,
+      purpose: 'double_level_reward',
+      targetId: 'level_reward_p1_2',
+    });
+    await rig.trade.verifyAdCallback({
+      adGrantId: bLvl.adGrantId,
+      playerId: rig.player.id,
+      transactionId: 'tx-c3-lvl',
+      nowMs: rig.getNow(),
+    });
+    rig.advanceTime(130_000);
+    await rig.trade.runStaleVerifiedAdGrantsTick({
+      nowMs: rig.getNow(),
+      budgetDeadlineMs: rig.getNow() + 5_000,
+    });
+    const replayCompleteLvl = await rig.trade.completeAd({
+      player: rig.player,
+      adGrantId: bLvl.adGrantId,
+    });
+    expect(replayCompleteLvl).toMatchObject({
+      status: 'executed',
+      credit: { source: 'level_reward_double', amount: 1_500_000 },
+      extraCredit: { source: 'level_reward', amount: 1_500_000 },
+      mail: { id: 'level_reward_p1_2', rewardClaimed: true },
+      mailVersion: 2,
+    });
+    const replayStatusLvl = await rig.trade.getAdStatus({
+      player: rig.player,
+      adGrantId: bLvl.adGrantId,
+    });
+    expect(replayStatusLvl).toMatchObject({
+      status: 'executed',
+      credit: { source: 'level_reward_double', amount: 1_500_000 },
+      extraCredit: { source: 'level_reward', amount: 1_500_000 },
+      mail: { id: 'level_reward_p1_2', rewardClaimed: true },
+      mailVersion: 2,
+    });
+
+    // 3. reroll_slot：先由 tick 执行
+    const selPlayer = makePlayer({ id: 'p_sel_c3', city_id: null, city_count: 0 });
+    rig.db.players.set(selPlayer.id, selPlayer);
+    const bReroll = await rig.trade.beginAd({
+      player: selPlayer,
+      purpose: 'reroll_slot',
+      targetId: 'c_1_1_1',
+    });
+    await rig.trade.verifyAdCallback({
+      adGrantId: bReroll.adGrantId,
+      playerId: selPlayer.id,
+      transactionId: 'tx-c3-reroll',
+      nowMs: rig.getNow(),
+    });
+    rig.advanceTime(130_000);
+    await rig.trade.runStaleVerifiedAdGrantsTick({
+      nowMs: rig.getNow(),
+      budgetDeadlineMs: rig.getNow() + 5_000,
+    });
+    const replayCompleteReroll = await rig.trade.completeAd({
+      player: selPlayer,
+      adGrantId: bReroll.adGrantId,
+    });
+    expect(replayCompleteReroll).toMatchObject({
+      status: 'executed',
+      slotPreview: { current: { slotId: 'c_1_1_2' } },
+    });
+    const replayStatusReroll = await rig.trade.getAdStatus({
+      player: selPlayer,
+      adGrantId: bReroll.adGrantId,
+    });
+    expect(replayStatusReroll).toMatchObject({
+      status: 'executed',
+      slotPreview: { current: { slotId: 'c_1_1_2' } },
+    });
+  });
+
+  it('[C4] end_city 在单事务内原子同写 job_queue 与 ad_grant；已 cancelled 的凭据绝不入队', async () => {
+    const rig = createAdTestRig({ adMode: 'fallback' });
+    const bCancelled = await rig.trade.beginAd({ player: rig.player, purpose: 'end_city' });
+    // 新 beginAd 作废旧 pending
+    const bActive = await rig.trade.beginAd({ player: rig.player, purpose: 'end_city' });
+    expect(rig.db.adGrants.get(bCancelled.adGrantId)?.state).toBe('cancelled');
+
+    await expect(
+      rig.trade.completeAd({ player: rig.player, adGrantId: bCancelled.adGrantId }),
+    ).rejects.toMatchObject({ code: 'AD_GRANT_NOT_FOUND' });
+    expect(rig.db.jobs.has('city_end_p1_1')).toBe(false);
+
+    // SSV 经 city.sync (executeConfirmedAdGrants) 原子同成（无 adOps 仍可入队）
+    await rig.trade.verifyAdCallback({
+      adGrantId: bActive.adGrantId,
+      playerId: rig.player.id,
+      transactionId: 'tx-end-sync',
+      nowMs: rig.getNow(),
+    });
+    const synced = await rig.trade.executeConfirmedAdGrants({
+      playerId: rig.player.id,
+      cityId: 'p1_1',
+      level: 2,
+      gameDate: 10,
+    });
+    expect(synced.results).toHaveLength(1);
+    expect(rig.db.adGrants.get(bActive.adGrantId)?.state).toBe('executed');
+    expect(rig.db.jobs.get('city_end_p1_1')).toMatchObject({
+      kind: 'city_end',
+      key: 'p1_1',
+      state: 'pending',
+      payload: { cityId: 'p1_1', endReason: 'player_ended' },
+    });
+  });
+
+  it('[C5] 事务抛异常时完整释放 free_grant 配额与新留位，不破坏既有留位', async () => {
+    const rig = createAdTestRig({ adMode: 'fallback', limits: { video_money: 1, reroll_slot: 1 } });
+    const txSpy = vi
+      .spyOn(rig.repository, 'executeAdGrantTransaction')
+      .mockRejectedValueOnce(new Error('db_tx_boom'))
+      .mockRejectedValueOnce(new Error('db_tx_boom_reroll'));
+
+    // 1. video_money 事务抛异常 -> free_grant 配额释放
+    const bMoney = await rig.trade.beginAd({ player: rig.player, purpose: 'video_money' });
+    await expect(
+      rig.trade.completeAd({ player: rig.player, adGrantId: bMoney.adGrantId }),
+    ).rejects.toThrow('db_tx_boom');
+    expect(rig.db.freeGrants.size).toBe(0);
+    const rtMoney = await rig.trade.getAdRuntime({ playerId: rig.player.id });
+    expect(rtMoney.freeGrantRemaining.video_money).toBe(1);
+
+    // 2. reroll_slot 事务抛异常 -> free_grant 与新留位均释放，且未提前淘汰旧留位
+    const selPlayer = makePlayer({ id: 'p_sel_c5', city_id: null, city_count: 0 });
+    rig.db.players.set(selPlayer.id, selPlayer);
+    const bReroll = await rig.trade.beginAd({
+      player: selPlayer,
+      purpose: 'reroll_slot',
+      targetId: 'c_1_1_1',
+    });
+    await expect(
+      rig.trade.completeAd({ player: selPlayer, adGrantId: bReroll.adGrantId }),
+    ).rejects.toThrow('db_tx_boom_reroll');
+    expect(rig.db.freeGrants.size).toBe(0);
+    expect(rig.state.releasedHolds).toEqual([
+      { playerId: 'p_sel_c5', slotId: 'c_1_1_2', offerId: 'offer-1' },
+    ]);
+    expect(rig.state.finalizedHoldLimits).toEqual([]);
+    txSpy.mockRestore();
+
+    // 3. freeClaimAd 事务抛异常 -> free_grant 配额释放
+    const freeSpy = vi
+      .spyOn(rig.repository, 'executeFreeGrantPurposeTransaction')
+      .mockRejectedValueOnce(new Error('free_tx_boom'));
+    await expect(
+      rig.trade.freeClaimAd({ player: rig.player, purpose: 'video_money' }),
+    ).rejects.toThrow('free_tx_boom');
+    expect(rig.db.freeGrants.size).toBe(0);
+    freeSpy.mockRestore();
+  });
+
+  it('[C6] validateSpeedupTarget 与 getConstructionAdSpeedups 严格校验安全整数且不截断非法 target_id', async () => {
+    const rig = createAdTestRig({ adMode: 'fallback' });
+
+    for (const badId of ['1000000000000000000000', '4294967296', '0', '-5', '01', '1e+21']) {
+      await expect(
+        rig.trade.beginAd({
+          player: rig.player,
+          purpose: 'speed_up_construction',
+          targetId: badId,
+        }),
+      ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    }
+
+    // 库内直接写入非纯十进制或超上界的 target_id，getConstructionAdSpeedups 必须忽略而不截断为工地 1
+    rig.db.adGrants.set('bad_sp_1', {
+      id: 'bad_sp_1',
+      player_id: 'p1',
+      city_id: 'p1_1',
+      purpose: 'speed_up_construction',
+      target_id: '1e+21',
+      state: 'executed',
+      transaction_id: null,
+      shown_at: rig.getNow(),
+      verified_at: null,
+      executed_at: rig.getNow(),
+      result: { speedupSec: 1_800 },
+    });
+    rig.db.freeGrants.set('bad_fg_1', {
+      id: 'bad_fg_1',
+      player_id: 'p1',
+      city_id: 'p1_1',
+      purpose: 'speed_up_construction',
+      target_id: '1abc',
+      date: '2026-12-28',
+      seq: 1,
+      speedup_sec: 1_800,
+    });
+    rig.db.freeGrants.set('ok_fg_1', {
+      id: 'ok_fg_1',
+      player_id: 'p1',
+      city_id: 'p1_1',
+      purpose: 'speed_up_construction',
+      target_id: '77',
+      date: '2026-12-28',
+      seq: 2,
+      speedup_sec: 1_800,
+    });
+
+    const speedups = await rig.trade.getConstructionAdSpeedups('p1_1');
+    expect(speedups).toEqual({ 77: 1_800 });
+    expect(speedups[1]).toBeUndefined();
   });
 });

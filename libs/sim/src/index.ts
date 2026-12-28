@@ -111,6 +111,7 @@ export {
   computeBuildingHourlyTaxContributions,
   computeDailyTollCap,
   computeMaintenanceByCategory,
+  computeOfflineExtendHours,
   computeOfflineExtendTax,
   computeVideoMoneyAmount,
   getDefaultFreeGrantLimits,

@@ -29,6 +29,8 @@ export interface TradeAdContractHarness {
   getCreditCount(cityId: string): number;
   getReward(mailId: string): RewardDoc | null;
   getOfflineClaim(id: string): OfflineClaimDoc | null;
+  seedDoneCityEndJob(cityId: string): void;
+  getJobState(jobId: string): { state: string; payload: Record<string, unknown> } | null;
 }
 
 function makePendingGrant(overrides: Partial<AdGrantDoc> & { id: string }): AdGrantDoc {
@@ -411,6 +413,92 @@ async function runOfflineShortExtendRejectTest(h: TradeAdContractHarness): Promi
   ).toEqual({ status: 'invalid_target' });
 }
 
+async function runCancelVerifiedAndReplayQueryTest(h: TradeAdContractHarness): Promise<void> {
+  h.seedPlayerAndCity({ playerId: 'p1', cityId: 'p1_1', mailVersion: 1 });
+  h.seedRewardAndMail({
+    mailId: 'level_reward_p1_2',
+    playerId: 'p1',
+    cityId: 'p1_1',
+    level: 2,
+    money: 1_500_000,
+  });
+
+  // 1. cancelVerifiedAdGrant 仅终结 verified，不碰 pending / executed
+  await h.repo.createAdGrant(makePendingGrant({ id: 'g-ver' }));
+  await h.repo.verifyAdGrantByCallback({
+    adGrantId: 'g-ver',
+    playerId: 'p1',
+    transactionId: 'tx-ver',
+    nowMs: 1_100,
+  });
+  await h.repo.createAdGrant(makePendingGrant({ id: 'g-pend' }));
+  expect(await h.repo.cancelVerifiedAdGrant('g-pend', 2_000, 'test')).toBe(false);
+  expect((await h.repo.findAdGrantById('g-pend'))?.state).toBe('pending');
+  expect(await h.repo.cancelVerifiedAdGrant('g-ver', 2_000, 'city_ended')).toBe(true);
+  expect((await h.repo.findAdGrantById('g-ver'))?.state).toBe('cancelled');
+
+  // 2. findCreditsByCityAndSeqs 与 findMailById 精确回查
+  const c1 = await h.repo.grantCreditIdempotent({
+    cityId: 'p1_1',
+    source: 'ad_money',
+    sourceId: 'q1',
+    amount: 100,
+    gameDate: 1,
+    nowMs: 2_000,
+  });
+  const c2 = await h.repo.grantCreditIdempotent({
+    cityId: 'p1_1',
+    source: 'ad_money',
+    sourceId: 'q2',
+    amount: 200,
+    gameDate: 1,
+    nowMs: 2_100,
+  });
+  expect(c1.status).toBe('created');
+  expect(c2.status).toBe('created');
+  if (c1.status === 'stale' || c2.status === 'stale') throw new Error('unexpected stale credit');
+  const found = await h.repo.findCreditsByCityAndSeqs('p1_1', [c2.credit.seq, c1.credit.seq]);
+  expect(found.map((c) => c.id)).toEqual(['ad_money:q1', 'ad_money:q2']);
+  expect((await h.repo.findMailById('level_reward_p1_2'))?.id).toBe('level_reward_p1_2');
+  expect(await h.repo.findMailById('missing-mail')).toBeNull();
+}
+
+async function runAtomicEndCityAdGrantTest(h: TradeAdContractHarness): Promise<void> {
+  h.seedPlayerAndCity({ playerId: 'p1', cityId: 'p1_1' });
+  await h.repo.createAdGrant(makePendingGrant({ id: 'end-1', purpose: 'end_city' }));
+  await h.repo.createAdGrant(makePendingGrant({ id: 'end-2', purpose: 'end_city' }));
+  // end-1 已被作废为 cancelled -> 不得写 job_queue
+  const skipped = await h.repo.executeAdGrantTransaction({
+    adGrantId: 'end-1',
+    cityId: 'p1_1',
+    playerId: 'p1',
+    requireState: 'pending',
+    nowMs: 5_000,
+    gameDate: 1,
+    cityEndEnqueued: true,
+  });
+  expect(skipped.status).toBe('skipped');
+  expect(h.getJobState('city_end_p1_1')).toBeNull();
+
+  // end-2 在已有 done 任务时原子重开为 pending 并标记 executed
+  h.seedDoneCityEndJob('p1_1');
+  const executed = await h.repo.executeAdGrantTransaction({
+    adGrantId: 'end-2',
+    cityId: 'p1_1',
+    playerId: 'p1',
+    requireState: 'pending',
+    nowMs: 6_000,
+    gameDate: 1,
+    cityEndEnqueued: true,
+  });
+  expect(executed.status).toBe('executed');
+  expect((await h.repo.findAdGrantById('end-2'))?.state).toBe('executed');
+  expect(h.getJobState('city_end_p1_1')).toEqual({
+    state: 'pending',
+    payload: { cityId: 'p1_1', endReason: 'player_ended' },
+  });
+}
+
 /** Memory 与 CloudBase 双 trade 仓储共享契约测试集（覆盖激励视频、配额并发与 7 类入账防重）。 */
 export function registerTradeAdContractTests(createHarness: () => TradeAdContractHarness): void {
   it('createAdGrant 自动作废同玩家旧 pending，不影响已确认记录与其他玩家', () =>
@@ -429,4 +517,8 @@ export function registerTradeAdContractTests(createHarness: () => TradeAdContrac
     runOfflineDoubleExtendTest(createHarness));
   it('extend_offline 离开不足 cap_hours 时拒绝延长', () =>
     runOfflineShortExtendRejectTest(createHarness()));
+  it('cancelVerifiedAdGrant 仅终结 verified 记录，且 findCreditsByCityAndSeqs / findMailById 精确回查', () =>
+    runCancelVerifiedAndReplayQueryTest(createHarness()));
+  it('end_city 单事务原子同写 job_queue 与 ad_grant（含重开 done 任务与拒绝 cancelled 凭据）', () =>
+    runAtomicEndCityAdGrantTest(createHarness()));
 }

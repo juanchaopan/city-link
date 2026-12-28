@@ -103,6 +103,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     previewSlot: vi.fn(),
     selectSlot: vi.fn(),
     rerollSlot: vi.fn(),
+    finalizeRerollHoldLimit: vi.fn(() => Promise.resolve()),
     releaseSlotOfferHold: vi.fn(() => Promise.resolve()),
     assertClaimableSlotOffer: vi.fn(),
     invalidateSlotOffer: vi.fn(),
@@ -911,12 +912,13 @@ describe('入口路由与滑窗限流、维护模式', () => {
     expect(statusRes).toMatchObject({ ok: true, data: { status: 'pending' } });
     expect(statusSpy).toHaveBeenCalledWith({ player: samplePlayer, adGrantId: 'grant-1' });
 
-    // enter (active_city) 携带 cityId / verifiedTaxByClass / level 调用 getAdRuntime
+    // enter (active_city) 携带 cityId / verifiedTaxByClass / verifiedHoursMilli / level 调用 getAdRuntime
     const tax = { residential: 1000, commercial: 2000, industrial: 500, agricultural: 200 };
     vi.spyOn(services.city, 'enterCityBootstrap').mockResolvedValueOnce({
       kind: 'active_city',
       sessionId: 'sess-enter',
       verifiedTaxByClass: tax,
+      verifiedHoursMilli: 10_000,
       city: {
         cityId: 'p1_1',
         slotId: 'c_1_1_1',
@@ -952,6 +954,7 @@ describe('入口路由与滑窗限流、维护模式', () => {
       playerId: samplePlayer.id,
       cityId: 'p1_1',
       verifiedTaxByClass: tax,
+      verifiedHoursMilli: 10_000,
       level: 3,
     });
 

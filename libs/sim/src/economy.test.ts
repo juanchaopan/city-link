@@ -13,6 +13,7 @@ import {
   computeBuildingHourlyTaxContributions,
   computeDailyTollCap,
   computeMaintenanceByCategory,
+  computeOfflineExtendHours,
   computeOfflineExtendTax,
   computeVideoMoneyAmount,
   getDefaultFreeGrantLimits,
@@ -452,35 +453,98 @@ describe('economy: 过路费上限、24h 环形账本与本地通知信', () => 
 });
 
 describe('economy: 视频资金与离线延长纯整数计算', () => {
-  it('computeVideoMoneyAmount 覆盖 1–10 级保底、高税城超保底、负值/0 税兜底与非法等级夹紧', () => {
+  it('computeVideoMoneyAmount 覆盖 1–10 级保底、EMA 稳态还原、刚开城 0.5h 边界、负值/0 税兜底与非法等级夹紧', () => {
     const zeroTax = { residential: 0, commercial: 0, industrial: 0, agricultural: 0 };
     for (let level = 1; level <= 10; level++) {
-      expect(computeVideoMoneyAmount(zeroTax, level)).toBe(
+      expect(computeVideoMoneyAmount(zeroTax, 1_000, level)).toBe(
+        BALANCE_CONFIG_V1.money.videoMoneyFloors[level - 1],
+      );
+      expect(computeVideoMoneyAmount(zeroTax, 0, level)).toBe(
         BALANCE_CONFIG_V1.money.videoMoneyFloors[level - 1],
       );
     }
 
-    // 负税归 0、小数截断，且不拉低其他正类税
+    // 负税归 0、小数截断，且不拉低其他正类税（1 游戏小时 verifiedHoursMilli = 1_000）
     expect(
       computeVideoMoneyAmount(
         { residential: -50_000, commercial: 10_000.9, industrial: 20_000.8, agricultural: -1 },
+        1_000,
         1,
       ),
     ).toBe(30_000 * 48);
 
-    // 高税城超过本级保底（3 级保底 6_000_000，小时税和 200_000 × 48 = 9_600_000）
+    // EMA 稳态还原：verifiedHoursMilli = 103_874，累计四类税 1_038_740 -> 每小时平均税 10_000（¥100），
+    // 10_000 * 48 = 480_000 < 1 级保底 1_200_000（¥12,000），绝不能放大 104 倍
     expect(
       computeVideoMoneyAmount(
-        { residential: 80_000, commercial: 60_000, industrial: 40_000, agricultural: 20_000 },
+        { residential: 400_000, commercial: 300_000, industrial: 200_000, agricultural: 138_740 },
+        103_874,
+        1,
+      ),
+    ).toBe(BALANCE_CONFIG_V1.money.videoMoneyFloors[0]);
+
+    // 刚开城 0.5h 边界（verifiedHoursMilli = 500）：累计税 15_000 -> 每小时平均 30_000 -> 30_000 * 48 = 1_440_000
+    expect(
+      computeVideoMoneyAmount(
+        { residential: 10_000, commercial: 5_000, industrial: 0, agricultural: 0 },
+        500,
+        1,
+      ),
+    ).toBe(30_000 * 48);
+
+    // verifiedHoursMilli <= 0 时一律回退保底（即使累计税非零也不除零）
+    expect(
+      computeVideoMoneyAmount(
+        { residential: 999_999, commercial: 0, industrial: 0, agricultural: 0 },
+        0,
+        2,
+      ),
+    ).toBe(BALANCE_CONFIG_V1.money.videoMoneyFloors[1]);
+    expect(
+      computeVideoMoneyAmount(
+        { residential: 999_999, commercial: 0, industrial: 0, agricultural: 0 },
+        -500,
+        2,
+      ),
+    ).toBe(BALANCE_CONFIG_V1.money.videoMoneyFloors[1]);
+
+    // 高税城超过本级保底（3 级保底 6_000_000，EMA 10h 累计税 2_000_000 -> 小时税 200_000 × 48 = 9_600_000）
+    expect(
+      computeVideoMoneyAmount(
+        { residential: 800_000, commercial: 600_000, industrial: 400_000, agricultural: 200_000 },
+        10_000,
         3,
       ),
     ).toBe(9_600_000);
 
     // 非法等级夹紧到 [1, 10]
-    expect(computeVideoMoneyAmount(zeroTax, 0)).toBe(BALANCE_CONFIG_V1.money.videoMoneyFloors[0]);
-    expect(computeVideoMoneyAmount(zeroTax, -5)).toBe(BALANCE_CONFIG_V1.money.videoMoneyFloors[0]);
-    expect(computeVideoMoneyAmount(zeroTax, 11)).toBe(BALANCE_CONFIG_V1.money.videoMoneyFloors[9]);
-    expect(computeVideoMoneyAmount(zeroTax, 99)).toBe(BALANCE_CONFIG_V1.money.videoMoneyFloors[9]);
+    expect(computeVideoMoneyAmount(zeroTax, 1_000, 0)).toBe(
+      BALANCE_CONFIG_V1.money.videoMoneyFloors[0],
+    );
+    expect(computeVideoMoneyAmount(zeroTax, 1_000, -5)).toBe(
+      BALANCE_CONFIG_V1.money.videoMoneyFloors[0],
+    );
+    expect(computeVideoMoneyAmount(zeroTax, 1_000, 11)).toBe(
+      BALANCE_CONFIG_V1.money.videoMoneyFloors[9],
+    );
+    expect(computeVideoMoneyAmount(zeroTax, 1_000, 99)).toBe(
+      BALANCE_CONFIG_V1.money.videoMoneyFloors[9],
+    );
+  });
+
+  it('computeOfflineExtendHours 按整游戏小时向下取整并夹紧在 [0, 240]', () => {
+    const msPerGameHour = BALANCE_CONFIG_V1.time.calendar.secPerGameHour * 1_000;
+    const capHours = BALANCE_CONFIG_V1.time.offlineCapGameHours; // 480
+    expect(computeOfflineExtendHours(0, capHours)).toBe(0);
+    expect(computeOfflineExtendHours(-10_000, capHours)).toBe(0);
+    expect(computeOfflineExtendHours(capHours * msPerGameHour, capHours)).toBe(0);
+    // 480h + 30s 仍不足 481 整游戏小时 -> 0
+    expect(computeOfflineExtendHours(capHours * msPerGameHour + 30_000, capHours)).toBe(0);
+    // 481h -> 1
+    expect(computeOfflineExtendHours((capHours + 1) * msPerGameHour, capHours)).toBe(1);
+    // 720h -> 240，1000h -> 封顶 240
+    expect(computeOfflineExtendHours((capHours + 240) * msPerGameHour, capHours)).toBe(240);
+    expect(computeOfflineExtendHours((capHours + 520) * msPerGameHour, capHours)).toBe(240);
   });
 
   it('getVideoMoneyFloor、getDefaultFreeGrantLimits 与 computeEligibleXpMoney 口径一致', () => {

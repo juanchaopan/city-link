@@ -9,6 +9,7 @@ import type {
 } from '@city-link/protocol';
 import { describe, expect, it } from 'vitest';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
+import { computeOfflineExtendHours } from './economy';
 import {
   cancelConstruction,
   commitClearForest,
@@ -699,6 +700,42 @@ describe('calculateOfflineClaim', () => {
     expect(result.totalTax).toBe(480_000 + 720_000);
     expect(result.netAmount).toBe(1_200_000 - 240_000);
     expect(result.canExtend).toBe(true);
+  });
+
+  it('canExtend 与 computeOfflineExtendHours 单一真源一致：480h+30s 不可延长，481h 可延长 1h', () => {
+    const msPerGameHour = BALANCE_CONFIG_V1.time.calendar.secPerGameHour * 1_000;
+    const baseInput = {
+      cityId: 'p1_1',
+      fromTime: BASE_TIME,
+      isBot: false,
+      taxRateByClass: {
+        residential: 'normal' as const,
+        commercial: 'normal' as const,
+        industrial: 'normal' as const,
+        agricultural: 'normal' as const,
+      },
+      verifiedTaxByClass: { residential: 10_000, commercial: 0, industrial: 0, agricultural: 0 },
+      verifiedHoursMilli: 10_000,
+      hourlyMaintenanceFloor: 100,
+    };
+
+    const elapsed480h30s = 480 * msPerGameHour + 30_000;
+    const claim480h30s = calculateOfflineClaim({
+      ...baseInput,
+      toTime: BASE_TIME + elapsed480h30s,
+    });
+    expect(claim480h30s).not.toBeNull();
+    expect(computeOfflineExtendHours(elapsed480h30s, 480)).toBe(0);
+    expect(claim480h30s?.canExtend).toBe(false);
+
+    const elapsed481h = 481 * msPerGameHour;
+    const claim481h = calculateOfflineClaim({
+      ...baseInput,
+      toTime: BASE_TIME + elapsed481h,
+    });
+    expect(claim481h).not.toBeNull();
+    expect(computeOfflineExtendHours(elapsed481h, 480)).toBe(1);
+    expect(claim481h?.canExtend).toBe(true);
   });
 });
 

@@ -18,7 +18,7 @@ import type {
 import type { ClearedForestRun, TaxRateByClass } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
-import { areTaxRatesUniform, normalizeTaxRateByClass } from './economy';
+import { areTaxRatesUniform, computeOfflineExtendHours, normalizeTaxRateByClass } from './economy';
 import { clampInt, floorDiv, mulDivFloor } from './fixed-math';
 import type { CitySaveData } from './save-codec';
 import { hasActiveAgriTechPark, hasActiveRewardBuilding } from './sync-costs';
@@ -583,7 +583,7 @@ export function calculateOfflineClaim(
     },
     totalTax,
     netAmount: totalTax - maintenance,
-    canExtend: rawOfflineHoursMilli > capHoursMilli,
+    canExtend: computeOfflineExtendHours(elapsedMs, capHours, config) > 0,
   };
 }
 

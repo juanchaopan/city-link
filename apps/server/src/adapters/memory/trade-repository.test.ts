@@ -92,6 +92,24 @@ function createMemoryTradeAdHarness(): TradeAdContractHarness {
     getOfflineClaim(id) {
       return db.offlineClaims.get(id) ?? null;
     },
+    seedDoneCityEndJob(cityId) {
+      db.jobs.set(`city_end_${cityId}`, {
+        id: `city_end_${cityId}`,
+        kind: 'city_end',
+        key: cityId,
+        step: 1,
+        state: 'done',
+        payload: { cityId, endReason: 'old' },
+        lease_until: 0,
+        owner: null,
+        retries: 0,
+        updated_at: 1_000,
+      });
+    },
+    getJobState(jobId) {
+      const job = db.jobs.get(jobId);
+      return job ? { state: job.state, payload: { ...job.payload } } : null;
+    },
   };
 }
 

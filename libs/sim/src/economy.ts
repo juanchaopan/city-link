@@ -500,24 +500,53 @@ export function getDefaultFreeGrantLimits(
   };
 }
 
-/**
- * 计算单次看视频领资金的金额（纯整数分，客户端展示与服务端发奖共用）：
- * 四类已核每小时平均税之和 × `videoMoneyGameHours` 与本级保底取大值。
- */
-export function computeVideoMoneyAmount(
+function computeAvgHourlyVerifiedTax(
   verifiedTaxByClass: TaxByClass,
-  level: number,
-  config: BalanceConfig = BALANCE_CONFIG_V1,
+  verifiedHoursMilli: number,
 ): number {
-  const hourlyTaxSum =
+  const safeHoursMilli = Math.trunc(verifiedHoursMilli);
+  if (safeHoursMilli <= 0) return 0;
+  const totalTax =
     Math.max(0, Math.trunc(verifiedTaxByClass.residential)) +
     Math.max(0, Math.trunc(verifiedTaxByClass.commercial)) +
     Math.max(0, Math.trunc(verifiedTaxByClass.industrial)) +
     Math.max(0, Math.trunc(verifiedTaxByClass.agricultural));
+  if (totalTax <= 0) return 0;
+  return mulDivFloor(totalTax, 1_000, safeHoursMilli);
+}
+
+/**
+ * 计算单次看视频领资金的金额（纯整数分，客户端展示与服务端发奖共用）：
+ * 按 EMA 累计时长 `verifiedHoursMilli` 还原四类已核每小时平均税
+ * `avgHourlyTax = verifiedHoursMilli > 0 ? floor(totalTax * 1000 / verifiedHoursMilli) : 0`，
+ * 再与本级保底取大值。
+ */
+export function computeVideoMoneyAmount(
+  verifiedTaxByClass: TaxByClass,
+  verifiedHoursMilli: number,
+  level: number,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  const avgHourlyTax = computeAvgHourlyVerifiedTax(verifiedTaxByClass, verifiedHoursMilli);
   return Math.max(
-    hourlyTaxSum * config.money.videoMoneyGameHours,
+    avgHourlyTax * config.money.videoMoneyGameHours,
     getVideoMoneyFloor(level, config),
   );
+}
+
+/**
+ * 计算单次离线可延长的整游戏小时数（纯整数向下取整，客户端与服务端共用）：
+ * `elapsedHours = floor(max(0, elapsedMs) / (secPerGameHour * 1000))`，
+ * 超出 `capHours` 的部分截断在 `[0, offlineExtendGameHours]` 范围内。
+ */
+export function computeOfflineExtendHours(
+  elapsedMs: number,
+  capHours: number,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  const msPerGameHour = config.time.calendar.secPerGameHour * 1_000;
+  const elapsedHours = floorDiv(Math.max(0, Math.trunc(elapsedMs)), msPerGameHour);
+  return clampInt(elapsedHours - Math.trunc(capHours), 0, config.time.offlineExtendGameHours);
 }
 
 /**
@@ -573,14 +602,8 @@ export function computeDailyTollCap(
   verifiedHoursMilli: number,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): number {
-  if (verifiedHoursMilli <= 0) return 0;
-  const totalTax =
-    Math.max(0, verifiedTaxByClass.residential) +
-    Math.max(0, verifiedTaxByClass.commercial) +
-    Math.max(0, verifiedTaxByClass.industrial) +
-    Math.max(0, verifiedTaxByClass.agricultural);
-  if (totalTax <= 0) return 0;
-  const avgHourlyTax = mulDivFloor(totalTax, 1_000, verifiedHoursMilli);
+  const avgHourlyTax = computeAvgHourlyVerifiedTax(verifiedTaxByClass, verifiedHoursMilli);
+  if (avgHourlyTax <= 0) return 0;
   const scale = config.time.calendar.gameHoursPerDay * config.money.freight.dailyTollCapOfTaxBps;
   return mulDivFloor(avgHourlyTax, scale, BPS_SCALE);
 }

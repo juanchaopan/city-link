@@ -33,6 +33,7 @@ import {
   type StoredDoc,
 } from './db';
 import {
+  cancelVerifiedAdGrantInCloudbase,
   claimFreeGrantSlotInCloudbase,
   createAdGrantInCloudbase,
   executeAdGrantInCloudbase,
@@ -492,12 +493,34 @@ function buildCloudbaseTradeSettlementMethods(): Pick<
   };
 }
 
+async function findCreditsByCityAndSeqsInCloudbase(
+  db: CloudbaseDatabase,
+  cityId: string,
+  seqs: readonly number[],
+): Promise<CreditDoc[]> {
+  const uniqueSeqs = Array.from(new Set(seqs));
+  if (uniqueSeqs.length === 0) return [];
+  const res = await db
+    .collection('credit')
+    .where({ city_id: cityId, seq: db.command.in(uniqueSeqs) })
+    .limit(Math.min(CLOUDBASE_MAX_LIMIT, uniqueSeqs.length))
+    .get<StoredDoc<CreditDoc>>();
+  return res.data.map(fromStoredDoc).sort((a, b) => a.seq - b.seq);
+}
+
+async function findMailByIdInCloudbase(db: CloudbaseDatabase, mailId: string) {
+  const doc = await getDocOrNull<StoredMailRecord>(db.collection('mail').doc(mailId));
+  return doc ? toServerMailDocFromCloudbase(doc) : null;
+}
+
 /** 微信云数据库版 trade 仓储：所有入账、升级奖励与过路费划转均使用 doc() 事务保证幂等与连续序号。 */
 export function createCloudbaseTradeRepository(): TradeRepository {
   return {
     grantCreditIdempotent: (input) => grantCreditInCloudbase(getDatabase(), input),
     listCredits: (cityId, afterSeq, limit) =>
       listCreditsInCloudbase(getDatabase(), cityId, afterSeq, limit),
+    findCreditsByCityAndSeqs: (cityId, seqs) =>
+      findCreditsByCityAndSeqsInCloudbase(getDatabase(), cityId, seqs),
     createOfflineClaimWithCredit: (input) => createOfflineClaimInCloudbase(getDatabase(), input),
     transferTollToCredit: (input) => transferTollInCloudbase(getDatabase(), input),
 
@@ -506,6 +529,8 @@ export function createCloudbaseTradeRepository(): TradeRepository {
     findAdGrantByTransactionId: (transactionId) =>
       findAdGrantByTransactionIdInCloudbase(getDatabase(), transactionId),
     verifyAdGrantByCallback: (input) => verifyAdGrantByCallbackInCloudbase(getDatabase(), input),
+    cancelVerifiedAdGrant: (adGrantId) =>
+      cancelVerifiedAdGrantInCloudbase(getDatabase(), adGrantId),
 
     async listVerifiedAdGrants(playerId, cityId) {
       const res = await getDatabase()
@@ -546,6 +571,7 @@ export function createCloudbaseTradeRepository(): TradeRepository {
 
     findOfflineClaimById: (id) => findCloudbaseDocById<OfflineClaimDoc>('offline_claim', id),
     findRewardByMailId: (mailId) => findCloudbaseDocById<RewardDoc>('reward', mailId),
+    findMailById: (mailId) => findMailByIdInCloudbase(getDatabase(), mailId),
 
     ...buildCloudbaseTradeSettlementMethods(),
     claimLevelRewardTransaction: (input) => claimLevelRewardInCloudbase(getDatabase(), input),

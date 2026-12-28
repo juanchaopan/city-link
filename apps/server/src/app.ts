@@ -112,6 +112,7 @@ function buildTradeAdCityPort(getCity: () => CityService | null): TradeAdCityPor
       getCity()?.findLatestHistoryCityName(playerId) ?? Promise.resolve(null),
     hasActiveConstruction: (cityId, constructionId) =>
       getCity()?.hasActiveConstruction(cityId, constructionId) ?? Promise.resolve(false),
+    getPlayerMailVersion: (cityId) => getCity()?.getPlayerMailVersion(cityId) ?? Promise.resolve(0),
   };
 }
 

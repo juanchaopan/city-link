@@ -506,7 +506,7 @@ describe('世界服务：位置分配、留位、旧线头预览与分段开地�
       if (slot) slot.terrain_score = score;
     }
 
-    // 1. 首城（isNewCity=false）：在 [0, 1) 均匀采样 200 次，高分位 c_1_1_5 占比应远高于低分位 c_1_1_2
+    // 1. 首城（isNewCity=false）：在 [0, 1) 均匀独立采样 200 次，高分位 c_1_1_5 占比应远高于低分位 c_1_1_2
     let firstCityHighHits = 0;
     let firstCityLowHits = 0;
     for (let i = 0; i < 200; i += 1) {
@@ -522,6 +522,11 @@ describe('世界服务：位置分配、留位、旧线头预览与分段开地�
       expect(res.current.slotId).not.toBe('c_1_1_1');
       if (res.current.slotId === 'c_1_1_5') firstCityHighHits += 1;
       if (res.current.slotId === 'c_1_1_2') firstCityLowHits += 1;
+      await server.app.world.releaseSlotOfferHold(
+        playerId,
+        res.current.slotId,
+        res.current.offerId,
+      );
     }
     // 理论权重：170/200 = 85% vs 10/200 = 5%
     expect(firstCityHighHits).toBeGreaterThan(150);
@@ -538,7 +543,7 @@ describe('世界服务：位置分配、留位、旧线头预览与分段开地�
       }),
     ).rejects.toMatchObject({ code: 'NEW_PLAYER_PAUSED' });
 
-    // 2. 开新城（isNewCity=true）：等权抽选（4 候选各约 25%）且不受 new_player_paused 限制
+    // 2. 开新城（isNewCity=true）：等权独立抽选（4 候选各约 25%）且不受 new_player_paused 限制
     const newCityCounts = new Map<string, number>();
     for (let i = 0; i < 40; i += 1) {
       const u = (i + 0.5) / 40;
@@ -552,11 +557,61 @@ describe('世界服务：位置分配、留位、旧线头预览与分段开地�
         randomFloat: () => u,
       });
       newCityCounts.set(res.current.slotId, (newCityCounts.get(res.current.slotId) ?? 0) + 1);
+      await server.app.world.releaseSlotOfferHold(
+        playerId,
+        res.current.slotId,
+        res.current.offerId,
+      );
     }
     expect(newCityCounts.get('c_1_1_2')).toBe(10);
     expect(newCityCounts.get('c_1_1_3')).toBe(10);
     expect(newCityCounts.get('c_1_1_4')).toBe(10);
     expect(newCityCounts.get('c_1_1_5')).toBe(10);
+  });
+
+  it('rerollSlot 候选池排除玩家全部有效留位，deferHoldLimit 回滚时完好保留既有 3 个留位', async () => {
+    let nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+    await preparePlayer(server, 'openid-reroll-defer');
+    const enterRes = await server.call(
+      { action: 'enter', protocolVersion: PROTOCOL_VERSION },
+      'openid-reroll-defer',
+    );
+    if (!enterRes.ok) return;
+    const playerId = (enterRes.data as { playerId: string }).playerId;
+    const player = server.database.players.get(playerId);
+    if (!player) throw new Error('player missing');
+
+    const ttlMs = BALANCE_CONFIG_V1.time.slotHoldTtlSec * 1000;
+    seedHeldOffer(server, playerId, 'c_1_1_1', nowMs + 10, nowMs + ttlMs);
+    seedHeldOffer(server, playerId, 'c_1_1_2', nowMs + 20, nowMs + ttlMs);
+    seedHeldOffer(server, playerId, 'c_1_1_3', nowMs + 30, nowMs + ttlMs);
+
+    nowMs += 500;
+    const deferred = await server.app.world.rerollSlot({
+      player,
+      currentSlotId: 'c_1_1_3',
+      newPlayerPaused: false,
+      previousCityName: null,
+      isNewCity: true,
+      deferHoldLimit: true,
+      randomFloat: () => 0, // 候选 [c_1_1_4, c_1_1_5, c_1_1_6, c_1_1_7] -> 绝不抽回 c_1_1_1/2/3
+    });
+    expect(deferred.current.slotId).toBe('c_1_1_4');
+    expect(server.database.slots.get('c_1_1_1')?.held_by).toBe(playerId);
+    expect(server.database.slots.get('c_1_1_2')?.held_by).toBe(playerId);
+    expect(server.database.slots.get('c_1_1_3')?.held_by).toBe(playerId);
+
+    // 失败回滚释放新留位后，原 3 个有效留位全部完好无损
+    await server.app.world.releaseSlotOfferHold(
+      playerId,
+      deferred.current.slotId,
+      deferred.current.offerId,
+    );
+    expect(server.database.slots.get('c_1_1_4')?.held_by).toBeNull();
+    expect(server.database.slots.get('c_1_1_1')?.held_by).toBe(playerId);
+    expect(server.database.slots.get('c_1_1_2')?.held_by).toBe(playerId);
+    expect(server.database.slots.get('c_1_1_3')?.held_by).toBe(playerId);
   });
 
   it('rerollSlot 维护 3 留位上限、支持并发抢占回退候选池并在无其他空位时抛 NO_ALTERNATIVE_SLOT', async () => {
@@ -578,7 +633,7 @@ describe('世界服务：位置分配、留位、旧线头预览与分段开地�
     seedHeldOffer(server, playerId, 'c_1_1_2', nowMs + 20, nowMs + ttlMs);
     seedHeldOffer(server, playerId, 'c_1_1_3', nowMs + 30, nowMs + ttlMs);
 
-    // 换出第 4 个不同槽位 c_1_1_5 -> 最旧的 c_1_1_1 留位自动释放，recentOffers 维持 3 条
+    // 正式换出第 4 个不同槽位 c_1_1_7 -> 最旧的 c_1_1_1 留位自动释放，recentOffers 维持 3 条
     nowMs += 1_000;
     const rerolled = await server.app.world.rerollSlot({
       player,
@@ -586,9 +641,9 @@ describe('世界服务：位置分配、留位、旧线头预览与分段开地�
       newPlayerPaused: false,
       previousCityName: null,
       isNewCity: true,
-      randomFloat: () => 0.99, // 候选 [c_1_1_1, c_1_1_2, c_1_1_4, c_1_1_5] -> 命中 c_1_1_5
+      randomFloat: () => 0.99, // 候选 [c_1_1_4, c_1_1_5, c_1_1_6, c_1_1_7] -> 命中 c_1_1_7
     });
-    expect(rerolled.current.slotId).toBe('c_1_1_5');
+    expect(rerolled.current.slotId).toBe('c_1_1_7');
     expect(rerolled.recentOffers).toHaveLength(3);
     expect(server.database.slots.get('c_1_1_1')?.held_by).toBeNull();
 
@@ -598,7 +653,7 @@ describe('世界服务：位置分配、留位、旧线头预览与分段开地�
       rerolled.current.slotId,
       rerolled.current.offerId,
     );
-    expect(server.database.slots.get('c_1_1_5')?.held_by).toBeNull();
+    expect(server.database.slots.get('c_1_1_7')?.held_by).toBeNull();
 
     // 除当前位 c_1_1_3 外把其余所有空位标记被他人占用 -> 抛 NO_ALTERNATIVE_SLOT
     for (const slot of server.database.slots.values()) {
