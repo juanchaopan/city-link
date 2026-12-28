@@ -168,6 +168,22 @@ export interface CitySummaryDoc {
   mall_cap_2plus?: number;
 }
 
+/** 判断城市摘要是否拥有在用海外口岸（国际机场或国际港）。 */
+export function hasForeignGatewayInSummary(summary: CitySummaryDoc): boolean {
+  if (summary.ended) return false;
+  if (
+    (summary.facilities?.internationalAirport ?? 0) > 0 ||
+    (summary.facilities?.internationalPort ?? 0) > 0
+  ) {
+    return true;
+  }
+  return (
+    summary.hub_facilities?.some(
+      (f) => f.subtype === 'internationalAirport' || f.subtype === 'internationalPort',
+    ) ?? false
+  );
+}
+
 /** city_inbox 集合文档（_id 为 `city_id`）。 */
 export interface CityInboxDoc {
   id: string;

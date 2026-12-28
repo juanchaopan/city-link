@@ -11,13 +11,12 @@ import {
   computeBuildingDailySupply,
   computeVerifiedSupply,
   computeVerifiedThroughRoutes,
+  forEachFacilityContactTile,
   getBorderTileIndex,
   hasActiveRewardBuilding,
   isMallCategory,
   isObjectOperational,
   normalizeTransportHubSubtype,
-  SIM_MAP_SIZE,
-  tileIndexOf,
   type SettlementHubFacility,
   type SettlementRewardAttraction,
   type ThroughRouteBorderPort,
@@ -70,7 +69,8 @@ type DemandCategory =
 
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 
-function isForbiddenObjectKey(key: string): boolean {
+/** 过滤原型污染及 Object.prototype 固有属性键。 */
+export function isForbiddenObjectKey(key: string): boolean {
   return FORBIDDEN_OBJECT_KEYS.has(key) || Object.hasOwn(Object.prototype, key);
 }
 
@@ -391,33 +391,15 @@ function buildRailTileAdjacency(rails: VerifiedCityState['rails']): Map<number, 
   return adj;
 }
 
-function collectSingleStationContactRailTiles(
-  fac: SyncFacilityObject,
-  railAdj: ReadonlyMap<number, number[]>,
-  seeds: number[],
-): void {
-  const x0 = Math.max(0, fac.anchorX - 1);
-  const y0 = Math.max(0, fac.anchorY - 1);
-  const x1 = Math.min(SIM_MAP_SIZE - 1, fac.anchorX + fac.width);
-  const y1 = Math.min(SIM_MAP_SIZE - 1, fac.anchorY + fac.depth);
-  for (let y = y0; y <= y1; y += 1) {
-    const outY = y < fac.anchorY || y >= fac.anchorY + fac.depth;
-    for (let x = x0; x <= x1; x += 1) {
-      const outX = x < fac.anchorX || x >= fac.anchorX + fac.width;
-      if (outX && outY) continue;
-      const tile = tileIndexOf(x, y);
-      if (railAdj.has(tile)) seeds.push(tile);
-    }
-  }
-}
-
 function collectPassengerStationContactRailTiles(
   stations: readonly SyncFacilityObject[],
   railAdj: ReadonlyMap<number, number[]>,
 ): number[] {
   const seeds: number[] = [];
   for (const fac of stations) {
-    collectSingleStationContactRailTiles(fac, railAdj, seeds);
+    forEachFacilityContactTile(fac, (tile) => {
+      if (railAdj.has(tile)) seeds.push(tile);
+    });
   }
   return seeds;
 }

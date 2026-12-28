@@ -70,7 +70,11 @@ import {
   type PlannedBorderRecheckMutation,
 } from './city-border-recheck';
 import { buildPlannedCitySnapshot } from './city-snapshot';
-import { buildPlannedCitySummary, shouldBuildCitySummary } from './city-summary';
+import {
+  buildPlannedCitySummary,
+  isForbiddenObjectKey,
+  shouldBuildCitySummary,
+} from './city-summary';
 import {
   collectAllowedBorderRailTiles,
   collectAllowedBorderStationTiles,
@@ -1076,8 +1080,6 @@ function planTollTransfer(
   return { amount: inbox.toll_pending, tollUpto: inbox.toll_upto };
 }
 
-const FORBIDDEN_SALE_RATE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
-
 function computeExpectedSettledGameDate(
   clockOrigin: number,
   settleOffsetSec: number,
@@ -1093,13 +1095,13 @@ function extractTierSaleRatesForHistory(
   const out: Record<string, TierSaleRateEntry> = {};
   if (cityEntry.tier_sale_rates) {
     for (const [key, entry] of Object.entries(cityEntry.tier_sale_rates)) {
-      if (FORBIDDEN_SALE_RATE_KEYS.has(key) || Object.hasOwn(Object.prototype, key)) continue;
+      if (isForbiddenObjectKey(key)) continue;
       out[key] = { ...entry };
     }
     return out;
   }
   for (const [key, rate] of Object.entries(cityEntry.sale_rates)) {
-    if (FORBIDDEN_SALE_RATE_KEYS.has(key) || Object.hasOwn(Object.prototype, key)) continue;
+    if (isForbiddenObjectKey(key)) continue;
     out[key] = {
       regionalMilli: Math.min(1_000, Math.max(0, Math.trunc(rate))),
       nationalMilli: 0,
@@ -1212,14 +1214,13 @@ function appendPairPortsForSummary(params: {
 }
 
 async function resolveCityMatchedBorderPortsForSummary(params: {
-  deps: SyncCityDeps;
   borderCache: SyncAttemptBorderCache;
   city: CityDoc;
   recheckMutations: readonly PlannedBorderRecheckMutation[];
 }): Promise<ThroughRouteBorderPort[]> {
   const pairs = await params.borderCache.loadCityBorderPairs();
   if (pairs.length === 0) return [];
-  const neighbors = await params.deps.world.getRegionNeighborSlots(params.city.slot_id);
+  const neighbors = await params.borderCache.loadRegionNeighborSlots(params.city.slot_id);
   const edgeByNeighborSlot = new Map(neighbors.map((n) => [n.slot.id, n.edge]));
   const result: ThroughRouteBorderPort[] = [];
   for (const pair of pairs) {
@@ -1368,6 +1369,7 @@ async function runBorderRecheckIfNeeded(params: {
     deadlinePaused,
     serverNow: base.serverNow,
     loadCityBorderPairs: () => base.borderCache.loadCityBorderPairs(),
+    loadRegionNeighborSlots: () => base.borderCache.loadRegionNeighborSlots(base.city.slot_id),
   });
 }
 
@@ -1419,7 +1421,6 @@ async function loadSummaryBorderPortsIfNeeded(params: {
   });
   if (!needsSummary) return [];
   return resolveCityMatchedBorderPortsForSummary({
-    deps: params.base.deps,
     borderCache: params.base.borderCache,
     city: params.base.city,
     recheckMutations: params.recheckMutations,
@@ -1453,18 +1454,15 @@ async function buildSyncPlan(params: BuildSyncPlanParams): Promise<SyncPlan> {
     params.settleOffsetSec,
     serverNow,
   );
-  const regionResult = await refreshRegionSaleCaps(
-    deps.trade,
-    city,
-    batch.nextVerifiedState,
-    expectedSettledGameDate,
-  );
-  const portRecheck = await runBorderRecheckIfNeeded({
-    base: params,
-    batch,
-    plannedImmediateOps,
-    deadlinePaused,
-  });
+  const [regionResult, portRecheck] = await Promise.all([
+    refreshRegionSaleCaps(deps.trade, city, batch.nextVerifiedState, expectedSettledGameDate),
+    runBorderRecheckIfNeeded({
+      base: params,
+      batch,
+      plannedImmediateOps,
+      deadlinePaused,
+    }),
+  ]);
   const borderPortsForSummary = await loadSummaryBorderPortsIfNeeded({
     base: params,
     batch,
@@ -1984,7 +1982,7 @@ async function executeSingleSyncAttempt(
     deps.repository.findCitySnapshotsByIds([city.id]),
   ]);
   const ctxFields = extractSyncContextFields(deps, city, slotCtx, snapshots);
-  const borderCache = createSyncAttemptBorderCache(deps.repository, city.id);
+  const borderCache = createSyncAttemptBorderCache(deps.repository, deps.world, city.id);
   const plan = await buildSyncPlan({
     deps,
     borderCache,

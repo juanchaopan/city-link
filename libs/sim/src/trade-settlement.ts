@@ -914,24 +914,34 @@ function finalizeCityTollsAndPorts(
   return { totalToll, byPort, transitFlows };
 }
 
+function isBetterNationalTarget(
+  demand: number,
+  regionId: string,
+  best: { readonly dem: number; readonly id: string | undefined },
+): boolean {
+  if (demand <= 0) return false;
+  if (demand !== best.dem) return demand > best.dem;
+  return best.id !== undefined && regionId.localeCompare(best.id) < 0;
+}
+
 function pickBestNationalRegionName(
   cat: MarketCommodityKey,
   preferredName: string | undefined,
   targets: readonly NationalTargetRegionInfo[] | undefined,
 ): string {
-  if (targets && targets.length > 0) {
-    let bestName: string | undefined;
-    let bestDem = 0;
-    const sorted = [...targets].sort((a, b) => a.regionId.localeCompare(b.regionId));
-    for (const r of sorted) {
-      const d = r.leftoverDemand[cat] ?? 0;
-      if (d > bestDem) {
-        bestDem = d;
-        bestName = r.regionName;
-      }
+  if (!targets || targets.length === 0) return preferredName ?? '全国市场';
+  let bestId: string | undefined;
+  let bestName: string | undefined;
+  let bestDem = 0;
+  for (const r of targets) {
+    const d = r.leftoverDemand[cat] ?? 0;
+    if (isBetterNationalTarget(d, r.regionId, { dem: bestDem, id: bestId })) {
+      bestDem = d;
+      bestId = r.regionId;
+      bestName = r.regionName;
     }
-    if (bestName) return bestName;
   }
+  if (bestName) return bestName;
   return preferredName ?? '全国市场';
 }
 

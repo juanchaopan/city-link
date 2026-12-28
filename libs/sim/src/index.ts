@@ -381,6 +381,7 @@ export {
   commitFacilityDemolish,
   commitPlaceFacility,
   estimateFacilityDemolishImpact,
+  findExistingHubInGroup,
   previewFacilityBrush,
   previewFacilityDemolish,
   previewPlaceFacility,
@@ -886,6 +887,7 @@ export {
   evaluateSplitStrikes,
   findMainRoadComponents,
   findMainRoadComponentsFromState,
+  forEachFacilityContactTile,
   isBorderUpgradeNotDemolish,
 } from './border-connectivity';
 export type {

@@ -3,11 +3,7 @@ import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Graphics } from 'pixi.js';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import type { EconomyOverlayData } from '../game/economy-controller';
-import type {
-  FreightExitIconKind,
-  FreightIntensityTier,
-  TollSourceItem,
-} from '../game/trade-controller';
+import type { FreightIntensityTier, TollSourceItem } from '../game/trade-controller';
 import { computeBuildingFootprintQuad } from './building-draw';
 import { createDailyTollBadgeNode, drawFreightExitMiniIcon } from './freight-overlay';
 import { MAP_SIZE, type MapCamera, type WorldPoint } from './map-camera';
@@ -30,15 +26,6 @@ const FEEDBACK_TRAVEL_PX = 18;
 const MAX_FEEDBACK_BUILDINGS = 48;
 const TOLL_OFFSCREEN_MARGIN = 120;
 const TOLL_BADGE_VIEWPORT_PAD = 8;
-
-const PORT_KIND_TO_EXIT_ICON: Readonly<Record<TollSourceItem['portKind'], FreightExitIconKind>> = {
-  highway: 'highway',
-  rail: 'rail',
-  riverPort: 'river_port',
-  domesticAirport: 'domestic_airport',
-  internationalAirport: 'international_airport',
-  internationalPort: 'international_port',
-};
 
 export interface EconomyOverlayStats {
   readonly activeCategory: EconomyOverlayData['category'] | null;
@@ -67,7 +54,7 @@ function createTollSourceHaloMarker(src: TollSourceItem): Container {
     .stroke({ color: GOLD_STROKE, width: 1.8 })
     .circle(0, 0, 10)
     .fill(0xffffff);
-  drawFreightExitMiniIcon(g, PORT_KIND_TO_EXIT_ICON[src.portKind], 0, 0);
+  drawFreightExitMiniIcon(g, src.exitIconKind, 0, 0);
   marker.addChild(g);
   return marker;
 }

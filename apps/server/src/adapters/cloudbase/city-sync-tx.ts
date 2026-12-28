@@ -1,24 +1,25 @@
 import type { BorderPortKind } from '@city-link/protocol';
 import { isDeadlineExpiredAfterGrace, isNeighborRequestingUs } from '@city-link/sim';
-import type {
-  ApplyBorderPairMutationTxInput,
-  ApplyBorderPairMutationTxResult,
-  BorderExpiryGuard,
-  BorderPairDoc,
-  CancelBorderConstructionTxInput,
-  CancelBorderConstructionTxResult,
-  CityDoc,
-  CityInboxDoc,
-  CitySnapshotDoc,
-  CitySummaryDoc,
-  MailDoc,
-  ResolveLineHeadMailSpec,
-  RunningPortRef,
-  StampCitySyncInput,
-  SyncAuditDelta,
-  SyncAuditDoc,
-  SystemBorderPairMutationTxInput,
-  SystemBorderPairMutationTxResult,
+import {
+  hasForeignGatewayInSummary,
+  type ApplyBorderPairMutationTxInput,
+  type ApplyBorderPairMutationTxResult,
+  type BorderExpiryGuard,
+  type BorderPairDoc,
+  type CancelBorderConstructionTxInput,
+  type CancelBorderConstructionTxResult,
+  type CityDoc,
+  type CityInboxDoc,
+  type CitySnapshotDoc,
+  type CitySummaryDoc,
+  type MailDoc,
+  type ResolveLineHeadMailSpec,
+  type RunningPortRef,
+  type StampCitySyncInput,
+  type SyncAuditDelta,
+  type SyncAuditDoc,
+  type SystemBorderPairMutationTxInput,
+  type SystemBorderPairMutationTxResult,
 } from '../../modules/city/repository/city-repository';
 import { MAIL_RETENTION_MS } from '../../modules/shared';
 import type { RegionDoc } from '../../modules/world/repository/world-repository';
@@ -856,21 +857,6 @@ export async function incrementCityTollPendingInCloudbase(
   );
 }
 
-function hasForeignGatewayInCloudSummary(summary: CitySummaryDoc): boolean {
-  if (summary.ended) return false;
-  if (
-    (summary.facilities?.internationalAirport ?? 0) > 0 ||
-    (summary.facilities?.internationalPort ?? 0) > 0
-  ) {
-    return true;
-  }
-  return (
-    summary.hub_facilities?.some(
-      (f) => f.subtype === 'internationalAirport' || f.subtype === 'internationalPort',
-    ) ?? false
-  );
-}
-
 const MAX_REGION_QUERY_BATCH = 100;
 
 /** 统计指定地区集合中拥有在用国际机场或国际港的非 ended 城市数。 */
@@ -889,7 +875,7 @@ export async function countActiveCitiesWithForeignGatewayInCloudbase(
       .limit(CLOUDBASE_MAX_LIMIT)
       .get<StoredDoc<CitySummaryDoc>>();
     for (const doc of res.data) {
-      if (hasForeignGatewayInCloudSummary(fromStoredDoc(doc))) {
+      if (hasForeignGatewayInSummary(fromStoredDoc(doc))) {
         total += 1;
       }
     }

@@ -24,6 +24,7 @@ import {
   getBorderPortTradeInfo,
   getBuildingTradeDestination,
   getHubBubbleInfo,
+  getMissingChannelAction,
   type HubBubbleInfo,
   type TollSourceItem,
 } from '../../game/trade-controller';
@@ -243,18 +244,6 @@ function openFacilityBubble(rt: BuildHostRuntime, inspect: Inspected<'facility'>
   return true;
 }
 
-const MISSING_CHANNEL_FALLBACK_TARGET: Readonly<
-  Record<
-    Exclude<MissingChannelKind, null | 'neighbor'>,
-    { readonly category: 'roads' | 'hubs'; readonly tool: string }
-  >
-> = {
-  riverPort: { category: 'hubs', tool: 'river_port' },
-  rail: { category: 'roads', tool: 'rail_freight_station' },
-  airport: { category: 'hubs', tool: 'domestic_airport' },
-  internationalAirport: { category: 'hubs', tool: 'international_airport' },
-};
-
 function openMissingChannelTool(
   rt: BuildHostRuntime,
   channel: Exclude<MissingChannelKind, null>,
@@ -262,8 +251,8 @@ function openMissingChannelTool(
   buildingContext: { readonly buildingId: number; readonly tileIndex: number },
 ): void {
   clearActiveBubble(rt);
-  const action = tradeInfo?.missingChannelAction;
-  if (channel === 'neighbor' || action?.openFreightView) {
+  const action = tradeInfo?.missingChannelAction ?? getMissingChannelAction(channel);
+  if (action.openFreightView) {
     if (rt.callbacks.onOpenFreightViewFromBuilding) {
       rt.callbacks.onOpenFreightViewFromBuilding(
         buildingContext.buildingId,
@@ -274,11 +263,9 @@ function openMissingChannelTool(
     showToastMessage(rt, '货运视图未就绪');
     return;
   }
-  const fallback = MISSING_CHANNEL_FALLBACK_TARGET[channel];
-  rt.buildController.openTray(
-    action?.buildCategory ?? fallback.category,
-    action?.buildTool ?? fallback.tool,
-  );
+  if (action.buildCategory && action.buildTool) {
+    rt.buildController.openTray(action.buildCategory, action.buildTool);
+  }
 }
 
 function openBuildingBubble(rt: BuildHostRuntime, inspect: Inspected<'building'>): true {

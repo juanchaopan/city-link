@@ -9,12 +9,21 @@ import type {
   EdgeDirection,
   ThroughRouteCongestionItem,
 } from '@city-link/protocol';
-import { evaluateBorderPortMatch } from './border-connectivity';
+import {
+  collectHighwaySegmentEndpoints,
+  DisjointSet,
+  evaluateBorderPortMatch,
+  forEachFacilityContactTile,
+  forEachPairedHighwayEndpoints,
+  isRailFreightStationFacility,
+  unionSameLayerSegment,
+} from './border-connectivity';
 import type {
   BorderBuildingInput,
   BorderFacilityInput,
   BorderRailSegmentInput,
   BorderRoadSegmentInput,
+  HighwayEndpointRef,
 } from './border-connectivity';
 import { getBorderTileIndex } from './border-rules';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
@@ -193,18 +202,11 @@ function populateNormalRoadNodesAndEdges(
   }
 }
 
-interface HwEndpoint {
-  readonly tile: number;
-  readonly dx: number;
-  readonly dy: number;
-  readonly nodeId: number;
-}
-
 function addHighwaySegmentToGraph(
   graph: RoadCostGraph,
   seg: BorderRoadSegmentInput,
   edgeOwners: Map<number, number>,
-  endpoints: HwEndpoint[],
+  endpoints: HighwayEndpointRef[],
 ): void {
   const layer = seg.elevated ? LAYER_ELEV_HW : LAYER_GROUND_HW;
   const base = layer * SIM_TILE_COUNT;
@@ -223,91 +225,22 @@ function addHighwaySegmentToGraph(
     const crossNode = cross ? edgeOwners.get(tileEdgeKey(cross[0], cross[1])) : undefined;
     if (crossNode !== undefined) addUndirectedEdge(graph, nodeA, crossNode, HIGHWAY_TILE_COST);
   });
-  recordHighwayEndpoints(seg.tiles, nodeIds, endpoints);
-}
-
-function recordHighwayEndpoints(
-  tiles: readonly number[],
-  nodeIds: readonly number[],
-  endpoints: HwEndpoint[],
-): void {
-  const len = tiles.length;
-  if (len === 0) return;
-  const first = tiles[0] ?? 0;
-  if (len === 1) {
-    endpoints.push({ tile: first, dx: 0, dy: 0, nodeId: nodeIds[0] ?? 0 });
-    return;
-  }
-  const second = tiles[1] ?? 0;
-  const last = tiles[len - 1] ?? 0;
-  const prev = tiles[len - 2] ?? 0;
-  endpoints.push({
-    tile: first,
-    dx: tileXOf(first) - tileXOf(second),
-    dy: tileYOf(first) - tileYOf(second),
-    nodeId: nodeIds[0] ?? 0,
-  });
-  endpoints.push({
-    tile: last,
-    dx: tileXOf(last) - tileXOf(prev),
-    dy: tileYOf(last) - tileYOf(prev),
-    nodeId: nodeIds[len - 1] ?? 0,
-  });
-}
-
-function indexEndpointsByTile(endpoints: readonly HwEndpoint[]): Map<number, HwEndpoint[]> {
-  const byTile = new Map<number, HwEndpoint[]>();
-  for (const ep of endpoints) {
-    const list = byTile.get(ep.tile);
-    if (list) list.push(ep);
-    else byTile.set(ep.tile, [ep]);
-  }
-  return byTile;
-}
-
-function linkSingleAbuttingEndpoint(
-  graph: RoadCostGraph,
-  ep: HwEndpoint,
-  byTile: ReadonlyMap<number, HwEndpoint[]>,
-): void {
-  if (ep.dx === 0 && ep.dy === 0) return;
-  const nx = tileXOf(ep.tile) + ep.dx;
-  const ny = tileYOf(ep.tile) + ep.dy;
-  if (!isInsideMap(nx, ny)) return;
-  for (const target of byTile.get(tileIndexOf(nx, ny)) ?? []) {
-    if (target.dx === -ep.dx && target.dy === -ep.dy) {
-      addUndirectedEdge(graph, ep.nodeId, target.nodeId, HIGHWAY_TILE_COST);
-    }
-  }
-}
-
-function linkAbuttingHighwayEndpoints(
-  graph: RoadCostGraph,
-  endpoints: readonly HwEndpoint[],
-): void {
-  const byTile = indexEndpointsByTile(endpoints);
-  for (const list of byTile.values()) {
-    const first = list[0];
-    if (!first) continue;
-    for (let i = 1; i < list.length; i++) {
-      const other = list[i];
-      if (other) addUndirectedEdge(graph, first.nodeId, other.nodeId, HIGHWAY_TILE_COST);
-    }
-  }
-  for (const ep of endpoints) {
-    linkSingleAbuttingEndpoint(graph, ep, byTile);
-  }
+  endpoints.push(
+    ...collectHighwaySegmentEndpoints(seg.tiles, nodeIds[0] ?? 0, nodeIds[nodeIds.length - 1] ?? 0),
+  );
 }
 
 function populateHighways(graph: RoadCostGraph, roads: readonly BorderRoadSegmentInput[]): void {
   const groundEdges = new Map<number, number>();
   const elevEdges = new Map<number, number>();
-  const endpoints: HwEndpoint[] = [];
+  const endpoints: HighwayEndpointRef[] = [];
   for (const seg of roads) {
     if (seg.grade !== 'highway' || !isOperationalInput(seg.status)) continue;
     addHighwaySegmentToGraph(graph, seg, seg.elevated ? elevEdges : groundEdges, endpoints);
   }
-  linkAbuttingHighwayEndpoints(graph, endpoints);
+  forEachPairedHighwayEndpoints(endpoints, (a, b) => {
+    addUndirectedEdge(graph, a, b, HIGHWAY_TILE_COST);
+  });
 }
 
 function connectSingleBridgeTile(
@@ -342,32 +275,14 @@ function populateRoadBridges(graph: RoadCostGraph, objects: readonly BorderFacil
   }
 }
 
-function forEachFacilityContact(
-  fac: BorderFacilityInput,
-  visit: (tile: number, inside: boolean) => void,
-): void {
-  const x0 = Math.max(0, fac.anchorX - 1);
-  const y0 = Math.max(0, fac.anchorY - 1);
-  const x1 = Math.min(SIM_MAP_SIZE - 1, fac.anchorX + fac.width);
-  const y1 = Math.min(SIM_MAP_SIZE - 1, fac.anchorY + fac.depth);
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      const outX = x < fac.anchorX || x >= fac.anchorX + fac.width;
-      const outY = y < fac.anchorY || y >= fac.anchorY + fac.depth;
-      if (outX && outY) continue;
-      visit(tileIndexOf(x, y), !outX && !outY);
-    }
-  }
-}
-
 function linkBridgeFacilityPerimeter(
   graph: RoadCostGraph,
   fac: BorderFacilityInput,
   bridgeNode: number,
   isRamp: boolean,
 ): void {
-  forEachFacilityContact(fac, (tile, inside) => {
-    if (isRamp && inside && !graph.bridgeTileToNode.has(tile)) {
+  forEachFacilityContactTile(fac, (tile, isPerimeter) => {
+    if (isRamp && !isPerimeter && !graph.bridgeTileToNode.has(tile)) {
       graph.bridgeTileToNode.set(tile, bridgeNode);
     }
     connectSingleBridgeTile(graph, bridgeNode, tile, isRamp);
@@ -460,78 +375,35 @@ function computeHighwayThroughRoutes(
   return routes;
 }
 
-class SmallUnionFind {
-  private readonly parent: Int32Array;
-
-  constructor(size: number) {
-    this.parent = new Int32Array(size);
-    for (let i = 0; i < size; i++) this.parent[i] = i;
-  }
-
-  find(x: number): number {
-    let r = x;
-    while ((this.parent[r] ?? r) !== r) r = this.parent[r] ?? r;
-    let c = x;
-    while (c !== r) {
-      const n = this.parent[c] ?? r;
-      this.parent[c] = r;
-      c = n;
-    }
-    return r;
-  }
-
-  union(a: number, b: number): void {
-    const ra = this.find(a);
-    const rb = this.find(b);
-    if (ra !== rb) this.parent[rb] = ra;
-  }
-}
-
-function isFreightStation(fac: BorderFacilityInput): boolean {
-  return (
-    fac.kind === 'transport_facility' &&
-    isOperationalInput(fac.status) &&
-    (fac.subtype === 'rail_freight_station' || fac.subtype === 'railFreightStation')
-  );
-}
-
 function connectStationToRailTiles(
   fac: BorderFacilityInput,
   facNode: number,
   railTileOwner: ReadonlyMap<number, number>,
   stationTileOwner: Map<number, number>,
-  uf: SmallUnionFind,
+  uf: DisjointSet,
 ): void {
-  forEachFacilityContact(fac, (tile, inside) => {
+  forEachFacilityContactTile(fac, (tile, isPerimeter) => {
     const rOwner = railTileOwner.get(tile);
     if (rOwner !== undefined) uf.union(facNode, rOwner);
-    if (inside && !stationTileOwner.has(tile)) stationTileOwner.set(tile, facNode);
+    if (!isPerimeter && !stationTileOwner.has(tile)) stationTileOwner.set(tile, facNode);
   });
 }
 
 function buildRailConnectivity(state: VerifiedStateForThroughRoutes): {
-  readonly uf: SmallUnionFind;
+  readonly uf: DisjointSet;
   readonly tileOwner: Map<number, number>;
 } {
   const rails = state.rails.filter((r) => isOperationalInput(r.status));
-  const stations = state.objects.filter(isFreightStation);
-  const uf = new SmallUnionFind(rails.length + stations.length);
+  const stations = state.objects.filter(
+    (fac) => isOperationalInput(fac.status) && isRailFreightStationFacility(fac),
+  );
+  const uf = new DisjointSet(rails.length + stations.length);
   const railTileOwner = new Map<number, number>();
   const edgeOwner = new Map<number, number>();
   for (let i = 0; i < rails.length; i++) {
     const seg = rails[i];
     if (!seg) continue;
-    for (const tile of seg.tiles) {
-      const prev = railTileOwner.get(tile);
-      if (prev === undefined) railTileOwner.set(tile, i);
-      else uf.union(prev, i);
-    }
-    forEachPathEdge(seg.tiles, (a, b) => {
-      edgeOwner.set(tileEdgeKey(a, b), i);
-      const cross = crossingDiagonal(a, b);
-      const crossOwner = cross ? edgeOwner.get(tileEdgeKey(cross[0], cross[1])) : undefined;
-      if (crossOwner !== undefined) uf.union(crossOwner, i);
-    });
+    unionSameLayerSegment(seg.tiles, i, railTileOwner, edgeOwner, uf);
   }
   const tileOwner = new Map<number, number>(railTileOwner);
   for (let s = 0; s < stations.length; s++) {

@@ -8,7 +8,6 @@
  * - 无任何操作按钮。
  */
 
-import type { TransportHubKey } from '@city-link/sim';
 import { Container, Graphics } from 'pixi.js';
 import { formatDailyTollBadgeText, type HubBubbleInfo } from '../../game/trade-controller';
 import { formatPopulation } from '../format';
@@ -202,9 +201,4 @@ export function createHubBubbleContent(
   }
 
   return { content, width: BUBBLE_WIDTH, height: BUBBLE_HEIGHT };
-}
-
-/** 根据枢纽类型返回 E10 气泡展示图标键（测试辅助）。 */
-export function resolveHubBubbleKind(hubKey: TransportHubKey): TransportHubKey {
-  return hubKey;
 }

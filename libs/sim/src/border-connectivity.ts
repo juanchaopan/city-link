@@ -396,7 +396,7 @@ export function findMainRoadComponentsFromState(
 }
 
 /** 小规模并查集（用于高速网与铁路网连通分片）。 */
-class DisjointSet {
+export class DisjointSet {
   private readonly parent: Int32Array;
 
   constructor(size: number) {
@@ -427,7 +427,8 @@ class DisjointSet {
   }
 }
 
-function forEachFacilityContactTile(
+/** 遍历设施占地及四向紧邻外圈格（不含四角），`isPerimeter` 标明是否为外圈格。 */
+export function forEachFacilityContactTile(
   fac: Pick<SyncFacilityObject, 'anchorX' | 'anchorY' | 'width' | 'depth'>,
   visit: (tile: number, isPerimeter: boolean) => void,
 ): void {
@@ -451,7 +452,8 @@ function isBridgeFacility(fac: BorderFacilityInput): boolean {
   );
 }
 
-function isRailFreightStationFacility(fac: BorderFacilityInput): boolean {
+/** 判断设施是否为铁路货运站。 */
+export function isRailFreightStationFacility(fac: BorderFacilityInput): boolean {
   return (
     fac.kind === 'transport_facility' &&
     (fac.subtype === 'rail_freight_station' || fac.subtype === 'railFreightStation')
@@ -465,7 +467,8 @@ interface TrunkNetworkGraph {
   readonly normalComponentsByRoot: ReadonlyMap<number, ReadonlySet<number>>;
 }
 
-function unionSameLayerSegment(
+/** 在同层（地面高速/高架高速/铁路）登记路段格与斜向交叉边并合并连通分量。 */
+export function unionSameLayerSegment(
   tiles: readonly number[],
   nodeIdx: number,
   tileOwner: Map<number, number>,
@@ -485,18 +488,24 @@ function unionSameLayerSegment(
   });
 }
 
-interface EndpointSpec {
+/** 高速段端点及其朝外延伸方向向量，用于跨层或邻接端头对接。 */
+export interface HighwayEndpointRef {
   readonly tile: number;
   readonly dx: number;
   readonly dy: number;
-  readonly nodeIdx: number;
+  readonly nodeId: number;
 }
 
-function collectSegmentEndpoints(tiles: readonly number[], nodeIdx: number): EndpointSpec[] {
+/** 提取单条高速路段的首尾端点及朝外方向向量（两端可绑定不同节点编号）。 */
+export function collectHighwaySegmentEndpoints(
+  tiles: readonly number[],
+  startNodeId: number,
+  endNodeId: number = startNodeId,
+): HighwayEndpointRef[] {
   const len = tiles.length;
   if (len === 0) return [];
   const first = tiles[0] ?? 0;
-  if (len === 1) return [{ tile: first, dx: 0, dy: 0, nodeIdx }];
+  if (len === 1) return [{ tile: first, dx: 0, dy: 0, nodeId: startNodeId }];
   const second = tiles[1] ?? 0;
   const last = tiles[len - 1] ?? 0;
   const beforeLast = tiles[len - 2] ?? 0;
@@ -505,52 +514,21 @@ function collectSegmentEndpoints(tiles: readonly number[], nodeIdx: number): End
       tile: first,
       dx: tileXOf(first) - tileXOf(second),
       dy: tileYOf(first) - tileYOf(second),
-      nodeIdx,
+      nodeId: startNodeId,
     },
     {
       tile: last,
       dx: tileXOf(last) - tileXOf(beforeLast),
       dy: tileYOf(last) - tileYOf(beforeLast),
-      nodeIdx,
+      nodeId: endNodeId,
     },
   ];
 }
 
-function indexHighwayEndpoints(highways: readonly BorderRoadSegmentInput[]): {
-  readonly byTile: Map<number, EndpointSpec[]>;
-  readonly allEndpoints: EndpointSpec[];
-} {
-  const byTile = new Map<number, EndpointSpec[]>();
-  const allEndpoints: EndpointSpec[] = [];
-  for (let i = 0; i < highways.length; i++) {
-    const seg = highways[i];
-    if (!seg) continue;
-    for (const ep of collectSegmentEndpoints(seg.tiles, i)) {
-      allEndpoints.push(ep);
-      addToGroup(byTile, ep.tile, ep);
-    }
-  }
-  return { byTile, allEndpoints };
-}
-
-function unionSharedTileEndpoints(
-  byTile: ReadonlyMap<number, EndpointSpec[]>,
-  uf: DisjointSet,
-): void {
-  for (const list of byTile.values()) {
-    const first = list[0];
-    if (!first) continue;
-    for (let i = 1; i < list.length; i++) {
-      const other = list[i];
-      if (other) uf.union(first.nodeIdx, other.nodeIdx);
-    }
-  }
-}
-
-function unionAbuttingEndpoint(
-  ep: EndpointSpec,
-  byTile: ReadonlyMap<number, EndpointSpec[]>,
-  uf: DisjointSet,
+function visitAbuttingEndpoints(
+  ep: HighwayEndpointRef,
+  byTile: ReadonlyMap<number, HighwayEndpointRef[]>,
+  onPair: (nodeA: number, nodeB: number) => void,
 ): void {
   if (ep.dx === 0 && ep.dy === 0) return;
   const nx = tileXOf(ep.tile) + ep.dx;
@@ -558,17 +536,40 @@ function unionAbuttingEndpoint(
   if (!isInGridBounds(nx, ny)) return;
   for (const target of byTile.get(tileIndexOf(nx, ny)) ?? []) {
     if (target.dx === -ep.dx && target.dy === -ep.dy) {
-      uf.union(ep.nodeIdx, target.nodeIdx);
+      onPair(ep.nodeId, target.nodeId);
     }
   }
 }
 
-function linkHighwayEndpoints(highways: readonly BorderRoadSegmentInput[], uf: DisjointSet): void {
-  const { byTile, allEndpoints } = indexHighwayEndpoints(highways);
-  unionSharedTileEndpoints(byTile, uf);
-  for (const ep of allEndpoints) {
-    unionAbuttingEndpoint(ep, byTile, uf);
+/** 对齐所有同格重合及相邻反方向头对头的高速端点并触发配对回调。 */
+export function forEachPairedHighwayEndpoints(
+  endpoints: readonly HighwayEndpointRef[],
+  onPair: (nodeA: number, nodeB: number) => void,
+): void {
+  const byTile = new Map<number, HighwayEndpointRef[]>();
+  for (const ep of endpoints) addToGroup(byTile, ep.tile, ep);
+  for (const list of byTile.values()) {
+    const first = list[0];
+    if (!first) continue;
+    for (let i = 1; i < list.length; i++) {
+      const other = list[i];
+      if (other) onPair(first.nodeId, other.nodeId);
+    }
   }
+  for (const ep of endpoints) {
+    visitAbuttingEndpoints(ep, byTile, onPair);
+  }
+}
+
+function linkHighwayEndpoints(highways: readonly BorderRoadSegmentInput[], uf: DisjointSet): void {
+  const endpoints: HighwayEndpointRef[] = [];
+  for (let i = 0; i < highways.length; i++) {
+    const seg = highways[i];
+    if (seg) endpoints.push(...collectHighwaySegmentEndpoints(seg.tiles, i));
+  }
+  forEachPairedHighwayEndpoints(endpoints, (a, b) => {
+    uf.union(a, b);
+  });
 }
 
 function collectNormalComponentsByRoot(

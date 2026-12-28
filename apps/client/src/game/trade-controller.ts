@@ -208,6 +208,7 @@ export interface TollSourceItem {
   readonly portKey: string;
   readonly sourceKind: 'border_port' | 'river_mouth' | 'hub_facility';
   readonly portKind: RegionResultPortKind;
+  readonly exitIconKind: FreightExitIconKind;
   readonly displayName: string;
   readonly x: number;
   readonly y: number;
@@ -315,6 +316,13 @@ const MISSING_CHANNEL_ACTIONS: Readonly<
 };
 
 const ORDERED_EDGES: readonly EdgeDirection[] = ['N', 'E', 'S', 'W'];
+
+/** 查询建筑缺失外部通道对应的默认跳转动作。 */
+export function getMissingChannelAction(
+  channel: Exclude<MissingChannelKind, null>,
+): MissingChannelAction {
+  return MISSING_CHANNEL_ACTIONS[channel];
+}
 
 /** 将分格式化为纯整数带千分位元字串，例如 `125000` -> `过路 +¥1,250/天`。 */
 export function formatDailyTollBadgeText(tollAmountFen: number): string {
@@ -1114,6 +1122,7 @@ export function buildTollSourcesViewModel(
     portKey: metric.portKey,
     sourceKind: ep.sourceKind,
     portKind: metric.kind,
+    exitIconKind: ep.exitIconKind,
     displayName: ep.displayName,
     x: ep.x,
     y: ep.y,

@@ -12,6 +12,7 @@ import type { MarketCommodityKey } from './building-catalog';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { clampInt, mulDivFloor } from './fixed-math';
+import { popMin, pushMin } from './int-heap';
 import { formatBorderPortKey, formatHubPortKey } from './through-routes';
 
 const LOGISTICS_PARK_FACTOR_BPS = 7_500;
@@ -452,40 +453,22 @@ function reconstructLandPath(
 }
 
 interface WaterSearchResult {
-  readonly dist: Map<string, number>;
-  readonly parent: Map<string, string>;
-}
-
-function pickNearestUnvisitedSlot(
-  allSlots: readonly string[],
-  dist: ReadonlyMap<string, number>,
-  visited: ReadonlySet<string>,
-): string | undefined {
-  let bestSlot: string | undefined;
-  let bestD = COST_INF;
-  for (const s of allSlots) {
-    if (visited.has(s)) continue;
-    const d = dist.get(s) ?? COST_INF;
-    if (d < bestD) {
-      bestD = d;
-      bestSlot = s;
-    }
-  }
-  return bestSlot;
+  readonly dist: Int32Array;
+  readonly parent: Int32Array;
 }
 
 function relaxWaterSlotNeighbors(
-  entry: SettlementRiverSlotEntry,
+  u: number,
   nextDist: number,
-  bestSlot: string,
-  state: { dist: Map<string, number>; parent: Map<string, string> },
-  riverBySlot: ReadonlyMap<string, SettlementRiverSlotEntry>,
+  stride: number,
+  state: { readonly dist: Int32Array; readonly parent: Int32Array; readonly heap: number[] },
+  neighbors: readonly number[],
 ): void {
-  for (const nextSlot of entry.neighbors) {
-    if (!riverBySlot.has(nextSlot)) continue;
-    if (nextDist < (state.dist.get(nextSlot) ?? COST_INF)) {
-      state.dist.set(nextSlot, nextDist);
-      state.parent.set(nextSlot, bestSlot);
+  for (const nextIdx of neighbors) {
+    if (nextDist < (state.dist[nextIdx] ?? COST_INF)) {
+      state.dist[nextIdx] = nextDist;
+      state.parent[nextIdx] = u;
+      pushMin(state.heap, nextDist * stride + nextIdx);
     }
   }
 }
@@ -493,28 +476,50 @@ function relaxWaterSlotNeighbors(
 function runWaterSearchFromSlot(
   startSlotId: string,
   originCost: number,
-  ctx: Pick<FreightRoutingContext, 'regionId' | 'riverBySlot' | 'cityBySlot' | 'config'>,
+  ctx: Pick<
+    FreightRoutingContext,
+    | 'regionId'
+    | 'riverBySlot'
+    | 'riverSlots'
+    | 'riverSlotIndex'
+    | 'riverNeighbors'
+    | 'cityBySlot'
+    | 'config'
+  >,
 ): WaterSearchResult {
-  const state = { dist: new Map<string, number>(), parent: new Map<string, string>() };
-  const visited = new Set<string>();
-  const allSlots = [...ctx.riverBySlot.keys()].sort();
-  if (!ctx.riverBySlot.has(startSlotId)) return state;
-  state.dist.set(startSlotId, originCost);
+  const n = ctx.riverSlots.length;
+  const dist = new Int32Array(n).fill(COST_INF);
+  const parent = new Int32Array(n).fill(-1);
+  const startIdx = ctx.riverSlotIndex.get(startSlotId);
+  if (startIdx === undefined) return { dist, parent };
 
-  while (visited.size < allSlots.length) {
-    const bestSlot = pickNearestUnvisitedSlot(allSlots, state.dist, visited);
-    if (!bestSlot) break;
-    visited.add(bestSlot);
-    const entry = ctx.riverBySlot.get(bestSlot);
+  const stride = Math.max(1, n);
+  const heap: number[] = [];
+  dist[startIdx] = originCost;
+  pushMin(heap, originCost * stride + startIdx);
+
+  while (heap.length > 0) {
+    const key = popMin(heap);
+    if (key === undefined) break;
+    const u = key % stride;
+    const baseDist = Math.trunc(key / stride);
+    if (baseDist > (dist[u] ?? COST_INF)) continue;
+    const slotId = ctx.riverSlots[u];
+    const entry = slotId !== undefined ? ctx.riverBySlot.get(slotId) : undefined;
     if (!entry) continue;
-    const baseDist = state.dist.get(bestSlot) ?? COST_INF;
     const exitCost =
-      bestSlot === startSlotId
+      u === startIdx
         ? 0
         : computeWaterSlotTransitCost(entry, ctx.regionId, ctx.cityBySlot, ctx.config);
-    relaxWaterSlotNeighbors(entry, baseDist + exitCost, bestSlot, state, ctx.riverBySlot);
+    relaxWaterSlotNeighbors(
+      u,
+      baseDist + exitCost,
+      stride,
+      { dist, parent, heap },
+      ctx.riverNeighbors[u] ?? [],
+    );
   }
-  return state;
+  return { dist, parent };
 }
 
 function computeWaterSlotTransitCost(
@@ -532,38 +537,48 @@ function computeWaterSlotTransitCost(
   );
 }
 
+function buildWaterTransitHopForSlot(
+  slotIdx: number,
+  waterTollBps: number,
+  ctx: FreightRoutingContext,
+): RouteTransitHop | undefined {
+  const slotId = ctx.riverSlots[slotIdx];
+  if (!slotId || ctx.riverBySlot.get(slotId)?.regionId !== ctx.regionId) return undefined;
+  const midCity = ctx.cityBySlot.get(slotId);
+  if (!midCity) return undefined;
+  const dockId = getCityPrimaryDockId(midCity);
+  const portKey = dockId !== undefined ? formatHubPortKey('riverPort', dockId) : 'waterway:river';
+  return {
+    cityId: midCity.cityId,
+    fromPortKey: portKey,
+    toPortKey: portKey,
+    mode: 'waterway',
+    tollRateBps: waterTollBps,
+    recordTransitFlow: false,
+    portKind: 'riverPort',
+    ...(dockId !== undefined ? { facilityId: dockId } : {}),
+  };
+}
+
 function collectWaterTransitHops(
-  sellerSlotId: string,
-  buyerSlotId: string,
+  sellerSlotIdx: number,
+  buyerSlotIdx: number,
   waterSearch: WaterSearchResult,
   ctx: FreightRoutingContext,
 ): RouteTransitHop[] {
-  const midSlots: string[] = [];
-  let cur = waterSearch.parent.get(buyerSlotId);
-  while (cur && cur !== sellerSlotId) {
-    midSlots.push(cur);
-    cur = waterSearch.parent.get(cur);
+  const midIndices: number[] = [];
+  let cur = waterSearch.parent[buyerSlotIdx] ?? -1;
+  while (cur >= 0 && cur !== sellerSlotIdx) {
+    midIndices.push(cur);
+    cur = waterSearch.parent[cur] ?? -1;
   }
-  midSlots.reverse();
+  midIndices.reverse();
 
   const hops: RouteTransitHop[] = [];
   const waterTollBps = ctx.config.money.freight.tollRateBps.waterway;
-  for (const slotId of midSlots) {
-    if (ctx.riverBySlot.get(slotId)?.regionId !== ctx.regionId) continue;
-    const midCity = ctx.cityBySlot.get(slotId);
-    if (!midCity) continue;
-    const dockId = getCityPrimaryDockId(midCity);
-    const portKey = dockId !== undefined ? formatHubPortKey('riverPort', dockId) : 'waterway:river';
-    hops.push({
-      cityId: midCity.cityId,
-      fromPortKey: portKey,
-      toPortKey: portKey,
-      mode: 'waterway',
-      tollRateBps: waterTollBps,
-      recordTransitFlow: false,
-      portKind: 'riverPort',
-      ...(dockId !== undefined ? { facilityId: dockId } : {}),
-    });
+  for (const slotIdx of midIndices) {
+    const hop = buildWaterTransitHopForSlot(slotIdx, waterTollBps, ctx);
+    if (hop) hops.push(hop);
   }
   return hops;
 }
@@ -576,10 +591,14 @@ function buildWaterPathBetweenCities(
 ): ResolvedFreightPath | undefined {
   const sellerDock = getCityPrimaryDockId(seller);
   const buyerDock = getCityPrimaryDockId(buyer);
-  const baseDist = waterSearch.dist.get(buyer.slotId);
+  const sellerSlotIdx = ctx.riverSlotIndex.get(seller.slotId);
+  const buyerSlotIdx = ctx.riverSlotIndex.get(buyer.slotId);
+  const baseDist = buyerSlotIdx !== undefined ? waterSearch.dist[buyerSlotIdx] : undefined;
   if (
     sellerDock === undefined ||
     buyerDock === undefined ||
+    sellerSlotIdx === undefined ||
+    buyerSlotIdx === undefined ||
     baseDist === undefined ||
     baseDist >= COST_INF
   ) {
@@ -604,7 +623,7 @@ function buildWaterPathBetweenCities(
       kind: 'riverPort',
       facilityId: buyerDock,
     },
-    hops: collectWaterTransitHops(seller.slotId, buyer.slotId, waterSearch, ctx),
+    hops: collectWaterTransitHops(sellerSlotIdx, buyerSlotIdx, waterSearch, ctx),
   };
 }
 
@@ -618,12 +637,37 @@ export interface FreightRoutingContext {
   readonly connectedSetsByCity: ReadonlyMap<string, ReadonlySet<string>>;
   readonly borderPairs: readonly SettlementBorderPairInput[];
   readonly riverBySlot: ReadonlyMap<string, SettlementRiverSlotEntry>;
+  readonly riverSlots: readonly string[];
+  readonly riverSlotIndex: ReadonlyMap<string, number>;
+  readonly riverNeighbors: readonly (readonly number[])[];
   readonly highwayGraph: LandModeGraph;
   readonly railGraph: LandModeGraph;
   readonly highwaySearches: Map<string, LandSearchState>;
   readonly railSearches: Map<string, LandSearchState>;
   readonly waterSearches: Map<string, WaterSearchResult>;
   readonly regionalPathCache: Map<string, ResolvedFreightPath | null>;
+}
+
+function buildRiverSlotIndex(riverBySlot: ReadonlyMap<string, SettlementRiverSlotEntry>): {
+  readonly riverSlots: readonly string[];
+  readonly riverSlotIndex: ReadonlyMap<string, number>;
+  readonly riverNeighbors: readonly (readonly number[])[];
+} {
+  const riverSlots = [...riverBySlot.keys()].sort();
+  const riverSlotIndex = new Map<string, number>();
+  for (let i = 0; i < riverSlots.length; i++) {
+    const slotId = riverSlots[i];
+    if (slotId !== undefined) riverSlotIndex.set(slotId, i);
+  }
+  const riverNeighbors = riverSlots.map((slotId) => {
+    const out: number[] = [];
+    for (const nextSlot of riverBySlot.get(slotId)?.neighbors ?? []) {
+      const idx = riverSlotIndex.get(nextSlot);
+      if (idx !== undefined) out.push(idx);
+    }
+    return out;
+  });
+  return { riverSlots, riverSlotIndex, riverNeighbors };
 }
 
 /** 构造一次地区结算复用的选路上下文。 */
@@ -645,6 +689,7 @@ export function createFreightRoutingContext(
   }
   const riverBySlot = new Map<string, SettlementRiverSlotEntry>();
   for (const e of riverSlotEntries) riverBySlot.set(e.slotId, e);
+  const { riverSlots, riverSlotIndex, riverNeighbors } = buildRiverSlotIndex(riverBySlot);
 
   const highwayGraph = buildLandModeGraph(
     'highway',
@@ -669,6 +714,9 @@ export function createFreightRoutingContext(
     connectedSetsByCity,
     borderPairs,
     riverBySlot,
+    riverSlots,
+    riverSlotIndex,
+    riverNeighbors,
     highwayGraph,
     railGraph,
     highwaySearches: new Map(),
@@ -807,7 +855,8 @@ export function listWaterwayConnectedPairs(ctx: FreightRoutingContext): [string,
     for (let j = i + 1; j < dockCities.length; j++) {
       const b = dockCities[j];
       if (!b) continue;
-      if ((search.dist.get(b.slotId) ?? COST_INF) < COST_INF) {
+      const bIdx = ctx.riverSlotIndex.get(b.slotId);
+      if (bIdx !== undefined && (search.dist[bIdx] ?? COST_INF) < COST_INF) {
         pairs.push([a.cityId, b.cityId]);
       }
     }

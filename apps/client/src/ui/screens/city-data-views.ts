@@ -246,7 +246,6 @@ function mountServiceViewUi(
     onSelectFreightSubMode: (subMode) => {
       if (rt.freightSubMode === subMode) return;
       rt.freightSubMode = subMode;
-      syncFreightOverlayToMap(rt);
       refreshServiceViewUi(rt);
     },
     onLockedSubMode: (requiredLevel) => {
@@ -288,7 +287,7 @@ function createPopulationViewController(
 function applyServiceViewToMap(rt: CityScreenRuntime): void {
   rt.mapView?.setDataView(rt.serviceViewMode, rt.serviceViewSubMode);
   rt.mapView?.setTrafficSubMode(rt.trafficSubMode);
-  syncFreightOverlayToMap(rt);
+  if (rt.serviceViewMode !== 'freight') rt.mapView?.setFreightViewModel(null);
 }
 
 function applyServiceViewFrozenOptions(

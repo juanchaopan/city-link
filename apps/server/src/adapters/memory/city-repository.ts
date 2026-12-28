@@ -8,28 +8,29 @@ import {
   updateXpLevelMilestones,
   XP_LEVEL_MILESTONE_COUNT,
 } from '@city-link/sim';
-import type {
-  ApplyBorderPairMutationTxInput,
-  ApplyBorderPairMutationTxResult,
-  BorderExpiryGuard,
-  BorderPairDoc,
-  CancelBorderConstructionTxInput,
-  CancelBorderConstructionTxResult,
-  CityDoc,
-  CityRepository,
-  CitySnapshotDoc,
-  CitySummaryDoc,
-  CreateCityTxInput,
-  CreateCityTxResult,
-  MailDoc,
-  ResolveLineHeadMailSpec,
-  RunningPortRef,
-  StampCitySyncInput,
-  SyncAuditDelta,
-  SystemBorderPairMutationTxInput,
-  SystemBorderPairMutationTxResult,
-  UpgradeCityLevelTxInput,
-  UpgradeCityLevelTxResult,
+import {
+  hasForeignGatewayInSummary,
+  type ApplyBorderPairMutationTxInput,
+  type ApplyBorderPairMutationTxResult,
+  type BorderExpiryGuard,
+  type BorderPairDoc,
+  type CancelBorderConstructionTxInput,
+  type CancelBorderConstructionTxResult,
+  type CityDoc,
+  type CityRepository,
+  type CitySnapshotDoc,
+  type CitySummaryDoc,
+  type CreateCityTxInput,
+  type CreateCityTxResult,
+  type MailDoc,
+  type ResolveLineHeadMailSpec,
+  type RunningPortRef,
+  type StampCitySyncInput,
+  type SyncAuditDelta,
+  type SystemBorderPairMutationTxInput,
+  type SystemBorderPairMutationTxResult,
+  type UpgradeCityLevelTxInput,
+  type UpgradeCityLevelTxResult,
 } from '../../modules/city/repository/city-repository';
 import { isCityEndedOrEnding, MAIL_RETENTION_MS } from '../../modules/shared';
 import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
@@ -830,21 +831,6 @@ function buildMemoryCityBorderRepoMethods(
       return Promise.resolve();
     },
   };
-}
-
-function hasForeignGatewayInSummary(summary: CitySummaryDoc): boolean {
-  if (summary.ended) return false;
-  if (
-    (summary.facilities?.internationalAirport ?? 0) > 0 ||
-    (summary.facilities?.internationalPort ?? 0) > 0
-  ) {
-    return true;
-  }
-  return (
-    summary.hub_facilities?.some(
-      (f) => f.subtype === 'internationalAirport' || f.subtype === 'internationalPort',
-    ) ?? false
-  );
 }
 
 function listCitySummariesByRegionInMemory(db: MemoryDatabase, regionId: string): CitySummaryDoc[] {

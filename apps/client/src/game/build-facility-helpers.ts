@@ -8,8 +8,8 @@ import {
   type FacilitySpec,
   type FacilitySyncDelta,
   type FacilityUndoRecord,
+  findExistingHubInGroup,
   getRailNetwork,
-  getTransportHubUniqueGroup,
   hasCentralParkEmptyLand,
   isCoastalTerrain,
   isFacilityConnectedToRoad,
@@ -220,20 +220,6 @@ function isSpecialAnchorValid(
   return spec.terrainRule !== 'empty_land_no_expropriate' || hasCentralParkEmptyLand(state, rect);
 }
 
-function findExistingHubInUniqueGroup(
-  state: CitySimState,
-  group: NonNullable<FacilitySpec['hubUniqueGroup']>,
-) {
-  for (const fac of state.facilities.values()) {
-    if (fac.kind !== 'transport_facility' || fac.status === 'demolishing') continue;
-    const key = normalizeTransportHubSubtype(fac.subtype, fac.level);
-    if (key && getTransportHubUniqueGroup(key) === group) {
-      return { fac, key };
-    }
-  }
-  return null;
-}
-
 function intersectAirportUpgradeBounds(
   existing: FacilityFootprintRect,
   fp: { readonly width: number; readonly depth: number },
@@ -261,13 +247,13 @@ function resolveTransportHubAnchorBounds(
   if (base.minX > base.maxX || base.minY > base.maxY) return null;
   if (!spec.hubUniqueGroup) return base;
 
-  const existing = findExistingHubInUniqueGroup(state, spec.hubUniqueGroup);
+  const existing = findExistingHubInGroup(state, spec.hubUniqueGroup);
   if (!existing) return base;
   const canUpgradeDomestic =
     spec.canonicalSubtype === 'internationalAirport' &&
-    existing.key === 'domesticAirport' &&
-    existing.fac.status === 'active';
-  return canUpgradeDomestic ? intersectAirportUpgradeBounds(existing.fac, fp, base) : null;
+    normalizeTransportHubSubtype(existing.subtype, existing.level) === 'domesticAirport' &&
+    existing.status === 'active';
+  return canUpgradeDomestic ? intersectAirportUpgradeBounds(existing, fp, base) : null;
 }
 
 function canPlaceTransportHubAt(params: {

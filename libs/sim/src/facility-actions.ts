@@ -424,7 +424,8 @@ function hasExistingReward(state: CitySimState, rewardId: string): boolean {
   return false;
 }
 
-function findExistingHubInGroup(
+/** 查找同唯一上限分组内已在场（非拆除中）的交通枢纽设施。 */
+export function findExistingHubInGroup(
   state: CitySimState,
   group: TransportHubUniqueGroup,
 ): SyncFacilityObject | undefined {
