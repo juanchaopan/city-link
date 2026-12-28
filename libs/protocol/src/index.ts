@@ -45,8 +45,14 @@ import {
 } from './level-mail';
 import { cityNeighborsRequestSchema } from './neighbors';
 import { notifySubscribeRequestSchema } from './notify';
+import { offlineCollectRequestSchema } from './offline';
 import { slotPreviewRequestSchema, slotSelectRequestSchema } from './slot';
-import { citySyncRequestSchema, creditListRequestSchema, taxRateByClassSchema } from './sync';
+import {
+  citySyncRequestSchema,
+  creditListRequestSchema,
+  offlineClaimSummarySchema,
+  taxRateByClassSchema,
+} from './sync';
 
 export {
   adGrantPurposeSchema,
@@ -237,6 +243,13 @@ export {
 } from './notify';
 
 export {
+  offlineCollectRequestSchema,
+  offlineCollectResultSchema,
+  type OfflineCollectRequest,
+  type OfflineCollectResult,
+} from './offline';
+
+export {
   baselineRebuildSchema,
   borderPortActiveHeadSchema,
   borderPortHeadSchema,
@@ -344,8 +357,8 @@ export {
 } from './sync';
 
 /** 当前协议版本。服务端兼容当前和上一版，更旧的客户端要提示更新。 */
-export const PROTOCOL_VERSION = 12;
-export const MIN_PROTOCOL_VERSION = 11;
+export const PROTOCOL_VERSION = 13;
+export const MIN_PROTOCOL_VERSION = 12;
 
 /** 判断请求协议版本是否位于服务端兼容窗口 [MIN_PROTOCOL_VERSION, PROTOCOL_VERSION] 内。 */
 export function isSupportedProtocolVersion(version: number): boolean {
@@ -424,6 +437,7 @@ export const enterRequestSchema = requestEnvelopeSchema.extend({
   configVersion: z.number().int().positive().optional(),
 });
 export type EnterRequest = z.infer<typeof enterRequestSchema>;
+/** `offlineClaim` 是最近一张还没收下的离线记录，没有就不带。 */
 export const enterResultSchema = z.object({
   playerId: z.string().min(1),
   serverTime: z.number(),
@@ -436,6 +450,7 @@ export const enterResultSchema = z.object({
   state: enterStateSchema,
   sessionId: z.string().min(1).optional(),
   city: activeCityBootstrapSchema.optional(),
+  offlineClaim: offlineClaimSummarySchema.optional(),
   endedCity: endedCitySummarySchema.optional(),
   syncIntervalSec: z.number().int().positive().optional(),
   maintenance: maintenanceStatusSchema.optional(),
@@ -480,10 +495,12 @@ export const sessionResumeRequestSchema = requestEnvelopeSchema.extend({
   forceTakeover: z.boolean(),
 });
 export type SessionResumeRequest = z.infer<typeof sessionResumeRequestSchema>;
+/** `offlineClaim` 是最近一张还没收下的离线记录，没有就不带。 */
 export const sessionResumeResultSchema = z.object({
   serverTime: z.number(),
   sessionId: z.string().min(1),
   city: activeCityBootstrapSchema.optional(),
+  offlineClaim: offlineClaimSummarySchema.optional(),
   syncIntervalSec: z.number().int().positive().optional(),
   maintenance: maintenanceStatusSchema.optional(),
   adRuntime: adRuntimeSchema.optional(),
@@ -508,6 +525,7 @@ export const gameRequestSchema = z.discriminatedUnion('action', [
   borderListRequestSchema,
   borderCheckEdgeRequestSchema,
   notifySubscribeRequestSchema,
+  offlineCollectRequestSchema,
   adBeginRequestSchema,
   adCompleteRequestSchema,
   adFreeClaimRequestSchema,

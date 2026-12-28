@@ -492,7 +492,12 @@ export const cityInboxSchema = z.object({
 });
 export type CityInbox = z.infer<typeof cityInboxSchema>;
 
-/** 服务端新建并下发的离线收益汇总记录。 */
+/**
+ * 一张离线收益记录。
+ *
+ * `maintenance` 是真正从资金里扣掉的离线维护费；`extraHours` 是已经延长了的游戏小时数，
+ * 没延长是 0，还能延长多少由两端按离开的时长另算。
+ */
 export const offlineClaimSummarySchema = z
   .object({
     id: requestIdSchema,
@@ -597,7 +602,11 @@ export const executedAdResultSchema = z.object({
 });
 export type ExecutedAdResult = z.infer<typeof executedAdResultSchema>;
 
-/** 城市增量同步与当场确认操作请求。 */
+/**
+ * 城市增量同步与当场确认操作请求。
+ *
+ * `maintenanceReported` 是 `expenseReported` 里的每小时维护费；协议 v12 客户端不带，按 0 算。
+ */
 export const citySyncRequestSchema = requestEnvelopeSchema
   .extend({
     action: z.literal('city.sync'),
@@ -612,6 +621,7 @@ export const citySyncRequestSchema = requestEnvelopeSchema
     moneyDelta: z.number().int(),
     taxReportedByClass: taxByClassSchema,
     expenseReported: nonNegIntSchema,
+    maintenanceReported: nonNegIntSchema.optional(),
     xpDelta: nonNegIntSchema,
     creditsApplied: nonNegIntSchema,
     changes: syncChangesSchema,
@@ -624,10 +634,13 @@ export const citySyncRequestSchema = requestEnvelopeSchema
   })
   .refine((req) => req.partIndex <= req.partCount, {
     error: '分批序号 partIndex 不能大于总批数 partCount',
+  })
+  .refine((req) => (req.maintenanceReported ?? 0) <= req.expenseReported, {
+    error: '维护费 maintenanceReported 不能大于总支出 expenseReported',
   });
 export type CitySyncRequest = z.infer<typeof citySyncRequestSchema>;
 
-/** 城市增量同步响应。 */
+/** 城市增量同步响应；带 `offlineClaim` 时一定带 `xpTotal`，手机按它对齐总经验。 */
 export const citySyncResultSchema = z.object({
   serverTime: timestampMsSchema,
   syncSeq: nonNegIntSchema,

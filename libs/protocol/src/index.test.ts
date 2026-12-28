@@ -146,42 +146,42 @@ function buildSlotPreviewResult(): SlotPreviewResult {
   };
 }
 
-describe('游戏协议 v12', () => {
-  it('协议版本为 12、最低兼容版本为 11、隐私版本为 1，接受 v11/v12 并拒绝 v10/v13', () => {
-    expect(PROTOCOL_VERSION).toBe(12);
-    expect(MIN_PROTOCOL_VERSION).toBe(11);
+describe('游戏协议 v13', () => {
+  it('协议版本为 13、最低兼容版本为 12、隐私版本为 1，接受 v12/v13 并拒绝 v11/v14', () => {
+    expect(PROTOCOL_VERSION).toBe(13);
+    expect(MIN_PROTOCOL_VERSION).toBe(12);
     expect(REQUIRED_PRIVACY_VERSION).toBe(1);
     expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(MIN_PROTOCOL_VERSION);
 
-    expect(isSupportedProtocolVersion(11)).toBe(true);
     expect(isSupportedProtocolVersion(12)).toBe(true);
-    expect(isSupportedProtocolVersion(10)).toBe(false);
-    expect(isSupportedProtocolVersion(13)).toBe(false);
+    expect(isSupportedProtocolVersion(13)).toBe(true);
+    expect(isSupportedProtocolVersion(11)).toBe(false);
+    expect(isSupportedProtocolVersion(14)).toBe(false);
     expect(isSupportedProtocolVersion(-1)).toBe(false);
-    expect(isSupportedProtocolVersion(11.5)).toBe(false);
+    expect(isSupportedProtocolVersion(12.5)).toBe(false);
 
-    const legacyV11Ping = { action: 'ping', protocolVersion: 11 };
-    const legacyV11Enter = { action: 'enter', protocolVersion: 11 };
-    const legacyV11CreditList = {
+    const legacyV12Ping = { action: 'ping', protocolVersion: 12 };
+    const legacyV12Enter = { action: 'enter', protocolVersion: 12 };
+    const legacyV12CreditList = {
       action: 'credit.list',
-      protocolVersion: 11,
+      protocolVersion: 12,
       cityId: 'p_1_1',
       afterSeq: 0,
     };
-    expect(gameRequestSchema.parse(legacyV11Ping)).toEqual(legacyV11Ping);
-    expect(gameRequestSchema.parse(legacyV11Enter)).toEqual(legacyV11Enter);
-    expect(gameRequestSchema.parse(legacyV11CreditList)).toEqual(legacyV11CreditList);
+    expect(gameRequestSchema.parse(legacyV12Ping)).toEqual(legacyV12Ping);
+    expect(gameRequestSchema.parse(legacyV12Enter)).toEqual(legacyV12Enter);
+    expect(gameRequestSchema.parse(legacyV12CreditList)).toEqual(legacyV12CreditList);
 
-    const outdatedV10Envelope = requestEnvelopeSchema.parse({
+    const outdatedV11Envelope = requestEnvelopeSchema.parse({
       action: 'ping',
-      protocolVersion: 10,
+      protocolVersion: 11,
     });
-    expect(outdatedV10Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
-    expect(isSupportedProtocolVersion(outdatedV10Envelope.protocolVersion)).toBe(false);
+    expect(outdatedV11Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
+    expect(isSupportedProtocolVersion(outdatedV11Envelope.protocolVersion)).toBe(false);
 
-    const futureV13Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 13 });
-    expect(futureV13Envelope.protocolVersion).toBeGreaterThan(PROTOCOL_VERSION);
-    expect(isSupportedProtocolVersion(futureV13Envelope.protocolVersion)).toBe(false);
+    const futureV14Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 14 });
+    expect(futureV14Envelope.protocolVersion).toBeGreaterThan(PROTOCOL_VERSION);
+    expect(isSupportedProtocolVersion(futureV14Envelope.protocolVersion)).toBe(false);
 
     expect(requestEnvelopeSchema.safeParse({ action: 'ping', protocolVersion: -1 }).success).toBe(
       false,
@@ -236,7 +236,7 @@ describe('游戏协议 v12', () => {
     }
   });
 
-  it('校验 21 个动作的合法请求', () => {
+  it('校验 22 个动作的合法请求', () => {
     const validRequests = [
       { protocolVersion: PROTOCOL_VERSION, action: 'ping' },
       { protocolVersion: PROTOCOL_VERSION, action: 'enter' },
@@ -342,6 +342,12 @@ describe('游戏协议 v12', () => {
       },
       {
         protocolVersion: PROTOCOL_VERSION,
+        action: 'offline.collect',
+        cityId: 'p_1_1',
+        offlineClaimId: 'p_1_1_1700000000000',
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
         action: 'ad.begin',
         purpose: 'video_money',
         cityId: 'p_1_1',
@@ -364,6 +370,8 @@ describe('游戏协议 v12', () => {
       },
     ];
 
+    expect(new Set(validRequests.map(({ action }) => action)).size).toBe(22);
+    expect(gameRequestSchema.options).toHaveLength(22);
     for (const request of validRequests) {
       expect(gameRequestSchema.parse(request)).toEqual(request);
     }

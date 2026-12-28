@@ -280,7 +280,8 @@ type CityScopedRequest = Extract<
       | 'city.neighbors'
       | 'level.up'
       | 'border.list'
-      | 'border.checkEdge';
+      | 'border.checkEdge'
+      | 'offline.collect';
   }
 >;
 
@@ -356,6 +357,8 @@ async function handleCityScopedAction(
       return services.city.listBorderPorts(player, request);
     case 'border.checkEdge':
       return services.city.checkBorderEdge(player, request);
+    case 'offline.collect':
+      throw new AppError('BAD_REQUEST', '服务端不支持收下离线记录');
   }
 }
 
