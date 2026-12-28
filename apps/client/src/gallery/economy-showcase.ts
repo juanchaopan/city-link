@@ -21,6 +21,7 @@ import { createCitySimSession } from '../game/city-sim-bridge';
 import { createEconomyController } from '../game/economy-controller';
 import { createLevelController } from '../game/level-controller';
 import type { MailViewModel, NoticeMailViewItem } from '../game/mail-controller';
+import type { RewardedAdController } from '../game/rewarded-ad-controller';
 import { type CityScreenState, computeXpForNextLevel } from '../game/start-flow';
 import type { FreightBorderPortRef } from '../game/trade-controller';
 import { tileToWorld } from '../render/map-camera';
@@ -187,7 +188,7 @@ const ECONOMY_BUILDINGS: readonly BuildingSeedSpec[] = [
   },
 ];
 
-interface ShowcaseOptions {
+export interface EconomyShowcaseOptions {
   readonly metrics: UiLayoutMetrics;
   readonly level?: number;
   readonly money?: number;
@@ -201,6 +202,7 @@ interface ShowcaseOptions {
   readonly pendingMailCount?: number;
   readonly hasNewBuildCards?: boolean;
   readonly mailViewModel?: MailViewModel;
+  readonly adController?: RewardedAdController;
   readonly zoom?: number;
   readonly withTollSources?: boolean;
 }
@@ -458,7 +460,7 @@ function buildMailViewModel(empty: boolean): MailViewModel {
 
 function buildShowcaseCityState(params: {
   readonly terrain: TerrainData;
-  readonly opts: ShowcaseOptions;
+  readonly opts: EconomyShowcaseOptions;
   readonly level: number;
   readonly money: number;
   readonly xp: number;
@@ -567,7 +569,7 @@ function createEconomyTerrain(withNavigableRiver: boolean): TerrainData {
 
 function populateShowcaseSession(
   session: ReturnType<typeof createCitySimSession>,
-  opts: ShowcaseOptions,
+  opts: EconomyShowcaseOptions,
 ): void {
   const state = session.getState();
   if (opts.xpTotal !== undefined) {
@@ -593,7 +595,7 @@ function populateShowcaseSession(
   refreshShowcaseSimSession(session, GALLERY_FIXED_TIME);
 }
 
-function createEconomyShowcaseContext(opts: ShowcaseOptions) {
+export function createEconomyShowcaseContext(opts: EconomyShowcaseOptions) {
   const terrain = createEconomyTerrain(Boolean(opts.withTollSources));
   const level = opts.level ?? 4;
   const money = opts.money ?? DEFAULT_MONEY_FEN;
@@ -647,6 +649,7 @@ function createEconomyShowcaseContext(opts: ShowcaseOptions) {
       economyController,
       levelController,
       mailController,
+      ...(opts.adController ? { adController: opts.adController } : {}),
       frozenSim: true,
       now: () => GALLERY_FIXED_TIME,
     });

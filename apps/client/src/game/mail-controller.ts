@@ -122,6 +122,7 @@ export interface MailController {
   refreshMails(nowMs?: number): Promise<void>;
   markNoticeRead(mailId: string): Promise<MarkNoticeReadOutcome>;
   claimLevelReward(mailId: string): Promise<ClaimLevelRewardOutcome>;
+  applyExternalMailUpdate(mail: MailItem, mailVersion?: number): void;
   syncLocalState(nowMs?: number): void;
   dispose(): void;
 }
@@ -534,6 +535,25 @@ async function runClaimLevelReward(
   }
 }
 
+function applyExternalMailUpdateInRuntime(
+  rt: MailRuntime,
+  mail: MailItem,
+  mailVersion?: number,
+): void {
+  if (rt.disposed) return;
+  const prevItem = rt.serverItems.find((item) => item.id === mail.id);
+  const wasUnresolved = prevItem ? prevItem.resolvedAt === null : true;
+  if (wasUnresolved && mail.resolvedAt !== null && rt.serverPendingCount !== null) {
+    rt.serverPendingCount = Math.max(0, rt.serverPendingCount - 1);
+  }
+  rt.mutationGen += 1;
+  upsertServerMail(rt, mail);
+  if (mailVersion !== undefined) {
+    advanceMailVersionAfterMutation(rt, mailVersion);
+  }
+  publishMailView(rt);
+}
+
 /** 创建站内信控制器（整合服务端 H1/H2 与本城本地通知信）。 */
 export function createMailController(options: MailControllerOptions): MailController {
   const now = options.now ?? (() => Date.now());
@@ -582,6 +602,9 @@ export function createMailController(options: MailControllerOptions): MailContro
     refreshMails: (nowMs) => runRefreshMails(rt, nowMs),
     markNoticeRead: (mailId) => runMarkNoticeRead(rt, mailId),
     claimLevelReward: (mailId) => runClaimLevelReward(rt, mailId),
+    applyExternalMailUpdate: (mail, mailVersion) => {
+      applyExternalMailUpdateInRuntime(rt, mail, mailVersion);
+    },
     syncLocalState(nowMs) {
       if (!rt.disposed) publishMailView(rt, nowMs);
     },

@@ -1,21 +1,10 @@
-import type { MailPayload } from '@city-link/protocol';
-import {
-  AppError,
-  isCityEndedOrEnding,
-  normalizeMailCategory,
-  normalizeMailKind,
-  type ServerMailDoc,
-} from '../../modules/shared';
+import { AppError } from '../../modules/shared';
 import type {
-  CitySyncGuard,
   ClaimLevelRewardTxInput,
   ClaimLevelRewardTxResult,
   CreateOfflineClaimTxInput,
   CreateOfflineClaimTxResult,
-  CreditDoc,
   DeleteExpiredRegionResultsOutcome,
-  ExecuteAdGrantTxInput,
-  ExecuteAdGrantTxResult,
   ForeignMarketDoc,
   GrantCreditTxInput,
   GrantCreditTxResult,
@@ -31,65 +20,27 @@ import {
   type MemoryDatabase,
   type StoredMemoryMailDoc,
 } from './store';
-
-function passesCityGuard(db: MemoryDatabase, cityId: string, guard?: CitySyncGuard): boolean {
-  if (!guard) return true;
-  const city = db.cities.get(cityId);
-  return city?.status === 'active' && city.sync_seq === guard.expectedSyncSeq;
-}
-
-function insertCreditIfAbsentInMemory(
-  db: MemoryDatabase,
-  params: {
-    cityId: string;
-    source: CreditDoc['source'];
-    sourceId: string;
-    amount: number;
-    gameDate: number;
-    nowMs: number;
-  },
-): { created: boolean; credit: CreditDoc } {
-  const creditId = `${params.source}:${params.sourceId}`;
-  const existing = db.credits.get(creditId);
-  if (existing) {
-    return { created: false, credit: cloneRecord(existing) };
-  }
-
-  const counter = db.creditCounters.get(params.cityId);
-  const seq = counter ? counter.next_seq : 1;
-  const credit: CreditDoc = {
-    id: creditId,
-    city_id: params.cityId,
-    seq,
-    source: params.source,
-    source_id: params.sourceId,
-    amount: params.amount,
-    game_date: params.gameDate,
-    created_at: params.nowMs,
-  };
-  db.credits.set(creditId, credit);
-
-  if (counter) {
-    counter.next_seq = seq + 1;
-  } else {
-    db.creditCounters.set(params.cityId, {
-      id: params.cityId,
-      city_id: params.cityId,
-      next_seq: seq + 1,
-    });
-  }
-  const inbox = db.cityInboxes.get(params.cityId);
-  if (inbox) {
-    inbox.credit_seq = seq;
-  }
-  return { created: true, credit: cloneRecord(credit) };
-}
+import {
+  cancelVerifiedAdGrantInMemory,
+  claimFreeGrantSlotInMemory,
+  createAdGrantInMemory,
+  findAdGrantByTransactionIdInMemory,
+  insertCreditIfAbsentInMemory,
+  listExecutedSpeedupGrantsInMemory,
+  listStaleVerifiedAdGrantsInMemory,
+  passesCityGuardInMemory,
+  resolveActiveCityInboxInMemory,
+  runExecuteAdGrantInMemory,
+  runExecuteFreeGrantInMemory,
+  toServerMailDocFromMemory,
+  verifyAdGrantByCallbackInMemory,
+} from './trade-ad-tx';
 
 function runGrantCreditInMemory(
   db: MemoryDatabase,
   input: GrantCreditTxInput,
 ): GrantCreditTxResult {
-  if (!passesCityGuard(db, input.cityId, input.cityGuard)) {
+  if (!passesCityGuardInMemory(db, input.cityId, input.cityGuard)) {
     return { status: 'stale' };
   }
   const res = insertCreditIfAbsentInMemory(db, input);
@@ -102,7 +53,7 @@ function runOfflineClaimTxInMemory(
   db: MemoryDatabase,
   input: CreateOfflineClaimTxInput,
 ): CreateOfflineClaimTxResult {
-  if (!passesCityGuard(db, input.claim.city_id, input.cityGuard)) {
+  if (!passesCityGuardInMemory(db, input.claim.city_id, input.cityGuard)) {
     return { status: 'stale' };
   }
   const existingClaim = db.offlineClaims.get(input.claim.id);
@@ -127,7 +78,7 @@ function runTransferTollInMemory(
   db: MemoryDatabase,
   input: TransferTollTxInput,
 ): TransferTollTxResult {
-  if (!passesCityGuard(db, input.cityId, input.cityGuard)) {
+  if (!passesCityGuardInMemory(db, input.cityId, input.cityGuard)) {
     return { status: 'stale' };
   }
   if (input.amount <= 0) return { status: 'skipped' };
@@ -160,39 +111,6 @@ function runTransferTollInMemory(
   return { status: 'already_credited', credit: created.credit };
 }
 
-function runExecuteAdGrantInMemory(
-  db: MemoryDatabase,
-  input: ExecuteAdGrantTxInput,
-): ExecuteAdGrantTxResult {
-  if (!passesCityGuard(db, input.cityId, input.cityGuard)) {
-    return { status: 'stale' };
-  }
-  const grant = db.adGrants.get(input.adGrantId);
-  if (grant?.state !== 'verified' || grant.city_id !== input.cityId) {
-    return { status: 'skipped' };
-  }
-
-  const resultPayload: { speedupSec?: number; creditSeq?: number } = {};
-  if (input.creditAmount !== undefined && input.creditAmount > 0) {
-    const creditRes = insertCreditIfAbsentInMemory(db, {
-      cityId: input.cityId,
-      source: 'ad_money',
-      sourceId: grant.id,
-      amount: input.creditAmount,
-      gameDate: input.gameDate,
-      nowMs: input.nowMs,
-    });
-    resultPayload.creditSeq = creditRes.credit.seq;
-  }
-  if (input.speedupSec !== undefined && input.speedupSec > 0) {
-    resultPayload.speedupSec = input.speedupSec;
-  }
-  grant.state = 'executed';
-  grant.executed_at = input.nowMs;
-  grant.result = resultPayload;
-  return { status: 'executed', adGrant: cloneRecord(grant) };
-}
-
 function findLatestRegionResultInMemory(
   db: MemoryDatabase,
   regionId: string,
@@ -209,30 +127,6 @@ function findLatestRegionResultInMemory(
     .filter((doc) => doc.region_id === regionId)
     .sort((a, b) => b.game_date - a.game_date)[0];
   return latest ? cloneRecord(latest) : null;
-}
-
-function toServerMailDocFromMemory(raw: StoredMemoryMailDoc): ServerMailDoc {
-  return {
-    id: raw.id,
-    player_id: raw.player_id,
-    city_id: raw.city_id ?? null,
-    category: normalizeMailCategory(raw.category),
-    kind: normalizeMailKind(raw.kind),
-    payload: cloneRecord(raw.payload) as MailPayload,
-    created_at: raw.created_at,
-    read_at: raw.read_at,
-    resolved_at: raw.resolved_at,
-    expires_at: raw.expires_at,
-  };
-}
-
-function resolveActiveCityInboxInMemory(db: MemoryDatabase, playerId: string) {
-  const player = db.players.get(playerId);
-  const cityId = player?.city_id ?? null;
-  const city = cityId ? db.cities.get(cityId) : undefined;
-  const activeCityId = city && !isCityEndedOrEnding(city) ? city.id : null;
-  const inbox = activeCityId ? db.cityInboxes.get(activeCityId) : undefined;
-  return { activeCityId, inbox };
 }
 
 function finalizeClaimedRewardInMemory(
@@ -446,13 +340,92 @@ function buildMemoryTradeSettlementMethods(
   };
 }
 
+function listVerifiedAdGrantsInMemory(db: MemoryDatabase, playerId: string, cityId: string) {
+  return Array.from(db.adGrants.values())
+    .filter((g) => g.player_id === playerId && g.city_id === cityId && g.state === 'verified')
+    .sort((a, b) => a.shown_at - b.shown_at)
+    .map(cloneRecord);
+}
+
+function countFreeGrantsByDateInMemory(
+  db: MemoryDatabase,
+  playerId: string,
+  date: string,
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const grant of db.freeGrants.values()) {
+    if (grant.player_id === playerId && grant.date === date) {
+      counts[grant.purpose] = (counts[grant.purpose] ?? 0) + 1;
+    }
+  }
+  return counts;
+}
+
+function findCloned<T>(map: ReadonlyMap<string, T>, id: string): Promise<T | null> {
+  const found = map.get(id);
+  return Promise.resolve(found ? cloneRecord(found) : null);
+}
+
+function buildMemoryTradeAdMethods(
+  db: MemoryDatabase,
+): Pick<
+  TradeRepository,
+  | 'createAdGrant'
+  | 'findAdGrantById'
+  | 'findAdGrantByTransactionId'
+  | 'verifyAdGrantByCallback'
+  | 'cancelVerifiedAdGrant'
+  | 'listVerifiedAdGrants'
+  | 'listStaleVerifiedAdGrants'
+  | 'listExecutedSpeedupGrants'
+  | 'executeAdGrantTransaction'
+  | 'claimFreeGrantSlot'
+  | 'releaseFreeGrantSlot'
+  | 'executeFreeGrantPurposeTransaction'
+  | 'countFreeGrantsByDate'
+  | 'findOfflineClaimById'
+  | 'findRewardByMailId'
+  | 'findMailById'
+> {
+  return {
+    createAdGrant: (doc) => Promise.resolve(createAdGrantInMemory(db, doc)),
+    findAdGrantById: (adGrantId) => findCloned(db.adGrants, adGrantId),
+    findAdGrantByTransactionId: (transactionId) =>
+      Promise.resolve(findAdGrantByTransactionIdInMemory(db, transactionId)),
+    verifyAdGrantByCallback: (input) => Promise.resolve(verifyAdGrantByCallbackInMemory(db, input)),
+    cancelVerifiedAdGrant: (adGrantId) =>
+      Promise.resolve(cancelVerifiedAdGrantInMemory(db, adGrantId)),
+    listVerifiedAdGrants: (playerId, cityId) =>
+      Promise.resolve(listVerifiedAdGrantsInMemory(db, playerId, cityId)),
+    listStaleVerifiedAdGrants: (verifiedBeforeMs, limit) =>
+      Promise.resolve(listStaleVerifiedAdGrantsInMemory(db, verifiedBeforeMs, limit)),
+    listExecutedSpeedupGrants: (cityId) =>
+      Promise.resolve(listExecutedSpeedupGrantsInMemory(db, cityId)),
+    executeAdGrantTransaction: (input) => Promise.resolve(runExecuteAdGrantInMemory(db, input)),
+    claimFreeGrantSlot: (input) => Promise.resolve(claimFreeGrantSlotInMemory(db, input)),
+    releaseFreeGrantSlot(id) {
+      db.freeGrants.delete(id);
+      return Promise.resolve();
+    },
+    executeFreeGrantPurposeTransaction: (input) =>
+      Promise.resolve(runExecuteFreeGrantInMemory(db, input)),
+    countFreeGrantsByDate: (playerId, date) =>
+      Promise.resolve(countFreeGrantsByDateInMemory(db, playerId, date)),
+    findOfflineClaimById: (id) => findCloned(db.offlineClaims, id),
+    findRewardByMailId: (mailId) => findCloned(db.rewards, mailId),
+    findMailById: (mailId) => {
+      const found = db.mails.get(mailId);
+      return Promise.resolve(found ? toServerMailDocFromMemory(found) : null);
+    },
+  };
+}
+
 /** 内存版 trade 仓储：支持防重连续序号入账、离线收益入账、过路费入账、地区结算三集合、升级奖励与广告执行事务。 */
 export function createMemoryTradeRepository(
   db: MemoryDatabase = createMemoryDatabase(),
 ): TradeRepository {
   return {
     grantCreditIdempotent: (input) => Promise.resolve(runGrantCreditInMemory(db, input)),
-
     listCredits(cityId, afterSeq, limit) {
       const matched = Array.from(db.credits.values())
         .filter((c) => c.city_id === cityId && c.seq > afterSeq)
@@ -466,40 +439,18 @@ export function createMemoryTradeRepository(
         latestSeq: Math.max(inboxSeq, counterSeq, highestCreditSeq),
       });
     },
-
+    findCreditsByCityAndSeqs(cityId, seqs) {
+      if (seqs.length === 0) return Promise.resolve([]);
+      const seqSet = new Set(seqs);
+      const matched = Array.from(db.credits.values())
+        .filter((c) => c.city_id === cityId && seqSet.has(c.seq))
+        .sort((a, b) => a.seq - b.seq)
+        .map(cloneRecord);
+      return Promise.resolve(matched);
+    },
     createOfflineClaimWithCredit: (input) => Promise.resolve(runOfflineClaimTxInMemory(db, input)),
     transferTollToCredit: (input) => Promise.resolve(runTransferTollInMemory(db, input)),
-
-    listVerifiedAdGrants(playerId, cityId) {
-      const list = Array.from(db.adGrants.values())
-        .filter((g) => g.player_id === playerId && g.city_id === cityId && g.state === 'verified')
-        .sort((a, b) => a.shown_at - b.shown_at)
-        .map(cloneRecord);
-      return Promise.resolve(list);
-    },
-
-    listExecutedSpeedupAdGrants(cityId) {
-      const list = Array.from(db.adGrants.values())
-        .filter(
-          (g) =>
-            g.city_id === cityId && g.purpose === 'speed_up_construction' && g.state === 'executed',
-        )
-        .map(cloneRecord);
-      return Promise.resolve(list);
-    },
-
-    executeAdGrantTransaction: (input) => Promise.resolve(runExecuteAdGrantInMemory(db, input)),
-
-    countFreeGrantsByDate(playerId, date) {
-      const counts: Record<string, number> = {};
-      for (const grant of db.freeGrants.values()) {
-        if (grant.player_id === playerId && grant.date === date) {
-          counts[grant.purpose] = (counts[grant.purpose] ?? 0) + 1;
-        }
-      }
-      return Promise.resolve(counts);
-    },
-
+    ...buildMemoryTradeAdMethods(db),
     ...buildMemoryTradeSettlementMethods(db),
     claimLevelRewardTransaction: (input) => Promise.resolve(claimLevelRewardInMemory(db, input)),
   };

@@ -1508,10 +1508,17 @@ async function buildReplayResponse(params: {
 }): Promise<CitySyncResult> {
   const { deps, city, input, lastResult, serverNow } = params;
   const clampedAfterSeq = Math.min(input.request.creditsApplied, city.credits_applied);
-  const [inbox, creditPage, freeGrantRemaining, regionResult] = await Promise.all([
+  const [inbox, creditPage, adRuntime, regionResult] = await Promise.all([
     deps.repository.findCityInbox(city.id),
     deps.trade.listCredits(city.id, clampedAfterSeq),
-    deps.trade.getFreeGrantRemaining(input.player.id, serverNow),
+    deps.trade.getAdRuntime({
+      playerId: input.player.id,
+      cityId: city.id,
+      verifiedTaxByClass: city.verified_tax_by_class,
+      verifiedHoursMilli: city.verified_hours_milli,
+      level: city.level,
+      nowMs: serverNow,
+    }),
     loadReplayRegionResult(deps.trade, city, lastResult.regionResultGameDate),
   ]);
   const offlineClaim = draftToOfflineClaimSummary(lastResult.offlineClaimDraft);
@@ -1525,7 +1532,8 @@ async function buildReplayResponse(params: {
     ...(offlineClaim ? { offlineClaim } : {}),
     ...(regionResult ? { regionResult } : {}),
     adResults: [],
-    freeGrantRemaining,
+    freeGrantRemaining: adRuntime.freeGrantRemaining,
+    adRuntime,
     gameDate: lastResult.gameDate,
     immediateOpResults: lastResult.immediateOps.map(toImmediateOpResult),
     syncIntervalSec: input.syncIntervalSec,
@@ -1708,10 +1716,17 @@ async function buildSyncSuccessResponse(params: {
 }): Promise<CitySyncResult> {
   const { deps, city, playerId, stampedSeq, plan, adResults, finalImmediateOps, input, serverNow } =
     params;
-  const [latestInbox, creditPage, freeGrantRemaining] = await Promise.all([
+  const [latestInbox, creditPage, adRuntime] = await Promise.all([
     deps.repository.findCityInbox(city.id),
     deps.trade.listCredits(city.id, plan.batch.nextCreditsApplied),
-    deps.trade.getFreeGrantRemaining(playerId, serverNow),
+    deps.trade.getAdRuntime({
+      playerId,
+      cityId: city.id,
+      verifiedTaxByClass: plan.batch.nextVerifiedTaxByClass,
+      verifiedHoursMilli: plan.batch.nextVerifiedHoursMilli,
+      level: city.level,
+      nowMs: serverNow,
+    }),
   ]);
   const offlineClaim = draftToOfflineClaimSummary(plan.offlineClaimDraft);
 
@@ -1725,7 +1740,8 @@ async function buildSyncSuccessResponse(params: {
     ...(offlineClaim ? { offlineClaim } : {}),
     ...(plan.regionResult ? { regionResult: plan.regionResult } : {}),
     adResults,
-    freeGrantRemaining,
+    freeGrantRemaining: adRuntime.freeGrantRemaining,
+    adRuntime,
     gameDate: plan.gameDate,
     immediateOpResults: finalImmediateOps.map(toImmediateOpResult),
     syncIntervalSec: input.syncIntervalSec,
@@ -1844,12 +1860,16 @@ async function runPostStampCommitAndResponse(
       sync_seq: nextSyncSeq,
       last_batch_result: lastBatchResult,
       budget_by_service: { ...plan.effectiveBudgetByService },
+      verified_tax_by_class: plan.batch.nextVerifiedTaxByClass,
+      verified_hours_milli: plan.batch.nextVerifiedHoursMilli,
     },
     stampedSeq: nextSyncSeq,
     lastBatchResult,
     verifiedState: plan.batch.nextVerifiedState,
     plannedTollTransfer: plan.plannedTollTransfer,
     hasVerifiedAdGrants: plan.hasVerifiedAdGrants,
+    verifiedTaxByClass: plan.batch.nextVerifiedTaxByClass,
+    verifiedHoursMilli: plan.batch.nextVerifiedHoursMilli,
     clearCancelledConstructionIds: params.cancelledIds,
     plannedRecheckMutations: plan.plannedRecheckMutations,
     plannedSummary: plan.plannedSummary,

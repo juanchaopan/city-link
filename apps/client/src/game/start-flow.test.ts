@@ -372,6 +372,63 @@ function createMockClient(overrides: Partial<GameClient> = {}): GameClient {
         quotas: { borderDeadline: 0, bankruptDeadline: 0 },
       }),
     ),
+    adBegin: vi.fn<GameClient['adBegin']>(({ purpose, targetId }) =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        adGrantId: 'adg-default',
+        purpose,
+        targetId: targetId ?? '',
+        adMode: 'fallback' as const,
+        freeGrantRemaining: {},
+      }),
+    ),
+    adComplete: vi.fn<GameClient['adComplete']>((adGrantId) =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        status: 'executed' as const,
+        adGrantId,
+        purpose: 'video_money' as const,
+        targetId: 'p1_1',
+        adRuntime: {
+          adMode: 'fallback' as const,
+          freeGrantEnabled: true,
+          freeGrantRemaining: {},
+          freeGrantLimits: {},
+          disabledPurposes: [],
+        },
+      }),
+    ),
+    adFreeClaim: vi.fn<GameClient['adFreeClaim']>(({ purpose, targetId }) =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        freeGrantId: 'fg-default',
+        purpose,
+        targetId: targetId ?? '',
+        adRuntime: {
+          adMode: 'fallback' as const,
+          freeGrantEnabled: true,
+          freeGrantRemaining: {},
+          freeGrantLimits: {},
+          disabledPurposes: [],
+        },
+      }),
+    ),
+    adStatus: vi.fn<GameClient['adStatus']>((adGrantId) =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        status: 'pending' as const,
+        adGrantId,
+        purpose: 'video_money' as const,
+        targetId: 'p1_1',
+        adRuntime: {
+          adMode: 'ssv' as const,
+          freeGrantEnabled: true,
+          freeGrantRemaining: {},
+          freeGrantLimits: {},
+          disabledPurposes: [],
+        },
+      }),
+    ),
     downloadTerrain: vi.fn((_fileId: string, cacheKey: string) =>
       Promise.resolve(cacheKey.includes('c_1_1_2') ? SECOND_TERRAIN_BYTES : SAMPLE_TERRAIN_BYTES),
     ),

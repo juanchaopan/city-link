@@ -17,7 +17,9 @@ import {
   type MaintenanceStatus,
   type NameStatus,
   type SessionResumeResult,
+  type TaxByClass,
 } from '@city-link/protocol';
+import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import type { IdentityService, PlayerDoc } from '../../identity';
 import type {
   BorderDeadlinesTickInput,
@@ -27,7 +29,7 @@ import type {
 } from '../../ops';
 import { AppError, makeOrderedPairId, type IdGenerator } from '../../shared';
 import type { TerrainService } from '../../terrain';
-import { toPendingCredit, type TradeService } from '../../trade';
+import { toPendingCredit, type TradeAdCityInfo, type TradeService } from '../../trade';
 import type { NeighborCityInfo, WorldService } from '../../world';
 import type {
   BorderPairDoc,
@@ -84,7 +86,13 @@ export interface SyncCityActionInput {
 
 export type EnterCityOutcome =
   | { kind: 'none' }
-  | { kind: 'active_city'; sessionId: string; city: ActiveCityBootstrap }
+  | {
+      kind: 'active_city';
+      sessionId: string;
+      city: ActiveCityBootstrap;
+      verifiedTaxByClass?: TaxByClass;
+      verifiedHoursMilli?: number;
+    }
   | { kind: 'city_ended'; endedCity: EndedCitySummary };
 
 export interface CityServiceDependencies {
@@ -137,6 +145,8 @@ export interface CityService {
   listBorderPairsByRegion(regionId: string): Promise<BorderPairDoc[]>;
   incrementCityTollPending(cityId: string, deltaAmount: number, gameDate: number): Promise<void>;
   countActiveCitiesWithForeignGateway(regionIds: readonly string[]): Promise<number>;
+  getCityAdInfo(cityId: string): Promise<TradeAdCityInfo | null>;
+  hasActiveConstruction(cityId: string, constructionId: number): Promise<boolean>;
 }
 
 function assertPlayerEligible(player: PlayerDoc): void {
@@ -414,7 +424,13 @@ async function executeEnterCityBootstrap(
     if (taken.ok) {
       await ensureMoveInEnqueuedIfFresh(deps.ops, taken.city);
       const bootstrap = await loadBootstrapForCity(deps, taken.city);
-      return { kind: 'active_city', sessionId: taken.sessionId, city: bootstrap };
+      return {
+        kind: 'active_city',
+        sessionId: taken.sessionId,
+        city: bootstrap,
+        verifiedTaxByClass: { ...taken.city.verified_tax_by_class },
+        verifiedHoursMilli: taken.city.verified_hours_milli,
+      };
     }
     if (taken.endedCity) {
       return { kind: 'city_ended', endedCity: toEndedCitySummary(taken.endedCity) };
@@ -701,6 +717,67 @@ async function resolveLatestHistoryCityName(
   return latest.name;
 }
 
+const MS_PER_GAME_DAY =
+  BALANCE_CONFIG_V1.time.calendar.secPerGameHour *
+  BALANCE_CONFIG_V1.time.calendar.gameHoursPerDay *
+  1_000;
+
+async function resolveCityAdInfo(
+  deps: Pick<CityServiceDependencies, 'repository' | 'world' | 'now'>,
+  cityId: string,
+): Promise<TradeAdCityInfo | null> {
+  const city = await deps.repository.findCityById(cityId);
+  if (!city) return null;
+  const country = await deps.world.findCountryById(city.country_id);
+  const clockOrigin = country?.clock_origin ?? city.created_at;
+  const gameDate = Math.max(0, Math.floor((deps.now() - clockOrigin) / MS_PER_GAME_DAY));
+  return {
+    id: city.id,
+    playerId: city.player_id,
+    status: city.status,
+    level: city.level,
+    gameDate,
+    verifiedTaxByClass: { ...city.verified_tax_by_class },
+    verifiedHoursMilli: city.verified_hours_milli,
+    isEndingOrEnded: city.status !== 'active',
+  };
+}
+
+function isConstructionCancelledOnPair(
+  pair: BorderPairDoc,
+  cityId: string,
+  constructionId: number,
+): boolean {
+  const side: 'a' | 'b' | null = pair.city_a === cityId ? 'a' : pair.city_b === cityId ? 'b' : null;
+  if (!side) return false;
+  for (const kind of ['highway', 'rail'] as const) {
+    const port = pair.ports[kind];
+    if (port && getSideDoc(port, side).cancelled_construction === constructionId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 校验工地是否允许加速：城市仍在用且该工地不在服务端已知已取消列表（未同步的新工地予以放行）。 */
+async function checkActiveConstructionForAd(
+  repository: CityRepository,
+  cityId: string,
+  constructionId: number,
+): Promise<boolean> {
+  if (
+    !Number.isSafeInteger(constructionId) ||
+    constructionId <= 0 ||
+    constructionId > 0xffff_ffff
+  ) {
+    return false;
+  }
+  const city = await repository.findCityById(cityId);
+  if (city?.status !== 'active') return false;
+  const pairs = await repository.listBorderPairsByCity(cityId);
+  return !pairs.some((pair) => isConstructionCancelledOnPair(pair, cityId, constructionId));
+}
+
 /** 城市模块服务：开新城、盖章同步与中断补做、双设备会话接管、城市结束与入住任务。 */
 export function createCityService(deps: CityServiceDependencies): CityService {
   const terrainCache = deps.terrainCache ?? new TerrainViewCache();
@@ -757,5 +834,8 @@ export function createCityService(deps: CityServiceDependencies): CityService {
       deps.repository.incrementCityTollPending(cityId, deltaAmount, gameDate),
     countActiveCitiesWithForeignGateway: (regionIds) =>
       deps.repository.countActiveCitiesWithForeignGateway(regionIds),
+    getCityAdInfo: (cityId) => resolveCityAdInfo(deps, cityId),
+    hasActiveConstruction: (cityId, constructionId) =>
+      checkActiveConstructionForAd(deps.repository, cityId, constructionId),
   };
 }

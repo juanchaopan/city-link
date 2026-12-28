@@ -39,6 +39,7 @@ import {
 import { createEmptyStateView } from '../state-views';
 import { createText } from '../text';
 import { tokens } from '../tokens';
+import type { AdTouchpointSnapshot } from './ad-touchpoint-ui';
 import { computeCityDockTopY } from './city-dock';
 import { resolveBadgeCanLevelUp, resolveConnectionStatus, resolveDisplayMoney } from './city-hud';
 import { createEconomyMiniCard } from './economy-card';
@@ -73,6 +74,8 @@ export interface CityOverlayHostOptions {
   readonly getEconomyViewModel?: () => EconomyViewModel | undefined;
   readonly getLevelViewModel?: () => LevelViewModel | undefined;
   readonly getMailViewModel?: () => MailViewModel | undefined;
+  readonly getVideoMoneyTouchpoint?: () => AdTouchpointSnapshot | null;
+  readonly getDoubleRewardTouchpoint?: () => AdTouchpointSnapshot | null;
   readonly getNowMs?: () => number;
   readonly onOpenEconomyOverlay?: (category: EconomyOverlayCategory) => void;
   readonly onSetTaxTier?: (scope: TaxTierScope, tier: PolicyTier) => void;
@@ -350,6 +353,7 @@ function buildMailFullScreenContent(
       },
     },
     options?.getNowMs?.(),
+    options?.getDoubleRewardTouchpoint?.(),
   );
 }
 
@@ -581,6 +585,7 @@ function mountEconomyCard(ctx: MountMiniCardContext): MiniCardOverlayHandle {
     viewModel: vm,
     cityLevel: ctx.state.city.level,
     isOnline: resolveConnectionStatus(ctx.state) === 'online',
+    videoTouchpoint: opts?.getVideoMoneyTouchpoint?.() ?? null,
     anchorY: resolveTopCardAnchorY(ctx),
     viewportWidth: ctx.metrics.width,
     instant: opts?.instant,
@@ -788,7 +793,7 @@ export function createCityOverlayHost(
       }
     },
     refreshActiveMail(vm, nowMs) {
-      st.activeMailHandle?.update(vm, nowMs);
+      st.activeMailHandle?.update(vm, nowMs, options?.getDoubleRewardTouchpoint?.());
     },
     setActiveMailTab(tab) {
       st.activeMailHandle?.setActiveTab(tab);

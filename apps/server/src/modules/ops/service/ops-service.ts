@@ -1,4 +1,6 @@
 import type {
+  AdGrantPurpose,
+  AdMode,
   MailListResult,
   MailMarkReadResult,
   MaintenanceStatus,
@@ -9,10 +11,14 @@ import type {
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
 import type { PlayerDoc } from '../../identity';
 import {
+  ALL_AD_GRANT_PURPOSES,
   AppError,
   BEIJING_OFFSET_MS,
+  DEFAULT_FREE_GRANT_LIMITS,
   formatBeijingDateAndHour,
+  LIMITED_AD_GRANT_PURPOSES,
   type IdGenerator,
+  type LimitedAdPurposeKey,
   type OpenidCipher,
 } from '../../shared';
 import type {
@@ -54,6 +60,10 @@ const MAINTENANCE_KEY = 'maintenance';
 const PAUSE_BORDER_DEADLINES_KEY = 'pause_border_deadlines';
 const SETTLEMENT_ENABLED_KEY = 'settlement_enabled';
 const SETTLEMENT_CYCLE_SEC_KEY = 'settlement_cycle_sec';
+const AD_MODE_KEY = 'ad_mode';
+const AD_FREE_GRANT_ENABLED_KEY = 'ad_free_grant_enabled';
+const AD_FREE_GRANT_LIMITS_KEY = 'ad_free_grant_limits';
+const AD_DISABLED_PURPOSES_KEY = 'ad_disabled_purposes';
 const DEFAULT_SYNC_INTERVAL_SEC = BALANCE_CONFIG_V1.time.syncIntervalSec;
 const MIN_SYNC_INTERVAL_SEC = 15;
 const MAX_SYNC_INTERVAL_SEC = 3_600;
@@ -111,6 +121,15 @@ export interface NationalAggregationTickOutcome {
   aggregatedCountries: number;
 }
 
+export interface PendingAdGrantsTickInput {
+  nowMs: number;
+  budgetDeadlineMs: number;
+}
+
+export interface PendingAdGrantsTickOutcome {
+  executed: number;
+}
+
 export interface DailyMaintenanceTradeCursor {
   phase: 'foreign_market' | 'cleanup';
   countrySeqAfter?: number;
@@ -141,6 +160,7 @@ export interface TickHandlers {
   runNationalAggregationTick?: (
     input: NationalAggregationTickInput,
   ) => Promise<NationalAggregationTickOutcome>;
+  runPendingAdGrantsTick?: (input: PendingAdGrantsTickInput) => Promise<PendingAdGrantsTickOutcome>;
   runDailyMaintenanceTrade?: (
     input: DailyMaintenanceTradeInput,
   ) => Promise<DailyMaintenanceTradeOutcome>;
@@ -160,6 +180,7 @@ export interface TickResult {
   processedDeadlines: number;
   settledRegions: number;
   aggregatedCountries: number;
+  executedAdGrants: number;
   executedDailyMaintenance: number;
   executedCityEnds: number;
   sentNotifications: number;
@@ -192,6 +213,10 @@ export interface OpsService {
   isBorderDeadlinesPaused(): Promise<boolean>;
   isSettlementEnabled(): Promise<boolean>;
   getSettlementCycleSec(): Promise<number>;
+  getAdMode(): Promise<AdMode>;
+  isAdFreeGrantEnabled(): Promise<boolean>;
+  getAdFreeGrantLimits(): Promise<Record<LimitedAdPurposeKey, number>>;
+  getAdDisabledPurposes(): Promise<AdGrantPurpose[]>;
   invalidateSwitchCache(): void;
   enqueueJob(kind: JobKind, key: string, payload?: Record<string, unknown>): Promise<JobDoc>;
   enqueueCityEndJob(cityId: string, endReason: string): Promise<JobDoc>;
@@ -619,6 +644,30 @@ async function runNationalAggregationStage(params: {
   }
 }
 
+async function runPendingAdGrantsStage(params: {
+  handlers: TickHandlers;
+  now: () => number;
+  budgetDeadlineMs: number;
+}): Promise<number> {
+  if (!params.handlers.runPendingAdGrantsTick) {
+    return 0;
+  }
+  const currentMs = params.now();
+  if (currentMs >= params.budgetDeadlineMs) {
+    return 0;
+  }
+  try {
+    const outcome = await params.handlers.runPendingAdGrantsTick({
+      nowMs: currentMs,
+      budgetDeadlineMs: params.budgetDeadlineMs,
+    });
+    return outcome.executed;
+  } catch (error) {
+    logTickStageError('pending_ad_grants', error);
+    return 0;
+  }
+}
+
 async function maybeEnqueueDailyMaintenance(params: {
   handlers: TickHandlers;
   jobRepository: JobQueueRepository | undefined;
@@ -716,6 +765,11 @@ async function runTickWithDeps(
     now: deps.now,
     budgetDeadlineMs,
   });
+  const executedAdGrants = await runPendingAdGrantsStage({
+    handlers,
+    now: deps.now,
+    budgetDeadlineMs,
+  });
   await maybeEnqueueDailyMaintenance({
     handlers,
     jobRepository: deps.jobRepository,
@@ -735,6 +789,7 @@ async function runTickWithDeps(
     processedDeadlines,
     settledRegions,
     aggregatedCountries,
+    executedAdGrants,
     ...notifyCounters,
     elapsedMs: deps.now() - startMs,
   };
@@ -777,22 +832,79 @@ async function readClampedIntSwitch(
   return parseClampedPositiveInt(raw, params.fallback, params.min, params.max);
 }
 
+function parseAdModeSwitch(value: unknown): AdMode {
+  return value === 'ssv' || value === 'fallback' ? value : 'fallback';
+}
+
+function parseAdFreeGrantLimitsSwitch(value: unknown): Record<LimitedAdPurposeKey, number> {
+  const limits: Record<LimitedAdPurposeKey, number> = { ...DEFAULT_FREE_GRANT_LIMITS };
+  if (typeof value !== 'object' || value === null) return limits;
+  const record = value as Record<string, unknown>;
+  for (const purpose of LIMITED_AD_GRANT_PURPOSES) {
+    const candidate = record[purpose];
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+      limits[purpose] = Math.max(0, Math.trunc(candidate));
+    }
+  }
+  return limits;
+}
+
+function parseAdDisabledPurposesSwitch(value: unknown): AdGrantPurpose[] {
+  if (!Array.isArray(value)) return [];
+  const valid = new Set<string>(ALL_AD_GRANT_PURPOSES);
+  const seen = new Set<AdGrantPurpose>();
+  const result: AdGrantPurpose[] = [];
+  for (const item of value) {
+    if (typeof item === 'string' && valid.has(item)) {
+      const purpose = item as AdGrantPurpose;
+      if (!seen.has(purpose)) {
+        seen.add(purpose);
+        result.push(purpose);
+      }
+    }
+  }
+  return result;
+}
+
+function buildAdSwitchReaders(
+  switchRepository: OpsSwitchRepository | undefined,
+  switchCache: Map<string, SwitchCacheEntry>,
+  now: () => number,
+) {
+  return {
+    getAdMode: async (): Promise<AdMode> =>
+      parseAdModeSwitch(await readCachedSwitch(switchRepository, switchCache, AD_MODE_KEY, now())),
+    isAdFreeGrantEnabled: async (): Promise<boolean> => {
+      const raw = await readCachedSwitch(
+        switchRepository,
+        switchCache,
+        AD_FREE_GRANT_ENABLED_KEY,
+        now(),
+      );
+      return typeof raw === 'boolean' ? raw : true;
+    },
+    getAdFreeGrantLimits: async (): Promise<Record<LimitedAdPurposeKey, number>> =>
+      parseAdFreeGrantLimitsSwitch(
+        await readCachedSwitch(switchRepository, switchCache, AD_FREE_GRANT_LIMITS_KEY, now()),
+      ),
+    getAdDisabledPurposes: async (): Promise<AdGrantPurpose[]> =>
+      parseAdDisabledPurposesSwitch(
+        await readCachedSwitch(switchRepository, switchCache, AD_DISABLED_PURPOSES_KEY, now()),
+      ),
+  };
+}
+
 function buildSwitchReaders(
   switchRepository: OpsSwitchRepository | undefined,
   switchCache: Map<string, SwitchCacheEntry>,
   now: () => number,
 ) {
+  const read = (key: string, at = now()) =>
+    readCachedSwitch(switchRepository, switchCache, key, at);
   const getPauseBorderDeadlinesState = async (): Promise<PauseBorderDeadlinesState> =>
-    parsePauseBorderDeadlinesSwitch(
-      await readCachedSwitch(switchRepository, switchCache, PAUSE_BORDER_DEADLINES_KEY, now()),
-    );
+    parsePauseBorderDeadlinesSwitch(await read(PAUSE_BORDER_DEADLINES_KEY));
   const isSettlementEnabledAt = async (nowMs: number): Promise<boolean> => {
-    const raw = await readCachedSwitch(
-      switchRepository,
-      switchCache,
-      SETTLEMENT_ENABLED_KEY,
-      nowMs,
-    );
+    const raw = await read(SETTLEMENT_ENABLED_KEY, nowMs);
     return typeof raw === 'boolean' ? raw : true;
   };
   const getSettlementCycleSecAt = (nowMs: number): Promise<number> =>
@@ -804,8 +916,7 @@ function buildSwitchReaders(
       nowMs,
     });
   return {
-    isNewPlayerPaused: async () =>
-      Boolean(await readCachedSwitch(switchRepository, switchCache, NEW_PLAYER_PAUSED_KEY, now())),
+    isNewPlayerPaused: async () => Boolean(await read(NEW_PLAYER_PAUSED_KEY)),
     getSyncIntervalSec: () =>
       readClampedIntSwitch(switchRepository, switchCache, {
         key: SYNC_INTERVAL_SEC_KEY,
@@ -822,16 +933,14 @@ function buildSwitchReaders(
         max: MAX_RATE_LIMIT_PER_MIN,
         nowMs: now(),
       }),
-    getMaintenanceStatus: async () =>
-      parseMaintenanceSwitch(
-        await readCachedSwitch(switchRepository, switchCache, MAINTENANCE_KEY, now()),
-      ),
+    getMaintenanceStatus: async () => parseMaintenanceSwitch(await read(MAINTENANCE_KEY)),
     getPauseBorderDeadlinesState,
     isBorderDeadlinesPaused: async () => (await getPauseBorderDeadlinesState()).active,
     isSettlementEnabled: () => isSettlementEnabledAt(now()),
     getSettlementCycleSec: () => getSettlementCycleSecAt(now()),
     isSettlementEnabledAt,
     getSettlementCycleSecAt,
+    ...buildAdSwitchReaders(switchRepository, switchCache, now),
     invalidateSwitchCache: () => {
       switchCache.clear();
     },

@@ -5,7 +5,7 @@
  * 严格纯整数与万分比定点数运算，零平台依赖。
  */
 
-import type { BuildingType, SyncBuilding, TaxByClass } from '@city-link/protocol';
+import type { AdGrantPurpose, BuildingType, SyncBuilding, TaxByClass } from '@city-link/protocol';
 import { getResidentialEnvIncomeStarCap } from './city-utilities-env';
 import { MAX_HOURLY_LEDGER_ENTRIES } from './codec-economy';
 import type { HourlyLedgerEntry } from './codec-economy';
@@ -466,6 +466,132 @@ export function listMaintenanceObjectContributions(
   return out.sort((a, b) => a.objectType.localeCompare(b.objectType) || a.objectId - b.objectId);
 }
 
+/** 离线收益延长按四类税拆分后的纯整数计算结果（单位：整数分）。 */
+export interface OfflineExtendTaxResult {
+  readonly taxByClass: TaxByClass;
+  readonly totalTax: number;
+}
+
+/** 按天限次的激励视频用途键（除不限次的 `end_city` 外全部 6 种）。 */
+export type LimitedAdGrantPurpose = Exclude<AdGrantPurpose, 'end_city'>;
+
+/** 查询指定城市等级的激励视频保底资金（纯整数分，等级夹紧到 [1, 10]）。 */
+export function getVideoMoneyFloor(
+  level: number,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  const floors = config.money.videoMoneyFloors;
+  const idx = clampInt(Math.trunc(level) - 1, 0, floors.length - 1);
+  return floors[idx] ?? 0;
+}
+
+/** 返回各限次激励视频用途的默认每日上限映射（源自 BalanceConfig）。 */
+export function getDefaultFreeGrantLimits(
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): Record<LimitedAdGrantPurpose, number> {
+  const limits = config.money.freeGrantDailyLimits;
+  return {
+    video_money: limits.videoMoney,
+    speed_up_construction: limits.speedUpConstruction,
+    reroll_slot: limits.rerollSlot,
+    double_offline: limits.doubleOffline,
+    extend_offline: limits.extendOffline,
+    double_level_reward: limits.doubleLevelUpReward,
+  };
+}
+
+function computeAvgHourlyVerifiedTax(
+  verifiedTaxByClass: TaxByClass,
+  verifiedHoursMilli: number,
+): number {
+  const safeHoursMilli = Math.trunc(verifiedHoursMilli);
+  if (safeHoursMilli <= 0) return 0;
+  const totalTax =
+    Math.max(0, Math.trunc(verifiedTaxByClass.residential)) +
+    Math.max(0, Math.trunc(verifiedTaxByClass.commercial)) +
+    Math.max(0, Math.trunc(verifiedTaxByClass.industrial)) +
+    Math.max(0, Math.trunc(verifiedTaxByClass.agricultural));
+  if (totalTax <= 0) return 0;
+  return mulDivFloor(totalTax, 1_000, safeHoursMilli);
+}
+
+/**
+ * 计算单次看视频领资金的金额（纯整数分，客户端展示与服务端发奖共用）：
+ * 按 EMA 累计时长 `verifiedHoursMilli` 还原四类已核每小时平均税
+ * `avgHourlyTax = verifiedHoursMilli > 0 ? floor(totalTax * 1000 / verifiedHoursMilli) : 0`，
+ * 再与本级保底取大值。
+ */
+export function computeVideoMoneyAmount(
+  verifiedTaxByClass: TaxByClass,
+  verifiedHoursMilli: number,
+  level: number,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  const avgHourlyTax = computeAvgHourlyVerifiedTax(verifiedTaxByClass, verifiedHoursMilli);
+  return Math.max(
+    avgHourlyTax * config.money.videoMoneyGameHours,
+    getVideoMoneyFloor(level, config),
+  );
+}
+
+/**
+ * 计算单次离线可延长的整游戏小时数（纯整数向下取整，客户端与服务端共用）：
+ * `elapsedHours = floor(max(0, elapsedMs) / (secPerGameHour * 1000))`，
+ * 超出 `capHours` 的部分截断在 `[0, offlineExtendGameHours]` 范围内。
+ */
+export function computeOfflineExtendHours(
+  elapsedMs: number,
+  capHours: number,
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): number {
+  const msPerGameHour = config.time.calendar.secPerGameHour * 1_000;
+  const elapsedHours = floorDiv(Math.max(0, Math.trunc(elapsedMs)), msPerGameHour);
+  return clampInt(elapsedHours - Math.trunc(capHours), 0, config.time.offlineExtendGameHours);
+}
+
+/**
+ * 按四类税分别计算离线收益延长增量（纯整数向下取整分）：
+ * 每类按 `floor(taxByClass[c] * extendHours / capHours)`，零小时或非正上限返回全 0。
+ */
+export function computeOfflineExtendTax(
+  taxByClass: TaxByClass,
+  capHours: number,
+  extendHours: number,
+): OfflineExtendTaxResult {
+  const safeCap = Math.trunc(capHours);
+  const safeExtend = Math.trunc(extendHours);
+  if (safeCap <= 0 || safeExtend <= 0) {
+    return {
+      taxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+      totalTax: 0,
+    };
+  }
+  const residential = mulDivFloor(
+    Math.max(0, Math.trunc(taxByClass.residential)),
+    safeExtend,
+    safeCap,
+  );
+  const commercial = mulDivFloor(
+    Math.max(0, Math.trunc(taxByClass.commercial)),
+    safeExtend,
+    safeCap,
+  );
+  const industrial = mulDivFloor(
+    Math.max(0, Math.trunc(taxByClass.industrial)),
+    safeExtend,
+    safeCap,
+  );
+  const agricultural = mulDivFloor(
+    Math.max(0, Math.trunc(taxByClass.agricultural)),
+    safeExtend,
+    safeCap,
+  );
+  return {
+    taxByClass: { residential, commercial, industrial, agricultural },
+    totalTax: residential + commercial + industrial + agricultural,
+  };
+}
+
 /**
  * 计算单城每日过路费上限（纯整数定点数，客户端与服务端共用）：
  * `avgHourlyTax = verifiedHoursMilli > 0 ? floor(sum * 1000 / verifiedHoursMilli) : 0`，
@@ -476,14 +602,8 @@ export function computeDailyTollCap(
   verifiedHoursMilli: number,
   config: BalanceConfig = BALANCE_CONFIG_V1,
 ): number {
-  if (verifiedHoursMilli <= 0) return 0;
-  const totalTax =
-    Math.max(0, verifiedTaxByClass.residential) +
-    Math.max(0, verifiedTaxByClass.commercial) +
-    Math.max(0, verifiedTaxByClass.industrial) +
-    Math.max(0, verifiedTaxByClass.agricultural);
-  if (totalTax <= 0) return 0;
-  const avgHourlyTax = mulDivFloor(totalTax, 1_000, verifiedHoursMilli);
+  const avgHourlyTax = computeAvgHourlyVerifiedTax(verifiedTaxByClass, verifiedHoursMilli);
+  if (avgHourlyTax <= 0) return 0;
   const scale = config.time.calendar.gameHoursPerDay * config.money.freight.dailyTollCapOfTaxBps;
   return mulDivFloor(avgHourlyTax, scale, BPS_SCALE);
 }

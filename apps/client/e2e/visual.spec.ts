@@ -140,6 +140,12 @@ const GALLERY_SCREENS = [
   'E10',
   'E10-airport',
   'F7',
+  'B6a',
+  'B6b',
+  'B6b-exhausted',
+  'B6b-loading',
+  'A1b-free',
+  'A1b-exhausted',
 ] as const;
 
 async function open(page: Page, path: string) {

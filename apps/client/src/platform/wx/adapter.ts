@@ -347,3 +347,12 @@ export function createWxSubscribeMessage(
     return extractAcceptedTemplates(pairs, res);
   };
 }
+
+export {
+  createWxRewardedVideoAd,
+  getWxRewardedVideoAdUnitId,
+  isWechatSdkVersionAtLeast,
+  MIN_WX_REWARDED_AD_SDK_VERSION,
+  type WxRewardedVideoAdAdapter,
+  type WxRewardedVideoAdConfig,
+} from './rewarded-ad';

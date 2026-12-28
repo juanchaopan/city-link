@@ -8,7 +8,7 @@ import { createMemoryServer } from '@city-link/server/memory';
 import { CONFIG_VERSION, createInitialCitySave, encodeCitySave } from '@city-link/sim';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EDGE_GUARD_PX, isInEdgeGuardZone } from '../types';
-import { createWebPlatform } from './index';
+import { createWebPlatform, createWebRewardedAdMock } from './index';
 
 interface FakeElement {
   tagName: string;
@@ -649,5 +649,75 @@ describe('网页平台适配', () => {
     await expect(throwingPlatform.requestSubscribeMessage(['border_deadline'])).resolves.toEqual(
       [],
     );
+  });
+
+  it('激励视频模拟默认可用且返回 completed，支持动态切换三态、未配置与模拟延迟', async () => {
+    vi.useFakeTimers();
+    const root = globalThis as unknown as Record<string, unknown>;
+    root.window = {
+      innerWidth: 390,
+      innerHeight: 844,
+      devicePixelRatio: 2,
+      localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    };
+    root.document = {
+      body: makeFakeElement('body'),
+      createElement: makeFakeElement,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    try {
+      const sampleReq = {
+        adGrantId: 'adg-1',
+        playerId: 'p1',
+        purpose: 'video_money' as const,
+      };
+
+      // 默认配置：可用且返回 completed
+      const defaultPlatform = createWebPlatform(
+        { style: {} } as unknown as HTMLCanvasElement,
+        vi.fn(),
+      );
+      expect(defaultPlatform.isRewardedVideoAdConfigured()).toBe(true);
+      await expect(defaultPlatform.showRewardedVideoAd(sampleReq)).resolves.toEqual({
+        status: 'completed',
+      });
+
+      // 通过 createWebRewardedAdMock 动态切换 dismissed / unavailable / configured=false / delayMs
+      const adMock = createWebRewardedAdMock({ mode: 'dismissed', delayMs: 200 });
+      const controlledPlatform = createWebPlatform(
+        { style: {} } as unknown as HTMLCanvasElement,
+        vi.fn(),
+        undefined,
+        { rewardedVideoAdMock: adMock },
+      );
+      expect(controlledPlatform.isRewardedVideoAdConfigured()).toBe(true);
+
+      let settled = false;
+      const delayedPromise = controlledPlatform.showRewardedVideoAd(sampleReq).then((res) => {
+        settled = true;
+        return res;
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(delayedPromise).resolves.toEqual({ status: 'dismissed' });
+
+      adMock.setConfig({ mode: 'unavailable', unavailableReason: 'show_failed', delayMs: 0 });
+      await expect(controlledPlatform.showRewardedVideoAd(sampleReq)).resolves.toEqual({
+        status: 'unavailable',
+        reason: 'show_failed',
+      });
+
+      adMock.setConfig({ configured: false, mode: 'completed' });
+      expect(controlledPlatform.isRewardedVideoAdConfigured()).toBe(false);
+      await expect(controlledPlatform.showRewardedVideoAd(sampleReq)).resolves.toEqual({
+        status: 'unavailable',
+        reason: 'no_unit_id',
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

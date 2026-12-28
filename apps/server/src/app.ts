@@ -1,3 +1,4 @@
+import type { AdCallbackHandler } from './handler/ad-callback';
 import type { RateLimiter } from './handler/rate-limiter';
 import { createRouter, type GameHandler } from './handler/router';
 import {
@@ -28,6 +29,7 @@ import type { IdGenerator, OpenidCipher } from './modules/shared';
 import { createTerrainService, type TerrainService, type TerrainStorage } from './modules/terrain';
 import {
   createTradeService,
+  type TradeAdCityPort,
   type TradeRepository,
   type TradeService,
   type TradeSettlementCityPort,
@@ -53,10 +55,12 @@ export interface AppDependencies {
   openidCipher?: OpenidCipher;
   rateLimiter?: RateLimiter;
   conflictRetryDelayMs?: number;
+  createAdCallback?: (deps: { trade: TradeService; now: () => number }) => AdCallbackHandler;
 }
 
 export interface GameApp {
   handle: GameHandler;
+  handleAdCallback: AdCallbackHandler;
   runTick: (options?: TickOptions) => Promise<TickResult>;
   ops: OpsService;
   identity: IdentityService;
@@ -81,6 +85,7 @@ function buildTickRunner(
       runBorderDeadlinesTick: (input) => city.runBorderDeadlinesTick(input),
       runRegionSettlementsTick: (input) => trade.runDueRegionSettlements(input),
       runNationalAggregationTick: (input) => trade.runNationalAggregation(input),
+      runPendingAdGrantsTick: (input) => trade.runStaleVerifiedAdGrantsTick(input),
       runDailyMaintenanceTrade: (input) => trade.runDailyMaintenanceTrade(input),
       runCityEnd: (cityId, endReason) => city.runCityEnd(cityId, endReason),
       loadHourlyNotificationWork: (nowMs) => city.loadHourlyNotificationWork(nowMs),
@@ -99,6 +104,24 @@ function buildTradeCityPort(getCity: () => CityService | null): TradeSettlementC
       getCity()?.countActiveCitiesWithForeignGateway(regionIds) ?? Promise.resolve(0),
   };
 }
+
+function buildTradeAdCityPort(getCity: () => CityService | null): TradeAdCityPort {
+  return {
+    getCityAdInfo: (cityId) => getCity()?.getCityAdInfo(cityId) ?? Promise.resolve(null),
+    findLatestHistoryCityName: (playerId) =>
+      getCity()?.findLatestHistoryCityName(playerId) ?? Promise.resolve(null),
+    hasActiveConstruction: (cityId, constructionId) =>
+      getCity()?.hasActiveConstruction(cityId, constructionId) ?? Promise.resolve(false),
+    getPlayerMailVersion: (cityId) => getCity()?.getPlayerMailVersion(cityId) ?? Promise.resolve(0),
+  };
+}
+
+const unconfiguredAdCallback: AdCallbackHandler = () =>
+  Promise.resolve({
+    statusCode: 403,
+    headers: { 'content-type': 'text/plain; charset=utf-8' },
+    body: 'forbidden',
+  });
 
 function buildOpsService(deps: AppDependencies, getCity: () => CityService | null): OpsService {
   return createOpsService({
@@ -140,8 +163,13 @@ export function createGameApp(deps: AppDependencies): GameApp {
   const trade = createTradeService({
     repository: deps.tradeRepository,
     now: deps.now,
+    generateId: deps.generateId,
     world,
     city: buildTradeCityPort(getCity),
+    adCity: buildTradeAdCityPort(getCity),
+    adWorld: world,
+    adOps: ops,
+    adIdentity: identity,
   });
   const city = createCityService({
     repository: deps.cityRepository,
@@ -158,8 +186,12 @@ export function createGameApp(deps: AppDependencies): GameApp {
   cityRef = city;
 
   const handle = createRouter({ ops, identity, world, city, trade, rateLimiter: deps.rateLimiter });
+  const handleAdCallback = deps.createAdCallback
+    ? deps.createAdCallback({ trade, now: deps.now })
+    : unconfiguredAdCallback;
   return {
     handle,
+    handleAdCallback,
     runTick: buildTickRunner(ops, world, city, trade),
     ops,
     identity,

@@ -3,6 +3,7 @@ import {
   type CitySyncResult,
   type EndedCitySummary,
   type EnterResult,
+  type MailItem,
   type MaintenanceStatus,
   type PendingCredit,
   RANDOM_CITY_NAMES,
@@ -20,6 +21,7 @@ import {
 import { decodeTerrain, type TerrainData } from '@city-link/terrain/codec';
 import { type GameClient, type GameClientError, toGameClientError } from '../net/game-client';
 import { buildSyncQueueStorageKey, type QueuedSyncBatch } from '../net/sync-queue';
+import { applyAdCreditsToSession, applyConstructionSpeedupToSession } from './ad-effects';
 import { type BorderController, createBorderController } from './border-controller';
 import { type CitySimSession, createCitySimSession } from './city-sim-bridge';
 import { createEconomyController, type EconomyController } from './economy-controller';
@@ -35,6 +37,12 @@ import {
   type NotifySubscribeController,
   type SubscribeMessageRequester,
 } from './notify-subscribe';
+import {
+  type AdSpeedupAppliedEvent,
+  createRewardedAdController,
+  type RewardedAdController,
+  type RewardedVideoAdPort,
+} from './rewarded-ad-controller';
 import {
   buildLocalSaveMetaKey,
   buildLocalSaveSlotKey,
@@ -85,6 +93,7 @@ export interface StartFlowDependencies {
   storage: StartFlowStorage;
   binaryStorage?: SaveBinaryStorage;
   cloudStorage?: SaveCloudStorage;
+  adPort?: RewardedVideoAdPort;
   requestSubscribeMessage?: SubscribeMessageRequester;
   applyAppUpdate?: () => void;
   now?: () => number;
@@ -104,6 +113,7 @@ export interface StartFlowController {
   openDocument(doc: PrivacyDocumentKind): void;
   closeDocument(): void;
   selectOffer(slotId: string): Promise<void>;
+  rerollSlot(): Promise<void>;
   confirmSlot(): void;
   retryTerrain(): Promise<void>;
   refreshCountdown(): void;
@@ -131,6 +141,7 @@ export interface StartFlowController {
   getMailController(): MailController | null;
   getBorderController(): BorderController | null;
   getNotifySubscribeController(): NotifySubscribeController;
+  getRewardedAdController(): RewardedAdController;
   dispose(): void;
 }
 
@@ -146,6 +157,7 @@ interface ActiveCitySession {
   readonly level: LevelController;
   readonly mail: MailController;
   readonly border: BorderController;
+  readonly appliedCreditXpSeqs: Set<number>;
   readonly unsubMail: () => void;
 }
 
@@ -167,6 +179,7 @@ interface FlowRuntime {
   readonly scheduleTimeout?: (fn: () => void, ms: number) => unknown;
   readonly cancelTimeout?: (handle: unknown) => void;
   readonly notifySubscribe: NotifySubscribeController;
+  readonly adController: RewardedAdController;
   lastEnter: EnterResult | null;
   lastPreview: PreviewScreenState | null;
   lastEndedCity: EndedCitySummary | null;
@@ -181,6 +194,7 @@ interface FlowRuntime {
   verifyToken: number;
   verifyingSession: boolean;
   reconnectingOffline: boolean;
+  rerollingSlot: boolean;
   randomCursor: number;
   pendingPrivacyResolvers: ((agreed: boolean) => void)[];
   updateOverlay: UpdateOverlayMode;
@@ -364,6 +378,37 @@ function attachCityMailController(
   return { mail, unsubMail };
 }
 
+function attachCityLevelController(
+  rt: FlowRuntime,
+  city: ActiveCityBootstrap,
+  session: CitySimSession,
+  coastal: boolean,
+): LevelController {
+  return createLevelController({
+    session,
+    client: rt.client,
+    saveManager: rt.syncController?.saveManager,
+    now: () => serverNow(rt),
+    getContext: () => {
+      const cur = rt.store.get();
+      const sessionId =
+        cur.screen === 'city' && cur.city.cityId === city.cityId ? cur.sessionId : null;
+      return {
+        cityId: city.cityId,
+        sessionId,
+        isOnline: isCityOnline(rt, city.cityId),
+        coastal,
+      };
+    },
+    onLevelUpSuccess: (outcome) => {
+      handleLevelUpFromController(rt, city.cityId, outcome);
+    },
+    onServerError: (error) => {
+      handleCityControllerServerError(rt, city, error);
+    },
+  });
+}
+
 function createActiveCitySession(
   rt: FlowRuntime,
   city: ActiveCityBootstrap,
@@ -394,31 +439,18 @@ function createActiveCitySession(
     getBorderPorts: () => extractFreightBorderPortsFromPairs(border.store.get().pairs),
     now: () => serverNow(rt),
   });
-  const level = createLevelController({
-    session,
-    client: rt.client,
-    saveManager,
-    now: () => serverNow(rt),
-    getContext: () => {
-      const cur = rt.store.get();
-      const sessionId =
-        cur.screen === 'city' && cur.city.cityId === city.cityId ? cur.sessionId : null;
-      return {
-        cityId: city.cityId,
-        sessionId,
-        isOnline: isCityOnline(rt, city.cityId),
-        coastal,
-      };
-    },
-    onLevelUpSuccess: (outcome) => {
-      handleLevelUpFromController(rt, city.cityId, outcome);
-    },
-    onServerError: (error) => {
-      handleCityControllerServerError(rt, city, error);
-    },
-  });
+  const level = attachCityLevelController(rt, city, session, coastal);
   const { mail, unsubMail } = attachCityMailController(rt, city, session);
-  return { cityId: city.cityId, session, economy, level, mail, border, unsubMail };
+  return {
+    cityId: city.cityId,
+    session,
+    economy,
+    level,
+    mail,
+    border,
+    appliedCreditXpSeqs: new Set<number>(),
+    unsubMail,
+  };
 }
 
 function resolveInitialSaveForCity(rt: FlowRuntime, cityId: string): CitySaveData | undefined {
@@ -565,10 +597,25 @@ function setLoadingFromError(rt: FlowRuntime, error: GameClientError): void {
 }
 
 function enterAccountRestrictedState(rt: FlowRuntime): void {
+  rt.adController.abortInFlight();
   invalidateVerifySession(rt);
   resetNeighborLoading(rt);
   disposeSyncController(rt);
   rt.store.set(makeLoadingState('account_restricted', 0, '当前账号状态受限，无法进入游戏'));
+}
+
+function enterSessionConflictState(rt: FlowRuntime, cityId: string, cityName: string): void {
+  rt.adController.abortInFlight();
+  invalidateVerifySession(rt);
+  resetNeighborLoading(rt);
+  disposeSyncController(rt);
+  rt.store.set({
+    screen: 'session_conflict',
+    cityId,
+    cityName,
+    takingOver: false,
+    errorText: null,
+  });
 }
 
 function invalidateVerifySession(rt: FlowRuntime): void {
@@ -593,6 +640,7 @@ function clearEndedCityLocalArtifacts(rt: FlowRuntime, cityId: string): void {
 
 function enterEndedCityState(rt: FlowRuntime, endedCity: EndedCitySummary): void {
   rt.selectToken += 1;
+  rt.adController.notifyCityEnded();
   invalidateVerifySession(rt);
   resetNeighborLoading(rt);
   disposeSyncController(rt);
@@ -737,6 +785,7 @@ async function enterPreviewFromResult(
   result: SlotPreviewResult,
   options: PreviewLoadOptions = {},
 ): Promise<void> {
+  rt.adController.updateAdRuntime(result.adRuntime);
   rt.selectToken += 1;
   rt.serverTimeOffsetMs = result.serverTime - rt.now();
   const cachedReady =
@@ -855,16 +904,7 @@ function applySyncSnapshotToCity(rt: FlowRuntime, cityId: string, snap: SyncStat
 function createCitySyncCallbacks(rt: FlowRuntime, city: ActiveCityBootstrap) {
   return {
     onSessionExpired: () => {
-      invalidateVerifySession(rt);
-      resetNeighborLoading(rt);
-      disposeSyncController(rt);
-      rt.store.set({
-        screen: 'session_conflict',
-        cityId: city.cityId,
-        cityName: city.name,
-        takingOver: false,
-        errorText: null,
-      });
+      enterSessionConflictState(rt, city.cityId, city.name);
     },
     onCityEnded: () => {
       enterEndedCityState(rt, {
@@ -983,6 +1023,7 @@ function reconcileCitySyncResult(
       xpForNextLevel: computeXpForNextLevel(nextCity.level),
     });
   }
+  rt.adController.onSyncAdResults(result.adResults, result.newCredits, result.adRuntime);
   if (active) {
     const { mail, border } = active;
     if (mail.getMailViewModel().isOffline) {
@@ -1167,6 +1208,7 @@ async function enterCityState(
 
   invalidateVerifySession(rt);
   resetNeighborLoading(rt);
+  rt.lastEndedCity = null;
   rt.lastCity = city;
 
   if (!offline && rt.lastEnter) {
@@ -1268,6 +1310,8 @@ async function handleStartError(
 
 async function runStart(rt: FlowRuntime): Promise<void> {
   rt.selectToken += 1;
+  rt.adController.abortInFlight();
+  rt.lastEndedCity = null;
   invalidateVerifySession(rt);
   resetNeighborLoading(rt);
   disposeSyncController(rt);
@@ -1283,6 +1327,7 @@ async function runStart(rt: FlowRuntime): Promise<void> {
     const enter = await rt.client.enter(CONFIG_VERSION);
     rt.lastEnter = enter;
     rt.serverTimeOffsetMs = enter.serverTime - rt.now();
+    rt.adController.updateAdRuntime(enter.adRuntime);
 
     const localPrivacy = readStoredPrivacyVersion(rt.storage);
     if (enter.privacyVersion < enter.requiredPrivacyVersion) {
@@ -1461,6 +1506,7 @@ function handleSelectOfferError(
 }
 
 async function runSelectOffer(rt: FlowRuntime, slotId: string): Promise<void> {
+  if (rt.rerollingSlot || rt.adController.isBusy()) return;
   const cur = rt.store.get();
   if (cur.screen !== 'preview' || cur.selectingSlotId !== null || cur.current.slotId === slotId) {
     return;
@@ -1648,16 +1694,7 @@ function handleCityFatalOrMaintenanceError(
     return true;
   }
   if (error.code === 'SESSION_EXPIRED') {
-    invalidateVerifySession(rt);
-    resetNeighborLoading(rt);
-    disposeSyncController(rt);
-    rt.store.set({
-      screen: 'session_conflict',
-      cityId: city.cityId,
-      cityName: city.name,
-      takingOver: false,
-      errorText: null,
-    });
+    enterSessionConflictState(rt, city.cityId, city.name);
     return true;
   }
   if (error.code === 'CITY_ENDED') {
@@ -1763,6 +1800,7 @@ async function applyOfflineReconnectResult(
 ): Promise<void> {
   rt.lastEnter = enter;
   rt.serverTimeOffsetMs = enter.serverTime - rt.now();
+  rt.adController.updateAdRuntime(enter.adRuntime);
 
   if (enter.state === 'active_city' && enter.city && enter.sessionId) {
     if (enter.city.cityId === latest.city.cityId) {
@@ -1997,11 +2035,75 @@ function createPrivacyActions(rt: FlowRuntime) {
   };
 }
 
+function setPreviewSelectError(rt: FlowRuntime, message: string): void {
+  const latest = rt.store.get();
+  if (latest.screen !== 'preview') return;
+  const next: PreviewScreenState = { ...latest, selectError: message };
+  rt.lastPreview = next;
+  rt.store.set(next);
+}
+
+async function applyRerollOutcome(
+  rt: FlowRuntime,
+  outcome: Awaited<ReturnType<RewardedAdController['trigger']>>,
+): Promise<void> {
+  const latest = rt.store.get();
+  if (latest.screen !== 'preview') return;
+  if (outcome.status === 'completed' && outcome.slotPreview) {
+    await enterPreviewFromResult(rt, outcome.slotPreview, {
+      canReturnToEnded: latest.canReturnToEnded,
+    });
+    return;
+  }
+  if (outcome.status === 'failed') {
+    const msg =
+      outcome.error.code === 'NO_ALTERNATIVE_SLOT'
+        ? '暂无其他空位'
+        : outcome.userMessage || '换位置失败，请重试';
+    setPreviewSelectError(rt, msg);
+  } else if (outcome.status === 'unavailable') {
+    setPreviewSelectError(rt, '当前广告暂不可用');
+  }
+}
+
+async function runRerollSlot(rt: FlowRuntime): Promise<void> {
+  const cur = rt.store.get();
+  if (
+    cur.screen !== 'preview' ||
+    cur.selectingSlotId !== null ||
+    rt.rerollingSlot ||
+    rt.adController.isBusy()
+  ) {
+    return;
+  }
+  const token = ++rt.selectToken;
+  rt.rerollingSlot = true;
+  if (cur.selectError !== null) {
+    const cleared: PreviewScreenState = { ...cur, selectError: null };
+    rt.lastPreview = cleared;
+    rt.store.set(cleared);
+  }
+  try {
+    const outcome = await rt.adController.trigger({
+      purpose: 'reroll_slot',
+      targetId: cur.current.slotId,
+      isOnline: true,
+    });
+    if (rt.selectToken !== token) return;
+    await applyRerollOutcome(rt, outcome);
+  } finally {
+    rt.rerollingSlot = false;
+  }
+}
+
 function createPreviewActions(rt: FlowRuntime) {
   return {
     selectOffer: (slotId: string) => runSelectOffer(rt, slotId),
 
+    rerollSlot: () => runRerollSlot(rt),
+
     confirmSlot() {
+      if (rt.rerollingSlot || rt.adController.isBusy()) return;
       const cur = rt.store.get();
       if (cur.screen !== 'preview' || cur.selectingSlotId !== null) return;
       rt.selectToken += 1;
@@ -2026,6 +2128,7 @@ function createPreviewActions(rt: FlowRuntime) {
     },
 
     returnToEndedCity() {
+      if (rt.rerollingSlot || rt.adController.isBusy()) return;
       const cur = rt.store.get();
       if (
         cur.screen !== 'preview' ||
@@ -2141,7 +2244,10 @@ function createUpdateAndSyncActions(rt: FlowRuntime) {
 
     getNotifySubscribeController: () => rt.notifySubscribe,
 
+    getRewardedAdController: () => rt.adController,
+
     dispose() {
+      rt.adController.dispose();
       resetNeighborLoading(rt);
       disposeSyncController(rt);
     },
@@ -2199,6 +2305,106 @@ function createNamingAndSessionActions(rt: FlowRuntime) {
   };
 }
 
+const DEFAULT_UNCONFIGURED_AD_PORT: RewardedVideoAdPort = {
+  isRewardedVideoAdConfigured: () => false,
+  showRewardedVideoAd: () => Promise.resolve({ status: 'unavailable', reason: 'no_unit_id' }),
+};
+
+function handleAdCreditsApplied(rt: FlowRuntime, credits: readonly PendingCredit[]): void {
+  const active = rt.activeCitySession;
+  const syncController = rt.syncController;
+  if (!active || !syncController) return;
+  const { xpAdded } = applyAdCreditsToSession({
+    credits,
+    cityId: active.cityId,
+    session: active.session,
+    syncController,
+    appliedXpSeqs: active.appliedCreditXpSeqs,
+    nowMs: serverNow(rt),
+  });
+  if (xpAdded <= 0) return;
+  const cur = rt.store.get();
+  if (cur.screen === 'city' && cur.city.cityId === active.cityId) {
+    const state = active.session.getState();
+    const nextCity: ActiveCityBootstrap = { ...cur.city, xp: state.xp, xpTotal: state.xpTotal };
+    rt.lastCity = nextCity;
+    rt.store.set({ ...cur, city: nextCity });
+  }
+}
+
+function handleAdSpeedupApplied(rt: FlowRuntime, event: AdSpeedupAppliedEvent): void {
+  const active = rt.activeCitySession;
+  if (!active) return;
+  applyConstructionSpeedupToSession({
+    targetId: event.targetId,
+    speedupSec: event.speedupSec,
+    session: active.session,
+    syncController: rt.syncController,
+    nowMs: serverNow(rt),
+  });
+}
+
+function handleAdSlotPreviewUpdated(rt: FlowRuntime, slotPreview: SlotPreviewResult): void {
+  if (rt.rerollingSlot) return;
+  const cur = rt.store.get();
+  if (cur.screen !== 'preview') return;
+  void enterPreviewFromResult(rt, slotPreview, { canReturnToEnded: cur.canReturnToEnded });
+}
+
+function handleAdMailUpdated(rt: FlowRuntime, mail: MailItem, mailVersion?: number): void {
+  rt.activeCitySession?.mail.applyExternalMailUpdate(mail, mailVersion);
+}
+
+function handleAdServerFatalOrMaintenance(rt: FlowRuntime, error: GameClientError): void {
+  const cur = rt.store.get();
+  if (cur.screen !== 'city') return;
+  handleCityFatalOrMaintenanceError(rt, cur.city, error);
+}
+
+function attachFlowRewardedAd(rt: FlowRuntime, deps: StartFlowDependencies): RewardedAdController {
+  return createRewardedAdController({
+    client: deps.client,
+    adPort: deps.adPort ?? DEFAULT_UNCONFIGURED_AD_PORT,
+    getPlayerId: () => resolvePlayerId(rt),
+    now: () => rt.now(),
+    scheduleTimeout: deps.scheduleTimeout,
+    cancelTimeout: deps.cancelTimeout,
+    onApplyCredits: (credits) => {
+      handleAdCreditsApplied(rt, credits);
+    },
+    onSpeedupApplied: (event) => {
+      handleAdSpeedupApplied(rt, event);
+    },
+    onSlotPreviewUpdated: (slotPreview) => {
+      handleAdSlotPreviewUpdated(rt, slotPreview);
+    },
+    onMailUpdated: (mail, mailVersion) => {
+      handleAdMailUpdated(rt, mail, mailVersion);
+    },
+    onCityEnded: () => {
+      const cur = rt.store.get();
+      if (cur.screen === 'city_ended') return;
+      if (cur.screen === 'city') {
+        enterEndedCityState(rt, {
+          cityId: cur.city.cityId,
+          name: cur.city.name,
+          endReason: 'ended',
+          endedAt: serverNow(rt),
+        });
+        return;
+      }
+      enterFallbackEndedCity(rt);
+    },
+    onSessionExpired: (error) => {
+      rt.adController.abortInFlight();
+      handleAdServerFatalOrMaintenance(rt, error);
+    },
+    onMaintenance: (error) => {
+      handleAdServerFatalOrMaintenance(rt, error);
+    },
+  });
+}
+
 function attachFlowNotifySubscribe(
   rt: FlowRuntime,
   deps: StartFlowDependencies,
@@ -2238,6 +2444,7 @@ function createFlowRuntime(
     scheduleTimeout: deps.scheduleTimeout,
     cancelTimeout: deps.cancelTimeout,
     notifySubscribe: null as unknown as NotifySubscribeController,
+    adController: null as unknown as RewardedAdController,
     lastEnter: null,
     lastPreview: null,
     lastEndedCity: null,
@@ -2252,6 +2459,7 @@ function createFlowRuntime(
     verifyToken: 0,
     verifyingSession: false,
     reconnectingOffline: false,
+    rerollingSlot: false,
     randomCursor: 0,
     pendingPrivacyResolvers: [],
     updateOverlay: 'none',
@@ -2265,6 +2473,7 @@ function createFlowRuntime(
   };
   (rt as { notifySubscribe: NotifySubscribeController }).notifySubscribe =
     attachFlowNotifySubscribe(rt, deps);
+  (rt as { adController: RewardedAdController }).adController = attachFlowRewardedAd(rt, deps);
   return rt;
 }
 

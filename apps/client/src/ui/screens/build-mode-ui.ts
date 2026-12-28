@@ -18,6 +18,7 @@ import { createOfflineBadge, createTopBarBackButton, resolveTopBarY } from '../c
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import { stopPointerDown } from './bubble-parts';
+import type { AdTouchpointSnapshot } from './ad-touchpoint-ui';
 import { drawBulldozerGlyph, drawCatalogItemGlyph } from './build-icons';
 import {
   createDemandBarsCard,
@@ -71,6 +72,8 @@ export interface BuildModeUiHandle {
     readonly disconnected: boolean;
     readonly previewAnchor: PreviewAnchor | null;
     readonly borderPriceOverride?: PriceBubbleModel | null;
+    readonly videoTopUpTouchpoint?: AdTouchpointSnapshot | null;
+    readonly pendingMoneySpinner?: boolean;
     readonly level?: number;
     readonly demandBars?: readonly [number, number, number, number];
     readonly inBankruptcyProtection?: boolean;
@@ -78,6 +81,7 @@ export interface BuildModeUiHandle {
   }): void;
   updatePreviewAnchor(anchor: PreviewAnchor | null): void;
   updateBankruptcy(inProtection: boolean, remainingSec: number): void;
+  step(deltaMs: number): void;
   destroy(): void;
 }
 
@@ -524,9 +528,11 @@ function syncBuildHeader(
       callbacks,
     });
     st.headerBottomY = st.headerState.bottomY;
+    st.headerState.moneyPill.setPendingSpinner(Boolean(params.pendingMoneySpinner));
     return;
   }
   st.headerState.moneyPill.update(params.moneyFen);
+  st.headerState.moneyPill.setPendingSpinner(Boolean(params.pendingMoneySpinner));
   st.headerState.moneyPill.updateBankruptcy(
     Boolean(params.inBankruptcyProtection),
     params.bankruptcyRemainingSec ?? 0,
@@ -592,7 +598,11 @@ export function createBuildModeUi(
 
       const model = params.borderPriceOverride ?? formatPriceBubbleModel(params.snapshot);
       if (!model) return;
-      const bubble = buildPriceBubbleView(model, callbacks.onPressVideoTopUp);
+      const bubble = buildPriceBubbleView(model, callbacks.onPressVideoTopUp, {
+        touchpoint: params.videoTopUpTouchpoint ?? null,
+        cityLevel: params.level ?? 1,
+        isOnline: !params.disconnected,
+      });
       st.currentBubble = bubble;
       const anchor = params.previewAnchor ?? { x: metrics.width / 2, y: metrics.height * 0.56 };
       placePriceBubble(bubble, anchor, metrics, st.headerBottomY);
@@ -605,6 +615,9 @@ export function createBuildModeUi(
     },
     updateBankruptcy(inProtection, remainingSec) {
       st.headerState?.moneyPill.updateBankruptcy(inProtection, remainingSec);
+    },
+    step(deltaMs) {
+      st.headerState?.moneyPill.stepSpinner(deltaMs);
     },
     destroy() {
       view.destroy({ children: true });

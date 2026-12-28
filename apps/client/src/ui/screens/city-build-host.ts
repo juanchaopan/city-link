@@ -57,6 +57,7 @@ import {
   updateConstructionBubble,
 } from './build-host-sim';
 import { createBuildHostGestureHandlers } from './build-host-strokes';
+import { readAdTouchpointSnapshot } from './ad-touchpoint-ui';
 import { type BuildModeUiHandle, createBuildModeUi } from './build-mode-ui';
 import { createBuildTray } from './build-tray';
 import { computeCityDockTopY } from './city-dock';
@@ -245,6 +246,38 @@ function ensureTrayInstance(rt: BuildHostRuntime, snapshot: ReadonlyBuildStateSn
   rt.trayAndModeLayer.addChild(rt.tray.view);
 }
 
+function updateModeUiForActiveBuild(
+  rt: BuildHostRuntime,
+  snapshot: ReadonlyBuildStateSnapshot,
+  simSnap: ReadonlyRoadRenderSnapshot,
+  borderSync: {
+    readonly borderPriceOverride: ReturnType<
+      NonNullable<BuildHostRuntime['borderBridge']>['syncBuildPreview']
+    >['borderPriceOverride'];
+    readonly anchorOverride: ReturnType<
+      NonNullable<BuildHostRuntime['borderBridge']>['syncBuildPreview']
+    >['anchorOverride'];
+  },
+): void {
+  const isOnline = resolveConnectionStatus(rt.cityState) === 'online';
+  rt.modeUi.update({
+    snapshot,
+    moneyFen: resolveDisplayMoney(rt.cityState),
+    disconnected: !isOnline,
+    previewAnchor: borderSync.anchorOverride ?? computePreviewAnchorScreen(rt.mapView, snapshot),
+    borderPriceOverride: borderSync.borderPriceOverride,
+    videoTopUpTouchpoint: readAdTouchpointSnapshot(rt.adController, 'video_money', {
+      isOnline,
+      cityLevel: simSnap.level,
+    }),
+    pendingMoneySpinner: rt.adController?.getPendingMoney()?.phase === 'pending',
+    level: simSnap.level,
+    demandBars: simSnap.demandBars,
+    inBankruptcyProtection: Boolean(rt.cityState.inBankruptcyProtection),
+    bankruptcyRemainingSec: rt.cityState.bankruptcyRemainingSec ?? 0,
+  });
+}
+
 function syncTrayOrModeLayer(
   rt: BuildHostRuntime,
   snapshot: ReadonlyBuildStateSnapshot,
@@ -266,18 +299,9 @@ function syncTrayOrModeLayer(
     borderPriceOverride: null,
     anchorOverride: null,
   };
-  if (!inBuildOrDemolish) return;
-  rt.modeUi.update({
-    snapshot,
-    moneyFen: resolveDisplayMoney(rt.cityState),
-    disconnected: resolveConnectionStatus(rt.cityState) !== 'online',
-    previewAnchor: borderSync.anchorOverride ?? computePreviewAnchorScreen(rt.mapView, snapshot),
-    borderPriceOverride: borderSync.borderPriceOverride,
-    level: simSnap.level,
-    demandBars: simSnap.demandBars,
-    inBankruptcyProtection: Boolean(rt.cityState.inBankruptcyProtection),
-    bankruptcyRemainingSec: rt.cityState.bankruptcyRemainingSec ?? 0,
-  });
+  if (inBuildOrDemolish) {
+    updateModeUiForActiveBuild(rt, snapshot, simSnap, borderSync);
+  }
 }
 
 function syncBuildUiFromController(
@@ -311,6 +335,28 @@ function syncBuildUiFromController(
       : snapshot.hasAnyNewTag,
   });
   rt.callbacks.onSimSnapshotUpdated?.(simSnap);
+}
+
+function triggerBuildVideoTopUp(rt: BuildHostRuntime): void {
+  if (rt.disposed) return;
+  if (!rt.adController) {
+    showToastMessage(rt, '激励视频服务未就绪');
+    return;
+  }
+  const isOnline = resolveConnectionStatus(rt.cityState) === 'online';
+  void rt.adController
+    .trigger({
+      purpose: 'video_money',
+      cityId: rt.cityState.city.cityId,
+      isOnline,
+      cityLevel: rt.cityState.city.level,
+    })
+    .then((outcome) => {
+      if (rt.disposed) return;
+      if (outcome.status === 'failed') {
+        showToastMessage(rt, outcome.userMessage);
+      }
+    });
 }
 
 function createHostModeUi(rt: BuildHostRuntime): BuildModeUiHandle {
@@ -352,7 +398,7 @@ function createHostModeUi(rt: BuildHostRuntime): BuildModeUiHandle {
       }
     },
     onPressVideoTopUp: () => {
-      showToastMessage(rt, '激励视频将在后续版本开放');
+      triggerBuildVideoTopUp(rt);
     },
   });
 }
@@ -390,6 +436,7 @@ function stepHostFrame(rt: BuildHostRuntime, deltaMs: number): void {
   if (!rt.frozenSim) updateConstructionBubble(rt, nowMs);
   rt.activeBubble?.overlay.step(deltaMs);
   rt.activeBubble?.hold?.step(deltaMs);
+  rt.modeUi.step(deltaMs);
   stepToastFade(rt.toast, deltaMs);
 }
 
@@ -422,8 +469,16 @@ function resolveHostSimSession(options: CityBuildHostOptions): CitySimSession {
 }
 
 function undoLastAction(rt: BuildHostRuntime): void {
-  if (rt.buildController.undoLast(resolveSimNowMs(rt)).ok) refreshBubbleAfterUndo(rt);
-  else showToastMessage(rt, '已超过 10 秒撤销时间');
+  rt.inUndo = true;
+  try {
+    if (rt.buildController.undoLast(resolveSimNowMs(rt)).ok) {
+      refreshBubbleAfterUndo(rt);
+    } else {
+      showToastMessage(rt, '已超过 10 秒撤销时间');
+    }
+  } finally {
+    rt.inUndo = false;
+  }
 }
 
 function buildInitialSimTracking(
@@ -491,6 +546,7 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
     simSession,
     levelController: options.levelController,
     borderController: options.borderController,
+    adController: options.adController,
     borderBridge: null,
     buildController: null as unknown as BuildController,
     syncSink: options.syncSink,
@@ -511,6 +567,8 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
     lastProgressRingRefreshMs: Number.NEGATIVE_INFINITY,
     hadActiveFlashes: false,
     inStepFrame: false,
+    inUndo: false,
+    disposed: false,
     ...buildInitialSimTracking(simSession, initialSimSnap, options.initialState),
     lastUndoVisibleKey: '',
   };
@@ -676,17 +734,57 @@ function createBuildHostQueryMethods(rt: BuildHostRuntime) {
   };
 }
 
-/** 创建主城建造宿主。 */
-export function createCityBuildHost(options: CityBuildHostOptions): CityBuildHostHandle {
-  const rt = createBuildHostRuntime(options);
+function refreshHostForAdChange(rt: BuildHostRuntime): void {
+  const isOnline = resolveConnectionStatus(rt.cityState) === 'online';
+  const mode = rt.buildController.getMode();
+  if (mode === 'build' || mode === 'demolish') {
+    rt.buildController.refreshPreview();
+  }
+  const construction = rt.activeBubble?.construction;
+  if (construction) {
+    construction.content.updateSpeedUpTouchpoint(
+      readAdTouchpointSnapshot(rt.adController, 'speed_up_construction', {
+        isOnline,
+        cityLevel: rt.cityState.city.level,
+      }),
+    );
+    updateConstructionBubble(rt, resolveSimNowMs(rt));
+  }
+}
+
+function bindBuildHostSubscriptions(rt: BuildHostRuntime): () => void {
   const unsubBuild = rt.buildController.subscribe((snapshot) => {
     syncBuildUiFromController(rt, snapshot);
   });
   const unsubSim = rt.simSession.subscribe((simSnap) => {
+    if (!rt.inUndo && rt.activeBubble?.construction) {
+      updateConstructionBubble(rt, resolveSimNowMs(rt));
+    }
+    if (
+      !rt.inStepFrame &&
+      rt.buildController.getMode() === 'build' &&
+      simSnap.money !== rt.lastKnownSimMoney
+    ) {
+      rt.buildController.refreshPreview();
+    }
     if (!rt.mapView || rt.inStepFrame) return;
     syncSimSnapshotToMap(rt, simSnap);
     emitLiveHudUpdateFromSim(rt, simSnap);
   });
+  const unsubAd = rt.adController?.subscribe(() => {
+    refreshHostForAdChange(rt);
+  });
+  return () => {
+    unsubBuild();
+    unsubSim();
+    unsubAd?.();
+  };
+}
+
+/** 创建主城建造宿主。 */
+export function createCityBuildHost(options: CityBuildHostOptions): CityBuildHostHandle {
+  const rt = createBuildHostRuntime(options);
+  const disposeSubscriptions = bindBuildHostSubscriptions(rt);
 
   return {
     trayAndModeLayer: rt.trayAndModeLayer,
@@ -717,8 +815,8 @@ export function createCityBuildHost(options: CityBuildHostOptions): CityBuildHos
       stepHostFrame(rt, deltaMs);
     },
     destroy() {
-      unsubBuild();
-      unsubSim();
+      rt.disposed = true;
+      disposeSubscriptions();
       rt.borderBridge?.dispose();
       rt.borderBridge = null;
       clearActiveBubble(rt);

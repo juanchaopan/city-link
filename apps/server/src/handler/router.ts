@@ -13,9 +13,10 @@ import {
   MIN_PROTOCOL_VERSION,
   requestEnvelopeSchema,
   REQUIRED_PRIVACY_VERSION,
+  type SlotPreviewResult,
 } from '@city-link/protocol';
 import type { CityService } from '../modules/city';
-import type { IdentityService } from '../modules/identity';
+import type { IdentityService, PlayerDoc } from '../modules/identity';
 import type { OpsService } from '../modules/ops';
 import { AppError, isAppError } from '../modules/shared';
 import type { TradeService } from '../modules/trade';
@@ -214,24 +215,39 @@ async function handleEnter(
   };
 
   if (player.status !== 'active') {
-    return { ...base, state: 'account_restricted' };
+    const adRuntime = await services.trade.getAdRuntime({ playerId: player.id });
+    return { ...base, state: 'account_restricted', adRuntime };
   }
 
   const outcome = await services.city.enterCityBootstrap(player);
   if (outcome.kind === 'active_city') {
-    return { ...base, state: 'active_city', sessionId: outcome.sessionId, city: outcome.city };
+    const adRuntime = await services.trade.getAdRuntime({
+      playerId: player.id,
+      cityId: outcome.city.cityId,
+      verifiedTaxByClass: outcome.verifiedTaxByClass,
+      verifiedHoursMilli: outcome.verifiedHoursMilli,
+      level: outcome.city.level,
+    });
+    return {
+      ...base,
+      state: 'active_city',
+      sessionId: outcome.sessionId,
+      city: outcome.city,
+      adRuntime,
+    };
   }
+  const adRuntime = await services.trade.getAdRuntime({ playerId: player.id });
   if (outcome.kind === 'city_ended') {
-    return { ...base, state: 'city_ended', endedCity: outcome.endedCity };
+    return { ...base, state: 'city_ended', endedCity: outcome.endedCity, adRuntime };
   }
-  return { ...base, state: 'new' };
+  return { ...base, state: 'new', adRuntime };
 }
 
 async function handleSlotAction(
   request: Extract<GameRequest, { action: 'slot.preview' | 'slot.select' }>,
   openid: string,
   services: Services,
-): Promise<unknown> {
+): Promise<SlotPreviewResult> {
   const [player, newPlayerPaused] = await Promise.all([
     services.identity.requireExistingPlayer(openid),
     services.ops.isNewPlayerPaused(),
@@ -246,8 +262,11 @@ async function handleSlotAction(
           previousCityName,
         })
       : await services.world.previewSlot({ player, newPlayerPaused, previousCityName });
-  await services.city.markEndedCitiesSeen(player.id);
-  return result;
+  const [, adRuntime] = await Promise.all([
+    services.city.markEndedCitiesSeen(player.id),
+    services.trade.getAdRuntime({ playerId: player.id }),
+  ]);
+  return { ...result, adRuntime };
 }
 
 type CityScopedRequest = Extract<
@@ -264,6 +283,35 @@ type CityScopedRequest = Extract<
       | 'border.checkEdge';
   }
 >;
+
+async function handleCitySyncAction(
+  request: Extract<GameRequest, { action: 'city.sync' }>,
+  player: PlayerDoc,
+  caller: Caller,
+  services: Services,
+  maintenance: MaintenanceStatus,
+): Promise<CitySyncResult> {
+  const syncIntervalSec = await services.ops.getSyncIntervalSec();
+  const raw = await services.city.syncCity({
+    player,
+    request,
+    syncIntervalSec,
+    maintenance,
+  });
+  const adRuntime =
+    raw.adRuntime ??
+    (await services.trade.getAdRuntime({
+      playerId: player.id,
+      cityId: request.cityId,
+      ...(raw.level !== undefined ? { level: raw.level } : {}),
+    }));
+  const result: CitySyncResult = {
+    ...raw,
+    freeGrantRemaining: adRuntime.freeGrantRemaining,
+    adRuntime,
+  };
+  return capCitySyncResponseSize(result, caller);
+}
 
 async function handleCityScopedAction(
   request: CityScopedRequest,
@@ -288,16 +336,8 @@ async function handleCityScopedAction(
         sessionId: request.sessionId,
         forceTakeover: request.forceTakeover,
       });
-    case 'city.sync': {
-      const syncIntervalSec = await services.ops.getSyncIntervalSec();
-      const result = await services.city.syncCity({
-        player,
-        request,
-        syncIntervalSec,
-        maintenance,
-      });
-      return capCitySyncResponseSize(result, caller);
-    }
+    case 'city.sync':
+      return handleCitySyncAction(request, player, caller, services, maintenance);
     case 'credit.list': {
       await services.city.assertCityOwnership(player, request.cityId);
       return services.trade.listCredits(request.cityId, request.afterSeq);
@@ -346,12 +386,58 @@ async function handleMailAction(
   }
 }
 
+type AdActionRequest = Extract<
+  GameRequest,
+  { action: 'ad.begin' | 'ad.complete' | 'ad.freeClaim' | 'ad.status' }
+>;
+
+function isAdAction(request: GameRequest): request is AdActionRequest {
+  return request.action.startsWith('ad.');
+}
+
+async function handleAdAction(
+  request: AdActionRequest,
+  caller: Caller,
+  services: Services,
+): Promise<unknown> {
+  const player = await services.identity.requireExistingPlayer(caller.openid);
+  switch (request.action) {
+    case 'ad.begin':
+      return services.trade.beginAd({
+        player,
+        purpose: request.purpose,
+        cityId: request.cityId,
+        targetId: request.targetId,
+      });
+    case 'ad.complete':
+      return services.trade.completeAd({
+        player,
+        adGrantId: request.adGrantId,
+      });
+    case 'ad.freeClaim':
+      return services.trade.freeClaimAd({
+        player,
+        purpose: request.purpose,
+        cityId: request.cityId,
+        targetId: request.targetId,
+      });
+    case 'ad.status':
+      return services.trade.getAdStatus({
+        player,
+        adGrantId: request.adGrantId,
+      });
+  }
+}
+
 async function routeAuthenticatedAction(
   request: Exclude<GameRequest, { action: 'ping' }>,
   caller: Caller,
   services: Services,
   maintenance: MaintenanceStatus,
 ): Promise<unknown> {
+  if (isAdAction(request)) {
+    return handleAdAction(request, caller, services);
+  }
   switch (request.action) {
     case 'enter':
       return handleEnter(caller.openid, services, maintenance);

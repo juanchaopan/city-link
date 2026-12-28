@@ -1,7 +1,6 @@
 /** C1 / C1a / C1b 钱的小卡：每小时净收入、24 游戏小时曲线、收支分段条、税率三档拨钮与看视频领钱入口。 */
 
 import type { PolicyTier, TaxRateByClass } from '@city-link/protocol';
-import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import type {
@@ -18,6 +17,7 @@ import { formatCardMoney, formatCountdown, MINUS_SIGN } from '../format';
 import { BUBBLE_EDGE_MARGIN, createMiniCardOverlay, type MiniCardOverlayHandle } from '../overlay';
 import { createText } from '../text';
 import { tokens } from '../tokens';
+import { type AdTouchpointSnapshot, resolveEconomyMoneyButtonSpec } from './ad-touchpoint-ui';
 import { stopPointerDown } from './bubble-parts';
 import { drawEconomyCategoryIcon, drawHourglassIcon, drawTaxClassIcon } from './economy-icons';
 
@@ -68,6 +68,7 @@ export interface EconomyCardOptions {
   readonly viewModel: EconomyViewModel;
   readonly cityLevel: number;
   readonly isOnline: boolean;
+  readonly videoTouchpoint?: AdTouchpointSnapshot | null;
   readonly anchorY: number;
   readonly viewportWidth: number;
   readonly instant?: boolean;
@@ -484,28 +485,34 @@ function createTaxToggleRow(params: {
 
 function createVideoMoneyButton(
   width: number,
-  cityLevel: number,
-  isOnline: boolean,
-  onPress: () => void,
+  options: Pick<
+    EconomyCardOptions,
+    'cityLevel' | 'isOnline' | 'videoTouchpoint' | 'onPressWatchVideo'
+  >,
 ): Container {
   const wrap = new Container();
-  const floors = BALANCE_CONFIG_V1.money.videoMoneyFloors;
-  const floorMoney = floors[Math.max(0, Math.min(floors.length - 1, cityLevel - 1))] ?? 60_000;
+  const spec = resolveEconomyMoneyButtonSpec({
+    touchpoint: options.videoTouchpoint ?? null,
+    cityLevel: options.cityLevel,
+    isOnline: options.isOnline,
+  });
   const btnW = width - space.m * 2;
   const btn = createActionButton({
-    label: `▶ 看视频领 ${formatCardMoney(floorMoney)}`,
-    variant: 'gold',
+    label: spec.label,
+    variant: spec.variant,
     width: btnW,
     height: VIDEO_BTN_HEIGHT,
-    disabled: !isOnline,
-    onPress,
+    disabled: spec.disabled,
+    loading: spec.loading,
+    fontSize: spec.compactFont ? fontSize.caption : fontSize.button,
+    onPress: options.onPressWatchVideo,
   });
   btn.label = 'economy-video-money-btn';
   btn.position.set(space.m, 0);
   stopPointerDown(btn);
   wrap.addChild(btn);
 
-  if (!isOnline) {
+  if (spec.showOfflineBadge) {
     const offline = createOfflineBadge(18);
     offline.label = 'economy-video-offline-badge';
     offline.position.set(space.m + btnW - 14, -4);
@@ -553,7 +560,7 @@ function buildEconomyCardContent(
   options: EconomyCardOptions,
   width: number,
 ): { readonly content: Container; readonly bodyHeight: number } {
-  const { viewModel: vm, cityLevel, isOnline } = options;
+  const { viewModel: vm } = options;
   const content = new Container();
   content.label = 'economy-card-body';
   let y: number = space.s;
@@ -592,7 +599,7 @@ function buildEconomyCardContent(
   content.addChild(expenseRow.view);
   y = appendTaxSection(content, vm, width, y + expenseRow.height + space.xs, options.onSetTaxTier);
 
-  const videoBtn = createVideoMoneyButton(width, cityLevel, isOnline, options.onPressWatchVideo);
+  const videoBtn = createVideoMoneyButton(width, options);
   videoBtn.position.set(0, y + 2);
   content.addChild(videoBtn);
   return { content, bodyHeight: y + 2 + VIDEO_BTN_HEIGHT + space.m };

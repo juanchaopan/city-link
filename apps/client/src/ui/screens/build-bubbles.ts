@@ -1,4 +1,3 @@
-import type { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics } from 'pixi.js';
 import type { MapInspectResult } from '../../game/build-controller';
 import { classifyTrafficLoad, type TrafficLoadLevel } from '../../game/traffic-load-levels';
@@ -6,6 +5,11 @@ import { createActionButton, createOfflineBadge } from '../components';
 import { formatCardMoney, formatCountdown, MINUS_SIGN } from '../format';
 import { createText } from '../text';
 import { tokens } from '../tokens';
+import {
+  type AdButtonRenderSpec,
+  type AdTouchpointSnapshot,
+  resolveSpeedUpButtonSpec,
+} from './ad-touchpoint-ui';
 import {
   type BubbleContentResult,
   createBubbleTitle,
@@ -49,6 +53,7 @@ export interface ConstructionBubbleContentHandle {
   readonly height: number;
   step(deltaMs: number): void;
   updateProgress(patch: ConstructionProgressPatch): void;
+  updateSpeedUpTouchpoint(touchpoint: AdTouchpointSnapshot | null): void;
   cancelHold(): void;
   getHoldProgress(): number;
   destroy(): void;
@@ -108,23 +113,34 @@ function populateConstructionInfo(
 }
 
 function createSpeedUpButton(params: {
-  readonly label: string;
+  readonly spec: AdButtonRenderSpec;
   readonly width: number;
   readonly y: number;
   readonly onPress: () => void;
-}): ButtonContainer {
+}): Container {
+  const wrap = new Container();
+  wrap.label = 'construction-speedup-wrap';
+  wrap.position.set(space.m, params.y);
   const btn = createActionButton({
-    label: params.label,
-    variant: 'gold',
+    label: params.spec.label,
+    variant: params.spec.variant,
     width: params.width,
     height: size.minTouch,
-    fontSize: fontSize.caption,
+    disabled: params.spec.disabled,
+    loading: params.spec.loading,
+    fontSize: params.spec.compactFont ? fontSize.xs : fontSize.caption,
     onPress: params.onPress,
   });
   btn.label = 'construction-speedup-button';
-  btn.position.set(space.m, params.y);
   stopPointerDown(btn);
-  return btn;
+  wrap.addChild(btn);
+  if (params.spec.showOfflineBadge) {
+    const off = createOfflineBadge(16);
+    off.label = 'construction-speedup-offline-badge';
+    off.position.set(params.width - 12, -4);
+    wrap.addChild(off);
+  }
+  return wrap;
 }
 
 interface ConstructionBubbleState {
@@ -136,16 +152,35 @@ interface ConstructionBubbleState {
   readonly btnW: number;
   readonly btnY: number;
   readonly onSpeedUp: () => void;
-  speedBtn: ButtonContainer;
-  lastSpeedLabel: string;
+  speedBtn: Container;
+  speedUpTouchpoint: AdTouchpointSnapshot | null;
+  lastRemainingMs: number;
+  lastSpeedSpecKey: string;
   lastRemainSec: number;
   lastProgressBucket: number;
+}
+
+function syncSpeedUpButton(st: ConstructionBubbleState): void {
+  const spec = resolveSpeedUpButtonSpec(st.lastRemainingMs, st.speedUpTouchpoint);
+  const nextKey = JSON.stringify(spec);
+  if (nextKey === st.lastSpeedSpecKey) return;
+  st.lastSpeedSpecKey = nextKey;
+  st.content.removeChild(st.speedBtn);
+  st.speedBtn.destroy({ children: true });
+  st.speedBtn = createSpeedUpButton({
+    spec,
+    width: st.btnW,
+    y: st.btnY,
+    onPress: st.onSpeedUp,
+  });
+  st.content.addChild(st.speedBtn);
 }
 
 function applyConstructionProgressPatch(
   st: ConstructionBubbleState,
   patch: ConstructionProgressPatch,
 ): void {
+  st.lastRemainingMs = patch.remainingMs;
   const nextBucket = Math.round(patch.progress * 100);
   if (nextBucket !== st.lastProgressBucket) {
     st.lastProgressBucket = nextBucket;
@@ -156,27 +191,51 @@ function applyConstructionProgressPatch(
     st.lastRemainSec = nextSec;
     st.timeText.text = `⏱ ${formatCountdown(nextSec)}`;
   }
-  const nextSpeedLabel = formatSpeedUpLabel(patch.remainingMs);
-  if (nextSpeedLabel !== st.lastSpeedLabel) {
-    st.lastSpeedLabel = nextSpeedLabel;
-    st.content.removeChild(st.speedBtn);
-    st.speedBtn.destroy({ children: true });
-    st.speedBtn = createSpeedUpButton({
-      label: nextSpeedLabel,
-      width: st.btnW,
-      y: st.btnY,
-      onPress: st.onSpeedUp,
-    });
-    st.content.addChild(st.speedBtn);
-  }
+  syncSpeedUpButton(st);
   st.cancelBtn.setText(formatCancelLabel(patch.estimatedCancelRefund));
+}
+
+function mountCancelHoldButton(params: {
+  readonly content: Container;
+  readonly info: ConstructionInspectInfo;
+  readonly width: number;
+  readonly y: number;
+  readonly initialProgress: number;
+  readonly disabledOffline: boolean;
+  readonly onConfirmCancel: (constructionId: number) => void;
+}): HoldButtonHandle {
+  const cancelBtn = createHoldButton({
+    name: 'construction-cancel-hold-button',
+    text: params.disabledOffline
+      ? '需联网取消'
+      : formatCancelLabel(params.info.estimatedCancelRefund),
+    width: params.width,
+    initialProgress: params.initialProgress,
+    disabled: params.disabledOffline,
+    onConfirmed: () => {
+      params.onConfirmCancel(params.info.constructionId);
+    },
+  });
+  const x = space.m * 2 + params.width;
+  cancelBtn.view.position.set(x, params.y);
+  params.content.addChild(cancelBtn.view);
+  if (params.disabledOffline) {
+    const off = createOfflineBadge(18);
+    off.label = 'construction-cancel-offline-badge';
+    off.position.set(x + params.width - 14, params.y - 4);
+    params.content.addChild(off);
+  }
+  return cancelBtn;
 }
 
 function buildConstructionBubbleState(
   info: ConstructionInspectInfo,
   callbacks: ConstructionBubbleCallbacks,
-  initialHoldProgress: number,
-  cancelDisabledOffline: boolean,
+  options: {
+    readonly initialHoldProgress: number;
+    readonly cancelDisabledOffline: boolean;
+    readonly speedUpTouchpoint: AdTouchpointSnapshot | null;
+  },
 ): ConstructionBubbleState {
   const width = CONSTRUCTION_BUBBLE_WIDTH;
   const content = new Container();
@@ -187,31 +246,23 @@ function buildConstructionBubbleState(
   const onSpeedUp = () => {
     callbacks.onSpeedUpRequest?.(info.constructionId);
   };
-  const initialSpeedLabel = formatSpeedUpLabel(info.remainingMs);
+  const initialSpec = resolveSpeedUpButtonSpec(info.remainingMs, options.speedUpTouchpoint);
   const speedBtn = createSpeedUpButton({
-    label: initialSpeedLabel,
+    spec: initialSpec,
     width: btnW,
     y: btnY,
     onPress: onSpeedUp,
   });
-  const cancelBtn = createHoldButton({
-    name: 'construction-cancel-hold-button',
-    text: cancelDisabledOffline ? '需联网取消' : formatCancelLabel(info.estimatedCancelRefund),
+  content.addChild(speedBtn);
+  const cancelBtn = mountCancelHoldButton({
+    content,
+    info,
     width: btnW,
-    initialProgress: initialHoldProgress,
-    disabled: cancelDisabledOffline,
-    onConfirmed: () => {
-      callbacks.onConfirmCancel(info.constructionId);
-    },
+    y: btnY,
+    initialProgress: options.initialHoldProgress,
+    disabledOffline: options.cancelDisabledOffline,
+    onConfirmCancel: callbacks.onConfirmCancel,
   });
-  cancelBtn.view.position.set(space.m * 2 + btnW, btnY);
-  content.addChild(speedBtn, cancelBtn.view);
-  if (cancelDisabledOffline) {
-    const off = createOfflineBadge(18);
-    off.label = 'construction-cancel-offline-badge';
-    off.position.set(space.m * 2 + btnW + btnW - 14, btnY - 4);
-    content.addChild(off);
-  }
   return {
     content,
     bar,
@@ -222,7 +273,9 @@ function buildConstructionBubbleState(
     btnY,
     onSpeedUp,
     speedBtn,
-    lastSpeedLabel: initialSpeedLabel,
+    speedUpTouchpoint: options.speedUpTouchpoint,
+    lastRemainingMs: info.remainingMs,
+    lastSpeedSpecKey: JSON.stringify(initialSpec),
     lastRemainSec: Math.max(0, Math.ceil(info.remainingMs / 1_000)),
     lastProgressBucket: Math.round(info.progress * 100),
   };
@@ -232,14 +285,17 @@ function buildConstructionBubbleState(
 export function createConstructionBubbleContent(
   info: ConstructionInspectInfo,
   callbacks: ConstructionBubbleCallbacks,
-  options?: { readonly initialHoldProgress?: number; readonly cancelDisabledOffline?: boolean },
+  options?: {
+    readonly initialHoldProgress?: number;
+    readonly cancelDisabledOffline?: boolean;
+    readonly speedUpTouchpoint?: AdTouchpointSnapshot | null;
+  },
 ): ConstructionBubbleContentHandle {
-  const st = buildConstructionBubbleState(
-    info,
-    callbacks,
-    options?.initialHoldProgress ?? 0,
-    Boolean(options?.cancelDisabledOffline),
-  );
+  const st = buildConstructionBubbleState(info, callbacks, {
+    initialHoldProgress: options?.initialHoldProgress ?? 0,
+    cancelDisabledOffline: Boolean(options?.cancelDisabledOffline),
+    speedUpTouchpoint: options?.speedUpTouchpoint ?? null,
+  });
   return {
     content: st.content,
     width: CONSTRUCTION_BUBBLE_WIDTH,
@@ -249,6 +305,10 @@ export function createConstructionBubbleContent(
     },
     updateProgress: (patch) => {
       applyConstructionProgressPatch(st, patch);
+    },
+    updateSpeedUpTouchpoint(touchpoint) {
+      st.speedUpTouchpoint = touchpoint;
+      syncSpeedUpButton(st);
     },
     cancelHold: () => {
       st.cancelBtn.cancelHold();

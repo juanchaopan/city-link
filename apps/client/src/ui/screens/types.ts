@@ -6,6 +6,7 @@ import type { EconomyController } from '../../game/economy-controller';
 import type { LevelController } from '../../game/level-controller';
 import type { MailController } from '../../game/mail-controller';
 import type { NotifySubscribeController } from '../../game/notify-subscribe';
+import type { RewardedAdController } from '../../game/rewarded-ad-controller';
 import type { PrivacyDocumentKind } from '../../game/start-flow';
 
 /** 滚轮缩放输入结构（与 platform/types 的 WheelZoomEvent 结构兼容，避免 ui 反向依赖 platform）。 */
@@ -36,6 +37,7 @@ export interface StartFlowUiActions {
   readonly onOpenDocument: (doc: PrivacyDocumentKind) => void;
   readonly onCloseDocument: () => void;
   readonly onSelectOffer: (slotId: string) => void;
+  readonly onRerollSlot?: () => void;
   readonly onConfirmSlot: () => void;
   readonly onRetryTerrain: () => void;
   readonly onReturnToEndedCity: () => void;
@@ -55,6 +57,7 @@ export interface StartFlowUiActions {
   readonly getMailController?: () => MailController | undefined;
   readonly getBorderController?: () => BorderController | undefined;
   readonly getNotifySubscribeController?: () => NotifySubscribeController | undefined;
+  readonly getRewardedAdController?: () => RewardedAdController | undefined;
   readonly onSpeedUpRequest?: (constructionId: number) => void;
   readonly simSession?: CitySimSession;
   readonly economyController?: EconomyController;
@@ -62,6 +65,7 @@ export interface StartFlowUiActions {
   readonly mailController?: MailController;
   readonly borderController?: BorderController;
   readonly notifySubscribeController?: NotifySubscribeController;
+  readonly adController?: RewardedAdController;
   readonly buildController?: BuildController;
   readonly frozenSim?: boolean;
   readonly now?: () => number;

@@ -19,6 +19,7 @@ import type {
 import { buildCountryBundle, computeNextRegionSettleAt } from './world-country';
 import {
   allocateNewOffer,
+  allocateRerollOffer,
   buildSlotPreviewResponse,
   enforceHoldLimit,
   evaluatePlayerOffers,
@@ -42,6 +43,14 @@ export interface PreviewSlotInput {
 
 export interface SelectSlotInput extends PreviewSlotInput {
   slotId: string;
+}
+
+export interface RerollSlotInput extends PreviewSlotInput {
+  currentSlotId: string;
+  viaAdGrantId?: string | null;
+  isNewCity: boolean;
+  deferHoldLimit?: boolean;
+  randomFloat?: () => number;
 }
 
 export interface SlotContext {
@@ -94,6 +103,9 @@ export interface WorldService {
   prepareCountry(countrySeq: number): Promise<EnsureCountryResult>;
   previewSlot(input: PreviewSlotInput): Promise<SlotPreviewResult>;
   selectSlot(input: SelectSlotInput): Promise<SlotSelectResult>;
+  rerollSlot(input: RerollSlotInput): Promise<SlotPreviewResult>;
+  finalizeRerollHoldLimit(playerId: string): Promise<void>;
+  releaseSlotOfferHold(playerId: string, slotId: string, offerId: string): Promise<void>;
   assertClaimableSlotOffer(playerId: string, slotId: string): Promise<string>;
   invalidateSlotOffer(offerId: string): Promise<void>;
   allocateReplacementSlot(playerId: string): Promise<ValidOfferEntry | null>;
@@ -272,6 +284,37 @@ async function resolveSelectTarget(
     replacedTaken: false,
   });
   return { ...allocated, previousSlotTaken: true };
+}
+
+async function resolveRerollSelection(
+  repository: WorldRepository,
+  generateId: IdGenerator,
+  input: RerollSlotInput,
+  nowMs: number,
+): Promise<PreviewSelection> {
+  const evaluation = await evaluatePlayerOffers(repository, input.player.id, nowMs);
+  await invalidateStaleOffers(repository, evaluation.staleOffers);
+
+  const excludeSlotIds = new Set<string>([
+    input.currentSlotId,
+    ...evaluation.validOffers.map((entry) => entry.slot.id),
+  ]);
+  const allocated = await allocateRerollOffer({
+    repository,
+    generateId,
+    nowMs,
+    playerId: input.player.id,
+    excludeSlotIds,
+    viaAdGrantId: input.viaAdGrantId ?? null,
+    isNewCity: input.isNewCity,
+    randomFloat: input.randomFloat,
+  });
+
+  const merged = [allocated, ...evaluation.validOffers];
+  const combined = input.deferHoldLimit
+    ? merged
+    : await enforceHoldLimit(repository, input.player.id, merged);
+  return { current: allocated, validOffers: combined, previousSlotTaken: false };
 }
 
 async function runPreviewAction(
@@ -547,6 +590,50 @@ async function loadRegionNeighborSlots(
   return ordered;
 }
 
+function buildWorldQueryMethods(
+  repository: WorldRepository,
+): Pick<
+  WorldService,
+  | 'findGatewayBetweenSlots'
+  | 'findSlotById'
+  | 'getSlotContext'
+  | 'getAdjacentSlots'
+  | 'getRegionNeighborSlots'
+  | 'listCountries'
+  | 'findCountryById'
+  | 'listRegionsByCountry'
+  | 'listDueSettlementRegions'
+  | 'claimRegionSettlementLease'
+  | 'listSlotsByRegion'
+  | 'listSlotsByCountry'
+  | 'findRiverNetworkByCountry'
+  | 'listGatewaysByCountry'
+> {
+  return {
+    findGatewayBetweenSlots: (slotA, slotB) =>
+      repository.findGatewayById(makeOrderedPairId(slotA, slotB)),
+    findSlotById: (slotId) => repository.findSlotById(slotId),
+    getSlotContext: (slotId) => loadSlotContext(repository, slotId),
+    async getAdjacentSlots(slotId) {
+      const slot = await repository.findSlotById(slotId);
+      if (!slot) return [];
+      const coords = DIRS.map((dir) => ({ gx: slot.gx + DX[dir], gy: slot.gy + DY[dir] }));
+      return repository.findSlotsByCountryCoords(slot.country_id, coords);
+    },
+    getRegionNeighborSlots: (slotId) => loadRegionNeighborSlots(repository, slotId),
+    listCountries: () => repository.listCountries(),
+    findCountryById: (countryId) => repository.findCountryById(countryId),
+    listRegionsByCountry: (countryId) => repository.listRegionsByCountry(countryId),
+    listDueSettlementRegions: (nowMs, limit) => repository.listDueSettlementRegions(nowMs, limit),
+    claimRegionSettlementLease: (regionId, expectedNextSettleAt, nextSettleAt) =>
+      repository.claimRegionSettlementLease(regionId, expectedNextSettleAt, nextSettleAt),
+    listSlotsByRegion: (regionId) => repository.listSlotsByRegion(regionId),
+    listSlotsByCountry: (countryId) => repository.listSlotsByCountry(countryId),
+    findRiverNetworkByCountry: (countryId) => repository.findRiverNetworkByCountry(countryId),
+    listGatewaysByCountry: (countryId) => repository.listGatewaysByCountry(countryId),
+  };
+}
+
 /** 世界模块服务：国家与地区冷启动、位置分配与留位、边界旧线头预览、分段开地区与预生成。 */
 export function createWorldService({
   repository,
@@ -560,12 +647,10 @@ export function createWorldService({
   return {
     ensureInitialCountry: () => ensureCountry(repository, 1, now()),
     prepareCountry: (countrySeq) => ensureCountry(repository, countrySeq, now()),
-
     previewSlot: (input) =>
       runPreviewAction(previewDeps, input, (nowMs) =>
         resolvePreviewSelection(repository, generateId, input.player.id, nowMs),
       ),
-
     selectSlot: (input) =>
       runPreviewAction(previewDeps, input, (nowMs) =>
         resolveSelectTarget(repository, generateId, {
@@ -574,44 +659,34 @@ export function createWorldService({
           nowMs,
         }),
       ),
-
+    rerollSlot: (input) =>
+      runPreviewAction(
+        previewDeps,
+        { ...input, newPlayerPaused: input.isNewCity ? false : input.newPlayerPaused },
+        (nowMs) => resolveRerollSelection(repository, generateId, input, nowMs),
+      ),
+    async finalizeRerollHoldLimit(playerId) {
+      const evaluation = await evaluatePlayerOffers(repository, playerId, now());
+      await invalidateStaleOffers(repository, evaluation.staleOffers);
+      await enforceHoldLimit(repository, playerId, evaluation.validOffers);
+    },
+    async releaseSlotOfferHold(playerId, slotId, offerId) {
+      await Promise.all([
+        repository.releaseSlotHold(slotId, playerId),
+        repository.updateSlotOffer(offerId, { invalidated: true }),
+      ]);
+    },
     assertClaimableSlotOffer: (playerId, slotId) =>
       assertOfferClaimable(repository, playerId, slotId),
-
     invalidateSlotOffer: (offerId) => repository.updateSlotOffer(offerId, { invalidated: true }),
-
     allocateReplacementSlot: (playerId) =>
       runAllocateReplacement(repository, generateId, playerId, now()),
-
     runOpenRegionBatch: (regionId, batchSize) =>
       generateBatchForRegion(repository, terrain, regionId, batchSize, now()),
-
     onCityCreated: (input) => handleCityCreated(repository, input),
     async onCityEnded(regionId) {
       await repository.decrementRegionCityCount(regionId);
     },
-    findGatewayBetweenSlots: (slotA, slotB) =>
-      repository.findGatewayById(makeOrderedPairId(slotA, slotB)),
-    findSlotById: (slotId) => repository.findSlotById(slotId),
-    getSlotContext: (slotId) => loadSlotContext(repository, slotId),
-
-    async getAdjacentSlots(slotId) {
-      const slot = await repository.findSlotById(slotId);
-      if (!slot) return [];
-      const coords = DIRS.map((dir) => ({ gx: slot.gx + DX[dir], gy: slot.gy + DY[dir] }));
-      return repository.findSlotsByCountryCoords(slot.country_id, coords);
-    },
-
-    getRegionNeighborSlots: (slotId) => loadRegionNeighborSlots(repository, slotId),
-    listCountries: () => repository.listCountries(),
-    findCountryById: (countryId) => repository.findCountryById(countryId),
-    listRegionsByCountry: (countryId) => repository.listRegionsByCountry(countryId),
-    listDueSettlementRegions: (nowMs, limit) => repository.listDueSettlementRegions(nowMs, limit),
-    claimRegionSettlementLease: (regionId, expectedNextSettleAt, nextSettleAt) =>
-      repository.claimRegionSettlementLease(regionId, expectedNextSettleAt, nextSettleAt),
-    listSlotsByRegion: (regionId) => repository.listSlotsByRegion(regionId),
-    listSlotsByCountry: (countryId) => repository.listSlotsByCountry(countryId),
-    findRiverNetworkByCountry: (countryId) => repository.findRiverNetworkByCountry(countryId),
-    listGatewaysByCountry: (countryId) => repository.listGatewaysByCountry(countryId),
+    ...buildWorldQueryMethods(repository),
   };
 }

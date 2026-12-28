@@ -402,4 +402,108 @@ describe('运营服务', () => {
     ]);
     warnSpy.mockRestore();
   });
+
+  it('ops_switch 正确读取与缓存 4 个广告开关，tick 第 4 步按顺序执行并隔离异常', async () => {
+    const db = createMemoryDatabase();
+    const switchRepo = createMemoryOpsSwitchRepository(db);
+    const jobRepo = createMemoryJobQueueRepository(db);
+    // 2026-12-28 04:15 北京时间
+    let nowMs = Date.UTC(2026, 11, 27, 20, 15, 0);
+    const ops = createOpsService({
+      now: () => nowMs,
+      switchRepository: switchRepo,
+      jobRepository: jobRepo,
+      generateId: createMemoryIdGenerator('ops-ad'),
+    });
+
+    // 1. 默认值校验
+    expect(await ops.getAdMode()).toBe('fallback');
+    expect(await ops.isAdFreeGrantEnabled()).toBe(true);
+    expect(await ops.getAdFreeGrantLimits()).toEqual({
+      video_money: 5,
+      speed_up_construction: 5,
+      reroll_slot: 3,
+      double_offline: 2,
+      extend_offline: 2,
+      double_level_reward: 2,
+    });
+    expect(await ops.getAdDisabledPurposes()).toEqual([]);
+
+    // 2. 写入新开关：60 秒缓存内读旧值，清除/过期后读新值并过滤非法值
+    await switchRepo.setSwitch('ad_mode', 'ssv', nowMs);
+    await switchRepo.setSwitch('ad_free_grant_enabled', false, nowMs);
+    await switchRepo.setSwitch(
+      'ad_free_grant_limits',
+      { video_money: 8, reroll_slot: -3, unknown_key: 99 },
+      nowMs,
+    );
+    await switchRepo.setSwitch(
+      'ad_disabled_purposes',
+      ['video_money', 'invalid_purpose', 'video_money', 'end_city'],
+      nowMs,
+    );
+    expect(await ops.getAdMode()).toBe('fallback'); // 仍在 60s 缓存期内
+
+    nowMs += 61_000;
+    expect(await ops.getAdMode()).toBe('ssv');
+    expect(await ops.isAdFreeGrantEnabled()).toBe(false);
+    expect(await ops.getAdFreeGrantLimits()).toEqual({
+      video_money: 8,
+      speed_up_construction: 5,
+      reroll_slot: 0,
+      double_offline: 2,
+      extend_offline: 2,
+      double_level_reward: 2,
+    });
+    expect(await ops.getAdDisabledPurposes()).toEqual(['video_money', 'end_city']);
+
+    // 3. tick 第 4 步顺序：national_aggregation -> pending_ad_grants -> job_queue(daily_maintenance)
+    const order: string[] = [];
+    const tick1 = await ops.runTick(
+      { budgetMs: 5_000 },
+      {
+        ensureInitialCountry: () =>
+          Promise.resolve({ firstRegionId: 'c_1_1', needsOpenRegion: false }),
+        runCityMoveIn: () => Promise.resolve(),
+        runPrepareCountry: () =>
+          Promise.resolve({ firstRegionId: 'c_2_1', needsOpenRegion: false }),
+        runOpenRegionBatch: () =>
+          Promise.resolve({ completed: true, generatedCount: 0, remainingCount: 0 }),
+        runNationalAggregationTick: () => {
+          order.push('national');
+          return Promise.resolve({ aggregatedCountries: 1 });
+        },
+        runPendingAdGrantsTick: () => {
+          order.push('pending_ad_grants');
+          return Promise.resolve({ executed: 3 });
+        },
+        runDailyMaintenanceTrade: () => {
+          order.push('daily_maint');
+          return Promise.resolve({ completed: true, updatedCountries: 0, deletedRegionResults: 0 });
+        },
+      },
+    );
+    expect(order).toEqual(['national', 'pending_ad_grants', 'daily_maint']);
+    expect(tick1.executedAdGrants).toBe(3);
+
+    // 4. pending_ad_grants 阶段抛错被隔离，不阻断后续 job_queue
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await ops.enqueueJob('city_move_in', 'city_after_ad_err', { cityId: 'city_after_ad_err' });
+    const tick2 = await ops.runTick(
+      { budgetMs: 5_000 },
+      {
+        ensureInitialCountry: () =>
+          Promise.resolve({ firstRegionId: 'c_1_1', needsOpenRegion: false }),
+        runCityMoveIn: () => Promise.resolve(),
+        runPrepareCountry: () =>
+          Promise.resolve({ firstRegionId: 'c_2_1', needsOpenRegion: false }),
+        runOpenRegionBatch: () =>
+          Promise.resolve({ completed: true, generatedCount: 0, remainingCount: 0 }),
+        runPendingAdGrantsTick: () => Promise.reject(new Error('ad fallback boom')),
+      },
+    );
+    warnSpy.mockRestore();
+    expect(tick2.executedAdGrants).toBe(0);
+    expect(tick2.executedMoveIns).toBe(1);
+  });
 });

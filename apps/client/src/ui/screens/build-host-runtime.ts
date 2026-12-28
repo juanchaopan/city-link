@@ -10,6 +10,7 @@ import type {
 } from '../../game/build-controller';
 import type { CitySimSession, ReadonlyRoadRenderSnapshot } from '../../game/city-sim-bridge';
 import type { LevelController } from '../../game/level-controller';
+import type { RewardedAdController } from '../../game/rewarded-ad-controller';
 import type { CityScreenState, SatisfactionTier } from '../../game/start-flow';
 import type { TrafficFlowRequest } from '../../game/traffic-flow-request';
 import type { CityMapView } from '../../render/city-map-view';
@@ -60,6 +61,7 @@ export interface CityBuildHostOptions {
   readonly simSession?: CitySimSession;
   readonly levelController?: LevelController;
   readonly borderController?: BorderController;
+  readonly adController?: RewardedAdController;
   readonly buildController?: BuildController;
   readonly syncSink?: BuildSyncSink;
   readonly frozenSim?: boolean;
@@ -111,6 +113,7 @@ export interface BuildHostRuntime {
   readonly simSession: CitySimSession;
   readonly levelController?: LevelController;
   readonly borderController?: BorderController;
+  readonly adController?: RewardedAdController;
   borderBridge: BuildHostBorderBridge | null;
   buildController: BuildController;
   readonly syncSink?: BuildSyncSink;
@@ -133,6 +136,8 @@ export interface BuildHostRuntime {
   lastProgressRingRefreshMs: number;
   hadActiveFlashes: boolean;
   inStepFrame: boolean;
+  inUndo: boolean;
+  disposed: boolean;
   lastKnownSimMoney: number;
   lastKnownSimPopulation: number;
   lastKnownSimSatisfaction: SatisfactionTier;
@@ -151,6 +156,7 @@ export function resolveSimNowMs(rt: BuildHostRuntime): number {
 
 /** 屏幕上方冒一句话，过一会儿自己消失。 */
 export function showToastMessage(rt: BuildHostRuntime, message: string): void {
+  if (rt.disposed) return;
   for (const child of rt.toast.layer.removeChildren()) child.destroy({ children: true });
   const text = createText(
     message,

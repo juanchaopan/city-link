@@ -1195,4 +1195,133 @@ describe('游戏接口客户端', () => {
       requestId: 'ce-bad',
     });
   });
+
+  it('adBegin / adComplete / adFreeClaim / adStatus 校验协议 v12 载荷并映射 5 个广告错误码中文提示', async () => {
+    const adRuntime = {
+      adMode: 'fallback' as const,
+      freeGrantEnabled: true,
+      freeGrantRemaining: { video_money: 4, reroll_slot: 3 },
+      freeGrantLimits: { video_money: 5, reroll_slot: 3 },
+      videoMoneyAmount: 2_400_000,
+      disabledPurposes: [],
+    };
+    const beginRes = {
+      serverTime: 1_700_001_000_000,
+      adGrantId: 'adg-001',
+      purpose: 'video_money' as const,
+      targetId: 'p1_1',
+      adMode: 'fallback' as const,
+      videoMoneyAmount: 2_400_000,
+      freeGrantRemaining: { video_money: 5, reroll_slot: 3 },
+    };
+    const completeRes = {
+      serverTime: 1_700_001_030_000,
+      status: 'executed' as const,
+      adGrantId: 'adg-001',
+      purpose: 'video_money' as const,
+      targetId: 'p1_1',
+      credit: {
+        id: 'ad_money:adg-001',
+        seq: 3,
+        source: 'ad_money' as const,
+        sourceId: 'adg-001',
+        amount: 2_400_000,
+        gameDate: 2,
+        createdAt: 1_700_001_030_000,
+      },
+      adRuntime,
+    };
+    const freeClaimRes = {
+      serverTime: 1_700_001_040_000,
+      freeGrantId: 'p1_speed_up_construction_2026-12-28_1',
+      purpose: 'speed_up_construction' as const,
+      targetId: '42',
+      speedupSec: 1800,
+      adRuntime,
+    };
+    const statusRes = {
+      serverTime: 1_700_001_050_000,
+      status: 'pending' as const,
+      adGrantId: 'adg-002',
+      purpose: 'video_money' as const,
+      targetId: 'p1_1',
+      adRuntime: { ...adRuntime, adMode: 'ssv' as const },
+    };
+
+    const callGame = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, data: beginRes, requestId: 'ad-1' })
+      .mockResolvedValueOnce({ ok: true, data: completeRes, requestId: 'ad-2' })
+      .mockResolvedValueOnce({ ok: true, data: freeClaimRes, requestId: 'ad-3' })
+      .mockResolvedValueOnce({ ok: true, data: statusRes, requestId: 'ad-4' })
+      // 非法 status 枚举必须触发 protocol 错误
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { ...statusRes, status: 'unknown_status' },
+        requestId: 'ad-bad',
+      });
+
+    const client = createGameClient({ callGame });
+    await expect(
+      client.adBegin({ purpose: 'video_money', cityId: 'p1_1', targetId: 'p1_1' }),
+    ).resolves.toEqual(beginRes);
+    expect(callGame).toHaveBeenNthCalledWith(1, {
+      action: 'ad.begin',
+      protocolVersion: PROTOCOL_VERSION,
+      purpose: 'video_money',
+      cityId: 'p1_1',
+      targetId: 'p1_1',
+    });
+
+    await expect(client.adComplete('adg-001')).resolves.toEqual(completeRes);
+    expect(callGame).toHaveBeenNthCalledWith(2, {
+      action: 'ad.complete',
+      protocolVersion: PROTOCOL_VERSION,
+      adGrantId: 'adg-001',
+    });
+
+    await expect(
+      client.adFreeClaim({ purpose: 'speed_up_construction', cityId: 'p1_1', targetId: '42' }),
+    ).resolves.toEqual(freeClaimRes);
+    expect(callGame).toHaveBeenNthCalledWith(3, {
+      action: 'ad.freeClaim',
+      protocolVersion: PROTOCOL_VERSION,
+      purpose: 'speed_up_construction',
+      cityId: 'p1_1',
+      targetId: '42',
+    });
+
+    await expect(client.adStatus('adg-002')).resolves.toEqual(statusRes);
+    expect(callGame).toHaveBeenNthCalledWith(4, {
+      action: 'ad.status',
+      protocolVersion: PROTOCOL_VERSION,
+      adGrantId: 'adg-002',
+    });
+
+    await expect(client.adStatus('adg-002')).rejects.toMatchObject({
+      kind: 'protocol',
+      requestId: 'ad-bad',
+    });
+
+    // 验证 5 个新错误码的用户可读中文文案
+    const errorMessageCases = [
+      ['AD_DISABLED', '该功能暂未开放'],
+      ['AD_LIMIT_REACHED', '今日次数已用完'],
+      ['AD_GRANT_NOT_FOUND', '广告记录已失效，请重试'],
+      ['AD_ALREADY_CONSUMED', '该奖励已经领取过了'],
+      ['NO_ALTERNATIVE_SLOT', '当前暂无其他空位可换'],
+    ] as const;
+    for (const [code, expected] of errorMessageCases) {
+      expect(
+        formatUserFacingError(
+          new GameClientError({
+            kind: 'server',
+            code,
+            requestId: `req-${code}`,
+            message: `${code} (req-${code})`,
+          }),
+        ),
+      ).toBe(expected);
+    }
+  });
 });

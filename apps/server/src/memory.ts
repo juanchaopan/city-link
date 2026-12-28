@@ -21,7 +21,8 @@ import { createMemoryTerrainStorage } from './adapters/memory/terrain-storage';
 import { createMemoryTradeRepository } from './adapters/memory/trade-repository';
 import { createMemoryVerifiedStorage } from './adapters/memory/verified-storage';
 import { createMemoryWorldRepository } from './adapters/memory/world-repository';
-import { createGameApp, type GameApp } from './app';
+import { createGameApp, type AppDependencies, type GameApp } from './app';
+import type { AdCallbackHandler } from './handler/ad-callback';
 import {
   hydrateInitialCountry,
   wrapTerrainStorageForLazyHydration,
@@ -36,6 +37,7 @@ export interface MemoryServerOptions {
   now?: () => number;
   pregenerateInitialRegion?: boolean;
   conflictRetryDelayMs?: number;
+  createAdCallback?: AppDependencies['createAdCallback'];
 }
 
 export interface SeedLegacyStubInput {
@@ -48,6 +50,7 @@ export interface SeedLegacyStubInput {
 
 export interface MemoryServer {
   call: (request: unknown, openid?: string) => Promise<GameResponse>;
+  handleAdCallback: AdCallbackHandler;
   readTerrainFile: (fileId: string) => Promise<Uint8Array | null>;
   uploadCloudFile: (cloudPath: string, bytes: Uint8Array) => Promise<string>;
   downloadCloudFile: (fileIdOrPath: string) => Promise<Uint8Array | null>;
@@ -94,6 +97,7 @@ function createMemoryAppWithAdapters(
     now: () => number;
     pregenerate: boolean;
     conflictRetryDelayMs?: number;
+    createAdCallback?: AppDependencies['createAdCallback'];
   },
 ) {
   const moderator = createMemoryContentModerator();
@@ -125,6 +129,7 @@ function createMemoryAppWithAdapters(
     subscribeSender,
     openidCipher: createMemoryOpenidCipher(),
     conflictRetryDelayMs: options.conflictRetryDelayMs,
+    createAdCallback: options.createAdCallback,
   });
   return { app, moderator, terrainStorage, verifiedStorage, subscribeSender };
 }
@@ -141,6 +146,7 @@ export function createMemoryServer(options: MemoryServerOptions = {}): MemorySer
       now,
       pregenerate,
       conflictRetryDelayMs: options.conflictRetryDelayMs,
+      createAdCallback: options.createAdCallback,
     });
   let requestCount = 0;
 
@@ -149,6 +155,7 @@ export function createMemoryServer(options: MemoryServerOptions = {}): MemorySer
       requestCount += 1;
       return app.handle(request, { openid, requestId: `local-${String(requestCount)}` });
     },
+    handleAdCallback: (event) => app.handleAdCallback(event),
     readTerrainFile: (fileId) => terrainStorage.getTerrainFile(fileId),
     uploadCloudFile: (cloudPath, bytes) => verifiedStorage.write(cloudPath, bytes),
     downloadCloudFile: (fileIdOrPath) => verifiedStorage.read(fileIdOrPath),

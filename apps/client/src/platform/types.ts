@@ -1,4 +1,4 @@
-import type { GameRequest, NotifyTemplate } from '@city-link/protocol';
+import type { AdGrantPurpose, GameRequest, NotifyTemplate } from '@city-link/protocol';
 import type { ICanvas, Renderer } from 'pixi.js';
 
 export interface Viewport {
@@ -90,6 +90,23 @@ export interface PrivacyAuthorizationRequest {
   resolve(agreed: boolean): void;
 }
 
+/** 激励视频播放参数（含服务端回调透传用的 adGrantId 与 playerId）。 */
+export interface RewardedVideoAdOptions {
+  adGrantId: string;
+  playerId: string;
+  purpose: AdGrantPurpose;
+}
+
+/** 激励视频不可用原因。 */
+export type RewardedVideoAdUnavailableReason =
+  'no_unit_id' | 'sdk_too_old' | 'load_failed' | 'show_failed';
+
+/** 激励视频单次播放结果。 */
+export type RewardedVideoAdOutcome =
+  | { status: 'completed' }
+  | { status: 'dismissed' }
+  | { status: 'unavailable'; reason: RewardedVideoAdUnavailableReason };
+
 /** 微信和网页各实现一份，上层只依赖这个接口。 */
 export interface Platform extends BinaryStorage {
   readonly canvas: ICanvas;
@@ -109,6 +126,8 @@ export interface Platform extends BinaryStorage {
   dismissTextInput(): void;
   onNeedPrivacyAuthorization(handler: (request: PrivacyAuthorizationRequest) => void): () => void;
   requestSubscribeMessage(templates: readonly NotifyTemplate[]): Promise<NotifyTemplate[]>;
+  showRewardedVideoAd(options: RewardedVideoAdOptions): Promise<RewardedVideoAdOutcome>;
+  isRewardedVideoAdConfigured(): boolean;
   now(): number;
   monotonicNow(): number;
   connectInput(renderer: Renderer): void;

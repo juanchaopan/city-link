@@ -7,6 +7,9 @@ import type {
   KeyValueStorage,
   LifecycleListener,
   Platform,
+  RewardedVideoAdOptions,
+  RewardedVideoAdOutcome,
+  RewardedVideoAdUnavailableReason,
   SafeInsets,
   TerrainCacheEvictor,
   TerrainDownloader,
@@ -16,6 +19,25 @@ import type {
 
 /** 网页端按文件标识读取压缩地形字节的适配函数（通常接内存后端）。 */
 export type ReadTerrainFile = (fileId: string) => Promise<Uint8Array | null>;
+
+/** 网页端激励视频模拟播放模式。 */
+export type WebRewardedAdMockMode = 'completed' | 'dismissed' | 'unavailable';
+
+/** 网页端激励视频可控模拟配置（供开发调试、单测与视觉快照使用）。 */
+export interface WebRewardedAdMockConfig {
+  configured?: boolean;
+  mode?: WebRewardedAdMockMode;
+  unavailableReason?: RewardedVideoAdUnavailableReason;
+  delayMs?: number;
+}
+
+/** 网页端可动态覆写的激励视频模拟句柄。 */
+export interface WebRewardedAdMock {
+  isRewardedVideoAdConfigured(): boolean;
+  showRewardedVideoAd(options: RewardedVideoAdOptions): Promise<RewardedVideoAdOutcome>;
+  setConfig(patch: WebRewardedAdMockConfig): void;
+  getConfig(): Required<WebRewardedAdMockConfig>;
+}
 
 /** 网页端可选云存储与版本更新适配选项（便于内存后端和单测注入）。 */
 export interface WebPlatformOptions {
@@ -28,6 +50,53 @@ export interface WebPlatformOptions {
   requestSubscribeMessage?: (
     templates: readonly NotifyTemplate[],
   ) => Promise<readonly NotifyTemplate[]> | readonly NotifyTemplate[];
+  /** 网页端激励视频初始模拟配置（默认 configured=true、mode='completed'、delayMs=0）。 */
+  rewardedVideoAd?: WebRewardedAdMockConfig;
+  /** 外部创建的可动态切换网页激励视频模拟句柄（优先于 `rewardedVideoAd` 静态配置）。 */
+  rewardedVideoAdMock?: WebRewardedAdMock;
+  /** 自定义网页端激励视频播放实现（优先于静态模拟模式）。 */
+  showRewardedVideoAd?: (
+    options: RewardedVideoAdOptions,
+  ) => Promise<RewardedVideoAdOutcome> | RewardedVideoAdOutcome;
+}
+
+/** 创建可动态控制配置、结果与模拟延迟的网页端激励视频模拟器。 */
+export function createWebRewardedAdMock(initial?: WebRewardedAdMockConfig): WebRewardedAdMock {
+  let state: Required<WebRewardedAdMockConfig> = {
+    configured: initial?.configured ?? true,
+    mode: initial?.mode ?? 'completed',
+    unavailableReason: initial?.unavailableReason ?? 'load_failed',
+    delayMs: Math.max(0, Math.trunc(initial?.delayMs ?? 0)),
+  };
+
+  return {
+    isRewardedVideoAdConfigured: () => state.configured,
+    async showRewardedVideoAd() {
+      if (!state.configured) {
+        return { status: 'unavailable', reason: 'no_unit_id' };
+      }
+      if (state.delayMs > 0) {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, state.delayMs);
+        });
+      }
+      if (state.mode === 'dismissed') return { status: 'dismissed' };
+      if (state.mode === 'unavailable') {
+        return { status: 'unavailable', reason: state.unavailableReason };
+      }
+      return { status: 'completed' };
+    },
+    setConfig(patch) {
+      state = {
+        configured: patch.configured ?? state.configured,
+        mode: patch.mode ?? state.mode,
+        unavailableReason: patch.unavailableReason ?? state.unavailableReason,
+        delayMs:
+          patch.delayMs !== undefined ? Math.max(0, Math.trunc(patch.delayMs)) : state.delayMs,
+      };
+    },
+    getConfig: () => ({ ...state }),
+  };
 }
 
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -483,6 +552,35 @@ function subscribeWebPointerCancel(
   };
 }
 
+function createWebMessagingAndAdMethods(
+  options?: WebPlatformOptions,
+): Pick<
+  Platform,
+  'requestSubscribeMessage' | 'showRewardedVideoAd' | 'isRewardedVideoAdConfigured'
+> {
+  const rewardedAdMock =
+    options?.rewardedVideoAdMock ?? createWebRewardedAdMock(options?.rewardedVideoAd);
+
+  return {
+    requestSubscribeMessage: async (templates) => {
+      if (!options?.requestSubscribeMessage) return [];
+      try {
+        const accepted = await options.requestSubscribeMessage(templates);
+        return Array.from(new Set(accepted));
+      } catch {
+        return [];
+      }
+    },
+    showRewardedVideoAd: async (adOptions) => {
+      if (options?.showRewardedVideoAd) {
+        return await options.showRewardedVideoAd(adOptions);
+      }
+      return rewardedAdMock.showRewardedVideoAd(adOptions);
+    },
+    isRewardedVideoAdConfigured: () => rewardedAdMock.isRewardedVideoAdConfigured(),
+  };
+}
+
 export function createWebPlatform(
   canvas: HTMLCanvasElement,
   callGame: CallGame,
@@ -525,15 +623,7 @@ export function createWebPlatform(
     requestTextInput: textInput.requestTextInput,
     dismissTextInput: textInput.dismissTextInput,
     onNeedPrivacyAuthorization: () => () => undefined,
-    requestSubscribeMessage: async (templates) => {
-      if (!options?.requestSubscribeMessage) return [];
-      try {
-        const accepted = await options.requestSubscribeMessage(templates);
-        return Array.from(new Set(accepted));
-      } catch {
-        return [];
-      }
-    },
+    ...createWebMessagingAndAdMethods(options),
     now: () => Date.now(),
     monotonicNow: () => performance.now(),
     connectInput: () => undefined,

@@ -1,6 +1,7 @@
 import type { Climate, RecentOfferSummary, SlotPreviewItem } from '@city-link/protocol';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, type Text } from 'pixi.js';
+import type { RewardedAdController } from '../../game/rewarded-ad-controller';
 import type { PreviewScreenState } from '../../game/start-flow';
 import {
   createLegacyStubMarker,
@@ -12,12 +13,14 @@ import { FULL_TERRAIN_RASTER_SIZE, THUMB_TERRAIN_RASTER_SIZE } from '../../rende
 import {
   createActionButton,
   createFeaturePill,
+  createOfflineBadge,
   createTerrainOverlayCard,
   createTopBar,
   formatCountdownMmSs,
 } from '../components';
 import { createText } from '../text';
 import { tokens } from '../tokens';
+import { readAdTouchpointSnapshot, resolveRerollButtonSpec } from './ad-touchpoint-ui';
 import type { ScreenView, StartFlowUiActions, UiLayoutMetrics } from './types';
 
 const { color, fontSize, radius, space } = tokens;
@@ -40,11 +43,14 @@ export interface PreviewScreenView extends ScreenView {
 
 interface OfferCardHandle {
   readonly view: ButtonContainer;
-  update(selectingSlotId: string | null, serverNowApprox: number): void;
+  update(selectingSlotId: string | null, serverNowApprox: number, lockedByAd: boolean): void;
 }
 
 interface PreviewBottomControlsHandle {
   update(next: PreviewScreenState): void;
+  refreshReroll(): void;
+  stepShake(deltaMs: number): void;
+  dispose(): void;
 }
 
 function buildFeatureLabels(item: SlotPreviewItem): string[] {
@@ -205,6 +211,7 @@ function createRecentOfferCard(params: {
   offer: RecentOfferSummary;
   isCurrent: boolean;
   selectingSlotId: string | null;
+  lockedByAd: boolean;
   serverNowApprox: number;
   width: number;
   height: number;
@@ -239,12 +246,13 @@ function createRecentOfferCard(params: {
   visual.addChild(badgeLayer);
 
   const button = new ButtonContainer(visual);
+  button.label = `preview-offer-card-${offer.slotId}`;
   button.onPress.connect(() => {
     params.onSelect(offer.slotId);
   });
 
   let lastLabel = '';
-  const update = (selectingSlotId: string | null, serverNowApprox: number) => {
+  const update = (selectingSlotId: string | null, serverNowApprox: number, lockedByAd: boolean) => {
     const remainSec = Math.max(0, Math.ceil((offer.heldUntil - serverNowApprox) / 1_000));
     const remainMinutes = Math.max(1, Math.ceil(remainSec / 60));
     const label = formatOfferBadgeLabel(isCurrent, selectingSlotId === offer.slotId, remainMinutes);
@@ -252,10 +260,10 @@ function createRecentOfferCard(params: {
       lastLabel = label;
       renderOfferCardBadge(badgeLayer, width, label);
     }
-    button.enabled = !isCurrent && selectingSlotId === null;
+    button.enabled = !isCurrent && selectingSlotId === null && !lockedByAd;
   };
 
-  update(params.selectingSlotId, params.serverNowApprox);
+  update(params.selectingSlotId, params.serverNowApprox, params.lockedByAd);
   return { view: button, update };
 }
 
@@ -310,7 +318,11 @@ function addRecentOffersStrip(
   metrics: UiLayoutMetrics,
   state: PreviewScreenState,
   bottomY: number,
-  params: { spriteHandles: TerrainSpriteHandle[]; onSelectOffer: (slotId: string) => void },
+  params: {
+    spriteHandles: TerrainSpriteHandle[];
+    lockedByAd: boolean;
+    onSelectOffer: (slotId: string) => void;
+  },
 ): OfferCardHandle[] {
   const offers = state.recentOffers.slice(0, 3);
   if (offers.length === 0) return [];
@@ -325,6 +337,7 @@ function addRecentOffersStrip(
       offer,
       isCurrent: offer.slotId === state.current.slotId,
       selectingSlotId: state.selectingSlotId,
+      lockedByAd: params.lockedByAd,
       serverNowApprox,
       width: cardW,
       height: cardH,
@@ -411,102 +424,308 @@ function createCountdownBar(
   return { view: wrap, label };
 }
 
-function createBottomButtonRow(
-  view: Container,
-  metrics: UiLayoutMetrics,
-  state: PreviewScreenState,
-  onConfirmSlot: () => void,
-): { btnY: number; updateConfirm: (disabled: boolean) => void } {
-  const btnH = 48;
-  const btnY = metrics.height - metrics.bottom - space.m - btnH;
-  const btnW = Math.floor((metrics.width - space.l * 2 - space.m) / 2);
+const REROLL_SHAKE_DURATION_MS = 320;
 
-  const rerollBtn = createActionButton({
-    label: '换一个（暂未开放）',
-    variant: 'gray',
-    width: btnW,
-    height: btnH,
-    disabled: true,
-    fontSize: fontSize.caption,
+function renderRerollButtonSlot(params: {
+  readonly slot: Container;
+  readonly size: { readonly w: number; readonly h: number };
+  readonly adController: RewardedAdController | null;
+  readonly selectingOtherOffer: boolean;
+  readonly onReroll: () => void;
+}): string {
+  const touchpoint = readAdTouchpointSnapshot(params.adController, 'reroll_slot', {
+    isOnline: true,
   });
-  rerollBtn.position.set(space.l, btnY);
-  view.addChild(rerollBtn);
+  const spec = resolveRerollButtonSpec(touchpoint, params.selectingOtherOffer);
+  const key = JSON.stringify(spec);
+  for (const child of params.slot.removeChildren()) {
+    child.destroy({ children: true });
+  }
+  const btn = createActionButton({
+    label: spec.label,
+    variant: spec.variant,
+    width: params.size.w,
+    height: params.size.h,
+    disabled: spec.disabled,
+    loading: spec.loading,
+    fontSize: spec.compactFont ? fontSize.xs : fontSize.button,
+    onPress: params.onReroll,
+  });
+  btn.label = 'preview-reroll-btn';
+  params.slot.addChild(btn);
+  if (spec.showOfflineBadge) {
+    const off = createOfflineBadge(18);
+    off.label = 'preview-reroll-offline-badge';
+    off.position.set(params.size.w - 14, -4);
+    params.slot.addChild(off);
+  }
+  return key;
+}
 
-  const confirmSlot = new Container();
-  confirmSlot.position.set(space.l + btnW + space.m, btnY);
-  let lastDisabled = state.selectingSlotId !== null;
-  renderConfirmButtonSlot(confirmSlot, { w: btnW, h: btnH }, lastDisabled, onConfirmSlot);
-  view.addChild(confirmSlot);
-
+function createHorizontalShakeHandle(target: Container, baseX: number) {
+  let remainMs = 0;
   return {
-    btnY,
-    updateConfirm(disabled) {
-      if (disabled === lastDisabled) return;
-      lastDisabled = disabled;
-      renderConfirmButtonSlot(confirmSlot, { w: btnW, h: btnH }, disabled, onConfirmSlot);
+    trigger() {
+      remainMs = REROLL_SHAKE_DURATION_MS;
+    },
+    step(deltaMs: number) {
+      if (remainMs <= 0 || deltaMs <= 0) return;
+      remainMs = Math.max(0, remainMs - deltaMs);
+      const offset =
+        remainMs > 0
+          ? Math.round(Math.sin((remainMs / REROLL_SHAKE_DURATION_MS) * Math.PI * 4) * 5)
+          : 0;
+      target.x = baseX + offset;
     },
   };
 }
 
-function addPreviewBottomControls(
+function mountBottomButtonSlots(
   view: Container,
   metrics: UiLayoutMetrics,
   state: PreviewScreenState,
-  actions: Pick<StartFlowUiActions, 'onConfirmSlot' | 'onSelectOffer'>,
-  spriteHandles: TerrainSpriteHandle[],
-): PreviewBottomControlsHandle {
-  const { btnY, updateConfirm } = createBottomButtonRow(
-    view,
-    metrics,
-    state,
-    actions.onConfirmSlot,
-  );
-  const showOffers = state.recentOffers.length > 1 || state.previousSlotTaken;
-  let offerCards: OfferCardHandle[] = [];
-  let countdownLabel: Text | null = null;
-  if (showOffers) {
-    offerCards = addRecentOffersStrip(view, metrics, state, btnY - space.m, {
-      spriteHandles,
-      onSelectOffer: actions.onSelectOffer,
-    });
-  } else {
-    const bar = createCountdownBar(metrics, state.holdRemainingSec, btnY - 42);
-    view.addChild(bar.view);
-    countdownLabel = bar.label;
-  }
+  deps: {
+    readonly adController: RewardedAdController | null;
+    readonly onReroll: () => void;
+    readonly onConfirmSlot: () => void;
+  },
+) {
+  const btnH = 48;
+  const btnY = metrics.height - metrics.bottom - space.m - btnH;
+  const btnW = Math.floor((metrics.width - space.l * 2 - space.m) / 2);
 
-  const errorBottomY = showOffers ? btnY - space.m - 72 - space.s : btnY - 42 - space.s;
-  const selectErrorLayer = new Container();
-  let lastSelectError = state.selectError;
-  renderSelectErrorLayer(selectErrorLayer, metrics, errorBottomY, lastSelectError);
-  view.addChild(selectErrorLayer);
+  const rerollSlot = new Container();
+  rerollSlot.label = 'preview-reroll-slot';
+  rerollSlot.position.set(space.l, btnY);
+  const lastRerollKey = renderRerollButtonSlot({
+    slot: rerollSlot,
+    size: { w: btnW, h: btnH },
+    adController: deps.adController,
+    selectingOtherOffer: state.selectingSlotId !== null,
+    onReroll: deps.onReroll,
+  });
+
+  const confirmSlot = new Container();
+  confirmSlot.position.set(space.l + btnW + space.m, btnY);
+  const lastDisabled = state.selectingSlotId !== null || Boolean(deps.adController?.isBusy());
+  renderConfirmButtonSlot(confirmSlot, { w: btnW, h: btnH }, lastDisabled, deps.onConfirmSlot);
+  view.addChild(rerollSlot, confirmSlot);
+  return { btnW, btnH, btnY, rerollSlot, confirmSlot, lastRerollKey, lastDisabled };
+}
+
+function createBottomButtonRow(
+  view: Container,
+  metrics: UiLayoutMetrics,
+  state: PreviewScreenState,
+  deps: {
+    readonly adController: RewardedAdController | null;
+    readonly onReroll: () => void;
+    readonly onConfirmSlot: () => void;
+  },
+) {
+  const mounted = mountBottomButtonSlots(view, metrics, state, deps);
+  let lastRerollKey = mounted.lastRerollKey;
+  let lastDisabled = mounted.lastDisabled;
+  const size = { w: mounted.btnW, h: mounted.btnH };
+  const shake = createHorizontalShakeHandle(mounted.rerollSlot, space.l);
 
   return {
+    btnY: mounted.btnY,
+    updateConfirm(disabled: boolean) {
+      const effectiveDisabled = disabled || Boolean(deps.adController?.isBusy());
+      if (effectiveDisabled === lastDisabled) return;
+      lastDisabled = effectiveDisabled;
+      renderConfirmButtonSlot(mounted.confirmSlot, size, effectiveDisabled, deps.onConfirmSlot);
+    },
+    updateReroll(selectingOtherOffer: boolean) {
+      const touchpoint = readAdTouchpointSnapshot(deps.adController, 'reroll_slot', {
+        isOnline: true,
+      });
+      const nextKey = JSON.stringify(resolveRerollButtonSpec(touchpoint, selectingOtherOffer));
+      if (nextKey === lastRerollKey) return;
+      lastRerollKey = renderRerollButtonSlot({
+        slot: mounted.rerollSlot,
+        size,
+        adController: deps.adController,
+        selectingOtherOffer,
+        onReroll: deps.onReroll,
+      });
+    },
+    triggerRerollShake: () => {
+      shake.trigger();
+    },
+    stepShake: (deltaMs: number) => {
+      shake.step(deltaMs);
+    },
+  };
+}
+
+type PreviewActions = Pick<
+  StartFlowUiActions,
+  | 'onConfirmSlot'
+  | 'onSelectOffer'
+  | 'onRerollSlot'
+  | 'onRetryTerrain'
+  | 'onReturnToEndedCity'
+  | 'adController'
+  | 'getRewardedAdController'
+>;
+
+function mountOffersOrCountdownStrip(params: {
+  readonly view: Container;
+  readonly metrics: UiLayoutMetrics;
+  readonly initialState: PreviewScreenState;
+  readonly btnY: number;
+  readonly showOffers: boolean;
+  readonly lockedByAd: boolean;
+  readonly spriteHandles: TerrainSpriteHandle[];
+  readonly onSelectOffer: (slotId: string) => void;
+}): { readonly offerCards: OfferCardHandle[]; readonly countdownLabel: Text | null } {
+  if (params.showOffers) {
+    return {
+      offerCards: addRecentOffersStrip(
+        params.view,
+        params.metrics,
+        params.initialState,
+        params.btnY - space.m,
+        {
+          spriteHandles: params.spriteHandles,
+          lockedByAd: params.lockedByAd,
+          onSelectOffer: params.onSelectOffer,
+        },
+      ),
+      countdownLabel: null,
+    };
+  }
+  const bar = createCountdownBar(
+    params.metrics,
+    params.initialState.holdRemainingSec,
+    params.btnY - 42,
+  );
+  params.view.addChild(bar.view);
+  return { offerCards: [], countdownLabel: bar.label };
+}
+
+function createSelectErrorController(params: {
+  readonly view: Container;
+  readonly metrics: UiLayoutMetrics;
+  readonly errorBottomY: number;
+  readonly initialError: string | null;
+  readonly onTriggerShake: () => void;
+}) {
+  const layer = new Container();
+  let lastError = params.initialError;
+  renderSelectErrorLayer(layer, params.metrics, params.errorBottomY, lastError);
+  params.view.addChild(layer);
+  return (nextError: string | null) => {
+    if (nextError === lastError) return;
+    if (nextError !== null) params.onTriggerShake();
+    lastError = nextError;
+    renderSelectErrorLayer(layer, params.metrics, params.errorBottomY, nextError);
+  };
+}
+
+function buildPreviewControlsHandle(params: {
+  readonly row: ReturnType<typeof createBottomButtonRow>;
+  readonly offerCards: OfferCardHandle[];
+  readonly countdownLabel: Text | null;
+  readonly backButton?: ButtonContainer;
+  readonly syncErrorLayer: (nextError: string | null) => void;
+  readonly adController: RewardedAdController | null;
+  readonly stateBox: { cur: PreviewScreenState };
+}): PreviewBottomControlsHandle {
+  const { row, offerCards, countdownLabel, backButton, syncErrorLayer, adController, stateBox } =
+    params;
+  const refreshReroll = () => {
+    const adBusy = Boolean(adController?.isBusy());
+    const selecting = stateBox.cur.selectingSlotId !== null;
+    row.updateReroll(selecting);
+    row.updateConfirm(selecting);
+    const serverNowApprox = stateBox.cur.current.heldUntil - stateBox.cur.holdRemainingSec * 1_000;
+    for (const card of offerCards) {
+      card.update(stateBox.cur.selectingSlotId, serverNowApprox, adBusy);
+    }
+    if (backButton) {
+      backButton.enabled = !selecting && !adBusy;
+    }
+  };
+  refreshReroll();
+  const unsubAd = adController?.subscribe(refreshReroll);
+  return {
     update(next) {
+      stateBox.cur = next;
       if (countdownLabel) {
         countdownLabel.text = `这块位置给你留 ${formatCountdownMmSs(next.holdRemainingSec)}`;
       }
-      const serverNowApprox = next.current.heldUntil - next.holdRemainingSec * 1_000;
-      for (const card of offerCards) {
-        card.update(next.selectingSlotId, serverNowApprox);
-      }
-      updateConfirm(next.selectingSlotId !== null);
-      if (next.selectError !== lastSelectError) {
-        lastSelectError = next.selectError;
-        renderSelectErrorLayer(selectErrorLayer, metrics, errorBottomY, lastSelectError);
-      }
+      refreshReroll();
+      syncErrorLayer(next.selectError);
+    },
+    refreshReroll,
+    stepShake: (deltaMs) => {
+      row.stepShake(deltaMs);
+    },
+    dispose() {
+      unsubAd?.();
     },
   };
+}
+
+function addPreviewBottomControls(params: {
+  readonly view: Container;
+  readonly metrics: UiLayoutMetrics;
+  readonly initialState: PreviewScreenState;
+  readonly actions: PreviewActions;
+  readonly spriteHandles: TerrainSpriteHandle[];
+  readonly backButton?: ButtonContainer;
+}): PreviewBottomControlsHandle {
+  const { view, metrics, initialState, actions, spriteHandles, backButton } = params;
+  const adController = actions.adController ?? actions.getRewardedAdController?.() ?? null;
+  const stateBox: { cur: PreviewScreenState } = { cur: initialState };
+  const showOffers = initialState.recentOffers.length > 1 || initialState.previousSlotTaken;
+
+  const row = createBottomButtonRow(view, metrics, initialState, {
+    adController,
+    onReroll: () => {
+      actions.onRerollSlot?.();
+    },
+    onConfirmSlot: actions.onConfirmSlot,
+  });
+  const errorBottomY = showOffers ? row.btnY - space.m - 72 - space.s : row.btnY - 42 - space.s;
+  const syncErrorLayer = createSelectErrorController({
+    view,
+    metrics,
+    errorBottomY,
+    initialError: initialState.selectError,
+    onTriggerShake: () => {
+      row.triggerRerollShake();
+    },
+  });
+  const { offerCards, countdownLabel } = mountOffersOrCountdownStrip({
+    view,
+    metrics,
+    initialState,
+    btnY: row.btnY,
+    showOffers,
+    lockedByAd: Boolean(adController?.isBusy()),
+    spriteHandles,
+    onSelectOffer: actions.onSelectOffer,
+  });
+  return buildPreviewControlsHandle({
+    row,
+    offerCards,
+    countdownLabel,
+    backButton,
+    syncErrorLayer,
+    adController,
+    stateBox,
+  });
 }
 
 /** 创建 A1 / A1b 开局位置预览页（整块 256×256 地形、特征胶囊、4×4 缩略图、旧线头与留位条）。 */
 export function createPreviewScreen(
   metrics: UiLayoutMetrics,
   state: PreviewScreenState,
-  actions: Pick<
-    StartFlowUiActions,
-    'onConfirmSlot' | 'onSelectOffer' | 'onRetryTerrain' | 'onReturnToEndedCity'
-  >,
+  actions: PreviewActions,
 ): PreviewScreenView {
   const view = new Container();
   const spriteHandles: TerrainSpriteHandle[] = [];
@@ -541,14 +760,25 @@ export function createPreviewScreen(
   mini.position.set(metrics.width - 120, topBar.bottomY + space.s);
   view.addChild(mini);
 
-  const bottomControls = addPreviewBottomControls(view, metrics, state, actions, spriteHandles);
+  const bottomControls = addPreviewBottomControls({
+    view,
+    metrics,
+    initialState: state,
+    actions,
+    spriteHandles,
+    backButton: topBar.backButton,
+  });
 
   return {
     view,
     updateState(next) {
       bottomControls.update(next);
     },
+    tickFrame(deltaMs) {
+      bottomControls.stepShake(deltaMs);
+    },
     destroy() {
+      bottomControls.dispose();
       for (const handle of spriteHandles) {
         handle.destroy();
       }

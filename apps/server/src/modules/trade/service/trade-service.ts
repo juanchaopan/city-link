@@ -1,19 +1,28 @@
 import {
   MAX_CREDIT_LIST_LIMIT,
-  type AdGrantPurpose,
+  type AdBeginResult,
+  type AdCompleteResult,
+  type AdFreeClaimResult,
+  type AdRuntime,
+  type AdStatusResult,
   type CreditListResult,
   type ExecutedAdResult,
   type MailClaimRewardResult,
-  type PendingCredit,
+  type TaxByClass,
 } from '@city-link/protocol';
-import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import type { PlayerDoc } from '../../identity';
-import { AppError, BEIJING_OFFSET_MS, MAIL_RETENTION_MS, toMailItem } from '../../shared';
+import {
+  AppError,
+  DEFAULT_FREE_GRANT_LIMITS,
+  MAIL_RETENTION_MS,
+  parseValidConstructionId,
+  toMailItem,
+  type IdGenerator,
+} from '../../shared';
 import type {
   AdGrantDoc,
   CitySyncGuard,
   CreateOfflineClaimTxResult,
-  CreditDoc,
   GrantCreditTxInput,
   GrantCreditTxResult,
   OfflineClaimDoc,
@@ -22,7 +31,34 @@ import type {
   TradeRepository,
   TransferTollTxInput,
   TransferTollTxResult,
+  VerifyAdGrantByCallbackInput,
+  VerifyAdGrantResult,
 } from '../repository/trade-repository';
+import {
+  buildConfirmedAdExecutionParams,
+  computeFreeGrantRemainingWithLimits,
+  executeBeginAd,
+  executeCompleteAd,
+  executeFreeClaimAd,
+  executeGetAdStatus,
+  executeVerifyAdCallback,
+  formatBeijingDate,
+  isPermanentAdTxFailure,
+  loadAdRuntime,
+  runStaleVerifiedAdGrantsTick,
+  toPendingCredit,
+  type BeginAdInput,
+  type CompleteAdInput,
+  type FreeClaimAdInput,
+  type GetAdRuntimeInput,
+  type GetAdStatusInput,
+  type RunStaleVerifiedAdGrantsTickInput,
+  type RunStaleVerifiedAdGrantsTickOutcome,
+  type TradeAdCityPort,
+  type TradeAdIdentityPort,
+  type TradeAdOpsPort,
+  type TradeAdWorldPort,
+} from './trade-ad-service';
 import {
   runDailyMaintenanceTrade,
   runDueRegionSettlements,
@@ -37,11 +73,18 @@ import {
   type TradeSettlementWorldPort,
 } from './trade-settlement-service';
 
+export { formatBeijingDate, toPendingCredit };
+
 export interface TradeServiceDependencies {
   repository: TradeRepository;
   now: () => number;
+  generateId?: IdGenerator;
   world?: TradeSettlementWorldPort;
   city?: TradeSettlementCityPort;
+  adCity?: TradeAdCityPort;
+  adWorld?: TradeAdWorldPort;
+  adOps?: TradeAdOpsPort;
+  adIdentity?: TradeAdIdentityPort;
 }
 
 export interface ExecuteConfirmedAdGrantsInput {
@@ -49,6 +92,8 @@ export interface ExecuteConfirmedAdGrantsInput {
   cityId: string;
   level: number;
   gameDate: number;
+  verifiedTaxByClass?: TaxByClass;
+  verifiedHoursMilli?: number;
   nowMs?: number;
   cityGuard?: CitySyncGuard;
 }
@@ -84,6 +129,15 @@ export interface TradeService {
   ): Promise<ExecuteConfirmedAdGrantsResult>;
   getConstructionAdSpeedups(cityId: string): Promise<Record<number, number>>;
   getFreeGrantRemaining(playerId: string, nowMs?: number): Promise<Record<string, number>>;
+  getAdRuntime(input: GetAdRuntimeInput): Promise<AdRuntime>;
+  beginAd(input: BeginAdInput): Promise<AdBeginResult>;
+  verifyAdCallback(input: VerifyAdGrantByCallbackInput): Promise<VerifyAdGrantResult>;
+  completeAd(input: CompleteAdInput): Promise<AdCompleteResult>;
+  freeClaimAd(input: FreeClaimAdInput): Promise<AdFreeClaimResult>;
+  getAdStatus(input: GetAdStatusInput): Promise<AdStatusResult>;
+  runStaleVerifiedAdGrantsTick(
+    input: RunStaleVerifiedAdGrantsTickInput,
+  ): Promise<RunStaleVerifiedAdGrantsTickOutcome>;
   findRegionResultById(id: string): Promise<RegionResultDoc | null>;
   findLatestRegionResult(regionId: string, gameDate?: number): Promise<RegionResultDoc | null>;
   claimLevelReward(input: ClaimLevelRewardInput): Promise<MailClaimRewardResult>;
@@ -96,39 +150,6 @@ export interface TradeService {
   runDailyMaintenanceTrade(
     input?: RunDailyMaintenanceTradeInput,
   ): Promise<RunDailyMaintenanceTradeOutcome>;
-}
-
-const FREE_GRANT_LIMITS_BY_PURPOSE: Readonly<Record<Exclude<AdGrantPurpose, 'end_city'>, number>> =
-  {
-    video_money: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.videoMoney,
-    speed_up_construction: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.speedUpConstruction,
-    reroll_slot: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.rerollSlot,
-    double_offline: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.doubleOffline,
-    extend_offline: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.extendOffline,
-    double_level_reward: BALANCE_CONFIG_V1.money.freeGrantDailyLimits.doubleLevelUpReward,
-  };
-
-/** 将领域 CreditDoc 转换为协议 PendingCredit。 */
-export function toPendingCredit(doc: CreditDoc): PendingCredit {
-  return {
-    id: doc.id,
-    cityId: doc.city_id,
-    seq: doc.seq,
-    source: doc.source,
-    sourceId: doc.source_id,
-    amount: doc.amount,
-    gameDate: doc.game_date,
-    createdAt: doc.created_at,
-  };
-}
-
-/** 将时间戳转换为北京时间 YYYY-MM-DD 日期串（显式按 UTC+8，不依赖容器时区）。 */
-export function formatBeijingDate(timestampMs: number): string {
-  const shifted = new Date(timestampMs + BEIJING_OFFSET_MS);
-  const year = String(shifted.getUTCFullYear());
-  const month = String(shifted.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(shifted.getUTCDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
 }
 
 function buildOfflineClaimDoc(draft: OfflineClaimDraft): OfflineClaimDoc {
@@ -147,20 +168,6 @@ function buildOfflineClaimDoc(draft: OfflineClaimDraft): OfflineClaimDoc {
     extended: false,
     claimed_at: null,
   };
-}
-
-function computeAdGrantExecutionParams(
-  grant: AdGrantDoc,
-  level: number,
-): { speedupSec?: number; creditAmount?: number } {
-  if (grant.purpose === 'speed_up_construction') {
-    return { speedupSec: BALANCE_CONFIG_V1.time.operation.videoSpeedUpReductionSec };
-  }
-  if (grant.purpose === 'video_money') {
-    const levelIdx = Math.max(0, Math.min(9, level - 1));
-    return { creditAmount: BALANCE_CONFIG_V1.money.videoMoneyFloors[levelIdx] ?? 1_200_000 };
-  }
-  return {};
 }
 
 function toExecutedAdResult(grant: AdGrantDoc): ExecutedAdResult {
@@ -186,13 +193,21 @@ async function runConfirmedAdGrants(
   const verified = await repository.listVerifiedAdGrants(input.playerId, input.cityId);
   const results: ExecutedAdResult[] = [];
   for (const grant of verified) {
-    const params = computeAdGrantExecutionParams(grant, input.level);
+    const params = buildConfirmedAdExecutionParams(
+      grant,
+      input.level,
+      input.verifiedTaxByClass,
+      input.verifiedHoursMilli,
+    );
     const outcome = await repository.executeAdGrantTransaction({
       adGrantId: grant.id,
       cityId: input.cityId,
+      playerId: input.playerId,
       nowMs,
       gameDate: input.gameDate,
+      mailExpiresAt: nowMs + MAIL_RETENTION_MS,
       ...params,
+      ...(grant.purpose === 'end_city' ? { cityEndEnqueued: true } : {}),
       cityGuard: input.cityGuard,
     });
     if (outcome.status === 'stale') {
@@ -200,6 +215,8 @@ async function runConfirmedAdGrants(
     }
     if (outcome.status === 'executed') {
       results.push(toExecutedAdResult(outcome.adGrant));
+    } else if (isPermanentAdTxFailure(outcome.status)) {
+      await repository.cancelVerifiedAdGrant(grant.id, nowMs, outcome.status);
     }
   }
   return { results, aborted: false };
@@ -209,13 +226,12 @@ async function collectConstructionAdSpeedups(
   repository: TradeRepository,
   cityId: string,
 ): Promise<Record<number, number>> {
-  const grants = await repository.listExecutedSpeedupAdGrants(cityId);
+  const grants = await repository.listExecutedSpeedupGrants(cityId);
   const speedups: Record<number, number> = {};
   for (const grant of grants) {
-    const constructionId = Number.parseInt(grant.target_id, 10);
-    const speedupSec = grant.result?.speedupSec ?? 0;
-    if (Number.isInteger(constructionId) && constructionId > 0 && speedupSec > 0) {
-      speedups[constructionId] = (speedups[constructionId] ?? 0) + speedupSec;
+    const constructionId = parseValidConstructionId(grant.target_id);
+    if (constructionId !== null && grant.speedup_sec > 0) {
+      speedups[constructionId] = (speedups[constructionId] ?? 0) + grant.speedup_sec;
     }
   }
   return speedups;
@@ -223,17 +239,12 @@ async function collectConstructionAdSpeedups(
 
 async function computeFreeGrantRemaining(
   repository: TradeRepository,
+  adOps: TradeAdOpsPort | undefined,
   playerId: string,
   timestampMs: number,
 ): Promise<Record<string, number>> {
-  const dateStr = formatBeijingDate(timestampMs);
-  const usedByPurpose = await repository.countFreeGrantsByDate(playerId, dateStr);
-  const remaining: Record<string, number> = {};
-  for (const [purpose, limit] of Object.entries(FREE_GRANT_LIMITS_BY_PURPOSE)) {
-    const used = usedByPurpose[purpose] ?? 0;
-    remaining[purpose] = Math.max(0, limit - used);
-  }
-  return remaining;
+  const limits = adOps ? await adOps.getAdFreeGrantLimits() : DEFAULT_FREE_GRANT_LIMITS;
+  return computeFreeGrantRemainingWithLimits(repository, playerId, timestampMs, limits);
 }
 
 async function executeClaimLevelReward(
@@ -264,10 +275,16 @@ async function executeClaimLevelReward(
 export function createTradeService({
   repository,
   now,
+  generateId,
   world,
   city,
+  adCity,
+  adWorld,
+  adOps,
+  adIdentity,
 }: TradeServiceDependencies): TradeService {
   const settlementDeps = { repository, now, world, city };
+  const adDeps = { repository, now, generateId, adCity, adWorld, adOps, adIdentity };
   return {
     grantCredit: (input) =>
       repository.grantCreditIdempotent({ ...input, nowMs: input.nowMs ?? now() }),
@@ -299,7 +316,14 @@ export function createTradeService({
       runConfirmedAdGrants(repository, input, input.nowMs ?? now()),
     getConstructionAdSpeedups: (cityId) => collectConstructionAdSpeedups(repository, cityId),
     getFreeGrantRemaining: (playerId, nowMs) =>
-      computeFreeGrantRemaining(repository, playerId, nowMs ?? now()),
+      computeFreeGrantRemaining(repository, adOps, playerId, nowMs ?? now()),
+    getAdRuntime: (input) => loadAdRuntime(adDeps, input),
+    beginAd: (input) => executeBeginAd(adDeps, input),
+    verifyAdCallback: (input) => executeVerifyAdCallback(adDeps, input),
+    completeAd: (input) => executeCompleteAd(adDeps, input),
+    freeClaimAd: (input) => executeFreeClaimAd(adDeps, input),
+    getAdStatus: (input) => executeGetAdStatus(adDeps, input),
+    runStaleVerifiedAdGrantsTick: (input) => runStaleVerifiedAdGrantsTick(adDeps, input),
     findRegionResultById: (id) => repository.findRegionResultById(id),
     findLatestRegionResult: (regionId, gameDate) =>
       repository.findLatestRegionResult(regionId, gameDate),

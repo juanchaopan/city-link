@@ -9,6 +9,7 @@ import { XP_LEVEL_MILESTONE_COUNT } from './codec-economy';
 import { BALANCE_CONFIG_V1, BPS_SCALE, CURRENCY_SUBUNIT_PER_YUAN } from './config/balance-v1';
 import type { BalanceConfig, RewardClimate } from './config/types';
 import { integerSqrt } from './config/validate-helpers';
+import { getVideoMoneyFloor } from './economy';
 import { clampInt, mulDivFloor } from './fixed-math';
 import { getBuildingTypeStarCapForLevel } from './sim-helpers';
 
@@ -256,9 +257,7 @@ export function computeEligibleXpMoney(
   if (safeAmount <= 0) return 0;
   if (FULL_XP_MONEY_SOURCES.has(source)) return safeAmount;
   if (ABOVE_FLOOR_XP_MONEY_SOURCES.has(source)) {
-    const floors = config.money.videoMoneyFloors;
-    const idx = clampInt(Math.trunc(level) - 1, 0, floors.length - 1);
-    const floor = floors[idx] ?? 0;
+    const floor = getVideoMoneyFloor(level, config);
     return Math.max(0, safeAmount - floor);
   }
   return 0;

@@ -200,7 +200,7 @@ flowchart TB
 | 校验记录                     | city                 | `sync_audit`                                          | 每游戏日一行                                                                                                     | 注销时删                                                                                          |
 | 地区结算、全国需求、外国市场 | trade                | `region_result`、`national_demand`、`foreign_market`  | 写 region_result 就是提交点；国家汇总用最新一份，不等；协议 v11 在 `city.sync` 响应 `regionResult` 增量下发分档售出率、地区均值、逐口货量/过路费、过境流向与主要去向（见 ADR-0023） | region_result 保留最近 3 天（由每日维护清理）                                                     |
 | 入账                         | trade                | `credit`、`credit_counter`、`offline_claim`、`reward` | `_id` 是“来源:来源编号”，天然防重；seq 不留空洞                                                                  | 已计入超过 7 天的 credit 删掉                                                                     |
-| 激励广告和直接领取           | trade                | `ad_grant`、`free_grant`                              | transaction_id 唯一；free_grant 的 `_id` 带日期和次数                                                            | 注销时去掉 player_id                                                                              |
+| 激励广告和直接领取           | trade                | `ad_grant`、`free_grant`                              | `transaction_id` 唯一；`free_grant` 的 `_id` 带日期和次数；协议 v12 新增 `ad.begin` / `ad.complete` / `ad.freeClaim` / `ad.status` 与 HTTP `adCallback`，支持退路（默认）与 SSV 双模式，且两者的加速记录共同计入工期核验（见 ADR-0024） | 注销时去掉 player_id                                                                              |
 | 站内信和订阅额度             | ops                  | `mail`、`wx_notify_quota`                             | 写信时给收信玩家的 city_inbox.mail_version 加一                                                                  | 已读、已解决的信 30 天后删，待处理和未领取的不删                                                  |
 | 分段任务和运营开关           | ops                  | `job_queue`、`ops_switch`                             | 以 lease_until 和 owner 取租约；开关在实例里缓存 60 秒                                                           | 长期                                                                                              |
 | 素材包                       | 客户端发布流程       | 云存储                                                | 版本化，不可变                                                                                                   | 仓库可重建                                                                                        |
@@ -301,7 +301,7 @@ flowchart TB
 | `TICK_BUDGET_MS`                                      | `tick` 定时任务单次耗时预算（毫秒，默认 `1800`，兼容免费版 3 秒超时；升级 60 秒套餐后可调至 `40000`） | 微信云函数 `game` 环境变量          | 默认值内置，按套餐在控制台调整（#27 接入） |
 | `OPEN_REGION_BATCH_SIZE`                              | 开地区分段任务每次生成的地形块数（默认 `1`，兼容免费版 3 秒超时；升级 60 秒套餐后可调至 `4`）         | 微信云函数 `game` 环境变量          | 默认值内置，按套餐在控制台调整（#27 接入） |
 | `WX_SUBSCRIBE_TMPL_BORDER` / `WX_SUBSCRIBE_TMPL_BANKRUPT` | 微信服务通知双模板 ID（线头期限提醒、破产保护提醒；未配置时安全跳过真实云调用，详见 ADR-0022） | 微信云函数 `game` 环境变量          | 维护者在微信公众平台申请模板后填入（#35 接入，#45 启用） |
-| `AD_CALLBACK_TOKEN` / `AD_CALLBACK_AES_KEY`（计划中） | 微信激励广告服务端回调验签与解密（第一版走客户端上报+限次退路，有备案域名后接入）                     | 微信云函数环境变量                  | 微信公众平台后台生成（#37 后续接入）     |
+| `AD_CALLBACK_TOKEN` / `AD_CALLBACK_AES_KEY`           | 微信激励广告服务端回调（`adCallback`）SHA-256 验签与 AES-256-CBC 解密密钥（可选；未配置时拒绝 SSV 回调，第一版默认走退路模式不依赖，详见 ADR-0024） | 微信云函数 `game` 环境变量          | 未来具备备案域名并开通流量主 SSV 后在微信公众平台后台生成并填入（#37 接入） |
 | `ADMIN_HMAC_SECRET`（计划中）                         | 维护者与机器人无 openid 调用的 HMAC 签名密钥         | 微信云函数环境变量 + GitHub Secrets | 随机生成（#43 / #44 接入）               |
 
 ## 关键场景
@@ -441,7 +441,10 @@ sequenceDiagram
 
 ### 激励视频（REQ-027）
 
-按 #25 实测（个人主体无备案自定义域名且云函数冷启动 661–937 ms 易超微信 SSV 1 秒硬超时），**第一版直接采用 `.docs/design/data-model.md` 第 10 节退路**：客户端 `onClose(isEnded === true)` 上报触发发奖，服务端以 `ad_grant` / `free_grant` 按天限次防刷；广告不可用时同一个按钮按天限次直接领取。未来具备已备案自定义域名并开通流量主 SSV 后，再叠加“客户端先到账 + `adCallback` 按 `transaction_id` 事后核对”。
+协议 v12（兼容 v11，详见 ADR-0024）同时支持**退路模式（默认）**与 **SSV 回调模式**，由 `ops_switch.ad_mode` 控制：
+
+- **第一版默认走退路（`ad_mode = 'fallback'`）**：按 #25 实测（个人主体无备案自定义域名且云函数冷启动 661–937 ms 易超微信 SSV 1 秒硬超时），客户端调 `ad.begin` 创建待确认 `ad_grant` 并播放广告，看完（`onClose(isEnded === true)`）后调 `ad.complete` 由服务端按玩家+用途+北京日期限次确认并执行；广告不可用（未配置 `apps/client/config/wechat.json` 的 `rewardedVideoAdUnitId`、基础库低于 `3.10.3` 或拉取失败）时走 `ad.freeClaim` 按天限次直接领取/执行（结束城市不限次）。
+- **SSV 回调模式（`ad_mode = 'ssv'`）**：配置云函数环境变量 `AD_CALLBACK_TOKEN` 与 `AD_CALLBACK_AES_KEY` 后，微信回调经 HTTP 访问服务进入 `game` 云函数 `adCallback` 路径，完成 `echostr` 校验或 SHA-256 验签 + AES-256-CBC 解密并仅更新 `ad_grant` 单文档（1 秒内回包、按 `transaction_id` 幂等）；奖励在下一次请求（`ad.status` / `city.sync` / `enter`）或 `tick`（已确认超过 2 分钟兜底）中按目标防重执行。领钱在入账确认前仅于客户端内存显示“到账中”，不可花用、不计入红线判断、不入存档。
 
 ### 城市结束（REQ-020）
 
@@ -468,8 +471,9 @@ sequenceDiagram
 1. 按 next_due_at 处理接口期限的开始、冻结到期和到期判定，不发通知。
 2. 按 next_settle_at 做地区结算；地区结算不进 job_queue。
 3. 国家汇总。
-4. job_queue 里的分段任务：开地区（每段按 `OPEN_REGION_BATCH_SIZE`，默认 1 块）、城市入住、城市结束、注销、每日维护。
-5. 每小时按北京时间小时游标跑通知任务；每天北京时间 04:00 起（`beijingHour >= 4`）以 `daily_maint_<YYYYMMDD>` 幂等建当天的维护任务。
+4. 已确认超过 2 分钟还没执行的 `ad_grant` 兜底执行。
+5. job_queue 里的分段任务：开地区（每段按 `OPEN_REGION_BATCH_SIZE`，默认 1 块）、城市入住、城市结束、注销、每日维护。
+6. 每小时按北京时间小时游标跑通知任务；每天北京时间 04:00 起（`beijingHour >= 4`）以 `daily_maint_<YYYYMMDD>` 幂等建当天的维护任务。
 
 每日维护：30 天没上线的玩家的城市结束；180 天没上线的玩家的历史城市删掉；过期的站内信、留位和 slot_offer；7 天前已计入的 credit；外国市场的需求上限；对账。机器人在 GitHub 定时任务里每 30 分钟跑一次，不占云函数的定时触发器。
 
@@ -504,4 +508,4 @@ sequenceDiagram
 - 10 级以后的内容（摩天楼、高铁）：等级表和配置表按版本扩展。
 - Cocos Creator：ADR-0003 真机验证失败时，`libs/*`、`net` 和服务端可以保留，只换掉 `render`、`ui` 和 `platform`。
 
-Last changed: #36 (2026-12-27)
+Last changed: #37 (2026-12-28)

@@ -1,4 +1,4 @@
-import type { ExecutedAdResult, ImmediateOpReasonCode } from '@city-link/protocol';
+import type { ExecutedAdResult, ImmediateOpReasonCode, TaxByClass } from '@city-link/protocol';
 import type { VerifiedCityState } from '@city-link/sim';
 import type { OpsService } from '../../ops';
 import type { TradeService } from '../../trade';
@@ -55,6 +55,8 @@ export interface ExecutePostCommitInput {
   verifiedState: VerifiedCityState;
   plannedTollTransfer: PlannedTollTransfer | null;
   hasVerifiedAdGrants: boolean;
+  verifiedTaxByClass?: TaxByClass;
+  verifiedHoursMilli?: number;
   clearCancelledConstructionIds: readonly number[];
   plannedRecheckMutations?: readonly PlannedBorderRecheckMutation[];
   plannedSummary: CitySummaryDoc | null;
@@ -740,6 +742,8 @@ async function runPostCommitCreditsAndAds(
       cityId: city.id,
       level: city.level,
       gameDate: lastBatchResult.gameDate,
+      verifiedTaxByClass: input.verifiedTaxByClass ?? city.verified_tax_by_class,
+      verifiedHoursMilli: input.verifiedHoursMilli ?? city.verified_hours_milli,
       nowMs: serverNow,
       cityGuard,
     });

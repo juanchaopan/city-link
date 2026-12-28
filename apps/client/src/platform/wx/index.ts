@@ -13,6 +13,7 @@ import type {
 import {
   createWxBinaryStorage,
   createWxCloudFiles,
+  createWxRewardedVideoAd,
   createWxSubscribeMessage,
   createWxUpdateManager,
   ensureWxDirectory,
@@ -281,6 +282,7 @@ export function createWxPlatform(): Platform {
   const cloudFiles = createWxCloudFiles(fs);
   const updateManager = createWxUpdateManager();
   const textInput = createWxTextInput();
+  const rewardedAd = createWxRewardedVideoAd();
   const pointerCancelListeners = new Set<(pointerId: number | null) => void>();
 
   return {
@@ -311,6 +313,8 @@ export function createWxPlatform(): Platform {
     dismissTextInput: textInput.dismissTextInput,
     onNeedPrivacyAuthorization: subscribeWxPrivacyAuthorization,
     requestSubscribeMessage: createWxSubscribeMessage(),
+    showRewardedVideoAd: rewardedAd.showRewardedVideoAd,
+    isRewardedVideoAdConfigured: rewardedAd.isRewardedVideoAdConfigured,
     now: () => Date.now(),
     monotonicNow: () => performance.now(),
     connectInput: (renderer) => {

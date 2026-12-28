@@ -34,6 +34,7 @@ import {
   createRoadFlowRequest,
 } from '../../game/traffic-flow-request';
 import { createBorderPortBubbleContent } from './border-bubbles';
+import { readAdTouchpointSnapshot } from './ad-touchpoint-ui';
 import {
   type BubbleContentResult,
   createConstructionBubbleContent,
@@ -92,6 +93,33 @@ function locateConstruction(rt: BuildHostRuntime, inspect: Inspected<'constructi
   };
 }
 
+function triggerConstructionSpeedUp(rt: BuildHostRuntime, constructionId: number): void {
+  if (rt.disposed) return;
+  if (rt.callbacks.onSpeedUpRequest) {
+    rt.callbacks.onSpeedUpRequest(constructionId);
+    return;
+  }
+  if (!rt.adController) {
+    showToastMessage(rt, DEFAULT_SPEEDUP_TOAST);
+    return;
+  }
+  const isOnline = resolveConnectionStatus(rt.cityState) === 'online';
+  void rt.adController
+    .trigger({
+      purpose: 'speed_up_construction',
+      cityId: rt.cityState.city.cityId,
+      targetId: String(constructionId),
+      isOnline,
+      cityLevel: rt.cityState.city.level,
+    })
+    .then((outcome) => {
+      if (rt.disposed) return;
+      if (outcome.status === 'failed') {
+        showToastMessage(rt, outcome.userMessage);
+      }
+    });
+}
+
 function openConstructionBubble(
   rt: BuildHostRuntime,
   inspect: Inspected<'construction'>,
@@ -99,13 +127,16 @@ function openConstructionBubble(
 ): true {
   const borderPortRef =
     rt.borderBridge?.findBorderPortForConstruction(inspect.constructionId) ?? null;
-  const isOffline = resolveConnectionStatus(rt.cityState) !== 'online';
+  const isOnline = resolveConnectionStatus(rt.cityState) === 'online';
+  const speedUpTouchpoint = readAdTouchpointSnapshot(rt.adController, 'speed_up_construction', {
+    isOnline,
+    cityLevel: rt.cityState.city.level,
+  });
   const content = createConstructionBubbleContent(
     inspect,
     {
       onSpeedUpRequest: (id) => {
-        if (rt.callbacks.onSpeedUpRequest) rt.callbacks.onSpeedUpRequest(id);
-        else showToastMessage(rt, DEFAULT_SPEEDUP_TOAST);
+        triggerConstructionSpeedUp(rt, id);
       },
       onConfirmCancel: (id) => {
         if (borderPortRef && rt.borderBridge) {
@@ -118,7 +149,8 @@ function openConstructionBubble(
     },
     {
       ...options,
-      cancelDisabledOffline: borderPortRef !== null && isOffline,
+      cancelDisabledOffline: borderPortRef !== null && !isOnline,
+      speedUpTouchpoint,
     },
   );
   mountAnchoredBubble(rt, {

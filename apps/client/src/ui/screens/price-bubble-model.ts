@@ -113,16 +113,18 @@ const FACILITY_TERRAIN_ERROR_LABELS: Readonly<Record<FacilityTerrainErrorCode, s
 
 const UNCONNECTED_HINT = '未连路（建成后需接路生效）';
 
-/** 没有写到的行都是空的。 */
+/** 没有写到的行都是空的；存在资金缺口时默认展示补钱按钮。 */
 export function createModel(
   fields: Partial<PriceBubbleModel> & Pick<PriceBubbleModel, 'primaryLine' | 'canConfirm'>,
 ): PriceBubbleModel {
+  const shortfallText = fields.shortfallText ?? null;
   return {
     detailLine: null,
     expropriatedCount: 0,
     expropriatedPopulation: 0,
-    shortfallText: null,
+    shortfallText,
     errorText: null,
+    showVideoTopUp: fields.showVideoTopUp ?? shortfallText !== null,
     ...fields,
   };
 }

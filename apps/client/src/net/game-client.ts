@@ -1,4 +1,14 @@
 import {
+  type AdBeginRequest,
+  type AdBeginResult,
+  adBeginResultSchema,
+  type AdCompleteResult,
+  adCompleteResultSchema,
+  type AdFreeClaimRequest,
+  type AdFreeClaimResult,
+  adFreeClaimResultSchema,
+  type AdStatusResult,
+  adStatusResultSchema,
   type BorderCheckEdgeRequest,
   type BorderCheckEdgeResult,
   borderCheckEdgeResultSchema,
@@ -97,6 +107,8 @@ export type MarkMailsReadInput = Omit<MailMarkReadRequest, 'action' | 'protocolV
 export type ClaimMailRewardInput = Omit<MailClaimRewardRequest, 'action' | 'protocolVersion'>;
 export type CheckBorderEdgeInput = Omit<BorderCheckEdgeRequest, 'action' | 'protocolVersion'>;
 export type SubscribeNotifyInput = Omit<NotifySubscribeRequest, 'action' | 'protocolVersion'>;
+export type AdBeginInput = Omit<AdBeginRequest, 'action' | 'protocolVersion'>;
+export type AdFreeClaimInput = Omit<AdFreeClaimRequest, 'action' | 'protocolVersion'>;
 
 export interface GameClient {
   ping(): Promise<PingResult>;
@@ -116,6 +128,10 @@ export interface GameClient {
   listBorderPorts(cityId: string): Promise<BorderListResult>;
   checkBorderEdge(input: CheckBorderEdgeInput): Promise<BorderCheckEdgeResult>;
   subscribeNotify(input: SubscribeNotifyInput): Promise<NotifySubscribeResult>;
+  adBegin(input: AdBeginInput): Promise<AdBeginResult>;
+  adComplete(adGrantId: string): Promise<AdCompleteResult>;
+  adFreeClaim(input: AdFreeClaimInput): Promise<AdFreeClaimResult>;
+  adStatus(adGrantId: string): Promise<AdStatusResult>;
   downloadTerrain(fileId: string, cacheKey: string): Promise<Uint8Array>;
   evictTerrainCache(cacheKey: string): void;
 }
@@ -165,6 +181,11 @@ const USER_FACING_SERVER_ERROR_MESSAGES: Readonly<Partial<Record<ErrorCode, stri
   NOT_FOUND: '未找到对应数据，请刷新重试',
   UNAUTHORIZED: '登录状态已失效，请重新进入',
   INTERNAL: '服务器开小差了，请稍后重试',
+  AD_DISABLED: '该功能暂未开放',
+  AD_LIMIT_REACHED: '今日次数已用完',
+  AD_GRANT_NOT_FOUND: '广告记录已失效，请重试',
+  AD_ALREADY_CONSUMED: '该奖励已经领取过了',
+  NO_ALTERNATIVE_SLOT: '当前暂无其他空位可换',
 };
 
 /** 将结构化客户端错误映射为面向玩家的简体中文提示，绝不裸露英文错误码或 requestId。 */
@@ -312,6 +333,39 @@ function createBorderAndNotifyMethods(
   };
 }
 
+function buildAdPurposeRequest(
+  action: 'ad.begin' | 'ad.freeClaim',
+  input: AdBeginInput,
+): GameRequest {
+  return {
+    action,
+    protocolVersion: PROTOCOL_VERSION,
+    purpose: input.purpose,
+    ...(input.cityId !== undefined ? { cityId: input.cityId } : {}),
+    ...(input.targetId !== undefined ? { targetId: input.targetId } : {}),
+  };
+}
+
+function createAdMethods(
+  call: <T>(request: GameRequest, schema: ParseSchema<T>) => Promise<T>,
+): Pick<GameClient, 'adBegin' | 'adComplete' | 'adFreeClaim' | 'adStatus'> {
+  return {
+    adBegin: (input) => call(buildAdPurposeRequest('ad.begin', input), adBeginResultSchema),
+    adComplete: (adGrantId) =>
+      call(
+        { action: 'ad.complete', protocolVersion: PROTOCOL_VERSION, adGrantId },
+        adCompleteResultSchema,
+      ),
+    adFreeClaim: (input) =>
+      call(buildAdPurposeRequest('ad.freeClaim', input), adFreeClaimResultSchema),
+    adStatus: (adGrantId) =>
+      call(
+        { action: 'ad.status', protocolVersion: PROTOCOL_VERSION, adGrantId },
+        adStatusResultSchema,
+      ),
+  };
+}
+
 export function createGameClient(options: GameClientOptions): GameClient {
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
   const { callGame, downloadTerrain, evictTerrainCache } = options;
@@ -356,6 +410,7 @@ export function createGameClient(options: GameClientOptions): GameClient {
       ),
     ...createLevelAndMailMethods(call),
     ...createBorderAndNotifyMethods(call),
+    ...createAdMethods(call),
     downloadTerrain: (fileId, cacheKey) => {
       if (!downloadTerrain) {
         return Promise.reject(

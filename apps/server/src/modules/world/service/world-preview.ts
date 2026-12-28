@@ -197,6 +197,118 @@ export async function allocateNewOffer(deps: AllocateSlotDeps): Promise<ValidOff
   return { offer, slot: heldSlot };
 }
 
+export interface RerollOfferDeps {
+  repository: WorldRepository;
+  generateId: IdGenerator;
+  nowMs: number;
+  playerId: string;
+  excludeSlotIds: ReadonlySet<string>;
+  viaAdGrantId: string | null;
+  isNewCity: boolean;
+  randomFloat?: () => number;
+}
+
+async function collectRerollCandidatePool(
+  repository: WorldRepository,
+  playerId: string,
+  excludeSlotIds: ReadonlySet<string>,
+  nowMs: number,
+): Promise<SlotDoc[]> {
+  const poolSize = BALANCE_CONFIG_V1.map.worldRules.rerollCandidatePoolSize;
+  const pool: SlotDoc[] = [];
+  let afterOrderKey: number | undefined;
+
+  for (let page = 0; page < MAX_ALLOCATION_PAGES && pool.length < poolSize; page += 1) {
+    const candidates = await repository.findFreeSlotsOrdered(FREE_SLOT_PAGE_SIZE, afterOrderKey);
+    if (candidates.length === 0) break;
+
+    for (const candidate of candidates) {
+      if (excludeSlotIds.has(candidate.id)) continue;
+      if (isSlotActivelyHeldByOther(candidate, playerId, nowMs)) continue;
+      pool.push(candidate);
+      if (pool.length >= poolSize) break;
+    }
+
+    const last = candidates[candidates.length - 1];
+    if (!last || candidates.length < FREE_SLOT_PAGE_SIZE) break;
+    afterOrderKey = last.order_key;
+  }
+
+  return pool;
+}
+
+function pickWeightedCandidateIndex(
+  remaining: readonly SlotDoc[],
+  isNewCity: boolean,
+  randomFloat: () => number,
+): number {
+  const weights = remaining.map((slot) =>
+    isNewCity ? 1 : Math.max(1, Math.round(slot.terrain_score)),
+  );
+  let totalWeight = 0;
+  for (const w of weights) totalWeight += w;
+  const clamped = Math.min(0.999999999999, Math.max(0, randomFloat()));
+  const threshold = clamped * totalWeight;
+  let acc = 0;
+  for (let i = 0; i < weights.length; i += 1) {
+    acc += weights[i] ?? 1;
+    if (acc > threshold) return i;
+  }
+  return Math.max(0, remaining.length - 1);
+}
+
+/** 从顺序最前 4 个可用空位中按加权/等权无放回抽选并建立 30 分钟留位。 */
+export async function allocateRerollOffer(deps: RerollOfferDeps): Promise<ValidOfferEntry> {
+  const pool = await collectRerollCandidatePool(
+    deps.repository,
+    deps.playerId,
+    deps.excludeSlotIds,
+    deps.nowMs,
+  );
+  if (pool.length === 0) {
+    throw new AppError('NO_ALTERNATIVE_SLOT', '当前暂无其他可切换的空位');
+  }
+
+  const rng = deps.randomFloat ?? (() => Math.random());
+  const heldUntil = deps.nowMs + BALANCE_CONFIG_V1.time.slotHoldTtlSec * 1000;
+  const remaining = [...pool];
+
+  while (remaining.length > 0) {
+    const idx = pickWeightedCandidateIndex(remaining, deps.isNewCity, rng);
+    const chosen = remaining.splice(idx, 1)[0];
+    if (!chosen) break;
+    const locked = await deps.repository.tryHoldSlot({
+      slotId: chosen.id,
+      playerId: deps.playerId,
+      heldUntil,
+      heldFor: 'start',
+      nowMs: deps.nowMs,
+    });
+    if (!locked) continue;
+
+    const heldSlot: SlotDoc = {
+      ...chosen,
+      held_by: deps.playerId,
+      held_until: heldUntil,
+      held_for: 'start',
+    };
+    const offer = await deps.repository.createSlotOffer({
+      id: deps.generateId(),
+      player_id: deps.playerId,
+      slot_id: heldSlot.id,
+      offered_at: deps.nowMs,
+      expires_at: heldUntil,
+      via_ad_grant_id: deps.viaAdGrantId,
+      chosen: false,
+      invalidated: false,
+      replaced_taken: false,
+    });
+    return { offer, slot: heldSlot };
+  }
+
+  throw new AppError('NO_ALTERNATIVE_SLOT', '当前暂无其他可切换的空位');
+}
+
 interface AdjacentStubCandidate {
   edge: EdgeDirection;
   cell: number;

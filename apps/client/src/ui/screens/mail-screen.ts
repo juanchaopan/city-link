@@ -19,6 +19,7 @@ import { formatCardMoney } from '../format';
 import { createEmptyStateView } from '../state-views';
 import { createText } from '../text';
 import { tokens } from '../tokens';
+import { type AdTouchpointSnapshot, resolveDoubleRewardButtonSpec } from './ad-touchpoint-ui';
 import { stopPointerDown } from './bubble-parts';
 import {
   drawGiftBoxIcon,
@@ -52,7 +53,11 @@ export interface MailScreenHandle {
   readonly view: Container;
   setActiveTab(tab: MailTabId): void;
   getActiveTab(): MailTabId;
-  update(vm: MailViewModel, nowMs?: number): void;
+  update(
+    vm: MailViewModel,
+    nowMs?: number,
+    doubleRewardTouchpoint?: AdTouchpointSnapshot | null,
+  ): void;
   destroy(): void;
 }
 
@@ -136,17 +141,26 @@ function appendRewardButtons(
   card: Container,
   item: PendingMailViewItem,
   width: number,
-  isOffline: boolean,
-  callbacks: MailScreenCallbacks,
+  options: {
+    readonly isOffline: boolean;
+    readonly doubleRewardTouchpoint: AdTouchpointSnapshot | null;
+    readonly callbacks: MailScreenCallbacks;
+  },
 ): void {
+  const { isOffline, doubleRewardTouchpoint, callbacks } = options;
+  const doubleSpec = resolveDoubleRewardButtonSpec({
+    touchpoint: doubleRewardTouchpoint,
+    isOffline,
+    isClaiming: item.isClaiming,
+  });
   const claimW = 68;
-  const doubleW = 78;
+  const doubleW = doubleSpec.compactFont ? 94 : 78;
   const claimBtn = createActionButton({
     label: item.isClaiming ? '领取中' : '领取',
     variant: 'green',
     width: claimW,
     height: size.minTouch,
-    disabled: isOffline || item.isClaiming,
+    disabled: isOffline || item.isClaiming || doubleSpec.loading,
     loading: item.isClaiming,
     fontSize: fontSize.caption,
     onPress: () => {
@@ -161,12 +175,13 @@ function appendRewardButtons(
   stopPointerDown(claimBtn);
 
   const doubleBtn = createActionButton({
-    label: '▶ 翻倍',
-    variant: 'gold',
+    label: doubleSpec.label,
+    variant: doubleSpec.variant,
     width: doubleW,
     height: size.minTouch,
-    disabled: isOffline || item.isClaiming,
-    fontSize: fontSize.caption,
+    disabled: doubleSpec.disabled,
+    loading: doubleSpec.loading,
+    fontSize: doubleSpec.compactFont ? fontSize.xs : fontSize.caption,
     onPress: () => {
       callbacks.onPressDoubleReward(item.id);
     },
@@ -176,8 +191,9 @@ function appendRewardButtons(
   stopPointerDown(doubleBtn);
   card.addChild(doubleBtn, claimBtn);
 
-  if (isOffline) {
+  if (doubleSpec.showOfflineBadge) {
     const off = createOfflineBadge(16);
+    off.label = `mail-reward-double-offline-${item.id}`;
     off.position.set(doubleBtn.x + doubleW - 12, doubleBtn.y - 4);
     card.addChild(off);
   }
@@ -186,8 +202,11 @@ function appendRewardButtons(
 function createLevelRewardCard(
   item: PendingMailViewItem,
   width: number,
-  isOffline: boolean,
-  callbacks: MailScreenCallbacks,
+  options: {
+    readonly isOffline: boolean;
+    readonly doubleRewardTouchpoint: AdTouchpointSnapshot | null;
+    readonly callbacks: MailScreenCallbacks;
+  },
 ): Container {
   const card = new Container();
   card.label = `mail-pending-card-${item.id}`;
@@ -231,7 +250,7 @@ function createLevelRewardCard(
     card.addChild(claimed);
     return card;
   }
-  appendRewardButtons(card, item, width, isOffline, callbacks);
+  appendRewardButtons(card, item, width, options);
   return card;
 }
 
@@ -619,6 +638,7 @@ interface MailRenderState {
   activeTab: MailTabId;
   vm: MailViewModel;
   nowMs: number;
+  doubleRewardTouchpoint: AdTouchpointSnapshot | null;
   readonly expandedAnnouncements: Set<string>;
   readonly scroll: { y: number; maxScroll: number; dragging: boolean; lastY: number };
 }
@@ -684,11 +704,11 @@ function appendInlineErrorBarIfNeeded(
 
 function populatePendingTrack(
   listTrack: Container,
-  vm: MailViewModel,
+  st: MailRenderState,
   innerW: number,
-  nowMs: number,
   callbacks: MailScreenCallbacks,
 ): number {
+  const { vm, nowMs, doubleRewardTouchpoint } = st;
   if (vm.pendingItems.length === 0) {
     const stateNode = createErrorOrLoadingView(vm, innerW, callbacks.onRetry);
     listTrack.addChild(
@@ -700,7 +720,11 @@ function populatePendingTrack(
   for (const item of vm.pendingItems) {
     const card =
       item.kind === 'level_reward'
-        ? createLevelRewardCard(item, innerW, vm.isOffline, callbacks)
+        ? createLevelRewardCard(item, innerW, {
+            isOffline: vm.isOffline,
+            doubleRewardTouchpoint,
+            callbacks,
+          })
         : item.kind === 'border_stub'
           ? createBorderStubCard(item, innerW, nowMs, callbacks)
           : createFriendRequestCard(item, innerW, callbacks);
@@ -810,6 +834,7 @@ export function createMailScreenContent(
   initialVm: MailViewModel,
   callbacks: MailScreenCallbacks,
   initialNowMs?: number,
+  initialDoubleRewardTouchpoint?: AdTouchpointSnapshot | null,
 ): MailScreenHandle {
   const { view, pad, innerW, tabW, listH, tabRow, listViewport, listTrack } =
     createMailListSkeleton(metrics);
@@ -817,6 +842,7 @@ export function createMailScreenContent(
     activeTab: 'pending',
     vm: initialVm,
     nowMs: initialNowMs ?? Date.now(),
+    doubleRewardTouchpoint: initialDoubleRewardTouchpoint ?? null,
     expandedAnnouncements: new Set<string>(),
     scroll: { y: 0, maxScroll: 0, dragging: false, lastY: 0 },
   };
@@ -834,7 +860,7 @@ export function createMailScreenContent(
     for (const child of listTrack.removeChildren()) child.destroy({ children: true });
     const contentH =
       st.activeTab === 'pending'
-        ? populatePendingTrack(listTrack, st.vm, innerW, st.nowMs, callbacks)
+        ? populatePendingTrack(listTrack, st, innerW, callbacks)
         : populateNoticeTrack(listTrack, st, innerW, callbacks, render);
     st.scroll.maxScroll = Math.max(0, contentH - listH);
     st.scroll.y = Math.max(-st.scroll.maxScroll, Math.min(0, st.scroll.y));
@@ -846,9 +872,12 @@ export function createMailScreenContent(
     view,
     setActiveTab: switchTab,
     getActiveTab: () => st.activeTab,
-    update(vm, nowMs) {
+    update(vm, nowMs, doubleRewardTouchpoint) {
       st.vm = vm;
       if (nowMs !== undefined) st.nowMs = nowMs;
+      if (doubleRewardTouchpoint !== undefined) {
+        st.doubleRewardTouchpoint = doubleRewardTouchpoint;
+      }
       render();
     },
     destroy() {

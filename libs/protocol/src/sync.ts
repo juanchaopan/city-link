@@ -1,13 +1,21 @@
 import { z } from 'zod';
 import {
+  adGrantPurposeSchema,
+  adRuntimeSchema,
   legacyStubKindSchema,
   maintenanceStatusSchema,
   MAX_REQUEST_STRING_LENGTH,
+  MAX_SHORT_TEXT_LENGTH,
+  nonNegIntSchema,
   pendingCreditSchema,
   requestEnvelopeSchema,
   requestIdSchema,
   sha256HexSchema,
+  shortTextSchema,
+  type AdGrantPurpose,
 } from './base';
+
+export { adGrantPurposeSchema, type AdGrantPurpose };
 
 /** 客户端单次 city.sync 序列化请求体上限（256 KB，离线超出按分批发送）。 */
 export const MAX_SYNC_REQUEST_BYTES = 256 * 1024;
@@ -61,7 +69,6 @@ const MIN_TRANSIT_STOPS_PER_LINE = 2;
 const MIN_TRANSIT_STOPS_PER_LOOP = 3;
 const MAX_UINT32 = 0xffffffff;
 const MAX_UINT16 = 0xffff;
-const MAX_SHORT_TEXT_LENGTH = 64;
 const MAX_SAVE_FILE_LENGTH = 256;
 const MIN_CONGESTION_MILLI = 1000;
 const MAX_CONGESTION_MILLI = 100_000;
@@ -81,10 +88,8 @@ const tileIndexSchema = z
 const facilityDimSchema = z.number().int().min(1).max(MAX_FACILITY_FOOTPRINT_DIM);
 const buildingDimSchema = z.number().int().min(1).max(MAX_BUILDING_FOOTPRINT_DIM);
 const objectIdSchema = z.number().int().min(1).max(MAX_UINT32);
-const nonNegIntSchema = z.number().int().nonnegative();
 const saleRateMilliSchema = z.number().int().min(0).max(1000);
 const timestampMsSchema = nonNegIntSchema;
-const shortTextSchema = z.string().min(1).max(MAX_SHORT_TEXT_LENGTH);
 const unmetDemandKeySchema = z.string().regex(UNMET_DEMAND_KEY_PATTERN);
 export const exportSupplyKeySchema = z
   .string()
@@ -176,17 +181,6 @@ export const immediateOpReasonCodeSchema = z.enum([
   'LEVEL_REQUIRED',
 ]);
 export type ImmediateOpReasonCode = z.infer<typeof immediateOpReasonCodeSchema>;
-
-export const adGrantPurposeSchema = z.enum([
-  'reroll_slot',
-  'video_money',
-  'speed_up_construction',
-  'double_offline',
-  'extend_offline',
-  'double_level_reward',
-  'end_city',
-]);
-export type AdGrantPurpose = z.infer<typeof adGrantPurposeSchema>;
 
 /** 低 / 正常 / 高三档政策（税率与公共服务预算通用）。 */
 export const policyTierSchema = z.enum(['low', 'normal', 'high']);
@@ -656,6 +650,7 @@ export const citySyncResultSchema = z.object({
   bankruptSince: timestampMsSchema.nullable().optional(),
   bankruptDeadline: timestampMsSchema.nullable().optional(),
   bankruptOnlineLeftSec: nonNegIntSchema.nullable().optional(),
+  adRuntime: adRuntimeSchema.optional(),
 });
 export type CitySyncResult = z.infer<typeof citySyncResultSchema>;
 

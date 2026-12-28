@@ -146,46 +146,49 @@ function buildSlotPreviewResult(): SlotPreviewResult {
   };
 }
 
-describe('游戏协议 v11', () => {
-  it('协议版本为 11、最低兼容版本为 10、隐私版本为 1，接受 v10/v11 并拒绝 v9/v12', () => {
-    expect(PROTOCOL_VERSION).toBe(11);
-    expect(MIN_PROTOCOL_VERSION).toBe(10);
+describe('游戏协议 v12', () => {
+  it('协议版本为 12、最低兼容版本为 11、隐私版本为 1，接受 v11/v12 并拒绝 v10/v13', () => {
+    expect(PROTOCOL_VERSION).toBe(12);
+    expect(MIN_PROTOCOL_VERSION).toBe(11);
     expect(REQUIRED_PRIVACY_VERSION).toBe(1);
     expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(MIN_PROTOCOL_VERSION);
 
-    expect(isSupportedProtocolVersion(10)).toBe(true);
     expect(isSupportedProtocolVersion(11)).toBe(true);
-    expect(isSupportedProtocolVersion(9)).toBe(false);
-    expect(isSupportedProtocolVersion(12)).toBe(false);
+    expect(isSupportedProtocolVersion(12)).toBe(true);
+    expect(isSupportedProtocolVersion(10)).toBe(false);
+    expect(isSupportedProtocolVersion(13)).toBe(false);
     expect(isSupportedProtocolVersion(-1)).toBe(false);
-    expect(isSupportedProtocolVersion(10.5)).toBe(false);
+    expect(isSupportedProtocolVersion(11.5)).toBe(false);
 
-    const legacyV10Ping = { action: 'ping', protocolVersion: 10 };
-    const legacyV10Enter = { action: 'enter', protocolVersion: 10 };
-    const legacyV10CreditList = {
+    const legacyV11Ping = { action: 'ping', protocolVersion: 11 };
+    const legacyV11Enter = { action: 'enter', protocolVersion: 11 };
+    const legacyV11CreditList = {
       action: 'credit.list',
-      protocolVersion: 10,
+      protocolVersion: 11,
       cityId: 'p_1_1',
       afterSeq: 0,
     };
-    expect(gameRequestSchema.parse(legacyV10Ping)).toEqual(legacyV10Ping);
-    expect(gameRequestSchema.parse(legacyV10Enter)).toEqual(legacyV10Enter);
-    expect(gameRequestSchema.parse(legacyV10CreditList)).toEqual(legacyV10CreditList);
+    expect(gameRequestSchema.parse(legacyV11Ping)).toEqual(legacyV11Ping);
+    expect(gameRequestSchema.parse(legacyV11Enter)).toEqual(legacyV11Enter);
+    expect(gameRequestSchema.parse(legacyV11CreditList)).toEqual(legacyV11CreditList);
 
-    const outdatedV9Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 9 });
-    expect(outdatedV9Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
-    expect(isSupportedProtocolVersion(outdatedV9Envelope.protocolVersion)).toBe(false);
+    const outdatedV10Envelope = requestEnvelopeSchema.parse({
+      action: 'ping',
+      protocolVersion: 10,
+    });
+    expect(outdatedV10Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
+    expect(isSupportedProtocolVersion(outdatedV10Envelope.protocolVersion)).toBe(false);
 
-    const futureV12Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 12 });
-    expect(futureV12Envelope.protocolVersion).toBeGreaterThan(PROTOCOL_VERSION);
-    expect(isSupportedProtocolVersion(futureV12Envelope.protocolVersion)).toBe(false);
+    const futureV13Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 13 });
+    expect(futureV13Envelope.protocolVersion).toBeGreaterThan(PROTOCOL_VERSION);
+    expect(isSupportedProtocolVersion(futureV13Envelope.protocolVersion)).toBe(false);
 
     expect(requestEnvelopeSchema.safeParse({ action: 'ping', protocolVersion: -1 }).success).toBe(
       false,
     );
   });
 
-  it('包含全部 16 个统一错误码并正确划分可重试错误集', () => {
+  it('包含全部 21 个统一错误码并正确划分可重试错误集', () => {
     const allCodes: readonly ErrorCode[] = [
       'BAD_REQUEST',
       'CLIENT_OUTDATED',
@@ -203,6 +206,11 @@ describe('游戏协议 v11', () => {
       'RATE_LIMITED',
       'INTERNAL',
       'MAINTENANCE',
+      'AD_DISABLED',
+      'AD_LIMIT_REACHED',
+      'AD_GRANT_NOT_FOUND',
+      'AD_ALREADY_CONSUMED',
+      'NO_ALTERNATIVE_SLOT',
     ];
     expect(errorCodeSchema.options).toEqual(allCodes);
     for (const code of allCodes) {
@@ -228,7 +236,7 @@ describe('游戏协议 v11', () => {
     }
   });
 
-  it('校验 17 个动作的合法请求', () => {
+  it('校验 21 个动作的合法请求', () => {
     const validRequests = [
       { protocolVersion: PROTOCOL_VERSION, action: 'ping' },
       { protocolVersion: PROTOCOL_VERSION, action: 'enter' },
@@ -331,6 +339,28 @@ describe('游戏协议 v11', () => {
         protocolVersion: PROTOCOL_VERSION,
         action: 'notify.subscribe',
         acceptedTemplates: ['border_deadline'],
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'ad.begin',
+        purpose: 'video_money',
+        cityId: 'p_1_1',
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'ad.complete',
+        adGrantId: 'ag_1',
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'ad.freeClaim',
+        purpose: 'reroll_slot',
+        targetId: 'c_1_1_1',
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'ad.status',
+        adGrantId: 'ag_1',
       },
     ];
 

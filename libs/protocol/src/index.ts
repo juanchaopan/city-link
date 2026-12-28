@@ -1,16 +1,33 @@
 import { z } from 'zod';
 import {
+  adBeginRequestSchema,
+  adCompleteRequestSchema,
+  adFreeClaimRequestSchema,
+  adStatusRequestSchema,
+} from './ad';
+import {
+  adGrantPurposeSchema,
+  adModeSchema,
+  adRuntimeSchema,
+  climateSchema,
   creditSourceSchema,
   edgeDirectionSchema,
+  errorCodeSchema,
   legacyStubKindSchema,
   maintenanceStatusSchema,
   MAX_REQUEST_STRING_LENGTH,
   pendingCreditSchema,
   requestEnvelopeSchema,
   requestIdSchema,
+  RETRYABLE_ERRORS,
   sha256HexSchema,
+  type AdGrantPurpose,
+  type AdMode,
+  type AdRuntime,
+  type Climate,
   type CreditSource,
   type EdgeDirection,
+  type ErrorCode,
   type LegacyStubKind,
   type MaintenanceStatus,
   type PendingCredit,
@@ -28,22 +45,82 @@ import {
 } from './level-mail';
 import { cityNeighborsRequestSchema } from './neighbors';
 import { notifySubscribeRequestSchema } from './notify';
+import { slotPreviewRequestSchema, slotSelectRequestSchema } from './slot';
 import { citySyncRequestSchema, creditListRequestSchema, taxRateByClassSchema } from './sync';
 
 export {
+  adGrantPurposeSchema,
+  adModeSchema,
+  adRuntimeSchema,
+  climateSchema,
   creditSourceSchema,
   edgeDirectionSchema,
+  errorCodeSchema,
   legacyStubKindSchema,
   maintenanceStatusSchema,
   pendingCreditSchema,
   requestEnvelopeSchema,
+  RETRYABLE_ERRORS,
   sha256HexSchema,
+  type AdGrantPurpose,
+  type AdMode,
+  type AdRuntime,
+  type Climate,
   type CreditSource,
   type EdgeDirection,
+  type ErrorCode,
   type LegacyStubKind,
   type MaintenanceStatus,
   type PendingCredit,
 };
+
+export {
+  adBeginRequestSchema,
+  adBeginResultSchema,
+  adCompleteRequestSchema,
+  adCompleteResultSchema,
+  adCompleteStatusSchema,
+  adFreeClaimRequestSchema,
+  adFreeClaimResultSchema,
+  adGrantStatusSchema,
+  adStatusRequestSchema,
+  adStatusResultSchema,
+  type AdBeginRequest,
+  type AdBeginResult,
+  type AdCompleteRequest,
+  type AdCompleteResult,
+  type AdCompleteStatus,
+  type AdFreeClaimRequest,
+  type AdFreeClaimResult,
+  type AdGrantStatus,
+  type AdStatusRequest,
+  type AdStatusResult,
+} from './ad';
+
+export {
+  legacyStubSchema,
+  recentOfferSummarySchema,
+  regionMiniCellSchema,
+  regionMiniCellStatusSchema,
+  regionMiniMapSchema,
+  slotFlagsSchema,
+  slotPreviewItemSchema,
+  slotPreviewRequestSchema,
+  slotPreviewResultSchema,
+  slotSelectRequestSchema,
+  slotSelectResultSchema,
+  type LegacyStub,
+  type RecentOfferSummary,
+  type RegionMiniCell,
+  type RegionMiniCellStatus,
+  type RegionMiniMap,
+  type SlotFlags,
+  type SlotPreviewItem,
+  type SlotPreviewRequest,
+  type SlotPreviewResult,
+  type SlotSelectRequest,
+  type SlotSelectResult,
+} from './slot';
 
 export {
   borderCellRangeSchema,
@@ -160,7 +237,6 @@ export {
 } from './notify';
 
 export {
-  adGrantPurposeSchema,
   baselineRebuildSchema,
   borderPortActiveHeadSchema,
   borderPortHeadSchema,
@@ -219,7 +295,6 @@ export {
   transitModeSchema,
   zonePatchSchema,
   zoneTypeSchema,
-  type AdGrantPurpose,
   type BaselineRebuild,
   type BorderPortActiveHead,
   type BorderPortHead,
@@ -269,8 +344,8 @@ export {
 } from './sync';
 
 /** 当前协议版本。服务端兼容当前和上一版，更旧的客户端要提示更新。 */
-export const PROTOCOL_VERSION = 11;
-export const MIN_PROTOCOL_VERSION = 10;
+export const PROTOCOL_VERSION = 12;
+export const MIN_PROTOCOL_VERSION = 11;
 
 /** 判断请求协议版本是否位于服务端兼容窗口 [MIN_PROTOCOL_VERSION, PROTOCOL_VERSION] 内。 */
 export function isSupportedProtocolVersion(version: number): boolean {
@@ -281,38 +356,6 @@ export function isSupportedProtocolVersion(version: number): boolean {
 
 /** 当前生效的隐私保护指引版本，条款更新时递增。 */
 export const REQUIRED_PRIVACY_VERSION = 1;
-
-export const errorCodeSchema = z.enum([
-  'BAD_REQUEST',
-  'CLIENT_OUTDATED',
-  'CONFIG_OUTDATED',
-  'UNAUTHORIZED',
-  'SESSION_EXPIRED',
-  'CITY_ENDED',
-  'SYNC_CONFLICT',
-  'NAME_REJECTED',
-  'SLOT_TAKEN',
-  'WORLD_PREPARING',
-  'NEW_PLAYER_PAUSED',
-  'ACCOUNT_RESTRICTED',
-  'NOT_FOUND',
-  'RATE_LIMITED',
-  'INTERNAL',
-  'MAINTENANCE',
-]);
-export type ErrorCode = z.infer<typeof errorCodeSchema>;
-
-/** 客户端只对这些错误自动重试，其余错误重试也不会成功。 */
-export const RETRYABLE_ERRORS: readonly ErrorCode[] = [
-  'INTERNAL',
-  'SYNC_CONFLICT',
-  'WORLD_PREPARING',
-  'RATE_LIMITED',
-  'MAINTENANCE',
-];
-
-export const climateSchema = z.enum(['cold', 'temperate', 'hot']);
-export type Climate = z.infer<typeof climateSchema>;
 
 export const nameStatusSchema = z.enum(['pending', 'approved', 'default']);
 export type NameStatus = z.infer<typeof nameStatusSchema>;
@@ -370,88 +413,6 @@ export type EndedCitySummary = z.infer<typeof endedCitySummarySchema>;
 export const enterStateSchema = z.enum(['new', 'active_city', 'city_ended', 'account_restricted']);
 export type EnterState = z.infer<typeof enterStateSchema>;
 
-export const slotFlagsSchema = z.object({
-  coastal: z.boolean(),
-  gateway: z.boolean(),
-  confluence: z.boolean(),
-  inland: z.boolean(),
-});
-export type SlotFlags = z.infer<typeof slotFlagsSchema>;
-
-/** 位置边界上由前任或相邻城市留下的高速/铁路线头。 */
-export const legacyStubSchema = z.object({
-  edge: edgeDirectionSchema,
-  cell: z.number().int().min(0).max(255),
-  kind: legacyStubKindSchema,
-  neighborAvatarId: z.number().int().min(1).max(12),
-  neighborName: z.string().min(1),
-});
-export type LegacyStub = z.infer<typeof legacyStubSchema>;
-
-/** 单个开局预览位置的完整元数据与留位信息。 */
-export const slotPreviewItemSchema = z.object({
-  offerId: z.string().min(1),
-  slotId: z.string().min(1),
-  regionId: z.string().min(1),
-  regionName: z.string().min(1),
-  countryId: z.string().min(1),
-  countryName: z.string().min(1),
-  slotX: z.number().int().min(0).max(3),
-  slotY: z.number().int().min(0).max(3),
-  climate: climateSchema,
-  flags: slotFlagsSchema,
-  hasMountain: z.boolean(),
-  hasForest: z.boolean(),
-  hasNavigableRiver: z.boolean(),
-  terrainScore: z.number().int().nonnegative(),
-  terrainFileId: z.string().min(1),
-  terrainCacheKey: z.string().min(1),
-  terrainVersion: z.number().int().positive(),
-  heldUntil: z.number().int().nonnegative(),
-  legacyStubs: z.array(legacyStubSchema),
-});
-export type SlotPreviewItem = z.infer<typeof slotPreviewItemSchema>;
-
-/** A1b 底部“最近看过”留位卡片摘要。 */
-export const recentOfferSummarySchema = z.object({
-  offerId: z.string().min(1),
-  slotId: z.string().min(1),
-  regionName: z.string().min(1),
-  slotX: z.number().int().min(0).max(3),
-  slotY: z.number().int().min(0).max(3),
-  climate: climateSchema,
-  flags: slotFlagsSchema,
-  heldUntil: z.number().int().nonnegative(),
-});
-export type RecentOfferSummary = z.infer<typeof recentOfferSummarySchema>;
-
-export const regionMiniCellStatusSchema = z.enum(['empty', 'occupied', 'held', 'current']);
-export type RegionMiniCellStatus = z.infer<typeof regionMiniCellStatusSchema>;
-
-export const regionMiniCellSchema = z.object({
-  slotId: z.string().min(1),
-  x: z.number().int().min(0).max(3),
-  y: z.number().int().min(0).max(3),
-  status: regionMiniCellStatusSchema,
-  coastal: z.boolean(),
-  gateway: z.boolean(),
-  hasRiver: z.boolean(),
-  riverEdges: z.array(edgeDirectionSchema),
-});
-export type RegionMiniCell = z.infer<typeof regionMiniCellSchema>;
-
-/** 本地区 4×4 缩略图数据，标示占用态、河网简线与当前位置。 */
-export const regionMiniMapSchema = z.object({
-  regionId: z.string().min(1),
-  regionName: z.string().min(1),
-  countryName: z.string().min(1),
-  climate: climateSchema,
-  currentX: z.number().int().min(0).max(3),
-  currentY: z.number().int().min(0).max(3),
-  cells: z.array(regionMiniCellSchema).length(16),
-});
-export type RegionMiniMap = z.infer<typeof regionMiniMapSchema>;
-
 export const pingRequestSchema = requestEnvelopeSchema.extend({ action: z.literal('ping') });
 export type PingRequest = z.infer<typeof pingRequestSchema>;
 export const pingResultSchema = z.object({ serverTime: z.number() });
@@ -478,6 +439,7 @@ export const enterResultSchema = z.object({
   endedCity: endedCitySummarySchema.optional(),
   syncIntervalSec: z.number().int().positive().optional(),
   maintenance: maintenanceStatusSchema.optional(),
+  adRuntime: adRuntimeSchema.optional(),
 });
 export type EnterResult = z.infer<typeof enterResultSchema>;
 
@@ -493,30 +455,6 @@ export const privacyAgreeResultSchema = z.object({
   serverTime: z.number(),
 });
 export type PrivacyAgreeResult = z.infer<typeof privacyAgreeResultSchema>;
-
-/** 获取或分配开局位置预览与 30 分钟留位。 */
-export const slotPreviewRequestSchema = requestEnvelopeSchema.extend({
-  action: z.literal('slot.preview'),
-});
-export type SlotPreviewRequest = z.infer<typeof slotPreviewRequestSchema>;
-export const slotPreviewResultSchema = z.object({
-  serverTime: z.number(),
-  previousSlotTaken: z.boolean(),
-  previousCityName: z.string().nullable(),
-  current: slotPreviewItemSchema,
-  recentOffers: z.array(recentOfferSummarySchema).max(3),
-  regionMini: regionMiniMapSchema,
-});
-export type SlotPreviewResult = z.infer<typeof slotPreviewResultSchema>;
-
-/** 免费切回最近看过的有效留位，响应复用 slot.preview 结构。 */
-export const slotSelectRequestSchema = requestEnvelopeSchema.extend({
-  action: z.literal('slot.select'),
-  slotId: requestIdSchema,
-});
-export type SlotSelectRequest = z.infer<typeof slotSelectRequestSchema>;
-export const slotSelectResultSchema = slotPreviewResultSchema;
-export type SlotSelectResult = SlotPreviewResult;
 
 /** 提交城市名并开新城。 */
 export const cityCreateRequestSchema = requestEnvelopeSchema.extend({
@@ -548,6 +486,7 @@ export const sessionResumeResultSchema = z.object({
   city: activeCityBootstrapSchema.optional(),
   syncIntervalSec: z.number().int().positive().optional(),
   maintenance: maintenanceStatusSchema.optional(),
+  adRuntime: adRuntimeSchema.optional(),
 });
 export type SessionResumeResult = z.infer<typeof sessionResumeResultSchema>;
 
@@ -569,6 +508,10 @@ export const gameRequestSchema = z.discriminatedUnion('action', [
   borderListRequestSchema,
   borderCheckEdgeRequestSchema,
   notifySubscribeRequestSchema,
+  adBeginRequestSchema,
+  adCompleteRequestSchema,
+  adFreeClaimRequestSchema,
+  adStatusRequestSchema,
 ]);
 export type GameRequest = z.infer<typeof gameRequestSchema>;
 

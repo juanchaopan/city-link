@@ -17,6 +17,7 @@ import { createRootView } from '../ui/root-view';
 import type { StartFlowUiActions, UiLayoutMetrics } from '../ui/screens/types';
 import { createText } from '../ui/text';
 import { tokens } from '../ui/tokens';
+import { AD_GALLERY_SCREENS, type AdGalleryScreenId, buildAdGalleryShowcase } from './ad-showcase';
 import {
   BORDER_GALLERY_SCREENS,
   type BorderGalleryScreenId,
@@ -84,6 +85,7 @@ type AnyGalleryScreenId =
   | JunctionGalleryScreenId
   | RoadGalleryScreenId
   | EconomyGalleryScreenId
+  | AdGalleryScreenId
   | BorderGalleryScreenId
   | TradeGalleryScreenId;
 
@@ -94,6 +96,7 @@ const TRANSPORT_SCREEN_SET = new Set<string>(TRANSPORT_GALLERY_SCREENS);
 const JUNCTION_SCREEN_SET = new Set<string>(JUNCTION_GALLERY_SCREENS);
 const ROAD_SCREEN_SET = new Set<string>(ROAD_GALLERY_SCREENS);
 const ECONOMY_SCREEN_SET = new Set<string>(ECONOMY_GALLERY_SCREENS);
+const AD_SCREEN_SET = new Set<string>(AD_GALLERY_SCREENS);
 const BORDER_SCREEN_SET = new Set<string>(BORDER_GALLERY_SCREENS);
 const TRADE_SCREEN_SET = new Set<string>(TRADE_GALLERY_SCREENS);
 
@@ -122,6 +125,7 @@ const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   ...JUNCTION_GALLERY_SCREENS,
   ...ROAD_GALLERY_SCREENS,
   ...ECONOMY_GALLERY_SCREENS,
+  ...AD_GALLERY_SCREENS,
   ...BORDER_GALLERY_SCREENS,
   ...TRADE_GALLERY_SCREENS,
 ]);
@@ -313,6 +317,9 @@ async function buildTerrainShowcase(
   if (!screenId) return buildOverviewPage(metrics, terrain);
   if (BUILD_SCREEN_SET.has(screenId)) {
     return buildRoadGalleryShowcase(screenId as BuildGalleryScreenId, metrics, terrain);
+  }
+  if (AD_SCREEN_SET.has(screenId)) {
+    return buildAdGalleryShowcase(screenId as AdGalleryScreenId, metrics, terrain);
   }
   const neighborTerrain =
     screenId === 'G4'

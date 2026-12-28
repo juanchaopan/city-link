@@ -1,16 +1,7 @@
-import type { MailCategory, MailPayload } from '@city-link/protocol';
-import type { CityDoc, CityInboxDoc } from '../../modules/city/repository/city-repository';
-import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
-import {
-  AppError,
-  isCityEndedOrEnding,
-  normalizeMailCategory,
-  normalizeMailKind,
-  type ServerMailDoc,
-} from '../../modules/shared';
+import type { CityInboxDoc } from '../../modules/city/repository/city-repository';
+import { AppError } from '../../modules/shared';
 import type {
   AdGrantDoc,
-  CitySyncGuard,
   ClaimLevelRewardTxInput,
   ClaimLevelRewardTxResult,
   CreateOfflineClaimTxInput,
@@ -18,8 +9,6 @@ import type {
   CreditCounterDoc,
   CreditDoc,
   DeleteExpiredRegionResultsOutcome,
-  ExecuteAdGrantTxInput,
-  ExecuteAdGrantTxResult,
   ForeignMarketDoc,
   FreeGrantDoc,
   GrantCreditTxInput,
@@ -43,99 +32,22 @@ import {
   type CloudbaseTransaction,
   type StoredDoc,
 } from './db';
-
-interface StoredMailRecord {
-  _id: string;
-  player_id: string;
-  city_id?: string | null;
-  category: MailCategory | 'action_required';
-  kind: string;
-  payload: Record<string, unknown>;
-  created_at: number;
-  read_at: number | null;
-  resolved_at: number | null;
-  expires_at: number | null;
-}
-
-function toServerMailDoc(record: StoredMailRecord): ServerMailDoc {
-  return {
-    id: record._id,
-    player_id: record.player_id,
-    city_id: record.city_id ?? null,
-    category: normalizeMailCategory(record.category),
-    kind: normalizeMailKind(record.kind),
-    payload: record.payload as MailPayload,
-    created_at: record.created_at,
-    read_at: record.read_at,
-    resolved_at: record.resolved_at,
-    expires_at: record.expires_at,
-  };
-}
-
-async function verifyCityGuardInTx(
-  tx: CloudbaseTransaction,
-  cityId: string,
-  guard?: CitySyncGuard,
-): Promise<boolean> {
-  if (!guard) return true;
-  const city = await getDocOrNull<StoredDoc<CityDoc>>(tx.collection('city').doc(cityId));
-  return city !== null && city.status === 'active' && city.sync_seq === guard.expectedSyncSeq;
-}
-
-async function insertCreditInTx(
-  tx: CloudbaseTransaction,
-  params: {
-    cityId: string;
-    source: CreditDoc['source'];
-    sourceId: string;
-    amount: number;
-    gameDate: number;
-    nowMs: number;
-    inboxExtraData?: Record<string, unknown>;
-  },
-): Promise<{ created: boolean; credit: CreditDoc }> {
-  const creditId = `${params.source}:${params.sourceId}`;
-  const existing = await getDocOrNull<StoredDoc<CreditDoc>>(tx.collection('credit').doc(creditId));
-  if (existing) {
-    return { created: false, credit: fromStoredDoc(existing) };
-  }
-
-  const counter = await getDocOrNull<StoredDoc<CreditCounterDoc>>(
-    tx.collection('credit_counter').doc(params.cityId),
-  );
-  const seq = counter ? counter.next_seq : 1;
-  const credit: CreditDoc = {
-    id: creditId,
-    city_id: params.cityId,
-    seq,
-    source: params.source,
-    source_id: params.sourceId,
-    amount: params.amount,
-    game_date: params.gameDate,
-    created_at: params.nowMs,
-  };
-
-  await tx.collection('credit').add({ data: toStoredDoc(credit) });
-  if (counter) {
-    await tx
-      .collection('credit_counter')
-      .doc(params.cityId)
-      .update({ data: { next_seq: seq + 1 } });
-  } else {
-    await tx.collection('credit_counter').add({
-      data: toStoredDoc<CreditCounterDoc>({
-        id: params.cityId,
-        city_id: params.cityId,
-        next_seq: seq + 1,
-      }),
-    });
-  }
-  await tx
-    .collection('city_inbox')
-    .doc(params.cityId)
-    .update({ data: { credit_seq: seq, ...params.inboxExtraData } });
-  return { created: true, credit };
-}
+import {
+  cancelVerifiedAdGrantInCloudbase,
+  claimFreeGrantSlotInCloudbase,
+  createAdGrantInCloudbase,
+  executeAdGrantInCloudbase,
+  executeFreeGrantPurposeInCloudbase,
+  findAdGrantByTransactionIdInCloudbase,
+  insertCreditInCloudbaseTx,
+  listExecutedSpeedupGrantsInCloudbase,
+  listStaleVerifiedAdGrantsInCloudbase,
+  resolveActiveCityInboxInCloudbaseTx,
+  toServerMailDocFromCloudbase,
+  verifyAdGrantByCallbackInCloudbase,
+  verifyCityGuardInCloudbaseTx,
+  type StoredMailRecord,
+} from './trade-ad-tx';
 
 async function grantCreditInCloudbase(
   db: CloudbaseDatabase,
@@ -143,10 +55,10 @@ async function grantCreditInCloudbase(
 ): Promise<GrantCreditTxResult> {
   return runWithTxRetries(async () =>
     db.runTransaction(async (tx) => {
-      if (!(await verifyCityGuardInTx(tx, input.cityId, input.cityGuard))) {
+      if (!(await verifyCityGuardInCloudbaseTx(tx, input.cityId, input.cityGuard))) {
         return { status: 'stale' } as const;
       }
-      const res = await insertCreditInTx(tx, input);
+      const res = await insertCreditInCloudbaseTx(tx, input);
       return res.created
         ? ({ status: 'created', credit: res.credit } as const)
         : ({ status: 'existing', credit: res.credit } as const);
@@ -160,7 +72,7 @@ async function createOfflineClaimInCloudbase(
 ): Promise<CreateOfflineClaimTxResult> {
   return runWithTxRetries(async () =>
     db.runTransaction(async (tx) => {
-      if (!(await verifyCityGuardInTx(tx, input.claim.city_id, input.cityGuard))) {
+      if (!(await verifyCityGuardInCloudbaseTx(tx, input.claim.city_id, input.cityGuard))) {
         return { status: 'stale' } as const;
       }
       const existingClaim = await getDocOrNull<StoredDoc<OfflineClaimDoc>>(
@@ -170,7 +82,7 @@ async function createOfflineClaimInCloudbase(
       if (!existingClaim) {
         await tx.collection('offline_claim').add({ data: toStoredDoc(input.claim) });
       }
-      const creditRes = await insertCreditInTx(tx, {
+      const creditRes = await insertCreditInCloudbaseTx(tx, {
         cityId: input.claim.city_id,
         source: 'offline',
         sourceId: input.claim.id,
@@ -194,7 +106,7 @@ async function transferTollInCloudbase(
 
   return runWithTxRetries(async () =>
     db.runTransaction(async (tx) => {
-      if (!(await verifyCityGuardInTx(tx, input.cityId, input.cityGuard))) {
+      if (!(await verifyCityGuardInCloudbaseTx(tx, input.cityId, input.cityGuard))) {
         return { status: 'stale' } as const;
       }
       if (input.amount <= 0) {
@@ -213,7 +125,7 @@ async function transferTollInCloudbase(
         return { status: 'skipped' } as const;
       }
       const deductAmount = Math.min(input.amount, inbox.toll_pending);
-      const creditRes = await insertCreditInTx(tx, {
+      const creditRes = await insertCreditInCloudbaseTx(tx, {
         cityId: input.cityId,
         source: 'toll',
         sourceId,
@@ -228,55 +140,6 @@ async function transferTollInCloudbase(
       return creditRes.created
         ? ({ status: 'created', credit: creditRes.credit } as const)
         : ({ status: 'already_credited', credit: creditRes.credit } as const);
-    }),
-  );
-}
-
-async function executeAdGrantInCloudbase(
-  db: CloudbaseDatabase,
-  input: ExecuteAdGrantTxInput,
-): Promise<ExecuteAdGrantTxResult> {
-  return runWithTxRetries(async () =>
-    db.runTransaction(async (tx) => {
-      if (!(await verifyCityGuardInTx(tx, input.cityId, input.cityGuard))) {
-        return { status: 'stale' } as const;
-      }
-      const grant = await getDocOrNull<StoredDoc<AdGrantDoc>>(
-        tx.collection('ad_grant').doc(input.adGrantId),
-      );
-      if (grant?.state !== 'verified' || grant.city_id !== input.cityId) {
-        return { status: 'skipped' } as const;
-      }
-      const resultPayload: { speedupSec?: number; creditSeq?: number } = {};
-      if (input.creditAmount !== undefined && input.creditAmount > 0) {
-        const creditRes = await insertCreditInTx(tx, {
-          cityId: input.cityId,
-          source: 'ad_money',
-          sourceId: grant._id,
-          amount: input.creditAmount,
-          gameDate: input.gameDate,
-          nowMs: input.nowMs,
-        });
-        resultPayload.creditSeq = creditRes.credit.seq;
-      }
-      if (input.speedupSec !== undefined && input.speedupSec > 0) {
-        resultPayload.speedupSec = input.speedupSec;
-      }
-      await tx
-        .collection('ad_grant')
-        .doc(input.adGrantId)
-        .update({
-          data: { state: 'executed', executed_at: input.nowMs, result: resultPayload },
-        });
-      return {
-        status: 'executed',
-        adGrant: {
-          ...fromStoredDoc(grant),
-          state: 'executed',
-          executed_at: input.nowMs,
-          result: resultPayload,
-        },
-      } as const;
     }),
   );
 }
@@ -303,21 +166,6 @@ async function findLatestRegionResultInCloudbase(
     .get<StoredDoc<RegionResultDoc>>();
   const first = res.data[0];
   return first ? fromStoredDoc(first) : null;
-}
-
-async function resolveActiveCityInboxInTx(
-  tx: CloudbaseTransaction,
-  playerId: string,
-): Promise<{ activeCityId: string | null; activeInbox: StoredDoc<CityInboxDoc> | null }> {
-  const player = await getDocOrNull<StoredDoc<PlayerDoc>>(tx.collection('player').doc(playerId));
-  const cityId = player?.city_id ?? null;
-  if (!cityId) return { activeCityId: null, activeInbox: null };
-  const city = await getDocOrNull<StoredDoc<CityDoc>>(tx.collection('city').doc(cityId));
-  if (isCityEndedOrEnding(city)) return { activeCityId: null, activeInbox: null };
-  const activeInbox = await getDocOrNull<StoredDoc<CityInboxDoc>>(
-    tx.collection('city_inbox').doc(cityId),
-  );
-  return { activeCityId: cityId, activeInbox };
 }
 
 async function resolveAlreadyClaimedInTx(params: {
@@ -359,7 +207,7 @@ async function resolveAlreadyClaimedInTx(params: {
     alreadyClaimed: true,
     reward: fromStoredDoc(reward),
     credit: fromStoredDoc(existingCredit),
-    mail: toServerMailDoc(finalMail),
+    mail: toServerMailDocFromCloudbase(finalMail),
     mailVersion,
   };
 }
@@ -391,7 +239,7 @@ async function claimUnclaimedRewardInTx(params: {
 }): Promise<ClaimLevelRewardTxResult> {
   const { tx, input, reward, mail, activeCityId, activeInbox } = params;
   const nextMailVersion = (activeInbox?.mail_version ?? 0) + 1;
-  const creditRes = await insertCreditInTx(tx, {
+  const creditRes = await insertCreditInCloudbaseTx(tx, {
     cityId: activeCityId,
     source: 'level_reward',
     sourceId: input.mailId,
@@ -422,7 +270,7 @@ async function claimUnclaimedRewardInTx(params: {
       credited_city_id: creditedCityId,
     },
     credit: creditRes.credit,
-    mail: toServerMailDoc({ ...mail, ...mailPatch }),
+    mail: toServerMailDocFromCloudbase({ ...mail, ...mailPatch }),
     mailVersion: resolveUnclaimedMailVersion(
       activeInbox,
       creditRes.created || mailUnresolved,
@@ -445,7 +293,10 @@ async function runClaimLevelRewardInTx(
   if (mail?.player_id !== input.playerId) {
     throw new AppError('NOT_FOUND', '站内信不存在');
   }
-  const { activeCityId, activeInbox } = await resolveActiveCityInboxInTx(tx, input.playerId);
+  const { activeCityId, activeInbox } = await resolveActiveCityInboxInCloudbaseTx(
+    tx,
+    input.playerId,
+  );
   if (reward.claimed_at !== null) {
     return resolveAlreadyClaimedInTx({ tx, input, reward, mail, activeCityId, activeInbox });
   }
@@ -642,14 +493,44 @@ function buildCloudbaseTradeSettlementMethods(): Pick<
   };
 }
 
+async function findCreditsByCityAndSeqsInCloudbase(
+  db: CloudbaseDatabase,
+  cityId: string,
+  seqs: readonly number[],
+): Promise<CreditDoc[]> {
+  const uniqueSeqs = Array.from(new Set(seqs));
+  if (uniqueSeqs.length === 0) return [];
+  const res = await db
+    .collection('credit')
+    .where({ city_id: cityId, seq: db.command.in(uniqueSeqs) })
+    .limit(Math.min(CLOUDBASE_MAX_LIMIT, uniqueSeqs.length))
+    .get<StoredDoc<CreditDoc>>();
+  return res.data.map(fromStoredDoc).sort((a, b) => a.seq - b.seq);
+}
+
+async function findMailByIdInCloudbase(db: CloudbaseDatabase, mailId: string) {
+  const doc = await getDocOrNull<StoredMailRecord>(db.collection('mail').doc(mailId));
+  return doc ? toServerMailDocFromCloudbase(doc) : null;
+}
+
 /** 微信云数据库版 trade 仓储：所有入账、升级奖励与过路费划转均使用 doc() 事务保证幂等与连续序号。 */
 export function createCloudbaseTradeRepository(): TradeRepository {
   return {
     grantCreditIdempotent: (input) => grantCreditInCloudbase(getDatabase(), input),
     listCredits: (cityId, afterSeq, limit) =>
       listCreditsInCloudbase(getDatabase(), cityId, afterSeq, limit),
+    findCreditsByCityAndSeqs: (cityId, seqs) =>
+      findCreditsByCityAndSeqsInCloudbase(getDatabase(), cityId, seqs),
     createOfflineClaimWithCredit: (input) => createOfflineClaimInCloudbase(getDatabase(), input),
     transferTollToCredit: (input) => transferTollInCloudbase(getDatabase(), input),
+
+    createAdGrant: (doc) => createAdGrantInCloudbase(getDatabase(), doc),
+    findAdGrantById: (adGrantId) => findCloudbaseDocById<AdGrantDoc>('ad_grant', adGrantId),
+    findAdGrantByTransactionId: (transactionId) =>
+      findAdGrantByTransactionIdInCloudbase(getDatabase(), transactionId),
+    verifyAdGrantByCallback: (input) => verifyAdGrantByCallbackInCloudbase(getDatabase(), input),
+    cancelVerifiedAdGrant: (adGrantId) =>
+      cancelVerifiedAdGrantInCloudbase(getDatabase(), adGrantId),
 
     async listVerifiedAdGrants(playerId, cityId) {
       const res = await getDatabase()
@@ -661,16 +542,19 @@ export function createCloudbaseTradeRepository(): TradeRepository {
       return res.data.map(fromStoredDoc);
     },
 
-    async listExecutedSpeedupAdGrants(cityId) {
-      const res = await getDatabase()
-        .collection('ad_grant')
-        .where({ city_id: cityId, purpose: 'speed_up_construction', state: 'executed' })
-        .limit(CLOUDBASE_MAX_LIMIT)
-        .get<StoredDoc<AdGrantDoc>>();
-      return res.data.map(fromStoredDoc);
-    },
+    listStaleVerifiedAdGrants: (verifiedBeforeMs, limit) =>
+      listStaleVerifiedAdGrantsInCloudbase(getDatabase(), verifiedBeforeMs, limit),
+
+    listExecutedSpeedupGrants: (cityId) =>
+      listExecutedSpeedupGrantsInCloudbase(getDatabase(), cityId),
 
     executeAdGrantTransaction: (input) => executeAdGrantInCloudbase(getDatabase(), input),
+    claimFreeGrantSlot: (input) => claimFreeGrantSlotInCloudbase(getDatabase(), input),
+    async releaseFreeGrantSlot(id) {
+      await getDatabase().collection('free_grant').where({ _id: id }).remove();
+    },
+    executeFreeGrantPurposeTransaction: (input) =>
+      executeFreeGrantPurposeInCloudbase(getDatabase(), input),
 
     async countFreeGrantsByDate(playerId, date) {
       const res = await getDatabase()
@@ -684,6 +568,10 @@ export function createCloudbaseTradeRepository(): TradeRepository {
       }
       return counts;
     },
+
+    findOfflineClaimById: (id) => findCloudbaseDocById<OfflineClaimDoc>('offline_claim', id),
+    findRewardByMailId: (mailId) => findCloudbaseDocById<RewardDoc>('reward', mailId),
+    findMailById: (mailId) => findMailByIdInCloudbase(getDatabase(), mailId),
 
     ...buildCloudbaseTradeSettlementMethods(),
     claimLevelRewardTransaction: (input) => claimLevelRewardInCloudbase(getDatabase(), input),
