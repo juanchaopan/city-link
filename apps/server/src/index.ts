@@ -17,6 +17,7 @@ import { createCloudbaseTradeRepository } from './adapters/cloudbase/trade-repos
 import { createCloudbaseVerifiedStorage } from './adapters/cloudbase/verified-storage';
 import { createCloudbaseWorldRepository } from './adapters/cloudbase/world-repository';
 import { createGameApp } from './app';
+import { createAdCallbackHandler, isAdCallbackHttpEvent } from './handler/ad-callback';
 
 const DEFAULT_TICK_BUDGET_MS = 1_800;
 const DEFAULT_OPEN_REGION_BATCH_SIZE = 1;
@@ -57,6 +58,7 @@ const app = createGameApp({
   notifyQuotaRepository: createCloudbaseNotifyQuotaRepository(),
   subscribeSender: createCloudbaseWeChatSubscribeSender(),
   openidCipher: createCloudbaseOpenidCipher(),
+  createAdCallback: (deps) => createAdCallbackHandler(deps),
 });
 
 async function runTickSafely(requestId: string) {
@@ -81,12 +83,17 @@ async function runTickSafely(requestId: string) {
   }
 }
 
-/** 云函数入口：客户端 RPC 按 action 路由，定时触发器（tick）推进后台分段任务。 */
+/** 云函数入口：无 openid 时分发定时触发器（tick）与 HTTP 激励广告回调，其余走客户端 RPC。 */
 export const main = async (event: unknown, context: CloudContext) => {
   const requestId = context.request_id ?? 'unknown';
   const callContext = currentCallContext();
-  if (isTimerTriggerEvent(event, callContext)) {
-    return runTickSafely(requestId);
+  if (callContext.openid.trim().length === 0) {
+    if (isTimerTriggerEvent(event, callContext)) {
+      return runTickSafely(requestId);
+    }
+    if (isAdCallbackHttpEvent(event)) {
+      return app.handleAdCallback(event);
+    }
   }
   return app.handle(event, { openid: callContext.openid, requestId });
 };

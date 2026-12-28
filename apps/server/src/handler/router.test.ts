@@ -175,6 +175,8 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     listBorderPairsByRegion: vi.fn(() => Promise.resolve([])),
     incrementCityTollPending: vi.fn(() => Promise.resolve()),
     countActiveCitiesWithForeignGateway: vi.fn(() => Promise.resolve(0)),
+    getCityAdInfo: vi.fn(() => Promise.resolve(null)),
+    hasActiveConstruction: vi.fn(() => Promise.resolve(true)),
   };
 
   const trade: TradeService = {
@@ -403,6 +405,10 @@ describe('入口路由与滑窗限流、维护模式', () => {
       { action: 'mail.list', protocolVersion: PROTOCOL_VERSION },
       { action: 'mail.markRead', protocolVersion: PROTOCOL_VERSION, mailIds: ['m1'] },
       { action: 'mail.claimReward', protocolVersion: PROTOCOL_VERSION, mailId: 'm1' },
+      { action: 'ad.begin', protocolVersion: PROTOCOL_VERSION, purpose: 'video_money' },
+      { action: 'ad.complete', protocolVersion: PROTOCOL_VERSION, adGrantId: 'g1' },
+      { action: 'ad.freeClaim', protocolVersion: PROTOCOL_VERSION, purpose: 'video_money' },
+      { action: 'ad.status', protocolVersion: PROTOCOL_VERSION, adGrantId: 'g1' },
     ];
     for (const req of blockedActions) {
       await expect(handle(req, caller)).resolves.toEqual({
@@ -805,5 +811,200 @@ describe('入口路由与滑窗限流、维护模式', () => {
       ['border_deadline', 'bankrupt_deadline'],
       caller.openid,
     );
+  });
+
+  it('路由 ad.begin / ad.complete / ad.freeClaim / ad.status 到 trade 服务，并为 enter / slot.preview / slot.select / city.sync 附带 adRuntime', async () => {
+    const services = createStubServices();
+    const sampleAdRuntime = {
+      adMode: 'fallback' as const,
+      freeGrantEnabled: true,
+      freeGrantRemaining: { video_money: 4, reroll_slot: 3 },
+      freeGrantLimits: { video_money: 5, reroll_slot: 3 },
+      videoMoneyAmount: 240_000,
+      disabledPurposes: [],
+    };
+    const adRuntimeSpy = vi
+      .spyOn(services.trade, 'getAdRuntime')
+      .mockResolvedValue(sampleAdRuntime);
+    const beginSpy = vi.spyOn(services.trade, 'beginAd').mockResolvedValueOnce({
+      serverTime: 42,
+      adGrantId: 'grant-1',
+      purpose: 'video_money',
+      targetId: 'p1_1',
+      adMode: 'fallback',
+      videoMoneyAmount: 240_000,
+      freeGrantRemaining: { video_money: 4 },
+    });
+    const completeSpy = vi.spyOn(services.trade, 'completeAd').mockResolvedValueOnce({
+      serverTime: 42,
+      status: 'executed',
+      adGrantId: 'grant-1',
+      purpose: 'video_money',
+      targetId: 'p1_1',
+      adRuntime: sampleAdRuntime,
+    });
+    const freeClaimSpy = vi.spyOn(services.trade, 'freeClaimAd').mockResolvedValueOnce({
+      serverTime: 42,
+      freeGrantId: 'fg-1',
+      purpose: 'speed_up_construction',
+      targetId: '600',
+      speedupSec: 1800,
+      adRuntime: sampleAdRuntime,
+    });
+    const statusSpy = vi.spyOn(services.trade, 'getAdStatus').mockResolvedValueOnce({
+      serverTime: 42,
+      status: 'pending',
+      adGrantId: 'grant-1',
+      purpose: 'video_money',
+      targetId: 'p1_1',
+      adRuntime: sampleAdRuntime,
+    });
+    const handle = createRouter(services);
+
+    const beginRes = await handle(
+      {
+        action: 'ad.begin',
+        protocolVersion: PROTOCOL_VERSION,
+        purpose: 'video_money',
+        cityId: 'p1_1',
+        targetId: 'p1_1',
+      },
+      caller,
+    );
+    expect(beginRes).toMatchObject({ ok: true, data: { adGrantId: 'grant-1' } });
+    expect(beginSpy).toHaveBeenCalledWith({
+      player: samplePlayer,
+      purpose: 'video_money',
+      cityId: 'p1_1',
+      targetId: 'p1_1',
+    });
+
+    const completeRes = await handle(
+      { action: 'ad.complete', protocolVersion: PROTOCOL_VERSION, adGrantId: 'grant-1' },
+      caller,
+    );
+    expect(completeRes).toMatchObject({ ok: true, data: { status: 'executed' } });
+    expect(completeSpy).toHaveBeenCalledWith({ player: samplePlayer, adGrantId: 'grant-1' });
+
+    const freeRes = await handle(
+      {
+        action: 'ad.freeClaim',
+        protocolVersion: PROTOCOL_VERSION,
+        purpose: 'speed_up_construction',
+        cityId: 'p1_1',
+        targetId: '600',
+      },
+      caller,
+    );
+    expect(freeRes).toMatchObject({ ok: true, data: { freeGrantId: 'fg-1', speedupSec: 1800 } });
+    expect(freeClaimSpy).toHaveBeenCalledWith({
+      player: samplePlayer,
+      purpose: 'speed_up_construction',
+      cityId: 'p1_1',
+      targetId: '600',
+    });
+
+    const statusRes = await handle(
+      { action: 'ad.status', protocolVersion: PROTOCOL_VERSION, adGrantId: 'grant-1' },
+      caller,
+    );
+    expect(statusRes).toMatchObject({ ok: true, data: { status: 'pending' } });
+    expect(statusSpy).toHaveBeenCalledWith({ player: samplePlayer, adGrantId: 'grant-1' });
+
+    // enter (active_city) 携带 cityId / verifiedTaxByClass / level 调用 getAdRuntime
+    const tax = { residential: 1000, commercial: 2000, industrial: 500, agricultural: 200 };
+    vi.spyOn(services.city, 'enterCityBootstrap').mockResolvedValueOnce({
+      kind: 'active_city',
+      sessionId: 'sess-enter',
+      verifiedTaxByClass: tax,
+      city: {
+        cityId: 'p1_1',
+        slotId: 'c_1_1_1',
+        regionId: 'c_1_1',
+        regionName: '平原',
+        countryId: 'c_1',
+        countryName: '青原国',
+        climate: 'temperate',
+        name: '青川',
+        nameStatus: 'approved',
+        level: 3,
+        xp: 0,
+        money: 0,
+        creditsApplied: 0,
+        pendingCredits: [],
+        protectedUntil: 0,
+        createdAt: 1,
+        clockOrigin: 1,
+        syncSeq: 0,
+        terrainFileId: 't1',
+        terrainCacheKey: 'k1',
+        terrainVersion: 1,
+        slotX: 0,
+        slotY: 0,
+      },
+    });
+    const enterRes = await handle({ action: 'enter', protocolVersion: PROTOCOL_VERSION }, caller);
+    expect(enterRes).toMatchObject({
+      ok: true,
+      data: { state: 'active_city', adRuntime: sampleAdRuntime },
+    });
+    expect(adRuntimeSpy).toHaveBeenCalledWith({
+      playerId: samplePlayer.id,
+      cityId: 'p1_1',
+      verifiedTaxByClass: tax,
+      level: 3,
+    });
+
+    // slot.preview 与 slot.select 附带 adRuntime
+    const mockPreview = {
+      serverTime: 42,
+      previousSlotTaken: false,
+      previousCityName: null,
+      current: {
+        offerId: 'off-1',
+        slotId: 'c_1_1_1',
+        regionId: 'c_1_1',
+        regionName: '平原',
+        countryId: 'c_1',
+        countryName: '青原国',
+        slotX: 0,
+        slotY: 0,
+        climate: 'temperate' as const,
+        flags: { coastal: false, gateway: false, confluence: false, inland: true },
+        hasMountain: false,
+        hasForest: false,
+        hasNavigableRiver: false,
+        terrainScore: 500,
+        terrainFileId: 't1',
+        terrainCacheKey: 'k1',
+        terrainVersion: 1,
+        heldUntil: 1000,
+        legacyStubs: [],
+      },
+      recentOffers: [],
+      regionMini: {
+        regionId: 'c_1_1',
+        regionName: '平原',
+        countryName: '青原国',
+        climate: 'temperate' as const,
+        currentX: 0,
+        currentY: 0,
+        cells: [],
+      },
+    };
+    vi.spyOn(services.world, 'previewSlot').mockResolvedValueOnce(mockPreview);
+    vi.spyOn(services.world, 'selectSlot').mockResolvedValueOnce(mockPreview);
+
+    const previewRes = await handle(
+      { action: 'slot.preview', protocolVersion: PROTOCOL_VERSION },
+      caller,
+    );
+    expect(previewRes).toMatchObject({ ok: true, data: { adRuntime: sampleAdRuntime } });
+
+    const selectRes = await handle(
+      { action: 'slot.select', protocolVersion: PROTOCOL_VERSION, slotId: 'c_1_1_1' },
+      caller,
+    );
+    expect(selectRes).toMatchObject({ ok: true, data: { adRuntime: sampleAdRuntime } });
   });
 });

@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { enterResultSchema, PROTOCOL_VERSION } from '@city-link/protocol';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const envAndDb = vi.hoisted(() => {
   process.env.OPENID_HASH_SALT = 'unit-test-salt';
+  process.env.AD_CALLBACK_TOKEN = 'index-test-ad-token';
   process.env.TICK_BUDGET_MS = '500';
   process.env.OPEN_REGION_BATCH_SIZE = '1';
   const store = new Map<string, Map<string, Record<string, unknown>>>();
@@ -156,7 +158,7 @@ describe('云函数入口', () => {
 
     expect(first).toMatchObject({ ok: true, requestId: 'request-2' });
     expect(second).toMatchObject({ ok: true, requestId: 'request-3' });
-    if (!first.ok || !second.ok) return;
+    if (!('ok' in first) || !first.ok || !('ok' in second) || !second.ok) return;
 
     const firstEnter = enterResultSchema.parse(first.data);
     const secondEnter = enterResultSchema.parse(second.data);
@@ -190,5 +192,34 @@ describe('云函数入口', () => {
     expect(response).toMatchObject({ ok: true, requestId: 'timer-1' });
     expect(envAndDb.table('country').has('c_1')).toBe(true);
     expect(envAndDb.table('job_queue').has('open_region_c_1_1')).toBe(true);
+  });
+
+  it('无 OPENID 时将 HTTP /adCallback 事件转交激励广告回调处理器，带 OPENID 时拒绝', async () => {
+    const timestamp = '1700000010';
+    const nonce = 'nonce-idx';
+    const echostr = 'echo-index-ok';
+    const signature = createHash('sha256')
+      .update(['index-test-ad-token', timestamp, nonce].sort().join(''), 'utf8')
+      .digest('hex');
+    const httpEvent = {
+      httpMethod: 'GET',
+      path: '/adCallback',
+      queryStringParameters: { signature, timestamp, nonce, echostr },
+    };
+
+    envAndDb.wxContext.OPENID = '';
+    envAndDb.wxContext.SOURCE = 'wx_http';
+    const okRes = await main(httpEvent, { request_id: 'http-1' });
+    expect(okRes).toEqual({
+      statusCode: 200,
+      headers: { 'content-type': 'text/plain; charset=utf-8' },
+      body: echostr,
+    });
+
+    // 带真实玩家 OPENID 伪造 HTTP 回调事件必须走普通 RPC 并返回 BAD_REQUEST
+    envAndDb.wxContext.OPENID = 'player-openid';
+    envAndDb.wxContext.SOURCE = 'wx_client';
+    const spoofed = await main(httpEvent, { request_id: 'http-spoof' });
+    expect(spoofed).toEqual({ ok: false, code: 'BAD_REQUEST', requestId: 'http-spoof' });
   });
 });
