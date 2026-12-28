@@ -3,9 +3,13 @@ import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Graphics } from 'pixi.js';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import type { EconomyOverlayData } from '../game/economy-controller';
-import type { FreightIntensityTier, TollSourceItem } from '../game/trade-controller';
+import type {
+  FreightExitIconKind,
+  FreightIntensityTier,
+  TollSourceItem,
+} from '../game/trade-controller';
 import { computeBuildingFootprintQuad } from './building-draw';
-import { createDailyTollBadgeNode } from './freight-overlay';
+import { createDailyTollBadgeNode, drawFreightExitMiniIcon } from './freight-overlay';
 import { MAP_SIZE, type MapCamera, type WorldPoint } from './map-camera';
 import { traceIsoDiamond } from './road-draw-built';
 import { tileCenterToWorld } from './road-projection';
@@ -25,6 +29,16 @@ const FEEDBACK_BASE_LIFT_PX = 12;
 const FEEDBACK_TRAVEL_PX = 18;
 const MAX_FEEDBACK_BUILDINGS = 48;
 const TOLL_OFFSCREEN_MARGIN = 120;
+const TOLL_BADGE_VIEWPORT_PAD = 8;
+
+const PORT_KIND_TO_EXIT_ICON: Readonly<Record<TollSourceItem['portKind'], FreightExitIconKind>> = {
+  highway: 'highway',
+  rail: 'rail',
+  riverPort: 'river_port',
+  domesticAirport: 'domestic_airport',
+  internationalAirport: 'international_airport',
+  internationalPort: 'international_port',
+};
 
 export interface EconomyOverlayStats {
   readonly activeCategory: EconomyOverlayData['category'] | null;
@@ -35,8 +49,27 @@ export interface EconomyOverlayStats {
 }
 
 interface TollBadgeAnchor {
+  readonly marker: Container;
   readonly view: Container;
   readonly worldPos: WorldPoint;
+}
+
+function createTollSourceHaloMarker(src: TollSourceItem): Container {
+  const marker = new Container();
+  marker.label = `toll-source-marker-${src.portKey}`;
+  const fill = resolveHeatFill(src.heatLevel);
+  const outerR = 16 + src.heatLevel * 2;
+  const g = new Graphics()
+    .circle(0, 0, outerR + 4)
+    .fill({ color: fill, alpha: 0.34 })
+    .circle(0, 0, outerR)
+    .fill({ color: fill, alpha: 0.94 })
+    .stroke({ color: GOLD_STROKE, width: 1.8 })
+    .circle(0, 0, 10)
+    .fill(0xffffff);
+  drawFreightExitMiniIcon(g, PORT_KIND_TO_EXIT_ICON[src.portKind], 0, 0);
+  marker.addChild(g);
+  return marker;
 }
 
 function resolveHeatFill(heatLevel: FreightIntensityTier): number {
@@ -138,9 +171,16 @@ export class EconomyOverlay {
         screen.x <= width + TOLL_OFFSCREEN_MARGIN &&
         screen.y >= -TOLL_OFFSCREEN_MARGIN &&
         screen.y <= height + TOLL_OFFSCREEN_MARGIN;
+      badge.marker.visible = vis;
       badge.view.visible = vis;
       if (vis) {
-        badge.view.position.set(Math.round(screen.x), Math.round(screen.y - 26));
+        badge.marker.position.set(Math.round(screen.x), Math.round(screen.y));
+        const halfW = Math.ceil(badge.view.width / 2);
+        const clampedX = Math.max(
+          halfW + TOLL_BADGE_VIEWPORT_PAD,
+          Math.min(width - halfW - TOLL_BADGE_VIEWPORT_PAD, screen.x),
+        );
+        badge.view.position.set(Math.round(clampedX), Math.round(screen.y - 30));
       }
     }
   }
@@ -219,9 +259,11 @@ export class EconomyOverlay {
     const sources =
       this.overlayData?.kind === 'toll' ? (this.overlayData.tollSources?.sources ?? []) : [];
     for (const src of sources) {
+      const marker = createTollSourceHaloMarker(src);
       const node = createDailyTollBadgeNode(src.badgeText, `toll-source-badge-${src.portKey}`);
-      this.screenLayer.addChild(node);
+      this.screenLayer.addChild(marker, node);
       this.tollBadges.push({
+        marker,
         view: node,
         worldPos: tileCenterToWorld(this.terrain, src.x, src.y),
       });

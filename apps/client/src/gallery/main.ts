@@ -52,6 +52,11 @@ import {
 } from './service-showcase';
 import { buildS1EmptyStatesShowcase, buildS4AsyncStatesShowcase } from './showcase-views';
 import {
+  buildTradeGalleryShowcase,
+  TRADE_GALLERY_SCREENS,
+  type TradeGalleryScreenId,
+} from './trade-showcase';
+import {
   buildTransportGalleryShowcase,
   TRANSPORT_GALLERY_SCREENS,
   type TransportGalleryScreenId,
@@ -79,7 +84,8 @@ type AnyGalleryScreenId =
   | JunctionGalleryScreenId
   | RoadGalleryScreenId
   | EconomyGalleryScreenId
-  | BorderGalleryScreenId;
+  | BorderGalleryScreenId
+  | TradeGalleryScreenId;
 
 const BUILD_SCREEN_SET = new Set<string>(BUILD_GALLERY_SCREENS);
 const ZONE_SCREEN_SET = new Set<string>(ZONE_GALLERY_SCREENS);
@@ -89,6 +95,7 @@ const JUNCTION_SCREEN_SET = new Set<string>(JUNCTION_GALLERY_SCREENS);
 const ROAD_SCREEN_SET = new Set<string>(ROAD_GALLERY_SCREENS);
 const ECONOMY_SCREEN_SET = new Set<string>(ECONOMY_GALLERY_SCREENS);
 const BORDER_SCREEN_SET = new Set<string>(BORDER_GALLERY_SCREENS);
+const TRADE_SCREEN_SET = new Set<string>(TRADE_GALLERY_SCREENS);
 
 const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   'L1',
@@ -116,6 +123,7 @@ const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   ...ROAD_GALLERY_SCREENS,
   ...ECONOMY_GALLERY_SCREENS,
   ...BORDER_GALLERY_SCREENS,
+  ...TRADE_GALLERY_SCREENS,
 ]);
 
 const SWATCH_COLORS: readonly number[] = [
@@ -297,6 +305,9 @@ async function buildTerrainShowcase(
 ): Promise<Container> {
   if (screenId && BORDER_SCREEN_SET.has(screenId)) {
     return buildBorderGalleryShowcase(screenId as BorderGalleryScreenId, metrics);
+  }
+  if (screenId && TRADE_SCREEN_SET.has(screenId)) {
+    return buildTradeGalleryShowcase(screenId as TradeGalleryScreenId, metrics);
   }
   const terrain = await loadShowcaseTerrain();
   if (!screenId) return buildOverviewPage(metrics, terrain);

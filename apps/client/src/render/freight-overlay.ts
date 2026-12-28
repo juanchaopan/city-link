@@ -30,6 +30,9 @@ export const FREIGHT_DEFAULT_FROZEN_PHASE = 0.5;
 
 const RENDER_FONT = '"Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif';
 const OFFSCREEN_MARGIN = 120;
+const BADGE_VIEWPORT_PAD = 8;
+const MIN_ZOOM_FOR_SCALE = 0.08;
+const MAX_OVERVIEW_LINE_SCALE = 9.5;
 
 /** 4 种货运方式标准配色：公路橙、铁路紫青、水运蓝、航空金。 */
 export const FREIGHT_MODE_COLORS: Readonly<Record<RegionResultTransitMode, number>> = {
@@ -113,7 +116,13 @@ function createBadgeText(text: string, fill: number, fontSize = 11): Text {
   });
 }
 
-function drawExitMiniIcon(g: Graphics, kind: FreightExitIconKind, cx: number, cy: number): void {
+/** 绘制货运出口小图标（高速、铁路、内河码头、国内/国际机场、国际港），供 F7 与 C2b 共用。 */
+export function drawFreightExitMiniIcon(
+  g: Graphics,
+  kind: FreightExitIconKind,
+  cx: number,
+  cy: number,
+): void {
   if (kind === 'highway') {
     g.poly([cx - 5, cy + 5, cx - 2, cy - 5, cx + 2, cy - 5, cx + 5, cy + 5]).fill(0xf08c2e);
     g.moveTo(cx, cy - 3.5)
@@ -172,7 +181,7 @@ function createExitDestinationTag(flow: FreightFlowLineItem): Container {
     .roundRect(-w / 2, -h / 2, w, h, h / 2)
     .fill({ color: BADGE_PALETTE.navyDark, alpha: 0.94 })
     .stroke({ color: FREIGHT_MODE_COLORS[flow.mode], width: 1.6 });
-  drawExitMiniIcon(g, flow.exitIconKind, -w / 2 + 12, 0);
+  drawFreightExitMiniIcon(g, flow.exitIconKind, -w / 2 + 12, 0);
   label.anchor.set(0, 0.5);
   label.position.set(-w / 2 + 23, 0);
   tag.addChild(g, label);
@@ -212,7 +221,12 @@ function buildCurveForFlow(terrain: TerrainData, flow: FreightFlowLineItem): Cac
   const dx = p1.x - p0.x;
   const dy = p1.y - p0.y;
   const dist = Math.hypot(dx, dy);
-  const lift = flow.mode === 'air' ? Math.max(42, dist * 0.28) : Math.min(24, dist * 0.12);
+  const lift =
+    flow.mode === 'air'
+      ? Math.max(42, dist * 0.28)
+      : flow.mode === 'waterway'
+        ? 0
+        : Math.min(24, dist * 0.12);
   const ctrl: WorldPoint = {
     x: (p0.x + p1.x) / 2,
     y: (p0.y + p1.y) / 2 - lift,
@@ -240,13 +254,14 @@ function evalQuadBezier(
   return { x, y, tx, ty };
 }
 
-function drawCurveStroke(g: Graphics, c: CachedCurve, alpha: number): void {
+function drawCurveStroke(g: Graphics, c: CachedCurve, alpha: number, scale = 1): void {
+  const width = c.width * scale;
   g.moveTo(c.p0.x, c.p0.y)
     .quadraticCurveTo(c.ctrl.x, c.ctrl.y, c.p1.x, c.p1.y)
-    .stroke({ color: 0x0f172a, width: c.width + 2.4, alpha: alpha * 0.45, cap: 'round' });
+    .stroke({ color: 0x0f172a, width: width + 2.4 * scale, alpha: alpha * 0.45, cap: 'round' });
   g.moveTo(c.p0.x, c.p0.y)
     .quadraticCurveTo(c.ctrl.x, c.ctrl.y, c.p1.x, c.p1.y)
-    .stroke({ color: c.color, width: c.width, alpha, cap: 'round' });
+    .stroke({ color: c.color, width, alpha, cap: 'round' });
 }
 
 function drawChevronAt(
@@ -254,6 +269,7 @@ function drawChevronAt(
   pt: { readonly x: number; readonly y: number; readonly tx: number; readonly ty: number },
   size: number,
   color: number,
+  strokeScale = 1,
 ): void {
   const len = Math.hypot(pt.tx, pt.ty);
   if (len < 1e-4) return;
@@ -277,7 +293,7 @@ function drawChevronAt(
     backY - ny * wing,
   ])
     .fill({ color: BADGE_PALETTE.white, alpha: 0.96 })
-    .stroke({ color, width: 1.4, join: 'round' });
+    .stroke({ color, width: 1.4 * strokeScale, join: 'round' });
 }
 
 function drawDirectionalHubAccent(
@@ -330,6 +346,7 @@ export class FreightOverlay {
   private frozenPhase: number | null = null;
   private exitTagCount = 0;
   private tollBadgeCount = 0;
+  private lineScale = 1;
   private lastCamera: MapCamera | null = null;
   private destroyed = false;
 
@@ -384,6 +401,18 @@ export class FreightOverlay {
   updateScreenLayout(camera: MapCamera): void {
     if (this.destroyed) return;
     this.lastCamera = camera;
+    const zoom = camera.getState().zoom;
+    const nextScale = Math.min(
+      MAX_OVERVIEW_LINE_SCALE,
+      Math.max(1, 0.78 / Math.max(MIN_ZOOM_FOR_SCALE, zoom)),
+    );
+    if (Math.abs(nextScale - this.lineScale) > 0.05) {
+      this.lineScale = nextScale;
+      if (this.cachedCurves.length > 0) {
+        this.redrawStaticLines();
+        this.redrawArrows();
+      }
+    }
     if (this.badges.length === 0) return;
     const { width, height } = camera.getViewport();
     for (const badge of this.badges) {
@@ -395,7 +424,13 @@ export class FreightOverlay {
         screen.y <= height + OFFSCREEN_MARGIN;
       badge.view.visible = vis;
       if (vis) {
-        badge.view.position.set(Math.round(screen.x), Math.round(screen.y + badge.offsetY));
+        const halfW = Math.ceil(badge.view.width / 2);
+        const clampedX = Math.max(
+          halfW + BADGE_VIEWPORT_PAD,
+          Math.min(width - halfW - BADGE_VIEWPORT_PAD, screen.x),
+        );
+        const clampedY = Math.max(16, Math.min(height - 16, screen.y + badge.offsetY));
+        badge.view.position.set(Math.round(clampedX), Math.round(clampedY));
       }
     }
   }
@@ -405,21 +440,30 @@ export class FreightOverlay {
     return (this.elapsedMs % FREIGHT_ARROW_PERIOD_MS) / FREIGHT_ARROW_PERIOD_MS;
   }
 
-  private rebuildFreightGeometry(): void {
+  private redrawStaticLines(): void {
     this.staticLines.clear();
-    this.cachedCurves = [];
-    if (!this.model?.unlocked) return;
-    for (const flow of this.model.flows) {
-      const curve = buildCurveForFlow(this.terrain, flow);
-      this.cachedCurves.push(curve);
-      drawCurveStroke(this.staticLines, curve, 0.86);
+    for (const curve of this.cachedCurves) {
+      drawCurveStroke(this.staticLines, curve, 0.88, this.lineScale);
     }
+  }
+
+  private rebuildFreightGeometry(): void {
+    this.cachedCurves = [];
+    if (!this.model?.unlocked) {
+      this.staticLines.clear();
+      return;
+    }
+    for (const flow of this.model.flows) {
+      this.cachedCurves.push(buildCurveForFlow(this.terrain, flow));
+    }
+    this.redrawStaticLines();
   }
 
   private redrawArrows(): void {
     this.animatedArrows.clear();
     if (this.cachedCurves.length === 0) return;
     const basePhase = this.resolvePhase();
+    const arrowScale = Math.min(MAX_OVERVIEW_LINE_SCALE * 0.88, this.lineScale);
     for (const curve of this.cachedCurves) {
       for (const offset of [0, 0.5] as const) {
         const t = (basePhase + offset) % 1;
@@ -427,8 +471,9 @@ export class FreightOverlay {
         drawChevronAt(
           this.animatedArrows,
           evalQuadBezier(curve, clampedT),
-          curve.arrowSize,
+          curve.arrowSize * arrowScale,
           curve.color,
+          arrowScale,
         );
       }
     }
@@ -492,9 +537,12 @@ export class FreightOverlay {
       .fill({ color: BADGE_PALETTE.goldBright, alpha: 0.16 })
       .stroke({ color: BADGE_PALETTE.gold, width: 2.6 });
 
-    if (hl.flows.length === 0) {
+    if (
+      hl.flows.length === 0 ||
+      hl.hubKey === 'domesticAirport' ||
+      hl.hubKey === 'internationalAirport'
+    ) {
       drawDirectionalHubAccent(this.hubHighlightGraphics, q, hl.hubKey);
-      return;
     }
     for (const flow of hl.flows) {
       const curve = buildCurveForFlow(this.terrain, flow);

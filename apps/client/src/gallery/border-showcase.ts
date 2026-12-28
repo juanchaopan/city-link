@@ -1,5 +1,6 @@
 /** 邻居和线头效果页 14 个场景（B5、D3b、D3c、D4b、D10、G1、G2、G2a、G2b、G2c、G2d、G3、G5、G6）。 */
 
+import { applyDeliveredRegionResult, formatBorderPortKey } from '@city-link/sim';
 import type { Container } from 'pixi.js';
 import { createSubscribePromptOverlay } from '../ui/screens/subscribe-prompt';
 import type { UiLayoutMetrics } from '../ui/screens/types';
@@ -447,6 +448,27 @@ async function buildG2dOrG3Scene(
   return screen.view;
 }
 
+const G5_DELIVERED_RESULT = {
+  regionId: 'r_qinchuan',
+  gameDate: 12,
+  saleRates: { 'consumerGood:2': 880 },
+  byPort: [
+    {
+      portKey: formatBorderPortKey('pair_E', 'highway'),
+      kind: 'highway' as const,
+      pairId: 'pair_E',
+      outboundUnits: 120,
+      inboundUnits: 80,
+      transitUnits: 140,
+      tollAmount: 29_000,
+    },
+  ],
+  mainDestinations: { consumerGood: '北岭' },
+  visitorsShort: 24,
+  visitorsLong: 0,
+  shoppers: 14,
+};
+
 async function buildG5Scene(metrics: UiLayoutMetrics): Promise<Container> {
   const pairE = makeBorderPairFixture('E', {
     ports: {
@@ -455,8 +477,8 @@ async function buildG5Scene(metrics: UiLayoutMetrics): Promise<Container> {
         everConnected: true,
         ourSide: makeTestBorderSide({ head: 'highway', matched: true, state: 'connected' }),
         neighborSide: makeTestBorderSide({ head: 'highway', matched: true, state: 'connected' }),
-        dailyFreight: 0,
-        dailyToll: 0,
+        dailyFreight: 340,
+        dailyToll: 29_000,
       }),
     },
   });
@@ -467,20 +489,15 @@ async function buildG5Scene(metrics: UiLayoutMetrics): Promise<Container> {
     zoom: 0.9,
     seedCity: (state) => {
       seedBorderDistrict(state, { x: 230, y: 122 }, 4800);
-      addHighwayLine(state, [
-        [244, 128],
-        [245, 128],
-        [246, 128],
-        [247, 128],
-        [248, 128],
-        [249, 128],
-        [250, 128],
-        [251, 128],
-        [252, 128],
-        [253, 128],
-        [254, 128],
-        [255, 128],
-      ]);
+      addHighwayLine(
+        state,
+        Array.from({ length: 12 }, (_, i) => [244 + i, 128] as const),
+      );
+      state.tradeDelivered = applyDeliveredRegionResult(
+        state.tradeDelivered,
+        G5_DELIVERED_RESULT,
+        3,
+      );
     },
   });
   screen.openBorderPortById('pair_E', 'highway');

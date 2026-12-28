@@ -15,6 +15,7 @@ import {
   type BuildCategoryId,
   isFacilityPlaceTool,
   isRailStationTool,
+  isTransportHubTool,
 } from '../../game/build-catalog';
 import {
   type BuildController,
@@ -292,7 +293,7 @@ function syncBuildUiFromController(
     rt.mapView &&
     snapshot.mode === 'build' &&
     snapshot.facilityValidHighlightTiles.length === 0 &&
-    (isFacilityPlaceTool(snapshot.activeTool) || isRailStationTool(snapshot.activeTool))
+    isTransportHubTool(snapshot.activeTool)
   ) {
     const prevVersion = snapshot.version;
     rt.buildController.setFacilityHighlightViewport(rt.mapView.getVisibleTileBounds());

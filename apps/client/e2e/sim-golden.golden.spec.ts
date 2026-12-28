@@ -18,9 +18,12 @@ test('跨引擎共用模拟金标准哈希与锁定基线逐位一致', async ({
     return window.__runSimGoldenSuite();
   });
 
-  expect(result.cases).toHaveLength(17);
+  expect(result.cases).toHaveLength(18);
   expect(
     result.cases.some((item) => item.name === 'case17_border_rules_connectivity_deadline'),
+  ).toBe(true);
+  expect(
+    result.cases.some((item) => item.name === 'case18_region_settlement_freight_save_v7'),
   ).toBe(true);
   for (const item of result.cases) {
     expect(item.name.length).toBeGreaterThan(0);
