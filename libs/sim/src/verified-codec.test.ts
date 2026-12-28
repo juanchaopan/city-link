@@ -408,7 +408,7 @@ describe('verified-codec (CTVF v1)', () => {
         fromAnchorY: 10,
         fromWidth: 2,
         fromDepth: 2,
-        clearedForestTiles: Array.from({ length: 65 }, (_, i) => i),
+        clearedForestTiles: Array.from({ length: 129 }, (_, i) => i),
       },
     ];
     expect(() => encodeVerifiedState(tooManyTiles)).toThrow(

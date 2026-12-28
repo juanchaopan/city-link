@@ -6,7 +6,12 @@
  */
 
 import type { SyncBuilding, TaxByClass } from '@city-link/protocol';
-import { formatExportSupplyKey, isMallCategory, isOfficeCategory } from './building-catalog';
+import {
+  formatExportSupplyKey,
+  getCategoryMarketKey,
+  isMallCategory,
+  isOfficeCategory,
+} from './building-catalog';
 import type { MarketCommodityKey } from './building-catalog';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
@@ -238,6 +243,20 @@ export function detectCityChannels(state: CitySimState): CityChannelAvailability
   return ch;
 }
 
+const DOMESTIC_AIRPORT_MARKET_KEYS: ReadonlySet<MarketCommodityKey> = new Set([
+  'highTech',
+  'consumerGood',
+  'officeService',
+]);
+
+function missingChannelForStar3(b: SyncBuilding, ch: CityChannelAvailability): MissingChannelKind {
+  const marketKey = getCategoryMarketKey(b.category);
+  if (marketKey !== null && DOMESTIC_AIRPORT_MARKET_KEYS.has(marketKey)) {
+    return ch.hasDomesticAirport ? 'neighbor' : 'airport';
+  }
+  return ch.hasIntlAirport ? 'neighbor' : 'internationalAirport';
+}
+
 function missingChannelForStar4(b: SyncBuilding, ch: CityChannelAvailability): MissingChannelKind {
   if (isOfficeCategory(b.category)) {
     return ch.hasIntlAirport ? 'neighbor' : 'internationalAirport';
@@ -255,7 +274,7 @@ function resolveMissingChannelWithFlags(
   if (targetStar === 4) return missingChannelForStar4(b, ch);
   if (!ch.hasRiverPort) return 'riverPort';
   if (!ch.hasRail) return 'rail';
-  if (targetStar === 3 && !ch.hasDomesticAirport) return 'airport';
+  if (targetStar === 3) return missingChannelForStar3(b, ch);
   return 'neighbor';
 }
 

@@ -5,6 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
+import { createFreightRoutingContext, findBestExportPath } from './trade-routing';
 import {
   aggregateNationalDemand,
   computeDefaultForeignMarket,
@@ -424,5 +425,230 @@ describe('trade-settlement（三阶货运结算、过路费封顶、水运跨区
     expect(multiNat.r2?.national.consumerGood).toBe(100);
     expect(multiNat.r1?.foreign.consumerGood).toBe(6_000);
     expect(multiNat.r2?.foreign.consumerGood).toBe(18_000);
+  });
+
+  it('C1: 不可达异城对（公路接铁路或中间城铁轨不连通）绝不虚卖蒸发，供应完整进全国/外国且需求保留', () => {
+    // 场景 1：A—B 仅公路，B—C 仅铁路（A 与 C 不可达），A 有国内机场可走全国市场
+    const crossMode = settleRegionTrade(
+      makeBaseInput({
+        cities: [
+          makeCity('a', 's1', {
+            exportSupply: { 'consumerGood:3': 100 },
+            verifiedSupply: { 'consumerGood:3': 100 },
+            connectedPortKeys: ['highway:hw_ab'],
+            facilities: [{ facilityId: 1, subtype: 'domesticAirport' }],
+          }),
+          makeCity('b', 's2', {
+            connectedPortKeys: ['highway:hw_ab', 'rail:rl_bc'],
+          }),
+          makeCity('c', 's3', {
+            unmetDemand: { consumerGood: 100 },
+            connectedPortKeys: ['rail:rl_bc'],
+          }),
+        ],
+        borderPairs: [
+          { pairId: 'hw_ab', kind: 'highway', cityAId: 'a', cityBId: 'b', isGateway: false },
+          { pairId: 'rl_bc', kind: 'rail', cityAId: 'b', cityBId: 'c', isGateway: false },
+        ],
+        nationalDemandShare: { consumerGood: 200 },
+      }),
+    );
+    const cityA = mustCityResult(crossMode.perCity, 'a');
+    expect(getTierRate(cityA, 'consumerGood:3').regionalMilli).toBe(0);
+    expect(getTierRate(cityA, 'consumerGood:3').nationalMilli).toBe(800);
+    expect(crossMode.leftoverDemand.consumerGood).toBe(100);
+
+    // 场景 2：B 内两条不连通铁轨，A 供应 100，B 需求 40，C 需求 100 -> A 仅卖 40 给 B，剩 60 进全国，C 需求完整保留 100
+    const splitRail = settleRegionTrade(
+      makeBaseInput({
+        cities: [
+          makeCity('a', 's1', {
+            exportSupply: { 'highTech:3': 100 },
+            verifiedSupply: { 'highTech:3': 100 },
+            connectedPortKeys: ['rail:rl_ab'],
+            facilities: [{ facilityId: 2, subtype: 'domesticAirport' }],
+          }),
+          makeCity('b', 's2', {
+            unmetDemand: { highTech: 40 },
+            connectedPortKeys: ['rail:rl_ab', 'rail:rl_bc'],
+            throughRoutes: [],
+          }),
+          makeCity('c', 's3', {
+            unmetDemand: { highTech: 100 },
+            connectedPortKeys: ['rail:rl_bc'],
+          }),
+        ],
+        borderPairs: [
+          { pairId: 'rl_ab', kind: 'rail', cityAId: 'a', cityBId: 'b', isGateway: false },
+          { pairId: 'rl_bc', kind: 'rail', cityAId: 'b', cityBId: 'c', isGateway: false },
+        ],
+        nationalDemandShare: { highTech: 200 },
+      }),
+    );
+    const splitA = mustCityResult(splitRail.perCity, 'a');
+    expect(getTierRate(splitA, 'highTech:3').regionalMilli).toBe(400);
+    expect(getTierRate(splitA, 'highTech:3').nationalMilli).toBe(480); // 60 * 80% = 48 -> 480‰
+    expect(splitRail.leftoverDemand.highTech).toBe(100);
+
+    // 场景 3：子集瓶颈公平分配：A—B—C 公路连通，C—D 铁路连通；A=100, B=100, C=10，需求 C=100, D=100
+    const subsetBottle = settleRegionTrade(
+      makeBaseInput({
+        cities: [
+          makeCity('a', 's1', {
+            exportSupply: { 'consumerGood:2': 100 },
+            verifiedSupply: { 'consumerGood:2': 100 },
+            connectedPortKeys: ['highway:hw_ab'],
+          }),
+          makeCity('b', 's2', {
+            exportSupply: { 'consumerGood:2': 100 },
+            verifiedSupply: { 'consumerGood:2': 100 },
+            connectedPortKeys: ['highway:hw_ab', 'highway:hw_bc'],
+            throughRoutes: [
+              {
+                fromPairId: 'hw_ab',
+                fromKind: 'highway',
+                toPairId: 'hw_bc',
+                toKind: 'highway',
+                baseCostBps: 10_000,
+              },
+            ],
+          }),
+          makeCity('c', 's3', {
+            exportSupply: { 'consumerGood:2': 10 },
+            verifiedSupply: { 'consumerGood:2': 10 },
+            unmetDemand: { consumerGood: 100 },
+            connectedPortKeys: ['highway:hw_bc', 'rail:rl_cd'],
+          }),
+          makeCity('d', 's4', {
+            unmetDemand: { consumerGood: 100 },
+            connectedPortKeys: ['rail:rl_cd'],
+          }),
+        ],
+        borderPairs: [
+          { pairId: 'hw_ab', kind: 'highway', cityAId: 'a', cityBId: 'b', isGateway: false },
+          { pairId: 'hw_bc', kind: 'highway', cityAId: 'b', cityBId: 'c', isGateway: false },
+          { pairId: 'rl_cd', kind: 'rail', cityAId: 'c', cityBId: 'd', isGateway: false },
+        ],
+      }),
+    );
+    expect(
+      getTierRate(mustCityResult(subsetBottle.perCity, 'a'), 'consumerGood:2').regionalMilli,
+    ).toBe(500);
+    expect(
+      getTierRate(mustCityResult(subsetBottle.perCity, 'b'), 'consumerGood:2').regionalMilli,
+    ).toBe(500);
+    expect(
+      getTierRate(mustCityResult(subsetBottle.perCity, 'c'), 'consumerGood:2').regionalMilli,
+    ).toBe(1_000);
+    expect(subsetBottle.leftoverDemand.consumerGood).toBe(90);
+  });
+
+  it('C3: 借用他城跨地区陆路口岸出口时 transitUnits 只计 1 次且仅收单次 600 bps 过路费', () => {
+    const cities = [
+      makeCity('a', 's1', {
+        exportSupply: { 'consumerGood:3': 100 },
+        verifiedSupply: { 'consumerGood:3': 100 },
+        connectedPortKeys: ['highway:hw_ab'],
+      }),
+      makeCity('b', 's2', {
+        taxPerGameDay: 10_000_000,
+        connectedPortKeys: ['highway:hw_ab', 'highway:gw_out'],
+        throughRoutes: [
+          {
+            fromPairId: 'hw_ab',
+            fromKind: 'highway',
+            toPairId: 'gw_out',
+            toKind: 'highway',
+            baseCostBps: 10_000,
+            factorMilli: 1_000,
+          },
+        ],
+      }),
+    ];
+    const borderPairs = [
+      { pairId: 'hw_ab', kind: 'highway' as const, cityAId: 'a', cityBId: 'b', isGateway: false },
+      {
+        pairId: 'gw_out',
+        kind: 'highway' as const,
+        cityAId: 'b',
+        cityBId: null,
+        isGateway: true,
+        targetRegionName: '北方地区',
+      },
+    ];
+    const routingCtx = createFreightRoutingContext('r1', cities, borderPairs, []);
+    const path = findBestExportPath(routingCtx, 'a', 'national', 'consumerGood');
+    expect(path).toBeDefined();
+    // 始发 10_000 + B 穿城基础 10_000 + 单次口岸费 600 = 20_600（不含穿城 800 + 口岸 600 重复叠加）
+    expect(path?.totalCostBps).toBe(20_600);
+    expect(path?.hops).toHaveLength(1);
+    expect(path?.hops[0]?.tollRateBps).toBe(600);
+
+    const res = settleRegionTrade(
+      makeBaseInput({
+        cities,
+        borderPairs,
+        nationalDemandShare: { consumerGood: 100 },
+      }),
+    );
+    const hostB = mustCityResult(res.perCity, 'b');
+    const gwPort = hostB.byPort?.find((p) => p.portKey === 'highway:gw_out');
+    expect(gwPort).toBeDefined();
+    expect(gwPort?.pairId).toBe('gw_out');
+    expect(gwPort?.transitUnits).toBe(100);
+    const expectedToll = Math.trunc(
+      (100 * BALANCE_CONFIG_V1.money.freight.unitCargoValue.consumerGood[2] * 600) / 10_000,
+    );
+    expect(gwPort?.tollAmount).toBe(expectedToll);
+    expect(hostB.totalToll).toBe(expectedToll);
+  });
+
+  it('C4: 双向穿城过境跳的 byPort 条目 pairId 与 toPortKey 严格一一对应不串台', () => {
+    const res = settleRegionTrade(
+      makeBaseInput({
+        cities: [
+          makeCity('a', 's1', {
+            exportSupply: { 'consumerGood:2': 50 },
+            verifiedSupply: { 'consumerGood:2': 50 },
+            unmetDemand: { buildingMaterial: 80 },
+            connectedPortKeys: ['highway:hw_left'],
+          }),
+          makeCity('mid', 's2', {
+            taxPerGameDay: 10_000_000,
+            connectedPortKeys: ['highway:hw_left', 'highway:hw_right'],
+            throughRoutes: [
+              {
+                fromPairId: 'hw_left',
+                fromKind: 'highway',
+                toPairId: 'hw_right',
+                toKind: 'highway',
+                baseCostBps: 10_000,
+              },
+            ],
+          }),
+          makeCity('b', 's3', {
+            exportSupply: { 'buildingMaterial:2': 80 },
+            verifiedSupply: { 'buildingMaterial:2': 80 },
+            unmetDemand: { consumerGood: 50 },
+            connectedPortKeys: ['highway:hw_right'],
+          }),
+        ],
+        borderPairs: [
+          { pairId: 'hw_left', kind: 'highway', cityAId: 'a', cityBId: 'mid', isGateway: false },
+          { pairId: 'hw_right', kind: 'highway', cityAId: 'mid', cityBId: 'b', isGateway: false },
+        ],
+      }),
+    );
+    const mid = mustCityResult(res.perCity, 'mid');
+    expect(mid.byPort).toHaveLength(2);
+    for (const metric of mid.byPort ?? []) {
+      expect(metric.portKey).toBe(`${metric.kind}:${metric.pairId ?? ''}`);
+    }
+    const rightPort = mid.byPort?.find((p) => p.pairId === 'hw_right');
+    const leftPort = mid.byPort?.find((p) => p.pairId === 'hw_left');
+    expect(rightPort?.portKey).toBe('highway:hw_right');
+    expect(rightPort?.transitUnits).toBe(50);
+    expect(leftPort?.portKey).toBe('highway:hw_left');
+    expect(leftPort?.transitUnits).toBe(80);
   });
 });

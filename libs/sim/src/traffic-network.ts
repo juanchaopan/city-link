@@ -42,6 +42,10 @@ export interface TrafficNetwork {
   readonly tileLink: Uint32Array;
   /** 这一格离路段 `head` 一头几格。 */
   readonly tilePosition: Uint16Array;
+  /** 每个地面或高架高速公路格所在的高速路段编号加一，0 表示该格无高速。 */
+  readonly highwayTileLink: Uint32Array;
+  /** 这一高速格离对应高速路段 `head` 一头几格。 */
+  readonly highwayTilePosition: Uint16Array;
   /** 路口不堵时的延误（0.01 游戏分），端点为 0。 */
   readonly nodeDelay: Uint16Array;
   /** 路口的日容量（PCU），端点为 0。 */
@@ -311,6 +315,30 @@ function buildTileLookup(
   return lookup;
 }
 
+/** 为地面和高架高速格建路段索引，供高速边界接口作为外部出行起止点接入寻路。 */
+function buildHighwayTileLookup(
+  links: readonly LinkDraft[],
+): Pick<TrafficNetwork, 'highwayTileLink' | 'highwayTilePosition'> {
+  const highwayTileLink = new Uint32Array(SIM_TILE_COUNT);
+  const highwayTilePosition = new Uint16Array(SIM_TILE_COUNT);
+  const recordLayer = (onlyHighwayGrade: boolean): void => {
+    links.forEach(({ layer, grade, tiles }, link) => {
+      if (layer !== ROAD_LAYER_KIND.GROUND_HIGHWAY && layer !== ROAD_LAYER_KIND.ELEVATED_HIGHWAY) {
+        return;
+      }
+      if (onlyHighwayGrade && grade !== ROAD_GRADE_CODE.HIGHWAY) return;
+      tiles.forEach((tile, position) => {
+        if (u32At(highwayTileLink, tile) !== 0) return;
+        highwayTileLink[tile] = link + 1;
+        highwayTilePosition[tile] = position;
+      });
+    });
+  };
+  recordLayer(true);
+  recordLayer(false);
+  return { highwayTileLink, highwayTilePosition };
+}
+
 function buildTilePool(
   links: readonly LinkDraft[],
 ): Pick<TrafficNetwork, 'tileStart' | 'tilePool'> {
@@ -347,6 +375,7 @@ function buildTrafficNetwork(
     linkCapacity: Uint32Array.from(specs, (spec) => spec.lanes * spec.laneDailyCapacityPcu),
     ...buildTilePool(links),
     ...buildTileLookup(state, links),
+    ...buildHighwayTileLookup(links),
     ...buildNodeColumns(state, graph, links, config),
     ...buildArcs(graph.nodeCount, links),
   };
@@ -368,6 +397,24 @@ export function getTrafficNetwork(state: CitySimState, config: BalanceConfig): T
 export function getTileComponent(network: TrafficNetwork, tile: number): number {
   const link = u32At(network.tileLink, tile) - 1;
   return link < 0 ? -1 : i32At(network.graph.nodeComponent, i32At(network.linkFrom, link));
+}
+
+/** 查一个格所在路段与格位；普通地面路优先，未命中且允许高速时回退到地面/高架高速路段。 */
+export function findTileLinkPosition(
+  network: TrafficNetwork,
+  tile: number,
+  allowHighway = false,
+): { readonly link: number; readonly position: number } | undefined {
+  if (tile < 0 || tile >= SIM_TILE_COUNT) return undefined;
+  const normalLink = u32At(network.tileLink, tile) - 1;
+  if (normalLink >= 0) {
+    return { link: normalLink, position: u16At(network.tilePosition, tile) };
+  }
+  if (!allowHighway) return undefined;
+  const hwLink = u32At(network.highwayTileLink, tile) - 1;
+  return hwLink < 0
+    ? undefined
+    : { link: hwLink, position: u16At(network.highwayTilePosition, tile) };
 }
 
 /** 一段路从 `head` 到 `tail` 的全部格子。 */

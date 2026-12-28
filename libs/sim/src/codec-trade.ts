@@ -333,6 +333,12 @@ export function recordRegionResultIntoSaleCapHistory(
       foreignMilli: clampInt(Math.trunc(r.foreignMilli), 0, MAX_RATE_MILLI),
     };
   }
+  if (Object.keys(normalizedRates).length === 0) {
+    return prevHistory.map((entry) => ({
+      gameDate: entry.gameDate,
+      tierSaleRates: { ...entry.tierSaleRates },
+    }));
+  }
   const next = prevHistory
     .filter((entry) => entry.gameDate !== gameDate)
     .map((entry) => ({

@@ -82,6 +82,7 @@ export interface FacilityVerifyContext {
   readonly zoneGrid: Uint8Array;
   readonly existingBuildings: readonly SyncBuilding[];
   readonly levelIdx: number;
+  readonly isBaselineRebuild?: boolean;
   readonly cityClimate: Climate | undefined;
   readonly terrain: SimTerrainView | undefined;
   readonly terrainBatchCache?: FacilityTerrainBatchCache;
@@ -282,13 +283,35 @@ function checkCatalogMetadata(
   return true;
 }
 
+interface FacilityUpsertChange {
+  readonly prev: SyncFacilityObject | undefined;
+  readonly mutation: FacilityMutationKind;
+}
+
+function needsRoadAdjacencyCheck(
+  spec: FacilitySpec,
+  change: FacilityUpsertChange,
+  ctx: FacilityVerifyContext,
+): boolean {
+  if (!spec.requiresRoadAdjacency || ctx.isBaselineRebuild) return false;
+  if (
+    change.mutation === 'new' ||
+    change.mutation === 'morphed' ||
+    change.mutation === 'replace_kind'
+  ) {
+    return true;
+  }
+  return change.mutation === 'upgrade' && change.prev?.status !== 'upgrading';
+}
+
 function checkCatalogTerrainAndEmptyLand(
   raw: SyncFacilityObject,
   spec: FacilitySpec,
+  change: FacilityUpsertChange,
   ctx: FacilityVerifyContext,
   clips: FacilityClipSink,
 ): boolean {
-  if (spec.requiresRoadAdjacency && !hasAdjacentNormalRoad(ctx.roadsMap, raw)) {
+  if (needsRoadAdjacencyCheck(spec, change, ctx) && !hasAdjacentNormalRoad(ctx.roadsMap, raw)) {
     clips.add('FACILITY_TERRAIN_INVALID');
     return false;
   }
@@ -310,12 +333,13 @@ function checkCatalogTerrainAndEmptyLand(
 function checkCatalogFacilitySpec(
   raw: SyncFacilityObject,
   spec: FacilitySpec,
+  change: FacilityUpsertChange,
   ctx: FacilityVerifyContext,
   clips: FacilityClipSink,
 ): boolean {
   return (
     checkCatalogMetadata(raw, spec, ctx, clips) &&
-    checkCatalogTerrainAndEmptyLand(raw, spec, ctx, clips)
+    checkCatalogTerrainAndEmptyLand(raw, spec, change, ctx, clips)
   );
 }
 
@@ -327,6 +351,13 @@ function isLockedInterchange(raw: SyncFacilityObject, levelIdx: number): boolean
   );
 }
 
+function exceedsCityFacilityCap(
+  prev: SyncFacilityObject | undefined,
+  ctx: FacilityVerifyContext,
+): boolean {
+  return prev === undefined && ctx.objectsMap.size >= MAX_FACILITIES_PER_CITY;
+}
+
 /**
  * 校验设施上报是否满足白名单、数量上限、解锁等级、配置占地、奖励建筑唯一性与气候互斥，
  * 以及（传入地形时）地形与中央公园纯空地条件；拒绝时向 `clips` 写入精确审计码。
@@ -335,24 +366,29 @@ export function validateFacilityUpsertAllowed(
   raw: SyncFacilityObject,
   ctx: FacilityVerifyContext,
   clips: FacilityClipSink,
+  mutation?: FacilityMutationKind,
 ): boolean {
-  if (!isKnownFacility(raw, ctx.config) || !isFacilityFootprintInBounds(raw)) {
+  const prev = ctx.objectsMap.get(raw.id);
+  if (
+    !isKnownFacility(raw, ctx.config) ||
+    !isFacilityFootprintInBounds(raw) ||
+    exceedsCityFacilityCap(prev, ctx)
+  ) {
     clips.add('FACILITY_REJECTED');
     return false;
   }
-  if (!ctx.objectsMap.has(raw.id) && ctx.objectsMap.size >= MAX_FACILITIES_PER_CITY) {
-    clips.add('FACILITY_REJECTED');
-    return false;
-  }
+  const change: FacilityUpsertChange = {
+    prev,
+    mutation: mutation ?? classifyFacilityMutation(raw, prev, ctx.config),
+  };
   const spec = getFacilitySpec(raw.kind, raw.subtype, raw.level, ctx.config);
-  if (spec && !checkCatalogFacilitySpec(raw, spec, ctx, clips)) {
+  if (spec && !checkCatalogFacilitySpec(raw, spec, change, ctx, clips)) {
     return false;
   }
-  if (hasOtherFacilityInRect(ctx.objectsMap, raw, ctx.facilityOccupancy)) {
-    clips.add('FACILITY_REJECTED');
-    return false;
-  }
-  if (!spec && isLockedInterchange(raw, ctx.levelIdx)) {
+  if (
+    hasOtherFacilityInRect(ctx.objectsMap, raw, ctx.facilityOccupancy) ||
+    (!spec && isLockedInterchange(raw, ctx.levelIdx))
+  ) {
     clips.add('FACILITY_REJECTED');
     return false;
   }
@@ -497,7 +533,7 @@ function computeBaselineAirportUpgradeMaxCost(
   const nextArea = target?.footprint ? target.footprint.width * target.footprint.depth : prevArea;
   return {
     maxUpgradeCost: target ? Math.max(0, target.buildCost - prevCost) : 0,
-    maxExpansionTiles: Math.max(0, nextArea - prevArea),
+    maxExpansionTiles: Math.max(0, nextArea - 1),
   };
 }
 

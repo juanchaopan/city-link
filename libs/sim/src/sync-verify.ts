@@ -36,7 +36,12 @@ import type { SyncAuditClip } from './sync-verify-types';
 import { countWaivedZoneForestTiles, settleWaivedZoneForest } from './sync-zone-forest-waiver';
 import type { SimTerrainView } from './terrain-view';
 import { createEmptyVerifiedState } from './verified-codec';
-import type { VerifiedCityState, VerifiedPort, VerifiedSaleCaps } from './verified-codec';
+import type {
+  VerifiedCityState,
+  VerifiedPort,
+  VerifiedSaleCapHistoryEntry,
+  VerifiedSaleCaps,
+} from './verified-codec';
 
 export { decayByHalfLife } from './fixed-math';
 export type { TaxRateByClass } from './codec-sections';
@@ -145,6 +150,7 @@ export interface VerifyBaselineRebuildInput {
   serverNow: number;
   existingPorts?: readonly VerifiedPort[];
   existingSaleCaps?: VerifiedSaleCaps;
+  existingSaleCapHistory?: readonly VerifiedSaleCapHistoryEntry[];
   existingClearedForestRuns?: readonly ClearedForestRun[];
   existingPaidForestCredit?: number;
   /** 服务端已执行广告记录的工程加速秒数映射（constructionId -> speedupSec）。 */
@@ -679,6 +685,12 @@ function createBaselineSeedState(
       ratesMilli: { ...input.existingSaleCaps.ratesMilli },
       latestRegionGameDate: input.existingSaleCaps.latestRegionGameDate,
     };
+  }
+  if (input.existingSaleCapHistory) {
+    baseState.saleCapHistory = input.existingSaleCapHistory.map((entry) => ({
+      gameDate: entry.gameDate,
+      tierSaleRates: { ...entry.tierSaleRates },
+    }));
   }
   if (input.existingClearedForestRuns) {
     baseState.clearedForestRuns = input.existingClearedForestRuns.map((run) => ({ ...run }));

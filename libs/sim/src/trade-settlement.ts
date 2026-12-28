@@ -21,6 +21,7 @@ import type { BalanceConfig } from './config/types';
 import { clampInt, floorDiv, mulDivFloor } from './fixed-math';
 import { MARKET_COMMODITY_KEYS } from './local-market';
 import { apportionLargestRemainder } from './sim-helpers';
+import { buildRegionalReachabilityMatrix, matchGeneralRegionalFlows } from './trade-flow-match';
 import {
   createFreightRoutingContext,
   findBestExportPath,
@@ -484,7 +485,8 @@ function listSortedBuyersForSeller(
   for (let j = 0; j < compIds.length; j++) {
     if (j === sIdx || (remDem[j] ?? 0) <= 0) continue;
     const path = findBestRegionalPath(ctx, sellerId, compIds[j] ?? '');
-    order.push({ bIdx: j, cost: path?.totalCostBps ?? 0x3fff_ffff });
+    if (!path) continue;
+    order.push({ bIdx: j, cost: path.totalCostBps });
   }
   order.sort((a, b) => a.cost - b.cost || a.bIdx - b.bIdx);
   return order.map((o) => o.bIdx);
@@ -610,22 +612,45 @@ function deductAndRecordSellerRegionalSales(
     readonly sellerId: string;
     readonly buyerFlows: readonly { readonly buyerId: string; readonly units: number }[];
   },
-): void {
-  const totalSold = sale.buyerFlows.reduce((sum, item) => sum + item.units, 0);
-  if (totalSold <= 0) return;
-  const remByStar = deductSellerStarSupplies(remSupplyByCity, sale.sellerId, sale.cat, totalSold);
+): number {
+  const routed: { readonly path: ResolvedFreightPath; readonly units: number }[] = [];
+  let totalSold = 0;
   for (const bf of sale.buyerFlows) {
+    if (bf.units <= 0) continue;
     const path = findBestRegionalPath(ctx, sale.sellerId, bf.buyerId);
-    if (path) {
-      recordBuyerFlowStars(
-        ctx,
-        accums,
-        path,
-        { sellerId: sale.sellerId, cat: sale.cat, units: bf.units },
-        remByStar,
-      );
-    }
+    if (!path) continue;
+    routed.push({ path, units: bf.units });
+    totalSold += bf.units;
   }
+  if (totalSold <= 0) return 0;
+  const remByStar = deductSellerStarSupplies(remSupplyByCity, sale.sellerId, sale.cat, totalSold);
+  for (const item of routed) {
+    recordBuyerFlowStars(
+      ctx,
+      accums,
+      item.path,
+      { sellerId: sale.sellerId, cat: sale.cat, units: item.units },
+      remByStar,
+    );
+  }
+  return totalSold;
+}
+
+function matchCompleteComponentFlows(
+  compIds: readonly string[],
+  sup: readonly number[],
+  dem: readonly number[],
+  ctx: FreightRoutingContext,
+): readonly { readonly sellerIdx: number; readonly buyerIdx: number; readonly units: number }[] {
+  const totalSup = sup.reduce((a, b) => a + b, 0);
+  const totalDem = dem.reduce((a, b) => a + b, 0);
+  const sellerCaps = compIds.map((_, i) => Math.min(sup[i] ?? 0, totalDem - (dem[i] ?? 0)));
+  const targetSell = computeWaterFilledQuotas(sup, sellerCaps, Math.min(totalSup, totalDem));
+  const totalSold = targetSell.reduce((a, b) => a + b, 0);
+  if (totalSold <= 0) return [];
+  const buyerCaps = compIds.map((_, j) => Math.min(dem[j] ?? 0, totalSold - (targetSell[j] ?? 0)));
+  const targetDem = computeWaterFilledQuotas(dem, buyerCaps, totalSold);
+  return matchNoSelfTradeFlows(compIds, targetSell, targetDem, ctx);
 }
 
 function settleComponentCategory(
@@ -645,27 +670,22 @@ function settleComponentCategory(
   const totalSup = sup.reduce((a, b) => a + b, 0);
   if (totalSup <= 0) return totalDem;
 
-  const sellerCaps = compIds.map((_, i) => Math.min(sup[i] ?? 0, totalDem - (dem[i] ?? 0)));
-  const targetSell = computeWaterFilledQuotas(sup, sellerCaps, Math.min(totalSup, totalDem));
-  const totalSold = targetSell.reduce((a, b) => a + b, 0);
-  if (totalSold <= 0) return totalDem;
-
-  const buyerCaps = compIds.map((_, j) => Math.min(dem[j] ?? 0, totalSold - (targetSell[j] ?? 0)));
-  const targetDem = computeWaterFilledQuotas(dem, buyerCaps, totalSold);
-  const flows = matchNoSelfTradeFlows(compIds, targetSell, targetDem, ctx);
+  const matrix = buildRegionalReachabilityMatrix(compIds, ctx);
+  const flows = matrix.hasUnreachablePair
+    ? matchGeneralRegionalFlows(sup, dem, matrix)
+    : matchCompleteComponentFlows(compIds, sup, dem, ctx);
 
   const bySeller = new Map<string, { buyerId: string; units: number }[]>();
-  let actualTotalSold = 0;
   for (const f of flows) {
     const sId = compIds[f.sellerIdx] ?? '';
     const bId = compIds[f.buyerIdx] ?? '';
-    actualTotalSold += f.units;
     const list = bySeller.get(sId);
     if (list) list.push({ buyerId: bId, units: f.units });
     else bySeller.set(sId, [{ buyerId: bId, units: f.units }]);
   }
+  let actualTotalSold = 0;
   for (const [sellerId, list] of bySeller) {
-    deductAndRecordSellerRegionalSales(ctx, accums, remSupplyByCity, {
+    actualTotalSold += deductAndRecordSellerRegionalSales(ctx, accums, remSupplyByCity, {
       cat,
       sellerId,
       buyerFlows: list,

@@ -562,6 +562,7 @@ async function computeBaselineRebuildBatch(
     serverNow,
     existingPorts: prevVerified.ports,
     existingSaleCaps: prevVerified.saleCaps,
+    existingSaleCapHistory: prevVerified.saleCapHistory,
     existingClearedForestRuns: prevVerified.clearedForestRuns,
     existingPaidForestCredit: prevVerified.paidForestCredit,
     adSpeedups,

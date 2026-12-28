@@ -1431,6 +1431,22 @@ function restoreFacilityUndoSnapshots(
   }
 }
 
+function hasDemolishUndoHubConflict(state: CitySimState, undoRecord: FacilityUndoRecord): boolean {
+  if (undoRecord.actionKind !== 'demolish_facility') return false;
+  for (const snap of undoRecord.facilitySnapshots) {
+    const prev = snap.previous;
+    if (!snap.existed || prev?.kind !== 'transport_facility') continue;
+    const hubKey = normalizeTransportHubSubtype(prev.subtype, prev.level);
+    const group = hubKey ? getTransportHubUniqueGroup(hubKey) : undefined;
+    if (!group) continue;
+    const existing = findExistingHubInGroup(state, group);
+    if (existing && existing.id !== prev.id) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** 10 秒全额撤销设施建造、换等级/换种类、公园/垃圾刷子或设施拆除。 */
 export function undoFacilityAction(
   state: CitySimState,
@@ -1443,6 +1459,9 @@ export function undoFacilityAction(
     !undoRecord.createdConstructionIds.every((id) => state.constructions.has(id))
   ) {
     return { ok: false, errorCode: 'UNDO_NOT_APPLICABLE' };
+  }
+  if (hasDemolishUndoHubConflict(state, undoRecord)) {
+    return { ok: false, errorCode: 'HUB_LIMIT_REACHED' };
   }
 
   const syncDelta = createEmptyDelta();

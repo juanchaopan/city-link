@@ -43,7 +43,7 @@ import {
 import type { ClipCollector } from './sync-verify-types';
 import type { SimTerrainView } from './terrain-view';
 
-const MAX_ROLLBACK_CLEARED_FOREST_TILES = 64;
+const MAX_ROLLBACK_CLEARED_FOREST_TILES = 128;
 
 /** 换厂或升级前后的规格，取消时用来退回原样。 */
 export interface VerifiedFacilityUpgradeMeta {
@@ -313,7 +313,7 @@ export function applyFacilityChanges(
       continue;
     }
     if (!tryReserveBrushTileBudget(raw, brushBudget, clips)) continue;
-    if (!validateFacilityUpsertAllowed(raw, verifyCtx, clips)) continue;
+    if (!validateFacilityUpsertAllowed(raw, verifyCtx, clips, mutation)) continue;
     if (!isStationUpsertAllowed(raw, prev, mutation, stationCtx, clips)) continue;
     const outcome = verifySingleFacility(
       raw,

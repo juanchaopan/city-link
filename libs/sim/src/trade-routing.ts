@@ -266,7 +266,7 @@ function addLandThroughEdgesForCity(
         tollRateBps,
         recordTransitFlow: true,
         portKind: graph.kind,
-        pairId: r.fromPairId,
+        pairId: r.toPairId,
       },
     });
     graph.adj[nodeB]?.push({
@@ -280,7 +280,7 @@ function addLandThroughEdgesForCity(
         tollRateBps,
         recordTransitFlow: true,
         portKind: graph.kind,
-        pairId: r.toPairId,
+        pairId: r.fromPairId,
       },
     });
   }
@@ -939,6 +939,72 @@ function buildOwnGatewayPath(
   };
 }
 
+function mergeBorrowedGatewayHostHop(
+  path: ResolvedFreightPath,
+  hostCityId: string,
+  bp: SettlementBorderPairInput,
+  portKey: string,
+  gwTollBps: number,
+): ResolvedFreightPath {
+  const hops = [...path.hops];
+  const lastIdx = hops.length - 1;
+  const lastHop = lastIdx >= 0 ? hops[lastIdx] : undefined;
+  if (lastHop?.cityId === hostCityId && lastHop.toPortKey === portKey) {
+    hops[lastIdx] = {
+      ...lastHop,
+      tollRateBps: gwTollBps,
+      portKind: bp.kind,
+      pairId: bp.pairId,
+    };
+    return {
+      ...path,
+      totalCostBps: path.totalCostBps - lastHop.tollRateBps + gwTollBps,
+      hops,
+    };
+  }
+  hops.push({
+    cityId: hostCityId,
+    fromPortKey: portKey,
+    toPortKey: portKey,
+    mode: bp.kind,
+    tollRateBps: gwTollBps,
+    recordTransitFlow: false,
+    portKind: bp.kind,
+    pairId: bp.pairId,
+  });
+  return {
+    ...path,
+    totalCostBps: path.totalCostBps + gwTollBps,
+    hops,
+  };
+}
+
+function evaluateBorrowedGatewayPath(
+  ctx: FreightRoutingContext,
+  seller: SettlementCityInput,
+  host: SettlementCityInput,
+  bp: SettlementBorderPairInput,
+  portKey: string,
+): ResolvedFreightPath | undefined {
+  const graph = bp.kind === 'rail' ? ctx.railGraph : ctx.highwayGraph;
+  const gwNodeId = graph.nodeByCityPort.get(cityPortMapKey(host.cityId, portKey));
+  if (gwNodeId === undefined) return undefined;
+  const basePath = reconstructLandPath(graph, getLandSearch(ctx, bp.kind, seller), gwNodeId, 0, {
+    retainBps: BPS_SCALE,
+    modePriority: MODE_PRIORITY[bp.kind] ?? 1,
+    tieKey: `gw:${bp.kind}:${seller.cityId}:${host.cityId}:${portKey}`,
+    ...(bp.targetRegionName ? { targetRegionName: bp.targetRegionName } : {}),
+  });
+  if (!basePath) return undefined;
+  return mergeBorrowedGatewayHostHop(
+    basePath,
+    host.cityId,
+    bp,
+    portKey,
+    ctx.config.money.freight.tollRateBps.exportGateway,
+  );
+}
+
 function evaluateGatewayExportCandidate(
   ctx: FreightRoutingContext,
   seller: SettlementCityInput,
@@ -948,29 +1014,11 @@ function evaluateGatewayExportCandidate(
   if (!host) return undefined;
   const portKey = formatBorderPortKey(bp.pairId, bp.kind);
   if (host.cityId === seller.cityId) {
-    const connected = ctx.connectedSetsByCity.get(host.cityId)?.has(portKey) ?? false;
-    return connected ? buildOwnGatewayPath(seller, bp, portKey) : undefined;
+    return ctx.connectedSetsByCity.get(host.cityId)?.has(portKey)
+      ? buildOwnGatewayPath(seller, bp, portKey)
+      : undefined;
   }
-  const graph = bp.kind === 'rail' ? ctx.railGraph : ctx.highwayGraph;
-  const gwNodeId = graph.nodeByCityPort.get(cityPortMapKey(host.cityId, portKey));
-  if (gwNodeId === undefined) return undefined;
-  const gwTollBps = ctx.config.money.freight.tollRateBps.exportGateway;
-  return reconstructLandPath(graph, getLandSearch(ctx, bp.kind, seller), gwNodeId, gwTollBps, {
-    retainBps: BPS_SCALE,
-    modePriority: MODE_PRIORITY[bp.kind] ?? 1,
-    tieKey: `gw:${bp.kind}:${seller.cityId}:${host.cityId}:${portKey}`,
-    extraHop: {
-      cityId: host.cityId,
-      fromPortKey: portKey,
-      toPortKey: portKey,
-      mode: bp.kind,
-      tollRateBps: gwTollBps,
-      recordTransitFlow: false,
-      portKind: bp.kind,
-      pairId: bp.pairId,
-    },
-    ...(bp.targetRegionName ? { targetRegionName: bp.targetRegionName } : {}),
-  });
+  return evaluateBorrowedGatewayPath(ctx, seller, host, bp, portKey);
 }
 
 function listHostExportHubs(host: SettlementCityInput): SettlementHubFacility[] {

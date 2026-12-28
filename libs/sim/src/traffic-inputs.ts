@@ -8,7 +8,7 @@ import type { RowsByHome } from './traffic-commuters';
 import { prepareHouseholdDemand } from './traffic-demand';
 import type { HouseholdDemand, TripPlace } from './traffic-demand';
 import { getTrafficNetwork } from './traffic-network';
-import { makeDoor, prepareTrafficPlaces } from './traffic-places';
+import { makeDoor, makeExternalDoor, prepareTrafficPlaces } from './traffic-places';
 import type { TrafficPlaces } from './traffic-places';
 import type { TrafficSteps } from './traffic-steps';
 
@@ -72,7 +72,7 @@ export class TrafficInputs {
     this.demand = demand;
     const placeAt = (tile: number): TripPlace => ({
       objectId: 0,
-      door: makeDoor(places.network, tile),
+      door: makeExternalDoor(places.network, tile),
     });
     this.externalRoutes = externalTrips.map(({ fromTile, toTile, trips }) => ({
       from: placeAt(fromTile),

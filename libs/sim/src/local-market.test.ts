@@ -288,6 +288,63 @@ describe('local-market', () => {
     expect(getBuildingMissingChannel(state, office3, 2)).toBe('neighbor');
   });
 
+  it('E2 缺失通道对 3★ 工业品与农业跳过国内机场推荐国际机场，对消费品/高科技/办公仍推荐国内机场', () => {
+    const state = createCitySimState({ level: 9 });
+    upsertFacility(state, makeFacility(40, 'transport_facility', 'riverPort'));
+    upsertFacility(state, makeFacility(41, 'transport_facility', 'railFreightStation'));
+
+    const indGood3 = makeBuilding({
+      id: 50,
+      type: 'industrial',
+      category: 'industrialGood',
+      stars: 3,
+    });
+    const agri3 = makeBuilding({
+      id: 51,
+      type: 'agricultural',
+      category: 'orchard',
+      stars: 3,
+    });
+    const consumer3 = makeBuilding({
+      id: 52,
+      type: 'industrial',
+      category: 'consumerGood',
+      stars: 3,
+    });
+    const highTech3 = makeBuilding({
+      id: 53,
+      type: 'industrial',
+      category: 'highTech',
+      stars: 3,
+    });
+    const office3 = makeBuilding({
+      id: 54,
+      type: 'commercial',
+      category: 'fintech',
+      stars: 3,
+    });
+
+    // 已有码头与铁路、无任何机场：工业品与农业推荐国际机场，消费品/高科技/办公推荐国内机场
+    expect(getBuildingMissingChannel(state, indGood3, 2)).toBe('internationalAirport');
+    expect(getBuildingMissingChannel(state, agri3, 2)).toBe('internationalAirport');
+    expect(getBuildingMissingChannel(state, consumer3, 2)).toBe('airport');
+    expect(getBuildingMissingChannel(state, highTech3, 2)).toBe('airport');
+    expect(getBuildingMissingChannel(state, office3, 2)).toBe('airport');
+
+    // 建国内机场后：消费品/高科技/办公满足通道转 neighbor，工业品与农业仍需国际机场
+    upsertFacility(state, makeFacility(42, 'transport_facility', 'domesticAirport'));
+    expect(getBuildingMissingChannel(state, consumer3, 2)).toBe('neighbor');
+    expect(getBuildingMissingChannel(state, highTech3, 2)).toBe('neighbor');
+    expect(getBuildingMissingChannel(state, office3, 2)).toBe('neighbor');
+    expect(getBuildingMissingChannel(state, indGood3, 2)).toBe('internationalAirport');
+    expect(getBuildingMissingChannel(state, agri3, 2)).toBe('internationalAirport');
+
+    // 建国际机场后：全部满足转 neighbor
+    upsertFacility(state, makeFacility(43, 'transport_facility', 'internationalAirport'));
+    expect(getBuildingMissingChannel(state, indGood3, 2)).toBe('neighbor');
+    expect(getBuildingMissingChannel(state, agri3, 2)).toBe('neighbor');
+  });
+
   it('搬空中的楼宇人口和税收随时间线性减少，且不会重复折减', () => {
     const state = createCitySimState({ level: 2 });
     upsertBuilding(

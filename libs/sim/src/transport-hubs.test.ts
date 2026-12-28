@@ -28,10 +28,14 @@ import {
   upsertBuilding,
   upsertFacility,
 } from './sim-state';
-import { verifySyncBatch } from './sync-verify';
+import { verifyBaselineRebuild, verifySyncBatch } from './sync-verify';
 import { isCoastalTerrain, isNavigableRiverAt, TERRAIN_SURFACE, tileIndexOf } from './terrain-view';
 import type { SimTerrainView } from './terrain-view';
-import { createEmptyVerifiedState } from './verified-codec';
+import {
+  createEmptyVerifiedState,
+  decodeVerifiedState,
+  encodeVerifiedState,
+} from './verified-codec';
 
 function paintSeaEdge(surface: Uint8Array, size: number): void {
   for (let y = 0; y < size; y++) {
@@ -39,6 +43,19 @@ function paintSeaEdge(surface: Uint8Array, size: number): void {
       surface[tileIndexOf(x, y, size)] = TERRAIN_SURFACE.SEA;
     }
   }
+}
+
+function paintOffsetAirportForest(terrain: SimTerrainView, targetCount: number): number[] {
+  const forestTiles: number[] = [];
+  for (let y = 65; y < 73 && forestTiles.length < targetCount; y++) {
+    for (let x = 67; x < 77 && forestTiles.length < targetCount; x++) {
+      if (x === 67 && y === 65) continue;
+      const idx = tileIndexOf(x, y);
+      terrain.surface[idx] = TERRAIN_SURFACE.FOREST;
+      forestTiles.push(idx);
+    }
+  }
+  return forestTiles;
 }
 
 function createHubTerrain(
@@ -631,5 +648,517 @@ describe('交通枢纽设施目录、建造、覆盖升级与同步核验', () =
     expect(upRes.nextVerifiedState.facilityUpgradeRollbacks[0]?.fromSubtype).toBe(
       'domesticAirport',
     );
+  });
+
+  it('C6: 拆掉枢纽旁普通路后，基线重建、升级完工与拆除上报均放行，新建无路枢纽仍被拒绝', () => {
+    const terrain = createHubTerrain({ coastal: false, seaEdge: false });
+    const baseMeta = {
+      level: 10,
+      xp: 0,
+      money: 200_000_000,
+      creditsApplied: 0,
+      lastSyncAt: 90_000,
+      taxByClass: {
+        residential: 'normal' as const,
+        commercial: 'normal' as const,
+        industrial: 'normal' as const,
+        agricultural: 'normal' as const,
+      },
+      budgetByService: {
+        police: 'normal' as const,
+        fire: 'normal' as const,
+        hospital: 'normal' as const,
+        school: 'normal' as const,
+      },
+      verifiedTaxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+      verifiedHoursMilli: 0,
+      isBot: false,
+    };
+
+    const emptyChanges = {
+      zonePatches: [],
+      buildingsUpsert: [],
+      buildingsRemove: [],
+      roadsUpsert: [],
+      roadsRemove: [],
+      railsUpsert: [],
+      railsRemove: [],
+      objectsUpsert: [] as SyncFacilityObject[],
+      objectsRemove: [],
+      constructionsUpsert: [] as CitySyncRequest['changes']['constructionsUpsert'],
+      constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
+      clearedForestTiles: 0,
+      opLogCount: 1,
+      opLogDigest: 'd',
+    };
+
+    const domAirport: SyncFacilityObject = {
+      id: 60,
+      kind: 'transport_facility',
+      subtype: 'domesticAirport',
+      level: 1,
+      anchorX: 60,
+      anchorY: 60,
+      width: 8,
+      depth: 6,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 7_200_000,
+    };
+
+    // (a) 拆路后基线重建保留枢纽
+    const rebuildRes = verifyBaselineRebuild({
+      rebuild: {
+        saveHash: 'h1',
+        creditsApplied: 0,
+        fullChanges: { ...emptyChanges, objectsUpsert: [domAirport] },
+      },
+      expectedSaveHash: 'h1',
+      saveMoney: 10_000_000,
+      cityMeta: { level: 10, budgetByService: baseMeta.budgetByService },
+      unappliedCredits: [],
+      nextSyncSeq: 2,
+      serverNow: 20_000_000,
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(rebuildRes.ok).toBe(true);
+    if (!rebuildRes.ok) return;
+    expect(rebuildRes.verifiedState.objects).toHaveLength(1);
+    expect(rebuildRes.verifiedState.objects[0]?.subtype).toBe('domesticAirport');
+
+    // (b) 拆路后，已处于 upgrading 的机场升级完工上报 active 通过
+    const upgradingVerified = createEmptyVerifiedState();
+    upgradingVerified.objects = [{ ...domAirport, status: 'upgrading', startedAt: 10_000_000 }];
+    upgradingVerified.constructions = [
+      {
+        id: 61,
+        objectId: 60,
+        kind: 'upgrade',
+        fromLevel: 1,
+        toLevel: 2,
+        paid: 30_000_000,
+        startedAt: 10_000_000,
+        finishAt: 10_000_000 + 14_400_000,
+        undoUntil: 10_010_000,
+      },
+    ];
+    const finishNow = 10_000_000 + 14_400_000 + 1_000;
+    const finishRes = verifySyncBatch({
+      verifiedState: upgradingVerified,
+      cityMeta: { ...baseMeta, lastSyncAt: finishNow - 10_000 },
+      request: {
+        protocolVersion: 11,
+        action: 'city.sync',
+        cityId: 'c1',
+        batchId: 'b_fin',
+        partIndex: 1,
+        partCount: 1,
+        sessionId: 's1',
+        syncSeq: 1,
+        configVersion: 1,
+        clientSentAt: finishNow,
+        moneyDelta: 0,
+        taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+        expenseReported: 0,
+        xpDelta: 0,
+        creditsApplied: 0,
+        changes: {
+          ...emptyChanges,
+          objectsUpsert: [
+            {
+              id: 60,
+              kind: 'transport_facility',
+              subtype: 'internationalAirport',
+              level: 2,
+              anchorX: 60,
+              anchorY: 60,
+              width: 10,
+              depth: 8,
+              status: 'active',
+              startedAt: 10_000_000,
+              finishAt: 10_000_000 + 14_400_000,
+            },
+          ],
+        },
+        summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
+      },
+      serverNow: finishNow,
+      newlyAppliedCredits: [],
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(finishRes.audit.reasons).not.toContain('FACILITY_TERRAIN_INVALID');
+    expect(finishRes.nextVerifiedState.objects[0]).toMatchObject({
+      id: 60,
+      subtype: 'internationalAirport',
+      status: 'active',
+    });
+
+    // (c) 拆路后拆除枢纽上报 demolishing 通过
+    const activeIntl = finishRes.nextVerifiedState.objects[0];
+    expect(activeIntl).toBeDefined();
+    if (!activeIntl) return;
+    const demoRes = verifySyncBatch({
+      verifiedState: finishRes.nextVerifiedState,
+      cityMeta: { ...baseMeta, lastSyncAt: finishNow },
+      request: {
+        protocolVersion: 11,
+        action: 'city.sync',
+        cityId: 'c1',
+        batchId: 'b_demo',
+        partIndex: 1,
+        partCount: 1,
+        sessionId: 's1',
+        syncSeq: 2,
+        configVersion: 1,
+        clientSentAt: finishNow + 5_000,
+        moneyDelta: 0,
+        taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+        expenseReported: 0,
+        xpDelta: 0,
+        creditsApplied: 0,
+        changes: {
+          ...emptyChanges,
+          objectsUpsert: [{ ...activeIntl, status: 'demolishing' }],
+        },
+        summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
+      },
+      serverNow: finishNow + 5_000,
+      newlyAppliedCredits: [],
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(demoRes.audit.reasons).not.toContain('FACILITY_TERRAIN_INVALID');
+    expect(demoRes.nextVerifiedState.objects[0]?.status).toBe('demolishing');
+
+    // (d) 新建无路枢纽仍被拒绝
+    const newNoRoadRes = verifySyncBatch({
+      verifiedState: createEmptyVerifiedState(),
+      cityMeta: baseMeta,
+      request: {
+        protocolVersion: 11,
+        action: 'city.sync',
+        cityId: 'c1',
+        batchId: 'b_new_bad',
+        partIndex: 1,
+        partCount: 1,
+        sessionId: 's1',
+        syncSeq: 1,
+        configVersion: 1,
+        clientSentAt: 100_000,
+        moneyDelta: -18_000_000,
+        taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+        expenseReported: 18_000_000,
+        xpDelta: 0,
+        creditsApplied: 0,
+        changes: {
+          ...emptyChanges,
+          objectsUpsert: [
+            {
+              ...domAirport,
+              id: 70,
+              status: 'constructing',
+              startedAt: 100_000,
+              finishAt: 100_000 + 7_200_000,
+            },
+          ],
+        },
+        summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
+      },
+      serverNow: 100_000,
+      newlyAppliedCredits: [],
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(newNoRoadRes.audit.reasons).toContain('FACILITY_TERRAIN_INVALID');
+    expect(newNoRoadRes.nextVerifiedState.objects).toHaveLength(0);
+  });
+
+  it('C16: 错位覆盖 1 格且新清 75 格森林的国际机场升级在 CTVF 段 13、取消回滚与基线重建中均完整无截断', () => {
+    const terrain = createHubTerrain({ coastal: false, seaEdge: false });
+    // 国内机场占 (60..67, 60..65)，错位国际机场占 (67..76, 65..72)，仅在 (67, 65) 重叠 1 格，新占 79 格中涂 75 格森林
+    const forestTiles = paintOffsetAirportForest(terrain, 75);
+    expect(forestTiles).toHaveLength(75);
+
+    const roadTiles = Array.from({ length: 20 }, (_, i) => tileIndexOf(60 + i, 59));
+    const roadTilesSouth = Array.from({ length: 15 }, (_, i) => tileIndexOf(67 + i, 73));
+    const domFac: SyncFacilityObject = {
+      id: 60,
+      kind: 'transport_facility',
+      subtype: 'domesticAirport',
+      level: 1,
+      anchorX: 60,
+      anchorY: 60,
+      width: 8,
+      depth: 6,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 7_200_000,
+    };
+    const verified = createEmptyVerifiedState();
+    verified.roads = [
+      { id: 1, grade: 'two_lane', elevated: false, tiles: roadTiles, length: roadTiles.length },
+      {
+        id: 2,
+        grade: 'two_lane',
+        elevated: false,
+        tiles: roadTilesSouth,
+        length: roadTilesSouth.length,
+      },
+    ];
+    verified.objects = [domFac];
+
+    const forestCost = 75 * BALANCE_CONFIG_V1.money.clearForestPerTile;
+    const totalPaid = 30_000_000 + forestCost;
+    const startAt = 10_000_000;
+    const finishAt =
+      startAt + (14_400 + 75 * BALANCE_CONFIG_V1.time.constructionSec.clearForestPerTile) * 1_000;
+    const baseMeta = {
+      level: 10,
+      xp: 0,
+      money: 200_000_000,
+      creditsApplied: 0,
+      lastSyncAt: startAt,
+      taxByClass: {
+        residential: 'normal' as const,
+        commercial: 'normal' as const,
+        industrial: 'normal' as const,
+        agricultural: 'normal' as const,
+      },
+      budgetByService: {
+        police: 'normal' as const,
+        fire: 'normal' as const,
+        hospital: 'normal' as const,
+        school: 'normal' as const,
+      },
+      verifiedTaxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+      verifiedHoursMilli: 0,
+      isBot: false,
+    };
+
+    const upRes = verifySyncBatch({
+      verifiedState: verified,
+      cityMeta: baseMeta,
+      request: {
+        protocolVersion: 11,
+        action: 'city.sync',
+        cityId: 'c1',
+        batchId: 'b_up75',
+        partIndex: 1,
+        partCount: 1,
+        sessionId: 's1',
+        syncSeq: 1,
+        configVersion: 1,
+        clientSentAt: startAt,
+        moneyDelta: -totalPaid,
+        taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+        expenseReported: totalPaid,
+        xpDelta: 0,
+        creditsApplied: 0,
+        changes: {
+          zonePatches: [],
+          buildingsUpsert: [],
+          buildingsRemove: [],
+          roadsUpsert: [],
+          roadsRemove: [],
+          railsUpsert: [],
+          railsRemove: [],
+          objectsUpsert: [
+            {
+              id: 60,
+              kind: 'transport_facility',
+              subtype: 'internationalAirport',
+              level: 2,
+              anchorX: 67,
+              anchorY: 65,
+              width: 10,
+              depth: 8,
+              status: 'upgrading',
+              startedAt: startAt,
+              finishAt,
+            },
+          ],
+          objectsRemove: [],
+          constructionsUpsert: [
+            {
+              id: 61,
+              objectId: 60,
+              kind: 'upgrade',
+              fromLevel: 1,
+              toLevel: 2,
+              paid: totalPaid,
+              startedAt: startAt,
+              finishAt,
+              undoUntil: startAt + 10_000,
+            },
+          ],
+          constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
+          clearedForestTiles: 75,
+          opLogCount: 1,
+          opLogDigest: 'd',
+        },
+        summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
+      },
+      serverNow: startAt,
+      newlyAppliedCredits: [],
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(upRes.adjustDelta).toBe(0);
+    expect(upRes.nextVerifiedState.facilityUpgradeRollbacks[0]?.clearedForestTiles).toHaveLength(
+      75,
+    );
+
+    // CTVF 段 13 往返完整保留 75 格
+    const reloaded = decodeVerifiedState(encodeVerifiedState(upRes.nextVerifiedState));
+    expect(reloaded.facilityUpgradeRollbacks[0]?.clearedForestTiles).toHaveLength(75);
+
+    // 10 秒内取消升级全额退款并全量恢复 75 格森林
+    const cancelAt = startAt + 5_000;
+    const cancelRes = verifySyncBatch({
+      verifiedState: reloaded,
+      cityMeta: { ...baseMeta, money: 200_000_000 - totalPaid, lastSyncAt: cancelAt },
+      request: {
+        protocolVersion: 11,
+        action: 'city.sync',
+        cityId: 'c1',
+        batchId: 'b_cancel75',
+        partIndex: 1,
+        partCount: 1,
+        sessionId: 's1',
+        syncSeq: 2,
+        configVersion: 1,
+        clientSentAt: cancelAt,
+        moneyDelta: totalPaid,
+        taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+        expenseReported: 0,
+        xpDelta: 0,
+        creditsApplied: 0,
+        changes: {
+          zonePatches: [],
+          buildingsUpsert: [],
+          buildingsRemove: [],
+          roadsUpsert: [],
+          roadsRemove: [],
+          railsUpsert: [],
+          railsRemove: [],
+          objectsUpsert: [domFac],
+          objectsRemove: [],
+          constructionsUpsert: [],
+          constructionsCancel: { cancelledIds: [61], clientCancelledBorderConstructionIds: [] },
+          clearedForestTiles: 0,
+          opLogCount: 1,
+          opLogDigest: 'd',
+        },
+        summaryReport: { unmetDemand: {}, throughRouteCongestion: [] },
+      },
+      serverNow: cancelAt,
+      newlyAppliedCredits: [],
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(cancelRes.adjustDelta).toBe(0);
+    expect(cancelRes.nextVerifiedState.clearedForestRuns).toHaveLength(0);
+
+    // 基线重建在建升级工单时不误截断 75 格森林的 paid
+    const baselineRes = verifyBaselineRebuild({
+      rebuild: {
+        saveHash: 'h_c16',
+        creditsApplied: 0,
+        fullChanges: {
+          zonePatches: [],
+          buildingsUpsert: [],
+          buildingsRemove: [],
+          roadsUpsert: verified.roads,
+          roadsRemove: [],
+          railsUpsert: [],
+          railsRemove: [],
+          objectsUpsert: [{ ...domFac, status: 'upgrading', startedAt: startAt, finishAt }],
+          objectsRemove: [],
+          constructionsUpsert: [
+            {
+              id: 61,
+              objectId: 60,
+              kind: 'upgrade',
+              fromLevel: 1,
+              toLevel: 2,
+              paid: totalPaid,
+              startedAt: startAt,
+              finishAt,
+              undoUntil: startAt + 10_000,
+            },
+          ],
+          constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
+          clearedForestTiles: 75,
+          opLogCount: 0,
+          opLogDigest: '',
+        },
+      },
+      expectedSaveHash: 'h_c16',
+      saveMoney: 200_000_000 - totalPaid,
+      cityMeta: { level: 10, budgetByService: baseMeta.budgetByService },
+      unappliedCredits: [],
+      nextSyncSeq: 3,
+      serverNow: startAt + 1_000,
+      terrain,
+      cityClimate: 'temperate',
+    });
+    expect(baselineRes.ok).toBe(true);
+    if (!baselineRes.ok) return;
+    expect(baselineRes.verifiedState.constructions[0]?.paid).toBe(totalPaid);
+  });
+
+  it('C17: 拆除内河码头窗内新造第二座后，undoFacilityAction 拒绝撤销旧码头拆除避免双枢纽', () => {
+    const terrain = createHubTerrain();
+    const state = createCitySimState({ level: 3, money: 10_000_000 });
+    addRoadLine(state, { id: 1, x0: 10, y0: 17, len: 30 });
+
+    const first = commitPlaceFacility(
+      state,
+      terrain,
+      {
+        kind: 'transport_facility',
+        subtype: 'riverPort',
+        anchorX: 12,
+        anchorY: 18,
+        cityClimate: 'temperate',
+      },
+      1_000,
+    );
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    const fac1 = state.facilities.get(first.facilityId);
+    if (fac1) fac1.status = 'active';
+
+    const demo = commitFacilityDemolish(state, first.facilityId, 400_000);
+    expect(demo.ok).toBe(true);
+    if (!demo.ok) return;
+
+    // 拆除 10 秒窗内允许新建第二座内河码头
+    const second = commitPlaceFacility(
+      state,
+      terrain,
+      {
+        kind: 'transport_facility',
+        subtype: 'riverPort',
+        anchorX: 16,
+        anchorY: 18,
+        cityClimate: 'temperate',
+      },
+      402_000,
+    );
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+
+    const moneyBeforeUndo = state.money;
+    // 尝试撤销第一座内河码头的拆除应被拒绝
+    const undoRes = undoFacilityAction(state, demo.undoRecord, 405_000);
+    expect(undoRes.ok).toBe(false);
+    if (undoRes.ok) return;
+    expect(undoRes.errorCode).toBe('HUB_LIMIT_REACHED');
+    expect(state.money).toBe(moneyBeforeUndo);
+    expect(state.facilities.get(first.facilityId)?.status).toBe('demolishing');
+    expect(state.constructions.has(demo.constructionId)).toBe(true);
   });
 });

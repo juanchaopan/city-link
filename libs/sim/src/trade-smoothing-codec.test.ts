@@ -24,6 +24,7 @@ import {
   SAVE_SCHEMA_VERSION,
 } from './save-codec';
 import { addRoadSegment, createCitySimState, upsertBuilding, upsertFacility } from './sim-state';
+import { verifyBaselineRebuild } from './sync-verify';
 import { tileIndexOf } from './terrain-view';
 import {
   applyDeliveredRegionResult,
@@ -32,6 +33,7 @@ import {
 } from './trade-smoothing';
 import { buildTradeFreightExternalTrips } from './trade-traffic';
 import { TrafficAssigner } from './traffic-assigner';
+import { getTrafficNetwork } from './traffic-network';
 import {
   createEmptyVerifiedState,
   decodeVerifiedState,
@@ -335,5 +337,190 @@ describe('trade-smoothing、本城市场联动、货车注入与 CTSV v7 / CTVF 
     const bad16 = new Uint8Array(s16.length + 1);
     bad16.set(s16);
     expect(() => decodeSaleCapHistorySection(bad16)).toThrow(/Trailing/i);
+  });
+
+  it('C2: 真实高速边界格上的出货与过境货车车流全部路由不丢弃并加载到高速和连接路段负荷', () => {
+    const state = createCitySimState({ level: 8 });
+    addRoadSegment(state, {
+      id: 1,
+      grade: 'highway',
+      elevated: false,
+      tiles: Array.from({ length: 256 }, (_, x) => tileIndexOf(x, 20)),
+      status: 'active',
+    });
+    addRoadSegment(state, {
+      id: 2,
+      grade: 'two_lane',
+      elevated: false,
+      tiles: Array.from({ length: 15 }, (_, i) => tileIndexOf(30, 21 + i)),
+      status: 'active',
+    });
+    upsertFacility(state, {
+      id: 10,
+      kind: 'transport_facility',
+      subtype: 'ramp',
+      level: 1,
+      anchorX: 30,
+      anchorY: 20,
+      width: 1,
+      depth: 1,
+      status: 'active',
+      startedAt: 0,
+      finishAt: 0,
+    });
+    upsertBuilding(state, makeConsumerFactory(11, 31, 25));
+    rebuildRoadGridAndGraph(state, BALANCE_CONFIG_V1);
+
+    const westBorderTile = tileIndexOf(0, 20);
+    const eastBorderTile = tileIndexOf(255, 20);
+    const borderLookup = new Map<string, number>([
+      ['highway:p_west', westBorderTile],
+      ['highway:p_east', eastBorderTile],
+    ]);
+
+    state.tradeDelivered = applyDeliveredRegionResult(
+      state.tradeDelivered,
+      makeResult(3, {
+        byPort: [
+          {
+            portKey: 'highway:p_east',
+            kind: 'highway',
+            pairId: 'p_east',
+            outboundUnits: 50,
+            inboundUnits: 0,
+            transitUnits: 100,
+            tollAmount: 5_000,
+          },
+        ],
+        transitFlows: [
+          {
+            fromPortKey: 'highway:p_west',
+            toPortKey: 'highway:p_east',
+            mode: 'highway',
+            cargoUnits: 100,
+            tollAmount: 5_000,
+          },
+        ],
+      }),
+    );
+
+    const assigner = new TrafficAssigner(BALANCE_CONFIG_V1, undefined, () => borderLookup);
+    for (let h = 0; h <= 24; h++) {
+      assigner.run(state, h, () => true);
+    }
+    expect(state.traffic.published.unroutedTrips).toBe(0);
+    expect(state.traffic.published.routedTrips).toBe(30);
+
+    const network = getTrafficNetwork(state, BALANCE_CONFIG_V1);
+    const hwLink = (network.highwayTileLink[eastBorderTile] ?? 0) - 1;
+    const normalLink = (network.tileLink[tileIndexOf(30, 25)] ?? 0) - 1;
+    expect(hwLink).toBeGreaterThanOrEqual(0);
+    expect(normalLink).toBeGreaterThanOrEqual(0);
+    const { forward, backward } = state.traffic.published.loads;
+    expect((forward[hwLink] ?? 0) + (backward[hwLink] ?? 0)).toBeGreaterThan(0);
+    expect((forward[normalLink] ?? 0) + (backward[normalLink] ?? 0)).toBeGreaterThan(0);
+  });
+
+  it('C2: 纯高架高速穿城（无普通地面路）过境货车完整路由不进 unroutedTrips', () => {
+    const pureHwState = createCitySimState({ level: 8 });
+    addRoadSegment(pureHwState, {
+      id: 1,
+      grade: 'highway',
+      elevated: true,
+      tiles: Array.from({ length: 256 }, (_, x) => tileIndexOf(x, 40)),
+      status: 'active',
+    });
+    rebuildRoadGridAndGraph(pureHwState, BALANCE_CONFIG_V1);
+    const pureBorderLookup = new Map<string, number>([
+      ['highway:w', tileIndexOf(0, 40)],
+      ['highway:e', tileIndexOf(255, 40)],
+    ]);
+    pureHwState.tradeDelivered = applyDeliveredRegionResult(
+      pureHwState.tradeDelivered,
+      makeResult(4, {
+        transitFlows: [
+          {
+            fromPortKey: 'highway:w',
+            toPortKey: 'highway:e',
+            mode: 'highway',
+            cargoUnits: 150,
+            tollAmount: 8_000,
+          },
+        ],
+      }),
+    );
+    const pureAssigner = new TrafficAssigner(BALANCE_CONFIG_V1, undefined, () => pureBorderLookup);
+    for (let h = 0; h <= 24; h++) {
+      pureAssigner.run(pureHwState, h, () => true);
+    }
+    expect(pureHwState.traffic.published.unroutedTrips).toBe(0);
+    expect(pureHwState.traffic.published.routedTrips).toBe(30);
+    const pureNet = getTrafficNetwork(pureHwState, BALANCE_CONFIG_V1);
+    const elevLink = (pureNet.highwayTileLink[tileIndexOf(0, 40)] ?? 0) - 1;
+    expect(elevLink).toBeGreaterThanOrEqual(0);
+    const { forward, backward } = pureHwState.traffic.published.loads;
+    expect((forward[elevLink] ?? 0) + (backward[elevLink] ?? 0)).toBeGreaterThan(0);
+  });
+
+  it('C8: 连续 3 个空出口日不挤出既有 saleCapHistory，且 verifyBaselineRebuild 完整保留 CTVF 段 16', () => {
+    let hist = recordRegionResultIntoSaleCapHistory([], 10, {
+      'consumerGood:2': { regionalMilli: 700, nationalMilli: 0, foreignMilli: 0 },
+    });
+    hist = recordRegionResultIntoSaleCapHistory(hist, 11, {
+      'consumerGood:2': { regionalMilli: 900, nationalMilli: 0, foreignMilli: 0 },
+    });
+    hist = recordRegionResultIntoSaleCapHistory(hist, 12, {
+      'consumerGood:2': { regionalMilli: 800, nationalMilli: 0, foreignMilli: 0 },
+    });
+
+    // 连续 3 个空出口日不得挤出既有 3 日历史
+    const afterEmpty1 = recordRegionResultIntoSaleCapHistory(hist, 13, {});
+    const afterEmpty2 = recordRegionResultIntoSaleCapHistory(afterEmpty1, 14, {});
+    const afterEmpty3 = recordRegionResultIntoSaleCapHistory(afterEmpty2, 15, {});
+    expect(afterEmpty3).toEqual(hist);
+    expect(deriveMaxSaleCapsFromHistory(afterEmpty3).ratesMilli['consumerGood:2']).toBe(900);
+
+    // verifyBaselineRebuild 透传并深拷贝保留 saleCapHistory
+    const rebuildRes = verifyBaselineRebuild({
+      rebuild: {
+        saveHash: 'hash_ok',
+        creditsApplied: 0,
+        fullChanges: {
+          zonePatches: [],
+          buildingsUpsert: [],
+          buildingsRemove: [],
+          roadsUpsert: [],
+          roadsRemove: [],
+          railsUpsert: [],
+          railsRemove: [],
+          objectsUpsert: [],
+          objectsRemove: [],
+          constructionsUpsert: [],
+          constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
+          clearedForestTiles: 0,
+          opLogCount: 0,
+          opLogDigest: '',
+        },
+      },
+      expectedSaveHash: 'hash_ok',
+      saveMoney: 100_000,
+      cityMeta: {
+        level: 5,
+        budgetByService: {
+          police: 'normal',
+          fire: 'normal',
+          hospital: 'normal',
+          school: 'normal',
+        },
+      },
+      unappliedCredits: [],
+      nextSyncSeq: 2,
+      serverNow: 1_000_000,
+      existingSaleCapHistory: afterEmpty3,
+    });
+    expect(rebuildRes.ok).toBe(true);
+    if (!rebuildRes.ok) return;
+    expect(rebuildRes.verifiedState.saleCapHistory).toEqual(hist);
+    expect(rebuildRes.verifiedState.saleCapHistory).not.toBe(afterEmpty3);
   });
 });
