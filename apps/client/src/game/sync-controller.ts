@@ -232,7 +232,7 @@ interface SyncControllerRuntime {
   syncPaused: boolean;
   disposed: boolean;
   rebuilding: boolean;
-  lastStampedAtMs: number;
+  lastStampedAtMs: number | null;
   pendingLocalTaxMoney: number;
   pendingLocalExpenseReported: number;
   pendingLocalMaintenanceReported: number;
@@ -790,7 +790,7 @@ function initControllerRuntime(options: SyncControllerOptions): SyncControllerRu
     syncPaused: false,
     disposed: false,
     rebuilding: false,
-    lastStampedAtMs: now(),
+    lastStampedAtMs: null,
     pendingLocalTaxMoney: 0,
     pendingLocalExpenseReported: 0,
     pendingLocalMaintenanceReported: 0,
@@ -1277,6 +1277,7 @@ function createUpdatePromptActions(rt: SyncControllerRuntime) {
 }
 
 function isPastOfflineThreshold(rt: SyncControllerRuntime): boolean {
+  if (rt.lastStampedAtMs === null) return false;
   const thresholdMs = BALANCE_CONFIG_V1.time.offlineThresholdHumanSec * 1_000;
   return rt.now() - rt.lastStampedAtMs > thresholdMs;
 }

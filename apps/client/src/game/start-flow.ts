@@ -42,7 +42,7 @@ import {
   type NotifySubscribeController,
   type SubscribeMessageRequester,
 } from './notify-subscribe';
-import type { OfflineCatchUpUiState } from './offline-catch-up-runner';
+import { computeTargetSimTime, type OfflineCatchUpUiState } from './offline-catch-up-runner';
 import type { OfflineReturnController } from './offline-return-controller';
 import {
   type AdSpeedupAppliedEvent,
@@ -637,6 +637,27 @@ function triggerInitialCityOfflineEntry(
   void active.offline.handleCityEntry({ reason, bootstrapClaim, deferForBaseline });
 }
 
+function buildCitySimInitialOptions(
+  rt: FlowRuntime,
+  city: ActiveCityBootstrap,
+  initialSave: CitySaveData | undefined,
+  useLocalSaveState: boolean,
+  syncSnap: SyncStatusSnapshot | undefined,
+) {
+  return {
+    initialSave,
+    ...(!initialSave
+      ? { initialSimTime: computeTargetSimTime(serverNow(rt), city.clockOrigin) }
+      : {}),
+    ...(useLocalSaveState
+      ? { level: city.level }
+      : {
+          money: syncSnap?.money ?? computeCityMoney(city),
+          ...pickEconomySyncMeta(city),
+        }),
+  };
+}
+
 function ensureCitySimSession(
   rt: FlowRuntime,
   city: ActiveCityBootstrap,
@@ -654,13 +675,7 @@ function ensureCitySimSession(
     terrain,
     climate: city.climate,
     coastal,
-    initialSave,
-    ...(useLocalSaveState
-      ? { level: city.level }
-      : {
-          money: syncSnap?.money ?? computeCityMoney(city),
-          ...pickEconomySyncMeta(city),
-        }),
+    ...buildCitySimInitialOptions(rt, city, initialSave, useLocalSaveState, syncSnap),
     clockOriginMs: city.clockOrigin,
     getMatchedBorderPorts: () =>
       rt.activeCitySession?.cityId === city.cityId

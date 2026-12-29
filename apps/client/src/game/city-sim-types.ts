@@ -235,6 +235,7 @@ export interface CitySimSessionOptions {
   readonly coastal?: boolean;
   readonly citySeed?: number;
   readonly initialSave?: CitySaveData;
+  readonly initialSimTime?: number;
   readonly money?: number;
   readonly level?: number;
   readonly xp?: number;

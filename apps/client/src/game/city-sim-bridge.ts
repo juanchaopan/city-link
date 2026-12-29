@@ -607,6 +607,9 @@ function createInitialState(
     ...(meta.xp !== undefined ? { xp: meta.xp } : {}),
     ...(meta.xpTotal !== undefined ? { xpTotal: meta.xpTotal } : {}),
   });
+  if (options.initialSimTime !== undefined) {
+    state.simTime = Math.max(0, Math.trunc(options.initialSimTime));
+  }
   applyMetaPatch(state, meta, config);
   rebuildRoadGridAndGraph(state, config);
   return state;

@@ -202,11 +202,12 @@ async function advanceOnCityEntry(rt: CoordinatorRuntime, params: CityEntryParam
     beginCatchUpInRuntime(rt);
     return;
   }
-  if (awaySec > 0) {
+  const isOnline = rt.options.getIsOnline();
+  if (awaySec > 0 && isOnline) {
     applyInlineStepAccruals(session, syncController, serverNowMs);
   }
   const needsSync = awaySec > 0 || params.reason === 'show' || params.reason === 'network_online';
-  if (!params.skipImmediateSync && rt.options.getIsOnline() && needsSync) {
+  if (!params.skipImmediateSync && isOnline && needsSync) {
     await syncController.syncNow();
   }
 }
