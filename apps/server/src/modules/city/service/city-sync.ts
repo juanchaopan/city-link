@@ -49,6 +49,7 @@ import type {
   CityInboxDoc,
   CitySnapshotDoc,
   CitySummaryDoc,
+  DepartureState,
   LastBatchImmediateOpRecord,
   LastBatchResult,
   StampCitySyncInput,
@@ -81,6 +82,8 @@ import {
 } from './city-sync-border-tiles';
 import { changesNeedTerrain, hasBaselineChangesData } from './city-sync-changes';
 import {
+  buildPartProgress,
+  resolveDepartureState,
   resolveStampedSaveMoney,
   settleSyncMoney,
   toResponseOfflineClaim,
@@ -407,6 +410,7 @@ interface BatchVerificationParams {
   player: PlayerDoc;
   request: CitySyncRequest;
   prevVerified: VerifiedCityState;
+  departure: DepartureState;
   serverNow: number;
 }
 
@@ -614,13 +618,14 @@ function runSyncBatchVerify(
     readonly allowedBorderStationTiles: ReadonlySet<number> | undefined;
   },
 ): ComputedSyncBatch {
-  const { city, player, request, prevVerified, serverNow } = params;
+  const { city, player, request, prevVerified, departure, serverNow } = params;
   const needClimate = request.changes.objectsUpsert.length > 0 && params.cityClimate !== undefined;
   const verifyRes = verifySyncBatch({
     verifiedState: { ...prevVerified, syncSeq: city.sync_seq },
     cityMeta: buildCityMeta(city, player, params.effectiveBudgetByService),
     request,
     serverNow,
+    departure,
     newlyAppliedCredits: loaded.newlyAppliedCredits,
     adSpeedupsByConstructionId: loaded.adSpeedups,
     serverCancelledConstructionIds: loaded.serverCancelledConstructionIds,
@@ -1089,6 +1094,7 @@ interface BuildSyncPlanParams {
   request: CitySyncRequest;
   inbox: CityInboxDoc | null;
   prevVerified: VerifiedCityState;
+  departure: DepartureState;
   existingSnapshot: CitySnapshotDoc | null;
   ourSlot: SlotDoc | null;
   cityClimate: Climate | undefined;
@@ -1157,7 +1163,7 @@ function assembleSyncPlan(params: AssembleSyncPlanParams): SyncPlan {
     request: base.request,
     inbox: base.inbox,
     verifiedMoney: batch.verifiedMoney,
-    hourlyMaintenanceFloor: base.prevVerified.totals.hourlyMaintenanceFloor,
+    departure: base.departure,
     gameDate,
     serverNow: base.serverNow,
   });
@@ -1409,7 +1415,7 @@ function buildStampLastBatchResult(
   nextSyncSeq: number,
   plan: SyncPlan,
   hasCancelledToClear: boolean,
-  intermediateStampedAt: number | null,
+  partProgress: ReturnType<typeof buildPartProgress>,
 ): LastBatchResult {
   const hasExternalWrites = hasPostCommitExternalWrites(plan, hasCancelledToClear);
 
@@ -1424,7 +1430,7 @@ function buildStampLastBatchResult(
     immediateOps: plan.plannedImmediateOps,
     postCommitDone: !hasExternalWrites,
     ...(plan.regionResult ? { regionResultGameDate: plan.regionResult.gameDate } : {}),
-    intermediateStampedAt,
+    ...partProgress,
   };
 }
 
@@ -1753,6 +1759,7 @@ async function stampAndCommitSync(params: {
   city: CityDoc;
   ourSlot: SlotDoc | null;
   input: SyncCityInput;
+  departure: DepartureState;
   plan: SyncPlan;
   serverNow: number;
 }): Promise<CitySyncResult | 'retry'> {
@@ -1760,13 +1767,11 @@ async function stampAndCommitSync(params: {
   const nextSyncSeq = city.sync_seq + 1;
   const cancelledIds =
     input.request.changes.constructionsCancel.clientCancelledBorderConstructionIds;
-  const isFinalPart = input.request.partIndex === input.request.partCount;
-  const intermediateStampedAt = isFinalPart ? null : serverNow;
   const lastBatchResult = buildStampLastBatchResult(
     nextSyncSeq,
     plan,
     cancelledIds.length > 0,
-    intermediateStampedAt,
+    buildPartProgress(input.request, params.departure, serverNow),
   );
   const { stamped, uploadedFileId } = await uploadAndStampCity(deps, {
     city,
@@ -1868,6 +1873,7 @@ async function executeSingleSyncAttempt(
   ]);
   const ctxFields = extractSyncContextFields(deps, city, slotCtx, snapshots);
   const borderCache = createSyncAttemptBorderCache(deps.repository, deps.world, city.id);
+  const departure = resolveDepartureState(city, prevVerified);
   const plan = await buildSyncPlan({
     deps,
     borderCache,
@@ -1876,6 +1882,7 @@ async function executeSingleSyncAttempt(
     request: input.request,
     inbox,
     prevVerified,
+    departure,
     ...ctxFields,
     hadPendingPostCommit,
     serverNow,
@@ -1886,6 +1893,7 @@ async function executeSingleSyncAttempt(
     city,
     ourSlot: ctxFields.ourSlot,
     input,
+    departure,
     plan,
     serverNow,
   });

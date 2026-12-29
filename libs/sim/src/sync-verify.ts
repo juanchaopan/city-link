@@ -68,6 +68,13 @@ export interface CityMetaForVerify {
   isBot: boolean;
 }
 
+/** 离开那一刻的城市状况，离线段的维护费和经验上限按它算。 */
+interface SyncDeparture {
+  readonly hourlyMaintenance: number;
+  readonly population: number;
+  readonly money: number;
+}
+
 /** `verifySyncBatch` 的输入参数。 */
 export interface VerifySyncBatchInput {
   verifiedState: VerifiedCityState;
@@ -75,6 +82,11 @@ export interface VerifySyncBatchInput {
   request: CitySyncRequest;
   serverNow: number;
   newlyAppliedCredits: readonly PendingCredit[];
+  /**
+   * 离开那一刻的城市状况。前面的分片已经改过 `verifiedState` 和资金时必须传入；
+   * 省略时这一片就是离开后的第一片，取它核对之前的数。
+   */
+  departure?: SyncDeparture;
   /** 服务端已执行广告记录的工程加速秒数映射（constructionId -> speedupSec）。 */
   adSpeedupsByConstructionId?: Readonly<Record<number, number>>;
   /** 服务端在 border_pair.cancelled_construction 中确认取消的工程 ID 集合（仅此集合享受服务端取消全额退款）。 */
@@ -180,6 +192,7 @@ function sumCreditsAmount(credits: readonly PendingCredit[]): number {
 interface BatchVerdictContext {
   readonly levelIdx: number;
   readonly window: SyncWindow;
+  readonly departure: SyncDeparture;
   readonly effectiveTaxByClass: TaxRateByClass;
   readonly config: BalanceConfig;
 }
@@ -198,13 +211,13 @@ interface MoneyVerdict {
 
 /** 要核对的收支：在线按上报的核对，离线段先撤掉手机临时记的税和维护费。 */
 function resolveMoneyToVerify(
-  { verifiedState, cityMeta, request, serverNow }: VerifySyncBatchInput,
+  { cityMeta, request, serverNow }: VerifySyncBatchInput,
   { nextVerifiedState }: EntityChangesResult,
-  { window, config }: BatchVerdictContext,
+  { window, departure, config }: BatchVerdictContext,
 ): ReportedMoney {
   if (!window.isOfflineGap) return readReportedMoney(request);
   const hourlyMaintenance = Math.max(
-    verifiedState.totals.hourlyMaintenanceFloor,
+    departure.hourlyMaintenance,
     nextVerifiedState.totals.hourlyMaintenanceFloor,
   );
   return withdrawProvisionalMoney(
@@ -277,6 +290,46 @@ function resolveEffectiveTaxByClass(
     return normalizeTaxRateByClass(reported, false);
   }
   return { ...reported };
+}
+
+function resolveDeparture({
+  departure,
+  verifiedState: { totals },
+  cityMeta,
+}: VerifySyncBatchInput): SyncDeparture {
+  return (
+    departure ?? {
+      hourlyMaintenance: totals.hourlyMaintenanceFloor,
+      population: totals.totalPopulation,
+      money: cityMeta.money,
+    }
+  );
+}
+
+function buildVerdictContext(
+  input: VerifySyncBatchInput,
+  entityRes: EntityChangesResult,
+  levelIdx: number,
+  config: BalanceConfig,
+  clips: ClipCollector,
+): BatchVerdictContext {
+  const { cityMeta, request, serverNow } = input;
+  return {
+    levelIdx,
+    window: resolveSyncWindow(
+      {
+        lastSyncAt: cityMeta.lastSyncAt,
+        serverNow,
+        isBot: cityMeta.isBot,
+        partIndex: request.partIndex,
+        partCount: request.partCount,
+      },
+      config,
+    ),
+    departure: resolveDeparture(input),
+    effectiveTaxByClass: resolveEffectiveTaxByClass(input, entityRes, clips),
+    config,
+  };
 }
 
 function computeWindowMaxTaxByClass(
@@ -353,25 +406,28 @@ function evaluateTaxAndMoney(
 }
 
 /**
- * 核对经验。离线段的人口项按离开的时长放开；手机按离开时的人口算，
- * 而补算可能让人口变少，所以取这批前后人口里多的那个。
+ * 核对经验。离线段的人口项按离开的时长放开；手机按离开时的人口和资金算，
+ * 而补算可能让人口变少，所以人口取离开时和这批以后里多的那个。
  */
 function verifyBatchXp(
   input: VerifySyncBatchInput,
   entityRes: EntityChangesResult,
   money: { readonly cappedTotalTax: number; readonly nextMoney: number },
-  { levelIdx, window, config }: BatchVerdictContext,
+  { levelIdx, window, departure, config }: BatchVerdictContext,
   clips: ClipCollector,
 ): ReturnType<typeof verifyXpDelta> {
   const nextPopulation = entityRes.nextVerifiedState.totals.totalPopulation;
+  const populationBasis = window.isOfflineGap
+    ? {
+        totalPopulation: Math.max(departure.population, nextPopulation),
+        cityMoney: departure.money,
+      }
+    : { totalPopulation: nextPopulation, cityMoney: input.cityMeta.money };
   return verifyXpDelta(
     {
       ...money,
+      ...populationBasis,
       reportedXpDelta: input.request.xpDelta,
-      totalPopulation: window.isOfflineGap
-        ? Math.max(input.verifiedState.totals.totalPopulation, nextPopulation)
-        : nextPopulation,
-      cityMoney: input.cityMeta.money,
       onlineHoursMilli: window.xpHoursMilli,
       newlyAppliedCredits: input.newlyAppliedCredits,
       levelIdx,
@@ -384,23 +440,11 @@ function verifyBatchXp(
 function evaluateBatchFinancials(
   input: VerifySyncBatchInput,
   entityRes: EntityChangesResult,
-  levelIdx: number,
-  config: BalanceConfig,
+  ctx: BatchVerdictContext,
   clips: ClipCollector,
 ): VerifySyncBatchResult {
-  const { cityMeta, request, serverNow } = input;
-  const window = resolveSyncWindow(
-    {
-      lastSyncAt: cityMeta.lastSyncAt,
-      serverNow,
-      isBot: cityMeta.isBot,
-      partIndex: request.partIndex,
-      partCount: request.partCount,
-    },
-    config,
-  );
-  const effectiveTaxByClass = resolveEffectiveTaxByClass(input, entityRes, clips);
-  const ctx: BatchVerdictContext = { levelIdx, window, effectiveTaxByClass, config };
+  const { cityMeta, request } = input;
+  const { window, effectiveTaxByClass, config } = ctx;
   const { clippedTax, clippedMoney, waivedZoneForestTiles, ...fin } = evaluateTaxAndMoney(
     input,
     entityRes,
@@ -468,7 +512,8 @@ export function verifySyncBatch(input: VerifySyncBatchInput): VerifySyncBatchRes
     },
     clips,
   );
-  return evaluateBatchFinancials(input, entityRes, levelIdx, config, clips);
+  const ctx = buildVerdictContext(input, entityRes, levelIdx, config, clips);
+  return evaluateBatchFinancials(input, entityRes, ctx, clips);
 }
 
 function copyLine(line: SyncTransitLine): SyncTransitLine {

@@ -6,6 +6,7 @@ import {
   resolveSyncWindow,
   settleOfflineGap,
   type BankruptcyTransitionResult,
+  type VerifiedCityState,
 } from '@city-link/sim';
 import type { PlayerDoc } from '../../identity';
 import {
@@ -17,11 +18,45 @@ import {
 import type {
   CityDoc,
   CityInboxDoc,
+  DepartureState,
   LastBatchResult,
   PlannedTollTransfer,
 } from '../repository/city-repository';
 
 const MS_PER_SEC = 1_000;
+
+/**
+ * 取出离开那一刻的城市状况。
+ *
+ * 离线段总是从 `last_sync_at` 算起，只有最后一片会推进它，所以两次最后一片之间的分片都属于同一次离开，
+ * 不管它们是不是同一批：放弃一批再换一批，离开时的数也不变，手机没法靠先拆后报压低离线维护费。
+ */
+export function resolveDepartureState(
+  city: CityDoc,
+  { totals }: Pick<VerifiedCityState, 'totals'>,
+): DepartureState {
+  return (
+    city.last_batch_result?.departure ?? {
+      hourlyMaintenance: totals.hourlyMaintenanceFloor,
+      population: totals.totalPopulation,
+      money: city.money,
+    }
+  );
+}
+
+/**
+ * 中间分片要留给后面分片用的数；最后一片显式写 `null`，
+ * 因为云数据库更新嵌套对象时是合并，省略字段会留下旧值。
+ */
+export function buildPartProgress(
+  { partIndex, partCount }: Pick<CitySyncRequest, 'partIndex' | 'partCount'>,
+  departure: DepartureState,
+  serverNow: number,
+): Pick<LastBatchResult, 'intermediateStampedAt' | 'departure'> {
+  return partIndex === partCount
+    ? { intermediateStampedAt: null, departure: null }
+    : { intermediateStampedAt: serverNow, departure };
+}
 
 interface SyncMoneyInput {
   readonly city: CityDoc;
@@ -30,8 +65,7 @@ interface SyncMoneyInput {
   readonly inbox: CityInboxDoc | null;
   /** 核对完这批收支以后、扣离线维护费之前的城市资金。 */
   readonly verifiedMoney: number;
-  /** 离开时每小时维护费。 */
-  readonly hourlyMaintenanceFloor: number;
+  readonly departure: DepartureState;
   readonly gameDate: number;
   readonly serverNow: number;
 }
@@ -147,7 +181,7 @@ export function settleSyncMoney(input: SyncMoneyInput): SyncMoneySettlement {
     cityId: city.id,
     level: city.level,
     moneyBeforeMaintenance: verifiedMoney,
-    hourlyMaintenanceFloor: input.hourlyMaintenanceFloor,
+    hourlyMaintenanceFloor: input.departure.hourlyMaintenance,
     taxRateByClass: city.tax_by_class,
     verifiedTaxByClass: city.verified_tax_by_class,
     verifiedHoursMilli: city.verified_hours_milli,

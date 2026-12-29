@@ -69,6 +69,14 @@ export interface PlannedTollTransfer {
   tollUpto: number;
 }
 
+/** 离开那一刻的城市状况，也就是 `last_sync_at` 之后第一片核对之前的数。 */
+export interface DepartureState {
+  /** 每小时维护费（整数分）。 */
+  hourlyMaintenance: number;
+  population: number;
+  money: number;
+}
+
 /** 盖章时记在 city 文档里的批次结果与中断补做清单。 */
 export interface LastBatchResult {
   syncSeq: number;
@@ -88,6 +96,11 @@ export interface LastBatchResult {
   regionResultGameDate?: number;
   /** 中间分批（`partIndex < partCount`）盖章时间戳，末批显式写 `null`，供破产状态机推进时钟而不提前改写 `last_sync_at`。 */
   intermediateStampedAt?: number | null;
+  /**
+   * 中间分片会改已核数据和资金，所以把离开时的数记在这里，一片一片原样带到末批结离线段；末批显式写 `null`。
+   * 旧文档没有这个字段，按没有处理。
+   */
+  departure?: DepartureState | null;
 }
 
 /** city 集合文档（_id 为 `${player_id}_${seq}`）。 */
