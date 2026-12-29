@@ -10,8 +10,9 @@ import { ceilDiv, floorDiv } from './fixed-math';
 import { getBuildingDenseIndex } from './sim-helpers';
 import type { CitySimState } from './sim-state';
 import { prepareDayPlan } from './traffic-day-plan';
+import { prepareDayResult } from './traffic-day-result';
 import { assignHome, placeExternalTrips, routeExternalTrips } from './traffic-home-task';
-import { CityVersions } from './traffic-inputs';
+import { CityVersions, prepareTrafficInputs } from './traffic-inputs';
 import type { ExternalTrip } from './traffic-inputs';
 import { placeRoutes, scaleToFullDay, shareOfRound } from './traffic-loads';
 import type { RouteTrips } from './traffic-loads';
@@ -29,6 +30,18 @@ import { routeBuses } from './transit-ridership';
 function findNextHomeId({ state, day }: TrafficWorkspace): number | undefined {
   const homes = getBuildingDenseIndex(state).resBySlot24[day.localHour] ?? [];
   return homes.find(({ id }) => id > day.localResidentialId)?.id;
+}
+
+/** 发布已经做完的一天，之后等下一个第 0 小时再开始新的一天。 */
+function* publishDay(state: CitySimState, config: BalanceConfig): TrafficSteps {
+  const result = yield* repeatUntilCurrent(() => ({
+    steps: (function* () {
+      const inputs = yield* prepareTrafficInputs(state, [], config);
+      return yield* prepareDayResult(state, inputs, config);
+    })(),
+    isCurrent: new CityVersions(state, config).isCurrent,
+  }));
+  result.commit(null);
 }
 
 /** 一座城的交通分配；只留可以随时重算的中间结果，要存的进度都在 `state.traffic` 里。 */
@@ -87,6 +100,20 @@ export class TrafficAssigner {
       }
     } while (hasTime());
     return false;
+  }
+
+  /**
+   * 按城里现在的样子把第 `dayIndex` 天从头做完并马上发布，当作已经过去的一天。
+   *
+   * 做到一半的那天不要了；发布以后等下一个第 0 小时再开始新的一天。
+   */
+  *redoPastDay(state: CitySimState, dayIndex: number): TrafficSteps {
+    this.job = null;
+    state.traffic = { published: state.traffic.published, day: null };
+    yield* this.startDay(state, dayIndex);
+    const { day } = state.traffic;
+    if (day) yield* this.runHours(state, day, this.hoursPerDay);
+    yield* publishDay(state, this.config);
   }
 
   private *advanceTo(state: CitySimState, gameHour: number): TrafficSteps {

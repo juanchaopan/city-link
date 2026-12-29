@@ -18,6 +18,7 @@ import type { BuildingRuntimeState, JobAssignmentRow } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
 import { clampInt, floorDiv, mulDivFloor } from './fixed-math';
+import { mergeAndSortJobAssignments } from './job-rows';
 import { rebuildRoadGridAndGraph } from './road-graph';
 import {
   createDefaultBuildingRuntime,
@@ -1265,33 +1266,6 @@ export function applyVacatingProgress(
     state.jobAssignments = state.jobAssignments.filter((r) => r.count > 0);
     state.jobAssignmentsVersion += 1;
   }
-}
-
-/** 合并同 `(residentialId, employerId, edu)` 的就业分配行、移除空行并按确定性顺序排序。 */
-export function mergeAndSortJobAssignments(rows: readonly JobAssignmentRow[]): JobAssignmentRow[] {
-  const byKey = new Map<string, JobAssignmentRow>();
-  for (const row of rows) {
-    if (row.count <= 0) continue;
-    const key = `${String(row.residentialId)}:${String(row.employerId)}:${String(row.edu & 3)}`;
-    const existing = byKey.get(key);
-    if (existing) {
-      const total = existing.count + row.count;
-      existing.transitRatioBps = floorDiv(
-        existing.transitRatioBps * existing.count + row.transitRatioBps * row.count,
-        total,
-      );
-      existing.commuteMinutes = floorDiv(
-        existing.commuteMinutes * existing.count + row.commuteMinutes * row.count,
-        total,
-      );
-      existing.count = total;
-    } else {
-      byKey.set(key, { ...row });
-    }
-  }
-  return Array.from(byKey.values()).sort(
-    (a, b) => a.residentialId - b.residentialId || a.employerId - b.employerId || a.edu - b.edu,
-  );
 }
 
 /** 查询给定学历档位（0..3）可胜任的岗位星级索引（0..3）优先级序列。 */

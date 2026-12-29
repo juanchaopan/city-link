@@ -7,6 +7,13 @@ declare global {
   }
 }
 
+/** 必须在每个引擎里都跑到的用例。 */
+const REQUIRED_CASES = [
+  'case17_border_rules_connectivity_deadline',
+  'case18_region_settlement_freight_save_v7',
+  'case19_offline_catch_up',
+];
+
 test('跨引擎共用模拟金标准哈希与锁定基线逐位一致', async ({ page }) => {
   await page.goto('/gallery.html?screen=city');
   await page.locator('html[data-ready="true"]').waitFor({ state: 'attached' });
@@ -18,13 +25,8 @@ test('跨引擎共用模拟金标准哈希与锁定基线逐位一致', async ({
     return window.__runSimGoldenSuite();
   });
 
-  expect(result.cases).toHaveLength(18);
-  expect(
-    result.cases.some((item) => item.name === 'case17_border_rules_connectivity_deadline'),
-  ).toBe(true);
-  expect(
-    result.cases.some((item) => item.name === 'case18_region_settlement_freight_save_v7'),
-  ).toBe(true);
+  expect(result.cases).toHaveLength(19);
+  expect(result.cases.map(({ name }) => name)).toEqual(expect.arrayContaining(REQUIRED_CASES));
   for (const item of result.cases) {
     expect(item.name.length).toBeGreaterThan(0);
     expect(item.hash).toMatch(/^[0-9a-f]{64}$/);
