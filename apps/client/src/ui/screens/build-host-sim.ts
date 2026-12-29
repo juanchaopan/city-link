@@ -282,13 +282,14 @@ function applyStepToMap(
   onSimChanged(simSnap, hasGameTimeStepped(stepRes));
 }
 
-/** 推进一帧模拟；画面定格或城还是空的时不推进。 */
+/** 推进一帧模拟；画面定格、城还是空的或离线补算中时不推进。 */
 export function stepSimForFrame(
   rt: BuildHostRuntime,
   nowMs: number,
   onSimChanged: SimChangedListener,
 ): void {
-  if (rt.frozenSim || !rt.syncedNonEmptySim) return;
+  const locked = (rt as Partial<BuildHostRuntime>).cityState?.cityInteractionLocked ?? false;
+  if (rt.frozenSim || !rt.syncedNonEmptySim || locked) return;
   rt.inStepFrame = true;
   let stepRes: SimStepResult;
   try {

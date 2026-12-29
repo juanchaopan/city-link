@@ -6,6 +6,7 @@ import type { EconomyController } from '../../game/economy-controller';
 import type { LevelController } from '../../game/level-controller';
 import type { MailController } from '../../game/mail-controller';
 import type { NotifySubscribeController } from '../../game/notify-subscribe';
+import type { OfflineReturnController } from '../../game/offline-return-controller';
 import type { RewardedAdController } from '../../game/rewarded-ad-controller';
 import type { PrivacyDocumentKind } from '../../game/start-flow';
 
@@ -58,6 +59,11 @@ export interface StartFlowUiActions {
   readonly getBorderController?: () => BorderController | undefined;
   readonly getNotifySubscribeController?: () => NotifySubscribeController | undefined;
   readonly getRewardedAdController?: () => RewardedAdController | undefined;
+  readonly getOfflineReturnController?: () => OfflineReturnController | undefined;
+  readonly onOfflineCardGateChange?: (patch: {
+    readonly hasBlockingUiOverlay?: boolean;
+    readonly isDrawingOnMap?: boolean;
+  }) => void;
   readonly onSpeedUpRequest?: (constructionId: number) => void;
   readonly simSession?: CitySimSession;
   readonly economyController?: EconomyController;
