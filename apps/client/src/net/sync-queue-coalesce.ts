@@ -281,6 +281,20 @@ function hasRemainingWork(changes: SyncChanges): boolean {
   );
 }
 
+function mergeOptionalBatchMeta(
+  target: CoalesceableQueuedBatch,
+  draft: CoalesceableBatchDraft,
+): Pick<CoalesceableQueuedBatch, 'saveHeader' | 'budgetByService' | 'taxByClass'> {
+  const saveHeader = draft.saveHeader ?? target.saveHeader;
+  const budgetByService = draft.budgetByService ?? target.budgetByService;
+  const taxByClass = draft.taxByClass ?? target.taxByClass;
+  return {
+    ...(saveHeader ? { saveHeader } : {}),
+    ...(budgetByService ? { budgetByService: { ...budgetByService } } : {}),
+    ...(taxByClass ? { taxByClass: { ...taxByClass } } : {}),
+  };
+}
+
 function applyPartialCancelToTarget<
   TBatch extends CoalesceableQueuedBatch,
   TDraft extends CoalesceableBatchDraft,
@@ -297,7 +311,10 @@ function applyPartialCancelToTarget<
   }
   const refund = draft.moneyDelta;
   const { changes, prunedObjectIds } = removeCancelledWork(target, draft, matched);
-  const nextExpenseReported = Math.max(0, target.expenseReported - refund);
+  const nextExpenseReported = Math.max(
+    target.maintenanceReported ?? 0,
+    target.expenseReported - refund,
+  );
   const clearedForestTiles = computeNextClearedForestTiles({
     target,
     cancelled: matched,
@@ -308,16 +325,11 @@ function applyPartialCancelToTarget<
     rolledBackForestTiles: draft.rolledBackForestTiles,
     estimateBuildCost: input.estimateChangesBuildCost,
   });
-  const saveHeader = draft.saveHeader ?? target.saveHeader;
-  const budgetByService = draft.budgetByService ?? target.budgetByService;
-  const taxByClass = draft.taxByClass ?? target.taxByClass;
   const nextBatch: TBatch = {
     ...target,
     moneyDelta: target.moneyDelta + refund,
     expenseReported: nextExpenseReported,
-    ...(saveHeader ? { saveHeader } : {}),
-    ...(budgetByService ? { budgetByService: { ...budgetByService } } : {}),
-    ...(taxByClass ? { taxByClass: { ...taxByClass } } : {}),
+    ...mergeOptionalBatchMeta(target, draft),
     changes: { ...changes, clearedForestTiles },
   };
   return { nextBatch, prunedObjectIds };

@@ -206,6 +206,7 @@ const STRIPPED_BUDGET_DRAFT_KEYS = new Set([
 const EMPTY_MONEY = {
   moneyDelta: 0,
   expenseReported: 0,
+  maintenanceReported: 0,
   xpDelta: 0,
   taxReportedByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
 } as const;

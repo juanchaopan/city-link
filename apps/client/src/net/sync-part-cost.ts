@@ -5,6 +5,7 @@
  */
 
 import type { SyncChanges, SyncConstruction, TaxByClass } from '@city-link/protocol';
+import { sumTaxByClass } from './sync-accrual';
 import { collectMetroStationIds, listFundedStationIds } from './sync-change-units';
 
 export type EstimateBuildCost = (changes: SyncChanges) => number;
@@ -20,6 +21,8 @@ interface CostedPart {
 export interface BatchMoney {
   readonly moneyDelta: number;
   readonly expenseReported: number;
+  /** `expenseReported` 里的每小时维护费，不能拿去付造价。 */
+  readonly maintenanceReported?: number;
   readonly taxReportedByClass: TaxByClass;
   readonly changes: SyncChanges;
 }
@@ -72,7 +75,7 @@ function isCancelPart({ changes }: CostedPart): boolean {
   return cancelledIds.length + clientCancelledBorderConstructionIds.length > 0;
 }
 
-/** 每包动工要付的钱，合计不超过总支出。 */
+/** 每包动工要付的钱，合计不超过扣掉维护费的支出。 */
 function listPartCosts(
   parts: readonly CostedPart[],
   money: BatchMoney,
@@ -88,9 +91,10 @@ function listPartCosts(
   });
   const paidTotal = sumOf(costs.map(({ paid }) => paid));
   const estimatedTotal = sumOf(costs.map(({ estimated }) => estimated));
+  const buildBudget = Math.max(0, money.expenseReported - (money.maintenanceReported ?? 0));
   // 支出不够付全部估算，说明没有工程的那些只是完工刷新，不是新建的
-  const isNewlyBuilt = paidTotal + estimatedTotal <= money.expenseReported;
-  let remaining = Math.max(0, money.expenseReported);
+  const isNewlyBuilt = paidTotal + estimatedTotal <= buildBudget;
+  let remaining = buildBudget;
   return costs.map(({ paid, estimated }) => {
     const cost = Math.min(remaining, paid + (isNewlyBuilt ? estimated : 0));
     remaining -= cost;
@@ -110,7 +114,7 @@ export function allocatePartMoney<T extends CostedPart>(
 ): T[] {
   const lastIndex = parts.length - 1;
   const costs = listPartCosts(parts, money, estimateBuildCost).slice(0, lastIndex);
-  const taxTotal = sumOf(Object.values(money.taxReportedByClass));
+  const taxTotal = sumTaxByClass(money.taxReportedByClass);
   const refund = Math.max(0, money.moneyDelta + money.expenseReported - taxTotal);
   const refundIndex = parts.findIndex(isCancelPart);
   const deltas = costs.map((cost, i) => (i === refundIndex ? refund - cost : 0 - cost));

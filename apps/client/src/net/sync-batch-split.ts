@@ -13,6 +13,7 @@ import {
   type TaxByClass,
   type TaxRateByClass,
 } from '@city-link/protocol';
+import type { SyncAccrual } from './sync-accrual';
 import { createEmptySyncChanges } from './sync-changes';
 import {
   estimateItemBytes,
@@ -44,6 +45,8 @@ export interface SyncBatchDraft {
   moneyDelta: number;
   taxReportedByClass: TaxByClass;
   expenseReported: number;
+  /** `expenseReported` 里的每小时维护费。 */
+  maintenanceReported?: number;
   xpDelta: number;
   creditsApplied: number;
   changes: SyncChanges;
@@ -69,6 +72,8 @@ export interface QueuedSyncBatch {
   readonly moneyDelta: number;
   readonly taxReportedByClass: TaxByClass;
   readonly expenseReported: number;
+  /** `expenseReported` 里的每小时维护费；没有时按 0 算。 */
+  readonly maintenanceReported?: number;
   readonly xpDelta: number;
   readonly creditsApplied: number;
   readonly changes: SyncChanges;
@@ -80,6 +85,8 @@ export interface QueuedSyncBatch {
   readonly immediateOps?: ImmediateOp[];
   /** 从已经抵消的工程接过来、算在这一批支出里的钱（仅本地合并使用，不发往服务端）。 */
   readonly carriedCharges?: readonly KeptCharge[];
+  /** 可能已经发到服务端以后才并进来的自动收支（仅本地使用，不发往服务端）。 */
+  readonly lateAccrual?: SyncAccrual;
 }
 
 function formatPartBatchId(baseBatchId: string, partIndex: number, partCount: number): string {
@@ -107,6 +114,23 @@ function estimateBatchRequestBytes(cityId: string, batch: QueuedSyncBatch): numb
   return utf8ByteLength(JSON.stringify(envelope));
 }
 
+function pickTailOptionalFields(
+  draft: SyncBatchDraft,
+  baselineRebuild?: BaselineRebuild,
+): Pick<
+  QueuedSyncBatch,
+  'budgetByService' | 'taxByClass' | 'saveHeader' | 'baselineRebuild' | 'immediateOps'
+> {
+  return {
+    ...(draft.budgetByService ? { budgetByService: { ...draft.budgetByService } } : {}),
+    ...(draft.taxByClass ? { taxByClass: { ...draft.taxByClass } } : {}),
+    ...(draft.saveHeader ? { saveHeader: draft.saveHeader } : {}),
+    ...(baselineRebuild ? { baselineRebuild } : {}),
+    ...(draft.immediateOps ? { immediateOps: draft.immediateOps } : {}),
+  };
+}
+
+/** 只有最后一片带收支、经验和政策档位，维护费也在这里，服务端撤离线段的临时收支时才找得到。 */
 function buildTailBatch(
   draft: SyncBatchDraft,
   changes: SyncChanges,
@@ -128,15 +152,12 @@ function buildTailBatch(
     moneyDelta: draft.moneyDelta,
     taxReportedByClass: { ...draft.taxReportedByClass },
     expenseReported: draft.expenseReported,
+    maintenanceReported: draft.maintenanceReported ?? 0,
     xpDelta: draft.xpDelta,
     creditsApplied: draft.creditsApplied,
     changes: effectiveChanges,
     summaryReport: draft.summaryReport,
-    ...(draft.budgetByService ? { budgetByService: { ...draft.budgetByService } } : {}),
-    ...(draft.taxByClass ? { taxByClass: { ...draft.taxByClass } } : {}),
-    ...(draft.saveHeader ? { saveHeader: draft.saveHeader } : {}),
-    ...(baselineRebuild ? { baselineRebuild } : {}),
-    ...(draft.immediateOps ? { immediateOps: draft.immediateOps } : {}),
+    ...pickTailOptionalFields(draft, baselineRebuild),
   };
 }
 
@@ -155,6 +176,7 @@ function buildIntermediateBatch(
     moneyDelta: 0,
     taxReportedByClass: { ...ZERO_TAX },
     expenseReported: 0,
+    maintenanceReported: 0,
     xpDelta: 0,
     creditsApplied: draft.creditsApplied,
     changes,

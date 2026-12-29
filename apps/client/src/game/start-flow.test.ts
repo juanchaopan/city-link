@@ -291,6 +291,12 @@ function createMockClient(overrides: Partial<GameClient> = {}): GameClient {
         latestSeq: 0,
       }),
     ),
+    collectOfflineClaim: vi.fn(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        collected: true as const,
+      }),
+    ),
     levelUp: vi.fn(() =>
       Promise.resolve({
         serverTime: BASE_TIME,
