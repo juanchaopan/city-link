@@ -171,10 +171,8 @@ vi.mock('wx-server-sdk', () => ({
 }));
 
 import type { OfflineClaimDoc, RewardDoc } from '../../modules/trade/repository/trade-repository';
-import {
-  registerTradeAdContractTests,
-  type TradeAdContractHarness,
-} from '../../testing/trade-ad-contract-suite';
+import { registerTradeAdContractTests } from '../../testing/trade-ad-contract-suite';
+import type { TradeAdContractHarness } from '../../testing/trade-ad-harness';
 import { createCloudbaseTradeRepository } from './trade-repository';
 import { createCloudbaseVerifiedStorage } from './verified-storage';
 
@@ -639,7 +637,14 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
     const repo = createCloudbaseTradeRepository();
     return {
       repo,
-      seedPlayerAndCity({ playerId, cityId, status = 'active', syncSeq = 0, mailVersion = 0 }) {
+      seedPlayerAndCity({
+        playerId,
+        cityId,
+        status = 'active',
+        syncSeq = 0,
+        mailVersion = 0,
+        lastOfflineClaimId,
+      }) {
         getTable('player').set(playerId, {
           _id: playerId,
           city_id: status === 'active' ? cityId : null,
@@ -649,6 +654,7 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
           player_id: playerId,
           status,
           sync_seq: syncSeq,
+          ...(lastOfflineClaimId ? { last_offline_claim_id: lastOfflineClaimId } : {}),
         });
         getTable('city_inbox').set(cityId, {
           _id: cityId,

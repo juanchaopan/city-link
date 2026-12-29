@@ -8,6 +8,8 @@ import {
   type CreditListResult,
   type ExecutedAdResult,
   type MailClaimRewardResult,
+  type OfflineClaimSummary,
+  type OfflineCollectResult,
   type TaxByClass,
 } from '@city-link/protocol';
 import type { PlayerDoc } from '../../identity';
@@ -25,7 +27,6 @@ import type {
   CreateOfflineClaimTxResult,
   GrantCreditTxInput,
   GrantCreditTxResult,
-  OfflineClaimDoc,
   OfflineClaimDraft,
   RegionResultDoc,
   TradeRepository,
@@ -54,11 +55,19 @@ import {
   type GetAdStatusInput,
   type RunStaleVerifiedAdGrantsTickInput,
   type RunStaleVerifiedAdGrantsTickOutcome,
-  type TradeAdCityPort,
-  type TradeAdIdentityPort,
-  type TradeAdOpsPort,
-  type TradeAdWorldPort,
 } from './trade-ad-service';
+import type {
+  TradeAdCityPort,
+  TradeAdIdentityPort,
+  TradeAdOpsPort,
+  TradeAdWorldPort,
+} from './trade-ad-target';
+import {
+  buildOfflineClaimDoc,
+  executeCollectOfflineClaim,
+  findOpenOfflineClaim,
+  type CollectOfflineClaimInput,
+} from './trade-offline-service';
 import {
   runDailyMaintenanceTrade,
   runDueRegionSettlements,
@@ -120,6 +129,10 @@ export interface TradeService {
     nowMs?: number,
     cityGuard?: CitySyncGuard,
   ): Promise<CreateOfflineClaimTxResult>;
+  findOpenOfflineClaim(
+    lastOfflineClaimId: string | null | undefined,
+  ): Promise<OfflineClaimSummary | null>;
+  collectOfflineClaim(input: CollectOfflineClaimInput): Promise<OfflineCollectResult>;
   transferTollToCredit(
     input: Omit<TransferTollTxInput, 'nowMs'> & { nowMs?: number },
   ): Promise<TransferTollTxResult>;
@@ -152,21 +165,17 @@ export interface TradeService {
   ): Promise<RunDailyMaintenanceTradeOutcome>;
 }
 
-function buildOfflineClaimDoc(draft: OfflineClaimDraft): OfflineClaimDoc {
+async function loadCreditPage(
+  repository: TradeRepository,
+  query: { cityId: string; afterSeq: number; limit: number },
+  nowMs: number,
+): Promise<CreditListResult> {
+  const limit = Math.max(1, Math.min(MAX_CREDIT_LIST_LIMIT, Math.trunc(query.limit)));
+  const page = await repository.listCredits(query.cityId, query.afterSeq, limit);
   return {
-    id: draft.id,
-    city_id: draft.city_id,
-    from_time: draft.from_time,
-    to_time: draft.to_time,
-    cap_hours: draft.cap_hours,
-    extra_hours: draft.extra_hours,
-    tax_rate_by_class: draft.tax_rate_by_class,
-    tax_by_class: draft.tax_by_class,
-    maintenance: draft.maintenance,
-    tolls_shown: draft.tolls_shown,
-    doubled: false,
-    extended: false,
-    claimed_at: null,
+    serverTime: nowMs,
+    credits: page.credits.map(toPendingCredit),
+    latestSeq: page.latestSeq,
   };
 }
 
@@ -271,7 +280,7 @@ async function executeClaimLevelReward(
   };
 }
 
-/** 贸易与入账模块服务：原子防重入账、分页拉取、离线收益入账、过路费转入账、地区结算、国家汇总、升级奖励与广告/直接领取钩子。 */
+/** 贸易与入账模块服务：原子防重入账、分页拉取、离线收益入账与收下、过路费转入账、地区结算、国家汇总、升级奖励与广告/直接领取钩子。 */
 export function createTradeService({
   repository,
   now,
@@ -288,17 +297,8 @@ export function createTradeService({
   return {
     grantCredit: (input) =>
       repository.grantCreditIdempotent({ ...input, nowMs: input.nowMs ?? now() }),
-
-    async listCredits(cityId, afterSeq, limit = MAX_CREDIT_LIST_LIMIT) {
-      const clampedLimit = Math.max(1, Math.min(MAX_CREDIT_LIST_LIMIT, Math.trunc(limit)));
-      const page = await repository.listCredits(cityId, afterSeq, clampedLimit);
-      return {
-        serverTime: now(),
-        credits: page.credits.map(toPendingCredit),
-        latestSeq: page.latestSeq,
-      };
-    },
-
+    listCredits: (cityId, afterSeq, limit = MAX_CREDIT_LIST_LIMIT) =>
+      loadCreditPage(repository, { cityId, afterSeq, limit }, now()),
     createOfflineClaimWithCredit: (draft, nowMs, cityGuard) =>
       repository.createOfflineClaimWithCredit({
         claim: buildOfflineClaimDoc(draft),
@@ -307,10 +307,11 @@ export function createTradeService({
         nowMs: nowMs ?? now(),
         cityGuard,
       }),
-
+    findOpenOfflineClaim: (lastOfflineClaimId) =>
+      findOpenOfflineClaim(repository, lastOfflineClaimId),
+    collectOfflineClaim: (input) => executeCollectOfflineClaim(repository, input, now()),
     transferTollToCredit: (input) =>
       repository.transferTollToCredit({ ...input, nowMs: input.nowMs ?? now() }),
-
     listVerifiedAdGrants: (playerId, cityId) => repository.listVerifiedAdGrants(playerId, cityId),
     executeConfirmedAdGrants: (input) =>
       runConfirmedAdGrants(repository, input, input.nowMs ?? now()),

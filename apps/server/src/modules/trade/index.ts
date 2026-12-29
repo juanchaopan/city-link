@@ -7,6 +7,8 @@ export type {
   ClaimFreeGrantSlotResult,
   ClaimLevelRewardTxInput,
   ClaimLevelRewardTxResult,
+  CollectOfflineClaimTxInput,
+  CollectOfflineClaimTxResult,
   CreateOfflineClaimTxInput,
   CreateOfflineClaimTxResult,
   CreditCounterDoc,
@@ -48,13 +50,20 @@ export type {
   GetAdStatusInput,
   RunStaleVerifiedAdGrantsTickInput,
   RunStaleVerifiedAdGrantsTickOutcome,
+} from './service/trade-ad-service';
+export type {
   TradeAdCityInfo,
   TradeAdCityPort,
   TradeAdIdentityPort,
   TradeAdOpsPort,
   TradeAdServiceDeps,
   TradeAdWorldPort,
-} from './service/trade-ad-service';
+} from './service/trade-ad-target';
+export {
+  buildOfflineClaimDoc,
+  toOfflineClaimSummary,
+  type CollectOfflineClaimInput,
+} from './service/trade-offline-service';
 export {
   createTradeService,
   formatBeijingDate,

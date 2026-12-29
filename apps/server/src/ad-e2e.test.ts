@@ -37,6 +37,7 @@ import {
 import { describe, expect, it } from 'vitest';
 import { createAdCallbackHandler } from './handler/ad-callback';
 import { createMemoryServer, type MemoryServer } from './memory';
+import { makeOfflineClaim } from './testing/trade-ad-harness';
 
 const CALLBACK_TOKEN = 'e2e-ad-callback-token';
 const CALLBACK_AES_KEY = Buffer.from(
@@ -244,28 +245,19 @@ function seedLevelRewardAndMail(
   return mailId;
 }
 
-function seedOfflineClaim(server: MemoryServer, cityId: string): string {
-  const claimId = `${cityId}_1699900000000`;
-  server.database.offlineClaims.set(claimId, {
-    id: claimId,
-    city_id: cityId,
-    from_time: 1_699_900_000_000,
-    to_time: 1_699_900_000_000 + 720 * 60_000,
-    cap_hours: 480,
-    extra_hours: 0,
-    tax_rate_by_class: {
-      residential: 'normal',
-      commercial: 'normal',
-      industrial: 'normal',
-      agricultural: 'normal',
-    },
-    tax_by_class: { residential: 48_000, commercial: 24_000, industrial: 0, agricultural: 0 },
-    maintenance: 0,
-    tolls_shown: 0,
-    doubled: false,
-    extended: false,
-    claimed_at: null,
-  });
+/** 造一张还没收下的离线记录，并登记成这座城最近的一张。 */
+function seedLatestOfflineClaim(server: MemoryServer, cityId: string): string {
+  const claimId = `${cityId}_1700000000000`;
+  server.database.offlineClaims.set(
+    claimId,
+    makeOfflineClaim({
+      id: claimId,
+      city_id: cityId,
+      tax_by_class: { residential: 48_000, commercial: 24_000, industrial: 0, agricultural: 0 },
+      maintenance: 0,
+    }),
+  );
+  mustPresent(server.database.cities.get(cityId), 'city').last_offline_claim_id = claimId;
   return claimId;
 }
 
@@ -565,7 +557,7 @@ describe('激励视频与入账端到端集成（ad-e2e）', () => {
     expect(dblLvl2).toMatchObject({ ok: false, code: 'AD_ALREADY_CONSUMED' });
 
     // 2. 离线卡翻倍与延长各只成功一次（先翻倍再延长 -> 延长笔按双倍入账）
-    const claimId = seedOfflineClaim(server, ctx.cityId);
+    const claimId = seedLatestOfflineClaim(server, ctx.cityId);
     const offDbl1 = mustOk(
       await server.call(
         {

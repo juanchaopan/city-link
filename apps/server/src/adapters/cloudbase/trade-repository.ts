@@ -4,8 +4,6 @@ import type {
   AdGrantDoc,
   ClaimLevelRewardTxInput,
   ClaimLevelRewardTxResult,
-  CreateOfflineClaimTxInput,
-  CreateOfflineClaimTxResult,
   CreditCounterDoc,
   CreditDoc,
   DeleteExpiredRegionResultsOutcome,
@@ -27,7 +25,6 @@ import {
   getDatabase,
   getDocOrNull,
   runWithTxRetries,
-  toStoredDoc,
   type CloudbaseDatabase,
   type CloudbaseTransaction,
   type StoredDoc,
@@ -39,15 +36,15 @@ import {
   executeAdGrantInCloudbase,
   executeFreeGrantPurposeInCloudbase,
   findAdGrantByTransactionIdInCloudbase,
-  insertCreditInCloudbaseTx,
   listExecutedSpeedupGrantsInCloudbase,
   listStaleVerifiedAdGrantsInCloudbase,
   resolveActiveCityInboxInCloudbaseTx,
   toServerMailDocFromCloudbase,
   verifyAdGrantByCallbackInCloudbase,
-  verifyCityGuardInCloudbaseTx,
   type StoredMailRecord,
 } from './trade-ad-tx';
+import { insertCreditInCloudbaseTx, verifyCityGuardInCloudbaseTx } from './trade-credit-tx';
+import { collectOfflineClaimInCloudbase, createOfflineClaimInCloudbase } from './trade-offline-tx';
 
 async function grantCreditInCloudbase(
   db: CloudbaseDatabase,
@@ -62,37 +59,6 @@ async function grantCreditInCloudbase(
       return res.created
         ? ({ status: 'created', credit: res.credit } as const)
         : ({ status: 'existing', credit: res.credit } as const);
-    }),
-  );
-}
-
-async function createOfflineClaimInCloudbase(
-  db: CloudbaseDatabase,
-  input: CreateOfflineClaimTxInput,
-): Promise<CreateOfflineClaimTxResult> {
-  return runWithTxRetries(async () =>
-    db.runTransaction(async (tx) => {
-      if (!(await verifyCityGuardInCloudbaseTx(tx, input.claim.city_id, input.cityGuard))) {
-        return { status: 'stale' } as const;
-      }
-      const existingClaim = await getDocOrNull<StoredDoc<OfflineClaimDoc>>(
-        tx.collection('offline_claim').doc(input.claim.id),
-      );
-      const claimDoc = existingClaim ? fromStoredDoc(existingClaim) : input.claim;
-      if (!existingClaim) {
-        await tx.collection('offline_claim').add({ data: toStoredDoc(input.claim) });
-      }
-      const creditRes = await insertCreditInCloudbaseTx(tx, {
-        cityId: input.claim.city_id,
-        source: 'offline',
-        sourceId: input.claim.id,
-        amount: input.totalTax,
-        gameDate: input.gameDate,
-        nowMs: input.nowMs,
-      });
-      return !existingClaim || creditRes.created
-        ? ({ status: 'created', claim: claimDoc, credit: creditRes.credit } as const)
-        : ({ status: 'existing', claim: claimDoc, credit: creditRes.credit } as const);
     }),
   );
 }
@@ -513,7 +479,7 @@ async function findMailByIdInCloudbase(db: CloudbaseDatabase, mailId: string) {
   return doc ? toServerMailDocFromCloudbase(doc) : null;
 }
 
-/** 微信云数据库版 trade 仓储：所有入账、升级奖励与过路费划转均使用 doc() 事务保证幂等与连续序号。 */
+/** 微信云数据库版 trade 仓储：所有入账、离线记录、升级奖励与过路费划转均使用 doc() 事务保证幂等与连续序号。 */
 export function createCloudbaseTradeRepository(): TradeRepository {
   return {
     grantCreditIdempotent: (input) => grantCreditInCloudbase(getDatabase(), input),
@@ -522,6 +488,7 @@ export function createCloudbaseTradeRepository(): TradeRepository {
     findCreditsByCityAndSeqs: (cityId, seqs) =>
       findCreditsByCityAndSeqsInCloudbase(getDatabase(), cityId, seqs),
     createOfflineClaimWithCredit: (input) => createOfflineClaimInCloudbase(getDatabase(), input),
+    collectOfflineClaim: (input) => collectOfflineClaimInCloudbase(getDatabase(), input),
     transferTollToCredit: (input) => transferTollInCloudbase(getDatabase(), input),
 
     createAdGrant: (doc) => createAdGrantInCloudbase(getDatabase(), doc),

@@ -1,8 +1,6 @@
 import type { MailPayload } from '@city-link/protocol';
 import {
   buildNonCreditAdResultPayload,
-  computeOfflineDoubleAmount,
-  computeOfflineExtendAmount,
   isCityEndedOrEnding,
   MAIL_RETENTION_MS,
   normalizeMailCategory,
@@ -11,10 +9,8 @@ import {
 } from '../../modules/shared';
 import type {
   AdGrantDoc,
-  CitySyncGuard,
   ClaimFreeGrantSlotInput,
   ClaimFreeGrantSlotResult,
-  CreditDoc,
   ExecuteAdGrantTxInput,
   ExecuteAdGrantTxResult,
   ExecuteFreeGrantTxInput,
@@ -34,17 +30,8 @@ import {
   classifyExistingTxAdGrant,
 } from '../trade-ad-shared';
 import { cloneRecord, type MemoryDatabase, type StoredMemoryMailDoc } from './store';
-
-/** 校验城市是否仍在用且 sync_seq 未被推进。 */
-export function passesCityGuardInMemory(
-  db: MemoryDatabase,
-  cityId: string,
-  guard?: CitySyncGuard,
-): boolean {
-  if (!guard) return true;
-  const city = db.cities.get(cityId);
-  return city?.status === 'active' && city.sync_seq === guard.expectedSyncSeq;
-}
+import { insertCreditIfAbsentInMemory, passesCityGuardInMemory } from './trade-credit-tx';
+import { runOfflineBonusInMemory } from './trade-offline-tx';
 
 /** 将内存站内信文档转换为领域 ServerMailDoc。 */
 export function toServerMailDocFromMemory(raw: StoredMemoryMailDoc): ServerMailDoc {
@@ -70,54 +57,6 @@ export function resolveActiveCityInboxInMemory(db: MemoryDatabase, playerId: str
   const activeCityId = city && !isCityEndedOrEnding(city) ? city.id : null;
   const inbox = activeCityId ? db.cityInboxes.get(activeCityId) : undefined;
   return { activeCityId, inbox };
-}
-
-/** 按 source:sourceId 防重插入入账记录并推进 credit_counter 与 city_inbox.credit_seq。 */
-export function insertCreditIfAbsentInMemory(
-  db: MemoryDatabase,
-  params: {
-    cityId: string;
-    source: CreditDoc['source'];
-    sourceId: string;
-    amount: number;
-    gameDate: number;
-    nowMs: number;
-  },
-): { created: boolean; credit: CreditDoc } {
-  const creditId = `${params.source}:${params.sourceId}`;
-  const existing = db.credits.get(creditId);
-  if (existing) {
-    return { created: false, credit: cloneRecord(existing) };
-  }
-
-  const counter = db.creditCounters.get(params.cityId);
-  const seq = counter ? counter.next_seq : 1;
-  const credit: CreditDoc = {
-    id: creditId,
-    city_id: params.cityId,
-    seq,
-    source: params.source,
-    source_id: params.sourceId,
-    amount: params.amount,
-    game_date: params.gameDate,
-    created_at: params.nowMs,
-  };
-  db.credits.set(creditId, credit);
-
-  if (counter) {
-    counter.next_seq = seq + 1;
-  } else {
-    db.creditCounters.set(params.cityId, {
-      id: params.cityId,
-      city_id: params.cityId,
-      next_seq: seq + 1,
-    });
-  }
-  const inbox = db.cityInboxes.get(params.cityId);
-  if (inbox) {
-    inbox.credit_seq = seq;
-  }
-  return { created: true, credit: cloneRecord(credit) };
 }
 
 function isActiveCityInMemory(db: MemoryDatabase, cityId: string): boolean {
@@ -348,62 +287,6 @@ function runDoubleLevelRewardInMemory(
   });
 }
 
-function runDoubleOfflineInMemory(
-  db: MemoryDatabase,
-  params: { cityId: string; offlineClaimId: string; nowMs: number; gameDate: number },
-): AdPurposeEffectResult {
-  if (!isActiveCityInMemory(db, params.cityId)) return { status: 'city_ended' };
-  const claim = db.offlineClaims.get(params.offlineClaimId);
-  if (claim?.city_id !== params.cityId) return { status: 'invalid_target' };
-  if (claim.doubled) return { status: 'already_consumed' };
-
-  const amount = computeOfflineDoubleAmount(claim);
-  const creditRes = insertCreditIfAbsentInMemory(db, {
-    cityId: params.cityId,
-    source: 'offline_double',
-    sourceId: claim.id,
-    amount,
-    gameDate: params.gameDate,
-    nowMs: params.nowMs,
-  });
-  claim.doubled = true;
-  return {
-    status: 'executed',
-    credit: creditRes.credit,
-    offlineDoubled: true,
-    resultPayload: { creditSeq: creditRes.credit.seq, offlineDoubled: true },
-  };
-}
-
-function runExtendOfflineInMemory(
-  db: MemoryDatabase,
-  params: { cityId: string; offlineClaimId: string; nowMs: number; gameDate: number },
-): AdPurposeEffectResult {
-  if (!isActiveCityInMemory(db, params.cityId)) return { status: 'city_ended' };
-  const claim = db.offlineClaims.get(params.offlineClaimId);
-  if (claim?.city_id !== params.cityId) return { status: 'invalid_target' };
-  if (claim.extended) return { status: 'already_consumed' };
-
-  const { extendHours, amount } = computeOfflineExtendAmount(claim);
-  if (extendHours <= 0) return { status: 'invalid_target' };
-  const creditRes = insertCreditIfAbsentInMemory(db, {
-    cityId: params.cityId,
-    source: 'offline_extend',
-    sourceId: claim.id,
-    amount,
-    gameDate: params.gameDate,
-    nowMs: params.nowMs,
-  });
-  claim.extended = true;
-  claim.extra_hours = extendHours;
-  return {
-    status: 'executed',
-    credit: creditRes.credit,
-    offlineExtended: true,
-    resultPayload: { creditSeq: creditRes.credit.seq, offlineExtended: true },
-  };
-}
-
 function runCreditPurposeInMemory(
   db: MemoryDatabase,
   params: {
@@ -413,6 +296,7 @@ function runCreditPurposeInMemory(
     playerId: string;
     cityId: string;
     targetId: string;
+    onlyOpenClaim: boolean;
     nowMs: number;
     gameDate: number;
     mailExpiresAt: number;
@@ -444,17 +328,11 @@ function runCreditPurposeInMemory(
       mailExpiresAt: params.mailExpiresAt,
     });
   }
-  if (params.purpose === 'double_offline') {
-    return runDoubleOfflineInMemory(db, {
-      cityId: params.cityId,
-      offlineClaimId: params.targetId,
-      nowMs: params.nowMs,
-      gameDate: params.gameDate,
-    });
-  }
-  return runExtendOfflineInMemory(db, {
+  return runOfflineBonusInMemory(db, {
+    purpose: params.purpose,
     cityId: params.cityId,
     offlineClaimId: params.targetId,
+    onlyOpenClaim: params.onlyOpenClaim,
     nowMs: params.nowMs,
     gameDate: params.gameDate,
   });
@@ -523,6 +401,7 @@ function executeAdGrantPurposeInMemory(
     playerId: grant.player_id,
     cityId: input.cityId,
     targetId: grant.target_id,
+    onlyOpenClaim: false,
     nowMs: input.nowMs,
     gameDate: input.gameDate,
     mailExpiresAt: input.mailExpiresAt ?? input.nowMs + MAIL_RETENTION_MS,
@@ -564,6 +443,7 @@ export function runExecuteFreeGrantInMemory(
     playerId: input.playerId,
     cityId: input.cityId,
     targetId: input.targetId,
+    onlyOpenClaim: true,
     nowMs: input.nowMs,
     gameDate: input.gameDate,
     mailExpiresAt: input.mailExpiresAt ?? input.nowMs + MAIL_RETENTION_MS,

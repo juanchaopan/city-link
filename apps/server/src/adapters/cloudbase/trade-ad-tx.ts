@@ -4,8 +4,6 @@ import type { PlayerDoc } from '../../modules/identity/repository/identity-repos
 import type { JobDoc } from '../../modules/ops/repository/ops-repository';
 import {
   buildNonCreditAdResultPayload,
-  computeOfflineDoubleAmount,
-  computeOfflineExtendAmount,
   isCityEndedOrEnding,
   MAIL_RETENTION_MS,
   normalizeMailCategory,
@@ -14,18 +12,14 @@ import {
 } from '../../modules/shared';
 import type {
   AdGrantDoc,
-  CitySyncGuard,
   ClaimFreeGrantSlotInput,
   ClaimFreeGrantSlotResult,
-  CreditCounterDoc,
-  CreditDoc,
   ExecuteAdGrantTxInput,
   ExecuteAdGrantTxResult,
   ExecuteFreeGrantTxInput,
   ExecuteFreeGrantTxResult,
   FreeGrantCreditPurpose,
   FreeGrantDoc,
-  OfflineClaimDoc,
   RewardDoc,
   SpeedupGrantSummary,
   VerifyAdGrantByCallbackInput,
@@ -49,6 +43,12 @@ import {
   type CloudbaseTransaction,
   type StoredDoc,
 } from './db';
+import {
+  insertCreditInCloudbaseTx,
+  insertCreditsBatchInTx,
+  verifyCityGuardInCloudbaseTx,
+} from './trade-credit-tx';
+import { runOfflineBonusInTx } from './trade-offline-tx';
 
 /** 云数据库 mail 集合的原始文档结构。 */
 export interface StoredMailRecord {
@@ -80,17 +80,6 @@ export function toServerMailDocFromCloudbase(record: StoredMailRecord): ServerMa
   };
 }
 
-/** 事务内校验城市仍在用且 sync_seq 未被推进。 */
-export async function verifyCityGuardInCloudbaseTx(
-  tx: CloudbaseTransaction,
-  cityId: string,
-  guard?: CitySyncGuard,
-): Promise<boolean> {
-  if (!guard) return true;
-  const city = await getDocOrNull<StoredDoc<CityDoc>>(tx.collection('city').doc(cityId));
-  return city !== null && city.status === 'active' && city.sync_seq === guard.expectedSyncSeq;
-}
-
 /** 事务内解析玩家当前活跃城 ID 与 city_inbox。 */
 export async function resolveActiveCityInboxInCloudbaseTx(
   tx: CloudbaseTransaction,
@@ -105,129 +94,6 @@ export async function resolveActiveCityInboxInCloudbaseTx(
     tx.collection('city_inbox').doc(cityId),
   );
   return { activeCityId: cityId, activeInbox };
-}
-
-interface BatchCreditEntry {
-  source: CreditDoc['source'];
-  sourceId: string;
-  amount: number;
-}
-
-async function writeCounterAndInboxInTx(
-  tx: CloudbaseTransaction,
-  params: {
-    cityId: string;
-    hasCounter: boolean;
-    nextSeq: number;
-    lastCreatedSeq: number;
-    inboxExtraData?: Record<string, unknown>;
-  },
-): Promise<void> {
-  if (params.hasCounter) {
-    await tx
-      .collection('credit_counter')
-      .doc(params.cityId)
-      .update({ data: { next_seq: params.nextSeq } });
-  } else {
-    await tx.collection('credit_counter').add({
-      data: toStoredDoc<CreditCounterDoc>({
-        id: params.cityId,
-        city_id: params.cityId,
-        next_seq: params.nextSeq,
-      }),
-    });
-  }
-  await tx
-    .collection('city_inbox')
-    .doc(params.cityId)
-    .update({ data: { credit_seq: params.lastCreatedSeq, ...params.inboxExtraData } });
-}
-
-async function insertCreditsBatchInTx(
-  tx: CloudbaseTransaction,
-  params: {
-    cityId: string;
-    entries: readonly BatchCreditEntry[];
-    gameDate: number;
-    nowMs: number;
-    inboxExtraData?: Record<string, unknown>;
-  },
-): Promise<{ created: boolean; credit: CreditDoc }[]> {
-  const existingDocs = await Promise.all(
-    params.entries.map((entry) =>
-      getDocOrNull<StoredDoc<CreditDoc>>(
-        tx.collection('credit').doc(`${entry.source}:${entry.sourceId}`),
-      ),
-    ),
-  );
-  const allExisting = existingDocs.every((doc): doc is StoredDoc<CreditDoc> => doc !== null);
-  if (allExisting) {
-    return existingDocs.map((doc) => ({ created: false, credit: fromStoredDoc(doc) }));
-  }
-
-  const counter = await getDocOrNull<StoredDoc<CreditCounterDoc>>(
-    tx.collection('credit_counter').doc(params.cityId),
-  );
-  let nextSeq = counter ? counter.next_seq : 1;
-  let lastCreatedSeq = 0;
-  const results: { created: boolean; credit: CreditDoc }[] = [];
-
-  for (let i = 0; i < params.entries.length; i += 1) {
-    const existing = existingDocs[i];
-    const entry = params.entries[i];
-    if (!entry) continue;
-    if (existing) {
-      results.push({ created: false, credit: fromStoredDoc(existing) });
-      continue;
-    }
-    const credit: CreditDoc = {
-      id: `${entry.source}:${entry.sourceId}`,
-      city_id: params.cityId,
-      seq: nextSeq,
-      source: entry.source,
-      source_id: entry.sourceId,
-      amount: entry.amount,
-      game_date: params.gameDate,
-      created_at: params.nowMs,
-    };
-    await tx.collection('credit').add({ data: toStoredDoc(credit) });
-    lastCreatedSeq = nextSeq;
-    nextSeq += 1;
-    results.push({ created: true, credit });
-  }
-
-  await writeCounterAndInboxInTx(tx, {
-    cityId: params.cityId,
-    hasCounter: counter !== null,
-    nextSeq,
-    lastCreatedSeq,
-    inboxExtraData: params.inboxExtraData,
-  });
-  return results;
-}
-
-/** 事务内按 source:sourceId 防重插入单条入账记录并推进序号。 */
-export async function insertCreditInCloudbaseTx(
-  tx: CloudbaseTransaction,
-  params: {
-    cityId: string;
-    source: CreditDoc['source'];
-    sourceId: string;
-    amount: number;
-    gameDate: number;
-    nowMs: number;
-    inboxExtraData?: Record<string, unknown>;
-  },
-): Promise<{ created: boolean; credit: CreditDoc }> {
-  const [first] = await insertCreditsBatchInTx(tx, {
-    cityId: params.cityId,
-    entries: [{ source: params.source, sourceId: params.sourceId, amount: params.amount }],
-    gameDate: params.gameDate,
-    nowMs: params.nowMs,
-    inboxExtraData: params.inboxExtraData,
-  });
-  if (!first) throw new Error('入账批量写入结果为空');
-  return first;
 }
 
 async function isActiveCityInTx(tx: CloudbaseTransaction, cityId: string): Promise<boolean> {
@@ -526,72 +392,6 @@ async function runDoubleLevelRewardInTx(
   });
 }
 
-async function runDoubleOfflineInTx(
-  tx: CloudbaseTransaction,
-  params: { cityId: string; offlineClaimId: string; nowMs: number; gameDate: number },
-): Promise<AdPurposeEffectResult> {
-  if (!(await isActiveCityInTx(tx, params.cityId))) return { status: 'city_ended' };
-  const claim = await getDocOrNull<StoredDoc<OfflineClaimDoc>>(
-    tx.collection('offline_claim').doc(params.offlineClaimId),
-  );
-  if (claim?.city_id !== params.cityId) return { status: 'invalid_target' };
-  if (claim.doubled) return { status: 'already_consumed' };
-
-  const amount = computeOfflineDoubleAmount(claim);
-  const creditRes = await insertCreditInCloudbaseTx(tx, {
-    cityId: params.cityId,
-    source: 'offline_double',
-    sourceId: claim._id,
-    amount,
-    gameDate: params.gameDate,
-    nowMs: params.nowMs,
-  });
-  await tx
-    .collection('offline_claim')
-    .doc(claim._id)
-    .update({ data: { doubled: true } });
-  return {
-    status: 'executed',
-    credit: creditRes.credit,
-    offlineDoubled: true,
-    resultPayload: { creditSeq: creditRes.credit.seq, offlineDoubled: true },
-  };
-}
-
-async function runExtendOfflineInTx(
-  tx: CloudbaseTransaction,
-  params: { cityId: string; offlineClaimId: string; nowMs: number; gameDate: number },
-): Promise<AdPurposeEffectResult> {
-  if (!(await isActiveCityInTx(tx, params.cityId))) return { status: 'city_ended' };
-  const claim = await getDocOrNull<StoredDoc<OfflineClaimDoc>>(
-    tx.collection('offline_claim').doc(params.offlineClaimId),
-  );
-  if (claim?.city_id !== params.cityId) return { status: 'invalid_target' };
-  if (claim.extended) return { status: 'already_consumed' };
-
-  const { extendHours, amount } = computeOfflineExtendAmount(claim);
-  if (extendHours <= 0) return { status: 'invalid_target' };
-
-  const creditRes = await insertCreditInCloudbaseTx(tx, {
-    cityId: params.cityId,
-    source: 'offline_extend',
-    sourceId: claim._id,
-    amount,
-    gameDate: params.gameDate,
-    nowMs: params.nowMs,
-  });
-  await tx
-    .collection('offline_claim')
-    .doc(claim._id)
-    .update({ data: { extended: true, extra_hours: extendHours } });
-  return {
-    status: 'executed',
-    credit: creditRes.credit,
-    offlineExtended: true,
-    resultPayload: { creditSeq: creditRes.credit.seq, offlineExtended: true },
-  };
-}
-
 async function runCreditPurposeInTx(
   tx: CloudbaseTransaction,
   params: {
@@ -601,6 +401,7 @@ async function runCreditPurposeInTx(
     playerId: string;
     cityId: string;
     targetId: string;
+    onlyOpenClaim: boolean;
     nowMs: number;
     gameDate: number;
     mailExpiresAt: number;
@@ -632,17 +433,11 @@ async function runCreditPurposeInTx(
       mailExpiresAt: params.mailExpiresAt,
     });
   }
-  if (params.purpose === 'double_offline') {
-    return runDoubleOfflineInTx(tx, {
-      cityId: params.cityId,
-      offlineClaimId: params.targetId,
-      nowMs: params.nowMs,
-      gameDate: params.gameDate,
-    });
-  }
-  return runExtendOfflineInTx(tx, {
+  return runOfflineBonusInTx(tx, {
+    purpose: params.purpose,
     cityId: params.cityId,
     offlineClaimId: params.targetId,
+    onlyOpenClaim: params.onlyOpenClaim,
     nowMs: params.nowMs,
     gameDate: params.gameDate,
   });
@@ -720,6 +515,7 @@ async function runGrantPurposeInTx(
     playerId: grant.player_id,
     cityId: input.cityId,
     targetId: grant.target_id,
+    onlyOpenClaim: false,
     nowMs: input.nowMs,
     gameDate: input.gameDate,
     mailExpiresAt: input.mailExpiresAt ?? input.nowMs + MAIL_RETENTION_MS,
@@ -774,6 +570,7 @@ export async function executeFreeGrantPurposeInCloudbase(
         playerId: input.playerId,
         cityId: input.cityId,
         targetId: input.targetId,
+        onlyOpenClaim: true,
         nowMs: input.nowMs,
         gameDate: input.gameDate,
         mailExpiresAt: input.mailExpiresAt ?? input.nowMs + MAIL_RETENTION_MS,

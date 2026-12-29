@@ -184,6 +184,8 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     grantCredit: vi.fn(),
     listCredits: vi.fn(() => Promise.resolve({ serverTime: 42, credits: [], latestSeq: 0 })),
     createOfflineClaimWithCredit: vi.fn(),
+    findOpenOfflineClaim: vi.fn(() => Promise.resolve(null)),
+    collectOfflineClaim: vi.fn(() => Promise.resolve({ serverTime: 42, collected: true as const })),
     transferTollToCredit: vi.fn(),
     listVerifiedAdGrants: vi.fn(() => Promise.resolve([])),
     executeConfirmedAdGrants: vi.fn(() => Promise.resolve({ results: [], aborted: false })),
@@ -410,6 +412,12 @@ describe('入口路由与滑窗限流、维护模式', () => {
       { action: 'ad.complete', protocolVersion: PROTOCOL_VERSION, adGrantId: 'g1' },
       { action: 'ad.freeClaim', protocolVersion: PROTOCOL_VERSION, purpose: 'video_money' },
       { action: 'ad.status', protocolVersion: PROTOCOL_VERSION, adGrantId: 'g1' },
+      {
+        action: 'offline.collect',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId: 'p1_1',
+        offlineClaimId: 'p1_1_100',
+      },
     ];
     for (const req of blockedActions) {
       await expect(handle(req, caller)).resolves.toEqual({
@@ -438,6 +446,32 @@ describe('入口路由与滑窗限流、维护模式', () => {
     });
     expect(ownershipSpy).toHaveBeenCalledWith(samplePlayer, 'p1_1');
     expect(listSpy).toHaveBeenCalledWith('p1_1', 2);
+  });
+
+  it('offline.collect 转发至 trade.collectOfflineClaim 并透传领域错误', async () => {
+    const services = createStubServices();
+    const collectSpy = vi.spyOn(services.trade, 'collectOfflineClaim');
+    const handle = createRouter(services);
+    const request = {
+      action: 'offline.collect',
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: 'p1_1',
+      offlineClaimId: 'p1_1_100',
+    };
+
+    expect(await handle(request, caller)).toEqual({
+      ok: true,
+      requestId: 'request-1',
+      data: { serverTime: 42, collected: true },
+    });
+    expect(collectSpy).toHaveBeenCalledWith({
+      player: samplePlayer,
+      cityId: 'p1_1',
+      offlineClaimId: 'p1_1_100',
+    });
+
+    collectSpy.mockRejectedValueOnce(new AppError('NOT_FOUND', '离线记录不存在'));
+    expect(await handle(request, caller)).toMatchObject({ ok: false, code: 'NOT_FOUND' });
   });
 
   it('city.neighbors 校验登录后路由至 city.getCityNeighbors 并透传领域错误', async () => {

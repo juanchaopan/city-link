@@ -1,9 +1,7 @@
 import { describe } from 'vitest';
 import type { CityDoc } from '../../modules/city/repository/city-repository';
-import {
-  registerTradeAdContractTests,
-  type TradeAdContractHarness,
-} from '../../testing/trade-ad-contract-suite';
+import { registerTradeAdContractTests } from '../../testing/trade-ad-contract-suite';
+import type { TradeAdContractHarness } from '../../testing/trade-ad-harness';
 import { createMemoryDatabase } from './store';
 import { createMemoryTradeRepository } from './trade-repository';
 
@@ -12,7 +10,14 @@ function createMemoryTradeAdHarness(): TradeAdContractHarness {
   const repo = createMemoryTradeRepository(db);
   return {
     repo,
-    seedPlayerAndCity({ playerId, cityId, status = 'active', syncSeq = 0, mailVersion = 0 }) {
+    seedPlayerAndCity({
+      playerId,
+      cityId,
+      status = 'active',
+      syncSeq = 0,
+      mailVersion = 0,
+      lastOfflineClaimId,
+    }) {
       db.players.set(playerId, {
         id: playerId,
         kind: 'human',
@@ -34,6 +39,7 @@ function createMemoryTradeAdHarness(): TradeAdContractHarness {
         player_id: playerId,
         status,
         sync_seq: syncSeq,
+        ...(lastOfflineClaimId ? { last_offline_claim_id: lastOfflineClaimId } : {}),
       } as CityDoc);
       db.cityInboxes.set(cityId, {
         id: cityId,

@@ -233,6 +233,7 @@ async function handleEnter(
       state: 'active_city',
       sessionId: outcome.sessionId,
       city: outcome.city,
+      ...(outcome.offlineClaim ? { offlineClaim: outcome.offlineClaim } : {}),
       adRuntime,
     };
   }
@@ -358,7 +359,11 @@ async function handleCityScopedAction(
     case 'border.checkEdge':
       return services.city.checkBorderEdge(player, request);
     case 'offline.collect':
-      throw new AppError('BAD_REQUEST', '服务端不支持收下离线记录');
+      return services.trade.collectOfflineClaim({
+        player,
+        cityId: request.cityId,
+        offlineClaimId: request.offlineClaimId,
+      });
   }
 }
 

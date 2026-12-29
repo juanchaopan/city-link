@@ -4,11 +4,14 @@ import { describe, expect, it, vi } from 'vitest';
 import { createMemoryIdGenerator } from '../../../adapters/memory/id-generator';
 import { createMemoryDatabase, type MemoryDatabase } from '../../../adapters/memory/store';
 import { createMemoryTradeRepository } from '../../../adapters/memory/trade-repository';
+import { makeOfflineClaim } from '../../../testing/trade-ad-harness';
 import type { CityDoc } from '../../city/repository/city-repository';
 import type { PlayerDoc } from '../../identity';
 import { AppError, DEFAULT_FREE_GRANT_LIMITS, type LimitedAdPurposeKey } from '../../shared';
-import type { TradeAdCityInfo, TradeAdOpsPort, TradeAdWorldPort } from './trade-ad-service';
+import type { TradeAdCityInfo, TradeAdOpsPort, TradeAdWorldPort } from './trade-ad-target';
 import { createTradeService } from './trade-service';
+
+const OFFLINE_CLAIM_ID = 'p1_1_offline_1';
 
 function makePlayer(overrides: Partial<PlayerDoc> = {}): PlayerDoc {
   return {
@@ -93,6 +96,7 @@ function seedRigFixtures(
     player_id: 'p1',
     status: cityStatus,
     sync_seq: 1,
+    last_offline_claim_id: OFFLINE_CLAIM_ID,
   } as CityDoc);
   db.cityInboxes.set('p1_1', {
     id: 'p1_1',
@@ -129,26 +133,16 @@ function seedRigFixtures(
     resolved_at: null,
     expires_at: null,
   });
-  db.offlineClaims.set('p1_1_offline_1', {
-    id: 'p1_1_offline_1',
-    city_id: 'p1_1',
-    from_time: nowMs - 720 * 60_000,
-    to_time: nowMs,
-    cap_hours: 480,
-    extra_hours: 0,
-    tax_rate_by_class: {
-      residential: 'normal',
-      commercial: 'normal',
-      industrial: 'normal',
-      agricultural: 'normal',
-    },
-    tax_by_class: { residential: 48_000, commercial: 24_000, industrial: 0, agricultural: 0 },
-    maintenance: 5_000,
-    tolls_shown: 0,
-    doubled: false,
-    extended: false,
-    claimed_at: null,
-  });
+  db.offlineClaims.set(
+    OFFLINE_CLAIM_ID,
+    makeOfflineClaim({
+      id: OFFLINE_CLAIM_ID,
+      from_time: nowMs - 720 * 60_000,
+      to_time: nowMs,
+      tax_by_class: { residential: 48_000, commercial: 24_000, industrial: 0, agricultural: 0 },
+      maintenance: 5_000,
+    }),
+  );
 }
 
 function createRigCityInfo(options: AdTestRigOptions): TradeAdCityInfo {
@@ -167,6 +161,7 @@ function createRigCityInfo(options: AdTestRigOptions): TradeAdCityInfo {
     },
     verifiedHoursMilli: options.verifiedHoursMilli ?? 1_000,
     isEndingOrEnded: cityStatus !== 'active',
+    lastOfflineClaimId: OFFLINE_CLAIM_ID,
   };
 }
 
@@ -331,7 +326,7 @@ describe('激励视频业务服务（trade-ad-service）', () => {
     const beginOffD = await rig.trade.beginAd({
       player: rig.player,
       purpose: 'double_offline',
-      targetId: 'p1_1_offline_1',
+      targetId: OFFLINE_CLAIM_ID,
     });
     const doneOffD = await rig.trade.completeAd({
       player: rig.player,
@@ -346,7 +341,7 @@ describe('激励视频业务服务（trade-ad-service）', () => {
     const beginOffE = await rig.trade.beginAd({
       player: rig.player,
       purpose: 'extend_offline',
-      targetId: 'p1_1_offline_1',
+      targetId: OFFLINE_CLAIM_ID,
     });
     const doneOffE = await rig.trade.completeAd({
       player: rig.player,
@@ -390,6 +385,83 @@ describe('激励视频业务服务（trade-ad-service）', () => {
       slotPreview: { current: { slotId: 'c_1_1_2' } },
     });
     expect(doneReroll.adRuntime.freeGrantRemaining.reroll_slot).toBe(2);
+  });
+
+  it('翻倍、延长只认最近一张还没收下的离线记录，收下前已经开始的视频照常执行', async () => {
+    const rig = createAdTestRig({ adMode: 'fallback' });
+    const { player } = rig;
+    rig.db.offlineClaims.set('p1_1_offline_0', makeOfflineClaim({ id: 'p1_1_offline_0' }));
+    const target = { player, purpose: 'double_offline' as const, targetId: OFFLINE_CLAIM_ID };
+    const consumed = { code: 'AD_ALREADY_CONSUMED' };
+
+    const older = { ...target, targetId: 'p1_1_offline_0' };
+    await expect(rig.trade.beginAd(older)).rejects.toMatchObject(consumed);
+    await expect(rig.trade.freeClaimAd(older)).rejects.toMatchObject(consumed);
+
+    const started = await rig.trade.beginAd(target);
+    expect(
+      await rig.trade.collectOfflineClaim({
+        player,
+        cityId: 'p1_1',
+        offlineClaimId: OFFLINE_CLAIM_ID,
+      }),
+    ).toEqual({ serverTime: rig.getNow(), collected: true });
+
+    for (const purpose of ['double_offline', 'extend_offline'] as const) {
+      await expect(rig.trade.beginAd({ ...target, purpose })).rejects.toMatchObject(consumed);
+      await expect(rig.trade.freeClaimAd({ ...target, purpose })).rejects.toMatchObject(consumed);
+    }
+    expect(rig.db.freeGrants.size).toBe(0);
+    expect(rig.db.credits.size).toBe(0);
+
+    const done = await rig.trade.completeAd({ player, adGrantId: started.adGrantId });
+    expect(done).toMatchObject({
+      status: 'executed',
+      offlineDoubled: true,
+      credit: { source: 'offline_double', amount: 72_000 },
+    });
+  });
+
+  it('直接领取核对完、写入前离线记录被收下时，不入账并退回当天次数', async () => {
+    const rig = createAdTestRig({ limits: { double_offline: 1 } });
+    const claimSlot = rig.repository.claimFreeGrantSlot.bind(rig.repository);
+    vi.spyOn(rig.repository, 'claimFreeGrantSlot').mockImplementationOnce(async (input) => {
+      const claimed = await claimSlot(input);
+      await rig.repository.collectOfflineClaim({
+        playerId: 'p1',
+        cityId: 'p1_1',
+        offlineClaimId: OFFLINE_CLAIM_ID,
+        nowMs: rig.getNow(),
+      });
+      return claimed;
+    });
+
+    await expect(
+      rig.trade.freeClaimAd({
+        player: rig.player,
+        purpose: 'double_offline',
+        targetId: OFFLINE_CLAIM_ID,
+      }),
+    ).rejects.toMatchObject({ code: 'AD_ALREADY_CONSUMED' });
+    expect(rig.db.credits.size).toBe(0);
+    expect(rig.db.freeGrants.size).toBe(0);
+    expect(rig.db.offlineClaims.get(OFFLINE_CLAIM_ID)).toMatchObject({
+      doubled: false,
+      claimed_at: rig.getNow(),
+    });
+  });
+
+  it('collectOfflineClaim 把归属不符和城市已结束转成 NOT_FOUND 与 CITY_ENDED', async () => {
+    const rig = createAdTestRig();
+    const request = { cityId: 'p1_1', offlineClaimId: OFFLINE_CLAIM_ID };
+    await expect(
+      rig.trade.collectOfflineClaim({ ...request, player: makePlayer({ id: 'p_other' }) }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+
+    const ended = createAdTestRig({ cityStatus: 'history' });
+    await expect(
+      ended.trade.collectOfflineClaim({ ...request, player: ended.player }),
+    ).rejects.toMatchObject({ code: 'CITY_ENDED' });
   });
 
   it('SSV 模式不信任客户端完成上报，仅在回调核验后经 completeAd / getAdStatus 执行且不消耗每日配额', async () => {
@@ -713,7 +785,7 @@ describe('激励视频业务服务（trade-ad-service）', () => {
       status: 'history',
       sync_seq: 1,
     } as CityDoc);
-    const consumedClaim = rig.db.offlineClaims.get('p1_1_offline_1');
+    const consumedClaim = rig.db.offlineClaims.get(OFFLINE_CLAIM_ID);
     if (consumedClaim) consumedClaim.doubled = true;
 
     for (let i = 0; i < 20; i += 1) {
@@ -752,7 +824,7 @@ describe('激励视频业务服务（trade-ad-service）', () => {
           player_id: 'p1',
           city_id: 'p1_1',
           purpose: 'double_offline',
-          target_id: 'p1_1_offline_1', // 已 doubled
+          target_id: OFFLINE_CLAIM_ID, // 已 doubled
           state: 'verified',
           transaction_id: `tx_poison_${String(i)}`,
           shown_at: verifiedAt0 - 1_000,
