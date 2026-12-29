@@ -23,6 +23,8 @@ import type {
   CityWasteStatus,
   EmptyZoneTileDiagnosis,
   IntersectionKind,
+  OfflineCatchUp,
+  OfflineCatchUpTarget,
   ParkClusterInfo,
   ParkVariant,
   PolicyTier,
@@ -40,6 +42,7 @@ import type {
 } from '@city-link/sim';
 import type { Climate, TerrainData } from '@city-link/terrain/codec';
 import type { ActiveDataViewState, DataViewMode, ServiceViewSubMode } from './build-catalog';
+import type { BuildSyncBatchInput } from './build-sync-input';
 import type { FacilityInspectDetail, ReadonlyBuildingRenderItem } from './city-sim-helpers';
 import type { GameClockSnapshot } from './game-clock';
 import type { Store } from './store';
@@ -285,6 +288,19 @@ export interface CitySimSession {
   exportSave(saveSeq?: number): CitySaveData;
   syncMeta(patch: CitySimMetaPatch): void;
   setMoney(money: number): void;
+  setBankruptcyCheckSuspended(suspended: boolean): void;
+  evaluateBankruptcyNow(simNowMs: number): BankruptcyTransitionEvent;
+  setOfflinePopXpHourCap(hoursRemaining: number | null): void;
+  createOfflineCatchUp(target: OfflineCatchUpTarget): OfflineCatchUp;
+  commitOfflineCatchUp(
+    departureSave: CitySaveData,
+    events: readonly SimSchedulerEvent[],
+    simNowMs: number,
+  ): {
+    readonly syncChanges: Partial<SyncChanges> | null;
+    readonly conversionCancels: readonly BuildSyncBatchInput[];
+  };
+  skipOfflineCatchUpTo(departureSave: CitySaveData, targetSimTime: number, simNowMs: number): void;
   stepFrame(simNowMs: number, perfNowMs?: number): SimFrameStepResult;
   markTilesDirty(tiles: Iterable<number>): readonly DirtyChunkCoord[];
   markAllChunksDirty(): void;

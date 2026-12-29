@@ -188,6 +188,7 @@ export interface EconomyControllerOptions {
   readonly syncController?: EconomySyncSink;
   readonly saveManager?: { markDirty(): void };
   readonly getBorderPorts?: () => readonly FreightBorderPortRef[];
+  readonly getFrozenDisplayMoney?: () => number | null;
   readonly now?: () => number;
   readonly displayStepMs?: number;
   readonly displaySmoothSteps?: number;
@@ -329,13 +330,28 @@ function resolveBankruptcyRemainingMs(state: CitySimState, nowMs: number): numbe
   return Math.max(0, (state.bankruptDeadline ?? nowMs) - nowMs);
 }
 
+function resolveHudDisplayMoney(
+  display: PerSecondMoneyDisplay,
+  money: number,
+  nowMs: number,
+  getFrozenDisplayMoney?: () => number | null,
+): number {
+  const frozen = getFrozenDisplayMoney?.() ?? null;
+  if (frozen !== null) {
+    display.snap(frozen);
+    return frozen;
+  }
+  return display.syncTarget(money, nowMs);
+}
+
 function buildEconomyHudSnapshot(
   session: CitySimSession,
   display: PerSecondMoneyDisplay,
   nowMs: number,
+  getFrozenDisplayMoney?: () => number | null,
 ): EconomyHudSnapshot {
   const state = session.getState();
-  const displayMoney = display.syncTarget(state.money, nowMs);
+  const displayMoney = resolveHudDisplayMoney(display, state.money, nowMs, getFrozenDisplayMoney);
   const inBankruptcyProtection = state.bankruptSince !== null && state.bankruptDeadline !== null;
   return {
     displayMoney,
@@ -441,10 +457,11 @@ function buildEconomyViewModel(
   session: CitySimSession,
   display: PerSecondMoneyDisplay,
   nowMs: number,
+  getFrozenDisplayMoney?: () => number | null,
 ): EconomyViewModel {
   const state = session.getState();
   const config = session.getConfig();
-  const displayMoney = display.syncTarget(state.money, nowMs);
+  const displayMoney = resolveHudDisplayMoney(display, state.money, nowMs, getFrozenDisplayMoney);
   const summary = summarizeHourlyLedger(state.recentHourlyLedger);
   const breakdowns = buildLedgerBreakdowns(summary);
   const splitUnlocked = hasActiveCityHall(state, config);
@@ -674,8 +691,20 @@ export function createEconomyController(options: EconomyControllerOptions): Econ
   } | null = null;
 
   return {
-    getEconomyViewModel: (nowMs) => buildEconomyViewModel(options.session, display, nowMs ?? now()),
-    getHudSnapshot: (nowMs) => buildEconomyHudSnapshot(options.session, display, nowMs ?? now()),
+    getEconomyViewModel: (nowMs) =>
+      buildEconomyViewModel(
+        options.session,
+        display,
+        nowMs ?? now(),
+        options.getFrozenDisplayMoney,
+      ),
+    getHudSnapshot: (nowMs) =>
+      buildEconomyHudSnapshot(
+        options.session,
+        display,
+        nowMs ?? now(),
+        options.getFrozenDisplayMoney,
+      ),
     getEconomyOverlayData(category) {
       const state = options.session.getState();
       const borderPorts = category === 'toll' ? (options.getBorderPorts?.() ?? []) : [];
@@ -689,10 +718,16 @@ export function createEconomyController(options: EconomyControllerOptions): Econ
     },
     setTaxTier: (scope, tier) => applyTaxTierChange(options, scope, tier),
     canAffordAction: (cost) => canAffordCityAction(options.session.getState().money, cost),
-    snapDisplayMoney: () => display.snap(options.session.getState().money),
-    getDisplayMoney: (nowMs) =>
-      nowMs === undefined
+    snapDisplayMoney: () => {
+      const frozen = options.getFrozenDisplayMoney?.() ?? null;
+      return display.snap(frozen ?? options.session.getState().money);
+    },
+    getDisplayMoney: (nowMs) => {
+      const frozen = options.getFrozenDisplayMoney?.() ?? null;
+      if (frozen !== null) return frozen;
+      return nowMs === undefined
         ? display.getDisplayMoney()
-        : display.syncTarget(options.session.getState().money, nowMs),
+        : display.syncTarget(options.session.getState().money, nowMs);
+    },
   };
 }
