@@ -1,43 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { OfflineClaimDoc, RewardDoc } from '../../modules/trade/repository/trade-repository';
+import {
+  FakeCloudDatabase,
+  type FakeDbCall,
+  type FakeRecord,
+} from '../../testing/fake-cloud-database';
+import { registerTradeAdContractTests } from '../../testing/trade-ad-contract-suite';
+import type { TradeAdContractHarness } from '../../testing/trade-ad-harness';
 
-interface MockCloudState {
-  tables: Map<string, Map<string, Record<string, unknown>>>;
-  files: Map<string, Buffer>;
-  inboxUpdateCount: number;
-  lastOrderBy: { field: string; order: string } | null;
-}
-
-const mockCloud: MockCloudState = vi.hoisted(() => ({
-  tables: new Map(),
-  files: new Map(),
-  inboxUpdateCount: 0,
-  lastOrderBy: null,
-}));
-
-function getTable(name: string): Map<string, Record<string, unknown>> {
-  let table = mockCloud.tables.get(name);
-  if (!table) {
-    table = new Map();
-    mockCloud.tables.set(name, table);
-  }
-  return table;
-}
-
-function matchWhereValue(actual: unknown, expected: unknown): boolean {
-  if (typeof expected !== 'object' || expected === null) return actual === expected;
-  if ('$gt' in expected)
-    return typeof actual === 'number' && actual > (expected as { $gt: number }).$gt;
-  if ('$lt' in expected)
-    return typeof actual === 'number' && actual < (expected as { $lt: number }).$lt;
-  if ('$lte' in expected)
-    return typeof actual === 'number' && actual <= (expected as { $lte: number }).$lte;
-  if ('$in' in expected) return (expected as { $in: unknown[] }).$in.includes(actual);
-  return actual === expected;
-}
-
-function matchWhere(doc: Record<string, unknown>, cond: Record<string, unknown>): boolean {
-  return Object.entries(cond).every(([k, v]) => matchWhereValue(doc[k], v));
-}
+const fake = new FakeCloudDatabase();
+const files = new Map<string, Buffer>();
 
 vi.mock('wx-server-sdk', () => ({
   default: {
@@ -45,150 +17,55 @@ vi.mock('wx-server-sdk', () => ({
     init: vi.fn(),
     uploadFile: ({ cloudPath, fileContent }: { cloudPath: string; fileContent: Buffer }) => {
       const fileID = `cloud://env/${cloudPath}`;
-      mockCloud.files.set(fileID, Buffer.from(fileContent));
+      files.set(fileID, Buffer.from(fileContent));
       return Promise.resolve({ fileID });
     },
     downloadFile: ({ fileID }: { fileID: string }) => {
-      const content = mockCloud.files.get(fileID);
+      const content = files.get(fileID);
       if (!content) return Promise.reject(new Error('FILE_NOT_FOUND'));
       return Promise.resolve({ fileContent: Buffer.from(content) });
     },
     deleteFile: ({ fileList }: { fileList: string[] }) => {
-      for (const fileID of fileList) mockCloud.files.delete(fileID);
+      for (const fileID of fileList) files.delete(fileID);
       return Promise.resolve({ fileList });
     },
-    database: () => ({
-      command: {
-        gt: (v: unknown) => ({ $gt: v }),
-        lt: (v: unknown) => ({ $lt: v }),
-        lte: (v: unknown) => ({ $lte: v }),
-        in: (v: readonly unknown[]) => ({ $in: v }),
-        inc: (delta: number) => ({ $inc: delta }),
-      },
-      collection: (name: string) => ({
-        where: (cond: Record<string, unknown>) => {
-          let orderField = 'seq';
-          let orderDir: 'asc' | 'desc' = 'asc';
-          let limitCount = 1000;
-          const query = {
-            field: () => query,
-            orderBy: (field: string, order: 'asc' | 'desc') => {
-              orderField = field;
-              orderDir = order;
-              mockCloud.lastOrderBy = { field, order };
-              return query;
-            },
-            limit: (max: number) => {
-              limitCount = max;
-              return query;
-            },
-            get: () => {
-              const data = Array.from(getTable(name).values())
-                .filter((d) => matchWhere(d, cond))
-                .sort((a, b) => {
-                  const diff = Number(a[orderField] ?? 0) - Number(b[orderField] ?? 0);
-                  return orderDir === 'desc' ? -diff : diff;
-                })
-                .slice(0, limitCount)
-                .map((d) => ({ ...d }));
-              return Promise.resolve({ data });
-            },
-            update: ({ data }: { data: Record<string, unknown> }) => {
-              const table = getTable(name);
-              let updated = 0;
-              for (const doc of table.values()) {
-                if (matchWhere(doc, cond)) {
-                  Object.assign(doc, data);
-                  updated += 1;
-                }
-              }
-              return Promise.resolve({ stats: { updated } });
-            },
-            remove: () => {
-              const table = getTable(name);
-              let removed = 0;
-              for (const [id, d] of Array.from(table.entries())) {
-                if (matchWhere(d, cond)) {
-                  table.delete(id);
-                  removed += 1;
-                }
-              }
-              return Promise.resolve({ stats: { removed } });
-            },
-          };
-          return query;
-        },
-        doc: (id: string) => ({
-          get: () => {
-            const doc = getTable(name).get(id);
-            if (!doc) return Promise.reject(new Error('document does not exist'));
-            return Promise.resolve({ data: { ...doc } });
-          },
-          set: ({ data }: { data: Record<string, unknown> }) => {
-            getTable(name).set(id, { _id: id, ...data });
-            return Promise.resolve({ stats: { updated: 1 } });
-          },
-        }),
-        add: ({ data }: { data: Record<string, unknown> }) => {
-          const id = String(data._id);
-          if (getTable(name).has(id)) {
-            return Promise.reject(new Error('DOCUMENT_ID_EXIST'));
-          }
-          getTable(name).set(id, { ...data });
-          return Promise.resolve({ _id: id });
-        },
-      }),
-      runTransaction: async <T>(run: (tx: unknown) => Promise<T>): Promise<T> =>
-        run({
-          collection: (name: string) => ({
-            doc: (id: string) => ({
-              get: () => {
-                const doc = getTable(name).get(id);
-                if (!doc) return Promise.reject(new Error('document does not exist'));
-                return Promise.resolve({ data: { ...doc } });
-              },
-              update: ({ data }: { data: Record<string, unknown> }) => {
-                if (name === 'city_inbox') {
-                  mockCloud.inboxUpdateCount += 1;
-                }
-                const doc = getTable(name).get(id);
-                if (doc) Object.assign(doc, data);
-                return Promise.resolve({ stats: { updated: doc ? 1 : 0 } });
-              },
-            }),
-            add: ({ data }: { data: Record<string, unknown> }) => {
-              const id = String(data._id);
-              if (getTable(name).has(id)) {
-                return Promise.reject(new Error('DOCUMENT_ID_EXIST'));
-              }
-              getTable(name).set(id, { ...data });
-              return Promise.resolve({ _id: id });
-            },
-          }),
-        }),
-    }),
+    database: () => fake,
   },
 }));
 
-import type { OfflineClaimDoc, RewardDoc } from '../../modules/trade/repository/trade-repository';
-import { registerTradeAdContractTests } from '../../testing/trade-ad-contract-suite';
-import type { TradeAdContractHarness } from '../../testing/trade-ad-harness';
 import { createCloudbaseTradeRepository } from './trade-repository';
 import { createCloudbaseVerifiedStorage } from './verified-storage';
 
+function recordCalls(): FakeDbCall[] {
+  const calls: FakeDbCall[] = [];
+  fake.onCall = (call) => calls.push(call);
+  return calls;
+}
+
+function countInboxUpdates(calls: readonly FakeDbCall[]): number {
+  return calls.filter((call) => call.op === 'update' && call.collection === 'city_inbox').length;
+}
+
+/** 读出一份文档，主键还原成领域文档的 `id`。 */
+function readDomainDoc(collection: string, id: string): FakeRecord | null {
+  const raw = fake.table(collection).get(id);
+  if (!raw) return null;
+  const { _id, ...rest } = raw;
+  return { id: _id, ...rest };
+}
+
 describe('云开发 trade 仓储与已核数据云存储', () => {
   beforeEach(() => {
-    mockCloud.tables.clear();
-    mockCloud.files.clear();
-    mockCloud.inboxUpdateCount = 0;
-    mockCloud.lastOrderBy = null;
+    fake.reset();
+    files.clear();
   });
 
   it('云开发入账保证防重且 seq 连续，过路费仅首次入账成功时扣减 toll_pending，受 cityGuard 保护', async () => {
     const repo = createCloudbaseTradeRepository();
-    getTable('city').set('p1_1', { _id: 'p1_1', status: 'active', sync_seq: 1 });
-    getTable('credit_counter').set('p1_1', { _id: 'p1_1', city_id: 'p1_1', next_seq: 2 });
-    getTable('city_inbox').set('p1_1', {
+    const inboxes = fake.table('city_inbox');
+    fake.table('city').set('p1_1', { _id: 'p1_1', status: 'active', sync_seq: 1 });
+    fake.table('credit_counter').set('p1_1', { _id: 'p1_1', city_id: 'p1_1', next_seq: 2 });
+    inboxes.set('p1_1', {
       _id: 'p1_1',
       city_id: 'p1_1',
       credit_seq: 1,
@@ -217,10 +94,10 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
       nowMs: 1_000,
     });
     expect(g1Dup).toMatchObject({ status: 'existing', credit: { seq: 2 } });
-    expect(getTable('credit_counter').get('p1_1')?.next_seq).toBe(3);
+    expect(fake.table('credit_counter').get('p1_1')?.next_seq).toBe(3);
 
     // 2. 过路费入账写成了才扣 toll_pending（且单事务仅更新一次 city_inbox），重复执行不扣
-    mockCloud.inboxUpdateCount = 0;
+    const calls = recordCalls();
     const t1 = await repo.transferTollToCredit({
       cityId: 'p1_1',
       amount: 4_000,
@@ -230,11 +107,10 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
       cityGuard: { expectedSyncSeq: 1 },
     });
     expect(t1).toMatchObject({ status: 'created', credit: { seq: 3, amount: 4_000 } });
-    expect(mockCloud.inboxUpdateCount).toBe(1);
-    expect(getTable('city_inbox').get('p1_1')?.toll_pending).toBe(0);
+    expect(countInboxUpdates(calls)).toBe(1);
+    expect(inboxes.get('p1_1')?.toll_pending).toBe(0);
 
-    const inbox = getTable('city_inbox').get('p1_1');
-    if (inbox) inbox.toll_pending = 2_500;
+    inboxes.set('p1_1', { ...inboxes.get('p1_1'), toll_pending: 2_500 });
     const t1Dup = await repo.transferTollToCredit({
       cityId: 'p1_1',
       amount: 4_000,
@@ -244,7 +120,7 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
       cityGuard: { expectedSyncSeq: 1 },
     });
     expect(t1Dup.status).toBe('already_credited');
-    expect(getTable('city_inbox').get('p1_1')?.toll_pending).toBe(2_500);
+    expect(inboxes.get('p1_1')?.toll_pending).toBe(2_500);
 
     // 3. cityGuard 优先于 amount <= 0 检查：旧 syncSeq 即使 amount=0 也返回 stale（与内存适配器一致）
     const staleZero = await repo.transferTollToCredit({
@@ -263,12 +139,12 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
     expect(pageLimit1.latestSeq).toBe(3);
 
     // 当 inbox.credit_seq 落后于 credit_counter 时仍取 (next_seq - 1)
-    if (inbox) inbox.credit_seq = 1;
+    inboxes.set('p1_1', { ...inboxes.get('p1_1'), credit_seq: 1 });
     const pageFromCounter = await repo.listCredits('p1_1', 1, 1);
     expect(pageFromCounter.latestSeq).toBe(3);
 
     // 5. listVerifiedAdGrants 按 shown_at 升序返回
-    getTable('ad_grant').set('ad-late', {
+    fake.table('ad_grant').set('ad-late', {
       _id: 'ad-late',
       player_id: 'p1',
       city_id: 'p1_1',
@@ -277,7 +153,7 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
       state: 'verified',
       shown_at: 2_000,
     });
-    getTable('ad_grant').set('ad-early', {
+    fake.table('ad_grant').set('ad-early', {
       _id: 'ad-early',
       player_id: 'p1',
       city_id: 'p1_1',
@@ -288,21 +164,18 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
     });
     const grants = await repo.listVerifiedAdGrants('p1', 'p1_1');
     expect(grants.map((g) => g.id)).toEqual(['ad-early', 'ad-late']);
-    expect(mockCloud.lastOrderBy).toEqual({ field: 'shown_at', order: 'asc' });
+    expect(calls.at(-1)?.orders).toEqual([{ field: 'shown_at', order: 'asc' }]);
 
     // 6. findLatestRegionResult 支持指定游戏日回查与不传游戏日查最新
-    getTable('region_result').set('c_1_1_4', {
-      _id: 'c_1_1_4',
-      region_id: 'c_1_1',
-      game_date: 4,
-      per_city: {},
-    });
-    getTable('region_result').set('c_1_1_6', {
-      _id: 'c_1_1_6',
-      region_id: 'c_1_1',
-      game_date: 6,
-      per_city: {},
-    });
+    for (const gameDate of [4, 6]) {
+      const id = `c_1_1_${String(gameDate)}`;
+      fake.table('region_result').set(id, {
+        _id: id,
+        region_id: 'c_1_1',
+        game_date: gameDate,
+        per_city: {},
+      });
+    }
     expect((await repo.findLatestRegionResult('c_1_1', 5))?.game_date).toBe(4);
     expect((await repo.findLatestRegionResult('c_1_1'))?.game_date).toBe(6);
   });
@@ -330,17 +203,22 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
 
   it('claimLevelRewardTransaction 单事务入账当前活跃城（含跨城领取）、无活跃城拒 CITY_ENDED、拒绝越权并幂等补全站内信', async () => {
     const repo = createCloudbaseTradeRepository();
-    getTable('player').set('p1', { _id: 'p1', city_id: null });
-    getTable('city').set('p1_1', { _id: 'p1_1', status: 'history' });
-    getTable('city').set('p1_2', { _id: 'p1_2', status: 'active' });
-    getTable('credit_counter').set('p1_2', { _id: 'p1_2', city_id: 'p1_2', next_seq: 2 });
-    getTable('city_inbox').set('p1_2', {
+    const players = fake.table('player');
+    const cities = fake.table('city');
+    const inboxes = fake.table('city_inbox');
+    const rewards = fake.table('reward');
+    const mails = fake.table('mail');
+    players.set('p1', { _id: 'p1', city_id: null });
+    cities.set('p1_1', { _id: 'p1_1', status: 'history' });
+    cities.set('p1_2', { _id: 'p1_2', status: 'active' });
+    fake.table('credit_counter').set('p1_2', { _id: 'p1_2', city_id: 'p1_2', next_seq: 2 });
+    inboxes.set('p1_2', {
       _id: 'p1_2',
       city_id: 'p1_2',
       credit_seq: 1,
       mail_version: 3,
     });
-    getTable('reward').set('level_reward_p1_2', {
+    rewards.set('level_reward_p1_2', {
       _id: 'level_reward_p1_2',
       mail_id: 'level_reward_p1_2',
       player_id: 'p1',
@@ -351,7 +229,7 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
       doubled: false,
       created_at: 1_000,
     });
-    getTable('mail').set('level_reward_p1_2', {
+    mails.set('level_reward_p1_2', {
       _id: 'level_reward_p1_2',
       player_id: 'p1',
       city_id: 'p1_1',
@@ -385,12 +263,12 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
         mailExpiresAt: 32_000,
       }),
     ).rejects.toMatchObject({ code: 'CITY_ENDED' });
-    expect(getTable('reward').get('level_reward_p1_2')?.claimed_at).toBeNull();
-    expect(getTable('mail').get('level_reward_p1_2')?.resolved_at).toBeNull();
+    expect(rewards.get('level_reward_p1_2')?.claimed_at).toBeNull();
+    expect(mails.get('level_reward_p1_2')?.resolved_at).toBeNull();
 
     // 3. 玩家新开活跃二城 p1_2 后领取旧城 p1_1 的未领奖励 -> 单事务入账 p1_2、推进 credit_seq 与 mail_version、解决站内信
-    getTable('player').set('p1', { _id: 'p1', city_id: 'p1_2' });
-    mockCloud.inboxUpdateCount = 0;
+    players.set('p1', { _id: 'p1', city_id: 'p1_2' });
+    const calls = recordCalls();
     const first = await repo.claimLevelRewardTransaction({
       mailId: 'level_reward_p1_2',
       playerId: 'p1',
@@ -412,8 +290,8 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
       expires_at: 32_000,
     });
     expect(first.mailVersion).toBe(4);
-    expect(mockCloud.inboxUpdateCount).toBe(1);
-    expect(getTable('city_inbox').get('p1_2')).toMatchObject({ credit_seq: 2, mail_version: 4 });
+    expect(countInboxUpdates(calls)).toBe(1);
+    expect(inboxes.get('p1_2')).toMatchObject({ credit_seq: 2, mail_version: 4 });
 
     // 4. 重复领取幂等返回，不重复推进 credit_seq/mail_version
     const second = await repo.claimLevelRewardTransaction({
@@ -426,18 +304,18 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
     expect(second.alreadyClaimed).toBe(true);
     expect(second.credit).toEqual(first.credit);
     expect(second.mailVersion).toBe(4);
-    expect(getTable('credit_counter').get('p1_2')?.next_seq).toBe(3);
+    expect(fake.table('credit_counter').get('p1_2')?.next_seq).toBe(3);
 
     // 5. 跨城重复领旧城已存在 credit（模拟 reward.claimed_at 未落盘）时，credited_city_id 回填旧城 credit.city_id
-    getTable('city').set('p1_3', { _id: 'p1_3', status: 'active' });
-    getTable('city_inbox').set('p1_3', {
+    cities.set('p1_3', { _id: 'p1_3', status: 'active' });
+    inboxes.set('p1_3', {
       _id: 'p1_3',
       city_id: 'p1_3',
       credit_seq: 1,
       mail_version: 0,
     });
-    getTable('player').set('p1', { _id: 'p1', city_id: 'p1_3' });
-    getTable('reward').set('level_reward_p1_2', {
+    players.set('p1', { _id: 'p1', city_id: 'p1_3' });
+    rewards.set('level_reward_p1_2', {
       _id: 'level_reward_p1_2',
       mail_id: 'level_reward_p1_2',
       player_id: 'p1',
@@ -459,10 +337,10 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
     expect(crossCityReplay.alreadyClaimed).toBe(true);
     expect(crossCityReplay.credit.city_id).toBe('p1_2');
     expect(crossCityReplay.reward.credited_city_id).toBe('p1_2');
-    expect(getTable('reward').get('level_reward_p1_2')?.credited_city_id).toBe('p1_2');
+    expect(rewards.get('level_reward_p1_2')?.credited_city_id).toBe('p1_2');
 
     // 6. 盖章破产 postCommitDone=false 窗口（status='active' 且 cityEndReason='bankrupt'）拦截未领奖励返回 CITY_ENDED
-    getTable('city').set('p1_3', {
+    cities.set('p1_3', {
       _id: 'p1_3',
       status: 'active',
       last_batch_result: {
@@ -475,7 +353,7 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
         postCommitDone: false,
       },
     });
-    getTable('reward').set('level_reward_p1_3', {
+    rewards.set('level_reward_p1_3', {
       _id: 'level_reward_p1_3',
       mail_id: 'level_reward_p1_3',
       player_id: 'p1',
@@ -487,7 +365,7 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
       doubled: false,
       created_at: 4_000,
     });
-    getTable('mail').set('level_reward_p1_3', {
+    mails.set('level_reward_p1_3', {
       _id: 'level_reward_p1_3',
       player_id: 'p1',
       city_id: 'p1_3',
@@ -508,12 +386,13 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
         mailExpiresAt: 35_000,
       }),
     ).rejects.toMatchObject({ code: 'CITY_ENDED' });
-    expect(getTable('reward').get('level_reward_p1_3')?.claimed_at).toBeNull();
-    expect(getTable('credit').has('level_reward:level_reward_p1_3')).toBe(false);
+    expect(rewards.get('level_reward_p1_3')?.claimed_at).toBeNull();
+    expect(fake.table('credit').has('level_reward:level_reward_p1_3')).toBe(false);
   });
 
   it('region_result、national_demand、foreign_market 三集合读写、按国日批查与过期清理契约', async () => {
     const repo = createCloudbaseTradeRepository();
+    const regionResults = fake.table('region_result');
 
     // 1. region_result 幂等保存、按主键查询、按国家+游戏日批量查询、按 created_at 过期清理
     await repo.saveRegionResult({
@@ -555,8 +434,8 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
 
     const removed = await repo.deleteExpiredRegionResults(5_000);
     expect(removed).toEqual({ deleted: 1, hasMore: false });
-    expect(getTable('region_result').has('c_1_1_1')).toBe(false);
-    expect(getTable('region_result').has('c_1_2_1')).toBe(true);
+    expect(regionResults.has('c_1_1_1')).toBe(false);
+    expect(regionResults.has('c_1_2_1')).toBe(true);
 
     // 1b. 有界分批删除：5 条过期记录按 limit=2 分 3 批删净，未过期记录保留
     for (let i = 1; i <= 5; i += 1) {
@@ -575,7 +454,7 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
     expect(batch2).toEqual({ deleted: 2, hasMore: true });
     const batch3 = await repo.deleteExpiredRegionResults(5_000, 2);
     expect(batch3).toEqual({ deleted: 1, hasMore: false });
-    expect(getTable('region_result').has('c_1_2_1')).toBe(true);
+    expect(regionResults.has('c_1_2_1')).toBe(true);
 
     // 2. national_demand 保存、主键查、批量查重（超 100 分片）与查最新
     await repo.saveNationalDemand({
@@ -633,10 +512,9 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
   });
 
   registerTradeAdContractTests((): TradeAdContractHarness => {
-    mockCloud.tables.clear();
-    const repo = createCloudbaseTradeRepository();
+    fake.reset();
     return {
-      repo,
+      repo: createCloudbaseTradeRepository(),
       seedPlayerAndCity({
         playerId,
         cityId,
@@ -645,18 +523,18 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
         mailVersion = 0,
         lastOfflineClaimId,
       }) {
-        getTable('player').set(playerId, {
+        fake.table('player').set(playerId, {
           _id: playerId,
           city_id: status === 'active' ? cityId : null,
         });
-        getTable('city').set(cityId, {
+        fake.table('city').set(cityId, {
           _id: cityId,
           player_id: playerId,
           status,
           sync_seq: syncSeq,
           ...(lastOfflineClaimId ? { last_offline_claim_id: lastOfflineClaimId } : {}),
         });
-        getTable('city_inbox').set(cityId, {
+        fake.table('city_inbox').set(cityId, {
           _id: cityId,
           city_id: cityId,
           credit_seq: 0,
@@ -672,7 +550,7 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
         claimedAt = null,
         doubled = false,
       }) {
-        getTable('reward').set(mailId, {
+        fake.table('reward').set(mailId, {
           _id: mailId,
           mail_id: mailId,
           player_id: playerId,
@@ -683,7 +561,7 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
           doubled,
           created_at: 1_000,
         });
-        getTable('mail').set(mailId, {
+        fake.table('mail').set(mailId, {
           _id: mailId,
           player_id: playerId,
           city_id: cityId,
@@ -698,25 +576,15 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
       },
       seedOfflineClaim(claim) {
         const { id, ...rest } = claim;
-        getTable('offline_claim').set(id, { _id: id, ...rest });
+        fake.table('offline_claim').set(id, { _id: id, ...rest });
       },
       getCreditCount(cityId) {
-        return Array.from(getTable('credit').values()).filter((c) => c.city_id === cityId).length;
+        return Array.from(fake.table('credit').values()).filter((c) => c.city_id === cityId).length;
       },
-      getReward(mailId) {
-        const raw = getTable('reward').get(mailId);
-        if (!raw) return null;
-        const { _id, ...rest } = raw;
-        return { id: String(_id), ...rest } as unknown as RewardDoc;
-      },
-      getOfflineClaim(id) {
-        const raw = getTable('offline_claim').get(id);
-        if (!raw) return null;
-        const { _id, ...rest } = raw;
-        return { id: String(_id), ...rest } as unknown as OfflineClaimDoc;
-      },
+      getReward: (mailId) => readDomainDoc('reward', mailId) as RewardDoc | null,
+      getOfflineClaim: (id) => readDomainDoc('offline_claim', id) as OfflineClaimDoc | null,
       seedDoneCityEndJob(cityId) {
-        getTable('job_queue').set(`city_end_${cityId}`, {
+        fake.table('job_queue').set(`city_end_${cityId}`, {
           _id: `city_end_${cityId}`,
           kind: 'city_end',
           key: cityId,
@@ -730,7 +598,7 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
         });
       },
       getJobState(jobId) {
-        const raw = getTable('job_queue').get(jobId);
+        const raw = fake.table('job_queue').get(jobId);
         if (!raw) return null;
         return {
           state: String(raw.state),

@@ -1,113 +1,21 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
+import { FakeCloudDatabase } from '../../testing/fake-cloud-database';
 
-interface FakeCollectionState {
-  docs: Map<string, Record<string, unknown>>;
-}
-
-interface MockState {
-  collections: Map<string, FakeCollectionState>;
-  transactionRejection: (() => Promise<never>) | null;
-  updateCalls: { collection: string; id: string; data: Record<string, unknown> }[];
-  whereInCalls: number;
-}
-
-const mockState: MockState = vi.hoisted(() => ({
-  collections: new Map<string, FakeCollectionState>(),
-  transactionRejection: null,
-  updateCalls: [],
-  whereInCalls: 0,
-}));
-
-function getCollection(name: string): FakeCollectionState {
-  let state = mockState.collections.get(name);
-  if (!state) {
-    state = { docs: new Map() };
-    mockState.collections.set(name, state);
-  }
-  return state;
-}
+const fake = new FakeCloudDatabase();
 
 vi.mock('wx-server-sdk', () => ({
-  default: {
-    DYNAMIC_CURRENT_ENV: 'current',
-    init: vi.fn(),
-    database: () => ({
-      command: {
-        in: (values: readonly unknown[]) => ({ $in: values }),
-      },
-      collection: (name: string) => ({
-        where: (condition: Record<string, unknown>) => ({
-          limit: () => ({
-            get: () => {
-              const id = condition._id;
-              if (typeof id === 'object' && id !== null && '$in' in id) {
-                mockState.whereInCalls += 1;
-                const ids = (id as { $in: unknown[] }).$in;
-                const data = Array.from(getCollection(name).docs.values()).filter((doc) =>
-                  ids.includes(doc._id),
-                );
-                return Promise.resolve({ data });
-              }
-              if (typeof id !== 'string') return Promise.resolve({ data: [] });
-              const found = getCollection(name).docs.get(id);
-              return Promise.resolve({ data: found ? [found] : [] });
-            },
-          }),
-        }),
-        doc: (id: string) => ({
-          update: ({ data }: { data: Record<string, unknown> }) => {
-            mockState.updateCalls.push({ collection: name, id, data });
-            const existing = getCollection(name).docs.get(id);
-            if (existing) {
-              Object.assign(existing, data);
-            }
-            return Promise.resolve({ stats: { updated: existing ? 1 : 0 } });
-          },
-        }),
-      }),
-      runTransaction: async (run: (tx: unknown) => Promise<unknown>) => {
-        if (mockState.transactionRejection !== null) {
-          await mockState.transactionRejection();
-        }
-        const staged: { collection: string; id: string; doc: Record<string, unknown> }[] = [];
-        const tx = {
-          collection: (name: string) => ({
-            doc: (id: string) => ({
-              get: () => {
-                const found = getCollection(name).docs.get(id);
-                if (!found) return Promise.reject(new Error('document does not exist'));
-                return Promise.resolve({ data: { ...found } });
-              },
-              update: ({ data }: { data: Record<string, unknown> }) => {
-                const existing = getCollection(name).docs.get(id);
-                if (existing) Object.assign(existing, data);
-                return Promise.resolve({ stats: { updated: existing ? 1 : 0 } });
-              },
-            }),
-            add: ({ data }: { data: Record<string, unknown> }) => {
-              const id = String(data._id);
-              if (getCollection(name).docs.has(id)) {
-                return Promise.reject(
-                  Object.assign(new Error('DOCUMENT_ID_EXIST'), { errCode: -502001 }),
-                );
-              }
-              staged.push({ collection: name, id, doc: { ...data } });
-              return Promise.resolve({ _id: id });
-            },
-          }),
-        };
-        const result = await run(tx);
-        for (const item of staged) {
-          getCollection(item.collection).docs.set(item.id, item.doc);
-        }
-        return result;
-      },
-    }),
-  },
+  default: { DYNAMIC_CURRENT_ENV: 'current', init: vi.fn(), database: () => fake },
 }));
 
 import { createCloudbaseIdentityRepository } from './identity-repository';
+
+/** 让之后的事务一开始就带着这个错误失败。 */
+function rejectTransactions(error: unknown): void {
+  fake.onCall = ({ op }) => {
+    if (op === 'transaction') throw error as Error;
+  };
+}
 
 function makeSamplePlayer(id: string): PlayerDoc {
   return {
@@ -130,10 +38,7 @@ function makeSamplePlayer(id: string): PlayerDoc {
 
 describe('云开发 identity 仓储', () => {
   beforeEach(() => {
-    mockState.collections.clear();
-    mockState.transactionRejection = null;
-    mockState.updateCalls.length = 0;
-    mockState.whereInCalls = 0;
+    fake.reset();
   });
 
   it('在事务里写入 player_openid 与 player，并支持按哈希和玩家编号查回', async () => {
@@ -147,7 +52,7 @@ describe('云开发 identity 仓储', () => {
     if (!created.created) return;
 
     expect(created.player).toEqual(sample);
-    expect(getCollection('player_openid').docs.get('hash-1')).toEqual({
+    expect(fake.table('player_openid').get('hash-1')).toEqual({
       _id: 'hash-1',
       player_id: 'player-1',
     });
@@ -183,7 +88,7 @@ describe('云开发 identity 仓储', () => {
     ];
 
     for (const { hash, error } of conflictErrors) {
-      mockState.transactionRejection = vi.fn<() => Promise<never>>().mockRejectedValue(error);
+      rejectTransactions(error);
       await expect(repo.createPlayerWithOpenid(hash, makeSamplePlayer('p-err'))).resolves.toEqual({
         created: false,
         reason: 'openid_exists',
@@ -207,7 +112,7 @@ describe('云开发 identity 仓储', () => {
     ];
 
     for (const { hash, error } of nonConflictErrors) {
-      mockState.transactionRejection = vi.fn<() => Promise<never>>().mockRejectedValue(error);
+      rejectTransactions(error);
       await expect(repo.createPlayerWithOpenid(hash, makeSamplePlayer('p-err'))).rejects.toBe(
         error,
       );
@@ -234,18 +139,18 @@ describe('云开发 identity 仓储', () => {
 
   it('findPlayersByIds 空数组直接返回且非空使用单次 _.in 批量查询', async () => {
     const repo = createCloudbaseIdentityRepository();
-    expect(await repo.findPlayersByIds([])).toEqual([]);
-    expect(mockState.whereInCalls).toBe(0);
+    await repo.createPlayerWithOpenid('hash-a', makeSamplePlayer('player-a'));
+    await repo.createPlayerWithOpenid('hash-b', makeSamplePlayer('player-b'));
 
-    const p1 = makeSamplePlayer('player-a');
-    const p2 = makeSamplePlayer('player-b');
-    await repo.createPlayerWithOpenid('hash-a', p1);
-    await repo.createPlayerWithOpenid('hash-b', p2);
+    const queries: unknown[] = [];
+    fake.onCall = ({ where }) => queries.push(where);
+    expect(await repo.findPlayersByIds([])).toEqual([]);
+    expect(queries).toEqual([]);
 
     const found = await repo.findPlayersByIds(['player-a', 'player-b', 'player-a', 'missing']);
     expect(found).toHaveLength(2);
     expect(found.map((p) => p.id).sort()).toEqual(['player-a', 'player-b']);
-    expect(mockState.whereInCalls).toBe(1);
+    expect(queries).toEqual([{ _id: { $in: ['player-a', 'player-b', 'missing'] } }]);
   });
 
   it('findPlayerById 兼容缺失 levels_rewarded 的旧文档并补为空数组', async () => {
@@ -254,7 +159,7 @@ describe('云开发 identity 仓储', () => {
     const raw: Record<string, unknown> = { ...legacy, _id: legacy.id };
     delete raw.id;
     delete raw.levels_rewarded;
-    getCollection('player').docs.set(legacy.id, raw);
+    fake.table('player').set(legacy.id, raw);
 
     const loaded = await repo.findPlayerById(legacy.id);
     expect(loaded?.levels_rewarded).toEqual([]);

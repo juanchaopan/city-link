@@ -45,8 +45,9 @@ export function resolveDepartureState(
 }
 
 /**
- * 中间分片要留给后面分片用的数；最后一片显式写 `null`，
- * 因为云数据库更新嵌套对象时是合并，省略字段会留下旧值。
+ * 中间分片要留给后面分片用的数。
+ *
+ * 最后一片结清了这次离开，两项都写 `null`，表示没有进行到一半的分批；下一次离开重新取离开时的数。
  */
 export function buildPartProgress(
   { partIndex, partCount }: Pick<CitySyncRequest, 'partIndex' | 'partCount'>,
