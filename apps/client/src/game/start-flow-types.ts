@@ -144,6 +144,7 @@ export interface CityScreenState extends UpdateOverlayFields {
   readonly money: number;
   readonly displayMoney?: number;
   readonly logicalMoney?: number;
+  readonly displayMoneyFrozen?: boolean;
   readonly usedDefaultName: boolean;
   readonly offline: boolean;
   readonly connectionStatus?: ConnectionStatus;

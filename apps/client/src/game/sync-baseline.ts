@@ -50,15 +50,17 @@ export function createBaselineRebuildDraft(params: {
   readonly sentAt: number;
   readonly save: CitySaveData;
   readonly saveHash: string;
+  readonly xpDelta?: number;
 }): SyncBatchDraft {
   const { cityId, sentAt, save, saveHash } = params;
+  const xpDelta = Math.max(0, Math.trunc(params.xpDelta ?? 0));
   const buildDraft = (fullChanges: SyncChanges): SyncBatchDraft => ({
     configVersion: params.configVersion,
     clientSentAt: sentAt,
     moneyDelta: 0,
     taxReportedByClass: ZERO_TAX,
     expenseReported: 0,
-    xpDelta: 0,
+    xpDelta,
     creditsApplied: params.creditsApplied,
     changes: createEmptySyncChanges(),
     summaryReport: EMPTY_SUMMARY,

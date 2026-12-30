@@ -1011,8 +1011,11 @@ describe('四条进城路径与离线流程全链路（StartFlow）', () => {
 
     await flow.start();
     expect(flow.getOfflineReturnController()?.getSnapshot().catchUp.active).toBe(false);
+    // 已有城市无本地存档冷启动后立即触发一次进城同步并清零 hadLongHideOrEnter
+    await vi.waitFor(() => {
+      expect(syncCity).toHaveBeenCalledTimes(1);
+    });
 
-    await flow.getSyncController()?.syncNow();
     nowMs = BASE_MS + 20 * 60_000;
     await flow.getSyncController()?.syncNow();
     expect(flow.getOfflineReturnController()?.getSnapshot().visibleCard).toMatchObject({
@@ -1112,8 +1115,9 @@ describe('四条进城路径与离线流程全链路（StartFlow）', () => {
     const newClaim = makeClaim({ id: 'p1_1_new_claim' });
     const syncCity = vi
       .fn()
+      .mockResolvedValueOnce(makeSyncResponse({ serverTime: BASE_MS, syncSeq: 2 }))
       .mockResolvedValueOnce(
-        makeSyncResponse({ serverTime: BASE_MS + 60_000, syncSeq: 2, offlineClaim: newClaim }),
+        makeSyncResponse({ serverTime: BASE_MS + 60_000, syncSeq: 3, offlineClaim: newClaim }),
       )
       .mockRejectedValueOnce(
         new GameClientError({

@@ -61,6 +61,7 @@ export interface CityOfflineCoordinatorOptions {
   readonly getIsOnline: () => boolean;
   readonly perfNow?: () => number;
   readonly onCatchUpStateChange?: (state: OfflineCatchUpUiState) => void;
+  readonly onCatchUpCompletedOffline?: () => void;
   readonly onXpMetaSynced?: (xp: number, xpTotal: number) => void;
   readonly onRefreshClaimState?: () => void;
   readonly onServerError?: (error: GameClientError) => void;
@@ -91,6 +92,7 @@ interface CoordinatorRuntime {
   readonly unsubCatchUp: () => void;
   hadLongHideOrEnter: boolean;
   awaitingOfflineSettlement: boolean;
+  deferredBootstrapClaim: OfflineClaimSummary | null;
   disposed: boolean;
 }
 
@@ -136,6 +138,7 @@ function applyInlineStepAccruals(
 function enqueueCatchUpOutcomeToSync(
   options: CityOfflineCoordinatorOptions,
   outcome: OfflineCatchUpOutcome,
+  extra?: { readonly skipXpAccrual?: boolean },
 ): void {
   const { session, syncController } = options;
   for (const cancelInput of outcome.conversionCancels) {
@@ -144,7 +147,7 @@ function enqueueCatchUpOutcomeToSync(
   if (outcome.syncChanges) {
     syncController.enqueueLocalChanges({ changes: outcome.syncChanges });
   }
-  if (outcome.offlinePopulationXp > 0) {
+  if (!extra?.skipXpAccrual && outcome.offlinePopulationXp > 0) {
     syncController.recordLocalXpAccrual(outcome.offlinePopulationXp);
   }
   const capHours = session.getConfig().time.offlineCapGameHours;
@@ -213,6 +216,30 @@ const AWAY_ENTRY_REASONS: ReadonlySet<CityEntryReason> = new Set([
   'baseline_loaded',
 ]);
 
+function flushDeferredBootstrapClaimIfAny(rt: CoordinatorRuntime): void {
+  if (!rt.deferredBootstrapClaim) return;
+  const fallback = rt.deferredBootstrapClaim;
+  rt.deferredBootstrapClaim = null;
+  rt.returnController.receiveBootstrapClaim(fallback);
+}
+
+function isFreshlyCreatedCityEntry(
+  city: ActiveCityBootstrap,
+  reason: CityEntryReason,
+  serverNowMs: number,
+  awaySec: number,
+): boolean {
+  return (
+    reason === 'cold_start' && city.syncSeq === 0 && serverNowMs <= city.createdAt && awaySec === 0
+  );
+}
+
+function commitBaselineBeforeInlineIfPending(syncController: SyncController): void {
+  if (!syncController.hasPendingBaselineRebuild()) return;
+  syncController.commitPendingBaselineRebuild({ xpDelta: 0 });
+  syncController.setSyncPaused(false);
+}
+
 async function advanceOnCityEntry(rt: CoordinatorRuntime, params: CityEntryParams): Promise<void> {
   const { session, syncController, city } = rt.options;
   const serverNowMs = rt.options.getServerNowMs();
@@ -221,14 +248,44 @@ async function advanceOnCityEntry(rt: CoordinatorRuntime, params: CityEntryParam
     beginCatchUpInRuntime(rt);
     return;
   }
+  commitBaselineBeforeInlineIfPending(syncController);
   const isOnline = rt.options.getIsOnline();
   if (awaySec > 0 && isOnline) {
     applyInlineStepAccruals(session, syncController, serverNowMs);
   }
-  const needsSync = awaySec > 0 || params.reason === 'show' || params.reason === 'network_online';
-  if (!params.skipImmediateSync && isOnline && needsSync) {
-    await syncController.syncNow();
+  if (isFreshlyCreatedCityEntry(city, params.reason, serverNowMs, awaySec)) {
+    rt.hadLongHideOrEnter = false;
+    flushDeferredBootstrapClaimIfAny(rt);
+    return;
   }
+  if (params.skipImmediateSync || !isOnline) return;
+  const resetBackoff = params.reason === 'show' || params.reason === 'network_online';
+  await syncController.syncNow(undefined, {
+    gatherForOfflineGap: rt.awaitingOfflineSettlement,
+    gather: true,
+    resetBackoff,
+  });
+}
+
+function shouldDeferBootstrapClaim(rt: CoordinatorRuntime, params: CityEntryParams): boolean {
+  if (params.deferForBaseline || rt.catchUpRunner.isRunning()) return true;
+  const { session, city } = rt.options;
+  const awaySec = computeAwaySeconds(
+    session.getState().simTime,
+    rt.options.getServerNowMs(),
+    city.clockOrigin,
+  );
+  return exceedsOfflineCatchUpThreshold(awaySec, session.getConfig());
+}
+
+function stageBootstrapClaimForEntry(rt: CoordinatorRuntime, params: CityEntryParams): void {
+  if (!params.bootstrapClaim) return;
+  if (shouldDeferBootstrapClaim(rt, params)) {
+    rt.deferredBootstrapClaim = params.bootstrapClaim;
+    return;
+  }
+  rt.deferredBootstrapClaim = null;
+  rt.returnController.receiveBootstrapClaim(params.bootstrapClaim);
 }
 
 async function handleCityEntryInRuntime(
@@ -237,7 +294,7 @@ async function handleCityEntryInRuntime(
 ): Promise<void> {
   if (rt.disposed) return;
   if (AWAY_ENTRY_REASONS.has(params.reason)) rt.hadLongHideOrEnter = true;
-  if (params.bootstrapClaim) rt.returnController.receiveBootstrapClaim(params.bootstrapClaim);
+  stageBootstrapClaimForEntry(rt, params);
   if (rt.options.getIsOnline()) void rt.returnController.flushPendingCollectReports();
   if (params.deferForBaseline || rt.catchUpRunner.isRunning()) return;
   await advanceOnCityEntry(rt, params);
@@ -259,17 +316,36 @@ function handleSyncResultInRuntime(
   alignSessionMoneyAndXpOnSync(rt.options, result, newlyAppliedCredits);
 
   if (result.offlineClaim) {
+    rt.deferredBootstrapClaim = null;
     finishOfflineSettlementWindow(rt, result.serverTime);
     const titleKind: OfflineCardTitleKind = rt.hadLongHideOrEnter ? 'away' : 'network_recovered';
     rt.returnController.receiveSyncClaim(result.offlineClaim, titleKind);
     rt.hadLongHideOrEnter = false;
     return;
   }
+  flushDeferredBootstrapClaimIfAny(rt);
   if (rt.awaitingOfflineSettlement && !rt.catchUpRunner.isRunning()) {
     finishOfflineSettlementWindow(rt, result.serverTime);
     rt.returnController.flushHighlightsIfNoCard();
   }
   rt.hadLongHideOrEnter = false;
+}
+
+function handleCatchUpCompleted(rt: CoordinatorRuntime, outcome: OfflineCatchUpOutcome): void {
+  if (rt.disposed) return;
+  const { options, returnController } = rt;
+  persistLocalSaveAfterCatchUp(options);
+  const committedBaseline = options.syncController.commitPendingBaselineRebuild({
+    xpDelta: outcome.offlinePopulationXp,
+  });
+  enqueueCatchUpOutcomeToSync(options, outcome, { skipXpAccrual: committedBaseline });
+  returnController.setHighlightBuildingIds(outcome.highlightBuildingIds);
+  options.syncController.setSyncPaused(false);
+  if (options.getIsOnline()) {
+    void options.syncController.syncNow(undefined, { gatherForOfflineGap: true });
+  } else {
+    options.onCatchUpCompletedOffline?.();
+  }
 }
 
 function buildCoordinatorRuntime(options: CityOfflineCoordinatorOptions): CoordinatorRuntime {
@@ -304,6 +380,7 @@ function buildCoordinatorRuntime(options: CityOfflineCoordinatorOptions): Coordi
     unsubCatchUp: () => undefined,
     hadLongHideOrEnter: true,
     awaitingOfflineSettlement: false,
+    deferredBootstrapClaim: null,
     disposed: false,
   };
 
@@ -313,14 +390,7 @@ function buildCoordinatorRuntime(options: CityOfflineCoordinatorOptions): Coordi
     getServerNowMs: options.getServerNowMs,
     perfNow: options.perfNow,
     onCompleted: (outcome) => {
-      if (rt.disposed) return;
-      persistLocalSaveAfterCatchUp(options);
-      enqueueCatchUpOutcomeToSync(options, outcome);
-      returnController.setHighlightBuildingIds(outcome.highlightBuildingIds);
-      options.syncController.setSyncPaused(false);
-      if (options.getIsOnline()) {
-        void options.syncController.syncNow(undefined, { gatherForOfflineGap: true });
-      }
+      handleCatchUpCompleted(rt, outcome);
     },
     onError: options.onError,
   });
@@ -357,6 +427,7 @@ export function createCityOfflineCoordinator(
     },
     stepCatchUpFrame: () => rt.catchUpRunner.stepFrame(),
     clearForSessionExit() {
+      rt.deferredBootstrapClaim = null;
       rt.catchUpRunner.cancel();
       options.syncController.setSyncPaused(false);
       options.session.setBankruptcyCheckSuspended(false);

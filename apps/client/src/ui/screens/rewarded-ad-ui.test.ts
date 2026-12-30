@@ -1367,7 +1367,17 @@ describe('激励视频全 UI 触点与运行时闭环（A1b / C1 / B6a / B6b / B
         }),
         downloadTerrain: vi.fn().mockResolvedValue(terrainBytes),
         evictTerrainCache: vi.fn(),
-        syncCity: vi.fn().mockResolvedValue(syncResult),
+        syncCity: vi
+          .fn()
+          .mockResolvedValueOnce({
+            ...syncResult,
+            syncSeq: 1,
+            newCredits: [],
+            adResults: [],
+            xp: 100,
+            xpTotal: 100,
+          })
+          .mockResolvedValueOnce(syncResult),
         listCredits: vi.fn().mockResolvedValue({ serverTime: TEST_NOW, credits: [] }),
         listMails: vi.fn().mockResolvedValue({
           serverTime: TEST_NOW,
