@@ -101,6 +101,7 @@ export interface CityBuildHostHandle {
   cancelActiveHold(): void;
   onCameraChange(): void;
   onExternalStateUpdate(next: CityScreenState): void;
+  setInteractionLocked(locked: boolean): void;
   syncBankruptcyHud(inProtection: boolean, remainingSec: number): void;
   tickFrame(deltaMs: number): void;
   destroy(): void;
@@ -814,6 +815,10 @@ export function createCityBuildHost(options: CityBuildHostOptions): CityBuildHos
     },
     onExternalStateUpdate: (next) => {
       handleExternalStateSync(rt, next);
+    },
+    setInteractionLocked(locked) {
+      if (Boolean(rt.cityState.cityInteractionLocked) === locked) return;
+      rt.cityState = { ...rt.cityState, cityInteractionLocked: locked };
     },
     syncBankruptcyHud: (inProtection, remainingSec) => {
       syncBuildHostBankruptcyHud(rt, inProtection, remainingSec);

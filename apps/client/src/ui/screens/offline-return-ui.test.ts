@@ -663,4 +663,131 @@ describe('离线回来客户端画面、动效与门控交互（B2 / B2a–B2f�
     screen.destroy();
     rig.controller.dispose();
   });
+
+  it('回归 #38 C2 & C13：补算锁定期间 buildHost 首帧即禁跑 stepFrame 且顶栏五钮全部门控，解锁后恢复', () => {
+    const rig = createOfflineRig();
+    const session = createCitySimSession({ terrain, level: 4, money: 4_820_300 });
+    session.getState().buildings.set(902, {
+      id: 902,
+      type: 'residential',
+      anchorX: 20,
+      anchorY: 20,
+      width: 2,
+      depth: 2,
+      doorRoadId: 0,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'medium',
+      stars: 2,
+      residentsByEdu: [20, 20, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+    const stepFrameSpy = vi.spyOn(session, 'stepFrame');
+
+    // 模拟冷启动/接管进城时 offlineReturnController 已经进入补算锁定
+    rig.controller.setCatchUpState({ active: true, progress: 15, phase: 'running' });
+
+    const screen = createCityScreen(METRICS, makeCityState(terrain), {
+      onRetryTerrain: () => undefined,
+      simSession: session,
+      offlineReturnController: rig.controller,
+      now: () => NOW_MS,
+    });
+
+    // 首帧 tickFrame 绝不触发 simSession.stepFrame
+    screen.tickFrame(16);
+    screen.tickFrame(16);
+    expect(stepFrameSpy).not.toHaveBeenCalled();
+
+    // C13：补算锁定期间点击顶栏等级/时间/资金/人口/满意度五钮均无反应
+    for (const label of [
+      'city-level-badge',
+      'city-time-button',
+      'city-money-pill',
+      'city-population-pill',
+      'city-satisfaction-pill',
+    ]) {
+      pressButton(mustButton(screen.view, label));
+    }
+    const primaryLayer = findByLabel(screen.view, 'city-primary-overlay-layer');
+    expect(primaryLayer?.children.length ?? 0).toBe(0);
+
+    // 模拟隐私页返回或补算完成解锁：buildHost 自动解锁恢复 stepFrame，顶栏按钮恢复响应
+    rig.controller.setCatchUpState({ active: false, progress: 100, phase: 'completed' });
+    screen.tickFrame(16);
+    expect(stepFrameSpy).toHaveBeenCalledTimes(1);
+
+    pressButton(mustButton(screen.view, 'city-money-pill'));
+    expect(
+      findByLabel(screen.view, 'city-primary-overlay-layer')?.children.length ?? 0,
+    ).toBeGreaterThan(0);
+
+    screen.destroy();
+    rig.controller.dispose();
+  });
+
+  it('回归 #38 C14(a)：离线卡片冻结期间模拟改资金不击穿顶栏显示资金，仅更新内部逻辑资金', () => {
+    const rig = createOfflineRig({ logicalMoney: 5_114_300, frozenMoney: 4_820_300 });
+    const session = createCitySimSession({ terrain, level: 4, money: 5_114_300 });
+    session.getState().buildings.set(903, {
+      id: 903,
+      type: 'residential',
+      anchorX: 20,
+      anchorY: 20,
+      width: 2,
+      depth: 2,
+      doorRoadId: 0,
+      category: 'residential',
+      variant: 0,
+      styleSeed: 1,
+      growthCount: 1,
+      density: 'medium',
+      stars: 2,
+      residentsByEdu: [20, 20, 0, 0],
+      jobsByStars: [0, 0, 0, 0],
+      status: 'active',
+      statusSince: 0,
+    });
+
+    const screen = createCityScreen(
+      METRICS,
+      makeCityState(terrain, {
+        money: 4_820_300,
+        displayMoney: 4_820_300,
+        logicalMoney: 5_114_300,
+        displayMoneyFrozen: true,
+      }),
+      {
+        onRetryTerrain: () => undefined,
+        simSession: session,
+        offlineReturnController: rig.controller,
+        now: () => NOW_MS,
+      },
+    );
+
+    const moneyBefore = collectTexts(findByLabel(screen.view, 'city-money-pill') ?? screen.view);
+    expect(moneyBefore.some((t) => t.includes('48,203'))).toBe(true);
+
+    // 卡片开着时模拟扣款/整点收入改变内部资金（经 absorbHudDelta -> buildMergedCityStateFromPatch）
+    session.setMoney(4_900_000);
+    const moneyAfter = collectTexts(findByLabel(screen.view, 'city-money-pill') ?? screen.view);
+    expect(moneyAfter.some((t) => t.includes('48,203'))).toBe(true);
+    expect(moneyAfter.some((t) => t.includes('49,000'))).toBe(false);
+
+    // 即使内部资金恰好等于冻结数后再变动，显式 displayMoneyFrozen 仍守住顶栏不击穿
+    session.setMoney(4_820_300);
+    session.setMoney(5_250_000);
+    const moneyAfterTouch = collectTexts(
+      findByLabel(screen.view, 'city-money-pill') ?? screen.view,
+    );
+    expect(moneyAfterTouch.some((t) => t.includes('48,203'))).toBe(true);
+    expect(moneyAfterTouch.some((t) => t.includes('52,500'))).toBe(false);
+
+    screen.destroy();
+    rig.controller.dispose();
+  });
 });

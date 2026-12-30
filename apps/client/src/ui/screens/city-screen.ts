@@ -171,32 +171,32 @@ function createHudActionHandlers(
     closeBuild();
     overlayStack.togglePrimary({ kind: 'mini-card', id, meta: anchor ? { anchor } : undefined });
   };
-  const ifUnlocked = (fn: () => void) => () => {
-    if (!rt.isOfflineInteractionLocked?.()) fn();
-  };
+  const ifUnlocked =
+    <TArgs extends unknown[]>(fn: (...args: TArgs) => void) =>
+    (...args: TArgs) => {
+      if (!rt.isOfflineInteractionLocked?.()) fn(...args);
+    };
+  const unlockedMini = (id: CityMiniCardKind) =>
+    ifUnlocked((anchor?: Point2D) => {
+      toggleMini(id, anchor);
+    });
   const pushFullScreen = (id: 'my-cities' | 'region', title: string) =>
     ifUnlocked(() => {
       closeBuild();
       overlayStack.pushFullScreen({ id, title });
     });
   return {
-    onPressLevel: (anchor) => {
+    onPressLevel: ifUnlocked((anchor: Point2D) => {
       closeBuild();
       featureBindings.handlePressLevelBadge(anchor);
-    },
-    onPressTime: (anchor) => {
+    }),
+    onPressTime: ifUnlocked((anchor: Point2D) => {
       closeBuild();
       overlayStack.togglePrimary({ kind: 'bubble', id: 'game-date', meta: { anchor } });
-    },
-    onPressMoney: (anchor) => {
-      toggleMini('money', anchor);
-    },
-    onPressPopulation: (anchor) => {
-      toggleMini('population', anchor);
-    },
-    onPressSatisfaction: (anchor) => {
-      toggleMini('satisfaction', anchor);
-    },
+    }),
+    onPressMoney: unlockedMini('money'),
+    onPressPopulation: unlockedMini('population'),
+    onPressSatisfaction: unlockedMini('satisfaction'),
     onPressMail: ifUnlocked(() => {
       closeBuild();
       featureBindings.handlePressMail();
@@ -208,9 +208,7 @@ function createHudActionHandlers(
         rt.buildHost.toggleTray();
       } else toggleMini('build');
     }),
-    onPressView: ifUnlocked(() => {
-      toggleMini('view');
-    }),
+    onPressView: unlockedMini('view'),
     onPressRegion: pushFullScreen('region', rt.state.city.regionName),
     onPressOverview: () => {
       rt.mapView?.flyToOverview();
@@ -501,19 +499,23 @@ function syncHudSideEffects(
   prevState: CityScreenState,
   aligned: CityScreenState,
 ): void {
-  if (aligned.inBankruptcyProtection !== undefined) {
-    rt.buildHost?.syncBankruptcyHud(
-      aligned.inBankruptcyProtection,
-      aligned.bankruptcyRemainingSec ?? 0,
-    );
+  const { buildHost, mapView, borderController } = rt;
+  if (buildHost) {
+    buildHost.setInteractionLocked(Boolean(aligned.cityInteractionLocked));
+    if (aligned.inBankruptcyProtection !== undefined) {
+      buildHost.syncBankruptcyHud(
+        aligned.inBankruptcyProtection,
+        aligned.bankruptcyRemainingSec ?? 0,
+      );
+    }
   }
   if (resolveUpdateOverlayMode(aligned) !== 'none') {
-    rt.mapView?.cancelPointer(null);
-    rt.buildHost?.cancelActiveHold();
+    mapView?.cancelPointer(null);
+    buildHost?.cancelActiveHold();
   }
   if (aligned.neighbors !== prevState.neighbors) {
-    rt.mapView?.setNeighbors(aligned.neighbors);
-    rt.borderController?.setNeighbors(aligned.neighbors);
+    mapView?.setNeighbors(aligned.neighbors);
+    borderController?.setNeighbors(aligned.neighbors);
   }
 }
 
@@ -886,18 +888,47 @@ function mergePatchScalarFields(
   return { changed, fields };
 }
 
+function isDisplayMoneyFrozenInState(state: CityScreenState): boolean {
+  if (state.displayMoneyFrozen) return true;
+  return (
+    state.displayMoney !== undefined &&
+    state.logicalMoney !== undefined &&
+    state.displayMoney !== state.logicalMoney
+  );
+}
+
+function mergePatchMoneyFields(
+  prev: CityScreenState,
+  moneyFen: number | undefined,
+): { readonly changed: boolean; readonly patch: Partial<CityScreenState> } {
+  if (moneyFen === undefined) return { changed: false, patch: {} };
+  const frozen = isDisplayMoneyFrozenInState(prev);
+  const prevLogical = prev.logicalMoney ?? resolveDisplayMoney(prev);
+  if (frozen) {
+    return moneyFen === prevLogical
+      ? { changed: false, patch: {} }
+      : { changed: true, patch: { logicalMoney: moneyFen } };
+  }
+  if (moneyFen === resolveDisplayMoney(prev) && moneyFen === prevLogical) {
+    return { changed: false, patch: {} };
+  }
+  return {
+    changed: true,
+    patch: { money: moneyFen, displayMoney: moneyFen, logicalMoney: moneyFen },
+  };
+}
+
 function buildMergedCityStateFromPatch(
   prev: CityScreenState,
   patch: BuildHostStatePatch,
 ): CityScreenState | null {
-  const nextMoney = patch.moneyFen ?? resolveDisplayMoney(prev);
-  const moneyChanged = nextMoney !== resolveDisplayMoney(prev);
+  const moneyMerged = mergePatchMoneyFields(prev, patch.moneyFen);
   const xpMerged = mergePatchCityXp(prev, patch);
   const scalarMerged = mergePatchScalarFields(prev, patch);
-  if (!moneyChanged && !xpMerged.changed && !scalarMerged.changed) return null;
+  if (!moneyMerged.changed && !xpMerged.changed && !scalarMerged.changed) return null;
   return {
     ...prev,
-    ...(moneyChanged ? { money: nextMoney, displayMoney: nextMoney, logicalMoney: nextMoney } : {}),
+    ...moneyMerged.patch,
     ...xpMerged.patchFields,
     ...scalarMerged.fields,
   };
@@ -1277,6 +1308,7 @@ function attachOfflineBindingsToScreen(
   rt.isOfflineMoneyRollActive = () => offlineBindings.isMoneyRollActive();
   rt.isOfflineInteractionLocked = () => offlineBindings.isCityInteractionLocked();
   rt.isOfflineMapInputBlocked = () => offlineBindings.isMapInputBlocked();
+  rt.buildHost?.setInteractionLocked(offlineBindings.isCityInteractionLocked());
   offlineBindings.syncGateState();
   return offlineBindings;
 }
