@@ -1448,6 +1448,20 @@ function buildInitialCityScreenState(
   };
 }
 
+function ensureCitySimSessionWithOnlineContext(
+  rt: FlowRuntime,
+  city: ActiveCityBootstrap,
+  terrain: TerrainData,
+  isOnline: boolean,
+): void {
+  rt.enteringOnlineCityId = isOnline ? city.cityId : null;
+  try {
+    ensureCitySimSession(rt, city, terrain);
+  } finally {
+    rt.enteringOnlineCityId = null;
+  }
+}
+
 function resolveReadyCityTerrain(
   rt: FlowRuntime,
   city: ActiveCityBootstrap,
@@ -1456,12 +1470,7 @@ function resolveReadyCityTerrain(
   const cachedReady =
     rt.cachedTerrain?.cacheKey === city.terrainCacheKey ? rt.cachedTerrain.data : null;
   if (!cachedReady) return null;
-  rt.enteringOnlineCityId = isOnlineBootstrap ? city.cityId : null;
-  try {
-    ensureCitySimSession(rt, city, cachedReady);
-  } finally {
-    rt.enteringOnlineCityId = null;
-  }
+  ensureCitySimSessionWithOnlineContext(rt, city, cachedReady, isOnlineBootstrap);
   return cachedReady;
 }
 
@@ -1703,7 +1712,14 @@ async function restoreCityAfterPrivacy(rt: FlowRuntime, target: CityScreenState)
   const wasNeighborLoading = target.neighborsStatus === 'loading';
   if (wasNeighborLoading) resetNeighborLoading(rt);
   const terrain = resolveRestoredCityTerrain(rt, target);
-  if (terrain) ensureCitySimSession(rt, target.city, terrain);
+  if (terrain) {
+    ensureCitySimSessionWithOnlineContext(
+      rt,
+      target.city,
+      terrain,
+      !target.offline && target.sessionId !== null,
+    );
+  }
   const latestSync = rt.syncController?.getStatus();
   rt.store.set({
     ...target,

@@ -1363,7 +1363,7 @@ interface SyncNowOptions {
 }
 
 function resolveSyncNowFlags(rt: SyncControllerRuntime, opts?: SyncNowOptions) {
-  const gather = Boolean(opts?.gatherForOfflineGap ?? opts?.gather);
+  const gather = Boolean(opts?.gatherForOfflineGap) || Boolean(opts?.gather);
   const allowMerge = Boolean(opts?.gatherForOfflineGap) || (gather && isPastOfflineThreshold(rt));
   return { gather, allowMerge, resetBackoff: Boolean(opts?.resetBackoff) };
 }

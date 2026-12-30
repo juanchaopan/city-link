@@ -45,7 +45,6 @@ export interface CityEntryParams {
   readonly reason: CityEntryReason;
   readonly bootstrapClaim?: OfflineClaimSummary;
   readonly deferForBaseline?: boolean;
-  readonly skipImmediateSync?: boolean;
 }
 
 export interface CityOfflineCoordinatorOptions {
@@ -258,7 +257,7 @@ async function advanceOnCityEntry(rt: CoordinatorRuntime, params: CityEntryParam
     flushDeferredBootstrapClaimIfAny(rt);
     return;
   }
-  if (params.skipImmediateSync || !isOnline) return;
+  if (!isOnline) return;
   const resetBackoff = params.reason === 'show' || params.reason === 'network_online';
   await syncController.syncNow(undefined, {
     gatherForOfflineGap: rt.awaitingOfflineSettlement,

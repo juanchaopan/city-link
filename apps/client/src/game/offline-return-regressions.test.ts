@@ -760,6 +760,190 @@ describe('Issue #38 客户端进城/重连/重建基线与资金冻结回归', (
     flow.dispose();
   });
 
+  it('C4(c)：前台持续在线断网超 10 分钟（不触发补算）产生多批次建造与收支，handleNetworkOnline 后全部税与维护费归拢到第 1 批且与服务端逐分一致', async () => {
+    let nowMs = BASE_MS;
+    const { server, rawClient, created, origin, saveData } = await setupServerCityWithPopulation(
+      'p_c4c_test',
+      () => nowMs,
+    );
+    const cityId = created.city.cityId;
+    const kv = createKv();
+    const bin = createBin();
+    createSaveManager({ cityId, binaryStorage: bin, kvStorage: kv }).saveLocal(saveData);
+
+    let online = true;
+    const sent: SyncCityInput[] = [];
+    const client: GameClient = {
+      ...rawClient,
+      resumeSession: vi.fn((input: Parameters<GameClient['resumeSession']>[0]) =>
+        online
+          ? rawClient.resumeSession(input)
+          : Promise.reject(new GameClientError({ kind: 'network', message: 'offline' })),
+      ),
+      syncCity: vi.fn(async (input: SyncCityInput) => {
+        if (!online) throw new GameClientError({ kind: 'network', message: 'offline' });
+        sent.push(input);
+        return rawClient.syncCity(input);
+      }),
+    };
+    const flow = createStartFlow({
+      client,
+      storage: kv,
+      binaryStorage: bin,
+      now: () => nowMs,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    await flow.start();
+    const sim = flow.getCitySimSession();
+    const sync = flow.getSyncController();
+    if (!sim || !sync) throw new Error('missing session or sync');
+    await vi.waitFor(() => {
+      expect(sent.length).toBeGreaterThanOrEqual(1);
+      expect(sync.getStatus().pendingBatchCount).toBe(0);
+    });
+    sent.length = 0;
+
+    const advanceForegroundSim = () => {
+      let tax = 0;
+      let maint = 0;
+      for (let i = 0; i < 512; i += 1) {
+        const step = sim.stepFrame(nowMs);
+        if (step.hourlyTaxDelta) {
+          sync.recordLocalTaxAccrual(step.hourlyTaxDelta);
+          tax += step.hourlyTaxDelta.taxByClass.residential;
+        }
+        if (step.hourlyMaintenanceDelta) {
+          sync.recordLocalMaintenanceAccrual(step.hourlyMaintenanceDelta);
+          maint += step.hourlyMaintenanceDelta.expenseReported;
+        }
+        if (step.hourlyXpDelta > 0) sync.recordLocalXpAccrual(step.hourlyXpDelta);
+        if (step.syncChanges) sync.enqueueLocalChanges({ changes: step.syncChanges });
+        if (
+          step.tick.pendingHourlySteps === 0 &&
+          step.tick.pendingDailySteps === 0 &&
+          step.tick.hourlyStepsRun === 0 &&
+          step.events.length === 0
+        ) {
+          break;
+        }
+      }
+      return { tax, maint };
+    };
+
+    const buildRoadRow = (yOffset: number) => {
+      const build = createBuildController({
+        session: sim,
+        syncController: sync,
+        nowMs: () => nowMs,
+      });
+      build.selectTool('two_lane');
+      build.beginStroke(origin[0], origin[1] + yOffset);
+      build.updateStroke(origin[0] + 2, origin[1] + yOffset);
+      build.endStroke();
+      expect(build.confirmPreview(nowMs).ok).toBe(true);
+    };
+
+    // 前台保持活跃但断网：第 1 批建造并产生税/维护费，尝试同步失败进入 offline
+    online = false;
+    nowMs += 5 * MINUTE_MS;
+    const step1 = advanceForegroundSim();
+    buildRoadRow(5);
+    sync.recordLocalTaxAccrual({
+      moneyDelta: 1_500,
+      taxByClass: { residential: 1_500, commercial: 0, industrial: 0, agricultural: 0 },
+    });
+    sync.recordLocalMaintenanceAccrual({ moneyDelta: -500, expenseReported: 500 });
+    await sync.syncNow();
+    expect(flow.store.get()).toMatchObject({ screen: 'city', offline: true });
+
+    // 继续前台运行直至断网满 15 分钟（>10 分钟门槛），产生第 2 批建造与税/维护费
+    nowMs += 10 * MINUTE_MS;
+    const step2 = advanceForegroundSim();
+    buildRoadRow(7);
+    sync.recordLocalTaxAccrual({
+      moneyDelta: 1_200,
+      taxByClass: { residential: 1_200, commercial: 0, industrial: 0, agricultural: 0 },
+    });
+    sync.recordLocalMaintenanceAccrual({ moneyDelta: -400, expenseReported: 400 });
+    expect(sync.getStatus().pendingBatchCount).toBeGreaterThanOrEqual(2);
+
+    const expectedTax = step1.tax + step2.tax + 2_700;
+    const expectedMaint = step1.maint + step2.maint + 900;
+
+    // 恢复联网走 B2e 路径（不触发补算、awaitingOfflineSettlement === false）
+    online = true;
+    await flow.handleNetworkOnline();
+    expect(flow.getOfflineReturnController()?.getSnapshot().catchUp.active).toBe(false);
+    await vi.waitFor(() => {
+      expect(sync.getStatus().pendingBatchCount).toBe(0);
+    });
+    expect(sent.length).toBeGreaterThanOrEqual(2);
+    expect(sent[0]?.maintenanceReported).toBe(expectedMaint);
+    expect(sent[0]?.taxReportedByClass.residential).toBe(expectedTax);
+    for (const later of sent.slice(1)) {
+      expect(later.maintenanceReported ?? 0).toBe(0);
+      expect(later.taxReportedByClass.residential).toBe(0);
+    }
+    assertFlowSyncedWithServer(flow, server, cityId);
+    flow.dispose();
+  });
+
+  it('隐私页停留期间地形下载完成，同意隐私返回城市时 isCityOnline 判定为在线并立即触发进城同步', async () => {
+    const terrainBytes = createTestTerrainBytes();
+    let resolveTerrain!: (bytes: Uint8Array) => void;
+    const terrainDeferred = new Promise<Uint8Array>((resolve) => {
+      resolveTerrain = resolve;
+    });
+    const syncCity = vi.fn(() => Promise.resolve(makeSyncRes({ serverTime: BASE_MS, syncSeq: 2 })));
+    const flow = createStartFlow({
+      client: createMockClient({
+        downloadTerrain: vi.fn(() => terrainDeferred),
+        syncCity,
+      }),
+      storage: createKv(),
+      now: () => BASE_MS,
+    });
+
+    const startPromise = flow.start();
+    await vi.waitFor(() => {
+      expect(flow.store.get()).toMatchObject({
+        screen: 'city',
+        terrainStatus: 'loading',
+        offline: false,
+        sessionId: 'sess-1',
+      });
+    });
+    expect(flow.getCitySimSession()).toBeNull();
+    expect(syncCity).not.toHaveBeenCalled();
+
+    // 地形仍在下载时弹出隐私授权页
+    flow.handleNeedPrivacyAuthorization(() => undefined);
+    expect(flow.store.get().screen).toBe('privacy');
+
+    // 停留在隐私页期间地形下载完成并写入缓存
+    resolveTerrain(terrainBytes);
+    await startPromise;
+    expect(flow.store.get().screen).toBe('privacy');
+    expect(flow.getCitySimSession()).toBeNull();
+    expect(syncCity).not.toHaveBeenCalled();
+
+    // 同意隐私返回城市：restoreCityAfterPrivacy 期间必须把在线上下文传给 isCityOnline
+    await flow.agree();
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city',
+      terrainStatus: 'ready',
+      offline: false,
+      sessionId: 'sess-1',
+    });
+    expect(flow.getCitySimSession()).not.toBeNull();
+    await vi.waitFor(() => {
+      expect(syncCity).toHaveBeenCalledTimes(1);
+    });
+    flow.dispose();
+  });
+
   it('C7：离线冷启动（sessionId === null）补算途中网络恢复与切后台回来不打断补算，补完后自动重连同步', async () => {
     const kv = createKv();
     const bin = createBin();
