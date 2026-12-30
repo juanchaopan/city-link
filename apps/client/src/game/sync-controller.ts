@@ -211,6 +211,8 @@ interface SyncControllerRuntime {
   queue: SyncQueue;
   sessionId: string | null;
   syncSeq: number;
+  /** 本地资金平滑器已计入服务端 `adjustDelta` 与离线维护费的最高同步序号（防重启重放重复扣款）。 */
+  appliedServerSyncSeq: number;
   creditsApplied: number;
   readonly appliedOutOfOrderSeqs: Set<number>;
   readonly appliedOfflineClaimIds: Set<string>;
@@ -232,6 +234,7 @@ interface SyncControllerRuntime {
   disposed: boolean;
   rebuilding: boolean;
   lastStampedAtMs: number | null;
+  lastStampedServerTimeMs: number | null;
   pendingLocalTaxMoney: number;
   pendingLocalExpenseReported: number;
   pendingLocalMaintenanceReported: number;
@@ -545,8 +548,13 @@ function shouldFreezeForClaim(rt: SyncControllerRuntime, claim: OfflineClaimSumm
 function applyOfflineSettlementMoney(
   rt: SyncControllerRuntime,
   result: CitySyncResult,
+  alreadyAppliedMoney: boolean,
 ): readonly PendingCredit[] {
   const claim = result.offlineClaim;
+  if (alreadyAppliedMoney) {
+    if (claim) rt.appliedOfflineClaimIds.add(claim.id);
+    return applyOrderedCredits(rt, result.newCredits, true).applied;
+  }
   const isFreshClaim = claim !== undefined && !rt.appliedOfflineClaimIds.has(claim.id);
   if (isFreshClaim && !rt.displayFreeze.isFrozen() && shouldFreezeForClaim(rt, claim)) {
     rt.displayFreeze.freeze(rt.smoother.getDisplayMoney());
@@ -564,13 +572,48 @@ function applyOfflineSettlementMoney(
   return applied;
 }
 
+function reconcileBatchLateAccrualAndStampTime(
+  rt: SyncControllerRuntime,
+  params: {
+    readonly batch: QueuedSyncBatch;
+    readonly result: CitySyncResult;
+    readonly prevSyncSeq: number;
+    readonly alreadyAppliedMoney: boolean;
+    readonly prevLastStampedServerTimeMs: number | null;
+  },
+): void {
+  const { batch, result, prevSyncSeq, alreadyAppliedMoney, prevLastStampedServerTimeMs } = params;
+  const firstAttemptedAtMs = rt.queue.getBatchFirstAttemptedAtMs(batch.batchId);
+  const ignoredLate = extractIgnoredLateAccrual(batch, result, {
+    prevSyncSeq,
+    lastStampedServerTimeMs: prevLastStampedServerTimeMs,
+    firstAttemptedElapsedMs:
+      firstAttemptedAtMs !== null ? Math.max(0, rt.now() - firstAttemptedAtMs) : null,
+    offlineThresholdMs: BALANCE_CONFIG_V1.time.offlineThresholdHumanSec * 1_000,
+  });
+  if (batch.partIndex === batch.partCount) {
+    rt.lastStampedAtMs = rt.now();
+    if (!ignoredLate && !alreadyAppliedMoney && result.syncSeq > prevSyncSeq) {
+      rt.lastStampedServerTimeMs = result.serverTime;
+    }
+  }
+  if (ignoredLate) {
+    restoreIgnoredLateAccrual(rt, ignoredLate);
+    flushPendingTaxIntoQueue(rt, false, false);
+  }
+}
+
 function handleSyncSuccess(
   rt: SyncControllerRuntime,
   result: CitySyncResult,
   batch: QueuedSyncBatch,
   reschedule: () => void,
 ): void {
-  rt.syncSeq = result.syncSeq;
+  const prevSyncSeq = rt.syncSeq;
+  const alreadyAppliedMoney = result.syncSeq <= rt.appliedServerSyncSeq;
+  const prevLastStampedServerTimeMs = rt.lastStampedServerTimeMs;
+  rt.syncSeq = Math.max(rt.syncSeq, result.syncSeq);
+  rt.appliedServerSyncSeq = Math.max(rt.appliedServerSyncSeq, result.syncSeq);
   rt.lastErrorCode = undefined;
   applyMaintenanceFromResult(rt, result);
 
@@ -580,14 +623,14 @@ function handleSyncSuccess(
   for (const id of batch.changes.constructionsCancel.clientCancelledBorderConstructionIds) {
     rt.pendingCancelledBorderConstructionIds.delete(id);
   }
-  const newlyAppliedCredits = applyOfflineSettlementMoney(rt, result);
-  if (batch.partIndex === batch.partCount) {
-    rt.lastStampedAtMs = rt.now();
-  }
-  const ignoredLate = extractIgnoredLateAccrual(batch, result);
-  if (ignoredLate) {
-    restoreIgnoredLateAccrual(rt, ignoredLate);
-  }
+  const newlyAppliedCredits = applyOfflineSettlementMoney(rt, result, alreadyAppliedMoney);
+  reconcileBatchLateAccrualAndStampTime(rt, {
+    batch,
+    result,
+    prevSyncSeq,
+    alreadyAppliedMoney,
+    prevLastStampedServerTimeMs,
+  });
 
   const intervalChanged = result.syncIntervalSec !== rt.syncIntervalSec;
   rt.syncIntervalSec = result.syncIntervalSec;
@@ -680,6 +723,7 @@ async function runBaselineRebuild(
     const { sum, maxSeq } = sumCreditsAfterBaseline(unapplied, saveSeq);
 
     rt.smoother.setImmediate(baseMoney + sum);
+    rt.appliedServerSyncSeq = rt.syncSeq;
     rt.creditsApplied = maxSeq;
     rt.appliedOutOfOrderSeqs.clear();
     clearPendingLocalTax(rt);
@@ -771,6 +815,7 @@ function initControllerRuntime(options: SyncControllerOptions): SyncControllerRu
     queue: null as unknown as SyncQueue,
     sessionId: options.sessionId,
     syncSeq: options.syncSeq,
+    appliedServerSyncSeq: options.syncSeq,
     creditsApplied: options.creditsApplied,
     appliedOutOfOrderSeqs: new Set<number>(),
     appliedOfflineClaimIds: new Set<string>(),
@@ -790,6 +835,7 @@ function initControllerRuntime(options: SyncControllerOptions): SyncControllerRu
     disposed: false,
     rebuilding: false,
     lastStampedAtMs: null,
+    lastStampedServerTimeMs: null,
     pendingLocalTaxMoney: 0,
     pendingLocalExpenseReported: 0,
     pendingLocalMaintenanceReported: 0,
@@ -1000,9 +1046,14 @@ function withSyncMutex<T>(rt: SyncControllerRuntime, task: () => Promise<T>): Pr
   return prev ? prev.then(run) : run();
 }
 
-function runLockedQueueFlush(rt: SyncControllerRuntime, resetBackoff: boolean): Promise<void> {
+function runLockedQueueFlush(
+  rt: SyncControllerRuntime,
+  resetBackoff: boolean,
+  prepareBeforeFlush?: () => void,
+): Promise<void> {
   return withSyncMutex(rt, () => {
     if (isControllerDisposed(rt) || rt.syncPaused) return Promise.resolve();
+    prepareBeforeFlush?.();
     return resetBackoff ? rt.queue.resetBackoffAndFlush() : rt.queue.flush();
   });
 }
@@ -1239,12 +1290,18 @@ function attachQueueAndCycles(rt: SyncControllerRuntime): {
     if (isControllerDisposed(rt) || rt.syncPaused) return;
     if (input) enqueueLocalChanges(input);
     const allowMerge = Boolean(syncOptions?.gatherForOfflineGap);
-    flushPendingTaxAndGather(rt, {
-      enqueueEmptyIfIdle: !input,
-      gather: allowMerge,
-      allowMergeIntoAttempted: allowMerge,
+    const needsEmptyHeartbeat =
+      !input && !hasPendingLocalTax(rt) && rt.queue.getPendingBatches().length === 0;
+    // 先把未入队的自动收支落盘（绝不触碰在途批次），防止退后台或进程回收丢税；
+    // 跨批次归拢放在互斥锁内无在途批次时执行，避免并发修改正在发送的队头。
+    flushPendingTaxIntoQueue(rt, needsEmptyHeartbeat && rt.syncMutex === null, allowMerge);
+    await runLockedQueueFlush(rt, false, () => {
+      flushPendingTaxAndGather(rt, {
+        enqueueEmptyIfIdle: needsEmptyHeartbeat,
+        gather: allowMerge,
+        allowMergeIntoAttempted: allowMerge,
+      });
     });
-    await runLockedQueueFlush(rt, false);
   };
 
   const runPeriodicCycle = async (): Promise<void> => {
@@ -1300,13 +1357,17 @@ function isPastOfflineThreshold(rt: SyncControllerRuntime): boolean {
 function flushQueueOnResume(rt: SyncControllerRuntime): Promise<void> {
   if (rt.disposed || rt.syncPaused) return Promise.resolve();
   if (rt.sessionId !== null) {
-    flushPendingTaxAndGather(rt, {
-      enqueueEmptyIfIdle: false,
-      gather: true,
-      allowMergeIntoAttempted: isPastOfflineThreshold(rt),
-    });
+    flushPendingTaxIntoQueue(rt, false, false);
   }
-  return runLockedQueueFlush(rt, true);
+  return runLockedQueueFlush(rt, true, () => {
+    if (rt.sessionId !== null) {
+      flushPendingTaxAndGather(rt, {
+        enqueueEmptyIfIdle: false,
+        gather: true,
+        allowMergeIntoAttempted: isPastOfflineThreshold(rt),
+      });
+    }
+  });
 }
 
 function createLocalAccrualActions(rt: SyncControllerRuntime) {

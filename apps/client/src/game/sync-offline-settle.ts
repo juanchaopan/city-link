@@ -3,6 +3,7 @@
 import type { CitySyncResult, OfflineClaimSummary } from '@city-link/protocol';
 import {
   isLateAccrualIgnored,
+  type LateAccrualCheckContext,
   type QueuedSyncBatch,
   sumTaxByClass,
   type SyncAccrual,
@@ -46,9 +47,10 @@ export function createDisplayMoneyFreeze(): DisplayMoneyFreeze {
 export function extractIgnoredLateAccrual(
   batch: QueuedSyncBatch,
   result: CitySyncResult,
+  context?: LateAccrualCheckContext,
 ): SyncAccrual | null {
   if (!batch.lateAccrual) return null;
-  return isLateAccrualIgnored(result) ? batch.lateAccrual : null;
+  return isLateAccrualIgnored(result, context) ? batch.lateAccrual : null;
 }
 
 /** 检查一张离线记录是不是三项全零（全零不出卡片、不冻结显示资金）。 */

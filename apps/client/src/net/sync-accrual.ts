@@ -115,43 +115,114 @@ export function mergeLateAccrual<TBatch extends AccrualBatch>(
   return { ...mergeAccrual(batch, accrual), lateAccrual: late };
 }
 
+const DEFAULT_OFFLINE_THRESHOLD_MS = 600_000;
+
+/** 判定后加收支有没有被服务端忽略时使用的上下文。 */
+export interface LateAccrualCheckContext {
+  /** 发包前本地已知的同步序号；回包 `syncSeq <= prevSyncSeq` 时必然是已盖章批次的幂等重放。 */
+  readonly prevSyncSeq?: number;
+  /** 上一次末片正常盖章时服务端返回的 `serverTime`（即服务端 `last_sync_at`）。 */
+  readonly lastStampedServerTimeMs?: number | null;
+  /** 该批次在本会话首次尝试发出至今经过的毫秒数（仅在尚无本会话历史盖章时刻时兜底）。 */
+  readonly firstAttemptedElapsedMs?: number | null;
+  /** 离线段门槛毫秒数（默认 10 分钟）。 */
+  readonly offlineThresholdMs?: number;
+}
+
+function mergeSingleBatchAccrual<TBatch extends AccrualBatch>(
+  gathered: TBatch,
+  batch: TBatch,
+  headUnsent: boolean,
+): { readonly nextHead: TBatch; readonly nextBatch: TBatch } | null {
+  const accrual = readAccrual(batch);
+  if (!accrual) return null;
+  return {
+    nextHead: headUnsent ? mergeAccrual(gathered, accrual) : mergeLateAccrual(gathered, accrual),
+    nextBatch: removeAccrual(batch, accrual),
+  };
+}
+
+function collectTailAccrualsIntoHead<TBatch extends AccrualBatch>(params: {
+  readonly next: TBatch[];
+  readonly headIdx: number;
+  readonly head: TBatch;
+  readonly headUnsent: boolean;
+  readonly isUnsent: (batch: TBatch) => boolean;
+  readonly isInFlight: (batch: TBatch) => boolean;
+}): void {
+  const { next, headIdx, headUnsent, isUnsent, isInFlight } = params;
+  let gathered = params.head;
+  for (let idx = headIdx + 1; idx < next.length; idx += 1) {
+    const batch = next[idx];
+    if (!batch || !isUnsent(batch) || isInFlight(batch)) continue;
+    const merged = mergeSingleBatchAccrual(gathered, batch, headUnsent);
+    if (!merged) continue;
+    next[idx] = merged.nextBatch;
+    gathered = merged.nextHead;
+  }
+  next[headIdx] = gathered;
+}
+
 /**
- * 把队列里的自动收支都挪到第一个带收支的批次；`isUnsent` 说明批次肯定没有发出过。
+ * 把队列里的自动收支都挪到第一个未在途且带收支的批次；`isUnsent` 说明批次肯定没有发出过。
  *
- * 第一批可能已经发到服务端、只是没收到回应：只有在可能跨过离线门槛（`allowMergeIntoAttempted`）时，
- * 才把后续未发批次的收支并进去并记作 `lateAccrual`，等回应到了再用 `isLateAccrualIgnored` 判定有没有生效。
+ * 正在发包的批次绝不改动；第一批若已尝试发出但尚未在途，只有在可能跨过离线门槛
+ * （`allowMergeIntoAttempted`）时，才把后续未发批次的收支并进去并记作 `lateAccrual`，
+ * 等回应到了再用 `isLateAccrualIgnored` 判定有没有生效。
  */
 export function gatherAccruals<TBatch extends AccrualBatch>(
   queue: readonly TBatch[],
   isUnsent: (batch: TBatch) => boolean,
-  options?: { readonly allowMergeIntoAttempted?: boolean },
+  options?: {
+    readonly allowMergeIntoAttempted?: boolean;
+    readonly isInFlight?: (batch: TBatch) => boolean;
+  },
 ): TBatch[] {
-  const headIdx = queue.findIndex(carriesMoney);
+  const isInFlight = options?.isInFlight ?? (() => false);
+  const headIdx = queue.findIndex((batch) => carriesMoney(batch) && !isInFlight(batch));
   const next = queue.slice();
   const head = next[headIdx];
   if (!head) return next;
   const headUnsent = isUnsent(head);
   if (!headUnsent && !options?.allowMergeIntoAttempted) return next;
-  let gathered = head;
-  for (const [idx, batch] of queue.entries()) {
-    if (idx <= headIdx || !isUnsent(batch)) continue;
-    const accrual = readAccrual(batch);
-    if (!accrual) continue;
-    next[idx] = removeAccrual(batch, accrual);
-    gathered = headUnsent ? mergeAccrual(gathered, accrual) : mergeLateAccrual(gathered, accrual);
-  }
-  next[headIdx] = gathered;
+  collectTailAccrualsIntoHead({ next, headIdx, head, headUnsent, isUnsent, isInFlight });
   return next;
 }
 
+function isKnownSeqReplay(syncSeq: number | undefined, prevSyncSeq: number | undefined): boolean {
+  return prevSyncSeq !== undefined && syncSeq !== undefined && syncSeq <= prevSyncSeq;
+}
+
+function isElapsedPastOfflineThreshold(
+  serverTime: number,
+  context: LateAccrualCheckContext | undefined,
+): boolean {
+  const thresholdMs = context?.offlineThresholdMs ?? DEFAULT_OFFLINE_THRESHOLD_MS;
+  if (context?.lastStampedServerTimeMs != null) {
+    return serverTime - context.lastStampedServerTimeMs > thresholdMs;
+  }
+  if (context?.firstAttemptedElapsedMs != null) {
+    return context.firstAttemptedElapsedMs > thresholdMs;
+  }
+  return false;
+}
+
 /**
- * 后加的部分有没有被服务端忽略。
+ * 后加的部分有没有被服务端忽略（仅当该批次命中服务端幂等重放时才被忽略）。
  *
- * 服务端收到过这一批时，回应的是当时的结果；这次才盖章的离线段，离线记录的结束时刻就是回应的时刻。
+ * 判定顺序：
+ * 1. `syncSeq <= prevSyncSeq`：服务端重放了本地已通过启动/重连获知的旧批次 → 忽略；
+ * 2. 回包带 `offlineClaim`：只有 `offlineClaim.toTime === serverTime` 是本次新鲜盖章，其余是旧离线重放；
+ * 3. 回包不带 `offlineClaim` 且 `syncSeq > prevSyncSeq`：若距上次服务端 `last_sync_at`（或本会话首传时刻）
+ *    已超过离线门槛却未生成离线记录，说明服务端重放了早先的在线盖章（忽略）；否则属于正常在线首次盖章（已生效）。
  */
-export function isLateAccrualIgnored({
-  serverTime,
-  offlineClaim,
-}: Pick<CitySyncResult, 'serverTime' | 'offlineClaim'>): boolean {
-  return offlineClaim?.toTime !== serverTime;
+export function isLateAccrualIgnored(
+  result: Pick<CitySyncResult, 'serverTime' | 'offlineClaim'> & { readonly syncSeq?: number },
+  context?: LateAccrualCheckContext,
+): boolean {
+  if (isKnownSeqReplay(result.syncSeq, context?.prevSyncSeq)) return true;
+  if (result.offlineClaim !== undefined) {
+    return result.offlineClaim.toTime !== result.serverTime;
+  }
+  return isElapsedPastOfflineThreshold(result.serverTime, context);
 }

@@ -2033,23 +2033,135 @@ describe('SyncQueue 离线同步队列', () => {
     await queue.flush();
     expect(sent[1]?.maintenanceReported).toBe(3_000);
     expect(sent[1]?.expenseReported).toBe(7_000);
-    expect(isLateAccrualIgnored({ serverTime: 1000, offlineClaim: undefined })).toBe(true);
+    // 在线首次盖章（syncSeq 推进且未超离线门槛）：lateAccrual 已生效，非重放忽略
     expect(
-      isLateAccrualIgnored({
-        serverTime: 1000,
-        offlineClaim: {
-          id: 'p1_1_1',
-          fromTime: 1,
-          toTime: 1000,
-          capHours: 480,
-          extraHours: 0,
-          taxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
-          maintenance: 0,
-          tollsShown: 0,
-          doubled: false,
-          extended: false,
-        },
-      }),
+      isLateAccrualIgnored(
+        { serverTime: 100_000, syncSeq: 2, offlineClaim: undefined },
+        { prevSyncSeq: 1, lastStampedServerTimeMs: 50_000 },
+      ),
     ).toBe(false);
+    // 距上次盖章已超离线门槛却无 offlineClaim：说明服务端重放了旧在线批，lateAccrual 被忽略
+    expect(
+      isLateAccrualIgnored(
+        { serverTime: 800_000, syncSeq: 2, offlineClaim: undefined },
+        { prevSyncSeq: 1, lastStampedServerTimeMs: 50_000 },
+      ),
+    ).toBe(true);
+    // syncSeq <= prevSyncSeq：已盖章批次重启重放，lateAccrual 被忽略
+    expect(
+      isLateAccrualIgnored(
+        { serverTime: 1_000, syncSeq: 1, offlineClaim: undefined },
+        { prevSyncSeq: 1 },
+      ),
+    ).toBe(true);
+    expect(
+      isLateAccrualIgnored(
+        {
+          serverTime: 1_000,
+          syncSeq: 2,
+          offlineClaim: {
+            id: 'p1_1_1',
+            fromTime: 1,
+            toTime: 1_000,
+            capHours: 480,
+            extraHours: 0,
+            taxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+            maintenance: 0,
+            tollsShown: 0,
+            doubled: false,
+            extended: false,
+          },
+        },
+        { prevSyncSeq: 1 },
+      ),
+    ).toBe(false);
+    expect(
+      isLateAccrualIgnored(
+        {
+          serverTime: 2_000,
+          syncSeq: 2,
+          offlineClaim: {
+            id: 'p1_1_1',
+            fromTime: 1,
+            toTime: 1_000,
+            capHours: 480,
+            extraHours: 0,
+            taxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+            maintenance: 0,
+            tollsShown: 0,
+            doubled: false,
+            extended: false,
+          },
+        },
+        { prevSyncSeq: 1 },
+      ),
+    ).toBe(true);
+  });
+
+  it('回归 #38 C9(a)/C11：gatherPendingAccruals 严禁改动在途队头，且 attempted 状态发包前落盘重启保留', async () => {
+    const kv = createMemoryKv();
+    let resolveInFlight!: (res: CitySyncResult) => void;
+    const sent: SyncCityInput[] = [];
+    const syncCity = vi
+      .fn<(input: SyncCityInput) => Promise<CitySyncResult>>()
+      .mockImplementationOnce(
+        (input) =>
+          new Promise<CitySyncResult>((resolve) => {
+            sent.push(input);
+            resolveInFlight = resolve;
+          }),
+      )
+      .mockImplementation((input) => {
+        sent.push(input);
+        return Promise.resolve(makeSyncResult(sent.length));
+      });
+
+    const queue = createSyncQueue({
+      cityId: 'p1_inflight_gather',
+      client: { syncCity },
+      storage: kv,
+      getContext: () => ({ sessionId: 'sess-1', syncSeq: sent.length, creditsApplied: 1 }),
+    });
+
+    queue.enqueue(
+      makeDraft({ batchId: 'b1-inflight', moneyDelta: -2_000, expenseReported: 2_000 }),
+    );
+    queue.enqueue(
+      makeDraft({
+        batchId: 'b2-accrual',
+        moneyDelta: 7_000,
+        taxReportedByClass: { residential: 10_000, commercial: 0, industrial: 0, agricultural: 0 },
+        expenseReported: 3_000,
+        maintenanceReported: 3_000,
+        xpDelta: 15,
+      }),
+    );
+
+    const flushPromise = queue.flush();
+    expect(sent).toHaveLength(1);
+
+    // 发包前 attempted 已落盘，模拟重启重建队列仍能识别 b1 为已尝试发出
+    const persisted = JSON.parse(
+      kv.get(buildSyncQueueStorageKey('p1_inflight_gather')) ?? '[]',
+    ) as {
+      batchId: string;
+      attempted?: boolean;
+    }[];
+    expect(persisted[0]).toMatchObject({ batchId: 'b1-inflight', attempted: true });
+
+    // b1 在途期间调用 gatherPendingAccruals(allowMergeIntoAttempted: true)：绝不剥离 b2 收支进 b1
+    queue.gatherPendingAccruals({ allowMergeIntoAttempted: true });
+    expect(queue.getPendingBatches()[0]?.lateAccrual).toBeUndefined();
+    expect(queue.getPendingBatches()[1]?.taxReportedByClass.residential).toBe(10_000);
+    expect(queue.getPendingBatches()[1]?.maintenanceReported).toBe(3_000);
+    expect(queue.getPendingBatches()[1]?.xpDelta).toBe(15);
+
+    resolveInFlight(makeSyncResult(1));
+    await flushPromise;
+    expect(sent).toHaveLength(2);
+    expect(sent[1]?.batchId).toBe('b2-accrual');
+    expect(sent[1]?.taxReportedByClass.residential).toBe(10_000);
+    expect(sent[1]?.maintenanceReported).toBe(3_000);
+    expect(sent[1]?.xpDelta).toBe(15);
   });
 });

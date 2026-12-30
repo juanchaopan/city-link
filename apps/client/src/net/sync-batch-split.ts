@@ -87,6 +87,8 @@ export interface QueuedSyncBatch {
   readonly carriedCharges?: readonly KeptCharge[];
   /** 可能已经发到服务端以后才并进来的自动收支（仅本地使用，不发往服务端）。 */
   readonly lateAccrual?: SyncAccrual;
+  /** 是否已经尝试发往服务端过（持久化防重启后误当未发批次静默吞掉新并入收支，不发往服务端）。 */
+  readonly attempted?: boolean;
 }
 
 function formatPartBatchId(baseBatchId: string, partIndex: number, partCount: number): string {

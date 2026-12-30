@@ -17,7 +17,12 @@ import { type QueuedSyncBatch, splitSyncBatch, type SyncBatchDraft } from './syn
 import { applyPoliciesToSafeTail } from './sync-coalesce-finalize';
 import { coalesceCancelDraftWithQueue } from './sync-queue-coalesce';
 
-export { isLateAccrualIgnored, sumTaxByClass, type SyncAccrual } from './sync-accrual';
+export {
+  isLateAccrualIgnored,
+  type LateAccrualCheckContext,
+  sumTaxByClass,
+  type SyncAccrual,
+} from './sync-accrual';
 export {
   type QueuedSyncBatch,
   splitSyncBatch,
@@ -75,6 +80,7 @@ export interface SyncQueue {
   flush(): Promise<void>;
   resetBackoffAndFlush(): Promise<void>;
   getPendingBatches(): readonly QueuedSyncBatch[];
+  getBatchFirstAttemptedAtMs(batchId: string): number | null;
   getState(): SyncQueueState;
   cancelRetry(): void;
   clear(): void;
@@ -203,6 +209,7 @@ interface SyncQueueRuntime {
   queue: QueuedSyncBatch[];
   inFlightBatchId: string | null;
   readonly attemptedBatchIds: Set<string>;
+  readonly sessionFirstAttemptAtMs: Map<string, number>;
   activeFlush: Promise<void> | null;
   retryTimer: unknown;
   retryAttempt: number;
@@ -269,19 +276,42 @@ function completeHeadBatch(
   head: QueuedSyncBatch,
   result: CitySyncResult,
 ): void {
-  rt.attemptedBatchIds.delete(head.batchId);
-  if (rt.queue[0]?.batchId === head.batchId) {
+  const latestHead = rt.queue[0]?.batchId === head.batchId ? rt.queue[0] : head;
+  rt.attemptedBatchIds.delete(latestHead.batchId);
+  if (rt.queue[0]?.batchId === latestHead.batchId) {
     rt.queue = rt.queue.slice(1);
     persistQueue(rt.options.storage, rt.storageKey, rt.queue);
   }
   rt.retryAttempt = 0;
   clearQueueRetryTimer(rt);
-  rt.options.onBatchSuccess?.(result, head);
+  try {
+    rt.options.onBatchSuccess?.(result, latestHead);
+  } finally {
+    rt.sessionFirstAttemptAtMs.delete(latestHead.batchId);
+  }
   emitQueueState(rt);
 }
 
 function isBatchUnsent(rt: SyncQueueRuntime, batch: QueuedSyncBatch): boolean {
-  return batch.batchId !== rt.inFlightBatchId && !rt.attemptedBatchIds.has(batch.batchId);
+  return (
+    batch.batchId !== rt.inFlightBatchId &&
+    !batch.attempted &&
+    !rt.attemptedBatchIds.has(batch.batchId)
+  );
+}
+
+function markHeadBatchAttempted(rt: SyncQueueRuntime, head: QueuedSyncBatch): QueuedSyncBatch {
+  if (!rt.sessionFirstAttemptAtMs.has(head.batchId)) {
+    rt.sessionFirstAttemptAtMs.set(head.batchId, rt.now());
+  }
+  rt.attemptedBatchIds.add(head.batchId);
+  if (head.attempted) return head;
+  const marked: QueuedSyncBatch = { ...head, attempted: true };
+  if (rt.queue[0]?.batchId === head.batchId) {
+    rt.queue = [marked, ...rt.queue.slice(1)];
+    persistQueue(rt.options.storage, rt.storageKey, rt.queue);
+  }
+  return marked;
 }
 
 function isBatchSafeForTaxAttach(rt: SyncQueueRuntime, batch: QueuedSyncBatch): boolean {
@@ -328,7 +358,10 @@ function gatherPendingAccrualsInRuntime(
   options?: { readonly allowMergeIntoAttempted?: boolean },
 ): void {
   if (rt.disposed || rt.queue.length < 2) return;
-  const gathered = gatherAccruals(rt.queue, (batch) => isBatchUnsent(rt, batch), options);
+  const gathered = gatherAccruals(rt.queue, (batch) => isBatchUnsent(rt, batch), {
+    ...options,
+    isInFlight: (batch) => batch.batchId === rt.inFlightBatchId,
+  });
   const changed = gathered.some((batch, idx) => batch !== rt.queue[idx]);
   if (!changed) return;
   rt.queue = gathered;
@@ -344,12 +377,14 @@ async function drainSyncQueue(rt: SyncQueueRuntime, onTriggerFlush: () => void):
 
     try {
       rt.inFlightBatchId = head.batchId;
-      rt.attemptedBatchIds.add(head.batchId);
-      const result = await rt.options.client.syncCity(buildSyncInput(rt.options.cityId, head, ctx));
+      const markedHead = markHeadBatchAttempted(rt, head);
+      const result = await rt.options.client.syncCity(
+        buildSyncInput(rt.options.cityId, markedHead, ctx),
+      );
       rt.inFlightBatchId = null;
       if (isQueueDisposed(rt)) return;
       if (rt.generation !== batchGeneration) continue;
-      completeHeadBatch(rt, head, result);
+      completeHeadBatch(rt, markedHead, result);
     } catch (rawError) {
       rt.inFlightBatchId = null;
       if (isQueueDisposed(rt)) return;
@@ -364,6 +399,10 @@ function createRuntime(options: SyncQueueOptions): SyncQueueRuntime {
   const storageKey = buildSyncQueueStorageKey(options.cityId);
   const now = options.now ?? (() => Date.now());
   let seqCounter = 0;
+  const persistedQueue = loadPersistedQueue(options.storage, storageKey);
+  const attemptedBatchIds = new Set(
+    persistedQueue.filter((batch) => batch.attempted === true).map((batch) => batch.batchId),
+  );
 
   return {
     options,
@@ -383,9 +422,10 @@ function createRuntime(options: SyncQueueOptions): SyncQueueRuntime {
         seqCounter += 1;
         return `b_${String(now())}_${String(seqCounter)}`;
       }),
-    queue: loadPersistedQueue(options.storage, storageKey),
+    queue: persistedQueue,
     inFlightBatchId: null,
-    attemptedBatchIds: new Set<string>(),
+    attemptedBatchIds,
+    sessionFirstAttemptAtMs: new Map<string, number>(),
     activeFlush: null,
     retryTimer: null,
     retryAttempt: 0,
@@ -465,6 +505,7 @@ export function createSyncQueue(options: SyncQueueOptions): SyncQueue {
       return flush();
     },
     getPendingBatches: () => rt.queue.slice(),
+    getBatchFirstAttemptedAtMs: (batchId) => rt.sessionFirstAttemptAtMs.get(batchId) ?? null,
     getState: () => getQueueState(rt),
     cancelRetry() {
       clearQueueRetryTimer(rt);
@@ -474,6 +515,7 @@ export function createSyncQueue(options: SyncQueueOptions): SyncQueue {
       clearQueueRetryTimer(rt);
       rt.retryAttempt = 0;
       rt.attemptedBatchIds.clear();
+      rt.sessionFirstAttemptAtMs.clear();
       rt.queue = [];
       persistQueue(options.storage, rt.storageKey, rt.queue);
       emitQueueState(rt);
