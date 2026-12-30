@@ -146,42 +146,42 @@ function buildSlotPreviewResult(): SlotPreviewResult {
   };
 }
 
-describe('游戏协议 v13', () => {
-  it('协议版本为 13、最低兼容版本为 12、隐私版本为 1，接受 v12/v13 并拒绝 v11/v14', () => {
-    expect(PROTOCOL_VERSION).toBe(13);
-    expect(MIN_PROTOCOL_VERSION).toBe(12);
+describe('游戏协议 v14', () => {
+  it('协议版本为 14、最低兼容版本为 13、隐私版本为 1，接受 v13/v14 并拒绝 v12/v15', () => {
+    expect(PROTOCOL_VERSION).toBe(14);
+    expect(MIN_PROTOCOL_VERSION).toBe(13);
     expect(REQUIRED_PRIVACY_VERSION).toBe(1);
     expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(MIN_PROTOCOL_VERSION);
 
-    expect(isSupportedProtocolVersion(12)).toBe(true);
     expect(isSupportedProtocolVersion(13)).toBe(true);
-    expect(isSupportedProtocolVersion(11)).toBe(false);
-    expect(isSupportedProtocolVersion(14)).toBe(false);
+    expect(isSupportedProtocolVersion(14)).toBe(true);
+    expect(isSupportedProtocolVersion(12)).toBe(false);
+    expect(isSupportedProtocolVersion(15)).toBe(false);
     expect(isSupportedProtocolVersion(-1)).toBe(false);
-    expect(isSupportedProtocolVersion(12.5)).toBe(false);
+    expect(isSupportedProtocolVersion(13.5)).toBe(false);
 
-    const legacyV12Ping = { action: 'ping', protocolVersion: 12 };
-    const legacyV12Enter = { action: 'enter', protocolVersion: 12 };
-    const legacyV12CreditList = {
+    const legacyV13Ping = { action: 'ping', protocolVersion: 13 };
+    const legacyV13Enter = { action: 'enter', protocolVersion: 13 };
+    const legacyV13CreditList = {
       action: 'credit.list',
-      protocolVersion: 12,
+      protocolVersion: 13,
       cityId: 'p_1_1',
       afterSeq: 0,
     };
-    expect(gameRequestSchema.parse(legacyV12Ping)).toEqual(legacyV12Ping);
-    expect(gameRequestSchema.parse(legacyV12Enter)).toEqual(legacyV12Enter);
-    expect(gameRequestSchema.parse(legacyV12CreditList)).toEqual(legacyV12CreditList);
+    expect(gameRequestSchema.parse(legacyV13Ping)).toEqual(legacyV13Ping);
+    expect(gameRequestSchema.parse(legacyV13Enter)).toEqual(legacyV13Enter);
+    expect(gameRequestSchema.parse(legacyV13CreditList)).toEqual(legacyV13CreditList);
 
-    const outdatedV11Envelope = requestEnvelopeSchema.parse({
+    const outdatedV12Envelope = requestEnvelopeSchema.parse({
       action: 'ping',
-      protocolVersion: 11,
+      protocolVersion: 12,
     });
-    expect(outdatedV11Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
-    expect(isSupportedProtocolVersion(outdatedV11Envelope.protocolVersion)).toBe(false);
+    expect(outdatedV12Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
+    expect(isSupportedProtocolVersion(outdatedV12Envelope.protocolVersion)).toBe(false);
 
-    const futureV14Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 14 });
-    expect(futureV14Envelope.protocolVersion).toBeGreaterThan(PROTOCOL_VERSION);
-    expect(isSupportedProtocolVersion(futureV14Envelope.protocolVersion)).toBe(false);
+    const futureV15Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 15 });
+    expect(futureV15Envelope.protocolVersion).toBeGreaterThan(PROTOCOL_VERSION);
+    expect(isSupportedProtocolVersion(futureV15Envelope.protocolVersion)).toBe(false);
 
     expect(requestEnvelopeSchema.safeParse({ action: 'ping', protocolVersion: -1 }).success).toBe(
       false,
@@ -236,7 +236,7 @@ describe('游戏协议 v13', () => {
     }
   });
 
-  it('校验 22 个动作的合法请求', () => {
+  it('校验 28 个动作的合法请求', () => {
     const validRequests = [
       { protocolVersion: PROTOCOL_VERSION, action: 'ping' },
       { protocolVersion: PROTOCOL_VERSION, action: 'enter' },
@@ -368,10 +368,43 @@ describe('游戏协议 v13', () => {
         action: 'ad.status',
         adGrantId: 'ag_1',
       },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'city.list',
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'city.rename',
+        cityId: 'p_1_1',
+        name: '临江城',
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'city.deleteHistory',
+        cityId: 'p_1_0',
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'city.registerVisit',
+        cityId: 'p_1_1',
+        visitFile: 'visit/p_1_1/10.bin.gz',
+        syncSeq: 10,
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'account.updateProfile',
+        nickname: '海风',
+        avatarId: 5,
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        action: 'account.delete',
+        confirm: true,
+      },
     ];
 
-    expect(new Set(validRequests.map(({ action }) => action)).size).toBe(22);
-    expect(gameRequestSchema.options).toHaveLength(22);
+    expect(new Set(validRequests.map(({ action }) => action)).size).toBe(28);
+    expect(gameRequestSchema.options).toHaveLength(28);
     for (const request of validRequests) {
       expect(gameRequestSchema.parse(request)).toEqual(request);
     }

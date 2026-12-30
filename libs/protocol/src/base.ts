@@ -9,6 +9,12 @@ export const MAX_REQUEST_STRING_LENGTH = 128;
 /** 字典键与短枚举文本的统一最大长度上限。 */
 export const MAX_SHORT_TEXT_LENGTH = 64;
 
+/** 参观快照与存档云存储文件路径最大长度上限。 */
+export const MAX_VISIT_FILE_LENGTH = 256;
+
+export const nameStatusSchema = z.enum(['pending', 'approved', 'default', 'violated']);
+export type NameStatus = z.infer<typeof nameStatusSchema>;
+
 export const requestIdSchema = z.string().min(1).max(MAX_REQUEST_STRING_LENGTH);
 
 export const nonNegIntSchema = z.number().int().nonnegative();

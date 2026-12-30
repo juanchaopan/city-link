@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildFallbackCityName,
+  buildViolatedCityDisplayName,
+  buildViolatedNicknameDisplayName,
   countGraphemes,
+  getSystemAvatarById,
   MAX_CITY_NAME_CODE_UNITS,
   MAX_CITY_NAME_LENGTH,
   MAX_GRAPHEME_CODE_POINTS,
@@ -246,5 +249,21 @@ describe('系统动物头像与随机城市名表', () => {
         expect(result.normalized).toBe(cityName);
       }
     }
+  });
+
+  it('根据头像编号返回系统动物头像及违规默认城市名与昵称，越界时回退考拉', () => {
+    expect(getSystemAvatarById(1)).toEqual({ id: 1, key: 'koala', name: '考拉' });
+    expect(getSystemAvatarById(12)).toEqual({ id: 12, key: 'whale', name: '鲸鱼' });
+    expect(getSystemAvatarById(0)).toEqual({ id: 1, key: 'koala', name: '考拉' });
+    expect(getSystemAvatarById(13)).toEqual({ id: 1, key: 'koala', name: '考拉' });
+    expect(getSystemAvatarById(1.5)).toEqual({ id: 1, key: 'koala', name: '考拉' });
+
+    expect(buildViolatedCityDisplayName(1)).toBe('考拉的城市');
+    expect(buildViolatedCityDisplayName(5)).toBe('熊猫的城市');
+    expect(buildViolatedCityDisplayName(99)).toBe('考拉的城市');
+
+    expect(buildViolatedNicknameDisplayName(1)).toBe('考拉市长');
+    expect(buildViolatedNicknameDisplayName(11)).toBe('鹿市长');
+    expect(buildViolatedNicknameDisplayName(-1)).toBe('考拉市长');
   });
 });

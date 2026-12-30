@@ -367,11 +367,24 @@ async function handleCityScopedAction(
   }
 }
 
+type MailActionRequest = Extract<
+  GameRequest,
+  { action: 'mail.list' | 'mail.markRead' | 'mail.claimReward' | 'notify.subscribe' }
+>;
+
+const MAIL_ACTIONS = new Set<string>([
+  'mail.list',
+  'mail.markRead',
+  'mail.claimReward',
+  'notify.subscribe',
+]);
+
+function isMailAction(request: GameRequest): request is MailActionRequest {
+  return MAIL_ACTIONS.has(request.action);
+}
+
 async function handleMailAction(
-  request: Extract<
-    GameRequest,
-    { action: 'mail.list' | 'mail.markRead' | 'mail.claimReward' | 'notify.subscribe' }
-  >,
+  request: MailActionRequest,
   caller: Caller,
   services: Services,
 ): Promise<unknown> {
@@ -437,6 +450,32 @@ async function handleAdAction(
   }
 }
 
+type MyCityOrAccountRequest = Extract<
+  GameRequest,
+  {
+    action:
+      | 'city.list'
+      | 'city.rename'
+      | 'city.deleteHistory'
+      | 'city.registerVisit'
+      | 'account.updateProfile'
+      | 'account.delete';
+  }
+>;
+
+const MY_CITY_OR_ACCOUNT_ACTIONS = new Set<string>([
+  'city.list',
+  'city.rename',
+  'city.deleteHistory',
+  'city.registerVisit',
+  'account.updateProfile',
+  'account.delete',
+]);
+
+function isMyCityOrAccountAction(request: GameRequest): request is MyCityOrAccountRequest {
+  return MY_CITY_OR_ACCOUNT_ACTIONS.has(request.action);
+}
+
 async function routeAuthenticatedAction(
   request: Exclude<GameRequest, { action: 'ping' }>,
   caller: Caller,
@@ -446,6 +485,12 @@ async function routeAuthenticatedAction(
   if (isAdAction(request)) {
     return handleAdAction(request, caller, services);
   }
+  if (isMyCityOrAccountAction(request)) {
+    throw new AppError('BAD_REQUEST', '尚未实现');
+  }
+  if (isMailAction(request)) {
+    return handleMailAction(request, caller, services);
+  }
   switch (request.action) {
     case 'enter':
       return handleEnter(caller.openid, services, maintenance);
@@ -454,11 +499,6 @@ async function routeAuthenticatedAction(
     case 'slot.preview':
     case 'slot.select':
       return handleSlotAction(request, caller.openid, services);
-    case 'mail.list':
-    case 'mail.markRead':
-    case 'mail.claimReward':
-    case 'notify.subscribe':
-      return handleMailAction(request, caller, services);
     default:
       return handleCityScopedAction(request, caller, services, maintenance);
   }

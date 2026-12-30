@@ -2,7 +2,7 @@
 export type PlayerKind = 'human' | 'bot';
 
 /** 玩家昵称审核状态。 */
-export type PlayerNameStatus = 'default' | 'pending' | 'approved';
+export type PlayerNameStatus = 'default' | 'pending' | 'approved' | 'violated';
 
 /** 玩家账号状态。 */
 export type PlayerStatus = 'active' | 'restricted' | 'deleting';
