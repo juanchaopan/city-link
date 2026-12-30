@@ -164,4 +164,85 @@ describe('云开发 identity 仓储', () => {
     const loaded = await repo.findPlayerById(legacy.id);
     expect(loaded?.levels_rewarded).toEqual([]);
   });
+
+  it('updatePlayerProfile、beginAccountDeleteTransaction、社交清理与维护查询/对账契约', async () => {
+    const repo = createCloudbaseIdentityRepository();
+    const p1 = { ...makeSamplePlayer('p_del'), city_id: 'p_del_1', last_online_at: 1_000 };
+    const p2 = { ...makeSamplePlayer('p_keep'), city_id: null, last_online_at: 9_000 };
+    await repo.createPlayerWithOpenid('hash_del', p1);
+    await repo.createPlayerWithOpenid('hash_keep', p2);
+
+    // 1. updatePlayerProfile 修改昵称与头像（事务冲突 1 次后重试成功）
+    fake.failTransactions(1);
+    const updated = await repo.updatePlayerProfile({
+      playerId: 'p_del',
+      nickname: '松鼠市长',
+      nameStatus: 'approved',
+      avatarId: 8,
+    });
+    expect(updated).toMatchObject({ nickname: '松鼠市长', name_status: 'approved', avatar_id: 8 });
+    expect(await repo.updatePlayerProfile({ playerId: 'missing', avatarId: 2 })).toBeNull();
+
+    // 2. listInactivePlayers / listPlayersWithCityId / reconcilePlayerCityId
+    expect(
+      (
+        await repo.listInactivePlayers({
+          lastOnlineAtLte: 5_000,
+          requireActiveCity: true,
+          limit: 10,
+        })
+      ).map((p) => p.id),
+    ).toEqual(['p_del']);
+    expect((await repo.listPlayersWithCityId(10)).map((p) => p.id)).toEqual(['p_del']);
+    expect(await repo.reconcilePlayerCityId('p_del', 'wrong_city', null)).toBe(false);
+    expect(await repo.reconcilePlayerCityId('p_del', 'p_del_1', 'p_del_2')).toBe(true);
+    expect(fake.table('player').get('p_del')?.city_id).toBe('p_del_2');
+
+    // 3. beginAccountDeleteTransaction 单事务置 deleting、立即删 player_openid 并入队 account_delete
+    fake.failTransactions(1);
+    const delTx = await repo.beginAccountDeleteTransaction({
+      openidHash: 'hash_del',
+      playerId: 'p_del',
+      nowMs: 20_000,
+    });
+    expect(delTx).toEqual({ began: true, cityId: 'p_del_2' });
+    expect(fake.table('player_openid').has('hash_del')).toBe(false);
+    expect(fake.table('player').get('p_del')?.status).toBe('deleting');
+    expect(fake.table('job_queue').get('account_delete_p_del')).toMatchObject({
+      kind: 'account_delete',
+      key: 'p_del',
+      state: 'pending',
+    });
+
+    // 重复调用幂等返回 began: false
+    expect(
+      await repo.beginAccountDeleteTransaction({
+        openidHash: 'hash_del',
+        playerId: 'p_del',
+        nowMs: 21_000,
+      }),
+    ).toEqual({ began: false, cityId: null });
+
+    // 4. 社交记录与兜底 openid 清理（含集合不存在异常容错）及删除 player 文档
+    fake.table('friendship').set('fr_1', { _id: 'fr_1', player_a: 'p_del', player_b: 'p_keep' });
+    fake
+      .table('invitation')
+      .set('in_1', { _id: 'in_1', inviter_player_id: 'p_del', used_by: null });
+    await repo.deletePlayerSocialRecords('p_del');
+    expect(fake.table('friendship').size).toBe(0);
+    expect(fake.table('invitation').size).toBe(0);
+
+    fake.onCall = ({ collection }) => {
+      if (collection === 'friendship') {
+        throw Object.assign(new Error('database collection not exists'), { errCode: -502005 });
+      }
+    };
+    await expect(repo.deletePlayerSocialRecords('p_del')).resolves.toBeUndefined();
+    fake.onCall = null;
+
+    fake.table('player_openid').set('hash_orphan', { _id: 'hash_orphan', player_id: 'p_del' });
+    expect(await repo.deleteOpenidMappingsByPlayerId('p_del')).toBe(1);
+    await repo.deletePlayerById('p_del');
+    expect(fake.table('player').has('p_del')).toBe(false);
+  });
 });

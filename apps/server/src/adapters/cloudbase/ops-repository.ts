@@ -350,6 +350,56 @@ async function listMailsByPlayerInCloudbase(
   return Array.from(merged.values());
 }
 
+const MAX_MAIL_DELETE_BATCH = 100;
+
+async function deleteMailsByPlayerBatchInCloudbase(
+  db: CloudbaseDatabase,
+  playerId: string,
+  limit: number,
+): Promise<{ deleted: number; hasMore: boolean }> {
+  const maxBatch = Math.max(1, Math.min(MAX_MAIL_DELETE_BATCH, Math.trunc(limit)));
+  const found = await db
+    .collection('mail')
+    .where({ player_id: playerId })
+    .field({ _id: true })
+    .limit(maxBatch)
+    .get<{ _id: string }>();
+  const ids = found.data.map((doc) => doc._id);
+  if (ids.length === 0) return { deleted: 0, hasMore: false };
+  const removed = await db
+    .collection('mail')
+    .where({ _id: db.command.in(ids) })
+    .remove();
+  return { deleted: removed.stats?.removed ?? ids.length, hasMore: ids.length >= maxBatch };
+}
+
+async function deleteExpiredMailsBatchInCloudbase(
+  db: CloudbaseDatabase,
+  nowMs: number,
+  limit: number,
+): Promise<{ deleted: number; hasMore: boolean }> {
+  const _ = db.command;
+  const maxBatch = Math.max(1, Math.min(MAX_MAIL_DELETE_BATCH, Math.trunc(limit)));
+  const found = await db
+    .collection('mail')
+    .where({ expires_at: _.and([_.neq(null), _.lte(nowMs)]) })
+    .limit(maxBatch)
+    .get<StoredMailRecord>();
+  if (found.data.length === 0) return { deleted: 0, hasMore: false };
+  const deletableIds = found.data
+    .filter((doc) => isMailDocExpired(doc, nowMs))
+    .map((doc) => doc._id);
+  if (deletableIds.length === 0) return { deleted: 0, hasMore: false };
+  const removed = await db
+    .collection('mail')
+    .where({ _id: _.in(deletableIds) })
+    .remove();
+  return {
+    deleted: removed.stats?.removed ?? deletableIds.length,
+    hasMore: found.data.length >= maxBatch,
+  };
+}
+
 /** 微信云数据库版 mail 仓储。 */
 export function createCloudbaseMailRepository(): MailRepository {
   return {
@@ -357,6 +407,10 @@ export function createCloudbaseMailRepository(): MailRepository {
     listMailsByPlayer: (playerId) => listMailsByPlayerInCloudbase(getDatabase(), playerId),
     markMailsRead: (playerId, mailIds, nowMs, noticeExpiresAt) =>
       markMailsReadInCloudbase(getDatabase(), { playerId, mailIds, nowMs, noticeExpiresAt }),
+    deleteMailsByPlayerBatch: (playerId, limit) =>
+      deleteMailsByPlayerBatchInCloudbase(getDatabase(), playerId, limit),
+    deleteExpiredMailsBatch: (nowMs, limit) =>
+      deleteExpiredMailsBatchInCloudbase(getDatabase(), nowMs, limit),
   };
 }
 
@@ -546,6 +600,13 @@ export function createCloudbaseNotifyQuotaRepository(): NotifyQuotaRepository {
     claimDailyQuotaTx: (input) => claimDailyQuotaInCloudbase(getDatabase(), input),
     zeroQuotaOnFailure: (playerId, template, nowMs) =>
       zeroQuotaInCloudbase(getDatabase(), playerId, template, nowMs),
+    async deleteByPlayer(playerId) {
+      const res = await getDatabase()
+        .collection('wx_notify_quota')
+        .where({ player_id: playerId })
+        .remove();
+      return res.stats?.removed ?? 0;
+    },
   };
 }
 

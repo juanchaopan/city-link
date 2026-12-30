@@ -139,19 +139,20 @@ function matchEqual(actual: unknown, expected: unknown): boolean {
   return isDeepStrictEqual(actual ?? null, expected);
 }
 
+const RANGE_OPERATORS: Readonly<Record<string, (diff: number) => boolean>> = {
+  $gt: (diff) => diff > 0,
+  $gte: (diff) => diff >= 0,
+  $lt: (diff) => diff < 0,
+  $lte: (diff) => diff <= 0,
+};
+
 function matchOperator(actual: unknown, operator: string, expected: unknown): boolean {
   if (operator === '$in') return (expected as unknown[]).some((item) => matchEqual(actual, item));
+  if (operator === '$ne') return !matchEqual(actual, expected);
+  const check = RANGE_OPERATORS[operator];
+  if (!check) throw new Error(`假数据库没有实现查询条件 ${operator}`);
   const diff = compareSameType(actual, expected);
-  switch (operator) {
-    case '$gt':
-      return diff !== null && diff > 0;
-    case '$lt':
-      return diff !== null && diff < 0;
-    case '$lte':
-      return diff !== null && diff <= 0;
-    default:
-      throw new Error(`假数据库没有实现查询条件 ${operator}`);
-  }
+  return diff !== null && check(diff);
 }
 
 function matchField(actual: unknown, expected: unknown): boolean {
@@ -293,6 +294,17 @@ export class FakeCloudDatabase {
             return { stats: { updated: doc ? 1 : 0 } };
           });
         },
+        remove: () =>
+          this.#invoke({ op: 'remove', collection, id }, () => {
+            const previous = table.get(id);
+            if (previous) {
+              undoWrites?.push(() => {
+                table.set(id, previous);
+              });
+              table.delete(id);
+            }
+            return { stats: { removed: previous ? 1 : 0 } };
+          }),
       }),
     };
   }

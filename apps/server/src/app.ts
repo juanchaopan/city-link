@@ -1,3 +1,9 @@
+import {
+  runAccountDeleteFastPath,
+  runAccountDeleteJob,
+  type AccountDeleteOrchestratorDeps,
+} from './app-account-delete';
+import { runDailyMaintenanceJob } from './app-maintenance';
 import type { AdCallbackHandler } from './handler/ad-callback';
 import type { RateLimiter } from './handler/rate-limiter';
 import { createRouter, type GameHandler } from './handler/router';
@@ -70,12 +76,8 @@ export interface GameApp {
   city: CityService;
 }
 
-function buildTickRunner(
-  ops: OpsService,
-  world: WorldService,
-  city: CityService,
-  trade: TradeService,
-): GameApp['runTick'] {
+function buildTickRunner(deps: AccountDeleteOrchestratorDeps): GameApp['runTick'] {
+  const { ops, world, city, trade } = deps;
   return (options: TickOptions = {}): Promise<TickResult> =>
     ops.runTick(options, {
       ensureInitialCountry: () => world.ensureInitialCountry(),
@@ -86,8 +88,10 @@ function buildTickRunner(
       runRegionSettlementsTick: (input) => trade.runDueRegionSettlements(input),
       runNationalAggregationTick: (input) => trade.runNationalAggregation(input),
       runPendingAdGrantsTick: (input) => trade.runStaleVerifiedAdGrantsTick(input),
+      runDailyMaintenance: (input) => runDailyMaintenanceJob(deps, input),
       runDailyMaintenanceTrade: (input) => trade.runDailyMaintenanceTrade(input),
       runCityEnd: (cityId, endReason) => city.runCityEnd(cityId, endReason),
+      runAccountDelete: (input) => runAccountDeleteJob(deps, input),
       loadHourlyNotificationWork: (nowMs) => city.loadHourlyNotificationWork(nowMs),
     });
 }
@@ -141,18 +145,33 @@ function buildOpsService(deps: AppDependencies, getCity: () => CityService | nul
   });
 }
 
-/** 组装全部领域模块与定时任务入口。云函数和内存后端共用这里，仅注入不同适配器。 */
-export function createGameApp(deps: AppDependencies): GameApp {
-  let cityRef: CityService | null = null;
-  const getCity = () => cityRef;
-  const ops = buildOpsService(deps, getCity);
-  const identity = createIdentityService({
+function buildIdentityService(
+  deps: AppDependencies,
+  getCity: () => CityService | null,
+  getOrchestrator: () => AccountDeleteOrchestratorDeps | null,
+): IdentityService {
+  return createIdentityService({
     repository: deps.identityRepository,
     hashOpenid: deps.hashOpenid,
     moderator: deps.moderator,
     generateId: deps.generateId,
     now: deps.now,
+    onAvatarUpdated: (cityId, avatarId) =>
+      getCity()?.updateCitySnapshotAvatar(cityId, avatarId) ?? Promise.resolve(),
+    onAccountDeleteStarted: (input) => {
+      const orchestrator = getOrchestrator();
+      return orchestrator ? runAccountDeleteFastPath(orchestrator, input) : Promise.resolve();
+    },
   });
+}
+
+function buildDomainServices(
+  deps: AppDependencies,
+  getCity: () => CityService | null,
+  getOrchestrator: () => AccountDeleteOrchestratorDeps | null,
+) {
+  const ops = buildOpsService(deps, getCity);
+  const identity = buildIdentityService(deps, getCity, getOrchestrator);
   const terrain = createTerrainService(deps.terrainStorage);
   const world = createWorldService({
     repository: deps.worldRepository,
@@ -185,21 +204,41 @@ export function createGameApp(deps: AppDependencies): GameApp {
     now: deps.now,
     conflictRetryDelayMs: deps.conflictRetryDelayMs,
   });
-  cityRef = city;
+  return { ops, identity, terrain, world, trade, city };
+}
 
-  const handle = createRouter({ ops, identity, world, city, trade, rateLimiter: deps.rateLimiter });
-  const handleAdCallback = deps.createAdCallback
-    ? deps.createAdCallback({ trade, now: deps.now })
-    : unconfiguredAdCallback;
+/** 组装全部领域模块与定时任务入口。云函数和内存后端共用这里，仅注入不同适配器。 */
+export function createGameApp(deps: AppDependencies): GameApp {
+  let cityRef: CityService | null = null;
+  let orchestratorRef: AccountDeleteOrchestratorDeps | null = null;
+  const services = buildDomainServices(
+    deps,
+    () => cityRef,
+    () => orchestratorRef,
+  );
+  cityRef = services.city;
+  const orchestratorDeps: AccountDeleteOrchestratorDeps = {
+    identity: services.identity,
+    city: services.city,
+    world: services.world,
+    trade: services.trade,
+    ops: services.ops,
+    now: deps.now,
+  };
+  orchestratorRef = orchestratorDeps;
   return {
-    handle,
-    handleAdCallback,
-    runTick: buildTickRunner(ops, world, city, trade),
-    ops,
-    identity,
-    terrain,
-    world,
-    trade,
-    city,
+    handle: createRouter({
+      ops: services.ops,
+      identity: services.identity,
+      world: services.world,
+      city: services.city,
+      trade: services.trade,
+      rateLimiter: deps.rateLimiter,
+    }),
+    handleAdCallback: deps.createAdCallback
+      ? deps.createAdCallback({ trade: services.trade, now: deps.now })
+      : unconfiguredAdCallback,
+    runTick: buildTickRunner(orchestratorDeps),
+    ...services,
   };
 }

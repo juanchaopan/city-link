@@ -81,6 +81,9 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
       }),
     ),
     markMailsRead: vi.fn(() => Promise.resolve({ serverTime: 42, updatedIds: [], mailVersion: 1 })),
+    deleteMailsByPlayerBatch: vi.fn(() => Promise.resolve({ deleted: 0, hasMore: false })),
+    deleteExpiredMailsBatch: vi.fn(() => Promise.resolve({ deleted: 0, hasMore: false })),
+    deleteNotifyQuotasByPlayer: vi.fn(() => Promise.resolve(0)),
     subscribeNotifications: vi.fn(() =>
       Promise.resolve({ serverTime: 42, quotas: { borderDeadline: 1, bankruptDeadline: 0 } }),
     ),
@@ -89,12 +92,28 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
   const identity: IdentityService = {
     hashOpenid: (openid) => `hash_${openid}`,
     resolveOrCreatePlayer: () => Promise.resolve({ player: samplePlayer, serverTime: 42 }),
+    findPlayerByOpenid: () => Promise.resolve(samplePlayer),
     requireExistingPlayer: () => Promise.resolve(samplePlayer),
     findPlayerById: () => Promise.resolve(samplePlayer),
     findPlayersByIds: () => Promise.resolve([samplePlayer]),
     agreePrivacy: (_openid, version) =>
       Promise.resolve({ privacyVersion: version, agreedAt: 42, serverTime: 42 }),
+    updateProfile: vi.fn(() =>
+      Promise.resolve({
+        serverTime: 42,
+        nickname: '新昵称',
+        nameStatus: 'approved' as const,
+        avatarId: 6,
+      }),
+    ),
+    deleteAccount: vi.fn(() => Promise.resolve({ serverTime: 42, deleted: true as const })),
     checkText: () => Promise.resolve('pass'),
+    deleteOpenidMappingsByPlayerId: vi.fn(() => Promise.resolve(0)),
+    deletePlayerSocialRecords: vi.fn(() => Promise.resolve()),
+    deletePlayerById: vi.fn(() => Promise.resolve()),
+    listInactivePlayers: vi.fn(() => Promise.resolve([])),
+    listPlayersWithCityId: vi.fn(() => Promise.resolve([])),
+    reconcilePlayerCityId: vi.fn(() => Promise.resolve(false)),
   };
 
   const world: WorldService = {
@@ -113,6 +132,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     onCityEnded: vi.fn(() => Promise.resolve()),
     findGatewayBetweenSlots: vi.fn(() => Promise.resolve(null)),
     findSlotById: vi.fn(),
+    findSlotsByIds: vi.fn(() => Promise.resolve([])),
     getSlotContext: vi.fn(),
     getSlotContextsByIds: vi.fn(() => Promise.resolve(new Map())),
     getAdjacentSlots: vi.fn(),
@@ -126,6 +146,11 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     listSlotsByCountry: vi.fn(() => Promise.resolve([])),
     findRiverNetworkByCountry: vi.fn(() => Promise.resolve(null)),
     listGatewaysByCountry: vi.fn(() => Promise.resolve([])),
+    purgePlayerSlotsAndOffers: vi.fn(() => Promise.resolve()),
+    deleteExpiredSlotOffers: vi.fn(() => Promise.resolve({ deleted: 0, hasMore: false })),
+    clearExpiredSlotHolds: vi.fn(() => Promise.resolve({ cleared: 0, hasMore: false })),
+    listOccupiedSlotsPaginated: vi.fn(() => Promise.resolve([])),
+    reconcileSlotState: vi.fn(() => Promise.resolve({ released: false })),
   };
 
   const city: CityService = {
@@ -152,14 +177,27 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
       Promise.resolve({ processedDeadlines: 0, resumeCompleted: true }),
     ),
     runCityEnd: vi.fn(() => Promise.resolve()),
+    runCityEndStep: vi.fn(() => Promise.resolve(true)),
     runCityEndFastPath: vi.fn(() => Promise.resolve()),
     prepareSlotActionForEndingCity: vi.fn(() => Promise.resolve('active' as const)),
     listMyCities: vi.fn(() =>
       Promise.resolve({ serverTime: 42, activeCity: null, historyCities: [] }),
     ),
+    renameCity: vi.fn(() =>
+      Promise.resolve({
+        serverTime: 42,
+        cityId: 'p1_1',
+        name: '新城市',
+        nameStatus: 'approved' as const,
+        nameChangedAt: 42,
+        feeCharged: 0,
+        money: 1_000_000,
+      }),
+    ),
     deleteHistoryCity: vi.fn(() =>
       Promise.resolve({ serverTime: 42, cityId: 'p1_1', deleted: true as const }),
     ),
+    purgeHistoryCityWithFiles: vi.fn(() => Promise.resolve(true)),
     registerCityVisit: vi.fn(() =>
       Promise.resolve({
         serverTime: 42,
@@ -168,6 +206,11 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
         updated: true,
       }),
     ),
+    updateCitySnapshotAvatar: vi.fn(() => Promise.resolve()),
+    listCitiesByPlayer: vi.fn(() => Promise.resolve([])),
+    findCitiesByIds: vi.fn(() => Promise.resolve([])),
+    listBorderPairsPaginated: vi.fn(() => Promise.resolve([])),
+    reconcileBorderPairCities: vi.fn(() => Promise.resolve(false)),
     loadHourlyNotificationWork: vi.fn(),
     assertCityOwnership: vi.fn(),
     beginCityEnd: vi.fn(() => Promise.resolve(true)),
@@ -233,6 +276,12 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     runDailyMaintenanceTrade: vi.fn(() =>
       Promise.resolve({ completed: true, updatedCountries: 0, deletedRegionResults: 0 }),
     ),
+    deleteRewardsByPlayer: vi.fn(() => Promise.resolve(0)),
+    anonymizePlayerGrantsBatch: vi.fn(() =>
+      Promise.resolve({ anonymizedAdGrants: 0, anonymizedFreeGrants: 0, hasMore: false }),
+    ),
+    listOldCreditsBatch: vi.fn(() => Promise.resolve([])),
+    deleteCreditsByIds: vi.fn(() => Promise.resolve(0)),
   };
 
   return { ops, identity, world, city, trade, ...overrides };
@@ -1114,5 +1163,57 @@ describe('入口路由与滑窗限流、维护模式', () => {
     expect(
       await handle({ action: 'slot.preview', protocolVersion: PROTOCOL_VERSION }, caller),
     ).toEqual({ ok: false, code: 'WORLD_PREPARING', requestId: 'request-1' });
+  });
+
+  it('路由 city.rename、account.updateProfile 与 account.delete 到对应服务', async () => {
+    const services = createStubServices();
+    const renameSpy = vi.spyOn(services.city, 'renameCity');
+    const profileSpy = vi.spyOn(services.identity, 'updateProfile');
+    const deleteSpy = vi.spyOn(services.identity, 'deleteAccount');
+    const handle = createRouter(services);
+
+    expect(
+      await handle(
+        {
+          action: 'city.rename',
+          protocolVersion: PROTOCOL_VERSION,
+          cityId: 'p1_1',
+          name: '新城市',
+        },
+        caller,
+      ),
+    ).toMatchObject({ ok: true, data: { cityId: 'p1_1', name: '新城市', feeCharged: 0 } });
+    expect(renameSpy).toHaveBeenCalledWith({
+      player: samplePlayer,
+      openid: caller.openid,
+      cityId: 'p1_1',
+      name: '新城市',
+    });
+
+    expect(
+      await handle(
+        {
+          action: 'account.updateProfile',
+          protocolVersion: PROTOCOL_VERSION,
+          nickname: '新昵称',
+          avatarId: 6,
+        },
+        caller,
+      ),
+    ).toMatchObject({ ok: true, data: { nickname: '新昵称', avatarId: 6 } });
+    expect(profileSpy).toHaveBeenCalledWith({
+      player: samplePlayer,
+      openid: caller.openid,
+      nickname: '新昵称',
+      avatarId: 6,
+    });
+
+    expect(
+      await handle(
+        { action: 'account.delete', protocolVersion: PROTOCOL_VERSION, confirm: true },
+        caller,
+      ),
+    ).toMatchObject({ ok: true, data: { deleted: true } });
+    expect(deleteSpy).toHaveBeenCalledWith(caller.openid);
   });
 });

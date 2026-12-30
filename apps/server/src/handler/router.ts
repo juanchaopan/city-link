@@ -499,10 +499,20 @@ async function handleMyCityOrAccountAction(
   caller: Caller,
   services: Services,
 ): Promise<unknown> {
+  if (request.action === 'account.delete') {
+    return services.identity.deleteAccount(caller.openid);
+  }
   const player = await services.identity.requireExistingPlayer(caller.openid);
   switch (request.action) {
     case 'city.list':
       return services.city.listMyCities(player);
+    case 'city.rename':
+      return services.city.renameCity({
+        player,
+        openid: caller.openid,
+        cityId: request.cityId,
+        name: request.name,
+      });
     case 'city.deleteHistory':
       return services.city.deleteHistoryCity(player, request.cityId);
     case 'city.registerVisit':
@@ -511,10 +521,13 @@ async function handleMyCityOrAccountAction(
         visitFile: request.visitFile,
         syncSeq: request.syncSeq,
       });
-    case 'city.rename':
     case 'account.updateProfile':
-    case 'account.delete':
-      throw new AppError('BAD_REQUEST', '尚未实现');
+      return services.identity.updateProfile({
+        player,
+        openid: caller.openid,
+        nickname: request.nickname,
+        avatarId: request.avatarId,
+      });
   }
 }
 

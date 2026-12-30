@@ -479,6 +479,103 @@ async function findMailByIdInCloudbase(db: CloudbaseDatabase, mailId: string) {
   return doc ? toServerMailDocFromCloudbase(doc) : null;
 }
 
+async function anonymizeSingleCollectionBatch(
+  db: CloudbaseDatabase,
+  collection: 'ad_grant' | 'free_grant',
+  playerId: string,
+  limit: number,
+): Promise<{ count: number; hasMore: boolean }> {
+  const found = await db
+    .collection(collection)
+    .where({ player_id: playerId })
+    .field({ _id: true })
+    .limit(limit)
+    .get<{ _id: string }>();
+  const ids = found.data.map((doc) => doc._id);
+  if (ids.length === 0) return { count: 0, hasMore: false };
+  const updated = await db
+    .collection(collection)
+    .where({ _id: db.command.in(ids), player_id: playerId })
+    .update({ data: { player_id: '' } });
+  return { count: updated.stats?.updated ?? ids.length, hasMore: ids.length >= limit };
+}
+
+async function anonymizePlayerGrantsInCloudbase(
+  db: CloudbaseDatabase,
+  playerId: string,
+  limit: number,
+): Promise<{ anonymizedAdGrants: number; anonymizedFreeGrants: number; hasMore: boolean }> {
+  const maxBatch = Math.max(1, Math.min(EXPIRED_DELETE_BATCH_LIMIT, Math.trunc(limit)));
+  const [adRes, freeRes] = await Promise.all([
+    anonymizeSingleCollectionBatch(db, 'ad_grant', playerId, maxBatch),
+    anonymizeSingleCollectionBatch(db, 'free_grant', playerId, maxBatch),
+  ]);
+  return {
+    anonymizedAdGrants: adRes.count,
+    anonymizedFreeGrants: freeRes.count,
+    hasMore: adRes.hasMore || freeRes.hasMore,
+  };
+}
+
+async function listOldCreditsBatchInCloudbase(
+  db: CloudbaseDatabase,
+  createdBeforeMs: number,
+  limit: number,
+  afterId?: string,
+): Promise<CreditDoc[]> {
+  const _ = db.command;
+  const maxBatch = Math.max(1, Math.min(EXPIRED_DELETE_BATCH_LIMIT, Math.trunc(limit)));
+  const where: Record<string, unknown> = { created_at: _.lte(createdBeforeMs) };
+  if (afterId !== undefined) where._id = _.gt(afterId);
+  const res = await db
+    .collection('credit')
+    .where(where)
+    .orderBy('_id', 'asc')
+    .limit(maxBatch)
+    .get<StoredDoc<CreditDoc>>();
+  return res.data.map(fromStoredDoc);
+}
+
+async function deleteCreditsByIdsInCloudbase(
+  db: CloudbaseDatabase,
+  ids: readonly string[],
+): Promise<number> {
+  const uniqueIds = Array.from(new Set(ids));
+  if (uniqueIds.length === 0) return 0;
+  let removedTotal = 0;
+  for (let i = 0; i < uniqueIds.length; i += EXPIRED_DELETE_BATCH_LIMIT) {
+    const chunk = uniqueIds.slice(i, i + EXPIRED_DELETE_BATCH_LIMIT);
+    const res = await db
+      .collection('credit')
+      .where({ _id: db.command.in(chunk) })
+      .remove();
+    removedTotal += res.stats?.removed ?? chunk.length;
+  }
+  return removedTotal;
+}
+
+function buildCloudbaseTradeMaintenanceMethods(): Pick<
+  TradeRepository,
+  | 'claimLevelRewardTransaction'
+  | 'deleteRewardsByPlayer'
+  | 'anonymizePlayerGrantsBatch'
+  | 'listOldCreditsBatch'
+  | 'deleteCreditsByIds'
+> {
+  return {
+    claimLevelRewardTransaction: (input) => claimLevelRewardInCloudbase(getDatabase(), input),
+    async deleteRewardsByPlayer(playerId) {
+      const res = await getDatabase().collection('reward').where({ player_id: playerId }).remove();
+      return res.stats?.removed ?? 0;
+    },
+    anonymizePlayerGrantsBatch: (playerId, limit) =>
+      anonymizePlayerGrantsInCloudbase(getDatabase(), playerId, limit),
+    listOldCreditsBatch: (createdBeforeMs, limit, afterId) =>
+      listOldCreditsBatchInCloudbase(getDatabase(), createdBeforeMs, limit, afterId),
+    deleteCreditsByIds: (ids) => deleteCreditsByIdsInCloudbase(getDatabase(), ids),
+  };
+}
+
 /** 微信云数据库版 trade 仓储：所有入账、离线记录、升级奖励与过路费划转均使用 doc() 事务保证幂等与连续序号。 */
 export function createCloudbaseTradeRepository(): TradeRepository {
   return {
@@ -541,6 +638,6 @@ export function createCloudbaseTradeRepository(): TradeRepository {
     findMailById: (mailId) => findMailByIdInCloudbase(getDatabase(), mailId),
 
     ...buildCloudbaseTradeSettlementMethods(),
-    claimLevelRewardTransaction: (input) => claimLevelRewardInCloudbase(getDatabase(), input),
+    ...buildCloudbaseTradeMaintenanceMethods(),
   };
 }

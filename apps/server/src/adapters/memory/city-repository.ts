@@ -25,6 +25,8 @@ import {
   type MailDoc,
   type RegisterCityVisitTxInput,
   type RegisterCityVisitTxResult,
+  type RenameCityTxInput,
+  type RenameCityTxResult,
   type ResolveLineHeadMailSpec,
   type RunningPortRef,
   type StampCitySyncInput,
@@ -35,7 +37,11 @@ import {
   type UpgradeCityLevelTxInput,
   type UpgradeCityLevelTxResult,
 } from '../../modules/city/repository/city-repository';
-import { isCityEndedOrEnding, MAIL_RETENTION_MS } from '../../modules/shared';
+import {
+  evaluateCityRenameTxDecision,
+  isCityEndedOrEnding,
+  MAIL_RETENTION_MS,
+} from '../../modules/shared';
 import { resolveFrozenCityPopulation } from '../city-end-shared';
 import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
 
@@ -774,6 +780,68 @@ function markCityHistoryInMemory(db: MemoryDatabase, cityId: string): void {
   }
 }
 
+function renameCityInMemory(db: MemoryDatabase, input: RenameCityTxInput): RenameCityTxResult {
+  const city = db.cities.get(input.cityId);
+  if (city?.player_id !== input.playerId) return { status: 'not_found' };
+  if (city.status !== 'active') return { status: 'city_ended' };
+
+  const decision = evaluateCityRenameTxDecision(city, {
+    serverNow: input.serverNow,
+    freeIntervalMs: input.freeIntervalMs,
+    renameFee: input.renameFee,
+  });
+  if (!decision.ok) return { status: 'insufficient_money' };
+
+  city.name = input.name;
+  city.name_status = 'approved';
+  city.name_changed_at = decision.nextNameChangedAt;
+  city.money = decision.nextMoney;
+  if (decision.feeCharged > 0 && city.save_money !== null) {
+    city.save_money = decision.nextSaveMoney;
+  }
+
+  const snapshot = db.citySnapshots.get(input.cityId);
+  if (snapshot) {
+    snapshot.name = input.name;
+  }
+  return {
+    status: 'renamed',
+    name: input.name,
+    nameStatus: 'approved',
+    nameChangedAt: decision.nextNameChangedAt,
+    feeCharged: decision.feeCharged,
+    money: decision.nextMoney,
+  };
+}
+
+function listBorderPairsPaginatedInMemory(
+  db: MemoryDatabase,
+  limit: number,
+  afterId?: string,
+): BorderPairDoc[] {
+  const maxLimit = Math.max(1, Math.trunc(limit));
+  return Array.from(db.borderPairs.values())
+    .filter((pair) => afterId === undefined || pair.id > afterId)
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .slice(0, maxLimit)
+    .map(cloneRecord);
+}
+
+function reconcileBorderPairCitiesInMemory(
+  db: MemoryDatabase,
+  pairId: string,
+  expectedVersion: number,
+  cityA: string | null,
+  cityB: string | null,
+): boolean {
+  const pair = db.borderPairs.get(pairId);
+  if (pair?.version !== expectedVersion) return false;
+  pair.city_a = cityA;
+  pair.city_b = cityB;
+  pair.version = expectedVersion + 1;
+  return true;
+}
+
 function registerCityVisitSnapshotInMemory(
   db: MemoryDatabase,
   input: RegisterCityVisitTxInput,
@@ -870,30 +938,22 @@ function listProtectionEndingCitiesInMemory(
     .map(cloneCityDoc);
 }
 
-function buildMemoryCityBorderRepoMethods(
+function buildMemoryCityLifecycleMethods(
   db: MemoryDatabase,
 ): Pick<
   CityRepository,
-  | 'listDueBorderPairs'
-  | 'listRunningBorderPairs'
-  | 'updateBorderPairSystemTx'
   | 'releaseEndedCitySlotAndPlayer'
   | 'markCitySummaryEnded'
   | 'updateCityEndProgress'
   | 'markCityHistory'
+  | 'renameCityTransaction'
+  | 'updateCitySnapshotAvatar'
   | 'registerCityVisitSnapshot'
   | 'purgeHistoryCityData'
-  | 'listActiveCitiesWithBankruptDeadlineBefore'
-  | 'listActiveCitiesWithProtectionEndingSoon'
-  | 'markCityBankruptNotified'
-  | 'markBorderPortNotified'
+  | 'listBorderPairsPaginated'
+  | 'reconcileBorderPairCities'
 > {
   return {
-    listDueBorderPairs: (nowMs, limit) =>
-      Promise.resolve(listDueBorderPairsInMemory(db, nowMs, limit)),
-    listRunningBorderPairs: (maxDueAt) =>
-      Promise.resolve(listRunningBorderPairsInMemory(db, maxDueAt)),
-    updateBorderPairSystemTx: (input) => Promise.resolve(updateBorderPairSystemInMemory(db, input)),
     releaseEndedCitySlotAndPlayer: (input) =>
       Promise.resolve(releaseEndedCitySlotAndPlayerInMemory(db, input)),
     markCitySummaryEnded: (cityId) => {
@@ -908,9 +968,51 @@ function buildMemoryCityBorderRepoMethods(
       markCityHistoryInMemory(db, cityId);
       return Promise.resolve();
     },
+    renameCityTransaction: (input) => Promise.resolve(renameCityInMemory(db, input)),
+    updateCitySnapshotAvatar: (cityId, avatarId) => {
+      const snapshot = db.citySnapshots.get(cityId);
+      if (snapshot) snapshot.avatar_id = avatarId;
+      return Promise.resolve();
+    },
     registerCityVisitSnapshot: (input) =>
       Promise.resolve(registerCityVisitSnapshotInMemory(db, input)),
     purgeHistoryCityData: (cityId) => Promise.resolve(purgeHistoryCityDataInMemory(db, cityId)),
+    listBorderPairsPaginated: (limit, afterId) =>
+      Promise.resolve(listBorderPairsPaginatedInMemory(db, limit, afterId)),
+    reconcileBorderPairCities: (pairId, expectedVersion, cityA, cityB) =>
+      Promise.resolve(reconcileBorderPairCitiesInMemory(db, pairId, expectedVersion, cityA, cityB)),
+  };
+}
+
+function buildMemoryCityBorderRepoMethods(
+  db: MemoryDatabase,
+): Pick<
+  CityRepository,
+  | 'listDueBorderPairs'
+  | 'listRunningBorderPairs'
+  | 'updateBorderPairSystemTx'
+  | 'releaseEndedCitySlotAndPlayer'
+  | 'markCitySummaryEnded'
+  | 'updateCityEndProgress'
+  | 'markCityHistory'
+  | 'renameCityTransaction'
+  | 'updateCitySnapshotAvatar'
+  | 'registerCityVisitSnapshot'
+  | 'purgeHistoryCityData'
+  | 'listBorderPairsPaginated'
+  | 'reconcileBorderPairCities'
+  | 'listActiveCitiesWithBankruptDeadlineBefore'
+  | 'listActiveCitiesWithProtectionEndingSoon'
+  | 'markCityBankruptNotified'
+  | 'markBorderPortNotified'
+> {
+  return {
+    listDueBorderPairs: (nowMs, limit) =>
+      Promise.resolve(listDueBorderPairsInMemory(db, nowMs, limit)),
+    listRunningBorderPairs: (maxDueAt) =>
+      Promise.resolve(listRunningBorderPairsInMemory(db, maxDueAt)),
+    updateBorderPairSystemTx: (input) => Promise.resolve(updateBorderPairSystemInMemory(db, input)),
+    ...buildMemoryCityLifecycleMethods(db),
     listActiveCitiesWithBankruptDeadlineBefore: (maxDeadlineMs, nowMs) =>
       Promise.resolve(listBankruptCitiesInMemory(db, maxDeadlineMs, nowMs)),
     listActiveCitiesWithProtectionEndingSoon: (nowMs, withinMs) =>

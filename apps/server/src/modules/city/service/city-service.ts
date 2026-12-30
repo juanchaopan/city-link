@@ -13,6 +13,7 @@ import {
   type CityNeighborsRequest,
   type CityNeighborsResult,
   type CityRegisterVisitResult,
+  type CityRenameResult,
   type CitySyncRequest,
   type CitySyncResult,
   type EndedCitySummary,
@@ -61,6 +62,8 @@ import {
   executeDeleteHistoryCity,
   executeListMyCities,
   executeRegisterCityVisit,
+  executeRenameCity,
+  purgeHistoryCityAndFiles,
 } from './city-my-city';
 import { executeGetCityNeighbors } from './city-neighbors';
 import { buildInitialCitySnapshot } from './city-snapshot';
@@ -142,14 +145,34 @@ export interface CityService {
   ): Promise<BorderCheckEdgeResult>;
   runBorderDeadlinesTick(input: BorderDeadlinesTickInput): Promise<BorderDeadlinesTickOutcome>;
   runCityEnd(cityId: string, endReason: string): Promise<void>;
+  runCityEndStep(cityId: string, budgetDeadlineMs?: number): Promise<boolean>;
   runCityEndFastPath(cityId: string, endReason: string): Promise<void>;
   prepareSlotActionForEndingCity(cityId: string): Promise<'active' | 'completed' | 'still_ending'>;
   listMyCities(player: PlayerDoc): Promise<CityListResult>;
+  renameCity(input: {
+    player: PlayerDoc;
+    openid: string;
+    cityId: string;
+    name: string;
+  }): Promise<CityRenameResult>;
   deleteHistoryCity(player: PlayerDoc, cityId: string): Promise<CityDeleteHistoryResult>;
+  purgeHistoryCityWithFiles(
+    city: Pick<CityDoc, 'id' | 'visit_file' | 'save_file' | 'verified_file'>,
+  ): Promise<boolean>;
   registerCityVisit(
     player: PlayerDoc,
     input: { cityId: string; visitFile: string; syncSeq: number },
   ): Promise<CityRegisterVisitResult>;
+  updateCitySnapshotAvatar(cityId: string, avatarId: number): Promise<void>;
+  listCitiesByPlayer(playerId: string): Promise<CityDoc[]>;
+  findCitiesByIds(cityIds: readonly string[]): Promise<CityDoc[]>;
+  listBorderPairsPaginated(limit: number, afterId?: string): Promise<BorderPairDoc[]>;
+  reconcileBorderPairCities(
+    pairId: string,
+    expectedVersion: number,
+    cityA: string | null,
+    cityB: string | null,
+  ): Promise<boolean>;
   loadHourlyNotificationWork(nowMs: number): Promise<HourlyNotificationWork>;
   assertCityOwnership(player: PlayerDoc, cityId: string): Promise<CityDoc>;
   beginCityEnd(cityId: string, reason: string): Promise<boolean>;
@@ -843,11 +866,19 @@ function buildCityLifecycleAndQueryMethods(
   CityService,
   | 'runBorderDeadlinesTick'
   | 'runCityEnd'
+  | 'runCityEndStep'
   | 'runCityEndFastPath'
   | 'prepareSlotActionForEndingCity'
   | 'listMyCities'
+  | 'renameCity'
   | 'deleteHistoryCity'
+  | 'purgeHistoryCityWithFiles'
   | 'registerCityVisit'
+  | 'updateCitySnapshotAvatar'
+  | 'listCitiesByPlayer'
+  | 'findCitiesByIds'
+  | 'listBorderPairsPaginated'
+  | 'reconcileBorderPairCities'
   | 'loadHourlyNotificationWork'
   | 'assertCityOwnership'
   | 'beginCityEnd'
@@ -859,13 +890,24 @@ function buildCityLifecycleAndQueryMethods(
     runCityEnd: async (cityId) => {
       await executeCityEndJob(deps, cityId);
     },
+    runCityEndStep: (cityId, budgetDeadlineMs) => executeCityEndJob(deps, cityId, budgetDeadlineMs),
     runCityEndFastPath: async (cityId) => {
       await runCityEndFastPathBestEffort(deps, cityId);
     },
     prepareSlotActionForEndingCity: (cityId) => handleSlotActionForEndingCity(deps, cityId),
     listMyCities: (player) => executeListMyCities(deps, player),
+    renameCity: (input) => executeRenameCity(deps, input),
     deleteHistoryCity: (player, cityId) => executeDeleteHistoryCity(deps, player, cityId),
+    purgeHistoryCityWithFiles: (city) => purgeHistoryCityAndFiles(deps, city),
     registerCityVisit: (player, input) => executeRegisterCityVisit(deps, player, input),
+    updateCitySnapshotAvatar: (cityId, avatarId) =>
+      deps.repository.updateCitySnapshotAvatar(cityId, avatarId),
+    listCitiesByPlayer: (playerId) => deps.repository.listCitiesByPlayer(playerId),
+    findCitiesByIds: (cityIds) => deps.repository.findCitiesByIds(cityIds),
+    listBorderPairsPaginated: (limit, afterId) =>
+      deps.repository.listBorderPairsPaginated(limit, afterId),
+    reconcileBorderPairCities: (pairId, expectedVersion, cityA, cityB) =>
+      deps.repository.reconcileBorderPairCities(pairId, expectedVersion, cityA, cityB),
     loadHourlyNotificationWork: (nowMs) =>
       loadHourlyNotificationWorkFromCity(deps.repository, nowMs),
     assertCityOwnership: (player, cityId) =>

@@ -1,11 +1,17 @@
 import type {
+  BorderPairDoc,
   CityDoc,
+  CitySnapshotDoc,
   CitySummaryDoc,
   RegisterCityVisitTxInput,
   RegisterCityVisitTxResult,
+  RenameCityTxInput,
+  RenameCityTxResult,
   UpdateCityEndProgressPatch,
 } from '../../modules/city/repository/city-repository';
+import { evaluateCityRenameTxDecision } from '../../modules/shared';
 import {
+  CLOUDBASE_MAX_LIMIT,
   fromStoredDoc,
   getDocOrNull,
   runWithTxRetries,
@@ -123,4 +129,105 @@ export async function purgeHistoryCityDataInCloudbase(
     db.collection('sync_audit').where({ city_id: cityId }).remove(),
   ]);
   return true;
+}
+
+/** 单事务原子校验 30 天间隔、扣费并更新 city 名称与 city_snapshot.name。 */
+export async function renameCityInCloudbase(
+  db: CloudbaseDatabase,
+  input: RenameCityTxInput,
+): Promise<RenameCityTxResult> {
+  return runWithTxRetries(() =>
+    db.runTransaction(async (tx) => {
+      const city = await getDocOrNull<StoredDoc<CityDoc>>(tx.collection('city').doc(input.cityId));
+      if (city?.player_id !== input.playerId) return { status: 'not_found' } as const;
+      if (city.status !== 'active') return { status: 'city_ended' } as const;
+
+      const decision = evaluateCityRenameTxDecision(city, {
+        serverNow: input.serverNow,
+        freeIntervalMs: input.freeIntervalMs,
+        renameFee: input.renameFee,
+      });
+      if (!decision.ok) return { status: 'insufficient_money' } as const;
+
+      const patch: Record<string, unknown> = {
+        name: input.name,
+        name_status: 'approved',
+        name_changed_at: decision.nextNameChangedAt,
+        money: decision.nextMoney,
+      };
+      if (decision.feeCharged > 0 && city.save_money !== null) {
+        patch.save_money = decision.nextSaveMoney;
+      }
+      await tx.collection('city').doc(input.cityId).update({ data: patch });
+
+      const snapshot = await getDocOrNull<StoredDoc<CitySnapshotDoc>>(
+        tx.collection('city_snapshot').doc(input.cityId),
+      );
+      if (snapshot) {
+        await tx
+          .collection('city_snapshot')
+          .doc(input.cityId)
+          .update({ data: { name: input.name } });
+      }
+      return {
+        status: 'renamed',
+        name: input.name,
+        nameStatus: 'approved',
+        nameChangedAt: decision.nextNameChangedAt,
+        feeCharged: decision.feeCharged,
+        money: decision.nextMoney,
+      } as const;
+    }),
+  );
+}
+
+/** 同步更新在用城市快照里的头像编号（快照尚未写入时静默跳过）。 */
+export async function updateCitySnapshotAvatarInCloudbase(
+  db: CloudbaseDatabase,
+  cityId: string,
+  avatarId: number,
+): Promise<void> {
+  await db
+    .collection('city_snapshot')
+    .where({ _id: cityId })
+    .update({ data: { avatar_id: avatarId } });
+}
+
+/** 按主键游标分页扫描 border_pair（供每日维护对账使用）。 */
+export async function listBorderPairsPaginatedInCloudbase(
+  db: CloudbaseDatabase,
+  limit: number,
+  afterId?: string,
+): Promise<BorderPairDoc[]> {
+  const maxLimit = Math.max(1, Math.min(CLOUDBASE_MAX_LIMIT, Math.trunc(limit)));
+  const where: Record<string, unknown> =
+    afterId !== undefined ? { _id: db.command.gt(afterId) } : {};
+  const res = await db
+    .collection('border_pair')
+    .where(where)
+    .orderBy('_id', 'asc')
+    .limit(maxLimit)
+    .get<StoredDoc<BorderPairDoc>>();
+  return res.data.map(fromStoredDoc);
+}
+
+/** 条件对账修正 border_pair 的 city_a / city_b 与 version。 */
+export async function reconcileBorderPairCitiesInCloudbase(
+  db: CloudbaseDatabase,
+  pairId: string,
+  expectedVersion: number,
+  cityA: string | null,
+  cityB: string | null,
+): Promise<boolean> {
+  const res = await db
+    .collection('border_pair')
+    .where({ _id: pairId, version: expectedVersion })
+    .update({
+      data: {
+        city_a: cityA,
+        city_b: cityB,
+        version: expectedVersion + 1,
+      },
+    });
+  return (res.stats?.updated ?? 0) > 0;
 }

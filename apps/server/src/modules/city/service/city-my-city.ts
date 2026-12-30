@@ -1,14 +1,17 @@
-import type {
-  CityDeleteHistoryResult,
-  CityEndReason,
-  CityListResult,
-  CityRegisterVisitResult,
-  EndedCitySummary,
-  HistoryCitySummary,
-  MyCitySummary,
+import {
+  validateCityName,
+  type CityDeleteHistoryResult,
+  type CityEndReason,
+  type CityListResult,
+  type CityRegisterVisitResult,
+  type CityRenameResult,
+  type EndedCitySummary,
+  type HistoryCitySummary,
+  type MyCitySummary,
 } from '@city-link/protocol';
-import type { PlayerDoc } from '../../identity';
-import { AppError } from '../../shared';
+import { BALANCE_CONFIG_V1 } from '@city-link/sim';
+import type { IdentityService, PlayerDoc } from '../../identity';
+import { AppError, DAY_MS } from '../../shared';
 import { buildTerrainCacheKey } from '../../terrain';
 import type { SlotContext, WorldService } from '../../world';
 import type {
@@ -21,9 +24,12 @@ import type {
 export interface MyCityDeps {
   repository: CityRepository;
   verifiedStorage: VerifiedDataStorage;
+  identity: IdentityService;
   world: WorldService;
   now: () => number;
 }
+
+const RENAME_FREE_INTERVAL_MS = 30 * DAY_MS;
 
 function assertActivePlayer(player: PlayerDoc): void {
   if (player.status !== 'active') {
@@ -175,6 +181,21 @@ async function removeStorageFileBestEffort(
   }
 }
 
+/** 永久清除指定历史城市的全部数据库记录与云存储文件（供删除历史城、注销与 180 天维护共用）。 */
+export async function purgeHistoryCityAndFiles(
+  deps: Pick<MyCityDeps, 'repository' | 'verifiedStorage'>,
+  city: Pick<CityDoc, 'id' | 'visit_file' | 'save_file' | 'verified_file'>,
+): Promise<boolean> {
+  const purged = await deps.repository.purgeHistoryCityData(city.id);
+  if (!purged) return false;
+  await Promise.all([
+    removeStorageFileBestEffort(deps.verifiedStorage, city.visit_file),
+    removeStorageFileBestEffort(deps.verifiedStorage, city.save_file),
+    removeStorageFileBestEffort(deps.verifiedStorage, city.verified_file),
+  ]);
+  return true;
+}
+
 /** 永久删除历史城市全部数据库记录与云存储文件（禁止删除在用或结束中的城市）。 */
 export async function executeDeleteHistoryCity(
   deps: Pick<MyCityDeps, 'repository' | 'verifiedStorage' | 'now'>,
@@ -189,16 +210,66 @@ export async function executeDeleteHistoryCity(
   if (city.status !== 'history') {
     throw new AppError('BAD_REQUEST', '不能删除在用或结束中的城市');
   }
-  const purged = await deps.repository.purgeHistoryCityData(city.id);
+  const purged = await purgeHistoryCityAndFiles(deps, city);
   if (!purged) {
     throw new AppError('BAD_REQUEST', '不能删除在用或结束中的城市');
   }
-  await Promise.all([
-    removeStorageFileBestEffort(deps.verifiedStorage, city.visit_file),
-    removeStorageFileBestEffort(deps.verifiedStorage, city.save_file),
-    removeStorageFileBestEffort(deps.verifiedStorage, city.verified_file),
-  ]);
   return { serverTime: deps.now(), cityId: city.id, deleted: true };
+}
+
+/** 城市改名：校验 12 字素与内容安全，单事务判定 30 天免费/付费直扣或违规免费（不占冷却）。 */
+export async function executeRenameCity(
+  deps: Pick<MyCityDeps, 'repository' | 'identity' | 'now'>,
+  input: { player: PlayerDoc; openid: string; cityId: string; name: string },
+): Promise<CityRenameResult> {
+  assertActivePlayer(input.player);
+  const validation = validateCityName(input.name);
+  if (!validation.ok) {
+    throw new AppError('BAD_REQUEST', '城市名称格式不合法');
+  }
+  const precheck = await deps.repository.findCityById(input.cityId);
+  if (precheck?.player_id !== input.player.id) {
+    throw new AppError('NOT_FOUND', '城市不存在');
+  }
+  if (precheck.status !== 'active') {
+    throw new AppError('CITY_ENDED', '城市已结束');
+  }
+
+  const moderation = await deps.identity.checkText(input.openid, validation.normalized);
+  if (moderation === 'reject') {
+    throw new AppError('NAME_REJECTED', '换一个名字');
+  }
+  if (moderation === 'unavailable') {
+    throw new AppError('INTERNAL', '内容安全服务暂不可用，请稍后再试');
+  }
+
+  const serverNow = deps.now();
+  const txRes = await deps.repository.renameCityTransaction({
+    cityId: input.cityId,
+    playerId: input.player.id,
+    name: validation.normalized,
+    serverNow,
+    freeIntervalMs: RENAME_FREE_INTERVAL_MS,
+    renameFee: BALANCE_CONFIG_V1.money.renameCityFee,
+  });
+  if (txRes.status === 'not_found') {
+    throw new AppError('NOT_FOUND', '城市不存在');
+  }
+  if (txRes.status === 'city_ended') {
+    throw new AppError('CITY_ENDED', '城市已结束');
+  }
+  if (txRes.status === 'insufficient_money') {
+    throw new AppError('BAD_REQUEST', '资金不足');
+  }
+  return {
+    serverTime: serverNow,
+    cityId: input.cityId,
+    name: txRes.name,
+    nameStatus: txRes.nameStatus,
+    nameChangedAt: txRes.nameChangedAt,
+    feeCharged: txRes.feeCharged,
+    money: txRes.money,
+  };
 }
 
 function extractVisitRelativePath(visitFile: string): string | null {

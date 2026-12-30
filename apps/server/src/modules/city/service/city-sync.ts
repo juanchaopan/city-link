@@ -1455,6 +1455,10 @@ async function buildReplayResponse(params: {
     bankruptSince: city.bankrupt_since,
     bankruptDeadline: city.bankrupt_deadline,
     bankruptOnlineLeftSec: city.bankrupt_online_left ?? null,
+    cityName: city.name,
+    cityNameStatus: city.name_status,
+    playerNickname: input.player.nickname.length > 0 ? input.player.nickname : null,
+    playerNameStatus: input.player.name_status,
   };
 }
 
@@ -1679,6 +1683,10 @@ async function buildSyncSuccessResponse(params: {
     bankruptSince: bankruptcy.bankruptSince,
     bankruptDeadline: bankruptcy.bankruptDeadline,
     bankruptOnlineLeftSec: bankruptcy.bankruptOnlineLeftSec,
+    cityName: city.name,
+    cityNameStatus: city.name_status,
+    playerNickname: input.player.nickname.length > 0 ? input.player.nickname : null,
+    playerNameStatus: input.player.name_status,
   };
 }
 

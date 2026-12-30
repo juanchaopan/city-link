@@ -291,6 +291,7 @@ function createBudgetIsolationOps(
         });
       },
       zeroQuotaOnFailure: () => Promise.resolve(),
+      deleteByPlayer: () => Promise.resolve(0),
     },
     subscribeSender: {
       isConfigured: () => true,

@@ -506,6 +506,30 @@ export interface UpdateCityEndProgressPatch {
   verified_file?: null;
 }
 
+/** 单事务原子改名与 30 天内扣费直扣的输入。 */
+export interface RenameCityTxInput {
+  cityId: string;
+  playerId: string;
+  name: string;
+  serverNow: number;
+  freeIntervalMs: number;
+  renameFee: number;
+}
+
+/** 单事务原子改名结果。 */
+export type RenameCityTxResult =
+  | { status: 'not_found' }
+  | { status: 'city_ended' }
+  | { status: 'insufficient_money' }
+  | {
+      status: 'renamed';
+      name: string;
+      nameStatus: 'approved';
+      nameChangedAt: number | null;
+      feeCharged: number;
+      money: number;
+    };
+
 /** 原子登记参观快照事务输入。 */
 export interface RegisterCityVisitTxInput {
   cityId: string;
@@ -594,8 +618,17 @@ export interface CityRepository {
   markCitySummaryEnded(cityId: string): Promise<void>;
   updateCityEndProgress(cityId: string, patch: UpdateCityEndProgressPatch): Promise<void>;
   markCityHistory(cityId: string): Promise<void>;
+  renameCityTransaction(input: RenameCityTxInput): Promise<RenameCityTxResult>;
+  updateCitySnapshotAvatar(cityId: string, avatarId: number): Promise<void>;
   registerCityVisitSnapshot(input: RegisterCityVisitTxInput): Promise<RegisterCityVisitTxResult>;
   purgeHistoryCityData(cityId: string): Promise<boolean>;
+  listBorderPairsPaginated(limit: number, afterId?: string): Promise<BorderPairDoc[]>;
+  reconcileBorderPairCities(
+    pairId: string,
+    expectedVersion: number,
+    cityA: string | null,
+    cityB: string | null,
+  ): Promise<boolean>;
   listActiveCitiesWithBankruptDeadlineBefore(
     maxDeadlineMs: number,
     nowMs: number,

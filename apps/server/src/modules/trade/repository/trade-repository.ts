@@ -450,4 +450,15 @@ export interface TradeRepository {
   listForeignMarketsByCountry(countryId: string): Promise<ForeignMarketDoc[]>;
   upsertForeignMarkets(docs: readonly ForeignMarketDoc[]): Promise<void>;
   claimLevelRewardTransaction(input: ClaimLevelRewardTxInput): Promise<ClaimLevelRewardTxResult>;
+  deleteRewardsByPlayer(playerId: string): Promise<number>;
+  anonymizePlayerGrantsBatch(
+    playerId: string,
+    limit: number,
+  ): Promise<{ anonymizedAdGrants: number; anonymizedFreeGrants: number; hasMore: boolean }>;
+  listOldCreditsBatch(
+    createdBeforeMs: number,
+    limit: number,
+    afterId?: string,
+  ): Promise<CreditDoc[]>;
+  deleteCreditsByIds(ids: readonly string[]): Promise<number>;
 }

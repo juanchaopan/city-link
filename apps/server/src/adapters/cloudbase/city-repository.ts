@@ -25,10 +25,14 @@ import type { SlotDoc } from '../../modules/world/repository/world-repository';
 import {
   findCitySummariesByIdsInCloudbase,
   findCitySummaryInCloudbase,
+  listBorderPairsPaginatedInCloudbase,
   markCitySummaryEndedInCloudbase,
   purgeHistoryCityDataInCloudbase,
+  reconcileBorderPairCitiesInCloudbase,
   registerCityVisitSnapshotInCloudbase,
+  renameCityInCloudbase,
   updateCityEndProgressInCloudbase,
+  updateCitySnapshotAvatarInCloudbase,
 } from './city-lifecycle-tx';
 import {
   applyBorderPairMutationInCloudbase,
@@ -622,8 +626,12 @@ function buildCloudbaseCityBorderRepoMethods(): Pick<
   | 'markCitySummaryEnded'
   | 'updateCityEndProgress'
   | 'markCityHistory'
+  | 'renameCityTransaction'
+  | 'updateCitySnapshotAvatar'
   | 'registerCityVisitSnapshot'
   | 'purgeHistoryCityData'
+  | 'listBorderPairsPaginated'
+  | 'reconcileBorderPairCities'
   | 'listActiveCitiesWithBankruptDeadlineBefore'
   | 'listActiveCitiesWithProtectionEndingSoon'
   | 'markCityBankruptNotified'
@@ -641,9 +649,16 @@ function buildCloudbaseCityBorderRepoMethods(): Pick<
     updateCityEndProgress: (cityId, patch) =>
       updateCityEndProgressInCloudbase(getDatabase(), cityId, patch),
     markCityHistory: (cityId) => markCityHistoryInCloudbase(getDatabase(), cityId),
+    renameCityTransaction: (input) => renameCityInCloudbase(getDatabase(), input),
+    updateCitySnapshotAvatar: (cityId, avatarId) =>
+      updateCitySnapshotAvatarInCloudbase(getDatabase(), cityId, avatarId),
     registerCityVisitSnapshot: (input) =>
       registerCityVisitSnapshotInCloudbase(getDatabase(), input),
     purgeHistoryCityData: (cityId) => purgeHistoryCityDataInCloudbase(getDatabase(), cityId),
+    listBorderPairsPaginated: (limit, afterId) =>
+      listBorderPairsPaginatedInCloudbase(getDatabase(), limit, afterId),
+    reconcileBorderPairCities: (pairId, expectedVersion, cityA, cityB) =>
+      reconcileBorderPairCitiesInCloudbase(getDatabase(), pairId, expectedVersion, cityA, cityB),
     listActiveCitiesWithBankruptDeadlineBefore: (maxDeadlineMs, nowMs) =>
       listBankruptCitiesInCloudbase(getDatabase(), maxDeadlineMs, nowMs),
     listActiveCitiesWithProtectionEndingSoon: (nowMs, withinMs) =>

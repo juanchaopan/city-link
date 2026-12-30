@@ -888,4 +888,116 @@ describe('云开发 city 仓储', () => {
     await repo.incrementCityTollPending('c1', 450, 6);
     expect(read('city_inbox', 'c1')).toMatchObject({ toll_pending: 2_150, toll_upto: 6 });
   });
+
+  it('renameCityTransaction、updateCitySnapshotAvatar 与 border_pair 分页对账契约', async () => {
+    const repo = createCloudbaseCityRepository();
+    const { city } = makeCreateCityInput('p1', 'c_1_1_1');
+    seed('city', 'p1_1', {
+      ...city,
+      money: 1_000_000,
+      save_money: 1_000_000,
+      name: '旧城名',
+      name_status: 'approved',
+      name_changed_at: null,
+    });
+    seed('city_snapshot', 'p1_1', { ...sampleSnapshot(0), name: '旧城名', avatar_id: 2 });
+
+    const intervalMs = 30 * 86_400_000;
+    const fee = 500_000;
+
+    // 1. 首次改名免费（含事务冲突重试），同步改 city_snapshot.name
+    fake.failTransactions(1);
+    const first = await repo.renameCityTransaction({
+      cityId: 'p1_1',
+      playerId: 'p1',
+      name: '星湖市',
+      serverNow: 100_000,
+      freeIntervalMs: intervalMs,
+      renameFee: fee,
+    });
+    expect(first).toEqual({
+      status: 'renamed',
+      name: '星湖市',
+      nameStatus: 'approved',
+      nameChangedAt: 100_000,
+      feeCharged: 0,
+      money: 1_000_000,
+    });
+    expect(read('city_snapshot', 'p1_1')?.name).toBe('星湖市');
+
+    // 2. 30 天内收费直扣 city.money 与 city.save_money
+    const paid = await repo.renameCityTransaction({
+      cityId: 'p1_1',
+      playerId: 'p1',
+      name: '云栖市',
+      serverNow: 200_000,
+      freeIntervalMs: intervalMs,
+      renameFee: fee,
+    });
+    expect(paid).toMatchObject({ status: 'renamed', feeCharged: fee, money: 500_000 });
+    expect(read('city', 'p1_1')).toMatchObject({ money: 500_000, save_money: 500_000 });
+
+    // 3. 违规态改名免费且保留原 name_changed_at=200_000
+    seed('city', 'p1_1', { ...read('city', 'p1_1'), name_status: 'violated', money: 100 });
+    const violated = await repo.renameCityTransaction({
+      cityId: 'p1_1',
+      playerId: 'p1',
+      name: '清风市',
+      serverNow: 300_000,
+      freeIntervalMs: intervalMs,
+      renameFee: fee,
+    });
+    expect(violated).toEqual({
+      status: 'renamed',
+      name: '清风市',
+      nameStatus: 'approved',
+      nameChangedAt: 200_000,
+      feeCharged: 0,
+      money: 100,
+    });
+
+    // 4. 余额不足拒绝
+    expect(
+      await repo.renameCityTransaction({
+        cityId: 'p1_1',
+        playerId: 'p1',
+        name: '买不起',
+        serverNow: 350_000,
+        freeIntervalMs: intervalMs,
+        renameFee: fee,
+      }),
+    ).toEqual({ status: 'insufficient_money' });
+
+    // 5. updateCitySnapshotAvatar 与 border_pair 分页/条件对账
+    await repo.updateCitySnapshotAvatar('p1_1', 9);
+    expect(read('city_snapshot', 'p1_1')?.avatar_id).toBe(9);
+
+    seed('border_pair', 'bp_a', {
+      slot_a: 's1',
+      slot_b: 's2',
+      city_a: 'old',
+      city_b: null,
+      version: 1,
+      ports: {},
+    });
+    seed('border_pair', 'bp_b', {
+      slot_a: 's2',
+      slot_b: 's3',
+      city_a: null,
+      city_b: null,
+      version: 1,
+      ports: {},
+    });
+    const page1 = await repo.listBorderPairsPaginated(1);
+    expect(page1.map((p) => p.id)).toEqual(['bp_a']);
+    const page2 = await repo.listBorderPairsPaginated(1, 'bp_a');
+    expect(page2.map((p) => p.id)).toEqual(['bp_b']);
+    expect(await repo.reconcileBorderPairCities('bp_a', 99, 'new_a', null)).toBe(false);
+    expect(await repo.reconcileBorderPairCities('bp_a', 1, 'new_a', null)).toBe(true);
+    expect(read('border_pair', 'bp_a')).toMatchObject({
+      city_a: 'new_a',
+      city_b: null,
+      version: 2,
+    });
+  });
 });

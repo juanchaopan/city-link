@@ -202,4 +202,94 @@ describe('云开发 world 仓储', () => {
     const batchCountries = await repo.findCountriesByIds(['c_1', 'missing']);
     expect(batchCountries.map((c) => c.id)).toEqual(['c_1']);
   });
+
+  it('purgePlayerSlotsAndOffers、过期清理与 slot 对账契约', async () => {
+    const repo = createCloudbaseWorldRepository();
+    const bundle = buildCountryBundle(1, 10_000);
+    await repo.createCountryBundleIdempotent(bundle);
+    await repo.markRegionOpen('c_1_1', 10_000, 20_000);
+
+    // 1. 留位与 slot_offer 清理（按玩家清理 + 按过期时间清理）
+    const s1 = fake.table('slot').get('c_1_1_1');
+    const s2 = fake.table('slot').get('c_1_1_2');
+    if (s1) {
+      s1.held_by = 'p1';
+      s1.held_until = 50_000;
+      s1.held_for = 'start';
+    }
+    if (s2) {
+      s2.held_by = 'p2';
+      s2.held_until = 15_000;
+      s2.held_for = 'reroll';
+    }
+    await repo.createSlotOffer({
+      id: 'off_p1',
+      player_id: 'p1',
+      slot_id: 'c_1_1_1',
+      offered_at: 10_000,
+      expires_at: 50_000,
+      via_ad_grant_id: null,
+      chosen: false,
+      invalidated: false,
+      replaced_taken: false,
+    });
+    await repo.createSlotOffer({
+      id: 'off_exp',
+      player_id: 'p2',
+      slot_id: 'c_1_1_2',
+      offered_at: 10_000,
+      expires_at: 15_000,
+      via_ad_grant_id: null,
+      chosen: false,
+      invalidated: false,
+      replaced_taken: false,
+    });
+
+    await repo.purgePlayerSlotsAndOffers('p1');
+    expect(fake.table('slot').get('c_1_1_1')?.held_by).toBeNull();
+    expect(fake.table('slot_offer').has('off_p1')).toBe(false);
+
+    expect(await repo.deleteExpiredSlotOffers(20_000, 10)).toEqual({ deleted: 1, hasMore: false });
+    expect(await repo.clearExpiredSlotHolds(20_000, 10)).toEqual({ cleared: 1, hasMore: false });
+    expect(fake.table('slot').get('c_1_1_2')?.held_by).toBeNull();
+
+    // 2. listOccupiedSlotsPaginated 与 reconcileSlotState（释放扣减 region.city_count / 修正 free=false）
+    const reg = fake.table('region').get('c_1_1');
+    if (reg) {
+      reg.city_count = 16;
+      reg.state = 'full';
+    }
+    const freshS1 = fake.table('slot').get('c_1_1_1');
+    const freshS2 = fake.table('slot').get('c_1_1_2');
+    if (freshS1) {
+      freshS1.city_id = 'ghost_c';
+      freshS1.free = false;
+    }
+    if (freshS2) {
+      freshS2.city_id = 'live_c';
+      freshS2.free = true;
+    }
+    expect((await repo.listOccupiedSlotsPaginated(10)).map((s) => s.id)).toEqual([
+      'c_1_1_1',
+      'c_1_1_2',
+    ]);
+    expect(
+      await repo.reconcileSlotState({
+        slotId: 'c_1_1_1',
+        expectedCityId: 'ghost_c',
+        release: true,
+      }),
+    ).toEqual({ released: true });
+    expect(fake.table('slot').get('c_1_1_1')).toMatchObject({ city_id: null, free: true });
+    expect(fake.table('region').get('c_1_1')).toMatchObject({ city_count: 15, state: 'open' });
+
+    expect(
+      await repo.reconcileSlotState({
+        slotId: 'c_1_1_2',
+        expectedCityId: 'live_c',
+        release: false,
+      }),
+    ).toEqual({ released: false });
+    expect(fake.table('slot').get('c_1_1_2')?.free).toBe(false);
+  });
 });

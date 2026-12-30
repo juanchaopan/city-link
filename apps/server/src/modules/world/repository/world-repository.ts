@@ -197,4 +197,19 @@ export interface WorldRepository {
     patch: Partial<Pick<SlotOfferDoc, 'offered_at' | 'chosen' | 'invalidated' | 'replaced_taken'>>,
   ): Promise<void>;
   findBorderPairsByIds(ids: readonly string[]): Promise<WorldBorderPairView[]>;
+  purgePlayerSlotsAndOffers(playerId: string): Promise<void>;
+  deleteExpiredSlotOffers(
+    nowMs: number,
+    limit: number,
+  ): Promise<{ deleted: number; hasMore: boolean }>;
+  clearExpiredSlotHolds(
+    nowMs: number,
+    limit: number,
+  ): Promise<{ cleared: number; hasMore: boolean }>;
+  listOccupiedSlotsPaginated(limit: number, afterId?: string): Promise<SlotDoc[]>;
+  reconcileSlotState(input: {
+    slotId: string;
+    expectedCityId: string;
+    release: boolean;
+  }): Promise<{ released: boolean }>;
 }

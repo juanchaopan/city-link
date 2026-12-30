@@ -43,6 +43,35 @@ export interface ContentModerator {
   checkText(openid: string, text: string): Promise<ModerationOutcome>;
 }
 
+/** 修改玩家昵称或系统动物头像的更新载荷。 */
+export interface UpdatePlayerProfileInput {
+  playerId: string;
+  nickname?: string;
+  nameStatus?: PlayerNameStatus;
+  avatarId?: number;
+}
+
+/** 原子启动账号注销事务的输入。 */
+export interface BeginAccountDeleteTxInput {
+  openidHash: string;
+  playerId: string;
+  nowMs: number;
+}
+
+/** 原子启动账号注销事务的结果。 */
+export interface BeginAccountDeleteTxResult {
+  began: boolean;
+  cityId: string | null;
+}
+
+/** 分页扫描长时间未上线玩家的条件。 */
+export interface ListInactivePlayersInput {
+  lastOnlineAtLte: number;
+  requireActiveCity: boolean;
+  limit: number;
+  afterId?: string;
+}
+
 /** identity 模块的数据访问接口。 */
 export interface IdentityRepository {
   findPlayerByOpenidHash(openidHash: string): Promise<PlayerDoc | null>;
@@ -51,4 +80,18 @@ export interface IdentityRepository {
   createPlayerWithOpenid(openidHash: string, player: PlayerDoc): Promise<CreatePlayerResult>;
   updateLastOnlineAt(playerId: string, lastOnlineAt: number): Promise<void>;
   updatePrivacyAgreement(playerId: string, version: number, agreedAt: number): Promise<void>;
+  updatePlayerProfile(input: UpdatePlayerProfileInput): Promise<PlayerDoc | null>;
+  beginAccountDeleteTransaction(
+    input: BeginAccountDeleteTxInput,
+  ): Promise<BeginAccountDeleteTxResult>;
+  deleteOpenidMappingsByPlayerId(playerId: string): Promise<number>;
+  deletePlayerSocialRecords(playerId: string): Promise<void>;
+  deletePlayerById(playerId: string): Promise<void>;
+  listInactivePlayers(input: ListInactivePlayersInput): Promise<PlayerDoc[]>;
+  listPlayersWithCityId(limit: number, afterId?: string): Promise<PlayerDoc[]>;
+  reconcilePlayerCityId(
+    playerId: string,
+    expectedCityId: string | null,
+    nextCityId: string | null,
+  ): Promise<boolean>;
 }

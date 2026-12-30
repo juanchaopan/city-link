@@ -13,6 +13,7 @@ function makeDocRef(getImpl: () => Promise<{ data?: unknown }>): CloudbaseDocume
     get: getImpl as CloudbaseDocument['get'],
     update: vi.fn(),
     set: vi.fn(),
+    remove: vi.fn(),
   };
 }
 

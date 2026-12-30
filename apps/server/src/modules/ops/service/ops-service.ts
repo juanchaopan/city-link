@@ -33,11 +33,42 @@ import type {
   WeChatSubscribeSender,
 } from '../repository/ops-repository';
 import {
+  executeAccountDeleteJobStep,
+  executeDailyMaintenanceJobStep,
+  type AccountDeleteCursor,
+  type AccountDeleteJobInput,
+  type AccountDeleteJobOutcome,
+  type AccountDeletePhase,
+  type DailyMaintenanceCursor,
+  type DailyMaintenanceInput,
+  type DailyMaintenanceOutcome,
+  type DailyMaintenancePhase,
+  type DailyMaintenanceSubStage,
+  type DailyMaintenanceTradeCursor,
+  type DailyMaintenanceTradeInput,
+  type DailyMaintenanceTradeOutcome,
+} from './ops-job-runners';
+import {
   executeCreateMail,
   executeListMails,
   executeMarkMailsRead,
   type ListMailsOptions,
 } from './ops-mail';
+
+export type {
+  AccountDeleteCursor,
+  AccountDeleteJobInput,
+  AccountDeleteJobOutcome,
+  AccountDeletePhase,
+  DailyMaintenanceCursor,
+  DailyMaintenanceInput,
+  DailyMaintenanceOutcome,
+  DailyMaintenancePhase,
+  DailyMaintenanceSubStage,
+  DailyMaintenanceTradeCursor,
+  DailyMaintenanceTradeInput,
+  DailyMaintenanceTradeOutcome,
+};
 import {
   executeHourlyNotifications,
   executeSubscribeNotifications,
@@ -130,24 +161,6 @@ export interface PendingAdGrantsTickOutcome {
   executed: number;
 }
 
-export interface DailyMaintenanceTradeCursor {
-  phase: 'foreign_market' | 'cleanup';
-  countrySeqAfter?: number;
-}
-
-export interface DailyMaintenanceTradeInput {
-  nowMs: number;
-  budgetDeadlineMs: number;
-  cursor?: DailyMaintenanceTradeCursor;
-}
-
-export interface DailyMaintenanceTradeOutcome {
-  completed: boolean;
-  updatedCountries: number;
-  deletedRegionResults: number;
-  nextCursor?: DailyMaintenanceTradeCursor;
-}
-
 export interface TickHandlers {
   ensureInitialCountry(): Promise<InitialCountryOutcome>;
   runCityMoveIn(cityId: string): Promise<void>;
@@ -161,10 +174,12 @@ export interface TickHandlers {
     input: NationalAggregationTickInput,
   ) => Promise<NationalAggregationTickOutcome>;
   runPendingAdGrantsTick?: (input: PendingAdGrantsTickInput) => Promise<PendingAdGrantsTickOutcome>;
+  runDailyMaintenance?: (input: DailyMaintenanceInput) => Promise<DailyMaintenanceOutcome>;
   runDailyMaintenanceTrade?: (
     input: DailyMaintenanceTradeInput,
   ) => Promise<DailyMaintenanceTradeOutcome>;
   runCityEnd?: (cityId: string, endReason: string) => Promise<void>;
+  runAccountDelete?: (input: AccountDeleteJobInput) => Promise<AccountDeleteJobOutcome>;
   loadHourlyNotificationWork?: (nowMs: number) => Promise<HourlyNotificationWork>;
 }
 
@@ -183,6 +198,7 @@ export interface TickResult {
   executedAdGrants: number;
   executedDailyMaintenance: number;
   executedCityEnds: number;
+  executedAccountDeletes: number;
   sentNotifications: number;
   protectionMailsSent: number;
   elapsedMs: number;
@@ -221,10 +237,20 @@ export interface OpsService {
   enqueueJob(kind: JobKind, key: string, payload?: Record<string, unknown>): Promise<JobDoc>;
   enqueueCityEndJob(cityId: string, endReason: string): Promise<JobDoc>;
   completePendingCityEndJob?(cityId: string): Promise<void>;
+  completePendingAccountDeleteJob?(playerId: string): Promise<void>;
   runTick(options: TickOptions, handlers: TickHandlers): Promise<TickResult>;
   createMail(doc: MailDoc): Promise<CreateMailResult>;
   listMails(player: PlayerDoc, options?: ListMailsOptions): Promise<MailListResult>;
   markMailsRead(player: PlayerDoc, mailIds: readonly string[]): Promise<MailMarkReadResult>;
+  deleteMailsByPlayerBatch(
+    playerId: string,
+    limit: number,
+  ): Promise<{ deleted: number; hasMore: boolean }>;
+  deleteExpiredMailsBatch(
+    nowMs: number,
+    limit: number,
+  ): Promise<{ deleted: number; hasMore: boolean }>;
+  deleteNotifyQuotasByPlayer(playerId: string): Promise<number>;
   subscribeNotifications(
     player: PlayerDoc,
     acceptedTemplates: readonly NotifyTemplate[],
@@ -253,6 +279,7 @@ interface TickCounters {
   generatedSlots: number;
   openedRegions: number;
   executedCityEnds: number;
+  executedAccountDeletes: number;
   executedDailyMaintenance: number;
 }
 
@@ -366,45 +393,14 @@ async function runSingleCityEndJob(ctx: TickContext, job: JobDoc): Promise<boole
   }
 }
 
-function parseDailyMaintenanceCursor(raw: unknown): DailyMaintenanceTradeCursor | undefined {
-  if (typeof raw !== 'object' || raw === null) return undefined;
-  const record = raw as Record<string, unknown>;
-  if (record.phase !== 'foreign_market' && record.phase !== 'cleanup') return undefined;
-  const seq = record.countrySeqAfter;
-  if (typeof seq === 'number' && Number.isInteger(seq) && seq >= 0) {
-    return { phase: record.phase, countrySeqAfter: seq };
-  }
-  return { phase: record.phase };
-}
-
-async function runSingleDailyMaintenanceJob(ctx: TickContext, job: JobDoc): Promise<boolean> {
-  if (!ctx.handlers.runDailyMaintenanceTrade) {
-    return false;
-  }
-  try {
-    const cursor = parseDailyMaintenanceCursor(job.payload.cursor);
-    const outcome = await ctx.handlers.runDailyMaintenanceTrade({
-      nowMs: ctx.now(),
-      budgetDeadlineMs: ctx.budgetDeadlineMs,
-      ...(cursor ? { cursor } : {}),
-    });
-    if (outcome.completed) {
-      await ctx.jobRepo.completeJob(job.id, ctx.owner, ctx.now());
-      return true;
-    }
-    await ctx.jobRepo.rescheduleJob(job.id, ctx.owner, {
-      step: job.step + 1,
-      payload: {
-        ...job.payload,
-        ...(outcome.nextCursor ? { cursor: outcome.nextCursor } : {}),
-      },
-      updatedAt: ctx.now(),
-    });
-    return false;
-  } catch (error) {
-    await handleJobError(ctx, job, error);
-    return false;
-  }
+function toJobRunnerCtx(ctx: TickContext) {
+  return {
+    jobRepo: ctx.jobRepo,
+    now: ctx.now,
+    owner: ctx.owner,
+    budgetDeadlineMs: ctx.budgetDeadlineMs,
+    onJobError: (job: JobDoc, error: unknown) => handleJobError(ctx, job, error),
+  };
 }
 
 async function acquireAndRunJobKind(
@@ -442,10 +438,10 @@ async function tryRunWorldOrMaintJob(
     counters.openedRegions += delta.openedRegions;
     return true;
   }
-  if (!ctx.handlers.runDailyMaintenanceTrade) return false;
+  if (!ctx.handlers.runDailyMaintenance && !ctx.handlers.runDailyMaintenanceTrade) return false;
   const maintJob = await acquireAndRunJobKind(ctx, 'daily_maintenance', leaseUntil, currentMs);
   if (!maintJob) return false;
-  if (await runSingleDailyMaintenanceJob(ctx, maintJob)) {
+  if (await executeDailyMaintenanceJobStep(toJobRunnerCtx(ctx), maintJob, ctx.handlers)) {
     counters.executedDailyMaintenance += 1;
   }
   return true;
@@ -459,6 +455,21 @@ async function runNextTickJob(ctx: TickContext, counters: TickCounters): Promise
     const endJob = await acquireAndRunJobKind(ctx, 'city_end', leaseUntil, currentMs);
     if (endJob) {
       if (await runSingleCityEndJob(ctx, endJob)) counters.executedCityEnds += 1;
+      return true;
+    }
+  }
+  if (ctx.handlers.runAccountDelete) {
+    const deleteJob = await acquireAndRunJobKind(ctx, 'account_delete', leaseUntil, currentMs);
+    if (deleteJob) {
+      if (
+        await executeAccountDeleteJobStep(
+          toJobRunnerCtx(ctx),
+          deleteJob,
+          ctx.handlers.runAccountDelete,
+        )
+      ) {
+        counters.executedAccountDeletes += 1;
+      }
       return true;
     }
   }
@@ -480,6 +491,7 @@ async function executeTickJobLoop(
     generatedSlots: 0,
     openedRegions: 0,
     executedCityEnds: 0,
+    executedAccountDeletes: 0,
     executedDailyMaintenance: 0,
   };
   while (ctx.now() - startMs < budgetMs) {
@@ -675,7 +687,12 @@ async function maybeEnqueueDailyMaintenance(params: {
   lastEnqueuedDateRef: { value: string | null };
   nowMs: number;
 }): Promise<void> {
-  if (!params.handlers.runDailyMaintenanceTrade || !params.jobRepository) return;
+  if (
+    (!params.handlers.runDailyMaintenance && !params.handlers.runDailyMaintenanceTrade) ||
+    !params.jobRepository
+  ) {
+    return;
+  }
   try {
     const shifted = new Date(params.nowMs + BEIJING_OFFSET_MS);
     if (shifted.getUTCHours() < DAILY_MAINTENANCE_BEIJING_HOUR) return;
@@ -718,6 +735,7 @@ async function runTickJobQueueStage(
       generatedSlots: 0,
       openedRegions: 0,
       executedCityEnds: 0,
+      executedAccountDeletes: 0,
       executedDailyMaintenance: 0,
     };
   }
@@ -951,7 +969,13 @@ function buildSwitchReaders(
 function buildOpsJobMethods(
   jobRepository: JobQueueRepository | undefined,
   now: () => number,
-): Pick<OpsService, 'enqueueJob' | 'enqueueCityEndJob' | 'completePendingCityEndJob'> {
+): Pick<
+  OpsService,
+  | 'enqueueJob'
+  | 'enqueueCityEndJob'
+  | 'completePendingCityEndJob'
+  | 'completePendingAccountDeleteJob'
+> {
   const enqueueJob: OpsService['enqueueJob'] = async (kind, key, payload = {}) => {
     const job = buildPendingJobDoc(kind, key, payload, now());
     return jobRepository ? jobRepository.enqueueJob(job) : job;
@@ -964,6 +988,50 @@ function buildOpsJobMethods(
         await jobRepository.completePendingJob(makeJobId('city_end', cityId), now());
       }
     },
+    completePendingAccountDeleteJob: async (playerId) => {
+      if (jobRepository?.completePendingJob) {
+        await jobRepository.completePendingJob(makeJobId('account_delete', playerId), now());
+      }
+    },
+  };
+}
+
+function buildOpsMailAndQuotaMethods(
+  deps: OpsServiceDependencies,
+  mailDeps: {
+    mailRepository: MailRepository | undefined;
+    now: () => number;
+    getPlayerMailVersion: (cityId: string | null) => Promise<number>;
+    bumpPlayerMailVersion: (cityId: string | null) => Promise<number>;
+  },
+  notifyDeps: OpsNotifyDeps,
+): Pick<
+  OpsService,
+  | 'createMail'
+  | 'listMails'
+  | 'markMailsRead'
+  | 'deleteMailsByPlayerBatch'
+  | 'deleteExpiredMailsBatch'
+  | 'deleteNotifyQuotasByPlayer'
+  | 'subscribeNotifications'
+> {
+  const { mailRepository, notifyQuotaRepository } = deps;
+  return {
+    createMail: (doc) => executeCreateMail(mailRepository, doc),
+    listMails: (player, options) => executeListMails(mailDeps, player, options),
+    markMailsRead: (player, mailIds) => executeMarkMailsRead(mailDeps, player, mailIds),
+    deleteMailsByPlayerBatch: (playerId, limit) =>
+      mailRepository
+        ? mailRepository.deleteMailsByPlayerBatch(playerId, limit)
+        : Promise.resolve({ deleted: 0, hasMore: false }),
+    deleteExpiredMailsBatch: (nowMs, limit) =>
+      mailRepository
+        ? mailRepository.deleteExpiredMailsBatch(nowMs, limit)
+        : Promise.resolve({ deleted: 0, hasMore: false }),
+    deleteNotifyQuotasByPlayer: (playerId) =>
+      notifyQuotaRepository ? notifyQuotaRepository.deleteByPlayer(playerId) : Promise.resolve(0),
+    subscribeNotifications: (player, acceptedTemplates, openid) =>
+      executeSubscribeNotifications(notifyDeps, player, acceptedTemplates, openid),
   };
 }
 
@@ -1018,10 +1086,6 @@ export function createOpsService(deps: OpsServiceDependencies): OpsService {
         options,
         handlers,
       ),
-    createMail: (doc) => executeCreateMail(mailRepository, doc),
-    listMails: (player, options) => executeListMails(mailDeps, player, options),
-    markMailsRead: (player, mailIds) => executeMarkMailsRead(mailDeps, player, mailIds),
-    subscribeNotifications: (player, acceptedTemplates, openid) =>
-      executeSubscribeNotifications(notifyDeps, player, acceptedTemplates, openid),
+    ...buildOpsMailAndQuotaMethods(deps, mailDeps, notifyDeps),
   };
 }

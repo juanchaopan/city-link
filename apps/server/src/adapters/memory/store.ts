@@ -37,10 +37,22 @@ import type {
 /** 内存库里 mail 集合兼容 ops 站内信与城际线头/入住信两种写入来源。 */
 export type StoredMemoryMailDoc = OpsMailDoc | CityMailDoc;
 
+/** 内存库中可选社交集合（friendship / invitation）的通用记录形态。 */
+export interface StoredSocialRecord {
+  id: string;
+  player_a?: string;
+  player_b?: string;
+  inviter_player_id?: string;
+  used_by?: string | null;
+  [key: string]: unknown;
+}
+
 /** 进程内全集合存储，用于浏览器开发后端与单元测试模拟多集合原子事务。 */
 export interface MemoryDatabase {
   playerOpenids: Map<string, string>;
   players: Map<string, PlayerDoc>;
+  friendships: Map<string, StoredSocialRecord>;
+  invitations: Map<string, StoredSocialRecord>;
   countries: Map<string, CountryDoc>;
   regions: Map<string, RegionDoc>;
   slots: Map<string, SlotDoc>;
@@ -75,6 +87,8 @@ export function createMemoryDatabase(): MemoryDatabase {
   return {
     playerOpenids: new Map(),
     players: new Map(),
+    friendships: new Map(),
+    invitations: new Map(),
     countries: new Map(),
     regions: new Map(),
     slots: new Map(),

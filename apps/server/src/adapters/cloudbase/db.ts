@@ -30,6 +30,18 @@ const NOT_FOUND_PATTERNS = [
   'database_document_not_exist',
 ];
 
+const COLLECTION_NOT_EXIST_CODES = new Set<string>([
+  'DATABASE_COLLECTION_NOT_EXIST',
+  'COLLECTION_NOT_EXIST',
+  '-502005',
+]);
+
+const COLLECTION_NOT_EXIST_PATTERNS = [
+  'database collection not exists',
+  'collection not exist',
+  'database_collection_not_exist',
+];
+
 export interface CloudbaseQueryResult<T> {
   data: T[];
 }
@@ -67,6 +79,7 @@ export interface CloudbaseDocument {
   get<T>(): Promise<CloudbaseDocGetResult<T>>;
   update(options: CloudbaseWriteOptions): Promise<CloudbaseUpdateResult>;
   set(options: CloudbaseWriteOptions): Promise<unknown>;
+  remove(): Promise<CloudbaseRemoveResult>;
 }
 
 export interface CloudbaseTxCollection {
@@ -86,8 +99,10 @@ export interface CloudbaseTransaction {
 
 export interface CloudbaseCommand {
   gt(value: unknown): unknown;
+  gte(value: unknown): unknown;
   lt(value: unknown): unknown;
   lte(value: unknown): unknown;
+  neq(value: unknown): unknown;
   in(values: readonly unknown[]): unknown;
   inc(delta: number): unknown;
   and(conditions: readonly unknown[]): unknown;
@@ -155,6 +170,7 @@ function wrapTxCollection(
         get: () => document.get(),
         set: (options) => document.set(options),
         update: (options) => document.update(encode(options)),
+        remove: () => document.remove(),
       };
     },
     add: (options) => collection.add(options),
@@ -232,6 +248,13 @@ export function isDocumentNotFoundError(error: unknown): boolean {
   if (hasErrorCode(error, NOT_FOUND_CODES)) return true;
   const normalized = extractErrorText(error).toLowerCase();
   return NOT_FOUND_PATTERNS.some((pattern) => normalized.includes(pattern));
+}
+
+/** 判断集合尚未在云端创建导致的异常（供清理未来扩展集合时容错）。 */
+export function isCollectionNotExistError(error: unknown): boolean {
+  if (hasErrorCode(error, COLLECTION_NOT_EXIST_CODES)) return true;
+  const normalized = extractErrorText(error).toLowerCase();
+  return COLLECTION_NOT_EXIST_PATTERNS.some((pattern) => normalized.includes(pattern));
 }
 
 /** 云数据库集合中以 _id 为主键的文档形态。 */

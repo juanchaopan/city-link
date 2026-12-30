@@ -114,6 +114,7 @@ export interface WorldService {
   onCityEnded(regionId: string): Promise<void>;
   findGatewayBetweenSlots(slotA: string, slotB: string): Promise<GatewayDoc | null>;
   findSlotById(slotId: string): Promise<SlotDoc | null>;
+  findSlotsByIds(slotIds: readonly string[]): Promise<SlotDoc[]>;
   getSlotContext(slotId: string): Promise<SlotContext | null>;
   getSlotContextsByIds(slotIds: readonly string[]): Promise<Map<string, SlotContext>>;
   getAdjacentSlots(slotId: string): Promise<SlotDoc[]>;
@@ -131,6 +132,21 @@ export interface WorldService {
   listSlotsByCountry(countryId: string): Promise<SlotDoc[]>;
   findRiverNetworkByCountry(countryId: string): Promise<RiverNetworkDoc | null>;
   listGatewaysByCountry(countryId: string): Promise<GatewayDoc[]>;
+  purgePlayerSlotsAndOffers(playerId: string): Promise<void>;
+  deleteExpiredSlotOffers(
+    nowMs: number,
+    limit: number,
+  ): Promise<{ deleted: number; hasMore: boolean }>;
+  clearExpiredSlotHolds(
+    nowMs: number,
+    limit: number,
+  ): Promise<{ cleared: number; hasMore: boolean }>;
+  listOccupiedSlotsPaginated(limit: number, afterId?: string): Promise<SlotDoc[]>;
+  reconcileSlotState(input: {
+    slotId: string;
+    expectedCityId: string;
+    release: boolean;
+  }): Promise<{ released: boolean }>;
 }
 
 interface PreviewSelection {
@@ -626,6 +642,7 @@ function buildWorldQueryMethods(
   WorldService,
   | 'findGatewayBetweenSlots'
   | 'findSlotById'
+  | 'findSlotsByIds'
   | 'getSlotContext'
   | 'getSlotContextsByIds'
   | 'getAdjacentSlots'
@@ -639,11 +656,17 @@ function buildWorldQueryMethods(
   | 'listSlotsByCountry'
   | 'findRiverNetworkByCountry'
   | 'listGatewaysByCountry'
+  | 'purgePlayerSlotsAndOffers'
+  | 'deleteExpiredSlotOffers'
+  | 'clearExpiredSlotHolds'
+  | 'listOccupiedSlotsPaginated'
+  | 'reconcileSlotState'
 > {
   return {
     findGatewayBetweenSlots: (slotA, slotB) =>
       repository.findGatewayById(makeOrderedPairId(slotA, slotB)),
     findSlotById: (slotId) => repository.findSlotById(slotId),
+    findSlotsByIds: (slotIds) => repository.findSlotsByIds(slotIds),
     getSlotContext: (slotId) => loadSlotContext(repository, slotId),
     getSlotContextsByIds: (slotIds) => loadSlotContextsByIds(repository, slotIds),
     async getAdjacentSlots(slotId) {
@@ -663,6 +686,12 @@ function buildWorldQueryMethods(
     listSlotsByCountry: (countryId) => repository.listSlotsByCountry(countryId),
     findRiverNetworkByCountry: (countryId) => repository.findRiverNetworkByCountry(countryId),
     listGatewaysByCountry: (countryId) => repository.listGatewaysByCountry(countryId),
+    purgePlayerSlotsAndOffers: (playerId) => repository.purgePlayerSlotsAndOffers(playerId),
+    deleteExpiredSlotOffers: (nowMs, limit) => repository.deleteExpiredSlotOffers(nowMs, limit),
+    clearExpiredSlotHolds: (nowMs, limit) => repository.clearExpiredSlotHolds(nowMs, limit),
+    listOccupiedSlotsPaginated: (limit, afterId) =>
+      repository.listOccupiedSlotsPaginated(limit, afterId),
+    reconcileSlotState: (input) => repository.reconcileSlotState(input),
   };
 }
 

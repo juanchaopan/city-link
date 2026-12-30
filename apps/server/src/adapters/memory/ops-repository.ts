@@ -166,6 +166,25 @@ function toOpsMailDoc(raw: StoredMemoryMailDoc): MailDoc {
   };
 }
 
+function deleteMailsMatchingInMemory(
+  db: MemoryDatabase,
+  limit: number,
+  predicate: (mail: StoredMemoryMailDoc) => boolean,
+): { deleted: number; hasMore: boolean } {
+  const maxBatch = Math.max(1, Math.trunc(limit));
+  const ids: string[] = [];
+  for (const [id, mail] of db.mails.entries()) {
+    if (predicate(mail)) {
+      ids.push(id);
+      if (ids.length > maxBatch) break;
+    }
+  }
+  const hasMore = ids.length > maxBatch;
+  const toDelete = hasMore ? ids.slice(0, maxBatch) : ids;
+  for (const id of toDelete) db.mails.delete(id);
+  return { deleted: toDelete.length, hasMore };
+}
+
 /** 内存版 mail 仓储。 */
 export function createMemoryMailRepository(
   db: MemoryDatabase = createMemoryDatabase(),
@@ -209,6 +228,16 @@ export function createMemoryMailRepository(
       }
       return Promise.resolve(updatedIds);
     },
+
+    deleteMailsByPlayerBatch: (playerId, limit) =>
+      Promise.resolve(
+        deleteMailsMatchingInMemory(db, limit, (mail) => mail.player_id === playerId),
+      ),
+
+    deleteExpiredMailsBatch: (nowMs, limit) =>
+      Promise.resolve(
+        deleteMailsMatchingInMemory(db, limit, (mail) => isMailDocExpired(mail, nowMs)),
+      ),
   };
 }
 
@@ -309,6 +338,16 @@ export function createMemoryNotifyQuotaRepository(
         doc.updated_at = nowMs;
       }
       return Promise.resolve();
+    },
+    deleteByPlayer(playerId) {
+      let deleted = 0;
+      for (const [id, doc] of db.notifyQuotas.entries()) {
+        if (doc.player_id === playerId) {
+          db.notifyQuotas.delete(id);
+          deleted += 1;
+        }
+      }
+      return Promise.resolve(deleted);
     },
   };
 }
