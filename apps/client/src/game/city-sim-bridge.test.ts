@@ -3,10 +3,12 @@ import {
   applyZoneBrush,
   commitDemolish,
   commitRoadPlan,
+  computeHourlyXpGain,
   createInitialCitySave,
   decodeCitySave,
   encodeCitySave,
   getBankruptcyRedline,
+  getCityAverageSatisfaction,
   isForestCleared,
   isZoneForestPaid,
   previewDemolish,
@@ -1232,5 +1234,173 @@ describe('city-sim-bridge 城市模拟桥接层', () => {
       industrial: 'low',
       agricultural: 'low',
     });
+  });
+
+  it('回归 #38 C5/C15：离线待结算期按完成游戏小时扣额度、不折损人口经验，且剥离暂存税 moneyXp', () => {
+    const terrain = makeFlatTerrain();
+    const t0 = 1_700_000_000_000;
+    const makeRichCity = (splitFrames = false) => {
+      let perfClock = 0;
+      const s = createCitySimSession({
+        terrain,
+        level: 6,
+        money: 5_000_000,
+        clockOriginMs: t0,
+        frameBudgetMs: splitFrames ? 4 : 1_000,
+        perfNow: () => {
+          if (splitFrames) perfClock += 1;
+          return perfClock;
+        },
+        taxByClass: {
+          residential: 'high',
+          commercial: 'high',
+          industrial: 'high',
+          agricultural: 'high',
+        },
+      });
+      const st = s.getState();
+      addRoadSegment(st, {
+        id: 1,
+        grade: 'two_lane',
+        elevated: false,
+        tiles: Array.from({ length: 30 }, (_, i) => tileIndexOf(10 + i, 9, SIM_MAP_SIZE)),
+        length: 30,
+        status: 'active',
+      });
+      for (let i = 0; i < 3; i += 1) {
+        upsertFacility(st, {
+          id: 2 + i * 2,
+          kind: 'utility_plant',
+          subtype: 'water_plant',
+          level: 3,
+          anchorX: 10 + i * 6,
+          anchorY: 7,
+          width: 2,
+          depth: 2,
+          status: 'active',
+          startedAt: 0,
+          finishAt: 0,
+        });
+        upsertFacility(st, {
+          id: 3 + i * 2,
+          kind: 'utility_plant',
+          subtype: 'thermal_power_plant',
+          level: 3,
+          anchorX: 13 + i * 6,
+          anchorY: 7,
+          width: 2,
+          depth: 2,
+          status: 'active',
+          startedAt: 0,
+          finishAt: 0,
+        });
+      }
+      for (let i = 0; i < 6; i += 1) {
+        const resId = 10 + i * 2;
+        const comId = 11 + i * 2;
+        upsertBuilding(st, {
+          id: resId,
+          type: 'residential',
+          anchorX: 10 + i * 4,
+          anchorY: 10,
+          width: 2,
+          depth: 2,
+          doorRoadId: 1,
+          category: 'res_low',
+          variant: 0,
+          styleSeed: 1 + i,
+          growthCount: 1,
+          density: 'high',
+          stars: 3,
+          residentsByEdu: [400, 400, 400, 200],
+          jobsByStars: [0, 0, 0, 0],
+          status: 'active',
+          statusSince: 0,
+        });
+        upsertBuilding(st, {
+          id: comId,
+          type: 'commercial',
+          anchorX: 12 + i * 4,
+          anchorY: 10,
+          width: 2,
+          depth: 2,
+          doorRoadId: 1,
+          category: 'mall',
+          variant: 0,
+          styleSeed: 20 + i,
+          growthCount: 1,
+          density: 'high',
+          stars: 3,
+          residentsByEdu: [0, 0, 0, 0],
+          jobsByStars: [200, 200, 200, 0],
+          status: 'active',
+          statusSince: 0,
+        });
+        st.jobAssignments.push({
+          residentialId: resId,
+          employerId: comId,
+          edu: 0,
+          count: 400,
+          transitRatioBps: 0,
+          commuteMinutes: 10,
+        });
+      }
+      rebuildRoadGridAndGraph(st);
+      recomputeUtilities(st);
+      return s;
+    };
+    const expectedStepXp = (
+      s: ReturnType<typeof makeRichCity>,
+      taxCents: number,
+    ): { readonly popXp: number; readonly moneyXp: number } => {
+      const avg = getCityAverageSatisfaction(s.getState(), s.getConfig());
+      return computeHourlyXpGain({
+        population: avg.totalPopulation,
+        satisfactionTier: avg.tier,
+        money: s.getState().money,
+        eligibleIncomeCents: taxCents,
+        config: s.getConfig(),
+      });
+    };
+
+    // 对照组：正常在线跑 1 游戏小时（22 微步），产出 popXp + moneyXp
+    const online = makeRichCity(false);
+    const onlineStep = online.stepFrame(t0 + 60_000);
+    const onlineTax = onlineStep.hourlyTaxDelta?.moneyDelta ?? 0;
+    const onlineXp = expectedStepXp(online, onlineTax);
+    expect(onlineStep.tick.hourlyStepsRun).toBe(22);
+    expect(onlineXp.moneyXp).toBeGreaterThan(0);
+    expect(onlineXp.popXp).toBeGreaterThan(0);
+    expect(onlineStep.hourlyXpDelta).toBe(onlineXp.popXp + onlineXp.moneyXp);
+
+    // 实验组 A：跨多帧跑完 1 游戏小时，验证跨帧也能准确扣 1 小时额度并剥离 moneyXp
+    const splitOffline = makeRichCity(true);
+    splitOffline.setOfflinePopXpHourCap(10);
+    let splitXp = 0;
+    let splitSteps = 0;
+    let splitFrames = 0;
+    for (let f = 0; f < 40; f += 1) {
+      const res = splitOffline.stepFrame(t0 + 60_000);
+      splitFrames += 1;
+      splitSteps += res.tick.hourlyStepsRun;
+      splitXp += res.hourlyXpDelta;
+      if (res.tick.pendingHourlySteps === 0) break;
+    }
+    expect(splitFrames).toBeGreaterThan(1);
+    expect(splitSteps).toBe(22);
+    expect(splitXp).toBe(onlineXp.popXp);
+
+    // 实验组 B：连续跑 10 个游戏小时（每小时都完整保留 popXp 且剥离 moneyXp），第 11 小时额度耗尽归零
+    const offline = makeRichCity(false);
+    offline.setOfflinePopXpHourCap(10);
+    for (let h = 1; h <= 10; h += 1) {
+      const step = offline.stepFrame(t0 + h * 60_000);
+      const stepXp = expectedStepXp(offline, step.hourlyTaxDelta?.moneyDelta ?? 0);
+      expect(stepXp.moneyXp).toBeGreaterThan(0);
+      expect(step.hourlyXpDelta).toBe(stepXp.popXp);
+    }
+    const h11 = offline.stepFrame(t0 + 11 * 60_000);
+    expect(h11.hourlyTaxDelta?.moneyDelta ?? 0).toBeGreaterThan(0);
+    expect(h11.hourlyXpDelta).toBe(0);
   });
 });

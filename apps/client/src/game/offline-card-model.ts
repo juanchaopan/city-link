@@ -97,6 +97,8 @@ export interface BuildOfflineCardParams {
   readonly extendTouchpoint: AdTouchpointViewState;
   readonly doublePurposeEnabled: boolean;
   readonly extendPurposeEnabled: boolean;
+  readonly doubleDisabled?: boolean;
+  readonly extendDisabled?: boolean;
   readonly confirmingAction: 'double' | 'extend' | null;
   readonly shakeFeedback: OfflineCardShakeFeedback | null;
   readonly config?: BalanceConfig;
@@ -177,11 +179,12 @@ function pickButtonOptionalFields(
 
 function buildActionButton(params: {
   readonly visible: boolean;
+  readonly forceDisabled?: boolean;
   readonly touchpoint: AdTouchpointViewState;
   readonly videoLabel: string;
   readonly freeLabel: string;
 }): OfflineCardActionButtonState {
-  const { visible, touchpoint, videoLabel, freeLabel } = params;
+  const { visible, forceDisabled, touchpoint, videoLabel, freeLabel } = params;
   const useFreeLabel =
     touchpoint.mode === 'free_claim' || touchpoint.disabledReason === 'limit_reached';
   return {
@@ -189,7 +192,8 @@ function buildActionButton(params: {
     mode: touchpoint.mode,
     label: useFreeLabel ? freeLabel : videoLabel,
     busy: touchpoint.busy,
-    disabled: !visible || touchpoint.mode === 'disabled' || touchpoint.busy,
+    disabled:
+      !visible || Boolean(forceDisabled) || touchpoint.mode === 'disabled' || touchpoint.busy,
     ...pickButtonOptionalFields(touchpoint, useFreeLabel),
   };
 }
@@ -227,6 +231,7 @@ function buildCardActionButtons(
   );
   const doubleButton = buildActionButton({
     visible: baseTax > 0 && !params.claim.doubled && params.doublePurposeEnabled,
+    forceDisabled: params.doubleDisabled,
     touchpoint: params.doubleTouchpoint,
     videoLabel: '翻倍',
     freeLabel: '直接翻倍',
@@ -237,6 +242,7 @@ function buildCardActionButtons(
       !params.claim.extended &&
       extendHoursAvailable > 0 &&
       params.extendPurposeEnabled,
+    forceDisabled: params.extendDisabled,
     touchpoint: params.extendTouchpoint,
     videoLabel: `延长 ${extendDurationText}`,
     freeLabel: `直接延长 ${extendDurationText}`,

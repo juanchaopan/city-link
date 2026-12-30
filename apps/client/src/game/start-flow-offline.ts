@@ -15,7 +15,7 @@ import type {
   PendingCredit,
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, capDisplayXp } from '@city-link/sim';
-import type { GameClient } from '../net/game-client';
+import type { GameClient, GameClientError } from '../net/game-client';
 import { applyCreditsXpOnly } from './ad-effects';
 import type { CitySimSession } from './city-sim-types';
 import type { NotifySubscribeController } from './notify-subscribe';
@@ -62,6 +62,8 @@ export interface CityOfflineCoordinatorOptions {
   readonly perfNow?: () => number;
   readonly onCatchUpStateChange?: (state: OfflineCatchUpUiState) => void;
   readonly onXpMetaSynced?: (xp: number, xpTotal: number) => void;
+  readonly onRefreshClaimState?: () => void;
+  readonly onServerError?: (error: GameClientError) => void;
   readonly onError?: (entry: {
     readonly event: 'offline_catch_up_failed';
     readonly message: string;
@@ -92,7 +94,31 @@ interface CoordinatorRuntime {
   disposed: boolean;
 }
 
-const MAX_INLINE_CATCH_UP_FRAMES = 64;
+const MAX_INLINE_CATCH_UP_FRAMES = 512;
+
+function isInlineStepQuiescent(stepRes: ReturnType<CitySimSession['stepFrame']>): boolean {
+  return (
+    stepRes.tick.pendingHourlySteps === 0 &&
+    stepRes.tick.pendingDailySteps === 0 &&
+    stepRes.tick.hourlyStepsRun === 0 &&
+    stepRes.events.length === 0
+  );
+}
+
+function recordInlineStepResult(
+  syncController: SyncController,
+  stepRes: ReturnType<CitySimSession['stepFrame']>,
+): void {
+  if (stepRes.hourlyTaxDelta) syncController.recordLocalTaxAccrual(stepRes.hourlyTaxDelta);
+  if (stepRes.hourlyMaintenanceDelta) {
+    syncController.recordLocalMaintenanceAccrual(stepRes.hourlyMaintenanceDelta);
+  }
+  if (stepRes.hourlyXpDelta > 0) syncController.recordLocalXpAccrual(stepRes.hourlyXpDelta);
+  for (const cancelInput of listConversionCancelInputs(stepRes.events)) {
+    syncController.enqueueLocalChanges(cancelInput);
+  }
+  if (stepRes.syncChanges) syncController.enqueueLocalChanges({ changes: stepRes.syncChanges });
+}
 
 function applyInlineStepAccruals(
   session: CitySimSession,
@@ -101,16 +127,9 @@ function applyInlineStepAccruals(
 ): void {
   for (let i = 0; i < MAX_INLINE_CATCH_UP_FRAMES; i += 1) {
     const stepRes = session.stepFrame(serverNowMs);
-    if (stepRes.hourlyTaxDelta) syncController.recordLocalTaxAccrual(stepRes.hourlyTaxDelta);
-    if (stepRes.hourlyMaintenanceDelta) {
-      syncController.recordLocalMaintenanceAccrual(stepRes.hourlyMaintenanceDelta);
-    }
-    if (stepRes.hourlyXpDelta > 0) syncController.recordLocalXpAccrual(stepRes.hourlyXpDelta);
-    for (const cancelInput of listConversionCancelInputs(stepRes.events)) {
-      syncController.enqueueLocalChanges(cancelInput);
-    }
-    if (stepRes.syncChanges) syncController.enqueueLocalChanges({ changes: stepRes.syncChanges });
-    if (stepRes.tick.hourlyStepsRun === 0 && stepRes.events.length === 0) break;
+    recordInlineStepResult(syncController, stepRes);
+    // 跨帧分片任务（如 hourly_traffic）单帧推进不增加 hourlyStepsRun，必须等整点与全天待跑队列清空再退出。
+    if (isInlineStepQuiescent(stepRes)) break;
   }
 }
 
@@ -274,6 +293,8 @@ function buildCoordinatorRuntime(options: CityOfflineCoordinatorOptions): Coordi
     onFlashBuildings: (ids) => {
       options.session.triggerStarUpgradeFlashes(ids, options.getServerNowMs());
     },
+    onRefreshClaimState: options.onRefreshClaimState,
+    onServerError: options.onServerError,
   });
 
   const rt: CoordinatorRuntime = {

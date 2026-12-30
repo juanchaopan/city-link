@@ -171,13 +171,16 @@ function runCatchUpAndQueue(
     outcome = runner.stepFrame();
   }
   expect(outcome?.status).toBe('completed');
+  const elapsedHours = outcome?.elapsedGameHours ?? 0;
   if (outcome?.syncChanges) sync.enqueueLocalChanges({ changes: outcome.syncChanges });
   const expectedPopXp = computeOfflinePopulationXp(
     { population: depSat.totalPopulation, satisfactionTier: depSat.tier, money: depMoney },
-    outcome?.elapsedGameHours ?? 0,
+    elapsedHours,
     BALANCE_CONFIG_V1,
   );
   if (expectedPopXp > 0) sync.recordLocalXpAccrual(expectedPopXp);
+  const capHours = session.getConfig().time.offlineCapGameHours;
+  session.setOfflinePopXpHourCap(Math.max(0, capHours - elapsedHours));
 }
 
 function applyOfflineSyncToSession(params: {
@@ -274,7 +277,10 @@ async function runHonestOfflineSequence(seed: number, forceSplitBatch: boolean) 
     now: () => nowMs,
     onSyncResult: (result, batch, newlyApplied) => {
       partCountMax = Math.max(partCountMax, batch.partCount);
-      if (result.offlineClaim) sawOfflineClaim = true;
+      if (result.offlineClaim) {
+        sawOfflineClaim = true;
+        session.setOfflinePopXpHourCap(null);
+      }
       applyOfflineSyncToSession({
         cityId: city.cityId,
         session,
@@ -347,5 +353,88 @@ describe('诚实玩家随机序列加入离线段（两端核对）', () => {
     expect(res.partCountMax).toBeGreaterThan(1);
     expect(res.clientMoney).toBe(res.serverMoney);
     expect(res.clientXpTotal).toBe(res.serverXpTotal);
+  }, 30_000);
+
+  it('回归 #38 C5/C15：离线满 480 小时后再断网游玩数小时并重连，不重复发税经验且两端净额与经验一致', async () => {
+    let nowMs = START_MS;
+    const { client, created, terrain } = await bootstrapServerCity(480, () => nowMs);
+    const { city } = created;
+    const session = createCitySimSession({
+      terrain,
+      clockOriginMs: city.clockOrigin,
+      level: city.level,
+      money: city.money + city.pendingCredits.reduce((s, c) => s + c.amount, 0),
+    });
+    const appliedXpSeqs = new Set<number>(city.pendingCredits.map((c) => c.seq));
+    let sawOfflineClaim = false;
+    const sync = createSyncController({
+      cityId: city.cityId,
+      sessionId: created.sessionId,
+      syncSeq: city.syncSeq,
+      money: session.getState().money,
+      creditsApplied: city.pendingCredits.reduce((m, c) => Math.max(m, c.seq), city.creditsApplied),
+      initialOffline: true,
+      kvStorage: createKv(),
+      client,
+      now: () => nowMs,
+      onSyncResult: (result, _batch, newlyApplied) => {
+        if (result.offlineClaim) {
+          sawOfflineClaim = true;
+          session.setOfflinePopXpHourCap(null);
+        }
+        applyOfflineSyncToSession({
+          cityId: city.cityId,
+          session,
+          sync,
+          appliedXpSeqs,
+          result,
+          newlyApplied,
+        });
+      },
+    });
+    const build = createBuildController({ session, syncController: sync, nowMs: () => nowMs });
+    const origin = findFlatLandOrigin(terrain, 16, 16);
+    drawRoadStroke(build, [origin[0] + 1, origin[1] + 1], [origin[0] + 10, origin[1] + 1], nowMs);
+    const house = makeHouse(80_001, [origin[0] + 1, origin[1] + 2]);
+    upsertBuilding(session.getState(), house);
+    sync.enqueueLocalChanges({
+      changes: {
+        zonePatches: [
+          {
+            start: tileIndexOf(origin[0] + 1, origin[1] + 2, SIM_MAP_SIZE),
+            count: 2,
+            zone: 'residential',
+            densityCap: 'low',
+          },
+          {
+            start: tileIndexOf(origin[0] + 1, origin[1] + 3, SIM_MAP_SIZE),
+            count: 2,
+            zone: 'residential',
+            densityCap: 'low',
+          },
+        ],
+        buildingsUpsert: [house],
+      },
+    });
+    nowMs += 3 * 60_000;
+    advanceOnlineFrames(session, sync, nowMs);
+    await sync.syncNow();
+
+    // 离线 500 小时（超 480 上限），补算完剩余人口经验额度为 0，再断网玩 2 游戏小时
+    nowMs += 500 * 60_000;
+    runCatchUpAndQueue(session, sync, city.clockOrigin, nowMs);
+    nowMs += 2 * 60_000;
+    advanceOnlineFrames(session, sync, nowMs, 6);
+
+    await sync.syncNow(undefined, { gatherForOfflineGap: true });
+    nowMs += 60_000;
+    advanceOnlineFrames(session, sync, nowMs, 4);
+    await sync.syncNow();
+
+    const serverSummary = await readServerCitySummary(client);
+    expect(sawOfflineClaim).toBe(true);
+    expect(sync.getStatus().money).toBe(serverSummary.serverMoney);
+    expect(session.getState().xpTotal).toBe(serverSummary.serverXpTotal);
+    sync.dispose();
   }, 30_000);
 });

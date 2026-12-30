@@ -42,6 +42,7 @@ import {
   SIM_MAP_SIZE,
   SimScheduler,
   type SimSchedulerEvent,
+  type SimSchedulerOptions,
   type SimStepHandler,
   type SimTerrainView,
   type SimTickResult,
@@ -145,6 +146,23 @@ interface SessionRuntime extends SnapshotSource, Omit<TickChangeTarget, 'cachedS
   localNegMailSeq: number;
   bankruptcyCheckSuspended: boolean;
   offlinePopXpHoursLeft: number | null;
+  readonly pendingHourTaxQueue: number[];
+}
+
+class SessionSimScheduler extends SimScheduler {
+  private readonly wrapHourlyStep?: (name: string, run: SimStepHandler) => SimStepHandler;
+
+  constructor(
+    options: SimSchedulerOptions,
+    wrapHourlyStep?: (name: string, run: SimStepHandler) => SimStepHandler,
+  ) {
+    super(options);
+    this.wrapHourlyStep = wrapHourlyStep;
+  }
+
+  override registerHourlyStep(name: string, run: SimStepHandler): void {
+    super.registerHourlyStep(name, this.wrapHourlyStep ? this.wrapHourlyStep(name, run) : run);
+  }
 }
 
 function isTerrainData(terrain: TerrainData | SimTerrainView): terrain is TerrainData {
@@ -391,44 +409,59 @@ function evaluateStepBankruptcyIfNeeded(
   return shouldEval ? evaluateSessionBankruptcy(rt, params.simNowMs, params.deltaSimSec) : 'none';
 }
 
-function clampOfflinePopXpForStep(
+function reconcileOfflineHourlyXp(
   rt: SessionRuntime,
   params: {
-    readonly hourlyStepsRun: number;
     readonly prevXpTotal: number;
     readonly prevXpLevelAt: readonly number[];
+    readonly hourTaxCents: number;
     readonly simNowMs: number;
   },
-): number {
-  const rawDelta = Math.max(0, rt.state.xpTotal - params.prevXpTotal);
-  if (rt.offlinePopXpHoursLeft === null || params.hourlyStepsRun <= 0 || rawDelta <= 0) {
-    return rawDelta;
+): void {
+  if (rt.offlinePopXpHoursLeft === null) return;
+  const allowPopXp = rt.offlinePopXpHoursLeft > 0;
+  if (allowPopXp) {
+    rt.offlinePopXpHoursLeft -= 1;
   }
-  const allowed = Math.min(params.hourlyStepsRun, rt.offlinePopXpHoursLeft);
-  rt.offlinePopXpHoursLeft = Math.max(0, rt.offlinePopXpHoursLeft - params.hourlyStepsRun);
-  if (allowed >= params.hourlyStepsRun) return rawDelta;
+  const rawDelta = Math.max(0, rt.state.xpTotal - params.prevXpTotal);
+  if (rawDelta <= 0) return;
 
-  const taxIncome = rt.frameMoney.tax?.moneyDelta ?? 0;
+  // 离线段待结算窗口内，本地每小时暂存税会在联网时被服务端整批撤回，
+  // 税经验改由 offline 入账独立核算，此处仅保留未超 480 小时上限的人口经验。
   const { moneyXp } = computeHourlyXpGain({
     population: 0,
     satisfactionTier: 'neutral',
     money: 0,
-    eligibleIncomeCents: Math.max(0, taxIncome),
+    eligibleIncomeCents: Math.max(0, params.hourTaxCents),
     config: rt.config,
   });
   const popXp = Math.max(0, rawDelta - moneyXp);
-  const keptPopXp = Math.floor((popXp * allowed) / params.hourlyStepsRun);
-  const keptDelta = Math.min(rawDelta, moneyXp + keptPopXp);
+  const keptDelta = allowPopXp ? popXp : 0;
+  if (keptDelta === rawDelta) return;
+
   rt.state.xpTotal = params.prevXpTotal + keptDelta;
   rt.state.xp = capDisplayXp(rt.state.xpTotal, rt.state.level, rt.config);
-  const nextMilestones = updateXpLevelMilestones(
+  rt.state.xpLevelAt = updateXpLevelMilestones(
     params.prevXpLevelAt,
     rt.state.xpTotal,
     params.simNowMs,
     rt.config,
   );
-  rt.state.xpLevelAt = nextMilestones;
-  return keptDelta;
+}
+
+function wrapHourlyDailyEvalStep(rt: SessionRuntime, run: SimStepHandler): SimStepHandler {
+  return (ctx) => {
+    const prevXpTotal = ctx.state.xpTotal;
+    const prevXpLevelAt = [...ctx.state.xpLevelAt];
+    run(ctx);
+    const hourTaxCents = rt.pendingHourTaxQueue.shift() ?? 0;
+    reconcileOfflineHourlyXp(rt, {
+      prevXpTotal,
+      prevXpLevelAt,
+      hourTaxCents,
+      simNowMs: ctx.simNowMs,
+    });
+  };
 }
 
 function publishStepSnapshot(
@@ -500,16 +533,10 @@ function runStepFrame(
   const prevSimHourCount = rt.state.simHourCount;
   const prevMoney = rt.state.money;
   const prevXpTotal = rt.state.xpTotal;
-  const prevXpLevelAt = [...rt.state.xpLevelAt];
   const taxLockedBeforeTick = enforceTaxSplitLockIfNeeded(rt.state, rt.config);
 
   const tick = executeSchedulerTick(rt, simNowMs, deltaSimSec, perfNowMs);
-  const hourlyXpDelta = clampOfflinePopXpForStep(rt, {
-    hourlyStepsRun: tick.hourlyStepsRun,
-    prevXpTotal,
-    prevXpLevelAt,
-    simNowMs,
-  });
+  const hourlyXpDelta = Math.max(0, rt.state.xpTotal - prevXpTotal);
   const effects = [rt.flashes, rt.starFlashes, rt.budgetEmojiEvents];
   const pruned = effects.filter((list) => pruneExpired(list, simNowMs)).length > 0;
   const changes = createEmptyTickChanges();
@@ -634,6 +661,7 @@ function buildHourlyPipelineDeps(rt: SessionRuntime): HourlySimPipelineDeps {
       return ports.length > 0 ? buildBorderPortTileLookup(ports) : undefined;
     },
     onHourlyMarketComputed: (summary) => {
+      rt.pendingHourTaxQueue.push(rt.creditHourlyTax ? summary.totalHourlyTax : 0);
       if (rt.creditHourlyTax) addHourlyTax(rt.frameMoney, summary);
     },
     onHourlyMaintenanceComputed: (summary) => {
@@ -648,12 +676,15 @@ function attachSessionScheduler(rt: SessionRuntime, options: CitySimSessionOptio
     if (rt.perfNowOverride !== null) return rt.perfNowOverride;
     return typeof performance !== 'undefined' ? performance.now() : 0;
   };
-  const scheduler = new SimScheduler({
-    nowMs: nowMsFn,
-    terrain: rt.terrain,
-    frameBudgetMs: options.frameBudgetMs ?? DEFAULT_FRAME_BUDGET_MS,
-    config: rt.config,
-  });
+  const scheduler = new SessionSimScheduler(
+    {
+      nowMs: nowMsFn,
+      terrain: rt.terrain,
+      frameBudgetMs: options.frameBudgetMs ?? DEFAULT_FRAME_BUDGET_MS,
+      config: rt.config,
+    },
+    (name, run) => (name === 'hourly_daily_eval' ? wrapHourlyDailyEvalStep(rt, run) : run),
+  );
   if (options.enableHourlyPipeline !== false) {
     registerHourlySimPipeline(scheduler, buildHourlyPipelineDeps(rt));
   }
@@ -727,6 +758,7 @@ function createSessionRuntime(
     localNegMailSeq: 0,
     bankruptcyCheckSuspended: false,
     offlinePopXpHoursLeft: null,
+    pendingHourTaxQueue: [],
     cachedStatic: null,
     cachedSnapshot: null,
     cachedSnapshotVersion: 0,
@@ -750,6 +782,7 @@ function applyLoadedSave(
 ): void {
   rt.state = restoreState(save, overrides?.level ?? rt.state.level, overrides, rt);
   rt.scheduler.initializeFromState(rt.state);
+  rt.pendingHourTaxQueue.length = 0;
   rt.flashes.length = 0;
   rt.starFlashes.length = 0;
   rt.budgetEmojiEvents.length = 0;
@@ -925,6 +958,7 @@ function commitOfflineCatchUpToRuntime(
     rt.onLocalMailsChanged?.();
   }
   rt.scheduler.initializeFromState(rt.state);
+  rt.pendingHourTaxQueue.length = 0;
   rt.lastSimNowMs = simNowMs;
   rt.subSecondRemainderMs = 0;
   rt.frameMoney = createHourlyMoneyLedger();
@@ -946,6 +980,7 @@ function skipOfflineCatchUpInRuntime(
   applyLoadedSave(rt, departureSave);
   rt.state.simTime = Math.max(rt.state.simTime, Math.trunc(targetSimTime));
   rt.scheduler.initializeFromState(rt.state);
+  rt.pendingHourTaxQueue.length = 0;
   rt.lastSimNowMs = simNowMs;
   publishListChange(rt, simNowMs);
 }

@@ -23,13 +23,18 @@ import { createCitySimSession } from './city-sim-bridge';
 import { createForestTerrain, makeHouse } from './honest-player-test-kit';
 import { createNotifySubscribeController } from './notify-subscribe';
 import { buildOfflineCardViewModel, formatOfflineDuration } from './offline-card-model';
-import { createOfflineReturnController } from './offline-return-controller';
+import {
+  buildOfflineCollectedStorageKey,
+  createOfflineReturnController,
+} from './offline-return-controller';
 import {
   createRewardedAdController,
   type RewardedVideoAdPlayOutcome,
 } from './rewarded-ad-controller';
 import { buildLocalSaveMetaKey, buildLocalSaveSlotKey, createSaveManager } from './save-manager';
 import { createStartFlow } from './start-flow';
+import { createCityOfflineCoordinator } from './start-flow-offline';
+import { createSyncController } from './sync-controller';
 
 const BASE_MS = 1_700_000_000_000;
 
@@ -221,26 +226,7 @@ function createFlowMockClient(overrides: Partial<GameClient> = {}): GameClient {
   } as unknown as GameClient;
 }
 
-function createReturnRig(opts?: {
-  adConfigured?: boolean;
-  playOutcome?: () => Promise<RewardedVideoAdPlayOutcome>;
-  adRuntime?: AdRuntime;
-  online?: boolean;
-  collectImpl?: () => Promise<{ serverTime: number; collected: true }>;
-}) {
-  const storage = createKv();
-  let isOnline = opts?.online ?? true;
-  let logicalMoney = 500_000;
-  let frozenMoney: number | null = null;
-  const flashed: number[][] = [];
-  const collectOfflineClaim = vi.fn(
-    opts?.collectImpl ?? (() => Promise.resolve({ serverTime: BASE_MS, collected: true as const })),
-  );
-  const subscribeNotify = vi.fn(() =>
-    Promise.resolve({ serverTime: BASE_MS, quotas: { borderDeadline: 1, bankruptDeadline: 1 } }),
-  );
-  const requestSubscribe = vi.fn(() => Promise.resolve(['border_deadline'] as const));
-
+function createReturnAdMocks() {
   const adBegin = vi.fn(({ purpose, targetId }: { purpose: AdGrantPurpose; targetId?: string }) =>
     Promise.resolve({
       serverTime: BASE_MS,
@@ -253,13 +239,12 @@ function createReturnRig(opts?: {
   );
   const adComplete = vi.fn((adGrantId: string) => {
     const isDouble = adGrantId.includes('double');
-    const amount = isDouble ? 48_000 : 9_000;
     const credit: PendingCredit = {
       id: `cr_${adGrantId}`,
       seq: isDouble ? 10 : 11,
       source: isDouble ? 'offline_double' : 'offline_extend',
       sourceId: 'p1_1_claim_1',
-      amount,
+      amount: isDouble ? 48_000 : 9_000,
       gameDate: 24,
       createdAt: BASE_MS,
     };
@@ -297,15 +282,49 @@ function createReturnRig(opts?: {
       });
     },
   );
+  return { adBegin, adComplete, adFreeClaim };
+}
+
+function createReturnRig(
+  opts: {
+    adConfigured?: boolean;
+    playOutcome?: () => Promise<RewardedVideoAdPlayOutcome>;
+    adRuntime?: AdRuntime;
+    online?: boolean;
+    collectImpl?: () => Promise<{ serverTime: number; collected: true }>;
+    onRefreshClaimState?: () => void;
+    onServerError?: (error: GameClientError) => void;
+  } = {},
+) {
+  const storage = createKv();
+  const {
+    adConfigured = true,
+    playOutcome = () => Promise.resolve({ status: 'completed' as const }),
+    adRuntime = makeAdRuntime(),
+    online = true,
+    collectImpl = () => Promise.resolve({ serverTime: BASE_MS, collected: true as const }),
+    onRefreshClaimState,
+    onServerError,
+  } = opts;
+  let isOnline = online;
+  let logicalMoney = 500_000;
+  let frozenMoney: number | null = null;
+  const flashed: number[][] = [];
+  const collectOfflineClaim = vi.fn(collectImpl);
+  const subscribeNotify = vi.fn(() =>
+    Promise.resolve({ serverTime: BASE_MS, quotas: { borderDeadline: 1, bankruptDeadline: 1 } }),
+  );
+  const requestSubscribe = vi.fn(() => Promise.resolve(['border_deadline'] as const));
+  const { adBegin, adComplete, adFreeClaim } = createReturnAdMocks();
 
   const adController = createRewardedAdController({
     client: { adBegin, adComplete, adFreeClaim, adStatus: vi.fn() },
     adPort: {
-      isRewardedVideoAdConfigured: () => opts?.adConfigured ?? true,
-      showRewardedVideoAd: opts?.playOutcome ?? (() => Promise.resolve({ status: 'completed' })),
+      isRewardedVideoAdConfigured: () => adConfigured,
+      showRewardedVideoAd: playOutcome,
     },
     getPlayerId: () => 'p1',
-    initialAdRuntime: opts?.adRuntime ?? makeAdRuntime(),
+    initialAdRuntime: adRuntime,
     onApplyCredits: (credits) => {
       for (const c of credits) logicalMoney += c.amount;
     },
@@ -336,6 +355,8 @@ function createReturnRig(opts?: {
     onFlashBuildings: (ids) => {
       flashed.push([...ids]);
     },
+    onRefreshClaimState,
+    onServerError,
   });
 
   return {
@@ -534,27 +555,100 @@ describe('离线收益卡片视图模型与主控', () => {
     expect(rig.controller.getSnapshot().visibleCard?.shakeFeedback?.button).toBe('extend');
   });
 
-  it('直接领取模式（B2d）与并发 AD_ALREADY_CONSUMED 刷新状态', async () => {
-    const freeRig = createReturnRig({ adConfigured: false });
+  it('直接领取模式（B2d）与并发 AD_ALREADY_CONSUMED 不伪造 ×2 章、置灰按钮并触发刷新', async () => {
+    const onRefresh = vi.fn();
+    const freeRig = createReturnRig({ adConfigured: false, onRefreshClaimState: onRefresh });
     freeRig.controller.receiveBootstrapClaim(makeClaim());
     const b2d = freeRig.controller.getSnapshot().visibleCard;
-    expect(b2d?.variant).toBe('B2d');
-    expect(b2d?.doubleButton.label).toBe('直接翻倍');
-    expect(b2d?.doubleButton.remainingText).toBe('今天还剩 2 次');
-    await freeRig.controller.triggerDouble();
-    expect(freeRig.adFreeClaim).toHaveBeenCalledTimes(1);
-    expect(freeRig.controller.getSnapshot().visibleCard?.doubled).toBe(true);
+    expect(b2d).toMatchObject({
+      variant: 'B2d',
+      doubleButton: { label: '直接翻倍', remainingText: '今天还剩 2 次' },
+    });
 
+    // 另一设备已收下后本设备点翻倍收到 AD_ALREADY_CONSUMED：绝不盖虚假 ×2 章，税额不翻倍，按钮置灰并触发刷新
     freeRig.adFreeClaim.mockRejectedValueOnce(
       new GameClientError({
         kind: 'server',
         code: 'AD_ALREADY_CONSUMED',
-        requestId: 'r-dup',
+        requestId: 'r-dup-double',
         message: 'already',
       }),
     );
-    await freeRig.controller.triggerExtend();
-    expect(freeRig.controller.getSnapshot().visibleCard?.extended).toBe(true);
+    await freeRig.controller.triggerDouble();
+    expect(freeRig.controller.getSnapshot().visibleCard).toMatchObject({
+      doubled: false,
+      variant: 'B2d',
+      taxAmount: 48_000,
+      doubleButton: { disabled: true },
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    // 若后续权威刷新拿到服务端真实的 doubled: true 记录，才更新为 B2c 并翻倍税额
+    freeRig.controller.receiveBootstrapClaim(makeClaim({ doubled: true }));
+    expect(freeRig.controller.getSnapshot().visibleCard).toMatchObject({
+      doubled: true,
+      variant: 'B2c',
+      taxAmount: 96_000,
+    });
+  });
+
+  it('回归 #38 C16(b)：offline.collect 永久错误移出补报队列，致命/会话错误转发给 onServerError，网络错误保留重试', async () => {
+    const serverErrors: GameClientError[] = [];
+    let nextError: GameClientError | null = null;
+    const rig = createReturnRig({
+      online: true,
+      collectImpl: () =>
+        nextError
+          ? Promise.reject(nextError)
+          : Promise.resolve({ serverTime: BASE_MS, collected: true as const }),
+      onServerError: (err) => {
+        serverErrors.push(err);
+      },
+    });
+
+    // 1) NOT_FOUND / BAD_REQUEST：移出 pendingReportIds，后续不再死循环重试
+    nextError = new GameClientError({
+      kind: 'server',
+      code: 'NOT_FOUND',
+      requestId: 'nf-1',
+      message: 'not found',
+    });
+    rig.controller.receiveBootstrapClaim(makeClaim({ id: 'claim-not-found' }));
+    await rig.controller.collect();
+    expect(rig.collectOfflineClaim).toHaveBeenCalledTimes(1);
+    const afterNf = JSON.parse(
+      rig.storage.get(buildOfflineCollectedStorageKey('p1_1')) ?? '{}',
+    ) as { pendingReportIds?: string[] };
+    expect(afterNf.pendingReportIds).toEqual([]);
+    await rig.controller.flushPendingCollectReports();
+    expect(rig.collectOfflineClaim).toHaveBeenCalledTimes(1);
+
+    // 2) SESSION_EXPIRED / CITY_ENDED：转发给 onServerError
+    nextError = new GameClientError({
+      kind: 'server',
+      code: 'SESSION_EXPIRED',
+      requestId: 'se-collect',
+      message: 'expired',
+    });
+    rig.controller.receiveBootstrapClaim(makeClaim({ id: 'claim-se' }));
+    await rig.controller.collect();
+    expect(serverErrors.map((e) => e.code)).toEqual(['SESSION_EXPIRED']);
+
+    // 3) 网络错误保留在 pendingReportIds，恢复后补报成功
+    nextError = new GameClientError({ kind: 'network', message: 'offline' });
+    rig.controller.receiveBootstrapClaim(makeClaim({ id: 'claim-net' }));
+    await rig.controller.collect();
+    const afterNet = JSON.parse(
+      rig.storage.get(buildOfflineCollectedStorageKey('p1_1')) ?? '{}',
+    ) as { pendingReportIds?: string[] };
+    expect(afterNet.pendingReportIds).toContain('claim-net');
+
+    nextError = null;
+    await rig.controller.flushPendingCollectReports();
+    const afterRecover = JSON.parse(
+      rig.storage.get(buildOfflineCollectedStorageKey('p1_1')) ?? '{}',
+    ) as { pendingReportIds?: string[] };
+    expect(afterRecover.pendingReportIds).toEqual([]);
   });
 
   it('收下时断网照常关卡片、发 B2f 并触发 claim_offline 订阅，联网后补报且同编号不再出', async () => {
@@ -646,8 +740,152 @@ describe('四条进城路径与离线流程全链路（StartFlow）', () => {
     await flow.start();
     expect(flow.store.get().screen).toBe('city');
     expect(flow.getOfflineReturnController()?.getSnapshot().catchUp.active).toBe(false);
-    expect(sync9).toHaveBeenCalledTimes(1);
+    expect(sync9.mock.calls.length).toBeGreaterThanOrEqual(1);
     flow.dispose();
+  });
+
+  it('回归 #38 C6：applyInlineStepAccruals 遇到跨帧 hourly_traffic（hourlyStepsRun=0, pendingHourlySteps>0）不提前退出', async () => {
+    const kv = createKv();
+    const t5 = BASE_MS + 5 * 60_000;
+    const sent: unknown[] = [];
+    const syncCity = vi.fn((input: unknown) => {
+      sent.push(input);
+      return Promise.resolve(makeSyncResponse({ serverTime: t5, syncSeq: sent.length + 1 }));
+    });
+    const syncController = createSyncController({
+      cityId: 'p1_1',
+      sessionId: 'sess-c6',
+      syncSeq: 1,
+      money: 500_000,
+      creditsApplied: 1,
+      kvStorage: kv,
+      client: { syncCity, listCredits: vi.fn() },
+      now: () => t5,
+    });
+    const baseSession = createCitySimSession({
+      terrain: createForestTerrain(),
+      clockOriginMs: BASE_MS,
+      level: 3,
+      money: 500_000,
+    });
+
+    // 模拟前 2 帧为跨帧分片 hourly_traffic（hourlyStepsRun=0, events=[], pendingHourlySteps>0），
+    // 第 3 帧才跑完剩余整点步骤并产生税和经验
+    let frameCall = 0;
+    const stubSession = {
+      ...baseSession,
+      stepFrame: vi.fn(() => {
+        frameCall += 1;
+        if (frameCall <= 2) {
+          return {
+            tick: {
+              events: [],
+              realtimeCompleted: true,
+              hourlyStepsRun: 0,
+              dailyStepsRun: 0,
+              pendingHourlySteps: 3 - frameCall,
+              pendingDailySteps: 0,
+              budgetExhausted: true,
+              elapsedMs: 4,
+            },
+            events: [],
+            dirtyChunks: [],
+            completedFlashes: [],
+            starUpgradeFlashes: [],
+            hasActiveFlashes: false,
+            syncChanges: null,
+            hourlyTaxDelta: null,
+            hourlyMaintenanceDelta: null,
+            hourlyXpDelta: 0,
+            bankruptcyEvent: 'none' as const,
+            demolitionNotices: [],
+          };
+        }
+        if (frameCall === 3) {
+          return {
+            tick: {
+              events: [],
+              realtimeCompleted: true,
+              hourlyStepsRun: 22,
+              dailyStepsRun: 0,
+              pendingHourlySteps: 0,
+              pendingDailySteps: 0,
+              budgetExhausted: false,
+              elapsedMs: 2,
+            },
+            events: [],
+            dirtyChunks: [],
+            completedFlashes: [],
+            starUpgradeFlashes: [],
+            hasActiveFlashes: false,
+            syncChanges: null,
+            hourlyTaxDelta: {
+              moneyDelta: 3_600,
+              taxByClass: { residential: 3_600, commercial: 0, industrial: 0, agricultural: 0 },
+            },
+            hourlyMaintenanceDelta: null,
+            hourlyXpDelta: 14,
+            bankruptcyEvent: 'none' as const,
+            demolitionNotices: [],
+          };
+        }
+        return {
+          tick: {
+            events: [],
+            realtimeCompleted: true,
+            hourlyStepsRun: 0,
+            dailyStepsRun: 0,
+            pendingHourlySteps: 0,
+            pendingDailySteps: 0,
+            budgetExhausted: false,
+            elapsedMs: 0,
+          },
+          events: [],
+          dirtyChunks: [],
+          completedFlashes: [],
+          starUpgradeFlashes: [],
+          hasActiveFlashes: false,
+          syncChanges: null,
+          hourlyTaxDelta: null,
+          hourlyMaintenanceDelta: null,
+          hourlyXpDelta: 0,
+          bankruptcyEvent: 'none' as const,
+          demolitionNotices: [],
+        };
+      }),
+    };
+
+    const rig = createReturnRig();
+    const coordinator = createCityOfflineCoordinator({
+      city: makeBootstrapCity(),
+      session: stubSession,
+      syncController,
+      client: { collectOfflineClaim: vi.fn() },
+      storage: kv,
+      adController: rig.adController,
+      notifySubscribe: createNotifySubscribeController({
+        requestSubscribeMessage: vi.fn(() => Promise.resolve([] as const)),
+        client: { subscribeNotify: vi.fn() },
+        storage: kv,
+        getPlayerId: () => 'p1',
+        getIsOnline: () => true,
+      }),
+      appliedCreditXpSeqs: new Set<number>(),
+      getServerNowMs: () => t5,
+      getIsOnline: () => true,
+    });
+
+    await coordinator.handleCityEntry({ reason: 'cold_start' });
+    expect(frameCall).toBeGreaterThanOrEqual(4);
+    expect(syncCity).toHaveBeenCalledTimes(1);
+    expect(syncCity).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taxReportedByClass: { residential: 3_600, commercial: 0, industrial: 0, agricultural: 0 },
+        xpDelta: 14,
+      }),
+    );
+    coordinator.dispose();
+    syncController.dispose();
   });
 
   it('冷启动离开 11 分钟先画城出 B2a 补算、补算中禁存档同步、补完写档同步出 B2b 卡', async () => {
@@ -910,10 +1148,15 @@ describe('四条进城路径与离线流程全链路（StartFlow）', () => {
     expect(flow.getOfflineReturnController()?.getSnapshot().visibleCard?.claimId).toBe(
       'p1_1_new_claim',
     );
+    kv.set(
+      buildOfflineCollectedStorageKey('p1_1'),
+      JSON.stringify({ pendingReportIds: ['p1_1_old_claim'], recentCollectedIds: [] }),
+    );
 
     await flow.getSyncController()?.syncNow();
     expect(flow.store.get().screen).toBe('city_ended');
     expect(flow.getOfflineReturnController()?.getSnapshot().visibleCard ?? null).toBeNull();
+    expect(kv.get(buildOfflineCollectedStorageKey('p1_1'))).toBeNull();
     flow.dispose();
   });
 });

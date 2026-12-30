@@ -43,7 +43,10 @@ import {
   type SubscribeMessageRequester,
 } from './notify-subscribe';
 import { computeTargetSimTime, type OfflineCatchUpUiState } from './offline-catch-up-runner';
-import type { OfflineReturnController } from './offline-return-controller';
+import {
+  buildOfflineCollectedStorageKey,
+  type OfflineReturnController,
+} from './offline-return-controller';
 import {
   type AdSpeedupAppliedEvent,
   createRewardedAdController,
@@ -511,6 +514,12 @@ function attachCityOfflineCoordinator(
     onXpMetaSynced: (xp, xpTotal) => {
       applySyncedXpToCityScreen(rt, city.cityId, xp, xpTotal);
     },
+    onRefreshClaimState: () => {
+      void runVerifySession(rt);
+    },
+    onServerError: (error) => {
+      handleCityControllerServerError(rt, city, error);
+    },
     onError: rt.onOfflineCatchUpError,
   });
 }
@@ -809,6 +818,7 @@ function clearEndedCityLocalArtifacts(rt: FlowRuntime, cityId: string): void {
   clearLocalCityCache(rt.storage);
   if (!cityId) return;
   rt.storage.remove(buildSyncQueueStorageKey(cityId));
+  rt.storage.remove(buildOfflineCollectedStorageKey(cityId));
   rt.storage.remove(buildLocalSaveMetaKey(cityId));
   rt.binaryStorage?.removeLocalBytes(buildLocalSaveSlotKey(cityId, 'a'));
   rt.binaryStorage?.removeLocalBytes(buildLocalSaveSlotKey(cityId, 'b'));

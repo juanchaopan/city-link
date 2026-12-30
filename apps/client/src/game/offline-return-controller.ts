@@ -8,9 +8,9 @@
  * - 接入 `RewardedAdController` 驱动翻倍与延长（含直接领取、等确认时收下变灰、并发 `AD_ALREADY_CONSUMED` 刷新状态）。
  */
 
-import type { OfflineClaimSummary } from '@city-link/protocol';
+import type { ErrorCode, OfflineClaimSummary } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, type BalanceConfig, computeOfflineExtendHours } from '@city-link/sim';
-import type { GameClient } from '../net/game-client';
+import { type GameClient, type GameClientError, toGameClientError } from '../net/game-client';
 import type { NotifySubscribeController } from './notify-subscribe';
 import {
   buildOfflineCardViewModel,
@@ -30,6 +30,19 @@ export * from './offline-card-model';
 
 const MAX_RECENT_COLLECTED_IDS = 32;
 const IDLE_CATCH_UP: OfflineCatchUpUiState = { active: false, progress: 0, phase: 'idle' };
+
+/** 服务端确认该离线记录编号已永久无效的错误码：直接移出待补报队列，避免死循环重试。 */
+const PERMANENT_COLLECT_ERROR_CODES: ReadonlySet<ErrorCode> = new Set(['NOT_FOUND', 'BAD_REQUEST']);
+
+/** 需转发给外层状态机处理的城市/会话/版本/维护错误码。 */
+const FORWARDED_COLLECT_ERROR_CODES: ReadonlySet<ErrorCode> = new Set([
+  'CITY_ENDED',
+  'ACCOUNT_RESTRICTED',
+  'CLIENT_OUTDATED',
+  'CONFIG_OUTDATED',
+  'SESSION_EXPIRED',
+  'MAINTENANCE',
+]);
 
 /** 卡片出场排队与界面阻塞门控状态。 */
 export interface OfflineCardGateState {
@@ -71,6 +84,8 @@ export interface OfflineReturnControllerOptions {
   readonly freezeDisplayMoney: (money: number) => void;
   readonly unfreezeDisplayMoney: () => void;
   readonly onFlashBuildings?: (buildingIds: readonly number[]) => void;
+  readonly onRefreshClaimState?: () => void;
+  readonly onServerError?: (error: GameClientError) => void;
 }
 
 export type ReceiveOfflineClaimResult = 'shown_or_queued' | 'auto_collected' | 'ignored_duplicate';
@@ -119,6 +134,7 @@ interface ReturnRuntime {
   pendingClaim: OfflineClaimSummary | null;
   pendingTitleKind: OfflineCardTitleKind;
   confirmingAction: 'double' | 'extend' | null;
+  readonly consumedActions: Set<'double' | 'extend'>;
   shakeFeedback: OfflineCardShakeFeedback | null;
   shakeNonce: number;
   highlightBuildingIds: number[];
@@ -216,6 +232,8 @@ function buildVisibleCard(rt: ReturnRuntime): OfflineCardViewModel | null {
     extendTouchpoint: rt.options.adController.getTouchpointState('extend_offline', opts),
     doublePurposeEnabled: !runtime.disabledPurposes.includes('double_offline'),
     extendPurposeEnabled: !runtime.disabledPurposes.includes('extend_offline'),
+    doubleDisabled: rt.consumedActions.has('double'),
+    extendDisabled: rt.consumedActions.has('extend'),
     confirmingAction: rt.confirmingAction,
     shakeFeedback: rt.shakeFeedback,
     config: rt.config,
@@ -255,16 +273,35 @@ function isReturnDisposed(rt: ReturnRuntime): boolean {
   return rt.disposed;
 }
 
-async function reportCollectToServer(rt: ReturnRuntime, claimId: string): Promise<void> {
-  if (isReturnDisposed(rt) || !rt.options.getIsOnline()) return;
+function handleCollectReportError(rt: ReturnRuntime, claimId: string, rawError: unknown): boolean {
+  const err = toGameClientError(rawError);
+  const code = err.code;
+  if (code && PERMANENT_COLLECT_ERROR_CODES.has(code)) {
+    removePendingReportId(rt, claimId);
+    return true;
+  }
+  if (code === 'CITY_ENDED') {
+    removePendingReportId(rt, claimId);
+  }
+  if (code && FORWARDED_COLLECT_ERROR_CODES.has(code)) {
+    rt.options.onServerError?.(err);
+  }
+  // 断网、5xx 或致命/会话错误停止本轮补报，待下次联网或外层状态机接管。
+  return false;
+}
+
+async function reportCollectToServer(rt: ReturnRuntime, claimId: string): Promise<boolean> {
+  if (isReturnDisposed(rt) || !rt.options.getIsOnline()) return false;
   try {
     await rt.options.client.collectOfflineClaim({
       cityId: rt.options.cityId,
       offlineClaimId: claimId,
     });
     if (!isReturnDisposed(rt)) removePendingReportId(rt, claimId);
-  } catch {
-    // 断网或服务端失败时保留本地待补报编号，等联网后继续补报。
+    return true;
+  } catch (rawError) {
+    if (isReturnDisposed(rt)) return false;
+    return handleCollectReportError(rt, claimId, rawError);
   }
 }
 
@@ -276,7 +313,8 @@ async function flushPendingReportsInRuntime(rt: ReturnRuntime): Promise<void> {
   try {
     for (const id of ids) {
       if (isReturnDisposed(rt) || !rt.options.getIsOnline()) break;
-      await reportCollectToServer(rt, id);
+      const shouldContinue = await reportCollectToServer(rt, id);
+      if (!shouldContinue) break;
     }
   } finally {
     rt.flushingReports = false;
@@ -286,6 +324,7 @@ async function flushPendingReportsInRuntime(rt: ReturnRuntime): Promise<void> {
 function autoCollectZeroClaim(rt: ReturnRuntime, claimId: string): 'auto_collected' {
   rt.pendingClaim = null;
   rt.confirmingAction = null;
+  rt.consumedActions.clear();
   rt.shakeFeedback = null;
   markLocallyCollected(rt, claimId);
   rt.options.unfreezeDisplayMoney();
@@ -294,6 +333,41 @@ function autoCollectZeroClaim(rt: ReturnRuntime, claimId: string): 'auto_collect
   publishSnapshot(rt);
   void flushPendingReportsInRuntime(rt);
   return 'auto_collected';
+}
+
+function mergeIncomingClaim(
+  prev: OfflineClaimSummary | null,
+  claim: OfflineClaimSummary,
+): OfflineClaimSummary {
+  const base = { ...claim, taxByClass: { ...claim.taxByClass } };
+  if (prev?.id !== claim.id) return base;
+  return {
+    ...base,
+    doubled: prev.doubled || claim.doubled,
+    extended: prev.extended || claim.extended,
+    extraHours: Math.max(prev.extraHours, claim.extraHours),
+  };
+}
+
+function freezeDisplayForBootstrapIfNeeded(rt: ReturnRuntime, claim: OfflineClaimSummary): void {
+  if (rt.options.getFrozenDisplayMoney() !== null) return;
+  const net = computeOfflineClaimAmounts(claim, rt.config).netAmount;
+  rt.options.freezeDisplayMoney(rt.options.getLogicalMoney() - net);
+}
+
+function applyReceivedClaimToRuntime(
+  rt: ReturnRuntime,
+  claim: OfflineClaimSummary,
+  titleKind: OfflineCardTitleKind,
+  isBootstrap: boolean,
+): void {
+  const sameClaim = rt.pendingClaim?.id === claim.id;
+  if (!sameClaim) rt.consumedActions.clear();
+  rt.pendingClaim = mergeIncomingClaim(rt.pendingClaim, claim);
+  if (!sameClaim || !isBootstrap) rt.pendingTitleKind = titleKind;
+  rt.shakeFeedback = null;
+  if (isBootstrap) freezeDisplayForBootstrapIfNeeded(rt, claim);
+  publishSnapshot(rt);
 }
 
 function receiveClaimInRuntime(
@@ -307,20 +381,9 @@ function receiveClaimInRuntime(
     void flushPendingReportsInRuntime(rt);
     return 'ignored_duplicate';
   }
-  if (isBootstrap && rt.pendingClaim && rt.pendingClaim.id !== claim.id) {
-    return 'ignored_duplicate';
-  }
-  if (isAllZeroOfflineClaimSummary(claim)) {
-    return autoCollectZeroClaim(rt, claim.id);
-  }
-  rt.pendingClaim = { ...claim, taxByClass: { ...claim.taxByClass } };
-  rt.pendingTitleKind = titleKind;
-  rt.shakeFeedback = null;
-  if (isBootstrap && rt.options.getFrozenDisplayMoney() === null) {
-    const net = computeOfflineClaimAmounts(claim, rt.config).netAmount;
-    rt.options.freezeDisplayMoney(rt.options.getLogicalMoney() - net);
-  }
-  publishSnapshot(rt);
+  if (isBootstrap && rt.pendingClaim && rt.pendingClaim.id !== claim.id) return 'ignored_duplicate';
+  if (isAllZeroOfflineClaimSummary(claim)) return autoCollectZeroClaim(rt, claim.id);
+  applyReceivedClaimToRuntime(rt, claim, titleKind, isBootstrap);
   return 'shown_or_queued';
 }
 
@@ -357,6 +420,7 @@ function canStartCardAdAction(
 ): OfflineClaimSummary | null {
   const claim = rt.pendingClaim;
   if (isReturnDisposed(rt) || !claim || rt.confirmingAction !== null) return null;
+  if (rt.consumedActions.has(action)) return null;
   if (action === 'double' && claim.doubled) return null;
   if (action === 'extend' && claim.extended) return null;
   return claim;
@@ -372,7 +436,13 @@ function applyAdActionOutcome(
   if (outcome.status === 'completed') {
     applyClaimBonusPatch(rt, claimId, patch);
   } else if (outcome.status === 'failed' && outcome.error.code === 'AD_ALREADY_CONSUMED') {
-    applyClaimBonusPatch(rt, claimId, patch);
+    // 另一设备可能已收下、已被新记录顶替、或已翻倍/延长；绝不伪造 ×2 印章与翻倍税额，
+    // 先置灰当前按钮并请求权威状态刷新，由服务端返回的真实记录决定卡片状态。
+    if (rt.pendingClaim?.id === claimId) {
+      rt.consumedActions.add(action);
+      publishSnapshot(rt);
+    }
+    rt.options.onRefreshClaimState?.();
   } else if (outcome.status !== 'city_ended') {
     recordShakeFeedback(rt, action);
   }
@@ -416,6 +486,7 @@ async function collectCurrentClaim(rt: ReturnRuntime): Promise<boolean> {
   const flashBuildingIds = drainHighlightBuildings(rt);
 
   rt.pendingClaim = null;
+  rt.consumedActions.clear();
   rt.shakeFeedback = null;
   markLocallyCollected(rt, claim.id);
   rt.options.unfreezeDisplayMoney();
@@ -466,6 +537,7 @@ function createInitialRuntime(options: OfflineReturnControllerOptions): ReturnRu
     pendingClaim: null,
     pendingTitleKind: 'away',
     confirmingAction: null,
+    consumedActions: new Set<'double' | 'extend'>(),
     shakeFeedback: null,
     shakeNonce: 0,
     highlightBuildingIds: [],
@@ -485,6 +557,7 @@ function createInitialRuntime(options: OfflineReturnControllerOptions): ReturnRu
 function clearSessionExitInRuntime(rt: ReturnRuntime): void {
   rt.pendingClaim = null;
   rt.confirmingAction = null;
+  rt.consumedActions.clear();
   rt.shakeFeedback = null;
   rt.highlightBuildingIds = [];
   rt.pendingCollectFx = null;
