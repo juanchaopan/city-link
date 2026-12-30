@@ -7,6 +7,7 @@ import type {
   EconomyViewModel,
   TaxTierScope,
 } from '../../game/economy-controller';
+import { type HelpPageId, resolveHelpPageForUnlockItem } from '../../game/help-catalog';
 import type { LevelViewModel, RequestLevelUpSuccess } from '../../game/level-controller';
 import type {
   MailViewModel,
@@ -68,6 +69,8 @@ export interface CityFeatureBindingDeps {
     | 'now'
   >;
   readonly onRefreshHudFromControllers: () => void;
+  readonly onOpenHelpPage?: (pageId: HelpPageId) => void;
+  readonly onOpenEndCityConfirm?: () => void;
 }
 
 function resolveNowMs(deps: CityFeatureBindingDeps): number {
@@ -464,6 +467,20 @@ function handleDoubleMailReward(
     });
 }
 
+function buildAdTouchpointGetters(deps: CityFeatureBindingDeps): Partial<CityOverlayHostOptions> {
+  const { rt } = deps;
+  const readAd = (purpose: 'video_money' | 'double_level_reward') =>
+    readAdTouchpointSnapshot(rt.adController, purpose, {
+      isOnline: resolveConnectionStatus(rt.state) === 'online',
+      cityLevel: rt.state.city.level,
+    });
+  return {
+    getVideoMoneyTouchpoint: () => readAd('video_money'),
+    getDoubleRewardTouchpoint: () => readAd('double_level_reward'),
+    getNowMs: () => resolveNowMs(deps),
+  };
+}
+
 function buildOverlayCallbacks(
   deps: CityFeatureBindingDeps,
   guard: DisposalGuard,
@@ -475,17 +492,7 @@ function buildOverlayCallbacks(
     getLevelViewModel: (): LevelViewModel | undefined => rt.levelController?.getLevelViewModel(),
     getMailViewModel: (): MailViewModel | undefined =>
       rt.mailController?.getMailViewModel(resolveNowMs(deps)),
-    getVideoMoneyTouchpoint: () =>
-      readAdTouchpointSnapshot(rt.adController, 'video_money', {
-        isOnline: resolveConnectionStatus(rt.state) === 'online',
-        cityLevel: rt.state.city.level,
-      }),
-    getDoubleRewardTouchpoint: () =>
-      readAdTouchpointSnapshot(rt.adController, 'double_level_reward', {
-        isOnline: resolveConnectionStatus(rt.state) === 'online',
-        cityLevel: rt.state.city.level,
-      }),
-    getNowMs: () => resolveNowMs(deps),
+    ...buildAdTouchpointGetters(deps),
     onOpenEconomyOverlay: (category: EconomyOverlayCategory) => {
       economyViewCtrl.open(category);
     },
@@ -499,10 +506,12 @@ function buildOverlayCallbacks(
       triggerLevelUpFlow(deps, guard);
     },
     onPressUnlockHelp: (item) => {
-      showNotice(rt, `${item.name}（Lv${String(item.unlockLevel)} 解锁）`);
+      if (deps.onOpenHelpPage) deps.onOpenHelpPage(resolveHelpPageForUnlockItem(item.id));
+      else showNotice(rt, `${item.name}（Lv${String(item.unlockLevel)} 解锁）`);
     },
     onPressNewCity: () => {
-      showNotice(rt, '结束城市与开新城将在后续版本开放');
+      if (deps.onOpenEndCityConfirm) deps.onOpenEndCityConfirm();
+      else showNotice(rt, '结束城市与开新城将在后续版本开放');
     },
     onClaimMailReward: (mailId) => {
       handleClaimMailReward(deps, guard, mailId);

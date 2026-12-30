@@ -25,6 +25,8 @@ import type { CityBuildHostHandle } from './city-build-host';
 import type { CityHudHandle } from './city-hud';
 import type { EconomyViewHandle } from './economy-view';
 import type { LevelUpRitualHandle } from './level-up-ritual';
+import type { MyCityFlowHost } from './my-city-flow-host';
+import type { NameInputModalHandle } from './name-input-card';
 import { buildFallbackPopulationSummary } from './population-card';
 import type { PopulationViewEntrySource, PopulationViewHandle } from './population-view';
 import { buildFallbackSatisfactionBreakdown } from './satisfaction-card';
@@ -50,6 +52,8 @@ export interface CityScreenLayers {
   readonly offlineCollectFxLayer: Container;
   readonly ritualLayer: Container;
   readonly offlineCardLayer: Container;
+  readonly myCityFlowLayer: Container;
+  readonly s2Layer: Container;
 }
 
 /** F7 货运叠加层缓存签名：未变时跳过重建与 setFreightViewModel。 */
@@ -92,6 +96,8 @@ export interface CityScreenRuntime {
   economyViewCategory: EconomyOverlayCategory | null;
   economyViewUi: EconomyViewHandle | null;
   levelUpRitual: LevelUpRitualHandle | null;
+  myCityFlow: MyCityFlowHost | null;
+  s2Modal: { readonly target: 'city' | 'nickname'; readonly handle: NameInputModalHandle } | null;
   /** 车流去向（E5），盖在主界面和数据视图上面。 */
   trafficFlow: TrafficFlowController;
   trayFocusActive: boolean;
@@ -189,6 +195,8 @@ export function createCityScreenRuntime(
     economyViewCategory: null,
     economyViewUi: null,
     levelUpRitual: null,
+    myCityFlow: null,
+    s2Modal: null,
     trafficFlow: null as unknown as TrafficFlowController,
     trayFocusActive: false,
     clockAccumMs: 0,
@@ -221,5 +229,7 @@ export function createCityScreenLayers(metrics: UiLayoutMetrics): CityScreenLaye
     offlineCollectFxLayer: createLayer('city-offline-collect-fx-layer'),
     ritualLayer: createLayer('city-level-up-ritual-layer'),
     offlineCardLayer: createLayer('city-offline-card-layer'),
+    myCityFlowLayer: createLayer('city-my-city-flow-layer'),
+    s2Layer: createLayer('city-s2-forced-rename-layer'),
   };
 }

@@ -1005,7 +1005,8 @@ function populateTopRow(
   );
 
   let cursorX = layout.plateX + HUD_PLATE_PAD_LEFT;
-  const nameText = createTruncatedCityName(state.city.name, layout.nameMaxWidth);
+  const displayName = state.displayCityName ?? state.city.name;
+  const nameText = createTruncatedCityName(displayName, layout.nameMaxWidth);
   nameText.position.set(cursorX, layout.plateY + 4);
   hud.addChild(nameText);
   cursorX += Math.ceil(nameText.width) + HUD_SPROUT_GAP;
@@ -1255,7 +1256,7 @@ export function buildCityHudStructureKey(state: CityScreenState): string {
     state.city.xp,
     state.xpForNextLevel,
     resolveBadgeCanLevelUp(state),
-    state.city.name,
+    state.displayCityName ?? state.city.name,
     resolveProtectionDaysLeft(state),
     resolveConnectionStatus(state),
     state.maintenanceUntil ?? '',

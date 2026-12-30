@@ -29,6 +29,7 @@ import {
   type ReadonlyRoadRenderSnapshot,
 } from '../../game/city-sim-bridge';
 import type { EconomyOverlayData } from '../../game/economy-controller';
+import { resolveHelpPageForBuildTool } from '../../game/help-catalog';
 import type { CityScreenState } from '../../game/start-flow';
 import type { CityMapView } from '../../render/city-map-view';
 import type { MapStrokeEvent, MapTapEvent } from '../../render/map-gesture';
@@ -239,6 +240,10 @@ function ensureTrayInstance(rt: BuildHostRuntime, snapshot: ReadonlyBuildStateSn
       handleTrayCardSelected(rt, item);
     },
     onPressHelp: (item) => {
+      if (rt.callbacks.onOpenHelp) {
+        rt.callbacks.onOpenHelp(resolveHelpPageForBuildTool(item.id));
+        return;
+      }
       showToastMessage(rt, `${item.name}：点击并在地图上拖动建造`);
     },
     onPressDemolish: () => {
