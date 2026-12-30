@@ -146,6 +146,13 @@ const GALLERY_SCREENS = [
   'B6b-loading',
   'A1b-free',
   'A1b-exhausted',
+  'B2',
+  'B2a',
+  'B2b',
+  'B2c',
+  'B2d',
+  'B2e',
+  'B2f',
 ] as const;
 
 async function open(page: Page, path: string) {

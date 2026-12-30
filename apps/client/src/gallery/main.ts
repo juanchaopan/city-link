@@ -44,6 +44,11 @@ import {
   JUNCTION_GALLERY_SCREENS,
   type JunctionGalleryScreenId,
 } from './junction-showcase';
+import {
+  buildOfflineGalleryShowcase,
+  OFFLINE_GALLERY_SCREENS,
+  type OfflineGalleryScreenId,
+} from './offline-showcase';
 import { ROAD_GALLERY_SCREENS, type RoadGalleryScreenId } from './road-sheets';
 import { buildRoadSheetShowcase, type CaptureView } from './road-showcase';
 import {
@@ -86,6 +91,7 @@ type AnyGalleryScreenId =
   | RoadGalleryScreenId
   | EconomyGalleryScreenId
   | AdGalleryScreenId
+  | OfflineGalleryScreenId
   | BorderGalleryScreenId
   | TradeGalleryScreenId;
 
@@ -97,6 +103,7 @@ const JUNCTION_SCREEN_SET = new Set<string>(JUNCTION_GALLERY_SCREENS);
 const ROAD_SCREEN_SET = new Set<string>(ROAD_GALLERY_SCREENS);
 const ECONOMY_SCREEN_SET = new Set<string>(ECONOMY_GALLERY_SCREENS);
 const AD_SCREEN_SET = new Set<string>(AD_GALLERY_SCREENS);
+const OFFLINE_SCREEN_SET = new Set<string>(OFFLINE_GALLERY_SCREENS);
 const BORDER_SCREEN_SET = new Set<string>(BORDER_GALLERY_SCREENS);
 const TRADE_SCREEN_SET = new Set<string>(TRADE_GALLERY_SCREENS);
 
@@ -126,6 +133,7 @@ const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   ...ROAD_GALLERY_SCREENS,
   ...ECONOMY_GALLERY_SCREENS,
   ...AD_GALLERY_SCREENS,
+  ...OFFLINE_GALLERY_SCREENS,
   ...BORDER_GALLERY_SCREENS,
   ...TRADE_GALLERY_SCREENS,
 ]);
@@ -299,6 +307,9 @@ function buildSelfContainedShowcase(
   }
   if (ECONOMY_SCREEN_SET.has(screenId)) {
     return buildEconomyGalleryShowcase(screenId as EconomyGalleryScreenId, metrics);
+  }
+  if (OFFLINE_SCREEN_SET.has(screenId)) {
+    return buildOfflineGalleryShowcase(screenId as OfflineGalleryScreenId, metrics);
   }
   return null;
 }

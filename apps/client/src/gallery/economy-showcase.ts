@@ -201,6 +201,7 @@ export interface EconomyShowcaseOptions {
   readonly badgeGlowFrozenPhase?: number;
   readonly pendingMailCount?: number;
   readonly hasNewBuildCards?: boolean;
+  readonly cityInteractionLocked?: boolean;
   readonly mailViewModel?: MailViewModel;
   readonly adController?: RewardedAdController;
   readonly zoom?: number;
@@ -496,6 +497,7 @@ function buildShowcaseCityState(params: {
     badgeGlowFrozenPhase: opts.badgeGlowFrozenPhase,
     pendingMailCount: opts.pendingMailCount ?? 3,
     hasNewBuildCards: opts.hasNewBuildCards ?? false,
+    ...(opts.cityInteractionLocked ? { cityInteractionLocked: true } : {}),
     clockNowMs: GALLERY_FIXED_TIME,
     initialCamera: { worldX: focus.x, worldY: focus.y, zoom: opts.zoom ?? 0.96 },
   };
