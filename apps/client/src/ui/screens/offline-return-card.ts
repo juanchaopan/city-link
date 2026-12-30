@@ -13,6 +13,7 @@ import type {
   OfflineCardViewModel,
 } from '../../game/offline-card-model';
 import { createActionButton, createOfflineBadge, createParchmentPanel } from '../components';
+import { easeOutCubic } from '../easing';
 import { formatCardMoney, MINUS_SIGN } from '../format';
 import { createText } from '../text';
 import { tokens } from '../tokens';
@@ -56,12 +57,6 @@ export interface OfflineReturnCardHost {
   step(deltaMs: number): void;
   getAnimationState(): OfflineCardAnimationState;
   destroy(): void;
-}
-
-function easeOutCubic(t: number): number {
-  const clamped = Math.max(0, Math.min(1, t));
-  const inv = 1 - clamped;
-  return 1 - inv * inv * inv;
 }
 
 function isFreeStyleButton(btn: OfflineCardActionButtonState): boolean {

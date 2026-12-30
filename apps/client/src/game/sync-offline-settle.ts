@@ -1,7 +1,12 @@
 /** 同步控制器使用的离线段结算与显示资金冻结辅助函数。 */
 
-import type { CitySyncResult, OfflineClaimSummary, PendingCredit } from '@city-link/protocol';
-import { isLateAccrualIgnored, type QueuedSyncBatch, type SyncAccrual } from '../net/sync-queue';
+import type { CitySyncResult, OfflineClaimSummary } from '@city-link/protocol';
+import {
+  isLateAccrualIgnored,
+  type QueuedSyncBatch,
+  sumTaxByClass,
+  type SyncAccrual,
+} from '../net/sync-queue';
 import type { MoneySmoother } from './money-smoother';
 
 /** 顶栏资金显示冻结控制器：卡片开着时停在离开时的数，内部资金照常更新。 */
@@ -37,13 +42,6 @@ export function createDisplayMoneyFreeze(): DisplayMoneyFreeze {
   };
 }
 
-/** 离线段资金落地结果。 */
-export interface OfflineSyncMoneyOutcome {
-  readonly newlyAppliedCredits: readonly PendingCredit[];
-  readonly maintenanceDeducted: number;
-  readonly frozenBeforeSettlement: boolean;
-}
-
 /** 判断一批同步结果是否包含被服务端忽略的后加自动收支。 */
 export function extractIgnoredLateAccrual(
   batch: QueuedSyncBatch,
@@ -55,10 +53,5 @@ export function extractIgnoredLateAccrual(
 
 /** 检查一张离线记录是不是三项全零（全零不出卡片、不冻结显示资金）。 */
 export function isAllZeroOfflineClaimSummary(claim: OfflineClaimSummary): boolean {
-  const tax =
-    claim.taxByClass.residential +
-    claim.taxByClass.commercial +
-    claim.taxByClass.industrial +
-    claim.taxByClass.agricultural;
-  return tax === 0 && claim.maintenance === 0 && claim.tollsShown === 0;
+  return sumTaxByClass(claim.taxByClass) === 0 && claim.maintenance === 0 && claim.tollsShown === 0;
 }

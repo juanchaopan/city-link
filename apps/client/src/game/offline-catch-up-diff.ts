@@ -13,8 +13,8 @@ import {
   buildDeltaZonePatches,
   type CitySaveData,
   type CitySimState,
+  listRoadSegments,
   type SimSchedulerEvent,
-  snapshotCitySimState,
 } from '@city-link/sim';
 import {
   buildEmployerWorkersByEduMap,
@@ -170,8 +170,7 @@ export function diffCatchUpSyncChanges(
   config: BalanceConfig,
 ): Partial<SyncChanges> | null {
   const buf = createTickSyncBuffers();
-  const afterSave = snapshotCitySimState(state);
-  const roads = diffById(departureSave.roads, afterSave.roads, isSameRoad, (r) => ({
+  const roads = diffById(departureSave.roads, listRoadSegments(state), isSameRoad, (r) => ({
     ...r,
     tiles: [...r.tiles],
   }));

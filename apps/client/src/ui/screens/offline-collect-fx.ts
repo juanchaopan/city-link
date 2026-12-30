@@ -8,6 +8,7 @@
 
 import { Container, Graphics } from 'pixi.js';
 import type { OfflineCollectFxEvent } from '../../game/offline-card-model';
+import { easeOutCubic } from '../easing';
 import { formatCardMoney } from '../format';
 import { createText } from '../text';
 import { tokens } from '../tokens';
@@ -64,12 +65,6 @@ export interface OfflineCollectFxOptions {
   readonly getBuildingScreenPoint?: (buildingId: number) => AdPendingFxPoint | null;
   readonly onMoneyRoll: (moneyFen: number) => void;
   readonly onFinished: () => void;
-}
-
-function easeOutCubic(t: number): number {
-  const clamped = Math.max(0, Math.min(1, t));
-  const inv = 1 - clamped;
-  return 1 - inv * inv * inv;
 }
 
 function buildCollectCurve(metrics: UiLayoutMetrics, target: AdPendingFxPoint): QuadraticCurve {

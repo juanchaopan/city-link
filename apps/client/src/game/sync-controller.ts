@@ -175,7 +175,6 @@ export interface SyncController {
   freezeDisplayMoney(money?: number): number;
   unfreezeDisplayMoney(options?: { readonly smooth?: boolean }): number;
   getFrozenDisplayMoney(): number | null;
-  gatherPendingAccruals(options?: { readonly allowMergeIntoAttempted?: boolean }): void;
   syncNow(
     input?: LocalSyncInput,
     options?: { readonly gatherForOfflineGap?: boolean },
@@ -1204,6 +1203,20 @@ function enqueueLocalChangesInRuntime(
   return parts;
 }
 
+function flushPendingTaxAndGather(
+  rt: SyncControllerRuntime,
+  options: {
+    readonly enqueueEmptyIfIdle: boolean;
+    readonly gather: boolean;
+    readonly allowMergeIntoAttempted: boolean;
+  },
+): void {
+  flushPendingTaxIntoQueue(rt, options.enqueueEmptyIfIdle, options.allowMergeIntoAttempted);
+  if (options.gather) {
+    rt.queue.gatherPendingAccruals({ allowMergeIntoAttempted: options.allowMergeIntoAttempted });
+  }
+}
+
 function attachQueueAndCycles(rt: SyncControllerRuntime): {
   reschedule: () => void;
   runPeriodicCycle: () => Promise<void>;
@@ -1226,9 +1239,11 @@ function attachQueueAndCycles(rt: SyncControllerRuntime): {
     if (isControllerDisposed(rt) || rt.syncPaused) return;
     if (input) enqueueLocalChanges(input);
     const allowMerge = Boolean(syncOptions?.gatherForOfflineGap);
-    if (allowMerge) rt.queue.gatherPendingAccruals({ allowMergeIntoAttempted: true });
-    flushPendingTaxIntoQueue(rt, !input, allowMerge);
-    if (allowMerge) rt.queue.gatherPendingAccruals({ allowMergeIntoAttempted: true });
+    flushPendingTaxAndGather(rt, {
+      enqueueEmptyIfIdle: !input,
+      gather: allowMerge,
+      allowMergeIntoAttempted: allowMerge,
+    });
     await runLockedQueueFlush(rt, false);
   };
 
@@ -1285,10 +1300,11 @@ function isPastOfflineThreshold(rt: SyncControllerRuntime): boolean {
 function flushQueueOnResume(rt: SyncControllerRuntime): Promise<void> {
   if (rt.disposed || rt.syncPaused) return Promise.resolve();
   if (rt.sessionId !== null) {
-    const allowMergeIntoAttempted = isPastOfflineThreshold(rt);
-    rt.queue.gatherPendingAccruals({ allowMergeIntoAttempted });
-    flushPendingTaxIntoQueue(rt, false, allowMergeIntoAttempted);
-    rt.queue.gatherPendingAccruals({ allowMergeIntoAttempted });
+    flushPendingTaxAndGather(rt, {
+      enqueueEmptyIfIdle: false,
+      gather: true,
+      allowMergeIntoAttempted: isPastOfflineThreshold(rt),
+    });
   }
   return runLockedQueueFlush(rt, true);
 }
@@ -1357,9 +1373,6 @@ function createOfflineSyncControlActions(rt: SyncControllerRuntime) {
       return next;
     },
     getFrozenDisplayMoney: () => rt.displayFreeze.getFrozenMoney(),
-    gatherPendingAccruals: (gatherOptions?: { readonly allowMergeIntoAttempted?: boolean }) => {
-      rt.queue.gatherPendingAccruals(gatherOptions);
-    },
   };
 }
 

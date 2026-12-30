@@ -3,6 +3,7 @@
 import type { LevelUnlockItem } from '@city-link/sim';
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import { resolveTopBarY } from '../components';
+import { easeOutCubic } from '../easing';
 import { createText } from '../text';
 import { tokens } from '../tokens';
 import { drawGiftBoxIcon, drawLevelUnlockGlyph, drawStarGlyph } from './economy-icons';
@@ -74,11 +75,6 @@ interface RitualSceneRefs {
 
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
-}
-
-function easeOutCubic(t: number): number {
-  const c = clamp01(t);
-  return 1 - (1 - c) ** 3;
 }
 
 function drawSunburstBackground(width: number, height: number): Graphics {
