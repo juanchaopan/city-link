@@ -1353,4 +1353,173 @@ describe('游戏接口客户端', () => {
       client.collectOfflineClaim({ cityId: 'p1_1', offlineClaimId: 'p1_1_1700000000000' }),
     ).rejects.toMatchObject({ kind: 'protocol', requestId: 'off-bad' });
   });
+
+  it('支持协议 v14 全部 6 个我的城市、参观快照与账号动作并校验响应 Schema', async () => {
+    const activeCity = {
+      cityId: 'p1_2',
+      name: '新城港',
+      nameStatus: 'approved' as const,
+      nameChangedAt: null,
+      level: 3,
+      population: 1200,
+      regionName: '青川地区',
+      climate: 'temperate' as const,
+      visitFile: 'visit/p1_2/4.bin.gz',
+      terrainFileId: 'cloud://terrain/c1/v1/c_1_1_2.bin.gz',
+      terrainCacheKey: 'c1_v1_c_1_1_2',
+      terrainVersion: 1,
+    };
+    const historyCity = {
+      cityId: 'p1_1',
+      name: '旧临江',
+      nameStatus: 'approved' as const,
+      nameChangedAt: 1_700_000_000_000,
+      level: 5,
+      population: 8500,
+      regionName: '青川地区',
+      climate: 'temperate' as const,
+      visitFile: 'visit/p1_1/20.bin.gz',
+      terrainFileId: 'cloud://terrain/c1/v1/c_1_1_1.bin.gz',
+      terrainCacheKey: 'c1_v1_c_1_1_1',
+      terrainVersion: 1,
+      endedAt: 1_700_500_000_000,
+      endReason: 'player_ended' as const,
+    };
+    const listRes = {
+      serverTime: 1_700_600_000_000,
+      activeCity,
+      historyCities: [historyCity],
+    };
+    const renameRes = {
+      serverTime: 1_700_600_100_000,
+      cityId: 'p1_2',
+      name: '望海城',
+      nameStatus: 'approved' as const,
+      nameChangedAt: 1_700_600_100_000,
+      feeCharged: 500_000,
+      money: 2_000_000,
+    };
+    const deleteHistoryRes = {
+      serverTime: 1_700_600_200_000,
+      cityId: 'p1_1',
+      deleted: true as const,
+    };
+    const registerVisitRes = {
+      serverTime: 1_700_600_300_000,
+      cityId: 'p1_2',
+      visitFile: 'visit/p1_2/5.bin.gz',
+      updated: true,
+    };
+    const profileRes = {
+      serverTime: 1_700_600_400_000,
+      nickname: '青川市长',
+      nameStatus: 'approved' as const,
+      avatarId: 7,
+    };
+    const deleteAccountRes = {
+      serverTime: 1_700_600_500_000,
+      deleted: true as const,
+    };
+
+    const callGame = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, data: listRes, requestId: 'v14-1' })
+      .mockResolvedValueOnce({ ok: true, data: renameRes, requestId: 'v14-2' })
+      .mockResolvedValueOnce({ ok: true, data: deleteHistoryRes, requestId: 'v14-3' })
+      .mockResolvedValueOnce({ ok: true, data: registerVisitRes, requestId: 'v14-4' })
+      .mockResolvedValueOnce({ ok: true, data: profileRes, requestId: 'v14-5' })
+      .mockResolvedValueOnce({ ok: true, data: deleteAccountRes, requestId: 'v14-6' })
+      .mockResolvedValueOnce({ ok: false, code: 'NAME_REJECTED', requestId: 'v14-nr' })
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { ...profileRes, avatarId: 99 },
+        requestId: 'v14-bad-avatar',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { serverTime: 1_700_600_600_000, deleted: false },
+        requestId: 'v14-bad-del',
+      });
+
+    const client = createGameClient({ callGame });
+
+    await expect(client.listCities()).resolves.toEqual(listRes);
+    expect(callGame).toHaveBeenNthCalledWith(1, {
+      action: 'city.list',
+      protocolVersion: PROTOCOL_VERSION,
+    });
+
+    await expect(client.renameCity({ cityId: 'p1_2', name: '望海城' })).resolves.toEqual(renameRes);
+    expect(callGame).toHaveBeenNthCalledWith(2, {
+      action: 'city.rename',
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: 'p1_2',
+      name: '望海城',
+    });
+
+    await expect(client.deleteHistoryCity('p1_1')).resolves.toEqual(deleteHistoryRes);
+    expect(callGame).toHaveBeenNthCalledWith(3, {
+      action: 'city.deleteHistory',
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: 'p1_1',
+    });
+
+    await expect(
+      client.registerVisitSnapshot({
+        cityId: 'p1_2',
+        visitFile: 'visit/p1_2/5.bin.gz',
+        syncSeq: 5,
+      }),
+    ).resolves.toEqual(registerVisitRes);
+    expect(callGame).toHaveBeenNthCalledWith(4, {
+      action: 'city.registerVisit',
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: 'p1_2',
+      visitFile: 'visit/p1_2/5.bin.gz',
+      syncSeq: 5,
+    });
+
+    await expect(client.updateProfile({ nickname: '青川市长', avatarId: 7 })).resolves.toEqual(
+      profileRes,
+    );
+    expect(callGame).toHaveBeenNthCalledWith(5, {
+      action: 'account.updateProfile',
+      protocolVersion: PROTOCOL_VERSION,
+      nickname: '青川市长',
+      avatarId: 7,
+    });
+
+    await expect(client.deleteAccount()).resolves.toEqual(deleteAccountRes);
+    expect(callGame).toHaveBeenNthCalledWith(6, {
+      action: 'account.delete',
+      protocolVersion: PROTOCOL_VERSION,
+      confirm: true,
+    });
+
+    await expect(client.renameCity({ cityId: 'p1_2', name: '违规词' })).rejects.toMatchObject({
+      kind: 'server',
+      code: 'NAME_REJECTED',
+      requestId: 'v14-nr',
+      retryable: false,
+    });
+    expect(
+      formatUserFacingError(
+        new GameClientError({
+          kind: 'server',
+          code: 'NAME_REJECTED',
+          requestId: 'v14-nr',
+          message: 'NAME_REJECTED',
+        }),
+      ),
+    ).toBe('换一个名字');
+
+    await expect(client.updateProfile({ avatarId: 7 })).rejects.toMatchObject({
+      kind: 'protocol',
+      requestId: 'v14-bad-avatar',
+    });
+    await expect(client.deleteAccount()).rejects.toMatchObject({
+      kind: 'protocol',
+      requestId: 'v14-bad-del',
+    });
+  });
 });

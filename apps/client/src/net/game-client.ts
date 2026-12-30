@@ -1,4 +1,9 @@
 import {
+  type AccountDeleteResult,
+  accountDeleteResultSchema,
+  type AccountUpdateProfileRequest,
+  type AccountUpdateProfileResult,
+  accountUpdateProfileResultSchema,
   type AdBeginRequest,
   type AdBeginResult,
   adBeginResultSchema,
@@ -16,8 +21,18 @@ import {
   borderListResultSchema,
   type CityCreateResult,
   cityCreateResultSchema,
+  type CityDeleteHistoryResult,
+  cityDeleteHistoryResultSchema,
+  type CityListResult,
+  cityListResultSchema,
   type CityNeighborsResult,
   cityNeighborsResultSchema,
+  type CityRegisterVisitRequest,
+  type CityRegisterVisitResult,
+  cityRegisterVisitResultSchema,
+  type CityRenameRequest,
+  type CityRenameResult,
+  cityRenameResultSchema,
   type CitySyncRequest,
   type CitySyncResult,
   citySyncResultSchema,
@@ -113,6 +128,12 @@ export type SubscribeNotifyInput = Omit<NotifySubscribeRequest, 'action' | 'prot
 export type OfflineCollectInput = Omit<OfflineCollectRequest, 'action' | 'protocolVersion'>;
 export type AdBeginInput = Omit<AdBeginRequest, 'action' | 'protocolVersion'>;
 export type AdFreeClaimInput = Omit<AdFreeClaimRequest, 'action' | 'protocolVersion'>;
+export type RenameCityInput = Omit<CityRenameRequest, 'action' | 'protocolVersion'>;
+export type RegisterVisitSnapshotInput = Omit<
+  CityRegisterVisitRequest,
+  'action' | 'protocolVersion'
+>;
+export type UpdateProfileInput = Omit<AccountUpdateProfileRequest, 'action' | 'protocolVersion'>;
 
 export interface GameClient {
   ping(): Promise<PingResult>;
@@ -137,6 +158,12 @@ export interface GameClient {
   adComplete(adGrantId: string): Promise<AdCompleteResult>;
   adFreeClaim(input: AdFreeClaimInput): Promise<AdFreeClaimResult>;
   adStatus(adGrantId: string): Promise<AdStatusResult>;
+  listCities(): Promise<CityListResult>;
+  renameCity(input: RenameCityInput): Promise<CityRenameResult>;
+  deleteHistoryCity(cityId: string): Promise<CityDeleteHistoryResult>;
+  registerVisitSnapshot(input: RegisterVisitSnapshotInput): Promise<CityRegisterVisitResult>;
+  updateProfile(input: UpdateProfileInput): Promise<AccountUpdateProfileResult>;
+  deleteAccount(): Promise<AccountDeleteResult>;
   downloadTerrain(fileId: string, cacheKey: string): Promise<Uint8Array>;
   evictTerrainCache(cacheKey: string): void;
 }
@@ -191,6 +218,7 @@ const USER_FACING_SERVER_ERROR_MESSAGES: Readonly<Partial<Record<ErrorCode, stri
   AD_GRANT_NOT_FOUND: '广告记录已失效，请重试',
   AD_ALREADY_CONSUMED: '该奖励已经领取过了',
   NO_ALTERNATIVE_SLOT: '当前暂无其他空位可换',
+  NAME_REJECTED: '换一个名字',
 };
 
 /** 将结构化客户端错误映射为面向玩家的简体中文提示，绝不裸露英文错误码或 requestId。 */
@@ -379,6 +407,64 @@ function createAdMethods(
   };
 }
 
+function createMyCityAndAccountMethods(
+  call: <T>(request: GameRequest, schema: ParseSchema<T>) => Promise<T>,
+): Pick<
+  GameClient,
+  | 'listCities'
+  | 'renameCity'
+  | 'deleteHistoryCity'
+  | 'registerVisitSnapshot'
+  | 'updateProfile'
+  | 'deleteAccount'
+> {
+  return {
+    listCities: () =>
+      call({ action: 'city.list', protocolVersion: PROTOCOL_VERSION }, cityListResultSchema),
+    renameCity: (input) =>
+      call(
+        {
+          action: 'city.rename',
+          protocolVersion: PROTOCOL_VERSION,
+          cityId: input.cityId,
+          name: input.name,
+        },
+        cityRenameResultSchema,
+      ),
+    deleteHistoryCity: (cityId) =>
+      call(
+        { action: 'city.deleteHistory', protocolVersion: PROTOCOL_VERSION, cityId },
+        cityDeleteHistoryResultSchema,
+      ),
+    registerVisitSnapshot: (input) =>
+      call(
+        {
+          action: 'city.registerVisit',
+          protocolVersion: PROTOCOL_VERSION,
+          cityId: input.cityId,
+          visitFile: input.visitFile,
+          syncSeq: input.syncSeq,
+        },
+        cityRegisterVisitResultSchema,
+      ),
+    updateProfile: (input) =>
+      call(
+        {
+          action: 'account.updateProfile',
+          protocolVersion: PROTOCOL_VERSION,
+          ...(input.nickname !== undefined ? { nickname: input.nickname } : {}),
+          ...(input.avatarId !== undefined ? { avatarId: input.avatarId } : {}),
+        },
+        accountUpdateProfileResultSchema,
+      ),
+    deleteAccount: () =>
+      call(
+        { action: 'account.delete', protocolVersion: PROTOCOL_VERSION, confirm: true },
+        accountDeleteResultSchema,
+      ),
+  };
+}
+
 export function createGameClient(options: GameClientOptions): GameClient {
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
   const { callGame, downloadTerrain, evictTerrainCache } = options;
@@ -424,6 +510,7 @@ export function createGameClient(options: GameClientOptions): GameClient {
     ...createLevelAndMailMethods(call),
     ...createBorderAndNotifyMethods(call),
     ...createAdMethods(call),
+    ...createMyCityAndAccountMethods(call),
     downloadTerrain: (fileId, cacheKey) => {
       if (!downloadTerrain) {
         return Promise.reject(

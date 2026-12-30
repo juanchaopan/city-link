@@ -193,6 +193,7 @@ export interface RewardedAdController {
   getPendingMoney(): PendingAdMoneyState | null;
   clearPendingMoney(): void;
   isBusy(): boolean;
+  isPlayingVideo(): boolean;
   subscribe(listener: () => void): () => void;
   trigger(input: AdTriggerInput): Promise<AdTriggerOutcome>;
   notifyCityEnded(): void;
@@ -231,6 +232,7 @@ interface ControllerRuntime {
   adTemporarilyUnavailable: boolean;
   pendingMoney: PendingAdMoneyState | null;
   inFlightPurpose: AdGrantPurpose | null;
+  playingVideo: boolean;
   flightToken: number;
   disposed: boolean;
   cityEndedDuringFlight: boolean;
@@ -430,6 +432,7 @@ function getSsvSyncMatch(wait: ActiveSsvWait): ActiveSsvWait['syncMatch'] {
 function abortInFlightRuntime(rt: ControllerRuntime, notifyListeners: boolean): void {
   rt.flightToken += 1;
   rt.inFlightPurpose = null;
+  rt.playingVideo = false;
   rt.cityEndedDuringFlight = false;
   rt.pendingMoney = null;
   const wait = rt.activeSsvWait;
@@ -844,11 +847,19 @@ async function executeVideoFlow(
   };
   rt.activeSsvWait = wait;
   try {
-    const playOutcome = await rt.options.adPort.showRewardedVideoAd({
-      adGrantId: begin.adGrantId,
-      playerId: rt.options.getPlayerId() ?? '',
-      purpose: input.purpose,
-    });
+    rt.playingVideo = true;
+    let playOutcome: RewardedVideoAdPlayOutcome;
+    try {
+      playOutcome = await rt.options.adPort.showRewardedVideoAd({
+        adGrantId: begin.adGrantId,
+        playerId: rt.options.getPlayerId() ?? '',
+        purpose: input.purpose,
+      });
+    } finally {
+      if (rt.flightToken === token) {
+        rt.playingVideo = false;
+      }
+    }
     if (isAborted(rt, token)) return { status: 'dismissed', purpose: input.purpose };
     if (isCityEndedFlagSet(rt)) return handleCityEndedDuringFlow(rt, input.purpose);
     return await resolveVideoPlayOutcome(rt, { begin, wait, input, playOutcome, token });
@@ -997,6 +1008,7 @@ function createControllerRuntime(options: RewardedAdControllerOptions): Controll
     adTemporarilyUnavailable: false,
     pendingMoney: null,
     inFlightPurpose: null,
+    playingVideo: false,
     flightToken: 0,
     disposed: false,
     cityEndedDuringFlight: false,
@@ -1032,6 +1044,7 @@ export function createRewardedAdController(
       setPendingMoney(rt, null);
     },
     isBusy: () => rt.inFlightPurpose !== null,
+    isPlayingVideo: () => rt.playingVideo,
     subscribe(listener) {
       if (rt.disposed) return () => undefined;
       rt.listeners.add(listener);
