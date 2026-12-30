@@ -282,7 +282,7 @@ export const WORLD = [
         ['<span class="grow emo">👤 账号</span>', '<b>›</b>'],
         ['<span class="grow emo">🏚️ 结束这座城市</span>', a.btn('结束', 'red small')],
       ].map(([l, r]) => `<div class="setrow">${l}${r}</div>`).join('');
-      const st = states(a, '改过名以后', [['不到 30 天', a.btn('改名 · ¥1,000', 'blue small')], ['满 30 天', a.btn('改名 · 免费', 'blue small')]], 'left:16px;right:16px;bottom:calc(var(--sab) + 12px)');
+      const st = states(a, '改过名以后', [['不到 30 天', a.btn('改名 · ¥5,000', 'blue small')], ['满 30 天', a.btn('改名 · 免费', 'blue small')]], 'left:16px;right:16px;bottom:calc(var(--sab) + 12px)');
       const rows = document.querySelectorAll('.setrow');
       a.coAt(1, rows[0], 6, 6);
       a.coAt(2, rows[1], 6, 6);
@@ -296,12 +296,12 @@ export const WORLD = [
   {
     id: 'J3', title: '账号', from: 'J2 点“账号”',
     map: false,
-    notes: ['昵称：默认是城市名，可以改，过内容安全检查；“改”是青色的次要动作', '头像只能从系统动物头像里选', '隐私指引、用户协议：打开全文', '注销账号：点了先出二次确认（虚线框），写清后果和时限（时限待核实）；红色按钮按住约 1 秒', '左上返回 → J2'],
+    notes: ['昵称：默认是城市名，可以改，过内容安全检查；“改”是青色的次要动作', '头像只能从 12 种系统动物头像里选', '隐私指引、用户协议：打开全文', '注销账号：点了先出二次确认（虚线框），写清后果、不设撤回期，确认后立即注销；红色按钮按住约 1 秒', '左上返回 → J2'],
     draw(a) {
       screenTop(a, '👤 账号');
-      const animals = ['🐨', '🐻', '🐼', '🦊', '🐯', '🐧', '🐰', '🦁', '🐸', '🐮'];
-      document.getElementById('sb').innerHTML = `<div class="setrow"><span class="avatar">${ME.av}</span><span class="grow">昵称 <span class="sm">${ME.name}</span></span>${a.btn('✏️ 改', 'blue small')}</div><div class="sect">选一个头像</div><div style="display:grid;grid-template-columns:repeat(5,1fr);gap:10px;justify-items:center;padding:4px 0 8px">${animals.map((e, i) => `<span class="avatar emo" style="width:52px;height:52px;font-size:28px;${i === 0 ? 'box-shadow:0 0 0 3px #fff1b8,0 0 12px #ffd34d' : ''}">${e}</span>`).join('')}</div><div class="sect">其他</div>${['📄 隐私指引', '📜 用户协议'].map((t) => `<div class="setrow emo"><span class="grow">${t}</span><b>›</b></div>`).join('')}<div class="setrow emo" style="color:#b8301f"><span class="grow">注销账号</span><b>›</b></div>`;
-      const m = a.add(`<div class="states" style="left:16px;right:16px;bottom:calc(var(--sab) + 6px)"><span class="lbl">点注销以后：二次确认</span><div style="font-weight:900;color:#ffeab0;font-size:15px">注销账号？</div><div style="font-size:13px;line-height:1.5;margin:4px 0 10px;color:#cfe6ee">城市、历史城市、好友和站内信都会删除，不能找回。提交后 <b style="color:#ffeab0">15 天</b>内重新登录可以撤回（时限待核实）。</div><div style="display:flex;gap:10px"><span class="btn red hold" style="flex:1"><i class="fill" style="width:35%"></i><span>按住注销</span></span>${a.btn('取消', 'blue')}</div></div>`);
+      const animals = ['🐨', '🦦', '🐕', '🐧', '🐼', '🦊', '🐰', '🐿️', '🦝', '🦭', '🦌', '🐳'];
+      document.getElementById('sb').innerHTML = `<div class="setrow"><span class="avatar">${ME.av}</span><span class="grow">昵称 <span class="sm">${ME.name}</span></span>${a.btn('✏️ 改', 'blue small')}</div><div class="sect">选一个头像</div><div style="display:grid;grid-template-columns:repeat(6,1fr);gap:8px;justify-items:center;padding:4px 0 8px">${animals.map((e, i) => `<span class="avatar emo" style="width:46px;height:46px;font-size:24px;${i === 0 ? 'box-shadow:0 0 0 3px #fff1b8,0 0 12px #ffd34d' : ''}">${e}</span>`).join('')}</div><div class="sect">其他</div>${['📄 隐私指引', '📜 用户协议'].map((t) => `<div class="setrow emo"><span class="grow">${t}</span><b>›</b></div>`).join('')}<div class="setrow emo" style="color:#b8301f"><span class="grow">注销账号</span><b>›</b></div>`;
+      const m = a.add(`<div class="states" style="left:16px;right:16px;bottom:calc(var(--sab) + 6px)"><span class="lbl">点注销以后：二次确认</span><div style="font-weight:900;color:#ffeab0;font-size:15px">注销账号？</div><div style="font-size:13px;line-height:1.5;margin:4px 0 10px;color:#cfe6ee">城市、历史城市、好友和站内信都会永久删除，不能找回。<b style="color:#ffeab0">不设撤回期</b>，确认后立即注销。</div><div style="display:flex;gap:10px"><span class="btn red hold" style="flex:1"><i class="fill" style="width:35%"></i><span>按住注销</span></span>${a.btn('取消', 'blue')}</div></div>`);
       const rows = document.querySelectorAll('.setrow');
       a.coAt(1, rows[0], 6, 6);
       a.coAt(2, document.querySelector('.sect'), 10, 30);
