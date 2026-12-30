@@ -49,7 +49,7 @@ export interface AdPendingFxHandle {
   destroy(): void;
 }
 
-interface QuadraticCurve {
+export interface QuadraticCurve {
   readonly sx: number;
   readonly sy: number;
   readonly cx: number;
@@ -58,7 +58,8 @@ interface QuadraticCurve {
   readonly ey: number;
 }
 
-function evalQuadraticBezier(curve: QuadraticCurve, t: number): AdPendingFxPoint {
+/** 计算二次贝塞尔曲线在参数 t ∈ [0, 1] 上的点坐标。 */
+export function evalQuadraticBezier(curve: QuadraticCurve, t: number): AdPendingFxPoint {
   const clamped = Math.max(0, Math.min(1, t));
   const inv = 1 - clamped;
   return {
@@ -75,7 +76,8 @@ function buildFlightCurve(metrics: UiLayoutMetrics, target: AdPendingFxPoint): Q
   return { sx, sy, cx, cy, ex: target.x, ey: target.y };
 }
 
-function drawDashedBezierArc(g: Graphics, curve: QuadraticCurve): void {
+/** 沿二次贝塞尔弧线绘制飞金币金色虚线轨迹。 */
+export function drawDashedBezierArc(g: Graphics, curve: QuadraticCurve): void {
   g.clear();
   for (let i = 0; i < ARC_DASH_STEPS; i += 2) {
     const t0 = i / ARC_DASH_STEPS;
@@ -88,7 +90,8 @@ function drawDashedBezierArc(g: Graphics, curve: QuadraticCurve): void {
   }
 }
 
-function createGoldCoinNode(radiusPx: number, label: string): Container {
+/** 创建带阴影与 ¥ 标识的金色飞行金币节点（B6a 与 B2f 共用）。 */
+export function createGoldCoinNode(radiusPx: number, label: string): Container {
   const node = new Container();
   node.label = label;
   const g = new Graphics()

@@ -80,6 +80,7 @@ export interface CityBuildHostHandle {
   openTray(category?: BuildCategoryId, focusItemId?: string): void;
   closeTray(): void;
   isBuildStrokeMode(): boolean;
+  isDrawingOnMap(): boolean;
   shouldAcceptStroke(event: MapStrokeEvent): boolean;
   hasBlockingOverlay(): boolean;
   dismissOverlay(): boolean;
@@ -682,6 +683,12 @@ function createBuildHostModeHandlers(rt: BuildHostRuntime) {
     isBuildStrokeMode() {
       const mode = rt.buildController.getMode();
       return mode === 'build' || mode === 'demolish';
+    },
+    isDrawingOnMap() {
+      return (
+        rt.strokeDrag.mode !== 'none' ||
+        rt.buildController.getSnapshot(resolveSimNowMs(rt)).isDrawingStroke
+      );
     },
     hasBlockingOverlay: () => rt.activeBubble !== null || rt.buildController.getMode() === 'tray',
     dismissOverlay() {

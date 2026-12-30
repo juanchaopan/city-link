@@ -40,6 +40,7 @@ export interface CityDockCallbacks {
 
 export interface CityDockOptions {
   readonly hasNewBuildCards?: boolean;
+  readonly interactionLocked?: boolean;
   readonly callbacks?: CityDockCallbacks;
 }
 
@@ -103,19 +104,20 @@ export function computeCityDockTopY(metrics: UiLayoutMetrics): number {
   return metrics.height - metrics.bottom - DOCK_TOTAL_HEIGHT - DOCK_BOTTOM_MARGIN;
 }
 
-/** 按当前联网状态与未查看新卡片状态计算底部入口栏（建造、视图、地区）。 */
+/** 按当前联网状态、未查看新卡片与补算锁定状态计算底部入口栏（建造、视图、地区）。 */
 export function resolveCityDockItems(
   status: ConnectionStatus,
-  options?: { readonly hasNewBuildCards?: boolean },
+  options?: { readonly hasNewBuildCards?: boolean; readonly interactionLocked?: boolean },
 ): readonly CityDockItemState[] {
   const disconnected = status !== 'online';
+  const locked = Boolean(options?.interactionLocked);
   const showNewStar = Boolean(options?.hasNewBuildCards);
   return [
     {
       id: 'build',
       label: '建造',
       requiresNetwork: false,
-      disabled: false,
+      disabled: locked,
       showOfflineBadge: false,
       showNewStar,
     },
@@ -123,7 +125,7 @@ export function resolveCityDockItems(
       id: 'view',
       label: '视图',
       requiresNetwork: false,
-      disabled: false,
+      disabled: locked,
       showOfflineBadge: false,
       showNewStar: false,
     },
@@ -131,7 +133,7 @@ export function resolveCityDockItems(
       id: 'region',
       label: '地区',
       requiresNetwork: true,
-      disabled: disconnected,
+      disabled: disconnected || locked,
       showOfflineBadge: disconnected,
       showNewStar: false,
     },
@@ -183,7 +185,7 @@ function drawDockGlyph(g: Graphics, id: CityDockButtonId, palette: DockPalette):
   }
 }
 
-function createGoldenStarBadge(): Container {
+function createGoldenStarBadge(muted = false): Container {
   const star = new Container();
   star.label = 'city-dock-new-star';
   const points: number[] = [];
@@ -197,8 +199,12 @@ function createGoldenStarBadge(): Container {
   star.addChild(
     new Graphics()
       .poly(points)
-      .fill(color.starGold)
-      .stroke({ color: color.starGoldStroke, width: 1.5, join: 'round' }),
+      .fill(muted ? color.grayLight : color.starGold)
+      .stroke({
+        color: muted ? color.grayBorder : color.starGoldStroke,
+        width: 1.5,
+        join: 'round',
+      }),
   );
   return star;
 }
@@ -241,7 +247,7 @@ function createDockButton(item: CityDockItemState, onPress?: () => void): Button
   }
 
   if (item.showNewStar) {
-    const star = createGoldenStarBadge();
+    const star = createGoldenStarBadge(item.disabled);
     star.position.set(DOCK_CIRCLE_DIAMETER - 5, 6);
     visual.addChild(star);
   }
@@ -324,7 +330,10 @@ export function createCityBottomDock(
 ): Container {
   const dock = new Container();
   dock.label = 'city-bottom-dock';
-  const items = resolveCityDockItems(status, { hasNewBuildCards: options?.hasNewBuildCards });
+  const items = resolveCityDockItems(status, {
+    hasNewBuildCards: options?.hasNewBuildCards,
+    interactionLocked: options?.interactionLocked,
+  });
   const totalW = items.length * DOCK_CIRCLE_DIAMETER + (items.length - 1) * DOCK_ITEM_GAP;
   const startX = Math.round((metrics.width - totalW) / 2);
   const topY = computeCityDockTopY(metrics);

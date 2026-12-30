@@ -72,6 +72,7 @@ export interface StartFlowUiActions {
   readonly borderController?: BorderController;
   readonly notifySubscribeController?: NotifySubscribeController;
   readonly adController?: RewardedAdController;
+  readonly offlineReturnController?: OfflineReturnController;
   readonly buildController?: BuildController;
   readonly frozenSim?: boolean;
   readonly now?: () => number;

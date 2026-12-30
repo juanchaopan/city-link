@@ -194,6 +194,10 @@ function buildActionButton(params: {
   };
 }
 
+function isFreeClaimButtonState(btn: OfflineCardActionButtonState): boolean {
+  return btn.visible && (btn.mode === 'free_claim' || btn.disabledReason === 'limit_reached');
+}
+
 function resolveCardVariant(params: {
   readonly titleKind: OfflineCardTitleKind;
   readonly doubled: boolean;
@@ -203,10 +207,9 @@ function resolveCardVariant(params: {
 }): OfflineCardVariant {
   if (params.titleKind === 'network_recovered') return 'B2e';
   if (params.doubled) return 'B2c';
-  const usesFreeMode =
-    (params.doubleButton.visible && params.doubleButton.mode === 'free_claim') ||
-    (params.extendButton.visible && params.extendButton.mode === 'free_claim');
-  if (usesFreeMode) return 'B2d';
+  if (isFreeClaimButtonState(params.doubleButton) || isFreeClaimButtonState(params.extendButton)) {
+    return 'B2d';
+  }
   return params.showFreezeTag || params.extendButton.visible ? 'B2' : 'B2b';
 }
 
@@ -271,7 +274,7 @@ export function buildOfflineCardViewModel(params: BuildOfflineCardParams): Offli
       extendButton,
     }),
     titleKind,
-    titleText: isRecovered ? '网络恢复了' : '离线收益',
+    titleText: isRecovered ? '网络恢复了' : '欢迎回来',
     durationMs,
     durationText,
     subtitleText: isRecovered ? `断网了 ${durationText}` : `离开了 ${durationText}`,

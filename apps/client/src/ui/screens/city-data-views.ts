@@ -115,6 +115,7 @@ function finishClosing(
   rt.buildHost?.dismissOverlay();
   syncHudVisibility(rt, layers.hudLayer);
   if (returnToSource) reopenViewSourceOverlay(source, overlayStack, rt, returnTileIndex);
+  rt.onOfflineGateChanged?.();
 }
 
 function closePopulationView(deps: DataViewDeps, returnToSource: boolean): void {
@@ -307,6 +308,7 @@ function createPopulationViewController(
       if (frozenTimeMs !== undefined) rt.mapView?.setPopulationOverlayFrozenTime(frozenTimeMs);
       rt.populationViewUi ??= mountPopulationViewUi(deps, close);
       refreshPopulationViewUi(rt);
+      rt.onOfflineGateChanged?.();
     },
     close,
     refresh: () => {
@@ -372,6 +374,7 @@ function createServiceDataViewController(
       applyOpenServiceViewOptions(rt, mode, options);
       rt.serviceViewUi ??= mountServiceViewUi(deps, close);
       refreshServiceViewUi(rt);
+      rt.onOfflineGateChanged?.();
     },
     close,
     refresh: () => {
@@ -407,6 +410,7 @@ function closeEconomyView(deps: DataViewDeps, returnToC1: boolean): void {
   if (returnToC1) {
     overlayStack.openPrimary({ kind: 'mini-card', id: 'money' });
   }
+  rt.onOfflineGateChanged?.();
 }
 
 function createEconomyViewController(
@@ -450,6 +454,7 @@ function createEconomyViewController(
         layers.economyViewLayer.addChild(rt.economyViewUi.view);
       }
       refresh();
+      rt.onOfflineGateChanged?.();
     },
     close,
     refresh,
@@ -499,11 +504,13 @@ export function createCityTrafficFlow(
     onOpened: () => {
       overlayStack.dismissPrimaryOverlay();
       setViewLayersVisible(false);
+      rt.onOfflineGateChanged?.();
     },
     onClosed: () => {
       applyServiceViewToMap(rt);
       if (rt.populationViewMode !== 'off') rt.mapView?.setPopulationViewMode(rt.populationViewMode);
       setViewLayersVisible(true);
+      rt.onOfflineGateChanged?.();
     },
   });
 }

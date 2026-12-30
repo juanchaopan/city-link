@@ -808,61 +808,76 @@ function createSatisfactionPill(
   return { view: button, width };
 }
 
+function drawMailCountBadge(
+  visual: Container,
+  dim: number,
+  pendingMailCount: number,
+  muted: boolean,
+): void {
+  const countStr = pendingMailCount > 99 ? '99+' : String(pendingMailCount);
+  const badgeText = createText(
+    countStr,
+    {
+      fill: muted ? color.grayLight : color.textPrimary,
+      fontSize: fontSize.xs,
+      fontWeight: 'bold',
+    },
+    false,
+  );
+  const badgeH = 20;
+  const badgeW = Math.max(badgeH, Math.ceil(badgeText.width) + 8);
+  const badge = new Container();
+  badge.label = 'city-mail-badge';
+  badge.addChild(
+    new Graphics()
+      .roundRect(0, 0, badgeW, badgeH, badgeH / 2)
+      .fill(muted ? color.grayText : color.mailBadge)
+      .stroke({ color: muted ? color.grayLight : color.textPrimary, width: 1.2 }),
+  );
+  badgeText.anchor.set(0.5, 0.5);
+  badgeText.position.set(badgeW / 2, badgeH / 2);
+  badge.addChild(badgeText);
+  badge.position.set(dim - badgeW + 4, -5);
+  visual.addChild(badge);
+}
+
+function drawMailButtonShell(dim: number, disabled: boolean): Graphics {
+  const g = new Graphics()
+    .roundRect(0, 0, dim, dim, radius.m)
+    .fill(disabled ? color.gray : color.navySurface)
+    .stroke({ color: disabled ? color.grayBorder : color.gold, width: 2 });
+  g.roundRect(10, 14, 24, 16, 2.5).fill(disabled ? color.grayLight : color.parchment);
+  g.moveTo(10, 15)
+    .lineTo(22, 23)
+    .lineTo(34, 15)
+    .stroke({ color: disabled ? color.grayText : color.navySurface, width: 1.8 });
+  return g;
+}
+
 function createSideMailButton(
   pendingMailCount: number,
   disconnected: boolean,
   onPress?: () => void,
+  interactionLocked = false,
 ): ButtonContainer {
   const dim = SIDE_BUTTON_SIZE;
   const visual = new Container();
-  const fill = disconnected ? color.gray : color.navySurface;
-  const stroke = disconnected ? color.grayBorder : color.gold;
+  const disabled = disconnected || interactionLocked;
+  visual.addChild(drawMailButtonShell(dim, disabled));
 
-  const g = new Graphics()
-    .roundRect(0, 0, dim, dim, radius.m)
-    .fill(fill)
-    .stroke({ color: stroke, width: 2 });
-  // 信封图形
-  g.roundRect(10, 14, 24, 16, 2.5).fill(disconnected ? color.grayLight : color.parchment);
-  g.moveTo(10, 15)
-    .lineTo(22, 23)
-    .lineTo(34, 15)
-    .stroke({ color: disconnected ? color.grayText : color.navySurface, width: 1.8 });
-  visual.addChild(g);
-
+  if (disabled) visual.alpha = 0.85;
   if (disconnected) {
-    visual.alpha = 0.85;
     const offline = createOfflineBadge(18);
     offline.label = 'city-mail-offline-badge';
     offline.position.set(dim - 14, -4);
     visual.addChild(offline);
   } else if (pendingMailCount > 0) {
-    const countStr = pendingMailCount > 99 ? '99+' : String(pendingMailCount);
-    const badgeText = createText(
-      countStr,
-      { fill: color.textPrimary, fontSize: fontSize.xs, fontWeight: 'bold' },
-      false,
-    );
-    const badgeH = 20;
-    const badgeW = Math.max(badgeH, Math.ceil(badgeText.width) + 8);
-    const badge = new Container();
-    badge.label = 'city-mail-badge';
-    badge.addChild(
-      new Graphics()
-        .roundRect(0, 0, badgeW, badgeH, badgeH / 2)
-        .fill(color.mailBadge)
-        .stroke({ color: color.textPrimary, width: 1.2 }),
-    );
-    badgeText.anchor.set(0.5, 0.5);
-    badgeText.position.set(badgeW / 2, badgeH / 2);
-    badge.addChild(badgeText);
-    badge.position.set(dim - badgeW + 4, -5);
-    visual.addChild(badge);
+    drawMailCountBadge(visual, dim, pendingMailCount, interactionLocked);
   }
 
   const button = new ButtonContainer(visual);
   button.label = 'city-mail-button';
-  button.enabled = !disconnected;
+  button.enabled = !disabled;
   button.hitArea = new Rectangle(0, 0, dim, dim);
   stopDownPropagation(button);
   if (onPress) {
@@ -873,21 +888,29 @@ function createSideMailButton(
   return button;
 }
 
-function createSideMyCitiesButton(onPress?: () => void): ButtonContainer {
+function createSideMyCitiesButton(
+  onPress?: () => void,
+  interactionLocked = false,
+): ButtonContainer {
   const dim = SIDE_BUTTON_SIZE;
   const visual = new Container();
   const g = new Graphics()
     .roundRect(0, 0, dim, dim, radius.m)
-    .fill(color.navySurface)
-    .stroke({ color: color.gold, width: 2 });
-  // 书本图标
-  g.roundRect(10, 14, 11, 16, 2).fill(color.parchment);
-  g.roundRect(23, 14, 11, 16, 2).fill(color.parchmentDark);
-  g.moveTo(22, 13).lineTo(22, 31).stroke({ color: color.navyDark, width: 2 });
+    .fill(interactionLocked ? color.gray : color.navySurface)
+    .stroke({ color: interactionLocked ? color.grayBorder : color.gold, width: 2 });
+  g.roundRect(10, 14, 11, 16, 2).fill(interactionLocked ? color.grayLight : color.parchment);
+  g.roundRect(23, 14, 11, 16, 2).fill(interactionLocked ? color.grayBorder : color.parchmentDark);
+  g.moveTo(22, 13)
+    .lineTo(22, 31)
+    .stroke({ color: interactionLocked ? color.grayText : color.navyDark, width: 2 });
   visual.addChild(g);
+  if (interactionLocked) {
+    visual.alpha = 0.85;
+  }
 
   const button = new ButtonContainer(visual);
   button.label = 'city-my-cities-button';
+  button.enabled = !interactionLocked;
   button.hitArea = new Rectangle(0, 0, dim, dim);
   stopDownPropagation(button);
   if (onPress) {
@@ -1207,6 +1230,7 @@ function populateRightSideButtons(
   callbacks?: CityHudCallbacks,
 ): void {
   const disconnected = resolveConnectionStatus(state) !== 'online';
+  const locked = Boolean(state.cityInteractionLocked);
   const sideX = metrics.width - space.s - SIDE_BUTTON_SIZE;
   const sideTopY = Math.max(
     metrics.capsuleBottom > 0 ? metrics.capsuleBottom + space.s : topFallbackY,
@@ -1216,9 +1240,10 @@ function populateRightSideButtons(
     state.pendingMailCount,
     disconnected,
     callbacks?.onPressMail,
+    locked,
   );
   mailBtn.position.set(sideX, sideTopY);
-  const myCitiesBtn = createSideMyCitiesButton(callbacks?.onPressMyCities);
+  const myCitiesBtn = createSideMyCitiesButton(callbacks?.onPressMyCities, locked);
   myCitiesBtn.position.set(sideX, sideTopY + SIDE_BUTTON_SIZE + SIDE_BUTTON_GAP);
   hud.addChild(mailBtn, myCitiesBtn);
 }
@@ -1241,6 +1266,7 @@ export function buildCityHudStructureKey(state: CityScreenState): string {
     state.netIncomeNegative,
     state.pendingMailCount,
     state.hasNewBuildCards,
+    Boolean(state.cityInteractionLocked),
   ]);
 }
 
@@ -1305,6 +1331,7 @@ function mountCityHudChrome(
 
   const dock = createCityBottomDock(metrics, connectionStatus, {
     hasNewBuildCards: state.hasNewBuildCards,
+    interactionLocked: Boolean(state.cityInteractionLocked),
     callbacks: {
       onBuild: callbacks?.onPressBuild,
       onView: callbacks?.onPressView,

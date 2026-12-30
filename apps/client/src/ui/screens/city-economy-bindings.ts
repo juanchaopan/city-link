@@ -103,6 +103,7 @@ function closeRitualIfOpen(rt: CityScreenRuntime, layers: CityScreenLayers): voi
   rt.levelUpRitual.destroy();
   rt.levelUpRitual = null;
   layers.ritualLayer.removeChildren();
+  rt.onOfflineGateChanged?.();
 }
 
 function openRitualOnLayer(
@@ -132,6 +133,7 @@ function openRitualOnLayer(
   });
   rt.levelUpRitual = ritual;
   layers.ritualLayer.addChild(ritual.view);
+  rt.onOfflineGateChanged?.();
   return ritual;
 }
 
@@ -387,7 +389,9 @@ function stepEconomySecondTick(
     };
     rt.buildHost?.syncBankruptcyHud(hud.inBankruptcyProtection, hud.bankruptcyRemainingSec);
   }
-  rt.hud.updateMoney(hud.displayMoney);
+  if (!rt.isOfflineMoneyRollActive?.()) {
+    rt.hud.updateMoney(hud.displayMoney);
+  }
   rt.hud.updateBankruptcy(hud.inBankruptcyProtection, hud.bankruptcyRemainingSec);
   if (prevInProt !== hud.inBankruptcyProtection) {
     refreshTopMiniCardOnBankruptcyToggle(deps);
