@@ -158,6 +158,7 @@ export type {
   SatisfactionTierName,
   XpMoneySource,
 } from './level-unlocks';
+export { computeCreditXp } from './credit-xp';
 export {
   computeSaveHash,
   createInitialCitySave,
@@ -621,6 +622,7 @@ export type {
   ZoneTileUndoSnapshot,
   ZoneUndoHandle,
 } from './zone-actions';
+export { mergeAndSortJobAssignments } from './job-rows';
 export {
   applyVacatingProgress,
   apportionLargestRemainder,
@@ -636,7 +638,6 @@ export {
   getVacatingRemainingBps,
   hasStateRewardBuilding,
   isFacilityConnectedToRoad,
-  mergeAndSortJobAssignments,
   sumStateRewardAddBonus,
 } from './sim-helpers';
 export {
@@ -750,16 +751,21 @@ export type {
   DailyBuildingEvalContext,
   DailyBuildingEvalResult,
 } from './building-growth';
-export {
-  createHourlySimPipeline,
-  registerHourlySimPipeline,
-  runFullHourlyTick,
-} from './hourly-pipeline';
+export { registerHourlySimPipeline, runFullHourlyTick } from './hourly-pipeline';
 export type {
   FullHourlyTickResult,
   HourlySimPipelineDeps,
   HourlySimStepDefinition,
 } from './hourly-pipeline';
+export { OfflineCatchUp } from './offline-catch-up';
+export type { CatchUpBuildingChanges, OfflineCatchUpTarget } from './offline-catch-up';
+export {
+  catchUpProgressPercent,
+  estimateCatchUpTotalMs,
+  planOfflineCatchUp,
+  shortenCatchUpDetail,
+} from './offline-catch-up-plan';
+export type { CatchUpDone, CatchUpPlan } from './offline-catch-up-plan';
 export { EXPECTED_SIM_GOLDEN_HASH } from './golden-expected';
 export { createGoldenTestTerrain, runSimGoldenSuite } from './golden-suite';
 export type { GoldenCaseResult, SimGoldenSuiteResult } from './golden-suite';
@@ -841,14 +847,25 @@ export type {
 } from './sync-facility-verify';
 export { verifyXpDelta } from './sync-money-verify';
 export {
-  buildBaselineChangesFromSave,
   calculateOfflineClaim,
+  computeOfflinePopulationXp,
+  resolveSyncWindow,
+  settleOfflineGap,
+} from './offline-settlement';
+export type {
+  CalculateOfflineClaimInput,
+  CalculateOfflineClaimResult,
+  OfflineGapSettlement,
+  SettleOfflineGapInput,
+  SyncWindow,
+  SyncWindowInput,
+} from './offline-settlement';
+export {
+  buildBaselineChangesFromSave,
   verifyBaselineRebuild,
   verifySyncBatch,
 } from './sync-verify';
 export type {
-  CalculateOfflineClaimInput,
-  CalculateOfflineClaimResult,
   CityMetaForVerify,
   SyncAuditClip,
   SyncClipReason,

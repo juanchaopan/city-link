@@ -44,6 +44,9 @@ import {
   type NotifySubscribeRequest,
   type NotifySubscribeResult,
   notifySubscribeResultSchema,
+  type OfflineCollectRequest,
+  type OfflineCollectResult,
+  offlineCollectResultSchema,
   type PingResult,
   pingResultSchema,
   type PrivacyAgreeResult,
@@ -107,6 +110,7 @@ export type MarkMailsReadInput = Omit<MailMarkReadRequest, 'action' | 'protocolV
 export type ClaimMailRewardInput = Omit<MailClaimRewardRequest, 'action' | 'protocolVersion'>;
 export type CheckBorderEdgeInput = Omit<BorderCheckEdgeRequest, 'action' | 'protocolVersion'>;
 export type SubscribeNotifyInput = Omit<NotifySubscribeRequest, 'action' | 'protocolVersion'>;
+export type OfflineCollectInput = Omit<OfflineCollectRequest, 'action' | 'protocolVersion'>;
 export type AdBeginInput = Omit<AdBeginRequest, 'action' | 'protocolVersion'>;
 export type AdFreeClaimInput = Omit<AdFreeClaimRequest, 'action' | 'protocolVersion'>;
 
@@ -128,6 +132,7 @@ export interface GameClient {
   listBorderPorts(cityId: string): Promise<BorderListResult>;
   checkBorderEdge(input: CheckBorderEdgeInput): Promise<BorderCheckEdgeResult>;
   subscribeNotify(input: SubscribeNotifyInput): Promise<NotifySubscribeResult>;
+  collectOfflineClaim(input: OfflineCollectInput): Promise<OfflineCollectResult>;
   adBegin(input: AdBeginInput): Promise<AdBeginResult>;
   adComplete(adGrantId: string): Promise<AdCompleteResult>;
   adFreeClaim(input: AdFreeClaimInput): Promise<AdFreeClaimResult>;
@@ -313,7 +318,10 @@ function createLevelAndMailMethods(
 
 function createBorderAndNotifyMethods(
   call: <T>(request: GameRequest, schema: ParseSchema<T>) => Promise<T>,
-): Pick<GameClient, 'listBorderPorts' | 'checkBorderEdge' | 'subscribeNotify'> {
+): Pick<
+  GameClient,
+  'listBorderPorts' | 'checkBorderEdge' | 'subscribeNotify' | 'collectOfflineClaim'
+> {
   return {
     listBorderPorts: (cityId) =>
       call(
@@ -329,6 +337,11 @@ function createBorderAndNotifyMethods(
       call(
         { ...input, action: 'notify.subscribe', protocolVersion: PROTOCOL_VERSION },
         notifySubscribeResultSchema,
+      ),
+    collectOfflineClaim: (input) =>
+      call(
+        { ...input, action: 'offline.collect', protocolVersion: PROTOCOL_VERSION },
+        offlineCollectResultSchema,
       ),
   };
 }

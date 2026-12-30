@@ -17,6 +17,7 @@ import type {
   NeighborMapEntry,
   NeighborTerrainStatus,
 } from './neighbor-loader';
+import type { OfflineCatchUpUiState } from './offline-catch-up-runner';
 import type { ConnectionStatus, UpdatePromptMode, UpdateReason } from './sync-controller';
 
 export type {
@@ -143,6 +144,7 @@ export interface CityScreenState extends UpdateOverlayFields {
   readonly money: number;
   readonly displayMoney?: number;
   readonly logicalMoney?: number;
+  readonly displayMoneyFrozen?: boolean;
   readonly usedDefaultName: boolean;
   readonly offline: boolean;
   readonly connectionStatus?: ConnectionStatus;
@@ -169,6 +171,8 @@ export interface CityScreenState extends UpdateOverlayFields {
     readonly zoom: number;
   };
   readonly clockNowMs?: number;
+  readonly offlineCatchUp?: OfflineCatchUpUiState;
+  readonly cityInteractionLocked?: boolean;
 }
 
 export interface SessionConflictScreenState extends UpdateOverlayFields {

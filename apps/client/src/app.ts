@@ -34,6 +34,13 @@ function createControllerGetters(controller: StartFlowController) {
     getBorderController: () => controller.getBorderController() ?? undefined,
     getNotifySubscribeController: () => controller.getNotifySubscribeController(),
     getRewardedAdController: () => controller.getRewardedAdController(),
+    getOfflineReturnController: () => controller.getOfflineReturnController() ?? undefined,
+    onOfflineCardGateChange: (patch: {
+      readonly hasBlockingUiOverlay?: boolean;
+      readonly isDrawingOnMap?: boolean;
+    }) => {
+      controller.setUiOfflineCardGate(patch);
+    },
   };
 }
 

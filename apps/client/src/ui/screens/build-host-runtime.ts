@@ -52,6 +52,7 @@ export interface CityBuildHostCallbacks {
   readonly onSimSnapshotUpdated?: (snapshot: ReadonlyRoadRenderSnapshot) => void;
   readonly onTransportHubBuilt?: (hubKind: 'river_port' | 'rail_freight_station') => void;
   readonly onMoneyFloat?: (text: string) => void;
+  readonly onOfflineGateChanged?: () => void;
 }
 
 export interface CityBuildHostOptions {
@@ -189,20 +190,26 @@ export function stepToastFade(toast: ToastState, deltaMs: number): void {
   }
 }
 
+function clearMapSelectionHighlights(mapView: CityMapView | null): void {
+  if (!mapView) return;
+  mapView.setSelectedBuilding(null);
+  mapView.setSelectedFacility(null);
+  mapView.setSelectedJunction(null);
+  mapView.setHighlightedEmptyZoneTiles(null);
+  mapView.setSelectedTransitLine(null);
+  mapView.setHubFlowHighlight(null);
+}
+
 /** 关掉气泡，地图上跟着它的高亮也一起去掉。 */
 export function clearActiveBubble(rt: BuildHostRuntime): void {
-  rt.mapView?.setSelectedBuilding(null);
-  rt.mapView?.setSelectedFacility(null);
-  rt.mapView?.setSelectedJunction(null);
-  rt.mapView?.setHighlightedEmptyZoneTiles(null);
-  rt.mapView?.setSelectedTransitLine(null);
-  rt.mapView?.setHubFlowHighlight(null);
+  clearMapSelectionHighlights(rt.mapView);
   if (!rt.activeBubble) return;
   const wasBorderPort = rt.activeBubble.kind === 'border_port';
   rt.activeBubble.overlay.destroy();
   rt.activeBubble = null;
   rt.bubbleLayer.removeChildren();
   if (wasBorderPort) rt.borderBridge?.onActiveBubbleCleared();
+  rt.callbacks.onOfflineGateChanged?.();
 }
 
 function getSafeTopPx(metrics: UiLayoutMetrics): number {
@@ -255,4 +262,5 @@ export function mountAnchoredBubble(rt: BuildHostRuntime, params: AnchoredBubble
     ...(construction ? { construction } : {}),
     ...(hold ? { hold } : {}),
   };
+  rt.callbacks.onOfflineGateChanged?.();
 }

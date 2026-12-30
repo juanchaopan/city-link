@@ -2,16 +2,10 @@ import type { LevelUpResult } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, canCityLevelUp } from '@city-link/sim';
 import type { PlayerDoc } from '../../identity';
 import { AppError, isCityEndedOrEnding } from '../../shared';
-import type {
-  CityDoc,
-  CityRepository,
-  UpgradeCityLevelTxResult,
-} from '../repository/city-repository';
+import type { CityDoc, UpgradeCityLevelTxResult } from '../repository/city-repository';
+import { recoverPendingPostCommit, type PostCommitDeps } from './city-sync-postcommit';
 
-export interface LevelUpDeps {
-  repository: CityRepository;
-  now: () => number;
-}
+export type LevelUpDeps = PostCommitDeps;
 
 export interface LevelUpInput {
   player: PlayerDoc;
@@ -68,7 +62,20 @@ function unwrapUpgradeOutcome(
   }
 }
 
-/** 联网确认升级：在单事务内原子升级 city.level/sync_seq，并按玩家维度每级仅发一次奖励与站内信。 */
+async function loadReadyCityForLevelUp(deps: LevelUpDeps, input: LevelUpInput): Promise<CityDoc> {
+  const initial = assertCityReadyForLevelUp(
+    await deps.repository.findCityById(input.cityId),
+    input,
+  );
+  const hadPending = await recoverPendingPostCommit(deps, initial);
+  if (!hadPending) return initial;
+  return assertCityReadyForLevelUp(await deps.repository.findCityById(input.cityId), input);
+}
+
+/**
+ * 联网确认升级：先补做尚未完成的盖章后写入，再在单事务内按 expectedSyncSeq 原子升级 city.level/sync_seq。
+ * 若仅因并发 city.sync 推进了 sync_seq 而发生冲突，补做该次盖章写入后重试一次。
+ */
 export async function executeLevelUp(
   deps: LevelUpDeps,
   input: LevelUpInput,
@@ -77,23 +84,32 @@ export async function executeLevelUp(
     throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
   }
 
-  const loaded = await deps.repository.findCityById(input.cityId);
-  const city = assertCityReadyForLevelUp(loaded, input);
-  const nowMs = deps.now();
-  const nextLevel = city.level + 1;
-  const rewardMoney = BALANCE_CONFIG_V1.money.levelUpRewards[nextLevel - 1] ?? 0;
-  const rewardMailId = makeLevelRewardMailId(input.player.id, nextLevel);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const city = await loadReadyCityForLevelUp(deps, input);
+    const nowMs = deps.now();
+    const nextLevel = city.level + 1;
+    const rewardMoney = BALANCE_CONFIG_V1.money.levelUpRewards[nextLevel - 1] ?? 0;
+    const rewardMailId = makeLevelRewardMailId(input.player.id, nextLevel);
 
-  const outcome = await deps.repository.upgradeCityLevelTransaction({
-    cityId: city.id,
-    playerId: input.player.id,
-    expectedLevel: city.level,
-    expectedSessionId: input.sessionId,
-    rewardMoney,
-    rewardMailId,
-    nowMs,
-  });
-  return unwrapUpgradeOutcome(outcome, nowMs);
+    const outcome = await deps.repository.upgradeCityLevelTransaction({
+      cityId: city.id,
+      playerId: input.player.id,
+      expectedLevel: city.level,
+      expectedSessionId: input.sessionId,
+      expectedSyncSeq: city.sync_seq,
+      rewardMoney,
+      rewardMailId,
+      nowMs,
+    });
+    if (outcome.status === 'level_conflict' && attempt === 0) {
+      const latest = await deps.repository.findCityById(city.id);
+      if (latest?.status === 'active' && latest.level === city.level) {
+        continue;
+      }
+    }
+    return unwrapUpgradeOutcome(outcome, nowMs);
+  }
+  throw new AppError('SYNC_CONFLICT', '城市等级状态已变更，请重试');
 }
 
 /** 若玩家当前有在用城市，原子递增其 city_inbox.mail_version 并返回新版本；无在用城返回 0。 */

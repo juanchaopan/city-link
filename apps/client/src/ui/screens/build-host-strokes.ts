@@ -55,11 +55,13 @@ function startStroke(rt: BuildHostRuntime, event: MapStrokeEvent): void {
     rt.strokeDrag.handleIdx = hitHandle.handle.handleIdx;
     rt.strokeDrag.handleRole = hitHandle.handle.role;
     rt.strokeDrag.appended = false;
+    rt.callbacks.onOfflineGateChanged?.();
     return;
   }
   rt.strokeDrag.mode = 'stroke';
   rt.borderBridge?.handleBeginNewStroke();
   rt.buildController.beginStroke(event.tileX, event.tileY);
+  rt.callbacks.onOfflineGateChanged?.();
 }
 
 function moveStroke(rt: BuildHostRuntime, { tileX, tileY }: MapStrokeEvent): void {
@@ -80,6 +82,7 @@ function endStroke(rt: BuildHostRuntime): void {
   if (rt.strokeDrag.mode === 'stroke') rt.buildController.endStroke();
   rt.strokeDrag.mode = 'none';
   rt.strokeDrag.appended = false;
+  rt.callbacks.onOfflineGateChanged?.();
 }
 
 function isInsidePlacementRect(
@@ -197,6 +200,7 @@ export function createBuildHostGestureHandlers(rt: BuildHostRuntime) {
       rt.strokeDrag.appended = false;
       rt.buildController.cancelActiveStroke();
       rt.borderBridge?.handleDiscardOrCancelStroke();
+      rt.callbacks.onOfflineGateChanged?.();
     },
     handleMapTap: (event: MapTapEvent) => {
       tapMap(rt, event);

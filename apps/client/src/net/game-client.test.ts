@@ -1324,4 +1324,33 @@ describe('游戏接口客户端', () => {
       ).toBe(expected);
     }
   });
+
+  it('支持 offline.collect 收下离线记录并校验响应结构', async () => {
+    const callGame = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { serverTime: 1_700_005_000_000, collected: true },
+        requestId: 'off-1',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { serverTime: 1_700_005_000_000, collected: false },
+        requestId: 'off-bad',
+      });
+    const client = createGameClient({ callGame });
+
+    await expect(
+      client.collectOfflineClaim({ cityId: 'p1_1', offlineClaimId: 'p1_1_1700000000000' }),
+    ).resolves.toEqual({ serverTime: 1_700_005_000_000, collected: true });
+    expect(callGame).toHaveBeenNthCalledWith(1, {
+      action: 'offline.collect',
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: 'p1_1',
+      offlineClaimId: 'p1_1_1700000000000',
+    });
+    await expect(
+      client.collectOfflineClaim({ cityId: 'p1_1', offlineClaimId: 'p1_1_1700000000000' }),
+    ).rejects.toMatchObject({ kind: 'protocol', requestId: 'off-bad' });
+  });
 });

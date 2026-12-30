@@ -63,12 +63,31 @@ export interface LastBatchImmediateOpRecord {
   cancelledRefund?: number;
 }
 
+/** 盖章时定下要转成入账的过路费。 */
+export interface PlannedTollTransfer {
+  amount: number;
+  tollUpto: number;
+}
+
+/** 离开那一刻的城市状况，也就是 `last_sync_at` 之后第一片核对之前的数。 */
+export interface DepartureState {
+  /** 每小时维护费（整数分）。 */
+  hourlyMaintenance: number;
+  population: number;
+  money: number;
+}
+
 /** 盖章时记在 city 文档里的批次结果与中断补做清单。 */
 export interface LastBatchResult {
   syncSeq: number;
   adjustDelta: number;
   gameDate: number;
   offlineClaimDraft: OfflineClaimDraft | null;
+  /**
+   * 离线记录和离线维护费按这笔过路费已经到账来算，所以中断以后要照这个数补做。
+   * 旧文档没有这个字段，按没有处理；没有要转的就显式写 `null`。
+   */
+  plannedTollTransfer?: PlannedTollTransfer | null;
   cityEndReason: string | null;
   expiredBorderPort?: BorderExpiryGuard | null;
   immediateOps: LastBatchImmediateOpRecord[];
@@ -77,6 +96,11 @@ export interface LastBatchResult {
   regionResultGameDate?: number;
   /** 中间分批（`partIndex < partCount`）盖章时间戳，末批显式写 `null`，供破产状态机推进时钟而不提前改写 `last_sync_at`。 */
   intermediateStampedAt?: number | null;
+  /**
+   * 中间分片会改已核数据和资金，所以把离开时的数记在这里，一片一片原样带到末批结离线段；末批显式写 `null`。
+   * 旧文档没有这个字段，按没有处理。
+   */
+  departure?: DepartureState | null;
 }
 
 /** city 集合文档（_id 为 `${player_id}_${seq}`）。 */
@@ -102,6 +126,8 @@ export interface CityDoc {
   last_sync_at: number;
   last_batch_id: string | null;
   last_batch_result: LastBatchResult | null;
+  /** 最近一张离线记录的编号；还没有离线记录的城市和旧文档没有这个字段，按空处理。 */
+  last_offline_claim_id?: string | null;
   verified_file: string | null;
   verified_version: number;
   save_file: string | null;
@@ -325,6 +351,7 @@ export interface StampCitySyncInput {
     last_sync_at: number;
     last_batch_id: string;
     last_batch_result: LastBatchResult;
+    last_offline_claim_id?: string;
     verified_file: string;
     verified_version: number;
     money: number;
@@ -442,6 +469,8 @@ export interface UpgradeCityLevelTxInput {
   playerId: string;
   expectedLevel: number;
   expectedSessionId: string;
+  /** 传入时事务内校验 city.sync_seq 仍等于该值，避免与并发盖章交错跳过中断补做。 */
+  expectedSyncSeq?: number;
   rewardMoney: number;
   rewardMailId: string;
   nowMs: number;

@@ -233,6 +233,7 @@ async function handleEnter(
       state: 'active_city',
       sessionId: outcome.sessionId,
       city: outcome.city,
+      ...(outcome.offlineClaim ? { offlineClaim: outcome.offlineClaim } : {}),
       adRuntime,
     };
   }
@@ -280,7 +281,8 @@ type CityScopedRequest = Extract<
       | 'city.neighbors'
       | 'level.up'
       | 'border.list'
-      | 'border.checkEdge';
+      | 'border.checkEdge'
+      | 'offline.collect';
   }
 >;
 
@@ -356,6 +358,12 @@ async function handleCityScopedAction(
       return services.city.listBorderPorts(player, request);
     case 'border.checkEdge':
       return services.city.checkBorderEdge(player, request);
+    case 'offline.collect':
+      return services.trade.collectOfflineClaim({
+        player,
+        cityId: request.cityId,
+        offlineClaimId: request.offlineClaimId,
+      });
   }
 }
 

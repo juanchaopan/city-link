@@ -1842,4 +1842,189 @@ describe('SyncController 城市同步主控器', () => {
     expect(seenInCallback).toEqual([{ money: 2_150_000, creditsApplied: 3 }]);
     controller.dispose();
   });
+
+  it('回归 #38 C11：盖章丢包重启后重放不重复扣离线维护费与 adjustDelta，且不静默吞掉新并入离线经验', async () => {
+    const kv = createTestKv();
+    let nowMs = 1_700_000_000_000;
+    const offlineClaim = {
+      id: 'p1_c11_claim',
+      fromTime: nowMs - 900_000,
+      toTime: nowMs,
+      capHours: 480,
+      extraHours: 0,
+      taxByClass: { residential: 48_000, commercial: 0, industrial: 0, agricultural: 0 },
+      maintenance: 8_000,
+      tollsShown: 0,
+      doubled: false,
+      extended: false,
+    };
+
+    // 会话 1：发包到达服务端盖章（syncSeq=6），但回包丢了且进程重启
+    const c1 = createSyncController({
+      cityId: 'p1_c11',
+      sessionId: 'sess-1',
+      syncSeq: 5,
+      money: 500_000,
+      creditsApplied: 1,
+      client: {
+        syncCity: vi.fn(() =>
+          Promise.reject(new GameClientError({ kind: 'network', message: '丢包' })),
+        ),
+        listCredits: vi.fn(),
+      },
+      kvStorage: kv,
+      now: () => nowMs,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+    c1.enqueueLocalChanges({ batchId: 'b1-stamped', moneyDelta: 0, expenseReported: 0 });
+    await c1.syncNow();
+    c1.dispose();
+
+    // 会话 2：重启后 enter 已返回服务端盖章后的 syncSeq=6 与终值资金 472_000（已含 adjustDelta -20_000 与 -maintenance 8_000）
+    nowMs += 60_000;
+    const sent2: SyncCityInput[] = [];
+    const c2 = createSyncController({
+      cityId: 'p1_c11',
+      sessionId: 'sess-2',
+      syncSeq: 6,
+      money: 472_000,
+      creditsApplied: 2,
+      client: {
+        syncCity: vi.fn((input: SyncCityInput) => {
+          sent2.push(input);
+          if (input.batchId === 'b1-stamped') {
+            return Promise.resolve(
+              makeSyncResult({
+                serverTime: nowMs,
+                syncSeq: 6,
+                adjustDelta: -20_000,
+                offlineClaim,
+              }),
+            );
+          }
+          return Promise.resolve(makeSyncResult({ serverTime: nowMs, syncSeq: 7 }));
+        }),
+        listCredits: vi.fn(),
+      },
+      kvStorage: kv,
+      now: () => nowMs,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+
+    // 重启后离线补算新产生 120 人口经验，随离线段归拢触发同步
+    c2.recordLocalXpAccrual(120);
+    await c2.syncNow(undefined, { gatherForOfflineGap: true });
+
+    // b1 命中重放（syncSeq=6 <= 6）：绝不重复扣 adjustDelta 和 maintenance；被忽略的 120 经验立刻随新批次补发
+    expect(c2.getStatus().money).toBe(472_000);
+    expect(sent2).toHaveLength(2);
+    expect(sent2[0]?.batchId).toBe('b1-stamped');
+    expect(sent2[1]?.batchId).not.toBe('b1-stamped');
+    expect(sent2[1]?.xpDelta).toBe(120);
+    expect(c2.getStatus().pendingBatchCount).toBe(0);
+    c2.dispose();
+  });
+
+  it('回归 #38 C9(a)/C9(b)：在途并发归拢不丢收支，在线首传带 lateAccrual 不重复上报，旧在线重放立即补发', async () => {
+    let nowMs = 1_700_000_000_000;
+
+    // 1) 在途并发归拢：B1 在途时调用 syncNow({ gatherForOfflineGap: true }) 不丢失 B2 收支
+    let resolveB1!: (res: CitySyncResult) => void;
+    const sentA: SyncCityInput[] = [];
+    const cA = createSyncController({
+      cityId: 'p1_c9a',
+      sessionId: 'sess-a',
+      syncSeq: 0,
+      money: 200_000,
+      creditsApplied: 1,
+      client: {
+        syncCity: vi
+          .fn<(input: SyncCityInput) => Promise<CitySyncResult>>()
+          .mockImplementationOnce(
+            (input) =>
+              new Promise<CitySyncResult>((resolve) => {
+                sentA.push(input);
+                resolveB1 = resolve;
+              }),
+          )
+          .mockImplementation((input) => {
+            sentA.push(input);
+            return Promise.resolve(makeSyncResult({ serverTime: nowMs, syncSeq: sentA.length }));
+          }),
+        listCredits: vi.fn(),
+      },
+      kvStorage: createTestKv(),
+      now: () => nowMs,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+    cA.enqueueLocalChanges({ batchId: 'b1-flight', moneyDelta: -1_000, expenseReported: 1_000 });
+    const p1 = cA.syncNow();
+    cA.recordLocalTaxAccrual({
+      moneyDelta: 5_000,
+      taxByClass: { residential: 5_000, commercial: 0, industrial: 0, agricultural: 0 },
+    });
+    cA.recordLocalXpAccrual(33);
+    const p2 = cA.syncNow(undefined, { gatherForOfflineGap: true });
+    resolveB1(makeSyncResult({ serverTime: nowMs, syncSeq: 1 }));
+    await Promise.all([p1, p2]);
+    expect(sentA).toHaveLength(2);
+    expect(sentA[1]?.taxReportedByClass.residential).toBe(5_000);
+    expect(sentA[1]?.xpDelta).toBe(33);
+    cA.dispose();
+
+    // 2) C9(b)：未到服务端的 attempted B1 并入 lateAccrual 后在 600s 内在线首次盖章（offlineClaim: undefined），绝不误判重报
+    const sentB: SyncCityInput[] = [];
+    let attemptB = 0;
+    const cB = createSyncController({
+      cityId: 'p1_c9b',
+      sessionId: 'sess-b',
+      syncSeq: 0,
+      money: 200_000,
+      creditsApplied: 1,
+      client: {
+        syncCity: vi.fn((input: SyncCityInput) => {
+          attemptB += 1;
+          sentB.push(input);
+          if (attemptB === 1) {
+            return Promise.reject(
+              new GameClientError({ kind: 'network', message: '未到达服务端' }),
+            );
+          }
+          return Promise.resolve(
+            makeSyncResult({
+              serverTime: nowMs,
+              syncSeq: sentB.length - 1,
+              offlineClaim: undefined,
+            }),
+          );
+        }),
+        listCredits: vi.fn(),
+      },
+      kvStorage: createTestKv(),
+      now: () => nowMs,
+      scheduleTimeout: () => 1,
+      cancelTimeout: vi.fn(),
+    });
+    cB.enqueueLocalChanges({ batchId: 'b1-online', moneyDelta: -1_000, expenseReported: 1_000 });
+    await cB.syncNow();
+    nowMs += 30_000;
+    cB.recordLocalTaxAccrual({
+      moneyDelta: 4_000,
+      taxByClass: { residential: 4_000, commercial: 0, industrial: 0, agricultural: 0 },
+    });
+    cB.recordLocalXpAccrual(18);
+    await cB.syncNow(undefined, { gatherForOfflineGap: true });
+    expect(sentB).toHaveLength(2);
+    expect(sentB[1]?.taxReportedByClass.residential).toBe(4_000);
+    expect(sentB[1]?.xpDelta).toBe(18);
+    // 再次同步不应重复上报已生效的 4_000 税和 18 经验
+    await cB.syncNow();
+    expect(sentB).toHaveLength(3);
+    expect(sentB[2]?.taxReportedByClass.residential).toBe(0);
+    expect(sentB[2]?.xpDelta).toBe(0);
+    cB.dispose();
+  });
 });

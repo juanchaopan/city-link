@@ -2,8 +2,6 @@ import { AppError } from '../../modules/shared';
 import type {
   ClaimLevelRewardTxInput,
   ClaimLevelRewardTxResult,
-  CreateOfflineClaimTxInput,
-  CreateOfflineClaimTxResult,
   DeleteExpiredRegionResultsOutcome,
   ForeignMarketDoc,
   GrantCreditTxInput,
@@ -25,16 +23,16 @@ import {
   claimFreeGrantSlotInMemory,
   createAdGrantInMemory,
   findAdGrantByTransactionIdInMemory,
-  insertCreditIfAbsentInMemory,
   listExecutedSpeedupGrantsInMemory,
   listStaleVerifiedAdGrantsInMemory,
-  passesCityGuardInMemory,
   resolveActiveCityInboxInMemory,
   runExecuteAdGrantInMemory,
   runExecuteFreeGrantInMemory,
   toServerMailDocFromMemory,
   verifyAdGrantByCallbackInMemory,
 } from './trade-ad-tx';
+import { insertCreditIfAbsentInMemory, passesCityGuardInMemory } from './trade-credit-tx';
+import { collectOfflineClaimInMemory, createOfflineClaimInMemory } from './trade-offline-tx';
 
 function runGrantCreditInMemory(
   db: MemoryDatabase,
@@ -47,31 +45,6 @@ function runGrantCreditInMemory(
   return res.created
     ? { status: 'created', credit: res.credit }
     : { status: 'existing', credit: res.credit };
-}
-
-function runOfflineClaimTxInMemory(
-  db: MemoryDatabase,
-  input: CreateOfflineClaimTxInput,
-): CreateOfflineClaimTxResult {
-  if (!passesCityGuardInMemory(db, input.claim.city_id, input.cityGuard)) {
-    return { status: 'stale' };
-  }
-  const existingClaim = db.offlineClaims.get(input.claim.id);
-  const storedClaim = existingClaim ?? cloneRecord(input.claim);
-  if (!existingClaim) {
-    db.offlineClaims.set(storedClaim.id, storedClaim);
-  }
-  const creditRes = insertCreditIfAbsentInMemory(db, {
-    cityId: input.claim.city_id,
-    source: 'offline',
-    sourceId: input.claim.id,
-    amount: input.totalTax,
-    gameDate: input.gameDate,
-    nowMs: input.nowMs,
-  });
-  return !existingClaim || creditRes.created
-    ? { status: 'created', claim: cloneRecord(storedClaim), credit: creditRes.credit }
-    : { status: 'existing', claim: cloneRecord(storedClaim), credit: creditRes.credit };
 }
 
 function runTransferTollInMemory(
@@ -420,7 +393,7 @@ function buildMemoryTradeAdMethods(
   };
 }
 
-/** 内存版 trade 仓储：支持防重连续序号入账、离线收益入账、过路费入账、地区结算三集合、升级奖励与广告执行事务。 */
+/** 内存版 trade 仓储：支持防重连续序号入账、离线收益入账与收下、过路费入账、地区结算三集合、升级奖励与广告执行事务。 */
 export function createMemoryTradeRepository(
   db: MemoryDatabase = createMemoryDatabase(),
 ): TradeRepository {
@@ -448,7 +421,8 @@ export function createMemoryTradeRepository(
         .map(cloneRecord);
       return Promise.resolve(matched);
     },
-    createOfflineClaimWithCredit: (input) => Promise.resolve(runOfflineClaimTxInMemory(db, input)),
+    createOfflineClaimWithCredit: (input) => Promise.resolve(createOfflineClaimInMemory(db, input)),
+    collectOfflineClaim: (input) => Promise.resolve(collectOfflineClaimInMemory(db, input)),
     transferTollToCredit: (input) => Promise.resolve(runTransferTollInMemory(db, input)),
     ...buildMemoryTradeAdMethods(db),
     ...buildMemoryTradeSettlementMethods(db),

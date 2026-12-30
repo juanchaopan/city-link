@@ -5,12 +5,7 @@
  */
 
 import type { PendingCredit } from '@city-link/protocol';
-import {
-  capDisplayXp,
-  computeEligibleXpMoney,
-  computeHourlyXpGain,
-  updateXpLevelMilestones,
-} from '@city-link/sim';
+import { capDisplayXp, computeCreditXp, updateXpLevelMilestones } from '@city-link/sim';
 import type { CitySimSession } from './city-sim-types';
 import type { SyncController } from './sync-controller';
 
@@ -36,21 +31,33 @@ function applySingleCreditXp(
 ): number {
   const state = session.getState();
   const config = session.getConfig();
-  const eligibleCents = computeEligibleXpMoney(credit.source, credit.amount, state.level, config);
-  if (eligibleCents <= 0) return 0;
-  const { moneyXp } = computeHourlyXpGain({
-    population: 0,
-    satisfactionTier: 'neutral',
-    money: state.money,
-    eligibleIncomeCents: eligibleCents,
-    config,
-  });
+  const moneyXp = computeCreditXp(credit, state.level, config);
   if (moneyXp <= 0) return 0;
   state.xpTotal += moneyXp;
   state.xp = capDisplayXp(state.xpTotal, state.level, config);
   state.xpLevelAt = updateXpLevelMilestones(state.xpLevelAt, state.xpTotal, nowMs, config);
   syncController.recordLocalXpAccrual(moneyXp);
   return moneyXp;
+}
+
+/**
+ * 为已计入资金的入账记录统一按 `computeCreditXp` 换算经验并在下次同步上报；
+ * 每条 `seq` 最多计一次，避免同步响应与激励视频双路径重复累加。
+ */
+export function applyCreditsXpOnly(params: ApplyAdCreditsParams): number {
+  const { credits, cityId, session, syncController, appliedXpSeqs, nowMs } = params;
+  const sorted = [...credits].sort((a, b) => a.seq - b.seq);
+  let xpAdded = 0;
+  for (const credit of sorted) {
+    if (credit.cityId !== undefined && credit.cityId !== cityId) continue;
+    if (appliedXpSeqs.has(credit.seq)) continue;
+    appliedXpSeqs.add(credit.seq);
+    xpAdded += applySingleCreditXp(credit, session, syncController, nowMs);
+  }
+  if (xpAdded > 0) {
+    session.notifyStateMutated(undefined, nowMs);
+  }
+  return xpAdded;
 }
 
 /**

@@ -46,32 +46,38 @@ export interface CloudbaseRemoveResult {
   stats?: { removed?: number };
 }
 
+interface CloudbaseWriteOptions {
+  data: Record<string, unknown>;
+}
+
 export interface CloudbaseQuery {
   field(projection: Record<string, boolean | number>): CloudbaseQuery;
   orderBy(field: string, order: 'asc' | 'desc'): CloudbaseQuery;
   limit(max: number): CloudbaseQuery;
   get<T>(): Promise<CloudbaseQueryResult<T>>;
-  update(options: { data: Record<string, unknown> }): Promise<CloudbaseUpdateResult>;
+}
+
+/** `where` 选出的全部文档；批量更新和删除只能直接接在 `where` 后面。 */
+export interface CloudbaseSelection extends CloudbaseQuery {
+  update(options: CloudbaseWriteOptions): Promise<CloudbaseUpdateResult>;
   remove(): Promise<CloudbaseRemoveResult>;
 }
 
 export interface CloudbaseDocument {
   get<T>(): Promise<CloudbaseDocGetResult<T>>;
-  update(options: { data: Record<string, unknown> }): Promise<CloudbaseUpdateResult>;
-  set(options: { data: Record<string, unknown> }): Promise<unknown>;
-}
-
-export interface CloudbaseCollection {
-  where(condition: Record<string, unknown>): CloudbaseQuery;
-  doc(id: string): CloudbaseDocument;
-  add(options: { data: Record<string, unknown> }): Promise<unknown>;
-  orderBy(field: string, order: 'asc' | 'desc'): CloudbaseQuery;
-  limit(max: number): CloudbaseQuery;
+  update(options: CloudbaseWriteOptions): Promise<CloudbaseUpdateResult>;
+  set(options: CloudbaseWriteOptions): Promise<unknown>;
 }
 
 export interface CloudbaseTxCollection {
   doc(id: string): CloudbaseDocument;
-  add(options: { data: Record<string, unknown> }): Promise<unknown>;
+  add(options: CloudbaseWriteOptions): Promise<unknown>;
+}
+
+export interface CloudbaseCollection extends CloudbaseTxCollection {
+  where(condition: Record<string, unknown>): CloudbaseSelection;
+  orderBy(field: string, order: 'asc' | 'desc'): CloudbaseQuery;
+  limit(max: number): CloudbaseQuery;
 }
 
 export interface CloudbaseTransaction {
@@ -94,9 +100,101 @@ export interface CloudbaseDatabase {
   runTransaction<T>(run: (transaction: CloudbaseTransaction) => Promise<T>): Promise<T>;
 }
 
-/** 获取类型化的云数据库实例。 */
+/** wx-server-sdk 的数据库实例；`set` 指令只在统一的写入编码里用，不向仓储开放。 */
+interface SdkDatabase extends CloudbaseDatabase {
+  command: CloudbaseCommand & { set(value: unknown): unknown };
+}
+
+type UpdateEncoder = (options: CloudbaseWriteOptions) => CloudbaseWriteOptions;
+
+/** SDK 的指令、日期和数组都不是普通对象，所以按原型就能区分。 */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) return false;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function copyWithoutUndefined(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(copyWithoutUndefined);
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([, child]) => child !== undefined)
+      .map(([key, child]) => [key, copyWithoutUndefined(child)]),
+  );
+}
+
+/**
+ * 让 `update` 整体替换值是对象的字段，和内存适配器一致。
+ *
+ * SDK 会把嵌套的普通对象拆成点号路径逐个 `$set`：库里的字段是 `null` 时 MongoDB 拒绝在它下面建字段，
+ * 是对象时少写的键会留下旧值，空对象则整个丢掉。包成 `set` 指令后 SDK 就原样写入整个对象。
+ * SDK 不清理指令里数组元素的 `undefined`，会写成 `null`，所以先去掉。
+ *
+ * 只包装顶层字段，指令要放在顶层；只改对象里的一个字段时，键写成点号路径。
+ */
+function createUpdateEncoder(command: SdkDatabase['command']): UpdateEncoder {
+  return ({ data }) => ({
+    data: Object.fromEntries(
+      Object.entries(data).map(([key, value]) => [
+        key,
+        isPlainObject(value) ? command.set(copyWithoutUndefined(value)) : value,
+      ]),
+    ),
+  });
+}
+
+function wrapTxCollection(
+  collection: CloudbaseTxCollection,
+  encode: UpdateEncoder,
+): CloudbaseTxCollection {
+  return {
+    doc: (id) => {
+      const document = collection.doc(id);
+      return {
+        get: () => document.get(),
+        set: (options) => document.set(options),
+        update: (options) => document.update(encode(options)),
+      };
+    },
+    add: (options) => collection.add(options),
+  };
+}
+
+function wrapCollection(
+  collection: CloudbaseCollection,
+  encode: UpdateEncoder,
+): CloudbaseCollection {
+  return {
+    ...wrapTxCollection(collection, encode),
+    where: (condition) => {
+      const selection = collection.where(condition);
+      return {
+        field: (projection) => selection.field(projection),
+        orderBy: (field, order) => selection.orderBy(field, order),
+        limit: (max) => selection.limit(max),
+        get: () => selection.get(),
+        update: (options) => selection.update(encode(options)),
+        remove: () => selection.remove(),
+      };
+    },
+    orderBy: (field, order) => collection.orderBy(field, order),
+    limit: (max) => collection.limit(max),
+  };
+}
+
+/** 获取类型化的云数据库实例；集合、条件和事务上的 `update` 都整体替换值是对象的字段。 */
 export function getDatabase(): CloudbaseDatabase {
-  return cloud.database() as unknown as CloudbaseDatabase;
+  const database = cloud.database() as unknown as SdkDatabase;
+  const encode = createUpdateEncoder(database.command);
+  return {
+    command: database.command,
+    collection: (name) => wrapCollection(database.collection(name), encode),
+    runTransaction: (run) =>
+      database.runTransaction((transaction) =>
+        run({ collection: (name) => wrapTxCollection(transaction.collection(name), encode) }),
+      ),
+  };
 }
 
 function extractErrorText(error: unknown): string {

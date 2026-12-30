@@ -38,11 +38,13 @@ export interface OfflineClaimDoc {
   extra_hours: number;
   tax_rate_by_class: TaxRateByClass;
   tax_by_class: TaxByClass;
+  /** 盖章时真正扣掉的离线维护费。 */
   maintenance: number;
   tolls_shown: number;
   doubled: boolean;
   extended: boolean;
-  claimed_at: number | null;
+  /** 玩家收下的时刻；旧文档可能没有这个字段，按空处理。 */
+  claimed_at?: number | null;
 }
 
 /** 盖章阶段记录在 last_batch_result 里的离线收益草案，供盖章后与中断补做建档。 */
@@ -218,6 +220,19 @@ export type CreateOfflineClaimTxResult =
   | { status: 'existing'; claim: OfflineClaimDoc; credit: CreditDoc }
   | { status: 'stale' };
 
+/** 收下离线记录的事务输入。 */
+export interface CollectOfflineClaimTxInput {
+  playerId: string;
+  cityId: string;
+  offlineClaimId: string;
+  nowMs: number;
+}
+
+/** 收下离线记录的事务结果；不是最近一张或已经收下的也算 `collected`，只是不改数据。 */
+export interface CollectOfflineClaimTxResult {
+  status: 'collected' | 'not_found' | 'city_ended';
+}
+
 /** 过路费转入账同事务输入：仅当 credit 首次写入成功时才扣减 toll_pending。 */
 export interface TransferTollTxInput {
   cityId: string;
@@ -392,6 +407,7 @@ export interface TradeRepository {
   createOfflineClaimWithCredit(
     input: CreateOfflineClaimTxInput,
   ): Promise<CreateOfflineClaimTxResult>;
+  collectOfflineClaim(input: CollectOfflineClaimTxInput): Promise<CollectOfflineClaimTxResult>;
   transferTollToCredit(input: TransferTollTxInput): Promise<TransferTollTxResult>;
   createAdGrant(doc: AdGrantDoc): Promise<AdGrantDoc>;
   findAdGrantById(adGrantId: string): Promise<AdGrantDoc | null>;

@@ -34,6 +34,7 @@ interface CoalesceablePayload {
   readonly moneyDelta: number;
   readonly taxReportedByClass: TaxByClass;
   readonly expenseReported: number;
+  readonly maintenanceReported?: number;
   readonly xpDelta: number;
   readonly changes: SyncChanges;
   readonly budgetByService?: BudgetByService;
@@ -119,13 +120,20 @@ function hasCompletionBlockingMetadata(batch: CoalesceablePayload): boolean {
   return Boolean(batch.saveHeader ?? hasBlockingMetadata(batch));
 }
 
-/** 除了预算档位，批次里什么都没有。 */
-export function isEmptyBatchIgnoringBudget(batch: CoalesceableQueuedBatch): boolean {
+function hasZeroMoneyAndXp(batch: CoalesceablePayload): boolean {
   return (
     batch.moneyDelta === 0 &&
     batch.expenseReported === 0 &&
+    (batch.maintenanceReported ?? 0) === 0 &&
     batch.xpDelta === 0 &&
-    isZeroTax(batch.taxReportedByClass) &&
+    isZeroTax(batch.taxReportedByClass)
+  );
+}
+
+/** 除了预算档位，批次里什么都没有。 */
+export function isEmptyBatchIgnoringBudget(batch: CoalesceableQueuedBatch): boolean {
+  return (
+    hasZeroMoneyAndXp(batch) &&
     !hasCompletionBlockingMetadata(batch) &&
     batch.changes.clearedForestTiles <= 0 &&
     !hasAnyCancelIds(batch.changes) &&
@@ -198,7 +206,12 @@ export function isCoalesceableCancelDraft(draft: CoalesceableBatchDraft): boolea
     return false;
   }
   if (hasBlockingMetadata(draft)) return false;
-  if (draft.xpDelta !== 0 || draft.expenseReported !== 0 || !isZeroTax(draft.taxReportedByClass)) {
+  if (
+    draft.xpDelta !== 0 ||
+    draft.expenseReported !== 0 ||
+    (draft.maintenanceReported ?? 0) !== 0 ||
+    !isZeroTax(draft.taxReportedByClass)
+  ) {
     return false;
   }
   return draft.changes.clearedForestTiles === 0 && draft.changes.constructionsUpsert.length === 0;
@@ -233,7 +246,12 @@ export function isSafeBudgetTargetBatch(
 }
 
 function hasOnlyConstructionMoney(batch: CoalesceableQueuedBatch): boolean {
-  return batch.xpDelta === 0 && isZeroTax(batch.taxReportedByClass) && !hasBlockingMetadata(batch);
+  return (
+    batch.xpDelta === 0 &&
+    (batch.maintenanceReported ?? 0) === 0 &&
+    isZeroTax(batch.taxReportedByClass) &&
+    !hasBlockingMetadata(batch)
+  );
 }
 
 /** 批次里是不是只有一次划分区。 */
@@ -264,10 +282,7 @@ export function isPureCompletionRefreshBatch(
 ): boolean {
   return (
     isSingleUnsentBatch(batch, progress) &&
-    batch.moneyDelta === 0 &&
-    batch.expenseReported === 0 &&
-    batch.xpDelta === 0 &&
-    isZeroTax(batch.taxReportedByClass) &&
+    hasZeroMoneyAndXp(batch) &&
     !hasCompletionBlockingMetadata(batch) &&
     batch.changes.clearedForestTiles === 0 &&
     !hasAnyCancelIds(batch.changes) &&

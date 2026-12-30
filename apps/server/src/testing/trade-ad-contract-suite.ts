@@ -1,78 +1,6 @@
 import { expect, it } from 'vitest';
-import type {
-  AdGrantDoc,
-  ExecuteFreeGrantTxResult,
-  OfflineClaimDoc,
-  RewardDoc,
-  TradeRepository,
-} from '../modules/trade/repository/trade-repository';
-
-export interface TradeAdContractHarness {
-  repo: TradeRepository;
-  seedPlayerAndCity(params: {
-    playerId: string;
-    cityId: string;
-    status?: 'active' | 'ending' | 'history';
-    syncSeq?: number;
-    mailVersion?: number;
-  }): void;
-  seedRewardAndMail(params: {
-    mailId: string;
-    playerId: string;
-    cityId: string;
-    level: number;
-    money: number;
-    claimedAt?: number | null;
-    doubled?: boolean;
-  }): void;
-  seedOfflineClaim(claim: OfflineClaimDoc): void;
-  getCreditCount(cityId: string): number;
-  getReward(mailId: string): RewardDoc | null;
-  getOfflineClaim(id: string): OfflineClaimDoc | null;
-  seedDoneCityEndJob(cityId: string): void;
-  getJobState(jobId: string): { state: string; payload: Record<string, unknown> } | null;
-}
-
-function makePendingGrant(overrides: Partial<AdGrantDoc> & { id: string }): AdGrantDoc {
-  return {
-    player_id: 'p1',
-    city_id: 'p1_1',
-    purpose: 'video_money',
-    target_id: 'p1_1',
-    state: 'pending',
-    transaction_id: null,
-    shown_at: 1_000,
-    verified_at: null,
-    executed_at: null,
-    result: null,
-    ...overrides,
-  };
-}
-
-function makeOfflineClaim(overrides: Partial<OfflineClaimDoc> = {}): OfflineClaimDoc {
-  const fromTime = 1_700_000_000_000;
-  return {
-    id: 'p1_1_1700000000000',
-    city_id: 'p1_1',
-    from_time: fromTime,
-    to_time: fromTime + 720 * 60_000,
-    cap_hours: 480,
-    extra_hours: 0,
-    tax_rate_by_class: {
-      residential: 'normal',
-      commercial: 'normal',
-      industrial: 'normal',
-      agricultural: 'normal',
-    },
-    tax_by_class: { residential: 48_000, commercial: 24_000, industrial: 12_000, agricultural: 0 },
-    maintenance: 10_000,
-    tolls_shown: 0,
-    doubled: false,
-    extended: false,
-    claimed_at: null,
-    ...overrides,
-  };
-}
+import { makePendingGrant, type TradeAdContractHarness } from './trade-ad-harness';
+import { registerTradeOfflineContractTests } from './trade-offline-contract-suite';
 
 async function runCreateAdGrantTest(h: TradeAdContractHarness): Promise<void> {
   const { repo } = h;
@@ -309,110 +237,6 @@ async function runDoubleLevelRewardTest(h: TradeAdContractHarness): Promise<void
   expect(h.getCreditCount('p1_2')).toBe(2);
 }
 
-function executedAmount(res: ExecuteFreeGrantTxResult): number {
-  return res.status === 'executed' ? (res.credit?.amount ?? 0) : 0;
-}
-
-async function runOfflineOrderPair(
-  h: TradeAdContractHarness,
-  claimId: string,
-  first: 'double_offline' | 'extend_offline',
-  second: 'double_offline' | 'extend_offline',
-): Promise<{ firstRes: ExecuteFreeGrantTxResult; secondRes: ExecuteFreeGrantTxResult }> {
-  h.seedPlayerAndCity({ playerId: 'p1', cityId: 'p1_1' });
-  h.seedOfflineClaim(makeOfflineClaim({ id: claimId, city_id: 'p1_1' }));
-  const firstRes = await h.repo.executeFreeGrantPurposeTransaction({
-    freeGrantId: `fg-${claimId}-1`,
-    purpose: first,
-    playerId: 'p1',
-    cityId: 'p1_1',
-    targetId: claimId,
-    nowMs: 10_000,
-    gameDate: 5,
-  });
-  const secondRes = await h.repo.executeFreeGrantPurposeTransaction({
-    freeGrantId: `fg-${claimId}-2`,
-    purpose: second,
-    playerId: 'p1',
-    cityId: 'p1_1',
-    targetId: claimId,
-    nowMs: 11_000,
-    gameDate: 5,
-  });
-  return { firstRes, secondRes };
-}
-
-async function runOfflineDoubleExtendTest(
-  createHarness: () => TradeAdContractHarness,
-): Promise<void> {
-  const hA = createHarness();
-  const orderA = await runOfflineOrderPair(hA, 'claim_a', 'double_offline', 'extend_offline');
-  expect(orderA.firstRes).toMatchObject({
-    status: 'executed',
-    offlineDoubled: true,
-    credit: { id: 'offline_double:claim_a', amount: 84_000 },
-  });
-  expect(orderA.secondRes).toMatchObject({
-    status: 'executed',
-    offlineExtended: true,
-    credit: { id: 'offline_extend:claim_a', amount: 84_000 },
-  });
-  expect(hA.getOfflineClaim('claim_a')).toMatchObject({
-    doubled: true,
-    extended: true,
-    extra_hours: 240,
-  });
-  expect(
-    await hA.repo.executeFreeGrantPurposeTransaction({
-      freeGrantId: 'fg-dup-d',
-      purpose: 'double_offline',
-      playerId: 'p1',
-      cityId: 'p1_1',
-      targetId: 'claim_a',
-      nowMs: 12_000,
-      gameDate: 5,
-    }),
-  ).toEqual({ status: 'already_consumed' });
-
-  const hB = createHarness();
-  const orderB = await runOfflineOrderPair(hB, 'claim_b', 'extend_offline', 'double_offline');
-  expect(orderB.firstRes).toMatchObject({
-    status: 'executed',
-    offlineExtended: true,
-    credit: { id: 'offline_extend:claim_b', amount: 42_000 },
-  });
-  expect(orderB.secondRes).toMatchObject({
-    status: 'executed',
-    offlineDoubled: true,
-    credit: { id: 'offline_double:claim_b', amount: 126_000 },
-  });
-  expect(executedAmount(orderA.firstRes) + executedAmount(orderA.secondRes)).toBe(168_000);
-  expect(executedAmount(orderB.firstRes) + executedAmount(orderB.secondRes)).toBe(168_000);
-}
-
-async function runOfflineShortExtendRejectTest(h: TradeAdContractHarness): Promise<void> {
-  h.seedPlayerAndCity({ playerId: 'p1', cityId: 'p1_1' });
-  const shortFrom = 1_700_000_000_000;
-  h.seedOfflineClaim(
-    makeOfflineClaim({
-      id: 'claim_short',
-      from_time: shortFrom,
-      to_time: shortFrom + 200 * 60_000,
-    }),
-  );
-  expect(
-    await h.repo.executeFreeGrantPurposeTransaction({
-      freeGrantId: 'fg-short',
-      purpose: 'extend_offline',
-      playerId: 'p1',
-      cityId: 'p1_1',
-      targetId: 'claim_short',
-      nowMs: 12_000,
-      gameDate: 5,
-    }),
-  ).toEqual({ status: 'invalid_target' });
-}
-
 async function runCancelVerifiedAndReplayQueryTest(h: TradeAdContractHarness): Promise<void> {
   h.seedPlayerAndCity({ playerId: 'p1', cityId: 'p1_1', mailVersion: 1 });
   h.seedRewardAndMail({
@@ -499,7 +323,7 @@ async function runAtomicEndCityAdGrantTest(h: TradeAdContractHarness): Promise<v
   });
 }
 
-/** Memory 与 CloudBase 双 trade 仓储共享契约测试集（覆盖激励视频、配额并发与 7 类入账防重）。 */
+/** Memory 与 CloudBase 双 trade 仓储共享契约测试集（覆盖激励视频、离线记录、配额并发与 7 类入账防重）。 */
 export function registerTradeAdContractTests(createHarness: () => TradeAdContractHarness): void {
   it('createAdGrant 自动作废同玩家旧 pending，不影响已确认记录与其他玩家', () =>
     runCreateAdGrantTest(createHarness()));
@@ -513,10 +337,7 @@ export function registerTradeAdContractTests(createHarness: () => TradeAdContrac
     runStaleVerifiedListTest(createHarness()));
   it('double_level_reward 单事务写入基础奖与翻倍奖并防重（覆盖 ad_grant 与 free_grant）', () =>
     runDoubleLevelRewardTest(createHarness()));
-  it('double_offline 与 extend_offline 先翻后延与先延后翻金额严格等价且防重', () =>
-    runOfflineDoubleExtendTest(createHarness));
-  it('extend_offline 离开不足 cap_hours 时拒绝延长', () =>
-    runOfflineShortExtendRejectTest(createHarness()));
+  registerTradeOfflineContractTests(createHarness);
   it('cancelVerifiedAdGrant 仅终结 verified 记录，且 findCreditsByCityAndSeqs / findMailById 精确回查', () =>
     runCancelVerifiedAndReplayQueryTest(createHarness()));
   it('end_city 单事务原子同写 job_queue 与 ad_grant（含重开 done 任务与拒绝 cancelled 凭据）', () =>

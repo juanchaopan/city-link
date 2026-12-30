@@ -3,6 +3,7 @@
 import { runGoldenBorderScenario } from './golden-border-case';
 import { runGoldenEconomyScenario } from './golden-economy-case';
 import { runGoldenMergeScenario } from './golden-merge-case';
+import { runGoldenOfflineCatchUpScenario } from './golden-offline-catch-up-case';
 import { runGoldenRailScenario } from './golden-rail-case';
 import { runGoldenSyncLinesScenario } from './golden-sync-lines-case';
 import { runGoldenTrafficScenario } from './golden-traffic-case';
@@ -26,4 +27,5 @@ export const GOLDEN_SCENARIOS: readonly GoldenScenario[] = [
   { name: 'case16_economy_bankruptcy_xp_unlocks_save_v6', run: runGoldenEconomyScenario },
   { name: 'case17_border_rules_connectivity_deadline', run: runGoldenBorderScenario },
   { name: 'case18_region_settlement_freight_save_v7', run: runGoldenTradeScenario },
+  { name: 'case19_offline_catch_up', run: runGoldenOfflineCatchUpScenario },
 ];

@@ -164,6 +164,15 @@ function collectHudDelta(rt: BuildHostRuntime, simSnap: ReadonlyRoadRenderSnapsh
   };
 }
 
+function isCityDisplayMoneyFrozen(state: BuildHostRuntime['cityState']): boolean {
+  if (state.displayMoneyFrozen) return true;
+  return (
+    state.displayMoney !== undefined &&
+    state.logicalMoney !== undefined &&
+    state.displayMoney !== state.logicalMoney
+  );
+}
+
 /** 把资金、人口、满意度、经验与净收入方向的变化记进城市状态，返回变了哪些。 */
 export function absorbHudDelta(
   rt: BuildHostRuntime,
@@ -171,10 +180,13 @@ export function absorbHudDelta(
 ): HudDelta {
   const delta = collectHudDelta(rt, simSnap);
   const { moneyFen, xp, xpTotal, ...rest } = delta;
+  const frozen = isCityDisplayMoneyFrozen(rt.cityState);
   const money =
     moneyFen === undefined
       ? {}
-      : { money: moneyFen, displayMoney: moneyFen, logicalMoney: moneyFen };
+      : frozen
+        ? { logicalMoney: moneyFen }
+        : { money: moneyFen, displayMoney: moneyFen, logicalMoney: moneyFen };
   const city =
     xp === undefined && xpTotal === undefined
       ? {}
@@ -282,13 +294,14 @@ function applyStepToMap(
   onSimChanged(simSnap, hasGameTimeStepped(stepRes));
 }
 
-/** 推进一帧模拟；画面定格或城还是空的时不推进。 */
+/** 推进一帧模拟；画面定格、城还是空的或离线补算中时不推进。 */
 export function stepSimForFrame(
   rt: BuildHostRuntime,
   nowMs: number,
   onSimChanged: SimChangedListener,
 ): void {
-  if (rt.frozenSim || !rt.syncedNonEmptySim) return;
+  const locked = (rt as Partial<BuildHostRuntime>).cityState?.cityInteractionLocked ?? false;
+  if (rt.frozenSim || !rt.syncedNonEmptySim || locked) return;
   rt.inStepFrame = true;
   let stepRes: SimStepResult;
   try {

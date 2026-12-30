@@ -766,6 +766,32 @@ function makeBootstrapCity(overrides: Partial<ActiveCityBootstrap> = {}): Active
   };
 }
 
+function makeOkSyncEnvelope(city: ActiveCityBootstrap) {
+  return {
+    ok: true,
+    requestId: 'r-sync',
+    data: {
+      serverTime: BASE_TIME,
+      syncSeq: city.syncSeq + 1,
+      adjustDelta: 0,
+      adjustPending: 0,
+      cityInbox: {
+        creditSeq: city.creditsApplied,
+        portsVersion: 0,
+        mailVersion: city.mailVersion ?? 0,
+        adjustFlag: false,
+        tollPending: 0,
+      },
+      newCredits: [],
+      adResults: [],
+      freeGrantRemaining: {},
+      gameDate: 1,
+      immediateOpResults: [],
+      syncIntervalSec: 120,
+    },
+  };
+}
+
 function makeEnterEnvelope(city: ActiveCityBootstrap, sessionId: string) {
   return {
     ok: true,
@@ -813,6 +839,9 @@ describe('经济/等级/站内信正确性回归测试', () => {
     const callGame = vi.fn((req: { action: string }) => {
       if (req.action === 'enter') {
         return Promise.resolve(makeEnterEnvelope(city, 'sess-loop'));
+      }
+      if (req.action === 'city.sync') {
+        return Promise.resolve(makeOkSyncEnvelope(city));
       }
       if (req.action === 'mail.list') {
         return Promise.resolve({
@@ -1114,6 +1143,16 @@ describe('经济/等级/站内信正确性回归测试', () => {
     const callGame = vi.fn((req: { action: string }) => {
       if (req.action === 'enter') {
         return Promise.resolve(makeEnterEnvelope(city, 'sess-err'));
+      }
+      if (req.action === 'city.sync') {
+        return Promise.resolve(makeOkSyncEnvelope(city));
+      }
+      if (req.action === 'border.list') {
+        return Promise.resolve({
+          ok: true,
+          requestId: 'r-border',
+          data: { serverTime: BASE_TIME, portsVersion: 0, runningPort: null, pairs: [] },
+        });
       }
       if (req.action === 'level.up') {
         return Promise.resolve({
@@ -1569,6 +1608,9 @@ describe('经济/等级/站内信正确性回归测试', () => {
     const callGame = vi.fn((req: { action: string }) => {
       if (req.action === 'enter') {
         return Promise.resolve(makeEnterEnvelope(newCity, 'sess-cross-claim'));
+      }
+      if (req.action === 'city.sync') {
+        return Promise.resolve(makeOkSyncEnvelope(newCity));
       }
       if (req.action === 'mail.list') {
         return Promise.resolve({

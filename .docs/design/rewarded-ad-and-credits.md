@@ -112,6 +112,7 @@ flowchart TB
 
 - 设 `offline_claim` 的基础四类税为 `tax_by_class`（总和 `baseTax`），离线实际经过游戏小时数为 `elapsedHours = floor((to_time - from_time) / 60_000)`，`cap_hours = 480`，延长增量上限 `extendCap = 240`（`BALANCE_CONFIG_V1.time.offlineExtendGameHours`）。
 - 可延长小时数 `extendHours = max(0, min(elapsedHours - cap_hours, extendCap))`；若 `extendHours <= 0`（离开不足 8 小时），拒绝 `extend_offline` 并返回 `BAD_REQUEST`。
+- 开始翻倍或延长时，记录必须是这座城市最近一张、还没收下的，否则返回 `AD_ALREADY_CONSUMED`（见 `offline-return.md` 第 3.1 节）。
 - 延长税 `extendTax` 按四类分别以整数分计算并求和：每类按 `floor(tax_by_class[c] * extendHours / cap_hours)`（若 `cap_hours > 0`，与建档时的折算税率及每小时均值严格同口径，无需另存额外浮点系数）。
 - 两种顺序结果一致：
   - 先翻倍后延长：`double_offline` 入账 `baseTax` → `extend_offline` 看到 `doubled === true` 入账 `extendTax × 2`，合计额外入账 `baseTax + 2 × extendTax`；
@@ -239,4 +240,4 @@ flowchart TB
    - 各触点 UI 单测：`A1/A1b` 换位置与 3 最近留位切回、`C1/B6a/B6b` 领钱与直接领取三态、`B4` 缺钱气泡补钱刷新、`D8` 工地加速、`H1` 升级奖励翻倍与 B5 触发；
    - Playwright Docker 视觉回归：对照定稿效果图验证 `B6a`、`B6b`、`A1b`、含真实金额的 `C1` 与 `B4` 补钱气泡。
 
-Last changed: #37 (2026-12-28)
+Last changed: #38 (2026-12-28)

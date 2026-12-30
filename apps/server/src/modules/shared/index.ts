@@ -31,4 +31,5 @@ export {
   toMailItem,
   type ServerMailDoc,
 } from './mail-helpers';
+export { isOfflineClaimOpen } from './offline-claim-helpers';
 export type { OpenidCipher } from './openid-crypto';

@@ -1,143 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { JobDoc } from '../../modules/ops/repository/ops-repository';
+import { FakeCloudDatabase } from '../../testing/fake-cloud-database';
 
-const opsState = vi.hoisted(() => ({
-  jobs: new Map<string, Record<string, unknown>>(),
-  switches: new Map<string, Record<string, unknown>>(),
-  mails: new Map<string, Record<string, unknown>>(),
-  notifyQuotas: new Map<string, Record<string, unknown>>(),
-  mailQueryMaxLimit: 1000,
-  subscribeSendSpy: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
-}));
-
-function matchesFieldCond(actual: unknown, expected: unknown): boolean {
-  if (typeof expected === 'object' && expected !== null && '$lte' in expected) {
-    const bound = (expected as { $lte: number }).$lte;
-    return typeof actual === 'number' && actual <= bound;
-  }
-  if (typeof expected === 'object' && expected !== null && '$in' in expected) {
-    return (expected as { $in: unknown[] }).$in.includes(actual);
-  }
-  return actual === expected;
-}
-
-function matchJobCondition(doc: Record<string, unknown>, cond: Record<string, unknown>): boolean {
-  for (const [k, v] of Object.entries(cond)) {
-    if (k === '$or' && Array.isArray(v)) {
-      if (!v.some((sub) => matchJobCondition(doc, sub as Record<string, unknown>))) return false;
-      continue;
-    }
-    if (!matchesFieldCond(doc[k], v)) return false;
-  }
-  return true;
-}
-
-function getStore(name: string): Map<string, Record<string, unknown>> {
-  if (name === 'ops_switch') return opsState.switches;
-  if (name === 'mail') return opsState.mails;
-  if (name === 'wx_notify_quota') return opsState.notifyQuotas;
-  return opsState.jobs;
-}
+const fake = new FakeCloudDatabase();
+const subscribeSendSpy = vi.fn<(...args: unknown[]) => Promise<unknown>>();
 
 vi.mock('wx-server-sdk', () => ({
   default: {
     DYNAMIC_CURRENT_ENV: 'current',
     init: vi.fn(),
     openapi: {
-      subscribeMessage: {
-        send: (...args: unknown[]) => opsState.subscribeSendSpy(...args),
-      },
+      subscribeMessage: { send: (...args: unknown[]) => subscribeSendSpy(...args) },
     },
-    database: () => ({
-      command: {
-        lte: (v: unknown) => ({ $lte: v }),
-        in: (v: readonly unknown[]) => ({ $in: v }),
-        or: (list: readonly Record<string, unknown>[]) => ({ $or: list }),
-      },
-      collection: (name: string) => ({
-        add: ({ data }: { data: Record<string, unknown> }) => {
-          const id = String(data._id);
-          if (getStore(name).has(id)) return Promise.reject(new Error('DOCUMENT_ID_EXIST'));
-          getStore(name).set(id, { ...data });
-          return Promise.resolve({ _id: id });
-        },
-        doc: (id: string) => ({
-          get: () => {
-            const doc = getStore(name).get(id);
-            if (!doc) return Promise.reject(new Error('document does not exist'));
-            return Promise.resolve({ data: { ...doc } });
-          },
-          set: ({ data }: { data: Record<string, unknown> }) => {
-            getStore(name).set(id, { _id: id, ...data });
-            return Promise.resolve({ stats: { updated: 1 } });
-          },
-        }),
-        where: (cond: Record<string, unknown>) => {
-          let orderField = 'updated_at';
-          let orderDir: 'asc' | 'desc' = 'asc';
-          let limitCount = 1000;
-          const query = {
-            orderBy: (field: string, order: 'asc' | 'desc') => {
-              orderField = field;
-              orderDir = order;
-              return query;
-            },
-            limit: (max: number) => {
-              limitCount = name === 'mail' ? Math.min(max, opsState.mailQueryMaxLimit) : max;
-              return query;
-            },
-            get: () => {
-              const items = Array.from(getStore(name).values())
-                .filter((d) => matchJobCondition(d, cond))
-                .sort((a, b) => {
-                  const diff = Number(a[orderField] ?? 0) - Number(b[orderField] ?? 0);
-                  return orderDir === 'desc' ? -diff : diff;
-                })
-                .slice(0, limitCount);
-              return Promise.resolve({ data: items.map((d) => ({ ...d })) });
-            },
-            update: ({ data }: { data: Record<string, unknown> }) => {
-              let updated = 0;
-              for (const doc of getStore(name).values()) {
-                if (matchJobCondition(doc, cond)) {
-                  Object.assign(doc, data);
-                  updated += 1;
-                }
-              }
-              return Promise.resolve({ stats: { updated } });
-            },
-          };
-          return query;
-        },
-      }),
-      runTransaction: async <T>(run: (tx: unknown) => Promise<T>): Promise<T> =>
-        run({
-          collection: (name: string) => ({
-            doc: (id: string) => ({
-              get: () => {
-                const doc = getStore(name).get(id);
-                if (!doc) return Promise.reject(new Error('document does not exist'));
-                return Promise.resolve({ data: { ...doc } });
-              },
-              update: ({ data }: { data: Record<string, unknown> }) => {
-                const doc = getStore(name).get(id);
-                if (doc) Object.assign(doc, data);
-                return Promise.resolve({ stats: { updated: doc ? 1 : 0 } });
-              },
-              set: ({ data }: { data: Record<string, unknown> }) => {
-                getStore(name).set(id, { _id: id, ...data });
-                return Promise.resolve({ stats: { updated: 1 } });
-              },
-            }),
-            add: ({ data }: { data: Record<string, unknown> }) => {
-              const id = String(data._id);
-              if (getStore(name).has(id)) return Promise.reject(new Error('DOCUMENT_ID_EXIST'));
-              getStore(name).set(id, { ...data });
-              return Promise.resolve({ _id: id });
-            },
-          }),
-        }),
-    }),
+    database: () => fake,
   },
 }));
 
@@ -166,16 +41,13 @@ function sampleJob(id: string): JobDoc {
 
 describe('云开发 ops 仓储', () => {
   beforeEach(() => {
-    opsState.jobs.clear();
-    opsState.switches.clear();
-    opsState.mails.clear();
-    opsState.notifyQuotas.clear();
-    opsState.mailQueryMaxLimit = 1000;
-    opsState.subscribeSendSpy.mockReset();
+    fake.reset();
+    subscribeSendSpy.mockReset();
   });
 
   it('幂等入队、支持失败退避 lease_until、跳过 excludeIds 并完成/重排任务', async () => {
     const repo = createCloudbaseJobQueueRepository();
+    const jobs = fake.table('job_queue');
     const first = await repo.enqueueJob(sampleJob('city_move_in_c1'));
     const dup = await repo.enqueueJob({ ...sampleJob('city_move_in_c1'), retries: 99 });
     expect(dup.retries).toBe(first.retries);
@@ -209,22 +81,22 @@ describe('云开发 ops 仓储', () => {
       updatedAt: 62_000,
     });
     const finalClaim = await repo.acquireNextJob('city_move_in', 'w3', 92_000, 62_000);
-    expect(finalClaim?.step).toBe(1);
+    expect(finalClaim).toMatchObject({ step: 1, payload: { left: 1 } });
 
     await repo.completeJob('city_move_in_c1', 'w3', 63_000);
-    expect(opsState.jobs.get('city_move_in_c1')?.state).toBe('done');
+    expect(jobs.get('city_move_in_c1')?.state).toBe('done');
 
-    // city_end 完成后若再次入队（如前次竞态空跑完成），重新打开为 pending
+    // city_end 完成后若再次入队（如前次竞态空跑完成），重新打开为 pending，任务内容整体换成这一次的
     await repo.enqueueJob({
       ...sampleJob('city_end_c2'),
       kind: 'city_end',
       key: 'c2',
-      payload: { cityId: 'c2', endReason: 'border_deadline' },
+      payload: { cityId: 'c2', endReason: 'border_deadline', remainingCount: 3 },
     });
     const endClaim = await repo.acquireNextJob('city_end', 'w4', 99_000, 64_000);
     expect(endClaim?.id).toBe('city_end_c2');
     await repo.completeJob('city_end_c2', 'w4', 65_000);
-    expect(opsState.jobs.get('city_end_c2')?.state).toBe('done');
+    expect(jobs.get('city_end_c2')?.state).toBe('done');
     const reopened = await repo.enqueueJob({
       ...sampleJob('city_end_c2'),
       kind: 'city_end',
@@ -275,6 +147,7 @@ describe('云开发 ops 仓储', () => {
 
   it('mail 仓储支持幂等建信、分栏查询防截断早期 pending、严格校验归属的批量已读', async () => {
     const repo = createCloudbaseMailRepository();
+    const mails = fake.table('mail');
     const pendingMail = {
       id: 'level_reward_p1_2',
       player_id: 'p1',
@@ -311,21 +184,21 @@ describe('云开发 ops 仓储', () => {
     await expect(repo.markMailsRead('p2', ['notice_1'], 5_000, 9_000)).rejects.toMatchObject({
       code: 'NOT_FOUND',
     });
-    expect(opsState.mails.get('notice_1')?.read_at).toBeNull();
+    expect(mails.get('notice_1')?.read_at).toBeNull();
 
     const updated = await repo.markMailsRead('p1', ['notice_1', 'level_reward_p1_2'], 5_000, 9_000);
     expect(updated.sort()).toEqual(['level_reward_p1_2', 'notice_1']);
-    expect(opsState.mails.get('notice_1')?.expires_at).toBe(9_000);
-    expect(opsState.mails.get('level_reward_p1_2')?.expires_at).toBeNull();
+    expect(mails.get('notice_1')?.expires_at).toBe(9_000);
+    expect(mails.get('level_reward_p1_2')?.expires_at).toBeNull();
 
     // 重复标记本人已读信 -> 不抛错，返回空数组
     expect(await repo.markMailsRead('p1', ['notice_1'], 6_000, 10_000)).toEqual([]);
 
-    // 120 封较新 notice 信在单路查询限 100 条下，分两路按 category 查询仍完整拉回早期 pending 信
-    opsState.mailQueryMaxLimit = 100;
-    for (let i = 0; i < 120; i += 1) {
-      await repo.createMailIdempotent({
-        id: `notice_flood_${String(i)}`,
+    // 较新的 notice 信比单路查询的上限 1000 条还多时，分两路按 category 查询仍完整拉回早期 pending 信
+    for (let i = 0; i < 1_020; i += 1) {
+      const id = `notice_flood_${String(i)}`;
+      mails.set(id, {
+        _id: id,
         player_id: 'p1',
         city_id: null,
         category: 'notice',
@@ -343,6 +216,7 @@ describe('云开发 ops 仓储', () => {
 
   it('wx_notify_quota 仅存 openid_enc、单事务原子预占跨模板限额、归零与失败清 openid_enc，WeChatSubscribeSender 暴露 isConfigured', async () => {
     const quotaRepo = createCloudbaseNotifyQuotaRepository();
+    const quotas = fake.table('wx_notify_quota');
     const added1 = await quotaRepo.incrementQuotas({
       playerId: 'p1',
       counts: { border_deadline: 1, bankrupt_deadline: 1 },
@@ -355,7 +229,8 @@ describe('云开发 ops 仓储', () => {
       openid_enc: 'v1:enc_p1',
     });
     // 绝不落库明文 openid 字段
-    expect(opsState.notifyQuotas.get('p1_border_deadline')?.openid).toBeUndefined();
+    expect(quotas.get('p1_border_deadline')).toBeDefined();
+    expect(quotas.get('p1_border_deadline')).not.toHaveProperty('openid');
 
     // 仅剩 1 次且要求 minRemaining=2（第 1/3 天保护）-> 预占拒绝
     expect(
@@ -377,7 +252,7 @@ describe('云开发 ops 仓储', () => {
       nowMs: 3_000,
     });
     expect(claimed).toEqual({ claimed: true, openidEnc: 'v1:enc_p1', remainingAfter: 0 });
-    expect(opsState.notifyQuotas.get('p1_border_deadline')).toMatchObject({
+    expect(quotas.get('p1_border_deadline')).toMatchObject({
       remaining: 0,
       last_sent_beijing_date: '20260510',
       openid_enc: null,
@@ -416,44 +291,28 @@ describe('云开发 ops 仓储', () => {
     delete process.env.WX_SUBSCRIBE_TMPL_BORDER;
     const sender = createCloudbaseWeChatSubscribeSender();
     expect(sender.isConfigured('border_deadline')).toBe(false);
-    const skipped = await sender.send({
+    const message = {
       playerId: 'p1',
       openid: 'wx_openid_1',
       template: 'border_deadline',
       title: '线头提醒',
       detail: '还有 1 天',
       deadlineAt: 5_000,
-    });
-    expect(skipped).toMatchObject({ ok: true, skipped: true });
-    expect(opsState.subscribeSendSpy).not.toHaveBeenCalled();
+    } as const;
+    expect(await sender.send(message)).toMatchObject({ ok: true, skipped: true });
+    expect(subscribeSendSpy).not.toHaveBeenCalled();
 
     // 配置模板 ID 后 isConfigured=true 并调用 openapi.subscribeMessage.send；失败时返回 { ok: false }
     process.env.WX_SUBSCRIBE_TMPL_BORDER = 'tmpl_border_1';
     expect(sender.isConfigured('border_deadline')).toBe(true);
-    opsState.subscribeSendSpy.mockResolvedValueOnce({ errCode: 0 });
-    const okRes = await sender.send({
-      playerId: 'p1',
-      openid: 'wx_openid_1',
-      template: 'border_deadline',
-      title: '线头提醒',
-      detail: '还有 1 天',
-      deadlineAt: 5_000,
-    });
-    expect(okRes).toEqual({ ok: true });
-    expect(opsState.subscribeSendSpy).toHaveBeenCalledWith(
+    subscribeSendSpy.mockResolvedValueOnce({ errCode: 0 });
+    expect(await sender.send(message)).toEqual({ ok: true });
+    expect(subscribeSendSpy).toHaveBeenCalledWith(
       expect.objectContaining({ touser: 'wx_openid_1', templateId: 'tmpl_border_1' }),
     );
 
-    opsState.subscribeSendSpy.mockRejectedValueOnce(new Error('43101 user refuse'));
-    const failRes = await sender.send({
-      playerId: 'p1',
-      openid: 'wx_openid_1',
-      template: 'border_deadline',
-      title: '线头提醒',
-      detail: '还有 1 天',
-      deadlineAt: 5_000,
-    });
-    expect(failRes).toMatchObject({ ok: false, error: '43101 user refuse' });
+    subscribeSendSpy.mockRejectedValueOnce(new Error('43101 user refuse'));
+    expect(await sender.send(message)).toMatchObject({ ok: false, error: '43101 user refuse' });
 
     if (prevBorderEnv === undefined) delete process.env.WX_SUBSCRIBE_TMPL_BORDER;
     else process.env.WX_SUBSCRIBE_TMPL_BORDER = prevBorderEnv;

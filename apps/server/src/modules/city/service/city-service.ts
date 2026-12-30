@@ -16,6 +16,7 @@ import {
   type LevelUpResult,
   type MaintenanceStatus,
   type NameStatus,
+  type OfflineClaimSummary,
   type SessionResumeResult,
   type TaxByClass,
 } from '@city-link/protocol';
@@ -92,6 +93,8 @@ export type EnterCityOutcome =
       city: ActiveCityBootstrap;
       verifiedTaxByClass?: TaxByClass;
       verifiedHoursMilli?: number;
+      /** 最近一张还没收下的离线记录，没有就不带。 */
+      offlineClaim?: OfflineClaimSummary;
     }
   | { kind: 'city_ended'; endedCity: EndedCitySummary };
 
@@ -186,6 +189,15 @@ async function loadBootstrapForCity(
     inbox?.mail_version ?? 0,
     inbox?.ports_version ?? 0,
   );
+}
+
+/** 取响应里要带回的离线记录；要在中断补做之后调用，不然记录可能还没有建好。 */
+async function loadOpenOfflineClaimField(
+  deps: Pick<CityServiceDependencies, 'trade'>,
+  city: CityDoc,
+): Promise<{ offlineClaim?: OfflineClaimSummary }> {
+  const offlineClaim = await deps.trade.findOpenOfflineClaim(city.last_offline_claim_id);
+  return offlineClaim ? { offlineClaim } : {};
 }
 
 type TakeoverCityOutcome =
@@ -423,13 +435,17 @@ async function executeEnterCityBootstrap(
     const taken = await takeoverAndRecoverActiveCity(deps, player.city_id);
     if (taken.ok) {
       await ensureMoveInEnqueuedIfFresh(deps.ops, taken.city);
-      const bootstrap = await loadBootstrapForCity(deps, taken.city);
+      const [bootstrap, offlineClaimField] = await Promise.all([
+        loadBootstrapForCity(deps, taken.city),
+        loadOpenOfflineClaimField(deps, taken.city),
+      ]);
       return {
         kind: 'active_city',
         sessionId: taken.sessionId,
         city: bootstrap,
         verifiedTaxByClass: { ...taken.city.verified_tax_by_class },
         verifiedHoursMilli: taken.city.verified_hours_milli,
+        ...offlineClaimField,
       };
     }
     if (taken.endedCity) {
@@ -465,8 +481,17 @@ async function resumeExistingSession(
     }
   }
   const nowMs = deps.now();
-  await deps.repository.updateCitySessionAt(city.id, nowMs);
-  return { serverTime: nowMs, sessionId: city.session_id, syncIntervalSec, maintenance };
+  const [offlineClaimField] = await Promise.all([
+    loadOpenOfflineClaimField(deps, city),
+    deps.repository.updateCitySessionAt(city.id, nowMs),
+  ]);
+  return {
+    serverTime: nowMs,
+    sessionId: city.session_id,
+    syncIntervalSec,
+    maintenance,
+    ...offlineClaimField,
+  };
 }
 
 async function executeResumeSession(
@@ -498,13 +523,17 @@ async function executeResumeSession(
   if (!taken.ok) {
     throw new AppError('CITY_ENDED', '城市已结束');
   }
-  const bootstrap = await loadBootstrapForCity(deps, taken.city);
+  const [bootstrap, offlineClaimField] = await Promise.all([
+    loadBootstrapForCity(deps, taken.city),
+    loadOpenOfflineClaimField(deps, taken.city),
+  ]);
   return {
     serverTime: taken.nowMs,
     sessionId: taken.sessionId,
     city: bootstrap,
     syncIntervalSec,
     maintenance,
+    ...offlineClaimField,
   };
 }
 
@@ -740,6 +769,7 @@ async function resolveCityAdInfo(
     verifiedTaxByClass: { ...city.verified_tax_by_class },
     verifiedHoursMilli: city.verified_hours_milli,
     isEndingOrEnded: city.status !== 'active',
+    lastOfflineClaimId: city.last_offline_claim_id ?? null,
   };
 }
 

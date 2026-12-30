@@ -492,7 +492,7 @@ export function computeMaxTaxByClass(params: MaxTaxByClassParams): TaxByClass {
 export function capReportedTax(
   reported: TaxByClass,
   maxTax: TaxByClass,
-  clips: ClipCollector,
+  clips: Pick<ClipCollector, 'add'>,
 ): { capped: TaxByClass; cappedTotal: number; clippedTax: number } {
   const capOne = (rep: number, maxVal: number, reason: SyncClipReason): number => {
     if (rep > maxVal) {
@@ -546,7 +546,7 @@ export function verifyXpDelta(
     levelIdx: number;
     config: BalanceConfig;
   },
-  clips: ClipCollector,
+  clips: Pick<ClipCollector, 'add'>,
 ): { minXpDelta: number; maxXpDelta: number; verifiedXpDelta: number; clippedXp: number } {
   const { config, onlineHoursMilli } = params;
   const endMoney = params.nextMoney ?? params.cityMoney;

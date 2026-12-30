@@ -41,12 +41,15 @@ export interface CityScreenLayers {
   readonly backdrop: Graphics;
   readonly mapLayer: Container;
   readonly hudLayer: Container;
+  readonly offlineCatchUpLayer: Container;
   readonly populationViewLayer: Container;
   readonly serviceViewLayer: Container;
   readonly economyViewLayer: Container;
   readonly trafficFlowLayer: Container;
   readonly adPendingFxLayer: Container;
+  readonly offlineCollectFxLayer: Container;
   readonly ritualLayer: Container;
+  readonly offlineCardLayer: Container;
 }
 
 /** F7 货运叠加层缓存签名：未变时跳过重建与 setFreightViewModel。 */
@@ -97,6 +100,10 @@ export interface CityScreenRuntime {
   lastC3SummaryKey: string;
   lastC4SummaryKey: string;
   freightOverlayCache: FreightOverlayCacheKey | null;
+  onOfflineGateChanged?: () => void;
+  isOfflineMoneyRollActive?: () => boolean;
+  isOfflineInteractionLocked?: () => boolean;
+  isOfflineMapInputBlocked?: () => boolean;
 }
 
 /** 数据视图和车流去向的控制器都要用到的东西。 */
@@ -205,11 +212,14 @@ export function createCityScreenLayers(metrics: UiLayoutMetrics): CityScreenLaye
       .fill(tokens.color.mapBackdrop),
     mapLayer: createLayer('city-map-layer'),
     hudLayer: createLayer('city-hud-layer'),
+    offlineCatchUpLayer: createLayer('city-offline-catchup-layer'),
     populationViewLayer: createLayer('city-population-view-layer'),
     serviceViewLayer: createLayer('city-service-view-layer'),
     economyViewLayer: createLayer('city-economy-view-layer'),
     trafficFlowLayer: createLayer('city-traffic-flow-layer'),
     adPendingFxLayer: createLayer('city-ad-pending-fx-layer'),
+    offlineCollectFxLayer: createLayer('city-offline-collect-fx-layer'),
     ritualLayer: createLayer('city-level-up-ritual-layer'),
+    offlineCardLayer: createLayer('city-offline-card-layer'),
   };
 }

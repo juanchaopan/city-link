@@ -16,14 +16,11 @@ import type { PlayerDoc } from '../../identity';
 import {
   AppError,
   BEIJING_OFFSET_MS,
-  computeOfflineExtendHours,
   DEFAULT_FREE_GRANT_LIMITS,
   isAppError,
   LIMITED_AD_GRANT_PURPOSES,
   MAIL_RETENTION_MS,
-  parseValidConstructionId,
   toMailItem,
-  type IdGenerator,
   type LimitedAdPurposeKey,
 } from '../../shared';
 import type {
@@ -36,6 +33,14 @@ import type {
   VerifyAdGrantByCallbackInput,
   VerifyAdGrantResult,
 } from '../repository/trade-repository';
+import {
+  requireActiveCityInfo,
+  resolveAdTarget,
+  type ResolvedTarget,
+  type TradeAdCityInfo,
+  type TradeAdOpsPort,
+  type TradeAdServiceDeps,
+} from './trade-ad-target';
 
 const STALE_VERIFIED_AD_GRANT_AGE_MS = 120_000;
 const STALE_VERIFIED_AD_GRANT_BATCH_LIMIT = 20;
@@ -51,71 +56,6 @@ const ZERO_TAX_BY_CLASS: TaxByClass = {
 /** 判断 ad_grant 事务失败状态是否属于永久不可执行（需终结为 cancelled 以免队头阻塞）。 */
 export function isPermanentAdTxFailure(status: ExecuteAdGrantTxResult['status']): boolean {
   return status === 'already_consumed' || status === 'city_ended' || status === 'invalid_target';
-}
-
-/** `trade` 激励视频服务查询城市状态所需的只读摘要。 */
-export interface TradeAdCityInfo {
-  id: string;
-  playerId: string;
-  status: 'active' | 'ending' | 'history';
-  level: number;
-  gameDate: number;
-  verifiedTaxByClass: TaxByClass;
-  verifiedHoursMilli: number;
-  isEndingOrEnded: boolean;
-}
-
-/** `trade` 访问 `city` 模块的窄端口接口。 */
-export interface TradeAdCityPort {
-  getCityAdInfo(cityId: string): Promise<TradeAdCityInfo | null>;
-  findLatestHistoryCityName?(playerId: string): Promise<string | null>;
-  hasActiveConstruction?(cityId: string, constructionId: number): Promise<boolean>;
-  getPlayerMailVersion?(cityId: string | null): Promise<number>;
-}
-
-/** `trade` 访问 `world` 模块的窄端口接口。 */
-export interface TradeAdWorldPort {
-  previewSlot?(input: {
-    player: PlayerDoc;
-    newPlayerPaused: boolean;
-    previousCityName: string | null;
-  }): Promise<SlotPreviewResult>;
-  rerollSlot(input: {
-    player: PlayerDoc;
-    currentSlotId: string;
-    newPlayerPaused: boolean;
-    previousCityName: string | null;
-    viaAdGrantId?: string | null;
-    isNewCity: boolean;
-    deferHoldLimit?: boolean;
-  }): Promise<SlotPreviewResult>;
-  finalizeRerollHoldLimit?(playerId: string): Promise<void>;
-  releaseSlotOfferHold?(playerId: string, slotId: string, offerId: string): Promise<void>;
-}
-
-/** `trade` 访问 `ops` 广告开关与任务入队的窄端口接口。 */
-export interface TradeAdOpsPort {
-  getAdMode(): Promise<AdMode>;
-  isAdFreeGrantEnabled(): Promise<boolean>;
-  getAdFreeGrantLimits(): Promise<Record<LimitedAdPurposeKey, number>>;
-  getAdDisabledPurposes(): Promise<AdGrantPurpose[]>;
-  isNewPlayerPaused(): Promise<boolean>;
-  enqueueCityEndJob(cityId: string, endReason: string): Promise<unknown>;
-}
-
-/** `trade` 访问 `identity` 模块的窄端口接口（供 tick 2 分钟兜底查询玩家信息）。 */
-export interface TradeAdIdentityPort {
-  findPlayerById(playerId: string): Promise<PlayerDoc | null>;
-}
-
-export interface TradeAdServiceDeps {
-  repository: TradeRepository;
-  now: () => number;
-  generateId?: IdGenerator;
-  adCity?: TradeAdCityPort;
-  adWorld?: TradeAdWorldPort;
-  adOps?: TradeAdOpsPort;
-  adIdentity?: TradeAdIdentityPort;
 }
 
 export interface GetAdRuntimeInput {
@@ -169,16 +109,6 @@ interface AdOpsSnapshot {
   freeGrantEnabled: boolean;
   limits: Record<LimitedAdPurposeKey, number>;
   disabledPurposes: AdGrantPurpose[];
-}
-
-interface ResolvedTarget {
-  cityId: string;
-  targetId: string;
-  gameDate: number;
-  level?: number;
-  verifiedTaxByClass?: TaxByClass;
-  verifiedHoursMilli?: number;
-  videoMoneyAmount?: number;
 }
 
 interface ExecutionOutputFields {
@@ -251,184 +181,6 @@ function assertPurposeEnabled(purpose: AdGrantPurpose, disabled: readonly AdGran
   if (disabled.includes(purpose)) {
     throw new AppError('AD_DISABLED', '该激励视频触点暂不可用');
   }
-}
-
-async function requireActiveCityInfo(
-  deps: TradeAdServiceDeps,
-  playerId: string,
-  cityId: string | null | undefined,
-): Promise<TradeAdCityInfo> {
-  if (!cityId) {
-    throw new AppError('CITY_ENDED', '当前没有在用城市');
-  }
-  if (!deps.adCity) {
-    throw new AppError('INTERNAL', '城市查询服务未配置');
-  }
-  const info = await deps.adCity.getCityAdInfo(cityId);
-  if (info?.playerId !== playerId) {
-    throw new AppError('NOT_FOUND', '目标城市不存在');
-  }
-  if (info.isEndingOrEnded || info.status !== 'active') {
-    throw new AppError('CITY_ENDED', '城市已结束');
-  }
-  return info;
-}
-
-async function validateSpeedupTarget(
-  deps: TradeAdServiceDeps,
-  cityInfo: TradeAdCityInfo,
-  targetId: string | undefined,
-): Promise<ResolvedTarget> {
-  const constructionId = parseValidConstructionId(targetId ?? '');
-  if (constructionId === null) {
-    throw new AppError('BAD_REQUEST', '工地编号无效');
-  }
-  if (deps.adCity?.hasActiveConstruction) {
-    const active = await deps.adCity.hasActiveConstruction(cityInfo.id, constructionId);
-    if (!active) {
-      throw new AppError('AD_GRANT_NOT_FOUND', '目标工地不存在或已取消');
-    }
-  }
-  return {
-    cityId: cityInfo.id,
-    targetId: String(constructionId),
-    gameDate: cityInfo.gameDate,
-    level: cityInfo.level,
-    verifiedTaxByClass: cityInfo.verifiedTaxByClass,
-    verifiedHoursMilli: cityInfo.verifiedHoursMilli,
-  };
-}
-
-function assertOfflineClaimEligible(
-  purpose: 'double_offline' | 'extend_offline',
-  claim: {
-    doubled: boolean;
-    extended: boolean;
-    from_time: number;
-    to_time: number;
-    cap_hours: number;
-  },
-): void {
-  if (purpose === 'double_offline') {
-    if (claim.doubled) throw new AppError('AD_ALREADY_CONSUMED', '该离线收益已完成翻倍');
-    return;
-  }
-  if (claim.extended) {
-    throw new AppError('AD_ALREADY_CONSUMED', '该离线收益已完成延长');
-  }
-  if (computeOfflineExtendHours(claim) <= 0) {
-    throw new AppError('BAD_REQUEST', '离线时长未超过基础上限，无需延长');
-  }
-}
-
-async function validateOfflineTarget(
-  deps: TradeAdServiceDeps,
-  purpose: 'double_offline' | 'extend_offline',
-  cityInfo: TradeAdCityInfo,
-  targetId: string | undefined,
-): Promise<ResolvedTarget> {
-  const claimId = targetId?.trim() ?? '';
-  if (!claimId) throw new AppError('BAD_REQUEST', '离线收益记录编号不能为空');
-  const claim = await deps.repository.findOfflineClaimById(claimId);
-  if (claim?.city_id !== cityInfo.id) {
-    throw new AppError('NOT_FOUND', '离线收益记录不存在');
-  }
-  assertOfflineClaimEligible(purpose, claim);
-  return {
-    cityId: cityInfo.id,
-    targetId: claim.id,
-    gameDate: cityInfo.gameDate,
-    level: cityInfo.level,
-    verifiedTaxByClass: cityInfo.verifiedTaxByClass,
-    verifiedHoursMilli: cityInfo.verifiedHoursMilli,
-  };
-}
-
-async function validateLevelRewardTarget(
-  deps: TradeAdServiceDeps,
-  player: PlayerDoc,
-  targetId: string | undefined,
-): Promise<ResolvedTarget> {
-  const mailId = targetId?.trim() ?? '';
-  if (!mailId) throw new AppError('BAD_REQUEST', '升级奖励编号不能为空');
-  const reward = await deps.repository.findRewardByMailId(mailId);
-  if (reward?.player_id !== player.id) {
-    throw new AppError('NOT_FOUND', '升级奖励不存在');
-  }
-  if (reward.claimed_at !== null || reward.doubled) {
-    throw new AppError('AD_ALREADY_CONSUMED', '该升级奖励已领取或已翻倍');
-  }
-  const cityInfo = await requireActiveCityInfo(deps, player.id, player.city_id);
-  return {
-    cityId: cityInfo.id,
-    targetId: mailId,
-    gameDate: cityInfo.gameDate,
-    level: cityInfo.level,
-    verifiedTaxByClass: cityInfo.verifiedTaxByClass,
-    verifiedHoursMilli: cityInfo.verifiedHoursMilli,
-  };
-}
-
-async function validateRerollTarget(
-  deps: TradeAdServiceDeps,
-  player: PlayerDoc,
-  targetId: string | undefined,
-): Promise<ResolvedTarget> {
-  if (player.city_id !== null) {
-    throw new AppError('SYNC_CONFLICT', '当前已有在用城市，无法换位置');
-  }
-  const isNewCity = player.city_count > 0;
-  if (!isNewCity && deps.adOps && (await deps.adOps.isNewPlayerPaused())) {
-    throw new AppError('NEW_PLAYER_PAUSED', '新玩家暂缓进入');
-  }
-  return { cityId: '', targetId: targetId?.trim() ?? '', gameDate: 0 };
-}
-
-function nonEmptyOrDefault(raw: string | undefined, fallback: string): string {
-  const trimmed = raw?.trim() ?? '';
-  return trimmed.length > 0 ? trimmed : fallback;
-}
-
-async function resolveCityBoundTarget(
-  deps: TradeAdServiceDeps,
-  cityInfo: TradeAdCityInfo,
-  purpose: Exclude<AdGrantPurpose, 'reroll_slot' | 'double_level_reward'>,
-  targetId: string | undefined,
-): Promise<ResolvedTarget> {
-  if (purpose === 'speed_up_construction') {
-    return validateSpeedupTarget(deps, cityInfo, targetId);
-  }
-  if (purpose === 'double_offline' || purpose === 'extend_offline') {
-    return validateOfflineTarget(deps, purpose, cityInfo, targetId);
-  }
-  const base: ResolvedTarget = {
-    cityId: cityInfo.id,
-    targetId: nonEmptyOrDefault(targetId, cityInfo.id),
-    gameDate: cityInfo.gameDate,
-    level: cityInfo.level,
-    verifiedTaxByClass: cityInfo.verifiedTaxByClass,
-    verifiedHoursMilli: cityInfo.verifiedHoursMilli,
-  };
-  if (purpose === 'video_money') {
-    base.videoMoneyAmount = computeVideoMoneyAmount(
-      cityInfo.verifiedTaxByClass,
-      cityInfo.verifiedHoursMilli,
-      cityInfo.level,
-    );
-  }
-  return base;
-}
-
-async function validateAndResolveTarget(
-  deps: TradeAdServiceDeps,
-  params: { player: PlayerDoc; purpose: AdGrantPurpose; cityId?: string; targetId?: string },
-): Promise<ResolvedTarget> {
-  const { player, purpose, targetId } = params;
-  if (purpose === 'reroll_slot') return validateRerollTarget(deps, player, targetId);
-  if (purpose === 'double_level_reward') return validateLevelRewardTarget(deps, player, targetId);
-
-  const cityInfo = await requireActiveCityInfo(deps, player.id, params.cityId ?? player.city_id);
-  return resolveCityBoundTarget(deps, cityInfo, purpose, targetId);
 }
 
 /** 计算各限次用途当日剩余次数。 */
@@ -544,11 +296,12 @@ export async function executeBeginAd(
   const ops = await loadAdOpsSnapshot(deps.adOps);
   assertPurposeEnabled(input.purpose, ops.disabledPurposes);
 
-  const resolved = await validateAndResolveTarget(deps, {
+  const resolved = await resolveAdTarget(deps, {
     player: input.player,
     purpose: input.purpose,
     cityId: input.cityId,
     targetId: input.targetId,
+    onlyOpenClaim: true,
   });
   const doc: AdGrantDoc = {
     id: nextAdId(deps),
@@ -863,16 +616,18 @@ async function rerollSlotWithQuota(
   return { slotPreview, claimedFreeId: claimed.doc.id };
 }
 
+interface AdGrantExecutionParams {
+  player: PlayerDoc;
+  grant: AdGrantDoc;
+  requireState: 'verified' | 'pending';
+  consumeQuota: boolean;
+  limits: Readonly<Record<LimitedAdPurposeKey, number>>;
+  nowMs: number;
+}
+
 async function executeAdGrantReroll(
   deps: TradeAdServiceDeps,
-  params: {
-    player: PlayerDoc;
-    grant: AdGrantDoc;
-    requireState: 'verified' | 'pending';
-    consumeQuota: boolean;
-    limits: Readonly<Record<LimitedAdPurposeKey, number>>;
-    nowMs: number;
-  },
+  params: AdGrantExecutionParams,
 ): Promise<AdExecutionOutcome> {
   const { player, grant, requireState, consumeQuota, limits, nowMs } = params;
   const { slotPreview, claimedFreeId } = await rerollSlotWithQuota(deps, {
@@ -920,12 +675,7 @@ async function executeAdGrantReroll(
 
 async function executeAdGrantEndCity(
   deps: TradeAdServiceDeps,
-  params: {
-    player: PlayerDoc;
-    grant: AdGrantDoc;
-    requireState: 'verified' | 'pending';
-    nowMs: number;
-  },
+  params: AdGrantExecutionParams,
 ): Promise<AdExecutionOutcome> {
   const cityInfo = await requireActiveCityInfo(deps, params.player.id, params.grant.city_id);
   const outcome = await deps.repository.executeAdGrantTransaction({
@@ -964,21 +714,15 @@ function buildStandardAdOutcome(
 
 async function claimStandardAdQuotaIfNeeded(
   deps: TradeAdServiceDeps,
-  params: {
-    playerId: string;
-    grant: AdGrantDoc;
-    resolved: ResolvedTarget;
-    consumeQuota: boolean;
-    limits: Readonly<Record<LimitedAdPurposeKey, number>>;
-    nowMs: number;
-  },
+  params: AdGrantExecutionParams,
+  resolved: ResolvedTarget,
 ): Promise<string | null> {
   if (!params.consumeQuota || params.grant.purpose === 'end_city') return null;
   const claimed = await deps.repository.claimFreeGrantSlot({
-    playerId: params.playerId,
-    cityId: params.resolved.cityId,
+    playerId: params.player.id,
+    cityId: resolved.cityId,
     purpose: params.grant.purpose,
-    targetId: params.resolved.targetId,
+    targetId: resolved.targetId,
     date: formatBeijingDate(params.nowMs),
     limit: params.limits[params.grant.purpose],
   });
@@ -990,30 +734,17 @@ async function claimStandardAdQuotaIfNeeded(
 
 async function executeAdGrantStandard(
   deps: TradeAdServiceDeps,
-  params: {
-    player: PlayerDoc;
-    grant: AdGrantDoc;
-    requireState: 'verified' | 'pending';
-    consumeQuota: boolean;
-    limits: Readonly<Record<LimitedAdPurposeKey, number>>;
-    nowMs: number;
-  },
+  params: AdGrantExecutionParams,
 ): Promise<AdExecutionOutcome> {
-  const { player, grant, requireState, consumeQuota, limits, nowMs } = params;
-  const resolved = await validateAndResolveTarget(deps, {
+  const { player, grant, requireState, nowMs } = params;
+  const resolved = await resolveAdTarget(deps, {
     player,
     purpose: grant.purpose,
     cityId: grant.city_id || undefined,
     targetId: grant.target_id,
+    onlyOpenClaim: false,
   });
-  const claimedFreeId = await claimStandardAdQuotaIfNeeded(deps, {
-    playerId: player.id,
-    grant,
-    resolved,
-    consumeQuota,
-    limits,
-    nowMs,
-  });
+  const claimedFreeId = await claimStandardAdQuotaIfNeeded(deps, params, resolved);
 
   let outcome: ExecuteAdGrantTxResult;
   try {
@@ -1045,14 +776,7 @@ async function executeAdGrantStandard(
 
 async function executeAdGrantByPurpose(
   deps: TradeAdServiceDeps,
-  params: {
-    player: PlayerDoc;
-    grant: AdGrantDoc;
-    requireState: 'verified' | 'pending';
-    consumeQuota: boolean;
-    limits: Readonly<Record<LimitedAdPurposeKey, number>>;
-    nowMs: number;
-  },
+  params: AdGrantExecutionParams,
 ): Promise<AdExecutionOutcome> {
   if (params.grant.purpose === 'reroll_slot') {
     return executeAdGrantReroll(deps, params);
@@ -1065,15 +789,7 @@ async function executeAdGrantByPurpose(
 
 async function executeGrantWithRaceReplay(
   deps: TradeAdServiceDeps,
-  params: {
-    player: PlayerDoc;
-    grant: AdGrantDoc;
-    requireState: 'verified' | 'pending';
-    consumeQuota: boolean;
-    limits: Readonly<Record<LimitedAdPurposeKey, number>>;
-    nowMs: number;
-    allowExecutedReplay: boolean;
-  },
+  params: AdGrantExecutionParams & { allowExecutedReplay: boolean },
 ): Promise<AdExecutionOutcome> {
   try {
     return await executeAdGrantByPurpose(deps, params);
@@ -1339,11 +1055,12 @@ export async function executeFreeClaimAd(
     throw new AppError('AD_DISABLED', '直接领取开关已关闭');
   }
 
-  const resolved = await validateAndResolveTarget(deps, {
+  const resolved = await resolveAdTarget(deps, {
     player: input.player,
     purpose: input.purpose,
     cityId: input.cityId,
     targetId: input.targetId,
+    onlyOpenClaim: true,
   });
   const { freeGrantId, fields } = await dispatchFreeClaimPurpose(deps, {
     player: input.player,

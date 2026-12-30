@@ -1,10 +1,4 @@
-import type {
-  BudgetByService,
-  CitySyncResult,
-  SyncChanges,
-  TaxByClass,
-  TaxRateByClass,
-} from '@city-link/protocol';
+import type { CitySyncResult, SyncChanges } from '@city-link/protocol';
 import type { KeyValueStorage } from '../platform/types';
 import {
   type GameClient,
@@ -12,10 +6,23 @@ import {
   type SyncCityInput,
   toGameClientError,
 } from './game-client';
+import {
+  carriesMoney,
+  gatherAccruals,
+  mergeAccrual,
+  mergeLateAccrual,
+  type SyncAccrual,
+} from './sync-accrual';
 import { type QueuedSyncBatch, splitSyncBatch, type SyncBatchDraft } from './sync-batch-split';
 import { applyPoliciesToSafeTail } from './sync-coalesce-finalize';
 import { coalesceCancelDraftWithQueue } from './sync-queue-coalesce';
 
+export {
+  isLateAccrualIgnored,
+  type LateAccrualCheckContext,
+  sumTaxByClass,
+  type SyncAccrual,
+} from './sync-accrual';
 export {
   type QueuedSyncBatch,
   splitSyncBatch,
@@ -65,17 +72,15 @@ export interface SyncQueueState {
 
 export interface SyncQueue {
   enqueue(draft: SyncBatchDraft): readonly QueuedSyncBatch[];
-  attachTaxToHeadBatch(tax: {
-    readonly moneyDelta: number;
-    readonly taxReportedByClass: TaxByClass;
-    readonly expenseReported?: number;
-    readonly xpDelta?: number;
-    readonly budgetByService?: BudgetByService;
-    readonly taxByClass?: TaxRateByClass;
-  }): boolean;
+  attachTaxToHeadBatch(
+    tax: SyncAccrual,
+    options?: { readonly allowMergeIntoAttempted?: boolean },
+  ): boolean;
+  gatherPendingAccruals(options?: { readonly allowMergeIntoAttempted?: boolean }): void;
   flush(): Promise<void>;
   resetBackoffAndFlush(): Promise<void>;
   getPendingBatches(): readonly QueuedSyncBatch[];
+  getBatchFirstAttemptedAtMs(batchId: string): number | null;
   getState(): SyncQueueState;
   cancelRetry(): void;
   clear(): void;
@@ -137,6 +142,31 @@ function persistQueue(
   storage.set(storageKey, JSON.stringify(queue));
 }
 
+function pickOptionalSyncFields(
+  batch: QueuedSyncBatch,
+): Partial<
+  Pick<
+    SyncCityInput,
+    | 'maintenanceReported'
+    | 'budgetByService'
+    | 'taxByClass'
+    | 'saveHeader'
+    | 'baselineRebuild'
+    | 'immediateOps'
+  >
+> {
+  const rawMaint = batch.maintenanceReported ?? 0;
+  const maintenanceReported = rawMaint > 0 ? Math.min(rawMaint, batch.expenseReported) : undefined;
+  return {
+    ...(maintenanceReported !== undefined ? { maintenanceReported } : {}),
+    ...(batch.budgetByService ? { budgetByService: batch.budgetByService } : {}),
+    ...(batch.taxByClass ? { taxByClass: batch.taxByClass } : {}),
+    ...(batch.saveHeader ? { saveHeader: batch.saveHeader } : {}),
+    ...(batch.baselineRebuild ? { baselineRebuild: batch.baselineRebuild } : {}),
+    ...(batch.immediateOps ? { immediateOps: batch.immediateOps } : {}),
+  };
+}
+
 export function buildSyncInput(
   cityId: string,
   batch: QueuedSyncBatch,
@@ -160,11 +190,7 @@ export function buildSyncInput(
       : Math.max(batch.creditsApplied, ctx.creditsApplied),
     changes: batch.changes,
     summaryReport: batch.summaryReport,
-    ...(batch.budgetByService ? { budgetByService: batch.budgetByService } : {}),
-    ...(batch.taxByClass ? { taxByClass: batch.taxByClass } : {}),
-    ...(batch.saveHeader ? { saveHeader: batch.saveHeader } : {}),
-    ...(batch.baselineRebuild ? { baselineRebuild: batch.baselineRebuild } : {}),
-    ...(batch.immediateOps ? { immediateOps: batch.immediateOps } : {}),
+    ...pickOptionalSyncFields(batch),
   };
 }
 
@@ -183,6 +209,7 @@ interface SyncQueueRuntime {
   queue: QueuedSyncBatch[];
   inFlightBatchId: string | null;
   readonly attemptedBatchIds: Set<string>;
+  readonly sessionFirstAttemptAtMs: Map<string, number>;
   activeFlush: Promise<void> | null;
   retryTimer: unknown;
   retryAttempt: number;
@@ -249,68 +276,72 @@ function completeHeadBatch(
   head: QueuedSyncBatch,
   result: CitySyncResult,
 ): void {
-  rt.attemptedBatchIds.delete(head.batchId);
-  if (rt.queue[0]?.batchId === head.batchId) {
+  const latestHead = rt.queue[0]?.batchId === head.batchId ? rt.queue[0] : head;
+  rt.attemptedBatchIds.delete(latestHead.batchId);
+  if (rt.queue[0]?.batchId === latestHead.batchId) {
     rt.queue = rt.queue.slice(1);
     persistQueue(rt.options.storage, rt.storageKey, rt.queue);
   }
   rt.retryAttempt = 0;
   clearQueueRetryTimer(rt);
-  rt.options.onBatchSuccess?.(result, head);
+  try {
+    rt.options.onBatchSuccess?.(result, latestHead);
+  } finally {
+    rt.sessionFirstAttemptAtMs.delete(latestHead.batchId);
+  }
   emitQueueState(rt);
 }
 
-function isBatchSafeForTaxAttach(rt: SyncQueueRuntime, batch: QueuedSyncBatch): boolean {
+function isBatchUnsent(rt: SyncQueueRuntime, batch: QueuedSyncBatch): boolean {
   return (
-    batch.partIndex === batch.partCount &&
     batch.batchId !== rt.inFlightBatchId &&
-    !rt.attemptedBatchIds.has(batch.batchId) &&
-    !batch.baselineRebuild
+    !batch.attempted &&
+    !rt.attemptedBatchIds.has(batch.batchId)
   );
 }
 
-function mergeTaxIntoBatch(
-  target: QueuedSyncBatch,
-  tax: {
-    readonly moneyDelta: number;
-    readonly taxReportedByClass: TaxByClass;
-    readonly expenseReported?: number;
-    readonly xpDelta?: number;
-  },
-): QueuedSyncBatch {
-  return {
-    ...target,
-    moneyDelta: target.moneyDelta + tax.moneyDelta,
-    expenseReported: target.expenseReported + (tax.expenseReported ?? 0),
-    xpDelta: target.xpDelta + (tax.xpDelta ?? 0),
-    taxReportedByClass: {
-      residential: target.taxReportedByClass.residential + tax.taxReportedByClass.residential,
-      commercial: target.taxReportedByClass.commercial + tax.taxReportedByClass.commercial,
-      industrial: target.taxReportedByClass.industrial + tax.taxReportedByClass.industrial,
-      agricultural: target.taxReportedByClass.agricultural + tax.taxReportedByClass.agricultural,
-    },
-  };
+function markHeadBatchAttempted(rt: SyncQueueRuntime, head: QueuedSyncBatch): QueuedSyncBatch {
+  if (!rt.sessionFirstAttemptAtMs.has(head.batchId)) {
+    rt.sessionFirstAttemptAtMs.set(head.batchId, rt.now());
+  }
+  rt.attemptedBatchIds.add(head.batchId);
+  if (head.attempted) return head;
+  const marked: QueuedSyncBatch = { ...head, attempted: true };
+  if (rt.queue[0]?.batchId === head.batchId) {
+    rt.queue = [marked, ...rt.queue.slice(1)];
+    persistQueue(rt.options.storage, rt.storageKey, rt.queue);
+  }
+  return marked;
+}
+
+function isBatchSafeForTaxAttach(rt: SyncQueueRuntime, batch: QueuedSyncBatch): boolean {
+  return carriesMoney(batch) && isBatchUnsent(rt, batch);
+}
+
+function findAttachHeadIndex(
+  rt: SyncQueueRuntime,
+  isSafe: (batch: QueuedSyncBatch) => boolean,
+  allowMergeIntoAttempted?: boolean,
+): number {
+  if (!allowMergeIntoAttempted) return rt.queue.findIndex(isSafe);
+  return rt.queue.findIndex((batch) => carriesMoney(batch) && batch.batchId !== rt.inFlightBatchId);
 }
 
 function attachTaxToHeadBatchInRuntime(
   rt: SyncQueueRuntime,
-  tax: {
-    readonly moneyDelta: number;
-    readonly taxReportedByClass: TaxByClass;
-    readonly expenseReported?: number;
-    readonly xpDelta?: number;
-    readonly budgetByService?: BudgetByService;
-    readonly taxByClass?: TaxRateByClass;
-  },
+  tax: SyncAccrual,
+  options?: { readonly allowMergeIntoAttempted?: boolean },
 ): boolean {
   if (rt.disposed || rt.queue.length === 0) return false;
   const isSafe = (batch: QueuedSyncBatch): boolean => isBatchSafeForTaxAttach(rt, batch);
-  const headIdx = rt.queue.findIndex(isSafe);
+  const headIdx = findAttachHeadIndex(rt, isSafe, options?.allowMergeIntoAttempted);
   const headTarget = headIdx >= 0 ? rt.queue[headIdx] : undefined;
   if (!headTarget) return false;
 
   const nextQueue = rt.queue.slice();
-  nextQueue[headIdx] = mergeTaxIntoBatch(headTarget, tax);
+  nextQueue[headIdx] = isBatchUnsent(rt, headTarget)
+    ? mergeAccrual(headTarget, tax)
+    : mergeLateAccrual(headTarget, tax);
   if (tax.budgetByService || tax.taxByClass) {
     const applied = applyPoliciesToSafeTail(nextQueue, tax, isSafe);
     if (!applied.attached) return false;
@@ -322,6 +353,21 @@ function attachTaxToHeadBatchInRuntime(
   return true;
 }
 
+function gatherPendingAccrualsInRuntime(
+  rt: SyncQueueRuntime,
+  options?: { readonly allowMergeIntoAttempted?: boolean },
+): void {
+  if (rt.disposed || rt.queue.length < 2) return;
+  const gathered = gatherAccruals(rt.queue, (batch) => isBatchUnsent(rt, batch), {
+    ...options,
+    isInFlight: (batch) => batch.batchId === rt.inFlightBatchId,
+  });
+  const changed = gathered.some((batch, idx) => batch !== rt.queue[idx]);
+  if (!changed) return;
+  rt.queue = gathered;
+  persistQueue(rt.options.storage, rt.storageKey, rt.queue);
+}
+
 async function drainSyncQueue(rt: SyncQueueRuntime, onTriggerFlush: () => void): Promise<void> {
   while (!isQueueDisposed(rt) && rt.queue.length > 0) {
     const ctx = rt.options.getContext();
@@ -331,12 +377,14 @@ async function drainSyncQueue(rt: SyncQueueRuntime, onTriggerFlush: () => void):
 
     try {
       rt.inFlightBatchId = head.batchId;
-      rt.attemptedBatchIds.add(head.batchId);
-      const result = await rt.options.client.syncCity(buildSyncInput(rt.options.cityId, head, ctx));
+      const markedHead = markHeadBatchAttempted(rt, head);
+      const result = await rt.options.client.syncCity(
+        buildSyncInput(rt.options.cityId, markedHead, ctx),
+      );
       rt.inFlightBatchId = null;
       if (isQueueDisposed(rt)) return;
       if (rt.generation !== batchGeneration) continue;
-      completeHeadBatch(rt, head, result);
+      completeHeadBatch(rt, markedHead, result);
     } catch (rawError) {
       rt.inFlightBatchId = null;
       if (isQueueDisposed(rt)) return;
@@ -351,6 +399,10 @@ function createRuntime(options: SyncQueueOptions): SyncQueueRuntime {
   const storageKey = buildSyncQueueStorageKey(options.cityId);
   const now = options.now ?? (() => Date.now());
   let seqCounter = 0;
+  const persistedQueue = loadPersistedQueue(options.storage, storageKey);
+  const attemptedBatchIds = new Set(
+    persistedQueue.filter((batch) => batch.attempted === true).map((batch) => batch.batchId),
+  );
 
   return {
     options,
@@ -370,9 +422,10 @@ function createRuntime(options: SyncQueueOptions): SyncQueueRuntime {
         seqCounter += 1;
         return `b_${String(now())}_${String(seqCounter)}`;
       }),
-    queue: loadPersistedQueue(options.storage, storageKey),
+    queue: persistedQueue,
     inFlightBatchId: null,
-    attemptedBatchIds: new Set<string>(),
+    attemptedBatchIds,
+    sessionFirstAttemptAtMs: new Map<string, number>(),
     activeFlush: null,
     retryTimer: null,
     retryAttempt: 0,
@@ -441,7 +494,10 @@ export function createSyncQueue(options: SyncQueueOptions): SyncQueue {
 
   return {
     enqueue: (draft) => enqueueDraftToRuntime(rt, draft),
-    attachTaxToHeadBatch: (tax) => attachTaxToHeadBatchInRuntime(rt, tax),
+    attachTaxToHeadBatch: (tax, opts) => attachTaxToHeadBatchInRuntime(rt, tax, opts),
+    gatherPendingAccruals: (opts) => {
+      gatherPendingAccrualsInRuntime(rt, opts);
+    },
     flush,
     resetBackoffAndFlush() {
       clearQueueRetryTimer(rt);
@@ -449,6 +505,7 @@ export function createSyncQueue(options: SyncQueueOptions): SyncQueue {
       return flush();
     },
     getPendingBatches: () => rt.queue.slice(),
+    getBatchFirstAttemptedAtMs: (batchId) => rt.sessionFirstAttemptAtMs.get(batchId) ?? null,
     getState: () => getQueueState(rt),
     cancelRetry() {
       clearQueueRetryTimer(rt);
@@ -458,6 +515,7 @@ export function createSyncQueue(options: SyncQueueOptions): SyncQueue {
       clearQueueRetryTimer(rt);
       rt.retryAttempt = 0;
       rt.attemptedBatchIds.clear();
+      rt.sessionFirstAttemptAtMs.clear();
       rt.queue = [];
       persistQueue(options.storage, rt.storageKey, rt.queue);
       emitQueueState(rt);

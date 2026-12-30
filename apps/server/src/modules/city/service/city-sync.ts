@@ -11,7 +11,6 @@ import {
   type ImmediateOpReasonCode,
   type ImmediateOpStatus,
   type MaintenanceStatus,
-  type OfflineClaimSummary,
   type PendingCredit,
   type RegionResultSummary,
   type SyncChanges,
@@ -21,20 +20,19 @@ import {
 import {
   BALANCE_CONFIG_V1,
   buildBaselineChangesFromSave,
-  calculateOfflineClaim,
   capDisplayXp,
+  clampInt,
   computeSaveHash,
   decodeCitySave,
   deriveMaxSaleCapsFromHistory,
   encodeVerifiedState,
-  evaluateBankruptcyTransition,
-  getBankruptcyRedline,
   recordRegionResultIntoSaleCapHistory,
+  resolveSyncWindow,
   updateXpLevelMilestones,
   VERIFIED_DATA_VERSION,
   verifyBaselineRebuild,
   verifySyncBatch,
-  type BankruptcyTransitionResult,
+  verifyXpDelta,
   type CityMetaForVerify,
   type SimTerrainView,
   type SyncAuditClip,
@@ -45,7 +43,7 @@ import {
 import type { PlayerDoc } from '../../identity';
 import { AppError, type IdGenerator } from '../../shared';
 import type { TerrainService } from '../../terrain';
-import type { OfflineClaimDraft, RegionResultCityEntry, TradeService } from '../../trade';
+import type { RegionResultCityEntry, TradeService } from '../../trade';
 import type { SlotDoc } from '../../world';
 import type {
   BorderExpiryGuard,
@@ -54,8 +52,10 @@ import type {
   CityInboxDoc,
   CitySnapshotDoc,
   CitySummaryDoc,
+  DepartureState,
   LastBatchImmediateOpRecord,
   LastBatchResult,
+  StampCitySyncInput,
   VerifiedDataStorage,
 } from '../repository/city-repository';
 import {
@@ -85,11 +85,19 @@ import {
 } from './city-sync-border-tiles';
 import { changesNeedTerrain, hasBaselineChangesData } from './city-sync-changes';
 import {
+  buildPartProgress,
+  resolveDepartureState,
+  resolveStampedSaveMoney,
+  settleSyncMoney,
+  toResponseOfflineClaim,
+  type SyncMoneySettlement,
+} from './city-sync-offline';
+import {
   clearPendingFlagOnEndedCity,
   executePostCommitWrites,
   loadVerifiedStateOrEmpty,
   recoverPendingPostCommit,
-  type PlannedTollTransfer,
+  recoverPendingPostCommitWithStatus,
   type PostCommitDeps,
 } from './city-sync-postcommit';
 import type { SlotClimateCache, TerrainViewCache } from './terrain-cache';
@@ -121,7 +129,8 @@ export interface SyncCityInput {
 interface ComputedSyncBatch {
   nextVerifiedState: VerifiedCityState;
   adjustDelta: number;
-  nextMoney: number;
+  /** 核对完这批收支以后的资金，还没有扣离线维护费。 */
+  verifiedMoney: number;
   nextXp: number;
   nextXpTotal: number;
   nextXpLevelAt: number[];
@@ -129,21 +138,18 @@ interface ComputedSyncBatch {
   nextVerifiedTaxByClass: TaxByClass;
   nextVerifiedHoursMilli: number;
   effectiveTaxByClass: TaxRateByClass;
-  isOfflineGap: boolean;
   audit: SyncAuditClip;
 }
 
 interface SyncPlan {
   batch: ComputedSyncBatch;
-  bankruptcy: BankruptcyTransitionResult;
+  settlement: SyncMoneySettlement;
   effectiveBudgetByService: BudgetByService;
   gameDate: number;
-  offlineClaimDraft: OfflineClaimDraft | null;
   plannedImmediateOps: LastBatchImmediateOpRecord[];
   plannedRecheckMutations: PlannedBorderRecheckMutation[];
   cityEndReason: string | null;
   expiredBorderPort: BorderExpiryGuard | null;
-  plannedTollTransfer: PlannedTollTransfer | null;
   hasVerifiedAdGrants: boolean;
   regionResult: RegionResultSummary | null;
   plannedSummary: CitySummaryDoc | null;
@@ -177,22 +183,6 @@ function toProtocolInbox(inbox: CityInboxDoc | null): CityInbox {
     mailVersion: inbox.mail_version,
     adjustFlag: inbox.adjust_flag,
     tollPending: inbox.toll_pending,
-  };
-}
-
-function draftToOfflineClaimSummary(draft: OfflineClaimDraft | null): OfflineClaimSummary | null {
-  if (!draft) return null;
-  return {
-    id: draft.id,
-    fromTime: draft.from_time,
-    toTime: draft.to_time,
-    capHours: draft.cap_hours,
-    extraHours: draft.extra_hours,
-    taxByClass: draft.tax_by_class,
-    maintenance: draft.maintenance,
-    tollsShown: draft.tolls_shown,
-    doubled: false,
-    extended: false,
   };
 }
 
@@ -413,31 +403,19 @@ async function loadTerrainViewIfNeeded(
   return terrainCache.getOrLoad(terrainFileId, (fileId) => terrainService.getTerrainFile(fileId));
 }
 
-interface BaselineRebuildBatchParams {
+interface BatchVerificationParams {
   deps: SyncCityDeps;
   borderCache: SyncAttemptBorderCache;
   city: CityDoc;
-  player: PlayerDoc;
   inbox: CityInboxDoc | null;
   ourSlot: SlotDoc | null;
   cityClimate: Climate | undefined;
   effectiveBudgetByService: BudgetByService;
+  player: PlayerDoc;
   request: CitySyncRequest;
   prevVerified: VerifiedCityState;
+  departure: DepartureState;
   serverNow: number;
-}
-
-function computeIsOfflineGap(
-  lastSyncAt: number,
-  serverNow: number,
-  playerKind: PlayerDoc['kind'],
-): { elapsedSec: number; isOfflineGap: boolean } {
-  const offlineThresholdSec =
-    playerKind === 'bot'
-      ? BALANCE_CONFIG_V1.time.offlineThresholdBotSec
-      : BALANCE_CONFIG_V1.time.offlineThresholdHumanSec;
-  const elapsedSec = Math.max(0, Math.floor((serverNow - lastSyncAt) / 1_000));
-  return { elapsedSec, isOfflineGap: elapsedSec > offlineThresholdSec };
 }
 
 function sumCreditsAfterSeq(credits: readonly PendingCredit[], afterSeq: number): number {
@@ -450,44 +428,98 @@ function sumCreditsAfterSeq(credits: readonly PendingCredit[], afterSeq: number)
   return total;
 }
 
+function verifyBaselineOfflineXp(params: {
+  base: BatchVerificationParams;
+  rebuildRes: Extract<ReturnType<typeof verifyBaselineRebuild>, { ok: true }>;
+  unappliedCredits: readonly PendingCredit[];
+  nextCreditsApplied: number;
+}): { xpDelta: number; audit: SyncAuditClip } {
+  const { city, player, request, departure, serverNow } = params.base;
+  const window = resolveSyncWindow({
+    lastSyncAt: city.last_sync_at,
+    serverNow,
+    isBot: player.kind === 'bot',
+    partIndex: request.partIndex,
+    partCount: request.partCount,
+  });
+  if (!window.isOfflineGap || request.xpDelta <= 0) {
+    return { xpDelta: 0, audit: params.rebuildRes.audit };
+  }
+  const reasonsSet = new Set(params.rebuildRes.audit.reasons);
+  const newlyAppliedCredits = params.unappliedCredits.filter(
+    (credit) => credit.seq > city.credits_applied && credit.seq <= params.nextCreditsApplied,
+  );
+  const xpRes = verifyXpDelta(
+    {
+      reportedXpDelta: request.xpDelta,
+      totalPopulation: Math.max(
+        departure.population,
+        params.rebuildRes.verifiedState.totals.totalPopulation,
+      ),
+      cityMoney: departure.money,
+      nextMoney: departure.money,
+      onlineHoursMilli: window.xpHoursMilli,
+      cappedTotalTax: 0,
+      newlyAppliedCredits,
+      levelIdx: clampInt(city.level - 1, 0, 9),
+      config: BALANCE_CONFIG_V1,
+    },
+    { add: (reason) => reasonsSet.add(reason) },
+  );
+  const reasons = [...reasonsSet];
+  return {
+    xpDelta: xpRes.verifiedXpDelta,
+    audit: {
+      ...params.rebuildRes.audit,
+      clipped: params.rebuildRes.audit.clipped || reasons.length > 0,
+      reasons,
+      clippedXp: params.rebuildRes.audit.clippedXp + xpRes.clippedXp,
+    },
+  };
+}
+
 function toBaselineComputedBatch(
-  city: CityDoc,
-  player: PlayerDoc,
+  base: BatchVerificationParams,
   rebuildRes: Extract<ReturnType<typeof verifyBaselineRebuild>, { ok: true }>,
   unappliedCredits: readonly PendingCredit[],
-  serverNow: number,
 ): ComputedSyncBatch {
-  const { isOfflineGap } = computeIsOfflineGap(city.last_sync_at, serverNow, player.kind);
+  const { city, serverNow } = base;
   const rawMoney = rebuildRes.expectedMoneyAfterCredits;
   const maxAllowedBankruptMoney =
     city.money + sumCreditsAfterSeq(unappliedCredits, city.credits_applied);
   const clampBankruptMoney =
     city.bankrupt_since !== null &&
     (city.save_seq < city.sync_seq || rawMoney > maxAllowedBankruptMoney);
-  const nextMoney = clampBankruptMoney ? Math.min(rawMoney, maxAllowedBankruptMoney) : rawMoney;
-  const adjustDelta = nextMoney - rawMoney;
+  const verifiedMoney = clampBankruptMoney ? Math.min(rawMoney, maxAllowedBankruptMoney) : rawMoney;
+  const adjustDelta = verifiedMoney - rawMoney;
   const nextCreditsApplied =
     city.bankrupt_since !== null
       ? Math.max(rebuildRes.creditsApplied, city.credits_applied)
       : rebuildRes.creditsApplied;
+  const { xpDelta, audit } = verifyBaselineOfflineXp({
+    base,
+    rebuildRes,
+    unappliedCredits,
+    nextCreditsApplied,
+  });
+  const nextXpTotal = city.xp_total + xpDelta;
   return {
     nextVerifiedState: rebuildRes.verifiedState,
     adjustDelta,
-    nextMoney,
-    nextXp: capDisplayXp(city.xp_total, city.level),
-    nextXpTotal: city.xp_total,
-    nextXpLevelAt: updateXpLevelMilestones(city.xp_level_at ?? [], city.xp_total, serverNow),
+    verifiedMoney,
+    nextXp: capDisplayXp(nextXpTotal, city.level),
+    nextXpTotal,
+    nextXpLevelAt: updateXpLevelMilestones(city.xp_level_at ?? [], nextXpTotal, serverNow),
     nextCreditsApplied,
     nextVerifiedTaxByClass: city.verified_tax_by_class,
     nextVerifiedHoursMilli: city.verified_hours_milli,
     effectiveTaxByClass: { ...city.tax_by_class },
-    isOfflineGap,
-    audit: rebuildRes.audit,
+    audit,
   };
 }
 
 async function loadBaselineRebuildAuxInputs(params: {
-  base: BaselineRebuildBatchParams;
+  base: BatchVerificationParams;
   fullChanges: SyncChanges;
   rebuildCreditsApplied: number;
   trustedCreditsApplied: number | undefined;
@@ -531,7 +563,7 @@ async function loadBaselineRebuildAuxInputs(params: {
 }
 
 async function computeBaselineRebuildBatch(
-  params: BaselineRebuildBatchParams,
+  params: BatchVerificationParams,
 ): Promise<ComputedSyncBatch> {
   const { deps, city, request, prevVerified, serverNow } = params;
   const { rebuild, expectedSaveHash } = assertBaselineRebuildPreconditions(city, request);
@@ -574,27 +606,7 @@ async function computeBaselineRebuildBatch(
   if (!rebuildRes.ok) {
     throw new AppError('BAD_REQUEST', rebuildRes.reason);
   }
-  return toBaselineComputedBatch(
-    city,
-    params.player,
-    rebuildRes,
-    aux.creditsCtx.unappliedCredits,
-    serverNow,
-  );
-}
-
-interface BatchVerificationParams {
-  deps: SyncCityDeps;
-  borderCache: SyncAttemptBorderCache;
-  city: CityDoc;
-  inbox: CityInboxDoc | null;
-  ourSlot: SlotDoc | null;
-  cityClimate: Climate | undefined;
-  effectiveBudgetByService: BudgetByService;
-  player: PlayerDoc;
-  request: CitySyncRequest;
-  prevVerified: VerifiedCityState;
-  serverNow: number;
+  return toBaselineComputedBatch(params, rebuildRes, aux.creditsCtx.unappliedCredits);
 }
 
 async function loadBatchVerifyInputs(params: BatchVerificationParams, nextCreditsApplied: number) {
@@ -667,13 +679,14 @@ function runSyncBatchVerify(
     readonly allowedBorderStationTiles: ReadonlySet<number> | undefined;
   },
 ): ComputedSyncBatch {
-  const { city, player, request, prevVerified, serverNow } = params;
+  const { city, player, request, prevVerified, departure, serverNow } = params;
   const needClimate = request.changes.objectsUpsert.length > 0 && params.cityClimate !== undefined;
   const verifyRes = verifySyncBatch({
     verifiedState: { ...prevVerified, syncSeq: city.sync_seq },
     cityMeta: buildCityMeta(city, player, params.effectiveBudgetByService),
     request,
     serverNow,
+    departure,
     newlyAppliedCredits: loaded.newlyAppliedCredits,
     adSpeedupsByConstructionId: loaded.adSpeedups,
     serverCancelledConstructionIds: loaded.serverCancelledConstructionIds,
@@ -691,7 +704,7 @@ function runSyncBatchVerify(
   return {
     nextVerifiedState: verifyRes.nextVerifiedState,
     adjustDelta: verifyRes.adjustDelta,
-    nextMoney: verifyRes.nextMoney,
+    verifiedMoney: verifyRes.nextMoney,
     nextXp: capDisplayXp(nextXpTotal, city.level),
     nextXpTotal,
     nextXpLevelAt: updateXpLevelMilestones(city.xp_level_at ?? [], nextXpTotal, serverNow),
@@ -699,7 +712,6 @@ function runSyncBatchVerify(
     nextVerifiedTaxByClass: verifyRes.nextVerifiedTaxByClass,
     nextVerifiedHoursMilli: verifyRes.nextVerifiedHoursMilli,
     effectiveTaxByClass: verifyRes.effectiveTaxByClass,
-    isOfflineGap: verifyRes.isOfflineGap,
     audit: verifyRes.audit,
   };
 }
@@ -727,43 +739,6 @@ async function computeBatchVerification(
         allowedBorderRailTiles,
         allowedBorderStationTiles,
       }),
-  };
-}
-
-function buildOfflineClaimDraftIfEligible(params: {
-  city: CityDoc;
-  player: PlayerDoc;
-  prevVerified: VerifiedCityState;
-  isOfflineGap: boolean;
-  isBaselineRebuild: boolean;
-  gameDate: number;
-  serverNow: number;
-}): OfflineClaimDraft | null {
-  if (params.isBaselineRebuild || !params.isOfflineGap) return null;
-  const calc = calculateOfflineClaim({
-    cityId: params.city.id,
-    fromTime: params.city.last_sync_at,
-    toTime: params.serverNow,
-    isBot: params.player.kind === 'bot',
-    taxRateByClass: params.city.tax_by_class,
-    verifiedTaxByClass: params.city.verified_tax_by_class,
-    verifiedHoursMilli: params.city.verified_hours_milli,
-    hourlyMaintenanceFloor: params.prevVerified.totals.hourlyMaintenanceFloor,
-  });
-  if (!calc) return null;
-  return {
-    id: calc.claim.id,
-    city_id: params.city.id,
-    from_time: calc.claim.fromTime,
-    to_time: calc.claim.toTime,
-    cap_hours: calc.claim.capHours,
-    extra_hours: calc.claim.extraHours,
-    tax_rate_by_class: params.city.tax_by_class,
-    tax_by_class: calc.claim.taxByClass,
-    maintenance: calc.claim.maintenance,
-    tolls_shown: calc.claim.tollsShown,
-    total_tax: calc.totalTax,
-    game_date: params.gameDate,
   };
 }
 
@@ -1006,57 +981,6 @@ function shouldRunFullBorderRecheck(params: {
   return hasXpMilestoneChanged(city.xp_level_at ?? [], nextXpLevelAt);
 }
 
-function resolveBankruptcyClockRef(city: CityDoc): number {
-  return Math.max(city.last_sync_at, city.last_batch_result?.intermediateStampedAt ?? 0);
-}
-
-function evaluateCityBankruptcy(
-  city: CityDoc,
-  player: PlayerDoc,
-  request: CitySyncRequest,
-  batch: ComputedSyncBatch,
-  serverNow: number,
-): BankruptcyTransitionResult {
-  const isIntermediatePart = request.partIndex < request.partCount;
-  const redline = getBankruptcyRedline(city.level);
-  if (isIntermediatePart) {
-    if (city.bankrupt_since === null) {
-      return {
-        redline,
-        inProtection: false,
-        bankruptSince: null,
-        bankruptDeadline: null,
-        bankruptOnlineLeftSec: null,
-        shouldEndCity: false,
-        event: 'none',
-      };
-    }
-    if (batch.nextMoney > redline) {
-      return {
-        redline,
-        inProtection: true,
-        bankruptSince: city.bankrupt_since,
-        bankruptDeadline: city.bankrupt_deadline,
-        bankruptOnlineLeftSec: city.bankrupt_online_left ?? null,
-        shouldEndCity: false,
-        event: 'none',
-      };
-    }
-  }
-  const clockRef = resolveBankruptcyClockRef(city);
-  const { elapsedSec, isOfflineGap } = computeIsOfflineGap(clockRef, serverNow, player.kind);
-  return evaluateBankruptcyTransition({
-    level: city.level,
-    money: batch.nextMoney,
-    nowMs: serverNow,
-    elapsedOnlineSec: isOfflineGap ? 0 : elapsedSec,
-    isOfflineGap,
-    bankruptSince: city.bankrupt_since,
-    bankruptDeadline: city.bankrupt_deadline,
-    bankruptOnlineLeftSec: city.bankrupt_online_left ?? null,
-  });
-}
-
 function detectCityEndReason(bankruptcyShouldEnd: boolean, portExpired: boolean): string | null {
   if (bankruptcyShouldEnd) {
     return 'bankrupt';
@@ -1065,20 +989,6 @@ function detectCityEndReason(bankruptcyShouldEnd: boolean, portExpired: boolean)
     return 'border_deadline';
   }
   return null;
-}
-
-function planTollTransfer(
-  city: CityDoc,
-  inbox: CityInboxDoc | null,
-  serverNow: number,
-): PlannedTollTransfer | null {
-  if (!inbox || inbox.toll_pending <= 0) return null;
-  const intervalMs = BALANCE_CONFIG_V1.time.tollPayoutMergeIntervalSec * 1_000;
-  const firstSyncAfterEnter =
-    city.sync_seq === 0 || city.last_sync_at <= city.session_at || inbox.toll_credited_at === 0;
-  const elapsedEnough = serverNow - inbox.toll_credited_at >= intervalMs;
-  if (!firstSyncAfterEnter && !elapsedEnough) return null;
-  return { amount: inbox.toll_pending, tollUpto: inbox.toll_upto };
 }
 
 function computeExpectedSettledGameDate(
@@ -1245,6 +1155,7 @@ interface BuildSyncPlanParams {
   request: CitySyncRequest;
   inbox: CityInboxDoc | null;
   prevVerified: VerifiedCityState;
+  departure: DepartureState;
   existingSnapshot: CitySnapshotDoc | null;
   ourSlot: SlotDoc | null;
   cityClimate: Climate | undefined;
@@ -1307,33 +1218,33 @@ function buildSyncSummaryAndSnapshot(params: AssembleSyncPlanParams, isCityEndin
 
 function assembleSyncPlan(params: AssembleSyncPlanParams): SyncPlan {
   const { base, batch, effectiveBudgetByService, gameDate, plannedImmediateOps } = params;
-  const { city, player, request, inbox, prevVerified, serverNow } = base;
-  const bankruptcy = evaluateCityBankruptcy(city, player, request, batch, serverNow);
+  const settlement = settleSyncMoney({
+    city: base.city,
+    player: base.player,
+    request: base.request,
+    inbox: base.inbox,
+    verifiedMoney: batch.verifiedMoney,
+    departure: base.departure,
+    gameDate,
+    serverNow: base.serverNow,
+  });
   const cityEndReason = detectCityEndReason(
-    bankruptcy.shouldEndCity,
+    settlement.bankruptcy.shouldEndCity,
     params.portRecheck.portExpired,
   );
-  const isCityEnding = cityEndReason === 'bankrupt' || cityEndReason === 'border_deadline';
-  const { plannedSummary, plannedSnapshot } = buildSyncSummaryAndSnapshot(params, isCityEnding);
+  const { plannedSummary, plannedSnapshot } = buildSyncSummaryAndSnapshot(
+    params,
+    cityEndReason !== null,
+  );
   return {
     batch,
-    bankruptcy,
+    settlement,
     effectiveBudgetByService,
     gameDate,
-    offlineClaimDraft: buildOfflineClaimDraftIfEligible({
-      city,
-      player,
-      prevVerified,
-      isOfflineGap: batch.isOfflineGap,
-      isBaselineRebuild: request.baselineRebuild !== undefined,
-      gameDate,
-      serverNow,
-    }),
     plannedImmediateOps,
     plannedRecheckMutations: params.portRecheck.mutations,
     cityEndReason,
     expiredBorderPort: cityEndReason === 'border_deadline' ? params.portRecheck.expiredPort : null,
-    plannedTollTransfer: planTollTransfer(city, inbox, serverNow),
     hasVerifiedAdGrants: params.hasVerifiedAdGrants,
     regionResult: params.regionResult,
     plannedSummary,
@@ -1521,7 +1432,6 @@ async function buildReplayResponse(params: {
     }),
     loadReplayRegionResult(deps.trade, city, lastResult.regionResultGameDate),
   ]);
-  const offlineClaim = draftToOfflineClaimSummary(lastResult.offlineClaimDraft);
   return {
     serverTime: serverNow,
     syncSeq: lastResult.syncSeq,
@@ -1529,7 +1439,7 @@ async function buildReplayResponse(params: {
     adjustPending: city.adjust_pending,
     cityInbox: toProtocolInbox(inbox),
     newCredits: creditPage.credits,
-    ...(offlineClaim ? { offlineClaim } : {}),
+    ...toResponseOfflineClaim(lastResult.offlineClaimDraft),
     ...(regionResult ? { regionResult } : {}),
     adResults: [],
     freeGrantRemaining: adRuntime.freeGrantRemaining,
@@ -1550,8 +1460,8 @@ async function buildReplayResponse(params: {
 
 function hasPostCommitExternalWrites(plan: SyncPlan, hasCancelledToClear: boolean): boolean {
   return (
-    plan.offlineClaimDraft !== null ||
-    plan.plannedTollTransfer !== null ||
+    plan.settlement.offlineClaimDraft !== null ||
+    plan.settlement.plannedTollTransfer !== null ||
     plan.hasVerifiedAdGrants ||
     plan.plannedImmediateOps.some((op) => op.status === 'accepted') ||
     plan.plannedRecheckMutations.length > 0 ||
@@ -1566,7 +1476,7 @@ function buildStampLastBatchResult(
   nextSyncSeq: number,
   plan: SyncPlan,
   hasCancelledToClear: boolean,
-  intermediateStampedAt: number | null,
+  partProgress: ReturnType<typeof buildPartProgress>,
 ): LastBatchResult {
   const hasExternalWrites = hasPostCommitExternalWrites(plan, hasCancelledToClear);
 
@@ -1574,13 +1484,14 @@ function buildStampLastBatchResult(
     syncSeq: nextSyncSeq,
     adjustDelta: plan.batch.adjustDelta,
     gameDate: plan.gameDate,
-    offlineClaimDraft: plan.offlineClaimDraft,
+    offlineClaimDraft: plan.settlement.offlineClaimDraft,
+    plannedTollTransfer: plan.settlement.plannedTollTransfer,
     cityEndReason: plan.cityEndReason,
     ...(plan.expiredBorderPort ? { expiredBorderPort: plan.expiredBorderPort } : {}),
     immediateOps: plan.plannedImmediateOps,
     postCommitDone: !hasExternalWrites,
     ...(plan.regionResult ? { regionResultGameDate: plan.regionResult.gameDate } : {}),
-    intermediateStampedAt,
+    ...partProgress,
   };
 }
 
@@ -1594,47 +1505,61 @@ function resolveStampedSaveSeq(
   return Math.min(reportedSaveSeq, nextSyncSeq);
 }
 
-function buildStampPatch(params: {
+interface StampParams {
   city: CityDoc;
   request: CitySyncRequest;
   plan: SyncPlan;
   nextSyncSeq: number;
-  nextVerifiedFileId: string;
   lastBatchResult: LastBatchResult;
   serverNow: number;
-}) {
-  const { city, request, plan, nextSyncSeq, nextVerifiedFileId, lastBatchResult, serverNow } =
-    params;
+}
+
+function buildSavePatch(params: StampParams): Partial<StampCitySyncInput['patch']> {
+  const { city, request, plan, nextSyncSeq, serverNow } = params;
+  const saveMoney = resolveStampedSaveMoney({
+    city,
+    request,
+    nextMoney: plan.settlement.nextMoney,
+    adjustDelta: plan.batch.adjustDelta,
+    offlineClaimDraft: plan.settlement.offlineClaimDraft,
+  });
+  const moneyPatch = saveMoney !== undefined ? { save_money: saveMoney } : {};
+  const { saveHeader } = request;
+  if (!saveHeader) return moneyPatch;
+  return {
+    ...moneyPatch,
+    save_file: saveHeader.saveFile,
+    save_seq: resolveStampedSaveSeq(
+      saveHeader.saveSeq,
+      city.last_batch_result?.syncSeq ?? 0,
+      city.sync_seq,
+      nextSyncSeq,
+    ),
+    saved_at: serverNow,
+    save_hash: saveHeader.saveHash,
+    save_credits_applied: Math.min(
+      saveHeader.creditsApplied ?? plan.batch.nextCreditsApplied,
+      plan.batch.nextCreditsApplied,
+    ),
+    schema_version: saveHeader.schemaVersion,
+  };
+}
+
+function buildStampPatch(
+  params: StampParams & { nextVerifiedFileId: string },
+): StampCitySyncInput['patch'] {
+  const { city, request, plan, nextSyncSeq, lastBatchResult, serverNow } = params;
+  const { nextMoney, offlineClaimDraft, bankruptcy } = plan.settlement;
   const isFinalPart = request.partIndex === request.partCount;
-  const saveCreditsApplied =
-    request.saveHeader?.creditsApplied !== undefined
-      ? Math.min(request.saveHeader.creditsApplied, plan.batch.nextCreditsApplied)
-      : plan.batch.nextCreditsApplied;
-  const minExpectedSyncSeq = city.last_batch_result?.syncSeq ?? 0;
-  const savePatch = request.saveHeader
-    ? {
-        save_file: request.saveHeader.saveFile,
-        save_seq: resolveStampedSaveSeq(
-          request.saveHeader.saveSeq,
-          minExpectedSyncSeq,
-          city.sync_seq,
-          nextSyncSeq,
-        ),
-        saved_at: serverNow,
-        save_hash: request.saveHeader.saveHash,
-        save_money: Math.min(request.saveHeader.saveMoney, plan.batch.nextMoney),
-        save_credits_applied: saveCreditsApplied,
-        schema_version: request.saveHeader.schemaVersion,
-      }
-    : {};
   return {
     sync_seq: nextSyncSeq,
     last_sync_at: isFinalPart ? serverNow : city.last_sync_at,
     last_batch_id: request.batchId,
     last_batch_result: lastBatchResult,
-    verified_file: nextVerifiedFileId,
+    ...(offlineClaimDraft ? { last_offline_claim_id: offlineClaimDraft.id } : {}),
+    verified_file: params.nextVerifiedFileId,
     verified_version: VERIFIED_DATA_VERSION,
-    money: plan.batch.nextMoney,
+    money: nextMoney,
     xp: plan.batch.nextXp,
     xp_total: plan.batch.nextXpTotal,
     xp_level_at: [...plan.batch.nextXpLevelAt],
@@ -1644,10 +1569,10 @@ function buildStampPatch(params: {
     budget_by_service: { ...plan.effectiveBudgetByService },
     verified_tax_by_class: plan.batch.nextVerifiedTaxByClass,
     verified_hours_milli: plan.batch.nextVerifiedHoursMilli,
-    bankrupt_since: plan.bankruptcy.bankruptSince,
-    bankrupt_deadline: plan.bankruptcy.bankruptDeadline,
-    bankrupt_online_left: plan.bankruptcy.bankruptOnlineLeftSec,
-    ...savePatch,
+    bankrupt_since: bankruptcy.bankruptSince,
+    bankrupt_deadline: bankruptcy.bankruptDeadline,
+    bankrupt_online_left: bankruptcy.bankruptOnlineLeftSec,
+    ...buildSavePatch(params),
   };
 }
 
@@ -1728,7 +1653,7 @@ async function buildSyncSuccessResponse(params: {
       nowMs: serverNow,
     }),
   ]);
-  const offlineClaim = draftToOfflineClaimSummary(plan.offlineClaimDraft);
+  const { bankruptcy, offlineClaimDraft } = plan.settlement;
 
   return {
     serverTime: serverNow,
@@ -1737,7 +1662,7 @@ async function buildSyncSuccessResponse(params: {
     adjustPending: plan.batch.adjustDelta,
     cityInbox: toProtocolInbox(latestInbox),
     newCredits: creditPage.credits,
-    ...(offlineClaim ? { offlineClaim } : {}),
+    ...toResponseOfflineClaim(offlineClaimDraft),
     ...(plan.regionResult ? { regionResult: plan.regionResult } : {}),
     adResults,
     freeGrantRemaining: adRuntime.freeGrantRemaining,
@@ -1750,9 +1675,9 @@ async function buildSyncSuccessResponse(params: {
     xp: plan.batch.nextXp,
     xpTotal: plan.batch.nextXpTotal,
     taxByClass: { ...plan.batch.effectiveTaxByClass },
-    bankruptSince: plan.bankruptcy.bankruptSince,
-    bankruptDeadline: plan.bankruptcy.bankruptDeadline,
-    bankruptOnlineLeftSec: plan.bankruptcy.bankruptOnlineLeftSec,
+    bankruptSince: bankruptcy.bankruptSince,
+    bankruptDeadline: bankruptcy.bankruptDeadline,
+    bankruptOnlineLeftSec: bankruptcy.bankruptOnlineLeftSec,
   };
 }
 
@@ -1789,16 +1714,11 @@ function assertSyncSeqValid(city: CityDoc, request: CitySyncRequest): void {
   }
 }
 
-async function uploadAndStampCity(params: {
-  deps: SyncCityDeps;
-  city: CityDoc;
-  request: CitySyncRequest;
-  plan: SyncPlan;
-  nextSyncSeq: number;
-  lastBatchResult: LastBatchResult;
-  serverNow: number;
-}): Promise<{ stamped: boolean; uploadedFileId: string }> {
-  const { deps, city, request, plan, nextSyncSeq, lastBatchResult, serverNow } = params;
+async function uploadAndStampCity(
+  deps: SyncCityDeps,
+  params: StampParams,
+): Promise<{ stamped: boolean; uploadedFileId: string }> {
+  const { city, request, plan, nextSyncSeq } = params;
   plan.batch.nextVerifiedState.syncSeq = nextSyncSeq;
   const nextVerifiedPath = buildVerifiedFilePath(city.id, nextSyncSeq, deps.generateId());
   const uploadedFileId = await deps.verifiedStorage.write(
@@ -1810,15 +1730,7 @@ async function uploadAndStampCity(params: {
       cityId: city.id,
       expectedSyncSeq: city.sync_seq,
       expectedSessionId: request.sessionId,
-      patch: buildStampPatch({
-        city,
-        request,
-        plan,
-        nextSyncSeq,
-        nextVerifiedFileId: uploadedFileId,
-        lastBatchResult,
-        serverNow,
-      }),
+      patch: buildStampPatch({ ...params, nextVerifiedFileId: uploadedFileId }),
     });
     if (!stamped) {
       await removeVerifiedFileBestEffort(deps.verifiedStorage, uploadedFileId);
@@ -1844,6 +1756,52 @@ interface PostStampCommitParams {
   serverNow: number;
 }
 
+const MAX_STALE_POSTCOMMIT_SETTLE_ROUNDS = 3;
+
+async function trySettleStalePostCommitRound(
+  deps: SyncCityDeps,
+  cityId: string,
+  stampedSeq: number,
+): Promise<'settled' | 'retry'> {
+  const latest = await deps.repository.findCityById(cityId);
+  if (latest?.status !== 'active') {
+    throw new AppError('CITY_ENDED', '城市已结束');
+  }
+  const lastResult = latest.last_batch_result;
+  if (lastResult?.syncSeq !== stampedSeq || lastResult.postCommitDone) {
+    return 'settled';
+  }
+  const recovered = await recoverPendingPostCommitWithStatus(deps, latest);
+  if (recovered.stale) return 'retry';
+  if (lastResult.cityEndReason) {
+    const afterEnd = await deps.repository.findCityById(cityId);
+    if (afterEnd?.status !== 'active') {
+      throw new AppError('CITY_ENDED', '城市已结束');
+    }
+  }
+  return 'settled';
+}
+
+/**
+ * 盖章后外部写入遇到 sync_seq 变更（例如并发 level.up 推进了 sync_seq）时，
+ * 复核城市最新状态并确保本批的离线记录、入账与结束流程可靠落库，绝不返回未落库的离线记录。
+ */
+async function settleStalePostCommit(
+  deps: SyncCityDeps,
+  cityId: string,
+  stampedSeq: number,
+  plan: SyncPlan,
+): Promise<void> {
+  for (let round = 0; round < MAX_STALE_POSTCOMMIT_SETTLE_ROUNDS; round += 1) {
+    if ((await trySettleStalePostCommitRound(deps, cityId, stampedSeq)) === 'settled') {
+      return;
+    }
+  }
+  if (plan.settlement.offlineClaimDraft !== null || plan.settlement.plannedTollTransfer !== null) {
+    throw new AppError('SYNC_CONFLICT', '同步并发冲突，请重试');
+  }
+}
+
 async function runPostStampCommitAndResponse(
   params: PostStampCommitParams,
 ): Promise<CitySyncResult> {
@@ -1866,7 +1824,6 @@ async function runPostStampCommitAndResponse(
     stampedSeq: nextSyncSeq,
     lastBatchResult,
     verifiedState: plan.batch.nextVerifiedState,
-    plannedTollTransfer: plan.plannedTollTransfer,
     hasVerifiedAdGrants: plan.hasVerifiedAdGrants,
     verifiedTaxByClass: plan.batch.nextVerifiedTaxByClass,
     verifiedHoursMilli: plan.batch.nextVerifiedHoursMilli,
@@ -1887,7 +1844,9 @@ async function runPostStampCommitAndResponse(
     plan,
     serverNow: params.serverNow,
   });
-  if (!postOutcome.abortedByStale && postOutcome.endedCity) {
+  if (postOutcome.abortedByStale) {
+    await settleStalePostCommit(deps, city.id, nextSyncSeq, plan);
+  } else if (postOutcome.endedCity) {
     throw new AppError('CITY_ENDED', '城市已结束');
   }
   return buildSyncSuccessResponse({
@@ -1909,6 +1868,7 @@ async function stampAndCommitSync(params: {
   city: CityDoc;
   ourSlot: SlotDoc | null;
   input: SyncCityInput;
+  departure: DepartureState;
   plan: SyncPlan;
   serverNow: number;
 }): Promise<CitySyncResult | 'retry'> {
@@ -1916,16 +1876,13 @@ async function stampAndCommitSync(params: {
   const nextSyncSeq = city.sync_seq + 1;
   const cancelledIds =
     input.request.changes.constructionsCancel.clientCancelledBorderConstructionIds;
-  const isFinalPart = input.request.partIndex === input.request.partCount;
-  const intermediateStampedAt = isFinalPart ? null : serverNow;
   const lastBatchResult = buildStampLastBatchResult(
     nextSyncSeq,
     plan,
     cancelledIds.length > 0,
-    intermediateStampedAt,
+    buildPartProgress(input.request, params.departure, serverNow),
   );
-  const { stamped, uploadedFileId } = await uploadAndStampCity({
-    deps,
+  const { stamped, uploadedFileId } = await uploadAndStampCity(deps, {
     city,
     request: input.request,
     plan,
@@ -2025,6 +1982,7 @@ async function executeSingleSyncAttempt(
   ]);
   const ctxFields = extractSyncContextFields(deps, city, slotCtx, snapshots);
   const borderCache = createSyncAttemptBorderCache(deps.repository, deps.world, city.id);
+  const departure = resolveDepartureState(city, prevVerified);
   const plan = await buildSyncPlan({
     deps,
     borderCache,
@@ -2033,6 +1991,7 @@ async function executeSingleSyncAttempt(
     request: input.request,
     inbox,
     prevVerified,
+    departure,
     ...ctxFields,
     hadPendingPostCommit,
     serverNow,
@@ -2043,6 +2002,7 @@ async function executeSingleSyncAttempt(
     city,
     ourSlot: ctxFields.ourSlot,
     input,
+    departure,
     plan,
     serverNow,
   });

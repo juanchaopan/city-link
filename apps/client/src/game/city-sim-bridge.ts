@@ -10,10 +10,12 @@ import {
   BALANCE_CONFIG_V1,
   type BalanceConfig,
   type BankruptcyTransitionEvent,
+  capDisplayXp,
   type CitySaveData,
   type CitySimState,
   computeCitySatisfactionBreakdown,
   computeDemandBars,
+  computeHourlyXpGain,
   computeLocalMarket,
   computeWasteStatus,
   createCitySimState,
@@ -23,6 +25,9 @@ import {
   evaluateBankruptcyTransition,
   getDisconnectedFacilityIds,
   hasActiveCityHall,
+  type HourlySimPipelineDeps,
+  OfflineCatchUp,
+  type OfflineCatchUpTarget,
   type PolicyTier,
   type PublicServiceBudgetGroup,
   rebuildRoadGridAndGraph,
@@ -36,6 +41,8 @@ import {
   type SetPublicServiceBudgetResult,
   SIM_MAP_SIZE,
   SimScheduler,
+  type SimSchedulerEvent,
+  type SimSchedulerOptions,
   type SimStepHandler,
   type SimTerrainView,
   type SimTickResult,
@@ -45,6 +52,7 @@ import {
   type ThroughRouteBorderPort,
   tileXOf,
   tileYOf,
+  updateXpLevelMilestones,
 } from '@city-link/sim';
 import type { Climate, TerrainData } from '@city-link/terrain/codec';
 import type { ActiveDataViewState, DataViewMode, ServiceViewSubMode } from './build-catalog';
@@ -91,6 +99,8 @@ import {
   createMoneyNegativeLocalMail,
   pruneStateLocalMails,
 } from './local-mail-helper';
+import { diffCatchUpSyncChanges } from './offline-catch-up-diff';
+import { listConversionCancelInputs } from './step-sync-input';
 import { createStore } from './store';
 import { createTickSyncBuffers, finalizeTickSyncChanges } from './tick-sync-buffers';
 import { buildBorderPortTileLookup } from './trade-controller';
@@ -134,6 +144,25 @@ interface SessionRuntime extends SnapshotSource, Omit<TickChangeTarget, 'cachedS
   frameMoney: HourlyMoneyLedger;
   wasMoneyNegative: boolean;
   localNegMailSeq: number;
+  bankruptcyCheckSuspended: boolean;
+  offlinePopXpHoursLeft: number | null;
+  readonly pendingHourTaxQueue: number[];
+}
+
+class SessionSimScheduler extends SimScheduler {
+  private readonly wrapHourlyStep?: (name: string, run: SimStepHandler) => SimStepHandler;
+
+  constructor(
+    options: SimSchedulerOptions,
+    wrapHourlyStep?: (name: string, run: SimStepHandler) => SimStepHandler,
+  ) {
+    super(options);
+    this.wrapHourlyStep = wrapHourlyStep;
+  }
+
+  override registerHourlyStep(name: string, run: SimStepHandler): void {
+    super.registerHourlyStep(name, this.wrapHourlyStep ? this.wrapHourlyStep(name, run) : run);
+  }
 }
 
 function isTerrainData(terrain: TerrainData | SimTerrainView): terrain is TerrainData {
@@ -371,12 +400,126 @@ function evaluateStepBankruptcyIfNeeded(
     readonly deltaSimSec: number;
   },
 ): BankruptcyTransitionEvent {
+  if (rt.bankruptcyCheckSuspended) return 'none';
   const shouldEval =
     params.hourlyStepsRun > 0 ||
     rt.state.money !== params.prevMoney ||
     rt.state.money < 0 ||
     rt.state.bankruptSince !== null;
   return shouldEval ? evaluateSessionBankruptcy(rt, params.simNowMs, params.deltaSimSec) : 'none';
+}
+
+function reconcileOfflineHourlyXp(
+  rt: SessionRuntime,
+  params: {
+    readonly prevXpTotal: number;
+    readonly prevXpLevelAt: readonly number[];
+    readonly hourTaxCents: number;
+    readonly simNowMs: number;
+  },
+): void {
+  if (rt.offlinePopXpHoursLeft === null) return;
+  const allowPopXp = rt.offlinePopXpHoursLeft > 0;
+  if (allowPopXp) {
+    rt.offlinePopXpHoursLeft -= 1;
+  }
+  const rawDelta = Math.max(0, rt.state.xpTotal - params.prevXpTotal);
+  if (rawDelta <= 0) return;
+
+  // 离线段待结算窗口内，本地每小时暂存税会在联网时被服务端整批撤回，
+  // 税经验改由 offline 入账独立核算，此处仅保留未超 480 小时上限的人口经验。
+  const { moneyXp } = computeHourlyXpGain({
+    population: 0,
+    satisfactionTier: 'neutral',
+    money: 0,
+    eligibleIncomeCents: Math.max(0, params.hourTaxCents),
+    config: rt.config,
+  });
+  const popXp = Math.max(0, rawDelta - moneyXp);
+  const keptDelta = allowPopXp ? popXp : 0;
+  if (keptDelta === rawDelta) return;
+
+  rt.state.xpTotal = params.prevXpTotal + keptDelta;
+  rt.state.xp = capDisplayXp(rt.state.xpTotal, rt.state.level, rt.config);
+  rt.state.xpLevelAt = updateXpLevelMilestones(
+    params.prevXpLevelAt,
+    rt.state.xpTotal,
+    params.simNowMs,
+    rt.config,
+  );
+}
+
+function wrapHourlyDailyEvalStep(rt: SessionRuntime, run: SimStepHandler): SimStepHandler {
+  return (ctx) => {
+    const prevXpTotal = ctx.state.xpTotal;
+    const prevXpLevelAt = [...ctx.state.xpLevelAt];
+    run(ctx);
+    const hourTaxCents = rt.pendingHourTaxQueue.shift() ?? 0;
+    reconcileOfflineHourlyXp(rt, {
+      prevXpTotal,
+      prevXpLevelAt,
+      hourTaxCents,
+      simNowMs: ctx.simNowMs,
+    });
+  };
+}
+
+function publishStepSnapshot(
+  rt: SessionRuntime,
+  params: {
+    readonly tick: SimTickResult;
+    readonly vacatingStarted: boolean;
+    readonly taxLocked: boolean;
+    readonly pruned: boolean;
+    readonly deltaSimSec: number;
+    readonly simNowMs: number;
+  },
+): void {
+  const stepsRun =
+    params.tick.events.length + params.tick.hourlyStepsRun + params.tick.dailyStepsRun;
+  if (stepsRun > 0 || params.vacatingStarted || params.taxLocked) {
+    publishListChange(rt, params.simNowMs);
+  } else if (params.pruned || params.deltaSimSec > 0) {
+    publishValueChange(rt, params.simNowMs);
+  }
+}
+
+function createEmptyTickChanges(): TickChanges {
+  return {
+    dirtyTiles: [],
+    newFlashes: [],
+    newStarFlashes: [],
+    notices: [],
+    buf: createTickSyncBuffers(),
+  };
+}
+
+function buildStepFrameResult(
+  rt: SessionRuntime,
+  params: {
+    readonly tick: SimTickResult;
+    readonly dirtyChunks: readonly DirtyChunkCoord[];
+    readonly changes: TickChanges;
+    readonly hasActiveFlashes: boolean;
+    readonly hourlyXpDelta: number;
+    readonly bankruptcyEvent: BankruptcyTransitionEvent;
+  },
+): SimFrameStepResult {
+  const { tick, dirtyChunks, changes, hasActiveFlashes, hourlyXpDelta, bankruptcyEvent } = params;
+  return {
+    tick,
+    events: tick.events,
+    dirtyChunks,
+    completedFlashes: changes.newFlashes,
+    starUpgradeFlashes: changes.newStarFlashes,
+    hasActiveFlashes,
+    syncChanges: finalizeTickSyncChanges(changes.buf),
+    hourlyTaxDelta: rt.frameMoney.tax,
+    hourlyMaintenanceDelta: rt.frameMoney.maintenance,
+    hourlyXpDelta,
+    bankruptcyEvent,
+    demolitionNotices: changes.notices,
+  };
 }
 
 function runStepFrame(
@@ -393,16 +536,10 @@ function runStepFrame(
   const taxLockedBeforeTick = enforceTaxSplitLockIfNeeded(rt.state, rt.config);
 
   const tick = executeSchedulerTick(rt, simNowMs, deltaSimSec, perfNowMs);
+  const hourlyXpDelta = Math.max(0, rt.state.xpTotal - prevXpTotal);
   const effects = [rt.flashes, rt.starFlashes, rt.budgetEmojiEvents];
   const pruned = effects.filter((list) => pruneExpired(list, simNowMs)).length > 0;
-
-  const changes: TickChanges = {
-    dirtyTiles: [],
-    newFlashes: [],
-    newStarFlashes: [],
-    notices: [],
-    buf: createTickSyncBuffers(),
-  };
+  const changes = createEmptyTickChanges();
   applyTickEvents(rt, tick.events, preTick, simNowMs, changes);
   const { taxLockedAfterTick, vacatingStarted } = runPostTickStepEffects(
     rt,
@@ -419,26 +556,22 @@ function runStepFrame(
     deltaSimSec,
   });
   const dirtyChunks = recordDirtyTiles(rt, changes.dirtyTiles);
-  const stepsRun = tick.events.length + tick.hourlyStepsRun + tick.dailyStepsRun;
-  if (stepsRun > 0 || vacatingStarted || taxLockedBeforeTick || taxLockedAfterTick) {
-    publishListChange(rt, simNowMs);
-  } else if (pruned || deltaSimSec > 0) {
-    publishValueChange(rt, simNowMs);
-  }
-  return {
+  publishStepSnapshot(rt, {
     tick,
-    events: tick.events,
+    vacatingStarted,
+    taxLocked: taxLockedBeforeTick || taxLockedAfterTick,
+    pruned,
+    deltaSimSec,
+    simNowMs,
+  });
+  return buildStepFrameResult(rt, {
+    tick,
     dirtyChunks,
-    completedFlashes: changes.newFlashes,
-    starUpgradeFlashes: changes.newStarFlashes,
+    changes,
     hasActiveFlashes: effects.some((list) => list.length > 0),
-    syncChanges: finalizeTickSyncChanges(changes.buf),
-    hourlyTaxDelta: rt.frameMoney.tax,
-    hourlyMaintenanceDelta: rt.frameMoney.maintenance,
-    hourlyXpDelta: Math.max(0, rt.state.xpTotal - prevXpTotal),
+    hourlyXpDelta,
     bankruptcyEvent,
-    demolitionNotices: changes.notices,
-  };
+  });
 }
 
 function refreshDerivedFieldsAfterRestore(
@@ -501,6 +634,9 @@ function createInitialState(
     ...(meta.xp !== undefined ? { xp: meta.xp } : {}),
     ...(meta.xpTotal !== undefined ? { xpTotal: meta.xpTotal } : {}),
   });
+  if (options.initialSimTime !== undefined) {
+    state.simTime = Math.max(0, Math.trunc(options.initialSimTime));
+  }
   applyMetaPatch(state, meta, config);
   rebuildRoadGridAndGraph(state, config);
   return state;
@@ -512,37 +648,45 @@ function drainDirtyChunks(rt: SessionRuntime): DirtyChunkCoord[] {
   return out;
 }
 
+function buildHourlyPipelineDeps(rt: SessionRuntime): HourlySimPipelineDeps {
+  return {
+    terrain: rt.terrain,
+    climate: rt.climate,
+    citySeed: rt.citySeed,
+    config: rt.config,
+    creditHourlyTax: rt.creditHourlyTax,
+    debitHourlyMaintenance: rt.debitHourlyMaintenance,
+    getBorderPortTiles: () => {
+      const ports = resolveMatchedBorderPorts(rt);
+      return ports.length > 0 ? buildBorderPortTileLookup(ports) : undefined;
+    },
+    onHourlyMarketComputed: (summary) => {
+      rt.pendingHourTaxQueue.push(rt.creditHourlyTax ? summary.totalHourlyTax : 0);
+      if (rt.creditHourlyTax) addHourlyTax(rt.frameMoney, summary);
+    },
+    onHourlyMaintenanceComputed: (summary) => {
+      if (rt.debitHourlyMaintenance) addHourlyMaintenance(rt.frameMoney, summary);
+    },
+  };
+}
+
 function attachSessionScheduler(rt: SessionRuntime, options: CitySimSessionOptions): void {
   const nowMsFn = (): number => {
     if (options.perfNow) return options.perfNow();
     if (rt.perfNowOverride !== null) return rt.perfNowOverride;
     return typeof performance !== 'undefined' ? performance.now() : 0;
   };
-  const scheduler = new SimScheduler({
-    nowMs: nowMsFn,
-    terrain: rt.terrain,
-    frameBudgetMs: options.frameBudgetMs ?? DEFAULT_FRAME_BUDGET_MS,
-    config: rt.config,
-  });
-  if (options.enableHourlyPipeline !== false) {
-    registerHourlySimPipeline(scheduler, {
+  const scheduler = new SessionSimScheduler(
+    {
+      nowMs: nowMsFn,
       terrain: rt.terrain,
-      climate: rt.climate,
-      citySeed: rt.citySeed,
+      frameBudgetMs: options.frameBudgetMs ?? DEFAULT_FRAME_BUDGET_MS,
       config: rt.config,
-      creditHourlyTax: rt.creditHourlyTax,
-      debitHourlyMaintenance: rt.debitHourlyMaintenance,
-      getBorderPortTiles: () => {
-        const ports = resolveMatchedBorderPorts(rt);
-        return ports.length > 0 ? buildBorderPortTileLookup(ports) : undefined;
-      },
-      onHourlyMarketComputed: (summary) => {
-        if (rt.creditHourlyTax) addHourlyTax(rt.frameMoney, summary);
-      },
-      onHourlyMaintenanceComputed: (summary) => {
-        if (rt.debitHourlyMaintenance) addHourlyMaintenance(rt.frameMoney, summary);
-      },
-    });
+    },
+    (name, run) => (name === 'hourly_daily_eval' ? wrapHourlyDailyEvalStep(rt, run) : run),
+  );
+  if (options.enableHourlyPipeline !== false) {
+    registerHourlySimPipeline(scheduler, buildHourlyPipelineDeps(rt));
   }
   scheduler.initializeFromState(rt.state);
   rt.scheduler = scheduler;
@@ -612,6 +756,9 @@ function createSessionRuntime(
     frameMoney: createHourlyMoneyLedger(),
     wasMoneyNegative: state.money < 0,
     localNegMailSeq: 0,
+    bankruptcyCheckSuspended: false,
+    offlinePopXpHoursLeft: null,
+    pendingHourTaxQueue: [],
     cachedStatic: null,
     cachedSnapshot: null,
     cachedSnapshotVersion: 0,
@@ -635,6 +782,7 @@ function applyLoadedSave(
 ): void {
   rt.state = restoreState(save, overrides?.level ?? rt.state.level, overrides, rt);
   rt.scheduler.initializeFromState(rt.state);
+  rt.pendingHourTaxQueue.length = 0;
   rt.flashes.length = 0;
   rt.starFlashes.length = 0;
   rt.budgetEmojiEvents.length = 0;
@@ -797,6 +945,78 @@ function applySyncMetaToRuntime(rt: SessionRuntime, patch: CitySimMetaPatch): vo
   publishValueChange(rt);
 }
 
+function commitOfflineCatchUpToRuntime(
+  rt: SessionRuntime,
+  departureSave: CitySaveData,
+  events: readonly SimSchedulerEvent[],
+  simNowMs: number,
+) {
+  const syncChanges = diffCatchUpSyncChanges(departureSave, rt.state, events, rt.config);
+  const conversionCancels = listConversionCancelInputs(events);
+  enforceTaxSplitLockIfNeeded(rt.state, rt.config);
+  if (pruneStateLocalMails(rt.state, simNowMs) > 0) {
+    rt.onLocalMailsChanged?.();
+  }
+  rt.scheduler.initializeFromState(rt.state);
+  rt.pendingHourTaxQueue.length = 0;
+  rt.lastSimNowMs = simNowMs;
+  rt.subSecondRemainderMs = 0;
+  rt.frameMoney = createHourlyMoneyLedger();
+  rt.lastHourlyPopulation = countCityTotalPopulation(rt.state);
+  rt.populationDelta1h = 0;
+  rt.zoneVersion += 1;
+  syncKnownBuildings(rt);
+  markAllRuntimeChunksDirty(rt);
+  publishListChange(rt, simNowMs);
+  return { syncChanges, conversionCancels };
+}
+
+function skipOfflineCatchUpInRuntime(
+  rt: SessionRuntime,
+  departureSave: CitySaveData,
+  targetSimTime: number,
+  simNowMs: number,
+): void {
+  applyLoadedSave(rt, departureSave);
+  rt.state.simTime = Math.max(rt.state.simTime, Math.trunc(targetSimTime));
+  rt.scheduler.initializeFromState(rt.state);
+  rt.pendingHourTaxQueue.length = 0;
+  rt.lastSimNowMs = simNowMs;
+  publishListChange(rt, simNowMs);
+}
+
+function createOfflineSessionMethods(rt: SessionRuntime) {
+  return {
+    setBankruptcyCheckSuspended(suspended: boolean) {
+      rt.bankruptcyCheckSuspended = suspended;
+    },
+    evaluateBankruptcyNow(simNowMs: number): BankruptcyTransitionEvent {
+      if (rt.bankruptcyCheckSuspended) return 'none';
+      const ev = evaluateSessionBankruptcy(rt, simNowMs, 0);
+      publishValueChange(rt, simNowMs);
+      return ev;
+    },
+    setOfflinePopXpHourCap(hoursRemaining: number | null) {
+      rt.offlinePopXpHoursLeft =
+        hoursRemaining === null ? null : Math.max(0, Math.trunc(hoursRemaining));
+    },
+    createOfflineCatchUp: (target: OfflineCatchUpTarget) =>
+      new OfflineCatchUp(rt.state, buildHourlyPipelineDeps(rt), target),
+    commitOfflineCatchUp: (
+      departureSave: CitySaveData,
+      events: readonly SimSchedulerEvent[],
+      simNowMs: number,
+    ) => commitOfflineCatchUpToRuntime(rt, departureSave, events, simNowMs),
+    skipOfflineCatchUpTo: (
+      departureSave: CitySaveData,
+      targetSimTime: number,
+      simNowMs: number,
+    ) => {
+      skipOfflineCatchUpInRuntime(rt, departureSave, targetSimTime, simNowMs);
+    },
+  };
+}
+
 /** 创建驱动客户端模拟与渲染快照的城市模拟会话（4 ms 帧预算调度 + 整点模拟管道 + CTSV 存档）。 */
 export function createCitySimSession(options: CitySimSessionOptions): CitySimSession {
   const config = options.config ?? BALANCE_CONFIG_V1;
@@ -827,6 +1047,7 @@ export function createCitySimSession(options: CitySimSessionOptions): CitySimSes
       trackMoneyNegativeTransition(rt, resolveFallbackNowMs(rt));
       publishValueChange(rt);
     },
+    ...createOfflineSessionMethods(rt),
     stepFrame: (simNowMs, perfNowMs) => runStepFrame(rt, simNowMs, perfNowMs),
     markTilesDirty: (tiles) => recordDirtyTiles(rt, tiles),
     markAllChunksDirty: () => {

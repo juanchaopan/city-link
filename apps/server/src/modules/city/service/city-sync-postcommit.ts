@@ -29,6 +29,7 @@ import {
   buildPlannedRecheckMutationTx,
   type PlannedBorderRecheckMutation,
 } from './city-border-recheck';
+import { commitOfflineClaimAndToll } from './city-sync-offline';
 
 export { loadVerifiedStateOrEmpty };
 
@@ -43,17 +44,11 @@ export interface PostCommitDeps {
   now: () => number;
 }
 
-export interface PlannedTollTransfer {
-  amount: number;
-  tollUpto: number;
-}
-
 export interface ExecutePostCommitInput {
   city: CityDoc;
   stampedSeq: number;
   lastBatchResult: LastBatchResult;
   verifiedState: VerifiedCityState;
-  plannedTollTransfer: PlannedTollTransfer | null;
   hasVerifiedAdGrants: boolean;
   verifiedTaxByClass?: TaxByClass;
   verifiedHoursMilli?: number;
@@ -645,54 +640,65 @@ async function recoverPendingCityEnd(params: {
   await beginStampedCityEnd(deps, cityId, reason, nowMs, expiredBorderPort);
 }
 
-/**
- * 第 2 步 / enter / session.resume 触发的盖章后中断补做（不改 postCommitDone 标记）。
- * 返回是否发现存在未完成的盖章后写入（hadPendingPostCommit）。
- */
-export async function recoverPendingPostCommit(
+/** 补做盖章时已接受、但可能没写完的当场操作；返回同步序号是否已经推进。 */
+async function recoverAcceptedImmediateOps(
   deps: PostCommitDeps,
   city: CityDoc,
-): Promise<boolean> {
+  lastResult: LastBatchResult,
+  nowMs: number,
+): Promise<{ stale: boolean }> {
+  const acceptedOps = lastResult.immediateOps.filter((op) => op.status === 'accepted');
+  if (acceptedOps.length === 0) return { stale: false };
+  const [verifiedState, cityBorderPairs] = await Promise.all([
+    loadVerifiedStateOrEmpty(deps.verifiedStorage, city),
+    deps.repository.listBorderPairsByCity(city.id),
+  ]);
+  const neighborSlotCache = new Map<string, SlotDoc | null>();
+  const neighborVerifiedCache = new Map<string, VerifiedCityState>();
+  for (const op of acceptedOps) {
+    const outcome = await applySingleImmediateOp({
+      deps,
+      city,
+      expectedSyncSeq: city.sync_seq,
+      op,
+      verifiedState,
+      cityBorderPairs,
+      neighborSlotCache,
+      neighborVerifiedCache,
+      isRecovery: true,
+      nowMs,
+    });
+    if (outcome.stale) return { stale: true };
+  }
+  return { stale: false };
+}
+
+/**
+ * 第 2 步 / enter / session.resume / level.up / stale 恢复触发的盖章后中断补做（不改 postCommitDone 标记）。
+ * 返回是否存在未完成的盖章后写入（hadPending）以及补做期间是否因 sync_seq 变更中止（stale）。
+ */
+export async function recoverPendingPostCommitWithStatus(
+  deps: PostCommitDeps,
+  city: CityDoc,
+): Promise<{ hadPending: boolean; stale: boolean }> {
   const lastResult = city.last_batch_result;
   if (!lastResult || lastResult.postCommitDone) {
-    return false;
+    return { hadPending: false, stale: false };
   }
   const expectedSyncSeq = city.sync_seq;
   const nowMs = deps.now();
 
-  if (lastResult.offlineClaimDraft) {
-    const claimRes = await deps.trade.createOfflineClaimWithCredit(
-      lastResult.offlineClaimDraft,
-      nowMs,
-      { expectedSyncSeq },
-    );
-    if (claimRes.status === 'stale') return true;
-  }
+  const creditStage = await commitOfflineClaimAndToll({
+    trade: deps.trade,
+    cityId: city.id,
+    lastResult,
+    expectedSyncSeq,
+    nowMs,
+  });
+  if (creditStage.stale) return { hadPending: true, stale: true };
 
-  const acceptedOps = lastResult.immediateOps.filter((op) => op.status === 'accepted');
-  if (acceptedOps.length > 0) {
-    const [verifiedState, cityBorderPairs] = await Promise.all([
-      loadVerifiedStateOrEmpty(deps.verifiedStorage, city),
-      deps.repository.listBorderPairsByCity(city.id),
-    ]);
-    const neighborSlotCache = new Map<string, SlotDoc | null>();
-    const neighborVerifiedCache = new Map<string, VerifiedCityState>();
-    for (const op of acceptedOps) {
-      const outcome = await applySingleImmediateOp({
-        deps,
-        city,
-        expectedSyncSeq,
-        op,
-        verifiedState,
-        cityBorderPairs,
-        neighborSlotCache,
-        neighborVerifiedCache,
-        isRecovery: true,
-        nowMs,
-      });
-      if (outcome.stale) return true;
-    }
-  }
+  const opsStage = await recoverAcceptedImmediateOps(deps, city, lastResult, nowMs);
+  if (opsStage.stale) return { hadPending: true, stale: true };
 
   if (lastResult.cityEndReason) {
     await recoverPendingCityEnd({
@@ -704,7 +710,19 @@ export async function recoverPendingPostCommit(
       expiredBorderPort: lastResult.expiredBorderPort,
     });
   }
-  return true;
+  return { hadPending: true, stale: false };
+}
+
+/**
+ * 第 2 步 / enter / session.resume 触发的盖章后中断补做（不改 postCommitDone 标记）。
+ * 返回是否发现存在未完成的盖章后写入（hadPendingPostCommit）。
+ */
+export async function recoverPendingPostCommit(
+  deps: PostCommitDeps,
+  city: CityDoc,
+): Promise<boolean> {
+  const res = await recoverPendingPostCommitWithStatus(deps, city);
+  return res.hadPending;
 }
 
 async function runPostCommitCreditsAndAds(
@@ -712,45 +730,27 @@ async function runPostCommitCreditsAndAds(
   input: ExecutePostCommitInput,
 ): Promise<{ adResults: ExecutedAdResult[]; stale: boolean }> {
   const { city, stampedSeq, lastBatchResult, serverNow } = input;
-  const cityGuard = { expectedSyncSeq: stampedSeq };
-  const adResults: ExecutedAdResult[] = [];
-
-  if (lastBatchResult.offlineClaimDraft) {
-    const claimRes = await deps.trade.createOfflineClaimWithCredit(
-      lastBatchResult.offlineClaimDraft,
-      serverNow,
-      cityGuard,
-    );
-    if (claimRes.status === 'stale') return { adResults, stale: true };
+  const creditStage = await commitOfflineClaimAndToll({
+    trade: deps.trade,
+    cityId: city.id,
+    lastResult: lastBatchResult,
+    expectedSyncSeq: stampedSeq,
+    nowMs: serverNow,
+  });
+  if (creditStage.stale || !input.hasVerifiedAdGrants) {
+    return { adResults: [], stale: creditStage.stale };
   }
-
-  if (input.plannedTollTransfer) {
-    const tollRes = await deps.trade.transferTollToCredit({
-      cityId: city.id,
-      amount: input.plannedTollTransfer.amount,
-      tollUpto: input.plannedTollTransfer.tollUpto,
-      gameDate: lastBatchResult.gameDate,
-      nowMs: serverNow,
-      cityGuard,
-    });
-    if (tollRes.status === 'stale') return { adResults, stale: true };
-  }
-
-  if (input.hasVerifiedAdGrants) {
-    const adOutcome = await deps.trade.executeConfirmedAdGrants({
-      playerId: city.player_id,
-      cityId: city.id,
-      level: city.level,
-      gameDate: lastBatchResult.gameDate,
-      verifiedTaxByClass: input.verifiedTaxByClass ?? city.verified_tax_by_class,
-      verifiedHoursMilli: input.verifiedHoursMilli ?? city.verified_hours_milli,
-      nowMs: serverNow,
-      cityGuard,
-    });
-    adResults.push(...adOutcome.results);
-    if (adOutcome.aborted) return { adResults, stale: true };
-  }
-  return { adResults, stale: false };
+  const adOutcome = await deps.trade.executeConfirmedAdGrants({
+    playerId: city.player_id,
+    cityId: city.id,
+    level: city.level,
+    gameDate: lastBatchResult.gameDate,
+    verifiedTaxByClass: input.verifiedTaxByClass ?? city.verified_tax_by_class,
+    verifiedHoursMilli: input.verifiedHoursMilli ?? city.verified_hours_milli,
+    nowMs: serverNow,
+    cityGuard: { expectedSyncSeq: stampedSeq },
+  });
+  return { adResults: adOutcome.results, stale: adOutcome.aborted };
 }
 
 async function applyImmediateOpsStage(

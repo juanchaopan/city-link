@@ -57,7 +57,7 @@
 - **写一笔 credit**：事务的步骤和防重键见 `data-model.md` 第 10 节。手机按 seq 顺序计入，下一次同步回报 credits_applied。
 - **视频**：手机调 `ad.begin` 建 ad_grant，再调 `setServerSideVerificationData` 并 show()；微信回调 `adCallback` 验签、解密、改成已确认；这个玩家的下一次请求或 tick 按用途执行，手机在响应里拿到结果。每一步的做法、加速工程怎么记和核对、退路，都见 `data-model.md` 第 10 节“激励视频”。
 - **直接领取**：ops_switch 开着时可用；次数和防重见 `data-model.md` 第 10 节 free_grant。
-- **离线收益**：建 offline_claim 时一起写离线收益的 credit；翻倍和延长按 `data-model.md` 第 10 节的防重键。
+- **离线收益**：建 offline_claim 时一起写离线收益的 credit；离线维护费在盖章时直接从 city.money 扣；翻倍和延长按 `data-model.md` 第 10 节的防重键，只认最近一张、还没收下的记录；`offline.collect` 写 claimed_at。规则见 `offline-return.md`。
 - **升级**：`level.up` 以“level 还是 L、经验够了”为条件改 city.level。player.levels_rewarded 里没有这一级时，在同一个事务里写奖励和信。领取时写 credit；翻倍要先看视频。
 
 ## 7. 站内信、订阅通知和定时任务（ops）
@@ -93,4 +93,4 @@
   - 不看视频，钱不够就等税。
 - **数据**：机器人和真人用同一套表，靠 kind 区分。内测世界在正式发布前整体清空，国家从 1 重新生成。
 
-Last changed: #76 (2026-12-25)
+Last changed: #38 (2026-12-28)

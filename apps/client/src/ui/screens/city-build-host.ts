@@ -80,6 +80,7 @@ export interface CityBuildHostHandle {
   openTray(category?: BuildCategoryId, focusItemId?: string): void;
   closeTray(): void;
   isBuildStrokeMode(): boolean;
+  isDrawingOnMap(): boolean;
   shouldAcceptStroke(event: MapStrokeEvent): boolean;
   hasBlockingOverlay(): boolean;
   dismissOverlay(): boolean;
@@ -100,6 +101,7 @@ export interface CityBuildHostHandle {
   cancelActiveHold(): void;
   onCameraChange(): void;
   onExternalStateUpdate(next: CityScreenState): void;
+  setInteractionLocked(locked: boolean): void;
   syncBankruptcyHud(inProtection: boolean, remainingSec: number): void;
   tickFrame(deltaMs: number): void;
   destroy(): void;
@@ -683,6 +685,12 @@ function createBuildHostModeHandlers(rt: BuildHostRuntime) {
       const mode = rt.buildController.getMode();
       return mode === 'build' || mode === 'demolish';
     },
+    isDrawingOnMap() {
+      return (
+        rt.strokeDrag.mode !== 'none' ||
+        rt.buildController.getSnapshot(resolveSimNowMs(rt)).isDrawingStroke
+      );
+    },
     hasBlockingOverlay: () => rt.activeBubble !== null || rt.buildController.getMode() === 'tray',
     dismissOverlay() {
       if (rt.activeBubble) {
@@ -807,6 +815,10 @@ export function createCityBuildHost(options: CityBuildHostOptions): CityBuildHos
     },
     onExternalStateUpdate: (next) => {
       handleExternalStateSync(rt, next);
+    },
+    setInteractionLocked(locked) {
+      if (Boolean(rt.cityState.cityInteractionLocked) === locked) return;
+      rt.cityState = { ...rt.cityState, cityInteractionLocked: locked };
     },
     syncBankruptcyHud: (inProtection, remainingSec) => {
       syncBuildHostBankruptcyHud(rt, inProtection, remainingSec);

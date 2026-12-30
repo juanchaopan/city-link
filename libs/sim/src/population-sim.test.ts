@@ -1,6 +1,7 @@
 import type { SyncBuilding, SyncFacilityObject } from '@city-link/protocol';
 import { describe, expect, it } from 'vitest';
 import { stepDailyBuildingEvaluation } from './building-growth';
+import { mergeAndSortJobAssignments } from './job-rows';
 import {
   beginJobMatchingSession,
   computeCityPopulationSummary,
@@ -13,11 +14,7 @@ import {
   stepPopulationMoveInOut,
 } from './population-sim';
 import { rebuildRoadGridAndGraph } from './road-graph';
-import {
-  ensureBuildingRuntime,
-  mergeAndSortJobAssignments,
-  runMultiSourceRoadDijkstra,
-} from './sim-helpers';
+import { ensureBuildingRuntime, runMultiSourceRoadDijkstra } from './sim-helpers';
 import {
   addRoadSegment,
   createCitySimState,
