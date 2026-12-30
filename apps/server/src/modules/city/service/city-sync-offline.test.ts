@@ -1,15 +1,20 @@
 import {
+  adBeginResultSchema,
   adFreeClaimResultSchema,
   enterResultSchema,
+  levelUpResultSchema,
   MIN_PROTOCOL_VERSION,
   offlineCollectResultSchema,
   PROTOCOL_VERSION,
   sessionResumeResultSchema,
   type CitySyncRequest,
+  type SyncConstruction,
+  type SyncFacilityObject,
   type SyncRoadSegment,
 } from '@city-link/protocol';
 import {
   BALANCE_CONFIG_V1,
+  computeCreditXp,
   CONFIG_VERSION,
   createEmptyVerifiedState,
   encodeVerifiedState,
@@ -17,6 +22,7 @@ import {
   tileIndexOf,
 } from '@city-link/sim';
 import { describe, expect, it } from 'vitest';
+import { createMemoryCityRepository } from '../../../adapters/memory/city-repository';
 import { createMemoryTradeRepository } from '../../../adapters/memory/trade-repository';
 import { createMemoryServer, type MemoryServer } from '../../../memory';
 import {
@@ -321,6 +327,165 @@ describe('city.sync 结离线段', () => {
     expect(cityDocOf(server, city).money).toBe(paid);
   });
 
+  it('离线段先动工把余额压到红线以下、1 秒后撤销全额退款，仍按离开时资金扣满离线维护费', async () => {
+    const { clock, server, city } = await startAwayCity({
+      money: 1_000_000,
+      hourlyTax: 0,
+      toll: 0,
+    });
+    mustGet(server.database.slots.get(city.slotId), 'slot').terrain_file_id = null;
+    cityDocOf(server, city).level = 3;
+    const policeCost = BALANCE_CONFIG_V1.money.publicServices.policeStation.buildCost;
+    const buildCount = 3;
+    const totalBuildCost = policeCost * buildCount;
+
+    clock.now += 480 * GAME_HOUR_MS;
+    const buildStartAt = clock.now;
+    const buildFinishAt = buildStartAt + 120_000;
+    const objectsUpsert: SyncFacilityObject[] = Array.from({ length: buildCount }, (_, i) => ({
+      id: 100 + i,
+      kind: 'public_service',
+      subtype: 'policeStation',
+      level: 1,
+      anchorX: 40 + i * 6,
+      anchorY: 40,
+      width: 2,
+      depth: 2,
+      status: 'constructing',
+      startedAt: buildStartAt,
+      finishAt: buildFinishAt,
+    }));
+    const constructionsUpsert: SyncConstruction[] = objectsUpsert.map((obj, i) => ({
+      id: 200 + i,
+      objectId: obj.id,
+      kind: 'build',
+      fromLevel: 0,
+      toLevel: 1,
+      paid: policeCost,
+      startedAt: buildStartAt,
+      finishAt: buildFinishAt,
+      undoUntil: buildStartAt + 10_000,
+    }));
+
+    // 离开时 1_000_000，离线段动工扣 1_800_000 把核对后余额压到 -800_000，但红线保底基数是离开时的 1_000_000
+    const buildRes = await callSyncOk(
+      server,
+      city,
+      { batchId: 'batch-attack-build', syncSeq: 0, clientSentAt: clock.now },
+      {
+        moneyDelta: -totalBuildCost,
+        expenseReported: totalBuildCost,
+        changes: makeSyncChanges({ objectsUpsert, constructionsUpsert }),
+      },
+    );
+    const fullMaintenance = 480 * HOURLY_MAINTENANCE;
+    expect(buildRes.offlineClaim?.maintenance).toBe(fullMaintenance);
+    expect(cityDocOf(server, city).money).toBe(1_000_000 - totalBuildCost - fullMaintenance);
+
+    // 1 秒后（10 秒撤销窗口内）撤销全部工程拿到全额退款，净资金仍是离开时资金扣满离线维护费
+    clock.now += 1_000;
+    await callSyncOk(
+      server,
+      city,
+      { batchId: 'batch-attack-cancel', syncSeq: 1, clientSentAt: clock.now },
+      {
+        moneyDelta: totalBuildCost,
+        expenseReported: 0,
+        changes: makeSyncChanges({
+          objectsRemove: objectsUpsert.map((o) => o.id),
+          constructionsCancel: {
+            cancelledIds: constructionsUpsert.map((c) => c.id),
+            clientCancelledBorderConstructionIds: [],
+          },
+        }),
+      },
+    );
+    expect(cityDocOf(server, city).money).toBe(1_000_000 - fullMaintenance);
+  });
+
+  it('重建基线的离线段按规则核验人口经验，欠债为 0、超上限截断，在线段重建仍忽略 xpDelta', async () => {
+    const saveHash = 'c'.repeat(64);
+    const setupRebuildCity = async (departure: Departure) => {
+      const ctx = await startAwayCity(departure);
+      Object.assign(cityDocOf(ctx.server, ctx.city), {
+        sync_seq: 3,
+        save_seq: 3,
+        save_hash: saveHash,
+        save_money: departure.money ?? START_MONEY,
+        save_credits_applied: 1,
+      });
+      return ctx;
+    };
+
+    // 1. 离线段重建基线：合法人口经验放行，超 480 小时上限截断并记审计
+    const okCtx = await setupRebuildCity({ population: 10_000 });
+    okCtx.clock.now += 600 * GAME_HOUR_MS;
+    const cappedRes = await callSyncOk(
+      okCtx.server,
+      okCtx.city,
+      { batchId: 'batch-rb-xp-cap', syncSeq: 0, clientSentAt: okCtx.clock.now },
+      {
+        xpDelta: 100_000_000,
+        baselineRebuild: { saveHash, creditsApplied: 1, fullChanges: makeSyncChanges() },
+      },
+    );
+    const max480Xp = 480 * 150;
+    expect(cappedRes.xpTotal).toBe(max480Xp);
+    expect(cityDocOf(okCtx.server, okCtx.city).xp_total).toBe(max480Xp);
+    expect(
+      okCtx.server.database.syncAudits.get(`${okCtx.city.cityId}_${String(cappedRes.gameDate)}`)
+        ?.last_reasons,
+    ).toContain('XP_DELTA_CAPPED');
+
+    // 2. 离开时欠债且本批核销 level_reward 转正：人口经验严格为 0；核销 toll 仅放行入账经验
+    const debtCtx = await setupRebuildCity({ population: 10_000, money: -100, toll: 0 });
+    await debtCtx.server.app.trade.grantCredit({
+      cityId: debtCtx.city.cityId,
+      source: 'level_reward',
+      sourceId: 'lr-rb-debt',
+      amount: 1_500_000,
+      gameDate: 0,
+      nowMs: debtCtx.clock.now,
+    });
+    const tollAmount = 1_000_000;
+    await debtCtx.server.app.trade.grantCredit({
+      cityId: debtCtx.city.cityId,
+      source: 'toll',
+      sourceId: 'toll-rb-debt',
+      amount: tollAmount,
+      gameDate: 0,
+      nowMs: debtCtx.clock.now,
+    });
+    debtCtx.clock.now += 30 * GAME_HOUR_MS;
+    const debtRes = await callSyncOk(
+      debtCtx.server,
+      debtCtx.city,
+      { batchId: 'batch-rb-xp-debt', syncSeq: 0, clientSentAt: debtCtx.clock.now },
+      {
+        creditsApplied: 3,
+        xpDelta: 100_000_000,
+        baselineRebuild: { saveHash, creditsApplied: 1, fullChanges: makeSyncChanges() },
+      },
+    );
+    const expectedTollXp = computeCreditXp({ source: 'toll', amount: tollAmount }, 1);
+    expect(debtRes.xpTotal).toBe(expectedTollXp);
+
+    // 3. 在线段（未超 10 分钟离线门槛）重建基线：即使上报 xpDelta 也必须忽略
+    const onlineCtx = await setupRebuildCity({ population: 10_000 });
+    onlineCtx.clock.now += 5 * GAME_HOUR_MS;
+    const onlineRes = await callSyncOk(
+      onlineCtx.server,
+      onlineCtx.city,
+      { batchId: 'batch-rb-xp-online', syncSeq: 0, clientSentAt: onlineCtx.clock.now },
+      {
+        xpDelta: 500,
+        baselineRebuild: { saveHash, creditsApplied: 1, fullChanges: makeSyncChanges() },
+      },
+    );
+    expect(onlineRes.xpTotal).toBe(0);
+    expect(cityDocOf(onlineCtx.server, onlineCtx.city).xp_total).toBe(0);
+  });
+
   it('带存档头的离线段在登记的存档资金里也扣掉维护费', () => {
     const request = makeSyncRequest(
       { cityId: 'p1_1', sessionId: 's1' },
@@ -390,6 +555,188 @@ describe('离线段盖章后的中断补做与重放', () => {
       expect(cityDocOf(server, city).money).toBe(START_MONEY - 30 * HOURLY_MAINTENANCE);
     },
   );
+
+  it('并发 level.up 与离线段 city.sync 交错时，离线记录与离线/过路费入账均可靠落库，随后翻倍与收下均成功', async () => {
+    const level2Xp = BALANCE_CONFIG_V1.experience.levelThresholds[1] + 50;
+
+    // 场景 A：city.sync 盖章后、进第 13 步之前，level.up 切入（先补做离线记录和过路费再升级）
+    const runWithRaceAtStamp = async (viaServiceLevelUp: boolean) => {
+      const { clock, server, city } = await startAwayCity();
+      cityDocOf(server, city).xp_total = level2Xp;
+      const baseCityRepo = createMemoryCityRepository(server.database);
+      let injected = false;
+      let levelUpPromise: Promise<unknown> | null = null;
+      const app = createAppOnServer(server, () => clock.now, {
+        cityRepository: {
+          ...baseCityRepo,
+          async stampCitySync(input) {
+            const ok = await baseCityRepo.stampCitySync(input);
+            if (ok && !injected) {
+              injected = true;
+              if (viaServiceLevelUp) {
+                levelUpPromise = app.city.levelUp({
+                  player: mustGet(server.database.players.get(city.playerId), 'player'),
+                  cityId: city.cityId,
+                  sessionId: city.sessionId,
+                });
+                await levelUpPromise;
+              } else {
+                const upRes = await baseCityRepo.upgradeCityLevelTransaction({
+                  cityId: city.cityId,
+                  playerId: city.playerId,
+                  expectedLevel: 1,
+                  expectedSessionId: city.sessionId,
+                  rewardMoney: BALANCE_CONFIG_V1.money.levelUpRewards[1],
+                  rewardMailId: `level_reward_${city.playerId}_2`,
+                  nowMs: clock.now,
+                });
+                expect(upRes.status).toBe('upgraded');
+              }
+            }
+            return ok;
+          },
+        },
+      });
+
+      clock.now += 30 * GAME_HOUR_MS;
+      const syncRes = await app.city.syncCity({
+        player: mustGet(server.database.players.get(city.playerId), 'player'),
+        request: makeSyncRequest(city, {
+          batchId: 'batch-levelup-race',
+          syncSeq: 0,
+          clientSentAt: clock.now,
+        }),
+      });
+      const claim = mustGet(syncRes.offlineClaim, 'offlineClaim');
+      expect(server.database.offlineClaims.get(claim.id)).toBeDefined();
+      expect(creditAmounts(server, city, 'offline')).toEqual([30 * HOURLY_TAX]);
+      expect(creditAmounts(server, city, 'toll')).toEqual([TOLL]);
+      expect(syncRes.newCredits.map((c) => c.source)).toEqual(
+        expect.arrayContaining(['offline', 'toll']),
+      );
+      expect(cityDocOf(server, city).level).toBe(2);
+
+      // 随后 ad.begin、ad.freeClaim、offline.collect 全部成功，不报 NOT_FOUND
+      await callOk(
+        server,
+        city.openid,
+        {
+          action: 'ad.begin',
+          protocolVersion: PROTOCOL_VERSION,
+          purpose: 'double_offline',
+          cityId: city.cityId,
+          targetId: claim.id,
+        },
+        adBeginResultSchema,
+      );
+      await callOk(
+        server,
+        city.openid,
+        {
+          action: 'ad.freeClaim',
+          protocolVersion: PROTOCOL_VERSION,
+          purpose: 'double_offline',
+          cityId: city.cityId,
+          targetId: claim.id,
+        },
+        adFreeClaimResultSchema,
+      );
+      expect(
+        await callOk(
+          server,
+          city.openid,
+          {
+            action: 'offline.collect',
+            protocolVersion: PROTOCOL_VERSION,
+            cityId: city.cityId,
+            offlineClaimId: claim.id,
+          },
+          offlineCollectResultSchema,
+        ),
+      ).toMatchObject({ collected: true });
+    };
+
+    await runWithRaceAtStamp(true);
+    await runWithRaceAtStamp(false);
+
+    // 场景 B：level.up 在 city.sync 盖章前读到 sync_seq=0，随后 city.sync 盖章 sync_seq=1，level.up 遇 expectedSyncSeq 冲突重试并先补做再升级
+    const { clock, server, city } = await startAwayCity();
+    cityDocOf(server, city).xp_total = level2Xp;
+    const baseCityRepo = createMemoryCityRepository(server.database);
+    let syncStampedDuringLevelUp = false;
+    const app = createAppOnServer(server, () => clock.now, {
+      cityRepository: {
+        ...baseCityRepo,
+        async upgradeCityLevelTransaction(input) {
+          if (!syncStampedDuringLevelUp) {
+            syncStampedDuringLevelUp = true;
+            // 模拟 city.sync 在 level.up 读完 city 后、事务提交前完成了离线段盖章
+            const stamped = await baseCityRepo.stampCitySync({
+              cityId: city.cityId,
+              expectedSyncSeq: 0,
+              expectedSessionId: city.sessionId,
+              patch: {
+                sync_seq: 1,
+                last_sync_at: clock.now,
+                last_batch_id: 'batch-interleaved',
+                last_batch_result: {
+                  syncSeq: 1,
+                  adjustDelta: 0,
+                  gameDate: 1,
+                  offlineClaimDraft: {
+                    id: `${city.cityId}_${String(LEFT_AT)}`,
+                    city_id: city.cityId,
+                    from_time: LEFT_AT,
+                    to_time: clock.now,
+                    cap_hours: 480,
+                    extra_hours: 0,
+                    tax_rate_by_class: cityDocOf(server, city).tax_by_class,
+                    tax_by_class: { ...NO_TAX, residential: 30 * HOURLY_TAX },
+                    maintenance: 30 * HOURLY_MAINTENANCE,
+                    tolls_shown: TOLL,
+                    total_tax: 30 * HOURLY_TAX,
+                    game_date: 1,
+                  },
+                  plannedTollTransfer: { amount: TOLL, tollUpto: 1 },
+                  cityEndReason: null,
+                  immediateOps: [],
+                  postCommitDone: false,
+                  intermediateStampedAt: null,
+                  departure: null,
+                },
+                last_offline_claim_id: `${city.cityId}_${String(LEFT_AT)}`,
+                verified_file: mustGet(cityDocOf(server, city).verified_file, 'verified_file'),
+                verified_version: 1,
+                money: START_MONEY - 30 * HOURLY_MAINTENANCE,
+                xp: level2Xp,
+                xp_total: level2Xp,
+                credits_applied: 1,
+                adjust_pending: 0,
+                verified_tax_by_class: cityDocOf(server, city).verified_tax_by_class,
+                verified_hours_milli: cityDocOf(server, city).verified_hours_milli,
+              },
+            });
+            expect(stamped).toBe(true);
+          }
+          return baseCityRepo.upgradeCityLevelTransaction(input);
+        },
+      },
+    });
+
+    clock.now += 30 * GAME_HOUR_MS;
+    const upRes = levelUpResultSchema.parse(
+      await app.city.levelUp({
+        player: mustGet(server.database.players.get(city.playerId), 'player'),
+        cityId: city.cityId,
+        sessionId: city.sessionId,
+      }),
+    );
+    expect(upRes.level).toBe(2);
+    expect(cityDocOf(server, city).sync_seq).toBe(2);
+    expect(server.database.offlineClaims.has(`${city.cityId}_${String(LEFT_AT)}`)).toBe(true);
+    expect(creditAmounts(server, city, 'offline')).toEqual([30 * HOURLY_TAX]);
+    expect(creditAmounts(server, city, 'toll')).toEqual([TOLL]);
+  });
 
   it('重放同一批时资金、经验和离线记录和第一次一样', async () => {
     const { server, city, step, result } = await returnAfter(

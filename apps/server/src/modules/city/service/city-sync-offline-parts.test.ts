@@ -5,10 +5,12 @@ import {
   createEmptyVerifiedState,
   decodeVerifiedState,
   encodeVerifiedState,
+  getBankruptcyRedline,
 } from '@city-link/sim';
 import { describe, expect, it } from 'vitest';
 import { createMemoryServer } from '../../../memory';
 import {
+  callSync,
   callSyncOk,
   createTestCity,
   makeSyncChanges,
@@ -155,7 +157,7 @@ async function startReturn(money = START_MONEY) {
     const file = mustGet(doc().verified_file, 'verified_file');
     return decodeVerifiedState(mustGet(server.database.verifiedFiles.get(file), 'bytes')).totals;
   };
-  return { clock, doc, send, sendParts, settle, totals };
+  return { clock, server, city, doc, send, sendParts, settle, totals };
 }
 
 async function settleInParts(parts: readonly Part[], money?: number) {
@@ -276,5 +278,123 @@ describe('分成几片上报的离线段', () => {
       expect(maintenance).toBe(DEPARTURE_MAINTENANCE);
       expect(money).toBe(START_MONEY - DEPARTURE_MAINTENANCE);
     }
+  });
+});
+
+describe('破产保护期内多分片离线跨过截止时刻', () => {
+  const LEVEL3_REDLINE = getBankruptcyRedline(3);
+  const PROTECTION_MS = TIME.bankruptcyProtectionSec * 1_000;
+  const BUFFER_SEC = TIME.bankruptcyOfflineOnlineBufferSec;
+  const HOUR_MS = 3_600_000;
+
+  /** 造一座在破产保护期内离开、有一笔待核销入账的城市。 */
+  async function startBankruptReturn(params: {
+    startMoney: number;
+    creditAmount: number;
+    awayMs: number;
+  }) {
+    const ctx = await startReturn(params.startMoney);
+    ctx.clock.now = LEFT_AT;
+    Object.assign(ctx.doc(), {
+      bankrupt_since: LEFT_AT,
+      bankrupt_deadline: LEFT_AT + PROTECTION_MS,
+      bankrupt_online_left: null,
+      last_sync_at: LEFT_AT,
+    });
+    await ctx.server.app.trade.grantCredit({
+      cityId: ctx.city.cityId,
+      source: 'ad_money',
+      sourceId: 'credit-bankrupt-part1',
+      amount: params.creditAmount,
+      gameDate: 1,
+      nowMs: LEFT_AT,
+    });
+    ctx.clock.now = LEFT_AT + params.awayMs;
+    return ctx;
+  }
+
+  it('离线超 12 小时截止且中间分片核销入账高于红线、末片扣维护费回落到红线及以下，转入 24 分钟缓冲而不直接结束城市', async () => {
+    // 离开时余额高于红线 10_000、低于红线进入保护；离开 15 小时（900 游戏小时，维护费封顶 480 * STATION_HOURLY = 960_000）
+    const ctx = await startBankruptReturn({
+      startMoney: LEVEL3_REDLINE - 10_000,
+      creditAmount: 100_000,
+      awayMs: 15 * HOUR_MS,
+    });
+    const part1 = await ctx.send('batch-bp-p1', {
+      partIndex: 1,
+      partCount: 2,
+      creditsApplied: 2,
+    });
+    expect(ctx.doc().money).toBe(LEVEL3_REDLINE + 90_000);
+    expect(part1.bankruptSince).toBe(LEFT_AT);
+    expect(part1.bankruptOnlineLeftSec).toBe(BUFFER_SEC);
+    expect(ctx.doc().status).toBe('active');
+
+    // 1 秒后末片扣离线维护费（保底按离开时资金，停在原数上不额外扣）再叠加造价回落到红线及以下
+    ctx.clock.now += 1_000;
+    const part2 = await ctx.send('batch-bp-p2', {
+      partIndex: 2,
+      partCount: 2,
+      creditsApplied: 2,
+      moneyDelta: -100_000,
+      expenseReported: 100_000,
+    });
+    expect(ctx.doc().status).toBe('active');
+    expect(ctx.doc().money).toBeLessThanOrEqual(LEVEL3_REDLINE);
+    expect(part2.bankruptOnlineLeftSec).toBe(BUFFER_SEC - 1);
+    expect(part2.offlineClaim).toBeDefined();
+  });
+
+  it('离线超 12 小时截止且中间分片核销大额入账、末片结算后仍高于红线，正常解除破产保护', async () => {
+    const ctx = await startBankruptReturn({
+      startMoney: LEVEL3_REDLINE - 10_000,
+      creditAmount: 2_000_000,
+      awayMs: 15 * HOUR_MS,
+    });
+    await ctx.send('batch-bp-recover-p1', { partIndex: 1, partCount: 2, creditsApplied: 2 });
+    ctx.clock.now += 1_000;
+    const part2 = await ctx.send('batch-bp-recover-p2', {
+      partIndex: 2,
+      partCount: 2,
+      creditsApplied: 2,
+    });
+    expect(part2.bankruptSince).toBeNull();
+    expect(part2.bankruptDeadline).toBeNull();
+    expect(part2.bankruptOnlineLeftSec).toBeNull();
+    expect(ctx.doc().status).toBe('active');
+  });
+
+  it('在线未超离线门槛时中间分片暂高于红线、末片在线跨过 12 小时截止回落到红线及以下，直接结束城市', async () => {
+    const ctx = await startBankruptReturn({
+      startMoney: LEVEL3_REDLINE - 10_000,
+      creditAmount: 100_000,
+      awayMs: PROTECTION_MS - 60_000,
+    });
+    // 上次同步就在 1 分钟前，未超离线门槛
+    ctx.doc().last_sync_at = ctx.clock.now - 60_000;
+    const part1 = await ctx.send('batch-bp-online-p1', {
+      partIndex: 1,
+      partCount: 2,
+      creditsApplied: 2,
+    });
+    expect(part1.bankruptOnlineLeftSec).toBeNull();
+
+    // 2 分钟后在线跨过 12 小时截止且花回红线以下 -> 直接结束城市
+    ctx.clock.now += 120_000;
+    const part2Res = await callSync(
+      ctx.server,
+      ctx.city,
+      { batchId: 'batch-bp-online-p2', syncSeq: ctx.doc().sync_seq, clientSentAt: ctx.clock.now },
+      {
+        partIndex: 2,
+        partCount: 2,
+        creditsApplied: 2,
+        moneyDelta: -100_000,
+        expenseReported: 100_000,
+      },
+    );
+    expect(part2Res).toMatchObject({ ok: false, code: 'CITY_ENDED' });
+    expect(ctx.doc().status).toBe('ending');
+    expect(ctx.doc().end_reason).toBe('bankrupt');
   });
 });

@@ -252,6 +252,7 @@ describe('settleOfflineGap', () => {
   const redline = getBankruptcyRedline(LEVEL);
 
   function settle(overrides: Partial<SettleOfflineGapInput> = {}) {
+    const moneyBeforeMaintenance = overrides.moneyBeforeMaintenance ?? 1_000_000;
     return settleOfflineGap({
       cityId: 'p1_1',
       level: LEVEL,
@@ -260,7 +261,8 @@ describe('settleOfflineGap', () => {
       isBot: false,
       partIndex: 1,
       partCount: 1,
-      moneyBeforeMaintenance: 1_000_000,
+      departureMoney: moneyBeforeMaintenance,
+      moneyBeforeMaintenance,
       hourlyMaintenanceFloor: HOURLY_MAINTENANCE,
       taxRateByClass: NORMAL_RATES,
       verifiedTaxByClass: { ...NO_TAX, residential: 10_000 },
@@ -317,6 +319,28 @@ describe('settleOfflineGap', () => {
     });
     expect(res?.claim.maintenance).toBe(CAP_HOURS * HOURLY_MAINTENANCE);
     expect(res?.totalTax).toBe(CAP_HOURS * 1_000);
+  });
+
+  it('离线段本批动工把资金压到红线以下，仍按离开时资金扣满离线维护费', () => {
+    const res = settle({
+      departureMoney: 1_000_000,
+      moneyBeforeMaintenance: redline - 50_000,
+      verifiedHoursMilli: 0,
+    });
+    expect(res?.claim.maintenance).toBe(600_000);
+    expect(res?.nextMoney).toBe(redline - 650_000);
+    expect(res?.bankruptcyMoney).toBe(redline - 650_000);
+  });
+
+  it('离开时已在红线以下且本批无离线税和过路费，即使前片转正也不多扣维护费', () => {
+    const res = settle({
+      departureMoney: redline - 40_000,
+      moneyBeforeMaintenance: 1_000_000,
+      verifiedHoursMilli: 0,
+    });
+    expect(res?.claim.maintenance).toBe(0);
+    expect(res?.nextMoney).toBe(1_000_000);
+    expect(res?.bankruptcyMoney).toBe(1_000_000);
   });
 
   it('没超过门槛、或者是没盖章的中间分片时不结', () => {

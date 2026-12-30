@@ -421,6 +421,7 @@ function verifyBatchXp(
     ? {
         totalPopulation: Math.max(departure.population, nextPopulation),
         cityMoney: departure.money,
+        nextMoney: departure.money,
       }
     : { totalPopulation: nextPopulation, cityMoney: input.cityMeta.money };
   return verifyXpDelta(

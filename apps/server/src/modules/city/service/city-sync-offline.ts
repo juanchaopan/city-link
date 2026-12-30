@@ -123,30 +123,11 @@ function toOfflineClaimDraft(
   };
 }
 
-/** 中间分片不推进破产状态，只有已经在红线以下、这一片还没回到红线以上时才继续走倒计时。 */
-function holdBankruptcyOnIntermediatePart(
-  { city, request }: SyncMoneyInput,
-  money: number,
-  redline: number,
-): BankruptcyTransitionResult | null {
-  if (request.partIndex === request.partCount) return null;
-  if (city.bankrupt_since !== null && money <= redline) return null;
-  const inProtection = city.bankrupt_since !== null;
-  return {
-    redline,
-    inProtection,
-    bankruptSince: city.bankrupt_since,
-    bankruptDeadline: inProtection ? city.bankrupt_deadline : null,
-    bankruptOnlineLeftSec: inProtection ? (city.bankrupt_online_left ?? null) : null,
-    shouldEndCity: false,
-    event: 'none',
-  };
-}
-
-function evaluateCityBankruptcy(input: SyncMoneyInput, money: number): BankruptcyTransitionResult {
-  const { city, player, serverNow } = input;
-  const held = holdBankruptcyOnIntermediatePart(input, money, getBankruptcyRedline(city.level));
-  if (held) return held;
+function computeBankruptcyClock(
+  city: CityDoc,
+  player: PlayerDoc,
+  serverNow: number,
+): { isOfflineGap: boolean; elapsedSec: number } {
   // 倒计时从上一次盖章接着走，中间的分片也算盖章，所以这里的时间段和离线段分开判。
   const clockRef = Math.max(city.last_sync_at, city.last_batch_result?.intermediateStampedAt ?? 0);
   const { isOfflineGap } = resolveSyncWindow({
@@ -157,6 +138,66 @@ function evaluateCityBankruptcy(input: SyncMoneyInput, money: number): Bankruptc
     partCount: 1,
   });
   const elapsedSec = Math.max(0, Math.floor((serverNow - clockRef) / MS_PER_SEC));
+  return { isOfflineGap, elapsedSec };
+}
+
+function holdProtectedIntermediatePart(
+  city: CityDoc,
+  redline: number,
+  serverNow: number,
+  isOfflineGap: boolean,
+): BankruptcyTransitionResult {
+  const deadline = city.bankrupt_deadline;
+  if (city.bankrupt_since === null || deadline === null) {
+    return {
+      redline,
+      inProtection: false,
+      bankruptSince: null,
+      bankruptDeadline: null,
+      bankruptOnlineLeftSec: null,
+      shouldEndCity: false,
+      event: 'none',
+    };
+  }
+  const enteredGrace = isOfflineGap && city.bankrupt_online_left == null && serverNow >= deadline;
+  return {
+    redline,
+    inProtection: true,
+    bankruptSince: city.bankrupt_since,
+    bankruptDeadline: deadline,
+    bankruptOnlineLeftSec: enteredGrace
+      ? BALANCE_CONFIG_V1.time.bankruptcyOfflineOnlineBufferSec
+      : (city.bankrupt_online_left ?? null),
+    shouldEndCity: false,
+    event: enteredGrace ? 'entered_online_grace' : 'none',
+  };
+}
+
+/**
+ * 中间分片不新触发也不提前解除破产保护；但已在破产保护期且离线跨过截止时刻时，
+ * 先转入 24 分钟在线缓冲，避免写入 intermediateStampedAt 后末片回落红线以下被误判为在线过期。
+ */
+function holdBankruptcyOnIntermediatePart(
+  { city, request, serverNow }: SyncMoneyInput,
+  money: number,
+  redline: number,
+  isOfflineGap: boolean,
+): BankruptcyTransitionResult | null {
+  if (request.partIndex === request.partCount) return null;
+  if (city.bankrupt_since !== null && money <= redline) return null;
+  return holdProtectedIntermediatePart(city, redline, serverNow, isOfflineGap);
+}
+
+function evaluateCityBankruptcy(input: SyncMoneyInput, money: number): BankruptcyTransitionResult {
+  const { city, player, serverNow } = input;
+  const { isOfflineGap, elapsedSec } = computeBankruptcyClock(city, player, serverNow);
+  const held = holdBankruptcyOnIntermediatePart(
+    input,
+    money,
+    getBankruptcyRedline(city.level),
+    isOfflineGap,
+  );
+  if (held) return held;
   return evaluateBankruptcyTransition({
     level: city.level,
     money,
@@ -181,6 +222,7 @@ export function settleSyncMoney(input: SyncMoneyInput): SyncMoneySettlement {
     partCount: request.partCount,
     cityId: city.id,
     level: city.level,
+    departureMoney: input.departure.money,
     moneyBeforeMaintenance: verifiedMoney,
     hourlyMaintenanceFloor: input.departure.hourlyMaintenance,
     taxRateByClass: city.tax_by_class,

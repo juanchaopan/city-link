@@ -377,6 +377,9 @@ function checkCloudbaseUpgradeCity(
   if (isCityEndedOrEnding(stored)) return { status: 'city_ended' };
   if (stored.session_id !== input.expectedSessionId) return { status: 'session_expired' };
   if (stored.level !== input.expectedLevel) return { status: 'level_conflict' };
+  if (input.expectedSyncSeq !== undefined && stored.sync_seq !== input.expectedSyncSeq) {
+    return { status: 'level_conflict' };
+  }
   if (!canCityLevelUp(stored.level, stored.xp_total)) return { status: 'not_eligible' };
   return null;
 }

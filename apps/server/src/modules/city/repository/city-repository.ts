@@ -469,6 +469,8 @@ export interface UpgradeCityLevelTxInput {
   playerId: string;
   expectedLevel: number;
   expectedSessionId: string;
+  /** 传入时事务内校验 city.sync_seq 仍等于该值，避免与并发盖章交错跳过中断补做。 */
+  expectedSyncSeq?: number;
   rewardMoney: number;
   rewardMailId: string;
   nowMs: number;

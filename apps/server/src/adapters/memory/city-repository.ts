@@ -489,6 +489,9 @@ function checkUpgradeCityPreconditions(
   if (isCityEndedOrEnding(city)) return { status: 'city_ended' };
   if (city.session_id !== input.expectedSessionId) return { status: 'session_expired' };
   if (city.level !== input.expectedLevel) return { status: 'level_conflict' };
+  if (input.expectedSyncSeq !== undefined && city.sync_seq !== input.expectedSyncSeq) {
+    return { status: 'level_conflict' };
+  }
   if (!canCityLevelUp(city.level, city.xp_total)) return { status: 'not_eligible' };
   return null;
 }

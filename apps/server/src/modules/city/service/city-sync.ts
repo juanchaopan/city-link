@@ -21,15 +21,18 @@ import {
   BALANCE_CONFIG_V1,
   buildBaselineChangesFromSave,
   capDisplayXp,
+  clampInt,
   computeSaveHash,
   decodeCitySave,
   deriveMaxSaleCapsFromHistory,
   encodeVerifiedState,
   recordRegionResultIntoSaleCapHistory,
+  resolveSyncWindow,
   updateXpLevelMilestones,
   VERIFIED_DATA_VERSION,
   verifyBaselineRebuild,
   verifySyncBatch,
+  verifyXpDelta,
   type CityMetaForVerify,
   type SimTerrainView,
   type SyncAuditClip,
@@ -94,6 +97,7 @@ import {
   executePostCommitWrites,
   loadVerifiedStateOrEmpty,
   recoverPendingPostCommit,
+  recoverPendingPostCommitWithStatus,
   type PostCommitDeps,
 } from './city-sync-postcommit';
 import type { SlotClimateCache, TerrainViewCache } from './terrain-cache';
@@ -424,12 +428,62 @@ function sumCreditsAfterSeq(credits: readonly PendingCredit[], afterSeq: number)
   return total;
 }
 
+function verifyBaselineOfflineXp(params: {
+  base: BatchVerificationParams;
+  rebuildRes: Extract<ReturnType<typeof verifyBaselineRebuild>, { ok: true }>;
+  unappliedCredits: readonly PendingCredit[];
+  nextCreditsApplied: number;
+}): { xpDelta: number; audit: SyncAuditClip } {
+  const { city, player, request, departure, serverNow } = params.base;
+  const window = resolveSyncWindow({
+    lastSyncAt: city.last_sync_at,
+    serverNow,
+    isBot: player.kind === 'bot',
+    partIndex: request.partIndex,
+    partCount: request.partCount,
+  });
+  if (!window.isOfflineGap || request.xpDelta <= 0) {
+    return { xpDelta: 0, audit: params.rebuildRes.audit };
+  }
+  const reasonsSet = new Set(params.rebuildRes.audit.reasons);
+  const newlyAppliedCredits = params.unappliedCredits.filter(
+    (credit) => credit.seq > city.credits_applied && credit.seq <= params.nextCreditsApplied,
+  );
+  const xpRes = verifyXpDelta(
+    {
+      reportedXpDelta: request.xpDelta,
+      totalPopulation: Math.max(
+        departure.population,
+        params.rebuildRes.verifiedState.totals.totalPopulation,
+      ),
+      cityMoney: departure.money,
+      nextMoney: departure.money,
+      onlineHoursMilli: window.xpHoursMilli,
+      cappedTotalTax: 0,
+      newlyAppliedCredits,
+      levelIdx: clampInt(city.level - 1, 0, 9),
+      config: BALANCE_CONFIG_V1,
+    },
+    { add: (reason) => reasonsSet.add(reason) },
+  );
+  const reasons = [...reasonsSet];
+  return {
+    xpDelta: xpRes.verifiedXpDelta,
+    audit: {
+      ...params.rebuildRes.audit,
+      clipped: params.rebuildRes.audit.clipped || reasons.length > 0,
+      reasons,
+      clippedXp: params.rebuildRes.audit.clippedXp + xpRes.clippedXp,
+    },
+  };
+}
+
 function toBaselineComputedBatch(
-  city: CityDoc,
+  base: BatchVerificationParams,
   rebuildRes: Extract<ReturnType<typeof verifyBaselineRebuild>, { ok: true }>,
   unappliedCredits: readonly PendingCredit[],
-  serverNow: number,
 ): ComputedSyncBatch {
+  const { city, serverNow } = base;
   const rawMoney = rebuildRes.expectedMoneyAfterCredits;
   const maxAllowedBankruptMoney =
     city.money + sumCreditsAfterSeq(unappliedCredits, city.credits_applied);
@@ -442,18 +496,25 @@ function toBaselineComputedBatch(
     city.bankrupt_since !== null
       ? Math.max(rebuildRes.creditsApplied, city.credits_applied)
       : rebuildRes.creditsApplied;
+  const { xpDelta, audit } = verifyBaselineOfflineXp({
+    base,
+    rebuildRes,
+    unappliedCredits,
+    nextCreditsApplied,
+  });
+  const nextXpTotal = city.xp_total + xpDelta;
   return {
     nextVerifiedState: rebuildRes.verifiedState,
     adjustDelta,
     verifiedMoney,
-    nextXp: capDisplayXp(city.xp_total, city.level),
-    nextXpTotal: city.xp_total,
-    nextXpLevelAt: updateXpLevelMilestones(city.xp_level_at ?? [], city.xp_total, serverNow),
+    nextXp: capDisplayXp(nextXpTotal, city.level),
+    nextXpTotal,
+    nextXpLevelAt: updateXpLevelMilestones(city.xp_level_at ?? [], nextXpTotal, serverNow),
     nextCreditsApplied,
     nextVerifiedTaxByClass: city.verified_tax_by_class,
     nextVerifiedHoursMilli: city.verified_hours_milli,
     effectiveTaxByClass: { ...city.tax_by_class },
-    audit: rebuildRes.audit,
+    audit,
   };
 }
 
@@ -545,7 +606,7 @@ async function computeBaselineRebuildBatch(
   if (!rebuildRes.ok) {
     throw new AppError('BAD_REQUEST', rebuildRes.reason);
   }
-  return toBaselineComputedBatch(city, rebuildRes, aux.creditsCtx.unappliedCredits, serverNow);
+  return toBaselineComputedBatch(params, rebuildRes, aux.creditsCtx.unappliedCredits);
 }
 
 async function loadBatchVerifyInputs(params: BatchVerificationParams, nextCreditsApplied: number) {
@@ -1695,6 +1756,52 @@ interface PostStampCommitParams {
   serverNow: number;
 }
 
+const MAX_STALE_POSTCOMMIT_SETTLE_ROUNDS = 3;
+
+async function trySettleStalePostCommitRound(
+  deps: SyncCityDeps,
+  cityId: string,
+  stampedSeq: number,
+): Promise<'settled' | 'retry'> {
+  const latest = await deps.repository.findCityById(cityId);
+  if (latest?.status !== 'active') {
+    throw new AppError('CITY_ENDED', '城市已结束');
+  }
+  const lastResult = latest.last_batch_result;
+  if (lastResult?.syncSeq !== stampedSeq || lastResult.postCommitDone) {
+    return 'settled';
+  }
+  const recovered = await recoverPendingPostCommitWithStatus(deps, latest);
+  if (recovered.stale) return 'retry';
+  if (lastResult.cityEndReason) {
+    const afterEnd = await deps.repository.findCityById(cityId);
+    if (afterEnd?.status !== 'active') {
+      throw new AppError('CITY_ENDED', '城市已结束');
+    }
+  }
+  return 'settled';
+}
+
+/**
+ * 盖章后外部写入遇到 sync_seq 变更（例如并发 level.up 推进了 sync_seq）时，
+ * 复核城市最新状态并确保本批的离线记录、入账与结束流程可靠落库，绝不返回未落库的离线记录。
+ */
+async function settleStalePostCommit(
+  deps: SyncCityDeps,
+  cityId: string,
+  stampedSeq: number,
+  plan: SyncPlan,
+): Promise<void> {
+  for (let round = 0; round < MAX_STALE_POSTCOMMIT_SETTLE_ROUNDS; round += 1) {
+    if ((await trySettleStalePostCommitRound(deps, cityId, stampedSeq)) === 'settled') {
+      return;
+    }
+  }
+  if (plan.settlement.offlineClaimDraft !== null || plan.settlement.plannedTollTransfer !== null) {
+    throw new AppError('SYNC_CONFLICT', '同步并发冲突，请重试');
+  }
+}
+
 async function runPostStampCommitAndResponse(
   params: PostStampCommitParams,
 ): Promise<CitySyncResult> {
@@ -1737,7 +1844,9 @@ async function runPostStampCommitAndResponse(
     plan,
     serverNow: params.serverNow,
   });
-  if (!postOutcome.abortedByStale && postOutcome.endedCity) {
+  if (postOutcome.abortedByStale) {
+    await settleStalePostCommit(deps, city.id, nextSyncSeq, plan);
+  } else if (postOutcome.endedCity) {
     throw new AppError('CITY_ENDED', '城市已结束');
   }
   return buildSyncSuccessResponse({

@@ -5,7 +5,7 @@
  */
 
 import type { CitySyncRequest, OfflineClaimSummary, TaxByClass } from '@city-link/protocol';
-import { applyOfflineRedlineFloor } from './bankruptcy';
+import { getBankruptcyRedline } from './bankruptcy';
 import type { TaxRateByClass } from './codec-sections';
 import { BALANCE_CONFIG_V1, BPS_SCALE } from './config/balance-v1';
 import type { BalanceConfig } from './config/types';
@@ -227,6 +227,8 @@ export function calculateOfflineClaim(
 export interface SettleOfflineGapInput extends SyncWindowInput {
   readonly cityId: string;
   readonly level: number;
+  /** 离开时的城市资金，用于计算停在红线上的保底基数。 */
+  readonly departureMoney: number;
   /** 盖章时扣离线维护费之前的城市资金。 */
   readonly moneyBeforeMaintenance: number;
   /** 离开时每小时维护费。 */
@@ -254,13 +256,13 @@ export interface OfflineGapSettlement {
 /**
  * 结一次离线段：建离线记录，并从城市资金里扣离线维护费；不是离线段时返回 null。
  *
- * 离线税和过路费到账以后仍会跌破红线的，少扣维护费，刚好停在红线上；
- * 本来就在红线以下的，停在原来的数上。
+ * 红线保底按离开时的资金算：加上离线税和过路费后仍会跌破 `min(红线, 离开时资金)` 的少扣维护费；
+ * 实扣金额再从盖章前资金扣除，避免本批动工压低余额规避维护费。
  */
 export function settleOfflineGap(input: SettleOfflineGapInput): OfflineGapSettlement | null {
   const config = input.config ?? BALANCE_CONFIG_V1;
   if (!resolveSyncWindow(input, config).isOfflineGap) return null;
-  const { moneyBeforeMaintenance, tollsTransferred } = input;
+  const { departureMoney, moneyBeforeMaintenance, tollsTransferred } = input;
   const calc = calculateOfflineClaim({
     ...input,
     fromTime: input.lastSyncAt,
@@ -269,18 +271,18 @@ export function settleOfflineGap(input: SettleOfflineGapInput): OfflineGapSettle
   });
   if (!calc) return null;
   const incoming = calc.totalTax + tollsTransferred;
-  const bankruptcyMoney = applyOfflineRedlineFloor(
-    moneyBeforeMaintenance,
-    moneyBeforeMaintenance + incoming - calc.claim.maintenance,
-    input.level,
-    config,
+  const floor = Math.min(getBankruptcyRedline(input.level, config), departureMoney);
+  const deductedMaintenance = clampInt(
+    departureMoney + incoming - floor,
+    0,
+    calc.claim.maintenance,
   );
-  const nextMoney = bankruptcyMoney - incoming;
+  const nextMoney = moneyBeforeMaintenance - deductedMaintenance;
   return {
-    claim: { ...calc.claim, maintenance: moneyBeforeMaintenance - nextMoney },
+    claim: { ...calc.claim, maintenance: deductedMaintenance },
     totalTax: calc.totalTax,
     nextMoney,
-    bankruptcyMoney,
+    bankruptcyMoney: nextMoney + incoming,
   };
 }
 

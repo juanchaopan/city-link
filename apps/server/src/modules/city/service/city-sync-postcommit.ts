@@ -674,16 +674,16 @@ async function recoverAcceptedImmediateOps(
 }
 
 /**
- * 第 2 步 / enter / session.resume 触发的盖章后中断补做（不改 postCommitDone 标记）。
- * 返回是否发现存在未完成的盖章后写入（hadPendingPostCommit）。
+ * 第 2 步 / enter / session.resume / level.up / stale 恢复触发的盖章后中断补做（不改 postCommitDone 标记）。
+ * 返回是否存在未完成的盖章后写入（hadPending）以及补做期间是否因 sync_seq 变更中止（stale）。
  */
-export async function recoverPendingPostCommit(
+export async function recoverPendingPostCommitWithStatus(
   deps: PostCommitDeps,
   city: CityDoc,
-): Promise<boolean> {
+): Promise<{ hadPending: boolean; stale: boolean }> {
   const lastResult = city.last_batch_result;
   if (!lastResult || lastResult.postCommitDone) {
-    return false;
+    return { hadPending: false, stale: false };
   }
   const expectedSyncSeq = city.sync_seq;
   const nowMs = deps.now();
@@ -695,10 +695,10 @@ export async function recoverPendingPostCommit(
     expectedSyncSeq,
     nowMs,
   });
-  if (creditStage.stale) return true;
+  if (creditStage.stale) return { hadPending: true, stale: true };
 
   const opsStage = await recoverAcceptedImmediateOps(deps, city, lastResult, nowMs);
-  if (opsStage.stale) return true;
+  if (opsStage.stale) return { hadPending: true, stale: true };
 
   if (lastResult.cityEndReason) {
     await recoverPendingCityEnd({
@@ -710,7 +710,19 @@ export async function recoverPendingPostCommit(
       expiredBorderPort: lastResult.expiredBorderPort,
     });
   }
-  return true;
+  return { hadPending: true, stale: false };
+}
+
+/**
+ * 第 2 步 / enter / session.resume 触发的盖章后中断补做（不改 postCommitDone 标记）。
+ * 返回是否发现存在未完成的盖章后写入（hadPendingPostCommit）。
+ */
+export async function recoverPendingPostCommit(
+  deps: PostCommitDeps,
+  city: CityDoc,
+): Promise<boolean> {
+  const res = await recoverPendingPostCommitWithStatus(deps, city);
+  return res.hadPending;
 }
 
 async function runPostCommitCreditsAndAds(

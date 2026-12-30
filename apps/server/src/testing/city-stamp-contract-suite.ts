@@ -1,14 +1,18 @@
+import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import { expect, it } from 'vitest';
 import type {
   CityDoc,
   CityRepository,
   LastBatchResult,
 } from '../modules/city/repository/city-repository';
+import { buildOfflineClaimDoc } from '../modules/trade/service/trade-offline-service';
+import type { TradeRepository } from '../modules/trade/repository/trade-repository';
 import { makeBatchResult, makeCreateCityInput, makeStampInput } from './city-repository-inputs';
 
 /** 盖章契约测试所需的入口：两套适配器各自准备好玩家 `p1` 和空位置 `c_1_1_1`。 */
 export interface CityStampContractHarness {
   readonly repo: CityRepository;
+  readonly tradeRepo: TradeRepository;
 }
 
 const CITY_ID = 'p1_1';
@@ -93,6 +97,93 @@ async function runReplaceWholeResultTest(h: CityStampContractHarness): Promise<v
   expect(loaded?.last_batch_result).not.toHaveProperty('expiredBorderPort');
 }
 
+const LEVEL2_XP = BALANCE_CONFIG_V1.experience.levelThresholds[1] + 100;
+
+async function assertOfflineRecoveryAfterUpgrade(
+  h: CityStampContractHarness,
+  staleSyncSeq: number,
+  currentSyncSeq: number,
+): Promise<void> {
+  const claimDoc = buildOfflineClaimDoc(DRAFT);
+  const baseCreate = {
+    claim: claimDoc,
+    totalTax: DRAFT.total_tax,
+    gameDate: DRAFT.game_date,
+    nowMs: BACK_AT,
+  };
+  expect(
+    await h.tradeRepo.createOfflineClaimWithCredit({
+      ...baseCreate,
+      cityGuard: { expectedSyncSeq: staleSyncSeq },
+    }),
+  ).toEqual({ status: 'stale' });
+  expect(
+    await h.tradeRepo.createOfflineClaimWithCredit({
+      ...baseCreate,
+      cityGuard: { expectedSyncSeq: currentSyncSeq },
+    }),
+  ).toMatchObject({ status: 'created', claim: { id: DRAFT.id } });
+  expect(
+    await h.tradeRepo.executeFreeGrantPurposeTransaction({
+      freeGrantId: 'fg-double-after-upgrade',
+      purpose: 'double_offline',
+      playerId: 'p1',
+      cityId: CITY_ID,
+      targetId: DRAFT.id,
+      nowMs: BACK_AT + 1_000,
+      gameDate: DRAFT.game_date,
+    }),
+  ).toMatchObject({ status: 'executed', offlineDoubled: true });
+  expect(
+    await h.tradeRepo.collectOfflineClaim({
+      playerId: 'p1',
+      cityId: CITY_ID,
+      offlineClaimId: DRAFT.id,
+      nowMs: BACK_AT + 2_000,
+    }),
+  ).toEqual({ status: 'collected' });
+}
+
+async function runLevelUpSyncSeqGuardAndOfflineRecoveryTest(
+  h: CityStampContractHarness,
+): Promise<void> {
+  await createCity(h);
+  expect(
+    await h.repo.stampCitySync(
+      makeStampInput(CITY_ID, makeBatchResult(1, { offlineClaimDraft: DRAFT }), {
+        last_offline_claim_id: DRAFT.id,
+        xp_total: LEVEL2_XP,
+      }),
+    ),
+  ).toBe(true);
+
+  const upgradeBase = {
+    cityId: CITY_ID,
+    playerId: 'p1',
+    expectedLevel: 1,
+    expectedSessionId: 'sess-1',
+    rewardMoney: BALANCE_CONFIG_V1.money.levelUpRewards[1],
+    rewardMailId: 'level_reward_p1_2',
+    nowMs: BACK_AT,
+  };
+  expect(await h.repo.upgradeCityLevelTransaction({ ...upgradeBase, expectedSyncSeq: 0 })).toEqual({
+    status: 'level_conflict',
+  });
+  expect((await h.repo.findCityById(CITY_ID))?.sync_seq).toBe(1);
+
+  expect(
+    await h.repo.upgradeCityLevelTransaction({ ...upgradeBase, expectedSyncSeq: 1 }),
+  ).toMatchObject({ status: 'upgraded', level: 2, syncSeq: 2 });
+  expect(await h.repo.findCityById(CITY_ID)).toMatchObject({
+    level: 2,
+    sync_seq: 2,
+    last_offline_claim_id: DRAFT.id,
+    last_batch_result: { syncSeq: 1, postCommitDone: false },
+  });
+
+  await assertOfflineRecoveryAfterUpgrade(h, 1, 2);
+}
+
 /** 盖章写进城市的批次结果要整体替换，两套适配器读回来的必须一样。 */
 export function registerCityStampContractTests(createHarness: () => CityStampContractHarness) {
   it('新城的批次结果是 null，第一次同步可以盖章', async () => {
@@ -105,5 +196,9 @@ export function registerCityStampContractTests(createHarness: () => CityStampCon
 
   it('这一批没有的可选字段不留上一批的旧值', async () => {
     await runReplaceWholeResultTest(createHarness());
+  });
+
+  it('升级事务校验 expectedSyncSeq 冲突，且升级推进 sync_seq 后按最新序号补做离线记录可正常翻倍与收下', async () => {
+    await runLevelUpSyncSeqGuardAndOfflineRecoveryTest(createHarness());
   });
 }
