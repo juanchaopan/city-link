@@ -113,6 +113,8 @@ function buildTradeAdCityPort(getCity: () => CityService | null): TradeAdCityPor
     hasActiveConstruction: (cityId, constructionId) =>
       getCity()?.hasActiveConstruction(cityId, constructionId) ?? Promise.resolve(false),
     getPlayerMailVersion: (cityId) => getCity()?.getPlayerMailVersion(cityId) ?? Promise.resolve(0),
+    runCityEndFastPath: (cityId, endReason) =>
+      getCity()?.runCityEndFastPath(cityId, endReason) ?? Promise.resolve(),
   };
 }
 

@@ -172,6 +172,12 @@ export function createCloudbaseJobQueueRepository(): JobQueueRepository {
         .where({ _id: jobId, owner })
         .update({ data: { state: 'done', lease_until: 0, updated_at: nowMs } });
     },
+    async completePendingJob(jobId, nowMs) {
+      await getDatabase()
+        .collection('job_queue')
+        .where({ _id: jobId, state: 'pending' })
+        .update({ data: { state: 'done', lease_until: 0, updated_at: nowMs } });
+    },
     async rescheduleJob(jobId, owner, update) {
       await getDatabase()
         .collection('job_queue')

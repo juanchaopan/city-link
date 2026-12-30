@@ -287,10 +287,13 @@ export type ExecuteAdGrantTxResult =
 export type FreeGrantCreditPurpose =
   'video_money' | 'double_level_reward' | 'double_offline' | 'extend_offline';
 
-/** 执行直接领取入账用途的原子事务输入。 */
+/** 直接领取中走原子事务执行的用途（含入账用途与主动结束城市）。 */
+export type FreeGrantTxPurpose = FreeGrantCreditPurpose | 'end_city';
+
+/** 执行直接领取事务用途的原子事务输入。 */
 export interface ExecuteFreeGrantTxInput {
   freeGrantId: string;
-  purpose: FreeGrantCreditPurpose;
+  purpose: FreeGrantTxPurpose;
   playerId: string;
   cityId: string;
   targetId: string;
@@ -300,7 +303,7 @@ export interface ExecuteFreeGrantTxInput {
   creditAmount?: number;
 }
 
-/** 执行直接领取入账用途的原子事务结果。 */
+/** 执行直接领取事务用途的原子事务结果。 */
 export type ExecuteFreeGrantTxResult =
   | {
       status: 'executed';
@@ -310,6 +313,7 @@ export type ExecuteFreeGrantTxResult =
       mailVersion?: number;
       offlineDoubled?: boolean;
       offlineExtended?: boolean;
+      cityEndEnqueued?: boolean;
     }
   | { status: 'already_consumed' }
   | { status: 'invalid_target' }

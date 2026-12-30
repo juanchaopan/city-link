@@ -191,6 +191,16 @@ function cloneMapDoc<T>(map: ReadonlyMap<string, T>, id: string): T | null {
   return found !== undefined ? cloneRecord(found) : null;
 }
 
+function cloneMapDocsByIds<T>(map: ReadonlyMap<string, T>, ids: readonly string[]): T[] {
+  const uniqueIds = Array.from(new Set(ids));
+  const out: T[] = [];
+  for (const id of uniqueIds) {
+    const found = map.get(id);
+    if (found !== undefined) out.push(cloneRecord(found));
+  }
+  return out;
+}
+
 function listDueSettlementRegionsInMemory(
   db: MemoryDatabase,
   nowMs: number,
@@ -268,10 +278,13 @@ export function createMemoryWorldRepository(
   return {
     ...buildMemoryWorldSettlementMethods(db),
     findCountryById: (id) => Promise.resolve(cloneMapDoc(db.countries, id)),
+    findCountriesByIds: (ids) => Promise.resolve(cloneMapDocsByIds(db.countries, ids)),
     createCountryBundleIdempotent: (bundle) => Promise.resolve(insertBundle(db, bundle)),
     findRegionById: (id) => Promise.resolve(cloneMapDoc(db.regions, id)),
+    findRegionsByIds: (ids) => Promise.resolve(cloneMapDocsByIds(db.regions, ids)),
     listRegionsByCountry: (countryId) => Promise.resolve(listRegionsInMemory(db, countryId)),
     findSlotById: (id) => Promise.resolve(cloneMapDoc(db.slots, id)),
+    findSlotsByIds: (ids) => Promise.resolve(cloneMapDocsByIds(db.slots, ids)),
     listSlotsByRegion: (regionId) => Promise.resolve(listSlotsInMemory(db, regionId)),
     findSlotsByCountryCoords: (countryId, coords) =>
       Promise.resolve(findSlotsByCoordsInMemory(db, countryId, coords)),

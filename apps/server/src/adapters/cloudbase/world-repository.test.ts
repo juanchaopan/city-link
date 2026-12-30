@@ -190,5 +190,16 @@ describe('云开发 world 仓储', () => {
     expect((await repo.findRiverNetworkByCountry('c_1'))?.country_id).toBe('c_1');
     expect((await repo.listGatewaysByCountry('c_1')).length).toBe(bundle.gateways.length);
     expect((await repo.listSlotsByCountry('c_1')).length).toBe(bundle.slots.length);
+
+    // 批量按 IDs 查询（支持空数组与去重分片）
+    expect(await repo.findSlotsByIds([])).toEqual([]);
+    expect(await repo.findRegionsByIds([])).toEqual([]);
+    expect(await repo.findCountriesByIds([])).toEqual([]);
+    const batchSlots = await repo.findSlotsByIds(['c_1_1_1', 'c_1_1_2', 'c_1_1_1', 'missing']);
+    expect(batchSlots.map((s) => s.id).sort()).toEqual(['c_1_1_1', 'c_1_1_2']);
+    const batchRegions = await repo.findRegionsByIds(['c_1_1', 'c_1_2', 'missing']);
+    expect(batchRegions.map((r) => r.id).sort()).toEqual(['c_1_1', 'c_1_2']);
+    const batchCountries = await repo.findCountriesByIds(['c_1', 'missing']);
+    expect(batchCountries.map((c) => c.id)).toEqual(['c_1']);
   });
 });

@@ -1559,6 +1559,7 @@ function buildStampPatch(
     ...(offlineClaimDraft ? { last_offline_claim_id: offlineClaimDraft.id } : {}),
     verified_file: params.nextVerifiedFileId,
     verified_version: VERIFIED_DATA_VERSION,
+    population: plan.batch.nextVerifiedState.totals.totalPopulation,
     money: nextMoney,
     xp: plan.batch.nextXp,
     xp_total: plan.batch.nextXpTotal,

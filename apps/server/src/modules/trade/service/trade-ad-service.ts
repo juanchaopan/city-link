@@ -673,6 +673,25 @@ async function executeAdGrantReroll(
   return { fields: extractTxOutputFields(txOutcome, slotPreview) };
 }
 
+async function runCityEndFastPathBestEffort(
+  deps: TradeAdServiceDeps,
+  cityId: string,
+): Promise<void> {
+  if (!deps.adCity?.runCityEndFastPath) return;
+  try {
+    await deps.adCity.runCityEndFastPath(cityId, 'player_ended');
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'ad_city_end_fast_path_failed',
+        cityId,
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    );
+  }
+}
+
 async function executeAdGrantEndCity(
   deps: TradeAdServiceDeps,
   params: AdGrantExecutionParams,
@@ -688,6 +707,7 @@ async function executeAdGrantEndCity(
     cityEndEnqueued: true,
   });
   if (outcome.status !== 'executed') throwForFailedTxStatus(outcome.status);
+  await runCityEndFastPathBestEffort(deps, cityInfo.id);
   return {
     fields: extractTxOutputFields(outcome),
     verifiedTaxByClass: cityInfo.verifiedTaxByClass,
@@ -950,6 +970,7 @@ function extractFreeGrantOutputFields(
   if (txOutcome.mailVersion !== undefined) fields.mailVersion = txOutcome.mailVersion;
   if (txOutcome.offlineDoubled !== undefined) fields.offlineDoubled = txOutcome.offlineDoubled;
   if (txOutcome.offlineExtended !== undefined) fields.offlineExtended = txOutcome.offlineExtended;
+  if (txOutcome.cityEndEnqueued !== undefined) fields.cityEndEnqueued = txOutcome.cityEndEnqueued;
   return fields;
 }
 
@@ -1016,9 +1037,19 @@ async function dispatchFreeClaimPurpose(
 ): Promise<{ freeGrantId: string; fields: ExecutionOutputFields }> {
   const { player, purpose, resolved, limits, nowMs } = params;
   if (purpose === 'end_city') {
-    if (!deps.adOps) throw new AppError('INTERNAL', '运营任务服务未配置');
-    await deps.adOps.enqueueCityEndJob(resolved.cityId, 'player_ended');
-    return { freeGrantId: `free_end_city_${nextAdId(deps)}`, fields: { cityEndEnqueued: true } };
+    const freeGrantId = `free_end_city_${nextAdId(deps)}`;
+    const txOutcome = await deps.repository.executeFreeGrantPurposeTransaction({
+      freeGrantId,
+      purpose: 'end_city',
+      playerId: player.id,
+      cityId: resolved.cityId,
+      targetId: resolved.targetId,
+      nowMs,
+      gameDate: resolved.gameDate,
+    });
+    if (txOutcome.status !== 'executed') throwForFreeGrantTxStatus(txOutcome.status);
+    await runCityEndFastPathBestEffort(deps, resolved.cityId);
+    return { freeGrantId, fields: extractFreeGrantOutputFields(txOutcome) };
   }
   if (purpose === 'reroll_slot') {
     return runFreeClaimReroll(deps, { player, targetId: resolved.targetId, limits, nowMs });

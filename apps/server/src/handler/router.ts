@@ -209,6 +209,8 @@ async function handleEnter(
     privacyVersion: player.privacy_version,
     avatarId: player.avatar_id,
     nickname: player.nickname.length > 0 ? player.nickname : null,
+    playerNameStatus: player.name_status,
+    playerCityCount: player.city_count,
     newPlayerPaused,
     syncIntervalSec,
     maintenance,
@@ -244,15 +246,31 @@ async function handleEnter(
   return { ...base, state: 'new', adRuntime };
 }
 
+async function resolvePlayerForSlotAction(
+  player: PlayerDoc,
+  services: Services,
+): Promise<PlayerDoc> {
+  if (player.city_id === null) return player;
+  const handoff = await services.city.prepareSlotActionForEndingCity(player.city_id);
+  if (handoff === 'active') return player;
+  const reloaded = await services.identity.findPlayerById(player.id);
+  const effective = reloaded ?? player;
+  if (effective.city_id !== null) {
+    throw new AppError('WORLD_PREPARING', '城市正在结束整理中，请稍候重试');
+  }
+  return effective;
+}
+
 async function handleSlotAction(
   request: Extract<GameRequest, { action: 'slot.preview' | 'slot.select' }>,
   openid: string,
   services: Services,
 ): Promise<SlotPreviewResult> {
-  const [player, newPlayerPaused] = await Promise.all([
+  const [initialPlayer, newPlayerPaused] = await Promise.all([
     services.identity.requireExistingPlayer(openid),
     services.ops.isNewPlayerPaused(),
   ]);
+  const player = await resolvePlayerForSlotAction(initialPlayer, services);
   const previousCityName = await services.city.findLatestHistoryCityName(player.id);
   const result =
     request.action === 'slot.select'
@@ -476,6 +494,30 @@ function isMyCityOrAccountAction(request: GameRequest): request is MyCityOrAccou
   return MY_CITY_OR_ACCOUNT_ACTIONS.has(request.action);
 }
 
+async function handleMyCityOrAccountAction(
+  request: MyCityOrAccountRequest,
+  caller: Caller,
+  services: Services,
+): Promise<unknown> {
+  const player = await services.identity.requireExistingPlayer(caller.openid);
+  switch (request.action) {
+    case 'city.list':
+      return services.city.listMyCities(player);
+    case 'city.deleteHistory':
+      return services.city.deleteHistoryCity(player, request.cityId);
+    case 'city.registerVisit':
+      return services.city.registerCityVisit(player, {
+        cityId: request.cityId,
+        visitFile: request.visitFile,
+        syncSeq: request.syncSeq,
+      });
+    case 'city.rename':
+    case 'account.updateProfile':
+    case 'account.delete':
+      throw new AppError('BAD_REQUEST', '尚未实现');
+  }
+}
+
 async function routeAuthenticatedAction(
   request: Exclude<GameRequest, { action: 'ping' }>,
   caller: Caller,
@@ -486,7 +528,7 @@ async function routeAuthenticatedAction(
     return handleAdAction(request, caller, services);
   }
   if (isMyCityOrAccountAction(request)) {
-    throw new AppError('BAD_REQUEST', '尚未实现');
+    return handleMyCityOrAccountAction(request, caller, services);
   }
   if (isMailAction(request)) {
     return handleMailAction(request, caller, services);

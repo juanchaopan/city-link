@@ -151,10 +151,12 @@ export interface NewCountryBundle {
 export interface WorldRepository {
   listCountries(): Promise<CountryDoc[]>;
   findCountryById(countryId: string): Promise<CountryDoc | null>;
+  findCountriesByIds(countryIds: readonly string[]): Promise<CountryDoc[]>;
   createCountryBundleIdempotent(
     bundle: NewCountryBundle,
   ): Promise<{ created: boolean; country: CountryDoc }>;
   findRegionById(regionId: string): Promise<RegionDoc | null>;
+  findRegionsByIds(regionIds: readonly string[]): Promise<RegionDoc[]>;
   listRegionsByCountry(countryId: string): Promise<RegionDoc[]>;
   listDueSettlementRegions(nowMs: number, limit: number): Promise<RegionDoc[]>;
   claimRegionSettlementLease(
@@ -163,6 +165,7 @@ export interface WorldRepository {
     nextSettleAt: number,
   ): Promise<boolean>;
   findSlotById(slotId: string): Promise<SlotDoc | null>;
+  findSlotsByIds(slotIds: readonly string[]): Promise<SlotDoc[]>;
   listSlotsByRegion(regionId: string): Promise<SlotDoc[]>;
   listSlotsByCountry(countryId: string): Promise<SlotDoc[]>;
   findSlotsByCountryCoords(

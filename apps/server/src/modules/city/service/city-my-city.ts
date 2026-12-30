@@ -1,0 +1,254 @@
+import type {
+  CityDeleteHistoryResult,
+  CityEndReason,
+  CityListResult,
+  CityRegisterVisitResult,
+  EndedCitySummary,
+  HistoryCitySummary,
+  MyCitySummary,
+} from '@city-link/protocol';
+import type { PlayerDoc } from '../../identity';
+import { AppError } from '../../shared';
+import { buildTerrainCacheKey } from '../../terrain';
+import type { SlotContext, WorldService } from '../../world';
+import type {
+  CityDoc,
+  CityRepository,
+  CitySummaryDoc,
+  VerifiedDataStorage,
+} from '../repository/city-repository';
+
+export interface MyCityDeps {
+  repository: CityRepository;
+  verifiedStorage: VerifiedDataStorage;
+  world: WorldService;
+  now: () => number;
+}
+
+function assertActivePlayer(player: PlayerDoc): void {
+  if (player.status !== 'active') {
+    throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
+  }
+}
+
+/** 将内部结束原因收敛为协议 v14 四种标准枚举值。 */
+export function normalizeCityEndReason(raw: string | null): CityEndReason {
+  if (
+    raw === 'inactive' ||
+    raw === 'border_deadline' ||
+    raw === 'bankrupt' ||
+    raw === 'player_ended'
+  ) {
+    return raw;
+  }
+  return 'player_ended';
+}
+
+function resolveTerrainFileId(slotCtx: SlotContext): string {
+  if (slotCtx.slot.terrain_file_id) return slotCtx.slot.terrain_file_id;
+  return `terrain/c${String(slotCtx.country.seq)}/v${String(slotCtx.slot.terrain_version)}/${slotCtx.slot.id}.bin.gz`;
+}
+
+function toMyCitySummary(
+  city: CityDoc,
+  slotCtx: SlotContext,
+  summary: CitySummaryDoc | undefined,
+): MyCitySummary {
+  const result: MyCitySummary = {
+    cityId: city.id,
+    name: city.name,
+    nameStatus: city.name_status,
+    nameChangedAt: city.name_changed_at,
+    level: city.level,
+    population: city.population ?? summary?.population ?? 0,
+    regionName: slotCtx.region.name,
+    climate: slotCtx.region.climate,
+    terrainFileId: resolveTerrainFileId(slotCtx),
+    terrainCacheKey: buildTerrainCacheKey(
+      slotCtx.country.seq,
+      slotCtx.slot.terrain_version,
+      slotCtx.slot.id,
+    ),
+    terrainVersion: slotCtx.slot.terrain_version,
+  };
+  if (city.visit_file) result.visitFile = city.visit_file;
+  return result;
+}
+
+/** 构造 `enter` 返回的已结束城市摘要（补齐协议 v14 地区、地形、等级、人口与参观快照字段）。 */
+export async function buildEndedCitySummary(
+  deps: Pick<MyCityDeps, 'repository' | 'world'>,
+  city: CityDoc,
+): Promise<EndedCitySummary> {
+  const [slotCtx, summary] = await Promise.all([
+    deps.world.getSlotContext(city.slot_id),
+    city.population === undefined
+      ? deps.repository.findCitySummary(city.id)
+      : Promise.resolve(null),
+  ]);
+  const out: EndedCitySummary = {
+    cityId: city.id,
+    name: city.name,
+    endReason: city.end_reason ?? 'ended',
+    endedAt: city.ended_at ?? city.last_sync_at,
+    level: city.level,
+    population: city.population ?? summary?.population ?? 0,
+  };
+  if (city.visit_file) out.visitFile = city.visit_file;
+  if (slotCtx) {
+    out.regionName = slotCtx.region.name;
+    out.climate = slotCtx.region.climate;
+    out.terrainVersion = slotCtx.slot.terrain_version;
+    out.terrainCacheKey = buildTerrainCacheKey(
+      slotCtx.country.seq,
+      slotCtx.slot.terrain_version,
+      slotCtx.slot.id,
+    );
+    if (slotCtx.slot.terrain_file_id) out.terrainFileId = slotCtx.slot.terrain_file_id;
+  }
+  return out;
+}
+
+function buildHistoryCitySummaries(
+  historyDocs: readonly CityDoc[],
+  slotContexts: ReadonlyMap<string, SlotContext>,
+  summaryById: ReadonlyMap<string, CitySummaryDoc>,
+): HistoryCitySummary[] {
+  const historyCities: HistoryCitySummary[] = [];
+  for (const doc of historyDocs) {
+    const slotCtx = slotContexts.get(doc.slot_id);
+    if (!slotCtx) continue;
+    historyCities.push({
+      ...toMyCitySummary(doc, slotCtx, summaryById.get(doc.id)),
+      endedAt: doc.ended_at ?? doc.last_sync_at,
+      endReason: normalizeCityEndReason(doc.end_reason),
+    });
+  }
+  return historyCities;
+}
+
+/** 拉取玩家当前在用城市与全部历史城市（批量查位置与地区，避免 N+1）。 */
+export async function executeListMyCities(
+  deps: Pick<MyCityDeps, 'repository' | 'world' | 'now'>,
+  player: PlayerDoc,
+): Promise<CityListResult> {
+  assertActivePlayer(player);
+  const cities = await deps.repository.listCitiesByPlayer(player.id);
+  const activeDoc = player.city_id
+    ? (cities.find((c) => c.id === player.city_id && c.status === 'active') ?? null)
+    : null;
+  const historyDocs = cities
+    .filter((c) => c.status === 'history' || c.status === 'ending')
+    .sort((a, b) => (b.ended_at ?? b.created_at) - (a.ended_at ?? a.created_at));
+
+  const relevant = activeDoc ? [activeDoc, ...historyDocs] : historyDocs;
+  const missingPopCityIds = relevant.filter((c) => c.population === undefined).map((c) => c.id);
+  const [slotContexts, summaries] = await Promise.all([
+    deps.world.getSlotContextsByIds(relevant.map((c) => c.slot_id)),
+    missingPopCityIds.length > 0
+      ? deps.repository.findCitySummariesByIds(missingPopCityIds)
+      : Promise.resolve([]),
+  ]);
+  const summaryById = new Map<string, CitySummaryDoc>(summaries.map((s) => [s.city_id, s]));
+  const activeSlotCtx = activeDoc ? slotContexts.get(activeDoc.slot_id) : undefined;
+  const activeCity =
+    activeDoc && activeSlotCtx
+      ? toMyCitySummary(activeDoc, activeSlotCtx, summaryById.get(activeDoc.id))
+      : null;
+
+  return {
+    serverTime: deps.now(),
+    activeCity,
+    historyCities: buildHistoryCitySummaries(historyDocs, slotContexts, summaryById),
+  };
+}
+
+async function removeStorageFileBestEffort(
+  storage: VerifiedDataStorage,
+  fileId: string | null | undefined,
+): Promise<void> {
+  if (!fileId) return;
+  try {
+    await storage.remove(fileId);
+  } catch {
+    // 清理云存储文件失败不阻断历史城市删除或快照切换。
+  }
+}
+
+/** 永久删除历史城市全部数据库记录与云存储文件（禁止删除在用或结束中的城市）。 */
+export async function executeDeleteHistoryCity(
+  deps: Pick<MyCityDeps, 'repository' | 'verifiedStorage' | 'now'>,
+  player: PlayerDoc,
+  cityId: string,
+): Promise<CityDeleteHistoryResult> {
+  assertActivePlayer(player);
+  const city = await deps.repository.findCityById(cityId);
+  if (city?.player_id !== player.id) {
+    throw new AppError('NOT_FOUND', '历史城市不存在');
+  }
+  if (city.status !== 'history') {
+    throw new AppError('BAD_REQUEST', '不能删除在用或结束中的城市');
+  }
+  const purged = await deps.repository.purgeHistoryCityData(city.id);
+  if (!purged) {
+    throw new AppError('BAD_REQUEST', '不能删除在用或结束中的城市');
+  }
+  await Promise.all([
+    removeStorageFileBestEffort(deps.verifiedStorage, city.visit_file),
+    removeStorageFileBestEffort(deps.verifiedStorage, city.save_file),
+    removeStorageFileBestEffort(deps.verifiedStorage, city.verified_file),
+  ]);
+  return { serverTime: deps.now(), cityId: city.id, deleted: true };
+}
+
+function extractVisitRelativePath(visitFile: string): string | null {
+  if (visitFile.includes('..') || visitFile.includes('\\')) return null;
+  if (!visitFile.startsWith('cloud://')) return visitFile;
+  const afterScheme = visitFile.slice('cloud://'.length);
+  if (afterScheme.startsWith('visit/')) return afterScheme;
+  const firstSlash = afterScheme.indexOf('/');
+  if (firstSlash <= 0) return null;
+  return afterScheme.slice(firstSlash + 1);
+}
+
+/** 严格校验参观快照路径归属指定城市且无目录穿越与非法后缀。 */
+export function assertValidVisitFile(cityId: string, visitFile: string): void {
+  const relative = extractVisitRelativePath(visitFile);
+  const prefix = `visit/${cityId}/`;
+  if (!relative || !relative.startsWith(prefix) || !relative.endsWith('.bin.gz')) {
+    throw new AppError('BAD_REQUEST', '参观快照路径非法');
+  }
+  const filename = relative.slice(prefix.length);
+  if (filename.length <= '.bin.gz'.length || filename.includes('/')) {
+    throw new AppError('BAD_REQUEST', '参观快照路径非法');
+  }
+}
+
+/** 登记参观快照路径（允许在用、结束中与历史城市调用，按 syncSeq 单调更新并清理旧快照）。 */
+export async function executeRegisterCityVisit(
+  deps: Pick<MyCityDeps, 'repository' | 'verifiedStorage' | 'now'>,
+  player: PlayerDoc,
+  input: { cityId: string; visitFile: string; syncSeq: number },
+): Promise<CityRegisterVisitResult> {
+  assertActivePlayer(player);
+  assertValidVisitFile(input.cityId, input.visitFile);
+
+  const txRes = await deps.repository.registerCityVisitSnapshot({
+    cityId: input.cityId,
+    playerId: player.id,
+    visitFile: input.visitFile,
+    syncSeq: input.syncSeq,
+  });
+  if (txRes.status === 'not_found') {
+    throw new AppError('NOT_FOUND', '城市不存在');
+  }
+  if (txRes.status === 'updated' && txRes.supersededVisitFile) {
+    await removeStorageFileBestEffort(deps.verifiedStorage, txRes.supersededVisitFile);
+  }
+  return {
+    serverTime: deps.now(),
+    cityId: input.cityId,
+    visitFile: txRes.visitFile,
+    updated: txRes.status === 'updated',
+  };
+}

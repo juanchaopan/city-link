@@ -1229,15 +1229,41 @@ async function commitCleanedEndPair(params: {
   return true;
 }
 
+async function deliverNeighborEndedWithoutPair(params: {
+  deps: CityTickDeps;
+  neighborCityId: string | undefined;
+  endedCity: CityDoc;
+  nowMs: number;
+}): Promise<void> {
+  if (!params.neighborCityId) return;
+  const neighborCity = await params.deps.repository.findCityById(params.neighborCityId);
+  if (neighborCity?.status !== 'active') return;
+  const noticeMail = buildNeighborEndedNotice(params.endedCity, neighborCity, params.nowMs);
+  if (!noticeMail) return;
+  await params.deps.repository.deliverMoveInMailIdempotent(
+    noticeMail.mail,
+    noticeMail.recipientCityId,
+  );
+}
+
 async function cleanupSinglePairAttempt(params: {
   deps: CityTickDeps;
   pairId: string;
   endedCity: CityDoc;
+  fallbackNeighborCityId?: string;
   nowMs: number;
 }): Promise<boolean> {
   const { deps, pairId, endedCity, nowMs } = params;
   const pair = await deps.repository.findBorderPairById(pairId);
-  if (!pair) return true;
+  if (!pair) {
+    await deliverNeighborEndedWithoutPair({
+      deps,
+      neighborCityId: params.fallbackNeighborCityId,
+      endedCity,
+      nowMs,
+    });
+    return true;
+  }
   const endedSide: 'a' | 'b' | null =
     pair.slot_a === endedCity.slot_id ? 'a' : pair.slot_b === endedCity.slot_id ? 'b' : null;
   if (!endedSide) return true;
@@ -1253,6 +1279,7 @@ async function cleanupSinglePairForCityEnd(params: {
   deps: CityTickDeps;
   pairId: string;
   endedCity: CityDoc;
+  fallbackNeighborCityId?: string;
   nowMs: number;
 }): Promise<void> {
   for (let attempt = 0; attempt < MAX_SYSTEM_TX_RETRIES; attempt += 1) {
@@ -1261,7 +1288,7 @@ async function cleanupSinglePairForCityEnd(params: {
   throw new Error(`city_end 清理边界接口 ${params.pairId} 并发冲突重试耗尽`);
 }
 
-async function removeEndedCityVerifiedFile(
+async function removeEndedCityStorageFile(
   verifiedStorage: VerifiedDataStorage,
   fileId: string | null,
 ): Promise<void> {
@@ -1273,38 +1300,145 @@ async function removeEndedCityVerifiedFile(
   }
 }
 
-async function collectAllCityEndPairIds(deps: CityTickDeps, city: CityDoc): Promise<string[]> {
+async function removeEndedCityStorageFiles(
+  verifiedStorage: VerifiedDataStorage,
+  city: CityDoc,
+): Promise<void> {
+  // 第 5 步仅删除完整存档与已核数据文件，保留 visit_file 供 K1/J1/I3b 展示。
+  await Promise.all([
+    removeEndedCityStorageFile(verifiedStorage, city.save_file),
+    removeEndedCityStorageFile(verifiedStorage, city.verified_file),
+  ]);
+}
+
+async function collectAllCityEndPairs(
+  deps: CityTickDeps,
+  city: CityDoc,
+): Promise<{ pairIds: string[]; neighborCityByPairId: Map<string, string> }> {
   const [adjacentSlots, linkedPairs] = await Promise.all([
     deps.world.getAdjacentSlots(city.slot_id),
     deps.repository.listBorderPairsByCity(city.id),
   ]);
   const pairIds = new Set<string>(linkedPairs.map((p) => p.id));
+  const neighborCityByPairId = new Map<string, string>();
   for (const adj of adjacentSlots) {
-    pairIds.add(makeOrderedPairId(city.slot_id, adj.id));
+    const pairId = makeOrderedPairId(city.slot_id, adj.id);
+    pairIds.add(pairId);
+    if (adj.city_id && adj.city_id !== city.id) {
+      neighborCityByPairId.set(pairId, adj.city_id);
+    }
   }
-  return Array.from(pairIds);
+  return { pairIds: Array.from(pairIds), neighborCityByPairId };
 }
 
-/** `job_queue` 的 `city_end` 完整可重入清理任务（仅处理已原子进入 `ending` 的城市，防误杀竞态活跃城）。 */
-export async function executeCityEndJob(deps: CityTickDeps, cityId: string): Promise<void> {
-  const city = await deps.repository.findCityById(cityId);
-  if (city?.status !== 'ending') return;
-  const nowMs = deps.now();
-
-  const pairIds = await collectAllCityEndPairIds(deps, city);
+async function runCityEndStep3BorderCleanup(
+  deps: CityTickDeps,
+  city: CityDoc,
+  nowMs: number,
+): Promise<void> {
+  const { pairIds, neighborCityByPairId } = await collectAllCityEndPairs(deps, city);
   await Promise.all(
-    pairIds.map((pairId) => cleanupSinglePairForCityEnd({ deps, pairId, endedCity: city, nowMs })),
+    pairIds.map((pairId) =>
+      cleanupSinglePairForCityEnd({
+        deps,
+        pairId,
+        endedCity: city,
+        fallbackNeighborCityId: neighborCityByPairId.get(pairId),
+        nowMs,
+      }),
+    ),
   );
+}
 
-  await deps.repository.releaseEndedCitySlotAndPlayer({
-    cityId: city.id,
-    slotId: city.slot_id,
-    playerId: city.player_id,
-    regionId: city.region_id,
-  });
+async function runCityEndSteps2To5(
+  deps: CityTickDeps,
+  city: CityDoc,
+  nowMs: number,
+  isOverBudget: () => boolean,
+): Promise<boolean> {
+  let step = city.end_step ?? 1;
+  if (step < 2) {
+    if (isOverBudget()) return false;
+    await deps.repository.markCitySummaryEnded(city.id);
+    await deps.repository.updateCityEndProgress(city.id, { end_step: 2 });
+    step = 2;
+  }
+  if (step < 3) {
+    if (isOverBudget()) return false;
+    await runCityEndStep3BorderCleanup(deps, city, nowMs);
+    await deps.repository.updateCityEndProgress(city.id, { end_step: 3 });
+    step = 3;
+  }
+  if (step < 4) {
+    if (isOverBudget()) return false;
+    await deps.repository.releaseEndedCitySlotAndPlayer({
+      cityId: city.id,
+      slotId: city.slot_id,
+      playerId: city.player_id,
+      regionId: city.region_id,
+    });
+    await deps.repository.updateCityEndProgress(city.id, { end_step: 4 });
+    step = 4;
+  }
+  if (step < 5) {
+    if (isOverBudget()) return false;
+    await removeEndedCityStorageFiles(deps.verifiedStorage, city);
+    await deps.repository.updateCityEndProgress(city.id, {
+      end_step: 5,
+      save_file: null,
+      verified_file: null,
+    });
+  }
+  return !isOverBudget();
+}
 
-  await removeEndedCityVerifiedFile(deps.verifiedStorage, city.verified_file);
+/** `job_queue` 的 `city_end` 6 步可重入接力任务（持久化 `end_step` 1..6，支持有界预算分段续跑）。 */
+export async function executeCityEndJob(
+  deps: CityTickDeps,
+  cityId: string,
+  budgetDeadlineMs?: number,
+): Promise<boolean> {
+  const city = await deps.repository.findCityById(cityId);
+  if (!city) return false;
+  if (city.status === 'history') return true;
+  if (city.status !== 'ending') return false;
+
+  const isOverBudget = () => budgetDeadlineMs !== undefined && deps.now() >= budgetDeadlineMs;
+  const reachedStep6 = await runCityEndSteps2To5(deps, city, deps.now(), isOverBudget);
+  if (!reachedStep6) return false;
+
   await deps.repository.markCityHistory(city.id);
+  return true;
+}
+
+const FAST_PATH_CITY_END_BUDGET_MS = 1_200;
+
+/** 主动结束或开新城前有界尽力推进 `city_end` 6 步；失败或超预算不抛错，留给 `tick` 按 `end_step` 接力。 */
+export async function runCityEndFastPathBestEffort(
+  deps: CityTickDeps,
+  cityId: string,
+): Promise<boolean> {
+  try {
+    const completed = await executeCityEndJob(
+      deps,
+      cityId,
+      deps.now() + FAST_PATH_CITY_END_BUDGET_MS,
+    );
+    if (completed) {
+      await deps.ops.completePendingCityEndJob?.(cityId);
+    }
+    return completed;
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'city_end_fast_path_deferred',
+        cityId,
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return false;
+  }
 }
 
 function tryBuildBorderNotifyCandidate(params: {

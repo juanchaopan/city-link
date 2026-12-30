@@ -25,6 +25,7 @@ import {
 
 const BUNDLE_WRITE_BATCH_SIZE = 16;
 const MAX_TX_CONFLICT_RETRIES = 3;
+const MAX_ID_QUERY_BATCH = 100;
 
 async function findById<T extends { id: string }>(
   collection: string,
@@ -32,6 +33,28 @@ async function findById<T extends { id: string }>(
 ): Promise<T | null> {
   const doc = await getDocOrNull<StoredDoc<T>>(getDatabase().collection(collection).doc(id));
   return doc ? fromStoredDoc(doc) : null;
+}
+
+async function findByIds<T extends { id: string }>(
+  collection: string,
+  ids: readonly string[],
+): Promise<T[]> {
+  const uniqueIds = Array.from(new Set(ids));
+  if (uniqueIds.length === 0) return [];
+  const db = getDatabase();
+  const out: T[] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_ID_QUERY_BATCH) {
+    const batch = uniqueIds.slice(i, i + MAX_ID_QUERY_BATCH);
+    const res = await db
+      .collection(collection)
+      .where({ _id: db.command.in(batch) })
+      .limit(MAX_ID_QUERY_BATCH)
+      .get<StoredDoc<T>>();
+    for (const doc of res.data) {
+      out.push(fromStoredDoc(doc));
+    }
+  }
+  return out;
 }
 
 async function listWhere<T extends { id: string }>(
@@ -346,13 +369,16 @@ export function createCloudbaseWorldRepository(): WorldRepository {
   return {
     ...buildCloudbaseWorldSettlementMethods(),
     findCountryById: (id) => findById<CountryDoc>('country', id),
+    findCountriesByIds: (ids) => findByIds<CountryDoc>('country', ids),
     createCountryBundleIdempotent: (bundle) => createBundleInCloudbase(getDatabase(), bundle),
     findRegionById: (id) => findById<RegionDoc>('region', id),
+    findRegionsByIds: (ids) => findByIds<RegionDoc>('region', ids),
     listRegionsByCountry: async (countryId) =>
       (await listWhere<RegionDoc>('region', { country_id: countryId })).sort(
         (a, b) => a.seq - b.seq,
       ),
     findSlotById: (id) => findById<SlotDoc>('slot', id),
+    findSlotsByIds: (ids) => findByIds<SlotDoc>('slot', ids),
     listSlotsByRegion: async (regionId) =>
       (await listWhere<SlotDoc>('slot', { region_id: regionId })).sort((a, b) => a.seq - b.seq),
     findSlotsByCountryCoords: (countryId, coords) =>

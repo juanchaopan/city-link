@@ -115,6 +115,7 @@ export interface WorldService {
   findGatewayBetweenSlots(slotA: string, slotB: string): Promise<GatewayDoc | null>;
   findSlotById(slotId: string): Promise<SlotDoc | null>;
   getSlotContext(slotId: string): Promise<SlotContext | null>;
+  getSlotContextsByIds(slotIds: readonly string[]): Promise<Map<string, SlotContext>>;
   getAdjacentSlots(slotId: string): Promise<SlotDoc[]>;
   getRegionNeighborSlots(slotId: string): Promise<RegionNeighborSlot[]>;
   listCountries(): Promise<CountryDoc[]>;
@@ -496,6 +497,35 @@ async function loadSlotContext(
   return { slot, region, country };
 }
 
+async function loadSlotContextsByIds(
+  repository: WorldRepository,
+  slotIds: readonly string[],
+): Promise<Map<string, SlotContext>> {
+  const uniqueSlotIds = Array.from(new Set(slotIds));
+  if (uniqueSlotIds.length === 0) return new Map();
+  const slots = await repository.findSlotsByIds(uniqueSlotIds);
+  if (slots.length === 0) return new Map();
+
+  const regionIds = Array.from(new Set(slots.map((s) => s.region_id)));
+  const countryIds = Array.from(new Set(slots.map((s) => s.country_id)));
+  const [regions, countries] = await Promise.all([
+    repository.findRegionsByIds(regionIds),
+    repository.findCountriesByIds(countryIds),
+  ]);
+  const regionById = new Map<string, RegionDoc>(regions.map((r) => [r.id, r]));
+  const countryById = new Map<string, CountryDoc>(countries.map((c) => [c.id, c]));
+
+  const out = new Map<string, SlotContext>();
+  for (const slot of slots) {
+    const region = regionById.get(slot.region_id);
+    const country = countryById.get(slot.country_id);
+    if (region && country) {
+      out.set(slot.id, { slot, region, country });
+    }
+  }
+  return out;
+}
+
 function collectRegionNeighborCoords(
   slot: SlotDoc,
 ): { edge: EdgeDirection; gx: number; gy: number }[] {
@@ -597,6 +627,7 @@ function buildWorldQueryMethods(
   | 'findGatewayBetweenSlots'
   | 'findSlotById'
   | 'getSlotContext'
+  | 'getSlotContextsByIds'
   | 'getAdjacentSlots'
   | 'getRegionNeighborSlots'
   | 'listCountries'
@@ -614,6 +645,7 @@ function buildWorldQueryMethods(
       repository.findGatewayById(makeOrderedPairId(slotA, slotB)),
     findSlotById: (slotId) => repository.findSlotById(slotId),
     getSlotContext: (slotId) => loadSlotContext(repository, slotId),
+    getSlotContextsByIds: (slotIds) => loadSlotContextsByIds(repository, slotIds),
     async getAdjacentSlots(slotId) {
       const slot = await repository.findSlotById(slotId);
       if (!slot) return [];

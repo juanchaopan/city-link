@@ -129,6 +129,10 @@ export function wrapWorldRepositoryForLazyHydration(
       hydrateSlotTerrain(db, slotId);
       return inner.findSlotById(slotId);
     },
+    async findSlotsByIds(slotIds) {
+      for (const slotId of slotIds) hydrateSlotTerrain(db, slotId);
+      return inner.findSlotsByIds(slotIds);
+    },
     async findSlotsByCountryCoords(countryId, coords) {
       const slots = await inner.findSlotsByCountryCoords(countryId, coords);
       return slots.map((slot) => {

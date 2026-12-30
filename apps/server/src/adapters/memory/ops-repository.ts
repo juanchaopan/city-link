@@ -54,36 +54,47 @@ function acquireJobInMemory(db: MemoryDatabase, input: AcquireMemoryJobInput): J
   return cloneRecord(target);
 }
 
+function enqueueJobInMemory(db: MemoryDatabase, job: JobDoc): JobDoc {
+  const existing = db.jobs.get(job.id);
+  if (existing) {
+    if (job.kind === 'city_end' && existing.state === 'done') {
+      existing.state = 'pending';
+      existing.step = 0;
+      existing.payload = cloneRecord(job.payload);
+      existing.lease_until = 0;
+      existing.owner = null;
+      existing.retries = 0;
+      existing.updated_at = job.updated_at;
+    }
+    return cloneRecord(existing);
+  }
+  const stored = cloneRecord(job);
+  db.jobs.set(stored.id, stored);
+  return cloneRecord(stored);
+}
+
 /** 内存版 job_queue 仓储，按 id 幂等入队并支持租约过期接管。 */
 export function createMemoryJobQueueRepository(
   db: MemoryDatabase = createMemoryDatabase(),
 ): JobQueueRepository {
   return {
-    enqueueJob(job) {
-      const existing = db.jobs.get(job.id);
-      if (existing) {
-        if (job.kind === 'city_end' && existing.state === 'done') {
-          existing.state = 'pending';
-          existing.step = 0;
-          existing.payload = cloneRecord(job.payload);
-          existing.lease_until = 0;
-          existing.owner = null;
-          existing.retries = 0;
-          existing.updated_at = job.updated_at;
-        }
-        return Promise.resolve(cloneRecord(existing));
-      }
-      const stored = cloneRecord(job);
-      db.jobs.set(stored.id, stored);
-      return Promise.resolve(cloneRecord(stored));
-    },
-
+    enqueueJob: (job) => Promise.resolve(enqueueJobInMemory(db, job)),
     acquireNextJob: (kind, owner, leaseUntil, nowMs, excludeIds) =>
       Promise.resolve(acquireJobInMemory(db, { kind, owner, leaseUntil, nowMs, excludeIds })),
 
     completeJob(jobId, owner, nowMs) {
       const job = db.jobs.get(jobId);
       if (job?.owner === owner) {
+        job.state = 'done';
+        job.lease_until = 0;
+        job.updated_at = nowMs;
+      }
+      return Promise.resolve();
+    },
+
+    completePendingJob(jobId, nowMs) {
+      const job = db.jobs.get(jobId);
+      if (job?.state === 'pending') {
         job.state = 'done';
         job.lease_until = 0;
         job.updated_at = nowMs;

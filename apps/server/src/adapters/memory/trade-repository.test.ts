@@ -16,6 +16,8 @@ function createMemoryTradeAdHarness(): TradeAdContractHarness {
       status = 'active',
       syncSeq = 0,
       mailVersion = 0,
+      population,
+      summaryPopulation,
       lastOfflineClaimId,
     }) {
       db.players.set(playerId, {
@@ -39,8 +41,21 @@ function createMemoryTradeAdHarness(): TradeAdContractHarness {
         player_id: playerId,
         status,
         sync_seq: syncSeq,
+        ...(population !== undefined ? { population } : {}),
         ...(lastOfflineClaimId ? { last_offline_claim_id: lastOfflineClaimId } : {}),
       } as CityDoc);
+      if (summaryPopulation !== undefined) {
+        db.citySummaries.set(cityId, {
+          id: cityId,
+          city_id: cityId,
+          region_id: 'c_1_1',
+          sync_seq: syncSeq,
+          population: summaryPopulation,
+          tax_per_game_day: 0,
+          online_until: 10_000,
+          ended: false,
+        });
+      }
       db.cityInboxes.set(cityId, {
         id: cityId,
         city_id: cityId,
@@ -52,6 +67,20 @@ function createMemoryTradeAdHarness(): TradeAdContractHarness {
         toll_upto: 0,
         toll_credited_at: 0,
       });
+    },
+    getCityEndSnapshot(cityId) {
+      const city = db.cities.get(cityId);
+      if (!city) return null;
+      const summary = db.citySummaries.get(cityId);
+      return {
+        status: city.status,
+        syncSeq: city.sync_seq,
+        endReason: city.end_reason ?? null,
+        endedAt: city.ended_at ?? null,
+        endStep: city.end_step,
+        population: city.population,
+        summaryEnded: summary?.ended,
+      };
     },
     seedRewardAndMail({
       mailId,

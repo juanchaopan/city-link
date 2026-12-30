@@ -23,6 +23,7 @@ import {
 } from '../../modules/city/repository/city-repository';
 import { MAIL_RETENTION_MS } from '../../modules/shared';
 import type { RegionDoc } from '../../modules/world/repository/world-repository';
+import { resolveFrozenCityPopulation } from '../city-end-shared';
 import {
   CLOUDBASE_MAX_LIMIT,
   fromStoredDoc,
@@ -601,6 +602,10 @@ export async function beginCityEndInCloudbase(
       ) {
         return false;
       }
+      const summary = await getDocOrNull<StoredDoc<CitySummaryDoc>>(
+        tx.collection('city_summary').doc(cityId),
+      );
+      const frozenPopulation = resolveFrozenCityPopulation(city, summary);
       const nextLastBatch = city.last_batch_result
         ? { ...city.last_batch_result, postCommitDone: true }
         : null;
@@ -612,14 +617,13 @@ export async function beginCityEndInCloudbase(
             status: 'ending',
             end_reason: reason,
             ended_at: nowMs,
+            end_step: 1,
             sync_seq: city.sync_seq + 1,
             running_port: null,
+            population: frozenPopulation,
             last_batch_result: nextLastBatch,
           },
         });
-      const summary = await getDocOrNull<StoredDoc<CitySummaryDoc>>(
-        tx.collection('city_summary').doc(cityId),
-      );
       if (summary) {
         await tx
           .collection('city_summary')

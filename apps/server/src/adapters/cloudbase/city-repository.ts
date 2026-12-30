@@ -23,6 +23,14 @@ import { AppError, isCityEndedOrEnding, type ServerMailDoc } from '../../modules
 import type { RewardDoc } from '../../modules/trade/repository/trade-repository';
 import type { SlotDoc } from '../../modules/world/repository/world-repository';
 import {
+  findCitySummariesByIdsInCloudbase,
+  findCitySummaryInCloudbase,
+  markCitySummaryEndedInCloudbase,
+  purgeHistoryCityDataInCloudbase,
+  registerCityVisitSnapshotInCloudbase,
+  updateCityEndProgressInCloudbase,
+} from './city-lifecycle-tx';
+import {
   applyBorderPairMutationInCloudbase,
   beginCityEndInCloudbase,
   cancelBorderConstructionInCloudbase,
@@ -342,9 +350,14 @@ async function updateCityDocFields(cityId: string, data: Record<string, unknown>
 }
 
 async function markHistoryEndSeenInCloudbase(playerId: string, seenAt: number): Promise<void> {
-  await getDatabase()
+  const db = getDatabase();
+  await db
     .collection('city')
-    .where({ player_id: playerId, status: 'history', end_seen_at: null })
+    .where({
+      player_id: playerId,
+      status: db.command.in(['ending', 'history']),
+      end_seen_at: null,
+    })
     .update({ data: { end_seen_at: seenAt } });
 }
 
@@ -606,7 +619,11 @@ function buildCloudbaseCityBorderRepoMethods(): Pick<
   | 'listRunningBorderPairs'
   | 'updateBorderPairSystemTx'
   | 'releaseEndedCitySlotAndPlayer'
+  | 'markCitySummaryEnded'
+  | 'updateCityEndProgress'
   | 'markCityHistory'
+  | 'registerCityVisitSnapshot'
+  | 'purgeHistoryCityData'
   | 'listActiveCitiesWithBankruptDeadlineBefore'
   | 'listActiveCitiesWithProtectionEndingSoon'
   | 'markCityBankruptNotified'
@@ -620,7 +637,13 @@ function buildCloudbaseCityBorderRepoMethods(): Pick<
     updateBorderPairSystemTx: (input) => updateBorderPairSystemInCloudbase(getDatabase(), input),
     releaseEndedCitySlotAndPlayer: (input) =>
       releaseEndedCitySlotAndPlayerInCloudbase(getDatabase(), input),
+    markCitySummaryEnded: (cityId) => markCitySummaryEndedInCloudbase(getDatabase(), cityId),
+    updateCityEndProgress: (cityId, patch) =>
+      updateCityEndProgressInCloudbase(getDatabase(), cityId, patch),
     markCityHistory: (cityId) => markCityHistoryInCloudbase(getDatabase(), cityId),
+    registerCityVisitSnapshot: (input) =>
+      registerCityVisitSnapshotInCloudbase(getDatabase(), input),
+    purgeHistoryCityData: (cityId) => purgeHistoryCityDataInCloudbase(getDatabase(), cityId),
     listActiveCitiesWithBankruptDeadlineBefore: (maxDeadlineMs, nowMs) =>
       listBankruptCitiesInCloudbase(getDatabase(), maxDeadlineMs, nowMs),
     listActiveCitiesWithProtectionEndingSoon: (nowMs, withinMs) =>
@@ -637,6 +660,8 @@ export function createCloudbaseCityRepository(): CityRepository {
     findCityById: (cityId) => findCityDocInCloudbase(getDatabase(), cityId),
     findCitiesByIds: (cityIds) => findCitiesByIdsInCloudbase(getDatabase(), cityIds),
     listCitiesByPlayer: (playerId) => listCitiesByPlayerInCloudbase(getDatabase(), playerId),
+    findCitySummary: (cityId) => findCitySummaryInCloudbase(getDatabase(), cityId),
+    findCitySummariesByIds: (cityIds) => findCitySummariesByIdsInCloudbase(getDatabase(), cityIds),
     updateCitySessionIfActive: (cityId, sessionId, sessionAt) =>
       updateCitySessionIfActiveInCloudbase(getDatabase(), cityId, sessionId, sessionAt),
     updateCitySessionAt: (cityId, sessionAt) =>

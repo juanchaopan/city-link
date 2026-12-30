@@ -29,6 +29,7 @@ import {
   checkAdGrantExecutable,
   classifyExistingTxAdGrant,
 } from '../trade-ad-shared';
+import { resolveFrozenCityPopulation } from '../city-end-shared';
 import { cloneRecord, type MemoryDatabase, type StoredMemoryMailDoc } from './store';
 import { insertCreditIfAbsentInMemory, passesCityGuardInMemory } from './trade-credit-tx';
 import { runOfflineBonusInMemory } from './trade-offline-tx';
@@ -338,43 +339,69 @@ function runCreditPurposeInMemory(
   });
 }
 
-function runEndCityAdGrantInMemory(
+function beginPlayerEndedCityAndEnqueueInMemory(
   db: MemoryDatabase,
-  grant: AdGrantDoc,
-  input: ExecuteAdGrantTxInput,
+  params: { cityId: string; playerId: string; nowMs: number },
 ): AdPurposeEffectResult {
-  const city = db.cities.get(input.cityId);
-  if (city?.player_id !== grant.player_id) return { status: 'invalid_target' };
+  const city = db.cities.get(params.cityId);
+  if (city?.player_id !== params.playerId) return { status: 'invalid_target' };
   if (isCityEndedOrEnding(city)) return { status: 'city_ended' };
 
-  const jobId = `city_end_${input.cityId}`;
+  const summary = db.citySummaries.get(params.cityId);
+  const frozenPopulation = resolveFrozenCityPopulation(city, summary);
+  city.status = 'ending';
+  city.sync_seq += 1;
+  city.end_reason = 'player_ended';
+  city.ended_at = params.nowMs;
+  city.end_step = 1;
+  city.running_port = null;
+  city.population = frozenPopulation;
+  if (city.last_batch_result) {
+    city.last_batch_result.postCommitDone = true;
+  }
+  if (summary) summary.ended = true;
+
+  const jobId = `city_end_${params.cityId}`;
   const existingJob = db.jobs.get(jobId);
   if (!existingJob) {
     db.jobs.set(jobId, {
       id: jobId,
       kind: 'city_end',
-      key: input.cityId,
+      key: params.cityId,
       step: 0,
       state: 'pending',
-      payload: { cityId: input.cityId, endReason: 'player_ended' },
+      payload: { cityId: params.cityId, endReason: 'player_ended' },
       lease_until: 0,
       owner: null,
       retries: 0,
-      updated_at: input.nowMs,
+      updated_at: params.nowMs,
     });
   } else if (existingJob.state === 'done') {
     existingJob.state = 'pending';
     existingJob.step = 0;
-    existingJob.payload = { cityId: input.cityId, endReason: 'player_ended' };
+    existingJob.payload = { cityId: params.cityId, endReason: 'player_ended' };
     existingJob.lease_until = 0;
     existingJob.owner = null;
     existingJob.retries = 0;
-    existingJob.updated_at = input.nowMs;
+    existingJob.updated_at = params.nowMs;
   }
   return {
     status: 'executed',
+    cityEndEnqueued: true,
     resultPayload: { cityEndEnqueued: true },
   };
+}
+
+function runEndCityAdGrantInMemory(
+  db: MemoryDatabase,
+  grant: AdGrantDoc,
+  input: ExecuteAdGrantTxInput,
+): AdPurposeEffectResult {
+  return beginPlayerEndedCityAndEnqueueInMemory(db, {
+    cityId: input.cityId,
+    playerId: grant.player_id,
+    nowMs: input.nowMs,
+  });
 }
 
 function executeAdGrantPurposeInMemory(
@@ -431,24 +458,31 @@ export function runExecuteAdGrantInMemory(
   return buildExecutedAdGrantTxResult(cloneRecord(grant), effect);
 }
 
-/** 内存版原子执行直接领取入账用途（覆盖 video_money / double_level_reward / double_offline / extend_offline）。 */
+/** 内存版原子执行直接领取事务用途（覆盖 video_money / double_level_reward / double_offline / extend_offline / end_city）。 */
 export function runExecuteFreeGrantInMemory(
   db: MemoryDatabase,
   input: ExecuteFreeGrantTxInput,
 ): ExecuteFreeGrantTxResult {
-  const effect = runCreditPurposeInMemory(db, {
-    purpose: input.purpose,
-    moneySource: 'free_grant',
-    moneySourceId: input.freeGrantId,
-    playerId: input.playerId,
-    cityId: input.cityId,
-    targetId: input.targetId,
-    onlyOpenClaim: true,
-    nowMs: input.nowMs,
-    gameDate: input.gameDate,
-    mailExpiresAt: input.mailExpiresAt ?? input.nowMs + MAIL_RETENTION_MS,
-    creditAmount: input.creditAmount,
-  });
+  const effect =
+    input.purpose === 'end_city'
+      ? beginPlayerEndedCityAndEnqueueInMemory(db, {
+          cityId: input.cityId,
+          playerId: input.playerId,
+          nowMs: input.nowMs,
+        })
+      : runCreditPurposeInMemory(db, {
+          purpose: input.purpose,
+          moneySource: 'free_grant',
+          moneySourceId: input.freeGrantId,
+          playerId: input.playerId,
+          cityId: input.cityId,
+          targetId: input.targetId,
+          onlyOpenClaim: true,
+          nowMs: input.nowMs,
+          gameDate: input.gameDate,
+          mailExpiresAt: input.mailExpiresAt ?? input.nowMs + MAIL_RETENTION_MS,
+          creditAmount: input.creditAmount,
+        });
   if (effect.status !== 'executed') return { status: effect.status };
   return buildExecutedFreeGrantTxResult(effect);
 }

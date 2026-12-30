@@ -220,6 +220,7 @@ export interface OpsService {
   invalidateSwitchCache(): void;
   enqueueJob(kind: JobKind, key: string, payload?: Record<string, unknown>): Promise<JobDoc>;
   enqueueCityEndJob(cityId: string, endReason: string): Promise<JobDoc>;
+  completePendingCityEndJob?(cityId: string): Promise<void>;
   runTick(options: TickOptions, handlers: TickHandlers): Promise<TickResult>;
   createMail(doc: MailDoc): Promise<CreateMailResult>;
   listMails(player: PlayerDoc, options?: ListMailsOptions): Promise<MailListResult>;
@@ -947,6 +948,25 @@ function buildSwitchReaders(
   };
 }
 
+function buildOpsJobMethods(
+  jobRepository: JobQueueRepository | undefined,
+  now: () => number,
+): Pick<OpsService, 'enqueueJob' | 'enqueueCityEndJob' | 'completePendingCityEndJob'> {
+  const enqueueJob: OpsService['enqueueJob'] = async (kind, key, payload = {}) => {
+    const job = buildPendingJobDoc(kind, key, payload, now());
+    return jobRepository ? jobRepository.enqueueJob(job) : job;
+  };
+  return {
+    enqueueJob,
+    enqueueCityEndJob: (cityId, endReason) => enqueueJob('city_end', cityId, { cityId, endReason }),
+    completePendingCityEndJob: async (cityId) => {
+      if (jobRepository?.completePendingJob) {
+        await jobRepository.completePendingJob(makeJobId('city_end', cityId), now());
+      }
+    },
+  };
+}
+
 /** 运营模块服务：时间探测、配置版本校验、带 60 秒实例缓存的开关与定时任务接力。 */
 export function createOpsService(deps: OpsServiceDependencies): OpsService {
   const { now, jobRepository, switchRepository, mailRepository } = deps;
@@ -969,10 +989,7 @@ export function createOpsService(deps: OpsServiceDependencies): OpsService {
     bumpPlayerMailVersion: mailDeps.bumpPlayerMailVersion,
     now,
   };
-  const enqueueJob: OpsService['enqueueJob'] = async (kind, key, payload = {}) => {
-    const job = buildPendingJobDoc(kind, key, payload, now());
-    return jobRepository ? jobRepository.enqueueJob(job) : job;
-  };
+  const jobMethods = buildOpsJobMethods(jobRepository, now);
 
   return {
     ping: () => ({ serverTime: now() }),
@@ -983,8 +1000,7 @@ export function createOpsService(deps: OpsServiceDependencies): OpsService {
       }
     },
     ...switchReaders,
-    enqueueJob,
-    enqueueCityEndJob: (cityId, endReason) => enqueueJob('city_end', cityId, { cityId, endReason }),
+    ...jobMethods,
     runTick: (options, handlers) =>
       runTickWithDeps(
         {
@@ -997,7 +1013,7 @@ export function createOpsService(deps: OpsServiceDependencies): OpsService {
           getSettlementCycleSecAt: switchReaders.getSettlementCycleSecAt,
           notifyDeps,
           generateId,
-          enqueueJob,
+          enqueueJob: jobMethods.enqueueJob,
         },
         options,
         handlers,

@@ -521,6 +521,8 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
         status = 'active',
         syncSeq = 0,
         mailVersion = 0,
+        population,
+        summaryPopulation,
         lastOfflineClaimId,
       }) {
         fake.table('player').set(playerId, {
@@ -532,14 +534,41 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
           player_id: playerId,
           status,
           sync_seq: syncSeq,
+          ...(population !== undefined ? { population } : {}),
           ...(lastOfflineClaimId ? { last_offline_claim_id: lastOfflineClaimId } : {}),
         });
+        if (summaryPopulation !== undefined) {
+          fake.table('city_summary').set(cityId, {
+            _id: cityId,
+            city_id: cityId,
+            region_id: 'c_1_1',
+            sync_seq: syncSeq,
+            population: summaryPopulation,
+            tax_per_game_day: 0,
+            online_until: 10_000,
+            ended: false,
+          });
+        }
         fake.table('city_inbox').set(cityId, {
           _id: cityId,
           city_id: cityId,
           credit_seq: 0,
           mail_version: mailVersion,
         });
+      },
+      getCityEndSnapshot(cityId) {
+        const city = fake.table('city').get(cityId);
+        if (!city) return null;
+        const summary = fake.table('city_summary').get(cityId);
+        return {
+          status: String(city.status),
+          syncSeq: Number(city.sync_seq),
+          endReason: (city.end_reason as string | null | undefined) ?? null,
+          endedAt: (city.ended_at as number | null | undefined) ?? null,
+          endStep: city.end_step as number | undefined,
+          population: city.population as number | undefined,
+          summaryEnded: summary?.ended as boolean | undefined,
+        };
       },
       seedRewardAndMail({
         mailId,

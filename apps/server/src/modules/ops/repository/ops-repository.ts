@@ -102,6 +102,7 @@ export interface JobQueueRepository {
     excludeIds?: ReadonlySet<string>,
   ): Promise<JobDoc | null>;
   completeJob(jobId: string, owner: string, nowMs: number): Promise<void>;
+  completePendingJob?(jobId: string, nowMs: number): Promise<void>;
   rescheduleJob(
     jobId: string,
     owner: string,

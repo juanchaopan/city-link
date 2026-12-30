@@ -114,6 +114,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     findGatewayBetweenSlots: vi.fn(() => Promise.resolve(null)),
     findSlotById: vi.fn(),
     getSlotContext: vi.fn(),
+    getSlotContextsByIds: vi.fn(() => Promise.resolve(new Map())),
     getAdjacentSlots: vi.fn(),
     getRegionNeighborSlots: vi.fn(() => Promise.resolve([])),
     listCountries: vi.fn(() => Promise.resolve([])),
@@ -151,6 +152,22 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
       Promise.resolve({ processedDeadlines: 0, resumeCompleted: true }),
     ),
     runCityEnd: vi.fn(() => Promise.resolve()),
+    runCityEndFastPath: vi.fn(() => Promise.resolve()),
+    prepareSlotActionForEndingCity: vi.fn(() => Promise.resolve('active' as const)),
+    listMyCities: vi.fn(() =>
+      Promise.resolve({ serverTime: 42, activeCity: null, historyCities: [] }),
+    ),
+    deleteHistoryCity: vi.fn(() =>
+      Promise.resolve({ serverTime: 42, cityId: 'p1_1', deleted: true as const }),
+    ),
+    registerCityVisit: vi.fn(() =>
+      Promise.resolve({
+        serverTime: 42,
+        cityId: 'p1_1',
+        visitFile: 'visit/p1_1/1.bin.gz',
+        updated: true,
+      }),
+    ),
     loadHourlyNotificationWork: vi.fn(),
     assertCityOwnership: vi.fn(),
     beginCityEnd: vi.fn(() => Promise.resolve(true)),
@@ -1043,5 +1060,59 @@ describe('入口路由与滑窗限流、维护模式', () => {
       caller,
     );
     expect(selectRes).toMatchObject({ ok: true, data: { adRuntime: sampleAdRuntime } });
+  });
+
+  it('enter 返回 playerNameStatus/playerCityCount，路由 city.list/deleteHistory/registerVisit，且 slot.preview 对 ending 城推进或报 WORLD_PREPARING', async () => {
+    const services = createStubServices();
+    const listSpy = vi.spyOn(services.city, 'listMyCities');
+    const delSpy = vi.spyOn(services.city, 'deleteHistoryCity');
+    const visitSpy = vi.spyOn(services.city, 'registerCityVisit');
+    const handle = createRouter(services);
+
+    const enterRes = await handle({ action: 'enter', protocolVersion: PROTOCOL_VERSION }, caller);
+    expect(enterRes).toMatchObject({
+      ok: true,
+      data: { playerNameStatus: 'default', playerCityCount: 0 },
+    });
+
+    expect(
+      await handle({ action: 'city.list', protocolVersion: PROTOCOL_VERSION }, caller),
+    ).toMatchObject({ ok: true, data: { activeCity: null, historyCities: [] } });
+    expect(listSpy).toHaveBeenCalledWith(samplePlayer);
+
+    expect(
+      await handle(
+        { action: 'city.deleteHistory', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1' },
+        caller,
+      ),
+    ).toMatchObject({ ok: true, data: { cityId: 'p1_1', deleted: true } });
+    expect(delSpy).toHaveBeenCalledWith(samplePlayer, 'p1_1');
+
+    expect(
+      await handle(
+        {
+          action: 'city.registerVisit',
+          protocolVersion: PROTOCOL_VERSION,
+          cityId: 'p1_1',
+          visitFile: 'visit/p1_1/2.bin.gz',
+          syncSeq: 2,
+        },
+        caller,
+      ),
+    ).toMatchObject({ ok: true, data: { cityId: 'p1_1', updated: true } });
+    expect(visitSpy).toHaveBeenCalledWith(samplePlayer, {
+      cityId: 'p1_1',
+      visitFile: 'visit/p1_1/2.bin.gz',
+      syncSeq: 2,
+    });
+
+    // player.city_id 仍指向 ending 城市且推进后仍未清空 -> 返回 WORLD_PREPARING
+    const endingPlayer: PlayerDoc = { ...samplePlayer, city_id: 'p1_1' };
+    vi.spyOn(services.identity, 'requireExistingPlayer').mockResolvedValueOnce(endingPlayer);
+    vi.spyOn(services.city, 'prepareSlotActionForEndingCity').mockResolvedValueOnce('still_ending');
+    vi.spyOn(services.identity, 'findPlayerById').mockResolvedValueOnce(endingPlayer);
+    expect(
+      await handle({ action: 'slot.preview', protocolVersion: PROTOCOL_VERSION }, caller),
+    ).toEqual({ ok: false, code: 'WORLD_PREPARING', requestId: 'request-1' });
   });
 });
