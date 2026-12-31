@@ -172,22 +172,12 @@ function forwardFatalOrSessionError(
   }
 }
 
-async function runListMyCities(deps: MyCityControllerDependencies): Promise<CityListResult> {
-  try {
-    return await deps.client.listCities();
-  } catch (rawError) {
-    const err = toGameClientError(rawError);
-    forwardFatalOrSessionError(deps, err);
-    throw err;
-  }
-}
-
-async function runDeleteHistoryCity(
+async function callWithErrorForwarding<T>(
   deps: MyCityControllerDependencies,
-  cityId: string,
-): Promise<CityDeleteHistoryResult> {
+  operation: () => Promise<T>,
+): Promise<T> {
   try {
-    return await deps.client.deleteHistoryCity(cityId);
+    return await operation();
   } catch (rawError) {
     const err = toGameClientError(rawError);
     forwardFatalOrSessionError(deps, err);
@@ -234,30 +224,11 @@ async function runRenameCity(
     throw new GameClientError({ kind: 'server', code: 'CITY_ENDED', message: '城市已结束' });
   }
 
-  try {
+  return callWithErrorForwarding(deps, async () => {
     const result = await deps.client.renameCity({ cityId: ctx.city.cityId, name });
     deps.onCityRenamed(result);
     return result;
-  } catch (rawError) {
-    const err = toGameClientError(rawError);
-    forwardFatalOrSessionError(deps, err);
-    throw err;
-  }
-}
-
-async function runUpdateProfile(
-  deps: MyCityControllerDependencies,
-  input: UpdateProfileInput,
-): Promise<AccountUpdateProfileResult> {
-  try {
-    const result = await deps.client.updateProfile(input);
-    deps.onProfileUpdated(result);
-    return result;
-  } catch (rawError) {
-    const err = toGameClientError(rawError);
-    forwardFatalOrSessionError(deps, err);
-    throw err;
-  }
+  });
 }
 
 function mapNonCompletedEndOutcome(
@@ -348,23 +319,12 @@ async function runEndCurrentCity(
   return { status: 'ended', endedCity };
 }
 
-async function runDeleteAccount(deps: MyCityControllerDependencies): Promise<AccountDeleteResult> {
-  try {
-    const result = await deps.client.deleteAccount();
-    await deps.onAccountDeleted();
-    return result;
-  } catch (rawError) {
-    const err = toGameClientError(rawError);
-    forwardFatalOrSessionError(deps, err);
-    throw err;
-  }
-}
-
 /** 创建我的城市、城市结束、改名与账号主控器。 */
 export function createMyCityController(deps: MyCityControllerDependencies): MyCityController {
   return {
-    listMyCities: () => runListMyCities(deps),
-    deleteHistoryCity: (cityId) => runDeleteHistoryCity(deps, cityId),
+    listMyCities: () => callWithErrorForwarding(deps, () => deps.client.listCities()),
+    deleteHistoryCity: (cityId) =>
+      callWithErrorForwarding(deps, () => deps.client.deleteHistoryCity(cityId)),
     loadHistoryVisit: (summary) => runLoadHistoryVisit(deps, summary),
     getCityRenameFeeInfo() {
       const ctx = deps.getActiveCityContext();
@@ -376,9 +336,19 @@ export function createMyCityController(deps: MyCityControllerDependencies): MyCi
       });
     },
     renameCity: (name) => runRenameCity(deps, name),
-    updateProfile: (input) => runUpdateProfile(deps, input),
+    updateProfile: (input) =>
+      callWithErrorForwarding(deps, async () => {
+        const result = await deps.client.updateProfile(input);
+        deps.onProfileUpdated(result);
+        return result;
+      }),
     endCurrentCity: () => runEndCurrentCity(deps),
-    deleteAccount: () => runDeleteAccount(deps),
+    deleteAccount: () =>
+      callWithErrorForwarding(deps, async () => {
+        const result = await deps.client.deleteAccount();
+        await deps.onAccountDeleted();
+        return result;
+      }),
     getVisitSnapshotManager: () => deps.visitSnapshotManager,
   };
 }

@@ -22,11 +22,12 @@ import {
   type MapCameraState,
   TILE_W,
   tileToWorld,
+  worldToTile,
   ZOOM_TIERS,
 } from './map-camera';
 import { attachMapGestures } from './map-gesture';
 import { FULL_TERRAIN_RASTER_SIZE, rasterizeTerrain } from './terrain-raster';
-import { toSepiaGray } from './visit-thumbnail';
+import { applySepiaGrayToPixels, toSepiaGray } from './visit-thumbnail';
 
 /** I3b 点中只读目标时返回的气泡数据（严禁包含税、资金或操作）。 */
 export interface VisitInspectTarget {
@@ -150,17 +151,6 @@ const FACILITY_KIND_TITLES: Record<string, string> = {
   reward: '奖励建筑',
 };
 
-function convertBufferToSepiaGray(pixels: Uint8Array): void {
-  for (let i = 0; i < pixels.length; i += 4) {
-    if ((pixels[i + 3] ?? 0) === 0) continue;
-    const luma =
-      ((pixels[i] ?? 0) * 77 + (pixels[i + 1] ?? 0) * 150 + (pixels[i + 2] ?? 0) * 29) >> 8;
-    pixels[i] = Math.min(255, luma + 6);
-    pixels[i + 1] = Math.min(255, luma + 3);
-    pixels[i + 2] = Math.max(0, luma - 4);
-  }
-}
-
 function drawWorldPrism(
   g: Graphics,
   rect: { readonly x: number; readonly y: number; readonly w: number; readonly h: number },
@@ -226,7 +216,7 @@ function attachGrayTerrainLayer(
     return null;
   }
   const raster = rasterizeTerrain(terrain, FULL_TERRAIN_RASTER_SIZE);
-  convertBufferToSepiaGray(raster.pixels);
+  applySepiaGrayToPixels(raster.pixels);
   const source = new BufferImageSource({
     resource: raster.pixels,
     width: raster.width,
@@ -589,9 +579,8 @@ export function createVisitCityView(options: VisitCityViewOptions): VisitCityVie
     hitTestTile,
     hitTestScreen(screenX, screenY) {
       const world = camera.screenToWorld(screenX, screenY);
-      const tileX = Math.floor(world.x / TILE_W + world.y / (TILE_W / 2));
-      const tileY = Math.floor(world.y / (TILE_W / 2) - world.x / TILE_W);
-      return hitTestTile(tileX, tileY);
+      const tile = worldToTile(world.x, world.y);
+      return hitTestTile(Math.floor(tile.tx), Math.floor(tile.ty));
     },
     handleWheelZoom: (event) => {
       gestures.handleWheelZoom(event);

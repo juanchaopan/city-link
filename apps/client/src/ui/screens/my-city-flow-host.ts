@@ -35,6 +35,7 @@ import {
   createMyCitiesScreen,
   type MyCitiesScreenHandle,
 } from './my-cities-screen';
+import { formatNameSubmitError } from './name-input-card';
 import { createSettingsScreen, type SettingsScreenHandle } from './settings-screen';
 import { createTutorialDemoScreen } from './tutorial-demo-screen';
 import type { CustomTextInputRequest, ScreenView, UiLayoutMetrics, WheelZoomInput } from './types';
@@ -140,16 +141,6 @@ function resolveDisplayNickname(ctx: MyCityFlowContext): string {
   return ctx.activeCity?.displayName ?? buildViolatedNicknameDisplayName(ctx.avatarId);
 }
 
-function formatRenameError(rawError: unknown): string {
-  if (rawError && typeof rawError === 'object' && 'code' in rawError) {
-    const code = (rawError as { readonly code?: unknown }).code;
-    if (code === 'NAME_REJECTED') return '名称未通过检查，换一个吧';
-    if (code === 'BAD_REQUEST') return '名称无效或资金不足';
-    if (code === 'CITY_ENDED') return '城市已结束';
-  }
-  return '修改失败，请稍后重试';
-}
-
 function buildMyCitiesState(rt: FlowHostRuntime) {
   const ctx = rt.options.getContext();
   const activeSummary = ctx.activeCity?.summary ?? rt.loadedActiveCity;
@@ -174,20 +165,29 @@ function loadHistoryCardMediaAsync(
 ): void {
   const ctrl = rt.options.getMyCityController?.();
   if (!ctrl) return;
-  for (const city of cities.slice(0, 8)) {
-    if (rt.historyMedia.has(city.cityId)) continue;
-    void ctrl
-      .loadHistoryVisit(city)
-      .then((data) => {
-        if (rt.disposed || rt.listToken !== token) return;
-        rt.historyMedia.set(city.cityId, {
-          visitSnapshot: data.visitSnapshot,
-          terrain: data.terrain,
-        });
-        rt.myCitiesHandle?.update(buildMyCitiesState(rt));
-      })
-      .catch(() => undefined);
-  }
+  const pendingCities = cities.slice(0, 8).filter((city) => !rt.historyMedia.has(city.cityId));
+  if (pendingCities.length === 0) return;
+
+  void Promise.allSettled(
+    pendingCities.map(async (city) => {
+      const data = await ctrl.loadHistoryVisit(city);
+      return { cityId: city.cityId, data };
+    }),
+  ).then((results) => {
+    if (rt.disposed || rt.listToken !== token) return;
+    let updated = false;
+    for (const res of results) {
+      if (res.status !== 'fulfilled') continue;
+      rt.historyMedia.set(res.value.cityId, {
+        visitSnapshot: res.value.data.visitSnapshot,
+        terrain: res.value.data.terrain,
+      });
+      updated = true;
+    }
+    if (updated) {
+      rt.myCitiesHandle?.update(buildMyCitiesState(rt));
+    }
+  });
 }
 
 function fetchCityList(rt: FlowHostRuntime): void {
@@ -337,7 +337,7 @@ function createSettingsHandlers(rt: FlowHostRuntime) {
         if (!rt.disposed) refresh();
         return { ok: true };
       } catch (err) {
-        return { ok: false, errorText: formatRenameError(err) };
+        return { ok: false, errorText: formatNameSubmitError(err, '修改失败，请稍后重试') };
       }
     },
   };
@@ -384,7 +384,7 @@ function mountAccountView(rt: FlowHostRuntime, onBack: () => void): ScreenView {
         if (!rt.disposed) rt.accountHandle?.update(buildAccountState(rt));
         return { ok: true };
       } catch (err) {
-        return { ok: false, errorText: formatRenameError(err) };
+        return { ok: false, errorText: formatNameSubmitError(err, '修改失败，请稍后重试') };
       }
     },
     onSelectAvatar: async (avatarId) => {

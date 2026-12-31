@@ -62,7 +62,23 @@ interface ModalState {
   destroyed: boolean;
 }
 
-function createDiceBtn(disabled: boolean, label: string, onPress: () => void): ButtonContainer {
+/** 将改名/改昵称接口错误码转换为面向玩家的中文提示。 */
+export function formatNameSubmitError(rawError: unknown, fallback: string): string {
+  if (rawError && typeof rawError === 'object' && 'code' in rawError) {
+    const code = (rawError as { readonly code?: unknown }).code;
+    if (code === 'NAME_REJECTED') return '名称未通过检查，换一个吧';
+    if (code === 'BAD_REQUEST') return '名称无效或资金不足';
+    if (code === 'CITY_ENDED') return '城市已结束';
+  }
+  return fallback;
+}
+
+/** 创建随机起名骰子按钮（A2 / S2 / J2 / J3 共用）。 */
+export function createNameDiceButton(params: {
+  readonly disabled: boolean;
+  readonly onPress: () => void;
+  readonly label?: string;
+}): ButtonContainer {
   const dim = size.diceButton;
   const visual = new Container();
   visual.addChild(
@@ -81,37 +97,57 @@ function createDiceBtn(disabled: boolean, label: string, onPress: () => void): B
     die.circle(cx + px, cy + py, 2.5).fill(color.navy);
   }
   visual.addChild(die);
-  if (disabled) visual.alpha = 0.65;
+  if (params.disabled) visual.alpha = 0.65;
 
   const btn = new ButtonContainer(visual);
-  btn.label = label;
-  btn.enabled = !disabled;
-  btn.onPress.connect(onPress);
+  if (params.label) btn.label = params.label;
+  btn.enabled = !params.disabled;
+  btn.onPress.connect(() => {
+    params.onPress();
+  });
   return btn;
 }
 
-function createInputFieldButton(params: {
+function buildNameInputFrame(params: {
+  readonly width: number;
+  readonly height: number;
+  readonly hasError: boolean;
+  readonly errorGlowAlpha: number;
+}): Graphics {
+  const frame = new Graphics();
+  if (params.hasError) {
+    frame
+      .roundRect(-3, -3, params.width + 6, params.height + 6, radius.m + 3)
+      .fill({ color: color.danger, alpha: params.errorGlowAlpha });
+  }
+  frame
+    .roundRect(0, 0, params.width, params.height, radius.m)
+    .fill(color.inputBg)
+    .stroke({ color: params.hasError ? color.danger : color.parchmentBorder, width: 2 });
+  return frame;
+}
+
+/** 创建羊皮纸名称输入框按钮（A2 / S2 / J2 / J3 共用）。 */
+export function createNameInputField(params: {
   readonly width: number;
   readonly text: string;
   readonly placeholder: string;
   readonly hasError: boolean;
   readonly submitting: boolean;
-  readonly label: string;
   readonly onPress: () => void;
+  readonly label?: string;
+  readonly errorGlowAlpha?: number;
 }): ButtonContainer {
   const height = size.diceButton;
   const visual = new Container();
-  const frame = new Graphics();
-  if (params.hasError) {
-    frame
-      .roundRect(-3, -3, params.width + 6, height + 6, radius.m + 3)
-      .fill({ color: color.danger, alpha: 0.28 });
-  }
-  frame
-    .roundRect(0, 0, params.width, height, radius.m)
-    .fill(color.inputBg)
-    .stroke({ color: params.hasError ? color.danger : color.parchmentBorder, width: 2 });
-  visual.addChild(frame);
+  visual.addChild(
+    buildNameInputFrame({
+      width: params.width,
+      height,
+      hasError: params.hasError,
+      errorGlowAlpha: params.errorGlowAlpha ?? 0.28,
+    }),
+  );
 
   const hasVal = params.text.length > 0;
   const txt = createText(
@@ -134,9 +170,11 @@ function createInputFieldButton(params: {
   }
 
   const btn = new ButtonContainer(visual);
-  btn.label = params.label;
+  if (params.label) btn.label = params.label;
   btn.enabled = !params.submitting;
-  btn.onPress.connect(params.onPress);
+  btn.onPress.connect(() => {
+    params.onPress();
+  });
   return btn;
 }
 
@@ -221,7 +259,7 @@ function addModalInputRow(params: {
   const { panel, panelW, y, options, state, inlineErr, graphemeLength } = params;
   const showDice = options.showDice ?? true;
   const inputW = showDice ? panel.contentWidth - size.diceButton - space.s : panel.contentWidth;
-  const inputBtn = createInputFieldButton({
+  const inputBtn = createNameInputField({
     width: inputW,
     text: state.inputText,
     placeholder: options.placeholder,
@@ -234,11 +272,11 @@ function addModalInputRow(params: {
   panel.view.addChild(inputBtn);
 
   if (showDice) {
-    const diceBtn = createDiceBtn(
-      state.submitting,
-      `${options.labelPrefix}-dice-btn`,
-      params.onPressDice,
-    );
+    const diceBtn = createNameDiceButton({
+      disabled: state.submitting,
+      label: `${options.labelPrefix}-dice-btn`,
+      onPress: params.onPressDice,
+    });
     diceBtn.position.set(panel.contentPadding + inputW + space.s, y);
     panel.view.addChild(diceBtn);
   }

@@ -17,6 +17,7 @@ import {
   type MyCityFlowContext,
   type MyCityFlowHost,
 } from './my-city-flow-host';
+import { formatNameSubmitError } from './name-input-card';
 import type { ScreenView, StartFlowUiActions, UiLayoutMetrics } from './types';
 
 export type MyCityWiringActions = Pick<
@@ -110,15 +111,6 @@ export function attachCityMyCityFlow(params: {
   return host;
 }
 
-function formatForcedRenameError(rawError: unknown): string {
-  if (rawError && typeof rawError === 'object' && 'code' in rawError) {
-    const code = (rawError as { readonly code?: unknown }).code;
-    if (code === 'NAME_REJECTED') return '名称未通过检查，换一个吧';
-    if (code === 'CITY_ENDED') return '城市已结束';
-  }
-  return '改名失败，请稍后重试';
-}
-
 /** 同步 S2 违规强制免费改名卡片（严格在 K1/N2/B2 之后显示，且不可关闭）。 */
 export function syncForcedRenameOverlay(params: {
   readonly metrics: UiLayoutMetrics;
@@ -159,7 +151,7 @@ export function syncForcedRenameOverlay(params: {
         }
         return { ok: true };
       } catch (err) {
-        return { ok: false, errorText: formatForcedRenameError(err) };
+        return { ok: false, errorText: formatNameSubmitError(err, '改名失败，请稍后重试') };
       }
     },
   });

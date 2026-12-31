@@ -122,36 +122,25 @@ function tryWriteBinaryCache(
   }
 }
 
-function tryReadCachedSnapshot(rt: ManagerRuntime, visitFile: string): VisitSnapshotData | null {
-  const mem = rt.snapshotCache.get(visitFile);
+function readCachedBinary<T>(params: {
+  readonly memoryCache: Map<string, T>;
+  readonly binaryStorage: SaveBinaryStorage | undefined;
+  readonly cacheKey: string;
+  readonly binaryKey: string;
+  readonly decode: (bytes: Uint8Array) => T;
+}): T | null {
+  const { memoryCache, binaryStorage, cacheKey, binaryKey, decode } = params;
+  const mem = memoryCache.get(cacheKey);
   if (mem) return mem;
-  if (!rt.binaryStorage) return null;
-  const key = buildSnapshotBinaryKey(visitFile);
-  const bytes = rt.binaryStorage.readLocalBytes(key);
+  if (!binaryStorage) return null;
+  const bytes = binaryStorage.readLocalBytes(binaryKey);
   if (!bytes || bytes.byteLength === 0) return null;
   try {
-    const decoded = decodeVisitSnapshot(bytes);
-    putBoundedCache(rt.snapshotCache, visitFile, decoded);
+    const decoded = decode(bytes);
+    putBoundedCache(memoryCache, cacheKey, decoded);
     return decoded;
   } catch {
-    rt.binaryStorage.removeLocalBytes(key);
-    return null;
-  }
-}
-
-function tryReadCachedTerrain(rt: ManagerRuntime, cacheKey: string): TerrainData | null {
-  const mem = rt.terrainCache.get(cacheKey);
-  if (mem) return mem;
-  if (!rt.binaryStorage) return null;
-  const key = buildTerrainBinaryKey(cacheKey);
-  const bytes = rt.binaryStorage.readLocalBytes(key);
-  if (!bytes || bytes.byteLength === 0) return null;
-  try {
-    const decoded = decodeTerrain(bytes);
-    putBoundedCache(rt.terrainCache, cacheKey, decoded);
-    return decoded;
-  } catch {
-    rt.binaryStorage.removeLocalBytes(key);
+    binaryStorage.removeLocalBytes(binaryKey);
     return null;
   }
 }
@@ -164,25 +153,29 @@ function shouldSkipUpload(
   return prev.syncSeq === input.syncSeq && prev.gameDay === input.gameDay;
 }
 
-async function runUploadVisitSnapshot(
-  rt: ManagerRuntime,
-  input: UploadVisitSnapshotInput,
-): Promise<UploadVisitSnapshotResult> {
-  const prev = rt.lastUploads.get(input.cityId);
-  if (shouldSkipUpload(prev, input)) {
-    return {
-      uploaded: false,
-      skipped: true,
-      visitFile: prev?.visitFile ?? null,
-      snapshot: prev?.snapshot ?? null,
-      updatedOnServer: false,
-    };
-  }
-  const snapshot = buildVisitSnapshotFromSave(input.save, {
+function buildSkippedUploadResult(prev: UploadRecord): UploadVisitSnapshotResult {
+  return {
+    uploaded: false,
+    skipped: true,
+    visitFile: prev.visitFile,
+    snapshot: prev.snapshot,
+    updatedOnServer: false,
+  };
+}
+
+function buildSnapshotFromInput(input: UploadVisitSnapshotInput): VisitSnapshotData {
+  return buildVisitSnapshotFromSave(input.save, {
     level: input.level,
     climate: input.climate,
     ...(input.satisfactionTier !== undefined ? { satisfactionTier: input.satisfactionTier } : {}),
   });
+}
+
+async function uploadBuiltVisitSnapshot(
+  rt: ManagerRuntime,
+  input: UploadVisitSnapshotInput,
+  snapshot: VisitSnapshotData,
+): Promise<UploadVisitSnapshotResult> {
   if (!rt.cloudStorage) {
     return {
       uploaded: false,
@@ -224,12 +217,53 @@ async function runUploadVisitSnapshot(
   };
 }
 
+async function runUploadVisitSnapshot(
+  rt: ManagerRuntime,
+  input: UploadVisitSnapshotInput,
+): Promise<UploadVisitSnapshotResult> {
+  const prev = rt.lastUploads.get(input.cityId);
+  if (prev && shouldSkipUpload(prev, input)) {
+    return buildSkippedUploadResult(prev);
+  }
+  const snapshot = buildSnapshotFromInput(input);
+  return uploadBuiltVisitSnapshot(rt, input, snapshot);
+}
+
+async function runTryUploadVisitSnapshot(
+  rt: ManagerRuntime,
+  input: UploadVisitSnapshotInput,
+): Promise<UploadVisitSnapshotResult> {
+  const prev = rt.lastUploads.get(input.cityId);
+  if (prev && shouldSkipUpload(prev, input)) {
+    return buildSkippedUploadResult(prev);
+  }
+  let snapshot: VisitSnapshotData | null = null;
+  try {
+    snapshot = buildSnapshotFromInput(input);
+    return await uploadBuiltVisitSnapshot(rt, input, snapshot);
+  } catch {
+    return {
+      uploaded: false,
+      skipped: false,
+      visitFile: null,
+      snapshot,
+      updatedOnServer: false,
+    };
+  }
+}
+
 async function runLoadVisitSnapshot(
   rt: ManagerRuntime,
   visitFile: string,
 ): Promise<VisitSnapshotData | null> {
   if (!visitFile) return null;
-  const cached = tryReadCachedSnapshot(rt, visitFile);
+  const cached = readCachedBinary({
+    memoryCache: rt.snapshotCache,
+    binaryStorage: rt.binaryStorage,
+    cacheKey: visitFile,
+    binaryKey: buildSnapshotBinaryKey(visitFile),
+    decode: decodeVisitSnapshot,
+  });
   if (cached) return cached;
   if (!rt.cloudStorage) return null;
   try {
@@ -263,7 +297,13 @@ async function runLoadCityTerrainForVisit(
   input: LoadCityTerrainForVisitInput,
 ): Promise<TerrainData | null> {
   if (!input.terrainFileId || !input.terrainCacheKey) return null;
-  const cached = tryReadCachedTerrain(rt, input.terrainCacheKey);
+  const cached = readCachedBinary({
+    memoryCache: rt.terrainCache,
+    binaryStorage: rt.binaryStorage,
+    cacheKey: input.terrainCacheKey,
+    binaryKey: buildTerrainBinaryKey(input.terrainCacheKey),
+    decode: decodeTerrain,
+  });
   if (cached) return cached;
   try {
     const bytes = await downloadTerrainBytesForVisit(rt, input);
@@ -272,18 +312,6 @@ async function runLoadCityTerrainForVisit(
     putBoundedCache(rt.terrainCache, input.terrainCacheKey, decoded);
     tryWriteBinaryCache(rt.binaryStorage, buildTerrainBinaryKey(input.terrainCacheKey), bytes);
     return decoded;
-  } catch {
-    return null;
-  }
-}
-
-function tryBuildLocalSnapshot(input: UploadVisitSnapshotInput): VisitSnapshotData | null {
-  try {
-    return buildVisitSnapshotFromSave(input.save, {
-      level: input.level,
-      climate: input.climate,
-      ...(input.satisfactionTier !== undefined ? { satisfactionTier: input.satisfactionTier } : {}),
-    });
   } catch {
     return null;
   }
@@ -304,19 +332,7 @@ export function createVisitSnapshotManager(
 
   return {
     uploadVisitSnapshot: (input) => runUploadVisitSnapshot(rt, input),
-    async tryUploadVisitSnapshot(input) {
-      try {
-        return await runUploadVisitSnapshot(rt, input);
-      } catch {
-        return {
-          uploaded: false,
-          skipped: false,
-          visitFile: null,
-          snapshot: tryBuildLocalSnapshot(input),
-          updatedOnServer: false,
-        };
-      }
-    },
+    tryUploadVisitSnapshot: (input) => runTryUploadVisitSnapshot(rt, input),
     loadVisitSnapshot: (visitFile) => runLoadVisitSnapshot(rt, visitFile),
     loadCityTerrainForVisit: (input) => runLoadCityTerrainForVisit(rt, input),
     getCachedSnapshot: (visitFile) => rt.snapshotCache.get(visitFile) ?? null,

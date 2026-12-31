@@ -291,6 +291,8 @@ export async function runWithTxRetries<T>(
   throw new Error('事务重试耗尽');
 }
 
+const MAX_ID_QUERY_BATCH = 100;
+
 /** 安全按主键读取单个文档，不存在时返回 null。 */
 export async function getDocOrNull<T>(docRef: CloudbaseDocument): Promise<T | null> {
   try {
@@ -300,4 +302,27 @@ export async function getDocOrNull<T>(docRef: CloudbaseDocument): Promise<T | nu
     if (isDocumentNotFoundError(error)) return null;
     throw error;
   }
+}
+
+/** 分片去重批量按主键（`_id`）读取文档并还原为领域文档（`id`）。 */
+export async function findDocsByIds<T extends { id: string }>(
+  db: CloudbaseDatabase,
+  collection: string,
+  ids: readonly string[],
+): Promise<T[]> {
+  const uniqueIds = Array.from(new Set(ids));
+  if (uniqueIds.length === 0) return [];
+  const results: T[] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_ID_QUERY_BATCH) {
+    const batch = uniqueIds.slice(i, i + MAX_ID_QUERY_BATCH);
+    const res = await db
+      .collection(collection)
+      .where({ _id: db.command.in(batch) })
+      .limit(MAX_ID_QUERY_BATCH)
+      .get<StoredDoc<T>>();
+    for (const doc of res.data) {
+      results.push(fromStoredDoc(doc));
+    }
+  }
+  return results;
 }

@@ -33,20 +33,33 @@ function phaseIndex(phase: AccountDeletePhase): number {
   return PHASE_ORDER.indexOf(phase);
 }
 
+async function beginActiveCitiesEnd(
+  deps: AccountDeleteOrchestratorDeps,
+  cities: readonly { readonly id: string; readonly status: string }[],
+  budgetDeadlineMs: number,
+): Promise<'paused' | 'began' | 'none'> {
+  let beganAny = false;
+  for (const city of cities) {
+    if (city.status !== 'active') continue;
+    if (deps.now() >= budgetDeadlineMs) return 'paused';
+    await deps.city.beginCityEnd(city.id, 'player_ended');
+    await deps.ops.enqueueCityEndJob(city.id, 'player_ended');
+    beganAny = true;
+  }
+  return beganAny ? 'began' : 'none';
+}
+
 async function runCityEndPhase(
   deps: AccountDeleteOrchestratorDeps,
   playerId: string,
   budgetDeadlineMs: number,
 ): Promise<boolean> {
   const initialCities = await deps.city.listCitiesByPlayer(playerId);
-  for (const city of initialCities) {
-    if (city.status !== 'active') continue;
-    if (deps.now() >= budgetDeadlineMs) return false;
-    await deps.city.beginCityEnd(city.id, 'player_ended');
-    await deps.ops.enqueueCityEndJob(city.id, 'player_ended');
-  }
+  const beginStatus = await beginActiveCitiesEnd(deps, initialCities, budgetDeadlineMs);
+  if (beginStatus === 'paused') return false;
 
-  const cities = await deps.city.listCitiesByPlayer(playerId);
+  const cities =
+    beginStatus === 'began' ? await deps.city.listCitiesByPlayer(playerId) : initialCities;
   for (const city of cities) {
     if (city.status === 'active') return false;
     if (city.status !== 'ending') continue;
@@ -89,9 +102,11 @@ async function runSocialAndLogsPhase(
   await deps.world.purgePlayerSlotsAndOffers(playerId);
   if (deps.now() >= budgetDeadlineMs) return false;
 
-  await deps.ops.deleteNotifyQuotasByPlayer(playerId);
-  await deps.trade.deleteRewardsByPlayer(playerId);
-  await deps.identity.deleteOpenidMappingsByPlayerId(playerId);
+  await Promise.all([
+    deps.ops.deleteNotifyQuotasByPlayer(playerId),
+    deps.trade.deleteRewardsByPlayer(playerId),
+    deps.identity.deleteOpenidMappingsByPlayerId(playerId),
+  ]);
   return true;
 }
 

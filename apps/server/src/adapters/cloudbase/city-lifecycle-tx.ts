@@ -12,14 +12,13 @@ import type {
 import { evaluateCityRenameTxDecision } from '../../modules/shared';
 import {
   CLOUDBASE_MAX_LIMIT,
+  findDocsByIds,
   fromStoredDoc,
   getDocOrNull,
   runWithTxRetries,
   type CloudbaseDatabase,
   type StoredDoc,
 } from './db';
-
-const MAX_ID_QUERY_BATCH = 100;
 
 /** 按城市编号读取单份 city_summary 文档。 */
 export async function findCitySummaryInCloudbase(
@@ -33,25 +32,11 @@ export async function findCitySummaryInCloudbase(
 }
 
 /** 分片批量读取多座城市的 city_summary 文档。 */
-export async function findCitySummariesByIdsInCloudbase(
+export function findCitySummariesByIdsInCloudbase(
   db: CloudbaseDatabase,
   cityIds: readonly string[],
 ): Promise<CitySummaryDoc[]> {
-  const uniqueIds = Array.from(new Set(cityIds));
-  if (uniqueIds.length === 0) return [];
-  const results: CitySummaryDoc[] = [];
-  for (let i = 0; i < uniqueIds.length; i += MAX_ID_QUERY_BATCH) {
-    const batch = uniqueIds.slice(i, i + MAX_ID_QUERY_BATCH);
-    const res = await db
-      .collection('city_summary')
-      .where({ _id: db.command.in(batch) })
-      .limit(MAX_ID_QUERY_BATCH)
-      .get<StoredDoc<CitySummaryDoc>>();
-    for (const doc of res.data) {
-      results.push(fromStoredDoc(doc));
-    }
-  }
-  return results;
+  return findDocsByIds<CitySummaryDoc>(db, 'city_summary', cityIds);
 }
 
 /** 幂等标记 city_summary.ended = true（供 city_end 第 2 步重入使用）。 */

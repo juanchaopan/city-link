@@ -14,6 +14,7 @@ import type {
 } from '../../modules/world/repository/world-repository';
 import {
   CLOUDBASE_MAX_LIMIT,
+  findDocsByIds,
   fromStoredDoc,
   getDatabase,
   getDocOrNull,
@@ -36,26 +37,11 @@ async function findById<T extends { id: string }>(
   return doc ? fromStoredDoc(doc) : null;
 }
 
-async function findByIds<T extends { id: string }>(
+function findByIds<T extends { id: string }>(
   collection: string,
   ids: readonly string[],
 ): Promise<T[]> {
-  const uniqueIds = Array.from(new Set(ids));
-  if (uniqueIds.length === 0) return [];
-  const db = getDatabase();
-  const out: T[] = [];
-  for (let i = 0; i < uniqueIds.length; i += MAX_ID_QUERY_BATCH) {
-    const batch = uniqueIds.slice(i, i + MAX_ID_QUERY_BATCH);
-    const res = await db
-      .collection(collection)
-      .where({ _id: db.command.in(batch) })
-      .limit(MAX_ID_QUERY_BATCH)
-      .get<StoredDoc<T>>();
-    for (const doc of res.data) {
-      out.push(fromStoredDoc(doc));
-    }
-  }
-  return out;
+  return findDocsByIds<T>(getDatabase(), collection, ids);
 }
 
 async function listWhere<T extends { id: string }>(
@@ -552,15 +538,6 @@ export function createCloudbaseWorldRepository(): WorldRepository {
     async updateSlotOffer(offerId, patch) {
       await getDatabase().collection('slot_offer').doc(offerId).update({ data: patch });
     },
-    async findBorderPairsByIds(ids) {
-      if (ids.length === 0) return [];
-      const db = getDatabase();
-      const res = await db
-        .collection('border_pair')
-        .where({ _id: db.command.in(ids) })
-        .limit(CLOUDBASE_MAX_LIMIT)
-        .get<StoredDoc<WorldBorderPairView>>();
-      return res.data.map(fromStoredDoc);
-    },
+    findBorderPairsByIds: (ids) => findByIds<WorldBorderPairView>('border_pair', ids),
   };
 }

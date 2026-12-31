@@ -75,7 +75,8 @@ export function toSepiaGray(rgb: number): number {
   return (sr << 16) | (sg << 8) | sb;
 }
 
-function applySepiaGrayToPixels(pixels: Uint8Array): void {
+/** 将 RGBA 像素缓冲原地转为带微暖羊皮纸色调的灰阶（供缩略图与 I3b 只读视图共用）。 */
+export function applySepiaGrayToPixels(pixels: Uint8Array): void {
   for (let i = 0; i < pixels.length; i += 4) {
     if ((pixels[i + 3] ?? 0) === 0) continue;
     const r = pixels[i] ?? 0;
