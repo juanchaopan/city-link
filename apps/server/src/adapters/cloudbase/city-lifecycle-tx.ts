@@ -9,7 +9,7 @@ import type {
   RenameCityTxResult,
   UpdateCityEndProgressPatch,
 } from '../../modules/city/repository/city-repository';
-import { evaluateCityRenameTxDecision } from '../../modules/shared';
+import { evaluateCityRenameTxDecision, isCityEndedOrEnding } from '../../modules/shared';
 import {
   CLOUDBASE_MAX_LIMIT,
   findDocsByIds,
@@ -164,7 +164,7 @@ export async function renameCityInCloudbase(
     db.runTransaction(async (tx) => {
       const city = await getDocOrNull<StoredDoc<CityDoc>>(tx.collection('city').doc(input.cityId));
       if (city?.player_id !== input.playerId) return { status: 'not_found' } as const;
-      if (city.status !== 'active') return { status: 'city_ended' } as const;
+      if (isCityEndedOrEnding(city)) return { status: 'city_ended' } as const;
 
       const built = evaluateAndBuildRenamePatch(city, input);
       if (!built) return { status: 'insufficient_money' } as const;

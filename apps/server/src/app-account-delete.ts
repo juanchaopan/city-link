@@ -76,13 +76,19 @@ async function runCitiesPurgePhase(
   playerId: string,
   budgetDeadlineMs: number,
 ): Promise<'done' | 'paused' | 'retry_city_end'> {
-  const cities = await deps.city.listCitiesByPlayer(playerId);
-  for (const city of cities) {
-    if (city.status !== 'history') return 'retry_city_end';
-    if (deps.now() >= budgetDeadlineMs) return 'paused';
-    await deps.city.purgeHistoryCityWithFiles(city);
+  for (;;) {
+    const cities = await deps.city.listCitiesByPlayer(playerId);
+    if (cities.length === 0) return 'done';
+    let purgedAny = false;
+    for (const city of cities) {
+      if (city.status !== 'history') return 'retry_city_end';
+      if (deps.now() >= budgetDeadlineMs) return 'paused';
+      if (await deps.city.purgeHistoryCityWithFiles(city)) {
+        purgedAny = true;
+      }
+    }
+    if (!purgedAny || deps.now() >= budgetDeadlineMs) return 'paused';
   }
-  return 'done';
 }
 
 async function runSocialAndLogsPhase(

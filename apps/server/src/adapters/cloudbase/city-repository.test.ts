@@ -1103,4 +1103,57 @@ describe('云开发 city 仓储', () => {
     expect(read('city', 'h_p1')).toBeUndefined();
     fake.onCall = null;
   });
+
+  it('复查与安全加固：renameCityTransaction 拦截已盖章待结束窗口；listCitiesByPlayer 与 listHistoryCitiesByPlayers 超过 1000 条自动游标翻页', async () => {
+    const repo = createCloudbaseCityRepository();
+    const { city } = makeCreateCityInput('p1', 'c_1_1_1');
+
+    // 1. status 仍为 active 但 last_batch_result.cityEndReason='bankrupt' -> 拒绝改名并保持字段不变
+    seed('city', 'p_ending_win', {
+      ...city,
+      id: 'p_ending_win',
+      player_id: 'p1',
+      status: 'active',
+      name: '破产窗口城',
+      money: 800_000,
+      save_money: 800_000,
+      sync_seq: 4,
+      last_batch_result: makeBatchResult(4, { cityEndReason: 'bankrupt' }),
+    });
+    expect(
+      await repo.renameCityTransaction({
+        cityId: 'p_ending_win',
+        playerId: 'p1',
+        name: '非法改名',
+        serverNow: 100_000,
+        freeIntervalMs: 30 * 86_400_000,
+        renameFee: 500_000,
+      }),
+    ).toEqual({ status: 'city_ended' });
+    expect(read('city', 'p_ending_win')).toMatchObject({
+      name: '破产窗口城',
+      money: 800_000,
+      save_money: 800_000,
+      sync_seq: 4,
+    });
+
+    // 2. 超过 1000 条历史城：listCitiesByPlayer 与 listHistoryCitiesByPlayers 均按 _id 游标完整翻页返回 1050 条
+    for (let i = 0; i < 1_050; i += 1) {
+      const id = `many_city_${String(i).padStart(4, '0')}`;
+      seed('city', id, {
+        ...city,
+        id,
+        player_id: 'p_many',
+        status: 'history',
+        ended_at: 1_700_000_000_000 + i,
+      });
+    }
+    const byPlayer = await repo.listCitiesByPlayer('p_many');
+    expect(byPlayer).toHaveLength(1_050);
+    expect(new Set(byPlayer.map((c) => c.id)).size).toBe(1_050);
+
+    const byPlayers = await repo.listHistoryCitiesByPlayers(['p_many']);
+    expect(byPlayers).toHaveLength(1_050);
+    expect(new Set(byPlayers.map((c) => c.id)).size).toBe(1_050);
+  });
 });

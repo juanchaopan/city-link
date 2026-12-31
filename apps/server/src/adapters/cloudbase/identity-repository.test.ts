@@ -296,4 +296,29 @@ describe('云开发 identity 仓储', () => {
       player_id: 'p_new',
     });
   });
+
+  it('restricted 账号调用 beginAccountDeleteTransaction 返回 reason=restricted，不删映射、不改状态且不入队任务', async () => {
+    const repo = createCloudbaseIdentityRepository();
+    const restrictedPlayer: PlayerDoc = {
+      ...makeSamplePlayer('p_restricted'),
+      status: 'restricted',
+      city_id: 'p_restricted_1',
+    };
+    await repo.createPlayerWithOpenid('hash_restricted', restrictedPlayer);
+
+    expect(
+      await repo.beginAccountDeleteTransaction({
+        openidHash: 'hash_restricted',
+        playerId: 'p_restricted',
+        nowMs: 5_000,
+      }),
+    ).toEqual({ began: false, cityId: null, reason: 'restricted' });
+
+    expect(fake.table('player_openid').get('hash_restricted')).toEqual({
+      _id: 'hash_restricted',
+      player_id: 'p_restricted',
+    });
+    expect(fake.table('player').get('p_restricted')?.status).toBe('restricted');
+    expect(fake.table('job_queue').has('account_delete_p_restricted')).toBe(false);
+  });
 });

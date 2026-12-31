@@ -797,7 +797,7 @@ function markCityHistoryInMemory(db: MemoryDatabase, cityId: string): void {
 function renameCityInMemory(db: MemoryDatabase, input: RenameCityTxInput): RenameCityTxResult {
   const city = db.cities.get(input.cityId);
   if (city?.player_id !== input.playerId) return { status: 'not_found' };
-  if (city.status !== 'active') return { status: 'city_ended' };
+  if (isCityEndedOrEnding(city)) return { status: 'city_ended' };
 
   const decision = evaluateCityRenameTxDecision(city, {
     serverNow: input.serverNow,

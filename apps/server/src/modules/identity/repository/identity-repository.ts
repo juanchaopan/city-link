@@ -62,6 +62,7 @@ export interface BeginAccountDeleteTxInput {
 export interface BeginAccountDeleteTxResult {
   began: boolean;
   cityId: string | null;
+  reason?: 'restricted';
 }
 
 /** 分页扫描长时间未上线玩家的条件。 */

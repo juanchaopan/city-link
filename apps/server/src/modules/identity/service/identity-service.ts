@@ -194,12 +194,18 @@ async function executeDeleteAccount(
   if (!existing || existing.status === 'deleting') {
     return { serverTime: nowMs, deleted: true };
   }
+  if (existing.status !== 'active') {
+    throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
+  }
 
   const txRes = await deps.repository.beginAccountDeleteTransaction({
     openidHash,
     playerId: existing.id,
     nowMs,
   });
+  if (txRes.reason === 'restricted') {
+    throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
+  }
   if (txRes.began && deps.onAccountDeleteStarted) {
     await deps.onAccountDeleteStarted({
       playerId: existing.id,

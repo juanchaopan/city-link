@@ -7,6 +7,7 @@ import {
   PROTOCOL_VERSION,
   REQUIRED_PRIVACY_VERSION,
   type ActiveCityBootstrap,
+  type CityListResult,
   type CityNeighborsResult,
   type CitySyncResult,
 } from '@city-link/protocol';
@@ -18,7 +19,12 @@ import { AppError } from '../modules/shared';
 import type { TradeService } from '../modules/trade';
 import type { WorldService } from '../modules/world';
 import { createSlidingWindowRateLimiter } from './rate-limiter';
-import { createRouter, MAX_NEIGHBORS_RESPONSE_BYTES, type Services } from './router';
+import {
+  createRouter,
+  MAX_CITY_LIST_RESPONSE_BYTES,
+  MAX_NEIGHBORS_RESPONSE_BYTES,
+  type Services,
+} from './router';
 
 const caller = { openid: 'player-secret-openid', requestId: 'request-1' };
 
@@ -1322,5 +1328,73 @@ describe('入口路由与滑窗限流、维护模式', () => {
         city: { name: '违规城名', nameStatus: 'violated' },
       },
     });
+  });
+
+  it('city.list 回包超 256 KB 自动截断尾部较旧历史城，清空后仍超限时返回 INTERNAL', async () => {
+    const services = createStubServices();
+    const listSpy = vi.spyOn(services.city, 'listMyCities');
+    const handle = createRouter(services);
+
+    const longVisit = `cloud://env.bucket/visit/p1_1/${'9'.repeat(2_000)}.bin.gz`;
+    const oversizedList: CityListResult = {
+      serverTime: 42,
+      activeCity: null,
+      historyCities: Array.from({ length: 180 }, (_, idx) => ({
+        cityId: `h_${String(idx)}`,
+        name: `历史城${String(idx)}`,
+        nameStatus: 'approved' as const,
+        nameChangedAt: null,
+        level: 3,
+        population: 500 + idx,
+        regionName: '平原',
+        climate: 'temperate' as const,
+        terrainFileId: 'terrain/c1/v1/c_1_1_1.bin.gz',
+        terrainCacheKey: 'c1_v1_c_1_1_1',
+        terrainVersion: 1,
+        visitFile: longVisit,
+        endedAt: 100_000 - idx,
+        endReason: 'player_ended' as const,
+      })),
+    };
+    const rawBytes = new TextEncoder().encode(
+      JSON.stringify({ ok: true, data: oversizedList, requestId: caller.requestId }),
+    ).byteLength;
+    expect(rawBytes).toBeGreaterThan(MAX_CITY_LIST_RESPONSE_BYTES);
+    listSpy.mockResolvedValueOnce(oversizedList);
+
+    const cappedRes = await handle(
+      { action: 'city.list', protocolVersion: PROTOCOL_VERSION },
+      caller,
+    );
+    expect(cappedRes.ok).toBe(true);
+    if (!cappedRes.ok) return;
+    const finalBytes = new TextEncoder().encode(JSON.stringify(cappedRes)).byteLength;
+    expect(finalBytes).toBeLessThanOrEqual(MAX_CITY_LIST_RESPONSE_BYTES);
+    const data = cappedRes.data as CityListResult;
+    expect(data.historyCities.length).toBeGreaterThan(0);
+    expect(data.historyCities.length).toBeLessThan(oversizedList.historyCities.length);
+    expect(data.historyCities[0]?.cityId).toBe('h_0');
+
+    // 清空 historyCities 后 activeCity 本身仍超上限 -> 返回 INTERNAL
+    listSpy.mockResolvedValueOnce({
+      serverTime: 42,
+      activeCity: {
+        cityId: 'p1_1',
+        name: 'A',
+        nameStatus: 'approved',
+        nameChangedAt: null,
+        level: 1,
+        population: 0,
+        regionName: '平原',
+        climate: 'temperate',
+        terrainFileId: 't'.repeat(MAX_CITY_LIST_RESPONSE_BYTES),
+        terrainCacheKey: 'k1',
+        terrainVersion: 1,
+      },
+      historyCities: [],
+    });
+    await expect(
+      handle({ action: 'city.list', protocolVersion: PROTOCOL_VERSION }, caller),
+    ).resolves.toEqual({ ok: false, code: 'INTERNAL', requestId: 'request-1' });
   });
 });

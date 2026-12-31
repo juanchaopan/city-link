@@ -140,6 +140,9 @@ async function beginAccountDeleteInCloudbase(
       if (!player || player.status === 'deleting') {
         return { began: false, cityId: null };
       }
+      if (player.status !== 'active') {
+        return { began: false, cityId: null, reason: 'restricted' };
+      }
       const mapping = await getDocOrNull<PlayerOpenidRecord>(
         tx.collection(PLAYER_OPENID_COLLECTION).doc(input.openidHash),
       );

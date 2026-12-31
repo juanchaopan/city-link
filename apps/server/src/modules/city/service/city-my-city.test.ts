@@ -27,6 +27,7 @@ import { makeOfflineClaim } from '../../../testing/trade-ad-harness';
 import { makeOrderedPairId } from '../../shared';
 import type { BorderPortDoc, BorderPortSideDoc } from '../repository/city-repository';
 import { executeCityEndJob } from './city-tick';
+import { MAX_LISTED_HISTORY_CITIES } from './city-my-city';
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -648,11 +649,24 @@ describe('我的城市、城市结束 6 步接力与参观快照（#39 单元 2�
 
     const invalidPaths = [
       `visit/${a.cityId}/../other/1.bin.gz`,
+      `visit/${a.cityId}/%2e%2e%2fother/1.bin.gz`,
+      `visit/${a.cityId}/1.bin.gz?foo=1`,
+      `visit/${a.cityId}/1.bin.gz#frag`,
+      `visit/${a.cityId}/1.bin.gz\n`,
+      `visit/${a.cityId}/1.bin.gz\0`,
+      `visit/${a.cityId}/ 1.bin.gz`,
       `visit/${a.cityId}\\1.bin.gz`,
       `visit/other_city/1.bin.gz`,
       `visit/${a.cityId}/1.json`,
       `visit/${a.cityId}/.bin.gz`,
+      `visit/${a.cityId}/01.bin.gz`,
+      `visit/${a.cityId}/snap.bin.gz`,
+      `visit/${a.cityId}/9.bin.gz`,
       `visit/${a.cityId}/sub/1.bin.gz`,
+      `cloud://visit/${a.cityId}/1.bin.gz`,
+      `cloud://visit/visit/${a.cityId}/1.bin.gz`,
+      `cloud://env-bucket/visit/${a.cityId}/1.bin.gz`,
+      `cloud://env..bucket/visit/${a.cityId}/1.bin.gz`,
       `saves/${a.cityId}/full.ctsv.gz`,
     ];
     for (const badPath of invalidPaths) {
@@ -718,7 +732,7 @@ describe('我的城市、城市结束 6 步接力与参观快照（#39 单元 2�
     expect(server.database.verifiedFiles.has(f3)).toBe(true);
 
     expect(await server.app.city.beginCityEnd(a.cityId, 'player_ended')).toBe(true);
-    const f4 = `cloud://env-bucket/visit/${a.cityId}/4.bin.gz`;
+    const f4 = `cloud://env-1.bucket-1/visit/${a.cityId}/4.bin.gz`;
     server.database.verifiedFiles.set(f4, new Uint8Array([4]));
     const r4 = mustOk(
       await server.call(
@@ -756,5 +770,40 @@ describe('我的城市、城市结束 6 步接力与参观快照（#39 单元 2�
     expect(r5).toMatchObject({ cityId: a.cityId, visitFile: f5, updated: true });
     expect(server.database.verifiedFiles.has(f4)).toBe(false);
     expect(server.database.verifiedFiles.has(f5)).toBe(true);
+  });
+
+  it('city.list 历史城市列表按结束时间倒序截断至最新 200 座', async () => {
+    const nowMs = Date.UTC(2026, 11, 7, 8, 0, 0);
+    const server = createMemoryServer({ now: () => nowMs });
+    const a = await createCityForPlayer(server, 'many-hist-player', '当前城');
+    const templateCity = mustPresent(server.database.cities.get(a.cityId), 'templateCity');
+
+    const totalHistory = MAX_LISTED_HISTORY_CITIES + 15;
+    for (let i = 0; i < totalHistory; i += 1) {
+      const id = `hist_${String(i).padStart(3, '0')}`;
+      server.database.cities.set(id, {
+        ...templateCity,
+        id,
+        name: `历史城${String(i)}`,
+        status: 'history',
+        end_reason: 'player_ended',
+        ended_at: nowMs - (totalHistory - i) * 1_000,
+        population: 100 + i,
+      });
+    }
+
+    const listed = mustOk(
+      await server.call(
+        { action: 'city.list', protocolVersion: PROTOCOL_VERSION },
+        'many-hist-player',
+      ),
+      (d) => cityListResultSchema.parse(d),
+    );
+    expect(listed.activeCity?.cityId).toBe(a.cityId);
+    expect(listed.historyCities).toHaveLength(MAX_LISTED_HISTORY_CITIES);
+    expect(listed.historyCities[0]?.cityId).toBe(
+      `hist_${String(totalHistory - 1).padStart(3, '0')}`,
+    );
+    expect(listed.historyCities[MAX_LISTED_HISTORY_CITIES - 1]?.cityId).toBe('hist_015');
   });
 });

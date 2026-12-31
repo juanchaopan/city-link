@@ -335,16 +335,37 @@ async function findCityDocInCloudbase(
   return doc ? toCityDoc(doc) : null;
 }
 
-async function listCitiesByPlayerInCloudbase(
+async function listCitiesByWherePaginatedInCloudbase(
+  db: CloudbaseDatabase,
+  baseWhere: Record<string, unknown>,
+): Promise<CityDoc[]> {
+  const results: CityDoc[] = [];
+  let afterId: string | undefined;
+  for (;;) {
+    const where: Record<string, unknown> =
+      afterId !== undefined ? { ...baseWhere, _id: db.command.gt(afterId) } : baseWhere;
+    const res = await db
+      .collection('city')
+      .where(where)
+      .orderBy('_id', 'asc')
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredDoc<CityDoc>>();
+    for (const doc of res.data) {
+      results.push(toCityDoc(doc));
+    }
+    if (res.data.length < CLOUDBASE_MAX_LIMIT) break;
+    const lastId = res.data[res.data.length - 1]?._id;
+    if (!lastId || lastId === afterId) break;
+    afterId = lastId;
+  }
+  return results;
+}
+
+function listCitiesByPlayerInCloudbase(
   db: CloudbaseDatabase,
   playerId: string,
 ): Promise<CityDoc[]> {
-  const res = await db
-    .collection('city')
-    .where({ player_id: playerId })
-    .limit(CLOUDBASE_MAX_LIMIT)
-    .get<StoredDoc<CityDoc>>();
-  return res.data.map(toCityDoc);
+  return listCitiesByWherePaginatedInCloudbase(db, { player_id: playerId });
 }
 
 async function listHistoryCitiesByPlayersInCloudbase(
@@ -356,14 +377,11 @@ async function listHistoryCitiesByPlayersInCloudbase(
   const results: CityDoc[] = [];
   for (let i = 0; i < uniqueIds.length; i += MAX_ID_QUERY_BATCH) {
     const batch = uniqueIds.slice(i, i + MAX_ID_QUERY_BATCH);
-    const res = await db
-      .collection('city')
-      .where({ player_id: db.command.in(batch), status: 'history' })
-      .limit(CLOUDBASE_MAX_LIMIT)
-      .get<StoredDoc<CityDoc>>();
-    for (const doc of res.data) {
-      results.push(toCityDoc(doc));
-    }
+    const page = await listCitiesByWherePaginatedInCloudbase(db, {
+      player_id: db.command.in(batch),
+      status: 'history',
+    });
+    results.push(...page);
   }
   return results;
 }

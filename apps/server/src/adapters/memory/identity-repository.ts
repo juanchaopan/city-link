@@ -42,6 +42,9 @@ function beginAccountDeleteInMemory(
   if (!player || player.status === 'deleting') {
     return { began: false, cityId: null };
   }
+  if (player.status !== 'active') {
+    return { began: false, cityId: null, reason: 'restricted' };
+  }
   if (db.playerOpenids.get(input.openidHash) === input.playerId) {
     db.playerOpenids.delete(input.openidHash);
   }

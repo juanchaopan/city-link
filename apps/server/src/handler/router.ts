@@ -1,6 +1,7 @@
 import {
   buildViolatedCityDisplayName,
   type ActiveCityBootstrap,
+  type CityListResult,
   type CityNeighborsResult,
   type CitySyncResult,
   type EnterResult,
@@ -70,30 +71,61 @@ function utf8ByteLength(str: string): number {
   return bytes;
 }
 
-function capCitySyncResponseSize(result: CitySyncResult, caller: Caller): CitySyncResult {
-  const measure = (candidate: CitySyncResult): number =>
-    utf8ByteLength(JSON.stringify(success(candidate, caller)));
-  if (measure(result) <= MAX_SYNC_RESPONSE_BYTES) {
-    return result;
+/** city.list 单次回包软上限（256 KB，远低于云函数 1 MB 硬上限且不超过 MAX_SYNC_RESPONSE_BYTES）。 */
+export const MAX_CITY_LIST_RESPONSE_BYTES = Math.min(256 * 1024, MAX_SYNC_RESPONSE_BYTES);
+
+function capArrayResponseSize<T>(params: {
+  result: T;
+  caller: Caller;
+  maxBytes: number;
+  length: number;
+  sliceResult: (count: number) => T;
+  overflowMessage: string;
+}): T {
+  const measure = (candidate: T): number =>
+    utf8ByteLength(JSON.stringify(success(candidate, params.caller)));
+  if (measure(params.result) <= params.maxBytes) {
+    return params.result;
   }
 
   let lo = 0;
-  let hi = result.newCredits.length;
+  let hi = params.length;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    const candidate: CitySyncResult = { ...result, newCredits: result.newCredits.slice(0, mid) };
-    if (measure(candidate) <= MAX_SYNC_RESPONSE_BYTES) {
+    if (measure(params.sliceResult(mid)) <= params.maxBytes) {
       lo = mid;
     } else {
       hi = mid - 1;
     }
   }
 
-  const trimmed: CitySyncResult = { ...result, newCredits: result.newCredits.slice(0, lo) };
-  if (measure(trimmed) > MAX_SYNC_RESPONSE_BYTES) {
-    throw new AppError('INTERNAL', '同步回包体积超过上限');
+  const trimmed = params.sliceResult(lo);
+  if (measure(trimmed) > params.maxBytes) {
+    throw new AppError('INTERNAL', params.overflowMessage);
   }
   return trimmed;
+}
+
+function capCitySyncResponseSize(result: CitySyncResult, caller: Caller): CitySyncResult {
+  return capArrayResponseSize({
+    result,
+    caller,
+    maxBytes: MAX_SYNC_RESPONSE_BYTES,
+    length: result.newCredits.length,
+    sliceResult: (count) => ({ ...result, newCredits: result.newCredits.slice(0, count) }),
+    overflowMessage: '同步回包体积超过上限',
+  });
+}
+
+function capCityListResponseSize(result: CityListResult, caller: Caller): CityListResult {
+  return capArrayResponseSize({
+    result,
+    caller,
+    maxBytes: MAX_CITY_LIST_RESPONSE_BYTES,
+    length: result.historyCities.length,
+    sliceResult: (count) => ({ ...result, historyCities: result.historyCities.slice(0, count) }),
+    overflowMessage: '我的城市回包体积超过上限',
+  });
 }
 
 /** city.neighbors 单次回包软上限（256 KB，远低于云函数 1 MB 硬上限且不超过 MAX_SYNC_RESPONSE_BYTES）。 */
@@ -554,8 +586,10 @@ async function handleMyCityOrAccountAction(
   }
   const player = await services.identity.requireExistingPlayer(caller.openid);
   switch (request.action) {
-    case 'city.list':
-      return services.city.listMyCities(player);
+    case 'city.list': {
+      const result = await services.city.listMyCities(player);
+      return capCityListResponseSize(result, caller);
+    }
     case 'city.rename':
       return services.city.renameCity({
         player,

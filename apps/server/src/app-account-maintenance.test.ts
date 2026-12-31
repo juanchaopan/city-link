@@ -9,7 +9,8 @@ import {
   slotPreviewResultSchema,
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { createMemoryCityRepository } from './adapters/memory/city-repository';
 import { runAccountDeleteJob } from './app-account-delete';
 import { runDailyMaintenanceJob } from './app-maintenance';
 import { createMemoryServer } from './memory';
@@ -20,6 +21,7 @@ import {
   mustOk,
   mustPresent,
 } from './testing/account-city-test-helpers';
+import { makeBatchResult } from './testing/city-repository-inputs';
 
 const HOUR_MS = 3_600_000;
 
@@ -234,6 +236,41 @@ describe('改名直扣、同步违规上报、资料修改、立即注销与每�
         'rename-a',
       ),
     ).toMatchObject({ ok: false, code: 'CITY_ENDED' });
+
+    // 10. 已盖章待结束窗口（status 仍为 active 但 last_batch_result.cityEndReason='bankrupt'）拦截改名，绝不改名/扣费/增 sync_seq
+    const c = await createCityForPlayer(server, 'rename-c', '待结城');
+    const cDoc = mustPresent(server.database.cities.get(c.cityId), 'cDoc');
+    cDoc.money = 900_000;
+    cDoc.save_money = 900_000;
+    cDoc.sync_seq = 5;
+    cDoc.last_batch_result = makeBatchResult(5, { cityEndReason: 'bankrupt' });
+    expect(
+      await server.call(
+        {
+          action: 'city.rename',
+          protocolVersion: PROTOCOL_VERSION,
+          cityId: c.cityId,
+          name: '趁乱改名',
+        },
+        'rename-c',
+      ),
+    ).toMatchObject({ ok: false, code: 'CITY_ENDED' });
+    expect(
+      await createMemoryCityRepository(server.database).renameCityTransaction({
+        cityId: c.cityId,
+        playerId: c.playerId,
+        name: '绕过预检改名',
+        serverNow: nowMs,
+        freeIntervalMs: 30 * DAY_MS,
+        renameFee: fee,
+      }),
+    ).toEqual({ status: 'city_ended' });
+    expect(server.database.cities.get(c.cityId)).toMatchObject({
+      name: '待结城',
+      money: 900_000,
+      save_money: 900_000,
+      sync_seq: 5,
+    });
   });
 
   it('city.sync 与同 batchId 回放实时携带 cityNameStatus/playerNameStatus 违规状态', async () => {
@@ -553,6 +590,121 @@ describe('改名直扣、同步违规上报、资料修改、立即注销与每�
     expect(server.database.players.has(a.playerId)).toBe(false);
     expect(server.database.cities.has(a.cityId)).toBe(false);
     expect(server.database.jobs.get(`account_delete_${a.playerId}`)?.state).toBe('done');
+  });
+
+  it('restricted 账号调用 account.delete 返回 ACCOUNT_RESTRICTED，保留 openid 映射、sync_audit 且不入队清理任务', async () => {
+    const nowMs = Date.UTC(2026, 10, 6, 8, 0, 0);
+    const server = createMemoryServer({ now: () => nowMs });
+    const openid = 'restricted-del-player';
+    const created = await createCityForPlayer(server, openid, '受限城');
+    const openidHash = server.app.identity.hashOpenid(openid);
+    const player = mustPresent(server.database.players.get(created.playerId), 'player');
+    player.status = 'restricted';
+
+    const auditId = `${created.cityId}_1`;
+    server.database.syncAudits.set(auditId, {
+      id: auditId,
+      city_id: created.cityId,
+      game_date: 1,
+      checks: 3,
+      clips: 2,
+      clipped_money: 500_000,
+      clipped_tax: 0,
+      clipped_xp: 0,
+      last_reasons: ['MONEY_DELTA_CAPPED'],
+      updated_at: nowMs,
+    });
+
+    // 1. 直接处于 restricted 态 -> ACCOUNT_RESTRICTED，且全部审计证据与映射原样保留
+    expect(
+      await server.call(
+        { action: 'account.delete', protocolVersion: PROTOCOL_VERSION, confirm: true },
+        openid,
+      ),
+    ).toMatchObject({ ok: false, code: 'ACCOUNT_RESTRICTED' });
+    expect(server.database.playerOpenids.get(openidHash)).toBe(created.playerId);
+    expect(server.database.players.get(created.playerId)?.status).toBe('restricted');
+    expect(server.database.syncAudits.has(auditId)).toBe(true);
+    expect(server.database.jobs.has(`account_delete_${created.playerId}`)).toBe(false);
+
+    // 2. 并发竞态：预检时尚为 active，事务前瞬间被封为 restricted -> 事务原子拒绝并抛 ACCOUNT_RESTRICTED
+    player.status = 'active';
+    const origGet = server.database.players.get.bind(server.database.players);
+    let flipped = false;
+    const raceSpy = vi.spyOn(server.database.players, 'get').mockImplementation((id) => {
+      const doc = origGet(id);
+      if (doc && id === created.playerId && !flipped) {
+        flipped = true;
+        const snapshot = { ...doc };
+        doc.status = 'restricted';
+        return snapshot;
+      }
+      return doc;
+    });
+    const raceRes = await server.call(
+      { action: 'account.delete', protocolVersion: PROTOCOL_VERSION, confirm: true },
+      openid,
+    );
+    raceSpy.mockRestore();
+    expect(raceRes).toMatchObject({ ok: false, code: 'ACCOUNT_RESTRICTED' });
+    expect(server.database.playerOpenids.get(openidHash)).toBe(created.playerId);
+    expect(server.database.players.get(created.playerId)?.status).toBe('restricted');
+    expect(server.database.syncAudits.has(auditId)).toBe(true);
+    expect(server.database.jobs.has(`account_delete_${created.playerId}`)).toBe(false);
+  });
+
+  it('account_delete 的 cities 阶段在预算耗尽或仍有剩余历史城时停留在 cities 阶段，直到确认 0 城才进入下一阶段', async () => {
+    let nowMs = Date.UTC(2026, 10, 7, 8, 0, 0);
+    const server = createMemoryServer({ now: () => nowMs });
+    const a = await createCityForPlayer(server, 'purge-loop-player', '待清城1');
+    await server.app.city.beginCityEnd(a.cityId, 'player_ended');
+    await server.app.city.runCityEnd(a.cityId, 'player_ended');
+    const c1 = mustPresent(server.database.cities.get(a.cityId), 'c1');
+    server.database.cities.set('c2_hist', { ...c1, id: 'c2_hist', name: '待清城2' });
+
+    const origPurge = server.app.city.purgeHistoryCityWithFiles.bind(server.app.city);
+    const purgeSpy = vi
+      .spyOn(server.app.city, 'purgeHistoryCityWithFiles')
+      .mockImplementation(async (city) => {
+        const ok = await origPurge(city);
+        nowMs += 100;
+        return ok;
+      });
+    const deps = {
+      identity: server.app.identity,
+      city: server.app.city,
+      world: server.app.world,
+      trade: server.app.trade,
+      ops: server.app.ops,
+      now: () => nowMs,
+    };
+
+    // 预算 100ms 刚好清完第 1 座城即触顶 -> 停留在 cities 阶段，绝不提前进入 social_and_logs/delete_player
+    const paused = await runAccountDeleteJob(deps, {
+      playerId: a.playerId,
+      nowMs,
+      budgetDeadlineMs: nowMs + 100,
+      cursor: { phase: 'cities' },
+    });
+    expect(paused).toEqual({ completed: false, nextCursor: { phase: 'cities' } });
+    expect(server.database.players.has(a.playerId)).toBe(true);
+    expect(
+      Array.from(server.database.cities.values()).filter((c) => c.player_id === a.playerId),
+    ).toHaveLength(1);
+
+    // 下一轮继续从 cities 阶段清完剩余城市并确认 0 城后顺利删号
+    const finished = await runAccountDeleteJob(deps, {
+      playerId: a.playerId,
+      nowMs,
+      budgetDeadlineMs: nowMs + 5_000,
+      cursor: { phase: 'cities' },
+    });
+    purgeSpy.mockRestore();
+    expect(finished).toEqual({ completed: true });
+    expect(server.database.players.has(a.playerId)).toBe(false);
+    expect(
+      Array.from(server.database.cities.values()).filter((c) => c.player_id === a.playerId),
+    ).toHaveLength(0);
   });
 
   it('daily_maintenance 全 6 阶段：30天停城、180天清历史、过期信件/留位/入账清理、外国市场与结算清理、对账修正与游标续跑', async () => {

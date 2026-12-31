@@ -12,7 +12,7 @@ import {
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import type { IdentityService, PlayerDoc } from '../../identity';
-import { AppError, DAY_MS } from '../../shared';
+import { AppError, DAY_MS, isCityEndedOrEnding } from '../../shared';
 import { buildTerrainCacheKey } from '../../terrain';
 import type { SlotContext, WorldService } from '../../world';
 import type {
@@ -31,6 +31,13 @@ export interface MyCityDeps {
 }
 
 const RENAME_FREE_INTERVAL_MS = 30 * DAY_MS;
+
+/** `city.list` 单次返回的历史城市最大数量（按结束时间倒序保留最新 200 座）。 */
+export const MAX_LISTED_HISTORY_CITIES = 200;
+
+const CLOUD_VISIT_FILE_RE =
+  /^cloud:\/\/([a-zA-Z0-9][a-zA-Z0-9-]*\.[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?)\/(visit\/.+)$/;
+const VISIT_FILENAME_RE = /^(0|[1-9][0-9]*)\.bin\.gz$/;
 
 function assertActivePlayer(player: PlayerDoc): void {
   if (player.status !== 'active') {
@@ -156,7 +163,8 @@ export async function executeListMyCities(
     : null;
   const historyDocs = cities
     .filter((c) => c.status === 'history' || c.status === 'ending')
-    .sort((a, b) => (b.ended_at ?? b.created_at) - (a.ended_at ?? a.created_at));
+    .sort((a, b) => (b.ended_at ?? b.created_at) - (a.ended_at ?? a.created_at))
+    .slice(0, MAX_LISTED_HISTORY_CITIES);
 
   const relevant = activeDoc ? [activeDoc, ...historyDocs] : historyDocs;
   const missingPopCityIds = relevant.filter((c) => c.population === undefined).map((c) => c.id);
@@ -247,7 +255,7 @@ export async function executeRenameCity(
   if (precheck?.player_id !== input.player.id) {
     throw new AppError('NOT_FOUND', '城市不存在');
   }
-  if (precheck.status !== 'active') {
+  if (isCityEndedOrEnding(precheck)) {
     throw new AppError('CITY_ENDED', '城市已结束');
   }
 
@@ -288,25 +296,38 @@ export async function executeRenameCity(
   };
 }
 
-function extractVisitRelativePath(visitFile: string): string | null {
-  if (visitFile.includes('..') || visitFile.includes('\\')) return null;
-  if (!visitFile.startsWith('cloud://')) return visitFile;
-  const afterScheme = visitFile.slice('cloud://'.length);
-  if (afterScheme.startsWith('visit/')) return afterScheme;
-  const firstSlash = afterScheme.indexOf('/');
-  if (firstSlash <= 0) return null;
-  return afterScheme.slice(firstSlash + 1);
+function hasForbiddenVisitChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return /[%?#\\\s]/.test(value);
 }
 
-/** 严格校验参观快照路径归属指定城市且无目录穿越与非法后缀。 */
-export function assertValidVisitFile(cityId: string, visitFile: string): void {
+function extractVisitRelativePath(visitFile: string): string | null {
+  if (hasForbiddenVisitChars(visitFile) || visitFile.includes('..')) return null;
+  if (!visitFile.startsWith('cloud://')) return visitFile;
+  const match = CLOUD_VISIT_FILE_RE.exec(visitFile);
+  if (!match) return null;
+  const authority = match[1];
+  const relative = match[2];
+  if (!authority || !relative || authority.toLowerCase() === 'visit') return null;
+  return relative;
+}
+
+/** 严格按白名单校验参观快照路径归属指定城市、序号匹配且无目录穿越或特殊字符。 */
+export function assertValidVisitFile(cityId: string, visitFile: string, syncSeq?: number): void {
   const relative = extractVisitRelativePath(visitFile);
   const prefix = `visit/${cityId}/`;
-  if (!relative || !relative.startsWith(prefix) || !relative.endsWith('.bin.gz')) {
+  if (!relative?.startsWith(prefix)) {
     throw new AppError('BAD_REQUEST', '参观快照路径非法');
   }
   const filename = relative.slice(prefix.length);
-  if (filename.length <= '.bin.gz'.length || filename.includes('/')) {
+  const match = VISIT_FILENAME_RE.exec(filename);
+  if (!match) {
+    throw new AppError('BAD_REQUEST', '参观快照路径非法');
+  }
+  if (syncSeq !== undefined && Number(match[1]) !== syncSeq) {
     throw new AppError('BAD_REQUEST', '参观快照路径非法');
   }
 }
@@ -318,7 +339,7 @@ export async function executeRegisterCityVisit(
   input: { cityId: string; visitFile: string; syncSeq: number },
 ): Promise<CityRegisterVisitResult> {
   assertActivePlayer(player);
-  assertValidVisitFile(input.cityId, input.visitFile);
+  assertValidVisitFile(input.cityId, input.visitFile, input.syncSeq);
 
   const txRes = await deps.repository.registerCityVisitSnapshot({
     cityId: input.cityId,
