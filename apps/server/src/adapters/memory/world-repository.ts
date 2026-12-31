@@ -10,7 +10,7 @@ import type {
   WorldBorderPairView,
   WorldRepository,
 } from '../../modules/world/repository/world-repository';
-import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
+import { cloneRecord, compareByIdAsc, createMemoryDatabase, type MemoryDatabase } from './store';
 
 function insertBundle(
   db: MemoryDatabase,
@@ -160,6 +160,95 @@ function releaseHoldInMemory(db: MemoryDatabase, slotId: string, playerId: strin
   }
 }
 
+function purgePlayerSlotsAndOffersInMemory(db: MemoryDatabase, playerId: string): void {
+  for (const slot of db.slots.values()) {
+    if (slot.held_by === playerId) {
+      slot.held_by = null;
+      slot.held_until = null;
+      slot.held_for = null;
+    }
+  }
+  for (const [id, offer] of db.slotOffers.entries()) {
+    if (offer.player_id === playerId) {
+      db.slotOffers.delete(id);
+    }
+  }
+}
+
+function deleteExpiredSlotOffersInMemory(
+  db: MemoryDatabase,
+  nowMs: number,
+  limit: number,
+): { deleted: number; hasMore: boolean } {
+  const maxBatch = Math.max(1, Math.trunc(limit));
+  const expiredIds: string[] = [];
+  for (const [id, offer] of db.slotOffers.entries()) {
+    if (offer.expires_at <= nowMs) {
+      expiredIds.push(id);
+      if (expiredIds.length > maxBatch) break;
+    }
+  }
+  const hasMore = expiredIds.length > maxBatch;
+  const toDelete = hasMore ? expiredIds.slice(0, maxBatch) : expiredIds;
+  for (const id of toDelete) db.slotOffers.delete(id);
+  return { deleted: toDelete.length, hasMore };
+}
+
+function clearExpiredSlotHoldsInMemory(
+  db: MemoryDatabase,
+  nowMs: number,
+  limit: number,
+): { cleared: number; hasMore: boolean } {
+  const maxBatch = Math.max(1, Math.trunc(limit));
+  const expired: SlotDoc[] = [];
+  for (const slot of db.slots.values()) {
+    if (slot.held_until !== null && slot.held_until <= nowMs) {
+      expired.push(slot);
+      if (expired.length > maxBatch) break;
+    }
+  }
+  const hasMore = expired.length > maxBatch;
+  const toClear = hasMore ? expired.slice(0, maxBatch) : expired;
+  for (const slot of toClear) {
+    slot.held_by = null;
+    slot.held_until = null;
+    slot.held_for = null;
+  }
+  return { cleared: toClear.length, hasMore };
+}
+
+function listOccupiedSlotsPaginatedInMemory(
+  db: MemoryDatabase,
+  limit: number,
+  afterId?: string,
+): SlotDoc[] {
+  const maxLimit = Math.max(1, Math.trunc(limit));
+  return Array.from(db.slots.values())
+    .filter((s) => s.city_id !== null && (afterId === undefined || s.id > afterId))
+    .sort(compareByIdAsc)
+    .slice(0, maxLimit)
+    .map(cloneRecord);
+}
+
+function reconcileSlotStateInMemory(
+  db: MemoryDatabase,
+  input: { slotId: string; expectedCityId: string; release: boolean },
+): { released: boolean } {
+  const slot = db.slots.get(input.slotId);
+  if (slot?.city_id !== input.expectedCityId) return { released: false };
+  if (input.release) {
+    slot.city_id = null;
+    slot.free = true;
+    slot.held_by = null;
+    slot.held_until = null;
+    slot.held_for = null;
+    decrementCityCountInMemory(db, slot.region_id);
+    return { released: true };
+  }
+  slot.free = false;
+  return { released: false };
+}
+
 function findBorderPairsInMemory(
   db: MemoryDatabase,
   ids: readonly string[],
@@ -189,6 +278,16 @@ function listSlotsInMemory(db: MemoryDatabase, regionId: string): SlotDoc[] {
 function cloneMapDoc<T>(map: ReadonlyMap<string, T>, id: string): T | null {
   const found = map.get(id);
   return found !== undefined ? cloneRecord(found) : null;
+}
+
+function cloneMapDocsByIds<T>(map: ReadonlyMap<string, T>, ids: readonly string[]): T[] {
+  const uniqueIds = Array.from(new Set(ids));
+  const out: T[] = [];
+  for (const id of uniqueIds) {
+    const found = map.get(id);
+    if (found !== undefined) out.push(cloneRecord(found));
+  }
+  return out;
 }
 
 function listDueSettlementRegionsInMemory(
@@ -261,17 +360,74 @@ function buildMemoryWorldSettlementMethods(
   };
 }
 
+function buildMemoryWorldMaintenanceMethods(
+  db: MemoryDatabase,
+): Pick<
+  WorldRepository,
+  | 'purgePlayerSlotsAndOffers'
+  | 'deleteExpiredSlotOffers'
+  | 'clearExpiredSlotHolds'
+  | 'listOccupiedSlotsPaginated'
+  | 'reconcileSlotState'
+> {
+  return {
+    purgePlayerSlotsAndOffers: (playerId) => {
+      purgePlayerSlotsAndOffersInMemory(db, playerId);
+      return Promise.resolve();
+    },
+    deleteExpiredSlotOffers: (nowMs, limit) =>
+      Promise.resolve(deleteExpiredSlotOffersInMemory(db, nowMs, limit)),
+    clearExpiredSlotHolds: (nowMs, limit) =>
+      Promise.resolve(clearExpiredSlotHoldsInMemory(db, nowMs, limit)),
+    listOccupiedSlotsPaginated: (limit, afterId) =>
+      Promise.resolve(listOccupiedSlotsPaginatedInMemory(db, limit, afterId)),
+    reconcileSlotState: (input) => Promise.resolve(reconcileSlotStateInMemory(db, input)),
+  };
+}
+
+function buildMemoryWorldOfferMethods(
+  db: MemoryDatabase,
+): Pick<
+  WorldRepository,
+  'createSlotOffer' | 'listPlayerSlotOffers' | 'updateSlotOffer' | 'findBorderPairsByIds'
+> {
+  return {
+    createSlotOffer(offer: SlotOfferDoc) {
+      const stored = cloneRecord(offer);
+      db.slotOffers.set(stored.id, stored);
+      return Promise.resolve(cloneRecord(stored));
+    },
+    listPlayerSlotOffers: (playerId) =>
+      Promise.resolve(
+        Array.from(db.slotOffers.values())
+          .filter((o) => o.player_id === playerId)
+          .map(cloneRecord),
+      ),
+    updateSlotOffer(offerId, patch) {
+      const offer = db.slotOffers.get(offerId);
+      if (offer) Object.assign(offer, patch);
+      return Promise.resolve();
+    },
+    findBorderPairsByIds: (ids) => Promise.resolve(findBorderPairsInMemory(db, ids)),
+  };
+}
+
 /** 内存版 world 仓储，运行在浏览器与单测进程内。 */
 export function createMemoryWorldRepository(
   db: MemoryDatabase = createMemoryDatabase(),
 ): WorldRepository {
   return {
     ...buildMemoryWorldSettlementMethods(db),
+    ...buildMemoryWorldMaintenanceMethods(db),
+    ...buildMemoryWorldOfferMethods(db),
     findCountryById: (id) => Promise.resolve(cloneMapDoc(db.countries, id)),
+    findCountriesByIds: (ids) => Promise.resolve(cloneMapDocsByIds(db.countries, ids)),
     createCountryBundleIdempotent: (bundle) => Promise.resolve(insertBundle(db, bundle)),
     findRegionById: (id) => Promise.resolve(cloneMapDoc(db.regions, id)),
+    findRegionsByIds: (ids) => Promise.resolve(cloneMapDocsByIds(db.regions, ids)),
     listRegionsByCountry: (countryId) => Promise.resolve(listRegionsInMemory(db, countryId)),
     findSlotById: (id) => Promise.resolve(cloneMapDoc(db.slots, id)),
+    findSlotsByIds: (ids) => Promise.resolve(cloneMapDocsByIds(db.slots, ids)),
     listSlotsByRegion: (regionId) => Promise.resolve(listSlotsInMemory(db, regionId)),
     findSlotsByCountryCoords: (countryId, coords) =>
       Promise.resolve(findSlotsByCoordsInMemory(db, countryId, coords)),
@@ -300,22 +456,5 @@ export function createMemoryWorldRepository(
       ),
     findGatewayById: (gatewayId) => Promise.resolve(cloneMapDoc(db.gateways, gatewayId)),
     findGatewaysBySlotId: (slotId) => Promise.resolve(findGatewaysBySlotInMemory(db, slotId)),
-    createSlotOffer(offer: SlotOfferDoc) {
-      const stored = cloneRecord(offer);
-      db.slotOffers.set(stored.id, stored);
-      return Promise.resolve(cloneRecord(stored));
-    },
-    listPlayerSlotOffers: (playerId) =>
-      Promise.resolve(
-        Array.from(db.slotOffers.values())
-          .filter((o) => o.player_id === playerId)
-          .map(cloneRecord),
-      ),
-    updateSlotOffer(offerId, patch) {
-      const offer = db.slotOffers.get(offerId);
-      if (offer) Object.assign(offer, patch);
-      return Promise.resolve();
-    },
-    findBorderPairsByIds: (ids) => Promise.resolve(findBorderPairsInMemory(db, ids)),
   };
 }

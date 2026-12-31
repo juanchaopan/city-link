@@ -2,13 +2,24 @@ import type { Container } from 'pixi.js';
 import type { BorderController } from '../../game/border-controller';
 import type { BuildController, BuildSyncSink } from '../../game/build-controller';
 import type { CitySimSession } from '../../game/city-sim-bridge';
+import type { ClientSettingsStore } from '../../game/client-settings';
 import type { EconomyController } from '../../game/economy-controller';
 import type { LevelController } from '../../game/level-controller';
 import type { MailController } from '../../game/mail-controller';
+import type { MyCityController } from '../../game/my-city-controller';
 import type { NotifySubscribeController } from '../../game/notify-subscribe';
 import type { OfflineReturnController } from '../../game/offline-return-controller';
 import type { RewardedAdController } from '../../game/rewarded-ad-controller';
 import type { PrivacyDocumentKind } from '../../game/start-flow';
+
+/** 自定义弹窗软键盘输入请求结构（与 platform/types 解耦）。 */
+export interface CustomTextInputRequest {
+  readonly value: string;
+  readonly maxLength: number;
+  readonly placeholder?: string;
+  readonly onInput: (text: string) => void;
+  readonly onConfirm: (text: string) => void;
+}
 
 /** 滚轮缩放输入结构（与 platform/types 的 WheelZoomEvent 结构兼容，避免 ui 反向依赖 platform）。 */
 export interface WheelZoomInput {
@@ -60,6 +71,10 @@ export interface StartFlowUiActions {
   readonly getNotifySubscribeController?: () => NotifySubscribeController | undefined;
   readonly getRewardedAdController?: () => RewardedAdController | undefined;
   readonly getOfflineReturnController?: () => OfflineReturnController | undefined;
+  readonly getMyCityController?: () => MyCityController | undefined;
+  readonly getClientSettingsStore?: () => ClientSettingsStore | undefined;
+  readonly onRequestCustomTextInput?: (request: CustomTextInputRequest) => void;
+  readonly onDismissTextInput?: () => void;
   readonly onOfflineCardGateChange?: (patch: {
     readonly hasBlockingUiOverlay?: boolean;
     readonly isDrawingOnMap?: boolean;
@@ -73,6 +88,8 @@ export interface StartFlowUiActions {
   readonly notifySubscribeController?: NotifySubscribeController;
   readonly adController?: RewardedAdController;
   readonly offlineReturnController?: OfflineReturnController;
+  readonly myCityController?: MyCityController;
+  readonly clientSettingsStore?: ClientSettingsStore;
   readonly buildController?: BuildController;
   readonly frozenSim?: boolean;
   readonly now?: () => number;

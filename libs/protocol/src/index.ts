@@ -16,6 +16,9 @@ import {
   legacyStubKindSchema,
   maintenanceStatusSchema,
   MAX_REQUEST_STRING_LENGTH,
+  MAX_VISIT_FILE_LENGTH,
+  nameStatusSchema,
+  nonNegIntSchema,
   pendingCreditSchema,
   requestEnvelopeSchema,
   requestIdSchema,
@@ -30,6 +33,7 @@ import {
   type ErrorCode,
   type LegacyStubKind,
   type MaintenanceStatus,
+  type NameStatus,
   type PendingCredit,
 } from './base';
 import {
@@ -43,6 +47,14 @@ import {
   mailListRequestSchema,
   mailMarkReadRequestSchema,
 } from './level-mail';
+import {
+  accountDeleteRequestSchema,
+  accountUpdateProfileRequestSchema,
+  cityDeleteHistoryRequestSchema,
+  cityListRequestSchema,
+  cityRegisterVisitRequestSchema,
+  cityRenameRequestSchema,
+} from './my-city';
 import { cityNeighborsRequestSchema } from './neighbors';
 import { notifySubscribeRequestSchema } from './notify';
 import { offlineCollectRequestSchema } from './offline';
@@ -64,6 +76,8 @@ export {
   errorCodeSchema,
   legacyStubKindSchema,
   maintenanceStatusSchema,
+  MAX_VISIT_FILE_LENGTH,
+  nameStatusSchema,
   pendingCreditSchema,
   requestEnvelopeSchema,
   RETRYABLE_ERRORS,
@@ -77,6 +91,7 @@ export {
   type ErrorCode,
   type LegacyStubKind,
   type MaintenanceStatus,
+  type NameStatus,
   type PendingCredit,
 };
 
@@ -215,7 +230,10 @@ export {
 
 export {
   buildFallbackCityName,
+  buildViolatedCityDisplayName,
+  buildViolatedNicknameDisplayName,
   countGraphemes,
+  getSystemAvatarById,
   MAX_CITY_NAME_CODE_UNITS,
   MAX_CITY_NAME_LENGTH,
   MAX_GRAPHEME_CODE_POINTS,
@@ -229,6 +247,39 @@ export {
   type FallbackCityNameInput,
   type SystemAvatar,
 } from './name';
+
+export {
+  accountDeleteRequestSchema,
+  accountDeleteResultSchema,
+  accountUpdateProfileRequestSchema,
+  accountUpdateProfileResultSchema,
+  cityDeleteHistoryRequestSchema,
+  cityDeleteHistoryResultSchema,
+  cityEndReasonSchema,
+  cityListRequestSchema,
+  cityListResultSchema,
+  cityRegisterVisitRequestSchema,
+  cityRegisterVisitResultSchema,
+  cityRenameRequestSchema,
+  cityRenameResultSchema,
+  historyCitySummarySchema,
+  myCitySummarySchema,
+  type AccountDeleteRequest,
+  type AccountDeleteResult,
+  type AccountUpdateProfileRequest,
+  type AccountUpdateProfileResult,
+  type CityDeleteHistoryRequest,
+  type CityDeleteHistoryResult,
+  type CityEndReason,
+  type CityListRequest,
+  type CityListResult,
+  type CityRegisterVisitRequest,
+  type CityRegisterVisitResult,
+  type CityRenameRequest,
+  type CityRenameResult,
+  type HistoryCitySummary,
+  type MyCitySummary,
+} from './my-city';
 
 export {
   MAX_NOTIFY_SUBSCRIBE_TEMPLATES,
@@ -357,8 +408,8 @@ export {
 } from './sync';
 
 /** 当前协议版本。服务端兼容当前和上一版，更旧的客户端要提示更新。 */
-export const PROTOCOL_VERSION = 13;
-export const MIN_PROTOCOL_VERSION = 12;
+export const PROTOCOL_VERSION = 14;
+export const MIN_PROTOCOL_VERSION = 13;
 
 /** 判断请求协议版本是否位于服务端兼容窗口 [MIN_PROTOCOL_VERSION, PROTOCOL_VERSION] 内。 */
 export function isSupportedProtocolVersion(version: number): boolean {
@@ -369,9 +420,6 @@ export function isSupportedProtocolVersion(version: number): boolean {
 
 /** 当前生效的隐私保护指引版本，条款更新时递增。 */
 export const REQUIRED_PRIVACY_VERSION = 1;
-
-export const nameStatusSchema = z.enum(['pending', 'approved', 'default']);
-export type NameStatus = z.infer<typeof nameStatusSchema>;
 
 /** 在用城市启动数据：客户端按 terrainFileId 下载地形，不经云函数响应下发二进制。 */
 export const activeCityBootstrapSchema = z.object({
@@ -412,6 +460,9 @@ export const activeCityBootstrapSchema = z.object({
   mailVersion: z.number().int().nonnegative().optional(),
   portsVersion: z.number().int().nonnegative().optional(),
   runningPort: runningPortRefSchema.nullable().optional(),
+  nameChangedAt: nonNegIntSchema.nullable().optional(),
+  visitFile: z.string().min(1).max(MAX_VISIT_FILE_LENGTH).optional(),
+  population: nonNegIntSchema.optional(),
 });
 export type ActiveCityBootstrap = z.infer<typeof activeCityBootstrapSchema>;
 
@@ -420,6 +471,14 @@ export const endedCitySummarySchema = z.object({
   name: z.string().min(1),
   endReason: z.string().min(1),
   endedAt: z.number().int().nonnegative(),
+  level: z.number().int().min(1).max(10).optional(),
+  population: nonNegIntSchema.optional(),
+  regionName: z.string().min(1).optional(),
+  climate: climateSchema.optional(),
+  visitFile: z.string().min(1).max(MAX_VISIT_FILE_LENGTH).optional(),
+  terrainFileId: z.string().min(1).optional(),
+  terrainCacheKey: z.string().min(1).optional(),
+  terrainVersion: z.number().int().positive().optional(),
 });
 export type EndedCitySummary = z.infer<typeof endedCitySummarySchema>;
 
@@ -455,6 +514,8 @@ export const enterResultSchema = z.object({
   syncIntervalSec: z.number().int().positive().optional(),
   maintenance: maintenanceStatusSchema.optional(),
   adRuntime: adRuntimeSchema.optional(),
+  playerNameStatus: nameStatusSchema.optional(),
+  playerCityCount: nonNegIntSchema.optional(),
 });
 export type EnterResult = z.infer<typeof enterResultSchema>;
 
@@ -504,6 +565,8 @@ export const sessionResumeResultSchema = z.object({
   syncIntervalSec: z.number().int().positive().optional(),
   maintenance: maintenanceStatusSchema.optional(),
   adRuntime: adRuntimeSchema.optional(),
+  playerNameStatus: nameStatusSchema.optional(),
+  playerCityCount: nonNegIntSchema.optional(),
 });
 export type SessionResumeResult = z.infer<typeof sessionResumeResultSchema>;
 
@@ -530,6 +593,12 @@ export const gameRequestSchema = z.discriminatedUnion('action', [
   adCompleteRequestSchema,
   adFreeClaimRequestSchema,
   adStatusRequestSchema,
+  cityListRequestSchema,
+  cityRenameRequestSchema,
+  cityDeleteHistoryRequestSchema,
+  cityRegisterVisitRequestSchema,
+  accountUpdateProfileRequestSchema,
+  accountDeleteRequestSchema,
 ]);
 export type GameRequest = z.infer<typeof gameRequestSchema>;
 

@@ -86,6 +86,7 @@ describe('身份服务', () => {
 
     let findCount = 0;
     const racingRepo: IdentityRepository = {
+      ...backing,
       async findPlayerByOpenidHash(hash) {
         findCount += 1;
         if (findCount === 1) {
@@ -109,11 +110,6 @@ describe('身份服务', () => {
         }
         return backing.findPlayerByOpenidHash(hash);
       },
-      findPlayerById: (id) => backing.findPlayerById(id),
-      findPlayersByIds: (ids) => backing.findPlayersByIds(ids),
-      createPlayerWithOpenid: (hash, player) => backing.createPlayerWithOpenid(hash, player),
-      updateLastOnlineAt: (id, ts) => backing.updateLastOnlineAt(id, ts),
-      updatePrivacyAgreement: (id, ver, ts) => backing.updatePrivacyAgreement(id, ver, ts),
     };
     const updateSpy = vi.spyOn(racingRepo, 'updateLastOnlineAt');
     const service = makeService(racingRepo, () => secondTime);

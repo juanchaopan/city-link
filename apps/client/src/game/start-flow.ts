@@ -36,6 +36,7 @@ import {
   type RequestLevelUpSuccess,
 } from './level-controller';
 import { createMailController, type MailController } from './mail-controller';
+import type { MyCityController } from './my-city-controller';
 import { loadNeighborsForCity, type NeighborMapEntry } from './neighbor-loader';
 import {
   createNotifySubscribeController,
@@ -61,6 +62,11 @@ import {
   type SaveCloudStorage,
 } from './save-manager';
 import {
+  createStartFlowMyCityCoordinator,
+  type EndedCityTransitionMedia,
+  type StartFlowMyCityCoordinator,
+} from './start-flow-my-city';
+import {
   type CityOfflineCoordinator,
   createCityOfflineCoordinator,
   isBackgroundHidePastOfflineThreshold,
@@ -83,6 +89,7 @@ import {
   type PrivacyDocumentKind,
   readLocalCityCache,
   readStoredPrivacyVersion,
+  resolveCityDisplayName,
   type StartFlowState,
   type StartFlowStorage,
   type UpdateOverlayMode,
@@ -164,6 +171,7 @@ export interface StartFlowController {
   getNotifySubscribeController(): NotifySubscribeController;
   getRewardedAdController(): RewardedAdController;
   getOfflineReturnController(): OfflineReturnController | null;
+  getMyCityController(): MyCityController;
   setUiOfflineCardGate(patch: {
     readonly hasBlockingUiOverlay?: boolean;
     readonly isDrawingOnMap?: boolean;
@@ -186,6 +194,7 @@ interface ActiveCitySession {
   readonly offline: CityOfflineCoordinator;
   readonly appliedCreditXpSeqs: Set<number>;
   readonly unsubMail: () => void;
+  readonly unsubOfflineReturn: () => void;
 }
 
 interface PendingRegionResultEntry {
@@ -212,6 +221,7 @@ interface FlowRuntime {
   readonly cancelTimeout?: (handle: unknown) => void;
   readonly notifySubscribe: NotifySubscribeController;
   readonly adController: RewardedAdController;
+  readonly myCity: StartFlowMyCityCoordinator;
   lastEnter: EnterResult | null;
   lastPreview: PreviewScreenState | null;
   lastEndedCity: EndedCitySummary | null;
@@ -274,6 +284,7 @@ function attachUpdateOverlay<T extends StartFlowState>(rt: FlowRuntime, state: T
 
 function disposeActiveCitySession(rt: FlowRuntime): void {
   if (!rt.activeCitySession) return;
+  rt.activeCitySession.unsubOfflineReturn();
   rt.activeCitySession.unsubMail();
   rt.activeCitySession.offline.dispose();
   rt.activeCitySession.level.dispose();
@@ -577,6 +588,9 @@ function createActiveCitySession(
   const { mail, unsubMail } = attachCityMailController(rt, city, session);
   const appliedCreditXpSeqs = new Set<number>();
   const offline = attachCityOfflineCoordinator(rt, city, session, appliedCreditXpSeqs);
+  const unsubOfflineReturn = offline.returnController.store.subscribe(() => {
+    rt.myCity.refreshCityProfileAndS2();
+  });
   return {
     cityId: city.cityId,
     session,
@@ -587,6 +601,7 @@ function createActiveCitySession(
     offline,
     appliedCreditXpSeqs,
     unsubMail,
+    unsubOfflineReturn,
   };
 }
 
@@ -723,6 +738,7 @@ function ensureCitySimSession(
   }
   const active = createActiveCitySession(rt, city, session, coastal);
   rt.activeCitySession = active;
+  rt.myCity.resetGameDayTracking(city.cityId, session.getState().simTime);
   seedInitialCreditXpState(rt, city, initialSave, active);
   flushPendingRegionResults(rt, active);
   observeInitialCityVersions(rt, city, active);
@@ -793,6 +809,7 @@ function refreshOverlayState(rt: FlowRuntime, notifySync?: () => void): void {
   if (rt.store.get() === before) {
     rt.store.set(before);
   }
+  rt.myCity.refreshCityProfileAndS2();
 }
 
 function triggerRequiredUpdate(
@@ -858,8 +875,13 @@ function clearEndedCityLocalArtifacts(rt: FlowRuntime, cityId: string): void {
   rt.binaryStorage?.removeLocalBytes(buildLocalSaveSlotKey(cityId, 'b'));
 }
 
-function enterEndedCityState(rt: FlowRuntime, endedCity: EndedCitySummary): void {
+function enterEndedCityState(
+  rt: FlowRuntime,
+  endedCity: EndedCitySummary,
+  media?: EndedCityTransitionMedia,
+): void {
   rt.selectToken += 1;
+  rt.myCity.clearDeferredCityEnded();
   rt.adController.notifyCityEnded();
   rt.activeCitySession?.offline.clearForSessionExit();
   invalidateVerifySession(rt);
@@ -870,9 +892,14 @@ function enterEndedCityState(rt: FlowRuntime, endedCity: EndedCitySummary): void
   rt.store.set({
     screen: 'city_ended',
     endedCity,
+    visitSnapshot: media?.visitSnapshot ?? null,
+    terrain: media?.terrain ?? null,
+    ...rt.myCity.getEndedCityProfileFields(),
+    isOnline: true,
     loadingNewCity: false,
     errorText: null,
   });
+  rt.myCity.loadEndedCityMediaAsync(endedCity, media);
 }
 
 function flushPrivacyResolvers(rt: FlowRuntime, agreed: boolean): void {
@@ -1170,12 +1197,8 @@ function createCitySyncCallbacks(rt: FlowRuntime, city: ActiveCityBootstrap) {
       enterSessionConflictState(rt, city.cityId, city.name);
     },
     onCityEnded: () => {
-      enterEndedCityState(rt, {
-        cityId: city.cityId,
-        name: city.name,
-        endReason: 'ended',
-        endedAt: serverNow(rt),
-      });
+      const activeCity = rt.lastCity?.cityId === city.cityId ? rt.lastCity : city;
+      rt.myCity.handleMidPlayCityEnded(activeCity);
     },
     onFatalError: (error: GameClientError) => {
       if (error.code === 'ACCOUNT_RESTRICTED') {
@@ -1342,6 +1365,7 @@ function reconcileCitySyncResult(
     rt.lastCity = nextCity;
     rt.store.set({ ...cur, city: nextCity, xpForNextLevel: computeXpForNextLevel(nextCity.level) });
   }
+  rt.myCity.applySyncViolationFields(cityId, result);
   if (active) syncInboxAndOfflineAfterSync(rt, active, result, batch, newlyAppliedCredits);
   rt.adController.onSyncAdResults(result.adResults, result.newCredits, result.adRuntime);
 }
@@ -1434,10 +1458,11 @@ function buildInitialCityScreenState(
     terrainError: null,
     ...readCitySyncStatusPatch(syncSnap),
     ...readCityOfflineScreenPatch(rt, params.city.cityId),
+    ...rt.myCity.buildCityProfileFields(params.city),
     usedDefaultName: params.usedDefaultName,
     serverTimeOffsetMs: rt.serverTimeOffsetMs,
     protectionDaysLeft: computeProtectionDaysLeft(params.city.protectedUntil, serverNow(rt)),
-    population: 0,
+    population: params.city.population ?? 0,
     satisfactionTier: 'normal',
     xpForNextLevel: computeXpForNextLevel(params.city.level),
     netIncomeNegative: false,
@@ -1662,6 +1687,7 @@ async function handleStartError(
 
 async function runStart(rt: FlowRuntime): Promise<void> {
   rt.selectToken += 1;
+  rt.myCity.clearDeferredCityEnded();
   rt.adController.abortInFlight();
   rt.lastEndedCity = null;
   invalidateVerifySession(rt);
@@ -1678,6 +1704,7 @@ async function runStart(rt: FlowRuntime): Promise<void> {
   try {
     const enter = await rt.client.enter(CONFIG_VERSION);
     rt.lastEnter = enter;
+    rt.myCity.syncProfileFromEnter(enter);
     rt.serverTimeOffsetMs = enter.serverTime - rt.now();
     rt.adController.updateAdRuntime(enter.adRuntime);
 
@@ -1912,9 +1939,10 @@ function resolveNamingErrorMessage(error: GameClientError): string {
 }
 
 function enterFallbackEndedCity(rt: FlowRuntime): void {
+  const { avatarId } = rt.myCity.getEndedCityProfileFields();
   const fallbackEnded = rt.lastEndedCity ?? {
     cityId: rt.lastCity?.cityId ?? '',
-    name: rt.lastCity?.name ?? '旧城市',
+    name: rt.lastCity ? resolveCityDisplayName(rt.lastCity, avatarId) : '旧城市',
     endReason: 'ended',
     endedAt: serverNow(rt),
   };
@@ -2030,6 +2058,7 @@ async function runVerifySession(
     const latest = isMatchingCitySession(rt, token, expectedCityId, expectedSessionId);
     if (latest) {
       applySessionVerifyResult(rt, latest, res, Boolean(options?.deferFlush));
+      rt.myCity.syncProfileFromResume(res);
       return res.offlineClaim;
     }
     return undefined;
@@ -2089,12 +2118,7 @@ function handleCityFatalOrMaintenanceError(
     return true;
   }
   if (error.code === 'CITY_ENDED') {
-    enterEndedCityState(rt, {
-      cityId: city.cityId,
-      name: city.name,
-      endReason: 'ended',
-      endedAt: serverNow(rt),
-    });
+    rt.myCity.handleMidPlayCityEnded(city);
     return true;
   }
   if (error.code === 'MAINTENANCE') {
@@ -2191,6 +2215,8 @@ async function resumeSameCityOnline(
     ...latest,
     city: enter.city,
     sessionId: enter.sessionId,
+    usedDefaultName: enter.city.nameStatus === 'default',
+    ...rt.myCity.buildCityProfileFields(enter.city),
     offline: isMaint,
     connectionStatus: isMaint ? 'maintenance' : 'online',
     maintenanceUntil: enter.maintenance?.until,
@@ -2224,6 +2250,7 @@ async function applyOfflineReconnectResult(
   enter: EnterResult,
 ): Promise<void> {
   rt.lastEnter = enter;
+  rt.myCity.syncProfileFromEnter(enter);
   rt.serverTimeOffsetMs = enter.serverTime - rt.now();
   rt.adController.updateAdRuntime(enter.adRuntime);
 
@@ -2271,6 +2298,7 @@ async function runTakeoverHere(rt: FlowRuntime): Promise<void> {
   try {
     const res = await rt.client.resumeSession({ cityId: cur.cityId, forceTakeover: true });
     rt.serverTimeOffsetMs = res.serverTime - rt.now();
+    rt.myCity.syncProfileFromResume(res);
     const city = res.city ?? rt.lastCity;
     if (!city) {
       await runStart(rt);
@@ -2628,9 +2656,14 @@ function createPreviewActions(rt: FlowRuntime) {
       rt.store.set({
         screen: 'city_ended',
         endedCity: rt.lastEndedCity,
+        visitSnapshot: null,
+        terrain: null,
+        ...rt.myCity.getEndedCityProfileFields(),
+        isOnline: true,
         loadingNewCity: false,
         errorText: null,
       });
+      rt.myCity.loadEndedCityMediaAsync(rt.lastEndedCity);
     },
   };
 }
@@ -2713,6 +2746,7 @@ function createUpdateAndSyncActions(rt: FlowRuntime) {
     tick(nowMs: number) {
       rt.activeCitySession?.offline.stepCatchUpFrame();
       rt.syncController?.tick(nowMs);
+      rt.myCity.observeActiveCityGameDay();
     },
 
     requestNeighbors: () => runRequestNeighbors(rt),
@@ -2735,6 +2769,8 @@ function createUpdateAndSyncActions(rt: FlowRuntime) {
 
     getOfflineReturnController: () => rt.activeCitySession?.offline.returnController ?? null,
 
+    getMyCityController: () => rt.myCity.controller,
+
     setUiOfflineCardGate(patch: {
       readonly hasBlockingUiOverlay?: boolean;
       readonly isDrawingOnMap?: boolean;
@@ -2744,6 +2780,7 @@ function createUpdateAndSyncActions(rt: FlowRuntime) {
     },
 
     dispose() {
+      rt.myCity.dispose();
       rt.adController.dispose();
       resetNeighborLoading(rt);
       disposeSyncController(rt);
@@ -2773,6 +2810,7 @@ function runHandleHide(rt: FlowRuntime): void {
   if (isDirty || sync.getStatus().pendingBatchCount > 0) {
     void sync.onHide();
   }
+  rt.myCity.triggerHideVisitSnapshotUpload(isDirty);
 }
 
 function createNamingAndSessionActions(rt: FlowRuntime) {
@@ -2897,15 +2935,11 @@ function attachFlowRewardedAd(rt: FlowRuntime, deps: StartFlowDependencies): Rew
       rt.activeCitySession?.offline.returnController.applyExternalOfflineUpdate(event);
     },
     onCityEnded: () => {
+      if (rt.myCity.flushDeferredCityEndedIfReady()) return;
       const cur = rt.store.get();
       if (cur.screen === 'city_ended') return;
       if (cur.screen === 'city') {
-        enterEndedCityState(rt, {
-          cityId: cur.city.cityId,
-          name: cur.city.name,
-          endReason: 'ended',
-          endedAt: serverNow(rt),
-        });
+        rt.myCity.handleMidPlayCityEnded(cur.city);
         return;
       }
       enterFallbackEndedCity(rt);
@@ -2948,6 +2982,99 @@ function wrapFlowStore(rt: FlowRuntime, rawStore: Store<StartFlowState>): Store<
   };
 }
 
+function isOfflineCardBlockingS2(rt: FlowRuntime): boolean {
+  const cur = rt.store.get();
+  if (cur.screen !== 'city') return false;
+  if (rt.activeCitySession?.cityId === cur.city.cityId) {
+    const snap = rt.activeCitySession.offline.returnController.getSnapshot();
+    if (snap.hasQueuedCard || snap.catchUp.active) return true;
+  }
+  return (
+    rt.pendingBootstrapClaim?.cityId === cur.city.cityId &&
+    !isAllZeroOfflineClaimSummary(rt.pendingBootstrapClaim.claim)
+  );
+}
+
+function handleMyCityHostServerError(rt: FlowRuntime, error: GameClientError): void {
+  const cur = rt.store.get();
+  if (cur.screen === 'city') {
+    handleCityFatalOrMaintenanceError(rt, cur.city, error);
+  } else if (error.code === 'ACCOUNT_RESTRICTED') {
+    enterAccountRestrictedState(rt);
+  } else if (error.code === 'CLIENT_OUTDATED' || error.code === 'CONFIG_OUTDATED') {
+    triggerRequiredUpdate(
+      rt,
+      error.code === 'CLIENT_OUTDATED' ? 'client_outdated' : 'config_outdated',
+    );
+  }
+}
+
+function resetRuntimeForAccountRestart(rt: FlowRuntime): void {
+  rt.selectToken += 1;
+  rt.adController.abortInFlight();
+  rt.activeCitySession?.offline.clearForSessionExit();
+  invalidateVerifySession(rt);
+  resetNeighborLoading(rt);
+  disposeSyncController(rt);
+  rt.cachedTerrain = null;
+  rt.lastEnter = null;
+  rt.lastPreview = null;
+  rt.lastEndedCity = null;
+  rt.lastCity = null;
+  rt.privacyReturnState = null;
+  rt.cachedPlayerId = null;
+}
+
+function cleanupActiveCityBeforeDeferredEnd(rt: FlowRuntime, cityId: string): void {
+  rt.selectToken += 1;
+  rt.activeCitySession?.offline.clearForSessionExit();
+  invalidateVerifySession(rt);
+  resetNeighborLoading(rt);
+  disposeSyncController(rt);
+  clearEndedCityLocalArtifacts(rt, cityId);
+}
+
+function attachFlowMyCity(rt: FlowRuntime): StartFlowMyCityCoordinator {
+  return createStartFlowMyCityCoordinator({
+    client: rt.client,
+    storage: rt.storage,
+    binaryStorage: rt.binaryStorage,
+    cloudStorage: rt.cloudStorage,
+    store: rt.store,
+    adController: rt.adController,
+    getServerNowMs: () => serverNow(rt),
+    getPlayerId: () => resolvePlayerId(rt),
+    getActiveSession: () => rt.activeCitySession?.session ?? null,
+    getSyncController: () => rt.syncController,
+    getCachedTerrain: (cacheKey) =>
+      rt.cachedTerrain?.cacheKey === cacheKey ? rt.cachedTerrain.data : null,
+    getLastCity: () => rt.lastCity,
+    getLastEndedCity: () => rt.lastEndedCity,
+    setLastCity: (city) => {
+      rt.lastCity = city;
+    },
+    setLastEndedCity: (ended) => {
+      rt.lastEndedCity = ended;
+    },
+    isOfflineCardBlockingS2: () => isOfflineCardBlockingS2(rt),
+    isCatchingUp: () => rt.activeCitySession?.offline.isCatchingUp() ?? false,
+    isUpdateOverlayBlocking: () => rt.updateOverlay !== 'none',
+    handleServerError: (error) => {
+      handleMyCityHostServerError(rt, error);
+    },
+    enterEndedCityImmediate: (endedCity, media) => {
+      enterEndedCityState(rt, endedCity, media);
+    },
+    cleanupActiveCityForDeferredEnd: (cityId) => {
+      cleanupActiveCityBeforeDeferredEnd(rt, cityId);
+    },
+    resetAllRuntimeBeforeAccountRestart: () => {
+      resetRuntimeForAccountRestart(rt);
+    },
+    restartAsNewPlayer: () => runStart(rt),
+  });
+}
+
 function createFlowRuntime(
   deps: StartFlowDependencies,
   rawStore: Store<StartFlowState>,
@@ -2968,6 +3095,7 @@ function createFlowRuntime(
     cancelTimeout: deps.cancelTimeout,
     notifySubscribe: null as unknown as NotifySubscribeController,
     adController: null as unknown as RewardedAdController,
+    myCity: null as unknown as StartFlowMyCityCoordinator,
     lastEnter: null,
     lastPreview: null,
     lastEndedCity: null,
@@ -3003,6 +3131,7 @@ function createFlowRuntime(
   (rt as { notifySubscribe: NotifySubscribeController }).notifySubscribe =
     attachFlowNotifySubscribe(rt, deps);
   (rt as { adController: RewardedAdController }).adController = attachFlowRewardedAd(rt, deps);
+  (rt as { myCity: StartFlowMyCityCoordinator }).myCity = attachFlowMyCity(rt);
   return rt;
 }
 

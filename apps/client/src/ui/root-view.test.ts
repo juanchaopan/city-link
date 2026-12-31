@@ -2,20 +2,23 @@ import type { TerrainData } from '@city-link/terrain/codec';
 import type { ButtonContainer } from '@pixi/ui';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
+  type CityEndedScreenState,
   type CityScreenState,
   makeLoadingState,
   type PreviewScreenState,
   type StartFlowState,
 } from '../game/start-flow';
+import type { MyCityController } from '../game/my-city-controller';
 import { createStore } from '../game/store';
 import {
+  canUpdateCityEndedInPlace,
   canUpdateCityHudInPlace,
   canUpdatePreviewInPlace,
   createRootView,
   resolveUpdateOverlayMode,
 } from './root-view';
 import type { StartFlowUiActions, UiLayoutMetrics } from './screens/types';
-import { findByLabel, installMockCanvasAdapter, pressButton } from './test-helpers';
+import { collectTexts, findByLabel, installMockCanvasAdapter, pressButton } from './test-helpers';
 
 function makeDummyTerrain(seed: number): TerrainData {
   return {
@@ -216,6 +219,46 @@ describe('root-view 纹理复用判定', () => {
       }),
     ).toBe(false);
   });
+
+  it('city_ended 同一 cityId 异步更新快照/地形/原因/档案时允许原地更新，不同 cityId 必须重建', () => {
+    const base: CityEndedScreenState = {
+      screen: 'city_ended',
+      endedCity: {
+        cityId: 'city-e1',
+        name: '青川市',
+        endReason: 'ended',
+        endedAt: 1_700_000_000_000,
+        level: 4,
+        population: 5_000,
+      },
+      visitSnapshot: null,
+      terrain: null,
+      playerNickname: '老规划师',
+      playerNameStatus: 'approved',
+      avatarId: 3,
+      isOnline: true,
+      loadingNewCity: false,
+      errorText: null,
+    };
+
+    expect(
+      canUpdateCityEndedInPlace(base, {
+        ...base,
+        terrain: makeDummyTerrain(3),
+        endedCity: { ...base.endedCity, endReason: 'bankrupt' },
+        playerNickname: '新规划师',
+        avatarId: 7,
+      }),
+    ).toBe(true);
+
+    expect(
+      canUpdateCityEndedInPlace(base, {
+        ...base,
+        endedCity: { ...base.endedCity, cityId: 'city-e2' },
+      }),
+    ).toBe(false);
+    expect(canUpdateCityEndedInPlace(makeCityState(null), base)).toBe(false);
+  });
 });
 
 function makeRootViewActions(overrides?: Partial<StartFlowUiActions>): StartFlowUiActions {
@@ -361,6 +404,72 @@ describe('root-view 顶层 N2 版本更新覆盖层挂载与切换', () => {
     expect(mapWorld?.scale.x).toBe(scaleBeforeN2);
 
     root.handlePointerCancel(null);
+    root.destroy();
+  });
+
+  it('city_ended 异步补齐地形、原因与账号资料时原地更新 K1，不踢出已打开的 J1/J2/J3 叠层', async () => {
+    const initialEnded: CityEndedScreenState = {
+      screen: 'city_ended',
+      endedCity: {
+        cityId: 'city-e-inplace',
+        name: '青川市',
+        endReason: 'ended',
+        endedAt: Date.UTC(2026, 10, 10, 0, 0, 0),
+        level: 4,
+        population: 8_450,
+      },
+      visitSnapshot: null,
+      terrain: null,
+      playerNickname: '老城主',
+      playerNameStatus: 'approved',
+      avatarId: 4,
+      isOnline: true,
+      loadingNewCity: false,
+      errorText: null,
+    };
+    const fakeMyCity = {
+      listMyCities: vi.fn().mockResolvedValue({
+        serverTime: Date.UTC(2026, 10, 10, 0, 0, 0),
+        activeCity: null,
+        historyCities: [],
+      }),
+      getCityRenameFeeInfo: vi.fn().mockReturnValue(null),
+    } as unknown as MyCityController;
+
+    const store = createStore<StartFlowState>(initialEnded);
+    const root = createRootView(
+      metrics,
+      store,
+      makeRootViewActions({ myCityController: fakeMyCity }),
+    );
+    const screenLayer = findByLabel(root.view, 'root-screen-layer');
+    const endedViewBefore = screenLayer?.children[0];
+
+    // 打开 K1 → J1 → J2 → J3
+    pressButton(findByLabel(root.view, 'city-ended-history-btn') as ButtonContainer);
+    await vi.waitFor(() => {
+      expect(findByLabel(root.view, 'my-cities-screen')).not.toBeNull();
+    });
+    pressButton(findByLabel(root.view, 'my-cities-settings-btn') as ButtonContainer);
+    pressButton(findByLabel(root.view, 'settings-account-row') as ButtonContainer);
+    expect(findByLabel(root.view, 'account-screen')).not.toBeNull();
+    expect(collectTexts(root.view)).toContain('老城主');
+
+    // 后台异步补齐地形、权威结束原因与更新后的昵称
+    store.set({
+      ...initialEnded,
+      terrain: makeDummyTerrain(11),
+      endedCity: { ...initialEnded.endedCity, endReason: 'bankrupt' },
+      playerNickname: '新城主',
+      avatarId: 8,
+    });
+
+    // K1 视图实例被原地复用，J3 账号页保持打开不被踢出，且 K1 原因与 J3 昵称均已同步
+    expect(screenLayer?.children[0]).toBe(endedViewBefore);
+    expect(findByLabel(root.view, 'account-screen')).not.toBeNull();
+    expect(collectTexts(root.view)).toContain('资金在红线以下过了 12 小时');
+    expect(collectTexts(root.view)).toContain('新城主');
+
     root.destroy();
   });
 });

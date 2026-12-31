@@ -288,6 +288,22 @@ export function decodePolicyTier(code: number): PolicyTier {
   return codeToEnum(POLICY_TIERS, code, 'PolicyTier');
 }
 
+export function encodeBuildingType(type: BuildingType): number {
+  return enumToCode(BUILDING_TYPES, type, 'BuildingType');
+}
+
+export function decodeBuildingType(code: number): BuildingType {
+  return codeToEnum(BUILDING_TYPES, code, 'BuildingType');
+}
+
+export function encodeFacilityKind(kind: FacilityKind): number {
+  return enumToCode(FACILITY_KINDS, kind, 'FacilityKind');
+}
+
+export function decodeFacilityKind(code: number): FacilityKind {
+  return codeToEnum(FACILITY_KINDS, code, 'FacilityKind');
+}
+
 function assertSectionExhausted(reader: ByteReader, label: string): void {
   if (reader.remaining() !== 0) {
     throw new Error(`Trailing bytes in ${label} section: ${String(reader.remaining())} unread`);

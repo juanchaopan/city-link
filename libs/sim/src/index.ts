@@ -1029,6 +1029,27 @@ export type { TradeDeliveredHistoryEntry, TradeDeliveredState } from './trade-sm
 export { buildTradeFreightExternalTrips } from './trade-traffic';
 export type { BorderPortTileLookup } from './trade-traffic';
 
+export {
+  buildVisitSnapshotFromSave,
+  decodeVisitSnapshot,
+  encodeVisitSnapshot,
+  VISIT_SNAPSHOT_GRID_SIZE,
+  VISIT_SNAPSHOT_HEADER_BYTES,
+  VISIT_SNAPSHOT_VERSION,
+} from './visit-snapshot';
+export type {
+  VisitAreaKind,
+  VisitAreaRecord,
+  VisitBuildingRecord,
+  VisitFacilityRecord,
+  VisitFarmRecord,
+  VisitJunctionRecord,
+  VisitRailRecord,
+  VisitRoadRecord,
+  VisitSnapshotData,
+  VisitSnapshotMeta,
+} from './visit-snapshot';
+
 /** 客户端同步操作日志的周期（毫秒）。 */
 export const SYNC_INTERVAL_MS = DEFAULT_BALANCE_CONFIG.time.syncIntervalSec * 1_000;
 

@@ -1,5 +1,9 @@
 import type { MailCategory, MailPayload } from '@city-link/protocol';
-import type { CityDoc, CityInboxDoc } from '../../modules/city/repository/city-repository';
+import type {
+  CityDoc,
+  CityInboxDoc,
+  CitySummaryDoc,
+} from '../../modules/city/repository/city-repository';
 import type { PlayerDoc } from '../../modules/identity/repository/identity-repository';
 import type { JobDoc } from '../../modules/ops/repository/ops-repository';
 import {
@@ -25,6 +29,7 @@ import type {
   VerifyAdGrantByCallbackInput,
   VerifyAdGrantResult,
 } from '../../modules/trade/repository/trade-repository';
+import { resolveFrozenCityPopulation } from '../city-end-shared';
 import {
   type AdPurposeEffectResult,
   buildExecutedAdGrantTxResult,
@@ -443,33 +448,31 @@ async function runCreditPurposeInTx(
   });
 }
 
-async function runEndCityAdGrantInTx(
+async function upsertPlayerEndedCityJobInTx(
   tx: CloudbaseTransaction,
-  grant: StoredDoc<AdGrantDoc>,
-  input: ExecuteAdGrantTxInput,
-): Promise<AdPurposeEffectResult> {
-  const city = await getDocOrNull<StoredDoc<CityDoc>>(tx.collection('city').doc(input.cityId));
-  if (city?.player_id !== grant.player_id) return { status: 'invalid_target' };
-  if (isCityEndedOrEnding(city)) return { status: 'city_ended' };
-
-  const jobId = `city_end_${input.cityId}`;
+  cityId: string,
+  nowMs: number,
+): Promise<void> {
+  const jobId = `city_end_${cityId}`;
   const existingJob = await getDocOrNull<StoredDoc<JobDoc>>(tx.collection('job_queue').doc(jobId));
-  const payload = { cityId: input.cityId, endReason: 'player_ended' };
+  const payload = { cityId, endReason: 'player_ended' };
   if (!existingJob) {
     const job: JobDoc = {
       id: jobId,
       kind: 'city_end',
-      key: input.cityId,
+      key: cityId,
       step: 0,
       state: 'pending',
       payload,
       lease_until: 0,
       owner: null,
       retries: 0,
-      updated_at: input.nowMs,
+      updated_at: nowMs,
     };
     await tx.collection('job_queue').add({ data: toStoredDoc(job) });
-  } else if (existingJob.state === 'done') {
+    return;
+  }
+  if (existingJob.state === 'done') {
     await tx
       .collection('job_queue')
       .doc(jobId)
@@ -481,14 +484,66 @@ async function runEndCityAdGrantInTx(
           lease_until: 0,
           owner: null,
           retries: 0,
-          updated_at: input.nowMs,
+          updated_at: nowMs,
         },
       });
   }
+}
+
+async function beginPlayerEndedCityAndEnqueueInTx(
+  tx: CloudbaseTransaction,
+  params: { cityId: string; playerId: string; nowMs: number },
+): Promise<AdPurposeEffectResult> {
+  const city = await getDocOrNull<StoredDoc<CityDoc>>(tx.collection('city').doc(params.cityId));
+  if (city?.player_id !== params.playerId) return { status: 'invalid_target' };
+  if (isCityEndedOrEnding(city)) return { status: 'city_ended' };
+
+  const summary = await getDocOrNull<StoredDoc<CitySummaryDoc>>(
+    tx.collection('city_summary').doc(params.cityId),
+  );
+  const nextLastBatch = city.last_batch_result
+    ? { ...city.last_batch_result, postCommitDone: true }
+    : null;
+  await tx
+    .collection('city')
+    .doc(params.cityId)
+    .update({
+      data: {
+        status: 'ending',
+        sync_seq: city.sync_seq + 1,
+        end_reason: 'player_ended',
+        ended_at: params.nowMs,
+        end_step: 1,
+        running_port: null,
+        population: resolveFrozenCityPopulation(city, summary),
+        last_batch_result: nextLastBatch,
+      },
+    });
+  if (summary) {
+    await tx
+      .collection('city_summary')
+      .doc(params.cityId)
+      .update({ data: { ended: true } });
+  }
+
+  await upsertPlayerEndedCityJobInTx(tx, params.cityId, params.nowMs);
   return {
     status: 'executed',
+    cityEndEnqueued: true,
     resultPayload: { cityEndEnqueued: true },
   };
+}
+
+function runEndCityAdGrantInTx(
+  tx: CloudbaseTransaction,
+  grant: StoredDoc<AdGrantDoc>,
+  input: ExecuteAdGrantTxInput,
+): Promise<AdPurposeEffectResult> {
+  return beginPlayerEndedCityAndEnqueueInTx(tx, {
+    cityId: input.cityId,
+    playerId: grant.player_id,
+    nowMs: input.nowMs,
+  });
 }
 
 async function runGrantPurposeInTx(
@@ -556,26 +611,33 @@ export async function executeAdGrantInCloudbase(
   );
 }
 
-/** 云数据库原子执行直接领取入账用途（video_money / double_level_reward / double_offline / extend_offline）。 */
+/** 云数据库原子执行直接领取事务用途（video_money / double_level_reward / double_offline / extend_offline / end_city）。 */
 export async function executeFreeGrantPurposeInCloudbase(
   db: CloudbaseDatabase,
   input: ExecuteFreeGrantTxInput,
 ): Promise<ExecuteFreeGrantTxResult> {
   return runWithTxRetries(() =>
     db.runTransaction(async (tx) => {
-      const effect = await runCreditPurposeInTx(tx, {
-        purpose: input.purpose,
-        moneySource: 'free_grant',
-        moneySourceId: input.freeGrantId,
-        playerId: input.playerId,
-        cityId: input.cityId,
-        targetId: input.targetId,
-        onlyOpenClaim: true,
-        nowMs: input.nowMs,
-        gameDate: input.gameDate,
-        mailExpiresAt: input.mailExpiresAt ?? input.nowMs + MAIL_RETENTION_MS,
-        creditAmount: input.creditAmount,
-      });
+      const effect =
+        input.purpose === 'end_city'
+          ? await beginPlayerEndedCityAndEnqueueInTx(tx, {
+              cityId: input.cityId,
+              playerId: input.playerId,
+              nowMs: input.nowMs,
+            })
+          : await runCreditPurposeInTx(tx, {
+              purpose: input.purpose,
+              moneySource: 'free_grant',
+              moneySourceId: input.freeGrantId,
+              playerId: input.playerId,
+              cityId: input.cityId,
+              targetId: input.targetId,
+              onlyOpenClaim: true,
+              nowMs: input.nowMs,
+              gameDate: input.gameDate,
+              mailExpiresAt: input.mailExpiresAt ?? input.nowMs + MAIL_RETENTION_MS,
+              creditAmount: input.creditAmount,
+            });
       if (effect.status !== 'executed') return { status: effect.status };
       return buildExecutedFreeGrantTxResult(effect);
     }),

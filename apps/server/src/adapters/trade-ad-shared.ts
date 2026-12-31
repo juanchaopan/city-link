@@ -20,6 +20,7 @@ export interface AdPurposeEffectResult {
   mailVersion?: number;
   offlineDoubled?: boolean;
   offlineExtended?: boolean;
+  cityEndEnqueued?: boolean;
 }
 
 /** 校验凭据可执行性所需的最小字段集（兼容 CloudBase StoredDoc 与内存 AdGrantDoc）。 */
@@ -80,5 +81,6 @@ export function buildExecutedFreeGrantTxResult(
   if (effect.mailVersion !== undefined) out.mailVersion = effect.mailVersion;
   if (effect.offlineDoubled !== undefined) out.offlineDoubled = effect.offlineDoubled;
   if (effect.offlineExtended !== undefined) out.offlineExtended = effect.offlineExtended;
+  if (effect.cityEndEnqueued !== undefined) out.cityEndEnqueued = effect.cityEndEnqueued;
   return out;
 }

@@ -4,6 +4,7 @@ import type { TerrainData } from '@city-link/terrain/codec';
 import type { Container } from 'pixi.js';
 import type { BorderEdgeSummary } from '../game/border-selectors';
 import type { DataViewMode, ServiceViewSubMode } from '../game/build-catalog';
+import type { GraphicsQuality } from '../game/client-settings';
 import type { TileViewportBounds } from '../game/build-facility-helpers';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import type { EconomyOverlayData } from '../game/economy-controller';
@@ -137,6 +138,8 @@ export interface CityMapView {
   setServiceOverlayFrozenTime(timeMs: number | null): void;
   /** 箭头、拥堵闪烁、地下显现和路上的车定在某一时刻，截图时用；传 null 恢复走动。 */
   setTransportFrozenTime(timeMs: number | null): void;
+  /** 设置画质档位：流畅档在街道档以外不画车和粒子。 */
+  setGraphicsQuality(quality: GraphicsQuality): void;
   /** 被点的楼或农田，描金边；交通视图里还画出这栋楼的出入口箭头。传 null 取消。 */
   setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void;
   setSelectedFacility(highlight: SelectedFacilityHighlight | null): void;

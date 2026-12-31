@@ -1,8 +1,12 @@
 import type {
+  BeginAccountDeleteTxInput,
+  BeginAccountDeleteTxResult,
   IdentityRepository,
+  ListInactivePlayersInput,
   PlayerDoc,
+  UpdatePlayerProfileInput,
 } from '../../modules/identity/repository/identity-repository';
-import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
+import { cloneRecord, compareByIdAsc, createMemoryDatabase, type MemoryDatabase } from './store';
 
 function normalizePlayer(player: PlayerDoc): PlayerDoc {
   const cloned = cloneRecord(player);
@@ -16,6 +20,153 @@ function requirePlayerInMemory(db: MemoryDatabase, playerId: string): PlayerDoc 
     throw new Error('玩家档案不存在');
   }
   return player;
+}
+
+function updatePlayerProfileInMemory(
+  db: MemoryDatabase,
+  input: UpdatePlayerProfileInput,
+): PlayerDoc | null {
+  const player = db.players.get(input.playerId);
+  if (!player) return null;
+  if (input.nickname !== undefined) player.nickname = input.nickname;
+  if (input.nameStatus !== undefined) player.name_status = input.nameStatus;
+  if (input.avatarId !== undefined) player.avatar_id = input.avatarId;
+  return normalizePlayer(player);
+}
+
+function beginAccountDeleteInMemory(
+  db: MemoryDatabase,
+  input: BeginAccountDeleteTxInput,
+): BeginAccountDeleteTxResult {
+  const player = db.players.get(input.playerId);
+  if (!player || player.status === 'deleting') {
+    return { began: false, cityId: null };
+  }
+  if (player.status !== 'active') {
+    return { began: false, cityId: null, reason: 'restricted' };
+  }
+  if (db.playerOpenids.get(input.openidHash) === input.playerId) {
+    db.playerOpenids.delete(input.openidHash);
+  }
+  player.status = 'deleting';
+  const jobId = `account_delete_${player.id}`;
+  if (!db.jobs.has(jobId)) {
+    db.jobs.set(jobId, {
+      id: jobId,
+      kind: 'account_delete',
+      key: player.id,
+      step: 0,
+      state: 'pending',
+      payload: { playerId: player.id, cursor: { phase: 'city_end' } },
+      lease_until: 0,
+      owner: null,
+      retries: 0,
+      updated_at: input.nowMs,
+    });
+  }
+  return { began: true, cityId: player.city_id };
+}
+
+function deleteOpenidMappingsInMemory(db: MemoryDatabase, playerId: string): number {
+  let deleted = 0;
+  for (const [hash, mappedPlayerId] of db.playerOpenids.entries()) {
+    if (mappedPlayerId === playerId) {
+      db.playerOpenids.delete(hash);
+      deleted += 1;
+    }
+  }
+  return deleted;
+}
+
+function deleteSocialRecordsInMemory(db: MemoryDatabase, playerId: string): void {
+  for (const [id, doc] of db.friendships.entries()) {
+    if (doc.player_a === playerId || doc.player_b === playerId) {
+      db.friendships.delete(id);
+    }
+  }
+  for (const [id, doc] of db.invitations.entries()) {
+    if (doc.inviter_player_id === playerId || doc.used_by === playerId) {
+      db.invitations.delete(id);
+    }
+  }
+}
+
+function listInactivePlayersInMemory(
+  db: MemoryDatabase,
+  input: ListInactivePlayersInput,
+): PlayerDoc[] {
+  const maxLimit = Math.max(1, Math.trunc(input.limit));
+  return Array.from(db.players.values())
+    .filter((p) => {
+      if (p.status !== 'active') return false;
+      if (p.last_online_at > input.lastOnlineAtLte) return false;
+      if (input.requireActiveCity && p.city_id === null) return false;
+      if (input.afterId !== undefined && p.id <= input.afterId) return false;
+      return true;
+    })
+    .sort(compareByIdAsc)
+    .slice(0, maxLimit)
+    .map(normalizePlayer);
+}
+
+function listPlayersWithCityIdInMemory(
+  db: MemoryDatabase,
+  limit: number,
+  afterId?: string,
+): PlayerDoc[] {
+  const maxLimit = Math.max(1, Math.trunc(limit));
+  return Array.from(db.players.values())
+    .filter((p) => p.city_id !== null && (afterId === undefined || p.id > afterId))
+    .sort(compareByIdAsc)
+    .slice(0, maxLimit)
+    .map(normalizePlayer);
+}
+
+function reconcilePlayerCityIdInMemory(
+  db: MemoryDatabase,
+  playerId: string,
+  expectedCityId: string | null,
+  nextCityId: string | null,
+): boolean {
+  const player = db.players.get(playerId);
+  if (player?.city_id !== expectedCityId) return false;
+  player.city_id = nextCityId;
+  return true;
+}
+
+function buildMemoryIdentityLifecycleMethods(
+  db: MemoryDatabase,
+): Pick<
+  IdentityRepository,
+  | 'updatePlayerProfile'
+  | 'beginAccountDeleteTransaction'
+  | 'deleteOpenidMappingsByPlayerId'
+  | 'deletePlayerSocialRecords'
+  | 'deletePlayerById'
+  | 'listInactivePlayers'
+  | 'listPlayersWithCityId'
+  | 'reconcilePlayerCityId'
+> {
+  return {
+    updatePlayerProfile: (input) => Promise.resolve(updatePlayerProfileInMemory(db, input)),
+    beginAccountDeleteTransaction: (input) =>
+      Promise.resolve(beginAccountDeleteInMemory(db, input)),
+    deleteOpenidMappingsByPlayerId: (playerId) =>
+      Promise.resolve(deleteOpenidMappingsInMemory(db, playerId)),
+    deletePlayerSocialRecords: (playerId) => {
+      deleteSocialRecordsInMemory(db, playerId);
+      return Promise.resolve();
+    },
+    deletePlayerById: (playerId) => {
+      db.players.delete(playerId);
+      return Promise.resolve();
+    },
+    listInactivePlayers: (input) => Promise.resolve(listInactivePlayersInMemory(db, input)),
+    listPlayersWithCityId: (limit, afterId) =>
+      Promise.resolve(listPlayersWithCityIdInMemory(db, limit, afterId)),
+    reconcilePlayerCityId: (playerId, expectedCityId, nextCityId) =>
+      Promise.resolve(reconcilePlayerCityIdInMemory(db, playerId, expectedCityId, nextCityId)),
+  };
 }
 
 /** 内存版 identity 仓储，用于浏览器开发后端与单元测试。 */
@@ -75,5 +226,7 @@ export function createMemoryIdentityRepository(
         return Promise.reject(error instanceof Error ? error : new Error(String(error)));
       }
     },
+
+    ...buildMemoryIdentityLifecycleMethods(db),
   };
 }

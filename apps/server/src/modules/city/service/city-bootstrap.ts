@@ -44,6 +44,7 @@ function applyOptionalSaveBootstrapFields(bootstrap: ActiveCityBootstrap, city: 
   if (city.save_file) bootstrap.saveFile = city.save_file;
   if (city.save_hash) bootstrap.saveHash = city.save_hash;
   if (city.save_money !== null) bootstrap.saveMoney = city.save_money;
+  if (city.visit_file) bootstrap.visitFile = city.visit_file;
 }
 
 function computeNeedsBaselineRebuild(city: CityDoc): boolean {
@@ -52,14 +53,20 @@ function computeNeedsBaselineRebuild(city: CityDoc): boolean {
   );
 }
 
+export interface BootstrapVersionOptions {
+  mailVersion?: number;
+  portsVersion?: number;
+  summaryPopulation?: number;
+}
+
 /** 组装返回给客户端的在用城市启动数据（不含地形二进制，仅传 fileId 与缓存键）。 */
 export function buildActiveCityBootstrap(
   city: CityDoc,
   slotCtx: SlotContext,
   pendingCredits: readonly PendingCredit[],
-  mailVersion = 0,
-  portsVersion = 0,
+  options: BootstrapVersionOptions = {},
 ): ActiveCityBootstrap {
+  const { mailVersion = 0, portsVersion = 0, summaryPopulation } = options;
   const terrainFileId = slotCtx.slot.terrain_file_id;
   if (!terrainFileId) {
     throw new Error(`位置 ${slotCtx.slot.id} 缺少已生成的地形文件标识`);
@@ -75,7 +82,9 @@ export function buildActiveCityBootstrap(
     climate: slotCtx.region.climate,
     name: city.name,
     nameStatus: city.name_status,
+    nameChangedAt: city.name_changed_at,
     level: city.level,
+    population: city.population ?? summaryPopulation ?? 0,
     xp: city.xp,
     xpTotal: city.xp_total,
     money: city.money,
@@ -144,6 +153,9 @@ export function buildInitialCityDoc(params: BuildCityTxParams, cityId: string): 
     last_batch_result: null,
     verified_file: null,
     verified_version: VERIFIED_DATA_VERSION,
+    visit_file: null,
+    visit_sync_seq: 0,
+    population: 0,
     save_file: null,
     save_seq: 0,
     saved_at: null,

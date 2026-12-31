@@ -153,6 +153,18 @@ const GALLERY_SCREENS = [
   'B2d',
   'B2e',
   'B2f',
+  'K1',
+  'K2',
+  'K2-free',
+  'J1',
+  'J1-empty',
+  'I3b',
+  'J2',
+  'J2-paid',
+  'J3',
+  'J3-delete',
+  'J4',
+  'S2',
 ] as const;
 
 async function open(page: Page, path: string) {

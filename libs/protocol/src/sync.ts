@@ -6,6 +6,7 @@ import {
   maintenanceStatusSchema,
   MAX_REQUEST_STRING_LENGTH,
   MAX_SHORT_TEXT_LENGTH,
+  nameStatusSchema,
   nonNegIntSchema,
   pendingCreditSchema,
   requestEnvelopeSchema,
@@ -664,6 +665,10 @@ export const citySyncResultSchema = z.object({
   bankruptDeadline: timestampMsSchema.nullable().optional(),
   bankruptOnlineLeftSec: nonNegIntSchema.nullable().optional(),
   adRuntime: adRuntimeSchema.optional(),
+  cityName: z.string().min(1).optional(),
+  cityNameStatus: nameStatusSchema.optional(),
+  playerNickname: z.string().nullable().optional(),
+  playerNameStatus: nameStatusSchema.optional(),
 });
 export type CitySyncResult = z.infer<typeof citySyncResultSchema>;
 

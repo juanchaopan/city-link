@@ -12,7 +12,7 @@ import {
 } from '../../game/economy-controller';
 import type { NeighborMapEntry } from '../../game/neighbor-loader';
 import type { OfflineCardViewModel } from '../../game/offline-card-model';
-import type { CityEndedScreenState, CityScreenState } from '../../game/start-flow';
+import type { CityScreenState } from '../../game/start-flow';
 import { extractFreightBorderPortsFromPairs } from '../../game/trade-controller';
 import {
   type BorderOverlayStats,
@@ -23,15 +23,8 @@ import {
 import { getNeighborCenterWorld } from '../../render/neighbor-gray-map';
 import type { PopulationViewMode } from '../../render/population-overlay';
 import type { TrafficSubMode } from '../../render/traffic-overlay';
-import {
-  createActionButton,
-  createNavyBackdrop,
-  createParchmentPanel,
-  createTerrainOverlayCard,
-} from '../components';
+import { createTerrainOverlayCard } from '../components';
 import { createOverlayStack, type OverlayStack, type Point2D } from '../overlay';
-import { createText } from '../text';
-import { tokens } from '../tokens';
 import { type AdPendingStaticFrameOptions, createAdPendingFxLayer } from './ad-pending-fx';
 import { resolveSimNetIncomeNegative } from './build-host-sim';
 import {
@@ -61,6 +54,12 @@ import {
   resolveDisplayMoney,
   resolveProtectionDaysLeft,
 } from './city-hud';
+import {
+  attachCityMyCityFlow,
+  bindGraphicsQualitySetting,
+  createWiredCityEndedScreen,
+  syncForcedRenameOverlay,
+} from './city-my-city-bindings';
 import { type CityOfflineBindings, createCityOfflineBindings } from './city-offline-bindings';
 import {
   type CityMiniCardKind,
@@ -101,8 +100,6 @@ export {
   resolveProtectionDaysLeft,
   truncateTextToWidth,
 } from './city-hud';
-
-const { color, fontSize, space } = tokens;
 
 const CLOCK_REFRESH_INTERVAL_MS = 1_000;
 const INITIAL_BUBBLE_EDGE_PAD = 16;
@@ -149,15 +146,6 @@ export interface CityScreenView extends ScreenView {
   handlePointerCancel(pointerId: number | null): void;
 }
 
-const END_REASON_TEXT: Record<string, string> = {
-  border_deadline: '邻居的线头 7 天没接上',
-  border_timeout: '邻居的线头 7 天没接上',
-  bankrupt: '资金在红线以下过了 12 小时',
-  inactive: '30 天没有打开游戏',
-  player_ended: '你结束了这座城市',
-  ended: '这座城市已经结束',
-};
-
 function createHudActionHandlers(
   rt: CityScreenRuntime,
   overlayStack: OverlayStack,
@@ -167,10 +155,6 @@ function createHudActionHandlers(
     rt.buildHost?.closeTray();
     if (rt.buildHost?.hasBlockingOverlay()) rt.buildHost.dismissOverlay();
   };
-  const toggleMini = (id: CityMiniCardKind, anchor?: Point2D) => {
-    closeBuild();
-    overlayStack.togglePrimary({ kind: 'mini-card', id, meta: anchor ? { anchor } : undefined });
-  };
   const ifUnlocked =
     <TArgs extends unknown[]>(fn: (...args: TArgs) => void) =>
     (...args: TArgs) => {
@@ -178,12 +162,8 @@ function createHudActionHandlers(
     };
   const unlockedMini = (id: CityMiniCardKind) =>
     ifUnlocked((anchor?: Point2D) => {
-      toggleMini(id, anchor);
-    });
-  const pushFullScreen = (id: 'my-cities' | 'region', title: string) =>
-    ifUnlocked(() => {
       closeBuild();
-      overlayStack.pushFullScreen({ id, title });
+      overlayStack.togglePrimary({ kind: 'mini-card', id, meta: anchor ? { anchor } : undefined });
     });
   return {
     onPressLevel: ifUnlocked((anchor: Point2D) => {
@@ -201,15 +181,24 @@ function createHudActionHandlers(
       closeBuild();
       featureBindings.handlePressMail();
     }),
-    onPressMyCities: pushFullScreen('my-cities', '我的城市'),
+    onPressMyCities: ifUnlocked(() => {
+      closeBuild();
+      overlayStack.dismissPrimaryOverlay();
+      rt.myCityFlow?.openMyCities();
+    }),
     onPressBuild: ifUnlocked(() => {
       if (rt.buildHost) {
         overlayStack.dismissPrimaryOverlay();
         rt.buildHost.toggleTray();
-      } else toggleMini('build');
+      } else {
+        overlayStack.togglePrimary({ kind: 'mini-card', id: 'build' });
+      }
     }),
     onPressView: unlockedMini('view'),
-    onPressRegion: pushFullScreen('region', rt.state.city.regionName),
+    onPressRegion: ifUnlocked(() => {
+      closeBuild();
+      overlayStack.pushFullScreen({ id: 'region', title: rt.state.city.regionName });
+    }),
     onPressOverview: () => {
       rt.mapView?.flyToOverview();
     },
@@ -307,6 +296,8 @@ function mountMapOrFallback(params: MapMountParams): CityMapView | null {
     isOverlayOpen: () => overlayStack.hasPrimary() || Boolean(rt.buildHost?.hasBlockingOverlay()),
     isInteractionDisabled: () =>
       overlayStack.hasFullScreen() ||
+      Boolean(rt.myCityFlow?.isOpen()) ||
+      rt.s2Modal !== null ||
       resolveUpdateOverlayMode(rt.state) !== 'none' ||
       Boolean(rt.isOfflineMapInputBlocked?.()),
     onDismissOverlay: () => {
@@ -361,6 +352,7 @@ function stepCityScreenFrame(
 ): void {
   rt.mapView?.update(deltaMs);
   rt.buildHost?.tickFrame(deltaMs);
+  rt.myCityFlow?.tickFrame(deltaMs);
   rt.trafficFlow.step();
   rt.adPendingFx?.update(deltaMs);
   deps.overlayHost.step(deltaMs);
@@ -551,11 +543,17 @@ function destroyCityScreenResources(params: {
   readonly offlineBindings: CityOfflineBindings;
   readonly wheelListeners: Set<(event: WheelZoomInput) => void>;
   readonly unsubscribeOverlay: () => void;
+  readonly unsubscribeQuality: () => void;
 }): void {
+  params.unsubscribeQuality();
   params.unsubscribeOverlay();
   params.wheelListeners.clear();
   params.offlineBindings.dispose();
   params.featureBindings.dispose();
+  params.rt.s2Modal?.handle.destroy();
+  params.rt.s2Modal = null;
+  params.rt.myCityFlow?.destroy();
+  params.rt.myCityFlow = null;
   params.rt.populationViewUi?.destroy();
   params.rt.populationViewUi = null;
   params.rt.serviceViewUi?.destroy();
@@ -722,6 +720,8 @@ interface CityScreenHandleParams {
   readonly offlineBindings: CityOfflineBindings;
   readonly wheelListeners: Set<(event: WheelZoomInput) => void>;
   readonly unsubscribeOverlay: () => void;
+  readonly unsubscribeQuality: () => void;
+  readonly onSyncS2AndFlow: () => void;
   readonly nowFn?: () => number;
 }
 
@@ -751,6 +751,7 @@ function createCityScreenHandle(params: CityScreenHandleParams): CityScreenView 
       applyHudUpdate(rt, next, { ...hudDeps, fromExternal: true });
       offlineBindings.syncFromCityState();
       offlineBindings.syncGateState();
+      params.onSyncS2AndFlow();
     },
     ...createCityScreenViewMethods(params),
     tickFrame: (deltaMs) => {
@@ -763,11 +764,16 @@ function createCityScreenHandle(params: CityScreenHandleParams): CityScreenView 
       });
     },
     handleWheelZoom: (event) => {
+      if (rt.myCityFlow?.isOpen()) {
+        rt.myCityFlow.handleWheelZoom(event);
+        return;
+      }
       for (const listener of params.wheelListeners) listener(event);
     },
     handlePointerCancel: (pointerId) => {
       rt.mapView?.cancelPointer(pointerId);
       rt.buildHost?.cancelActiveHold();
+      rt.myCityFlow?.handlePointerCancel(pointerId);
     },
     destroy: () => {
       destroyCityScreenResources(params);
@@ -821,6 +827,10 @@ type CityScreenActions = Pick<
   | 'getNotifySubscribeController'
   | 'getRewardedAdController'
   | 'getOfflineReturnController'
+  | 'getMyCityController'
+  | 'getClientSettingsStore'
+  | 'onRequestCustomTextInput'
+  | 'onDismissTextInput'
   | 'onOfflineCardGateChange'
   | 'onSpeedUpRequest'
   | 'simSession'
@@ -831,6 +841,8 @@ type CityScreenActions = Pick<
   | 'notifySubscribeController'
   | 'adController'
   | 'offlineReturnController'
+  | 'myCityController'
+  | 'clientSettingsStore'
   | 'buildController'
   | 'frozenSim'
   | 'now'
@@ -1065,6 +1077,9 @@ function buildCityBuildHostCallbacks(params: MountBuildHostParams): CityBuildHos
     onMoneyFloat: (text) => {
       rt.hud.showMoneyFloat(text);
     },
+    onOpenHelp: (pageId) => {
+      rt.myCityFlow?.openHelp(pageId, false);
+    },
     onTrafficInspect: (request, tileIndex) => {
       rt.trafficFlow.open(request, tileIndex);
     },
@@ -1186,6 +1201,8 @@ function assembleCityScreenLayers(
     overlayHost.fullScreenLayer,
     layers.ritualLayer,
     layers.offlineCardLayer,
+    layers.myCityFlowLayer,
+    layers.s2Layer,
   );
 }
 
@@ -1258,6 +1275,12 @@ function createFeatureBindingsForScreen(
     },
     economyViewCtrl,
     actions,
+    onOpenHelpPage: (pageId) => {
+      rt.myCityFlow?.openHelp(pageId, false);
+    },
+    onOpenEndCityConfirm: () => {
+      rt.myCityFlow?.openEndConfirm();
+    },
     onRefreshHudFromControllers: () => {
       if (!refs.hudCallbacks) return;
       applyHudUpdate(rt, rt.state, {
@@ -1353,8 +1376,10 @@ function setupCityScreenControllers(deps: DataViewDeps, actions: CityScreenActio
     actions,
   });
   ensureFallbackEconomyController(rt, actions);
+  attachCityMyCityFlow({ metrics, rt, layers, actions });
   const offlineBindings = attachOfflineBindingsToScreen(deps, actions, hudCallbacks, overlayHost);
   assembleCityScreenLayers(layers, rt.buildHost, overlayHost);
+  syncForcedRenameOverlay({ metrics, rt, layers, actions });
   return {
     popViewCtrl,
     serviceViewCtrl,
@@ -1392,6 +1417,7 @@ export function createCityScreen(
     },
   });
   rt.buildHost?.bindMapView(rt.mapView);
+  const unsubscribeQuality = bindGraphicsQualitySetting(rt, actions);
   return createCityScreenHandle({
     ...controllers,
     view: layers.view,
@@ -1401,84 +1427,16 @@ export function createCityScreen(
     overlayStack,
     wheelListeners,
     unsubscribeOverlay,
+    unsubscribeQuality,
+    onSyncS2AndFlow: () => {
+      rt.myCityFlow?.syncExternalState();
+      syncForcedRenameOverlay({ metrics, rt, layers, actions });
+    },
     nowFn: actions.now,
   });
 }
 
-function populateEndedPanel(
-  panel: ReturnType<typeof createParchmentPanel>,
-  size: { w: number; h: number },
-  state: CityEndedScreenState,
-  onStartNewCity: () => void,
-): void {
-  const reason = END_REASON_TEXT[state.endedCity.endReason] ?? state.endedCity.endReason;
-  const reasonLabel = createText(
-    reason,
-    {
-      fill: color.brown,
-      fontSize: fontSize.title,
-      fontWeight: 'bold',
-      wordWrap: true,
-      wordWrapWidth: panel.contentWidth,
-      align: 'center',
-    },
-    false,
-  );
-  reasonLabel.anchor.set(0.5, 0);
-  reasonLabel.position.set(size.w / 2, panel.contentTop + 16);
-  panel.view.addChild(reasonLabel);
+export type { CityEndedScreenView } from './city-ended-screen';
 
-  if (state.errorText) {
-    const err = createText(
-      state.errorText,
-      { fill: color.danger, fontSize: fontSize.caption, fontWeight: 'bold' },
-      false,
-    );
-    err.anchor.set(0.5, 0);
-    err.position.set(size.w / 2, panel.contentTop + 56);
-    panel.view.addChild(err);
-  }
-
-  const startBtn = createActionButton({
-    label: state.loadingNewCity ? '准备中…' : '开新城',
-    variant: 'green',
-    width: panel.contentWidth,
-    height: 48,
-    loading: state.loadingNewCity,
-    disabled: state.loadingNewCity,
-    onPress: onStartNewCity,
-  });
-  startBtn.position.set(panel.contentPadding, size.h - space.l - 48);
-  panel.view.addChild(startBtn);
-}
-
-/** 创建 K1 城市结束简要页：展示结束原因并提供“开新城”入口。 */
-export function createCityEndedScreen(
-  metrics: UiLayoutMetrics,
-  state: CityEndedScreenState,
-  actions: Pick<StartFlowUiActions, 'onStartNewCity'>,
-): ScreenView {
-  const view = new Container();
-  view.addChild(createNavyBackdrop(metrics.width, metrics.height));
-
-  const panelW = Math.min(342, metrics.width - 44);
-  const panelH = 224;
-  const panel = createParchmentPanel({
-    title: `${state.endedCity.name}结束了`,
-    width: panelW,
-    height: panelH,
-  });
-  panel.view.position.set(
-    Math.round((metrics.width - panelW) / 2),
-    Math.round((metrics.height - panelH) / 2),
-  );
-  populateEndedPanel(panel, { w: panelW, h: panelH }, state, actions.onStartNewCity);
-  view.addChild(panel.view);
-
-  return {
-    view,
-    destroy() {
-      view.destroy({ children: true });
-    },
-  };
-}
+/** 创建 K1 城市结束整屏：灰色全景、原因图标与短语、开新城与看历史城市（J1）入口。 */
+export const createCityEndedScreen = createWiredCityEndedScreen;

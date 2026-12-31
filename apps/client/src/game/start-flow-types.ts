@@ -1,15 +1,17 @@
 import {
   type ActiveCityBootstrap,
   activeCityBootstrapSchema,
+  buildViolatedCityDisplayName,
   type CityNameValidationResult,
   type EndedCitySummary,
   MAX_CITY_NAME_LENGTH,
+  type NameStatus,
   type RecentOfferSummary,
   type RegionMiniMap,
   type SlotPreviewItem,
   validateCityName,
 } from '@city-link/protocol';
-import { BALANCE_CONFIG_V1 } from '@city-link/sim';
+import { BALANCE_CONFIG_V1, type VisitSnapshotData } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { GameClientError } from '../net/game-client';
 import type {
@@ -134,6 +136,17 @@ export interface NamingScreenState extends UpdateOverlayFields {
   readonly errorText: string | null;
 }
 
+/** S2 强制免费改名卡片目标队列（城市名优先于昵称）。 */
+export type ForcedRenameTarget = 'city' | 'nickname' | null;
+
+/** 根据城市审核状态和头像解析当前展示城市名：违规态回退为“<头像动物名>的城市”。 */
+export function resolveCityDisplayName(
+  city: Pick<ActiveCityBootstrap, 'name' | 'nameStatus'>,
+  avatarId: number,
+): string {
+  return city.nameStatus === 'violated' ? buildViolatedCityDisplayName(avatarId) : city.name;
+}
+
 export interface CityScreenState extends UpdateOverlayFields {
   readonly screen: 'city';
   readonly city: ActiveCityBootstrap;
@@ -146,6 +159,13 @@ export interface CityScreenState extends UpdateOverlayFields {
   readonly logicalMoney?: number;
   readonly displayMoneyFrozen?: boolean;
   readonly usedDefaultName: boolean;
+  readonly nameStatus?: NameStatus;
+  readonly nameChangedAt?: number | null;
+  readonly displayCityName?: string;
+  readonly playerNickname?: string | null;
+  readonly playerNameStatus?: NameStatus;
+  readonly avatarId?: number;
+  readonly forcedRenameTarget?: ForcedRenameTarget;
   readonly offline: boolean;
   readonly connectionStatus?: ConnectionStatus;
   readonly maintenanceUntil?: string;
@@ -186,6 +206,12 @@ export interface SessionConflictScreenState extends UpdateOverlayFields {
 export interface CityEndedScreenState extends UpdateOverlayFields {
   readonly screen: 'city_ended';
   readonly endedCity: EndedCitySummary;
+  readonly visitSnapshot?: VisitSnapshotData | null;
+  readonly terrain?: TerrainData | null;
+  readonly playerNickname?: string | null;
+  readonly playerNameStatus?: NameStatus;
+  readonly avatarId?: number;
+  readonly isOnline?: boolean;
   readonly loadingNewCity: boolean;
   readonly errorText: string | null;
 }

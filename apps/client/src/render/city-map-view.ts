@@ -4,6 +4,7 @@ import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Rectangle } from 'pixi.js';
 import type { BorderEdgeSummary } from '../game/border-selectors';
 import type { DataViewMode, ServiceViewSubMode } from '../game/build-catalog';
+import type { GraphicsQuality } from '../game/client-settings';
 import type { TileViewportBounds } from '../game/build-facility-helpers';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import type { EconomyOverlayData } from '../game/economy-controller';
@@ -518,6 +519,11 @@ class CityMapViewController implements CityMapView {
     this.economyOverlay.setFrozenTimeMs(timeMs);
     this.borderOverlay.setFrozenTime(timeMs);
     this.freightOverlay.setAnimationPhase(timeMs !== null ? FREIGHT_DEFAULT_FROZEN_PHASE : null);
+  }
+
+  setGraphicsQuality(quality: GraphicsQuality): void {
+    if (this.destroyed) return;
+    this.transport.setGraphicsQuality(quality);
   }
 
   setSelectedBuilding(buildingId: number | null, tiles?: readonly number[]): void {

@@ -206,6 +206,9 @@ export interface EconomyShowcaseOptions {
   readonly adController?: RewardedAdController;
   readonly zoom?: number;
   readonly withTollSources?: boolean;
+  readonly displayCityName?: string;
+  readonly forcedRenameTarget?: 'city' | 'nickname' | null;
+  readonly populationOverride?: number;
 }
 
 function makeFacility(
@@ -459,6 +462,14 @@ function buildMailViewModel(empty: boolean): MailViewModel {
   };
 }
 
+function pickShowcaseStateOverrides(opts: EconomyShowcaseOptions): Partial<CityScreenState> {
+  return {
+    ...(opts.cityInteractionLocked ? { cityInteractionLocked: true } : {}),
+    ...(opts.displayCityName ? { displayCityName: opts.displayCityName } : {}),
+    ...(opts.forcedRenameTarget ? { forcedRenameTarget: opts.forcedRenameTarget } : {}),
+  };
+}
+
 function buildShowcaseCityState(params: {
   readonly terrain: TerrainData;
   readonly opts: EconomyShowcaseOptions;
@@ -497,7 +508,7 @@ function buildShowcaseCityState(params: {
     badgeGlowFrozenPhase: opts.badgeGlowFrozenPhase,
     pendingMailCount: opts.pendingMailCount ?? 3,
     hasNewBuildCards: opts.hasNewBuildCards ?? false,
-    ...(opts.cityInteractionLocked ? { cityInteractionLocked: true } : {}),
+    ...pickShowcaseStateOverrides(opts),
     clockNowMs: GALLERY_FIXED_TIME,
     initialCamera: { worldX: focus.x, worldY: focus.y, zoom: opts.zoom ?? 0.96 },
   };
@@ -642,7 +653,7 @@ export function createEconomyShowcaseContext(opts: EconomyShowcaseOptions) {
       level,
       money,
       xp: levelVm.xp,
-      population: snap.populationSummary.totalPopulation || 8_450,
+      population: opts.populationOverride ?? (snap.populationSummary.totalPopulation || 8_450),
     });
     return createCityScreen(opts.metrics, cityState, {
       onRetryTerrain: () => undefined,

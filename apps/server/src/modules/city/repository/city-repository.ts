@@ -130,6 +130,9 @@ export interface CityDoc {
   last_offline_claim_id?: string | null;
   verified_file: string | null;
   verified_version: number;
+  visit_file?: string | null;
+  visit_sync_seq?: number;
+  population?: number;
   save_file: string | null;
   save_seq: number;
   saved_at: number | null;
@@ -339,7 +342,8 @@ export interface CreateCityTxInput {
 export type CreateCityTxResult =
   | { ok: true }
   | { ok: false; reason: 'PLAYER_ALREADY_HAS_CITY' }
-  | { ok: false; reason: 'SLOT_TAKEN' };
+  | { ok: false; reason: 'SLOT_TAKEN' }
+  | { ok: false; reason: 'ACCOUNT_RESTRICTED' };
 
 /** 盖章条件更新 city 的输入。 */
 export interface StampCitySyncInput {
@@ -354,6 +358,7 @@ export interface StampCitySyncInput {
     last_offline_claim_id?: string;
     verified_file: string;
     verified_version: number;
+    population?: number;
     money: number;
     xp: number;
     xp_total: number;
@@ -495,6 +500,51 @@ export type UpgradeCityLevelTxResult =
   | { status: 'level_conflict' }
   | { status: 'not_eligible' };
 
+/** 城市结束阶段进度更新补丁。 */
+export interface UpdateCityEndProgressPatch {
+  end_step: number;
+  save_file?: null;
+  verified_file?: null;
+}
+
+/** 单事务原子改名与 30 天内扣费直扣的输入。 */
+export interface RenameCityTxInput {
+  cityId: string;
+  playerId: string;
+  name: string;
+  serverNow: number;
+  freeIntervalMs: number;
+  renameFee: number;
+}
+
+/** 单事务原子改名结果。 */
+export type RenameCityTxResult =
+  | { status: 'not_found' }
+  | { status: 'city_ended' }
+  | { status: 'insufficient_money' }
+  | {
+      status: 'renamed';
+      name: string;
+      nameStatus: 'approved';
+      nameChangedAt: number | null;
+      feeCharged: number;
+      money: number;
+    };
+
+/** 原子登记参观快照事务输入。 */
+export interface RegisterCityVisitTxInput {
+  cityId: string;
+  playerId: string;
+  visitFile: string;
+  syncSeq: number;
+}
+
+/** 原子登记参观快照事务结果。 */
+export type RegisterCityVisitTxResult =
+  | { status: 'not_found' }
+  | { status: 'updated'; visitFile: string; supersededVisitFile: string | null }
+  | { status: 'skipped'; visitFile: string };
+
 /** 每日同步审计累计增量。 */
 export interface SyncAuditDelta {
   cityId: string;
@@ -513,6 +563,9 @@ export interface CityRepository {
   findCityById(cityId: string): Promise<CityDoc | null>;
   findCitiesByIds(cityIds: readonly string[]): Promise<CityDoc[]>;
   listCitiesByPlayer(playerId: string): Promise<CityDoc[]>;
+  listHistoryCitiesByPlayers(playerIds: readonly string[]): Promise<CityDoc[]>;
+  findCitySummary(cityId: string): Promise<CitySummaryDoc | null>;
+  findCitySummariesByIds(cityIds: readonly string[]): Promise<CitySummaryDoc[]>;
   updateCitySessionIfActive(
     cityId: string,
     sessionId: string,
@@ -564,7 +617,20 @@ export interface CityRepository {
     playerId: string;
     regionId?: string;
   }): Promise<{ slotReleased: boolean }>;
+  markCitySummaryEnded(cityId: string): Promise<void>;
+  updateCityEndProgress(cityId: string, patch: UpdateCityEndProgressPatch): Promise<void>;
   markCityHistory(cityId: string): Promise<void>;
+  renameCityTransaction(input: RenameCityTxInput): Promise<RenameCityTxResult>;
+  updateCitySnapshotAvatar(cityId: string, avatarId: number): Promise<void>;
+  registerCityVisitSnapshot(input: RegisterCityVisitTxInput): Promise<RegisterCityVisitTxResult>;
+  purgeHistoryCityData(cityId: string): Promise<boolean>;
+  listBorderPairsPaginated(limit: number, afterId?: string): Promise<BorderPairDoc[]>;
+  reconcileBorderPairCities(
+    pairId: string,
+    expectedVersion: number,
+    cityA: string | null,
+    cityB: string | null,
+  ): Promise<boolean>;
   listActiveCitiesWithBankruptDeadlineBefore(
     maxDeadlineMs: number,
     nowMs: number,

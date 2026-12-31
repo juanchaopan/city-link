@@ -25,6 +25,7 @@ import type {
   AdGrantDoc,
   CitySyncGuard,
   CreateOfflineClaimTxResult,
+  CreditDoc,
   GrantCreditTxInput,
   GrantCreditTxResult,
   OfflineClaimDraft,
@@ -163,6 +164,17 @@ export interface TradeService {
   runDailyMaintenanceTrade(
     input?: RunDailyMaintenanceTradeInput,
   ): Promise<RunDailyMaintenanceTradeOutcome>;
+  deleteRewardsByPlayer(playerId: string): Promise<number>;
+  anonymizePlayerGrantsBatch(
+    playerId: string,
+    limit: number,
+  ): Promise<{ anonymizedAdGrants: number; anonymizedFreeGrants: number; hasMore: boolean }>;
+  listOldCreditsBatch(
+    createdBeforeMs: number,
+    limit: number,
+    afterId?: string,
+  ): Promise<CreditDoc[]>;
+  deleteCreditsByIds(ids: readonly string[]): Promise<number>;
 }
 
 async function loadCreditPage(
@@ -333,5 +345,11 @@ export function createTradeService({
     runNationalAggregation: (input) => runNationalAggregation(settlementDeps, input),
     runDailyMaintenanceTrade: (input) =>
       runDailyMaintenanceTrade(settlementDeps, input ?? { nowMs: now() }),
+    deleteRewardsByPlayer: (playerId) => repository.deleteRewardsByPlayer(playerId),
+    anonymizePlayerGrantsBatch: (playerId, limit) =>
+      repository.anonymizePlayerGrantsBatch(playerId, limit),
+    listOldCreditsBatch: (createdBeforeMs, limit, afterId) =>
+      repository.listOldCreditsBatch(createdBeforeMs, limit, afterId),
+    deleteCreditsByIds: (ids) => repository.deleteCreditsByIds(ids),
   };
 }

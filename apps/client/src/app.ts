@@ -1,3 +1,8 @@
+import {
+  type ClientSettingsStore,
+  createClientSettingsStore,
+  type GraphicsQuality,
+} from './game/client-settings';
 import { createStartFlow, type StartFlowController } from './game/start-flow';
 import { createGameClient } from './net/game-client';
 import type { Platform } from './platform/types';
@@ -24,8 +29,18 @@ function requestCityNameInput(
   };
 }
 
-function createControllerGetters(controller: StartFlowController) {
+function createControllerGetters(
+  controller: StartFlowController,
+  platform: Platform,
+  settingsStore?: ClientSettingsStore,
+) {
   return {
+    onRequestCustomTextInput: (request: Parameters<Platform['requestTextInput']>[0]) => {
+      platform.requestTextInput(request);
+    },
+    onDismissTextInput: () => {
+      platform.dismissTextInput();
+    },
     getBuildSyncSink: () => controller.getSyncController() ?? undefined,
     getSimSession: () => controller.getCitySimSession() ?? undefined,
     getEconomyController: () => controller.getEconomyController() ?? undefined,
@@ -35,6 +50,8 @@ function createControllerGetters(controller: StartFlowController) {
     getNotifySubscribeController: () => controller.getNotifySubscribeController(),
     getRewardedAdController: () => controller.getRewardedAdController(),
     getOfflineReturnController: () => controller.getOfflineReturnController() ?? undefined,
+    getMyCityController: () => controller.getMyCityController(),
+    getClientSettingsStore: () => settingsStore,
     onOfflineCardGateChange: (patch: {
       readonly hasBlockingUiOverlay?: boolean;
       readonly isDrawingOnMap?: boolean;
@@ -48,6 +65,7 @@ function createControllerGetters(controller: StartFlowController) {
 export function createUiActions(
   controller: StartFlowController,
   platform: Platform,
+  settingsStore?: ClientSettingsStore,
 ): StartFlowUiActions {
   const fire = (task: () => Promise<void>) => () => {
     void task();
@@ -96,7 +114,7 @@ export function createUiActions(
       controller.applyAppUpdate();
     },
     onRequestNeighbors: fire(() => controller.requestNeighbors()),
-    ...createControllerGetters(controller),
+    ...createControllerGetters(controller, platform, settingsStore),
     now: () => platform.now(),
   };
 }
@@ -155,12 +173,34 @@ export function bindPlatformEvents(
   };
 }
 
+function applyGraphicsQualityToApp(
+  app: Awaited<ReturnType<typeof createStage>>,
+  viewport: { readonly width: number; readonly height: number; readonly resolution: number },
+  quality: GraphicsQuality,
+): void {
+  app.ticker.maxFPS = quality === 'smooth' ? 30 : 60;
+  const targetResolution =
+    quality === 'smooth'
+      ? Math.max(1, Number((viewport.resolution * 0.75).toFixed(2)))
+      : viewport.resolution;
+  if (app.renderer.resolution !== targetResolution) {
+    app.renderer.resize(viewport.width, viewport.height, targetResolution);
+  }
+}
+
 /** 组装各层并启动。网页版和微信版共用这里，只是传入的 platform 不同。 */
 export async function startApp(platform: Platform): Promise<void> {
   const app = await createStage(platform, tokens.color.navy);
-  const { width, height } = platform.viewport();
+  const viewport = platform.viewport();
+  const { width, height } = viewport;
   const insets = platform.safeInsets();
   const metrics: UiLayoutMetrics = { width, height, ...insets };
+
+  const settingsStore = createClientSettingsStore(platform.storage);
+  applyGraphicsQualityToApp(app, viewport, settingsStore.get().graphicsQuality);
+  settingsStore.store.subscribe((next) => {
+    applyGraphicsQualityToApp(app, viewport, next.graphicsQuality);
+  });
 
   const client = createGameClient({
     callGame: platform.callGame,
@@ -181,7 +221,11 @@ export async function startApp(platform: Platform): Promise<void> {
     monotonicNow: () => platform.monotonicNow(),
   });
 
-  const rootView = createRootView(metrics, controller.store, createUiActions(controller, platform));
+  const rootView = createRootView(
+    metrics,
+    controller.store,
+    createUiActions(controller, platform, settingsStore),
+  );
   app.stage.addChild(rootView.view);
 
   bindPlatformEvents(controller, platform);

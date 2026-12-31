@@ -317,4 +317,69 @@ describe('云开发 ops 仓储', () => {
     if (prevBorderEnv === undefined) delete process.env.WX_SUBSCRIBE_TMPL_BORDER;
     else process.env.WX_SUBSCRIBE_TMPL_BORDER = prevBorderEnv;
   });
+
+  it('mail 批量删除（按玩家与按过期保护 pending）及 notifyQuota.deleteByPlayer 契约', async () => {
+    const mailRepo = createCloudbaseMailRepository();
+    const quotaRepo = createCloudbaseNotifyQuotaRepository();
+    const mails = fake.table('mail');
+
+    mails.set('m_p1_a', {
+      _id: 'm_p1_a',
+      player_id: 'p1',
+      city_id: null,
+      category: 'notice',
+      kind: 'announcement',
+      payload: {},
+      created_at: 1_000,
+      read_at: 2_000,
+      resolved_at: null,
+      expires_at: 5_000,
+    });
+    mails.set('m_p2_exp', {
+      _id: 'm_p2_exp',
+      player_id: 'p2',
+      city_id: null,
+      category: 'notice',
+      kind: 'announcement',
+      payload: {},
+      created_at: 1_000,
+      read_at: 2_000,
+      resolved_at: null,
+      expires_at: 5_000,
+    });
+    mails.set('m_p2_pending', {
+      _id: 'm_p2_pending',
+      player_id: 'p2',
+      city_id: null,
+      category: 'pending',
+      kind: 'level_reward',
+      payload: {},
+      created_at: 1_000,
+      read_at: null,
+      resolved_at: null,
+      expires_at: 5_000,
+    });
+
+    expect(await mailRepo.deleteMailsByPlayerBatch('p1', 10)).toEqual({
+      deleted: 1,
+      hasMore: false,
+    });
+    expect(mails.has('m_p1_a')).toBe(false);
+
+    expect(await mailRepo.deleteExpiredMailsBatch(6_000, 10)).toEqual({
+      deleted: 1,
+      hasMore: false,
+    });
+    expect(mails.has('m_p2_exp')).toBe(false);
+    expect(mails.has('m_p2_pending')).toBe(true);
+
+    await quotaRepo.incrementQuotas({
+      playerId: 'p1',
+      counts: { border_deadline: 1, bankrupt_deadline: 2 },
+      openidEnc: 'v1:enc',
+      nowMs: 1_000,
+    });
+    expect(await quotaRepo.deleteByPlayer('p1')).toBe(2);
+    expect(await quotaRepo.findByPlayer('p1')).toEqual([]);
+  });
 });

@@ -4,6 +4,7 @@ import type { TrafficFlowLine } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { type Container, Graphics } from 'pixi.js';
 import type { DataViewMode } from '../game/build-catalog';
+import type { GraphicsQuality } from '../game/client-settings';
 import type { ReadonlyRoadRenderSnapshot } from '../game/city-sim-bridge';
 import { EntranceArrows } from './entrance-arrows';
 import type { MapCamera, WorldBounds } from './map-camera';
@@ -32,10 +33,11 @@ export interface TransportLayerStats {
   readonly undergroundProgress: number;
 }
 
-/** 镜头现在看到的范围，以及是不是近到画精细图。 */
+/** 镜头现在看到的范围，以及是不是近到画精细图或街道档。 */
 interface VisibleArea {
   readonly bounds: WorldBounds;
   readonly isDetailed: boolean;
+  readonly isStreetOrCloser: boolean;
 }
 
 /** 线路、交通和地下视图的全部图层。 */
@@ -58,6 +60,7 @@ export class TransportLayers {
   private trafficSubMode: TrafficSubMode = 'all';
   private preview: RoadLayerPreviewInput | null = null;
   private visibleArea: VisibleArea | null = null;
+  private graphicsQuality: GraphicsQuality = 'standard';
   private undergroundProgress = 0;
   private isTimeFrozen = false;
 
@@ -105,6 +108,13 @@ export class TransportLayers {
     this.traffic.setFlowLines(lines);
   }
 
+  /** 按画质档位控制远景车辆与粒子：流畅档仅在街道档及以上显示路上的车。 */
+  setGraphicsQuality(quality: GraphicsQuality): void {
+    if (this.graphicsQuality === quality) return;
+    this.graphicsQuality = quality;
+    this.refreshVehicleView();
+  }
+
   /** 全部动效定在某一时刻，截图时用；传 null 恢复走动。 */
   setFrozenTime(timeMs: number | null): void {
     this.isTimeFrozen = timeMs !== null;
@@ -119,12 +129,13 @@ export class TransportLayers {
   updateView(camera: MapCamera): void {
     const { renderMode, zoomTier } = camera.getState();
     const bounds = camera.getViewportWorldBounds();
-    this.visibleArea = { bounds, isDetailed: renderMode === 'detailed' };
+    const isStreetOrCloser = zoomTier === 'street' || zoomTier === 'closeup';
+    this.visibleArea = { bounds, isDetailed: renderMode === 'detailed', isStreetOrCloser };
     this.groundCover.position.set(bounds.minX, bounds.minY);
     this.groundCover.scale.set(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY);
     this.transit.setRenderMode(renderMode);
     this.traffic.setView(bounds, zoomTier !== 'overview');
-    this.entrances.setView(bounds, zoomTier === 'street' || zoomTier === 'closeup');
+    this.entrances.setView(bounds, isStreetOrCloser);
     this.refreshVehicleView();
   }
 
@@ -173,11 +184,13 @@ export class TransportLayers {
     return this.dataView !== 'traffic' && !this.showsUnderground();
   }
 
-  /** 按镜头和当前视图决定画不画路上的车；镜头还没定时不画。 */
+  /** 按镜头、画质和当前视图决定画不画路上的车；镜头还没定时不画。 */
   private refreshVehicleView(): void {
     const { visibleArea } = this;
     if (!visibleArea) return;
-    this.vehicles.setView(visibleArea.bounds, visibleArea.isDetailed && this.showsVehicles());
+    const zoomAllowed =
+      this.graphicsQuality === 'smooth' ? visibleArea.isStreetOrCloser : visibleArea.isDetailed;
+    this.vehicles.setView(visibleArea.bounds, zoomAllowed && this.showsVehicles());
   }
 
   private applyMode(): void {

@@ -31,5 +31,11 @@ export {
   toMailItem,
   type ServerMailDoc,
 } from './mail-helpers';
+export {
+  evaluateCityRenameTxDecision,
+  type CityRenameTxDecision,
+  type CityRenameTxParams,
+  type CityRenameTxState,
+} from './city-rename-helpers';
 export { isOfflineClaimOpen } from './offline-claim-helpers';
 export type { OpenidCipher } from './openid-crypto';

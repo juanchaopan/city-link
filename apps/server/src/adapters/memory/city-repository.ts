@@ -23,17 +23,27 @@ import {
   type CreateCityTxInput,
   type CreateCityTxResult,
   type MailDoc,
+  type RegisterCityVisitTxInput,
+  type RegisterCityVisitTxResult,
+  type RenameCityTxInput,
+  type RenameCityTxResult,
   type ResolveLineHeadMailSpec,
   type RunningPortRef,
   type StampCitySyncInput,
   type SyncAuditDelta,
   type SystemBorderPairMutationTxInput,
   type SystemBorderPairMutationTxResult,
+  type UpdateCityEndProgressPatch,
   type UpgradeCityLevelTxInput,
   type UpgradeCityLevelTxResult,
 } from '../../modules/city/repository/city-repository';
-import { isCityEndedOrEnding, MAIL_RETENTION_MS } from '../../modules/shared';
-import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
+import {
+  evaluateCityRenameTxDecision,
+  isCityEndedOrEnding,
+  MAIL_RETENTION_MS,
+} from '../../modules/shared';
+import { resolveFrozenCityPopulation } from '../city-end-shared';
+import { cloneRecord, compareByIdAsc, createMemoryDatabase, type MemoryDatabase } from './store';
 
 function isMemorySlotUnavailable(
   db: MemoryDatabase,
@@ -50,6 +60,9 @@ function runCreateCityTxInMemory(db: MemoryDatabase, input: CreateCityTxInput): 
   const player = db.players.get(input.playerId);
   if (!player) {
     throw new Error(`玩家档案 ${input.playerId} 不存在`);
+  }
+  if (player.status !== 'active') {
+    return { ok: false, reason: 'ACCOUNT_RESTRICTED' };
   }
   if (player.city_id !== null) {
     return { ok: false, reason: 'PLAYER_ALREADY_HAS_CITY' };
@@ -113,7 +126,7 @@ function deliverMailInMemory(db: MemoryDatabase, mail: MailDoc, neighborCityId: 
 
 function markHistoryEndSeenInMemory(db: MemoryDatabase, playerId: string, seenAt: number): void {
   for (const city of db.cities.values()) {
-    if (city.player_id === playerId && city.status === 'history' && city.end_seen_at === null) {
+    if (city.player_id === playerId && city.status !== 'active' && city.end_seen_at === null) {
       city.end_seen_at = seenAt;
     }
   }
@@ -453,15 +466,18 @@ function beginCityEndInMemory(
   if (borderExpiryGuard && !verifyBorderExpiryGuardInMemory(db, city, borderExpiryGuard, nowMs)) {
     return false;
   }
+  const summary = db.citySummaries.get(cityId);
+  const frozenPopulation = resolveFrozenCityPopulation(city, summary);
   city.status = 'ending';
   city.end_reason = reason;
   city.ended_at = nowMs;
+  city.end_step = 1;
   city.sync_seq += 1;
   city.running_port = null;
+  city.population = frozenPopulation;
   if (city.last_batch_result) {
     city.last_batch_result.postCommitDone = true;
   }
-  const summary = db.citySummaries.get(cityId);
   if (summary) summary.ended = true;
   return true;
 }
@@ -637,6 +653,17 @@ function listCitiesByPlayerInMemory(db: MemoryDatabase, playerId: string): CityD
     .map(cloneCityDoc);
 }
 
+function listHistoryCitiesByPlayersInMemory(
+  db: MemoryDatabase,
+  playerIds: readonly string[],
+): CityDoc[] {
+  if (playerIds.length === 0) return [];
+  const idSet = new Set(playerIds);
+  return Array.from(db.cities.values())
+    .filter((c) => c.status === 'history' && idSet.has(c.player_id))
+    .map(cloneCityDoc);
+}
+
 function listBorderPairsByCityInMemory(db: MemoryDatabase, cityId: string) {
   return Array.from(db.borderPairs.values())
     .filter((p) => p.city_a === cityId || p.city_b === cityId)
@@ -742,12 +769,148 @@ function releaseEndedCitySlotAndPlayerInMemory(
   return { slotReleased };
 }
 
+function markCitySummaryEndedInMemory(db: MemoryDatabase, cityId: string): void {
+  const summary = db.citySummaries.get(cityId);
+  if (summary) summary.ended = true;
+}
+
+function updateCityEndProgressInMemory(
+  db: MemoryDatabase,
+  cityId: string,
+  patch: UpdateCityEndProgressPatch,
+): void {
+  const city = db.cities.get(cityId);
+  if (city?.status !== 'ending' || (city.end_step ?? 0) >= patch.end_step) return;
+  city.end_step = patch.end_step;
+  if (patch.save_file === null) city.save_file = null;
+  if (patch.verified_file === null) city.verified_file = null;
+}
+
 function markCityHistoryInMemory(db: MemoryDatabase, cityId: string): void {
   const city = db.cities.get(cityId);
   if (city?.status === 'ending') {
     city.status = 'history';
     city.end_step = 6;
   }
+}
+
+function renameCityInMemory(db: MemoryDatabase, input: RenameCityTxInput): RenameCityTxResult {
+  const city = db.cities.get(input.cityId);
+  if (city?.player_id !== input.playerId) return { status: 'not_found' };
+  if (isCityEndedOrEnding(city)) return { status: 'city_ended' };
+
+  const decision = evaluateCityRenameTxDecision(city, {
+    serverNow: input.serverNow,
+    freeIntervalMs: input.freeIntervalMs,
+    renameFee: input.renameFee,
+  });
+  if (!decision.ok) return { status: 'insufficient_money' };
+
+  city.name = input.name;
+  city.name_status = 'approved';
+  city.name_changed_at = decision.nextNameChangedAt;
+  city.money = decision.nextMoney;
+  city.sync_seq += 1;
+  if (decision.feeCharged > 0 && typeof city.save_money === 'number') {
+    city.save_money = decision.nextSaveMoney;
+  }
+
+  const snapshot = db.citySnapshots.get(input.cityId);
+  if (snapshot) {
+    snapshot.name = input.name;
+  }
+  return {
+    status: 'renamed',
+    name: input.name,
+    nameStatus: 'approved',
+    nameChangedAt: decision.nextNameChangedAt,
+    feeCharged: decision.feeCharged,
+    money: decision.nextMoney,
+  };
+}
+
+function listBorderPairsPaginatedInMemory(
+  db: MemoryDatabase,
+  limit: number,
+  afterId?: string,
+): BorderPairDoc[] {
+  const maxLimit = Math.max(1, Math.trunc(limit));
+  return Array.from(db.borderPairs.values())
+    .filter((pair) => afterId === undefined || pair.id > afterId)
+    .sort(compareByIdAsc)
+    .slice(0, maxLimit)
+    .map(cloneRecord);
+}
+
+function reconcileBorderPairCitiesInMemory(
+  db: MemoryDatabase,
+  pairId: string,
+  expectedVersion: number,
+  cityA: string | null,
+  cityB: string | null,
+): boolean {
+  const pair = db.borderPairs.get(pairId);
+  if (pair?.version !== expectedVersion) return false;
+  pair.city_a = cityA;
+  pair.city_b = cityB;
+  pair.version = expectedVersion + 1;
+  return true;
+}
+
+function registerCityVisitSnapshotInMemory(
+  db: MemoryDatabase,
+  input: RegisterCityVisitTxInput,
+): RegisterCityVisitTxResult {
+  const city = db.cities.get(input.cityId);
+  if (city?.player_id !== input.playerId) return { status: 'not_found' };
+  const prevFile = city.visit_file ?? null;
+  const prevSeq = city.visit_sync_seq ?? 0;
+  if (prevFile !== null && input.syncSeq < prevSeq) {
+    return { status: 'skipped', visitFile: prevFile };
+  }
+  city.visit_file = input.visitFile;
+  city.visit_sync_seq = input.syncSeq;
+  const supersededVisitFile = prevFile && prevFile !== input.visitFile ? prevFile : null;
+  return { status: 'updated', visitFile: input.visitFile, supersededVisitFile };
+}
+
+function deleteEntriesByCityId<T extends { city_id: string }>(
+  table: Map<string, T>,
+  cityId: string,
+): void {
+  for (const [id, doc] of table.entries()) {
+    if (doc.city_id === cityId) table.delete(id);
+  }
+}
+
+function purgeHistoryCityDataInMemory(db: MemoryDatabase, cityId: string): boolean {
+  const city = db.cities.get(cityId);
+  if (city?.status !== 'history') return false;
+  db.citySummaries.delete(cityId);
+  db.citySnapshots.delete(cityId);
+  db.cityInboxes.delete(cityId);
+  db.creditCounters.delete(cityId);
+  deleteEntriesByCityId(db.credits, cityId);
+  deleteEntriesByCityId(db.offlineClaims, cityId);
+  for (const [id, reward] of db.rewards.entries()) {
+    if (reward.city_id === cityId && reward.claimed_at !== null) {
+      db.rewards.delete(id);
+    }
+  }
+  deleteEntriesByCityId(db.syncAudits, cityId);
+  db.cities.delete(cityId);
+  return true;
+}
+
+function listCitySummariesByIdsInMemory(
+  db: MemoryDatabase,
+  cityIds: readonly string[],
+): CitySummaryDoc[] {
+  const uniqueIds = Array.from(new Set(cityIds));
+  return uniqueIds
+    .map((id) => db.citySummaries.get(id))
+    .filter((summary): summary is CitySummaryDoc => summary !== undefined)
+    .map(cloneRecord);
 }
 
 function markBorderPortNotifiedInMemory(
@@ -794,6 +957,52 @@ function listProtectionEndingCitiesInMemory(
     .map(cloneCityDoc);
 }
 
+function buildMemoryCityLifecycleMethods(
+  db: MemoryDatabase,
+): Pick<
+  CityRepository,
+  | 'releaseEndedCitySlotAndPlayer'
+  | 'markCitySummaryEnded'
+  | 'updateCityEndProgress'
+  | 'markCityHistory'
+  | 'renameCityTransaction'
+  | 'updateCitySnapshotAvatar'
+  | 'registerCityVisitSnapshot'
+  | 'purgeHistoryCityData'
+  | 'listBorderPairsPaginated'
+  | 'reconcileBorderPairCities'
+> {
+  return {
+    releaseEndedCitySlotAndPlayer: (input) =>
+      Promise.resolve(releaseEndedCitySlotAndPlayerInMemory(db, input)),
+    markCitySummaryEnded: (cityId) => {
+      markCitySummaryEndedInMemory(db, cityId);
+      return Promise.resolve();
+    },
+    updateCityEndProgress: (cityId, patch) => {
+      updateCityEndProgressInMemory(db, cityId, patch);
+      return Promise.resolve();
+    },
+    markCityHistory: (cityId) => {
+      markCityHistoryInMemory(db, cityId);
+      return Promise.resolve();
+    },
+    renameCityTransaction: (input) => Promise.resolve(renameCityInMemory(db, input)),
+    updateCitySnapshotAvatar: (cityId, avatarId) => {
+      const snapshot = db.citySnapshots.get(cityId);
+      if (snapshot) snapshot.avatar_id = avatarId;
+      return Promise.resolve();
+    },
+    registerCityVisitSnapshot: (input) =>
+      Promise.resolve(registerCityVisitSnapshotInMemory(db, input)),
+    purgeHistoryCityData: (cityId) => Promise.resolve(purgeHistoryCityDataInMemory(db, cityId)),
+    listBorderPairsPaginated: (limit, afterId) =>
+      Promise.resolve(listBorderPairsPaginatedInMemory(db, limit, afterId)),
+    reconcileBorderPairCities: (pairId, expectedVersion, cityA, cityB) =>
+      Promise.resolve(reconcileBorderPairCitiesInMemory(db, pairId, expectedVersion, cityA, cityB)),
+  };
+}
+
 function buildMemoryCityBorderRepoMethods(
   db: MemoryDatabase,
 ): Pick<
@@ -802,7 +1011,15 @@ function buildMemoryCityBorderRepoMethods(
   | 'listRunningBorderPairs'
   | 'updateBorderPairSystemTx'
   | 'releaseEndedCitySlotAndPlayer'
+  | 'markCitySummaryEnded'
+  | 'updateCityEndProgress'
   | 'markCityHistory'
+  | 'renameCityTransaction'
+  | 'updateCitySnapshotAvatar'
+  | 'registerCityVisitSnapshot'
+  | 'purgeHistoryCityData'
+  | 'listBorderPairsPaginated'
+  | 'reconcileBorderPairCities'
   | 'listActiveCitiesWithBankruptDeadlineBefore'
   | 'listActiveCitiesWithProtectionEndingSoon'
   | 'markCityBankruptNotified'
@@ -814,12 +1031,7 @@ function buildMemoryCityBorderRepoMethods(
     listRunningBorderPairs: (maxDueAt) =>
       Promise.resolve(listRunningBorderPairsInMemory(db, maxDueAt)),
     updateBorderPairSystemTx: (input) => Promise.resolve(updateBorderPairSystemInMemory(db, input)),
-    releaseEndedCitySlotAndPlayer: (input) =>
-      Promise.resolve(releaseEndedCitySlotAndPlayerInMemory(db, input)),
-    markCityHistory: (cityId) => {
-      markCityHistoryInMemory(db, cityId);
-      return Promise.resolve();
-    },
+    ...buildMemoryCityLifecycleMethods(db),
     listActiveCitiesWithBankruptDeadlineBefore: (maxDeadlineMs, nowMs) =>
       Promise.resolve(listBankruptCitiesInMemory(db, maxDeadlineMs, nowMs)),
     listActiveCitiesWithProtectionEndingSoon: (nowMs, withinMs) =>
@@ -921,6 +1133,11 @@ export function createMemoryCityRepository(
     },
     findCitiesByIds: (cityIds) => Promise.resolve(listCitiesByIdsInMemory(db, cityIds)),
     listCitiesByPlayer: (playerId) => Promise.resolve(listCitiesByPlayerInMemory(db, playerId)),
+    listHistoryCitiesByPlayers: (playerIds) =>
+      Promise.resolve(listHistoryCitiesByPlayersInMemory(db, playerIds)),
+    findCitySummary: (cityId) => Promise.resolve(cloneFromMap(db.citySummaries, cityId)),
+    findCitySummariesByIds: (cityIds) =>
+      Promise.resolve(listCitySummariesByIdsInMemory(db, cityIds)),
     updateCitySessionIfActive: (cityId, sessionId, sessionAt) =>
       Promise.resolve(updateCitySessionIfActiveInMemory(db, cityId, sessionId, sessionAt)),
     updateCitySessionAt: (cityId, sessionAt) => {

@@ -14,10 +14,12 @@ import type {
 } from '../../modules/world/repository/world-repository';
 import {
   CLOUDBASE_MAX_LIMIT,
+  findDocsByIds,
   fromStoredDoc,
   getDatabase,
   getDocOrNull,
   isDuplicateKeyOrConflictError,
+  runWithTxRetries,
   toStoredDoc,
   type CloudbaseDatabase,
   type StoredDoc,
@@ -25,6 +27,7 @@ import {
 
 const BUNDLE_WRITE_BATCH_SIZE = 16;
 const MAX_TX_CONFLICT_RETRIES = 3;
+const MAX_ID_QUERY_BATCH = 100;
 
 async function findById<T extends { id: string }>(
   collection: string,
@@ -32,6 +35,13 @@ async function findById<T extends { id: string }>(
 ): Promise<T | null> {
   const doc = await getDocOrNull<StoredDoc<T>>(getDatabase().collection(collection).doc(id));
   return doc ? fromStoredDoc(doc) : null;
+}
+
+function findByIds<T extends { id: string }>(
+  collection: string,
+  ids: readonly string[],
+): Promise<T[]> {
+  return findDocsByIds<T>(getDatabase(), collection, ids);
 }
 
 async function listWhere<T extends { id: string }>(
@@ -311,6 +321,126 @@ async function saveSlotSummaryInCloudbase(
     .update({ data: { terrain_ready: true, ...summary } });
 }
 
+async function purgePlayerSlotsAndOffersInCloudbase(
+  db: CloudbaseDatabase,
+  playerId: string,
+): Promise<void> {
+  await Promise.all([
+    db
+      .collection('slot')
+      .where({ held_by: playerId })
+      .update({ data: { held_by: null, held_until: null, held_for: null } }),
+    db.collection('slot_offer').where({ player_id: playerId }).remove(),
+  ]);
+}
+
+async function deleteExpiredSlotOffersInCloudbase(
+  db: CloudbaseDatabase,
+  nowMs: number,
+  limit: number,
+): Promise<{ deleted: number; hasMore: boolean }> {
+  const maxBatch = Math.max(1, Math.min(MAX_ID_QUERY_BATCH, Math.trunc(limit)));
+  const found = await db
+    .collection('slot_offer')
+    .where({ expires_at: db.command.lte(nowMs) })
+    .field({ _id: true })
+    .limit(maxBatch)
+    .get<{ _id: string }>();
+  const ids = found.data.map((doc) => doc._id);
+  if (ids.length === 0) return { deleted: 0, hasMore: false };
+  const removed = await db
+    .collection('slot_offer')
+    .where({ _id: db.command.in(ids) })
+    .remove();
+  return { deleted: removed.stats?.removed ?? ids.length, hasMore: ids.length >= maxBatch };
+}
+
+async function clearExpiredSlotHoldsInCloudbase(
+  db: CloudbaseDatabase,
+  nowMs: number,
+  limit: number,
+): Promise<{ cleared: number; hasMore: boolean }> {
+  const _ = db.command;
+  const maxBatch = Math.max(1, Math.min(MAX_ID_QUERY_BATCH, Math.trunc(limit)));
+  const found = await db
+    .collection('slot')
+    .where({ held_until: _.and([_.neq(null), _.lte(nowMs)]) })
+    .field({ _id: true })
+    .limit(maxBatch)
+    .get<{ _id: string }>();
+  const ids = found.data.map((doc) => doc._id);
+  if (ids.length === 0) return { cleared: 0, hasMore: false };
+  const updated = await db
+    .collection('slot')
+    .where({ _id: _.in(ids), held_until: _.lte(nowMs) })
+    .update({ data: { held_by: null, held_until: null, held_for: null } });
+  return { cleared: updated.stats?.updated ?? ids.length, hasMore: ids.length >= maxBatch };
+}
+
+async function listOccupiedSlotsPaginatedInCloudbase(
+  db: CloudbaseDatabase,
+  limit: number,
+  afterId?: string,
+): Promise<SlotDoc[]> {
+  const _ = db.command;
+  const maxLimit = Math.max(1, Math.min(CLOUDBASE_MAX_LIMIT, Math.trunc(limit)));
+  const where: Record<string, unknown> = { city_id: _.neq(null) };
+  if (afterId !== undefined) where._id = _.gt(afterId);
+  const res = await db
+    .collection('slot')
+    .where(where)
+    .orderBy('_id', 'asc')
+    .limit(maxLimit)
+    .get<StoredDoc<SlotDoc>>();
+  return res.data.map(fromStoredDoc);
+}
+
+async function reconcileSlotStateInCloudbase(
+  db: CloudbaseDatabase,
+  input: { slotId: string; expectedCityId: string; release: boolean },
+): Promise<{ released: boolean }> {
+  return runWithTxRetries(() =>
+    db.runTransaction(async (tx) => {
+      const slot = await getDocOrNull<StoredDoc<SlotDoc>>(tx.collection('slot').doc(input.slotId));
+      if (slot?.city_id !== input.expectedCityId) return { released: false };
+      if (!input.release) {
+        if (slot.free) {
+          await tx
+            .collection('slot')
+            .doc(input.slotId)
+            .update({ data: { free: false } });
+        }
+        return { released: false };
+      }
+      await tx
+        .collection('slot')
+        .doc(input.slotId)
+        .update({
+          data: {
+            city_id: null,
+            free: true,
+            held_by: null,
+            held_until: null,
+            held_for: null,
+          },
+        });
+      const region = await getDocOrNull<StoredDoc<RegionDoc>>(
+        tx.collection('region').doc(slot.region_id),
+      );
+      if (region) {
+        const nextCount = Math.max(0, region.city_count - 1);
+        const nextState =
+          region.state === 'full' && nextCount < SLOTS_PER_REGION ? 'open' : region.state;
+        await tx
+          .collection('region')
+          .doc(slot.region_id)
+          .update({ data: { city_count: nextCount, state: nextState } });
+      }
+      return { released: true };
+    }),
+  );
+}
+
 function buildCloudbaseWorldSettlementMethods(): Pick<
   WorldRepository,
   | 'listCountries'
@@ -341,18 +471,43 @@ function buildCloudbaseWorldSettlementMethods(): Pick<
   };
 }
 
+function buildCloudbaseWorldMaintenanceMethods(): Pick<
+  WorldRepository,
+  | 'purgePlayerSlotsAndOffers'
+  | 'deleteExpiredSlotOffers'
+  | 'clearExpiredSlotHolds'
+  | 'listOccupiedSlotsPaginated'
+  | 'reconcileSlotState'
+> {
+  return {
+    purgePlayerSlotsAndOffers: (playerId) =>
+      purgePlayerSlotsAndOffersInCloudbase(getDatabase(), playerId),
+    deleteExpiredSlotOffers: (nowMs, limit) =>
+      deleteExpiredSlotOffersInCloudbase(getDatabase(), nowMs, limit),
+    clearExpiredSlotHolds: (nowMs, limit) =>
+      clearExpiredSlotHoldsInCloudbase(getDatabase(), nowMs, limit),
+    listOccupiedSlotsPaginated: (limit, afterId) =>
+      listOccupiedSlotsPaginatedInCloudbase(getDatabase(), limit, afterId),
+    reconcileSlotState: (input) => reconcileSlotStateInCloudbase(getDatabase(), input),
+  };
+}
+
 /** 微信云数据库版 world 仓储：大查询统一显式 limit(1000)，留位与地区计数使用 doc() 事务。 */
 export function createCloudbaseWorldRepository(): WorldRepository {
   return {
     ...buildCloudbaseWorldSettlementMethods(),
+    ...buildCloudbaseWorldMaintenanceMethods(),
     findCountryById: (id) => findById<CountryDoc>('country', id),
+    findCountriesByIds: (ids) => findByIds<CountryDoc>('country', ids),
     createCountryBundleIdempotent: (bundle) => createBundleInCloudbase(getDatabase(), bundle),
     findRegionById: (id) => findById<RegionDoc>('region', id),
+    findRegionsByIds: (ids) => findByIds<RegionDoc>('region', ids),
     listRegionsByCountry: async (countryId) =>
       (await listWhere<RegionDoc>('region', { country_id: countryId })).sort(
         (a, b) => a.seq - b.seq,
       ),
     findSlotById: (id) => findById<SlotDoc>('slot', id),
+    findSlotsByIds: (ids) => findByIds<SlotDoc>('slot', ids),
     listSlotsByRegion: async (regionId) =>
       (await listWhere<SlotDoc>('slot', { region_id: regionId })).sort((a, b) => a.seq - b.seq),
     findSlotsByCountryCoords: (countryId, coords) =>
@@ -383,15 +538,6 @@ export function createCloudbaseWorldRepository(): WorldRepository {
     async updateSlotOffer(offerId, patch) {
       await getDatabase().collection('slot_offer').doc(offerId).update({ data: patch });
     },
-    async findBorderPairsByIds(ids) {
-      if (ids.length === 0) return [];
-      const db = getDatabase();
-      const res = await db
-        .collection('border_pair')
-        .where({ _id: db.command.in(ids) })
-        .limit(CLOUDBASE_MAX_LIMIT)
-        .get<StoredDoc<WorldBorderPairView>>();
-      return res.data.map(fromStoredDoc);
-    },
+    findBorderPairsByIds: (ids) => findByIds<WorldBorderPairView>('border_pair', ids),
   };
 }

@@ -627,8 +627,9 @@ describe('激励视频与入账端到端集成（ad-e2e）', () => {
       ),
     ).toMatchObject({ ok: false, code: 'AD_LIMIT_REACHED' });
 
-    // 4. 关闭 ad_free_grant_enabled 后，end_city 仍可不限次执行并幂等入队 city_end
+    // 4. 关闭 ad_free_grant_enabled 后，end_city 仍可不限次执行（原子置 ending 并快速归档，可立刻开新城再结束），重复结束同一城报 CITY_ENDED
     server.setOpsSwitch('ad_free_grant_enabled', false);
+    let currentCityId = ctx.cityId;
     for (let i = 0; i < 3; i += 1) {
       const endData = mustOk(
         await server.call(
@@ -636,15 +637,48 @@ describe('激励视频与入账端到端集成（ad-e2e）', () => {
             action: 'ad.freeClaim',
             protocolVersion: PROTOCOL_VERSION,
             purpose: 'end_city',
-            cityId: ctx.cityId,
+            cityId: currentCityId,
           },
           openid,
         ),
         (d) => adFreeClaimResultSchema.parse(d),
       );
       expect(endData.cityEndEnqueued).toBe(true);
+      expect(server.database.jobs.has(`city_end_${currentCityId}`)).toBe(true);
+      expect(server.database.cities.get(currentCityId)?.status).toBe('history');
+
+      expect(
+        await server.call(
+          {
+            action: 'ad.freeClaim',
+            protocolVersion: PROTOCOL_VERSION,
+            purpose: 'end_city',
+            cityId: currentCityId,
+          },
+          openid,
+        ),
+      ).toMatchObject({ ok: false, code: 'CITY_ENDED' });
+
+      if (i < 2) {
+        const nextPreview = mustOk(
+          await server.call({ action: 'slot.preview', protocolVersion: PROTOCOL_VERSION }, openid),
+          (d) => slotPreviewResultSchema.parse(d),
+        );
+        const nextCity = mustOk(
+          await server.call(
+            {
+              action: 'city.create',
+              protocolVersion: PROTOCOL_VERSION,
+              slotId: nextPreview.current.slotId,
+              name: `续建城${String(i + 2)}`,
+            },
+            openid,
+          ),
+          (d) => cityCreateResultSchema.parse(d),
+        );
+        currentCityId = nextCity.city.cityId;
+      }
     }
-    expect(server.database.jobs.has(`city_end_${ctx.cityId}`)).toBe(true);
   });
 
   it('free_grant 直接加速未同步工地后，下一次 city.sync 工期核验顺利放行不回退；服务端已取消边界工地拒绝加速', async () => {

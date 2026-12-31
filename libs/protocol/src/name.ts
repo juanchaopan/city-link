@@ -325,3 +325,23 @@ export function buildFallbackCityName({
 export function pickDefaultAvatarId(playerId: string): number {
   return (hashString32(playerId) % SYSTEM_AVATARS.length) + 1;
 }
+
+const DEFAULT_SYSTEM_AVATAR: SystemAvatar = { id: 1, key: 'koala', name: '考拉' };
+
+/** 按头像编号（1..12）查找系统动物头像，越界时安全回退到 1 号头像（考拉）。 */
+export function getSystemAvatarById(avatarId: number): SystemAvatar {
+  if (Number.isInteger(avatarId) && avatarId >= 1 && avatarId <= SYSTEM_AVATARS.length) {
+    return SYSTEM_AVATARS[avatarId - 1] ?? DEFAULT_SYSTEM_AVATAR;
+  }
+  return DEFAULT_SYSTEM_AVATAR;
+}
+
+/** 城市名被判违规后的默认展示名：<头像动物名>的城市（如“考拉的城市”）。 */
+export function buildViolatedCityDisplayName(avatarId: number): string {
+  return `${getSystemAvatarById(avatarId).name}的城市`;
+}
+
+/** 玩家昵称被判违规后的默认展示名：<头像动物名>市长（如“考拉市长”）。 */
+export function buildViolatedNicknameDisplayName(avatarId: number): string {
+  return `${getSystemAvatarById(avatarId).name}市长`;
+}

@@ -1,5 +1,6 @@
 import { Container } from 'pixi.js';
 import type {
+  CityEndedScreenState,
   CityScreenState,
   PreviewScreenState,
   StartFlowState,
@@ -7,6 +8,7 @@ import type {
 } from '../game/start-flow';
 import type { Store } from '../game/store';
 import {
+  type CityEndedScreenView,
   type CityScreenView,
   createCityEndedScreen,
   createCityScreen,
@@ -75,6 +77,15 @@ export function canUpdateCityHudInPlace(
     prev.terrainError === next.terrainError &&
     prev.initialCamera === next.initialCamera
   );
+}
+
+/** 城市结束页同一城市异步更新快照、地形、原因或账号资料时原地更新，保留已打开的 J1/I3b/J2/J3/J4 叠层。 */
+export function canUpdateCityEndedInPlace(
+  prev: StartFlowState | null,
+  next: StartFlowState,
+): next is CityEndedScreenState {
+  if (prev?.screen !== 'city_ended' || next.screen !== 'city_ended') return false;
+  return prev.endedCity.cityId === next.endedCity.cityId;
 }
 
 function buildScreenView(
@@ -158,6 +169,8 @@ export function createRootView(
       (currentScreen as PreviewScreenView).updateState(next);
     } else if (currentScreen && canUpdateCityHudInPlace(lastState, next)) {
       (currentScreen as CityScreenView).updateHud(next);
+    } else if (currentScreen && canUpdateCityEndedInPlace(lastState, next)) {
+      (currentScreen as CityEndedScreenView).updateState(next);
     } else {
       if (currentScreen) {
         screenLayer.removeChild(currentScreen.view);

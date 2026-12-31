@@ -14,7 +14,8 @@
 - **进入城市**：先读 city。status 不是在用，城市已经结束：不补做，last_batch_result 的标记没做完的直接改成做完，返回“城市已结束”（`data-model.md` 第 10 节的错误码）；手机按 `game-design.md` 第 2 节和 `ui-map.md` 的 K1 出结束画面，不重试。还在用就看 last_batch_result 的标记：上一次同步盖章以后的写入没做完，就照它补做：补建离线记录和它的 credit、启动记下的“城市结束”任务、按当场确认的操作清单逐项重做（第 3 节“盖章以后中断”），不改标记；过路费、广告的执行、城市摘要和其余接口的重判不在这里做，等下一次同步（`data-model.md` 第 7 节“盖章以后中断”）。再生成 session_id 写进 city；响应带服务端时间、城市文档里手机要的字段、save_file 和 save_seq、sync_seq、city_inbox、还没计入的 credit、今天各用途还剩几次、配置版本。save_seq 比 sync_seq 落后时，手机走重建基线（`data-model.md` 第 7 节）。
 - **开新城**：取名先过内容安全，服务不可用时用默认名；写入的事务和“城市入住”任务见 `data-model.md` 第 8 节。另一台设备的事务失败后进入已经建好的那座。
 - **两台设备**：同步带 session_id，和 city.session_id 不一致就返回“会话过期”。
-- **注销**：player.status 改成注销中，启动 job_queue 的“注销”任务；删什么、按什么顺序见 `data-model.md` 第 8 节。
+- **改名与资料**：`city.rename` 校验 12 字素、内容安全与 30 天规则（首次改名、满 30 天或违规强制改名免费，违规改名不占 30 天间隔；30 天内单事务直扣 `city.money` 与已登记 `city.save_money`）；`account.updateProfile` 修改昵称（过内容安全）与 1..12 头像并同步 `city_snapshot.avatar_id`。
+- **注销**：`account.delete` 事务内立即置 `player.status = 'deleting'`、删除 `player_openid`、触发在用城结束并入队 `job_queue` 的 `account_delete` 任务分步清理并匿名化 `ad_grant`/`free_grant`；确认后立刻重进即为新玩家，详见 `data-model.md` 第 8 节与 `my-city-end-and-account.md`。
 - **管理和机器人**：没有 openid 的调用必须带 HMAC 签名（`data-model.md` 第 11 节）。
 
 ## 2. 位置分配（world）
@@ -93,4 +94,4 @@
   - 不看视频，钱不够就等税。
 - **数据**：机器人和真人用同一套表，靠 kind 区分。内测世界在正式发布前整体清空，国家从 1 重新生成。
 
-Last changed: #38 (2026-12-28)
+Last changed: #39 (2026-12-30)

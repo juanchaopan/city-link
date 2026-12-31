@@ -3,7 +3,12 @@ import type { ServerMailDoc } from '../../shared';
 
 /** job_queue 支持的分段任务种类。 */
 export type JobKind =
-  'open_region' | 'city_move_in' | 'prepare_country' | 'city_end' | 'daily_maintenance';
+  | 'open_region'
+  | 'city_move_in'
+  | 'prepare_country'
+  | 'city_end'
+  | 'account_delete'
+  | 'daily_maintenance';
 
 /** job_queue 任务状态。 */
 export type JobState = 'pending' | 'running' | 'done' | 'failed';
@@ -89,6 +94,7 @@ export interface NotifyQuotaRepository {
   }): Promise<NotifyQuotaDoc[]>;
   claimDailyQuotaTx(input: ClaimDailyQuotaInput): Promise<ClaimDailyQuotaResult>;
   zeroQuotaOnFailure(playerId: string, template: NotifyTemplate, nowMs: number): Promise<void>;
+  deleteByPlayer(playerId: string): Promise<number>;
 }
 
 /** job_queue 仓储接口。 */
@@ -102,6 +108,7 @@ export interface JobQueueRepository {
     excludeIds?: ReadonlySet<string>,
   ): Promise<JobDoc | null>;
   completeJob(jobId: string, owner: string, nowMs: number): Promise<void>;
+  completePendingJob?(jobId: string, nowMs: number): Promise<void>;
   rescheduleJob(
     jobId: string,
     owner: string,
@@ -150,4 +157,12 @@ export interface MailRepository {
     nowMs: number,
     noticeExpiresAt: number,
   ): Promise<string[]>;
+  deleteMailsByPlayerBatch(
+    playerId: string,
+    limit: number,
+  ): Promise<{ deleted: number; hasMore: boolean }>;
+  deleteExpiredMailsBatch(
+    nowMs: number,
+    limit: number,
+  ): Promise<{ deleted: number; hasMore: boolean }>;
 }

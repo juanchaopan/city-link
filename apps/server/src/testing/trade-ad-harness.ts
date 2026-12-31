@@ -14,9 +14,20 @@ export interface TradeAdContractHarness {
     status?: 'active' | 'ending' | 'history';
     syncSeq?: number;
     mailVersion?: number;
+    population?: number;
+    summaryPopulation?: number;
     /** 城市登记的最近一张离线记录；不给时城市文档里没有这个字段。 */
     lastOfflineClaimId?: string;
   }): void;
+  getCityEndSnapshot?(cityId: string): {
+    status: string;
+    syncSeq: number;
+    endReason: string | null;
+    endedAt: number | null;
+    endStep: number | undefined;
+    population: number | undefined;
+    summaryEnded: boolean | undefined;
+  } | null;
   seedRewardAndMail(params: {
     mailId: string;
     playerId: string;

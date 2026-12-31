@@ -291,6 +291,7 @@ function createBudgetIsolationOps(
         });
       },
       zeroQuotaOnFailure: () => Promise.resolve(),
+      deleteByPlayer: () => Promise.resolve(0),
     },
     subscribeSender: {
       isConfigured: () => true,
@@ -460,29 +461,44 @@ describe('服务端正确性审查修复 B 回归测试（#35）', () => {
     };
 
     // 模拟 TOCTOU：tick 读完 duePairs 后、进入 beginCityEndTransaction 前，玩家把端口接成 frozen
+    let flipped = false;
     const origEnqueue = server.app.ops.enqueueCityEndJob.bind(server.app.ops);
-    const enqueueSpy = vi
-      .spyOn(server.app.ops, 'enqueueCityEndJob')
-      .mockImplementation(async (cityId, reason) => {
-        const res = await origEnqueue(cityId, reason);
+    const enqueueSpy = vi.spyOn(server.app.ops, 'enqueueCityEndJob');
+    const origGetCity = server.database.cities.get.bind(server.database.cities);
+    const getSpy = vi.spyOn(server.database.cities, 'get').mockImplementation((key: string) => {
+      // beginCityEndInMemory 首次读取 b.cityId 前将端口翻为 frozen，精确复现宽限末秒 TOCTOU
+      if (!flipped && key === b.cityId) {
         const liveSide = getPortSideDoc(server, pairId, 'highway', sides.theirs);
-        liveSide.state = 'frozen';
-        liveSide.connect_finish = nowMs + 60_000;
-        liveSide.freeze_until = nowMs + HOUR_MS;
-        return res;
-      });
+        if (liveSide.state === 'running') {
+          flipped = true;
+          liveSide.state = 'frozen';
+          liveSide.connect_finish = nowMs + 60_000;
+          liveSide.freeze_until = nowMs + HOUR_MS;
+        }
+      }
+      return origGetCity(key);
+    });
 
     await server.runTick();
+    getSpy.mockRestore();
+
+    // 城市 b 必须仍然活跃，绝不能被误杀！且由于先校验事务后入队，未产生多余 city_end 任务
+    expect(flipped).toBe(true);
+    expect(server.database.cities.get(b.cityId)?.status).toBe('active');
+    expect(enqueueSpy).not.toHaveBeenCalled();
+    expect(server.database.jobs.has(`city_end_${b.cityId}`)).toBe(false);
     enqueueSpy.mockRestore();
 
-    // 城市 b 必须仍然活跃，绝不能被误杀！且已入队的 city_end 空任务安全结束（done）
+    // 即使存在历史遗留的活跃城 city_end 空任务，runTick 也安全将其标记 done 且不伤害活跃城
+    await origEnqueue(b.cityId, 'border_deadline');
+    await server.runTick();
     expect(server.database.cities.get(b.cityId)?.status).toBe('active');
     expect(server.database.jobs.get(`city_end_${b.cityId}`)?.state).toBe('done');
 
-    // 未来城市 b 真破产结束时，enqueueCityEndJob 必须重开该 done 任务并完成清理
+    // 未来城市 b 真破产结束时，先转 ending 再 enqueueCityEndJob 重开该 done 任务并完成清理
+    expect(await server.beginCityEnd(b.cityId, 'bankrupt')).toBe(true);
     await server.app.ops.enqueueCityEndJob(b.cityId, 'bankrupt');
     expect(server.database.jobs.get(`city_end_${b.cityId}`)?.state).toBe('pending');
-    expect(await server.beginCityEnd(b.cityId, 'bankrupt')).toBe(true);
     await server.runTick();
     expect(server.database.cities.get(b.cityId)?.status).toBe('history');
   });

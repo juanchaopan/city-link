@@ -176,6 +176,7 @@ export interface SyncController {
   hasPendingTaxChange(): boolean;
   recordLocalXpAccrual(xpDelta: number): void;
   applyExternalCredit(credit: PendingCredit, smooth?: boolean): number;
+  applyServerDirectMoneyDelta(delta: number, smooth?: boolean): void;
   setSyncPaused(paused: boolean): void;
   freezeDisplayMoney(money?: number): number;
   unfreezeDisplayMoney(options?: { readonly smooth?: boolean }): number;
@@ -1000,6 +1001,19 @@ function applyExternalCreditInRuntime(
   return added;
 }
 
+function applyServerDirectMoneyDeltaInRuntime(
+  rt: SyncControllerRuntime,
+  delta: number,
+  smooth = false,
+): void {
+  if (isControllerDisposed(rt)) return;
+  const intDelta = Math.trunc(delta);
+  if (intDelta === 0) return;
+  rt.smoother.applyDelta(intDelta, rt.now(), { smooth });
+  rt.saveManager.markDirty();
+  publishSnapshot(rt);
+}
+
 function recordLocalTaxAccrualInRuntime(
   rt: SyncControllerRuntime,
   delta: { readonly moneyDelta: number; readonly taxByClass: TaxByClass },
@@ -1491,6 +1505,9 @@ function createLocalAccrualActions(rt: SyncControllerRuntime) {
     },
     applyExternalCredit: (credit: PendingCredit, smooth?: boolean) =>
       applyExternalCreditInRuntime(rt, credit, smooth),
+    applyServerDirectMoneyDelta: (delta: number, smooth?: boolean) => {
+      applyServerDirectMoneyDeltaInRuntime(rt, delta, smooth);
+    },
   };
 }
 

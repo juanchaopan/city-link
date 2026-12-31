@@ -9,6 +9,7 @@ import type {
   BuildSyncSink,
 } from '../../game/build-controller';
 import type { CitySimSession, ReadonlyRoadRenderSnapshot } from '../../game/city-sim-bridge';
+import type { HelpPageId } from '../../game/help-catalog';
 import type { LevelController } from '../../game/level-controller';
 import type { RewardedAdController } from '../../game/rewarded-ad-controller';
 import type { CityScreenState, SatisfactionTier } from '../../game/start-flow';
@@ -52,6 +53,7 @@ export interface CityBuildHostCallbacks {
   readonly onSimSnapshotUpdated?: (snapshot: ReadonlyRoadRenderSnapshot) => void;
   readonly onTransportHubBuilt?: (hubKind: 'river_port' | 'rail_freight_station') => void;
   readonly onMoneyFloat?: (text: string) => void;
+  readonly onOpenHelp?: (pageId: HelpPageId) => void;
   readonly onOfflineGateChanged?: () => void;
 }
 

@@ -1,10 +1,13 @@
 import { CONFIG_VERSION } from '@city-link/sim';
 import {
+  buildViolatedCityDisplayName,
   MAX_SYNC_REQUEST_BYTES,
   MAX_SYNC_RESPONSE_BYTES,
   MIN_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
   REQUIRED_PRIVACY_VERSION,
+  type ActiveCityBootstrap,
+  type CityListResult,
   type CityNeighborsResult,
   type CitySyncResult,
 } from '@city-link/protocol';
@@ -16,7 +19,12 @@ import { AppError } from '../modules/shared';
 import type { TradeService } from '../modules/trade';
 import type { WorldService } from '../modules/world';
 import { createSlidingWindowRateLimiter } from './rate-limiter';
-import { createRouter, MAX_NEIGHBORS_RESPONSE_BYTES, type Services } from './router';
+import {
+  createRouter,
+  MAX_CITY_LIST_RESPONSE_BYTES,
+  MAX_NEIGHBORS_RESPONSE_BYTES,
+  type Services,
+} from './router';
 
 const caller = { openid: 'player-secret-openid', requestId: 'request-1' };
 
@@ -81,6 +89,9 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
       }),
     ),
     markMailsRead: vi.fn(() => Promise.resolve({ serverTime: 42, updatedIds: [], mailVersion: 1 })),
+    deleteMailsByPlayerBatch: vi.fn(() => Promise.resolve({ deleted: 0, hasMore: false })),
+    deleteExpiredMailsBatch: vi.fn(() => Promise.resolve({ deleted: 0, hasMore: false })),
+    deleteNotifyQuotasByPlayer: vi.fn(() => Promise.resolve(0)),
     subscribeNotifications: vi.fn(() =>
       Promise.resolve({ serverTime: 42, quotas: { borderDeadline: 1, bankruptDeadline: 0 } }),
     ),
@@ -89,12 +100,28 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
   const identity: IdentityService = {
     hashOpenid: (openid) => `hash_${openid}`,
     resolveOrCreatePlayer: () => Promise.resolve({ player: samplePlayer, serverTime: 42 }),
+    findPlayerByOpenid: () => Promise.resolve(samplePlayer),
     requireExistingPlayer: () => Promise.resolve(samplePlayer),
     findPlayerById: () => Promise.resolve(samplePlayer),
     findPlayersByIds: () => Promise.resolve([samplePlayer]),
     agreePrivacy: (_openid, version) =>
       Promise.resolve({ privacyVersion: version, agreedAt: 42, serverTime: 42 }),
+    updateProfile: vi.fn(() =>
+      Promise.resolve({
+        serverTime: 42,
+        nickname: '新昵称',
+        nameStatus: 'approved' as const,
+        avatarId: 6,
+      }),
+    ),
+    deleteAccount: vi.fn(() => Promise.resolve({ serverTime: 42, deleted: true as const })),
     checkText: () => Promise.resolve('pass'),
+    deleteOpenidMappingsByPlayerId: vi.fn(() => Promise.resolve(0)),
+    deletePlayerSocialRecords: vi.fn(() => Promise.resolve()),
+    deletePlayerById: vi.fn(() => Promise.resolve()),
+    listInactivePlayers: vi.fn(() => Promise.resolve([])),
+    listPlayersWithCityId: vi.fn(() => Promise.resolve([])),
+    reconcilePlayerCityId: vi.fn(() => Promise.resolve(false)),
   };
 
   const world: WorldService = {
@@ -113,7 +140,9 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     onCityEnded: vi.fn(() => Promise.resolve()),
     findGatewayBetweenSlots: vi.fn(() => Promise.resolve(null)),
     findSlotById: vi.fn(),
+    findSlotsByIds: vi.fn(() => Promise.resolve([])),
     getSlotContext: vi.fn(),
+    getSlotContextsByIds: vi.fn(() => Promise.resolve(new Map())),
     getAdjacentSlots: vi.fn(),
     getRegionNeighborSlots: vi.fn(() => Promise.resolve([])),
     listCountries: vi.fn(() => Promise.resolve([])),
@@ -125,6 +154,11 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     listSlotsByCountry: vi.fn(() => Promise.resolve([])),
     findRiverNetworkByCountry: vi.fn(() => Promise.resolve(null)),
     listGatewaysByCountry: vi.fn(() => Promise.resolve([])),
+    purgePlayerSlotsAndOffers: vi.fn(() => Promise.resolve()),
+    deleteExpiredSlotOffers: vi.fn(() => Promise.resolve({ deleted: 0, hasMore: false })),
+    clearExpiredSlotHolds: vi.fn(() => Promise.resolve({ cleared: 0, hasMore: false })),
+    listOccupiedSlotsPaginated: vi.fn(() => Promise.resolve([])),
+    reconcileSlotState: vi.fn(() => Promise.resolve({ released: false })),
   };
 
   const city: CityService = {
@@ -150,7 +184,42 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     runBorderDeadlinesTick: vi.fn(() =>
       Promise.resolve({ processedDeadlines: 0, resumeCompleted: true }),
     ),
-    runCityEnd: vi.fn(() => Promise.resolve()),
+    runCityEnd: vi.fn(() => Promise.resolve(true)),
+    runCityEndStep: vi.fn(() => Promise.resolve(true)),
+    runCityEndFastPath: vi.fn(() => Promise.resolve()),
+    prepareSlotActionForEndingCity: vi.fn(() => Promise.resolve('active' as const)),
+    listMyCities: vi.fn(() =>
+      Promise.resolve({ serverTime: 42, activeCity: null, historyCities: [] }),
+    ),
+    renameCity: vi.fn(() =>
+      Promise.resolve({
+        serverTime: 42,
+        cityId: 'p1_1',
+        name: '新城市',
+        nameStatus: 'approved' as const,
+        nameChangedAt: 42,
+        feeCharged: 0,
+        money: 1_000_000,
+      }),
+    ),
+    deleteHistoryCity: vi.fn(() =>
+      Promise.resolve({ serverTime: 42, cityId: 'p1_1', deleted: true as const }),
+    ),
+    purgeHistoryCityWithFiles: vi.fn(() => Promise.resolve(true)),
+    registerCityVisit: vi.fn(() =>
+      Promise.resolve({
+        serverTime: 42,
+        cityId: 'p1_1',
+        visitFile: 'visit/p1_1/1.bin.gz',
+        updated: true,
+      }),
+    ),
+    updateCitySnapshotAvatar: vi.fn(() => Promise.resolve()),
+    listCitiesByPlayer: vi.fn(() => Promise.resolve([])),
+    listHistoryCitiesByPlayers: vi.fn(() => Promise.resolve([])),
+    findCitiesByIds: vi.fn(() => Promise.resolve([])),
+    listBorderPairsPaginated: vi.fn(() => Promise.resolve([])),
+    reconcileBorderPairCities: vi.fn(() => Promise.resolve(false)),
     loadHourlyNotificationWork: vi.fn(),
     assertCityOwnership: vi.fn(),
     beginCityEnd: vi.fn(() => Promise.resolve(true)),
@@ -216,6 +285,12 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     runDailyMaintenanceTrade: vi.fn(() =>
       Promise.resolve({ completed: true, updatedCountries: 0, deletedRegionResults: 0 }),
     ),
+    deleteRewardsByPlayer: vi.fn(() => Promise.resolve(0)),
+    anonymizePlayerGrantsBatch: vi.fn(() =>
+      Promise.resolve({ anonymizedAdGrants: 0, anonymizedFreeGrants: 0, hasMore: false }),
+    ),
+    listOldCreditsBatch: vi.fn(() => Promise.resolve([])),
+    deleteCreditsByIds: vi.fn(() => Promise.resolve(0)),
   };
 
   return { ops, identity, world, city, trade, ...overrides };
@@ -1043,5 +1118,283 @@ describe('入口路由与滑窗限流、维护模式', () => {
       caller,
     );
     expect(selectRes).toMatchObject({ ok: true, data: { adRuntime: sampleAdRuntime } });
+  });
+
+  it('enter 返回 playerNameStatus/playerCityCount，路由 city.list/deleteHistory/registerVisit，且 slot.preview 对 ending 城推进或报 WORLD_PREPARING', async () => {
+    const services = createStubServices();
+    const listSpy = vi.spyOn(services.city, 'listMyCities');
+    const delSpy = vi.spyOn(services.city, 'deleteHistoryCity');
+    const visitSpy = vi.spyOn(services.city, 'registerCityVisit');
+    const handle = createRouter(services);
+
+    const enterRes = await handle({ action: 'enter', protocolVersion: PROTOCOL_VERSION }, caller);
+    expect(enterRes).toMatchObject({
+      ok: true,
+      data: { playerNameStatus: 'default', playerCityCount: 0 },
+    });
+
+    expect(
+      await handle({ action: 'city.list', protocolVersion: PROTOCOL_VERSION }, caller),
+    ).toMatchObject({ ok: true, data: { activeCity: null, historyCities: [] } });
+    expect(listSpy).toHaveBeenCalledWith(samplePlayer);
+
+    expect(
+      await handle(
+        { action: 'city.deleteHistory', protocolVersion: PROTOCOL_VERSION, cityId: 'p1_1' },
+        caller,
+      ),
+    ).toMatchObject({ ok: true, data: { cityId: 'p1_1', deleted: true } });
+    expect(delSpy).toHaveBeenCalledWith(samplePlayer, 'p1_1');
+
+    expect(
+      await handle(
+        {
+          action: 'city.registerVisit',
+          protocolVersion: PROTOCOL_VERSION,
+          cityId: 'p1_1',
+          visitFile: 'visit/p1_1/2.bin.gz',
+          syncSeq: 2,
+        },
+        caller,
+      ),
+    ).toMatchObject({ ok: true, data: { cityId: 'p1_1', updated: true } });
+    expect(visitSpy).toHaveBeenCalledWith(samplePlayer, {
+      cityId: 'p1_1',
+      visitFile: 'visit/p1_1/2.bin.gz',
+      syncSeq: 2,
+    });
+
+    // player.city_id 仍指向 ending 城市且推进后仍未清空 -> 返回 WORLD_PREPARING
+    const endingPlayer: PlayerDoc = { ...samplePlayer, city_id: 'p1_1' };
+    vi.spyOn(services.identity, 'requireExistingPlayer').mockResolvedValueOnce(endingPlayer);
+    vi.spyOn(services.city, 'prepareSlotActionForEndingCity').mockResolvedValueOnce('still_ending');
+    vi.spyOn(services.identity, 'findPlayerById').mockResolvedValueOnce(endingPlayer);
+    expect(
+      await handle({ action: 'slot.preview', protocolVersion: PROTOCOL_VERSION }, caller),
+    ).toEqual({ ok: false, code: 'WORLD_PREPARING', requestId: 'request-1' });
+  });
+
+  it('路由 city.rename、account.updateProfile 与 account.delete 到对应服务', async () => {
+    const services = createStubServices();
+    const renameSpy = vi.spyOn(services.city, 'renameCity');
+    const profileSpy = vi.spyOn(services.identity, 'updateProfile');
+    const deleteSpy = vi.spyOn(services.identity, 'deleteAccount');
+    const handle = createRouter(services);
+
+    expect(
+      await handle(
+        {
+          action: 'city.rename',
+          protocolVersion: PROTOCOL_VERSION,
+          cityId: 'p1_1',
+          name: '新城市',
+        },
+        caller,
+      ),
+    ).toMatchObject({ ok: true, data: { cityId: 'p1_1', name: '新城市', feeCharged: 0 } });
+    expect(renameSpy).toHaveBeenCalledWith({
+      player: samplePlayer,
+      openid: caller.openid,
+      cityId: 'p1_1',
+      name: '新城市',
+    });
+
+    expect(
+      await handle(
+        {
+          action: 'account.updateProfile',
+          protocolVersion: PROTOCOL_VERSION,
+          nickname: '新昵称',
+          avatarId: 6,
+        },
+        caller,
+      ),
+    ).toMatchObject({ ok: true, data: { nickname: '新昵称', avatarId: 6 } });
+    expect(profileSpy).toHaveBeenCalledWith({
+      player: samplePlayer,
+      openid: caller.openid,
+      nickname: '新昵称',
+      avatarId: 6,
+    });
+
+    expect(
+      await handle(
+        { action: 'account.delete', protocolVersion: PROTOCOL_VERSION, confirm: true },
+        caller,
+      ),
+    ).toMatchObject({ ok: true, data: { deleted: true } });
+    expect(deleteSpy).toHaveBeenCalledWith(caller.openid);
+  });
+
+  it('v13 协议兼容：enter / session.resume / city.create 自动将 violated 降级为 default 并掩码城市名，v14 原样保留', async () => {
+    const violatedPlayer: PlayerDoc = {
+      ...samplePlayer,
+      avatar_id: 5,
+      nickname: '违规昵称',
+      name_status: 'violated',
+      city_id: 'player-1_1',
+    };
+    const violatedCityBootstrap: ActiveCityBootstrap = {
+      cityId: 'player-1_1',
+      slotId: 'c_1_1_1',
+      regionId: 'c_1_1',
+      regionName: '北区',
+      countryId: 'c_1',
+      countryName: '华夏',
+      climate: 'temperate',
+      name: '违规城名',
+      nameStatus: 'violated',
+      level: 1,
+      xp: 0,
+      money: 100_000,
+      creditsApplied: 1,
+      pendingCredits: [],
+      protectedUntil: 1_000,
+      createdAt: 42,
+      clockOrigin: 0,
+      syncSeq: 0,
+      terrainFileId: 'terrain/c1/v1/c_1_1_1.bin.gz',
+      terrainCacheKey: 'c1_v1_c_1_1_1',
+      terrainVersion: 1,
+      slotX: 0,
+      slotY: 0,
+    };
+    const expectedMasked = buildViolatedCityDisplayName(5);
+
+    const services = createStubServices();
+    services.identity.resolveOrCreatePlayer = () =>
+      Promise.resolve({ player: violatedPlayer, serverTime: 42 });
+    services.identity.requireExistingPlayer = () => Promise.resolve(violatedPlayer);
+    services.city.enterCityBootstrap = () =>
+      Promise.resolve({
+        kind: 'active_city',
+        sessionId: 'sess-v13',
+        city: violatedCityBootstrap,
+      });
+    services.city.resumeSession = () =>
+      Promise.resolve({
+        serverTime: 42,
+        sessionId: 'sess-v13',
+        city: violatedCityBootstrap,
+        playerNameStatus: 'violated',
+      });
+    services.city.createCity = () =>
+      Promise.resolve({
+        serverTime: 42,
+        sessionId: 'sess-v13',
+        alreadyCreated: true,
+        usedDefaultName: false,
+        city: violatedCityBootstrap,
+      });
+    const handle = createRouter(services);
+
+    // v13 客户端：enter / session.resume / city.create 均不得出现 'violated'
+    const enterV13 = await handle({ action: 'enter', protocolVersion: 13 }, caller);
+    expect(enterV13).toMatchObject({
+      ok: true,
+      data: {
+        playerNameStatus: 'default',
+        city: { name: expectedMasked, nameStatus: 'default' },
+      },
+    });
+    const resumeV13 = await handle(
+      { action: 'session.resume', protocolVersion: 13, cityId: 'player-1_1', forceTakeover: true },
+      caller,
+    );
+    expect(resumeV13).toMatchObject({
+      ok: true,
+      data: {
+        playerNameStatus: 'default',
+        city: { name: expectedMasked, nameStatus: 'default' },
+      },
+    });
+    const createV13 = await handle(
+      { action: 'city.create', protocolVersion: 13, slotId: 'c_1_1_1', name: '青川' },
+      caller,
+    );
+    expect(createV13).toMatchObject({
+      ok: true,
+      data: {
+        city: { name: expectedMasked, nameStatus: 'default' },
+      },
+    });
+
+    // v14 客户端：完整保留 violated 状态
+    const enterV14 = await handle({ action: 'enter', protocolVersion: 14 }, caller);
+    expect(enterV14).toMatchObject({
+      ok: true,
+      data: {
+        playerNameStatus: 'violated',
+        city: { name: '违规城名', nameStatus: 'violated' },
+      },
+    });
+  });
+
+  it('city.list 回包超 256 KB 自动截断尾部较旧历史城，清空后仍超限时返回 INTERNAL', async () => {
+    const services = createStubServices();
+    const listSpy = vi.spyOn(services.city, 'listMyCities');
+    const handle = createRouter(services);
+
+    const longVisit = `cloud://env.bucket/visit/p1_1/${'9'.repeat(2_000)}.bin.gz`;
+    const oversizedList: CityListResult = {
+      serverTime: 42,
+      activeCity: null,
+      historyCities: Array.from({ length: 180 }, (_, idx) => ({
+        cityId: `h_${String(idx)}`,
+        name: `历史城${String(idx)}`,
+        nameStatus: 'approved' as const,
+        nameChangedAt: null,
+        level: 3,
+        population: 500 + idx,
+        regionName: '平原',
+        climate: 'temperate' as const,
+        terrainFileId: 'terrain/c1/v1/c_1_1_1.bin.gz',
+        terrainCacheKey: 'c1_v1_c_1_1_1',
+        terrainVersion: 1,
+        visitFile: longVisit,
+        endedAt: 100_000 - idx,
+        endReason: 'player_ended' as const,
+      })),
+    };
+    const rawBytes = new TextEncoder().encode(
+      JSON.stringify({ ok: true, data: oversizedList, requestId: caller.requestId }),
+    ).byteLength;
+    expect(rawBytes).toBeGreaterThan(MAX_CITY_LIST_RESPONSE_BYTES);
+    listSpy.mockResolvedValueOnce(oversizedList);
+
+    const cappedRes = await handle(
+      { action: 'city.list', protocolVersion: PROTOCOL_VERSION },
+      caller,
+    );
+    expect(cappedRes.ok).toBe(true);
+    if (!cappedRes.ok) return;
+    const finalBytes = new TextEncoder().encode(JSON.stringify(cappedRes)).byteLength;
+    expect(finalBytes).toBeLessThanOrEqual(MAX_CITY_LIST_RESPONSE_BYTES);
+    const data = cappedRes.data as CityListResult;
+    expect(data.historyCities.length).toBeGreaterThan(0);
+    expect(data.historyCities.length).toBeLessThan(oversizedList.historyCities.length);
+    expect(data.historyCities[0]?.cityId).toBe('h_0');
+
+    // 清空 historyCities 后 activeCity 本身仍超上限 -> 返回 INTERNAL
+    listSpy.mockResolvedValueOnce({
+      serverTime: 42,
+      activeCity: {
+        cityId: 'p1_1',
+        name: 'A',
+        nameStatus: 'approved',
+        nameChangedAt: null,
+        level: 1,
+        population: 0,
+        regionName: '平原',
+        climate: 'temperate',
+        terrainFileId: 't'.repeat(MAX_CITY_LIST_RESPONSE_BYTES),
+        terrainCacheKey: 'k1',
+        terrainVersion: 1,
+      },
+      historyCities: [],
+    });
+    await expect(
+      handle({ action: 'city.list', protocolVersion: PROTOCOL_VERSION }, caller),
+    ).resolves.toEqual({ ok: false, code: 'INTERNAL', requestId: 'request-1' });
   });
 });

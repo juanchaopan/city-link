@@ -2,6 +2,7 @@ import { AppError } from '../../modules/shared';
 import type {
   ClaimLevelRewardTxInput,
   ClaimLevelRewardTxResult,
+  CreditDoc,
   DeleteExpiredRegionResultsOutcome,
   ForeignMarketDoc,
   GrantCreditTxInput,
@@ -14,6 +15,7 @@ import type {
 } from '../../modules/trade/repository/trade-repository';
 import {
   cloneRecord,
+  compareByIdAsc,
   createMemoryDatabase,
   type MemoryDatabase,
   type StoredMemoryMailDoc,
@@ -393,6 +395,75 @@ function buildMemoryTradeAdMethods(
   };
 }
 
+function deleteRewardsByPlayerInMemory(db: MemoryDatabase, playerId: string): number {
+  let deleted = 0;
+  for (const [id, reward] of db.rewards.entries()) {
+    if (reward.player_id === playerId) {
+      db.rewards.delete(id);
+      deleted += 1;
+    }
+  }
+  return deleted;
+}
+
+function anonymizePlayerGrantsInMemory(
+  db: MemoryDatabase,
+  playerId: string,
+  limit: number,
+): { anonymizedAdGrants: number; anonymizedFreeGrants: number; hasMore: boolean } {
+  const maxBatch = Math.max(1, Math.trunc(limit));
+  let anonymizedAdGrants = 0;
+  let hasMoreAd = false;
+  for (const grant of db.adGrants.values()) {
+    if (grant.player_id !== playerId) continue;
+    if (anonymizedAdGrants >= maxBatch) {
+      hasMoreAd = true;
+      break;
+    }
+    grant.player_id = '';
+    anonymizedAdGrants += 1;
+  }
+
+  let anonymizedFreeGrants = 0;
+  let hasMoreFree = false;
+  for (const grant of db.freeGrants.values()) {
+    if (grant.player_id !== playerId) continue;
+    if (anonymizedFreeGrants >= maxBatch) {
+      hasMoreFree = true;
+      break;
+    }
+    grant.player_id = '';
+    anonymizedFreeGrants += 1;
+  }
+  return {
+    anonymizedAdGrants,
+    anonymizedFreeGrants,
+    hasMore: hasMoreAd || hasMoreFree,
+  };
+}
+
+function listOldCreditsBatchInMemory(
+  db: MemoryDatabase,
+  createdBeforeMs: number,
+  limit: number,
+  afterId?: string,
+): CreditDoc[] {
+  const maxBatch = Math.max(1, Math.trunc(limit));
+  return Array.from(db.credits.values())
+    .filter((c) => c.created_at <= createdBeforeMs && (afterId === undefined || c.id > afterId))
+    .sort(compareByIdAsc)
+    .slice(0, maxBatch)
+    .map(cloneRecord);
+}
+
+function deleteCreditsByIdsInMemory(db: MemoryDatabase, ids: readonly string[]): number {
+  let deleted = 0;
+  for (const id of ids) {
+    if (db.credits.delete(id)) deleted += 1;
+  }
+  return deleted;
+}
+
 /** 内存版 trade 仓储：支持防重连续序号入账、离线收益入账与收下、过路费入账、地区结算三集合、升级奖励与广告执行事务。 */
 export function createMemoryTradeRepository(
   db: MemoryDatabase = createMemoryDatabase(),
@@ -427,5 +498,12 @@ export function createMemoryTradeRepository(
     ...buildMemoryTradeAdMethods(db),
     ...buildMemoryTradeSettlementMethods(db),
     claimLevelRewardTransaction: (input) => Promise.resolve(claimLevelRewardInMemory(db, input)),
+    deleteRewardsByPlayer: (playerId) =>
+      Promise.resolve(deleteRewardsByPlayerInMemory(db, playerId)),
+    anonymizePlayerGrantsBatch: (playerId, limit) =>
+      Promise.resolve(anonymizePlayerGrantsInMemory(db, playerId, limit)),
+    listOldCreditsBatch: (createdBeforeMs, limit, afterId) =>
+      Promise.resolve(listOldCreditsBatchInMemory(db, createdBeforeMs, limit, afterId)),
+    deleteCreditsByIds: (ids) => Promise.resolve(deleteCreditsByIdsInMemory(db, ids)),
   };
 }

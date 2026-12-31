@@ -287,11 +287,69 @@ async function runCancelVerifiedAndReplayQueryTest(h: TradeAdContractHarness): P
   expect(await h.repo.findMailById('missing-mail')).toBeNull();
 }
 
+async function verifyFreeGrantEndCityContract(h: TradeAdContractHarness): Promise<void> {
+  h.seedPlayerAndCity({
+    playerId: 'p2',
+    cityId: 'p2_1',
+    syncSeq: 5,
+    population: 1_200,
+    summaryPopulation: 900,
+  });
+  const baseFree = {
+    purpose: 'end_city' as const,
+    cityId: 'p2_1',
+    targetId: 'p2_1',
+    gameDate: 1,
+  };
+  expect(
+    await h.repo.executeFreeGrantPurposeTransaction({
+      ...baseFree,
+      freeGrantId: 'free-end-bad',
+      playerId: 'p1',
+      nowMs: 7_000,
+    }),
+  ).toEqual({ status: 'invalid_target' });
+
+  const freeEnd = await h.repo.executeFreeGrantPurposeTransaction({
+    ...baseFree,
+    freeGrantId: 'free-end-1',
+    playerId: 'p2',
+    nowMs: 7_500,
+  });
+  expect(freeEnd).toEqual({ status: 'executed', cityEndEnqueued: true });
+  expect(h.getCityEndSnapshot?.('p2_1')).toMatchObject({
+    status: 'ending',
+    syncSeq: 6,
+    endReason: 'player_ended',
+    endedAt: 7_500,
+    endStep: 1,
+    population: 1_200,
+    summaryEnded: true,
+  });
+  expect(h.getJobState('city_end_p2_1')).toEqual({
+    state: 'pending',
+    payload: { cityId: 'p2_1', endReason: 'player_ended' },
+  });
+  expect(
+    await h.repo.executeFreeGrantPurposeTransaction({
+      ...baseFree,
+      freeGrantId: 'free-end-2',
+      playerId: 'p2',
+      nowMs: 8_000,
+    }),
+  ).toEqual({ status: 'city_ended' });
+}
+
 async function runAtomicEndCityAdGrantTest(h: TradeAdContractHarness): Promise<void> {
-  h.seedPlayerAndCity({ playerId: 'p1', cityId: 'p1_1' });
+  h.seedPlayerAndCity({
+    playerId: 'p1',
+    cityId: 'p1_1',
+    syncSeq: 3,
+    summaryPopulation: 850,
+  });
   await h.repo.createAdGrant(makePendingGrant({ id: 'end-1', purpose: 'end_city' }));
   await h.repo.createAdGrant(makePendingGrant({ id: 'end-2', purpose: 'end_city' }));
-  // end-1 已被作废为 cancelled -> 不得写 job_queue
+  // end-1 已被作废为 cancelled -> 不得写 job_queue 或改写 city 状态
   const skipped = await h.repo.executeAdGrantTransaction({
     adGrantId: 'end-1',
     cityId: 'p1_1',
@@ -303,8 +361,9 @@ async function runAtomicEndCityAdGrantTest(h: TradeAdContractHarness): Promise<v
   });
   expect(skipped.status).toBe('skipped');
   expect(h.getJobState('city_end_p1_1')).toBeNull();
+  expect(h.getCityEndSnapshot?.('p1_1')).toMatchObject({ status: 'active', syncSeq: 3 });
 
-  // end-2 在已有 done 任务时原子重开为 pending 并标记 executed
+  // end-2 在已有 done 任务时原子将 city 置 ending（sync_seq+1、end_step=1、冻结人口、summary.ended=true）并重开 job_queue
   h.seedDoneCityEndJob('p1_1');
   const executed = await h.repo.executeAdGrantTransaction({
     adGrantId: 'end-2',
@@ -317,10 +376,21 @@ async function runAtomicEndCityAdGrantTest(h: TradeAdContractHarness): Promise<v
   });
   expect(executed.status).toBe('executed');
   expect((await h.repo.findAdGrantById('end-2'))?.state).toBe('executed');
+  expect(h.getCityEndSnapshot?.('p1_1')).toMatchObject({
+    status: 'ending',
+    syncSeq: 4,
+    endReason: 'player_ended',
+    endedAt: 6_000,
+    endStep: 1,
+    population: 850,
+    summaryEnded: true,
+  });
   expect(h.getJobState('city_end_p1_1')).toEqual({
     state: 'pending',
     payload: { cityId: 'p1_1', endReason: 'player_ended' },
   });
+
+  await verifyFreeGrantEndCityContract(h);
 }
 
 /** Memory 与 CloudBase 双 trade 仓储共享契约测试集（覆盖激励视频、离线记录、配额并发与 7 类入账防重）。 */

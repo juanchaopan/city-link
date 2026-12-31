@@ -1,12 +1,26 @@
 import type {
+  BeginAccountDeleteTxInput,
+  BeginAccountDeleteTxResult,
   IdentityRepository,
+  ListInactivePlayersInput,
   NewPlayerRecord,
   PlayerDoc,
+  UpdatePlayerProfileInput,
 } from '../../modules/identity/repository/identity-repository';
-import { CLOUDBASE_MAX_LIMIT, getDatabase, isDuplicateKeyOrConflictError } from './db';
+import {
+  CLOUDBASE_MAX_LIMIT,
+  getDatabase,
+  getDocOrNull,
+  isCollectionNotExistError,
+  isDocumentNotFoundError,
+  isDuplicateKeyOrConflictError,
+  runWithTxRetries,
+  type CloudbaseDatabase,
+} from './db';
 
 const PLAYER_COLLECTION = 'player';
 const PLAYER_OPENID_COLLECTION = 'player_openid';
+const JOB_QUEUE_COLLECTION = 'job_queue';
 
 interface PlayerOpenidRecord {
   _id: string;
@@ -76,6 +90,204 @@ async function createPlayerTx(
   return { created: true, player: { ...player, levels_rewarded: [...player.levels_rewarded] } };
 }
 
+async function updatePlayerProfileInCloudbase(
+  db: CloudbaseDatabase,
+  input: UpdatePlayerProfileInput,
+): Promise<PlayerDoc | null> {
+  const patch: Record<string, unknown> = {};
+  if (input.nickname !== undefined) patch.nickname = input.nickname;
+  if (input.nameStatus !== undefined) patch.name_status = input.nameStatus;
+  if (input.avatarId !== undefined) patch.avatar_id = input.avatarId;
+
+  return runWithTxRetries(() =>
+    db.runTransaction(async (tx) => {
+      const current = await getDocOrNull<StoredPlayerRecord>(
+        tx.collection(PLAYER_COLLECTION).doc(input.playerId),
+      );
+      if (!current) return null;
+      if (Object.keys(patch).length > 0) {
+        await tx.collection(PLAYER_COLLECTION).doc(input.playerId).update({ data: patch });
+      }
+      return toPlayerDoc({
+        ...current,
+        ...(input.nickname !== undefined ? { nickname: input.nickname } : {}),
+        ...(input.nameStatus !== undefined ? { name_status: input.nameStatus } : {}),
+        ...(input.avatarId !== undefined ? { avatar_id: input.avatarId } : {}),
+      });
+    }),
+  );
+}
+
+async function removeDocIfExists(
+  docRef: ReturnType<ReturnType<CloudbaseDatabase['collection']>['doc']>,
+): Promise<void> {
+  try {
+    await docRef.remove();
+  } catch (error) {
+    if (!isDocumentNotFoundError(error)) throw error;
+  }
+}
+
+async function beginAccountDeleteInCloudbase(
+  db: CloudbaseDatabase,
+  input: BeginAccountDeleteTxInput,
+): Promise<BeginAccountDeleteTxResult> {
+  return runWithTxRetries(() =>
+    db.runTransaction(async (tx) => {
+      const player = await getDocOrNull<StoredPlayerRecord>(
+        tx.collection(PLAYER_COLLECTION).doc(input.playerId),
+      );
+      if (!player || player.status === 'deleting') {
+        return { began: false, cityId: null };
+      }
+      if (player.status !== 'active') {
+        return { began: false, cityId: null, reason: 'restricted' };
+      }
+      const mapping = await getDocOrNull<PlayerOpenidRecord>(
+        tx.collection(PLAYER_OPENID_COLLECTION).doc(input.openidHash),
+      );
+      if (mapping?.player_id === input.playerId) {
+        await removeDocIfExists(tx.collection(PLAYER_OPENID_COLLECTION).doc(input.openidHash));
+      }
+      await tx
+        .collection(PLAYER_COLLECTION)
+        .doc(input.playerId)
+        .update({ data: { status: 'deleting' } });
+
+      const jobId = `account_delete_${input.playerId}`;
+      const existingJob = await getDocOrNull<Record<string, unknown>>(
+        tx.collection(JOB_QUEUE_COLLECTION).doc(jobId),
+      );
+      if (!existingJob) {
+        await tx.collection(JOB_QUEUE_COLLECTION).add({
+          data: {
+            _id: jobId,
+            kind: 'account_delete',
+            key: input.playerId,
+            step: 0,
+            state: 'pending',
+            payload: { playerId: input.playerId, cursor: { phase: 'city_end' } },
+            lease_until: 0,
+            owner: null,
+            retries: 0,
+            updated_at: input.nowMs,
+          },
+        });
+      }
+      return { began: true, cityId: player.city_id ?? null };
+    }),
+  );
+}
+
+async function removeOptionalCollectionWhere(
+  db: CloudbaseDatabase,
+  collection: string,
+  where: Record<string, unknown>,
+): Promise<void> {
+  try {
+    await db.collection(collection).where(where).remove();
+  } catch (error) {
+    if (!isCollectionNotExistError(error)) throw error;
+  }
+}
+
+async function listInactivePlayersInCloudbase(
+  db: CloudbaseDatabase,
+  input: ListInactivePlayersInput,
+): Promise<PlayerDoc[]> {
+  const _ = db.command;
+  const maxLimit = Math.max(1, Math.min(CLOUDBASE_MAX_LIMIT, Math.trunc(input.limit)));
+  const where: Record<string, unknown> = {
+    status: 'active',
+    last_online_at: _.lte(input.lastOnlineAtLte),
+  };
+  if (input.requireActiveCity) {
+    where.city_id = _.neq(null);
+  }
+  if (input.afterId !== undefined) {
+    where._id = _.gt(input.afterId);
+  }
+  const res = await db
+    .collection(PLAYER_COLLECTION)
+    .where(where)
+    .orderBy('_id', 'asc')
+    .limit(maxLimit)
+    .get<StoredPlayerRecord>();
+  return res.data.map(toPlayerDoc);
+}
+
+async function listPlayersWithCityIdInCloudbase(
+  db: CloudbaseDatabase,
+  limit: number,
+  afterId?: string,
+): Promise<PlayerDoc[]> {
+  const _ = db.command;
+  const maxLimit = Math.max(1, Math.min(CLOUDBASE_MAX_LIMIT, Math.trunc(limit)));
+  const where: Record<string, unknown> = { city_id: _.neq(null) };
+  if (afterId !== undefined) where._id = _.gt(afterId);
+  const res = await db
+    .collection(PLAYER_COLLECTION)
+    .where(where)
+    .orderBy('_id', 'asc')
+    .limit(maxLimit)
+    .get<StoredPlayerRecord>();
+  return res.data.map(toPlayerDoc);
+}
+
+async function reconcilePlayerCityIdInCloudbase(
+  db: CloudbaseDatabase,
+  playerId: string,
+  expectedCityId: string | null,
+  nextCityId: string | null,
+): Promise<boolean> {
+  const res = await db
+    .collection(PLAYER_COLLECTION)
+    .where({ _id: playerId, city_id: expectedCityId })
+    .update({ data: { city_id: nextCityId } });
+  return (res.stats?.updated ?? 0) > 0;
+}
+
+function buildCloudbaseIdentityLifecycleMethods(): Pick<
+  IdentityRepository,
+  | 'updatePlayerProfile'
+  | 'beginAccountDeleteTransaction'
+  | 'deleteOpenidMappingsByPlayerId'
+  | 'deletePlayerSocialRecords'
+  | 'deletePlayerById'
+  | 'listInactivePlayers'
+  | 'listPlayersWithCityId'
+  | 'reconcilePlayerCityId'
+> {
+  return {
+    updatePlayerProfile: (input) => updatePlayerProfileInCloudbase(getDatabase(), input),
+    beginAccountDeleteTransaction: (input) => beginAccountDeleteInCloudbase(getDatabase(), input),
+    async deleteOpenidMappingsByPlayerId(playerId) {
+      const res = await getDatabase()
+        .collection(PLAYER_OPENID_COLLECTION)
+        .where({ player_id: playerId })
+        .remove();
+      return res.stats?.removed ?? 0;
+    },
+    async deletePlayerSocialRecords(playerId) {
+      const db = getDatabase();
+      await Promise.all([
+        removeOptionalCollectionWhere(db, 'friendship', { player_a: playerId }),
+        removeOptionalCollectionWhere(db, 'friendship', { player_b: playerId }),
+        removeOptionalCollectionWhere(db, 'invitation', { inviter_player_id: playerId }),
+        removeOptionalCollectionWhere(db, 'invitation', { used_by: playerId }),
+      ]);
+    },
+    async deletePlayerById(playerId) {
+      await getDatabase().collection(PLAYER_COLLECTION).where({ _id: playerId }).remove();
+    },
+    listInactivePlayers: (input) => listInactivePlayersInCloudbase(getDatabase(), input),
+    listPlayersWithCityId: (limit, afterId) =>
+      listPlayersWithCityIdInCloudbase(getDatabase(), limit, afterId),
+    reconcilePlayerCityId: (playerId, expectedCityId, nextCityId) =>
+      reconcilePlayerCityIdInCloudbase(getDatabase(), playerId, expectedCityId, nextCityId),
+  };
+}
+
 /** 微信云数据库版 identity 仓储：使用事务写入 player_openid 与 player 集合。 */
 export function createCloudbaseIdentityRepository(): IdentityRepository {
   return {
@@ -112,5 +324,6 @@ export function createCloudbaseIdentityRepository(): IdentityRepository {
         .doc(playerId)
         .update({ data: { privacy_version: version, privacy_agreed_at: agreedAt } });
     },
+    ...buildCloudbaseIdentityLifecycleMethods(),
   };
 }

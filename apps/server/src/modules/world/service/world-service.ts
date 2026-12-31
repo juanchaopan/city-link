@@ -114,7 +114,9 @@ export interface WorldService {
   onCityEnded(regionId: string): Promise<void>;
   findGatewayBetweenSlots(slotA: string, slotB: string): Promise<GatewayDoc | null>;
   findSlotById(slotId: string): Promise<SlotDoc | null>;
+  findSlotsByIds(slotIds: readonly string[]): Promise<SlotDoc[]>;
   getSlotContext(slotId: string): Promise<SlotContext | null>;
+  getSlotContextsByIds(slotIds: readonly string[]): Promise<Map<string, SlotContext>>;
   getAdjacentSlots(slotId: string): Promise<SlotDoc[]>;
   getRegionNeighborSlots(slotId: string): Promise<RegionNeighborSlot[]>;
   listCountries(): Promise<CountryDoc[]>;
@@ -130,6 +132,21 @@ export interface WorldService {
   listSlotsByCountry(countryId: string): Promise<SlotDoc[]>;
   findRiverNetworkByCountry(countryId: string): Promise<RiverNetworkDoc | null>;
   listGatewaysByCountry(countryId: string): Promise<GatewayDoc[]>;
+  purgePlayerSlotsAndOffers(playerId: string): Promise<void>;
+  deleteExpiredSlotOffers(
+    nowMs: number,
+    limit: number,
+  ): Promise<{ deleted: number; hasMore: boolean }>;
+  clearExpiredSlotHolds(
+    nowMs: number,
+    limit: number,
+  ): Promise<{ cleared: number; hasMore: boolean }>;
+  listOccupiedSlotsPaginated(limit: number, afterId?: string): Promise<SlotDoc[]>;
+  reconcileSlotState(input: {
+    slotId: string;
+    expectedCityId: string;
+    release: boolean;
+  }): Promise<{ released: boolean }>;
 }
 
 interface PreviewSelection {
@@ -496,6 +513,35 @@ async function loadSlotContext(
   return { slot, region, country };
 }
 
+async function loadSlotContextsByIds(
+  repository: WorldRepository,
+  slotIds: readonly string[],
+): Promise<Map<string, SlotContext>> {
+  const uniqueSlotIds = Array.from(new Set(slotIds));
+  if (uniqueSlotIds.length === 0) return new Map();
+  const slots = await repository.findSlotsByIds(uniqueSlotIds);
+  if (slots.length === 0) return new Map();
+
+  const regionIds = Array.from(new Set(slots.map((s) => s.region_id)));
+  const countryIds = Array.from(new Set(slots.map((s) => s.country_id)));
+  const [regions, countries] = await Promise.all([
+    repository.findRegionsByIds(regionIds),
+    repository.findCountriesByIds(countryIds),
+  ]);
+  const regionById = new Map<string, RegionDoc>(regions.map((r) => [r.id, r]));
+  const countryById = new Map<string, CountryDoc>(countries.map((c) => [c.id, c]));
+
+  const out = new Map<string, SlotContext>();
+  for (const slot of slots) {
+    const region = regionById.get(slot.region_id);
+    const country = countryById.get(slot.country_id);
+    if (region && country) {
+      out.set(slot.id, { slot, region, country });
+    }
+  }
+  return out;
+}
+
 function collectRegionNeighborCoords(
   slot: SlotDoc,
 ): { edge: EdgeDirection; gx: number; gy: number }[] {
@@ -596,7 +642,9 @@ function buildWorldQueryMethods(
   WorldService,
   | 'findGatewayBetweenSlots'
   | 'findSlotById'
+  | 'findSlotsByIds'
   | 'getSlotContext'
+  | 'getSlotContextsByIds'
   | 'getAdjacentSlots'
   | 'getRegionNeighborSlots'
   | 'listCountries'
@@ -608,12 +656,19 @@ function buildWorldQueryMethods(
   | 'listSlotsByCountry'
   | 'findRiverNetworkByCountry'
   | 'listGatewaysByCountry'
+  | 'purgePlayerSlotsAndOffers'
+  | 'deleteExpiredSlotOffers'
+  | 'clearExpiredSlotHolds'
+  | 'listOccupiedSlotsPaginated'
+  | 'reconcileSlotState'
 > {
   return {
     findGatewayBetweenSlots: (slotA, slotB) =>
       repository.findGatewayById(makeOrderedPairId(slotA, slotB)),
     findSlotById: (slotId) => repository.findSlotById(slotId),
+    findSlotsByIds: (slotIds) => repository.findSlotsByIds(slotIds),
     getSlotContext: (slotId) => loadSlotContext(repository, slotId),
+    getSlotContextsByIds: (slotIds) => loadSlotContextsByIds(repository, slotIds),
     async getAdjacentSlots(slotId) {
       const slot = await repository.findSlotById(slotId);
       if (!slot) return [];
@@ -631,6 +686,12 @@ function buildWorldQueryMethods(
     listSlotsByCountry: (countryId) => repository.listSlotsByCountry(countryId),
     findRiverNetworkByCountry: (countryId) => repository.findRiverNetworkByCountry(countryId),
     listGatewaysByCountry: (countryId) => repository.listGatewaysByCountry(countryId),
+    purgePlayerSlotsAndOffers: (playerId) => repository.purgePlayerSlotsAndOffers(playerId),
+    deleteExpiredSlotOffers: (nowMs, limit) => repository.deleteExpiredSlotOffers(nowMs, limit),
+    clearExpiredSlotHolds: (nowMs, limit) => repository.clearExpiredSlotHolds(nowMs, limit),
+    listOccupiedSlotsPaginated: (limit, afterId) =>
+      repository.listOccupiedSlotsPaginated(limit, afterId),
+    reconcileSlotState: (input) => repository.reconcileSlotState(input),
   };
 }
 

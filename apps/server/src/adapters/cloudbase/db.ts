@@ -30,6 +30,18 @@ const NOT_FOUND_PATTERNS = [
   'database_document_not_exist',
 ];
 
+const COLLECTION_NOT_EXIST_CODES = new Set<string>([
+  'DATABASE_COLLECTION_NOT_EXIST',
+  'COLLECTION_NOT_EXIST',
+  '-502005',
+]);
+
+const COLLECTION_NOT_EXIST_PATTERNS = [
+  'database collection not exists',
+  'collection not exist',
+  'database_collection_not_exist',
+];
+
 export interface CloudbaseQueryResult<T> {
   data: T[];
 }
@@ -67,6 +79,7 @@ export interface CloudbaseDocument {
   get<T>(): Promise<CloudbaseDocGetResult<T>>;
   update(options: CloudbaseWriteOptions): Promise<CloudbaseUpdateResult>;
   set(options: CloudbaseWriteOptions): Promise<unknown>;
+  remove(): Promise<CloudbaseRemoveResult>;
 }
 
 export interface CloudbaseTxCollection {
@@ -86,8 +99,10 @@ export interface CloudbaseTransaction {
 
 export interface CloudbaseCommand {
   gt(value: unknown): unknown;
+  gte(value: unknown): unknown;
   lt(value: unknown): unknown;
   lte(value: unknown): unknown;
+  neq(value: unknown): unknown;
   in(values: readonly unknown[]): unknown;
   inc(delta: number): unknown;
   and(conditions: readonly unknown[]): unknown;
@@ -155,6 +170,7 @@ function wrapTxCollection(
         get: () => document.get(),
         set: (options) => document.set(options),
         update: (options) => document.update(encode(options)),
+        remove: () => document.remove(),
       };
     },
     add: (options) => collection.add(options),
@@ -234,6 +250,13 @@ export function isDocumentNotFoundError(error: unknown): boolean {
   return NOT_FOUND_PATTERNS.some((pattern) => normalized.includes(pattern));
 }
 
+/** 判断集合尚未在云端创建导致的异常（供清理未来扩展集合时容错）。 */
+export function isCollectionNotExistError(error: unknown): boolean {
+  if (hasErrorCode(error, COLLECTION_NOT_EXIST_CODES)) return true;
+  const normalized = extractErrorText(error).toLowerCase();
+  return COLLECTION_NOT_EXIST_PATTERNS.some((pattern) => normalized.includes(pattern));
+}
+
 /** 云数据库集合中以 _id 为主键的文档形态。 */
 export type StoredDoc<T extends { id: string }> = Omit<T, 'id'> & { _id: string };
 
@@ -268,6 +291,8 @@ export async function runWithTxRetries<T>(
   throw new Error('事务重试耗尽');
 }
 
+const MAX_ID_QUERY_BATCH = 100;
+
 /** 安全按主键读取单个文档，不存在时返回 null。 */
 export async function getDocOrNull<T>(docRef: CloudbaseDocument): Promise<T | null> {
   try {
@@ -277,4 +302,27 @@ export async function getDocOrNull<T>(docRef: CloudbaseDocument): Promise<T | nu
     if (isDocumentNotFoundError(error)) return null;
     throw error;
   }
+}
+
+/** 分片去重批量按主键（`_id`）读取文档并还原为领域文档（`id`）。 */
+export async function findDocsByIds<T extends { id: string }>(
+  db: CloudbaseDatabase,
+  collection: string,
+  ids: readonly string[],
+): Promise<T[]> {
+  const uniqueIds = Array.from(new Set(ids));
+  if (uniqueIds.length === 0) return [];
+  const results: T[] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_ID_QUERY_BATCH) {
+    const batch = uniqueIds.slice(i, i + MAX_ID_QUERY_BATCH);
+    const res = await db
+      .collection(collection)
+      .where({ _id: db.command.in(batch) })
+      .limit(MAX_ID_QUERY_BATCH)
+      .get<StoredDoc<T>>();
+    for (const doc of res.data) {
+      results.push(fromStoredDoc(doc));
+    }
+  }
+  return results;
 }

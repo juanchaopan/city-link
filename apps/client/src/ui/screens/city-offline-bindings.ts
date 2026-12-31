@@ -81,12 +81,21 @@ function resolveBuildingScreenPoint(
   return rt.mapView.tileToScreen(cx, cy, false);
 }
 
+function hasBuildOverlayOrActiveMode(rt: CityScreenRuntime): boolean {
+  const host = rt.buildHost;
+  if (!host) return false;
+  return host.hasBlockingOverlay() || host.buildController.getMode() !== 'idle';
+}
+
 function computeHasBlockingUiOverlay(rt: CityScreenRuntime, overlayStack: OverlayStack): boolean {
-  if (overlayStack.hasPrimary() || overlayStack.hasFullScreen()) return true;
-  if (isAnyStandaloneViewOpen(rt) || rt.levelUpRitual !== null) return true;
-  if (rt.buildHost?.hasBlockingOverlay()) return true;
-  const buildMode = rt.buildHost?.buildController.getMode() ?? 'idle';
-  return buildMode !== 'idle';
+  return (
+    overlayStack.hasAnyOverlay() ||
+    Boolean(rt.myCityFlow?.isOpen()) ||
+    rt.s2Modal !== null ||
+    isAnyStandaloneViewOpen(rt) ||
+    rt.levelUpRitual !== null ||
+    hasBuildOverlayOrActiveMode(rt)
+  );
 }
 
 function reportGateState(obr: OfflineBindingsRuntime): void {

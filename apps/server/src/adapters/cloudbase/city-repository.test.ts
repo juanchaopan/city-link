@@ -27,7 +27,7 @@ function read(collection: string, id: string): FakeRecord | undefined {
 }
 
 function seedNewPlayer(playerId: string): void {
-  seed('player', playerId, { city_id: null, city_count: 0, nickname: '' });
+  seed('player', playerId, { status: 'active', city_id: null, city_count: 0, nickname: '' });
 }
 
 /** 玩家 `p1` 为开局留着的空位置。 */
@@ -887,5 +887,273 @@ describe('云开发 city 仓储', () => {
     // 次日 gameDate + 1 正常累加
     await repo.incrementCityTollPending('c1', 450, 6);
     expect(read('city_inbox', 'c1')).toMatchObject({ toll_pending: 2_150, toll_upto: 6 });
+  });
+
+  it('renameCityTransaction、updateCitySnapshotAvatar 与 border_pair 分页对账契约', async () => {
+    const repo = createCloudbaseCityRepository();
+    const { city } = makeCreateCityInput('p1', 'c_1_1_1');
+    seed('city', 'p1_1', {
+      ...city,
+      money: 1_000_000,
+      save_money: 1_000_000,
+      name: '旧城名',
+      name_status: 'approved',
+      name_changed_at: null,
+    });
+    seed('city_snapshot', 'p1_1', { ...sampleSnapshot(0), name: '旧城名', avatar_id: 2 });
+
+    const intervalMs = 30 * 86_400_000;
+    const fee = 500_000;
+
+    // 1. 首次改名免费（含事务冲突重试），同步改 city_snapshot.name
+    fake.failTransactions(1);
+    const first = await repo.renameCityTransaction({
+      cityId: 'p1_1',
+      playerId: 'p1',
+      name: '星湖市',
+      serverNow: 100_000,
+      freeIntervalMs: intervalMs,
+      renameFee: fee,
+    });
+    expect(first).toEqual({
+      status: 'renamed',
+      name: '星湖市',
+      nameStatus: 'approved',
+      nameChangedAt: 100_000,
+      feeCharged: 0,
+      money: 1_000_000,
+    });
+    expect(read('city_snapshot', 'p1_1')?.name).toBe('星湖市');
+
+    // 2. 30 天内收费直扣 city.money 与 city.save_money
+    const paid = await repo.renameCityTransaction({
+      cityId: 'p1_1',
+      playerId: 'p1',
+      name: '云栖市',
+      serverNow: 200_000,
+      freeIntervalMs: intervalMs,
+      renameFee: fee,
+    });
+    expect(paid).toMatchObject({ status: 'renamed', feeCharged: fee, money: 500_000 });
+    expect(read('city', 'p1_1')).toMatchObject({ money: 500_000, save_money: 500_000 });
+
+    // 3. 违规态改名免费且保留原 name_changed_at=200_000
+    seed('city', 'p1_1', { ...read('city', 'p1_1'), name_status: 'violated', money: 100 });
+    const violated = await repo.renameCityTransaction({
+      cityId: 'p1_1',
+      playerId: 'p1',
+      name: '清风市',
+      serverNow: 300_000,
+      freeIntervalMs: intervalMs,
+      renameFee: fee,
+    });
+    expect(violated).toEqual({
+      status: 'renamed',
+      name: '清风市',
+      nameStatus: 'approved',
+      nameChangedAt: 200_000,
+      feeCharged: 0,
+      money: 100,
+    });
+
+    // 4. 余额不足拒绝
+    expect(
+      await repo.renameCityTransaction({
+        cityId: 'p1_1',
+        playerId: 'p1',
+        name: '买不起',
+        serverNow: 350_000,
+        freeIntervalMs: intervalMs,
+        renameFee: fee,
+      }),
+    ).toEqual({ status: 'insufficient_money' });
+
+    // 5. updateCitySnapshotAvatar 与 border_pair 分页/条件对账
+    await repo.updateCitySnapshotAvatar('p1_1', 9);
+    expect(read('city_snapshot', 'p1_1')?.avatar_id).toBe(9);
+
+    seed('border_pair', 'bp_a', {
+      slot_a: 's1',
+      slot_b: 's2',
+      city_a: 'old',
+      city_b: null,
+      version: 1,
+      ports: {},
+    });
+    seed('border_pair', 'bp_b', {
+      slot_a: 's2',
+      slot_b: 's3',
+      city_a: null,
+      city_b: null,
+      version: 1,
+      ports: {},
+    });
+    const page1 = await repo.listBorderPairsPaginated(1);
+    expect(page1.map((p) => p.id)).toEqual(['bp_a']);
+    const page2 = await repo.listBorderPairsPaginated(1, 'bp_a');
+    expect(page2.map((p) => p.id)).toEqual(['bp_b']);
+    expect(await repo.reconcileBorderPairCities('bp_a', 99, 'new_a', null)).toBe(false);
+    expect(await repo.reconcileBorderPairCities('bp_a', 1, 'new_a', null)).toBe(true);
+    expect(read('border_pair', 'bp_a')).toMatchObject({
+      city_a: 'new_a',
+      city_b: null,
+      version: 2,
+    });
+  });
+
+  it('Batch A 修复契约：改名递增 sync_seq 与旧文档归一化、end_step 单调推进、purgeHistoryCityData 安全删除顺序与 listHistoryCitiesByPlayers 批量查询', async () => {
+    const repo = createCloudbaseCityRepository();
+    const { city } = makeCreateCityInput('p1', 'c_1_1_1');
+    const intervalMs = 30 * 86_400_000;
+    const fee = 500_000;
+
+    // 1. 缺 save_money 与 name_changed_at 的旧 CloudBase 文档：改名递增 sync_seq 且不写 NaN/undefined
+    const legacyCity: FakeRecord = {
+      ...city,
+      sync_seq: 3,
+      money: 1_000_000,
+      name: '旧城',
+      name_status: 'violated',
+    };
+    delete legacyCity.save_money;
+    delete legacyCity.name_changed_at;
+    seed('city', 'p1_1', legacyCity);
+
+    const violRes = await repo.renameCityTransaction({
+      cityId: 'p1_1',
+      playerId: 'p1',
+      name: '合规城',
+      serverNow: 100_000,
+      freeIntervalMs: intervalMs,
+      renameFee: fee,
+    });
+    expect(violRes).toEqual({
+      status: 'renamed',
+      name: '合规城',
+      nameStatus: 'approved',
+      nameChangedAt: null,
+      feeCharged: 0,
+      money: 1_000_000,
+    });
+    expect(read('city', 'p1_1')).toMatchObject({ sync_seq: 4, name_changed_at: null });
+    expect(read('city', 'p1_1')?.save_money).toBeUndefined();
+
+    // 首次正常免费改名 -> sync_seq=5，随后 30 天内收费改名 -> sync_seq=6 且不写 NaN save_money
+    await repo.renameCityTransaction({
+      cityId: 'p1_1',
+      playerId: 'p1',
+      name: '免费城',
+      serverNow: 200_000,
+      freeIntervalMs: intervalMs,
+      renameFee: fee,
+    });
+    expect(read('city', 'p1_1')).toMatchObject({ sync_seq: 5, name_changed_at: 200_000 });
+    const paidRes = await repo.renameCityTransaction({
+      cityId: 'p1_1',
+      playerId: 'p1',
+      name: '付费城',
+      serverNow: 250_000,
+      freeIntervalMs: intervalMs,
+      renameFee: fee,
+    });
+    expect(paidRes).toMatchObject({ status: 'renamed', feeCharged: fee, money: 500_000 });
+    expect(read('city', 'p1_1')).toMatchObject({ sync_seq: 6, money: 500_000 });
+    expect(read('city', 'p1_1')?.save_money).toBeUndefined();
+
+    // 2. updateCityEndProgress：缺 end_step 文档可推进到 2，且已到 4 时绝不被 2 回退
+    seed('city', 'p_end_1', { ...city, status: 'ending' });
+    delete read('city', 'p_end_1')?.end_step;
+    await repo.updateCityEndProgress('p_end_1', { end_step: 2 });
+    expect(read('city', 'p_end_1')?.end_step).toBe(2);
+    await repo.updateCityEndProgress('p_end_1', { end_step: 4 });
+    await repo.updateCityEndProgress('p_end_1', { end_step: 2 });
+    expect(read('city', 'p_end_1')?.end_step).toBe(4);
+
+    // 3. listHistoryCitiesByPlayers 使用单次 _.in + status:'history' 过滤
+    seed('city', 'h_p1', { ...city, id: 'h_p1', player_id: 'hp1', status: 'history' });
+    seed('city', 'a_p1', { ...city, id: 'a_p1', player_id: 'hp1', status: 'active' });
+    seed('city', 'h_p2', { ...city, id: 'h_p2', player_id: 'hp2', status: 'history' });
+    const whereCalls: FakeRecord[] = [];
+    fake.onCall = ({ op, collection, where }) => {
+      if (op === 'query' && collection === 'city' && where) whereCalls.push(where);
+    };
+    const histList = await repo.listHistoryCitiesByPlayers(['hp1', 'hp2', 'hp1']);
+    expect(histList.map((c) => c.id).sort()).toEqual(['h_p1', 'h_p2']);
+    expect(whereCalls).toEqual([{ player_id: { $in: ['hp1', 'hp2'] }, status: 'history' }]);
+
+    // 4. purgeHistoryCityData 先删子集合，子集合失败时保留 city 主文档供重试；成功时最后删 city 主文档
+    seed('city_summary', 'h_p1', { city_id: 'h_p1' });
+    seed('sync_audit', 'h_p1_1', { city_id: 'h_p1' });
+    let failOnce = true;
+    const removedCollections: string[] = [];
+    fake.onCall = ({ op, collection }) => {
+      if (op !== 'remove') return;
+      if (failOnce && collection === 'sync_audit') {
+        failOnce = false;
+        throw new Error('transient remove error');
+      }
+      removedCollections.push(collection);
+    };
+    await expect(repo.purgeHistoryCityData('h_p1')).rejects.toThrow('transient remove error');
+    expect(read('city', 'h_p1')).toBeDefined();
+
+    removedCollections.length = 0;
+    expect(await repo.purgeHistoryCityData('h_p1')).toBe(true);
+    expect(removedCollections[removedCollections.length - 1]).toBe('city');
+    expect(read('city', 'h_p1')).toBeUndefined();
+    fake.onCall = null;
+  });
+
+  it('复查与安全加固：renameCityTransaction 拦截已盖章待结束窗口；listCitiesByPlayer 与 listHistoryCitiesByPlayers 超过 1000 条自动游标翻页', async () => {
+    const repo = createCloudbaseCityRepository();
+    const { city } = makeCreateCityInput('p1', 'c_1_1_1');
+
+    // 1. status 仍为 active 但 last_batch_result.cityEndReason='bankrupt' -> 拒绝改名并保持字段不变
+    seed('city', 'p_ending_win', {
+      ...city,
+      id: 'p_ending_win',
+      player_id: 'p1',
+      status: 'active',
+      name: '破产窗口城',
+      money: 800_000,
+      save_money: 800_000,
+      sync_seq: 4,
+      last_batch_result: makeBatchResult(4, { cityEndReason: 'bankrupt' }),
+    });
+    expect(
+      await repo.renameCityTransaction({
+        cityId: 'p_ending_win',
+        playerId: 'p1',
+        name: '非法改名',
+        serverNow: 100_000,
+        freeIntervalMs: 30 * 86_400_000,
+        renameFee: 500_000,
+      }),
+    ).toEqual({ status: 'city_ended' });
+    expect(read('city', 'p_ending_win')).toMatchObject({
+      name: '破产窗口城',
+      money: 800_000,
+      save_money: 800_000,
+      sync_seq: 4,
+    });
+
+    // 2. 超过 1000 条历史城：listCitiesByPlayer 与 listHistoryCitiesByPlayers 均按 _id 游标完整翻页返回 1050 条
+    for (let i = 0; i < 1_050; i += 1) {
+      const id = `many_city_${String(i).padStart(4, '0')}`;
+      seed('city', id, {
+        ...city,
+        id,
+        player_id: 'p_many',
+        status: 'history',
+        ended_at: 1_700_000_000_000 + i,
+      });
+    }
+    const byPlayer = await repo.listCitiesByPlayer('p_many');
+    expect(byPlayer).toHaveLength(1_050);
+    expect(new Set(byPlayer.map((c) => c.id)).size).toBe(1_050);
+
+    const byPlayers = await repo.listHistoryCitiesByPlayers(['p_many']);
+    expect(byPlayers).toHaveLength(1_050);
+    expect(new Set(byPlayers.map((c) => c.id)).size).toBe(1_050);
   });
 });

@@ -25,7 +25,7 @@
 - **慢慢变化的值**：存当前值和上次更新的游戏时间。离线补算先按游戏日推进，再按小时细算最后 1 个游戏日；按日推进时满意度和售出率冻结在离开那一刻，交通用存档里的结果。补算不记税、维护费和经验，这三样只按离线记录算（见 `game-design.md` 第 12 节）。
 - **随机结果写进存档**：楼长在哪、长哪一类、哪个品种、哪套造型，用“城市种子 + 楼的编号 + 第几次生长”算出后存下来，换手机和别人参观时都一样。`libs/sim` 里服务端要复算的规则只用整数和定点数，不用 Math.sin、pow 这类浮点函数，也不用 random 和 Date（lint 禁用），并有跨引擎的金标准测试。
 - **规则数值放配置**：分区目录、楼的尺寸表、奖励建筑的修正和占地、价格、门槛、半径、费率、折扣、经验换算比例、新居民学历比例、视频资金的小时数、保护期长度、接口最小间距、离线门槛、滑动平均的半衰期都在 `libs/sim` 的配置表里（Q-006），两端读同一份；存档只存配置版本号。服务端同时支持当前和上一版配置，更旧的拒绝并提示更新。
-- **资金由手机写**：给玩家的钱由服务端往统一的入账表里写记录；只有离线维护费由服务端在结离线段时直接从资金里扣（第 7 节第 6 步）。每座城市的入账记录按 seq 递增编号，手机按 seq 顺序计入，同步时回报计入到哪一条。服务端截断时返回调整量，手机当作一笔更正计入。
+- **资金由手机写**：给玩家的钱由服务端往统一的入账表里写记录；只有离线维护费由服务端在结离线段时直接从资金里扣（第 7 节第 6 步），以及 30 天内付费改名费由服务端在 `city.rename` 事务里直接扣（ADR-0026）。每座城市的入账记录按 seq 递增编号，手机按 seq 顺序计入，同步时回报计入到哪一条。服务端截断时返回调整量，手机当作一笔更正计入。
 - **同步只传变化**：在线时每 2 分钟同步一次操作日志、变了的楼、分区、道路和设施、城市摘要、资金和经验的变化（REQ-022），间隔在运营配置里。别人看到的是最近一次同步的样子。修到边界、接邻居线头、拆边界段、撤销线头这几种操作要联网，和一次同步合成一个请求，由服务端当场确认。完整存档有改动时每 5 个现实分钟上传一次，退后台和当场确认的操作之后也传。
 - **时间以服务端为准**：进入和同步的响应带服务端时间，手机算偏移，再用单调时钟往前走。“天”是现实中的一天，按北京时间计；按游戏日计的字段在名字里带 game。金额用整数（分）。
 - **世界数据都带 country_id**。内测世界在正式发布前整体清空，国家从 1 重新生成，内测玩家的城市不保留；清空就是按国家删。
@@ -58,7 +58,7 @@ erDiagram
 
 | 表 | 主要字段 | 说明 |
 |---|---|---|
-| player | id、kind、nickname、avatar_id、name_status、privacy_version、privacy_agreed_at、created_at、last_online_at、status、city_id、city_count、levels_rewarded、guide_connect_done | id 自动编号；kind：真人、机器人，统计和费用报表排除机器人；avatar_id 是系统动物头像（1..12）；nickname 默认城市名，name_status：待审、通过、默认名；privacy_version 和 privacy_agreed_at 记同意过的隐私指引版本与时间，版本升级后重弹 L2；last_online_at 按玩家记，北京时间日期变了才写，30 天规则和历史城市的 180 天规则看它；status：正常、受限（异常账号不参与贸易）、注销中；city_id 是正在经营的城市，没有时为空；levels_rewarded 记这个玩家领过哪几级的升级奖励，开新城不清；guide_connect_done 记“去接上”的一步引导做过没有，按玩家只做一次 |
+| player | id、kind、nickname、avatar_id、name_status、privacy_version、privacy_agreed_at、created_at、last_online_at、status、city_id、city_count、levels_rewarded、guide_connect_done | id 自动编号；kind：真人、机器人，统计和费用报表排除机器人；avatar_id 是系统动物头像（1..12）；nickname 默认城市名，name_status：待审、通过、默认名、违规（violated）；privacy_version 和 privacy_agreed_at 记同意过的隐私指引版本与时间，版本升级后重弹 L2；last_online_at 按玩家记，北京时间日期变了才写，30 天规则和历史城市的 180 天规则看它；status：正常、受限（异常账号不参与贸易）、注销中；city_id 是正在经营的城市，没有时为空；levels_rewarded 记这个玩家领过哪几级的升级奖励，开新城不清；guide_connect_done 记“去接上”的一步引导做过没有，按玩家只做一次 |
 | player_openid | id、player_id | _id 是 openid 加盐的哈希，openid 明文不存、不发给客户端（定时发订阅通知仅在 `wx_notify_quota.openid_enc` 暂存 AES-256-GCM 密文，额度用完即清空，见第 13 节与 ADR-0022）；进入游戏时按它找玩家，没有就在一个事务里建 player 和它，两台设备同时第一次进入时撞 _id 的一方改为重读；注销时删掉，再来就是新玩家 |
 | city | 见下表 | 一座城市一条记录；一个玩家同一时刻只有一座 status 是在用，其余是历史城市 |
 | slot_offer | id、player_id、slot_id、offered_at、expires_at、via_ad_grant_id、chosen | 开局和换位置时给玩家看过的位置。开局分配：按 (free, order_key) 取前 10 条，跳过别人有效的留位，取第一个；换位置：从顺序最前面的约 4 个空位里按 terrain_score 加权抽（开新城不加权）。开局分到的和换出来的都写 slot.held_by 留 30 分钟，只留最近 3 个，算进每人 3 个留位的上限；玩家可以免费切回这几个里还留着的。挑中时对 slot.city_id 做条件更新，已被占就自动免费换成下一个空位 |
@@ -75,7 +75,7 @@ city 的字段：
 | session_id、session_at | 当前打开这座城市的设备会话；进入时拿会话，带旧会话的同步被拒绝 |
 | config_version、schema_version、sync_seq、last_sync_at、last_batch_id、last_batch_result | 规则配置版本、存档格式版本、同步序号、最后一次同步的服务端时间（离线记录从它算起）、最后处理的同步批次号；last_batch_result 记下那次盖章的结果和盖章以后要补的东西：新 sync_seq、调整量、这次要建的离线记录（offline_claim 的 _id 和建这条记录要的全部字段）、要启动的“城市结束”任务的 kind_key、这次请求里当场确认的操作清单（每一项的种类、接口、方案或目标状态、当场的结果，见第 7 节），和一个标记，写明盖章以后的写入做完没有；清单以外的接口状态、过路费和城市摘要不记。进入游戏和每一次同步都先看这个标记，补做什么见第 7 节“盖章以后中断”；手机带同一批次重发时按它返回上次的结果，当场确认的操作按清单原样回复 |
 | save_file、save_seq、saved_at、save_hash、save_money | 完整存档在云存储里的位置和对应的同步序号；存档头写 save_seq、config_version、schema_version、credits_applied、money、sim_time；手机上传存档后，下一次同步报存档的哈希和资金，服务端记进 save_hash 和 save_money，重建基线只认它们 |
-| visit_file | 参观快照在云存储里的位置；历史城市用结束那一刻的 |
+| visit_file、population | 参观快照（`CTVS v1`，路径 `visit/<city_id>/<sync_seq>.bin.gz`）在云存储里的位置；历史城市保留结束那一刻的快照与冻结的 `population` 供 K1/J1 展示 |
 | verified_file、verified_version | 已核数据文件的位置和格式版本，文件名带同步序号；见第 7 节 |
 | name、name_status、name_changed_at | 内容安全状态和改名 30 天规则；开新城时取名卡片先填上一座历史城市的 name |
 | tax_by_class、budget_by_service | 四类税率（低、正常、高）和四项预算（低、正常、高），服务端核税和支出时要读 |
@@ -227,7 +227,7 @@ building 的字段：
   6. city.status 改成历史。
 - 结束的城市成为历史城市：保留 city 记录和参观快照，玩家自己和好友都能看；缩略图由手机用参观快照当场画，不存图片。
 - 玩家永久删除、或玩家 180 天没上线时，city 记录和快照一起删掉。保留期见 REQ-024。
-- **注销**：player.status 置注销中，job_queue 的“注销”任务分步接力：先走“城市结束”任务；再删历史城市的 city、快照、信、两边好友关系、邀请、留位、slot_offer、订阅次数、sync_audit、player_openid；ad_grant、free_grant 去掉 player_id；最后删 player。
+- **注销**：`account.delete` 在事务内立即将 `player.status` 置注销中、立即删除 `player_openid` 映射（确认后重进即为新玩家，不设撤回期）、置在用城进入结束中并入队 `job_queue` 的“注销”任务分步接力：先走完“城市结束”任务；再删历史城市的 city、快照、信、两边好友关系、邀请、留位、slot_offer、订阅次数、sync_audit；ad_grant、free_grant 去掉 player_id；最后删 player（ADR-0026）。
 - 每天的维护任务对账一次：city 和 slot 互相指向、player.city_id 指向的城市是在用的、border_pair 的 city 字段和 slot 一致，不一致以 slot 为准修正。
 
 ## 9. 边界接口和货运（服务端）
@@ -446,4 +446,4 @@ building 的字段：
 | sync_audit | `city_id_game_date` | |
 | ops_switch | `key` | |
 
-Last changed: #38 (2026-12-28)
+Last changed: #39 (2026-12-30)

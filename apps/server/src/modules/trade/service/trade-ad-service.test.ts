@@ -552,9 +552,40 @@ describe('激励视频业务服务（trade-ad-service）', () => {
     ).rejects.toMatchObject({ code: 'AD_DISABLED' });
 
     const end1 = await rig.trade.freeClaimAd({ player: rig.player, purpose: 'end_city' });
-    const end2 = await rig.trade.freeClaimAd({ player: rig.player, purpose: 'end_city' });
     expect(end1.cityEndEnqueued).toBe(true);
+    expect(rig.db.cities.get('p1_1')).toMatchObject({
+      status: 'ending',
+      end_reason: 'player_ended',
+      end_step: 1,
+    });
+    expect(rig.db.jobs.get('city_end_p1_1')).toMatchObject({
+      state: 'pending',
+      payload: { cityId: 'p1_1', endReason: 'player_ended' },
+    });
+    // 同一已结束城再次调用返回 CITY_ENDED，但新开第二座活跃城在 freeGrantEnabled=false 时仍不限次放行
+    await expect(
+      rig.trade.freeClaimAd({ player: rig.player, purpose: 'end_city' }),
+    ).rejects.toMatchObject({ code: 'CITY_ENDED' });
+
+    rig.db.cities.set('p1_2', {
+      id: 'p1_2',
+      player_id: 'p1',
+      status: 'active',
+      sync_seq: 0,
+    } as CityDoc);
+    rig.spies.getCityAdInfo.mockImplementation((cityId: string) => {
+      if (cityId === 'p1_2') {
+        return Promise.resolve({ ...rig.cityInfo, id: 'p1_2', status: 'active' });
+      }
+      return Promise.resolve(cityId === rig.cityInfo.id ? { ...rig.cityInfo } : null);
+    });
+    const end2 = await rig.trade.freeClaimAd({
+      player: { ...rig.player, city_id: 'p1_2' },
+      purpose: 'end_city',
+      cityId: 'p1_2',
+    });
     expect(end2.cityEndEnqueued).toBe(true);
+    expect(rig.db.cities.get('p1_2')).toMatchObject({ status: 'ending', end_step: 1 });
 
     // disabledPurposes 拦截包括 end_city 在内的触点
     rig.state.disabledPurposes = ['end_city', 'video_money'];

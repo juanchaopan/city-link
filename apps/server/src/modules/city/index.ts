@@ -22,6 +22,8 @@ export type {
   LastBatchImmediateOpRecord,
   LastBatchResult,
   MailDoc,
+  RenameCityTxInput,
+  RenameCityTxResult,
   RunningPortRef,
   StampCitySyncInput,
   SyncAuditDelta,

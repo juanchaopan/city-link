@@ -55,7 +55,8 @@ function createLinkButton(label: string, onPress: () => void): ButtonContainer {
   return btn;
 }
 
-function createDocumentModal(
+/** 打开合规正文弹窗（《用户隐私保护指引》或《用户协议》），供 L2 与 J3 账号页共用。 */
+export function createDocumentModal(
   metrics: UiLayoutMetrics,
   kind: PrivacyDocumentKind,
   onClose: () => void,

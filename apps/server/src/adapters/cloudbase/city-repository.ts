@@ -23,6 +23,18 @@ import { AppError, isCityEndedOrEnding, type ServerMailDoc } from '../../modules
 import type { RewardDoc } from '../../modules/trade/repository/trade-repository';
 import type { SlotDoc } from '../../modules/world/repository/world-repository';
 import {
+  findCitySummariesByIdsInCloudbase,
+  findCitySummaryInCloudbase,
+  listBorderPairsPaginatedInCloudbase,
+  markCitySummaryEndedInCloudbase,
+  purgeHistoryCityDataInCloudbase,
+  reconcileBorderPairCitiesInCloudbase,
+  registerCityVisitSnapshotInCloudbase,
+  renameCityInCloudbase,
+  updateCityEndProgressInCloudbase,
+  updateCitySnapshotAvatarInCloudbase,
+} from './city-lifecycle-tx';
+import {
   applyBorderPairMutationInCloudbase,
   beginCityEndInCloudbase,
   cancelBorderConstructionInCloudbase,
@@ -167,6 +179,9 @@ async function executeSingleCreateCityTx(
       tx.collection('player').doc(input.playerId),
     );
     if (!player) throw new Error(`玩家档案 ${input.playerId} 不存在`);
+    if (player.status !== 'active') {
+      return { ok: false, reason: 'ACCOUNT_RESTRICTED' } as const;
+    }
     if (player.city_id !== null) {
       return { ok: false, reason: 'PLAYER_ALREADY_HAS_CITY' } as const;
     }
@@ -189,6 +204,9 @@ async function classifyCreateCityConflict(
     getDocOrNull<StoredDoc<PlayerDoc>>(db.collection('player').doc(input.playerId)),
     getDocOrNull<StoredDoc<SlotDoc>>(db.collection('slot').doc(input.slotId)),
   ]);
+  if (latestPlayer && latestPlayer.status !== 'active') {
+    return { ok: false, reason: 'ACCOUNT_RESTRICTED' };
+  }
   if (latestPlayer && latestPlayer.city_id !== null) {
     return { ok: false, reason: 'PLAYER_ALREADY_HAS_CITY' };
   }
@@ -317,16 +335,55 @@ async function findCityDocInCloudbase(
   return doc ? toCityDoc(doc) : null;
 }
 
-async function listCitiesByPlayerInCloudbase(
+async function listCitiesByWherePaginatedInCloudbase(
+  db: CloudbaseDatabase,
+  baseWhere: Record<string, unknown>,
+): Promise<CityDoc[]> {
+  const results: CityDoc[] = [];
+  let afterId: string | undefined;
+  for (;;) {
+    const where: Record<string, unknown> =
+      afterId !== undefined ? { ...baseWhere, _id: db.command.gt(afterId) } : baseWhere;
+    const res = await db
+      .collection('city')
+      .where(where)
+      .orderBy('_id', 'asc')
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredDoc<CityDoc>>();
+    for (const doc of res.data) {
+      results.push(toCityDoc(doc));
+    }
+    if (res.data.length < CLOUDBASE_MAX_LIMIT) break;
+    const lastId = res.data[res.data.length - 1]?._id;
+    if (!lastId || lastId === afterId) break;
+    afterId = lastId;
+  }
+  return results;
+}
+
+function listCitiesByPlayerInCloudbase(
   db: CloudbaseDatabase,
   playerId: string,
 ): Promise<CityDoc[]> {
-  const res = await db
-    .collection('city')
-    .where({ player_id: playerId })
-    .limit(CLOUDBASE_MAX_LIMIT)
-    .get<StoredDoc<CityDoc>>();
-  return res.data.map(toCityDoc);
+  return listCitiesByWherePaginatedInCloudbase(db, { player_id: playerId });
+}
+
+async function listHistoryCitiesByPlayersInCloudbase(
+  db: CloudbaseDatabase,
+  playerIds: readonly string[],
+): Promise<CityDoc[]> {
+  const uniqueIds = Array.from(new Set(playerIds));
+  if (uniqueIds.length === 0) return [];
+  const results: CityDoc[] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_ID_QUERY_BATCH) {
+    const batch = uniqueIds.slice(i, i + MAX_ID_QUERY_BATCH);
+    const page = await listCitiesByWherePaginatedInCloudbase(db, {
+      player_id: db.command.in(batch),
+      status: 'history',
+    });
+    results.push(...page);
+  }
+  return results;
 }
 
 async function getSingleDocFromCloudbase<T extends { id: string }>(
@@ -342,9 +399,14 @@ async function updateCityDocFields(cityId: string, data: Record<string, unknown>
 }
 
 async function markHistoryEndSeenInCloudbase(playerId: string, seenAt: number): Promise<void> {
-  await getDatabase()
+  const db = getDatabase();
+  await db
     .collection('city')
-    .where({ player_id: playerId, status: 'history', end_seen_at: null })
+    .where({
+      player_id: playerId,
+      status: db.command.in(['ending', 'history']),
+      end_seen_at: null,
+    })
     .update({ data: { end_seen_at: seenAt } });
 }
 
@@ -606,7 +668,15 @@ function buildCloudbaseCityBorderRepoMethods(): Pick<
   | 'listRunningBorderPairs'
   | 'updateBorderPairSystemTx'
   | 'releaseEndedCitySlotAndPlayer'
+  | 'markCitySummaryEnded'
+  | 'updateCityEndProgress'
   | 'markCityHistory'
+  | 'renameCityTransaction'
+  | 'updateCitySnapshotAvatar'
+  | 'registerCityVisitSnapshot'
+  | 'purgeHistoryCityData'
+  | 'listBorderPairsPaginated'
+  | 'reconcileBorderPairCities'
   | 'listActiveCitiesWithBankruptDeadlineBefore'
   | 'listActiveCitiesWithProtectionEndingSoon'
   | 'markCityBankruptNotified'
@@ -620,7 +690,20 @@ function buildCloudbaseCityBorderRepoMethods(): Pick<
     updateBorderPairSystemTx: (input) => updateBorderPairSystemInCloudbase(getDatabase(), input),
     releaseEndedCitySlotAndPlayer: (input) =>
       releaseEndedCitySlotAndPlayerInCloudbase(getDatabase(), input),
+    markCitySummaryEnded: (cityId) => markCitySummaryEndedInCloudbase(getDatabase(), cityId),
+    updateCityEndProgress: (cityId, patch) =>
+      updateCityEndProgressInCloudbase(getDatabase(), cityId, patch),
     markCityHistory: (cityId) => markCityHistoryInCloudbase(getDatabase(), cityId),
+    renameCityTransaction: (input) => renameCityInCloudbase(getDatabase(), input),
+    updateCitySnapshotAvatar: (cityId, avatarId) =>
+      updateCitySnapshotAvatarInCloudbase(getDatabase(), cityId, avatarId),
+    registerCityVisitSnapshot: (input) =>
+      registerCityVisitSnapshotInCloudbase(getDatabase(), input),
+    purgeHistoryCityData: (cityId) => purgeHistoryCityDataInCloudbase(getDatabase(), cityId),
+    listBorderPairsPaginated: (limit, afterId) =>
+      listBorderPairsPaginatedInCloudbase(getDatabase(), limit, afterId),
+    reconcileBorderPairCities: (pairId, expectedVersion, cityA, cityB) =>
+      reconcileBorderPairCitiesInCloudbase(getDatabase(), pairId, expectedVersion, cityA, cityB),
     listActiveCitiesWithBankruptDeadlineBefore: (maxDeadlineMs, nowMs) =>
       listBankruptCitiesInCloudbase(getDatabase(), maxDeadlineMs, nowMs),
     listActiveCitiesWithProtectionEndingSoon: (nowMs, withinMs) =>
@@ -637,6 +720,10 @@ export function createCloudbaseCityRepository(): CityRepository {
     findCityById: (cityId) => findCityDocInCloudbase(getDatabase(), cityId),
     findCitiesByIds: (cityIds) => findCitiesByIdsInCloudbase(getDatabase(), cityIds),
     listCitiesByPlayer: (playerId) => listCitiesByPlayerInCloudbase(getDatabase(), playerId),
+    listHistoryCitiesByPlayers: (playerIds) =>
+      listHistoryCitiesByPlayersInCloudbase(getDatabase(), playerIds),
+    findCitySummary: (cityId) => findCitySummaryInCloudbase(getDatabase(), cityId),
+    findCitySummariesByIds: (cityIds) => findCitySummariesByIdsInCloudbase(getDatabase(), cityIds),
     updateCitySessionIfActive: (cityId, sessionId, sessionAt) =>
       updateCitySessionIfActiveInCloudbase(getDatabase(), cityId, sessionId, sessionAt),
     updateCitySessionAt: (cityId, sessionAt) =>

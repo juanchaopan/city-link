@@ -1,4 +1,7 @@
 import {
+  buildViolatedCityDisplayName,
+  type ActiveCityBootstrap,
+  type CityListResult,
   type CityNeighborsResult,
   type CitySyncResult,
   type EnterResult,
@@ -68,30 +71,61 @@ function utf8ByteLength(str: string): number {
   return bytes;
 }
 
-function capCitySyncResponseSize(result: CitySyncResult, caller: Caller): CitySyncResult {
-  const measure = (candidate: CitySyncResult): number =>
-    utf8ByteLength(JSON.stringify(success(candidate, caller)));
-  if (measure(result) <= MAX_SYNC_RESPONSE_BYTES) {
-    return result;
+/** city.list 单次回包软上限（256 KB，远低于云函数 1 MB 硬上限且不超过 MAX_SYNC_RESPONSE_BYTES）。 */
+export const MAX_CITY_LIST_RESPONSE_BYTES = Math.min(256 * 1024, MAX_SYNC_RESPONSE_BYTES);
+
+function capArrayResponseSize<T>(params: {
+  result: T;
+  caller: Caller;
+  maxBytes: number;
+  length: number;
+  sliceResult: (count: number) => T;
+  overflowMessage: string;
+}): T {
+  const measure = (candidate: T): number =>
+    utf8ByteLength(JSON.stringify(success(candidate, params.caller)));
+  if (measure(params.result) <= params.maxBytes) {
+    return params.result;
   }
 
   let lo = 0;
-  let hi = result.newCredits.length;
+  let hi = params.length;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    const candidate: CitySyncResult = { ...result, newCredits: result.newCredits.slice(0, mid) };
-    if (measure(candidate) <= MAX_SYNC_RESPONSE_BYTES) {
+    if (measure(params.sliceResult(mid)) <= params.maxBytes) {
       lo = mid;
     } else {
       hi = mid - 1;
     }
   }
 
-  const trimmed: CitySyncResult = { ...result, newCredits: result.newCredits.slice(0, lo) };
-  if (measure(trimmed) > MAX_SYNC_RESPONSE_BYTES) {
-    throw new AppError('INTERNAL', '同步回包体积超过上限');
+  const trimmed = params.sliceResult(lo);
+  if (measure(trimmed) > params.maxBytes) {
+    throw new AppError('INTERNAL', params.overflowMessage);
   }
   return trimmed;
+}
+
+function capCitySyncResponseSize(result: CitySyncResult, caller: Caller): CitySyncResult {
+  return capArrayResponseSize({
+    result,
+    caller,
+    maxBytes: MAX_SYNC_RESPONSE_BYTES,
+    length: result.newCredits.length,
+    sliceResult: (count) => ({ ...result, newCredits: result.newCredits.slice(0, count) }),
+    overflowMessage: '同步回包体积超过上限',
+  });
+}
+
+function capCityListResponseSize(result: CityListResult, caller: Caller): CityListResult {
+  return capArrayResponseSize({
+    result,
+    caller,
+    maxBytes: MAX_CITY_LIST_RESPONSE_BYTES,
+    length: result.historyCities.length,
+    sliceResult: (count) => ({ ...result, historyCities: result.historyCities.slice(0, count) }),
+    overflowMessage: '我的城市回包体积超过上限',
+  });
 }
 
 /** city.neighbors 单次回包软上限（256 KB，远低于云函数 1 MB 硬上限且不超过 MAX_SYNC_RESPONSE_BYTES）。 */
@@ -190,8 +224,23 @@ function checkRequestConfigVersion(request: GameRequest, ops: OpsService): void 
   }
 }
 
+const V14_PROTOCOL_VERSION = 14;
+
+function downgradeBootstrapCityForV13(
+  city: ActiveCityBootstrap,
+  avatarId: number,
+): ActiveCityBootstrap {
+  if (city.nameStatus !== 'violated') return city;
+  return {
+    ...city,
+    name: buildViolatedCityDisplayName(avatarId),
+    nameStatus: 'default',
+  };
+}
+
 async function handleEnter(
   openid: string,
+  protocolVersion: number,
   services: Services,
   maintenance: MaintenanceStatus,
 ): Promise<EnterResult> {
@@ -200,6 +249,9 @@ async function handleEnter(
     services.ops.isNewPlayerPaused(),
     services.ops.getSyncIntervalSec(),
   ]);
+  const isV13 = protocolVersion < V14_PROTOCOL_VERSION;
+  const compatPlayerNameStatus =
+    isV13 && player.name_status === 'violated' ? ('default' as const) : player.name_status;
 
   const base = {
     playerId: player.id,
@@ -209,6 +261,8 @@ async function handleEnter(
     privacyVersion: player.privacy_version,
     avatarId: player.avatar_id,
     nickname: player.nickname.length > 0 ? player.nickname : null,
+    playerNameStatus: compatPlayerNameStatus,
+    playerCityCount: player.city_count,
     newPlayerPaused,
     syncIntervalSec,
     maintenance,
@@ -228,11 +282,14 @@ async function handleEnter(
       verifiedHoursMilli: outcome.verifiedHoursMilli,
       level: outcome.city.level,
     });
+    const city = isV13
+      ? downgradeBootstrapCityForV13(outcome.city, player.avatar_id)
+      : outcome.city;
     return {
       ...base,
       state: 'active_city',
       sessionId: outcome.sessionId,
-      city: outcome.city,
+      city,
       ...(outcome.offlineClaim ? { offlineClaim: outcome.offlineClaim } : {}),
       adRuntime,
     };
@@ -244,15 +301,31 @@ async function handleEnter(
   return { ...base, state: 'new', adRuntime };
 }
 
+async function resolvePlayerForSlotAction(
+  player: PlayerDoc,
+  services: Services,
+): Promise<PlayerDoc> {
+  if (player.city_id === null) return player;
+  const handoff = await services.city.prepareSlotActionForEndingCity(player.city_id);
+  if (handoff === 'active') return player;
+  const reloaded = await services.identity.findPlayerById(player.id);
+  const effective = reloaded ?? player;
+  if (effective.city_id !== null) {
+    throw new AppError('WORLD_PREPARING', '城市正在结束整理中，请稍候重试');
+  }
+  return effective;
+}
+
 async function handleSlotAction(
   request: Extract<GameRequest, { action: 'slot.preview' | 'slot.select' }>,
   openid: string,
   services: Services,
 ): Promise<SlotPreviewResult> {
-  const [player, newPlayerPaused] = await Promise.all([
+  const [initialPlayer, newPlayerPaused] = await Promise.all([
     services.identity.requireExistingPlayer(openid),
     services.ops.isNewPlayerPaused(),
   ]);
+  const player = await resolvePlayerForSlotAction(initialPlayer, services);
   const previousCityName = await services.city.findLatestHistoryCityName(player.id);
   const result =
     request.action === 'slot.select'
@@ -315,6 +388,43 @@ async function handleCitySyncAction(
   return capCitySyncResponseSize(result, caller);
 }
 
+async function handleCityCreateAction(
+  request: Extract<GameRequest, { action: 'city.create' }>,
+  player: PlayerDoc,
+  openid: string,
+  services: Services,
+) {
+  const created = await services.city.createCity({
+    player,
+    openid,
+    slotId: request.slotId,
+    name: request.name,
+  });
+  if (request.protocolVersion < V14_PROTOCOL_VERSION) {
+    return { ...created, city: downgradeBootstrapCityForV13(created.city, player.avatar_id) };
+  }
+  return created;
+}
+
+async function handleSessionResumeAction(
+  request: Extract<GameRequest, { action: 'session.resume' }>,
+  player: PlayerDoc,
+  services: Services,
+) {
+  const resumed = await services.city.resumeSession({
+    player,
+    cityId: request.cityId,
+    sessionId: request.sessionId,
+    forceTakeover: request.forceTakeover,
+  });
+  if (request.protocolVersion >= V14_PROTOCOL_VERSION) return resumed;
+  return {
+    ...resumed,
+    ...(resumed.city ? { city: downgradeBootstrapCityForV13(resumed.city, player.avatar_id) } : {}),
+    ...(resumed.playerNameStatus === 'violated' ? { playerNameStatus: 'default' as const } : {}),
+  };
+}
+
 async function handleCityScopedAction(
   request: CityScopedRequest,
   caller: Caller,
@@ -325,19 +435,9 @@ async function handleCityScopedAction(
   const player = await services.identity.requireExistingPlayer(openid);
   switch (request.action) {
     case 'city.create':
-      return services.city.createCity({
-        player,
-        openid,
-        slotId: request.slotId,
-        name: request.name,
-      });
+      return handleCityCreateAction(request, player, openid, services);
     case 'session.resume':
-      return services.city.resumeSession({
-        player,
-        cityId: request.cityId,
-        sessionId: request.sessionId,
-        forceTakeover: request.forceTakeover,
-      });
+      return handleSessionResumeAction(request, player, services);
     case 'city.sync':
       return handleCitySyncAction(request, player, caller, services, maintenance);
     case 'credit.list': {
@@ -367,11 +467,24 @@ async function handleCityScopedAction(
   }
 }
 
+type MailActionRequest = Extract<
+  GameRequest,
+  { action: 'mail.list' | 'mail.markRead' | 'mail.claimReward' | 'notify.subscribe' }
+>;
+
+const MAIL_ACTIONS = new Set<string>([
+  'mail.list',
+  'mail.markRead',
+  'mail.claimReward',
+  'notify.subscribe',
+]);
+
+function isMailAction(request: GameRequest): request is MailActionRequest {
+  return MAIL_ACTIONS.has(request.action);
+}
+
 async function handleMailAction(
-  request: Extract<
-    GameRequest,
-    { action: 'mail.list' | 'mail.markRead' | 'mail.claimReward' | 'notify.subscribe' }
-  >,
+  request: MailActionRequest,
   caller: Caller,
   services: Services,
 ): Promise<unknown> {
@@ -437,6 +550,71 @@ async function handleAdAction(
   }
 }
 
+type MyCityOrAccountRequest = Extract<
+  GameRequest,
+  {
+    action:
+      | 'city.list'
+      | 'city.rename'
+      | 'city.deleteHistory'
+      | 'city.registerVisit'
+      | 'account.updateProfile'
+      | 'account.delete';
+  }
+>;
+
+const MY_CITY_OR_ACCOUNT_ACTIONS = new Set<string>([
+  'city.list',
+  'city.rename',
+  'city.deleteHistory',
+  'city.registerVisit',
+  'account.updateProfile',
+  'account.delete',
+]);
+
+function isMyCityOrAccountAction(request: GameRequest): request is MyCityOrAccountRequest {
+  return MY_CITY_OR_ACCOUNT_ACTIONS.has(request.action);
+}
+
+async function handleMyCityOrAccountAction(
+  request: MyCityOrAccountRequest,
+  caller: Caller,
+  services: Services,
+): Promise<unknown> {
+  if (request.action === 'account.delete') {
+    return services.identity.deleteAccount(caller.openid);
+  }
+  const player = await services.identity.requireExistingPlayer(caller.openid);
+  switch (request.action) {
+    case 'city.list': {
+      const result = await services.city.listMyCities(player);
+      return capCityListResponseSize(result, caller);
+    }
+    case 'city.rename':
+      return services.city.renameCity({
+        player,
+        openid: caller.openid,
+        cityId: request.cityId,
+        name: request.name,
+      });
+    case 'city.deleteHistory':
+      return services.city.deleteHistoryCity(player, request.cityId);
+    case 'city.registerVisit':
+      return services.city.registerCityVisit(player, {
+        cityId: request.cityId,
+        visitFile: request.visitFile,
+        syncSeq: request.syncSeq,
+      });
+    case 'account.updateProfile':
+      return services.identity.updateProfile({
+        player,
+        openid: caller.openid,
+        nickname: request.nickname,
+        avatarId: request.avatarId,
+      });
+  }
+}
+
 async function routeAuthenticatedAction(
   request: Exclude<GameRequest, { action: 'ping' }>,
   caller: Caller,
@@ -446,19 +624,20 @@ async function routeAuthenticatedAction(
   if (isAdAction(request)) {
     return handleAdAction(request, caller, services);
   }
+  if (isMyCityOrAccountAction(request)) {
+    return handleMyCityOrAccountAction(request, caller, services);
+  }
+  if (isMailAction(request)) {
+    return handleMailAction(request, caller, services);
+  }
   switch (request.action) {
     case 'enter':
-      return handleEnter(caller.openid, services, maintenance);
+      return handleEnter(caller.openid, request.protocolVersion, services, maintenance);
     case 'privacy.agree':
       return services.identity.agreePrivacy(caller.openid, request.version);
     case 'slot.preview':
     case 'slot.select':
       return handleSlotAction(request, caller.openid, services);
-    case 'mail.list':
-    case 'mail.markRead':
-    case 'mail.claimReward':
-    case 'notify.subscribe':
-      return handleMailAction(request, caller, services);
     default:
       return handleCityScopedAction(request, caller, services, maintenance);
   }

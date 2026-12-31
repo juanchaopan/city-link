@@ -521,6 +521,8 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
         status = 'active',
         syncSeq = 0,
         mailVersion = 0,
+        population,
+        summaryPopulation,
         lastOfflineClaimId,
       }) {
         fake.table('player').set(playerId, {
@@ -532,14 +534,41 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
           player_id: playerId,
           status,
           sync_seq: syncSeq,
+          ...(population !== undefined ? { population } : {}),
           ...(lastOfflineClaimId ? { last_offline_claim_id: lastOfflineClaimId } : {}),
         });
+        if (summaryPopulation !== undefined) {
+          fake.table('city_summary').set(cityId, {
+            _id: cityId,
+            city_id: cityId,
+            region_id: 'c_1_1',
+            sync_seq: syncSeq,
+            population: summaryPopulation,
+            tax_per_game_day: 0,
+            online_until: 10_000,
+            ended: false,
+          });
+        }
         fake.table('city_inbox').set(cityId, {
           _id: cityId,
           city_id: cityId,
           credit_seq: 0,
           mail_version: mailVersion,
         });
+      },
+      getCityEndSnapshot(cityId) {
+        const city = fake.table('city').get(cityId);
+        if (!city) return null;
+        const summary = fake.table('city_summary').get(cityId);
+        return {
+          status: String(city.status),
+          syncSeq: Number(city.sync_seq),
+          endReason: (city.end_reason as string | null | undefined) ?? null,
+          endedAt: (city.ended_at as number | null | undefined) ?? null,
+          endStep: city.end_step as number | undefined,
+          population: city.population as number | undefined,
+          summaryEnded: summary?.ended as boolean | undefined,
+        };
       },
       seedRewardAndMail({
         mailId,
@@ -606,5 +635,76 @@ describe('云开发 trade 仓储与已核数据云存储', () => {
         };
       },
     };
+  });
+
+  it('deleteRewardsByPlayer、anonymizePlayerGrantsBatch 与旧 credit 分页清理契约', async () => {
+    const repo = createCloudbaseTradeRepository();
+    fake.table('reward').set('rw_1', {
+      _id: 'rw_1',
+      mail_id: 'rw_1',
+      player_id: 'p_del',
+      city_id: 'p_del_1',
+      level: 2,
+      money: 100,
+      claimed_at: null,
+      doubled: false,
+      created_at: 1_000,
+    });
+    fake.table('ad_grant').set('ag_1', {
+      _id: 'ag_1',
+      player_id: 'p_del',
+      city_id: 'p_del_1',
+      purpose: 'video_money',
+      target_id: '',
+      state: 'executed',
+      transaction_id: null,
+      shown_at: 1_000,
+      verified_at: 1_000,
+      executed_at: 1_000,
+      result: null,
+    });
+    fake.table('free_grant').set('fg_1', {
+      _id: 'fg_1',
+      player_id: 'p_del',
+      city_id: 'p_del_1',
+      purpose: 'video_money',
+      target_id: '',
+      date: '20261101',
+      seq: 1,
+    });
+
+    expect(await repo.deleteRewardsByPlayer('p_del')).toBe(1);
+    expect(fake.table('reward').size).toBe(0);
+
+    const anon = await repo.anonymizePlayerGrantsBatch('p_del', 10);
+    expect(anon).toEqual({ anonymizedAdGrants: 1, anonymizedFreeGrants: 1, hasMore: false });
+    expect(fake.table('ad_grant').get('ag_1')?.player_id).toBe('');
+    expect(fake.table('free_grant').get('fg_1')?.player_id).toBe('');
+
+    fake.table('credit').set('cr_a', {
+      _id: 'cr_a',
+      city_id: 'c1',
+      seq: 1,
+      source: 'opening',
+      source_id: 'c1',
+      amount: 100,
+      game_date: 0,
+      created_at: 1_000,
+    });
+    fake.table('credit').set('cr_b', {
+      _id: 'cr_b',
+      city_id: 'c1',
+      seq: 2,
+      source: 'video_money',
+      source_id: 'v1',
+      amount: 200,
+      game_date: 0,
+      created_at: 9_000,
+    });
+    const oldBatch = await repo.listOldCreditsBatch(5_000, 10);
+    expect(oldBatch.map((c) => c.id)).toEqual(['cr_a']);
+    expect(await repo.deleteCreditsByIds(['cr_a'])).toBe(1);
+    expect(fake.table('credit').has('cr_a')).toBe(false);
+    expect(fake.table('credit').has('cr_b')).toBe(true);
   });
 });

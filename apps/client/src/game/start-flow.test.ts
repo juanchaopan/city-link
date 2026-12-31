@@ -419,6 +419,41 @@ function createMockClient(overrides: Partial<GameClient> = {}): GameClient {
         },
       }),
     ),
+    listCities: vi.fn<GameClient['listCities']>(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        activeCity: null,
+        historyCities: [],
+      }),
+    ),
+    renameCity: vi.fn<GameClient['renameCity']>(({ cityId, name }) =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        cityId,
+        name,
+        nameStatus: 'approved' as const,
+        nameChangedAt: BASE_TIME,
+        feeCharged: 0,
+        money: BALANCE_CONFIG_V1.money.startingMoney,
+      }),
+    ),
+    deleteHistoryCity: vi.fn<GameClient['deleteHistoryCity']>((cityId: string) =>
+      Promise.resolve({ serverTime: BASE_TIME, cityId, deleted: true as const }),
+    ),
+    registerVisitSnapshot: vi.fn<GameClient['registerVisitSnapshot']>(({ cityId, visitFile }) =>
+      Promise.resolve({ serverTime: BASE_TIME, cityId, visitFile, updated: true }),
+    ),
+    updateProfile: vi.fn<GameClient['updateProfile']>(({ nickname, avatarId }) =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        nickname: nickname ?? null,
+        nameStatus: 'approved' as const,
+        avatarId: avatarId ?? 3,
+      }),
+    ),
+    deleteAccount: vi.fn<GameClient['deleteAccount']>(() =>
+      Promise.resolve({ serverTime: BASE_TIME, deleted: true as const }),
+    ),
     adStatus: vi.fn<GameClient['adStatus']>((adGrantId) =>
       Promise.resolve({
         serverTime: BASE_TIME,
@@ -2327,9 +2362,12 @@ describe('N2 版本更新、N3 维护态与同步状态接入', () => {
       storage,
       binaryStorage,
       cloudStorage: {
-        uploadCloudFile: vi.fn((_path: string, bytes: Uint8Array) => {
-          uploadedBytes.push(bytes.slice());
-          return Promise.resolve('cloud://saves/city-ctsv-v2/full.ctsv.gz');
+        uploadCloudFile: vi.fn((path: string, bytes: Uint8Array) => {
+          if (path.startsWith('saves/')) {
+            uploadedBytes.push(bytes.slice());
+            return Promise.resolve('cloud://saves/city-ctsv-v2/full.ctsv.gz');
+          }
+          return Promise.resolve(path);
         }),
         downloadCloudFile: vi.fn(() => Promise.resolve(encodedSeed.bytes)),
       },
@@ -2464,6 +2502,62 @@ describe('N2 版本更新、N3 维护态与同步状态接入', () => {
     expect(delivered?.mainDestinations.consumerGood).toBe('南海地区');
     expect(binaryMap.size).toBeGreaterThan(0);
 
+    flow.dispose();
+  });
+
+  it('enter 返回 v14 结束城市摘要时异步加载参观快照与地形供 K1 灰色全景展示', async () => {
+    const cloudFiles = new Map<string, Uint8Array>();
+    const endedCity = {
+      cityId: 'p1_ended_v14',
+      name: '望海故城',
+      endReason: 'inactive',
+      endedAt: BASE_TIME - DAY_MS,
+      level: 6,
+      population: 12_500,
+      regionName: '青川地区',
+      climate: 'temperate' as const,
+      visitFile: 'visit/p1_ended_v14/12.bin.gz',
+      terrainFileId: 'memory://terrain/c1/v1/c_1_1_1.bin.gz',
+      terrainCacheKey: 'c1_v1_c_1_1_1',
+      terrainVersion: 1,
+    };
+
+    const flow = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({
+              state: 'city_ended',
+              endedCity,
+            }),
+          ),
+        ),
+      }),
+      storage: createMemoryStorage(),
+      cloudStorage: {
+        uploadCloudFile: vi.fn((path: string, bytes: Uint8Array) => {
+          cloudFiles.set(path, bytes);
+          return Promise.resolve(path);
+        }),
+        downloadCloudFile: vi.fn((path: string) => {
+          const hit = cloudFiles.get(path);
+          if (!hit) return Promise.reject(new Error('not found'));
+          return Promise.resolve(hit);
+        }),
+      },
+      now: () => BASE_TIME,
+    });
+
+    await flow.start();
+    // 等待异步媒体加载完成（缺失快照时安全降级为 visitSnapshot: null，但地形正常就绪）
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const state = flow.store.get();
+    expect(state.screen).toBe('city_ended');
+    if (state.screen === 'city_ended') {
+      expect(state.endedCity).toEqual(endedCity);
+      expect(state.visitSnapshot).toBeNull();
+      expect(state.terrain).not.toBeNull();
+    }
     flow.dispose();
   });
 });

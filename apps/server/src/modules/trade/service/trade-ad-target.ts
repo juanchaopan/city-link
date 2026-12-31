@@ -31,6 +31,7 @@ export interface TradeAdCityPort {
   findLatestHistoryCityName?(playerId: string): Promise<string | null>;
   hasActiveConstruction?(cityId: string, constructionId: number): Promise<boolean>;
   getPlayerMailVersion?(cityId: string | null): Promise<number>;
+  runCityEndFastPath?(cityId: string, endReason: string): Promise<void>;
 }
 
 /** `trade` 访问 `world` 模块的窄端口接口。 */
