@@ -1436,5 +1436,7 @@ export function createCityScreen(
   });
 }
 
+export type { CityEndedScreenView } from './city-ended-screen';
+
 /** 创建 K1 城市结束整屏：灰色全景、原因图标与短语、开新城与看历史城市（J1）入口。 */
 export const createCityEndedScreen = createWiredCityEndedScreen;

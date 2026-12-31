@@ -89,6 +89,7 @@ import {
   type PrivacyDocumentKind,
   readLocalCityCache,
   readStoredPrivacyVersion,
+  resolveCityDisplayName,
   type StartFlowState,
   type StartFlowStorage,
   type UpdateOverlayMode,
@@ -893,6 +894,8 @@ function enterEndedCityState(
     endedCity,
     visitSnapshot: media?.visitSnapshot ?? null,
     terrain: media?.terrain ?? null,
+    ...rt.myCity.getEndedCityProfileFields(),
+    isOnline: true,
     loadingNewCity: false,
     errorText: null,
   });
@@ -1936,9 +1939,10 @@ function resolveNamingErrorMessage(error: GameClientError): string {
 }
 
 function enterFallbackEndedCity(rt: FlowRuntime): void {
+  const { avatarId } = rt.myCity.getEndedCityProfileFields();
   const fallbackEnded = rt.lastEndedCity ?? {
     cityId: rt.lastCity?.cityId ?? '',
-    name: rt.lastCity?.name ?? '旧城市',
+    name: rt.lastCity ? resolveCityDisplayName(rt.lastCity, avatarId) : '旧城市',
     endReason: 'ended',
     endedAt: serverNow(rt),
   };
@@ -2211,6 +2215,8 @@ async function resumeSameCityOnline(
     ...latest,
     city: enter.city,
     sessionId: enter.sessionId,
+    usedDefaultName: enter.city.nameStatus === 'default',
+    ...rt.myCity.buildCityProfileFields(enter.city),
     offline: isMaint,
     connectionStatus: isMaint ? 'maintenance' : 'online',
     maintenanceUntil: enter.maintenance?.until,
@@ -2652,6 +2658,8 @@ function createPreviewActions(rt: FlowRuntime) {
         endedCity: rt.lastEndedCity,
         visitSnapshot: null,
         terrain: null,
+        ...rt.myCity.getEndedCityProfileFields(),
+        isOnline: true,
         loadingNewCity: false,
         errorText: null,
       });

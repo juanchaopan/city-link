@@ -8,6 +8,7 @@ import type { CityEndedScreenState, CityScreenState } from '../../game/start-flo
 import {
   createCityEndedScreen as buildCityEndedScreen,
   type CityEndedScreenActions,
+  type CityEndedScreenView,
 } from './city-ended-screen';
 import { resolveConnectionStatus } from './city-hud';
 import type { CityScreenLayers, CityScreenRuntime } from './city-screen-runtime';
@@ -18,7 +19,7 @@ import {
   type MyCityFlowHost,
 } from './my-city-flow-host';
 import { formatNameSubmitError } from './name-input-card';
-import type { ScreenView, StartFlowUiActions, UiLayoutMetrics } from './types';
+import type { StartFlowUiActions, UiLayoutMetrics } from './types';
 
 export type MyCityWiringActions = Pick<
   StartFlowUiActions,
@@ -178,16 +179,17 @@ export function createWiredCityEndedScreen(
   metrics: UiLayoutMetrics,
   state: CityEndedScreenState,
   actions: CityEndedScreenActions,
-): ScreenView {
+): CityEndedScreenView {
+  let liveState = state;
   return buildCityEndedScreen(metrics, state, actions, (layer) => {
     const flow = createMyCityFlowHost({
       metrics,
       getContext: () => ({
-        isOnline: true,
+        isOnline: liveState.isOnline ?? true,
         activeCity: null,
-        playerNickname: null,
-        playerNameStatus: 'default',
-        avatarId: 1,
+        playerNickname: liveState.playerNickname ?? null,
+        playerNameStatus: liveState.playerNameStatus ?? 'default',
+        avatarId: liveState.avatarId ?? 1,
       }),
       getMyCityController: () => actions.myCityController ?? actions.getMyCityController?.(),
       getSettingsStore: () => actions.clientSettingsStore ?? actions.getClientSettingsStore?.(),
@@ -200,6 +202,10 @@ export function createWiredCityEndedScreen(
     return {
       open: () => {
         flow.openMyCities();
+      },
+      updateState: (next) => {
+        liveState = next;
+        flow.syncExternalState();
       },
       tickFrame: (deltaMs) => {
         flow.tickFrame(deltaMs);

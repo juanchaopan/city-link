@@ -208,6 +208,10 @@ export interface CityEndedScreenState extends UpdateOverlayFields {
   readonly endedCity: EndedCitySummary;
   readonly visitSnapshot?: VisitSnapshotData | null;
   readonly terrain?: TerrainData | null;
+  readonly playerNickname?: string | null;
+  readonly playerNameStatus?: NameStatus;
+  readonly avatarId?: number;
+  readonly isOnline?: boolean;
   readonly loadingNewCity: boolean;
   readonly errorText: string | null;
 }

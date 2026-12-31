@@ -102,6 +102,13 @@ export interface FlowMyCityHost {
   restartAsNewPlayer(): Promise<void>;
 }
 
+/** 城市结束画面需要同步的玩家资料字段。 */
+export interface EndedCityProfileFields {
+  readonly playerNickname: string | null;
+  readonly playerNameStatus: NameStatus;
+  readonly avatarId: number;
+}
+
 /** 启动状态机使用的我的城市/参观快照/S2 桥接器接口。 */
 export interface StartFlowMyCityCoordinator {
   readonly controller: MyCityController;
@@ -110,6 +117,7 @@ export interface StartFlowMyCityCoordinator {
   syncProfileFromResume(res: SessionResumeResult): void;
   applySyncViolationFields(cityId: string, result: CitySyncResult): void;
   buildCityProfileFields(city: ActiveCityBootstrap): CityScreenProfileFields;
+  getEndedCityProfileFields(): EndedCityProfileFields;
   refreshCityProfileAndS2(): void;
   handleMidPlayCityEnded(fallbackCity: ActiveCityBootstrap): void;
   flushDeferredCityEndedIfReady(): boolean;
@@ -163,6 +171,7 @@ function buildActiveCityContext(rt: BridgeRuntime): ActiveCityContext | null {
   const city = cur.city;
   return {
     city,
+    avatarId: rt.avatarId,
     isOnline: !cur.offline && cur.sessionId !== null,
     level: session ? session.getState().level : city.level,
     population: resolvePopulationForActiveCity(session, city),
@@ -276,6 +285,27 @@ function handleCityRenamedInRuntime(rt: BridgeRuntime, result: CityRenameResult)
   rt.host.store.set(nextState);
 }
 
+function readEndedCityProfileFields(rt: BridgeRuntime): EndedCityProfileFields {
+  return {
+    playerNickname: rt.playerNickname,
+    playerNameStatus: rt.playerNameStatus,
+    avatarId: rt.avatarId,
+  };
+}
+
+function applyProfileFieldsToCurrentEndedCity(rt: BridgeRuntime): void {
+  const cur = rt.host.store.get();
+  if (cur.screen !== 'city_ended') return;
+  if (
+    cur.playerNickname === rt.playerNickname &&
+    cur.playerNameStatus === rt.playerNameStatus &&
+    cur.avatarId === rt.avatarId
+  ) {
+    return;
+  }
+  rt.host.store.set({ ...cur, ...readEndedCityProfileFields(rt) });
+}
+
 function handleProfileUpdatedInRuntime(
   rt: BridgeRuntime,
   result: AccountUpdateProfileResult,
@@ -284,6 +314,7 @@ function handleProfileUpdatedInRuntime(
   rt.playerNameStatus = result.nameStatus;
   rt.avatarId = result.avatarId;
   applyProfileFieldsToCurrentCity(rt);
+  applyProfileFieldsToCurrentEndedCity(rt);
 }
 
 function collectAllKnownCityIds(rt: BridgeRuntime): Set<string> {
@@ -340,7 +371,7 @@ function buildFallbackEndedSummary(
 ): EndedCitySummary {
   return {
     cityId: city.cityId,
-    name: city.name,
+    name: resolveCityDisplayName(city, rt.avatarId),
     endReason: 'ended',
     endedAt: rt.host.getServerNowMs(),
     level: session ? session.getState().level : city.level,
@@ -377,7 +408,7 @@ async function enrichEndedCityReasonBestEffort(rt: BridgeRuntime, cityId: string
       ...cur,
       endedCity: {
         ...cur.endedCity,
-        name: matched.name,
+        name: resolveCityDisplayName(matched, rt.avatarId),
         endReason: matched.endReason,
         endedAt: matched.endedAt,
         level: matched.level,
@@ -675,17 +706,20 @@ export function createStartFlowMyCityCoordinator(host: FlowMyCityHost): StartFlo
       rt.playerNickname = enter.nickname;
       rt.playerNameStatus = enter.playerNameStatus ?? (enter.nickname ? 'approved' : 'default');
       rt.avatarId = enter.avatarId;
+      applyProfileFieldsToCurrentEndedCity(rt);
     },
     syncProfileFromResume(res) {
       if (res.playerNameStatus !== undefined) {
         rt.playerNameStatus = res.playerNameStatus;
       }
       applyProfileFieldsToCurrentCity(rt);
+      applyProfileFieldsToCurrentEndedCity(rt);
     },
     applySyncViolationFields: (cityId, result) => {
       applySyncViolationInRuntime(rt, cityId, result);
     },
     buildCityProfileFields: (city) => computeProfileFieldsForCity(rt, city),
+    getEndedCityProfileFields: () => readEndedCityProfileFields(rt),
     refreshCityProfileAndS2: () => {
       applyProfileFieldsToCurrentCity(rt);
     },

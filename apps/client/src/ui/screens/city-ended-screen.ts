@@ -118,12 +118,52 @@ function populateCityEndedPanel(
   panel.view.addChild(startBtn, historyBtn);
 }
 
-interface HistoryOverlayBridge {
+export interface CityEndedScreenView extends ScreenView {
+  updateState(next: CityEndedScreenState): void;
+}
+
+export interface HistoryOverlayBridge {
   open(): void;
+  updateState?(next: CityEndedScreenState): void;
   tickFrame(deltaMs: number): void;
   handleWheelZoom(event: WheelZoomInput): void;
   handlePointerCancel(pointerId: number | null): void;
   destroy(): void;
+}
+
+function createEndedPanorama(metrics: UiLayoutMetrics, state: CityEndedScreenState) {
+  return createVisitThumbnail({
+    width: metrics.width,
+    height: metrics.height,
+    visitSnapshot: state.visitSnapshot ?? null,
+    terrain: state.terrain ?? null,
+    grayscale: true,
+    seed: state.endedCity.endedAt % 113,
+  });
+}
+
+function shouldRebuildEndedPanorama(
+  prev: CityEndedScreenState,
+  next: CityEndedScreenState,
+): boolean {
+  return (
+    prev.visitSnapshot !== next.visitSnapshot ||
+    prev.terrain !== next.terrain ||
+    prev.endedCity.endedAt !== next.endedCity.endedAt
+  );
+}
+
+function buildEndedCardKey(state: CityEndedScreenState): string {
+  const c = state.endedCity;
+  return JSON.stringify([
+    c.name,
+    c.endReason,
+    c.endedAt,
+    c.level ?? 1,
+    c.population ?? 0,
+    state.loadingNewCity,
+    state.errorText,
+  ]);
 }
 
 function buildEndedCardPanel(
@@ -148,24 +188,19 @@ function buildEndedCardPanel(
   return panel.view;
 }
 
-/** 创建 K1 城市结束整屏（支持传入子页面宿主以便“看历史城市”直通 J1 并返回 K1）。 */
-export function createCityEndedScreen(
+function buildCityEndedShell(
   metrics: UiLayoutMetrics,
   state: CityEndedScreenState,
   actions: CityEndedScreenActions,
   mountHistoryOverlay?: (layer: Container) => HistoryOverlayBridge,
-): ScreenView {
+) {
   const view = new Container();
   view.label = 'city-ended-screen';
 
-  const panorama = createVisitThumbnail({
-    width: metrics.width,
-    height: metrics.height,
-    visitSnapshot: state.visitSnapshot ?? null,
-    terrain: state.terrain ?? null,
-    grayscale: true,
-    seed: state.endedCity.endedAt % 113,
-  });
+  const panoramaLayer = new Container();
+  const panorama = createEndedPanorama(metrics, state);
+  panoramaLayer.addChild(panorama.view);
+
   const scrim = new Graphics()
     .rect(0, 0, metrics.width, metrics.height)
     .fill({ color: color.scrim, alpha: 0.24 });
@@ -176,27 +211,67 @@ export function createCityEndedScreen(
   overlayLayer.label = 'city-ended-history-overlay-layer';
   const historyHost = mountHistoryOverlay?.(overlayLayer) ?? null;
 
-  const panelView = buildEndedCardPanel(metrics, state, actions.onStartNewCity, () => {
+  const openHistory = () => {
     if (actions.onOpenHistoryCities) actions.onOpenHistoryCities();
     else historyHost?.open();
-  });
-  view.addChild(panorama.view, scrim, panelView, overlayLayer);
+  };
+  const panelLayer = new Container();
+  panelLayer.addChild(buildEndedCardPanel(metrics, state, actions.onStartNewCity, openHistory));
+  view.addChild(panoramaLayer, scrim, panelLayer, overlayLayer);
+  return { view, panoramaLayer, panorama, panelLayer, historyHost, openHistory };
+}
+
+/** 创建 K1 城市结束整屏（支持传入子页面宿主以便“看历史城市”直通 J1 并返回 K1）。 */
+export function createCityEndedScreen(
+  metrics: UiLayoutMetrics,
+  state: CityEndedScreenState,
+  actions: CityEndedScreenActions,
+  mountHistoryOverlay?: (layer: Container) => HistoryOverlayBridge,
+): CityEndedScreenView {
+  const shell = buildCityEndedShell(metrics, state, actions, mountHistoryOverlay);
+  let panorama = shell.panorama;
+  let currentState = state;
+  let lastCardKey = buildEndedCardKey(state);
+  let destroyed = false;
 
   return {
-    view,
+    view: shell.view,
+    updateState(next) {
+      if (destroyed) return;
+      const prev = currentState;
+      currentState = next;
+      if (shouldRebuildEndedPanorama(prev, next)) {
+        shell.panoramaLayer.removeChildren();
+        panorama.destroy();
+        panorama = createEndedPanorama(metrics, next);
+        shell.panoramaLayer.addChild(panorama.view);
+      }
+      const nextCardKey = buildEndedCardKey(next);
+      if (nextCardKey !== lastCardKey) {
+        lastCardKey = nextCardKey;
+        for (const ch of shell.panelLayer.removeChildren()) ch.destroy({ children: true });
+        shell.panelLayer.addChild(
+          buildEndedCardPanel(metrics, next, actions.onStartNewCity, shell.openHistory),
+        );
+      }
+      shell.historyHost?.updateState?.(next);
+    },
     tickFrame(deltaMs) {
-      historyHost?.tickFrame(deltaMs);
+      shell.historyHost?.tickFrame(deltaMs);
     },
     handleWheelZoom(event) {
-      historyHost?.handleWheelZoom(event);
+      shell.historyHost?.handleWheelZoom(event);
     },
     handlePointerCancel(pointerId) {
-      historyHost?.handlePointerCancel(pointerId);
+      shell.historyHost?.handlePointerCancel(pointerId);
     },
     destroy() {
-      historyHost?.destroy();
+      if (destroyed) return;
+      destroyed = true;
+      shell.historyHost?.destroy();
+      shell.panoramaLayer.removeChildren();
       panorama.destroy();
-      view.destroy({ children: true });
+      shell.view.destroy({ children: true });
     },
   };
 }

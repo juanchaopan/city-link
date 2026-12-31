@@ -28,6 +28,7 @@ export interface HoldButtonHandle {
   step(deltaMs: number): void;
   setText(text: string): void;
   cancelHold(): void;
+  resetHold(): void;
   getHoldProgress(): number;
 }
 
@@ -81,6 +82,12 @@ class HoldProgress {
   cancel(): void {
     this.pointerId = null;
     if (!this.isTriggered) this.setElapsed(0);
+  }
+
+  reset(): void {
+    this.pointerId = null;
+    this.isTriggered = false;
+    this.setElapsed(0);
   }
 
   step(deltaMs: number): void {
@@ -158,6 +165,9 @@ export function createHoldButton(options: HoldButtonOptions): HoldButtonHandle {
     },
     cancelHold: () => {
       hold.cancel();
+    },
+    resetHold: () => {
+      hold.reset();
     },
     getHoldProgress: () => hold.ratio,
   };

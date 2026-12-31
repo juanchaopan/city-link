@@ -29,7 +29,7 @@ import {
   type UpdateProfileInput,
 } from '../net/game-client';
 import type { AdTriggerOutcome, RewardedAdController } from './rewarded-ad-controller';
-import { DAY_MS, type ForcedRenameTarget } from './start-flow-types';
+import { DAY_MS, type ForcedRenameTarget, resolveCityDisplayName } from './start-flow-types';
 import type { VisitSnapshotManager } from './visit-snapshot-manager';
 
 /** 城市免费改名冷却时长（30 个自然日）。 */
@@ -61,6 +61,7 @@ export type EndCurrentCityResult =
 /** 在用城市实时快照上下文（供改名与主动结束城市读取）。 */
 export interface ActiveCityContext {
   readonly city: ActiveCityBootstrap;
+  readonly avatarId?: number;
   readonly isOnline: boolean;
   readonly level: number;
   readonly population: number;
@@ -266,7 +267,7 @@ function buildEndedCitySummaryFromContext(
   const effectiveVisitFile = visitFile ?? ctx.city.visitFile;
   return {
     cityId: ctx.city.cityId,
-    name: ctx.city.name,
+    name: resolveCityDisplayName(ctx.city, ctx.avatarId ?? 1),
     endReason: 'player_ended',
     endedAt,
     level: ctx.level,
@@ -321,6 +322,7 @@ async function runEndCurrentCity(
 
 /** 创建我的城市、城市结束、改名与账号主控器。 */
 export function createMyCityController(deps: MyCityControllerDependencies): MyCityController {
+  let profileUpdateSeq = 0;
   return {
     listMyCities: () => callWithErrorForwarding(deps, () => deps.client.listCities()),
     deleteHistoryCity: (cityId) =>
@@ -336,12 +338,16 @@ export function createMyCityController(deps: MyCityControllerDependencies): MyCi
       });
     },
     renameCity: (name) => runRenameCity(deps, name),
-    updateProfile: (input) =>
-      callWithErrorForwarding(deps, async () => {
+    updateProfile: (input) => {
+      const seq = ++profileUpdateSeq;
+      return callWithErrorForwarding(deps, async () => {
         const result = await deps.client.updateProfile(input);
-        deps.onProfileUpdated(result);
+        if (seq === profileUpdateSeq) {
+          deps.onProfileUpdated(result);
+        }
         return result;
-      }),
+      });
+    },
     endCurrentCity: () => runEndCurrentCity(deps),
     deleteAccount: () =>
       callWithErrorForwarding(deps, async () => {

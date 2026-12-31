@@ -230,7 +230,7 @@ function mountEndHoldActionArea(
   let submitting = false;
   const reset = (message?: string) => {
     submitting = false;
-    holdButton.cancelHold();
+    holdButton.resetHold();
     holdButton.setText(labels.buttonText);
     if (!message) return;
     statusText.text = message;

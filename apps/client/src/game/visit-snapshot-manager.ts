@@ -196,17 +196,19 @@ async function uploadBuiltVisitSnapshot(
     syncSeq: input.syncSeq,
   });
 
-  putBoundedCache(rt.snapshotCache, visitFile, snapshot);
-  if (reg.visitFile !== visitFile) {
-    putBoundedCache(rt.snapshotCache, reg.visitFile, snapshot);
+  if (reg.updated) {
+    putBoundedCache(rt.snapshotCache, visitFile, snapshot);
+    if (reg.visitFile !== visitFile) {
+      putBoundedCache(rt.snapshotCache, reg.visitFile, snapshot);
+    }
+    tryWriteBinaryCache(rt.binaryStorage, buildSnapshotBinaryKey(visitFile), bytes);
+    rt.lastUploads.set(input.cityId, {
+      syncSeq: input.syncSeq,
+      gameDay: input.gameDay,
+      visitFile: reg.visitFile,
+      snapshot,
+    });
   }
-  tryWriteBinaryCache(rt.binaryStorage, buildSnapshotBinaryKey(visitFile), bytes);
-  rt.lastUploads.set(input.cityId, {
-    syncSeq: input.syncSeq,
-    gameDay: input.gameDay,
-    visitFile: reg.visitFile,
-    snapshot,
-  });
 
   return {
     uploaded: true,

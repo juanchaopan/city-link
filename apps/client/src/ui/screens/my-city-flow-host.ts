@@ -107,6 +107,8 @@ interface FlowHostRuntime {
   listLoading: boolean;
   listError: string | null;
   listToken: number;
+  visitToken: number;
+  avatarToken: number;
   disposed: boolean;
 }
 
@@ -152,6 +154,7 @@ function buildMyCitiesState(rt: FlowHostRuntime) {
       : undefined,
     historyCities: rt.historyCities,
     historyMediaByCityId: rt.historyMedia,
+    avatarId: ctx.avatarId,
     isOnline: ctx.isOnline,
     loading: rt.listLoading,
     errorText: rt.listError,
@@ -242,6 +245,39 @@ function buildAccountState(rt: FlowHostRuntime) {
   };
 }
 
+function handleVisitHistoryRequest(
+  rt: FlowHostRuntime,
+  nav: { readonly push: (entry: FlowEntry) => void },
+  summary: HistoryCitySummary,
+): void {
+  const token = ++rt.visitToken;
+  const canPushVisit = () =>
+    !rt.disposed && rt.visitToken === token && rt.stack[rt.stack.length - 1]?.kind === 'my_cities';
+  const ctrl = rt.options.getMyCityController?.();
+  if (!ctrl) {
+    if (canPushVisit()) {
+      nav.push({
+        kind: 'history_visit',
+        visitData: { summary, visitSnapshot: null, terrain: null },
+      });
+    }
+    return;
+  }
+  void ctrl
+    .loadHistoryVisit(summary)
+    .then((visitData) => {
+      if (canPushVisit()) nav.push({ kind: 'history_visit', visitData });
+    })
+    .catch(() => {
+      if (canPushVisit()) {
+        nav.push({
+          kind: 'history_visit',
+          visitData: { summary, visitSnapshot: null, terrain: null },
+        });
+      }
+    });
+}
+
 function mountMyCitiesView(
   rt: FlowHostRuntime,
   nav: {
@@ -259,27 +295,7 @@ function mountMyCitiesView(
       fetchCityList(rt);
     },
     onVisitHistory: (summary) => {
-      const ctrl = rt.options.getMyCityController?.();
-      if (!ctrl) {
-        nav.push({
-          kind: 'history_visit',
-          visitData: { summary, visitSnapshot: null, terrain: null },
-        });
-        return;
-      }
-      void ctrl
-        .loadHistoryVisit(summary)
-        .then((visitData) => {
-          if (!rt.disposed) nav.push({ kind: 'history_visit', visitData });
-        })
-        .catch(() => {
-          if (!rt.disposed) {
-            nav.push({
-              kind: 'history_visit',
-              visitData: { summary, visitSnapshot: null, terrain: null },
-            });
-          }
-        });
+      handleVisitHistoryRequest(rt, nav, summary);
     },
     onDeleteHistory: async (cityId) => {
       const ctrl = rt.options.getMyCityController?.();
@@ -289,8 +305,9 @@ function mountMyCitiesView(
         rt.historyCities = rt.historyCities.filter((item) => item.cityId !== cityId);
         rt.historyMedia.delete(cityId);
         rt.myCitiesHandle?.update(buildMyCitiesState(rt));
-      } catch {
+      } catch (err) {
         rt.options.onShowToast?.('删除历史城市失败，请稍后重试');
+        throw err;
       }
     },
     onOpenSettings: () => {
@@ -390,11 +407,16 @@ function mountAccountView(rt: FlowHostRuntime, onBack: () => void): ScreenView {
     onSelectAvatar: async (avatarId) => {
       const ctrl = rt.options.getMyCityController?.();
       if (!ctrl) return;
+      const token = ++rt.avatarToken;
       try {
         await ctrl.updateProfile({ avatarId });
-        if (!rt.disposed) rt.accountHandle?.update(buildAccountState(rt));
+        if (!rt.disposed && rt.avatarToken === token) {
+          rt.accountHandle?.update(buildAccountState(rt));
+        }
       } catch {
-        rt.options.onShowToast?.('切换头像失败，请稍后重试');
+        if (!rt.disposed && rt.avatarToken === token) {
+          rt.options.onShowToast?.('切换头像失败，请稍后重试');
+        }
       }
     },
     onConfirmDeleteAccount: async () => {
@@ -471,6 +493,7 @@ function mountTopEntry(
       summary: top.visitData.summary,
       visitSnapshot: top.visitData.visitSnapshot,
       terrain: top.visitData.terrain,
+      avatarId: rt.options.getContext().avatarId,
       instant: rt.options.frozenSim,
       onBack: () => {
         nav.pop();
@@ -521,6 +544,8 @@ function createFlowRuntime(options: MyCityFlowHostOptions): FlowHostRuntime {
     listLoading: false,
     listError: null,
     listToken: 0,
+    visitToken: 0,
+    avatarToken: 0,
     disposed: false,
   };
 }
@@ -529,16 +554,19 @@ function createFlowNavigator(rt: FlowHostRuntime) {
   const nav = {
     push(entry: FlowEntry) {
       if (rt.disposed) return;
+      rt.visitToken += 1;
       rt.stack = [...rt.stack, entry];
       mountTopEntry(rt, nav);
     },
     pop() {
       if (rt.disposed || rt.stack.length === 0) return;
+      rt.visitToken += 1;
       rt.stack = rt.stack.slice(0, -1);
       mountTopEntry(rt, nav);
     },
     clear() {
       if (rt.disposed || rt.stack.length === 0) return;
+      rt.visitToken += 1;
       rt.stack = [];
       mountTopEntry(rt, nav);
     },
@@ -555,6 +583,7 @@ export function createMyCityFlowHost(options: MyCityFlowHostOptions): MyCityFlow
     isOpen: () => rt.stack.length > 0,
     openMyCities() {
       if (rt.disposed) return;
+      rt.visitToken += 1;
       rt.stack = [{ kind: 'my_cities' }];
       mountTopEntry(rt, nav);
       fetchCityList(rt);
@@ -586,6 +615,8 @@ export function createMyCityFlowHost(options: MyCityFlowHostOptions): MyCityFlow
     destroy() {
       if (rt.disposed) return;
       rt.disposed = true;
+      rt.visitToken += 1;
+      rt.avatarToken += 1;
       rt.stack = [];
       clearActiveScreen(rt);
       rt.historyMedia.clear();

@@ -1258,4 +1258,242 @@ describe('我的城市、城市结束、改名、S2 队列与账号控制', () =
 
     flow.dispose();
   });
+
+  it('离线缓存进入同一城市后重连在线（resumeSameCityOnline）立即刷新档案与违规 S2', async () => {
+    const cachedCity = makeCity({
+      cityId: 'p1_reconn',
+      name: '旧违规城名',
+      nameStatus: 'approved',
+    });
+    const storage = createMemoryStorage({
+      [PRIVACY_VERSION_STORAGE_KEY]: '1',
+      [LOCAL_CITY_STORAGE_KEY]: JSON.stringify({
+        playerId: 'player-1',
+        city: cachedCity,
+        money: cachedCity.money,
+        savedAt: BASE_TIME - 60_000,
+      }),
+    });
+
+    let enterCalls = 0;
+    const client = createMockClient({
+      enter: vi.fn(() => {
+        enterCalls += 1;
+        if (enterCalls === 1) {
+          return Promise.reject(new GameClientError({ kind: 'network', message: 'offline' }));
+        }
+        return Promise.resolve(
+          makeEnterResult({
+            avatarId: 6, // 河马
+            nickname: '重连市长',
+            playerNameStatus: 'approved',
+            city: makeCity({
+              cityId: 'p1_reconn',
+              name: '旧违规城名',
+              nameStatus: 'violated',
+            }),
+          }),
+        );
+      }),
+    });
+
+    const flow = createStartFlow({ client, storage, now: () => BASE_TIME });
+    await flow.start();
+    expect(flow.store.get()).toMatchObject({ screen: 'city', offline: true });
+
+    await flow.handleNetworkOnline();
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city',
+      offline: false,
+      avatarId: 6,
+      playerNickname: '重连市长',
+      playerNameStatus: 'approved',
+      nameStatus: 'violated',
+      displayCityName: buildViolatedCityDisplayName(6),
+      forcedRenameTarget: 'city',
+    });
+
+    flow.dispose();
+  });
+
+  it('K1 结束态携带实时玩家档案，且在 K1 上修改昵称/头像实时回写 CityEndedScreenState', async () => {
+    const client = createMockClient({
+      enter: vi.fn(() =>
+        Promise.resolve(
+          makeEnterResult({
+            state: 'city_ended',
+            avatarId: 7,
+            nickname: '旧城主',
+            playerNameStatus: 'approved',
+            city: undefined,
+            sessionId: undefined,
+            endedCity: {
+              cityId: 'p1_ended',
+              name: '旧港城',
+              endReason: 'player_ended',
+              endedAt: BASE_TIME,
+              level: 5,
+              population: 9_200,
+            },
+          }),
+        ),
+      ),
+      updateProfile: vi.fn<GameClient['updateProfile']>((input) =>
+        Promise.resolve({
+          serverTime: BASE_TIME,
+          nickname: input.nickname ?? '旧城主',
+          nameStatus: 'approved' as const,
+          avatarId: input.avatarId ?? 7,
+        }),
+      ),
+    });
+
+    const flow = createStartFlow({ client, storage: createMemoryStorage(), now: () => BASE_TIME });
+    await flow.start();
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city_ended',
+      isOnline: true,
+      playerNickname: '旧城主',
+      playerNameStatus: 'approved',
+      avatarId: 7,
+    });
+
+    await flow.getMyCityController().updateProfile({ nickname: '新城主', avatarId: 9 });
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city_ended',
+      playerNickname: '新城主',
+      avatarId: 9,
+    });
+
+    flow.dispose();
+  });
+
+  it('并发 updateProfile 乱序返回时只应用最后一次调用的结果，避免旧响应覆盖新头像', async () => {
+    let resolveFirst!: (v: {
+      serverTime: number;
+      nickname: string | null;
+      nameStatus: 'approved';
+      avatarId: number;
+    }) => void;
+    let resolveSecond!: (v: {
+      serverTime: number;
+      nickname: string | null;
+      nameStatus: 'approved';
+      avatarId: number;
+    }) => void;
+    let callIdx = 0;
+
+    const client = createMockClient({
+      updateProfile: vi.fn<GameClient['updateProfile']>(
+        () =>
+          new Promise((resolve) => {
+            callIdx += 1;
+            if (callIdx === 1) resolveFirst = resolve;
+            else resolveSecond = resolve;
+          }),
+      ),
+    });
+
+    const flow = createStartFlow({ client, storage: createMemoryStorage(), now: () => BASE_TIME });
+    await flow.start();
+
+    const p1 = flow.getMyCityController().updateProfile({ avatarId: 2 });
+    const p2 = flow.getMyCityController().updateProfile({ avatarId: 5 });
+
+    // 第二次请求先返回
+    resolveSecond({
+      serverTime: BASE_TIME,
+      nickname: '老规划师',
+      nameStatus: 'approved',
+      avatarId: 5,
+    });
+    await p2;
+    expect(flow.store.get()).toMatchObject({ screen: 'city', avatarId: 5 });
+
+    // 第一次慢请求后返回，绝不能把 avatarId 回退成 2
+    resolveFirst({
+      serverTime: BASE_TIME,
+      nickname: '老规划师',
+      nameStatus: 'approved',
+      avatarId: 2,
+    });
+    await p1;
+    expect(flow.store.get()).toMatchObject({ screen: 'city', avatarId: 5 });
+
+    flow.dispose();
+  });
+
+  it('违规城市在兜底结束摘要与主动结束摘要中都会用动物默认名遮盖原城名', async () => {
+    // 1. 游玩中 CITY_ENDED 且 listCities 拉取失败：buildFallbackEndedSummary 必须遮盖违规名
+    const clientFallback = createMockClient({
+      enter: vi.fn(() =>
+        Promise.resolve(
+          makeEnterResult({
+            avatarId: 3, // 柴犬
+            city: makeCity({ name: '脏话城名', nameStatus: 'violated' }),
+          }),
+        ),
+      ),
+      syncCity: vi.fn(() =>
+        Promise.reject(
+          new GameClientError({
+            kind: 'server',
+            code: 'CITY_ENDED',
+            requestId: 'ce-violated',
+            message: 'CITY_ENDED',
+          }),
+        ),
+      ),
+      listCities: vi.fn(() => Promise.reject(new Error('offline'))),
+    });
+
+    const flowFallback = createStartFlow({
+      client: clientFallback,
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+    });
+    await flowFallback.start();
+    await flowFallback.getSyncController()?.syncNow();
+    await flushMicrotasks();
+
+    const fallbackState = flowFallback.store.get();
+    expect(fallbackState.screen).toBe('city_ended');
+    if (fallbackState.screen === 'city_ended') {
+      expect(fallbackState.endedCity.name).toBe(buildViolatedCityDisplayName(3));
+      expect(fallbackState.endedCity.name).not.toBe('脏话城名');
+    }
+    flowFallback.dispose();
+
+    // 2. 玩家主动结束违规城市：buildEndedCitySummaryFromContext 必须遮盖违规名
+    const adPort: RewardedVideoAdPort = {
+      isRewardedVideoAdConfigured: () => false,
+      showRewardedVideoAd: vi.fn(),
+    };
+    const clientManualEnd = createMockClient({
+      enter: vi.fn(() =>
+        Promise.resolve(
+          makeEnterResult({
+            avatarId: 4, // 小狐狸
+            adRuntime: makeAdRuntime(true),
+            city: makeCity({ name: '脏话城名', nameStatus: 'violated' }),
+          }),
+        ),
+      ),
+    });
+    const flowManual = createStartFlow({
+      client: clientManualEnd,
+      storage: createMemoryStorage(),
+      adPort,
+      now: () => BASE_TIME,
+    });
+    await flowManual.start();
+
+    const endRes = await flowManual.getMyCityController().endCurrentCity();
+    expect(endRes.status).toBe('ended');
+    if (endRes.status === 'ended') {
+      expect(endRes.endedCity.name).toBe(buildViolatedCityDisplayName(4));
+      expect(endRes.endedCity.name).not.toBe('脏话城名');
+    }
+    flowManual.dispose();
+  });
 });

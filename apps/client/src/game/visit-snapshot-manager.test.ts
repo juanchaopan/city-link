@@ -275,4 +275,61 @@ describe('参观快照管理器（CTVS v1）', () => {
       }),
     ).resolves.toBeNull();
   });
+
+  it('reg.updated 为 false 时不把被拒的旧快照写入 reg.visitFile 缓存，也不更新 lastUploads', async () => {
+    const cloudStorage = createMemoryCloudStorage();
+    const binaryStorage = createMemoryBinaryStorage();
+
+    // 云端已存在更新版本的快照（level 8, syncSeq 10）
+    const newerSave = makeSampleSave(10);
+    const newerSnap = buildVisitSnapshotFromSave(newerSave, { level: 8, climate: 'hot' });
+    const newerFile = 'visit/p1_1/10.bin.gz';
+    cloudStorage.files.set(newerFile, encodeVisitSnapshot(newerSnap));
+
+    const registerVisitSnapshot = vi.fn(() =>
+      Promise.resolve({
+        serverTime: 1_700_000_000_000,
+        cityId: 'p1_1',
+        visitFile: newerFile,
+        updated: false,
+      }),
+    );
+    const manager = createVisitSnapshotManager({
+      client: { registerVisitSnapshot },
+      cloudStorage,
+      binaryStorage,
+    });
+
+    // 上传较旧的 syncSeq=5 快照（level 2），服务端拒绝覆盖并返回更新的 visitFile
+    const olderSave = makeSampleSave(5);
+    const res = await manager.uploadVisitSnapshot({
+      cityId: 'p1_1',
+      syncSeq: 5,
+      save: olderSave,
+      level: 2,
+      climate: 'temperate',
+      gameDay: 1,
+    });
+    expect(res.updatedOnServer).toBe(false);
+    expect(res.visitFile).toBe(newerFile);
+
+    // 绝不能把被拒的 level 2 快照写入 newerFile 的内存缓存
+    expect(manager.getCachedSnapshot(newerFile)).toBeNull();
+    // 后续加载 newerFile 必须从云端拿到真正的 level 8 快照
+    const loaded = await manager.loadVisitSnapshot(newerFile);
+    expect(loaded?.level).toBe(8);
+    expect(loaded?.climate).toBe('hot');
+
+    // lastUploads 未被错误更新，再次尝试同 (syncSeq, gameDay) 上传不会被错误跳过
+    const retry = await manager.uploadVisitSnapshot({
+      cityId: 'p1_1',
+      syncSeq: 5,
+      save: olderSave,
+      level: 2,
+      climate: 'temperate',
+      gameDay: 1,
+    });
+    expect(retry.skipped).toBe(false);
+    expect(registerVisitSnapshot).toHaveBeenCalledTimes(2);
+  });
 });

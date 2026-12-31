@@ -12,6 +12,7 @@ import type { VisitSnapshotData } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, type FederatedPointerEvent, Graphics, Rectangle } from 'pixi.js';
+import { resolveCityDisplayName } from '../../game/start-flow-types';
 import { createVisitThumbnail, type VisitThumbnailHandle } from '../../render/visit-thumbnail';
 import { createNavyBackdrop, createOfflineBadge, createTopBar } from '../components';
 import { formatPopulation } from '../format';
@@ -42,6 +43,7 @@ export interface MyCitiesScreenState {
   readonly activeCityMedia?: CityCardMedia;
   readonly historyCities: readonly HistoryCitySummary[];
   readonly historyMediaByCityId?: ReadonlyMap<string, CityCardMedia>;
+  readonly avatarId?: number;
   readonly isOnline: boolean;
   readonly loading: boolean;
   readonly errorText: string | null;
@@ -163,11 +165,12 @@ function createCyanEyeButton(cityId: string, width: number, onPress: () => void)
 function attachHistoryCardMeta(
   card: Container,
   city: HistoryCitySummary,
+  displayName: string,
   pad: number,
   nameY: number,
 ): void {
   const nameText = createText(
-    city.name,
+    displayName,
     { fill: color.ink, fontSize: fontSize.title, fontWeight: 'bold' },
     false,
   );
@@ -202,22 +205,32 @@ function attachHistoryCardButtons(params: {
   readonly btnY: number;
   readonly isOnline: boolean;
   readonly holdButtons: HoldButtonHandle[];
+  readonly isAlive: () => boolean;
   readonly onVisit: () => void;
-  readonly onDelete: () => void;
+  readonly onDelete: () => Promise<void>;
 }): void {
-  const { card, cityId, pad, thumbW, btnY, isOnline, holdButtons, onVisit, onDelete } = params;
+  const { card, cityId, pad, thumbW, btnY, isOnline, holdButtons, isAlive, onVisit, onDelete } =
+    params;
   const btnGap = 6;
   const btnW = Math.floor((thumbW - btnGap) / 2);
   const eyeBtn = createCyanEyeButton(cityId, btnW, onVisit);
   eyeBtn.position.set(pad, btnY);
   card.addChild(eyeBtn);
 
+  let deleting = false;
   const trashHold = createHoldButton({
     name: `history-delete-btn-${cityId}`,
     text: '',
     width: btnW,
     disabled: !isOnline,
-    onConfirmed: onDelete,
+    onConfirmed: () => {
+      if (deleting || !isAlive()) return;
+      deleting = true;
+      void onDelete().catch(() => {
+        deleting = false;
+        if (isAlive()) trashHold.resetHold();
+      });
+    },
   });
   const trashIcon = new Graphics();
   drawTrashIcon(trashIcon, btnW / 2, (size.minTouch - 3) / 2, 9);
@@ -233,17 +246,21 @@ function attachHistoryCardButtons(params: {
   }
 }
 
-function createHistoryCard(params: {
+interface HistoryCardParams {
   readonly city: HistoryCitySummary;
+  readonly displayName: string;
   readonly width: number;
   readonly isOnline: boolean;
   readonly media?: CityCardMedia;
   readonly ownedThumbs: VisitThumbnailHandle[];
   readonly holdButtons: HoldButtonHandle[];
+  readonly isAlive: () => boolean;
   readonly onVisit: () => void;
-  readonly onDelete: () => void;
-}): Container {
-  const { city, width, isOnline, media, ownedThumbs, holdButtons, onVisit, onDelete } = params;
+  readonly onDelete: () => Promise<void>;
+}
+
+function createHistoryCard(params: HistoryCardParams): Container {
+  const { city, displayName, width, isOnline, media, ownedThumbs, holdButtons } = params;
   const pad = 8;
   const thumbW = width - pad * 2;
   const thumbH = Math.round(thumbW * 0.66);
@@ -275,7 +292,7 @@ function createHistoryCard(params: {
       .roundRect(pad, pad, thumbW, thumbH, radius.s)
       .stroke({ color: color.brownMuted, width: 1.2 }),
   );
-  attachHistoryCardMeta(card, city, pad, pad + thumbH + 8);
+  attachHistoryCardMeta(card, city, displayName, pad, pad + thumbH + 8);
   attachHistoryCardButtons({
     card,
     cityId: city.cityId,
@@ -284,8 +301,9 @@ function createHistoryCard(params: {
     btnY: cardH - pad - size.minTouch,
     isOnline,
     holdButtons,
-    onVisit,
-    onDelete,
+    isAlive: params.isAlive,
+    onVisit: params.onVisit,
+    onDelete: params.onDelete,
   });
   return card;
 }
@@ -346,9 +364,11 @@ function populateHistoryCardsGrid(params: {
   readonly state: MyCitiesScreenState;
   readonly ownedThumbs: VisitThumbnailHandle[];
   readonly holdButtons: HoldButtonHandle[];
+  readonly isAlive: () => boolean;
   readonly options: MyCitiesScreenOptions;
 }): number {
-  const { content, innerW, state, ownedThumbs, holdButtons, options } = params;
+  const { content, innerW, state, ownedThumbs, holdButtons, isAlive, options } = params;
+  const avatarId = state.avatarId ?? 1;
   let y = params.startY;
   const colGap = space.m;
   const cardW = Math.floor((innerW - colGap) / 2);
@@ -357,17 +377,17 @@ function populateHistoryCardsGrid(params: {
     const col = idx % 2;
     const card = createHistoryCard({
       city,
+      displayName: resolveCityDisplayName(city, avatarId),
       width: cardW,
       isOnline: state.isOnline,
       media: state.historyMediaByCityId?.get(city.cityId),
       ownedThumbs,
       holdButtons,
+      isAlive,
       onVisit: () => {
         options.onVisitHistory(city);
       },
-      onDelete: () => {
-        void options.onDeleteHistory(city.cityId);
-      },
+      onDelete: () => options.onDeleteHistory(city.cityId),
     });
     card.position.set(space.m + col * (cardW + colGap), y);
     content.addChild(card);
@@ -387,6 +407,7 @@ function populateHistorySection(params: {
   readonly state: MyCitiesScreenState;
   readonly ownedThumbs: VisitThumbnailHandle[];
   readonly holdButtons: HoldButtonHandle[];
+  readonly isAlive: () => boolean;
   readonly options: MyCitiesScreenOptions;
 }): number {
   const { content, innerW, state, options } = params;
@@ -463,6 +484,70 @@ function buildMyCitiesChrome(options: MyCitiesScreenOptions) {
   return { view, scrollViewport, scrollContent, viewportH };
 }
 
+interface RenderedCardSnapshot {
+  readonly key: string;
+  readonly visitSnapshot: VisitSnapshotData | null;
+  readonly terrain: TerrainData | null;
+}
+
+interface RenderedMyCitiesSnapshot {
+  readonly headerKey: string;
+  readonly active: RenderedCardSnapshot | null;
+  readonly history: readonly RenderedCardSnapshot[];
+}
+
+function buildRenderSnapshot(state: MyCitiesScreenState): RenderedMyCitiesSnapshot {
+  const avatarId = state.avatarId ?? 1;
+  const active = state.activeCity
+    ? {
+        key: JSON.stringify([
+          state.activeCity.cityId,
+          state.activeCityDisplayName ?? resolveCityDisplayName(state.activeCity, avatarId),
+          state.activeCity.level,
+          state.activeCity.population,
+          state.activeCity.regionName,
+        ]),
+        visitSnapshot: state.activeCityMedia?.visitSnapshot ?? null,
+        terrain: state.activeCityMedia?.terrain ?? null,
+      }
+    : null;
+  const history = state.historyCities.map((city) => {
+    const media = state.historyMediaByCityId?.get(city.cityId);
+    return {
+      key: JSON.stringify([
+        city.cityId,
+        resolveCityDisplayName(city, avatarId),
+        city.level,
+        city.endReason,
+        city.endedAt,
+      ]),
+      visitSnapshot: media?.visitSnapshot ?? null,
+      terrain: media?.terrain ?? null,
+    };
+  });
+  return {
+    headerKey: JSON.stringify([state.isOnline, state.loading, state.errorText]),
+    active,
+    history,
+  };
+}
+
+function sameCardSnapshot(a: RenderedCardSnapshot | null, b: RenderedCardSnapshot | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.key === b.key && a.visitSnapshot === b.visitSnapshot && a.terrain === b.terrain;
+}
+
+function areMyCitiesSnapshotsEqual(
+  prev: RenderedMyCitiesSnapshot | null,
+  next: RenderedMyCitiesSnapshot,
+): boolean {
+  if (prev?.headerKey !== next.headerKey) return false;
+  if (!sameCardSnapshot(prev.active, next.active)) return false;
+  if (prev.history.length !== next.history.length) return false;
+  return prev.history.every((item, idx) => sameCardSnapshot(item, next.history[idx] ?? null));
+}
+
 function renderMyCitiesContent(params: {
   readonly scrollContent: Container;
   readonly scroll: ScrollCtx;
@@ -471,8 +556,11 @@ function renderMyCitiesContent(params: {
   readonly options: MyCitiesScreenOptions;
   readonly ownedThumbs: VisitThumbnailHandle[];
   readonly holdButtons: HoldButtonHandle[];
+  readonly isAlive: () => boolean;
 }): void {
-  const { scrollContent, scroll, viewportH, state, options, ownedThumbs, holdButtons } = params;
+  const { scrollContent, scroll, viewportH, state, options, ownedThumbs, holdButtons, isAlive } =
+    params;
+  const avatarId = state.avatarId ?? 1;
   const innerW = Math.max(240, options.metrics.width - space.m * 2);
   let y = 0;
   if (state.activeCity) {
@@ -480,7 +568,8 @@ function renderMyCitiesContent(params: {
     divider.position.set(space.m, y);
     const activeCard = createActiveCityCard({
       activeCity: state.activeCity,
-      displayName: state.activeCityDisplayName ?? state.activeCity.name,
+      displayName:
+        state.activeCityDisplayName ?? resolveCityDisplayName(state.activeCity, avatarId),
       width: innerW,
       media: state.activeCityMedia,
       ownedThumbs,
@@ -497,11 +586,18 @@ function renderMyCitiesContent(params: {
     state,
     ownedThumbs,
     holdButtons,
+    isAlive,
     options,
   });
   scroll.maxScrollY = Math.max(0, totalH - viewportH);
   scroll.scrollY = Math.max(-scroll.maxScrollY, Math.min(0, scroll.scrollY));
   scrollContent.y = Math.round(scroll.scrollY);
+}
+
+function applyWheelScroll(scroll: ScrollCtx, content: Container, deltaY: number): void {
+  if (scroll.maxScrollY <= 0) return;
+  scroll.scrollY = Math.max(-scroll.maxScrollY, Math.min(0, scroll.scrollY - deltaY * 0.4));
+  content.y = Math.round(scroll.scrollY);
 }
 
 /** 创建 J1 我的城市整屏。 */
@@ -513,15 +609,22 @@ export function createMyCitiesScreen(options: MyCitiesScreenOptions): MyCitiesSc
   const ownedThumbs: VisitThumbnailHandle[] = [];
   const holdButtons: HoldButtonHandle[] = [];
   let destroyed = false;
+  let renderGeneration = 0;
+  let lastSnapshot: RenderedMyCitiesSnapshot | null = null;
 
   const clearDynamic = () => {
+    renderGeneration += 1;
     for (const thumb of ownedThumbs.splice(0)) thumb.destroy();
     holdButtons.splice(0);
     for (const child of scrollContent.removeChildren()) child.destroy({ children: true });
   };
   const render = (state: MyCitiesScreenState) => {
     if (destroyed) return;
+    const nextSnapshot = buildRenderSnapshot(state);
+    if (areMyCitiesSnapshotsEqual(lastSnapshot, nextSnapshot)) return;
+    lastSnapshot = nextSnapshot;
     clearDynamic();
+    const generation = renderGeneration;
     renderMyCitiesContent({
       scrollContent,
       scroll,
@@ -530,6 +633,7 @@ export function createMyCitiesScreen(options: MyCitiesScreenOptions): MyCitiesSc
       options,
       ownedThumbs,
       holdButtons,
+      isAlive: () => !destroyed && renderGeneration === generation,
     });
   };
 
@@ -537,16 +641,11 @@ export function createMyCitiesScreen(options: MyCitiesScreenOptions): MyCitiesSc
   return {
     view,
     update: render,
-    tickFrame(deltaMs) {
+    tickFrame: (deltaMs) => {
       for (const hb of holdButtons) hb.step(deltaMs);
     },
-    handleWheelZoom(event: WheelZoomInput) {
-      if (scroll.maxScrollY <= 0) return;
-      scroll.scrollY = Math.max(
-        -scroll.maxScrollY,
-        Math.min(0, scroll.scrollY - event.deltaY * 0.4),
-      );
-      scrollContent.y = Math.round(scroll.scrollY);
+    handleWheelZoom: (event: WheelZoomInput) => {
+      applyWheelScroll(scroll, scrollContent, event.deltaY);
     },
     handlePointerCancel() {
       scroll.dragging = false;

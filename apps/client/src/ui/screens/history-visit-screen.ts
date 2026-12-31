@@ -11,6 +11,7 @@ import type { VisitSnapshotData } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { ButtonContainer } from '@pixi/ui';
 import { Container, Graphics, Rectangle } from 'pixi.js';
+import { resolveCityDisplayName } from '../../game/start-flow-types';
 import {
   createVisitCityView,
   type VisitCityViewHandle,
@@ -32,6 +33,7 @@ export interface HistoryVisitScreenOptions {
   readonly summary: HistoryCitySummary;
   readonly visitSnapshot: VisitSnapshotData | null;
   readonly terrain: TerrainData | null;
+  readonly avatarId?: number;
   readonly instant?: boolean;
   readonly onBack: () => void;
 }
@@ -70,6 +72,7 @@ function createHistoryVisitTopBanner(
   metrics: UiLayoutMetrics,
   summary: HistoryCitySummary,
   onBack: () => void,
+  avatarId: number,
 ): Container {
   const banner = new Container();
   banner.label = 'history-visit-top-banner';
@@ -111,8 +114,9 @@ function createHistoryVisitTopBanner(
   dateText.position.set(dateChipX + 23, dateChipY + dateChipH / 2);
   banner.addChild(dateText);
 
+  const displayName = resolveCityDisplayName(summary, avatarId);
   const titleText = createText(
-    `${summary.name} · Lv${String(summary.level)}`,
+    `${displayName} · Lv${String(summary.level)}`,
     { fill: color.textPrimary, fontSize: fontSize.body, fontWeight: 'bold' },
     false,
   );
@@ -245,7 +249,7 @@ export function createHistoryVisitScreen(
   view.addChild(
     cityView.view,
     bubbleLayer,
-    createHistoryVisitTopBanner(metrics, summary, options.onBack),
+    createHistoryVisitTopBanner(metrics, summary, options.onBack, options.avatarId ?? 1),
   );
   return {
     view,

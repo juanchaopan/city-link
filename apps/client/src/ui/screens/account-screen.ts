@@ -225,46 +225,63 @@ function createOtherNavRow(params: {
 function buildDeleteConfirmActions(
   panel: ReturnType<typeof createParchmentPanel>,
   panelH: number,
-  callbacks: { readonly onCancel: () => void; readonly onConfirm: () => Promise<void> },
+  callbacks: {
+    readonly onCancel: () => void;
+    readonly onConfirm: () => Promise<void>;
+    readonly isModalAlive: () => boolean;
+  },
 ): HoldButtonHandle {
   const btnY = panelH - space.l - size.minTouch;
   const cancelW = 88;
   const holdW = panel.contentWidth - cancelW - space.s;
 
   let deleting = false;
+  const cancelBtn = createActionButton({
+    label: '取消',
+    variant: 'cyan',
+    width: cancelW,
+    height: size.minTouch,
+    onPress: () => {
+      if (deleting || !callbacks.isModalAlive()) return;
+      callbacks.onCancel();
+    },
+  });
+  cancelBtn.label = 'account-delete-cancel-btn';
+  cancelBtn.position.set(panel.contentPadding + holdW + space.s, btnY);
+
   const holdBtn = createHoldButton({
     name: 'account-delete-confirm-hold',
     text: '按住注销',
     width: holdW,
     onConfirmed: () => {
-      if (deleting) return;
+      if (deleting || !callbacks.isModalAlive()) return;
       deleting = true;
+      cancelBtn.enabled = false;
+      cancelBtn.alpha = 0.6;
       holdBtn.setText('注销中…');
       void callbacks.onConfirm().catch(() => {
         deleting = false;
-        holdBtn.cancelHold();
+        if (!callbacks.isModalAlive()) return;
+        cancelBtn.enabled = true;
+        cancelBtn.alpha = 1;
+        holdBtn.resetHold();
         holdBtn.setText('按住注销');
       });
     },
   });
   holdBtn.view.position.set(panel.contentPadding, btnY);
 
-  const cancelBtn = createActionButton({
-    label: '取消',
-    variant: 'cyan',
-    width: cancelW,
-    height: size.minTouch,
-    onPress: callbacks.onCancel,
-  });
-  cancelBtn.label = 'account-delete-cancel-btn';
-  cancelBtn.position.set(panel.contentPadding + holdW + space.s, btnY);
   panel.view.addChild(holdBtn.view, cancelBtn);
   return holdBtn;
 }
 
 function createDeleteConfirmModal(
   metrics: UiLayoutMetrics,
-  callbacks: { readonly onCancel: () => void; readonly onConfirm: () => Promise<void> },
+  callbacks: {
+    readonly onCancel: () => void;
+    readonly onConfirm: () => Promise<void>;
+    readonly isModalAlive: () => boolean;
+  },
 ): { readonly view: Container; readonly holdBtn: HoldButtonHandle } {
   const root = new Container();
   root.label = 'account-delete-confirm-modal';
@@ -403,7 +420,9 @@ function createAccountModalManager(
 ): AccountModalManager {
   let nicknameModal: NameInputModalHandle | null = null;
   let deleteHold: HoldButtonHandle | null = null;
+  let modalToken = 0;
   const clear = () => {
+    modalToken += 1;
     nicknameModal?.destroy();
     nicknameModal = null;
     deleteHold = null;
@@ -424,9 +443,11 @@ function createAccountModalManager(
     openDeleteConfirm(state) {
       if (!state.isOnline || isDestroyed()) return;
       clear();
+      const token = ++modalToken;
       const modal = createDeleteConfirmModal(options.metrics, {
         onCancel: clear,
         onConfirm: options.onConfirmDeleteAccount,
+        isModalAlive: () => !isDestroyed() && modalToken === token,
       });
       deleteHold = modal.holdBtn;
       modalLayer.addChild(modal.view);
