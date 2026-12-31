@@ -1,4 +1,5 @@
 import {
+  buildViolatedCityDisplayName,
   validateCityName,
   type CityDeleteHistoryResult,
   type CityEndReason,
@@ -55,14 +56,22 @@ function resolveTerrainFileId(slotCtx: SlotContext): string {
   return `terrain/c${String(slotCtx.country.seq)}/v${String(slotCtx.slot.terrain_version)}/${slotCtx.slot.id}.bin.gz`;
 }
 
+function resolveMaskedCityName(
+  city: Pick<CityDoc, 'name' | 'name_status'>,
+  ownerAvatarId: number,
+): string {
+  return city.name_status === 'violated' ? buildViolatedCityDisplayName(ownerAvatarId) : city.name;
+}
+
 function toMyCitySummary(
   city: CityDoc,
   slotCtx: SlotContext,
   summary: CitySummaryDoc | undefined,
+  ownerAvatarId: number,
 ): MyCitySummary {
   const result: MyCitySummary = {
     cityId: city.id,
-    name: city.name,
+    name: resolveMaskedCityName(city, ownerAvatarId),
     nameStatus: city.name_status,
     nameChangedAt: city.name_changed_at,
     level: city.level,
@@ -81,10 +90,11 @@ function toMyCitySummary(
   return result;
 }
 
-/** 构造 `enter` 返回的已结束城市摘要（补齐协议 v14 地区、地形、等级、人口与参观快照字段）。 */
+/** 构造 `enter` 返回的已结束城市摘要（补齐协议 v14 地区、地形、等级、人口与参观快照字段，违规名按头像掩码）。 */
 export async function buildEndedCitySummary(
   deps: Pick<MyCityDeps, 'repository' | 'world'>,
   city: CityDoc,
+  ownerAvatarId: number,
 ): Promise<EndedCitySummary> {
   const [slotCtx, summary] = await Promise.all([
     deps.world.getSlotContext(city.slot_id),
@@ -94,7 +104,7 @@ export async function buildEndedCitySummary(
   ]);
   const out: EndedCitySummary = {
     cityId: city.id,
-    name: city.name,
+    name: resolveMaskedCityName(city, ownerAvatarId),
     endReason: city.end_reason ?? 'ended',
     endedAt: city.ended_at ?? city.last_sync_at,
     level: city.level,
@@ -119,13 +129,14 @@ function buildHistoryCitySummaries(
   historyDocs: readonly CityDoc[],
   slotContexts: ReadonlyMap<string, SlotContext>,
   summaryById: ReadonlyMap<string, CitySummaryDoc>,
+  ownerAvatarId: number,
 ): HistoryCitySummary[] {
   const historyCities: HistoryCitySummary[] = [];
   for (const doc of historyDocs) {
     const slotCtx = slotContexts.get(doc.slot_id);
     if (!slotCtx) continue;
     historyCities.push({
-      ...toMyCitySummary(doc, slotCtx, summaryById.get(doc.id)),
+      ...toMyCitySummary(doc, slotCtx, summaryById.get(doc.id), ownerAvatarId),
       endedAt: doc.ended_at ?? doc.last_sync_at,
       endReason: normalizeCityEndReason(doc.end_reason),
     });
@@ -159,13 +170,18 @@ export async function executeListMyCities(
   const activeSlotCtx = activeDoc ? slotContexts.get(activeDoc.slot_id) : undefined;
   const activeCity =
     activeDoc && activeSlotCtx
-      ? toMyCitySummary(activeDoc, activeSlotCtx, summaryById.get(activeDoc.id))
+      ? toMyCitySummary(activeDoc, activeSlotCtx, summaryById.get(activeDoc.id), player.avatar_id)
       : null;
 
   return {
     serverTime: deps.now(),
     activeCity,
-    historyCities: buildHistoryCitySummaries(historyDocs, slotContexts, summaryById),
+    historyCities: buildHistoryCitySummaries(
+      historyDocs,
+      slotContexts,
+      summaryById,
+      player.avatar_id,
+    ),
   };
 }
 
@@ -181,19 +197,19 @@ async function removeStorageFileBestEffort(
   }
 }
 
-/** 永久清除指定历史城市的全部数据库记录与云存储文件（供删除历史城、注销与 180 天维护共用）。 */
+/** 永久清除指定历史城市的全部云存储文件与数据库记录（先验 history、先删文件与子集合、最后删主文档）。 */
 export async function purgeHistoryCityAndFiles(
   deps: Pick<MyCityDeps, 'repository' | 'verifiedStorage'>,
-  city: Pick<CityDoc, 'id' | 'visit_file' | 'save_file' | 'verified_file'>,
+  city: Pick<CityDoc, 'id' | 'status' | 'visit_file' | 'save_file' | 'verified_file'>,
 ): Promise<boolean> {
-  const purged = await deps.repository.purgeHistoryCityData(city.id);
-  if (!purged) return false;
+  const latest = await deps.repository.findCityById(city.id);
+  if (latest?.status !== 'history') return false;
   await Promise.all([
-    removeStorageFileBestEffort(deps.verifiedStorage, city.visit_file),
-    removeStorageFileBestEffort(deps.verifiedStorage, city.save_file),
-    removeStorageFileBestEffort(deps.verifiedStorage, city.verified_file),
+    removeStorageFileBestEffort(deps.verifiedStorage, latest.visit_file ?? city.visit_file),
+    removeStorageFileBestEffort(deps.verifiedStorage, latest.save_file ?? city.save_file),
+    removeStorageFileBestEffort(deps.verifiedStorage, latest.verified_file ?? city.verified_file),
   ]);
-  return true;
+  return deps.repository.purgeHistoryCityData(city.id);
 }
 
 /** 永久删除历史城市全部数据库记录与云存储文件（禁止删除在用或结束中的城市）。 */

@@ -15,6 +15,7 @@ import type {
 } from '../../modules/trade/repository/trade-repository';
 import {
   cloneRecord,
+  compareByIdAsc,
   createMemoryDatabase,
   type MemoryDatabase,
   type StoredMemoryMailDoc,
@@ -450,7 +451,7 @@ function listOldCreditsBatchInMemory(
   const maxBatch = Math.max(1, Math.trunc(limit));
   return Array.from(db.credits.values())
     .filter((c) => c.created_at <= createdBeforeMs && (afterId === undefined || c.id > afterId))
-    .sort((a, b) => a.id.localeCompare(b.id))
+    .sort(compareByIdAsc)
     .slice(0, maxBatch)
     .map(cloneRecord);
 }

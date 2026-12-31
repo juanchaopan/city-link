@@ -6,85 +6,22 @@ import {
   citySyncResultSchema,
   enterResultSchema,
   PROTOCOL_VERSION,
-  REQUIRED_PRIVACY_VERSION,
   slotPreviewResultSchema,
-  type GameResponse,
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
 import { describe, expect, it } from 'vitest';
 import { runAccountDeleteJob } from './app-account-delete';
 import { runDailyMaintenanceJob } from './app-maintenance';
-import { createMemoryServer, type MemoryServer } from './memory';
+import { createMemoryServer } from './memory';
 import { DAY_MS, makeOrderedPairId } from './modules/shared';
+import {
+  createCityForPlayer,
+  emptySyncChanges as emptyChanges,
+  mustOk,
+  mustPresent,
+} from './testing/account-city-test-helpers';
 
 const HOUR_MS = 3_600_000;
-
-function mustOk<T>(res: GameResponse, parse: (data: unknown) => T): T {
-  expect(res.ok).toBe(true);
-  if (!res.ok) throw new Error(`unexpected error: ${res.code}`);
-  return parse(res.data);
-}
-
-function mustPresent<T>(value: T | null | undefined, label: string): T {
-  if (value === null || value === undefined) throw new Error(`missing ${label}`);
-  return value;
-}
-
-function emptyChanges() {
-  return {
-    zonePatches: [],
-    buildingsUpsert: [],
-    buildingsRemove: [],
-    roadsUpsert: [],
-    roadsRemove: [],
-    railsUpsert: [],
-    railsRemove: [],
-    objectsUpsert: [],
-    objectsRemove: [],
-    constructionsUpsert: [],
-    constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
-    clearedForestTiles: 0,
-    opLogCount: 0,
-    opLogDigest: '',
-  };
-}
-
-async function createCityForPlayer(server: MemoryServer, openid: string, name: string) {
-  const entered = mustOk(
-    await server.call({ action: 'enter', protocolVersion: PROTOCOL_VERSION }, openid),
-    (d) => enterResultSchema.parse(d),
-  );
-  await server.call(
-    {
-      action: 'privacy.agree',
-      protocolVersion: PROTOCOL_VERSION,
-      version: REQUIRED_PRIVACY_VERSION,
-    },
-    openid,
-  );
-  const preview = mustOk(
-    await server.call({ action: 'slot.preview', protocolVersion: PROTOCOL_VERSION }, openid),
-    (d) => slotPreviewResultSchema.parse(d),
-  );
-  const created = mustOk(
-    await server.call(
-      {
-        action: 'city.create',
-        protocolVersion: PROTOCOL_VERSION,
-        slotId: preview.current.slotId,
-        name,
-      },
-      openid,
-    ),
-    (d) => cityCreateResultSchema.parse(d),
-  );
-  return {
-    playerId: entered.playerId,
-    cityId: created.city.cityId,
-    slotId: preview.current.slotId,
-    sessionId: created.sessionId,
-  };
-}
 
 describe('改名直扣、同步违规上报、资料修改、立即注销与每日维护全阶段（#39 单元 3）', () => {
   it('city.rename：首次免费、29天23时直扣（同步扣 save_money 与余额不足拒改）、满30天免费、违规免费不占冷却、审核拒审/不可用与并发竞态', async () => {

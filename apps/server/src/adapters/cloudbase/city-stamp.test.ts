@@ -15,7 +15,7 @@ import { createCloudbaseTradeRepository } from './trade-repository';
 
 function createCloudbaseHarness() {
   fake.reset();
-  fake.table('player').set('p1', { _id: 'p1', city_id: null, city_count: 0 });
+  fake.table('player').set('p1', { _id: 'p1', status: 'active', city_id: null, city_count: 0 });
   fake.table('slot').set('c_1_1_1', { _id: 'c_1_1_1', free: true, held_by: null });
   return {
     repo: createCloudbaseCityRepository(),
@@ -35,7 +35,11 @@ describe('云开发 city 仓储的盖章与生命周期契约', () => {
         const { city } = makeCreateCityInput(playerId, slotId);
         fake.table('city').set(cityId, { ...city, _id: cityId });
       },
-      seedReward(mailId, playerId, cityId) {
+      setPlayerStatus(playerId, status) {
+        const player = fake.table('player').get(playerId);
+        if (player) player.status = status;
+      },
+      seedReward(mailId, playerId, cityId, claimedAt = null) {
         fake.table('reward').set(mailId, {
           _id: mailId,
           mail_id: mailId,
@@ -43,7 +47,7 @@ describe('云开发 city 仓储的盖章与生命周期契约', () => {
           city_id: cityId,
           level: 2,
           money: 1_500_000,
-          claimed_at: null,
+          claimed_at: claimedAt,
           doubled: false,
           created_at: 1_000,
         });

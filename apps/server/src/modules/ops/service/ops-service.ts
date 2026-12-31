@@ -178,7 +178,7 @@ export interface TickHandlers {
   runDailyMaintenanceTrade?: (
     input: DailyMaintenanceTradeInput,
   ) => Promise<DailyMaintenanceTradeOutcome>;
-  runCityEnd?: (cityId: string, endReason: string) => Promise<void>;
+  runCityEnd?: (cityId: string, endReason: string, budgetDeadlineMs?: number) => Promise<boolean>;
   runAccountDelete?: (input: AccountDeleteJobInput) => Promise<AccountDeleteJobOutcome>;
   loadHourlyNotificationWork?: (nowMs: number) => Promise<HourlyNotificationWork>;
 }
@@ -384,9 +384,17 @@ async function runSingleCityEndJob(ctx: TickContext, job: JobDoc): Promise<boole
       typeof job.payload.endReason === 'string' && job.payload.endReason.length > 0
         ? job.payload.endReason
         : 'ended';
-    await ctx.handlers.runCityEnd(job.key, endReason);
-    await ctx.jobRepo.completeJob(job.id, ctx.owner, ctx.now());
-    return true;
+    const completed = await ctx.handlers.runCityEnd(job.key, endReason, ctx.budgetDeadlineMs);
+    if (completed) {
+      await ctx.jobRepo.completeJob(job.id, ctx.owner, ctx.now());
+      return true;
+    }
+    await ctx.jobRepo.rescheduleJob(job.id, ctx.owner, {
+      step: job.step + 1,
+      payload: job.payload,
+      updatedAt: ctx.now(),
+    });
+    return false;
   } catch (error) {
     await handleJobError(ctx, job, error);
     return false;

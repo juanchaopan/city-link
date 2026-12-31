@@ -50,16 +50,22 @@ export async function markCitySummaryEndedInCloudbase(
     .update({ data: { ended: true } });
 }
 
-/** 条件推进处于 ending 态城市的 end_step 与清理后文件指针。 */
+/** 单调条件推进处于 ending 态城市的 end_step 与清理后文件指针（绝不回退已推进步骤）。 */
 export async function updateCityEndProgressInCloudbase(
   db: CloudbaseDatabase,
   cityId: string,
   patch: UpdateCityEndProgressPatch,
 ): Promise<void> {
+  if (patch.end_step <= 0) return;
+  const _ = db.command;
   const data: Record<string, unknown> = { end_step: patch.end_step };
   if (patch.save_file === null) data.save_file = null;
   if (patch.verified_file === null) data.verified_file = null;
-  await db.collection('city').where({ _id: cityId, status: 'ending' }).update({ data });
+  const condition = _.or([
+    { _id: cityId, status: 'ending', end_step: _.lt(patch.end_step) },
+    { _id: cityId, status: 'ending', end_step: null },
+  ]) as Record<string, unknown>;
+  await db.collection('city').where(condition).update({ data });
 }
 
 /** 单事务按 syncSeq 单调条件登记参观快照路径，旧序号不会覆盖新快照。 */
@@ -92,17 +98,15 @@ export async function registerCityVisitSnapshotInCloudbase(
   );
 }
 
-/** 仅删除处于 history 状态的历史城市及其全部关联数据库记录。 */
+/** 仅删除处于 history 状态的历史城市：先删子集合（保留未领跨城升级奖励），最后条件删 city 主文档作为提交点。 */
 export async function purgeHistoryCityDataInCloudbase(
   db: CloudbaseDatabase,
   cityId: string,
 ): Promise<boolean> {
-  const removed = await db.collection('city').where({ _id: cityId, status: 'history' }).remove();
-  if ((removed.stats?.removed ?? 0) === 0) {
-    const existing = await getDocOrNull<StoredDoc<CityDoc>>(db.collection('city').doc(cityId));
-    if (existing) return false;
-  }
+  const existing = await getDocOrNull<StoredDoc<CityDoc>>(db.collection('city').doc(cityId));
+  if (existing?.status !== 'history') return false;
 
+  const _ = db.command;
   await Promise.all([
     db.collection('city_summary').where({ _id: cityId }).remove(),
     db.collection('city_snapshot').where({ _id: cityId }).remove(),
@@ -110,13 +114,48 @@ export async function purgeHistoryCityDataInCloudbase(
     db.collection('credit_counter').where({ _id: cityId }).remove(),
     db.collection('credit').where({ city_id: cityId }).remove(),
     db.collection('offline_claim').where({ city_id: cityId }).remove(),
-    db.collection('reward').where({ city_id: cityId }).remove(),
+    db
+      .collection('reward')
+      .where({ city_id: cityId, claimed_at: _.neq(null) })
+      .remove(),
     db.collection('sync_audit').where({ city_id: cityId }).remove(),
   ]);
-  return true;
+
+  const removed = await db.collection('city').where({ _id: cityId, status: 'history' }).remove();
+  return (removed.stats?.removed ?? 0) > 0;
 }
 
-/** 单事务原子校验 30 天间隔、扣费并更新 city 名称与 city_snapshot.name。 */
+function evaluateAndBuildRenamePatch(city: StoredDoc<CityDoc>, input: RenameCityTxInput) {
+  const hasSaveMoney = typeof city.save_money === 'number';
+  const decision = evaluateCityRenameTxDecision(
+    {
+      name_status: city.name_status,
+      name_changed_at: city.name_changed_at ?? null,
+      money: city.money,
+      save_money: hasSaveMoney ? city.save_money : null,
+    },
+    {
+      serverNow: input.serverNow,
+      freeIntervalMs: input.freeIntervalMs,
+      renameFee: input.renameFee,
+    },
+  );
+  if (!decision.ok) return null;
+  const nextSyncSeq = (typeof city.sync_seq === 'number' ? city.sync_seq : 0) + 1;
+  const patch: Record<string, unknown> = {
+    name: input.name,
+    name_status: 'approved',
+    name_changed_at: decision.nextNameChangedAt,
+    money: decision.nextMoney,
+    sync_seq: nextSyncSeq,
+  };
+  if (decision.feeCharged > 0 && hasSaveMoney) {
+    patch.save_money = decision.nextSaveMoney;
+  }
+  return { decision, patch };
+}
+
+/** 单事务原子校验 30 天间隔、扣费、递增 sync_seq 并更新 city 名称与 city_snapshot.name。 */
 export async function renameCityInCloudbase(
   db: CloudbaseDatabase,
   input: RenameCityTxInput,
@@ -127,23 +166,9 @@ export async function renameCityInCloudbase(
       if (city?.player_id !== input.playerId) return { status: 'not_found' } as const;
       if (city.status !== 'active') return { status: 'city_ended' } as const;
 
-      const decision = evaluateCityRenameTxDecision(city, {
-        serverNow: input.serverNow,
-        freeIntervalMs: input.freeIntervalMs,
-        renameFee: input.renameFee,
-      });
-      if (!decision.ok) return { status: 'insufficient_money' } as const;
-
-      const patch: Record<string, unknown> = {
-        name: input.name,
-        name_status: 'approved',
-        name_changed_at: decision.nextNameChangedAt,
-        money: decision.nextMoney,
-      };
-      if (decision.feeCharged > 0 && city.save_money !== null) {
-        patch.save_money = decision.nextSaveMoney;
-      }
-      await tx.collection('city').doc(input.cityId).update({ data: patch });
+      const built = evaluateAndBuildRenamePatch(city, input);
+      if (!built) return { status: 'insufficient_money' } as const;
+      await tx.collection('city').doc(input.cityId).update({ data: built.patch });
 
       const snapshot = await getDocOrNull<StoredDoc<CitySnapshotDoc>>(
         tx.collection('city_snapshot').doc(input.cityId),
@@ -158,9 +183,9 @@ export async function renameCityInCloudbase(
         status: 'renamed',
         name: input.name,
         nameStatus: 'approved',
-        nameChangedAt: decision.nextNameChangedAt,
-        feeCharged: decision.feeCharged,
-        money: decision.nextMoney,
+        nameChangedAt: built.decision.nextNameChangedAt,
+        feeCharged: built.decision.feeCharged,
+        money: built.decision.nextMoney,
       } as const;
     }),
   );

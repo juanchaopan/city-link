@@ -614,14 +614,20 @@ async function beginStampedCityEnd(
   nowMs: number,
   expiredBorderPort?: BorderExpiryGuard | null,
 ): Promise<boolean> {
-  await deps.ops.enqueueCityEndJob(cityId, reason);
   if (reason !== 'bankrupt' && reason !== 'border_deadline') {
     return false;
   }
   const guard = reason === 'border_deadline' ? (expiredBorderPort ?? undefined) : undefined;
   const began = await deps.repository.beginCityEndTransaction(cityId, reason, nowMs, guard);
-  if (began) return true;
+  if (began) {
+    await deps.ops.enqueueCityEndJob(cityId, reason);
+    return true;
+  }
   const latest = await deps.repository.findCityById(cityId);
+  if (latest?.status === 'ending') {
+    await deps.ops.enqueueCityEndJob(cityId, latest.end_reason ?? reason);
+    return true;
+  }
   return latest !== null && latest.status !== 'active';
 }
 

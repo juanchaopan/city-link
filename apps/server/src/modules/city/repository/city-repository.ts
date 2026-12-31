@@ -342,7 +342,8 @@ export interface CreateCityTxInput {
 export type CreateCityTxResult =
   | { ok: true }
   | { ok: false; reason: 'PLAYER_ALREADY_HAS_CITY' }
-  | { ok: false; reason: 'SLOT_TAKEN' };
+  | { ok: false; reason: 'SLOT_TAKEN' }
+  | { ok: false; reason: 'ACCOUNT_RESTRICTED' };
 
 /** 盖章条件更新 city 的输入。 */
 export interface StampCitySyncInput {
@@ -562,6 +563,7 @@ export interface CityRepository {
   findCityById(cityId: string): Promise<CityDoc | null>;
   findCitiesByIds(cityIds: readonly string[]): Promise<CityDoc[]>;
   listCitiesByPlayer(playerId: string): Promise<CityDoc[]>;
+  listHistoryCitiesByPlayers(playerIds: readonly string[]): Promise<CityDoc[]>;
   findCitySummary(cityId: string): Promise<CitySummaryDoc | null>;
   findCitySummariesByIds(cityIds: readonly string[]): Promise<CitySummaryDoc[]>;
   updateCitySessionIfActive(

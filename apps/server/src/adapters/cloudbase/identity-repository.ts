@@ -137,9 +137,14 @@ async function beginAccountDeleteInCloudbase(
       const player = await getDocOrNull<StoredPlayerRecord>(
         tx.collection(PLAYER_COLLECTION).doc(input.playerId),
       );
-      await removeDocIfExists(tx.collection(PLAYER_OPENID_COLLECTION).doc(input.openidHash));
       if (!player || player.status === 'deleting') {
         return { began: false, cityId: null };
+      }
+      const mapping = await getDocOrNull<PlayerOpenidRecord>(
+        tx.collection(PLAYER_OPENID_COLLECTION).doc(input.openidHash),
+      );
+      if (mapping?.player_id === input.playerId) {
+        await removeDocIfExists(tx.collection(PLAYER_OPENID_COLLECTION).doc(input.openidHash));
       }
       await tx
         .collection(PLAYER_COLLECTION)

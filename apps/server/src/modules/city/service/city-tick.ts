@@ -1,4 +1,4 @@
-import type { BorderPortKind } from '@city-link/protocol';
+import { buildViolatedCityDisplayName, type BorderPortKind } from '@city-link/protocol';
 import {
   evaluateBorderPortMatch,
   isConnectHeadAllowedForNeighbor,
@@ -6,6 +6,7 @@ import {
   isNeighborRequestingUs,
   type BorderPortConnectivityQuery,
 } from '@city-link/sim';
+import type { IdentityService } from '../../identity';
 import type {
   BankruptDeadlineNotifyCandidate,
   BorderDeadlineNotifyCandidate,
@@ -56,6 +57,7 @@ const NOTIFY_BANKRUPT_WINDOW_MS = 12 * HOUR_MS;
 export interface CityTickDeps {
   repository: CityRepository;
   verifiedStorage: VerifiedDataStorage;
+  identity?: Pick<IdentityService, 'findPlayerById'>;
   world: WorldService;
   ops: OpsService;
   now: () => number;
@@ -724,7 +726,6 @@ async function handleExpiredRunningPortInTick(
     });
   if (!isExpiredSideStillRequested(sideParams)) return heal();
 
-  await deps.ops.enqueueCityEndJob(sideParams.city.id, 'border_deadline');
   const began = await deps.repository.beginCityEndTransaction(
     sideParams.city.id,
     'border_deadline',
@@ -736,7 +737,14 @@ async function handleExpiredRunningPortInTick(
       minGraceExpiredAtMs: ourDoc.deadline + HOUR_MS,
     },
   );
-  if (!began) return heal();
+  if (!began) {
+    const latest = await deps.repository.findCityById(sideParams.city.id);
+    if (latest?.status === 'ending') {
+      await deps.ops.enqueueCityEndJob(latest.id, latest.end_reason ?? 'border_deadline');
+    }
+    return heal();
+  }
+  await deps.ops.enqueueCityEndJob(sideParams.city.id, 'border_deadline');
   sideParams.cityById.set(sideParams.city.id, {
     ...sideParams.city,
     status: 'ending',
@@ -1165,8 +1173,20 @@ function cleanEndedPairForNeighbor(params: {
   };
 }
 
+async function resolveEndedCityDisplayName(
+  deps: CityTickDeps,
+  endedCity: CityDoc,
+): Promise<string> {
+  if (endedCity.name_status !== 'violated') return endedCity.name;
+  const owner = deps.identity ? await deps.identity.findPlayerById(endedCity.player_id) : null;
+  if (owner) return buildViolatedCityDisplayName(owner.avatar_id);
+  const snapshots = await deps.repository.findCitySnapshotsByIds([endedCity.id]);
+  return buildViolatedCityDisplayName(snapshots[0]?.avatar_id ?? 1);
+}
+
 function buildNeighborEndedNotice(
   endedCity: CityDoc,
+  endedCityName: string,
   activeNeighbor: CityDoc | null,
   nowMs: number,
 ) {
@@ -1178,7 +1198,7 @@ function buildNeighborEndedNotice(
       kind: 'neighbor_ended',
       payload: {
         endedCityId: endedCity.id,
-        endedCityName: endedCity.name,
+        endedCityName,
         slotId: endedCity.slot_id,
         reason: endedCity.end_reason ?? 'ended',
       },
@@ -1233,12 +1253,18 @@ async function deliverNeighborEndedWithoutPair(params: {
   deps: CityTickDeps;
   neighborCityId: string | undefined;
   endedCity: CityDoc;
+  endedCityName: string;
   nowMs: number;
 }): Promise<void> {
   if (!params.neighborCityId) return;
   const neighborCity = await params.deps.repository.findCityById(params.neighborCityId);
   if (neighborCity?.status !== 'active') return;
-  const noticeMail = buildNeighborEndedNotice(params.endedCity, neighborCity, params.nowMs);
+  const noticeMail = buildNeighborEndedNotice(
+    params.endedCity,
+    params.endedCityName,
+    neighborCity,
+    params.nowMs,
+  );
   if (!noticeMail) return;
   await params.deps.repository.deliverMoveInMailIdempotent(
     noticeMail.mail,
@@ -1246,31 +1272,41 @@ async function deliverNeighborEndedWithoutPair(params: {
   );
 }
 
+function resolveOwnedEndedSide(pair: BorderPairDoc, endedCity: CityDoc): 'a' | 'b' | null {
+  const endedSide: 'a' | 'b' | null =
+    pair.slot_a === endedCity.slot_id ? 'a' : pair.slot_b === endedCity.slot_id ? 'b' : null;
+  if (!endedSide) return null;
+  const sideCityId = endedSide === 'a' ? pair.city_a : pair.city_b;
+  if (sideCityId !== null && sideCityId !== endedCity.id) return null;
+  return endedSide;
+}
+
 async function cleanupSinglePairAttempt(params: {
   deps: CityTickDeps;
   pairId: string;
   endedCity: CityDoc;
+  endedCityName: string;
   fallbackNeighborCityId?: string;
   nowMs: number;
 }): Promise<boolean> {
-  const { deps, pairId, endedCity, nowMs } = params;
+  const { deps, pairId, endedCity, endedCityName, nowMs } = params;
   const pair = await deps.repository.findBorderPairById(pairId);
   if (!pair) {
     await deliverNeighborEndedWithoutPair({
       deps,
       neighborCityId: params.fallbackNeighborCityId,
       endedCity,
+      endedCityName,
       nowMs,
     });
     return true;
   }
-  const endedSide: 'a' | 'b' | null =
-    pair.slot_a === endedCity.slot_id ? 'a' : pair.slot_b === endedCity.slot_id ? 'b' : null;
+  const endedSide = resolveOwnedEndedSide(pair, endedCity);
   if (!endedSide) return true;
   const neighborCityId = endedSide === 'a' ? pair.city_b : pair.city_a;
   const neighborCity = neighborCityId ? await deps.repository.findCityById(neighborCityId) : null;
   const activeNeighbor = neighborCity?.status === 'active' ? neighborCity : null;
-  const noticeMail = buildNeighborEndedNotice(endedCity, activeNeighbor, nowMs);
+  const noticeMail = buildNeighborEndedNotice(endedCity, endedCityName, activeNeighbor, nowMs);
   const cleaned = cleanEndedPairForNeighbor({ pair, endedCity, endedSide, neighborCity, nowMs });
   return commitCleanedEndPair({ deps, pair, cleaned, activeNeighbor, noticeMail, nowMs });
 }
@@ -1279,6 +1315,7 @@ async function cleanupSinglePairForCityEnd(params: {
   deps: CityTickDeps;
   pairId: string;
   endedCity: CityDoc;
+  endedCityName: string;
   fallbackNeighborCityId?: string;
   nowMs: number;
 }): Promise<void> {
@@ -1336,13 +1373,17 @@ async function runCityEndStep3BorderCleanup(
   city: CityDoc,
   nowMs: number,
 ): Promise<void> {
-  const { pairIds, neighborCityByPairId } = await collectAllCityEndPairs(deps, city);
+  const [{ pairIds, neighborCityByPairId }, endedCityName] = await Promise.all([
+    collectAllCityEndPairs(deps, city),
+    resolveEndedCityDisplayName(deps, city),
+  ]);
   await Promise.all(
     pairIds.map((pairId) =>
       cleanupSinglePairForCityEnd({
         deps,
         pairId,
         endedCity: city,
+        endedCityName,
         fallbackNeighborCityId: neighborCityByPairId.get(pairId),
         nowMs,
       }),
@@ -1399,9 +1440,7 @@ export async function executeCityEndJob(
   budgetDeadlineMs?: number,
 ): Promise<boolean> {
   const city = await deps.repository.findCityById(cityId);
-  if (!city) return false;
-  if (city.status === 'history') return true;
-  if (city.status !== 'ending') return false;
+  if (city?.status !== 'ending') return true;
 
   const isOverBudget = () => budgetDeadlineMs !== undefined && deps.now() >= budgetDeadlineMs;
   const reachedStep6 = await runCityEndSteps2To5(deps, city, deps.now(), isOverBudget);

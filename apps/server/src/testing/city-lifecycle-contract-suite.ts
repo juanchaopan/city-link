@@ -9,7 +9,8 @@ export interface CityLifecycleContractHarness {
   readonly repo: CityRepository;
   readonly tradeRepo: TradeRepository;
   seedSecondCity(cityId: string, playerId: string, slotId: string): void;
-  seedReward(mailId: string, playerId: string, cityId: string): void;
+  setPlayerStatus(playerId: string, status: 'active' | 'restricted' | 'deleting'): void;
+  seedReward(mailId: string, playerId: string, cityId: string, claimedAt?: number | null): void;
   countCityRelatedDocs(cityId: string): {
     city: number;
     summary: number;
@@ -95,6 +96,9 @@ async function runBeginEndAndStepProgressTest(h: CityLifecycleContractHarness): 
   await h.repo.updateCityEndProgress(CITY_ID, { end_step: 2 });
   await h.repo.updateCityEndProgress(CITY_ID, { end_step: 3 });
   await h.repo.updateCityEndProgress(CITY_ID, { end_step: 4 });
+  // 单调递增：迟到的低步骤更新绝不回退 end_step
+  await h.repo.updateCityEndProgress(CITY_ID, { end_step: 2 });
+  expect(await h.repo.findCityById(CITY_ID)).toMatchObject({ status: 'ending', end_step: 4 });
   await h.repo.updateCityEndProgress(CITY_ID, {
     end_step: 5,
     save_file: null,
@@ -200,7 +204,8 @@ async function runPurgeHistoryCityTest(h: CityLifecycleContractHarness): Promise
     gameDate: 1,
     nowMs: NOW,
   });
-  h.seedReward('level_reward_p1_2', 'p1', CITY_ID);
+  h.seedReward('level_reward_p1_2_claimed', 'p1', CITY_ID, NOW);
+  h.seedReward('level_reward_p1_3_unclaimed', 'p1', CITY_ID, null);
   await h.repo.recordSyncAudit({
     cityId: CITY_ID,
     gameDate: 1,
@@ -217,8 +222,11 @@ async function runPurgeHistoryCityTest(h: CityLifecycleContractHarness): Promise
   expect(await h.repo.beginCityEndTransaction(CITY_ID, 'bankrupt', NOW)).toBe(true);
   expect(await h.repo.purgeHistoryCityData(CITY_ID)).toBe(false);
 
-  // 归档 history 后彻底清理 9 个集合，不影响另一座城市
+  // 归档 history 后彻底清理 8 个集合及已领奖励，保留未领跨城升级奖励且不误伤另一座城市
   await h.repo.markCityHistory(CITY_ID);
+  expect((await h.repo.listHistoryCitiesByPlayers(['p1', 'p2'])).map((c) => c.id)).toEqual([
+    CITY_ID,
+  ]);
   expect(await h.repo.purgeHistoryCityData(CITY_ID)).toBe(true);
   expect(h.countCityRelatedDocs(CITY_ID)).toEqual({
     city: 0,
@@ -228,22 +236,44 @@ async function runPurgeHistoryCityTest(h: CityLifecycleContractHarness): Promise
     creditCounter: 0,
     credits: 0,
     offlineClaims: 0,
-    rewards: 0,
+    rewards: 1,
     syncAudits: 0,
   });
+  expect(await h.tradeRepo.findRewardByMailId('level_reward_p1_2_claimed')).toBeNull();
+  expect(await h.tradeRepo.findRewardByMailId('level_reward_p1_3_unclaimed')).not.toBeNull();
   expect(await h.repo.findCityById('p2_1')).not.toBeNull();
+}
+
+async function runCreateCityRejectsNonActivePlayerTest(
+  h: CityLifecycleContractHarness,
+): Promise<void> {
+  h.setPlayerStatus('p1', 'deleting');
+  expect(await h.repo.createCityTransaction(makeCreateCityInput('p1', 'c_1_1_1'))).toEqual({
+    ok: false,
+    reason: 'ACCOUNT_RESTRICTED',
+  });
+  expect(await h.repo.findCityById(CITY_ID)).toBeNull();
+
+  h.setPlayerStatus('p1', 'restricted');
+  expect(await h.repo.createCityTransaction(makeCreateCityInput('p1', 'c_1_1_1'))).toEqual({
+    ok: false,
+    reason: 'ACCOUNT_RESTRICTED',
+  });
 }
 
 /** 城市结束进度、参观快照登记与历史城市清除的双适配器共享契约测试集。 */
 export function registerCityLifecycleContractTests(
   createHarness: () => CityLifecycleContractHarness,
 ): void {
-  it('beginCityEndTransaction 冻结人口写 end_step=1，且 end_step 2..6 可重入推进并保留 visit_file', () =>
+  it('beginCityEndTransaction 冻结人口写 end_step=1，且 end_step 2..6 单调可重入推进并保留 visit_file', () =>
     runBeginEndAndStepProgressTest(createHarness()));
 
   it('registerCityVisitSnapshot 仅允许归属者按 syncSeq 单调更新（含 history 态）并返回被替换旧文件', () =>
     runRegisterVisitMonotonicTest(createHarness()));
 
-  it('purgeHistoryCityData 拒绝在用/结束中城，归档后彻底清除全部关联集合且不误伤其他城', () =>
+  it('purgeHistoryCityData 拒绝在用/结束中城，归档后清子集合与已领奖励、保留未领跨城奖励且不误伤其他城', () =>
     runPurgeHistoryCityTest(createHarness()));
+
+  it('createCityTransaction 事务内复核 player.status，拒绝 deleting / restricted 玩家建城', () =>
+    runCreateCityRejectsNonActivePlayerTest(createHarness()));
 }

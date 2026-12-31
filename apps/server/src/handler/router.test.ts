@@ -1,10 +1,12 @@
 import { CONFIG_VERSION } from '@city-link/sim';
 import {
+  buildViolatedCityDisplayName,
   MAX_SYNC_REQUEST_BYTES,
   MAX_SYNC_RESPONSE_BYTES,
   MIN_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
   REQUIRED_PRIVACY_VERSION,
+  type ActiveCityBootstrap,
   type CityNeighborsResult,
   type CitySyncResult,
 } from '@city-link/protocol';
@@ -176,7 +178,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     runBorderDeadlinesTick: vi.fn(() =>
       Promise.resolve({ processedDeadlines: 0, resumeCompleted: true }),
     ),
-    runCityEnd: vi.fn(() => Promise.resolve()),
+    runCityEnd: vi.fn(() => Promise.resolve(true)),
     runCityEndStep: vi.fn(() => Promise.resolve(true)),
     runCityEndFastPath: vi.fn(() => Promise.resolve()),
     prepareSlotActionForEndingCity: vi.fn(() => Promise.resolve('active' as const)),
@@ -208,6 +210,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     ),
     updateCitySnapshotAvatar: vi.fn(() => Promise.resolve()),
     listCitiesByPlayer: vi.fn(() => Promise.resolve([])),
+    listHistoryCitiesByPlayers: vi.fn(() => Promise.resolve([])),
     findCitiesByIds: vi.fn(() => Promise.resolve([])),
     listBorderPairsPaginated: vi.fn(() => Promise.resolve([])),
     reconcileBorderPairCities: vi.fn(() => Promise.resolve(false)),
@@ -1215,5 +1218,109 @@ describe('入口路由与滑窗限流、维护模式', () => {
       ),
     ).toMatchObject({ ok: true, data: { deleted: true } });
     expect(deleteSpy).toHaveBeenCalledWith(caller.openid);
+  });
+
+  it('v13 协议兼容：enter / session.resume / city.create 自动将 violated 降级为 default 并掩码城市名，v14 原样保留', async () => {
+    const violatedPlayer: PlayerDoc = {
+      ...samplePlayer,
+      avatar_id: 5,
+      nickname: '违规昵称',
+      name_status: 'violated',
+      city_id: 'player-1_1',
+    };
+    const violatedCityBootstrap: ActiveCityBootstrap = {
+      cityId: 'player-1_1',
+      slotId: 'c_1_1_1',
+      regionId: 'c_1_1',
+      regionName: '北区',
+      countryId: 'c_1',
+      countryName: '华夏',
+      climate: 'temperate',
+      name: '违规城名',
+      nameStatus: 'violated',
+      level: 1,
+      xp: 0,
+      money: 100_000,
+      creditsApplied: 1,
+      pendingCredits: [],
+      protectedUntil: 1_000,
+      createdAt: 42,
+      clockOrigin: 0,
+      syncSeq: 0,
+      terrainFileId: 'terrain/c1/v1/c_1_1_1.bin.gz',
+      terrainCacheKey: 'c1_v1_c_1_1_1',
+      terrainVersion: 1,
+      slotX: 0,
+      slotY: 0,
+    };
+    const expectedMasked = buildViolatedCityDisplayName(5);
+
+    const services = createStubServices();
+    services.identity.resolveOrCreatePlayer = () =>
+      Promise.resolve({ player: violatedPlayer, serverTime: 42 });
+    services.identity.requireExistingPlayer = () => Promise.resolve(violatedPlayer);
+    services.city.enterCityBootstrap = () =>
+      Promise.resolve({
+        kind: 'active_city',
+        sessionId: 'sess-v13',
+        city: violatedCityBootstrap,
+      });
+    services.city.resumeSession = () =>
+      Promise.resolve({
+        serverTime: 42,
+        sessionId: 'sess-v13',
+        city: violatedCityBootstrap,
+        playerNameStatus: 'violated',
+      });
+    services.city.createCity = () =>
+      Promise.resolve({
+        serverTime: 42,
+        sessionId: 'sess-v13',
+        alreadyCreated: true,
+        usedDefaultName: false,
+        city: violatedCityBootstrap,
+      });
+    const handle = createRouter(services);
+
+    // v13 客户端：enter / session.resume / city.create 均不得出现 'violated'
+    const enterV13 = await handle({ action: 'enter', protocolVersion: 13 }, caller);
+    expect(enterV13).toMatchObject({
+      ok: true,
+      data: {
+        playerNameStatus: 'default',
+        city: { name: expectedMasked, nameStatus: 'default' },
+      },
+    });
+    const resumeV13 = await handle(
+      { action: 'session.resume', protocolVersion: 13, cityId: 'player-1_1', forceTakeover: true },
+      caller,
+    );
+    expect(resumeV13).toMatchObject({
+      ok: true,
+      data: {
+        playerNameStatus: 'default',
+        city: { name: expectedMasked, nameStatus: 'default' },
+      },
+    });
+    const createV13 = await handle(
+      { action: 'city.create', protocolVersion: 13, slotId: 'c_1_1_1', name: '青川' },
+      caller,
+    );
+    expect(createV13).toMatchObject({
+      ok: true,
+      data: {
+        city: { name: expectedMasked, nameStatus: 'default' },
+      },
+    });
+
+    // v14 客户端：完整保留 violated 状态
+    const enterV14 = await handle({ action: 'enter', protocolVersion: 14 }, caller);
+    expect(enterV14).toMatchObject({
+      ok: true,
+      data: {
+        playerNameStatus: 'violated',
+        city: { name: '违规城名', nameStatus: 'violated' },
+      },
+    });
   });
 });

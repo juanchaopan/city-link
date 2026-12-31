@@ -27,7 +27,7 @@ function read(collection: string, id: string): FakeRecord | undefined {
 }
 
 function seedNewPlayer(playerId: string): void {
-  seed('player', playerId, { city_id: null, city_count: 0, nickname: '' });
+  seed('player', playerId, { status: 'active', city_id: null, city_count: 0, nickname: '' });
 }
 
 /** 玩家 `p1` 为开局留着的空位置。 */
@@ -999,5 +999,108 @@ describe('云开发 city 仓储', () => {
       city_b: null,
       version: 2,
     });
+  });
+
+  it('Batch A 修复契约：改名递增 sync_seq 与旧文档归一化、end_step 单调推进、purgeHistoryCityData 安全删除顺序与 listHistoryCitiesByPlayers 批量查询', async () => {
+    const repo = createCloudbaseCityRepository();
+    const { city } = makeCreateCityInput('p1', 'c_1_1_1');
+    const intervalMs = 30 * 86_400_000;
+    const fee = 500_000;
+
+    // 1. 缺 save_money 与 name_changed_at 的旧 CloudBase 文档：改名递增 sync_seq 且不写 NaN/undefined
+    const legacyCity: FakeRecord = {
+      ...city,
+      sync_seq: 3,
+      money: 1_000_000,
+      name: '旧城',
+      name_status: 'violated',
+    };
+    delete legacyCity.save_money;
+    delete legacyCity.name_changed_at;
+    seed('city', 'p1_1', legacyCity);
+
+    const violRes = await repo.renameCityTransaction({
+      cityId: 'p1_1',
+      playerId: 'p1',
+      name: '合规城',
+      serverNow: 100_000,
+      freeIntervalMs: intervalMs,
+      renameFee: fee,
+    });
+    expect(violRes).toEqual({
+      status: 'renamed',
+      name: '合规城',
+      nameStatus: 'approved',
+      nameChangedAt: null,
+      feeCharged: 0,
+      money: 1_000_000,
+    });
+    expect(read('city', 'p1_1')).toMatchObject({ sync_seq: 4, name_changed_at: null });
+    expect(read('city', 'p1_1')?.save_money).toBeUndefined();
+
+    // 首次正常免费改名 -> sync_seq=5，随后 30 天内收费改名 -> sync_seq=6 且不写 NaN save_money
+    await repo.renameCityTransaction({
+      cityId: 'p1_1',
+      playerId: 'p1',
+      name: '免费城',
+      serverNow: 200_000,
+      freeIntervalMs: intervalMs,
+      renameFee: fee,
+    });
+    expect(read('city', 'p1_1')).toMatchObject({ sync_seq: 5, name_changed_at: 200_000 });
+    const paidRes = await repo.renameCityTransaction({
+      cityId: 'p1_1',
+      playerId: 'p1',
+      name: '付费城',
+      serverNow: 250_000,
+      freeIntervalMs: intervalMs,
+      renameFee: fee,
+    });
+    expect(paidRes).toMatchObject({ status: 'renamed', feeCharged: fee, money: 500_000 });
+    expect(read('city', 'p1_1')).toMatchObject({ sync_seq: 6, money: 500_000 });
+    expect(read('city', 'p1_1')?.save_money).toBeUndefined();
+
+    // 2. updateCityEndProgress：缺 end_step 文档可推进到 2，且已到 4 时绝不被 2 回退
+    seed('city', 'p_end_1', { ...city, status: 'ending' });
+    delete read('city', 'p_end_1')?.end_step;
+    await repo.updateCityEndProgress('p_end_1', { end_step: 2 });
+    expect(read('city', 'p_end_1')?.end_step).toBe(2);
+    await repo.updateCityEndProgress('p_end_1', { end_step: 4 });
+    await repo.updateCityEndProgress('p_end_1', { end_step: 2 });
+    expect(read('city', 'p_end_1')?.end_step).toBe(4);
+
+    // 3. listHistoryCitiesByPlayers 使用单次 _.in + status:'history' 过滤
+    seed('city', 'h_p1', { ...city, id: 'h_p1', player_id: 'hp1', status: 'history' });
+    seed('city', 'a_p1', { ...city, id: 'a_p1', player_id: 'hp1', status: 'active' });
+    seed('city', 'h_p2', { ...city, id: 'h_p2', player_id: 'hp2', status: 'history' });
+    const whereCalls: FakeRecord[] = [];
+    fake.onCall = ({ op, collection, where }) => {
+      if (op === 'query' && collection === 'city' && where) whereCalls.push(where);
+    };
+    const histList = await repo.listHistoryCitiesByPlayers(['hp1', 'hp2', 'hp1']);
+    expect(histList.map((c) => c.id).sort()).toEqual(['h_p1', 'h_p2']);
+    expect(whereCalls).toEqual([{ player_id: { $in: ['hp1', 'hp2'] }, status: 'history' }]);
+
+    // 4. purgeHistoryCityData 先删子集合，子集合失败时保留 city 主文档供重试；成功时最后删 city 主文档
+    seed('city_summary', 'h_p1', { city_id: 'h_p1' });
+    seed('sync_audit', 'h_p1_1', { city_id: 'h_p1' });
+    let failOnce = true;
+    const removedCollections: string[] = [];
+    fake.onCall = ({ op, collection }) => {
+      if (op !== 'remove') return;
+      if (failOnce && collection === 'sync_audit') {
+        failOnce = false;
+        throw new Error('transient remove error');
+      }
+      removedCollections.push(collection);
+    };
+    await expect(repo.purgeHistoryCityData('h_p1')).rejects.toThrow('transient remove error');
+    expect(read('city', 'h_p1')).toBeDefined();
+
+    removedCollections.length = 0;
+    expect(await repo.purgeHistoryCityData('h_p1')).toBe(true);
+    expect(removedCollections[removedCollections.length - 1]).toBe('city');
+    expect(read('city', 'h_p1')).toBeUndefined();
+    fake.onCall = null;
   });
 });

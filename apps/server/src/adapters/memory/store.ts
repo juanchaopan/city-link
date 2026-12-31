@@ -123,3 +123,8 @@ export function createMemoryDatabase(): MemoryDatabase {
 export function cloneRecord<T>(value: T): T {
   return structuredClone(value);
 }
+
+/** 按 UTF-16 码点确定性升序比较文档 id，与云数据库 `_id` 游标分页序一致。 */
+export function compareByIdAsc(a: { readonly id: string }, b: { readonly id: string }): number {
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}

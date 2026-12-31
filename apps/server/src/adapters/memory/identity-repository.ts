@@ -6,7 +6,7 @@ import type {
   PlayerDoc,
   UpdatePlayerProfileInput,
 } from '../../modules/identity/repository/identity-repository';
-import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
+import { cloneRecord, compareByIdAsc, createMemoryDatabase, type MemoryDatabase } from './store';
 
 function normalizePlayer(player: PlayerDoc): PlayerDoc {
   const cloned = cloneRecord(player);
@@ -38,10 +38,12 @@ function beginAccountDeleteInMemory(
   db: MemoryDatabase,
   input: BeginAccountDeleteTxInput,
 ): BeginAccountDeleteTxResult {
-  db.playerOpenids.delete(input.openidHash);
   const player = db.players.get(input.playerId);
   if (!player || player.status === 'deleting') {
     return { began: false, cityId: null };
+  }
+  if (db.playerOpenids.get(input.openidHash) === input.playerId) {
+    db.playerOpenids.delete(input.openidHash);
   }
   player.status = 'deleting';
   const jobId = `account_delete_${player.id}`;
@@ -99,7 +101,7 @@ function listInactivePlayersInMemory(
       if (input.afterId !== undefined && p.id <= input.afterId) return false;
       return true;
     })
-    .sort((a, b) => a.id.localeCompare(b.id))
+    .sort(compareByIdAsc)
     .slice(0, maxLimit)
     .map(normalizePlayer);
 }
@@ -112,7 +114,7 @@ function listPlayersWithCityIdInMemory(
   const maxLimit = Math.max(1, Math.trunc(limit));
   return Array.from(db.players.values())
     .filter((p) => p.city_id !== null && (afterId === undefined || p.id > afterId))
-    .sort((a, b) => a.id.localeCompare(b.id))
+    .sort(compareByIdAsc)
     .slice(0, maxLimit)
     .map(normalizePlayer);
 }

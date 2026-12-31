@@ -2,9 +2,9 @@ import type { NameStatus } from '@city-link/protocol';
 
 export interface CityRenameTxState {
   name_status: NameStatus;
-  name_changed_at: number | null;
+  name_changed_at?: number | null;
   money: number;
-  save_money: number | null;
+  save_money?: number | null;
 }
 
 export interface CityRenameTxParams {
@@ -28,16 +28,14 @@ export function evaluateCityRenameTxDecision(
   city: CityRenameTxState,
   params: CityRenameTxParams,
 ): CityRenameTxDecision {
+  const nameChangedAt = city.name_changed_at ?? null;
   let feeCharged = 0;
   let nextNameChangedAt: number | null = params.serverNow;
 
   if (city.name_status === 'violated') {
     feeCharged = 0;
-    nextNameChangedAt = city.name_changed_at;
-  } else if (
-    city.name_changed_at !== null &&
-    params.serverNow - city.name_changed_at < params.freeIntervalMs
-  ) {
+    nextNameChangedAt = nameChangedAt;
+  } else if (nameChangedAt !== null && params.serverNow - nameChangedAt < params.freeIntervalMs) {
     feeCharged = params.renameFee;
   }
 
@@ -47,7 +45,9 @@ export function evaluateCityRenameTxDecision(
 
   const nextMoney = city.money - feeCharged;
   const nextSaveMoney =
-    feeCharged > 0 && city.save_money !== null ? city.save_money - feeCharged : city.save_money;
+    typeof city.save_money === 'number' && Number.isFinite(city.save_money)
+      ? city.save_money - feeCharged
+      : null;
 
   return {
     ok: true,

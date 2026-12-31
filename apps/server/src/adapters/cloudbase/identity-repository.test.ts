@@ -245,4 +245,55 @@ describe('云开发 identity 仓储', () => {
     await repo.deletePlayerById('p_del');
     expect(fake.table('player').has('p_del')).toBe(false);
   });
+
+  it('并发注销与重新注册：旧玩家已 deleting 或映射已归属新玩家时，beginAccountDeleteTransaction 绝不误删新玩家 openid 映射', async () => {
+    const repo = createCloudbaseIdentityRepository();
+    await repo.createPlayerWithOpenid('hash_re', makeSamplePlayer('p_old'));
+
+    // 首次注销成功并解绑 hash_re
+    expect(
+      await repo.beginAccountDeleteTransaction({
+        openidHash: 'hash_re',
+        playerId: 'p_old',
+        nowMs: 1_000,
+      }),
+    ).toEqual({ began: true, cityId: null });
+    expect(fake.table('player_openid').has('hash_re')).toBe(false);
+
+    // 玩家立即用同一 openid 重新注册为 p_new
+    expect(await repo.createPlayerWithOpenid('hash_re', makeSamplePlayer('p_new'))).toMatchObject({
+      created: true,
+    });
+    expect(fake.table('player_openid').get('hash_re')).toEqual({
+      _id: 'hash_re',
+      player_id: 'p_new',
+    });
+
+    // 迟到的旧玩家并发注销重试必须直接返回 began: false 且保留 p_new 的 player_openid 映射
+    expect(
+      await repo.beginAccountDeleteTransaction({
+        openidHash: 'hash_re',
+        playerId: 'p_old',
+        nowMs: 2_000,
+      }),
+    ).toEqual({ began: false, cityId: null });
+    expect(fake.table('player_openid').get('hash_re')).toEqual({
+      _id: 'hash_re',
+      player_id: 'p_new',
+    });
+
+    // 即使存在尚未 deleting 的 p_other 误传他人 openidHash，也不得删除归属 p_new 的映射
+    fake.table('player').set('p_other', { ...makeSamplePlayer('p_other'), _id: 'p_other' });
+    expect(
+      await repo.beginAccountDeleteTransaction({
+        openidHash: 'hash_re',
+        playerId: 'p_other',
+        nowMs: 3_000,
+      }),
+    ).toEqual({ began: true, cityId: null });
+    expect(fake.table('player_openid').get('hash_re')).toEqual({
+      _id: 'hash_re',
+      player_id: 'p_new',
+    });
+  });
 });

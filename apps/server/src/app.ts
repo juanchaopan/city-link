@@ -90,7 +90,8 @@ function buildTickRunner(deps: AccountDeleteOrchestratorDeps): GameApp['runTick'
       runPendingAdGrantsTick: (input) => trade.runStaleVerifiedAdGrantsTick(input),
       runDailyMaintenance: (input) => runDailyMaintenanceJob(deps, input),
       runDailyMaintenanceTrade: (input) => trade.runDailyMaintenanceTrade(input),
-      runCityEnd: (cityId, endReason) => city.runCityEnd(cityId, endReason),
+      runCityEnd: (cityId, endReason, budgetDeadlineMs) =>
+        city.runCityEnd(cityId, endReason, budgetDeadlineMs),
       runAccountDelete: (input) => runAccountDeleteJob(deps, input),
       loadHourlyNotificationWork: (nowMs) => city.loadHourlyNotificationWork(nowMs),
     });

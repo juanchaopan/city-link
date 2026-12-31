@@ -10,7 +10,7 @@ import type {
   WorldBorderPairView,
   WorldRepository,
 } from '../../modules/world/repository/world-repository';
-import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
+import { cloneRecord, compareByIdAsc, createMemoryDatabase, type MemoryDatabase } from './store';
 
 function insertBundle(
   db: MemoryDatabase,
@@ -225,7 +225,7 @@ function listOccupiedSlotsPaginatedInMemory(
   const maxLimit = Math.max(1, Math.trunc(limit));
   return Array.from(db.slots.values())
     .filter((s) => s.city_id !== null && (afterId === undefined || s.id > afterId))
-    .sort((a, b) => a.id.localeCompare(b.id))
+    .sort(compareByIdAsc)
     .slice(0, maxLimit)
     .map(cloneRecord);
 }

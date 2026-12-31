@@ -1,8 +1,9 @@
-import type {
-  CityNeighborsRequest,
-  CityNeighborsResult,
-  NeighborCitySummary,
-  NeighborOverview,
+import {
+  buildViolatedCityDisplayName,
+  type CityNeighborsRequest,
+  type CityNeighborsResult,
+  type NeighborCitySummary,
+  type NeighborOverview,
 } from '@city-link/protocol';
 import type { IdentityService, PlayerDoc } from '../../identity';
 import { buildTerrainCacheKey } from '../../terrain';
@@ -74,11 +75,16 @@ function buildNeighborCitySummary(
   playerById: ReadonlyMap<string, PlayerDoc>,
 ): NeighborCitySummary {
   const owner = playerById.get(activeCity.player_id);
+  const avatarId = snapshot?.avatar_id ?? owner?.avatar_id ?? 1;
+  const name =
+    activeCity.name_status === 'violated'
+      ? buildViolatedCityDisplayName(avatarId)
+      : activeCity.name;
   return {
     cityId: activeCity.id,
-    name: activeCity.name,
+    name,
     level: activeCity.level,
-    avatarId: snapshot?.avatar_id ?? owner?.avatar_id ?? 1,
+    avatarId,
     protectedUntil: activeCity.protected_until,
     trunkLines: snapshot ? capSnapshotTrunkLines(snapshot.trunk_lines) : [],
   };

@@ -506,4 +506,46 @@ describe('运营服务', () => {
     expect(tick2.executedAdGrants).toBe(0);
     expect(tick2.executedMoveIns).toBe(1);
   });
+
+  it('city_end 透传 budgetDeadlineMs：返回 false 时 rescheduleJob（不消耗 retries），返回 true 时 completeJob', async () => {
+    const db = createMemoryDatabase();
+    const jobRepo = createMemoryJobQueueRepository(db);
+    const nowMs = 3_000_000;
+    const ops = createOpsService({
+      now: () => nowMs,
+      jobRepository: jobRepo,
+      generateId: createMemoryIdGenerator('ops-end'),
+    });
+
+    await ops.enqueueCityEndJob('p1_1', 'bankrupt');
+    const seenDeadlines: (number | undefined)[] = [];
+    let callCount = 0;
+    const noopInit = { firstRegionId: 'c_1_1', needsOpenRegion: false };
+    const noopOpen = { completed: true, generatedCount: 0, remainingCount: 0 };
+    const cityEndHandlers: TickHandlers = {
+      ensureInitialCountry: () => Promise.resolve(noopInit),
+      runCityMoveIn: () => Promise.resolve(),
+      runPrepareCountry: () => Promise.resolve({ firstRegionId: 'c_2_1', needsOpenRegion: false }),
+      runOpenRegionBatch: () => Promise.resolve(noopOpen),
+      runCityEnd: (_cityId, _reason, budgetDeadlineMs) => {
+        seenDeadlines.push(budgetDeadlineMs);
+        callCount += 1;
+        return Promise.resolve(callCount >= 2);
+      },
+    };
+
+    const t1 = await ops.runTick({ budgetMs: 1_500 }, cityEndHandlers);
+    expect(t1.executedCityEnds).toBe(0);
+    expect(seenDeadlines[0]).toBe(nowMs + 1_500);
+    expect(db.jobs.get('city_end_p1_1')).toMatchObject({
+      state: 'pending',
+      step: 1,
+      retries: 0,
+    });
+
+    const t2 = await ops.runTick({ budgetMs: 1_500 }, cityEndHandlers);
+    expect(t2.executedCityEnds).toBe(1);
+    expect(seenDeadlines[1]).toBe(nowMs + 1_500);
+    expect(db.jobs.get('city_end_p1_1')?.state).toBe('done');
+  });
 });

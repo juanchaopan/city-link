@@ -43,7 +43,7 @@ import {
   MAIL_RETENTION_MS,
 } from '../../modules/shared';
 import { resolveFrozenCityPopulation } from '../city-end-shared';
-import { cloneRecord, createMemoryDatabase, type MemoryDatabase } from './store';
+import { cloneRecord, compareByIdAsc, createMemoryDatabase, type MemoryDatabase } from './store';
 
 function isMemorySlotUnavailable(
   db: MemoryDatabase,
@@ -60,6 +60,9 @@ function runCreateCityTxInMemory(db: MemoryDatabase, input: CreateCityTxInput): 
   const player = db.players.get(input.playerId);
   if (!player) {
     throw new Error(`玩家档案 ${input.playerId} 不存在`);
+  }
+  if (player.status !== 'active') {
+    return { ok: false, reason: 'ACCOUNT_RESTRICTED' };
   }
   if (player.city_id !== null) {
     return { ok: false, reason: 'PLAYER_ALREADY_HAS_CITY' };
@@ -650,6 +653,17 @@ function listCitiesByPlayerInMemory(db: MemoryDatabase, playerId: string): CityD
     .map(cloneCityDoc);
 }
 
+function listHistoryCitiesByPlayersInMemory(
+  db: MemoryDatabase,
+  playerIds: readonly string[],
+): CityDoc[] {
+  if (playerIds.length === 0) return [];
+  const idSet = new Set(playerIds);
+  return Array.from(db.cities.values())
+    .filter((c) => c.status === 'history' && idSet.has(c.player_id))
+    .map(cloneCityDoc);
+}
+
 function listBorderPairsByCityInMemory(db: MemoryDatabase, cityId: string) {
   return Array.from(db.borderPairs.values())
     .filter((p) => p.city_a === cityId || p.city_b === cityId)
@@ -766,7 +780,7 @@ function updateCityEndProgressInMemory(
   patch: UpdateCityEndProgressPatch,
 ): void {
   const city = db.cities.get(cityId);
-  if (city?.status !== 'ending') return;
+  if (city?.status !== 'ending' || (city.end_step ?? 0) >= patch.end_step) return;
   city.end_step = patch.end_step;
   if (patch.save_file === null) city.save_file = null;
   if (patch.verified_file === null) city.verified_file = null;
@@ -796,7 +810,8 @@ function renameCityInMemory(db: MemoryDatabase, input: RenameCityTxInput): Renam
   city.name_status = 'approved';
   city.name_changed_at = decision.nextNameChangedAt;
   city.money = decision.nextMoney;
-  if (decision.feeCharged > 0 && city.save_money !== null) {
+  city.sync_seq += 1;
+  if (decision.feeCharged > 0 && typeof city.save_money === 'number') {
     city.save_money = decision.nextSaveMoney;
   }
 
@@ -822,7 +837,7 @@ function listBorderPairsPaginatedInMemory(
   const maxLimit = Math.max(1, Math.trunc(limit));
   return Array.from(db.borderPairs.values())
     .filter((pair) => afterId === undefined || pair.id > afterId)
-    .sort((a, b) => a.id.localeCompare(b.id))
+    .sort(compareByIdAsc)
     .slice(0, maxLimit)
     .map(cloneRecord);
 }
@@ -870,16 +885,20 @@ function deleteEntriesByCityId<T extends { city_id: string }>(
 
 function purgeHistoryCityDataInMemory(db: MemoryDatabase, cityId: string): boolean {
   const city = db.cities.get(cityId);
-  if (city && city.status !== 'history') return false;
-  db.cities.delete(cityId);
+  if (city?.status !== 'history') return false;
   db.citySummaries.delete(cityId);
   db.citySnapshots.delete(cityId);
   db.cityInboxes.delete(cityId);
   db.creditCounters.delete(cityId);
   deleteEntriesByCityId(db.credits, cityId);
   deleteEntriesByCityId(db.offlineClaims, cityId);
-  deleteEntriesByCityId(db.rewards, cityId);
+  for (const [id, reward] of db.rewards.entries()) {
+    if (reward.city_id === cityId && reward.claimed_at !== null) {
+      db.rewards.delete(id);
+    }
+  }
   deleteEntriesByCityId(db.syncAudits, cityId);
+  db.cities.delete(cityId);
   return true;
 }
 
@@ -1114,6 +1133,8 @@ export function createMemoryCityRepository(
     },
     findCitiesByIds: (cityIds) => Promise.resolve(listCitiesByIdsInMemory(db, cityIds)),
     listCitiesByPlayer: (playerId) => Promise.resolve(listCitiesByPlayerInMemory(db, playerId)),
+    listHistoryCitiesByPlayers: (playerIds) =>
+      Promise.resolve(listHistoryCitiesByPlayersInMemory(db, playerIds)),
     findCitySummary: (cityId) => Promise.resolve(cloneFromMap(db.citySummaries, cityId)),
     findCitySummariesByIds: (cityIds) =>
       Promise.resolve(listCitySummariesByIdsInMemory(db, cityIds)),

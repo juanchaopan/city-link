@@ -10,7 +10,7 @@ import { createMemoryTradeRepository } from './trade-repository';
 
 function createMemoryHarness() {
   const db = createMemoryDatabase();
-  db.players.set('p1', { id: 'p1', city_id: null, city_count: 0 } as PlayerDoc);
+  db.players.set('p1', { id: 'p1', status: 'active', city_id: null, city_count: 0 } as PlayerDoc);
   db.slots.set('c_1_1_1', { id: 'c_1_1_1', free: true, held_by: null } as SlotDoc);
   return {
     db,
@@ -31,7 +31,11 @@ describe('内存 city 仓储的盖章与生命周期契约', () => {
         const input = makeCreateCityInput(playerId, slotId);
         h.db.cities.set(cityId, { ...input.city, id: cityId });
       },
-      seedReward(mailId, playerId, cityId) {
+      setPlayerStatus(playerId, status) {
+        const player = h.db.players.get(playerId);
+        if (player) player.status = status;
+      },
+      seedReward(mailId, playerId, cityId, claimedAt = null) {
         h.db.rewards.set(mailId, {
           id: mailId,
           mail_id: mailId,
@@ -39,7 +43,7 @@ describe('内存 city 仓储的盖章与生命周期契约', () => {
           city_id: cityId,
           level: 2,
           money: 1_500_000,
-          claimed_at: null,
+          claimed_at: claimedAt,
           doubled: false,
           created_at: 1_000,
         });

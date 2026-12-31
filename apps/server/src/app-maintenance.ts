@@ -80,18 +80,46 @@ async function runInactiveCitiesPhase(
   return paused(withAfterId({ phase: 'inactive_cities' }, afterId));
 }
 
-async function purgeHistoryCitiesOfPlayer(
+async function purgeHistoryCitiesList(
   deps: DailyMaintenanceOrchestratorDeps,
-  playerId: string,
+  cities: readonly CityDoc[],
   budgetDeadlineMs: number,
 ): Promise<boolean> {
-  const cities = await deps.city.listCitiesByPlayer(playerId);
   for (const city of cities) {
     if (city.status !== 'history') continue;
     if (deps.now() >= budgetDeadlineMs) return false;
     await deps.city.purgeHistoryCityWithFiles(city);
   }
   return true;
+}
+
+function groupCitiesByPlayerId(cities: readonly CityDoc[]): Map<string, CityDoc[]> {
+  const byPlayer = new Map<string, CityDoc[]>();
+  for (const city of cities) {
+    const list = byPlayer.get(city.player_id);
+    if (list) list.push(city);
+    else byPlayer.set(city.player_id, [city]);
+  }
+  return byPlayer;
+}
+
+async function purgeExpiredHistoryPlayersBatch(
+  deps: DailyMaintenanceOrchestratorDeps,
+  players: readonly PlayerDoc[],
+  historyByPlayer: ReadonlyMap<string, CityDoc[]>,
+  budgetDeadlineMs: number,
+  initialAfterId: string | undefined,
+): Promise<{ paused: boolean; afterId: string | undefined }> {
+  let afterId = initialAfterId;
+  for (const player of players) {
+    if (deps.now() >= budgetDeadlineMs) return { paused: true, afterId };
+    const playerHistory = historyByPlayer.get(player.id);
+    if (playerHistory && !(await purgeHistoryCitiesList(deps, playerHistory, budgetDeadlineMs))) {
+      return { paused: true, afterId };
+    }
+    afterId = player.id;
+  }
+  return { paused: false, afterId };
 }
 
 async function runExpiredHistoryPhase(
@@ -111,12 +139,20 @@ async function runExpiredHistoryPhase(
     });
     if (players.length === 0) return null;
 
-    for (const player of players) {
-      const done = await purgeHistoryCitiesOfPlayer(deps, player.id, input.budgetDeadlineMs);
-      if (!done) {
-        return paused(withAfterId({ phase: 'expired_history' }, afterId));
-      }
-      afterId = player.id;
+    if (deps.now() >= input.budgetDeadlineMs) {
+      return paused(withAfterId({ phase: 'expired_history' }, afterId));
+    }
+    const historyCities = await deps.city.listHistoryCitiesByPlayers(players.map((p) => p.id));
+    const batchRes = await purgeExpiredHistoryPlayersBatch(
+      deps,
+      players,
+      groupCitiesByPlayerId(historyCities),
+      input.budgetDeadlineMs,
+      afterId,
+    );
+    afterId = batchRes.afterId;
+    if (batchRes.paused) {
+      return paused(withAfterId({ phase: 'expired_history' }, afterId));
     }
     if (players.length < PLAYER_SCAN_BATCH) return null;
   }
@@ -155,7 +191,12 @@ async function runExpiredCreditsSubStage(
     const deletableIds = batch
       .filter((credit) => {
         const city = cityById.get(credit.city_id);
-        return city?.status !== 'active' || credit.seq <= city.credits_applied;
+        if (city?.status !== 'active') return true;
+        const safeApplied =
+          city.save_file !== null
+            ? Math.min(city.credits_applied, city.save_credits_applied ?? 0)
+            : city.credits_applied;
+        return credit.seq <= safeApplied;
       })
       .map((credit) => credit.id);
     if (deletableIds.length > 0) {
@@ -228,6 +269,24 @@ async function runExpiredRecordsPhase(
   );
 }
 
+async function reconcileActiveSlotOwner(
+  deps: DailyMaintenanceOrchestratorDeps,
+  slot: SlotDoc,
+  city: CityDoc,
+  owner: PlayerDoc | undefined,
+): Promise<void> {
+  if (slot.free) {
+    await deps.world.reconcileSlotState({
+      slotId: slot.id,
+      expectedCityId: city.id,
+      release: false,
+    });
+  }
+  if (owner?.status === 'active' && owner.city_id !== city.id) {
+    await deps.identity.reconcilePlayerCityId(owner.id, owner.city_id, city.id);
+  }
+}
+
 async function reconcileSingleOccupiedSlot(
   deps: DailyMaintenanceOrchestratorDeps,
   slot: SlotDoc,
@@ -236,21 +295,19 @@ async function reconcileSingleOccupiedSlot(
   playerById: ReadonlyMap<string, PlayerDoc>,
 ): Promise<void> {
   const city = cityById.get(cityId);
-  if (city?.status !== 'active' || city.slot_id !== slot.id) {
+  if (city?.slot_id !== slot.id) {
     await deps.world.reconcileSlotState({ slotId: slot.id, expectedCityId: cityId, release: true });
     return;
   }
-  if (slot.free) {
-    await deps.world.reconcileSlotState({
-      slotId: slot.id,
-      expectedCityId: cityId,
-      release: false,
-    });
+  if (city.status === 'ending') {
+    await deps.ops.enqueueCityEndJob(city.id, city.end_reason ?? 'ended');
+    return;
   }
-  const owner = playerById.get(city.player_id);
-  if (owner?.status === 'active' && owner.city_id !== city.id) {
-    await deps.identity.reconcilePlayerCityId(owner.id, owner.city_id, city.id);
+  if (city.status !== 'active') {
+    await deps.world.reconcileSlotState({ slotId: slot.id, expectedCityId: cityId, release: true });
+    return;
   }
+  await reconcileActiveSlotOwner(deps, slot, city, playerById.get(city.player_id));
 }
 
 async function runReconcileSlotsSubStage(
@@ -291,8 +348,16 @@ async function reconcileSinglePlayerCity(
 ): Promise<void> {
   if (player.city_id === null) return;
   const city = cityById.get(player.city_id);
-  const slot = city ? slotById.get(city.slot_id) : undefined;
-  if (city?.status !== 'active' || slot?.city_id !== city.id) {
+  const slotMatches = city !== undefined && slotById.get(city.slot_id)?.city_id === city.id;
+  if (!slotMatches) {
+    await deps.identity.reconcilePlayerCityId(player.id, player.city_id, null);
+    return;
+  }
+  if (city.status === 'ending') {
+    await deps.ops.enqueueCityEndJob(city.id, city.end_reason ?? 'ended');
+    return;
+  }
+  if (city.status !== 'active') {
     await deps.identity.reconcilePlayerCityId(player.id, player.city_id, null);
   }
 }
@@ -325,13 +390,26 @@ async function runReconcilePlayersSubStage(
   return paused(withAfterId({ phase: 'reconcile', subStage: 'players' }, afterId));
 }
 
+function resolveExpectedBorderCityId(
+  currentPairCityId: string | null,
+  slot: SlotDoc | undefined,
+  cityById: ReadonlyMap<string, CityDoc>,
+): string | null {
+  const slotCityId = slot?.city_id ?? null;
+  if (slotCityId !== null && cityById.get(slotCityId)?.status === 'ending') {
+    return currentPairCityId;
+  }
+  return slotCityId;
+}
+
 async function reconcileSingleBorderPair(
   deps: DailyMaintenanceOrchestratorDeps,
   pair: BorderPairDoc,
   slotById: ReadonlyMap<string, SlotDoc>,
+  cityById: ReadonlyMap<string, CityDoc>,
 ): Promise<void> {
-  const expectedA = slotById.get(pair.slot_a)?.city_id ?? null;
-  const expectedB = slotById.get(pair.slot_b)?.city_id ?? null;
+  const expectedA = resolveExpectedBorderCityId(pair.city_a, slotById.get(pair.slot_a), cityById);
+  const expectedB = resolveExpectedBorderCityId(pair.city_b, slotById.get(pair.slot_b), cityById);
   if (pair.city_a !== expectedA || pair.city_b !== expectedB) {
     await deps.city.reconcileBorderPairCities(pair.id, pair.version, expectedA, expectedB);
   }
@@ -349,12 +427,15 @@ async function runReconcileBorderPairsSubStage(
 
     const slots = await deps.world.findSlotsByIds(pairs.flatMap((p) => [p.slot_a, p.slot_b]));
     const slotById = new Map<string, SlotDoc>(slots.map((s) => [s.id, s]));
+    const slotCityIds = slots.map((s) => s.city_id).filter((id): id is string => id !== null);
+    const cities = slotCityIds.length > 0 ? await deps.city.findCitiesByIds(slotCityIds) : [];
+    const cityById = new Map<string, CityDoc>(cities.map((c) => [c.id, c]));
 
     for (const pair of pairs) {
       if (deps.now() >= budgetDeadlineMs) {
         return paused(withAfterId({ phase: 'reconcile', subStage: 'border_pairs' }, afterId));
       }
-      await reconcileSingleBorderPair(deps, pair, slotById);
+      await reconcileSingleBorderPair(deps, pair, slotById, cityById);
       afterId = pair.id;
     }
     if (pairs.length < RECONCILE_SCAN_BATCH) return null;

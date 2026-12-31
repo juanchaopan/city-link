@@ -2,6 +2,7 @@ import {
   adBeginResultSchema,
   adCompleteResultSchema,
   adFreeClaimResultSchema,
+  buildViolatedCityDisplayName,
   cityCreateResultSchema,
   cityDeleteHistoryResultSchema,
   cityListResultSchema,
@@ -9,33 +10,26 @@ import {
   citySyncResultSchema,
   enterResultSchema,
   PROTOCOL_VERSION,
-  REQUIRED_PRIVACY_VERSION,
   slotPreviewResultSchema,
-  type GameResponse,
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1, CONFIG_VERSION } from '@city-link/sim';
 import { describe, expect, it, vi } from 'vitest';
 import { createMemoryCityRepository } from '../../../adapters/memory/city-repository';
 import { createMemoryVerifiedStorage } from '../../../adapters/memory/verified-storage';
 import { createMemoryServer, type MemoryServer } from '../../../memory';
-import { makeOrderedPairId } from '../../shared';
+import {
+  createCityForPlayer,
+  emptySyncChanges as emptyChanges,
+  mustOk,
+  mustPresent,
+} from '../../../testing/account-city-test-helpers';
 import { makeOfflineClaim } from '../../../testing/trade-ad-harness';
+import { makeOrderedPairId } from '../../shared';
 import type { BorderPortDoc, BorderPortSideDoc } from '../repository/city-repository';
 import { executeCityEndJob } from './city-tick';
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
-
-function mustOk<T>(res: GameResponse, parse: (data: unknown) => T): T {
-  expect(res.ok).toBe(true);
-  if (!res.ok) throw new Error(`unexpected error: ${res.code}`);
-  return parse(res.data);
-}
-
-function mustPresent<T>(value: T | null | undefined, label: string): T {
-  if (value === null || value === undefined) throw new Error(`missing ${label}`);
-  return value;
-}
 
 function sideOfSlot(
   ourSlotId: string,
@@ -78,63 +72,6 @@ function buildPort(
 function readSide(port: BorderPortDoc | undefined, side: 'a' | 'b'): BorderPortSideDoc | undefined {
   if (!port) return undefined;
   return side === 'a' ? port.side_a : port.side_b;
-}
-
-async function createCityForPlayer(server: MemoryServer, openid: string, name: string) {
-  const entered = mustOk(
-    await server.call({ action: 'enter', protocolVersion: PROTOCOL_VERSION }, openid),
-    (d) => enterResultSchema.parse(d),
-  );
-  await server.call(
-    {
-      action: 'privacy.agree',
-      protocolVersion: PROTOCOL_VERSION,
-      version: REQUIRED_PRIVACY_VERSION,
-    },
-    openid,
-  );
-  const preview = mustOk(
-    await server.call({ action: 'slot.preview', protocolVersion: PROTOCOL_VERSION }, openid),
-    (d) => slotPreviewResultSchema.parse(d),
-  );
-  const created = mustOk(
-    await server.call(
-      {
-        action: 'city.create',
-        protocolVersion: PROTOCOL_VERSION,
-        slotId: preview.current.slotId,
-        name,
-      },
-      openid,
-    ),
-    (d) => cityCreateResultSchema.parse(d),
-  );
-  return {
-    playerId: entered.playerId,
-    cityId: created.city.cityId,
-    slotId: preview.current.slotId,
-    sessionId: created.sessionId,
-    city: created.city,
-  };
-}
-
-function emptyChanges() {
-  return {
-    zonePatches: [],
-    buildingsUpsert: [],
-    buildingsRemove: [],
-    roadsUpsert: [],
-    roadsRemove: [],
-    railsUpsert: [],
-    railsRemove: [],
-    objectsUpsert: [],
-    objectsRemove: [],
-    constructionsUpsert: [],
-    constructionsCancel: { cancelledIds: [], clientCancelledBorderConstructionIds: [] },
-    clearedForestTiles: 0,
-    opLogCount: 0,
-    opLogDigest: '',
-  };
 }
 
 function seedCityFiles(server: MemoryServer, cityId: string, visitFile: string) {
@@ -532,6 +469,17 @@ describe('我的城市、城市结束 6 步接力与参观快照（#39 单元 2�
       doubled: false,
       created_at: nowMs,
     });
+    server.database.rewards.set(`level_reward_${first.playerId}_3`, {
+      id: `level_reward_${first.playerId}_3`,
+      mail_id: `level_reward_${first.playerId}_3`,
+      player_id: first.playerId,
+      city_id: first.cityId,
+      level: 3,
+      money: 2_000_000,
+      claimed_at: nowMs,
+      doubled: false,
+      created_at: nowMs,
+    });
 
     // 活跃态禁止删除
     expect(
@@ -556,6 +504,11 @@ describe('我的城市、城市结束 6 步接力与参观快照（#39 单元 2�
       (d) => adFreeClaimResultSchema.parse(d),
     );
 
+    const ownerAvatarId = mustPresent(
+      server.database.players.get(first.playerId),
+      'firstPlayer',
+    ).avatar_id;
+    const maskedViolatedName = buildViolatedCityDisplayName(ownerAvatarId);
     const enterEnded = mustOk(
       await server.call({ action: 'enter', protocolVersion: PROTOCOL_VERSION }, openid),
       (d) => enterResultSchema.parse(d),
@@ -565,7 +518,7 @@ describe('我的城市、城市结束 6 步接力与参观快照（#39 单元 2�
     expect(enterEnded.playerNameStatus).toBe('approved');
     expect(enterEnded.endedCity).toMatchObject({
       cityId: first.cityId,
-      name: '违规旧城',
+      name: maskedViolatedName,
       endReason: 'player_ended',
       level: 3,
       population: 450,
@@ -639,7 +592,7 @@ describe('我的城市、城市结束 6 步接力与参观快照（#39 单元 2�
     expect(listed.historyCities).toHaveLength(1);
     expect(listed.historyCities[0]).toMatchObject({
       cityId: first.cityId,
-      name: '违规旧城',
+      name: maskedViolatedName,
       nameStatus: 'violated',
       level: 3,
       population: 450,
@@ -675,9 +628,9 @@ describe('我的城市、城市结束 6 步接力与参观快照（#39 单元 2�
     expect(
       Array.from(server.database.offlineClaims.values()).filter((c) => c.city_id === first.cityId),
     ).toHaveLength(0);
-    expect(
-      Array.from(server.database.rewards.values()).filter((r) => r.city_id === first.cityId),
-    ).toHaveLength(0);
+    // 已领奖励被清理，未领跨城升级奖励必须保留供玩家在邮箱继续领取
+    expect(server.database.rewards.has(`level_reward_${first.playerId}_3`)).toBe(false);
+    expect(server.database.rewards.has(`level_reward_${first.playerId}_2`)).toBe(true);
     expect(server.database.verifiedFiles.has(visit1)).toBe(false);
 
     const listedAfterDel = mustOk(

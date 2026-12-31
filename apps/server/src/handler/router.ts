@@ -1,4 +1,6 @@
 import {
+  buildViolatedCityDisplayName,
+  type ActiveCityBootstrap,
   type CityNeighborsResult,
   type CitySyncResult,
   type EnterResult,
@@ -190,8 +192,23 @@ function checkRequestConfigVersion(request: GameRequest, ops: OpsService): void 
   }
 }
 
+const V14_PROTOCOL_VERSION = 14;
+
+function downgradeBootstrapCityForV13(
+  city: ActiveCityBootstrap,
+  avatarId: number,
+): ActiveCityBootstrap {
+  if (city.nameStatus !== 'violated') return city;
+  return {
+    ...city,
+    name: buildViolatedCityDisplayName(avatarId),
+    nameStatus: 'default',
+  };
+}
+
 async function handleEnter(
   openid: string,
+  protocolVersion: number,
   services: Services,
   maintenance: MaintenanceStatus,
 ): Promise<EnterResult> {
@@ -200,6 +217,9 @@ async function handleEnter(
     services.ops.isNewPlayerPaused(),
     services.ops.getSyncIntervalSec(),
   ]);
+  const isV13 = protocolVersion < V14_PROTOCOL_VERSION;
+  const compatPlayerNameStatus =
+    isV13 && player.name_status === 'violated' ? ('default' as const) : player.name_status;
 
   const base = {
     playerId: player.id,
@@ -209,7 +229,7 @@ async function handleEnter(
     privacyVersion: player.privacy_version,
     avatarId: player.avatar_id,
     nickname: player.nickname.length > 0 ? player.nickname : null,
-    playerNameStatus: player.name_status,
+    playerNameStatus: compatPlayerNameStatus,
     playerCityCount: player.city_count,
     newPlayerPaused,
     syncIntervalSec,
@@ -230,11 +250,14 @@ async function handleEnter(
       verifiedHoursMilli: outcome.verifiedHoursMilli,
       level: outcome.city.level,
     });
+    const city = isV13
+      ? downgradeBootstrapCityForV13(outcome.city, player.avatar_id)
+      : outcome.city;
     return {
       ...base,
       state: 'active_city',
       sessionId: outcome.sessionId,
-      city: outcome.city,
+      city,
       ...(outcome.offlineClaim ? { offlineClaim: outcome.offlineClaim } : {}),
       adRuntime,
     };
@@ -333,6 +356,43 @@ async function handleCitySyncAction(
   return capCitySyncResponseSize(result, caller);
 }
 
+async function handleCityCreateAction(
+  request: Extract<GameRequest, { action: 'city.create' }>,
+  player: PlayerDoc,
+  openid: string,
+  services: Services,
+) {
+  const created = await services.city.createCity({
+    player,
+    openid,
+    slotId: request.slotId,
+    name: request.name,
+  });
+  if (request.protocolVersion < V14_PROTOCOL_VERSION) {
+    return { ...created, city: downgradeBootstrapCityForV13(created.city, player.avatar_id) };
+  }
+  return created;
+}
+
+async function handleSessionResumeAction(
+  request: Extract<GameRequest, { action: 'session.resume' }>,
+  player: PlayerDoc,
+  services: Services,
+) {
+  const resumed = await services.city.resumeSession({
+    player,
+    cityId: request.cityId,
+    sessionId: request.sessionId,
+    forceTakeover: request.forceTakeover,
+  });
+  if (request.protocolVersion >= V14_PROTOCOL_VERSION) return resumed;
+  return {
+    ...resumed,
+    ...(resumed.city ? { city: downgradeBootstrapCityForV13(resumed.city, player.avatar_id) } : {}),
+    ...(resumed.playerNameStatus === 'violated' ? { playerNameStatus: 'default' as const } : {}),
+  };
+}
+
 async function handleCityScopedAction(
   request: CityScopedRequest,
   caller: Caller,
@@ -343,19 +403,9 @@ async function handleCityScopedAction(
   const player = await services.identity.requireExistingPlayer(openid);
   switch (request.action) {
     case 'city.create':
-      return services.city.createCity({
-        player,
-        openid,
-        slotId: request.slotId,
-        name: request.name,
-      });
+      return handleCityCreateAction(request, player, openid, services);
     case 'session.resume':
-      return services.city.resumeSession({
-        player,
-        cityId: request.cityId,
-        sessionId: request.sessionId,
-        forceTakeover: request.forceTakeover,
-      });
+      return handleSessionResumeAction(request, player, services);
     case 'city.sync':
       return handleCitySyncAction(request, player, caller, services, maintenance);
     case 'credit.list': {
@@ -548,7 +598,7 @@ async function routeAuthenticatedAction(
   }
   switch (request.action) {
     case 'enter':
-      return handleEnter(caller.openid, services, maintenance);
+      return handleEnter(caller.openid, request.protocolVersion, services, maintenance);
     case 'privacy.agree':
       return services.identity.agreePrivacy(caller.openid, request.version);
     case 'slot.preview':

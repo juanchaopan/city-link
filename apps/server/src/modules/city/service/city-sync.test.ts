@@ -587,7 +587,7 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
         total_tax: 2_000,
         game_date: 2,
       },
-      cityEndReason: 'border_timeout',
+      cityEndReason: null,
       immediateOps: [
         {
           opId: 'op-rec-1',
@@ -612,7 +612,6 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
       : '';
     expect(server.database.offlineClaims.size).toBe(1);
     expect(server.database.credits.size).toBe(3);
-    expect(server.database.jobs.has(`city_end_${a.cityId}`)).toBe(true);
     expect(server.database.borderPairs.get(pairId)?.ports.highway?.cell).toBe(recCell);
     expect(server.database.cities.get(a.cityId)?.last_batch_result?.postCommitDone).toBe(false);
 
@@ -630,6 +629,48 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
     expect(server.database.offlineClaims.size).toBe(1);
     expect(server.database.credits.size).toBe(3);
     expect(server.database.cities.get(a.cityId)?.last_batch_result?.postCommitDone).toBe(true);
+
+    // 模拟盖章后中断触发的 city_end 恢复：先验证守卫拒绝不误入队，再验证 bankrupt 恢复先转 ending 后入队
+    const verifyEndRecovery = async (
+      reason: 'border_deadline' | 'bankrupt',
+      expectEnded: boolean,
+    ) => {
+      const fresh = server.database.cities.get(a.cityId);
+      if (!fresh) throw new Error('missing freshCityA');
+      fresh.last_batch_result = {
+        syncSeq: fresh.sync_seq,
+        adjustDelta: 0,
+        gameDate: 2,
+        offlineClaimDraft: null,
+        cityEndReason: reason,
+        ...(reason === 'border_deadline'
+          ? {
+              expiredBorderPort: {
+                pairId,
+                kind: 'highway' as const,
+                side: a.slotId < b.slotId ? ('a' as const) : ('b' as const),
+              },
+            }
+          : {}),
+        immediateOps: [],
+        postCommitDone: false,
+      };
+      const res = await server.call(
+        { action: 'enter', protocolVersion: PROTOCOL_VERSION },
+        'openid-rec-a',
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(enterResultSchema.parse(res.data).state).toBe(
+          expectEnded ? 'city_ended' : 'active_city',
+        );
+      }
+      expect(server.database.cities.get(a.cityId)?.status).toBe(expectEnded ? 'ending' : 'active');
+      expect(server.database.jobs.has(`city_end_${a.cityId}`)).toBe(expectEnded);
+    };
+
+    await verifyEndRecovery('border_deadline', false);
+    await verifyEndRecovery('bankrupt', true);
   });
 
   it('border_pair + 对方 ports_version+1 + 线头信 + running_port 同事务，且位置换主人后旧主人查不到、新主人原地覆写收到新未读信', async () => {

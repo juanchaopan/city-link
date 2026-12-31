@@ -179,6 +179,9 @@ async function executeSingleCreateCityTx(
       tx.collection('player').doc(input.playerId),
     );
     if (!player) throw new Error(`玩家档案 ${input.playerId} 不存在`);
+    if (player.status !== 'active') {
+      return { ok: false, reason: 'ACCOUNT_RESTRICTED' } as const;
+    }
     if (player.city_id !== null) {
       return { ok: false, reason: 'PLAYER_ALREADY_HAS_CITY' } as const;
     }
@@ -201,6 +204,9 @@ async function classifyCreateCityConflict(
     getDocOrNull<StoredDoc<PlayerDoc>>(db.collection('player').doc(input.playerId)),
     getDocOrNull<StoredDoc<SlotDoc>>(db.collection('slot').doc(input.slotId)),
   ]);
+  if (latestPlayer && latestPlayer.status !== 'active') {
+    return { ok: false, reason: 'ACCOUNT_RESTRICTED' };
+  }
   if (latestPlayer && latestPlayer.city_id !== null) {
     return { ok: false, reason: 'PLAYER_ALREADY_HAS_CITY' };
   }
@@ -339,6 +345,27 @@ async function listCitiesByPlayerInCloudbase(
     .limit(CLOUDBASE_MAX_LIMIT)
     .get<StoredDoc<CityDoc>>();
   return res.data.map(toCityDoc);
+}
+
+async function listHistoryCitiesByPlayersInCloudbase(
+  db: CloudbaseDatabase,
+  playerIds: readonly string[],
+): Promise<CityDoc[]> {
+  const uniqueIds = Array.from(new Set(playerIds));
+  if (uniqueIds.length === 0) return [];
+  const results: CityDoc[] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_ID_QUERY_BATCH) {
+    const batch = uniqueIds.slice(i, i + MAX_ID_QUERY_BATCH);
+    const res = await db
+      .collection('city')
+      .where({ player_id: db.command.in(batch), status: 'history' })
+      .limit(CLOUDBASE_MAX_LIMIT)
+      .get<StoredDoc<CityDoc>>();
+    for (const doc of res.data) {
+      results.push(toCityDoc(doc));
+    }
+  }
+  return results;
 }
 
 async function getSingleDocFromCloudbase<T extends { id: string }>(
@@ -675,6 +702,8 @@ export function createCloudbaseCityRepository(): CityRepository {
     findCityById: (cityId) => findCityDocInCloudbase(getDatabase(), cityId),
     findCitiesByIds: (cityIds) => findCitiesByIdsInCloudbase(getDatabase(), cityIds),
     listCitiesByPlayer: (playerId) => listCitiesByPlayerInCloudbase(getDatabase(), playerId),
+    listHistoryCitiesByPlayers: (playerIds) =>
+      listHistoryCitiesByPlayersInCloudbase(getDatabase(), playerIds),
     findCitySummary: (cityId) => findCitySummaryInCloudbase(getDatabase(), cityId),
     findCitySummariesByIds: (cityIds) => findCitySummariesByIdsInCloudbase(getDatabase(), cityIds),
     updateCitySessionIfActive: (cityId, sessionId, sessionAt) =>

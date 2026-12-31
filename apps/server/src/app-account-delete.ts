@@ -184,11 +184,11 @@ export async function runAccountDeleteFastPath(
   deps: AccountDeleteOrchestratorDeps,
   input: { playerId: string; cityId: string | null; nowMs: number },
 ): Promise<void> {
-  if (input.cityId) {
-    await deps.city.beginCityEnd(input.cityId, 'player_ended');
-    await deps.ops.enqueueCityEndJob(input.cityId, 'player_ended');
-  }
   try {
+    if (input.cityId) {
+      await deps.city.beginCityEnd(input.cityId, 'player_ended');
+      await deps.ops.enqueueCityEndJob(input.cityId, 'player_ended');
+    }
     const outcome = await runAccountDeleteJob(deps, {
       playerId: input.playerId,
       nowMs: input.nowMs,
