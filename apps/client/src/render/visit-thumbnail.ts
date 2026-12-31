@@ -336,9 +336,11 @@ function buildTerrainBackedLayer(params: {
   readonly grayscale: boolean;
 }): { readonly sprite: Sprite; readonly texture: Texture; readonly projector: IsoProjector } {
   const { terrain, width, height, grayscale } = params;
+  const maxW = width > 300 || height > 400 ? 768 : 512;
+  const maxH = height > 400 ? 512 : 288;
   const rasterSize: TerrainRasterSize = {
-    width: Math.min(512, Math.max(192, Math.round(width * 1.4))),
-    height: Math.min(288, Math.max(108, Math.round(height * 1.4))),
+    width: Math.min(maxW, Math.max(192, Math.round(width * 1.6))),
+    height: Math.min(maxH, Math.max(108, Math.round(height * 1.2))),
   };
   const raster = rasterizeTerrain(terrain, rasterSize);
   if (grayscale) {

@@ -10,7 +10,12 @@ import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Graphics, Rectangle } from 'pixi.js';
 import type { EndCurrentCityResult } from '../../game/my-city-controller';
 import { createLv1EmptyLandThumbnail, createVisitThumbnail } from '../../render/visit-thumbnail';
-import { createNavyBackdrop, createOfflineBadge, createTopBar } from '../components';
+import {
+  createNavyBackdrop,
+  createOfflineBadge,
+  createTopBar,
+  resolveTopBarY,
+} from '../components';
 import { formatPopulation } from '../format';
 import { createText } from '../text';
 import { tokens } from '../tokens';
@@ -266,6 +271,21 @@ function mountEndHoldActionArea(
   return holdButton;
 }
 
+function attachEndConfirmHeaderIcon(topBarView: Container, metrics: UiLayoutMetrics): void {
+  const leftMargin = space.s + 2;
+  const rightReserve = metrics.capsuleRight > 0 ? metrics.capsuleRight + space.s : space.s + 2;
+  const barWidth = Math.max(120, metrics.width - leftMargin - rightReserve);
+  const titleX = leftMargin + tokens.size.backButton + space.s;
+  const titleW = Math.max(96, barWidth - tokens.size.backButton - space.s);
+  const headerIcon = new Graphics();
+  drawEndedCityIcon(headerIcon, 0, 0, 9);
+  headerIcon.position.set(
+    Math.round(titleX + titleW / 2 - 62),
+    Math.round(resolveTopBarY(metrics) + tokens.size.backButton / 2),
+  );
+  topBarView.addChild(headerIcon);
+}
+
 /** 创建 K2 结束城市确认整屏。 */
 export function createCityEndConfirmScreen(
   options: CityEndConfirmScreenOptions,
@@ -286,10 +306,7 @@ export function createCityEndConfirmScreen(
     showBack: true,
     onBack: options.onBack,
   });
-  const headerIcon = new Graphics();
-  drawEndedCityIcon(headerIcon, 0, 0, 9);
-  headerIcon.position.set(metrics.width * 0.34, topBar.bottomY - 22);
-  topBar.view.addChild(headerIcon);
+  attachEndConfirmHeaderIcon(topBar.view, metrics);
   view.addChild(bg, topBar.view);
 
   const pad = space.l;

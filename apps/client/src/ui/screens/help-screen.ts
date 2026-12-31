@@ -187,12 +187,13 @@ function buildRelatedButtonsRow(
   const btnW = Math.floor((innerW - gap * (count - 1)) / count);
   page.relatedIds.forEach((relId, idx) => {
     const relPage = getHelpPage(relId);
+    const labelText = `${relPage.title} ›`;
     const btn = createActionButton({
-      label: `${relPage.title} ›`,
+      label: labelText,
       variant: 'cyan',
       width: btnW,
       height: size.minTouch,
-      fontSize: fontSize.xs,
+      fontSize: relPage.title.length >= 6 ? 10.5 : fontSize.xs,
       onPress: () => {
         onSelect(relId);
       },

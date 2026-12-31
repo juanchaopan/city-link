@@ -171,10 +171,19 @@ function drawRailDiagram(root: Container, w: number, h: number): void {
   g.roundRect(w * 0.37, h * 0.12, 24, 18, 2)
     .fill(color.parchment)
     .stroke({ color: color.brownMuted, width: 1.2 });
-  // 货运站
+  // 货运站（含站房与小型货运车头图标，还原 J4.jpg）
   const stX = w * 0.12;
   const stY = h * 0.38;
   g.roundRect(stX, stY, 54, 34, 5).fill(color.grayLight).stroke({ color: color.brown, width: 1.8 });
+  const tx = stX + 27;
+  const ty = stY + 17;
+  g.roundRect(tx - 10, ty - 8, 20, 14, 3).fill(color.navySurface);
+  g.rect(tx - 7, ty - 5, 14, 5).fill(color.skyTop);
+  g.circle(tx - 5, ty + 3, 1.8).fill(color.goldBright);
+  g.circle(tx + 5, ty + 3, 1.8).fill(color.goldBright);
+  g.moveTo(tx - 8, ty + 8)
+    .lineTo(tx + 8, ty + 8)
+    .stroke({ color: color.brown, width: 1.8, cap: 'round' });
   // 笔直铁路 + 枕木
   const trackY = stY + 17;
   g.moveTo(stX + 54, trackY)
@@ -323,7 +332,14 @@ const DIAGRAM_DRAWERS: Record<HelpPageId, (root: Container, w: number, h: number
 export function createHelpDiagram(kind: HelpPageId, width: number, height: number): Container {
   const root = new Container();
   root.label = `help-diagram-${kind}`;
-  DIAGRAM_DRAWERS[kind](root, width, height);
+  const content = new Container();
+  DIAGRAM_DRAWERS[kind](content, width, height);
+  const clipMask = new Graphics().roundRect(0, 0, width, height, radius.s).fill(0xffffff);
+  content.mask = clipMask;
+  const border = new Graphics()
+    .roundRect(0, 0, width, height, radius.s)
+    .stroke({ color: color.parchmentBorder, width: 1.8 });
+  root.addChild(content, clipMask, border);
   return root;
 }
 
