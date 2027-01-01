@@ -9,6 +9,39 @@ export const DAY_MS = 86_400_000;
 /** 无 Node 依赖的唯一编号生成器接口。 */
 export type IdGenerator = () => string;
 
+const INVITE_CODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+const INVITE_CODE_LENGTH = 12;
+const INVITE_CODE_REJECTION_LIMIT = 248;
+
+/** 使用给定随机字节源生成 12 位无模偏差 `[A-Za-z0-9]` 邀请短码。 */
+export function generateInviteCodeFromBytes(nextBytes: (size: number) => Uint8Array): string {
+  const chars: string[] = [];
+  while (chars.length < INVITE_CODE_LENGTH) {
+    const buf = nextBytes(24);
+    for (const byte of buf) {
+      if (byte >= INVITE_CODE_REJECTION_LIMIT) continue;
+      chars.push(INVITE_CODE_ALPHABET[byte % INVITE_CODE_ALPHABET.length] ?? 'A');
+      if (chars.length >= INVITE_CODE_LENGTH) return chars.join('');
+    }
+  }
+  return chars.join('');
+}
+
+/** 浏览器与测试可用的随机字节源（优先 Web Crypto，不依赖 Node API）。 */
+export function readWebCryptoRandomBytes(size: number): Uint8Array {
+  const buf = new Uint8Array(size);
+  const cryptoObj = globalThis.crypto as
+    { getRandomValues?: (arr: Uint8Array) => Uint8Array } | undefined;
+  if (cryptoObj?.getRandomValues) {
+    cryptoObj.getRandomValues(buf);
+    return buf;
+  }
+  for (let i = 0; i < size; i += 1) {
+    buf[i] = Math.floor(Math.random() * 256);
+  }
+  return buf;
+}
+
 /** 带标准协议错误码的服务端领域错误，由 router 统一映射为失败响应。 */
 export class AppError extends Error {
   readonly code: ErrorCode;

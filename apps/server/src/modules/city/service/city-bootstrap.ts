@@ -125,6 +125,7 @@ export interface BuildCityTxParams {
   nameStatus: NameStatus;
   sessionId: string;
   nowMs: number;
+  allowedInviteHolderPlayerId?: string;
 }
 
 /** 构造新建城市的默认 CityDoc（含全部同步校验字段的初始值）。 */
@@ -236,6 +237,9 @@ export function buildCreateCityTxInput(params: BuildCityTxParams): CreateCityTxI
     slotId: slotCtx.slot.id,
     playerId: player.id,
     nowMs,
+    ...(params.allowedInviteHolderPlayerId !== undefined
+      ? { allowedInviteHolderPlayerId: params.allowedInviteHolderPlayerId }
+      : {}),
     syncPlayerNickname: shouldSyncNickname ? { nickname: finalName, nameStatus } : null,
     city: buildInitialCityDoc(params, cityId),
     citySummary,

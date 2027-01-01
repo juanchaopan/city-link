@@ -140,6 +140,61 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     runOpenRegionBatch: vi.fn(),
     onCityCreated: vi.fn(),
     onCityEnded: vi.fn(() => Promise.resolve()),
+    createInvite: vi.fn(() =>
+      Promise.resolve({
+        serverTime: 42,
+        code: 'AbCdEf123456',
+        targetSlotId: 'c_1_1_2',
+        expiresAt: 259_200_042,
+        shareTitle: '青川市邀请你来做邻居',
+        activeHoldCount: 1,
+        maxHoldCount: 3,
+        reused: false,
+      }),
+    ),
+    evaluateInviteOnEnter: vi.fn(() =>
+      Promise.resolve({ inviteOutcome: { status: 'expired_or_invalid' as const } }),
+    ),
+    findInvitationByCode: vi.fn(() => Promise.resolve(null)),
+    tryConsumeInvitation: vi.fn(() => Promise.resolve(false)),
+    ensureAcceptedFriendshipFromInvite: vi.fn(() => Promise.resolve()),
+    requestFriend: vi.fn(() =>
+      Promise.resolve({ serverTime: 42, friendStatus: 'pending_sent' as const }),
+    ),
+    respondFriend: vi.fn(() =>
+      Promise.resolve({ serverTime: 42, friendStatus: 'accepted' as const, mailVersion: 1 }),
+    ),
+    listFriends: vi.fn(() => Promise.resolve({ serverTime: 42, friends: [] })),
+    getFriendRelation: vi.fn(() => Promise.resolve({ friendStatus: 'none' as const })),
+    getFriendRelationsWithTargets: vi.fn(() => Promise.resolve(new Map())),
+    getRegionMap: vi.fn(() =>
+      Promise.resolve({
+        serverTime: 42,
+        region: {
+          id: 'c_1_1',
+          name: '平原',
+          climate: 'temperate' as const,
+          countryId: 'c_1',
+          countryName: '华夏',
+        },
+        slots: [],
+        crossRegionInviteSlots: [],
+        links: [],
+        activeHoldCount: 0,
+        maxHoldCount: 3,
+        friends: [],
+      }),
+    ),
+    getCountryMap: vi.fn(() =>
+      Promise.resolve({
+        serverTime: 42,
+        country: { id: 'c_1', seq: 1, name: '华夏' },
+        regions: [],
+        gateways: [],
+        riverPaths: [],
+        hasCoast: false,
+      }),
+    ),
     findGatewayBetweenSlots: vi.fn(() => Promise.resolve(null)),
     findSlotById: vi.fn(),
     findSlotsByIds: vi.fn(() => Promise.resolve([])),
@@ -172,6 +227,32 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     resumeSession: vi.fn(() => Promise.resolve({ serverTime: 42, sessionId: 'sess-1' })),
     syncCity: vi.fn(),
     getCityNeighbors: vi.fn(() => Promise.resolve({ serverTime: 42, neighbors: [] })),
+    visitCity: vi.fn(() =>
+      Promise.resolve({
+        serverTime: 42,
+        mode: 'grey' as const,
+        cityId: 'p2_1',
+        playerId: 'player-2',
+        cityName: '临江城',
+        cityNameStatus: 'approved' as const,
+        ownerNickname: '临江',
+        ownerAvatarId: 2,
+        level: 2,
+        regionId: 'c_1_1',
+        regionName: '平原',
+        climate: 'temperate' as const,
+        syncSeq: 1,
+        terrainFileId: 'terrain/c1/v1/c_1_1_2.bin.gz',
+        terrainCacheKey: 'c1_v1_c_1_1_2',
+        terrainVersion: 1,
+        friendStatus: 'none' as const,
+        trunkLines: [],
+      }),
+    ),
+    findCityById: vi.fn(() => Promise.resolve(null)),
+    listCitiesByRegion: vi.fn(() => Promise.resolve([])),
+    listCitiesByPlayerIds: vi.fn(() => Promise.resolve([])),
+    listCitySnapshotsByRegion: vi.fn(() => Promise.resolve([])),
     listBorderPorts: vi.fn(() =>
       Promise.resolve({ serverTime: 42, portsVersion: 0, runningPort: null, pairs: [] }),
     ),
@@ -1400,5 +1481,145 @@ describe('入口路由与滑窗限流、维护模式', () => {
     await expect(
       handle({ action: 'city.list', protocolVersion: PROTOCOL_VERSION }, caller),
     ).resolves.toEqual({ ok: false, code: 'INTERNAL', requestId: 'request-1' });
+  });
+
+  it('路由全部 7 个社交/地图/参观动作，并透传 enter 与 city.create 的 inviteCode', async () => {
+    const services = createStubServices();
+    const handle = createRouter(services);
+
+    const inviteSpy = vi.spyOn(services.world, 'createInvite');
+    const regionSpy = vi.spyOn(services.world, 'getRegionMap');
+    const countrySpy = vi.spyOn(services.world, 'getCountryMap');
+    const reqFriendSpy = vi.spyOn(services.world, 'requestFriend');
+    const respFriendSpy = vi.spyOn(services.world, 'respondFriend');
+    const listFriendSpy = vi.spyOn(services.world, 'listFriends');
+    const visitSpy = vi.spyOn(services.city, 'visitCity');
+    const enterInviteSpy = vi.spyOn(services.world, 'evaluateInviteOnEnter');
+    const createCitySpy = vi.spyOn(services.city, 'createCity');
+
+    expect(
+      (
+        await handle(
+          { action: 'enter', protocolVersion: PROTOCOL_VERSION, inviteCode: 'InvCode12345' },
+          caller,
+        )
+      ).ok,
+    ).toBe(true);
+    expect(enterInviteSpy).toHaveBeenCalledWith(samplePlayer, 'InvCode12345');
+
+    expect(
+      (
+        await handle(
+          {
+            action: 'city.create',
+            protocolVersion: PROTOCOL_VERSION,
+            slotId: 'c_1_1_2',
+            name: '受邀城',
+            inviteCode: 'InvCode12345',
+          },
+          caller,
+        )
+      ).ok,
+    ).toBe(true);
+    expect(createCitySpy).toHaveBeenCalledWith({
+      player: samplePlayer,
+      openid: caller.openid,
+      slotId: 'c_1_1_2',
+      name: '受邀城',
+      inviteCode: 'InvCode12345',
+    });
+
+    expect(
+      (
+        await handle(
+          { action: 'world.regionMap', protocolVersion: PROTOCOL_VERSION, regionId: 'c_1_1' },
+          caller,
+        )
+      ).ok,
+    ).toBe(true);
+    expect(regionSpy).toHaveBeenCalledWith(samplePlayer, { regionId: 'c_1_1' });
+
+    expect(
+      (await handle({ action: 'world.countryMap', protocolVersion: PROTOCOL_VERSION }, caller)).ok,
+    ).toBe(true);
+    expect(countrySpy).toHaveBeenCalledWith(samplePlayer);
+
+    expect(
+      (
+        await handle(
+          { action: 'invite.create', protocolVersion: PROTOCOL_VERSION, targetSlotId: 'c_1_1_2' },
+          caller,
+        )
+      ).ok,
+    ).toBe(true);
+    expect(inviteSpy).toHaveBeenCalledWith(samplePlayer, { targetSlotId: 'c_1_1_2' });
+
+    expect(
+      (
+        await handle(
+          {
+            action: 'friend.request',
+            protocolVersion: PROTOCOL_VERSION,
+            targetPlayerId: 'player-2',
+          },
+          caller,
+        )
+      ).ok,
+    ).toBe(true);
+    expect(reqFriendSpy).toHaveBeenCalledWith(samplePlayer, 'player-2');
+
+    expect(
+      (
+        await handle(
+          {
+            action: 'friend.respond',
+            protocolVersion: PROTOCOL_VERSION,
+            requesterPlayerId: 'player-2',
+            accept: true,
+            mailId: 'friend_req_player-2_player-1',
+          },
+          caller,
+        )
+      ).ok,
+    ).toBe(true);
+    expect(respFriendSpy).toHaveBeenCalledWith(samplePlayer, {
+      requesterPlayerId: 'player-2',
+      accept: true,
+      mailId: 'friend_req_player-2_player-1',
+    });
+
+    expect(
+      (await handle({ action: 'friend.list', protocolVersion: PROTOCOL_VERSION }, caller)).ok,
+    ).toBe(true);
+    expect(listFriendSpy).toHaveBeenCalledWith(samplePlayer);
+
+    expect(
+      (
+        await handle(
+          {
+            action: 'city.visit',
+            protocolVersion: PROTOCOL_VERSION,
+            cityId: 'p2_1',
+            mode: 'grey',
+          },
+          caller,
+        )
+      ).ok,
+    ).toBe(true);
+    expect(visitSpy).toHaveBeenCalledWith(samplePlayer, { cityId: 'p2_1', mode: 'grey' });
+
+    // 验证新增领域错误码透传
+    inviteSpy.mockRejectedValueOnce(new AppError('HOLD_LIMIT_REACHED', '留位已满'));
+    await expect(
+      handle({ action: 'invite.create', protocolVersion: PROTOCOL_VERSION }, caller),
+    ).resolves.toEqual({ ok: false, code: 'HOLD_LIMIT_REACHED', requestId: 'request-1' });
+
+    visitSpy.mockRejectedValueOnce(new AppError('FORBIDDEN', '无权参观'));
+    await expect(
+      handle(
+        { action: 'city.visit', protocolVersion: PROTOCOL_VERSION, cityId: 'p2_1', mode: 'full' },
+        caller,
+      ),
+    ).resolves.toEqual({ ok: false, code: 'FORBIDDEN', requestId: 'request-1' });
   });
 });

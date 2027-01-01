@@ -13,6 +13,7 @@ import { AppError, makeOrderedPairId, type IdGenerator } from '../../shared';
 import { buildTerrainCacheKey } from '../../terrain';
 import type {
   CountryDoc,
+  InvitationDoc,
   RegionDoc,
   SlotDoc,
   SlotOfferDoc,
@@ -108,15 +109,82 @@ export async function invalidateStaleOffers(
   );
 }
 
-/** 若玩家有效留位超过上限（3 个），释放最早一条留位。 */
+export interface ActiveInviteHoldEntry {
+  invitation: InvitationDoc;
+  slot: SlotDoc;
+}
+
+export interface PlayerHoldCountSummary {
+  offerCount: number;
+  inviteCount: number;
+  totalCount: number;
+  maxHolds: number;
+  activeInviteHolds: ActiveInviteHoldEntry[];
+}
+
+/** 列出玩家当前仍有效的邀请留位（未撤销、未过期、未使用，且目标格仍空闲并归该玩家留位）。 */
+export async function listActiveInviteHoldEntries(
+  repository: WorldRepository,
+  playerId: string,
+  nowMs: number,
+): Promise<ActiveInviteHoldEntry[]> {
+  const invitations = await repository.listActiveInvitationsByInviter(playerId, nowMs);
+  if (invitations.length === 0) return [];
+
+  const slots = await repository.findSlotsByIds(invitations.map((inv) => inv.target_slot_id));
+  const slotById = new Map<string, SlotDoc>(slots.map((slot) => [slot.id, slot]));
+  const seenSlots = new Set<string>();
+  const entries: ActiveInviteHoldEntry[] = [];
+
+  for (const invitation of invitations) {
+    if (seenSlots.has(invitation.target_slot_id)) continue;
+    const slot = slotById.get(invitation.target_slot_id);
+    if (!slot || !isSlotStillHeldByPlayer(slot, playerId, nowMs)) continue;
+    seenSlots.add(slot.id);
+    entries.push({ invitation, slot });
+  }
+  return entries;
+}
+
+/** 合并统计玩家全部有效留位：有效 slot_offer + 有效 invitation，按槽位去重，共用 3 个上限。 */
+export async function countActivePlayerHolds(
+  repository: WorldRepository,
+  playerId: string,
+  nowMs: number,
+): Promise<PlayerHoldCountSummary> {
+  const maxHolds = BALANCE_CONFIG_V1.map.worldRules.maxSlotHoldsPerPlayer;
+  const [offerEval, activeInviteHolds] = await Promise.all([
+    evaluatePlayerOffers(repository, playerId, nowMs),
+    listActiveInviteHoldEntries(repository, playerId, nowMs),
+  ]);
+  const inviteSlotIds = new Set(activeInviteHolds.map((entry) => entry.slot.id));
+  const distinctOffers = offerEval.validOffers.filter(
+    (entry) => !inviteSlotIds.has(entry.slot.id) && entry.slot.held_for !== 'invite',
+  );
+  return {
+    offerCount: distinctOffers.length,
+    inviteCount: activeInviteHolds.length,
+    totalCount: distinctOffers.length + activeInviteHolds.length,
+    maxHolds,
+    activeInviteHolds,
+  };
+}
+
+/** 若玩家有效留位（含邀请留位）超过上限，仅释放最早的 slot_offer，绝不撤销有效邀请留位。 */
 export async function enforceHoldLimit(
   repository: WorldRepository,
   playerId: string,
   validOffers: ValidOfferEntry[],
+  nowMs: number,
+  precomputedInviteHoldCount?: number,
 ): Promise<ValidOfferEntry[]> {
   const maxHolds = BALANCE_CONFIG_V1.map.worldRules.maxSlotHoldsPerPlayer;
+  const inviteHoldCount =
+    precomputedInviteHoldCount ??
+    (await listActiveInviteHoldEntries(repository, playerId, nowMs)).length;
+  const offerLimit = Math.max(1, maxHolds - inviteHoldCount);
   const sorted = [...validOffers].sort((a, b) => b.offer.offered_at - a.offer.offered_at);
-  while (sorted.length > maxHolds) {
+  while (sorted.length > offerLimit) {
     const oldest = sorted.pop();
     if (!oldest) break;
     await repository.releaseSlotHold(oldest.slot.id, playerId);
@@ -478,6 +546,47 @@ async function buildRecentOfferSummaries(
   return summaries;
 }
 
+/** 按槽位上下文构造单条位置预览项（供开局预览与受邀直达取名页共用）。 */
+export function buildSlotPreviewItemFromContext(params: {
+  offerId: string;
+  slot: SlotDoc;
+  region: RegionDoc;
+  country: CountryDoc;
+  heldUntil: number;
+  legacyStubs: LegacyStub[];
+}): SlotPreviewItem {
+  const { slot, region, country } = params;
+  if (!slot.terrain_file_id) {
+    throw new AppError('WORLD_PREPARING', '位置地形尚未就绪，请稍后重试');
+  }
+  return {
+    offerId: params.offerId,
+    slotId: slot.id,
+    regionId: region.id,
+    regionName: region.name,
+    countryId: country.id,
+    countryName: country.name,
+    slotX: slot.x,
+    slotY: slot.y,
+    climate: region.climate,
+    flags: {
+      coastal: slot.coastal,
+      gateway: slot.gateway,
+      confluence: slot.confluence,
+      inland: slot.inland,
+    },
+    hasMountain: slot.has_mountain,
+    hasForest: slot.has_forest,
+    hasNavigableRiver: slot.has_navigable_river,
+    terrainScore: slot.terrain_score,
+    terrainFileId: slot.terrain_file_id,
+    terrainCacheKey: buildTerrainCacheKey(country.seq, slot.terrain_version, slot.id),
+    terrainVersion: slot.terrain_version,
+    heldUntil: params.heldUntil,
+    legacyStubs: params.legacyStubs,
+  };
+}
+
 /** 组装完整的 slot.preview / slot.select 响应。 */
 export async function buildSlotPreviewResponse(
   ctx: PreviewResponseContext,
@@ -498,36 +607,14 @@ export async function buildSlotPreviewResponse(
     buildRecentOfferSummaries(repository, ctx.validOffers, regionCache),
   ]);
 
-  const currentItem: SlotPreviewItem = {
+  const currentItem = buildSlotPreviewItemFromContext({
     offerId: current.offer.id,
-    slotId: current.slot.id,
-    regionId: region.id,
-    regionName: region.name,
-    countryId: country.id,
-    countryName: country.name,
-    slotX: current.slot.x,
-    slotY: current.slot.y,
-    climate: region.climate,
-    flags: {
-      coastal: current.slot.coastal,
-      gateway: current.slot.gateway,
-      confluence: current.slot.confluence,
-      inland: current.slot.inland,
-    },
-    hasMountain: current.slot.has_mountain,
-    hasForest: current.slot.has_forest,
-    hasNavigableRiver: current.slot.has_navigable_river,
-    terrainScore: current.slot.terrain_score,
-    terrainFileId: current.slot.terrain_file_id,
-    terrainCacheKey: buildTerrainCacheKey(
-      country.seq,
-      current.slot.terrain_version,
-      current.slot.id,
-    ),
-    terrainVersion: current.slot.terrain_version,
+    slot: current.slot,
+    region,
+    country,
     heldUntil: current.slot.held_until ?? current.offer.expires_at,
     legacyStubs,
-  };
+  });
 
   return {
     serverTime: nowMs,

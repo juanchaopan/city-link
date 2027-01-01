@@ -130,9 +130,19 @@ function isSlotUnavailable(
   slot: StoredDoc<SlotDoc> | null,
   playerId: string,
   nowMs: number,
+  allowedInviteHolderPlayerId?: string,
 ): boolean {
   if (!slot?.free) return true;
-  return slot.held_by !== null && slot.held_by !== playerId && (slot.held_until ?? 0) > nowMs;
+  if (slot.held_by === null || (slot.held_until ?? 0) <= nowMs) return false;
+  if (slot.held_by === playerId) return false;
+  if (
+    allowedInviteHolderPlayerId !== undefined &&
+    slot.held_by === allowedInviteHolderPlayerId &&
+    slot.held_for === 'invite'
+  ) {
+    return false;
+  }
+  return true;
 }
 
 async function writeNewCityDocuments(
@@ -187,7 +197,7 @@ async function executeSingleCreateCityTx(
     }
 
     const slot = await getDocOrNull<StoredDoc<SlotDoc>>(tx.collection('slot').doc(input.slotId));
-    if (isSlotUnavailable(slot, input.playerId, input.nowMs)) {
+    if (isSlotUnavailable(slot, input.playerId, input.nowMs, input.allowedInviteHolderPlayerId)) {
       return { ok: false, reason: 'SLOT_TAKEN' } as const;
     }
 
@@ -210,7 +220,9 @@ async function classifyCreateCityConflict(
   if (latestPlayer && latestPlayer.city_id !== null) {
     return { ok: false, reason: 'PLAYER_ALREADY_HAS_CITY' };
   }
-  if (isSlotUnavailable(latestSlot, input.playerId, input.nowMs)) {
+  if (
+    isSlotUnavailable(latestSlot, input.playerId, input.nowMs, input.allowedInviteHolderPlayerId)
+  ) {
     return { ok: false, reason: 'SLOT_TAKEN' };
   }
   throw new AppError('SYNC_CONFLICT', '建城并发冲突，请重试');

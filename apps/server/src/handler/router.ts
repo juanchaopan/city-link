@@ -222,7 +222,47 @@ function checkRequestConfigVersion(request: GameRequest, ops: OpsService): void 
   }
 }
 
+async function resolveEnterInviteFields(
+  player: PlayerDoc,
+  inviteCode: string | undefined,
+  world: WorldService,
+): Promise<Pick<EnterResult, 'inviteOutcome' | 'invitedSlot'>> {
+  if (!inviteCode) return {};
+  const inviteEval = await world.evaluateInviteOnEnter(player, inviteCode);
+  return {
+    inviteOutcome: inviteEval.inviteOutcome,
+    ...(inviteEval.invitedSlot ? { invitedSlot: inviteEval.invitedSlot } : {}),
+  };
+}
+
+function buildEnterBase(
+  player: PlayerDoc,
+  serverTime: number,
+  params: {
+    configVersion: number;
+    newPlayerPaused: boolean;
+    syncIntervalSec: number;
+    maintenance: MaintenanceStatus;
+  },
+) {
+  return {
+    playerId: player.id,
+    serverTime,
+    configVersion: params.configVersion,
+    requiredPrivacyVersion: REQUIRED_PRIVACY_VERSION,
+    privacyVersion: player.privacy_version,
+    avatarId: player.avatar_id,
+    nickname: player.nickname.length > 0 ? player.nickname : null,
+    playerNameStatus: player.name_status,
+    playerCityCount: player.city_count,
+    newPlayerPaused: params.newPlayerPaused,
+    syncIntervalSec: params.syncIntervalSec,
+    maintenance: params.maintenance,
+  };
+}
+
 async function handleEnter(
+  request: Extract<GameRequest, { action: 'enter' }>,
   openid: string,
   services: Services,
   maintenance: MaintenanceStatus,
@@ -232,27 +272,17 @@ async function handleEnter(
     services.ops.isNewPlayerPaused(),
     services.ops.getSyncIntervalSec(),
   ]);
-
-  const base = {
-    playerId: player.id,
-    serverTime,
+  const base = buildEnterBase(player, serverTime, {
     configVersion: services.ops.getConfigVersion(),
-    requiredPrivacyVersion: REQUIRED_PRIVACY_VERSION,
-    privacyVersion: player.privacy_version,
-    avatarId: player.avatar_id,
-    nickname: player.nickname.length > 0 ? player.nickname : null,
-    playerNameStatus: player.name_status,
-    playerCityCount: player.city_count,
     newPlayerPaused,
     syncIntervalSec,
     maintenance,
-  };
-
+  });
   if (player.status !== 'active') {
     const adRuntime = await services.trade.getAdRuntime({ playerId: player.id });
     return { ...base, state: 'account_restricted', adRuntime };
   }
-
+  const inviteFields = await resolveEnterInviteFields(player, request.inviteCode, services.world);
   const outcome = await services.city.enterCityBootstrap(player);
   if (outcome.kind === 'active_city') {
     const adRuntime = await services.trade.getAdRuntime({
@@ -269,13 +299,20 @@ async function handleEnter(
       city: outcome.city,
       ...(outcome.offlineClaim ? { offlineClaim: outcome.offlineClaim } : {}),
       adRuntime,
+      ...inviteFields,
     };
   }
   const adRuntime = await services.trade.getAdRuntime({ playerId: player.id });
   if (outcome.kind === 'city_ended') {
-    return { ...base, state: 'city_ended', endedCity: outcome.endedCity, adRuntime };
+    return {
+      ...base,
+      state: 'city_ended',
+      endedCity: outcome.endedCity,
+      adRuntime,
+      ...inviteFields,
+    };
   }
-  return { ...base, state: 'new', adRuntime };
+  return { ...base, state: 'new', adRuntime, ...inviteFields };
 }
 
 async function resolvePlayerForSlotAction(
@@ -376,6 +413,7 @@ async function handleCityCreateAction(
     openid,
     slotId: request.slotId,
     name: request.name,
+    inviteCode: request.inviteCode,
   });
 }
 
@@ -610,6 +648,34 @@ function isSocialOrMapAction(request: GameRequest): request is SocialOrMapReques
   return SOCIAL_OR_MAP_ACTIONS.has(request.action);
 }
 
+async function handleSocialOrMapAction(
+  request: SocialOrMapRequest,
+  caller: Caller,
+  services: Services,
+): Promise<unknown> {
+  const player = await services.identity.requireExistingPlayer(caller.openid);
+  switch (request.action) {
+    case 'world.regionMap':
+      return services.world.getRegionMap(player, { regionId: request.regionId });
+    case 'world.countryMap':
+      return services.world.getCountryMap(player);
+    case 'invite.create':
+      return services.world.createInvite(player, { targetSlotId: request.targetSlotId });
+    case 'friend.request':
+      return services.world.requestFriend(player, request.targetPlayerId);
+    case 'friend.respond':
+      return services.world.respondFriend(player, {
+        requesterPlayerId: request.requesterPlayerId,
+        accept: request.accept,
+        mailId: request.mailId,
+      });
+    case 'friend.list':
+      return services.world.listFriends(player);
+    case 'city.visit':
+      return services.city.visitCity(player, { cityId: request.cityId, mode: request.mode });
+  }
+}
+
 async function routeAuthenticatedAction(
   request: Exclude<GameRequest, { action: 'ping' }>,
   caller: Caller,
@@ -626,11 +692,11 @@ async function routeAuthenticatedAction(
     return handleMailAction(request, caller, services);
   }
   if (isSocialOrMapAction(request)) {
-    throw new AppError('BAD_REQUEST', '社交、地图与参观接口尚未接入');
+    return handleSocialOrMapAction(request, caller, services);
   }
   switch (request.action) {
     case 'enter':
-      return handleEnter(caller.openid, services, maintenance);
+      return handleEnter(request, caller.openid, services, maintenance);
     case 'privacy.agree':
       return services.identity.agreePrivacy(caller.openid, request.version);
     case 'slot.preview':

@@ -7,7 +7,7 @@ import {
 } from '@city-link/protocol';
 import type { IdentityService, PlayerDoc } from '../../identity';
 import { buildTerrainCacheKey } from '../../terrain';
-import type { RegionNeighborSlot, WorldService } from '../../world';
+import type { FriendRelationView, RegionNeighborSlot, WorldService } from '../../world';
 import type { CityDoc, CityRepository, CitySnapshotDoc } from '../repository/city-repository';
 import { requireOwnedActiveCity } from './city-border-helpers';
 import { capSnapshotTrunkLines } from './city-snapshot';
@@ -23,11 +23,14 @@ interface NeighborBatchData {
   snapshotByCityId: ReadonlyMap<string, CitySnapshotDoc>;
   activeCityById: ReadonlyMap<string, CityDoc>;
   playerById: ReadonlyMap<string, PlayerDoc>;
+  relationByPlayerId: ReadonlyMap<string, FriendRelationView>;
 }
 
 async function loadNeighborBatchData(
   deps: GetCityNeighborsDeps,
+  selfPlayerId: string,
   neighborSlots: readonly RegionNeighborSlot[],
+  nowMs: number,
 ): Promise<NeighborBatchData> {
   const occupiedCityIds = Array.from(
     new Set(
@@ -39,6 +42,7 @@ async function loadNeighborBatchData(
       snapshotByCityId: new Map(),
       activeCityById: new Map(),
       playerById: new Map(),
+      relationByPlayerId: new Map(),
     };
   }
 
@@ -52,27 +56,43 @@ async function loadNeighborBatchData(
   );
   const activeCityById = new Map<string, CityDoc>();
   const missingPlayerIds = new Set<string>();
+  const neighborPlayerIds: string[] = [];
   for (const neighborCity of cities) {
     if (neighborCity.status !== 'active') continue;
     activeCityById.set(neighborCity.id, neighborCity);
+    neighborPlayerIds.push(neighborCity.player_id);
     if (!snapshotByCityId.has(neighborCity.id)) {
       missingPlayerIds.add(neighborCity.player_id);
     }
   }
 
-  const players =
+  const [players, relationByPlayerId] = await Promise.all([
     missingPlayerIds.size > 0
-      ? await deps.identity.findPlayersByIds(Array.from(missingPlayerIds))
-      : [];
+      ? deps.identity.findPlayersByIds(Array.from(missingPlayerIds))
+      : Promise.resolve([]),
+    deps.world.getFriendRelationsWithTargets(selfPlayerId, neighborPlayerIds, nowMs),
+  ]);
   const playerById = new Map<string, PlayerDoc>(players.map((player) => [player.id, player]));
 
-  return { snapshotByCityId, activeCityById, playerById };
+  return { snapshotByCityId, activeCityById, playerById, relationByPlayerId };
+}
+
+function resolveNeighborFriendFields(
+  relation: FriendRelationView | undefined,
+): Pick<NeighborCitySummary, 'friendStatus' | 'friendCooldownDaysLeft'> {
+  return {
+    friendStatus: relation?.friendStatus ?? 'none',
+    ...(relation?.friendCooldownDaysLeft !== undefined
+      ? { friendCooldownDaysLeft: relation.friendCooldownDaysLeft }
+      : {}),
+  };
 }
 
 function buildNeighborCitySummary(
   activeCity: CityDoc,
   snapshot: CitySnapshotDoc | undefined,
   playerById: ReadonlyMap<string, PlayerDoc>,
+  relationByPlayerId: ReadonlyMap<string, FriendRelationView>,
 ): NeighborCitySummary {
   const owner = playerById.get(activeCity.player_id);
   const avatarId = snapshot?.avatar_id ?? owner?.avatar_id ?? 1;
@@ -87,6 +107,8 @@ function buildNeighborCitySummary(
     avatarId,
     protectedUntil: activeCity.protected_until,
     trunkLines: snapshot ? capSnapshotTrunkLines(snapshot.trunk_lines) : [],
+    playerId: activeCity.player_id,
+    ...resolveNeighborFriendFields(relationByPlayerId.get(activeCity.player_id)),
   };
 }
 
@@ -121,25 +143,27 @@ function buildNeighborOverview(
       activeCity,
       batch.snapshotByCityId.get(activeCity.id),
       batch.playerById,
+      batch.relationByPlayerId,
     ),
   };
 }
 
-/** 只读查询当前城市同地区 N/E/S/W 四邻的公开概览（单次批量读快照，不暴露隐私字段）。 */
+/** 只读查询当前城市同地区 N/E/S/W 四邻的公开概览（单次批量读快照与好友状态，不暴露隐私字段）。 */
 export async function executeGetCityNeighbors(
   deps: GetCityNeighborsDeps,
   player: Pick<PlayerDoc, 'id' | 'status'>,
   request: Pick<CityNeighborsRequest, 'cityId'>,
 ): Promise<CityNeighborsResult> {
   const city = await requireOwnedActiveCity(deps.repository, player, request.cityId);
+  const nowMs = deps.now();
 
   const neighborSlots = await deps.world.getRegionNeighborSlots(city.slot_id);
-  const batch = await loadNeighborBatchData(deps, neighborSlots);
+  const batch = await loadNeighborBatchData(deps, player.id, neighborSlots, nowMs);
 
   const neighbors: NeighborOverview[] = [];
   for (const entry of neighborSlots) {
     const overview = buildNeighborOverview(entry, batch);
     if (overview) neighbors.push(overview);
   }
-  return { serverTime: deps.now(), neighbors };
+  return { serverTime: nowMs, neighbors };
 }

@@ -1,8 +1,14 @@
 import {
   REQUIRED_PRIVACY_VERSION,
   type EdgeDirection,
+  type FriendListResult,
+  type FriendRequestResult,
+  type FriendRespondResult,
+  type InviteCreateResult,
   type SlotPreviewResult,
   type SlotSelectResult,
+  type WorldCountryMapResult,
+  type WorldRegionMapResult,
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import { createCountry, DIRS, DX, DY } from '@city-link/terrain';
@@ -11,6 +17,7 @@ import type { TerrainService } from '../../terrain';
 import type {
   CountryDoc,
   GatewayDoc,
+  InvitationDoc,
   RegionDoc,
   RiverNetworkDoc,
   SlotDoc,
@@ -18,15 +25,38 @@ import type {
 } from '../repository/world-repository';
 import { buildCountryBundle, computeNextRegionSettleAt } from './world-country';
 import {
+  executeEnsureAcceptedFriendshipFromInvite,
+  executeFriendList,
+  executeFriendRequest,
+  executeFriendRespond,
+  loadFriendRelationsMap,
+} from './world-friends';
+import {
+  executeCreateInvite,
+  executeEvaluateInviteOnEnter,
+  type EvaluateInviteOnEnterResult,
+} from './world-invite';
+import { executeGetCountryMap, executeGetRegionMap } from './world-maps';
+import {
   allocateNewOffer,
   allocateRerollOffer,
   buildSlotPreviewResponse,
   enforceHoldLimit,
   evaluatePlayerOffers,
   invalidateStaleOffers,
+  listActiveInviteHoldEntries,
   type NeighborCityLookup,
   type ValidOfferEntry,
 } from './world-preview';
+import {
+  createNoopWorldSocialPorts,
+  generateDefaultInviteCode,
+  loadSlotContextsMap,
+  resolveFriendRelationView,
+  type FriendRelationView,
+  type WorldSocialPlayerRecord,
+  type WorldSocialPorts,
+} from './world-social-helpers';
 
 export interface WorldPlayerContext {
   id: string;
@@ -94,8 +124,10 @@ export interface WorldServiceDependencies {
   repository: WorldRepository;
   terrain: TerrainService;
   generateId: IdGenerator;
+  generateInviteCode?: IdGenerator;
   now: () => number;
   lookupNeighbors?: NeighborCityLookup;
+  socialPorts?: WorldSocialPorts;
 }
 
 export interface WorldService {
@@ -112,6 +144,44 @@ export interface WorldService {
   runOpenRegionBatch(regionId: string, batchSize: number): Promise<OpenRegionBatchResult>;
   onCityCreated(input: OnCityCreatedInput): Promise<OnCityCreatedResult>;
   onCityEnded(regionId: string): Promise<void>;
+  createInvite(
+    player: WorldSocialPlayerRecord,
+    input: { targetSlotId?: string },
+  ): Promise<InviteCreateResult>;
+  evaluateInviteOnEnter(
+    player: WorldSocialPlayerRecord,
+    inviteCode: string,
+  ): Promise<EvaluateInviteOnEnterResult>;
+  findInvitationByCode(code: string): Promise<InvitationDoc | null>;
+  tryConsumeInvitation(code: string, usedBy: string, usedAt: number): Promise<boolean>;
+  ensureAcceptedFriendshipFromInvite(
+    inviterPlayerId: string,
+    inviteePlayerId: string,
+  ): Promise<void>;
+  requestFriend(
+    player: WorldSocialPlayerRecord,
+    targetPlayerId: string,
+  ): Promise<FriendRequestResult>;
+  respondFriend(
+    player: WorldSocialPlayerRecord,
+    input: { requesterPlayerId: string; accept: boolean; mailId?: string },
+  ): Promise<FriendRespondResult>;
+  listFriends(player: Pick<WorldSocialPlayerRecord, 'id' | 'status'>): Promise<FriendListResult>;
+  getFriendRelation(
+    selfPlayerId: string,
+    targetPlayerId: string,
+    nowMs?: number,
+  ): Promise<FriendRelationView>;
+  getFriendRelationsWithTargets(
+    selfPlayerId: string,
+    targetPlayerIds: readonly string[],
+    nowMs?: number,
+  ): Promise<Map<string, FriendRelationView>>;
+  getRegionMap(
+    player: WorldSocialPlayerRecord,
+    input: { regionId?: string },
+  ): Promise<WorldRegionMapResult>;
+  getCountryMap(player: WorldSocialPlayerRecord): Promise<WorldCountryMapResult>;
   findGatewayBetweenSlots(slotA: string, slotB: string): Promise<GatewayDoc | null>;
   findSlotById(slotId: string): Promise<SlotDoc | null>;
   findSlotsByIds(slotIds: readonly string[]): Promise<SlotDoc[]>;
@@ -218,7 +288,15 @@ async function allocateAndTrimOffers(
     replacedTaken: boolean;
   },
 ): Promise<{ current: ValidOfferEntry; validOffers: ValidOfferEntry[] }> {
-  const excludeIds = new Set(input.validOffers.map((e) => e.slot.id));
+  const activeInviteHolds = await listActiveInviteHoldEntries(
+    repository,
+    input.playerId,
+    input.nowMs,
+  );
+  const excludeIds = new Set([
+    ...input.validOffers.map((e) => e.slot.id),
+    ...activeInviteHolds.map((e) => e.slot.id),
+  ]);
   const allocated = await allocateNewOffer({
     repository,
     generateId,
@@ -227,10 +305,13 @@ async function allocateAndTrimOffers(
     excludeSlotIds: excludeIds,
     replacedTaken: input.replacedTaken,
   });
-  const combined = await enforceHoldLimit(repository, input.playerId, [
-    allocated,
-    ...input.validOffers,
-  ]);
+  const combined = await enforceHoldLimit(
+    repository,
+    input.playerId,
+    [allocated, ...input.validOffers],
+    input.nowMs,
+    activeInviteHolds.length,
+  );
   return { current: allocated, validOffers: combined };
 }
 
@@ -249,7 +330,7 @@ async function resolvePreviewSelection(
     if (wasReplaced) {
       await repository.updateSlotOffer(existingLatest.offer.id, { replaced_taken: false });
     }
-    const trimmed = await enforceHoldLimit(repository, playerId, evaluation.validOffers);
+    const trimmed = await enforceHoldLimit(repository, playerId, evaluation.validOffers, nowMs);
     return {
       current: existingLatest,
       validOffers: trimmed,
@@ -315,12 +396,16 @@ async function resolveRerollSelection(
   input: RerollSlotInput,
   nowMs: number,
 ): Promise<PreviewSelection> {
-  const evaluation = await evaluatePlayerOffers(repository, input.player.id, nowMs);
+  const [evaluation, activeInviteHolds] = await Promise.all([
+    evaluatePlayerOffers(repository, input.player.id, nowMs),
+    listActiveInviteHoldEntries(repository, input.player.id, nowMs),
+  ]);
   await invalidateStaleOffers(repository, evaluation.staleOffers);
 
   const excludeSlotIds = new Set<string>([
     input.currentSlotId,
     ...evaluation.validOffers.map((entry) => entry.slot.id),
+    ...activeInviteHolds.map((entry) => entry.slot.id),
   ]);
   const allocated = await allocateRerollOffer({
     repository,
@@ -336,7 +421,7 @@ async function resolveRerollSelection(
   const merged = [allocated, ...evaluation.validOffers];
   const combined = input.deferHoldLimit
     ? merged
-    : await enforceHoldLimit(repository, input.player.id, merged);
+    : await enforceHoldLimit(repository, input.player.id, merged, nowMs, activeInviteHolds.length);
   return { current: allocated, validOffers: combined, previousSlotTaken: false };
 }
 
@@ -523,29 +608,7 @@ async function loadSlotContextsByIds(
   repository: WorldRepository,
   slotIds: readonly string[],
 ): Promise<Map<string, SlotContext>> {
-  const uniqueSlotIds = Array.from(new Set(slotIds));
-  if (uniqueSlotIds.length === 0) return new Map();
-  const slots = await repository.findSlotsByIds(uniqueSlotIds);
-  if (slots.length === 0) return new Map();
-
-  const regionIds = Array.from(new Set(slots.map((s) => s.region_id)));
-  const countryIds = Array.from(new Set(slots.map((s) => s.country_id)));
-  const [regions, countries] = await Promise.all([
-    repository.findRegionsByIds(regionIds),
-    repository.findCountriesByIds(countryIds),
-  ]);
-  const regionById = new Map<string, RegionDoc>(regions.map((r) => [r.id, r]));
-  const countryById = new Map<string, CountryDoc>(countries.map((c) => [c.id, c]));
-
-  const out = new Map<string, SlotContext>();
-  for (const slot of slots) {
-    const region = regionById.get(slot.region_id);
-    const country = countryById.get(slot.country_id);
-    if (region && country) {
-      out.set(slot.id, { slot, region, country });
-    }
-  }
-  return out;
+  return loadSlotContextsMap(repository, slotIds);
 }
 
 function collectRegionNeighborCoords(
@@ -727,19 +790,80 @@ function buildWorldQueryMethods(
   };
 }
 
-/** 世界模块服务：国家与地区冷启动、位置分配与留位、边界旧线头预览、分段开地区与预生成。 */
-export function createWorldService({
-  repository,
-  terrain,
-  generateId,
-  now,
-  lookupNeighbors = emptyNeighborLookup,
-}: WorldServiceDependencies): WorldService {
-  const previewDeps = { repository, lookupNeighbors, now };
-
+function buildWorldSocialMethods(params: {
+  repository: WorldRepository;
+  ports: WorldSocialPorts;
+  generateId: IdGenerator;
+  generateInviteCode: IdGenerator;
+  lookupNeighbors: NeighborCityLookup;
+  now: () => number;
+}): Pick<
+  WorldService,
+  | 'createInvite'
+  | 'evaluateInviteOnEnter'
+  | 'findInvitationByCode'
+  | 'tryConsumeInvitation'
+  | 'ensureAcceptedFriendshipFromInvite'
+  | 'requestFriend'
+  | 'respondFriend'
+  | 'listFriends'
+  | 'getFriendRelation'
+  | 'getFriendRelationsWithTargets'
+  | 'getRegionMap'
+  | 'getCountryMap'
+> {
+  const { repository, ports, generateId, generateInviteCode, lookupNeighbors, now } = params;
+  const socialDeps = { repository, ports, generateInviteCode, now };
+  const inviteDeps = {
+    ...socialDeps,
+    lookupNeighbors,
+    allocateReplacementSlot: (playerId: string) =>
+      runAllocateReplacement(repository, generateId, playerId, now()),
+  };
   return {
-    ensureInitialCountry: () => ensureCountry(repository, 1, now()),
-    prepareCountry: (countrySeq) => ensureCountry(repository, countrySeq, now()),
+    createInvite: (player, input) => executeCreateInvite(socialDeps, player, input),
+    evaluateInviteOnEnter: (player, inviteCode) =>
+      executeEvaluateInviteOnEnter(inviteDeps, player, inviteCode),
+    findInvitationByCode: (code) => repository.findInvitationByCode(code),
+    tryConsumeInvitation: (code, usedBy, usedAt) =>
+      repository.tryConsumeInvitation(code, usedBy, usedAt),
+    ensureAcceptedFriendshipFromInvite: (inviterPlayerId, inviteePlayerId) =>
+      executeEnsureAcceptedFriendshipFromInvite(socialDeps, inviterPlayerId, inviteePlayerId),
+    requestFriend: (player, targetPlayerId) =>
+      executeFriendRequest(socialDeps, player, targetPlayerId),
+    respondFriend: (player, input) => executeFriendRespond(socialDeps, player, input),
+    listFriends: (player) => executeFriendList(socialDeps, player),
+    async getFriendRelation(selfPlayerId, targetPlayerId, nowMs = now()) {
+      if (selfPlayerId === targetPlayerId) return { friendStatus: 'none' };
+      const doc = await repository.findFriendship(selfPlayerId, targetPlayerId);
+      return resolveFriendRelationView(selfPlayerId, doc, nowMs);
+    },
+    getFriendRelationsWithTargets: (selfPlayerId, targetPlayerIds, nowMs = now()) =>
+      loadFriendRelationsMap(repository, selfPlayerId, targetPlayerIds, nowMs),
+    getRegionMap: (player, input) => executeGetRegionMap(socialDeps, player, input),
+    getCountryMap: (player) => executeGetCountryMap(socialDeps, player),
+  };
+}
+
+function buildWorldPreviewMethods(params: {
+  repository: WorldRepository;
+  generateId: IdGenerator;
+  lookupNeighbors: NeighborCityLookup;
+  now: () => number;
+}): Pick<
+  WorldService,
+  | 'previewSlot'
+  | 'selectSlot'
+  | 'rerollSlot'
+  | 'finalizeRerollHoldLimit'
+  | 'releaseSlotOfferHold'
+  | 'assertClaimableSlotOffer'
+  | 'invalidateSlotOffer'
+  | 'allocateReplacementSlot'
+> {
+  const { repository, generateId, lookupNeighbors, now } = params;
+  const previewDeps = { repository, lookupNeighbors, now };
+  return {
     previewSlot: (input) =>
       runPreviewAction(previewDeps, input, (nowMs) =>
         resolvePreviewSelection(repository, generateId, input.player.id, nowMs),
@@ -759,9 +883,10 @@ export function createWorldService({
         (nowMs) => resolveRerollSelection(repository, generateId, input, nowMs),
       ),
     async finalizeRerollHoldLimit(playerId) {
-      const evaluation = await evaluatePlayerOffers(repository, playerId, now());
+      const nowMs = now();
+      const evaluation = await evaluatePlayerOffers(repository, playerId, nowMs);
       await invalidateStaleOffers(repository, evaluation.staleOffers);
-      await enforceHoldLimit(repository, playerId, evaluation.validOffers);
+      await enforceHoldLimit(repository, playerId, evaluation.validOffers, nowMs);
     },
     async releaseSlotOfferHold(playerId, slotId, offerId) {
       await Promise.all([
@@ -774,12 +899,37 @@ export function createWorldService({
     invalidateSlotOffer: (offerId) => repository.updateSlotOffer(offerId, { invalidated: true }),
     allocateReplacementSlot: (playerId) =>
       runAllocateReplacement(repository, generateId, playerId, now()),
+  };
+}
+
+/** 世界模块服务：国家与地区冷启动、位置分配与留位、邀请与好友、地区与全国地图、分段开地区与预生成。 */
+export function createWorldService({
+  repository,
+  terrain,
+  generateId,
+  generateInviteCode = generateDefaultInviteCode,
+  now,
+  lookupNeighbors = emptyNeighborLookup,
+  socialPorts = createNoopWorldSocialPorts(),
+}: WorldServiceDependencies): WorldService {
+  return {
+    ensureInitialCountry: () => ensureCountry(repository, 1, now()),
+    prepareCountry: (countrySeq) => ensureCountry(repository, countrySeq, now()),
     runOpenRegionBatch: (regionId, batchSize) =>
       generateBatchForRegion(repository, terrain, regionId, batchSize, now()),
     onCityCreated: (input) => handleCityCreated(repository, input),
     async onCityEnded(regionId) {
       await repository.decrementRegionCityCount(regionId);
     },
+    ...buildWorldPreviewMethods({ repository, generateId, lookupNeighbors, now }),
+    ...buildWorldSocialMethods({
+      repository,
+      ports: socialPorts,
+      generateId,
+      generateInviteCode,
+      lookupNeighbors,
+      now,
+    }),
     ...buildWorldQueryMethods(repository),
   };
 }

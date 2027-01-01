@@ -20,11 +20,22 @@ export type {
   WorldRepository,
 } from './repository/world-repository';
 export { buildCountryBundle, computeNextRegionSettleAt } from './service/world-country';
+export type { EvaluateInviteOnEnterResult } from './service/world-invite';
 export type {
+  ActiveInviteHoldEntry,
   NeighborCityInfo,
   NeighborCityLookup,
+  PlayerHoldCountSummary,
   ValidOfferEntry,
 } from './service/world-preview';
+export type {
+  FriendRelationView,
+  WorldSocialBorderPairRecord,
+  WorldSocialCityRecord,
+  WorldSocialPlayerRecord,
+  WorldSocialPorts,
+  WorldSocialSnapshotRecord,
+} from './service/world-social-helpers';
 export {
   createWorldService,
   resolveAdjacentSlotEdge,

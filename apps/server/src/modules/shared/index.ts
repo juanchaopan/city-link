@@ -18,9 +18,11 @@ export {
   deriveCitySeed,
   deriveCountrySeed,
   formatBeijingDateAndHour,
+  generateInviteCodeFromBytes,
   isAppError,
   isCityEndedOrEnding,
   makeOrderedPairId,
+  readWebCryptoRandomBytes,
   type IdGenerator,
 } from './app-error';
 export {

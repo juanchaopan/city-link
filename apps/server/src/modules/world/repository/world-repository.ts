@@ -144,9 +144,11 @@ export interface TryUpdateFriendshipInput {
   next: Partial<Omit<FriendshipDoc, 'id' | 'player_a' | 'player_b'>>;
 }
 
-/** border_pair 集合的只读线头视图（供位置预览组装 legacyStubs）。 */
+/** border_pair 集合的只读线头视图（供位置预览与地区地图连通线读取）。 */
 export interface BorderPortSideView {
   head: 'highway' | 'rail' | 'ramp' | 'freight_station' | 'none';
+  matched?: boolean;
+  state?: 'none' | 'waiting' | 'queued' | 'running' | 'frozen' | 'connected';
 }
 
 export interface BorderPortView {

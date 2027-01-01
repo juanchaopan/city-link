@@ -50,10 +50,20 @@ function isMemorySlotUnavailable(
   slotId: string,
   playerId: string,
   nowMs: number,
+  allowedInviteHolderPlayerId?: string,
 ): boolean {
   const slot = db.slots.get(slotId);
   if (!slot?.free) return true;
-  return slot.held_by !== null && slot.held_by !== playerId && (slot.held_until ?? 0) > nowMs;
+  if (slot.held_by === null || (slot.held_until ?? 0) <= nowMs) return false;
+  if (slot.held_by === playerId) return false;
+  if (
+    allowedInviteHolderPlayerId !== undefined &&
+    slot.held_by === allowedInviteHolderPlayerId &&
+    slot.held_for === 'invite'
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function runCreateCityTxInMemory(db: MemoryDatabase, input: CreateCityTxInput): CreateCityTxResult {
@@ -67,7 +77,15 @@ function runCreateCityTxInMemory(db: MemoryDatabase, input: CreateCityTxInput): 
   if (player.city_id !== null) {
     return { ok: false, reason: 'PLAYER_ALREADY_HAS_CITY' };
   }
-  if (isMemorySlotUnavailable(db, input.slotId, input.playerId, input.nowMs)) {
+  if (
+    isMemorySlotUnavailable(
+      db,
+      input.slotId,
+      input.playerId,
+      input.nowMs,
+      input.allowedInviteHolderPlayerId,
+    )
+  ) {
     return { ok: false, reason: 'SLOT_TAKEN' };
   }
 

@@ -331,6 +331,8 @@ export interface CreateCityTxInput {
   slotId: string;
   playerId: string;
   nowMs: number;
+  /** 受邀新玩家入住邀请留位格时，允许占用该邀请人持有的 invite 留位。 */
+  allowedInviteHolderPlayerId?: string;
   syncPlayerNickname: { nickname: string; nameStatus: NameStatus } | null;
   city: CityDoc;
   citySummary: CitySummaryDoc;
